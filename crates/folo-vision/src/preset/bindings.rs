@@ -22,14 +22,9 @@ where
     Option::<String>::deserialize(deserializer)?.map(|s| s.parse()).transpose().map_err(de::Error::custom)
 }
 
-/// Accept only canonical decimal class IDs that fit in a u32.
-pub fn parse_class_id_key(key: &str) -> Option<u32> {
-    match key.as_bytes() {
-        b"0" => Some(0),
-        [b'1'..=b'9', ..] => key.parse().ok(),
-        _ => None,
-    }
-}
+crate::short_fns!(
+    pub fn parse_class_id_key(key: &str) -> Option<u32> => match key.as_bytes() { b"0" => Some(0), [b'1'..=b'9', ..] => key.parse().ok(), _ => None, } => "Accept only canonical decimal class IDs that fit in a u32.";
+);
 
 /// Serde field parsers that preserve the spelling of the caller's option names in errors.
 pub struct Fields<const CAMEL_CASE: bool>;

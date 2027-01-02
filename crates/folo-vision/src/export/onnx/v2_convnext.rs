@@ -13,29 +13,11 @@ const TO_NCHW: [i64; 4] = [0, 3, 1, 2];
 pub(super) type BackboneNames = ([String; 4], Option<String>);
 
 impl Graph {
-    /// The backbone. `scene` asks for the scene vector that the FullPAD gates read.
-    pub(super) fn backbone_v2(&mut self, b: &V2Backbone, x: &str, scene: bool) -> Result<BackboneNames> {
-        match b {
-            V2Backbone::Cnn(b) => self.cnn_backbone(b, x, scene),
-            V2Backbone::ConvNeXt(b) => self.convnext_backbone(b, x, scene),
-            V2Backbone::Vit(_) => {
-                Err(Error::Unsupported("ONNX export is not yet supported for FOLO v2 ViT backbones".into()))
-            }
-        }
-    }
-
-    /// LayerNorm of the NHWC map `x` (`F32`), then back to an NCHW map in the graph's dtype.
-    fn normed_nchw(&mut self, p: &str, norm: &LayerNorm, x: &str) -> Result<String> {
-        let y = self.layer_norm_f32(p, norm, x)?;
-        let y = self.cast_f16(&format!("{p}.half"), &y);
-        Ok(self.transpose(&format!("{p}.nchw"), &y, &TO_NCHW))
-    }
-
-    /// The NCHW map `x` as an `F32` NHWC map.
-    fn nhwc_f32(&mut self, p: &str, x: &str) -> String {
-        let y = self.transpose(&format!("{p}.nhwc"), x, &TO_NHWC);
-        self.cast_f32(&format!("{p}.f32"), &y)
-    }
+    crate::short_fns!(
+        pub(super) fn backbone_v2(&mut self, b: &V2Backbone, x: &str, scene: bool) -> Result<BackboneNames> => match b { V2Backbone::Cnn(b) => self.cnn_backbone(b, x, scene), V2Backbone::ConvNeXt(b) => self.convnext_backbone(b, x, scene), V2Backbone::Vit(_) => { Err(Error::Unsupported("ONNX export is not yet supported for FOLO v2 ViT backbones".into())) } } => "The backbone. `scene` asks for the scene vector that the FullPAD gates read.";
+        fn normed_nchw(&mut self, p: &str, norm: &LayerNorm, x: &str) -> Result<String> => { let y = self.layer_norm_f32(p, norm, x)?; let y = self.cast_f16(&format!("{p}.half"), &y); Ok(self.transpose(&format!("{p}.nchw"), &y, &TO_NCHW)) } => "LayerNorm of the NHWC map `x` (`F32`), then back to an NCHW map in the graph's dtype.";
+        fn nhwc_f32(&mut self, p: &str, x: &str) -> String => { let y = self.transpose(&format!("{p}.nhwc"), x, &TO_NHWC); self.cast_f32(&format!("{p}.f32"), &y) } => "The NCHW map `x` as an `F32` NHWC map.";
+    );
 
     /// `0.5·x·(1 + tanh(√(2/π)·(x + 0.044715·x³)))`: the GELU that the FOLO kernels compute. Opset 17 has no `Gelu`.
     fn gelu_f32(&mut self, p: &str, x: &str) -> String {

@@ -53,19 +53,10 @@ fn folo_block_with_cv2<E: Exec, R>(
     })
 }
 
-fn folo_block<E: Exec>(
-    e: &mut E,
-    nb: &mut NameBuf,
-    b: &FoloBlock,
-    xs: &[&E::A],
-    out_f32: bool,
-) -> Result<E::A> {
-    folo_block_with_cv2(e, nb, b, xs, |e, name, parts| run_conv(e, name, &b.cv2, parts, None, out_f32))
-}
-
-fn folo_block_f32<E: Exec>(e: &mut E, nb: &mut NameBuf, b: &FoloBlock, xs: &[&E::A]) -> Result<Tensor> {
-    folo_block_with_cv2(e, nb, b, xs, |e, name, parts| e.conv_out_f32(name, &b.cv2, parts))
-}
+crate::short_fns!(
+    fn folo_block<E: Exec>(e: &mut E, nb: &mut NameBuf, b: &FoloBlock, xs: &[&E::A], out_f32: bool,) -> Result<E::A> => folo_block_with_cv2(e, nb, b, xs, |e, name, parts| run_conv(e, name, &b.cv2, parts, None, out_f32));
+    fn folo_block_f32<E: Exec>(e: &mut E, nb: &mut NameBuf, b: &FoloBlock, xs: &[&E::A]) -> Result<Tensor> => folo_block_with_cv2(e, nb, b, xs, |e, name, parts| e.conv_out_f32(name, &b.cv2, parts));
+);
 
 fn hyper_context<E: Exec>(
     e: &mut E,

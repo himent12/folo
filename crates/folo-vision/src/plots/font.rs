@@ -23,18 +23,10 @@ pub enum Font {
 }
 
 impl Font {
-    /// Height of a capital letter or digit in pixels.
-    pub fn cap_height(self) -> i32 {
-        match self {
-            Font::Small => 7,
-            Font::Regular => 9,
-        }
-    }
-
-    /// Height of a line in pixels, descenders included.
-    pub fn line_height(self) -> i32 {
-        self.cap_height() + if self == Font::Small { 2 } else { 3 }
-    }
+    crate::short_fns!(
+        pub fn cap_height(self) -> i32 => match self { Font::Small => 7, Font::Regular => 9, } => "Height of a capital letter or digit in pixels.";
+        pub fn line_height(self) -> i32 => self.cap_height() + if self == Font::Small { 2 } else { 3 } => "Height of a line in pixels, descenders included.";
+    );
 
     /// Width of `text` in pixels.
     pub fn width(self, text: &str, bold: bool) -> i32 {
@@ -43,53 +35,17 @@ impl Font {
         (n - 1).max(0)
     }
 
-    /// `text`, cut and ended with an ellipsis when it is wider than `max_width` pixels.
-    pub fn fit(self, text: &str, bold: bool, max_width: i32) -> Cow<'_, str> {
-        if self.width(text, bold) <= max_width {
-            return Cow::Borrowed(text);
-        }
-        let room = max_width - self.width("\u{2026}", bold);
-        let (mut used, mut end) = (0, 0);
-        for (i, c) in text.char_indices() {
-            used += self.advance(c, bold);
-            if used > room {
-                break;
-            }
-            end = i + c.len_utf8();
-        }
-        Cow::Owned(format!("{}\u{2026}", text[..end].trim_end()))
-    }
-
-    /// Columns from the start of `c` to the start of the next glyph.
-    pub(super) fn advance(self, c: char, bold: bool) -> i32 {
-        i32::from(self.glyph(c).0) + 1 + i32::from(bold)
-    }
-
-    /// The width of `c` in columns and its rows, bit 7 as the left column.
-    pub(super) fn glyph(self, c: char) -> (u8, &'static [u8]) {
-        let i = index(c);
-        let packed: &'static [u8] = match self {
-            Font::Small => &SMALL[i],
-            Font::Regular => &REGULAR[i],
-        };
-        (packed[0], &packed[1..])
-    }
+    crate::short_fns!(
+        pub fn fit(self, text: &str, bold: bool, max_width: i32) -> Cow<'_, str> => { if self.width(text, bold) <= max_width { return Cow::Borrowed(text); } let room = max_width - self.width("\u{2026}", bold); let (mut used, mut end) = (0, 0); for (i, c) in text.char_indices() { used += self.advance(c, bold); if used > room { break; } end = i + c.len_utf8(); } Cow::Owned(format!("{}\u{2026}", text[..end].trim_end())) } => "`text`, cut and ended with an ellipsis when it is wider than `max_width` pixels.";
+        pub(super) fn advance(self, c: char, bold: bool) -> i32 => i32::from(self.glyph(c).0) + 1 + i32::from(bold) => "Columns from the start of `c` to the start of the next glyph.";
+        pub(super) fn glyph(self, c: char) -> (u8, &'static [u8]) => { let i = index(c); let packed: &'static [u8] = match self { Font::Small => &SMALL[i], Font::Regular => &REGULAR[i], }; (packed[0], &packed[1..]) } => "The width of `c` in columns and its rows, bit 7 as the left column.";
+    );
 }
 
-/// Whether every character of `text` has a glyph of its own or folds to a letter. The others all look the same.
-pub(super) fn has_glyphs(text: &str) -> bool {
-    text.chars().all(|c| index(c) != MISSING)
-}
-
-fn index(c: char) -> usize {
-    match c {
-        ' '..='~' => c as usize - ' ' as usize,
-        '\u{2026}' => ELLIPSIS,
-        '\u{c0}'..='\u{ff}' => usize::from(LATIN1[c as usize - 0xc0] - b' '),
-        c if c.is_whitespace() || c.is_control() => 0,
-        _ => MISSING,
-    }
-}
+crate::short_fns!(
+    pub(super) fn has_glyphs(text: &str) -> bool => text.chars().all(|c| index(c) != MISSING) => "Whether every character of `text` has a glyph of its own or folds to a letter. The others all look the same.";
+    fn index(c: char) -> usize => match c { ' '..='~' => c as usize - ' ' as usize, '\u{2026}' => ELLIPSIS, '\u{c0}'..='\u{ff}' => usize::from(LATIN1[c as usize - 0xc0] - b' '), c if c.is_whitespace() || c.is_control() => 0, _ => MISSING, };
+);
 
 /// 5×7 glyphs on nine rows, the last two for descenders. Each entry is the glyph's width in columns, then one byte
 /// per row with bit 7 as the left column.

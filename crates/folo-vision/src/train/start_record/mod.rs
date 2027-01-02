@@ -40,18 +40,9 @@ struct Named {
 }
 
 impl Named {
-    /// Reads and hashes `content`, which the record calls `file`.
-    fn read(file: String, content: &Path) -> Result<Self> {
-        let hash = || -> std::io::Result<String> {
-            let mut from = std::fs::File::open(content)?;
-            let (mut sha, mut buf) = (Sha256::new(), vec![0; 1 << 20]);
-            while let n @ 1.. = from.read(&mut buf)? {
-                sha.update(&buf[..n]);
-            }
-            Ok(hex(&sha.finalize()))
-        };
-        Ok(Named { file, sha256: hash().map_err(|e| Error::io(content, e))? })
-    }
+    crate::short_fns!(
+        fn read(file: String, content: &Path) -> Result<Self> => { let hash = || -> std::io::Result<String> { let mut from = std::fs::File::open(content)?; let (mut sha, mut buf) = (Sha256::new(), vec![0; 1 << 20]); while let n @ 1.. = from.read(&mut buf)? { sha.update(&buf[..n]); } Ok(hex(&sha.finalize())) }; Ok(Named { file, sha256: hash().map_err(|e| Error::io(content, e))? }) } => "Reads and hashes `content`, which the record calls `file`.";
+    );
 }
 
 short_fns! {
@@ -60,16 +51,10 @@ short_fns! {
     fn or_none<T: Serialize>(files: &[T]) -> Value => if files.is_empty() { json!(NONE) } else { json!(files) };
 }
 
-/// Refuses an image cache that a run with [`TrainConfig::start_record`] cannot use. The trainer does that too. A program
-/// can ask before it reads a whole dataset for the record.
-pub fn check_start_record_cache(cache: CacheMode) -> Result<()> {
-    config_error_if!(
-        cache == CacheMode::Disk,
-        "start_record does not work with --cache disk, which notices a changed image only by its length and time; use \
-         --cache ram or none"
-    );
-    Ok(())
-}
+crate::short_fns!(
+    pub fn check_start_record_cache(cache: CacheMode) -> Result<()> => { config_error_if!(cache == CacheMode::Disk, "start_record does not work with --cache disk, which notices a changed image only by its length and time; use \
+         --cache ram or none"); Ok(()) } => "Refuses an image cache that a run with [`TrainConfig::start_record`] cannot use. The trainer does that too. A program\ncan ask before it reads a whole dataset for the record.";
+);
 
 /// Checks early what a run with [`TrainConfig::start_record`] needs.
 pub(super) fn check_setup(cfg: &TrainConfig, data: &TrainData, opts: &TrainOptions) -> Result<()> {
@@ -93,14 +78,9 @@ pub(super) fn check_setup(cfg: &TrainConfig, data: &TrainData, opts: &TrainOptio
     Ok(())
 }
 
-/// Removes what names places of this machine: where the dataset, teachers and features are, and where trackers report to.
-fn without_places(train: &mut Value) {
-    for (object, keys) in [("", &["dataset", "trackers"][..]), ("/distill", &["teacher", "vfm_dir"])] {
-        if let Some(o) = train.pointer_mut(object).and_then(Value::as_object_mut) {
-            keys.iter().for_each(|k| drop(o.remove(*k)));
-        }
-    }
-}
+crate::short_fns!(
+    fn without_places(train: &mut Value) => for (object, keys) in [("", &["dataset", "trackers"][..]), ("/distill", &["teacher", "vfm_dir"])] { if let Some(o) = train.pointer_mut(object).and_then(Value::as_object_mut) { keys.iter().for_each(|k| drop(o.remove(*k))); } } => "Removes what names places of this machine: where the dataset, teachers and features are, and where trackers report to.";
+);
 
 /// The number of tensors in a `.folo` file and one SHA-256 over all of them. Unlike the file's own digest it does not
 /// depend on the header, which has the time of writing. In the order of their names, each tensor adds its name, type and
@@ -319,37 +299,9 @@ impl Trainer {
         Ok(())
     }
 
-    fn teacher_files(&self) -> Result<Vec<Named>> {
-        let Some(distill) = self.cfg.distill.as_ref().filter(|d| d.has_teacher()) else {
-            return Ok(Vec::new());
-        };
-        let paths = super::resolve_teachers(&distill.teacher)?;
-        Ok(paths
-            .iter()
-            .zip(self.teacher_sha256())
-            .map(|(p, sha256)| Named { file: file_name(p), sha256 })
-            .collect())
-    }
-
-    /// The files of the cached features, as the loader has them open.
-    fn feature_files(&self) -> Result<Vec<Named>> {
-        let Some(store) = &self.loader.config().vfm else { return Ok(Vec::new()) };
-        let banks = store.dirs().into_iter().zip(store.sha256()?);
-        let files = banks.flat_map(|(dir, [meta, features])| {
-            [("meta.json", meta), ("features.bin", features)]
-                .map(|(f, sha)| Named { file: format!("{}/{f}", file_name(dir)), sha256: hex(&sha) })
-        });
-        Ok(files.collect())
-    }
-
-    /// Which cached features each training image has. That can depend on the folders above the dataset, which are not in
-    /// the record.
-    fn matched_features(&self) -> Value {
-        let Some(slots) = self.loader.vfm_slots() else { return json!(NONE) };
-        let line = |slot: &Option<folo_data::VfmLoc>| {
-            slot.map_or("-\n".into(), |at| format!("{} {}\n", at.bank, at.slot))
-        };
-        let lines: String = slots.iter().map(line).collect();
-        json!({ "images": slots.iter().flatten().count(), "sha256": sha256_hex(lines.as_bytes()) })
-    }
+    crate::short_fns!(
+        fn teacher_files(&self) -> Result<Vec<Named>> => { let Some(distill) = self.cfg.distill.as_ref().filter(|d| d.has_teacher()) else { return Ok(Vec::new()); }; let paths = super::resolve_teachers(&distill.teacher)?; Ok(paths.iter().zip(self.teacher_sha256()).map(|(p, sha256)| Named { file: file_name(p), sha256 }).collect()) };
+        fn feature_files(&self) -> Result<Vec<Named>> => { let Some(store) = &self.loader.config().vfm else { return Ok(Vec::new()) }; let banks = store.dirs().into_iter().zip(store.sha256()?); let files = banks.flat_map(|(dir, [meta, features])| { [("meta.json", meta), ("features.bin", features)].map(|(f, sha)| Named { file: format!("{}/{f}", file_name(dir)), sha256: hex(&sha) }) }); Ok(files.collect()) } => "The files of the cached features, as the loader has them open.";
+        fn matched_features(&self) -> Value => { let Some(slots) = self.loader.vfm_slots() else { return json!(NONE) }; let line = |slot: &Option<folo_data::VfmLoc>| { slot.map_or("-\n".into(), |at| format!("{} {}\n", at.bank, at.slot)) }; let lines: String = slots.iter().map(line).collect(); json!({ "images": slots.iter().flatten().count(), "sha256": sha256_hex(lines.as_bytes()) }) } => "Which cached features each training image has. That can depend on the folders above the dataset, which are not in\nthe record.";
+    );
 }

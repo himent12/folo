@@ -82,28 +82,22 @@ impl CdnConfig {
     }
 }
 
-/// Per-batch Contrastive Denoising Training inputs passed strictly during training.
-pub struct SparseCdnInput<'a> {
-    /// Un-expanded pixel-space ground-truth targets for the batch (`len == B`).
-    pub targets: &'a [ImageTargets],
-    /// CDN group count and noise scales.
-    pub cdn_cfg: CdnConfig,
-    /// Active detection loss configuration (`box_gain`, `cls_gain`, `cls_loss`, `mal_gamma`, `pseudo_*`).
-    pub loss_cfg: &'a LossConfig,
-    /// IoU quality loss gain (applied when `delta_iou` is present).
-    pub iou_loss_gain: f32,
-    /// Scalar weight `sparse_cdn_gain` applied to the returned CDN loss.
-    pub cdn_gain: f32,
-    /// Deterministic per-batch seed (derived from `(seed, epoch, batch_idx, rank)` for bit-exact `--resume`).
-    pub seed: u64,
-}
+crate::pub_structs! {
+    /// Per-batch Contrastive Denoising Training inputs passed strictly during training.
+    pub struct SparseCdnInput<'a> {
+        pub targets: &'a [ImageTargets] => "Un-expanded pixel-space ground-truth targets for the batch (`len == B`).",
+        pub cdn_cfg: CdnConfig => "CDN group count and noise scales.",
+        pub loss_cfg: &'a LossConfig => "Active detection loss configuration (`box_gain`, `cls_gain`, `cls_loss`, `mal_gamma`, `pseudo_*`).",
+        pub iou_loss_gain: f32 => "IoU quality loss gain (applied when `delta_iou` is present).",
+        pub cdn_gain: f32 => "Scalar weight `sparse_cdn_gain` applied to the returned CDN loss.",
+        pub seed: u64 => "Deterministic per-batch seed (derived from `(seed, epoch, batch_idx, rank)` for bit-exact `--resume`).",
+    }
 
-/// Training-only auxiliary supervision and CDN request for [`SparseQueryRefiner::refine_with_train`].
-pub struct SparseTrainContext<'a> {
-    /// Emit intermediate decoder layer dense outputs `x_1 .. x_{L-1}` for deep supervision.
-    pub want_aux_layers: bool,
-    /// Optional Contrastive Denoising Training inputs.
-    pub cdn: Option<SparseCdnInput<'a>>,
+    /// Training-only auxiliary supervision and CDN request for [`SparseQueryRefiner::refine_with_train`].
+    pub struct SparseTrainContext<'a> {
+        pub want_aux_layers: bool => "Emit intermediate decoder layer dense outputs `x_1 .. x_{L-1}` for deep supervision.",
+        pub cdn: Option<SparseCdnInput<'a>> => "Optional Contrastive Denoising Training inputs.",
+    }
 }
 
 /// Deterministically derive a per-batch CDN RNG seed from `(base_seed, epoch, batch_idx, rank)`
@@ -359,16 +353,9 @@ pub(super) fn build_cdn_block_mask(
     Ok(Tensor::from_vec(data, [b, 1, t, t])?.to_device(dev)?)
 }
 
-/// Fill the factored `[B * G, 1, S, S]` within-group padding mask directly into `dst`.
-fn fill_dn_group_mask(dst: &mut [f32], g_eff: usize, max_gt: usize, gt_counts: &[usize]) {
-    let s = 2 * max_gt;
-    dst.fill(CDN_ATTN_MASK_VALUE);
-    for (bi, &n_gt) in gt_counts.iter().enumerate() {
-        for g in 0..g_eff {
-            fill_dn_group_rows(dst, s, (bi * g_eff + g) * s * s, 0, max_gt, n_gt);
-        }
-    }
-}
+crate::short_fns!(
+    fn fill_dn_group_mask(dst: &mut [f32], g_eff: usize, max_gt: usize, gt_counts: &[usize]) => { let s = 2 * max_gt; dst.fill(CDN_ATTN_MASK_VALUE); for (bi, &n_gt) in gt_counts.iter().enumerate() { for g in 0..g_eff { fill_dn_group_rows(dst, s, (bi * g_eff + g) * s * s, 0, max_gt, n_gt); } } } => "Fill the factored `[B * G, 1, S, S]` within-group padding mask directly into `dst`.";
+);
 
 /// Prepare a deterministic batch of paired positive + hard-negative denoising queries on `dev`
 /// using **one single packed host→device upload** and zero-copy contiguous `narrow` + `reshape`

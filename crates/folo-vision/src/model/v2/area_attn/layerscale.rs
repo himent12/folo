@@ -62,26 +62,10 @@ fn check_layerscale_dims(
     eligible.then_some((b, c, h, w, hw, total))
 }
 
-fn try_serial_with_x(x: &Tensor, x_range: Range<usize>, run: impl FnOnce(&[f32])) -> bool {
-    x.with_view(|view| {
-        let Ok(cpu) = view.storage.as_cpu("layerscale") else {
-            return false;
-        };
-        let Ok(data) = cpu.as_f32("layerscale") else {
-            return false;
-        };
-        let Some(xs) = data.get(x_range) else {
-            return false;
-        };
-        run(xs);
-        true
-    })
-}
-
-fn checked_total(b: usize, c: usize, hw: usize, label: &str) -> Option<usize> {
-    let total = b.checked_mul(c).and_then(|bc| bc.checked_mul(hw)).expect(label);
-    (total > 0 && hw > 0).then_some(total)
-}
+crate::short_fns!(
+    fn try_serial_with_x(x: &Tensor, x_range: Range<usize>, run: impl FnOnce(&[f32])) -> bool => x.with_view(|view| { let Ok(cpu) = view.storage.as_cpu("layerscale") else { return false; }; let Ok(data) = cpu.as_f32("layerscale") else { return false; }; let Some(xs) = data.get(x_range) else { return false; }; run(xs); true });
+    fn checked_total(b: usize, c: usize, hw: usize, label: &str) -> Option<usize> => { let total = b.checked_mul(c).and_then(|bc| bc.checked_mul(hw)).expect(label); (total > 0 && hw > 0).then_some(total) };
+);
 
 enum DeltaBuf {
     Owned(Vec<f32>),
@@ -89,24 +73,11 @@ enum DeltaBuf {
 }
 
 impl DeltaBuf {
-    fn from_tensor(delta: Tensor) -> folo_core::Result<Self> {
-        Ok(match delta.try_into_unique_cpu_f32() {
-            Ok(v) => Self::Owned(v),
-            Err(orig) => Self::Snapshotted { buf: folo_core::cpu::snapshot_f32(&orig)?, orig },
-        })
-    }
-
-    fn as_slice(&self) -> &[f32] {
-        match self {
-            Self::Owned(v) | Self::Snapshotted { buf: v, .. } => v,
-        }
-    }
-
-    fn recycle(self) {
-        match self {
-            Self::Owned(v) | Self::Snapshotted { buf: v, .. } => folo_core::cpu::recycle_buffer(v),
-        }
-    }
+    crate::short_fns!(
+        fn from_tensor(delta: Tensor) -> folo_core::Result<Self> => Ok(match delta.try_into_unique_cpu_f32() { Ok(v) => Self::Owned(v), Err(orig) => Self::Snapshotted { buf: folo_core::cpu::snapshot_f32(&orig)?, orig }, });
+        fn as_slice(&self) -> &[f32] => match self { Self::Owned(v) | Self::Snapshotted { buf: v, .. } => v, };
+        fn recycle(self) => match self { Self::Owned(v) | Self::Snapshotted { buf: v, .. } => folo_core::cpu::recycle_buffer(v), };
+    );
 }
 
 /// Try the fused CPU `F32` `no_grad` LayerScale residual with owned `x` and `delta`:
@@ -117,12 +88,9 @@ impl DeltaBuf {
 /// computes in parallel with zero locks and zero allocations, recycling `x`'s buffer afterwards.
 struct PooledF32(Vec<f32>);
 impl Drop for PooledF32 {
-    fn drop(&mut self) {
-        let v = std::mem::take(&mut self.0);
-        if !v.is_empty() {
-            folo_core::cpu::recycle_buffer(v);
-        }
-    }
+    crate::short_fns!(
+        fn drop(&mut self) => { let v = std::mem::take(&mut self.0); if !v.is_empty() { folo_core::cpu::recycle_buffer(v); } };
+    );
 }
 
 pub(super) fn try_layerscale_residual_cpu_owned(

@@ -10,25 +10,10 @@ use crate::loss::{ClsLossKind, LossConfig};
 
 const LEVELS: [(usize, usize); 3] = [(4, 4), (2, 2), (1, 1)];
 
-/// Every staging tensor uploaded for `dn` (not the views of `dn_anchors_and_weight`).
-fn segments(dn: &DnBatch) -> Vec<&Tensor> {
-    let mut v = vec![
-        &dn.dn_box_base,
-        &dn.dn_cls_base,
-        &dn.dn_max_cls,
-        &dn.dn_iou_base,
-        &dn.dn_anchors_and_weight,
-        &dn.gt_boxes,
-        &dn.pos_onehot,
-        &dn.active_mask,
-    ];
-    v.extend(dn.group_mask.as_ref());
-    v
-}
-
-fn distinct_storages(dn: &DnBatch) -> usize {
-    segments(dn).iter().map(|t| t.storage_ptr_id()).collect::<std::collections::HashSet<_>>().len()
-}
+crate::short_fns!(
+    fn segments(dn: &DnBatch) -> Vec<&Tensor> => { let mut v = vec![&dn.dn_box_base, &dn.dn_cls_base, &dn.dn_max_cls, &dn.dn_iou_base, &dn.dn_anchors_and_weight, &dn.gt_boxes, &dn.pos_onehot, &dn.active_mask,]; v.extend(dn.group_mask.as_ref()); v } => "Every staging tensor uploaded for `dn` (not the views of `dn_anchors_and_weight`).";
+    fn distinct_storages(dn: &DnBatch) -> usize => segments(dn).iter().map(|t| t.storage_ptr_id()).collect::<std::collections::HashSet<_>>().len();
+);
 
 #[test]
 fn cdn_staging_falls_back_to_separate_uploads_past_the_storage_limit() {

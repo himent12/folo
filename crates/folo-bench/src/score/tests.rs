@@ -3,30 +3,14 @@
 use super::*;
 use folo_api::BenchPlanCondition;
 
-fn t(class: u32, x1: f32, y1: f32, x2: f32, y2: f32) -> BBox {
-    BBox { class, x1, y1, x2, y2 }
-}
-
-fn d(class: u32, score: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> BenchDetection {
-    BenchDetection { class, score, x1, y1, x2, y2 }
-}
-
-fn sample(truths: Vec<BBox>, detections: Vec<BenchDetection>) -> Sample {
-    Sample { truths, detections }
-}
-
-fn close(a: f32, b: f64) -> bool {
-    a.is_finite() && b.is_finite() && (a as f64 - b).abs() < 1e-6
-}
-
-fn row_truths(n: usize) -> Vec<BBox> {
-    (0..n).map(|i| t(0, i as f32 * 20.0, 0.0, i as f32 * 20.0 + 10.0, 10.0)).collect()
-}
-fn row_dets(n: usize, score: f32, off: f32) -> Vec<BenchDetection> {
-    (0..n)
-        .map(|i| d(0, score, off + i as f32 * 20.0, off, off + i as f32 * 20.0 + 10.0, off + 10.0))
-        .collect()
-}
+crate::short_fns!(
+    fn t(class: u32, x1: f32, y1: f32, x2: f32, y2: f32) -> BBox => BBox { class, x1, y1, x2, y2 };
+    fn d(class: u32, score: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> BenchDetection => BenchDetection { class, score, x1, y1, x2, y2 };
+    fn sample(truths: Vec<BBox>, detections: Vec<BenchDetection>) -> Sample => Sample { truths, detections };
+    fn close(a: f32, b: f64) -> bool => a.is_finite() && b.is_finite() && (a as f64 - b).abs() < 1e-6;
+    fn row_truths(n: usize) -> Vec<BBox> => (0..n).map(|i| t(0, i as f32 * 20.0, 0.0, i as f32 * 20.0 + 10.0, 10.0)).collect();
+    fn row_dets(n: usize, score: f32, off: f32) -> Vec<BenchDetection> => (0..n).map(|i| d(0, score, off + i as f32 * 20.0, off, off + i as f32 * 20.0 + 10.0, off + 10.0)).collect();
+);
 fn three_images() -> Vec<Sample> {
     vec![
         sample(
@@ -48,29 +32,11 @@ fn three_images() -> Vec<Sample> {
     ]
 }
 
-fn all_right(n: usize) -> Vec<Sample> {
-    vec![sample(row_truths(n), row_dets(n, 0.8, 0.0))]
-}
-
-fn plan(conditions: &[(&str, &[u8], f32)]) -> BenchPlan {
-    BenchPlan {
-        conditions: conditions
-            .iter()
-            .map(|&(c, s, w)| BenchPlanCondition {
-                condition: c.into(),
-                severities: s.to_vec(),
-                weight: w,
-                why: None,
-            })
-            .collect(),
-        rationale: None,
-        designed_by: None,
-    }
-}
-
-fn m(map50_95: f32) -> Map {
-    Map { map50: map50_95 + 0.1, map50_95 }
-}
+crate::short_fns!(
+    fn all_right(n: usize) -> Vec<Sample> => vec![sample(row_truths(n), row_dets(n, 0.8, 0.0))];
+    fn plan(conditions: &[(&str, &[u8], f32)]) -> BenchPlan => BenchPlan { conditions: conditions.iter().map(|&(c, s, w)| BenchPlanCondition { condition: c.into(), severities: s.to_vec(), weight: w, why: None, }).collect(), rationale: None, designed_by: None, };
+    fn m(map50_95: f32) -> Map => Map { map50: map50_95 + 0.1, map50_95 };
+);
 
 #[test]
 fn hand_worked_definitions_and_total_score() {

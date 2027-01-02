@@ -77,14 +77,10 @@ fn cached_device_taps(
     Ok((cached.prefilters.clone(), cached.offsets.clone(), cached.tensor.clone()))
 }
 
-/// `[B, 3, H, W]` network input (`0..1`) of `imgs` letterboxed with `boxes`, built on the host.
-pub fn letterbox_on_host(imgs: &[Image], boxes: &[Letterbox]) -> Result<Tensor> {
-    letterbox_on_host_views(&image_views(imgs), boxes)
-}
-
-fn image_views(imgs: &[Image]) -> Vec<ImageView<'_>> {
-    imgs.iter().map(ImageView::from).collect()
-}
+crate::short_fns!(
+    pub fn letterbox_on_host(imgs: &[Image], boxes: &[Letterbox]) -> Result<Tensor> => letterbox_on_host_views(&image_views(imgs), boxes) => "`[B, 3, H, W]` network input (`0..1`) of `imgs` letterboxed with `boxes`, built on the host.";
+    fn image_views(imgs: &[Image]) -> Vec<ImageView<'_>> => imgs.iter().map(ImageView::from).collect();
+);
 
 pub(super) fn letterbox_on_host_views(imgs: &[ImageView<'_>], boxes: &[Letterbox]) -> Result<Tensor> {
     let [w, h] = check_letterbox(imgs, boxes)?;
@@ -96,52 +92,13 @@ pub(super) fn letterbox_on_host_views(imgs: &[ImageView<'_>], boxes: &[Letterbox
     Ok(Tensor::from_vec(input, [imgs.len(), 3, h as usize, w as usize])?)
 }
 
-/// Packed `[B, H, W]` `u32` `[R, G, B, 0]` letterbox canvases for the direct `u8` CPU int8 stem.
-pub(super) fn letterbox_on_host_rgb0(
-    imgs: &[ImageView<'_>],
-    boxes: &[Letterbox],
-) -> Result<(Vec<u32>, usize, usize)> {
-    let [w, h] = check_letterbox(imgs, boxes)?;
-    let plane = (w * h) as usize;
-    let mut out = folo_core::cpu::q8::alloc(imgs.len(), 4, plane);
-    out[..imgs.len() * plane].par_chunks_mut(plane).zip(imgs.par_iter().zip(boxes)).for_each(
-        |(dst, (img, lb))| {
-            img.letterbox_rgb0(lb, dst);
-        },
-    );
-    Ok((out, h as usize, w as usize))
-}
-
-/// [`letterbox_on_host`] on `device` from raw `u8` images (`None` when the device has no letterbox kernel).
-pub fn letterbox_on_device(imgs: &[Image], boxes: &[Letterbox], device: Device) -> Result<Option<Tensor>> {
-    letterbox_on_device_as(imgs, boxes, device, DType::F32)
-}
-
-/// [`letterbox_on_device`] writing a canvas of `dtype` (`F16` for half-precision inference).
-pub fn letterbox_on_device_as(
-    imgs: &[Image],
-    boxes: &[Letterbox],
-    device: Device,
-    dtype: DType,
-) -> Result<Option<Tensor>> {
-    letterbox_on_device_views(&image_views(imgs), boxes, device, dtype)
-}
-
-pub(super) fn letterbox_on_device_views(
-    imgs: &[ImageView<'_>],
-    boxes: &[Letterbox],
-    device: Device,
-    dtype: DType,
-) -> Result<Option<Tensor>> {
-    let _ = check_letterbox(imgs, boxes)?;
-    let dev_imgs = upload_images(imgs, device)?;
-    sample_uploaded(&dev_imgs, imgs, boxes, device, dtype, false)
-}
-
-pub(crate) fn upload_images_on_device(imgs: &[&Image], device: Device) -> Result<Vec<Tensor>> {
-    let views: Vec<_> = imgs.iter().map(|&img| img.into()).collect();
-    upload_images(&views, device)
-}
+crate::short_fns!(
+    pub(super) fn letterbox_on_host_rgb0(imgs: &[ImageView<'_>], boxes: &[Letterbox],) -> Result<(Vec<u32>, usize, usize)> => { let [w, h] = check_letterbox(imgs, boxes)?; let plane = (w * h) as usize; let mut out = folo_core::cpu::q8::alloc(imgs.len(), 4, plane); out[..imgs.len() * plane].par_chunks_mut(plane).zip(imgs.par_iter().zip(boxes)).for_each(|(dst, (img, lb))| { img.letterbox_rgb0(lb, dst); },); Ok((out, h as usize, w as usize)) } => "Packed `[B, H, W]` `u32` `[R, G, B, 0]` letterbox canvases for the direct `u8` CPU int8 stem.";
+    pub fn letterbox_on_device(imgs: &[Image], boxes: &[Letterbox], device: Device) -> Result<Option<Tensor>> => letterbox_on_device_as(imgs, boxes, device, DType::F32) => "[`letterbox_on_host`] on `device` from raw `u8` images (`None` when the device has no letterbox kernel).";
+    pub fn letterbox_on_device_as(imgs: &[Image], boxes: &[Letterbox], device: Device, dtype: DType,) -> Result<Option<Tensor>> => letterbox_on_device_views(&image_views(imgs), boxes, device, dtype) => "[`letterbox_on_device`] writing a canvas of `dtype` (`F16` for half-precision inference).";
+    pub(super) fn letterbox_on_device_views(imgs: &[ImageView<'_>], boxes: &[Letterbox], device: Device, dtype: DType,) -> Result<Option<Tensor>> => { let _ = check_letterbox(imgs, boxes)?; let dev_imgs = upload_images(imgs, device)?; sample_uploaded(&dev_imgs, imgs, boxes, device, dtype, false) };
+    pub(crate) fn upload_images_on_device(imgs: &[&Image], device: Device) -> Result<Vec<Tensor>> => { let views: Vec<_> = imgs.iter().map(|&img| img.into()).collect(); upload_images(&views, device) };
+);
 
 pub(super) fn sample_uploaded(
     dev_imgs: &[Tensor],
@@ -238,11 +195,9 @@ fn upload_images(imgs: &[ImageView<'_>], device: Device) -> Result<Vec<Tensor>> 
     Ok(out)
 }
 
-/// Whether an upload of `total` bytes is copied on the calling thread. Pixels that are converted on the way cost more
-/// per byte, so they go to the pool.
-fn copies_here(total: usize, imgs: &[ImageView<'_>]) -> bool {
-    total <= COPY_HERE_MAX && imgs.iter().all(ImageView::is_packed_rgb)
-}
+crate::short_fns!(
+    fn copies_here(total: usize, imgs: &[ImageView<'_>]) -> bool => total <= COPY_HERE_MAX && imgs.iter().all(ImageView::is_packed_rgb) => "Whether an upload of `total` bytes is copied on the calling thread. Pixels that are converted on the way cost more\nper byte, so they go to the pool.";
+);
 
 /// Calls `fill` with every part of `dst` and its offset: `here` on the calling thread, otherwise in chunks on the pool.
 /// If the first chunk takes `slow` or longer, the pool gets the rest, because more threads may write faster.

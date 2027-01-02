@@ -248,28 +248,9 @@ impl TrackerSet {
 }
 
 impl Trainer {
-    /// Record the run with `tracker` too. Call it before [`Trainer::run`].
-    pub fn add_tracker(&mut self, tracker: Box<dyn TrainTracker>) {
-        self.emitter.trackers.get_or_insert_with(TrackerSet::new).add(tracker);
-    }
-
-    /// Tell the trackers which run the next `running` status starts.
-    pub(super) fn describe_run_to_trackers(&mut self) {
-        if let Some(t) = &mut self.emitter.trackers {
-            t.run = Some(RunInfo {
-                name: self.cfg.name.clone(),
-                arch: self.model.arch(),
-                epochs: self.cfg.epochs,
-                completed_epochs: self.epoch,
-            });
-        }
-    }
-
-    /// Keep what the `epoch` event does not have. The event can reach the trackers after the next epoch has begun.
-    pub(super) fn stage_epoch_for_trackers(&mut self) {
-        if let Some(t) = &mut self.emitter.trackers {
-            let lr = self.opt.groups().iter().map(|g| g.lr).collect();
-            t.staged.push((self.epoch, lr, t.started.elapsed().as_secs_f64()));
-        }
-    }
+    crate::short_fns!(
+        pub fn add_tracker(&mut self, tracker: Box<dyn TrainTracker>) => { self.emitter.trackers.get_or_insert_with(TrackerSet::new).add(tracker); } => "Record the run with `tracker` too. Call it before [`Trainer::run`].";
+        pub(super) fn describe_run_to_trackers(&mut self) => if let Some(t) = &mut self.emitter.trackers { t.run = Some(RunInfo { name: self.cfg.name.clone(), arch: self.model.arch(), epochs: self.cfg.epochs, completed_epochs: self.epoch, }); } => "Tell the trackers which run the next `running` status starts.";
+        pub(super) fn stage_epoch_for_trackers(&mut self) => if let Some(t) = &mut self.emitter.trackers { let lr = self.opt.groups().iter().map(|g| g.lr).collect(); t.staged.push((self.epoch, lr, t.started.elapsed().as_secs_f64())); } => "Keep what the `epoch` event does not have. The event can reach the trackers after the next epoch has begun.";
+    );
 }

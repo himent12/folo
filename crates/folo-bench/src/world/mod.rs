@@ -92,15 +92,9 @@ pub trait WorldEntry {
     }
 }
 
-/// Creates an environment matching `ctx`, resets with `ctx.episode_seed`, and replays `ctx.prefix_actions`.
-pub(crate) fn replay_env(ctx: &WorldRolloutContext) -> std::result::Result<Box<dyn Environment>, String> {
-    let mut env = create_env(&ctx.env_name, ctx.env_config.clone()).map_err(|e| e.to_string())?;
-    env.reset(ctx.episode_seed);
-    for action in &ctx.prefix_actions {
-        env.step(action);
-    }
-    Ok(env)
-}
+crate::short_fns!(
+    pub(crate) fn replay_env(ctx: &WorldRolloutContext) -> std::result::Result<Box<dyn Environment>, String> => { let mut env = create_env(&ctx.env_name, ctx.env_config.clone()).map_err(|e| e.to_string())?; env.reset(ctx.episode_seed); for action in &ctx.prefix_actions { env.step(action); } Ok(env) } => "Creates an environment matching `ctx`, resets with `ctx.episode_seed`, and replays `ctx.prefix_actions`.";
+);
 
 macro_rules! impl_sim_world_entry {
     ($ty:ident, reset: |$rs:ident, $ctx:ident| $rbody:block, step: |$ss:ident, $act:ident| $sbody:block, fork: |$fs:ident, $env:ident| $fbody:expr) => {
@@ -164,19 +158,10 @@ impl WorldEntry for CopyLastEntry {
         fn name(&self) -> &str => &self.name;
         fn fork(&self) -> Option<Box<dyn WorldEntry>> => Some(Box::new(self.clone()));
     );
-    fn reset(&mut self, ctx: &WorldRolloutContext) -> Result<()> {
-        self.last_frame = Some(ctx.context_frames.last().cloned().ok_or_else(|| {
-            WorldBenchError::Entry("CopyLastEntry::reset received empty context_frames".into())
-        })?);
-        Ok(())
-    }
-    fn step(&mut self, _action: &Action) -> Result<WorldStepPrediction> {
-        let frame = self
-            .last_frame
-            .clone()
-            .ok_or_else(|| WorldBenchError::Entry("CopyLastEntry::step called before reset".into()))?;
-        Ok(WorldStepPrediction { frame, reward: Some(0.0), done: Some(DoneFlag::Running) })
-    }
+    crate::short_fns!(
+        fn reset(&mut self, ctx: &WorldRolloutContext) -> Result<()> => { self.last_frame = Some(ctx.context_frames.last().cloned().ok_or_else(|| { WorldBenchError::Entry("CopyLastEntry::reset received empty context_frames".into()) })?); Ok(()) };
+        fn step(&mut self, _action: &Action) -> Result<WorldStepPrediction> => { let frame = self.last_frame.clone().ok_or_else(|| WorldBenchError::Entry("CopyLastEntry::step called before reset".into()))?; Ok(WorldStepPrediction { frame, reward: Some(0.0), done: Some(DoneFlag::Running) }) };
+    );
 }
 
 /// Diagnostic baseline that simulates real physics but ignores incoming actions (always applies the action
@@ -212,18 +197,9 @@ pub struct NoisyOracleEntry {
     rng: Rng,
 }
 impl NoisyOracleEntry {
-    /// Creates a perturbed oracle entry with symmetric integer RGB noise in `[-pixel_noise, +pixel_noise]`.
-    pub fn new(seed: u64, pixel_noise: u8) -> Self {
-        Self {
-            name: format!("noisy-oracle-{pixel_noise}"),
-            seed,
-            pixel_noise,
-            emit_reward: true,
-            emit_done: true,
-            env: None,
-            rng: Rng::new(seed),
-        }
-    }
+    crate::short_fns!(
+        pub fn new(seed: u64, pixel_noise: u8) -> Self => Self { name: format!("noisy-oracle-{pixel_noise}"), seed, pixel_noise, emit_reward: true, emit_done: true, env: None, rng: Rng::new(seed), } => "Creates a perturbed oracle entry with symmetric integer RGB noise in `[-pixel_noise, +pixel_noise]`.";
+    );
     crate::short_fns!(pub fn with_heads(mut self, emit_reward: bool, emit_done: bool) -> Self => { (self.emit_reward, self.emit_done) = (emit_reward, emit_done); self } => "Configures whether reward and done predictions are emitted (`false` tests optional Axis 4 omission).";);
 }
 impl_sim_world_entry!(NoisyOracleEntry,

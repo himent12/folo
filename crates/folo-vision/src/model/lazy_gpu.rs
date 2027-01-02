@@ -42,64 +42,35 @@ pub(crate) type SitePart = (Tensor, Tensor, Tensor, usize, f32, usize);
 /// Tags the planned device side's key apart from the forward's ([`FoloModel::forward`]).
 const SITES_PLAN: u64 = 1;
 
-/// True when `device` is backed by a DX12 software adapter (Windows WARP / `Microsoft Basic Render Driver`),
-/// whose runtime (`d3d10warp.dll`) hits `STATUS_ACCESS_VIOLATION` in the GPU site kernels; callers keep DX12
-/// software adapters on the dense path while leaving hardware GPUs and non-DX12 software adapters unchanged.
-pub(crate) fn is_dx12_software_adapter(device: Device) -> bool {
-    !device.is_cpu()
-        && folo_gpu::context_for(device).is_some_and(|c| {
-            let s = c.summary();
-            s.device_type == "Cpu" && s.backend == "Dx12"
-        })
-}
+crate::short_fns!(
+    pub(crate) fn is_dx12_software_adapter(device: Device) -> bool => !device.is_cpu() && folo_gpu::context_for(device).is_some_and(|c| { let s = c.summary(); s.device_type == "Cpu" && s.backend == "Dx12" }) => "True when `device` is backed by a DX12 software adapter (Windows WARP / `Microsoft Basic Render Driver`),\nwhose runtime (`d3d10warp.dll`) hits `STATUS_ACCESS_VIOLATION` in the GPU site kernels; callers keep DX12\nsoftware adapters on the dense path while leaving hardware GPUs and non-DX12 software adapters unchanged.";
+);
 
 /// Candidate slots per image of the P3, P4 and P5 levels (at most the level's pixels). At `conf = 0.25` over COCO
 /// val2017 with the published weights the most any image has is far below (docs/notes/hill/r3-lazy-head.md); the
 /// slots past an image's candidates cost a workgroup that returns at once.
 pub const GPU_SITE_SLOTS: [usize; 3] = [1024, 512, 512];
 
-/// `c` (a fused `Conv` block) at the sites `sites` ([`Tensor::conv2d_act_sites`]); `None` when the device has no
-/// kernel for it.
-fn conv_sites(c: &ConvBnAct, x: &Tensor, sites: &Tensor, to_map: bool) -> Result<Option<Tensor>> {
-    debug_assert!(c.is_fused(), "candidate-first prediction needs a fused model");
-    let p = c.conv.config().params();
-    Ok(x.conv2d_act_sites(&c.conv.weight, c.conv.bias.as_ref(), &p, c.act.unary_op(), sites, to_map)?)
-}
-
-pub(crate) fn device_cache_key(dev: Device) -> u64 {
-    match dev {
-        Device::Cpu => 0,
-        Device::Gpu(id) => (id as u64) + 1,
-    }
-}
+crate::short_fns!(
+    fn conv_sites(c: &ConvBnAct, x: &Tensor, sites: &Tensor, to_map: bool) -> Result<Option<Tensor>> => { debug_assert!(c.is_fused(), "candidate-first prediction needs a fused model"); let p = c.conv.config().params(); Ok(x.conv2d_act_sites(&c.conv.weight, c.conv.bias.as_ref(), &p, c.act.unary_op(), sites, to_map)?) } => "`c` (a fused `Conv` block) at the sites `sites` ([`Tensor::conv2d_act_sites`]); `None` when the device has no\nkernel for it.";
+    pub(crate) fn device_cache_key(dev: Device) -> u64 => match dev { Device::Cpu => 0, Device::Gpu(id) => (id as u64) + 1, };
+);
 
 /// Static cache namespace inside [`folo_gpu::GpuContext`] for DFL moment bins.
 const BINS_NS: u8 = 3;
 
-/// [`moment_bins`] on `dev`, cached per registered GPU context, device ordinal, and `reg_max` (reclaimed on
-/// `release_memory()`): a planned call reads it (listed with the model's tensors) instead of uploading it.
-pub(crate) fn device_bins(dev: Device, rm: usize) -> Result<Tensor> {
-    let Some(ctx) = folo_gpu::context_for(dev) else { return Ok(moment_bins(rm)?.to_device(dev)?) };
-    let cached = ctx.cached_static_value(BINS_NS, &[device_cache_key(dev), rm as u64], 8, || {
-        Ok::<Tensor, folo_nn::Error>(moment_bins(rm)?.to_device(dev)?)
-    })?;
-    Ok((*cached).clone())
-}
+crate::short_fns!(
+    pub(crate) fn device_bins(dev: Device, rm: usize) -> Result<Tensor> => { let Some(ctx) = folo_gpu::context_for(dev) else { return Ok(moment_bins(rm)?.to_device(dev)?) }; let cached = ctx.cached_static_value(BINS_NS, &[device_cache_key(dev), rm as u64], 8, || { Ok::<Tensor, folo_nn::Error>(moment_bins(rm)?.to_device(dev)?) })?; Ok((*cached).clone()) } => "[`moment_bins`] on `dev`, cached per registered GPU context, device ordinal, and `reg_max` (reclaimed on\n`release_memory()`): a planned call reads it (listed with the model's tensors) instead of uploading it.";
+);
 
 /// Static cache namespace inside [`folo_gpu::GpuContext`] for decode constants.
 const DECODE_CONSTS_NS: u8 = 1;
 /// Maximum number of `(device, anchors, reg_max)` decode-constant tensors kept cached per GPU context.
 const DECODE_CONSTS_CACHE_CAP: usize = 16;
 
-fn build_decode_consts(anchors: &Anchors, rm: usize) -> Vec<f32> {
-    let a = anchors.len();
-    let mut consts = Vec::with_capacity(3 * a + rm);
-    consts.extend(anchors.points.iter().map(|p| p[0]));
-    consts.extend(anchors.points.iter().map(|p| p[1]));
-    consts.extend_from_slice(&anchors.strides);
-    consts.extend((0..rm).map(|i| i as f32));
-    consts
-}
+crate::short_fns!(
+    fn build_decode_consts(anchors: &Anchors, rm: usize) -> Vec<f32> => { let a = anchors.len(); let mut consts = Vec::with_capacity(3 * a + rm); consts.extend(anchors.points.iter().map(|p| p[0])); consts.extend(anchors.points.iter().map(|p| p[1])); consts.extend_from_slice(&anchors.strides); consts.extend((0..rm).map(|i| i as f32)); consts };
+);
 
 const UNIFORM_KEY_MAX_LEVELS: usize = 6;
 
@@ -111,13 +82,9 @@ pub(crate) enum DecodeConstsKey {
 }
 
 impl DecodeConstsKey {
-    #[inline]
-    pub(crate) fn as_slice(&self) -> &[u64] {
-        match self {
-            Self::Uniform { words, len } => &words[..*len],
-            Self::Full(v) => v.as_slice(),
-        }
-    }
+    crate::short_fns!(
+        #[inline] pub(crate) fn as_slice(&self) -> &[u64] => match self { Self::Uniform { words, len } => &words[..*len], Self::Full(v) => v.as_slice(), };
+    );
 }
 
 pub(crate) fn decode_consts_key(dev: Device, anchors: &Anchors, rm: usize) -> DecodeConstsKey {
@@ -162,13 +129,9 @@ pub(crate) fn device_decode_consts(dev: Device, anchors: &Anchors, rm: usize) ->
     Ok((*cached).clone())
 }
 
-/// Cached `[3, A]` anchors tensor (`anchor_x, anchor_y, stride`) on `dev`, sliced zero-copy from
-/// [`device_decode_consts`].
-pub(crate) fn device_anchors_tensor(dev: Device, anchors: &Anchors, rm: usize) -> Result<Tensor> {
-    let a = anchors.len();
-    let consts = device_decode_consts(dev, anchors, rm)?;
-    Ok(consts.narrow(0, 0, 3 * a)?.reshape([3, a])?)
-}
+crate::short_fns!(
+    pub(crate) fn device_anchors_tensor(dev: Device, anchors: &Anchors, rm: usize) -> Result<Tensor> => { let a = anchors.len(); let consts = device_decode_consts(dev, anchors, rm)?; Ok(consts.narrow(0, 0, 3 * a)?.reshape([3, a])?) } => "Cached `[3, A]` anchors tensor (`anchor_x, anchor_y, stride`) on `dev`, sliced zero-copy from\n[`device_decode_consts`].";
+);
 
 /// Shared tail of `sites_on_device` for both `FoloModel` and [`super::v2::FoloV2Model`]: decodes site boxes
 /// into candidate records, packing optional DFL moments/entropy inline inside the single-pass decode kernel
@@ -239,15 +202,9 @@ pub(crate) fn pack_site_records(
     Ok(Some(result))
 }
 
-/// Stride of global `anchor` from per-level `(cap, stride, start)` layout.
-fn stride_of(layout: &[(usize, f32, usize)], anchor: usize) -> f32 {
-    for w in layout.windows(2) {
-        if anchor < w[1].2 {
-            return w[0].1;
-        }
-    }
-    layout.last().map_or(0.0, |l| l.1)
-}
+crate::short_fns!(
+    fn stride_of(layout: &[(usize, f32, usize)], anchor: usize) -> f32 => { for w in layout.windows(2) { if anchor < w[1].2 { return w[0].1; } } layout.last().map_or(0.0, |l| l.1) } => "Stride of global `anchor` from per-level `(cap, stride, start)` layout.";
+);
 
 /// Shared 3-level GPU site runner for `FoloModel` and [`super::v2::FoloV2Model`].
 #[allow(clippy::too_many_arguments)]

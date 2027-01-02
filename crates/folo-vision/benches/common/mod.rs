@@ -23,15 +23,41 @@ use folo_vision::{Detection, Xyxy};
 #[path = "../../tests/common/detections.rs"]
 pub mod detections;
 
-pub fn env<T: FromStr>(name: &str, default: T) -> T {
-    std::env::var(name).ok().and_then(|s| s.parse().ok()).unwrap_or(default)
+/// Compact one-line function/method definitions for benchmark binaries.
+#[allow(unused_macros)]
+macro_rules! short_fns {
+    () => {};
+    ($(#[$m:meta])* $vis:vis const fn $name:ident($($args:tt)*) $(-> $ret:ty)? => $body:expr $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $(#[$m])* $vis const fn $name($($args)*) $(-> $ret)? { $body }
+        crate::common::short_fns!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis fn $name:ident($($args:tt)*) $(-> $ret:ty)? => $body:expr $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $(#[$m])* $vis fn $name($($args)*) $(-> $ret)? { $body }
+        crate::common::short_fns!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis fn $name:ident < $($rest:tt)*) => {
+        crate::common::short_fns!(@gen [$(#[$m])*] [$vis] [$name] [] $($rest)*);
+    };
+    (@gen [$($m:tt)*] [$vis:vis] [$name:ident] [$($g:tt)*] > ($($args:tt)*) $(-> $ret:ty)? => $body:expr $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $($m)* $vis fn $name<$($g)*>($($args)*) $(-> $ret)? { $body }
+        crate::common::short_fns!($($rest)*);
+    };
+    (@gen [$($m:tt)*] [$vis:vis] [$name:ident] [$($g:tt)*] >> ($($args:tt)*) $(-> $ret:ty)? => $body:expr $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $($m)* $vis fn $name<$($g)* >>($($args)*) $(-> $ret)? { $body }
+        crate::common::short_fns!($($rest)*);
+    };
+    (@gen $m:tt $vis:tt $name:tt [$($g:tt)*] $t:tt $($rest:tt)*) => {
+        crate::common::short_fns!(@gen $m $vis $name [$($g)* $t] $($rest)*);
+    };
 }
-pub fn env_opt<T: FromStr>(name: &str) -> Option<T> {
-    std::env::var(name).ok().and_then(|s| s.parse().ok())
-}
-pub fn env_str(name: &str, default: &str) -> String {
-    std::env::var(name).unwrap_or_else(|_| default.into())
-}
+#[allow(unused_imports)]
+pub(crate) use short_fns;
+
+crate::common::short_fns!(
+    pub fn env<T: FromStr>(name: &str, default: T) -> T => std::env::var(name).ok().and_then(|s| s.parse().ok()).unwrap_or(default);
+    pub fn env_opt<T: FromStr>(name: &str) -> Option<T> => std::env::var(name).ok().and_then(|s| s.parse().ok());
+    pub fn env_str(name: &str, default: &str) -> String => std::env::var(name).unwrap_or_else(|_| default.into());
+);
 pub fn env_strict<T: FromStr>(name: &str, default: &str) -> T
 where
     T::Err: std::fmt::Debug,
@@ -47,120 +73,36 @@ where
 {
     env_list(name, default).iter().map(|s| s.parse().expect(name)).collect()
 }
-pub fn env_flag(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|v| v != "0" && !v.is_empty())
-}
-pub fn env_weights_images(skip_msg: &str) -> Option<(String, String)> {
-    match (env_opt::<String>("FOLO_BENCH_WEIGHTS"), env_opt::<String>("FOLO_BENCH_IMAGES")) {
-        (Some(w), Some(d)) => Some((w, d)),
-        _ => {
-            println!("{skip_msg}");
-            None
-        }
-    }
-}
-
-pub fn ms(d: Duration) -> f64 {
-    d.as_secs_f64() * 1e3
-}
-pub fn mib(b: u64) -> f64 {
-    b as f64 / (1 << 20) as f64
-}
-pub fn hash_of<T: Hash + ?Sized>(v: &T) -> u64 {
-    let mut h = DefaultHasher::new();
-    v.hash(&mut h);
-    h.finish()
-}
-pub fn dets_digest(images: &[Vec<Detection>]) -> u64 {
-    let mut h = DefaultHasher::new();
-    for d in images {
-        detections::det_bits(d).hash(&mut h);
-    }
-    h.finish()
-}
+crate::common::short_fns!(
+    pub fn env_flag(name: &str) -> bool => std::env::var(name).is_ok_and(|v| v != "0" && !v.is_empty());
+    pub fn env_weights_images(skip_msg: &str) -> Option<(String, String)> => match (env_opt::<String>("FOLO_BENCH_WEIGHTS"), env_opt::<String>("FOLO_BENCH_IMAGES")) { (Some(w), Some(d)) => Some((w, d)), _ => { println!("{skip_msg}"); None } };
+    pub fn ms(d: Duration) -> f64 => d.as_secs_f64() * 1e3;
+    pub fn mib(b: u64) -> f64 => b as f64 / (1 << 20) as f64;
+    pub fn hash_of<T: Hash + ?Sized>(v: &T) -> u64 => { let mut h = DefaultHasher::new(); v.hash(&mut h); h.finish() };
+    pub fn dets_digest(images: &[Vec<Detection>]) -> u64 => { let mut h = DefaultHasher::new(); for d in images { detections::det_bits(d).hash(&mut h); } h.finish() };
+);
 
 pub struct Stats {
     pub median: f64,
     pub p90: f64,
     pub min: f64,
 }
-pub fn stats_dur(t: Vec<Duration>) -> Stats {
-    stats_f64(&mut t.into_iter().map(ms).collect::<Vec<_>>())
-}
-pub fn stats_f64(v: &mut [f64]) -> Stats {
-    v.sort_by(f64::total_cmp);
-    Stats { median: v[v.len() / 2], p90: v[(v.len() * 9 / 10).min(v.len() - 1)], min: v[0] }
-}
-pub fn median(v: &mut [f64]) -> f64 {
-    if v.is_empty() { 0.0 } else { pct(v, 0.5) }
-}
-pub fn pct(v: &mut [f64], p: f64) -> f64 {
-    if v.is_empty() {
-        return f64::NAN;
-    }
-    v.sort_by(f64::total_cmp);
-    v[((v.len() as f64 * p) as usize).min(v.len() - 1)]
-}
-pub fn pct_ref(v: &[f64], p: f64) -> f64 {
-    pct(&mut v.to_vec(), p)
-}
-pub fn quantile_usize(v: &mut [usize], q: f64) -> usize {
-    v.sort_unstable();
-    v[((v.len() as f64 * q) as usize).min(v.len() - 1)]
-}
-pub fn range_summary(v: &[f64]) -> String {
-    if v.is_empty() {
-        return "NaN (inf-0.000)".into();
-    }
-    let mut s = v.to_vec();
-    s.sort_by(f64::total_cmp);
-    format!("{:.3} ({:.3}-{:.3})", s[s.len() / 2], s[0], s[s.len() - 1])
-}
-
-pub fn time_ms<T>(warm: usize, iters: usize, f: impl FnMut() -> T) -> Stats {
-    time_ms_last(warm, iters, f).0
-}
-pub fn time_ms_last<T>(warm: usize, iters: usize, mut f: impl FnMut() -> T) -> (Stats, T) {
-    (0..warm).for_each(|_| drop(black_box(f())));
-    let (mut times, mut last) = (Vec::with_capacity(iters), None);
-    for _ in 0..iters {
-        drop(last.take());
-        let t0 = Instant::now();
-        let r = black_box(f());
-        times.push(ms(t0.elapsed()));
-        last = Some(r);
-    }
-    (stats_f64(&mut times), last.expect("iters >= 1"))
-}
-pub fn bench_med_min<T>(name: &str, iters: usize, f: impl FnMut() -> T) {
-    let s = time_ms(1, iters, f);
-    println!("{name:<52} median {:>9.3} ms   min {:>9.3} ms   ({iters} iters)", s.median, s.min);
-}
-pub fn bench_bits<T>(name: &str, iters: usize, digest: impl Fn(&T) -> u64, f: impl FnMut() -> T) {
-    let (s, last) = time_ms_last(1, iters, f);
-    println!("{name:<52} median {:>9.3} ms   min {:>9.3} ms   bits {:016x}", s.median, s.min, digest(&last));
-}
-pub fn bench_med_p90_min<T>(name: &str, iters: usize, f: impl FnMut() -> T) {
-    let s = time_ms(3, iters, f);
-    println!(
-        "{name:<44} median {:>8.2} ms   p90 {:>8.2} ms   min {:>8.2} ms   ({iters} iters)",
-        s.median, s.p90, s.min
-    );
-}
-
-pub fn gpu_init(what: &str) -> Option<(Device, GpuContext)> {
-    match folo_gpu::init() {
-        Ok(d) => Some((d, GpuContext::shared().expect("context"))),
-        Err(e) => {
-            println!("no GPU adapter ({e}); nothing to {what}");
-            None
-        }
-    }
-}
-pub fn gpu_banner(prefix: &str, ctx: &GpuContext) {
-    let s = ctx.summary();
-    println!("{prefix} on {} ({}, driver {})", s.name, s.backend, s.driver);
-}
+crate::common::short_fns!(
+    pub fn stats_dur(t: Vec<Duration>) -> Stats => stats_f64(&mut t.into_iter().map(ms).collect::<Vec<_>>());
+    pub fn stats_f64(v: &mut [f64]) -> Stats => { v.sort_by(f64::total_cmp); Stats { median: v[v.len() / 2], p90: v[(v.len() * 9 / 10).min(v.len() - 1)], min: v[0] } };
+    pub fn median(v: &mut [f64]) -> f64 => if v.is_empty() { 0.0 } else { pct(v, 0.5) };
+    pub fn pct(v: &mut [f64], p: f64) -> f64 => { if v.is_empty() { return f64::NAN; } v.sort_by(f64::total_cmp); v[((v.len() as f64 * p) as usize).min(v.len() - 1)] };
+    pub fn pct_ref(v: &[f64], p: f64) -> f64 => pct(&mut v.to_vec(), p);
+    pub fn quantile_usize(v: &mut [usize], q: f64) -> usize => { v.sort_unstable(); v[((v.len() as f64 * q) as usize).min(v.len() - 1)] };
+    pub fn range_summary(v: &[f64]) -> String => { if v.is_empty() { return "NaN (inf-0.000)".into(); } let mut s = v.to_vec(); s.sort_by(f64::total_cmp); format!("{:.3} ({:.3}-{:.3})", s[s.len() / 2], s[0], s[s.len() - 1]) };
+    pub fn time_ms<T>(warm: usize, iters: usize, f: impl FnMut() -> T) -> Stats => time_ms_last(warm, iters, f).0;
+    pub fn time_ms_last<T>(warm: usize, iters: usize, mut f: impl FnMut() -> T) -> (Stats, T) => { (0..warm).for_each(|_| drop(black_box(f()))); let (mut times, mut last) = (Vec::with_capacity(iters), None); for _ in 0..iters { drop(last.take()); let t0 = Instant::now(); let r = black_box(f()); times.push(ms(t0.elapsed())); last = Some(r); } (stats_f64(&mut times), last.expect("iters >= 1")) };
+    pub fn bench_med_min<T>(name: &str, iters: usize, f: impl FnMut() -> T) => { let s = time_ms(1, iters, f); println!("{name:<52} median {:>9.3} ms   min {:>9.3} ms   ({iters} iters)", s.median, s.min); };
+    pub fn bench_bits<T>(name: &str, iters: usize, digest: impl Fn(&T) -> u64, f: impl FnMut() -> T) => { let (s, last) = time_ms_last(1, iters, f); println!("{name:<52} median {:>9.3} ms   min {:>9.3} ms   bits {:016x}", s.median, s.min, digest(&last)); };
+    pub fn bench_med_p90_min<T>(name: &str, iters: usize, f: impl FnMut() -> T) => { let s = time_ms(3, iters, f); println!("{name:<44} median {:>8.2} ms   p90 {:>8.2} ms   min {:>8.2} ms   ({iters} iters)", s.median, s.p90, s.min); };
+    pub fn gpu_init(what: &str) -> Option<(Device, GpuContext)> => match folo_gpu::init() { Ok(d) => Some((d, GpuContext::shared().expect("context"))), Err(e) => { println!("no GPU adapter ({e}); nothing to {what}"); None } };
+    pub fn gpu_banner(prefix: &str, ctx: &GpuContext) => { let s = ctx.summary(); println!("{prefix} on {} ({}, driver {})", s.name, s.backend, s.driver); };
+);
 pub fn for_gpu_configs(
     dev: Device,
     ctx: &GpuContext,
@@ -180,21 +122,10 @@ pub fn for_gpu_configs(
     }
     ctx.set_tensor_cores(tc);
 }
-pub fn parse_precisions(default: &str) -> Vec<(String, Precision, bool)> {
-    env_list("FOLO_BENCH_PRECISION", default)
-        .into_iter()
-        .map(|s| {
-            let (p, tc) = match s.as_str() {
-                "f16tc" => (Precision::F16, true),
-                p => (p.parse().expect("FOLO_BENCH_PRECISION: f32, f16 and / or f16tc"), false),
-            };
-            (s, p, tc)
-        })
-        .collect()
-}
-pub fn prec_label(prec: Precision, tc: bool) -> String {
-    if tc { format!("{prec}, tensor cores") } else { prec.to_string() }
-}
+crate::common::short_fns!(
+    pub fn parse_precisions(default: &str) -> Vec<(String, Precision, bool)> => env_list("FOLO_BENCH_PRECISION", default).into_iter().map(|s| { let (p, tc) = match s.as_str() { "f16tc" => (Precision::F16, true), p => (p.parse().expect("FOLO_BENCH_PRECISION: f32, f16 and / or f16tc"), false), }; (s, p, tc) }).collect();
+    pub fn prec_label(prec: Precision, tc: bool) -> String => if tc { format!("{prec}, tensor cores") } else { prec.to_string() };
+);
 pub fn gpu_prec_ready(dev: Device, ctx: &GpuContext, tag: &str, prec: Precision, tc: bool) -> bool {
     if prec == Precision::F16
         && let Some(why) = f16_unavailable(dev)
@@ -208,29 +139,11 @@ pub fn gpu_prec_ready(dev: Device, ctx: &GpuContext, tag: &str, prec: Precision,
     }
     true
 }
-pub fn gpu_fused_model(scale: &str, dev: Device, prec: Precision) -> FoloModel {
-    let mut model = FoloModel::new(ModelConfig::new(scale, 80).expect("config")).expect("model");
-    model.to_device(dev).expect("to_device");
-    model.fuse().expect("fuse");
-    model.to_dtype(prec.dtype()).expect("to_dtype");
-    model
-}
-pub fn gpu_load_or_fused(scale: &str, dev: Device, prec: Precision) -> FoloModel {
-    match env_opt::<String>("FOLO_BENCH_WEIGHTS") {
-        Some(w) => {
-            let file = ModelFile::open(w.replace("{scale}", scale)).expect("FOLO_BENCH_WEIGHTS");
-            FoloModel::from_file_for_inference(&file, dev, prec.dtype()).expect("weights")
-        }
-        None => gpu_fused_model(scale, dev, prec),
-    }
-}
-pub fn gpu_rand_input(batch: usize, dev: Device, prec: Precision, rng: &mut CoreRng) -> Tensor {
-    Tensor::rand_uniform([batch, 3, 640, 640], 0.0, 1.0, rng)
-        .to_device(dev)
-        .expect("upload")
-        .to_dtype(prec.dtype())
-        .expect("dtype")
-}
+crate::common::short_fns!(
+    pub fn gpu_fused_model(scale: &str, dev: Device, prec: Precision) -> FoloModel => { let mut model = FoloModel::new(ModelConfig::new(scale, 80).expect("config")).expect("model"); model.to_device(dev).expect("to_device"); model.fuse().expect("fuse"); model.to_dtype(prec.dtype()).expect("to_dtype"); model };
+    pub fn gpu_load_or_fused(scale: &str, dev: Device, prec: Precision) -> FoloModel => match env_opt::<String>("FOLO_BENCH_WEIGHTS") { Some(w) => { let file = ModelFile::open(w.replace("{scale}", scale)).expect("FOLO_BENCH_WEIGHTS"); FoloModel::from_file_for_inference(&file, dev, prec.dtype()).expect("weights") } None => gpu_fused_model(scale, dev, prec), };
+    pub fn gpu_rand_input(batch: usize, dev: Device, prec: Precision, rng: &mut CoreRng) -> Tensor => Tensor::rand_uniform([batch, 3, 640, 640], 0.0, 1.0, rng).to_device(dev).expect("upload").to_dtype(prec.dtype()).expect("dtype");
+);
 pub fn gpu_latency(dev: Device, warm: usize, warm_dur: Duration, iters: usize, mut f: impl FnMut()) -> Stats {
     let (t, mut n) = (Instant::now(), 0);
     while n < warm || t.elapsed() < warm_dur {
@@ -249,61 +162,16 @@ pub fn gpu_latency(dev: Device, warm: usize, warm_dur: Duration, iters: usize, m
             .collect(),
     )
 }
-pub fn gpu_warmup(dev: Device, n: usize, mut f: impl FnMut()) {
-    for _ in 0..n {
-        f();
-        synchronize(dev).expect("sync");
-    }
-}
-pub fn gpu_timed_call(dev: Device, ctx: &GpuContext, mut f: impl FnMut()) -> (f64, f64, f64) {
-    let t0 = Instant::now();
-    f();
-    let t1 = Instant::now();
-    ctx.flush();
-    let t2 = Instant::now();
-    synchronize(dev).expect("sync");
-    (ms(t1 - t0), ms(t2 - t1), ms(t2.elapsed()))
-}
-pub fn gpu_calls(dev: Device, warm: usize, iters: usize, mut f: impl FnMut()) -> Vec<f64> {
-    gpu_warmup(dev, warm, &mut f);
-    (0..iters)
-        .map(|_| {
-            let t = Instant::now();
-            f();
-            synchronize(dev).expect("sync");
-            ms(t.elapsed())
-        })
-        .collect()
-}
-pub fn gpu_throughput(dev: Device, warm: usize, iters: usize, mut f: impl FnMut()) -> f64 {
-    (0..warm).for_each(|_| f());
-    synchronize(dev).expect("sync");
-    let t = Instant::now();
-    (0..iters).for_each(|_| f());
-    synchronize(dev).expect("sync");
-    ms(t.elapsed()) / iters as f64
-}
-
-pub fn rand_image(rng: &mut CoreRng, w: u32, h: u32) -> Image {
-    let data = (0..w * h * 3).map(|_| (rng.uniform(0.0, 256.0) as u32).min(255) as u8).collect();
-    Image::from_raw(w, h, data).expect("image")
-}
-pub fn synth_image(w: u32, h: u32, seed: u64) -> Image {
-    rand_image(&mut CoreRng::seed(seed), w, h)
-}
-pub fn rgb_to_rgba(img: &Image) -> Vec<u8> {
-    img.data.as_chunks::<3>().0.iter().flat_map(|&[r, g, b]| [r, g, b, 255]).collect()
-}
-pub fn sebf_rank_cfg(conf: f32) -> PredictConfig {
-    PredictConfig {
-        rect: false,
-        conf,
-        iou: 0.78,
-        fusion: BoxFusion::Sebf,
-        score: ScoreRule::DflRank,
-        ..PredictConfig::default()
-    }
-}
+crate::common::short_fns!(
+    pub fn gpu_warmup(dev: Device, n: usize, mut f: impl FnMut()) => for _ in 0..n { f(); synchronize(dev).expect("sync"); };
+    pub fn gpu_timed_call(dev: Device, ctx: &GpuContext, mut f: impl FnMut()) -> (f64, f64, f64) => { let t0 = Instant::now(); f(); let t1 = Instant::now(); ctx.flush(); let t2 = Instant::now(); synchronize(dev).expect("sync"); (ms(t1 - t0), ms(t2 - t1), ms(t2.elapsed())) };
+    pub fn gpu_calls(dev: Device, warm: usize, iters: usize, mut f: impl FnMut()) -> Vec<f64> => { gpu_warmup(dev, warm, &mut f); (0..iters).map(|_| { let t = Instant::now(); f(); synchronize(dev).expect("sync"); ms(t.elapsed()) }).collect() };
+    pub fn gpu_throughput(dev: Device, warm: usize, iters: usize, mut f: impl FnMut()) -> f64 => { (0..warm).for_each(|_| f()); synchronize(dev).expect("sync"); let t = Instant::now(); (0..iters).for_each(|_| f()); synchronize(dev).expect("sync"); ms(t.elapsed()) / iters as f64 };
+    pub fn rand_image(rng: &mut CoreRng, w: u32, h: u32) -> Image => { let data = (0..w * h * 3).map(|_| (rng.uniform(0.0, 256.0) as u32).min(255) as u8).collect(); Image::from_raw(w, h, data).expect("image") };
+    pub fn synth_image(w: u32, h: u32, seed: u64) -> Image => rand_image(&mut CoreRng::seed(seed), w, h);
+    pub fn rgb_to_rgba(img: &Image) -> Vec<u8> => img.data.as_chunks::<3>().0.iter().flat_map(|&[r, g, b]| [r, g, b, 255]).collect();
+    pub fn sebf_rank_cfg(conf: f32) -> PredictConfig => PredictConfig { rect: false, conf, iou: 0.78, fusion: BoxFusion::Sebf, score: ScoreRule::DflRank, ..PredictConfig::default() };
+);
 pub fn rand_boxes(
     rng: &mut detections::Rng,
     n: usize,
@@ -323,38 +191,13 @@ pub fn rand_boxes(
         (0..n).map(|_| rng.below(nc) as u32).collect(),
     )
 }
-pub fn mixed_shape(i: usize) -> (u32, u32) {
-    [(1280, 720), (720, 1280), (640, 480), (640, 640)][i % 4]
-}
-pub fn list_image_paths(dir: impl AsRef<Path>, cap: usize) -> Vec<PathBuf> {
-    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
-        .expect("FOLO_BENCH_IMAGES")
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| {
-            p.extension().is_some_and(|e| ["jpg", "jpeg", "png"].iter().any(|x| e.eq_ignore_ascii_case(x)))
-        })
-        .collect();
-    paths.sort();
-    paths.truncate(cap);
-    paths
-}
-pub fn load_images(dir: impl AsRef<Path>, cap: usize) -> Vec<Image> {
-    list_image_paths(dir, cap).iter().map(|p| folo_data::read_image(p).expect("image")).collect()
-}
-pub fn resize_all(imgs: &[Image], w: u32, h: u32) -> Vec<Image> {
-    imgs.iter().map(|i| folo_data::resize::resize(i, w, h)).collect()
-}
-pub fn cand_bits(c: &ImageCandidates) -> (Vec<[u32; 7]>, Option<Vec<[u32; 4]>>) {
-    let cands = c
-        .cands
-        .iter()
-        .map(|c| {
-            let [x1, y1, x2, y2] = c.bbox.to_array().map(f32::to_bits);
-            [c.anchor, c.class, c.score.to_bits(), x1, y1, x2, y2]
-        })
-        .collect();
-    (cands, c.precisions.as_ref().map(|p| p.iter().map(|q| q.map(f32::to_bits)).collect()))
-}
+crate::common::short_fns!(
+    pub fn mixed_shape(i: usize) -> (u32, u32) => [(1280, 720), (720, 1280), (640, 480), (640, 640)][i % 4];
+    pub fn list_image_paths(dir: impl AsRef<Path>, cap: usize) -> Vec<PathBuf> => { let mut paths: Vec<PathBuf> = std::fs::read_dir(dir).expect("FOLO_BENCH_IMAGES").filter_map(|e| e.ok().map(|e| e.path())).filter(|p| { p.extension().is_some_and(|e| ["jpg", "jpeg", "png"].iter().any(|x| e.eq_ignore_ascii_case(x))) }).collect(); paths.sort(); paths.truncate(cap); paths };
+    pub fn load_images(dir: impl AsRef<Path>, cap: usize) -> Vec<Image> => list_image_paths(dir, cap).iter().map(|p| folo_data::read_image(p).expect("image")).collect();
+    pub fn resize_all(imgs: &[Image], w: u32, h: u32) -> Vec<Image> => imgs.iter().map(|i| folo_data::resize::resize(i, w, h)).collect();
+    pub fn cand_bits(c: &ImageCandidates) -> (Vec<[u32; 7]>, Option<Vec<[u32; 4]>>) => { let cands = c.cands.iter().map(|c| { let [x1, y1, x2, y2] = c.bbox.to_array().map(f32::to_bits); [c.anchor, c.class, c.score.to_bits(), x1, y1, x2, y2] }).collect(); (cands, c.precisions.as_ref().map(|p| p.iter().map(|q| q.map(f32::to_bits)).collect())) };
+);
 
 macro_rules! def_synth_n {
     ($build:ident, $cal:ident, $cfg:ident, $model:ident, $cal_fn:path, $sens_fn:ident) => {

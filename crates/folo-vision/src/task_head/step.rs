@@ -31,35 +31,28 @@ pub_structs! {
     }
 }
 
-/// The loss of a batch.
-pub(crate) struct BatchLoss<T> {
-    pub loss: Tensor,
-    /// The value of `loss`, or a multiple of it. A batch is refused when this is not finite.
-    pub value: f32,
-    /// The number of images when `loss` is their mean. The step then follows the mean gradient of all its images,
-    /// however many batches they come in. When there are 0 in all of them, only the schedule moves on. `None` when `loss`
-    /// is a sum over images, and so is the gradient of the step.
-    pub mean_of: Option<usize>,
-    /// What the caller wants to know about the loss.
-    pub terms: T,
-}
+crate::pub_structs! {
+    /// The loss of a batch.
+    pub(crate) struct BatchLoss<T> {
+        pub loss: Tensor,
+        pub value: f32 => "The value of `loss`, or a multiple of it. A batch is refused when this is not finite.",
+        pub mean_of: Option<usize> => "The number of images when `loss` is their mean. The step then follows the mean gradient of all its images,\nhowever many batches they come in. When there are 0 in all of them, only the schedule moves on. `None` when `loss`\nis a sum over images, and so is the gradient of the step.",
+        pub terms: T => "What the caller wants to know about the loss.",
+    }
 
-/// A model in training with its optimizer.
-pub(crate) struct Stepper<M: Module> {
-    /// The model being trained.
-    pub model: M,
-    ema: Option<ModelEma<M>>,
-    opt: Box<dyn Optimizer>,
-    sched: LrSchedule,
-    acc: GradAccumulator,
-    /// Images of the mean losses since the last step.
-    images: usize,
-    /// Whether a batch since the last step had something to learn from.
-    learns: bool,
-    /// The running statistics of the norms from before the batches whose gradients are summed.
-    norms: RunningStats,
-    accumulate: usize,
-    clip: f64,
+    /// A model in training with its optimizer.
+    pub(crate) struct Stepper<M: Module> {
+        pub model: M => "The model being trained.",
+        ema: Option<ModelEma<M>>,
+        opt: Box<dyn Optimizer>,
+        sched: LrSchedule,
+        acc: GradAccumulator,
+        images: usize => "Images of the mean losses since the last step.",
+        learns: bool => "Whether a batch since the last step had something to learn from.",
+        norms: RunningStats => "The running statistics of the norms from before the batches whose gradients are summed.",
+        accumulate: usize,
+        clip: f64,
+    }
 }
 
 impl<M: Module> Stepper<M> {
@@ -114,14 +107,9 @@ impl<M: Module> Stepper<M> {
         fn diverged(&self, what: &str) -> Error => Error::Failed(format!("{what} after {} optimizer steps: lower lr0", self.steps()));
     }
 
-    /// Ends the training and returns the weights of [`Stepper::best`], in evaluation mode.
-    pub fn into_model(self) -> Result<M> {
-        if let Some(ema) = &self.ema {
-            copy_named_tensors(ema.module(), &self.model, "Stepper::into_model", false)?;
-        }
-        self.model.eval();
-        Ok(self.model)
-    }
+    crate::short_fns!(
+        pub fn into_model(self) -> Result<M> => { if let Some(ema) = &self.ema { copy_named_tensors(ema.module(), &self.model, "Stepper::into_model", false)?; } self.model.eval(); Ok(self.model) } => "Ends the training and returns the weights of [`Stepper::best`], in evaluation mode.";
+    );
 
     /// Learns from one batch: `forward` runs the model in training mode and returns the loss. The optimizer steps once
     /// the gradients of enough batches are summed.
@@ -161,15 +149,9 @@ impl<M: Module> Stepper<M> {
         Ok(terms)
     }
 
-    /// Steps the optimizer with the gradients summed so far, if any. Fails when one is not finite, from whichever batch
-    /// it came. The gradients are then dropped, and the model is what it was before the first of their batches.
-    pub fn update(&mut self) -> Result<()> {
-        if self.acc.passes() == 0 {
-            return Ok(());
-        }
-        let done = self.try_update();
-        self.or_roll_back(done)
-    }
+    crate::short_fns!(
+        pub fn update(&mut self) -> Result<()> => { if self.acc.passes() == 0 { return Ok(()); } let done = self.try_update(); self.or_roll_back(done) } => "Steps the optimizer with the gradients summed so far, if any. Fails when one is not finite, from whichever batch\nit came. The gradients are then dropped, and the model is what it was before the first of their batches.";
+    );
 
     fn try_update(&mut self) -> Result<()> {
         let learns = self.learns;
@@ -190,33 +172,15 @@ impl<M: Module> Stepper<M> {
         Ok(())
     }
 
-    /// Passes on `result`. When it is an error, forgets the batches whose gradients are summed.
-    fn or_roll_back<T>(&mut self, result: Result<T>) -> Result<T> {
-        if result.is_err() {
-            self.drop_gradients();
-            self.norms.restore()?;
-        }
-        result
-    }
+    crate::short_fns!(
+        fn or_roll_back<T>(&mut self, result: Result<T>) -> Result<T> => { if result.is_err() { self.drop_gradients(); self.norms.restore()?; } result } => "Passes on `result`. When it is an error, forgets the batches whose gradients are summed.";
+    );
 }
 
-/// The average of the weights of `model` over a run of `steps` optimizer steps, in `average`, a model of the same shape.
-/// How much of the run it spans depends on where the weights come from, as in the detection trainer.
-fn weight_average<M: Module>(model: &M, average: M, steps: u64) -> Result<ModelEma<M>> {
-    let rule = TrainConfig { transfer: is_trained(model)?, ..TrainConfig::default() };
-    let (decay, tau) = rule.ema_params(steps);
-    Ok(ModelEma::with_params(average, model, decay, tau)?)
-}
-
-/// Whether a model has been trained before, in whole or in part: the running means of fresh norms are zero.
-fn is_trained(model: &dyn Module) -> Result<bool> {
-    for t in model.named_tensors().iter().filter(|t| t.name.ends_with("running_mean")) {
-        if t.tensor.to_vec::<f32>()?.iter().any(|v| *v != 0.0) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
+crate::short_fns!(
+    fn weight_average<M: Module>(model: &M, average: M, steps: u64) -> Result<ModelEma<M>> => { let rule = TrainConfig { transfer: is_trained(model)?, ..TrainConfig::default() }; let (decay, tau) = rule.ema_params(steps); Ok(ModelEma::with_params(average, model, decay, tau)?) } => "The average of the weights of `model` over a run of `steps` optimizer steps, in `average`, a model of the same shape.\nHow much of the run it spans depends on where the weights come from, as in the detection trainer.";
+    fn is_trained(model: &dyn Module) -> Result<bool> => { for t in model.named_tensors().iter().filter(|t| t.name.ends_with("running_mean")) { if t.tensor.to_vec::<f32>()?.iter().any(|v| *v != 0.0) { return Ok(true); } } Ok(false) } => "Whether a model has been trained before, in whole or in part: the running means of fresh norms are zero.";
+);
 
 #[cfg(test)]
 mod tests {

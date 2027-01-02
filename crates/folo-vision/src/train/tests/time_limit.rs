@@ -9,27 +9,12 @@ use super::*;
 
 const EPOCHS: u32 = 3;
 
-fn cfg(limit: Option<f64>) -> TrainConfig {
-    TrainConfig { epochs: EPOCHS, max_time_secs: limit, ..small_cfg(OptimizerChoice::Adamw) }
-}
-
-fn data() -> TrainData {
-    synthetic_data(10, &["circle", "square"], 3, 0.2)
-}
-
-/// 4 batches per epoch.
-fn trainer(cfg: TrainConfig, dir: &Path) -> (Trainer, Receiver<RunEvent>) {
-    let (tx, rx) = channel();
-    let opts = TrainOptions { events: Some(channel_sink(tx)), ..opts_dir(dir) };
-    (Trainer::new(cfg, data(), opts).unwrap(), rx)
-}
-
-fn end_reason(rx: &Receiver<RunEvent>) -> Option<String> {
-    let last = rx.try_iter().filter_map(|e| if let RunEvent::Status(s) = e { Some(s) } else { None }).last();
-    let last = last.expect("a status event");
-    assert!(!last.status.is_active(), "{last:?}");
-    last.stopped_reason
-}
+crate::short_fns!(
+    fn cfg(limit: Option<f64>) -> TrainConfig => TrainConfig { epochs: EPOCHS, max_time_secs: limit, ..small_cfg(OptimizerChoice::Adamw) };
+    fn data() -> TrainData => synthetic_data(10, &["circle", "square"], 3, 0.2);
+    fn trainer(cfg: TrainConfig, dir: &Path) -> (Trainer, Receiver<RunEvent>) => { let (tx, rx) = channel(); let opts = TrainOptions { events: Some(channel_sink(tx)), ..opts_dir(dir) }; (Trainer::new(cfg, data(), opts).unwrap(), rx) } => "4 batches per epoch.";
+    fn end_reason(rx: &Receiver<RunEvent>) -> Option<String> => { let last = rx.try_iter().filter_map(|e| if let RunEvent::Status(s) = e { Some(s) } else { None }).last(); let last = last.expect("a status event"); assert!(!last.status.is_active(), "{last:?}"); last.stopped_reason };
+);
 
 fn resumes_like_an_uninterrupted_run(dir: &Path) {
     let overrides = ResumeOverrides { max_time_secs: Some(1e9), ..ResumeOverrides::default() };

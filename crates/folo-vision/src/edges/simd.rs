@@ -41,20 +41,10 @@ pub(super) struct Source {
 }
 
 impl Source {
-    fn new<T>(data: &[T], plane: usize, origin: usize) -> Self {
-        let unit = size_of::<T>();
-        Self { ptr: data.as_ptr().cast(), len: size_of_val(data), unit, plane: plane * unit, origin }
-    }
-
-    pub(super) fn of(pixels: &Pixels<'_>) -> Self {
-        match *pixels {
-            Pixels::RgbU8 { data, origin } => Self::new(data, 0, origin),
-            Pixels::SparseRgbU8 { data, .. } => Self::new(data, 0, 0),
-            Pixels::Rgb0U32 { data } => Self::new(data, 0, 0),
-            Pixels::PlanarU8 { data, plane } => Self::new(data, plane, 0),
-            Pixels::PlanarF32 { data, plane } => Self::new(data, plane, 0),
-        }
-    }
+    crate::short_fns!(
+        fn new<T>(data: &[T], plane: usize, origin: usize) -> Self => { let unit = size_of::<T>(); Self { ptr: data.as_ptr().cast(), len: size_of_val(data), unit, plane: plane * unit, origin } };
+        pub(super) fn of(pixels: &Pixels<'_>) -> Self => match *pixels { Pixels::RgbU8 { data, origin } => Self::new(data, 0, origin), Pixels::SparseRgbU8 { data, .. } => Self::new(data, 0, 0), Pixels::Rgb0U32 { data } => Self::new(data, 0, 0), Pixels::PlanarU8 { data, plane } => Self::new(data, plane, 0), Pixels::PlanarF32 { data, plane } => Self::new(data, plane, 0), };
+    );
 
     /// Whether 8 bytes can be read at every sample of a side, in every color plane. Only a side that
     /// reaches the last pixels of the buffer fails this, because reads cover a neighbor of zero weight.
@@ -76,12 +66,9 @@ impl Source {
         lo.saturating_add(along_lo) >= self.origin && end().is_some_and(|end| end <= self.len)
     }
 
-    /// Byte offset of a tap less the origin. It wraps below zero when the other axis holds part of the
-    /// origin, and the sum with that axis' offset is back in bounds.
-    #[inline(always)]
-    fn offset(&self, index: usize) -> usize {
-        index.wrapping_sub(self.origin).wrapping_mul(self.unit)
-    }
+    crate::short_fns!(
+        #[inline(always)] fn offset(&self, index: usize) -> usize => index.wrapping_sub(self.origin).wrapping_mul(self.unit) => "Byte offset of a tap less the origin. It wraps below zero when the other axis holds part of the\norigin, and the sum with that axis' offset is back in bounds.";
+    );
 
     /// Pointer to 8 readable bytes.
     ///
@@ -165,21 +152,10 @@ unsafe fn pairs8<const LAYOUT: u8>(src: &Source, base: usize, at: &[usize; 8]) -
     out
 }
 
-/// `(1 - t) * a + t * b`, in the scalar order.
-#[inline]
-#[target_feature(enable = "avx2")]
-fn lerp(a: __m256, b: __m256, inv: __m256, t: __m256) -> __m256 {
-    _mm256_add_ps(_mm256_mul_ps(inv, a), _mm256_mul_ps(t, b))
-}
-
-/// Fractions of the scans and their complements.
-#[inline]
-#[target_feature(enable = "avx2")]
-fn weights(along: &[Tap; ALONG]) -> [Scans; 2] {
-    let f: [f32; ALONG] = std::array::from_fn(|r| along[r].fraction);
-    let t: Scans = [0, 8].map(|r| unsafe { _mm256_loadu_ps(f[r..r + 8].as_ptr()) });
-    [t.map(|v| _mm256_sub_ps(_mm256_set1_ps(1.), v)), t]
-}
+crate::short_fns!(
+    #[inline] #[target_feature(enable = "avx2")] fn lerp(a: __m256, b: __m256, inv: __m256, t: __m256) -> __m256 => _mm256_add_ps(_mm256_mul_ps(inv, a), _mm256_mul_ps(t, b)) => "`(1 - t) * a + t * b`, in the scalar order.";
+    #[inline] #[target_feature(enable = "avx2")] fn weights(along: &[Tap; ALONG]) -> [Scans; 2] => { let f: [f32; ALONG] = std::array::from_fn(|r| along[r].fraction); let t: Scans = [0, 8].map(|r| unsafe { _mm256_loadu_ps(f[r..r + 8].as_ptr()) }); [t.map(|v| _mm256_sub_ps(_mm256_set1_ps(1.), v)), t] } => "Fractions of the scans and their complements.";
+);
 
 #[inline]
 #[target_feature(enable = "avx2")]

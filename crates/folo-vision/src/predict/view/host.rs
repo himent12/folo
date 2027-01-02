@@ -32,40 +32,12 @@ pub(super) enum Canvas<'a> {
 }
 
 impl<'a> Canvas<'a> {
-    /// The planes of a `[3, H, W]` buffer.
-    pub(super) fn planes(dst: &'a mut [f32]) -> Self {
-        let plane = dst.len() / 3;
-        let (r, rest) = dst.split_at_mut(plane);
-        let (g, b) = rest.split_at_mut(plane);
-        Canvas::Planes([r, g, b])
-    }
-
-    fn split_at(self, pixels: usize) -> (Self, Self) {
-        match self {
-            Canvas::Words(w) => {
-                let (a, b) = w.split_at_mut(pixels);
-                (Canvas::Words(a), Canvas::Words(b))
-            }
-            Canvas::Planes(p) => {
-                let [(r0, r1), (g0, g1), (b0, b1)] = p.map(|p| p.split_at_mut(pixels));
-                (Canvas::Planes([r0, g0, b0]), Canvas::Planes([r1, g1, b1]))
-            }
-        }
-    }
-
-    fn pixels(&self) -> usize {
-        match self {
-            Canvas::Words(w) => w.len(),
-            Canvas::Planes([r, ..]) => r.len(),
-        }
-    }
-
-    fn pad(self) {
-        match self {
-            Canvas::Words(w) => w.fill(PAD),
-            Canvas::Planes(p) => p.into_iter().for_each(|p| p.fill(PAD_VALUE as f32 * INV_255)),
-        }
-    }
+    crate::short_fns!(
+        pub(super) fn planes(dst: &'a mut [f32]) -> Self => { let plane = dst.len() / 3; let (r, rest) = dst.split_at_mut(plane); let (g, b) = rest.split_at_mut(plane); Canvas::Planes([r, g, b]) } => "The planes of a `[3, H, W]` buffer.";
+        fn split_at(self, pixels: usize) -> (Self, Self) => match self { Canvas::Words(w) => { let (a, b) = w.split_at_mut(pixels); (Canvas::Words(a), Canvas::Words(b)) } Canvas::Planes(p) => { let [(r0, r1), (g0, g1), (b0, b1)] = p.map(|p| p.split_at_mut(pixels)); (Canvas::Planes([r0, g0, b0]), Canvas::Planes([r1, g1, b1])) } };
+        fn pixels(&self) -> usize => match self { Canvas::Words(w) => w.len(), Canvas::Planes([r, ..]) => r.len(), };
+        fn pad(self) => match self { Canvas::Words(w) => w.fill(PAD), Canvas::Planes(p) => p.into_iter().for_each(|p| p.fill(PAD_VALUE as f32 * INV_255)), };
+    );
 }
 
 /// Buffers a thread keeps between bands and frames.
@@ -77,16 +49,9 @@ struct Scratch {
 }
 
 impl Scratch {
-    /// Nothing under `f` may wait for other Rayon work: a stolen band would find the buffers gone.
-    fn with(f: impl FnOnce(&mut Scratch)) {
-        thread_local!(static SCRATCH: Cell<Scratch> = Cell::default());
-        let mut scratch = SCRATCH.take();
-        f(&mut scratch);
-        if scratch.band.capacity() > KEEP_BYTES {
-            scratch.band = Vec::new();
-        }
-        SCRATCH.set(scratch);
-    }
+    crate::short_fns!(
+        fn with(f: impl FnOnce(&mut Scratch)) => { thread_local!(static SCRATCH: Cell<Scratch> = Cell::default()); let mut scratch = SCRATCH.take(); f(&mut scratch); if scratch.band.capacity() > KEEP_BYTES { scratch.band = Vec::new(); } SCRATCH.set(scratch); } => "Nothing under `f` may wait for other Rayon work: a stolen band would find the buffers gone.";
+    );
 }
 
 /// Where the rows of the resized image come from.
@@ -252,19 +217,10 @@ impl<'a> Rows<'a> {
         Rows::Bilinear(Bilinear { src, columns: kernel::taps(&plan.x0, &plan.wx, channels), rows })
     }
 
-    /// Output rows of `ow` pixels that go through the caches together.
-    fn block(&self, ow: usize) -> usize {
-        match self {
-            Rows::Box { src, fy } => (BAND_BYTES / (src.width * 3 * fy).max(ow * 4)).max(1),
-            _ => 1,
-        }
-    }
-
-    /// Output rows per Rayon task, a multiple of [`Self::block`].
-    fn step(&self, ow: usize, rh: usize) -> usize {
-        let tasks = (rh * ow / (MIN_PIXELS / 4)).clamp(1, 4 * rayon::current_num_threads());
-        rh.div_ceil(tasks).next_multiple_of(self.block(ow))
-    }
+    crate::short_fns!(
+        fn block(&self, ow: usize) -> usize => match self { Rows::Box { src, fy } => (BAND_BYTES / (src.width * 3 * fy).max(ow * 4)).max(1), _ => 1, } => "Output rows of `ow` pixels that go through the caches together.";
+        fn step(&self, ow: usize, rh: usize) -> usize => { let tasks = (rh * ow / (MIN_PIXELS / 4)).clamp(1, 4 * rayon::current_num_threads()); rh.div_ceil(tasks).next_multiple_of(self.block(ow)) } => "Output rows per Rayon task, a multiple of [`Self::block`].";
+    );
 
     /// Writes the rows from `y` on, with their padding left and right of the `rw` pixels at `left`.
     fn write(&self, y: usize, [left, rw, ow]: [usize; 3], mut out: Canvas<'_>, s: &mut Scratch) {

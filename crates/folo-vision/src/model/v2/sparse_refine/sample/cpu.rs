@@ -54,16 +54,9 @@ fn retry_bounded<R>(op: &'static str, mut attempt: impl FnMut() -> Option<R>) ->
     }
 }
 
-/// Acquire deduplicated non-blocking read views across `ts`, dropping partial guards and backing off
-/// up to `LOCK_RETRY_TIMEOUT`. Never enter Rayon or re-entrant tensor ops inside `f`.
-fn try_with_views_bounded<R>(
-    op: &'static str,
-    ts: &[&Tensor],
-    f: impl FnOnce(&[View<'_>]) -> CoreResult<R>,
-) -> CoreResult<R> {
-    let mut f = Some(f);
-    retry_bounded(op, || Tensor::try_with_views(ts, |views| (f.take().unwrap())(views)))?
-}
+crate::short_fns!(
+    fn try_with_views_bounded<R>(op: &'static str, ts: &[&Tensor], f: impl FnOnce(&[View<'_>]) -> CoreResult<R>,) -> CoreResult<R> => { let mut f = Some(f); retry_bounded(op, || Tensor::try_with_views(ts, |views| (f.take().unwrap())(views)))? } => "Acquire deduplicated non-blocking read views across `ts`, dropping partial guards and backing off\nup to `LOCK_RETRY_TIMEOUT`. Never enter Rayon or re-entrant tensor ops inside `f`.";
+);
 
 fn copy_strided_to_f32<T: Copy>(
     src: &[T],
@@ -100,17 +93,9 @@ fn copy_strided_to_f32<T: Copy>(
     }
 }
 
-fn checked_cpu_storage<'a>(v: &View<'a>, op: &'static str) -> CoreResult<&'a CpuStorage> {
-    let cpu = v.storage.as_cpu(op)?;
-    if !v.layout.fits(cpu.len()) {
-        return Err(CoreError::InvalidShape {
-            op,
-            shape: v.layout.shape().clone(),
-            msg: "view exceeds storage bounds".into(),
-        });
-    }
-    Ok(cpu)
-}
+crate::short_fns!(
+    fn checked_cpu_storage<'a>(v: &View<'a>, op: &'static str) -> CoreResult<&'a CpuStorage> => { let cpu = v.storage.as_cpu(op)?; if !v.layout.fits(cpu.len()) { return Err(CoreError::InvalidShape { op, shape: v.layout.shape().clone(), msg: "view exceeds storage bounds".into(), }); } Ok(cpu) };
+);
 
 /// Serial, zero-Rayon gather of an `F32` or `F16` CPU view (contiguous or strided) into `dst`.
 fn gather_cpu_f32_into(v: &View<'_>, dst: &mut [f32], op: &'static str) -> CoreResult<()> {
@@ -148,36 +133,11 @@ enum PreparedInput {
 }
 
 impl PreparedInput {
-    fn prealloc_scratch(t: &Tensor, elems: usize) -> Option<Vec<f32>> {
-        (!(t.dtype() == DType::F32 && t.layout().contiguous_range().is_some())).then(|| vec![0.0f32; elems])
-    }
-
-    fn prepare(v: &View<'_>, scratch: Option<Vec<f32>>, elems: usize, op: &'static str) -> CoreResult<Self> {
-        if matches!(checked_cpu_storage(v, op)?, CpuStorage::F32(_))
-            && let Some(range) = v.layout.contiguous_range().filter(|r| r.len() == elems)
-        {
-            return Ok(Self::Borrowed(range));
-        }
-        let mut buf = scratch.unwrap_or_else(|| vec![0.0f32; elems]);
-        gather_cpu_f32_into(v, &mut buf, op)?;
-        Ok(Self::Owned(buf))
-    }
-
-    fn as_serial_slice<'a>(
-        v: &View<'a>,
-        scratch: &'a mut Option<Vec<f32>>,
-        elems: usize,
-        op: &'static str,
-    ) -> CoreResult<&'a [f32]> {
-        if let CpuStorage::F32(src) = checked_cpu_storage(v, op)?
-            && let Some(range) = v.layout.contiguous_range().filter(|r| r.len() == elems)
-        {
-            return Ok(&src[range]);
-        }
-        let buf = scratch.get_or_insert_with(|| vec![0.0f32; elems]);
-        gather_cpu_f32_into(v, buf, op)?;
-        Ok(buf.as_slice())
-    }
+    crate::short_fns!(
+        fn prealloc_scratch(t: &Tensor, elems: usize) -> Option<Vec<f32>> => (!(t.dtype() == DType::F32 && t.layout().contiguous_range().is_some())).then(|| vec![0.0f32; elems]);
+        fn prepare(v: &View<'_>, scratch: Option<Vec<f32>>, elems: usize, op: &'static str) -> CoreResult<Self> => { if matches!(checked_cpu_storage(v, op)?, CpuStorage::F32(_)) && let Some(range) = v.layout.contiguous_range().filter(|r| r.len() == elems) { return Ok(Self::Borrowed(range)); } let mut buf = scratch.unwrap_or_else(|| vec![0.0f32; elems]); gather_cpu_f32_into(v, &mut buf, op)?; Ok(Self::Owned(buf)) };
+        fn as_serial_slice<'a>(v: &View<'a>, scratch: &'a mut Option<Vec<f32>>, elems: usize, op: &'static str,) -> CoreResult<&'a [f32]> => { if let CpuStorage::F32(src) = checked_cpu_storage(v, op)? && let Some(range) = v.layout.contiguous_range().filter(|r| r.len() == elems) { return Ok(&src[range]); } let buf = scratch.get_or_insert_with(|| vec![0.0f32; elems]); gather_cpu_f32_into(v, buf, op)?; Ok(buf.as_slice()) };
+    );
 
     fn resolve<'a>(
         &'a self,
@@ -199,47 +159,17 @@ impl PreparedInput {
         }
     }
 
-    fn owned_slice(&self) -> &[f32] {
-        match self {
-            Self::Owned(v) => v.as_slice(),
-            Self::Borrowed(_) => unreachable!(),
-        }
-    }
+    crate::short_fns!(
+        fn owned_slice(&self) -> &[f32] => match self { Self::Owned(v) => v.as_slice(), Self::Borrowed(_) => unreachable!(), };
+    );
 }
 
-fn collect_borrowed<'a, const N: usize>(
-    ts: &[&'a Tensor],
-    preps: &[PreparedInput],
-) -> (Vec<&'a Tensor>, [Option<usize>; N]) {
-    let mut borrowed = Vec::with_capacity(ts.len());
-    let mut slots = [None; N];
-    for (i, &t) in ts.iter().enumerate() {
-        if matches!(preps[i], PreparedInput::Borrowed(_)) {
-            slots[i] = Some(borrowed.len());
-            borrowed.push(t);
-        }
-    }
-    (borrowed, slots)
-}
-
-fn record_first_err(err: &Mutex<Option<CoreError>>, e: CoreError) {
-    let mut slot = err.lock().unwrap_or_else(|p| p.into_inner());
-    if slot.is_none() {
-        *slot = Some(e);
-    }
-}
-
-fn opt_chunks(buf: &mut [f32], need: bool, chunk: usize, b: usize) -> Vec<Option<&mut [f32]>> {
-    if need { buf.chunks_mut(chunk).map(Some).collect() } else { (0..b).map(|_| None).collect() }
-}
-
-fn check_gen(t: &Tensor, recorded: u64, op: &'static str) -> CoreResult<()> {
-    let current = t.storage_write_generation();
-    if current != recorded {
-        return Err(CoreError::ModifiedInPlace { op, recorded, current });
-    }
-    Ok(())
-}
+crate::short_fns!(
+    fn collect_borrowed<'a, const N: usize>(ts: &[&'a Tensor], preps: &[PreparedInput],) -> (Vec<&'a Tensor>, [Option<usize>; N]) => { let mut borrowed = Vec::with_capacity(ts.len()); let mut slots = [None; N]; for (i, &t) in ts.iter().enumerate() { if matches!(preps[i], PreparedInput::Borrowed(_)) { slots[i] = Some(borrowed.len()); borrowed.push(t); } } (borrowed, slots) };
+    fn record_first_err(err: &Mutex<Option<CoreError>>, e: CoreError) => { let mut slot = err.lock().unwrap_or_else(|p| p.into_inner()); if slot.is_none() { *slot = Some(e); } };
+    fn opt_chunks(buf: &mut [f32], need: bool, chunk: usize, b: usize) -> Vec<Option<&mut [f32]>> => if need { buf.chunks_mut(chunk).map(Some).collect() } else { (0..b).map(|_| None).collect() };
+    fn check_gen(t: &Tensor, recorded: u64, op: &'static str) -> CoreResult<()> => { let current = t.storage_write_generation(); if current != recorded { return Err(CoreError::ModifiedInPlace { op, recorded, current }); } Ok(()) };
+);
 
 fn feat_grad_tensor(df_vec: Vec<f32>, feat_dt: DType, shape: [usize; 4]) -> CoreResult<Tensor> {
     if feat_dt == DType::F32 {

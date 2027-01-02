@@ -112,54 +112,31 @@ pub(super) fn single_label_block(
     }
 }
 
-/// The single-label post-process of one image's candidates (sorted by anchor) for the branch `mode`: NMS for
-/// `o2m` (with optional per-candidate [`DflInputs`], parallel to `cands`), §6.6's top-k for `o2o`.
-pub(super) fn finish_candidates(
-    mode: HeadMode,
-    cands: &[Candidate],
-    dfl: DflInputs<'_>,
-    nms: &NmsConfig,
-) -> Vec<Detection> {
-    match mode {
-        HeadMode::O2m => nms_candidates_with_inputs(cands, dfl, nms),
-        HeadMode::O2o => topk_candidates(cands, nms),
+crate::short_fns!(
+    pub(super) fn finish_candidates(mode: HeadMode, cands: &[Candidate], dfl: DflInputs<'_>, nms: &NmsConfig,) -> Vec<Detection> => match mode { HeadMode::O2m => nms_candidates_with_inputs(cands, dfl, nms), HeadMode::O2o => topk_candidates(cands, nms), } => "The single-label post-process of one image's candidates (sorted by anchor) for the branch `mode`: NMS for\n`o2m` (with optional per-candidate [`DflInputs`], parallel to `cands`), §6.6's top-k for `o2o`.";
+);
+
+crate::pub_structs! {
+    /// One image's decoded output, in network-input pixels (no letterbox inverse).
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct ImagePrediction {
+        pub boxes: Vec<Xyxy> => "`[A]` decoded boxes, `xyxy`.",
+        pub scores: Vec<f32> => "`[A, nc]` row-major class scores (post-sigmoid).",
+        pub detections: Vec<Detection> => "The post-processing output (NMS, or the top-k of an `o2o` head), sorted by descending score.",
+    }
+
+    /// What [`FoloModel::predict_raw`] returns.
+    #[derive(Clone)]
+    pub struct RawPrediction {
+        pub output: HeadOutput => "The raw head outputs.",
+        pub images: Vec<ImagePrediction> => "Per image: decoded boxes and scores, and the detections after post-processing.",
     }
 }
 
-/// One image's decoded output, in network-input pixels (no letterbox inverse).
-#[derive(Debug, Clone, PartialEq)]
-pub struct ImagePrediction {
-    /// `[A]` decoded boxes, `xyxy`.
-    pub boxes: Vec<Xyxy>,
-    /// `[A, nc]` row-major class scores (post-sigmoid).
-    pub scores: Vec<f32>,
-    /// The post-processing output (NMS, or the top-k of an `o2o` head), sorted by descending score.
-    pub detections: Vec<Detection>,
-}
-
-/// What [`FoloModel::predict_raw`] returns.
-#[derive(Clone)]
-pub struct RawPrediction {
-    /// The raw head outputs.
-    pub output: HeadOutput,
-    /// Per image: decoded boxes and scores, and the detections after post-processing.
-    pub images: Vec<ImagePrediction>,
-}
-
-/// `[B, C, A]` → host `[B, A, C]` (anchor-major, the layout [`crate::decode`] takes).
-/// The tiled snapshot makes one copy without a Rayon join under the tensor read lock.
-fn anchor_major(t: &Tensor) -> Result<Vec<f32>> {
-    let t = if t.device() == Device::Cpu { t.clone() } else { t.to_device(Device::Cpu)? };
-    Ok(folo_core::cpu::snapshot_f32(&t.to_dtype(DType::F32)?.transpose(1, 2)?)?)
-}
-
-/// Validate a finite probability or blend weight in the closed unit interval.
-pub(super) fn check_unit(ctx: &str, name: &str, val: f32) -> Result<()> {
-    if !val.is_finite() || !(0.0..=1.0).contains(&val) {
-        return Err(Error::Invalid(format!("{ctx}: {name} must be in 0..=1, got {val}")));
-    }
-    Ok(())
-}
+crate::short_fns!(
+    fn anchor_major(t: &Tensor) -> Result<Vec<f32>> => { let t = if t.device() == Device::Cpu { t.clone() } else { t.to_device(Device::Cpu)? }; Ok(folo_core::cpu::snapshot_f32(&t.to_dtype(DType::F32)?.transpose(1, 2)?)?) } => "`[B, C, A]` → host `[B, A, C]` (anchor-major, the layout [`crate::decode`] takes).\nThe tiled snapshot makes one copy without a Rayon join under the tensor read lock.";
+    pub(super) fn check_unit(ctx: &str, name: &str, val: f32) -> Result<()> => { if !val.is_finite() || !(0.0..=1.0).contains(&val) { return Err(Error::Invalid(format!("{ctx}: {name} must be in 0..=1, got {val}"))); } Ok(()) } => "Validate a finite probability or blend weight in the closed unit interval.";
+);
 
 fn check_rank_table(
     ctx: &str,
@@ -207,13 +184,9 @@ pub(super) fn check_iou_detections(
 }
 
 impl HeadOutput {
-    fn anchor_dimension_error(&self, a: usize) -> Error {
-        Error::Invalid(format!(
-            "HeadOutput: box_raw {:?} / cls_raw {:?} do not match {a} anchors",
-            self.box_raw.dims(),
-            self.cls_raw.dims()
-        ))
-    }
+    crate::short_fns!(
+        fn anchor_dimension_error(&self, a: usize) -> Error => Error::Invalid(format!("HeadOutput: box_raw {:?} / cls_raw {:?} do not match {a} anchors", self.box_raw.dims(), self.cls_raw.dims()));
+    );
 
     /// Decode every image (MODEL.md §6.4): `(boxes [A], scores [A, nc])` in input pixels. CPU outputs are
     /// decoded on the CPU; outputs on another device are decoded there ([`HeadOutput::decode_on_device`])
@@ -278,21 +251,9 @@ impl HeadOutput {
         Ok(Tensor::cat(&[&boxes, &scores], 1)?.transpose(1, 2)?) // [B, A, 4 + nc]
     }
 
-    /// Per image `(boxes [A], scores [A, nc])` from the host values of [`HeadOutput::decoded_on_device`]
-    /// (`[B, A, 4 + nc]`, row-major).
-    pub fn split_decoded(all: &[f32], a: usize, nc: usize) -> Vec<(Vec<Xyxy>, Vec<f32>)> {
-        let row = 4 + nc;
-        all.par_chunks_exact(a * row)
-            .map(|img| {
-                let boxes = img.chunks_exact(row).map(|r| Xyxy::new(r[0], r[1], r[2], r[3])).collect();
-                let mut scores = Vec::with_capacity(a * nc);
-                for r in img.chunks_exact(row) {
-                    scores.extend_from_slice(&r[4..]);
-                }
-                (boxes, scores)
-            })
-            .collect()
-    }
+    crate::short_fns!(
+        pub fn split_decoded(all: &[f32], a: usize, nc: usize) -> Vec<(Vec<Xyxy>, Vec<f32>)> => { let row = 4 + nc; all.par_chunks_exact(a * row).map(|img| { let boxes = img.chunks_exact(row).map(|r| Xyxy::new(r[0], r[1], r[2], r[3])).collect(); let mut scores = Vec::with_capacity(a * nc); for r in img.chunks_exact(row) { scores.extend_from_slice(&r[4..]); } (boxes, scores) }).collect() } => "Per image `(boxes [A], scores [A, nc])` from the host values of [`HeadOutput::decoded_on_device`]\n(`[B, A, 4 + nc]`, row-major).";
+    );
 
     /// The detections of every image (MODEL.md §6.4 decode, then §9.3 NMS with `nms`, or for one-to-one
     /// outputs, [`HeadOutput::mode`] `o2o`, §6.6's top-k with `nms.conf` and `nms.max_det` and no NMS), in
@@ -414,15 +375,9 @@ impl HeadOutput {
         self.candidates_on_device_with_iou(nms, None, 0.0)
     }
 
-    /// Compact dense decode using the same score and DFL arithmetic as the site kernels.
-    pub(super) fn candidates_on_device_with_iou(
-        &self,
-        nms: &NmsConfig,
-        iou_raw: Option<&Tensor>,
-        iou_alpha: f32,
-    ) -> Result<Option<Vec<ImageCandidates>>> {
-        Ok(self.device_candidates(nms, iou_raw, iou_alpha, None)?.map(|batch| batch.images))
-    }
+    crate::short_fns!(
+        pub(super) fn candidates_on_device_with_iou(&self, nms: &NmsConfig, iou_raw: Option<&Tensor>, iou_alpha: f32,) -> Result<Option<Vec<ImageCandidates>>> => Ok(self.device_candidates(nms, iou_raw, iou_alpha, None)?.map(|batch| batch.images)) => "Compact dense decode using the same score and DFL arithmetic as the site kernels.";
+    );
 
     /// `read_iou` is for post-NMS ranking only. It must never affect the kernel's class winner or cutoff.
     pub(super) fn device_candidates(
@@ -604,20 +559,9 @@ impl HeadOutput {
         Ok(Some(DeviceCandidates { images: results, logits }))
     }
 
-    /// The decoded output `[B, A, 4 + nc]` (MODEL.md §6.4): per anchor `x1, y1, x2, y2` in input pixels, then
-    /// the `nc` class scores. A CPU tensor without gradient.
-    pub fn decode(&self) -> Result<Tensor> {
-        let (a, nc) = (self.num_anchors(), self.num_classes);
-        let images = self.decode_images()?;
-        let mut out = Vec::with_capacity(images.len() * a * (4 + nc));
-        for (boxes, scores) in &images {
-            for (b, s) in boxes.iter().zip(scores.chunks_exact(nc.max(1))) {
-                out.extend_from_slice(&[b.x1, b.y1, b.x2, b.y2]);
-                out.extend_from_slice(s);
-            }
-        }
-        Ok(Tensor::from_vec(out, [images.len(), a, 4 + nc])?)
-    }
+    crate::short_fns!(
+        pub fn decode(&self) -> Result<Tensor> => { let (a, nc) = (self.num_anchors(), self.num_classes); let images = self.decode_images()?; let mut out = Vec::with_capacity(images.len() * a * (4 + nc)); for (boxes, scores) in &images { for (b, s) in boxes.iter().zip(scores.chunks_exact(nc.max(1))) { out.extend_from_slice(&[b.x1, b.y1, b.x2, b.y2]); out.extend_from_slice(s); } } Ok(Tensor::from_vec(out, [images.len(), a, 4 + nc])?) } => "The decoded output `[B, A, 4 + nc]` (MODEL.md §6.4): per anchor `x1, y1, x2, y2` in input pixels, then\nthe `nc` class scores. A CPU tensor without gradient.";
+    );
 }
 
 // One [C, A] image can be contiguous even if the batch is a slice of a joint head.
@@ -699,21 +643,9 @@ fn read_candidate_records(
     Ok((records, logits))
 }
 
-#[inline]
-fn candidate_from_words(w: &[u32], margin: u32) -> Candidate {
-    Candidate {
-        anchor: w[0],
-        class: w[1],
-        score: f32::from_bits(w[2]),
-        bbox: Xyxy::new(
-            f32::from_bits(w[3]),
-            f32::from_bits(w[4]),
-            f32::from_bits(w[5]),
-            f32::from_bits(w[6]),
-        )
-        .remove_dfl_margin(margin),
-    }
-}
+crate::short_fns!(
+    #[inline] fn candidate_from_words(w: &[u32], margin: u32) -> Candidate => Candidate { anchor: w[0], class: w[1], score: f32::from_bits(w[2]), bbox: Xyxy::new(f32::from_bits(w[3]), f32::from_bits(w[4]), f32::from_bits(w[5]), f32::from_bits(w[6]),).remove_dfl_margin(margin), };
+);
 
 #[inline]
 fn decode_dfl_stats(
@@ -781,14 +713,9 @@ impl DeviceCandidates {
     }
 }
 
-/// The candidates of a device decode's records (`DETECT_RECORD_WORDS` words each, in arrival order), in anchor
-/// order (NMS tie-breaks by anchor).
-pub(super) fn candidates_of_records(r: &[u32], margin: u32) -> Vec<Candidate> {
-    let mut c: Vec<Candidate> =
-        r.as_chunks::<DETECT_RECORD_WORDS>().0.iter().map(|w| candidate_from_words(w, margin)).collect();
-    c.sort_unstable_by_key(|c| c.anchor);
-    c
-}
+crate::short_fns!(
+    pub(super) fn candidates_of_records(r: &[u32], margin: u32) -> Vec<Candidate> => { let mut c: Vec<Candidate> = r.as_chunks::<DETECT_RECORD_WORDS>().0.iter().map(|w| candidate_from_words(w, margin)).collect(); c.sort_unstable_by_key(|c| c.anchor); c } => "The candidates of a device decode's records (`DETECT_RECORD_WORDS` words each, in arrival order), in anchor\norder (NMS tie-breaks by anchor).";
+);
 
 /// Unpack `rec_words`-word candidate records (7 base words + optional inline DFL moments/entropy) into
 /// [`ImageCandidates`] sorted by ascending anchor index (matching NMS tie-breaking).
@@ -821,24 +748,10 @@ pub(super) fn unpack_inline_records(
 }
 
 impl FoloModel {
-    /// The predictor's model step: an eval-mode forward under `no_grad` (of the [`FoloModel::head_mode`]
-    /// branch), then decode and class-aware NMS (`nms`, MODEL.md §9.3; for an `o2o` head the top-k of §6.6) on
-    /// the host, images in parallel; outputs on a GPU are decoded there and downloaded
-    /// once ([`HeadOutput::decode_on_device`]). Boxes are in network-input
-    /// pixels; mapping back through the letterbox is the caller's job. Fails in training mode, where the
-    /// forward would update the BatchNorm statistics.
-    pub fn predict_raw(&self, x: &Tensor, nms: &NmsConfig) -> Result<RawPrediction> {
-        self.predict_raw_as(x, nms, self.head_mode())
-    }
-
-    fn check_eval(&self, op: &str) -> Result<()> {
-        if self.is_training() {
-            return Err(Error::Invalid(format!(
-                "FoloModel::{op}: the model is in training mode; call eval() or fuse() first"
-            )));
-        }
-        Ok(())
-    }
+    crate::short_fns!(
+        pub fn predict_raw(&self, x: &Tensor, nms: &NmsConfig) -> Result<RawPrediction> => self.predict_raw_as(x, nms, self.head_mode()) => "The predictor's model step: an eval-mode forward under `no_grad` (of the [`FoloModel::head_mode`]\nbranch), then decode and class-aware NMS (`nms`, MODEL.md §9.3; for an `o2o` head the top-k of §6.6) on\nthe host, images in parallel; outputs on a GPU are decoded there and downloaded\nonce ([`HeadOutput::decode_on_device`]). Boxes are in network-input\npixels; mapping back through the letterbox is the caller's job. Fails in training mode, where the\nforward would update the BatchNorm statistics.";
+        fn check_eval(&self, op: &str) -> Result<()> => { if self.is_training() { return Err(Error::Invalid(format!("FoloModel::{op}: the model is in training mode; call eval() or fuse() first"))); } Ok(()) };
+    );
 
     /// [`FoloModel::predict_raw`] with the `mode` branch and its post-processing ([`FoloModel::forward_head`]).
     pub fn predict_raw_as(&self, x: &Tensor, nms: &NmsConfig, mode: HeadMode) -> Result<RawPrediction> {

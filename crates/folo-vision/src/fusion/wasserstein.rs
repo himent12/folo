@@ -38,75 +38,30 @@ const SQRT_12: f64 = 3.464_101_615_137_754_4;
 /// `1 / √12`, converting box width/height `(w, h)` to uniform-rectangle standard deviations `(σ_x, σ_y)`.
 const INV_SQRT_12: f64 = 1.0 / SQRT_12;
 
-/// Moment-matched 2D axis-aligned Gaussian `N((cx, cy), diag(sigma_x², sigma_y²))` of a bounding box.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct GaussianBox {
-    /// Center x-coordinate `μ_x`.
-    pub cx: f64,
-    /// Center y-coordinate `μ_y`.
-    pub cy: f64,
-    /// Horizontal standard deviation `σ_x = w / √12 >= 0`.
-    pub sigma_x: f64,
-    /// Vertical standard deviation `σ_y = h / √12 >= 0`.
-    pub sigma_y: f64,
+crate::pub_structs! {
+    /// Moment-matched 2D axis-aligned Gaussian `N((cx, cy), diag(sigma_x², sigma_y²))` of a bounding box.
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub struct GaussianBox {
+        pub cx: f64 => "Center x-coordinate `μ_x`.",
+        pub cy: f64 => "Center y-coordinate `μ_y`.",
+        pub sigma_x: f64 => "Horizontal standard deviation `σ_x = w / √12 >= 0`.",
+        pub sigma_y: f64 => "Vertical standard deviation `σ_y = h / √12 >= 0`.",
+    }
 }
 
 impl GaussianBox {
-    /// Convert an [`Xyxy`] box into its moment-matched 2D Gaussian `N((cx, cy), diag(w²/12, h²/12))`.
-    #[inline]
-    pub fn from_xyxy(b: &Xyxy) -> Self {
-        let (x1, y1, x2, y2) = (f64::from(b.x1), f64::from(b.y1), f64::from(b.x2), f64::from(b.y2));
-        Self {
-            cx: 0.5 * (x1 + x2),
-            cy: 0.5 * (y1 + y2),
-            sigma_x: (x2 - x1).max(0.0) * INV_SQRT_12,
-            sigma_y: (y2 - y1).max(0.0) * INV_SQRT_12,
-        }
-    }
-
-    /// Convert back to an [`Xyxy`] bounding box (`w = √12 · σ_x`, `h = √12 · σ_y`).
-    #[inline]
-    pub fn to_xyxy(self) -> Xyxy {
-        let (hw, hh) = (0.5 * SQRT_12 * self.sigma_x.max(0.0), 0.5 * SQRT_12 * self.sigma_y.max(0.0));
-        Xyxy::new((self.cx - hw) as f32, (self.cy - hh) as f32, (self.cx + hw) as f32, (self.cy + hh) as f32)
-    }
-
-    /// Exact squared 2-Wasserstein distance `W₂²(self, other)` in pixels².
-    #[inline]
-    pub fn w2_squared(self, other: Self) -> f64 {
-        let (dx, dy, dsx, dsy) = (
-            self.cx - other.cx,
-            self.cy - other.cy,
-            self.sigma_x - other.sigma_x,
-            self.sigma_y - other.sigma_y,
-        );
-        dx * dx + dy * dy + dsx * dsx + dsy * dsy
-    }
+    crate::short_fns!(
+        #[inline] pub fn from_xyxy(b: &Xyxy) -> Self => { let (x1, y1, x2, y2) = (f64::from(b.x1), f64::from(b.y1), f64::from(b.x2), f64::from(b.y2)); Self { cx: 0.5 * (x1 + x2), cy: 0.5 * (y1 + y2), sigma_x: (x2 - x1).max(0.0) * INV_SQRT_12, sigma_y: (y2 - y1).max(0.0) * INV_SQRT_12, } } => "Convert an [`Xyxy`] box into its moment-matched 2D Gaussian `N((cx, cy), diag(w²/12, h²/12))`.";
+        #[inline] pub fn to_xyxy(self) -> Xyxy => { let (hw, hh) = (0.5 * SQRT_12 * self.sigma_x.max(0.0), 0.5 * SQRT_12 * self.sigma_y.max(0.0)); Xyxy::new((self.cx - hw) as f32, (self.cy - hh) as f32, (self.cx + hw) as f32, (self.cy + hh) as f32) } => "Convert back to an [`Xyxy`] bounding box (`w = √12 · σ_x`, `h = √12 · σ_y`).";
+        #[inline] pub fn w2_squared(self, other: Self) -> f64 => { let (dx, dy, dsx, dsy) = (self.cx - other.cx, self.cy - other.cy, self.sigma_x - other.sigma_x, self.sigma_y - other.sigma_y,); dx * dx + dy * dy + dsx * dsx + dsy * dsy } => "Exact squared 2-Wasserstein distance `W₂²(self, other)` in pixels².";
+    );
 }
 
-/// Exact squared 2-Wasserstein distance `W₂²` between two axis-aligned boxes modeled as
-/// `N((cx, cy), diag(w²/12, h²/12))`.
-#[inline]
-pub fn w2_squared_distance(a: &Xyxy, b: &Xyxy) -> f64 {
-    GaussianBox::from_xyxy(a).w2_squared(GaussianBox::from_xyxy(b))
-}
-
-/// Exact 2-Wasserstein distance `W₂(a, b) = sqrt(W₂²(a, b))` in pixels.
-#[inline]
-pub fn w2_distance(a: &Xyxy, b: &Xyxy) -> f64 {
-    w2_squared_distance(a, b).sqrt()
-}
-
-#[inline]
-fn max_valid_weight(boxes: &[Xyxy], weights: &[f64]) -> Option<f64> {
-    let max_w = boxes
-        .iter()
-        .zip(weights)
-        .filter(|(b, w)| b.is_finite() && w.is_finite() && **w > 0.0)
-        .map(|(_, &w)| w)
-        .fold(0.0f64, f64::max);
-    (max_w > 0.0).then_some(max_w)
-}
+crate::short_fns!(
+    #[inline] pub fn w2_squared_distance(a: &Xyxy, b: &Xyxy) -> f64 => GaussianBox::from_xyxy(a).w2_squared(GaussianBox::from_xyxy(b)) => "Exact squared 2-Wasserstein distance `W₂²` between two axis-aligned boxes modeled as\n`N((cx, cy), diag(w²/12, h²/12))`.";
+    #[inline] pub fn w2_distance(a: &Xyxy, b: &Xyxy) -> f64 => w2_squared_distance(a, b).sqrt() => "Exact 2-Wasserstein distance `W₂(a, b) = sqrt(W₂²(a, b))` in pixels.";
+    #[inline] fn max_valid_weight(boxes: &[Xyxy], weights: &[f64]) -> Option<f64> => { let max_w = boxes.iter().zip(weights).filter(|(b, w)| b.is_finite() && w.is_finite() && **w > 0.0).map(|(_, &w)| w).fold(0.0f64, f64::max); (max_w > 0.0).then_some(max_w) };
+);
 
 /// Exact closed-form 2-Wasserstein barycenter of candidate `boxes` with non-negative `weights`.
 ///
@@ -136,18 +91,9 @@ pub fn w2_barycenter(boxes: &[Xyxy], weights: &[f64]) -> Option<Xyxy> {
     Some(GaussianBox { cx: cx * inv, cy: cy * inv, sigma_x: sx * inv, sigma_y: sy * inv }.to_xyxy())
 }
 
-/// Harmonic axis precision `(p_x, p_y)` from per-side DFL edge precisions `[p_l, p_t, p_r, p_b]`.
-///
-/// Equals the reciprocal of the mean horizontal / vertical edge variance:
-/// `p_x = 2 p_l p_r / (p_l + p_r)`, `p_y = 2 p_t p_b / (p_t + p_b)`.
-#[inline]
-fn axis_precisions(p: [f32; 4]) -> (f64, f64) {
-    let pair = |a: f32, b: f32| -> f64 {
-        let (a, b) = (f64::from(a), f64::from(b));
-        if a.is_finite() && b.is_finite() && a > 0.0 && b > 0.0 { (2.0 * a * b) / (a + b) } else { 0.0 }
-    };
-    (pair(p[0], p[2]), pair(p[1], p[3]))
-}
+crate::short_fns!(
+    #[inline] fn axis_precisions(p: [f32; 4]) -> (f64, f64) => { let pair = |a: f32, b: f32| -> f64 { let (a, b) = (f64::from(a), f64::from(b)); if a.is_finite() && b.is_finite() && a > 0.0 && b > 0.0 { (2.0 * a * b) / (a + b) } else { 0.0 } }; (pair(p[0], p[2]), pair(p[1], p[3])) } => "Harmonic axis precision `(p_x, p_y)` from per-side DFL edge precisions `[p_l, p_t, p_r, p_b]`.\n\nEquals the reciprocal of the mean horizontal / vertical edge variance:\n`p_x = 2 p_l p_r / (p_l + p_r)`, `p_y = 2 p_t p_b / (p_t + p_b)`.";
+);
 
 /// Precision-weighted anisotropic 2-Wasserstein Gaussian barycenter of `boxes` with base `weights`
 /// and per-side DFL edge precisions `precisions` (`[p_l, p_t, p_r, p_b]`).
@@ -277,11 +223,9 @@ mod tests {
     use super::*;
     use crate::fusion::{fuse_boxes, fuse_boxes_sebf};
 
-    fn frechet_objective(candidate: &Xyxy, boxes: &[Xyxy], weights: &[f64]) -> f64 {
-        let g = GaussianBox::from_xyxy(candidate);
-        let wsum: f64 = weights.iter().sum();
-        boxes.iter().zip(weights).map(|(b, &w)| (w / wsum) * g.w2_squared(GaussianBox::from_xyxy(b))).sum()
-    }
+    crate::short_fns!(
+        fn frechet_objective(candidate: &Xyxy, boxes: &[Xyxy], weights: &[f64]) -> f64 => { let g = GaussianBox::from_xyxy(candidate); let wsum: f64 = weights.iter().sum(); boxes.iter().zip(weights).map(|(b, &w)| (w / wsum) * g.w2_squared(GaussianBox::from_xyxy(b))).sum() };
+    );
 
     #[test]
     fn nan_fusion_threshold_excludes_neighbors() {

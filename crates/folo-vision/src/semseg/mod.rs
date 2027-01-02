@@ -54,13 +54,9 @@ pub use post::class_masks;
 pub use train::{SemSegEpoch, SemSegTrainer};
 
 impl FoloSemSegModel {
-    /// The class of every pixel of `images`, at their own sizes. The network sees them letterboxed to `size`: a number
-    /// for the square, or an [`InputSize`]. The model must be in evaluation mode.
-    pub fn predict(&self, images: &[Image], size: impl Into<InputSize>) -> Result<Vec<ClassMask>> {
-        predict_batch(images, size.into(), &self.detector, |input, letterboxes| {
-            class_masks(&self.forward(&input)?, &letterboxes)
-        })
-    }
+    crate::short_fns!(
+        pub fn predict(&self, images: &[Image], size: impl Into<InputSize>) -> Result<Vec<ClassMask>> => predict_batch(images, size.into(), &self.detector, |input, letterboxes| { class_masks(&self.forward(&input)?, &letterboxes) }) => "The class of every pixel of `images`, at their own sizes. The network sees them letterboxed to `size`: a number\nfor the square, or an [`InputSize`]. The model must be in evaluation mode.";
+    );
 
     /// Measures the model on a dataset with its classes, at the size of each image. The model must be in evaluation
     /// mode. Images that cannot be read are left out and listed in the report.
@@ -81,13 +77,7 @@ impl FoloSemSegModel {
         Ok(SemSegReport { unreadable, ..eval.compute() })
     }
 
-    /// Checks that a dataset has images and the classes and ignore index of this model.
-    fn check_dataset(&self, data: &dyn SemSegDataset) -> Result<()> {
-        check_dataset_classes(data.is_empty(), data.class_names().len(), self.num_classes())?;
-        let (have, want) = (data.ignore_index(), self.ignore_index());
-        if have != want {
-            return Err(Error::Dataset(format!("the dataset ignores the value {have}, the model {want}")));
-        }
-        Ok(())
-    }
+    crate::short_fns!(
+        fn check_dataset(&self, data: &dyn SemSegDataset) -> Result<()> => { check_dataset_classes(data.is_empty(), data.class_names().len(), self.num_classes())?; let (have, want) = (data.ignore_index(), self.ignore_index()); if have != want { return Err(Error::Dataset(format!("the dataset ignores the value {have}, the model {want}"))); } Ok(()) } => "Checks that a dataset has images and the classes and ignore index of this model.";
+    );
 }

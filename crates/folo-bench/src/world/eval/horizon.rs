@@ -61,11 +61,9 @@ impl RewardDoneAccum {
         *gt_already_terminated |= gt_term;
     }
 
-    pub(crate) fn check_consistent(&self) -> std::result::Result<(), String> {
-        self.reward_cons
-            .check("inconsistent reward head: entry must emit Some(reward) or None consistently")?;
-        self.done_cons.check("inconsistent done head: entry must emit Some(done) or None consistently")
-    }
+    crate::short_fns!(
+        pub(crate) fn check_consistent(&self) -> std::result::Result<(), String> => { self.reward_cons.check("inconsistent reward head: entry must emit Some(reward) or None consistently")?; self.done_cons.check("inconsistent done head: entry must emit Some(done) or None consistently") };
+    );
 
     pub(crate) fn finalize(&self) -> Option<RewardDoneMetrics> {
         if self.reward_samples == 0 && self.done_samples == 0 {

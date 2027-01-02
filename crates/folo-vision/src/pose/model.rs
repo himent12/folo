@@ -32,20 +32,15 @@ pub_structs! {
     }
 }
 
-/// The position in input pixels of a keypoint's raw `[x, y]` for an anchor centred at `anchor` pixels: YOLO's
-/// `(2 raw + anchor - 0.5) * stride` with the anchor in cells.
-pub fn decode_point(raw: [f32; 2], anchor: [f32; 2], stride: f32) -> [f32; 2] {
-    [0, 1].map(|i| (2.0 * raw[i] - 0.5) * stride + anchor[i])
-}
+crate::short_fns!(
+    pub fn decode_point(raw: [f32; 2], anchor: [f32; 2], stride: f32) -> [f32; 2] => [0, 1].map(|i| (2.0 * raw[i] - 0.5) * stride + anchor[i]) => "The position in input pixels of a keypoint's raw `[x, y]` for an anchor centred at `anchor` pixels: YOLO's\n`(2 raw + anchor - 0.5) * stride` with the anchor in cells.";
+);
 
 impl Module for FoloPoseModel {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        self.detector.visit_children(f);
-        f("kpt", &self.kpt);
-    }
-    fn mode(&self) -> Option<&Mode> {
-        self.detector.mode()
-    }
+    crate::short_fns!(
+        fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) => { self.detector.visit_children(f); f("kpt", &self.kpt); };
+        fn mode(&self) -> Option<&Mode> => self.detector.mode();
+    );
 }
 
 impl FoloPoseModel {

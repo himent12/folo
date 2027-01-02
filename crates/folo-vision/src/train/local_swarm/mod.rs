@@ -31,11 +31,9 @@ use super::{AutoBatchPlan, ResumeOverrides, TrainConfig, TrainData, TrainOptions
 use crate::error::{Error, Result};
 use crate::loss::DistillConfig;
 
-/// Partitions a run's CPU data-loader worker budget across `world_size` ranks (`0` stays `0`,
-/// positive counts give each rank `(total_workers / world_size).max(1)`).
-pub(super) fn partition_workers(total_workers: usize, world_size: usize) -> usize {
-    if total_workers == 0 { 0 } else { (total_workers / world_size.max(1)).max(1) }
-}
+crate::short_fns!(
+    pub(super) fn partition_workers(total_workers: usize, world_size: usize) -> usize => if total_workers == 0 { 0 } else { (total_workers / world_size.max(1)).max(1) } => "Partitions a run's CPU data-loader worker budget across `world_size` ranks (`0` stays `0`,\npositive counts give each rank `(total_workers / world_size).max(1)`).";
+);
 
 fn validate_swarm_devices(devices: &[Device]) -> Result<()> {
     let max = folo_api::MAX_SWARM_SIZE as usize;
@@ -197,21 +195,9 @@ fn resolve_swarm_auto_batch(
 /// How one rank's thread ended: its run's result, or `Err(())` when it panicked.
 pub(super) type RankOutcome = std::result::Result<Result<TrainSummary>, ()>;
 
-/// Takes the root-cause error out of `outcomes`: the first rank that aborted the group (e.g. GPU OOM on
-/// rank 1), then any other failing or panicking rank in rank order. `None` when every rank succeeded.
-pub(super) fn take_root_error(
-    first_abort_rank: Option<usize>,
-    outcomes: &mut [RankOutcome],
-) -> Option<Error> {
-    let rank = first_abort_rank
-        .into_iter()
-        .chain(0..outcomes.len())
-        .find(|&r| outcomes.get(r).is_some_and(|o| !matches!(o, Ok(Ok(_)))))?;
-    match std::mem::replace(&mut outcomes[rank], Err(())) {
-        Ok(Err(e)) => Some(e),
-        _ => Some(Error::Failed(format!("swarm worker {} panicked", rank + 1))),
-    }
-}
+crate::short_fns!(
+    pub(super) fn take_root_error(first_abort_rank: Option<usize>, outcomes: &mut [RankOutcome],) -> Option<Error> => { let rank = first_abort_rank.into_iter().chain(0..outcomes.len()).find(|&r| outcomes.get(r).is_some_and(|o| !matches!(o, Ok(Ok(_)))))?; match std::mem::replace(&mut outcomes[rank], Err(())) { Ok(Err(e)) => Some(e), _ => Some(Error::Failed(format!("swarm worker {} panicked", rank + 1))), } } => "Takes the root-cause error out of `outcomes`: the first rank that aborted the group (e.g. GPU OOM on\nrank 1), then any other failing or panicking rank in rank order. `None` when every rank succeeded.";
+);
 
 /// Multi-rank in-process trainer coordinating `world_size` [`Trainer`] instances over [`LocalExchange`].
 ///
@@ -236,31 +222,11 @@ fn shared_ram(cfg: &TrainConfig, data: &TrainData, cache: CacheMode) -> Result<O
     })
 }
 
-/// The cached features of a run that learns from them, opened once, so that all workers read the same files.
-fn shared_features(distill: Option<&DistillConfig>) -> Result<Option<Arc<VfmStore>>> {
-    let spec = distill.filter(|d| d.has_vfm()).and_then(|d| d.vfm_dir.as_deref());
-    Ok(spec.map(VfmStore::open_spec).transpose()?.map(Arc::new))
-}
-
-fn prepare_swarm_group(
-    devices: &[Device],
-    opts: TrainOptions,
-    share_weights: bool,
-) -> Result<(GroupControl, Arc<AtomicBool>, Vec<TrainOptions>)> {
-    let exchanges = LocalExchange::group(devices.len())?;
-    let (control, stop) = (exchanges[0].control(), opts.stop.clone());
-    let rank_opts = split_rank_options(&exchanges, opts, share_weights)?;
-    Ok((control, stop, rank_opts))
-}
-
-fn validate_swarm_entry(devices: &[Device], opts: &TrainOptions) -> Result<()> {
-    validate_swarm_devices(devices)?;
-    config_error_if!(
-        opts.swarm.is_some(),
-        "LocalSwarmTrainer manages Swarm membership itself; leave TrainOptions::swarm unset"
-    );
-    Ok(())
-}
+crate::short_fns!(
+    fn shared_features(distill: Option<&DistillConfig>) -> Result<Option<Arc<VfmStore>>> => { let spec = distill.filter(|d| d.has_vfm()).and_then(|d| d.vfm_dir.as_deref()); Ok(spec.map(VfmStore::open_spec).transpose()?.map(Arc::new)) } => "The cached features of a run that learns from them, opened once, so that all workers read the same files.";
+    fn prepare_swarm_group(devices: &[Device], opts: TrainOptions, share_weights: bool,) -> Result<(GroupControl, Arc<AtomicBool>, Vec<TrainOptions>)> => { let exchanges = LocalExchange::group(devices.len())?; let (control, stop) = (exchanges[0].control(), opts.stop.clone()); let rank_opts = split_rank_options(&exchanges, opts, share_weights)?; Ok((control, stop, rank_opts)) };
+    fn validate_swarm_entry(devices: &[Device], opts: &TrainOptions) -> Result<()> => { validate_swarm_devices(devices)?; config_error_if!(opts.swarm.is_some(), "LocalSwarmTrainer manages Swarm membership itself; leave TrainOptions::swarm unset"); Ok(()) };
+);
 
 macro_rules! swarm_getters {
     ($s:ident; $($(#[$m:meta])* $name:ident -> $ty:ty => $body:expr;)*) => {
@@ -527,25 +493,7 @@ where
     Ok(trainers)
 }
 
-/// Trains a detector across `devices` in-process using synchronous local SGD over [`LocalExchange`].
-///
-/// Rank 0 owns validation, checkpoints, `config.json`, `metrics.jsonl`, and `opts.events`.
-pub fn train_local_swarm(
-    cfg: TrainConfig,
-    devices: Vec<Device>,
-    data: TrainData,
-    opts: TrainOptions,
-) -> Result<TrainSummary> {
-    LocalSwarmTrainer::new(cfg, devices, data, opts)?.run()
-}
-
-/// Resumes a swarm checkpoint across `devices` in-process using [`LocalExchange`].
-pub fn resume_local_swarm(
-    checkpoint: impl AsRef<Path>,
-    devices: Vec<Device>,
-    data: TrainData,
-    opts: TrainOptions,
-    overrides: ResumeOverrides,
-) -> Result<TrainSummary> {
-    LocalSwarmTrainer::resume(checkpoint, devices, data, opts, overrides)?.run()
-}
+crate::short_fns!(
+    pub fn train_local_swarm(cfg: TrainConfig, devices: Vec<Device>, data: TrainData, opts: TrainOptions,) -> Result<TrainSummary> => LocalSwarmTrainer::new(cfg, devices, data, opts)?.run() => "Trains a detector across `devices` in-process using synchronous local SGD over [`LocalExchange`].\n\nRank 0 owns validation, checkpoints, `config.json`, `metrics.jsonl`, and `opts.events`.";
+    pub fn resume_local_swarm(checkpoint: impl AsRef<Path>, devices: Vec<Device>, data: TrainData, opts: TrainOptions, overrides: ResumeOverrides,) -> Result<TrainSummary> => LocalSwarmTrainer::resume(checkpoint, devices, data, opts, overrides)?.run() => "Resumes a swarm checkpoint across `devices` in-process using [`LocalExchange`].";
+);

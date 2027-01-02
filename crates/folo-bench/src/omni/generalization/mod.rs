@@ -74,19 +74,9 @@ impl OmniVenueMetrics {
 }
 
 impl OmniGeneralizationReport {
-    fn check_finite(&self) -> Result<()> {
-        crate::ensure!(
-            self.in_domain.is_finite()
-                && self.unseen_venues.iter().all(OmniVenueMetrics::is_finite)
-                && self.unseen_mean.is_finite()
-                && self.generalization_gap_map50.is_finite()
-                && self.generalization_gap_psnr.is_none_or(f64::is_finite),
-            OmniBenchError::Entry(
-                "omni generalization report contains a non-finite floating-point value".into()
-            ),
-        );
-        Ok(())
-    }
+    crate::short_fns!(
+        fn check_finite(&self) -> Result<()> => { crate::ensure!(self.in_domain.is_finite() && self.unseen_venues.iter().all(OmniVenueMetrics::is_finite) && self.unseen_mean.is_finite() && self.generalization_gap_map50.is_finite() && self.generalization_gap_psnr.is_none_or(f64::is_finite), OmniBenchError::Entry("omni generalization report contains a non-finite floating-point value".into()),); Ok(()) };
+    );
 }
 
 struct VenueEpisode {
@@ -97,11 +87,9 @@ struct VenueEpisode {
     step_boxes: Vec<Vec<FrameBox>>,
 }
 
-pub(super) fn build_venue_env(spec: &ProceduralEnvSpec, min_steps: u32) -> Result<ProceduralEnv> {
-    let mut adj = spec.clone();
-    adj.max_steps = adj.max_steps.max(min_steps).min(MAX_PROCEDURAL_STEPS);
-    ProceduralEnv::new(adj).map_err(|e| OmniBenchError::Env(e.to_string()))
-}
+crate::short_fns!(
+    pub(super) fn build_venue_env(spec: &ProceduralEnvSpec, min_steps: u32) -> Result<ProceduralEnv> => { let mut adj = spec.clone(); adj.max_steps = adj.max_steps.max(min_steps).min(MAX_PROCEDURAL_STEPS); ProceduralEnv::new(adj).map_err(|e| OmniBenchError::Env(e.to_string())) };
+);
 
 fn sample_exploratory_action(
     space: &ActionSpace,
@@ -249,11 +237,9 @@ impl BoxTrackAccum {
         self.fn_count += (truths.len() as u64).saturating_sub(tp);
     }
 
-    fn finalize(&self) -> (f64, Option<f64>) {
-        let denom = 2 * self.tp + self.fp + self.fn_count;
-        let f1 = if denom == 0 { 0.0 } else { clean_f64((2 * self.tp) as f64 / denom as f64) };
-        (f1, (self.tp > 0).then(|| clean_f64(self.centroid_err_sum / self.tp as f64)))
-    }
+    crate::short_fns!(
+        fn finalize(&self) -> (f64, Option<f64>) => { let denom = 2 * self.tp + self.fp + self.fn_count; let f1 = if denom == 0 { 0.0 } else { clean_f64((2 * self.tp) as f64 / denom as f64) }; (f1, (self.tp > 0).then(|| clean_f64(self.centroid_err_sum / self.tp as f64))) };
+    );
 }
 
 fn evaluate_venue<E: OmniEntry + ?Sized>(
@@ -393,12 +379,9 @@ fn hash_venue_spec(h: &mut Digest128, v: &OmniVenueSpec) {
     }
 }
 
-fn hash_venue_metrics(h: &mut Digest128, m: &OmniVenueMetrics) {
-    digest_write!(*h;
-        str: &m.venue_name, f64s: &[m.clean_map50, m.clean_map50_95, m.forecast_h1_map50],
-        opt_f64: m.psnr_1, f64s: &[m.ssim_1, m.entity_iou_f1], opt_f64: m.entity_centroid_err
-    );
-}
+crate::short_fns!(
+    fn hash_venue_metrics(h: &mut Digest128, m: &OmniVenueMetrics) => { digest_write!(*h; str: &m.venue_name, f64s: &[m.clean_map50, m.clean_map50_95, m.forecast_h1_map50], opt_f64: m.psnr_1, f64s: &[m.ssim_1, m.entity_iou_f1], opt_f64: m.entity_centroid_err); };
+);
 
 fn compute_generalization_fingerprint(
     cfg: &OmniGeneralizationConfig,

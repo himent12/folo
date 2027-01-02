@@ -72,35 +72,11 @@ fn gpu_targets(
         })
         .collect()
 }
-fn image_gts<'a>(tables: &'a [GpuTargetTable<'a>]) -> Vec<folo_gpu::detect::ImageGt<'a>> {
-    tables
-        .iter()
-        .map(|t| folo_gpu::detect::ImageGt {
-            boxes: &t.boxes,
-            labels: &t.labels,
-            weights: t.weights.as_deref(),
-            ignore_boxes: &t.ignore_boxes,
-            ignore_labels: &t.ignore_labels,
-        })
-        .collect()
-}
-fn anchor_table(anchors: &Anchors) -> folo_gpu::detect::AnchorTable<'_> {
-    folo_gpu::detect::AnchorTable { points: &anchors.points, strides: &anchors.strides }
-}
-fn gpu_tal(cfg: &LossConfig) -> folo_gpu::detect::TalSettings {
-    let t = &cfg.tal;
-    folo_gpu::detect::TalSettings {
-        topk: t.topk,
-        topk2: t.topk2,
-        alpha: t.alpha,
-        beta: t.beta,
-        eps: t.eps,
-        min_box_size: t.min_box_size,
-        eps_free: t.eps_free,
-        nwd_weight: t.nwd_weight,
-        stal_min_px: t.stal_min_px,
-    }
-}
+crate::short_fns!(
+    fn image_gts<'a>(tables: &'a [GpuTargetTable<'a>]) -> Vec<folo_gpu::detect::ImageGt<'a>> => tables.iter().map(|t| folo_gpu::detect::ImageGt { boxes: &t.boxes, labels: &t.labels, weights: t.weights.as_deref(), ignore_boxes: &t.ignore_boxes, ignore_labels: &t.ignore_labels, }).collect();
+    fn anchor_table(anchors: &Anchors) -> folo_gpu::detect::AnchorTable<'_> => folo_gpu::detect::AnchorTable { points: &anchors.points, strides: &anchors.strides };
+    fn gpu_tal(cfg: &LossConfig) -> folo_gpu::detect::TalSettings => { let t = &cfg.tal; folo_gpu::detect::TalSettings { topk: t.topk, topk2: t.topk2, alpha: t.alpha, beta: t.beta, eps: t.eps, min_box_size: t.min_box_size, eps_free: t.eps_free, nwd_weight: t.nwd_weight, stal_min_px: t.stal_min_px, } };
+);
 
 pub(super) fn detection_loss_device_with_assignment(
     box_raw: &Tensor,
@@ -164,17 +140,9 @@ pub(crate) fn encode_detection_loss_device(
     })
 }
 
-/// Borrow the anchors and packed targets for a dispatch, sharing the same buffers across heads.
-pub fn with_device_targets<R>(
-    anchors: &Anchors,
-    targets: &[ImageTargets],
-    pseudo_weight_gamma: f32,
-    pseudo_ignore_below: f32,
-    dispatch: impl FnOnce(&folo_gpu::detect::AnchorTable<'_>, &[folo_gpu::detect::ImageGt<'_>]) -> R,
-) -> R {
-    let tables = gpu_targets(targets, pseudo_weight_gamma, pseudo_ignore_below);
-    dispatch(&anchor_table(anchors), &image_gts(&tables))
-}
+crate::short_fns!(
+    pub fn with_device_targets<R>(anchors: &Anchors, targets: &[ImageTargets], pseudo_weight_gamma: f32, pseudo_ignore_below: f32, dispatch: impl FnOnce(&folo_gpu::detect::AnchorTable<'_>, &[folo_gpu::detect::ImageGt<'_>]) -> R,) -> R => { let tables = gpu_targets(targets, pseudo_weight_gamma, pseudo_ignore_below); dispatch(&anchor_table(anchors), &image_gts(&tables)) } => "Borrow the anchors and packed targets for a dispatch, sharing the same buffers across heads.";
+);
 
 /// Convert a loss configuration already checked by [`super::device_loss_supported`].
 pub fn device_loss_settings(cfg: &LossConfig) -> folo_gpu::detect::LossSettings {
@@ -206,14 +174,9 @@ pub fn device_loss_settings(cfg: &LossConfig) -> folo_gpu::detect::LossSettings 
     }
 }
 
-/// Unpack `DeviceLoss::stats` into `(total_value, items, num_fg, target_score_sum, inputs_finite)`.
-pub(crate) fn decode_device_loss_values(st: &[f32]) -> (f32, LossItems, usize, f32, bool) {
-    if st[6] != 0.0 {
-        let nan = f32::NAN;
-        return (nan, LossItems { box_: nan, cls: nan, dfl: nan }, 0, 0.0, false);
-    }
-    (st[0], LossItems { box_: st[1], cls: st[2], dfl: st[3] }, st[4] as usize, st[5], true)
-}
+crate::short_fns!(
+    pub(crate) fn decode_device_loss_values(st: &[f32]) -> (f32, LossItems, usize, f32, bool) => { if st[6] != 0.0 { let nan = f32::NAN; return (nan, LossItems { box_: nan, cls: nan, dfl: nan }, 0, 0.0, false); } (st[0], LossItems { box_: st[1], cls: st[2], dfl: st[3] }, st[4] as usize, st[5], true) } => "Unpack `DeviceLoss::stats` into `(total_value, items, num_fg, target_score_sum, inputs_finite)`.";
+);
 
 /// Unpack pre-downloaded GPU assignment buffers (`picks`, `slots`) into a host [`BatchAssignment`].
 /// The sizes and slices must come from the same assignment and matching image targets.

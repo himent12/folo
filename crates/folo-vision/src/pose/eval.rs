@@ -22,12 +22,9 @@ pub const COCO_SIGMAS: [f32; 17] = [
     0.089, 0.089,
 ];
 
-/// How far each keypoint may be off, relative to the object's size: [`COCO_SIGMAS`] for COCO's layout of 17 keypoints
-/// with visibility, else `1 / K` for all, as in YOLO-pose.
-pub fn default_sigmas(layout: &KeypointLayout) -> Vec<f32> {
-    let k = layout.num_keypoints();
-    if layout.kpt_shape == [17, 3] { COCO_SIGMAS.to_vec() } else { vec![1.0 / k as f32; k] }
-}
+crate::short_fns!(
+    pub fn default_sigmas(layout: &KeypointLayout) -> Vec<f32> => { let k = layout.num_keypoints(); if layout.kpt_shape == [17, 3] { COCO_SIGMAS.to_vec() } else { vec![1.0 / k as f32; k] } } => "How far each keypoint may be off, relative to the object's size: [`COCO_SIGMAS`] for COCO's layout of 17 keypoints\nwith visibility, else `1 / K` for all, as in YOLO-pose.";
+);
 
 pub_structs! {
     /// An object to find, in pixels of the image.
@@ -42,19 +39,9 @@ pub_structs! {
 }
 
 impl PoseTruth {
-    /// A dataset label in a `width x height` image. Its area is estimated as 0.53 times that of its box.
-    pub fn from_label(label: &PoseLabel, width: u32, height: u32) -> Self {
-        let (w, h) = (width as f32, height as f32);
-        let bbox = pixel_box(&label.bbox, w, h);
-        let place = |k: &KeypointLabel| KeypointLabel::new(k.x * w, k.y * h, k.visibility);
-        PoseTruth {
-            class: label.class(),
-            bbox,
-            area: bbox.area() * OUTLINE_TO_BOX,
-            keypoints: label.keypoints.iter().map(place).collect(),
-            crowd: false,
-        }
-    }
+    crate::short_fns!(
+        pub fn from_label(label: &PoseLabel, width: u32, height: u32) -> Self => { let (w, h) = (width as f32, height as f32); let bbox = pixel_box(&label.bbox, w, h); let place = |k: &KeypointLabel| KeypointLabel::new(k.x * w, k.y * h, k.visibility); PoseTruth { class: label.class(), bbox, area: bbox.area() * OUTLINE_TO_BOX, keypoints: label.keypoints.iter().map(place).collect(), crowd: false, } } => "A dataset label in a `width x height` image. Its area is estimated as 0.53 times that of its box.";
+    );
 }
 
 /// OKS exactly as pycocotools computes it: the mean over the labelled keypoints of `exp(-d² / (2 (2σ)² area))`. For
@@ -110,18 +97,9 @@ pub struct PoseEvaluator {
 }
 
 impl PoseEvaluator {
-    /// An evaluator for `num_classes` classes with one sigma per keypoint, usually [`default_sigmas`].
-    pub fn new(num_classes: usize, sigmas: Vec<f32>) -> Result<Self> {
-        config_error_if!(
-            sigmas.is_empty() || !sigmas.iter().all(|s| s.is_finite() && *s > 0.0),
-            "keypoint sigmas must be positive, got {sigmas:?}"
-        );
-        Ok(PoseEvaluator {
-            boxes: Evaluator::new(num_classes),
-            keypoints: OverlapEvaluator::new(num_classes, MAX_DETS),
-            sigmas,
-        })
-    }
+    crate::short_fns!(
+        pub fn new(num_classes: usize, sigmas: Vec<f32>) -> Result<Self> => { config_error_if!(sigmas.is_empty() || !sigmas.iter().all(|s| s.is_finite() && *s > 0.0), "keypoint sigmas must be positive, got {sigmas:?}"); Ok(PoseEvaluator { boxes: Evaluator::new(num_classes), keypoints: OverlapEvaluator::new(num_classes, MAX_DETS), sigmas, }) } => "An evaluator for `num_classes` classes with one sigma per keypoint, usually [`default_sigmas`].";
+    );
 
     /// Adds one image.
     ///
@@ -145,9 +123,7 @@ impl PoseEvaluator {
         self.keypoints.add_image(&scored, &targets, |d, t| oks(&preds[d].keypoints, &truths[t], sigmas));
     }
 
-    /// The metrics of everything added so far.
-    pub fn compute(&self) -> PoseReport {
-        let (boxes, keypoints) = (self.boxes.compute(), self.keypoints.compute());
-        PoseReport { boxes, keypoints, unreadable: Vec::new() }
-    }
+    crate::short_fns!(
+        pub fn compute(&self) -> PoseReport => { let (boxes, keypoints) = (self.boxes.compute(), self.keypoints.compute()); PoseReport { boxes, keypoints, unreadable: Vec::new() } } => "The metrics of everything added so far.";
+    );
 }

@@ -12,54 +12,18 @@ use super::{OptimizerChoice, TrainSummary, Trainer};
 use crate::error::{Error, Result};
 use crate::val::{ValConfig, ValResult, val_metrics, validate_detector};
 
-/// Whether early stopping has triggered after `completed_epochs` finished (1-based count) given `best` and
-/// `patience`. `patience == 0` disables early stopping.
-pub fn early_stopped_at(completed_epochs: u64, best: &BestState, patience: u32) -> bool {
-    patience > 0
-        && completed_epochs > 0
-        && best.fitness.is_some()
-        && (completed_epochs.min(i64::MAX as u64) as i64 - 1).saturating_sub(best.epoch) >= patience as i64
-}
-
-/// Early stopping (§8.7): record `fitness` of 0-based epoch `e` in `best`, returning `(improved, stop)`.
-/// `patience == 0` disables early stopping.
-pub fn update_best(best: &mut BestState, e: u32, fitness: f64, patience: u32) -> (bool, bool) {
-    let improved = fitness.is_finite() && best.fitness.is_none_or(|b| fitness > b);
-    if improved {
-        *best = BestState { epoch: e as i64, fitness: Some(fitness) };
-    }
-    (improved, early_stopped_at(u64::from(e) + 1, best, patience))
-}
+crate::short_fns!(
+    pub fn early_stopped_at(completed_epochs: u64, best: &BestState, patience: u32) -> bool => patience > 0 && completed_epochs > 0 && best.fitness.is_some() && (completed_epochs.min(i64::MAX as u64) as i64 - 1).saturating_sub(best.epoch) >= patience as i64 => "Whether early stopping has triggered after `completed_epochs` finished (1-based count) given `best` and\n`patience`. `patience == 0` disables early stopping.";
+    pub fn update_best(best: &mut BestState, e: u32, fitness: f64, patience: u32) -> (bool, bool) => { let improved = fitness.is_finite() && best.fitness.is_none_or(|b| fitness > b); if improved { *best = BestState { epoch: e as i64, fitness: Some(fitness) }; } (improved, early_stopped_at(u64::from(e) + 1, best, patience)) } => "Early stopping (§8.7): record `fitness` of 0-based epoch `e` in `best`, returning `(improved, stop)`.\n`patience == 0` disables early stopping.";
+);
 
 impl Trainer {
-    pub(super) fn log_info(&mut self, msg: impl Into<String>) {
-        self.emitter.log(LogLevel::Info, msg);
-    }
-
-    fn log_warn(&mut self, msg: impl Into<String>) {
-        self.emitter.log(LogLevel::Warn, msg);
-    }
-
-    /// Run to the end (all epochs, early stopping, or the stop flag).
-    pub fn run(&mut self) -> Result<TrainSummary> {
-        self.check_at_boundary()?;
-        config_error_if!(
-            self.cfg.start_record && self.swarm.is_some(),
-            "start_record works on one machine, with one or more devices; this run is one worker of several"
-        );
-        let r = self.keep_start_record().and_then(|()| self.run_unreported());
-        self.report_end(r)
-    }
-
-    /// Refuses to continue a trainer that stopped inside an epoch.
-    pub(super) fn check_at_boundary(&self) -> Result<()> {
-        config_error_if!(
-            !self.at_boundary,
-            "this run stopped inside epoch {}; continue it with Trainer::resume from its last checkpoint",
-            self.epoch + 1
-        );
-        Ok(())
-    }
+    crate::short_fns!(
+        pub(super) fn log_info(&mut self, msg: impl Into<String>) => { self.emitter.log(LogLevel::Info, msg); };
+        fn log_warn(&mut self, msg: impl Into<String>) => { self.emitter.log(LogLevel::Warn, msg); };
+        pub fn run(&mut self) -> Result<TrainSummary> => { self.check_at_boundary()?; config_error_if!(self.cfg.start_record && self.swarm.is_some(), "start_record works on one machine, with one or more devices; this run is one worker of several"); let r = self.keep_start_record().and_then(|()| self.run_unreported()); self.report_end(r) } => "Run to the end (all epochs, early stopping, or the stop flag).";
+        pub(super) fn check_at_boundary(&self) -> Result<()> => { config_error_if!(!self.at_boundary, "this run stopped inside epoch {}; continue it with Trainer::resume from its last checkpoint", self.epoch + 1); Ok(()) } => "Refuses to continue a trainer that stopped inside an epoch.";
+    );
 
     /// [`Self::run`] with the raw error and no final status event: a local swarm picks the root cause
     /// among its ranks first, then reports it once through rank 0's [`Self::report_end`].
@@ -400,15 +364,9 @@ impl Trainer {
         Ok(())
     }
 
-    fn validate_epoch(&mut self) -> Result<ValResult> {
-        let ds = if self.data.val.is_empty() { self.data.train.clone() } else { self.data.val.clone() };
-        let vc =
-            ValConfig { workers: self.cfg.workers, ..ValConfig::new(self.cfg.imgsz, self.cfg.val_batch()) };
-        let source = self.ema.as_ref().map_or(&self.model, |e| e.module());
-        let fused = source.fused_eval_clone()?;
-        fused.set_forward_plans(true);
-        validate_detector(&fused, ds, &vc)
-    }
+    crate::short_fns!(
+        fn validate_epoch(&mut self) -> Result<ValResult> => { let ds = if self.data.val.is_empty() { self.data.train.clone() } else { self.data.val.clone() }; let vc = ValConfig { workers: self.cfg.workers, ..ValConfig::new(self.cfg.imgsz, self.cfg.val_batch()) }; let source = self.ema.as_ref().map_or(&self.model, |e| e.module()); let fused = source.fused_eval_clone()?; fused.set_forward_plans(true); validate_detector(&fused, ds, &vc) };
+    );
 }
 
 #[cfg(test)]

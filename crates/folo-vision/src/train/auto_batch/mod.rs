@@ -209,38 +209,25 @@ impl AutoBatchRequest {
     }
 }
 
-/// Which constraint determined [`AutoBatchPlan::chosen_batch`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BatchLimitFactor {
-    /// Hardware headroom exceeded the target batch; kept `max(requested_batch, nominal_batch)`.
-    RequestedBatch,
-    /// Capped by `max_batch` (such as the training dataset size).
-    MaxBatchCap,
-    /// Capped by [`MAX_AUTO_BATCH`] (`1024`).
-    ConfigMaxBatch,
-    /// Limited by remaining usable dedicated VRAM under `target_utilization`.
-    VramBudget,
-    /// Limited by `wgpu::Limits::max_storage_buffer_binding_size`.
-    StorageBindingLimit,
-    /// Limited by `wgpu::Limits::max_buffer_size`.
-    MaxBufferSize,
-    /// Dedicated VRAM is unknown on this backend and single-buffer limits did not cap `requested_batch`.
-    DeviceUnbounded,
+crate::pub_enums! {
+    /// Which constraint determined [`AutoBatchPlan::chosen_batch`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum BatchLimitFactor {
+        RequestedBatch => "Hardware headroom exceeded the target batch; kept `max(requested_batch, nominal_batch)`.",
+        MaxBatchCap => "Capped by `max_batch` (such as the training dataset size).",
+        ConfigMaxBatch => "Capped by [`MAX_AUTO_BATCH`] (`1024`).",
+        VramBudget => "Limited by remaining usable dedicated VRAM under `target_utilization`.",
+        StorageBindingLimit => "Limited by `wgpu::Limits::max_storage_buffer_binding_size`.",
+        MaxBufferSize => "Limited by `wgpu::Limits::max_buffer_size`.",
+        DeviceUnbounded => "Dedicated VRAM is unknown on this backend and single-buffer limits did not cap `requested_batch`.",
+    }
 }
 
 impl fmt::Display for BatchLimitFactor {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::RequestedBatch => "requested/nominal batch",
-            Self::MaxBatchCap => "max_batch cap",
-            Self::ConfigMaxBatch => "config max batch (1024)",
-            Self::VramBudget => "VRAM budget",
-            Self::StorageBindingLimit => "max_storage_buffer_binding_size",
-            Self::MaxBufferSize => "max_buffer_size",
-            Self::DeviceUnbounded => "device VRAM unknown (kept requested batch)",
-        })
-    }
+    crate::short_fns!(
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result => f.write_str(match self { Self::RequestedBatch => "requested/nominal batch", Self::MaxBatchCap => "max_batch cap", Self::ConfigMaxBatch => "config max batch (1024)", Self::VramBudget => "VRAM budget", Self::StorageBindingLimit => "max_storage_buffer_binding_size", Self::MaxBufferSize => "max_buffer_size", Self::DeviceUnbounded => "device VRAM unknown (kept requested batch)", });
+    );
 }
 
 crate::pub_structs! {
@@ -305,15 +292,9 @@ impl HeadroomSummary {
 }
 
 impl AutoBatchPlan {
-    /// The error of a run on `device` that does not fit, with what helps. Only `folo doctor` can tell whether `--amp`
-    /// does: without it a run leaves the tensor cores of an untested driver off.
-    pub(super) fn does_not_fit(&self, device: Device, amp: bool) -> Error {
-        let try_amp = if amp { "" } else { ", or try --amp if `folo doctor` shows tensor cores" };
-        Error::Config(format!(
-            "auto_batch: cannot fit training on {device}: {}; lower --imgsz or choose a smaller model scale{try_amp}",
-            self.summary_line()
-        ))
-    }
+    crate::short_fns!(
+        pub(super) fn does_not_fit(&self, device: Device, amp: bool) -> Error => { let try_amp = if amp { "" } else { ", or try --amp if `folo doctor` shows tensor cores" }; Error::Config(format!("auto_batch: cannot fit training on {device}: {}; lower --imgsz or choose a smaller model scale{try_amp}", self.summary_line())) } => "The error of a run on `device` that does not fit, with what helps. Only `folo doctor` can tell whether `--amp`\ndoes: without it a run leaves the tensor cores of an untested driver off.";
+    );
 
     /// Concise, actionable diagnostic line suitable for training logs and CLI/UI surfaces.
     pub fn summary_line(&self) -> String {
@@ -361,25 +342,11 @@ impl AutoBatchPlan {
     }
 }
 
-/// Probe a live device's `folo-gpu` [`MemoryBudget`] and compute an [`AutoBatchPlan`].
-/// Returns `Ok(None)` when `device` is not backed by a `folo-gpu` context.
-pub fn probe_batch_size(device: Device, req: &AutoBatchRequest) -> Result<Option<AutoBatchPlan>> {
-    req.validate()?;
-    folo_gpu::context_for(device).map(|ctx| auto_batch_plan(req, &ctx.memory_budget())).transpose()
-}
-
-fn opt_min(a: Option<usize>, b: Option<usize>) -> Option<usize> {
-    a.into_iter().chain(b).min()
-}
-
-/// Analytically estimate GPU memory footprint without allocating tensors.
-///
-/// For `vit_backbone` runs with `multi_scale_min_imgsz` set and a window-divisible upper bound `imgsz`,
-/// takes the worst-case upper bound across `imgsz` and the largest padded-window resolution in
-/// `multi_scale_min_imgsz..imgsz`.
-pub fn estimate_training_footprint(req: &AutoBatchRequest) -> Result<MemoryFootprint> {
-    Ok(worst_case_footprint_details(req)?.fp)
-}
+crate::short_fns!(
+    pub fn probe_batch_size(device: Device, req: &AutoBatchRequest) -> Result<Option<AutoBatchPlan>> => { req.validate()?; folo_gpu::context_for(device).map(|ctx| auto_batch_plan(req, &ctx.memory_budget())).transpose() } => "Probe a live device's `folo-gpu` [`MemoryBudget`] and compute an [`AutoBatchPlan`].\nReturns `Ok(None)` when `device` is not backed by a `folo-gpu` context.";
+    fn opt_min(a: Option<usize>, b: Option<usize>) -> Option<usize> => a.into_iter().chain(b).min();
+    pub fn estimate_training_footprint(req: &AutoBatchRequest) -> Result<MemoryFootprint> => Ok(worst_case_footprint_details(req)?.fp) => "Analytically estimate GPU memory footprint without allocating tensors.\n\nFor `vit_backbone` runs with `multi_scale_min_imgsz` set and a window-divisible upper bound `imgsz`,\ntakes the worst-case upper bound across `imgsz` and the largest padded-window resolution in\n`multi_scale_min_imgsz..imgsz`.";
+);
 
 fn worst_case_footprint_details(req: &AutoBatchRequest) -> Result<FootprintDetails> {
     let mut det = estimate_footprint_details(req)?;
@@ -604,30 +571,11 @@ fn buffer_limit_factor(budget: MemoryBudget, over_bytes: u64) -> BatchLimitFacto
     }
 }
 
-pub(super) fn parse_arch(arch: &str) -> Result<(bool, &str)> {
-    let (is_v2, s) = arch
-        .strip_prefix("folo2-")
-        .map(|s| (true, s))
-        .unwrap_or_else(|| (false, arch.strip_prefix("folo-").unwrap_or(arch)));
-    match s {
-        "n" | "s" | "m" | "l" | "x" => Ok((is_v2, s)),
-        _ => Err(Error::Config(format!("arch `{arch}` is not one of folo-n..x or folo2-n..x"))),
-    }
-}
-
-pub(super) fn parse_scale(arch: &str) -> Result<&str> {
-    parse_arch(arch).map(|(_, s)| s)
-}
-
-fn fmt_bytes(bytes: u64) -> String {
-    const UNITS: [(u64, &str, usize); 3] = [(1 << 30, "GiB", 2), (1 << 20, "MiB", 1), (1 << 10, "KiB", 1)];
-    for (div, unit, prec) in UNITS {
-        if bytes >= div {
-            return format!("{:.prec$} {unit}", bytes as f64 / div as f64);
-        }
-    }
-    format!("{bytes} B")
-}
+crate::short_fns!(
+    pub(super) fn parse_arch(arch: &str) -> Result<(bool, &str)> => { let (is_v2, s) = arch.strip_prefix("folo2-").map(|s| (true, s)).unwrap_or_else(|| (false, arch.strip_prefix("folo-").unwrap_or(arch))); match s { "n" | "s" | "m" | "l" | "x" => Ok((is_v2, s)), _ => Err(Error::Config(format!("arch `{arch}` is not one of folo-n..x or folo2-n..x"))), } };
+    pub(super) fn parse_scale(arch: &str) -> Result<&str> => parse_arch(arch).map(|(_, s)| s);
+    fn fmt_bytes(bytes: u64) -> String => { const UNITS: [(u64, &str, usize); 3] = [(1 << 30, "GiB", 2), (1 << 20, "MiB", 1), (1 << 10, "KiB", 1)]; for (div, unit, prec) in UNITS { if bytes >= div { return format!("{:.prec$} {unit}", bytes as f64 / div as f64); } } format!("{bytes} B") };
+);
 
 #[cfg(test)]
 mod tests {

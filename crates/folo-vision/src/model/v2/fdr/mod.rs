@@ -52,21 +52,10 @@ pub struct FdrStepFilm {
 }
 
 impl FdrStepFilm {
-    /// Construct an identity-initialized FiLM step module for `c_box` channels.
-    pub fn new(c_box: usize) -> Self {
-        Self {
-            step_gamma: Tensor::zeros([c_box]).requires_grad_(),
-            bias: Tensor::zeros([c_box]).requires_grad_(),
-        }
-    }
-
-    /// Apply `silu(h * (1 + tanh(step_gamma)) + bias)` with `F32` modulation for AMP/`F16` stability.
-    pub fn apply(&self, h: &Tensor) -> Result<Tensor> {
-        if let Some(out) = folo_gpu::try_fdr_film_silu(h, &self.step_gamma, &self.bias)? {
-            return Ok(out);
-        }
-        self.apply_ref(h)
-    }
+    crate::short_fns!(
+        pub fn new(c_box: usize) -> Self => Self { step_gamma: Tensor::zeros([c_box]).requires_grad_(), bias: Tensor::zeros([c_box]).requires_grad_(), } => "Construct an identity-initialized FiLM step module for `c_box` channels.";
+        pub fn apply(&self, h: &Tensor) -> Result<Tensor> => { if let Some(out) = folo_gpu::try_fdr_film_silu(h, &self.step_gamma, &self.bias)? { return Ok(out); } self.apply_ref(h) } => "Apply `silu(h * (1 + tanh(step_gamma)) + bias)` with `F32` modulation for AMP/`F16` stability.";
+    );
 
     pub(crate) fn apply_ref(&self, h: &Tensor) -> Result<Tensor> {
         let (dt, c) = (h.dtype(), self.step_gamma.numel());
@@ -88,19 +77,10 @@ impl Module for FdrStepFilm {
     }
 }
 
-fn normalized_bins(reg_max: usize) -> Result<Tensor> {
-    let data: Vec<f32> = (0..reg_max).map(|r| r as f32 / (reg_max - 1) as f32).collect();
-    Ok(Tensor::from_vec(data, [1, 1, reg_max, 1, 1])?)
-}
-
-fn zero_conv1x1(c_in: usize, c_out: usize, bias: bool, init_ctx: &mut LayerInit) -> Result<Conv2d> {
-    let conv = init_ctx.conv2d(Conv2dConfig::new(c_in, c_out, 1).bias(bias));
-    init::constant_(&conv.weight, 0.0)?;
-    if let Some(b) = &conv.bias {
-        init::constant_(b, 0.0)?;
-    }
-    Ok(conv)
-}
+crate::short_fns!(
+    fn normalized_bins(reg_max: usize) -> Result<Tensor> => { let data: Vec<f32> = (0..reg_max).map(|r| r as f32 / (reg_max - 1) as f32).collect(); Ok(Tensor::from_vec(data, [1, 1, reg_max, 1, 1])?) };
+    fn zero_conv1x1(c_in: usize, c_out: usize, bias: bool, init_ctx: &mut LayerInit) -> Result<Conv2d> => { let conv = init_ctx.conv2d(Conv2dConfig::new(c_in, c_out, 1).bias(bias)); init::constant_(&conv.weight, 0.0)?; if let Some(b) = &conv.bias { init::constant_(b, 0.0)?; } Ok(conv) };
+);
 
 type FoldedDwKey = (Device, DType, [(TensorId, u64); 3], Option<(TensorId, u64)>);
 type FoldedDwEntry = (FoldedDwKey, Option<(Tensor, Tensor)>);
@@ -137,24 +117,10 @@ crate::pub_structs! {
 }
 
 impl LoopedFdrHead {
-    /// Compressed edge-feature width for `fdr_edge_sample` (`(c_box / 4).max(8)` → `8` on n/s, `16` on l/x).
-    #[inline]
-    pub const fn edge_channels(c_box: usize) -> usize {
-        let q = c_box / 4;
-        if q > 8 { q } else { 8 }
-    }
-
-    /// Build a zero-output-initialized weight-shared `LoopedFdrHead` (without `cls_proj` or `edge_sample`).
-    pub fn new(
-        c_box: usize,
-        reg_max: usize,
-        num_classes: usize,
-        loops: usize,
-        iou_head: bool,
-        init_ctx: &mut Init,
-    ) -> Result<Self> {
-        Self::new_with_options(c_box, 0, reg_max, num_classes, loops, iou_head, false, false, init_ctx)
-    }
+    crate::short_fns!(
+        #[inline] pub const fn edge_channels(c_box: usize) -> usize => { let q = c_box / 4; if q > 8 { q } else { 8 } } => "Compressed edge-feature width for `fdr_edge_sample` (`(c_box / 4).max(8)` → `8` on n/s, `16` on l/x).";
+        pub fn new(c_box: usize, reg_max: usize, num_classes: usize, loops: usize, iou_head: bool, init_ctx: &mut Init,) -> Result<Self> => Self::new_with_options(c_box, 0, reg_max, num_classes, loops, iou_head, false, false, init_ctx) => "Build a zero-output-initialized weight-shared `LoopedFdrHead` (without `cls_proj` or `edge_sample`).";
+    );
 
     /// Build a zero-output-initialized weight-shared `LoopedFdrHead`, optionally attaching zero-initialized
     /// bias-free `cls_proj: Conv1×1(c_cls → c_box)` when `fdr_cls_ctx == true`.
@@ -265,25 +231,11 @@ impl LoopedFdrHead {
         })
     }
 
-    /// Pre-project `feat_cls [B, c_cls, H, W]` once per pyramid level via `cls_proj` when enabled.
-    pub(crate) fn project_cls_ctx(&self, feat_cls: Option<&Tensor>) -> Result<Option<Tensor>> {
-        match (&self.cls_proj, feat_cls) {
-            (Some(cp), Some(fc)) => Ok(Some(cp.forward(fc)?)),
-            _ => Ok(None),
-        }
-    }
-
-    /// Pre-compress `feat_box [B, c_box, H, W]` once per pyramid level via `edge_in` when enabled.
-    pub(crate) fn project_edge_feat(&self, feat_box: &Tensor) -> Result<Option<Tensor>> {
-        match &self.edge_in {
-            Some(ei) => Ok(Some(ei.forward(feat_box)?)),
-            None => Ok(None),
-        }
-    }
-
-    pub(crate) fn bins_on(&self, dev: Device) -> Result<Tensor> {
-        super::token_ops::cached_device_tensor(&self.bins_cache, dev, || normalized_bins(self.reg_max))
-    }
+    crate::short_fns!(
+        pub(crate) fn project_cls_ctx(&self, feat_cls: Option<&Tensor>) -> Result<Option<Tensor>> => match (&self.cls_proj, feat_cls) { (Some(cp), Some(fc)) => Ok(Some(cp.forward(fc)?)), _ => Ok(None), } => "Pre-project `feat_cls [B, c_cls, H, W]` once per pyramid level via `cls_proj` when enabled.";
+        pub(crate) fn project_edge_feat(&self, feat_box: &Tensor) -> Result<Option<Tensor>> => match &self.edge_in { Some(ei) => Ok(Some(ei.forward(feat_box)?)), None => Ok(None), } => "Pre-compress `feat_box [B, c_box, H, W]` once per pyramid level via `edge_in` when enabled.";
+        pub(crate) fn bins_on(&self, dev: Device) -> Result<Tensor> => super::token_ops::cached_device_tensor(&self.bins_cache, dev, || normalized_bins(self.reg_max));
+    );
 
     /// Return cached `Some((w_eff, b_eff))` folding `steps[k]` (`1 + tanh(step_gamma)` scale + `bias` shift)
     /// into `dw_conv` on `(dev, dt)` for inference (`!is_grad_enabled()`), recomputing automatically
@@ -446,57 +398,13 @@ impl LoopedFdrHead {
         self.steps.items()[k].apply(&self.dw_conv.forward(&h)?)
     }
 
-    /// Compute step `k`'s post-FiLM/SiLU hidden state `[B, c_box, H, W]` without classification or edge context.
-    #[cfg(test)]
-    pub(crate) fn step_hidden(&self, k: usize, feat_box: &Tensor, box_logits: &Tensor) -> Result<Tensor> {
-        self.step_hidden_with_ctx(k, feat_box, box_logits, None, None)
-    }
-
-    fn add_delta(base: &Tensor, delta: Tensor) -> Result<Tensor> {
-        let d = if delta.dtype() == base.dtype() { delta } else { delta.to_dtype(base.dtype())? };
-        Ok(base.add(&d)?)
-    }
-
-    /// Compute `base + conv(h)`, fusing the residual add into `conv2d_add` during non-autocast inference.
-    pub(crate) fn apply_delta(conv: &Conv2d, h: &Tensor, base: &Tensor) -> Result<Tensor> {
-        if !is_grad_enabled()
-            && folo_core::autocast_dtype().is_none()
-            && h.dtype() == conv.weight.dtype()
-            && base.dtype() == h.dtype()
-            && base.is_contiguous()
-            && base.layout().offset() == 0
-        {
-            return Ok(h.conv2d_add(&conv.weight, conv.bias.as_ref(), base, &conv.config().params())?);
-        }
-        Self::add_delta(base, conv.forward(h)?)
-    }
-
-    /// Refine one pyramid level's `(box_logits, cls_logits, iou_logits)` across `self.loops` weight-shared
-    /// iterations without classification-branch feature injection.
-    pub fn refine_level(
-        &self,
-        feat_box: &Tensor,
-        box_logits: Tensor,
-        cls_logits: Tensor,
-        iou_logits: Option<Tensor>,
-        record_aux: bool,
-    ) -> Result<(Tensor, Tensor, Option<Tensor>, Vec<Tensor>)> {
-        self.refine_level_with_cls_feat(feat_box, None, box_logits, cls_logits, iou_logits, record_aux)
-    }
-
-    fn refine_loop(
-        &self,
-        feat_box: &Tensor,
-        feat_cls: Option<&Tensor>,
-        box_logits: Tensor,
-        cls_logits: Option<Tensor>,
-        iou_logits: Option<Tensor>,
-        record_aux: bool,
-    ) -> Result<RefinedLogits> {
-        let edge_feat = self.project_edge_feat(feat_box)?;
-        let logits = (box_logits, cls_logits, iou_logits);
-        self.refine_from_edges(feat_box, edge_feat.as_ref(), feat_cls, logits, record_aux)
-    }
+    crate::short_fns!(
+        #[cfg(test)] pub(crate) fn step_hidden(&self, k: usize, feat_box: &Tensor, box_logits: &Tensor) -> Result<Tensor> => self.step_hidden_with_ctx(k, feat_box, box_logits, None, None) => "Compute step `k`'s post-FiLM/SiLU hidden state `[B, c_box, H, W]` without classification or edge context.";
+        fn add_delta(base: &Tensor, delta: Tensor) -> Result<Tensor> => { let d = if delta.dtype() == base.dtype() { delta } else { delta.to_dtype(base.dtype())? }; Ok(base.add(&d)?) };
+        pub(crate) fn apply_delta(conv: &Conv2d, h: &Tensor, base: &Tensor) -> Result<Tensor> => { if !is_grad_enabled() && folo_core::autocast_dtype().is_none() && h.dtype() == conv.weight.dtype() && base.dtype() == h.dtype() && base.is_contiguous() && base.layout().offset() == 0 { return Ok(h.conv2d_add(&conv.weight, conv.bias.as_ref(), base, &conv.config().params())?); } Self::add_delta(base, conv.forward(h)?) } => "Compute `base + conv(h)`, fusing the residual add into `conv2d_add` during non-autocast inference.";
+        pub fn refine_level(&self, feat_box: &Tensor, box_logits: Tensor, cls_logits: Tensor, iou_logits: Option<Tensor>, record_aux: bool,) -> Result<(Tensor, Tensor, Option<Tensor>, Vec<Tensor>)> => self.refine_level_with_cls_feat(feat_box, None, box_logits, cls_logits, iou_logits, record_aux) => "Refine one pyramid level's `(box_logits, cls_logits, iou_logits)` across `self.loops` weight-shared\niterations without classification-branch feature injection.";
+        fn refine_loop(&self, feat_box: &Tensor, feat_cls: Option<&Tensor>, box_logits: Tensor, cls_logits: Option<Tensor>, iou_logits: Option<Tensor>, record_aux: bool,) -> Result<RefinedLogits> => { let edge_feat = self.project_edge_feat(feat_box)?; let logits = (box_logits, cls_logits, iou_logits); self.refine_from_edges(feat_box, edge_feat.as_ref(), feat_cls, logits, record_aux) };
+    );
 
     /// The refinement loop on `(box, class, IoU)` logits with `edge_feat = edge_in(feat_box)` already computed.
     pub(super) fn refine_from_edges(
@@ -539,44 +447,11 @@ impl LoopedFdrHead {
         Ok((box_logits, cls_logits, iou_logits, aux))
     }
 
-    /// Refine one pyramid level's `(box_logits, cls_logits, iou_logits)` across `self.loops` weight-shared
-    /// iterations, optionally injecting `cls_proj(feat_cls)` into `step_hidden`.
-    pub fn refine_level_with_cls_feat(
-        &self,
-        feat_box: &Tensor,
-        feat_cls: Option<&Tensor>,
-        box_logits: Tensor,
-        cls_logits: Tensor,
-        iou_logits: Option<Tensor>,
-        record_aux: bool,
-    ) -> Result<(Tensor, Tensor, Option<Tensor>, Vec<Tensor>)> {
-        let (b, c, i, aux) =
-            self.refine_loop(feat_box, feat_cls, box_logits, Some(cls_logits), iou_logits, record_aux)?;
-        Ok((b, c.expect("cls_logits supplied"), i, aux))
-    }
-
-    /// Refine only `(box_logits, iou_logits)` without classification-branch feature injection.
-    pub fn refine_box_only(
-        &self,
-        feat_box: &Tensor,
-        box_logits: Tensor,
-        iou_logits: Option<Tensor>,
-    ) -> Result<(Tensor, Option<Tensor>)> {
-        self.refine_box_only_with_cls_feat(feat_box, None, box_logits, iou_logits)
-    }
-
-    /// Refine only `(box_logits, iou_logits)` (used by the `o2o` branch), optionally injecting
-    /// `cls_proj(feat_cls)` into `step_hidden`.
-    pub fn refine_box_only_with_cls_feat(
-        &self,
-        feat_box: &Tensor,
-        feat_cls: Option<&Tensor>,
-        box_logits: Tensor,
-        iou_logits: Option<Tensor>,
-    ) -> Result<(Tensor, Option<Tensor>)> {
-        let (b, _, i, _) = self.refine_loop(feat_box, feat_cls, box_logits, None, iou_logits, false)?;
-        Ok((b, i))
-    }
+    crate::short_fns!(
+        pub fn refine_level_with_cls_feat(&self, feat_box: &Tensor, feat_cls: Option<&Tensor>, box_logits: Tensor, cls_logits: Tensor, iou_logits: Option<Tensor>, record_aux: bool,) -> Result<(Tensor, Tensor, Option<Tensor>, Vec<Tensor>)> => { let (b, c, i, aux) = self.refine_loop(feat_box, feat_cls, box_logits, Some(cls_logits), iou_logits, record_aux)?; Ok((b, c.expect("cls_logits supplied"), i, aux)) } => "Refine one pyramid level's `(box_logits, cls_logits, iou_logits)` across `self.loops` weight-shared\niterations, optionally injecting `cls_proj(feat_cls)` into `step_hidden`.";
+        pub fn refine_box_only(&self, feat_box: &Tensor, box_logits: Tensor, iou_logits: Option<Tensor>,) -> Result<(Tensor, Option<Tensor>)> => self.refine_box_only_with_cls_feat(feat_box, None, box_logits, iou_logits) => "Refine only `(box_logits, iou_logits)` without classification-branch feature injection.";
+        pub fn refine_box_only_with_cls_feat(&self, feat_box: &Tensor, feat_cls: Option<&Tensor>, box_logits: Tensor, iou_logits: Option<Tensor>,) -> Result<(Tensor, Option<Tensor>)> => { let (b, _, i, _) = self.refine_loop(feat_box, feat_cls, box_logits, None, iou_logits, false)?; Ok((b, i)) } => "Refine only `(box_logits, iou_logits)` (used by the `o2o` branch), optionally injecting\n`cls_proj(feat_cls)` into `step_hidden`.";
+    );
 }
 
 folo_nn::impl_module_children!(LoopedFdrHead =>

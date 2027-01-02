@@ -49,19 +49,9 @@ impl TopkBoxes {
         Ok(Self { x1, y1, x2, y2, cx, cy, bw, bh })
     }
 
-    /// Reshape all 8 `[B, K]` box fields to `shape`.
-    pub(super) fn reshape(&self, shape: [usize; 2]) -> Result<Self> {
-        Ok(Self {
-            x1: self.x1.reshape(shape)?,
-            y1: self.y1.reshape(shape)?,
-            x2: self.x2.reshape(shape)?,
-            y2: self.y2.reshape(shape)?,
-            cx: self.cx.reshape(shape)?,
-            cy: self.cy.reshape(shape)?,
-            bw: self.bw.reshape(shape)?,
-            bh: self.bh.reshape(shape)?,
-        })
-    }
+    crate::short_fns!(
+        pub(super) fn reshape(&self, shape: [usize; 2]) -> Result<Self> => Ok(Self { x1: self.x1.reshape(shape)?, y1: self.y1.reshape(shape)?, x2: self.x2.reshape(shape)?, y2: self.y2.reshape(shape)?, cx: self.cx.reshape(shape)?, cy: self.cy.reshape(shape)?, bw: self.bw.reshape(shape)?, bh: self.bh.reshape(shape)?, }) => "Reshape all 8 `[B, K]` box fields to `shape`.";
+    );
 }
 
 /// Differentiable equivalent of [`crate::boxes::Xyxy::remove_dfl_margin`] for `(x1, y1, x2, y2)`.

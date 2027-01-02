@@ -36,17 +36,9 @@ fn math_srgb_gauss_and_taps() {
     assert!((k.iter().sum::<f32>() - 1.0).abs() < 1e-6);
 }
 
-fn map_rgb<T>(w: usize, h: usize, mut f: impl FnMut(usize, usize, usize) -> T) -> Vec<T> {
-    let mut out = Vec::with_capacity(w * h * 3);
-    for y in 0..h {
-        for x in 0..w {
-            for c in 0..3 {
-                out.push(f(x, y, c));
-            }
-        }
-    }
-    out
-}
+crate::short_fns!(
+    fn map_rgb<T>(w: usize, h: usize, mut f: impl FnMut(usize, usize, usize) -> T) -> Vec<T> => { let mut out = Vec::with_capacity(w * h * 3); for y in 0..h { for x in 0..w { for c in 0..3 { out.push(f(x, y, c)); } } } out };
+);
 
 fn ref_separable(
     raw: &[u8],
@@ -73,36 +65,10 @@ fn ref_separable(
     })
 }
 
-fn ref_taps(raw: &[u8], w: usize, h: usize, taps: &[(isize, isize, f32)]) -> Vec<u8> {
-    map_rgb(w, h, |x, y, c| {
-        to_u8(
-            taps.iter()
-                .map(|&(dx, dy, wk)| {
-                    let sx = (x as isize + dx).clamp(0, w as isize - 1) as usize;
-                    let sy = (y as isize + dy).clamp(0, h as isize - 1) as usize;
-                    wk * raw[(sy * w + sx) * 3 + c] as f32
-                })
-                .sum(),
-        )
-    })
-}
-
-fn ref_resample<S: AsF32>(
-    raw: &[S],
-    (w, h): (usize, usize),
-    (w2, h2): (usize, usize),
-    xt: &Taps,
-    yt: &Taps,
-) -> Vec<u8> {
-    let tmp = map_rgb(w2, h, |x, y, c| {
-        let (s, ws) = xt.get(x);
-        ws.iter().enumerate().map(|(j, &wj)| wj * raw[(y * w + s + j) * 3 + c].as_f32()).sum::<f32>()
-    });
-    map_rgb(w2, h2, |x, y, c| {
-        let (s, ws) = yt.get(y);
-        to_u8(ws.iter().enumerate().map(|(j, &wj)| wj * tmp[((s + j) * w2 + x) * 3 + c]).sum())
-    })
-}
+crate::short_fns!(
+    fn ref_taps(raw: &[u8], w: usize, h: usize, taps: &[(isize, isize, f32)]) -> Vec<u8> => map_rgb(w, h, |x, y, c| { to_u8(taps.iter().map(|&(dx, dy, wk)| { let sx = (x as isize + dx).clamp(0, w as isize - 1) as usize; let sy = (y as isize + dy).clamp(0, h as isize - 1) as usize; wk * raw[(sy * w + sx) * 3 + c] as f32 }).sum(),) });
+    fn ref_resample<S: AsF32>(raw: &[S], (w, h): (usize, usize), (w2, h2): (usize, usize), xt: &Taps, yt: &Taps,) -> Vec<u8> => { let tmp = map_rgb(w2, h, |x, y, c| { let (s, ws) = xt.get(x); ws.iter().enumerate().map(|(j, &wj)| wj * raw[(y * w + s + j) * 3 + c].as_f32()).sum::<f32>() }); map_rgb(w2, h2, |x, y, c| { let (s, ws) = yt.get(y); to_u8(ws.iter().enumerate().map(|(j, &wj)| wj * tmp[((s + j) * w2 + x) * 3 + c]).sum()) }) };
+);
 
 #[test]
 fn register_tiled_convolutions_and_resample_match_reference_bit_exact() {

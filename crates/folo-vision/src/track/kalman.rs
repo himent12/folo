@@ -73,19 +73,10 @@ pub(crate) trait Warp {
     fn warp(&mut self, warp: &AffineWarp, along: f64);
 }
 
-/// `[cx, cy, w, h]` of an upright box.
-#[inline]
-pub(super) fn center_size(b: Xyxy) -> [f64; 4] {
-    let w = (b.x2 as f64 - b.x1 as f64).max(1e-3);
-    let h = (b.y2 as f64 - b.y1 as f64).max(1e-3);
-    [b.x1 as f64 + 0.5 * w, b.y1 as f64 + 0.5 * h, w, h]
-}
-
-/// `[cx, cy, w / h, h]`, as ByteTrack's filter sees a box.
-#[inline]
-fn xyah([cx, cy, w, h]: [f64; 4]) -> [f64; 4] {
-    [cx, cy, w / h, h]
-}
+crate::short_fns!(
+    #[inline] pub(super) fn center_size(b: Xyxy) -> [f64; 4] => { let w = (b.x2 as f64 - b.x1 as f64).max(1e-3); let h = (b.y2 as f64 - b.y1 as f64).max(1e-3); [b.x1 as f64 + 0.5 * w, b.y1 as f64 + 0.5 * h, w, h] } => "`[cx, cy, w, h]` of an upright box.";
+    #[inline] fn xyah([cx, cy, w, h]: [f64; 4]) -> [f64; 4] => [cx, cy, w / h, h] => "`[cx, cy, w / h, h]`, as ByteTrack's filter sees a box.";
+);
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Kalman1D {
@@ -97,39 +88,12 @@ pub(super) struct Kalman1D {
 }
 
 impl Kalman1D {
-    #[inline]
-    pub(super) fn new(pos: f64, std_pos: f64, std_vel: f64) -> Self {
-        Kalman1D { pos, vel: 0.0, p00: std_pos * std_pos, p01: 0.0, p11: std_vel * std_vel }
-    }
-
-    #[inline]
-    pub(super) fn predict(&mut self, q_std_pos: f64, q_std_vel: f64) {
-        self.pos += self.vel;
-        self.p00 = self.p00 + 2.0 * self.p01 + self.p11 + q_std_pos * q_std_pos;
-        self.p01 += self.p11;
-        self.p11 += q_std_vel * q_std_vel;
-    }
-
-    #[inline]
-    pub(super) fn update(&mut self, z: f64, r_std: f64) {
-        let s = self.p00 + r_std * r_std;
-        if s <= 0.0 || !s.is_finite() {
-            return;
-        }
-        let (y, k0, k1, p01_prior) = (z - self.pos, self.p00 / s, self.p01 / s, self.p01);
-        self.pos += k0 * y;
-        self.vel += k1 * y;
-        let omk0 = (1.0 - k0).max(0.0);
-        self.p00 = (omk0 * self.p00).max(1e-12);
-        self.p01 = omk0 * p01_prior;
-        self.p11 = (self.p11 - k1 * p01_prior).max(1e-12);
-    }
-
-    /// Changes the unit of the axis.
-    fn scale(&mut self, k: f64) {
-        (self.pos, self.vel) = (self.pos * k, self.vel * k);
-        (self.p00, self.p01, self.p11) = (self.p00 * k * k, self.p01 * k * k, self.p11 * k * k);
-    }
+    crate::short_fns!(
+        #[inline] pub(super) fn new(pos: f64, std_pos: f64, std_vel: f64) -> Self => Kalman1D { pos, vel: 0.0, p00: std_pos * std_pos, p01: 0.0, p11: std_vel * std_vel };
+        #[inline] pub(super) fn predict(&mut self, q_std_pos: f64, q_std_vel: f64) => { self.pos += self.vel; self.p00 = self.p00 + 2.0 * self.p01 + self.p11 + q_std_pos * q_std_pos; self.p01 += self.p11; self.p11 += q_std_vel * q_std_vel; };
+        #[inline] pub(super) fn update(&mut self, z: f64, r_std: f64) => { let s = self.p00 + r_std * r_std; if s <= 0.0 || !s.is_finite() { return; } let (y, k0, k1, p01_prior) = (z - self.pos, self.p00 / s, self.p01 / s, self.p01); self.pos += k0 * y; self.vel += k1 * y; let omk0 = (1.0 - k0).max(0.0); self.p00 = (omk0 * self.p00).max(1e-12); self.p01 = omk0 * p01_prior; self.p11 = (self.p11 - k1 * p01_prior).max(1e-12); };
+        fn scale(&mut self, k: f64) => { (self.pos, self.vel) = (self.pos * k, self.vel * k); (self.p00, self.p01, self.p11) = (self.p00 * k * k, self.p01 * k * k, self.p11 * k * k); } => "Changes the unit of the axis.";
+    );
 }
 
 /// ByteTrack's filter for upright boxes.
@@ -147,12 +111,9 @@ pub(crate) struct KalmanXyah<const LONGEST: u64> {
 }
 
 impl<const LONGEST: u64> SidesFilter for KalmanXyah<LONGEST> {
-    fn start(b: [f64; 4]) -> Self {
-        let xyah = xyah(b);
-        let (sp, sv) = (2.0 * STD_WEIGHT_POS * xyah[3], 10.0 * STD_WEIGHT_VEL * xyah[3]);
-        let stds = [(sp, sv), (sp, sv), (1e-2, 1e-5), (sp, sv)];
-        Self { dims: std::array::from_fn(|i| Kalman1D::new(xyah[i], stds[i].0, stds[i].1)) }
-    }
+    crate::short_fns!(
+        fn start(b: [f64; 4]) -> Self => { let xyah = xyah(b); let (sp, sv) = (2.0 * STD_WEIGHT_POS * xyah[3], 10.0 * STD_WEIGHT_VEL * xyah[3]); let stds = [(sp, sv), (sp, sv), (1e-2, 1e-5), (sp, sv)]; Self { dims: std::array::from_fn(|i| Kalman1D::new(xyah[i], stds[i].0, stds[i].1)) } };
+    );
 
     fn step(&mut self, coasting: bool) {
         if coasting || self.dims[3].pos + self.dims[3].vel <= 1e-3 {
@@ -167,27 +128,11 @@ impl<const LONGEST: u64> SidesFilter for KalmanXyah<LONGEST> {
         self.dims[2].pos = self.dims[2].pos.max(Self::LEAST_RATIO);
     }
 
-    fn correct(&mut self, b: [f64; 4]) {
-        let xyah = xyah(b);
-        let r = STD_WEIGHT_POS * self.dims[3].pos.max(1.0);
-        for ((d, z), std) in self.dims.iter_mut().zip(xyah).zip([r, r, 1e-1, r]) {
-            d.update(z, std);
-        }
-        self.dims[3].pos = self.dims[3].pos.max(1e-3);
-        self.dims[2].pos = self.dims[2].pos.max(Self::LEAST_RATIO);
-    }
-
-    #[inline]
-    fn sides(&self) -> [f64; 4] {
-        let h = self.dims[3].pos.max(1e-3);
-        let w = (self.dims[2].pos.max(Self::LEAST_RATIO) * h).max(1e-3);
-        [self.dims[0].pos, self.dims[1].pos, w, h]
-    }
-
-    #[inline]
-    fn drift(&self) -> (f32, f32) {
-        (self.dims[0].vel as f32, self.dims[1].vel as f32)
-    }
+    crate::short_fns!(
+        fn correct(&mut self, b: [f64; 4]) => { let xyah = xyah(b); let r = STD_WEIGHT_POS * self.dims[3].pos.max(1.0); for ((d, z), std) in self.dims.iter_mut().zip(xyah).zip([r, r, 1e-1, r]) { d.update(z, std); } self.dims[3].pos = self.dims[3].pos.max(1e-3); self.dims[2].pos = self.dims[2].pos.max(Self::LEAST_RATIO); };
+        #[inline] fn sides(&self) -> [f64; 4] => { let h = self.dims[3].pos.max(1e-3); let w = (self.dims[2].pos.max(Self::LEAST_RATIO) * h).max(1e-3); [self.dims[0].pos, self.dims[1].pos, w, h] };
+        #[inline] fn drift(&self) -> (f32, f32) => (self.dims[0].vel as f32, self.dims[1].vel as f32);
+    );
 }
 
 impl<const LONGEST: u64> KalmanXyah<LONGEST> {
@@ -255,26 +200,10 @@ struct Kalman2D {
 }
 
 impl Kalman2D {
-    fn new(pos: [f64; 2], std_pos: [f64; 2], std_vel: [f64; 2]) -> Self {
-        let diag = |s: [f64; 2]| [[s[0] * s[0], 0.0], [0.0, s[1] * s[1]]];
-        Kalman2D { pos, vel: [0.0; 2], pp: diag(std_pos), pv: [[0.0; 2]; 2], vv: diag(std_vel) }
-    }
-
-    fn predict(&mut self, q_std_pos: [f64; 2], q_std_vel: [f64; 2]) {
-        for i in 0..2 {
-            self.pos[i] += self.vel[i];
-            for j in 0..2 {
-                self.pp[i][j] += self.pv[i][j] + self.pv[j][i] + self.vv[i][j];
-            }
-        }
-        for i in 0..2 {
-            for j in 0..2 {
-                self.pv[i][j] += self.vv[i][j];
-            }
-            self.pp[i][i] += q_std_pos[i] * q_std_pos[i];
-            self.vv[i][i] += q_std_vel[i] * q_std_vel[i];
-        }
-    }
+    crate::short_fns!(
+        fn new(pos: [f64; 2], std_pos: [f64; 2], std_vel: [f64; 2]) -> Self => { let diag = |s: [f64; 2]| [[s[0] * s[0], 0.0], [0.0, s[1] * s[1]]]; Kalman2D { pos, vel: [0.0; 2], pp: diag(std_pos), pv: [[0.0; 2]; 2], vv: diag(std_vel) } };
+        fn predict(&mut self, q_std_pos: [f64; 2], q_std_vel: [f64; 2]) => { for i in 0..2 { self.pos[i] += self.vel[i]; for j in 0..2 { self.pp[i][j] += self.pv[i][j] + self.pv[j][i] + self.vv[i][j]; } } for i in 0..2 { for j in 0..2 { self.pv[i][j] += self.vv[i][j]; } self.pp[i][i] += q_std_pos[i] * q_std_pos[i]; self.vv[i][i] += q_std_vel[i] * q_std_vel[i]; } };
+    );
 
     fn update(&mut self, z: [f64; 2], r_std: [f64; 2]) {
         let mut s = self.pp;
@@ -302,16 +231,9 @@ impl Kalman2D {
         }
     }
 
-    fn warp(&mut self, w: &AffineWarp) {
-        let m = [[w.a, w.b], [w.c, w.d]];
-        let mt = transpose(&m);
-        let (x, y) = w.apply(self.pos[0], self.pos[1]);
-        self.pos = [x, y];
-        self.vel = apply(&m, self.vel);
-        for block in [&mut self.pp, &mut self.pv, &mut self.vv] {
-            *block = mul(&mul(&m, block), &mt);
-        }
-    }
+    crate::short_fns!(
+        fn warp(&mut self, w: &AffineWarp) => { let m = [[w.a, w.b], [w.c, w.d]]; let mt = transpose(&m); let (x, y) = w.apply(self.pos[0], self.pos[1]); self.pos = [x, y]; self.vel = apply(&m, self.vel); for block in [&mut self.pp, &mut self.pv, &mut self.vv] { *block = mul(&mul(&m, block), &mt); } };
+    );
 }
 
 /// BoT-SORT's filter for upright boxes, where the center is less certain along the longer side.
@@ -338,59 +260,19 @@ impl<const TURNED: bool> KalmanSides<TURNED> {
 }
 
 impl<const TURNED: bool> SidesFilter for KalmanSides<TURNED> {
-    fn start([cx, cy, w, h]: [f64; 4]) -> Self {
-        let wh = [w, h];
-        let stds = |v: [f64; 2]| (v.map(|s| 2.0 * STD_WEIGHT_POS * s), v.map(|s| 10.0 * STD_WEIGHT_VEL * s));
-        let ((cp, cv), (sp, sv)) = (stds(Self::around(wh)), stds(wh));
-        KalmanSides {
-            center: Kalman2D::new([cx, cy], cp, cv),
-            size: std::array::from_fn(|i| Kalman1D::new(wh[i], sp[i], sv[i])),
-        }
-    }
-
-    fn step(&mut self, coasting: bool) {
-        for d in &mut self.size {
-            if coasting || d.pos + d.vel <= 1e-3 {
-                d.vel = 0.0;
-            }
-        }
-        let wh = self.extent();
-        let stds = |v: [f64; 2]| (v.map(|s| STD_WEIGHT_POS * s), v.map(|s| STD_WEIGHT_VEL * s));
-        let ((cp, cv), (qp, qv)) = (stds(Self::around(wh)), stds(wh));
-        self.center.predict(cp, cv);
-        for (i, d) in self.size.iter_mut().enumerate() {
-            d.predict(qp[i], qv[i]);
-        }
-        self.keep_positive();
-    }
-
-    fn correct(&mut self, [cx, cy, w, h]: [f64; 4]) {
-        let (wh, extent) = ([w, h], self.extent());
-        let r = extent.map(|s| STD_WEIGHT_POS * s);
-        self.center.update([cx, cy], Self::around(extent).map(|s| STD_WEIGHT_POS * s));
-        for (i, d) in self.size.iter_mut().enumerate() {
-            d.update(wh[i], r[i]);
-        }
-        self.keep_positive();
-    }
-
-    fn sides(&self) -> [f64; 4] {
-        let [cx, cy] = self.center.pos;
-        [cx, cy, self.size[0].pos.max(1e-3), self.size[1].pos.max(1e-3)]
-    }
-
-    fn drift(&self) -> (f32, f32) {
-        (self.center.vel[0] as f32, self.center.vel[1] as f32)
-    }
+    crate::short_fns!(
+        fn start([cx, cy, w, h]: [f64; 4]) -> Self => { let wh = [w, h]; let stds = |v: [f64; 2]| (v.map(|s| 2.0 * STD_WEIGHT_POS * s), v.map(|s| 10.0 * STD_WEIGHT_VEL * s)); let ((cp, cv), (sp, sv)) = (stds(Self::around(wh)), stds(wh)); KalmanSides { center: Kalman2D::new([cx, cy], cp, cv), size: std::array::from_fn(|i| Kalman1D::new(wh[i], sp[i], sv[i])), } };
+        fn step(&mut self, coasting: bool) => { for d in &mut self.size { if coasting || d.pos + d.vel <= 1e-3 { d.vel = 0.0; } } let wh = self.extent(); let stds = |v: [f64; 2]| (v.map(|s| STD_WEIGHT_POS * s), v.map(|s| STD_WEIGHT_VEL * s)); let ((cp, cv), (qp, qv)) = (stds(Self::around(wh)), stds(wh)); self.center.predict(cp, cv); for (i, d) in self.size.iter_mut().enumerate() { d.predict(qp[i], qv[i]); } self.keep_positive(); };
+        fn correct(&mut self, [cx, cy, w, h]: [f64; 4]) => { let (wh, extent) = ([w, h], self.extent()); let r = extent.map(|s| STD_WEIGHT_POS * s); self.center.update([cx, cy], Self::around(extent).map(|s| STD_WEIGHT_POS * s)); for (i, d) in self.size.iter_mut().enumerate() { d.update(wh[i], r[i]); } self.keep_positive(); };
+        fn sides(&self) -> [f64; 4] => { let [cx, cy] = self.center.pos; [cx, cy, self.size[0].pos.max(1e-3), self.size[1].pos.max(1e-3)] };
+        fn drift(&self) -> (f32, f32) => (self.center.vel[0] as f32, self.center.vel[1] as f32);
+    );
 }
 
 impl<const TURNED: bool> Warp for KalmanSides<TURNED> {
-    fn warp(&mut self, warp: &AffineWarp, along: f64) {
-        self.center.warp(warp);
-        let (sx, sy) = warp.scale_along(along);
-        self.size[0].scale(sx);
-        self.size[1].scale(sy);
-    }
+    crate::short_fns!(
+        fn warp(&mut self, warp: &AffineWarp, along: f64) => { self.center.warp(warp); let (sx, sy) = warp.scale_along(along); self.size[0].scale(sx); self.size[1].scale(sy); };
+    );
 }
 
 /// OC-SORT's filter for upright boxes.
@@ -413,23 +295,10 @@ impl<const LONGEST: u64> KalmanArea<LONGEST> {
 }
 
 impl<const LONGEST: u64> SidesFilter for KalmanArea<LONGEST> {
-    fn start([cx, cy, w, h]: [f64; 4]) -> Self {
-        let (p, v) = (10f64.sqrt(), 1e2);
-        KalmanArea {
-            center: Kalman2D::new([cx, cy], [p; 2], [v; 2]),
-            area: Kalman1D::new(w * h, p, v),
-            ratio: Kalman1D::new(w / h, p, 0.0),
-        }
-    }
-
-    fn step(&mut self, _coasting: bool) {
-        if self.area.pos + self.area.vel <= 0.0 {
-            self.area.vel = 0.0;
-        }
-        self.center.predict([1.0; 2], [0.1; 2]);
-        self.area.predict(1.0, 1e-2);
-        self.ratio.predict(1.0, 0.0);
-    }
+    crate::short_fns!(
+        fn start([cx, cy, w, h]: [f64; 4]) -> Self => { let (p, v) = (10f64.sqrt(), 1e2); KalmanArea { center: Kalman2D::new([cx, cy], [p; 2], [v; 2]), area: Kalman1D::new(w * h, p, v), ratio: Kalman1D::new(w / h, p, 0.0), } };
+        fn step(&mut self, _coasting: bool) => { if self.area.pos + self.area.vel <= 0.0 { self.area.vel = 0.0; } self.center.predict([1.0; 2], [0.1; 2]); self.area.predict(1.0, 1e-2); self.ratio.predict(1.0, 0.0); };
+    );
 
     fn correct(&mut self, [cx, cy, w, h]: [f64; 4]) {
         let r = 10f64.sqrt();
@@ -442,24 +311,16 @@ impl<const LONGEST: u64> SidesFilter for KalmanArea<LONGEST> {
         self.ratio.pos = self.ratio.pos.max(Self::LEAST_RATIO);
     }
 
-    fn sides(&self) -> [f64; 4] {
-        let ([cx, cy], area) = (self.center.pos, self.area.pos.max(1e-6));
-        let w = (area * self.ratio.pos.max(Self::LEAST_RATIO)).sqrt();
-        [cx, cy, w, area / w]
-    }
-
-    fn drift(&self) -> (f32, f32) {
-        (self.center.vel[0] as f32, self.center.vel[1] as f32)
-    }
+    crate::short_fns!(
+        fn sides(&self) -> [f64; 4] => { let ([cx, cy], area) = (self.center.pos, self.area.pos.max(1e-6)); let w = (area * self.ratio.pos.max(Self::LEAST_RATIO)).sqrt(); [cx, cy, w, area / w] };
+        fn drift(&self) -> (f32, f32) => (self.center.vel[0] as f32, self.center.vel[1] as f32);
+    );
 }
 
 impl<const LONGEST: u64> Warp for KalmanArea<LONGEST> {
-    fn warp(&mut self, warp: &AffineWarp, along: f64) {
-        self.center.warp(warp);
-        let (sx, sy) = warp.scale_along(along);
-        self.area.scale(sx * sy);
-        self.ratio.scale(sx / sy);
-    }
+    crate::short_fns!(
+        fn warp(&mut self, warp: &AffineWarp, along: f64) => { self.center.warp(warp); let (sx, sy) = warp.scale_along(along); self.area.scale(sx * sy); self.ratio.scale(sx / sy); };
+    );
 }
 
 #[cfg(test)]
@@ -523,47 +384,12 @@ mod tests {
     }
 
     impl<const N: usize, const Z: usize> Dense<N, Z> {
-        fn new(z: [f64; Z], std: [f64; N]) -> Self {
-            Dense {
-                x: std::array::from_fn(|i| if i < Z { z[i] } else { 0.0 }),
-                p: std::array::from_fn(|i| {
-                    std::array::from_fn(|j| if i == j { std[i] * std[i] } else { 0.0 })
-                }),
-            }
-        }
-
-        /// `x = M x`, `P = M P Mt`.
-        fn transform(&mut self, m: [[f64; N]; N]) {
-            let p = self.p;
-            self.x = m.map(|row| (0..N).map(|j| row[j] * self.x[j]).sum());
-            let mp: [[f64; N]; N] =
-                m.map(|row| std::array::from_fn(|j| (0..N).map(|k| row[k] * p[k][j]).sum()));
-            self.p = mp.map(|row| std::array::from_fn(|j| (0..N).map(|k| row[k] * m[j][k]).sum()));
-        }
-
-        fn predict(&mut self, std: [f64; N]) {
-            self.transform(std::array::from_fn(|i| {
-                std::array::from_fn(|j| if i == j || (i < Z && j == i + Z) { 1.0 } else { 0.0 })
-            }));
-            for (i, &s) in std.iter().enumerate() {
-                self.p[i][i] += s * s;
-            }
-        }
-
-        /// One measured state at a time, which equals the joint update when their noise is independent.
-        fn update(&mut self, z: [f64; Z], std: [f64; Z]) {
-            for m in 0..Z {
-                let s = self.p[m][m] + std[m] * std[m];
-                let gain: [f64; N] = std::array::from_fn(|i| self.p[i][m] / s);
-                let (innovation, row) = (z[m] - self.x[m], self.p[m]);
-                for (i, &g) in gain.iter().enumerate() {
-                    self.x[i] += g * innovation;
-                    for (dst, &r) in self.p[i].iter_mut().zip(&row) {
-                        *dst -= g * r;
-                    }
-                }
-            }
-        }
+        crate::short_fns!(
+            fn new(z: [f64; Z], std: [f64; N]) -> Self => Dense { x: std::array::from_fn(|i| if i < Z { z[i] } else { 0.0 }), p: std::array::from_fn(|i| { std::array::from_fn(|j| if i == j { std[i] * std[i] } else { 0.0 }) }), };
+            fn transform(&mut self, m: [[f64; N]; N]) => { let p = self.p; self.x = m.map(|row| (0..N).map(|j| row[j] * self.x[j]).sum()); let mp: [[f64; N]; N] = m.map(|row| std::array::from_fn(|j| (0..N).map(|k| row[k] * p[k][j]).sum())); self.p = mp.map(|row| std::array::from_fn(|j| (0..N).map(|k| row[k] * m[j][k]).sum())); } => "`x = M x`, `P = M P Mt`.";
+            fn predict(&mut self, std: [f64; N]) => { self.transform(std::array::from_fn(|i| { std::array::from_fn(|j| if i == j || (i < Z && j == i + Z) { 1.0 } else { 0.0 }) })); for (i, &s) in std.iter().enumerate() { self.p[i][i] += s * s; } };
+            fn update(&mut self, z: [f64; Z], std: [f64; Z]) => for m in 0..Z { let s = self.p[m][m] + std[m] * std[m]; let gain: [f64; N] = std::array::from_fn(|i| self.p[i][m] / s); let (innovation, row) = (z[m] - self.x[m], self.p[m]); for (i, &g) in gain.iter().enumerate() { self.x[i] += g * innovation; for (dst, &r) in self.p[i].iter_mut().zip(&row) { *dst -= g * r; } } } => "One measured state at a time, which equals the joint update when their noise is independent.";
+        );
     }
 
     #[test]

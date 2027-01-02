@@ -33,13 +33,9 @@ struct RawRankTable {
     input: Vec<Vec<f64>>,
 }
 
-fn to_array<const N: usize>(field: &str, values: &[f64], non_zero: bool) -> Result<[f32; N]> {
-    readout::vector("rank", field, values, |i, v| {
-        let f = readout::finite("rank", field, i, v)?;
-        config_error_if!(non_zero && f == 0.0, "rank table `{field}[{i}]` must be non-zero, got {v}");
-        Ok(f)
-    })
-}
+crate::short_fns!(
+    fn to_array<const N: usize>(field: &str, values: &[f64], non_zero: bool) -> Result<[f32; N]> => readout::vector("rank", field, values, |i, v| { let f = readout::finite("rank", field, i, v)?; config_error_if!(non_zero && f == 0.0, "rank table `{field}[{i}]` must be non-zero, got {v}"); Ok(f) });
+);
 
 fn build_table<const F: usize>(raw: RawRankTable) -> Result<Box<RankTable<F>>> {
     let center = to_array::<F>("center", &raw.center, false)?;
@@ -59,20 +55,10 @@ impl LoadedRankTable {
     pub const EMBEDDED_ALPHA_ERROR: &str =
         "embedded 27-feature IoU folo.rank_table requires iou_alpha == 0.0";
 
-    /// Feature count expected by this table (`25` for [`Self::Base`], `27` for [`Self::Iou`]).
-    #[inline]
-    pub const fn num_features(&self) -> usize {
-        match self {
-            Self::Base(_) => FEATURES,
-            Self::Iou(_) => IOU_FEATURES,
-        }
-    }
-
-    /// True when this table expects the two appended IoU-head features (`27` features total).
-    #[inline]
-    pub const fn is_iou_aware(&self) -> bool {
-        matches!(self, Self::Iou(_))
-    }
+    crate::short_fns!(
+        #[inline] pub const fn num_features(&self) -> usize => match self { Self::Base(_) => FEATURES, Self::Iou(_) => IOU_FEATURES, } => "Feature count expected by this table (`25` for [`Self::Base`], `27` for [`Self::Iou`]).";
+        #[inline] pub const fn is_iou_aware(&self) -> bool => matches!(self, Self::Iou(_)) => "True when this table expects the two appended IoU-head features (`27` features total).";
+    );
 
     /// Deterministic content fingerprint (`"dfl-rank-25:<hex>"` or `"dfl-rank-27:<hex>"`) over
     /// all canonical table weights (normalizing `-0.0` to `+0.0`), suitable for recording which
@@ -108,22 +94,11 @@ impl LoadedRankTable {
         }
     }
 
-    /// Read, parse, and validate a DFL-Rank JSON table file from disk.
-    pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        let text = std::fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
-        Self::from_json_str(&text)
-    }
-
-    /// Serialize this table back to the canonical JSON schema written by `bench/fusion/train_rank.py`.
-    pub fn to_json_string(&self) -> Result<String> {
-        self.serialize_json(true)
-    }
-
-    /// Compact JSON for embedding in a detector header.
-    pub fn to_compact_json_string(&self) -> Result<String> {
-        self.serialize_json(false)
-    }
+    crate::short_fns!(
+        pub fn from_file(path: impl AsRef<Path>) -> Result<Self> => { let path = path.as_ref(); let text = std::fs::read_to_string(path).map_err(|e| Error::io(path, e))?; Self::from_json_str(&text) } => "Read, parse, and validate a DFL-Rank JSON table file from disk.";
+        pub fn to_json_string(&self) -> Result<String> => self.serialize_json(true) => "Serialize this table back to the canonical JSON schema written by `bench/fusion/train_rank.py`.";
+        pub fn to_compact_json_string(&self) -> Result<String> => self.serialize_json(false) => "Compact JSON for embedding in a detector header.";
+    );
 
     fn serialize_json(&self, pretty: bool) -> Result<String> {
         fn encode<const F: usize>(t: &RankTable<F>) -> RawRankTable {

@@ -62,17 +62,9 @@ struct RolloutSummary {
 }
 
 impl OmniBenchConfig {
-    fn episode_spec<'a>(&'a self, env_name: &'a str, env_tag: u64) -> EpisodeSpec<'a> {
-        EpisodeSpec {
-            env_name,
-            env_tag,
-            context_len: self.context_len,
-            resolution: self.resolution,
-            seed: self.seed,
-            policy: &self.policy,
-            continuous: self.continuous.then_some(true),
-        }
-    }
+    crate::short_fns!(
+        fn episode_spec<'a>(&'a self, env_name: &'a str, env_tag: u64) -> EpisodeSpec<'a> => EpisodeSpec { env_name, env_tag, context_len: self.context_len, resolution: self.resolution, seed: self.seed, policy: &self.policy, continuous: self.continuous.then_some(true), };
+    );
 }
 
 crate::short_fns!(
@@ -100,16 +92,8 @@ pub(super) struct Suite<'a> {
 }
 
 impl<'a> Suite<'a> {
-    pub(super) fn new(cfg: &'a OmniBenchConfig) -> Result<Self> {
-        cfg.validate()?;
-        let env_name = cfg.canonical_env_name()?;
-        let classes = env_entity_classes(&env_name)
-            .ok_or_else(|| OmniBenchError::Config(format!("missing entity classes for {env_name:?}")))?;
-        let env_tag = env_domain_tag(&env_name);
-        Ok(Self { cfg, env_name, env_tag, classes, active_horizons: cfg.active_forecast_horizons() })
-    }
-
     crate::short_fns!(
+        pub(super) fn new(cfg: &'a OmniBenchConfig) -> Result<Self> => { cfg.validate()?; let env_name = cfg.canonical_env_name()?; let classes = env_entity_classes(&env_name).ok_or_else(|| OmniBenchError::Config(format!("missing entity classes for {env_name:?}")))?; let env_tag = env_domain_tag(&env_name); Ok(Self { cfg, env_name, env_tag, classes, active_horizons: cfg.active_forecast_horizons() }) };
         fn episode(&self, i: usize) -> Result<GroundTruthEpisode> => self.cfg.episode_spec(&self.env_name, self.env_tag).episode(i, [0x0A1E_5001, 0x0A19_0001], self.cfg.horizon, Targets::Boxes).map_err(env_err);
         pub(super) fn episodes(&self) -> Result<Vec<GroundTruthEpisode>> => (0..self.cfg.episodes).into_par_iter().map(|i| self.episode(i)).collect();
     );
@@ -350,21 +334,9 @@ fn accumulate_rollout_frame_metrics(
     Ok(())
 }
 
-fn finalize_forecast_axes(active_horizons: &[u32], forecast_evals: &[Evaluator]) -> Vec<OmniForecastAxis> {
-    active_horizons
-        .iter()
-        .zip(forecast_evals)
-        .map(|(&horizon, ev)| {
-            let r = ev.compute();
-            OmniForecastAxis {
-                horizon,
-                map50: clean_f64(r.map50 as f64),
-                map50_95: clean_f64(r.map50_95 as f64),
-                recall: clean_f64(r.recall as f64),
-            }
-        })
-        .collect()
-}
+crate::short_fns!(
+    fn finalize_forecast_axes(active_horizons: &[u32], forecast_evals: &[Evaluator]) -> Vec<OmniForecastAxis> => active_horizons.iter().zip(forecast_evals).map(|(&horizon, ev)| { let r = ev.compute(); OmniForecastAxis { horizon, map50: clean_f64(r.map50 as f64), map50_95: clean_f64(r.map50_95 as f64), recall: clean_f64(r.recall as f64), } }).collect();
+);
 
 fn finalize_rollout_frame_metrics(
     seen_frame_some: bool,
@@ -441,20 +413,9 @@ fn evaluate_clean_detection<E: OmniEntry + ?Sized>(
     ))
 }
 
-/// Builds an unprivileged frames-only [`WorldRolloutContext`] for passive evaluation by stripping
-/// both `context_actions` and `prefix_actions` and salting `episode_seed` so simulator-backed
-/// entries cannot reconstruct ground-truth trajectories.
-pub(super) fn passive_context(ctx: &WorldRolloutContext) -> WorldRolloutContext {
-    WorldRolloutContext {
-        env_name: ctx.env_name.clone(),
-        env_config: ctx.env_config.clone(),
-        action_space: ctx.action_space.clone(),
-        episode_seed: mix_seed(&[ctx.episode_seed, 0x5041_5353_4956_4501]),
-        prefix_actions: Vec::new(),
-        context_frames: ctx.context_frames.clone(),
-        context_actions: Vec::new(),
-    }
-}
+crate::short_fns!(
+    pub(super) fn passive_context(ctx: &WorldRolloutContext) -> WorldRolloutContext => WorldRolloutContext { env_name: ctx.env_name.clone(), env_config: ctx.env_config.clone(), action_space: ctx.action_space.clone(), episode_seed: mix_seed(&[ctx.episode_seed, 0x5041_5353_4956_4501]), prefix_actions: Vec::new(), context_frames: ctx.context_frames.clone(), context_actions: Vec::new(), } => "Builds an unprivileged frames-only [`WorldRolloutContext`] for passive evaluation by stripping\nboth `context_actions` and `prefix_actions` and salting `episode_seed` so simulator-backed\nentries cannot reconstruct ground-truth trajectories.";
+);
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum StressMode {
@@ -708,9 +669,6 @@ pub(super) fn score_static_frames<'a, E: OmniEntry + ?Sized>(
     Ok((ms_sum, count, gt_count))
 }
 
-pub(super) fn frame_quality(pred: &Image, gt: &Image) -> Result<(f64, f64)> {
-    let error = mse(pred, gt).map_err(env_err)?;
-    let psnr = report_psnr(error);
-    let similarity = if error == 0.0 { 1.0 } else { ssim(pred, gt).map_err(env_err)? };
-    Ok((psnr, similarity))
-}
+crate::short_fns!(
+    pub(super) fn frame_quality(pred: &Image, gt: &Image) -> Result<(f64, f64)> => { let error = mse(pred, gt).map_err(env_err)?; let psnr = report_psnr(error); let similarity = if error == 0.0 { 1.0 } else { ssim(pred, gt).map_err(env_err)? }; Ok((psnr, similarity)) };
+);

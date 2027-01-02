@@ -14,12 +14,9 @@ struct Boxes {
 }
 
 impl Boxes {
-    fn new(size: (u32, u32), boxes: &[(u32, f32, f32)]) -> Self {
-        let scaled = |&(class, w, h): &(u32, f32, f32)| {
-            BBox::new(class, 0.5, 0.5, w / size.0 as f32, h / size.1 as f32)
-        };
-        Self { size: Some(size), images: boxes.iter().map(|b| vec![scaled(b)]).collect(), scores: None }
-    }
+    crate::short_fns!(
+        fn new(size: (u32, u32), boxes: &[(u32, f32, f32)]) -> Self => { let scaled = |&(class, w, h): &(u32, f32, f32)| { BBox::new(class, 0.5, 0.5, w / size.0 as f32, h / size.1 as f32) }; Self { size: Some(size), images: boxes.iter().map(|b| vec![scaled(b)]).collect(), scores: None } };
+    );
 }
 
 impl Dataset for Boxes {

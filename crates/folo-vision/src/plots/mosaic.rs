@@ -108,12 +108,9 @@ pub(super) struct Tile {
 }
 
 impl Tile {
-    pub fn new(image: &Image, side: u32) -> Option<Self> {
-        let fitted = fit(image, side)?;
-        let size = [image.width as f32, image.height as f32];
-        let scale = [fitted.width as f32 / size[0], fitted.height as f32 / size[1]];
-        Some(Tile { canvas: Canvas::from_image(fitted), size, scale })
-    }
+    crate::short_fns!(
+        pub fn new(image: &Image, side: u32) -> Option<Self> => { let fitted = fit(image, side)?; let size = [image.width as f32, image.height as f32]; let scale = [fitted.width as f32 / size[0], fitted.height as f32 / size[1]]; Some(Tile { canvas: Canvas::from_image(fitted), size, scale }) };
+    );
 
     /// Draws a box, given in pixels of the image, and its tag. Boxes without a size or outside the image are left out.
     pub fn draw_box<S: AsRef<str>>(&mut self, b: &BoxOverlay, names: &[S]) {

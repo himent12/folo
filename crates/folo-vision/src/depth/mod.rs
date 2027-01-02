@@ -61,27 +61,15 @@ pub use loss::{DepthLoss, DepthLossConfig, DepthLossItems, depth_loss};
 pub use model::{DEPTH_STRIDE, DepthDecoder, DepthRange, FoloDepthModel, FusionStage};
 pub use train::{DepthEpoch, DepthTrainConfig, DepthTrainer};
 
-/// The error of a split where no depth can be used, for example because of a wrong `depth_scale`.
-fn no_depth(split: &str, range: DepthRange) -> Error {
-    let DepthRange { min_depth, max_depth } = range;
-    Error::Dataset(format!("no {split} image has a measured depth between {min_depth} and {max_depth}"))
-}
+crate::short_fns!(
+    fn no_depth(split: &str, range: DepthRange) -> Error => { let DepthRange { min_depth, max_depth } = range; Error::Dataset(format!("no {split} image has a measured depth between {min_depth} and {max_depth}")) } => "The error of a split where no depth can be used, for example because of a wrong `depth_scale`.";
+);
 
 impl FoloDepthModel {
-    /// The depth of every pixel of `images`, letterboxed to `size` for the network: a number for the square, or an
-    /// [`InputSize`]. The model must be in evaluation mode.
-    pub fn predict(&self, images: &[Image], size: impl Into<InputSize>) -> Result<Vec<DepthMap>> {
-        let sizes: Vec<_> = images.iter().map(|i| [i.width, i.height]).collect();
-        self.predict_at(images, &sizes, size.into())
-    }
-
-    /// [`FoloDepthModel::predict`] with depth maps of the given `[width, height]`.
-    fn predict_at(&self, images: &[Image], sizes: &[[u32; 2]], size: InputSize) -> Result<Vec<DepthMap>> {
-        predict_batch(images, size, self.detector(), |input, mut letterboxes| {
-            letterboxes.iter_mut().zip(sizes).for_each(|(lb, &size)| lb.orig = size);
-            depth_maps(&self.forward(&input)?, &letterboxes)
-        })
-    }
+    crate::short_fns!(
+        pub fn predict(&self, images: &[Image], size: impl Into<InputSize>) -> Result<Vec<DepthMap>> => { let sizes: Vec<_> = images.iter().map(|i| [i.width, i.height]).collect(); self.predict_at(images, &sizes, size.into()) } => "The depth of every pixel of `images`, letterboxed to `size` for the network: a number for the square, or an\n[`InputSize`]. The model must be in evaluation mode.";
+        fn predict_at(&self, images: &[Image], sizes: &[[u32; 2]], size: InputSize) -> Result<Vec<DepthMap>> => predict_batch(images, size, self.detector(), |input, mut letterboxes| { letterboxes.iter_mut().zip(sizes).for_each(|(lb, &size)| lb.orig = size); depth_maps(&self.forward(&input)?, &letterboxes) }) => "[`FoloDepthModel::predict`] with depth maps of the given `[width, height]`.";
+    );
 
     /// Measures the model on a dataset, at the resolution of its depth maps. The model must be in evaluation mode.
     /// Images that cannot be read are left out and listed in the report, but it fails when that is all of them, or when

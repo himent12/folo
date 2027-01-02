@@ -23,27 +23,10 @@ use folo_vision::{AutoBatchRequest, TrainConfig, TrainData, TrainOptions, Traine
 
 const VFM_CHANNELS: usize = 384;
 
-fn synthetic(images: usize, imgsz: u32) -> SyntheticConfig {
-    SyntheticConfig {
-        images: images + 16,
-        classes: ["circle", "square", "triangle", "star"].map(Into::into).to_vec(),
-        imgsz,
-        seed: 7,
-        min_objects: 2,
-        max_objects: 6,
-        empty_fraction: 0.0,
-        small_fraction: 0.0,
-        vary_aspect: false,
-        val_fraction: 16.0 / (images + 16) as f32,
-        ..SyntheticConfig::default()
-    }
-}
-
-fn make_data(images: usize, imgsz: u32) -> TrainData {
-    let cfg = synthetic(images, imgsz);
-    let split = |s| Arc::new(SyntheticDataset::new(cfg.clone(), s).expect("dataset"));
-    TrainData { train: split(Split::Train), val: split(Split::Val), classes: cfg.classes }
-}
+crate::common::short_fns!(
+    fn synthetic(images: usize, imgsz: u32) -> SyntheticConfig => SyntheticConfig { images: images + 16, classes: ["circle", "square", "triangle", "star"].map(Into::into).to_vec(), imgsz, seed: 7, min_objects: 2, max_objects: 6, empty_fraction: 0.0, small_fraction: 0.0, vary_aspect: false, val_fraction: 16.0 / (images + 16) as f32, ..SyntheticConfig::default() };
+    fn make_data(images: usize, imgsz: u32) -> TrainData => { let cfg = synthetic(images, imgsz); let split = |s| Arc::new(SyntheticDataset::new(cfg.clone(), s).expect("dataset")); TrainData { train: split(Split::Train), val: split(Split::Val), classes: cfg.classes } };
+);
 
 fn make_vfm_data(images: usize, imgsz: u32, dir: &TestDir) -> (TrainData, String) {
     write_yolo(&synthetic(images, imgsz), &dir.join("ds"), ImageFormat::Png).expect("images");
@@ -71,22 +54,9 @@ fn make_vfm_data(images: usize, imgsz: u32, dir: &TestDir) -> (TrainData, String
     )
 }
 
-fn weights_hash(trainer: &Trainer) -> u64 {
-    let ema = trainer.ema_detector().map(Module::named_tensors).unwrap_or_default();
-    trainer
-        .detector()
-        .named_tensors()
-        .into_iter()
-        .chain(ema)
-        .filter(|nt| nt.tensor.dtype() == DType::F32)
-        .fold(0xcbf2_9ce4_8422_2325, |h, nt| {
-            nt.tensor
-                .to_vec::<f32>()
-                .expect("weights")
-                .iter()
-                .fold(h, |h, x| (h ^ u64::from(x.to_bits())).wrapping_mul(0x100_0000_01b3))
-        })
-}
+crate::common::short_fns!(
+    fn weights_hash(trainer: &Trainer) -> u64 => { let ema = trainer.ema_detector().map(Module::named_tensors).unwrap_or_default(); trainer.detector().named_tensors().into_iter().chain(ema).filter(|nt| nt.tensor.dtype() == DType::F32).fold(0xcbf2_9ce4_8422_2325, |h, nt| { nt.tensor.to_vec::<f32>().expect("weights").iter().fold(h, |h, x| (h ^ u64::from(x.to_bits())).wrapping_mul(0x100_0000_01b3)) }) };
+);
 
 fn run_case(ctx: &GpuContext, spec: &str, mode: &str, imgsz: u32, mut data: TrainData) {
     let (arch, backbone) = spec.split_once('+').map_or((spec, None), |(a, b)| (a, Some(b.to_string())));

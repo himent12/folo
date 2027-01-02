@@ -9,45 +9,12 @@ use super::{CONVNEXT_LAYERSCALE_INIT, CONVNEXT_NORM_EPS};
 use crate::model::blocks::{Fuse, Init, impl_module_children};
 use crate::model::init::LayerInit;
 
-/// `t.transpose(1, 2)` as a dense tensor of `dt`.
-///
-/// The GPU casts a transposed view in one pass. This is one operation, so that its gradient is one pass as well.
-pub(super) fn transpose_to(t: &Tensor, dt: DType) -> folo_core::Result<Tensor> {
-    let from = t.dtype();
-    if t.device().is_cpu() || from == dt {
-        return to_dtype_if_needed(t.transpose(1, 2)?.contiguous()?, dt);
-    }
-    let swap = |t: &Tensor, dt| {
-        let _g = folo_core::no_grad();
-        t.transpose(1, 2)?.to_dtype(dt)
-    };
-    let out = swap(t, dt)?;
-    Tensor::custom_op_only_saved("transpose_cast", &[t], &[], out, move |g| Ok(vec![Some(swap(g, from)?)]))
-}
-
-/// `[B, H·W, C]` tokens as a dense `[B, C, H, W]` map in `dt`.
-pub(super) fn tokens_to_nchw(t: &Tensor, (h, w): (usize, usize), dt: DType) -> Result<Tensor> {
-    let (b, _, c) = t.dims3()?;
-    Ok(transpose_to(t, dt)?.reshape([b, c, h, w])?)
-}
-
-/// A `[B, C, H, W]` map as dense `[B, H·W, C]` tokens in `F32`.
-pub(super) fn nchw_to_tokens(x: &Tensor) -> Result<Tensor> {
-    let (b, c, h, w) = x.dims4()?;
-    Ok(transpose_to(&x.reshape([b, c, h * w])?, DType::F32)?)
-}
-
-/// The LayerNorm over the channels of a `[B, C, H, W]` map, as `[B, H·W, C]` tokens in `dt`. The GPU does it in one
-/// pass for F16 maps if `fuse` is set.
-pub(super) fn norm_to_tokens(norm: &LayerNorm, x: &Tensor, dt: DType, fuse: bool) -> Result<Tensor> {
-    if fuse && x.dtype() == DType::F16 {
-        let (w, b, eps) = (norm.weight.as_ref(), norm.bias.as_ref(), norm.epsilon() as f32);
-        if let Some(y) = folo_gpu::try_layer_norm_planes(x, w, b, eps, dt)? {
-            return Ok(y);
-        }
-    }
-    Ok(to_dtype_if_needed(layer_norm_f32(norm, &nchw_to_tokens(x)?)?, dt)?)
-}
+crate::short_fns!(
+    pub(super) fn transpose_to(t: &Tensor, dt: DType) -> folo_core::Result<Tensor> => { let from = t.dtype(); if t.device().is_cpu() || from == dt { return to_dtype_if_needed(t.transpose(1, 2)?.contiguous()?, dt); } let swap = |t: &Tensor, dt| { let _g = folo_core::no_grad(); t.transpose(1, 2)?.to_dtype(dt) }; let out = swap(t, dt)?; Tensor::custom_op_only_saved("transpose_cast", &[t], &[], out, move |g| Ok(vec![Some(swap(g, from)?)])) } => "`t.transpose(1, 2)` as a dense tensor of `dt`.\n\nThe GPU casts a transposed view in one pass. This is one operation, so that its gradient is one pass as well.";
+    pub(super) fn tokens_to_nchw(t: &Tensor, (h, w): (usize, usize), dt: DType) -> Result<Tensor> => { let (b, _, c) = t.dims3()?; Ok(transpose_to(t, dt)?.reshape([b, c, h, w])?) } => "`[B, H·W, C]` tokens as a dense `[B, C, H, W]` map in `dt`.";
+    pub(super) fn nchw_to_tokens(x: &Tensor) -> Result<Tensor> => { let (b, c, h, w) = x.dims4()?; Ok(transpose_to(&x.reshape([b, c, h * w])?, DType::F32)?) } => "A `[B, C, H, W]` map as dense `[B, H·W, C]` tokens in `F32`.";
+    pub(super) fn norm_to_tokens(norm: &LayerNorm, x: &Tensor, dt: DType, fuse: bool) -> Result<Tensor> => { if fuse && x.dtype() == DType::F16 { let (w, b, eps) = (norm.weight.as_ref(), norm.bias.as_ref(), norm.epsilon() as f32); if let Some(y) = folo_gpu::try_layer_norm_planes(x, w, b, eps, dt)? { return Ok(y); } } Ok(to_dtype_if_needed(layer_norm_f32(norm, &nchw_to_tokens(x)?)?, dt)?) } => "The LayerNorm over the channels of a `[B, C, H, W]` map, as `[B, H·W, C]` tokens in `dt`. The GPU does it in one\npass for F16 maps if `fuse` is set.";
+);
 
 crate::pub_structs! {
     /// A strided convolution without overlap and its LayerNorm: the `4×4` stem (conv first) or a `2×2` downsampler
@@ -77,16 +44,9 @@ crate::pub_structs! {
 impl_module_children!(PatchConv => conv, norm);
 
 impl PatchConv {
-    pub(super) fn build(
-        c_in: usize,
-        c_out: usize,
-        stride: usize,
-        norm_dim: usize,
-        i: &mut LayerInit,
-    ) -> Result<Self> {
-        let cfg = Conv2dConfig::new(c_in, c_out, stride).stride(stride).padding(0).bias(true);
-        Ok(Self { conv: i.conv2d(cfg), norm: LayerNorm::new(norm_dim)?.eps(CONVNEXT_NORM_EPS)? })
-    }
+    crate::short_fns!(
+        pub(super) fn build(c_in: usize, c_out: usize, stride: usize, norm_dim: usize, i: &mut LayerInit,) -> Result<Self> => { let cfg = Conv2dConfig::new(c_in, c_out, stride).stride(stride).padding(0).bias(true); Ok(Self { conv: i.conv2d(cfg), norm: LayerNorm::new(norm_dim)?.eps(CONVNEXT_NORM_EPS)? }) };
+    );
 }
 
 impl ConvNeXtBlock {
@@ -150,16 +110,10 @@ impl ConvNeXtBlock {
 }
 
 impl Module for ConvNeXtBlock {
-    fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
-        f("gamma", &self.gamma, TensorKind::Parameter);
-    }
-
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("dwconv", &self.dwconv);
-        f("norm", &self.norm);
-        f("pwconv1", &self.pwconv1);
-        f("pwconv2", &self.pwconv2);
-    }
+    crate::short_fns!(
+        fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) => { f("gamma", &self.gamma, TensorKind::Parameter); };
+        fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) => { f("dwconv", &self.dwconv); f("norm", &self.norm); f("pwconv1", &self.pwconv1); f("pwconv2", &self.pwconv2); };
+    );
 }
 
 impl Fuse for ConvNeXtBlock {

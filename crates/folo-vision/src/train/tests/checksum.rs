@@ -26,13 +26,9 @@ fn one_epoch(dir: &Path) -> Vec<u8> {
     std::fs::read(last).unwrap()
 }
 
-/// The message of a resume on one device. One on two devices has to say the same.
-fn refused(path: &Path) -> String {
-    let one = resume_plain(path, data(), TrainOptions::default()).err().expect("refused");
-    let two = swarm_resume(path, vec![Device::Cpu; 2], data(), TrainOptions::default()).err().unwrap();
-    assert_eq!((one.code(), one.summary()), ("invalid_weights", two.summary()));
-    one.summary()
-}
+crate::short_fns!(
+    fn refused(path: &Path) -> String => { let one = resume_plain(path, data(), TrainOptions::default()).err().expect("refused"); let two = swarm_resume(path, vec![Device::Cpu; 2], data(), TrainOptions::default()).err().unwrap(); assert_eq!((one.code(), one.summary()), ("invalid_weights", two.summary())); one.summary() } => "The message of a resume on one device. One on two devices has to say the same.";
+);
 
 #[test]
 fn a_checkpoint_with_other_tensors_than_it_was_written_with_is_refused() {

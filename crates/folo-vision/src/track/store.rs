@@ -53,15 +53,9 @@ pub(crate) struct Track<F = KalmanBox, M = ()> {
 }
 
 impl<F: BoxFilter, M: Memory<F>> Track<F, M> {
-    /// Lets the track age and move by `frames` camera frames. Nobody has looked for its object in any but the last, so
-    /// from the second step on it coasts.
-    pub(super) fn advance(&mut self, frames: u64) {
-        self.age = plus(self.age, frames);
-        let coasting = self.time_since_update > 0;
-        for step in 0..frames.min(MOST_STEPS) {
-            self.kalman.predict(coasting || step > 0);
-        }
-    }
+    crate::short_fns!(
+        pub(super) fn advance(&mut self, frames: u64) => { self.age = plus(self.age, frames); let coasting = self.time_since_update > 0; for step in 0..frames.min(MOST_STEPS) { self.kalman.predict(coasting || step > 0); } } => "Lets the track age and move by `frames` camera frames. Nobody has looked for its object in any but the last, so\nfrom the second step on it coasts.";
+    );
 
     /// Counts an update without a match. False if the track has now been missed for more than `track_buffer` frames.
     pub(super) fn miss(&mut self, frames: u64, track_buffer: u32) -> bool {
@@ -71,37 +65,11 @@ impl<F: BoxFilter, M: Memory<F>> Track<F, M> {
         missed <= track_buffer.into()
     }
 
-    /// Counts a match. The caller updates the filter.
-    pub(super) fn count_match(&mut self, det: &Candidate<F::Shape>, class_aware: bool) {
-        self.hits += 1;
-        self.score = det.score;
-        self.source = det.source;
-        self.time_since_update = 0;
-        if !class_aware {
-            self.class_id = det.class;
-        }
-    }
-
-    pub(super) fn to_detection(&self) -> TrackedDetection<Public<F>> {
-        let observed = if self.time_since_update == 0 { self.memory.observed() } else { None };
-        TrackedDetection {
-            track_id: self.id,
-            age: self.age,
-            hits: self.hits,
-            class_id: self.class_id,
-            score: self.score,
-            bbox: observed.unwrap_or_else(|| self.kalman.bbox()).public(),
-        }
-    }
-
-    fn forecast(&self, steps: u32) -> TrackedDetection<Public<F>> {
-        let now = self.to_detection();
-        if steps == 0 {
-            return now;
-        }
-        let bbox = self.kalman.forecast_bbox(steps, self.state == TrackState::Lost).public();
-        TrackedDetection { bbox, ..now }
-    }
+    crate::short_fns!(
+        pub(super) fn count_match(&mut self, det: &Candidate<F::Shape>, class_aware: bool) => { self.hits += 1; self.score = det.score; self.source = det.source; self.time_since_update = 0; if !class_aware { self.class_id = det.class; } } => "Counts a match. The caller updates the filter.";
+        pub(super) fn to_detection(&self) -> TrackedDetection<Public<F>> => { let observed = if self.time_since_update == 0 { self.memory.observed() } else { None }; TrackedDetection { track_id: self.id, age: self.age, hits: self.hits, class_id: self.class_id, score: self.score, bbox: observed.unwrap_or_else(|| self.kalman.bbox()).public(), } };
+        fn forecast(&self, steps: u32) -> TrackedDetection<Public<F>> => { let now = self.to_detection(); if steps == 0 { return now; } let bbox = self.kalman.forecast_bbox(steps, self.state == TrackState::Lost).public(); TrackedDetection { bbox, ..now } };
+    );
 }
 
 crate::pub_enums! {
@@ -160,16 +128,9 @@ impl<F: BoxFilter, M: Memory<F>> TrackStore<F, M> {
         pub(super) fn sort(&mut self) => { self.tracked.sort_unstable_by_key(|t| t.id); self.lost.sort_unstable_by_key(|t| t.id); } => "Sorts tracked and lost track lists by ascending ID.";
     }
 
-    pub(super) fn forecast(&self, steps: u32, include_lost: bool) -> Vec<TrackedDetection<Public<F>>> {
-        let cap = self.tracked.len() + if include_lost { self.lost.len() } else { 0 };
-        let mut out = Vec::with_capacity(cap);
-        out.extend(self.tracked.iter().map(|t| t.forecast(steps)));
-        if include_lost {
-            out.extend(self.lost.iter().map(|t| t.forecast(steps)));
-            out.sort_unstable_by_key(|t| t.track_id);
-        }
-        out
-    }
+    crate::short_fns!(
+        pub(super) fn forecast(&self, steps: u32, include_lost: bool) -> Vec<TrackedDetection<Public<F>>> => { let cap = self.tracked.len() + if include_lost { self.lost.len() } else { 0 }; let mut out = Vec::with_capacity(cap); out.extend(self.tracked.iter().map(|t| t.forecast(steps))); if include_lost { out.extend(self.lost.iter().map(|t| t.forecast(steps))); out.sort_unstable_by_key(|t| t.track_id); } out };
+    );
 
     /// Starts a track at `det`.
     pub(super) fn spawn(&mut self, det: &Candidate<F::Shape>, min_hits: u32, memory: M) {

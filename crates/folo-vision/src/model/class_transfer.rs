@@ -15,22 +15,16 @@ use folo_nn::Result;
 use folo_nn::io::safetensors::FileDType;
 use folo_nn::io::{LoadReport, ModelFile, SkipReason, Skipped, Source, is_class_output};
 
-/// Summary of semantic class-name partial row transfer on classification output tensors.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct ClassTransferReport {
-    /// Number of destination classes matched by name against the source checkpoint.
-    pub matched_classes: usize,
-    /// Total number of classes in the destination model.
-    pub target_classes: usize,
-    /// Number of classification output tensors that had matched rows copied.
-    pub tensors_sliced: usize,
-    /// Number of tensors of the source that those rows came from. It is smaller than `tensors_sliced` when an O2O head
-    /// takes the rows of the O2M head too.
-    pub sources_sliced: usize,
-    /// Number of classification output tensors that are in both models but stayed fresh although classes matched:
-    /// their rows have another width or type in the source, or the weight a bias belongs to was not copied from the
-    /// same head.
-    pub tensors_incompatible: usize,
+crate::pub_structs! {
+    /// Summary of semantic class-name partial row transfer on classification output tensors.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct ClassTransferReport {
+        pub matched_classes: usize => "Number of destination classes matched by name against the source checkpoint.",
+        pub target_classes: usize => "Total number of classes in the destination model.",
+        pub tensors_sliced: usize => "Number of classification output tensors that had matched rows copied.",
+        pub sources_sliced: usize => "Number of tensors of the source that those rows came from. It is smaller than `tensors_sliced` when an O2O head\ntakes the rows of the O2M head too.",
+        pub tensors_incompatible: usize => "Number of classification output tensors that are in both models but stayed fresh although classes matched:\ntheir rows have another width or type in the source, or the weight a bias belongs to was not copied from the\nsame head.",
+    }
 }
 
 /// Normalize a class name for matching: lowercase, trim, and collapse any run of whitespace,
@@ -139,46 +133,12 @@ fn o2o_fallback_o2m_name(dst_name: &str) -> Option<String> {
     None
 }
 
-/// The weight a class-output bias belongs to. Each class is one row of both, so neither is useful without the other.
-/// `None` for tensors that stand alone, such as `head.o2o.*.suppress.alpha_raw`.
-fn weight_of_bias(name: &str) -> Option<String> {
-    Some(format!("{}.weight", name.strip_suffix(".bias")?))
-}
-
-/// Snapshot the fresh host buffers of every recognized class-output tensor in `state`.
-///
-/// Used before partial loading when `src_classes.len() == dst_classes.len()`, so that unmatched destination rows and
-/// biases without their weight can go back to their fresh initialization.
-pub(crate) fn snapshot_class_outputs(state: &[(String, Tensor)]) -> Result<HashMap<String, CpuStorage>> {
-    let mut snap = HashMap::new();
-    for (name, tensor) in state {
-        if is_class_output(name) {
-            snap.insert(name.clone(), tensor.to_cpu_storage()?);
-        }
-    }
-    Ok(snap)
-}
-
-fn restore_one(dst: &Tensor, buf: CpuStorage) -> Result<()> {
-    let restored = cpu_storage_to_tensor(buf, dst.shape())?.to_device(dst.device())?;
-    dst.copy_from(&restored)?;
-    Ok(())
-}
-
-/// Restore a saved fresh snapshot back onto `state` (used when `dst_nc == src_nc` with differing
-/// class lists and zero matched classes).
-pub(crate) fn restore_class_outputs(
-    state: &[(String, Tensor)],
-    fresh: &HashMap<String, CpuStorage>,
-) -> Result<()> {
-    let _g = no_grad();
-    for (name, dst) in state {
-        if let Some(buf) = fresh.get(name) {
-            restore_one(dst, buf.clone())?;
-        }
-    }
-    Ok(())
-}
+crate::short_fns!(
+    fn weight_of_bias(name: &str) -> Option<String> => Some(format!("{}.weight", name.strip_suffix(".bias")?)) => "The weight a class-output bias belongs to. Each class is one row of both, so neither is useful without the other.\n`None` for tensors that stand alone, such as `head.o2o.*.suppress.alpha_raw`.";
+    pub(crate) fn snapshot_class_outputs(state: &[(String, Tensor)]) -> Result<HashMap<String, CpuStorage>> => { let mut snap = HashMap::new(); for (name, tensor) in state { if is_class_output(name) { snap.insert(name.clone(), tensor.to_cpu_storage()?); } } Ok(snap) } => "Snapshot the fresh host buffers of every recognized class-output tensor in `state`.\n\nUsed before partial loading when `src_classes.len() == dst_classes.len()`, so that unmatched destination rows and\nbiases without their weight can go back to their fresh initialization.";
+    fn restore_one(dst: &Tensor, buf: CpuStorage) -> Result<()> => { let restored = cpu_storage_to_tensor(buf, dst.shape())?.to_device(dst.device())?; dst.copy_from(&restored)?; Ok(()) };
+    pub(crate) fn restore_class_outputs(state: &[(String, Tensor)], fresh: &HashMap<String, CpuStorage>,) -> Result<()> => { let _g = no_grad(); for (name, dst) in state { if let Some(buf) = fresh.get(name) { restore_one(dst, buf.clone())?; } } Ok(()) } => "Restore a saved fresh snapshot back onto `state` (used when `dst_nc == src_nc` with differing\nclass lists and zero matched classes).";
+);
 
 /// Copy matched class rows from `file` (from the namespace in `report`) into recognized classification output
 /// tensors of `state`, preserving fresh initialization on all unmatched destination rows.
@@ -313,29 +273,11 @@ pub(crate) fn apply_class_row_transfer(
     Ok(done)
 }
 
-fn copy_rows<T: Copy>(d: &mut [T], s: &[T], row_len: usize, pairs: &[(usize, usize)]) {
-    for &(di, si) in pairs {
-        d[di * row_len..(di + 1) * row_len].copy_from_slice(&s[si * row_len..(si + 1) * row_len]);
-    }
-}
-
-fn copy_matched_rows(dst: &mut CpuStorage, src: &CpuStorage, row_len: usize, pairs: &[(usize, usize)]) {
-    match (dst, src) {
-        (CpuStorage::F32(d), CpuStorage::F32(s)) => copy_rows(d, s, row_len, pairs),
-        (CpuStorage::F16(d), CpuStorage::F16(s)) => copy_rows(d, s, row_len, pairs),
-        _ => unreachable!("apply_class_row_transfer checked F32/F16 dtype match"),
-    }
-}
-
-fn cpu_storage_to_tensor(buf: CpuStorage, shape: &folo_core::Shape) -> Result<Tensor> {
-    Ok(match buf {
-        CpuStorage::F32(v) => Tensor::from_vec(v, shape.clone())?,
-        CpuStorage::F16(v) => Tensor::from_vec(v, shape.clone())?,
-        CpuStorage::U8(v) => Tensor::from_vec(v, shape.clone())?,
-        CpuStorage::U32(v) => Tensor::from_vec(v, shape.clone())?,
-        CpuStorage::I64(v) => Tensor::from_vec(v, shape.clone())?,
-    })
-}
+crate::short_fns!(
+    fn copy_rows<T: Copy>(d: &mut [T], s: &[T], row_len: usize, pairs: &[(usize, usize)]) => for &(di, si) in pairs { d[di * row_len..(di + 1) * row_len].copy_from_slice(&s[si * row_len..(si + 1) * row_len]); };
+    fn copy_matched_rows(dst: &mut CpuStorage, src: &CpuStorage, row_len: usize, pairs: &[(usize, usize)]) => match (dst, src) { (CpuStorage::F32(d), CpuStorage::F32(s)) => copy_rows(d, s, row_len, pairs), (CpuStorage::F16(d), CpuStorage::F16(s)) => copy_rows(d, s, row_len, pairs), _ => unreachable!("apply_class_row_transfer checked F32/F16 dtype match"), };
+    fn cpu_storage_to_tensor(buf: CpuStorage, shape: &folo_core::Shape) -> Result<Tensor> => Ok(match buf { CpuStorage::F32(v) => Tensor::from_vec(v, shape.clone())?, CpuStorage::F16(v) => Tensor::from_vec(v, shape.clone())?, CpuStorage::U8(v) => Tensor::from_vec(v, shape.clone())?, CpuStorage::U32(v) => Tensor::from_vec(v, shape.clone())?, CpuStorage::I64(v) => Tensor::from_vec(v, shape.clone())?, });
+);
 
 #[cfg(test)]
 mod tests {

@@ -30,25 +30,10 @@ impl_module_children!(SemSegDecoder => (flat laterals), fuse, out);
 impl_fuse!(SemSegDecoder => laterals, fuse);
 
 impl SemSegDecoder {
-    fn new(channels: &[usize], width: usize, classes: usize, init: &mut Init) -> Self {
-        let laterals = channels.iter().map(|&c| init.conv(c, width, 1, 1)).collect();
-        SemSegDecoder {
-            laterals: ModuleList::with_prefix("lateral", laterals),
-            fuse: init.conv(width, width, 3, 1),
-            out: Conv2d::new(Conv2dConfig::new(width, classes, 1), init.rng),
-        }
-    }
-
-    /// Class logits at the size of the finest level. `feats` are finest first, each half the size of the one before.
-    pub fn forward(&self, feats: &[Tensor]) -> folo_nn::Result<Tensor> {
-        let mut levels = self.laterals.iter().zip(feats).rev();
-        let (lateral, x) = levels.next().expect("a decoder has levels");
-        let mut y = lateral.forward(x)?;
-        for (lateral, x) in levels {
-            y = upsample_bilinear2x(&y)?.add(&lateral.forward(x)?)?;
-        }
-        self.out.forward(&self.fuse.forward(&y)?)
-    }
+    crate::short_fns!(
+        fn new(channels: &[usize], width: usize, classes: usize, init: &mut Init) -> Self => { let laterals = channels.iter().map(|&c| init.conv(c, width, 1, 1)).collect(); SemSegDecoder { laterals: ModuleList::with_prefix("lateral", laterals), fuse: init.conv(width, width, 3, 1), out: Conv2d::new(Conv2dConfig::new(width, classes, 1), init.rng), } };
+        pub fn forward(&self, feats: &[Tensor]) -> folo_nn::Result<Tensor> => { let mut levels = self.laterals.iter().zip(feats).rev(); let (lateral, x) = levels.next().expect("a decoder has levels"); let mut y = lateral.forward(x)?; for (lateral, x) in levels { y = upsample_bilinear2x(&y)?.add(&lateral.forward(x)?)?; } self.out.forward(&self.fuse.forward(&y)?) } => "Class logits at the size of the finest level. `feats` are finest first, each half the size of the one before.";
+    );
 }
 
 /// Bilinear 2x upsampling of `[B, C, H, W]` with half-pixel centers: `Resize` in ONNX and `align_corners=False` in
@@ -85,17 +70,10 @@ pub struct FoloSemSegModel {
 }
 
 impl Module for FoloSemSegModel {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        self.detector.visit_children(&mut |name, m| {
-            if name != "head" {
-                f(name, m);
-            }
-        });
-        f("decoder", &self.decoder);
-    }
-    fn mode(&self) -> Option<&Mode> {
-        self.detector.mode()
-    }
+    crate::short_fns!(
+        fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) => { self.detector.visit_children(&mut |name, m| { if name != "head" { f(name, m); } }); f("decoder", &self.decoder); };
+        fn mode(&self) -> Option<&Mode> => self.detector.mode();
+    );
 }
 
 impl FoloSemSegModel {
@@ -148,25 +126,9 @@ impl FoloSemSegModel {
 
     task_head::task_model_common!(fuse: decoder; io);
 
-    /// The `.folo` metadata of this model (`folo.task = "semseg"`).
-    pub fn metadata(&self) -> Result<CustomMetadata> {
-        task_head::metadata(&self.detector, TASK, SemSegHeadConfig { ignore_index: self.ignore_index })
-    }
-
-    /// Reads a model. Fused files can be loaded for inference only.
-    pub fn from_file(file: &FoloFile, purpose: Purpose) -> Result<Self> {
-        task_head::from_file(
-            file,
-            TASK,
-            purpose,
-            |d, h: SemSegHeadConfig, rng| Self::from_detector(d, h.ignore_index, rng),
-            Self::fuse,
-        )
-    }
-
-    /// A model of the same shape, on the CPU. Its weights do not matter.
-    pub(super) fn same_shape(&self) -> Result<Self> {
-        let detector = task_head::same_detector(&self.detector)?;
-        Self::from_detector(detector, self.ignore_index, &mut Rng::seed(0))
-    }
+    crate::short_fns!(
+        pub fn metadata(&self) -> Result<CustomMetadata> => task_head::metadata(&self.detector, TASK, SemSegHeadConfig { ignore_index: self.ignore_index }) => "The `.folo` metadata of this model (`folo.task = \"semseg\"`).";
+        pub fn from_file(file: &FoloFile, purpose: Purpose) -> Result<Self> => task_head::from_file(file, TASK, purpose, |d, h: SemSegHeadConfig, rng| Self::from_detector(d, h.ignore_index, rng), Self::fuse,) => "Reads a model. Fused files can be loaded for inference only.";
+        pub(super) fn same_shape(&self) -> Result<Self> => { let detector = task_head::same_detector(&self.detector)?; Self::from_detector(detector, self.ignore_index, &mut Rng::seed(0)) } => "A model of the same shape, on the CPU. Its weights do not matter.";
+    );
 }

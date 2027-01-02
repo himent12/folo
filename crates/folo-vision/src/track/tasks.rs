@@ -60,14 +60,9 @@ pub type TrackedSegment = Tracked<SegDetection>;
 pub type TrackedPose = Tracked<PoseDetection>;
 
 impl<F: BoxFilter<Shape = Xyxy>, M: Memory<F>> TrackStore<F, M> {
-    /// Moves the object of each active track out of `objects`, which are in the order of the tracker's input.
-    fn gather<T>(&self, mut objects: Vec<Option<T>>) -> Vec<Tracked<T>> {
-        let tracks = self.tracked.iter().filter_map(|t| {
-            let object = objects[t.source].take()?;
-            Some(Tracked { track: t.to_detection(), velocity: t.kalman.velocity(), object })
-        });
-        tracks.collect()
-    }
+    crate::short_fns!(
+        fn gather<T>(&self, mut objects: Vec<Option<T>>) -> Vec<Tracked<T>> => { let tracks = self.tracked.iter().filter_map(|t| { let object = objects[t.source].take()?; Some(Tracked { track: t.to_detection(), velocity: t.kalman.velocity(), object }) }); tracks.collect() } => "Moves the object of each active track out of `objects`, which are in the order of the tracker's input.";
+    );
 }
 
 impl MultiObjectTracker {
@@ -109,22 +104,8 @@ impl MultiObjectTracker {
         })
     }
 
-    /// [`Self::update_objects`] for segmentation: tracks that keep the mask of this frame.
-    pub fn update_segments(
-        &mut self,
-        segments: Vec<SegDetection>,
-        frame: &FrameContext<'_>,
-    ) -> Result<Vec<TrackedSegment>> {
-        self.update_objects(segments, frame)
-    }
-
-    /// [`Self::update_objects`] for pose estimation: tracks that keep the keypoints of this frame.
-    /// [`PoseSmoother`](super::PoseSmoother) steadies them.
-    pub fn update_poses(
-        &mut self,
-        poses: Vec<PoseDetection>,
-        frame: &FrameContext<'_>,
-    ) -> Result<Vec<TrackedPose>> {
-        self.update_objects(poses, frame)
-    }
+    crate::short_fns!(
+        pub fn update_segments(&mut self, segments: Vec<SegDetection>, frame: &FrameContext<'_>,) -> Result<Vec<TrackedSegment>> => self.update_objects(segments, frame) => "[`Self::update_objects`] for segmentation: tracks that keep the mask of this frame.";
+        pub fn update_poses(&mut self, poses: Vec<PoseDetection>, frame: &FrameContext<'_>,) -> Result<Vec<TrackedPose>> => self.update_objects(poses, frame) => "[`Self::update_objects`] for pose estimation: tracks that keep the keypoints of this frame.\n[`PoseSmoother`](super::PoseSmoother) steadies them.";
+    );
 }

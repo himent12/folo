@@ -23,17 +23,9 @@ use folo_vision::model::FoloModel;
 use folo_vision::nms::NmsConfig;
 use folo_vision::predict::Precision;
 
-#[cfg(target_arch = "x86_64")]
-fn has_rdtscp() -> bool {
-    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *HAS.get_or_init(|| {
-        use core::arch::x86_64::__cpuid;
-        #[allow(unused_unsafe)]
-        unsafe {
-            __cpuid(0x8000_0000).eax >= 0x8000_0001 && __cpuid(0x8000_0001).edx & (1 << 27) != 0
-        }
-    })
-}
+crate::common::short_fns!(
+    #[cfg(target_arch = "x86_64")] fn has_rdtscp() -> bool => { static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *HAS.get_or_init(|| { use core::arch::x86_64::__cpuid; #[allow(unused_unsafe)] unsafe { __cpuid(0x8000_0000).eax >= 0x8000_0001 && __cpuid(0x8000_0001).edx & (1 << 27) != 0 } }) };
+);
 
 fn cpu() -> u32 {
     #[cfg(target_arch = "x86_64")]
@@ -324,17 +316,9 @@ fn report(log: &[Call], e_cores: &[u32]) {
     );
 }
 
-fn parse_cores(s: &str) -> Vec<u32> {
-    let num = |v: &str| v.trim().parse::<u32>().expect("FOLO_BENCH_ECORES: e.g. 16-27");
-    let mut cores = Vec::new();
-    for part in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
-        match part.split_once('-') {
-            Some((a, b)) => cores.extend(num(a)..=num(b)),
-            None => cores.push(num(part)),
-        }
-    }
-    cores
-}
+crate::common::short_fns!(
+    fn parse_cores(s: &str) -> Vec<u32> => { let num = |v: &str| v.trim().parse::<u32>().expect("FOLO_BENCH_ECORES: e.g. 16-27"); let mut cores = Vec::new(); for part in s.split(',').map(str::trim).filter(|p| !p.is_empty()) { match part.split_once('-') { Some((a, b)) => cores.extend(num(a)..=num(b)), None => cores.push(num(part)), } } cores };
+);
 
 fn main() {
     let Some((dev, ctx)) = gpu_init("measure") else { return };

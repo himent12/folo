@@ -6,30 +6,14 @@ use crate::test_util::{f32v, max_abs_diff as slice_max_abs_diff};
 use folo_core::rng::Rng;
 use folo_test_support::TestDir;
 
-fn f32_bits(t: &Tensor) -> Vec<u32> {
-    f32v(t).into_iter().map(f32::to_bits).collect()
-}
-fn max_abs_diff(a: &Tensor, b: &Tensor) -> f32 {
-    slice_max_abs_diff(&f32v(a), &f32v(b))
-}
-fn v2(rng: &mut Rng, scale: &str, iou: bool) -> FoloV2Model {
-    FoloV2Model::with_rng(FoloV2Config::new(scale, 3).unwrap().with_iou_head(iou), rng).unwrap()
-}
-fn teacher_files(dir: &TestDir, rng: &mut Rng, configs: [(&str, bool); 3]) -> [std::path::PathBuf; 3] {
-    std::array::from_fn(|i| {
-        let p = dir.join(format!("t{i}.folo"));
-        v2(rng, configs[i].0, configs[i].1).save(&p).unwrap();
-        p
-    })
-}
-fn load_cpu(cfg: &DistillConfig, student: &Detector) -> Result<(Teacher, Vec<(folo_api::LogLevel, String)>)> {
-    Teacher::load(cfg, student, Device::Cpu, false, false, None)
-}
-fn forward_heads<const N: usize>(teacher: &Teacher, x: &Tensor) -> [crate::model::DetectorOutput; N] {
-    let _g = no_grad();
-    assert_eq!(teacher.num_teachers(), N);
-    std::array::from_fn(|i| teacher.models[i].forward_head(x, HeadMode::O2m).unwrap())
-}
+crate::short_fns!(
+    fn f32_bits(t: &Tensor) -> Vec<u32> => f32v(t).into_iter().map(f32::to_bits).collect();
+    fn max_abs_diff(a: &Tensor, b: &Tensor) -> f32 => slice_max_abs_diff(&f32v(a), &f32v(b));
+    fn v2(rng: &mut Rng, scale: &str, iou: bool) -> FoloV2Model => FoloV2Model::with_rng(FoloV2Config::new(scale, 3).unwrap().with_iou_head(iou), rng).unwrap();
+    fn teacher_files(dir: &TestDir, rng: &mut Rng, configs: [(&str, bool); 3]) -> [std::path::PathBuf; 3] => std::array::from_fn(|i| { let p = dir.join(format!("t{i}.folo")); v2(rng, configs[i].0, configs[i].1).save(&p).unwrap(); p });
+    fn load_cpu(cfg: &DistillConfig, student: &Detector) -> Result<(Teacher, Vec<(folo_api::LogLevel, String)>)> => Teacher::load(cfg, student, Device::Cpu, false, false, None);
+    fn forward_heads<const N: usize>(teacher: &Teacher, x: &Tensor) -> [crate::model::DetectorOutput; N] => { let _g = no_grad(); assert_eq!(teacher.num_teachers(), N); std::array::from_fn(|i| teacher.models[i].forward_head(x, HeadMode::O2m).unwrap()) };
+);
 #[test]
 fn retired_teachers_and_multiscale_plan_limit() {
     let dir = TestDir::new("teacher-cache-ms");

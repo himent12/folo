@@ -11,32 +11,23 @@ use super::ObbBox;
 /// Keeps divisions, the logarithm and the square root away from zero, as in Ultralytics.
 const EPS: f64 = 1e-7;
 
-/// Covariance terms `(var x, var y, cov xy)` of a box's Gaussian.
-#[inline]
-fn covariance([_, _, w, h, t]: [f64; 5]) -> [f64; 3] {
-    let (s, c) = t.sin_cos();
-    let (a, b) = (w * w / 12.0, h * h / 12.0);
-    [a * c * c + b * s * s, a * s * s + b * c * c, (a - b) * c * s]
-}
+crate::short_fns!(
+    #[inline] fn covariance([_, _, w, h, t]: [f64; 5]) -> [f64; 3] => { let (s, c) = t.sin_cos(); let (a, b) = (w * w / 12.0, h * h / 12.0); [a * c * c + b * s * s, a * s * s + b * c * c, (a - b) * c * s] } => "Covariance terms `(var x, var y, cov xy)` of a box's Gaussian.";
+);
 
-/// The parts of the Bhattacharyya distance that the value and the gradient share.
-struct Terms {
-    /// Covariance of the first box.
-    own: [f64; 3],
-    /// Sum of both covariances.
-    sum: [f64; 3],
-    delta: [f64; 2],
-    /// Determinant of `sum`.
-    det: f64,
-    /// `δᵀ adj(sum) δ`.
-    quad: f64,
-    /// `4 √(det₁ det₂) + eps`.
-    norm: f64,
-    /// Argument of the logarithm.
-    ratio: f64,
-    /// `exp(-distance)`, at most 1.
-    bc: f64,
-    hellinger: f64,
+crate::pub_structs! {
+    /// The parts of the Bhattacharyya distance that the value and the gradient share.
+    struct Terms {
+        own: [f64; 3] => "Covariance of the first box.",
+        sum: [f64; 3] => "Sum of both covariances.",
+        delta: [f64; 2],
+        det: f64 => "Determinant of `sum`.",
+        quad: f64 => "`δᵀ adj(sum) δ`.",
+        norm: f64 => "`4 √(det₁ det₂) + eps`.",
+        ratio: f64 => "Argument of the logarithm.",
+        bc: f64 => "`exp(-distance)`, at most 1.",
+        hellinger: f64,
+    }
 }
 
 impl Terms {
@@ -58,11 +49,9 @@ impl Terms {
     }
 }
 
-/// ProbIoU of two boxes `[cx, cy, w, h, angle]`.
-#[inline]
-pub(crate) fn probiou_f64(p: [f64; 5], q: [f64; 5]) -> f64 {
-    1.0 - Terms::new(p, q).hellinger
-}
+crate::short_fns!(
+    #[inline] pub(crate) fn probiou_f64(p: [f64; 5], q: [f64; 5]) -> f64 => 1.0 - Terms::new(p, q).hellinger => "ProbIoU of two boxes `[cx, cy, w, h, angle]`.";
+);
 
 /// ProbIoU and its derivative with respect to the five numbers of `p`.
 pub(crate) fn probiou_grad(p: [f64; 5], q: [f64; 5]) -> (f64, [f64; 5]) {
@@ -95,13 +84,9 @@ pub(crate) fn probiou_grad(p: [f64; 5], q: [f64; 5]) -> (f64, [f64; 5]) {
     (value, d.map(|v| outer * v))
 }
 
-/// ProbIoU of two boxes, in `(0, 1)`: 1 for equal boxes, near 0 for boxes far apart.
-///
-/// It ignores the angle of a square, whose Gaussian is round. [`obb_loss`](super::obb_loss) has a separate angle term
-/// for that.
-pub fn probiou(a: &ObbBox, b: &ObbBox) -> f32 {
-    probiou_f64(a.to_array().map(f64::from), b.to_array().map(f64::from)) as f32
-}
+crate::short_fns!(
+    pub fn probiou(a: &ObbBox, b: &ObbBox) -> f32 => probiou_f64(a.to_array().map(f64::from), b.to_array().map(f64::from)) as f32 => "ProbIoU of two boxes, in `(0, 1)`: 1 for equal boxes, near 0 for boxes far apart.\n\nIt ignores the angle of a square, whose Gaussian is round. [`obb_loss`](super::obb_loss) has a separate angle term\nfor that.";
+);
 
 /// `1 - ProbIoU` of each row of `pred` and `target`, both `[N, 5]` (`cx, cy, w, h, angle`), as `[N]`. Differentiable
 /// with respect to `pred`; `target` gets no gradient. Computed in `f64` on the host for tensors of any device.

@@ -177,15 +177,10 @@ fn outlines<B: AsRef<[BBox]>>(c: &mut Canvas, images: &[B], boxes: u64) {
 struct Bins(Vec<u64>);
 
 impl Bins {
-    fn new() -> Self {
-        Bins(vec![0; BINS * BINS])
-    }
-
-    /// Counts a point in `0..=1` by `0..=1`; one outside goes to the nearest bin.
-    fn add(&mut self, x: f64, y: f64) {
-        let bin = |v: f64| ((v * BINS as f64) as usize).min(BINS - 1);
-        self.0[bin(y) * BINS + bin(x)] += 1;
-    }
+    crate::short_fns!(
+        fn new() -> Self => Bins(vec![0; BINS * BINS]);
+        fn add(&mut self, x: f64, y: f64) => { let bin = |v: f64| ((v * BINS as f64) as usize).min(BINS - 1); self.0[bin(y) * BINS + bin(x)] += 1; } => "Counts a point in `0..=1` by `0..=1`; one outside goes to the nearest bin.";
+    );
 
     fn draw(&self, c: &mut Canvas, plot: &Plot, title: &str) {
         let (a, highest) = (plot.area, self.0.iter().copied().max().unwrap_or(0));

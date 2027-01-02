@@ -74,22 +74,8 @@ pub_enums! {
 }
 
 impl ScoreRule {
-    /// CLI/JSON name of the score rule.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ScoreRule::None => "none",
-            ScoreRule::Consensus => "consensus",
-            ScoreRule::Elc => "elc",
-            ScoreRule::DflConsensus => "dfl-consensus",
-            ScoreRule::DflRepulse => "dfl-repulse",
-            ScoreRule::DflCgr => "dfl-cgr",
-            ScoreRule::DflCgrDiou => "dfl-cgr-diou",
-            ScoreRule::DflLoop => "dfl-loop",
-            ScoreRule::DflRank => "dfl-rank",
-        }
-    }
-
-    short_fns!(
+    crate::short_fns!(
+        pub fn as_str(self) -> &'static str => match self { ScoreRule::None => "none", ScoreRule::Consensus => "consensus", ScoreRule::Elc => "elc", ScoreRule::DflConsensus => "dfl-consensus", ScoreRule::DflRepulse => "dfl-repulse", ScoreRule::DflCgr => "dfl-cgr", ScoreRule::DflCgrDiou => "dfl-cgr-diou", ScoreRule::DflLoop => "dfl-loop", ScoreRule::DflRank => "dfl-rank", } => "CLI/JSON name of the score rule.";
         #[inline] pub fn is_calibrated(self) -> bool => !matches!(self, ScoreRule::None | ScoreRule::Consensus) => "Whether this rule uses exclusive NMS suppressor ownership and centered logit-space calibration.";
         #[inline] pub fn wants_bin_precisions(self) -> bool => self == ScoreRule::DflConsensus => "Whether this rule uses per-anchor scale-free DFL bin precisions.";
         #[inline] pub fn wants_dfl_entropy(self) -> bool => matches!(self, ScoreRule::DflRepulse | ScoreRule::DflCgr | ScoreRule::DflCgrDiou | ScoreRule::DflLoop | ScoreRule::DflRank) => "Whether this rule uses per-anchor mean 4-side DFL Shannon entropy.";
@@ -107,15 +93,9 @@ pub use wasserstein::{
     GaussianBox, fuse_boxes_w2, w2_barycenter, w2_barycenter_precision, w2_distance, w2_squared_distance,
 };
 
-#[inline]
-fn overlap(b: &Xyxy, ba: f32, c: &Xyxy) -> f32 {
-    if !b.is_finite() || !c.is_finite() {
-        return 0.0;
-    }
-    let inter = (b.x2.min(c.x2) - b.x1.max(c.x1)).max(0.0) * (b.y2.min(c.y2) - b.y1.max(c.y1)).max(0.0);
-    let union = ba + c.area() - inter;
-    if union > 0.0 { inter / union } else { 0.0 }
-}
+crate::short_fns!(
+    #[inline] fn overlap(b: &Xyxy, ba: f32, c: &Xyxy) -> f32 => { if !b.is_finite() || !c.is_finite() { return 0.0; } let inter = (b.x2.min(c.x2) - b.x1.max(c.x1)).max(0.0) * (b.y2.min(c.y2) - b.y1.max(c.y1)).max(0.0); let union = ba + c.area() - inter; if union > 0.0 { inter / union } else { 0.0 } };
+);
 
 /// Positive DIoU `max(0, IoU - rho^2 / c^2)` in `f64`: equals `IoU` for concentric boxes and decays for offset
 /// centers so crowded same-class objects receive less false repulsion than same-object duplicates.
@@ -134,22 +114,10 @@ fn diou_pos(b: &Xyxy, ba: f32, c: &Xyxy) -> f64 {
     (o - penalty).max(0.0)
 }
 
-/// Evaluate the sigmoid without exponentiating a large positive argument.
-#[inline]
-pub(crate) fn branch_safe_sigmoid(z: f64) -> f64 {
-    if z >= 0.0 {
-        1.0 / (1.0 + (-z).exp())
-    } else {
-        let ez = z.exp();
-        ez / (1.0 + ez)
-    }
-}
-
-#[inline]
-fn logit_clamped(s: f64) -> f64 {
-    let sc = s.clamp(ELC_PROB_EPS, 1.0 - ELC_PROB_EPS);
-    (sc / (1.0 - sc)).ln()
-}
+crate::short_fns!(
+    #[inline] pub(crate) fn branch_safe_sigmoid(z: f64) -> f64 => if z >= 0.0 { 1.0 / (1.0 + (-z).exp()) } else { let ez = z.exp(); ez / (1.0 + ez) } => "Evaluate the sigmoid without exponentiating a large positive argument.";
+    #[inline] fn logit_clamped(s: f64) -> f64 => { let sc = s.clamp(ELC_PROB_EPS, 1.0 - ELC_PROB_EPS); (sc / (1.0 - sc)).ln() };
+);
 
 #[allow(clippy::too_many_arguments)]
 fn resolve_owners<'a>(
@@ -247,17 +215,9 @@ pub fn consensus_scores(kept: &[usize], boxes: &[Xyxy], scores: &[f32], classes:
         .collect()
 }
 
-/// Exclusive Logit-Space Consensus scores of `kept` (docs/MODEL.md §9.4).
-pub fn elc_scores(
-    kept: &[usize],
-    boxes: &[Xyxy],
-    scores: &[f32],
-    classes: &[u32],
-    owner: Option<&[u32]>,
-    nms_iou: f32,
-) -> Vec<f32> {
-    dfl_consensus_scores(kept, boxes, scores, classes, owner, nms_iou, None)
-}
+crate::short_fns!(
+    pub fn elc_scores(kept: &[usize], boxes: &[Xyxy], scores: &[f32], classes: &[u32], owner: Option<&[u32]>, nms_iou: f32,) -> Vec<f32> => dfl_consensus_scores(kept, boxes, scores, classes, owner, nms_iou, None) => "Exclusive Logit-Space Consensus scores of `kept` (docs/MODEL.md §9.4).";
+);
 
 /// Scale-Free Exclusive Logit-Consensus with fused DFL precision (docs/MODEL.md §9.4).
 pub fn dfl_consensus_scores(
@@ -714,18 +674,8 @@ pub_enums! {
 }
 
 impl BoxFusion {
-    /// CLI/JSON name (`none`, `vote`, `dfl`, `sebf`, `w2`).
-    pub fn as_str(self) -> &'static str {
-        match self {
-            BoxFusion::None => "none",
-            BoxFusion::Vote => "vote",
-            BoxFusion::Dfl => "dfl",
-            BoxFusion::Sebf => "sebf",
-            BoxFusion::W2 => "w2",
-        }
-    }
-
-    short_fns!(
+    crate::short_fns!(
+        pub fn as_str(self) -> &'static str => match self { BoxFusion::None => "none", BoxFusion::Vote => "vote", BoxFusion::Dfl => "dfl", BoxFusion::Sebf => "sebf", BoxFusion::W2 => "w2", } => "CLI/JSON name (`none`, `vote`, `dfl`, `sebf`, `w2`).";
         #[inline] pub fn wants_side_precision(self) -> bool => matches!(self, BoxFusion::Dfl | BoxFusion::Sebf | BoxFusion::W2) => "Whether this fusion rule uses per-side DFL precisions.";
         #[inline] pub fn wants_owner(self) -> bool => matches!(self, BoxFusion::Sebf | BoxFusion::W2) => "Whether this fusion rule uses exclusive NMS suppressor ownership.";
     );

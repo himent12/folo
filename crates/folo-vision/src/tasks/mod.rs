@@ -6,8 +6,6 @@ pub(crate) mod io;
 
 use folo_core::{DType, Tensor};
 
-/// The values of a tensor of any device and float type, on the host.
-pub(crate) fn host_f32(t: &Tensor) -> folo_core::Result<Vec<f32>> {
-    let t = t.detach();
-    if t.dtype() == DType::F32 { t.to_vec() } else { t.to_dtype(DType::F32)?.to_vec() }
-}
+crate::short_fns!(
+    pub(crate) fn host_f32(t: &Tensor) -> folo_core::Result<Vec<f32>> => { let t = t.detach(); if t.dtype() == DType::F32 { t.to_vec() } else { t.to_dtype(DType::F32)?.to_vec() } } => "The values of a tensor of any device and float type, on the host.";
+);

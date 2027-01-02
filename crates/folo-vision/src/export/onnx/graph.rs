@@ -97,28 +97,10 @@ macro_rules! graph_axis_ops {
 }
 
 impl Graph {
-    pub(super) fn new(elem: DataType) -> Self {
-        Graph {
-            elem,
-            nodes: Msg::default(),
-            ops: vec![],
-            inits: vec![],
-            names: HashSet::from([INPUT.to_string()]),
-            used: HashSet::new(),
-            consts: BTreeMap::new(),
-            p2: None,
-        }
-    }
-
-    fn fresh(&mut self, base: &str) -> String {
-        let mut name = base.to_string();
-        let mut n = 1;
-        while !self.names.insert(name.clone()) {
-            n += 1;
-            name = format!("{base}_{n}");
-        }
-        name
-    }
+    crate::short_fns!(
+        pub(super) fn new(elem: DataType) -> Self => Graph { elem, nodes: Msg::default(), ops: vec![], inits: vec![], names: HashSet::from([INPUT.to_string()]), used: HashSet::new(), consts: BTreeMap::new(), p2: None, };
+        fn fresh(&mut self, base: &str) -> String => { let mut name = base.to_string(); let mut n = 1; while !self.names.insert(name.clone()) { n += 1; name = format!("{base}_{n}"); } name };
+    );
 
     // Nodes precede all initializers in GraphProto. Encode each once in emission order,
     // keeping only the output names needed by callers and the public op summary.
@@ -145,41 +127,11 @@ impl Graph {
         pub(super) fn node(&mut self, op: &'static str, name: &str, inputs: &[&str], attrs: &[(&str, AttrValue)]) -> String => { let [out] = self.node_n(op, name, inputs, attrs); out } => "Emit a single-output ONNX node.";
         pub(super) fn op(&mut self, op: &'static str, name: &str, inputs: &[&str]) -> String => self.node(op, name, inputs, &[]) => "Emit a single-output ONNX node without attributes.";
         pub(super) fn is_half(&self) -> bool => self.elem == DataType::Float16 => "Whether the graph uses FP16 weights and activations.";
+        fn initializer<const N: usize>(&mut self, name: &str, elem: DataType, dims: &[usize], values: impl ExactSizeIterator<Item = [u8; N]>,) -> String => { let name = self.fresh(name); let mut tensor = proto::tensor_header(&name, elem, dims, values.len() * N); tensor.0.reserve_exact(values.len() * N); for value in values { tensor.0.extend_from_slice(&value); } self.inits.push(Init { proto: tensor, weight: None }); name };
+        pub(super) fn float_init(&mut self, name: &str, dims: &[usize], data: &[f32]) -> String => if self.is_half() { let half = data.iter().map(|&v| f16::from_f32(v).to_bits().to_le_bytes()); self.initializer(name, self.elem, dims, half) } else { self.f32_init(name, dims, data) };
+        pub(super) fn f32_init(&mut self, name: &str, dims: &[usize], data: &[f32]) -> String => self.initializer(name, DataType::Float, dims, data.iter().copied().map(f32::to_le_bytes));
+        pub(super) fn f32_scalar(&mut self, name: &str, val: f32) -> String => self.f32_init(name, &[], &[val]);
     );
-
-    fn initializer<const N: usize>(
-        &mut self,
-        name: &str,
-        elem: DataType,
-        dims: &[usize],
-        values: impl ExactSizeIterator<Item = [u8; N]>,
-    ) -> String {
-        let name = self.fresh(name);
-        let mut tensor = proto::tensor_header(&name, elem, dims, values.len() * N);
-        tensor.0.reserve_exact(values.len() * N);
-        for value in values {
-            tensor.0.extend_from_slice(&value);
-        }
-        self.inits.push(Init { proto: tensor, weight: None });
-        name
-    }
-
-    pub(super) fn float_init(&mut self, name: &str, dims: &[usize], data: &[f32]) -> String {
-        if self.is_half() {
-            let half = data.iter().map(|&v| f16::from_f32(v).to_bits().to_le_bytes());
-            self.initializer(name, self.elem, dims, half)
-        } else {
-            self.f32_init(name, dims, data)
-        }
-    }
-
-    pub(super) fn f32_init(&mut self, name: &str, dims: &[usize], data: &[f32]) -> String {
-        self.initializer(name, DataType::Float, dims, data.iter().copied().map(f32::to_le_bytes))
-    }
-
-    pub(super) fn f32_scalar(&mut self, name: &str, val: f32) -> String {
-        self.f32_init(name, &[], &[val])
-    }
 
     pub(super) fn i64_const(&mut self, values: &[i64], scalar: bool) -> String {
         let mut key = values.to_vec();
@@ -226,29 +178,9 @@ impl Graph {
         pub(super) fn cast_f32(&mut self, name: &str, x: &str) -> String => self.cast_if(self.is_half(), name, x, DataType::Float) => "Cast to F32 when exporting FP16.";
         pub(super) fn cast_f16(&mut self, name: &str, x: &str) -> String => self.cast_if(self.is_half(), name, x, DataType::Float16) => "Cast to F16 when exporting FP16.";
         pub(super) fn f32_weight(&mut self, name: &str, f32_name: &str, t: &Tensor) -> Result<String> => { let w = self.weight(name, t)?; Ok(self.cast_f32(f32_name, &w)) } => "Emit a weight initializer cast to F32 when exporting FP16.";
+        pub(super) fn conv_branch(&mut self, p: &str, c0: &ConvBnAct, c1: &ConvBnAct, out: &Conv2d, x: &str, ch: i64,) -> Result<String> => { let y = self.conv(&format!("{p}.conv0"), c0, x)?; let y = self.conv(&format!("{p}.conv1"), c1, &y)?; let y = self.conv2d(&format!("{p}.out"), out, &y)?; Ok(self.reshape(&format!("{p}.flat"), &y, &[0, ch, -1])) };
+        pub(super) fn conv2d_inits(&mut self, p: &str, c: &Conv2d) -> Result<ConvInit> => Ok(ConvInit { cfg: *c.config(), weight: self.weight(&format!("{p}.weight"), &c.weight)?, bias: c.bias.as_ref().map(|b| self.weight(&format!("{p}.bias"), b)).transpose()?, });
     );
-    pub(super) fn conv_branch(
-        &mut self,
-        p: &str,
-        c0: &ConvBnAct,
-        c1: &ConvBnAct,
-        out: &Conv2d,
-        x: &str,
-        ch: i64,
-    ) -> Result<String> {
-        let y = self.conv(&format!("{p}.conv0"), c0, x)?;
-        let y = self.conv(&format!("{p}.conv1"), c1, &y)?;
-        let y = self.conv2d(&format!("{p}.out"), out, &y)?;
-        Ok(self.reshape(&format!("{p}.flat"), &y, &[0, ch, -1]))
-    }
-
-    pub(super) fn conv2d_inits(&mut self, p: &str, c: &Conv2d) -> Result<ConvInit> {
-        Ok(ConvInit {
-            cfg: *c.config(),
-            weight: self.weight(&format!("{p}.weight"), &c.weight)?,
-            bias: c.bias.as_ref().map(|b| self.weight(&format!("{p}.bias"), b)).transpose()?,
-        })
-    }
 
     pub(super) fn conv2d_with_inits(&mut self, name: &str, init: &ConvInit, x: &str) -> String {
         let cfg = &init.cfg;
@@ -264,20 +196,10 @@ impl Graph {
         self.node("Conv", name, &ins[..2 + usize::from(init.bias.is_some())], a)
     }
 
-    pub(super) fn conv2d(&mut self, p: &str, c: &Conv2d, x: &str) -> Result<String> {
-        let init = self.conv2d_inits(p, c)?;
-        Ok(self.conv2d_with_inits(p, &init, x))
-    }
-
-    pub(super) fn conv(&mut self, p: &str, c: &ConvBnAct, x: &str) -> Result<String> {
-        if c.bn.is_some() {
-            return Err(Error::Unsupported(format!(
-                "ONNX export: `{p}` still has its BatchNorm (export a fused model)"
-            )));
-        }
-        let y = self.conv2d(&format!("{p}.conv"), &c.conv, x)?;
-        self.act(p, c.act, &y)
-    }
+    crate::short_fns!(
+        pub(super) fn conv2d(&mut self, p: &str, c: &Conv2d, x: &str) -> Result<String> => { let init = self.conv2d_inits(p, c)?; Ok(self.conv2d_with_inits(p, &init, x)) };
+        pub(super) fn conv(&mut self, p: &str, c: &ConvBnAct, x: &str) -> Result<String> => { if c.bn.is_some() { return Err(Error::Unsupported(format!("ONNX export: `{p}` still has its BatchNorm (export a fused model)"))); } let y = self.conv2d(&format!("{p}.conv"), &c.conv, x)?; self.act(p, c.act, &y) };
+    );
 
     // Layer and cast names are part of the exported graph. Only half graphs need the casts.
     pub(super) fn linear_f32(
@@ -333,47 +255,15 @@ impl Graph {
         pub(super) fn reduce_sum(&mut self, name: &str, x: &str, axes: &[i64], keepdims: bool) -> String => { let ax = self.i64_const(axes, false); self.node("ReduceSum", name, &[x, &ax], &[("keepdims", AttrValue::Int(i64::from(keepdims)))]) } => "Emit a `ReduceSum` node.";
         pub(super) fn maxpool(&mut self, name: &str, x: &str, k: i64, pad: i64) -> String => self.node("MaxPool", name, &[x], &[("kernel_shape", ints(&[k, k])), ("strides", ints(&[1, 1])), ("pads", ints(&[pad; 4]))]) => "Emit a `MaxPool` node.";
         pub(super) fn unsqueeze(&mut self, name: &str, x: &str, axis: i64) -> String => { let ax = self.i64_const(&[axis], false); self.op("Unsqueeze", name, &[x, &ax]) } => "Emit an `Unsqueeze` node.";
+        pub(super) fn split_n<const N: usize>(&mut self, name: &str, x: &str, sizes: &[i64; N], axis: i64,) -> [String; N] => { let s = self.i64_const(sizes, false); self.node_n("Split", name, &[x, &s], &[("axis", AttrValue::Int(axis))]) };
     );
-
-    pub(super) fn split_n<const N: usize>(
-        &mut self,
-        name: &str,
-        x: &str,
-        sizes: &[i64; N],
-        axis: i64,
-    ) -> [String; N] {
-        let s = self.i64_const(sizes, false);
-        self.node_n("Split", name, &[x, &s], &[("axis", AttrValue::Int(axis))])
-    }
     graph_axis_ops!(softmax => "Softmax", log_softmax => "LogSoftmax");
     graph_bin_ops!(add => "Add", sub => "Sub", mul => "Mul", div => "Div");
 
-    pub(super) fn detector_body(
-        &mut self,
-        d: &crate::model::Detector,
-        x: &str,
-        project_neck: bool,
-    ) -> Result<[String; 3]> {
-        match d {
-            crate::model::Detector::V1(m) => self.body(m, x, project_neck),
-            crate::model::Detector::V2(m) => self.body_v2(m, x, project_neck),
-        }
-    }
-
-    pub(super) fn detector_body_and_head(
-        &mut self,
-        d: &crate::model::Detector,
-        x: &str,
-        project_neck: bool,
-        are_outputs: bool,
-    ) -> Result<([String; 3], super::HeadNames)> {
-        let feats = self.detector_body(d, x, project_neck)?;
-        let head = match d {
-            crate::model::Detector::V1(m) => self.head(m, &feats, are_outputs)?,
-            crate::model::Detector::V2(m) => self.head_v2(m, &feats, are_outputs)?,
-        };
-        Ok((feats, head))
-    }
+    crate::short_fns!(
+        pub(super) fn detector_body(&mut self, d: &crate::model::Detector, x: &str, project_neck: bool,) -> Result<[String; 3]> => match d { crate::model::Detector::V1(m) => self.body(m, x, project_neck), crate::model::Detector::V2(m) => self.body_v2(m, x, project_neck), };
+        pub(super) fn detector_body_and_head(&mut self, d: &crate::model::Detector, x: &str, project_neck: bool, are_outputs: bool,) -> Result<([String; 3], super::HeadNames)> => { let feats = self.detector_body(d, x, project_neck)?; let head = match d { crate::model::Detector::V1(m) => self.head(m, &feats, are_outputs)?, crate::model::Detector::V2(m) => self.head_v2(m, &feats, are_outputs)?, }; Ok((feats, head)) };
+    );
 
     pub(super) fn finish(
         self,

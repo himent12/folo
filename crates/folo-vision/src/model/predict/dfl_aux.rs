@@ -24,18 +24,8 @@ pub(crate) struct DflWants {
 }
 
 impl DflWants {
-    pub(crate) fn for_mode(mode: HeadMode, nms: &NmsConfig) -> Self {
-        if mode != HeadMode::O2m {
-            return Self::default();
-        }
-        Self {
-            side: nms.fusion.wants_side_precision(),
-            bin: nms.score.wants_bin_precisions(),
-            ent: nms.score.wants_dfl_entropy(),
-        }
-    }
-
     crate::short_fns!(
+        pub(crate) fn for_mode(mode: HeadMode, nms: &NmsConfig) -> Self => { if mode != HeadMode::O2m { return Self::default(); } Self { side: nms.fusion.wants_side_precision(), bin: nms.score.wants_bin_precisions(), ent: nms.score.wants_dfl_entropy(), } };
         #[inline] pub(crate) fn wants_strides(mode: HeadMode, nms: &NmsConfig) -> bool => mode == HeadMode::O2m && nms.score.wants_strides() => "Whether per-anchor strides are needed.";
         #[inline] pub(crate) fn moments(self) -> bool => self.side || self.bin => "Whether side or bin moments are needed.";
         #[inline] pub(crate) fn any_stats(self) -> bool => self.side || self.bin || self.ent => "Whether any DFL auxiliary statistics are needed.";
@@ -53,24 +43,10 @@ pub(crate) struct DflAux {
 }
 
 impl DflAux {
-    fn empty(b: usize, wants: DflWants, strides: Option<Vec<f32>>) -> Self {
-        DflAux {
-            precision: wants.side.then(|| vec![Vec::new(); b]),
-            bin_precision: wants.bin.then(|| vec![Vec::new(); b]),
-            entropy: wants.ent.then(|| vec![Vec::new(); b]),
-            strides,
-        }
-    }
-
-    pub(crate) fn inputs(&self, img: usize) -> DflInputs<'_> {
-        DflInputs {
-            precision: self.precision.as_ref().map(|p| p[img].as_slice()),
-            bin_precision: self.bin_precision.as_ref().map(|p| p[img].as_slice()),
-            entropy: self.entropy.as_ref().map(|e| e[img].as_slice()),
-            strides: self.strides.as_deref(),
-            iou_logits: None,
-        }
-    }
+    crate::short_fns!(
+        fn empty(b: usize, wants: DflWants, strides: Option<Vec<f32>>) -> Self => DflAux { precision: wants.side.then(|| vec![Vec::new(); b]), bin_precision: wants.bin.then(|| vec![Vec::new(); b]), entropy: wants.ent.then(|| vec![Vec::new(); b]), strides, };
+        pub(crate) fn inputs(&self, img: usize) -> DflInputs<'_> => DflInputs { precision: self.precision.as_ref().map(|p| p[img].as_slice()), bin_precision: self.bin_precision.as_ref().map(|p| p[img].as_slice()), entropy: self.entropy.as_ref().map(|e| e[img].as_slice()), strides: self.strides.as_deref(), iou_logits: None, };
+    );
 }
 
 /// Device-or-host DFL auxiliary outputs: on a GPU, [`HeadOutput::dfl_aux_outputs`] encodes the stats tensor on the
@@ -248,44 +224,17 @@ impl HeadOutput {
         }))
     }
 
-    /// Per image, every anchor's side precisions for DFL evidence fusion (`[A]`,
-    /// [`crate::decode::side_precision`] of each side's DFL distribution at the anchor's stride). CPU outputs are
-    /// read on the host; on another device the two softmax moments of every side are computed there
-    /// ([`HeadOutput::moments_on_device`]) and only they are downloaded.
-    pub fn side_precisions(&self) -> Result<Vec<Vec<[f32; 4]>>> {
-        let wants = DflWants { side: true, bin: false, ent: false };
-        Ok(self.dfl_aux_outputs_for(wants, false)?.download()?.precision.expect("side precisions requested"))
-    }
-
-    /// `[B, 8, A]` on the outputs' device: per side `(l, t, r, b)` the mean, then per side the second moment, of
-    /// the DFL softmax over the bin indices (bins and bins², f32): what [`HeadOutput::side_precisions`] downloads
-    /// instead of the `4 · reg_max` logits.
-    pub fn moments_on_device(&self) -> Result<Tensor> {
-        dfl_moments(&self.box_raw, self.reg_max)
-    }
+    crate::short_fns!(
+        pub fn side_precisions(&self) -> Result<Vec<Vec<[f32; 4]>>> => { let wants = DflWants { side: true, bin: false, ent: false }; Ok(self.dfl_aux_outputs_for(wants, false)?.download()?.precision.expect("side precisions requested")) } => "Per image, every anchor's side precisions for DFL evidence fusion (`[A]`,\n[`crate::decode::side_precision`] of each side's DFL distribution at the anchor's stride). CPU outputs are\nread on the host; on another device the two softmax moments of every side are computed there\n([`HeadOutput::moments_on_device`]) and only they are downloaded.";
+        pub fn moments_on_device(&self) -> Result<Tensor> => dfl_moments(&self.box_raw, self.reg_max) => "`[B, 8, A]` on the outputs' device: per side `(l, t, r, b)` the mean, then per side the second moment, of\nthe DFL softmax over the bin indices (bins and bins², f32): what [`HeadOutput::side_precisions`] downloads\ninstead of the `4 · reg_max` logits.";
+    );
 }
 
-/// [`HeadOutput::moments_on_device`] of raw box outputs `box_raw` (`[B, 4 · reg_max, A]`, on any device). For
-/// `A > 1` every op runs column by column (an anchor's values read its own logits only, in the same order for
-/// any `A`), so any such `box_raw` holding an anchor's logits gives that anchor the same bits.
-pub(crate) fn dfl_moments(box_raw: &Tensor, rm: usize) -> Result<Tensor> {
-    let k = device_bins(box_raw.device(), rm)?;
-    dfl_stats_with(box_raw, rm, Some(&k), true, false)
-}
-
-/// The `[2 · reg_max]` bin values [`dfl_moments`] weighs the distribution with: `i`, then `i²`.
-pub(crate) fn moment_bins(rm: usize) -> Result<Tensor> {
-    let mut k = Vec::with_capacity(2 * rm);
-    k.extend((0..rm).map(|i| i as f32));
-    k.extend((0..rm).map(|i| (i * i) as f32));
-    Ok(Tensor::from_vec(k, [2 * rm])?)
-}
-
-/// Channel count of [`dfl_stats_with`]: 8 (`mean(4), m2(4)`), 1 (`ent`), or 9 (`mean(4), m2(4), ent`).
-#[inline]
-pub(crate) fn dfl_stats_channels(want_moments: bool, want_ent: bool) -> usize {
-    (if want_moments { 8 } else { 0 }) + usize::from(want_ent)
-}
+crate::short_fns!(
+    pub(crate) fn dfl_moments(box_raw: &Tensor, rm: usize) -> Result<Tensor> => { let k = device_bins(box_raw.device(), rm)?; dfl_stats_with(box_raw, rm, Some(&k), true, false) } => "[`HeadOutput::moments_on_device`] of raw box outputs `box_raw` (`[B, 4 · reg_max, A]`, on any device). For\n`A > 1` every op runs column by column (an anchor's values read its own logits only, in the same order for\nany `A`), so any such `box_raw` holding an anchor's logits gives that anchor the same bits.";
+    pub(crate) fn moment_bins(rm: usize) -> Result<Tensor> => { let mut k = Vec::with_capacity(2 * rm); k.extend((0..rm).map(|i| i as f32)); k.extend((0..rm).map(|i| (i * i) as f32)); Ok(Tensor::from_vec(k, [2 * rm])?) } => "The `[2 · reg_max]` bin values [`dfl_moments`] weighs the distribution with: `i`, then `i²`.";
+    #[inline] pub(crate) fn dfl_stats_channels(want_moments: bool, want_ent: bool) -> usize => (if want_moments { 8 } else { 0 }) + usize::from(want_ent) => "Channel count of [`dfl_stats_with`]: 8 (`mean(4), m2(4)`), 1 (`ent`), or 9 (`mean(4), m2(4), ent`).";
+);
 
 /// Per-anchor DFL statistics on `box_raw`'s device (`[B, 4 · reg_max, A]` → `[B, ch, A]`): moments (`8`), mean
 /// 4-side Shannon entropy (`1`), or both (`9`), reusing one `softmax(2)` pass. For `A > 1` every op runs column by
@@ -323,31 +272,9 @@ pub(crate) fn dfl_stats_with(
     }
 }
 
-#[inline]
-fn moments_of(img: &[f32], a: usize, j: usize, side: usize) -> (f32, f32) {
-    let mean = img[side * a + j];
-    let var = (img[(4 + side) * a + j] - mean * mean).max(0.0);
-    (mean, var)
-}
-
-/// The side precisions of anchor `j` from one image's [`dfl_stats_with`] values (`[8|9, A]`).
-pub(crate) fn precision_from_moments(img: &[f32], a: usize, j: usize, stride: f32) -> [f32; 4] {
-    std::array::from_fn(|side| {
-        let (mean, var) = moments_of(img, a, j, side);
-        side_precision(mean, var, stride)
-    })
-}
-
-/// The scale-free bin precisions of anchor `j` from one image's [`dfl_stats_with`] values (`[8|9, A]`).
-pub(crate) fn bin_precision_from_moments(img: &[f32], a: usize, j: usize) -> [f32; 4] {
-    std::array::from_fn(|side| {
-        let (mean, var) = moments_of(img, a, j, side);
-        bin_precision(mean, var)
-    })
-}
-
-/// The mean 4-side Shannon entropy (nats) of anchor `j` from one image's [`dfl_stats_with`] values (`[1|9, A]`).
-pub(crate) fn entropy_from_stats(img: &[f32], a: usize, j: usize, with_moments: bool) -> f32 {
-    let v = img[(if with_moments { 8 } else { 0 }) * a + j];
-    if v.is_finite() { v.max(0.0) } else { f32::NAN }
-}
+crate::short_fns!(
+    #[inline] fn moments_of(img: &[f32], a: usize, j: usize, side: usize) -> (f32, f32) => { let mean = img[side * a + j]; let var = (img[(4 + side) * a + j] - mean * mean).max(0.0); (mean, var) };
+    pub(crate) fn precision_from_moments(img: &[f32], a: usize, j: usize, stride: f32) -> [f32; 4] => std::array::from_fn(|side| { let (mean, var) = moments_of(img, a, j, side); side_precision(mean, var, stride) }) => "The side precisions of anchor `j` from one image's [`dfl_stats_with`] values (`[8|9, A]`).";
+    pub(crate) fn bin_precision_from_moments(img: &[f32], a: usize, j: usize) -> [f32; 4] => std::array::from_fn(|side| { let (mean, var) = moments_of(img, a, j, side); bin_precision(mean, var) }) => "The scale-free bin precisions of anchor `j` from one image's [`dfl_stats_with`] values (`[8|9, A]`).";
+    pub(crate) fn entropy_from_stats(img: &[f32], a: usize, j: usize, with_moments: bool) -> f32 => { let v = img[(if with_moments { 8 } else { 0 }) * a + j]; if v.is_finite() { v.max(0.0) } else { f32::NAN } } => "The mean 4-side Shannon entropy (nats) of anchor `j` from one image's [`dfl_stats_with`] values (`[1|9, A]`).";
+);

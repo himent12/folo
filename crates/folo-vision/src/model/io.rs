@@ -49,15 +49,9 @@ pub(crate) fn build_metadata(
     Ok(m)
 }
 
-pub(crate) fn load_from_file<M: ModelIo>(file: &ModelFile, purpose: Purpose) -> Result<(M, LoadReport)> {
-    let meta = file.metadata();
-    let model = M::for_strict_load(meta, purpose)?;
-    let report = model.io_load(file, LoadOptions::strict(purpose))?;
-    if purpose == Purpose::Inference {
-        model.eval();
-    }
-    Ok((model, report))
-}
+crate::short_fns!(
+    pub(crate) fn load_from_file<M: ModelIo>(file: &ModelFile, purpose: Purpose) -> Result<(M, LoadReport)> => { let meta = file.metadata(); let model = M::for_strict_load(meta, purpose)?; let report = model.io_load(file, LoadOptions::strict(purpose))?; if purpose == Purpose::Inference { model.eval(); } Ok((model, report)) };
+);
 
 pub(crate) fn load_for_inference<M: ModelIo>(file: &ModelFile, device: Device, dtype: DType) -> Result<M> {
     if !matches!(dtype, DType::F32 | DType::F16) {
@@ -91,14 +85,9 @@ fn upload_weights<M: ModelIo>(mut model: M, device: Device) -> Result<M> {
     Ok(model)
 }
 
-pub(crate) fn load_int8<M: ModelIo>(file: &ModelFile) -> Result<M> {
-    let cal = quant::Calibration::from_metadata(file.metadata())?.ok_or_else(|| {
-        Error::Metadata(format!("`.folo` file has no `{}` int8 calibration metadata", quant::META_KEY))
-    })?;
-    let mut model = load_for_inference::<M>(file, Device::Cpu, DType::F32)?;
-    model.io_set_int8(Some(cal))?;
-    Ok(model)
-}
+crate::short_fns!(
+    pub(crate) fn load_int8<M: ModelIo>(file: &ModelFile) -> Result<M> => { let cal = quant::Calibration::from_metadata(file.metadata())?.ok_or_else(|| { Error::Metadata(format!("`.folo` file has no `{}` int8 calibration metadata", quant::META_KEY)) })?; let mut model = load_for_inference::<M>(file, Device::Cpu, DType::F32)?; model.io_set_int8(Some(cal))?; Ok(model) };
+);
 
 pub(crate) fn load_checked(
     module: &dyn Module,
@@ -335,13 +324,7 @@ pub(crate) fn transfer_from_with_options_impl(
 }
 
 impl FoloModel {
-    /// `folo export` from memory: fuse Conv+BN in `F32` (unless already fused), cast to `dtype` and write a
-    /// fused `weights` file. The model itself is not modified.
-    pub fn export(&self, path: impl AsRef<Path>, dtype: FloatDType) -> Result<()> {
-        let mut meta = self.metadata()?;
-        if dtype != FloatDType::F32 {
-            meta.extra.remove(quant::META_KEY);
-        }
-        export_module(path, &meta, self, dtype)
-    }
+    crate::short_fns!(
+        pub fn export(&self, path: impl AsRef<Path>, dtype: FloatDType) -> Result<()> => { let mut meta = self.metadata()?; if dtype != FloatDType::F32 { meta.extra.remove(quant::META_KEY); } export_module(path, &meta, self, dtype) } => "`folo export` from memory: fuse Conv+BN in `F32` (unless already fused), cast to `dtype` and write a\nfused `weights` file. The model itself is not modified.";
+    );
 }

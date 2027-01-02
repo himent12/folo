@@ -8,36 +8,15 @@ use super::*;
 use crate::decode::make_anchors;
 
 pub(super) use crate::test_util::f32v;
-pub(super) fn grad_vec(loss: &Tensor, leaf: &Tensor) -> Vec<f32> {
-    f32v(loss.backward().unwrap().get(leaf).unwrap())
-}
-fn all_fin(v: &[f32]) -> bool {
-    v.iter().all(|x| x.is_finite())
-}
-fn t3_grad(v: Vec<f32>, s: [usize; 3]) -> Tensor {
-    Tensor::from_vec(v, s).unwrap().requires_grad_()
-}
-pub(super) fn boxes(data: &[f32]) -> Tensor {
-    Tensor::from_slice(data, [data.len() / 4, 4]).unwrap()
-}
-pub(super) fn img_t(boxes: &[[f32; 4]], labels: &[u32]) -> ImageTargets {
-    ImageTargets {
-        boxes: boxes.iter().map(|&[x1, y1, x2, y2]| Xyxy::new(x1, y1, x2, y2)).collect(),
-        labels: labels.to_vec(),
-        weights: None,
-    }
-}
-fn lc(f: impl FnOnce(&mut LossConfig)) -> LossConfig {
-    let mut cfg = LossConfig::default();
-    f(&mut cfg);
-    cfg
-}
-fn cls_only(f: impl FnOnce(&mut LossConfig)) -> LossConfig {
-    lc(|c| {
-        (c.box_gain, c.dfl_gain, c.cls_gain) = (0.0, 0.0, 1.0);
-        f(c);
-    })
-}
+crate::short_fns!(
+    pub(super) fn grad_vec(loss: &Tensor, leaf: &Tensor) -> Vec<f32> => f32v(loss.backward().unwrap().get(leaf).unwrap());
+    fn all_fin(v: &[f32]) -> bool => v.iter().all(|x| x.is_finite());
+    fn t3_grad(v: Vec<f32>, s: [usize; 3]) -> Tensor => Tensor::from_vec(v, s).unwrap().requires_grad_();
+    pub(super) fn boxes(data: &[f32]) -> Tensor => Tensor::from_slice(data, [data.len() / 4, 4]).unwrap();
+    pub(super) fn img_t(boxes: &[[f32; 4]], labels: &[u32]) -> ImageTargets => ImageTargets { boxes: boxes.iter().map(|&[x1, y1, x2, y2]| Xyxy::new(x1, y1, x2, y2)).collect(), labels: labels.to_vec(), weights: None, };
+    fn lc(f: impl FnOnce(&mut LossConfig)) -> LossConfig => { let mut cfg = LossConfig::default(); f(&mut cfg); cfg };
+    fn cls_only(f: impl FnOnce(&mut LossConfig)) -> LossConfig => lc(|c| { (c.box_gain, c.dfl_gain, c.cls_gain) = (0.0, 0.0, 1.0); f(c); });
+);
 pub(super) fn make_asg(
     b: usize,
     nc: usize,
@@ -58,12 +37,9 @@ pub(super) fn make_asg(
         inputs_finite: true,
     }
 }
-#[track_caller]
-fn assert_nan_poison(bad_row: [f32; 4], bg: &Tensor, f: impl Fn(&Tensor, &Tensor) -> Result<Tensor>) {
-    let bp = boxes(&bad_row).requires_grad_();
-    let l = f(&bp, bg).unwrap();
-    assert!(f32v(&l)[0].is_nan() && grad_vec(&l.sum_all().unwrap(), &bp).iter().all(|v| v.is_nan()));
-}
+crate::short_fns!(
+    #[track_caller] fn assert_nan_poison(bad_row: [f32; 4], bg: &Tensor, f: impl Fn(&Tensor, &Tensor) -> Result<Tensor>) => { let bp = boxes(&bad_row).requires_grad_(); let l = f(&bp, bg).unwrap(); assert!(f32v(&l)[0].is_nan() && grad_vec(&l.sum_all().unwrap(), &bp).iter().all(|v| v.is_nan())); };
+);
 #[track_caller]
 fn assert_fused_eq_comp_cls(
     bx: &Tensor,

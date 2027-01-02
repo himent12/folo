@@ -69,15 +69,9 @@ impl_default!(TileConfig {
     max_det: 300,
 });
 
-pub(crate) fn check_unit(what: &str, v: f32, inclusive_hi: bool) -> Result<()> {
-    let ok = v.is_finite() && v >= 0.0 && if inclusive_hi { v <= 1.0 } else { v < 1.0 };
-    if ok {
-        Ok(())
-    } else {
-        let hi = if inclusive_hi { "[0, 1]" } else { "[0, 1)" };
-        Err(Error::Config(format!("{what} must be finite and in {hi}, got {v}")))
-    }
-}
+crate::short_fns!(
+    pub(crate) fn check_unit(what: &str, v: f32, inclusive_hi: bool) -> Result<()> => { let ok = v.is_finite() && v >= 0.0 && if inclusive_hi { v <= 1.0 } else { v < 1.0 }; if ok { Ok(()) } else { let hi = if inclusive_hi { "[0, 1]" } else { "[0, 1)" }; Err(Error::Config(format!("{what} must be finite and in {hi}, got {v}"))) } };
+);
 
 impl TileConfig {
     short_fns!(
@@ -99,15 +93,9 @@ impl TileConfig {
 }
 
 impl TileRect {
-    /// Whether `bbox` ends at an edge that this tile shares with the rest of the `img_w * img_h` image.
-    fn cuts(&self, bbox: &Xyxy, img_w: u32, img_h: u32) -> bool {
-        let (left, top) = (self.x as f32 + CUT_MARGIN, self.y as f32 + CUT_MARGIN);
-        let (x2, y2) = (self.x.saturating_add(self.width), self.y.saturating_add(self.height));
-        (self.x > 0 && bbox.x1 <= left)
-            || (self.y > 0 && bbox.y1 <= top)
-            || (x2 < img_w && bbox.x2 >= x2 as f32 - CUT_MARGIN)
-            || (y2 < img_h && bbox.y2 >= y2 as f32 - CUT_MARGIN)
-    }
+    crate::short_fns!(
+        fn cuts(&self, bbox: &Xyxy, img_w: u32, img_h: u32) -> bool => { let (left, top) = (self.x as f32 + CUT_MARGIN, self.y as f32 + CUT_MARGIN); let (x2, y2) = (self.x.saturating_add(self.width), self.y.saturating_add(self.height)); (self.x > 0 && bbox.x1 <= left) || (self.y > 0 && bbox.y1 <= top) || (x2 < img_w && bbox.x2 >= x2 as f32 - CUT_MARGIN) || (y2 < img_h && bbox.y2 >= y2 as f32 - CUT_MARGIN) } => "Whether `bbox` ends at an edge that this tile shares with the rest of the `img_w * img_h` image.";
+    );
 }
 
 /// How close to an edge of its tile a box counts as cut, in image pixels.
@@ -278,16 +266,8 @@ impl TiledBoxes {
         pub fn len(&self) -> usize => self.whole.len() + self.cut.len() => "Number of boxes added.";
         pub fn is_empty(&self) -> bool => self.len() == 0 => "Whether no box was added.";
         pub fn merge(self, cfg: &TileConfig) -> Result<Vec<Detection>> => Ok(self.merge_with_limit(cfg)?.0) => "Merge the boxes that are not cut with [`merge_tiled_detections`], then add the cut ones that are still needed. The best box comes first. With equal scores, a cut box comes after the others. The order in which the tiles were added does not matter. The merge metric and threshold of `cfg` do not apply to cut boxes.";
+        pub fn add(&mut self, tile: Option<TileRect>, dets: impl IntoIterator<Item = Detection>) => { let [w, h] = self.size; for d in dets { let cut = tile.is_some_and(|t| t.cuts(&d.bbox, w, h)); if cut { self.cut.push(d) } else { self.whole.push(d) } } } => "Add the boxes found in `tile`, or in the full image with `None`. They are in pixels of the image.";
     );
-
-    /// Add the boxes found in `tile`, or in the full image with `None`. They are in pixels of the image.
-    pub fn add(&mut self, tile: Option<TileRect>, dets: impl IntoIterator<Item = Detection>) {
-        let [w, h] = self.size;
-        for d in dets {
-            let cut = tile.is_some_and(|t| t.cuts(&d.bbox, w, h));
-            if cut { self.cut.push(d) } else { self.whole.push(d) }
-        }
-    }
 
     /// [`Self::merge`], and the `max_det` that the boxes that are not cut needed for it.
     fn merge_with_limit(self, cfg: &TileConfig) -> Result<(Vec<Detection>, usize)> {
@@ -341,16 +321,9 @@ fn add_cut(mut whole: Vec<Detection>, cut: &[Detection], cfg: &TileConfig) -> (V
     (whole, last_cut)
 }
 
-/// The finite boxes, clipped to the image, the best first.
-fn clean_sorted(dets: Vec<Detection>, fw: f32, fh: f32) -> Vec<Detection> {
-    let mut clean: Vec<Detection> = dets
-        .into_iter()
-        .filter(|d| d.score.is_finite())
-        .filter_map(|d| clip_box(d.bbox, fw, fh).map(|bbox| Detection { bbox, ..d }))
-        .collect();
-    clean.sort_unstable_by(Detection::cmp_desc);
-    clean
-}
+crate::short_fns!(
+    fn clean_sorted(dets: Vec<Detection>, fw: f32, fh: f32) -> Vec<Detection> => { let mut clean: Vec<Detection> = dets.into_iter().filter(|d| d.score.is_finite()).filter_map(|d| clip_box(d.bbox, fw, fh).map(|bbox| Detection { bbox, ..d })).collect(); clean.sort_unstable_by(Detection::cmp_desc); clean } => "The finite boxes, clipped to the image, the best first.";
+);
 
 pub(crate) fn merge_detections(
     dets: Vec<Detection>,
@@ -457,14 +430,9 @@ pub(crate) fn merge_detections(
     Ok(out)
 }
 
-fn grouped_mut<K: PartialEq, V>(groups: &mut Vec<(K, Vec<V>)>, key: K) -> &mut Vec<V> {
-    if let Some(i) = groups.iter().position(|(k, _)| *k == key) {
-        &mut groups[i].1
-    } else {
-        groups.push((key, Vec::new()));
-        &mut groups.last_mut().expect("just pushed").1
-    }
-}
+crate::short_fns!(
+    fn grouped_mut<K: PartialEq, V>(groups: &mut Vec<(K, Vec<V>)>, key: K) -> &mut Vec<V> => if let Some(i) = groups.iter().position(|(k, _)| *k == key) { &mut groups[i].1 } else { groups.push((key, Vec::new())); &mut groups.last_mut().expect("just pushed").1 };
+);
 
 fn distribute_chunk_timing(
     per_img_timing: &mut [[f64; 3]],

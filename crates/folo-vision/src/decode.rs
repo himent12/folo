@@ -107,14 +107,8 @@ struct AnchorCache {
     total_bytes: usize,
 }
 
-fn anchor_cache() -> &'static Mutex<AnchorCache> {
-    static CACHE: OnceLock<Mutex<AnchorCache>> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        Mutex::new(AnchorCache { entries: Vec::with_capacity(ANCHOR_CACHE_CAP), total_bytes: 0 })
-    })
-}
-
-short_fns!(
+crate::short_fns!(
+    fn anchor_cache() -> &'static Mutex<AnchorCache> => { static CACHE: OnceLock<Mutex<AnchorCache>> = OnceLock::new(); CACHE.get_or_init(|| { Mutex::new(AnchorCache { entries: Vec::with_capacity(ANCHOR_CACHE_CAP), total_bytes: 0 }) }) };
     #[inline] fn anchors_heap_bytes(total_anchors: usize, n_levels: usize) -> usize => total_anchors.saturating_mul(size_of::<[f32; 2]>() + size_of::<f32>()).saturating_add(n_levels.saturating_mul(size_of::<AnchorLevel>()));
     #[inline] fn excess_var(mean: f32, var: f32) -> f32 => { let f = mean - mean.floor(); (var - f * (1.0 - f)).max(0.0) };
     #[inline] pub fn side_precision(mean: f32, var: f32, stride: f32) -> f32 => if !mean.is_finite() || !var.is_finite() || !stride.is_finite() || stride <= 0.0 { 0.0 } else { 1.0 / (stride * stride * (excess_var(mean, var) + crate::fusion::DFL_FUSION_EPS)) } => "Side precision `1 / (stride² · (max(var − f·(1 − f), 0) + ε))` for DFL evidence fusion (docs/MODEL.md §9.4).";

@@ -154,14 +154,9 @@ fn transform(rows: [&[u8; 8 * LANES]; 8], quantizer: &Quantizer, out: &mut [Bloc
     }
 }
 
-#[inline(always)]
-fn ycbcr(p: &[u8; 3]) -> [u8; 3] {
-    let [r, g, b] = p.map(i32::from);
-    let y = 19595 * r + 38469 * g + 7471 * b + HALF;
-    let cb = -11059 * r - 21709 * g + 32768 * b + (128 << 16) + HALF;
-    let cr = 32768 * r - 27439 * g - 5329 * b + (128 << 16) + HALF;
-    [y, cb, cr].map(|v| (v >> 16) as u8)
-}
+crate::short_fns!(
+    #[inline(always)] fn ycbcr(p: &[u8; 3]) -> [u8; 3] => { let [r, g, b] = p.map(i32::from); let y = 19595 * r + 38469 * g + 7471 * b + HALF; let cb = -11059 * r - 21709 * g + 32768 * b + (128 << 16) + HALF; let cr = 32768 * r - 27439 * g - 5329 * b + (128 << 16) + HALF; [y, cb, cr].map(|v| (v >> 16) as u8) };
+);
 
 /// Bits in reading order, collected in words of 32. Stuffs a zero after each 0xFF when `STUFF` is set.
 struct Bits<const STUFF: bool> {
@@ -192,21 +187,10 @@ impl<const STUFF: bool> Bits<STUFF> {
         }
     }
 
-    fn byte(&mut self, b: u8) {
-        self.bytes.push(b);
-        if STUFF && b == 0xFF {
-            self.bytes.push(0);
-        }
-    }
-
-    /// Appends the Huffman code of `symbol << 4 | size of value`, then the bits of `value`.
-    #[inline(always)]
-    fn code(&mut self, codes: &Codes, run: u32, value: i32) {
-        let size = 32 - value.unsigned_abs().leading_zeros();
-        let low = (value + (value >> 31)) as u32 & ((1 << size) - 1);
-        let entry = codes[(run << 4 | size) as usize];
-        self.put(entry >> 8 << size | low, (entry & 0xFF) + size);
-    }
+    crate::short_fns!(
+        fn byte(&mut self, b: u8) => { self.bytes.push(b); if STUFF && b == 0xFF { self.bytes.push(0); } };
+        #[inline(always)] fn code(&mut self, codes: &Codes, run: u32, value: i32) => { let size = 32 - value.unsigned_abs().leading_zeros(); let low = (value + (value >> 31)) as u32 & ((1 << size) - 1); let entry = codes[(run << 4 | size) as usize]; self.put(entry >> 8 << size | low, (entry & 0xFF) + size); } => "Appends the Huffman code of `symbol << 4 | size of value`, then the bits of `value`.";
+    );
 
     #[inline(always)]
     fn block(&mut self, block: &Block, previous_dc: i16, dc: &Codes, ac: &Codes) {
@@ -241,24 +225,10 @@ struct Pixels<'a> {
 }
 
 impl Pixels<'_> {
-    /// Row `y`, or the last one below the image.
-    fn row(&self, y: usize) -> &[[u8; 3]] {
-        let y = y.min(self.height - 1);
-        &self.rgb[y * self.width..][..self.width]
-    }
-
-    /// The quantized DC values of the last block in the row of blocks at `y`. The DC of this DCT is exact.
-    fn last_dc(&self, y: usize, format: &Format) -> [i16; 3] {
-        let mut sums = [-128 * 64; 3];
-        for row in (y..y + 8).map(|y| self.row(y)) {
-            let from = (self.width - 1) / 8 * 8;
-            for x in from..from + 8 {
-                let p = ycbcr(&row[x.min(self.width - 1)]);
-                sums = std::array::from_fn(|c| sums[c] + i32::from(p[c]));
-            }
-        }
-        std::array::from_fn(|c| format.quantizers[c.min(1)].apply(0, sums[c]))
-    }
+    crate::short_fns!(
+        fn row(&self, y: usize) -> &[[u8; 3]] => { let y = y.min(self.height - 1); &self.rgb[y * self.width..][..self.width] } => "Row `y`, or the last one below the image.";
+        fn last_dc(&self, y: usize, format: &Format) -> [i16; 3] => { let mut sums = [-128 * 64; 3]; for row in (y..y + 8).map(|y| self.row(y)) { let from = (self.width - 1) / 8 * 8; for x in from..from + 8 { let p = ycbcr(&row[x.min(self.width - 1)]); sums = std::array::from_fn(|c| sums[c] + i32::from(p[c])); } } std::array::from_fn(|c| format.quantizers[c.min(1)].apply(0, sums[c])) } => "The quantized DC values of the last block in the row of blocks at `y`. The DC of this DCT is exact.";
+    );
 
     /// Encodes the rows of blocks that start at pixel rows `from..to`.
     #[inline(always)]
@@ -344,13 +314,9 @@ mod tests {
 
     use super::*;
 
-    fn reference(rgb: &[u8], width: usize, height: usize, quality: u8) -> Vec<u8> {
-        let mut out = Vec::new();
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
-            .encode(rgb, width as u32, height as u32, image::ExtendedColorType::Rgb8)
-            .unwrap();
-        out
-    }
+    crate::short_fns!(
+        fn reference(rgb: &[u8], width: usize, height: usize, quality: u8) -> Vec<u8> => { let mut out = Vec::new(); image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality).encode(rgb, width as u32, height as u32, image::ExtendedColorType::Rgb8).unwrap(); out };
+    );
 
     #[test]
     fn files_equal_the_image_crates_byte_for_byte() {

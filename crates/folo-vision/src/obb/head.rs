@@ -15,37 +15,11 @@ use super::{ObbBox, ObbDetection, ObbNmsConfig, obb_nms};
 /// Bias of the angle output: `sigmoid(ANGLE_BIAS) = 1/4`, an angle of 0, so a new head predicts upright boxes.
 const ANGLE_BIAS: f64 = -1.098_612_288_668_109_8;
 
-/// The angle, in radians, of one output of the angle branch: `(sigmoid(logit) - 1/4) · π`, in `(-π/4, 3π/4)`.
-#[inline]
-pub fn angle_from_logit(logit: f32) -> f32 {
-    (sigmoid(logit) - 0.25) * PI
-}
-
-/// The box whose sides are `ltrb` (left, top, right, bottom) away from `anchor`, measured in a frame turned by `angle`.
-/// Distances and the anchor are in grid units and the result is in pixels.
-#[inline]
-pub fn dist2rbox(ltrb: [f32; 4], angle: f32, anchor: [f32; 2], stride: f32) -> ObbBox {
-    let [l, t, r, b] = ltrb;
-    let (s, c) = angle.sin_cos();
-    let (x, y) = (0.5 * (r - l), 0.5 * (b - t));
-    ObbBox::new(
-        (anchor[0] + x * c - y * s) * stride,
-        (anchor[1] + x * s + y * c) * stride,
-        (l + r) * stride,
-        (t + b) * stride,
-        angle,
-    )
-}
-
-/// The distances from `anchor` to the sides of `b` in the frame of `b.angle`: the inverse of [`dist2rbox`]. Negative
-/// when the anchor is outside the box.
-#[inline]
-pub fn rbox2dist(b: &ObbBox, anchor: [f32; 2], stride: f32) -> [f32; 4] {
-    let (s, c) = b.angle.sin_cos();
-    let (dx, dy) = (anchor[0] * stride - b.cx, anchor[1] * stride - b.cy);
-    let (u, v) = (dx * c + dy * s, dy * c - dx * s);
-    [0.5 * b.w + u, 0.5 * b.h + v, 0.5 * b.w - u, 0.5 * b.h - v].map(|d| d / stride)
-}
+crate::short_fns!(
+    #[inline] pub fn angle_from_logit(logit: f32) -> f32 => (sigmoid(logit) - 0.25) * PI => "The angle, in radians, of one output of the angle branch: `(sigmoid(logit) - 1/4) · π`, in `(-π/4, 3π/4)`.";
+    #[inline] pub fn dist2rbox(ltrb: [f32; 4], angle: f32, anchor: [f32; 2], stride: f32) -> ObbBox => { let [l, t, r, b] = ltrb; let (s, c) = angle.sin_cos(); let (x, y) = (0.5 * (r - l), 0.5 * (b - t)); ObbBox::new((anchor[0] + x * c - y * s) * stride, (anchor[1] + x * s + y * c) * stride, (l + r) * stride, (t + b) * stride, angle,) } => "The box whose sides are `ltrb` (left, top, right, bottom) away from `anchor`, measured in a frame turned by `angle`.\nDistances and the anchor are in grid units and the result is in pixels.";
+    #[inline] pub fn rbox2dist(b: &ObbBox, anchor: [f32; 2], stride: f32) -> [f32; 4] => { let (s, c) = b.angle.sin_cos(); let (dx, dy) = (anchor[0] * stride - b.cx, anchor[1] * stride - b.cy); let (u, v) = (dx * c + dy * s, dy * c - dx * s); [0.5 * b.w + u, 0.5 * b.h + v, 0.5 * b.w - u, 0.5 * b.h - v].map(|d| d / stride) } => "The distances from `anchor` to the sides of `b` in the frame of `b.angle`: the inverse of [`dist2rbox`]. Negative\nwhen the anchor is outside the box.";
+);
 
 crate::pub_structs! {
     /// The angle branch of one level: two 3×3 convolutions and a 1×1 output with one channel.
@@ -65,38 +39,16 @@ impl_module_children!(AngleBranch => conv0, conv1, out);
 impl_fuse!(AngleBranch => conv0, conv1);
 
 impl AngleHead {
-    /// Angle branches for level inputs of `channels` channels. All levels are `channels[0] / 4` wide.
-    pub fn new(channels: [usize; 3], init: &mut Init) -> Result<Self> {
-        let c = (channels[0] / 4).max(1);
-        let levels = channels.map(|c_in| AngleBranch {
-            conv0: init.conv(c_in, c, 3, 1),
-            conv1: init.conv(c, c, 3, 1),
-            out: Conv2d::new(Conv2dConfig::new(c, 1, 1), init.rng),
-        });
-        for bias in levels.iter().filter_map(|l| l.out.bias.as_ref()) {
-            init::constant_(bias, ANGLE_BIAS as f32)?;
-        }
-        Ok(AngleHead { levels })
-    }
-
-    /// Angle logits `[B, 1, A]`, with the anchors in the order of the box and class outputs.
-    pub fn forward(&self, feats: &[Tensor; 3]) -> Result<Tensor> {
-        let mut outs = Vec::with_capacity(3);
-        for (l, x) in self.levels.iter().zip(feats) {
-            let (b, _, h, w) = x.dims4()?;
-            let y = l.out.forward(&l.conv1.forward(&l.conv0.forward(x)?)?)?;
-            outs.push(y.reshape([b, 1, h * w])?);
-        }
-        Ok(Tensor::cat(&[&outs[0], &outs[1], &outs[2]], 2)?)
-    }
+    crate::short_fns!(
+        pub fn new(channels: [usize; 3], init: &mut Init) -> Result<Self> => { let c = (channels[0] / 4).max(1); let levels = channels.map(|c_in| AngleBranch { conv0: init.conv(c_in, c, 3, 1), conv1: init.conv(c, c, 3, 1), out: Conv2d::new(Conv2dConfig::new(c, 1, 1), init.rng), }); for bias in levels.iter().filter_map(|l| l.out.bias.as_ref()) { init::constant_(bias, ANGLE_BIAS as f32)?; } Ok(AngleHead { levels }) } => "Angle branches for level inputs of `channels` channels. All levels are `channels[0] / 4` wide.";
+        pub fn forward(&self, feats: &[Tensor; 3]) -> Result<Tensor> => { let mut outs = Vec::with_capacity(3); for (l, x) in self.levels.iter().zip(feats) { let (b, _, h, w) = x.dims4()?; let y = l.out.forward(&l.conv1.forward(&l.conv0.forward(x)?)?)?; outs.push(y.reshape([b, 1, h * w])?); } Ok(Tensor::cat(&[&outs[0], &outs[1], &outs[2]], 2)?) } => "Angle logits `[B, 1, A]`, with the anchors in the order of the box and class outputs.";
+    );
 }
 
 impl Module for AngleHead {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        for (l, name) in self.levels.iter().zip(LEVELS) {
-            f(name, l);
-        }
-    }
+    crate::short_fns!(
+        fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) => for (l, name) in self.levels.iter().zip(LEVELS) { f(name, l); };
+    );
 }
 
 impl Fuse for AngleHead {
@@ -159,12 +111,9 @@ pub(super) fn check_anchors(anchors: &Anchors, n_a: usize) -> Result<()> {
     Ok(())
 }
 
-/// A logit that every score of at least `conf` exceeds, so that most anchors need no exponential. Rounding moves a
-/// score by less than a millionth, but near 1 that is a wide range of logits.
-fn logit_floor(conf: f32) -> f32 {
-    let p = conf as f64 * (1.0 - 1e-6);
-    if p > 0.0 { ((p / (1.0 - p)).ln() - 1e-3) as f32 } else { f32::NEG_INFINITY }
-}
+crate::short_fns!(
+    fn logit_floor(conf: f32) -> f32 => { let p = conf as f64 * (1.0 - 1e-6); if p > 0.0 { ((p / (1.0 - p)).ln() - 1e-3) as f32 } else { f32::NEG_INFINITY } } => "A logit that every score of at least `conf` exceeds, so that most anchors need no exponential. Rounding moves a\nscore by less than a millionth, but near 1 that is a wide range of logits.";
+);
 
 impl HostBranch {
     pub(super) fn read(branch: &ObbBranch, reg_max: usize) -> Result<Self> {
@@ -263,15 +212,9 @@ impl ObbOutput {
             .collect())
     }
 
-    /// The detections of each image, best first, with angles in `[0, π/2)`.
-    ///
-    /// A one-to-many output goes through [`obb_nms`]. A one-to-one output has one box per object already, so it gives
-    /// the `max_det` best anchors, each with its best class. With [`ObbNmsConfig::multi_label`] it gives the `max_det`
-    /// best (anchor, class) pairs of those anchors, as the detectors do for mAP (docs/MODEL.md §6.6) and as the ONNX
-    /// graph does.
-    pub fn detections(&self, cfg: &ObbNmsConfig) -> crate::Result<Vec<Vec<ObbDetection>>> {
-        self.detections_of(None, cfg)
-    }
+    crate::short_fns!(
+        pub fn detections(&self, cfg: &ObbNmsConfig) -> crate::Result<Vec<Vec<ObbDetection>>> => self.detections_of(None, cfg) => "The detections of each image, best first, with angles in `[0, π/2)`.\n\nA one-to-many output goes through [`obb_nms`]. A one-to-one output has one box per object already, so it gives\nthe `max_det` best anchors, each with its best class. With [`ObbNmsConfig::multi_label`] it gives the `max_det`\nbest (anchor, class) pairs of those anchors, as the detectors do for mAP (docs/MODEL.md §6.6) and as the ONNX\ngraph does.";
+    );
 
     /// [`ObbOutput::detections`] of some `classes` alone, or of all with `None`. Boxes of other classes go before NMS and
     /// before every limit of `cfg`, so they neither suppress a wanted box nor take its place.

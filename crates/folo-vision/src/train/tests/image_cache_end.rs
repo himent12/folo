@@ -23,25 +23,9 @@ impl Gate {
     crate::short_fns!(
         fn set(&self, shut: bool) => { self.state.lock().unwrap().0 = shut; self.changed.notify_all(); };
         fn wait_for_a_loader(&self) => self.wait(|&(_, held)| held > 0);
+        fn wait(&self, done: impl Fn(&(bool, usize)) -> bool) => { let state = self.state.lock().unwrap(); let limit = Duration::from_secs(60); let (_state, waited) = self.changed.wait_timeout_while(state, limit, |s| !done(s)).unwrap(); assert!(!waited.timed_out(), "a thread of the test did not get here"); } => "Waits until `done`, which another thread brings about. The limit is there only so that a broken test ends.";
+        fn pass(&self) => { let mut state = self.state.lock().unwrap(); if state.0 { state.1 += 1; drop(state); self.changed.notify_all(); self.wait(|&(shut, _)| !shut); } };
     );
-
-    /// Waits until `done`, which another thread brings about. The limit is there only so that a broken test ends.
-    fn wait(&self, done: impl Fn(&(bool, usize)) -> bool) {
-        let state = self.state.lock().unwrap();
-        let limit = Duration::from_secs(60);
-        let (_state, waited) = self.changed.wait_timeout_while(state, limit, |s| !done(s)).unwrap();
-        assert!(!waited.timed_out(), "a thread of the test did not get here");
-    }
-
-    fn pass(&self) {
-        let mut state = self.state.lock().unwrap();
-        if state.0 {
-            state.1 += 1;
-            drop(state);
-            self.changed.notify_all();
-            self.wait(|&(shut, _)| !shut);
-        }
-    }
 }
 
 /// The first two of `images`, which are loaded only while the gate is open.
@@ -77,36 +61,11 @@ impl EpochHook for StopAtGate {
 /// What the log says about the cache, and the end of the run.
 type Logs = Arc<Mutex<Vec<(LogLevel, String)>>>;
 
-fn record(logs: &Logs, e: &RunEvent) {
-    let line = match e {
-        RunEvent::Log(l) if l.message.starts_with("disk cache ") || l.level == LogLevel::Error => {
-            (l.level, l.message.clone())
-        }
-        RunEvent::Status(s) if s.status != RunStatus::Running => (LogLevel::Info, "the end".into()),
-        _ => return,
-    };
-    logs.lock().unwrap().push(line);
-}
-
-fn options(cache: &Path, events: EventSink) -> TrainOptions {
-    TrainOptions {
-        cache: CacheMode::Disk,
-        cache_dir: Some(cache.to_path_buf()),
-        events: Some(events),
-        ..TrainOptions::default()
-    }
-}
-
-/// A loader that shares the cache of a run on `data`.
-fn loader(cache: &Path, data: &TrainData) -> DataLoader {
-    let cfg = LoaderConfig {
-        imgsz: 64,
-        cache: CacheMode::Disk,
-        cache_dir: Some(cache.to_path_buf()),
-        ..LoaderConfig::default()
-    };
-    DataLoader::new(data.train.clone(), cfg).unwrap()
-}
+crate::short_fns!(
+    fn record(logs: &Logs, e: &RunEvent) => { let line = match e { RunEvent::Log(l) if l.message.starts_with("disk cache ") || l.level == LogLevel::Error => { (l.level, l.message.clone()) } RunEvent::Status(s) if s.status != RunStatus::Running => (LogLevel::Info, "the end".into()), _ => return, }; logs.lock().unwrap().push(line); };
+    fn options(cache: &Path, events: EventSink) -> TrainOptions => TrainOptions { cache: CacheMode::Disk, cache_dir: Some(cache.to_path_buf()), events: Some(events), ..TrainOptions::default() };
+    fn loader(cache: &Path, data: &TrainData) -> DataLoader => { let cfg = LoaderConfig { imgsz: 64, cache: CacheMode::Disk, cache_dir: Some(cache.to_path_buf()), ..LoaderConfig::default() }; DataLoader::new(data.train.clone(), cfg).unwrap() } => "A loader that shares the cache of a run on `data`.";
+);
 
 /// The first worker says how the run ended while a loader still holds an image, whose write then fails.
 #[test]
@@ -200,13 +159,9 @@ fn a_run_that_fails_reports_its_failed_writes_too() {
 struct FailsWrites(DataLoader);
 
 impl EpochHook for FailsWrites {
-    fn pauses(&mut self, _epoch: u32) -> bool {
-        self.0.flush_disk_cache();
-        std::fs::remove_dir_all(self.0.disk_cache().unwrap().dir()).unwrap();
-        self.0.epoch(0).for_each(|batch| drop(batch.unwrap()));
-        self.0.flush_disk_cache();
-        false
-    }
+    crate::short_fns!(
+        fn pauses(&mut self, _epoch: u32) -> bool => { self.0.flush_disk_cache(); std::fs::remove_dir_all(self.0.disk_cache().unwrap().dir()).unwrap(); self.0.epoch(0).for_each(|batch| drop(batch.unwrap())); self.0.flush_disk_cache(); false };
+    );
     fn pause(&mut self, _epoch: u32, _stop: &AtomicBool) {}
 }
 

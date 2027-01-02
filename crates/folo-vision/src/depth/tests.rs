@@ -27,33 +27,14 @@ use crate::test_util::{f32v, test_gpu_context};
 
 const RANGE: DepthRange = DepthRange { min_depth: 0.5, max_depth: 12.0 };
 
-fn model(cfg: &ModelConfig, seed: u64) -> FoloDepthModel {
-    let m = FoloDepthModel::new(cfg, RANGE, &mut Rng::seed(seed)).unwrap();
-    randomize(&m, seed + 1);
-    m
-}
-
-fn rooms(images: usize) -> SyntheticDepth {
-    let cfg = SyntheticDepthConfig { images, width: 64, height: 48, val_fraction: 0.0, ..Default::default() };
-    SyntheticDepth::new(cfg, Split::Train).unwrap()
-}
-
-fn batches(data: &dyn DepthDataset, batch_size: usize, imgsz: u32) -> Vec<DepthBatch> {
-    let cfg = DepthLoaderConfig { batch_size, imgsz, shuffle: false, flip_lr: 0.0, ..Default::default() };
-    epoch_batches(data, &cfg, 0).unwrap().map(|b| b.unwrap()).collect()
-}
-
-fn without_depth(batch: &DepthBatch) -> DepthBatch {
-    DepthBatch { depths: vec![0.0; batch.depths.len()], ..batch.clone() }
-}
-
-fn state(m: &FoloDepthModel) -> Vec<(String, Vec<f32>)> {
-    m.named_tensors().iter().map(|n| (n.name.clone(), f32v(&n.tensor))).collect()
-}
-
-fn error<T>(r: crate::Result<T>) -> String {
-    r.err().expect("an error").to_string()
-}
+crate::short_fns!(
+    fn model(cfg: &ModelConfig, seed: u64) -> FoloDepthModel => { let m = FoloDepthModel::new(cfg, RANGE, &mut Rng::seed(seed)).unwrap(); randomize(&m, seed + 1); m };
+    fn rooms(images: usize) -> SyntheticDepth => { let cfg = SyntheticDepthConfig { images, width: 64, height: 48, val_fraction: 0.0, ..Default::default() }; SyntheticDepth::new(cfg, Split::Train).unwrap() };
+    fn batches(data: &dyn DepthDataset, batch_size: usize, imgsz: u32) -> Vec<DepthBatch> => { let cfg = DepthLoaderConfig { batch_size, imgsz, shuffle: false, flip_lr: 0.0, ..Default::default() }; epoch_batches(data, &cfg, 0).unwrap().map(|b| b.unwrap()).collect() };
+    fn without_depth(batch: &DepthBatch) -> DepthBatch => DepthBatch { depths: vec![0.0; batch.depths.len()], ..batch.clone() };
+    fn state(m: &FoloDepthModel) -> Vec<(String, Vec<f32>)> => m.named_tensors().iter().map(|n| (n.name.clone(), f32v(&n.tensor))).collect();
+    fn error<T>(r: crate::Result<T>) -> String => r.err().expect("an error").to_string();
+);
 
 #[test]
 fn levels_are_those_of_the_detection_head() {
@@ -206,16 +187,9 @@ fn reference_loss(pred: &[f32], truth: &[f32], [h, w]: [usize; 2], cfg: &DepthLo
     [silog * f64::from(cfg.silog_gain), grad * f64::from(cfg.grad_gain)]
 }
 
-/// Depths between 1 and 6, and truths of which some are missing, out of range or not finite.
-fn random_depths(dims: [usize; 4], seed: u64) -> (Tensor, Tensor) {
-    let mut rng = Rng::seed(seed);
-    let pred = Tensor::rand_uniform(dims, 1.0, 6.0, &mut rng);
-    let mut truth = f32v(&Tensor::rand_uniform(dims, 1.0, 6.0, &mut rng));
-    for (i, t) in truth.iter_mut().enumerate() {
-        *t = [0.0, -1.0, 80.0, 0.1, f32::NAN, f32::INFINITY].get(i * 7 % 23).copied().unwrap_or(*t);
-    }
-    (pred, Tensor::from_vec(truth, dims).unwrap())
-}
+crate::short_fns!(
+    fn random_depths(dims: [usize; 4], seed: u64) -> (Tensor, Tensor) => { let mut rng = Rng::seed(seed); let pred = Tensor::rand_uniform(dims, 1.0, 6.0, &mut rng); let mut truth = f32v(&Tensor::rand_uniform(dims, 1.0, 6.0, &mut rng)); for (i, t) in truth.iter_mut().enumerate() { *t = [0.0, -1.0, 80.0, 0.1, f32::NAN, f32::INFINITY].get(i * 7 % 23).copied().unwrap_or(*t); } (pred, Tensor::from_vec(truth, dims).unwrap()) } => "Depths between 1 and 6, and truths of which some are missing, out of range or not finite.";
+);
 
 #[test]
 fn the_loss_follows_its_definition() {
@@ -546,19 +520,9 @@ fn colours_follow_the_published_maps() {
     assert_eq!(colorize(&line(&[0.0]), Colormap::Turbo, None).pixel(0, 0), [0; 3]);
 }
 
-fn overfit_config() -> DepthTrainConfig {
-    DepthTrainConfig {
-        epochs: 24,
-        batch: 2,
-        nbs: 2,
-        imgsz: 64,
-        lr0: 8e-3,
-        warmup_epochs: 0.0,
-        flip_lr: 0.0,
-        ema: false,
-        ..Default::default()
-    }
-}
+crate::short_fns!(
+    fn overfit_config() -> DepthTrainConfig => DepthTrainConfig { epochs: 24, batch: 2, nbs: 2, imgsz: 64, lr0: 8e-3, warmup_epochs: 0.0, flip_lr: 0.0, ema: false, ..Default::default() };
+);
 
 #[test]
 fn training_learns_the_depth_of_two_rooms() {
@@ -684,18 +648,10 @@ fn every_image_has_the_same_weight_in_a_step() {
 struct Damaged(SyntheticDepth);
 
 impl DepthDataset for Damaged {
-    fn len(&self) -> usize {
-        self.0.len()
-    }
-    fn get(&self, index: usize) -> folo_data::Result<DepthSample> {
-        let mut s = self.0.get(index)?;
-        match index {
-            1 => return Err(folo_data::DataError::Config("damaged".into())),
-            2 => s.depth.data.fill(0.0),
-            _ => {}
-        }
-        Ok(s)
-    }
+    crate::short_fns!(
+        fn len(&self) -> usize => self.0.len();
+        fn get(&self, index: usize) -> folo_data::Result<DepthSample> => { let mut s = self.0.get(index)?; match index { 1 => return Err(folo_data::DataError::Config("damaged".into())), 2 => s.depth.data.fill(0.0), _ => {} } Ok(s) };
+    );
 }
 
 #[test]

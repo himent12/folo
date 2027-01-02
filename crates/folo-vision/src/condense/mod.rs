@@ -276,14 +276,9 @@ fn validate_tensors_finite(detector: &Detector, target_dtype: FloatDType) -> Res
     Ok(())
 }
 
-/// Validate `opts` against `file`'s metadata without allocating target tensors or writing output.
-///
-/// Lets CLI callers reject model-dependent configuration errors (e.g. v2-only options on a v1 model
-/// or `--fuse-bn` on already-fused weights) before creating any output parent directories or staging
-/// temporary files.
-pub fn validate_model_file(file: &ModelFile, opts: &CondenseOptions) -> Result<()> {
-    plan_condense(file, opts).map(|_| ())
-}
+crate::short_fns!(
+    pub fn validate_model_file(file: &ModelFile, opts: &CondenseOptions) -> Result<()> => plan_condense(file, opts).map(|_| ()) => "Validate `opts` against `file`'s metadata without allocating target tensors or writing output.\n\nLets CLI callers reject model-dependent configuration errors (e.g. v2-only options on a v1 model\nor `--fuse-bn` on already-fused weights) before creating any output parent directories or staging\ntemporary files.";
+);
 
 /// Condense an already-opened detection [`ModelFile`] into an in-memory `.folo` weights container.
 ///
@@ -390,42 +385,22 @@ pub fn condense_model_file(file: &ModelFile, opts: &CondenseOptions) -> Result<(
     Ok((out_bytes, report))
 }
 
-/// Condense an in-memory `.folo` byte buffer according to `opts`.
-pub fn condense_bytes(src_bytes: Vec<u8>, opts: &CondenseOptions) -> Result<(Vec<u8>, CondenseReport)> {
-    opts.validate()?;
-    let file = ModelFile::from_bytes(src_bytes)?;
-    condense_model_file(&file, opts)
-}
-
-fn paths_alias(src: &Path, dst: &Path) -> bool {
-    if src == dst {
-        return true;
-    }
-    match (std::fs::canonicalize(src), std::fs::canonicalize(dst)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
-}
+crate::short_fns!(
+    pub fn condense_bytes(src_bytes: Vec<u8>, opts: &CondenseOptions) -> Result<(Vec<u8>, CondenseReport)> => { opts.validate()?; let file = ModelFile::from_bytes(src_bytes)?; condense_model_file(&file, opts) } => "Condense an in-memory `.folo` byte buffer according to `opts`.";
+    fn paths_alias(src: &Path, dst: &Path) -> bool => { if src == dst { return true; } match (std::fs::canonicalize(src), std::fs::canonicalize(dst)) { (Ok(a), Ok(b)) => a == b, _ => false, } };
+);
 
 struct TempCleanup(Option<PathBuf>);
 
 impl Drop for TempCleanup {
-    fn drop(&mut self) {
-        if let Some(p) = self.0.take() {
-            let _ = std::fs::remove_file(p);
-        }
-    }
+    crate::short_fns!(
+        fn drop(&mut self) => if let Some(p) = self.0.take() { let _ = std::fs::remove_file(p); };
+    );
 }
 
-fn ensure_parent_dir(dst: &Path) -> Result<&Path> {
-    match dst.parent().filter(|p| !p.as_os_str().is_empty()) {
-        Some(parent) => {
-            std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
-            Ok(parent)
-        }
-        None => Ok(Path::new(".")),
-    }
-}
+crate::short_fns!(
+    fn ensure_parent_dir(dst: &Path) -> Result<&Path> => match dst.parent().filter(|p| !p.as_os_str().is_empty()) { Some(parent) => { std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?; Ok(parent) } None => Ok(Path::new(".")), };
+);
 
 fn write_bytes_atomic(dst: &Path, bytes: &[u8]) -> Result<()> {
     let dir = ensure_parent_dir(dst)?;

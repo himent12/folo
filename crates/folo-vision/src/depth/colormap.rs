@@ -82,20 +82,10 @@ fn table(anchors: &[[u8; 3]; 18]) -> [[u8; 3]; 256] {
 }
 
 impl Colormap {
-    /// The 256 colours.
-    pub fn table(self) -> &'static [[u8; 3]; 256] {
-        static TABLES: OnceLock<[[[u8; 3]; 256]; 2]> = OnceLock::new();
-        let [turbo, inferno] = TABLES.get_or_init(|| [table(&TURBO), table(&INFERNO)]);
-        match self {
-            Colormap::Turbo => turbo,
-            Colormap::Inferno => inferno,
-        }
-    }
-
-    /// The colour of `t`, clipped to `0..=1`. A NaN gets the first colour.
-    pub fn rgb(self, t: f32) -> [u8; 3] {
-        self.table()[(t.clamp(0.0, 1.0) * 255.0).round() as usize]
-    }
+    crate::short_fns!(
+        pub fn table(self) -> &'static [[u8; 3]; 256] => { static TABLES: OnceLock<[[[u8; 3]; 256]; 2]> = OnceLock::new(); let [turbo, inferno] = TABLES.get_or_init(|| [table(&TURBO), table(&INFERNO)]); match self { Colormap::Turbo => turbo, Colormap::Inferno => inferno, } } => "The 256 colours.";
+        pub fn rgb(self, t: f32) -> [u8; 3] => self.table()[(t.clamp(0.0, 1.0) * 255.0).round() as usize] => "The colour of `t`, clipped to `0..=1`. A NaN gets the first colour.";
+    );
 }
 
 /// Paints a depth map. The nearest pixels get the last colour, the farthest the first, and pixels without a depth are

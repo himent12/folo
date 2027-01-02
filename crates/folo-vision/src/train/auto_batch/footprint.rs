@@ -48,45 +48,13 @@ pub(super) struct FootprintDetails {
     pub convs: Vec<ConvWgradShape>,
 }
 
-pub(super) fn model_config_for(arch: &str, nc: usize, head: HeadMode) -> Result<ModelConfig> {
-    let (is_v2, scale) = parse_arch(arch)?;
-    let mut mc = if is_v2 { ModelConfig::new_v2(scale, nc)? } else { ModelConfig::new(scale, nc)? };
-    mc.head = head.as_str().into();
-    Ok(mc)
-}
-
-fn optimizer_state_bytes(kind: OptimKind, params: u64, conv_weights: u64) -> u64 {
-    match kind {
-        OptimKind::Sgd => mul(params, 4),
-        OptimKind::MuSgd => mul(add(params, conv_weights), 4),
-        OptimKind::AdamW => mul(params, 8),
-    }
-}
-
-fn trainable_fixed_bytes(kind: OptimKind, params: u64, conv_weights: u64, bn_buffers: u64) -> u64 {
-    add(add(mul(params, 8), optimizer_state_bytes(kind, params, conv_weights)), mul(bn_buffers, 4))
-}
-
-fn loss_work_bytes(reg_max: usize, nc: usize, anchors: u64) -> (u64, u64, u64) {
-    let (box_b, cls_b) = (mul3(mul(4, reg_max as u64), anchors, 4), mul3(nc as u64, anchors, 4));
-    (box_b, cls_b, add(mul(add(box_b, cls_b), 3), mul(anchors, 32)))
-}
-
-fn sparse_sample_geo(n: u64, d_s: usize, heads: usize, l: u64) -> (u64, u64, u64, u64, u64) {
-    let sample_b = mul(mul(3 * (72 * d_s as u64 + 36), n), 4);
-    let sample_peak = mul(mul(36 * d_s as u64, n), 4);
-    if l > 0 {
-        (
-            sample_b,
-            sample_peak,
-            mul(mul3(n, n, 18), 4),
-            mul(mul3(n, n, (32 + 3 * heads) as u64), 4),
-            mul(mul3(n, n, 16u64.max(heads as u64)), 4),
-        )
-    } else {
-        (sample_b, sample_peak, 0, 0, 0)
-    }
-}
+crate::short_fns!(
+    pub(super) fn model_config_for(arch: &str, nc: usize, head: HeadMode) -> Result<ModelConfig> => { let (is_v2, scale) = parse_arch(arch)?; let mut mc = if is_v2 { ModelConfig::new_v2(scale, nc)? } else { ModelConfig::new(scale, nc)? }; mc.head = head.as_str().into(); Ok(mc) };
+    fn optimizer_state_bytes(kind: OptimKind, params: u64, conv_weights: u64) -> u64 => match kind { OptimKind::Sgd => mul(params, 4), OptimKind::MuSgd => mul(add(params, conv_weights), 4), OptimKind::AdamW => mul(params, 8), };
+    fn trainable_fixed_bytes(kind: OptimKind, params: u64, conv_weights: u64, bn_buffers: u64) -> u64 => add(add(mul(params, 8), optimizer_state_bytes(kind, params, conv_weights)), mul(bn_buffers, 4));
+    fn loss_work_bytes(reg_max: usize, nc: usize, anchors: u64) -> (u64, u64, u64) => { let (box_b, cls_b) = (mul3(mul(4, reg_max as u64), anchors, 4), mul3(nc as u64, anchors, 4)); (box_b, cls_b, add(mul(add(box_b, cls_b), 3), mul(anchors, 32))) };
+    fn sparse_sample_geo(n: u64, d_s: usize, heads: usize, l: u64) -> (u64, u64, u64, u64, u64) => { let sample_b = mul(mul(3 * (72 * d_s as u64 + 36), n), 4); let sample_peak = mul(mul(36 * d_s as u64, n), 4); if l > 0 { (sample_b, sample_peak, mul(mul3(n, n, 18), 4), mul(mul3(n, n, (32 + 3 * heads) as u64), 4), mul(mul3(n, n, 16u64.max(heads as u64)), 4),) } else { (sample_b, sample_peak, 0, 0, 0) } };
+);
 
 pub(super) fn estimate_footprint_details(req: &AutoBatchRequest) -> Result<FootprintDetails> {
     req.validate()?;
@@ -307,75 +275,18 @@ impl ModelStats {
         fn linear_bias(&mut self, cin: usize, cout: usize, tokens: usize) => self.linear_bias_inner(cin, cout, tokens, true);
         fn bottleneck(&mut self, c1: usize, c2: usize, e: f64, h: usize) => { let hid = (c2 as f64 * e) as usize; self.conv(c1, hid, 3, 1, h); self.conv(hid, c2, 3, 1, h); };
     }
-    fn add_params(&mut self, conv_w: u64, extra_p: u64, max_w: u64, bn_buf: u64) {
-        self.conv_weight_params = add(self.conv_weight_params, conv_w);
-        self.max_weight_elems = self.max_weight_elems.max(max_w);
-        self.params = add(self.params, add(conv_w, extra_p));
-        self.bn_buffers = add(self.bn_buffers, bn_buf);
-    }
-    fn add_act(&mut self, train: u64, eval: u64, single: u64) {
-        self.per_sample_bytes = add(self.per_sample_bytes, train);
-        self.eval_forward_bytes = add(self.eval_forward_bytes, eval);
-        self.max_single_tensor = self.max_single_tensor.max(single);
-    }
-    fn conv(&mut self, cin: usize, cout: usize, k: usize, groups: usize, h: usize) {
-        let (wp, bn) =
-            (mul(mul3(cout as u64, (cin / groups) as u64, k as u64), k as u64), mul(cout as u64, 2));
-        self.add_params(wp, bn, wp.max(cout as u64), bn);
-        self.add_bn_act(cout, h);
-        self.push_conv(cin, cout, k, groups, h);
-    }
-    fn add_bn_act(&mut self, cout: usize, h: usize) {
-        let elems = mul3(cout as u64, h as u64, h as u64);
-        let out_b = mul(elems, self.elem());
-        self.add_act(mul(elems, if self.amp { 8 } else { 12 }), out_b, out_b);
-    }
-    fn conv2d_bias(&mut self, cin: usize, cout: usize, k: usize, h: usize) {
-        let wp = mul(mul3(cout as u64, cin as u64, k as u64), k as u64);
-        self.add_params(wp, cout as u64, wp.max(cout as u64), 0);
-        let out_b = self.sq_bytes(cout, h);
-        self.add_act(mul(out_b, 2), out_b, out_b);
-        self.push_conv(cin, cout, k, 1, h);
-    }
-    fn linear_bias_inner(&mut self, cin: usize, cout: usize, tokens: usize, count_train_act: bool) {
-        let wp = mul(cout as u64, cin as u64);
-        self.add_params(wp, cout as u64, wp.max(cout as u64), 0);
-        self.add_macs(mul(wp, tokens as u64));
-        let out_b = mul3(tokens as u64, cout as u64, 4);
-        self.add_act(if count_train_act { mul(out_b, 2) } else { 0 }, out_b, out_b);
-    }
-    fn ws_qarep(&mut self, cin: usize, cout: usize, h: usize) {
-        let (base, bn) = (mul(cout as u64, cin as u64), mul(cout as u64, 2));
-        let extra = add(if cin == cout { cout as u64 } else { 0 }, bn);
-        self.add_params(mul(base, 16), extra, mul(base, 9).max(cout as u64), bn);
-        self.add_bn_act(cout, h);
-        self.push_conv(cin, cout, 3, 1, h);
-    }
-    fn c3k(&mut self, c1: usize, c2: usize, n: usize, h: usize) {
-        let mid = c2 / 2;
-        self.pw(c1, mid, h);
-        self.pw(c1, mid, h);
-        (0..n).for_each(|_| self.bottleneck(mid, mid, 1.0, h));
-        self.max_single_tensor = self.max_single_tensor.max(self.sq_bytes(2 * mid, h));
-        self.pw(2 * mid, c2, h);
-    }
-    fn c3k2(&mut self, c1: usize, c2: usize, n: usize, use_c3k: bool, e: f64, h: usize) {
-        let mid = (c2 as f64 * e) as usize;
-        self.pw(c1, 2 * mid, h);
-        for _ in 0..n {
-            if use_c3k { self.c3k(mid, mid, 2, h) } else { self.bottleneck(mid, mid, 0.5, h) }
-        }
-        let cat_c = (2 + n).saturating_mul(mid);
-        self.add_cat(cat_c, h);
-        self.pw(cat_c, c2, h);
-    }
-    fn sppf(&mut self, c1: usize, c2: usize, h: usize) {
-        let mid = c1 / 2;
-        self.pw(c1, mid, h);
-        let pb = self.sq_bytes(mid, h);
-        self.add_act(mul(pb, 7), mul(pb, 7), mul(pb, 4));
-        self.pw(4 * mid, c2, h);
-    }
+    crate::short_fns!(
+        fn add_params(&mut self, conv_w: u64, extra_p: u64, max_w: u64, bn_buf: u64) => { self.conv_weight_params = add(self.conv_weight_params, conv_w); self.max_weight_elems = self.max_weight_elems.max(max_w); self.params = add(self.params, add(conv_w, extra_p)); self.bn_buffers = add(self.bn_buffers, bn_buf); };
+        fn add_act(&mut self, train: u64, eval: u64, single: u64) => { self.per_sample_bytes = add(self.per_sample_bytes, train); self.eval_forward_bytes = add(self.eval_forward_bytes, eval); self.max_single_tensor = self.max_single_tensor.max(single); };
+        fn conv(&mut self, cin: usize, cout: usize, k: usize, groups: usize, h: usize) => { let (wp, bn) = (mul(mul3(cout as u64, (cin / groups) as u64, k as u64), k as u64), mul(cout as u64, 2)); self.add_params(wp, bn, wp.max(cout as u64), bn); self.add_bn_act(cout, h); self.push_conv(cin, cout, k, groups, h); };
+        fn add_bn_act(&mut self, cout: usize, h: usize) => { let elems = mul3(cout as u64, h as u64, h as u64); let out_b = mul(elems, self.elem()); self.add_act(mul(elems, if self.amp { 8 } else { 12 }), out_b, out_b); };
+        fn conv2d_bias(&mut self, cin: usize, cout: usize, k: usize, h: usize) => { let wp = mul(mul3(cout as u64, cin as u64, k as u64), k as u64); self.add_params(wp, cout as u64, wp.max(cout as u64), 0); let out_b = self.sq_bytes(cout, h); self.add_act(mul(out_b, 2), out_b, out_b); self.push_conv(cin, cout, k, 1, h); };
+        fn linear_bias_inner(&mut self, cin: usize, cout: usize, tokens: usize, count_train_act: bool) => { let wp = mul(cout as u64, cin as u64); self.add_params(wp, cout as u64, wp.max(cout as u64), 0); self.add_macs(mul(wp, tokens as u64)); let out_b = mul3(tokens as u64, cout as u64, 4); self.add_act(if count_train_act { mul(out_b, 2) } else { 0 }, out_b, out_b); };
+        fn ws_qarep(&mut self, cin: usize, cout: usize, h: usize) => { let (base, bn) = (mul(cout as u64, cin as u64), mul(cout as u64, 2)); let extra = add(if cin == cout { cout as u64 } else { 0 }, bn); self.add_params(mul(base, 16), extra, mul(base, 9).max(cout as u64), bn); self.add_bn_act(cout, h); self.push_conv(cin, cout, 3, 1, h); };
+        fn c3k(&mut self, c1: usize, c2: usize, n: usize, h: usize) => { let mid = c2 / 2; self.pw(c1, mid, h); self.pw(c1, mid, h); (0..n).for_each(|_| self.bottleneck(mid, mid, 1.0, h)); self.max_single_tensor = self.max_single_tensor.max(self.sq_bytes(2 * mid, h)); self.pw(2 * mid, c2, h); };
+        fn c3k2(&mut self, c1: usize, c2: usize, n: usize, use_c3k: bool, e: f64, h: usize) => { let mid = (c2 as f64 * e) as usize; self.pw(c1, 2 * mid, h); for _ in 0..n { if use_c3k { self.c3k(mid, mid, 2, h) } else { self.bottleneck(mid, mid, 0.5, h) } } let cat_c = (2 + n).saturating_mul(mid); self.add_cat(cat_c, h); self.pw(cat_c, c2, h); };
+        fn sppf(&mut self, c1: usize, c2: usize, h: usize) => { let mid = c1 / 2; self.pw(c1, mid, h); let pb = self.sq_bytes(mid, h); self.add_act(mul(pb, 7), mul(pb, 7), mul(pb, 4)); self.pw(4 * mid, c2, h); };
+    );
     fn c2psa(&mut self, c: usize, n: usize, h: usize) {
         let mid = c / 2;
         self.pw(c, 2 * mid, h);
@@ -396,13 +307,9 @@ impl ModelStats {
         }
         self.pw(2 * mid, c, h);
     }
-    fn folo_block(&mut self, c1: usize, c2: usize, m: usize, c_mid: usize, h: usize) {
-        self.pw(c1, 2 * c_mid, h);
-        (0..m).for_each(|_| self.ws_qarep(c_mid, c_mid, h));
-        let cat_c = (2usize + if m <= 2 { 1 } else { 2 }).saturating_mul(c_mid);
-        self.add_cat(cat_c, h);
-        self.pw(cat_c, c2, h);
-    }
+    crate::short_fns!(
+        fn folo_block(&mut self, c1: usize, c2: usize, m: usize, c_mid: usize, h: usize) => { self.pw(c1, 2 * c_mid, h); (0..m).for_each(|_| self.ws_qarep(c_mid, c_mid, h)); let cat_c = (2usize + if m <= 2 { 1 } else { 2 }).saturating_mul(c_mid); self.add_cat(cat_c, h); self.pw(cat_c, c2, h); };
+    );
     fn hyper_context(&mut self, c5: usize, m_edges: usize, spatial_pe: bool, h: usize) {
         let c_g = c5 / 2;
         self.pw(c5, m_edges + c_g, h);
@@ -446,21 +353,10 @@ impl ModelStats {
         self.linear_bias(c, 2 * c, toks);
         self.linear_bias(2 * c, c, toks);
     }
-    fn v2_box_branch(&mut self, cin: usize, c_box: usize, reg_max: usize, h: usize, iou_head: bool) {
-        self.ws_qarep(cin, c_box, h);
-        self.ws_qarep(c_box, c_box, h);
-        self.conv2d_bias(c_box, 4 * reg_max, 1, h);
-        if iou_head {
-            self.conv2d_bias(c_box, 1, 1, h);
-        }
-    }
-    fn cls_branch_v2(&mut self, cin: usize, c_cls: usize, nc: usize, h: usize) {
-        if cin != c_cls {
-            self.pw(cin, c_cls, h);
-        }
-        self.ws_qarep(c_cls, c_cls, h);
-        self.conv2d_bias(c_cls, nc, 1, h);
-    }
+    crate::short_fns!(
+        fn v2_box_branch(&mut self, cin: usize, c_box: usize, reg_max: usize, h: usize, iou_head: bool) => { self.ws_qarep(cin, c_box, h); self.ws_qarep(c_box, c_box, h); self.conv2d_bias(c_box, 4 * reg_max, 1, h); if iou_head { self.conv2d_bias(c_box, 1, 1, h); } };
+        fn cls_branch_v2(&mut self, cin: usize, c_cls: usize, nc: usize, h: usize) => { if cin != c_cls { self.pw(cin, c_cls, h); } self.ws_qarep(c_cls, c_cls, h); self.conv2d_bias(c_cls, nc, 1, h); };
+    );
     fn detect_branch(
         &mut self,
         chs: [usize; 3],
@@ -486,13 +382,9 @@ impl ModelStats {
             self.conv2d_bias(c3, nc, 1, h);
         }
     }
-    fn finish_loss(&mut self, in_ch: usize, imgsz: usize, reg_max: usize, nc: usize, o2o: bool) {
-        let in_b = mul(mul3(in_ch as u64, imgsz as u64, imgsz as u64), 4);
-        self.add_act(in_b, in_b, in_b);
-        let (box_b, cls_b, work) = loss_work_bytes(reg_max, nc, total_anchors(imgsz));
-        self.per_sample_bytes = add(self.per_sample_bytes, mul(work, if o2o { 2 } else { 1 }));
-        self.max_single_tensor = self.max_single_tensor.max(box_b).max(cls_b);
-    }
+    crate::short_fns!(
+        fn finish_loss(&mut self, in_ch: usize, imgsz: usize, reg_max: usize, nc: usize, o2o: bool) => { let in_b = mul(mul3(in_ch as u64, imgsz as u64, imgsz as u64), 4); self.add_act(in_b, in_b, in_b); let (box_b, cls_b, work) = loss_work_bytes(reg_max, nc, total_anchors(imgsz)); self.per_sample_bytes = add(self.per_sample_bytes, mul(work, if o2o { 2 } else { 1 })); self.max_single_tensor = self.max_single_tensor.max(box_b).max(cls_b); };
+    );
 }
 
 // Only the extra graph from Teacher::cross_forward. The frozen parameters, ordinary teacher

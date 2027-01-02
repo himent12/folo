@@ -60,17 +60,9 @@ pub enum CameraShift {
 }
 
 impl CameraShift {
-    /// Validates parameter ranges.
-    pub fn validate(self) -> Result<()> {
-        if let Self::ZoomCrop { zoom } = self
-            && (!zoom.is_finite() || zoom <= 1.0 || zoom > 2.5)
-        {
-            return Err(OmniBenchError::Config(format!(
-                "CameraShift::ZoomCrop zoom must be finite in (1.0, 2.5], got {zoom}"
-            )));
-        }
-        Ok(())
-    }
+    crate::short_fns!(
+        pub fn validate(self) -> Result<()> => { if let Self::ZoomCrop { zoom } = self && (!zoom.is_finite() || zoom <= 1.0 || zoom > 2.5) { return Err(OmniBenchError::Config(format!("CameraShift::ZoomCrop zoom must be finite in (1.0, 2.5], got {zoom}"))); } Ok(()) } => "Validates parameter ranges.";
+    );
 }
 
 /// Applies deterministic zero-`libm` linear-light exposure gain and colour-temperature shift to `frame`.
@@ -162,15 +154,9 @@ pub fn apply_camera_shift(
     Ok((Image { width: frame.width, height: frame.height, data }, mapped_boxes))
 }
 
-pub(super) fn transform_venue_observation(
-    frame: &Image,
-    boxes: &[FrameBox],
-    lighting: LightingShift,
-    camera: CameraShift,
-) -> Result<(Image, Vec<FrameBox>)> {
-    let lit = apply_lighting_shift(frame, lighting)?;
-    apply_camera_shift(&lit, boxes, camera)
-}
+crate::short_fns!(
+    pub(super) fn transform_venue_observation(frame: &Image, boxes: &[FrameBox], lighting: LightingShift, camera: CameraShift,) -> Result<(Image, Vec<FrameBox>)> => { let lit = apply_lighting_shift(frame, lighting)?; apply_camera_shift(&lit, boxes, camera) };
+);
 
 crate::bench_structs! {
     /// Complete specification of one procedural venue (in-domain room or strictly unseen test room).
@@ -187,17 +173,9 @@ crate::bench_structs! {
 }
 
 impl OmniVenueSpec {
-    /// Validates venue name, procedural spec, lighting shift, and camera shift.
-    pub fn validate(&self) -> Result<()> {
-        if self.venue_name.trim().is_empty() {
-            return Err(OmniBenchError::Config("OmniVenueSpec::venue_name must be non-empty".into()));
-        }
-        validate_resolution(self.env_spec.resolution).map_err(OmniBenchError::Config)?;
-        self.env_spec.validate().map_err(|e| OmniBenchError::Config(e.to_string()))?;
-        self.lighting.validate()?;
-        self.camera.validate()?;
-        Ok(())
-    }
+    crate::short_fns!(
+        pub fn validate(&self) -> Result<()> => { if self.venue_name.trim().is_empty() { return Err(OmniBenchError::Config("OmniVenueSpec::venue_name must be non-empty".into())); } validate_resolution(self.env_spec.resolution).map_err(OmniBenchError::Config)?; self.env_spec.validate().map_err(|e| OmniBenchError::Config(e.to_string()))?; self.lighting.validate()?; self.camera.validate()?; Ok(()) } => "Validates venue name, procedural spec, lighting shift, and camera shift.";
+    );
 }
 
 impl Default for OmniGeneralizationConfig {

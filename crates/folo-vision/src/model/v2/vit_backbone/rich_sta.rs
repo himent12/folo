@@ -14,16 +14,9 @@ use super::super::{to_dtype_if_needed, to_f32};
 use crate::model::blocks::{Fuse, Init, impl_module_children};
 use crate::model::init::LayerInit;
 
-/// `x + gamma ⊙ delta` on NCHW maps, or `x + delta` once `gamma` is folded away. The scaling and the sum run in
-/// `F32` and the result returns to the dtype of `x`.
-fn scaled_residual(x: &Tensor, delta: Tensor, gamma: Option<&Tensor>) -> Result<Tensor> {
-    let Some(gamma) = gamma else { return Ok(x.add(&delta)?) };
-    Ok(folo_core::with_autocast(false, || -> folo_core::Result<Tensor> {
-        let g = to_f32(gamma.clone())?.reshape([1, gamma.numel(), 1, 1])?;
-        let y = to_f32(x.clone())?.add(&to_f32(delta)?.mul(&g)?)?;
-        to_dtype_if_needed(y, x.dtype())
-    })?)
-}
+crate::short_fns!(
+    fn scaled_residual(x: &Tensor, delta: Tensor, gamma: Option<&Tensor>) -> Result<Tensor> => { let Some(gamma) = gamma else { return Ok(x.add(&delta)?) }; Ok(folo_core::with_autocast(false, || -> folo_core::Result<Tensor> { let g = to_f32(gamma.clone())?.reshape([1, gamma.numel(), 1, 1])?; let y = to_f32(x.clone())?.add(&to_f32(delta)?.mul(&g)?)?; to_dtype_if_needed(y, x.dtype()) })?) } => "`x + gamma ⊙ delta` on NCHW maps, or `x + delta` once `gamma` is folded away. The scaling and the sum run in\n`F32` and the result returns to the dtype of `x`.";
+);
 
 /// Fold `gamma` into the output channels of the fused projection `proj`.
 fn fold_gamma(proj: &mut ConvBnAct, gamma: &mut Option<Tensor>) -> Result<()> {
@@ -78,14 +71,9 @@ crate::pub_structs! {
 impl RichStaBlock {
     crate::short_fns!(pub fn new(c: usize, init: &mut Init) -> Self => Self::build(c, &mut init.layers()) => "Build a block of `c` channels.";);
 
-    pub(super) fn build(c: usize, i: &mut LayerInit) -> Self {
-        Self {
-            dw: i.conv_with(c, c, 5, 1, c, Activation::Identity),
-            expand: i.conv(c, 2 * c, 1, 1),
-            project: i.conv_with(2 * c, c, 1, 1, 1, Activation::Identity),
-            gamma: zero_gamma(c, i),
-        }
-    }
+    crate::short_fns!(
+        pub(super) fn build(c: usize, i: &mut LayerInit) -> Self => Self { dw: i.conv_with(c, c, 5, 1, c, Activation::Identity), expand: i.conv(c, 2 * c, 1, 1), project: i.conv_with(2 * c, c, 1, 1, 1, Activation::Identity), gamma: zero_gamma(c, i), };
+    );
 }
 
 impl Forward for RichStaBlock {
@@ -96,56 +84,31 @@ impl Forward for RichStaBlock {
 }
 
 impl Module for RichStaBlock {
-    fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
-        self.gamma.iter().for_each(|g| f("gamma", g, TensorKind::Parameter));
-    }
-
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("dw", &self.dw);
-        f("expand", &self.expand);
-        f("project", &self.project);
-    }
+    crate::short_fns!(
+        fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) => { self.gamma.iter().for_each(|g| f("gamma", g, TensorKind::Parameter)); };
+        fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) => { f("dw", &self.dw); f("expand", &self.expand); f("project", &self.project); };
+    );
 }
 
 impl Fuse for RichStaBlock {
-    fn fuse_(&mut self) -> Result<()> {
-        self.dw.fuse_()?;
-        self.expand.fuse_()?;
-        fold_gamma(&mut self.project, &mut self.gamma)
-    }
+    crate::short_fns!(
+        fn fuse_(&mut self) -> Result<()> => { self.dw.fuse_()?; self.expand.fuse_()?; fold_gamma(&mut self.project, &mut self.gamma) };
+    );
 }
 
 impl RichStaInject {
-    /// Build an injection from `c4` stride-4 channels into `c8` stride-8 channels.
-    pub fn new(c4: usize, c8: usize, init: &mut Init) -> Self {
-        Self::build(c4, c8, &mut init.layers())
-    }
-
-    pub(super) fn build(c4: usize, c8: usize, i: &mut LayerInit) -> Self {
-        Self {
-            proj: i.conv_with(4 * c4, c8, 1, 1, 1, Activation::Identity),
-            gate: i.conv2d(Conv2dConfig::new(c8, c8, 1).padding(0).bias(true)),
-            gamma: zero_gamma(c8, i),
-        }
-    }
-
-    /// Add the gated detail of `x4` (`[B, c4, 2H, 2W]`) to `x8` (`[B, c8, H, W]`).
-    pub fn forward(&self, x4: &Tensor, x8: &Tensor) -> Result<Tensor> {
-        let detail = self.proj.forward(&space_to_depth_2x2(x4)?)?;
-        let gate = self.gate.forward(&align_input_dtype(x8, self.gate.weight.dtype())?)?.sigmoid()?;
-        scaled_residual(x8, detail.mul(&gate)?, self.gamma.as_ref())
-    }
+    crate::short_fns!(
+        pub fn new(c4: usize, c8: usize, init: &mut Init) -> Self => Self::build(c4, c8, &mut init.layers()) => "Build an injection from `c4` stride-4 channels into `c8` stride-8 channels.";
+        pub(super) fn build(c4: usize, c8: usize, i: &mut LayerInit) -> Self => Self { proj: i.conv_with(4 * c4, c8, 1, 1, 1, Activation::Identity), gate: i.conv2d(Conv2dConfig::new(c8, c8, 1).padding(0).bias(true)), gamma: zero_gamma(c8, i), };
+        pub fn forward(&self, x4: &Tensor, x8: &Tensor) -> Result<Tensor> => { let detail = self.proj.forward(&space_to_depth_2x2(x4)?)?; let gate = self.gate.forward(&align_input_dtype(x8, self.gate.weight.dtype())?)?.sigmoid()?; scaled_residual(x8, detail.mul(&gate)?, self.gamma.as_ref()) } => "Add the gated detail of `x4` (`[B, c4, 2H, 2W]`) to `x8` (`[B, c8, H, W]`).";
+    );
 }
 
 impl Module for RichStaInject {
-    fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
-        self.gamma.iter().for_each(|g| f("gamma", g, TensorKind::Parameter));
-    }
-
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("proj", &self.proj);
-        f("gate", &self.gate);
-    }
+    crate::short_fns!(
+        fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) => { self.gamma.iter().for_each(|g| f("gamma", g, TensorKind::Parameter)); };
+        fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) => { f("proj", &self.proj); f("gate", &self.gate); };
+    );
 }
 
 impl Fuse for RichStaInject {
@@ -158,14 +121,9 @@ impl_module_children!(RichSta => s4, inject, s8, s16);
 crate::model::blocks::impl_fuse!(RichSta => s4, inject, s8, s16);
 
 impl RichSta {
-    pub(super) fn build([c4, c8, c16]: [usize; 3], i: &mut LayerInit) -> Self {
-        Self {
-            s4: RichStaBlock::build(c4, i),
-            inject: RichStaInject::build(c4, c8, i),
-            s8: RichStaBlock::build(c8, i),
-            s16: RichStaBlock::build(c16, i),
-        }
-    }
+    crate::short_fns!(
+        pub(super) fn build([c4, c8, c16]: [usize; 3], i: &mut LayerInit) -> Self => Self { s4: RichStaBlock::build(c4, i), inject: RichStaInject::build(c4, c8, i), s8: RichStaBlock::build(c8, i), s16: RichStaBlock::build(c16, i), };
+    );
 }
 
 #[cfg(test)]

@@ -44,85 +44,42 @@ crate::impl_default!(OcSortConfig {
 });
 
 impl OcSortConfig {
-    /// Validate all thresholds.
-    pub fn validate(&self) -> Result<()> {
-        self.track.validate()?;
-        check_unit("track inertia", self.inertia, true)?;
-        config_error_if!(
-            !(1..=1000).contains(&self.delta_t),
-            "track delta_t must be from 1 to 1000, got {}",
-            self.delta_t
-        );
-        Ok(())
-    }
-
-    pub(super) fn uses_pixels(&self) -> bool {
-        self.gmc != GmcMethod::None
-    }
+    crate::short_fns!(
+        pub fn validate(&self) -> Result<()> => { self.track.validate()?; check_unit("track inertia", self.inertia, true)?; config_error_if!(!(1..=1000).contains(&self.delta_t), "track delta_t must be from 1 to 1000, got {}", self.delta_t); Ok(()) } => "Validate all thresholds.";
+        pub(super) fn uses_pixels(&self) -> bool => self.gmc != GmcMethod::None;
+    );
 }
 
-/// What a track was seen to do.
-#[derive(Clone, Debug)]
-pub(crate) struct Observations<F: BoxFilter> {
-    /// Described as the filter was when the track was matched.
-    last: F::Shape,
-    /// Observed boxes and the track's age at each, oldest first. Goes back `delta_t` frames.
-    recent: VecDeque<(u32, F::Shape)>,
-    /// Unit vector of the observed motion.
-    direction: Option<[f64; 2]>,
-    /// The filter as the last observation left it.
-    filter: F,
-    /// Steps that the filter took in updates without a match since then.
-    steps: u64,
+crate::pub_structs! {
+    /// What a track was seen to do.
+    #[derive(Clone, Debug)]
+    pub(crate) struct Observations<F: BoxFilter> {
+        last: F::Shape => "Described as the filter was when the track was matched.",
+        recent: VecDeque<(u32, F::Shape)> => "Observed boxes and the track's age at each, oldest first. Goes back `delta_t` frames.",
+        direction: Option<[f64; 2]> => "Unit vector of the observed motion.",
+        filter: F => "The filter as the last observation left it.",
+        steps: u64 => "Steps that the filter took in updates without a match since then.",
+    }
 }
 
 impl<F: BoxFilter + Warp> Memory<F> for Observations<F> {
-    fn observed(&self) -> Option<F::Shape> {
-        Some(self.last)
-    }
-
-    fn warp(&mut self, warp: &AffineWarp) {
-        self.last = self.last.warp(warp);
-        for (_, b) in &mut self.recent {
-            *b = b.warp(warp);
-        }
-        self.direction =
-            self.direction.and_then(|[x, y]| unit(warp.a * x + warp.b * y, warp.c * x + warp.d * y));
-        self.filter.warp(warp, self.filter.bbox().angle());
-    }
+    crate::short_fns!(
+        fn observed(&self) -> Option<F::Shape> => Some(self.last);
+        fn warp(&mut self, warp: &AffineWarp) => { self.last = self.last.warp(warp); for (_, b) in &mut self.recent { *b = b.warp(warp); } self.direction = self.direction.and_then(|[x, y]| unit(warp.a * x + warp.b * y, warp.c * x + warp.d * y)); self.filter.warp(warp, self.filter.bbox().angle()); };
+    );
 }
 
-fn unit(x: f64, y: f64) -> Option<[f64; 2]> {
-    let n = x.hypot(y);
-    (n > 1e-6 && n.is_finite()).then_some([x / n, y / n])
-}
-
-/// The direction from the center of `a` to the center of `b`. None if they coincide.
-fn heading<B: Shape>(a: &B, b: &B) -> Option<[f64; 2]> {
-    let ((ax, ay), (bx, by)) = (a.center(), b.center());
-    unit(bx - ax, by - ay)
-}
+crate::short_fns!(
+    fn unit(x: f64, y: f64) -> Option<[f64; 2]> => { let n = x.hypot(y); (n > 1e-6 && n.is_finite()).then_some([x / n, y / n]) };
+    fn heading<B: Shape>(a: &B, b: &B) -> Option<[f64; 2]> => { let ((ax, ay), (bx, by)) = (a.center(), b.center()); unit(bx - ax, by - ay) } => "The direction from the center of `a` to the center of `b`. None if they coincide.";
+);
 
 impl<F: BoxFilter> Observations<F> {
-    fn new(b: F::Shape) -> Self {
-        Observations {
-            last: b,
-            steps: 0,
-            recent: VecDeque::from([(1, b)]),
-            direction: None,
-            filter: F::from_bbox(b),
-        }
-    }
-
-    /// Steps of the filter from the last observation to an update that stands for `frames` camera frames.
-    fn steps_to(&self, frames: u64) -> u64 {
-        self.steps + frames.min(MOST_STEPS)
-    }
-
-    /// The oldest box seen at most `delta_t` frames before `age`, or else the last one.
-    fn before(&self, age: u32, delta_t: u32) -> &F::Shape {
-        self.recent.iter().find(|(a, _)| a.saturating_add(delta_t) >= age).map_or(&self.last, |(_, b)| b)
-    }
+    crate::short_fns!(
+        fn new(b: F::Shape) -> Self => Observations { last: b, steps: 0, recent: VecDeque::from([(1, b)]), direction: None, filter: F::from_bbox(b), };
+        fn steps_to(&self, frames: u64) -> u64 => self.steps + frames.min(MOST_STEPS) => "Steps of the filter from the last observation to an update that stands for `frames` camera frames.";
+        fn before(&self, age: u32, delta_t: u32) -> &F::Shape => self.recent.iter().find(|(a, _)| a.saturating_add(delta_t) >= age).map_or(&self.last, |(_, b)| b) => "The oldest box seen at most `delta_t` frames before `age`, or else the last one.";
+    );
 }
 
 type OcTrack<F> = Track<F, Observations<F>>;
@@ -184,15 +141,10 @@ super::impl_core_tracker!(
 );
 
 impl<F: BoxFilter + Warp> OcCore<F> {
-    /// `cfg` must be valid.
-    pub(super) fn new(cfg: OcSortConfig) -> Self {
-        OcCore { cfg, store: TrackStore::new(), camera: CameraMotion::new() }
-    }
-
-    pub(super) fn reset(&mut self) {
-        self.store.reset();
-        self.camera.reset();
-    }
+    crate::short_fns!(
+        pub(super) fn new(cfg: OcSortConfig) -> Self => OcCore { cfg, store: TrackStore::new(), camera: CameraMotion::new() } => "`cfg` must be valid.";
+        pub(super) fn reset(&mut self) => { self.store.reset(); self.camera.reset(); };
+    );
 
     pub(super) fn step(
         &mut self,

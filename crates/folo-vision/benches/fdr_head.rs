@@ -44,13 +44,9 @@ fn model(dev: Device, o2o: bool, rng: &mut Rng) -> (LazyAlignHead, NeckV2) {
     (head, neck)
 }
 
-fn total(outs: &[Tensor], seeds: &[Tensor]) -> Tensor {
-    outs.iter()
-        .zip(seeds)
-        .map(|(y, g)| y.mul(g).expect("mul").sum_all().expect("sum").to_dtype(DType::F32).expect("f32"))
-        .reduce(|a, b| a.add(&b).expect("add"))
-        .expect("outputs")
-}
+crate::common::short_fns!(
+    fn total(outs: &[Tensor], seeds: &[Tensor]) -> Tensor => outs.iter().zip(seeds).map(|(y, g)| y.mul(g).expect("mul").sum_all().expect("sum").to_dtype(DType::F32).expect("f32")).reduce(|a, b| a.add(&b).expect("add")).expect("outputs");
+);
 
 fn measure_and_print(
     name: &str,
@@ -107,29 +103,10 @@ fn measure_and_print(
     }
 }
 
-fn levels(dev: Device, b: usize, dt: DType, train: bool, rng: &mut Rng) -> Vec<Level> {
-    SIZES
-        .into_iter()
-        .map(|s| {
-            [(64, 0.5), (128, 0.5), (64, 1.0), (80, 0.5), (1, 0.5)].map(|(c, std)| {
-                let t = randn(dev, &[b, c, s, s], std, dt, rng).detach();
-                if train { t.requires_grad_() } else { t }
-            })
-        })
-        .collect()
-}
-
-fn run_fdr(fdr: &LoopedFdrHead, ls: &[Level], record_aux: bool) -> Vec<Tensor> {
-    let mut outs = Vec::new();
-    for [fb, fc, bx, cx, ix] in ls {
-        let (b, c, i, aux) = fdr
-            .refine_level_with_cls_feat(fb, Some(fc), bx.clone(), cx.clone(), Some(ix.clone()), record_aux)
-            .expect("fdr");
-        outs.extend([b, c, i.expect("iou")]);
-        drop(aux);
-    }
-    outs
-}
+crate::common::short_fns!(
+    fn levels(dev: Device, b: usize, dt: DType, train: bool, rng: &mut Rng) -> Vec<Level> => SIZES.into_iter().map(|s| { [(64, 0.5), (128, 0.5), (64, 1.0), (80, 0.5), (1, 0.5)].map(|(c, std)| { let t = randn(dev, &[b, c, s, s], std, dt, rng).detach(); if train { t.requires_grad_() } else { t } }) }).collect();
+    fn run_fdr(fdr: &LoopedFdrHead, ls: &[Level], record_aux: bool) -> Vec<Tensor> => { let mut outs = Vec::new(); for [fb, fc, bx, cx, ix] in ls { let (b, c, i, aux) = fdr.refine_level_with_cls_feat(fb, Some(fc), bx.clone(), cx.clone(), Some(ix.clone()), record_aux).expect("fdr"); outs.extend([b, c, i.expect("iou")]); drop(aux); } outs };
+);
 
 fn run_neck(n: &NeckV2, [p2, p3, p4, p5, g]: [&Tensor; 5]) -> Vec<Tensor> {
     let up = |t: &Tensor| t.upsample_nearest2d(2).expect("upsample");
@@ -145,19 +122,9 @@ fn run_neck(n: &NeckV2, [p2, p3, p4, p5, g]: [&Tensor; 5]) -> Vec<Tensor> {
     vec![gate(&n.pad_p3, out3), gate(&n.pad_p4, out4), out5]
 }
 
-fn run_train(
-    name: &str,
-    ctx: &GpuContext,
-    dev: Device,
-    iters: usize,
-    rng: &mut Rng,
-    fwd: impl Fn() -> Vec<Tensor>,
-) {
-    let seeds: Vec<Tensor> =
-        fwd().iter().map(|y| randn(dev, y.dims(), 1e-3, y.dtype(), rng).detach()).collect();
-    measure_and_print(name, ctx, iters, fwd, &seeds);
-    ctx.release_memory().expect("release");
-}
+crate::common::short_fns!(
+    fn run_train(name: &str, ctx: &GpuContext, dev: Device, iters: usize, rng: &mut Rng, fwd: impl Fn() -> Vec<Tensor>,) => { let seeds: Vec<Tensor> = fwd().iter().map(|y| randn(dev, y.dims(), 1e-3, y.dtype(), rng).detach()).collect(); measure_and_print(name, ctx, iters, fwd, &seeds); ctx.release_memory().expect("release"); };
+);
 
 fn main() {
     let Some((dev, ctx)) = gpu_init("benchmark") else { return };

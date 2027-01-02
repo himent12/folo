@@ -50,35 +50,11 @@ impl BuildHasher for FnvBuildHasher {
     }
 }
 
-/// Deterministic FNV-1a hash of a slice of per-channel [`Grid`]s.
-pub(crate) fn hash_grids(grids: &[Grid]) -> u64 {
-    let mut h = FnvHasher::new();
-    grids.len().hash(&mut h);
-    for g in grids {
-        g.scale.to_bits().hash(&mut h);
-        g.zero.hash(&mut h);
-    }
-    h.finish()
-}
-
-/// Maximum `Grid::scale` across `grids` (matches [`folo_core::cpu::q8::should_decouple_parts`]'s per-part max).
-pub(crate) fn max_scale_of(grids: &[Grid]) -> f32 {
-    grids.iter().map(|g| g.scale).fold(0.0f32, f32::max)
-}
-
-/// O(parts) equivalent of [`folo_core::cpu::q8::should_decouple_parts`] using precomputed per-part `max_scale`.
-#[inline]
-pub(crate) fn should_decouple_max_scales(max_scales: &[f32]) -> bool {
-    if max_scales.len() <= 1 {
-        return false;
-    }
-    let (lo, hi) = max_scales
-        .iter()
-        .copied()
-        .filter(|&m| m > 0.0)
-        .fold((f32::INFINITY, 0.0f32), |(lo, hi), m| (lo.min(m), hi.max(m)));
-    lo.is_finite() && hi > 1.5 * lo
-}
+crate::short_fns!(
+    pub(crate) fn hash_grids(grids: &[Grid]) -> u64 => { let mut h = FnvHasher::new(); grids.len().hash(&mut h); for g in grids { g.scale.to_bits().hash(&mut h); g.zero.hash(&mut h); } h.finish() } => "Deterministic FNV-1a hash of a slice of per-channel [`Grid`]s.";
+    pub(crate) fn max_scale_of(grids: &[Grid]) -> f32 => grids.iter().map(|g| g.scale).fold(0.0f32, f32::max) => "Maximum `Grid::scale` across `grids` (matches [`folo_core::cpu::q8::should_decouple_parts`]'s per-part max).";
+    #[inline] pub(crate) fn should_decouple_max_scales(max_scales: &[f32]) -> bool => { if max_scales.len() <= 1 { return false; } let (lo, hi) = max_scales.iter().copied().filter(|&m| m > 0.0).fold((f32::INFINITY, 0.0f32), |(lo, hi), m| (lo.min(m), hi.max(m))); lo.is_finite() && hi > 1.5 * lo } => "O(parts) equivalent of [`folo_core::cpu::q8::should_decouple_parts`] using precomputed per-part `max_scale`.";
+);
 
 /// Cached snapshot + fingerprint of a bias tensor, stored on the bias tensor's own [`Tensor::derived_f32`] slot
 /// so cache hits avoid locking, copying, and re-hashing every channel on every conv, while any in-place write to
@@ -91,22 +67,9 @@ pub(crate) struct BiasCache {
 }
 
 impl BiasCache {
-    pub(crate) fn load(bias: Option<&Tensor>) -> Result<Option<Arc<Self>>> {
-        let Some(b) = bias else {
-            return Ok(None);
-        };
-        Ok(Some(b.derived_f32(BIAS_CACHE_KEY, |s| {
-            let mut h = FnvHasher::new();
-            s.len().hash(&mut h);
-            let mut bits = Vec::with_capacity(s.len());
-            for &v in s {
-                let b = v.to_bits();
-                b.hash(&mut h);
-                bits.push(b);
-            }
-            BiasCache { hash: h.finish(), bits: bits.into(), vals: s.into() }
-        })?))
-    }
+    crate::short_fns!(
+        pub(crate) fn load(bias: Option<&Tensor>) -> Result<Option<Arc<Self>>> => { let Some(b) = bias else { return Ok(None); }; Ok(Some(b.derived_f32(BIAS_CACHE_KEY, |s| { let mut h = FnvHasher::new(); s.len().hash(&mut h); let mut bits = Vec::with_capacity(s.len()); for &v in s { let b = v.to_bits(); b.hash(&mut h); bits.push(b); } BiasCache { hash: h.finish(), bits: bits.into(), vals: s.into() } })?)) };
+    );
 }
 
 /// Precomputed per-boundary grids + zero points + hashes + max scales.
@@ -167,11 +130,9 @@ impl BoundaryGrids {
         (hash_grids(s), max_scale_of(s))
     }
 
-    /// Static 12-channel `[Grid { scale: 1/255, zero: 0 }; 12]` boundary for `folo2`'s direct `u8` `SPD(2×2)` stem.
-    pub(crate) fn pixel_12() -> &'static Self {
-        static PIXEL_12: OnceLock<BoundaryGrids> = OnceLock::new();
-        PIXEL_12.get_or_init(|| BoundaryGrids::new(vec![Grid { scale: PIXEL_SCALE, zero: 0 }; 12]))
-    }
+    crate::short_fns!(
+        pub(crate) fn pixel_12() -> &'static Self => { static PIXEL_12: OnceLock<BoundaryGrids> = OnceLock::new(); PIXEL_12.get_or_init(|| BoundaryGrids::new(vec![Grid { scale: PIXEL_SCALE, zero: 0 }; 12])) } => "Static 12-channel `[Grid { scale: 1/255, zero: 0 }; 12]` boundary for `folo2`'s direct `u8` `SPD(2×2)` stem.";
+    );
 }
 
 /// Reusable layout + bias cache key shared by [`Key`] (`QConv`) and [`StemKey`] (`QStem`).

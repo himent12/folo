@@ -26,25 +26,10 @@ use folo_vision::predict::{Precision, PredictConfig, Predictor, letterbox_on_dev
 const LATENCY_WARM: Duration = Duration::from_secs(1);
 const THROUGHPUT_WARMUP: usize = 3;
 
-fn gpu_load() -> String {
-    std::thread::sleep(Duration::from_secs(1));
-    std::process::Command::new("nvidia-smi")
-        .args(["--query-gpu=utilization.gpu,memory.used", "--format=csv,noheader"])
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map_or_else(|| "n/a".into(), |s| s.trim().to_string())
-}
-
-fn row(name: &str, s: &Stats, batch: usize) {
-    println!(
-        "  {name:<34} median {:>8.2} ms  p90 {:>8.2}  min {:>8.2}  ({:>6.0} img/s at the median)",
-        s.median,
-        s.p90,
-        s.min,
-        batch as f64 * 1e3 / s.median
-    );
-}
+crate::common::short_fns!(
+    fn gpu_load() -> String => { std::thread::sleep(Duration::from_secs(1)); std::process::Command::new("nvidia-smi").args(["--query-gpu=utilization.gpu,memory.used", "--format=csv,noheader"]).output().ok().and_then(|o| String::from_utf8(o.stdout).ok()).map_or_else(|| "n/a".into(), |s| s.trim().to_string()) };
+    fn row(name: &str, s: &Stats, batch: usize) => { println!("  {name:<34} median {:>8.2} ms  p90 {:>8.2}  min {:>8.2}  ({:>6.0} img/s at the median)", s.median, s.p90, s.min, batch as f64 * 1e3 / s.median); };
+);
 
 fn bench_infer(scale: &str, dev: Device, ctx: &GpuContext, prec: Precision, tc: bool, sections: &str) {
     ctx.set_tensor_cores(tc);

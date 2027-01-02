@@ -58,38 +58,16 @@ crate::pub_structs! {
 }
 
 impl Default for ObbLossConfig {
-    fn default() -> Self {
-        let d = LossConfig::default();
-        ObbLossConfig {
-            box_gain: d.box_gain,
-            cls_gain: d.cls_gain,
-            dfl_gain: d.dfl_gain,
-            angle_gain: 1.0,
-            cls_loss: d.cls_loss,
-            vfl_alpha: d.vfl_alpha,
-            vfl_gamma: d.vfl_gamma,
-            qfl_beta: d.qfl_beta,
-            tal: d.tal,
-        }
-    }
+    crate::short_fns!(
+        fn default() -> Self => { let d = LossConfig::default(); ObbLossConfig { box_gain: d.box_gain, cls_gain: d.cls_gain, dfl_gain: d.dfl_gain, angle_gain: 1.0, cls_loss: d.cls_loss, vfl_alpha: d.vfl_alpha, vfl_gamma: d.vfl_gamma, qfl_beta: d.qfl_beta, tal: d.tal, } };
+    );
 }
 
 impl ObbLossConfig {
-    /// These settings with the one-to-one assignment, for the NMS-free branch.
-    pub fn one_to_one(self) -> Self {
-        ObbLossConfig { tal: self.tal.one_to_one(), ..self }
-    }
-
-    fn cls_config(&self) -> LossConfig {
-        LossConfig {
-            cls_loss: self.cls_loss,
-            vfl_alpha: self.vfl_alpha,
-            vfl_gamma: self.vfl_gamma,
-            qfl_beta: self.qfl_beta,
-            tal: self.tal,
-            ..LossConfig::default()
-        }
-    }
+    crate::short_fns!(
+        pub fn one_to_one(self) -> Self => ObbLossConfig { tal: self.tal.one_to_one(), ..self } => "These settings with the one-to-one assignment, for the NMS-free branch.";
+        fn cls_config(&self) -> LossConfig => LossConfig { cls_loss: self.cls_loss, vfl_alpha: self.vfl_alpha, vfl_gamma: self.vfl_gamma, qfl_beta: self.qfl_beta, tal: self.tal, ..LossConfig::default() };
+    );
 
     /// Rejects negative or non-finite weights, and assigner options that do not apply to rotated boxes.
     pub fn validate(&self) -> Result<()> {
@@ -110,20 +88,10 @@ impl ObbLossConfig {
 }
 
 impl ObbLossItems {
-    /// Sum of the terms.
-    pub fn total(&self) -> f32 {
-        self.box_ + self.cls + self.dfl + self.angle
-    }
-
-    /// Each term combined with `other`'s.
-    pub(super) fn zip(self, o: Self, f: impl Fn(f32, f32) -> f32) -> Self {
-        ObbLossItems {
-            box_: f(self.box_, o.box_),
-            cls: f(self.cls, o.cls),
-            dfl: f(self.dfl, o.dfl),
-            angle: f(self.angle, o.angle),
-        }
-    }
+    crate::short_fns!(
+        pub fn total(&self) -> f32 => self.box_ + self.cls + self.dfl + self.angle => "Sum of the terms.";
+        pub(super) fn zip(self, o: Self, f: impl Fn(f32, f32) -> f32) -> Self => ObbLossItems { box_: f(self.box_, o.box_), cls: f(self.cls, o.cls), dfl: f(self.dfl, o.dfl), angle: f(self.angle, o.angle), } => "Each term combined with `other`'s.";
+    );
 }
 
 /// The loss of one branch of an OBB model.

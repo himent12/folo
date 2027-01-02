@@ -33,16 +33,9 @@ struct SiteEvalCfg<'a> {
 }
 
 impl<'a> SiteEvalCfg<'a> {
-    fn new(mode: HeadMode, nms: &'a NmsConfig, alpha: f32) -> Self {
-        Self {
-            mode,
-            nms,
-            min_conf: nms.min_conf(),
-            alpha,
-            wants: DflWants::for_mode(mode, nms),
-            want_strides: DflWants::wants_strides(mode, nms),
-        }
-    }
+    crate::short_fns!(
+        fn new(mode: HeadMode, nms: &'a NmsConfig, alpha: f32) -> Self => Self { mode, nms, min_conf: nms.min_conf(), alpha, wants: DflWants::for_mode(mode, nms), want_strides: DflWants::wants_strides(mode, nms), };
+    );
 
     /// Fuse `(p_cls, iou_val)` and resolve any rounding/underflow tie against the fused class row
     /// (lowest class index achieving `sc`), matching dense `extract_candidates` bit-for-bit.
@@ -121,25 +114,11 @@ impl<'a> SiteEvalCfg<'a> {
     }
 }
 
-fn par3<T: Send>(f: impl Fn(usize) -> Result<T> + Sync) -> Result<Vec<T>> {
-    (0..3).into_par_iter().map(|l| with_no_grad(|| f(l))).collect()
-}
-
-pub(super) fn require_iou_out(lv: &super::HeadLevelV2, l: usize) -> Result<&folo_nn::Conv2d> {
-    lv.box_branch.iou_out.as_ref().ok_or_else(|| {
-        Error::Invalid(format!("FoloV2Model: level {l} missing iou_out with has_iou_head=true"))
-    })
-}
-
-/// Run a fused [`WsQARepConv3x3`] at output sites `at` via [`Tensor::conv2d_act_at_tiles`].
-fn rep_conv_at(rep: &WsQARepConv3x3, x: &Tensor, at: &Tensor) -> Result<Tensor> {
-    let conv = rep
-        .fused
-        .as_ref()
-        .ok_or_else(|| Error::Invalid("FoloV2Model candidate-first prediction needs a fused model".into()))?;
-    let p = conv.config().params();
-    Ok(x.conv2d_act_at_tiles(&conv.weight, conv.bias.as_ref(), &p, rep.act.unary_op(), at)?)
-}
+crate::short_fns!(
+    fn par3<T: Send>(f: impl Fn(usize) -> Result<T> + Sync) -> Result<Vec<T>> => (0..3).into_par_iter().map(|l| with_no_grad(|| f(l))).collect();
+    pub(super) fn require_iou_out(lv: &super::HeadLevelV2, l: usize) -> Result<&folo_nn::Conv2d> => lv.box_branch.iou_out.as_ref().ok_or_else(|| { Error::Invalid(format!("FoloV2Model: level {l} missing iou_out with has_iou_head=true")) });
+    fn rep_conv_at(rep: &WsQARepConv3x3, x: &Tensor, at: &Tensor) -> Result<Tensor> => { let conv = rep.fused.as_ref().ok_or_else(|| Error::Invalid("FoloV2Model candidate-first prediction needs a fused model".into()))?; let p = conv.config().params(); Ok(x.conv2d_act_at_tiles(&conv.weight, conv.bias.as_ref(), &p, rep.act.unary_op(), at)?) } => "Run a fused [`WsQARepConv3x3`] at output sites `at` via [`Tensor::conv2d_act_at_tiles`].";
+);
 
 impl FoloV2Model {
     /// Whether [`FoloV2Model::predict_candidates`] serves an input on `device` with `nms`: a fused eval-mode

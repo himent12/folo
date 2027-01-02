@@ -14,26 +14,12 @@ use crate::plots::{self, BoxOverlay, EpochRecord};
 const EVAL_FILES: [&str; 4] =
     [plots::CONFUSION_FILE, plots::CONFUSION_NORMALIZED_FILE, plots::F1_CURVE_FILE, plots::PR_CURVE_FILE];
 
-fn cfg() -> TrainConfig {
-    TrainConfig { plots: true, epochs: 3, batch: 4, ..small_cfg(OptimizerChoice::Adamw) }
-}
-
-fn data() -> TrainData {
-    synthetic_data(10, &["circle", "square"], 3, 0.2)
-}
-
-/// The image of `3 * h * w` bytes, one colour after the other.
-fn image_of(planes: &[u8], w: usize, h: usize) -> Image {
-    let mut out = Image::new(w as u32, h as u32, [0; 3]);
-    let n = w * h;
-    (0..3 * n).for_each(|i| out.data[i % n * 3 + i / n] = planes[i]);
-    out
-}
-
-/// `results.png` of these epochs.
-fn results(epochs: &[folo_api::Epoch]) -> Image {
-    plots::plot_training_results(&epochs.iter().map(EpochRecord::from).collect::<Vec<_>>())
-}
+crate::short_fns!(
+    fn cfg() -> TrainConfig => TrainConfig { plots: true, epochs: 3, batch: 4, ..small_cfg(OptimizerChoice::Adamw) };
+    fn data() -> TrainData => synthetic_data(10, &["circle", "square"], 3, 0.2);
+    fn image_of(planes: &[u8], w: usize, h: usize) -> Image => { let mut out = Image::new(w as u32, h as u32, [0; 3]); let n = w * h; (0..3 * n).for_each(|i| out.data[i % n * 3 + i / n] = planes[i]); out } => "The image of `3 * h * w` bytes, one colour after the other.";
+    fn results(epochs: &[folo_api::Epoch]) -> Image => plots::plot_training_results(&epochs.iter().map(EpochRecord::from).collect::<Vec<_>>()) => "`results.png` of these epochs.";
+);
 
 #[test]
 fn a_run_draws_its_plots_and_a_resumed_run_continues_them() {
@@ -117,27 +103,10 @@ fn plots_that_cannot_be_written_do_not_stop_a_run() {
     assert_eq!(files(&dir).len(), 11);
 }
 
-/// An evaluation with one detection, which is right.
-fn report(score: f32) -> crate::metrics::EvalReport {
-    let mut ev = Evaluator::new(2);
-    let bbox = crate::boxes::Xyxy::new(0.0, 0.0, 10.0, 10.0);
-    let truth = Truth { bbox, class: 1 };
-    ev.add_image(&[Detection { bbox, class: 1, score }], &[truth, Truth { class: 0, ..truth }]);
-    ev.compute()
-}
-
-fn epoch(n: u32) -> folo_api::Epoch {
-    let val = folo_api::ValMetrics {
-        map50: 0.5,
-        map50_95: 0.25,
-        precision: 0.5,
-        recall: 0.5,
-        per_class: Vec::new(),
-        best_f1_conf: None,
-    };
-    let train_loss = folo_api::Loss { box_: 1.0, cls: 2.0, dfl: 3.0, total: 6.0 };
-    folo_api::Epoch { epoch: n, train_loss, val, duration_s: 1.0 }
-}
+crate::short_fns!(
+    fn report(score: f32) -> crate::metrics::EvalReport => { let mut ev = Evaluator::new(2); let bbox = crate::boxes::Xyxy::new(0.0, 0.0, 10.0, 10.0); let truth = Truth { bbox, class: 1 }; ev.add_image(&[Detection { bbox, class: 1, score }], &[truth, Truth { class: 0, ..truth }]); ev.compute() } => "An evaluation with one detection, which is right.";
+    fn epoch(n: u32) -> folo_api::Epoch => { let val = folo_api::ValMetrics { map50: 0.5, map50_95: 0.25, precision: 0.5, recall: 0.5, per_class: Vec::new(), best_f1_conf: None, }; let train_loss = folo_api::Loss { box_: 1.0, cls: 2.0, dfl: 3.0, total: 6.0 }; folo_api::Epoch { epoch: n, train_loss, val, duration_s: 1.0 } };
+);
 
 #[test]
 fn the_plots_show_the_best_epoch_and_keep_it_until_it_is_written() {

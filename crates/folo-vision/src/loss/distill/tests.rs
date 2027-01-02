@@ -15,55 +15,19 @@ use crate::test_util::{assert_serde_rt, f32v, hardware_gpu, max_abs_diff};
 
 const R: usize = 16;
 
-fn raw(seed: u64, b: usize, nc: usize, a: usize) -> (Tensor, Tensor) {
-    let mut rng = Rng::seed(seed);
-    (Tensor::randn([b, 4 * R, a], 0.0, 2.0, &mut rng), Tensor::rand_uniform([b, nc, a], -6.0, 3.0, &mut rng))
-}
-fn targets_of(bx: &Tensor, cx: &Tensor, temp: f32) -> DistillTargets {
-    DistillTargets::new(&TeacherView::new(bx, cx, R, temp).unwrap()).unwrap()
-}
-fn cfg(cls_gain: f32, dfl_gain: f32, temperature: f32) -> DistillConfig {
-    DistillConfig { cls_gain, dfl_gain, temperature, ..DistillConfig::new("t.folo") }
-}
-fn asg_of(b: usize, nc: usize, a: usize, fg: &[(u32, u32, u32, f32)]) -> BatchAssignment {
-    make_asg(b, nc, a, fg, vec![Xyxy::new(4.0, 6.0, 30.0, 40.0); fg.len()])
-}
-fn grads(loss: &DistillLoss, of: &[&Tensor]) -> Vec<Vec<f32>> {
-    let g = loss.total.backward().unwrap();
-    of.iter().map(|t| f32v(g.get(t).unwrap())).collect()
-}
-fn trainable(t: &Tensor) -> Tensor {
-    t.detach().requires_grad_()
-}
-fn poison_nan_inf(shape: &[usize]) -> Tensor {
-    let mut v = vec![0.0f32; shape.iter().product()];
-    (v[0], v[1]) = (f32::NAN, f32::INFINITY);
-    Tensor::from_vec(v, shape.to_vec()).unwrap().requires_grad_()
-}
-#[track_caller]
-fn check_grads(f: impl Fn(&[Tensor]) -> folo_core::Result<Tensor>, inputs: &[Tensor]) {
-    let opt = GradCheck { eps: 1e-2, atol: 2e-4, rtol: 1e-2, max_checks: 0, ..Default::default() };
-    grad_check_with(f, inputs, &opt).unwrap();
-}
-#[track_caller]
-fn assert_zero(loss: Tensor, inputs: &[Tensor]) {
-    assert_eq!(loss.item::<f32>().unwrap(), 0.0);
-    let g = loss.backward().unwrap();
-    assert!(inputs.iter().all(|t| f32v(g.get(t).unwrap()).iter().all(|&v| v == 0.0)), "nonzero grad");
-}
-#[track_caller]
-fn assert_near_zero(loss: Tensor, inputs: &[Tensor], l_tol: f32, g_tol: f32, tag: &str) {
-    let val = loss.item::<f32>().unwrap();
-    assert!(val.is_finite() && val.abs() < l_tol, "{tag}: loss={val}");
-    let g = loss.backward().unwrap();
-    assert!(
-        inputs.iter().all(|t| f32v(g.get(t).unwrap()).iter().all(|v| v.is_finite() && v.abs() < g_tol)),
-        "{tag}"
-    );
-}
-fn assert_close(a: f32, b: f32, tol: f32, tag: &str) {
-    assert!(a.is_finite() && (a - b).abs() < tol, "{tag}: {a} vs {b}");
-}
+crate::short_fns!(
+    fn raw(seed: u64, b: usize, nc: usize, a: usize) -> (Tensor, Tensor) => { let mut rng = Rng::seed(seed); (Tensor::randn([b, 4 * R, a], 0.0, 2.0, &mut rng), Tensor::rand_uniform([b, nc, a], -6.0, 3.0, &mut rng)) };
+    fn targets_of(bx: &Tensor, cx: &Tensor, temp: f32) -> DistillTargets => DistillTargets::new(&TeacherView::new(bx, cx, R, temp).unwrap()).unwrap();
+    fn cfg(cls_gain: f32, dfl_gain: f32, temperature: f32) -> DistillConfig => DistillConfig { cls_gain, dfl_gain, temperature, ..DistillConfig::new("t.folo") };
+    fn asg_of(b: usize, nc: usize, a: usize, fg: &[(u32, u32, u32, f32)]) -> BatchAssignment => make_asg(b, nc, a, fg, vec![Xyxy::new(4.0, 6.0, 30.0, 40.0); fg.len()]);
+    fn grads(loss: &DistillLoss, of: &[&Tensor]) -> Vec<Vec<f32>> => { let g = loss.total.backward().unwrap(); of.iter().map(|t| f32v(g.get(t).unwrap())).collect() };
+    fn trainable(t: &Tensor) -> Tensor => t.detach().requires_grad_();
+    fn poison_nan_inf(shape: &[usize]) -> Tensor => { let mut v = vec![0.0f32; shape.iter().product()]; (v[0], v[1]) = (f32::NAN, f32::INFINITY); Tensor::from_vec(v, shape.to_vec()).unwrap().requires_grad_() };
+    #[track_caller] fn check_grads(f: impl Fn(&[Tensor]) -> folo_core::Result<Tensor>, inputs: &[Tensor]) => { let opt = GradCheck { eps: 1e-2, atol: 2e-4, rtol: 1e-2, max_checks: 0, ..Default::default() }; grad_check_with(f, inputs, &opt).unwrap(); };
+    #[track_caller] fn assert_zero(loss: Tensor, inputs: &[Tensor]) => { assert_eq!(loss.item::<f32>().unwrap(), 0.0); let g = loss.backward().unwrap(); assert!(inputs.iter().all(|t| f32v(g.get(t).unwrap()).iter().all(|&v| v == 0.0)), "nonzero grad"); };
+    #[track_caller] fn assert_near_zero(loss: Tensor, inputs: &[Tensor], l_tol: f32, g_tol: f32, tag: &str) => { let val = loss.item::<f32>().unwrap(); assert!(val.is_finite() && val.abs() < l_tol, "{tag}: loss={val}"); let g = loss.backward().unwrap(); assert!(inputs.iter().all(|t| f32v(g.get(t).unwrap()).iter().all(|v| v.is_finite() && v.abs() < g_tol)), "{tag}"); };
+    fn assert_close(a: f32, b: f32, tol: f32, tag: &str) => { assert!(a.is_finite() && (a - b).abs() < tol, "{tag}: {a} vs {b}"); };
+);
 #[test]
 #[should_panic(expected = "non-finite value")]
 fn max_abs_diff_fails_on_nan() {

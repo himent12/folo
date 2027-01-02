@@ -46,28 +46,10 @@ fn row(name: &str, rounds: usize, mut run: impl FnMut() -> Vec<Vec<Detection>>) 
     println!("{name:<46} median {:>9.2} us   min {:>9.2} us   bits {digest:016x}", s.median, s.min);
 }
 
-fn main() {
-    let rounds = env("FOLO_BENCH_ROUNDS", 41usize).max(1);
-    println!("folo-vision readout bench, {} rayon threads, {rounds} rounds", rayon::current_num_threads());
-    edges(rounds);
-    fused(rounds);
-    predictor(rounds);
-}
-
-fn boxes(rng: &mut Rng, lb: &Letterbox, n: usize) -> Vec<Detection> {
-    let [rw, rh] = lb.resized.map(|v| v as f32);
-    (0..n)
-        .map(|i| {
-            let (w, h) = (rng.range(8., 256.), rng.range(8., 256.));
-            let (x, y) = (lb.pad[0] + rng.range(0., rw - w), lb.pad[1] + rng.range(0., rh - h));
-            Detection {
-                bbox: Xyxy::new(x, y, x + w, y + h),
-                score: 0.98 - 0.9 * i as f32 / n as f32,
-                class: (i % CLASSES) as u32,
-            }
-        })
-        .collect()
-}
+crate::common::short_fns!(
+    fn main() => { let rounds = env("FOLO_BENCH_ROUNDS", 41usize).max(1); println!("folo-vision readout bench, {} rayon threads, {rounds} rounds", rayon::current_num_threads()); edges(rounds); fused(rounds); predictor(rounds); };
+    fn boxes(rng: &mut Rng, lb: &Letterbox, n: usize) -> Vec<Detection> => { let [rw, rh] = lb.resized.map(|v| v as f32); (0..n).map(|i| { let (w, h) = (rng.range(8., 256.), rng.range(8., 256.)); let (x, y) = (lb.pad[0] + rng.range(0., rw - w), lb.pad[1] + rng.range(0., rh - h)); Detection { bbox: Xyxy::new(x, y, x + w, y + h), score: 0.98 - 0.9 * i as f32 / n as f32, class: (i % CLASSES) as u32, } }).collect() };
+);
 
 fn edges(rounds: usize) {
     let mut rng = Rng::new(74123);
@@ -122,16 +104,9 @@ impl Scene {
         s
     }
 
-    fn finish(&self, cfg: &NmsConfig) -> Vec<Detection> {
-        let dfl = DflInputs {
-            precision: Some(&self.precision),
-            entropy: Some(&self.entropy),
-            strides: Some(&self.strides),
-            iou_logits: Some(&self.iou),
-            ..Default::default()
-        };
-        non_max_suppression_with_inputs(&self.boxes, &self.scores, dfl, CLASSES, cfg)
-    }
+    crate::common::short_fns!(
+        fn finish(&self, cfg: &NmsConfig) -> Vec<Detection> => { let dfl = DflInputs { precision: Some(&self.precision), entropy: Some(&self.entropy), strides: Some(&self.strides), iou_logits: Some(&self.iou), ..Default::default() }; non_max_suppression_with_inputs(&self.boxes, &self.scores, dfl, CLASSES, cfg) };
+    );
 }
 
 fn table<const F: usize>() -> Box<RankTable<F>> {

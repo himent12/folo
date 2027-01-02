@@ -75,43 +75,12 @@ pub(super) fn class_stroke(class: u32) -> Rgb {
     class_color(class).map(|v| from_linear(to_linear(v) * LIGHT))
 }
 
-/// The heatmap colour for `t` in `0..=1` (clamped; NaN is 0).
-pub(super) fn heat(t: f32) -> Rgb {
-    let t = if t.is_nan() { 0.0 } else { t.clamp(0.0, 1.0) } * (HEAT.len() - 1) as f32;
-    let i = (t as usize).min(HEAT.len() - 2);
-    mix(HEAT[i], HEAT[i + 1], t - i as f32)
-}
-
-/// The colour `t` of the way from `a` to `b`, with `t` in `0..=1`.
-fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
-    over(a, b, (t * 255.0).round() as u8)
-}
-
-/// `top` over `under` with `alpha` from 0 (all `under`) to 255 (all `top`).
-#[inline]
-pub(super) fn over(under: Rgb, top: Rgb, alpha: u8) -> Rgb {
-    let a = u32::from(alpha);
-    std::array::from_fn(|k| ((u32::from(under[k]) * (255 - a) + u32::from(top[k]) * a + 127) / 255) as u8)
-}
-
-/// Black or white text, whichever has more contrast on `fill`: at least 4.5 to 1 on any colour, which the slightly
-/// lighter [`INK`] does not reach.
-pub(super) fn ink_on(fill: Rgb) -> Rgb {
-    if luminance(fill) > 0.179 { [0; 3] } else { [0xff; 3] }
-}
-
-/// Relative luminance (WCAG 2).
-pub(super) fn luminance(c: Rgb) -> f32 {
-    let [r, g, b] = c.map(to_linear);
-    0.2126 * r + 0.7152 * g + 0.0722 * b
-}
-
-fn to_linear(v: u8) -> f32 {
-    let v = f32::from(v) / 255.0;
-    if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-}
-
-fn from_linear(v: f32) -> u8 {
-    let s = if v <= 0.003_130_8 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
-    (s * 255.0).round() as u8
-}
+crate::short_fns!(
+    pub(super) fn heat(t: f32) -> Rgb => { let t = if t.is_nan() { 0.0 } else { t.clamp(0.0, 1.0) } * (HEAT.len() - 1) as f32; let i = (t as usize).min(HEAT.len() - 2); mix(HEAT[i], HEAT[i + 1], t - i as f32) } => "The heatmap colour for `t` in `0..=1` (clamped; NaN is 0).";
+    fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb => over(a, b, (t * 255.0).round() as u8) => "The colour `t` of the way from `a` to `b`, with `t` in `0..=1`.";
+    #[inline] pub(super) fn over(under: Rgb, top: Rgb, alpha: u8) -> Rgb => { let a = u32::from(alpha); std::array::from_fn(|k| ((u32::from(under[k]) * (255 - a) + u32::from(top[k]) * a + 127) / 255) as u8) } => "`top` over `under` with `alpha` from 0 (all `under`) to 255 (all `top`).";
+    pub(super) fn ink_on(fill: Rgb) -> Rgb => if luminance(fill) > 0.179 { [0; 3] } else { [0xff; 3] } => "Black or white text, whichever has more contrast on `fill`: at least 4.5 to 1 on any colour, which the slightly\nlighter [`INK`] does not reach.";
+    pub(super) fn luminance(c: Rgb) -> f32 => { let [r, g, b] = c.map(to_linear); 0.2126 * r + 0.7152 * g + 0.0722 * b } => "Relative luminance (WCAG 2).";
+    fn to_linear(v: u8) -> f32 => { let v = f32::from(v) / 255.0; if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) } };
+    fn from_linear(v: f32) -> u8 => { let s = if v <= 0.003_130_8 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }; (s * 255.0).round() as u8 };
+);

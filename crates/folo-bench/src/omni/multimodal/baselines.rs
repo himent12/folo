@@ -36,12 +36,9 @@ macro_rules! mm_entry {
     };
 }
 
-fn uniform_prediction(step_detections: Vec<Vec<Detection>>, num_futures: usize) -> MultimodalPrediction {
-    let branches = (0..num_futures)
-        .map(|_| MultimodalFutureBranch { step_detections: step_detections.clone(), step_frames: None })
-        .collect();
-    MultimodalPrediction { branches, weights: None }
-}
+crate::short_fns!(
+    fn uniform_prediction(step_detections: Vec<Vec<Detection>>, num_futures: usize) -> MultimodalPrediction => { let branches = (0..num_futures).map(|_| MultimodalFutureBranch { step_detections: step_detections.clone(), step_frames: None }).collect(); MultimodalPrediction { branches, weights: None } };
+);
 
 mm_entry! {
     OracleMultimodalEntry, "oracle-multimodal",

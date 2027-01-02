@@ -10,37 +10,15 @@ use folo_core::{DType, Error as CoreError, Tensor, no_grad};
 use super::cpu::PAR_ELEMS_THRESHOLD;
 use super::sample_9pt_level;
 
-fn bits(t: &Tensor) -> Vec<u32> {
-    t.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect()
-}
-fn deep_copy(t: &Tensor) -> Tensor {
-    Tensor::from_vec(t.to_vec::<f32>().unwrap(), t.shape().clone()).unwrap()
-}
-fn copy_grads(f: &Tensor, px: &Tensor, py: &Tensor) -> (Tensor, Tensor, Tensor) {
-    (deep_copy(f).requires_grad_(), deep_copy(px).requires_grad_(), deep_copy(py).requires_grad_())
-}
-fn run_fifo<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static, msg: &str) -> R {
-    #[allow(deprecated)]
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).breadth_first().build().unwrap();
-    let (tx, rx) = mpsc::channel();
-    pool.spawn(move || {
-        let _ = tx.send(f());
-    });
-    rx.recv_timeout(Duration::from_secs(5)).expect(msg)
-}
-fn check_sib_grad(out: &Tensor, leaf: &Tensor) -> (bool, Option<Vec<f32>>) {
-    let req = out.requires_grad();
-    let g =
-        req.then(|| out.sum_all().unwrap().backward().unwrap().get(leaf).unwrap().to_vec::<f32>().unwrap());
-    (req, g)
-}
-fn scale_neg2(t: &Tensor) {
-    let _g = no_grad();
-    t.mul_scalar_assign(-2.0).unwrap();
-}
-fn f_sample(f: &Tensor, px: &Tensor, py: &Tensor, stride: u32, k: usize) -> Tensor {
-    sample_9pt_level(f, px, py, stride, k).unwrap()
-}
+crate::short_fns!(
+    fn bits(t: &Tensor) -> Vec<u32> => t.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect();
+    fn deep_copy(t: &Tensor) -> Tensor => Tensor::from_vec(t.to_vec::<f32>().unwrap(), t.shape().clone()).unwrap();
+    fn copy_grads(f: &Tensor, px: &Tensor, py: &Tensor) -> (Tensor, Tensor, Tensor) => (deep_copy(f).requires_grad_(), deep_copy(px).requires_grad_(), deep_copy(py).requires_grad_());
+    fn run_fifo<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static, msg: &str) -> R => { #[allow(deprecated)] let pool = rayon::ThreadPoolBuilder::new().num_threads(1).breadth_first().build().unwrap(); let (tx, rx) = mpsc::channel(); pool.spawn(move || { let _ = tx.send(f()); }); rx.recv_timeout(Duration::from_secs(5)).expect(msg) };
+    fn check_sib_grad(out: &Tensor, leaf: &Tensor) -> (bool, Option<Vec<f32>>) => { let req = out.requires_grad(); let g = req.then(|| out.sum_all().unwrap().backward().unwrap().get(leaf).unwrap().to_vec::<f32>().unwrap()); (req, g) };
+    fn scale_neg2(t: &Tensor) => { let _g = no_grad(); t.mul_scalar_assign(-2.0).unwrap(); };
+    fn f_sample(f: &Tensor, px: &Tensor, py: &Tensor, stride: u32, k: usize) -> Tensor => sample_9pt_level(f, px, py, stride, k).unwrap();
+);
 
 #[test]
 fn sample_9pt_cpu_fifo_queued_writer_concurrent_and_reverse_scale_many_no_deadlock() {

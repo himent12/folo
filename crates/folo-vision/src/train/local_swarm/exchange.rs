@@ -73,23 +73,10 @@ pub(super) struct State {
 }
 
 impl State {
-    fn new(world_size: usize) -> Self {
-        Self {
-            world_size,
-            next_round_for_rank: vec![0; world_size],
-            phases: vec![RankPhase::Idle; world_size],
-            detached: vec![false; world_size],
-            ..Self::default()
-        }
-    }
-
-    fn record_abort(&mut self, rank: Option<usize>, reason: String) {
-        if self.aborted.is_none() {
-            self.aborted = Some(reason);
-            self.first_abort_rank = rank;
-        }
-        self.phases.fill(RankPhase::Idle);
-    }
+    crate::short_fns!(
+        fn new(world_size: usize) -> Self => Self { world_size, next_round_for_rank: vec![0; world_size], phases: vec![RankPhase::Idle; world_size], detached: vec![false; world_size], ..Self::default() };
+        fn record_abort(&mut self, rank: Option<usize>, reason: String) => { if self.aborted.is_none() { self.aborted = Some(reason); self.first_abort_rank = rank; } self.phases.fill(RankPhase::Idle); };
+    );
 
     /// Returns `(other_epoch, rank)` if any follower is waiting at an unpublished epoch != `epoch`.
     fn mismatched_follower_epoch(&self, epoch: u32) -> Option<(u32, usize)> {
@@ -112,13 +99,9 @@ impl State {
         })
     }
 
-    /// Returns an unpublished leader boundary epoch != `epoch` that `rank` has not consumed yet.
-    fn mismatched_leader_epoch(&self, rank: usize, epoch: u32) -> Option<u32> {
-        self.epochs.iter().find_map(|(&e, entry)| {
-            (e != epoch && entry.leader_boundary.is_some() && entry.follower_scalers[rank].is_none())
-                .then_some(e)
-        })
-    }
+    crate::short_fns!(
+        fn mismatched_leader_epoch(&self, rank: usize, epoch: u32) -> Option<u32> => self.epochs.iter().find_map(|(&e, entry)| { (e != epoch && entry.leader_boundary.is_some() && entry.follower_scalers[rank].is_none()).then_some(e) }) => "Returns an unpublished leader boundary epoch != `epoch` that `rank` has not consumed yet.";
+    );
 }
 
 pub(super) struct Shared {
@@ -137,16 +120,10 @@ impl Shared {
         pub(super) fn notify_cancel(&self) => { let mut s = self.lock(); s.cancelled = true; self.cv.notify_all(); } => "Marks the group cancelled and wakes all waiters.";
     }
 
-    fn wait_poll<'a>(&self, guard: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
-        self.cv.wait_timeout(guard, STOP_POLL).unwrap_or_else(|e| e.into_inner()).0
-    }
-
-    fn fail(&self, state: &mut State, rank: Option<usize>, msg: String) -> Error {
-        state.record_abort(rank, msg.clone());
-        self.aborted_flag.store(true, Ordering::Release);
-        self.cv.notify_all();
-        Error::Failed(msg)
-    }
+    crate::short_fns!(
+        fn wait_poll<'a>(&self, guard: MutexGuard<'a, State>) -> MutexGuard<'a, State> => self.cv.wait_timeout(guard, STOP_POLL).unwrap_or_else(|e| e.into_inner()).0;
+        fn fail(&self, state: &mut State, rank: Option<usize>, msg: String) -> Error => { state.record_abort(rank, msg.clone()); self.aborted_flag.store(true, Ordering::Release); self.cv.notify_all(); Error::Failed(msg) };
+    );
 
     fn is_stopped(&self, state: &mut State, stop: &AtomicBool) -> Result<bool> {
         Self::check_aborted(state)?;
@@ -161,13 +138,9 @@ impl Shared {
         Ok(false)
     }
 
-    fn complete_epoch(state: &mut State, epoch: u32, world_size: usize) {
-        let entry = state.epochs.get_mut(&epoch).expect("present");
-        entry.completed_ranks += 1;
-        if entry.completed_ranks == world_size {
-            state.epochs.remove(&epoch);
-        }
-    }
+    crate::short_fns!(
+        fn complete_epoch(state: &mut State, epoch: u32, world_size: usize) => { let entry = state.epochs.get_mut(&epoch).expect("present"); entry.completed_ranks += 1; if entry.completed_ranks == world_size { state.epochs.remove(&epoch); } };
+    );
 }
 
 /// Lightweight handle to abort or wake a [`LocalExchange`] group without retaining any rank's
@@ -192,16 +165,9 @@ impl<'a> PanicAbortGuard<'a> {
 }
 
 impl Drop for PanicAbortGuard<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            let msg = if std::thread::panicking() {
-                format!("swarm worker {} panicked", self.rank + 1)
-            } else {
-                format!("swarm worker {} exited unexpectedly", self.rank + 1)
-            };
-            self.shared.abort_from(Some(self.rank), msg);
-        }
-    }
+    crate::short_fns!(
+        fn drop(&mut self) => if self.armed { let msg = if std::thread::panicking() { format!("swarm worker {} panicked", self.rank + 1) } else { format!("swarm worker {} exited unexpectedly", self.rank + 1) }; self.shared.abort_from(Some(self.rank), msg); };
+    );
 }
 
 /// One rank's handle to a zero-network, in-process synchronous local-SGD [`Exchange`].
@@ -217,18 +183,9 @@ pub struct LocalExchange {
 }
 
 impl LocalExchange {
-    /// Creates `world_size` synchronized in-process exchange handles (`ranks 0..world_size`).
-    pub fn group(world_size: usize) -> Result<Vec<Arc<Self>>> {
-        let max = folo_api::MAX_SWARM_SIZE as usize;
-        config_error_if!(
-            !(2..=max).contains(&world_size),
-            "local swarm size must be in 2..={max}, got {world_size}"
-        );
-        let shared = Shared::new(world_size);
-        Ok((0..world_size)
-            .map(|rank| Arc::new(Self { rank, world_size, shared: Arc::clone(&shared) }))
-            .collect())
-    }
+    crate::short_fns!(
+        pub fn group(world_size: usize) -> Result<Vec<Arc<Self>>> => { let max = folo_api::MAX_SWARM_SIZE as usize; config_error_if!(!(2..=max).contains(&world_size), "local swarm size must be in 2..={max}, got {world_size}"); let shared = Shared::new(world_size); Ok((0..world_size).map(|rank| Arc::new(Self { rank, world_size, shared: Arc::clone(&shared) })).collect()) } => "Creates `world_size` synchronized in-process exchange handles (`ranks 0..world_size`).";
+    );
 
     short_fns! {
         pub fn rank(&self) -> usize => self.rank => "Zero-based rank of this handle.";
@@ -259,40 +216,18 @@ impl LocalExchange {
         Ok(())
     }
 
-    #[cfg(test)]
-    fn wait_until(&self, mut ready: impl FnMut(&State) -> bool) {
-        let mut s = self.shared.lock();
-        while !ready(&s) && s.aborted.is_none() {
-            s = self.shared.wait_poll(s);
-        }
-    }
-
-    #[cfg(test)]
-    pub(in crate::train) fn wait_for_average_arrivals(&self, count: usize) {
-        self.wait_until(|s| s.current.as_ref().map_or(0, |c| c.arrived) >= count);
-    }
-
-    #[cfg(test)]
-    pub(in crate::train) fn wait_for_follower_finish(&self, epoch: u32, count: usize) {
-        self.wait_until(|s| s.epochs.get(&epoch).map_or(0, |e| e.followers_arrived) >= count);
-    }
-
-    #[cfg(test)]
-    pub(in crate::train) fn wait_for_leader_peer_scalers(&self, epoch: u32) {
-        self.wait_until(|s| s.phases[0] == RankPhase::PeerScalers(epoch));
-    }
+    crate::short_fns!(
+        #[cfg(test)] fn wait_until(&self, mut ready: impl FnMut(&State) -> bool) => { let mut s = self.shared.lock(); while !ready(&s) && s.aborted.is_none() { s = self.shared.wait_poll(s); } };
+        #[cfg(test)] pub(in crate::train) fn wait_for_average_arrivals(&self, count: usize) => { self.wait_until(|s| s.current.as_ref().map_or(0, |c| c.arrived) >= count); };
+        #[cfg(test)] pub(in crate::train) fn wait_for_follower_finish(&self, epoch: u32, count: usize) => { self.wait_until(|s| s.epochs.get(&epoch).map_or(0, |e| e.followers_arrived) >= count); };
+        #[cfg(test)] pub(in crate::train) fn wait_for_leader_peer_scalers(&self, epoch: u32) => { self.wait_until(|s| s.phases[0] == RankPhase::PeerScalers(epoch)); };
+    );
 }
 
 impl Drop for LocalExchange {
-    fn drop(&mut self) {
-        let mut s = self.shared.lock();
-        s.detached[self.rank] = true;
-        if std::thread::panicking() {
-            s.record_abort(Some(self.rank), format!("swarm worker {} panicked", self.rank + 1));
-            self.shared.aborted_flag.store(true, Ordering::Release);
-        }
-        self.shared.cv.notify_all();
-    }
+    crate::short_fns!(
+        fn drop(&mut self) => { let mut s = self.shared.lock(); s.detached[self.rank] = true; if std::thread::panicking() { s.record_abort(Some(self.rank), format!("swarm worker {} panicked", self.rank + 1)); self.shared.aborted_flag.store(true, Ordering::Release); } self.shared.cv.notify_all(); };
+    );
 }
 
 macro_rules! fail {
@@ -307,13 +242,10 @@ macro_rules! fail {
 }
 
 impl Exchange for LocalExchange {
-    fn is_aborted(&self) -> bool {
-        self.shared.aborted_flag.load(Ordering::Acquire)
-    }
-
-    fn abort_reason(&self) -> Option<String> {
-        self.shared.lock().aborted.clone()
-    }
+    crate::short_fns!(
+        fn is_aborted(&self) -> bool => self.shared.aborted_flag.load(Ordering::Acquire);
+        fn abort_reason(&self) -> Option<String> => self.shared.lock().aborted.clone();
+    );
 
     fn average(&self, block: Block, values: &mut [f32], stop: &AtomicBool) -> Result<()> {
         let w = self.rank + 1;

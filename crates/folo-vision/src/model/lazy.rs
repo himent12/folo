@@ -22,64 +22,25 @@ use super::predict::{
 };
 use crate::nms::{Candidate, Detection, DflInputs, NmsConfig, class_allowed};
 
-/// One image's candidates from [`FoloModel::predict_candidates`], in anchor order.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct ImageCandidates {
-    /// The candidates that [`FoloModel::finish_candidates`] can keep, with their boxes.
-    pub cands: Vec<Candidate>,
-    /// With DFL evidence fusion (`NmsConfig::fusion.wants_side_precision()`, i.e. `Dfl` or `Sebf`, on an `o2m`
-    /// head): each candidate's side precisions, parallel to `cands`, the dense path's bit for bit. `None` otherwise.
-    pub precisions: Option<Vec<[f32; 4]>>,
-    /// With DFL consensus scoring (`NmsConfig::score == ScoreRule::DflConsensus`, an `o2m` head): each candidate's
-    /// scale-free bin precisions, parallel to `cands`, the dense path's bit for bit. `None` otherwise.
-    pub bin_precisions: Option<Vec<[f32; 4]>>,
-    /// For an `o2m` head with a score rule that requests DFL entropy, each
-    /// candidate's mean 4-side DFL Shannon entropy in nats, parallel to `cands`. `None` otherwise.
-    pub entropies: Option<Vec<f32>>,
-    /// For an `o2m` head with a score rule that requests strides, this holds
-    /// each candidate's anchor stride in input pixels, parallel to `cands`. `None` otherwise.
-    pub strides: Option<Vec<f32>>,
+crate::pub_structs! {
+    /// One image's candidates from [`FoloModel::predict_candidates`], in anchor order.
+    #[derive(Debug, Clone, Default, PartialEq)]
+    pub struct ImageCandidates {
+        pub cands: Vec<Candidate> => "The candidates that [`FoloModel::finish_candidates`] can keep, with their boxes.",
+        pub precisions: Option<Vec<[f32; 4]>> => "With DFL evidence fusion (`NmsConfig::fusion.wants_side_precision()`, i.e. `Dfl` or `Sebf`, on an `o2m`\nhead): each candidate's side precisions, parallel to `cands`, the dense path's bit for bit. `None` otherwise.",
+        pub bin_precisions: Option<Vec<[f32; 4]>> => "With DFL consensus scoring (`NmsConfig::score == ScoreRule::DflConsensus`, an `o2m` head): each candidate's\nscale-free bin precisions, parallel to `cands`, the dense path's bit for bit. `None` otherwise.",
+        pub entropies: Option<Vec<f32>> => "For an `o2m` head with a score rule that requests DFL entropy, each\ncandidate's mean 4-side DFL Shannon entropy in nats, parallel to `cands`. `None` otherwise.",
+        pub strides: Option<Vec<f32>> => "For an `o2m` head with a score rule that requests strides, this holds\neach candidate's anchor stride in input pixels, parallel to `cands`. `None` otherwise.",
+    }
 }
 
 impl ImageCandidates {
-    pub(crate) fn with_capacity(cap: usize, wants: DflWants, want_strides: bool) -> Self {
-        ImageCandidates {
-            cands: Vec::with_capacity(cap),
-            precisions: wants.side.then(|| Vec::with_capacity(cap)),
-            bin_precisions: wants.bin.then(|| Vec::with_capacity(cap)),
-            entropies: wants.ent.then(|| Vec::with_capacity(cap)),
-            strides: want_strides.then(|| Vec::with_capacity(cap)),
-        }
-    }
-
-    pub(crate) fn empty(wants: DflWants, want_strides: bool) -> Self {
-        Self::with_capacity(0, wants, want_strides)
-    }
-
-    pub(crate) fn push_cand(
-        &mut self,
-        cand: Candidate,
-        p: Option<[f32; 4]>,
-        bp: Option<[f32; 4]>,
-        ent: Option<f32>,
-        stride: f32,
-    ) {
-        self.cands.push(cand);
-        self.precisions.iter_mut().zip(p).for_each(|(v, x)| v.push(x));
-        self.bin_precisions.iter_mut().zip(bp).for_each(|(v, x)| v.push(x));
-        self.entropies.iter_mut().zip(ent).for_each(|(v, x)| v.push(x));
-        if let Some(sv) = self.strides.as_mut() {
-            sv.push(stride);
-        }
-    }
-
-    pub(crate) fn extend_from(&mut self, other: ImageCandidates) {
-        self.cands.extend(other.cands);
-        self.precisions.iter_mut().zip(other.precisions).for_each(|(a, b)| a.extend(b));
-        self.bin_precisions.iter_mut().zip(other.bin_precisions).for_each(|(a, b)| a.extend(b));
-        self.entropies.iter_mut().zip(other.entropies).for_each(|(a, b)| a.extend(b));
-        self.strides.iter_mut().zip(other.strides).for_each(|(a, b)| a.extend(b));
-    }
+    crate::short_fns!(
+        pub(crate) fn with_capacity(cap: usize, wants: DflWants, want_strides: bool) -> Self => ImageCandidates { cands: Vec::with_capacity(cap), precisions: wants.side.then(|| Vec::with_capacity(cap)), bin_precisions: wants.bin.then(|| Vec::with_capacity(cap)), entropies: wants.ent.then(|| Vec::with_capacity(cap)), strides: want_strides.then(|| Vec::with_capacity(cap)), };
+        pub(crate) fn empty(wants: DflWants, want_strides: bool) -> Self => Self::with_capacity(0, wants, want_strides);
+        pub(crate) fn push_cand(&mut self, cand: Candidate, p: Option<[f32; 4]>, bp: Option<[f32; 4]>, ent: Option<f32>, stride: f32,) => { self.cands.push(cand); self.precisions.iter_mut().zip(p).for_each(|(v, x)| v.push(x)); self.bin_precisions.iter_mut().zip(bp).for_each(|(v, x)| v.push(x)); self.entropies.iter_mut().zip(ent).for_each(|(v, x)| v.push(x)); if let Some(sv) = self.strides.as_mut() { sv.push(stride); } };
+        pub(crate) fn extend_from(&mut self, other: ImageCandidates) => { self.cands.extend(other.cands); self.precisions.iter_mut().zip(other.precisions).for_each(|(a, b)| a.extend(b)); self.bin_precisions.iter_mut().zip(other.bin_precisions).for_each(|(a, b)| a.extend(b)); self.entropies.iter_mut().zip(other.entropies).for_each(|(a, b)| a.extend(b)); self.strides.iter_mut().zip(other.strides).for_each(|(a, b)| a.extend(b)); };
+    );
 
     /// Populate `precisions`, `bin_precisions`, and `entropies` from a `[ch, cols]` device DFL-stats slice.
     pub(crate) fn fill_stats_from_moments(
@@ -109,25 +70,10 @@ impl ImageCandidates {
         Ok(())
     }
 
-    pub(crate) fn finish(&self, mode: HeadMode, nms: &NmsConfig) -> Vec<Detection> {
-        self.finish_with_iou_logits(mode, nms, None)
-    }
-
-    pub(crate) fn finish_with_iou_logits(
-        &self,
-        mode: HeadMode,
-        nms: &NmsConfig,
-        iou_logits: Option<&[f32]>,
-    ) -> Vec<Detection> {
-        let dfl = DflInputs {
-            precision: self.precisions.as_deref(),
-            bin_precision: self.bin_precisions.as_deref(),
-            entropy: self.entropies.as_deref(),
-            strides: self.strides.as_deref(),
-            iou_logits,
-        };
-        finish_candidates(mode, &self.cands, dfl, nms)
-    }
+    crate::short_fns!(
+        pub(crate) fn finish(&self, mode: HeadMode, nms: &NmsConfig) -> Vec<Detection> => self.finish_with_iou_logits(mode, nms, None);
+        pub(crate) fn finish_with_iou_logits(&self, mode: HeadMode, nms: &NmsConfig, iou_logits: Option<&[f32]>,) -> Vec<Detection> => { let dfl = DflInputs { precision: self.precisions.as_deref(), bin_precision: self.bin_precisions.as_deref(), entropy: self.entropies.as_deref(), strides: self.strides.as_deref(), iou_logits, }; finish_candidates(mode, &self.cands, dfl, nms) };
+    );
 
     /// The levels all carry the same requested fields, including for empty images.
     /// Keep their anchor order and move each image's first nonempty buffers into the result.
@@ -155,21 +101,9 @@ impl ImageCandidates {
     }
 }
 
-/// Extract per-image single-label candidates from one level's `[B, nc, h, w]` class logits map.
-pub(crate) fn extract_cls_candidates(
-    cls: &Tensor,
-    b: usize,
-    a: usize,
-    nc: usize,
-    conf: f32,
-) -> Result<Vec<Vec<Found>>> {
-    if a == 0 || nc == 0 {
-        return Ok(vec![Vec::new(); b]);
-    }
-    Ok(cls.with_f32_slice(|cl| {
-        (0..b).into_par_iter().map(|i| level_candidates(&cl[i * nc * a..(i + 1) * nc * a], a, conf)).collect()
-    })?)
-}
+crate::short_fns!(
+    pub(crate) fn extract_cls_candidates(cls: &Tensor, b: usize, a: usize, nc: usize, conf: f32,) -> Result<Vec<Vec<Found>>> => { if a == 0 || nc == 0 { return Ok(vec![Vec::new(); b]); } Ok(cls.with_f32_slice(|cl| { (0..b).into_par_iter().map(|i| level_candidates(&cl[i * nc * a..(i + 1) * nc * a], a, conf)).collect() })?) } => "Extract per-image single-label candidates from one level's `[B, nc, h, w]` class logits map.";
+);
 
 /// Shared CPU candidate-first pipeline over 3 feature levels for both `FoloModel` and `FoloV2Model`.
 pub(crate) fn predict_candidates_cpu_levels(
@@ -371,12 +305,9 @@ pub(crate) fn run_box_branch_at(
     })?)
 }
 
-/// `c` (a fused `Conv` block) at the output sites `at` ([`Tensor::conv2d_act_at_tiles`]).
-fn conv_at(c: &ConvBnAct, x: &Tensor, at: &Tensor) -> Result<Tensor> {
-    debug_assert!(c.is_fused(), "candidate-first prediction needs a fused model");
-    let p = c.conv.config().params();
-    Ok(x.conv2d_act_at_tiles(&c.conv.weight, c.conv.bias.as_ref(), &p, c.act.unary_op(), at)?)
-}
+crate::short_fns!(
+    fn conv_at(c: &ConvBnAct, x: &Tensor, at: &Tensor) -> Result<Tensor> => { debug_assert!(c.is_fused(), "candidate-first prediction needs a fused model"); let p = c.conv.config().params(); Ok(x.conv2d_act_at_tiles(&c.conv.weight, c.conv.bias.as_ref(), &p, c.act.unary_op(), at)?) } => "`c` (a fused `Conv` block) at the output sites `at` ([`Tensor::conv2d_act_at_tiles`]).";
+);
 
 /// The single-label candidates of one image's level map `cl` (`[nc, a]`), in anchor order, in blocks of
 /// [`CPU_DECODE_BLOCK`] anchors on the rayon pool (the dense path's split, so the same result).
@@ -459,18 +390,9 @@ pub(super) fn needing_boxes(
 }
 
 impl FoloModel {
-    /// Whether [`FoloModel::predict_candidates`] serves an input on `device` with the settings `nms`: a fused
-    /// model in eval mode, on the CPU in `F32` or on a GPU (excluding DX12 software adapters where WARP crashes
-    /// in site kernels), single-label (multi-label validation at `conf = 0.001` passes thousands of anchors per
-    /// image and stays on the dense path).
-    pub fn candidates_first_applies(&self, device: Device, nms: &NmsConfig) -> bool {
-        self.fused
-            && !self.is_training()
-            && !nms.multi_label
-            && !nms.has_iou_rank_table()
-            && !super::lazy_gpu::is_dx12_software_adapter(device)
-            && (!device.is_cpu() || self.dtype() == DType::F32)
-    }
+    crate::short_fns!(
+        pub fn candidates_first_applies(&self, device: Device, nms: &NmsConfig) -> bool => self.fused && !self.is_training() && !nms.multi_label && !nms.has_iou_rank_table() && !super::lazy_gpu::is_dx12_software_adapter(device) && (!device.is_cpu() || self.dtype() == DType::F32) => "Whether [`FoloModel::predict_candidates`] serves an input on `device` with the settings `nms`: a fused\nmodel in eval mode, on the CPU in `F32` or on a GPU (excluding DX12 software adapters where WARP crashes\nin site kernels), single-label (multi-label validation at `conf = 0.001` passes thousands of anchors per\nimage and stays on the dense path).";
+    );
 
     /// Select and decode candidates from the three feature pyramid levels.
     pub(super) fn predict_candidates_from_features(
@@ -699,22 +621,11 @@ mod tests {
         assert_eq!(ImageCandidates::merge_levels(levels, 2), want);
     }
 
-    fn box_bits(b: &crate::boxes::Xyxy) -> [u32; 4] {
-        [b.x1, b.y1, b.x2, b.y2].map(f32::to_bits)
-    }
-
-    fn make_fused_n(rng: &mut Rng) -> FoloModel {
-        let mut m = FoloModel::with_rng(ModelConfig::new("n", 3).unwrap(), rng).unwrap();
-        m.fuse().unwrap();
-        m
-    }
-
-    fn pts_need(pts: &[(usize, usize)], w: usize) -> Vec<Found> {
-        let mut v: Vec<u32> = pts.iter().map(|&(y, x)| (y * w + x) as u32).collect();
-        v.sort_unstable();
-        v.dedup();
-        v.into_iter().map(|j| (j, 0, 1.0)).collect()
-    }
+    crate::short_fns!(
+        fn box_bits(b: &crate::boxes::Xyxy) -> [u32; 4] => [b.x1, b.y1, b.x2, b.y2].map(f32::to_bits);
+        fn make_fused_n(rng: &mut Rng) -> FoloModel => { let mut m = FoloModel::with_rng(ModelConfig::new("n", 3).unwrap(), rng).unwrap(); m.fuse().unwrap(); m };
+        fn pts_need(pts: &[(usize, usize)], w: usize) -> Vec<Found> => { let mut v: Vec<u32> = pts.iter().map(|&(y, x)| (y * w + x) as u32).collect(); v.sort_unstable(); v.dedup(); v.into_iter().map(|j| (j, 0, 1.0)).collect() };
+    );
 
     #[test]
     fn isolated_sites_get_the_dense_boxes() {

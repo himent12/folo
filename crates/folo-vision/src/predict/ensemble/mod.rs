@@ -101,23 +101,11 @@ struct Membership {
 }
 
 impl Membership {
-    fn class_id(&self, class: u32) -> u32 {
-        self.class_ids.as_ref().map_or(class, |ids| ids[class as usize])
-    }
-
-    /// Whether the model reports its class `class` under the settings of the ensemble.
-    fn looks_for(&self, class: u32, cfg: &EnsembleConfig) -> bool {
-        self.own.classes.as_ref().is_none_or(|c| c.contains(&class)) && cfg.keeps_class(self.class_id(class))
-    }
-
-    fn settings(&self, cfg: &EnsembleConfig, num_classes: u32) -> PredictConfig {
-        let filtered = self.own.classes.is_some() || cfg.classes.is_some();
-        PredictConfig {
-            classes: filtered.then(|| (0..num_classes).filter(|&c| self.looks_for(c, cfg)).collect()),
-            agnostic: self.own.agnostic || cfg.agnostic,
-            ..self.own.clone()
-        }
-    }
+    crate::short_fns!(
+        fn class_id(&self, class: u32) -> u32 => self.class_ids.as_ref().map_or(class, |ids| ids[class as usize]);
+        fn looks_for(&self, class: u32, cfg: &EnsembleConfig) -> bool => self.own.classes.as_ref().is_none_or(|c| c.contains(&class)) && cfg.keeps_class(self.class_id(class)) => "Whether the model reports its class `class` under the settings of the ensemble.";
+        fn settings(&self, cfg: &EnsembleConfig, num_classes: u32) -> PredictConfig => { let filtered = self.own.classes.is_some() || cfg.classes.is_some(); PredictConfig { classes: filtered.then(|| (0..num_classes).filter(|&c| self.looks_for(c, cfg)).collect()), agnostic: self.own.agnostic || cfg.agnostic, ..self.own.clone() } };
+    );
 }
 
 /// Runs several detectors on the same image and fuses what they find.
@@ -148,22 +136,9 @@ pub struct EnsemblePredictor {
 }
 
 impl EnsemblePredictor {
-    /// An ensemble of `models`, which must detect the same classes. Their order may differ: classes are matched by
-    /// name, and the first model gives the ids. One model alone keeps its detections as they are.
-    pub fn new(models: Vec<Predictor>, cfg: EnsembleConfig) -> Result<Self> {
-        let memberships = models
-            .iter()
-            .enumerate()
-            .map(|(i, model)| {
-                let class_ids = match_classes(&models[0], model, i + 1)?;
-                Ok(Membership { own: model.config().clone(), class_ids })
-            })
-            .collect::<Result<_>>()?;
-        let mut ensemble =
-            Self { models, memberships, class_weights: Vec::new(), cfg: EnsembleConfig::default() };
-        ensemble.set_config(cfg)?;
-        Ok(ensemble)
-    }
+    crate::short_fns!(
+        pub fn new(models: Vec<Predictor>, cfg: EnsembleConfig) -> Result<Self> => { let memberships = models.iter().enumerate().map(|(i, model)| { let class_ids = match_classes(&models[0], model, i + 1)?; Ok(Membership { own: model.config().clone(), class_ids }) }).collect::<Result<_>>()?; let mut ensemble = Self { models, memberships, class_weights: Vec::new(), cfg: EnsembleConfig::default() }; ensemble.set_config(cfg)?; Ok(ensemble) } => "An ensemble of `models`, which must detect the same classes. Their order may differ: classes are matched by\nname, and the first model gives the ids. One model alone keeps its detections as they are.";
+    );
 
     crate::short_fns! {
         pub fn models(&self) -> &[Predictor] => &self.models => "The models, in order, with the settings the ensemble runs them with.";

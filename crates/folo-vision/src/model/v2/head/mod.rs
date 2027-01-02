@@ -114,27 +114,11 @@ impl LazyAlignHead {
         Ok(head)
     }
 
-    /// Attach a weight-shared [`LoopedFdrHead`] with `loops >= 1` refinement iterations (`0` is a no-op).
-    pub fn with_fdr(self, loops: usize, init_ctx: &mut Init) -> Result<Self> {
-        self.with_fdr_cls_ctx(loops, false, init_ctx)
-    }
-
-    /// Attach a weight-shared [`LoopedFdrHead`] with `loops >= 1` and optional classification-feature context.
-    pub fn with_fdr_cls_ctx(self, loops: usize, fdr_cls_ctx: bool, init_ctx: &mut Init) -> Result<Self> {
-        self.with_fdr_options(loops, fdr_cls_ctx, false, init_ctx)
-    }
-
-    /// Attach a weight-shared [`LoopedFdrHead`] with `loops >= 1`, optional classification-feature context,
-    /// and optional differentiable 4-edge bilinear feature sampling.
-    pub fn with_fdr_options(
-        self,
-        loops: usize,
-        fdr_cls_ctx: bool,
-        fdr_edge_sample: bool,
-        init_ctx: &mut Init,
-    ) -> Result<Self> {
-        self.build_fdr(loops, fdr_cls_ctx, fdr_edge_sample, &mut init_ctx.layers())
-    }
+    crate::short_fns!(
+        pub fn with_fdr(self, loops: usize, init_ctx: &mut Init) -> Result<Self> => self.with_fdr_cls_ctx(loops, false, init_ctx) => "Attach a weight-shared [`LoopedFdrHead`] with `loops >= 1` refinement iterations (`0` is a no-op).";
+        pub fn with_fdr_cls_ctx(self, loops: usize, fdr_cls_ctx: bool, init_ctx: &mut Init) -> Result<Self> => self.with_fdr_options(loops, fdr_cls_ctx, false, init_ctx) => "Attach a weight-shared [`LoopedFdrHead`] with `loops >= 1` and optional classification-feature context.";
+        pub fn with_fdr_options(self, loops: usize, fdr_cls_ctx: bool, fdr_edge_sample: bool, init_ctx: &mut Init,) -> Result<Self> => self.build_fdr(loops, fdr_cls_ctx, fdr_edge_sample, &mut init_ctx.layers()) => "Attach a weight-shared [`LoopedFdrHead`] with `loops >= 1`, optional classification-feature context,\nand optional differentiable 4-edge bilinear feature sampling.";
+    );
 
     pub(super) fn build_fdr(
         mut self,
@@ -159,36 +143,10 @@ impl LazyAlignHead {
         Ok(self)
     }
 
-    /// Attach a [`SparseQueryRefiner`] (`head.sparse.*`) when `k > 0` (`k == 0` is a no-op).
-    #[allow(clippy::too_many_arguments)]
-    pub fn with_sparse(
-        self,
-        in_channels: [usize; 3],
-        strides: [u32; 3],
-        k: usize,
-        layers: usize,
-        d_q: usize,
-        dfl_margin: u32,
-        init_ctx: &mut Init,
-    ) -> Result<Self> {
-        self.with_sparse_options(in_channels, strides, k, layers, false, d_q, dfl_margin, init_ctx)
-    }
-
-    /// Attach a [`SparseQueryRefiner`] (`head.sparse.*`) with optional iterative per-layer box re-sampling.
-    #[allow(clippy::too_many_arguments)]
-    pub fn with_sparse_options(
-        self,
-        in_channels: [usize; 3],
-        strides: [u32; 3],
-        k: usize,
-        layers: usize,
-        iterative: bool,
-        d_q: usize,
-        dfl_margin: u32,
-        init_ctx: &mut Init,
-    ) -> Result<Self> {
-        self.build_sparse(in_channels, strides, k, layers, iterative, d_q, dfl_margin, &mut init_ctx.layers())
-    }
+    crate::short_fns!(
+        #[allow(clippy::too_many_arguments)] pub fn with_sparse(self, in_channels: [usize; 3], strides: [u32; 3], k: usize, layers: usize, d_q: usize, dfl_margin: u32, init_ctx: &mut Init,) -> Result<Self> => self.with_sparse_options(in_channels, strides, k, layers, false, d_q, dfl_margin, init_ctx) => "Attach a [`SparseQueryRefiner`] (`head.sparse.*`) when `k > 0` (`k == 0` is a no-op).";
+        #[allow(clippy::too_many_arguments)] pub fn with_sparse_options(self, in_channels: [usize; 3], strides: [u32; 3], k: usize, layers: usize, iterative: bool, d_q: usize, dfl_margin: u32, init_ctx: &mut Init,) -> Result<Self> => self.build_sparse(in_channels, strides, k, layers, iterative, d_q, dfl_margin, &mut init_ctx.layers()) => "Attach a [`SparseQueryRefiner`] (`head.sparse.*`) with optional iterative per-layer box re-sampling.";
+    );
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn build_sparse(
@@ -244,15 +202,9 @@ impl LazyAlignHead {
         Ok(())
     }
 
-    fn flatten_4d(t: &Tensor, want: [usize; 4], name: &str) -> Result<Tensor> {
-        if t.dims() != want {
-            return Err(Error::Invalid(format!(
-                "LazyAlignHead: {name} expected shape {want:?}, got {:?}",
-                t.dims()
-            )));
-        }
-        Ok(t.reshape([want[0], want[1], want[2] * want[3]])?)
-    }
+    crate::short_fns!(
+        fn flatten_4d(t: &Tensor, want: [usize; 4], name: &str) -> Result<Tensor> => { if t.dims() != want { return Err(Error::Invalid(format!("LazyAlignHead: {name} expected shape {want:?}, got {:?}", t.dims()))); } Ok(t.reshape([want[0], want[1], want[2] * want[3]])?) };
+    );
 
     fn run_box_level(
         &self,
@@ -277,69 +229,13 @@ impl LazyAlignHead {
         ))
     }
 
-    fn cat_box_iou(
-        &self,
-        box_outs: Vec<(Tensor, Option<Tensor>)>,
-        with_iou: bool,
-    ) -> Result<(Tensor, Option<Tensor>)> {
-        let (boxes, ious): (Vec<_>, Vec<_>) = box_outs.into_iter().unzip();
-        let box_raw = Tensor::cat(&boxes, 2)?;
-        let iou_raw = if with_iou && self.has_iou_head {
-            let ious: Vec<Tensor> = ious.into_iter().map(|t| t.expect("iou_out")).collect();
-            Some(Tensor::cat(&ious, 2)?)
-        } else {
-            None
-        };
-        Ok((box_raw, iou_raw))
-    }
-
-    pub(super) fn forward_cls_level_with_feat(
-        &self,
-        l: usize,
-        x: &Tensor,
-        o2o: bool,
-    ) -> Result<(Tensor, Tensor)> {
-        match o2o.then_some(self.o2o_cls.as_deref()).flatten() {
-            Some(ol) => ol[l].forward_o2o_cls_with_feat(x),
-            None => self.levels[l].cls_branch.forward_with_feat(x),
-        }
-    }
-
-    /// Compute one classification level and optionally return its features.
-    pub(super) fn forward_cls_level_opt_feat(
-        &self,
-        l: usize,
-        x: &Tensor,
-        o2o: bool,
-        want_feat: bool,
-    ) -> Result<(Tensor, Option<Tensor>)> {
-        if want_feat {
-            let (c, f) = self.forward_cls_level_with_feat(l, x, o2o)?;
-            Ok((c, Some(f)))
-        } else {
-            Ok((self.forward_cls_level(l, x, o2o)?, None))
-        }
-    }
-
-    pub(super) fn forward_cls_level(&self, l: usize, x: &Tensor, o2o: bool) -> Result<Tensor> {
-        match o2o.then_some(self.o2o_cls.as_deref()).flatten() {
-            Some(ol) => ol[l].forward_o2o_cls(x),
-            None => self.levels[l].cls_branch.forward(x),
-        }
-    }
-
-    fn run_box_cls_levels<B: Send, C: Send>(
-        modes: Option<ForwardModes>,
-        run_box: impl Fn(usize) -> Result<B> + Sync,
-        run_cls: impl Fn(usize) -> Result<C> + Sync,
-    ) -> Result<(Vec<B>, Vec<C>)> {
-        let (b, c) = if modes.is_some() {
-            rayon::join(|| run_branches(modes, 3, &run_box), || run_branches(modes, 3, &run_cls))
-        } else {
-            (run_branches(None, 3, run_box), run_branches(None, 3, run_cls))
-        };
-        Ok((b?, c?))
-    }
+    crate::short_fns!(
+        fn cat_box_iou(&self, box_outs: Vec<(Tensor, Option<Tensor>)>, with_iou: bool,) -> Result<(Tensor, Option<Tensor>)> => { let (boxes, ious): (Vec<_>, Vec<_>) = box_outs.into_iter().unzip(); let box_raw = Tensor::cat(&boxes, 2)?; let iou_raw = if with_iou && self.has_iou_head { let ious: Vec<Tensor> = ious.into_iter().map(|t| t.expect("iou_out")).collect(); Some(Tensor::cat(&ious, 2)?) } else { None }; Ok((box_raw, iou_raw)) };
+        pub(super) fn forward_cls_level_with_feat(&self, l: usize, x: &Tensor, o2o: bool,) -> Result<(Tensor, Tensor)> => match o2o.then_some(self.o2o_cls.as_deref()).flatten() { Some(ol) => ol[l].forward_o2o_cls_with_feat(x), None => self.levels[l].cls_branch.forward_with_feat(x), };
+        pub(super) fn forward_cls_level_opt_feat(&self, l: usize, x: &Tensor, o2o: bool, want_feat: bool,) -> Result<(Tensor, Option<Tensor>)> => if want_feat { let (c, f) = self.forward_cls_level_with_feat(l, x, o2o)?; Ok((c, Some(f))) } else { Ok((self.forward_cls_level(l, x, o2o)?, None)) } => "Compute one classification level and optionally return its features.";
+        pub(super) fn forward_cls_level(&self, l: usize, x: &Tensor, o2o: bool) -> Result<Tensor> => match o2o.then_some(self.o2o_cls.as_deref()).flatten() { Some(ol) => ol[l].forward_o2o_cls(x), None => self.levels[l].cls_branch.forward(x), };
+        fn run_box_cls_levels<B: Send, C: Send>(modes: Option<ForwardModes>, run_box: impl Fn(usize) -> Result<B> + Sync, run_cls: impl Fn(usize) -> Result<C> + Sync,) -> Result<(Vec<B>, Vec<C>)> => { let (b, c) = if modes.is_some() { rayon::join(|| run_branches(modes, 3, &run_box), || run_branches(modes, 3, &run_cls)) } else { (run_branches(None, 3, run_box), run_branches(None, 3, run_cls)) }; Ok((b?, c?)) };
+    );
 
     /// One-to-many raw outputs: `(box_raw [B, 4·reg_max, A], cls_raw [B, nc, A], iou_raw Option<[B, 1, A]>)`.
     pub fn forward(&self, feats: [&Tensor; 3]) -> Result<(Tensor, Tensor, Option<Tensor>)> {
@@ -435,15 +331,9 @@ impl LazyAlignHead {
         self.cat_refined_levels(per_level, if record_aux { fdr.loops } else { 0 })
     }
 
-    /// One-to-many raw outputs plus [`CrossKdFeatures`] (`box.conv0` and `cls.align` outputs at all 3 levels)
-    /// with zero redundant compute.
-    pub fn forward_with_cross_features(
-        &self,
-        feats: [&Tensor; 3],
-    ) -> Result<(Tensor, Tensor, Option<Tensor>, CrossKdFeatures)> {
-        let (bx, cx, ix, _, cross) = self.forward_with_cross_features_and_aux(feats, false)?;
-        Ok((bx, cx, ix, cross))
-    }
+    crate::short_fns!(
+        pub fn forward_with_cross_features(&self, feats: [&Tensor; 3],) -> Result<(Tensor, Tensor, Option<Tensor>, CrossKdFeatures)> => { let (bx, cx, ix, _, cross) = self.forward_with_cross_features_and_aux(feats, false)?; Ok((bx, cx, ix, cross)) } => "One-to-many raw outputs plus [`CrossKdFeatures`] (`box.conv0` and `cls.align` outputs at all 3 levels)\nwith zero redundant compute.";
+    );
 
     /// Like [`LazyAlignHead::forward_with_cross_features`], also returning intermediate Looped-FDR
     /// `aux_box_raw` logits when `record_aux && self.fdr.is_some()`.

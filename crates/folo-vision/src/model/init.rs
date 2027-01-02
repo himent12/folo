@@ -59,18 +59,10 @@ impl LayerInit<'_> {
         }
     }
 
-    /// Whether the tensors come from a fused file, which holds folded scales inside its convolutions.
-    pub(super) fn is_fused_load(&self) -> bool {
-        matches!(self, Self::Load { fused: true, .. })
-    }
-
-    pub(super) fn batch_norm(&self, c: usize) -> BatchNorm2d {
-        let (eps, momentum) = match self {
-            Self::Seeded(i) => (i.bn_eps, i.bn_momentum),
-            Self::Load { config: c, .. } | Self::Ema(c) => (c.bn_eps, c.bn_momentum),
-        };
-        BatchNorm2d::with_options(c, eps, momentum)
-    }
+    crate::short_fns!(
+        pub(super) fn is_fused_load(&self) -> bool => matches!(self, Self::Load { fused: true, .. }) => "Whether the tensors come from a fused file, which holds folded scales inside its convolutions.";
+        pub(super) fn batch_norm(&self, c: usize) -> BatchNorm2d => { let (eps, momentum) = match self { Self::Seeded(i) => (i.bn_eps, i.bn_momentum), Self::Load { config: c, .. } | Self::Ema(c) => (c.bn_eps, c.bn_momentum), }; BatchNorm2d::with_options(c, eps, momentum) };
+    );
 
     pub(super) fn conv_with(
         &mut self,
@@ -97,35 +89,10 @@ impl LayerInit<'_> {
         pub(super) fn conv(&mut self, c1: usize, c2: usize, k: usize, s: usize) -> ConvBnAct => self.conv_with(c1, c2, k, s, 1, Activation::Silu) => "`Conv(c1→c2, k, s)` with SiLU.";
         pub(super) fn linear(&mut self, inputs: usize, outputs: usize) -> Linear => self.linear_with_bias(inputs, outputs, true) => "Linear layer with bias.";
         pub(super) fn linear_no_bias(&mut self, inputs: usize, outputs: usize) -> Linear => self.linear_with_bias(inputs, outputs, false) => "Linear layer without bias.";
+        fn empty_conv(&self, cfg: Conv2dConfig, requires_grad: bool) -> Conv2d => { let empty = |shape: &[usize]| { let t = self.empty(shape); t.set_requires_grad(requires_grad); t }; let weight = empty(&cfg.weight_shape()); let bias = cfg.bias.then(|| empty(&[cfg.out_channels])); Conv2d::from_tensors(cfg, weight, bias).expect("validated detector convolution") };
+        pub(super) fn conv2d(&mut self, cfg: Conv2dConfig) -> Conv2d => match self { Self::Seeded(i) => Conv2d::new(cfg, i.rng), Self::Load { .. } | Self::Ema(_) => self.empty_conv(cfg, true), };
+        fn linear_with_bias(&mut self, inputs: usize, outputs: usize, bias: bool) -> Linear => match self { Self::Seeded(i) => Linear::new(inputs, outputs, bias, i.rng), Self::Load { .. } | Self::Ema(_) => Linear { weight: self.empty([outputs, inputs]).requires_grad_(), bias: bias.then(|| self.empty([outputs]).requires_grad_()), }, };
     );
-
-    fn empty_conv(&self, cfg: Conv2dConfig, requires_grad: bool) -> Conv2d {
-        let empty = |shape: &[usize]| {
-            let t = self.empty(shape);
-            t.set_requires_grad(requires_grad);
-            t
-        };
-        let weight = empty(&cfg.weight_shape());
-        let bias = cfg.bias.then(|| empty(&[cfg.out_channels]));
-        Conv2d::from_tensors(cfg, weight, bias).expect("validated detector convolution")
-    }
-
-    pub(super) fn conv2d(&mut self, cfg: Conv2dConfig) -> Conv2d {
-        match self {
-            Self::Seeded(i) => Conv2d::new(cfg, i.rng),
-            Self::Load { .. } | Self::Ema(_) => self.empty_conv(cfg, true),
-        }
-    }
-
-    fn linear_with_bias(&mut self, inputs: usize, outputs: usize, bias: bool) -> Linear {
-        match self {
-            Self::Seeded(i) => Linear::new(inputs, outputs, bias, i.rng),
-            Self::Load { .. } | Self::Ema(_) => Linear {
-                weight: self.empty([outputs, inputs]).requires_grad_(),
-                bias: bias.then(|| self.empty([outputs]).requires_grad_()),
-            },
-        }
-    }
 
     pub(super) fn zero_linear(&mut self, inputs: usize, outputs: usize) -> Result<Linear> {
         // Even zero-initialized projections consume their original draws on the seeded path.
@@ -137,18 +104,8 @@ impl LayerInit<'_> {
         Ok(proj)
     }
 
-    pub(super) fn uniform(&mut self, shape: [usize; 4], bound: f64) -> Tensor {
-        match self {
-            Self::Seeded(i) => init::uniform(shape, bound, i.rng),
-            Self::Load { .. } | Self::Ema(_) => self.empty(shape),
-        }
-    }
-
-    pub(super) fn randn(&mut self, shape: impl Into<Shape>, std: f32) -> Tensor {
-        let shape = shape.into();
-        match self {
-            Self::Seeded(i) => Tensor::randn(shape, 0.0, std, i.rng),
-            Self::Load { .. } | Self::Ema(_) => self.empty(shape),
-        }
-    }
+    crate::short_fns!(
+        pub(super) fn uniform(&mut self, shape: [usize; 4], bound: f64) -> Tensor => match self { Self::Seeded(i) => init::uniform(shape, bound, i.rng), Self::Load { .. } | Self::Ema(_) => self.empty(shape), };
+        pub(super) fn randn(&mut self, shape: impl Into<Shape>, std: f32) -> Tensor => { let shape = shape.into(); match self { Self::Seeded(i) => Tensor::randn(shape, 0.0, std, i.rng), Self::Load { .. } | Self::Ema(_) => self.empty(shape), } };
+    );
 }

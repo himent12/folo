@@ -25,11 +25,9 @@ use crate::model::Detector;
 const PREFIX: &str = "lora";
 
 impl TrainConfig {
-    /// The adapter settings of a LoRA run, or `None` when the whole model trains.
-    pub fn lora_config(&self) -> Option<LoraConfig> {
-        (self.lora_rank > 0)
-            .then(|| LoraConfig::new(self.lora_rank).alpha(self.lora_alpha).target(self.lora_target.clone()))
-    }
+    crate::short_fns!(
+        pub fn lora_config(&self) -> Option<LoraConfig> => (self.lora_rank > 0).then(|| LoraConfig::new(self.lora_rank).alpha(self.lora_alpha).target(self.lora_target.clone())) => "The adapter settings of a LoRA run, or `None` when the whole model trains.";
+    );
 }
 
 /// The detection head trains in full: its class outputs are new on a new dataset.
@@ -87,20 +85,9 @@ impl LoraRun {
         pub(super) fn sync_ema(&self, model: Option<&ModelEma<Detector>>) -> Result<()> => { if let (Some(factors), Some(model)) = (&self.ema, model) { self.adapters.write_weights_to(factors.module(), model.module())?; } Ok(()) } => "Write the adapted weights of the EMA model. They are stale after every step until then.";
         pub(super) fn restore(&mut self, file: &ModelFile) -> Result<()> => { self.fingerprint = None; Ok(file.as_folo_file().restore_lora(self)?) } => "Restore `lora.*` from a checkpoint whose model and EMA are already loaded.";
     }
-    /// What the writer needs to make an adapter file from the tensors of a checkpoint.
-    pub(super) fn sidecar(&mut self, model: &Detector, meta: BTreeMap<String, String>) -> Result<Sidecar> {
-        let base = match &self.fingerprint {
-            Some(f) => f.clone(),
-            None => self.fingerprint.insert(self.adapters.base_fingerprint(model)?).clone(),
-        };
-        Ok(Sidecar {
-            config: self.adapters.config().clone(),
-            trained: self.trained.clone(),
-            ema: self.ema.is_some(),
-            base,
-            meta,
-        })
-    }
+    crate::short_fns!(
+        pub(super) fn sidecar(&mut self, model: &Detector, meta: BTreeMap<String, String>) -> Result<Sidecar> => { let base = match &self.fingerprint { Some(f) => f.clone(), None => self.fingerprint.insert(self.adapters.base_fingerprint(model)?).clone(), }; Ok(Sidecar { config: self.adapters.config().clone(), trained: self.trained.clone(), ema: self.ema.is_some(), base, meta, }) } => "What the writer needs to make an adapter file from the tensors of a checkpoint.";
+    );
     /// The startup log line.
     pub(super) fn summary(&self, model: &Detector) -> String {
         let c = self.adapters.config();
@@ -147,25 +134,15 @@ impl LoraRun {
 
 /// The factors as `lora.<layer>.lora_a` / `lora_b`, `W₀` as `.base` and the averaged factors as `.ema_a` / `.ema_b`.
 impl Module for LoraRun {
-    fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
-        for p in self.ema.iter().flat_map(|e| &e.module().0) {
-            f(&format!("{PREFIX}.{}.ema_a", p.layer), &p.a, TensorKind::Buffer);
-            f(&format!("{PREFIX}.{}.ema_b", p.layer), &p.b, TensorKind::Buffer);
-        }
-    }
-
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f(PREFIX, &self.adapters);
-    }
+    crate::short_fns!(
+        fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) => for p in self.ema.iter().flat_map(|e| &e.module().0) { f(&format!("{PREFIX}.{}.ema_a", p.layer), &p.a, TensorKind::Buffer); f(&format!("{PREFIX}.{}.ema_b", p.layer), &p.b, TensorKind::Buffer); };
+        fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) => { f(PREFIX, &self.adapters); };
+    );
 }
 
-fn for_each_bn(model: &Detector, f: &mut dyn FnMut(&str, &BatchNorm2d)) {
-    model.for_each_module(&mut |path, m| {
-        if let Some(bn) = (m as &dyn std::any::Any).downcast_ref::<BatchNorm2d>() {
-            f(path, bn);
-        }
-    });
-}
+crate::short_fns!(
+    fn for_each_bn(model: &Detector, f: &mut dyn FnMut(&str, &BatchNorm2d)) => { model.for_each_module(&mut |path, m| { if let Some(bn) = (m as &dyn std::any::Any).downcast_ref::<BatchNorm2d>() { f(path, bn); } }); };
+);
 
 /// Fails if a pretrained file left part of the frozen model at its random initialisation.
 pub(super) fn check_transfer(missing: &[String]) -> Result<()> {

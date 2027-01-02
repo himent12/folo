@@ -37,18 +37,10 @@ mod tests {
 
     use super::*;
 
-    /// Expected values come from a count written apart from this one, not from its output.
-    #[track_caller]
-    fn check(config: &ModelConfig, imgsz: u32, want: f64) {
-        let got = forward_gflops(config, imgsz).unwrap();
-        assert!((got - want).abs() < 1e-9, "{got} instead of {want} for {config:?} at {imgsz}");
-    }
-
-    fn v2(set: impl FnOnce(&mut ModelConfig)) -> ModelConfig {
-        let mut config = ModelConfig::new_v2("n", 80).unwrap();
-        set(&mut config);
-        config
-    }
+    crate::short_fns!(
+        #[track_caller] fn check(config: &ModelConfig, imgsz: u32, want: f64) => { let got = forward_gflops(config, imgsz).unwrap(); assert!((got - want).abs() < 1e-9, "{got} instead of {want} for {config:?} at {imgsz}"); } => "Expected values come from a count written apart from this one, not from its output.";
+        fn v2(set: impl FnOnce(&mut ModelConfig)) -> ModelConfig => { let mut config = ModelConfig::new_v2("n", 80).unwrap(); set(&mut config); config };
+    );
 
     #[test]
     fn every_size_costs_what_the_docs_say() {

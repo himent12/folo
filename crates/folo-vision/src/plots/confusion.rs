@@ -132,23 +132,10 @@ fn color_scale(c: &mut Canvas, grid: Rect, normalized: bool, highest: u64) {
     }
 }
 
-/// `83%`, with a decimal where there is room. Empty under half a percent, like a cell without boxes.
-fn percent(v: u64, total: u64, cell: i32) -> String {
-    let share = v as f64 / total.max(1) as f64 * 100.0;
-    match share {
-        s if s < 0.5 => String::new(),
-        s if cell >= 48 && s < 99.95 => format!("{s:.1}%"),
-        s => format!("{s:.0}%"),
-    }
-}
-
-fn count(v: u64, cell: i32) -> String {
-    match v {
-        0 => String::new(),
-        v if cell >= 72 && v < 10_000_000 => grouped(v),
-        v => short_count(v),
-    }
-}
+crate::short_fns!(
+    fn percent(v: u64, total: u64, cell: i32) -> String => { let share = v as f64 / total.max(1) as f64 * 100.0; match share { s if s < 0.5 => String::new(), s if cell >= 48 && s < 99.95 => format!("{s:.1}%"), s => format!("{s:.0}%"), } } => "`83%`, with a decimal where there is room. Empty under half a percent, like a cell without boxes.";
+    fn count(v: u64, cell: i32) -> String => match v { 0 => String::new(), v if cell >= 72 && v < 10_000_000 => grouped(v), v => short_count(v), };
+);
 
 /// The matrix as drawn: at most [`MAX_CLASSES`] classes, then background.
 struct Grid {
@@ -211,13 +198,10 @@ impl Grid {
         Some(Grid { labels, cells, other })
     }
 
-    fn size(&self) -> usize {
-        self.labels.len()
-    }
-
-    fn at(&self, predicted: usize, truth: usize) -> u64 {
-        self.cells[predicted * self.size() + truth]
-    }
+    crate::short_fns!(
+        fn size(&self) -> usize => self.labels.len();
+        fn at(&self, predicted: usize, truth: usize) -> u64 => self.cells[predicted * self.size() + truth];
+    );
 
     /// The largest count, which sets the colours. The sums in `other` would make every single class pale, so they
     /// count only when nothing else does.

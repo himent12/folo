@@ -120,17 +120,9 @@ impl AssignDiagConfig {
         Ok(())
     }
 
-    #[inline]
-    fn normalized(&self) -> Self {
-        let unit = |v: f32, d: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { d };
-        Self {
-            tal: self.tal,
-            reg_max: self.reg_max.max(2),
-            iou_alpha: unit(self.iou_alpha, DEFAULT_IOU_FUSION_ALPHA),
-            conf_thresh: unit(self.conf_thresh, 0.25),
-            size_edges_px: normalize_size_edges(self.size_edges_px),
-        }
-    }
+    crate::short_fns!(
+        #[inline] fn normalized(&self) -> Self => { let unit = |v: f32, d: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { d }; Self { tal: self.tal, reg_max: self.reg_max.max(2), iou_alpha: unit(self.iou_alpha, DEFAULT_IOU_FUSION_ALPHA), conf_thresh: unit(self.conf_thresh, 0.25), size_edges_px: normalize_size_edges(self.size_edges_px), } };
+    );
 }
 
 fn is_zero_u64(v: &u64) -> bool {
@@ -342,15 +334,10 @@ impl AssignDiagAccumulator {
         }
     }
 
-    /// Active normalized diagnostic configuration.
-    pub fn config(&self) -> &AssignDiagConfig {
-        &self.cfg
-    }
-
-    /// Number of images accumulated so far.
-    pub fn num_images(&self) -> u64 {
-        self.num_images
-    }
+    crate::short_fns!(
+        pub fn config(&self) -> &AssignDiagConfig => &self.cfg => "Active normalized diagnostic configuration.";
+        pub fn num_images(&self) -> u64 => self.num_images => "Number of images accumulated so far.";
+    );
 
     /// Fold another [`AssignDiagAccumulator`]'s observations into this one.
     ///

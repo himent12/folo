@@ -18,38 +18,12 @@ use crate::predict::{PredictConfig, Predictor};
 use crate::test_util::{test_rank_table, tiny_synth_dataset};
 use crate::train::{TrainConfig, TrainData, TrainOptions, Trainer};
 
-fn inflated_v2_config() -> FoloV2Config {
-    FoloV2Config::new("n", 3)
-        .unwrap()
-        .with_head(HeadMode::O2o)
-        .with_iou_head(true)
-        .with_fdr_loops(2)
-        .with_fdr_cls_ctx(true)
-        .with_fdr_edge_sample(true)
-        .with_sparse_refine_k(32)
-        .with_sparse_refine_layers(2)
-}
-
-fn make_inflated_v2_model(seed: u64) -> FoloV2Model {
-    let mut rng = Rng::seed(seed);
-    let mut m = FoloV2Model::with_rng(inflated_v2_config(), &mut rng).unwrap();
-    m.set_classes(vec!["circle".into(), "square".into(), "triangle".into()]).unwrap();
-    m.set_imgsz(64);
-    m.eval();
-    m
-}
-
-fn dummy_rank_table_json() -> String {
-    LoadedRankTable::Base(Box::new(test_rank_table(0.8))).to_compact_json_string().unwrap()
-}
-
-fn save_with_tables(model: &FoloV2Model, path: &Path) {
-    let mut meta = model.metadata().unwrap();
-    meta.extra.insert(Metadata::RANK_TABLE.into(), dummy_rank_table_json());
-    meta.extra.insert(Metadata::EDGE_TABLE.into(), LoadedEdgeTable::builtin().to_json_string().unwrap());
-    meta.extra.insert(quant::META_KEY.into(), r#"{"version":1}"#.into());
-    save_weights(path, &meta, model).unwrap();
-}
+crate::short_fns!(
+    fn inflated_v2_config() -> FoloV2Config => FoloV2Config::new("n", 3).unwrap().with_head(HeadMode::O2o).with_iou_head(true).with_fdr_loops(2).with_fdr_cls_ctx(true).with_fdr_edge_sample(true).with_sparse_refine_k(32).with_sparse_refine_layers(2);
+    fn make_inflated_v2_model(seed: u64) -> FoloV2Model => { let mut rng = Rng::seed(seed); let mut m = FoloV2Model::with_rng(inflated_v2_config(), &mut rng).unwrap(); m.set_classes(vec!["circle".into(), "square".into(), "triangle".into()]).unwrap(); m.set_imgsz(64); m.eval(); m };
+    fn dummy_rank_table_json() -> String => LoadedRankTable::Base(Box::new(test_rank_table(0.8))).to_compact_json_string().unwrap();
+    fn save_with_tables(model: &FoloV2Model, path: &Path) => { let mut meta = model.metadata().unwrap(); meta.extra.insert(Metadata::RANK_TABLE.into(), dummy_rank_table_json()); meta.extra.insert(Metadata::EDGE_TABLE.into(), LoadedEdgeTable::builtin().to_json_string().unwrap()); meta.extra.insert(quant::META_KEY.into(), r#"{"version":1}"#.into()); save_weights(path, &meta, model).unwrap(); };
+);
 
 fn run_forward_and_predictor(bytes: Vec<u8>) -> (ModelFile, Detector) {
     let file = ModelFile::from_bytes(bytes).unwrap();
@@ -77,12 +51,9 @@ fn run_forward_and_predictor(bytes: Vec<u8>) -> (ModelFile, Detector) {
     (file, det)
 }
 
-fn condense_and_verify(src_bytes: &[u8], opts: CondenseOptions) -> (CondenseReport, ModelFile, Detector) {
-    let (bytes, report) = condense_bytes(src_bytes.to_vec(), &opts).unwrap();
-    let (file, det) = run_forward_and_predictor(bytes);
-    assert_eq!(report.after_params, det.num_parameters());
-    (report, file, det)
-}
+crate::short_fns!(
+    fn condense_and_verify(src_bytes: &[u8], opts: CondenseOptions) -> (CondenseReport, ModelFile, Detector) => { let (bytes, report) = condense_bytes(src_bytes.to_vec(), &opts).unwrap(); let (file, det) = run_forward_and_predictor(bytes); assert_eq!(report.after_params, det.num_parameters()); (report, file, det) };
+);
 
 #[test]
 fn condense_v2_all_combinations_preserve_validity_and_forward_pass() {

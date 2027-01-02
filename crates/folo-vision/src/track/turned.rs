@@ -18,12 +18,9 @@ use super::kalman::{BoxFilter, Kalman1D, STD_WEIGHT_POS, STD_WEIGHT_VEL, SidesFi
 use super::reid::describe_turned_into;
 use super::shape::{Candidate, Shape};
 
-/// `angle` plus the multiple of `turn` that brings it nearest to `near`. An angle that is near enough stays exactly the
-/// same, since the direction of a very long box shows every digit.
-fn nearest(angle: f64, near: f64, turn: f64) -> f64 {
-    let (off, half) = (angle - near, 0.5 * turn);
-    if (-half..half).contains(&off) { angle } else { near + (off + half).rem_euclid(turn) - half }
-}
+crate::short_fns!(
+    fn nearest(angle: f64, near: f64, turn: f64) -> f64 => { let (off, half) = (angle - near, 0.5 * turn); if (-half..half).contains(&off) { angle } else { near + (off + half).rem_euclid(turn) - half } } => "`angle` plus the multiple of `turn` that brings it nearest to `near`. An angle that is near enough stays exactly the\nsame, since the direction of a very long box shows every digit.";
+);
 
 /// The angle in `[-turn/2, turn/2)` as callers see it. In `f32`, the ends of that range are not quite where they are in
 /// `f64`, so they are compared in `f32`. An angle that is in range stays exactly the same.
@@ -73,13 +70,8 @@ impl Shape for Gaussian {
         fn angle(&self) -> f64 => self.at[4];
         fn bounds(&self) -> Xyxy => Xyxy::from_array(self.public().aabb());
         fn describe(&self, frame: Pixels<'_>, out: &mut [f32]) -> bool => describe_turned_into(frame, self.at, out);
+        fn warp(&self, warp: &AffineWarp) -> Self => { let [cx, cy, w, h, angle] = self.at; let ((x, y), (sw, sh)) = (warp.apply(cx, cy), warp.scale_along(angle)); Gaussian::new([x, y, w * sw, h * sh, warp.turn(angle)]) };
     );
-
-    fn warp(&self, warp: &AffineWarp) -> Self {
-        let [cx, cy, w, h, angle] = self.at;
-        let ((x, y), (sw, sh)) = (warp.apply(cx, cy), warp.scale_along(angle));
-        Gaussian::new([x, y, w * sw, h * sh, warp.turn(angle)])
-    }
 
     fn described_like(&self, track: &Self) -> Self {
         let ([cx, cy, w, h, angle], [_, _, tw, th, ta]) = (self.at, track.at);
@@ -94,16 +86,10 @@ impl Shape for Gaussian {
         })
     }
 
-    fn between(&self, to: &Self, part: f32) -> Self {
-        let part = part as f64;
-        Gaussian::new(std::array::from_fn(|k| self.at[k] + part * (to.at[k] - self.at[k])))
-    }
-
-    /// With the angle in `[-π/2, π/2)`.
-    fn public(&self) -> ObbBox {
-        let [cx, cy, w, h, angle] = self.at;
-        ObbBox::new(cx as f32, cy as f32, w as f32, h as f32, public_angle(angle, PI))
-    }
+    crate::short_fns!(
+        fn between(&self, to: &Self, part: f32) -> Self => { let part = part as f64; Gaussian::new(std::array::from_fn(|k| self.at[k] + part * (to.at[k] - self.at[k]))) };
+        fn public(&self) -> ObbBox => { let [cx, cy, w, h, angle] = self.at; ObbBox::new(cx as f32, cy as f32, w as f32, h as f32, public_angle(angle, PI)) } => "With the angle in `[-π/2, π/2)`.";
+    );
 }
 
 impl Candidate<Gaussian> {
@@ -133,12 +119,9 @@ pub(crate) struct Turning<F> {
     angle: Kalman1D,
 }
 
-/// The box as `F` sees it, turned to stand on its short side like a person. ByteTrack's filter takes the width from the
-/// height and a nearly constant ratio, so with the short side as height an error there would grow by the ratio.
-fn standing(b: &Gaussian) -> [f64; 4] {
-    let [cx, cy, w, h, _] = b.at;
-    [cx, cy, h.max(1e-3), w.max(1e-3)]
-}
+crate::short_fns!(
+    fn standing(b: &Gaussian) -> [f64; 4] => { let [cx, cy, w, h, _] = b.at; [cx, cy, h.max(1e-3), w.max(1e-3)] } => "The box as `F` sees it, turned to stand on its short side like a person. ByteTrack's filter takes the width from the\nheight and a nearly constant ratio, so with the short side as height an error there would grow by the ratio.";
+);
 
 impl<F: SidesFilter> BoxFilter for Turning<F> {
     type Shape = Gaussian;

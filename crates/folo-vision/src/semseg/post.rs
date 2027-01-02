@@ -44,16 +44,9 @@ struct Span {
 }
 
 impl Span {
-    /// The logits before and after each pixel of `spans`, and how far it lies towards the second. `None` when memory
-    /// cannot hold them.
-    fn places(spans: &[Span]) -> Option<Vec<([usize; 2], f32)>> {
-        let mut places = Vec::new();
-        places.try_reserve_exact(spans.last().map_or(0, |s| s.pixels.end)).ok()?;
-        for s in spans {
-            places.extend(s.toward.as_flattened()[..s.pixels.len()].iter().map(|t| (s.logits, *t)));
-        }
-        Some(places)
-    }
+    crate::short_fns!(
+        fn places(spans: &[Span]) -> Option<Vec<([usize; 2], f32)>> => { let mut places = Vec::new(); places.try_reserve_exact(spans.last().map_or(0, |s| s.pixels.end)).ok()?; for s in spans { places.extend(s.toward.as_flattened()[..s.pixels.len()].iter().map(|t| (s.logits, *t))); } Some(places) } => "The logits before and after each pixel of `spans`, and how far it lies towards the second. `None` when memory\ncannot hold them.";
+    );
 }
 
 /// Places `size` image pixels between `n` logits. `to_logits` maps an image coordinate to a logit coordinate, and larger
@@ -111,15 +104,9 @@ fn row_peaks<'a>(classes: impl Iterator<Item = &'a [f32]>, width: usize) -> (Vec
     (best.iter().zip(&second).zip(&class).map(peak).collect(), f32::from_bits(largest as u32))
 }
 
-/// How far apart logits must be for their interpolated values to have the same order, if none is larger than `largest`.
-///
-/// `a + (b - a) * t` is off by at most `5 u largest` with the unit roundoff `u = 2^-24`, and one such step on the results
-/// of two others by `11 u largest`. Twice that for two values, and `4 u largest` for a mean, is below the `64 u largest`
-/// here. The second term covers products that are too small for `f32`. Without a usable bound the margin is infinite, and
-/// every class counts everywhere.
-fn margin(largest: f32) -> f32 {
-    if largest < 1e37 { largest * (1.0 / (1 << 18) as f32) + f32::MIN_POSITIVE } else { f32::INFINITY }
-}
+crate::short_fns!(
+    fn margin(largest: f32) -> f32 => if largest < 1e37 { largest * (1.0 / (1 << 18) as f32) + f32::MIN_POSITIVE } else { f32::INFINITY } => "How far apart logits must be for their interpolated values to have the same order, if none is larger than `largest`.\n\n`a + (b - a) * t` is off by at most `5 u largest` with the unit roundoff `u = 2^-24`, and one such step on the results\nof two others by `11 u largest`. Twice that for two values, and `4 u largest` for a mean, is below the `64 u largest`\nhere. The second term covers products that are too small for `f32`. Without a usable bound the margin is infinite, and\nevery class counts everywhere.";
+);
 
 /// The classes that can win in a cell, in order, with their logits at its corners.
 #[derive(Default)]
@@ -145,30 +132,10 @@ impl Rivals {
         self.line.iter_mut().for_each(|l| l.resize(self.class.len(), 0.0));
     }
 
-    /// Interpolates between the upper and the lower corners.
-    fn move_to(&mut self, ty: f32) {
-        let ([tl, bl, tr, br], [start, slope]) = (&self.corners, &mut self.line);
-        for ((((start, slope), (tl, bl)), tr), br) in
-            start.iter_mut().zip(slope).zip(tl.iter().zip(bl)).zip(tr).zip(br)
-        {
-            let (left, right) = (tl + (bl - tl) * ty, tr + (br - tr) * ty);
-            (*start, *slope) = (left, right - left);
-        }
-    }
-
-    /// The best classes in the current row of pixels.
-    fn best(&self, toward: &[f32; LANES]) -> [u32; LANES] {
-        let (mut best, mut class) = ([f32::NEG_INFINITY; LANES], [0; LANES]);
-        for ((start, slope), &c) in self.line[0].iter().zip(&self.line[1]).zip(&self.class) {
-            for ((best, class), t) in best.iter_mut().zip(&mut class).zip(toward) {
-                let v = start + slope * t;
-                let better = v > *best;
-                *best = if better { v } else { *best };
-                *class = if better { c } else { *class };
-            }
-        }
-        class
-    }
+    crate::short_fns!(
+        fn move_to(&mut self, ty: f32) => { let ([tl, bl, tr, br], [start, slope]) = (&self.corners, &mut self.line); for ((((start, slope), (tl, bl)), tr), br) in start.iter_mut().zip(slope).zip(tl.iter().zip(bl)).zip(tr).zip(br) { let (left, right) = (tl + (bl - tl) * ty, tr + (br - tr) * ty); (*start, *slope) = (left, right - left); } } => "Interpolates between the upper and the lower corners.";
+        fn best(&self, toward: &[f32; LANES]) -> [u32; LANES] => { let (mut best, mut class) = ([f32::NEG_INFINITY; LANES], [0; LANES]); for ((start, slope), &c) in self.line[0].iter().zip(&self.line[1]).zip(&self.class) { for ((best, class), t) in best.iter_mut().zip(&mut class).zip(toward) { let v = start + slope * t; let better = v > *best; *best = if better { v } else { *best }; *class = if better { c } else { *class }; } } class } => "The best classes in the current row of pixels.";
+    );
 }
 
 /// Does the same as [`fill`] without shortcuts.

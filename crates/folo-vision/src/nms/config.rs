@@ -89,17 +89,9 @@ pub_structs! {
 }
 
 impl Detection {
-    /// Deterministic descending-score ordering (ties broken by class, then box corners).
-    #[inline]
-    pub(crate) fn cmp_desc(a: &Self, b: &Self) -> std::cmp::Ordering {
-        b.score
-            .total_cmp(&a.score)
-            .then_with(|| a.class.cmp(&b.class))
-            .then_with(|| a.bbox.x1.total_cmp(&b.bbox.x1))
-            .then_with(|| a.bbox.y1.total_cmp(&b.bbox.y1))
-            .then_with(|| a.bbox.x2.total_cmp(&b.bbox.x2))
-            .then_with(|| a.bbox.y2.total_cmp(&b.bbox.y2))
-    }
+    crate::short_fns!(
+        #[inline] pub(crate) fn cmp_desc(a: &Self, b: &Self) -> std::cmp::Ordering => b.score.total_cmp(&a.score).then_with(|| a.class.cmp(&b.class)).then_with(|| a.bbox.x1.total_cmp(&b.bbox.x1)).then_with(|| a.bbox.y1.total_cmp(&b.bbox.y1)).then_with(|| a.bbox.x2.total_cmp(&b.bbox.x2)).then_with(|| a.bbox.y2.total_cmp(&b.bbox.y2)) => "Deterministic descending-score ordering (ties broken by class, then box corners).";
+    );
 }
 
 impl_default!(NmsConfig {

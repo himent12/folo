@@ -11,18 +11,16 @@ use crate::error::{Error, Result};
 use crate::preset::coco::sha256_hex;
 use crate::train::TrainData;
 
-/// The dataset files of a run.
-pub(super) struct Inputs {
-    /// `inputs.sha256`: every file, like `sha256sum` writes it.
-    list: String,
-    /// `train.txt` and `val.txt`: the images in the order of the dataset.
-    splits: [String; 2],
-    /// The number of lines and the digest of the lines of `list` with images, and of those with labels.
-    images: (usize, String),
-    labels: (usize, String),
-    /// The files about the whole dataset. Those outside of its folder are only here.
-    about: Vec<(Named, bool)>,
-    left_out: Vec<Value>,
+crate::pub_structs! {
+    /// The dataset files of a run.
+    pub(super) struct Inputs {
+        list: String => "`inputs.sha256`: every file, like `sha256sum` writes it.",
+        splits: [String; 2] => "`train.txt` and `val.txt`: the images in the order of the dataset.",
+        images: (usize, String) => "The number of lines and the digest of the lines of `list` with images, and of those with labels.",
+        labels: (usize, String),
+        about: Vec<(Named, bool)> => "The files about the whole dataset. Those outside of its folder are only here.",
+        left_out: Vec<Value>,
+    }
 }
 
 impl Inputs {
@@ -72,14 +70,9 @@ impl Inputs {
         })
     }
 
-    /// The name, the content and the place of the digest in `record.json` of each file.
-    pub(super) fn files(&self) -> [(&'static str, &str, &'static str); 3] {
-        [
-            (INPUTS, &self.list, "/data/inputs_sha256"),
-            (TRAIN, &self.splits[0], "/data/train/sha256"),
-            (VAL, &self.splits[1], "/data/val/sha256"),
-        ]
-    }
+    crate::short_fns!(
+        pub(super) fn files(&self) -> [(&'static str, &str, &'static str); 3] => [(INPUTS, &self.list, "/data/inputs_sha256"), (TRAIN, &self.splits[0], "/data/train/sha256"), (VAL, &self.splits[1], "/data/val/sha256"),] => "The name, the content and the place of the digest in `record.json` of each file.";
+    );
 
     /// `data` in `record.json`.
     pub(super) fn summary(&self) -> Value {
@@ -98,29 +91,11 @@ impl Inputs {
         })
     }
 
-    fn about_json(&self) -> Vec<Value> {
-        let file = |(f, outside): &(Named, bool)| {
-            let mut v = json!(f);
-            if *outside {
-                v["outside"] = json!(true);
-            }
-            v
-        };
-        self.about.iter().map(file).collect()
-    }
-
-    /// The first file about the whole dataset that is not in `then`, or is only there.
-    pub(super) fn other_description(&self, then: &Value) -> Option<String> {
-        let (now, then) = (self.about_json(), then.as_array().map_or(&[][..], |a| a));
-        let only = |a: &[Value], b: &[Value]| a.iter().find(|f| !b.contains(f)).cloned();
-        let other = only(&now, then).or_else(|| only(then, &now))?;
-        Some(other["file"].as_str().unwrap_or_default().to_string())
-    }
-
-    /// For the log.
-    pub(super) fn count(&self) -> String {
-        format!("{} images and {} label files", self.images.0, self.labels.0)
-    }
+    crate::short_fns!(
+        fn about_json(&self) -> Vec<Value> => { let file = |(f, outside): &(Named, bool)| { let mut v = json!(f); if *outside { v["outside"] = json!(true); } v }; self.about.iter().map(file).collect() };
+        pub(super) fn other_description(&self, then: &Value) -> Option<String> => { let (now, then) = (self.about_json(), then.as_array().map_or(&[][..], |a| a)); let only = |a: &[Value], b: &[Value]| a.iter().find(|f| !b.contains(f)).cloned(); let other = only(&now, then).or_else(|| only(then, &now))?; Some(other["file"].as_str().unwrap_or_default().to_string()) } => "The first file about the whole dataset that is not in `then`, or is only there.";
+        pub(super) fn count(&self) -> String => format!("{} images and {} label files", self.images.0, self.labels.0) => "For the log.";
+    );
 }
 
 /// `path` as the lists name it.
@@ -136,12 +111,9 @@ fn name_of(log: &FileLog, path: &Path) -> Result<String> {
     Ok(name)
 }
 
-/// How the record names `path`, an image that is not part of the dataset or the file that is the reason. A COCO file and a
-/// list of Pascal VOC give names and not paths.
-fn name_of_left_out(log: &FileLog, path: &Path) -> String {
-    let inside = Some(path).filter(|p| p.is_absolute()).and_then(|p| log.relative(p));
-    without_outside(&inside.unwrap_or_else(|| folo_api::json::path(path))).to_string()
-}
+crate::short_fns!(
+    fn name_of_left_out(log: &FileLog, path: &Path) -> String => { let inside = Some(path).filter(|p| p.is_absolute()).and_then(|p| log.relative(p)); without_outside(&inside.unwrap_or_else(|| folo_api::json::path(path))).to_string() } => "How the record names `path`, an image that is not part of the dataset or the file that is the reason. A COCO file and a\nlist of Pascal VOC give names and not paths.";
+);
 
 /// `name`, or only its last part if it leads out of the dataset folder, up or from the root of a drive. That can start
 /// anywhere in it: for Linux, `C:\Users\a.jpg` in a list from Windows is a file in the folder of the list. The last part is
@@ -156,14 +128,9 @@ fn without_outside(name: &str) -> &str {
     if outside { parts.into_iter().rfind(|p| !p.is_empty()).unwrap_or("?") } else { name }
 }
 
-fn reason(kind: IssueKind) -> &'static str {
-    match kind {
-        IssueKind::CorruptImage => "unreadable_image",
-        IssueKind::MissingImage => "missing_image",
-        IssueKind::BrokenLabel | IssueKind::LabelWarning => "broken_label",
-        IssueKind::Other => "repeated_image_id",
-    }
-}
+crate::short_fns!(
+    fn reason(kind: IssueKind) -> &'static str => match kind { IssueKind::CorruptImage => "unreadable_image", IssueKind::MissingImage => "missing_image", IssueKind::BrokenLabel | IssueKind::LabelWarning => "broken_label", IssueKind::Other => "repeated_image_id", };
+);
 
 /// Says where two lists differ first: the files of `inputs.sha256` (`hashed`), or the images of a split.
 pub(super) fn first_difference(hashed: bool, then: &str, now: &str) -> String {

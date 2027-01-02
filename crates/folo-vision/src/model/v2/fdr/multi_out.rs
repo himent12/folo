@@ -62,69 +62,23 @@ pub(in crate::model::v2) fn multi_output<const N: usize>(
     Ok(out)
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Gradient of a `shape` weight in `conv2d(x, w)` for output gradient `g`, stored as `F32`.
-pub(in crate::model::v2) fn conv_weight_grad(
-    x: &Tensor,
-    g: &Tensor,
-    shape: impl Into<Shape>,
-    p: &Conv2dParams,
-) -> Result<Tensor> {
-    let (shape, be) = (shape.into(), backend(g.device())?);
-    let s = Tensor::with_views(&[x, g], |v| be.conv2d_backward_weight_as(v[0], v[1], &shape, p, DType::F32))?;
-    Tensor::from_storage(s, shape)
-}
-
-/// Input gradient of `conv2d(x, w)` for output gradient `g`; `w` and `g` share a dtype.
-pub(in crate::model::v2) fn conv_input_grad(
-    g: &Tensor,
-    w: &Tensor,
-    x: &Tensor,
-    p: &Conv2dParams,
-) -> Result<Tensor> {
-    let (shape, be) = (x.shape().clone(), backend(g.device())?);
-    let s = Tensor::with_views(&[g, w], |v| be.conv2d_backward_input(v[0], v[1], &shape, p))?;
-    Tensor::from_storage(s, shape)
-}
-
-/// Gradient of a per-channel bias: `g` summed over batch and space, as `F32`.
-pub(in crate::model::v2) fn bias_grad(g: &Tensor) -> Result<Tensor> {
-    g.reduce_sum_as([0, 2, 3], false, DType::F32)
-}
-
-/// Sum of two optional gradients.
-pub(in crate::model::v2) fn add_opt(a: Option<Tensor>, b: Option<Tensor>) -> Result<Option<Tensor>> {
-    match (a, b) {
-        (Some(a), Some(b)) => a.add(&b).map(Some),
-        (a, b) => Ok(a.or(b)),
-    }
-}
+crate::short_fns!(
+    fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> => m.lock().unwrap_or_else(|e| e.into_inner());
+    pub(in crate::model::v2) fn conv_weight_grad(x: &Tensor, g: &Tensor, shape: impl Into<Shape>, p: &Conv2dParams,) -> Result<Tensor> => { let (shape, be) = (shape.into(), backend(g.device())?); let s = Tensor::with_views(&[x, g], |v| be.conv2d_backward_weight_as(v[0], v[1], &shape, p, DType::F32))?; Tensor::from_storage(s, shape) } => "Gradient of a `shape` weight in `conv2d(x, w)` for output gradient `g`, stored as `F32`.";
+    pub(in crate::model::v2) fn conv_input_grad(g: &Tensor, w: &Tensor, x: &Tensor, p: &Conv2dParams,) -> Result<Tensor> => { let (shape, be) = (x.shape().clone(), backend(g.device())?); let s = Tensor::with_views(&[g, w], |v| be.conv2d_backward_input(v[0], v[1], &shape, p))?; Tensor::from_storage(s, shape) } => "Input gradient of `conv2d(x, w)` for output gradient `g`; `w` and `g` share a dtype.";
+    pub(in crate::model::v2) fn bias_grad(g: &Tensor) -> Result<Tensor> => g.reduce_sum_as([0, 2, 3], false, DType::F32) => "Gradient of a per-channel bias: `g` summed over batch and space, as `F32`.";
+    pub(in crate::model::v2) fn add_opt(a: Option<Tensor>, b: Option<Tensor>) -> Result<Option<Tensor>> => match (a, b) { (Some(a), Some(b)) => a.add(&b).map(Some), (a, b) => Ok(a.or(b)), } => "Sum of two optional gradients.";
+);
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// `(a·b, a + b)` as one operation.
-    fn mul_and_add(a: &Tensor, b: &Tensor) -> [Tensor; 2] {
-        let (x, y) = (a.detach(), b.detach());
-        let outs = [x.mul(&y).unwrap(), x.add(&y).unwrap()];
-        multi_output("mul_and_add", &[a, b], &[a, b], outs, move |[gm, ga]| {
-            let part = |t: &Tensor| add_opt(gm.as_ref().map(|g| g.mul(t)).transpose()?, ga.clone());
-            Ok(vec![part(&y)?, part(&x)?])
-        })
-        .unwrap()
-    }
-
-    fn leaf(v: &[f32]) -> Tensor {
-        Tensor::from_slice(v, [v.len()]).unwrap().requires_grad_()
-    }
-
-    fn vals(t: Option<&Tensor>) -> Vec<f32> {
-        t.expect("gradient").to_vec().unwrap()
-    }
+    crate::short_fns!(
+        fn mul_and_add(a: &Tensor, b: &Tensor) -> [Tensor; 2] => { let (x, y) = (a.detach(), b.detach()); let outs = [x.mul(&y).unwrap(), x.add(&y).unwrap()]; multi_output("mul_and_add", &[a, b], &[a, b], outs, move |[gm, ga]| { let part = |t: &Tensor| add_opt(gm.as_ref().map(|g| g.mul(t)).transpose()?, ga.clone()); Ok(vec![part(&y)?, part(&x)?]) }).unwrap() } => "`(a·b, a + b)` as one operation.";
+        fn leaf(v: &[f32]) -> Tensor => Tensor::from_slice(v, [v.len()]).unwrap().requires_grad_();
+        fn vals(t: Option<&Tensor>) -> Vec<f32> => t.expect("gradient").to_vec().unwrap();
+    );
 
     #[test]
     fn every_subset_of_outputs_gets_its_own_gradient() {

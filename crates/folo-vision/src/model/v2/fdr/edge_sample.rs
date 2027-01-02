@@ -51,19 +51,9 @@ fn decode_edge_tap(d: f32, side: usize, y: usize, x: usize, h: usize, w: usize) 
     EdgeTap { p0, p1, w0, w1, in_bounds, is_nan: false }
 }
 
-fn fill_row_taps(
-    taps: &mut [EdgeTap],
-    off_row: &[f32],
-    side: usize,
-    y: usize,
-    h: usize,
-    w: usize,
-    offset_scale: f32,
-) {
-    for (x, (tap, &d_in)) in taps.iter_mut().zip(off_row).enumerate() {
-        *tap = decode_edge_tap(d_in * offset_scale, side, y, x, h, w);
-    }
-}
+crate::short_fns!(
+    fn fill_row_taps(taps: &mut [EdgeTap], off_row: &[f32], side: usize, y: usize, h: usize, w: usize, offset_scale: f32,) => for (x, (tap, &d_in)) in taps.iter_mut().zip(off_row).enumerate() { *tap = decode_edge_tap(d_in * offset_scale, side, y, x, h, w); };
+);
 
 fn cpu_fwd_bs(
     feat_b: &[f32],
@@ -361,11 +351,9 @@ pub fn fdr_edge_sample(feat: &Tensor, offsets: &Tensor) -> Result<Tensor> {
     fdr_edge_sample_impl(feat, offsets, false, 1.0)
 }
 
-/// Internal variant accepting `C_off ∈ {4, 8}` (reading channels `0..4` directly from `fdr_summary`) and
-/// scaling grid offsets by `offset_scale` (`reg_max - 1`) without intermediate allocations or dispatches.
-pub(super) fn fdr_edge_sample_scaled(feat: &Tensor, offsets: &Tensor, offset_scale: f32) -> Result<Tensor> {
-    fdr_edge_sample_impl(feat, offsets, true, offset_scale)
-}
+crate::short_fns!(
+    pub(super) fn fdr_edge_sample_scaled(feat: &Tensor, offsets: &Tensor, offset_scale: f32) -> Result<Tensor> => fdr_edge_sample_impl(feat, offsets, true, offset_scale) => "Internal variant accepting `C_off ∈ {4, 8}` (reading channels `0..4` directly from `fdr_summary`) and\nscaling grid offsets by `offset_scale` (`reg_max - 1`) without intermediate allocations or dispatches.";
+);
 
 #[cfg(test)]
 mod tests {

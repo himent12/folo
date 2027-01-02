@@ -18,13 +18,9 @@ use folo_vision::model::ImageCandidates;
 use folo_vision::nms::NmsConfig;
 use folo_vision::predict::{Precision, PredictConfig, Predictor};
 
-fn level_counts(anchors: &folo_vision::decode::Anchors, c: &ImageCandidates) -> [usize; 3] {
-    std::array::from_fn(|l| {
-        let lv = &anchors.levels[l];
-        let range = lv.start as u32..(lv.start + lv.height * lv.width) as u32;
-        c.cands.iter().filter(|c| range.contains(&c.anchor)).count()
-    })
-}
+crate::common::short_fns!(
+    fn level_counts(anchors: &folo_vision::decode::Anchors, c: &ImageCandidates) -> [usize; 3] => std::array::from_fn(|l| { let lv = &anchors.levels[l]; let range = lv.start as u32..(lv.start + lv.height * lv.width) as u32; c.cands.iter().filter(|c| range.contains(&c.anchor)).count() });
+);
 
 fn bench_iou_replay() {
     use folo_core::rng::Rng;

@@ -84,27 +84,10 @@ fn match_frozen_input_dtype(x: &Tensor, w_dtype: DType) -> Result<Tensor> {
     Ok(x.to_dtype(w_dtype)?)
 }
 
-fn conv2d_tensors_frozen(
-    w: &Tensor,
-    b: Option<&Tensor>,
-    p: &Conv2dParams,
-    x: &Tensor,
-    act: Activation,
-) -> Result<Tensor> {
-    let x_in = match_frozen_input_dtype(x, w.dtype())?;
-    if let Some(op) = act.unary_op() {
-        Ok(x_in.conv2d_act(w, b, p, Some(op))?)
-    } else {
-        let y = x_in.conv2d_act(w, b, p, None)?;
-        act.forward(&y)
-    }
-}
-
-fn conv2d_frozen(conv: &Conv2d, x: &Tensor, act: Activation) -> Result<Tensor> {
-    let w = conv.weight.detach();
-    let b = conv.bias.as_ref().map(Tensor::detach);
-    conv2d_tensors_frozen(&w, b.as_ref(), &conv.config().params(), x, act)
-}
+crate::short_fns!(
+    fn conv2d_tensors_frozen(w: &Tensor, b: Option<&Tensor>, p: &Conv2dParams, x: &Tensor, act: Activation,) -> Result<Tensor> => { let x_in = match_frozen_input_dtype(x, w.dtype())?; if let Some(op) = act.unary_op() { Ok(x_in.conv2d_act(w, b, p, Some(op))?) } else { let y = x_in.conv2d_act(w, b, p, None)?; act.forward(&y) } };
+    fn conv2d_frozen(conv: &Conv2d, x: &Tensor, act: Activation) -> Result<Tensor> => { let w = conv.weight.detach(); let b = conv.bias.as_ref().map(Tensor::detach); conv2d_tensors_frozen(&w, b.as_ref(), &conv.config().params(), x, act) };
+);
 
 fn rep_conv_frozen(rep: &WsQARepConv3x3, x: &Tensor) -> Result<Tensor> {
     if let Some(conv) = &rep.fused {
@@ -137,25 +120,10 @@ impl BoxBranchV2 {
         pub fn forward_box_only(&self, x: &Tensor) -> Result<Tensor> => Ok(self.forward_box_only_with_feat(x)?.0) => "Forward returning only `box_logits [B, 4·reg_max, H, W]` without computing `iou_out`.";
     }
 
-    fn build(c_in: usize, c_box: usize, reg_max: usize, iou_head: bool, init_ctx: &mut LayerInit) -> Self {
-        let conv0 = WsQARepConv3x3::build(c_in, c_box, init_ctx);
-        let conv1 = WsQARepConv3x3::build(c_box, c_box, init_ctx);
-        let out = init_ctx.conv2d(Conv2dConfig::new(c_box, 4 * reg_max, 1));
-        let iou_out = iou_head.then(|| init_ctx.conv2d(Conv2dConfig::new(c_box, 1, 1)));
-        BoxBranchV2 { conv0, conv1, out, iou_out }
-    }
-
-    /// Forward returning `(box_logits, iou_logit, cross_feat (post-conv0), box_feat (post-conv1))`.
-    pub fn forward_with_cross_and_box_feat(
-        &self,
-        x: &Tensor,
-    ) -> Result<(Tensor, Option<Tensor>, Tensor, Tensor)> {
-        let mid = self.conv0.forward(x)?;
-        let feat = self.conv1.forward(&mid)?;
-        let box_raw = self.out.forward(&feat)?;
-        let iou_raw = self.iou_out.as_ref().map(|m| m.forward(&feat)).transpose()?;
-        Ok((box_raw, iou_raw, mid, feat))
-    }
+    crate::short_fns!(
+        fn build(c_in: usize, c_box: usize, reg_max: usize, iou_head: bool, init_ctx: &mut LayerInit) -> Self => { let conv0 = WsQARepConv3x3::build(c_in, c_box, init_ctx); let conv1 = WsQARepConv3x3::build(c_box, c_box, init_ctx); let out = init_ctx.conv2d(Conv2dConfig::new(c_box, 4 * reg_max, 1)); let iou_out = iou_head.then(|| init_ctx.conv2d(Conv2dConfig::new(c_box, 1, 1))); BoxBranchV2 { conv0, conv1, out, iou_out } };
+        pub fn forward_with_cross_and_box_feat(&self, x: &Tensor,) -> Result<(Tensor, Option<Tensor>, Tensor, Tensor)> => { let mid = self.conv0.forward(x)?; let feat = self.conv1.forward(&mid)?; let box_raw = self.out.forward(&feat)?; let iou_raw = self.iou_out.as_ref().map(|m| m.forward(&feat)).transpose()?; Ok((box_raw, iou_raw, mid, feat)) } => "Forward returning `(box_logits, iou_logit, cross_feat (post-conv0), box_feat (post-conv1))`.";
+    );
 }
 
 impl_module_children!(BoxBranchV2 => conv0, conv1, out, (opt "iou_out": iou_out));
@@ -175,23 +143,10 @@ impl ClsBranchV2 {
         pub fn forward_tail_frozen(&self, aligned: &Tensor) -> Result<Tensor> => conv2d_frozen(&self.out, &rep_conv_frozen(&self.conv0, aligned)?, Activation::Identity) => "Run `conv0 -> out` on a post-`align` CrossKD feature map `[B, c_cls, H, W]` with this branch's weights strictly frozen (detached, zero parameter gradients, no BN stat updates) while preserving autograd gradients back into `aligned`.";
     }
 
-    fn build(c_in: usize, c_cls: usize, num_classes: usize, init_ctx: &mut LayerInit) -> Self {
-        let align = (c_in != c_cls).then(|| init_ctx.conv(c_in, c_cls, 1, 1));
-        let conv0 = WsQARepConv3x3::build(c_cls, c_cls, init_ctx);
-        let out = init_ctx.conv2d(Conv2dConfig::new(c_cls, num_classes, 1));
-        ClsBranchV2 { align, conv0, out }
-    }
-
-    /// Forward returning `(cls_logits [B, nc, H, W], cross_feat [B, c_cls, H, W], feat_cls [B, c_cls, H, W])`,
-    /// where `cross_feat` is post-`align` (for CrossKD) and `feat_cls` is post-`conv0` (for `fdr_cls_ctx`).
-    pub fn forward_with_cross_and_cls_feat(&self, x: &Tensor) -> Result<(Tensor, Tensor, Tensor)> {
-        let aligned = match &self.align {
-            Some(a) => a.forward(x)?,
-            None => x.clone(),
-        };
-        let feat = self.conv0.forward(&aligned)?;
-        Ok((self.out.forward(&feat)?, aligned, feat))
-    }
+    crate::short_fns!(
+        fn build(c_in: usize, c_cls: usize, num_classes: usize, init_ctx: &mut LayerInit) -> Self => { let align = (c_in != c_cls).then(|| init_ctx.conv(c_in, c_cls, 1, 1)); let conv0 = WsQARepConv3x3::build(c_cls, c_cls, init_ctx); let out = init_ctx.conv2d(Conv2dConfig::new(c_cls, num_classes, 1)); ClsBranchV2 { align, conv0, out } };
+        pub fn forward_with_cross_and_cls_feat(&self, x: &Tensor) -> Result<(Tensor, Tensor, Tensor)> => { let aligned = match &self.align { Some(a) => a.forward(x)?, None => x.clone(), }; let feat = self.conv0.forward(&aligned)?; Ok((self.out.forward(&feat)?, aligned, feat)) } => "Forward returning `(cls_logits [B, nc, H, W], cross_feat [B, c_cls, H, W], feat_cls [B, c_cls, H, W])`,\nwhere `cross_feat` is post-`align` (for CrossKD) and `feat_cls` is post-`conv0` (for `fdr_cls_ctx`).";
+    );
 }
 
 impl_module_children!(ClsBranchV2 => (opt "align": align), conv0, out);
@@ -204,38 +159,18 @@ impl Forward for ClsBranchV2 {
 }
 
 impl PeakSuppress {
-    /// Build a `PeakSuppress` gate for `c_cls` feature channels and `num_classes` classes.
-    pub fn new(c_cls: usize, num_classes: usize, init_ctx: &mut Init) -> Self {
-        Self::build(c_cls, num_classes, &mut init_ctx.layers())
-    }
-
-    fn build(c_cls: usize, num_classes: usize, init_ctx: &mut LayerInit) -> Self {
-        let gate = init_ctx.conv2d(Conv2dConfig::new(c_cls, 1, 1));
-        let alpha_raw = init_ctx.full([num_classes], PEAK_SUPPRESS_ALPHA_INIT).requires_grad_();
-        PeakSuppress { gate, alpha_raw, num_classes }
-    }
-
-    /// Apply content-adaptive peak-preserving suppression to `logits [B, nc, H, W]` using `feat [B, c_cls, H, W]`.
-    pub fn apply(&self, logits: &Tensor, feat: &Tensor) -> Result<Tensor> {
-        let gate_logit = self.gate.forward(feat)?;
-        let under_autocast = folo_core::autocast_dtype().is_some();
-        if under_autocast && is_grad_enabled() && logits.dtype() != folo_core::DType::F32 {
-            let z = logits.to_dtype(folo_core::DType::F32)?;
-            Ok(z.peak_suppress(&self.alpha_raw, &gate_logit)?)
-        } else {
-            Ok(logits.peak_suppress(&self.alpha_raw, &gate_logit)?)
-        }
-    }
+    crate::short_fns!(
+        pub fn new(c_cls: usize, num_classes: usize, init_ctx: &mut Init) -> Self => Self::build(c_cls, num_classes, &mut init_ctx.layers()) => "Build a `PeakSuppress` gate for `c_cls` feature channels and `num_classes` classes.";
+        fn build(c_cls: usize, num_classes: usize, init_ctx: &mut LayerInit) -> Self => { let gate = init_ctx.conv2d(Conv2dConfig::new(c_cls, 1, 1)); let alpha_raw = init_ctx.full([num_classes], PEAK_SUPPRESS_ALPHA_INIT).requires_grad_(); PeakSuppress { gate, alpha_raw, num_classes } };
+        pub fn apply(&self, logits: &Tensor, feat: &Tensor) -> Result<Tensor> => { let gate_logit = self.gate.forward(feat)?; let under_autocast = folo_core::autocast_dtype().is_some(); if under_autocast && is_grad_enabled() && logits.dtype() != folo_core::DType::F32 { let z = logits.to_dtype(folo_core::DType::F32)?; Ok(z.peak_suppress(&self.alpha_raw, &gate_logit)?) } else { Ok(logits.peak_suppress(&self.alpha_raw, &gate_logit)?) } } => "Apply content-adaptive peak-preserving suppression to `logits [B, nc, H, W]` using `feat [B, c_cls, H, W]`.";
+    );
 }
 
 impl Module for PeakSuppress {
-    fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
-        f("alpha_raw", &self.alpha_raw, TensorKind::Parameter);
-    }
-
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("gate", &self.gate);
-    }
+    crate::short_fns!(
+        fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) => { f("alpha_raw", &self.alpha_raw, TensorKind::Parameter); };
+        fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) => { f("gate", &self.gate); };
+    );
 }
 
 impl O2oClsLevel {

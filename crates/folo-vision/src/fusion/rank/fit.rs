@@ -132,24 +132,10 @@ struct Candidate {
     iou_logit: Option<f32>,
 }
 
-fn anchor_stride(anchor_idx: u32, levels: &[LevelMeta]) -> f32 {
-    let idx = anchor_idx as usize;
-    for l in levels {
-        let end = l.start + l.height * l.width;
-        if (l.start..end).contains(&idx) {
-            return l.stride as f32;
-        }
-    }
-    panic!("anchor index {anchor_idx} outside candidate_dump levels")
-}
-
-fn default_640_levels() -> [LevelMeta; 3] {
-    [
-        LevelMeta { stride: 8, height: 80, width: 80, start: 0 },
-        LevelMeta { stride: 16, height: 40, width: 40, start: 6400 },
-        LevelMeta { stride: 32, height: 20, width: 20, start: 8000 },
-    ]
-}
+crate::short_fns!(
+    fn anchor_stride(anchor_idx: u32, levels: &[LevelMeta]) -> f32 => { let idx = anchor_idx as usize; for l in levels { let end = l.start + l.height * l.width; if (l.start..end).contains(&idx) { return l.stride as f32; } } panic!("anchor index {anchor_idx} outside candidate_dump levels") };
+    fn default_640_levels() -> [LevelMeta; 3] => [LevelMeta { stride: 8, height: 80, width: 80, start: 0 }, LevelMeta { stride: 16, height: 40, width: 40, start: 6400 }, LevelMeta { stride: 32, height: 20, width: 20, start: 8000 },];
+);
 
 fn candidates(
     anchors: &[u8],
@@ -195,13 +181,9 @@ fn candidates(
 }
 
 // Match nms::cap_candidates, including tie breaking and order after truncation.
-fn cap(rows: &mut Vec<Candidate>, limit: usize) {
-    if rows.len() > limit {
-        rows.select_nth_unstable_by(limit, |a, b| b.score.total_cmp(&a.score).then(a.order.cmp(&b.order)));
-        rows.truncate(limit);
-        rows.sort_unstable_by_key(|r| r.order);
-    }
-}
+crate::short_fns!(
+    fn cap(rows: &mut Vec<Candidate>, limit: usize) => if rows.len() > limit { rows.select_nth_unstable_by(limit, |a, b| b.score.total_cmp(&a.score).then(a.order.cmp(&b.order))); rows.truncate(limit); rows.sort_unstable_by_key(|r| r.order); };
+);
 
 #[test]
 fn capped_rows_keep_the_earliest_tie_and_restore_anchor_order() {

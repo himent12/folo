@@ -66,20 +66,10 @@ impl Home {
         std::fs::write(bank.join("features.bin"), one.repeat(files.len())).unwrap();
         bank
     }
-    fn names(&self) -> Vec<String> {
-        let data = self.data();
-        (0..data.train.len())
-            .map(|i| data.train.image_path(i).unwrap().file_name().unwrap().to_str().unwrap().to_string())
-            .collect()
-    }
-    fn picture(&self, split: &str) -> PathBuf {
-        let mut files: Vec<_> = std::fs::read_dir(self.ds.join("images").join(split))
-            .unwrap()
-            .map(|f| f.unwrap().path())
-            .collect();
-        files.sort();
-        files.swap_remove(1)
-    }
+    crate::short_fns!(
+        fn names(&self) -> Vec<String> => { let data = self.data(); (0..data.train.len()).map(|i| data.train.image_path(i).unwrap().file_name().unwrap().to_str().unwrap().to_string()).collect() };
+        fn picture(&self, split: &str) -> PathBuf => { let mut files: Vec<_> = std::fs::read_dir(self.ds.join("images").join(split)).unwrap().map(|f| f.unwrap().path()).collect(); files.sort(); files.swap_remove(1) };
+    );
 }
 
 crate::short_fns!(
@@ -90,12 +80,8 @@ crate::short_fns!(
     fn entry(path: &Path) -> Option<String> => header(path).remove(Metadata::START_RECORD);
     fn weights(run: &Path) -> Vec<PathBuf> => std::fs::read_dir(run.join("weights")).unwrap().map(|f| f.unwrap().path()).collect();
     #[track_caller] fn error<T>(r: Result<T>) -> String => r.err().expect("should be refused").to_string();
+    fn change(path: &Path) -> impl Fn() + use<> => { let (path, old) = (path.to_path_buf(), std::fs::read(path).unwrap()); std::fs::write(&path, [&old[..], b" "].concat()).unwrap(); move || std::fs::write(&path, &old).unwrap() };
 );
-fn change(path: &Path) -> impl Fn() + use<> {
-    let (path, old) = (path.to_path_buf(), std::fs::read(path).unwrap());
-    std::fs::write(&path, [&old[..], b" "].concat()).unwrap();
-    move || std::fs::write(&path, &old).unwrap()
-}
 
 #[test]
 fn a_run_records_what_it_read_and_every_weights_file_names_the_record() {

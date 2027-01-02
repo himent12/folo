@@ -105,19 +105,9 @@ impl<'a> ImageView<'a> {
         pub(crate) fn check(&self) -> Result<()> => self.as_image().map_or(Ok(()), check_image) => "An [`Image`] has public fields that may disagree. Raw pixels were checked when the view was made.";
     }
 
-    /// `width * height * 3` bytes, `B G R` per pixel, as OpenCV and many cameras deliver them. An error if the size is
-    /// zero or the length does not match.
-    ///
-    /// ```
-    /// use folo_vision::predict::ImageView;
-    ///
-    /// let red = ImageView::bgr(1, 1, &[0, 0, 255])?;
-    /// assert_eq!(red.to_image().data, [255, 0, 0]);
-    /// # Ok::<(), folo_vision::Error>(())
-    /// ```
-    pub fn bgr(width: u32, height: u32, data: &'a [u8]) -> Result<Self> {
-        Self::new(width, height, data, Layout::Bgr, None)
-    }
+    crate::short_fns!(
+        pub fn bgr(width: u32, height: u32, data: &'a [u8]) -> Result<Self> => Self::new(width, height, data, Layout::Bgr, None) => "`width * height * 3` bytes, `B G R` per pixel, as OpenCV and many cameras deliver them. An error if the size is\nzero or the length does not match.\n\n```\nuse folo_vision::predict::ImageView;\n\nlet red = ImageView::bgr(1, 1, &[0, 0, 255])?;\nassert_eq!(red.to_image().data, [255, 0, 0]);\n# Ok::<(), folo_vision::Error>(())\n```";
+    );
 
     fn new(width: u32, height: u32, data: &'a [u8], layout: Layout, stride: Option<usize>) -> Result<Self> {
         config_error_if!(width == 0 || height == 0, "cannot predict an empty image ({width}x{height})");
@@ -209,15 +199,9 @@ impl<'a> Raw<'a> {
         fn is_packed_rgb(&self) -> bool => self.layout == Layout::Rgb && self.stride == self.width * 3;
     }
 
-    /// Copies a rectangle into packed 3-byte pixels, whose channels keep the order they have here.
-    fn copy_opaque(&self, rows: Range<usize>, cols: Range<usize>, out: &mut [u8]) {
-        let channels = self.layout.channels();
-        let bytes = cols.start * channels..cols.end * channels;
-        for (y, out) in rows.zip(out.chunks_exact_mut(cols.len() * 3)) {
-            let src = &self.row(y)[bytes.clone()];
-            if channels == 3 { out.copy_from_slice(src) } else { folo_data::rgba_to_rgb(src, out) }
-        }
-    }
+    crate::short_fns!(
+        fn copy_opaque(&self, rows: Range<usize>, cols: Range<usize>, out: &mut [u8]) => { let channels = self.layout.channels(); let bytes = cols.start * channels..cols.end * channels; for (y, out) in rows.zip(out.chunks_exact_mut(cols.len() * 3)) { let src = &self.row(y)[bytes.clone()]; if channels == 3 { out.copy_from_slice(src) } else { folo_data::rgba_to_rgb(src, out) } } } => "Copies a rectangle into packed 3-byte pixels, whose channels keep the order they have here.";
+    );
 
     fn to_image(self) -> Image {
         // No more rows than there are, or the bytes of a chunk could overflow a 32-bit `usize`.

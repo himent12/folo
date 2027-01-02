@@ -44,16 +44,9 @@ crate::pub_structs! {
 crate::impl_default!(DepthRange { min_depth: 0.1, max_depth: 10.0 });
 
 impl DepthRange {
-    /// Fails unless `0 < min_depth < max_depth`, both finite.
-    pub fn check(&self) -> Result<()> {
-        config_error_if!(
-            !(self.min_depth > 0.0 && self.min_depth < self.max_depth && self.max_depth.is_finite()),
-            "a depth range needs 0 < min_depth < max_depth, got {} to {}",
-            self.min_depth,
-            self.max_depth
-        );
-        Ok(())
-    }
+    crate::short_fns!(
+        pub fn check(&self) -> Result<()> => { config_error_if!(!(self.min_depth > 0.0 && self.min_depth < self.max_depth && self.max_depth.is_finite()), "a depth range needs 0 < min_depth < max_depth, got {} to {}", self.min_depth, self.max_depth); Ok(()) } => "Fails unless `0 < min_depth < max_depth`, both finite.";
+    );
 
     /// Whether `depth` was measured and lies in the range.
     pub fn contains(&self, depth: f32) -> bool {
@@ -61,11 +54,9 @@ impl DepthRange {
         depth >= self.min_depth && depth <= self.max_depth
     }
 
-    /// `min_depth + (max_depth - min_depth) * sigmoid(logits)`, in `F32`.
-    pub(crate) fn depth_of(&self, logits: &Tensor) -> Result<Tensor> {
-        let unit = logits.to_dtype(DType::F32)?.sigmoid()?;
-        Ok(unit.mul_scalar(self.max_depth - self.min_depth)?.add_scalar(self.min_depth)?)
-    }
+    crate::short_fns!(
+        pub(crate) fn depth_of(&self, logits: &Tensor) -> Result<Tensor> => { let unit = logits.to_dtype(DType::F32)?.sigmoid()?; Ok(unit.mul_scalar(self.max_depth - self.min_depth)?.add_scalar(self.min_depth)?) } => "`min_depth + (max_depth - min_depth) * sigmoid(logits)`, in `F32`.";
+    );
 }
 
 impl_module_children!(FusionStage => lateral, fuse);
@@ -97,15 +88,10 @@ impl DepthDecoder {
         }
     }
 
-    /// Channels between the stages.
-    pub fn width(&self) -> usize {
-        self.out.config().in_channels
-    }
-
-    /// Whether the finest level is P3, which has half the resolution of the output.
-    pub(crate) fn upsamples_last(&self) -> bool {
-        self.stages.len() == 2
-    }
+    crate::short_fns!(
+        pub fn width(&self) -> usize => self.out.config().in_channels => "Channels between the stages.";
+        pub(crate) fn upsamples_last(&self) -> bool => self.stages.len() == 2 => "Whether the finest level is P3, which has half the resolution of the output.";
+    );
 
     /// Logits `[B, 1, H / 4, W / 4]` for the levels of an image, coarsest first.
     fn forward(&self, levels: &[Tensor]) -> folo_nn::Result<Tensor> {
@@ -132,17 +118,10 @@ pub struct FoloDepthModel {
 }
 
 impl Module for FoloDepthModel {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        self.detector.visit_children(&mut |name, m| {
-            if name != HEAD {
-                f(name, m);
-            }
-        });
-        f("depth", &self.decoder);
-    }
-    fn mode(&self) -> Option<&Mode> {
-        self.detector.mode()
-    }
+    crate::short_fns!(
+        fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) => { self.detector.visit_children(&mut |name, m| { if name != HEAD { f(name, m); } }); f("depth", &self.decoder); };
+        fn mode(&self) -> Option<&Mode> => self.detector.mode();
+    );
 }
 
 impl FoloDepthModel {
@@ -174,27 +153,14 @@ impl FoloDepthModel {
         pub fn forward(&self, x: &Tensor) -> Result<Tensor> => self.range.depth_of(&self.forward_logits(x)?) => "Depths `[B, 1, H / 4, W / 4]` in `F32` for `[B, 3, H, W]` values in `0..=1`. `H` and `W` must be multiples of 32. Every depth is inside [`FoloDepthModel::range`].";
     }
 
-    /// Changes the depths the model can predict. The same weights then predict other depths, in proportion to the new
-    /// range, until the model has learned it.
-    pub fn set_range(&mut self, range: DepthRange) -> Result<()> {
-        range.check()?;
-        self.range = range;
-        Ok(())
-    }
+    crate::short_fns!(
+        pub fn set_range(&mut self, range: DepthRange) -> Result<()> => { range.check()?; self.range = range; Ok(()) } => "Changes the depths the model can predict. The same weights then predict other depths, in proportion to the new\nrange, until the model has learned it.";
+    );
 
     crate::task_head::task_model_common!(fuse: decoder; io);
 
-    /// What [`FoloDepthModel::forward`] turns into depths, in the type of the weights.
-    pub fn forward_logits(&self, x: &Tensor) -> Result<Tensor> {
-        check_model_input("depth", self.detector.in_channels(), self.stride() as usize, x)?;
-        let run = || Ok(self.decoder.forward(&self.levels(x)?)?);
-        if x.device().is_cpu() { folo_core::cpu::in_pool(run) } else { run() }
-    }
-
-    /// The levels of an image, coarsest first.
-    pub(crate) fn levels(&self, x: &Tensor) -> folo_nn::Result<Vec<Tensor>> {
-        let mut levels = encoder::pyramid(&self.detector, x)?;
-        levels.reverse();
-        Ok(levels)
-    }
+    crate::short_fns!(
+        pub fn forward_logits(&self, x: &Tensor) -> Result<Tensor> => { check_model_input("depth", self.detector.in_channels(), self.stride() as usize, x)?; let run = || Ok(self.decoder.forward(&self.levels(x)?)?); if x.device().is_cpu() { folo_core::cpu::in_pool(run) } else { run() } } => "What [`FoloDepthModel::forward`] turns into depths, in the type of the weights.";
+        pub(crate) fn levels(&self, x: &Tensor) -> folo_nn::Result<Vec<Tensor>> => { let mut levels = encoder::pyramid(&self.detector, x)?; levels.reverse(); Ok(levels) } => "The levels of an image, coarsest first.";
+    );
 }

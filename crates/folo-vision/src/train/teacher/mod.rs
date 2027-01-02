@@ -87,17 +87,9 @@ fn resolve_teacher_in(teacher: &str, cache: &Path) -> Result<PathBuf> {
     )))
 }
 
-fn refuse_own_checkpoint(teacher: &Path, run_dir: &Path) -> Result<()> {
-    let Ok(t) = teacher.canonicalize() else { return Ok(()) };
-    for name in ["last.folo", "best.folo"] {
-        config_error_if!(
-            run_dir.join("weights").join(name).canonicalize().is_ok_and(|c| c == t),
-            "the teacher {} (distill.teacher) is this run's own checkpoint, which training overwrites; copy it first and pass the copy",
-            folo_api::json::path(teacher)
-        );
-    }
-    Ok(())
-}
+crate::short_fns!(
+    fn refuse_own_checkpoint(teacher: &Path, run_dir: &Path) -> Result<()> => { let Ok(t) = teacher.canonicalize() else { return Ok(()) }; for name in ["last.folo", "best.folo"] { config_error_if!(run_dir.join("weights").join(name).canonicalize().is_ok_and(|c| c == t), "the teacher {} (distill.teacher) is this run's own checkpoint, which training overwrites; copy it first and pass the copy", folo_api::json::path(teacher)); } Ok(()) };
+);
 
 pub_structs! {
     /// Raw head logits returned by [`Teacher::cross_forward`] when running a frozen FOLO v2 teacher's
@@ -388,14 +380,9 @@ impl Teacher {
         Ok(TeacherBatch { kind, pyramid, iou: iou_prob.zip(iou_weights) })
     }
 
-    /// True when primary teacher 0 is a FOLO v2 model whose `LazyAlignHead` matches the student's
-    /// `(c_box, c_cls)` widths for zero-adapter Box + Cls CrossKD (`docs/MODEL.md` §11.1).
-    #[cfg(test)]
-    pub fn supports_cross_kd(&self, student_c_box: usize, student_c_cls: usize) -> bool {
-        self.models[0]
-            .as_v2()
-            .is_some_and(|v2| v2.head.c_box == student_c_box && v2.head.c_cls == student_c_cls)
-    }
+    crate::short_fns!(
+        #[cfg(test)] pub fn supports_cross_kd(&self, student_c_box: usize, student_c_cls: usize) -> bool => self.models[0].as_v2().is_some_and(|v2| v2.head.c_box == student_c_box && v2.head.c_cls == student_c_cls) => "True when primary teacher 0 is a FOLO v2 model whose `LazyAlignHead` matches the student's\n`(c_box, c_cls)` widths for zero-adapter Box + Cls CrossKD (`docs/MODEL.md` §11.1).";
+    );
 
     /// Run primary frozen teacher 0's `o2m` head tail (`box.conv1 -> box.out`, `cls.conv0 -> cls.out`)
     /// on the student's (optionally adapted) [`CrossKdFeatures`]. Teacher weights remain strictly
@@ -459,26 +446,10 @@ impl TeacherBatch {
         }
     }
 
-    pub(super) fn loss_device(
-        &self,
-        bx: &Tensor,
-        cx: &Tensor,
-        inv_tss: &Tensor,
-        cfg: &DistillConfig,
-        asg: Option<&folo_gpu::detect::Assignment>,
-    ) -> Result<(Tensor, Tensor)> {
-        self.eval_loss_device((bx, cx), inv_tss, cfg, asg, false)
-    }
-
-    pub(super) fn cross_loss_device(
-        &self,
-        cross_out: &TeacherOutput,
-        inv_tss: &Tensor,
-        cfg: &DistillConfig,
-        asg: Option<&folo_gpu::detect::Assignment>,
-    ) -> Result<(Tensor, Tensor)> {
-        self.eval_loss_device((&cross_out.box_raw, &cross_out.cls_raw), inv_tss, cfg, asg, true)
-    }
+    crate::short_fns!(
+        pub(super) fn loss_device(&self, bx: &Tensor, cx: &Tensor, inv_tss: &Tensor, cfg: &DistillConfig, asg: Option<&folo_gpu::detect::Assignment>,) -> Result<(Tensor, Tensor)> => self.eval_loss_device((bx, cx), inv_tss, cfg, asg, false);
+        pub(super) fn cross_loss_device(&self, cross_out: &TeacherOutput, inv_tss: &Tensor, cfg: &DistillConfig, asg: Option<&folo_gpu::detect::Assignment>,) -> Result<(Tensor, Tensor)> => self.eval_loss_device((&cross_out.box_raw, &cross_out.cls_raw), inv_tss, cfg, asg, true);
+    );
 
     fn eval_loss(
         &self,
@@ -547,28 +518,8 @@ impl TeacherBatch {
         }
     }
 
-    pub(super) fn loss(
-        &self,
-        bx: &Tensor,
-        cx: &Tensor,
-        anchors: &crate::decode::Anchors,
-        tss: f32,
-        cfg: &DistillConfig,
-        asg: Option<&DistillAssignment>,
-    ) -> Result<DistillLoss> {
-        self.eval_loss((bx, cx), anchors, tss, cfg, asg, false)
-    }
-
-    /// Compute the zero-adapter CrossKD loss for `cross_out` (produced by [`Teacher::cross_forward`])
-    /// against this batch's teacher targets, automatically using fused GPU kernels when available.
-    pub fn cross_loss(
-        &self,
-        cross_out: &TeacherOutput,
-        anchors: &crate::decode::Anchors,
-        tss: f32,
-        cfg: &DistillConfig,
-        asg: Option<&DistillAssignment>,
-    ) -> Result<DistillLoss> {
-        self.eval_loss((&cross_out.box_raw, &cross_out.cls_raw), anchors, tss, cfg, asg, true)
-    }
+    crate::short_fns!(
+        pub(super) fn loss(&self, bx: &Tensor, cx: &Tensor, anchors: &crate::decode::Anchors, tss: f32, cfg: &DistillConfig, asg: Option<&DistillAssignment>,) -> Result<DistillLoss> => self.eval_loss((bx, cx), anchors, tss, cfg, asg, false);
+        pub fn cross_loss(&self, cross_out: &TeacherOutput, anchors: &crate::decode::Anchors, tss: f32, cfg: &DistillConfig, asg: Option<&DistillAssignment>,) -> Result<DistillLoss> => self.eval_loss((&cross_out.box_raw, &cross_out.cls_raw), anchors, tss, cfg, asg, true) => "Compute the zero-adapter CrossKD loss for `cross_out` (produced by [`Teacher::cross_forward`])\nagainst this batch's teacher targets, automatically using fused GPU kernels when available.";
+    );
 }

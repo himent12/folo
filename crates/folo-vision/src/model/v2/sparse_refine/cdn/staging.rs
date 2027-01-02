@@ -31,15 +31,9 @@ pub(in super::super) struct DnLayout {
 }
 
 impl DnLayout {
-    /// Lays out `n` queries with `reg_max` bins per side and `nc` classes, plus `mask` (`[groups, slots]`)
-    /// when padding needs one. Fails when the packed byte size is not addressable on the host.
-    pub fn new(n: usize, reg_max: usize, nc: usize, mask: Option<[usize; 2]>) -> Result<Self> {
-        Self::checked(n, reg_max, nc, mask).ok_or_else(|| {
-            Error::Invalid(format!(
-                "SparseQueryRefiner CDN: staging size overflows ({n} queries, reg_max {reg_max}, {nc} classes)"
-            ))
-        })
-    }
+    crate::short_fns!(
+        pub fn new(n: usize, reg_max: usize, nc: usize, mask: Option<[usize; 2]>) -> Result<Self> => Self::checked(n, reg_max, nc, mask).ok_or_else(|| { Error::Invalid(format!("SparseQueryRefiner CDN: staging size overflows ({n} queries, reg_max {reg_max}, {nc} classes)")) }) => "Lays out `n` queries with `reg_max` bins per side and `nc` classes, plus `mask` (`[groups, slots]`)\nwhen padding needs one. Fails when the packed byte size is not addressable on the host.";
+    );
 
     fn checked(n: usize, reg_max: usize, nc: usize, mask: Option<[usize; 2]>) -> Option<Self> {
         let mut end = 0usize;
@@ -89,26 +83,8 @@ pub(super) enum DnStaging {
 }
 
 impl DnStaging {
-    /// Uploads `host` as one buffer, unless its allocation would exceed `limit` bytes (`None` = unlimited,
-    /// as on the CPU). Kernels bind whole buffers, so an oversized packed buffer would fail even though
-    /// each segment fits on its own.
-    pub fn upload(host: Vec<f32>, dev: Device, limit: Option<u64>) -> Result<Self> {
-        let bytes = size_of_val(host.as_slice()) as u64;
-        if limit.is_some_and(|l| !folo_gpu::storage_fits_limit(l, bytes)) {
-            return Ok(Self::Separate { host, dev });
-        }
-        let len = host.len();
-        Ok(Self::Packed(Tensor::from_vec(host, [len])?.to_device(dev)?))
-    }
-
-    /// `seg` on the device, reshaped to `shape`. Uploads it on the [`DnStaging::Separate`] path, so take
-    /// each segment once and `narrow` the result for parts of it.
-    pub fn take(&self, seg: Seg, shape: &[usize]) -> Result<Tensor> {
-        Ok(match self {
-            Self::Packed(t) => t.narrow(0, seg.off, seg.len)?.reshape(shape)?,
-            Self::Separate { host, dev } => {
-                Tensor::from_slice(&host[seg.off..seg.off + seg.len], shape)?.to_device(*dev)?
-            }
-        })
-    }
+    crate::short_fns!(
+        pub fn upload(host: Vec<f32>, dev: Device, limit: Option<u64>) -> Result<Self> => { let bytes = size_of_val(host.as_slice()) as u64; if limit.is_some_and(|l| !folo_gpu::storage_fits_limit(l, bytes)) { return Ok(Self::Separate { host, dev }); } let len = host.len(); Ok(Self::Packed(Tensor::from_vec(host, [len])?.to_device(dev)?)) } => "Uploads `host` as one buffer, unless its allocation would exceed `limit` bytes (`None` = unlimited,\nas on the CPU). Kernels bind whole buffers, so an oversized packed buffer would fail even though\neach segment fits on its own.";
+        pub fn take(&self, seg: Seg, shape: &[usize]) -> Result<Tensor> => Ok(match self { Self::Packed(t) => t.narrow(0, seg.off, seg.len)?.reshape(shape)?, Self::Separate { host, dev } => { Tensor::from_slice(&host[seg.off..seg.off + seg.len], shape)?.to_device(*dev)? } }) => "`seg` on the device, reshaped to `shape`. Uploads it on the [`DnStaging::Separate`] path, so take\neach segment once and `narrow` the result for parts of it.";
+    );
 }

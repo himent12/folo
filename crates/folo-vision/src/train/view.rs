@@ -25,12 +25,9 @@ pub(super) struct Shared {
 }
 
 impl Source {
-    pub(super) fn resolve(self, cfg: &TrainConfig) -> Result<(TrainData, Shared)> {
-        match self {
-            Source::Whole(data) => Ok((view(cfg, data)?, Shared::default())),
-            Source::View(data, shared) => Ok((data, shared)),
-        }
-    }
+    crate::short_fns!(
+        pub(super) fn resolve(self, cfg: &TrainConfig) -> Result<(TrainData, Shared)> => match self { Source::Whole(data) => Ok((view(cfg, data)?, Shared::default())), Source::View(data, shared) => Ok((data, shared)), };
+    );
 }
 
 /// `data` with the classes and the training images that `cfg` selects. Unchanged when it selects everything.

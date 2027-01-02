@@ -38,14 +38,10 @@ impl Positives {
         })
     }
 
-    pub fn len(&self) -> usize {
-        self.anchor.len()
-    }
-
-    /// The rows `[P, D]` of these anchors in a per-anchor output `[B, D, A]`.
-    pub fn gather(&self, raw: &Tensor) -> Result<Tensor> {
-        gather_anchors(raw, &self.image, &self.anchor, self.num_anchors)
-    }
+    crate::short_fns!(
+        pub fn len(&self) -> usize => self.anchor.len();
+        pub fn gather(&self, raw: &Tensor) -> Result<Tensor> => gather_anchors(raw, &self.image, &self.anchor, self.num_anchors) => "The rows `[P, D]` of these anchors in a per-anchor output `[B, D, A]`.";
+    );
 }
 
 /// The rows `[N, D]` of `[B, D, A]` at `(image, anchor)`.
@@ -114,21 +110,8 @@ pub(crate) fn detection_loss_with_positives(
     Ok(DetectLoss { loss, aux, positives: Some(positives) })
 }
 
-/// Boxes normalised to a `width x height` input as detection targets.
-pub(crate) fn image_targets(boxes: impl Iterator<Item = BBox>, width: f32, height: f32) -> ImageTargets {
-    let (boxes, labels) = boxes.map(|b| (pixel_box(&b, width, height), b.class)).unzip();
-    ImageTargets { boxes, labels, weights: None }
-}
-
-/// A normalised box in pixels.
-pub(crate) fn pixel_box(b: &BBox, width: f32, height: f32) -> Xyxy {
-    let [x1, y1, x2, y2] = b.xyxy();
-    Xyxy::new(x1 * width, y1 * height, x2 * width, y2 * height)
-}
-
-/// Reads a floating tensor of any device as `f32`.
-pub(crate) fn host_f32(t: &Tensor) -> Result<Vec<f32>> {
-    let t = t.detach();
-    let t = if t.dtype() == DType::F32 { t } else { t.to_dtype(DType::F32)? };
-    Ok(t.to_vec::<f32>()?)
-}
+crate::short_fns!(
+    pub(crate) fn image_targets(boxes: impl Iterator<Item = BBox>, width: f32, height: f32) -> ImageTargets => { let (boxes, labels) = boxes.map(|b| (pixel_box(&b, width, height), b.class)).unzip(); ImageTargets { boxes, labels, weights: None } } => "Boxes normalised to a `width x height` input as detection targets.";
+    pub(crate) fn pixel_box(b: &BBox, width: f32, height: f32) -> Xyxy => { let [x1, y1, x2, y2] = b.xyxy(); Xyxy::new(x1 * width, y1 * height, x2 * width, y2 * height) } => "A normalised box in pixels.";
+    pub(crate) fn host_f32(t: &Tensor) -> Result<Vec<f32>> => { let t = t.detach(); let t = if t.dtype() == DType::F32 { t } else { t.to_dtype(DType::F32)? }; Ok(t.to_vec::<f32>()?) } => "Reads a floating tensor of any device as `f32`.";
+);

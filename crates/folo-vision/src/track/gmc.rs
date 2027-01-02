@@ -86,14 +86,8 @@ impl AffineWarp {
         pub fn translation(tx: f64, ty: f64) -> Self => AffineWarp { tx, ty, ..Self::IDENTITY } => "A shift of the picture by `(tx, ty)` pixels.";
         #[inline] pub fn apply(&self, x: f64, y: f64) -> (f64, f64) => (self.a * x + self.b * y + self.tx, self.c * x + self.d * y + self.ty) => "Where the point `(x, y)` moves.";
         pub fn scale(&self) -> (f64, f64) => self.scale_along(0.0) => "How much the warp stretches a horizontal and a vertical length.";
+        pub(super) fn scale_along(&self, angle: f64) -> (f64, f64) => { let (s, c) = angle.sin_cos(); let length = |x: f64, y: f64| (self.a * x + self.b * y).hypot(self.c * x + self.d * y); (length(c, s), length(-s, c)) } => "How much the warp stretches the two sides of a box turned by `angle`.";
     );
-
-    /// How much the warp stretches the two sides of a box turned by `angle`.
-    pub(super) fn scale_along(&self, angle: f64) -> (f64, f64) {
-        let (s, c) = angle.sin_cos();
-        let length = |x: f64, y: f64| (self.a * x + self.b * y).hypot(self.c * x + self.d * y);
-        (length(c, s), length(-s, c))
-    }
 
     /// The direction `angle` after the warp, less than half a turn away.
     pub(super) fn turn(&self, angle: f64) -> f64 {
@@ -103,15 +97,9 @@ impl AffineWarp {
         angle + (y * c - x * s).atan2(x * c + y * s)
     }
 
-    /// The box around the moved center with the stretched width and height. A camera roll turns the picture, but a
-    /// detector still draws upright boxes, so the sides do not mix.
-    pub fn apply_box(&self, b: &Xyxy) -> Xyxy {
-        let (x1, y1, x2, y2) = (b.x1 as f64, b.y1 as f64, b.x2 as f64, b.y2 as f64);
-        let (cx, cy) = self.apply(0.5 * (x1 + x2), 0.5 * (y1 + y2));
-        let (sx, sy) = self.scale();
-        let (hw, hh) = (0.5 * (x2 - x1) * sx, 0.5 * (y2 - y1) * sy);
-        Xyxy::new((cx - hw) as f32, (cy - hh) as f32, (cx + hw) as f32, (cy + hh) as f32)
-    }
+    crate::short_fns!(
+        pub fn apply_box(&self, b: &Xyxy) -> Xyxy => { let (x1, y1, x2, y2) = (b.x1 as f64, b.y1 as f64, b.x2 as f64, b.y2 as f64); let (cx, cy) = self.apply(0.5 * (x1 + x2), 0.5 * (y1 + y2)); let (sx, sy) = self.scale(); let (hw, hh) = (0.5 * (x2 - x1) * sx, 0.5 * (y2 - y1) * sy); Xyxy::new((cx - hw) as f32, (cy - hh) as f32, (cx + hw) as f32, (cy + hh) as f32) } => "The box around the moved center with the stretched width and height. A camera roll turns the picture, but a\ndetector still draws upright boxes, so the sides do not mix.";
+    );
 
     /// Whether a camera could have moved like this: not mirrored, not flat, and within limits that keep boxes
     /// representable.
@@ -148,13 +136,8 @@ pub(super) fn warp_tracks<F: BoxFilter + Warp, M: Memory<F>>(
 short_fns!(
     #[inline] fn mean(cell: &[u16], reciprocal: u32) -> u8 => ((cell.iter().map(|&v| v as u32).sum::<u32>() * reciprocal + (1 << 15)) >> 16) as u8 => "The sum of `cell` times `reciprocal`, in 1/65536. Several times faster than a division.";
     fn center(p: &Patch) -> [f64; 2] => [(p.x + HALF_PATCH) as f64, (p.y + HALF_PATCH) as f64];
+    fn mean_cells<const N: usize>(sums: &[u16], reciprocal: u32, out: &mut [u8]) => for (o, cell) in out.iter_mut().zip(sums.as_chunks::<N>().0) { *o = mean(cell, reciprocal); };
 );
-
-fn mean_cells<const N: usize>(sums: &[u16], reciprocal: u32, out: &mut [u8]) {
-    for (o, cell) in out.iter_mut().zip(sums.as_chunks::<N>().0) {
-        *o = mean(cell, reciprocal);
-    }
-}
 
 #[derive(Clone, Debug, Default)]
 struct Plane {
@@ -202,29 +185,10 @@ impl Plane {
         Plane { w, h, px }
     }
 
-    fn halve(&self) -> Plane {
-        let (w, h) = (self.w / 2, self.h / 2);
-        let mut px = Vec::with_capacity(w * h);
-        for y in 0..h {
-            let (top, bottom) = (self.row(2 * y).as_chunks().0, self.row(2 * y + 1).as_chunks().0);
-            px.extend(
-                top.iter()
-                    .zip(bottom)
-                    .map(|(&[a, b], &[c, d])| ((a as u16 + b as u16 + c as u16 + d as u16 + 2) / 4) as u8),
-            );
-        }
-        Plane { w, h, px }
-    }
-
-    /// With [`BLOCK`] columns of zeros on the right, so a row can be read in whole blocks from any column.
-    fn padded(&self) -> Plane {
-        let mut px = Vec::with_capacity((self.w + BLOCK) * self.h);
-        for row in self.px.chunks_exact(self.w) {
-            px.extend_from_slice(row);
-            px.extend_from_slice(&[0; BLOCK]);
-        }
-        Plane { w: self.w + BLOCK, h: self.h, px }
-    }
+    crate::short_fns!(
+        fn halve(&self) -> Plane => { let (w, h) = (self.w / 2, self.h / 2); let mut px = Vec::with_capacity(w * h); for y in 0..h { let (top, bottom) = (self.row(2 * y).as_chunks().0, self.row(2 * y + 1).as_chunks().0); px.extend(top.iter().zip(bottom).map(|(&[a, b], &[c, d])| ((a as u16 + b as u16 + c as u16 + d as u16 + 2) / 4) as u8),); } Plane { w, h, px } };
+        fn padded(&self) -> Plane => { let mut px = Vec::with_capacity((self.w + BLOCK) * self.h); for row in self.px.chunks_exact(self.w) { px.extend_from_slice(row); px.extend_from_slice(&[0; BLOCK]); } Plane { w: self.w + BLOCK, h: self.h, px } } => "With [`BLOCK`] columns of zeros on the right, so a row can be read in whole blocks from any column.";
+    );
 
     /// `128 + pixel - mean of the window around it`, with the border pixels repeated outwards.
     fn flatten(&self) -> Plane {
@@ -268,11 +232,9 @@ impl Plane {
     }
 }
 
-/// Sum of absolute differences. One instruction for 8 or 16 bytes.
-#[inline]
-fn sad<const N: usize>(a: &[u8; N], b: &[u8; N]) -> u32 {
-    a.iter().zip(b).map(|(&x, &y)| x.abs_diff(y) as u32).sum()
-}
+crate::short_fns!(
+    #[inline] fn sad<const N: usize>(a: &[u8; N], b: &[u8; N]) -> u32 => a.iter().zip(b).map(|(&x, &y)| x.abs_diff(y) as u32).sum() => "Sum of absolute differences. One instruction for 8 or 16 bytes.";
+);
 
 /// Differences count up to this in the search for the whole picture's shift, so an object that nobody reported cannot
 /// outweigh the background.
@@ -524,19 +486,15 @@ fn matches(patches: &[Patch], one: impl Fn(&Patch) -> Option<Match> + Sync + Sen
     patches.par_iter().with_min_len(64).filter_map(one).collect()
 }
 
-/// Shifts of the whole picture to start from, in pixels of the coarsest level.
-#[derive(Default)]
-struct Shifts {
-    /// The one with the lowest mean difference where the backgrounds overlap.
-    best: (i32, i32),
-    /// The best one that is not next to it.
-    second: Option<(i32, i32)>,
-    /// The shortest other one that is not much worse. If the picture repeats, the best one counts too, and one longer
-    /// than a tile does not.
-    short: Option<(i32, i32)>,
-    /// Several shifts fit about as well as the best, as on tiles or a fence. Then the best one means little: a shift
-    /// that is wrong by some tiles fits better than the right one if that falls between two pixels.
-    repeats: bool,
+crate::pub_structs! {
+    /// Shifts of the whole picture to start from, in pixels of the coarsest level.
+    #[derive(Default)]
+    struct Shifts {
+        best: (i32, i32) => "The one with the lowest mean difference where the backgrounds overlap.",
+        second: Option<(i32, i32)> => "The best one that is not next to it.",
+        short: Option<(i32, i32)> => "The shortest other one that is not much worse. If the picture repeats, the best one counts too, and one longer\nthan a tile does not.",
+        repeats: bool => "Several shifts fit about as well as the best, as on tiles or a fence. Then the best one means little: a shift\nthat is wrong by some tiles fits better than the right one if that falls between two pixels.",
+    }
 }
 
 fn global_shifts(prev: &Prepared, cur: &Prepared) -> Shifts {
@@ -759,18 +717,9 @@ fn fit(matches: &[Match], tolerance: f64, affine: bool) -> Option<(AffineWarp, u
         .then_some((warp, agree))
 }
 
-/// Means of both sides and the number of matches.
-fn centroids<'a>(m: impl Iterator<Item = &'a Match>) -> ([f64; 2], [f64; 2], f64) {
-    let (mut p, mut q, mut n) = ([0.0; 2], [0.0; 2], 0.0);
-    for (a, b) in m {
-        for i in 0..2 {
-            p[i] += a[i];
-            q[i] += b[i];
-        }
-        n += 1.0;
-    }
-    (p.map(|v| v / n), q.map(|v| v / n), n)
-}
+crate::short_fns!(
+    fn centroids<'a>(m: impl Iterator<Item = &'a Match>) -> ([f64; 2], [f64; 2], f64) => { let (mut p, mut q, mut n) = ([0.0; 2], [0.0; 2], 0.0); for (a, b) in m { for i in 0..2 { p[i] += a[i]; q[i] += b[i]; } n += 1.0; } (p.map(|v| v / n), q.map(|v| v / n), n) } => "Means of both sides and the number of matches.";
+);
 
 /// Least squares for a shift, a rotation and one scale. None if the points nearly coincide.
 fn similarity<'a>(m: impl Iterator<Item = &'a Match> + Clone) -> Option<AffineWarp> {

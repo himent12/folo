@@ -72,13 +72,9 @@ impl ObbEvaluator {
         }
     }
 
-    /// Adds everything `other` has seen. Panics when the numbers of classes differ.
-    pub fn merge(&mut self, other: ObbEvaluator) {
-        assert_eq!(self.records.len(), other.records.len(), "evaluators for different numbers of classes");
-        self.images += other.images;
-        self.instances.iter_mut().zip(other.instances).for_each(|(a, b)| *a += b);
-        self.records.iter_mut().zip(other.records).for_each(|(a, b)| a.extend(b));
-    }
+    crate::short_fns!(
+        pub fn merge(&mut self, other: ObbEvaluator) => { assert_eq!(self.records.len(), other.records.len(), "evaluators for different numbers of classes"); self.images += other.images; self.instances.iter_mut().zip(other.instances).for_each(|(a, b)| *a += b); self.records.iter_mut().zip(other.records).for_each(|(a, b)| a.extend(b)); } => "Adds everything `other` has seen. Panics when the numbers of classes differ.";
+    );
 
     /// The metrics so far.
     pub fn compute(&self) -> ObbReport {

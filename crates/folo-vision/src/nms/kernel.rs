@@ -55,54 +55,19 @@ struct Soa<'a> {
 }
 
 impl<'a> Soa<'a> {
-    /// The boxes from `lo` on, with the padding after the last one.
-    fn starting_at(self, lo: usize) -> Self {
-        Self {
-            x1: &self.x1[lo..],
-            y1: &self.y1[lo..],
-            x2: &self.x2[lo..],
-            y2: &self.y2[lo..],
-            area: &self.area[lo..],
-        }
-    }
-
-    fn get(self, i: usize) -> Xyxy {
-        Xyxy::new(self.x1[i], self.y1[i], self.x2[i], self.y2[i])
-    }
-
-    /// Whether a vector load at any multiple of [`LANES`] below `n` is in bounds.
-    #[cfg(target_arch = "x86_64")]
-    fn covers(self, n: usize) -> bool {
-        let need = n.next_multiple_of(LANES);
-        [self.x1, self.y1, self.x2, self.y2, self.area].iter().all(|f| f.len() >= need)
-    }
+    crate::short_fns!(
+        fn starting_at(self, lo: usize) -> Self => Self { x1: &self.x1[lo..], y1: &self.y1[lo..], x2: &self.x2[lo..], y2: &self.y2[lo..], area: &self.area[lo..], } => "The boxes from `lo` on, with the padding after the last one.";
+        fn get(self, i: usize) -> Xyxy => Xyxy::new(self.x1[i], self.y1[i], self.x2[i], self.y2[i]);
+        #[cfg(target_arch = "x86_64")] fn covers(self, n: usize) -> bool => { let need = n.next_multiple_of(LANES); [self.x1, self.y1, self.x2, self.y2, self.area].iter().all(|f| f.len() >= need) } => "Whether a vector load at any multiple of [`LANES`] below `n` is in bounds.";
+    );
 }
 
-/// Greedy NMS over `boxes` sorted by descending score; stops after `limit` survivors.
-pub fn nms_sorted(boxes: &[Xyxy], iou_thr: f32, limit: usize) -> Vec<usize> {
-    suppress_sorted(boxes, iou_thr, limit, false, false).0
-}
-
-/// [`nms_sorted`] also returning each input position's first suppressor index in `keep` (`u32::MAX` if none).
-///
-/// # Panics
-/// With more than `u32::MAX` boxes, whose positions would not fit below that marker.
-pub fn nms_sorted_with_owner(boxes: &[Xyxy], iou_thr: f32, limit: usize) -> (Vec<usize>, Vec<u32>) {
-    suppress_sorted(boxes, iou_thr, limit, true, false)
-}
-
-/// Greedy DIoU-NMS (Zheng et al. 2020) over `boxes` sorted by descending score.
-pub fn diou_nms_sorted(boxes: &[Xyxy], iou_thr: f32, limit: usize) -> Vec<usize> {
-    suppress_sorted(boxes, iou_thr, limit, false, true).0
-}
-
-/// [`diou_nms_sorted`] with per-input owner tracking (same convention as [`nms_sorted_with_owner`]).
-///
-/// # Panics
-/// As [`nms_sorted_with_owner`].
-pub fn diou_nms_sorted_with_owner(boxes: &[Xyxy], iou_thr: f32, limit: usize) -> (Vec<usize>, Vec<u32>) {
-    suppress_sorted(boxes, iou_thr, limit, true, true)
-}
+crate::short_fns!(
+    pub fn nms_sorted(boxes: &[Xyxy], iou_thr: f32, limit: usize) -> Vec<usize> => suppress_sorted(boxes, iou_thr, limit, false, false).0 => "Greedy NMS over `boxes` sorted by descending score; stops after `limit` survivors.";
+    pub fn nms_sorted_with_owner(boxes: &[Xyxy], iou_thr: f32, limit: usize) -> (Vec<usize>, Vec<u32>) => suppress_sorted(boxes, iou_thr, limit, true, false) => "[`nms_sorted`] also returning each input position's first suppressor index in `keep` (`u32::MAX` if none).\n\n# Panics\nWith more than `u32::MAX` boxes, whose positions would not fit below that marker.";
+    pub fn diou_nms_sorted(boxes: &[Xyxy], iou_thr: f32, limit: usize) -> Vec<usize> => suppress_sorted(boxes, iou_thr, limit, false, true).0 => "Greedy DIoU-NMS (Zheng et al. 2020) over `boxes` sorted by descending score.";
+    pub fn diou_nms_sorted_with_owner(boxes: &[Xyxy], iou_thr: f32, limit: usize) -> (Vec<usize>, Vec<u32>) => suppress_sorted(boxes, iou_thr, limit, true, true) => "[`diou_nms_sorted`] with per-input owner tracking (same convention as [`nms_sorted_with_owner`]).\n\n# Panics\nAs [`nms_sorted_with_owner`].";
+);
 
 fn suppress_sorted(
     boxes: &[Xyxy],
@@ -254,12 +219,9 @@ unsafe fn suppress_iou_avx2(
     }
 }
 
-/// Mask of the lanes that hold one of the `left` remaining boxes.
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-fn lanes_below(left: usize) -> u32 {
-    if left >= LANES { (1 << LANES) - 1 } else { (1 << left) - 1 }
-}
+crate::short_fns!(
+    #[cfg(target_arch = "x86_64")] #[inline(always)] fn lanes_below(left: usize) -> u32 => if left >= LANES { (1 << LANES) - 1 } else { (1 << left) - 1 } => "Mask of the lanes that hold one of the `left` remaining boxes.";
+);
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
@@ -524,15 +486,10 @@ pub(super) fn score_rank(score: f32) -> u32 {
 }
 
 // The index breaks ties, including between NaNs and negative infinity.
-fn score_key(score: f32, index: u32) -> u64 {
-    (u64::from(score_rank(score)) << 32) | u64::from(index)
-}
-
-pub(super) fn validate_batched(ctx: &str, boxes: &[Xyxy], scores: &[f32], classes: &[u32]) {
-    assert_eq!(boxes.len(), scores.len(), "{ctx}: boxes/scores length mismatch");
-    assert_eq!(boxes.len(), classes.len(), "{ctx}: boxes/classes length mismatch");
-    assert!(boxes.len() <= u32::MAX as usize, "{ctx}: too many boxes");
-}
+crate::short_fns!(
+    fn score_key(score: f32, index: u32) -> u64 => (u64::from(score_rank(score)) << 32) | u64::from(index);
+    pub(super) fn validate_batched(ctx: &str, boxes: &[Xyxy], scores: &[f32], classes: &[u32]) => { assert_eq!(boxes.len(), scores.len(), "{ctx}: boxes/scores length mismatch"); assert_eq!(boxes.len(), classes.len(), "{ctx}: boxes/classes length mismatch"); assert!(boxes.len() <= u32::MAX as usize, "{ctx}: too many boxes"); };
+);
 
 /// Group the positions `0..n` into per-class buckets, ascending inside each bucket. `class_of` gives a position's
 /// class. Returns the grouped positions and each bucket's range in them.
@@ -574,20 +531,9 @@ pub(super) fn bucket_by_class(n: usize, class_of: impl Fn(usize) -> u32) -> (Vec
     }
 }
 
-/// Class-aware NMS. Returns kept input indices sorted by descending score, at most `max_det`.
-///
-/// # Panics
-/// If the three slices differ in length.
-pub fn batched_nms(
-    boxes: &[Xyxy],
-    scores: &[f32],
-    classes: &[u32],
-    iou_thr: f32,
-    max_det: usize,
-    agnostic: bool,
-) -> Vec<usize> {
-    batched_nms_inner(boxes, scores, classes, iou_thr, max_det, agnostic, false, false).0
-}
+crate::short_fns!(
+    pub fn batched_nms(boxes: &[Xyxy], scores: &[f32], classes: &[u32], iou_thr: f32, max_det: usize, agnostic: bool,) -> Vec<usize> => batched_nms_inner(boxes, scores, classes, iou_thr, max_det, agnostic, false, false).0 => "Class-aware NMS. Returns kept input indices sorted by descending score, at most `max_det`.\n\n# Panics\nIf the three slices differ in length.";
+);
 
 /// Class-aware NMS supporting every [`NmsKind`], returning `(input_index, final_score)` pairs.
 ///

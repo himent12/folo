@@ -127,17 +127,9 @@ fn add_pixel(bins: &mut [f32], rgb: [u8; 3]) {
     bins[HUES + low + 1] += (1.0 - colorful) * part;
 }
 
-/// Writes `v` at unit length to `out`. False for zeros and non-finite values.
-pub(super) fn normalize_into(v: &[f32], out: &mut [f32]) -> bool {
-    let norm = v.iter().map(|&x| x as f64 * x as f64).sum::<f64>().sqrt();
-    let usable = norm > 0.0 && norm.is_finite();
-    if usable {
-        for (o, &x) in out.iter_mut().zip(v) {
-            *o = (x as f64 / norm) as f32;
-        }
-    }
-    usable
-}
+crate::short_fns!(
+    pub(super) fn normalize_into(v: &[f32], out: &mut [f32]) -> bool => { let norm = v.iter().map(|&x| x as f64 * x as f64).sum::<f64>().sqrt(); let usable = norm > 0.0 && norm.is_finite(); if usable { for (o, &x) in out.iter_mut().zip(v) { *o = (x as f64 / norm) as f32; } } usable } => "Writes `v` at unit length to `out`. False for zeros and non-finite values.";
+);
 
 /// `1 - cosine` of two unit vectors, from 0 to 2. None if their lengths differ.
 pub(super) fn cosine_distance(a: &[f32], b: &[f32]) -> Option<f32> {
@@ -165,28 +157,12 @@ pub(super) struct Embeddings {
 }
 
 impl Embeddings {
-    /// Forgets the last frame. The next embeddings have `dim` values each.
-    pub(super) fn clear(&mut self, dim: usize) {
-        self.dim = dim;
-        self.values.clear();
-        self.known.clear();
-    }
-
-    /// Adds the next detection. `fill` gets zeros to write to, and returns whether there is an embedding.
-    pub(super) fn push(&mut self, fill: impl FnOnce(&mut [f32]) -> bool) {
-        let from = self.values.len();
-        self.values.resize(from + self.dim, 0.0);
-        self.known.push(fill(&mut self.values[from..]));
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.known.is_empty()
-    }
-
-    pub(super) fn get(&self, detection: usize) -> Option<&[f32]> {
-        let known = *self.known.get(detection)?;
-        known.then(|| &self.values[detection * self.dim..][..self.dim])
-    }
+    crate::short_fns!(
+        pub(super) fn clear(&mut self, dim: usize) => { self.dim = dim; self.values.clear(); self.known.clear(); } => "Forgets the last frame. The next embeddings have `dim` values each.";
+        pub(super) fn push(&mut self, fill: impl FnOnce(&mut [f32]) -> bool) => { let from = self.values.len(); self.values.resize(from + self.dim, 0.0); self.known.push(fill(&mut self.values[from..])); } => "Adds the next detection. `fill` gets zeros to write to, and returns whether there is an embedding.";
+        pub(super) fn is_empty(&self) -> bool => self.known.is_empty();
+        pub(super) fn get(&self, detection: usize) -> Option<&[f32]> => { let known = *self.known.get(detection)?; known.then(|| &self.values[detection * self.dim..][..self.dim]) };
+    );
 }
 
 /// The moving average of a track's embeddings, at unit length. Empty until the first one.

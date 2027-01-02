@@ -11,21 +11,9 @@ use crate::obb::*;
 use crate::task_head::tests::{fit_trainer_tests, statistics};
 use crate::test_util::{f32v, test_gpu, test_gpu_context};
 
-/// Two synthetic 64-pixel images with rotated shapes, in one batch without augmentation.
-fn loader(classes: usize) -> ObbLoader {
-    let cfg = SyntheticObbConfig {
-        images: 2,
-        classes: OBB_SHAPES[..classes].iter().map(|c| c.to_string()).collect(),
-        imgsz: 64,
-        seed: 2,
-        min_objects: 1,
-        max_objects: 2,
-        val_fraction: 0.0,
-        ..SyntheticObbConfig::default()
-    };
-    let data = SyntheticObb::new(cfg, Split::Train).unwrap();
-    ObbLoader::new(Arc::new(data), ObbLoaderConfig { shuffle: false, ..ObbLoaderConfig::val(2, 64) }).unwrap()
-}
+crate::short_fns!(
+    fn loader(classes: usize) -> ObbLoader => { let cfg = SyntheticObbConfig { images: 2, classes: OBB_SHAPES[..classes].iter().map(|c| c.to_string()).collect(), imgsz: 64, seed: 2, min_objects: 1, max_objects: 2, val_fraction: 0.0, ..SyntheticObbConfig::default() }; let data = SyntheticObb::new(cfg, Split::Train).unwrap(); ObbLoader::new(Arc::new(data), ObbLoaderConfig { shuffle: false, ..ObbLoaderConfig::val(2, 64) }).unwrap() } => "Two synthetic 64-pixel images with rotated shapes, in one batch without augmentation.";
+);
 
 fn config(o2o: bool) -> ModelConfig {
     let mut c = ModelConfig::new("n", 2).unwrap();
@@ -37,18 +25,9 @@ fn config(o2o: bool) -> ModelConfig {
     c
 }
 
-fn fit_config(epochs: u32) -> FitConfig {
-    FitConfig {
-        epochs,
-        optimizer: OptimKind::AdamW,
-        lr0: 0.005,
-        lrf: 0.1,
-        warmup_epochs: 1.0,
-        weight_decay: 0.0,
-        nominal_batch: 2,
-        ..FitConfig::default()
-    }
-}
+crate::short_fns!(
+    fn fit_config(epochs: u32) -> FitConfig => FitConfig { epochs, optimizer: OptimKind::AdamW, lr0: 0.005, lrf: 0.1, warmup_epochs: 1.0, weight_decay: 0.0, nominal_batch: 2, ..FitConfig::default() };
+);
 
 #[test]
 fn a_small_model_overfits_rotated_shapes() {

@@ -396,15 +396,9 @@ impl AssignDiagAccumulator {
     }
 }
 
-fn collect_strides(anchors: &Anchors) -> Vec<u32> {
-    if !anchors.levels.is_empty() {
-        return anchors.levels.iter().map(|l| l.stride).collect();
-    }
-    let mut out: Vec<u32> = anchors.strides.iter().map(|s| s.round().max(1.0) as u32).collect();
-    out.sort_unstable();
-    out.dedup();
-    out
-}
+crate::short_fns!(
+    fn collect_strides(anchors: &Anchors) -> Vec<u32> => { if !anchors.levels.is_empty() { return anchors.levels.iter().map(|l| l.stride).collect(); } let mut out: Vec<u32> = anchors.strides.iter().map(|s| s.round().max(1.0) as u32).collect(); out.sort_unstable(); out.dedup(); out };
+);
 
 fn has_anchor_inside(
     gt: &Xyxy,

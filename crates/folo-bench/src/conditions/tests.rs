@@ -27,41 +27,14 @@ fn scene(w: u32, h: u32) -> RgbImage {
     })
 }
 
-fn bx(x1: f32, y1: f32, x2: f32, y2: f32) -> BBox {
-    BBox { class: 0, x1, y1, x2, y2 }
-}
-
-fn mean(img: &RgbImage) -> f64 {
-    img.as_raw().iter().map(|&v| v as f64).sum::<f64>() / img.as_raw().len() as f64
-}
-
-fn std(img: &RgbImage) -> f64 {
-    let m = mean(img);
-    (img.as_raw().iter().map(|&v| (v as f64 - m).powi(2)).sum::<f64>() / img.as_raw().len() as f64).sqrt()
-}
-
-fn hf(img: &RgbImage) -> f64 {
-    let (w, h) = img.dimensions();
-    let mut s = 0.0;
-    for y in 0..h - 1 {
-        for x in 0..w - 1 {
-            let (p, r, d) = (img.get_pixel(x, y), img.get_pixel(x + 1, y), img.get_pixel(x, y + 1));
-            for c in 0..3 {
-                s += (p[c] as f64 - r[c] as f64).abs() + (p[c] as f64 - d[c] as f64).abs();
-            }
-        }
-    }
-    s / (w as f64 * h as f64)
-}
-
-fn diff(a: &RgbImage, b: &RgbImage) -> f64 {
-    a.as_raw().iter().zip(b.as_raw()).map(|(&x, &y)| (x as f64 - y as f64).abs()).sum::<f64>()
-        / a.as_raw().len() as f64
-}
-
-fn run(c: Condition, s: u8, img: &RgbImage) -> RgbImage {
-    apply(c, s, img, &[bx(10.0, 10.0, 60.0, 50.0)], 7).unwrap().0
-}
+crate::short_fns!(
+    fn bx(x1: f32, y1: f32, x2: f32, y2: f32) -> BBox => BBox { class: 0, x1, y1, x2, y2 };
+    fn mean(img: &RgbImage) -> f64 => img.as_raw().iter().map(|&v| v as f64).sum::<f64>() / img.as_raw().len() as f64;
+    fn std(img: &RgbImage) -> f64 => { let m = mean(img); (img.as_raw().iter().map(|&v| (v as f64 - m).powi(2)).sum::<f64>() / img.as_raw().len() as f64).sqrt() };
+    fn hf(img: &RgbImage) -> f64 => { let (w, h) = img.dimensions(); let mut s = 0.0; for y in 0..h - 1 { for x in 0..w - 1 { let (p, r, d) = (img.get_pixel(x, y), img.get_pixel(x + 1, y), img.get_pixel(x, y + 1)); for c in 0..3 { s += (p[c] as f64 - r[c] as f64).abs() + (p[c] as f64 - d[c] as f64).abs(); } } } s / (w as f64 * h as f64) };
+    fn diff(a: &RgbImage, b: &RgbImage) -> f64 => a.as_raw().iter().zip(b.as_raw()).map(|(&x, &y)| (x as f64 - y as f64).abs()).sum::<f64>() / a.as_raw().len() as f64;
+    fn run(c: Condition, s: u8, img: &RgbImage) -> RgbImage => apply(c, s, img, &[bx(10.0, 10.0, 60.0, 50.0)], 7).unwrap().0;
+);
 
 #[test]
 fn catalog_sizes_seeds_and_boxes() {

@@ -47,20 +47,10 @@ use serde::{Deserialize, Serialize};
 
 const OP: &str = "detection_loss";
 
-fn invalid(msg: impl Into<String>) -> Error {
-    Error::InvalidArgument { op: OP, msg: msg.into() }
-}
-
-/// Return a graph-connected `F32` scalar zero on `inputs[0].device()` whose backward produces
-/// matching-shape/dtype zeros for every input (avoiding NaN/Inf poisoning on disabled losses).
-pub(crate) fn zero_connected<const N: usize>(op: &'static str, inputs: &[&Tensor; N]) -> Result<Tensor> {
-    let dev = inputs[0].device();
-    let out = Tensor::zeros_with([], DType::F32, dev)?;
-    let specs = inputs.map(|t| (t.shape().clone(), t.dtype()));
-    Tensor::custom_op(op, inputs, out, move |_| {
-        specs.iter().map(|(s, dt)| Ok(Some(Tensor::zeros_with(s, *dt, dev)?))).collect()
-    })
-}
+crate::short_fns!(
+    fn invalid(msg: impl Into<String>) -> Error => Error::InvalidArgument { op: OP, msg: msg.into() };
+    pub(crate) fn zero_connected<const N: usize>(op: &'static str, inputs: &[&Tensor; N]) -> Result<Tensor> => { let dev = inputs[0].device(); let out = Tensor::zeros_with([], DType::F32, dev)?; let specs = inputs.map(|t| (t.shape().clone(), t.dtype())); Tensor::custom_op(op, inputs, out, move |_| { specs.iter().map(|(s, dt)| Ok(Some(Tensor::zeros_with(s, *dt, dev)?))).collect() }) } => "Return a graph-connected `F32` scalar zero on `inputs[0].device()` whose backward produces\nmatching-shape/dtype zeros for every input (avoiding NaN/Inf poisoning on disabled losses).";
+);
 
 pub_enums! {
     /// Which classification loss [`detection_loss`] uses.
@@ -154,16 +144,8 @@ impl LossConfig {
     short_fns!(
         pub fn o2o() -> Self => Self { tal: TalConfig::o2o(), ..Self::default() } => "The one-to-one branch's loss (MODEL.md §6.6).";
         pub fn o2o_branch(&self, keeps_tal: bool) -> Self => Self { tal: if keeps_tal { self.tal.one_to_one() } else { TalConfig::o2o() }, ..*self } => "The one-to-one branch's loss of a run with this config.";
+        pub fn uses_focal_bias_prior(&self) -> bool => match self.cls_loss { ClsLossKind::Bce => self.mal_gamma > 0.0, ClsLossKind::Vfl => self.vfl_gamma > 0.0, ClsLossKind::Qfl => self.qfl_beta > 0.0, } => "Whether this classification loss applies `p^γ` focal negative down-weighting and needs the focal bias prior.";
     );
-
-    /// Whether this classification loss applies `p^γ` focal negative down-weighting and needs the focal bias prior.
-    pub fn uses_focal_bias_prior(&self) -> bool {
-        match self.cls_loss {
-            ClsLossKind::Bce => self.mal_gamma > 0.0,
-            ClsLossKind::Vfl => self.vfl_gamma > 0.0,
-            ClsLossKind::Qfl => self.qfl_beta > 0.0,
-        }
-    }
 
     /// Validate all loss hyper-parameters (shared by [`detection_loss`] and `TrainConfig::validate`).
     pub fn validate_params(&self) -> std::result::Result<(), String> {
@@ -208,11 +190,9 @@ impl LossConfig {
     }
 }
 
-/// The weight `w_m` of the one-to-many loss after `completed` epochs of a run of `epochs` (MODEL.md §6.6).
-pub fn o2m_weight(completed: u32, epochs: u32) -> f32 {
-    let d = epochs.saturating_sub(1).max(1) as f64;
-    ((1.0 - completed as f64 / d).max(0.0) * 0.7 + 0.1) as f32
-}
+crate::short_fns!(
+    pub fn o2m_weight(completed: u32, epochs: u32) -> f32 => { let d = epochs.saturating_sub(1).max(1) as f64; ((1.0 - completed as f64 / d).max(0.0) * 0.7 + 0.1) as f32 } => "The weight `w_m` of the one-to-many loss after `completed` epochs of a run of `epochs` (MODEL.md §6.6).";
+);
 
 /// Dual-assignment loss of a `head = "o2o"` model (MODEL.md §6.6): `L = w_m · L_o2m + (1 − w_m) · L_o2o`.
 pub fn dual_loss(o2m: &LossOutput, o2o: &LossOutput, w_m: f32) -> Result<LossOutput> {
@@ -230,22 +210,9 @@ pub fn dual_loss(o2m: &LossOutput, o2o: &LossOutput, w_m: f32) -> Result<LossOut
     })
 }
 
-/// Loss of one training step (§8.3): `o2m` plus optional distillation `kd`, and optional [`dual_loss`] with `o2o`.
-pub fn step_loss(
-    mut o2m: LossOutput,
-    kd: Option<&DistillLoss>,
-    o2o: Option<(&LossOutput, f32)>,
-    batch: usize,
-) -> Result<LossOutput> {
-    if let Some(kd) = kd {
-        o2m.total = o2m.total.add(&kd.total)?;
-        o2m.total_value += batch as f32 * (kd.cls + kd.dfl);
-    }
-    match o2o {
-        Some((o2o, w_m)) => dual_loss(&o2m, o2o, w_m),
-        None => Ok(o2m),
-    }
-}
+crate::short_fns!(
+    pub fn step_loss(mut o2m: LossOutput, kd: Option<&DistillLoss>, o2o: Option<(&LossOutput, f32)>, batch: usize,) -> Result<LossOutput> => { if let Some(kd) = kd { o2m.total = o2m.total.add(&kd.total)?; o2m.total_value += batch as f32 * (kd.cls + kd.dfl); } match o2o { Some((o2o, w_m)) => dual_loss(&o2m, o2o, w_m), None => Ok(o2m), } } => "Loss of one training step (§8.3): `o2m` plus optional distillation `kd`, and optional [`dual_loss`] with `o2o`.";
+);
 
 pub_structs! {
     /// The ground truth of one image: boxes in input pixels, their class ids, and optional per-box weights.
@@ -264,15 +231,9 @@ impl ImageTargets {
     );
 }
 
-/// Group folo-data's target rows `[batch_idx, class, cx, cy, w, h]` by image and convert to `xyxy` input pixels.
-pub fn targets_from_normalized(
-    rows: &[[f32; 6]],
-    batch: usize,
-    height: u32,
-    width: u32,
-) -> Result<Vec<ImageTargets>> {
-    targets_from_normalized_with_weights(rows, None, batch, height, width)
-}
+crate::short_fns!(
+    pub fn targets_from_normalized(rows: &[[f32; 6]], batch: usize, height: u32, width: u32,) -> Result<Vec<ImageTargets>> => targets_from_normalized_with_weights(rows, None, batch, height, width) => "Group folo-data's target rows `[batch_idx, class, cx, cy, w, h]` by image and convert to `xyxy` input pixels.";
+);
 
 /// Group folo-data's target rows `[batch_idx, class, cx, cy, w, h]` and optional aligned per-box weights
 /// by image, converting boxes to `xyxy` input pixels.
@@ -401,20 +362,9 @@ impl LossOutput {
     }
 }
 
-/// [`check_head`] for the host terms, which compute on `F32` tensors only.
-fn check_inputs(
-    box_raw: &Tensor,
-    cls_raw: &Tensor,
-    anchors: &Anchors,
-    cfg: &LossConfig,
-) -> Result<(usize, usize, usize)> {
-    for t in [box_raw, cls_raw] {
-        if t.dtype() != DType::F32 {
-            return Err(Error::DTypeMismatch { op: OP, expected: DType::F32, got: t.dtype() });
-        }
-    }
-    check_head(box_raw, cls_raw, anchors, cfg)
-}
+crate::short_fns!(
+    fn check_inputs(box_raw: &Tensor, cls_raw: &Tensor, anchors: &Anchors, cfg: &LossConfig,) -> Result<(usize, usize, usize)> => { for t in [box_raw, cls_raw] { if t.dtype() != DType::F32 { return Err(Error::DTypeMismatch { op: OP, expected: DType::F32, got: t.dtype() }); } } check_head(box_raw, cls_raw, anchors, cfg) } => "[`check_head`] for the host terms, which compute on `F32` tensors only.";
+);
 
 /// Checks devices, settings, and shapes of head outputs and returns `(B, nc, A)`.
 fn check_head(
@@ -443,20 +393,10 @@ fn check_head(
     Ok((b, nc, a))
 }
 
-fn host_f32<R>(t: &Tensor, f: impl FnOnce(&[f32]) -> R) -> Result<R> {
-    if t.device().is_cpu() { t.with_f32_slice(f) } else { Ok(f(&t.to_vec::<f32>()?)) }
-}
-
-/// The full detection loss of `docs/MODEL.md` §7 (host or folo-gpu kernels).
-pub fn detection_loss(
-    box_raw: &Tensor,
-    cls_raw: &Tensor,
-    anchors: &Anchors,
-    targets: &[ImageTargets],
-    cfg: &LossConfig,
-) -> Result<LossOutput> {
-    detection_loss_in_run(box_raw, cls_raw, anchors, targets, cfg, RunTerms::default())
-}
+crate::short_fns!(
+    fn host_f32<R>(t: &Tensor, f: impl FnOnce(&[f32]) -> R) -> Result<R> => if t.device().is_cpu() { t.with_f32_slice(f) } else { Ok(f(&t.to_vec::<f32>()?)) };
+    pub fn detection_loss(box_raw: &Tensor, cls_raw: &Tensor, anchors: &Anchors, targets: &[ImageTargets], cfg: &LossConfig,) -> Result<LossOutput> => detection_loss_in_run(box_raw, cls_raw, anchors, targets, cfg, RunTerms::default()) => "The full detection loss of `docs/MODEL.md` §7 (host or folo-gpu kernels).";
+);
 
 /// What a training run adds to its [`LossConfig`]: state that changes while it trains and values made from its data.
 #[derive(Clone, Copy)]
@@ -474,16 +414,9 @@ impl Default for RunTerms<'_> {
     }
 }
 
-pub(crate) fn detection_loss_in_run(
-    box_raw: &Tensor,
-    cls_raw: &Tensor,
-    anchors: &Anchors,
-    targets: &[ImageTargets],
-    cfg: &LossConfig,
-    run: RunTerms<'_>,
-) -> Result<LossOutput> {
-    detection_loss_for_distill_in_run(box_raw, cls_raw, anchors, targets, cfg, false, run).map(|(out, _)| out)
-}
+crate::short_fns!(
+    pub(crate) fn detection_loss_in_run(box_raw: &Tensor, cls_raw: &Tensor, anchors: &Anchors, targets: &[ImageTargets], cfg: &LossConfig, run: RunTerms<'_>,) -> Result<LossOutput> => detection_loss_for_distill_in_run(box_raw, cls_raw, anchors, targets, cfg, false, run).map(|(out, _)| out);
+);
 
 /// Supervised assignment context kept alongside [`LossOutput`] for distillation.
 pub enum DistillAssignment {
@@ -501,12 +434,9 @@ pub(crate) enum TrainingAssignment {
 }
 
 impl TrainingAssignment {
-    pub(crate) fn into_distill(self) -> DistillAssignment {
-        match self {
-            Self::Host(a) => DistillAssignment::Host(a),
-            Self::Device { assignment, .. } => DistillAssignment::Device(assignment),
-        }
-    }
+    crate::short_fns!(
+        pub(crate) fn into_distill(self) -> DistillAssignment => match self { Self::Host(a) => DistillAssignment::Host(a), Self::Device { assignment, .. } => DistillAssignment::Device(assignment), };
+    );
 }
 
 impl DistillAssignment {
@@ -532,19 +462,9 @@ impl DistillAssignment {
     }
 }
 
-/// [`detection_loss`], also returning the supervised [`DistillAssignment`] when `keep_assignment` is true.
-pub fn detection_loss_for_distill(
-    box_raw: &Tensor,
-    cls_raw: &Tensor,
-    anchors: &Anchors,
-    targets: &[ImageTargets],
-    cfg: &LossConfig,
-    keep_assignment: bool,
-) -> Result<(LossOutput, Option<DistillAssignment>)> {
-    let run = RunTerms::default();
-    detection_loss_for_distill_in_run(box_raw, cls_raw, anchors, targets, cfg, keep_assignment, run)
-        .map(|(loss, asg)| (loss, asg.map(TrainingAssignment::into_distill)))
-}
+crate::short_fns!(
+    pub fn detection_loss_for_distill(box_raw: &Tensor, cls_raw: &Tensor, anchors: &Anchors, targets: &[ImageTargets], cfg: &LossConfig, keep_assignment: bool,) -> Result<(LossOutput, Option<DistillAssignment>)> => { let run = RunTerms::default(); detection_loss_for_distill_in_run(box_raw, cls_raw, anchors, targets, cfg, keep_assignment, run).map(|(loss, asg)| (loss, asg.map(TrainingAssignment::into_distill))) } => "[`detection_loss`], also returning the supervised [`DistillAssignment`] when `keep_assignment` is true.";
+);
 
 pub(crate) fn detection_loss_for_distill_in_run(
     box_raw: &Tensor,
@@ -591,26 +511,7 @@ pub fn device_loss_supported(box_raw: &Tensor, cfg: &LossConfig) -> bool {
         && (2..=folo_gpu::detect::MAX_REG_MAX).contains(&cfg.reg_max)
 }
 
-/// [`detection_loss`] with the assigner on the host, whatever the device.
-pub fn detection_loss_host(
-    box_raw: &Tensor,
-    cls_raw: &Tensor,
-    anchors: &Anchors,
-    targets: &[ImageTargets],
-    cfg: &LossConfig,
-) -> Result<LossOutput> {
-    host_loss_impl(box_raw, cls_raw, anchors, targets, cfg, false, RunTerms::default()).map(|(out, _)| out)
-}
-
-fn nan_loss(device: folo_core::Device) -> Result<LossOutput> {
-    let nan = f32::NAN;
-    Ok(LossOutput {
-        total: Tensor::scalar(nan).to_device(device)?,
-        total_value: nan,
-        items: LossItems { box_: nan, cls: nan, dfl: nan },
-        num_fg: 0,
-        target_score_sum: 0.0,
-        mean_iou_loss: None,
-        mean_iou_loss_o2o: None,
-    })
-}
+crate::short_fns!(
+    pub fn detection_loss_host(box_raw: &Tensor, cls_raw: &Tensor, anchors: &Anchors, targets: &[ImageTargets], cfg: &LossConfig,) -> Result<LossOutput> => host_loss_impl(box_raw, cls_raw, anchors, targets, cfg, false, RunTerms::default()).map(|(out, _)| out) => "[`detection_loss`] with the assigner on the host, whatever the device.";
+    fn nan_loss(device: folo_core::Device) -> Result<LossOutput> => { let nan = f32::NAN; Ok(LossOutput { total: Tensor::scalar(nan).to_device(device)?, total_value: nan, items: LossItems { box_: nan, cls: nan, dfl: nan }, num_fg: 0, target_score_sum: 0.0, mean_iou_loss: None, mean_iou_loss_o2o: None, }) };
+);

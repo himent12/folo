@@ -15,18 +15,9 @@ use crate::assign::{
 use crate::boxes::Xyxy;
 use crate::decode::{Anchors, dist2bbox, sigmoid};
 
-/// Vectorisation-friendly finiteness check over a slice (exact IEEE-754 semantics).
-#[inline]
-pub(crate) fn all_finite(s: &[f32]) -> bool {
-    let mut acc = [0.0f32; 8];
-    let (chunks, rest) = s.as_chunks::<8>();
-    for ch in chunks {
-        for (a, &v) in acc.iter_mut().zip(ch) {
-            *a += v * 0.0;
-        }
-    }
-    acc.iter().all(|&v| v == 0.0) && rest.iter().all(|v| v.is_finite())
-}
+crate::short_fns!(
+    #[inline] pub(crate) fn all_finite(s: &[f32]) -> bool => { let mut acc = [0.0f32; 8]; let (chunks, rest) = s.as_chunks::<8>(); for ch in chunks { for (a, &v) in acc.iter_mut().zip(ch) { *a += v * 0.0; } } acc.iter().all(|&v| v == 0.0) && rest.iter().all(|v| v.is_finite()) } => "Vectorisation-friendly finiteness check over a slice (exact IEEE-754 semantics).";
+);
 
 pub(crate) fn decode_masked_channel_major(
     reg: &[f32],
@@ -145,14 +136,9 @@ pub(crate) struct ImageTalOutcome {
 }
 
 impl ImageTalOutcome {
-    /// Return the predicted box for the requested anchor and regression bins.
-    pub(crate) fn pd_box(&self, reg: &[f32], anchors: &Anchors, reg_max: usize, a: usize) -> Xyxy {
-        if a >= self.min_a && a < self.max_a && self.mask[a] != 0 && !self.pd_px.is_empty() {
-            self.pd_px[a - self.min_a]
-        } else {
-            decode_single_anchor(reg, anchors, reg_max, a)
-        }
-    }
+    crate::short_fns!(
+        pub(crate) fn pd_box(&self, reg: &[f32], anchors: &Anchors, reg_max: usize, a: usize) -> Xyxy => if a >= self.min_a && a < self.max_a && self.mask[a] != 0 && !self.pd_px.is_empty() { self.pd_px[a - self.min_a] } else { decode_single_anchor(reg, anchors, reg_max, a) } => "Return the predicted box for the requested anchor and regression bins.";
+    );
 }
 
 #[derive(Clone, Copy)]

@@ -39,16 +39,10 @@ pub struct FoloObbModel {
 }
 
 impl FoloObbModel {
-    /// Builds the model of `config`, initialised from seed 0.
-    pub fn new(config: &ModelConfig) -> Result<Self> {
-        Self::with_rng(config, &mut Rng::seed(0))
-    }
-
-    /// Builds the model of `config`, with initial weights drawn from `rng`.
-    pub fn with_rng(config: &ModelConfig, rng: &mut Rng) -> Result<Self> {
-        Self::check_config(config)?;
-        Self::on_detector(Detector::from_model_config(config, rng)?, config, rng)
-    }
+    crate::short_fns!(
+        pub fn new(config: &ModelConfig) -> Result<Self> => Self::with_rng(config, &mut Rng::seed(0)) => "Builds the model of `config`, initialised from seed 0.";
+        pub fn with_rng(config: &ModelConfig, rng: &mut Rng) -> Result<Self> => { Self::check_config(config)?; Self::on_detector(Detector::from_model_config(config, rng)?, config, rng) } => "Builds the model of `config`, with initial weights drawn from `rng`.";
+    );
 
     /// Refuses the settings of a detector that assume upright boxes.
     fn check_config(config: &ModelConfig) -> Result<()> {
@@ -67,16 +61,9 @@ impl FoloObbModel {
         Ok(())
     }
 
-    /// Adds fresh angle branches to the `detector` of `config`, which [`FoloObbModel::check_config`] accepts.
-    fn on_detector(detector: Detector, config: &ModelConfig, rng: &mut Rng) -> Result<Self> {
-        let channels = detector.neck_channels();
-        let mut init = Init { rng, bn_eps: config.bn_eps, bn_momentum: config.bn_momentum };
-        let angle = AngleHead::new(channels, &mut init)?;
-        let o2o_angle = (detector.has_o2o() && !detector.is_v2())
-            .then(|| AngleHead::new(channels, &mut init))
-            .transpose()?;
-        Ok(FoloObbModel { detector, angle, o2o_angle })
-    }
+    crate::short_fns!(
+        fn on_detector(detector: Detector, config: &ModelConfig, rng: &mut Rng) -> Result<Self> => { let channels = detector.neck_channels(); let mut init = Init { rng, bn_eps: config.bn_eps, bn_momentum: config.bn_momentum }; let angle = AngleHead::new(channels, &mut init)?; let o2o_angle = (detector.has_o2o() && !detector.is_v2()).then(|| AngleHead::new(channels, &mut init)).transpose()?; Ok(FoloObbModel { detector, angle, o2o_angle }) } => "Adds fresh angle branches to the `detector` of `config`, which [`FoloObbModel::check_config`] accepts.";
+    );
 
     crate::short_fns! {
         pub fn config(&self) -> Result<ModelConfig> => Ok(self.detector.metadata()?.config) => "The detector config this model was built from.";
@@ -93,26 +80,15 @@ impl FoloObbModel {
         pub fn is_fused(&self) -> bool => self.detector.is_fused() => "Whether the BatchNorms are folded into the convolutions.";
     }
 
-    /// Folds every BatchNorm into its convolution, in place, and switches to evaluation mode.
-    pub fn fuse(&mut self) -> Result<()> {
-        self.eval();
-        if !self.is_fused() {
-            self.detector.fuse()?;
-            self.angle.fuse_()?;
-            self.o2o_angle.iter_mut().try_for_each(Fuse::fuse_)?;
-        }
-        Ok(())
-    }
+    crate::short_fns!(
+        pub fn fuse(&mut self) -> Result<()> => { self.eval(); if !self.is_fused() { self.detector.fuse()?; self.angle.fuse_()?; self.o2o_angle.iter_mut().try_for_each(Fuse::fuse_)?; } Ok(()) } => "Folds every BatchNorm into its convolution, in place, and switches to evaluation mode.";
+    );
 
     impl_task_io!("FoloObbModel", "obb", "an OBB");
 
-    /// The angle branch that goes with box and class outputs of `mode`.
-    pub(crate) fn angle_head(&self, mode: HeadMode) -> &AngleHead {
-        match (mode, &self.o2o_angle) {
-            (HeadMode::O2o, Some(own)) => own,
-            _ => &self.angle,
-        }
-    }
+    crate::short_fns!(
+        pub(crate) fn angle_head(&self, mode: HeadMode) -> &AngleHead => match (mode, &self.o2o_angle) { (HeadMode::O2o, Some(own)) => own, _ => &self.angle, } => "The angle branch that goes with box and class outputs of `mode`.";
+    );
 
     /// The raw outputs for images `[B, 3, H, W]` in `0..1`, with sides that are multiples of 32. The images may have
     /// another floating-point type than the weights.
@@ -141,30 +117,11 @@ impl FoloObbModel {
         })
     }
 
-    /// Detects rotated boxes in a batch of prepared images. Call [`Module::eval`] or [`FoloObbModel::fuse`] first.
-    pub fn detect(&self, x: &Tensor, nms: &ObbNmsConfig) -> crate::Result<Vec<Vec<ObbDetection>>> {
-        let _g = no_grad();
-        self.forward(x)?.detections(nms)
-    }
-
-    /// Detects rotated boxes in one image of any size: fits it into the square of [`FoloObbModel::imgsz`] and maps the
-    /// boxes back to the image's pixels.
-    pub fn predict(&self, image: &folo_data::Image, nms: &ObbNmsConfig) -> crate::Result<Vec<ObbDetection>> {
-        self.predict_at(image, self.imgsz(), nms)
-    }
-
-    /// [`FoloObbModel::predict`] with another network input: a number for the square of this side, or an [`InputSize`].
-    pub fn predict_at(
-        &self,
-        image: &folo_data::Image,
-        size: impl Into<InputSize>,
-        nms: &ObbNmsConfig,
-    ) -> crate::Result<Vec<ObbDetection>> {
-        let (x, boxes) = self.network_input(std::slice::from_ref(image), size)?;
-        let mut dets = self.detect(&x, nms)?.pop().unwrap_or_default();
-        dets.retain_mut(|d| unletterbox(&d.bbox, &boxes[0]).map(|b| d.bbox = b).is_some());
-        Ok(dets)
-    }
+    crate::short_fns!(
+        pub fn detect(&self, x: &Tensor, nms: &ObbNmsConfig) -> crate::Result<Vec<Vec<ObbDetection>>> => { let _g = no_grad(); self.forward(x)?.detections(nms) } => "Detects rotated boxes in a batch of prepared images. Call [`Module::eval`] or [`FoloObbModel::fuse`] first.";
+        pub fn predict(&self, image: &folo_data::Image, nms: &ObbNmsConfig) -> crate::Result<Vec<ObbDetection>> => self.predict_at(image, self.imgsz(), nms) => "Detects rotated boxes in one image of any size: fits it into the square of [`FoloObbModel::imgsz`] and maps the\nboxes back to the image's pixels.";
+        pub fn predict_at(&self, image: &folo_data::Image, size: impl Into<InputSize>, nms: &ObbNmsConfig,) -> crate::Result<Vec<ObbDetection>> => { let (x, boxes) = self.network_input(std::slice::from_ref(image), size)?; let mut dets = self.detect(&x, nms)?.pop().unwrap_or_default(); dets.retain_mut(|d| unletterbox(&d.bbox, &boxes[0]).map(|b| d.bbox = b).is_some()); Ok(dets) } => "[`FoloObbModel::predict`] with another network input: a number for the square of this side, or an [`InputSize`].";
+    );
 
     /// Images of any size as one batch for [`FoloObbModel::forward`], on the model's device, and where each lies in it.
     /// Images that would need different inputs share the square, also with [`InputSize::rect`].
@@ -184,22 +141,10 @@ impl FoloObbModel {
         Ok((x, boxes))
     }
 
-    /// The metadata of a file with these weights (`folo.task = "obb"`), without metrics and a creation time.
-    pub fn metadata(&self) -> Result<FileMetadata> {
-        let (classes, imgsz) = (self.classes().to_vec(), self.imgsz());
-        let config = FORMAT.task_config(self.config()?, classes, imgsz, ObbSettings {});
-        FORMAT.metadata(&config, self.is_fused())
-    }
-
-    /// An unfused `F32` model of the same shape on the CPU. Its weights do not matter.
-    pub(super) fn twin(&self) -> Result<Self> {
-        let config = self.config()?;
-        let mut twin = Self::on_detector(Detector::for_ema(&config)?, &config, &mut Rng::seed(0))?;
-        twin.set_classes(self.classes().to_vec())?;
-        twin.set_imgsz(self.imgsz());
-        twin.set_head_mode(self.head_mode())?;
-        Ok(twin)
-    }
+    crate::short_fns!(
+        pub fn metadata(&self) -> Result<FileMetadata> => { let (classes, imgsz) = (self.classes().to_vec(), self.imgsz()); let config = FORMAT.task_config(self.config()?, classes, imgsz, ObbSettings {}); FORMAT.metadata(&config, self.is_fused()) } => "The metadata of a file with these weights (`folo.task = \"obb\"`), without metrics and a creation time.";
+        pub(super) fn twin(&self) -> Result<Self> => { let config = self.config()?; let mut twin = Self::on_detector(Detector::for_ema(&config)?, &config, &mut Rng::seed(0))?; twin.set_classes(self.classes().to_vec())?; twin.set_imgsz(self.imgsz()); twin.set_head_mode(self.head_mode())?; Ok(twin) } => "An unfused `F32` model of the same shape on the CPU. Its weights do not matter.";
+    );
 
     /// Builds the model an OBB `.folo` file describes and loads its weights.
     pub fn from_file(file: &FoloFile, purpose: Purpose) -> Result<Self> {
@@ -214,23 +159,14 @@ impl FoloObbModel {
         finalize_from_file(file, purpose, model, Self::fuse)
     }
 
-    /// Initialises the detector part from a detection checkpoint: every tensor that matches is copied, and the class
-    /// outputs are kept when the class lists differ. The angle branch keeps its own weights.
-    pub fn transfer_from(&self, file: &ModelFile) -> Result<LoadReport> {
-        self.detector.transfer_from(file)
-    }
+    crate::short_fns!(
+        pub fn transfer_from(&self, file: &ModelFile) -> Result<LoadReport> => self.detector.transfer_from(file) => "Initialises the detector part from a detection checkpoint: every tensor that matches is copied, and the class\noutputs are kept when the class lists differ. The angle branch keeps its own weights.";
+    );
 }
 
 impl Module for FoloObbModel {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        self.detector.visit_children(f);
-        f("angle", &self.angle);
-        if let Some(a) = &self.o2o_angle {
-            f("o2o_angle", a);
-        }
-    }
-
-    fn mode(&self) -> Option<&Mode> {
-        self.detector.mode()
-    }
+    crate::short_fns!(
+        fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) => { self.detector.visit_children(f); f("angle", &self.angle); if let Some(a) = &self.o2o_angle { f("o2o_angle", a); } };
+        fn mode(&self) -> Option<&Mode> => self.detector.mode();
+    );
 }

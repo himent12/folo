@@ -121,32 +121,26 @@ impl TrackConfig {
     }
 }
 
-/// One active tracked detection emitted by [`ByteTracker::update`] or [`Predictor::predict_sequence`]. The box `B` is
-/// upright, except from an [`ObbTracker`] ([`TrackedObb`]).
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct TrackedDetection<B = Xyxy> {
-    /// Persistent monotonically increasing track ID (starts at `1`).
-    pub track_id: u64,
-    /// Total frames elapsed since this track was created (`1` on creation frame).
-    pub age: u32,
-    /// Total matched detection updates accumulated by this track.
-    pub hits: u32,
-    /// Object class index (`Detection::class`).
-    pub class_id: u32,
-    /// Latest matched detection confidence score.
-    pub score: f32,
-    /// Current Kalman-filtered bounding box in image pixel coordinates.
-    pub bbox: B,
-}
+crate::pub_structs! {
+    /// One active tracked detection emitted by [`ByteTracker::update`] or [`Predictor::predict_sequence`]. The box `B` is
+    /// upright, except from an [`ObbTracker`] ([`TrackedObb`]).
+    #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+    pub struct TrackedDetection<B = Xyxy> {
+        pub track_id: u64 => "Persistent monotonically increasing track ID (starts at `1`).",
+        pub age: u32 => "Total frames elapsed since this track was created (`1` on creation frame).",
+        pub hits: u32 => "Total matched detection updates accumulated by this track.",
+        pub class_id: u32 => "Object class index (`Detection::class`).",
+        pub score: f32 => "Latest matched detection confidence score.",
+        pub bbox: B => "Current Kalman-filtered bounding box in image pixel coordinates.",
+    }
 
-/// A currently coasting (temporarily unmatched/occluded) confirmed track held in [`ByteTracker`]'s
-/// recovery buffer.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct CoastingTrack<B = Xyxy> {
-    /// Latest Kalman-predicted track state.
-    pub track: TrackedDetection<B>,
-    /// Consecutive missed frames since the last matched detection (`>= 1`).
-    pub time_since_update: u32,
+    /// A currently coasting (temporarily unmatched/occluded) confirmed track held in [`ByteTracker`]'s
+    /// recovery buffer.
+    #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+    pub struct CoastingTrack<B = Xyxy> {
+        pub track: TrackedDetection<B> => "Latest Kalman-predicted track state.",
+        pub time_since_update: u32 => "Consecutive missed frames since the last matched detection (`>= 1`).",
+    }
 }
 
 /// What a tracker lets callers do with its [`TrackStore`], which is at the given field.
@@ -211,20 +205,9 @@ pub struct ByteTracker {
 
 /// ByteTrack matches by IoU alone and remembers nothing but the filter.
 impl<F: BoxFilter> TwoStagePolicy<F, ()> for TrackConfig {
-    fn associate(
-        &self,
-        stage: Stage,
-        tracks: &[Track<F>],
-        dets: &[Candidate<F::Shape>],
-        _id_of: impl Fn(usize) -> usize,
-    ) -> Association {
-        let min_iou = match stage {
-            Stage::High => self.match_iou,
-            Stage::Low => self.second_match_iou,
-            Stage::Tentative => self.tentative_match_iou,
-        };
-        associate(tracks, dets, min_iou, self.class_aware)
-    }
+    crate::short_fns!(
+        fn associate(&self, stage: Stage, tracks: &[Track<F>], dets: &[Candidate<F::Shape>], _id_of: impl Fn(usize) -> usize,) -> Association => { let min_iou = match stage { Stage::High => self.match_iou, Stage::Low => self.second_match_iou, Stage::Tentative => self.tentative_match_iou, }; associate(tracks, dets, min_iou, self.class_aware) };
+    );
 
     fn remember(&self, _memory: &mut (), _id: usize) {}
 
@@ -238,11 +221,9 @@ impl Default for ByteTracker {
 }
 
 impl ByteTracker {
-    /// Create a new tracker with validated [`TrackConfig`].
-    pub fn new(cfg: TrackConfig) -> Result<Self> {
-        cfg.validate()?;
-        Ok(ByteTracker { cfg, store: TrackStore::new() })
-    }
+    crate::short_fns!(
+        pub fn new(cfg: TrackConfig) -> Result<Self> => { cfg.validate()?; Ok(ByteTracker { cfg, store: TrackStore::new() }) } => "Create a new tracker with validated [`TrackConfig`].";
+    );
 
     crate::short_fns! {
         pub fn config(&self) -> &TrackConfig => &self.cfg => "The tracker's configuration.";

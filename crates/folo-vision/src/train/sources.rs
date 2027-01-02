@@ -13,18 +13,16 @@ use crate::preset::coco::sha256_hex;
 /// [`SourceFiles::weights`] of a run that started from random weights.
 pub(super) const NONE: &str = "none";
 
-/// The weights files a run used, each as the SHA-256 (lowercase hex) of the bytes that were loaded.
-///
-/// Stored as [`SOURCES_KEY`] in `folo.train` and `config.json`. A run without the key did not record its files.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SourceFiles {
-    /// The start weights, or `none` for random weights.
-    pub weights: String,
-    /// The teachers in their order. Empty without one.
-    pub teachers: Vec<String>,
-    /// Teachers of earlier epochs that a resume replaced or dropped.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub earlier_teachers: Vec<String>,
+crate::pub_structs! {
+    /// The weights files a run used, each as the SHA-256 (lowercase hex) of the bytes that were loaded.
+    ///
+    /// Stored as [`SOURCES_KEY`] in `folo.train` and `config.json`. A run without the key did not record its files.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct SourceFiles {
+        pub weights: String => "The start weights, or `none` for random weights.",
+        pub teachers: Vec<String> => "The teachers in their order. Empty without one.",
+        @skip("Vec::is_empty") pub earlier_teachers: Vec<String> => "Teachers of earlier epochs that a resume replaced or dropped.",
+    }
 }
 
 /// The digest of the bytes `file` was opened with.
@@ -74,20 +72,11 @@ impl SourceFiles {
 }
 
 impl Trainer {
-    pub(super) fn teacher_sha256(&self) -> Vec<String> {
-        self.teacher.as_ref().map_or_else(Vec::new, |t| t.sha256().to_vec())
-    }
-
-    /// Whether `other` loaded the same files. Also compares the teachers when the run has no record of them.
-    pub(super) fn same_files(&self, other: &Self) -> bool {
-        self.sources == other.sources && self.teacher_sha256() == other.teacher_sha256()
-    }
-
-    /// Records the files of a new run.
-    pub(super) fn record_sources(&mut self, weights: Option<&(PathBuf, ModelFile)>) {
-        self.sources = Some(SourceFiles::new(weights.map(|(_, file)| file), self.teacher_sha256()));
-        self.weights_file = weights.map(|(path, _)| path.clone());
-    }
+    crate::short_fns!(
+        pub(super) fn teacher_sha256(&self) -> Vec<String> => self.teacher.as_ref().map_or_else(Vec::new, |t| t.sha256().to_vec());
+        pub(super) fn same_files(&self, other: &Self) -> bool => self.sources == other.sources && self.teacher_sha256() == other.teacher_sha256() => "Whether `other` loaded the same files. Also compares the teachers when the run has no record of them.";
+        pub(super) fn record_sources(&mut self, weights: Option<&(PathBuf, ModelFile)>) => { self.sources = Some(SourceFiles::new(weights.map(|(_, file)| file), self.teacher_sha256())); self.weights_file = weights.map(|(path, _)| path.clone()); } => "Records the files of a new run.";
+    );
 
     /// Takes over the record of the checkpoint `shown` with the settings `train`, and compares the teachers with it.
     /// `new_teacher`: see [`super::ResumeOverrides::new_teacher`].

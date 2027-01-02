@@ -2,23 +2,10 @@
 
 use folo_core::{DType, Result, Tensor};
 
-/// Overflow/underflow-safe `exp(a - b)` in `f64` for `a <= b` down to `-700.0` (propagating `NaN`).
-#[inline(always)]
-pub(super) fn exp_neg_f64(a: f32, b: f32) -> f64 {
-    let d = a as f64 - b as f64;
-    if d <= -700.0 { 0.0 } else { d.exp() }
-}
-
-/// Update shifted log-sum-exp state `(max, sum_exp)` with one logit `x`.
-#[inline(always)]
-fn lse_push(m: &mut f32, a: &mut f64, x: f32) {
-    if x > *m {
-        *a = *a * exp_neg_f64(*m, x) + 1.0;
-        *m = x;
-    } else {
-        *a += exp_neg_f64(x, *m);
-    }
-}
+crate::short_fns!(
+    #[inline(always)] pub(super) fn exp_neg_f64(a: f32, b: f32) -> f64 => { let d = a as f64 - b as f64; if d <= -700.0 { 0.0 } else { d.exp() } } => "Overflow/underflow-safe `exp(a - b)` in `f64` for `a <= b` down to `-700.0` (propagating `NaN`).";
+    #[inline(always)] fn lse_push(m: &mut f32, a: &mut f64, x: f32) => if x > *m { *a = *a * exp_neg_f64(*m, x) + 1.0; *m = x; } else { *a += exp_neg_f64(x, *m); } => "Update shifted log-sum-exp state `(max, sum_exp)` with one logit `x`.";
+);
 
 /// Wrap an `f64`-accumulated DFL auxiliary term and its unit logit gradients in a `Tensor::custom_op`.
 fn dfl_custom_op(

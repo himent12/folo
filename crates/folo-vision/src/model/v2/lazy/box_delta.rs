@@ -1,14 +1,8 @@
 //! Sparse FDR projection for one level of candidate-first CPU prediction.
 
-/// The scalar accumulation order shared by the box and IoU projections.
-#[inline]
-pub(super) fn dot(w: &[f32], x: &[f32]) -> f32 {
-    let mut acc = 0.0f32;
-    for (&wv, &xv) in w.iter().zip(x) {
-        acc = wv.mul_add(xv, acc);
-    }
-    acc
-}
+crate::short_fns!(
+    #[inline] pub(super) fn dot(w: &[f32], x: &[f32]) -> f32 => { let mut acc = 0.0f32; for (&wv, &xv) in w.iter().zip(x) { acc = wv.mul_add(xv, acc); } acc } => "The scalar accumulation order shared by the box and IoU projections.";
+);
 
 /// Keep the transpose inside the existing weight borrow (including alias snapshots).
 /// It cannot survive a weight update, and levels with no survivors never build it.
@@ -79,19 +73,9 @@ fn scalar(
     }
 }
 
-/// For 16 bins per side, vectorize the 64 independent outputs in eight AVX registers.
-/// Each lane sees every input in order, even when only one candidate survives.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-fn project_avx2(packed: &[[f32; 64]], hidden: &[f32]) -> [f32; 64] {
-    let mut sums = [0.0f32; 64];
-    for (column, &x) in packed.iter().zip(hidden) {
-        for oc in 0..64 {
-            sums[oc] = column[oc].mul_add(x, sums[oc]);
-        }
-    }
-    sums
-}
+crate::short_fns!(
+    #[cfg(target_arch = "x86_64")] #[target_feature(enable = "avx2,fma")] fn project_avx2(packed: &[[f32; 64]], hidden: &[f32]) -> [f32; 64] => { let mut sums = [0.0f32; 64]; for (column, &x) in packed.iter().zip(hidden) { for oc in 0..64 { sums[oc] = column[oc].mul_add(x, sums[oc]); } } sums } => "For 16 bins per side, vectorize the 64 independent outputs in eight AVX registers.\nEach lane sees every input in order, even when only one candidate survives.";
+);
 
 #[cfg(test)]
 mod tests {

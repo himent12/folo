@@ -22,31 +22,11 @@ pub struct InputSize {
 }
 
 impl InputSize {
-    /// The input without the padding that the image does not need.
-    pub const fn rect(imgsz: u32) -> Self {
-        InputSize { imgsz, rect: true }
-    }
-
-    /// Where an image of `width × height` pixels lies in its input, when it is the only one of a call.
-    ///
-    /// # Panics
-    /// If [`Self::imgsz`] or a side of the image is 0. The models return an error for that, and for an `imgsz` that is
-    /// not a multiple of their stride, which this does not check.
-    pub fn letterbox(self, width: u32, height: u32) -> Letterbox {
-        Letterbox::compute(width, height, self.imgsz, self.imgsz, &rect_opts(self.rect))
-    }
-
-    /// Where each image lies in the input that they share. An error if `model` has no such input or an image is empty.
-    pub(crate) fn letterboxes(self, images: &[Image], model: &Detector) -> Result<Vec<Letterbox>> {
-        let imgsz = self.imgsz;
-        let stride = *model.strides().iter().max().expect("three strides");
-        config_error_if!(
-            imgsz == 0 || !imgsz.is_multiple_of(stride),
-            "imgsz {imgsz} must be a positive multiple of {stride}"
-        );
-        let views: Vec<_> = images.iter().map(ImageView::from).collect();
-        compute_letterboxes(&views, self.rect, [imgsz; 2])
-    }
+    crate::short_fns!(
+        pub const fn rect(imgsz: u32) -> Self => InputSize { imgsz, rect: true } => "The input without the padding that the image does not need.";
+        pub fn letterbox(self, width: u32, height: u32) -> Letterbox => Letterbox::compute(width, height, self.imgsz, self.imgsz, &rect_opts(self.rect)) => "Where an image of `width × height` pixels lies in its input, when it is the only one of a call.\n\n# Panics\nIf [`Self::imgsz`] or a side of the image is 0. The models return an error for that, and for an `imgsz` that is\nnot a multiple of their stride, which this does not check.";
+        pub(crate) fn letterboxes(self, images: &[Image], model: &Detector) -> Result<Vec<Letterbox>> => { let imgsz = self.imgsz; let stride = *model.strides().iter().max().expect("three strides"); config_error_if!(imgsz == 0 || !imgsz.is_multiple_of(stride), "imgsz {imgsz} must be a positive multiple of {stride}"); let views: Vec<_> = images.iter().map(ImageView::from).collect(); compute_letterboxes(&views, self.rect, [imgsz; 2]) } => "Where each image lies in the input that they share. An error if `model` has no such input or an image is empty.";
+    );
 }
 
 /// The square of this side.

@@ -72,19 +72,10 @@ pub fn generate_long_memory_episode(
     Ok(build_episode(cfg, duration_frames, episode_idx))
 }
 
-/// Computes the deterministic sprite side length for a given frame resolution.
-#[inline]
-pub(super) fn sprite_side(resolution: [u32; 2]) -> usize {
-    ((resolution[0].min(resolution[1]) as usize) / 10).clamp(4, 10)
-}
-
-/// Returns the static middle-50% vertical curtain `[x0, x1)` for a frame width `w`.
-#[inline]
-pub(super) fn curtain_x_bounds(w: usize) -> (usize, usize) {
-    let x0 = w / 4;
-    let x1 = w - x0;
-    (x0, x1)
-}
+crate::short_fns!(
+    #[inline] pub(super) fn sprite_side(resolution: [u32; 2]) -> usize => ((resolution[0].min(resolution[1]) as usize) / 10).clamp(4, 10) => "Computes the deterministic sprite side length for a given frame resolution.";
+    #[inline] pub(super) fn curtain_x_bounds(w: usize) -> (usize, usize) => { let x0 = w / 4; let x1 = w - x0; (x0, x1) } => "Returns the static middle-50% vertical curtain `[x0, x1)` for a frame width `w`.";
+);
 
 /// Elastic 1-D bounce step inside `[x_min, x_max]` (pure IEEE 754 arithmetic, zero `libm`).
 #[inline]

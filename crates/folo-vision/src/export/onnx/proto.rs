@@ -12,19 +12,10 @@ pub enum DataType {
 }
 
 impl DataType {
-    /// The protobuf enum value.
-    pub fn code(self) -> i64 {
-        self as i64
-    }
-
-    /// The ONNX type name (`float`, `int64`, `float16`).
-    pub fn name(self) -> &'static str {
-        match self {
-            DataType::Float => "float",
-            DataType::Int64 => "int64",
-            DataType::Float16 => "float16",
-        }
-    }
+    crate::short_fns!(
+        pub fn code(self) -> i64 => self as i64 => "The protobuf enum value.";
+        pub fn name(self) -> &'static str => match self { DataType::Float => "float", DataType::Int64 => "int64", DataType::Float16 => "float16", } => "The ONNX type name (`float`, `int64`, `float16`).";
+    );
 }
 
 /// A growing protobuf message body.
@@ -36,56 +27,16 @@ const I32: u64 = 5;
 const LEN: u64 = 2;
 
 impl Msg {
-    fn varint(&mut self, mut v: u64) {
-        while v >= 0x80 {
-            self.0.push((v as u8) | 0x80);
-            v >>= 7;
-        }
-        self.0.push(v as u8);
-    }
-
-    fn tag(&mut self, field: u64, wire: u64) {
-        self.varint((field << 3) | wire);
-    }
-
-    /// An `int64` / `int32` / enum field.
-    pub fn int(&mut self, field: u64, v: i64) -> &mut Self {
-        self.tag(field, VARINT);
-        self.varint(v as u64);
-        self
-    }
-
-    /// A `float` field.
-    pub fn float(&mut self, field: u64, v: f32) -> &mut Self {
-        self.tag(field, I32);
-        self.0.extend_from_slice(&v.to_le_bytes());
-        self
-    }
-
-    /// A `bytes` field.
-    pub fn bytes(&mut self, field: u64, v: &[u8]) -> &mut Self {
-        self.tag(field, LEN);
-        self.varint(v.len() as u64);
-        self.0.extend_from_slice(v);
-        self
-    }
-
-    /// A `string` field.
-    pub fn string(&mut self, field: u64, v: &str) -> &mut Self {
-        self.bytes(field, v.as_bytes())
-    }
-
-    /// An embedded message field.
-    pub fn msg(&mut self, field: u64, m: &Msg) -> &mut Self {
-        self.bytes(field, &m.0)
-    }
-
-    /// Length prefix of an embedded message of `len` bytes.
-    pub fn msg_header(&mut self, field: u64, len: usize) -> &mut Self {
-        self.tag(field, LEN);
-        self.varint(len as u64);
-        self
-    }
+    crate::short_fns!(
+        fn varint(&mut self, mut v: u64) => { while v >= 0x80 { self.0.push((v as u8) | 0x80); v >>= 7; } self.0.push(v as u8); };
+        fn tag(&mut self, field: u64, wire: u64) => { self.varint((field << 3) | wire); };
+        pub fn int(&mut self, field: u64, v: i64) -> &mut Self => { self.tag(field, VARINT); self.varint(v as u64); self } => "An `int64` / `int32` / enum field.";
+        pub fn float(&mut self, field: u64, v: f32) -> &mut Self => { self.tag(field, I32); self.0.extend_from_slice(&v.to_le_bytes()); self } => "A `float` field.";
+        pub fn bytes(&mut self, field: u64, v: &[u8]) -> &mut Self => { self.tag(field, LEN); self.varint(v.len() as u64); self.0.extend_from_slice(v); self } => "A `bytes` field.";
+        pub fn string(&mut self, field: u64, v: &str) -> &mut Self => self.bytes(field, v.as_bytes()) => "A `string` field.";
+        pub fn msg(&mut self, field: u64, m: &Msg) -> &mut Self => self.bytes(field, &m.0) => "An embedded message field.";
+        pub fn msg_header(&mut self, field: u64, len: usize) -> &mut Self => { self.tag(field, LEN); self.varint(len as u64); self } => "Length prefix of an embedded message of `len` bytes.";
+    );
 }
 
 /// One dimension of a `TensorShapeProto`: a fixed size or a symbolic name.
@@ -98,12 +49,9 @@ pub enum Dim {
 }
 
 impl std::fmt::Display for Dim {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Dim::Value(v) => write!(f, "{v}"),
-            Dim::Param(p) => f.write_str(p),
-        }
-    }
+    crate::short_fns!(
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result => match self { Dim::Value(v) => write!(f, "{v}"), Dim::Param(p) => f.write_str(p), };
+    );
 }
 
 /// `ValueInfoProto { name, type: tensor(elem, shape) }`.
@@ -124,35 +72,24 @@ pub fn value_info(name: &str, elem: DataType, dims: &[Dim]) -> Msg {
     vi
 }
 
-/// `TensorProto { dims, data_type, name, raw_data }`.
-pub fn tensor(name: &str, elem: DataType, dims: &[usize], raw: &[u8]) -> Msg {
-    let mut t = tensor_header(name, elem, dims, raw.len());
-    t.0.reserve_exact(raw.len());
-    t.0.extend_from_slice(raw);
-    t
-}
+crate::short_fns!(
+    pub fn tensor(name: &str, elem: DataType, dims: &[usize], raw: &[u8]) -> Msg => { let mut t = tensor_header(name, elem, dims, raw.len()); t.0.reserve_exact(raw.len()); t.0.extend_from_slice(raw); t } => "`TensorProto { dims, data_type, name, raw_data }`.";
+);
 
 // Everything before the raw_data payload of `bytes` bytes, which the exporter appends.
-pub(super) fn tensor_header(name: &str, elem: DataType, dims: &[usize], bytes: usize) -> Msg {
-    let mut t = Msg::default();
-    for &d in dims {
-        t.int(1, d as i64);
-    }
-    t.int(2, elem.code()).string(8, name).msg_header(9, bytes);
-    t
-}
+crate::short_fns!(
+    pub(super) fn tensor_header(name: &str, elem: DataType, dims: &[usize], bytes: usize) -> Msg => { let mut t = Msg::default(); for &d in dims { t.int(1, d as i64); } t.int(2, elem.code()).string(8, name).msg_header(9, bytes); t };
+);
 
-/// An attribute value (`AttributeProto` with its `type`).
-#[derive(Clone, Debug, PartialEq)]
-pub enum AttrValue {
-    /// `FLOAT = 1`.
-    Float(f32),
-    /// `INT = 2`.
-    Int(i64),
-    /// `STRING = 3`.
-    Str(String),
-    /// `INTS = 7`.
-    Ints(Vec<i64>),
+crate::pub_enums! {
+    /// An attribute value (`AttributeProto` with its `type`).
+    #[derive(Clone, Debug, PartialEq)]
+    pub enum AttrValue {
+        Float(f32) => "`FLOAT = 1`.",
+        Int(i64) => "`INT = 2`.",
+        Str(String) => "`STRING = 3`.",
+        Ints(Vec<i64>) => "`INTS = 7`.",
+    }
 }
 
 /// `AttributeProto`.
@@ -173,16 +110,9 @@ pub fn attribute(name: &str, v: &AttrValue) -> Msg {
     a
 }
 
-/// `NodeProto { input, output, name, op_type, attribute }`.
-pub fn node(
-    op: &str,
-    name: &str,
-    inputs: &[String],
-    outputs: &[String],
-    attrs: &[(String, AttrValue)],
-) -> Msg {
-    encode_node(op, name, inputs, outputs, attrs)
-}
+crate::short_fns!(
+    pub fn node(op: &str, name: &str, inputs: &[String], outputs: &[String], attrs: &[(String, AttrValue)],) -> Msg => encode_node(op, name, inputs, outputs, attrs) => "`NodeProto { input, output, name, op_type, attribute }`.";
+);
 
 // The graph builder can encode borrowed names directly. Keep the public String-based API above.
 pub(super) fn encode_node(

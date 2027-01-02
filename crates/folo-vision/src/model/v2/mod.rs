@@ -69,21 +69,11 @@ pub use vit_backbone::{
     VitStaBackbone, build_bilinear_matrix_1d, build_window_attn_mask, resolve_window_grid,
 };
 
-pub(super) fn to_dtype_if_needed(t: Tensor, dt: DType) -> folo_core::Result<Tensor> {
-    if t.dtype() == dt { Ok(t) } else { t.to_dtype(dt) }
-}
-
-pub(super) fn to_f32(t: Tensor) -> folo_core::Result<Tensor> {
-    to_dtype_if_needed(t, DType::F32)
-}
-
-pub(super) fn cast_if_no_autocast(t: &Tensor, target: DType) -> folo_core::Result<Tensor> {
-    if t.dtype() != target && folo_core::autocast_dtype().is_none() {
-        t.to_dtype(target)
-    } else {
-        Ok(t.clone())
-    }
-}
+crate::short_fns!(
+    pub(super) fn to_dtype_if_needed(t: Tensor, dt: DType) -> folo_core::Result<Tensor> => if t.dtype() == dt { Ok(t) } else { t.to_dtype(dt) };
+    pub(super) fn to_f32(t: Tensor) -> folo_core::Result<Tensor> => to_dtype_if_needed(t, DType::F32);
+    pub(super) fn cast_if_no_autocast(t: &Tensor, target: DType) -> folo_core::Result<Tensor> => if t.dtype() != target && folo_core::autocast_dtype().is_none() { t.to_dtype(target) } else { Ok(t.clone()) };
+);
 
 /// GPU helper for `Linear`: when `inp` is on a GPU, `bias` is present, `inp`'s trailing dimension
 /// equals `in_features`, and either dtypes match or `F16` autocast is active, computes
@@ -111,52 +101,12 @@ pub(super) fn linear_no_bias_gpu<'a>(
     Ok((layer.forward(inp)?, None))
 }
 
-/// Choose a compatible number of attention heads for the channel count.
-pub(super) fn default_heads(channels: usize, target_hd: usize, min_heads: usize) -> usize {
-    let desired = (channels / target_hd).max(min_heads).min(channels.max(1));
-    if let Some(h) =
-        (1..=desired).rev().find(|&h| channels.is_multiple_of(h) && (channels / h).is_multiple_of(16))
-    {
-        return h;
-    }
-    (1..=desired).rev().find(|&h| channels.is_multiple_of(h)).unwrap_or(1)
-}
-
-/// Validate an NCHW input and the channel count expected by the block.
-pub(super) fn validate_nchw_channels(
-    name: &str,
-    x: &Tensor,
-    expected: usize,
-) -> Result<(usize, usize, usize, usize)> {
-    let (b, c, h, w) =
-        x.dims4().map_err(|_| Error::Invalid(format!("{name}: expected NCHW, got {:?}", x.dims())))?;
-    if c != expected {
-        return Err(Error::Invalid(format!("{name}: expected {expected} channels, got {c}")));
-    }
-    Ok((b, c, h, w))
-}
-
-/// Check whether a convolution is an ungrouped pointwise projection with matching channels.
-pub(super) fn is_plain_1x1(c: &folo_nn::Conv2d, want_in: Option<usize>, want_out: usize) -> bool {
-    let g = c.config();
-    want_in.is_none_or(|i| g.in_channels == i)
-        && g.out_channels == want_out
-        && g.kernel == 1
-        && g.stride == 1
-        && g.padding == 0
-        && g.dilation == 1
-        && g.groups == 1
-}
-
-/// Active compute dtype for `AreaAttentionBlock` and `AifiBlock`: uses autocast or `out_dtype` on
-/// `F16`-capable backends, and falls back to `F32` on backends where `computes_f16(dev)` is false.
-pub(super) fn active_attn_dtype(dev: Device, out_dtype: DType) -> DType {
-    if folo_core::backend::computes_f16(dev) {
-        folo_core::autocast_dtype().unwrap_or(out_dtype)
-    } else {
-        DType::F32
-    }
-}
+crate::short_fns!(
+    pub(super) fn default_heads(channels: usize, target_hd: usize, min_heads: usize) -> usize => { let desired = (channels / target_hd).max(min_heads).min(channels.max(1)); if let Some(h) = (1..=desired).rev().find(|&h| channels.is_multiple_of(h) && (channels / h).is_multiple_of(16)) { return h; } (1..=desired).rev().find(|&h| channels.is_multiple_of(h)).unwrap_or(1) } => "Choose a compatible number of attention heads for the channel count.";
+    pub(super) fn validate_nchw_channels(name: &str, x: &Tensor, expected: usize,) -> Result<(usize, usize, usize, usize)> => { let (b, c, h, w) = x.dims4().map_err(|_| Error::Invalid(format!("{name}: expected NCHW, got {:?}", x.dims())))?; if c != expected { return Err(Error::Invalid(format!("{name}: expected {expected} channels, got {c}"))); } Ok((b, c, h, w)) } => "Validate an NCHW input and the channel count expected by the block.";
+    pub(super) fn is_plain_1x1(c: &folo_nn::Conv2d, want_in: Option<usize>, want_out: usize) -> bool => { let g = c.config(); want_in.is_none_or(|i| g.in_channels == i) && g.out_channels == want_out && g.kernel == 1 && g.stride == 1 && g.padding == 0 && g.dilation == 1 && g.groups == 1 } => "Check whether a convolution is an ungrouped pointwise projection with matching channels.";
+    pub(super) fn active_attn_dtype(dev: Device, out_dtype: DType) -> DType => if folo_core::backend::computes_f16(dev) { folo_core::autocast_dtype().unwrap_or(out_dtype) } else { DType::F32 } => "Active compute dtype for `AreaAttentionBlock` and `AifiBlock`: uses autocast or `out_dtype` on\n`F16`-capable backends, and falls back to `F32` on backends where `computes_f16(dev)` is false.";
+);
 
 crate::pub_structs! {
     /// FOLO v2 SPD-PAN neck with lossless `SPD-P2→P3` cross-scale injection and relocated `FullPAD-Lite`
@@ -336,14 +286,9 @@ impl FoloV2Model {
         pub fn forward_head_with_pyramid(&self, x: &Tensor, mode: HeadMode) -> Result<(HeadOutputV2, [Tensor; 3])> => { let (out, pyr) = self.forward_head_inner(x, mode, true)?; Ok((out, pyr.expect("pyramid requested"))) } => "[`FoloV2Model::forward_head`], also returning the three neck feature maps `[P3, P4, P5]` entering the head.";
     }
 
-    /// Select evaluation head mode (`O2o` requires a model built with `HeadMode::O2o`).
-    pub fn set_head_mode(&mut self, mode: HeadMode) -> Result<()> {
-        if mode == HeadMode::O2o && !self.has_o2o() {
-            return Err(Error::Invalid(format!("{} has no one-to-one head branch", self.arch())));
-        }
-        self.head_mode = mode;
-        Ok(())
-    }
+    crate::short_fns!(
+        pub fn set_head_mode(&mut self, mode: HeadMode) -> Result<()> => { if mode == HeadMode::O2o && !self.has_o2o() { return Err(Error::Invalid(format!("{} has no one-to-one head branch", self.arch()))); } self.head_mode = mode; Ok(()) } => "Select evaluation head mode (`O2o` requires a model built with `HeadMode::O2o`).";
+    );
 
     /// Run the backbone and SPD-PAN neck in int8 on the CPU with the ranges of `cal`, or in `f32` with `None`.
     pub fn set_int8(&mut self, cal: Option<quant::Calibration>) -> Result<()> {
@@ -515,31 +460,10 @@ impl FoloV2Model {
         Ok((self.finish_eval_head(feats, h, w, mode, b, c, i)?, cross, SparseTrainOutputs::default()))
     }
 
-    fn cross_head_from_features(
-        &self,
-        feats: [&Tensor; 3],
-        h: usize,
-        w: usize,
-    ) -> Result<(HeadOutputV2, CrossKdFeatures)> {
-        let (out, cross, _) = self.cross_head_from_features_with_sparse(feats, h, w, None)?;
-        Ok((out, cross))
-    }
-
-    /// Run the detector forward pass once, returning `(output, [P3, P4, P5], CrossKdFeatures)` with
-    /// zero redundant compute when combining CWD neck feature distillation and CrossKD.
-    pub fn forward_with_pyramid_and_cross_features(
-        &self,
-        x: &Tensor,
-    ) -> Result<(HeadOutputV2, [Tensor; 3], CrossKdFeatures)> {
-        let run = || -> Result<(HeadOutputV2, [Tensor; 3], CrossKdFeatures)> {
-            let (h, w) = self.check_input(x)?;
-            let pyramid = self.forward_features(x)?;
-            let (out, cross) =
-                self.cross_head_from_features([&pyramid[0], &pyramid[1], &pyramid[2]], h, w)?;
-            Ok((out, pyramid, cross))
-        };
-        run_in_pool_if_cpu(x.device(), run)
-    }
+    crate::short_fns!(
+        fn cross_head_from_features(&self, feats: [&Tensor; 3], h: usize, w: usize,) -> Result<(HeadOutputV2, CrossKdFeatures)> => { let (out, cross, _) = self.cross_head_from_features_with_sparse(feats, h, w, None)?; Ok((out, cross)) };
+        pub fn forward_with_pyramid_and_cross_features(&self, x: &Tensor,) -> Result<(HeadOutputV2, [Tensor; 3], CrossKdFeatures)> => { let run = || -> Result<(HeadOutputV2, [Tensor; 3], CrossKdFeatures)> { let (h, w) = self.check_input(x)?; let pyramid = self.forward_features(x)?; let (out, cross) = self.cross_head_from_features([&pyramid[0], &pyramid[1], &pyramid[2]], h, w)?; Ok((out, pyramid, cross)) }; run_in_pool_if_cpu(x.device(), run) } => "Run the detector forward pass once, returning `(output, [P3, P4, P5], CrossKdFeatures)` with\nzero redundant compute when combining CWD neck feature distillation and CrossKD.";
+    );
 
     /// Run the detector forward pass in one pass, returning [`TrainingTapsV2`] with backbone `[P3, P4, P5]`
     /// taps (`stage3`, `stage4`/`area_attn`, `stage5`/`sppf`/`hyper`/`aifi`) for training-only auxiliary
@@ -689,17 +613,9 @@ impl FoloV2Model {
         Ok((head, pyramid))
     }
 
-    pub(super) fn make_head_output(
-        &self,
-        box_raw: Tensor,
-        cls_raw: Tensor,
-        iou_raw: Option<Tensor>,
-        mode: HeadMode,
-        o2o: Option<(Tensor, Tensor)>,
-        anchors: Anchors,
-    ) -> HeadOutputV2 {
-        self.make_head_output_with_aux(box_raw, cls_raw, iou_raw, Vec::new(), mode, o2o, anchors)
-    }
+    crate::short_fns!(
+        pub(super) fn make_head_output(&self, box_raw: Tensor, cls_raw: Tensor, iou_raw: Option<Tensor>, mode: HeadMode, o2o: Option<(Tensor, Tensor)>, anchors: Anchors,) -> HeadOutputV2 => self.make_head_output_with_aux(box_raw, cls_raw, iou_raw, Vec::new(), mode, o2o, anchors);
+    );
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn make_head_output_with_aux(
@@ -725,20 +641,9 @@ impl FoloV2Model {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn finish_eval_head(
-        &self,
-        feats: [&Tensor; 3],
-        h: usize,
-        w: usize,
-        mode: HeadMode,
-        b_raw: Tensor,
-        c_raw: Tensor,
-        i_raw: Option<Tensor>,
-    ) -> Result<HeadOutputV2> {
-        let (b, c, i) = self.apply_sparse_eval(feats, b_raw, c_raw, i_raw, h, w)?;
-        Ok(self.make_head_output(b, c, i, mode, None, self.anchors(h, w)))
-    }
+    crate::short_fns!(
+        #[allow(clippy::too_many_arguments)] fn finish_eval_head(&self, feats: [&Tensor; 3], h: usize, w: usize, mode: HeadMode, b_raw: Tensor, c_raw: Tensor, i_raw: Option<Tensor>,) -> Result<HeadOutputV2> => { let (b, c, i) = self.apply_sparse_eval(feats, b_raw, c_raw, i_raw, h, w)?; Ok(self.make_head_output(b, c, i, mode, None, self.anchors(h, w))) };
+    );
 
     pub(super) fn head_from_features_with_sparse(
         &self,
@@ -766,15 +671,9 @@ impl FoloV2Model {
         Ok((self.finish_eval_head(feats, h, w, mode, b, c, i)?, SparseTrainOutputs::default()))
     }
 
-    fn head_from_features(
-        &self,
-        feats: [&Tensor; 3],
-        h: usize,
-        w: usize,
-        mode: HeadMode,
-    ) -> Result<HeadOutputV2> {
-        Ok(self.head_from_features_with_sparse(feats, h, w, mode, None)?.0)
-    }
+    crate::short_fns!(
+        fn head_from_features(&self, feats: [&Tensor; 3], h: usize, w: usize, mode: HeadMode,) -> Result<HeadOutputV2> => Ok(self.head_from_features_with_sparse(feats, h, w, mode, None)?.0);
+    );
 }
 
 impl_detector_common!(

@@ -61,24 +61,10 @@ impl VitBackboneSpec {
     pub const VIT_T: Self =
         Self { name: "vit_t", dim: 192, heads: 3, sta_channels: [32, 64, 128], ..Self::DINOV2_S };
 
-    /// Look up a built-in ViT backbone specification by config name.
-    pub fn from_name(name: &str) -> Option<Self> {
-        [
-            Self::DINOV2_S,
-            Self::DINOV2_S_REG4,
-            Self::DINOV2_B,
-            Self::DINOV2_B_REG4,
-            Self::DINOV2_L_REG4,
-            Self::VIT_T,
-        ]
-        .into_iter()
-        .find(|s| s.name == name)
-    }
-
-    /// True if transformer block `idx` runs global self-attention rather than windowed attention.
-    pub fn is_global_layer(&self, idx: usize) -> bool {
-        self.global_layers[..self.num_global_layers.min(4)].contains(&idx)
-    }
+    crate::short_fns!(
+        pub fn from_name(name: &str) -> Option<Self> => [Self::DINOV2_S, Self::DINOV2_S_REG4, Self::DINOV2_B, Self::DINOV2_B_REG4, Self::DINOV2_L_REG4, Self::VIT_T,].into_iter().find(|s| s.name == name) => "Look up a built-in ViT backbone specification by config name.";
+        pub fn is_global_layer(&self, idx: usize) -> bool => self.global_layers[..self.num_global_layers.min(4)].contains(&idx) => "True if transformer block `idx` runs global self-attention rather than windowed attention.";
+    );
 
     /// Validate all structural invariants of this specification.
     pub fn validate(&self) -> Result<()> {

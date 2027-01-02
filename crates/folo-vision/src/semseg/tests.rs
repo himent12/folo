@@ -17,12 +17,9 @@ use crate::task_head::tests::{
 };
 use crate::test_util::{f32v, test_gpu};
 
-fn random_model(cfg: &ModelConfig, seed: u64) -> FoloSemSegModel {
-    let model = FoloSemSegModel::new(cfg, &mut Rng::seed(seed)).unwrap();
-    randomize(&model, seed + 1);
-    model.eval();
-    model
-}
+crate::short_fns!(
+    fn random_model(cfg: &ModelConfig, seed: u64) -> FoloSemSegModel => { let model = FoloSemSegModel::new(cfg, &mut Rng::seed(seed)).unwrap(); randomize(&model, seed + 1); model.eval(); model };
+);
 
 #[test]
 fn bilinear_upsampling_matches_its_definition() {
@@ -230,26 +227,10 @@ fn a_gpu_predicts_what_the_cpu_does() {
     );
 }
 
-fn data(images: usize, imgsz: u32) -> SyntheticSemSeg {
-    let cfg = SyntheticConfig {
-        images,
-        imgsz,
-        classes: vec!["circle".into(), "square".into()],
-        val_fraction: 0.0,
-        min_objects: 2,
-        max_objects: 3,
-        empty_fraction: 0.0,
-        small_fraction: 0.0,
-        edge_fraction: 0.0,
-        vary_aspect: false,
-        ..Default::default()
-    };
-    SyntheticSemSeg::new(cfg, Split::Train).unwrap()
-}
-
-fn batch(data: &dyn SemSegDataset, indices: &[usize]) -> folo_data::dataset::semseg::SemSegBatch {
-    collate(indices.iter().map(|i| data.get(*i).unwrap()).collect(), 64, data.ignore_index()).unwrap()
-}
+crate::short_fns!(
+    fn data(images: usize, imgsz: u32) -> SyntheticSemSeg => { let cfg = SyntheticConfig { images, imgsz, classes: vec!["circle".into(), "square".into()], val_fraction: 0.0, min_objects: 2, max_objects: 3, empty_fraction: 0.0, small_fraction: 0.0, edge_fraction: 0.0, vary_aspect: false, ..Default::default() }; SyntheticSemSeg::new(cfg, Split::Train).unwrap() };
+    fn batch(data: &dyn SemSegDataset, indices: &[usize]) -> folo_data::dataset::semseg::SemSegBatch => collate(indices.iter().map(|i| data.get(*i).unwrap()).collect(), 64, data.ignore_index()).unwrap();
+);
 
 /// The loss reaches every weight, with the same gradients on a GPU.
 fn check_training_loss(cfg: &ModelConfig) {
@@ -318,41 +299,25 @@ struct Repeated {
 }
 
 impl Repeated {
-    fn new(order: &[Option<usize>]) -> Self {
-        let data = data(2, 64);
-        let samples = (0..2).map(|i| data.get(i).unwrap()).collect();
-        Repeated { samples, order: order.to_vec(), classes: data.class_names().to_vec(), ignore: 255 }
-    }
+    crate::short_fns!(
+        fn new(order: &[Option<usize>]) -> Self => { let data = data(2, 64); let samples = (0..2).map(|i| data.get(i).unwrap()).collect(); Repeated { samples, order: order.to_vec(), classes: data.class_names().to_vec(), ignore: 255 } };
+    );
 }
 
 impl SemSegDataset for Repeated {
-    fn len(&self) -> usize {
-        self.order.len()
-    }
-    fn get(&self, index: usize) -> folo_data::Result<SemSegSample> {
-        self.order[index].map(|i| self.samples[i].clone()).ok_or_else(|| DataError::Config("damaged".into()))
-    }
-    fn class_names(&self) -> &[String] {
-        &self.classes
-    }
-    fn ignore_index(&self) -> u8 {
-        self.ignore
-    }
+    crate::short_fns!(
+        fn len(&self) -> usize => self.order.len();
+        fn get(&self, index: usize) -> folo_data::Result<SemSegSample> => self.order[index].map(|i| self.samples[i].clone()).ok_or_else(|| DataError::Config("damaged".into()));
+        fn class_names(&self) -> &[String] => &self.classes;
+        fn ignore_index(&self) -> u8 => self.ignore;
+    );
 }
 
-fn trainer(cfg: TaskTrainConfig, images: usize) -> SemSegTrainer {
-    let model = FoloSemSegModel::new(&configs(3)[0], &mut Rng::seed(5)).unwrap();
-    SemSegTrainer::new(model, SemSegLossConfig::default(), cfg, images).unwrap()
-}
-
-fn weights(model: &FoloSemSegModel) -> Vec<f32> {
-    flat_params(model)
-}
-
-/// The running statistics of the norms.
-fn statistics(model: &FoloSemSegModel) -> Vec<f32> {
-    model.named_buffers().iter().flat_map(|(_, t)| f32v(t)).collect()
-}
+crate::short_fns!(
+    fn trainer(cfg: TaskTrainConfig, images: usize) -> SemSegTrainer => { let model = FoloSemSegModel::new(&configs(3)[0], &mut Rng::seed(5)).unwrap(); SemSegTrainer::new(model, SemSegLossConfig::default(), cfg, images).unwrap() };
+    fn weights(model: &FoloSemSegModel) -> Vec<f32> => flat_params(model);
+    fn statistics(model: &FoloSemSegModel) -> Vec<f32> => model.named_buffers().iter().flat_map(|(_, t)| f32v(t)).collect() => "The running statistics of the norms.";
+);
 
 #[test]
 fn a_step_is_the_mean_over_its_images() {

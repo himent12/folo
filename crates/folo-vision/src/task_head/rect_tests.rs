@@ -39,25 +39,14 @@ const SIZES: [([u32; 2], [u32; 2]); 5] = [
     ([70, 70], [96, 96]),
 ];
 
-/// An image without a symmetry, so that exchanged sides or a shift change the results.
-fn picture([width, height]: [u32; 2]) -> Image {
-    let pixel = |x: u32, y: u32| [x * 5 + y, y * 7, (x * x + 3 * y) / 4].map(|v| (v % 256) as u8);
-    let data = (0..height).flat_map(|y| (0..width).flat_map(move |x| pixel(x, y))).collect();
-    Image { width, height, data }
-}
-
 crate::short_fns!(
+    fn picture([width, height]: [u32; 2]) -> Image => { let pixel = |x: u32, y: u32| [x * 5 + y, y * 7, (x * x + 3 * y) / 4].map(|v| (v % 256) as u8); let data = (0..height).flat_map(|y| (0..width).flat_map(move |x| pixel(x, y))).collect(); Image { width, height, data } } => "An image without a symmetry, so that exchanged sides or a shift change the results.";
     fn pictures() -> Vec<Image> => SIZES[..4].iter().map(|(size, _)| picture(*size)).collect() => "Wide and tall images.";
     fn varies(mask: &semseg::ClassMask) -> bool => mask.data().iter().any(|&c| c != mask.data()[0]);
     fn nms() -> NmsConfig => NmsConfig { conf: 0.01, max_det: 20, ..Default::default() };
     fn layout() -> KeypointLayout => KeypointLayout::new([4, 3], None).unwrap();
+    fn random<M: Module>(model: M, seed: u64) -> M => { randomize(&model, seed); model.eval(); model };
 );
-
-fn random<M: Module>(model: M, seed: u64) -> M {
-    randomize(&model, seed);
-    model.eval();
-    model
-}
 
 /// A model that gives each of our pictures two classes, and not in the same places with and without the padding. Most
 /// models give every pixel the same class, the one with the largest bias, and then no input can be told from another.
@@ -263,12 +252,9 @@ struct Labelled<L: TaskLabel> {
 }
 
 impl<L: TaskLabel> Labelled<L> {
-    /// `label` gives the labels of an image.
-    fn new(classes: &[String], layout: L::Layout, label: impl Fn(&Image) -> Vec<L>) -> Self {
-        let samples =
-            pictures().into_iter().map(|image| TaskSample { labels: label(&image), image }).collect();
-        Labelled { samples, classes: classes.to_vec(), layout }
-    }
+    crate::short_fns!(
+        fn new(classes: &[String], layout: L::Layout, label: impl Fn(&Image) -> Vec<L>) -> Self => { let samples = pictures().into_iter().map(|image| TaskSample { labels: label(&image), image }).collect(); Labelled { samples, classes: classes.to_vec(), layout } } => "`label` gives the labels of an image.";
+    );
 }
 
 impl<L: TaskLabel> TaskDataset<L> for Labelled<L>
@@ -284,17 +270,9 @@ where
     );
 }
 
-/// A box in pixels, normalised to its image.
-fn normalised(b: Xyxy, class: u32, image: &Image) -> BBox {
-    let (w, h) = (image.width as f32, image.height as f32);
-    BBox {
-        class,
-        cx: (b.x1 + b.x2) / 2.0 / w,
-        cy: (b.y1 + b.y2) / 2.0 / h,
-        w: (b.x2 - b.x1) / w,
-        h: (b.y2 - b.y1) / h,
-    }
-}
+crate::short_fns!(
+    fn normalised(b: Xyxy, class: u32, image: &Image) -> BBox => { let (w, h) = (image.width as f32, image.height as f32); BBox { class, cx: (b.x1 + b.x2) / 2.0 / w, cy: (b.y1 + b.y2) / 2.0 / h, w: (b.x2 - b.x1) / w, h: (b.y2 - b.y1) / h, } } => "A box in pixels, normalised to its image.";
+);
 
 /// The metrics of models for these tasks were always measured on squares. Trimmed inputs would change them without a
 /// word. The labels are what the model finds in the square, so that the metrics tell the two inputs apart.

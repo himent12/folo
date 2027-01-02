@@ -12,21 +12,10 @@ use crate::decode::make_anchors;
 
 const W: [f32; 3] = [0.25, 3.0, 0.0];
 
-fn weights(w: &[f32], dev: Device) -> Tensor {
-    Tensor::from_slice(w, [w.len()]).unwrap().to_device(dev).unwrap()
-}
-
-fn cls_modes(reg_max: usize) -> [LossConfig; 5] {
-    let base = LossConfig { reg_max, box_gain: 0.0, dfl_gain: 0.0, cls_gain: 1.0, ..LossConfig::default() };
-    let (vfl, qfl) = (ClsLossKind::Vfl, ClsLossKind::Qfl);
-    [
-        base,
-        LossConfig { mal_gamma: 1.5, ..base },
-        LossConfig { cls_loss: vfl, ..base },
-        LossConfig { cls_loss: qfl, qfl_beta: 2.0, ..base },
-        LossConfig { cls_loss: qfl, qfl_beta: 0.0, ..base },
-    ]
-}
+crate::short_fns!(
+    fn weights(w: &[f32], dev: Device) -> Tensor => Tensor::from_slice(w, [w.len()]).unwrap().to_device(dev).unwrap();
+    fn cls_modes(reg_max: usize) -> [LossConfig; 5] => { let base = LossConfig { reg_max, box_gain: 0.0, dfl_gain: 0.0, cls_gain: 1.0, ..LossConfig::default() }; let (vfl, qfl) = (ClsLossKind::Vfl, ClsLossKind::Qfl); [base, LossConfig { mal_gamma: 1.5, ..base }, LossConfig { cls_loss: vfl, ..base }, LossConfig { cls_loss: qfl, qfl_beta: 2.0, ..base }, LossConfig { cls_loss: qfl, qfl_beta: 0.0, ..base },] };
+);
 
 struct Fixture {
     bx: Tensor,
@@ -51,17 +40,9 @@ fn fixture() -> Fixture {
 }
 
 impl Fixture {
-    fn loss(
-        &self,
-        cx: &Tensor,
-        asg: &BatchAssignment,
-        cfg: &LossConfig,
-        w: Option<&Tensor>,
-        fused: bool,
-    ) -> LossOutput {
-        let run = RunTerms { class_weights: w, ..RunTerms::default() };
-        loss_impl_in_run(&self.bx, cx, &self.anchors, asg, cfg, fused, run).unwrap()
-    }
+    crate::short_fns!(
+        fn loss(&self, cx: &Tensor, asg: &BatchAssignment, cfg: &LossConfig, w: Option<&Tensor>, fused: bool,) -> LossOutput => { let run = RunTerms { class_weights: w, ..RunTerms::default() }; loss_impl_in_run(&self.bx, cx, &self.anchors, asg, cfg, fused, run).unwrap() };
+    );
 }
 
 #[test]

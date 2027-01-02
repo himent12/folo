@@ -12,26 +12,16 @@ use crate::nms::{Detection, NmsConfig};
 
 pub(crate) const MIN_PAIRS: usize = 16 * 1024;
 
-pub(crate) fn pairs_apply(nms: &NmsConfig) -> bool {
-    nms.multi_label && nms.candidate_conf() >= f32::MIN_POSITIVE
-}
-
-pub(crate) fn pair_capacity(most: usize, a: usize, nc: usize) -> Option<usize> {
-    let half = nc.saturating_add(4).saturating_mul(a) / 2;
-    let (want, limit) = (most.saturating_add(most / 4), half.saturating_sub(1) / 3);
-    if want.saturating_mul(3) > half || limit == 0 {
-        return None;
-    }
-    Some(want.max(MIN_PAIRS).next_multiple_of(1024).min(limit))
-}
+crate::short_fns!(
+    pub(crate) fn pairs_apply(nms: &NmsConfig) -> bool => nms.multi_label && nms.candidate_conf() >= f32::MIN_POSITIVE;
+    pub(crate) fn pair_capacity(most: usize, a: usize, nc: usize) -> Option<usize> => { let half = nc.saturating_add(4).saturating_mul(a) / 2; let (want, limit) = (most.saturating_add(most / 4), half.saturating_sub(1) / 3); if want.saturating_mul(3) > half || limit == 0 { return None; } Some(want.max(MIN_PAIRS).next_multiple_of(1024).min(limit)) };
+);
 
 // Both paths read the boxes. Require the extra dispatch to save at least one
 // class plane. At 640 square with four classes the nominal saving is only 8 bytes.
-fn prediction_capacity(a: usize, nc: usize) -> Option<usize> {
-    let cap = pair_capacity(0, a, nc)?;
-    let budget = a.checked_mul(nc.checked_sub(1)?)?;
-    (folo_gpu::detect::candidate_region_words(cap) <= budget).then_some(cap)
-}
+crate::short_fns!(
+    fn prediction_capacity(a: usize, nc: usize) -> Option<usize> => { let cap = pair_capacity(0, a, nc)?; let budget = a.checked_mul(nc.checked_sub(1)?)?; (folo_gpu::detect::candidate_region_words(cap) <= budget).then_some(cap) };
+);
 
 impl HeadOutput {
     /// Class-only screening. Optional IoU logits are indexed by original anchor for rescoring.
@@ -125,22 +115,9 @@ struct HostPairs {
 }
 
 impl PairBatch {
-    /// Screen decoded [B, 4 + nc, A] by class alone, or by validation's conservative
-    /// fused-score guard when a positive IoU exponent is supplied.
-    pub(crate) fn extract(
-        decoded: Tensor,
-        conf: f32,
-        cap: usize,
-        iou: Option<(Tensor, f32)>,
-    ) -> folo_core::Result<Self> {
-        let records = match &iou {
-            Some((raw, alpha)) if *alpha > 0.0 => {
-                folo_gpu::detect::multi_label_candidates_iou(&decoded, raw, conf, cap)?
-            }
-            _ => folo_gpu::detect::multi_label_candidates(&decoded, conf, cap)?,
-        };
-        Ok(Self { records, decoded, iou, cap })
-    }
+    crate::short_fns!(
+        pub(crate) fn extract(decoded: Tensor, conf: f32, cap: usize, iou: Option<(Tensor, f32)>,) -> folo_core::Result<Self> => { let records = match &iou { Some((raw, alpha)) if *alpha > 0.0 => { folo_gpu::detect::multi_label_candidates_iou(&decoded, raw, conf, cap)? } _ => folo_gpu::detect::multi_label_candidates(&decoded, conf, cap)?, }; Ok(Self { records, decoded, iou, cap }) } => "Screen decoded [B, 4 + nc, A] by class alone, or by validation's conservative\nfused-score guard when a positive IoU exponent is supplied.";
+    );
 
     // Per-image slices avoid gathering the strided [B, 4, A] view for B > 1.
     fn download<E: From<CoreError> + From<ModelError>>(&self, aux: DflAuxOutputs) -> Result<HostPairs, E> {

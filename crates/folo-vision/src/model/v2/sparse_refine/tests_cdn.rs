@@ -19,29 +19,11 @@ use crate::test_util::{
     assert_all_params_finite_nonzero, assert_tensors_close, copy_matching_state, f32v, hardware_gpu,
 };
 
-fn tgt(boxes: Vec<Xyxy>, labels: Vec<u32>, weights: Option<Vec<f32>>) -> ImageTargets {
-    ImageTargets { boxes, labels, weights }
-}
-
-fn refine32(
-    sp: &SparseQueryRefiner,
-    pyr: [&Tensor; 3],
-    b: &Tensor,
-    c: &Tensor,
-    i: Option<&Tensor>,
-    ctx: Option<&SparseTrainContext<'_>>,
-) -> SparseRefineOutput {
-    sp.refine_with_train(pyr, b, c, i, 32, 32, ctx).unwrap()
-}
-
-fn dense_grid_boxes(n: usize) -> Vec<Xyxy> {
-    (0..n)
-        .map(|i| {
-            let (x, y) = ((i % 10) as f32 * 2.5 + 1.0, (i / 10) as f32 * 4.0 + 1.0);
-            Xyxy::new(x, y, (x + 5.0).min(31.0), (y + 5.0).min(31.0))
-        })
-        .collect()
-}
+crate::short_fns!(
+    fn tgt(boxes: Vec<Xyxy>, labels: Vec<u32>, weights: Option<Vec<f32>>) -> ImageTargets => ImageTargets { boxes, labels, weights };
+    fn refine32(sp: &SparseQueryRefiner, pyr: [&Tensor; 3], b: &Tensor, c: &Tensor, i: Option<&Tensor>, ctx: Option<&SparseTrainContext<'_>>,) -> SparseRefineOutput => sp.refine_with_train(pyr, b, c, i, 32, 32, ctx).unwrap();
+    fn dense_grid_boxes(n: usize) -> Vec<Xyxy> => (0..n).map(|i| { let (x, y) = ((i % 10) as f32 * 2.5 + 1.0, (i / 10) as f32 * 4.0 + 1.0); Xyxy::new(x, y, (x + 5.0).min(31.0), (y + 5.0).min(31.0)) }).collect();
+);
 
 #[test]
 fn cdn_zero_gt_leakage_and_block_diagonal_mask_equivalence() {

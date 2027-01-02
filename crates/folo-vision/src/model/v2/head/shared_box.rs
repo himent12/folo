@@ -33,16 +33,10 @@ struct PairedBox {
     iou_o2o: Option<Tensor>,
 }
 
-fn weight_as(w: &Tensor, dt: DType) -> folo_core::Result<Tensor> {
-    if dt == DType::F16 { w.to_f16_cached() } else { Ok(w.detach()) }
-}
-
-/// Whether a convolution of `x` with `w` returns `x`'s dtype and trains an `F32` weight, as the shared backward
-/// assumes.
-fn keeps_dtype(x: &Tensor, w: &Tensor) -> bool {
-    let amp = autocast_dtype() == Some(DType::F16) && computes_f16(x.device());
-    w.dtype() == DType::F32 && x.dtype() == if amp { DType::F16 } else { DType::F32 }
-}
+crate::short_fns!(
+    fn weight_as(w: &Tensor, dt: DType) -> folo_core::Result<Tensor> => if dt == DType::F16 { w.to_f16_cached() } else { Ok(w.detach()) };
+    fn keeps_dtype(x: &Tensor, w: &Tensor) -> bool => { let amp = autocast_dtype() == Some(DType::F16) && computes_f16(x.device()); w.dtype() == DType::F32 && x.dtype() == if amp { DType::F16 } else { DType::F32 } } => "Whether a convolution of `x` with `w` returns `x`'s dtype and trains an `F32` weight, as the shared backward\nassumes.";
+);
 
 /// Both branches' gradients as one gradient `g` and a factor `k`, their sum being `k · g`. Two `F16` gradients can
 /// each fit and their sum overflow, which two separate passes would never see: they add up `F32` parameter
@@ -182,35 +176,10 @@ fn paired_box(b: &BoxBranchV2, x: &Paired, o2o_iou: bool) -> Result<PairedBox> {
 }
 
 impl LazyAlignHead {
-    /// Both assignment branches of a training step: [`LazyAlignHead::forward_with_aux`] followed by
-    /// [`LazyAlignHead::forward_o2o`] on its box output, with the box branch evaluated once where the backend can.
-    #[allow(clippy::type_complexity)]
-    pub fn forward_train(
-        &self,
-        feats: [&Tensor; 3],
-        record_aux: bool,
-    ) -> Result<((Tensor, Tensor, Option<Tensor>, Vec<Tensor>), Option<O2oRawOutputs>)> {
-        if let Some(((bx, cx, ix, aux, _), o2o)) = self.forward_paired(feats, record_aux)? {
-            return Ok(((bx, cx, ix, aux), Some(o2o)));
-        }
-        let o2m = self.forward_with_aux(feats, record_aux)?;
-        let o2o = self.forward_o2o(feats, Some(&o2m.0))?;
-        Ok((o2m, o2o))
-    }
-
-    /// [`LazyAlignHead::forward_train`] that also returns the [`CrossKdFeatures`].
-    pub fn forward_train_with_cross_features(
-        &self,
-        feats: [&Tensor; 3],
-        record_aux: bool,
-    ) -> Result<(CrossHeadAuxOutputs, Option<O2oRawOutputs>)> {
-        if let Some((o2m, o2o)) = self.forward_paired(feats, record_aux)? {
-            return Ok((o2m, Some(o2o)));
-        }
-        let o2m = self.forward_with_cross_features_and_aux(feats, record_aux)?;
-        let o2o = self.forward_o2o(feats, Some(&o2m.0))?;
-        Ok((o2m, o2o))
-    }
+    crate::short_fns!(
+        #[allow(clippy::type_complexity)] pub fn forward_train(&self, feats: [&Tensor; 3], record_aux: bool,) -> Result<((Tensor, Tensor, Option<Tensor>, Vec<Tensor>), Option<O2oRawOutputs>)> => { if let Some(((bx, cx, ix, aux, _), o2o)) = self.forward_paired(feats, record_aux)? { return Ok(((bx, cx, ix, aux), Some(o2o))); } let o2m = self.forward_with_aux(feats, record_aux)?; let o2o = self.forward_o2o(feats, Some(&o2m.0))?; Ok((o2m, o2o)) } => "Both assignment branches of a training step: [`LazyAlignHead::forward_with_aux`] followed by\n[`LazyAlignHead::forward_o2o`] on its box output, with the box branch evaluated once where the backend can.";
+        pub fn forward_train_with_cross_features(&self, feats: [&Tensor; 3], record_aux: bool,) -> Result<(CrossHeadAuxOutputs, Option<O2oRawOutputs>)> => { if let Some((o2m, o2o)) = self.forward_paired(feats, record_aux)? { return Ok((o2m, Some(o2o))); } let o2m = self.forward_with_cross_features_and_aux(feats, record_aux)?; let o2o = self.forward_o2o(feats, Some(&o2m.0))?; Ok((o2m, o2o)) } => "[`LazyAlignHead::forward_train`] that also returns the [`CrossKdFeatures`].";
+    );
 
     /// Both branches with one box branch pass, or `None` when they share nothing beyond the box logits, or run
     /// without gradients or on the CPU.
@@ -308,14 +277,10 @@ mod tests {
     const FULL: Setup =
         Setup { fdr: true, cls_ctx: true, detach: true, iou: true, sparse: false, cross: false };
 
-    fn gpu_f16() -> Option<Device> {
-        let (dev, ctx) = private_gpu_context()?;
-        ctx.caps().shader_f16.then_some(dev)
-    }
-
-    fn on_dt(t: Tensor, dev: Device, dt: DType) -> Tensor {
-        t.to_device(dev).unwrap().to_dtype(dt).unwrap().detach()
-    }
+    crate::short_fns!(
+        fn gpu_f16() -> Option<Device> => { let (dev, ctx) = private_gpu_context()?; ctx.caps().shader_f16.then_some(dev) };
+        fn on_dt(t: Tensor, dev: Device, dt: DType) -> Tensor => t.to_device(dev).unwrap().to_dtype(dt).unwrap().detach();
+    );
 
     fn head(dev: Device, s: Setup) -> LazyAlignHead {
         let mut rng = Rng::seed(2931);
@@ -390,15 +355,9 @@ mod tests {
         Pass { outs, grads, feats, head, convs }
     }
 
-    #[track_caller]
-    fn assert_near(got: &Tensor, want: &Tensor, tol: f32, tag: &str) {
-        let (g, w) = (f32v(got), f32v(want));
-        assert_eq!(g.len(), w.len(), "{tag}: length");
-        let peak = w.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-2);
-        for (i, (a, b)) in g.iter().zip(&w).enumerate() {
-            assert!((a - b).abs() <= tol * peak, "{tag}[{i}]: {a} vs {b} (peak {peak})");
-        }
-    }
+    crate::short_fns!(
+        #[track_caller] fn assert_near(got: &Tensor, want: &Tensor, tol: f32, tag: &str) => { let (g, w) = (f32v(got), f32v(want)); assert_eq!(g.len(), w.len(), "{tag}: length"); let peak = w.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-2); for (i, (a, b)) in g.iter().zip(&w).enumerate() { assert!((a - b).abs() <= tol * peak, "{tag}[{i}]: {a} vs {b} (peak {peak})"); } };
+    );
 
     #[test]
     fn one_box_pass_matches_two() {
@@ -477,13 +436,9 @@ mod tests {
             .unwrap_or_else(|e| panic!("amp={amp} train_x={train_x} scale={scale}: {e}"));
     }
 
-    fn gradient_cases(ctx: &folo_gpu::GpuContext) -> Vec<(bool, bool, f32)> {
-        let mut cases = vec![(false, true, 1.0), (false, false, 1.0)];
-        if ctx.caps().shader_f16 {
-            cases.extend([(true, true, 1.0), (true, false, 1.0), (true, false, 40000.0)]);
-        }
-        cases
-    }
+    crate::short_fns!(
+        fn gradient_cases(ctx: &folo_gpu::GpuContext) -> Vec<(bool, bool, f32)> => { let mut cases = vec![(false, true, 1.0), (false, false, 1.0)]; if ctx.caps().shader_f16 { cases.extend([(true, true, 1.0), (true, false, 1.0), (true, false, 40000.0)]); } cases };
+    );
 
     #[test]
     fn paired_conv_passes_finite_differences() {

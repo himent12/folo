@@ -43,18 +43,10 @@ crate::impl_default!(BotSortConfig {
 });
 
 impl BotSortConfig {
-    /// Validate all thresholds.
-    pub fn validate(&self) -> Result<()> {
-        self.track.validate()?;
-        check_unit("track proximity_iou", self.proximity_iou, true)?;
-        check_unit("track appearance_dist", self.appearance_dist, true)?;
-        check_unit("track appearance_momentum", self.appearance_momentum, true)?;
-        check_unit("track duplicate_iou", self.duplicate_iou, true)
-    }
-
-    pub(super) fn uses_pixels(&self) -> bool {
-        self.gmc != GmcMethod::None || self.with_reid
-    }
+    crate::short_fns!(
+        pub fn validate(&self) -> Result<()> => { self.track.validate()?; check_unit("track proximity_iou", self.proximity_iou, true)?; check_unit("track appearance_dist", self.appearance_dist, true)?; check_unit("track appearance_momentum", self.appearance_momentum, true)?; check_unit("track duplicate_iou", self.duplicate_iou, true) } => "Validate all thresholds.";
+        pub(super) fn uses_pixels(&self) -> bool => self.gmc != GmcMethod::None || self.with_reid;
+    );
 }
 
 /// Deterministic BoT-SORT multi-object tracker.
@@ -119,15 +111,10 @@ impl<F: BoxFilter> TwoStagePolicy<F, Appearance> for Matcher<'_> {
         })
     }
 
-    fn remember(&self, memory: &mut Appearance, id: usize) {
-        if let Some(e) = self.embeddings.get(id) {
-            memory.add(e, self.cfg.appearance_momentum);
-        }
-    }
-
-    fn start(&self, id: usize) -> Appearance {
-        Appearance { mean: self.embeddings.get(id).map(<[f32]>::to_vec).unwrap_or_default() }
-    }
+    crate::short_fns!(
+        fn remember(&self, memory: &mut Appearance, id: usize) => if let Some(e) = self.embeddings.get(id) { memory.add(e, self.cfg.appearance_momentum); };
+        fn start(&self, id: usize) -> Appearance => Appearance { mean: self.embeddings.get(id).map(<[f32]>::to_vec).unwrap_or_default() };
+    );
 }
 
 super::impl_core_tracker!(
@@ -139,20 +126,10 @@ super::impl_core_tracker!(
 );
 
 impl<F: BoxFilter + Warp> BotCore<F> {
-    /// `cfg` must be valid.
-    pub(super) fn new(cfg: BotSortConfig) -> Self {
-        BotCore {
-            cfg,
-            store: TrackStore::new(),
-            camera: CameraMotion::new(),
-            embeddings: Embeddings::default(),
-        }
-    }
-
-    pub(super) fn reset(&mut self) {
-        self.store.reset();
-        self.camera.reset();
-    }
+    crate::short_fns!(
+        pub(super) fn new(cfg: BotSortConfig) -> Self => BotCore { cfg, store: TrackStore::new(), camera: CameraMotion::new(), embeddings: Embeddings::default(), } => "`cfg` must be valid.";
+        pub(super) fn reset(&mut self) => { self.store.reset(); self.camera.reset(); };
+    );
 
     pub(super) fn step(
         &mut self,

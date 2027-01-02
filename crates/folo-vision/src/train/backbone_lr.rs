@@ -120,26 +120,11 @@ pub(super) fn split_groups(groups: Vec<ParamGroup>, scale: f64, decay: f64) -> V
 mod tests {
     use super::*;
 
-    fn mk_group(base: &str, names: &[String]) -> ParamGroup {
-        ParamGroup::new(base, names.iter().map(|n| (n.clone(), folo_core::Tensor::zeros([1]))).collect())
-            .lr(1.0)
-    }
-
-    fn lr_of(groups: &[ParamGroup], name: &str) -> f64 {
-        groups.iter().find(|g| g.params.iter().any(|(n, _)| n == name)).unwrap().base_lr
-    }
-
-    fn assert_lrs(
-        groups: &[ParamGroup],
-        scale: f64,
-        decay: f64,
-        items: impl IntoIterator<Item = (String, i32)>,
-    ) {
-        for (name, dist) in items {
-            let want = if dist < 0 { 1.0 } else { scale * decay.powi(dist) };
-            assert!((lr_of(groups, &name) - want).abs() < 1e-12, "{name}");
-        }
-    }
+    crate::short_fns!(
+        fn mk_group(base: &str, names: &[String]) -> ParamGroup => ParamGroup::new(base, names.iter().map(|n| (n.clone(), folo_core::Tensor::zeros([1]))).collect()).lr(1.0);
+        fn lr_of(groups: &[ParamGroup], name: &str) -> f64 => groups.iter().find(|g| g.params.iter().any(|(n, _)| n == name)).unwrap().base_lr;
+        fn assert_lrs(groups: &[ParamGroup], scale: f64, decay: f64, items: impl IntoIterator<Item = (String, i32)>,) => for (name, dist) in items { let want = if dist < 0 { 1.0 } else { scale * decay.powi(dist) }; assert!((lr_of(groups, &name) - want).abs() < 1e-12, "{name}"); };
+    );
 
     #[test]
     fn vit_convnext_and_multi_group_backbone_depths() {

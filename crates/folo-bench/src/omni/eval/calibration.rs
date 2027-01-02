@@ -278,30 +278,10 @@ pub fn evaluate_omni_calibration<E: OmniEntry + ?Sized>(
     Ok(report)
 }
 
-fn record_uncertainty(unc: Option<f64>, context: &str, out: &mut Vec<f64>) -> Result<()> {
-    if let Some(u) = unc {
-        crate::ensure!(
-            u.is_finite(),
-            OmniBenchError::Entry(format!(
-                "last_uncertainty returned non-finite value ({u}) during {context} probe"
-            )),
-        );
-        out.push(clean_f64(u));
-    }
-    Ok(())
-}
-
-/// Greedy class-aware IoU >= 0.50 matching in descending confidence order (matching
-/// `folo_vision::Evaluator` and `folo_bench::score`), appending `(confidence, is_tp)` pairs.
-fn match_detections_into_pairs(dets: &[Detection], truths: &[Truth], out: &mut Vec<(f64, bool)>) {
-    if dets.is_empty() {
-        return;
-    }
-    let matched = match_image_canonical(dets, truths);
-    out.extend(
-        dets.iter().zip(matched).map(|(d, iou)| (clean_f64((d.score as f64).clamp(0.0, 1.0)), iou.is_some())),
-    );
-}
+crate::short_fns!(
+    fn record_uncertainty(unc: Option<f64>, context: &str, out: &mut Vec<f64>) -> Result<()> => { if let Some(u) = unc { crate::ensure!(u.is_finite(), OmniBenchError::Entry(format!("last_uncertainty returned non-finite value ({u}) during {context} probe")),); out.push(clean_f64(u)); } Ok(()) };
+    fn match_detections_into_pairs(dets: &[Detection], truths: &[Truth], out: &mut Vec<(f64, bool)>) => { if dets.is_empty() { return; } let matched = match_image_canonical(dets, truths); out.extend(dets.iter().zip(matched).map(|(d, iou)| (clean_f64((d.score as f64).clamp(0.0, 1.0)), iou.is_some())),); } => "Greedy class-aware IoU >= 0.50 matching in descending confidence order (matching\n`folo_vision::Evaluator` and `folo_bench::score`), appending `(confidence, is_tp)` pairs.";
+);
 
 fn check_calibration_report_finite(r: &OmniCalibrationReport) -> Result<()> {
     crate::ensure!(

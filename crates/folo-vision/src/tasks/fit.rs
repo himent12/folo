@@ -113,15 +113,9 @@ impl<M: Module> Fitter<M> {
     }
 }
 
-/// Checks that a model and dataset agree on class count.
-pub(crate) fn check_class_count(ours: usize, theirs: usize) -> Result<()> {
-    if ours != theirs {
-        return Err(crate::error::Error::Dataset(format!(
-            "the model has {ours} classes and the dataset {theirs}"
-        )));
-    }
-    Ok(())
-}
+crate::short_fns!(
+    pub(crate) fn check_class_count(ours: usize, theirs: usize) -> Result<()> => { if ours != theirs { return Err(crate::error::Error::Dataset(format!("the model has {ours} classes and the dataset {theirs}"))); } Ok(()) } => "Checks that a model and dataset agree on class count.";
+);
 
 /// Shared [`Fitter`] delegate methods (`model`, `end_epoch`, `with_averaged`, `fit`, `into_model`) for
 /// [`crate::classify::ClassifyTrainer`] and [`crate::obb::ObbTrainer`].
@@ -202,23 +196,11 @@ mod tests {
         Fitter::new(model, |_| unreachable!("no averaging"), cfg, 1, 4).unwrap()
     }
 
-    /// A loss whose gradient by the weights is `g`.
-    fn loss(model: &Linear, g: [f32; 2]) -> Tensor {
-        let w = &model.weight;
-        let g = Tensor::from_vec(g.to_vec(), w.dims()).unwrap().to_device(w.device()).unwrap();
-        w.mul(&g).unwrap().sum_all().unwrap()
-    }
-
-    /// A step on [`loss`], which is said to be `value`.
-    fn step(f: &mut Fitter<Linear>, g: [f32; 2], value: f32, mean_of: Option<usize>) -> Result<()> {
-        f.step(|model| Ok(BatchLoss { loss: loss(model, g), value, mean_of, terms: () }))
-    }
-
-    fn assert_step(before: &[f32], after: &[f32], want: [f32; 2]) {
-        for ((b, a), w) in before.iter().zip(after).zip(want) {
-            assert!((b - a - w).abs() < 1e-4, "{before:?} -> {after:?}, not {want:?}");
-        }
-    }
+    crate::short_fns!(
+        fn loss(model: &Linear, g: [f32; 2]) -> Tensor => { let w = &model.weight; let g = Tensor::from_vec(g.to_vec(), w.dims()).unwrap().to_device(w.device()).unwrap(); w.mul(&g).unwrap().sum_all().unwrap() } => "A loss whose gradient by the weights is `g`.";
+        fn step(f: &mut Fitter<Linear>, g: [f32; 2], value: f32, mean_of: Option<usize>) -> Result<()> => f.step(|model| Ok(BatchLoss { loss: loss(model, g), value, mean_of, terms: () })) => "A step on [`loss`], which is said to be `value`.";
+        fn assert_step(before: &[f32], after: &[f32], want: [f32; 2]) => for ((b, a), w) in before.iter().zip(after).zip(want) { assert!((b - a - w).abs() < 1e-4, "{before:?} -> {after:?}, not {want:?}"); };
+    );
 
     #[test]
     fn updates_clip_the_gradient_and_stop_at_a_bad_one() {

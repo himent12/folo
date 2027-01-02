@@ -15,34 +15,17 @@ fn mean(x: f32) -> f32 {
 }
 
 impl Exchange for KnownPeer {
-    fn average(&self, b: Block, values: &mut [f32], _: &AtomicBool) -> crate::Result<()> {
-        assert_eq!((b.epoch, b.batch, b.images), (1, 0, 5));
-        assert_eq!(b.weight(0, 2), 0.6);
-        for x in values {
-            *x = mean(*x);
-        }
-        Ok(())
-    }
-
-    fn peer_scalers(&self, _: u32, _: &AtomicBool) -> crate::Result<Vec<folo_nn::GradScaler>> {
-        Ok(vec![folo_nn::GradScaler::new()])
-    }
-
-    fn finish(&self, b: &mut Boundary, _: &AtomicBool) -> crate::Result<()> {
-        (b.early_stop, b.time_limit) = (true, self.time_limit);
-        b.step = 2;
-        Ok(())
-    }
+    crate::short_fns!(
+        fn average(&self, b: Block, values: &mut [f32], _: &AtomicBool) -> crate::Result<()> => { assert_eq!((b.epoch, b.batch, b.images), (1, 0, 5)); assert_eq!(b.weight(0, 2), 0.6); for x in values { *x = mean(*x); } Ok(()) };
+        fn peer_scalers(&self, _: u32, _: &AtomicBool) -> crate::Result<Vec<folo_nn::GradScaler>> => Ok(vec![folo_nn::GradScaler::new()]);
+        fn finish(&self, b: &mut Boundary, _: &AtomicBool) -> crate::Result<()> => { (b.early_stop, b.time_limit) = (true, self.time_limit); b.step = 2; Ok(()) };
+    );
 }
 
-fn options(rank: usize) -> TrainOptions {
-    let peer = Arc::new(KnownPeer { time_limit: false });
-    TrainOptions { swarm: Some(Swarm::new(rank, 2, peer).unwrap()), ..TrainOptions::default() }
-}
-
-fn data() -> TrainData {
-    synthetic_data(6, &["circle", "square"], 23, 0.2)
-}
+crate::short_fns!(
+    fn options(rank: usize) -> TrainOptions => { let peer = Arc::new(KnownPeer { time_limit: false }); TrainOptions { swarm: Some(Swarm::new(rank, 2, peer).unwrap()), ..TrainOptions::default() } };
+    fn data() -> TrainData => synthetic_data(6, &["circle", "square"], 23, 0.2);
+);
 
 fn samples(t: &Trainer) -> Vec<(String, Vec<f32>)> {
     let mut tensors = vec![];

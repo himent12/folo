@@ -22,15 +22,8 @@ crate::short_fns!(
     fn json_lines(path: &Path) -> Vec<Value> => std::fs::read_to_string(path).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     fn reply(mut stream: TcpStream, status: &str) => stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n").as_bytes()).unwrap();
     fn epoch_event(n: u32) -> RunEvent => RunEvent::Epoch(Epoch { epoch: n, train_loss: NO_LOSS, val: no_metrics(), duration_s: 0.0 });
+    fn feed(t: &mut dyn TrainTracker, n: u32, elapsed_s: f64) -> Result<()> => { let v = n as f32; let train = Loss { box_: v + 0.1, cls: v + 0.2, dfl: v + 0.3, total: 0.0 }; let val = ValMetrics { map50_95: 0.4, map50: 0.5, precision: 0.6, recall: 0.7, ..no_metrics() }; t.epoch_ended(&EpochInfo { epoch: n, elapsed_s, train: &train, val: &val, lr: &[0.01, 0.002] }) } => "Epoch `n` with a different value in every field.";
 );
-
-/// Epoch `n` with a different value in every field.
-fn feed(t: &mut dyn TrainTracker, n: u32, elapsed_s: f64) -> Result<()> {
-    let v = n as f32;
-    let train = Loss { box_: v + 0.1, cls: v + 0.2, dfl: v + 0.3, total: 0.0 };
-    let val = ValMetrics { map50_95: 0.4, map50: 0.5, precision: 0.6, recall: 0.7, ..no_metrics() };
-    t.epoch_ended(&EpochInfo { epoch: n, elapsed_s, train: &train, val: &val, lr: &[0.01, 0.002] })
-}
 
 const HEADER: &str = "epoch,time,train/box_loss,train/cls_loss,train/dfl_loss,metrics/precision,metrics/recall,\
                       metrics/mAP50,metrics/mAP50-95,lr/pg0,lr/pg1";
@@ -106,17 +99,9 @@ fn csv_tracker_resume_retry_and_blocked_paths() {
     assert_eq!(files(&bdir), ["results.csv"]);
 }
 
-fn block(path: &Path) -> impl FnOnce() + use<> {
-    let (path, away) = (path.to_path_buf(), path.with_extension("away"));
-    let existed = std::fs::rename(&path, &away).is_ok();
-    std::fs::create_dir(&path).unwrap();
-    move || {
-        std::fs::remove_dir(&path).unwrap();
-        if existed {
-            std::fs::rename(&away, &path).unwrap();
-        }
-    }
-}
+crate::short_fns!(
+    fn block(path: &Path) -> impl FnOnce() + use<> => { let (path, away) = (path.to_path_buf(), path.with_extension("away")); let existed = std::fs::rename(&path, &away).is_ok(); std::fs::create_dir(&path).unwrap(); move || { std::fs::remove_dir(&path).unwrap(); if existed { std::fs::rename(&away, &path).unwrap(); } } };
+);
 
 /// The same with a real lock, as a spreadsheet program holds it.
 #[cfg(windows)]
@@ -140,11 +125,9 @@ fn csv_waits_for_a_locked_file() {
     assert_eq!(start, ["epoch,time", "1,1", "2,6"]);
 }
 
-fn slow_crc32c(data: &[u8]) -> u32 {
-    !data.iter().fold(u32::MAX, |c, &b| {
-        (0..8).fold(c ^ u32::from(b), |c, _| if c & 1 == 1 { (c >> 1) ^ 0x82f6_3b78 } else { c >> 1 })
-    })
-}
+crate::short_fns!(
+    fn slow_crc32c(data: &[u8]) -> u32 => !data.iter().fold(u32::MAX, |c, &b| { (0..8).fold(c ^ u32::from(b), |c, _| if c & 1 == 1 { (c >> 1) ^ 0x82f6_3b78 } else { c >> 1 }) });
+);
 
 fn records(mut data: &[u8]) -> Vec<Vec<u8>> {
     let mut take = |n: usize| {
@@ -212,15 +195,9 @@ fn fields(data: &[u8]) -> Vec<(u64, Wire)> {
     out
 }
 
-fn event_files(dir: &Path) -> Vec<PathBuf> {
-    let mut files: Vec<_> = std::fs::read_dir(dir)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("events.out.tfevents."))
-        .collect();
-    files.sort();
-    files
-}
+crate::short_fns!(
+    fn event_files(dir: &Path) -> Vec<PathBuf> => { let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("events.out.tfevents.")).collect(); files.sort(); files };
+);
 
 fn scalars(path: &Path) -> Vec<(u64, String, f32)> {
     let mut out = Vec::new();

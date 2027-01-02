@@ -31,14 +31,9 @@ pub_structs! {
 }
 
 impl SegTruth {
-    /// A dataset label in a `width x height` image.
-    pub fn from_label(label: &SegLabel, width: u32, height: u32) -> Self {
-        SegTruth {
-            class: label.class,
-            bbox: pixel_box(&label.bbox(), width as f32, height as f32),
-            mask: label.mask(width as usize, height as usize),
-        }
-    }
+    crate::short_fns!(
+        pub fn from_label(label: &SegLabel, width: u32, height: u32) -> Self => SegTruth { class: label.class, bbox: pixel_box(&label.bbox(), width as f32, height as f32), mask: label.mask(width as usize, height as usize), } => "A dataset label in a `width x height` image.";
+    );
 }
 
 /// Collects detections and truths image by image. Masks are compared pixel by pixel at image resolution, with COCO's
@@ -50,13 +45,9 @@ pub struct SegEvaluator {
 }
 
 impl SegEvaluator {
-    /// An evaluator for `num_classes` classes.
-    pub fn new(num_classes: usize) -> Self {
-        SegEvaluator {
-            boxes: Evaluator::new(num_classes),
-            masks: OverlapEvaluator::new(num_classes, MAX_DETS),
-        }
-    }
+    crate::short_fns!(
+        pub fn new(num_classes: usize) -> Self => SegEvaluator { boxes: Evaluator::new(num_classes), masks: OverlapEvaluator::new(num_classes, MAX_DETS), } => "An evaluator for `num_classes` classes.";
+    );
 
     /// Adds one image.
     ///

@@ -64,18 +64,9 @@ stress_conditions! {
     MotionBlur => ("motion_blur", 0xB108_0004, "Deterministic separable horizontal motion blur."),
 }
 
-/// Validates a `(condition_name, severity)` pair, returning the parsed condition and validated severity.
-pub fn validate_stress_condition(name: &str, severity: u8) -> Result<(OmniStressCondition, u8)> {
-    let cond = OmniStressCondition::parse(name)?;
-    crate::ensure!(
-        (1..=BENCH_SEVERITIES).contains(&severity),
-        OmniBenchError::Config(format!(
-            "stress condition {:?} severity {severity} is outside 1..={BENCH_SEVERITIES}",
-            cond.as_str()
-        )),
-    );
-    Ok((cond, severity))
-}
+crate::short_fns!(
+    pub fn validate_stress_condition(name: &str, severity: u8) -> Result<(OmniStressCondition, u8)> => { let cond = OmniStressCondition::parse(name)?; crate::ensure!((1..=BENCH_SEVERITIES).contains(&severity), OmniBenchError::Config(format!("stress condition {:?} severity {severity} is outside 1..={BENCH_SEVERITIES}", cond.as_str())),); Ok((cond, severity)) } => "Validates a `(condition_name, severity)` pair, returning the parsed condition and validated severity.";
+);
 
 /// Applies a deterministic zero-`libm` stress corruption to `frame` at `severity` (`1..=5`).
 ///
@@ -207,11 +198,6 @@ fn apply_occlusion(
     out
 }
 
-fn apply_motion_blur(raw: &[u8], w: usize, h: usize, severity: u8, idx: usize) -> Vec<u8> {
-    let scaled = ((w as f32 * MOTION_BLUR_FRAC[idx]).round() as usize).max(severity as usize);
-    let radius = scaled.min(w.saturating_sub(1).max(1));
-    let len = 2 * radius + 1;
-    let inv = 1.0f64 / len as f64;
-    let kx = vec![inv as f32; len];
-    convolve_separable_u8(raw, w, h, &kx, &[1.0])
-}
+crate::short_fns!(
+    fn apply_motion_blur(raw: &[u8], w: usize, h: usize, severity: u8, idx: usize) -> Vec<u8> => { let scaled = ((w as f32 * MOTION_BLUR_FRAC[idx]).round() as usize).max(severity as usize); let radius = scaled.min(w.saturating_sub(1).max(1)); let len = 2 * radius + 1; let inv = 1.0f64 / len as f64; let kx = vec![inv as f32; len]; convolve_separable_u8(raw, w, h, &kx, &[1.0]) };
+);

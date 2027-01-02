@@ -123,46 +123,12 @@ impl SparseRefineLayer {
         })
     }
 
-    /// Try computing the additive per-head pairwise geometric bias `[B, heads, N, N]` in `F32` directly
-    /// from packed `boxes_xyxy: [B, N, 4]` via the fused GPU WGSL kernel (`folo_gpu::try_sparse_geo_bias`),
-    /// returning `Ok(None)` on CPU or when weights/shapes fall outside the fused kernel contract.
-    pub(super) fn try_geo_bias_from_boxes(&self, boxes_xyxy: &Tensor) -> Result<Option<Tensor>> {
-        if boxes_xyxy.device().is_cpu() {
-            return Ok(None);
-        }
-        let (Some(b1), None) = (&self.geo1.bias, &self.geo2.bias) else {
-            return Ok(None);
-        };
-        Ok(folo_gpu::try_sparse_geo_bias(boxes_xyxy, &self.geo1.weight, b1, &self.geo2.weight)?)
-    }
-
-    fn check_dq(&self, x: &Tensor) -> Result<(usize, usize)> {
-        let (b, n, d_q) = x.dims3()?;
-        if d_q != self.d_q {
-            return Err(Error::Invalid(format!("SparseRefineLayer: expected d_q={}, got {d_q}", self.d_q)));
-        }
-        Ok((b, n))
-    }
-
-    /// Run one Geometry-Biased Self-Attention + FFN layer on `x: [B, K, d_q]` and `geo_rel: [B, K, K, 5]`
-    /// (both `F32`), returning `[B, K, d_q]` in `F32`.
-    pub fn forward_with_geo(&self, x: &Tensor, geo_rel: &Tensor) -> Result<Tensor> {
-        self.forward_with_geo_and_mask(x, geo_rel, None)
-    }
-
-    /// Run one Geometry-Biased Self-Attention + FFN layer on `x: [B, N, d_q]` and `geo_rel: [B, N, N, 5]`
-    /// with an optional additive `F32` attention mask `attn_mask` broadcastable to `[B, heads, N, N]`
-    /// (`0.0` for allowed keys, `-1e9` for blocked keys), returning `[B, N, d_q]` in `F32`.
-    pub fn forward_with_geo_and_mask(
-        &self,
-        x: &Tensor,
-        geo_rel: &Tensor,
-        attn_mask: Option<&Tensor>,
-    ) -> Result<Tensor> {
-        self.check_dq(x)?;
-        let geo_bias = self.project_geo_bias_with_chunk(geo_rel, GEO_MLP_MAX_ROWS)?;
-        self.forward_with_bias_and_mask(x, &geo_bias, attn_mask)
-    }
+    crate::short_fns!(
+        pub(super) fn try_geo_bias_from_boxes(&self, boxes_xyxy: &Tensor) -> Result<Option<Tensor>> => { if boxes_xyxy.device().is_cpu() { return Ok(None); } let (Some(b1), None) = (&self.geo1.bias, &self.geo2.bias) else { return Ok(None); }; Ok(folo_gpu::try_sparse_geo_bias(boxes_xyxy, &self.geo1.weight, b1, &self.geo2.weight)?) } => "Try computing the additive per-head pairwise geometric bias `[B, heads, N, N]` in `F32` directly\nfrom packed `boxes_xyxy: [B, N, 4]` via the fused GPU WGSL kernel (`folo_gpu::try_sparse_geo_bias`),\nreturning `Ok(None)` on CPU or when weights/shapes fall outside the fused kernel contract.";
+        fn check_dq(&self, x: &Tensor) -> Result<(usize, usize)> => { let (b, n, d_q) = x.dims3()?; if d_q != self.d_q { return Err(Error::Invalid(format!("SparseRefineLayer: expected d_q={}, got {d_q}", self.d_q))); } Ok((b, n)) };
+        pub fn forward_with_geo(&self, x: &Tensor, geo_rel: &Tensor) -> Result<Tensor> => self.forward_with_geo_and_mask(x, geo_rel, None) => "Run one Geometry-Biased Self-Attention + FFN layer on `x: [B, K, d_q]` and `geo_rel: [B, K, K, 5]`\n(both `F32`), returning `[B, K, d_q]` in `F32`.";
+        pub fn forward_with_geo_and_mask(&self, x: &Tensor, geo_rel: &Tensor, attn_mask: Option<&Tensor>,) -> Result<Tensor> => { self.check_dq(x)?; let geo_bias = self.project_geo_bias_with_chunk(geo_rel, GEO_MLP_MAX_ROWS)?; self.forward_with_bias_and_mask(x, &geo_bias, attn_mask) } => "Run one Geometry-Biased Self-Attention + FFN layer on `x: [B, N, d_q]` and `geo_rel: [B, N, N, 5]`\nwith an optional additive `F32` attention mask `attn_mask` broadcastable to `[B, heads, N, N]`\n(`0.0` for allowed keys, `-1e9` for blocked keys), returning `[B, N, d_q]` in `F32`.";
+    );
 
     /// Run one Geometry-Biased Self-Attention + FFN layer on `x: [B, N, d_q]` directly from packed
     /// `boxes_xyxy: [B, N, 4]` (`F32`, `[x1, y1, x2, y2]` in input pixels) with an optional additive
@@ -293,21 +259,10 @@ impl SparseRefineLayer {
 }
 
 impl Module for SparseRefineLayer {
-    fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
-        f("gamma1", &self.gamma1, TensorKind::Parameter);
-        f("gamma2", &self.gamma2, TensorKind::Parameter);
-    }
-
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("norm1", &self.norm1);
-        f("qkv", &self.qkv);
-        f("proj", &self.proj);
-        f("geo1", &self.geo1);
-        f("geo2", &self.geo2);
-        f("norm2", &self.norm2);
-        f("ffn1", &self.ffn1);
-        f("ffn2", &self.ffn2);
-    }
+    crate::short_fns!(
+        fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) => { f("gamma1", &self.gamma1, TensorKind::Parameter); f("gamma2", &self.gamma2, TensorKind::Parameter); };
+        fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) => { f("norm1", &self.norm1); f("qkv", &self.qkv); f("proj", &self.proj); f("geo1", &self.geo1); f("geo2", &self.geo2); f("norm2", &self.norm2); f("ffn1", &self.ffn1); f("ffn2", &self.ffn2); };
+    );
 }
 
 impl Fuse for SparseRefineLayer {

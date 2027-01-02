@@ -90,27 +90,15 @@ pub_structs! {
 }
 
 impl From<&PoseDetection> for PoseOverlay {
-    /// Keypoints with a score below 0.5 are left out.
-    fn from(d: &PoseDetection) -> Self {
-        let shown = |k: &crate::pose::Keypoint| {
-            (k.score >= DRAWN_SCORE).then_some(KeypointOverlay { x: k.x, y: k.y, hidden: false })
-        };
-        PoseOverlay { object: (&d.detection).into(), keypoints: d.keypoints.iter().map(shown).collect() }
-    }
+    crate::short_fns!(
+        fn from(d: &PoseDetection) -> Self => { let shown = |k: &crate::pose::Keypoint| { (k.score >= DRAWN_SCORE).then_some(KeypointOverlay { x: k.x, y: k.y, hidden: false }) }; PoseOverlay { object: (&d.detection).into(), keypoints: d.keypoints.iter().map(shown).collect() } } => "Keypoints with a score below 0.5 are left out.";
+    );
 }
 
 impl From<&PoseTruth> for PoseOverlay {
-    /// Keypoints without a label are left out.
-    fn from(t: &PoseTruth) -> Self {
-        let shown = |k: &folo_data::dataset::pose::KeypointLabel| {
-            let hidden = k.visibility == Visibility::Hidden;
-            k.is_labeled().then_some(KeypointOverlay { x: k.x, y: k.y, hidden })
-        };
-        PoseOverlay {
-            object: BoxOverlay { bbox: t.bbox, class: t.class, conf: None },
-            keypoints: t.keypoints.iter().map(shown).collect(),
-        }
-    }
+    crate::short_fns!(
+        fn from(t: &PoseTruth) -> Self => { let shown = |k: &folo_data::dataset::pose::KeypointLabel| { let hidden = k.visibility == Visibility::Hidden; k.is_labeled().then_some(KeypointOverlay { x: k.x, y: k.y, hidden }) }; PoseOverlay { object: BoxOverlay { bbox: t.bbox, class: t.class, conf: None }, keypoints: t.keypoints.iter().map(shown).collect(), } } => "Keypoints without a label are left out.";
+    );
 }
 
 crate::short_fns!(
@@ -333,17 +321,8 @@ mod tests {
         fn count(img: &Image, color: [u8; 3]) -> usize => img.data.as_chunks::<3>().0.iter().filter(|p| **p == color).count();
         fn obb(class: u32, cx: f32, cy: f32, w: f32, h: f32, degrees: f32) -> ObbOverlay => ObbOverlay { bbox: ObbBox { cx, cy, w, h, angle: degrees.to_radians() }, class, conf: None };
         fn draw_obb(o: ObbOverlay) -> Image => draw_obb_mosaic(&[plain()], &[vec![o]], &["a", "b"], 1);
+        fn odd_images() -> Vec<Image> => vec![Image { width: 0, height: 5, data: vec![] }, Image { width: 8, height: 8, data: vec![0; 5] }, Image { width: u32::MAX, height: u32::MAX, data: vec![] }, plain(),] => "Pictures without pixels, or with fewer than their size says, and one good picture.";
     );
-
-    /// Pictures without pixels, or with fewer than their size says, and one good picture.
-    fn odd_images() -> Vec<Image> {
-        vec![
-            Image { width: 0, height: 5, data: vec![] },
-            Image { width: 8, height: 8, data: vec![0; 5] },
-            Image { width: u32::MAX, height: u32::MAX, data: vec![] },
-            plain(),
-        ]
-    }
 
     #[test]
     fn masks_tint_their_pixels_at_any_resolution() {
@@ -530,13 +509,9 @@ mod tests {
         assert!(count(&around, GRAY) > 479 * 479);
     }
 
-    fn result(probs: &[f32]) -> ClassificationResult {
-        let names = ["cat", "dog", "owl", "fox", "bee", "ant"];
-        ClassificationResult::new(
-            probs.to_vec(),
-            Arc::from(names[..probs.len()].iter().map(|n| n.to_string()).collect::<Vec<_>>()),
-        )
-    }
+    crate::short_fns!(
+        fn result(probs: &[f32]) -> ClassificationResult => { let names = ["cat", "dog", "owl", "fox", "bee", "ant"]; ClassificationResult::new(probs.to_vec(), Arc::from(names[..probs.len()].iter().map(|n| n.to_string()).collect::<Vec<_>>()),) };
+    );
 
     #[test]
     fn classes_are_judged_by_colour_and_word() {

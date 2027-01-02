@@ -88,19 +88,9 @@ pub(crate) struct Srgb {
     enc: Vec<u8>,
 }
 
-/// The shared tables, built on first use.
-pub(crate) fn srgb() -> &'static Srgb {
-    static TABLES: OnceLock<Srgb> = OnceLock::new();
-    TABLES.get_or_init(|| Srgb {
-        lin: std::array::from_fn(|c| srgb_to_linear(c as f64 / 255.0) as f32),
-        enc: (0..ENC_N)
-            .map(|i| {
-                let s = i as f64 / (ENC_N - 1) as f64;
-                (linear_to_srgb(s * s) * 255.0 + 0.5).clamp(0.0, 255.0) as u8
-            })
-            .collect(),
-    })
-}
+crate::short_fns!(
+    pub(crate) fn srgb() -> &'static Srgb => { static TABLES: OnceLock<Srgb> = OnceLock::new(); TABLES.get_or_init(|| Srgb { lin: std::array::from_fn(|c| srgb_to_linear(c as f64 / 255.0) as f32), enc: (0..ENC_N).map(|i| { let s = i as f64 / (ENC_N - 1) as f64; (linear_to_srgb(s * s) * 255.0 + 0.5).clamp(0.0, 255.0) as u8 }).collect(), }) } => "The shared tables, built on first use.";
+);
 
 impl Srgb {
     crate::short_fns! {
@@ -131,25 +121,10 @@ impl Srgb {
 // Seeds and noise
 // ---------------------------------------------------------------------------------------------------------------
 
-/// SplitMix64's finaliser.
-#[inline]
-pub(crate) fn fmix(mut z: u64) -> u64 {
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
-}
-
-/// Fills an interleaved RGB byte slice with `color` (fast `fill` for greyscale).
-#[inline]
-pub(crate) fn fill_rgb(slice: &mut [u8], color: [u8; 3]) {
-    if color[0] == color[1] && color[1] == color[2] {
-        slice.fill(color[0]);
-    } else {
-        for px in slice.as_chunks_mut::<3>().0 {
-            *px = color;
-        }
-    }
-}
+crate::short_fns!(
+    #[inline] pub(crate) fn fmix(mut z: u64) -> u64 => { z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9); z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB); z ^ (z >> 31) } => "SplitMix64's finaliser.";
+    #[inline] pub(crate) fn fill_rgb(slice: &mut [u8], color: [u8; 3]) => if color[0] == color[1] && color[1] == color[2] { slice.fill(color[0]); } else { for px in slice.as_chunks_mut::<3>().0 { *px = color; } } => "Fills an interleaved RGB byte slice with `color` (fast `fill` for greyscale).";
+);
 
 /// Fills an axis-aligned rectangle `[x0, x1) x [y0, y1)` in an interleaved RGB24 buffer with `color`,
 /// clamping coordinates to `[0, w]` / `[0, h]`.
@@ -343,18 +318,9 @@ pub(crate) struct Plane {
     pub(crate) data: Vec<f32>,
 }
 
-/// A normalised Gaussian kernel of standard deviation `sigma` px, radius `ceil(3 sigma)`; `[1]` for
-/// `sigma < 0.05`.
-pub(crate) fn gaussian_kernel(sigma: f32) -> Vec<f32> {
-    if sigma.is_nan() || sigma < 0.05 {
-        return vec![1.0];
-    }
-    let r = (3.0 * sigma as f64).ceil() as usize;
-    let d = 2.0 * sigma as f64 * sigma as f64;
-    let w: Vec<f64> = (0..=2 * r).map(|i| exp(-((i as f64 - r as f64).powi(2)) / d)).collect();
-    let sum: f64 = w.iter().sum();
-    w.iter().map(|&v| (v / sum) as f32).collect()
-}
+crate::short_fns!(
+    pub(crate) fn gaussian_kernel(sigma: f32) -> Vec<f32> => { if sigma.is_nan() || sigma < 0.05 { return vec![1.0]; } let r = (3.0 * sigma as f64).ceil() as usize; let d = 2.0 * sigma as f64 * sigma as f64; let w: Vec<f64> = (0..=2 * r).map(|i| exp(-((i as f64 - r as f64).powi(2)) / d)).collect(); let sum: f64 = w.iter().sum(); w.iter().map(|&v| (v / sum) as f32).collect() } => "A normalised Gaussian kernel of standard deviation `sigma` px, radius `ceil(3 sigma)`; `[1]` for\n`sigma < 0.05`.";
+);
 
 /// Copies `src` (`w * 3` RGB bytes) into `pad` (`(w + 2 * r) * 3`) with `r` clamped edge pixels on each side.
 #[inline]
@@ -371,13 +337,9 @@ fn pad_rgb_row<T: Copy>(src: &[u8], w: usize, r: usize, pad: &mut [T], cvt: impl
     }
 }
 
-/// Horizontally convolves one 8-bit RGB source row (`stride = w * 3`) with `kx` into `out` (`stride` floats),
-/// using `pad` (`(w + 2 * rx) * 3` floats) as clamped scratch, register-tiled in exact `k` order.
-#[inline]
-fn convolve_h_row_u8(src: &[u8], w: usize, kx: &[f32], rx: usize, pad: &mut [f32], out: &mut [f32]) {
-    pad_rgb_row(src, w, rx, pad, |v| v as f32);
-    tiled_sum_row(pad, w * 3, kx.len(), |k| (k * 3, kx[k]), |x, v| out[x..x + v.len()].copy_from_slice(v));
-}
+crate::short_fns!(
+    #[inline] fn convolve_h_row_u8(src: &[u8], w: usize, kx: &[f32], rx: usize, pad: &mut [f32], out: &mut [f32]) => { pad_rgb_row(src, w, rx, pad, |v| v as f32); tiled_sum_row(pad, w * 3, kx.len(), |k| (k * 3, kx[k]), |x, v| out[x..x + v.len()].copy_from_slice(v)); } => "Horizontally convolves one 8-bit RGB source row (`stride = w * 3`) with `kx` into `out` (`stride` floats),\nusing `pad` (`(w + 2 * rx) * 3` floats) as clamped scratch, register-tiled in exact `k` order.";
+);
 
 /// Vertically convolves one output row from `ring` (indexed by `(base, wk)` pairs) straight into `out_row`,
 /// applying an optional fused haze affine `v * t + veil[c]`.
@@ -506,24 +468,10 @@ fn convolve_separable_impl(
     out
 }
 
-/// 8-bit interleaved RGB `raw` (`w x h`) convolved with `kx` along rows and `ky` along columns (odd lengths,
-/// centred), edges clamped, rounded directly back to 8-bit RGB.
-pub(crate) fn convolve_separable_u8(raw: &[u8], w: usize, h: usize, kx: &[f32], ky: &[f32]) -> Vec<u8> {
-    convolve_separable_impl(raw, w, h, kx, ky, None)
-}
-
-/// [`convolve_separable_u8`] with a fused haze epilogue `v * t + veil[c]` before rounding to `u8`.
-pub(crate) fn convolve_separable_haze_u8(
-    raw: &[u8],
-    w: usize,
-    h: usize,
-    kx: &[f32],
-    ky: &[f32],
-    t: f32,
-    veil: [f32; 3],
-) -> Vec<u8> {
-    convolve_separable_impl(raw, w, h, kx, ky, Some((t, veil)))
-}
+crate::short_fns!(
+    pub(crate) fn convolve_separable_u8(raw: &[u8], w: usize, h: usize, kx: &[f32], ky: &[f32]) -> Vec<u8> => convolve_separable_impl(raw, w, h, kx, ky, None) => "8-bit interleaved RGB `raw` (`w x h`) convolved with `kx` along rows and `ky` along columns (odd lengths,\ncentred), edges clamped, rounded directly back to 8-bit RGB.";
+    pub(crate) fn convolve_separable_haze_u8(raw: &[u8], w: usize, h: usize, kx: &[f32], ky: &[f32], t: f32, veil: [f32; 3],) -> Vec<u8> => convolve_separable_impl(raw, w, h, kx, ky, Some((t, veil))) => "[`convolve_separable_u8`] with a fused haze epilogue `v * t + veil[c]` before rounding to `u8`.";
+);
 
 /// 8-bit interleaved RGB `raw` (`w x h`) convolved with a sparse kernel of `(dx, dy, weight)` taps, edges
 /// clamped: output `(x, y)` is `Σ weight · p(x + dx, y + dy)`, rounded directly back to 8-bit RGB.
@@ -568,54 +516,16 @@ pub(crate) struct Taps {
 }
 
 impl Taps {
-    #[inline]
-    fn get(&self, i: usize) -> (usize, &[f32]) {
-        (self.start[i], &self.w[self.off[i]..self.off[i + 1]])
-    }
-
-    fn build(n_in: usize, n_out: usize, mut fill: impl FnMut(usize, f64, &mut Vec<f32>) -> usize) -> Self {
-        if n_in == 0 || n_out == 0 {
-            return Taps { start: Vec::new(), off: vec![0], w: Vec::new() };
-        }
-        let scale = n_in as f64 / n_out as f64;
-        let mut t = Taps { start: Vec::with_capacity(n_out), off: vec![0], w: Vec::new() };
-        for i in 0..n_out {
-            t.start.push(fill(i, scale, &mut t.w));
-            t.off.push(t.w.len());
-        }
-        t
-    }
+    crate::short_fns!(
+        #[inline] fn get(&self, i: usize) -> (usize, &[f32]) => (self.start[i], &self.w[self.off[i]..self.off[i + 1]]);
+        fn build(n_in: usize, n_out: usize, mut fill: impl FnMut(usize, f64, &mut Vec<f32>) -> usize) -> Self => { if n_in == 0 || n_out == 0 { return Taps { start: Vec::new(), off: vec![0], w: Vec::new() }; } let scale = n_in as f64 / n_out as f64; let mut t = Taps { start: Vec::with_capacity(n_out), off: vec![0], w: Vec::new() }; for i in 0..n_out { t.start.push(fill(i, scale, &mut t.w)); t.off.push(t.w.len()); } t };
+    );
 }
 
-/// Area averaging from `n_in` to `n_out` pixels: output pixel `i` is the mean of the input over
-/// `[i, i + 1) · n_in / n_out`, partial pixels weighted by their coverage. Input coordinate `x` lands on output
-/// coordinate `x · n_out / n_in` exactly.
-pub(crate) fn area_taps(n_in: usize, n_out: usize) -> Taps {
-    Taps::build(n_in, n_out, |i, scale, w| {
-        let (a, b) = (i as f64 * scale, ((i + 1) as f64 * scale).min(n_in as f64));
-        let j0 = (a.floor() as usize).min(n_in - 1);
-        let j1 = (b.ceil() as usize).clamp(j0 + 1, n_in);
-        for j in j0..j1 {
-            let cover = b.min((j + 1) as f64) - a.max(j as f64);
-            w.push((cover.max(0.0) / scale) as f32);
-        }
-        j0
-    })
-}
-
-/// Bilinear interpolation from `n_in` to `n_out` pixels (pixel centres aligned, edges clamped).
-pub(crate) fn bilinear_taps(n_in: usize, n_out: usize) -> Taps {
-    Taps::build(n_in, n_out, |i, scale, w| {
-        let x = ((i as f64 + 0.5) * scale - 0.5).clamp(0.0, (n_in - 1) as f64);
-        let j0 = x.floor() as usize;
-        let f = x - j0 as f64;
-        w.push((1.0 - f) as f32);
-        if j0 + 1 < n_in {
-            w.push(f as f32);
-        }
-        j0
-    })
-}
+crate::short_fns!(
+    pub(crate) fn area_taps(n_in: usize, n_out: usize) -> Taps => Taps::build(n_in, n_out, |i, scale, w| { let (a, b) = (i as f64 * scale, ((i + 1) as f64 * scale).min(n_in as f64)); let j0 = (a.floor() as usize).min(n_in - 1); let j1 = (b.ceil() as usize).clamp(j0 + 1, n_in); for j in j0..j1 { let cover = b.min((j + 1) as f64) - a.max(j as f64); w.push((cover.max(0.0) / scale) as f32); } j0 }) => "Area averaging from `n_in` to `n_out` pixels: output pixel `i` is the mean of the input over\n`[i, i + 1) · n_in / n_out`, partial pixels weighted by their coverage. Input coordinate `x` lands on output\ncoordinate `x · n_out / n_in` exactly.";
+    pub(crate) fn bilinear_taps(n_in: usize, n_out: usize) -> Taps => Taps::build(n_in, n_out, |i, scale, w| { let x = ((i as f64 + 0.5) * scale - 0.5).clamp(0.0, (n_in - 1) as f64); let j0 = x.floor() as usize; let f = x - j0 as f64; w.push((1.0 - f) as f32); if j0 + 1 < n_in { w.push(f as f32); } j0 }) => "Bilinear interpolation from `n_in` to `n_out` pixels (pixel centres aligned, edges clamped).";
+);
 
 /// Horizontally resamples one interleaved RGB row (`u8` or `f32`) into `out` (`w2 * 3` floats).
 #[inline]
@@ -655,20 +565,9 @@ fn band_src_range(yt: &Taps, y_start: usize, y_end: usize) -> (usize, usize) {
     if lo >= hi { (0, 0) } else { (lo, hi) }
 }
 
-/// Register-tiled vertical resampling of one row into `out` (`stride2` floats) from band buffer `tmp`.
-#[inline]
-fn resample_v_row_to_f32(tmp: &[f32], src_lo: usize, stride2: usize, s: usize, ws: &[f32], out: &mut [f32]) {
-    let base_s = s - src_lo;
-    tiled_sum_row(
-        tmp,
-        stride2,
-        ws.len(),
-        |j| ((base_s + j) * stride2, ws[j]),
-        |x, v| {
-            out[x..x + v.len()].copy_from_slice(v);
-        },
-    );
-}
+crate::short_fns!(
+    #[inline] fn resample_v_row_to_f32(tmp: &[f32], src_lo: usize, stride2: usize, s: usize, ws: &[f32], out: &mut [f32]) => { let base_s = s - src_lo; tiled_sum_row(tmp, stride2, ws.len(), |j| ((base_s + j) * stride2, ws[j]), |x, v| { out[x..x + v.len()].copy_from_slice(v); },); } => "Register-tiled vertical resampling of one row into `out` (`stride2` floats) from band buffer `tmp`.";
+);
 
 /// Register-tiled vertical resampling of one row into `out_row` (`stride2` bytes) from band buffer `tmp`.
 #[inline]
@@ -732,32 +631,11 @@ fn resample_banded<S: AsF32 + Sync, D: Copy + Default + Send>(
     out
 }
 
-/// 8-bit interleaved RGB `raw` (`w x h`) resampled to a `w2 x h2` float [`Plane`] via band-streamed passes.
-pub(crate) fn resample_u8_to_plane(
-    raw: &[u8],
-    src: (usize, usize),
-    dst: (usize, usize),
-    xt: &Taps,
-    yt: &Taps,
-) -> Plane {
-    Plane { w: dst.0, h: dst.1, data: resample_banded(raw, src, dst, xt, yt, resample_v_row_to_f32) }
-}
-
-/// Float [`Plane`] `p` resampled to `dst` and rounded directly to 8-bit interleaved RGB.
-pub(crate) fn resample_plane_to_u8(p: &Plane, dst: (usize, usize), xt: &Taps, yt: &Taps) -> Vec<u8> {
-    resample_banded(&p.data, (p.w, p.h), dst, xt, yt, resample_v_row_to_u8)
-}
-
-/// 8-bit interleaved RGB `raw` (`src`) resampled to `dst` and rounded directly to 8-bit interleaved RGB.
-pub(crate) fn resample_u8_to_u8(
-    raw: &[u8],
-    src: (usize, usize),
-    dst: (usize, usize),
-    xt: &Taps,
-    yt: &Taps,
-) -> Vec<u8> {
-    resample_banded(raw, src, dst, xt, yt, resample_v_row_to_u8)
-}
+crate::short_fns!(
+    pub(crate) fn resample_u8_to_plane(raw: &[u8], src: (usize, usize), dst: (usize, usize), xt: &Taps, yt: &Taps,) -> Plane => Plane { w: dst.0, h: dst.1, data: resample_banded(raw, src, dst, xt, yt, resample_v_row_to_f32) } => "8-bit interleaved RGB `raw` (`w x h`) resampled to a `w2 x h2` float [`Plane`] via band-streamed passes.";
+    pub(crate) fn resample_plane_to_u8(p: &Plane, dst: (usize, usize), xt: &Taps, yt: &Taps) -> Vec<u8> => resample_banded(&p.data, (p.w, p.h), dst, xt, yt, resample_v_row_to_u8) => "Float [`Plane`] `p` resampled to `dst` and rounded directly to 8-bit interleaved RGB.";
+    pub(crate) fn resample_u8_to_u8(raw: &[u8], src: (usize, usize), dst: (usize, usize), xt: &Taps, yt: &Taps,) -> Vec<u8> => resample_banded(raw, src, dst, xt, yt, resample_v_row_to_u8) => "8-bit interleaved RGB `raw` (`src`) resampled to `dst` and rounded directly to 8-bit interleaved RGB.";
+);
 
 #[cfg(test)]
 mod tests;

@@ -56,18 +56,10 @@ impl_default!(DepthTrainConfig {
 });
 
 impl DepthTrainConfig {
-    fn check(&self, stride: u32) -> Result<()> {
-        check_train_grid(self.epochs, self.batch, self.nbs, self.imgsz, stride)?;
-        config_checks! {
-            !(self.clip_grad_norm.is_finite() && self.clip_grad_norm >= 0.0) => "clip_grad_norm must be finite and 0 or more, got {}", self.clip_grad_norm;
-            !(0.0..=1.0).contains(&self.flip_lr) => "flip_lr must be in [0, 1], got {}", self.flip_lr;
-        }
-        Ok(())
-    }
-
-    fn recipe(&self, num_images: usize) -> Recipe {
-        train_config_recipe!(self, num_images, true)
-    }
+    crate::short_fns!(
+        fn check(&self, stride: u32) -> Result<()> => { check_train_grid(self.epochs, self.batch, self.nbs, self.imgsz, stride)?; config_checks! { !(self.clip_grad_norm.is_finite() && self.clip_grad_norm >= 0.0) => "clip_grad_norm must be finite and 0 or more, got {}", self.clip_grad_norm; !(0.0..=1.0).contains(&self.flip_lr) => "flip_lr must be in [0, 1], got {}", self.flip_lr; } Ok(()) };
+        fn recipe(&self, num_images: usize) -> Recipe => train_config_recipe!(self, num_images, true);
+    );
 }
 
 pub_structs! {

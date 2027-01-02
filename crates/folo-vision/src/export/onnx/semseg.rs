@@ -10,26 +10,15 @@ use crate::error::Result;
 use crate::semseg::FoloSemSegModel;
 
 impl Graph {
-    /// Bilinear upsampling as in [`crate::semseg::upsample_bilinear2x`], for any whole factor.
-    fn upsample_linear(&mut self, name: &str, x: &str, factor: u32) -> String {
-        let f = factor as f32;
-        let scales = self.f32_init(&format!("const.f32.linear_scales{factor}"), &[4], &[1.0, 1.0, f, f]);
-        let attrs = [
-            ("mode", AttrValue::Str("linear".into())),
-            ("coordinate_transformation_mode", AttrValue::Str("half_pixel".into())),
-        ];
-        self.node("Resize", name, &[x, "", &scales], &attrs)
-    }
+    crate::short_fns!(
+        fn upsample_linear(&mut self, name: &str, x: &str, factor: u32) -> String => { let f = factor as f32; let scales = self.f32_init(&format!("const.f32.linear_scales{factor}"), &[4], &[1.0, 1.0, f, f]); let attrs = [("mode", AttrValue::Str("linear".into())), ("coordinate_transformation_mode", AttrValue::Str("half_pixel".into())),]; self.node("Resize", name, &[x, "", &scales], &attrs) } => "Bilinear upsampling as in [`crate::semseg::upsample_bilinear2x`], for any whole factor.";
+    );
 }
 
 impl FoloSemSegModel {
-    /// Exports this fused model as an ONNX graph with one output `[B, classes, H, W]`.
-    ///
-    /// The raw output is `logits`, a quarter (v2) or an eighth (v1) of the input's size. With [`OnnxOptions::decode`]
-    /// it is `scores`, the probabilities of the classes for every input pixel.
-    pub fn to_onnx(&self, opts: &OnnxOptions) -> Result<OnnxExport> {
-        self.to_onnx_with_axes(opts, opts.dynamic_axes())
-    }
+    crate::short_fns!(
+        pub fn to_onnx(&self, opts: &OnnxOptions) -> Result<OnnxExport> => self.to_onnx_with_axes(opts, opts.dynamic_axes()) => "Exports this fused model as an ONNX graph with one output `[B, classes, H, W]`.\n\nThe raw output is `logits`, a quarter (v2) or an eighth (v1) of the input's size. With [`OnnxOptions::decode`]\nit is `scores`, the probabilities of the classes for every input pixel.";
+    );
 
     /// [`FoloSemSegModel::to_onnx`] with independent [`DynamicAxes`].
     pub fn to_onnx_with_axes(&self, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> {

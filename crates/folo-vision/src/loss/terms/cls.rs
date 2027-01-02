@@ -12,83 +12,17 @@ use crate::loss::{ClsLossKind, LossConfig};
 /// Rows per parallel task of the CPU fused classification sums.
 const PAR_ROWS: usize = 8;
 
-/// `softplus(x) = max(x, 0) + ln(1 + e^-|x|)`, as folo-core computes it.
-#[inline(always)]
-fn softplus(x: f32) -> f32 {
-    x.max(0.0) + fast_exp(-x.abs()).ln_1p()
-}
-
-/// `Σ softplus(x)` with 8 independent accumulators (vectorises).
-fn softplus_sum(r: &[f32]) -> f32 {
-    let mut acc = [0f32; 8];
-    let (chunks, rest) = r.as_chunks::<8>();
-    for ch in chunks {
-        for (a, &x) in acc.iter_mut().zip(ch) {
-            *a += softplus(x);
-        }
-    }
-    acc.iter().sum::<f32>() + rest.iter().map(|&x| softplus(x)).sum::<f32>()
-}
-
-/// Stable sigmoid, as folo-core computes it.
-#[inline(always)]
-fn sigmoid_fast(x: f32) -> f32 {
-    let e = fast_exp(-x.abs());
-    let r = 1.0 / (1.0 + e);
-    if x >= 0.0 { r } else { e * r }
-}
-
-#[inline(always)]
-fn fold_xs(s: &mut f32, xs: &[f32], f: impl Fn(f32) -> f32) {
-    xs.iter().for_each(|&x| *s += f(x));
-}
-#[inline(always)]
-fn map_xs(out: &mut [f32], xs: &[f32], g: f32, f: impl Fn(f32) -> f32) {
-    out.iter_mut().zip(xs).for_each(|(o, &x)| *o = g * f(x));
-}
-
-#[inline(always)]
-fn focal_neg_loss_with(s: &mut f32, xs: &[f32], scale: f32, pow: impl Fn(f32) -> f32) {
-    fold_xs(s, xs, |x| {
-        let p = sigmoid_fast(x);
-        if p <= 0.0 { 0.0 } else { scale * pow(p) * softplus(x) }
-    });
-}
-
-#[inline]
-fn focal_neg_loss_add(s: &mut f32, xs: &[f32], scale: f32, gamma: f32) {
-    match gamma {
-        0.0 => fold_xs(s, xs, |x| scale * softplus(x)),
-        2.0 => focal_neg_loss_with(s, xs, scale, |p| p * p),
-        1.0 => focal_neg_loss_with(s, xs, scale, |p| p),
-        _ => focal_neg_loss_with(s, xs, scale, |p| p.powf(gamma)),
-    }
-}
-
-#[inline(always)]
-fn focal_neg_grad_with(
-    out: &mut [f32],
-    xs: &[f32],
-    g: f32,
-    scale: f32,
-    gamma: f32,
-    pow: impl Fn(f32) -> f32,
-) {
-    map_xs(out, xs, g, |x| {
-        let p = sigmoid_fast(x);
-        if p <= 0.0 { 0.0 } else { scale * pow(p) * (gamma * sigmoid_fast(-x) * softplus(x) + p) }
-    });
-}
-
-#[inline]
-fn focal_neg_grad_slice(out: &mut [f32], xs: &[f32], g: f32, scale: f32, gamma: f32) {
-    match gamma {
-        0.0 => map_xs(out, xs, g, |x| scale * sigmoid_fast(x)),
-        2.0 => focal_neg_grad_with(out, xs, g, scale, gamma, |p| p * p),
-        1.0 => focal_neg_grad_with(out, xs, g, scale, gamma, |p| p),
-        _ => focal_neg_grad_with(out, xs, g, scale, gamma, |p| p.powf(gamma)),
-    }
-}
+crate::short_fns!(
+    #[inline(always)] fn softplus(x: f32) -> f32 => x.max(0.0) + fast_exp(-x.abs()).ln_1p() => "`softplus(x) = max(x, 0) + ln(1 + e^-|x|)`, as folo-core computes it.";
+    fn softplus_sum(r: &[f32]) -> f32 => { let mut acc = [0f32; 8]; let (chunks, rest) = r.as_chunks::<8>(); for ch in chunks { for (a, &x) in acc.iter_mut().zip(ch) { *a += softplus(x); } } acc.iter().sum::<f32>() + rest.iter().map(|&x| softplus(x)).sum::<f32>() } => "`Σ softplus(x)` with 8 independent accumulators (vectorises).";
+    #[inline(always)] fn sigmoid_fast(x: f32) -> f32 => { let e = fast_exp(-x.abs()); let r = 1.0 / (1.0 + e); if x >= 0.0 { r } else { e * r } } => "Stable sigmoid, as folo-core computes it.";
+    #[inline(always)] fn fold_xs(s: &mut f32, xs: &[f32], f: impl Fn(f32) -> f32) => { xs.iter().for_each(|&x| *s += f(x)); };
+    #[inline(always)] fn map_xs(out: &mut [f32], xs: &[f32], g: f32, f: impl Fn(f32) -> f32) => { out.iter_mut().zip(xs).for_each(|(o, &x)| *o = g * f(x)); };
+    #[inline(always)] fn focal_neg_loss_with(s: &mut f32, xs: &[f32], scale: f32, pow: impl Fn(f32) -> f32) => { fold_xs(s, xs, |x| { let p = sigmoid_fast(x); if p <= 0.0 { 0.0 } else { scale * pow(p) * softplus(x) } }); };
+    #[inline] fn focal_neg_loss_add(s: &mut f32, xs: &[f32], scale: f32, gamma: f32) => match gamma { 0.0 => fold_xs(s, xs, |x| scale * softplus(x)), 2.0 => focal_neg_loss_with(s, xs, scale, |p| p * p), 1.0 => focal_neg_loss_with(s, xs, scale, |p| p), _ => focal_neg_loss_with(s, xs, scale, |p| p.powf(gamma)), };
+    #[inline(always)] fn focal_neg_grad_with(out: &mut [f32], xs: &[f32], g: f32, scale: f32, gamma: f32, pow: impl Fn(f32) -> f32,) => { map_xs(out, xs, g, |x| { let p = sigmoid_fast(x); if p <= 0.0 { 0.0 } else { scale * pow(p) * (gamma * sigmoid_fast(-x) * softplus(x) + p) } }); };
+    #[inline] fn focal_neg_grad_slice(out: &mut [f32], xs: &[f32], g: f32, scale: f32, gamma: f32) => match gamma { 0.0 => map_xs(out, xs, g, |x| scale * sigmoid_fast(x)), 2.0 => focal_neg_grad_with(out, xs, g, scale, gamma, |p| p * p), 1.0 => focal_neg_grad_with(out, xs, g, scale, gamma, |p| p), _ => focal_neg_grad_with(out, xs, g, scale, gamma, |p| p.powf(gamma)), };
+);
 
 #[inline]
 fn qfl_pos_f64(x: f32, p_f32: f32, t: f32, beta: f32) -> (f64, f64) {
@@ -141,13 +75,9 @@ fn sum_bg_rows_excluding(
     rows.iter().enumerate().map(|(i, &r)| r as f64 * weight(i) as f64).sum()
 }
 
-fn par_bg_grad(xs: &Tensor, row: usize, fill: impl Fn(&mut [f32], &[f32]) + Sync) -> Result<Vec<f32>> {
-    xs.with_f32_slice(|v| {
-        let mut out = vec![0f32; v.len()];
-        out.par_chunks_mut(row * PAR_ROWS).zip(v.par_chunks(row * PAR_ROWS)).for_each(|(o, c)| fill(o, c));
-        out
-    })
-}
+crate::short_fns!(
+    fn par_bg_grad(xs: &Tensor, row: usize, fill: impl Fn(&mut [f32], &[f32]) + Sync) -> Result<Vec<f32>> => xs.with_f32_slice(|v| { let mut out = vec![0f32; v.len()]; out.par_chunks_mut(row * PAR_ROWS).zip(v.par_chunks(row * PAR_ROWS)).for_each(|(o, c)| fill(o, c)); out });
+);
 
 #[derive(Clone, Copy)]
 enum PosRule {

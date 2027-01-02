@@ -85,60 +85,20 @@ impl DynamicAxes {
         pub const fn new(batch: bool, hw: bool) -> Self => DynamicAxes { batch, hw } => "Construct from explicit `(batch, hw)` flags.";
         pub const fn from_dynamic(dynamic: bool) -> Self => DynamicAxes { batch: dynamic, hw: dynamic } => "Map [`OnnxOptions::dynamic`] (`true` → [`Self::ALL`], `false` → [`Self::STATIC`]).";
         pub const fn is_any(self) -> bool => self.batch || self.hw => "True if either batch or spatial dimensions are symbolic.";
+        pub(super) fn input_dims(self, opts: &OnnxOptions) -> (Dim, Dim, Dim) => { let bdim = if self.batch { Dim::Param("batch".into()) } else { Dim::Value(opts.batch) }; let (hdim, wdim) = if self.hw { (Dim::Param("height".into()), Dim::Param("width".into())) } else { (Dim::Value(opts.height as usize), Dim::Value(opts.width as usize)) }; (bdim, hdim, wdim) };
     );
-
-    pub(super) fn input_dims(self, opts: &OnnxOptions) -> (Dim, Dim, Dim) {
-        let bdim = if self.batch { Dim::Param("batch".into()) } else { Dim::Value(opts.batch) };
-        let (hdim, wdim) = if self.hw {
-            (Dim::Param("height".into()), Dim::Param("width".into()))
-        } else {
-            (Dim::Value(opts.height as usize), Dim::Value(opts.width as usize))
-        };
-        (bdim, hdim, wdim)
-    }
 }
 
-/// `[width, height]` of a graph at `imgsz`. Without a `frame` it is a square. With the `[width, height]` of a camera's
-/// pictures it is the canvas that [`crate::Predictor`] puts such a picture on: its longer side is `imgsz`, and the other
-/// one ends at the next multiple of 32 after the picture.
-pub fn graph_size(imgsz: u32, frame: Option<[u32; 2]>) -> [u32; 2] {
-    frame.map_or([imgsz; 2], |[width, height]| crate::predict::rect_canvas(width, height, imgsz, true))
-}
+crate::short_fns!(
+    pub fn graph_size(imgsz: u32, frame: Option<[u32; 2]>) -> [u32; 2] => frame.map_or([imgsz; 2], |[width, height]| crate::predict::rect_canvas(width, height, imgsz, true)) => "`[width, height]` of a graph at `imgsz`. Without a `frame` it is a square. With the `[width, height]` of a camera's\npictures it is the canvas that [`crate::Predictor`] puts such a picture on: its longer side is `imgsz`, and the other\none ends at the next multiple of 32 after the picture.";
+);
 
 impl OnnxOptions {
-    /// Square `imgsz × imgsz`, batch 1, `F32`, raw-output export.
-    pub fn new(imgsz: u32) -> Self {
-        OnnxOptions {
-            height: imgsz,
-            width: imgsz,
-            batch: 1,
-            dynamic: false,
-            half: false,
-            decode: false,
-            max_det: 300,
-            head: None,
-            metadata: BTreeMap::new(),
-        }
-    }
-
-    /// Resolve [`DynamicAxes`] implied by `self.dynamic`.
-    pub const fn dynamic_axes(&self) -> DynamicAxes {
-        DynamicAxes::from_dynamic(self.dynamic)
-    }
-
-    pub(super) fn validate(&self, stride: u32) -> Result<()> {
-        for (what, v) in [("height", self.height), ("width", self.width)] {
-            config_error_if!(
-                v == 0 || !v.is_multiple_of(stride),
-                "ONNX export: {what} {v} must be a positive multiple of {stride}"
-            );
-        }
-        crate::config_checks! {
-            self.batch == 0 => "ONNX export: batch must be at least 1";
-            self.max_det == 0 => "ONNX export: max_det must be at least 1";
-        }
-        Ok(())
-    }
+    crate::short_fns!(
+        pub fn new(imgsz: u32) -> Self => OnnxOptions { height: imgsz, width: imgsz, batch: 1, dynamic: false, half: false, decode: false, max_det: 300, head: None, metadata: BTreeMap::new(), } => "Square `imgsz × imgsz`, batch 1, `F32`, raw-output export.";
+        pub const fn dynamic_axes(&self) -> DynamicAxes => DynamicAxes::from_dynamic(self.dynamic) => "Resolve [`DynamicAxes`] implied by `self.dynamic`.";
+        pub(super) fn validate(&self, stride: u32) -> Result<()> => { for (what, v) in [("height", self.height), ("width", self.width)] { config_error_if!(v == 0 || !v.is_multiple_of(stride), "ONNX export: {what} {v} must be a positive multiple of {stride}"); } crate::config_checks! { self.batch == 0 => "ONNX export: batch must be at least 1"; self.max_det == 0 => "ONNX export: max_det must be at least 1"; } Ok(()) };
+    );
 }
 
 impl OnnxExport {
@@ -191,24 +151,9 @@ impl Detector {
 crate::short_fns!(
     pub fn export_detector(model: &Detector, opts: &OnnxOptions) -> Result<OnnxExport> => export_detector_with_axes(model, opts, opts.dynamic_axes()) => "Build the ONNX model of a fused [`Detector`], deriving dynamic axes from `opts.dynamic`.";
     pub fn export_detector_with_axes(model: &Detector, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> => build_export(model.into(), opts, axes, false, None) => "Build the ONNX model of a fused [`Detector`] with independent [`DynamicAxes`].";
+    pub fn export_projected(model: &Detector, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> => { check_projection_precision(opts)?; build_export(model.into(), opts, axes, true, None) } => "Export a fused F32 detector with each top-down 1×1 projection split across resolutions.\n\nThe graph reuses the coarse contribution at its four destinations. Changing the order of\nfloating-point sums can affect rounding. Benchmark the graph on the intended runtime.\nPass the same `axes` as for [`export_detector_with_axes`].";
+    fn check_projection_precision(opts: &OnnxOptions) -> Result<()> => { if opts.half { return Err(Error::Config("ONNX export: projecting before resize requires an F32 graph".into())); } Ok(()) };
 );
-
-/// Export a fused F32 detector with each top-down 1×1 projection split across resolutions.
-///
-/// The graph reuses the coarse contribution at its four destinations. Changing the order of
-/// floating-point sums can affect rounding. Benchmark the graph on the intended runtime.
-/// Pass the same `axes` as for [`export_detector_with_axes`].
-pub fn export_projected(model: &Detector, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> {
-    check_projection_precision(opts)?;
-    build_export(model.into(), opts, axes, true, None)
-}
-
-fn check_projection_precision(opts: &OnnxOptions) -> Result<()> {
-    if opts.half {
-        return Err(Error::Config("ONNX export: projecting before resize requires an F32 graph".into()));
-    }
-    Ok(())
-}
 
 // The family-specific entry points already borrow their model. Avoid cloning a detector
 // or threading dispatch callbacks through every stage of graph construction.
@@ -219,12 +164,9 @@ enum ExportModel<'a> {
 }
 
 impl<'a> From<&'a Detector> for ExportModel<'a> {
-    fn from(model: &'a Detector) -> Self {
-        match model {
-            Detector::V1(m) => Self::V1(m),
-            Detector::V2(m) => Self::V2(m),
-        }
-    }
+    crate::short_fns!(
+        fn from(model: &'a Detector) -> Self => match model { Detector::V1(m) => Self::V1(m), Detector::V2(m) => Self::V2(m), };
+    );
 }
 
 crate::short_fns!(
@@ -234,16 +176,8 @@ crate::short_fns!(
     pub fn export(model: &FoloModel, opts: &OnnxOptions) -> Result<OnnxExport> => export_with_axes(model, opts, opts.dynamic_axes()) => "Build the ONNX model of a fused v1 `model`, deriving dynamic axes from `opts.dynamic`.";
     pub fn export_with_axes(model: &FoloModel, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> => build_export(ExportModel::V1(model), opts, axes, false, None) => "Build the ONNX model of a fused v1 `model` with independent [`DynamicAxes`].";
     fn onnx_val(name: impl Into<String>, dtype: DataType, shape: Vec<Dim>) -> OnnxValue => OnnxValue { name: name.into(), dtype: dtype.name(), shape };
+    fn load_for_export(file: &ModelFile, opts: &OnnxOptions) -> Result<Detector> => { let (mut model, _) = Detector::from_file(file, Purpose::Inference)?; if let Some(h) = opts.head { model.set_head_mode(h).map_err(|e| Error::Config(format!("ONNX export: {e}")))?; } model.fuse()?; Ok(model) };
 );
-
-fn load_for_export(file: &ModelFile, opts: &OnnxOptions) -> Result<Detector> {
-    let (mut model, _) = Detector::from_file(file, Purpose::Inference)?;
-    if let Some(h) = opts.head {
-        model.set_head_mode(h).map_err(|e| Error::Config(format!("ONNX export: {e}")))?;
-    }
-    model.fuse()?;
-    Ok(model)
-}
 
 // Graph values for one level or the concatenated detector outputs.
 struct HeadNames {
@@ -275,25 +209,10 @@ pub(super) fn add_common_onnx_props(
     }
 }
 
-/// Write the JSON `"names"` class-index map (`{"0":"...", ...}`) into `m`.
-pub(super) fn add_class_names(m: &mut BTreeMap<String, String>, classes: &[String]) {
-    let names: serde_json::Map<String, serde_json::Value> =
-        classes.iter().enumerate().map(|(i, c)| (i.to_string(), c.clone().into())).collect();
-    m.insert("names".into(), serde_json::Value::Object(names).to_string());
-}
-
-fn check_mapped(
-    g: &Graph,
-    tensors: impl IntoIterator<Item = folo_nn::NamedTensor>,
-    unused: impl Fn(&str) -> bool,
-) -> Result<()> {
-    for t in tensors {
-        if !g.used.contains(&t.name) && !unused(&t.name) {
-            return Err(Error::Unsupported(format!("ONNX export: tensor `{}` is not mapped", t.name)));
-        }
-    }
-    Ok(())
-}
+crate::short_fns!(
+    pub(super) fn add_class_names(m: &mut BTreeMap<String, String>, classes: &[String]) => { let names: serde_json::Map<String, serde_json::Value> = classes.iter().enumerate().map(|(i, c)| (i.to_string(), c.clone().into())).collect(); m.insert("names".into(), serde_json::Value::Object(names).to_string()); } => "Write the JSON `\"names\"` class-index map (`{\"0\":\"...\", ...}`) into `m`.";
+    fn check_mapped(g: &Graph, tensors: impl IntoIterator<Item = folo_nn::NamedTensor>, unused: impl Fn(&str) -> bool,) -> Result<()> => { for t in tensors { if !g.used.contains(&t.name) && !unused(&t.name) { return Err(Error::Unsupported(format!("ONNX export: tensor `{}` is not mapped", t.name))); } } Ok(()) };
+);
 
 fn build_export(
     model: ExportModel<'_>,
@@ -435,15 +354,9 @@ mod tests {
     use crate::model::ModelConfig;
     use folo_nn::{Activation, ConvBnAct};
 
-    fn fused(scale: &str, nc: usize, o2o: bool) -> FoloModel {
-        let mut cfg = ModelConfig::new(scale, nc).unwrap();
-        if o2o {
-            cfg.head = "o2o".into();
-        }
-        let mut m = FoloModel::new(cfg).unwrap();
-        m.fuse().unwrap();
-        m
-    }
+    crate::short_fns!(
+        fn fused(scale: &str, nc: usize, o2o: bool) -> FoloModel => { let mut cfg = ModelConfig::new(scale, nc).unwrap(); if o2o { cfg.head = "o2o".into(); } let mut m = FoloModel::new(cfg).unwrap(); m.fuse().unwrap(); m };
+    );
 
     fn initializer_dtypes(model_bytes: &[u8]) -> BTreeMap<String, i64> {
         fn varint(buf: &[u8], pos: &mut usize) -> u64 {

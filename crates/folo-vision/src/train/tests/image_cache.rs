@@ -112,18 +112,9 @@ fn few(data: &TrainData, train: usize) -> TrainData {
     TrainData { train: first(&data.train, train), val: first(&data.val, 1), classes: data.classes.clone() }
 }
 
-/// Stores the training images of `data` in `cache`, as a run on them at `imgsz` would.
-fn fill(cache: &Path, data: &TrainData, imgsz: u32) {
-    let cfg = LoaderConfig {
-        imgsz,
-        cache: CacheMode::Disk,
-        cache_dir: Some(cache.to_path_buf()),
-        ..LoaderConfig::default()
-    };
-    let loader = DataLoader::new(data.train.clone(), cfg).unwrap();
-    loader.epoch(0).for_each(|batch| drop(batch.unwrap()));
-    loader.flush_disk_cache();
-}
+crate::short_fns!(
+    fn fill(cache: &Path, data: &TrainData, imgsz: u32) => { let cfg = LoaderConfig { imgsz, cache: CacheMode::Disk, cache_dir: Some(cache.to_path_buf()), ..LoaderConfig::default() }; let loader = DataLoader::new(data.train.clone(), cfg).unwrap(); loader.epoch(0).for_each(|batch| drop(batch.unwrap())); loader.flush_disk_cache(); } => "Stores the training images of `data` in `cache`, as a run on them at `imgsz` would.";
+);
 
 /// So many that the last batch is smaller, and that two workers get different numbers of batches.
 const IMAGES: usize = 5;

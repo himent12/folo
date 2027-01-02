@@ -62,17 +62,9 @@ impl Address {
         Ok(Self { host: bare.into(), port, path: path.into() })
     }
 
-    /// Send `body` and check for a 2xx answer. Redirects are not followed.
-    fn post(&self, body: &str) -> std::io::Result<()> {
-        let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, "the host has no address");
-        for addr in (self.host.as_str(), self.port).to_socket_addrs()? {
-            match TcpStream::connect_timeout(&addr, TIMEOUT) {
-                Ok(s) => return self.exchange(s, body),
-                Err(e) => last = e,
-            }
-        }
-        Err(last)
-    }
+    crate::short_fns!(
+        fn post(&self, body: &str) -> std::io::Result<()> => { let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, "the host has no address"); for addr in (self.host.as_str(), self.port).to_socket_addrs()? { match TcpStream::connect_timeout(&addr, TIMEOUT) { Ok(s) => return self.exchange(s, body), Err(e) => last = e, } } Err(last) } => "Send `body` and check for a 2xx answer. Redirects are not followed.";
+    );
 
     fn exchange(&self, mut stream: TcpStream, body: &str) -> std::io::Result<()> {
         stream.set_read_timeout(Some(TIMEOUT))?;
@@ -113,11 +105,9 @@ struct Worker {
 }
 
 impl WebhookTracker {
-    /// Post to `url`, an `http://` address without a user, password or query.
-    pub fn new(url: &str) -> Result<Self> {
-        let address = Address::parse(url).map_err(|e| Error::Config(format!("trackers: {e}")))?;
-        Ok(Self { address, worker: None })
-    }
+    crate::short_fns!(
+        pub fn new(url: &str) -> Result<Self> => { let address = Address::parse(url).map_err(|e| Error::Config(format!("trackers: {e}")))?; Ok(Self { address, worker: None }) } => "Post to `url`, an `http://` address without a user, password or query.";
+    );
 
     fn worker(&mut self) -> Result<&Worker> {
         if self.worker.is_none() {
@@ -141,31 +131,17 @@ impl WebhookTracker {
         Ok(self.worker.as_ref().expect("just made"))
     }
 
-    fn send(&mut self, record: Value) -> Result<()> {
-        let worker = self.worker()?;
-        let earlier = worker.failures.try_iter().last();
-        match worker.queue.try_send(record) {
-            Ok(()) => earlier.map_or(Ok(()), |e| Err(Error::Failed(e))),
-            Err(TrySendError::Full(_)) => {
-                Err(Error::Failed("the webhook is too slow; a record was dropped".into()))
-            }
-            Err(TrySendError::Disconnected(_)) => Err(Error::Failed("the webhook thread ended".into())),
-        }
-    }
+    crate::short_fns!(
+        fn send(&mut self, record: Value) -> Result<()> => { let worker = self.worker()?; let earlier = worker.failures.try_iter().last(); match worker.queue.try_send(record) { Ok(()) => earlier.map_or(Ok(()), |e| Err(Error::Failed(e))), Err(TrySendError::Full(_)) => { Err(Error::Failed("the webhook is too slow; a record was dropped".into())) } Err(TrySendError::Disconnected(_)) => Err(Error::Failed("the webhook thread ended".into())), } };
+    );
 }
 
 impl TrainTracker for WebhookTracker {
-    fn name(&self) -> &str {
-        "webhook"
-    }
-
-    fn run_started(&mut self, run: &RunInfo) -> Result<()> {
-        self.send(jsonl::started(run))
-    }
-
-    fn epoch_ended(&mut self, epoch: &EpochInfo<'_>) -> Result<()> {
-        self.send(jsonl::epoch(epoch))
-    }
+    crate::short_fns!(
+        fn name(&self) -> &str => "webhook";
+        fn run_started(&mut self, run: &RunInfo) -> Result<()> => self.send(jsonl::started(run));
+        fn epoch_ended(&mut self, epoch: &EpochInfo<'_>) -> Result<()> => self.send(jsonl::epoch(epoch));
+    );
 
     /// Waits until the last record is delivered, at most [`DRAIN`].
     fn run_ended(&mut self, end: &RunEnd<'_>) -> Result<()> {

@@ -43,66 +43,13 @@ pub struct FrameContext<'a> {
 }
 
 impl<'a> FrameContext<'a> {
-    /// A frame known only by its detections.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Adds the frame's pixels, for camera motion compensation and the built-in appearance descriptor.
-    pub fn with_image(self, image: &'a Image) -> Result<Self> {
-        check_image(image)?;
-        Ok(self.with_pixels(image.width as usize, image.height as usize, &image.data))
-    }
-
-    /// [`Self::with_image`] for `width * height * 3` borrowed bytes, `R G B` per pixel, rows top to bottom.
-    pub fn with_rgb(self, width: u32, height: u32, data: &'a [u8]) -> Result<Self> {
-        let expected = (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(3));
-        config_error_if!(
-            width == 0 || height == 0 || expected != Some(data.len()),
-            "frame buffer has {} bytes, expected {width}x{height}x3",
-            data.len()
-        );
-        Ok(self.with_pixels(width as usize, height as usize, data))
-    }
-
-    fn with_pixels(mut self, width: usize, height: usize, data: &'a [u8]) -> Self {
-        self.pixels = Some(Pixels { data, width, height });
-        self
-    }
-
-    /// Adds the known camera motion from the frame of the last update to this one, for example from a gimbal or an IMU.
-    /// It takes the place of the motion estimated from the pixels. A warp that mirrors, flattens, changes a length more
-    /// than 100 times or shifts by more than a million pixels is refused.
-    pub fn with_warp(mut self, warp: AffineWarp) -> Result<Self> {
-        config_error_if!(
-            !warp.is_usable(),
-            "camera warp must be finite, not mirrored or flat, and of a plausible size, got {warp:?}"
-        );
-        self.warp = Some(warp);
-        Ok(self)
-    }
-
-    /// Adds one appearance embedding of `dim` values per detection, in the order of the detections. They need not
-    /// be normalized. A row of zeros or with a non-finite value counts as no embedding.
-    pub fn with_embeddings(mut self, data: &'a [f32], dim: usize) -> Result<Self> {
-        config_error_if!(
-            dim == 0 || !data.len().is_multiple_of(dim),
-            "{} embedding values are not a whole number of rows of {dim}",
-            data.len()
-        );
-        self.embeddings = Some((data, dim));
-        Ok(self)
-    }
-
-    /// Checks the number of embeddings, which needs the number of detections.
-    pub(super) fn check(&self, detections: usize) -> Result<()> {
-        if let Some((data, dim)) = self.embeddings {
-            config_error_if!(
-                data.len() / dim != detections,
-                "got {} embeddings for {detections} detections",
-                data.len() / dim
-            );
-        }
-        Ok(())
-    }
+    crate::short_fns!(
+        pub fn new() -> Self => Self::default() => "A frame known only by its detections.";
+        pub fn with_image(self, image: &'a Image) -> Result<Self> => { check_image(image)?; Ok(self.with_pixels(image.width as usize, image.height as usize, &image.data)) } => "Adds the frame's pixels, for camera motion compensation and the built-in appearance descriptor.";
+        pub fn with_rgb(self, width: u32, height: u32, data: &'a [u8]) -> Result<Self> => { let expected = (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(3)); config_error_if!(width == 0 || height == 0 || expected != Some(data.len()), "frame buffer has {} bytes, expected {width}x{height}x3", data.len()); Ok(self.with_pixels(width as usize, height as usize, data)) } => "[`Self::with_image`] for `width * height * 3` borrowed bytes, `R G B` per pixel, rows top to bottom.";
+        fn with_pixels(mut self, width: usize, height: usize, data: &'a [u8]) -> Self => { self.pixels = Some(Pixels { data, width, height }); self };
+        pub fn with_warp(mut self, warp: AffineWarp) -> Result<Self> => { config_error_if!(!warp.is_usable(), "camera warp must be finite, not mirrored or flat, and of a plausible size, got {warp:?}"); self.warp = Some(warp); Ok(self) } => "Adds the known camera motion from the frame of the last update to this one, for example from a gimbal or an IMU.\nIt takes the place of the motion estimated from the pixels. A warp that mirrors, flattens, changes a length more\nthan 100 times or shifts by more than a million pixels is refused.";
+        pub fn with_embeddings(mut self, data: &'a [f32], dim: usize) -> Result<Self> => { config_error_if!(dim == 0 || !data.len().is_multiple_of(dim), "{} embedding values are not a whole number of rows of {dim}", data.len()); self.embeddings = Some((data, dim)); Ok(self) } => "Adds one appearance embedding of `dim` values per detection, in the order of the detections. They need not\nbe normalized. A row of zeros or with a non-finite value counts as no embedding.";
+        pub(super) fn check(&self, detections: usize) -> Result<()> => { if let Some((data, dim)) = self.embeddings { config_error_if!(data.len() / dim != detections, "got {} embeddings for {detections} detections", data.len() / dim); } Ok(()) } => "Checks the number of embeddings, which needs the number of detections.";
+    );
 }

@@ -85,15 +85,9 @@ struct Analyzer<'a> {
 }
 
 impl Analyzer<'_> {
-    fn inspect_conv(
-        &mut self,
-        name: &str,
-        conv: &ConvBnAct,
-        parts: &[&SymAct],
-        res: Option<&SymAct>,
-    ) -> Result<Option<(usize, usize)>> {
-        self.inspect_conv_view(name, ConvView::from_cba(conv), parts, res)
-    }
+    crate::short_fns!(
+        fn inspect_conv(&mut self, name: &str, conv: &ConvBnAct, parts: &[&SymAct], res: Option<&SymAct>,) -> Result<Option<(usize, usize)>> => self.inspect_conv_view(name, ConvView::from_cba(conv), parts, res);
+    );
 
     fn inspect_conv_view(
         &mut self,
@@ -210,12 +204,9 @@ fn measure_weight_sqnr(
     (to_db(f_sig, f_err), to_db(u_sig, u_err))
 }
 
-/// Boundary priority multiplier: `neck.out5.cv2` writes straight into the `f32` head with zero extra
-/// requantisation cost; all other convs start at `1.0` and are penalised in [`analyze_sensitivity_at`] by both
-/// MAC share and output spatial area (high-resolution `u8 <-> f32` conversion bandwidth).
-fn boundary_priority(name: &str) -> f64 {
-    if name == "neck.out5.cv2" { 1.3 } else { 1.0 }
-}
+crate::short_fns!(
+    fn boundary_priority(name: &str) -> f64 => if name == "neck.out5.cv2" { 1.3 } else { 1.0 } => "Boundary priority multiplier: `neck.out5.cv2` writes straight into the `f32` head with zero extra\nrequantisation cost; all other convs start at `1.0` and are penalised in [`analyze_sensitivity_at`] by both\nMAC share and output spatial area (high-resolution `u8 <-> f32` conversion bandwidth).";
+);
 
 impl Analyzer<'_> {
     fn stem_sym(&mut self, name: &str, conv: &ConvBnAct, x: &Tensor, spd: bool) -> Result<SymAct> {
@@ -260,52 +251,16 @@ impl Exec for Analyzer<'_> {
         Ok(SymAct { dims: [n, cfg.out_channels, oh, ow], grids })
     }
 
-    fn rep_conv(&mut self, name: &str, rep: &WsQARepConv3x3, x: &SymAct, _out_f32: bool) -> Result<SymAct> {
-        let [n, _, h, w] = x.dims;
-        let (oh, ow) = match ConvView::from_rep(rep) {
-            Some(view) => self.inspect_conv_view(name, view, &[x], None)?.unwrap_or((h, w)),
-            None => (h, w),
-        };
-        let grids = self.cal.channel_params(name, rep.out_channels)?;
-        Ok(SymAct { dims: [n, rep.out_channels, oh, ow], grids })
-    }
-
-    fn quantize(&mut self, name: &str, x: &Tensor) -> Result<SymAct> {
-        let [n, c, h, w] = match self.pending_attn_dims.take() {
-            Some(d) => d,
-            None => x.dims4()?.into(),
-        };
-        let grids = self.cal.channel_params(name, c)?;
-        Ok(SymAct { dims: [n, c, h, w], grids })
-    }
-
-    fn dequantize(&mut self, _x: &SymAct) -> Result<Tensor> {
-        Ok(Tensor::zeros([0]))
-    }
-
-    fn narrow(&mut self, x: &SymAct, start: usize, len: usize) -> Result<SymAct> {
-        let [n, _, h, w] = x.dims;
-        Ok(SymAct { dims: [n, len, h, w], grids: x.grids[start..start + len].to_vec() })
-    }
-
-    fn max_pool(&mut self, x: &SymAct, _k: usize) -> Result<SymAct> {
-        Ok(x.clone())
-    }
-
-    fn upsample2(&mut self, x: &SymAct) -> Result<SymAct> {
-        let [n, c, h, w] = x.dims;
-        Ok(SymAct { dims: [n, c, 2 * h, 2 * w], grids: x.grids.clone() })
-    }
-
-    fn space_to_depth2_parts(&mut self, x: &SymAct, _consumer_is_f32: bool) -> Result<[SymAct; 4]> {
-        let [n, c, h, w] = x.dims;
-        let part = SymAct { dims: [n, c, h / 2, w / 2], grids: x.grids.clone() };
-        Ok([part.clone(), part.clone(), part.clone(), part])
-    }
-
-    fn dims(&self, x: &SymAct) -> [usize; 4] {
-        x.dims
-    }
+    crate::short_fns!(
+        fn rep_conv(&mut self, name: &str, rep: &WsQARepConv3x3, x: &SymAct, _out_f32: bool) -> Result<SymAct> => { let [n, _, h, w] = x.dims; let (oh, ow) = match ConvView::from_rep(rep) { Some(view) => self.inspect_conv_view(name, view, &[x], None)?.unwrap_or((h, w)), None => (h, w), }; let grids = self.cal.channel_params(name, rep.out_channels)?; Ok(SymAct { dims: [n, rep.out_channels, oh, ow], grids }) };
+        fn quantize(&mut self, name: &str, x: &Tensor) -> Result<SymAct> => { let [n, c, h, w] = match self.pending_attn_dims.take() { Some(d) => d, None => x.dims4()?.into(), }; let grids = self.cal.channel_params(name, c)?; Ok(SymAct { dims: [n, c, h, w], grids }) };
+        fn dequantize(&mut self, _x: &SymAct) -> Result<Tensor> => Ok(Tensor::zeros([0]));
+        fn narrow(&mut self, x: &SymAct, start: usize, len: usize) -> Result<SymAct> => { let [n, _, h, w] = x.dims; Ok(SymAct { dims: [n, len, h, w], grids: x.grids[start..start + len].to_vec() }) };
+        fn max_pool(&mut self, x: &SymAct, _k: usize) -> Result<SymAct> => Ok(x.clone());
+        fn upsample2(&mut self, x: &SymAct) -> Result<SymAct> => { let [n, c, h, w] = x.dims; Ok(SymAct { dims: [n, c, 2 * h, 2 * w], grids: x.grids.clone() }) };
+        fn space_to_depth2_parts(&mut self, x: &SymAct, _consumer_is_f32: bool) -> Result<[SymAct; 4]> => { let [n, c, h, w] = x.dims; let part = SymAct { dims: [n, c, h / 2, w / 2], grids: x.grids.clone() }; Ok([part.clone(), part.clone(), part.clone(), part]) };
+        fn dims(&self, x: &SymAct) -> [usize; 4] => x.dims;
+    );
 }
 
 fn finish_sensitivity_entries(
@@ -407,39 +362,11 @@ sensitivity_family!(
     select_f32_convs_v2_with_existing
 );
 
-/// Analyse per-conv quantisation sensitivity for any unified [`Detector`] (`folo-*` or `folo2-*`).
-pub fn analyze_sensitivity_detector(model: &Detector, cal: &Calibration) -> Result<Vec<ConvSensitivity>> {
-    match model {
-        Detector::V1(m) => analyze_sensitivity(m, cal),
-        Detector::V2(m) => analyze_sensitivity_v2(m, cal),
-    }
-}
-
-/// Select `f32_convs` for any unified [`Detector`] (`folo-*` or `folo2-*`) under `policy`.
-pub fn select_f32_convs_detector(
-    model: &Detector,
-    cal: &Calibration,
-    policy: SensitivityPolicy,
-) -> Result<Vec<String>> {
-    match model {
-        Detector::V1(m) => select_f32_convs(m, cal, policy),
-        Detector::V2(m) => select_f32_convs_v2(m, cal, policy),
-    }
-}
-
-fn select_with(
-    cal: &Calibration,
-    policy: SensitivityPolicy,
-    existing: &[String],
-    analyze: impl FnOnce() -> Result<Vec<ConvSensitivity>>,
-) -> Result<Vec<String>> {
-    policy.validate()?;
-    cal.check_version()?;
-    if policy.max_f32_mac_fraction <= 0.0 {
-        return Ok(Vec::new());
-    }
-    select_from_ranked(&analyze()?, policy, existing)
-}
+crate::short_fns!(
+    pub fn analyze_sensitivity_detector(model: &Detector, cal: &Calibration) -> Result<Vec<ConvSensitivity>> => match model { Detector::V1(m) => analyze_sensitivity(m, cal), Detector::V2(m) => analyze_sensitivity_v2(m, cal), } => "Analyse per-conv quantisation sensitivity for any unified [`Detector`] (`folo-*` or `folo2-*`).";
+    pub fn select_f32_convs_detector(model: &Detector, cal: &Calibration, policy: SensitivityPolicy,) -> Result<Vec<String>> => match model { Detector::V1(m) => select_f32_convs(m, cal, policy), Detector::V2(m) => select_f32_convs_v2(m, cal, policy), } => "Select `f32_convs` for any unified [`Detector`] (`folo-*` or `folo2-*`) under `policy`.";
+    fn select_with(cal: &Calibration, policy: SensitivityPolicy, existing: &[String], analyze: impl FnOnce() -> Result<Vec<ConvSensitivity>>,) -> Result<Vec<String>> => { policy.validate()?; cal.check_version()?; if policy.max_f32_mac_fraction <= 0.0 { return Ok(Vec::new()); } select_from_ranked(&analyze()?, policy, existing) };
+);
 
 fn select_from_ranked(
     ranked: &[ConvSensitivity],

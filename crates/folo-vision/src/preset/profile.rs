@@ -87,35 +87,16 @@ impl ProfileConfig {
         Ok(())
     }
 
-    /// Resolve warmup and repeat counts for `is_gpu`.
-    pub fn counts(&self, is_gpu: bool) -> (usize, usize) {
-        let warmup = self.warmup.unwrap_or(if is_gpu { DEFAULT_GPU_WARMUP } else { DEFAULT_CPU_WARMUP });
-        let repeats = self.repeats.unwrap_or(if is_gpu { DEFAULT_GPU_REPEATS } else { DEFAULT_CPU_REPEATS });
-        (warmup, repeats)
-    }
+    crate::short_fns!(
+        pub fn counts(&self, is_gpu: bool) -> (usize, usize) => { let warmup = self.warmup.unwrap_or(if is_gpu { DEFAULT_GPU_WARMUP } else { DEFAULT_CPU_WARMUP }); let repeats = self.repeats.unwrap_or(if is_gpu { DEFAULT_GPU_REPEATS } else { DEFAULT_CPU_REPEATS }); (warmup, repeats) } => "Resolve warmup and repeat counts for `is_gpu`.";
+    );
 }
 
 impl PresetTimingSamples {
-    /// Allocate empty sample buffers for `preset` with capacity `repeats`.
-    pub fn with_capacity(preset: InferencePreset, repeats: usize) -> Self {
-        Self {
-            preset,
-            total_ms: Vec::with_capacity(repeats),
-            preprocess_ms: Vec::with_capacity(repeats),
-            inference_ms: Vec::with_capacity(repeats),
-            postprocess_ms: Vec::with_capacity(repeats),
-            detections: Vec::with_capacity(repeats),
-        }
-    }
-
-    /// Append one timed call.
-    pub fn push(&mut self, total_ms: f64, pre_ms: f64, inf_ms: f64, post_ms: f64, dets: usize) {
-        self.total_ms.push(total_ms);
-        self.preprocess_ms.push(pre_ms);
-        self.inference_ms.push(inf_ms);
-        self.postprocess_ms.push(post_ms);
-        self.detections.push(dets);
-    }
+    crate::short_fns!(
+        pub fn with_capacity(preset: InferencePreset, repeats: usize) -> Self => Self { preset, total_ms: Vec::with_capacity(repeats), preprocess_ms: Vec::with_capacity(repeats), inference_ms: Vec::with_capacity(repeats), postprocess_ms: Vec::with_capacity(repeats), detections: Vec::with_capacity(repeats), } => "Allocate empty sample buffers for `preset` with capacity `repeats`.";
+        pub fn push(&mut self, total_ms: f64, pre_ms: f64, inf_ms: f64, post_ms: f64, dets: usize) => { self.total_ms.push(total_ms); self.preprocess_ms.push(pre_ms); self.inference_ms.push(inf_ms); self.postprocess_ms.push(post_ms); self.detections.push(dets); } => "Append one timed call.";
+    );
 }
 
 /// Deterministic, high-contrast synthetic RGB probe image used when the caller supplies no probe image.
@@ -157,13 +138,9 @@ pub fn synthetic_probe_image(width: u32, height: u32) -> Image {
     Image { width: w as u32, height: h as u32, data }
 }
 
-/// Linearly interpolated percentile `p` (`0.0..=1.0`) of a finite sample slice.
-pub fn percentile(values: &[f64], p: f64) -> f64 {
-    if !p.is_finite() {
-        return 0.0;
-    }
-    percentiles(values, [p])[0]
-}
+crate::short_fns!(
+    pub fn percentile(values: &[f64], p: f64) -> f64 => { if !p.is_finite() { return 0.0; } percentiles(values, [p])[0] } => "Linearly interpolated percentile `p` (`0.0..=1.0`) of a finite sample slice.";
+);
 
 // All quantiles of one timing series use the same sorted, finite sample set.
 fn percentiles<const N: usize>(values: &[f64], qs: [f64; N]) -> [f64; N] {
@@ -213,47 +190,11 @@ pub fn summarize_samples(
     }
 }
 
-/// Resolve all three canonical presets `[Fast, Balanced, Accurate]` for `profile`, `task`, and `overrides`.
-pub fn resolve_all_presets(
-    profile: &CheckpointProfile,
-    task: InferenceTask,
-    overrides: &PresetOverrides,
-) -> Result<[ResolvedInference; 3]> {
-    Ok([
-        resolve_inference(profile, Some(InferencePreset::Fast), task, overrides)?,
-        resolve_inference(profile, Some(InferencePreset::Balanced), task, overrides)?,
-        resolve_inference(profile, Some(InferencePreset::Accurate), task, overrides)?,
-    ])
-}
-
-/// Format a positive latency budget in milliseconds without losing exact precision.
-fn format_budget_ms(budget: f64) -> String {
-    if budget >= 1.0 {
-        let s = format!("{budget:.1}");
-        if s.parse::<f64>() == Ok(budget) {
-            return s;
-        }
-    } else if budget >= 0.05 {
-        let s = format!("{budget:.2}");
-        if s.parse::<f64>() == Ok(budget) {
-            return s;
-        }
-    }
-    format!("{budget}")
-}
-
-/// Format a measured latency in milliseconds while never contradicting `budget` due to 2-decimal rounding.
-fn format_latency_ms(ms: f64, budget: Option<f64>) -> String {
-    if ms >= 0.05 {
-        let s = format!("{ms:.2}");
-        let contradicts =
-            budget.is_some_and(|b| s.parse::<f64>().is_ok_and(|displayed| (ms <= b) != (displayed <= b)));
-        if !contradicts {
-            return s;
-        }
-    }
-    format!("{ms}")
-}
+crate::short_fns!(
+    pub fn resolve_all_presets(profile: &CheckpointProfile, task: InferenceTask, overrides: &PresetOverrides,) -> Result<[ResolvedInference; 3]> => Ok([resolve_inference(profile, Some(InferencePreset::Fast), task, overrides)?, resolve_inference(profile, Some(InferencePreset::Balanced), task, overrides)?, resolve_inference(profile, Some(InferencePreset::Accurate), task, overrides)?,]) => "Resolve all three canonical presets `[Fast, Balanced, Accurate]` for `profile`, `task`, and `overrides`.";
+    fn format_budget_ms(budget: f64) -> String => { if budget >= 1.0 { let s = format!("{budget:.1}"); if s.parse::<f64>() == Ok(budget) { return s; } } else if budget >= 0.05 { let s = format!("{budget:.2}"); if s.parse::<f64>() == Ok(budget) { return s; } } format!("{budget}") } => "Format a positive latency budget in milliseconds without losing exact precision.";
+    fn format_latency_ms(ms: f64, budget: Option<f64>) -> String => { if ms >= 0.05 { let s = format!("{ms:.2}"); let contradicts = budget.is_some_and(|b| s.parse::<f64>().is_ok_and(|displayed| (ms <= b) != (displayed <= b))); if !contradicts { return s; } } format!("{ms}") } => "Format a measured latency in milliseconds while never contradicting `budget` due to 2-decimal rounding.";
+);
 
 fn validate_timing_slice(
     preset: InferencePreset,
@@ -276,13 +217,9 @@ fn validate_timing_slice(
 
 // Each preset is represented by the first preset with identical execution settings.
 // Both measurement and recommendation use the same canonical order for ties.
-fn execution_slots(resolved: &[ResolvedInference; 3]) -> ([usize; 3], Vec<usize>) {
-    let canonical = std::array::from_fn(|idx| {
-        (0..idx).find(|&p| resolved[idx].same_execution_as(&resolved[p])).unwrap_or(idx)
-    });
-    let distinct = (0..canonical.len()).filter(|&i| canonical[i] == i).collect();
-    (canonical, distinct)
-}
+crate::short_fns!(
+    fn execution_slots(resolved: &[ResolvedInference; 3]) -> ([usize; 3], Vec<usize>) => { let canonical = std::array::from_fn(|idx| { (0..idx).find(|&p| resolved[idx].same_execution_as(&resolved[p])).unwrap_or(idx) }); let distinct = (0..canonical.len()).filter(|&i| canonical[i] == i).collect(); (canonical, distinct) };
+);
 
 /// Build an [`InferenceProfileReport`] and choose the recommended preset from measured samples.
 ///

@@ -74,17 +74,9 @@ macro_rules! with_store {
 }
 
 impl ObbTracker {
-    /// Create a tracker from a [`TrackerKind`] or a validated [`TrackerConfig`].
-    pub fn new(cfg: impl Into<TrackerConfig>) -> Result<Self> {
-        let cfg = cfg.into();
-        cfg.validate()?;
-        let core = match &cfg {
-            TrackerConfig::ByteTrack(_) => Core::Byte(TrackStore::new()),
-            TrackerConfig::BotSort(c) => Core::Bot(Box::new(BotCore::new(c.clone()))),
-            TrackerConfig::OcSort(c) => Core::Oc(Box::new(OcCore::new(c.clone()))),
-        };
-        Ok(ObbTracker { cfg, core })
-    }
+    crate::short_fns!(
+        pub fn new(cfg: impl Into<TrackerConfig>) -> Result<Self> => { let cfg = cfg.into(); cfg.validate()?; let core = match &cfg { TrackerConfig::ByteTrack(_) => Core::Byte(TrackStore::new()), TrackerConfig::BotSort(c) => Core::Bot(Box::new(BotCore::new(c.clone()))), TrackerConfig::OcSort(c) => Core::Oc(Box::new(OcCore::new(c.clone()))), }; Ok(ObbTracker { cfg, core }) } => "Create a tracker from a [`TrackerKind`] or a validated [`TrackerConfig`].";
+    );
 
     crate::short_fns! {
         pub fn kind(&self) -> TrackerKind => self.cfg.kind() => "Which algorithm this uses.";
@@ -94,16 +86,9 @@ impl ObbTracker {
         pub fn update(&mut self, detections: &[ObbDetection]) -> Vec<TrackedObb> => self.step(detections, &FrameContext::new()) => "Process one frame's detections and return active confirmed tracks sorted by ascending `track_id`.";
     }
 
-    /// [`Self::update`] with what else is known about the frame. ByteTrack uses only the detections. On an error the
-    /// tracker is unchanged.
-    pub fn update_with(
-        &mut self,
-        detections: &[ObbDetection],
-        frame: &FrameContext<'_>,
-    ) -> Result<Vec<TrackedObb>> {
-        frame.check(detections.len())?;
-        Ok(self.step(detections, frame))
-    }
+    crate::short_fns!(
+        pub fn update_with(&mut self, detections: &[ObbDetection], frame: &FrameContext<'_>,) -> Result<Vec<TrackedObb>> => { frame.check(detections.len())?; Ok(self.step(detections, frame)) } => "[`Self::update`] with what else is known about the frame. ByteTrack uses only the detections. On an error the\ntracker is unchanged.";
+    );
 
     fn step(&mut self, detections: &[ObbDetection], frame: &FrameContext<'_>) -> Vec<TrackedObb> {
         let found = detections.iter().enumerate().map(Candidate::<Gaussian>::turned);
@@ -119,23 +104,10 @@ impl ObbTracker {
         self.active_tracks()
     }
 
-    /// Notes that `frames` camera frames passed without a detection. See [`ByteTracker::skip_frames`](super::ByteTracker::skip_frames).
-    pub fn skip_frames(&mut self, frames: u32) {
-        match &mut self.core {
-            Core::Byte(store) => store.skip(frames),
-            Core::Bot(core) => core.store.skip(frames),
-            Core::Oc(core) => core.store.skip(frames),
-        }
-    }
-
-    /// Clear all tracks and the last frame, and reset the frame and track ID counters.
-    pub fn reset(&mut self) {
-        match &mut self.core {
-            Core::Byte(store) => store.reset(),
-            Core::Bot(core) => core.reset(),
-            Core::Oc(core) => core.reset(),
-        }
-    }
+    crate::short_fns!(
+        pub fn skip_frames(&mut self, frames: u32) => match &mut self.core { Core::Byte(store) => store.skip(frames), Core::Bot(core) => core.store.skip(frames), Core::Oc(core) => core.store.skip(frames), } => "Notes that `frames` camera frames passed without a detection. See [`ByteTracker::skip_frames`](super::ByteTracker::skip_frames).";
+        pub fn reset(&mut self) => match &mut self.core { Core::Byte(store) => store.reset(), Core::Bot(core) => core.reset(), Core::Oc(core) => core.reset(), } => "Clear all tracks and the last frame, and reset the frame and track ID counters.";
+    );
 
     crate::short_fns! {
         pub fn frame_id(&self) -> u64 => with_store!(&self.core, s => s.frame_id) => "Number of camera frames since creation or the last [`Self::reset`], with those of [`Self::skip_frames`].";

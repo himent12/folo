@@ -69,86 +69,15 @@ pub(crate) fn read_task_metadata<'a>(file: &'a FoloFile, task: &str) -> Result<&
     Ok(meta)
 }
 
-/// The config of a `task` file.
-pub(crate) fn read_config<H: DeserializeOwned>(file: &FoloFile, task: &str) -> Result<TaskConfig<H>> {
-    let cfg: TaskConfig<H> = read_task_metadata(file, task)?.parse_config()?;
-    config_error_if!(
-        cfg.classes.len() != cfg.detector.num_classes,
-        "folo.config has {} class names for {} classes",
-        cfg.classes.len(),
-        cfg.detector.num_classes
-    );
-    Ok(cfg)
-}
-
-/// Builds a detector from `detector_cfg` in `file`, checking its architecture and applying `imgsz`.
-pub(crate) fn build_detector_checked(
-    file: &FoloFile,
-    detector_cfg: &ModelConfig,
-    arch: &str,
-    imgsz: u32,
-    purpose: Purpose,
-    rng: &mut Rng,
-) -> Result<Detector> {
-    let mut det = Detector::for_task_file(file, detector_cfg, purpose, rng)?;
-    config_error_if!(det.arch() != arch, "folo.config says arch {arch}, but its detector is {}", det.arch());
-    det.set_imgsz(imgsz);
-    Ok(det)
-}
-
-/// The detector of the config `cfg` of `file`. See [`Detector::for_task_file`] for its weights.
-pub(crate) fn build_detector<H>(
-    file: &FoloFile,
-    cfg: &TaskConfig<H>,
-    purpose: Purpose,
-    rng: &mut Rng,
-) -> Result<Detector> {
-    let mut det = build_detector_checked(file, &cfg.detector, &cfg.arch, cfg.imgsz, purpose, rng)?;
-    det.set_classes(cfg.classes.clone())?;
-    Ok(det)
-}
-
-/// An unfused `F32` detector on the CPU with the config of `det`. Its weights are zeros.
-pub(crate) fn same_detector(det: &Detector) -> Result<Detector> {
-    let mut copy = Detector::for_ema(&det.metadata()?.config)?;
-    copy.set_classes(det.classes().to_vec())?;
-    copy.set_imgsz(det.imgsz());
-    Ok(copy)
-}
-
-/// Match each child module's dtype, device and training mode to `det`.
-pub(crate) fn place_like_detector(det: &Detector, mods: &mut [&mut dyn Module]) -> Result<()> {
-    let (dtype, device, training) = (det.dtype(), det.device(), det.is_training());
-    for m in mods {
-        m.to_dtype(dtype)?;
-        m.to_device(device)?;
-        m.set_training(training);
-    }
-    Ok(())
-}
-
-/// Fills `model` from `file`. All tensors must match.
-pub(crate) fn load(file: &FoloFile, model: &dyn Module, purpose: Purpose) -> Result<()> {
-    file.load(model, &LoadOptions::strict(purpose))?;
-    if purpose == Purpose::Inference {
-        model.eval();
-    }
-    Ok(())
-}
-
-/// Fuses `model` when loading a fused file for inference, then loads its tensors strictly.
-pub(crate) fn finish_from_file<M: Module>(
-    file: &FoloFile,
-    purpose: Purpose,
-    mut model: M,
-    fuse: impl FnOnce(&mut M) -> Result<()>,
-) -> Result<M> {
-    if file.file_metadata().fused() && purpose == Purpose::Inference {
-        fuse(&mut model)?;
-    }
-    load(file, &model, purpose)?;
-    Ok(model)
-}
+crate::short_fns!(
+    pub(crate) fn read_config<H: DeserializeOwned>(file: &FoloFile, task: &str) -> Result<TaskConfig<H>> => { let cfg: TaskConfig<H> = read_task_metadata(file, task)?.parse_config()?; config_error_if!(cfg.classes.len() != cfg.detector.num_classes, "folo.config has {} class names for {} classes", cfg.classes.len(), cfg.detector.num_classes); Ok(cfg) } => "The config of a `task` file.";
+    pub(crate) fn build_detector_checked(file: &FoloFile, detector_cfg: &ModelConfig, arch: &str, imgsz: u32, purpose: Purpose, rng: &mut Rng,) -> Result<Detector> => { let mut det = Detector::for_task_file(file, detector_cfg, purpose, rng)?; config_error_if!(det.arch() != arch, "folo.config says arch {arch}, but its detector is {}", det.arch()); det.set_imgsz(imgsz); Ok(det) } => "Builds a detector from `detector_cfg` in `file`, checking its architecture and applying `imgsz`.";
+    pub(crate) fn build_detector<H>(file: &FoloFile, cfg: &TaskConfig<H>, purpose: Purpose, rng: &mut Rng,) -> Result<Detector> => { let mut det = build_detector_checked(file, &cfg.detector, &cfg.arch, cfg.imgsz, purpose, rng)?; det.set_classes(cfg.classes.clone())?; Ok(det) } => "The detector of the config `cfg` of `file`. See [`Detector::for_task_file`] for its weights.";
+    pub(crate) fn same_detector(det: &Detector) -> Result<Detector> => { let mut copy = Detector::for_ema(&det.metadata()?.config)?; copy.set_classes(det.classes().to_vec())?; copy.set_imgsz(det.imgsz()); Ok(copy) } => "An unfused `F32` detector on the CPU with the config of `det`. Its weights are zeros.";
+    pub(crate) fn place_like_detector(det: &Detector, mods: &mut [&mut dyn Module]) -> Result<()> => { let (dtype, device, training) = (det.dtype(), det.device(), det.is_training()); for m in mods { m.to_dtype(dtype)?; m.to_device(device)?; m.set_training(training); } Ok(()) } => "Match each child module's dtype, device and training mode to `det`.";
+    pub(crate) fn load(file: &FoloFile, model: &dyn Module, purpose: Purpose) -> Result<()> => { file.load(model, &LoadOptions::strict(purpose))?; if purpose == Purpose::Inference { model.eval(); } Ok(()) } => "Fills `model` from `file`. All tensors must match.";
+    pub(crate) fn finish_from_file<M: Module>(file: &FoloFile, purpose: Purpose, mut model: M, fuse: impl FnOnce(&mut M) -> Result<()>,) -> Result<M> => { if file.file_metadata().fused() && purpose == Purpose::Inference { fuse(&mut model)?; } load(file, &model, purpose)?; Ok(model) } => "Fuses `model` when loading a fused file for inference, then loads its tensors strictly.";
+);
 
 /// Reads a `TaskConfig<H>` file, builds its detector and task head, fuses when needed, and loads weights.
 pub(crate) fn from_file<H: DeserializeOwned, M: Module>(

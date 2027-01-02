@@ -40,62 +40,13 @@ fn add_layerscale_residual_reference(
     Ok(if out.dtype() == out_dtype { out } else { out.to_dtype(out_dtype)? })
 }
 
-fn finish_layerscale_fallback(
-    x: &Tensor,
-    delta: &Tensor,
-    gamma: &Tensor,
-    out_dtype: DType,
-) -> Result<Tensor> {
-    if !folo_core::is_grad_enabled()
-        && folo_core::autocast_dtype().is_none()
-        && x.device().is_gpu()
-        && let Some(y) = folo_gpu::try_gated_residual_add_nchw(x, delta, None, Some(gamma), out_dtype)?
-    {
-        return Ok(y);
-    }
-    add_layerscale_residual_reference(x, delta, gamma, out_dtype)
-}
-
-fn add_layerscale_residual(x: &Tensor, delta: Tensor, gamma: &Tensor, out_dtype: DType) -> Result<Tensor> {
-    match layerscale::try_layerscale_residual_cpu(x, delta, gamma, out_dtype)? {
-        layerscale::ResidualOutcome::Computed(out) => Ok(out),
-        layerscale::ResidualOutcome::Fallback(delta) => {
-            finish_layerscale_fallback(x, &delta, gamma, out_dtype)
-        }
-    }
-}
-
-fn add_layerscale_residual_owned(
-    x: Tensor,
-    delta: Tensor,
-    gamma: &Tensor,
-    out_dtype: DType,
-) -> Result<Tensor> {
-    match layerscale::try_layerscale_residual_cpu_owned(x, delta, gamma, out_dtype)? {
-        layerscale::OwnedResidualOutcome::Computed(out) => Ok(out),
-        layerscale::OwnedResidualOutcome::Fallback { x, delta } => {
-            finish_layerscale_fallback(&x, &delta, gamma, out_dtype)
-        }
-    }
-}
-
-/// Choose a valid head count dividing `channels` targeting `head_dim = 32` (preferring `head_dim % 16 == 0`).
-pub fn default_area_heads(channels: usize) -> usize {
-    super::default_heads(channels, 32, 1)
-}
-
-/// Largest area divisor `<= max_areas` dividing `h * w` cleanly.
-///
-/// For every multiple-of-32 detector input, P4 has even `(H, W)` so `H * W` is always divisible by `4`,
-/// yielding `4` contiguous horizontal strips matching ONNX export with zero dynamic branching.
-pub fn effective_areas(h: usize, w: usize, max_areas: usize) -> usize {
-    let n = h.saturating_mul(w);
-    if n == 0 || max_areas <= 1 {
-        return 1;
-    }
-    let cap = max_areas.min(n);
-    (1..=cap).rev().find(|&a| n.is_multiple_of(a)).unwrap_or(1)
-}
+crate::short_fns!(
+    fn finish_layerscale_fallback(x: &Tensor, delta: &Tensor, gamma: &Tensor, out_dtype: DType,) -> Result<Tensor> => { if !folo_core::is_grad_enabled() && folo_core::autocast_dtype().is_none() && x.device().is_gpu() && let Some(y) = folo_gpu::try_gated_residual_add_nchw(x, delta, None, Some(gamma), out_dtype)? { return Ok(y); } add_layerscale_residual_reference(x, delta, gamma, out_dtype) };
+    fn add_layerscale_residual(x: &Tensor, delta: Tensor, gamma: &Tensor, out_dtype: DType) -> Result<Tensor> => match layerscale::try_layerscale_residual_cpu(x, delta, gamma, out_dtype)? { layerscale::ResidualOutcome::Computed(out) => Ok(out), layerscale::ResidualOutcome::Fallback(delta) => { finish_layerscale_fallback(x, &delta, gamma, out_dtype) } };
+    fn add_layerscale_residual_owned(x: Tensor, delta: Tensor, gamma: &Tensor, out_dtype: DType,) -> Result<Tensor> => match layerscale::try_layerscale_residual_cpu_owned(x, delta, gamma, out_dtype)? { layerscale::OwnedResidualOutcome::Computed(out) => Ok(out), layerscale::OwnedResidualOutcome::Fallback { x, delta } => { finish_layerscale_fallback(&x, &delta, gamma, out_dtype) } };
+    pub fn default_area_heads(channels: usize) -> usize => super::default_heads(channels, 32, 1) => "Choose a valid head count dividing `channels` targeting `head_dim = 32` (preferring `head_dim % 16 == 0`).";
+    pub fn effective_areas(h: usize, w: usize, max_areas: usize) -> usize => { let n = h.saturating_mul(w); if n == 0 || max_areas <= 1 { return 1; } let cap = max_areas.min(n); (1..=cap).rev().find(|&a| n.is_multiple_of(a)).unwrap_or(1) } => "Largest area divisor `<= max_areas` dividing `h * w` cleanly.\n\nFor every multiple-of-32 detector input, P4 has even `(H, W)` so `H * W` is always divisible by `4`,\nyielding `4` contiguous horizontal strips matching ONNX export with zero dynamic branching.";
+);
 
 crate::pub_structs! {
     /// Area Self-Attention block (`A2`) with `DWConv7×7` value PE and zero-init LayerScale residuals.
@@ -256,26 +207,16 @@ impl AreaAttentionBlock {
         }
     }
 
-    /// Unfused reference forward used by parity tests and paired latency benchmarks.
-    #[cfg(test)]
-    fn forward_reference(&self, x: &Tensor) -> Result<Tensor> {
-        self.forward_impl(x, false)
-    }
+    crate::short_fns!(
+        #[cfg(test)] fn forward_reference(&self, x: &Tensor) -> Result<Tensor> => self.forward_impl(x, false) => "Unfused reference forward used by parity tests and paired latency benchmarks.";
+    );
 }
 
 impl Module for AreaAttentionBlock {
-    fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
-        f("gamma1", &self.gamma1, TensorKind::Parameter);
-        f("gamma2", &self.gamma2, TensorKind::Parameter);
-    }
-
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("qkv", &self.qkv);
-        f("pe", &self.pe);
-        f("proj", &self.proj);
-        f("ffn1", &self.ffn1);
-        f("ffn2", &self.ffn2);
-    }
+    crate::short_fns!(
+        fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) => { f("gamma1", &self.gamma1, TensorKind::Parameter); f("gamma2", &self.gamma2, TensorKind::Parameter); };
+        fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) => { f("qkv", &self.qkv); f("pe", &self.pe); f("proj", &self.proj); f("ffn1", &self.ffn1); f("ffn2", &self.ffn2); };
+    );
 }
 
 impl_fuse!(AreaAttentionBlock => qkv, pe, proj, ffn1, ffn2);
@@ -361,20 +302,9 @@ mod tests {
         blk
     }
 
-    fn run_slices(
-        qkv: &[f32],
-        out: &mut [f32],
-        [b, heads, hd, a, l]: [usize; 5],
-        scale: f32,
-        acc: bool,
-        force_scalar: bool,
-    ) {
-        if force_scalar {
-            cpu::area_attn_nchw_slices_impl(qkv, out, b, heads, hd, a, l, scale, acc, false);
-        } else {
-            cpu::area_attn_nchw_slices(qkv, out, b, heads, hd, a, l, scale, acc);
-        }
-    }
+    crate::short_fns!(
+        fn run_slices(qkv: &[f32], out: &mut [f32], [b, heads, hd, a, l]: [usize; 5], scale: f32, acc: bool, force_scalar: bool,) => if force_scalar { cpu::area_attn_nchw_slices_impl(qkv, out, b, heads, hd, a, l, scale, acc, false); } else { cpu::area_attn_nchw_slices(qkv, out, b, heads, hd, a, l, scale, acc); };
+    );
 
     #[allow(clippy::too_many_arguments)]
     fn ref_attn_with_pe(

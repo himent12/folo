@@ -229,13 +229,9 @@ struct BucketAcc {
 }
 
 impl BucketAcc {
-    fn merge(&mut self, o: &Self) {
-        self.truths += o.truths;
-        self.iou50_hits += o.iou50_hits;
-        self.nwd50_hits += o.nwd50_hits;
-        self.center_hits += o.center_hits;
-        self.center_err_sum += o.center_err_sum;
-    }
+    crate::short_fns!(
+        fn merge(&mut self, o: &Self) => { self.truths += o.truths; self.iou50_hits += o.iou50_hits; self.nwd50_hits += o.nwd50_hits; self.center_hits += o.center_hits; self.center_err_sum += o.center_err_sum; };
+    );
 
     fn finish(&self, idx: usize, edges: [f32; 3]) -> SizeBucketReport {
         SizeBucketReport {
@@ -306,21 +302,8 @@ impl TinyEvaluator {
         pub fn config(&self) -> &TinyEvalConfig => &self.cfg => "Active normalized configuration.";
         pub fn num_classes(&self) -> usize => self.num_classes => "Number of classes.";
         pub fn num_images(&self) -> u64 => self.num_images => "Number of images accumulated so far.";
+        pub fn with_config(num_classes: usize, cfg: TinyEvalConfig) -> Self => Self { num_classes, cfg: cfg.normalized(), thresholds: iou_thresholds(), num_images: 0, classes: vec![ClassAcc::default(); num_classes], pred_order: Vec::new(), gt_order: Vec::new(), scratch: TinyScratch::default(), } => "Create an evaluator with explicit settings (normalizing invalid/non-finite bounds).";
     );
-
-    /// Create an evaluator with explicit settings (normalizing invalid/non-finite bounds).
-    pub fn with_config(num_classes: usize, cfg: TinyEvalConfig) -> Self {
-        Self {
-            num_classes,
-            cfg: cfg.normalized(),
-            thresholds: iou_thresholds(),
-            num_images: 0,
-            classes: vec![ClassAcc::default(); num_classes],
-            pred_order: Vec::new(),
-            gt_order: Vec::new(),
-            scratch: TinyScratch::default(),
-        }
-    }
 
     /// Accumulate one image's predictions and ground truths (NaN-scored predictions are ignored).
     ///
@@ -680,10 +663,6 @@ fn greedy_match_le(dists: &[f64], matched: &mut [bool], rad: f64) -> Option<(usi
     }
 }
 
-#[inline]
-fn prf1(tp: u64, fp: u64, truths: u64) -> (f32, f32, f32) {
-    let p = if tp + fp > 0 { tp as f64 / (tp + fp) as f64 } else { 0.0 };
-    let r = if truths > 0 { tp as f64 / truths as f64 } else { 0.0 };
-    let f1 = if p + r > 0.0 { 2.0 * p * r / (p + r) } else { 0.0 };
-    (p as f32, r as f32, f1 as f32)
-}
+crate::short_fns!(
+    #[inline] fn prf1(tp: u64, fp: u64, truths: u64) -> (f32, f32, f32) => { let p = if tp + fp > 0 { tp as f64 / (tp + fp) as f64 } else { 0.0 }; let r = if truths > 0 { tp as f64 / truths as f64 } else { 0.0 }; let f1 = if p + r > 0.0 { 2.0 * p * r / (p + r) } else { 0.0 }; (p as f32, r as f32, f1 as f32) };
+);

@@ -12,24 +12,10 @@ use super::blocks::{Fuse, Init, impl_fuse, impl_module_children};
 use super::init::LayerInit;
 use super::v2::CrossKdFeatures;
 
-/// Capture before either the box/class split or the per-level split can move to another worker.
-/// A training head can run under no-grad during recalibration or guarded recomputation.
-pub(crate) fn branch_modes<'a>(feats: impl IntoIterator<Item = &'a Tensor>) -> Option<ForwardModes> {
-    (feats.into_iter().all(|x| x.device().is_cpu()) && !is_grad_enabled()).then(ForwardModes::capture)
-}
-
-/// Collect levels in order, restoring the captured modes on each worker in the parallel path.
-pub(crate) fn run_branches<T: Send>(
-    modes: Option<ForwardModes>,
-    n: usize,
-    branch: impl Fn(usize) -> Result<T> + Sync,
-) -> Result<Vec<T>> {
-    if let Some(modes) = modes {
-        (0..n).into_par_iter().map(|i| modes.run(|| branch(i))).collect()
-    } else {
-        (0..n).map(branch).collect()
-    }
-}
+crate::short_fns!(
+    pub(crate) fn branch_modes<'a>(feats: impl IntoIterator<Item = &'a Tensor>) -> Option<ForwardModes> => (feats.into_iter().all(|x| x.device().is_cpu()) && !is_grad_enabled()).then(ForwardModes::capture) => "Capture before either the box/class split or the per-level split can move to another worker.\nA training head can run under no-grad during recalibration or guarded recomputation.";
+    pub(crate) fn run_branches<T: Send>(modes: Option<ForwardModes>, n: usize, branch: impl Fn(usize) -> Result<T> + Sync,) -> Result<Vec<T>> => if let Some(modes) = modes { (0..n).into_par_iter().map(|i| modes.run(|| branch(i))).collect() } else { (0..n).map(branch).collect() } => "Collect levels in order, restoring the captured modes on each worker in the parallel path.";
+);
 
 /// The level names of the head, `p3 p4 p5` (strides 8, 16, 32).
 pub const LEVELS: [&str; 3] = ["p3", "p4", "p5"];
@@ -81,12 +67,9 @@ impl_fuse!(ClsBranch => dw0, pw0, dw1, pw1);
 impl_fuse!(HeadLevel => box_branch, cls_branch);
 
 impl BoxBranch {
-    /// Forward returning `(box_logits [B, 4·reg_max, H, W], conv0_feat [B, hidden, H, W])` for CrossKD.
-    pub fn forward_with_cross(&self, x: &Tensor) -> Result<(Tensor, Tensor)> {
-        let mid = self.conv0.forward(x)?;
-        let out = self.out.forward(&self.conv1.forward(&mid)?)?;
-        Ok((out, mid))
-    }
+    crate::short_fns!(
+        pub fn forward_with_cross(&self, x: &Tensor) -> Result<(Tensor, Tensor)> => { let mid = self.conv0.forward(x)?; let out = self.out.forward(&self.conv1.forward(&mid)?)?; Ok((out, mid)) } => "Forward returning `(box_logits [B, 4·reg_max, H, W], conv0_feat [B, hidden, H, W])` for CrossKD.";
+    );
 }
 
 impl Forward for BoxBranch {
@@ -96,20 +79,15 @@ impl Forward for BoxBranch {
 }
 
 impl ClsBranch {
-    /// Forward returning `(cls_logits [B, nc, H, W], pw0_feat [B, c_cls, H, W])` for CrossKD.
-    pub fn forward_with_cross(&self, x: &Tensor) -> Result<(Tensor, Tensor)> {
-        let mid = self.pw0.forward(&self.dw0.forward(x)?)?;
-        let out = self.out.forward(&self.pw1.forward(&self.dw1.forward(&mid)?)?)?;
-        Ok((out, mid))
-    }
+    crate::short_fns!(
+        pub fn forward_with_cross(&self, x: &Tensor) -> Result<(Tensor, Tensor)> => { let mid = self.pw0.forward(&self.dw0.forward(x)?)?; let out = self.out.forward(&self.pw1.forward(&self.dw1.forward(&mid)?)?)?; Ok((out, mid)) } => "Forward returning `(cls_logits [B, nc, H, W], pw0_feat [B, c_cls, H, W])` for CrossKD.";
+    );
 }
 
 impl Forward for ClsBranch {
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let y = self.pw0.forward(&self.dw0.forward(x)?)?;
-        let y = self.pw1.forward(&self.dw1.forward(&y)?)?;
-        self.out.forward(&y)
-    }
+    crate::short_fns!(
+        fn forward(&self, x: &Tensor) -> Result<Tensor> => { let y = self.pw0.forward(&self.dw0.forward(x)?)?; let y = self.pw1.forward(&self.dw1.forward(&y)?)?; self.out.forward(&y) };
+    );
 }
 
 impl HeadLevel {
@@ -152,13 +130,9 @@ pub enum HeadMode {
 }
 
 impl HeadMode {
-    /// `"o2m"` or `"o2o"` (the `folo.config` `head` spelling).
-    pub fn as_str(self) -> &'static str {
-        match self {
-            HeadMode::O2m => "o2m",
-            HeadMode::O2o => "o2o",
-        }
-    }
+    crate::short_fns!(
+        pub fn as_str(self) -> &'static str => match self { HeadMode::O2m => "o2m", HeadMode::O2o => "o2o", } => "`\"o2m\"` or `\"o2o\"` (the `folo.config` `head` spelling).";
+    );
 }
 
 impl std::fmt::Display for HeadMode {
@@ -170,24 +144,16 @@ impl std::fmt::Display for HeadMode {
 impl std::str::FromStr for HeadMode {
     type Err = String;
 
-    /// `o2m`, or `o2o` (also spelled `end2end`), any case.
-    fn from_str(s: &str) -> std::result::Result<Self, String> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "o2m" => Ok(HeadMode::O2m),
-            "o2o" | "end2end" => Ok(HeadMode::O2o),
-            other => Err(format!("unknown head `{other}` (expected o2m or o2o)")),
-        }
-    }
+    crate::short_fns!(
+        fn from_str(s: &str) -> std::result::Result<Self, String> => match s.trim().to_ascii_lowercase().as_str() { "o2m" => Ok(HeadMode::O2m), "o2o" | "end2end" => Ok(HeadMode::O2o), other => Err(format!("unknown head `{other}` (expected o2m or o2o)")), } => "`o2m`, or `o2o` (also spelled `end2end`), any case.";
+    );
 }
 
 impl Detect {
-    pub(crate) fn box_widths(c_p3: usize, reg_max: usize, compact: bool) -> [usize; 2] {
-        if compact { [24, 32] } else { [16.max(c_p3 / 4).max(4 * reg_max); 2] }
-    }
-
-    pub(crate) fn cls_width(c_p3: usize, num_classes: usize, cls_channels: Option<usize>) -> usize {
-        cls_channels.unwrap_or_else(|| c_p3.max(num_classes.min(100)))
-    }
+    crate::short_fns!(
+        pub(crate) fn box_widths(c_p3: usize, reg_max: usize, compact: bool) -> [usize; 2] => if compact { [24, 32] } else { [16.max(c_p3 / 4).max(4 * reg_max); 2] };
+        pub(crate) fn cls_width(c_p3: usize, num_classes: usize, cls_channels: Option<usize>) -> usize => cls_channels.unwrap_or_else(|| c_p3.max(num_classes.min(100)));
+    );
 
     /// A head over level inputs of `in_channels` channels (P3, P4, P5) with `strides`, with the one-to-one
     /// branch when `o2o`, initialised per §2.9 and with the bias priors of §6.5 written over the output biases.
@@ -252,20 +218,10 @@ impl Detect {
         Ok(())
     }
 
-    /// Raw outputs `(box_raw [B, 4·reg_max, A], cls_raw [B, nc, A])` (MODEL.md §6.3) of the one-to-many branch
-    /// from the level features.
-    ///
-    /// On the CPU with nothing recorded (inference), the six branch chains (box and class, three levels) run
-    /// side by side on the rayon pool: the P4 / P5 convs are too small to occupy every thread on their own.
-    /// Each chain is the same sequence of deterministic ops either way, so the result does not change.
-    pub fn forward(&self, feats: [&Tensor; 3]) -> Result<(Tensor, Tensor)> {
-        self.forward_levels(&self.levels, feats)
-    }
-
-    /// Channel widths `(c_box_hidden, c_cls)` of the intermediate features returned by [`Detect::forward_with_cross`].
-    pub fn cross_kd_widths(&self) -> (usize, usize) {
-        (self.levels[0].box_branch.conv0.conv.config().out_channels, self.c_cls)
-    }
+    crate::short_fns!(
+        pub fn forward(&self, feats: [&Tensor; 3]) -> Result<(Tensor, Tensor)> => self.forward_levels(&self.levels, feats) => "Raw outputs `(box_raw [B, 4·reg_max, A], cls_raw [B, nc, A])` (MODEL.md §6.3) of the one-to-many branch\nfrom the level features.\n\nOn the CPU with nothing recorded (inference), the six branch chains (box and class, three levels) run\nside by side on the rayon pool: the P4 / P5 convs are too small to occupy every thread on their own.\nEach chain is the same sequence of deterministic ops either way, so the result does not change.";
+        pub fn cross_kd_widths(&self) -> (usize, usize) => (self.levels[0].box_branch.conv0.conv.config().out_channels, self.c_cls) => "Channel widths `(c_box_hidden, c_cls)` of the intermediate features returned by [`Detect::forward_with_cross`].";
+    );
 
     /// Raw outputs `(box_raw [B, 4·reg_max, A], cls_raw [B, nc, A])` of the one-to-many branch plus
     /// intermediate [`CrossKdFeatures`] (`box.conv0` and `cls.pw0` outputs at `[P3, P4, P5]`).
@@ -295,17 +251,9 @@ impl Detect {
         ))
     }
 
-    /// The raw outputs of the one-to-one branch (§6.6), laid out like [`Detect::forward`]'s, or `None` without
-    /// it. While gradients are recorded its inputs are detached (unless [`Detect::o2o_detach`] is off), so it
-    /// trains only itself, never the backbone and neck.
-    pub fn forward_o2o(&self, feats: [&Tensor; 3]) -> Result<Option<(Tensor, Tensor)>> {
-        let Some(levels) = &self.o2o else { return Ok(None) };
-        if self.o2o_detach && is_grad_enabled() {
-            let d = feats.map(Tensor::detach);
-            return Ok(Some(self.forward_levels(levels, [&d[0], &d[1], &d[2]])?));
-        }
-        Ok(Some(self.forward_levels(levels, feats)?))
-    }
+    crate::short_fns!(
+        pub fn forward_o2o(&self, feats: [&Tensor; 3]) -> Result<Option<(Tensor, Tensor)>> => { let Some(levels) = &self.o2o else { return Ok(None) }; if self.o2o_detach && is_grad_enabled() { let d = feats.map(Tensor::detach); return Ok(Some(self.forward_levels(levels, [&d[0], &d[1], &d[2]])?)); } Ok(Some(self.forward_levels(levels, feats)?)) } => "The raw outputs of the one-to-one branch (§6.6), laid out like [`Detect::forward`]'s, or `None` without\nit. While gradients are recorded its inputs are detached (unless [`Detect::o2o_detach`] is off), so it\ntrains only itself, never the backbone and neck.";
+    );
 
     fn forward_levels(&self, levels: &[HeadLevel], feats: [&Tensor; 3]) -> Result<(Tensor, Tensor)> {
         let branch = |j: usize| -> Result<Tensor> {
@@ -326,25 +274,15 @@ impl Detect {
 }
 
 impl Module for Detect {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        for (l, name) in self.levels.iter().zip(LEVELS) {
-            f(&format!("box.{name}"), &l.box_branch);
-            f(&format!("cls.{name}"), &l.cls_branch);
-        }
-        for (l, name) in self.o2o.iter().flatten().zip(LEVELS) {
-            f(&format!("o2o.box.{name}"), &l.box_branch);
-            f(&format!("o2o.cls.{name}"), &l.cls_branch);
-        }
-    }
+    crate::short_fns!(
+        fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) => { for (l, name) in self.levels.iter().zip(LEVELS) { f(&format!("box.{name}"), &l.box_branch); f(&format!("cls.{name}"), &l.cls_branch); } for (l, name) in self.o2o.iter().flatten().zip(LEVELS) { f(&format!("o2o.box.{name}"), &l.box_branch); f(&format!("o2o.cls.{name}"), &l.cls_branch); } };
+    );
 }
 
 impl Fuse for Detect {
-    fn fuse_(&mut self) -> Result<()> {
-        for l in self.levels.iter_mut().chain(self.o2o.iter_mut().flatten()) {
-            l.fuse_()?;
-        }
-        Ok(())
-    }
+    crate::short_fns!(
+        fn fuse_(&mut self) -> Result<()> => { for l in self.levels.iter_mut().chain(self.o2o.iter_mut().flatten()) { l.fuse_()?; } Ok(()) };
+    );
 }
 
 #[test]

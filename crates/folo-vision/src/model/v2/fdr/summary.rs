@@ -197,21 +197,9 @@ pub(super) fn fdr_summary_ref(box_logits: &Tensor, reg_max: usize, bins_norm: &T
     Ok(Tensor::cat(&[&dist_norm, &ent_norm], 1)?)
 }
 
-fn is_canonical_bins_norm(bins_norm: &Tensor, reg_max: usize) -> bool {
-    if !bins_norm.device().is_cpu()
-        || bins_norm.dtype() != DType::F32
-        || bins_norm.dims() != [1, 1, reg_max, 1, 1]
-    {
-        return false;
-    }
-    let inv = 1.0f32 / (reg_max - 1) as f32;
-    bins_norm
-        .with_f32_slice(|bs| {
-            bs.len() == reg_max
-                && bs.iter().enumerate().all(|(r, &v)| v.to_bits() == (r as f32 * inv).to_bits())
-        })
-        .unwrap_or(false)
-}
+crate::short_fns!(
+    fn is_canonical_bins_norm(bins_norm: &Tensor, reg_max: usize) -> bool => { if !bins_norm.device().is_cpu() || bins_norm.dtype() != DType::F32 || bins_norm.dims() != [1, 1, reg_max, 1, 1] { return false; } let inv = 1.0f32 / (reg_max - 1) as f32; bins_norm.with_f32_slice(|bs| { bs.len() == reg_max && bs.iter().enumerate().all(|(r, &v)| v.to_bits() == (r as f32 * inv).to_bits()) }).unwrap_or(false) };
+);
 
 fn check_fdr_summary_input(box_logits: &Tensor, reg_max: usize) -> Result<()> {
     if reg_max < 2 {

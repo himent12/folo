@@ -27,29 +27,16 @@ struct Averages {
 }
 
 impl Averages {
-    fn get(&self, id: u64) -> &[[f32; 3]] {
-        match self.tracks.binary_search_by_key(&id, |t| t.0) {
-            Ok(i) => &self.points[self.tracks[i].1..][..self.tracks[i].2],
-            Err(_) => &[],
-        }
-    }
+    crate::short_fns!(
+        fn get(&self, id: u64) -> &[[f32; 3]] => match self.tracks.binary_search_by_key(&id, |t| t.0) { Ok(i) => &self.points[self.tracks[i].1..][..self.tracks[i].2], Err(_) => &[], };
+    );
 }
 
 impl PoseSmoother {
-    /// `keep` is the share of the average that a new frame of the same score leaves in the long run, from 0 to less
-    /// than 1. 0 changes nothing, and 0.5 is a good start.
-    pub fn new(keep: f32) -> Result<Self> {
-        config_error_if!(
-            !(0.0..1.0).contains(&keep),
-            "pose smoothing must be from 0 to less than 1, got {keep}"
-        );
-        Ok(PoseSmoother { keep, last: Averages::default(), next: Averages::default() })
-    }
-
-    /// Forgets every track.
-    pub fn reset(&mut self) {
-        (self.last, self.next) = Default::default();
-    }
+    crate::short_fns!(
+        pub fn new(keep: f32) -> Result<Self> => { config_error_if!(!(0.0..1.0).contains(&keep), "pose smoothing must be from 0 to less than 1, got {keep}"); Ok(PoseSmoother { keep, last: Averages::default(), next: Averages::default() }) } => "`keep` is the share of the average that a new frame of the same score leaves in the long run, from 0 to less\nthan 1. 0 changes nothing, and 0.5 is a good start.";
+        pub fn reset(&mut self) => { (self.last, self.next) = Default::default(); } => "Forgets every track.";
+    );
 
     /// Replaces the positions of the keypoints in `poses`, all tracks of one frame, with their averages. Scores stay. A
     /// track that is not in `poses` is forgotten and starts afresh when it comes back.

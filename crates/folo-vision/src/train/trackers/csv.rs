@@ -105,30 +105,10 @@ fn number(v: f64) -> String {
 }
 
 impl TrainTracker for CsvTracker {
-    fn name(&self) -> &str {
-        "CSV"
-    }
-
-    /// A new run starts an empty file. A resumed one keeps the rows of the epochs it continues from.
-    fn run_started(&mut self, run: &RunInfo) -> Result<()> {
-        *self = Self { resume: Some(run.completed_epochs), ..Self::new(std::mem::take(&mut self.path)) };
-        self.flush()
-    }
-
-    fn epoch_ended(&mut self, epoch: &EpochInfo<'_>) -> Result<()> {
-        let scalars = epoch.scalars();
-        let names: Vec<&str> = scalars.iter().map(|(n, _)| n.as_str()).collect();
-        let cells: Vec<String> = scalars.iter().map(|(_, v)| number(*v)).collect();
-        self.pending.push(Row {
-            epoch: epoch.epoch,
-            elapsed_s: epoch.elapsed_s,
-            header: format!("epoch,time,{}", names.join(",")),
-            cells: cells.join(","),
-        });
-        self.flush()
-    }
-
-    fn run_ended(&mut self, _end: &RunEnd<'_>) -> Result<()> {
-        self.flush()
-    }
+    crate::short_fns!(
+        fn name(&self) -> &str => "CSV";
+        fn run_started(&mut self, run: &RunInfo) -> Result<()> => { *self = Self { resume: Some(run.completed_epochs), ..Self::new(std::mem::take(&mut self.path)) }; self.flush() } => "A new run starts an empty file. A resumed one keeps the rows of the epochs it continues from.";
+        fn epoch_ended(&mut self, epoch: &EpochInfo<'_>) -> Result<()> => { let scalars = epoch.scalars(); let names: Vec<&str> = scalars.iter().map(|(n, _)| n.as_str()).collect(); let cells: Vec<String> = scalars.iter().map(|(_, v)| number(*v)).collect(); self.pending.push(Row { epoch: epoch.epoch, elapsed_s: epoch.elapsed_s, header: format!("epoch,time,{}", names.join(",")), cells: cells.join(","), }); self.flush() };
+        fn run_ended(&mut self, _end: &RunEnd<'_>) -> Result<()> => self.flush();
+    );
 }

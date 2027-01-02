@@ -131,44 +131,19 @@ fn check_f32_value(field: &str, idx: usize, f: f32, rule: FloatRule) -> Result<f
     }
 }
 
-fn check_f64_to_f32(field: &str, idx: usize, v: f64, rule: FloatRule) -> Result<f32> {
-    let f = readout::finite("edge", field, idx, v)?;
-    check_f32_value(field, idx, f, rule)
-}
-
-fn to_f32_array<const N: usize>(field: &str, values: &[f64], rule: FloatRule) -> Result<[f32; N]> {
-    readout::vector("edge", field, values, |i, v| check_f64_to_f32(field, i, v, rule))
-}
-
-fn to_i8_matrix<const R: usize, const C: usize>(field: &str, rows: &[Vec<i64>]) -> Result<[[i8; C]; R]> {
-    readout::matrix("edge", field, rows, |r, c, v| {
-        config_error_if!(
-            !(-127..=127).contains(&v),
-            "edge table `{field}[{r}][{c}]` must be an integer in -127..=127, got {v}"
-        );
-        Ok(v as i8)
-    })
-}
+crate::short_fns!(
+    fn check_f64_to_f32(field: &str, idx: usize, v: f64, rule: FloatRule) -> Result<f32> => { let f = readout::finite("edge", field, idx, v)?; check_f32_value(field, idx, f, rule) };
+    fn to_f32_array<const N: usize>(field: &str, values: &[f64], rule: FloatRule) -> Result<[f32; N]> => readout::vector("edge", field, values, |i, v| check_f64_to_f32(field, i, v, rule));
+    fn to_i8_matrix<const R: usize, const C: usize>(field: &str, rows: &[Vec<i64>]) -> Result<[[i8; C]; R]> => readout::matrix("edge", field, rows, |r, c, v| { config_error_if!(!(-127..=127).contains(&v), "edge table `{field}[{r}][{c}]` must be an integer in -127..=127, got {v}"); Ok(v as i8) });
+);
 
 impl LoadedEdgeTable {
     /// Supported JSON schema version.
     pub const VERSION: u32 = 1;
 
-    /// Construct an owned copy of the compiled-in COCO Box-Edges table (`weights.rs`).
-    pub fn builtin() -> Self {
-        Self {
-            center: weights::CENTER,
-            gain: weights::GAIN,
-            side: weights::SIDE,
-            side_scale: weights::SIDE_SCALE,
-            side_bias: weights::SIDE_BIAS,
-            box_w: weights::BOX,
-            box_scale: weights::BOX_SCALE,
-            box_bias: weights::BOX_BIAS,
-            out: weights::OUT,
-            offset: weights::OFFSET[0],
-        }
-    }
+    crate::short_fns!(
+        pub fn builtin() -> Self => Self { center: weights::CENTER, gain: weights::GAIN, side: weights::SIDE, side_scale: weights::SIDE_SCALE, side_bias: weights::SIDE_BIAS, box_w: weights::BOX, box_scale: weights::BOX_SCALE, box_bias: weights::BOX_BIAS, out: weights::OUT, offset: weights::OFFSET[0], } => "Construct an owned copy of the compiled-in COCO Box-Edges table (`weights.rs`).";
+    );
 
     /// Validate all numerical invariants on this table (finite floats, non-zero `gain`,
     /// strictly positive `side_scale`/`box_scale`, and symmetric `[-127, 127]` quantized weights).
@@ -227,12 +202,9 @@ impl LoadedEdgeTable {
         Ok(Self { center, gain, side, side_scale, side_bias, box_w, box_scale, box_bias, out, offset })
     }
 
-    /// Read, parse, and validate a Box-Edges v1 JSON table file from disk.
-    pub fn from_json_file(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        let text = std::fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
-        Self::from_json_str(&text)
-    }
+    crate::short_fns!(
+        pub fn from_json_file(path: impl AsRef<Path>) -> Result<Self> => { let path = path.as_ref(); let text = std::fs::read_to_string(path).map_err(|e| Error::io(path, e))?; Self::from_json_str(&text) } => "Read, parse, and validate a Box-Edges v1 JSON table file from disk.";
+    );
 
     /// Serialize this table to the canonical Box-Edges v1 JSON schema written by
     /// `bench/fusion/train_edges.py --json`.
@@ -255,20 +227,7 @@ impl LoadedEdgeTable {
             .map_err(|e| Error::Config(format!("failed to serialize Box-Edges table: {e}")))
     }
 
-    /// Deterministic content fingerprint (`"box-edges-v1:<32-hex>"`) over all canonical table
-    /// weights (normalizing `-0.0` to `+0.0`), mirroring [`crate::LoadedRankTable::fingerprint`].
-    pub fn fingerprint(&self) -> String {
-        let mut h = Fingerprint::new(Self::VERSION);
-        h.floats(&self.center);
-        h.floats(&self.gain);
-        h.quantized(self.side.as_flattened());
-        h.floats(&self.side_scale);
-        h.floats(&self.side_bias);
-        h.quantized(self.box_w.as_flattened());
-        h.floats(&self.box_scale);
-        h.floats(&self.box_bias);
-        h.floats(&self.out);
-        h.floats(&[self.offset]);
-        h.finish(format_args!("box-edges-v{}", Self::VERSION))
-    }
+    crate::short_fns!(
+        pub fn fingerprint(&self) -> String => { let mut h = Fingerprint::new(Self::VERSION); h.floats(&self.center); h.floats(&self.gain); h.quantized(self.side.as_flattened()); h.floats(&self.side_scale); h.floats(&self.side_bias); h.quantized(self.box_w.as_flattened()); h.floats(&self.box_scale); h.floats(&self.box_bias); h.floats(&self.out); h.floats(&[self.offset]); h.finish(format_args!("box-edges-v{}", Self::VERSION)) } => "Deterministic content fingerprint (`\"box-edges-v1:<32-hex>\"`) over all canonical table\nweights (normalizing `-0.0` to `+0.0`), mirroring [`crate::LoadedRankTable::fingerprint`].";
+    );
 }

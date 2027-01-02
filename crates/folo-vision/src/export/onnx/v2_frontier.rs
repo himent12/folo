@@ -27,13 +27,9 @@ pub(super) struct FdrEdgeLevelCtx {
 
 impl Graph {
     // Area attention and AIFI use different layouts but the same scaled dot-product readout.
-    fn attention_f32(&mut self, p: &str, q: &str, kt: &str, v: &str, hd: usize) -> String {
-        let scale = self.f32_scalar(&format!("{p}.scale"), (hd as f64).powf(-0.5) as f32);
-        let scores = self.op("MatMul", &format!("{p}.scores"), &[q, kt]);
-        let scaled = self.mul(&format!("{p}.scaled"), &scores, &scale);
-        let weights = self.softmax(&format!("{p}.attn_w"), &scaled, -1);
-        self.op("MatMul", &format!("{p}.attn_v"), &[&weights, v])
-    }
+    crate::short_fns!(
+        fn attention_f32(&mut self, p: &str, q: &str, kt: &str, v: &str, hd: usize) -> String => { let scale = self.f32_scalar(&format!("{p}.scale"), (hd as f64).powf(-0.5) as f32); let scores = self.op("MatMul", &format!("{p}.scores"), &[q, kt]); let scaled = self.mul(&format!("{p}.scaled"), &scores, &scale); let weights = self.softmax(&format!("{p}.attn_w"), &scaled, -1); self.op("MatMul", &format!("{p}.attn_v"), &[&weights, v]) };
+    );
 
     /// Emit `AreaAttentionBlock` (P4 `A2` with `DWConv7×7` PE and zero-init LayerScale `gamma1`/`gamma2`).
     ///

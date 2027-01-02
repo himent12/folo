@@ -35,12 +35,10 @@ pub const DEFAULT_CWD_TEMPERATURE: f32 = 4.0;
 /// Default VFM P5 cosine feature distillation gain (`1.0`) when `--vfm-dir` is enabled on the CLI.
 pub const DEFAULT_VFM_GAIN: f32 = 1.0;
 
-fn is_default_cwd_temperature(v: &f32) -> bool {
-    *v == DEFAULT_CWD_TEMPERATURE
-}
-fn is_unscaled(v: &f32) -> bool {
-    *v == 1.0
-}
+crate::short_fns!(
+    fn is_default_cwd_temperature(v: &f32) -> bool => *v == DEFAULT_CWD_TEMPERATURE;
+    fn is_unscaled(v: &f32) -> bool => *v == 1.0;
+);
 
 pub_enums! {
     /// Schedule for reducing the distillation gains to [`DistillConfig::close_scale`].
@@ -292,22 +290,10 @@ impl TeacherView {
     }
 }
 
-/// Reject tensors outside the two supported floating-point dtypes.
-pub(super) fn check_f32_or_f16(op: &'static str, t: &Tensor) -> Result<()> {
-    match t.dtype() {
-        DType::F32 | DType::F16 => Ok(()),
-        got => Err(folo_core::Error::DTypeMismatch { op, expected: DType::F32, got }),
-    }
-}
-
-/// Return the input in a floating-point format supported by distillation.
-pub(super) fn as_f32_or_f16(op: &'static str, t: &Tensor) -> Result<Tensor> {
-    match t.dtype() {
-        DType::F32 => Ok(t.clone()),
-        DType::F16 => t.to_dtype(DType::F32),
-        got => Err(folo_core::Error::DTypeMismatch { op, expected: DType::F32, got }),
-    }
-}
+crate::short_fns!(
+    pub(super) fn check_f32_or_f16(op: &'static str, t: &Tensor) -> Result<()> => match t.dtype() { DType::F32 | DType::F16 => Ok(()), got => Err(folo_core::Error::DTypeMismatch { op, expected: DType::F32, got }), } => "Reject tensors outside the two supported floating-point dtypes.";
+    pub(super) fn as_f32_or_f16(op: &'static str, t: &Tensor) -> Result<Tensor> => match t.dtype() { DType::F32 => Ok(t.clone()), DType::F16 => t.to_dtype(DType::F32), got => Err(folo_core::Error::DTypeMismatch { op, expected: DType::F32, got }), } => "Return the input in a floating-point format supported by distillation.";
+);
 
 /// Check the device, dtype and scalar shape of the inverse normalizer.
 pub(super) fn check_inv_normaliser(
@@ -333,29 +319,14 @@ pub(super) fn check_inv_normaliser(
     Ok(())
 }
 
-/// Compute the per-element Bernoulli entropy in nats, including the endpoints.
-pub(super) fn bernoulli_entropy(p: &Tensor) -> Result<Tensor> {
-    let tiny = f32::MIN_POSITIVE;
-    let xlogx = |t: &Tensor| t.mul(&t.clamp(tiny, f32::MAX)?.log()?);
-    xlogx(p)?.add(&xlogx(&p.rsub_scalar(1.0)?)?)?.neg()
-}
+crate::short_fns!(
+    pub(super) fn bernoulli_entropy(p: &Tensor) -> Result<Tensor> => { let tiny = f32::MIN_POSITIVE; let xlogx = |t: &Tensor| t.mul(&t.clamp(tiny, f32::MAX)?.log()?); xlogx(p)?.add(&xlogx(&p.rsub_scalar(1.0)?)?)?.neg() } => "Compute the per-element Bernoulli entropy in nats, including the endpoints.";
+);
 
 impl DistillTargets {
-    /// Build distillation targets from `view`.
-    pub fn new(view: &TeacherView) -> Result<Self> {
-        let _g = no_grad();
-        let (p, s) = (&view.cls_prob, &view.box_prob);
-        let (b, _, a) = p.dims3()?;
-        let cls_entropy = bernoulli_entropy(p)?;
-        let q = p.max(1, false)?.reshape([b, 1, 1, a])?;
-        Ok(Self {
-            cls_prob: p.clone(),
-            cls_entropy,
-            box_log_prob: s.clamp(f32::MIN_POSITIVE, f32::MAX)?.log()?,
-            box_weight: s.mul(&q)?,
-            box_prob: s.clone(),
-        })
-    }
+    crate::short_fns!(
+        pub fn new(view: &TeacherView) -> Result<Self> => { let _g = no_grad(); let (p, s) = (&view.cls_prob, &view.box_prob); let (b, _, a) = p.dims3()?; let cls_entropy = bernoulli_entropy(p)?; let q = p.max(1, false)?.reshape([b, 1, 1, a])?; Ok(Self { cls_prob: p.clone(), cls_entropy, box_log_prob: s.clamp(f32::MIN_POSITIVE, f32::MAX)?.log()?, box_weight: s.mul(&q)?, box_prob: s.clone(), }) } => "Build distillation targets from `view`.";
+    );
 }
 
 /// Positive-only GT-verified DFL KD anchor weights `[B, 1, 1, A]` on the host (matching GPU `kd_gt_verify.wgsl`).
@@ -452,17 +423,9 @@ fn background_cls_weights(
     Tensor::from_vec(weights, [b, 1, a])
 }
 
-/// Distillation loss of docs/MODEL.md §8.9 for student raw outputs and teacher targets.
-/// Use [`distill_loss_with_context`] when `background_cls_scale != 1` or `gt_verify` is enabled.
-pub fn distill_loss(
-    box_raw: &Tensor,
-    cls_raw: &Tensor,
-    targets: &DistillTargets,
-    target_score_sum: f32,
-    cfg: &DistillConfig,
-) -> Result<DistillLoss> {
-    distill_loss_with_context(box_raw, cls_raw, targets, target_score_sum, cfg, None, None)
-}
+crate::short_fns!(
+    pub fn distill_loss(box_raw: &Tensor, cls_raw: &Tensor, targets: &DistillTargets, target_score_sum: f32, cfg: &DistillConfig,) -> Result<DistillLoss> => distill_loss_with_context(box_raw, cls_raw, targets, target_score_sum, cfg, None, None) => "Distillation loss of docs/MODEL.md §8.9 for student raw outputs and teacher targets.\nUse [`distill_loss_with_context`] when `background_cls_scale != 1` or `gt_verify` is enabled.";
+);
 
 /// [`distill_loss`] with supervised context. Background scaling requires `gt_asg`, and GT-verified
 /// DFL requires `anchor_ver_w`. Only positive `bckd_gamma` permits clamping class targets.

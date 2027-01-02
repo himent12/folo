@@ -11,9 +11,11 @@ use crate::boxes::{Xyxy, box_iou};
 use crate::obb::probiou::{probiou_f64, probiou_grad};
 use crate::obb::*;
 
-const fn b(cx: f32, cy: f32, w: f32, h: f32, angle: f32) -> ObbBox {
-    ObbBox::new(cx, cy, w, h, angle)
-}
+crate::short_fns!(
+    const fn b(cx: f32, cy: f32, w: f32, h: f32, angle: f32) -> ObbBox => ObbBox::new(cx, cy, w, h, angle);
+    fn wide(b: &ObbBox) -> [f64; 5] => b.to_array().map(f64::from);
+    fn det(bbox: ObbBox, score: f32, class: u32) -> ObbDetection => ObbDetection { bbox, score, class };
+);
 
 /// Two boxes with their ProbIoU (Ultralytics' formula) and exact IoU, both computed outside this crate: the first by a
 /// line-by-line Python transcription, the second by integrating the overlap over 200,000 scanlines.
@@ -27,22 +29,14 @@ const REFERENCE: [(ObbBox, ObbBox, f64, f64); 7] = [
     (b(200.5, 120.25, 33., 57., 1.2), b(210., 110., 57., 33., -0.4), 0.660489430, 0.468793),
 ];
 
-fn wide(b: &ObbBox) -> [f64; 5] {
-    b.to_array().map(f64::from)
-}
-
 #[test]
-fn iou_and_probiou_match_the_reference_values() {
+fn iou_probiou_reference_invariants_and_upright_edge_cases() {
     for (p, q, prob, iou) in REFERENCE {
         assert!((probiou_f64(wide(&p), wide(&q)) - prob).abs() < 1e-6, "probiou of {p:?} and {q:?}");
         assert!((rotated_iou(&p, &q) as f64 - iou).abs() < 2e-5, "iou of {p:?} and {q:?}");
         assert!((rotated_iou(&p, &q) - rotated_iou(&q, &p)).abs() < 1e-6);
         assert!((probiou(&p, &q) - probiou(&q, &p)).abs() < 1e-6);
     }
-}
-
-#[test]
-fn iou_does_not_depend_on_how_a_rectangle_is_described() {
     let mut rng = Rng::seed(3);
     let (xs, ys) = (random_boxes(40, 80.0, &mut rng), random_boxes(40, 80.0, &mut rng));
     let all = rotated_iou_matrix(&xs, &ys);
@@ -61,10 +55,6 @@ fn iou_does_not_depend_on_how_a_rectangle_is_described() {
             }
         }
     }
-}
-
-#[test]
-fn upright_boxes_have_the_upright_iou_and_bad_boxes_none() {
     let (p, q) = (b(20., 20., 20., 10., 0.0), b(25., 22., 20., 10., 0.0));
     let up = |b: &ObbBox| Xyxy::from_array(b.aabb());
     assert!((rotated_iou(&p, &q) - box_iou(&up(&p), &up(&q))).abs() < 1e-6);
@@ -80,7 +70,7 @@ fn upright_boxes_have_the_upright_iou_and_bad_boxes_none() {
 }
 
 #[test]
-fn probiou_gradient_matches_finite_differences() {
+fn probiou_gradient_and_tensor_loss_match_finite_differences() {
     let mut rng = Rng::seed(11);
     let mut pairs: Vec<_> = REFERENCE.iter().skip(1).map(|r| (r.0, r.1)).collect();
     pairs.extend(random_boxes(60, 50.0, &mut rng).chunks(2).map(|c| (c[0], c[1])));
@@ -105,10 +95,6 @@ fn probiou_gradient_matches_finite_differences() {
         let (value, grad) = probiou_grad(same, same);
         assert!(value > 0.99 && grad.iter().all(|g| g.is_finite() && g.abs() < 1.0), "{value} {grad:?}");
     }
-}
-
-#[test]
-fn probiou_loss_is_differentiable_on_tensors() {
     let rows = |f: fn(&(ObbBox, ObbBox, f64, f64)) -> ObbBox| {
         let v: Vec<f32> = REFERENCE[1..].iter().flat_map(|r| f(r).to_array()).collect();
         Tensor::from_vec(v, [REFERENCE.len() - 1, 5]).unwrap()
@@ -124,12 +110,8 @@ fn probiou_loss_is_differentiable_on_tensors() {
     assert!(probiou_loss(&pred.to_dtype(DType::F16).unwrap(), &target).is_ok());
 }
 
-fn det(bbox: ObbBox, score: f32, class: u32) -> ObbDetection {
-    ObbDetection { bbox, score, class }
-}
-
 #[test]
-fn nms_keeps_crossing_boxes_and_drops_duplicates() {
+fn nms_distances_and_evaluator_properties() {
     let bar = b(50., 50., 60., 8., 0.2);
     let dets = [
         det(b(51., 50., 60., 8., 0.22), 0.7, 0),
@@ -150,10 +132,7 @@ fn nms_keeps_crossing_boxes_and_drops_duplicates() {
     assert!(obb_nms(&[], &cfg).is_empty());
     assert!(ObbNmsConfig { iou: 1.5, ..cfg }.validate().is_err());
     assert!(ObbNmsConfig { max_det: 0, ..cfg }.validate().is_err());
-}
 
-#[test]
-fn nms_agrees_with_all_pairs_suppression() {
     let mut rng = Rng::seed(5);
     // Enough candidates for the parallel path.
     let dets: Vec<ObbDetection> = random_boxes(2500, 300.0, &mut rng)
@@ -173,10 +152,7 @@ fn nms_agrees_with_all_pairs_suppression() {
     assert_eq!(obb_nms(&dets, &cfg), want);
     want.truncate(20);
     assert_eq!(obb_nms(&dets, &ObbNmsConfig { max_det: 20, ..cfg }), want);
-}
 
-#[test]
-fn distances_and_boxes_are_inverse() {
     let gt = b(70., 50., 40., 16., 0.6);
     let (anchor, stride) = ([8.5, 6.5], 8.0);
     let d = rbox2dist(&gt, anchor, stride);
@@ -186,10 +162,7 @@ fn distances_and_boxes_are_inverse() {
     }
     assert!((angle_from_logit(-1.0986123) - 0.0).abs() < 1e-6);
     assert!(angle_from_logit(-40.0) >= -FRAC_PI_4 && angle_from_logit(40.0) <= 3.0 * FRAC_PI_4);
-}
 
-#[test]
-fn evaluator_counts_only_well_turned_boxes() {
     let truth = |bbox, class| folo_data::dataset::obb::ObbTarget { class, bbox };
     let (bar, square) = (b(50., 50., 60., 10., 0.5), b(20., 20., 12., 12., 0.1));
     let truths = [truth(bar, 0), truth(square, 1)];

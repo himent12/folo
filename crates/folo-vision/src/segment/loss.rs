@@ -32,31 +32,23 @@ pub_structs! {
 
 impl_default!(MaskLossConfig { bce_gain: 7.5, dice_gain: 1.0 });
 
-/// One predicted mask to compare with one object's mask.
-#[derive(Clone, Copy, Debug)]
-pub struct MaskTarget<'a> {
-    /// Index of the image in the batch.
-    pub image: usize,
-    /// The object's box in prototype pixels. The loss covers the pixels it touches.
-    pub crop: Xyxy,
-    /// The object's mask at prototype resolution. [`SegLabel::mask`](folo_data::dataset::seg::SegLabel::mask) has
-    /// pixels even for objects too small for this resolution.
-    pub mask: &'a BitMask,
+crate::pub_structs! {
+    /// One predicted mask to compare with one object's mask.
+    #[derive(Clone, Copy, Debug)]
+    pub struct MaskTarget<'a> {
+        pub image: usize => "Index of the image in the batch.",
+        pub crop: Xyxy => "The object's box in prototype pixels. The loss covers the pixels it touches.",
+        pub mask: &'a BitMask => "The object's mask at prototype resolution. [`SegLabel::mask`](folo_data::dataset::seg::SegLabel::mask) has\npixels even for objects too small for this resolution.",
+    }
 }
 
 impl MaskLossItems {
     short_fns!(pub fn total(&self) -> f32 => self.bce + self.dice => "The sum of both terms.";);
 }
 
-/// The pixels a box touches in a `width x height` grid, at least one: `[x0, y0, x1, y1]`, ends excluded.
-fn crop_pixels(b: &Xyxy, width: usize, height: usize) -> [usize; 4] {
-    let span = |lo: f32, hi: f32, n: usize| {
-        let start = (lo.floor().max(0.0) as usize).min(n - 1);
-        [start, (hi.ceil().max(0.0) as usize).clamp(start + 1, n)]
-    };
-    let ([x0, x1], [y0, y1]) = (span(b.x1, b.x2, width), span(b.y1, b.y2, height));
-    [x0, y0, x1, y1]
-}
+crate::short_fns!(
+    fn crop_pixels(b: &Xyxy, width: usize, height: usize) -> [usize; 4] => { let span = |lo: f32, hi: f32, n: usize| { let start = (lo.floor().max(0.0) as usize).min(n - 1); [start, (hi.ceil().max(0.0) as usize).clamp(start + 1, n)] }; let ([x0, x1], [y0, y1]) = (span(b.x1, b.x2, width), span(b.y1, b.y2, height)); [x0, y0, x1, y1] } => "The pixels a box touches in a `width x height` grid, at least one: `[x0, y0, x1, y1]`, ends excluded.";
+);
 
 /// Room for one mask's pixels, reused from one mask to the next.
 #[derive(Default)]

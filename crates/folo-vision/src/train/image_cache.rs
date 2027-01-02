@@ -5,12 +5,9 @@ use folo_data::disk_cache::{DISK_CACHE_SPARE, DiskCacheStats};
 
 use super::Trainer;
 
-fn size(bytes: u64) -> String {
-    match bytes as f64 / (1u64 << 20) as f64 {
-        mib if mib < 1024.0 => format!("{mib:.0} MiB"),
-        mib => format!("{:.1} GiB", mib / 1024.0),
-    }
-}
+crate::short_fns!(
+    fn size(bytes: u64) -> String => match bytes as f64 / (1u64 << 20) as f64 { mib if mib < 1024.0 => format!("{mib:.0} MiB"), mib => format!("{:.1} GiB", mib / 1024.0), };
+);
 
 impl Trainer {
     /// Says where the cache is and what it will take, and warns when it cannot hold the training images.
@@ -56,20 +53,10 @@ impl Trainer {
         self.emitter.log(level, line);
     }
 
-    /// Warns, once each, if images could not be written and if there is no room for more.
-    pub(super) fn check_disk_cache(&mut self) {
-        let Some(cache) = self.loader.disk_cache() else { return };
-        for problem in self.disk_cache_warned.news(cache.stats()) {
-            let line = format!("disk cache {}: {problem}", cache.dir().display());
-            self.emitter.log(LogLevel::Warn, line);
-        }
-    }
-
-    /// The same once nothing loads images for the run any more, after the last of them is written.
-    pub(super) fn finish_disk_cache(&mut self) {
-        self.loader.flush_disk_cache();
-        self.check_disk_cache();
-    }
+    crate::short_fns!(
+        pub(super) fn check_disk_cache(&mut self) => { let Some(cache) = self.loader.disk_cache() else { return }; for problem in self.disk_cache_warned.news(cache.stats()) { let line = format!("disk cache {}: {problem}", cache.dir().display()); self.emitter.log(LogLevel::Warn, line); } } => "Warns, once each, if images could not be written and if there is no room for more.";
+        pub(super) fn finish_disk_cache(&mut self) => { self.loader.flush_disk_cache(); self.check_disk_cache(); } => "The same once nothing loads images for the run any more, after the last of them is written.";
+    );
 }
 
 /// The problems that the log has told of.

@@ -90,21 +90,10 @@ impl ObbTrainer {
         })
     }
 
-    /// Trains on every batch of the next epoch and returns the mean loss terms.
-    pub fn train_epoch(&mut self, loader: &ObbLoader) -> Result<ObbLossItems> {
-        let (mut sum, mut n) = (ObbLossItems::default(), 0u32);
-        for batch in loader.epoch(self.fitter.epoch()) {
-            sum = sum.zip(self.train_step(&batch?)?, |a, b| a + b);
-            n += 1;
-        }
-        self.end_epoch()?;
-        Ok(sum.zip(sum, |a, _| a / n.max(1) as f32))
-    }
-
-    /// Rotated mAP of the averaged weights (or of the model itself without averaging).
-    pub fn validate(&self, loader: &ObbLoader) -> Result<ObbReport> {
-        self.with_averaged(|m| evaluate_obb(m, loader, &ObbNmsConfig::eval()))
-    }
+    crate::short_fns!(
+        pub fn train_epoch(&mut self, loader: &ObbLoader) -> Result<ObbLossItems> => { let (mut sum, mut n) = (ObbLossItems::default(), 0u32); for batch in loader.epoch(self.fitter.epoch()) { sum = sum.zip(self.train_step(&batch?)?, |a, b| a + b); n += 1; } self.end_epoch()?; Ok(sum.zip(sum, |a, _| a / n.max(1) as f32)) } => "Trains on every batch of the next epoch and returns the mean loss terms.";
+        pub fn validate(&self, loader: &ObbLoader) -> Result<ObbReport> => self.with_averaged(|m| evaluate_obb(m, loader, &ObbNmsConfig::eval())) => "Rotated mAP of the averaged weights (or of the model itself without averaging).";
+    );
 }
 
 /// Rotated mAP of `model` on every batch of `loader`, measured in input pixels. The model must be in evaluation mode.

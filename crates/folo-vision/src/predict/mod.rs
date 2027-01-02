@@ -81,14 +81,9 @@ pub(crate) struct ProfileGuard<'a> {
 }
 
 impl<'a> ProfileGuard<'a> {
-    pub(crate) fn new(predictor: &'a mut Predictor) -> Self {
-        Self {
-            cfg: std::mem::take(&mut predictor.cfg),
-            options: std::mem::take(&mut predictor.options),
-            head: predictor.model.head_mode(),
-            predictor,
-        }
-    }
+    crate::short_fns!(
+        pub(crate) fn new(predictor: &'a mut Predictor) -> Self => Self { cfg: std::mem::take(&mut predictor.cfg), options: std::mem::take(&mut predictor.options), head: predictor.model.head_mode(), predictor, };
+    );
 }
 
 impl Drop for ProfileGuard<'_> {
@@ -100,18 +95,10 @@ impl Drop for ProfileGuard<'_> {
     }
 }
 
-fn rect_opts(rect: bool) -> LetterboxOptions {
-    LetterboxOptions { stride: rect.then_some(32), ..LetterboxOptions::default() }
-}
-
-fn compute_letterboxes(imgs: &[ImageView<'_>], rect: bool, size: [u32; 2]) -> Result<Vec<Letterbox>> {
-    if imgs.is_empty() {
-        return Err(Error::Config("cannot predict an empty batch".into()));
-    }
-    imgs.iter().try_for_each(ImageView::check)?;
-    let opts = rect_opts(rect && one_canvas_iter(imgs.iter().map(ImageView::size), size));
-    Ok(imgs.iter().map(|i| Letterbox::compute(i.width(), i.height(), size[0], size[1], &opts)).collect())
-}
+crate::short_fns!(
+    fn rect_opts(rect: bool) -> LetterboxOptions => LetterboxOptions { stride: rect.then_some(32), ..LetterboxOptions::default() };
+    fn compute_letterboxes(imgs: &[ImageView<'_>], rect: bool, size: [u32; 2]) -> Result<Vec<Letterbox>> => { if imgs.is_empty() { return Err(Error::Config("cannot predict an empty batch".into())); } imgs.iter().try_for_each(ImageView::check)?; let opts = rect_opts(rect && one_canvas_iter(imgs.iter().map(ImageView::size), size)); Ok(imgs.iter().map(|i| Letterbox::compute(i.width(), i.height(), size[0], size[1], &opts)).collect()) };
+);
 
 /// Both corrections operate in the exact canvas coordinates returned by NMS.
 #[derive(Clone, Copy)]
@@ -125,12 +112,9 @@ enum EdgeInput<'a> {
     Rgb0(&'a [u32], usize, usize),
 }
 
-fn mirrored_letterboxes(letterboxes: &[Letterbox]) -> Vec<Letterbox> {
-    letterboxes
-        .iter()
-        .map(|lb| Letterbox { pad: [lb.out[0] as f32 - lb.resized[0] as f32 - lb.pad[0], lb.pad[1]], ..*lb })
-        .collect()
-}
+crate::short_fns!(
+    fn mirrored_letterboxes(letterboxes: &[Letterbox]) -> Vec<Letterbox> => letterboxes.iter().map(|lb| Letterbox { pad: [lb.out[0] as f32 - lb.resized[0] as f32 - lb.pad[0], lb.pad[1]], ..*lb }).collect();
+);
 
 impl EdgeInput<'_> {
     // Try reusing the letterboxed input before falling back to the source images.
@@ -202,60 +186,18 @@ fn refine_on_sources(
     }
 }
 
-fn unmap_detections(dets: Vec<Vec<Detection>>, letterboxes: &[Letterbox]) -> Vec<Vec<Detection>> {
-    dets.into_par_iter()
-        .zip(letterboxes.par_iter())
-        .map(|(d, lb)| {
-            d.into_iter()
-                .map(|d| {
-                    let [x1, y1, x2, y2] = lb.unmap_xyxy([d.bbox.x1, d.bbox.y1, d.bbox.x2, d.bbox.y2]);
-                    Detection { bbox: Xyxy::new(x1, y1, x2, y2), ..d }
-                })
-                .collect()
-        })
-        .collect()
-}
-
-fn host_fallback_tensor(
-    imgs: &[ImageView<'_>],
-    letterboxes: &[Letterbox],
-    device: Device,
-    dtype: DType,
-) -> Result<Tensor> {
-    let x = letterbox_on_host_views(imgs, letterboxes)?;
-    let x = if device.is_cpu() { x } else { x.to_device(device)? };
-    Ok(x.to_dtype(dtype)?)
-}
-
-fn resolve_precision(device: Device, precision: Precision) -> (DType, Option<String>) {
-    let fallback = (precision == Precision::F16).then(|| f16_unavailable(device)).flatten();
-    (if fallback.is_some() { DType::F32 } else { precision.dtype() }, fallback)
-}
-
-pub(crate) fn check_refinement(enabled: bool, in_channels: usize) -> Result<()> {
-    config_error_if!(
-        enabled && in_channels != 3,
-        "refine_edges requires a 3-channel RGB model, got in_channels = {in_channels}"
-    );
-    Ok(())
-}
+crate::short_fns!(
+    fn unmap_detections(dets: Vec<Vec<Detection>>, letterboxes: &[Letterbox]) -> Vec<Vec<Detection>> => dets.into_par_iter().zip(letterboxes.par_iter()).map(|(d, lb)| { d.into_iter().map(|d| { let [x1, y1, x2, y2] = lb.unmap_xyxy([d.bbox.x1, d.bbox.y1, d.bbox.x2, d.bbox.y2]); Detection { bbox: Xyxy::new(x1, y1, x2, y2), ..d } }).collect() }).collect();
+    fn host_fallback_tensor(imgs: &[ImageView<'_>], letterboxes: &[Letterbox], device: Device, dtype: DType,) -> Result<Tensor> => { let x = letterbox_on_host_views(imgs, letterboxes)?; let x = if device.is_cpu() { x } else { x.to_device(device)? }; Ok(x.to_dtype(dtype)?) };
+    fn resolve_precision(device: Device, precision: Precision) -> (DType, Option<String>) => { let fallback = (precision == Precision::F16).then(|| f16_unavailable(device)).flatten(); (if fallback.is_some() { DType::F32 } else { precision.dtype() }, fallback) };
+    pub(crate) fn check_refinement(enabled: bool, in_channels: usize) -> Result<()> => { config_error_if!(enabled && in_channels != 3, "refine_edges requires a 3-channel RGB model, got in_channels = {in_channels}"); Ok(()) };
+);
 
 // A strict load through model().load() can replace the tables without changing the
 // predictor settings. Resolve against the current model, which caches the parsed JSON.
-fn embedded_rank(model: &Detector, cfg: &PredictConfig) -> Result<Option<Arc<LoadedRankTable>>> {
-    if cfg.ignore_embedded_tables
-        || cfg.rank_table.is_some()
-        || cfg.score != crate::fusion::ScoreRule::DflRank
-    {
-        return Ok(None);
-    }
-    model.embedded_tables().rank(
-        cfg.head.unwrap_or(model.head_mode()),
-        cfg.score,
-        cfg.iou_alpha,
-        model.has_iou_head(),
-    )
-}
+crate::short_fns!(
+    fn embedded_rank(model: &Detector, cfg: &PredictConfig) -> Result<Option<Arc<LoadedRankTable>>> => { if cfg.ignore_embedded_tables || cfg.rank_table.is_some() || cfg.score != crate::fusion::ScoreRule::DflRank { return Ok(None); } model.embedded_tables().rank(cfg.head.unwrap_or(model.head_mode()), cfg.score, cfg.iou_alpha, model.has_iou_head(),) };
+);
 
 fn validate_config_for_model(model: &Detector, cfg: &PredictConfig) -> Result<()> {
     cfg.validate()?;
@@ -294,53 +236,12 @@ impl Predictor {
         pub fn from_resolved_with_precision(model: Detector, resolved: &crate::preset::ResolvedInference, precision: Precision) -> Result<Self> => Self::from_detector_with_precision(model, resolved.predict_config(), precision)?.apply_resolved_flags(resolved) => "[`Predictor::from_resolved`] at `precision` (`F32` or `F16` with automatic fallback).";
     }
 
-    /// Load `.folo` weights onto `device` at `precision` (falling back to f32 when f16 is unavailable).
-    pub fn open_on(
-        path: impl AsRef<Path>,
-        cfg: PredictConfig,
-        device: Device,
-        precision: Precision,
-    ) -> Result<Self> {
-        cfg.validate()?;
-        let (dtype, fallback) = resolve_precision(device, precision);
-        let mut p = Self::from_detector(
-            Detector::from_file_for_inference(&ModelFile::open(path)?, device, dtype)?,
-            cfg,
-        )?;
-        p.fallback = fallback;
-        Ok(p)
-    }
-
-    /// Wrap any [`Detector`] (`folo-*` or `folo2-*`), fusing it and enabling forward plans.
-    pub fn from_detector(mut model: Detector, cfg: PredictConfig) -> Result<Self> {
-        validate_config_for_model(&model, &cfg)?;
-        if let Some(h) = cfg.head {
-            model.set_head_mode(h)?;
-        }
-        model.fuse()?;
-        model.set_forward_plans(true);
-        Ok(Predictor { model, cfg, options: RuntimeOptions::default(), fallback: None })
-    }
-
-    /// [`Predictor::from_detector`] at `precision` (`F32` or `F16` with automatic fallback).
-    pub fn from_detector_with_precision(
-        model: Detector,
-        cfg: PredictConfig,
-        precision: Precision,
-    ) -> Result<Self> {
-        let mut p = Self::from_detector(model, cfg)?;
-        p.model.set_int8(None)?;
-        let (dtype, fallback) = resolve_precision(p.device(), precision);
-        p.model.to_dtype(dtype)?;
-        p.fallback = fallback;
-        Ok(p)
-    }
-
-    fn apply_resolved_flags(mut self, resolved: &crate::preset::ResolvedInference) -> Result<Self> {
-        self.set_refine_edges(resolved.refine_edges)?;
-        self.set_multi_label(resolved.multi_label);
-        Ok(self)
-    }
+    crate::short_fns!(
+        pub fn open_on(path: impl AsRef<Path>, cfg: PredictConfig, device: Device, precision: Precision,) -> Result<Self> => { cfg.validate()?; let (dtype, fallback) = resolve_precision(device, precision); let mut p = Self::from_detector(Detector::from_file_for_inference(&ModelFile::open(path)?, device, dtype)?, cfg,)?; p.fallback = fallback; Ok(p) } => "Load `.folo` weights onto `device` at `precision` (falling back to f32 when f16 is unavailable).";
+        pub fn from_detector(mut model: Detector, cfg: PredictConfig) -> Result<Self> => { validate_config_for_model(&model, &cfg)?; if let Some(h) = cfg.head { model.set_head_mode(h)?; } model.fuse()?; model.set_forward_plans(true); Ok(Predictor { model, cfg, options: RuntimeOptions::default(), fallback: None }) } => "Wrap any [`Detector`] (`folo-*` or `folo2-*`), fusing it and enabling forward plans.";
+        pub fn from_detector_with_precision(model: Detector, cfg: PredictConfig, precision: Precision,) -> Result<Self> => { let mut p = Self::from_detector(model, cfg)?; p.model.set_int8(None)?; let (dtype, fallback) = resolve_precision(p.device(), precision); p.model.to_dtype(dtype)?; p.fallback = fallback; Ok(p) } => "[`Predictor::from_detector`] at `precision` (`F32` or `F16` with automatic fallback).";
+        fn apply_resolved_flags(mut self, resolved: &crate::preset::ResolvedInference) -> Result<Self> => { self.set_refine_edges(resolved.refine_edges)?; self.set_multi_label(resolved.multi_label); Ok(self) };
+    );
 
     predict_accessors! {
         self;
@@ -370,62 +271,14 @@ impl Predictor {
         }
     }
 
-    /// Change the settings. `head: None` keeps the current branch.
-    pub fn set_config(&mut self, cfg: PredictConfig) -> Result<()> {
-        validate_config_for_model(&self.model, &cfg)?;
-        if let Some(h) = cfg.head {
-            self.model.set_head_mode(h)?;
-        }
-        self.cfg = cfg;
-        Ok(())
-    }
-
-    /// Set or clear optional per-class confidence thresholds (`class_id -> conf`).
-    pub fn set_per_class_conf(&mut self, thresholds: Option<BTreeMap<u32, f32>>) -> Result<()> {
-        if let Some(map) = &thresholds {
-            validate_per_class_conf(map)?;
-        }
-        self.options.per_class_conf = thresholds;
-        Ok(())
-    }
-
-    /// Apply every inference setting from a [`crate::preset::ResolvedInference`] (including `multi_label`
-    /// and `refine_edges`).
-    pub fn apply_resolved(&mut self, resolved: &crate::preset::ResolvedInference) -> Result<()> {
-        check_refinement(resolved.refine_edges, self.model.in_channels())?;
-        self.set_config(resolved.predict_config())?;
-        self.set_multi_label(resolved.multi_label);
-        self.options.refine_edges = resolved.refine_edges;
-        Ok(())
-    }
-
-    /// Enable or disable default single-pass RGB edge refinement in [`Self::predict`], [`Self::predict_file`],
-    /// and [`Self::predict_batch`] (requires a 3-channel RGB model).
-    pub fn set_refine_edges(&mut self, refine_edges: bool) -> Result<()> {
-        check_refinement(refine_edges, self.model.in_channels())?;
-        self.options.refine_edges = refine_edges;
-        Ok(())
-    }
-
-    /// Apply a [`ThresholdCalibration`] to this predictor (installing global fallback, per-class map, and inclusive thresholding).
-    pub fn apply_calibrated_thresholds(&mut self, cal: &ThresholdCalibration) -> Result<()> {
-        cal.validate()?;
-        if cal.is_empty() {
-            (self.options.per_class_conf, self.options.conf_inclusive) = (None, false);
-        } else {
-            (self.cfg.conf, self.options.per_class_conf, self.options.conf_inclusive) =
-                (cal.global.best_conf, Some(cal.per_class_map()), true);
-        }
-        Ok(())
-    }
-
-    fn nms_config(&self, nms_override: Option<&NmsOverride>) -> Result<NmsConfig> {
-        let mut nms = self.base_nms(nms_override);
-        if let Some(rank) = embedded_rank(&self.model, &self.cfg)? {
-            nms.rank_table = Some(rank);
-        }
-        Ok(nms)
-    }
+    crate::short_fns!(
+        pub fn set_config(&mut self, cfg: PredictConfig) -> Result<()> => { validate_config_for_model(&self.model, &cfg)?; if let Some(h) = cfg.head { self.model.set_head_mode(h)?; } self.cfg = cfg; Ok(()) } => "Change the settings. `head: None` keeps the current branch.";
+        pub fn set_per_class_conf(&mut self, thresholds: Option<BTreeMap<u32, f32>>) -> Result<()> => { if let Some(map) = &thresholds { validate_per_class_conf(map)?; } self.options.per_class_conf = thresholds; Ok(()) } => "Set or clear optional per-class confidence thresholds (`class_id -> conf`).";
+        pub fn apply_resolved(&mut self, resolved: &crate::preset::ResolvedInference) -> Result<()> => { check_refinement(resolved.refine_edges, self.model.in_channels())?; self.set_config(resolved.predict_config())?; self.set_multi_label(resolved.multi_label); self.options.refine_edges = resolved.refine_edges; Ok(()) } => "Apply every inference setting from a [`crate::preset::ResolvedInference`] (including `multi_label`\nand `refine_edges`).";
+        pub fn set_refine_edges(&mut self, refine_edges: bool) -> Result<()> => { check_refinement(refine_edges, self.model.in_channels())?; self.options.refine_edges = refine_edges; Ok(()) } => "Enable or disable default single-pass RGB edge refinement in [`Self::predict`], [`Self::predict_file`],\nand [`Self::predict_batch`] (requires a 3-channel RGB model).";
+        pub fn apply_calibrated_thresholds(&mut self, cal: &ThresholdCalibration) -> Result<()> => { cal.validate()?; if cal.is_empty() { (self.options.per_class_conf, self.options.conf_inclusive) = (None, false); } else { (self.cfg.conf, self.options.per_class_conf, self.options.conf_inclusive) = (cal.global.best_conf, Some(cal.per_class_map()), true); } Ok(()) } => "Apply a [`ThresholdCalibration`] to this predictor (installing global fallback, per-class map, and inclusive thresholding).";
+        fn nms_config(&self, nms_override: Option<&NmsOverride>) -> Result<NmsConfig> => { let mut nms = self.base_nms(nms_override); if let Some(rank) = embedded_rank(&self.model, &self.cfg)? { nms.rank_table = Some(rank); } Ok(nms) };
+    );
 
     fn base_nms(&self, nms_override: Option<&NmsOverride>) -> NmsConfig {
         let mut nms = self.cfg.nms();
@@ -446,19 +299,9 @@ impl Predictor {
         nms
     }
 
-    pub(crate) fn predict_file_with(
-        &self,
-        path: &Path,
-        run: impl FnOnce(&Image) -> Result<Prediction>,
-    ) -> Result<Prediction> {
-        let t = Instant::now();
-        let img = folo_data::read_image(path)?;
-        let decode_ms = ms(t);
-        let mut p = run(&img)?;
-        p.timing =
-            Timing::new(p.timing.preprocess_ms + decode_ms, p.timing.inference_ms, p.timing.postprocess_ms);
-        Ok(p)
-    }
+    crate::short_fns!(
+        pub(crate) fn predict_file_with(&self, path: &Path, run: impl FnOnce(&Image) -> Result<Prediction>,) -> Result<Prediction> => { let t = Instant::now(); let img = folo_data::read_image(path)?; let decode_ms = ms(t); let mut p = run(&img)?; p.timing = Timing::new(p.timing.preprocess_ms + decode_ms, p.timing.inference_ms, p.timing.postprocess_ms); Ok(p) };
+    );
 
     crate::short_fns! {
         pub fn with_per_class_conf(mut self, thresholds: BTreeMap<u32, f32>) -> Result<Self> => { self.set_per_class_conf(Some(thresholds))?; Ok(self) } => "Builder attaching per-class confidence thresholds.";
@@ -472,29 +315,11 @@ impl Predictor {
         pub(crate) fn run_view(&self, imgs: &[&Image], rect: bool, imgsz: u32, nms_override: Option<&NmsOverride>, mirrored: bool) -> Result<Vec<Prediction>> => self.run_chunks(imgs, rect, [imgsz; 2], nms_override, mirrored, false) => "Run prediction over an optionally horizontally mirrored view.";
     }
 
-    /// Predict one image, explicitly choosing whether single-pass RGB edge refinement
-    /// ([`Self::predict_refined_edges`]) runs.
-    pub fn predict_with_edges(&self, img: &Image, refine_edges: bool) -> Result<Prediction> {
-        if self.cfg.tta_hflip {
-            Ok(self.predict_images(std::slice::from_ref(img), refine_edges)?.pop().expect("one image"))
-        } else if refine_edges {
-            self.predict_refined_edges(img)
-        } else {
-            Ok(self
-                .run_with_imgsz_override(&[img], self.cfg.rect, self.cfg.imgsz, None)?
-                .pop()
-                .expect("one image in, one out"))
-        }
-    }
-
-    pub(super) fn check_edge_table(&self, edges: bool) -> Result<()> {
-        config_error_if!(!edges && self.cfg.edge_table.is_some(), "edge_table requires refine_edges = true");
-        Ok(())
-    }
-
-    pub(super) fn predict_images(&self, imgs: &[Image], edges: bool) -> Result<Vec<Prediction>> {
-        self.predict_image_views(&imgs.iter().map(ImageView::from).collect::<Vec<_>>(), edges)
-    }
+    crate::short_fns!(
+        pub fn predict_with_edges(&self, img: &Image, refine_edges: bool) -> Result<Prediction> => if self.cfg.tta_hflip { Ok(self.predict_images(std::slice::from_ref(img), refine_edges)?.pop().expect("one image")) } else if refine_edges { self.predict_refined_edges(img) } else { Ok(self.run_with_imgsz_override(&[img], self.cfg.rect, self.cfg.imgsz, None)? .pop().expect("one image in, one out")) } => "Predict one image, explicitly choosing whether single-pass RGB edge refinement\n([`Self::predict_refined_edges`]) runs.";
+        pub(super) fn check_edge_table(&self, edges: bool) -> Result<()> => { config_error_if!(!edges && self.cfg.edge_table.is_some(), "edge_table requires refine_edges = true"); Ok(()) };
+        pub(super) fn predict_images(&self, imgs: &[Image], edges: bool) -> Result<Vec<Prediction>> => self.predict_image_views(&imgs.iter().map(ImageView::from).collect::<Vec<_>>(), edges);
+    );
 
     fn predict_image_views(&self, views: &[ImageView<'_>], edges: bool) -> Result<Vec<Prediction>> {
         self.check_edge_table(edges)?;
@@ -583,24 +408,10 @@ impl Predictor {
         }
     }
 
-    fn run_prepared(
-        &self,
-        mut batch: PreparedBatch,
-        start: Instant,
-        nms_override: Option<&NmsOverride>,
-        output: ViewOutput<'_>,
-    ) -> Result<Vec<Prediction>> {
-        if output.mirror {
-            batch.input = reflect_tensor_h(batch.input)?;
-        }
-        self.run_oriented(batch, start, nms_override, output)
-    }
-
-    fn v2_allows_lazy(&self, m: &FoloV2Model, nms: &NmsConfig) -> bool {
-        !m.head.has_iou_head
-            || ((self.cfg.iou_alpha - crate::model::v2::DEFAULT_IOU_FUSION_ALPHA).abs() == 0.0
-                && !nms.wants_iou_logits())
-    }
+    crate::short_fns!(
+        fn run_prepared(&self, mut batch: PreparedBatch, start: Instant, nms_override: Option<&NmsOverride>, output: ViewOutput<'_>,) -> Result<Vec<Prediction>> => { if output.mirror { batch.input = reflect_tensor_h(batch.input)?; } self.run_oriented(batch, start, nms_override, output) };
+        fn v2_allows_lazy(&self, m: &FoloV2Model, nms: &NmsConfig) -> bool => !m.head.has_iou_head || ((self.cfg.iou_alpha - crate::model::v2::DEFAULT_IOU_FUSION_ALPHA).abs() == 0.0 && !nms.wants_iou_logits());
+    );
 
     // The tensor is already in the chosen view. Only detections need adjusting.
     fn run_oriented(
@@ -715,17 +526,10 @@ impl Predictor {
             .collect())
     }
 
-    fn wait_for_device(&self) -> Result<()> {
-        if self.options.detailed_timing && !self.model.device().is_cpu() {
-            folo_core::backend::synchronize(self.model.device())?;
-        }
-        Ok(())
-    }
-
-    /// Letterbox `imgs` into a [`PreparedBatch`] on the model's device and dtype.
-    pub fn prepare(&self, imgs: &[Image], rect: bool) -> Result<PreparedBatch> {
-        self.prepare_views(&imgs.iter().map(ImageView::from).collect::<Vec<_>>(), rect)
-    }
+    crate::short_fns!(
+        fn wait_for_device(&self) -> Result<()> => { if self.options.detailed_timing && !self.model.device().is_cpu() { folo_core::backend::synchronize(self.model.device())?; } Ok(()) };
+        pub fn prepare(&self, imgs: &[Image], rect: bool) -> Result<PreparedBatch> => self.prepare_views(&imgs.iter().map(ImageView::from).collect::<Vec<_>>(), rect) => "Letterbox `imgs` into a [`PreparedBatch`] on the model's device and dtype.";
+    );
 
     fn prepare_for_canvas(
         &self,
@@ -747,16 +551,10 @@ impl Predictor {
         Ok(PreparedBatch { input, letterboxes, sizes: imgs.iter().map(ImageView::size).collect() })
     }
 
-    /// Forward pass of a [`PreparedBatch`] under `no_grad`.
-    pub fn forward(&self, batch: &PreparedBatch) -> Result<HeadOutput> {
-        Ok(self.forward_detector(batch)?.head)
-    }
-
-    /// Like [`Predictor::forward`], preserving optional FOLO v2 `iou_raw` logits in [`DetectorOutput`].
-    pub fn forward_detector(&self, batch: &PreparedBatch) -> Result<DetectorOutput> {
-        let _g = no_grad();
-        Ok(self.model.forward(&batch.input)?)
-    }
+    crate::short_fns!(
+        pub fn forward(&self, batch: &PreparedBatch) -> Result<HeadOutput> => Ok(self.forward_detector(batch)?.head) => "Forward pass of a [`PreparedBatch`] under `no_grad`.";
+        pub fn forward_detector(&self, batch: &PreparedBatch) -> Result<DetectorOutput> => { let _g = no_grad(); Ok(self.model.forward(&batch.input)?) } => "Like [`Predictor::forward`], preserving optional FOLO v2 `iou_raw` logits in [`DetectorOutput`].";
+    );
 
     /// Run NMS / top-k post-processing on decoded `(boxes, scores)` and unmap boxes back to original pixels.
     pub fn finish(
@@ -792,31 +590,16 @@ impl PreparedBatch {
         pub fn letterboxes(&self) -> &[Letterbox] => &self.letterboxes => "Per-image letterbox geometry matching `input` (used by browser WebGPU edge refinement).";
     }
 
-    /// One [`Prediction`] per image from detections and a per-image timing.
-    pub fn predictions(&self, dets: Vec<Vec<Detection>>, timing: Timing) -> Vec<Prediction> {
-        self.sizes
-            .iter()
-            .zip(dets)
-            .map(|(&[width, height], detections)| Prediction { width, height, detections, timing })
-            .collect()
-    }
+    crate::short_fns!(
+        pub fn predictions(&self, dets: Vec<Vec<Detection>>, timing: Timing) -> Vec<Prediction> => self.sizes.iter().zip(dets).map(|(&[width, height], detections)| Prediction { width, height, detections, timing }).collect() => "One [`Prediction`] per image from detections and a per-image timing.";
+    );
 }
 
-#[inline]
-pub(crate) fn rect_canvas(w: u32, h: u32, s: u32, rect: bool) -> [u32; 2] {
-    if rect { Letterbox::compute(w, h, s, s, &rect_opts(true)).out } else { [s, s] }
-}
-
-fn one_canvas_iter(mut sizes: impl Iterator<Item = [u32; 2]>, [w, h]: [u32; 2]) -> bool {
-    let opts = rect_opts(true);
-    let canvas = |[iw, ih]: [u32; 2]| (iw > 0 && ih > 0).then(|| Letterbox::compute(iw, ih, w, h, &opts).out);
-    let Some(first) = sizes.next().and_then(canvas) else { return false };
-    sizes.all(|size| canvas(size) == Some(first))
-}
-
-pub(crate) fn one_canvas(imgs: &[Image], s: u32) -> bool {
-    one_canvas_iter(imgs.iter().map(|i| [i.width, i.height]), [s; 2])
-}
+crate::short_fns!(
+    #[inline] pub(crate) fn rect_canvas(w: u32, h: u32, s: u32, rect: bool) -> [u32; 2] => if rect { Letterbox::compute(w, h, s, s, &rect_opts(true)).out } else { [s, s] };
+    fn one_canvas_iter(mut sizes: impl Iterator<Item = [u32; 2]>, [w, h]: [u32; 2]) -> bool => { let opts = rect_opts(true); let canvas = |[iw, ih]: [u32; 2]| (iw > 0 && ih > 0).then(|| Letterbox::compute(iw, ih, w, h, &opts).out); let Some(first) = sizes.next().and_then(canvas) else { return false }; sizes.all(|size| canvas(size) == Some(first)) };
+    pub(crate) fn one_canvas(imgs: &[Image], s: u32) -> bool => one_canvas_iter(imgs.iter().map(|i| [i.width, i.height]), [s; 2]);
+);
 
 #[inline]
 pub(crate) fn add_preds_timing<'a>(

@@ -84,20 +84,7 @@ pub(crate) fn select(out: &DetectorOutput, nms: &NmsConfig) -> Result<Vec<Vec<Se
     Ok(decoded.into_iter().map(pick).collect())
 }
 
-/// Letterboxes images into one batch of this size on the model's device.
-pub(crate) fn network_input(
-    images: &[Image],
-    size: InputSize,
-    det: &Detector,
-) -> Result<(Tensor, Vec<Letterbox>)> {
-    config_error_if!(det.is_training(), "the model is in training mode: call eval() or fuse() first");
-    let boxes = size.letterboxes(images, det)?;
-    let input = letterbox_on_host(images, &boxes)?.to_device(det.device())?.to_dtype(det.dtype())?;
-    Ok((input, boxes))
-}
-
-/// A detection's box in the pixels of the original image, clipped to it.
-pub(crate) fn to_image(d: &Detection, lb: &Letterbox) -> Detection {
-    let [x1, y1, x2, y2] = lb.unmap_xyxy([d.bbox.x1, d.bbox.y1, d.bbox.x2, d.bbox.y2]);
-    Detection { bbox: Xyxy::new(x1, y1, x2, y2), ..*d }
-}
+crate::short_fns!(
+    pub(crate) fn network_input(images: &[Image], size: InputSize, det: &Detector,) -> Result<(Tensor, Vec<Letterbox>)> => { config_error_if!(det.is_training(), "the model is in training mode: call eval() or fuse() first"); let boxes = size.letterboxes(images, det)?; let input = letterbox_on_host(images, &boxes)?.to_device(det.device())?.to_dtype(det.dtype())?; Ok((input, boxes)) } => "Letterboxes images into one batch of this size on the model's device.";
+    pub(crate) fn to_image(d: &Detection, lb: &Letterbox) -> Detection => { let [x1, y1, x2, y2] = lb.unmap_xyxy([d.bbox.x1, d.bbox.y1, d.bbox.x2, d.bbox.y2]); Detection { bbox: Xyxy::new(x1, y1, x2, y2), ..*d } } => "A detection's box in the pixels of the original image, clipped to it.";
+);

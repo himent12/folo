@@ -45,15 +45,9 @@ pub_structs! {
 }
 
 impl Block {
-    /// Weight for a worker's contribution. Intermediate rounds cover equal numbers of
-    /// complete batches. The epoch reduction includes the uneven tail.
-    pub fn weight(&self, rank: usize, size: usize) -> f64 {
-        if self.batch != 0 {
-            1.0 / size as f64
-        } else {
-            shard_len(self.images, rank, size) as f64 / self.images as f64
-        }
-    }
+    crate::short_fns!(
+        pub fn weight(&self, rank: usize, size: usize) -> f64 => if self.batch != 0 { 1.0 / size as f64 } else { shard_len(self.images, rank, size) as f64 / self.images as f64 } => "Weight for a worker's contribution. Intermediate rounds cover equal numbers of\ncomplete batches. The epoch reduction includes the uneven tail.";
+    );
 }
 
 /// The synchronous operations a transport implements. On cancellation return promptly
@@ -88,28 +82,13 @@ fn shard_len(n: usize, rank: usize, size: usize) -> usize {
 }
 
 impl Swarm {
-    /// Validates group membership before starting a data loader or allocating a model.
-    pub fn new(rank: usize, size: usize, exchange: Arc<dyn Exchange>) -> Result<Self> {
-        config_error_if!(
-            !(2..=folo_api::MAX_SWARM_SIZE as usize).contains(&size) || rank >= size,
-            "invalid swarm rank {rank} or size {size}"
-        );
-        Ok(Self { rank, size, exchange })
-    }
-
-    short_fns!(
+    crate::short_fns!(
+        pub fn new(rank: usize, size: usize, exchange: Arc<dyn Exchange>) -> Result<Self> => { config_error_if!(!(2..=folo_api::MAX_SWARM_SIZE as usize).contains(&size) || rank >= size, "invalid swarm rank {rank} or size {size}"); Ok(Self { rank, size, exchange }) } => "Validates group membership before starting a data loader or allocating a model.";
         pub fn rank(&self) -> usize => self.rank => "This worker's zero-based rank.";
         pub fn size(&self) -> usize => self.size => "Number of workers, including the leader.";
         pub(super) fn images(&self, n: usize) -> usize => shard_len(n, self.rank, self.size) => "Number of sharded images assigned to this worker.";
+        pub(super) fn aborted_error(&self) -> Option<Error> => self.exchange.is_aborted().then(|| { Error::Failed(self.exchange.abort_reason().unwrap_or_else(|| "swarm aborted by peer failure".into()),) });
     );
-
-    pub(super) fn aborted_error(&self) -> Option<Error> {
-        self.exchange.is_aborted().then(|| {
-            Error::Failed(
-                self.exchange.abort_reason().unwrap_or_else(|| "swarm aborted by peer failure".into()),
-            )
-        })
-    }
 
     pub(super) fn validate(&self, cfg: &TrainConfig, n: usize, is_resume: bool) -> Result<()> {
         if n < self.size {
@@ -122,29 +101,15 @@ impl Swarm {
     }
 }
 
-/// A continuation must use the same data-parallel width as the saved schedule.
-/// A transfer with fresh optimizer state does not have this restriction.
-pub fn check_resume(train: &serde_json::Value, size: usize) -> Result<()> {
-    let saved = match train.get("swarm_size") {
-        Some(v) => v.as_u64().ok_or_else(|| Error::Config("invalid checkpoint swarm_size".into()))?,
-        None => 1,
-    };
-    config_error_if!(
-        saved != size as u64,
-        "this checkpoint needs {saved} worker(s), got {size}. Use the original swarm size or start a new run with its weights"
-    );
-    Ok(())
-}
+crate::short_fns!(
+    pub fn check_resume(train: &serde_json::Value, size: usize) -> Result<()> => { let saved = match train.get("swarm_size") { Some(v) => v.as_u64().ok_or_else(|| Error::Config("invalid checkpoint swarm_size".into()))?, None => 1, }; config_error_if!(saved != size as u64, "this checkpoint needs {saved} worker(s), got {size}. Use the original swarm size or start a new run with its weights"); Ok(()) } => "A continuation must use the same data-parallel width as the saved schedule.\nA transfer with fresh optimizer state does not have this restriction.";
+);
 
 impl Trainer {
-    pub(super) fn schedule_images(&self) -> usize {
-        self.loader.epoch_len().div_ceil(self.swarm.as_ref().map_or(1, Swarm::size))
-    }
-
-    pub(super) fn intermediate_sync_due(&self, completed: usize) -> bool {
-        let size = self.swarm.as_ref().expect("swarm").size;
-        intermediate_due(self.loader.epoch_len(), size, self.cfg.batch, self.accumulate, completed)
-    }
+    crate::short_fns!(
+        pub(super) fn schedule_images(&self) -> usize => self.loader.epoch_len().div_ceil(self.swarm.as_ref().map_or(1, Swarm::size));
+        pub(super) fn intermediate_sync_due(&self, completed: usize) -> bool => { let size = self.swarm.as_ref().expect("swarm").size; intermediate_due(self.loader.epoch_len(), size, self.cfg.batch, self.accumulate, completed) };
+    );
 
     /// Reduce the live model and its BatchNorm buffers between accumulation windows.
     /// At the end of the epoch also reconcile EMA, optimizer slots and reported losses.

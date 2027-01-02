@@ -71,16 +71,9 @@ impl Error {
             }
     }
 
-    /// Agent-facing error message capped at [`folo_api::codes::MAX_MESSAGE_CHARS`].
-    pub fn summary(&self) -> String {
-        let max = folo_api::codes::MAX_MESSAGE_CHARS;
-        if self.is_gpu_out_of_memory() {
-            let report = self.to_string();
-            let first = report.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
-            return folo_api::codes::cap(&format!("the GPU ran out of memory ({first})"), max);
-        }
-        folo_api::codes::cap(&self.to_string(), max)
-    }
+    crate::short_fns!(
+        pub fn summary(&self) -> String => { let max = folo_api::codes::MAX_MESSAGE_CHARS; if self.is_gpu_out_of_memory() { let report = self.to_string(); let first = report.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim(); return folo_api::codes::cap(&format!("the GPU ran out of memory ({first})"), max); } folo_api::codes::cap(&self.to_string(), max) } => "Agent-facing error message capped at [`folo_api::codes::MAX_MESSAGE_CHARS`].";
+    );
 
     /// A stable snake_case code (`folo_api::codes`, shared by docs/API.md, docs/CLI.md and docs/MCP.md).
     pub fn code(&self) -> &'static str {

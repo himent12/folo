@@ -28,24 +28,11 @@ fn checkpoint(path: &Path, averaged: bool, damaged: Option<&str>) {
     }
 }
 
-#[track_caller]
-fn refused<T>(result: Result<T>) -> String {
-    let error = result.err().expect("refused");
-    let message = error.summary();
-    assert_eq!(error.code(), "invalid_weights", "{message}");
-    assert!(message.contains("m.folo does not match its checksum: it is damaged"), "{message}");
-    message
-}
-
-fn taught_by(teachers: &[&Path]) -> TrainConfig {
-    let teachers: Vec<_> = teachers.iter().map(|path| path.display().to_string()).collect();
-    TrainConfig { distill: Some(DistillConfig::new(teachers.join(","))), ..small_cfg(OptimizerChoice::Sgd) }
-}
-
-fn from(path: &Path, load_ema: bool) -> (TrainConfig, TrainOptions) {
-    let cfg = TrainConfig { transfer_load_ema: load_ema, ..small_cfg(OptimizerChoice::Sgd) };
-    (cfg, TrainOptions { weights: Some(path.into()), ..TrainOptions::default() })
-}
+crate::short_fns!(
+    #[track_caller] fn refused<T>(result: Result<T>) -> String => { let error = result.err().expect("refused"); let message = error.summary(); assert_eq!(error.code(), "invalid_weights", "{message}"); assert!(message.contains("m.folo does not match its checksum: it is damaged"), "{message}"); message };
+    fn taught_by(teachers: &[&Path]) -> TrainConfig => { let teachers: Vec<_> = teachers.iter().map(|path| path.display().to_string()).collect(); TrainConfig { distill: Some(DistillConfig::new(teachers.join(","))), ..small_cfg(OptimizerChoice::Sgd) } };
+    fn from(path: &Path, load_ema: bool) -> (TrainConfig, TrainOptions) => { let cfg = TrainConfig { transfer_load_ema: load_ema, ..small_cfg(OptimizerChoice::Sgd) }; (cfg, TrainOptions { weights: Some(path.into()), ..TrainOptions::default() }) };
+);
 
 #[test]
 fn a_run_starts_only_from_whole_weights() {
