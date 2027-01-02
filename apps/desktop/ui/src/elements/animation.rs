@@ -73,44 +73,18 @@ pub trait AnimationExt {
 
 impl<E: IntoElement + 'static> AnimationExt for E {}
 
-/// An element being animated.
-pub struct AnimationElement<E> {
-    pub(crate) id: ElementId,
-    pub(crate) element: Option<E>,
-    pub(crate) animation: Animation,
-    pub(crate) animator: Box<dyn Fn(E, f32) -> E + 'static>,
-}
-
-/// An element whose opacity is animated by the window (`with_opacity_animation`).
-pub struct OpacityAnimationElement<E> {
-    id: ElementId,
-    element: Option<E>,
-    animation: Animation,
-    animator: Option<Box<dyn Fn(f32) -> f32>>,
-    start: Option<Instant>,
-    factor: f32,
-    done: bool,
+crate::pub_structs! {
+    /// An element being animated.
+    pub struct AnimationElement[E] { pub(crate) id: ElementId, pub(crate) element: Option<E>, pub(crate) animation: Animation, pub(crate) animator: Box<dyn Fn(E, f32) -> E + 'static>, }
+    /// An element whose opacity is animated by the window (`with_opacity_animation`).
+    pub struct OpacityAnimationElement[E] { id: ElementId, element: Option<E>, animation: Animation, animator: Option<Box<dyn Fn(f32) -> f32>>, start: Option<Instant>, factor: f32, done: bool, }
 }
 
 struct AnimationState {
     start: Instant,
 }
 
-fn animation_sample(
-    animation: &Animation,
-    global_id: Option<&GlobalElementId>,
-    window: &mut Window,
-    cx: &App,
-) -> (Instant, f32, bool) {
-    let global_id = global_id.expect("an animation element has an id");
-    let now = cx.background_executor().now();
-    let start = window.with_element_state(global_id, |state: Option<AnimationState>, _| {
-        let state = state.unwrap_or(AnimationState { start: now });
-        (state.start, state)
-    });
-    let (delta, done) = progress(animation, now.saturating_duration_since(start));
-    (start, delta, done)
-}
+crate::impl_fns! { fn animation_sample(animation: &Animation, global_id: Option<&GlobalElementId>, window: &mut Window, cx: &App,) -> (Instant, f32, bool) => { let global_id = global_id.expect("an animation element has an id"); let now = cx.background_executor().now(); let start = window.with_element_state(global_id, |state: Option<AnimationState>, _| { let state = state.unwrap_or(AnimationState { start: now }); (state.start, state) }); let (delta, done) = progress(animation, now.saturating_duration_since(start)); (start, delta, done) }; }
 
 impl_simple_element!(
     for (E: IntoElement + 'static) AnimationElement<E>,
@@ -150,25 +124,7 @@ impl_simple_element!(
     }
 );
 
-/// The eased progress of `animation` after `elapsed`, and whether it has finished.
-pub(crate) fn progress(animation: &Animation, elapsed: Duration) -> (f32, bool) {
-    let duration = animation.duration.as_secs_f32();
-    let (delta, done) = if !duration.is_finite() || duration <= 0.0 {
-        (1.0, true)
-    } else {
-        let d = elapsed.as_secs_f32() / duration;
-        if !d.is_finite() || d >= 1.0 {
-            if animation.oneshot {
-                (1.0, true)
-            } else if d.is_finite() {
-                (d % 1.0, false)
-            } else {
-                (0.0, false)
-            }
-        } else {
-            (d, false)
-        }
-    };
-    let eased = (animation.easing)(delta.clamp(0.0, 1.0));
-    (if eased.is_finite() { eased } else { 1.0 }, done)
+crate::impl_fns! {
+    /// The eased progress of `animation` after `elapsed`, and whether it has finished.
+    pub(crate) fn progress(animation: &Animation, elapsed: Duration) -> (f32, bool) => { let duration = animation.duration.as_secs_f32(); let (delta, done) = if !duration.is_finite() || duration <= 0.0 { (1.0, true) } else { let d = elapsed.as_secs_f32() / duration; if !d.is_finite() || d >= 1.0 { if animation.oneshot { (1.0, true) } else if d.is_finite() { (d % 1.0, false) } else { (0.0, false) } } else { (d, false) } }; let eased = (animation.easing)(delta.clamp(0.0, 1.0)); (if eased.is_finite() { eased } else { 1.0 }, done) };
 }

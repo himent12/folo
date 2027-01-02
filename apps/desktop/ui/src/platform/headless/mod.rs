@@ -156,22 +156,7 @@ impl PlatformWindow for HeadlessWindow {
     fn set_frame_appearance(&self, a: Option<WindowAppearance>) { self.state.frame_appearance.set(a); }
     fn update_ime_position(&self, _: Bounds<Pixels>) {}
     fn inserts_key_text(&self) -> bool { true }
-    fn present(&mut self, frame: &Framebuffer, damage: &[Bounds<DevicePixels>]) {
-        let mut presented = self.state.presented.borrow_mut();
-        if presented.width == frame.width && presented.height == frame.height {
-            for rect in damage {
-                if let Some(clamped) = clip_damage_rect(rect, frame.width, frame.height) {
-                    copy_damage_rect(&frame.pixels, &mut presented.pixels, frame.width, clamped);
-                }
-            }
-        } else {
-            presented.clone_from(frame);
-        }
-        drop(presented);
-        let mut last = self.state.last_damage.borrow_mut();
-        last.clear();
-        last.extend_from_slice(damage);
-    }
+    crate::impl_fns! { fn present(&mut self, frame: &Framebuffer, damage: &[Bounds<DevicePixels>]) => { let mut presented = self.state.presented.borrow_mut(); if presented.width == frame.width && presented.height == frame.height { for rect in damage { if let Some(clamped) = clip_damage_rect(rect, frame.width, frame.height) { copy_damage_rect(&frame.pixels, &mut presented.pixels, frame.width, clamped); } } } else { presented.clone_from(frame); } drop(presented); let mut last = self.state.last_damage.borrow_mut(); last.clear(); last.extend_from_slice(damage); }; }
 }
 
 pub(crate) fn text_backend(backend: TextBackend) -> Result<Arc<dyn PlatformTextSystem>> {
@@ -211,18 +196,11 @@ impl DispatcherState {
     crate::impl_fns! { fn has_due(&self) -> bool => self.delayed.iter().any(|(d, _)| *d <= self.now); }
 }
 
-struct Shared {
-    state: Mutex<DispatcherState>,
-    work: Condvar,
-    progress: Condvar,
-}
-
-/// A dispatcher whose main queue the test pumps, whose clock the test moves, and whose background jobs run
-/// on real threads.
-pub struct HeadlessDispatcher {
-    shared: Arc<Shared>,
-    main_thread: ThreadId,
-    idle_timeout: Mutex<Duration>,
+crate::pub_structs! {
+    struct Shared { state: Mutex<DispatcherState>, work: Condvar, progress: Condvar, }
+    /// A dispatcher whose main queue the test pumps, whose clock the test moves, and whose background jobs run
+    /// on real threads.
+    pub struct HeadlessDispatcher { shared: Arc<Shared>, main_thread: ThreadId, idle_timeout: Mutex<Duration>, }
 }
 
 impl Default for HeadlessDispatcher {
@@ -247,43 +225,7 @@ impl HeadlessDispatcher {
         pub fn run_until_held(&self, held: usize) -> bool => { let timeout = *self.idle_timeout.lock(); self.pump(timeout, |s, ran, timed_out| { if s.outstanding <= held { Some(ran) } else if timed_out && s.foreground.is_empty() { let n = s.outstanding; MutexGuard::unlocked(s, || { panic!("run_until_idle: {n} background job(s) still running after {timeout:?}") }); unreachable!() } else { None } }) };
         /// Pumps queued foreground work and due timers, waiting up to `timeout` for dispatcher progress.
         pub fn pump_progress(&self, timeout: Duration) -> bool => { let start = self.shared.state.lock().completed; self.pump(timeout, |s, ran, timed_out| { if ran || s.completed != start { Some(true) } else if s.outstanding == 0 || (timed_out && s.foreground.is_empty() && !s.has_due()) { Some(false) } else { None } }) };
-    }
-
-    fn pump(
-        &self,
-        timeout: Duration,
-        mut done: impl FnMut(&mut MutexGuard<'_, DispatcherState>, bool, bool) -> Option<bool>,
-    ) -> bool {
-        let (deadline, mut ran, mut timed_out) = (Instant::now() + timeout, false, false);
-        let mut s = self.shared.state.lock();
-        loop {
-            loop {
-                if let Some(msg) = s.panic.take() {
-                    MutexGuard::unlocked(&mut s, || panic!("a background job panicked: {msg}"));
-                }
-                let now = s.now;
-                let next = s.foreground.pop_front().or_else(|| {
-                    let (ix, _) = s
-                        .delayed
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, (d, _))| *d <= now)
-                        .min_by_key(|(ix, (d, _))| (*d, *ix))?;
-                    Some(s.delayed.remove(ix).1)
-                });
-                let Some(runnable) = next else { break };
-                MutexGuard::unlocked(&mut s, || runnable.run());
-                ran = true;
-                timed_out = false;
-            }
-            if let Some(result) = done(&mut s, ran, timed_out) {
-                return result;
-            }
-            timed_out = self.shared.progress.wait_until(&mut s, deadline).timed_out();
-        }
-    }
-
-    crate::impl_fns! {
+        fn pump(&self, timeout: Duration, mut done: impl FnMut(&mut MutexGuard<'_, DispatcherState>, bool, bool) -> Option<bool>,) -> bool => { let (deadline, mut ran, mut timed_out) = (Instant::now() + timeout, false, false); let mut s = self.shared.state.lock(); loop { loop { if let Some(msg) = s.panic.take() { MutexGuard::unlocked(&mut s, || panic!("a background job panicked: {msg}")); } let now = s.now; let next = s.foreground.pop_front().or_else(|| { let (ix, _) = s .delayed .iter() .enumerate() .filter(|(_, (d, _))| *d <= now) .min_by_key(|(ix, (d, _))| (*d, *ix))?; Some(s.delayed.remove(ix).1) }); let Some(runnable) = next else { break }; MutexGuard::unlocked(&mut s, || runnable.run()); ran = true; timed_out = false; }; if let Some(result) = done(&mut s, ran, timed_out) { return result; } timed_out = self.shared.progress.wait_until(&mut s, deadline).timed_out(); } };
         /// `advance_clock`, pumping with `run_until_held(held)`.
         pub fn advance_clock_held(&self, duration: Duration, held: usize) => { let target = self.shared.state.lock().now + duration; loop { self.run_until_held(held); let mut s = self.shared.state.lock(); match s.delayed.iter().map(|(d, _)| *d).filter(|d| *d <= target).min() { Some(due) => s.now = s.now.max(due), None => return s.now = target, } } };
         /// Stops the dispatcher, drops queued runnables, and lets pool threads exit.
@@ -305,31 +247,7 @@ impl PlatformDispatcher for HeadlessDispatcher {
     }
 }
 
-fn worker(shared: Arc<Shared>) {
-    let mut s = shared.state.lock();
-    loop {
-        if let Some(runnable) = s.background.pop_front() {
-            let result = MutexGuard::unlocked(&mut s, || catch_unwind(AssertUnwindSafe(|| runnable.run())));
-            s.outstanding -= 1;
-            s.completed = s.completed.wrapping_add(1);
-            if let Err(payload) = result {
-                s.panic.get_or_insert_with(|| panic_message(payload.as_ref()));
-            }
-            shared.progress.notify_all();
-            continue;
-        }
-        if s.shut_down {
-            return;
-        }
-        s.idle_workers += 1;
-        let timed_out = shared.work.wait_for(&mut s, WORKER_IDLE).timed_out();
-        s.idle_workers -= 1;
-        if timed_out && s.background.is_empty() {
-            return;
-        }
-    }
-}
-
 crate::impl_fns! {
+    fn worker(shared: Arc<Shared>) => { let mut s = shared.state.lock(); loop { if let Some(runnable) = s.background.pop_front() { let result = MutexGuard::unlocked(&mut s, || catch_unwind(AssertUnwindSafe(|| runnable.run()))); s.outstanding -= 1; s.completed = s.completed.wrapping_add(1); if let Err(payload) = result { s.panic.get_or_insert_with(|| panic_message(payload.as_ref())); } shared.progress.notify_all(); continue; }; if s.shut_down { return; } s.idle_workers += 1; let timed_out = shared.work.wait_for(&mut s, WORKER_IDLE).timed_out(); s.idle_workers -= 1; if timed_out && s.background.is_empty() { return; } } };
     fn panic_message(payload: &(dyn Any + Send)) -> String => payload .downcast_ref::<&str>() .map(|s| s.to_string()) .or_else(|| payload.downcast_ref::<String>().cloned()) .unwrap_or_else(|| "(non-string panic payload)".into());
 }

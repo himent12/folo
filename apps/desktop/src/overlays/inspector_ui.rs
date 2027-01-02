@@ -17,11 +17,7 @@ thread_local! {
     static STAGE_PANNED: Cell<bool> = const { Cell::new(false) };
 }
 
-pub(super) fn interrupt_stage_drag(was_dragging: bool) {
-    if was_dragging {
-        STAGE_PANNED.with(|p| p.set(true));
-    }
-}
+crate::impl_fns! { pub(super) fn interrupt_stage_drag(was_dragging: bool) => if was_dragging { STAGE_PANNED.with(|p| p.set(true)); }; }
 
 impl FoloApp {
     #[allow(clippy::too_many_arguments)]
@@ -578,23 +574,4 @@ impl FoloApp {
     }
 }
 
-fn inspector_key_hints(t: &Theme) -> El {
-    let rows: [(AnyElement, &'static str); 6] = [
-        (vstack(4.).pair(shortcut(t, &["←", "→"]), shortcut(t, &["PgUp", "PgDn"])).any(), "previous / next"),
-        (div().flex_gap(4.).pair(kbd(t, "Scroll"), shortcut(t, &["+", "−"])).any(), "zoom"),
-        (kbd(t, "0").any(), "fit"),
-        (shortcut(t, &["B", "L"]).any(), "boxes / labels"),
-        (kbd(t, "Click").any(), "zoom to label (again to fit)"),
-        (kbd(t, "Drag").any(), "pan (arrows too, when zoomed)"),
-    ];
-    vstack(6.)
-        .pad(12.)
-        .rule_t(t)
-        .children(rows.into_iter().map(|(keys, what)| {
-            div().row().pair(
-                div().w_fix(96.).row().flex_wrap().gap(px(4.)).child(keys),
-                sm_wrap(t.text_tertiary, what).grow(),
-            )
-        }))
-        .any()
-}
+crate::impl_fns! { fn inspector_key_hints(t: &Theme) -> El => { let rows: [(AnyElement, &'static str); 6] = [ (vstack(4.).pair(shortcut(t, &["←", "→"]), shortcut(t, &["PgUp", "PgDn"])).any(), "previous / next"), (div().flex_gap(4.).pair(kbd(t, "Scroll"), shortcut(t, &["+", "−"])).any(), "zoom"), (kbd(t, "0").any(), "fit"), (shortcut(t, &["B", "L"]).any(), "boxes / labels"), (kbd(t, "Click").any(), "zoom to label (again to fit)"), (kbd(t, "Drag").any(), "pan (arrows too, when zoomed)"), ]; vstack(6.) .pad(12.) .rule_t(t) .children(rows.into_iter().map(|(keys, what)| { div().row().pair( div().w_fix(96.).row().flex_wrap().gap(px(4.)).child(keys), sm_wrap(t.text_tertiary, what).grow(), ) })) .any() }; }

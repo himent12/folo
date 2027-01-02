@@ -14,9 +14,7 @@ use taffy::style::{Dimension, LengthPercentage, LengthPercentageAuto};
 #[derive(Default)]
 struct El(StyleRefinement);
 impl Styled for El {
-    fn style(&mut self) -> &mut StyleRefinement {
-        &mut self.0
-    }
+    folo_ui::impl_fns! { fn style(&mut self) -> &mut StyleRefinement => &mut self.0; }
 }
 impl FluentBuilder for El {}
 

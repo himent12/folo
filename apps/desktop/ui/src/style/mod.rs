@@ -34,30 +34,9 @@ pub enum ObjectFit {
 }
 
 impl ObjectFit {
-    /// Where an image of `image_size` lands inside `bounds`.
-    pub fn get_bounds(&self, bounds: Bounds<Pixels>, image_size: Size<DevicePixels>) -> Bounds<Pixels> {
-        let img = image_size.map(|d| Pixels::from(u32::from(d)));
-        let fit_w = || size(bounds.size.width, img.height * (bounds.size.width / img.width));
-        let fit_h = || size(img.width * (bounds.size.height / img.height), bounds.size.height);
-        let centered = |new_size: Size<Pixels>| Bounds {
-            origin: point(
-                bounds.origin.x + (bounds.size.width - new_size.width) / 2.0,
-                bounds.origin.y + (bounds.size.height - new_size.height) / 2.0,
-            ),
-            size: new_size,
-        };
-        let wider = bounds.size.width / bounds.size.height > img.width / img.height;
-        let fit = |by_h| centered(if by_h { fit_h() } else { fit_w() });
-        match self {
-            ObjectFit::Fill => bounds,
-            ObjectFit::Contain => fit(wider),
-            ObjectFit::Cover => fit(!wider),
-            ObjectFit::ScaleDown if img.width > bounds.size.width || img.height > bounds.size.height => {
-                fit(wider)
-            }
-            ObjectFit::ScaleDown => centered(img),
-            ObjectFit::None => Bounds { origin: bounds.origin, size: img },
-        }
+    crate::impl_fns! {
+        /// Where an image of `image_size` lands inside `bounds`.
+        pub fn get_bounds(&self, bounds: Bounds<Pixels>, image_size: Size<DevicePixels>) -> Bounds<Pixels> => { let img = image_size.map(|d| Pixels::from(u32::from(d))); let fit_w = || size(bounds.size.width, img.height * (bounds.size.width / img.width)); let fit_h = || size(img.width * (bounds.size.height / img.height), bounds.size.height); let centered = |new_size: Size<Pixels>| Bounds { origin: point( bounds.origin.x + (bounds.size.width - new_size.width) / 2.0, bounds.origin.y + (bounds.size.height - new_size.height) / 2.0, ), size: new_size, }; let wider = bounds.size.width / bounds.size.height > img.width / img.height; let fit = |by_h| centered(if by_h { fit_h() } else { fit_w() }); match self { ObjectFit::Fill => bounds, ObjectFit::Contain => fit(wider), ObjectFit::Cover => fit(!wider), ObjectFit::ScaleDown if img.width > bounds.size.width || img.height > bounds.size.height => { fit(wider) } ObjectFit::ScaleDown => centered(img), ObjectFit::None => Bounds { origin: bounds.origin, size: img }, } };
     }
 }
 

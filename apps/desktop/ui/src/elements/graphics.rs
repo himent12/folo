@@ -5,26 +5,17 @@ use super::{impl_interactive_element, paint_style};
 use crate::element::impl_simple_element;
 use crate::*;
 
-/// A canvas: `prepaint` runs with the laid-out bounds and returns a value `paint` gets.
-pub fn canvas<T>(
-    prepaint: impl 'static + FnOnce(Bounds<Pixels>, &mut Window, &mut App) -> T,
-    paint: impl 'static + FnOnce(Bounds<Pixels>, T, &mut Window, &mut App),
-) -> Canvas<T> {
-    Canvas {
-        prepaint: Some(Box::new(prepaint)),
-        paint: Some(Box::new(paint)),
-        style: StyleRefinement::default(),
-    }
+crate::impl_fns! {
+    /// A canvas: `prepaint` runs with the laid-out bounds and returns a value `paint` gets.
+    pub fn canvas[T](prepaint: impl 'static + FnOnce(Bounds<Pixels>, &mut Window, &mut App) -> T, paint: impl 'static + FnOnce(Bounds<Pixels>, T, &mut Window, &mut App),) -> Canvas<T> => Canvas { prepaint: Some(Box::new(prepaint)), paint: Some(Box::new(paint)), style: StyleRefinement::default(), };
 }
 
 pub(crate) type PrepaintFn<T> = Box<dyn FnOnce(Bounds<Pixels>, &mut Window, &mut App) -> T>;
 pub(crate) type PaintFn<T> = Box<dyn FnOnce(Bounds<Pixels>, T, &mut Window, &mut App)>;
 
-/// The canvas element.
-pub struct Canvas<T> {
-    pub(crate) prepaint: Option<PrepaintFn<T>>,
-    pub(crate) paint: Option<PaintFn<T>>,
-    pub(crate) style: StyleRefinement,
+crate::pub_structs! {
+    /// The canvas element.
+    pub struct Canvas[T] { pub(crate) prepaint: Option<PrepaintFn<T>>, pub(crate) paint: Option<PaintFn<T>>, pub(crate) style: StyleRefinement, }
 }
 
 impl<T> Styled for Canvas<T> {

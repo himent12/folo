@@ -22,31 +22,7 @@ impl Interactivity {
         #[inline(always)] fn with_style_scope<R>(bounds: Bounds<Pixels>, style: &Style, window: &mut Window, f: impl FnOnce(&mut Window) -> R) -> R => window.with_text_style_ref(style.text_style(), |window| window.with_content_mask(style.overflow_mask(bounds, window.rem_size()), f));
         #[inline(always)]
         fn cache_frame_style(&mut self, style: Style, clicked: Option<ElementClickedState>, window: &mut Window) => if window.drawing && let Ok(index) = u32::try_from(window.frame_styles.len()) { window.frame_styles.push(style); self.cached_style = Some(index); if let Some(c) = clicked && (c.is_clicked() || self.extras.is_some()) { self.extras_mut().cached_clicked = c; } } else { self.cached_style = None; };
-    }
-
-    #[inline(always)]
-    fn paint_styled(
-        bounds: Bounds<Pixels>,
-        style: &Style,
-        hitbox: Option<&Hitbox>,
-        window: &mut Window,
-        f: impl FnOnce(&mut Window),
-    ) {
-        window.with_element_opacity(style.opacity, |window| {
-            let paint = window.style_paint();
-            style.paint_before_children(bounds, &paint, &mut window.next_frame.scene);
-            Self::with_style_scope(bounds, style, window, |window| {
-                if let Some(hitbox) = hitbox
-                    && let Some(cursor) = style.mouse_cursor
-                    && window.active_drag.is_none()
-                {
-                    window.set_cursor_style(cursor, hitbox);
-                }
-                f(window);
-            });
-            let paint = window.style_paint();
-            style.paint_after_children(bounds, &paint, &mut window.next_frame.scene);
-        });
+        #[inline(always)] fn paint_styled(bounds: Bounds<Pixels>, style: &Style, hitbox: Option<&Hitbox>, window: &mut Window, f: impl FnOnce(&mut Window),) => { window.with_element_opacity(style.opacity, |window| { let paint = window.style_paint(); style.paint_before_children(bounds, &paint, &mut window.next_frame.scene); Self::with_style_scope(bounds, style, window, |window| { if let Some(hitbox) = hitbox && let Some(cursor) = style.mouse_cursor && window.active_drag.is_none() { window.set_cursor_style(cursor, hitbox); } f(window); }); let paint = window.style_paint(); style.paint_after_children(bounds, &paint, &mut window.next_frame.scene); }); };
     }
 
     /// Borrowed-style variant of [`Self::request_layout`]: computes the base+active style once and
@@ -111,32 +87,9 @@ impl Interactivity {
         })
     }
 
-    /// Runs `f` with the prepaint `Style` (reusing the cached style from `request_layout` when unchanged).
-    pub(crate) fn with_prepaint_style<R>(
-        &self,
-        global_id: Option<&GlobalElementId>,
-        window: &mut Window,
-        f: impl FnOnce(&Style, &Window) -> R,
-    ) -> R {
-        if global_id.is_none() && self.extras.is_none() {
-            if let Some(index) = self.cached_style_index(ElementClickedState::default(), window) {
-                return f(&window.frame_styles[index], window);
-            }
-            return f(&self.base_style(), window);
-        }
-        with_state(global_id, window, |element_state, window| {
-            let clicked = element_clicked_state(element_state.as_ref());
-            let result = if let Some(index) = self.cached_style_index(clicked, window) {
-                f(&window.frame_styles[index], window)
-            } else {
-                let style = self.compute_style_internal(None, element_state.as_ref(), window);
-                f(&style, window)
-            };
-            (result, element_state)
-        })
-    }
-
     crate::impl_fns! {
+        /// Runs `f` with the prepaint `Style` (reusing the cached style from `request_layout` when unchanged).
+        pub(crate) fn with_prepaint_style[R](&self, global_id: Option<&GlobalElementId>, window: &mut Window, f: impl FnOnce(&Style, &Window) -> R,) -> R => { if global_id.is_none() && self.extras.is_none() { if let Some(index) = self.cached_style_index(ElementClickedState::default(), window) { return f(&window.frame_styles[index], window); } return f(&self.base_style(), window); } with_state(global_id, window, |element_state, window| { let clicked = element_clicked_state(element_state.as_ref()); let result = if let Some(index) = self.cached_style_index(clicked, window) { f(&window.frame_styles[index], window) } else { let style = self.compute_style_internal(None, element_state.as_ref(), window); f(&style, window) }; (result, element_state) }) };
         fn needs_dispatch_node(&self) -> bool => self.extras.as_deref().is_some_and(|e| { e.tracked_focus_handle.is_some() || e.key_context.is_some() || !e.key_down_listeners.is_empty() || !e.action_listeners.is_empty() || !e.click_listeners.is_empty() });
         /// Pushes the dispatch node and focus id, inserts the hitbox, clamps the scroll offset, and
         /// prepaints children through `f`.
@@ -222,29 +175,7 @@ impl Interactivity {
         result
     }
 
-    fn should_insert_hitbox(&self, style: &Style) -> bool {
-        if style.mouse_cursor.is_some() {
-            return true;
-        }
-        let Some(e) = self.extras() else { return false };
-        e.hitbox_behavior != HitboxBehavior::Normal
-            || e.window_control.is_some()
-            || e.group.is_some()
-            || e.scroll_offset.is_some()
-            || e.tracked_focus_handle.is_some()
-            || e.hover_style.is_some()
-            || e.group_hover_style.is_some()
-            || e.active_style.is_some()
-            || e.group_active_style.is_some()
-            || e.hover_listener.is_some()
-            || !e.mouse_up_listeners.is_empty()
-            || !e.mouse_down_listeners.is_empty()
-            || !e.mouse_move_listeners.is_empty()
-            || !e.click_listeners.is_empty()
-            || !e.scroll_wheel_listeners.is_empty()
-            || !e.drop_listeners.is_empty()
-            || e.tooltip_builder.is_some()
-    }
+    crate::impl_fns! { fn should_insert_hitbox(&self, style: &Style) -> bool => { if style.mouse_cursor.is_some() { return true; } let Some(e) = self.extras() else { return false }; e.hitbox_behavior != HitboxBehavior::Normal || e.window_control.is_some() || e.group.is_some() || e.scroll_offset.is_some() || e.tracked_focus_handle.is_some() || e.hover_style.is_some() || e.group_hover_style.is_some() || e.active_style.is_some() || e.group_active_style.is_some() || e.hover_listener.is_some() || !e.mouse_up_listeners.is_empty() || !e.mouse_down_listeners.is_empty() || !e.mouse_move_listeners.is_empty() || !e.click_listeners.is_empty() || !e.scroll_wheel_listeners.is_empty() || !e.drop_listeners.is_empty() || e.tooltip_builder.is_some() }; }
 
     fn clamp_scroll_position(
         &mut self,
@@ -378,63 +309,9 @@ impl Interactivity {
         fn cached_style_index(&self, clicked: ElementClickedState, window: &Window) -> Option<usize> => { let cached_clicked = self.extras().map_or_else(ElementClickedState::default, |e| e.cached_clicked); self.cached_style.map(|i| i as usize).filter(|&i| window.drawing && clicked == cached_clicked && i < window.frame_styles.len()) };
         fn take_cached_style_index(&mut self, clicked: ElementClickedState, window: &Window) -> Option<usize> => { let index = self.cached_style_index(clicked, window); self.cached_style = None; index };
         fn apply_refinements(style: &mut Style, a: Option<&StyleRefinement>, b: Option<&StyleRefinement>) => for r in [a, b].into_iter().flatten() { style.refine(r); };
-    }
-
-    fn active_hover_refinements(
-        &self,
-        hitbox: Option<&Hitbox>,
-        window: &Window,
-    ) -> (Option<&StyleRefinement>, Option<&StyleRefinement>) {
-        let (Some(hitbox), Some(extras)) = (hitbox, self.extras()) else { return (None, None) };
-        if window.active_drag.is_some() {
-            return (None, None);
-        }
-        let group_hover = extras
-            .group_hover_style
-            .as_ref()
-            .filter(|g| window.group_hitboxes.get(&g.group).is_some_and(|id| id.is_hovered(window)))
-            .map(|g| g.style.as_ref());
-        let self_hover = extras.hover_style.as_deref().filter(|_| hitbox.is_hovered(window));
-        (group_hover, self_hover)
-    }
-
-    fn resolve_paint_style(
-        &self,
-        reused_index: Option<usize>,
-        clicked: ElementClickedState,
-        hitbox: Option<&Hitbox>,
-        element_state: Option<&InteractiveElementState>,
-        window: &mut Window,
-    ) -> Style {
-        let (group_hover, self_hover) = self.active_hover_refinements(hitbox, window);
-        if let Some(index) = reused_index
-            && (!clicked.is_clicked() || (group_hover.is_none() && self_hover.is_none()))
-        {
-            let mut style = std::mem::take(&mut window.frame_styles[index]);
-            Self::apply_refinements(&mut style, group_hover, self_hover);
-            return style;
-        }
-        self.compute_style_internal(hitbox, element_state, window)
-    }
-
-    fn compute_style_internal(
-        &self,
-        hitbox: Option<&Hitbox>,
-        element_state: Option<&InteractiveElementState>,
-        window: &Window,
-    ) -> Style {
-        let mut style = self.base_style();
-        let (group_hover, self_hover) = self.active_hover_refinements(hitbox, window);
-        Self::apply_refinements(&mut style, group_hover, self_hover);
-        if let Some(extras) = self.extras() {
-            let clicked = element_clicked_state(element_state);
-            Self::apply_refinements(
-                &mut style,
-                extras.group_active_style.as_ref().filter(|_| clicked.group).map(|g| g.style.as_ref()),
-                extras.active_style.as_deref().filter(|_| clicked.element),
-            );
-        }
-        style
+        fn active_hover_refinements(&self, hitbox: Option<&Hitbox>, window: &Window,) -> (Option<&StyleRefinement>, Option<&StyleRefinement>) => { let (Some(hitbox), Some(extras)) = (hitbox, self.extras()) else { return (None, None) }; if window.active_drag.is_some() { return (None, None); } let group_hover = extras .group_hover_style .as_ref() .filter(|g| window.group_hitboxes.get(&g.group).is_some_and(|id| id.is_hovered(window))) .map(|g| g.style.as_ref()); let self_hover = extras.hover_style.as_deref().filter(|_| hitbox.is_hovered(window)); (group_hover, self_hover) };
+        fn resolve_paint_style(&self, reused_index: Option<usize>, clicked: ElementClickedState, hitbox: Option<&Hitbox>, element_state: Option<&InteractiveElementState>, window: &mut Window,) -> Style => { let (group_hover, self_hover) = self.active_hover_refinements(hitbox, window); if let Some(index) = reused_index && (!clicked.is_clicked() || (group_hover.is_none() && self_hover.is_none())) { let mut style = std::mem::take(&mut window.frame_styles[index]); Self::apply_refinements(&mut style, group_hover, self_hover); return style; } self.compute_style_internal(hitbox, element_state, window) };
+        fn compute_style_internal(&self, hitbox: Option<&Hitbox>, element_state: Option<&InteractiveElementState>, window: &Window,) -> Style => { let mut style = self.base_style(); let (group_hover, self_hover) = self.active_hover_refinements(hitbox, window); Self::apply_refinements(&mut style, group_hover, self_hover); if let Some(extras) = self.extras() { let clicked = element_clicked_state(element_state); Self::apply_refinements( &mut style, extras.group_active_style.as_ref().filter(|_| clicked.group).map(|g| g.style.as_ref()), extras.active_style.as_deref().filter(|_| clicked.element), ); } style };
     }
 }
 

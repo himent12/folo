@@ -3,13 +3,7 @@
 use super::seg;
 use crate::api::Split;
 
-pub(super) fn episodes_path(id: &str, split: Option<Split>, offset: u64, limit: u64) -> String {
-    let mut path = format!("/world/datasets/{}/episodes?offset={offset}&limit={limit}", seg(id));
-    if let Some(s) = split {
-        path.push_str(&format!("&split={}", s.as_str()));
-    }
-    path
-}
+crate::impl_fns! { pub(super) fn episodes_path(id: &str, split: Option<Split>, offset: u64, limit: u64) -> String => { let mut path = format!("/world/datasets/{}/episodes?offset={offset}&limit={limit}", seg(id)); if let Some(s) = split { path.push_str(&format!("&split={}", s.as_str())); } path }; }
 
 #[cfg(test)]
 mod tests {
@@ -20,9 +14,7 @@ mod tests {
 
     const BASE_CFG_JSON: &str = r#"{"name":"arena-n","dataset_id":"wds_1","arch":"folo-world-n","epochs":10,"batch":16,"imgsz":64,"context_frames":4,"rollout_horizon":8,"denoise_steps":4,"solver":"euler","lr0":0.0003,"optimizer":"adamw","device":"auto","amp":false,"seed":42,"predict_reward":true,"predict_done":true}"#;
 
-    fn base_cfg() -> WorldTrainConfig {
-        serde_json::from_str(BASE_CFG_JSON).unwrap()
-    }
+    crate::impl_fns! { fn base_cfg() -> WorldTrainConfig => serde_json::from_str(BASE_CFG_JSON).unwrap(); }
 
     #[test]
     fn world_http_endpoints_hit_their_paths_and_decode() {

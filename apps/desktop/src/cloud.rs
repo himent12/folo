@@ -57,11 +57,7 @@ pub struct ConnectForm => fn new(id: u64, name: Entity<TextInput>) {
 }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum ConnectError {
-    Field(usize, String),
-    Dialog(ApiError),
-}
+crate::pub_enums! { #[derive(Clone, Debug, PartialEq)] pub enum ConnectError { Field(usize, String), Dialog(ApiError), } }
 
 crate::struct_defaults! {
 /// Confirmation dialog state for disconnecting a cloud provider or terminating an instance.
@@ -72,30 +68,11 @@ pub struct Confirm => fn new(id: String) {
 }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ComputeField {
-    RunOn,
-    Gpu,
-    StopAfter,
-    Retries,
-}
-
-/// Preselected offer: cheapest startable offer meeting `need` VRAM, else cheapest startable with max VRAM.
-pub fn pick_offer(offers: &[CloudOffer], need: Option<u64>) -> Option<&CloudOffer> {
-    let open = || offers.iter().filter(|o| o.availability != CloudAvailability::None);
-    let cheapest = |fits: &dyn Fn(&CloudOffer) -> bool| {
-        open()
-            .filter(|o| fits(o))
-            .min_by(|a, b| a.price_per_hour.unwrap_or(0.).total_cmp(&b.price_per_hour.unwrap_or(0.)))
-    };
-    let Some(need) = need else { return cheapest(&|_| true) };
-    cheapest(&|o| o.vram_bytes >= need).or_else(|| {
-        let most = open().map(|o| o.vram_bytes).max()?;
-        cheapest(&|o| o.vram_bytes == most)
-    })
-}
+crate::pub_enums! { #[derive(Clone, Copy, PartialEq, Eq, Debug)] pub enum ComputeField { RunOn, Gpu, StopAfter, Retries, } }
 
 crate::impl_fns! {
+    /// Preselected offer: cheapest startable offer meeting `need` VRAM, else cheapest startable with max VRAM.
+    pub fn pick_offer(offers: &[CloudOffer], need: Option<u64>) -> Option<&CloudOffer> => { let open = || offers.iter().filter(|o| o.availability != CloudAvailability::None); let cheapest = |fits: &dyn Fn(&CloudOffer) -> bool| { open() .filter(|o| fits(o)) .min_by(|a, b| a.price_per_hour.unwrap_or(0.).total_cmp(&b.price_per_hour.unwrap_or(0.))) }; let Some(need) = need else { return cheapest(&|_| true) }; cheapest(&|o| o.vram_bytes >= need).or_else(|| { let most = open().map(|o| o.vram_bytes).max()?; cheapest(&|o| o.vram_bytes == most) }) };
     /// GPU menu order: startable offers first, out-of-stock offers after.
     pub fn menu_order(offers: &[CloudOffer]) -> Vec<&CloudOffer> => { let none = |o: &&CloudOffer| o.availability == CloudAvailability::None; offers.iter().filter(|o| !none(o)).chain(offers.iter().filter(none)).collect() };
     /// Default `max_hours` from the high end of the estimate (`ceil(high * 1.5 + 0.5h)`, clamped `[1, MAX]`).
@@ -106,22 +83,7 @@ crate::impl_fns! {
     fn released_id(c: &RunCloud) -> Option<&String> => c.instance_id.as_ref().filter(|_| c.phase == CloudPhase::Released);
     pub fn form_compute(cloud: bool, run_on: Option<&str>, offer: Option<&str>, max_hours: f32,) -> Option<Compute> => { let (connection_id, offer_id) = (run_on?, offer?); cloud.then(|| Compute { connection_id: connection_id.into(), offer_id: offer_id.into(), max_hours, disk_gb: None, swarm_size: 1, }) };
     pub fn compute_error_field(e: &ApiError) -> Option<ComputeField> => match e.code.as_str() { "offer_not_found" | "cloud_refused" => Some(ComputeField::Gpu), "connection_not_found" => Some(ComputeField::RunOn), "invalid_config" if e.message.contains("max_hours") => Some(ComputeField::StopAfter), "invalid_config" if e.message.contains("max_preempt_retries") => Some(ComputeField::Retries), _ => None, };
-}
-
-pub fn connect_error(provider: &CloudProvider, e: ApiError) -> ConnectError {
-    match (e.code.as_str(), provider.fields.iter().position(|f| f.secret)) {
-        ("cloud_auth_failed", Some(i)) => {
-            let label = &provider.fields[i].label;
-            let what = if label.to_lowercase().ends_with("key") { "key".into() } else { in_sentence(label) };
-            ConnectError::Field(i, format!("{} rejected this {what}.", provider.name))
-        }
-        ("invalid_body", _) => field_named(&provider.fields, &e.message)
-            .map_or(ConnectError::Dialog(e.clone()), |i| ConnectError::Field(i, e.message)),
-        _ => ConnectError::Dialog(e),
-    }
-}
-
-crate::impl_fns! {
+    pub fn connect_error(provider: &CloudProvider, e: ApiError) -> ConnectError => match (e.code.as_str(), provider.fields.iter().position(|f| f.secret)) { ("cloud_auth_failed", Some(i)) => { let label = &provider.fields[i].label; let what = if label.to_lowercase().ends_with("key") { "key".into() } else { in_sentence(label) }; ConnectError::Field(i, format!("{} rejected this {what}.", provider.name)) } ("invalid_body", _) => field_named(&provider.fields, &e.message) .map_or(ConnectError::Dialog(e.clone()), |i| ConnectError::Field(i, e.message)), _ => ConnectError::Dialog(e), };
     /// Lowercase a leading capitalized word while preserving initialisms ("API key", "token").
     pub fn in_sentence(label: &str) -> String => { let mut chars = label.chars(); match (chars.next(), chars.next()) { (Some(a), Some(b)) if a.is_uppercase() && b.is_lowercase() => { a.to_lowercase().chain(label.chars().skip(1)).collect() } _ => label.to_string(), } };
 }
@@ -146,95 +108,14 @@ impl FoloApp {
         pub fn ask_disconnect(&mut self, id: String, window: &mut Window, cx: &mut Cx<'_>) => self.ask_confirm(|c| &mut c.disconnect, id, "cd-cancel", window, cx);
         pub fn ask_terminate(&mut self, id: String, window: &mut Window, cx: &mut Cx<'_>) => self.ask_confirm(|c| &mut c.terminate, id, "ct-cancel", window, cx);
         pub fn close_confirm(&mut self, window: &mut Window, cx: &mut Cx<'_>) => { (self.cloud.disconnect, self.cloud.terminate) = (None, None); self.restore_focus(window); cx.notify(); };
-    }
-
-    /// List and SSE summaries omit the configured retry budget. Refresh from detail on transitions.
-    pub fn ensure_run_preemption(&mut self, r: &Run, cx: &mut Cx<'_>) {
-        let Some(c) = &r.cloud else { return };
-        if c.provider == "remote" || !self.store.has_feature(SPOT_RESUME) {
-            return;
-        }
-        let key = (r.id.clone(), r.status, c.phase, c.instance_id.clone());
-        if self.cloud.preemption_key.as_ref() == Some(&key) && !self.cloud.preemption.needs_fetch() {
-            return;
-        }
-        let id = r.id.clone();
-        self.cloud.preemption_key = Some(key);
-        self.cloud.preemption_seq += 1;
-        let seq = self.cloud.preemption_seq;
-        self.cloud.preemption = Load::Loading;
-        self.fetch(
-            cx,
-            move |api| api.run_preemption(&id),
-            move |this, result, _| {
-                if this.cloud.preemption_seq == seq {
-                    this.cloud.preemption = result.into();
-                }
-            },
-        );
-    }
-
-    crate::impl_fns! {
+        /// List and SSE summaries omit the configured retry budget. Refresh from detail on transitions.
+        pub fn ensure_run_preemption(&mut self, r: &Run, cx: &mut Cx<'_>) => { let Some(c) = &r.cloud else { return }; if c.provider == "remote" || !self.store.has_feature(SPOT_RESUME) { return; } let key = (r.id.clone(), r.status, c.phase, c.instance_id.clone()); if self.cloud.preemption_key.as_ref() == Some(&key) && !self.cloud.preemption.needs_fetch() { return; } let id = r.id.clone(); self.cloud.preemption_key = Some(key); self.cloud.preemption_seq += 1; let seq = self.cloud.preemption_seq; self.cloud.preemption = Load::Loading; self.fetch( cx, move |api| api.run_preemption(&id), move |this, result, _| { if this.cloud.preemption_seq == seq { this.cloud.preemption = result.into(); } }, ); };
         pub fn ensure_cloud(&mut self, cx: &mut Cx<'_>) => { if !self.cloud_on() { return; }; if self.cloud.providers.needs_fetch() { self.cloud.providers = Load::Loading; self.fetch(cx, |api| api.cloud_providers(), |this, r, _| this.cloud.providers = r.into()); }; if self.cloud.connections.needs_fetch() { self.load_connections(cx); }; if self.cloud.instances.needs_fetch() { self.cloud.instances = Load::Loading; self.refresh_instances(cx); } };
         pub fn retry_cloud(&mut self, cx: &mut Cx<'_>) => { self.cloud.providers.reset_failed(); self.cloud.connections.reset_failed(); self.cloud.instances.reset_failed(); let refresh_failed = std::mem::take(&mut self.cloud.instances_failed) && self.cloud.instances.ready().is_some(); self.ensure_cloud(cx); if refresh_failed && self.cloud_on() { self.refresh_instances(cx); } cx.notify(); };
-    }
-
-    /// An empty ledger can gain an unconfirmed charge from another client between polls.
-    /// Keep Overview current without queueing requests behind a slow server.
-    pub(crate) fn poll_cloud_status(&mut self, retry_background: bool, cx: &mut Cx<'_>) {
-        if self.hold_loading || self.store.unreachable() || !self.cloud_on() {
-            return;
-        }
-        if !self.cloud.instances_pending
-            && (self.route == Route::Overview
-                || self.instance_alive()
-                || self.instances_missing()
-                || (retry_background && self.cloud.instances.error().is_some()))
-        {
-            self.refresh_instances(cx);
-        }
-        if matches!(self.route, Route::Run(_)) && self.cloud.preemption.error().is_some() {
-            self.cloud.preemption = Load::Idle;
-            cx.notify();
-        }
-    }
-
-    pub fn refresh_instances(&mut self, cx: &mut Cx<'_>) {
-        let covered = self.run_instance_ids();
-        self.cloud.instances_pending = true;
-        self.cloud.instances_seq += 1;
-        let seq = self.cloud.instances_seq;
-        self.fetch(
-            cx,
-            |api| api.cloud_instances(),
-            move |this, r, _| {
-                if seq == this.cloud.instances_seq {
-                    this.cloud.instances_pending = false;
-                }
-                if seq <= this.cloud.instances_shown {
-                    return;
-                }
-                match r {
-                    Ok(list) => {
-                        (
-                            this.cloud.instances,
-                            this.cloud.instances_shown,
-                            this.cloud.asked_for,
-                            this.cloud.instances_failed,
-                        ) = (Load::Ready(list), seq, covered.into_iter().collect(), false);
-                    }
-                    Err(e) => {
-                        this.cloud.instances_failed = true;
-                        if this.cloud.instances.ready().is_none() {
-                            this.cloud.instances = Load::Failed(e);
-                        }
-                    }
-                }
-            },
-        );
-    }
-
-    crate::impl_fns! {
+        /// An empty ledger can gain an unconfirmed charge from another client between polls.
+        /// Keep Overview current without queueing requests behind a slow server.
+        pub(crate) fn poll_cloud_status(&mut self, retry_background: bool, cx: &mut Cx<'_>) => { if self.hold_loading || self.store.unreachable() || !self.cloud_on() { return; }; if !self.cloud.instances_pending && (self.route == Route::Overview || self.instance_alive() || self.instances_missing() || (retry_background && self.cloud.instances.error().is_some())) { self.refresh_instances(cx); }; if matches!(self.route, Route::Run(_)) && self.cloud.preemption.error().is_some() { self.cloud.preemption = Load::Idle; cx.notify(); } };
+        pub fn refresh_instances(&mut self, cx: &mut Cx<'_>) => { let covered = self.run_instance_ids(); self.cloud.instances_pending = true; self.cloud.instances_seq += 1; let seq = self.cloud.instances_seq; self.fetch( cx, |api| api.cloud_instances(), move |this, r, _| { if seq == this.cloud.instances_seq { this.cloud.instances_pending = false; }; if seq <= this.cloud.instances_shown { return; } match r { Ok(list) => { ( this.cloud.instances, this.cloud.instances_shown, this.cloud.asked_for, this.cloud.instances_failed, ) = (Load::Ready(list), seq, covered.into_iter().collect(), false); } Err(e) => { this.cloud.instances_failed = true; if this.cloud.instances.ready().is_none() { this.cloud.instances = Load::Failed(e); } } } }, ); };
         fn run_instance_ids(&self) -> Vec<String> => self.store .runs .ready() .into_iter() .flatten() .filter_map(|r| r.cloud.as_ref()?.instance_id.clone()) .chain( self.world .runs .ready() .into_iter() .flat_map(|l| l.runs.iter()) .filter_map(|r| r.cloud.as_ref()?.instance_id.clone()), ) .collect();
         pub fn reload_cloud(&mut self) => { if !self.cloud.connections.is_loading() { self.cloud.connections = Load::Idle; }; if !self.cloud.instances.is_loading() { self.cloud.instances = Load::Idle; } };
         pub fn instances_missing(&self) -> bool => { let Some(list) = self.cloud.instances.ready() else { return false }; self.run_instance_ids() .iter() .any(|id| !list.iter().any(|i| &i.id == id) && !self.cloud.asked_for.contains(id)) };
@@ -280,73 +161,9 @@ impl FoloApp {
     crate::impl_fns! {
         fn compute_falls_back(&mut self, why: &str) => if let Some(f) = self.new_run.as_mut() { (f.run_on, f.offer, f.want_offer) = (None, None, None); f.swarm_size = 1; f.note = Some(format!("{why}: this run trains on this machine. Run on picks another.")); };
         pub fn cloud_device(&self, r: &Run, c: &RunCloud) -> String => { let width = r.config.compute.as_ref().map_or(1, |v| v.swarm_size); let dev = if width > 1 || r.device.is_empty() || r.device.starts_with(&format!("{} at ", c.offer.gpu)) { &c.offer.gpu } else { &r.device }; let count = if width > 1 { format!("{width} × ") } else { String::new() }; format!("{} · {count}{}", self.provider_name(&c.provider), crate::ui::device_label(dev)) };
-    }
-
-    pub fn check_connection(&mut self, id: String, cx: &mut Cx<'_>) {
-        if !self.cloud.checking.insert(id.clone()) {
-            return;
-        }
-        cx.notify();
-        let key = id.clone();
-        self.fetch(
-            cx,
-            move |api| api.check_cloud(&id),
-            move |this, r, cx| {
-                this.cloud.checking.remove(&key);
-                match r {
-                    Ok(c) => {
-                        if let Some(slot) = this
-                            .cloud
-                            .connections
-                            .ready_mut()
-                            .and_then(|l| l.iter_mut().find(|x| x.id == c.id))
-                        {
-                            *slot = c;
-                        }
-                        this.cloud.offers.remove(&key);
-                    }
-                    Err(e) => this.toast_detail(Tone::Danger, "Couldn't check the connection", e.message, cx),
-                }
-            },
-        );
-    }
-
-    pub fn open_connect(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
-        if self.modal_open() || self.cloud.providers.ready().is_none_or(|p| p.is_empty()) {
-            return;
-        }
-        self.remember_focus(window, cx);
-        self.cloud.connect_seq += 1;
-        let name = cx.new(|cx| TextInput::new("", cx));
-        self.cloud.connect = Some(ConnectForm::new(self.cloud.connect_seq, name));
-        self.set_connect_provider(0, cx);
-        if let Some(first) = self.cloud.connect.as_ref().and_then(|f| f.fields.first()) {
-            window.focus(&first.read(cx).focus_handle(cx));
-        }
-        cx.notify();
-    }
-
-    pub fn set_connect_provider(&mut self, i: usize, cx: &mut Cx<'_>) {
-        if self.cloud.connect.as_ref().is_some_and(|f| f.submitting) {
-            return;
-        }
-        let Some(p) = self.cloud.providers.ready().and_then(|ps| ps.get(i)).cloned() else { return };
-        let fields = p
-            .fields
-            .iter()
-            .map(|f| {
-                cx.new(|cx| {
-                    let input = TextInput::new(f.placeholder.clone().unwrap_or_default(), cx);
-                    if f.secret { input.masked() } else { input }
-                })
-            })
-            .collect();
-        let name = cx.new(|cx| TextInput::new(p.name.clone(), cx));
-        if let Some(form) = self.cloud.connect.as_mut() {
-            form.show_command = false;
-            (form.provider, form.fields, form.name, form.error) = (i, fields, name, None);
-        }
-        cx.notify();
+        pub fn check_connection(&mut self, id: String, cx: &mut Cx<'_>) => { if !self.cloud.checking.insert(id.clone()) { return; } cx.notify(); let key = id.clone(); self.fetch( cx, move |api| api.check_cloud(&id), move |this, r, cx| { this.cloud.checking.remove(&key); match r { Ok(c) => { if let Some(slot) = this .cloud .connections .ready_mut() .and_then(|l| l.iter_mut().find(|x| x.id == c.id)) { *slot = c; } this.cloud.offers.remove(&key); } Err(e) => this.toast_detail(Tone::Danger, "Couldn't check the connection", e.message, cx), } }, ); };
+        pub fn open_connect(&mut self, window: &mut Window, cx: &mut Cx<'_>) => { if self.modal_open() || self.cloud.providers.ready().is_none_or(|p| p.is_empty()) { return; } self.remember_focus(window, cx); self.cloud.connect_seq += 1; let name = cx.new(|cx| TextInput::new("", cx)); self.cloud.connect = Some(ConnectForm::new(self.cloud.connect_seq, name)); self.set_connect_provider(0, cx); if let Some(first) = self.cloud.connect.as_ref().and_then(|f| f.fields.first()) { window.focus(&first.read(cx).focus_handle(cx)); } cx.notify(); };
+        pub fn set_connect_provider(&mut self, i: usize, cx: &mut Cx<'_>) => { if self.cloud.connect.as_ref().is_some_and(|f| f.submitting) { return; } let Some(p) = self.cloud.providers.ready().and_then(|ps| ps.get(i)).cloned() else { return }; let fields = p .fields .iter() .map(|f| { cx.new(|cx| { let input = TextInput::new(f.placeholder.clone().unwrap_or_default(), cx); if f.secret { input.masked() } else { input } }) }) .collect(); let name = cx.new(|cx| TextInput::new(p.name.clone(), cx)); if let Some(form) = self.cloud.connect.as_mut() { form.show_command = false; (form.provider, form.fields, form.name, form.error) = (i, fields, name, None); } cx.notify(); };
     }
 
     pub fn submit_connect(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
@@ -406,74 +223,13 @@ impl FoloApp {
 
     crate::impl_fns! {
         fn ask_confirm(&mut self, slot: fn(&mut CloudState) -> &mut Option<Confirm>, id: String, cancel_key: &'static str, w: &mut Window, cx: &mut Cx<'_>,) => { self.remember_focus(w, cx); *slot(&mut self.cloud) = Some(Confirm::new(id)); w.focus(&self.fh(cancel_key, cx)); cx.notify(); };
-    }
-
-    fn run_confirm<T: Send + 'static>(
-        &mut self,
-        slot: fn(&mut CloudState) -> &mut Option<Confirm>,
-        cx: &mut Context<Self>,
-        call: impl FnOnce(&dyn Backend, &str) -> ApiResult<T> + Send + 'static,
-        on_ok: impl FnOnce(&mut Self, &str, T, &mut Context<Self>) + 'static,
-    ) {
-        let Some(c) = slot(&mut self.cloud).as_mut().filter(|c| !c.busy) else { return };
-        (c.busy, c.error) = (true, None);
-        let (id, call_id) = (c.id.clone(), c.id.clone());
-        cx.notify();
-        self.fetch(
-            cx,
-            move |api| call(api, &call_id),
-            move |this, r, cx| match r {
-                Ok(val) => {
-                    if slot(&mut this.cloud).as_ref().is_some_and(|c| c.id == id) {
-                        *slot(&mut this.cloud) = None;
-                        this.restore_pending = true;
-                    }
-                    on_ok(this, &id, val, cx);
-                }
-                Err(e) => {
-                    if let Some(c) = slot(&mut this.cloud).as_mut().filter(|c| c.id == id) {
-                        (c.busy, c.error) = (false, Some(e));
-                    } else {
-                        this.toast(Tone::Danger, e.message, e.hint.map(Into::into), cx);
-                    }
-                }
-            },
-        );
-    }
-
-    crate::impl_fns! {
+        fn run_confirm[T: Send + 'static](&mut self, slot: fn(&mut CloudState) -> &mut Option<Confirm>, cx: &mut Context<Self>, call: impl FnOnce(&dyn Backend, &str) -> ApiResult<T> + Send + 'static, on_ok: impl FnOnce(&mut Self, &str, T, &mut Context<Self>) + 'static,) => { let Some(c) = slot(&mut self.cloud).as_mut().filter(|c| !c.busy) else { return }; (c.busy, c.error) = (true, None); let (id, call_id) = (c.id.clone(), c.id.clone()); cx.notify(); self.fetch( cx, move |api| call(api, &call_id), move |this, r, cx| match r { Ok(val) => { if slot(&mut this.cloud).as_ref().is_some_and(|c| c.id == id) { *slot(&mut this.cloud) = None; this.restore_pending = true; } on_ok(this, &id, val, cx); } Err(e) => { if let Some(c) = slot(&mut this.cloud).as_mut().filter(|c| c.id == id) { (c.busy, c.error) = (false, Some(e)); } else { this.toast(Tone::Danger, e.message, e.hint.map(Into::into), cx); } } }, ); };
         pub fn disconnect(&mut self, cx: &mut Cx<'_>) => { let name = self .cloud .disconnect .as_ref() .map(|c| self.connection(&c.id).map_or(c.id.clone(), |x| x.name.clone())) .unwrap_or_default(); self.run_confirm( |c| &mut c.disconnect, cx, |api, id| api.disconnect_cloud(id), move |this, id, (), cx| { if let Some(list) = this.cloud.connections.ready_mut() { list.retain(|c| c.id != id); } this.cloud.offers.remove(id); this.toast(Tone::Neutral, format!("Disconnected {name}"), None, cx); }, ); };
-    }
-
-    pub fn terminate(&mut self, cx: &mut Cx<'_>) {
-        self.run_confirm(
-            |c| &mut c.terminate,
-            cx,
-            |api, id| api.terminate_instance(id),
-            |this, _, inst, cx| {
-                let verb = if inst.status.is_alive() { "Terminating" } else { "Terminated" };
-                let title =
-                    format!("{verb} the {} at {}", inst.offer.gpu, this.provider_name(&inst.provider));
-                if let Some(slot) =
-                    this.cloud.instances.ready_mut().and_then(|l| l.iter_mut().find(|i| i.id == inst.id))
-                {
-                    *slot = inst;
-                }
-                this.toast(Tone::Neutral, title, None, cx);
-                this.refresh_runs(cx);
-            },
-        );
+        pub fn terminate(&mut self, cx: &mut Cx<'_>) => { self.run_confirm( |c| &mut c.terminate, cx, |api, id| api.terminate_instance(id), |this, _, inst, cx| { let verb = if inst.status.is_alive() { "Terminating" } else { "Terminated" }; let title = format!("{verb} the {} at {}", inst.offer.gpu, this.provider_name(&inst.provider)); if let Some(slot) = this.cloud.instances.ready_mut().and_then(|l| l.iter_mut().find(|i| i.id == inst.id)) { *slot = inst; } this.toast(Tone::Neutral, title, None, cx); this.refresh_runs(cx); }, ); };
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PhaseState {
-    Done,
-    Now,
-    Next,
-    Failed,
-    Skipped,
-}
+crate::pub_enums! { #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum PhaseState { Done, Now, Next, Failed, Skipped, } }
 
 /// Phase progression for a cloud run panel, matching Studio's `phaseStates`.
 pub fn phase_states(c: &RunCloud, r: &Run, unconfirmed: bool) -> Vec<(CloudPhase, PhaseState)> {
@@ -527,33 +283,7 @@ pub fn phase_states(c: &RunCloud, r: &Run, unconfirmed: bool) -> Vec<(CloudPhase
         .collect()
 }
 
-pub fn panel_warning(
-    c: &RunCloud,
-    unconfirmed: bool,
-    unknown: bool,
-    now: i64,
-) -> Option<(&'static str, String, bool)> {
-    if let Some(since) = c.unanswered_since.as_deref().and_then(time::parse) {
-        Some((
-            "icons/wifi-off.svg",
-            format!(
-                "The worker has not answered since {}. FOLO keeps asking; the run may still be training or waiting there.",
-                time::local_deadline(since, now)
-            ),
-            false,
-        ))
-    } else if unconfirmed {
-        Some((
-            "icons/triangle-alert.svg",
-            "Termination not confirmed: the instance may still be billed.".into(),
-            true,
-        ))
-    } else if unknown {
-        Some(("icons/triangle-alert.svg", "Could not check that the instance is terminated.".into(), true))
-    } else {
-        None
-    }
-}
+crate::impl_fns! { pub fn panel_warning(c: &RunCloud, unconfirmed: bool, unknown: bool, now: i64,) -> Option<(&'static str, String, bool)> => if let Some(since) = c.unanswered_since.as_deref().and_then(time::parse) { Some(( "icons/wifi-off.svg", format!( "The worker has not answered since {}. FOLO keeps asking; the run may still be training or waiting there.", time::local_deadline(since, now) ), false, )) } else if unconfirmed { Some(( "icons/triangle-alert.svg", "Termination not confirmed: the instance may still be billed.".into(), true, )) } else if unknown { Some(("icons/triangle-alert.svg", "Could not check that the instance is terminated.".into(), true)) } else { None }; }
 
 pub fn panel_cost(c: &RunCloud, instance: Option<&CloudInstance>, unknown: bool) -> String {
     if c.provider == "colab" {

@@ -67,48 +67,10 @@ crate::impl_fns! {
     fn parse_number(args: &[String], name: &str, default: f32) -> Result<f32> => match flag_value(args, name)? { None => Ok(default), Some(v) => v.parse().with_context(|| format!("{name} {v}")) };
     fn scroll_step(index: usize) -> f32 => if (index / 5).is_multiple_of(2) { -40.0 } else { 40.0 };
     fn shaped_lines(harness: &HeadlessApp, window: crate::AnyWindowHandle) -> usize => match harness.app.borrow().windows.get(&window.id) { Some(Some(w)) => w.text_system.shaped_line_count(), _ => 0 };
-}
-
-/// Reads a flag's value from `args` (program name first), failing closed on missing/empty values.
-fn flag_value<'a>(args: &'a [String], name: &str) -> Result<Option<&'a str>> {
-    let rest = args.get(1..).unwrap_or(&[]);
-    let mut found = None;
-    for (i, arg) in rest.iter().enumerate() {
-        if arg != name {
-            continue;
-        }
-        match rest.get(i + 1).map(String::as_str) {
-            None => return Err(anyhow!("{name}: missing its value")),
-            Some("") => return Err(anyhow!("{name}: value cannot be empty")),
-            Some(v) if v.starts_with("--") => return Err(anyhow!("{name}: missing its value (got `{v}`)")),
-            Some(v) => {
-                found.get_or_insert(v);
-            }
-        }
-    }
-    Ok(found)
-}
-
-/// Parses `--width`, `--height`, `--scale`, and `--text`, validating finite/renderable bounds up front.
-fn parse_headless_options(args: &[String]) -> Result<HeadlessOptions> {
-    let text = match flag_value(args, "--text")? {
-        None | Some("native") => TextBackend::Native,
-        Some("portable") => TextBackend::Portable,
-        Some(other) => return Err(anyhow!("--text {other}: expected `native` or `portable`")),
-    };
-    let scale = parse_number(args, "--scale", 1.0)?;
-    let (width, height) = (parse_number(args, "--width", 1280.0)?, parse_number(args, "--height", 800.0)?);
-    anyhow::ensure!(scale > 0.0 && scale <= 8.0, "--scale {scale}: expected more than 0 and at most 8");
-    for (name, v) in [("--width", width), ("--height", height)] {
-        let device = (v * scale).round();
-        anyhow::ensure!(
-            v >= 1.0 && (1.0..=MAX_SIDE).contains(&device),
-            "{name} {v}: expected {} to {} px at --scale {scale}",
-            (0.5 / scale).ceil().max(1.0),
-            (MAX_SIDE / scale).floor()
-        );
-    }
-    Ok(HeadlessOptions { size: size(px(width), px(height)), scale_factor: scale, text })
+    /// Reads a flag's value from `args` (program name first), failing closed on missing/empty values.
+    fn flag_value['a](args: &'a [String], name: &str) -> Result<Option<&'a str>> => { let rest = args.get(1..).unwrap_or(&[]); let mut found = None; for (i, arg) in rest.iter().enumerate() { if arg != name { continue; } match rest.get(i + 1).map(String::as_str) { None => return Err(anyhow!("{name}: missing its value")), Some("") => return Err(anyhow!("{name}: value cannot be empty")), Some(v) if v.starts_with("--") => return Err(anyhow!("{name}: missing its value (got `{v}`)")), Some(v) => { found.get_or_insert(v); } } } Ok(found) };
+    /// Parses `--width`, `--height`, `--scale`, and `--text`, validating finite/renderable bounds up front.
+    fn parse_headless_options(args: &[String]) -> Result<HeadlessOptions> => { let text = match flag_value(args, "--text")? { None | Some("native") => TextBackend::Native, Some("portable") => TextBackend::Portable, Some(other) => return Err(anyhow!("--text {other}: expected `native` or `portable`")), }; let scale = parse_number(args, "--scale", 1.0)?; let (width, height) = (parse_number(args, "--width", 1280.0)?, parse_number(args, "--height", 800.0)?); anyhow::ensure!(scale > 0.0 && scale <= 8.0, "--scale {scale}: expected more than 0 and at most 8"); for (name, v) in [("--width", width), ("--height", height)] { let device = (v * scale).round(); anyhow::ensure!( v >= 1.0 && (1.0..=MAX_SIDE).contains(&device), "{name} {v}: expected {} to {} px at --scale {scale}", (0.5 / scale).ceil().max(1.0), (MAX_SIDE / scale).floor() ); } Ok(HeadlessOptions { size: size(px(width), px(height)), scale_factor: scale, text }) };
 }
 
 enum HeadlessArgs {
@@ -159,81 +121,23 @@ pub(crate) enum HeadlessRun {
 }
 
 impl HeadlessRun {
-    pub(crate) fn from_args(args: &[String]) -> Result<Option<(Rc<AppCell>, Self)>> {
-        let Some(parsed) = HeadlessArgs::parse(args)? else { return Ok(None) };
-        let (flag, options) = match &parsed {
-            HeadlessArgs::Shot { options, .. } => ("--shot", *options),
-            HeadlessArgs::Bench { options, .. } => ("--bench-frames", *options),
-        };
-        let platform = Rc::new(HeadlessPlatform::try_from_options(options).context(flag)?);
-        let app = App::new_app(platform.clone(), Arc::new(()));
-        let run = match parsed {
-            HeadlessArgs::Shot { path, settle_time, .. } => Self::Shot { path, platform, settle_time },
-            HeadlessArgs::Bench { frames, options } => Self::Bench { frames, options, platform },
-        };
-        Ok(Some((app, run)))
-    }
-
-    pub(crate) fn execute(self, app: Rc<AppCell>, on_finish_launching: impl FnOnce(&mut App)) {
-        let (flag, result) = match self {
-            Self::Shot { path, platform, settle_time } => {
-                app.update(on_finish_launching);
-                ("--shot", run_shot(app, platform, &path, settle_time))
-            }
-            Self::Bench { frames, options, platform } => {
-                let before = live_bytes();
-                app.update(on_finish_launching);
-                let after = live_bytes();
-                ("--bench-frames", run_bench(app, platform, frames, options, [before, after]))
-            }
-        };
-        if let Err(error) = result {
-            eprintln!("folo-ui: {flag}: {error:#}");
-            std::process::exit(1);
-        }
+    crate::impl_fns! {
+        pub(crate) fn from_args(args: &[String]) -> Result<Option<(Rc<AppCell>, Self)>> => { let Some(parsed) = HeadlessArgs::parse(args)? else { return Ok(None) }; let (flag, options) = match &parsed { HeadlessArgs::Shot { options, .. } => ("--shot", *options), HeadlessArgs::Bench { options, .. } => ("--bench-frames", *options), }; let platform = Rc::new(HeadlessPlatform::try_from_options(options).context(flag)?); let app = App::new_app(platform.clone(), Arc::new(())); let run = match parsed { HeadlessArgs::Shot { path, settle_time, .. } => Self::Shot { path, platform, settle_time }, HeadlessArgs::Bench { frames, options } => Self::Bench { frames, options, platform }, }; Ok(Some((app, run))) };
+        pub(crate) fn execute(self, app: Rc<AppCell>, on_finish_launching: impl FnOnce(&mut App)) => { let (flag, result) = match self { Self::Shot { path, platform, settle_time } => { app.update(on_finish_launching); ("--shot", run_shot(app, platform, &path, settle_time)) } Self::Bench { frames, options, platform } => { let before = live_bytes(); app.update(on_finish_launching); let after = live_bytes(); ("--bench-frames", run_bench(app, platform, frames, options, [before, after])) } }; if let Err(error) = result { eprintln!("folo-ui: {flag}: {error:#}"); std::process::exit(1); } };
     }
 }
 
 crate::impl_fns! {
     fn settle_first_window(app: Rc<AppCell>, platform: Rc<HeadlessPlatform>, settle_time: Duration,) -> Result<(HeadlessApp, crate::AnyWindowHandle)> => { let mut harness = HeadlessApp::from_parts(app, platform); harness.run_until_idle(); let window = *harness.windows().first().context("the app opened no window")?; harness.settle_advancing(window, settle_time, SETTLE_STEP); Ok((harness, window)) };
-}
-
-fn run_shot(
-    app: Rc<AppCell>,
-    platform: Rc<HeadlessPlatform>,
-    path: &std::path::Path,
-    settle_time: Duration,
-) -> Result<()> {
-    let (mut harness, window) = settle_first_window(app, platform, settle_time)?;
-    let frame = harness.frame(window).clone();
-    if let Some(dump) = std::env::var_os("FOLO_UI_SCENE_DUMP") {
-        let blend = harness.read(|cx| cx.text_system().glyph_blend());
-        let text: String = std::iter::once(format!("{blend:?}\n"))
-            .chain(harness.scene(window).primitives.iter().map(|p| format!("{p:?}\n")))
-            .collect();
-        std::fs::write(&dump, text).with_context(|| format!("writing {}", dump.display()))?;
-    }
-    write_png(path, &frame)
-}
-
-crate::impl_fns! {
+    fn run_shot(app: Rc<AppCell>, platform: Rc<HeadlessPlatform>, path: &std::path::Path, settle_time: Duration,) -> Result<()> => { let (mut harness, window) = settle_first_window(app, platform, settle_time)?; let frame = harness.frame(window).clone(); if let Some(dump) = std::env::var_os("FOLO_UI_SCENE_DUMP") { let blend = harness.read(|cx| cx.text_system().glyph_blend()); let text: String = std::iter::once(format!("{blend:?}\n")) .chain(harness.scene(window).primitives.iter().map(|p| format!("{p:?}\n"))) .collect(); std::fs::write(&dump, text).with_context(|| format!("writing {}", dump.display()))?; } write_png(path, &frame) };
     fn write_png(path: &std::path::Path, frame: &Framebuffer) -> Result<()> => { anyhow::ensure!(!frame.is_empty(), "the window has no pixels ({}x{})", frame.width, frame.height); if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) { std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?; } crate::raster::debug::write_png(frame, path) };
 }
 
 // --- Frame benchmark ---
 
-#[derive(Clone, Copy)]
-enum Kind {
-    Full,
-    Tick,
-    ScrollStep(f32),
-}
+crate::pub_enums! { #[derive(Clone, Copy)] enum Kind { Full, Tick, ScrollStep(f32), } }
 
-struct Sample {
-    times: FrameTimes,
-    wall_us: u32,
-    allocations: Option<u64>,
-}
+crate::pub_structs! { struct Sample { times: FrameTimes, wall_us: u32, allocations: Option<u64>, } }
 
 crate::impl_fns! {
     fn percentile(sorted: &[u64], pct: usize) -> u64 => { if sorted.is_empty() { return 0; } let rank = (sorted.len() as u128 * pct.min(100) as u128).div_ceil(100) as usize; sorted[rank.saturating_sub(1).min(sorted.len() - 1)] };
@@ -372,9 +276,7 @@ mod tests {
     use super::*;
     use std::path::Path;
 
-    fn args(list: &[&str]) -> Vec<String> {
-        std::iter::once("folo-desktop").chain(list.iter().copied()).map(String::from).collect()
-    }
+    crate::impl_fns! { fn args(list: &[&str]) -> Vec<String> => std::iter::once("folo-desktop").chain(list.iter().copied()).map(String::from).collect(); }
 
     #[test]
     fn headless_args_parsing_validation_percentiles_and_scroll_steps() {

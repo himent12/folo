@@ -204,27 +204,7 @@ impl FoloApp {
         panel_col(t).pair(panel_header(t, "Agent").children(back), section).any()
     }
 
-    fn label_info_card(&self, t: &Theme, job: &LabelJob) -> El {
-        let empty = job.instructions.is_empty();
-        let instr: SharedString = if empty {
-            "No extra instructions — the agent uses class names alone.".into()
-        } else {
-            job.instructions.clone().into()
-        };
-        panel_col(t)
-            .pair(
-                panel_header(t, "Classes & instructions"),
-                vstack(10.).pad(14.).pair(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(5.))
-                        .children(job.classes.iter().enumerate().map(|(i, c)| class_pill(t, i, c))),
-                    xs(if empty { t.text_tertiary } else { t.text_secondary }, instr).wrap(),
-                ),
-            )
-            .any()
-    }
+    crate::impl_fns! { fn label_info_card(&self, t: &Theme, job: &LabelJob) -> El => { let empty = job.instructions.is_empty(); let instr: SharedString = if empty { "No extra instructions — the agent uses class names alone.".into() } else { job.instructions.clone().into() }; panel_col(t) .pair( panel_header(t, "Classes & instructions"), vstack(10.).pad(14.).pair( div() .flex() .flex_wrap() .gap(px(5.)) .children(job.classes.iter().enumerate().map(|(i, c)| class_pill(t, i, c))), xs(if empty { t.text_tertiary } else { t.text_secondary }, instr).wrap(), ), ) .any() }; }
 
     fn label_logs_card(&self, t: &Theme, job_id: &str, w: &Window, cx: &mut Cx<'_>) -> El {
         let empty = |msg| div().pad(12.).child(xs(t.text_tertiary, msg)).any();

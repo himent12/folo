@@ -10,14 +10,9 @@ use super::balance::{BalanceSeverity, ClassBalanceSummary};
 use super::health::{Severity, health_checks};
 use crate::api::{Dataset, DatasetStats, IssueCounts, Label, SplitsExt};
 
-/// One row of the sorted per-class distribution in a dataset health report.
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
-pub struct DatasetClassReportRow {
-    pub class_id: u32,
-    pub name: String,
-    pub boxes: u64,
-    pub share_pct: f64,
-    pub status: &'static str,
+crate::pub_structs! {
+    /// One row of the sorted per-class distribution in a dataset health report.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize)] pub struct DatasetClassReportRow { pub class_id: u32, pub name: String, pub boxes: u64, pub share_pct: f64, pub status: &'static str, }
 }
 
 crate::impl_fns! {
@@ -25,59 +20,9 @@ crate::impl_fns! {
     fn balance_severity_str(s: BalanceSeverity) -> &'static str => match s { BalanceSeverity::SingleOrEmpty => "single_or_empty", BalanceSeverity::Balanced => "balanced", BalanceSeverity::Skewed => "skewed", BalanceSeverity::Severe => "severe" };
     /// Suggested filename for a dataset health report (`<slug>-health-report.csv` / `.json`).
     pub fn dataset_report_filename(ds: &Dataset, ext: &str) -> String => format!("{}-health-report.{ext}", named_slug(&ds.name, &ds.id, 64, "dataset"));
-}
-
-/// Builds the per-class distribution sorted by `boxes DESC, class_id ASC`.
-pub fn sorted_class_distribution(ds: &Dataset, s: &DatasetStats) -> Vec<DatasetClassReportRow> {
-    let total_boxes: u64 = (0..ds.classes.len()).map(|i| s.class_counts.get(i).copied().unwrap_or(0)).sum();
-    let denom = total_boxes.max(1) as f64;
-    let mut rows: Vec<DatasetClassReportRow> = ds
-        .classes
-        .iter()
-        .enumerate()
-        .map(|(i, name)| {
-            let boxes = s.class_counts.get(i).copied().unwrap_or(0);
-            let share_pct = if total_boxes > 0 { (boxes as f64 / denom) * 100.0 } else { 0.0 };
-            let status = match boxes {
-                0 => "zero_boxes",
-                b if b < UNDERREPRESENTED_BOXES => "underrepresented",
-                _ => "ok",
-            };
-            DatasetClassReportRow { class_id: i as u32, name: name.clone(), boxes, share_pct, status }
-        })
-        .collect();
-    rows.sort_by(|a, b| b.boxes.cmp(&a.boxes).then_with(|| a.class_id.cmp(&b.class_id)));
-    rows
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_report_row(
-    out: &mut String,
-    section: &str,
-    key: &str,
-    value: &str,
-    count: Option<u64>,
-    share_pct: Option<f64>,
-    severity: &str,
-    detail: &str,
-) {
-    use std::fmt::Write;
-    for s in [section, key, value] {
-        push_csv_safe_text(out, s);
-        out.push(',');
-    }
-    if let Some(c) = count {
-        let _ = write!(out, "{c}");
-    }
-    out.push(',');
-    if let Some(p) = share_pct.filter(|v| v.is_finite()) {
-        let _ = write!(out, "{p:.2}");
-    }
-    out.push(',');
-    push_csv_safe_text(out, severity);
-    out.push(',');
-    push_csv_safe_text(out, detail);
-    out.push_str("\r\n");
+    /// Builds the per-class distribution sorted by `boxes DESC, class_id ASC`.
+    pub fn sorted_class_distribution(ds: &Dataset, s: &DatasetStats) -> Vec<DatasetClassReportRow> => { let total_boxes: u64 = (0..ds.classes.len()).map(|i| s.class_counts.get(i).copied().unwrap_or(0)).sum(); let denom = total_boxes.max(1) as f64; let mut rows: Vec<DatasetClassReportRow> = ds .classes .iter() .enumerate() .map(|(i, name)| { let boxes = s.class_counts.get(i).copied().unwrap_or(0); let share_pct = if total_boxes > 0 { (boxes as f64 / denom) * 100.0 } else { 0.0 }; let status = match boxes { 0 => "zero_boxes", b if b < UNDERREPRESENTED_BOXES => "underrepresented", _ => "ok", }; DatasetClassReportRow { class_id: i as u32, name: name.clone(), boxes, share_pct, status } }) .collect(); rows.sort_by(|a, b| b.boxes.cmp(&a.boxes).then_with(|| a.class_id.cmp(&b.class_id))); rows };
+    #[allow(clippy::too_many_arguments)] fn push_report_row(out: &mut String, section: &str, key: &str, value: &str, count: Option<u64>, share_pct: Option<f64>, severity: &str, detail: &str,) => { use std::fmt::Write; for s in [section, key, value] { push_csv_safe_text(out, s); out.push(','); }; if let Some(c) = count { let _ = write!(out, "{c}"); } out.push(','); if let Some(p) = share_pct.filter(|v| v.is_finite()) { let _ = write!(out, "{p:.2}"); } out.push(','); push_csv_safe_text(out, severity); out.push(','); push_csv_safe_text(out, detail); out.push_str("\r\n"); };
 }
 
 /// Builds a unified RFC 4180 CSV dataset health & class-balance report with formula-injection protection.
@@ -181,68 +126,8 @@ impl FoloApp {
     crate::impl_fns! {
         pub fn export_dataset_health_csv(&mut self, ds_id: &str, cx: &mut Cx<'_>) => { self.export_dataset_report( ds_id, "csv", "Exported health report CSV", "CSV report export failed", |ds, s, i| Ok(build_dataset_health_csv(ds, s, i)), cx, ); };
         pub fn export_dataset_health_json(&mut self, ds_id: &str, cx: &mut Cx<'_>) => { self.export_dataset_report( ds_id, "json", "Exported health report JSON", "JSON report export failed", build_dataset_health_json, cx, ); };
-    }
-
-    fn export_dataset_report(
-        &mut self,
-        ds_id: &str,
-        ext: &'static str,
-        ok_title: &'static str,
-        err_title: &'static str,
-        build: impl FnOnce(&Dataset, &DatasetStats, Option<&IssueCounts>) -> anyhow::Result<String>,
-        cx: &mut Cx<'_>,
-    ) {
-        let Some(ds) = self.store.dataset.get(ds_id).and_then(|l| l.ready()).cloned() else { return };
-        let Some(stats) = ds.stats.as_ref() else {
-            self.toast_detail(
-                Tone::Neutral,
-                "No statistics to export",
-                "Wait for the dataset scan to finish first.",
-                cx,
-            );
-            return;
-        };
-        let content = match build(&ds, stats, self.store.issues.get(ds_id).and_then(|l| l.ready())) {
-            Ok(s) => s,
-            Err(e) => {
-                self.toast_detail(Tone::Danger, err_title, e.to_string(), cx);
-                return;
-            }
-        };
-        let suggested = dataset_report_filename(&ds, ext);
-        let summary = format!(
-            "{} · {}",
-            counted(ds.splits.total(), "image", "images"),
-            counted(ds.classes.len() as u64, "class", "classes")
-        );
-        self.save_text_export(Ok((content, suggested, summary)), ok_title, "Export failed", cx);
-    }
-
-    pub(super) fn dataset_report_export_footer(&self, ds: &Dataset, w: &Window, cx: &mut Cx<'_>) -> El {
-        let t = theme(cx);
-        let (did_csv, did_json) = (ds.id.clone(), ds.id.clone());
-        let mut ui = self.kit(w, cx);
-        let csv_btn = ui
-            .sec("ds-export-health-csv", "Health report CSV", "icons/download.svg", move |this, _, cx| {
-                this.export_dataset_health_csv(&did_csv, cx)
-            })
-            .tip("Save summary metrics, split breakdown, sorted class distribution, and health findings as CSV");
-        let json_btn = ui
-            .sec("ds-export-health-json", "Health report JSON", "icons/file-text.svg", move |this, _, cx| {
-                this.export_dataset_health_json(&did_json, cx)
-            })
-            .tip("Save structured dataset health, class balance, and check issues as JSON");
-        hwrap(8.)
-            .w_full()
-            .flex_none()
-            .rule_t(&t)
-            .pad_xy(12., 8.)
-            .justify_between()
-            .pair(
-                xs(t.text_tertiary, "Export health & class-balance report"),
-                hwrap(6.).pair(csv_btn, json_btn),
-            )
-            .any()
+        fn export_dataset_report(&mut self, ds_id: &str, ext: &'static str, ok_title: &'static str, err_title: &'static str, build: impl FnOnce(&Dataset, &DatasetStats, Option<&IssueCounts>) -> anyhow::Result<String>, cx: &mut Cx<'_>,) => { let Some(ds) = self.store.dataset.get(ds_id).and_then(|l| l.ready()).cloned() else { return }; let Some(stats) = ds.stats.as_ref() else { self.toast_detail( Tone::Neutral, "No statistics to export", "Wait for the dataset scan to finish first.", cx, ); return; }; let content = match build(&ds, stats, self.store.issues.get(ds_id).and_then(|l| l.ready())) { Ok(s) => s, Err(e) => { self.toast_detail(Tone::Danger, err_title, e.to_string(), cx); return; } }; let suggested = dataset_report_filename(&ds, ext); let summary = format!( "{} · {}", counted(ds.splits.total(), "image", "images"), counted(ds.classes.len() as u64, "class", "classes") ); self.save_text_export(Ok((content, suggested, summary)), ok_title, "Export failed", cx); };
+        pub(super) fn dataset_report_export_footer(&self, ds: &Dataset, w: &Window, cx: &mut Cx<'_>) -> El => { let t = theme(cx); let (did_csv, did_json) = (ds.id.clone(), ds.id.clone()); let mut ui = self.kit(w, cx); let csv_btn = ui .sec("ds-export-health-csv", "Health report CSV", "icons/download.svg", move |this, _, cx| { this.export_dataset_health_csv(&did_csv, cx) }) .tip("Save summary metrics, split breakdown, sorted class distribution, and health findings as CSV"); let json_btn = ui .sec("ds-export-health-json", "Health report JSON", "icons/file-text.svg", move |this, _, cx| { this.export_dataset_health_json(&did_json, cx) }) .tip("Save structured dataset health, class balance, and check issues as JSON"); hwrap(8.) .w_full() .flex_none() .rule_t(&t) .pad_xy(12., 8.) .justify_between() .pair( xs(t.text_tertiary, "Export health & class-balance report"), hwrap(6.).pair(csv_btn, json_btn), ) .any() };
     }
 }
 

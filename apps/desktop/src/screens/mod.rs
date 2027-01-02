@@ -38,31 +38,9 @@ crate::impl_fns! {
     pub fn unavailable_over(t: &Theme, painted: AnyElement, words: bool) -> El => div().size_full().relative().pair(painted, unavailable_mark(t, words)).any();
     /// Table header cell (design §2 Tables: the head row in `sm` secondary ink).
     pub fn th(t: &Theme, label: &str) -> Div => sm(t.text_secondary, label.to_string()).med().nw();
-}
-
-/// The page header with any title row (a name plus badges): every page shares its geometry, and the
-/// actions sit centred on the title line whatever the subtitle below holds.
-pub fn detail_header(
-    t: &Theme,
-    title: impl IntoElement,
-    subtitle: impl IntoElement,
-    actions: Vec<AnyElement>,
-) -> Div {
-    div().min_w_0().flex().items_start().justify_between().gap(px(16.)).pb(px(4.)).pair(
-        div().col().flex_1().gap(px(4.)).min_w_0().pair(
-            div().h(px(ty::X2XL.line)).w_full().row().min_w_0().child(title),
-            div().text_color(t.text_secondary).step(ty::BASE).min_w_0().child(subtitle),
-        ),
-        div()
-            .ml_auto()
-            .min_h(px(ty::X2XL.line))
-            .min_w_0()
-            .row()
-            .flex_wrap()
-            .justify_end()
-            .gap(px(8.))
-            .children(actions),
-    )
+    /// The page header with any title row (a name plus badges): every page shares its geometry, and the
+    /// actions sit centred on the title line whatever the subtitle below holds.
+    pub fn detail_header(t: &Theme, title: impl IntoElement, subtitle: impl IntoElement, actions: Vec<AnyElement>,) -> Div => div().min_w_0().flex().items_start().justify_between().gap(px(16.)).pb(px(4.)).pair( div().col().flex_1().gap(px(4.)).min_w_0().pair( div().h(px(ty::X2XL.line)).w_full().row().min_w_0().child(title), div().text_color(t.text_secondary).step(ty::BASE).min_w_0().child(subtitle), ), div() .ml_auto() .min_h(px(ty::X2XL.line)) .min_w_0() .row() .flex_wrap() .justify_end() .gap(px(8.)) .children(actions), );
 }
 
 impl FoloApp {
@@ -243,41 +221,8 @@ crate::impl_fns! {
     /// The mark of [`unavailable_over`] alone, laid over its positioned parent: for a frame whose size
     /// comes from an aspect ratio, where a full-size wrapper inside it would have no height.
     pub fn unavailable_mark(t: &Theme, words: bool) -> Div => div() .absolute() .inset_0() .col() .items_center() .justify_center() .gap(px(4.)) .px(px(6.)) .child(icon("icons/image.svg", 16., t.text_tertiary)) .child_if(words, || xs(t.text_tertiary, TILE_UNAVAILABLE).text_center());
-}
-
-/// Paint an image with boxes filling its parent.
-pub fn image_canvas(
-    t: &Theme,
-    img: Option<Arc<RenderImage>>,
-    dims: (f32, f32),
-    boxes: Vec<DrawBox>,
-    fit: Fit,
-    labels: bool,
-    reveal: bool,
-) -> El {
-    let t = *t;
-    canvas(
-        |_, _, _| (),
-        move |b, _, window, cx| {
-            paint_image_with_boxes(
-                &t,
-                window,
-                cx,
-                b,
-                img.as_ref(),
-                dims,
-                &boxes,
-                fit,
-                1.0,
-                (0., 0.),
-                labels,
-                reveal,
-                0.,
-            );
-        },
-    )
-    .size_full()
-    .any()
+    /// Paint an image with boxes filling its parent.
+    pub fn image_canvas(t: &Theme, img: Option<Arc<RenderImage>>, dims: (f32, f32), boxes: Vec<DrawBox>, fit: Fit, labels: bool, reveal: bool,) -> El => { let t = *t; canvas( |_, _, _| (), move |b, _, window, cx| { paint_image_with_boxes( &t, window, cx, b, img.as_ref(), dims, &boxes, fit, 1.0, (0., 0.), labels, reveal, 0., ); }, ) .size_full() .any() };
 }
 
 /// Shimmering placeholder blocks shaped like a panel of rows.

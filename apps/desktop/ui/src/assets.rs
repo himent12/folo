@@ -13,10 +13,8 @@ pub trait AssetSource: 'static + Send + Sync {
 }
 
 impl AssetSource for () {
-    fn load(&self, _path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
-        Ok(None)
-    }
-    fn list(&self, _path: &str) -> anyhow::Result<Vec<SharedString>> {
-        Ok(vec![])
+    crate::impl_fns! {
+        fn load(&self, _path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> => Ok(None);
+        fn list(&self, _path: &str) -> anyhow::Result<Vec<SharedString>> => Ok(vec![]);
     }
 }

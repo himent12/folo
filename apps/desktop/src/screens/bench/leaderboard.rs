@@ -32,17 +32,7 @@ crate::impl_fns! {
     fn stack_delta(main: Div, delta: Option<Div>) -> El => match delta { Some(d) => col().items_end().pair(main, d).any(), None => main.any() };
 }
 
-#[derive(Clone, Copy)]
-struct BoardCols {
-    rank_w: f32,
-    entry_min_w: f32,
-    score_w: f32,
-    axis_w: [f32; 5],
-    actions_w: f32,
-    gap: f32,
-    pad_x: f32,
-    compact: bool,
-}
+crate::pub_structs! { #[derive(Clone, Copy)] struct BoardCols { rank_w: f32, entry_min_w: f32, score_w: f32, axis_w: [f32; 5], actions_w: f32, gap: f32, pad_x: f32, compact: bool, } }
 
 impl BoardCols {
     crate::impl_fns! {
@@ -50,62 +40,18 @@ impl BoardCols {
     }
 }
 
-/// Formats `displayed(val) - displayed(base)` with `decimals` places and a semantic tone, never
-/// emitting signed zeros and always staying consistent with the rounded values shown in each cell.
-pub(crate) fn delta_text(val: f32, base: f32, decimals: usize) -> (String, Tone) {
-    let diff = crate::bench::displayed_scaled(val, decimals).unwrap_or(0)
-        - crate::bench::displayed_scaled(base, decimals).unwrap_or(0);
-    let (scale, abs) = (10_i64.pow(decimals as u32), diff.unsigned_abs() as i64);
-    let mag =
-        if decimals == 0 { format!("{abs}") } else { format!("{}.{:0decimals$}", abs / scale, abs % scale) };
-    match diff.cmp(&0) {
-        std::cmp::Ordering::Equal => (mag, Tone::Neutral),
-        std::cmp::Ordering::Greater => (format!("+{mag}"), Tone::Success),
-        std::cmp::Ordering::Less => (format!("−{mag}"), Tone::Danger),
-    }
-}
-
-/// Empty-leaderboard guidance copy, accounting for coding agents when no models fit yet.
-pub(crate) fn empty_leaderboard_copy(has_models: bool, has_agents: bool) -> &'static str {
-    match (has_models, has_agents) {
-        (true, true) => {
-            "Pick a model (every image across every condition) or a coding agent (unchanged sample images) above and run it."
-        }
-        (true, false) => {
-            "Pick a model and run it: every image, unchanged and under each condition of the plan."
-        }
-        (false, true) => {
-            "No trained models match this benchmark's classes yet — pick a coding agent above to run unchanged sample images, or train a model first."
-        }
-        (false, false) => {
-            "Train a model first, then run it here: every image, unchanged and under each condition of the plan."
-        }
-    }
+crate::impl_fns! {
+    /// Formats `displayed(val) - displayed(base)` with `decimals` places and a semantic tone, never
+    /// emitting signed zeros and always staying consistent with the rounded values shown in each cell.
+    pub(crate) fn delta_text(val: f32, base: f32, decimals: usize) -> (String, Tone) => { let diff = crate::bench::displayed_scaled(val, decimals).unwrap_or(0) - crate::bench::displayed_scaled(base, decimals).unwrap_or(0); let (scale, abs) = (10_i64.pow(decimals as u32), diff.unsigned_abs() as i64); let mag = if decimals == 0 { format!("{abs}") } else { format!("{}.{:0decimals$}", abs / scale, abs % scale) }; match diff.cmp(&0) { std::cmp::Ordering::Equal => (mag, Tone::Neutral), std::cmp::Ordering::Greater => (format!("+{mag}"), Tone::Success), std::cmp::Ordering::Less => (format!("−{mag}"), Tone::Danger), } };
+    /// Empty-leaderboard guidance copy, accounting for coding agents when no models fit yet.
+    pub(crate) fn empty_leaderboard_copy(has_models: bool, has_agents: bool) -> &'static str => match (has_models, has_agents) { (true, true) => { "Pick a model (every image across every condition) or a coding agent (unchanged sample images) above and run it." } (true, false) => { "Pick a model and run it: every image, unchanged and under each condition of the plan." } (false, true) => { "No trained models match this benchmark's classes yet — pick a coding agent above to run unchanged sample images, or train a model first." } (false, false) => { "Train a model first, then run it here: every image, unchanged and under each condition of the plan." } };
 }
 
 impl FoloApp {
     crate::impl_fns! {
         fn toggle_expanded_error(&mut self, bid: &str, eid: &str, cx: &mut Cx<'_>) => { let pair = (bid.to_string(), eid.to_string()); if !self.bench.expanded_errors.remove(&pair) { self.bench.expanded_errors.insert(pair); } cx.notify(); };
-    }
-
-    fn contender_option(&self, c: &Contender) -> (SharedString, Option<SharedString>) {
-        match c {
-            Contender::Model(id) => self.store.model(id).map_or_else(
-                || (id.clone().into(), None),
-                |m| {
-                    (
-                        m.name.clone().into(),
-                        Some(format!("{} · {} px", self.store.model_arch(m).as_str(), m.imgsz).into()),
-                    )
-                },
-            ),
-            Contender::Agent(a) => {
-                let agent = self.bench_agents().into_iter().find(|x| x.id == *a);
-                let name = agent.as_ref().map_or_else(|| agent_name(*a).into(), |x| x.name.clone());
-                let model = agent.and_then(|x| x.default_model).unwrap_or_else(|| "default model".into());
-                (name.into(), Some(format!("agent · {model} · first images, unchanged").into()))
-            }
-        }
+        fn contender_option(&self, c: &Contender) -> (SharedString, Option<SharedString>) => match c { Contender::Model(id) => self.store.model(id).map_or_else( || (id.clone().into(), None), |m| { ( m.name.clone().into(), Some(format!("{} · {} px", self.store.model_arch(m).as_str(), m.imgsz).into()), ) }, ), Contender::Agent(a) => { let agent = self.bench_agents().into_iter().find(|x| x.id == *a); let name = agent.as_ref().map_or_else(|| agent_name(*a).into(), |x| x.name.clone()); let model = agent.and_then(|x| x.default_model).unwrap_or_else(|| "default model".into()); (name.into(), Some(format!("agent · {model} · first images, unchanged").into())) } };
     }
 
     pub(super) fn bench_leaderboard(
@@ -534,37 +480,7 @@ mod tests {
 
     crate::impl_fns! {
         fn entry_ids(rows: &[(BenchEntry, Option<usize>)]) -> Vec<&str> => rows.iter().map(|(e, _)| e.id.as_str()).collect();
-    }
-
-    fn dummy_entry(
-        id: &str,
-        status: BenchEntryStatus,
-        total: Option<f32>,
-        acc: Option<f32>,
-        rob: Option<f32>,
-    ) -> BenchEntry {
-        use folo_api::{BenchAxisScore, BenchScore};
-        let base = crate::api::mock::MockBackend::new(4200, true).bench_entries("bn_3c90").unwrap().remove(0);
-        let ax = |axis, value, weight| BenchAxisScore { axis, value, weight };
-        BenchEntry {
-            id: id.into(),
-            name: id.into(),
-            status,
-            progress: BenchProgress { done: 42, total: 100, condition: None, severity: None },
-            score: total.map(|t| BenchScore {
-                total: t,
-                partial: false,
-                axes: vec![
-                    ax(BenchAxis::Accuracy, acc, 0.35),
-                    ax(BenchAxis::Robustness, rob, 0.25),
-                    ax(BenchAxis::SelfLabeling, Some(0.5), 0.15),
-                    ax(BenchAxis::Calibration, Some(0.6), 0.15),
-                    ax(BenchAxis::Localization, Some(0.7), 0.10),
-                ],
-            }),
-            error: (status == BenchEntryStatus::Failed).then(|| "worker OOM".into()),
-            ..base
-        }
+        fn dummy_entry(id: &str, status: BenchEntryStatus, total: Option<f32>, acc: Option<f32>, rob: Option<f32>,) -> BenchEntry => { use folo_api::{BenchAxisScore, BenchScore}; let base = crate::api::mock::MockBackend::new(4200, true).bench_entries("bn_3c90").unwrap().remove(0); let ax = |axis, value, weight| BenchAxisScore { axis, value, weight }; BenchEntry { id: id.into(), name: id.into(), status, progress: BenchProgress { done: 42, total: 100, condition: None, severity: None }, score: total.map(|t| BenchScore { total: t, partial: false, axes: vec![ ax(BenchAxis::Accuracy, acc, 0.35), ax(BenchAxis::Robustness, rob, 0.25), ax(BenchAxis::SelfLabeling, Some(0.5), 0.15), ax(BenchAxis::Calibration, Some(0.6), 0.15), ax(BenchAxis::Localization, Some(0.7), 0.10), ], }), error: (status == BenchEntryStatus::Failed).then(|| "worker OOM".into()), ..base } };
     }
 
     #[test]

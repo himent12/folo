@@ -17,18 +17,9 @@ use crate::api::ModelEval;
 use crate::charts::Points;
 use crate::screens::kit::class_name;
 
-/// Immutable derived evaluation data cached per [`ModelEval`] allocation.
-pub(super) struct PreparedEval {
-    source: Arc<ModelEval>,
-    pub pr_curves: Vec<(u32, Points)>,
-    pub pr_mean: Points,
-    pub cm_valid: bool,
-    pub cm_row_sums: Vec<u64>,
-    pub cm_top_confused: Vec<Entry>,
-    pub cm_top_missed: Vec<Entry>,
-    pub cm_has_ranked: bool,
-    pub cm_empty_summary: &'static str,
-    pub cm_missed_overall: Option<f32>,
+crate::pub_structs! {
+    /// Immutable derived evaluation data cached per [`ModelEval`] allocation.
+    pub(super) struct PreparedEval { source: Arc<ModelEval>, pub pr_curves: Vec<(u32, Points)>, pub pr_mean: Points, pub cm_valid: bool, pub cm_row_sums: Vec<u64>, pub cm_top_confused: Vec<Entry>, pub cm_top_missed: Vec<Entry>, pub cm_has_ranked: bool, pub cm_empty_summary: &'static str, pub cm_missed_overall: Option<f32>, }
 }
 
 impl PreparedEval {

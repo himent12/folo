@@ -8,40 +8,18 @@ use super::impl_interactive_element;
 use crate::element::impl_simple_element;
 use crate::*;
 
-/// A list of `item_count` rows; `f` renders the rows in a range.
-pub fn uniform_list<R: IntoElement>(
-    id: impl Into<ElementId>,
-    item_count: usize,
-    f: impl 'static + Fn(Range<usize>, &mut Window, &mut App) -> Vec<R>,
-) -> UniformList {
-    let mut interactivity = Interactivity { element_id: Some(id.into()), ..Default::default() };
-    interactivity.base_style.overflow.y = Some(Overflow::Scroll);
-    UniformList {
-        item_count,
-        render_items: Box::new(move |range, out, window, cx| {
-            for item in f(range, window, cx) {
-                out(item.into_any_element());
-            }
-        }),
-        interactivity,
-        scroll_handle: None,
-    }
+crate::impl_fns! {
+    /// A list of `item_count` rows; `f` renders the rows in a range.
+    pub fn uniform_list[R: IntoElement](id: impl Into<ElementId>, item_count: usize, f: impl 'static + Fn(Range<usize>, &mut Window, &mut App) -> Vec<R>,) -> UniformList => { let mut interactivity = Interactivity { element_id: Some(id.into()), ..Default::default() }; interactivity.base_style.overflow.y = Some(Overflow::Scroll); UniformList { item_count, render_items: Box::new(move |range, out, window, cx| { for item in f(range, window, cx) { out(item.into_any_element()); } }), interactivity, scroll_handle: None, } };
 }
 
 pub(crate) type RenderItems = Box<dyn Fn(Range<usize>, &mut dyn FnMut(AnyElement), &mut Window, &mut App)>;
 
-/// The list element.
-pub struct UniformList {
-    pub(crate) item_count: usize,
-    pub(crate) render_items: RenderItems,
-    pub(crate) interactivity: Interactivity,
-    pub(crate) scroll_handle: Option<UniformListScrollHandle>,
-}
-
-/// What `UniformList::request_layout` keeps.
-pub struct UniformListFrameState {
-    pub(crate) item_height: Pixels,
-    pub(crate) items: Vec<AnyElement>,
+crate::pub_structs! {
+    /// The list element.
+    pub struct UniformList { pub(crate) item_count: usize, pub(crate) render_items: RenderItems, pub(crate) interactivity: Interactivity, pub(crate) scroll_handle: Option<UniformListScrollHandle>, }
+    /// What `UniformList::request_layout` keeps.
+    pub struct UniformListFrameState { pub(crate) item_height: Pixels, pub(crate) items: Vec<AnyElement>, }
 }
 
 /// Where `scroll_to_item` puts the item.
@@ -176,38 +154,11 @@ impl_simple_element!(
     }
 );
 
-/// A list's vertical geometry for `scroll_to_item`.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ListGeometry {
-    pub(crate) item_height: Pixels,
-    pub(crate) padding: Edges<Pixels>,
-    pub(crate) list_height: Pixels,
-    pub(crate) content_height: Pixels,
+crate::pub_structs! {
+    /// A list's vertical geometry for `scroll_to_item`.
+    #[derive(Clone, Copy, Debug)] pub(crate) struct ListGeometry { pub(crate) item_height: Pixels, pub(crate) padding: Edges<Pixels>, pub(crate) list_height: Pixels, pub(crate) content_height: Pixels, }
 }
 
 impl ListGeometry {
-    pub(crate) fn scroll_to_item(&self, ix: usize, strategy: ScrollStrategy, offset_y: Pixels) -> Pixels {
-        let Self { item_height, padding, list_height, content_height } = *self;
-        let item_top = item_height * ix as f32 + padding.top;
-        let item_bottom = item_top + item_height;
-        let scroll_top = -offset_y;
-        let (mut offset_y, mut scrolled) = (offset_y, false);
-        if item_top < scroll_top + padding.top {
-            scrolled = true;
-            offset_y = -item_top + padding.top;
-        } else if item_bottom > scroll_top + list_height - padding.bottom {
-            scrolled = true;
-            offset_y = -(item_bottom - list_height) - padding.bottom;
-        }
-        if scrolled && (item_top < scroll_top || item_bottom > scroll_top + list_height) {
-            let max_scroll = content_height - list_height;
-            let target = match strategy {
-                ScrollStrategy::Top => item_top,
-                ScrollStrategy::Center => item_top + item_height / 2.0 - list_height / 2.0,
-                ScrollStrategy::Bottom => item_bottom - list_height,
-            };
-            offset_y = -target.max(Pixels::ZERO).min(max_scroll).max(Pixels::ZERO);
-        }
-        offset_y
-    }
+    crate::impl_fns! { pub(crate) fn scroll_to_item(&self, ix: usize, strategy: ScrollStrategy, offset_y: Pixels) -> Pixels => { let Self { item_height, padding, list_height, content_height } = *self; let item_top = item_height * ix as f32 + padding.top; let item_bottom = item_top + item_height; let scroll_top = -offset_y; let (mut offset_y, mut scrolled) = (offset_y, false); if item_top < scroll_top + padding.top { scrolled = true; offset_y = -item_top + padding.top; } else if item_bottom > scroll_top + list_height - padding.bottom { scrolled = true; offset_y = -(item_bottom - list_height) - padding.bottom; }; if scrolled && (item_top < scroll_top || item_bottom > scroll_top + list_height) { let max_scroll = content_height - list_height; let target = match strategy { ScrollStrategy::Top => item_top, ScrollStrategy::Center => item_top + item_height / 2.0 - list_height / 2.0, ScrollStrategy::Bottom => item_bottom - list_height, }; offset_y = -target.max(Pixels::ZERO).min(max_scroll).max(Pixels::ZERO); } offset_y }; }
 }

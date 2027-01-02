@@ -20,46 +20,13 @@ const LOG_LINE_H: f32 = 17.;
 pub(super) const LOG_LINE: f32 = LOG_LINE_H + 2. * LOG_PAD_Y;
 const LOG_FIELD_GAP: f32 = 7.;
 
-#[derive(Clone)]
-pub(super) struct FormattedLog {
-    level: LogLevel,
-    clock: SharedString,
-    fields: Rc<[(SharedString, bool)]>,
-    total_chars: usize,
-    simple_glyphs: bool,
-}
+crate::pub_structs! { #[derive(Clone)] pub(super) struct FormattedLog { level: LogLevel, clock: SharedString, fields: Rc<[(SharedString, bool)]>, total_chars: usize, simple_glyphs: bool, } }
 
 impl FormattedLog {
-    pub(super) fn from_line(line: &LogLine) -> Self {
-        let clock = time::parse(&line.t).map(time::local_clock).unwrap_or_default().into();
-        let fields_vec: Vec<(SharedString, bool)> = log_fields(&line.message)
-            .into_iter()
-            .map(|f| {
-                let long = f.chars().count() > 36;
-                (f.into(), long)
-            })
-            .collect();
-        let mut total_chars = 0usize;
-        let mut simple_glyphs = true;
-        for (text, _) in &fields_vec {
-            for ch in text.chars() {
-                total_chars += 1;
-                if !matches!(ch, ' '..='~' | '·') {
-                    simple_glyphs = false;
-                }
-            }
-        }
-        Self { level: line.level, clock, fields: Rc::from(fields_vec), total_chars, simple_glyphs }
-    }
+    crate::impl_fns! { pub(super) fn from_line(line: &LogLine) -> Self => { let clock = time::parse(&line.t).map(time::local_clock).unwrap_or_default().into(); let fields_vec: Vec<(SharedString, bool)> = log_fields(&line.message) .into_iter() .map(|f| { let long = f.chars().count() > 36; (f.into(), long) }) .collect(); let mut total_chars = 0usize; let mut simple_glyphs = true; for (text, _) in &fields_vec { for ch in text.chars() { total_chars += 1; if !matches!(ch, ' '..='~' | '·') { simple_glyphs = false; } } } Self { level: line.level, clock, fields: Rc::from(fields_vec), total_chars, simple_glyphs } }; }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct LayoutKey {
-    view_rev: u64,
-    width_bits: u32,
-    scale_bits: u32,
-    font_generation: u64,
-}
+crate::pub_structs! { #[derive(Clone, Copy, PartialEq, Eq)] pub(super) struct LayoutKey { view_rev: u64, width_bits: u32, scale_bits: u32, font_generation: u64, } }
 
 #[derive(Default)]
 pub(super) struct LogViewState {
@@ -75,40 +42,8 @@ pub(super) struct LogViewState {
     last_built_rows: usize,
 }
 
-fn build_log_row(t: &Theme, row: &FormattedLog, fixed_h: Option<Pixels>) -> AnyElement {
-    let color = match row.level {
-        LogLevel::Debug | LogLevel::Info => t.text_tertiary,
-        LogLevel::Warn => t.warning_text,
-        LogLevel::Error => t.danger_text,
-    };
-    div()
-        .w_full()
-        .flex_gap(12.)
-        .pad_xy(16., LOG_PAD_Y)
-        .when_some(fixed_h, |d, h| d.h(h))
-        .mono()
-        .text_size(px(ty::SM.size))
-        .line_height(px(LOG_LINE_H))
-        .when(row.level == LogLevel::Error, |d| d.bg(t.danger_muted))
-        .child(div().flex_none().text_color(t.text_tertiary).child(row.clock.clone()))
-        .child(div().w_fix(24.).text_color(color).child(level_tag(row.level)))
-        .child(
-            div()
-                .grow()
-                .text_color(if row.level == LogLevel::Debug { t.text_tertiary } else { t.text_secondary })
-                .flex()
-                .flex_wrap()
-                .gap_x(px(LOG_FIELD_GAP))
-                .children(
-                    row.fields
-                        .iter()
-                        .map(|(f, long)| div().max_w_full().when(!*long, |d| d.nw()).child(f.clone())),
-                ),
-        )
-        .any()
-}
-
 crate::impl_fns! {
+    fn build_log_row(t: &Theme, row: &FormattedLog, fixed_h: Option<Pixels>) -> AnyElement => { let color = match row.level { LogLevel::Debug | LogLevel::Info => t.text_tertiary, LogLevel::Warn => t.warning_text, LogLevel::Error => t.danger_text, }; div() .w_full() .flex_gap(12.) .pad_xy(16., LOG_PAD_Y) .when_some(fixed_h, |d, h| d.h(h)) .mono() .text_size(px(ty::SM.size)) .line_height(px(LOG_LINE_H)) .when(row.level == LogLevel::Error, |d| d.bg(t.danger_muted)) .child(div().flex_none().text_color(t.text_tertiary).child(row.clock.clone())) .child(div().w_fix(24.).text_color(color).child(level_tag(row.level))) .child( div() .grow() .text_color(if row.level == LogLevel::Debug { t.text_tertiary } else { t.text_secondary }) .flex() .flex_wrap() .gap_x(px(LOG_FIELD_GAP)) .children( row.fields .iter() .map(|(f, long)| div().max_w_full().when(!*long, |d| d.nw()).child(f.clone())), ), ) .any() };
     /// Recover the unrounded logical height of a measured log row from `layout_as_root`'s
     /// physical-pixel-rounded height so fractional DPI scales (e.g. 1.25x, 1.5x) do not
     /// accumulate per-row rounding drift across hundreds of lines.
@@ -195,19 +130,15 @@ fn ensure_log_offsets(
     total_h
 }
 
-/// Virtualised log rows: keeps exact total scroll height in one layout node and builds only the
-/// lines intersecting the current scroll and page viewport.
-pub(super) struct VirtualLogRows {
-    pub(super) view: Rc<RefCell<LogViewState>>,
-    pub(super) t: Theme,
-    pub(super) fallback_width: Pixels,
+crate::pub_structs! {
+    /// Virtualised log rows: keeps exact total scroll height in one layout node and builds only the
+    /// lines intersecting the current scroll and page viewport.
+    pub(super) struct VirtualLogRows { pub(super) view: Rc<RefCell<LogViewState>>, pub(super) t: Theme, pub(super) fallback_width: Pixels, }
 }
 
 impl IntoElement for VirtualLogRows {
     type Element = Self;
-    fn into_element(self) -> Self::Element {
-        self
-    }
+    crate::impl_fns! { fn into_element(self) -> Self::Element => self; }
 }
 
 impl Element for VirtualLogRows {
@@ -217,26 +148,7 @@ impl Element for VirtualLogRows {
     crate::impl_fns! {
         fn id(&self) -> Option<ElementId> => None;
         fn source_location(&self) -> Option<&'static std::panic::Location<'static>> => None;
-    }
-
-    fn request_layout(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, Self::RequestLayoutState) {
-        let width = {
-            let v = self.view.borrow();
-            v.last_width.filter(|&w| w > px(0.)).unwrap_or(self.fallback_width)
-        };
-        let total_h = ensure_log_offsets(&self.view, width, &self.t, window, cx);
-        let mut style = Style::default();
-        style.size.width = relative(1.0).into();
-        style.size.height = px(total_h).into();
-        style.min_size.height = px(total_h).into();
-        style.flex_shrink = 0.0;
-        (window.request_layout(style, [], cx), ())
+        fn request_layout(&mut self, _id: Option<&GlobalElementId>, _inspector_id: Option<&InspectorElementId>, window: &mut Window, cx: &mut App,) -> (LayoutId, Self::RequestLayoutState) => { let width = { let v = self.view.borrow(); v.last_width.filter(|&w| w > px(0.)).unwrap_or(self.fallback_width) }; let total_h = ensure_log_offsets(&self.view, width, &self.t, window, cx); let mut style = Style::default(); style.size.width = relative(1.0).into(); style.size.height = px(total_h).into(); style.min_size.height = px(total_h).into(); style.flex_shrink = 0.0; (window.request_layout(style, [], cx), ()) };
     }
 
     fn prepaint(

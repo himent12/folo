@@ -42,190 +42,16 @@ impl FoloApp {
         pub fn keep_open(&mut self, window: &mut Window, cx: &mut Cx<'_>) => { self.confirm_close = None; window.focus(&self.root_focus); cx.notify(); };
         pub fn close_now(&mut self, window: &mut Window, cx: &mut Cx<'_>) => { self.save_window_state(window, cx); window.remove_window(); };
         fn focus_step(&mut self, forward: bool, window: &mut Window, cx: &mut Cx<'_>) => { self.close_menus(); self.kb = true; self.cycle_focus(forward, window, cx); cx.notify(); };
-    }
-
-    pub fn page_frame(
-        &self,
-        t: &Theme,
-        header: impl IntoElement,
-        body: impl IntoElement,
-        cx: &mut Cx<'_>,
-    ) -> El {
-        div()
-            .relative()
-            .size_full()
-            .child(
-                div()
-                    .id("page")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.page_scroll)
-                    .on_scroll_wheel(Self::on_scroll_close_menus(cx))
-                    .pair(
-                        div()
-                            .full_min0()
-                            .max_w(px(crate::theme::layout::DESKTOP_CONTENT_MAX))
-                            .mx_auto()
-                            .col()
-                            .gap(px(16.))
-                            .px(px(self.gutter()))
-                            .pt(px(20.))
-                            .pb(px(32.))
-                            .pair(header, body),
-                        div().absolute().top_0().left_0().right_0().h(px(1.)).bg(alpha(t.bg_app, 0.0)),
-                    ),
-            )
-            .children(self.scroll_chrome(self.page_scroll.clone(), t.bg_app, 0., 0., cx))
-            .any()
-    }
-
-    /// Captures move and left-button-up events across the window (even above `.occlude()` overlays).
-    pub(crate) fn drag_tracker(cx: &mut Cx<'_>) -> El {
-        let view = cx.entity().downgrade();
-        canvas(
-            |_, _, _| {},
-            move |_, _, window, _| {
-                let (move_view, up_view) = (view.clone(), view.clone());
-                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
-                    if phase == DispatchPhase::Capture {
-                        let _ = move_view.update(cx, |this: &mut Self, cx| this.on_drag_move(ev, window, cx));
-                    }
-                });
-                window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
-                    if phase == DispatchPhase::Capture && ev.button == MouseButton::Left {
-                        let _ = up_view.update(cx, |this: &mut Self, cx| this.on_drag_end(ev, window, cx));
-                    }
-                });
-            },
-        )
-        .absolute()
-        .any()
-    }
-
-    fn step_label_drag(
-        &mut self,
-        pos: folo_ui::Point<folo_ui::Pixels>,
-        active: bool,
-        commit: bool,
-        cx: &mut Cx<'_>,
-    ) -> bool {
-        type UpdateFn = fn(&mut FoloApp, folo_ui::Point<folo_ui::Pixels>, &mut Context<FoloApp>);
-        type FinishFn = fn(&mut FoloApp, &mut Context<FoloApp>);
-        let ops: [(bool, UpdateFn, FinishFn); 2] = [
-            (
-                self.label.editor.transforming.is_some(),
-                Self::update_label_box_transform,
-                Self::finish_label_box_transform,
-            ),
-            (self.label.editor.drawing.is_some(), Self::update_label_box_draw, Self::finish_label_box_draw),
-        ];
-        let mut hit = false;
-        for (on, update, finish) in ops {
-            if on {
-                hit = true;
-                if active || commit {
-                    update(self, pos, cx);
-                }
-                if !active {
-                    finish(self, cx);
-                }
-            }
-        }
-        hit
-    }
-
-    pub fn on_drag_move(&mut self, ev: &MouseMoveEvent, _window: &mut Window, cx: &mut Cx<'_>) {
-        if !self.pointer_moved {
-            self.pointer_moved = true;
-            cx.notify();
-        }
-        let left_down = ev.pressed_button == Some(MouseButton::Left);
-        if self.scroll_drag.is_some() {
-            if !left_down {
-                self.scroll_drag = None;
-                return cx.notify();
-            }
-            if let Some((handle, y0, off0)) = self.scroll_drag.as_ref()
-                && let Some(g) = ThumbGeo::of(handle)
-            {
-                let to = (*off0 + (ev.position.y - *y0) * (g.max / (g.h - g.thumb).max(px(1.))))
-                    .clamp(px(0.), g.max);
-                handle.set_offset(point(handle.offset().x, -to));
-                cx.notify();
-            }
-            return;
-        }
-        if self.step_label_drag(ev.position, left_down, false, cx) {
-            return;
-        }
-        let Some(id) = self.drag.as_ref().map(|d| d.id) else { return };
-        if !left_down {
-            return self.finish_slider_drag(cx);
-        }
-        let Some(b) = self.slider_bounds.borrow().get(id).copied().filter(|b| b.size.width > px(0.)) else {
-            return;
-        };
-        self.set_slider(id, ((ev.position.x - b.left()) / b.size.width).clamp(0.0, 1.0), cx);
-    }
-
-    crate::impl_fns! {
+        pub fn page_frame(&self, t: &Theme, header: impl IntoElement, body: impl IntoElement, cx: &mut Cx<'_>,) -> El => div() .relative() .size_full() .child( div() .id("page") .size_full() .overflow_y_scroll() .track_scroll(&self.page_scroll) .on_scroll_wheel(Self::on_scroll_close_menus(cx)) .pair( div() .full_min0() .max_w(px(crate::theme::layout::DESKTOP_CONTENT_MAX)) .mx_auto() .col() .gap(px(16.)) .px(px(self.gutter())) .pt(px(20.)) .pb(px(32.)) .pair(header, body), div().absolute().top_0().left_0().right_0().h(px(1.)).bg(alpha(t.bg_app, 0.0)), ), ) .children(self.scroll_chrome(self.page_scroll.clone(), t.bg_app, 0., 0., cx)) .any();
+        /// Captures move and left-button-up events across the window (even above `.occlude()` overlays).
+        pub(crate) fn drag_tracker(cx: &mut Cx<'_>) -> El => { let view = cx.entity().downgrade(); canvas( |_, _, _| {}, move |_, _, window, _| { let (move_view, up_view) = (view.clone(), view.clone()); window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| { if phase == DispatchPhase::Capture { let _ = move_view.update(cx, |this: &mut Self, cx| this.on_drag_move(ev, window, cx)); } }); window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| { if phase == DispatchPhase::Capture && ev.button == MouseButton::Left { let _ = up_view.update(cx, |this: &mut Self, cx| this.on_drag_end(ev, window, cx)); } }); }, ) .absolute() .any() };
+        fn step_label_drag(&mut self, pos: folo_ui::Point<folo_ui::Pixels>, active: bool, commit: bool, cx: &mut Cx<'_>,) -> bool => { type UpdateFn = fn(&mut FoloApp, folo_ui::Point<folo_ui::Pixels>, &mut Context<FoloApp>); type FinishFn = fn(&mut FoloApp, &mut Context<FoloApp>); let ops: [(bool, UpdateFn, FinishFn); 2] = [ ( self.label.editor.transforming.is_some(), Self::update_label_box_transform, Self::finish_label_box_transform, ), (self.label.editor.drawing.is_some(), Self::update_label_box_draw, Self::finish_label_box_draw), ]; let mut hit = false; for (on, update, finish) in ops { if on { hit = true; if active || commit { update(self, pos, cx); }; if !active { finish(self, cx); } } } hit };
+        pub fn on_drag_move(&mut self, ev: &MouseMoveEvent, _window: &mut Window, cx: &mut Cx<'_>) => { if !self.pointer_moved { self.pointer_moved = true; cx.notify(); } let left_down = ev.pressed_button == Some(MouseButton::Left); if self.scroll_drag.is_some() { if !left_down { self.scroll_drag = None; return cx.notify(); }; if let Some((handle, y0, off0)) = self.scroll_drag.as_ref() && let Some(g) = ThumbGeo::of(handle) { let to = (*off0 + (ev.position.y - *y0) * (g.max / (g.h - g.thumb).max(px(1.)))) .clamp(px(0.), g.max); handle.set_offset(point(handle.offset().x, -to)); cx.notify(); } return; }; if self.step_label_drag(ev.position, left_down, false, cx) { return; } let Some(id) = self.drag.as_ref().map(|d| d.id) else { return }; if !left_down { return self.finish_slider_drag(cx); } let Some(b) = self.slider_bounds.borrow().get(id).copied().filter(|b| b.size.width > px(0.)) else { return; }; self.set_slider(id, ((ev.position.x - b.left()) / b.size.width).clamp(0.0, 1.0), cx); };
         fn on_drag_end(&mut self, ev: &MouseUpEvent, _window: &mut Window, cx: &mut Cx<'_>) => { if self.scroll_drag.take().is_some() | self.play_drag.take().is_some() | self.inspector.as_mut().is_some_and(|i| i.drag_from.take().is_some()) { cx.notify(); } self.step_label_drag(ev.position, false, true, cx); self.finish_slider_drag(cx); };
         pub fn reload_themes(&mut self, cx: &mut Cx<'_>) => { if self.themes_loading { return; } let folder = self.themes.folder.clone().unwrap_or_else(crate::theme::custom_folder); self.themes_loading = true; cx.notify(); self.spawn_bg( cx, move || Catalog::load(&folder), |this, catalog, cx| { (this.themes, this.themes_loading) = (catalog, false); this.apply_theme(cx); }, ); };
         pub(crate) fn sync_frame_appearance(&mut self, window: &Window) => if self.frame_mode != Some(self.mode) { self.frame_mode = Some(self.mode); window.set_frame_appearance(Some(match self.mode { Mode::Dark => WindowAppearance::Dark, Mode::Light => WindowAppearance::Light, })); };
-    }
-
-    pub fn should_close(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> bool {
-        if self.confirm_close.is_some() || self.close_checking {
-            return false;
-        }
-        if self.label_route_has_renderable_dirty_draft() {
-            self.label.editor.pending_switch = Some(crate::label::PendingImageSwitch::CloseWindow);
-            cx.notify();
-            return false;
-        }
-        let Some(url) = self.server_proc.as_mut().and_then(|p| p.running().then(|| p.url.clone())) else {
-            self.save_window_state(window, cx);
-            return true;
-        };
-        self.close_checking = true;
-        self.spawn_bg_window(
-            window,
-            cx,
-            move || crate::api::http::runs_now(&url).map(|r| crate::overlays::closing_stops(&r)),
-            |this, stops, window, cx| {
-                this.close_checking = false;
-                if this.should_close_with(stops, window, cx) {
-                    window.remove_window();
-                }
-            },
-        );
-        false
-    }
-
-    pub(crate) fn should_close_with(
-        &mut self,
-        stops: Option<Vec<String>>,
-        w: &mut Window,
-        cx: &mut Cx<'_>,
-    ) -> bool {
-        if stops.as_ref().is_some_and(|s| s.is_empty()) && !self.world.rl.busy() {
-            self.save_window_state(w, cx);
-            return true;
-        }
-        if self.confirm_close.is_none() {
-            self.close_menus();
-            (self.palette, self.confirm_stop, self.confirm_delete, self.register, self.synth) =
-                (None, None, None, None, None);
-            (self.cloud.connect, self.cloud.disconnect, self.cloud.terminate, self.overlay_return) =
-                (None, None, None, None);
-            self.new_run_draft =
-                self.new_run.take().and_then(|f| self.keep_draft(f)).or(self.new_run_draft.take());
-            self.take_inspector(cx);
-            self.confirm_close = Some(stops.unwrap_or_default());
-            w.focus(&self.fh("close-cancel", cx));
-            cx.notify();
-        }
-        false
+        pub fn should_close(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> bool => { if self.confirm_close.is_some() || self.close_checking { return false; }; if self.label_route_has_renderable_dirty_draft() { self.label.editor.pending_switch = Some(crate::label::PendingImageSwitch::CloseWindow); cx.notify(); return false; } let Some(url) = self.server_proc.as_mut().and_then(|p| p.running().then(|| p.url.clone())) else { self.save_window_state(window, cx); return true; }; self.close_checking = true; self.spawn_bg_window( window, cx, move || crate::api::http::runs_now(&url).map(|r| crate::overlays::closing_stops(&r)), |this, stops, window, cx| { this.close_checking = false; if this.should_close_with(stops, window, cx) { window.remove_window(); } }, ); false };
+        pub(crate) fn should_close_with(&mut self, stops: Option<Vec<String>>, w: &mut Window, cx: &mut Cx<'_>,) -> bool => { if stops.as_ref().is_some_and(|s| s.is_empty()) && !self.world.rl.busy() { self.save_window_state(w, cx); return true; }; if self.confirm_close.is_none() { self.close_menus(); (self.palette, self.confirm_stop, self.confirm_delete, self.register, self.synth) = (None, None, None, None, None); (self.cloud.connect, self.cloud.disconnect, self.cloud.terminate, self.overlay_return) = (None, None, None, None); self.new_run_draft = self.new_run.take().and_then(|f| self.keep_draft(f)).or(self.new_run_draft.take()); self.take_inspector(cx); self.confirm_close = Some(stops.unwrap_or_default()); w.focus(&self.fh("close-cancel", cx)); cx.notify(); } false };
     }
 
     pub fn save_window_state(&self, window: &Window, cx: &App) {
@@ -351,29 +177,7 @@ impl FoloApp {
         }
     }
 
-    fn handle_submit(&mut self, w: &mut Window, cx: &mut Cx<'_>) {
-        if self.confirm_close.is_some() {
-            return;
-        }
-        if self.close_menus() {
-            return cx.notify();
-        }
-        if self.cloud.connect.is_some() {
-            self.submit_connect(w, cx);
-        } else if self.new_run.is_some() {
-            self.submit_new_run(w, cx);
-        } else if self.register.is_some() {
-            self.submit_register(cx);
-        } else if self.synth.is_some() {
-            self.submit_synth(w, cx);
-        } else if !self.modal_open()
-            && self.palette.is_none()
-            && !self.submit_label_form(cx)
-            && !self.submit_world_form(cx)
-        {
-            self.submit_bench_form(cx);
-        }
-    }
+    crate::impl_fns! { fn handle_submit(&mut self, w: &mut Window, cx: &mut Cx<'_>) => { if self.confirm_close.is_some() { return; }; if self.close_menus() { return cx.notify(); }; if self.cloud.connect.is_some() { self.submit_connect(w, cx); } else if self.new_run.is_some() { self.submit_new_run(w, cx); } else if self.register.is_some() { self.submit_register(cx); } else if self.synth.is_some() { self.submit_synth(w, cx); } else if !self.modal_open() && self.palette.is_none() && !self.submit_label_form(cx) && !self.submit_world_form(cx) { self.submit_bench_form(cx); } }; }
 
     fn sync_pending_frame(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
         if let Some(r) = self.route_pending.take() {

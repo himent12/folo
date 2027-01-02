@@ -403,43 +403,7 @@ crate::impl_fns! {
 type LoopHead<'a> = (&'a str, &'a str, &'a str, BenchLoopStatus, Option<BenchLoopPhase>, f64, Option<f64>);
 type LoopCfg<'a> = (&'a str, &'a str, u32, (&'a str, u32, u32));
 
-fn mk_loop(
-    (id, bench_id, name, status, phase, created_h, finished_h): LoopHead<'_>,
-    (teacher, pool_ds, gens, (arch, epochs, imgsz)): LoopCfg<'_>,
-    generations: Vec<BenchGeneration>,
-    verdict: Option<BenchLoopVerdict>,
-    err: Option<(&str, &str)>,
-) -> BenchLoop {
-    BenchLoop {
-        id: id.into(),
-        bench_id: bench_id.into(),
-        name: name.into(),
-        status,
-        phase,
-        created: time::format(h(created_h)),
-        finished: finished_h.map(|fh| time::format(h(fh))),
-        config: StartBenchLoop {
-            name: Some(name.into()),
-            teacher: teacher.into(),
-            pool: BenchSource::Dataset { dataset_id: pool_ds.into(), split: Some(Split::Train) },
-            generations: Some(gens),
-            min_confidence: None,
-            student: BenchStudent {
-                arch: Some(arch.into()),
-                epochs: Some(epochs),
-                imgsz: Some(imgsz),
-                batch: Some(16),
-                device: Some("auto".into()),
-                weights: None,
-                seed: 0,
-            },
-        },
-        generations,
-        verdict,
-        error: err.map(|(e, _)| e.into()),
-        hint: err.map(|(_, hi)| hi.into()),
-    }
-}
+crate::impl_fns! { fn mk_loop((id, bench_id, name, status, phase, created_h, finished_h): LoopHead<'_>, (teacher, pool_ds, gens, (arch, epochs, imgsz)): LoopCfg<'_>, generations: Vec<BenchGeneration>, verdict: Option<BenchLoopVerdict>, err: Option<(&str, &str)>,) -> BenchLoop => BenchLoop { id: id.into(), bench_id: bench_id.into(), name: name.into(), status, phase, created: time::format(h(created_h)), finished: finished_h.map(|fh| time::format(h(fh))), config: StartBenchLoop { name: Some(name.into()), teacher: teacher.into(), pool: BenchSource::Dataset { dataset_id: pool_ds.into(), split: Some(Split::Train) }, generations: Some(gens), min_confidence: None, student: BenchStudent { arch: Some(arch.into()), epochs: Some(epochs), imgsz: Some(imgsz), batch: Some(16), device: Some("auto".into()), weights: None, seed: 0, }, }, generations, verdict, error: err.map(|(e, _)| e.into()), hint: err.map(|(_, hi)| hi.into()), }; }
 
 pub(super) fn seed_data(datasets: &[DatasetFixture], models: &[Model]) -> MockBenchData {
     let agents = AgentCatalog::Labeling.agents();

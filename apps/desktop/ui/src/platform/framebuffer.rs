@@ -41,30 +41,10 @@ crate::impl_fns! {
     pub fn pack_rgb(r: u8, g: u8, b: u8) -> u32 => (r as u32) << 16 | (g as u32) << 8 | b as u32;
     /// Unpacks a framebuffer pixel into `[r, g, b]`.
     pub fn unpack_rgb(pixel: u32) -> [u8; 3] => [(pixel >> 16) as u8, (pixel >> 8) as u8, pixel as u8];
-}
-
-/// Clamps a device-pixel damage rectangle to `width` x `height`, returning `(x, y, w, h)` if non-empty.
-pub(crate) fn clip_damage_rect(
-    rect: &Bounds<DevicePixels>,
-    width: u32,
-    height: u32,
-) -> Option<(u32, u32, u32, u32)> {
-    let max_x = i32::try_from(width).unwrap_or(i32::MAX);
-    let max_y = i32::try_from(height).unwrap_or(i32::MAX);
-    let x0 = rect.origin.x.0.clamp(0, max_x) as u32;
-    let y0 = rect.origin.y.0.clamp(0, max_y) as u32;
-    let x1 = rect.origin.x.0.saturating_add(rect.size.width.0).clamp(0, max_x) as u32;
-    let y1 = rect.origin.y.0.saturating_add(rect.size.height.0).clamp(0, max_y) as u32;
-    (x1 > x0 && y1 > y0).then(|| (x0, y0, x1 - x0, y1 - y0))
-}
-
-/// Copies a clamped `(x, y, w, h)` rectangle from `src` into `dst` (both `width` pixels wide).
-pub(crate) fn copy_damage_rect(src: &[u32], dst: &mut [u32], width: u32, (x, y, w, h): (u32, u32, u32, u32)) {
-    let stride = width as usize;
-    let (x0, x1) = (x as usize, (x + w) as usize);
-    for row in y as usize..(y + h) as usize {
-        dst[row * stride + x0..row * stride + x1].copy_from_slice(&src[row * stride + x0..row * stride + x1]);
-    }
+    /// Clamps a device-pixel damage rectangle to `width` x `height`, returning `(x, y, w, h)` if non-empty.
+    pub(crate) fn clip_damage_rect(rect: &Bounds<DevicePixels>, width: u32, height: u32,) -> Option<(u32, u32, u32, u32)> => { let max_x = i32::try_from(width).unwrap_or(i32::MAX); let max_y = i32::try_from(height).unwrap_or(i32::MAX); let x0 = rect.origin.x.0.clamp(0, max_x) as u32; let y0 = rect.origin.y.0.clamp(0, max_y) as u32; let x1 = rect.origin.x.0.saturating_add(rect.size.width.0).clamp(0, max_x) as u32; let y1 = rect.origin.y.0.saturating_add(rect.size.height.0).clamp(0, max_y) as u32; (x1 > x0 && y1 > y0).then(|| (x0, y0, x1 - x0, y1 - y0)) };
+    /// Copies a clamped `(x, y, w, h)` rectangle from `src` into `dst` (both `width` pixels wide).
+    pub(crate) fn copy_damage_rect(src: &[u32], dst: &mut [u32], width: u32, (x, y, w, h): (u32, u32, u32, u32)) => { let stride = width as usize; let (x0, x1) = (x as usize, (x + w) as usize); for row in y as usize..(y + h) as usize { dst[row * stride + x0..row * stride + x1].copy_from_slice(&src[row * stride + x0..row * stride + x1]); } };
 }
 
 #[cfg(test)]

@@ -8,12 +8,7 @@ use crate::api::{Epoch, Run};
 use crate::screens::{loading_rows, th};
 use crate::store::RunData;
 
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct ClassRow {
-    pub class: u32,
-    pub ap: f32,
-    pub delta: Option<f32>,
-}
+crate::pub_structs! { #[derive(Clone, Debug, PartialEq)] pub(super) struct ClassRow { pub class: u32, pub ap: f32, pub delta: Option<f32>, } }
 
 crate::impl_fns! {
     pub(super) fn class_rows(epochs: &[Epoch]) -> Vec<ClassRow> => super::export::latest_per_class_ranked(epochs, |c, delta| ClassRow { class: c.class, ap: c.map50_95, delta }, |r| (r.ap, r.class));
@@ -21,14 +16,7 @@ crate::impl_fns! {
     fn beside_min_h(rows: usize) -> f32 => HEAD + rows.min(BESIDE_ROWS) as f32 * ROW;
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub(super) enum PerClass {
-    Loading,
-    Failed(String),
-    NoEval,
-    NoMetrics(u32),
-    Rows(u32, Vec<ClassRow>),
-}
+crate::pub_enums! { #[derive(Clone, Debug, PartialEq)] pub(super) enum PerClass { Loading, Failed(String), NoEval, NoMetrics(u32), Rows(u32, Vec<ClassRow>), } }
 
 crate::impl_fns! {
     pub(super) fn per_class_state(load: Option<&Load<RunData>>) -> PerClass => match load { Some(Load::Ready(d)) => match d.metrics().epochs.last() { None => PerClass::NoEval, Some(last) => match class_rows(&d.metrics().epochs) { rows if rows.is_empty() => PerClass::NoMetrics(last.epoch), rows => PerClass::Rows(last.epoch, rows), }, }, Some(Load::Failed(e)) => PerClass::Failed(e.message.clone()), _ => PerClass::Loading, };

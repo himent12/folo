@@ -89,52 +89,14 @@ pub fn batch_detections_json(
     })?)
 }
 
-/// Formats completed Playground batch detections as RFC 4180 CSV with LF (`\n`) record endings.
-pub fn batch_detections_csv(entries: &[BatchImageExport<'_>]) -> String {
-    let include_flag = entries.iter().any(|e| e.truncated);
-    let mut out = String::from("filename,class,confidence,x1,y1,x2,y2,width,height");
-    out.push_str(if include_flag { ",truncated\n" } else { "\n" });
-    let fin = |v: f32| if v.is_finite() { v } else { 0.0 };
-    for entry in entries {
-        if entry.truncated && entry.detections.is_empty() {
-            push_csv_safe_text(&mut out, entry.filename);
-            out.push_str(",,,,,,,,,true\n");
-        }
-        for b in &entry.detections {
-            let (s, x1, y1, x2, y2) = (safe_score(b.score), fin(b.x1), fin(b.y1), fin(b.x2), fin(b.y2));
-            push_csv_safe_text(&mut out, entry.filename);
-            out.push(',');
-            push_csv_safe_text(&mut out, &box_class_name(b));
-            let _ = writeln!(
-                out,
-                ",{s:.4},{x1:.2},{y1:.2},{x2:.2},{y2:.2},{:.2},{:.2}{}",
-                (x2 - x1).max(0.0),
-                (y2 - y1).max(0.0),
-                if !include_flag {
-                    ""
-                } else if entry.truncated {
-                    ",true"
-                } else {
-                    ",false"
-                }
-            );
-        }
-    }
-    out
+crate::impl_fns! {
+    /// Formats completed Playground batch detections as RFC 4180 CSV with LF (`\n`) record endings.
+    pub fn batch_detections_csv(entries: &[BatchImageExport<'_>]) -> String => { let include_flag = entries.iter().any(|e| e.truncated); let mut out = String::from("filename,class,confidence,x1,y1,x2,y2,width,height"); out.push_str(if include_flag { ",truncated\n" } else { "\n" }); let fin = |v: f32| if v.is_finite() { v } else { 0.0 }; for entry in entries { if entry.truncated && entry.detections.is_empty() { push_csv_safe_text(&mut out, entry.filename); out.push_str(",,,,,,,,,true\n"); } for b in &entry.detections { let (s, x1, y1, x2, y2) = (safe_score(b.score), fin(b.x1), fin(b.y1), fin(b.x2), fin(b.y2)); push_csv_safe_text(&mut out, entry.filename); out.push(','); push_csv_safe_text(&mut out, &box_class_name(b)); let _ = writeln!( out, ",{s:.4},{x1:.2},{y1:.2},{x2:.2},{y2:.2},{:.2},{:.2}{}", (x2 - x1).max(0.0), (y2 - y1).max(0.0), if !include_flag { "" } else if entry.truncated { ",true" } else { ",false" } ); } } out };
 }
 
-/// One per-image row in the Playground Batch Summary CSV export.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct BatchSummaryRow {
-    pub filename: String,
-    pub status: &'static str,
-    pub detection_count: Option<usize>,
-    pub classes: String,
-    pub top_confidence: Option<f32>,
-    pub total_ms: Option<f64>,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    pub error: String,
+crate::pub_structs! {
+    /// One per-image row in the Playground Batch Summary CSV export.
+    #[derive(Clone, Debug, Default, PartialEq)] pub struct BatchSummaryRow { pub filename: String, pub status: &'static str, pub detection_count: Option<usize>, pub classes: String, pub top_confidence: Option<f32>, pub total_ms: Option<f64>, pub width: Option<u32>, pub height: Option<u32>, pub error: String, }
 }
 
 impl BatchSummaryRow {
@@ -143,28 +105,9 @@ impl BatchSummaryRow {
     }
 }
 
-/// Formats per-image Playground batch summary rows as RFC 4180 CSV (CRLF record separators).
-pub fn batch_summary_csv(rows: &[BatchSummaryRow]) -> String {
-    let mut out = String::from(
-        "filename,status,detection_count,classes,top_confidence,total_ms,width,height,error\r\n",
-    );
-    for r in rows {
-        push_csv_safe_text(&mut out, &r.filename);
-        out.push(',');
-        push_csv_safe_text(&mut out, r.status);
-        let _ = write!(out, ",{},", r.detection_count.map_or(String::new(), |n| n.to_string()));
-        push_csv_safe_text(&mut out, &r.classes);
-        let top = r
-            .top_confidence
-            .filter(|v| v.is_finite())
-            .map_or(String::new(), |c| format!("{:.4}", c.clamp(0., 1.)));
-        let ms = r.total_ms.filter(|v| v.is_finite()).map_or(String::new(), |v| format!("{v:.2}"));
-        let [w, h] = [r.width, r.height].map(|v| v.map_or(String::new(), |n| n.to_string()));
-        let _ = write!(out, ",{top},{ms},{w},{h},");
-        push_csv_safe_text(&mut out, &r.error);
-        out.push_str("\r\n");
-    }
-    out
+crate::impl_fns! {
+    /// Formats per-image Playground batch summary rows as RFC 4180 CSV (CRLF record separators).
+    pub fn batch_summary_csv(rows: &[BatchSummaryRow]) -> String => { let mut out = String::from( "filename,status,detection_count,classes,top_confidence,total_ms,width,height,error\r\n", ); for r in rows { push_csv_safe_text(&mut out, &r.filename); out.push(','); push_csv_safe_text(&mut out, r.status); let _ = write!(out, ",{},", r.detection_count.map_or(String::new(), |n| n.to_string())); push_csv_safe_text(&mut out, &r.classes); let top = r .top_confidence .filter(|v| v.is_finite()) .map_or(String::new(), |c| format!("{:.4}", c.clamp(0., 1.))); let ms = r.total_ms.filter(|v| v.is_finite()).map_or(String::new(), |v| format!("{v:.2}")); let [w, h] = [r.width, r.height].map(|v| v.map_or(String::new(), |n| n.to_string())); let _ = write!(out, ",{top},{ms},{w},{h},"); push_csv_safe_text(&mut out, &r.error); out.push_str("\r\n"); } out };
 }
 
 impl FoloApp {
@@ -173,66 +116,9 @@ impl FoloApp {
         pub(crate) fn has_play_batch_export(&self) -> bool => self.play_batch.is_active() && self.batch_view().fresh_items().next().is_some();
         /// Builds the Batch CSV payload, suggested filename, and summary string from fresh batch results.
         pub(crate) fn build_play_batch_export_csv(&self) -> Option<(String, String, String)> => self.with_batch_entries("csv", |_, _, _, entries| batch_detections_csv(entries));
-    }
-
-    fn with_batch_entries<T>(
-        &self,
-        ext: &str,
-        f: impl FnOnce(&str, &str, bool, &[BatchImageExport<'_>]) -> T,
-    ) -> Option<(T, String, String)> {
-        if !self.play_batch.is_active() {
-            return None;
-        }
-        let view = self.batch_view();
-        let model_id = view.model_id?;
-        let model_name = self.play_shown_model().map(|m| m.name.as_str()).unwrap_or(model_id);
-        let entries: Vec<_> = view
-            .fresh_items()
-            .map(|(item, res)| {
-                BatchImageExport::new(
-                    batch_tile_label(item.name.as_ref()),
-                    res.width,
-                    res.height,
-                    &res.pred,
-                    view.visible(res).collect(),
-                    res.truncated(view.conf),
-                )
-            })
-            .collect();
-        if entries.is_empty() {
-            return None;
-        }
-        let total_dets: usize = entries.iter().map(|e| e.detection_count).sum();
-        let note = if entries.iter().any(|e| e.truncated) { " · Candidate limit reached" } else { "" };
-        Some((
-            f(model_name, model_id, view.e2e, &entries),
-            batch_export_filename(model_name, entries.len(), ext),
-            format!(
-                "{} · {}{note}",
-                counted(entries.len() as u64, "image", "images"),
-                plural(total_dets, "detection")
-            ),
-        ))
-    }
-
-    /// Builds the Batch JSON payload, suggested filename, and summary string from fresh batch results.
-    pub(crate) fn build_play_batch_export_json(&self) -> Option<anyhow::Result<(String, String, String)>> {
-        let (res, fname, summary) =
-            self.with_batch_entries("json", |model_name, model_id, e2e, entries| {
-                batch_detections_json(
-                    self.play_inference.active(),
-                    model_name,
-                    model_id,
-                    self.play_conf,
-                    Some(&self.play_thresholds.per_class),
-                    (!e2e)
-                        .then(|| entries.first().and_then(|e| e.effective).map_or(self.play_iou, |e| e.iou)),
-                    self.play_batch.effective_class(self.play_class),
-                    self.play_batch.items.len(),
-                    entries,
-                )
-            })?;
-        Some(res.map(|s| (s, fname, summary)))
+        fn with_batch_entries[T](&self, ext: &str, f: impl FnOnce(&str, &str, bool, &[BatchImageExport<'_>]) -> T,) -> Option<(T, String, String)> => { if !self.play_batch.is_active() { return None; } let view = self.batch_view(); let model_id = view.model_id?; let model_name = self.play_shown_model().map(|m| m.name.as_str()).unwrap_or(model_id); let entries: Vec<_> = view .fresh_items() .map(|(item, res)| { BatchImageExport::new( batch_tile_label(item.name.as_ref()), res.width, res.height, &res.pred, view.visible(res).collect(), res.truncated(view.conf), ) }) .collect(); if entries.is_empty() { return None; } let total_dets: usize = entries.iter().map(|e| e.detection_count).sum(); let note = if entries.iter().any(|e| e.truncated) { " · Candidate limit reached" } else { "" }; Some(( f(model_name, model_id, view.e2e, &entries), batch_export_filename(model_name, entries.len(), ext), format!( "{} · {}{note}", counted(entries.len() as u64, "image", "images"), plural(total_dets, "detection") ), )) };
+        /// Builds the Batch JSON payload, suggested filename, and summary string from fresh batch results.
+        pub(crate) fn build_play_batch_export_json(&self) -> Option<anyhow::Result<(String, String, String)>> => { let (res, fname, summary) = self.with_batch_entries("json", |model_name, model_id, e2e, entries| { batch_detections_json( self.play_inference.active(), model_name, model_id, self.play_conf, Some(&self.play_thresholds.per_class), (!e2e) .then(|| entries.first().and_then(|e| e.effective).map_or(self.play_iou, |e| e.iou)), self.play_batch.effective_class(self.play_class), self.play_batch.items.len(), entries, ) })?; Some(res.map(|s| (s, fname, summary))) };
     }
 
     /// Builds the per-image Batch Summary CSV payload respecting the active Batch QA filter.

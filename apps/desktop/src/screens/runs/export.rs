@@ -6,23 +6,14 @@ use crate::screens::kit::prelude::*;
 use crate::api::*;
 use crate::screens::kit::{class_name as kit_class_name, cli_code_box};
 
-/// Active tab of the Run Detail Checkpoint CLI quick-copy block.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum CheckpointCliMode {
-    #[default]
-    Val,
-    Predict,
+crate::pub_enums! {
+    /// Active tab of the Run Detail Checkpoint CLI quick-copy block.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)] pub enum CheckpointCliMode { #[default] Val, Predict, }
 }
 
-/// Shell-safe `folo val` and `folo predict` commands for a run's saved checkpoint.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CheckpointCliBundle {
-    pub val: String,
-    pub predict: String,
-    pub model_placeholder: Option<String>,
-    pub data_placeholder: Option<String>,
-    pub model_quote_note: Option<String>,
-    pub data_quote_note: Option<String>,
+crate::pub_structs! {
+    /// Shell-safe `folo val` and `folo predict` commands for a run's saved checkpoint.
+    #[derive(Clone, Debug, PartialEq, Eq)] pub struct CheckpointCliBundle { pub val: String, pub predict: String, pub model_placeholder: Option<String>, pub data_placeholder: Option<String>, pub model_quote_note: Option<String>, pub data_quote_note: Option<String>, }
 }
 
 impl CheckpointCliBundle {
@@ -39,16 +30,9 @@ impl CheckpointCliBundle {
     }
 }
 
-/// One row of the latest epoch's per-class AP export, sorted best AP50-95 first.
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
-pub struct RunPerClassExportRow {
-    pub class: u32,
-    pub name: String,
-    pub map50_95: f32,
-    pub map50: f32,
-    pub precision: f32,
-    pub recall: f32,
-    pub delta_prev: Option<f32>,
+crate::pub_structs! {
+    /// One row of the latest epoch's per-class AP export, sorted best AP50-95 first.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize)] pub struct RunPerClassExportRow { pub class: u32, pub name: String, pub map50_95: f32, pub map50: f32, pub precision: f32, pub recall: f32, pub delta_prev: Option<f32>, }
 }
 
 crate::impl_fns! {
@@ -57,88 +41,14 @@ crate::impl_fns! {
     pub fn build_latest_per_class(epochs: &[Epoch], classes: &[String]) -> Vec<RunPerClassExportRow> => latest_per_class_ranked(epochs, |c, delta_prev| RunPerClassExportRow { class: c.class, name: class_name(classes, c.class), map50_95: c.map50_95, map50: c.map50, precision: c.precision, recall: c.recall, delta_prev }, |r| (r.map50_95, r.class));
     /// Suggested filename for a run export (`<slug>-metrics.csv`, `<slug>-per-class.csv`, `<slug>-metrics.json`).
     pub fn run_export_filename(r: &Run, suffix: &str, ext: &str) -> String => format!("{}-{suffix}.{ext}", named_slug(&r.name, &r.id, 64, "run"));
-}
-
-/// Maps and ranks the latest epoch's per-class metrics by AP50-95 descending (ties by class id),
-/// pairing each class with its AP50-95 delta against the previous epoch when present.
-pub(super) fn latest_per_class_ranked<T>(
-    epochs: &[Epoch],
-    mut build: impl FnMut(&ClassMetrics, Option<f32>) -> T,
-    mut key: impl FnMut(&T) -> (f32, u32),
-) -> Vec<T> {
-    let Some(last) = epochs.last().filter(|e| !e.val.per_class.is_empty()) else { return Vec::new() };
-    let prev = epochs.len().checked_sub(2).map(|i| &epochs[i].val.per_class);
-    let mut rows: Vec<T> = last
-        .val
-        .per_class
-        .iter()
-        .map(|c| {
-            let delta =
-                prev.and_then(|p| p.iter().find(|x| x.class == c.class)).map(|p| c.map50_95 - p.map50_95);
-            build(c, delta)
-        })
-        .collect();
-    rows.sort_by(|a, b| {
-        let ((ap_a, cls_a), (ap_b, cls_b)) = (key(a), key(b));
-        ap_b.total_cmp(&ap_a).then(cls_a.cmp(&cls_b))
-    });
-    rows
-}
-
-fn push_csv_f32s(out: &mut String, vals: &[Option<f32>]) {
-    use std::fmt::Write;
-    for v in vals {
-        out.push(',');
-        if let Some(x) = v.filter(|x| x.is_finite()) {
-            let _ = write!(out, "{x}");
-        }
-    }
-    out.push('\n');
-}
-
-/// Formats real loaded per-epoch training & validation metrics as RFC 4180 CSV with LF endings.
-pub fn build_run_metrics_csv(epochs: &[Epoch]) -> String {
-    use std::fmt::Write;
-    let mut out = String::from(
-        "epoch,duration_s,train_box_loss,train_cls_loss,train_dfl_loss,train_total_loss,val_map50,val_map50_95,val_precision,val_recall,val_best_f1_conf\n",
-    );
-    for e in epochs {
-        let _ = write!(out, "{},", e.epoch);
-        if e.duration_s.is_finite() {
-            let _ = write!(out, "{}", e.duration_s);
-        }
-        let (tl, v) = (&e.train_loss, &e.val);
-        push_csv_f32s(
-            &mut out,
-            &[
-                Some(tl.box_),
-                Some(tl.cls),
-                Some(tl.dfl),
-                Some(tl.total),
-                Some(v.map50),
-                Some(v.map50_95),
-                Some(v.precision),
-                Some(v.recall),
-                v.best_f1_conf,
-            ],
-        );
-    }
-    out
-}
-
-/// Formats the latest epoch's per-class AP table as RFC 4180 CSV with LF endings.
-pub fn build_run_per_class_csv(epochs: &[Epoch], classes: &[String]) -> String {
-    use std::fmt::Write;
-    let mut out = String::from("class_id,class_name,ap50_95,ap50,precision,recall,delta_prev\n");
-    for r in build_latest_per_class(epochs, classes) {
-        let _ = write!(out, "{},", r.class);
-        push_csv_safe_text(&mut out, &r.name);
-        push_csv_f32s(
-            &mut out,
-            &[Some(r.map50_95), Some(r.map50), Some(r.precision), Some(r.recall), r.delta_prev],
-        );
-    }
-    out
+    /// Maps and ranks the latest epoch's per-class metrics by AP50-95 descending (ties by class id),
+    /// pairing each class with its AP50-95 delta against the previous epoch when present.
+    pub(super) fn latest_per_class_ranked[T](epochs: &[Epoch], mut build: impl FnMut(&ClassMetrics, Option<f32>) -> T, mut key: impl FnMut(&T) -> (f32, u32),) -> Vec<T> => { let Some(last) = epochs.last().filter(|e| !e.val.per_class.is_empty()) else { return Vec::new() }; let prev = epochs.len().checked_sub(2).map(|i| &epochs[i].val.per_class); let mut rows: Vec<T> = last .val .per_class .iter() .map(|c| { let delta = prev.and_then(|p| p.iter().find(|x| x.class == c.class)).map(|p| c.map50_95 - p.map50_95); build(c, delta) }) .collect(); rows.sort_by(|a, b| { let ((ap_a, cls_a), (ap_b, cls_b)) = (key(a), key(b)); ap_b.total_cmp(&ap_a).then(cls_a.cmp(&cls_b)) }); rows };
+    fn push_csv_f32s(out: &mut String, vals: &[Option<f32>]) => { use std::fmt::Write; for v in vals { out.push(','); if let Some(x) = v.filter(|x| x.is_finite()) { let _ = write!(out, "{x}"); } } out.push('\n'); };
+    /// Formats real loaded per-epoch training & validation metrics as RFC 4180 CSV with LF endings.
+    pub fn build_run_metrics_csv(epochs: &[Epoch]) -> String => { use std::fmt::Write; let mut out = String::from( "epoch,duration_s,train_box_loss,train_cls_loss,train_dfl_loss,train_total_loss,val_map50,val_map50_95,val_precision,val_recall,val_best_f1_conf\n", ); for e in epochs { let _ = write!(out, "{},", e.epoch); if e.duration_s.is_finite() { let _ = write!(out, "{}", e.duration_s); } let (tl, v) = (&e.train_loss, &e.val); push_csv_f32s( &mut out, &[ Some(tl.box_), Some(tl.cls), Some(tl.dfl), Some(tl.total), Some(v.map50), Some(v.map50_95), Some(v.precision), Some(v.recall), v.best_f1_conf, ], ); } out };
+    /// Formats the latest epoch's per-class AP table as RFC 4180 CSV with LF endings.
+    pub fn build_run_per_class_csv(epochs: &[Epoch], classes: &[String]) -> String => { use std::fmt::Write; let mut out = String::from("class_id,class_name,ap50_95,ap50,precision,recall,delta_prev\n"); for r in build_latest_per_class(epochs, classes) { let _ = write!(out, "{},", r.class); push_csv_safe_text(&mut out, &r.name); push_csv_f32s( &mut out, &[Some(r.map50_95), Some(r.map50), Some(r.precision), Some(r.recall), r.delta_prev], ); } out };
 }
 
 /// Builds the structured JSON export payload combining run metadata, request config, resolved
@@ -149,52 +59,12 @@ pub fn build_run_metrics_json(
     classes: &[String],
     dataset_name: Option<&str>,
 ) -> anyhow::Result<String> {
-    #[derive(serde::Serialize)]
-    struct RunMeta<'a> {
-        id: &'a str,
-        name: &'a str,
-        status: RunStatus,
-        device: &'a str,
-        dataset_id: &'a str,
-        dataset_name: Option<&'a str>,
-        model_id: Option<&'a str>,
-        created: &'a str,
-        started: Option<&'a str>,
-        finished: Option<&'a str>,
-        epoch: u32,
-        epochs: u32,
-        best: Option<&'a BestEpoch>,
-    }
-    #[derive(serde::Serialize)]
-    struct ValExport {
-        map50: f32,
-        map50_95: f32,
-        precision: f32,
-        recall: f32,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        best_f1_conf: Option<f32>,
-    }
-    #[derive(serde::Serialize)]
-    struct ClassExport<'a> {
-        name: String,
-        #[serde(flatten)]
-        m: &'a ClassMetrics,
-    }
-    #[derive(serde::Serialize)]
-    struct EpochExport<'a> {
-        epoch: u32,
-        duration_s: f64,
-        train_loss: &'a Loss,
-        val: ValExport,
-        per_class: Vec<ClassExport<'a>>,
-    }
-    #[derive(serde::Serialize)]
-    struct Payload<'a> {
-        run: RunMeta<'a>,
-        config: &'a TrainConfig,
-        resolved: Option<&'a ResolvedTrain>,
-        epochs: Vec<EpochExport<'a>>,
-        latest_per_class: Vec<RunPerClassExportRow>,
+    crate::pub_structs! {
+        #[derive(serde::Serialize)] struct RunMeta['a] { id: &'a str, name: &'a str, status: RunStatus, device: &'a str, dataset_id: &'a str, dataset_name: Option<&'a str>, model_id: Option<&'a str>, created: &'a str, started: Option<&'a str>, finished: Option<&'a str>, epoch: u32, epochs: u32, best: Option<&'a BestEpoch>, }
+        #[derive(serde::Serialize)] struct ValExport { map50: f32, map50_95: f32, precision: f32, recall: f32, #[serde(skip_serializing_if = "Option::is_none")] best_f1_conf: Option<f32>, }
+        #[derive(serde::Serialize)] struct ClassExport['a] { name: String, #[serde(flatten)] m: &'a ClassMetrics, }
+        #[derive(serde::Serialize)] struct EpochExport['a] { epoch: u32, duration_s: f64, train_loss: &'a Loss, val: ValExport, per_class: Vec<ClassExport<'a>>, }
+        #[derive(serde::Serialize)] struct Payload['a] { run: RunMeta<'a>, config: &'a TrainConfig, resolved: Option<&'a ResolvedTrain>, epochs: Vec<EpochExport<'a>>, latest_per_class: Vec<RunPerClassExportRow>, }
     }
 
     let payload = Payload {
@@ -297,69 +167,9 @@ impl FoloApp {
         pub(super) fn save_run_export_file(&mut self, suggested: String, content: String, ok_title: &'static str, summary: String, cx: &mut Cx<'_>) => self.save_text_export(Ok((content, suggested, summary)), ok_title, "Export failed", cx);
         fn export_run_epochs(&mut self, run_id: &str, cx: &mut Cx<'_>) -> Option<(Run, Vec<Epoch>)> => { let r = self.store.run(run_id)?.clone(); let epochs = self.ready_run_data(run_id).map(|d| d.metrics().epochs.clone()).unwrap_or_default(); if epochs.is_empty() { self.toast_detail( Tone::Neutral, "Nothing to export yet", "Wait for at least one evaluated epoch first.", cx, ); return None; } Some((r, epochs)) };
         pub fn export_run_metrics_csv(&mut self, run_id: &str, cx: &mut Cx<'_>) => { let Some((r, epochs)) = self.export_run_epochs(run_id, cx) else { return }; self.save_run_export_file( run_export_filename(&r, "metrics", "csv"), build_run_metrics_csv(&epochs), "Exported run metrics CSV", counted(epochs.len() as u64, "epoch", "epochs"), cx, ); };
-    }
-
-    pub fn export_run_per_class_csv(&mut self, run_id: &str, cx: &mut Cx<'_>) {
-        let Some(r) = self.store.run(run_id).cloned() else { return };
-        let epochs = self.ready_run_data(run_id).map(|d| d.metrics().epochs.clone()).unwrap_or_default();
-        let classes = self.run_classes(&r);
-        let rows = build_latest_per_class(&epochs, &classes);
-        if rows.is_empty() {
-            self.toast_detail(
-                Tone::Neutral,
-                "No per-class metrics to export",
-                "Wait for an evaluated epoch with per-class AP metrics.",
-                cx,
-            );
-            return;
-        }
-        self.save_run_export_file(
-            run_export_filename(&r, "per-class", "csv"),
-            build_run_per_class_csv(&epochs, &classes),
-            "Exported per-class AP CSV",
-            counted(rows.len() as u64, "class", "classes"),
-            cx,
-        );
-    }
-
-    pub fn export_run_metrics_json(&mut self, run_id: &str, cx: &mut Cx<'_>) {
-        let Some((r, epochs)) = self.export_run_epochs(run_id, cx) else { return };
-        let (classes, ds_name) = (self.run_classes(&r), self.store.run_dataset_name(&r));
-        match build_run_metrics_json(&r, &epochs, &classes, Some(&ds_name)) {
-            Ok(json) => self.save_run_export_file(
-                run_export_filename(&r, "metrics", "json"),
-                json,
-                "Exported run metrics JSON",
-                counted(epochs.len() as u64, "epoch", "epochs"),
-                cx,
-            ),
-            Err(e) => self.toast_detail(Tone::Danger, "JSON export failed", e.to_string(), cx),
-        }
-    }
-
-    pub fn copy_run_checkpoint_cli(&mut self, run_id: &str, mode: CheckpointCliMode, cx: &mut Cx<'_>) {
-        let Some(r) = self.store.run(run_id).cloned() else { return };
-        let Some(bundle) = self.checkpoint_cli_for(&r) else {
-            self.toast_detail(
-                Tone::Neutral,
-                "No checkpoint saved yet",
-                "A checkpoint command is ready once the run saves weights.",
-                cx,
-            );
-            return;
-        };
-        let note = bundle.quote_note(mode);
-        let (cmd, title, fallback) = match mode {
-            CheckpointCliMode::Val => {
-                (bundle.val, "Copied val CLI command", "Run in a terminal to evaluate this checkpoint.")
-            }
-            CheckpointCliMode::Predict => (
-                bundle.predict,
-                "Copied predict CLI command",
-                "Replace <images> with an image file or folder path.",
-            ),
-        };
-        self.copy_toast(cmd, Tone::Success, title, Some(note.unwrap_or_else(|| fallback.into()).into()), cx);
+        pub fn export_run_per_class_csv(&mut self, run_id: &str, cx: &mut Cx<'_>) => { let Some(r) = self.store.run(run_id).cloned() else { return }; let epochs = self.ready_run_data(run_id).map(|d| d.metrics().epochs.clone()).unwrap_or_default(); let classes = self.run_classes(&r); let rows = build_latest_per_class(&epochs, &classes); if rows.is_empty() { self.toast_detail( Tone::Neutral, "No per-class metrics to export", "Wait for an evaluated epoch with per-class AP metrics.", cx, ); return; } self.save_run_export_file( run_export_filename(&r, "per-class", "csv"), build_run_per_class_csv(&epochs, &classes), "Exported per-class AP CSV", counted(rows.len() as u64, "class", "classes"), cx, ); };
+        pub fn export_run_metrics_json(&mut self, run_id: &str, cx: &mut Cx<'_>) => { let Some((r, epochs)) = self.export_run_epochs(run_id, cx) else { return }; let (classes, ds_name) = (self.run_classes(&r), self.store.run_dataset_name(&r)); match build_run_metrics_json(&r, &epochs, &classes, Some(&ds_name)) { Ok(json) => self.save_run_export_file( run_export_filename(&r, "metrics", "json"), json, "Exported run metrics JSON", counted(epochs.len() as u64, "epoch", "epochs"), cx, ), Err(e) => self.toast_detail(Tone::Danger, "JSON export failed", e.to_string(), cx), } };
+        pub fn copy_run_checkpoint_cli(&mut self, run_id: &str, mode: CheckpointCliMode, cx: &mut Cx<'_>) => { let Some(r) = self.store.run(run_id).cloned() else { return }; let Some(bundle) = self.checkpoint_cli_for(&r) else { self.toast_detail( Tone::Neutral, "No checkpoint saved yet", "A checkpoint command is ready once the run saves weights.", cx, ); return; }; let note = bundle.quote_note(mode); let (cmd, title, fallback) = match mode { CheckpointCliMode::Val => { (bundle.val, "Copied val CLI command", "Run in a terminal to evaluate this checkpoint.") } CheckpointCliMode::Predict => ( bundle.predict, "Copied predict CLI command", "Replace <images> with an image file or folder path.", ), }; self.copy_toast(cmd, Tone::Success, title, Some(note.unwrap_or_else(|| fallback.into()).into()), cx); };
     }
 
     pub(super) fn run_metrics_export_footer(

@@ -22,27 +22,8 @@ impl AppHarness {
         })
     }
 
-    /// Open the select, scrolling and reopening if the requested row would not fit below it.
-    #[track_caller]
-    pub(crate) fn click_option(&mut self, key: &'static str, i: usize) {
-        let viewport_h = self.drive(|_, w, _| f32::from(w.viewport_size().height));
-        let fits = |trigger: Bounds<Pixels>| {
-            let below = viewport_h - f32::from(trigger.bottom()) - 12.;
-            5. + 33. * (i as f32 + 1.) <= below.min(288.)
-        };
-        let mut trigger = self.open_select(key);
-        if !fits(trigger) {
-            let top = f32::from(trigger.top());
-            self.press("escape");
-            self.drive_frame(|app, _, _| {
-                let at = app.page_scroll.offset();
-                app.page_scroll.set_offset(folo_ui::point(at.x, at.y - folo_ui::px(top - 200.)));
-            });
-            trigger = self.open_select(key);
-        }
-        assert!(fits(trigger), "{key}'s menu opens below it, row {i} shown: {trigger:?}");
-        let menu_top = f32::from(trigger.bottom()) + 4.;
-        self.click_n(f32::from(trigger.left()) + 40., menu_top + 5. + 33. * i as f32 + 16., 1);
-        assert_eq!(self.read(|app| app.menu_open), None, "the click closes {key}'s menu");
+    crate::impl_fns! {
+        /// Open the select, scrolling and reopening if the requested row would not fit below it.
+        #[track_caller] pub(crate) fn click_option(&mut self, key: &'static str, i: usize) => { let viewport_h = self.drive(|_, w, _| f32::from(w.viewport_size().height)); let fits = |trigger: Bounds<Pixels>| { let below = viewport_h - f32::from(trigger.bottom()) - 12.; 5. + 33. * (i as f32 + 1.) <= below.min(288.) }; let mut trigger = self.open_select(key); if !fits(trigger) { let top = f32::from(trigger.top()); self.press("escape"); self.drive_frame(|app, _, _| { let at = app.page_scroll.offset(); app.page_scroll.set_offset(folo_ui::point(at.x, at.y - folo_ui::px(top - 200.))); }); trigger = self.open_select(key); } assert!(fits(trigger), "{key}'s menu opens below it, row {i} shown: {trigger:?}"); let menu_top = f32::from(trigger.bottom()) + 4.; self.click_n(f32::from(trigger.left()) + 40., menu_top + 5. + 33. * i as f32 + 16., 1); assert_eq!(self.read(|app| app.menu_open), None, "the click closes {key}'s menu"); };
     }
 }

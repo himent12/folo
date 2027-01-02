@@ -54,11 +54,9 @@ crate::impl_fns! {
     fn is_identifier(source: &str) -> bool => { let mut chars = source.chars(); chars.next().is_some_and(|c| c.is_alphabetic() || c == '_') && chars.all(|c| c.is_alphanumeric() || c == '_' || c == '-') };
 }
 
-/// One key binding: keystrokes, the action they dispatch, and the context it is active in.
-pub struct KeyBinding {
-    pub(crate) keystrokes: SmallVec<[KeybindingKeystroke; 2]>,
-    pub(crate) action: Box<dyn Action>,
-    pub(crate) context_predicate: Option<Rc<KeyBindingContextPredicate>>,
+crate::pub_structs! {
+    /// One key binding: keystrokes, the action they dispatch, and the context it is active in.
+    pub struct KeyBinding { pub(crate) keystrokes: SmallVec<[KeybindingKeystroke; 2]>, pub(crate) action: Box<dyn Action>, pub(crate) context_predicate: Option<Rc<KeyBindingContextPredicate>>, }
 }
 
 impl KeyBinding {

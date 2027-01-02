@@ -116,12 +116,7 @@ pub(super) fn choice(
 impl FoloApp {
     /// Describe the option under the keyboard cursor without disclosing a user-supplied name.
     pub(super) fn public_option(&self, key: &str, i: usize) -> Option<String> {
-        fn describe_model(app: &FoloApp, m: &crate::api::Model) -> String {
-            let arch = app.store.model_arch(m).as_str();
-            let head = if app.model_e2e(m) { "end-to-end" } else { "NMS" };
-            let map = m.metrics.as_ref().map_or(String::new(), |v| format!(", mAP {:.3}", v.map50_95));
-            format!("{arch}, {} pixels, {head}{map}", m.imgsz)
-        }
+        crate::impl_fns! { fn describe_model(app: &FoloApp, m: &crate::api::Model) -> String => { let arch = app.store.model_arch(m).as_str(); let head = if app.model_e2e(m) { "end-to-end" } else { "NMS" }; let map = m.metrics.as_ref().map_or(String::new(), |v| format!(", mAP {:.3}", v.map50_95)); format!("{arch}, {} pixels, {head}{map}", m.imgsz) }; }
         Some(match key {
             "nr-dataset" => {
                 let dataset = self.store.datasets.ready()?.get(i)?;
@@ -253,26 +248,8 @@ impl FoloApp {
         result.into()
     }
 
-    /// Match the actual entity. Placeholders and visible labels are never authorization to read a field.
-    pub(crate) fn dialog_field(
-        &self,
-        input: &folo_ui::Entity<crate::input::TextInput>,
-    ) -> Option<crate::input::PublicField> {
-        use crate::input::PublicField::{Label, Number};
-        if let Some(f) = &self.register {
-            return [(&f.path, Label("Server path")), (&f.name, Label("Dataset name"))]
-                .into_iter()
-                .find_map(|(entity, field)| (entity.entity_id() == input.entity_id()).then_some(field));
-        }
-        let f = self.new_run.as_ref()?;
-        [
-            (&f.name, Label("Run name")),
-            (&f.epochs_input, Number("Epochs")),
-            (&f.lr_input, Number("Learning rate")),
-            (&f.close_input, Number("Final epochs without mosaic")),
-            (&f.hours_input, Number("Maximum hours")),
-        ]
-        .into_iter()
-        .find_map(|(entity, field)| (entity.entity_id() == input.entity_id()).then_some(field))
+    crate::impl_fns! {
+        /// Match the actual entity. Placeholders and visible labels are never authorization to read a field.
+        pub(crate) fn dialog_field(&self, input: &folo_ui::Entity<crate::input::TextInput>,) -> Option<crate::input::PublicField> => { use crate::input::PublicField::{Label, Number}; if let Some(f) = &self.register { return [(&f.path, Label("Server path")), (&f.name, Label("Dataset name"))] .into_iter() .find_map(|(entity, field)| (entity.entity_id() == input.entity_id()).then_some(field)); } let f = self.new_run.as_ref()?; [ (&f.name, Label("Run name")), (&f.epochs_input, Number("Epochs")), (&f.lr_input, Number("Learning rate")), (&f.close_input, Number("Final epochs without mosaic")), (&f.hours_input, Number("Maximum hours")), ] .into_iter() .find_map(|(entity, field)| (entity.entity_id() == input.entity_id()).then_some(field)) };
     }
 }

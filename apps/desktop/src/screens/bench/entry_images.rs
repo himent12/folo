@@ -296,30 +296,7 @@ impl FoloApp {
         panel(&t).child(header).children(retry_anchor).trio(filter_bar, results_body, footer).any()
     }
 
-    fn set_entry_image_filter(&mut self, bid: &str, eid: &str, filter: EntryImageFilter, cx: &mut Cx<'_>) {
-        if filter == EntryImageFilter::All {
-            self.bench.entry_grid_min_h = None;
-        } else if self.bench.entry_image_filter != filter {
-            let depth = -f32::from(self.page_scroll.offset().y);
-            let floor = if depth > 0.5 {
-                let slack = (f32::from(self.page_scroll.max_offset().height) - depth).max(0.);
-                (self.bench.entry_grid_height.get() - slack).max(0.)
-            } else {
-                0.
-            };
-            self.bench.entry_grid_min_h = (floor > 1.).then(|| ((bid.to_string(), eid.to_string()), floor));
-        }
-        self.bench.entry_image_filter = filter;
-        if let Some((sb, se, sid)) = self.bench.selected_entry_image.clone() {
-            let keep = self.bench.entry_images.get(&(sb, se)).and_then(|x| x.page.ready()).is_some_and(|p| {
-                p.images.iter().any(|im| im.image.id == sid && entry_image_matches_filter(im, filter))
-            });
-            if !keep {
-                (self.bench.selected_entry_image, self.bench.entry_image_reveal) = (None, None);
-            }
-        }
-        cx.notify();
-    }
+    crate::impl_fns! { fn set_entry_image_filter(&mut self, bid: &str, eid: &str, filter: EntryImageFilter, cx: &mut Cx<'_>) => { if filter == EntryImageFilter::All { self.bench.entry_grid_min_h = None; } else if self.bench.entry_image_filter != filter { let depth = -f32::from(self.page_scroll.offset().y); let floor = if depth > 0.5 { let slack = (f32::from(self.page_scroll.max_offset().height) - depth).max(0.); (self.bench.entry_grid_height.get() - slack).max(0.) } else { 0. }; self.bench.entry_grid_min_h = (floor > 1.).then(|| ((bid.to_string(), eid.to_string()), floor)); } self.bench.entry_image_filter = filter; if let Some((sb, se, sid)) = self.bench.selected_entry_image.clone() { let keep = self.bench.entry_images.get(&(sb, se)).and_then(|x| x.page.ready()).is_some_and(|p| { p.images.iter().any(|im| im.image.id == sid && entry_image_matches_filter(im, filter)) }); if !keep { (self.bench.selected_entry_image, self.bench.entry_image_reveal) = (None, None); } } cx.notify(); }; }
 
     fn entry_image_filter_bar(
         &mut self,
@@ -379,11 +356,9 @@ impl FoloApp {
     }
 }
 
-/// Compact per-tile TP / FP / FN badge strip computed directly from each image's error stats.
-fn tile_error_badges(t: &Theme, st: &ImageErrorStats) -> El {
-    crate::screens::kit::eval_error_badges(t, st.tp, st.fp, st.fn_count)
-        .child_if(!st.has_errors() && st.tp == 0, || badge(t, "Clean", Tone::Neutral))
-        .any()
+crate::impl_fns! {
+    /// Compact per-tile TP / FP / FN badge strip computed directly from each image's error stats.
+    fn tile_error_badges(t: &Theme, st: &ImageErrorStats) -> El => crate::screens::kit::eval_error_badges(t, st.tp, st.fp, st.fn_count) .child_if(!st.has_errors() && st.tp == 0, || badge(t, "Clean", Tone::Neutral)) .any();
 }
 
 #[cfg(test)]

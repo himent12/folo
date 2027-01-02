@@ -8,45 +8,12 @@ use crate::store::ImgKind;
 use crate::theme::alpha;
 use crate::viz::{DrawBox, Fit};
 
-/// Shared by the active frame header and the thumbnail's keyboard and pointer descriptions.
-pub(super) fn review_status(active: &LabelImage) -> (&'static str, Tone) {
-    match (active.status, active.reviewed, active.source) {
-        (LabelImageStatus::Labeled, true, Some(LabelSource::Manual)) => ("Edited · Reviewed", Tone::Success),
-        (LabelImageStatus::Labeled, true, _) => ("Reviewed", Tone::Success),
-        (LabelImageStatus::Labeled, false, _) => ("To review", Tone::Accent),
-        (LabelImageStatus::Labeling, _, _) => ("Labeling…", Tone::Accent),
-        (LabelImageStatus::Pending, _, _) => ("Pending", Tone::Neutral),
-        (LabelImageStatus::Failed, _, _) => ("Failed", Tone::Danger),
-    }
-}
-
-fn review_mark(t: &Theme, im: &LabelImage, tone: Tone) -> El {
-    let (_, ink, _) = tone.colors(t);
-    let mark = match (im.status, im.reviewed) {
-        (LabelImageStatus::Labeled, true) => icon("icons/status-check.svg", 9., ink).any(),
-        (LabelImageStatus::Labeled, false) => {
-            div().size(px(8.)).rounded_full().border_2().border_color(ink).any()
-        }
-        (LabelImageStatus::Failed, _) => icon("icons/status-cross.svg", 9., ink).any(),
-        (LabelImageStatus::Labeling, _) => icon("icons/clock.svg", 11., ink).any(),
-        (LabelImageStatus::Pending, _) => div().size(px(5.)).rounded_full().bg(ink).any(),
-    };
-    div()
-        .absolute()
-        .top(px(2.))
-        .right(px(2.))
-        .size(px(16.))
-        .rounded_full()
-        .center()
-        .bg(t.bg_panel)
-        .child(mark)
-        .any()
-}
-
-/// Computes how many 72 px thumbnails (with 6 px gaps) fit inside `review_w` without clipping.
-pub(crate) fn filmstrip_max_tiles(review_w: f32) -> usize {
-    let inner = (review_w - 30.).max(0.);
-    (((inner + 6.) / 78.).floor() as usize).clamp(3, 12)
+crate::impl_fns! {
+    /// Shared by the active frame header and the thumbnail's keyboard and pointer descriptions.
+    pub(super) fn review_status(active: &LabelImage) -> (&'static str, Tone) => match (active.status, active.reviewed, active.source) { (LabelImageStatus::Labeled, true, Some(LabelSource::Manual)) => ("Edited · Reviewed", Tone::Success), (LabelImageStatus::Labeled, true, _) => ("Reviewed", Tone::Success), (LabelImageStatus::Labeled, false, _) => ("To review", Tone::Accent), (LabelImageStatus::Labeling, _, _) => ("Labeling…", Tone::Accent), (LabelImageStatus::Pending, _, _) => ("Pending", Tone::Neutral), (LabelImageStatus::Failed, _, _) => ("Failed", Tone::Danger), };
+    fn review_mark(t: &Theme, im: &LabelImage, tone: Tone) -> El => { let (_, ink, _) = tone.colors(t); let mark = match (im.status, im.reviewed) { (LabelImageStatus::Labeled, true) => icon("icons/status-check.svg", 9., ink).any(), (LabelImageStatus::Labeled, false) => { div().size(px(8.)).rounded_full().border_2().border_color(ink).any() } (LabelImageStatus::Failed, _) => icon("icons/status-cross.svg", 9., ink).any(), (LabelImageStatus::Labeling, _) => icon("icons/clock.svg", 11., ink).any(), (LabelImageStatus::Pending, _) => div().size(px(5.)).rounded_full().bg(ink).any(), }; div() .absolute() .top(px(2.)) .right(px(2.)) .size(px(16.)) .rounded_full() .center() .bg(t.bg_panel) .child(mark) .any() };
+    /// Computes how many 72 px thumbnails (with 6 px gaps) fit inside `review_w` without clipping.
+    pub(crate) fn filmstrip_max_tiles(review_w: f32) -> usize => { let inner = (review_w - 30.).max(0.); (((inner + 6.) / 78.).floor() as usize).clamp(3, 12) };
 }
 
 impl FoloApp {

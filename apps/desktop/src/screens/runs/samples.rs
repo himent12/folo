@@ -15,14 +15,7 @@ use crate::viz::{DrawBox, Fit};
 pub(crate) const SAMPLE_CONF: (f32, f32, f32) = (0.25, 0.95, 0.05);
 const PER_ROW: usize = 4;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-pub enum SampleErrorFilter {
-    #[default]
-    All,
-    Fp,
-    Fn,
-    Tp,
-}
+crate::pub_enums! { #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)] pub enum SampleErrorFilter { #[default] All, Fp, Fn, Tp, } }
 
 impl SampleErrorFilter {
     crate::impl_fns! {
@@ -30,14 +23,7 @@ impl SampleErrorFilter {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-pub enum SampleSort {
-    #[default]
-    Default,
-    WorstErrors,
-    MostFp,
-    MostFn,
-}
+crate::pub_enums! { #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)] pub enum SampleSort { #[default] Default, WorstErrors, MostFp, MostFn, } }
 
 impl SampleSort {
     pub const ALL: [Self; 4] = [Self::Default, Self::WorstErrors, Self::MostFp, Self::MostFn];
@@ -46,13 +32,7 @@ impl SampleSort {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SampleErrorStats {
-    pub tp: u32,
-    pub fp: u32,
-    pub fn_count: u32,
-    pub mean_iou: Option<f32>,
-}
+crate::pub_structs! { #[derive(Clone, Copy, Debug, PartialEq)] pub struct SampleErrorStats { pub tp: u32, pub fp: u32, pub fn_count: u32, pub mean_iou: Option<f32>, } }
 
 impl SampleErrorStats {
     crate::impl_fns! {
@@ -61,13 +41,7 @@ impl SampleErrorStats {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SampleFilterCounts {
-    pub all: usize,
-    pub fp: usize,
-    pub fn_count: usize,
-    pub tp: usize,
-}
+crate::pub_structs! { #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub struct SampleFilterCounts { pub all: usize, pub fp: usize, pub fn_count: usize, pub tp: usize, } }
 
 crate::impl_fns! {
     /// Classifies a validation sample's predictions (`score >= min_conf`) against its ground truth
@@ -77,39 +51,7 @@ crate::impl_fns! {
     /// Saved sample epochs in dropdown order, excluding the live "Latest" slot.
     pub(crate) fn sample_epochs(latest: u32) -> Vec<u32> => (1..latest).rev().filter(|&e| e == 1 || e % 5 == 0).collect();
     pub fn count_sample_filters(analyzed: &[(usize, &Sample, SampleErrorStats)]) -> SampleFilterCounts => { let mut c = SampleFilterCounts { all: analyzed.len(), ..Default::default() }; for (_, _, st) in analyzed { c.fp += usize::from(st.fp > 0); c.fn_count += usize::from(st.fn_count > 0); c.tp += usize::from(st.tp > 0); } c };
-}
-
-pub fn filter_and_sort_samples(
-    analyzed: Vec<(usize, &Sample, SampleErrorStats)>,
-    filter: SampleErrorFilter,
-    sort: SampleSort,
-) -> Vec<(usize, &Sample, SampleErrorStats)> {
-    let mut out: Vec<_> = analyzed.into_iter().filter(|(_, _, st)| filter.matches(st)).collect();
-    let iou_key = |st: &SampleErrorStats| st.mean_iou.unwrap_or(if st.has_errors() { 0.0 } else { 2.0 });
-    match sort {
-        SampleSort::Default => {}
-        SampleSort::WorstErrors => out.sort_by(|a, b| {
-            b.2.total_errors()
-                .cmp(&a.2.total_errors())
-                .then_with(|| b.2.fn_count.cmp(&a.2.fn_count))
-                .then_with(|| b.2.fp.cmp(&a.2.fp))
-                .then_with(|| iou_key(&a.2).total_cmp(&iou_key(&b.2)))
-                .then_with(|| a.0.cmp(&b.0))
-        }),
-        SampleSort::MostFp => out.sort_by(|a, b| {
-            b.2.fp
-                .cmp(&a.2.fp)
-                .then_with(|| b.2.total_errors().cmp(&a.2.total_errors()))
-                .then_with(|| a.0.cmp(&b.0))
-        }),
-        SampleSort::MostFn => out.sort_by(|a, b| {
-            b.2.fn_count
-                .cmp(&a.2.fn_count)
-                .then_with(|| b.2.total_errors().cmp(&a.2.total_errors()))
-                .then_with(|| a.0.cmp(&b.0))
-        }),
-    }
-    out
+    pub fn filter_and_sort_samples(analyzed: Vec<(usize, &Sample, SampleErrorStats)>, filter: SampleErrorFilter, sort: SampleSort,) -> Vec<(usize, &Sample, SampleErrorStats)> => { let mut out: Vec<_> = analyzed.into_iter().filter(|(_, _, st)| filter.matches(st)).collect(); let iou_key = |st: &SampleErrorStats| st.mean_iou.unwrap_or(if st.has_errors() { 0.0 } else { 2.0 }); match sort { SampleSort::Default => {} SampleSort::WorstErrors => out.sort_by(|a, b| { b.2.total_errors() .cmp(&a.2.total_errors()) .then_with(|| b.2.fn_count.cmp(&a.2.fn_count)) .then_with(|| b.2.fp.cmp(&a.2.fp)) .then_with(|| iou_key(&a.2).total_cmp(&iou_key(&b.2))) .then_with(|| a.0.cmp(&b.0)) }), SampleSort::MostFp => out.sort_by(|a, b| { b.2.fp .cmp(&a.2.fp) .then_with(|| b.2.total_errors().cmp(&a.2.total_errors())) .then_with(|| a.0.cmp(&b.0)) }), SampleSort::MostFn => out.sort_by(|a, b| { b.2.fn_count .cmp(&a.2.fn_count) .then_with(|| b.2.total_errors().cmp(&a.2.total_errors())) .then_with(|| a.0.cmp(&b.0)) }), } out };
 }
 
 impl FoloApp {

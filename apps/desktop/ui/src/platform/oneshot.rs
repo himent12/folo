@@ -8,11 +8,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
-struct State<T> {
-    value: Option<T>,
-    waker: Option<Waker>,
-    sender_gone: bool,
-}
+crate::pub_structs! { struct State[T] { value: Option<T>, waker: Option<Waker>, sender_gone: bool, } }
 
 crate::impl_fns! {
     /// Creates a sender and receiver for one value.

@@ -15,11 +15,9 @@ use super::{Action, FoloApp, RunFilter, set_input};
 /// Maximum deletions retained in memory.
 pub const KEEP: usize = 256;
 
-/// Bounded FIFO map of recently deleted item ids to display names.
-#[derive(Default)]
-pub struct Deleted {
-    names: HashMap<String, String>,
-    order: VecDeque<String>,
+crate::pub_structs! {
+    /// Bounded FIFO map of recently deleted item ids to display names.
+    #[derive(Default)] pub struct Deleted { names: HashMap<String, String>, order: VecDeque<String>, }
 }
 
 impl Deleted {
@@ -157,59 +155,10 @@ type PressListener = Box<dyn Fn(&folo_ui::MouseDownEvent, &mut Window, &mut App)
 impl FoloApp {
     crate::impl_fns! {
         pub(super) fn reset_run_filters(&mut self, filter: RunFilter, cx: &mut Cx<'_>) => { (self.run_filter, self.run_family_filter, self.run_arch_filter) = (filter, None, None); set_input(&self.run_search.clone(), "", cx); };
-    }
-
-    pub fn navigate(&mut self, route: Route, window: &mut Window, cx: &mut Cx<'_>) {
-        let route = match deleted_route(&self.deleted, &route) {
-            Some((name, list)) => {
-                self.toast(Tone::Neutral, gone_title(&name, &route), None, cx);
-                list
-            }
-            None => route,
-        };
-        if matches!(route, Route::Model(_)) {
-            self.cm_cell = None;
-            self.cm_hovered = false;
-            self.cm_anchor = (0, 0);
-        }
-        if route == self.route {
-            return;
-        }
-        if self.label_route_has_renderable_dirty_draft() {
-            self.label.editor.pending_switch = Some(crate::label::PendingImageSwitch::Navigate(route));
-            return cx.notify();
-        }
-        let prev = std::mem::replace(&mut self.route, route);
-        if self.route == Route::Runs && !matches!(prev, Route::Run(_) | Route::RunCompare) {
-            self.reset_run_filters(RunFilter::All, cx);
-        }
-        push_history(&mut self.history, prev);
-        self.forward_history.clear();
-        self.after_navigate(window, cx);
-    }
-
-    crate::impl_fns! {
+        pub fn navigate(&mut self, route: Route, window: &mut Window, cx: &mut Cx<'_>) => { let route = match deleted_route(&self.deleted, &route) { Some((name, list)) => { self.toast(Tone::Neutral, gone_title(&name, &route), None, cx); list } None => route, }; if matches!(route, Route::Model(_)) { self.cm_cell = None; self.cm_hovered = false; self.cm_anchor = (0, 0); }; if route == self.route { return; }; if self.label_route_has_renderable_dirty_draft() { self.label.editor.pending_switch = Some(crate::label::PendingImageSwitch::Navigate(route)); return cx.notify(); } let prev = std::mem::replace(&mut self.route, route); if self.route == Route::Runs && !matches!(prev, Route::Run(_) | Route::RunCompare) { self.reset_run_filters(RunFilter::All, cx); } push_history(&mut self.history, prev); self.forward_history.clear(); self.after_navigate(window, cx); };
         fn route_gone(&self, route: &Route) -> bool => { if deleted_route(&self.deleted, route).is_some() { return true; } match route { Route::Bench(id) | Route::BenchCompare(id) => self.bench.removed.contains_key(id), Route::BenchEntry(b, e) => { self.bench.removed.contains_key(b) || self.bench.removed.contains_key(e) } Route::LabelJob(id) => self.label.removed.contains(id), _ => false, } };
         fn step_history(&mut self, forward: bool, window: &mut Window, cx: &mut Cx<'_>) -> bool => { while let Some(r) = if forward { self.forward_history.pop() } else { self.history.pop() } { if r != self.route && !self.route_gone(&r) { let prev = std::mem::replace(&mut self.route, r); push_history(if forward { &mut self.history } else { &mut self.forward_history }, prev); self.after_navigate(window, cx); return true; } } false };
-    }
-
-    pub fn back(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
-        if self.label_route_has_renderable_dirty_draft() {
-            self.label.editor.pending_switch = Some(crate::label::PendingImageSwitch::Back);
-            return cx.notify();
-        }
-        if self.step_history(false, window, cx) {
-            return;
-        }
-        if let Some(parent) = self.parent_route() {
-            let target = if self.route_gone(&parent) { Route::Benches } else { parent };
-            let prev = std::mem::replace(&mut self.route, target);
-            push_history(&mut self.forward_history, prev);
-            self.after_navigate(window, cx);
-        }
-    }
-
-    crate::impl_fns! {
+        pub fn back(&mut self, window: &mut Window, cx: &mut Cx<'_>) => { if self.label_route_has_renderable_dirty_draft() { self.label.editor.pending_switch = Some(crate::label::PendingImageSwitch::Back); return cx.notify(); }; if self.step_history(false, window, cx) { return; }; if let Some(parent) = self.parent_route() { let target = if self.route_gone(&parent) { Route::Benches } else { parent }; let prev = std::mem::replace(&mut self.route, target); push_history(&mut self.forward_history, prev); self.after_navigate(window, cx); } };
         pub fn forward(&mut self, window: &mut Window, cx: &mut Cx<'_>) => { if self.label_route_has_renderable_dirty_draft() && self.forward_history.iter().any(|r| r != &self.route && !self.route_gone(r)) { self.label.editor.pending_switch = Some(crate::label::PendingImageSwitch::Forward); return cx.notify(); } self.step_history(true, window, cx); };
         pub fn parent_route(&self) -> Option<Route> => match &self.route { Route::Dataset(_) => Some(Route::Datasets), Route::Run(_) | Route::RunCompare => Some(Route::Runs), Route::Model(_) | Route::ModelCompare => Some(Route::Models), Route::Bench(_) => Some(Route::Benches), Route::BenchEntry(b, _) | Route::BenchCompare(b) => Some(Route::Bench(b.clone())), Route::LabelJob(_) => Some(Route::LabelJobs), _ => None, };
     }
@@ -400,74 +349,9 @@ impl FoloApp {
         }
     }
 
-    pub(super) fn cycle_region(&mut self, forward: bool, window: &mut Window, cx: &mut Cx<'_>) {
-        if self.modal_open() || self.palette.is_some() {
-            return;
-        }
-        self.close_menus();
-        let nav = self.route.section().nav_id();
-        let in_nav = self
-            .focus
-            .borrow()
-            .iter()
-            .any(|(k, f)| (k.starts_with("nav-") || k.as_ref() == "connection") && f.is_focused(window));
-        let at = if in_nav {
-            0
-        } else if self.focus.borrow().iter().any(|(k, f)| k.starts_with("titlebar-") && f.is_focused(window))
-        {
-            1
-        } else {
-            2
-        };
-        self.kb = true;
-        match (at + if forward { 1 } else { 2 }) % 3 {
-            0 => window.focus(&self.fh(nav, cx)),
-            1 => window.focus(&self.fh("titlebar-search", cx)),
-            _ => {
-                window.focus(&self.fh("page-region", cx));
-                self.cycle_focus(true, window, cx);
-            }
-        }
-        cx.notify();
-    }
-
-    pub(super) fn cycle_focus(&mut self, forward: bool, window: &mut Window, cx: &mut Cx<'_>) {
-        let containers = if self.inspector.is_some() {
-            vec![self.insp_list_scroll.clone()]
-        } else if self.new_run.is_some()
-            || self.register.is_some()
-            || self.synth.is_some()
-            || self.cloud.connect.is_some()
-        {
-            vec![self.dialog_scroll.clone()]
-        } else if matches!(self.route, Route::Playground) {
-            vec![self.play_thresh_scroll.clone(), self.play_side_scroll.clone(), self.page_scroll.clone()]
-        } else if matches!(self.route, Route::Model(_)) {
-            vec![self.pc_scroll.clone(), self.page_scroll.clone()]
-        } else {
-            vec![self.page_scroll.clone()]
-        };
-        REVEAL.with(|r| *r.borrow_mut() = Some(containers));
-        cx.notify();
-        for _ in 0..512 {
-            if forward {
-                window.focus_next();
-            } else {
-                window.focus_prev();
-            }
-            if self.focus_in_scope(window, cx) {
-                return;
-            }
-        }
-        if let Some(p) = &self.palette
-            && self.confirm_close.is_none()
-        {
-            window.focus(&p.input.read(cx).focus_handle(cx));
-        } else if self.dialog_open() {
-            window.focus(&self.root_focus);
-        } else if self.inspector.is_some() {
-            window.focus(&self.inspector_focus);
-        }
+    crate::impl_fns! {
+        pub(super) fn cycle_region(&mut self, forward: bool, window: &mut Window, cx: &mut Cx<'_>) => { if self.modal_open() || self.palette.is_some() { return; } self.close_menus(); let nav = self.route.section().nav_id(); let in_nav = self .focus .borrow() .iter() .any(|(k, f)| (k.starts_with("nav-") || k.as_ref() == "connection") && f.is_focused(window)); let at = if in_nav { 0 } else if self.focus.borrow().iter().any(|(k, f)| k.starts_with("titlebar-") && f.is_focused(window)) { 1 } else { 2 }; self.kb = true; match (at + if forward { 1 } else { 2 }) % 3 { 0 => window.focus(&self.fh(nav, cx)), 1 => window.focus(&self.fh("titlebar-search", cx)), _ => { window.focus(&self.fh("page-region", cx)); self.cycle_focus(true, window, cx); } } cx.notify(); };
+        pub(super) fn cycle_focus(&mut self, forward: bool, window: &mut Window, cx: &mut Cx<'_>) => { let containers = if self.inspector.is_some() { vec![self.insp_list_scroll.clone()] } else if self.new_run.is_some() || self.register.is_some() || self.synth.is_some() || self.cloud.connect.is_some() { vec![self.dialog_scroll.clone()] } else if matches!(self.route, Route::Playground) { vec![self.play_thresh_scroll.clone(), self.play_side_scroll.clone(), self.page_scroll.clone()] } else if matches!(self.route, Route::Model(_)) { vec![self.pc_scroll.clone(), self.page_scroll.clone()] } else { vec![self.page_scroll.clone()] }; REVEAL.with(|r| *r.borrow_mut() = Some(containers)); cx.notify(); for _ in 0..512 { if forward { window.focus_next(); } else { window.focus_prev(); }; if self.focus_in_scope(window, cx) { return; } }; if let Some(p) = &self.palette && self.confirm_close.is_none() { window.focus(&p.input.read(cx).focus_handle(cx)); } else if self.dialog_open() { window.focus(&self.root_focus); } else if self.inspector.is_some() { window.focus(&self.inspector_focus); } };
     }
 }
 
@@ -475,61 +359,9 @@ thread_local! {
     pub(super) static REVEAL: RefCell<Option<Vec<ScrollHandle>>> = const { RefCell::new(None) };
 }
 
-fn scroll_bounds_into_view(
-    b: Bounds<Pixels>,
-    h: &ScrollHandle,
-    top_m: Pixels,
-    bottom_m: Pixels,
-    tall_top_uses_margin: bool,
-    w: &mut Window,
-) -> Option<Pixels> {
-    let (vp, margin) = (h.bounds(), px(8.));
-    let tall = b.size.height + top_m + bottom_m > vp.size.height;
-    let dy = if b.top() - top_m < vp.top() && !tall {
-        b.top() - top_m - vp.top()
-    } else if tall {
-        let top_above = if tall_top_uses_margin { b.top() - top_m < vp.top() } else { b.top() < vp.top() };
-        if top_above || b.top() + margin > vp.bottom() - margin * 4. {
-            b.top() - top_m - vp.top()
-        } else {
-            px(0.)
-        }
-    } else if b.bottom() + bottom_m > vp.bottom() {
-        b.bottom() + bottom_m - vp.bottom()
-    } else {
-        px(0.)
-    };
-    if dy != px(0.) {
-        let off = h.offset();
-        let y = (off.y - dy).clamp(-h.max_offset().height, px(0.));
-        if (f32::from(y) - f32::from(off.y)).abs() > 0.5 {
-            h.set_offset(folo_ui::point(off.x, y));
-            w.request_animation_frame();
-            return Some(off.y - y);
-        }
-    }
-    None
-}
-
-fn reveal(mut b: Bounds<Pixels>, window: &mut Window) {
-    let Some(handles) = REVEAL.with(|r| r.borrow_mut().take()) else { return };
-    let (mask, tol) = (window.content_mask().bounds, px(1.));
-    for h in handles {
-        let vp = h.bounds();
-        let inside = mask.left() >= vp.left() - tol
-            && mask.right() <= vp.right() + tol
-            && mask.top() >= vp.top() - tol
-            && mask.bottom() <= vp.bottom() + tol;
-        if vp.size.width <= px(0.) || !inside {
-            continue;
-        }
-        if let Some(delta) = scroll_bounds_into_view(b, &h, px(32.), px(40.), false, window) {
-            b.origin.y -= delta;
-        }
-    }
-}
-
 crate::impl_fns! {
+    fn scroll_bounds_into_view(b: Bounds<Pixels>, h: &ScrollHandle, top_m: Pixels, bottom_m: Pixels, tall_top_uses_margin: bool, w: &mut Window,) -> Option<Pixels> => { let (vp, margin) = (h.bounds(), px(8.)); let tall = b.size.height + top_m + bottom_m > vp.size.height; let dy = if b.top() - top_m < vp.top() && !tall { b.top() - top_m - vp.top() } else if tall { let top_above = if tall_top_uses_margin { b.top() - top_m < vp.top() } else { b.top() < vp.top() }; if top_above || b.top() + margin > vp.bottom() - margin * 4. { b.top() - top_m - vp.top() } else { px(0.) } } else if b.bottom() + bottom_m > vp.bottom() { b.bottom() + bottom_m - vp.bottom() } else { px(0.) }; if dy != px(0.) { let off = h.offset(); let y = (off.y - dy).clamp(-h.max_offset().height, px(0.)); if (f32::from(y) - f32::from(off.y)).abs() > 0.5 { h.set_offset(folo_ui::point(off.x, y)); w.request_animation_frame(); return Some(off.y - y); } } None };
+    fn reveal(mut b: Bounds<Pixels>, window: &mut Window) => { let Some(handles) = REVEAL.with(|r| r.borrow_mut().take()) else { return }; let (mask, tol) = (window.content_mask().bounds, px(1.)); for h in handles { let vp = h.bounds(); let inside = mask.left() >= vp.left() - tol && mask.right() <= vp.right() + tol && mask.top() >= vp.top() - tol && mask.bottom() <= vp.bottom() + tol; if vp.size.width <= px(0.) || !inside { continue; }; if let Some(delta) = scroll_bounds_into_view(b, &h, px(32.), px(40.), false, window) { b.origin.y -= delta; } } };
     pub(crate) fn reveal_pending() -> bool => REVEAL.with(|r| r.borrow().is_some());
     pub(crate) fn reveal_bounds_in_scroll(b: Bounds<Pixels>, h: &ScrollHandle, window: &mut Window) -> bool => { let vp = h.bounds(); vp.size.width > px(0.) && vp.size.height > px(0.) && scroll_bounds_into_view(b, h, px(16.), px(40.), true, window).is_some() };
     /// Keyboard focus ring: 2 px in the focus colour, 2 px outside the control.

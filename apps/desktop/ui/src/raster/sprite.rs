@@ -162,12 +162,9 @@ crate::impl_fns! {
     pub(crate) fn draw_glyph(t: &mut Target, mask: &AlphaMask, origin: (i32, i32), lut: &AlphaLut, tint: &Tint, r: IRect,) => { let r = r.intersect(&mask_rect(origin, mask.size.width.0, mask.size.height.0)); if !r.is_empty() && holds(mask.data.len(), mask.size, 1) { draw_mask(t, &mask.data, mask.size.width.0 as usize, origin, lut, tint, r); } };
 }
 
-/// Fixed-point linear sampler axis matching GPU texel-centre addressing (8-bit filter weight).
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Axis {
-    k0: i64,
-    k: i64,
-    n: i32,
+crate::pub_structs! {
+    /// Fixed-point linear sampler axis matching GPU texel-centre addressing (8-bit filter weight).
+    #[derive(Clone, Copy, Debug)] pub(crate) struct Axis { k0: i64, k: i64, n: i32, }
 }
 
 impl Axis {
@@ -224,24 +221,8 @@ pub(crate) fn draw_svg(
 crate::impl_fns! {
     #[inline(always)]
     fn svg_alpha(lut: &AlphaLut, s: u32) -> u32 => { let (i, f) = ((s >> 16) as usize, (s & 0xffff) as u64); let a0 = lut.alphas[i] as u64; if f == 0 { return a0 as u32; } let a1 = lut.alphas[(i + 1).min(255)] as u64; ((a0 * (65536 - f) + a1 * f + (1 << 15)) >> 16).min(ONE as u64) as u32 };
-}
-
-/// Premultiplied BGRA emoji, 1:1, scaled by `opacity` (`0..=ONE`).
-pub(crate) fn draw_color(t: &mut Target, mask: &ColorMask, origin: (i32, i32), opacity: u32, r: IRect) {
-    let r = r.intersect(&mask_rect(origin, mask.size.width.0, mask.size.height.0));
-    if r.is_empty() || !holds(mask.data.len(), mask.size, 4) {
-        return;
-    }
-    let (w, x0) = (mask.size.width.0 as usize, (r.x0 - origin.0) as usize);
-    for y in r.y0..r.y1 {
-        let start = ((y - origin.1) as usize * w + x0) * 4;
-        let src = &mask.data[start..start + (r.x1 - r.x0) as usize * 4];
-        for (p, s) in t.row(y, r.x0, r.x1).iter_mut().zip(src.as_chunks::<4>().0) {
-            if s[3] != 0 {
-                *p = over_pm8(*p, s[3] as u32, s[2] as u32, s[1] as u32, s[0] as u32, opacity);
-            }
-        }
-    }
+    /// Premultiplied BGRA emoji, 1:1, scaled by `opacity` (`0..=ONE`).
+    pub(crate) fn draw_color(t: &mut Target, mask: &ColorMask, origin: (i32, i32), opacity: u32, r: IRect) => { let r = r.intersect(&mask_rect(origin, mask.size.width.0, mask.size.height.0)); if r.is_empty() || !holds(mask.data.len(), mask.size, 4) { return; } let (w, x0) = (mask.size.width.0 as usize, (r.x0 - origin.0) as usize); for y in r.y0..r.y1 { let start = ((y - origin.1) as usize * w + x0) * 4; let src = &mask.data[start..start + (r.x1 - r.x0) as usize * 4]; for (p, s) in t.row(y, r.x0, r.x1).iter_mut().zip(src.as_chunks::<4>().0) { if s[3] != 0 { *p = over_pm8(*p, s[3] as u32, s[2] as u32, s[1] as u32, s[0] as u32, opacity); } } } };
 }
 
 #[cfg(test)]

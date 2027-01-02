@@ -16,20 +16,9 @@ use crate::synth::{Rng, hash};
 use super::{ensure, err};
 use seed::{default_discrete_actions, seed_rl_inner};
 
-pub(super) struct MockRlRunEntry {
-    pub(super) run: RlRun,
-    pub(super) metrics: RlRunMetrics,
-    pub(super) subscribers: Vec<Sender<RlEvent>>,
-    pub(super) stop_flag: Arc<AtomicBool>,
-}
-
-pub(super) struct MockRlInner {
-    pub(super) agents: Vec<LabelAgent>,
-    pub(super) base_models: Vec<RlBaseModel>,
-    pub(super) envs: Vec<RlEnv>,
-    pub(super) runs: Vec<MockRlRunEntry>,
-    pub(super) policies: Vec<RlPolicy>,
-    pub(super) seq: u64,
+crate::pub_structs! {
+    pub(super) struct MockRlRunEntry { pub(super) run: RlRun, pub(super) metrics: RlRunMetrics, pub(super) subscribers: Vec<Sender<RlEvent>>, pub(super) stop_flag: Arc<AtomicBool>, }
+    pub(super) struct MockRlInner { pub(super) agents: Vec<LabelAgent>, pub(super) base_models: Vec<RlBaseModel>, pub(super) envs: Vec<RlEnv>, pub(super) runs: Vec<MockRlRunEntry>, pub(super) policies: Vec<RlPolicy>, pub(super) seq: u64, }
 }
 
 impl MockRlInner {
@@ -53,33 +42,7 @@ impl MockRl {
         pub(super) fn base_models(&self, empty: bool) -> ApiResult<Vec<RlBaseModel>> => Ok(if empty { Vec::new() } else { self.inner.lock().unwrap().base_models.clone() });
         pub(super) fn envs(&self, empty: bool) -> ApiResult<Vec<RlEnv>> => Ok(if empty { Vec::new() } else { self.inner.lock().unwrap().envs.clone() });
         pub(super) fn policies(&self, empty: bool) -> ApiResult<Vec<RlPolicy>> => Ok(if empty { Vec::new() } else { self.inner.lock().unwrap().policies.clone() });
-    }
-
-    pub(super) fn register_base_model(&self, req: &RegisterRlBaseModel, now: i64) -> ApiResult<RlBaseModel> {
-        let path = req.path.trim();
-        ensure!(!path.is_empty(), err("invalid_body", "Weights path cannot be empty"));
-        let mut g = self.inner.lock().unwrap();
-        g.seq += 1;
-        let stem = std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("custom-omni");
-        let name = req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(stem);
-        let source_id = format!("om_{:04x}", (hash(path) ^ g.seq) & 0xFFFF);
-        let model = RlBaseModel {
-            id: format!("omni:{source_id}"),
-            source_id,
-            kind: RlBaseModelKind::Omni,
-            name: name.into(),
-            arch: "folo-omni-n".into(),
-            classes: vec!["agent".into(), "target".into()],
-            resolution: [64, 64],
-            action_space: Some(default_discrete_actions()),
-            predict_reward_done: true,
-            size_bytes: 16_000_000,
-            created: time::format(now),
-            path: Some(path.into()),
-            ready_for_direct_rl: true,
-        };
-        g.base_models.insert(0, model.clone());
-        Ok(model)
+        pub(super) fn register_base_model(&self, req: &RegisterRlBaseModel, now: i64) -> ApiResult<RlBaseModel> => { let path = req.path.trim(); ensure!(!path.is_empty(), err("invalid_body", "Weights path cannot be empty")); let mut g = self.inner.lock().unwrap(); g.seq += 1; let stem = std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("custom-omni"); let name = req.name.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(stem); let source_id = format!("om_{:04x}", (hash(path) ^ g.seq) & 0xFFFF); let model = RlBaseModel { id: format!("omni:{source_id}"), source_id, kind: RlBaseModelKind::Omni, name: name.into(), arch: "folo-omni-n".into(), classes: vec!["agent".into(), "target".into()], resolution: [64, 64], action_space: Some(default_discrete_actions()), predict_reward_done: true, size_bytes: 16_000_000, created: time::format(now), path: Some(path.into()), ready_for_direct_rl: true, }; g.base_models.insert(0, model.clone()); Ok(model) };
     }
 
     pub(super) fn generate_envs(

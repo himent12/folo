@@ -38,15 +38,10 @@ pub(crate) type TooltipVisibility =
     Rc<dyn Fn(Bounds<Pixels>, Option<crate::HitboxId>, &mut Window, &mut App) -> bool>;
 pub(crate) type TooltipBuilder = Rc<dyn Fn(&mut Window, &mut App) -> AnyView>;
 
-pub(crate) struct GroupStyle {
-    pub(crate) group: SharedString,
-    pub(crate) style: Box<StyleRefinement>,
-}
-
-/// The drag in progress: what is dragged (`ExternalPaths` for a file drag) and its type.
-pub struct AnyDrag {
-    pub(crate) value: Arc<dyn Any>,
-    pub(crate) value_type: TypeId,
+crate::pub_structs! {
+    pub(crate) struct GroupStyle { pub(crate) group: SharedString, pub(crate) style: Box<StyleRefinement>, }
+    /// The drag in progress: what is dragged (`ExternalPaths` for a file drag) and its type.
+    pub struct AnyDrag { pub(crate) value: Arc<dyn Any>, pub(crate) value_type: TypeId, }
 }
 
 /// A mouse move while something of type `T` is dragged over the window (`on_drag_move`).
@@ -69,43 +64,20 @@ impl<T: 'static> DragMoveEvent<T> {
     }
 }
 
-/// A tooltip request: the view and how to tell whether it is still wanted.
-#[derive(Clone)]
-pub struct AnyTooltip {
-    pub(crate) view: AnyView,
-    pub(crate) mouse_position: Point<Pixels>,
-    pub(crate) check_visible_and_update: TooltipVisibility,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ElementClickedState {
-    pub(crate) group: bool,
-    pub(crate) element: bool,
+crate::pub_structs! {
+    /// A tooltip request: the view and how to tell whether it is still wanted.
+    #[derive(Clone)] pub struct AnyTooltip { pub(crate) view: AnyView, pub(crate) mouse_position: Point<Pixels>, pub(crate) check_visible_and_update: TooltipVisibility, }
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub(crate) struct ElementClickedState { pub(crate) group: bool, pub(crate) element: bool, }
 }
 
 impl ElementClickedState {
     crate::impl_fns! { pub(crate) fn is_clicked(&self) -> bool => self.group || self.element; }
 }
 
-#[derive(Default)]
-pub(crate) struct InteractiveElementState {
-    pub(crate) focus_handle: Option<FocusHandle>,
-    pub(crate) clicked_state: Option<Rc<RefCell<ElementClickedState>>>,
-    pub(crate) hover_state: Option<Rc<RefCell<bool>>>,
-    pub(crate) pending_mouse_down: Option<Rc<RefCell<Option<MouseDownEvent>>>>,
-    pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
-    pub(crate) active_tooltip: Option<Rc<RefCell<Option<ActiveTooltip>>>>,
-}
+crate::pub_structs! { #[derive(Default)] pub(crate) struct InteractiveElementState { pub(crate) focus_handle: Option<FocusHandle>, pub(crate) clicked_state: Option<Rc<RefCell<ElementClickedState>>>, pub(crate) hover_state: Option<Rc<RefCell<bool>>>, pub(crate) pending_mouse_down: Option<Rc<RefCell<Option<MouseDownEvent>>>>, pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>, pub(crate) active_tooltip: Option<Rc<RefCell<Option<ActiveTooltip>>>>, } }
 
 impl InteractiveElementState {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.focus_handle.is_none()
-            && self.clicked_state.is_none()
-            && self.hover_state.is_none()
-            && self.pending_mouse_down.is_none()
-            && self.scroll_offset.is_none()
-            && self.active_tooltip.is_none()
-    }
+    crate::impl_fns! { pub(crate) fn is_empty(&self) -> bool => self.focus_handle.is_none() && self.clicked_state.is_none() && self.hover_state.is_none() && self.pending_mouse_down.is_none() && self.scroll_offset.is_none() && self.active_tooltip.is_none(); }
 }
 
 /// Roles for explicitly named, focus-tracked controls.
@@ -149,12 +121,7 @@ pub enum AccessibleValue {
 #[cfg(windows)]
 pub(crate) type ValueListener = Rc<dyn Fn(&AccessibleValue, &mut Window, &mut App)>;
 
-#[cfg(windows)]
-pub(crate) struct AccessibleControl {
-    pub name: &'static str,
-    pub role: AccessibleRole,
-    pub setter: Option<ValueListener>,
-}
+crate::pub_structs! { #[cfg(windows)] pub(crate) struct AccessibleControl { pub name: &'static str, pub role: AccessibleRole, pub setter: Option<ValueListener>, } }
 
 /// Cold interactive state allocated lazily only when an element uses listeners, focus, scroll,
 /// hover/active styles, tooltips, groups, or accessibility.
@@ -194,14 +161,9 @@ pub(crate) struct InteractiveExtras {
     pub(crate) cached_clicked: ElementClickedState,
 }
 
-/// Everything an interactive element carries. Built by the builder methods, consumed by its phases.
-#[derive(Default)]
-pub struct Interactivity {
-    pub(crate) element_id: Option<ElementId>,
-    pub(crate) base_style: StyleRefinement,
-    pub(crate) cached_style: Option<u32>,
-    pub(crate) dispatch_node: Option<DispatchNodeId>,
-    pub(crate) extras: Option<Box<InteractiveExtras>>,
+crate::pub_structs! {
+    /// Everything an interactive element carries. Built by the builder methods, consumed by its phases.
+    #[derive(Default)] pub struct Interactivity { pub(crate) element_id: Option<ElementId>, pub(crate) base_style: StyleRefinement, pub(crate) cached_style: Option<u32>, pub(crate) dispatch_node: Option<DispatchNodeId>, pub(crate) extras: Option<Box<InteractiveExtras>>, }
 }
 
 impl Interactivity {
@@ -221,23 +183,9 @@ impl Interactivity {
 
 // --- ScrollHandle ---
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum ScrollToStrategy {
-    #[default]
-    FirstVisible,
-    Top,
-}
+crate::pub_enums! { #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub(crate) enum ScrollToStrategy { #[default] FirstVisible, Top, } }
 
-#[derive(Default, Debug)]
-pub(crate) struct ScrollHandleState {
-    pub(crate) offset: Rc<RefCell<Point<Pixels>>>,
-    pub(crate) bounds: Bounds<Pixels>,
-    pub(crate) max_offset: Size<Pixels>,
-    pub(crate) child_bounds: Vec<Bounds<Pixels>>,
-    pub(crate) scroll_to_bottom: bool,
-    pub(crate) overflow: Point<Overflow>,
-    pub(crate) active_item: Option<(usize, ScrollToStrategy)>,
-}
+crate::pub_structs! { #[derive(Default, Debug)] pub(crate) struct ScrollHandleState { pub(crate) offset: Rc<RefCell<Point<Pixels>>>, pub(crate) bounds: Bounds<Pixels>, pub(crate) max_offset: Size<Pixels>, pub(crate) child_bounds: Vec<Bounds<Pixels>>, pub(crate) scroll_to_bottom: bool, pub(crate) overflow: Point<Overflow>, pub(crate) active_item: Option<(usize, ScrollToStrategy)>, } }
 
 /// A handle to a scroll container (`.track_scroll(&handle)`).
 #[derive(Clone, Debug, Default)]
@@ -251,11 +199,9 @@ impl ScrollHandle {
     pub fn ptr_eq(&self, other: &Self) -> bool { Rc::ptr_eq(&self.0, &other.0) }
     /// The current offset.
     pub fn offset(&self) -> Point<Pixels> { *self.0.borrow().offset.borrow() }
-    /// Sets the offset (clamped at the next prepaint) and clears any queued deferred scroll request.
-    pub fn set_offset(&self, position: Point<Pixels>) {
-        let mut s = self.0.borrow_mut();
-        (s.active_item, s.scroll_to_bottom) = (None, false);
-        *s.offset.borrow_mut() = position;
+    crate::impl_fns! {
+        /// Sets the offset (clamped at the next prepaint) and clears any queued deferred scroll request.
+        pub fn set_offset(&self, position: Point<Pixels>) => { let mut s = self.0.borrow_mut(); (s.active_item, s.scroll_to_bottom) = (None, false); *s.offset.borrow_mut() = position; };
     }
     /// The largest offset (content size plus padding minus container size, two decimals).
     pub fn max_offset(&self) -> Size<Pixels> { self.0.borrow().max_offset }
@@ -274,35 +220,7 @@ impl ScrollHandle {
 }
 
 impl ScrollHandleState {
-    pub(crate) fn scroll_to_active_item(&mut self) {
-        let Some((index, strategy)) = self.active_item else { return };
-        let Some(bounds) = self.child_bounds.get(index).copied() else { return };
-        self.active_item = None;
-        let (container, overflow) = (self.bounds, self.overflow);
-        let mut offset = self.offset.borrow_mut();
-        let fit_axis = |cur: &mut Pixels, b_lo: Pixels, b_hi: Pixels, c_lo: Pixels, c_hi: Pixels| {
-            if b_lo + *cur < c_lo {
-                *cur = c_lo - b_lo;
-            } else if b_hi + *cur > c_hi {
-                *cur = c_hi - b_hi;
-            }
-        };
-        if overflow.y == Overflow::Scroll {
-            match strategy {
-                ScrollToStrategy::FirstVisible => fit_axis(
-                    &mut offset.y,
-                    bounds.top(),
-                    bounds.bottom(),
-                    container.top(),
-                    container.bottom(),
-                ),
-                ScrollToStrategy::Top => offset.y = container.top() - bounds.top(),
-            }
-        }
-        if overflow.x == Overflow::Scroll {
-            fit_axis(&mut offset.x, bounds.left(), bounds.right(), container.left(), container.right());
-        }
-    }
+    crate::impl_fns! { pub(crate) fn scroll_to_active_item(&mut self) => { let Some((index, strategy)) = self.active_item else { return }; let Some(bounds) = self.child_bounds.get(index).copied() else { return }; self.active_item = None; let (container, overflow) = (self.bounds, self.overflow); let mut offset = self.offset.borrow_mut(); let fit_axis = |cur: &mut Pixels, b_lo: Pixels, b_hi: Pixels, c_lo: Pixels, c_hi: Pixels| { if b_lo + *cur < c_lo { *cur = c_lo - b_lo; } else if b_hi + *cur > c_hi { *cur = c_hi - b_hi; } }; if overflow.y == Overflow::Scroll { match strategy { ScrollToStrategy::FirstVisible => fit_axis( &mut offset.y, bounds.top(), bounds.bottom(), container.top(), container.bottom(), ), ScrollToStrategy::Top => offset.y = container.top() - bounds.top(), } }; if overflow.x == Overflow::Scroll { fit_axis(&mut offset.x, bounds.left(), bounds.right(), container.left(), container.right()); } }; }
 }
 
 // --- Builder traits ---

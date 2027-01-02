@@ -10,12 +10,9 @@ use crate::screens::{image_canvas, th};
 use crate::viz::Fit;
 
 impl FoloApp {
-    /// The plan can still change: no entry has finished or is under way (docs/BENCH.md).
-    fn plan_open(&self, b: &Bench) -> bool {
-        !b.active
-            && self.bench.entries.get(&b.id).and_then(|l| l.ready()).is_some_and(|l| {
-                l.iter().all(|e| e.status != BenchEntryStatus::Done && !e.status.is_active())
-            })
+    crate::impl_fns! {
+        /// The plan can still change: no entry has finished or is under way (docs/BENCH.md).
+        fn plan_open(&self, b: &Bench) -> bool => !b.active && self.bench.entries.get(&b.id).and_then(|l| l.ready()).is_some_and(|l| { l.iter().all(|e| e.status != BenchEntryStatus::Done && !e.status.is_active()) });
     }
 
     /// A 72 × 48 thumbnail of the benchmark's first image, unchanged or under a condition.

@@ -39,22 +39,11 @@ pub use forms::{SourceChoice, SourceId, SourcePick, is_generated_source, validat
 pub use forms::{parse_bench_gen_classes, parse_bench_gen_images, parse_bench_gen_seed};
 pub use sync::preview_severity;
 
-/// Status filter on the Benchmarks list page.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum BenchListFilter {
-    #[default]
-    All,
-    Running,
-    Scored,
-}
-
-/// The tabs of a benchmark's page.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum BenchTab {
-    #[default]
-    Leaderboard,
-    Plan,
-    Loops,
+crate::pub_enums! {
+    /// Status filter on the Benchmarks list page.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)] pub enum BenchListFilter { #[default] All, Running, Scored, }
+    /// The tabs of a benchmark's page.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)] pub enum BenchTab { #[default] Leaderboard, Plan, Loops, }
 }
 
 /// Splits a benchmark can be made from (`val` first: held out from training).
@@ -68,59 +57,26 @@ pub const LOOP_EPOCHS: [u32; 3] = [10, 30, 60];
 /// Images an entry page shows at first, and how many more each Show more adds.
 pub const ENTRY_IMAGES_PAGE: u32 = 24;
 
-/// Which source mode the New benchmark form is configuring.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum BenchSourceKind {
-    #[default]
-    Existing,
-    Generated,
+crate::pub_enums! {
+    /// Which source mode the New benchmark form is configuring.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)] pub enum BenchSourceKind { #[default] Existing, Generated, }
 }
 
-/// The New benchmark form on the Benchmarks page.
-pub struct NewBenchForm {
-    pub name: Entity<TextInput>,
-    pub seq: u64,
-    pub source_kind: BenchSourceKind,
-    pub source: Option<SourceId>,
-    pub split: usize,
-    pub gen_images: Entity<TextInput>,
-    pub gen_imgsz: usize,
-    pub gen_classes: Entity<TextInput>,
-    pub gen_seed: Entity<TextInput>,
-    pub gen_vary_aspect: bool,
-    pub submitting: bool,
-    pub error: Option<ApiError>,
+crate::pub_structs! {
+    /// The New benchmark form on the Benchmarks page.
+    pub struct NewBenchForm { pub name: Entity<TextInput>, pub seq: u64, pub source_kind: BenchSourceKind, pub source: Option<SourceId>, pub split: usize, pub gen_images: Entity<TextInput>, pub gen_imgsz: usize, pub gen_classes: Entity<TextInput>, pub gen_seed: Entity<TextInput>, pub gen_vary_aspect: bool, pub submitting: bool, pub error: Option<ApiError>, }
 }
 
-/// Who runs on a benchmark from its leaderboard: a model of the server, or a coding agent.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Contender {
-    Model(String),
-    Agent(LabelAgentId),
+crate::pub_enums! {
+    /// Who runs on a benchmark from its leaderboard: a model of the server, or a coding agent.
+    #[derive(Clone, Debug, PartialEq)] pub enum Contender { Model(String), Agent(LabelAgentId), }
 }
 
-/// The New loop form on a benchmark's Loops tab.
-pub struct NewLoopForm {
-    pub bench: String,
-    pub seq: u64,
-    pub teacher: Option<String>,
-    pub pool: Option<SourceId>,
-    pub generations: usize,
-    pub epochs: usize,
-    pub submitting: bool,
-    pub error: Option<ApiError>,
-}
-
-/// "Design with an agent" on a benchmark's Plan tab.
-pub struct DesignForm {
-    pub bench: String,
-    pub agent: LabelAgentId,
-    pub note: Entity<TextInput>,
-    pub asking: bool,
-    pub proposal: Option<BenchDesign>,
-    pub applying: bool,
-    pub error: Option<ApiError>,
-    pub seq: u64,
+crate::pub_structs! {
+    /// The New loop form on a benchmark's Loops tab.
+    pub struct NewLoopForm { pub bench: String, pub seq: u64, pub teacher: Option<String>, pub pool: Option<SourceId>, pub generations: usize, pub epochs: usize, pub submitting: bool, pub error: Option<ApiError>, }
+    /// "Design with an agent" on a benchmark's Plan tab.
+    pub struct DesignForm { pub bench: String, pub agent: LabelAgentId, pub note: Entity<TextInput>, pub asking: bool, pub proposal: Option<BenchDesign>, pub applying: bool, pub error: Option<ApiError>, pub seq: u64, }
 }
 
 crate::struct_defaults! {
@@ -156,12 +112,9 @@ impl Drop for ExternalEntryForm {
     }
 }
 
-/// How an entry's images are ordered.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-pub enum ImageSort {
-    #[default]
-    Worst,
-    Order,
+crate::pub_enums! {
+    /// How an entry's images are ordered.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)] pub enum ImageSort { #[default] Worst, Order, }
 }
 
 impl ImageSort {
@@ -174,37 +127,18 @@ impl ImageSort {
     }
 }
 
-/// An entry's images as far as they are paged in.
-pub struct EntryImages {
-    pub sort: ImageSort,
-    pub page: Load<BenchEntryImagePage>,
-    pub more: bool,
-    pub more_error: Option<ApiError>,
-    pub seq: u64,
+crate::pub_structs! {
+    /// An entry's images as far as they are paged in.
+    pub struct EntryImages { pub sort: ImageSort, pub page: Load<BenchEntryImagePage>, pub more: bool, pub more_error: Option<ApiError>, pub seq: u64, }
 }
 
-/// What a reload fetches.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Reload {
-    Entries,
-    Loops,
-    List,
-}
-
-/// One-shot scroll reveal target for the Entry Images panel.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum EntryImageReveal {
-    Preview,
-    Tile(String),
-}
-
-/// The bench form the page on screen shows, the one a key goes to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BenchForm {
-    NewBench,
-    NewLoop,
-    Design,
-    External,
+crate::pub_enums! {
+    /// What a reload fetches.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)] pub enum Reload { Entries, Loops, List, }
+    /// One-shot scroll reveal target for the Entry Images panel.
+    #[derive(Clone, Debug, PartialEq, Eq)] pub enum EntryImageReveal { Preview, Tile(String), }
+    /// The bench form the page on screen shows, the one a key goes to.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum BenchForm { NewBench, NewLoop, Design, External, }
 }
 
 /// Everything the Benchmarks screens show, per server (cleared on a source switch).
@@ -268,22 +202,8 @@ impl FoloApp {
     crate::impl_fns! {
         /// Closes `form` and returns focus to the button that opened it.
         pub fn close_bench_form(&mut self, form: BenchForm, window: &mut Window, cx: &mut Cx<'_>) => { let opener = match form { BenchForm::Design => { self.bench.design = None; "bench-design" } BenchForm::NewLoop => { self.bench.new_loop = None; "bench-loop-new" } BenchForm::NewBench => { self.bench.new_bench = None; "bench-new" } BenchForm::External => { self.bench.external = None; "bench-external-open" } }; window.focus(&self.fh(opener, cx)); cx.notify(); };
-    }
-
-    /// The inline form shown on the page now, if any (a form left on another tab isn't).
-    pub fn shown_bench_form(&self) -> Option<BenchForm> {
-        let on_tab = |tab, bench: &str| {
-            matches!(&self.route, Route::Bench(id) if id == bench) && self.bench.tab == tab
-        };
-        if self.bench.external.as_ref().is_some_and(|f| on_tab(BenchTab::Leaderboard, &f.bench)) {
-            Some(BenchForm::External)
-        } else if self.bench.design.as_ref().is_some_and(|f| on_tab(BenchTab::Plan, &f.bench)) {
-            Some(BenchForm::Design)
-        } else if self.bench.new_loop.as_ref().is_some_and(|f| on_tab(BenchTab::Loops, &f.bench)) {
-            Some(BenchForm::NewLoop)
-        } else {
-            (self.bench.new_bench.is_some() && self.route == Route::Benches).then_some(BenchForm::NewBench)
-        }
+        /// The inline form shown on the page now, if any (a form left on another tab isn't).
+        pub fn shown_bench_form(&self) -> Option<BenchForm> => { let on_tab = |tab, bench: &str| { matches!(&self.route, Route::Bench(id) if id == bench) && self.bench.tab == tab }; if self.bench.external.as_ref().is_some_and(|f| on_tab(BenchTab::Leaderboard, &f.bench)) { Some(BenchForm::External) } else if self.bench.design.as_ref().is_some_and(|f| on_tab(BenchTab::Plan, &f.bench)) { Some(BenchForm::Design) } else if self.bench.new_loop.as_ref().is_some_and(|f| on_tab(BenchTab::Loops, &f.bench)) { Some(BenchForm::NewLoop) } else { (self.bench.new_bench.is_some() && self.route == Route::Benches).then_some(BenchForm::NewBench) } };
     }
 
     /// Esc: closes a visible entry image preview, stands down a pending delete, or closes the open form.
@@ -339,22 +259,8 @@ impl FoloApp {
         true
     }
 
-    /// Ctrl+Enter: submits the inline bench form on screen. False when none is open.
-    pub fn submit_bench_form(&mut self, cx: &mut Cx<'_>) -> bool {
-        match self.shown_bench_form() {
-            Some(BenchForm::NewBench) => self.submit_new_bench(cx),
-            Some(BenchForm::NewLoop) => {
-                let Some(b) = self.bench.new_loop.as_ref().map(|f| f.bench.clone()) else { return false };
-                self.submit_new_loop(&b, cx);
-            }
-            Some(BenchForm::Design) => {
-                if self.bench.design.as_ref().is_some_and(|f| f.proposal.is_none()) {
-                    self.ask_design(cx);
-                }
-            }
-            Some(BenchForm::External) => self.submit_external_entry(cx),
-            None => return false,
-        }
-        true
+    crate::impl_fns! {
+        /// Ctrl+Enter: submits the inline bench form on screen. False when none is open.
+        pub fn submit_bench_form(&mut self, cx: &mut Cx<'_>) -> bool => { match self.shown_bench_form() { Some(BenchForm::NewBench) => self.submit_new_bench(cx), Some(BenchForm::NewLoop) => { let Some(b) = self.bench.new_loop.as_ref().map(|f| f.bench.clone()) else { return false }; self.submit_new_loop(&b, cx); } Some(BenchForm::Design) => { if self.bench.design.as_ref().is_some_and(|f| f.proposal.is_none()) { self.ask_design(cx); } } Some(BenchForm::External) => self.submit_external_entry(cx), None => return false, } true };
     }
 }

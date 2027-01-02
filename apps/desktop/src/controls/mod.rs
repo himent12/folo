@@ -38,81 +38,15 @@ crate::impl_fns! {
     pub fn focus_tip(t: &Theme, text_: impl Into<SharedString>, below: f32) -> Div => div().absolute().top(px(below + 6.)).left_0().w(px(320.)).child(overlay_popover( 3, div() .pad_xy(8., 4.) .overlay_box(t, radius::SM) .shadow(t.shadow_lg()) .max_w(px(320.)) .child(text(ty::SM, t.text_secondary).wrap().child(text_.into())), ));
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Btn {
-    Primary,
-    Secondary,
-    Danger,
-    DangerCommit,
-}
+crate::pub_enums! { #[derive(Clone, Copy, PartialEq, Eq, Debug)] pub enum Btn { Primary, Secondary, Danger, DangerCommit, } }
 
-fn button_shell(
-    id: impl Into<SharedString>,
-    label: SharedString,
-    icon_path: Option<&'static str>,
-    bg: Hsla,
-    fg: Hsla,
-    border: Option<Hsla>,
-) -> S {
-    div()
-        .id(id.into())
-        .when_some(label.as_static(), |d, name| d.accessible(name, AccessibleRole::Button))
-        .h(px(tsize::CONTROL_MD))
-        .px(px(if icon_path.is_some() { 10. } else { 12. }))
-        .center()
-        .flex_none()
-        .gap(px(6.))
-        .rad(radius::MD)
-        .bg(bg)
-        .when_some(border, |d, b| d.border_col(b))
-        .child_some(icon_path, |p| icon(p, 14., fg))
-        .child(text(ty::BASE, fg).med().nw().child(label))
-}
-
-fn btn_colors(t: &Theme, kind: Btn) -> (Hsla, Hsla, Option<Hsla>, Hsla, Hsla) {
-    match kind {
-        Btn::Primary => (
-            t.accent_solid,
-            t.accent_on,
-            Some(if t.is_dark() { folo_ui::transparent_black() } else { t.line_default }),
-            t.accent_solid_hover,
-            crate::theme::over(t.accent_solid, folo_ui::hsla(0., 0., 0., 0.14)),
-        ),
-        Btn::Secondary => (
-            t.bg_raised,
-            t.text_primary,
-            Some(t.line_control),
-            crate::theme::over(t.bg_raised, t.bg_hover),
-            crate::theme::over(t.bg_raised, t.bg_active),
-        ),
-        Btn::Danger | Btn::DangerCommit => (
-            t.danger_muted,
-            t.danger_text,
-            (kind == Btn::DangerCommit).then_some(t.danger_solid),
-            crate::theme::alpha(t.danger_solid, 0.2),
-            crate::theme::alpha(t.danger_solid, 0.28),
-        ),
-    }
+crate::impl_fns! {
+    fn button_shell(id: impl Into<SharedString>, label: SharedString, icon_path: Option<&'static str>, bg: Hsla, fg: Hsla, border: Option<Hsla>,) -> S => div() .id(id.into()) .when_some(label.as_static(), |d, name| d.accessible(name, AccessibleRole::Button)) .h(px(tsize::CONTROL_MD)) .px(px(if icon_path.is_some() { 10. } else { 12. })) .center() .flex_none() .gap(px(6.)) .rad(radius::MD) .bg(bg) .when_some(border, |d, b| d.border_col(b)) .child_some(icon_path, |p| icon(p, 14., fg)) .child(text(ty::BASE, fg).med().nw().child(label));
+    fn btn_colors(t: &Theme, kind: Btn) -> (Hsla, Hsla, Option<Hsla>, Hsla, Hsla) => match kind { Btn::Primary => ( t.accent_solid, t.accent_on, Some(if t.is_dark() { folo_ui::transparent_black() } else { t.line_default }), t.accent_solid_hover, crate::theme::over(t.accent_solid, folo_ui::hsla(0., 0., 0., 0.14)), ), Btn::Secondary => ( t.bg_raised, t.text_primary, Some(t.line_control), crate::theme::over(t.bg_raised, t.bg_hover), crate::theme::over(t.bg_raised, t.bg_active), ), Btn::Danger | Btn::DangerCommit => ( t.danger_muted, t.danger_text, (kind == Btn::DangerCommit).then_some(t.danger_solid), crate::theme::alpha(t.danger_solid, 0.2), crate::theme::alpha(t.danger_solid, 0.28), ), };
 }
 
 // Switches draw their labels outside the control. Only publish known public labels.
-fn switch_name(key: &str) -> Option<&'static str> {
-    Some(match key {
-        "set-spawn" => "Start a local server automatically",
-        "set-motion" => "Reduce motion",
-        "ds-boxes" => "Boxes",
-        "play-full" => "Full image pass",
-        "play-flip" => "Horizontal flip",
-        "gs-example-boxes" => "Show boxes",
-        "label-fast" => "Fast mode",
-        "del-files" => "Also delete the images",
-        "nr-e2e" => "End-to-end (no NMS)",
-        "nr-amp" | "world-run-amp" => "Mixed precision",
-        "world-run-cache-ram" => "RAM Cache",
-        "world-run-flip-augment" => "Flip Augment",
-        _ => return None,
-    })
-}
+crate::impl_fns! { fn switch_name(key: &str) -> Option<&'static str> => Some(match key { "set-spawn" => "Start a local server automatically", "set-motion" => "Reduce motion", "ds-boxes" => "Boxes", "play-full" => "Full image pass", "play-flip" => "Horizontal flip", "gs-example-boxes" => "Show boxes", "label-fast" => "Fast mode", "del-files" => "Also delete the images", "nr-e2e" => "End-to-end (no NMS)", "nr-amp" | "world-run-amp" => "Mixed precision", "world-run-cache-ram" => "RAM Cache", "world-run-flip-augment" => "Flip Augment", _ => return None, }); }
 
 impl FoloApp {
     crate::impl_fns! {
@@ -161,108 +95,14 @@ impl FoloApp {
             .child_if(ring, || focus_ring(&t, radius_px).border_color(ring_color))
     }
 
-    pub fn help_icon(&self, key: &str, help: &'static str, w: &Window, cx: &mut Cx<'_>) -> El {
-        let t = theme(cx);
-        let shown = self.ring(&self.fh(key.to_string(), cx), w);
-        let el = div()
-            .id(key.to_string())
-            .relative()
-            .size(px(28.))
-            .m(px(-4.))
-            .center()
-            .flex_none()
-            .rad(radius::SM)
-            .cursor_default()
-            .hover(|s| s.bg(t.bg_hover))
-            .tooltip(tip(help, None))
-            .child(icon("icons/info.svg", 12., t.text_tertiary))
-            .child_if(shown, || {
-                div().absolute().top(px(28.)).left(px(-4.)).child(overlay_popover(
-                    1,
-                    div()
-                        .w(px(260.))
-                        .pad(8.)
-                        .overlay_box(&t, radius::MD)
-                        .shadow(t.shadow_md())
-                        .child(text(ty::SM, t.text_primary).child(help)),
-                ))
-            });
-        self.bind(el, key, radius::SM, w, cx, std::rc::Rc::new(|_, _, _| {})).any()
-    }
-
     crate::impl_fns! {
+        pub fn help_icon(&self, key: &str, help: &'static str, w: &Window, cx: &mut Cx<'_>) -> El => { let t = theme(cx); let shown = self.ring(&self.fh(key.to_string(), cx), w); let el = div() .id(key.to_string()) .relative() .size(px(28.)) .m(px(-4.)) .center() .flex_none() .rad(radius::SM) .cursor_default() .hover(|s| s.bg(t.bg_hover)) .tooltip(tip(help, None)) .child(icon("icons/info.svg", 12., t.text_tertiary)) .child_if(shown, || { div().absolute().top(px(28.)).left(px(-4.)).child(overlay_popover( 1, div() .w(px(260.)) .pad(8.) .overlay_box(&t, radius::MD) .shadow(t.shadow_md()) .child(text(ty::SM, t.text_primary).child(help)), )) }); self.bind(el, key, radius::SM, w, cx, std::rc::Rc::new(|_, _, _| {})).any() };
         #[allow(clippy::too_many_arguments)]
         pub fn disclose(&self, el: Stateful<Div>, key: &str, full: impl Into<SharedString>, long: bool, below: f32, tab_stop: bool, w: &Window, cx: &mut Cx<'_>,) -> S => { if !long { return el; } let (t, full, fh) = (theme(cx), full.into(), self.fh(key.to_string(), cx)); let ring = self.ring(&fh, w); el.relative() .tooltip(tip(full.clone(), None)) .when(tab_stop, |d| d.track_focus(&fh)) .child_if(ring && tab_stop, || focus_ring(&t, radius::SM)) .child_if(ring, || focus_tip(&t, full, below)) };
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn button(
-        &self,
-        key: &str,
-        label: impl Into<SharedString>,
-        kind: Btn,
-        icon_path: Option<&'static str>,
-        w: &Window,
-        cx: &mut Cx<'_>,
-        action: Action,
-    ) -> S {
-        let t = theme(cx);
-        let (bg, fg, border, hover, pressed) = btn_colors(&t, kind);
-        let el = button_shell(key.to_string(), label.into(), icon_path, bg, fg, border)
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover))
-            .active(move |s| s.bg(pressed));
-        self.bind_ring(
-            el,
-            key,
-            radius::MD,
-            if kind == Btn::Primary { t.text_primary } else { t.focus },
-            w,
-            cx,
-            action,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn button_disabled(
-        &self,
-        key: &str,
-        label: impl Into<SharedString>,
-        _kind: Btn,
-        icon_path: Option<&'static str>,
-        reason: &'static str,
-        w: &Window,
-        cx: &mut Cx<'_>,
-    ) -> S {
-        let t = theme(cx);
-        let id = format!("{key}-disabled");
-        let fh = self.fh(id.clone(), cx);
-        let ring = self.ring(&fh, w);
-        button_shell(id, label.into(), icon_path, t.bg_inset, t.text_disabled, Some(t.line_default))
-            .cursor_not_allowed()
-            .tooltip(tip(reason, None))
-            .relative()
-            .track_focus(&fh)
-            .when(ring, |d| d.pair(focus_ring(&t, radius::MD), focus_tip(&t, reason, tsize::CONTROL_MD)))
-    }
-
-    crate::impl_fns! {
+        #[allow(clippy::too_many_arguments)] pub fn button(&self, key: &str, label: impl Into<SharedString>, kind: Btn, icon_path: Option<&'static str>, w: &Window, cx: &mut Cx<'_>, action: Action,) -> S => { let t = theme(cx); let (bg, fg, border, hover, pressed) = btn_colors(&t, kind); let el = button_shell(key.to_string(), label.into(), icon_path, bg, fg, border) .cursor_pointer() .hover(move |s| s.bg(hover)) .active(move |s| s.bg(pressed)); self.bind_ring( el, key, radius::MD, if kind == Btn::Primary { t.text_primary } else { t.focus }, w, cx, action, ) };
+        #[allow(clippy::too_many_arguments)] pub fn button_disabled(&self, key: &str, label: impl Into<SharedString>, _kind: Btn, icon_path: Option<&'static str>, reason: &'static str, w: &Window, cx: &mut Cx<'_>,) -> S => { let t = theme(cx); let id = format!("{key}-disabled"); let fh = self.fh(id.clone(), cx); let ring = self.ring(&fh, w); button_shell(id, label.into(), icon_path, t.bg_inset, t.text_disabled, Some(t.line_default)) .cursor_not_allowed() .tooltip(tip(reason, None)) .relative() .track_focus(&fh) .when(ring, |d| d.pair(focus_ring(&t, radius::MD), focus_tip(&t, reason, tsize::CONTROL_MD))) };
         pub fn icon_button(&self, key: &str, icon_path: &'static str, tooltip: &'static str, w: &Window, cx: &mut Cx<'_>, action: Action,) -> S => { let t = theme(cx); let el = div() .id(key.to_string()) .size(px(tsize::CONTROL_MD)) .center() .flex_none() .rad(radius::MD) .cursor_pointer() .hover(move |s| s.bg(t.bg_hover)) .active(move |s| s.bg(t.bg_active)) .child(icon(icon_path, 16., t.text_secondary)); self.bind_with_tip(el, key, radius::MD, tooltip, tsize::CONTROL_MD, w, cx, action) };
-    }
-
-    pub fn zoom_readout(&self, key: &str, zoom: f32, w: &Window, cx: &mut Cx<'_>, action: Action) -> S {
-        let t = theme(cx);
-        let base = div().id(key.to_string()).h(px(tsize::CONTROL_MD)).w(px(48.)).center().flex_none();
-        if zoom <= 1.0 {
-            return base.child(text(ty::SM, t.text_tertiary).child("Fit"));
-        }
-        let el = base
-            .rad(radius::MD)
-            .cursor_pointer()
-            .hover(move |s| s.bg(t.bg_hover))
-            .active(move |s| s.bg(t.bg_active))
-            .child(text(ty::SM, t.text_secondary).tnum().child(format!("{zoom:.1}×")));
-        self.bind_with_tip(el, key, radius::MD, "Fit to the view (0)", tsize::CONTROL_MD, w, cx, action)
+        pub fn zoom_readout(&self, key: &str, zoom: f32, w: &Window, cx: &mut Cx<'_>, action: Action) -> S => { let t = theme(cx); let base = div().id(key.to_string()).h(px(tsize::CONTROL_MD)).w(px(48.)).center().flex_none(); if zoom <= 1.0 { return base.child(text(ty::SM, t.text_tertiary).child("Fit")); } let el = base .rad(radius::MD) .cursor_pointer() .hover(move |s| s.bg(t.bg_hover)) .active(move |s| s.bg(t.bg_active)) .child(text(ty::SM, t.text_secondary).tnum().child(format!("{zoom:.1}×"))); self.bind_with_tip(el, key, radius::MD, "Fit to the view (0)", tsize::CONTROL_MD, w, cx, action) };
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -46,21 +46,9 @@ crate::impl_fns! {
     fn oklab_to_srgb(c: [f32; 4]) -> [f32; 4] => { let (l, m, s) = ( c[0] + 0.3963377774 * c[1] + 0.2158037573 * c[2], c[0] - 0.1055613458 * c[1] - 0.0638541728 * c[2], c[0] - 0.0894841775 * c[1] - 1.2914855480 * c[2], ); let (l, m, s) = (l * l * l, m * m * m, s * s * s); [ linear_to_srgb(4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s), linear_to_srgb(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s), linear_to_srgb(-0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s), c[3], ] };
 }
 
-/// A background ready to evaluate at the pixel centres of one primitive's `bounds`.
-#[derive(Clone, Debug)]
-pub(crate) struct Paint {
-    pub tag: BackgroundTag,
-    oklab: bool,
-    pub solid: [f32; 4],
-    c0: [f32; 4],
-    c1: [f32; 4],
-    p0: f32,
-    p1: f32,
-    ax: f32,
-    ay: f32,
-    a0: f32,
-    pattern_height: f32,
-    origin: [f32; 2],
+crate::pub_structs! {
+    /// A background ready to evaluate at the pixel centres of one primitive's `bounds`.
+    #[derive(Clone, Debug)] pub(crate) struct Paint { pub tag: BackgroundTag, oklab: bool, pub solid: [f32; 4], c0: [f32; 4], c1: [f32; 4], p0: f32, p1: f32, ax: f32, ay: f32, a0: f32, pattern_height: f32, origin: [f32; 2], }
 }
 
 impl Paint {
@@ -138,12 +126,9 @@ impl Paint {
 pub(crate) const LUT_STEPS: usize = 1024;
 const FRAC: i64 = 1 << 16;
 
-/// Integer affine gradient table for tile-invariant span fills.
-pub(crate) struct GradientSpan {
-    lut: Arc<[Src]>,
-    kx: i64,
-    ky: i64,
-    k0: i64,
+crate::pub_structs! {
+    /// Integer affine gradient table for tile-invariant span fills.
+    pub(crate) struct GradientSpan { lut: Arc<[Src]>, kx: i64, ky: i64, k0: i64, }
 }
 
 impl GradientSpan {
@@ -160,18 +145,10 @@ impl GradientSpan {
 
 // ── Analytic box shadows ────────────────────────────────────────────────────────────────────────────
 
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub(crate) struct ShadowKey {
-    pub bits: [u32; 9],
-    pub w: i32,
-    pub h: i32,
-}
-
-/// Shadow alpha (`0..=65535`) with identical interior rows deduplicated.
-pub(crate) struct ShadowMask {
-    w: usize,
-    rows: Vec<u16>,
-    row_of: Vec<u32>,
+crate::pub_structs! {
+    #[derive(Clone, PartialEq, Eq, Hash, Debug)] pub(crate) struct ShadowKey { pub bits: [u32; 9], pub w: i32, pub h: i32, }
+    /// Shadow alpha (`0..=65535`) with identical interior rows deduplicated.
+    pub(crate) struct ShadowMask { w: usize, rows: Vec<u16>, row_of: Vec<u32>, }
 }
 
 impl ShadowMask {
@@ -181,14 +158,7 @@ impl ShadowMask {
     }
 }
 
-pub(crate) struct ShadowShape {
-    pub half: [f32; 2],
-    pub radii: [f32; 4],
-    pub blur: f32,
-    pub offset: [f32; 2],
-    pub w: i32,
-    pub h: i32,
-}
+crate::pub_structs! { pub(crate) struct ShadowShape { pub half: [f32; 2], pub radii: [f32; 4], pub blur: f32, pub offset: [f32; 2], pub w: i32, pub h: i32, } }
 
 impl ShadowShape {
     crate::impl_fns! {

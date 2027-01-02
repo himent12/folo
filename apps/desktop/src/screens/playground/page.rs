@@ -25,45 +25,8 @@ crate::impl_fns! {
     #[cfg(test)]
     pub(crate) fn filter_detections(boxes: &[ScoredBox], conf: f32, class: Option<u32>) -> Vec<&ScoredBox> => boxes.iter().filter(|b| b.score >= conf && class.is_none_or(|c| b.class == c)).collect();
     fn to_draw_boxes(boxes: Vec<&ScoredBox>, active: Option<usize>) -> Vec<DrawBox> => boxes.into_iter().enumerate().map(|(i, b)| DrawBox { label: Some(b.name.clone().into()), score: Some(b.score), highlight: active == Some(i), dim: active.is_some_and(|h| h != i), ..DrawBox::new(b.class, b.x1, b.y1, b.x2, b.y2) }).collect();
-}
-
-/// Formats the currently visible Playground detections as pretty-printed JSON for clipboard or file export.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn detections_json(
-    inference: Option<super::inference::Enhancement>,
-    effective: Option<&crate::api::EffectiveInference>,
-    truncated: bool,
-    model: &str,
-    image: &str,
-    conf: f32,
-    per_class_conf: Option<&std::collections::BTreeMap<u32, f32>>,
-    iou: Option<f32>,
-    class_filter: Option<u32>,
-    boxes: &[&ScoredBox],
-) -> anyhow::Result<String> {
-    #[derive(serde::Serialize)]
-    struct Export<'a> {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        inference: Option<super::inference::Enhancement>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        effective: Option<&'a crate::api::EffectiveInference>,
-        #[serde(skip_serializing_if = "std::ops::Not::not")]
-        truncated: bool,
-        model: &'a str,
-        image: &'a str,
-        #[serde(flatten)]
-        filter: super::PlayExportFilter<'a>,
-        detections: &'a [&'a ScoredBox],
-    }
-    Ok(serde_json::to_string_pretty(&Export {
-        inference,
-        effective,
-        truncated,
-        model,
-        image,
-        filter: super::PlayExportFilter::new(conf, per_class_conf, iou, class_filter),
-        detections: boxes,
-    })?)
+    /// Formats the currently visible Playground detections as pretty-printed JSON for clipboard or file export.
+    #[allow(clippy::too_many_arguments)] pub(crate) fn detections_json(inference: Option<super::inference::Enhancement>, effective: Option<&crate::api::EffectiveInference>, truncated: bool, model: &str, image: &str, conf: f32, per_class_conf: Option<&std::collections::BTreeMap<u32, f32>>, iou: Option<f32>, class_filter: Option<u32>, boxes: &[&ScoredBox],) -> anyhow::Result<String> => { crate::pub_structs! { #[derive(serde::Serialize)] struct Export['a] { #[serde(skip_serializing_if = "Option::is_none")] inference: Option<super::inference::Enhancement>, #[serde(skip_serializing_if = "Option::is_none")] effective: Option<&'a crate::api::EffectiveInference>, #[serde(skip_serializing_if = "std::ops::Not::not")] truncated: bool, model: &'a str, image: &'a str, #[serde(flatten)] filter: super::PlayExportFilter<'a>, detections: &'a [&'a ScoredBox], } } Ok(serde_json::to_string_pretty(&Export { inference, effective, truncated, model, image, filter: super::PlayExportFilter::new(conf, per_class_conf, iou, class_filter), detections: boxes, })?) };
 }
 
 impl FoloApp {
@@ -87,27 +50,8 @@ impl FoloApp {
         /// True when batch mode has a non-`All` QA filter active and either zero images match OR the
         /// currently loaded `play_image` belongs to a batch item outside the filtered set.
         pub(crate) fn play_stage_excluded_by_qa(&self) -> bool => { if !self.play_batch.is_active() || self.play_batch.qa_filter == BatchQaFilter::All { return false; } let view = self.batch_view(); match self.play_image.as_ref().and_then(|image| image.batch_ref) { Some((id, index)) if id == self.play_batch.batch_id => !view.includes(index), _ => view.indices().next().is_none(), } };
-    }
-
-    /// Resolves the display name of Model A class `cid` from Model A's class list, current pred, or batch.
-    pub(crate) fn play_class_name(&self, cid: u32) -> Option<String> {
-        let find_in = |boxes: &[ScoredBox]| {
-            boxes.iter().find(|b| b.class == cid && !b.name.trim().is_empty()).map(|b| b.name.clone())
-        };
-        self.play_shown_model()
-            .and_then(|m| m.classes.get(cid as usize))
-            .filter(|s| !s.trim().is_empty())
-            .cloned()
-            .or_else(|| self.play_pred.ready().and_then(|p| find_in(&p.boxes)))
-            .or_else(|| {
-                self.play_batch.items.iter().find_map(|item| match &item.status {
-                    super::BatchItemStatus::Done(res) => find_in(&res.pred.boxes),
-                    _ => None,
-                })
-            })
-    }
-
-    crate::impl_fns! {
+        /// Resolves the display name of Model A class `cid` from Model A's class list, current pred, or batch.
+        pub(crate) fn play_class_name(&self, cid: u32) -> Option<String> => { let find_in = |boxes: &[ScoredBox]| { boxes.iter().find(|b| b.class == cid && !b.name.trim().is_empty()).map(|b| b.name.clone()) }; self.play_shown_model() .and_then(|m| m.classes.get(cid as usize)) .filter(|s| !s.trim().is_empty()) .cloned() .or_else(|| self.play_pred.ready().and_then(|p| find_in(&p.boxes))) .or_else(|| { self.play_batch.items.iter().find_map(|item| match &item.status { super::BatchItemStatus::Done(res) => find_in(&res.pred.boxes), _ => None, }) }) };
         /// Copies the currently filtered Playground detections (Single or Compare A/B) as formatted JSON.
         pub(crate) fn copy_play_json(&mut self, cx: &mut Cx<'_>) => { let Some(built) = self.build_play_export_json() else { return }; match built { Ok((json, _, summary)) => { let title = if self.play_compare.enabled { "Copied A/B compare JSON" } else { "Copied detection JSON" }; self.copy_toast(json, Tone::Success, title, Some(summary.into()), cx); } Err(e) => self.toast_detail(Tone::Danger, "JSON export failed", e.to_string(), cx), } };
     }

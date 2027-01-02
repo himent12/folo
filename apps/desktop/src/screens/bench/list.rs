@@ -9,24 +9,10 @@ use crate::api::{Bench, time};
 use crate::bench::BenchListFilter;
 use crate::screens::{page_header, th};
 
-/// Filters benchmarks by status (`All`, `Running`, `Scored`) and a case-insensitive substring match
-/// across name, id, source label, and current leader name.
-pub(crate) fn filter_benches<'a>(list: &'a [Bench], filter: BenchListFilter, query: &str) -> Vec<&'a Bench> {
-    let q = query.trim().to_lowercase();
-    list.iter()
-        .filter(|b| match filter {
-            BenchListFilter::All => true,
-            BenchListFilter::Running => b.active,
-            BenchListFilter::Scored => b.best.is_some(),
-        })
-        .filter(|b| {
-            q.is_empty()
-                || contains_query(&b.name, &q)
-                || contains_query(&b.id, &q)
-                || contains_query(&source_line(b), &q)
-                || b.best.as_ref().is_some_and(|best| contains_query(&best.name, &q))
-        })
-        .collect()
+crate::impl_fns! {
+    /// Filters benchmarks by status (`All`, `Running`, `Scored`) and a case-insensitive substring match
+    /// across name, id, source label, and current leader name.
+    pub(crate) fn filter_benches['a](list: &'a [Bench], filter: BenchListFilter, query: &str) -> Vec<&'a Bench> => { let q = query.trim().to_lowercase(); list.iter() .filter(|b| match filter { BenchListFilter::All => true, BenchListFilter::Running => b.active, BenchListFilter::Scored => b.best.is_some(), }) .filter(|b| { q.is_empty() || contains_query(&b.name, &q) || contains_query(&b.id, &q) || contains_query(&source_line(b), &q) || b.best.as_ref().is_some_and(|best| contains_query(&best.name, &q)) }) .collect() };
 }
 
 /// Sorts benchmark rows by `(column_key, descending)`. Missing leader scores or timestamps always

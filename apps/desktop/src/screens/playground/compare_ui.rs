@@ -19,37 +19,10 @@ use crate::api::{Model, PredictResponse};
 use crate::screens::{loading_rows, th};
 use crate::viz::DrawBox;
 
-#[derive(Default)]
-struct PaneReadout {
-    boxes: Vec<DrawBox>,
-    count: Option<usize>,
-    latency: Option<String>,
-    loading: bool,
-    error: Option<String>,
-}
-
-fn pane_readout(
-    pred: &Load<PredictResponse>,
-    pending: bool,
-    sim: bool,
-    to_boxes: impl FnOnce(&PredictResponse) -> Vec<DrawBox>,
-) -> PaneReadout {
-    match pred {
-        Load::Ready(p) => {
-            let boxes = to_boxes(p);
-            let mut lat = latency_text(p.timing.total_ms, sim);
-            if p.cold {
-                lat.push_str(" (cold)");
-            }
-            PaneReadout { count: Some(boxes.len()), boxes, latency: Some(lat), loading: pending, error: None }
-        }
-        Load::Loading => PaneReadout { loading: true, ..Default::default() },
-        Load::Failed(e) => PaneReadout { error: Some(e.message.clone()), ..Default::default() },
-        Load::Idle => PaneReadout::default(),
-    }
-}
+crate::pub_structs! { #[derive(Default)] struct PaneReadout { boxes: Vec<DrawBox>, count: Option<usize>, latency: Option<String>, loading: bool, error: Option<String>, } }
 
 crate::impl_fns! {
+    fn pane_readout(pred: &Load<PredictResponse>, pending: bool, sim: bool, to_boxes: impl FnOnce(&PredictResponse) -> Vec<DrawBox>,) -> PaneReadout => match pred { Load::Ready(p) => { let boxes = to_boxes(p); let mut lat = latency_text(p.timing.total_ms, sim); if p.cold { lat.push_str(" (cold)"); } PaneReadout { count: Some(boxes.len()), boxes, latency: Some(lat), loading: pending, error: None } } Load::Loading => PaneReadout { loading: true, ..Default::default() }, Load::Failed(e) => PaneReadout { error: Some(e.message.clone()), ..Default::default() }, Load::Idle => PaneReadout::default(), };
     fn fmt_opt_count(n: Option<usize>) -> String => n.map_or_else(|| "—".into(), |v| v.to_string());
     // A/B panes share their width. Use space beyond the fitted image for the
     // biggest count changes, leaving the full canvas available at any zoom.
@@ -78,46 +51,7 @@ fn class_delta_row(
         )
 }
 
-fn comparison_preview(
-    t: &Theme,
-    summary: &CompareSummary,
-    limit: usize,
-    delta_link: impl FnOnce() -> El,
-) -> Option<AnyElement> {
-    if limit == 0 || summary.count_a.is_none() || summary.count_b.is_none() || summary.classes.is_empty() {
-        return None;
-    }
-    let total = summary.classes.len();
-    let heading = if total > limit {
-        format!("Showing {limit} of {total} classes")
-    } else {
-        "Detections by class".into()
-    };
-    let titles = row(12.)
-        .h(px(36.))
-        .child(row(8.).grow().pair(label_med(t, heading).min_w_0().ellipsis(), delta_link()))
-        .trio(
-            right_tnum(t.text_tertiary, 72., "Model A"),
-            right_tnum(t.text_tertiary, 72., "Model B"),
-            right_tnum(t.text_tertiary, 70., "Change"),
-        );
-    let rows = summary
-        .classes
-        .iter()
-        .take(limit)
-        .map(|r| class_delta_row(t, r, 12., 32., 0., [72., 72., 70.], None));
-    Some(
-        col(0.)
-            .flex_none()
-            .bg(t.bg_panel)
-            .rule_t(t)
-            .px(px(16.))
-            .pb(px(8.))
-            .child(titles)
-            .children(rows)
-            .any(),
-    )
-}
+crate::impl_fns! { fn comparison_preview(t: &Theme, summary: &CompareSummary, limit: usize, delta_link: impl FnOnce() -> El,) -> Option<AnyElement> => { if limit == 0 || summary.count_a.is_none() || summary.count_b.is_none() || summary.classes.is_empty() { return None; } let total = summary.classes.len(); let heading = if total > limit { format!("Showing {limit} of {total} classes") } else { "Detections by class".into() }; let titles = row(12.) .h(px(36.)) .child(row(8.).grow().pair(label_med(t, heading).min_w_0().ellipsis(), delta_link())) .trio( right_tnum(t.text_tertiary, 72., "Model A"), right_tnum(t.text_tertiary, 72., "Model B"), right_tnum(t.text_tertiary, 70., "Change"), ); let rows = summary .classes .iter() .take(limit) .map(|r| class_delta_row(t, r, 12., 32., 0., [72., 72., 70.], None)); Some( col(0.) .flex_none() .bg(t.bg_panel) .rule_t(t) .px(px(16.)) .pb(px(8.)) .child(titles) .children(rows) .any(), ) }; }
 
 #[test]
 fn class_preview_never_takes_space_from_portrait_or_short_views() {

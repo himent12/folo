@@ -2,9 +2,7 @@
 
 use super::*;
 
-fn b(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
-    Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
-}
+crate::impl_fns! { fn b(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> => Bounds::new(point(px(x), px(y)), size(px(w), px(h))); }
 
 #[test]
 fn intersect_union_contains() {

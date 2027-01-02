@@ -52,24 +52,7 @@ fn check_profile_request(req: &InferenceProfileRequest) -> ApiResult<()> {
     Ok(())
 }
 
-fn check_profile_workload(model_imgsz: u32, req: &InferenceProfileRequest) -> ApiResult<()> {
-    let imgsz = req.imgsz.unwrap_or(model_imgsz);
-    ensure!(
-        imgsz.is_multiple_of(32) && (32..=MAX_PROFILE_IMGSZ).contains(&imgsz),
-        bad(format!(
-            "field `imgsz`: effective imgsz must be a multiple of 32 in 32..={MAX_PROFILE_IMGSZ}, got {imgsz}"
-        ))
-    );
-    let passes = req.warmup.unwrap_or(5) as u64 + req.repeats.unwrap_or(20) as u64;
-    let pixel_passes = (imgsz as u64).saturating_mul(imgsz as u64).saturating_mul(passes);
-    ensure!(
-        pixel_passes <= MAX_PROFILE_PIXEL_PASSES,
-        bad(format!(
-            "field `repeats`: combined profiling workload ({imgsz}x{imgsz} x {passes} passes) exceeds the server limit ({MAX_PROFILE_PIXEL_PASSES} pixel-passes)"
-        ))
-    );
-    Ok(())
-}
+crate::impl_fns! { fn check_profile_workload(model_imgsz: u32, req: &InferenceProfileRequest) -> ApiResult<()> => { let imgsz = req.imgsz.unwrap_or(model_imgsz); ensure!( imgsz.is_multiple_of(32) && (32..=MAX_PROFILE_IMGSZ).contains(&imgsz), bad(format!( "field `imgsz`: effective imgsz must be a multiple of 32 in 32..={MAX_PROFILE_IMGSZ}, got {imgsz}" )) ); let passes = req.warmup.unwrap_or(5) as u64 + req.repeats.unwrap_or(20) as u64; let pixel_passes = (imgsz as u64).saturating_mul(imgsz as u64).saturating_mul(passes); ensure!( pixel_passes <= MAX_PROFILE_PIXEL_PASSES, bad(format!( "field `repeats`: combined profiling workload ({imgsz}x{imgsz} x {passes} passes) exceeds the server limit ({MAX_PROFILE_PIXEL_PASSES} pixel-passes)" )) ); Ok(()) }; }
 
 /// Resolves deterministic mock [`EffectiveInference`] metadata matching `folo-vision::preset`.
 #[allow(clippy::too_many_arguments)]

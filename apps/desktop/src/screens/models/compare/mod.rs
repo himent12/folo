@@ -27,11 +27,7 @@ use data::{
     fmt_signed_delta2, model_compare_filename, reconcile_compare_models,
 };
 
-struct CompareExportInputs {
-    models: Vec<Model>,
-    archs: Vec<ModelArch>,
-    comparison: Comparison,
-}
+crate::pub_structs! { struct CompareExportInputs { models: Vec<Model>, archs: Vec<ModelArch>, comparison: Comparison, } }
 
 crate::impl_fns! {
     fn duplicate_names(all: &[Model]) -> std::collections::HashSet<&str> => { let mut seen = std::collections::HashSet::new(); all.iter().map(|m| m.name.as_str()).filter(|s| !seen.insert(*s)).collect() };
@@ -44,63 +40,11 @@ crate::impl_fns! {
 // In a narrow closed picker the end of a run name is often hidden. Lead with the
 // checkpoint kind on the trigger while keeping raw model names in menu options (for
 // run-name typeahead), reports, and table headings.
-fn picker_title(model: &Model, duplicate: bool) -> String {
-    use crate::api::ModelSource;
-    if model.run_id.is_some() && !matches!(model.source, Some(ModelSource::File | ModelSource::Published)) {
-        for (suffix, kind) in [("-last", "Last"), ("-best", "Best")] {
-            if let Some(run) = model.name.strip_suffix(suffix).filter(|name| !name.is_empty()) {
-                return if duplicate {
-                    format!("{kind} · {} · {run}", model.id)
-                } else {
-                    format!("{kind} · {run}")
-                };
-            }
-        }
-    }
-    if duplicate { format!("{} · {}", model.id, model.name) } else { model.name.clone() }
-}
-
-fn compact_trigger_titles(all: &[Model]) -> std::collections::HashMap<&str, SharedString> {
-    let raw: Vec<(&Model, String)> = all.iter().map(|m| (m, picker_title(m, false))).collect();
-    let mut counts: std::collections::HashMap<&str, usize> =
-        std::collections::HashMap::with_capacity(raw.len());
-    for (_, title) in &raw {
-        *counts.entry(title.as_str()).or_default() += 1;
-    }
-    raw.iter()
-        .map(|(m, title)| {
-            let text = if counts[title.as_str()] > 1 { picker_title(m, true) } else { title.clone() };
-            (m.id.as_str(), text.into())
-        })
-        .collect()
-}
-
 crate::impl_fns! {
+    fn picker_title(model: &Model, duplicate: bool) -> String => { use crate::api::ModelSource; if model.run_id.is_some() && !matches!(model.source, Some(ModelSource::File | ModelSource::Published)) { for (suffix, kind) in [("-last", "Last"), ("-best", "Best")] { if let Some(run) = model.name.strip_suffix(suffix).filter(|name| !name.is_empty()) { return if duplicate { format!("{kind} · {} · {run}", model.id) } else { format!("{kind} · {run}") }; } } }; if duplicate { format!("{} · {}", model.id, model.name) } else { model.name.clone() } };
+    fn compact_trigger_titles(all: &[Model]) -> std::collections::HashMap<&str, SharedString> => { let raw: Vec<(&Model, String)> = all.iter().map(|m| (m, picker_title(m, false))).collect(); let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::with_capacity(raw.len()); for (_, title) in &raw { *counts.entry(title.as_str()).or_default() += 1; } raw.iter() .map(|(m, title)| { let text = if counts[title.as_str()] > 1 { picker_title(m, true) } else { title.clone() }; (m.id.as_str(), text.into()) }) .collect() };
     fn delta_span(t: &Theme, d: f32, decimals: usize, dir: bool) -> Div => { let eps = if decimals == 2 { 0.005 } else { 0.0005 }; let ink = if !dir || d.abs() <= eps { t.text_tertiary } else if d > eps { t.success_text } else { t.danger_text }; xs_tnum(ink, if decimals == 2 { fmt_signed_delta2(d) } else { fmt_signed_delta(d) }) .w_fix(46.) .text_right() };
-}
-
-fn compare_table_head(
-    t: &Theme,
-    lead_w: f32,
-    lead_label: &str,
-    primary_names: bool,
-    chosen: &[Model],
-) -> Div {
-    let mut head = row_rule(t, 12.).py(px(10.)).child(fixed_cell(lead_w, caption(t, lead_label)));
-    for (slot, m) in chosen.iter().enumerate() {
-        head = head.child(
-            row(6.)
-                .grow()
-                .justify_end()
-                .child(
-                    sm(if primary_names { t.text_primary } else { t.text_secondary }, m.name.clone())
-                        .when(primary_names, LayoutExt::med)
-                        .ellipsis(),
-                )
-                .child_if(slot == 0, || badge(t, "base", Tone::Accent)),
-        );
-    }
-    head
+    fn compare_table_head(t: &Theme, lead_w: f32, lead_label: &str, primary_names: bool, chosen: &[Model],) -> Div => { let mut head = row_rule(t, 12.).py(px(10.)).child(fixed_cell(lead_w, caption(t, lead_label))); for (slot, m) in chosen.iter().enumerate() { head = head.child( row(6.) .grow() .justify_end() .child( sm(if primary_names { t.text_primary } else { t.text_secondary }, m.name.clone()) .when(primary_names, LayoutExt::med) .ellipsis(), ) .child_if(slot == 0, || badge(t, "base", Tone::Accent)), ); } head };
 }
 
 impl FoloApp {
@@ -114,61 +58,8 @@ impl FoloApp {
         fn comparison_context_settled(&self) -> bool => (self.store.runs.ready().is_some() || self.store.runs.error().is_some()) && (self.store.datasets.ready().is_some() || self.store.datasets.error().is_some());
         /// Options in the same order as the visible menu. Each slot owns its current model.
         pub(crate) fn comparison_options(&self, slot: Option<usize>) -> Vec<&Model> => { let cur = slot.and_then(|i| self.model_compare.ids.get(i)); self.store.detectors().filter(|m| cur == Some(&m.id) || !self.model_compare.ids.contains(&m.id)).collect() };
-    }
-
-    fn model_compare_export_inputs(&self) -> Option<CompareExportInputs> {
-        if !self.comparison_context_settled() {
-            return None;
-        }
-        let all = self.store.models.ready()?;
-        let mut ids = self.model_compare.ids.clone();
-        reconcile_compare_models(&mut ids, &self.store, all);
-        let mut models: Vec<Model> =
-            ids.iter().filter_map(|id| all.iter().find(|m| m.id == *id).cloned()).collect();
-        if models.len() < 2 || self.model_compare.pending() || ids != self.model_compare.ids {
-            return None;
-        }
-        let archs = models.iter().map(|m| self.store.model_arch(m)).collect();
-        let refs = models.iter().collect::<Vec<_>>();
-        let comparison = Comparison::new(&self.store, &self.model_compare, &refs);
-        disambiguate(&mut models, all);
-        Some(CompareExportInputs { models, archs, comparison })
-    }
-
-    pub(super) fn export_model_compare(&mut self, md: bool, save: bool, cx: &mut Cx<'_>) {
-        let Some(inp) = self.model_compare_export_inputs() else {
-            self.toast(Tone::Neutral, "Comparison is not ready yet", None, cx);
-            return;
-        };
-        let m_refs: Vec<&Model> = inp.models.iter().collect();
-        let content = if md {
-            build_model_compare_markdown(&m_refs, &inp.archs, &inp.comparison)
-        } else {
-            build_model_compare_csv(&m_refs, &inp.archs, &inp.comparison)
-        };
-        if save {
-            let (kind, ext) = if md { ("Markdown", "md") } else { ("CSV", "csv") };
-            let filename = model_compare_filename(&m_refs, ext);
-            self.save_text_export(
-                Ok((content, filename, String::new())),
-                format!("Saved comparison {kind}"),
-                format!("Couldn't save comparison {kind}"),
-                cx,
-            );
-        } else {
-            let (title, detail) = if md {
-                ("Copied comparison Markdown", "compared with GFM summary & per-class AP tables.")
-            } else {
-                ("Copied comparison CSV", "compared with summary & per-class AP deltas.")
-            };
-            self.copy_toast(
-                content,
-                Tone::Success,
-                title,
-                Some(format!("{} {detail}", plural(inp.models.len(), "model")).into()),
-                cx,
-            );
-        }
+        fn model_compare_export_inputs(&self) -> Option<CompareExportInputs> => { if !self.comparison_context_settled() { return None; } let all = self.store.models.ready()?; let mut ids = self.model_compare.ids.clone(); reconcile_compare_models(&mut ids, &self.store, all); let mut models: Vec<Model> = ids.iter().filter_map(|id| all.iter().find(|m| m.id == *id).cloned()).collect(); if models.len() < 2 || self.model_compare.pending() || ids != self.model_compare.ids { return None; } let archs = models.iter().map(|m| self.store.model_arch(m)).collect(); let refs = models.iter().collect::<Vec<_>>(); let comparison = Comparison::new(&self.store, &self.model_compare, &refs); disambiguate(&mut models, all); Some(CompareExportInputs { models, archs, comparison }) };
+        pub(super) fn export_model_compare(&mut self, md: bool, save: bool, cx: &mut Cx<'_>) => { let Some(inp) = self.model_compare_export_inputs() else { self.toast(Tone::Neutral, "Comparison is not ready yet", None, cx); return; }; let m_refs: Vec<&Model> = inp.models.iter().collect(); let content = if md { build_model_compare_markdown(&m_refs, &inp.archs, &inp.comparison) } else { build_model_compare_csv(&m_refs, &inp.archs, &inp.comparison) }; if save { let (kind, ext) = if md { ("Markdown", "md") } else { ("CSV", "csv") }; let filename = model_compare_filename(&m_refs, ext); self.save_text_export( Ok((content, filename, String::new())), format!("Saved comparison {kind}"), format!("Couldn't save comparison {kind}"), cx, ); } else { let (title, detail) = if md { ("Copied comparison Markdown", "compared with GFM summary & per-class AP tables.") } else { ("Copied comparison CSV", "compared with summary & per-class AP deltas.") }; self.copy_toast( content, Tone::Success, title, Some(format!("{} {detail}", plural(inp.models.len(), "model")).into()), cx, ); } };
     }
 
     pub fn model_compare_view(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> El {
@@ -294,30 +185,7 @@ impl FoloApp {
         )
     }
 
-    fn comparison_labels(
-        &self,
-    ) -> std::collections::HashMap<&str, (SharedString, SharedString, Option<SharedString>)> {
-        let all = self.store.models.ready().map(Vec::as_slice).unwrap_or_default();
-        let duplicates = duplicate_names(all);
-        let triggers = compact_trigger_titles(all);
-        all.iter()
-            .map(|m| {
-                let arch = self.store.model_arch(m).as_str();
-                let detail = m
-                    .metrics
-                    .as_ref()
-                    .map_or_else(|| arch.into(), |x| format!("{arch} · mAP {}", f3(x.map50_95)));
-                let menu_label = if duplicates.contains(m.name.as_str()) {
-                    format!("{} · {}", m.id, m.name)
-                } else {
-                    m.name.clone()
-                };
-                let trigger =
-                    triggers.get(m.id.as_str()).cloned().unwrap_or_else(|| picker_title(m, false).into());
-                (m.id.as_str(), (trigger, menu_label.into(), Some(detail.into())))
-            })
-            .collect()
-    }
+    crate::impl_fns! { fn comparison_labels(&self,) -> std::collections::HashMap<&str, (SharedString, SharedString, Option<SharedString>)> => { let all = self.store.models.ready().map(Vec::as_slice).unwrap_or_default(); let duplicates = duplicate_names(all); let triggers = compact_trigger_titles(all); all.iter() .map(|m| { let arch = self.store.model_arch(m).as_str(); let detail = m .metrics .as_ref() .map_or_else(|| arch.into(), |x| format!("{arch} · mAP {}", f3(x.map50_95))); let menu_label = if duplicates.contains(m.name.as_str()) { format!("{} · {}", m.id, m.name) } else { m.name.clone() }; let trigger = triggers.get(m.id.as_str()).cloned().unwrap_or_else(|| picker_title(m, false).into()); (m.id.as_str(), (trigger, menu_label.into(), Some(detail.into()))) }) .collect() }; }
 
     fn model_compare_chips(
         &self,

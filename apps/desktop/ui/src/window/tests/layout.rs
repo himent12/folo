@@ -215,93 +215,10 @@ enum RandNode {
     Box { kind: u8, width: u8, pad: u8, gap: u8, flags: u8, children: Vec<RandNode> }, // bit 0 grow, 1 center
 }
 
-fn rand_node(r: &mut Rng, d: u32) -> RandNode {
-    if d == 0 || r.below(3) == 0 {
-        let words = (0..1 + r.below(6)).map(|_| r.below(WORDS.len() as u64) as usize).collect();
-        let flags = (r.below(3) == 0) as u8 | ((r.below(3) == 0) as u8) << 1 | ((r.below(4) == 0) as u8) << 2;
-        return RandNode::Text { words, flags };
-    }
-    RandNode::Box {
-        kind: r.below(4) as u8,
-        width: r.below(4) as u8,
-        pad: r.below(3) as u8,
-        gap: r.below(3) as u8,
-        flags: (r.below(2) == 0) as u8 | ((r.below(2) == 0) as u8) << 1,
-        children: (0..1 + r.below(4)).map(|_| rand_node(r, d - 1)).collect(),
-    }
-}
-
-fn mutate(r: &mut Rng, n: &mut RandNode) {
-    match n {
-        RandNode::Text { words, flags } => match r.below(5) {
-            0 => words.push(r.below(WORDS.len() as u64) as usize),
-            1 if words.len() > 1 => _ = words.pop(),
-            k @ 2..=4 => *flags ^= 1 << (k - 2),
-            _ => {}
-        },
-        RandNode::Box { children, kind, width, flags, .. } => {
-            if !children.is_empty() && r.below(3) != 0 {
-                let ix = r.below(children.len() as u64) as usize;
-                return mutate(r, &mut children[ix]);
-            }
-            match r.below(6) {
-                0 => children.push(rand_node(r, 2)),
-                1 if children.len() > 1 => _ = children.remove(r.below(children.len() as u64) as usize),
-                2 => *kind = r.below(4) as u8,
-                3 => *width = r.below(4) as u8,
-                4 => *flags ^= 1,
-                _ => {}
-            }
-        }
-    }
-}
-
-fn build_rand(n: &RandNode, ix: &mut usize) -> AnyElement {
-    *ix += 1;
-    match n {
-        RandNode::Text { words, flags } => {
-            let text: String = words.iter().map(|&w| WORDS[w]).collect::<Vec<_>>().join(" ");
-            let mut el = div().text_color(hsla(0., 0., 0., 1.)).min_w_0();
-            if flags & 1 != 0 {
-                el = el.whitespace_nowrap();
-            }
-            if flags & 2 != 0 {
-                el = el.text_ellipsis();
-            }
-            if flags & 4 != 0 {
-                el = el.line_clamp(2);
-            }
-            el.child(SharedString::from(text)).into_any_element()
-        }
-        RandNode::Box { kind, width, pad, gap, flags, children } => {
-            let mut el: Div = div()
-                .bg(hsla((*ix as f32 * 0.13) % 1., 0.6, 0.6, 1.))
-                .p(px(*pad as f32 * 3.))
-                .gap(px(*gap as f32 * 2.));
-            el = match kind {
-                0 => el.flex(),
-                1 => el.flex().flex_col(),
-                2 => el.flex().flex_wrap(),
-                _ => el.grid().grid_cols(2),
-            };
-            el = match width {
-                1 => el.w(px(70.)),
-                2 => el.w(relative(0.5)),
-                3 => el.min_w_0().overflow_hidden(),
-                _ => el,
-            };
-            if flags & 1 != 0 {
-                el = el.flex_1();
-            }
-            if flags & 2 != 0 {
-                el = el.items_center();
-            }
-            el.children(children.iter().map(|c| build_rand(c, ix))).into_any_element()
-        }
-    }
-}
-
 crate::impl_fns! {
+    fn rand_node(r: &mut Rng, d: u32) -> RandNode => { if d == 0 || r.below(3) == 0 { let words = (0..1 + r.below(6)).map(|_| r.below(WORDS.len() as u64) as usize).collect(); let flags = (r.below(3) == 0) as u8 | ((r.below(3) == 0) as u8) << 1 | ((r.below(4) == 0) as u8) << 2; return RandNode::Text { words, flags }; } RandNode::Box { kind: r.below(4) as u8, width: r.below(4) as u8, pad: r.below(3) as u8, gap: r.below(3) as u8, flags: (r.below(2) == 0) as u8 | ((r.below(2) == 0) as u8) << 1, children: (0..1 + r.below(4)).map(|_| rand_node(r, d - 1)).collect(), } };
+    fn mutate(r: &mut Rng, n: &mut RandNode) => match n { RandNode::Text { words, flags } => match r.below(5) { 0 => words.push(r.below(WORDS.len() as u64) as usize), 1 if words.len() > 1 => _ = words.pop(), k @ 2..=4 => *flags ^= 1 << (k - 2), _ => {} }, RandNode::Box { children, kind, width, flags, .. } => { if !children.is_empty() && r.below(3) != 0 { let ix = r.below(children.len() as u64) as usize; return mutate(r, &mut children[ix]); } match r.below(6) { 0 => children.push(rand_node(r, 2)), 1 if children.len() > 1 => _ = children.remove(r.below(children.len() as u64) as usize), 2 => *kind = r.below(4) as u8, 3 => *width = r.below(4) as u8, 4 => *flags ^= 1, _ => {} } } };
+    fn build_rand(n: &RandNode, ix: &mut usize) -> AnyElement => { *ix += 1; match n { RandNode::Text { words, flags } => { let text: String = words.iter().map(|&w| WORDS[w]).collect::<Vec<_>>().join(" "); let mut el = div().text_color(hsla(0., 0., 0., 1.)).min_w_0(); if flags & 1 != 0 { el = el.whitespace_nowrap(); }; if flags & 2 != 0 { el = el.text_ellipsis(); }; if flags & 4 != 0 { el = el.line_clamp(2); } el.child(SharedString::from(text)).into_any_element() } RandNode::Box { kind, width, pad, gap, flags, children } => { let mut el: Div = div() .bg(hsla((*ix as f32 * 0.13) % 1., 0.6, 0.6, 1.)) .p(px(*pad as f32 * 3.)) .gap(px(*gap as f32 * 2.)); el = match kind { 0 => el.flex(), 1 => el.flex().flex_col(), 2 => el.flex().flex_wrap(), _ => el.grid().grid_cols(2), }; el = match width { 1 => el.w(px(70.)), 2 => el.w(relative(0.5)), 3 => el.min_w_0().overflow_hidden(), _ => el, }; if flags & 1 != 0 { el = el.flex_1(); }; if flags & 2 != 0 { el = el.items_center(); } el.children(children.iter().map(|c| build_rand(c, ix))).into_any_element() } } };
     fn rand_win(model: Rc<RefCell<(RandNode, f32)>>) -> Win => Win::open(260., 200., 1.5, move |_, _| { let (node, width) = &*model.borrow(); div().w(px(*width)).flex().flex_col().child(build_rand(node, &mut 0)) });
 }
 
@@ -518,14 +435,9 @@ fn layout_style_matches_style_to_taffy_on_every_getter() {
     LayoutStyle::DEFAULT.hash_into(&mut h);
     assert_eq!(h.finish(), LayoutStyle::default_style_hash());
 
-    fn pick<T: Copy>(r: &mut Rng, xs: &[T]) -> T {
-        xs[r.below(xs.len() as u64) as usize]
-    }
-    fn rand_edges<T: Clone + std::fmt::Debug + Default + PartialEq>(
-        r: &mut Rng,
-        f: impl Fn(&mut Rng) -> T,
-    ) -> Edges<T> {
-        Edges { top: f(r), right: f(r), bottom: f(r), left: f(r) }
+    crate::impl_fns! {
+        fn pick[T: Copy](r: &mut Rng, xs: &[T]) -> T => xs[r.below(xs.len() as u64) as usize];
+        fn rand_edges[T: Clone + std::fmt::Debug + Default + PartialEq](r: &mut Rng, f: impl Fn(&mut Rng) -> T,) -> Edges<T> => Edges { top: f(r), right: f(r), bottom: f(r), left: f(r) };
     }
     let mut rng = Rng(0x5A17_F010);
     let rand_abs = |r: &mut Rng| match r.below(3) {

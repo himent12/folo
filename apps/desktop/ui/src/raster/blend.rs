@@ -22,14 +22,9 @@ crate::impl_fns! {
     pub(crate) fn pack(r: u32, g: u32, b: u32) -> u32 => r << 16 | g << 8 | b;
 }
 
-/// A constant source colour: premultiplied channels (`c * a * 255`, 16 fractional bits) and `1 - a`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Src {
-    pub r: u32,
-    pub g: u32,
-    pub b: u32,
-    pub inv: u32,
-    pub packed: u32,
+crate::pub_structs! {
+    /// A constant source colour: premultiplied channels (`c * a * 255`, 16 fractional bits) and `1 - a`.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub(crate) struct Src { pub r: u32, pub g: u32, pub b: u32, pub inv: u32, pub packed: u32, }
 }
 
 impl Src {
@@ -331,13 +326,9 @@ unsafe fn blend_tint4_sse2(dst: &mut [u32; 4], tint: &Tint, a: [u32; 4]) {
     unsafe { _mm_storeu_si128(ptr, out) };
 }
 
-/// A colour whose alpha varies per pixel (masks): `c * 255` with 8 fractional bits.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Tint {
-    pub r: u32,
-    pub g: u32,
-    pub b: u32,
-    pub packed: u32,
+crate::pub_structs! {
+    /// A colour whose alpha varies per pixel (masks): `c * 255` with 8 fractional bits.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub(crate) struct Tint { pub r: u32, pub g: u32, pub b: u32, pub packed: u32, }
 }
 
 impl Tint {

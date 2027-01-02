@@ -10,11 +10,7 @@ use crate::api::*;
 use super::super::{AgentCatalog, MOCK_NOW};
 use super::{MockRlInner, MockRlRunEntry};
 
-pub(super) fn default_discrete_actions() -> WorldActionSpace {
-    WorldActionSpace::Discrete {
-        names: ["stay", "up", "down", "left", "right"].into_iter().map(Into::into).collect(),
-    }
-}
+crate::impl_fns! { pub(super) fn default_discrete_actions() -> WorldActionSpace => WorldActionSpace::Discrete { names: ["stay", "up", "down", "left", "right"].into_iter().map(Into::into).collect(), }; }
 
 pub(super) fn seed_rl_inner() -> MockRlInner {
     let h = |hours: f64| time::format(MOCK_NOW - (hours * 3600.0) as i64);

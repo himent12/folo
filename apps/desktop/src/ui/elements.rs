@@ -82,117 +82,19 @@ crate::impl_fns! {
     /// A neutral placeholder for a screen that has no content yet.
     pub fn empty_state(t: &Theme, icon_path: &'static str, title: &str, body: &str) -> Div => toned_empty_state(t, icon_path, title, body, Tone::Neutral);
     pub fn select_bar(t: &Theme) -> Div => div().absolute().left_0().top(px(4.)).bottom(px(4.)).w(px(2.)).rounded_full().bg(t.accent_fill());
-}
-
-/// Centred text where `` `backticked` `` spans render as inline mono code chips.
-pub fn rich(t: &Theme, s: TypeStep, color: Hsla, content: &str) -> Div {
-    let (sans, mono) = (folo_ui::font(SANS), folo_ui::font(MONO));
-    let (mut out, mut runs) = (String::new(), Vec::new());
-    for (i, part) in content.split('`').enumerate() {
-        if part.is_empty() {
-            continue;
-        }
-        let code = i % 2 == 1;
-        let seg =
-            if code { format!("\u{a0}{}\u{a0}", part.replace(' ', "\u{a0}")) } else { part.to_string() };
-        runs.push(folo_ui::TextRun {
-            len: seg.len(),
-            font: if code { mono.clone() } else { sans.clone() },
-            color: if code { t.text_primary } else { color },
-            background_color: code.then_some(t.bg_active),
-            underline: None,
-            strikethrough: None,
-        });
-        out.push_str(&seg);
-    }
-    div()
-        .text_size(px(s.size))
-        .line_height(px(s.line))
-        .text_color(color)
-        .text_center()
-        .child(folo_ui::StyledText::new(out).with_runs(runs))
-}
-
-crate::impl_fns! {
+    /// Centred text where `` `backticked` `` spans render as inline mono code chips.
+    pub fn rich(t: &Theme, s: TypeStep, color: Hsla, content: &str) -> Div => { let (sans, mono) = (folo_ui::font(SANS), folo_ui::font(MONO)); let (mut out, mut runs) = (String::new(), Vec::new()); for (i, part) in content.split('`').enumerate() { if part.is_empty() { continue; } let code = i % 2 == 1; let seg = if code { format!("\u{a0}{}\u{a0}", part.replace(' ', "\u{a0}")) } else { part.to_string() }; runs.push(folo_ui::TextRun { len: seg.len(), font: if code { mono.clone() } else { sans.clone() }, color: if code { t.text_primary } else { color }, background_color: code.then_some(t.bg_active), underline: None, strikethrough: None, }); out.push_str(&seg); } div() .text_size(px(s.size)) .line_height(px(s.line)) .text_color(color) .text_center() .child(folo_ui::StyledText::new(out).with_runs(runs)) };
     /// Metadata line: fixed `lead` + optional `tag`, followed by ellipsized `" · "`-joined `rest`.
     pub fn meta_row(size: TypeStep, color: Hsla, lead: impl Into<SharedString>, tag: Option<folo_ui::Stateful<Div>>, rest: &[String],) -> Div => { let rest: Vec<&str> = rest.iter().map(String::as_str).filter(|s| !s.is_empty()).collect(); div() .w_full() .row() .gap(px(4.)) .min_w_0() .child(text(size, color).flex_none().nw().child(lead.into())) .children(tag) .child_if(!rest.is_empty(), || { text(size, color).grow().ml(px(-4.)).ellipsis().child(format!(" · {}", rest.join(" · "))) }) };
     fn path_lines(path: &str, width: f32, mut width_of: impl FnMut(&str) -> f32) -> Vec<String> => { let mut lines: Vec<String> = Vec::new(); for seg in path.split_inclusive(['\\', '/']) { match lines.last_mut() { Some(line) if width_of(&format!("{line}{seg}")) <= width => line.push_str(seg), _ => lines.push(seg.to_string()), } } lines };
-}
-
-pub fn duration_metric(t: &Theme, secs: Option<f64>, s: TypeStep, unit_step: TypeStep) -> Div {
-    let Some(secs) = secs else { return text(s, t.text_primary).child("–") };
-    let total = secs.max(0.0).round() as i64;
-    let parts = if total < 60 {
-        vec![(total.to_string(), "s")]
-    } else if total < 3600 {
-        vec![((total / 60).to_string(), "m"), (format!("{:02}", total % 60), "s")]
-    } else {
-        vec![((total / 3600).to_string(), "h"), (format!("{:02}", total / 60 % 60), "m")]
-    };
-    let lift = baseline_lift(s, unit_step);
-    div().bottom_row(5.).nw().children(parts.into_iter().map(|(v, u)| {
-        div().bottom_row(1.).pair(
-            text(s, t.text_primary).tnum().child(v),
-            text(unit_step, t.text_tertiary).pb(px(lift)).child(u),
-        )
-    }))
-}
-
-pub fn chart_section(
-    t: &Theme,
-    title: &str,
-    sub: &str,
-    action: Option<AnyElement>,
-    legend: impl IntoElement,
-    plot: impl IntoElement,
-    short: bool,
-) -> Div {
-    div().w_full().col().min_w_0().trio(
-        panel_header(t, title)
-            .child(sci(ty::SM, t.text_tertiary, sub.to_string()).med())
-            .when_some(action, |d, control| d.pair(div().flex_1(), control))
-            .when(short, |d| d.h(px(32.))),
-        div()
-            .h(px(if short { 24. } else { 28. }))
-            .px(px(16.))
-            .pt(px(if short { 4. } else { 6. }))
-            .row()
-            .child(legend),
-        div().px(px(12.)).pb(px(6.)).child(plot),
-    )
-}
-
-crate::impl_fns! {
+    pub fn duration_metric(t: &Theme, secs: Option<f64>, s: TypeStep, unit_step: TypeStep) -> Div => { let Some(secs) = secs else { return text(s, t.text_primary).child("–") }; let total = secs.max(0.0).round() as i64; let parts = if total < 60 { vec![(total.to_string(), "s")] } else if total < 3600 { vec![((total / 60).to_string(), "m"), (format!("{:02}", total % 60), "s")] } else { vec![((total / 3600).to_string(), "h"), (format!("{:02}", total / 60 % 60), "m")] }; let lift = baseline_lift(s, unit_step); div().bottom_row(5.).nw().children(parts.into_iter().map(|(v, u)| { div().bottom_row(1.).pair( text(s, t.text_primary).tnum().child(v), text(unit_step, t.text_tertiary).pb(px(lift)).child(u), ) })) };
+    pub fn chart_section(t: &Theme, title: &str, sub: &str, action: Option<AnyElement>, legend: impl IntoElement, plot: impl IntoElement, short: bool,) -> Div => div().w_full().col().min_w_0().trio( panel_header(t, title) .child(sci(ty::SM, t.text_tertiary, sub.to_string()).med()) .when_some(action, |d, control| d.pair(div().flex_1(), control)) .when(short, |d| d.h(px(32.))), div() .h(px(if short { 24. } else { 28. })) .px(px(16.)) .pt(px(if short { 4. } else { 6. })) .row() .child(legend), div().px(px(12.)).pb(px(6.)).child(plot), );
     fn pulse_opacity(el: Div, id: String, ms: u64, curve: impl Fn(f32) -> f32 + 'static) -> AnyElement => { if reduce_motion() { return el.any(); } el.with_opacity_animation( folo_ui::ElementId::Name(id.into()), Animation::new(Duration::from_millis(ms)).repeat(), curve, ) .any() };
+    /// A placeholder whose icon reflects a warning, an error or another status.
+    pub fn toned_empty_state(t: &Theme, icon_path: &'static str, title: &str, body: &str, tone: Tone) -> Div => { let (bg, _, dotc) = tone.colors(t); let (icon_bg, icon_fg) = if tone == Tone::Neutral { (t.bg_raised, t.text_secondary) } else { (bg, dotc) }; div().col().items_center().justify_center().gap(px(12.)).py(px(40.)).px(px(24.)).pair( div() .size(px(44.)) .flex_none() .surface_box(icon_bg, t.line_subtle, radius::LG) .center() .child(icon(icon_path, 20., icon_fg)), div().col().items_center().gap(px(4.)).pair( text(ty::LG, t.text_primary).semi().text_center().child(title.to_string()), rich(t, ty::BASE, t.text_secondary, body).max_w(px(448.)), ), ) };
 }
 
-/// A placeholder whose icon reflects a warning, an error or another status.
-pub fn toned_empty_state(t: &Theme, icon_path: &'static str, title: &str, body: &str, tone: Tone) -> Div {
-    let (bg, _, dotc) = tone.colors(t);
-    let (icon_bg, icon_fg) = if tone == Tone::Neutral { (t.bg_raised, t.text_secondary) } else { (bg, dotc) };
-    div().col().items_center().justify_center().gap(px(12.)).py(px(40.)).px(px(24.)).pair(
-        div()
-            .size(px(44.))
-            .flex_none()
-            .surface_box(icon_bg, t.line_subtle, radius::LG)
-            .center()
-            .child(icon(icon_path, 20., icon_fg)),
-        div().col().items_center().gap(px(4.)).pair(
-            text(ty::LG, t.text_primary).semi().text_center().child(title.to_string()),
-            rich(t, ty::BASE, t.text_secondary, body).max_w(px(448.)),
-        ),
-    )
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Tone {
-    Neutral,
-    Accent,
-    Success,
-    Warning,
-    Danger,
-    Info,
-}
+crate::pub_enums! { #[derive(Clone, Copy, PartialEq, Eq, Debug)] pub enum Tone { Neutral, Accent, Success, Warning, Danger, Info, } }
 
 impl Tone {
     crate::impl_fns! {
@@ -200,15 +102,7 @@ impl Tone {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum StatusKind {
-    Queued,
-    Running,
-    Stopping,
-    Completed,
-    Failed,
-    Stopped,
-}
+crate::pub_enums! { #[derive(Clone, Copy, PartialEq, Eq, Debug)] pub enum StatusKind { Queued, Running, Stopping, Completed, Failed, Stopped, } }
 
 impl StatusKind {
     crate::impl_fns! {
@@ -235,25 +129,7 @@ crate::impl_fns! {
     pub fn e2e_tag(t: &Theme, id: impl Into<SharedString>) -> folo_ui::Stateful<Div> => div().id(id.into()).tooltip(crate::controls::tip(crate::app::FoloApp::E2E_HELP, None)).flex_none().px(px(4.)).rad(radius::XS).bg(t.bg_active).child(text(ty::SM, t.text_secondary).child("e2e"));
     pub fn badge_icon(t: &Theme, mark: &'static str, label: impl Into<SharedString>, tone: Tone) -> Div => { let (bg, fg, _) = tone.colors(t); div().h(px(20.)).px(px(6.)).row().flex_none().gap(px(5.)).rad(radius::XS).bg(bg).pair(icon(mark, 12., fg), text(ty::SM, fg).med().nw().child(label.into())) };
     pub fn run_progress_cell(t: &Theme, r: &Run, stale: bool, num_w: f32) -> Div => div().row().gap(px(8.)).pair(flex_cell(progress(t, r.progress(), if !stale && r.status == RunStatus::Running { t.accent_fill() } else { t.text_tertiary }, 3.)), text(ty::SM, t.text_secondary).tnum().w_fix(num_w).nw().text_right().child(format!("{} / {}", r.epoch, r.epochs)));
-}
-
-pub fn status_mark(kind: StatusKind, color: Hsla, id: impl Into<SharedString>) -> AnyElement {
-    let mark = match kind {
-        StatusKind::Queued => div().size(px(6.)).rounded_full().border_col(color).any(),
-        StatusKind::Running => div()
-            .size(px(8.))
-            .rounded_full()
-            .border_1()
-            .border_color(color)
-            .center()
-            .child(breathe(div().size(px(4.)).rounded_full().bg(color), true, id))
-            .any(),
-        StatusKind::Stopping => div().size(px(6.)).rounded_full().bg(color).any(),
-        StatusKind::Completed => icon("icons/status-check.svg", 8., color).any(),
-        StatusKind::Failed => icon("icons/status-cross.svg", 8., color).any(),
-        StatusKind::Stopped => div().size(px(6.)).rad(1.5).bg(color).any(),
-    };
-    div().size(px(8.)).flex_none().center().child(mark).any()
+    pub fn status_mark(kind: StatusKind, color: Hsla, id: impl Into<SharedString>) -> AnyElement => { let mark = match kind { StatusKind::Queued => div().size(px(6.)).rounded_full().border_col(color).any(), StatusKind::Running => div() .size(px(8.)) .rounded_full() .border_1() .border_color(color) .center() .child(breathe(div().size(px(4.)).rounded_full().bg(color), true, id)) .any(), StatusKind::Stopping => div().size(px(6.)).rounded_full().bg(color).any(), StatusKind::Completed => icon("icons/status-check.svg", 8., color).any(), StatusKind::Failed => icon("icons/status-cross.svg", 8., color).any(), StatusKind::Stopped => div().size(px(6.)).rad(1.5).bg(color).any(), }; div().size(px(8.)).flex_none().center().child(mark).any() };
 }
 
 #[cfg(test)]

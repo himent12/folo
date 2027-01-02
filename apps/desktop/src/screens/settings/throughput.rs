@@ -235,43 +235,8 @@ impl FoloApp {
             .any()
     }
 
-    pub fn load_throughput(&mut self, cx: &mut Cx<'_>) {
-        self.throughput = Load::Loading;
-        self.fetch(cx, |api| api.throughput(), |this, r, _| this.throughput = r.into());
-    }
-
-    fn measure_now(&mut self, cx: &mut Cx<'_>) {
-        if self.bench_busy {
-            return;
-        }
-        self.bench_busy = true;
-        self.bench_note = None;
-        cx.notify();
-        let req = crate::api::BenchmarkRequest::default();
-        self.fetch(
-            cx,
-            move |api| api.benchmark(&req),
-            |this, r, cx| {
-                this.bench_busy = false;
-                this.bench_note = Some(match r {
-                    Ok(b) => (
-                        Tone::Success,
-                        format!(
-                            "Measured {} at {} px: {} img/s training · {:.1} ms per prediction",
-                            b.training.arch.as_str(),
-                            b.training.imgsz,
-                            int(b.train_imgs_per_s.round() as u64),
-                            b.latency_ms
-                        ),
-                    ),
-                    Err(e) if e.code == "run_active" => (
-                        Tone::Warning,
-                        "A run is queued or training: measure when the queue is empty.".into(),
-                    ),
-                    Err(e) => (Tone::Danger, format!("Couldn't measure: {}", e.message)),
-                });
-                this.load_throughput(cx);
-            },
-        );
+    crate::impl_fns! {
+        pub fn load_throughput(&mut self, cx: &mut Cx<'_>) => { self.throughput = Load::Loading; self.fetch(cx, |api| api.throughput(), |this, r, _| this.throughput = r.into()); };
+        fn measure_now(&mut self, cx: &mut Cx<'_>) => { if self.bench_busy { return; } self.bench_busy = true; self.bench_note = None; cx.notify(); let req = crate::api::BenchmarkRequest::default(); self.fetch( cx, move |api| api.benchmark(&req), |this, r, cx| { this.bench_busy = false; this.bench_note = Some(match r { Ok(b) => ( Tone::Success, format!( "Measured {} at {} px: {} img/s training · {:.1} ms per prediction", b.training.arch.as_str(), b.training.imgsz, int(b.train_imgs_per_s.round() as u64), b.latency_ms ), ), Err(e) if e.code == "run_active" => ( Tone::Warning, "A run is queued or training: measure when the queue is empty.".into(), ), Err(e) => (Tone::Danger, format!("Couldn't measure: {}", e.message)), }); this.load_throughput(cx); }, ); };
     }
 }

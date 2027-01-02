@@ -9,13 +9,7 @@ use crate::api::{Run, ValMetrics, time};
 use crate::app::FoloApp;
 use crate::ui::{Tone, escape_md_cell, push_csv_safe_text, status_label};
 
-struct Report {
-    columns: Vec<String>,
-    results: Vec<(&'static str, Vec<String>)>,
-    settings: Vec<HyperparamRow>,
-    same_data: bool,
-    winners: Vec<bool>,
-}
+crate::pub_structs! { struct Report { columns: Vec<String>, results: Vec<(&'static str, Vec<String>)>, settings: Vec<HyperparamRow>, same_data: bool, winners: Vec<bool>, } }
 
 crate::impl_fns! {
     fn metric(value: Option<f32>) -> String => value.filter(|v| v.is_finite()).map(|v| v.to_string()).unwrap_or_default();

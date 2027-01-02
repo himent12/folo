@@ -14,61 +14,20 @@ use crate::ui::*;
 
 use super::{Action, Cx, FoloApp, Route};
 
-/// What the delete confirmation targets.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub enum DeleteTarget {
-    Run(String),
-    Dataset(String),
+crate::pub_enums! {
+    /// What the delete confirmation targets.
+    #[derive(Clone, PartialEq, Eq, Debug)] pub enum DeleteTarget { Run(String), Dataset(String), }
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)] pub enum RunFilter { All, Active, Completed, Failed, }
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)] pub enum DsTab { Images, Statistics, }
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)] pub enum SampleView { Predictions, Truth, Both, }
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)] pub enum LogFilter { All, Warn, Error, }
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)] pub enum ServerMode { Mock, Local, }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum RunFilter {
-    All,
-    Active,
-    Completed,
-    Failed,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum DsTab {
-    Images,
-    Statistics,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum SampleView {
-    Predictions,
-    Truth,
-    Both,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum LogFilter {
-    All,
-    Warn,
-    Error,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ServerMode {
-    Mock,
-    Local,
-}
-
-pub struct Toast {
-    pub id: u64,
-    pub tone: Tone,
-    pub title: SharedString,
-    pub body: Option<SharedString>,
-    pub action: Option<(SharedString, Action)>,
-}
-
-/// Frozen filtered/sorted run-sample list captured when opening the inspector from a run's samples.
-#[derive(Clone, Debug)]
-pub struct SampleSnapshot {
-    pub epoch: u32,
-    pub conf: f32,
-    pub samples: Vec<Sample>,
+crate::pub_structs! {
+    pub struct Toast { pub id: u64, pub tone: Tone, pub title: SharedString, pub body: Option<SharedString>, pub action: Option<(SharedString, Action)>, }
+    /// Frozen filtered/sorted run-sample list captured when opening the inspector from a run's samples.
+    #[derive(Clone, Debug)] pub struct SampleSnapshot { pub epoch: u32, pub conf: f32, pub samples: Vec<Sample>, }
 }
 
 crate::struct_defaults! {
@@ -93,31 +52,16 @@ pub struct Inspector => pub(crate) fn new(dataset: String, index: usize) {
 }
 }
 
-pub struct PlayImage {
-    pub name: SharedString,
-    pub input: PredictInput,
-    pub encoded: Option<Arc<Vec<u8>>>,
-    pub image: Arc<folo_ui::RenderImage>,
-    pub width: u32,
-    pub height: u32,
-    pub batch_ref: Option<(u64, usize)>,
+crate::pub_structs! { pub struct PlayImage { pub name: SharedString, pub input: PredictInput, pub encoded: Option<Arc<Vec<u8>>>, pub image: Arc<folo_ui::RenderImage>, pub width: u32, pub height: u32, pub batch_ref: Option<(u64, usize)>, } }
+
+crate::pub_enums! {
+    /// Stable identity for a command-palette row across list refreshes.
+    #[derive(Clone, Debug, PartialEq, Eq)] pub enum PaletteTarget { Route(Route), StopRun(String), Theme(String), Command, }
 }
 
-/// Stable identity for a command-palette row across list refreshes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PaletteTarget {
-    Route(Route),
-    StopRun(String),
-    Theme(String),
-    Command,
-}
-
-/// Visible palette row. Two resources can share a label, even in the same group.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PaletteRow {
-    pub group: &'static str,
-    pub title: String,
-    pub target: PaletteTarget,
+crate::pub_structs! {
+    /// Visible palette row. Two resources can share a label, even in the same group.
+    #[derive(Clone, Debug, PartialEq, Eq)] pub struct PaletteRow { pub group: &'static str, pub title: String, pub target: PaletteTarget, }
 }
 
 impl PaletteRow {
@@ -126,14 +70,7 @@ impl PaletteRow {
     }
 }
 
-pub struct Palette {
-    pub input: Entity<TextInput>,
-    pub query: String,
-    pub selected: usize,
-    pub shown: Vec<PaletteRow>,
-    pub scroll: ScrollHandle,
-    pub(super) _sub: Subscription,
-}
+crate::pub_structs! { pub struct Palette { pub input: Entity<TextInput>, pub query: String, pub selected: usize, pub shown: Vec<PaletteRow>, pub scroll: ScrollHandle, pub(super) _sub: Subscription, } }
 
 /// Active slider drag identifier.
 pub struct Drag {
@@ -143,18 +80,9 @@ pub struct Drag {
 /// Per-class box counts of one split, keyed by `(dataset, split, counts...)`.
 pub type SplitCounts = ((String, Split, usize, usize, usize), Vec<u64>);
 
-#[derive(Clone, PartialEq, Eq)]
-struct DetSig {
-    class: u32,
-    name: String,
-    score_bits: u32,
-    coords_bits: [u32; 4],
-}
-
-pub(super) struct OverlayReturn {
-    handle: FocusHandle,
-    route: Route,
-    det_row: Option<(usize, Option<DetSig>)>,
+crate::pub_structs! {
+    #[derive(Clone, PartialEq, Eq)] struct DetSig { class: u32, name: String, score_bits: u32, coords_bits: [u32; 4], }
+    pub(super) struct OverlayReturn { handle: FocusHandle, route: Route, det_row: Option<(usize, Option<DetSig>)>, }
 }
 
 crate::impl_fns! {
@@ -180,170 +108,15 @@ impl FoloApp {
         pub fn ask_stop(&mut self, id: String, window: &mut Window, cx: &mut Cx<'_>) => { self.remember_focus(window, cx); self.confirm_stop = Some(id); window.focus(&self.fh("stop-cancel", cx)); cx.notify(); };
         pub fn ask_delete(&mut self, target: DeleteTarget, window: &mut Window, cx: &mut Cx<'_>) => { self.remember_focus(window, cx); self.palette = None; self.close_menus(); (self.confirm_delete, self.delete_files) = (Some(target), false); window.focus(&self.fh("del-cancel", cx)); cx.notify(); };
         pub(crate) fn take_inspector(&mut self, cx: &mut Cx<'_>) -> Option<Inspector> => { let closed = self.inspector.take(); if let Some(i) = &closed && self.ds_recheck.contains(&i.dataset) { self.ensure_dataset(&i.dataset, cx); } closed };
-    }
-
-    pub fn run_subtitle(
-        &self,
-        t: &crate::theme::Theme,
-        r: &Run,
-        size: crate::theme::TypeStep,
-        color: folo_ui::Hsla,
-        id: &str,
-    ) -> folo_ui::Div {
-        let mut rest = vec![self.store.run_dataset_name(r)];
-        match &r.cloud {
-            Some(c) => rest.push(self.cloud_device(r, c)),
-            None if r.started.is_some() => rest.push(device_label(&r.device)),
-            None => {}
-        }
-        if r.config.amp {
-            rest.push("mixed precision".into());
-        }
-        if let Some(s) = r.started.as_deref().and_then(crate::api::time::parse) {
-            let now = self.store.api.now();
-            let when = if r.status.is_active() {
-                crate::api::time::ago_live(s, now)
-            } else {
-                crate::api::time::ago(s, now)
-            };
-            rest.push(format!("started {when}"));
-        }
-        let arch = self.store.run_arch(r);
-        let tag = (r.config.head == Head::O2o).then(|| e2e_tag(t, format!("e2e-{id}-{}", r.id)));
-        meta_row(size, color, arch.as_str(), tag, &rest)
-    }
-
-    pub fn toast_with(
-        &mut self,
-        tone: Tone,
-        title: impl Into<SharedString>,
-        body: Option<SharedString>,
-        action: Option<(SharedString, Action)>,
-        cx: &mut Cx<'_>,
-    ) {
-        self.toast_seq += 1;
-        let id = self.toast_seq;
-        let ttl = toast_ttl(action.is_some());
-        self.toasts.push(Toast { id, tone, title: title.into(), body, action });
-        while self.toasts.len() > 3 {
-            let keep = |t: &Toast| t.id != id && Some(t.id) != self.toast_focus;
-            let gone = self
-                .toasts
-                .iter()
-                .position(|t| t.action.is_none() && keep(t))
-                .or_else(|| (self.toasts.len() > 5).then(|| self.toasts.iter().position(keep)).flatten());
-            let Some(i) = gone else { break };
-            self.toasts.remove(i);
-        }
-        if !self.frozen {
-            cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(ttl).await;
-                while this
-                    .update(cx, |this, _| {
-                        this.toast_hover == Some(id) || this.toast_focus == Some(id) || this.toast_stack_focus
-                    })
-                    .unwrap_or(false)
-                {
-                    cx.background_executor().timer(Duration::from_millis(800)).await;
-                }
-                this.update(cx, |this, cx| {
-                    this.toasts.retain(|t| t.id != id);
-                    cx.notify();
-                })
-                .ok();
-            })
-            .detach();
-        }
-        cx.notify();
-    }
-
-    pub fn open_palette(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
-        if self.palette.is_some() {
-            return self.close_palette(window, cx);
-        }
-        if self.modal_open() {
-            return;
-        }
-        self.remember_focus(window, cx);
-        self.ensure_benches(cx);
-        self.ensure_label_jobs(cx);
-        let input =
-            cx.new(|cx| TextInput::new("Search runs, models, datasets, benchmarks and commands…", cx));
-        let sub = cx.subscribe(&input, |this: &mut Self, _, ev: &InputEvent, cx| {
-            let InputEvent::Changed(q) = ev;
-            if let Some(p) = this.palette.as_mut() {
-                p.query = q.to_string();
-                p.selected = 0;
-                p.shown.clear();
-                p.scroll.set_offset(folo_ui::point(folo_ui::px(0.), folo_ui::px(0.)));
-            }
-            cx.notify();
-        });
-        window.focus(&input.read(cx).focus_handle(cx));
-        self.palette = Some(Palette {
-            input,
-            query: String::new(),
-            selected: 0,
-            shown: Vec::new(),
-            scroll: ScrollHandle::new(),
-            _sub: sub,
-        });
-        cx.notify();
-    }
-
-    crate::impl_fns! {
+        pub fn run_subtitle(&self, t: &crate::theme::Theme, r: &Run, size: crate::theme::TypeStep, color: folo_ui::Hsla, id: &str,) -> folo_ui::Div => { let mut rest = vec![self.store.run_dataset_name(r)]; match &r.cloud { Some(c) => rest.push(self.cloud_device(r, c)), None if r.started.is_some() => rest.push(device_label(&r.device)), None => {} }; if r.config.amp { rest.push("mixed precision".into()); }; if let Some(s) = r.started.as_deref().and_then(crate::api::time::parse) { let now = self.store.api.now(); let when = if r.status.is_active() { crate::api::time::ago_live(s, now) } else { crate::api::time::ago(s, now) }; rest.push(format!("started {when}")); } let arch = self.store.run_arch(r); let tag = (r.config.head == Head::O2o).then(|| e2e_tag(t, format!("e2e-{id}-{}", r.id))); meta_row(size, color, arch.as_str(), tag, &rest) };
+        pub fn toast_with(&mut self, tone: Tone, title: impl Into<SharedString>, body: Option<SharedString>, action: Option<(SharedString, Action)>, cx: &mut Cx<'_>,) => { self.toast_seq += 1; let id = self.toast_seq; let ttl = toast_ttl(action.is_some()); self.toasts.push(Toast { id, tone, title: title.into(), body, action }); while self.toasts.len() > 3 { let keep = |t: &Toast| t.id != id && Some(t.id) != self.toast_focus; let gone = self .toasts .iter() .position(|t| t.action.is_none() && keep(t)) .or_else(|| (self.toasts.len() > 5).then(|| self.toasts.iter().position(keep)).flatten()); let Some(i) = gone else { break }; self.toasts.remove(i); }; if !self.frozen { cx.spawn(async move |this, cx| { cx.background_executor().timer(ttl).await; while this .update(cx, |this, _| { this.toast_hover == Some(id) || this.toast_focus == Some(id) || this.toast_stack_focus }) .unwrap_or(false) { cx.background_executor().timer(Duration::from_millis(800)).await; } this.update(cx, |this, cx| { this.toasts.retain(|t| t.id != id); cx.notify(); }) .ok(); }) .detach(); } cx.notify(); };
+        pub fn open_palette(&mut self, window: &mut Window, cx: &mut Cx<'_>) => { if self.palette.is_some() { return self.close_palette(window, cx); }; if self.modal_open() { return; } self.remember_focus(window, cx); self.ensure_benches(cx); self.ensure_label_jobs(cx); let input = cx.new(|cx| TextInput::new("Search runs, models, datasets, benchmarks and commands…", cx)); let sub = cx.subscribe(&input, |this: &mut Self, _, ev: &InputEvent, cx| { let InputEvent::Changed(q) = ev; if let Some(p) = this.palette.as_mut() { p.query = q.to_string(); p.selected = 0; p.shown.clear(); p.scroll.set_offset(folo_ui::point(folo_ui::px(0.), folo_ui::px(0.))); } cx.notify(); }); window.focus(&input.read(cx).focus_handle(cx)); self.palette = Some(Palette { input, query: String::new(), selected: 0, shown: Vec::new(), scroll: ScrollHandle::new(), _sub: sub, }); cx.notify(); };
         fn play_det_sig(&self, idx: usize) -> Option<DetSig> => { let pred = self.play_pred.ready()?; let b = *crate::screens::playground::filter_detections_with_per_class( &pred.boxes, self.play_conf, &self.play_thresholds.per_class, self.play_effective_class(), ) .get(idx)?; Some(DetSig { class: b.class, name: b.name.clone(), score_bits: b.score.to_bits(), coords_bits: [b.x1.to_bits(), b.y1.to_bits(), b.x2.to_bits(), b.y2.to_bits()], }) };
         fn focus_mounted_or_root(&mut self, handle: Option<FocusHandle>, window: &mut Window) => if let Some(fh) = handle.filter(|fh| window.is_focus_mounted(fh)) { window.focus(&fh); self.verify_focus = Some(fh); } else { self.verify_focus = None; window.focus(&self.root_focus); };
-    }
-
-    pub fn remember_focus(&mut self, window: &Window, cx: &App) {
-        self.close_menus();
-        if self.any_overlay() && self.overlay_return.is_some() {
-            return;
-        }
-        self.overlay_return = window.focused(cx).map(|handle| {
-            let det_row = (self.route == Route::Playground)
-                .then(|| {
-                    self.focus.borrow().iter().find_map(|(k, fh)| {
-                        (fh.id == handle.id).then(|| k.strip_prefix("det-")?.parse::<usize>().ok()).flatten()
-                    })
-                })
-                .flatten()
-                .map(|idx| (idx, self.play_det_sig(idx)));
-            OverlayReturn { handle, route: self.route.clone(), det_row }
-        });
-    }
-
-    crate::impl_fns! {
+        pub fn remember_focus(&mut self, window: &Window, cx: &App) => { self.close_menus(); if self.any_overlay() && self.overlay_return.is_some() { return; } self.overlay_return = window.focused(cx).map(|handle| { let det_row = (self.route == Route::Playground) .then(|| { self.focus.borrow().iter().find_map(|(k, fh)| { (fh.id == handle.id).then(|| k.strip_prefix("det-")?.parse::<usize>().ok()).flatten() }) }) .flatten() .map(|idx| (idx, self.play_det_sig(idx))); OverlayReturn { handle, route: self.route.clone(), det_row } }); };
         pub fn restore_focus(&mut self, window: &mut Window) => { self.close_menus(); let target = self.overlay_return.take().and_then(|ret| { let shifted = ret.det_row.as_ref().is_some_and(|(idx, saved)| self.play_det_sig(*idx) != *saved); (ret.route == self.route && !shifted).then_some(ret.handle) }); self.focus_mounted_or_root(target, window); };
         pub fn open_inspector(&mut self, dataset: String, index: usize, w: &mut Window, cx: &mut Cx<'_>) => { self.ds_scroll_anchor = None; self.close_menus(); self.inspector = Some(Inspector::new(dataset, index)); self.inspector_return = w.focused(cx); w.focus(&self.inspector_focus); cx.notify(); };
-    }
-
-    pub fn open_sample(
-        &mut self,
-        dataset: String,
-        image: String,
-        run: String,
-        w: &mut Window,
-        cx: &mut Cx<'_>,
-    ) {
-        let view = self.sample_view;
-        let snapshot = self.store.samples.get(&run).and_then(|l| l.ready()).map(|set| {
-            let ordered = crate::screens::runs::sample_errors::ordered_filtered_samples(
-                &set.samples,
-                self.sample_conf,
-                self.sample_error_filter,
-                self.sample_sort,
-            );
-            let samples =
-                if ordered.iter().any(|s| s.image_id == image) { ordered } else { set.samples.clone() };
-            SampleSnapshot { epoch: set.epoch, conf: self.sample_conf, samples }
-        });
-        self.open_inspector(dataset.clone(), 0, w, cx);
-        if let Some(i) = self.inspector.as_mut() {
-            (i.want, i.sample, i.sample_snapshot) = (Some(image), Some((run, view)), snapshot);
-        }
-        self.ensure_dataset(&dataset, cx);
+        pub fn open_sample(&mut self, dataset: String, image: String, run: String, w: &mut Window, cx: &mut Cx<'_>,) => { let view = self.sample_view; let snapshot = self.store.samples.get(&run).and_then(|l| l.ready()).map(|set| { let ordered = crate::screens::runs::sample_errors::ordered_filtered_samples( &set.samples, self.sample_conf, self.sample_error_filter, self.sample_sort, ); let samples = if ordered.iter().any(|s| s.image_id == image) { ordered } else { set.samples.clone() }; SampleSnapshot { epoch: set.epoch, conf: self.sample_conf, samples } }); self.open_inspector(dataset.clone(), 0, w, cx); if let Some(i) = self.inspector.as_mut() { (i.want, i.sample, i.sample_snapshot) = (Some(image), Some((run, view)), snapshot); } self.ensure_dataset(&dataset, cx); };
     }
 
     pub fn close_inspector(&mut self, window: &mut Window, cx: &mut Cx<'_>) {

@@ -77,66 +77,10 @@ impl Window {
         pub fn paint_strikethrough(&mut self, origin: Point<Pixels>, width: Pixels, style: &StrikethroughStyle) => self.push_underline(origin, size(width, style.thickness), style.color.unwrap_or_default(), style.thickness, false);
         /// Runs `f` as one layer (the CPU renderer has nothing to batch).
         pub fn paint_layer<R>(&mut self, _bounds: Bounds<Pixels>, f: impl FnOnce(&mut Self) -> R) -> R => f(self);
-    }
-
-    /// Paints frame `frame_index` of an image (origin floored, size ceiled in device pixels, as GPUI).
-    pub fn paint_image(
-        &mut self,
-        bounds: Bounds<Pixels>,
-        corner_radii: Corners<Pixels>,
-        data: Arc<RenderImage>,
-        frame_index: usize,
-        grayscale: bool,
-    ) -> Result<()> {
-        anyhow::ensure!(frame_index < data.frame_count(), "image frame {frame_index} out of range");
-        let scale = self.scale_factor;
-        let bounds = bounds.scale(scale).map_origin(|o| o.floor()).map_size(|s| s.ceil());
-        let clip = self.scaled_clip();
-        if !bounds.intersect(&clip).is_empty() {
-            self.next_frame.scene.push_image(Image {
-                bounds,
-                clip,
-                corner_radii: corner_radii.scale(scale),
-                image: data,
-                frame: frame_index,
-                grayscale,
-                opacity: self.element_opacity,
-            });
-        }
-        Ok(())
-    }
-
-    /// Borrowed-path variant of [`Self::paint_svg`] that avoids cloning `path` on icon cache hits.
-    pub(crate) fn paint_svg_ref(
-        &mut self,
-        bounds: Bounds<Pixels>,
-        path: &SharedString,
-        color: Hsla,
-        _cx: &App,
-    ) -> Result<()> {
-        let bounds = bounds.scale(self.scale_factor);
-        let size = RenderSvgParams::size_for_bounds(&bounds);
-        let key = crate::svg::RenderSvgParamsRef { path: path.as_str(), size };
-        let renderer = &self.svg_renderer;
-        let mask = self.icon_masks.get_or_insert_with_by(
-            &key as &dyn crate::svg::AsRenderSvgKeyRef,
-            || RenderSvgParams { path: path.clone(), size },
-            || Ok(renderer.render_ref(path, size)?.map(|m| Mask::from(Arc::new(m)))),
-        )?;
-        let Some(mask) = mask.and_then(Mask::into_alpha) else { return Ok(()) };
-        let bounds = svg_sprite_bounds(bounds, mask.size);
-        let clip = self.scaled_clip();
-        if !bounds.intersect(&clip).is_empty() {
-            let color = color.opacity(self.element_opacity);
-            self.next_frame.scene.push_mono_sprite(MonoSprite {
-                bounds,
-                clip,
-                color,
-                mask,
-                kind: SpriteKind::Svg,
-            });
-        }
-        Ok(())
+        /// Paints frame `frame_index` of an image (origin floored, size ceiled in device pixels, as GPUI).
+        pub fn paint_image(&mut self, bounds: Bounds<Pixels>, corner_radii: Corners<Pixels>, data: Arc<RenderImage>, frame_index: usize, grayscale: bool,) -> Result<()> => { anyhow::ensure!(frame_index < data.frame_count(), "image frame {frame_index} out of range"); let scale = self.scale_factor; let bounds = bounds.scale(scale).map_origin(|o| o.floor()).map_size(|s| s.ceil()); let clip = self.scaled_clip(); if !bounds.intersect(&clip).is_empty() { self.next_frame.scene.push_image(Image { bounds, clip, corner_radii: corner_radii.scale(scale), image: data, frame: frame_index, grayscale, opacity: self.element_opacity, }); } Ok(()) };
+        /// Borrowed-path variant of [`Self::paint_svg`] that avoids cloning `path` on icon cache hits.
+        pub(crate) fn paint_svg_ref(&mut self, bounds: Bounds<Pixels>, path: &SharedString, color: Hsla, _cx: &App,) -> Result<()> => { let bounds = bounds.scale(self.scale_factor); let size = RenderSvgParams::size_for_bounds(&bounds); let key = crate::svg::RenderSvgParamsRef { path: path.as_str(), size }; let renderer = &self.svg_renderer; let mask = self.icon_masks.get_or_insert_with_by( &key as &dyn crate::svg::AsRenderSvgKeyRef, || RenderSvgParams { path: path.clone(), size }, || Ok(renderer.render_ref(path, size)?.map(|m| Mask::from(Arc::new(m)))), )?; let Some(mask) = mask.and_then(Mask::into_alpha) else { return Ok(()) }; let bounds = svg_sprite_bounds(bounds, mask.size); let clip = self.scaled_clip(); if !bounds.intersect(&clip).is_empty() { let color = color.opacity(self.element_opacity); self.next_frame.scene.push_mono_sprite(MonoSprite { bounds, clip, color, mask, kind: SpriteKind::Svg, }); } Ok(()) };
     }
 
     fn paint_glyph_inner(

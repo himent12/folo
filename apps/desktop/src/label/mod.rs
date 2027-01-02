@@ -43,100 +43,20 @@ crate::impl_fns! {
 /// Validation split shares offered when exporting a labeling job to a YOLO dataset.
 pub const LABEL_VAL_FRACTIONS: [f32; 3] = [0.1, 0.2, 0.3];
 
-/// Validates the New Labeling Job fields before submitting to `/api/label/jobs`.
-pub fn validate_new_job(name: &str, classes_raw: &str, instructions: &str) -> Result<Vec<String>, String> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
-        return Err("Enter a job name.".into());
-    }
-    if trimmed.chars().count() > 100 {
-        return Err("Job name must be at most 100 characters.".into());
-    }
-    let classes = parse_class_list(classes_raw);
-    if classes.is_empty() {
-        return Err("Add at least one class (comma-separated, e.g. car, person).".into());
-    }
-    if classes.len() > 80 {
-        return Err("A job can have at most 80 classes.".into());
-    }
-    let mut seen = HashSet::new();
-    for c in &classes {
-        if c.chars().count() > 64 || c.contains(':') {
-            return Err(format!("Invalid class name `{c}` (max 64 chars, no colons)."));
-        }
-        if !seen.insert(c.to_lowercase()) {
-            return Err(format!("Duplicate class `{c}`."));
-        }
-    }
-    if instructions.chars().count() > 4000 {
-        return Err("Instructions must be at most 4000 characters.".into());
-    }
-    Ok(classes)
+crate::impl_fns! {
+    /// Validates the New Labeling Job fields before submitting to `/api/label/jobs`.
+    pub fn validate_new_job(name: &str, classes_raw: &str, instructions: &str) -> Result<Vec<String>, String> => { let trimmed = name.trim(); if trimmed.is_empty() { return Err("Enter a job name.".into()); }; if trimmed.chars().count() > 100 { return Err("Job name must be at most 100 characters.".into()); } let classes = parse_class_list(classes_raw); if classes.is_empty() { return Err("Add at least one class (comma-separated, e.g. car, person).".into()); }; if classes.len() > 80 { return Err("A job can have at most 80 classes.".into()); } let mut seen = HashSet::new(); for c in &classes { if c.chars().count() > 64 || c.contains(':') { return Err(format!("Invalid class name `{c}` (max 64 chars, no colons).")); }; if !seen.insert(c.to_lowercase()) { return Err(format!("Duplicate class `{c}`.")); } }; if instructions.chars().count() > 4000 { return Err("Instructions must be at most 4000 characters.".into()); } Ok(classes) };
+    /// Filters labeling jobs by status bucket and a case-insensitive substring query (name, id, or classes).
+    pub fn filter_label_jobs['a](jobs: &'a [LabelJob], filter: LabelJobFilter, query: &str) -> Vec<&'a LabelJob> => { let q = query.trim().to_lowercase(); jobs.iter() .filter(|j| { let bucket = if j.status.is_active() { LabelJobFilter::Active } else if j.run.as_ref().is_some_and(|r| r.outcome == Some(LabelOutcome::Failed)) { LabelJobFilter::Failed } else { LabelJobFilter::Idle }; (filter == LabelJobFilter::All || bucket == filter) && (q.is_empty() || contains_query(&j.name, &q) || contains_query(&j.id, &q) || j.classes.iter().any(|c| contains_query(c, &q))) }) .collect() };
+    /// Filters a labeling job's images by status/review bucket and optional class index.
+    pub fn filter_label_images(images: &[LabelImage], filter: LabelImageFilter, class_filter: Option<u32>,) -> Vec<&LabelImage> => images .iter() .filter(|im| { let ok = match filter { LabelImageFilter::All => true, LabelImageFilter::ToReview => im.status == LabelImageStatus::Labeled && !im.reviewed, LabelImageFilter::Reviewed => im.status == LabelImageStatus::Labeled && im.reviewed, LabelImageFilter::Pending => { matches!(im.status, LabelImageStatus::Pending | LabelImageStatus::Labeling) } LabelImageFilter::Failed => im.status == LabelImageStatus::Failed, }; ok && class_filter.is_none_or(|c| im.boxes.iter().any(|b| b.class == c)) }) .collect();
 }
 
-/// Filters labeling jobs by status bucket and a case-insensitive substring query (name, id, or classes).
-pub fn filter_label_jobs<'a>(jobs: &'a [LabelJob], filter: LabelJobFilter, query: &str) -> Vec<&'a LabelJob> {
-    let q = query.trim().to_lowercase();
-    jobs.iter()
-        .filter(|j| {
-            let bucket = if j.status.is_active() {
-                LabelJobFilter::Active
-            } else if j.run.as_ref().is_some_and(|r| r.outcome == Some(LabelOutcome::Failed)) {
-                LabelJobFilter::Failed
-            } else {
-                LabelJobFilter::Idle
-            };
-            (filter == LabelJobFilter::All || bucket == filter)
-                && (q.is_empty()
-                    || contains_query(&j.name, &q)
-                    || contains_query(&j.id, &q)
-                    || j.classes.iter().any(|c| contains_query(c, &q)))
-        })
-        .collect()
-}
-
-/// Filters a labeling job's images by status/review bucket and optional class index.
-pub fn filter_label_images(
-    images: &[LabelImage],
-    filter: LabelImageFilter,
-    class_filter: Option<u32>,
-) -> Vec<&LabelImage> {
-    images
-        .iter()
-        .filter(|im| {
-            let ok = match filter {
-                LabelImageFilter::All => true,
-                LabelImageFilter::ToReview => im.status == LabelImageStatus::Labeled && !im.reviewed,
-                LabelImageFilter::Reviewed => im.status == LabelImageStatus::Labeled && im.reviewed,
-                LabelImageFilter::Pending => {
-                    matches!(im.status, LabelImageStatus::Pending | LabelImageStatus::Labeling)
-                }
-                LabelImageFilter::Failed => im.status == LabelImageStatus::Failed,
-            };
-            ok && class_filter.is_none_or(|c| im.boxes.iter().any(|b| b.class == c))
-        })
-        .collect()
-}
-
-/// Status filter on the Labeling jobs list.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum LabelJobFilter {
-    #[default]
-    All,
-    Active,
-    Failed,
-    Idle,
-}
-
-/// Image filter inside a labeling job's review workspace.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum LabelImageFilter {
-    #[default]
-    All,
-    ToReview,
-    Reviewed,
-    Pending,
-    Failed,
+crate::pub_enums! {
+    /// Status filter on the Labeling jobs list.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)] pub enum LabelJobFilter { #[default] All, Active, Failed, Idle, }
+    /// Image filter inside a labeling job's review workspace.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)] pub enum LabelImageFilter { #[default] All, ToReview, Reviewed, Pending, Failed, }
 }
 
 /// Inline form to create a job or edit only the fields the user changed.
@@ -154,14 +74,9 @@ pub struct LabelJobForm {
     pub error: Option<ApiError>,
 }
 
-/// Inline form to import a folder of images into an existing labeling job.
-pub struct AddFolderForm {
-    pub job: String,
-    pub seq: u64,
-    pub path: Entity<TextInput>,
-    pub return_focus: Option<FocusHandle>,
-    pub submitting: bool,
-    pub error: Option<ApiError>,
+crate::pub_structs! {
+    /// Inline form to import a folder of images into an existing labeling job.
+    pub struct AddFolderForm { pub job: String, pub seq: u64, pub path: Entity<TextInput>, pub return_focus: Option<FocusHandle>, pub submitting: bool, pub error: Option<ApiError>, }
 }
 
 /// Inline form to export & register a YOLO dataset from a labeling job.
@@ -176,19 +91,14 @@ pub struct ExportDatasetForm {
     pub error: Option<ApiError>,
 }
 
-/// Selected bounding box bound to `(image_id, revision)` so live updates cannot shift edits to another box.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct SelectedBox {
-    pub image_id: String,
-    pub index: usize,
-    pub revision: String,
+crate::pub_structs! {
+    /// Selected bounding box bound to `(image_id, revision)` so live updates cannot shift edits to another box.
+    #[derive(Clone, PartialEq, Eq, Debug)] pub struct SelectedBox { pub image_id: String, pub index: usize, pub revision: String, }
 }
 
-/// Live image SSE event buffered while a paginated image reload is in flight.
-#[derive(Clone, Debug)]
-pub enum PendingImageEvent {
-    Updated(LabelImage),
-    Removed(String),
+crate::pub_enums! {
+    /// Live image SSE event buffered while a paginated image reload is in flight.
+    #[derive(Clone, Debug)] pub enum PendingImageEvent { Updated(LabelImage), Removed(String), }
 }
 
 crate::struct_defaults! {

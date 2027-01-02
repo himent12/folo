@@ -15,24 +15,11 @@ const IMAGE_PAGE_RETRY: Duration = Duration::from_secs(3);
 pub(crate) const IMAGE_PAGE_MAX_RETRIES: u8 = 3;
 pub(crate) const PREVIEW_PAGE: u32 = 32;
 
-/// Later image page failure stored alongside loaded pages to surface an inline Retry action.
-#[derive(Clone, Debug)]
-pub struct FailedImagePage {
-    pub offset: u32,
-    pub error: ApiError,
-}
-
-/// Grid scroll anchor saved across external revision refreshes and restored when its batch arrives.
-#[derive(Clone, Debug)]
-pub struct DatasetScrollAnchor {
-    pub dataset: String,
-    pub file: String,
-    pub split: Split,
-    pub fallback_row: usize,
-    pub intra_row: f32,
-    pub strategy: Option<folo_ui::ScrollStrategy>,
-    pub pending_recheck: bool,
-    pub focus_from: Option<folo_ui::FocusHandle>,
+crate::pub_structs! {
+    /// Later image page failure stored alongside loaded pages to surface an inline Retry action.
+    #[derive(Clone, Debug)] pub struct FailedImagePage { pub offset: u32, pub error: ApiError, }
+    /// Grid scroll anchor saved across external revision refreshes and restored when its batch arrives.
+    #[derive(Clone, Debug)] pub struct DatasetScrollAnchor { pub dataset: String, pub file: String, pub split: Split, pub fallback_row: usize, pub intra_row: f32, pub strategy: Option<folo_ui::ScrollStrategy>, pub pending_recheck: bool, pub focus_from: Option<folo_ui::FocusHandle>, }
 }
 
 /// Whether a failed image-list page is likely transient and worth bounded automatic backoff.
@@ -69,66 +56,12 @@ impl FoloApp {
         pub fn images_pending(&self, id: &str) -> bool => self.images_more.contains_key(id);
         fn clear_scroll_anchor(&mut self, id: &str, only_pending: bool, check_recheck: bool) => if (!check_recheck || !self.ds_recheck.contains(id)) && self .ds_scroll_anchor .as_ref() .is_some_and(|a| a.dataset == id && (!only_pending || a.pending_recheck)) { self.ds_scroll_anchor = None; };
         fn apply_grid_scroll(&self, row: usize, intra_row: f32, row_h: f32, strategy: Option<folo_ui::ScrollStrategy>,) -> f32 => if let Some(strategy) = strategy { self.grid_scroll.scroll_to_item(row, strategy); (row + 1) as f32 * row_h } else { let target_y = row as f32 * row_h + intra_row.min((row_h - 1.).max(0.)); let mut scroll = self.grid_scroll.0.borrow_mut(); scroll.deferred_scroll_to_item = None; scroll.base_handle.set_offset(folo_ui::point(folo_ui::px(0.), -folo_ui::px(target_y))); target_y };
-    }
-
-    /// Ensures dataset `d`'s detail record and card preview images are loaded.
-    pub fn ensure_dataset_card(&mut self, d: &Dataset, cx: &mut Cx<'_>) {
-        self.ensure_dataset_record(&d.id, cx);
-        if self.store.images.contains_key(&d.id)
-            || self.store.previews.get(&d.id).is_some_and(|l| !l.needs_fetch())
-        {
-            return;
-        }
-        self.store.previews.insert(d.id.clone(), Load::Loading);
-        self.images_seq += 1;
-        let ticket = self.images_seq;
-        self.preview_reads.insert(d.id.clone(), ticket);
-        let (a, b) = (d.id.clone(), d.id.clone());
-        self.fetch(
-            cx,
-            move |api| {
-                api.images(&a, &ImageQuery { limit: PREVIEW_PAGE, ..Default::default() }).map(|p| p.images)
-            },
-            move |this, r, _| {
-                if this.preview_reads.get(&b) != Some(&ticket) {
-                    return;
-                }
-                this.preview_reads.remove(&b);
-                if this.store.previews.get(&b).is_some_and(|l| l.is_loading()) {
-                    this.store.previews.insert(b, r.into());
-                }
-            },
-        );
-    }
-
-    crate::impl_fns! {
+        /// Ensures dataset `d`'s detail record and card preview images are loaded.
+        pub fn ensure_dataset_card(&mut self, d: &Dataset, cx: &mut Cx<'_>) => { self.ensure_dataset_record(&d.id, cx); if self.store.images.contains_key(&d.id) || self.store.previews.get(&d.id).is_some_and(|l| !l.needs_fetch()) { return; } self.store.previews.insert(d.id.clone(), Load::Loading); self.images_seq += 1; let ticket = self.images_seq; self.preview_reads.insert(d.id.clone(), ticket); let (a, b) = (d.id.clone(), d.id.clone()); self.fetch( cx, move |api| { api.images(&a, &ImageQuery { limit: PREVIEW_PAGE, ..Default::default() }).map(|p| p.images) }, move |this, r, _| { if this.preview_reads.get(&b) != Some(&ticket) { return; } this.preview_reads.remove(&b); if this.store.previews.get(&b).is_some_and(|l| l.is_loading()) { this.store.previews.insert(b, r.into()); } }, ); };
         /// Returns up to `n` preview images for dataset `id`, prioritizing images with boxes.
         pub fn card_images(&self, id: &str, n: usize) -> Vec<ImageInfo> => { let Some(v) = self .store .images .get(id) .and_then(|l| l.ready()) .or_else(|| self.store.previews.get(id).and_then(|l| l.ready())) else { return Vec::new(); }; v.iter() .filter(|m| !m.boxes.is_empty()) .chain(v.iter().filter(|m| m.boxes.is_empty())) .take(n) .cloned() .collect() };
-    }
-
-    /// Fetches label-issue counts for dataset `id` once, dropping stale results if files changed.
-    pub fn ensure_issues(&mut self, id: &str, cx: &mut Cx<'_>) {
-        if !self.store.issues.get(id).is_none_or(|l| l.needs_fetch()) {
-            return;
-        }
-        self.store.issues.insert(id.to_string(), Load::Loading);
-        self.issue_read_seq += 1;
-        let ticket = self.issue_read_seq;
-        self.issue_reads.insert(id.to_string(), ticket);
-        let (a, b) = (id.to_string(), id.to_string());
-        self.fetch(
-            cx,
-            move |api| api.dataset_issues(&a).map(|p| p.counts),
-            move |this, r, _| {
-                if this.issue_reads.get(&b) == Some(&ticket) {
-                    this.issue_reads.remove(&b);
-                    this.store.issues.insert(b, r.into());
-                }
-            },
-        );
-    }
-
-    crate::impl_fns! {
+        /// Fetches label-issue counts for dataset `id` once, dropping stale results if files changed.
+        pub fn ensure_issues(&mut self, id: &str, cx: &mut Cx<'_>) => { if !self.store.issues.get(id).is_none_or(|l| l.needs_fetch()) { return; } self.store.issues.insert(id.to_string(), Load::Loading); self.issue_read_seq += 1; let ticket = self.issue_read_seq; self.issue_reads.insert(id.to_string(), ticket); let (a, b) = (id.to_string(), id.to_string()); self.fetch( cx, move |api| api.dataset_issues(&a).map(|p| p.counts), move |this, r, _| { if this.issue_reads.get(&b) == Some(&ticket) { this.issue_reads.remove(&b); this.store.issues.insert(b, r.into()); } }, ); };
         /// Ensures dataset `id`'s detail record and paged image list are loaded.
         pub fn ensure_dataset(&mut self, id: &str, cx: &mut Cx<'_>) => { self.ensure_dataset_record(id, cx); if self.store.images.get(id).is_none_or(|l| l.needs_fetch()) { self.failed_pages.remove(id); self.store.images.insert(id.to_string(), Load::Loading); self.images_seq += 1; self.images_more.insert(id.to_string(), self.images_seq); self.load_images_from(id.to_string(), self.images_seq, 0, 0, cx); } };
     }
@@ -211,55 +144,10 @@ impl FoloApp {
         );
     }
 
-    /// Ensures dataset `id`'s detail record is loaded and handles deferred in-place rechecks.
-    pub(crate) fn ensure_dataset_record(&mut self, id: &str, cx: &mut Cx<'_>) {
-        if matches!(self.store.dataset.get(id), Some(Load::Failed(e)) if e.code == "dataset_not_found")
-            && self.store.dataset_summary(id).is_some()
-        {
-            self.store.dataset.remove(id);
-            remove_if_failed(&mut self.store.images, id);
-            self.failed_pages.remove(id);
-            remove_if_failed(&mut self.store.previews, id);
-        }
-        if !self.inspecting(id) && self.ds_recheck.contains(id) {
-            if !self.store.dataset.contains_key(id) {
-                self.ds_recheck.remove(id);
-                self.forget_dataset_contents(id, cx);
-            } else if self.store.dataset.get(id).is_some_and(|l| !l.is_loading()) {
-                self.ds_recheck.remove(id);
-                self.fetch_dataset_record(id, true, cx);
-            }
-        }
-        if self.store.dataset.get(id).is_none_or(|l| l.needs_fetch())
-            && !(self.inspecting(id) && self.ds_recheck.contains(id))
-        {
-            self.fetch_dataset_record(id, false, cx);
-        }
-    }
-
-    fn fail_or_retry_page(
-        &mut self,
-        id: String,
-        generation: u64,
-        (offset, attempt): (u32, u8),
-        error: ApiError,
-        clear_failed_unaligned: bool,
-        cx: &mut Cx<'_>,
-    ) -> bool {
-        if !self.is_images_aligned(&id, offset) {
-            self.images_more.remove(&id);
-            if clear_failed_unaligned {
-                self.failed_pages.remove(&id);
-            }
-            return false;
-        }
-        if is_transient_page_error(&error) && attempt < IMAGE_PAGE_MAX_RETRIES {
-            self.schedule_image_page_retry(id, generation, offset, attempt, cx);
-            return false;
-        }
-        self.images_more.remove(&id);
-        self.failed_pages.insert(id, FailedImagePage { offset, error });
-        true
+    crate::impl_fns! {
+        /// Ensures dataset `id`'s detail record is loaded and handles deferred in-place rechecks.
+        pub(crate) fn ensure_dataset_record(&mut self, id: &str, cx: &mut Cx<'_>) => { if matches!(self.store.dataset.get(id), Some(Load::Failed(e)) if e.code == "dataset_not_found") && self.store.dataset_summary(id).is_some() { self.store.dataset.remove(id); remove_if_failed(&mut self.store.images, id); self.failed_pages.remove(id); remove_if_failed(&mut self.store.previews, id); }; if !self.inspecting(id) && self.ds_recheck.contains(id) { if !self.store.dataset.contains_key(id) { self.ds_recheck.remove(id); self.forget_dataset_contents(id, cx); } else if self.store.dataset.get(id).is_some_and(|l| !l.is_loading()) { self.ds_recheck.remove(id); self.fetch_dataset_record(id, true, cx); } }; if self.store.dataset.get(id).is_none_or(|l| l.needs_fetch()) && !(self.inspecting(id) && self.ds_recheck.contains(id)) { self.fetch_dataset_record(id, false, cx); } };
+        fn fail_or_retry_page(&mut self, id: String, generation: u64, (offset, attempt): (u32, u8), error: ApiError, clear_failed_unaligned: bool, cx: &mut Cx<'_>,) -> bool => { if !self.is_images_aligned(&id, offset) { self.images_more.remove(&id); if clear_failed_unaligned { self.failed_pages.remove(&id); } return false; }; if is_transient_page_error(&error) && attempt < IMAGE_PAGE_MAX_RETRIES { self.schedule_image_page_retry(id, generation, offset, attempt, cx); return false; } self.images_more.remove(&id); self.failed_pages.insert(id, FailedImagePage { offset, error }); true };
     }
 
     fn load_images_from(&mut self, id: String, generation: u64, offset: u32, attempt: u8, cx: &mut Cx<'_>) {
@@ -313,30 +201,7 @@ impl FoloApp {
         );
     }
 
-    fn schedule_image_page_retry(
-        &mut self,
-        id: String,
-        generation: u64,
-        offset: u32,
-        attempt: u8,
-        cx: &mut Cx<'_>,
-    ) {
-        let (backend, wait) = (self.backend_gen, IMAGE_PAGE_RETRY * (1u32 << attempt));
-        self.spawn_after(wait, cx, move |this, cx| {
-            if this.images_more.get(&id) != Some(&generation) {
-                return;
-            }
-            if this.backend_gen != backend || !this.is_images_aligned(&id, offset) {
-                this.images_more.remove(&id);
-                return;
-            }
-            if let Some(cached) = this.cached_revisioned_dataset(&id) {
-                this.revalidate_and_load_images_from(id, generation, offset, attempt + 1, cached, cx);
-            } else {
-                this.load_images_from(id, generation, offset, attempt + 1, cx);
-            }
-        });
-    }
+    crate::impl_fns! { fn schedule_image_page_retry(&mut self, id: String, generation: u64, offset: u32, attempt: u8, cx: &mut Cx<'_>,) => { let (backend, wait) = (self.backend_gen, IMAGE_PAGE_RETRY * (1u32 << attempt)); self.spawn_after(wait, cx, move |this, cx| { if this.images_more.get(&id) != Some(&generation) { return; }; if this.backend_gen != backend || !this.is_images_aligned(&id, offset) { this.images_more.remove(&id); return; }; if let Some(cached) = this.cached_revisioned_dataset(&id) { this.revalidate_and_load_images_from(id, generation, offset, attempt + 1, cached, cx); } else { this.load_images_from(id, generation, offset, attempt + 1, cx); } }); }; }
 
     fn revalidate_and_load_images_from(
         &mut self,
@@ -402,21 +267,9 @@ impl FoloApp {
         );
     }
 
-    /// Clears a failed image page and resumes after revision revalidation (or reloads from 0).
-    pub fn retry_failed_image_page(&mut self, id: &str, cx: &mut Cx<'_>) {
-        let Some(failed) = self.failed_pages.remove(id) else { return };
-        if self.is_images_aligned(id, failed.offset)
-            && let Some(cached) = self.cached_revisioned_dataset(id)
-        {
-            self.images_seq += 1;
-            let generation = self.images_seq;
-            self.images_more.insert(id.to_string(), generation);
-            self.revalidate_and_load_images_from(id.to_string(), generation, failed.offset, 0, cached, cx);
-        } else {
-            self.forget_dataset_contents(id, cx);
-            self.ensure_dataset(id, cx);
-        }
-        cx.notify();
+    crate::impl_fns! {
+        /// Clears a failed image page and resumes after revision revalidation (or reloads from 0).
+        pub fn retry_failed_image_page(&mut self, id: &str, cx: &mut Cx<'_>) => { let Some(failed) = self.failed_pages.remove(id) else { return }; if self.is_images_aligned(id, failed.offset) && let Some(cached) = self.cached_revisioned_dataset(id) { self.images_seq += 1; let generation = self.images_seq; self.images_more.insert(id.to_string(), generation); self.revalidate_and_load_images_from(id.to_string(), generation, failed.offset, 0, cached, cx); } else { self.forget_dataset_contents(id, cx); self.ensure_dataset(id, cx); } cx.notify(); };
     }
 
     fn capture_dataset_scroll_anchor(&mut self, id: &str) {

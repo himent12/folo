@@ -74,16 +74,9 @@ crate::impl_fns! {
 }
 pub(super) use kit::muted_wrap;
 
-/// Common threshold/filter metadata flattened into Playground single-image, batch, and compare JSON exports.
-#[derive(serde::Serialize)]
-pub(super) struct PlayExportFilter<'a> {
-    pub(super) conf: f32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) per_class_conf: Option<&'a std::collections::BTreeMap<u32, f32>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) iou: Option<f32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) class_filter: Option<u32>,
+crate::pub_structs! {
+    /// Common threshold/filter metadata flattened into Playground single-image, batch, and compare JSON exports.
+    #[derive(serde::Serialize)] pub(super) struct PlayExportFilter['a] { pub(super) conf: f32, #[serde(skip_serializing_if = "Option::is_none")] pub(super) per_class_conf: Option<&'a std::collections::BTreeMap<u32, f32>>, #[serde(skip_serializing_if = "Option::is_none")] pub(super) iou: Option<f32>, #[serde(skip_serializing_if = "Option::is_none")] pub(super) class_filter: Option<u32>, }
 }
 
 impl<'a> PlayExportFilter<'a> {
@@ -112,66 +105,9 @@ impl FoloApp {
         pub(super) fn sync_disabled_focus(&self, key: &'static str, enabled: bool, w: &mut Window, cx: &mut Cx<'_>) => kit::sync_disabled_focus(self, key, !enabled, w, cx);
         pub(super) fn play_model_meta(&self, t: &Theme, m: &Model) -> El => sm(t.text_tertiary, format!("{} · {} px{}", self.store.model_arch(m).as_str(), m.imgsz, model_storage(m).map_or(String::new(), |s| format!(" · {s}")))).any();
         pub(super) fn clamp_play_pan(&mut self, dims: (f32, f32)) => if let Some(b) = self.play_view.get() { self.play_pan = crate::viz::clamp_pan(b, dims.0, dims.1, crate::viz::Fit::Contain, self.play_zoom, self.play_pan); };
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn play_model_select(
-        &self,
-        key: &'static str,
-        models: &[Model],
-        selected: Option<&Model>,
-        empty_label: SharedString,
-        w: &Window,
-        cx: &mut Cx<'_>,
-        on_pick: impl Fn(&mut FoloApp, String, &mut Cx<'_>) + 'static,
-    ) -> El {
-        let sel = selected.and_then(|m| models.iter().position(|x| x.id == m.id)).unwrap_or(0);
-        let ids: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
-        let items = models
-            .iter()
-            .map(|m| {
-                let head = if self.model_e2e(m) { " · end-to-end" } else { " · NMS" };
-                let map = m.metrics.as_ref().map_or(String::new(), |x| format!(" · {:.3}", x.map50_95));
-                (
-                    m.name.clone().into(),
-                    Some(format!("{}{head}{map}", self.store.model_arch(m).as_str()).into()),
-                )
-            })
-            .collect();
-        self.kit(w, cx)
-            .select(
-                key,
-                selected.map_or(empty_label, |m| m.name.clone().into()),
-                items,
-                sel,
-                move |this, i, cx| {
-                    if let Some(id) = ids.get(i) {
-                        on_pick(this, id.clone(), cx);
-                    }
-                },
-            )
-            .any()
-    }
-
-    /// Shared `Boxes` / `Labels` overlay toggle bar for Single and Compare rails.
-    pub(super) fn play_overlay_chips(&self, t: &Theme, wrap: bool, w: &Window, cx: &mut Cx<'_>) -> Div {
-        let mut u = self.kit(w, cx);
-        let boxes = u.toggle_chip("play-boxes", "Boxes", self.play_boxes, |a, _, _| {
-            a.play_boxes = !a.play_boxes;
-            if !a.play_boxes {
-                a.clear_play_hover();
-                a.play_compare.clear_hover();
-            }
-        });
-        let labels =
-            u.toggle_chip("play-labels", "Labels", self.play_boxes && self.play_labels, |a, _, _| {
-                if !a.play_boxes {
-                    (a.play_boxes, a.play_labels) = (true, true);
-                } else {
-                    a.play_labels = !a.play_labels;
-                }
-            });
-        section_bar(t, 6.).flex().when(wrap, |d| d.flex_wrap()).items_center().gap(px(6.)).pair(boxes, labels)
+        #[allow(clippy::too_many_arguments)] pub(super) fn play_model_select(&self, key: &'static str, models: &[Model], selected: Option<&Model>, empty_label: SharedString, w: &Window, cx: &mut Cx<'_>, on_pick: impl Fn(&mut FoloApp, String, &mut Cx<'_>) + 'static,) -> El => { let sel = selected.and_then(|m| models.iter().position(|x| x.id == m.id)).unwrap_or(0); let ids: Vec<String> = models.iter().map(|m| m.id.clone()).collect(); let items = models .iter() .map(|m| { let head = if self.model_e2e(m) { " · end-to-end" } else { " · NMS" }; let map = m.metrics.as_ref().map_or(String::new(), |x| format!(" · {:.3}", x.map50_95)); ( m.name.clone().into(), Some(format!("{}{head}{map}", self.store.model_arch(m).as_str()).into()), ) }) .collect(); self.kit(w, cx) .select( key, selected.map_or(empty_label, |m| m.name.clone().into()), items, sel, move |this, i, cx| { if let Some(id) = ids.get(i) { on_pick(this, id.clone(), cx); } }, ) .any() };
+        /// Shared `Boxes` / `Labels` overlay toggle bar for Single and Compare rails.
+        pub(super) fn play_overlay_chips(&self, t: &Theme, wrap: bool, w: &Window, cx: &mut Cx<'_>) -> Div => { let mut u = self.kit(w, cx); let boxes = u.toggle_chip("play-boxes", "Boxes", self.play_boxes, |a, _, _| { a.play_boxes = !a.play_boxes; if !a.play_boxes { a.clear_play_hover(); a.play_compare.clear_hover(); } }); let labels = u.toggle_chip("play-labels", "Labels", self.play_boxes && self.play_labels, |a, _, _| { if !a.play_boxes { (a.play_boxes, a.play_labels) = (true, true); } else { a.play_labels = !a.play_labels; } }); section_bar(t, 6.).flex().when(wrap, |d| d.flex_wrap()).items_center().gap(px(6.)).pair(boxes, labels) };
     }
 
     /// Shared detection column header + interactive rows for Single (`is_b = false`) and Compare A/B.
@@ -291,32 +227,7 @@ pub(super) mod test_util {
         pub(super) fn batch_result(model_id: &str, iou: f32, floor: f32, boxes: Vec<ScoredBox>) -> BatchItemResult => mk_batch_res(model_id, 640, 480, iou, floor, Default::default(), boxes);
         pub(super) fn batch_done(name: &str, boxes: Vec<ScoredBox>) -> PlayBatchItem => PlayBatchItem { name: name.to_string().into(), source: PlayBatchSource::Dataset { dataset_id: "ds".into(), image_id: name.into() }, status: BatchItemStatus::Done(Box::new(batch_result("m_1", 0.7, 0.05, boxes))) };
         pub(super) fn fake_pred(model_id: &str, total_ms: f64, boxes: Vec<ScoredBox>) -> PredictResponse => { let mut p = mk_pred(model_id, 640, 480, boxes); p.timing = Timing { preprocess_ms: 1.0, inference_ms: (total_ms - 1.5).max(0.1), postprocess_ms: 0.5, total_ms, }; p };
-    }
-    pub(super) fn open_compare_sample(first_image: bool) -> AppHarness {
-        let mut h = AppHarness::open();
-        h.app.update(crate::app::bind_keys);
-        h.drive(|this, w, cx| {
-            this.navigate(Route::Playground, w, cx);
-            this.set_play_compare(true, cx);
-        });
-        h.settle_frames(4);
-        h.act(|this, cx| {
-            let ds = this.play_sample_dataset().expect("sample dataset");
-            let img = if first_image {
-                this.store
-                    .images
-                    .get(&ds)
-                    .and_then(|l| l.ready())
-                    .and_then(|v| v.first())
-                    .map(|m| m.id.clone())
-                    .unwrap_or_else(|| "img_00801".into())
-            } else {
-                "img_00801".into()
-            };
-            this.play_dataset_image(&ds, &img, cx);
-        });
-        h.settle_frames(4);
-        h
+        pub(super) fn open_compare_sample(first_image: bool) -> AppHarness => { let mut h = AppHarness::open(); h.app.update(crate::app::bind_keys); h.drive(|this, w, cx| { this.navigate(Route::Playground, w, cx); this.set_play_compare(true, cx); }); h.settle_frames(4); h.act(|this, cx| { let ds = this.play_sample_dataset().expect("sample dataset"); let img = if first_image { this.store .images .get(&ds) .and_then(|l| l.ready()) .and_then(|v| v.first()) .map(|m| m.id.clone()) .unwrap_or_else(|| "img_00801".into()) } else { "img_00801".into() }; this.play_dataset_image(&ds, &img, cx); }); h.settle_frames(4); h };
     }
     /// Temporarily swaps `app.store.api` to an unreachable `HttpBackend` with `health.mock = false`
     /// so capability checks can be tested without starting a real server, then restores `api`.

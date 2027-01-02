@@ -18,13 +18,9 @@ pub const RL_DIFFICULTY_SPREADS: [(&str, &str); 4] = [
 ];
 pub const RL_PRESETS: [RlPreset; 3] = [RlPreset::Fast, RlPreset::Balanced, RlPreset::Sota];
 
-/// Active sub-tab of the RL screen.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum RlTab {
-    #[default]
-    Studio,
-    Runs,
-    Policies,
+crate::pub_enums! {
+    /// Active sub-tab of the RL screen.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)] pub enum RlTab { #[default] Studio, Runs, Policies, }
 }
 
 impl RlTab {
@@ -118,55 +114,16 @@ impl RlState {
         /// automatic default if untouched, or prunes environments incompatible with the new base's
         /// declared `action_space`.
         pub fn on_base_model_changed(&mut self) => { if !self.env_selection_touched { return self.select_default_env(); } let (Some(sp), Some(envs)) = (self.selected_base().and_then(|b| b.action_space.clone()), self.envs.ready()) else { return; }; self.selected_env_ids.retain(|id| { envs.iter().find(|e| &e.id == id).is_some_and(|e| action_spaces_compatible(&e.action_space, &sp)) }); };
-    }
-
-    /// Selects loaded environments sharing a compatible action space: scoped to the selected
-    /// base model's action space (if any), else the first currently selected environment, else the
-    /// first available environment.
-    pub fn select_all_envs(&mut self) {
-        self.env_selection_touched = true;
-        let Some(envs) = self.envs.ready() else { return };
-        let target = self.selected_base().and_then(|b| b.action_space.clone()).or_else(|| {
-            envs.iter()
-                .find(|e| self.selected_env_ids.contains(&e.id))
-                .or_else(|| envs.first())
-                .map(|e| e.action_space.clone())
-        });
-        let Some(target) = target else {
-            return self.selected_env_ids.clear();
-        };
-        self.selected_env_ids = envs
-            .iter()
-            .filter(|e| action_spaces_compatible(&e.action_space, &target))
-            .map(|e| e.id.clone())
-            .collect();
+        /// Selects loaded environments sharing a compatible action space: scoped to the selected
+        /// base model's action space (if any), else the first currently selected environment, else the
+        /// first available environment.
+        pub fn select_all_envs(&mut self) => { self.env_selection_touched = true; let Some(envs) = self.envs.ready() else { return }; let target = self.selected_base().and_then(|b| b.action_space.clone()).or_else(|| { envs.iter() .find(|e| self.selected_env_ids.contains(&e.id)) .or_else(|| envs.first()) .map(|e| e.action_space.clone()) }); let Some(target) = target else { return self.selected_env_ids.clear(); }; self.selected_env_ids = envs .iter() .filter(|e| action_spaces_compatible(&e.action_space, &target)) .map(|e| e.id.clone()) .collect(); };
     }
 }
 
-/// True when both action spaces are valid, non-empty, and match in full meaning (exact ordered
-/// discrete `names`, or exact continuous `dim`, `names`, `low`, and `high`), matching the live
-/// server's `ActionSpace` validation.
-pub fn action_spaces_compatible(a: &WorldActionSpace, b: &WorldActionSpace) -> bool {
-    match (a, b) {
-        (WorldActionSpace::Discrete { names: x }, WorldActionSpace::Discrete { names: y }) => {
-            !x.is_empty() && x.iter().all(|n| !n.trim().is_empty()) && x == y
-        }
-        (
-            WorldActionSpace::Continuous { dim: dx, names: nx, low: lx, high: hx },
-            WorldActionSpace::Continuous { dim: dy, names: ny, low: ly, high: hy },
-        ) => {
-            let d = *dx as usize;
-            *dx > 0
-                && dx == dy
-                && lx.len() == d
-                && hx.len() == d
-                && (nx.is_empty() || nx.len() == d)
-                && nx.iter().all(|n| !n.trim().is_empty())
-                && lx.iter().zip(hx.iter()).all(|(lo, hi)| lo.is_finite() && hi.is_finite() && lo <= hi)
-                && nx == ny
-                && lx == ly
-                && hx == hy
-        }
-        _ => false,
-    }
+crate::impl_fns! {
+    /// True when both action spaces are valid, non-empty, and match in full meaning (exact ordered
+    /// discrete `names`, or exact continuous `dim`, `names`, `low`, and `high`), matching the live
+    /// server's `ActionSpace` validation.
+    pub fn action_spaces_compatible(a: &WorldActionSpace, b: &WorldActionSpace) -> bool => match (a, b) { (WorldActionSpace::Discrete { names: x }, WorldActionSpace::Discrete { names: y }) => { !x.is_empty() && x.iter().all(|n| !n.trim().is_empty()) && x == y } ( WorldActionSpace::Continuous { dim: dx, names: nx, low: lx, high: hx }, WorldActionSpace::Continuous { dim: dy, names: ny, low: ly, high: hy }, ) => { let d = *dx as usize; *dx > 0 && dx == dy && lx.len() == d && hx.len() == d && (nx.is_empty() || nx.len() == d) && nx.iter().all(|n| !n.trim().is_empty()) && lx.iter().zip(hx.iter()).all(|(lo, hi)| lo.is_finite() && hi.is_finite() && lo <= hi) && nx == ny && lx == ly && hx == hy } _ => false, };
 }

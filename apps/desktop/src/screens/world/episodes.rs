@@ -7,37 +7,9 @@ use crate::screens::{image_canvas, loading_rows};
 use crate::viz::Fit;
 use crate::world::EPISODE_PAGE_SIZE;
 
-fn action_label(space: &WorldActionSpace, action: &WorldAction) -> String {
-    match action {
-        WorldAction::Discrete(i) => {
-            if let WorldActionSpace::Discrete { names } = space
-                && let Some(name) = names.get(*i as usize)
-            {
-                return name.replace('_', " ");
-            }
-            format!("Action {i}")
-        }
-        WorldAction::Continuous(values) => values
-            .iter()
-            .enumerate()
-            .map(|(i, v)| {
-                if let WorldActionSpace::Continuous { names, .. } = space
-                    && let Some(name) = names.get(i)
-                {
-                    return format!("{name} {v:.2}");
-                }
-                format!("{v:.2}")
-            })
-            .collect::<Vec<_>>()
-            .join(" · "),
-    }
-}
-
-fn fact(t: &Theme, label: &'static str, value: String) -> Div {
-    vstack(4.)
-        .min_w_0()
-        .flex_1()
-        .pair(sm(t.text_secondary, label), text(ty::MD, t.text_primary).med().wrap().child(value))
+crate::impl_fns! {
+    fn action_label(space: &WorldActionSpace, action: &WorldAction) -> String => match action { WorldAction::Discrete(i) => { if let WorldActionSpace::Discrete { names } = space && let Some(name) = names.get(*i as usize) { return name.replace('_', " "); } format!("Action {i}") } WorldAction::Continuous(values) => values .iter() .enumerate() .map(|(i, v)| { if let WorldActionSpace::Continuous { names, .. } = space && let Some(name) = names.get(i) { return format!("{name} {v:.2}"); } format!("{v:.2}") }) .collect::<Vec<_>>() .join(" · "), };
+    fn fact(t: &Theme, label: &'static str, value: String) -> Div => vstack(4.) .min_w_0() .flex_1() .pair(sm(t.text_secondary, label), text(ty::MD, t.text_primary).med().wrap().child(value));
 }
 
 impl FoloApp {

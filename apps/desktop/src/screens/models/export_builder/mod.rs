@@ -266,57 +266,10 @@ impl FoloApp {
         wrap_between(10.).child(row(8.).pair(muted(t, "Format").med(), fmt_seg)).children(extra).any()
     }
 
-    fn export_cli_precision_controls(
-        &self,
-        t: &Theme,
-        m: &Model,
-        prec_key: &'static str,
-        int8_prefix: &'static str,
-        w: &Window,
-        cx: &mut Cx<'_>,
-    ) -> Div {
-        let prec_seg = self.kit(w, cx).enum_seg(
-            prec_key,
-            &PredictPrecision::ALL,
-            &PredictPrecision::LABELS,
-            self.model_cli.predict_precision,
-            |this, v| this.model_cli.predict_precision = v,
-        );
-        let int8_ctl = (self.model_cli.predict_precision == PredictPrecision::Int8).then(|| {
-            let effective_target = effective_predict_int8_target(m, &self.model_cli);
-            let t_seg = self.kit(w, cx).enum_seg(
-                &format!("{int8_prefix}-int8-target"),
-                &PredictInt8Target::ALL,
-                &PredictInt8Target::LABELS,
-                effective_target,
-                |this, v| this.model_cli.predict_int8_target = Some(v),
-            );
-            let quant_opts = (effective_target == PredictInt8Target::QuantizedOutput)
-                .then(|| self.export_cli_quant_opts(t, int8_prefix, 10., false, w, cx));
-            wrap_row(10.).child(labeled(t, "Checkpoint", t_seg)).children(quant_opts)
-        });
-        wrap_row(12.).child(labeled(t, "Precision", prec_seg)).children(int8_ctl)
-    }
-
     crate::impl_fns! {
+        fn export_cli_precision_controls(&self, t: &Theme, m: &Model, prec_key: &'static str, int8_prefix: &'static str, w: &Window, cx: &mut Cx<'_>,) -> Div => { let prec_seg = self.kit(w, cx).enum_seg( prec_key, &PredictPrecision::ALL, &PredictPrecision::LABELS, self.model_cli.predict_precision, |this, v| this.model_cli.predict_precision = v, ); let int8_ctl = (self.model_cli.predict_precision == PredictPrecision::Int8).then(|| { let effective_target = effective_predict_int8_target(m, &self.model_cli); let t_seg = self.kit(w, cx).enum_seg( &format!("{int8_prefix}-int8-target"), &PredictInt8Target::ALL, &PredictInt8Target::LABELS, effective_target, |this, v| this.model_cli.predict_int8_target = Some(v), ); let quant_opts = (effective_target == PredictInt8Target::QuantizedOutput) .then(|| self.export_cli_quant_opts(t, int8_prefix, 10., false, w, cx)); wrap_row(10.).child(labeled(t, "Checkpoint", t_seg)).children(quant_opts) }); wrap_row(12.).child(labeled(t, "Precision", prec_seg)).children(int8_ctl) };
         fn export_cli_split_seg(&self, key: &'static str, w: &Window, cx: &mut Cx<'_>) -> S => self.kit(w, cx).enum_seg(key, &SPLITS, &SPLIT_LABELS, self.model_cli.val_split, |this, v| { this.model_cli.val_split = v });
-    }
-
-    fn export_cli_validate_controls(&self, t: &Theme, m: &Model, w: &Window, cx: &mut Cx<'_>) -> El {
-        let split_seg = self.export_cli_split_seg("model-cli-val-split", w, cx);
-        let save_thresholds = self.kit(w, cx).chip_tip(
-            "model-cli-save-thresholds",
-            "Save thresholds (--save-thresholds)",
-            self.model_cli.val_save_thresholds,
-            "Write calibrated per-class optimal F1 thresholds JSON for `folo predict --thresholds` and Playground",
-            |this, _, _| this.model_cli.val_save_thresholds = !this.model_cli.val_save_thresholds,
-        );
-        wrap_between(10.)
-            .pair(
-                wrap_row(10.).pair(labeled(t, "Split", split_seg), save_thresholds),
-                self.export_cli_precision_controls(t, m, "model-cli-val-prec", "model-cli-val", w, cx),
-            )
-            .any()
+        fn export_cli_validate_controls(&self, t: &Theme, m: &Model, w: &Window, cx: &mut Cx<'_>) -> El => { let split_seg = self.export_cli_split_seg("model-cli-val-split", w, cx); let save_thresholds = self.kit(w, cx).chip_tip( "model-cli-save-thresholds", "Save thresholds (--save-thresholds)", self.model_cli.val_save_thresholds, "Write calibrated per-class optimal F1 thresholds JSON for `folo predict --thresholds` and Playground", |this, _, _| this.model_cli.val_save_thresholds = !this.model_cli.val_save_thresholds, ); wrap_between(10.) .pair( wrap_row(10.).pair(labeled(t, "Split", split_seg), save_thresholds), self.export_cli_precision_controls(t, m, "model-cli-val-prec", "model-cli-val", w, cx), ) .any() };
     }
 
     fn export_cli_predict_controls(&self, t: &Theme, m: &Model, w: &Window, cx: &mut Cx<'_>) -> El {

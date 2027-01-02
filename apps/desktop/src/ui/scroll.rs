@@ -7,15 +7,9 @@ use folo_ui::{Bounds, Hsla, Pixels, ScrollHandle, fill, point, px, size};
 use super::ui_ext::LayoutExt;
 use crate::theme::Theme;
 
-/// Geometry of a scroll container's thumb (`None` when nothing overflows).
-#[derive(Clone, Copy)]
-pub struct ThumbGeo {
-    pub top: Pixels,
-    pub right: Pixels,
-    pub h: Pixels,
-    pub thumb: Pixels,
-    pub y: Pixels,
-    pub max: Pixels,
+crate::pub_structs! {
+    /// Geometry of a scroll container's thumb (`None` when nothing overflows).
+    #[derive(Clone, Copy)] pub struct ThumbGeo { pub top: Pixels, pub right: Pixels, pub h: Pixels, pub thumb: Pixels, pub y: Pixels, pub max: Pixels, }
 }
 
 impl ThumbGeo {
@@ -24,37 +18,9 @@ impl ThumbGeo {
     }
 }
 
-/// Paint the overlay scroll thumb. Overflowing dialogs keep a quieter thumb at rest.
-pub fn paint_thumb(
-    t: &Theme,
-    handle: &ScrollHandle,
-    hot: bool,
-    persistent: bool,
-    window: &mut folo_ui::Window,
-    cx: &folo_ui::App,
-) {
-    let Some(g) = ThumbGeo::of(handle) else { return };
-    let scrolled = recently_scrolled(handle, cx.background_executor().now());
-    let over = handle.bounds().contains(&window.mouse_position());
-    if !(persistent || hot || over || scrolled) {
-        return;
-    }
-    let bounds = Bounds::new(point(g.right - px(6.), g.y + px(2.)), size(px(4.), g.thumb - px(4.)));
-    if !bounds.intersects(&window.content_mask().bounds) {
-        return;
-    }
-    if scrolled && !hot && !over {
-        window.request_animation_frame();
-    }
-    let opacity = if hot {
-        1.0
-    } else if over || scrolled {
-        0.8
-    } else {
-        0.55
-    };
-    let color = crate::theme::alpha(t.text_tertiary, opacity);
-    window.paint_quad(fill(bounds, color).corner_radii(px(2.)));
+crate::impl_fns! {
+    /// Paint the overlay scroll thumb. Overflowing dialogs keep a quieter thumb at rest.
+    pub fn paint_thumb(t: &Theme, handle: &ScrollHandle, hot: bool, persistent: bool, window: &mut folo_ui::Window, cx: &folo_ui::App,) => { let Some(g) = ThumbGeo::of(handle) else { return }; let scrolled = recently_scrolled(handle, cx.background_executor().now()); let over = handle.bounds().contains(&window.mouse_position()); if !(persistent || hot || over || scrolled) { return; } let bounds = Bounds::new(point(g.right - px(6.), g.y + px(2.)), size(px(4.), g.thumb - px(4.))); if !bounds.intersects(&window.content_mask().bounds) { return; }; if scrolled && !hot && !over { window.request_animation_frame(); } let opacity = if hot { 1.0 } else if over || scrolled { 0.8 } else { 0.55 }; let color = crate::theme::alpha(t.text_tertiary, opacity); window.paint_quad(fill(bounds, color).corner_radii(px(2.))); };
 }
 
 type ScrollSeen = ((f32, f32), f32, Instant);
@@ -109,32 +75,7 @@ pub fn scroll_edges(
     std::iter::once(painter.inset_fill())
 }
 
-fn recently_scrolled(handle: &ScrollHandle, now: Instant) -> bool {
-    let b = handle.bounds();
-    let key = (f32::from(b.origin.x), f32::from(b.origin.y));
-    let y = f32::from(handle.offset().y);
-    SCROLLED.with(|s| {
-        let mut s = s.borrow_mut();
-        match s.iter_mut().find(|(k, _, _)| *k == key) {
-            Some(e) if (e.1 - y).abs() > 0.5 && y.abs() < 0.5 => {
-                *e = (key, y, now - Duration::from_secs(1));
-                false
-            }
-            Some(e) if (e.1 - y).abs() > 0.5 => {
-                *e = (key, y, now);
-                true
-            }
-            Some(e) => now.duration_since(e.2) < Duration::from_millis(800),
-            None => {
-                s.push((key, y, now - Duration::from_secs(1)));
-                if s.len() > 64 {
-                    s.remove(0);
-                }
-                false
-            }
-        }
-    })
-}
+crate::impl_fns! { fn recently_scrolled(handle: &ScrollHandle, now: Instant) -> bool => { let b = handle.bounds(); let key = (f32::from(b.origin.x), f32::from(b.origin.y)); let y = f32::from(handle.offset().y); SCROLLED.with(|s| { let mut s = s.borrow_mut(); match s.iter_mut().find(|(k, _, _)| *k == key) { Some(e) if (e.1 - y).abs() > 0.5 && y.abs() < 0.5 => { *e = (key, y, now - Duration::from_secs(1)); false } Some(e) if (e.1 - y).abs() > 0.5 => { *e = (key, y, now); true } Some(e) => now.duration_since(e.2) < Duration::from_millis(800), None => { s.push((key, y, now - Duration::from_secs(1))); if s.len() > 64 { s.remove(0); } false } } }) }; }
 
 #[cfg(test)]
 mod tests {
@@ -144,42 +85,10 @@ mod tests {
         ParentElement, Render, StatefulInteractiveElement, Styled, Window, div,
     };
 
-    struct View {
-        scroll: ScrollHandle,
-        clip: f32,
-        persistent: bool,
-    }
+    crate::pub_structs! { struct View { scroll: ScrollHandle, clip: f32, persistent: bool, } }
 
     impl Render for View {
-        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let (t, paint, persistent) = (crate::theme::theme(cx), self.scroll.clone(), self.persistent);
-            div().size_full().bg(t.bg_app).child(
-                div().w_full().h(px(self.clip)).overflow_hidden().child(
-                    div()
-                        .absolute()
-                        .left(px(40.))
-                        .top(px(40.))
-                        .w(px(100.))
-                        .h(px(60.))
-                        .child(
-                            div()
-                                .id("list")
-                                .size_full()
-                                .overflow_y_scroll()
-                                .track_scroll(&self.scroll)
-                                .children((0..10).map(|_| div().h(px(30.)).flex_none())),
-                        )
-                        .child(
-                            folo_ui::canvas(
-                                |_, _, _| (),
-                                move |_, _, w, cx| paint_thumb(&t, &paint, false, persistent, w, cx),
-                            )
-                            .absolute()
-                            .size_full(),
-                        ),
-                ),
-            )
-        }
+        crate::impl_fns! { fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement => { let (t, paint, persistent) = (crate::theme::theme(cx), self.scroll.clone(), self.persistent); div().size_full().bg(t.bg_app).child( div().w_full().h(px(self.clip)).overflow_hidden().child( div() .absolute() .left(px(40.)) .top(px(40.)) .w(px(100.)) .h(px(60.)) .child( div() .id("list") .size_full() .overflow_y_scroll() .track_scroll(&self.scroll) .children((0..10).map(|_| div().h(px(30.)).flex_none())), ) .child( folo_ui::canvas( |_, _, _| (), move |_, _, w, cx| paint_thumb(&t, &paint, false, persistent, w, cx), ) .absolute() .size_full(), ), ), ) }; }
     }
 
     crate::impl_fns! {

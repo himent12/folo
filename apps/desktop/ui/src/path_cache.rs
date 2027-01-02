@@ -27,12 +27,7 @@ crate::impl_fns! {
     #[cfg(test)] pub(crate) fn clear() => CACHE.with_borrow_mut(|c| *c = ThreadPathCache::default());
 }
 
-struct Entry {
-    key: Box<[u32]>,
-    path: BuiltPath<Pixels>,
-    scaled: Option<(u32, Arc<PathData>)>,
-    last_used: u64,
-}
+crate::pub_structs! { struct Entry { key: Box<[u32]>, path: BuiltPath<Pixels>, scaled: Option<(u32, Arc<PathData>)>, last_used: u64, } }
 
 impl Entry {
     crate::impl_fns! {
@@ -42,19 +37,9 @@ impl Entry {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct PathCache {
-    entries: HashMap<u64, Entry>,
-    heap: usize,
-    clock: u64,
-    hits: u64,
-    evictions: u64,
-}
-
-#[derive(Default)]
-struct ThreadPathCache {
-    cache: PathCache,
-    key_scratch: Vec<u32>,
+crate::pub_structs! {
+    #[derive(Default)] pub(crate) struct PathCache { entries: HashMap<u64, Entry>, heap: usize, clock: u64, hits: u64, evictions: u64, }
+    #[derive(Default)] struct ThreadPathCache { cache: PathCache, key_scratch: Vec<u32>, }
 }
 
 thread_local! {
@@ -66,40 +51,7 @@ impl PathCache {
         fn bytes(&self) -> usize => self.heap + table_bytes(self.entries.capacity());
         fn get(&mut self, key: &[u32]) -> Option<BuiltPath<Pixels>> => { self.clock += 1; let entry = self.entries.get_mut(&hash(key)).filter(|e| *e.key == *key)?; entry.last_used = self.clock; self.hits += 1; Some(entry.path.clone()) };
         fn insert_slice(&mut self, key: &[u32], path: &mut BuiltPath<Pixels>) => { let bytes = entry_bytes(key.len(), path.triangles.len()); if bytes + SLOT > MAX_ENTRY { return; } self.clock += 1; let h = hash(key); path.cache_hash = Some(h); let entry = Entry { key: Box::from(key), path: path.clone(), scaled: None, last_used: self.clock }; if let Some(old) = self.entries.insert(h, entry) { self.heap -= old.bytes(); } self.heap += bytes; if self.bytes() > BUDGET { self.evict(); } };
-    }
-
-    fn scaled_path_data(&mut self, path: &BuiltPath<Pixels>, scale_factor: f32) -> Arc<PathData> {
-        let Some(h) = path.cache_hash else {
-            return build_scaled(path, scale_factor);
-        };
-        let scale_bits = scale_factor.to_bits();
-        let Some(entry) =
-            self.entries.get_mut(&h).filter(|e| Arc::ptr_eq(&e.path.triangles, &path.triangles))
-        else {
-            return build_scaled(path, scale_factor);
-        };
-        self.clock += 1;
-        entry.last_used = self.clock;
-        if let Some((bits, data)) = &entry.scaled
-            && *bits == scale_bits
-        {
-            return Arc::clone(data);
-        }
-        let data = build_scaled(path, scale_factor);
-        let extra = scaled_bytes(data.triangles().len());
-        if entry.base_bytes() + extra + SLOT > MAX_ENTRY {
-            return data;
-        }
-        let old_extra = entry.scaled_bytes();
-        entry.scaled = Some((scale_bits, Arc::clone(&data)));
-        self.heap = self.heap - old_extra + extra;
-        if self.bytes() > BUDGET {
-            self.evict();
-        }
-        data
-    }
-
-    crate::impl_fns! {
+        fn scaled_path_data(&mut self, path: &BuiltPath<Pixels>, scale_factor: f32) -> Arc<PathData> => { let Some(h) = path.cache_hash else { return build_scaled(path, scale_factor); }; let scale_bits = scale_factor.to_bits(); let Some(entry) = self.entries.get_mut(&h).filter(|e| Arc::ptr_eq(&e.path.triangles, &path.triangles)) else { return build_scaled(path, scale_factor); }; self.clock += 1; entry.last_used = self.clock; if let Some((bits, data)) = &entry.scaled && *bits == scale_bits { return Arc::clone(data); } let data = build_scaled(path, scale_factor); let extra = scaled_bytes(data.triangles().len()); if entry.base_bytes() + extra + SLOT > MAX_ENTRY { return data; } let old_extra = entry.scaled_bytes(); entry.scaled = Some((scale_bits, Arc::clone(&data))); self.heap = self.heap - old_extra + extra; if self.bytes() > BUDGET { self.evict(); } data };
         /// Drops oldest entries until heap + 1.25x table headroom fits in [`LOW_WATER`], then shrinks the table.
         fn evict(&mut self) => { self.evictions += 1; let mut by_age: Vec<(u64, u64)> = self.entries.iter().map(|(&h, e)| (e.last_used, h)).collect(); by_age.sort_unstable(); let mut left = self.entries.len(); for (_, h) in by_age { if self.heap + table_bytes(left + left / 4 + 1) <= LOW_WATER { break; }; if let Some(old) = self.entries.remove(&h) { self.heap -= old.bytes(); left -= 1; } } self.entries.shrink_to_fit(); };
     }
@@ -112,23 +64,9 @@ impl Drop for ScratchGuard {
     }
 }
 
-/// Returns a cached [`BuiltPath`] for `write_key` or builds and inserts it; errors and TLS teardown bypass cache.
-pub(crate) fn cached<E>(
-    write_key: impl FnOnce(&mut Vec<u32>),
-    build: impl FnOnce() -> Result<BuiltPath<Pixels>, E>,
-) -> Result<BuiltPath<Pixels>, E> {
-    let Ok(scratch) = CACHE.try_with(|c| std::mem::take(&mut c.borrow_mut().key_scratch)) else {
-        return build();
-    };
-    let mut guard = ScratchGuard(scratch);
-    guard.0.clear();
-    write_key(&mut guard.0);
-    if let Some(hit) = CACHE.try_with(|c| c.borrow_mut().cache.get(&guard.0)).ok().flatten() {
-        return Ok(hit);
-    }
-    let mut path = build()?;
-    let _ = CACHE.try_with(|c| c.borrow_mut().cache.insert_slice(&guard.0, &mut path));
-    Ok(path)
+crate::impl_fns! {
+    /// Returns a cached [`BuiltPath`] for `write_key` or builds and inserts it; errors and TLS teardown bypass cache.
+    pub(crate) fn cached[E](write_key: impl FnOnce(&mut Vec<u32>), build: impl FnOnce() -> Result<BuiltPath<Pixels>, E>,) -> Result<BuiltPath<Pixels>, E> => { let Ok(scratch) = CACHE.try_with(|c| std::mem::take(&mut c.borrow_mut().key_scratch)) else { return build(); }; let mut guard = ScratchGuard(scratch); guard.0.clear(); write_key(&mut guard.0); if let Some(hit) = CACHE.try_with(|c| c.borrow_mut().cache.get(&guard.0)).ok().flatten() { return Ok(hit); } let mut path = build()?; let _ = CACHE.try_with(|c| c.borrow_mut().cache.insert_slice(&guard.0, &mut path)); Ok(path) };
 }
 
 /// Per-thread byte-counting allocator over `System` for unit tests.

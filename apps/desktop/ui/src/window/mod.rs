@@ -58,11 +58,9 @@ impl WindowId {
     }
 }
 
-/// A handle to a window whose root view type is erased.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct AnyWindowHandle {
-    pub(crate) id: WindowId,
-    pub(crate) state_type: TypeId,
+crate::pub_structs! {
+    /// A handle to a window whose root view type is erased.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct AnyWindowHandle { pub(crate) id: WindowId, pub(crate) state_type: TypeId, }
 }
 
 impl AnyWindowHandle {
@@ -114,11 +112,9 @@ impl SharedInputHandler {
     crate::impl_fns! { pub(crate) fn new(handler: Box<dyn InputHandler>) -> Self => Self(Rc::new(RefCell::new(handler))); }
 }
 
-/// The platform's view of the focused element's input handler: leases the window for each IME call.
-pub(crate) struct WindowInputHandler {
-    pub(crate) app: Weak<AppCell>,
-    pub(crate) window: AnyWindowHandle,
-    pub(crate) handler: SharedInputHandler,
+crate::pub_structs! {
+    /// The platform's view of the focused element's input handler: leases the window for each IME call.
+    pub(crate) struct WindowInputHandler { pub(crate) app: Weak<AppCell>, pub(crate) window: AnyWindowHandle, pub(crate) handler: SharedInputHandler, }
 }
 
 impl WindowInputHandler {

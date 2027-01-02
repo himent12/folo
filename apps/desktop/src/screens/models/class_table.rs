@@ -12,37 +12,10 @@ use crate::api::{ClassMetrics, Model, ModelEval};
 const COL_W: [f32; 4] = [56., 66., 68., 56.];
 const CLASS_LIST: VirtualList = VirtualList { row_h: 32., gap: 0., pad: 4., overscan: 2 };
 
-/// Order row indices so equal metrics keep ascending class IDs and non-finite values
-/// come last in either direction. A name sort folds each class name only once.
-pub(super) fn sorted_class_indices(
-    per: &[ClassMetrics],
-    classes: &[String],
-    sort: Option<(&str, bool)>,
-) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..per.len()).collect();
-    match sort {
-        None => order.sort_by_key(|&i| per[i].class),
-        Some(("class", desc)) => {
-            let name =
-                |i: usize| classes.get(per[i].class as usize).map_or("", String::as_str).to_lowercase();
-            if desc {
-                order.sort_by_cached_key(|&i| (std::cmp::Reverse(name(i)), per[i].class));
-            } else {
-                order.sort_by_cached_key(|&i| (name(i), per[i].class));
-            }
-        }
-        Some((col, desc)) => order.sort_by(|&i, &j| {
-            let val = |c: &ClassMetrics| match col {
-                "map50" => Some(c.map50 as f64),
-                "map50_95" => Some(c.map50_95 as f64),
-                "precision" => Some(c.precision as f64),
-                "recall" => Some(c.recall as f64),
-                _ => None,
-            };
-            cmp_opt_f64(val(&per[i]), val(&per[j]), desc).then_with(|| per[i].class.cmp(&per[j].class))
-        }),
-    }
-    order
+crate::impl_fns! {
+    /// Order row indices so equal metrics keep ascending class IDs and non-finite values
+    /// come last in either direction. A name sort folds each class name only once.
+    pub(super) fn sorted_class_indices(per: &[ClassMetrics], classes: &[String], sort: Option<(&str, bool)>,) -> Vec<usize> => { let mut order: Vec<usize> = (0..per.len()).collect(); match sort { None => order.sort_by_key(|&i| per[i].class), Some(("class", desc)) => { let name = |i: usize| classes.get(per[i].class as usize).map_or("", String::as_str).to_lowercase(); if desc { order.sort_by_cached_key(|&i| (std::cmp::Reverse(name(i)), per[i].class)); } else { order.sort_by_cached_key(|&i| (name(i), per[i].class)); } } Some((col, desc)) => order.sort_by(|&i, &j| { let val = |c: &ClassMetrics| match col { "map50" => Some(c.map50 as f64), "map50_95" => Some(c.map50_95 as f64), "precision" => Some(c.precision as f64), "recall" => Some(c.recall as f64), _ => None, }; cmp_opt_f64(val(&per[i]), val(&per[j]), desc).then_with(|| per[i].class.cmp(&per[j].class)) }), } order };
 }
 
 impl FoloApp {

@@ -44,12 +44,9 @@ pub mod debug {
     }
 }
 
-/// The framebuffer's pixels as a raw base pointer, shared by threads drawing disjoint tiles.
-#[derive(Clone, Copy)]
-pub(crate) struct FrameMut {
-    base: *mut u32,
-    stride: usize,
-    len: usize,
+crate::pub_structs! {
+    /// The framebuffer's pixels as a raw base pointer, shared by threads drawing disjoint tiles.
+    #[derive(Clone, Copy)] pub(crate) struct FrameMut { base: *mut u32, stride: usize, len: usize, }
 }
 
 // SAFETY: `FrameMut` is only turned into `Target`s for disjoint tile rectangles (`Renderer::render`
@@ -79,11 +76,9 @@ impl FrameMut {
     }
 }
 
-/// One tile's pixels.
-pub(crate) struct Target<'a> {
-    frame: FrameMut,
-    pub rect: IRect,
-    _owner: PhantomData<&'a mut [u32]>,
+crate::pub_structs! {
+    /// One tile's pixels.
+    pub(crate) struct Target['a] { frame: FrameMut, pub rect: IRect, _owner: PhantomData<&'a mut [u32]>, }
 }
 
 impl Target<'_> {
@@ -369,41 +364,15 @@ impl Renderer {
         self.tiles.damage(&self.dirty)
     }
 
-    /// Re-resolve only the faded spans and bound the tiles to check. Binning depends solely on
-    /// the tile ranges in painter order. Crossing zero alpha can remove or restore an item, in
-    /// which case the caller resolves and bins the entire scene again.
-    fn update_opacity(&mut self, scene: &Scene, frame: IRect) -> Option<IRect> {
-        let mut region = IRect::new(i32::MAX, i32::MAX, 0, 0);
-        for span in &scene.group_spans {
-            for i in span.start as usize..span.end as usize {
-                let item = &mut self.items[i];
-                let old = item.tiles;
-                items::resolve(std::slice::from_ref(&scene.primitives[i]), frame, std::slice::from_mut(item));
-                if old != item.tiles {
-                    return None;
-                }
-                if !item.rect.is_empty() {
-                    let [x0, y0, x1, y1] = item.tiles.map(i32::from);
-                    region.x0 = region.x0.min(x0);
-                    region.y0 = region.y0.min(y0);
-                    region.x1 = region.x1.max(x1);
-                    region.y1 = region.y1.max(y1);
-                }
-            }
-        }
-        Some(region)
+    crate::impl_fns! {
+        /// Re-resolve only the faded spans and bound the tiles to check. Binning depends solely on
+        /// the tile ranges in painter order. Crossing zero alpha can remove or restore an item, in
+        /// which case the caller resolves and bins the entire scene again.
+        fn update_opacity(&mut self, scene: &Scene, frame: IRect) -> Option<IRect> => { let mut region = IRect::new(i32::MAX, i32::MAX, 0, 0); for span in &scene.group_spans { for i in span.start as usize..span.end as usize { let item = &mut self.items[i]; let old = item.tiles; items::resolve(std::slice::from_ref(&scene.primitives[i]), frame, std::slice::from_mut(item)); if old != item.tiles { return None; }; if !item.rect.is_empty() { let [x0, y0, x1, y1] = item.tiles.map(i32::from); region.x0 = region.x0.min(x0); region.y0 = region.y0.min(y0); region.x1 = region.x1.max(x1); region.y1 = region.y1.max(y1); } } } Some(region) };
     }
 }
 
-struct TileCtx<'a> {
-    tiles: &'a Tiles,
-    items: &'a [Item],
-    slot: &'a [u32],
-    preps: &'a [Prep],
-    quads: &'a [OnceLock<QuadPrep>],
-    glyphs: &'a [(std::sync::Arc<sprite::AlphaLut>, blend::Tint)],
-    prims: &'a [Primitive],
-}
+crate::pub_structs! { struct TileCtx['a] { tiles: &'a Tiles, items: &'a [Item], slot: &'a [u32], preps: &'a [Prep], quads: &'a [OnceLock<QuadPrep>], glyphs: &'a [(std::sync::Arc<sprite::AlphaLut>, blend::Tint)], prims: &'a [Primitive], } }
 
 impl TileCtx<'_> {
     fn draw_tile(&self, t: usize, fm: &FrameMut) {

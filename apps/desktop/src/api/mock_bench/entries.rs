@@ -23,33 +23,8 @@ use super::{
 const LOOP_GEN_S: f64 = 4.0;
 const LOOP_TEACHER_S: f64 = 2.0;
 
-fn diff_items<T: Clone + PartialEq>(
-    seen: &mut HashMap<String, Option<T>>,
-    items: &[T],
-    id_of: impl Fn(&T) -> &str,
-    wrap: impl Fn(Box<T>) -> BenchEvent,
-    updates: &mut Vec<BenchEvent>,
-    removed: &mut Vec<BenchEvent>,
-) {
-    for item in items {
-        let id = id_of(item);
-        if seen.get(id).and_then(Option::as_ref) != Some(item) {
-            seen.insert(id.into(), Some(item.clone()));
-            updates.push(wrap(Box::new(item.clone())));
-        }
-    }
-    let gone: Vec<String> = seen
-        .iter()
-        .filter(|(id, v)| v.is_some() && !items.iter().any(|x| id_of(x) == id.as_str()))
-        .map(|(id, _)| id.clone())
-        .collect();
-    for id in gone {
-        seen.insert(id.clone(), None);
-        removed.push(BenchEvent::Removed(BenchRemoved { id }));
-    }
-}
-
 crate::impl_fns! {
+    fn diff_items[T: Clone + PartialEq](seen: &mut HashMap<String, Option<T>>, items: &[T], id_of: impl Fn(&T) -> &str, wrap: impl Fn(Box<T>) -> BenchEvent, updates: &mut Vec<BenchEvent>, removed: &mut Vec<BenchEvent>,) => { for item in items { let id = id_of(item); if seen.get(id).and_then(Option::as_ref) != Some(item) { seen.insert(id.into(), Some(item.clone())); updates.push(wrap(Box::new(item.clone()))); } } let gone: Vec<String> = seen .iter() .filter(|(id, v)| v.is_some() && !items.iter().any(|x| id_of(x) == id.as_str())) .map(|(id, _)| id.clone()) .collect(); for id in gone { seen.insert(id.clone(), None); removed.push(BenchEvent::Removed(BenchRemoved { id })); } };
     pub(super) fn pass_at(plan: &BenchPlan, images: u64, conditions: bool, done: u64,) -> (Option<String>, Option<u8>) => { let pass = (done / images.max(1)) as usize; if pass == 0 || !conditions { return (None, None); } plan.conditions .iter() .flat_map(|c| c.severities.iter().map(move |&s| (c.condition.clone(), s))) .nth(pass - 1) .map_or((None, None), |(c, s)| (Some(c), Some(s))) };
 }
 
@@ -159,46 +134,8 @@ impl MockBench {
         pub fn entries(&self, id: &str, ctx: BenchCtx<'_>) -> ApiResult<Vec<BenchEntry>> => self.with(ctx, |d, _, _| Ok(sorted_entries(find_bench(&d.benches, id)?)));
         pub fn entry(&self, id: &str, entry_id: &str, ctx: BenchCtx<'_>) -> ApiResult<BenchEntry> => self.with(ctx, |d, _, _| Ok(find_entry(&find_bench(&d.benches, id)?.entries, entry_id)?.entry.clone()));
         pub fn loops(&self, id: &str, ctx: BenchCtx<'_>) -> ApiResult<Vec<BenchLoop>> => self.with(ctx, |d, _, _| { let mut out = find_bench(&d.benches, id)?.loops.clone(); out.sort_by(|a, b| b.created.cmp(&a.created)); Ok(out) });
-    }
-
-    pub fn send_predictions(
-        &self,
-        id: &str,
-        entry_id: &str,
-        req: &BenchPredictions,
-        ctx: BenchCtx<'_>,
-    ) -> ApiResult<BenchEntry> {
-        check_external_boxes(&req.predictions)?;
-        self.with(ctx, |d, _, _| {
-            let ef = find_entry_mut(&mut find_bench_mut(&mut d.benches, id)?.entries, entry_id)?;
-            let records = ef.open_records.as_mut().ok_or_else(|| {
-                err("bench_entry_not_open", format!("Entry '{entry_id}' is not an open external entry."))
-            })?;
-            records.extend(req.predictions.iter().cloned());
-            ef.entry.progress.done = records.len() as u64;
-            Ok(ef.entry.clone())
-        })
-    }
-
-    pub fn finish_entry(&self, id: &str, entry_id: &str, ctx: BenchCtx<'_>) -> ApiResult<BenchEntry> {
-        self.with(ctx, |d, _, now| {
-            let b = find_bench_mut(&mut d.benches, id)?;
-            let idx = find_entry_idx(&b.entries, entry_id)?;
-            let records = b.entries[idx].open_records.clone().ok_or_else(|| {
-                err("bench_entry_not_open", format!("Entry '{entry_id}' is not an open external entry."))
-            })?;
-            let cur = b.entries[idx].entry.clone();
-            let (entry, res) = score_external_entry(
-                b,
-                (cur.id, cur.name, cur.created, time::format(now)),
-                cur.scored,
-                &records,
-            )?;
-            b.entries[idx].entry = entry.clone();
-            b.entries[idx].open_records = None;
-            b.entries[idx].cached_result = Some(res);
-            Ok(entry)
-        })
+        pub fn send_predictions(&self, id: &str, entry_id: &str, req: &BenchPredictions, ctx: BenchCtx<'_>,) -> ApiResult<BenchEntry> => { check_external_boxes(&req.predictions)?; self.with(ctx, |d, _, _| { let ef = find_entry_mut(&mut find_bench_mut(&mut d.benches, id)?.entries, entry_id)?; let records = ef.open_records.as_mut().ok_or_else(|| { err("bench_entry_not_open", format!("Entry '{entry_id}' is not an open external entry.")) })?; records.extend(req.predictions.iter().cloned()); ef.entry.progress.done = records.len() as u64; Ok(ef.entry.clone()) }) };
+        pub fn finish_entry(&self, id: &str, entry_id: &str, ctx: BenchCtx<'_>) -> ApiResult<BenchEntry> => self.with(ctx, |d, _, now| { let b = find_bench_mut(&mut d.benches, id)?; let idx = find_entry_idx(&b.entries, entry_id)?; let records = b.entries[idx].open_records.clone().ok_or_else(|| { err("bench_entry_not_open", format!("Entry '{entry_id}' is not an open external entry.")) })?; let cur = b.entries[idx].entry.clone(); let (entry, res) = score_external_entry( b, (cur.id, cur.name, cur.created, time::format(now)), cur.scored, &records, )?; b.entries[idx].entry = entry.clone(); b.entries[idx].open_records = None; b.entries[idx].cached_result = Some(res); Ok(entry) });
     }
 
     pub fn start_entry(&self, id: &str, req: &StartBenchEntry, ctx: BenchCtx<'_>) -> ApiResult<BenchEntry> {
@@ -335,22 +272,7 @@ impl MockBench {
         })
     }
 
-    pub fn result(&self, id: &str, entry_id: &str, ctx: BenchCtx<'_>) -> ApiResult<BenchResult> {
-        self.with(ctx, |d, _, _| {
-            let b = find_bench_mut(&mut d.benches, id)?;
-            let idx = find_entry_idx(&b.entries, entry_id)?;
-            ensure!(
-                b.entries[idx].entry.status == BenchEntryStatus::Done,
-                err("bench_entry_not_done", "The entry has not finished yet.")
-            );
-            if let Some(res) = &b.entries[idx].cached_result {
-                return Ok(res.clone());
-            }
-            let res = synthesize_result(&b.bench, &b.images, &b.entries[idx].entry, b.entries[idx].skill);
-            b.entries[idx].cached_result = Some(res.clone());
-            Ok(res)
-        })
-    }
+    crate::impl_fns! { pub fn result(&self, id: &str, entry_id: &str, ctx: BenchCtx<'_>) -> ApiResult<BenchResult> => self.with(ctx, |d, _, _| { let b = find_bench_mut(&mut d.benches, id)?; let idx = find_entry_idx(&b.entries, entry_id)?; ensure!( b.entries[idx].entry.status == BenchEntryStatus::Done, err("bench_entry_not_done", "The entry has not finished yet.") ); if let Some(res) = &b.entries[idx].cached_result { return Ok(res.clone()); } let res = synthesize_result(&b.bench, &b.images, &b.entries[idx].entry, b.entries[idx].skill); b.entries[idx].cached_result = Some(res.clone()); Ok(res) }); }
 
     pub fn entry_images(
         &self,
@@ -409,23 +331,7 @@ impl MockBench {
 
     crate::impl_fns! {
         pub fn stop_entry(&self, id: &str, entry_id: &str, ctx: BenchCtx<'_>) -> ApiResult<BenchEntry> => self.with(ctx, |d, _, now| { let ef = find_entry_mut(&mut find_bench_mut(&mut d.benches, id)?.entries, entry_id)?; ensure!( ef.entry.status.is_active(), err("bench_entry_not_active", "The entry is no longer running.") ); (ef.entry.status, ef.entry.finished, ef.open_records, ef.live) = (BenchEntryStatus::Stopped, Some(time::format(now)), None, None); Ok(ef.entry.clone()) });
-    }
-
-    pub fn delete_entry(&self, id: &str, entry_id: &str, ctx: BenchCtx<'_>) -> ApiResult<()> {
-        self.with(ctx, |d, _, _| {
-            let b = find_bench_mut(&mut d.benches, id)?;
-            ensure!(
-                !find_entry(&b.entries, entry_id)?.entry.status.is_active(),
-                err("bench_entry_active", "Stop the entry before deleting it.")
-            );
-            ensure!(
-                !b.loops.iter().any(|l| l.status.is_active()
-                    && l.generations.iter().any(|g| g.entry_id.as_deref() == Some(entry_id))),
-                err("bench_entry_in_loop", "A running self-improvement loop uses this entry.")
-            );
-            b.entries.retain(|e| e.entry.id != entry_id);
-            Ok(())
-        })
+        pub fn delete_entry(&self, id: &str, entry_id: &str, ctx: BenchCtx<'_>) -> ApiResult<()> => self.with(ctx, |d, _, _| { let b = find_bench_mut(&mut d.benches, id)?; ensure!( !find_entry(&b.entries, entry_id)?.entry.status.is_active(), err("bench_entry_active", "Stop the entry before deleting it.") ); ensure!( !b.loops.iter().any(|l| l.status.is_active() && l.generations.iter().any(|g| g.entry_id.as_deref() == Some(entry_id))), err("bench_entry_in_loop", "A running self-improvement loop uses this entry.") ); b.entries.retain(|e| e.entry.id != entry_id); Ok(()) });
     }
 
     pub fn start_loop(&self, id: &str, req: &StartBenchLoop, ctx: BenchCtx<'_>) -> ApiResult<BenchLoop> {

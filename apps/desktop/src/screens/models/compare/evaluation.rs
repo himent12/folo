@@ -21,16 +21,9 @@ pub struct ModelCompareState {
     ticket: u64,
 }
 
-struct Read {
-    model: Model,
-    dataset_id: Option<String>,
-    ticket: u64,
-    reply: Load<Evaluation>,
-}
-
-pub(super) struct Evaluation {
-    pub report: ModelEval,
-    pub revision: Option<String>,
+crate::pub_structs! {
+    struct Read { model: Model, dataset_id: Option<String>, ticket: u64, reply: Load<Evaluation>, }
+    pub(super) struct Evaluation { pub report: ModelEval, pub revision: Option<String>, }
 }
 
 crate::impl_fns! {
@@ -74,28 +67,7 @@ impl ModelCompareState {
 impl FoloApp {
     crate::impl_fns! {
         pub(super) fn ensure_comparison(&mut self, models: &[Model], cx: &mut Cx<'_>) => { if models.len() < 2 { self.model_compare.clear_reports(); return; }; if !self.model_compare.keep_selection(&self.store, models) { return; } for model in models { self.read_comparison(model, cx); } };
-    }
-
-    pub(super) fn read_comparison(&mut self, model: &Model, cx: &mut Cx<'_>) {
-        let dataset = dataset_id(&self.store, model).map(str::to_owned);
-        let demo = self.server_mode == ServerMode::Mock;
-        self.model_compare.ticket += 1;
-        let ticket = self.model_compare.ticket;
-        let key = model.id.clone();
-        self.model_compare.reads.insert(
-            key.clone(),
-            Read { model: model.clone(), dataset_id: dataset.clone(), ticket, reply: Load::Loading },
-        );
-        let id = key.clone();
-        self.fetch(
-            cx,
-            move |api| evaluate(api, &id, dataset.as_deref(), demo),
-            move |this, result, _| {
-                if let Some(read) = this.model_compare.reads.get_mut(&key).filter(|r| r.ticket == ticket) {
-                    read.reply = result.into();
-                }
-            },
-        );
+        pub(super) fn read_comparison(&mut self, model: &Model, cx: &mut Cx<'_>) => { let dataset = dataset_id(&self.store, model).map(str::to_owned); let demo = self.server_mode == ServerMode::Mock; self.model_compare.ticket += 1; let ticket = self.model_compare.ticket; let key = model.id.clone(); self.model_compare.reads.insert( key.clone(), Read { model: model.clone(), dataset_id: dataset.clone(), ticket, reply: Load::Loading }, ); let id = key.clone(); self.fetch( cx, move |api| evaluate(api, &id, dataset.as_deref(), demo), move |this, result, _| { if let Some(read) = this.model_compare.reads.get_mut(&key).filter(|r| r.ticket == ticket) { read.reply = result.into(); } }, ); };
     }
 }
 

@@ -15,28 +15,7 @@ crate::impl_fns! {
 }
 
 impl ScreenUi<'_, '_, '_, '_> {
-    fn run_switch(
-        &mut self,
-        t: &Theme,
-        key: &'static str,
-        on: bool,
-        disabled: Option<String>,
-        slot: fn(&mut WorldNewRunForm) -> &mut bool,
-    ) -> folo_ui::Div {
-        let (switch, color, label) = if let Some(reason) = disabled {
-            (self.app.switch_disabled(key, self.cx).tip(reason), t.text_tertiary, "Unavailable")
-        } else {
-            let switch = self.switch(key, on, move |app, _, cx| {
-                if let Some(form) = app.world.new_run_form.as_mut() {
-                    let value = slot(form);
-                    *value = !*value;
-                    cx.notify();
-                }
-            });
-            (switch, t.text_secondary, if on { "On" } else { "Off" })
-        };
-        hstack(space::S_2).h(px(tsize::CONTROL_MD)).pair(switch, sm(color, label))
-    }
+    crate::impl_fns! { fn run_switch(&mut self, t: &Theme, key: &'static str, on: bool, disabled: Option<String>, slot: fn(&mut WorldNewRunForm) -> &mut bool,) -> folo_ui::Div => { let (switch, color, label) = if let Some(reason) = disabled { (self.app.switch_disabled(key, self.cx).tip(reason), t.text_tertiary, "Unavailable") } else { let switch = self.switch(key, on, move |app, _, cx| { if let Some(form) = app.world.new_run_form.as_mut() { let value = slot(form); *value = !*value; cx.notify(); } }); (switch, t.text_secondary, if on { "On" } else { "Off" }) }; hstack(space::S_2).h(px(tsize::CONTROL_MD)).pair(switch, sm(color, label)) }; }
 }
 
 impl FoloApp {

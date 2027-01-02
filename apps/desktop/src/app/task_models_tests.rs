@@ -7,22 +7,10 @@ use crate::bench::Contender;
 use crate::screens::playground::pick_default_model_b;
 use crate::store::Load;
 
-/// The app with a segmentation model as its first model: with a detector's classes and the best score, a default or a
-/// ranking would pick it.
-fn with_segmentation_model() -> (AppHarness, Model) {
-    let mut h = AppHarness::open();
-    let seg = h.drive_settle(|t, _, _| {
-        let mut list = t.model_list().to_vec();
-        let like = list.iter().find(|m| m.metrics.is_some() && m.fused != Some(true)).unwrap().clone();
-        let metrics = like.metrics.map(|m| ModelMetrics { map50_95: 0.999, ..m });
-        let task = Some("segment".to_string());
-        let seg =
-            Model { id: "m_seg".into(), name: "shapes-seg".into(), run_id: None, metrics, task, ..like };
-        list.insert(0, seg.clone());
-        t.store.models = Load::Ready(list);
-        seg
-    });
-    (h, seg)
+crate::impl_fns! {
+    /// The app with a segmentation model as its first model: with a detector's classes and the best score, a default or a
+    /// ranking would pick it.
+    fn with_segmentation_model() -> (AppHarness, Model) => { let mut h = AppHarness::open(); let seg = h.drive_settle(|t, _, _| { let mut list = t.model_list().to_vec(); let like = list.iter().find(|m| m.metrics.is_some() && m.fused != Some(true)).unwrap().clone(); let metrics = like.metrics.map(|m| ModelMetrics { map50_95: 0.999, ..m }); let task = Some("segment".to_string()); let seg = Model { id: "m_seg".into(), name: "shapes-seg".into(), run_id: None, metrics, task, ..like }; list.insert(0, seg.clone()); t.store.models = Load::Ready(list); seg }); (h, seg) };
 }
 
 #[test]

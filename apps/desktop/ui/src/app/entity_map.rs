@@ -32,22 +32,10 @@ impl fmt::Display for EntityId {
     crate::impl_fns! { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result => write!(f, "{}", self.0); }
 }
 
-#[derive(Default)]
-pub(crate) struct EntityRefCounts {
-    pub(crate) counts: HashMap<EntityId, AtomicUsize>,
-    pub(crate) dropped_entity_ids: Vec<EntityId>,
-}
-
-pub(crate) struct EntityMap {
-    pub(crate) entities: HashMap<EntityId, Option<Box<dyn Any>>>,
-    pub(crate) ref_counts: Arc<RwLock<EntityRefCounts>>,
-    pub(crate) next_id: AtomicU64,
-}
-
-pub(crate) struct Lease<T> {
-    pub(crate) entity: Option<Box<dyn Any>>,
-    pub(crate) id: EntityId,
-    _marker: PhantomData<T>,
+crate::pub_structs! {
+    #[derive(Default)] pub(crate) struct EntityRefCounts { pub(crate) counts: HashMap<EntityId, AtomicUsize>, pub(crate) dropped_entity_ids: Vec<EntityId>, }
+    pub(crate) struct EntityMap { pub(crate) entities: HashMap<EntityId, Option<Box<dyn Any>>>, pub(crate) ref_counts: Arc<RwLock<EntityRefCounts>>, pub(crate) next_id: AtomicU64, }
+    pub(crate) struct Lease[T] { pub(crate) entity: Option<Box<dyn Any>>, pub(crate) id: EntityId, _marker: PhantomData<T>, }
 }
 
 impl EntityMap {
@@ -75,11 +63,9 @@ impl<T: 'static> Lease<T> {
     crate::impl_fns! { pub(crate) fn state_mut(&mut self) -> &mut T => self.entity.as_mut().and_then(|s| s.downcast_mut::<T>()).expect("entity state type"); }
 }
 
-/// A strong, type-erased entity handle.
-pub struct AnyEntity {
-    pub(crate) entity_id: EntityId,
-    pub(crate) entity_type: TypeId,
-    pub(crate) entity_map: Weak<RwLock<EntityRefCounts>>,
+crate::pub_structs! {
+    /// A strong, type-erased entity handle.
+    pub struct AnyEntity { pub(crate) entity_id: EntityId, pub(crate) entity_type: TypeId, pub(crate) entity_map: Weak<RwLock<EntityRefCounts>>, }
 }
 
 impl AnyEntity {
@@ -165,12 +151,9 @@ impl_entity_id_traits!(
     Entity<T> => |s| s.any_entity.entity_id,
 );
 
-/// A weak, type-erased entity handle.
-#[derive(Clone)]
-pub struct AnyWeakEntity {
-    pub(crate) entity_id: EntityId,
-    pub(crate) entity_type: TypeId,
-    pub(crate) entity_ref_counts: Weak<RwLock<EntityRefCounts>>,
+crate::pub_structs! {
+    /// A weak, type-erased entity handle.
+    #[derive(Clone)] pub struct AnyWeakEntity { pub(crate) entity_id: EntityId, pub(crate) entity_type: TypeId, pub(crate) entity_ref_counts: Weak<RwLock<EntityRefCounts>>, }
 }
 
 impl AnyWeakEntity {

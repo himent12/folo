@@ -28,14 +28,7 @@ struct WorldRunCols {
 }
 
 impl WorldRunCols {
-    fn fit(content: f32) -> Self {
-        let wide = content >= 980.;
-        let (gap, status_w, epoch_w, actions_w) =
-            if wide { (space::S_3, 96., 64., 172.) } else { (space::S_2, 88., 56., 172.) };
-        let w = if wide { [64., 80., 96., 96.] } else { [58., 72., 88., 96.] };
-        let show = fit_cols(content, 34., 168. + status_w + epoch_w + actions_w + gap * 3., gap, w);
-        Self { gap, show, w, status_w, epoch_w, actions_w }
-    }
+    crate::impl_fns! { fn fit(content: f32) -> Self => { let wide = content >= 980.; let (gap, status_w, epoch_w, actions_w) = if wide { (space::S_3, 96., 64., 172.) } else { (space::S_2, 88., 56., 172.) }; let w = if wide { [64., 80., 96., 96.] } else { [58., 72., 88., 96.] }; let show = fit_cols(content, 34., 168. + status_w + epoch_w + actions_w + gap * 3., gap, w); Self { gap, show, w, status_w, epoch_w, actions_w } }; }
 }
 
 impl FoloApp {

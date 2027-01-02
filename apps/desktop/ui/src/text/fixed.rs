@@ -44,38 +44,7 @@ impl PlatformTextSystem for FixedTextSystem {
         fn font_metrics(&self, _font_id: FontId) -> FontMetrics => { let em = UNITS_PER_EM as f32; FontMetrics { units_per_em: UNITS_PER_EM, ascent: FIXED_ASCENT_EM * em, descent: -FIXED_DESCENT_EM * em, line_gap: 0., underline_position: -0.1 * em, underline_thickness: 0.05 * em, cap_height: 0.7 * em, x_height: 0.5 * em, bounding_box: Bounds::new(point(0., -FIXED_DESCENT_EM * em), size(FIXED_ADVANCE_EM * em, em)), } };
         fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> => { if is_blank(params.glyph_id) { return Ok(Bounds::default()); } let em = params.font_size.0 * params.scale_factor; let width = (FIXED_ADVANCE_EM * em).ceil() as i32; let ascent = (FIXED_ASCENT_EM * em).ceil() as i32; let descent = (FIXED_DESCENT_EM * em).ceil() as i32; Ok(Bounds::new( point(DevicePixels(0), DevicePixels(-ascent)), size(DevicePixels(width), DevicePixels(ascent + descent)), )) };
         fn rasterize_glyph(&self, params: &RenderGlyphParams, raster_bounds: Bounds<DevicePixels>,) -> Result<(Size<DevicePixels>, Vec<u8>)> => { let (w, h) = (raster_bounds.size.width.0, raster_bounds.size.height.0); if w < 0 || h < 0 { return Err(anyhow!("negative raster bounds {raster_bounds:?}")); } let bpp = if params.is_emoji { 4 } else { 1 }; Ok((raster_bounds.size, vec![255; w as usize * h as usize * bpp])) };
-    }
-
-    fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
-        let advance = font_size * FIXED_ADVANCE_EM;
-        let (mut x, mut start) = (px(0.), 0);
-        let mut shaped = Vec::with_capacity(runs.len());
-        for run in runs {
-            let end = (start + run.len).min(text.len());
-            let glyphs = text[start..end]
-                .char_indices()
-                .map(|(i, ch)| {
-                    let g = ShapedGlyph {
-                        id: GlyphId(ch as u32),
-                        position: point(x, px(0.)),
-                        index: start + i,
-                        is_emoji: false,
-                    };
-                    x += advance;
-                    g
-                })
-                .collect();
-            shaped.push(ShapedRun { font_id: run.font_id, glyphs });
-            start = end;
-        }
-        LineLayout {
-            font_size,
-            width: x,
-            ascent: font_size * FIXED_ASCENT_EM,
-            descent: font_size * FIXED_DESCENT_EM,
-            runs: shaped,
-            len: text.len(),
-        }
+        fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout => { let advance = font_size * FIXED_ADVANCE_EM; let (mut x, mut start) = (px(0.), 0); let mut shaped = Vec::with_capacity(runs.len()); for run in runs { let end = (start + run.len).min(text.len()); let glyphs = text[start..end] .char_indices() .map(|(i, ch)| { let g = ShapedGlyph { id: GlyphId(ch as u32), position: point(x, px(0.)), index: start + i, is_emoji: false, }; x += advance; g }) .collect(); shaped.push(ShapedRun { font_id: run.font_id, glyphs }); start = end; } LineLayout { font_size, width: x, ascent: font_size * FIXED_ASCENT_EM, descent: font_size * FIXED_DESCENT_EM, runs: shaped, len: text.len(), } };
     }
 }
 

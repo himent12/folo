@@ -11,28 +11,9 @@ use crate::viz::{DrawBox, Fit};
 use super::inspector_ui::interrupt_stage_drag;
 use super::{fill_layer, overlay_panel};
 
-/// Computes `(zoom, pan)` to center and frame `box_xyxy` inside `bounds` (~45% fit, clamped `1.5×..=8×`).
-pub fn focus_box_transform(
-    bounds: Bounds<Pixels>,
-    (w, h): (f32, f32),
-    (x1, y1, x2, y2): (f32, f32, f32, f32),
-) -> (f32, (f32, f32)) {
-    let (bw, bh) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-    if !w.is_finite() || !h.is_finite() || w <= 0. || h <= 0. || bw <= 0. || bh <= 0. {
-        return (1.0, (0., 0.));
-    }
-    let (bx1, bx2) = (x1.min(x2).clamp(0., w), x1.max(x2).clamp(0., w));
-    let (by1, by2) = (y1.min(y2).clamp(0., h), y1.max(y2).clamp(0., h));
-    let base_s = (bw / w).min(bh / h);
-    if !base_s.is_finite() || base_s <= 0. {
-        return (1.0, (0., 0.));
-    }
-    let zoom = ((bw * 0.45) / ((bx2 - bx1).max(1.) * base_s))
-        .min((bh * 0.45) / ((by2 - by1).max(1.) * base_s))
-        .clamp(1.5, 8.0);
-    let s = base_s * zoom;
-    let raw = ((w - bx1 - bx2) * 0.5 * s, (h - by1 - by2) * 0.5 * s);
-    (zoom, crate::viz::clamp_pan(bounds, w, h, Fit::Contain, zoom, raw))
+crate::impl_fns! {
+    /// Computes `(zoom, pan)` to center and frame `box_xyxy` inside `bounds` (~45% fit, clamped `1.5×..=8×`).
+    pub fn focus_box_transform(bounds: Bounds<Pixels>, (w, h): (f32, f32), (x1, y1, x2, y2): (f32, f32, f32, f32),) -> (f32, (f32, f32)) => { let (bw, bh) = (f32::from(bounds.size.width), f32::from(bounds.size.height)); if !w.is_finite() || !h.is_finite() || w <= 0. || h <= 0. || bw <= 0. || bh <= 0. { return (1.0, (0., 0.)); } let (bx1, bx2) = (x1.min(x2).clamp(0., w), x1.max(x2).clamp(0., w)); let (by1, by2) = (y1.min(y2).clamp(0., h), y1.max(y2).clamp(0., h)); let base_s = (bw / w).min(bh / h); if !base_s.is_finite() || base_s <= 0. { return (1.0, (0., 0.)); } let zoom = ((bw * 0.45) / ((bx2 - bx1).max(1.) * base_s)) .min((bh * 0.45) / ((by2 - by1).max(1.) * base_s)) .clamp(1.5, 8.0); let s = base_s * zoom; let raw = ((w - bx1 - bx2) * 0.5 * s, (h - by1 - by2) * 0.5 * s); (zoom, crate::viz::clamp_pan(bounds, w, h, Fit::Contain, zoom, raw)) };
 }
 
 impl FoloApp {
@@ -385,27 +366,9 @@ impl FoloApp {
         cx.notify();
     }
 
-    /// Zooms and centers the inspector stage onto a box (or fits back to `1×` if clicked again).
-    pub fn focus_inspector_box(
-        &mut self,
-        box_idx: usize,
-        dims: (f32, f32),
-        coords: (f32, f32, f32, f32),
-        cx: &mut Cx<'_>,
-    ) {
-        let bounds = self.insp_view.get();
-        let Some(insp) = self.inspector.as_mut() else { return };
-        interrupt_stage_drag(insp.drag_from.take().is_some());
-        insp.hover_from_stage = false;
-        if insp.focused_box == Some(box_idx) && insp.zoom > 1.0 {
-            (insp.zoom, insp.pan, insp.focused_box, insp.hover_box) = (1.0, (0., 0.), None, Some(box_idx));
-        } else {
-            (insp.boxes, insp.hover_box, insp.focused_box) = (true, Some(box_idx), Some(box_idx));
-            if let Some(b) = bounds {
-                (insp.zoom, insp.pan) = focus_box_transform(b, dims, coords);
-            }
-        }
-        cx.notify();
+    crate::impl_fns! {
+        /// Zooms and centers the inspector stage onto a box (or fits back to `1×` if clicked again).
+        pub fn focus_inspector_box(&mut self, box_idx: usize, dims: (f32, f32), coords: (f32, f32, f32, f32), cx: &mut Cx<'_>,) => { let bounds = self.insp_view.get(); let Some(insp) = self.inspector.as_mut() else { return }; interrupt_stage_drag(insp.drag_from.take().is_some()); insp.hover_from_stage = false; if insp.focused_box == Some(box_idx) && insp.zoom > 1.0 { (insp.zoom, insp.pan, insp.focused_box, insp.hover_box) = (1.0, (0., 0.), None, Some(box_idx)); } else { (insp.boxes, insp.hover_box, insp.focused_box) = (true, Some(box_idx), Some(box_idx)); if let Some(b) = bounds { (insp.zoom, insp.pan) = focus_box_transform(b, dims, coords); } } cx.notify(); };
     }
 
     /// Steps the inspector backward (`-1`) or forward (`+1`) through samples or filtered images.

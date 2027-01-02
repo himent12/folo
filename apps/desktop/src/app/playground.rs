@@ -27,64 +27,11 @@ pub(super) struct OpenRequest {
     pub(super) model: Option<(String, String)>,
 }
 
-/// Fetches and decodes a dataset image into a [`PlayImage`], keeping encoded bytes for local runs.
-pub(super) fn fetch_dataset_play_image(
-    api: &dyn Backend,
-    dataset_id: String,
-    image_id: String,
-    name: SharedString,
-    batch_ref: Option<(u64, usize)>,
-) -> ApiResult<PlayImage> {
-    let failed = || ApiError::new("decode_failed", "Could not decode the image");
-    let (image, width, height, encoded) = match api.image(&dataset_id, &image_id, None)? {
-        ImageData::Encoded(b) => {
-            let (image, w, h) = upright_render(&b).ok_or_else(failed)?;
-            (image, w, h, Some(Arc::new(b)))
-        }
-        data @ ImageData::Rgba { width, height, .. } => {
-            (to_render_image(data).ok_or_else(failed)?, width, height, None)
-        }
-    };
-    Ok(PlayImage {
-        name,
-        input: PredictInput::Dataset { dataset_id, image_id },
-        encoded,
-        image,
-        width,
-        height,
-        batch_ref,
-    })
-}
-
-/// Reads and decodes a local file into a [`PlayImage`].
-pub(super) fn read_local_play_image(
-    path: &std::path::Path,
-    name: SharedString,
-    batch_ref: Option<(u64, usize)>,
-    detailed_err: bool,
-) -> ApiResult<PlayImage> {
-    let n2 = name.to_string();
-    let bytes =
-        std::fs::read(path).map_err(|e| ApiError::new("read_failed", format!("Could not read {n2}: {e}")))?;
-    let (image, width, height) = upright_render(&bytes).ok_or_else(|| {
-        if detailed_err {
-            undecodable(&n2, &bytes)
-        } else {
-            ApiError::new("decode_failed", format!("{n2} could not be decoded"))
-        }
-    })?;
-    Ok(PlayImage {
-        name,
-        input: PredictInput::File { name: n2, bytes: Arc::new(bytes) },
-        encoded: None,
-        image,
-        width,
-        height,
-        batch_ref,
-    })
-}
-
 crate::impl_fns! {
+    /// Fetches and decodes a dataset image into a [`PlayImage`], keeping encoded bytes for local runs.
+    pub(super) fn fetch_dataset_play_image(api: &dyn Backend, dataset_id: String, image_id: String, name: SharedString, batch_ref: Option<(u64, usize)>,) -> ApiResult<PlayImage> => { let failed = || ApiError::new("decode_failed", "Could not decode the image"); let (image, width, height, encoded) = match api.image(&dataset_id, &image_id, None)? { ImageData::Encoded(b) => { let (image, w, h) = upright_render(&b).ok_or_else(failed)?; (image, w, h, Some(Arc::new(b))) } data @ ImageData::Rgba { width, height, .. } => { (to_render_image(data).ok_or_else(failed)?, width, height, None) } }; Ok(PlayImage { name, input: PredictInput::Dataset { dataset_id, image_id }, encoded, image, width, height, batch_ref, }) };
+    /// Reads and decodes a local file into a [`PlayImage`].
+    pub(super) fn read_local_play_image(path: &std::path::Path, name: SharedString, batch_ref: Option<(u64, usize)>, detailed_err: bool,) -> ApiResult<PlayImage> => { let n2 = name.to_string(); let bytes = std::fs::read(path).map_err(|e| ApiError::new("read_failed", format!("Could not read {n2}: {e}")))?; let (image, width, height) = upright_render(&bytes).ok_or_else(|| { if detailed_err { undecodable(&n2, &bytes) } else { ApiError::new("decode_failed", format!("{n2} could not be decoded")) } })?; Ok(PlayImage { name, input: PredictInput::File { name: n2, bytes: Arc::new(bytes) }, encoded: None, image, width, height, batch_ref, }) };
     /// Ensures every detection carries a non-empty class name ("class N" fallback).
     pub(super) fn normalize_box_names(pred: &mut PredictResponse) => for b in &mut pred.boxes { if b.name.trim().is_empty() { b.name = format!("class {}", b.class); } };
     /// Converts a completed batch item result into stage metadata for `image_gen`.
@@ -104,42 +51,11 @@ impl PlayImage {
     }
 }
 
-struct StagePredSlot<'a> {
-    pred: &'a mut Load<PredictResponse>,
-    pred_for: &'a mut Option<(u64, String)>,
-    meta: &'a mut Option<PlayPredMeta>,
-    pending: &'a mut bool,
-    dim: &'a mut bool,
-    floor: &'a mut f32,
-    per_class: &'a mut BTreeMap<u32, f32>,
-}
+crate::pub_structs! { struct StagePredSlot['a] { pred: &'a mut Load<PredictResponse>, pred_for: &'a mut Option<(u64, String)>, meta: &'a mut Option<PlayPredMeta>, pending: &'a mut bool, dim: &'a mut bool, floor: &'a mut f32, per_class: &'a mut BTreeMap<u32, f32>, } }
 
 impl FoloApp {
-    fn pred_slot_mut(&mut self, is_b: bool) -> StagePredSlot<'_> {
-        if is_b {
-            StagePredSlot {
-                pred: &mut self.play_compare.pred_b,
-                pred_for: &mut self.play_compare.pred_b_for,
-                meta: &mut self.play_compare.pred_b_meta,
-                pending: &mut self.play_compare.pred_b_pending,
-                dim: &mut self.play_compare.pred_b_dim,
-                floor: &mut self.play_compare.fetched_floor_b,
-                per_class: &mut self.play_compare.fetched_per_class_b,
-            }
-        } else {
-            StagePredSlot {
-                pred: &mut self.play_pred,
-                pred_for: &mut self.play_pred_for,
-                meta: &mut self.play_compare.pred_a_meta,
-                pending: &mut self.play_pred_pending,
-                dim: &mut self.play_pred_dim,
-                floor: &mut self.play_fetched_floor,
-                per_class: &mut self.play_fetched_per_class,
-            }
-        }
-    }
-
     crate::impl_fns! {
+        fn pred_slot_mut(&mut self, is_b: bool) -> StagePredSlot<'_> => if is_b { StagePredSlot { pred: &mut self.play_compare.pred_b, pred_for: &mut self.play_compare.pred_b_for, meta: &mut self.play_compare.pred_b_meta, pending: &mut self.play_compare.pred_b_pending, dim: &mut self.play_compare.pred_b_dim, floor: &mut self.play_compare.fetched_floor_b, per_class: &mut self.play_compare.fetched_per_class_b, } } else { StagePredSlot { pred: &mut self.play_pred, pred_for: &mut self.play_pred_for, meta: &mut self.play_compare.pred_a_meta, pending: &mut self.play_pred_pending, dim: &mut self.play_pred_dim, floor: &mut self.play_fetched_floor, per_class: &mut self.play_fetched_per_class, } };
         pub(super) fn clear_stage_hover(&mut self, is_b: bool) => if is_b { self.play_compare.clear_hover(); } else { self.clear_play_hover(); };
         pub(super) fn clear_stage_pred(&mut self, is_b: bool) => { let s = self.pred_slot_mut(is_b); (*s.pred, *s.pred_for, *s.meta, *s.pending, *s.dim) = (Load::Idle, None, None, false, false); };
         pub(super) fn rerun_stage_predict(&mut self, is_b: bool, cx: &mut Cx<'_>) => { let s = self.pred_slot_mut(is_b); (*s.pred_for, *s.meta, *s.dim) = (None, None, false); self.start_stage_predict(is_b, cx); };
@@ -289,197 +205,27 @@ impl FoloApp {
         }
     }
 
-    pub(super) fn finish_stage_predict(
-        &mut self,
-        is_b: bool,
-        seq: u64,
-        key: (u64, String),
-        meta: Option<PlayPredMeta>,
-        r: ApiResult<PredictResponse>,
-    ) {
-        if !is_b {
-            self.note_unreachable(&r);
-        }
-        if seq != if is_b { self.play_compare.pred_b_seq } else { self.play_pred_seq } {
-            return;
-        }
-        if is_b {
-            self.note_unreachable(&r);
-        }
-        let r = r.map(|mut p| {
-            normalize_box_names(&mut p);
-            p
-        });
-        let ok_meta = r.is_ok().then_some(meta).flatten();
-        if !is_b {
-            self.sync_stage_pred_to_batch(ok_meta.as_ref(), &r);
-        }
-        let s = self.pred_slot_mut(is_b);
-        (*s.meta, *s.pred, *s.pred_for, *s.pending, *s.dim) = (ok_meta, r.into(), Some(key), false, false);
-        self.clear_stage_hover(is_b);
-    }
-
     crate::impl_fns! {
+        pub(super) fn finish_stage_predict(&mut self, is_b: bool, seq: u64, key: (u64, String), meta: Option<PlayPredMeta>, r: ApiResult<PredictResponse>,) => { if !is_b { self.note_unreachable(&r); }; if seq != if is_b { self.play_compare.pred_b_seq } else { self.play_pred_seq } { return; }; if is_b { self.note_unreachable(&r); } let r = r.map(|mut p| { normalize_box_names(&mut p); p }); let ok_meta = r.is_ok().then_some(meta).flatten(); if !is_b { self.sync_stage_pred_to_batch(ok_meta.as_ref(), &r); } let s = self.pred_slot_mut(is_b); (*s.meta, *s.pred, *s.pred_for, *s.pending, *s.dim) = (ok_meta, r.into(), Some(key), false, false); self.clear_stage_hover(is_b); };
         /// Installs a cached or completed Model A prediction onto the stage with its metadata.
         pub(super) fn apply_pred_a_ready(&mut self, pred: PredictResponse, meta: PlayPredMeta) => { let key = (self.play_image_gen, meta.model_id.clone()); let s = self.pred_slot_mut(false); (*s.pred, *s.pending, *s.dim, *s.pred_for) = (Load::Ready(pred), false, false, Some(key)); (*s.floor, *s.per_class, *s.meta) = (meta.floor, meta.per_class_conf.clone(), Some(meta)); self.clear_play_hover(); };
         /// Reruns Model A and/or Model B when their fetched thresholds no longer match current settings.
         pub(super) fn rerun_stale_thresholds(&mut self, cx: &mut Cx<'_>) => { if !thresholds_match( &self.play_fetched_per_class, self.play_fetched_floor, self.play_conf, &self.play_thresholds.per_class, ) { self.run_predict(cx); }; if self.play_compare.enabled && self.pred_b_thresholds_stale() { self.run_predict_b(cx); } };
-    }
-
-    /// Checks whether an `OpenRequest` can open (its page model still exists and inference is allowed).
-    pub(super) fn check_open_request(&mut self, req: &OpenRequest, single: bool, cx: &mut Cx<'_>) -> bool {
-        if let Some((id, name)) = &req.model
-            && self.store.models.ready().is_some_and(|m| !m.iter().any(|m| m.id == *id))
-        {
-            let title = if single { "The image was not opened" } else { "The batch was not opened" };
-            self.toast_detail(Tone::Neutral, title, format!("Model {name} is no longer available."), cx);
-            return false;
-        }
-        if let Some(why) = self.open_image_blocked() {
-            let title = if single { "Can't open an image yet" } else { "Can't open images yet" };
-            self.toast_detail(Tone::Neutral, title, why, cx);
-            return false;
-        }
-        true
-    }
-
-    fn switch_play_model(&mut self, id: String, reset_batch: bool) {
-        if self.play_model.as_deref() != Some(id.as_str()) {
-            let prev_classes = self.play_shown_model().map(|m| m.classes.clone());
-            self.play_class = None;
-            self.play_profile.clear();
-            self.remap_play_thresholds_for_model(prev_classes, Some(id.as_str()));
-            if reset_batch {
-                self.clear_play_hover();
-                self.invalidate_play_batch();
-                self.play_batch.load_gen += 1;
-            }
-        }
-        self.play_model_run = self.store.model(&id).and_then(|m| m.run_id.clone());
-        self.play_model = Some(id);
-    }
-
-    /// Shared file/folder prompt helper for Playground image & folder picking.
-    pub(super) fn prompt_play_paths(
-        &mut self,
-        options: folo_ui::PathPromptOptions,
-        blocked_title: &'static str,
-        w: &mut Window,
-        cx: &mut Cx<'_>,
-        on_paths: impl FnOnce(&mut Self, Vec<PathBuf>, OpenRequest, &mut Window, &mut Cx<'_>) + 'static,
-    ) {
-        if let Some(why) = self.open_image_blocked() {
-            return self.toast_detail(Tone::Neutral, blocked_title, why, cx);
-        }
-        let (req, handle, rx) = (self.open_request(), w.window_handle(), cx.prompt_for_paths(options));
-        cx.spawn(async move |this, cx| {
-            if let Some(paths) = super::playground_batch::picked_paths(&this, rx.await, cx) {
-                handle
-                    .update(cx, |_, w, cx| this.update(cx, |this, cx| on_paths(this, paths, req, w, cx)))
-                    .ok();
-            }
-        })
-        .detach();
-    }
-
-    fn load_play_dataset_image(&mut self, dataset: &str, image_id: &str, cx: &mut Cx<'_>) {
-        let (d, i) = (dataset.to_string(), image_id.to_string());
-        let file = self.store.images.get(dataset).and_then(|l| l.ready()).and_then(|list| {
-            list.iter().find(|m| m.id == image_id).map(|m| crate::screens::datasets::file_name(&m.file))
-        });
-        let name = self.dataset_image_label(dataset, image_id, file);
-        self.play_load_seq += 1;
-        let seq = self.play_load_seq;
-        self.play_loading = Some(Some((d.clone(), i.clone())));
-        let thumb = ImgKey { dataset: d.clone(), image: i.clone(), kind: ImgKind::Thumb };
-        self.fetch(
-            cx,
-            move |api| fetch_dataset_play_image(api, d, i, name, None),
-            move |this, r, cx| {
-                if seq != this.play_load_seq {
-                    return;
-                }
-                this.play_loading = None;
-                match r {
-                    Ok(img) => {
-                        this.retry_failed_thumb(&thumb);
-                        this.set_play_image(img, cx);
-                    }
-                    Err(e) => this.toast_detail(Tone::Danger, "Could not open the image", e.message, cx),
-                }
-            },
-        );
-    }
-
-    crate::impl_fns! {
+        /// Checks whether an `OpenRequest` can open (its page model still exists and inference is allowed).
+        pub(super) fn check_open_request(&mut self, req: &OpenRequest, single: bool, cx: &mut Cx<'_>) -> bool => { if let Some((id, name)) = &req.model && self.store.models.ready().is_some_and(|m| !m.iter().any(|m| m.id == *id)) { let title = if single { "The image was not opened" } else { "The batch was not opened" }; self.toast_detail(Tone::Neutral, title, format!("Model {name} is no longer available."), cx); return false; }; if let Some(why) = self.open_image_blocked() { let title = if single { "Can't open an image yet" } else { "Can't open images yet" }; self.toast_detail(Tone::Neutral, title, why, cx); return false; } true };
+        fn switch_play_model(&mut self, id: String, reset_batch: bool) => { if self.play_model.as_deref() != Some(id.as_str()) { let prev_classes = self.play_shown_model().map(|m| m.classes.clone()); self.play_class = None; self.play_profile.clear(); self.remap_play_thresholds_for_model(prev_classes, Some(id.as_str())); if reset_batch { self.clear_play_hover(); self.invalidate_play_batch(); self.play_batch.load_gen += 1; } } self.play_model_run = self.store.model(&id).and_then(|m| m.run_id.clone()); self.play_model = Some(id); };
+        /// Shared file/folder prompt helper for Playground image & folder picking.
+        pub(super) fn prompt_play_paths(&mut self, options: folo_ui::PathPromptOptions, blocked_title: &'static str, w: &mut Window, cx: &mut Cx<'_>, on_paths: impl FnOnce(&mut Self, Vec<PathBuf>, OpenRequest, &mut Window, &mut Cx<'_>) + 'static,) => { if let Some(why) = self.open_image_blocked() { return self.toast_detail(Tone::Neutral, blocked_title, why, cx); } let (req, handle, rx) = (self.open_request(), w.window_handle(), cx.prompt_for_paths(options)); cx.spawn(async move |this, cx| { if let Some(paths) = super::playground_batch::picked_paths(&this, rx.await, cx) { handle .update(cx, |_, w, cx| this.update(cx, |this, cx| on_paths(this, paths, req, w, cx))) .ok(); } }) .detach(); };
+        fn load_play_dataset_image(&mut self, dataset: &str, image_id: &str, cx: &mut Cx<'_>) => { let (d, i) = (dataset.to_string(), image_id.to_string()); let file = self.store.images.get(dataset).and_then(|l| l.ready()).and_then(|list| { list.iter().find(|m| m.id == image_id).map(|m| crate::screens::datasets::file_name(&m.file)) }); let name = self.dataset_image_label(dataset, image_id, file); self.play_load_seq += 1; let seq = self.play_load_seq; self.play_loading = Some(Some((d.clone(), i.clone()))); let thumb = ImgKey { dataset: d.clone(), image: i.clone(), kind: ImgKind::Thumb }; self.fetch( cx, move |api| fetch_dataset_play_image(api, d, i, name, None), move |this, r, cx| { if seq != this.play_load_seq { return; } this.play_loading = None; match r { Ok(img) => { this.retry_failed_thumb(&thumb); this.set_play_image(img, cx); } Err(e) => this.toast_detail(Tone::Danger, "Could not open the image", e.message, cx), } }, ); };
         fn reset_stage(&mut self, next: Option<PlayImage>) -> Option<Arc<folo_ui::RenderImage>> => { self.play_profile.clear(); self.play_image_gen += 1; let old = std::mem::replace(&mut self.play_image, next).map(|p| p.image); self.clear_play_hover(); self.clear_play_pred_b(); (self.play_zoom, self.play_pan, self.play_drag) = (1.0, (0., 0.), None); old };
         /// Puts a new image on the Playground stage and starts inference.
         pub(super) fn set_play_image(&mut self, img: PlayImage, cx: &mut Cx<'_>) => { if let Some(old) = self.reset_stage(Some(img)) { cx.drop_image(old, None); } self.clear_stage_pred(false); self.run_stage_predict(cx); };
         /// Puts a batch image on the stage reusing its already-fresh Model A prediction.
         pub(super) fn set_play_image_with_cached_pred(&mut self, img: PlayImage, res: crate::screens::playground::BatchItemResult, cx: &mut Cx<'_>,) => { self.play_pred_seq += 1; let _ = crate::local::Ticket::take(&self.play_line); if let Some(old) = self.reset_stage(Some(img)) { cx.drop_image(old, None); } let meta = batch_item_meta(self.play_image_gen, &res); self.apply_pred_a_ready(res.pred, meta); if self.play_compare.enabled { self.run_predict_b(cx); } };
-    }
-
-    /// Invalidates any Playground batch/stage image belonging to `dataset` whose files changed.
-    pub(super) fn forget_play_dataset(
-        &mut self,
-        dataset: &str,
-        cx: &mut Cx<'_>,
-    ) -> Option<Arc<folo_ui::RenderImage>> {
-        self.play_batch.load_gen += 1;
-        if self.play_batch.items.iter().any(|it| {
-            matches!(&it.source, crate::screens::playground::PlayBatchSource::Dataset { dataset_id, .. } if dataset_id == dataset)
-        }) {
-            self.clear_play_batch();
-        }
-        let shown = self.play_image.as_ref().and_then(|p| match &p.input {
-            PredictInput::Dataset { dataset_id, image_id } if dataset_id == dataset => Some(image_id.clone()),
-            _ => None,
-        });
-        let dropped = shown.as_ref().and_then(|_| {
-            self.play_pred_seq += 1;
-            self.clear_stage_pred(false);
-            self.reset_stage(None)
-        });
-        let again = match &self.play_loading {
-            Some(Some((d, i))) if d == dataset => Some(i.clone()),
-            Some(_) => None,
-            None => shown,
-        };
-        if let Some(image) = again {
-            self.load_play_dataset_image(dataset, &image, cx);
-        }
-        dropped
-    }
-
-    /// Chooses where Playground runs the model, and reruns it there.
-    pub fn set_play_target(&mut self, target: Option<crate::local::Target>, cx: &mut Cx<'_>) {
-        if self.play_target == target {
-            return;
-        }
-        self.play_target = target;
-        self.reconcile_play_preset();
-        self.play_profile.clear();
-        if self.play_inference_unavailable().is_some() && self.play_inference.active().is_some() {
-            self.play_inference.standard();
-            self.refresh_play_inference(cx);
-            return;
-        }
-        self.invalidate_play_batch();
-        for is_b in [false, true] {
-            if is_b && !self.play_compare.enabled {
-                continue;
-            }
-            let ready = matches!(self.pred_slot_mut(is_b).pred, Load::Ready(_));
-            if ready {
-                *self.pred_slot_mut(is_b).dim = true;
-                self.start_stage_predict(is_b, cx);
-            } else {
-                self.rerun_stage_predict(is_b, cx);
-            }
-        }
-    }
-
-    crate::impl_fns! {
+        /// Invalidates any Playground batch/stage image belonging to `dataset` whose files changed.
+        pub(super) fn forget_play_dataset(&mut self, dataset: &str, cx: &mut Cx<'_>,) -> Option<Arc<folo_ui::RenderImage>> => { self.play_batch.load_gen += 1; if self.play_batch.items.iter().any(|it| { matches!(&it.source, crate::screens::playground::PlayBatchSource::Dataset { dataset_id, .. } if dataset_id == dataset) }) { self.clear_play_batch(); } let shown = self.play_image.as_ref().and_then(|p| match &p.input { PredictInput::Dataset { dataset_id, image_id } if dataset_id == dataset => Some(image_id.clone()), _ => None, }); let dropped = shown.as_ref().and_then(|_| { self.play_pred_seq += 1; self.clear_stage_pred(false); self.reset_stage(None) }); let again = match &self.play_loading { Some(Some((d, i))) if d == dataset => Some(i.clone()), Some(_) => None, None => shown, }; if let Some(image) = again { self.load_play_dataset_image(dataset, &image, cx); } dropped };
+        /// Chooses where Playground runs the model, and reruns it there.
+        pub fn set_play_target(&mut self, target: Option<crate::local::Target>, cx: &mut Cx<'_>) => { if self.play_target == target { return; } self.play_target = target; self.reconcile_play_preset(); self.play_profile.clear(); if self.play_inference_unavailable().is_some() && self.play_inference.active().is_some() { self.play_inference.standard(); self.refresh_play_inference(cx); return; } self.invalidate_play_batch(); for is_b in [false, true] { if is_b && !self.play_compare.enabled { continue; } let ready = matches!(self.pred_slot_mut(is_b).pred, Load::Ready(_)); if ready { *self.pred_slot_mut(is_b).dim = true; self.start_stage_predict(is_b, cx); } else { self.rerun_stage_predict(is_b, cx); } } };
         /// A change to the inference method affects every cached box, including a hidden comparison.
         pub(crate) fn refresh_play_inference(&mut self, cx: &mut Cx<'_>) => { self.invalidate_play_batch(); self.play_pred_seq += 1; self.play_compare.pred_b_seq += 1; self.clear_stage_pred(false); self.clear_stage_pred(true); self.clear_all_play_hover(); self.run_stage_predict(cx); };
         /// Returns the validation dataset offered for the active Playground model.
@@ -488,51 +234,11 @@ impl FoloApp {
         pub fn probe_local_gpu(&mut self, cx: &mut Cx<'_>) => { if !matches!(self.local_gpu, Load::Idle) || !self.store.api.local_inference() { return; } self.local_gpu = Load::Loading; self.spawn_bg(cx, crate::local::gpu, |this, r, cx| { this.local_gpu = match r { Ok((_, name)) => Load::Ready(name), Err(e) => Load::Failed(ApiError::new("no_gpu", e)), }; cx.notify(); }); };
         /// Selects Playground model `id` and runs inference on the staged image.
         pub fn pick_play_model(&mut self, id: String, cx: &mut Cx<'_>) => { self.select_play_model(id); self.run_predict(cx); if self.play_compare.enabled && self.play_image.is_some() && self.pred_b_needs_rerun() { self.run_predict_b(cx); } };
-    }
-
-    pub(super) fn drop_play_models_for_run(&mut self, run: &str, made: &[String]) {
-        let made_by =
-            |m: Option<&String>, r: Option<&str>| m.is_some_and(|id| made.contains(id)) || r == Some(run);
-        if made_by(self.play_model.as_ref(), self.play_model_run.as_deref()) {
-            let name = self.play_model.as_ref().and_then(|m| self.deleted.get(m)).cloned();
-            self.drop_play_model(name);
-        }
-        if made_by(self.play_compare.model_b.as_ref(), self.play_compare.model_b_run.as_deref()) {
-            let name = self.play_compare.model_b.as_ref().and_then(|m| self.deleted.get(m)).cloned();
-            self.drop_play_model_b(name);
-        }
-    }
-
-    crate::impl_fns! {
+        pub(super) fn drop_play_models_for_run(&mut self, run: &str, made: &[String]) => { let made_by = |m: Option<&String>, r: Option<&str>| m.is_some_and(|id| made.contains(id)) || r == Some(run); if made_by(self.play_model.as_ref(), self.play_model_run.as_deref()) { let name = self.play_model.as_ref().and_then(|m| self.deleted.get(m)).cloned(); self.drop_play_model(name); }; if made_by(self.play_compare.model_b.as_ref(), self.play_compare.model_b_run.as_deref()) { let name = self.play_compare.model_b.as_ref().and_then(|m| self.deleted.get(m)).cloned(); self.drop_play_model_b(name); } };
         /// If `id` is no longer in the ready model list, returns its display name (from `deleted` or id).
         pub(super) fn missing_play_model_name(&self, id: &Option<String>) -> Option<String> => { let models = self.store.models.ready()?; let id = id.as_ref().filter(|id| !models.iter().any(|m| m.id == **id))?; Some(self.deleted.get(id).cloned().unwrap_or_else(|| id.clone())) };
-    }
-
-    /// Reconciles Model A (and Model B) against the current model catalog after loads or deletes.
-    pub(super) fn reconcile_play_model(&mut self, cx: &mut Cx<'_>) {
-        if self.store.models.ready().is_none() {
-            return;
-        }
-        if let Some(name) = self.missing_play_model_name(&self.play_model) {
-            self.drop_play_model(Some(name));
-        }
-        if self.play_model.is_none() {
-            let best = self.store.best_model(None).map(|m| (m.id.clone(), m.name.clone(), m.run_id.clone()));
-            let body = best.as_ref().map_or_else(
-                || "No other model is left: train one first.".to_string(),
-                |(_, next, _)| format!("Playground now uses {next}."),
-            );
-            let gone = self.play_model_gone.take();
-            self.toast_deleted_model(gone, body, cx);
-            if let Some((id, _, run)) = best {
-                (self.play_model, self.play_model_run) = (Some(id), run);
-                self.run_predict(cx);
-            }
-        }
-        self.reconcile_play_model_b(cx);
-    }
-
-    crate::impl_fns! {
+        /// Reconciles Model A (and Model B) against the current model catalog after loads or deletes.
+        pub(super) fn reconcile_play_model(&mut self, cx: &mut Cx<'_>) => { if self.store.models.ready().is_none() { return; }; if let Some(name) = self.missing_play_model_name(&self.play_model) { self.drop_play_model(Some(name)); }; if self.play_model.is_none() { let best = self.store.best_model(None).map(|m| (m.id.clone(), m.name.clone(), m.run_id.clone())); let body = best.as_ref().map_or_else( || "No other model is left: train one first.".to_string(), |(_, next, _)| format!("Playground now uses {next}."), ); let gone = self.play_model_gone.take(); self.toast_deleted_model(gone, body, cx); if let Some((id, _, run)) = best { (self.play_model, self.play_model_run) = (Some(id), run); self.run_predict(cx); } } self.reconcile_play_model_b(cx); };
         /// Drops Model A and cancels its in-flight predictions and per-class threshold state.
         pub(super) fn drop_play_model(&mut self, name: Option<String>) => { (self.play_model, self.play_model_run, self.play_model_gone, self.play_class) = (None, None, name, None); self.invalidate_play_batch(); self.play_pred_seq += 1; self.clear_stage_pred(false); self.clear_play_hover(); self.play_thresholds.per_class.clear(); self.play_thresholds.forget_model_cutoffs(); self.play_thresholds.clear_feedback(); self.play_profile.clear(); self.play_fetched_per_class.clear(); self.play_thresh_import_seq += 1; };
         /// Sets the global confidence threshold, invalidating mismatched batch work and refetching if needed.
@@ -545,36 +251,7 @@ impl FoloApp {
         pub fn pick_image(&mut self, window: &mut Window, cx: &mut Cx<'_>) => { self.prompt_play_paths( folo_ui::PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some("Open images".into()), }, "Can't open an image yet", window, cx, Self::open_play_paths, ); };
         pub(super) fn open_request(&mut self) -> OpenRequest => { self.play_open_seq += 1; let model = self.model_in_context(&self.route).map(|id| { let name = self.store.model(&id).map(|m| &m.name).or(self.deleted.get(&id)).unwrap_or(&id).clone(); (id, name) }); OpenRequest { ticket: self.play_open_seq, model } };
         pub(super) fn open_play_file(&mut self, path: PathBuf, req: OpenRequest, w: &mut Window, cx: &mut Cx<'_>,) => { if req.ticket != self.play_open_seq { return; } let name: SharedString = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default().into(); let read = cx.background_executor().spawn(async move { read_local_play_image(&path, name, None, true) }); self.open_decoding(req, read, w, cx); };
-    }
-
-    pub(super) fn open_decoding(
-        &mut self,
-        req: OpenRequest,
-        read: impl std::future::Future<Output = ApiResult<PlayImage>> + 'static,
-        w: &mut Window,
-        cx: &mut Cx<'_>,
-    ) {
-        self.play_load_seq += 1;
-        let (seq, handle) = (self.play_load_seq, w.window_handle());
-        self.play_loading = Some(None);
-        cx.spawn(async move |this, cx| {
-            let r = read.await;
-            handle
-                .update(cx, |_, w, cx| {
-                    this.update(cx, |this, cx| {
-                        if seq == this.play_load_seq {
-                            this.play_loading = None;
-                            this.open_answered(req, r, w, cx);
-                        }
-                        cx.notify();
-                    })
-                })
-                .ok();
-        })
-        .detach();
-    }
-
-    crate::impl_fns! {
+        pub(super) fn open_decoding(&mut self, req: OpenRequest, read: impl std::future::Future<Output = ApiResult<PlayImage>> + 'static, w: &mut Window, cx: &mut Cx<'_>,) => { self.play_load_seq += 1; let (seq, handle) = (self.play_load_seq, w.window_handle()); self.play_loading = Some(None); cx.spawn(async move |this, cx| { let r = read.await; handle .update(cx, |_, w, cx| { this.update(cx, |this, cx| { if seq == this.play_load_seq { this.play_loading = None; this.open_answered(req, r, w, cx); } cx.notify(); }) }) .ok(); }) .detach(); };
         fn open_answered(&mut self, req: OpenRequest, image: ApiResult<PlayImage>, w: &mut Window, cx: &mut Cx<'_>,) => { if req.ticket != self.play_open_seq { return; } let image = match image { Ok(image) => image, Err(e) => return self.toast_api_err(e, cx), }; if !self.check_open_request(&req, true, cx) { return; } self.navigate(Route::Playground, w, cx); self.apply_open_request_model(req.model); self.clear_play_batch(); self.set_play_image(image, cx); };
         pub(super) fn model_in_context(&self, route: &Route) -> Option<String> => match route { Route::Model(id) => self.store.model(id).is_none_or(is_detector).then(|| id.clone()), Route::Run(id) => self .store .run(id) .filter(|r| matches!(r.status, RunStatus::Completed | RunStatus::Stopped))? .model_id .clone(), _ => None, };
     }

@@ -15,25 +15,8 @@ crate::impl_fns! {
     pub fn route_label(route: &Route) -> Option<&str> => match route { Route::LabelJob(id) => Some(id), _ => None };
     fn cap_log_lines(lines: &mut Vec<LogLine>) => if let Some(drop_n) = lines.len().checked_sub(500).filter(|&n| n > 0) { lines.drain(..drop_n); };
     pub(crate) fn label_img_key(job_id: &str, image_id: &str, kind: ImgKind) -> ImgKey => ImgKey { dataset: format!("label:{job_id}"), image: image_id.to_string(), kind };
-}
-
-/// Merges `buffered` live SSE log lines onto `snapshot` without duplicating tail lines.
-pub(crate) fn merge_log_lines(snapshot: &mut Vec<LogLine>, buffered: Vec<LogLine>) {
-    if buffered.is_empty() {
-        return;
-    }
-    let eq = |a: &LogLine, b: &LogLine| a.t == b.t && a.level == b.level && a.message == b.message;
-    let tail = &snapshot[snapshot.len().saturating_sub(buffered.len().saturating_add(64))..];
-    if buffered.len() <= tail.len()
-        && tail.windows(buffered.len()).any(|w| w.iter().zip(&buffered).all(|(a, b)| eq(a, b)))
-    {
-        return;
-    }
-    let overlap = (1..=snapshot.len().min(buffered.len()))
-        .rev()
-        .find(|&k| snapshot[snapshot.len() - k..].iter().zip(&buffered[..k]).all(|(a, b)| eq(a, b)))
-        .unwrap_or(0);
-    snapshot.extend(buffered.into_iter().skip(overlap));
+    /// Merges `buffered` live SSE log lines onto `snapshot` without duplicating tail lines.
+    pub(crate) fn merge_log_lines(snapshot: &mut Vec<LogLine>, buffered: Vec<LogLine>) => { if buffered.is_empty() { return; } let eq = |a: &LogLine, b: &LogLine| a.t == b.t && a.level == b.level && a.message == b.message; let tail = &snapshot[snapshot.len().saturating_sub(buffered.len().saturating_add(64))..]; if buffered.len() <= tail.len() && tail.windows(buffered.len()).any(|w| w.iter().zip(&buffered).all(|(a, b)| eq(a, b))) { return; } let overlap = (1..=snapshot.len().min(buffered.len())) .rev() .find(|&k| snapshot[snapshot.len() - k..].iter().zip(&buffered[..k]).all(|(a, b)| eq(a, b))) .unwrap_or(0); snapshot.extend(buffered.into_iter().skip(overlap)); };
 }
 
 impl FoloApp {
@@ -119,42 +102,8 @@ impl FoloApp {
     crate::impl_fns! {
         /// Loads a job's images, logs, and agents.
         pub fn ensure_label_job(&mut self, id: &str, cx: &mut Cx<'_>) => { self.ensure_label_jobs(cx); if !self.label_on() { return; }; if self.label.images.get(id).is_none_or(|l| l.needs_fetch()) { self.label.images.insert(id.to_string(), Load::Loading); self.reload_label_images(id, cx); }; if self.label.logs.get(id).is_none_or(|l| l.needs_fetch()) { self.label.logs.insert(id.to_string(), Load::Loading); self.reload_label_logs(id, cx); } };
-    }
-
-    /// Reloads a job's log history in place, replaying any live log lines received while in flight.
-    pub fn reload_label_logs(&mut self, id: &str, cx: &mut Cx<'_>) {
-        if !self.label_on() || self.label.removed.contains(id) {
-            return;
-        }
-        self.label.logs_seq += 1;
-        let (seq, jid, key) = (self.label.logs_seq, id.to_string(), id.to_string());
-        self.label.logs_reqs.insert(key.clone(), seq);
-        self.label.pending_log_events.insert(key.clone(), Vec::new());
-        self.fetch_label(
-            cx,
-            move |api| api.label_logs(&jid),
-            move |this, r, _| {
-                if this.label.logs_reqs.get(&key) != Some(&seq) {
-                    return;
-                }
-                this.label.logs_reqs.remove(&key);
-                let buffered = this.label.pending_log_events.remove(&key).unwrap_or_default();
-                if this.label.removed.contains(&key) {
-                    return;
-                }
-                match r {
-                    Ok(mut res) => {
-                        merge_log_lines(&mut res.lines, buffered);
-                        cap_log_lines(&mut res.lines);
-                        this.label.logs.insert(key, Load::Ready(res.lines));
-                    }
-                    Err(e) if this.label.logs.get(&key).is_none_or(|l| l.ready().is_none()) => {
-                        this.label.logs.insert(key, Load::Failed(e));
-                    }
-                    Err(_) => {}
-                }
-            },
-        );
+        /// Reloads a job's log history in place, replaying any live log lines received while in flight.
+        pub fn reload_label_logs(&mut self, id: &str, cx: &mut Cx<'_>) => { if !self.label_on() || self.label.removed.contains(id) { return; } self.label.logs_seq += 1; let (seq, jid, key) = (self.label.logs_seq, id.to_string(), id.to_string()); self.label.logs_reqs.insert(key.clone(), seq); self.label.pending_log_events.insert(key.clone(), Vec::new()); self.fetch_label( cx, move |api| api.label_logs(&jid), move |this, r, _| { if this.label.logs_reqs.get(&key) != Some(&seq) { return; } this.label.logs_reqs.remove(&key); let buffered = this.label.pending_log_events.remove(&key).unwrap_or_default(); if this.label.removed.contains(&key) { return; } match r { Ok(mut res) => { merge_log_lines(&mut res.lines, buffered); cap_log_lines(&mut res.lines); this.label.logs.insert(key, Load::Ready(res.lines)); } Err(e) if this.label.logs.get(&key).is_none_or(|l| l.ready().is_none()) => { this.label.logs.insert(key, Load::Failed(e)); } Err(_) => {} } }, ); };
     }
 
     /// Loads every image of a labeling job (paging in chunks of 1,000, replaying live SSE events).
@@ -252,65 +201,14 @@ impl FoloApp {
         pub(crate) fn retry_label_pixels(&mut self, job_id: &str, image_id: &str, cx: &mut Cx<'_>) => { if !self.label.editor.is_for(job_id, image_id) || self.label.selected_image.as_deref() != Some(image_id) { return; } for kind in [ImgKind::Full, ImgKind::Thumb] { self.store.images_px.retry(&label_img_key(job_id, image_id, kind)); } cx.notify(); };
         /// Clears all labeling state (advancing `epoch` so in-flight callbacks cannot write stale state).
         pub fn clear_label(&mut self) => { let s = &self.label; self.label = LabelState { epoch: s.epoch + 1, jobs_seq: s.jobs_seq, form_seq: s.form_seq, images_seq: s.images_seq, logs_seq: s.logs_seq, mutating_seq: s.mutating_seq, starting_seq: s.starting_seq, ..LabelState::default() }; };
-    }
-
-    /// Resets transient per-job UI state when navigating between routes.
-    pub fn after_label_navigate(&mut self) {
-        let open_job = route_label(&self.route).map(str::to_string);
-        self.clear_box_selection();
-        let l = &mut self.label;
-        l.events.take_if(|(id, _)| Some(id.as_str()) != open_job.as_deref());
-        if open_job.is_none() {
-            l.sub_for = None;
-        }
-        (l.confirm_delete_job, l.confirm_delete_image, l.review_error, l.start_error) =
-            (None, None, None, None);
-        (l.selected_image, l.pending_advance, l.zoom, l.pan, l.scope) =
-            (None, None, 1.0, (0., 0.), LabelScope::Unlabeled);
-        l.editor.reset();
-        l.focus_edit_after_save = false;
-        l.new_job.take_if(|f| match &f.editing {
-            None => !matches!(self.route, Route::LabelJobs),
-            Some(job) => open_job.as_deref() != Some(&job.id),
-        });
-        l.add_folder.take_if(|f| open_job.as_deref() != Some(f.job.as_str()));
-        l.export_ds.take_if(|f| open_job.as_deref() != Some(f.job.as_str()));
-        match &self.route {
-            Route::LabelJobs => l.list_stale = true,
-            Route::LabelJob(id) => {
-                let jid = id.clone();
-                (l.img_filter, l.class_filter) = (LabelImageFilter::All, None);
-                self.reconcile_selected_label_image(&jid);
-            }
-            _ => {}
-        }
-    }
-
-    crate::impl_fns! {
+        /// Resets transient per-job UI state when navigating between routes.
+        pub fn after_label_navigate(&mut self) => { let open_job = route_label(&self.route).map(str::to_string); self.clear_box_selection(); let l = &mut self.label; l.events.take_if(|(id, _)| Some(id.as_str()) != open_job.as_deref()); if open_job.is_none() { l.sub_for = None; } (l.confirm_delete_job, l.confirm_delete_image, l.review_error, l.start_error) = (None, None, None, None); (l.selected_image, l.pending_advance, l.zoom, l.pan, l.scope) = (None, None, 1.0, (0., 0.), LabelScope::Unlabeled); l.editor.reset(); l.focus_edit_after_save = false; l.new_job.take_if(|f| match &f.editing { None => !matches!(self.route, Route::LabelJobs), Some(job) => open_job.as_deref() != Some(&job.id), }); l.add_folder.take_if(|f| open_job.as_deref() != Some(f.job.as_str())); l.export_ds.take_if(|f| open_job.as_deref() != Some(f.job.as_str())); match &self.route { Route::LabelJobs => l.list_stale = true, Route::LabelJob(id) => { let jid = id.clone(); (l.img_filter, l.class_filter) = (LabelImageFilter::All, None); self.reconcile_selected_label_image(&jid); } _ => {} } };
         pub(super) fn upsert_label_job(&mut self, job: LabelJob, from_event: bool) => { if self.label.removed.contains(&job.id) { return; }; if from_event { *self.label.job_event_seq.entry(job.id.clone()).or_insert(0) += 1; } self.prepare_label_class_update(&job); if let Some(list) = self.label.jobs.ready_mut() { if !from_event { self.label.jobs_seq += 1; } upsert_by_id(list, job, |j| j.id.as_str(), true); self.reconcile_label_class_filter(); } };
     }
 
     // A clean image can still have undo or redo snapshots with class indices that
     // no longer exist or have a new meaning. Appends preserve all previous indices.
-    fn prepare_label_class_update(&mut self, next: &LabelJob) {
-        if self.label.editor.job_id.as_ref() != Some(&next.id)
-            || self.label_job_by_id(&next.id).is_none_or(|old| next.classes.starts_with(&old.classes))
-        {
-            return;
-        }
-        let editor = &mut self.label.editor;
-        editor.clear_drag();
-        editor.undo.clear();
-        editor.redo.clear();
-        editor.draw_class = editor.clamped_draw_class(next.classes.len());
-        if editor.is_dirty() {
-            editor.changed_elsewhere = true;
-            self.label.review_error = Some(ApiError::new(
-                "label_classes_changed",
-                "Classes changed on the server. Check the class of each box before saving.",
-            ));
-        }
-    }
+    crate::impl_fns! { fn prepare_label_class_update(&mut self, next: &LabelJob) => { if self.label.editor.job_id.as_ref() != Some(&next.id) || self.label_job_by_id(&next.id).is_none_or(|old| next.classes.starts_with(&old.classes)) { return; } let editor = &mut self.label.editor; editor.clear_drag(); editor.undo.clear(); editor.redo.clear(); editor.draw_class = editor.clamped_draw_class(next.classes.len()); if editor.is_dirty() { editor.changed_elsewhere = true; self.label.review_error = Some(ApiError::new( "label_classes_changed", "Classes changed on the server. Check the class of each box before saving.", )); } }; }
 
     // Both a local save and a remote update can remove a class on an empty job.
     crate::impl_fns! {
@@ -415,30 +313,5 @@ impl FoloApp {
         changed
     }
 
-    fn subscribe_label(&mut self, id: String, cx: &mut Cx<'_>) {
-        self.label.subscribing = Some(id.clone());
-        self.label.sub_for = Some(id.clone());
-        let jid = id.clone();
-        self.fetch_label(
-            cx,
-            move |api| api.label_events(&jid),
-            move |this, r, cx| {
-                this.label.subscribing.take_if(|s| s == &id);
-                match r {
-                    Ok(sub) if route_label(&this.route) == Some(id.as_str()) => {
-                        this.label.events = Some((id.clone(), sub));
-                        this.reload_label_job_data(&id, cx);
-                    }
-                    Err(e) if e.code == "label_job_not_found" || e.status == Some(404) => {
-                        this.drop_label_job_cache(&id);
-                        if this.label.editor.job_id.as_deref() == Some(id.as_str()) {
-                            this.label.editor.reset();
-                        }
-                        this.refresh_label_jobs(cx);
-                    }
-                    _ => {}
-                }
-            },
-        );
-    }
+    crate::impl_fns! { fn subscribe_label(&mut self, id: String, cx: &mut Cx<'_>) => { self.label.subscribing = Some(id.clone()); self.label.sub_for = Some(id.clone()); let jid = id.clone(); self.fetch_label( cx, move |api| api.label_events(&jid), move |this, r, cx| { this.label.subscribing.take_if(|s| s == &id); match r { Ok(sub) if route_label(&this.route) == Some(id.as_str()) => { this.label.events = Some((id.clone(), sub)); this.reload_label_job_data(&id, cx); } Err(e) if e.code == "label_job_not_found" || e.status == Some(404) => { this.drop_label_job_cache(&id); if this.label.editor.job_id.as_deref() == Some(id.as_str()) { this.label.editor.reset(); } this.refresh_label_jobs(cx); } _ => {} } }, ); }; }
 }

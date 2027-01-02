@@ -256,58 +256,10 @@ impl App {
 
     // --- Windows ---
 
-    /// Opens a window whose root view `build_root_view` makes.
-    pub fn open_window<V: 'static + Render>(
-        &mut self,
-        options: WindowOptions,
-        build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
-    ) -> anyhow::Result<WindowHandle<V>> {
-        self.update(|cx| {
-            let id = WindowId(cx.next_window_id);
-            cx.next_window_id += 1;
-            let handle = WindowHandle::<V>::new(id);
-            cx.windows.insert(id, None);
-            match Window::new(handle.into(), options, cx) {
-                Ok(mut window) => {
-                    let root_view = build_root_view(&mut window, cx);
-                    window.root = Some(root_view.into());
-                    window.refresh();
-                    cx.windows.insert(id, Some(Box::new(window)));
-                    cx.window_order.push(id);
-                    Ok(handle)
-                }
-                Err(error) => {
-                    cx.windows.remove(&id);
-                    Err(error)
-                }
-            }
-        })
-    }
-
-    pub(crate) fn update_window_id<T>(
-        &mut self,
-        handle: AnyWindowHandle,
-        f: impl FnOnce(AnyView, &mut Window, &mut App) -> T,
-    ) -> anyhow::Result<T> {
-        self.update(|cx| {
-            let id = handle.id;
-            let slot = cx.windows.get_mut(&id).context("window not found")?;
-            let mut window = slot.take().ok_or_else(|| anyhow!("window {id:?} is already being updated"))?;
-            let Some(root_view) = window.root.clone() else {
-                cx.windows.insert(id, Some(window));
-                return Err(anyhow!("window {id:?} has no root view yet"));
-            };
-            let result = f(root_view, &mut window, cx);
-            if window.removed {
-                cx.finish_close_window(id, Some(window));
-            } else if let Some(slot) = cx.windows.get_mut(&id) {
-                *slot = Some(window);
-            }
-            Ok(result)
-        })
-    }
-
     crate::impl_fns! {
+        /// Opens a window whose root view `build_root_view` makes.
+        pub fn open_window[V: 'static + Render](&mut self, options: WindowOptions, build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V>,) -> anyhow::Result<WindowHandle<V>> => self.update(|cx| { let id = WindowId(cx.next_window_id); cx.next_window_id += 1; let handle = WindowHandle::<V>::new(id); cx.windows.insert(id, None); match Window::new(handle.into(), options, cx) { Ok(mut window) => { let root_view = build_root_view(&mut window, cx); window.root = Some(root_view.into()); window.refresh(); cx.windows.insert(id, Some(Box::new(window))); cx.window_order.push(id); Ok(handle) } Err(error) => { cx.windows.remove(&id); Err(error) } } });
+        pub(crate) fn update_window_id[T](&mut self, handle: AnyWindowHandle, f: impl FnOnce(AnyView, &mut Window, &mut App) -> T,) -> anyhow::Result<T> => self.update(|cx| { let id = handle.id; let slot = cx.windows.get_mut(&id).context("window not found")?; let mut window = slot.take().ok_or_else(|| anyhow!("window {id:?} is already being updated"))?; let Some(root_view) = window.root.clone() else { cx.windows.insert(id, Some(window)); return Err(anyhow!("window {id:?} has no root view yet")); }; let result = f(root_view, &mut window, cx); if window.removed { cx.finish_close_window(id, Some(window)); } else if let Some(slot) = cx.windows.get_mut(&id) { *slot = Some(window); } Ok(result) });
         fn finish_close_window(&mut self, id: WindowId, leased: Option<Box<Window>>) => { let removed = self.windows.remove(&id); self.window_order.retain(|w| *w != id); drop(leased); drop(removed); self.window_closed_observers.clone().retain(&(), |cb| { cb(self); true }); };
     }
 
@@ -329,23 +281,7 @@ impl App {
     crate::impl_fns! {
         /// Quits: runs the quit observers (waiting briefly for their futures), then stops the platform loop.
         pub fn quit(&mut self) => { if self.quitting { return; } self.quitting = true; self.update(|cx| cx.defer(App::shutdown)); };
-    }
-
-    fn shutdown(&mut self) {
-        let mut futures: Vec<_> =
-            self.quit_observers.remove(&()).into_iter().map(|mut on_quit| on_quit(self)).collect();
-        let windows: Vec<_> = self.windows.drain().collect();
-        self.window_order.clear();
-        drop(windows);
-
-        let all = std::future::poll_fn(move |cx| {
-            futures.retain_mut(|f| f.as_mut().poll(cx).is_pending());
-            if futures.is_empty() { Poll::Ready(()) } else { Poll::Pending }
-        });
-        if self.background_executor.block_with_timeout(SHUTDOWN_TIMEOUT, all).is_none() {
-            eprintln!("folo-ui: timed out waiting for on_app_quit");
-        }
-        self.platform.quit();
+        fn shutdown(&mut self) => { let mut futures: Vec<_> = self.quit_observers.remove(&()).into_iter().map(|mut on_quit| on_quit(self)).collect(); let windows: Vec<_> = self.windows.drain().collect(); self.window_order.clear(); drop(windows); let all = std::future::poll_fn(move |cx| { futures.retain_mut(|f| f.as_mut().poll(cx).is_pending()); if futures.is_empty() { Poll::Ready(()) } else { Poll::Pending } }); if self.background_executor.block_with_timeout(SHUTDOWN_TIMEOUT, all).is_none() { eprintln!("folo-ui: timed out waiting for on_app_quit"); } self.platform.quit(); };
     }
 }
 
@@ -433,17 +369,7 @@ pub(crate) mod trace {
         fn once(done: &AtomicBool, label: &str) => if enabled() && !done.swap(true, Ordering::Relaxed) { eprintln!("{label} {:.1}", since_process_start_ms()); };
         pub(crate) fn mark_start() -> Instant => crate::platform::services::mark_process_start();
         fn since_process_start_ms() -> f64 => crate::platform::services::process_age().unwrap_or_else(|| mark_start().elapsed()).as_secs_f64() * 1000.0;
-    }
-
-    /// Prints `first-frame` once, and flushes any labels left by [`trace_at_next_frame`].
-    pub fn frame_presented() {
-        static DONE: AtomicBool = AtomicBool::new(false);
-        once(&DONE, "first-frame");
-        if enabled() {
-            let labels = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
-            for label in labels {
-                eprintln!("{label} {:.1}", since_process_start_ms());
-            }
-        }
+        /// Prints `first-frame` once, and flushes any labels left by [`trace_at_next_frame`].
+        pub fn frame_presented() => { static DONE: AtomicBool = AtomicBool::new(false); once(&DONE, "first-frame"); if enabled() { let labels = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner())); for label in labels { eprintln!("{label} {:.1}", since_process_start_ms()); } } };
     }
 }

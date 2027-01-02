@@ -13,13 +13,7 @@ crate::impl_fns! {
     pub(super) fn resolve_disabled(n: usize, disabled: &[Option<SharedString>],) -> (Vec<Option<SharedString>>, Vec<usize>) => { let off: Vec<Option<SharedString>> = (0..n).map(|i| disabled.get(i).cloned().flatten()).collect(); let usable: Vec<usize> = (0..n).filter(|&i| off[i].is_none()).collect(); (off, usable) };
 }
 
-#[derive(Default)]
-pub struct SelectTypeahead {
-    query: String,
-    last: Option<Instant>,
-    menu: Option<&'static str>,
-    scroll_anchor: Option<Option<folo_ui::Pixels>>,
-}
+crate::pub_structs! { #[derive(Default)] pub struct SelectTypeahead { query: String, last: Option<Instant>, menu: Option<&'static str>, scroll_anchor: Option<Option<folo_ui::Pixels>>, } }
 
 const TYPEAHEAD_WINDOW: Duration = Duration::from_millis(800);
 const MENU_MIN_W: f32 = 300.;
@@ -99,48 +93,10 @@ impl FoloApp {
         pub(crate) fn close_menus(&mut self) -> bool => { let was_open = self.menu_open.is_some() || self.export_open; if was_open { self.menu_open = None; self.menu_trigger.set(None); self.menu_typeahead.clear(); self.menu_typeahead.reset_scroll_anchor(); self.export_open = false; } was_open };
         fn set_select_menu(&mut self, open: Option<&'static str>, initial_hl: usize) => { self.menu_open = open; self.menu_trigger.set(None); self.menu_typeahead.reset_scroll_anchor(); if open.is_some() { self.export_open = false; } self.menu_hl = initial_hl; self.menu_typeahead.clear(); self.menu_scroll.scroll_to_item(initial_hl); };
         pub(crate) fn menu_scroll_handle(&self) -> Option<folo_ui::ScrollHandle> => if self.new_run.is_some() || self.register.is_some() || self.synth.is_some() || self.cloud.connect.is_some() { Some(self.dialog_scroll.clone()) } else if self.modal_open() || (matches!(self.route, crate::app::Route::Dataset(_)) && self.ds_tab == crate::app::DsTab::Images) { None } else if self.route == crate::app::Route::Playground { Some(self.play_side_scroll.clone()) } else { Some(self.page_scroll.clone()) };
-    }
-
-    /// Reveal the trigger before anchoring an open select or model export menu to it.
-    pub(crate) fn menu_anchor(&self) -> folo_ui::Canvas<()> {
-        let (cell, scroll_handle) = (self.menu_trigger.clone(), self.menu_scroll_handle());
-        folo_ui::canvas(
-            move |b, window, _| {
-                if cell.get().is_none()
-                    && let Some(h) = &scroll_handle
-                {
-                    let vp = h.bounds();
-                    if vp.size.height > px(0.)
-                        && (b.top() < vp.top() || b.bottom() > vp.bottom())
-                        && crate::app::reveal_bounds_in_scroll(b, h, window)
-                    {
-                        return;
-                    }
-                }
-                if cell.get() != Some(b) {
-                    cell.set(Some(b));
-                    window.request_animation_frame();
-                }
-            },
-            |_, _, _, _| {},
-        )
-        .inset_fill()
-    }
-
-    /// Prefer the space below the trigger when the menu fits or both sides have equal room.
-    pub(crate) fn menu_placement(&self, window: &Window, open: bool, want: f32) -> (bool, f32) {
-        let Some(b) = self.menu_trigger.get().filter(|_| open) else {
-            return (false, 288.);
-        };
-        let top_edge =
-            self.menu_clip_bounds().map_or(tsize::TOPBAR, |c| f32::from(c.top()).max(tsize::TOPBAR)) + 12.;
-        let below = (f32::from(window.viewport_size().height) - f32::from(b.bottom()) - 12.).max(0.);
-        let above = (f32::from(b.top()) - top_edge).max(0.);
-        let up = below < want && above > below;
-        (up, if up { above } else { below }.min(288.))
-    }
-
-    crate::impl_fns! {
+        /// Reveal the trigger before anchoring an open select or model export menu to it.
+        pub(crate) fn menu_anchor(&self) -> folo_ui::Canvas<()> => { let (cell, scroll_handle) = (self.menu_trigger.clone(), self.menu_scroll_handle()); folo_ui::canvas( move |b, window, _| { if cell.get().is_none() && let Some(h) = &scroll_handle { let vp = h.bounds(); if vp.size.height > px(0.) && (b.top() < vp.top() || b.bottom() > vp.bottom()) && crate::app::reveal_bounds_in_scroll(b, h, window) { return; } }; if cell.get() != Some(b) { cell.set(Some(b)); window.request_animation_frame(); } }, |_, _, _, _| {}, ) .inset_fill() };
+        /// Prefer the space below the trigger when the menu fits or both sides have equal room.
+        pub(crate) fn menu_placement(&self, window: &Window, open: bool, want: f32) -> (bool, f32) => { let Some(b) = self.menu_trigger.get().filter(|_| open) else { return (false, 288.); }; let top_edge = self.menu_clip_bounds().map_or(tsize::TOPBAR, |c| f32::from(c.top()).max(tsize::TOPBAR)) + 12.; let below = (f32::from(window.viewport_size().height) - f32::from(b.bottom()) - 12.).max(0.); let above = (f32::from(b.top()) - top_edge).max(0.); let up = below < want && above > below; (up, if up { above } else { below }.min(288.)) };
         /// Advance through enabled choices without wrapping. A disabled current row can sit
         /// between choices, so arrows use its neighbours and pages use the insertion position.
         pub(crate) fn menu_step(usable: &[usize], i: usize, delta: isize) -> usize => { if usable.is_empty() { return i; } let last = usable.len() - 1; let pos = match usable.binary_search(&i) { Ok(p) => p, Err(p) if delta == 1 => return usable.get(p).copied().unwrap_or(i), Err(p) if delta == -1 => return p.checked_sub(1).map_or(i, |j| usable[j]), Err(p) => p.min(last), }; usable[pos.saturating_add_signed(delta).min(last)] };

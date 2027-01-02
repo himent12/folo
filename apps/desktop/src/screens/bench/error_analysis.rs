@@ -70,11 +70,9 @@ impl EntryImageOrder {
     }
 }
 
-/// Per-detection classification after greedy same-class IoU ≥ 0.50 matching.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum DetMatch {
-    Tp { gt_index: usize, iou: f32 },
-    Fp { best_same_class_iou: f32 },
+crate::pub_enums! {
+    /// Per-detection classification after greedy same-class IoU ≥ 0.50 matching.
+    #[derive(Clone, Copy, Debug, PartialEq)] pub enum DetMatch { Tp { gt_index: usize, iou: f32 }, Fp { best_same_class_iou: f32 }, }
 }
 
 impl DetMatch {
@@ -103,13 +101,9 @@ impl ImageErrorStats {
     }
 }
 
-/// Counts of loaded images matching each filter chip.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct FilterCounts {
-    pub all: usize,
-    pub missed_gt: usize,
-    pub false_positives: usize,
-    pub has_errors: usize,
+crate::pub_structs! {
+    /// Counts of loaded images matching each filter chip.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] pub struct FilterCounts { pub all: usize, pub missed_gt: usize, pub false_positives: usize, pub has_errors: usize, }
 }
 
 impl FilterCounts {
@@ -121,24 +115,9 @@ impl FilterCounts {
 crate::impl_fns! {
     #[inline]
     fn valid_box(x1: f32, y1: f32, x2: f32, y2: f32) -> bool => x1.is_finite() && y1.is_finite() && x2.is_finite() && y2.is_finite() && x2 > x1 && y2 > y1;
-}
-
-/// Axis-aligned Intersection-over-Union in `f64` matching `folo-bench::score::iou_with_areas`.
-/// Returns `0.0` if any coordinate is non-finite or either box has non-positive area.
-pub fn box_iou(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> f64 {
-    if !valid_box(a.0, a.1, a.2, a.3) || !valid_box(b.0, b.1, b.2, b.3) {
-        return 0.0;
-    }
-    let w = (a.2 as f64).min(b.2 as f64) - (a.0 as f64).max(b.0 as f64);
-    let h = (a.3 as f64).min(b.3 as f64) - (a.1 as f64).max(b.1 as f64);
-    if w <= 0.0 || h <= 0.0 {
-        return 0.0;
-    }
-    let inter = w * h;
-    let union = (a.2 as f64 - a.0 as f64) * (a.3 as f64 - a.1 as f64)
-        + (b.2 as f64 - b.0 as f64) * (b.3 as f64 - b.1 as f64)
-        - inter;
-    if union <= 0.0 || !union.is_finite() { 0.0 } else { (inter / union).clamp(0.0, 1.0) }
+    /// Axis-aligned Intersection-over-Union in `f64` matching `folo-bench::score::iou_with_areas`.
+    /// Returns `0.0` if any coordinate is non-finite or either box has non-positive area.
+    pub fn box_iou(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> f64 => { if !valid_box(a.0, a.1, a.2, a.3) || !valid_box(b.0, b.1, b.2, b.3) { return 0.0; } let w = (a.2 as f64).min(b.2 as f64) - (a.0 as f64).max(b.0 as f64); let h = (a.3 as f64).min(b.3 as f64) - (a.1 as f64).max(b.1 as f64); if w <= 0.0 || h <= 0.0 { return 0.0; } let inter = w * h; let union = (a.2 as f64 - a.0 as f64) * (a.3 as f64 - a.1 as f64) + (b.2 as f64 - b.0 as f64) * (b.3 as f64 - b.1 as f64) - inter; if union <= 0.0 || !union.is_finite() { 0.0 } else { (inter / union).clamp(0.0, 1.0) } };
 }
 
 /// Classifies every detection (TP/FP) and ground-truth box (matched/FN) using greedy
@@ -229,35 +208,8 @@ crate::impl_fns! {
     /// Filters and sorts loaded entry images according to `filter` and `order`.
     #[cfg(test)]
     pub fn filter_and_sort_entry_images(images: &[BenchEntryImage], filter: EntryImageFilter, order: EntryImageOrder) -> Vec<(usize, &BenchEntryImage, ImageErrorStats)> => filter_and_sort_analyzed(images.iter().enumerate().map(|(i, im)| (i, im, analyze_entry_image(im))).collect(), filter, order);
-}
-
-/// Filters and sorts already-analyzed entry images according to `filter` and `order`.
-pub fn filter_and_sort_analyzed(
-    analyzed: Vec<(usize, &BenchEntryImage, ImageErrorStats)>,
-    filter: EntryImageFilter,
-    order: EntryImageOrder,
-) -> Vec<(usize, &BenchEntryImage, ImageErrorStats)> {
-    let mut out: Vec<_> = analyzed.into_iter().filter(|(_, _, st)| filter.matches(st)).collect();
-    match order {
-        EntryImageOrder::InOrder => {}
-        EntryImageOrder::MostErrors => {
-            out.sort_by_key(|a| (Reverse(a.2.total_errors()), Reverse(a.2.fn_count), a.0))
-        }
-        EntryImageOrder::MostFn => {
-            out.sort_by_key(|a| (Reverse(a.2.fn_count), Reverse(a.2.total_errors()), a.0))
-        }
-        EntryImageOrder::MostFp => out.sort_by_key(|a| (Reverse(a.2.fp), Reverse(a.2.total_errors()), a.0)),
-        EntryImageOrder::LowestIou => {
-            let key = |st: &ImageErrorStats| st.mean_iou.unwrap_or(if st.has_errors() { 0.0 } else { 2.0 });
-            out.sort_by(|a, b| {
-                key(&a.2)
-                    .total_cmp(&key(&b.2))
-                    .then_with(|| b.2.total_errors().cmp(&a.2.total_errors()))
-                    .then_with(|| a.0.cmp(&b.0))
-            });
-        }
-    }
-    out
+    /// Filters and sorts already-analyzed entry images according to `filter` and `order`.
+    pub fn filter_and_sort_analyzed(analyzed: Vec<(usize, &BenchEntryImage, ImageErrorStats)>, filter: EntryImageFilter, order: EntryImageOrder,) -> Vec<(usize, &BenchEntryImage, ImageErrorStats)> => { let mut out: Vec<_> = analyzed.into_iter().filter(|(_, _, st)| filter.matches(st)).collect(); match order { EntryImageOrder::InOrder => {} EntryImageOrder::MostErrors => { out.sort_by_key(|a| (Reverse(a.2.total_errors()), Reverse(a.2.fn_count), a.0)) } EntryImageOrder::MostFn => { out.sort_by_key(|a| (Reverse(a.2.fn_count), Reverse(a.2.total_errors()), a.0)) } EntryImageOrder::MostFp => out.sort_by_key(|a| (Reverse(a.2.fp), Reverse(a.2.total_errors()), a.0)), EntryImageOrder::LowestIou => { let key = |st: &ImageErrorStats| st.mean_iou.unwrap_or(if st.has_errors() { 0.0 } else { 2.0 }); out.sort_by(|a, b| { key(&a.2) .total_cmp(&key(&b.2)) .then_with(|| b.2.total_errors().cmp(&a.2.total_errors())) .then_with(|| a.0.cmp(&b.0)) }); } } out };
 }
 
 #[cfg(test)]

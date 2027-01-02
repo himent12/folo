@@ -13,22 +13,11 @@ use super::box_class_name;
 use crate::api::{Model, PredictResponse, ScoredBox, Timing};
 use crate::store::{Load, is_detector};
 
-/// Active inspection tab in the Playground side rail while Compare A/B is enabled.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum CompareSideTab {
-    #[default]
-    Summary,
-    ModelA,
-    ModelB,
-}
-
-/// Per-class presence bucket in Compare A/B when both models have fresh predictions.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CompareClassStatus {
-    Both,
-    OnlyA,
-    OnlyB,
+crate::pub_enums! {
+    /// Active inspection tab in the Playground side rail while Compare A/B is enabled.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)] pub enum CompareSideTab { #[default] Summary, ModelA, ModelB, }
+    /// Per-class presence bucket in Compare A/B when both models have fresh predictions.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize)] #[serde(rename_all = "snake_case")] pub enum CompareClassStatus { Both, OnlyA, OnlyB, }
 }
 
 impl CompareClassStatus {
@@ -37,14 +26,9 @@ impl CompareClassStatus {
     }
 }
 
-/// Filter over the Compare A/B per-class diff table (`All`, `Both`, `Only A`, `Only B`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum CompareClassFilter {
-    #[default]
-    All,
-    Both,
-    OnlyA,
-    OnlyB,
+crate::pub_enums! {
+    /// Filter over the Compare A/B per-class diff table (`All`, `Both`, `Only A`, `Only B`).
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)] pub enum CompareClassFilter { #[default] All, Both, OnlyA, OnlyB, }
 }
 
 /// Completed prediction request parameters so stale cached results are never reused or exported.
@@ -106,21 +90,9 @@ impl PlayCompareState {
     }
 }
 
-/// Per-class detection comparison row matched by class name.
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
-pub struct CompareClassRow {
-    pub name: String,
-    #[serde(skip)]
-    pub color_class: u32,
-    pub count_a: Option<usize>,
-    pub count_b: Option<usize>,
-    pub delta: Option<isize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub status: Option<CompareClassStatus>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mean_score_a: Option<f32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mean_score_b: Option<f32>,
+crate::pub_structs! {
+    /// Per-class detection comparison row matched by class name.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize)] pub struct CompareClassRow { pub name: String, #[serde(skip)] pub color_class: u32, pub count_a: Option<usize>, pub count_b: Option<usize>, pub delta: Option<isize>, #[serde(skip_serializing_if = "Option::is_none")] pub status: Option<CompareClassStatus>, #[serde(skip_serializing_if = "Option::is_none")] pub mean_score_a: Option<f32>, #[serde(skip_serializing_if = "Option::is_none")] pub mean_score_b: Option<f32>, }
 }
 
 /// Concise A vs B comparison summary: counts, latencies, speedup, and shared/unique classes.
@@ -162,12 +134,7 @@ pub fn summarize_comparison(
     pred_b: Option<&PredictResponse>,
 ) -> CompareSummary {
     let (has_a, has_b) = (pred_a.is_some() && boxes_a.is_some(), pred_b.is_some() && boxes_b.is_some());
-    #[derive(Default)]
-    struct SideAcc {
-        count: usize,
-        sum: f64,
-        fin: usize,
-    }
+    crate::pub_structs! { #[derive(Default)] struct SideAcc { count: usize, sum: f64, fin: usize, } }
     let mut by_name: BTreeMap<String, (u32, [SideAcc; 2])> = BTreeMap::new();
     for (side, boxes) in [(0, boxes_a.filter(|_| has_a)), (1, boxes_b.filter(|_| has_b))] {
         for b in boxes.into_iter().flatten() {
@@ -279,11 +246,9 @@ pub fn format_latency_comparison(summary: &CompareSummary) -> String {
     }
 }
 
-/// Two-line Compare PNG pane caption: model identity (`title`) and count/timing (`meta`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ComparePaneCaption {
-    pub title: String,
-    pub meta: String,
+crate::pub_structs! {
+    /// Two-line Compare PNG pane caption: model identity (`title`) and count/timing (`meta`).
+    #[derive(Clone, Debug, PartialEq, Eq)] pub struct ComparePaneCaption { pub title: String, pub meta: String, }
 }
 
 impl ComparePaneCaption {
@@ -293,37 +258,14 @@ impl ComparePaneCaption {
     }
 }
 
-/// Structured title and metric caption lines for Compare PNG export headers.
-pub fn compare_pane_caption_parts(
-    side: &str,
-    model_name: &str,
-    count: Option<usize>,
-    total_ms: Option<f64>,
-    cold: bool,
-) -> ComparePaneCaption {
-    let meta = match count {
-        None => "unavailable".into(),
-        Some(n) => {
-            let det = if n == 1 { "1 box".into() } else { format!("{n} boxes") };
-            match total_ms.filter(|ms| ms.is_finite()) {
-                Some(ms) if cold => format!("{det} · {ms:.1} ms (cold)"),
-                Some(ms) => format!("{det} · {ms:.1} ms"),
-                None => det,
-            }
-        }
-    };
-    ComparePaneCaption { title: format!("{side} · {model_name}"), meta }
+crate::impl_fns! {
+    /// Structured title and metric caption lines for Compare PNG export headers.
+    pub fn compare_pane_caption_parts(side: &str, model_name: &str, count: Option<usize>, total_ms: Option<f64>, cold: bool,) -> ComparePaneCaption => { let meta = match count { None => "unavailable".into(), Some(n) => { let det = if n == 1 { "1 box".into() } else { format!("{n} boxes") }; match total_ms.filter(|ms| ms.is_finite()) { Some(ms) if cold => format!("{det} · {ms:.1} ms (cold)"), Some(ms) => format!("{det} · {ms:.1} ms"), None => det, } } }; ComparePaneCaption { title: format!("{side} · {model_name}"), meta } };
 }
 
-/// Side payload for structured Compare JSON export.
-pub struct CompareSideExport<'a> {
-    pub truncated: bool,
-    pub model: &'a str,
-    pub model_id: &'a str,
-    pub iou: Option<f32>,
-    pub per_class_conf: Option<&'a BTreeMap<u32, f32>>,
-    pub pred: &'a PredictResponse,
-    pub boxes: &'a [&'a ScoredBox],
+crate::pub_structs! {
+    /// Side payload for structured Compare JSON export.
+    pub struct CompareSideExport['a] { pub truncated: bool, pub model: &'a str, pub model_id: &'a str, pub iou: Option<f32>, pub per_class_conf: Option<&'a BTreeMap<u32, f32>>, pub pred: &'a PredictResponse, pub boxes: &'a [&'a ScoredBox], }
 }
 
 /// Formats Compare A/B predictions and delta summary as pretty-printed JSON.
@@ -340,23 +282,10 @@ pub fn compare_detections_json(
     a: Option<&CompareSideExport<'_>>,
     b: Option<&CompareSideExport<'_>>,
 ) -> anyhow::Result<String> {
-    #[derive(serde::Serialize)]
-    struct ImageDims {
-        width: u32,
-        height: u32,
-    }
-    #[derive(serde::Serialize)]
-    struct ClassDiffCounts {
-        both: usize,
-        only_a: usize,
-        only_b: usize,
-    }
-    #[derive(serde::Serialize)]
-    struct SummaryExport<'a> {
-        #[serde(flatten)]
-        summary: &'a CompareSummary,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        class_diff: Option<ClassDiffCounts>,
+    crate::pub_structs! {
+        #[derive(serde::Serialize)] struct ImageDims { width: u32, height: u32, }
+        #[derive(serde::Serialize)] struct ClassDiffCounts { both: usize, only_a: usize, only_b: usize, }
+        #[derive(serde::Serialize)] struct SummaryExport['a] { #[serde(flatten)] summary: &'a CompareSummary, #[serde(skip_serializing_if = "Option::is_none")] class_diff: Option<ClassDiffCounts>, }
     }
     #[derive(serde::Serialize)]
     struct SideJson<'a> {
@@ -375,33 +304,8 @@ pub fn compare_detections_json(
         truncated: bool,
         detections: &'a [&'a ScoredBox],
     }
-    #[derive(serde::Serialize)]
-    struct CompareExport<'a> {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        inference: Option<super::inference::Enhancement>,
-        mode: &'static str,
-        image: &'a str,
-        image_size: ImageDims,
-        #[serde(flatten)]
-        filter: super::PlayExportFilter<'a>,
-        comparison: SummaryExport<'a>,
-        a: Option<SideJson<'a>>,
-        b: Option<SideJson<'a>>,
-    }
-    fn to_side<'a>(s: &CompareSideExport<'a>) -> SideJson<'a> {
-        SideJson {
-            model: s.model,
-            model_id: s.model_id,
-            iou: s.iou,
-            per_class_conf: s.per_class_conf.filter(|m| !m.is_empty()),
-            effective: s.pred.effective.as_deref(),
-            device: &s.pred.device,
-            cold: s.pred.cold,
-            timing: &s.pred.timing,
-            truncated: s.truncated,
-            detections: s.boxes,
-        }
-    }
+    crate::pub_structs! { #[derive(serde::Serialize)] struct CompareExport['a] { #[serde(skip_serializing_if = "Option::is_none")] inference: Option<super::inference::Enhancement>, mode: &'static str, image: &'a str, image_size: ImageDims, #[serde(flatten)] filter: super::PlayExportFilter<'a>, comparison: SummaryExport<'a>, a: Option<SideJson<'a>>, b: Option<SideJson<'a>>, } }
+    crate::impl_fns! { fn to_side['a](s: &CompareSideExport<'a>) -> SideJson<'a> => SideJson { model: s.model, model_id: s.model_id, iou: s.iou, per_class_conf: s.per_class_conf.filter(|m| !m.is_empty()), effective: s.pred.effective.as_deref(), device: &s.pred.device, cold: s.pred.cold, timing: &s.pred.timing, truncated: s.truncated, detections: s.boxes, }; }
 
     Ok(serde_json::to_string_pretty(&CompareExport {
         inference,

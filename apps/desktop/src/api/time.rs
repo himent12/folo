@@ -3,30 +3,8 @@
 crate::impl_fns! {
     fn days_from_civil(y: i64, m: i64, d: i64) -> i64 => { let y = if m <= 2 { y - 1 } else { y }; let era = y.div_euclid(400); let yoe = y - era * 400; let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1; era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468 };
     fn civil_from_days(z: i64) -> (i64, i64, i64) => { let z = z + 719_468; let era = z.div_euclid(146_097); let doe = z - era * 146_097; let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); let mp = (5 * doy + 2) / 153; let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 }); (yoe + era * 400 + i64::from(m <= 2), m, d) };
-}
-
-/// Parse `YYYY-MM-DDTHH:MM:SS[.fff](Z|±HH:MM)` to Unix seconds.
-pub fn parse(s: &str) -> Option<i64> {
-    if s.len() < 19 {
-        return None;
-    }
-    let n = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
-    let (y, mo, d, h, mi, se) = (n(0..4)?, n(5..7)?, n(8..10)?, n(11..13)?, n(14..16)?, n(17..19)?);
-    let mut rest = &s[19..];
-    if let Some(r) = rest.strip_prefix('.') {
-        rest = r.trim_start_matches(|c: char| c.is_ascii_digit());
-    }
-    let offset = match rest {
-        "Z" | "z" | "" => 0,
-        _ => {
-            let sign = if rest.starts_with('-') { -1 } else { 1 };
-            sign * (rest.get(1..3)?.parse::<i64>().ok()? * 3600 + rest.get(4..6)?.parse::<i64>().ok()? * 60)
-        }
-    };
-    Some(days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + se - offset)
-}
-
-crate::impl_fns! {
+    /// Parse `YYYY-MM-DDTHH:MM:SS[.fff](Z|±HH:MM)` to Unix seconds.
+    pub fn parse(s: &str) -> Option<i64> => { if s.len() < 19 { return None; } let n = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok(); let (y, mo, d, h, mi, se) = (n(0..4)?, n(5..7)?, n(8..10)?, n(11..13)?, n(14..16)?, n(17..19)?); let mut rest = &s[19..]; if let Some(r) = rest.strip_prefix('.') { rest = r.trim_start_matches(|c: char| c.is_ascii_digit()); } let offset = match rest { "Z" | "z" | "" => 0, _ => { let sign = if rest.starts_with('-') { -1 } else { 1 }; sign * (rest.get(1..3)?.parse::<i64>().ok()? * 3600 + rest.get(4..6)?.parse::<i64>().ok()? * 60) } }; Some(days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + se - offset) };
     fn ymd_hms(t: i64) -> (i64, i64, i64, i64, i64, i64) => { let (y, m, d) = civil_from_days(t.div_euclid(86_400)); let s = t.rem_euclid(86_400); (y, m, d, s / 3600, s / 60 % 60, s % 60) };
     pub fn format(t: i64) -> String => { let (y, m, d, h, mi, s) = ymd_hms(t); format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z") };
     /// Clock time `HH:MM:SS` (UTC).
@@ -76,13 +54,7 @@ fn local_offset_at(t: i64) -> i64 {
     type TimeT = c_long;
     #[cfg(all(target_env = "musl", target_pointer_width = "32"))]
     type TimeT = i64;
-    #[repr(C)]
-    #[allow(dead_code)]
-    struct Tm {
-        fields: [c_int; 9],
-        gmtoff: c_long,
-        zone: *const c_char,
-    }
+    crate::pub_structs! { #[repr(C)] #[allow(dead_code)] struct Tm { fields: [c_int; 9], gmtoff: c_long, zone: *const c_char, } }
     unsafe extern "C" {
         fn localtime_r(t: *const TimeT, out: *mut Tm) -> *mut Tm;
     }

@@ -127,13 +127,7 @@ impl FontFeatures {
 }
 
 impl Debug for FontFeatures {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let mut debug = f.debug_struct("FontFeatures");
-        for (tag, value) in self.tag_value_list() {
-            debug.field(tag, value);
-        }
-        debug.finish()
-    }
+    crate::impl_fns! { fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result => { let mut debug = f.debug_struct("FontFeatures"); for (tag, value) in self.tag_value_list() { debug.field(tag, value); } debug.finish() }; }
 }
 
 /// The fallback fonts that can be configured for a given font (family names).
@@ -164,14 +158,9 @@ pub struct Font {
     pub style: FontStyle,
 }
 
-/// Borrowed lookup key for `Font` (avoids cloning `SharedString` and `Arc` fields on cache hits).
-#[derive(Copy, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct FontKeyRef<'a> {
-    pub(crate) family: &'a str,
-    pub(crate) features: &'a FontFeatures,
-    pub(crate) fallbacks: Option<&'a FontFallbacks>,
-    pub(crate) weight: FontWeight,
-    pub(crate) style: FontStyle,
+crate::pub_structs! {
+    /// Borrowed lookup key for `Font` (avoids cloning `SharedString` and `Arc` fields on cache hits).
+    #[derive(Copy, Clone, PartialEq, Eq, Hash)] pub(crate) struct FontKeyRef['a] { pub(crate) family: &'a str, pub(crate) features: &'a FontFeatures, pub(crate) fallbacks: Option<&'a FontFallbacks>, pub(crate) weight: FontWeight, pub(crate) style: FontStyle, }
 }
 
 impl FontKeyRef<'_> {

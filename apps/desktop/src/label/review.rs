@@ -40,35 +40,9 @@ pub fn duplicate_box_coords(orig: BBox, img_w: f32, img_h: f32) -> Option<BBox> 
 
 crate::impl_fns! {
     fn boxes_near_duplicate(a: BBox, b: BBox) -> bool => a.class == b.class && [a.x1 - b.x1, a.y1 - b.y1, a.x2 - b.x2, a.y2 - b.y2].iter().all(|d| d.abs() <= DUP_TOLERANCE_PX);
-}
-
-/// Scales `src_boxes` from `src_dims` to `dst_dims`, clamps them to image bounds, drops boxes
-/// smaller than `MIN_BOX_PX` or with out-of-range classes, and skips exact duplicates.
-pub fn copy_scaled_boxes(
-    src_boxes: &[BBox],
-    src_dims: (u32, u32),
-    dst_dims: (u32, u32),
-    existing: &[BBox],
-    num_classes: usize,
-) -> Vec<BBox> {
-    let (dw, dh) = (dst_dims.0.max(1) as f32, dst_dims.1.max(1) as f32);
-    let sx = if src_dims.0 == dst_dims.0 { 1.0 } else { dw / src_dims.0.max(1) as f32 };
-    let sy = if src_dims.1 == dst_dims.1 { 1.0 } else { dh / src_dims.1.max(1) as f32 };
-    let mut added = Vec::new();
-    for &b in src_boxes {
-        if num_classes > 0 && (b.class as usize) >= num_classes {
-            continue;
-        }
-        let Some((x1, y1, x2, y2)) = clamp_box_coords((b.x1 * sx, b.y1 * sy), (b.x2 * sx, b.y2 * sy), dw, dh)
-        else {
-            continue;
-        };
-        let cand = BBox { class: b.class, x1, y1, x2, y2 };
-        if !existing.iter().chain(&added).any(|&e| boxes_near_duplicate(e, cand)) {
-            added.push(cand);
-        }
-    }
-    added
+    /// Scales `src_boxes` from `src_dims` to `dst_dims`, clamps them to image bounds, drops boxes
+    /// smaller than `MIN_BOX_PX` or with out-of-range classes, and skips exact duplicates.
+    pub fn copy_scaled_boxes(src_boxes: &[BBox], src_dims: (u32, u32), dst_dims: (u32, u32), existing: &[BBox], num_classes: usize,) -> Vec<BBox> => { let (dw, dh) = (dst_dims.0.max(1) as f32, dst_dims.1.max(1) as f32); let sx = if src_dims.0 == dst_dims.0 { 1.0 } else { dw / src_dims.0.max(1) as f32 }; let sy = if src_dims.1 == dst_dims.1 { 1.0 } else { dh / src_dims.1.max(1) as f32 }; let mut added = Vec::new(); for &b in src_boxes { if num_classes > 0 && (b.class as usize) >= num_classes { continue; } let Some((x1, y1, x2, y2)) = clamp_box_coords((b.x1 * sx, b.y1 * sy), (b.x2 * sx, b.y2 * sy), dw, dh) else { continue; }; let cand = BBox { class: b.class, x1, y1, x2, y2 }; if !existing.iter().chain(&added).any(|&e| boxes_near_duplicate(e, cand)) { added.push(cand); } } added };
 }
 
 impl FoloApp {
@@ -106,93 +80,13 @@ impl FoloApp {
         fn dispatch_label_switch(&mut self, job_id: &str, switch: PendingImageSwitch, cx: &mut Cx<'_>) => if self.label.editor.is_dirty() { self.label.editor.pending_switch = Some(switch); cx.notify(); } else { self.execute_pending_label_switch(job_id, switch, cx); };
         fn apply_label_history(&mut self, job_id: &str, image_id: &str, undo: bool, cx: &mut Cx<'_>) => if self.prepare_editable_image(job_id, image_id, cx).is_some() && if undo { self.label.editor.undo() } else { self.label.editor.redo() } { self.clear_selection_and_notify(cx); };
         pub(super) fn prepare_editable_image(&mut self, job_id: &str, image_id: &str, cx: &mut Cx<'_>,) -> Option<LabelImage> => { if self.label.mutating || !self.label_pixels_ready(job_id, image_id) { return None; } let im = self.ensure_label_editor_synced(job_id, image_id)?; if im.status == LabelImageStatus::Labeling { self.label.review_error = Some(ApiError::new("label_job_active", "The agent is labeling this image right now.")); cx.notify(); return None; } Some(im) };
-    }
-
-    fn prepare_selected_box(
-        &mut self,
-        job_id: &str,
-        image_id: &str,
-        verb: &str,
-        cx: &mut Cx<'_>,
-    ) -> Option<(SelectedBox, LabelImage)> {
-        if self.label.mutating {
-            return None;
-        }
-        let sel = self.label.selected_box.clone()?;
-        if sel.image_id != image_id {
-            self.label.selected_box = None;
-            cx.notify();
-            return None;
-        }
-        let im = self.prepare_editable_image(job_id, image_id, cx)?;
-        if sel.index >= self.label.editor.draft.len() || self.label.editor.draft_revision() != sel.revision {
-            self.clear_box_selection();
-            let msg = format!("This image's boxes changed; reselect the box before {verb}.");
-            self.label.review_error = Some(ApiError::new("label_boxes_changed", msg));
-            cx.notify();
-            return None;
-        }
-        Some((sel, im))
-    }
-
-    /// Guard both activation and rendering so a stale control cannot rebind a dirty editor.
-    pub(crate) fn label_edit_blocked(&self, job_id: &str, im: &LabelImage) -> Option<&'static str> {
-        let (l, ed) = (&self.label, &self.label.editor);
-        if !ed.is_for(job_id, &im.id) || l.selected_image.as_deref() != Some(&im.id) {
-            return Some("Select an image first");
-        }
-        self.label_frame_lock(job_id, im).or_else(|| {
-            [
-                (l.mutating, "Saving…"),
-                (ed.changed_elsewhere, "Resolve the server changes first"),
-                (ed.pending_switch.is_some(), "Choose whether to stay on this image first"),
-                (ed.drawing.is_some() || ed.transforming.is_some(), "Finish the current drag first"),
-                (
-                    l.confirm_delete_job.is_some() || l.confirm_delete_image.is_some(),
-                    "Finish or cancel deletion first",
-                ),
-                (
-                    l.add_folder.is_some() || l.export_ds.is_some() || l.new_job.is_some(),
-                    "Finish or cancel the open form first",
-                ),
-            ]
-            .into_iter()
-            .find_map(|(cond, msg)| cond.then_some(msg))
-        })
-    }
-
-    crate::impl_fns! {
+        fn prepare_selected_box(&mut self, job_id: &str, image_id: &str, verb: &str, cx: &mut Cx<'_>,) -> Option<(SelectedBox, LabelImage)> => { if self.label.mutating { return None; } let sel = self.label.selected_box.clone()?; if sel.image_id != image_id { self.label.selected_box = None; cx.notify(); return None; } let im = self.prepare_editable_image(job_id, image_id, cx)?; if sel.index >= self.label.editor.draft.len() || self.label.editor.draft_revision() != sel.revision { self.clear_box_selection(); let msg = format!("This image's boxes changed; reselect the box before {verb}."); self.label.review_error = Some(ApiError::new("label_boxes_changed", msg)); cx.notify(); return None; } Some((sel, im)) };
+        /// Guard both activation and rendering so a stale control cannot rebind a dirty editor.
+        pub(crate) fn label_edit_blocked(&self, job_id: &str, im: &LabelImage) -> Option<&'static str> => { let (l, ed) = (&self.label, &self.label.editor); if !ed.is_for(job_id, &im.id) || l.selected_image.as_deref() != Some(&im.id) { return Some("Select an image first"); } self.label_frame_lock(job_id, im).or_else(|| { [ (l.mutating, "Saving…"), (ed.changed_elsewhere, "Resolve the server changes first"), (ed.pending_switch.is_some(), "Choose whether to stay on this image first"), (ed.drawing.is_some() || ed.transforming.is_some(), "Finish the current drag first"), ( l.confirm_delete_job.is_some() || l.confirm_delete_image.is_some(), "Finish or cancel deletion first", ), ( l.add_folder.is_some() || l.export_ds.is_some() || l.new_job.is_some(), "Finish or cancel the open form first", ), ] .into_iter() .find_map(|(cond, msg)| cond.then_some(msg)) }) };
         /// Additional constraints for inserting a new, minimum-size box.
         pub(crate) fn label_add_box_blocked(&self, job_id: &str, im: &LabelImage) -> Option<&'static str> => self.label_edit_blocked(job_id, im).or_else(|| { if im.width.min(im.height) < MIN_BOX_PX as u32 { Some("Image is too small for a box") } else if self.label_job_by_id(job_id).is_none_or(|j| j.classes.is_empty()) { Some("No drawing classes available") } else { None } });
-    }
-
-    /// Insert an editable box at the centre of the current view, even when zoomed.
-    pub(crate) fn add_label_box(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
-        let crate::app::Route::LabelJob(job_id) = &self.route else { return };
-        let Some(image_id) = self.label.selected_image.clone() else { return };
-        let Some(im) = self.label_image_by_id(job_id, &image_id) else { return };
-        if self.label_add_box_blocked(job_id, im).is_some() {
-            return;
-        }
-        let (w, h) = (im.width as f32, im.height as f32);
-        let (x, y) = self
-            .label
-            .stage_view
-            .get()
-            .and_then(|b| self.stage_image_point(b.center()))
-            .unwrap_or((w * 0.5, h * 0.5));
-        let span = |centre: f32, limit: f32| {
-            let size = (limit * 0.25 / self.label.zoom).round().clamp(MIN_BOX_PX, limit);
-            let start = (centre - size * 0.5).round().clamp(0., limit - size);
-            (start, start + size)
-        };
-        let ((x1, x2), (y1, y2)) = (span(x, w), span(y, h));
-        let class = self.label.editor.draw_class;
-        let index = self.label.editor.add_box(BBox { class, x1, y1, x2, y2 });
-        self.focus_label_box(&image_id, index, window, cx);
-    }
-
-    crate::impl_fns! {
+        /// Insert an editable box at the centre of the current view, even when zoomed.
+        pub(crate) fn add_label_box(&mut self, window: &mut Window, cx: &mut Cx<'_>) => { let crate::app::Route::LabelJob(job_id) = &self.route else { return }; let Some(image_id) = self.label.selected_image.clone() else { return }; let Some(im) = self.label_image_by_id(job_id, &image_id) else { return }; if self.label_add_box_blocked(job_id, im).is_some() { return; } let (w, h) = (im.width as f32, im.height as f32); let (x, y) = self .label .stage_view .get() .and_then(|b| self.stage_image_point(b.center())) .unwrap_or((w * 0.5, h * 0.5)); let span = |centre: f32, limit: f32| { let size = (limit * 0.25 / self.label.zoom).round().clamp(MIN_BOX_PX, limit); let start = (centre - size * 0.5).round().clamp(0., limit - size); (start, start + size) }; let ((x1, x2), (y1, y2)) = (span(x, w), span(y, h)); let class = self.label.editor.draw_class; let index = self.label.editor.add_box(BBox { class, x1, y1, x2, y2 }); self.focus_label_box(&image_id, index, window, cx); };
         fn focus_label_box(&mut self, image: &str, index: usize, window: &mut Window, cx: &mut Cx<'_>) => { self.label.show_boxes = true; self.label.editor.tool = EditTool::Select; self.label.editor.end_nudge(); self.label.boxes_scroll.scroll_to_item(index); self.select_draft_box(image, index, cx); self.focus_key_and_reveal("label-stage", window, cx); };
     }
 
@@ -264,33 +158,8 @@ impl FoloApp {
         /// Ensures `self.label.editor` is bound to `(job_id, image_id)` and returns the server snapshot.
         pub(crate) fn ensure_label_editor_synced(&mut self, job_id: &str, image_id: &str) -> Option<LabelImage> => { let im = self.label_image_by_id(job_id, image_id)?.clone(); let n_classes = self.label_job_by_id(job_id).map_or(0, |j| j.classes.len()); self.label.editor.sync_image(job_id, &im, n_classes, self.label.mutating); Some(im) };
         fn active_label_image_id(&self, job_id: &str) -> Option<String> => { if let Some(dirty_id) = self.dirty_editor_image_id(job_id) { return Some(dirty_id.to_string()); } let shown = self.current_filtered_label_images(job_id); self.label .selected_image .as_deref() .and_then(|sel| shown.iter().find(|im| im.id == sel).map(|im| im.id.clone())) .or_else(|| shown.first().map(|im| im.id.clone())) };
-    }
-
-    /// Handles Ctrl-modified review shortcuts (`Ctrl+Z`, `Ctrl+Shift+Z`/`Ctrl+Y`, `Ctrl+S`, `Ctrl+D`).
-    pub(crate) fn handle_label_review_shortcut(
-        &mut self,
-        job_id: &str,
-        key: &str,
-        shift: bool,
-        cx: &mut Cx<'_>,
-    ) -> bool {
-        if self.label.confirm_delete_job.is_some() || self.label.confirm_delete_image.is_some() {
-            return false;
-        }
-        let Some(active_id) = self.active_label_image_id(job_id) else { return false };
-        match (key, shift) {
-            ("z" | "Z", false) => self.undo_label_edit(job_id, &active_id, cx),
-            ("z" | "Z", true) | ("y" | "Y", false) => self.redo_label_edit(job_id, &active_id, cx),
-            ("s" | "S", false) if self.label.editor.is_dirty_for(job_id, &active_id) => {
-                self.save_label_edits(job_id, &active_id, false, cx)
-            }
-            ("d" | "D", false) if self.selected_box_is(&active_id) => {
-                self.duplicate_selected_label_box(job_id, &active_id, cx)
-            }
-            ("s" | "S" | "d" | "D", false) => {}
-            _ => return false,
-        }
-        true
+        /// Handles Ctrl-modified review shortcuts (`Ctrl+Z`, `Ctrl+Shift+Z`/`Ctrl+Y`, `Ctrl+S`, `Ctrl+D`).
+        pub(crate) fn handle_label_review_shortcut(&mut self, job_id: &str, key: &str, shift: bool, cx: &mut Cx<'_>,) -> bool => { if self.label.confirm_delete_job.is_some() || self.label.confirm_delete_image.is_some() { return false; } let Some(active_id) = self.active_label_image_id(job_id) else { return false }; match (key, shift) { ("z" | "Z", false) => self.undo_label_edit(job_id, &active_id, cx), ("z" | "Z", true) | ("y" | "Y", false) => self.redo_label_edit(job_id, &active_id, cx), ("s" | "S", false) if self.label.editor.is_dirty_for(job_id, &active_id) => { self.save_label_edits(job_id, &active_id, false, cx) } ("d" | "D", false) if self.selected_box_is(&active_id) => { self.duplicate_selected_label_box(job_id, &active_id, cx) } ("s" | "S" | "d" | "D", false) => {} _ => return false, } true };
     }
 
     /// Handles top-level review keyboard shortcuts while `Route::LabelJob(job_id)` is open.
@@ -353,26 +222,8 @@ impl FoloApp {
     crate::impl_fns! {
         /// Guards stepping to prev/next image when unsaved box edits exist.
         pub fn request_step_label_image(&mut self, job_id: &str, delta: i32, cx: &mut Cx<'_>) => { let shown = self.current_filtered_label_images(job_id); let cur_in = self.label.selected_image.as_deref().is_some_and(|s| shown.iter().any(|im| im.id == s)); if !shown.is_empty() && !(shown.len() == 1 && cur_in) { self.dispatch_label_switch(job_id, PendingImageSwitch::Step(delta), cx); } };
-    }
-
-    /// Resolves a pending image/filter/route switch: either saves edits first or discards them and continues.
-    pub fn resolve_pending_label_switch(&mut self, job_id: &str, save_first: bool, cx: &mut Cx<'_>) {
-        if self.label.mutating {
-            return;
-        }
-        if save_first {
-            let Some(switch) = self.label.editor.pending_switch.clone() else { return };
-            if let Some(active_id) = self.label.editor.image_id.clone() {
-                return self.save_label_edits_inner(job_id, &active_id, false, false, Some(switch), cx);
-            }
-        }
-        let Some(switch) = self.label.editor.pending_switch.take() else { return };
-        if !save_first {
-            self.label.editor.discard();
-            self.clear_box_selection();
-            self.label.review_error = None;
-        }
-        self.execute_pending_label_switch(job_id, switch, cx);
+        /// Resolves a pending image/filter/route switch: either saves edits first or discards them and continues.
+        pub fn resolve_pending_label_switch(&mut self, job_id: &str, save_first: bool, cx: &mut Cx<'_>) => { if self.label.mutating { return; }; if save_first { let Some(switch) = self.label.editor.pending_switch.clone() else { return }; if let Some(active_id) = self.label.editor.image_id.clone() { return self.save_label_edits_inner(job_id, &active_id, false, false, Some(switch), cx); } } let Some(switch) = self.label.editor.pending_switch.take() else { return }; if !save_first { self.label.editor.discard(); self.clear_box_selection(); self.label.review_error = None; } self.execute_pending_label_switch(job_id, switch, cx); };
     }
 
     pub(super) fn execute_pending_label_switch(
@@ -408,42 +259,8 @@ impl FoloApp {
         cx.notify();
     }
 
-    fn save_label_edits_inner(
-        &mut self,
-        job_id: &str,
-        image_id: &str,
-        advance: bool,
-        overwrite: bool,
-        then_switch: Option<PendingImageSwitch>,
-        cx: &mut Cx<'_>,
-    ) {
-        let Some(im) = self.prepare_editable_image(job_id, image_id, cx) else { return };
-        if self.label_draft_has_missing_class(job_id) {
-            self.label.review_error = Some(ApiError::new(
-                "label_classes_changed",
-                "A class in this draft was removed. Load the server boxes before continuing.",
-            ));
-            return cx.notify();
-        }
-        if self.label.editor.changed_elsewhere && !overwrite {
-            return;
-        }
-        self.label.editor.pending_switch = None;
-        let expect = Some(if overwrite {
-            self.label.editor.base_revision()
-        } else {
-            self.label.editor.expect_rev.clone()
-        });
-        let next_after = advance.then(|| self.next_image_after(job_id, image_id)).flatten();
-        let req = UpdateLabelImage {
-            boxes: Some(self.label.editor.draft.clone()),
-            reviewed: Some(advance || im.reviewed),
-            expect,
-        };
-        self.send_label_image_update(job_id, image_id, req, next_after, then_switch, cx);
-    }
-
     crate::impl_fns! {
+        fn save_label_edits_inner(&mut self, job_id: &str, image_id: &str, advance: bool, overwrite: bool, then_switch: Option<PendingImageSwitch>, cx: &mut Cx<'_>,) => { let Some(im) = self.prepare_editable_image(job_id, image_id, cx) else { return }; if self.label_draft_has_missing_class(job_id) { self.label.review_error = Some(ApiError::new( "label_classes_changed", "A class in this draft was removed. Load the server boxes before continuing.", )); return cx.notify(); }; if self.label.editor.changed_elsewhere && !overwrite { return; } self.label.editor.pending_switch = None; let expect = Some(if overwrite { self.label.editor.base_revision() } else { self.label.editor.expect_rev.clone() }); let next_after = advance.then(|| self.next_image_after(job_id, image_id)).flatten(); let req = UpdateLabelImage { boxes: Some(self.label.editor.draft.clone()), reviewed: Some(advance || im.reviewed), expect, }; self.send_label_image_update(job_id, image_id, req, next_after, then_switch, cx); };
         /// Sets the active drawing class and, when a box is selected, reclassifies it in the local draft.
         pub fn set_label_draw_class(&mut self, job_id: &str, image_id: &str, class: u32, cx: &mut Cx<'_>) => { if (class as usize) >= self.label_job_by_id(job_id).map_or(0, |j| j.classes.len()) { return; } self.label.editor.draw_class = class; if self.selected_box_is(image_id) { self.reclassify_selected_label_box(job_id, image_id, class, cx); } else { cx.notify(); } };
         /// Deletes the currently selected box from the local draft of `image_id` (undoable via `Ctrl+Z`).

@@ -22,14 +22,7 @@ crate::impl_fns! {
     fn fixed(v: f32) -> i64 => { let s = v.clamp(-LIMIT, LIMIT) * 256. + 0.5; let i = s as i64; if (i as f32) > s { i - 1 } else { i } };
 }
 
-#[derive(Clone, Copy)]
-struct Edge {
-    ax: i64,
-    ay: i64,
-    dx: i64,
-    dy: i64,
-    min: i64,
-}
+crate::pub_structs! { #[derive(Clone, Copy)] struct Edge { ax: i64, ay: i64, dx: i64, dy: i64, min: i64, } }
 
 impl Edge {
     crate::impl_fns! {
@@ -125,44 +118,9 @@ fn triangle_coverage(triangles: &[Point<ScaledPixels>], clip: [f32; 4], rect: IR
 
 // ── Path geometry hash, mask, paint & underlines ────────────────────────────────────────────────────
 
-/// A hash of everything about a path's geometry that affects its coverage.
-pub(crate) fn compute_geometry_hash(p: &PathData) -> u64 {
-    let mut h = 0x5157_4a5e_u64;
-    for c in &p.contours {
-        h = mix(h, c.points.len() as u64 | (c.closed as u64) << 63);
-        for pt in &c.points {
-            h = mix_f2(h, pt.x.0, pt.y.0);
-        }
-    }
-    match &p.kind {
-        PathKind::Fill(rule) => h = mix(h, *rule as u64),
-        PathKind::Triangles => match &p.outline {
-            Some((outline, scale_factor)) => {
-                h = mix(mix(h, 0x7e2 | (outline.len() as u64) << 12), scale_factor.to_bits() as u64);
-                for pt in outline {
-                    h = mix_f2(h, pt.x.0, pt.y.0);
-                }
-            }
-            None => {
-                h = mix(h, 0x7e1 | (p.triangles().len() as u64) << 12);
-                for pt in p.triangles() {
-                    h = mix_f2(h, pt.x.0, pt.y.0);
-                }
-            }
-        },
-        PathKind::Stroke(s) => {
-            h = mix(mix_f2(h, s.width.0, s.miter_limit), 16 | (s.cap as u64) << 8 | (s.join as u64) << 4);
-            if let Some(d) = &s.dash {
-                for v in d {
-                    h = mix(h, v.0.to_bits() as u64);
-                }
-            }
-        }
-    }
-    finish(h)
-}
-
 crate::impl_fns! {
+    /// A hash of everything about a path's geometry that affects its coverage.
+    pub(crate) fn compute_geometry_hash(p: &PathData) -> u64 => { let mut h = 0x5157_4a5e_u64; for c in &p.contours { h = mix(h, c.points.len() as u64 | (c.closed as u64) << 63); for pt in &c.points { h = mix_f2(h, pt.x.0, pt.y.0); } } match &p.kind { PathKind::Fill(rule) => h = mix(h, *rule as u64), PathKind::Triangles => match &p.outline { Some((outline, scale_factor)) => { h = mix(mix(h, 0x7e2 | (outline.len() as u64) << 12), scale_factor.to_bits() as u64); for pt in outline { h = mix_f2(h, pt.x.0, pt.y.0); } } None => { h = mix(h, 0x7e1 | (p.triangles().len() as u64) << 12); for pt in p.triangles() { h = mix_f2(h, pt.x.0, pt.y.0); } } }, PathKind::Stroke(s) => { h = mix(mix_f2(h, s.width.0, s.miter_limit), 16 | (s.cap as u64) << 8 | (s.join as u64) << 4); if let Some(d) = &s.dash { for v in d { h = mix(h, v.0.to_bits() as u64); } } } } finish(h) };
     /// SVG miter limit matching lyon's `miter_limit` (`2 * lyon_limit`).
     pub(crate) fn svg_miter_limit(lyon_limit: f32) -> f32 => lyon_limit * 2.;
     fn covered_samples(b: u8) -> usize => (0..4).filter(|k| (b >> (2 * k)) & COUNT_MAX != 0).count();
@@ -181,9 +139,7 @@ const MSAA_4X: [(f32, f32); 4] =
     [(-2. / 16., -6. / 16.), (6. / 16., -2. / 16.), (-6. / 16., 2. / 16.), (2. / 16., 6. / 16.)];
 
 impl PathMask {
-    pub fn bytes(&self) -> usize {
-        self.data.len() + 64
-    }
+    crate::impl_fns! { pub fn bytes(&self) -> usize => self.data.len() + 64; }
 
     pub fn new(p: &PathData, rect: IRect, clip: [f32; 4]) -> Self {
         if p.kind == PathKind::Triangles {
@@ -262,25 +218,8 @@ pub(crate) enum PathPaint {
     Gradient(GradientSpan),
 }
 
-pub(crate) fn draw(t: &mut Target, mask: &PathMask, paint: &PathPaint, r: IRect) {
-    let (w, origin) = (mask.rect.width() as usize, (mask.rect.x0, mask.rect.y0));
-    match paint {
-        PathPaint::Solid(lut, tint) => draw_mask(t, &mask.data, w, origin, lut, tint, r),
-        PathPaint::Gradient(g) => {
-            for y in r.y0..r.y1 {
-                let start = (y - origin.1) as usize * w + (r.x0 - origin.0) as usize;
-                let src = &mask.data[start..start + (r.x1 - r.x0) as usize];
-                for ((x, p), &m) in (r.x0..r.x1).zip(t.row(y, r.x0, r.x1).iter_mut()).zip(src) {
-                    if m != 0 {
-                        *p = scaled(g.at(x, y), coverage_of(m) as u32).over(*p);
-                    }
-                }
-            }
-        }
-    }
-}
-
 crate::impl_fns! {
+    pub(crate) fn draw(t: &mut Target, mask: &PathMask, paint: &PathPaint, r: IRect) => { let (w, origin) = (mask.rect.width() as usize, (mask.rect.x0, mask.rect.y0)); match paint { PathPaint::Solid(lut, tint) => draw_mask(t, &mask.data, w, origin, lut, tint, r), PathPaint::Gradient(g) => { for y in r.y0..r.y1 { let start = (y - origin.1) as usize * w + (r.x0 - origin.0) as usize; let src = &mask.data[start..start + (r.x1 - r.x0) as usize]; for ((x, p), &m) in (r.x0..r.x1).zip(t.row(y, r.x0, r.x1).iter_mut()).zip(src) { if m != 0 { *p = scaled(g.at(x, y), coverage_of(m) as u32).over(*p); } } } } } };
     #[inline]
     fn scaled(s: &Src, m: u32) -> Src => { if m == 255 { return *s; } let k = |v: u32| ((v as u64 * m as u64 + 127) / 255) as u32; Src { r: k(s.r), g: k(s.g), b: k(s.b), inv: ONE - k(ONE - s.inv), packed: s.packed } };
 }

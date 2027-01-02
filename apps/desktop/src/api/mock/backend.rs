@@ -186,82 +186,9 @@ impl Backend for MockBackend {
     crate::impl_fns! {
         fn datasets(&self) -> ApiResult<Vec<Dataset>> => self.list_or_empty("datasets", || { self.datasets .iter() .filter(|d| !self.is_removed(&d.ds.id)) .map(|d| Dataset { stats: None, ..d.ds.clone() }) .collect() });
         fn dataset(&self, id: &str) -> ApiResult<Dataset> => { let r = (|| { self.check()?; if let Some((code, msg)) = self.faults.broken.lock().unwrap().get(id) { return Err(err(code, msg.clone())); } let mut ds = self.fixture(id)?.ds.clone(); if let Some(rev) = self.faults.revisions.lock().unwrap().get(id) { ds.revision = Some(rev.clone()); } Ok(ds) })(); self.hold_point("dataset"); r };
-    }
-
-    fn dataset_issues(&self, id: &str) -> ApiResult<IssuePage> {
-        self.check()?;
-        let broken = self.fixture(id)?.ds.stats.as_ref().map_or(0, |s| s.broken_labels);
-        let (warning, error) = (broken / 3, broken - broken / 3);
-        let mut counts = IssueCounts { error, warning, info: 0, by_kind: Default::default() };
-        if error > 0 {
-            counts.by_kind.insert("class_out_of_range".into(), error);
-        }
-        if warning > 0 {
-            counts.by_kind.insert("box_out_of_bounds".into(), warning);
-        }
-        self.hold_point("issues");
-        Ok(IssuePage { total: broken, issues: Vec::new(), counts })
-    }
-
-    fn images(&self, id: &str, q: &ImageQuery) -> ApiResult<ImagePage> {
-        self.faults.image_lists.lock().unwrap().push((id.into(), q.clone()));
-        self.check()?;
-        {
-            let mut fail = self.faults.fail_images_from.lock().unwrap();
-            if let Some((from, e, once)) = fail.as_ref()
-                && q.offset >= *from
-            {
-                let e = e.clone();
-                if *once {
-                    *fail = None;
-                }
-                drop(fail);
-                self.hold_point("images");
-                return Err(e);
-            }
-        }
-        let f = self.fixture(id)?;
-        let matching: Vec<&ImageInfo> = f
-            .images
-            .iter()
-            .filter(|im| q.split.is_none_or(|s| im.split == s))
-            .filter(|im| q.class.is_none_or(|c| im.boxes.iter().any(|b| b.class == c)))
-            .collect();
-        let limit = if q.limit == 0 { 100 } else { q.limit } as usize;
-        let page = ImagePage {
-            total: matching.len() as u64,
-            images: matching.into_iter().skip(q.offset as usize).take(limit).cloned().collect(),
-        };
-        self.hold_point("images");
-        Ok(page)
-    }
-
-    fn image(&self, dataset_id: &str, image_id: &str, thumb: Option<u32>) -> ApiResult<ImageData> {
-        self.hold_point(&format!("pixels {dataset_id} {image_id}"));
-        self.pixels_check()?;
-        let f = self.fixture(dataset_id)?;
-        let index: u32 = image_id
-            .strip_prefix("img_")
-            .and_then(|n| n.parse::<u32>().ok())
-            .and_then(|n| n.checked_sub(1))
-            .filter(|&i| (i as usize) < f.images.len())
-            .ok_or_else(|| err("image_not_found", format!("No image {image_id}")))?;
-        let meta = &f.images[index as usize];
-        let (w, h, _) = thumb_size(meta.width, meta.height, thumb);
-        let key = (dataset_id.into(), image_id.into(), w);
-        if let Some(px) = self.image_cache.lock().unwrap().get(&key) {
-            return Ok(ImageData::Rgba { width: w, height: h, pixels: px.to_vec() });
-        }
-        let pixels = f.scene(index).render(w, h);
-        let mut cache = self.image_cache.lock().unwrap();
-        if cache.len() > 600 {
-            cache.clear();
-        }
-        cache.insert(key, Arc::new(pixels.clone()));
-        Ok(ImageData::Rgba { width: w, height: h, pixels })
-    }
-
-    crate::impl_fns! {
+        fn dataset_issues(&self, id: &str) -> ApiResult<IssuePage> => { self.check()?; let broken = self.fixture(id)?.ds.stats.as_ref().map_or(0, |s| s.broken_labels); let (warning, error) = (broken / 3, broken - broken / 3); let mut counts = IssueCounts { error, warning, info: 0, by_kind: Default::default() }; if error > 0 { counts.by_kind.insert("class_out_of_range".into(), error); }; if warning > 0 { counts.by_kind.insert("box_out_of_bounds".into(), warning); } self.hold_point("issues"); Ok(IssuePage { total: broken, issues: Vec::new(), counts }) };
+        fn images(&self, id: &str, q: &ImageQuery) -> ApiResult<ImagePage> => { self.faults.image_lists.lock().unwrap().push((id.into(), q.clone())); self.check()?; { let mut fail = self.faults.fail_images_from.lock().unwrap(); if let Some((from, e, once)) = fail.as_ref() && q.offset >= *from { let e = e.clone(); if *once { *fail = None; } drop(fail); self.hold_point("images"); return Err(e); } } let f = self.fixture(id)?; let matching: Vec<&ImageInfo> = f .images .iter() .filter(|im| q.split.is_none_or(|s| im.split == s)) .filter(|im| q.class.is_none_or(|c| im.boxes.iter().any(|b| b.class == c))) .collect(); let limit = if q.limit == 0 { 100 } else { q.limit } as usize; let page = ImagePage { total: matching.len() as u64, images: matching.into_iter().skip(q.offset as usize).take(limit).cloned().collect(), }; self.hold_point("images"); Ok(page) };
+        fn image(&self, dataset_id: &str, image_id: &str, thumb: Option<u32>) -> ApiResult<ImageData> => { self.hold_point(&format!("pixels {dataset_id} {image_id}")); self.pixels_check()?; let f = self.fixture(dataset_id)?; let index: u32 = image_id .strip_prefix("img_") .and_then(|n| n.parse::<u32>().ok()) .and_then(|n| n.checked_sub(1)) .filter(|&i| (i as usize) < f.images.len()) .ok_or_else(|| err("image_not_found", format!("No image {image_id}")))?; let meta = &f.images[index as usize]; let (w, h, _) = thumb_size(meta.width, meta.height, thumb); let key = (dataset_id.into(), image_id.into(), w); if let Some(px) = self.image_cache.lock().unwrap().get(&key) { return Ok(ImageData::Rgba { width: w, height: h, pixels: px.to_vec() }); } let pixels = f.scene(index).render(w, h); let mut cache = self.image_cache.lock().unwrap(); if cache.len() > 600 { cache.clear(); } cache.insert(key, Arc::new(pixels.clone())); Ok(ImageData::Rgba { width: w, height: h, pixels }) };
         fn models(&self) -> ApiResult<Vec<Model>> => self.list_or_empty("models", || { self.models .iter() .filter(|m| !m.run_id.as_ref().is_some_and(|r| self.is_removed(r))) .cloned() .collect() });
     }
 
@@ -438,124 +365,12 @@ impl Backend for MockBackend {
         fn profile_model(&self, id: &str, req: &InferenceProfileRequest) -> ApiResult<InferenceProfileReport> => { let r = self.profile_model_impl(id, req); self.hold_point("profile"); r };
         fn bench_catalog(&self) -> ApiResult<BenchCatalog> => { self.check()?; self.benches.catalog() };
         fn queue_run(&self, id: &str, _req: QueueRequest) -> ApiResult<Run> => { self.check()?; let mut runs = self.runs.lock().unwrap(); let f = find_run_mut(&mut runs, id)?; ensure!( f.run.status == RunStatus::Queued, err("run_not_queued", "This run is no longer waiting in the queue") ); f.run.queue_position = Some(1); Ok(f.run.clone()) };
-    }
-
-    fn delete_run(&self, id: &str) -> ApiResult<()> {
-        self.check()?;
-        let mut runs = self.runs.lock().unwrap();
-        let i = runs
-            .iter()
-            .position(|f| f.run.id == id)
-            .ok_or_else(|| err("run_not_found", format!("No run {id}")))?;
-        let snap = Self::snapshot(&runs[i]);
-        ensure!(
-            !snap.status.is_active() || snap.never_started(),
-            err("run_active", format!("run '{id}' is still active"))
-                .with_hint(format!("stop it first: POST /api/runs/{id}/stop"))
-        );
-        runs.remove(i);
-        self.faults.removed.lock().unwrap().insert(id.into());
-        Ok(())
-    }
-
-    crate::impl_fns! {
+        fn delete_run(&self, id: &str) -> ApiResult<()> => { self.check()?; let mut runs = self.runs.lock().unwrap(); let i = runs .iter() .position(|f| f.run.id == id) .ok_or_else(|| err("run_not_found", format!("No run {id}")))?; let snap = Self::snapshot(&runs[i]); ensure!( !snap.status.is_active() || snap.never_started(), err("run_active", format!("run '{id}' is still active")) .with_hint(format!("stop it first: POST /api/runs/{id}/stop")) ); runs.remove(i); self.faults.removed.lock().unwrap().insert(id.into()); Ok(()) };
         fn delete_dataset(&self, id: &str, files: bool) -> ApiResult<()> => { self.check()?; self.fixture(id)?; ensure!(!files, err("invalid_query", "Only a dataset FOLO generated can go with its files")); self.faults.removed.lock().unwrap().insert(id.into()); Ok(()) };
-    }
-
-    fn stop_run(&self, id: &str) -> ApiResult<Run> {
-        self.check()?;
-        let run = {
-            let mut runs = self.runs.lock().unwrap();
-            let f = find_run_mut(&mut runs, id)?;
-            ensure!(Self::snapshot(f).status.is_active(), err("run_not_active", "This run is not running"));
-            let now = time::format(self.sim_now());
-            if let Some(sim) = f.cloud.as_mut() {
-                sim.ended = Some((sim.elapsed(), Ended::Stopped));
-                f.logs.push(log_line(
-                    now,
-                    LogLevel::Warn,
-                    "stop requested; collecting the checkpoint and releasing the instance",
-                ));
-            } else {
-                (f.step, f.live, f.run.status, f.run.finished) =
-                    (Self::current_step(f), None, RunStatus::Stopped, Some(now.clone()));
-                let epoch = f.step / f.run.steps_per_epoch;
-                f.logs.push(log_line(now.clone(), LogLevel::Warn, "stop requested; finishing current step"));
-                f.logs.push(log_line(now, LogLevel::Info, format!("saved last checkpoint (epoch {epoch})")));
-            }
-            Self::snapshot(f)
-        };
-        self.hold_point("stop");
-        Ok(run)
-    }
-
-    crate::impl_fns! {
+        fn stop_run(&self, id: &str) -> ApiResult<Run> => { self.check()?; let run = { let mut runs = self.runs.lock().unwrap(); let f = find_run_mut(&mut runs, id)?; ensure!(Self::snapshot(f).status.is_active(), err("run_not_active", "This run is not running")); let now = time::format(self.sim_now()); if let Some(sim) = f.cloud.as_mut() { sim.ended = Some((sim.elapsed(), Ended::Stopped)); f.logs.push(log_line( now, LogLevel::Warn, "stop requested; collecting the checkpoint and releasing the instance", )); } else { (f.step, f.live, f.run.status, f.run.finished) = (Self::current_step(f), None, RunStatus::Stopped, Some(now.clone())); let epoch = f.step / f.run.steps_per_epoch; f.logs.push(log_line(now.clone(), LogLevel::Warn, "stop requested; finishing current step")); f.logs.push(log_line(now, LogLevel::Info, format!("saved last checkpoint (epoch {epoch})"))); } Self::snapshot(f) }; self.hold_point("stop"); Ok(run) };
         fn metrics(&self, id: &str) -> ApiResult<RunMetrics> => { self.check()?; Self::take_fault(&self.faults.fail_metrics)?; let metrics = { let runs = self.runs.lock().unwrap(); let f = find_run(&runs, id)?; let step = Self::current_step(f); RunMetrics { steps: (1..=step).map(|i| f.curve.step(i)).collect(), epochs: (1..=(step / f.run.steps_per_epoch) as u32).map(|e| f.curve.epoch(e)).collect(), } }; self.hold_point(&format!("metrics {id}")); Ok(metrics) };
-    }
-
-    fn samples(&self, id: &str, epoch: Option<u32>) -> ApiResult<RunSamples> {
-        self.check()?;
-        self.hold_point(&format!("samples {id}"));
-        let (curve, dataset_id, done) = {
-            let runs = self.runs.lock().unwrap();
-            let f = find_run(&runs, id)?;
-            (
-                f.curve.clone(),
-                f.run.config.dataset_id.clone(),
-                (Self::current_step(f) / f.run.steps_per_epoch) as u32,
-            )
-        };
-        let epoch = epoch.unwrap_or(done).min(done);
-        let q = (curve.quality(epoch) * curve.map_max / 0.75).clamp(0.05, 1.0);
-        let names = self.fixture(&dataset_id).map(|f| f.ds.classes.clone()).unwrap_or_default();
-        let samples = self
-            .val_images(&dataset_id)
-            .into_iter()
-            .take(16)
-            .map(|(i, im)| Sample {
-                image_id: im.id.clone(),
-                dataset_id: dataset_id.clone(),
-                width: im.width,
-                height: im.height,
-                truth: im.boxes.clone(),
-                pred: fake_predictions(
-                    &im.boxes,
-                    im.width,
-                    im.height,
-                    q,
-                    &names,
-                    hash(id) ^ i as u64 ^ (epoch as u64) << 20,
-                ),
-            })
-            .collect();
-        Ok(RunSamples { epoch, samples })
-    }
-
-    fn logs(&self, id: &str) -> ApiResult<RunLogs> {
-        self.check()?;
-        let mut runs = self.runs.lock().unwrap();
-        let f = find_run_mut(&mut runs, id)?;
-        log_cloud_end(f);
-        let trains_at = time::parse(&f.run.created).unwrap_or(MOCK_NOW) + 10;
-        let done = (Self::current_step(f) / f.run.steps_per_epoch) as u32;
-        let per_epoch = (f.run.steps_per_epoch as f64 * STEP_DT) as i64 + 1;
-        let stamp = |e: u32| match &f.cloud {
-            Some(sim) => sim.at(sim.step_at(e as u64 * f.run.steps_per_epoch)),
-            None => time::format(trains_at + e as i64 * per_epoch),
-        };
-        let mut lines: Vec<LogLine> = (1..=done)
-            .map(|e| log_line(stamp(e), LogLevel::Info, epoch_line(e, f.run.epochs, &f.curve.epoch(e))))
-            .collect();
-        lines.extend(f.logs.iter().cloned());
-        lines.sort_by(|a, b| a.t.cmp(&b.t));
-        let total = lines.len() as u64;
-        if lines.len() > 1000 {
-            lines.drain(..lines.len() - 1000);
-        }
-        if let Some(sim) = f.cloud.as_mut() {
-            sim.read = (f.logs.len(), done);
-        }
-        Ok(RunLogs { lines, total })
+        fn samples(&self, id: &str, epoch: Option<u32>) -> ApiResult<RunSamples> => { self.check()?; self.hold_point(&format!("samples {id}")); let (curve, dataset_id, done) = { let runs = self.runs.lock().unwrap(); let f = find_run(&runs, id)?; ( f.curve.clone(), f.run.config.dataset_id.clone(), (Self::current_step(f) / f.run.steps_per_epoch) as u32, ) }; let epoch = epoch.unwrap_or(done).min(done); let q = (curve.quality(epoch) * curve.map_max / 0.75).clamp(0.05, 1.0); let names = self.fixture(&dataset_id).map(|f| f.ds.classes.clone()).unwrap_or_default(); let samples = self .val_images(&dataset_id) .into_iter() .take(16) .map(|(i, im)| Sample { image_id: im.id.clone(), dataset_id: dataset_id.clone(), width: im.width, height: im.height, truth: im.boxes.clone(), pred: fake_predictions( &im.boxes, im.width, im.height, q, &names, hash(id) ^ i as u64 ^ (epoch as u64) << 20, ), }) .collect(); Ok(RunSamples { epoch, samples }) };
+        fn logs(&self, id: &str) -> ApiResult<RunLogs> => { self.check()?; let mut runs = self.runs.lock().unwrap(); let f = find_run_mut(&mut runs, id)?; log_cloud_end(f); let trains_at = time::parse(&f.run.created).unwrap_or(MOCK_NOW) + 10; let done = (Self::current_step(f) / f.run.steps_per_epoch) as u32; let per_epoch = (f.run.steps_per_epoch as f64 * STEP_DT) as i64 + 1; let stamp = |e: u32| match &f.cloud { Some(sim) => sim.at(sim.step_at(e as u64 * f.run.steps_per_epoch)), None => time::format(trains_at + e as i64 * per_epoch), }; let mut lines: Vec<LogLine> = (1..=done) .map(|e| log_line(stamp(e), LogLevel::Info, epoch_line(e, f.run.epochs, &f.curve.epoch(e)))) .collect(); lines.extend(f.logs.iter().cloned()); lines.sort_by(|a, b| a.t.cmp(&b.t)); let total = lines.len() as u64; if lines.len() > 1000 { lines.drain(..lines.len() - 1000); }; if let Some(sim) = f.cloud.as_mut() { sim.read = (f.logs.len(), done); } Ok(RunLogs { lines, total }) };
     }
 
     fn predict(&self, req: &PredictRequest) -> ApiResult<PredictResponse> {

@@ -126,9 +126,13 @@ fn world_episode_paging_selects_detail_and_includes_the_last_transition() {
 }
 
 #[test]
-fn world_episode_scrub_coalesces_requests_and_retries_without_changing_position() {
+fn world_episode_scrub_coalesces_retries_and_rejects_late_other_dataset_frames() {
     let (api, mut h) = open_world_spy(true, WorldTab::Datasets);
-    h.check(|t| t.world.inspector.frame.ready().is_some() && t.world.inspector.last() >= 4);
+    h.check(|t| {
+        t.world.inspector.dataset == "wds_arena"
+            && t.world.inspector.frame.ready().is_some()
+            && t.world.inspector.last() >= 4
+    });
     api.frame_requests.lock().unwrap().clear();
     let release = CallGate::hold(&api.episode_gate, &mut h, |t, cx| t.world_seek_frame(1, cx));
     h.step_cx(1, |t, cx| {
@@ -145,12 +149,8 @@ fn world_episode_scrub_coalesces_requests_and_retries_without_changing_position(
     h.check(|t| matches!(t.world.inspector.frame, Load::Failed(_)) && t.world.inspector.index == 3);
     h.activate_settle("world-ep-frame-retry");
     h.check(|t| t.world.inspector.frame.ready().is_some() && t.world.inspector.index == 3);
-}
 
-#[test]
-fn world_episode_late_image_cannot_replace_a_different_dataset() {
-    let (api, mut h) = open_world_spy(true, WorldTab::Datasets);
-    h.check(|t| t.world.inspector.dataset == "wds_arena" && t.world.inspector.last() > 0);
+    // Late image from `wds_arena` cannot replace a newly selected dataset (`wds_breakout`).
     let release = CallGate::hold(&api.episode_gate, &mut h, |t, cx| t.world_seek_frame(1, cx));
     h.step_cx(1, |t, cx| t.world_select_dataset("wds_breakout".into(), cx));
     let current = h.upd(|t| t.world.inspector.frame.ready().unwrap().clone());

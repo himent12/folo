@@ -38,17 +38,10 @@ macro_rules! char_metric_forwarders {
     };
 }
 
-/// The app-wide text system: resolves fonts, caches metrics and glyph raster bounds, and pools line
-/// wrappers. Each window adds a line layout cache on top (`WindowTextSystem`).
-pub struct TextSystem {
-    pub(crate) platform_text_system: Arc<dyn PlatformTextSystem>,
-    font_ids_by_font: RwLock<FxHashMap<Font, Result<FontId>>>,
-    font_metrics: RwLock<FxHashMap<FontId, FontMetrics>>,
-    raster_bounds: RwLock<FxHashMap<RenderGlyphParams, Bounds<DevicePixels>>>,
-    wrapper_pool: Mutex<FxHashMap<(FontId, Pixels), Vec<LineWrapper>>>,
-    fallback_font_stack: SmallVec<[Font; 2]>,
-    glyph_blend: OnceLock<GlyphBlend>,
-    font_generation: AtomicU64,
+crate::pub_structs! {
+    /// The app-wide text system: resolves fonts, caches metrics and glyph raster bounds, and pools line
+    /// wrappers. Each window adds a line layout cache on top (`WindowTextSystem`).
+    pub struct TextSystem { pub(crate) platform_text_system: Arc<dyn PlatformTextSystem>, font_ids_by_font: RwLock<FxHashMap<Font, Result<FontId>>>, font_metrics: RwLock<FxHashMap<FontId, FontMetrics>>, raster_bounds: RwLock<FxHashMap<RenderGlyphParams, Bounds<DevicePixels>>>, wrapper_pool: Mutex<FxHashMap<(FontId, Pixels), Vec<LineWrapper>>>, fallback_font_stack: SmallVec<[Font; 2]>, glyph_blend: OnceLock<GlyphBlend>, font_generation: AtomicU64, }
 }
 
 impl TextSystem {
@@ -118,27 +111,7 @@ impl TextSystem {
         pub fn rasterize_glyph(&self, params: &RenderGlyphParams) -> Result<(Size<DevicePixels>, Vec<u8>)> => { let bounds = self.raster_bounds(params)?; self.platform_text_system.rasterize_glyph(params, bounds) };
         /// The contrast / gamma correction the renderer applies to glyph masks (asked once).
         pub fn glyph_blend(&self) -> GlyphBlend => *self.glyph_blend.get_or_init(|| self.platform_text_system.glyph_blend());
-    }
-
-    fn font_id_by_key(&self, key: FontKeyRef<'_>, to_owned: impl FnOnce() -> Font) -> Result<FontId> {
-        let clone_res = |r: &Result<FontId>| match r {
-            Ok(id) => Ok(*id),
-            Err(err) => Err(anyhow!("{err}")),
-        };
-        if let Some(font_id) = self.font_ids_by_font.read().get(&key as &dyn AsFontKeyRef).map(clone_res) {
-            return font_id;
-        }
-        let generation = self.font_generation();
-        let owned = to_owned();
-        let font_id = self.platform_text_system.font_id(&owned);
-        let mut font_ids = self.font_ids_by_font.write();
-        if self.font_generation() == generation {
-            font_ids.insert(owned, clone_res(&font_id));
-        }
-        font_id
-    }
-
-    crate::impl_fns! {
+        fn font_id_by_key(&self, key: FontKeyRef<'_>, to_owned: impl FnOnce() -> Font) -> Result<FontId> => { let clone_res = |r: &Result<FontId>| match r { Ok(id) => Ok(*id), Err(err) => Err(anyhow!("{err}")), }; if let Some(font_id) = self.font_ids_by_font.read().get(&key as &dyn AsFontKeyRef).map(clone_res) { return font_id; } let generation = self.font_generation(); let owned = to_owned(); let font_id = self.platform_text_system.font_id(&owned); let mut font_ids = self.font_ids_by_font.write(); if self.font_generation() == generation { font_ids.insert(owned, clone_res(&font_id)); } font_id };
         fn resolve_font_by_key(&self, key: FontKeyRef<'_>, to_owned: impl FnOnce() -> Font) -> FontId => { if let Ok(id) = self.font_id_by_key(key, to_owned) { return id; } for fallback in &self.fallback_font_stack { if let Ok(id) = self.font_id(fallback) { return id; } } let stack: Vec<&str> = self.fallback_font_stack.iter().map(|f| f.family.as_ref()).collect(); panic!("failed to resolve font '{}' or any of the fallbacks: {}", key.family, stack.join(", ")); };
         fn read_metrics[T](&self, font_id: FontId, read: impl FnOnce(&FontMetrics) -> T) -> T => { if let Some(metrics) = self.font_metrics.read().get(&font_id) { return read(metrics); } let mut lock = self.font_metrics.write(); let metrics = lock.entry(font_id).or_insert_with(|| self.platform_text_system.font_metrics(font_id)); read(metrics) };
     }
@@ -174,11 +147,9 @@ impl TextSystem {
     }
 }
 
-/// A line wrapper borrowed from the text system's pool; it goes back when dropped.
-pub struct LineWrapperHandle {
-    wrapper: Option<LineWrapper>,
-    text_system: Arc<TextSystem>,
-    font_generation: u64,
+crate::pub_structs! {
+    /// A line wrapper borrowed from the text system's pool; it goes back when dropped.
+    pub struct LineWrapperHandle { wrapper: Option<LineWrapper>, text_system: Arc<TextSystem>, font_generation: u64, }
 }
 
 impl Drop for LineWrapperHandle {

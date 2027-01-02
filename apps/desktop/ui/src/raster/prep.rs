@@ -15,24 +15,13 @@ use super::{
 use crate::*;
 use std::sync::{Arc, OnceLock};
 
-pub(crate) enum Prep {
-    Quad(Box<QuadPrep>),
-    Shadow { mask: Arc<ShadowMask>, origin: (i32, i32), tint: Tint, alpha: u32 },
-    Image(Box<ImageDraw>),
-    Path { mask: Arc<PathMask>, paint: Box<PathPaint> },
-}
+crate::pub_enums! { pub(crate) enum Prep { Quad(Box<QuadPrep>), Shadow { mask: Arc<ShadowMask>, origin: (i32, i32), tint: Tint, alpha: u32 }, Image(Box<ImageDraw>), Path { mask: Arc<PathMask>, paint: Box<PathPaint> }, } }
 
 const BUDGETS: [usize; 5] = [24 << 20, 16 << 20, 64 << 20, 2 << 20, 2 << 20];
 const MAX_IDLE: u64 = 3600;
 const MAX_FULL_COPY: u64 = 4 << 20;
 
-pub(crate) struct Caches {
-    pub shadows: ByteCache<ShadowKey, Arc<ShadowMask>>,
-    pub paths: ByteCache<(u64, IRect), Arc<PathMask>>,
-    pub images: ByteCache<ImageKey, Arc<ImageCopy>>,
-    pub luts: ByteCache<[u32; 10], Arc<AlphaLut>>,
-    pub gradients: ByteCache<u64, Arc<[Src]>>,
-}
+crate::pub_structs! { pub(crate) struct Caches { pub shadows: ByteCache<ShadowKey, Arc<ShadowMask>>, pub paths: ByteCache<(u64, IRect), Arc<PathMask>>, pub images: ByteCache<ImageKey, Arc<ImageCopy>>, pub luts: ByteCache<[u32; 10], Arc<AlphaLut>>, pub gradients: ByteCache<u64, Arc<[Src]>>, } }
 
 impl Caches {
     crate::impl_fns! {
@@ -44,50 +33,12 @@ impl Caches {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct GlyphTables {
-    pub tables: Vec<(Arc<AlphaLut>, Tint)>,
-    colors: Vec<Hsla>,
-    last: Option<(Hsla, u32)>,
-}
+crate::pub_structs! { #[derive(Default)] pub(crate) struct GlyphTables { pub tables: Vec<(Arc<AlphaLut>, Tint)>, colors: Vec<Hsla>, last: Option<(Hsla, u32)>, } }
 
 impl GlyphTables {
     crate::impl_fns! {
         pub fn clear(&mut self) => { self.tables.clear(); self.colors.clear(); self.last = None; };
-    }
-
-    fn index(&mut self, caches: &mut Caches, color: Hsla, blend: &GlyphBlend) -> u32 {
-        if let Some((c, i)) = self.last
-            && c == color
-        {
-            return i;
-        }
-        let i = self.colors.iter().position(|c| *c == color).map_or_else(
-            || {
-                let (c, g) = (rgba(color), blend.gamma_ratios);
-                let key = [
-                    c[0].to_bits(),
-                    c[1].to_bits(),
-                    c[2].to_bits(),
-                    c[3].to_bits(),
-                    g[0].to_bits(),
-                    g[1].to_bits(),
-                    g[2].to_bits(),
-                    g[3].to_bits(),
-                    blend.grayscale_enhanced_contrast.to_bits(),
-                    blend.apply as u32,
-                ];
-                let lut = caches.luts.get_or_insert_with(&key, || {
-                    (Arc::new(AlphaLut::glyph(c, blend)), std::mem::size_of::<AlphaLut>() + 64)
-                });
-                self.tables.push((lut, Tint::new(c)));
-                self.colors.push(color);
-                self.tables.len() as u32 - 1
-            },
-            |i| i as u32,
-        );
-        self.last = Some((color, i));
-        i
+        fn index(&mut self, caches: &mut Caches, color: Hsla, blend: &GlyphBlend) -> u32 => { if let Some((c, i)) = self.last && c == color { return i; } let i = self.colors.iter().position(|c| *c == color).map_or_else( || { let (c, g) = (rgba(color), blend.gamma_ratios); let key = [ c[0].to_bits(), c[1].to_bits(), c[2].to_bits(), c[3].to_bits(), g[0].to_bits(), g[1].to_bits(), g[2].to_bits(), g[3].to_bits(), blend.grayscale_enhanced_contrast.to_bits(), blend.apply as u32, ]; let lut = caches.luts.get_or_insert_with(&key, || { (Arc::new(AlphaLut::glyph(c, blend)), std::mem::size_of::<AlphaLut>() + 64) }); self.tables.push((lut, Tint::new(c))); self.colors.push(color); self.tables.len() as u32 - 1 }, |i| i as u32, ); self.last = Some((color, i)); i };
     }
 }
 
@@ -96,32 +47,11 @@ crate::impl_fns! {
     fn shadow_prep(s: &Shadow, mask: Arc<ShadowMask>, origin: (i32, i32)) -> Prep => { let c = rgba(s.color); Prep::Shadow { mask, origin, tint: Tint::new(c), alpha: alpha16(c[3]) } };
 }
 
-pub(crate) enum Prepared {
-    Lazy,
-    Glyph(u32),
-    Quad,
-    Item(Prep),
-    Pending(Job),
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum Use<'a> {
-    Lazy,
-    Glyph(&'a (Arc<AlphaLut>, Tint)),
-    Prep(&'a Prep),
-    Quad(&'a OnceLock<QuadPrep>),
-}
-
-pub(crate) enum Job {
-    Shadow(ShadowKey, ShadowShape, (i32, i32)),
-    Image(ImageKey, Arc<RenderImage>, usize, bool, [f32; 4], (i32, i32)),
-    Path((u64, IRect), Arc<PathData>, [f32; 4]),
-}
-
-pub(crate) enum Made {
-    Shadow(Arc<ShadowMask>),
-    Image(Arc<ImageCopy>),
-    Path(Arc<PathMask>),
+crate::pub_enums! {
+    pub(crate) enum Prepared { Lazy, Glyph(u32), Quad, Item(Prep), Pending(Job), }
+    #[derive(Clone, Copy)] pub(crate) enum Use['a] { Lazy, Glyph(&'a (Arc<AlphaLut>, Tint)), Prep(&'a Prep), Quad(&'a OnceLock<QuadPrep>), }
+    pub(crate) enum Job { Shadow(ShadowKey, ShadowShape, (i32, i32)), Image(ImageKey, Arc<RenderImage>, usize, bool, [f32; 4], (i32, i32)), Path((u64, IRect), Arc<PathData>, [f32; 4]), }
+    pub(crate) enum Made { Shadow(Arc<ShadowMask>), Image(Arc<ImageCopy>), Path(Arc<PathMask>), }
 }
 
 impl Job {
@@ -130,44 +60,11 @@ impl Job {
         pub fn parallel_image_pixels(&self) -> u64 => match self { Self::Image(key, image, frame, false, dst, _) if key.h >= 16 && *frame < image.frame_count() => { let sz = image.size(*frame); let source = [sz.width.0.max(0) as usize, sz.height.0.max(0) as usize]; let size = [key.w.max(0) as usize, key.h as usize]; if ImageCopy::exact_copy(source, size, *dst, key.crop) { 0 } else { size[0] as u64 * size[1] as u64 } } _ => 0, };
         pub fn run(&self) -> Made => self.run_with_pool(None);
         pub fn run_with_pool(&self, pool: Option<&Pool>) -> Made => match self { Self::Shadow(_, shape, _) => Made::Shadow(Arc::new(shape.render())), Self::Image(key, image, frame, grayscale, dst, _) => Made::Image(Arc::new( ImageCopy::new_with_pool(image, *frame, *grayscale, key.w, key.h, *dst, key.crop, pool), )), Self::Path(key, path, clip) => Made::Path(Arc::new(PathMask::new(path, key.1, *clip))), };
-    }
-
-    pub fn finish(self, made: Made, prim: &Primitive, caches: &mut Caches) -> Prep {
-        match (self, made, prim) {
-            (Self::Shadow(key, _, origin), Made::Shadow(mask), Primitive::Shadow(s)) => {
-                caches.shadows.insert(key, mask.clone(), mask.bytes());
-                shadow_prep(s, mask, origin)
-            }
-            (Self::Image(key, .., origin), Made::Image(copy), Primitive::Image(m)) => {
-                caches.images.insert(key, copy.clone(), copy.bytes());
-                Prep::Image(Box::new(ImageDraw::new(copy, origin, m)))
-            }
-            (Self::Path(key, ..), Made::Path(mask), Primitive::Path(p)) => {
-                caches.paths.insert(key, mask.clone(), mask.bytes());
-                path_prep(p, mask, caches)
-            }
-            _ => unreachable!("a job finishes with what it made, for its own primitive"),
-        }
+        pub fn finish(self, made: Made, prim: &Primitive, caches: &mut Caches) -> Prep => match (self, made, prim) { (Self::Shadow(key, _, origin), Made::Shadow(mask), Primitive::Shadow(s)) => { caches.shadows.insert(key, mask.clone(), mask.bytes()); shadow_prep(s, mask, origin) } (Self::Image(key, .., origin), Made::Image(copy), Primitive::Image(m)) => { caches.images.insert(key, copy.clone(), copy.bytes()); Prep::Image(Box::new(ImageDraw::new(copy, origin, m))) } (Self::Path(key, ..), Made::Path(mask), Primitive::Path(p)) => { caches.paths.insert(key, mask.clone(), mask.bytes()); path_prep(p, mask, caches) } _ => unreachable!("a job finishes with what it made, for its own primitive"), };
     }
 }
 
-fn shadow_shape(s: &Shadow, frame: IRect) -> ((i32, i32), ShadowShape) {
-    let m = bounds_rect(&shadow_bounds(&s.bounds, s.blur_radius.0)).intersect(&frame);
-    let half = [s.bounds.size.width.0 / 2., s.bounds.size.height.0 / 2.];
-    let center = [s.bounds.origin.x.0 + half[0], s.bounds.origin.y.0 + half[1]];
-    let r = &s.corner_radii;
-    (
-        (m.x0, m.y0),
-        ShadowShape {
-            half,
-            radii: [r.top_left.0, r.top_right.0, r.bottom_right.0, r.bottom_left.0],
-            blur: s.blur_radius.0,
-            offset: [m.x0 as f32 - center[0], m.y0 as f32 - center[1]],
-            w: m.width(),
-            h: m.height(),
-        },
-    )
-}
+crate::impl_fns! { fn shadow_shape(s: &Shadow, frame: IRect) -> ((i32, i32), ShadowShape) => { let m = bounds_rect(&shadow_bounds(&s.bounds, s.blur_radius.0)).intersect(&frame); let half = [s.bounds.size.width.0 / 2., s.bounds.size.height.0 / 2.]; let center = [s.bounds.origin.x.0 + half[0], s.bounds.origin.y.0 + half[1]]; let r = &s.corner_radii; ( (m.x0, m.y0), ShadowShape { half, radii: [r.top_left.0, r.top_right.0, r.bottom_right.0, r.bottom_left.0], blur: s.blur_radius.0, offset: [m.x0 as f32 - center[0], m.y0 as f32 - center[1]], w: m.width(), h: m.height(), }, ) }; }
 
 fn image_key(m: &Image, frame: IRect) -> ((i32, i32), ImageKey, [f32; 4]) {
     let b = &m.bounds;
@@ -192,18 +89,7 @@ fn image_key(m: &Image, frame: IRect) -> ((i32, i32), ImageKey, [f32; 4]) {
     ((c.x0, c.y0), key, dst)
 }
 
-fn path_prep(p: &Path, mask: Arc<PathMask>, caches: &mut Caches) -> Prep {
-    let paint = if p.paint.tag == BackgroundTag::LinearGradient {
-        let cb = mask.bounds.as_ref().unwrap_or(&p.bounds).intersect(&p.clip);
-        let paint = Paint::new(&p.paint, [cb.origin.x.0, cb.origin.y.0], [cb.size.width.0, cb.size.height.0]);
-        PathPaint::Gradient(caches.gradient(&p.paint, &paint))
-    } else {
-        let c = rgba(p.paint.solid);
-        let tint = Tint::new(c);
-        PathPaint::Solid(Box::new(super::path::sample_lut(c[3], &tint)), tint)
-    };
-    Prep::Path { mask, paint: Box::new(paint) }
-}
+crate::impl_fns! { fn path_prep(p: &Path, mask: Arc<PathMask>, caches: &mut Caches) -> Prep => { let paint = if p.paint.tag == BackgroundTag::LinearGradient { let cb = mask.bounds.as_ref().unwrap_or(&p.bounds).intersect(&p.clip); let paint = Paint::new(&p.paint, [cb.origin.x.0, cb.origin.y.0], [cb.size.width.0, cb.size.height.0]); PathPaint::Gradient(caches.gradient(&p.paint, &paint)) } else { let c = rgba(p.paint.solid); let tint = Tint::new(c); PathPaint::Solid(Box::new(super::path::sample_lut(c[3], &tint)), tint) }; Prep::Path { mask, paint: Box::new(paint) } }; }
 
 pub(crate) fn prepare(
     prim: &Primitive,

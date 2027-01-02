@@ -31,11 +31,9 @@ pub struct BackgroundExecutor {
     pub(crate) dispatcher: Arc<dyn PlatformDispatcher>,
 }
 
-/// Runs futures on the UI thread (not `Send`).
-#[derive(Clone)]
-pub struct ForegroundExecutor {
-    pub(crate) dispatcher: Arc<dyn PlatformDispatcher>,
-    not_send: PhantomData<Rc<()>>,
+crate::pub_structs! {
+    /// Runs futures on the UI thread (not `Send`).
+    #[derive(Clone)] pub struct ForegroundExecutor { pub(crate) dispatcher: Arc<dyn PlatformDispatcher>, not_send: PhantomData<Rc<()>>, }
 }
 
 /// A spawned future's result. Await it, or `detach` it; dropping it cancels the future.
@@ -144,21 +142,10 @@ pub(crate) fn drop_foreground_futures(dispatcher: &dyn PlatformDispatcher) {
     drop(futures);
 }
 
-struct ForegroundFuture<F> {
-    dispatcher: usize,
-    id: u64,
-    thread: ThreadId,
-    future: PhantomData<fn() -> F>,
-}
+crate::pub_structs! { struct ForegroundFuture[F] { dispatcher: usize, id: u64, thread: ThreadId, future: PhantomData<fn() -> F>, } }
 
 impl<F: Future + 'static> ForegroundFuture<F> {
-    fn register(dispatcher: usize, future: F) -> Self {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let boxed: Box<dyn Any> = Box::new(Box::pin(future));
-        FOREGROUND.with_borrow_mut(|r| r.tasks.entry(dispatcher).or_default().insert(id, Some(boxed)));
-        Self { dispatcher, id, thread: std::thread::current().id(), future: PhantomData }
-    }
+    crate::impl_fns! { fn register(dispatcher: usize, future: F) -> Self => { static NEXT_ID: AtomicU64 = AtomicU64::new(0); let id = NEXT_ID.fetch_add(1, Ordering::Relaxed); let boxed: Box<dyn Any> = Box::new(Box::pin(future)); FOREGROUND.with_borrow_mut(|r| r.tasks.entry(dispatcher).or_default().insert(id, Some(boxed))); Self { dispatcher, id, thread: std::thread::current().id(), future: PhantomData } }; }
 }
 
 impl<F: Future + 'static> Future for ForegroundFuture<F> {
@@ -211,22 +198,13 @@ mod tests {
 
     struct DropFlag(Rc<Cell<bool>>);
     impl Drop for DropFlag {
-        fn drop(&mut self) {
-            self.0.set(true);
-        }
+        crate::impl_fns! { fn drop(&mut self) => { self.0.set(true); }; }
     }
 
-    struct SpawnsOnDrop {
-        executor: ForegroundExecutor,
-        ready: bool,
-        ran: Rc<Cell<bool>>,
-        dropped: Rc<Cell<bool>>,
-    }
+    crate::pub_structs! { struct SpawnsOnDrop { executor: ForegroundExecutor, ready: bool, ran: Rc<Cell<bool>>, dropped: Rc<Cell<bool>>, } }
     impl Future for SpawnsOnDrop {
         type Output = ();
-        fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
-            if self.ready { Poll::Ready(()) } else { Poll::Pending }
-        }
+        crate::impl_fns! { fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> => if self.ready { Poll::Ready(()) } else { Poll::Pending }; }
     }
     impl Drop for SpawnsOnDrop {
         crate::impl_fns! {

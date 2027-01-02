@@ -61,19 +61,11 @@ impl Hitbox {
     }
 }
 
-/// Compact hit-test entry with precomputed `bounds ∩ content_mask`.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct HitboxEntry {
-    pub(crate) id: HitboxId,
-    pub(crate) clipped: Bounds<Pixels>,
-    pub(crate) behavior: HitboxBehavior,
-}
-
-/// Hit-test result: hovered hitboxes, topmost first, up to and including the first blocking one.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct HitTest {
-    pub(crate) ids: SmallVec<[HitboxId; 8]>,
-    pub(crate) hover_hitbox_count: usize,
+crate::pub_structs! {
+    /// Compact hit-test entry with precomputed `bounds ∩ content_mask`.
+    #[derive(Clone, Copy, Debug)] pub(crate) struct HitboxEntry { pub(crate) id: HitboxId, pub(crate) clipped: Bounds<Pixels>, pub(crate) behavior: HitboxBehavior, }
+    /// Hit-test result: hovered hitboxes, topmost first, up to and including the first blocking one.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)] pub(crate) struct HitTest { pub(crate) ids: SmallVec<[HitboxId; 8]>, pub(crate) hover_hitbox_count: usize, }
 }
 
 /// Capture runs root to leaf, bubble leaf to root (GPUI's `DispatchPhase`).
@@ -97,59 +89,32 @@ impl DispatchPhase {
 
 pub(crate) type AnyMouseListener = Box<dyn FnMut(&dyn Any, DispatchPhase, &mut Window, &mut App) + 'static>;
 
-/// One mouse-down listener slot in paint order: click-to-focus stays inline (no heap box).
-pub(crate) enum MouseDownEntry {
-    Focus { hitbox_id: HitboxId, focus_handle: FocusHandle },
-    Boxed(AnyMouseListener),
+crate::pub_enums! {
+    /// One mouse-down listener slot in paint order: click-to-focus stays inline (no heap box).
+    pub(crate) enum MouseDownEntry { Focus { hitbox_id: HitboxId, focus_handle: FocusHandle }, Boxed(AnyMouseListener), }
+    /// One mouse-move listener slot in paint order: hover-refresh stays inline (no heap box).
+    pub(crate) enum MouseMoveEntry { HoverRefresh { hitbox_id: HitboxId, was_hovered: bool }, Boxed(AnyMouseListener), }
 }
 
-/// One mouse-move listener slot in paint order: hover-refresh stays inline (no heap box).
-pub(crate) enum MouseMoveEntry {
-    HoverRefresh { hitbox_id: HitboxId, was_hovered: bool },
-    Boxed(AnyMouseListener),
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct CursorStyleRequest {
-    pub(crate) hitbox_id: Option<HitboxId>,
-    pub(crate) style: CursorStyle,
-}
-
-#[derive(Clone)]
-pub(crate) struct TooltipRequest {
-    pub(crate) id: TooltipId,
-    pub(crate) tooltip: AnyTooltip,
-    pub(crate) source_hitbox: Option<HitboxId>,
+crate::pub_structs! {
+    #[derive(Clone, Debug)] pub(crate) struct CursorStyleRequest { pub(crate) hitbox_id: Option<HitboxId>, pub(crate) style: CursorStyle, }
+    #[derive(Clone)] pub(crate) struct TooltipRequest { pub(crate) id: TooltipId, pub(crate) tooltip: AnyTooltip, pub(crate) source_hitbox: Option<HitboxId>, }
 }
 
 /// A tooltip request's id in its frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct TooltipId(pub(crate) usize);
 
-#[derive(Clone, Debug)]
-pub(crate) struct WindowControlHitbox {
-    pub(crate) area: WindowControlArea,
-    pub(crate) hitbox: Hitbox,
-}
-
-pub(crate) struct DeferredDraw {
-    pub(crate) priority: usize,
-    pub(crate) parent_node: DispatchNodeId,
-    pub(crate) element_id_stack: crate::element::ElementIdStack,
-    pub(crate) text_style: Option<crate::TextStyle>,
-    pub(crate) element: Option<crate::AnyElement>,
-    pub(crate) absolute_offset: Point<Pixels>,
+crate::pub_structs! {
+    #[derive(Clone, Debug)] pub(crate) struct WindowControlHitbox { pub(crate) area: WindowControlArea, pub(crate) hitbox: Hitbox, }
+    pub(crate) struct DeferredDraw { pub(crate) priority: usize, pub(crate) parent_node: DispatchNodeId, pub(crate) element_id_stack: crate::element::ElementIdStack, pub(crate) text_style: Option<crate::TextStyle>, pub(crate) element: Option<crate::AnyElement>, pub(crate) absolute_offset: Point<Pixels>, }
 }
 
 /// Owned key for `ElementStateMap` supporting zero-clone borrowed lookups via [`ElementStateKeyRef`].
 #[derive(Clone, Debug, Eq)]
 pub(crate) struct ElementStateKey(pub(crate) GlobalElementId, pub(crate) TypeId);
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct ElementStateKeyRef<'a> {
-    pub(crate) global_id: &'a GlobalElementId,
-    pub(crate) type_id: TypeId,
-}
+crate::pub_structs! { #[derive(Clone, Copy, PartialEq, Eq, Hash)] pub(crate) struct ElementStateKeyRef['a] { pub(crate) global_id: &'a GlobalElementId, pub(crate) type_id: TypeId, } }
 
 crate::impl_borrowed_key!(
     AsElementStateKey,
@@ -217,27 +182,9 @@ impl Frame {
         );
     }
 
-    /// Hit tests `position` against this frame's hitboxes (topmost first).
-    pub(crate) fn hit_test(&self, position: Point<Pixels>) -> HitTest {
-        let mut hit_test = HitTest::default();
-        let mut hover_count = None;
-        for hitbox in self.hitboxes.iter().rev() {
-            if !hitbox.clipped.contains(&position) {
-                continue;
-            }
-            hit_test.ids.push(hitbox.id);
-            if hover_count.is_none() && hitbox.behavior == HitboxBehavior::BlockMouseExceptScroll {
-                hover_count = Some(hit_test.ids.len());
-            }
-            if hitbox.behavior == HitboxBehavior::BlockMouse {
-                break;
-            }
-        }
-        hit_test.hover_hitbox_count = hover_count.unwrap_or(hit_test.ids.len());
-        hit_test
-    }
-
     crate::impl_fns! {
+        /// Hit tests `position` against this frame's hitboxes (topmost first).
+        pub(crate) fn hit_test(&self, position: Point<Pixels>) -> HitTest => { let mut hit_test = HitTest::default(); let mut hover_count = None; for hitbox in self.hitboxes.iter().rev() { if !hitbox.clipped.contains(&position) { continue; } hit_test.ids.push(hitbox.id); if hover_count.is_none() && hitbox.behavior == HitboxBehavior::BlockMouseExceptScroll { hover_count = Some(hit_test.ids.len()); }; if hitbox.behavior == HitboxBehavior::BlockMouse { break; } } hit_test.hover_hitbox_count = hover_count.unwrap_or(hit_test.ids.len()); hit_test };
         /// The cursor this frame asks for under the mouse (window-wide beats hitbox-scoped).
         pub(crate) fn cursor_style(&self, window: &Window) -> Option<CursorStyle> => { let mut style = None; for req in self.cursor_styles.iter().rev() { match req.hitbox_id { None => return Some(req.style), Some(id) if style.is_none() && id.is_hovered(window) => style = Some(req.style), Some(_) => {} } } style };
     }

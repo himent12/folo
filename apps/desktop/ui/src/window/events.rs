@@ -74,45 +74,9 @@ impl Window {
         DispatchEventResult { propagate: cx.propagate_event, default_prevented: self.default_prevented }
     }
 
-    /// Translates a file drop into an active `ExternalPaths` drag and corresponding mouse events.
-    fn translate_file_drop(&mut self, event: FileDropEvent, cx: &mut App) -> PlatformInput {
-        let drag_move = |position| {
-            PlatformInput::MouseMove(MouseMoveEvent {
-                position,
-                pressed_button: Some(MouseButton::Left),
-                modifiers: Modifiers::default(),
-            })
-        };
-        match event {
-            FileDropEvent::Entered { position, paths } => {
-                self.mouse_position = position;
-                self.active_drag.get_or_insert_with(|| AnyDrag::new(paths));
-                drag_move(position)
-            }
-            FileDropEvent::Pending { position } => {
-                self.mouse_position = position;
-                drag_move(position)
-            }
-            FileDropEvent::Submit { position } => {
-                cx.activate(true);
-                self.mouse_position = position;
-                PlatformInput::MouseUp(MouseUpEvent {
-                    button: MouseButton::Left,
-                    position,
-                    modifiers: Modifiers::default(),
-                    click_count: 1,
-                })
-            }
-            FileDropEvent::Exited => {
-                self.active_drag = None;
-                self.pressed_buttons.clear();
-                if self.hovered.get() {
-                    self.on_hover_status_change(false, cx);
-                    cx.propagate_event = true;
-                }
-                PlatformInput::FileDrop(FileDropEvent::Exited)
-            }
-        }
+    crate::impl_fns! {
+        /// Translates a file drop into an active `ExternalPaths` drag and corresponding mouse events.
+        fn translate_file_drop(&mut self, event: FileDropEvent, cx: &mut App) -> PlatformInput => { let drag_move = |position| { PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: Some(MouseButton::Left), modifiers: Modifiers::default(), }) }; match event { FileDropEvent::Entered { position, paths } => { self.mouse_position = position; self.active_drag.get_or_insert_with(|| AnyDrag::new(paths)); drag_move(position) } FileDropEvent::Pending { position } => { self.mouse_position = position; drag_move(position) } FileDropEvent::Submit { position } => { cx.activate(true); self.mouse_position = position; PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position, modifiers: Modifiers::default(), click_count: 1, }) } FileDropEvent::Exited => { self.active_drag = None; self.pressed_buttons.clear(); if self.hovered.get() { self.on_hover_status_change(false, cx); cx.propagate_event = true; } PlatformInput::FileDrop(FileDropEvent::Exited) } } };
     }
 
     /// Dispatches a mouse event to the rendered frame's matching listener bucket.
@@ -173,99 +137,20 @@ impl Window {
         }
     }
 
-    fn dispatch_mouse_bucket<T>(
-        &mut self,
-        cx: &mut App,
-        slot: fn(&mut crate::window::Frame) -> &mut Vec<T>,
-        mut run: impl FnMut(&mut T, DispatchPhase, &mut Window, &mut App),
-    ) {
-        let mut list = std::mem::take(slot(&mut self.rendered_frame));
-        for entry in list.iter_mut() {
-            run(entry, DispatchPhase::Capture, self, cx);
-            if !cx.propagate_event {
-                *slot(&mut self.rendered_frame) = list;
-                return;
-            }
-        }
-        for entry in list.iter_mut().rev() {
-            run(entry, DispatchPhase::Bubble, self, cx);
-            if !cx.propagate_event {
-                break;
-            }
-        }
-        *slot(&mut self.rendered_frame) = list;
-    }
-
     crate::impl_fns! {
+        fn dispatch_mouse_bucket[T](&mut self, cx: &mut App, slot: fn(&mut crate::window::Frame) -> &mut Vec<T>, mut run: impl FnMut(&mut T, DispatchPhase, &mut Window, &mut App),) => { let mut list = std::mem::take(slot(&mut self.rendered_frame)); for entry in list.iter_mut() { run(entry, DispatchPhase::Capture, self, cx); if !cx.propagate_event { *slot(&mut self.rendered_frame) = list; return; } } for entry in list.iter_mut().rev() { run(entry, DispatchPhase::Bubble, self, cx); if !cx.propagate_event { break; } } *slot(&mut self.rendered_frame) = list; };
         fn focus_node_for(&self, focus: Option<FocusId>) -> Option<DispatchNodeId> => { let tree = &self.rendered_frame.dispatch_tree; focus.and_then(|id| tree.focusable_node_id(id)).or_else(|| tree.root_node_id()) };
         fn focus_node(&self) -> Option<DispatchNodeId> => self.focus_node_for(self.focus);
-    }
-
-    /// Dispatches a key event: bindings first, then key listeners (draws first if dirty).
-    pub(crate) fn dispatch_key_event(&mut self, event: &dyn Any, cx: &mut App) {
-        if self.dirty.get() {
-            self.draw(cx);
-        }
-        let Some(node) = self.focus_node() else { return };
-        if let Some(key_down) = event.downcast_ref::<KeyDownEvent>() {
-            cx.propagate_event = true;
-            if self.dispatch_keystroke_bindings(&key_down.keystroke, cx) {
-                return;
-            }
-        }
-        let path = self.rendered_frame.dispatch_tree.dispatch_path(node);
-        walk_phases(&path, |id, phase| {
-            for listener in self.rendered_frame.dispatch_tree.node(id).key_listeners.clone() {
-                listener(event, phase, self, cx);
-                if !cx.propagate_event {
-                    return false;
-                }
-            }
-            true
-        });
-    }
-
-    crate::impl_fns! {
+        /// Dispatches a key event: bindings first, then key listeners (draws first if dirty).
+        pub(crate) fn dispatch_key_event(&mut self, event: &dyn Any, cx: &mut App) => { if self.dirty.get() { self.draw(cx); } let Some(node) = self.focus_node() else { return }; if let Some(key_down) = event.downcast_ref::<KeyDownEvent>() { cx.propagate_event = true; if self.dispatch_keystroke_bindings(&key_down.keystroke, cx) { return; } } let path = self.rendered_frame.dispatch_tree.dispatch_path(node); walk_phases(&path, |id, phase| { for listener in self.rendered_frame.dispatch_tree.node(id).key_listeners.clone() { listener(event, phase, self, cx); if !cx.propagate_event { return false; } } true }); };
         /// Matches `keystroke` under the focus path's contexts and dispatches bound actions until handled.
         pub(crate) fn dispatch_keystroke_bindings(&mut self, keystroke: &Keystroke, cx: &mut App) -> bool => { let Some(node) = self.focus_node() else { return false }; let path = self.rendered_frame.dispatch_tree.dispatch_path(node); let matched = self.rendered_frame.dispatch_tree.bindings_for_input(keystroke, &path); for action in matched.bindings { self.dispatch_action_on_node(node, action.as_ref(), cx); if !cx.propagate_event { return true; } } false };
         /// Sends unhandled key text to the focused input handler (for platforms without OS text input).
         pub(crate) fn insert_text_for_key(&mut self, event: &KeyDownEvent, cx: &mut App) => { let m = event.keystroke.modifiers; if m.control || m.alt || m.platform || m.function { return; } let Some(text) = event.keystroke.key_char.as_deref() else { return }; let Some(handler) = self.input_handler.clone() else { return }; handler.0.borrow_mut().replace_text_in_range(None, text, self, cx); cx.propagate_event = false; };
         /// Dispatches `action` from the focused element (or root) after current effects.
         pub fn dispatch_action(&mut self, action: Box<dyn Action>, cx: &mut App) => { let focus = self.focused_id(cx); let handle = self.handle; cx.defer(move |cx| { let _ = handle.update(cx, |_, window, cx| { if let Some(node) = window.focus_node_for(focus) { window.dispatch_action_on_node(node, action.as_ref(), cx); } }); }); };
-    }
-
-    /// GPUI's `dispatch_action_on_node`: global capture, window capture, window bubble, global bubble.
-    pub(crate) fn dispatch_action_on_node(
-        &mut self,
-        node: DispatchNodeId,
-        action: &dyn Action,
-        cx: &mut App,
-    ) {
-        let path = self.rendered_frame.dispatch_tree.dispatch_path(node);
-        let action_type = action.as_any().type_id();
-        if !cx.dispatch_global_action(action, DispatchPhase::Capture) {
-            return;
-        }
-        if !walk_phases(&path, |id, phase| {
-            for listener in self.rendered_frame.dispatch_tree.node(id).action_listeners.clone() {
-                if listener.action_type == action_type {
-                    if phase == DispatchPhase::Bubble {
-                        cx.propagate_event = false;
-                    }
-                    (listener.listener)(action.as_any(), phase, self, cx);
-                    if !cx.propagate_event {
-                        return false;
-                    }
-                }
-            }
-            true
-        }) {
-            return;
-        }
-        let _ = cx.dispatch_global_action(action, DispatchPhase::Bubble);
-    }
-
-    crate::impl_fns! {
+        /// GPUI's `dispatch_action_on_node`: global capture, window capture, window bubble, global bubble.
+        pub(crate) fn dispatch_action_on_node(&mut self, node: DispatchNodeId, action: &dyn Action, cx: &mut App,) => { let path = self.rendered_frame.dispatch_tree.dispatch_path(node); let action_type = action.as_any().type_id(); if !cx.dispatch_global_action(action, DispatchPhase::Capture) { return; }; if !walk_phases(&path, |id, phase| { for listener in self.rendered_frame.dispatch_tree.node(id).action_listeners.clone() { if listener.action_type == action_type { if phase == DispatchPhase::Bubble { cx.propagate_event = false; } (listener.listener)(action.as_any(), phase, self, cx); if !cx.propagate_event { return false; } } } true }) { return; } let _ = cx.dispatch_global_action(action, DispatchPhase::Bubble); };
         /// Leaving the window clears hover via a synthetic mouse-move with an empty hit test.
         pub(crate) fn on_hover_status_change(&mut self, hovered: bool, cx: &mut App) => { if self.hovered.replace(hovered) == hovered { return; }; if !hovered { let event = MouseMoveEvent { position: self.mouse_position, pressed_button: self.pressed_buttons.first().copied(), modifiers: self.modifiers, }; cx.propagate_event = true; self.dispatch_mouse_event(&event, cx); } self.refresh(); };
         /// Returns the non-occluded window control area under the mouse in the rendered frame.

@@ -150,29 +150,5 @@ impl FoloApp {
             .any()
     }
 
-    fn theme_select(&self, mode: Mode, key: &'static str, w: &Window, cx: &mut Cx<'_>) -> El {
-        let entries: Vec<_> = self.themes.of_mode(mode).cloned().collect();
-        let current = self.themes.entry_for(&self.theme_prefs, mode).id.clone();
-        let selected = entries.iter().position(|e| e.id == current).unwrap_or(0);
-        let options: SelOpts = entries
-            .iter()
-            .map(|e| {
-                let detail = match (e.custom, e.description.is_empty()) {
-                    (true, true) => SharedString::from("Custom theme"),
-                    (true, false) => format!("Custom · {}", e.description).into(),
-                    (false, _) => e.description.clone().into(),
-                };
-                (e.name.clone().into(), Some(detail))
-            })
-            .collect();
-        let ids: Vec<String> = entries.iter().map(|e| e.id.clone()).collect();
-        let name: SharedString = entries.get(selected).map(|e| e.name.clone()).unwrap_or_default().into();
-        let sel = self.kit(w, cx).select(key, name, options, selected, move |this, i, cx| {
-            let shown = this.themes.entry_for(&this.theme_prefs, mode).id.clone();
-            if let Some(id) = ids.get(i).filter(|id| **id != shown) {
-                this.pick_theme(id, cx);
-            }
-        });
-        div().w(px(SELECT_W)).child(sel).any()
-    }
+    crate::impl_fns! { fn theme_select(&self, mode: Mode, key: &'static str, w: &Window, cx: &mut Cx<'_>) -> El => { let entries: Vec<_> = self.themes.of_mode(mode).cloned().collect(); let current = self.themes.entry_for(&self.theme_prefs, mode).id.clone(); let selected = entries.iter().position(|e| e.id == current).unwrap_or(0); let options: SelOpts = entries .iter() .map(|e| { let detail = match (e.custom, e.description.is_empty()) { (true, true) => SharedString::from("Custom theme"), (true, false) => format!("Custom · {}", e.description).into(), (false, _) => e.description.clone().into(), }; (e.name.clone().into(), Some(detail)) }) .collect(); let ids: Vec<String> = entries.iter().map(|e| e.id.clone()).collect(); let name: SharedString = entries.get(selected).map(|e| e.name.clone()).unwrap_or_default().into(); let sel = self.kit(w, cx).select(key, name, options, selected, move |this, i, cx| { let shown = this.themes.entry_for(&this.theme_prefs, mode).id.clone(); if let Some(id) = ids.get(i).filter(|id| **id != shown) { this.pick_theme(id, cx); } }); div().w(px(SELECT_W)).child(sel).any() }; }
 }

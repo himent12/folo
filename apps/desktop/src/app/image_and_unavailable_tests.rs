@@ -169,31 +169,7 @@ fn retry_timers_backoff_reconnect_full_cap_and_cutoff_http_thumbnail() {
             t.load_cached_image(k, move |_: &dyn Backend| Err(err), cx);
         });
     };
-    fn backoff_retry(
-        h: &mut AppHarness,
-        im: &str,
-        kind: ImgKind,
-        waits: &[u64],
-        mut trigger: impl FnMut(&mut AppHarness, usize),
-    ) {
-        let k = img_key(im, kind);
-        for (i, &w) in waits.iter().enumerate() {
-            trigger(h, i);
-            h.check(|t| t.slot_state(&k) == "failed" && !t.store.unreachable());
-            h.advance(sec(w) - Duration::from_millis(1));
-            h.check_eq(|t| t.slot_state(&k), "failed");
-            h.advance(Duration::from_millis(1));
-            h.check_eq(|t| t.slot_state(&k), "none");
-        }
-        trigger(h, waits.len());
-        h.advance(sec(3600));
-        h.check(|t| t.slot_state(&k) == "failed" && t.image_failed(DS, im, kind));
-        h.act(|t, cx| {
-            t.retry_failed_image(DS, im, cx);
-            assert!(t.image(DS, im, kind, cx).is_none());
-        });
-        h.check(|t| t.slot_state(&k) == "ready" && !t.image_failed(DS, im, kind));
-    }
+    crate::impl_fns! { fn backoff_retry(h: &mut AppHarness, im: &str, kind: ImgKind, waits: &[u64], mut trigger: impl FnMut(&mut AppHarness, usize),) => { let k = img_key(im, kind); for (i, &w) in waits.iter().enumerate() { trigger(h, i); h.check(|t| t.slot_state(&k) == "failed" && !t.store.unreachable()); h.advance(sec(w) - Duration::from_millis(1)); h.check_eq(|t| t.slot_state(&k), "failed"); h.advance(Duration::from_millis(1)); h.check_eq(|t| t.slot_state(&k), "none"); } trigger(h, waits.len()); h.advance(sec(3600)); h.check(|t| t.slot_state(&k) == "failed" && t.image_failed(DS, im, kind)); h.act(|t, cx| { t.retry_failed_image(DS, im, cx); assert!(t.image(DS, im, kind, cx).is_none()); }); h.check(|t| t.slot_state(&k) == "ready" && !t.image_failed(DS, im, kind)); }; }
 
     for after_reconnect in [false, true] {
         let mut h = AppHarness::open();

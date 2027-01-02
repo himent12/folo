@@ -21,17 +21,9 @@ use super::{box_class_name, safe_score, slugify};
 use crate::api::ScoredBox;
 use crate::theme::{SANS, tokens};
 
-/// Colours derived from the active theme for off-thread annotated PNG rendering.
-#[derive(Clone, Debug)]
-pub struct ExportPalette {
-    pub classes: Vec<[u8; 4]>,
-    pub halo: [u8; 4],
-    pub chip_text: [u8; 4],
-    pub header_bg: [u8; 4],
-    pub header_text: [u8; 4],
-    pub header_meta: [u8; 4],
-    pub inset_bg: [u8; 4],
-    pub divider: [u8; 4],
+crate::pub_structs! {
+    /// Colours derived from the active theme for off-thread annotated PNG rendering.
+    #[derive(Clone, Debug)] pub struct ExportPalette { pub classes: Vec<[u8; 4]>, pub halo: [u8; 4], pub chip_text: [u8; 4], pub header_bg: [u8; 4], pub header_text: [u8; 4], pub header_meta: [u8; 4], pub inset_bg: [u8; 4], pub divider: [u8; 4], }
 }
 
 impl ExportPalette {
@@ -137,34 +129,7 @@ pub fn render_annotated_compare_png(
 
 crate::impl_fns! {
     fn blit(dst: &mut RgbaImage, src: &RgbaImage, ox: u32, oy: u32) => { let ((dw, dh), (sw, sh)) = (dst.dimensions(), src.dimensions()); for y in 0..sh.min(dh.saturating_sub(oy)) { for x in 0..sw.min(dw.saturating_sub(ox)) { dst.put_pixel(ox + x, oy + y, *src.get_pixel(x, y)); } } };
-}
-
-fn clip_box_to_pane(b: &ScoredBox, ox: u32, oy: u32, pane_w: u32, pane_h: u32) -> Option<RectI> {
-    if ![b.x1, b.y1, b.x2, b.y2].into_iter().all(f32::is_finite)
-        || b.x2 <= b.x1
-        || b.y2 <= b.y1
-        || pane_w == 0
-        || pane_h == 0
-    {
-        return None;
-    }
-    let (pw, ph) = (pane_w as f64, pane_h as f64);
-    let (x1, y1, x2, y2) = (
-        (b.x1 as f64).clamp(0., pw),
-        (b.y1 as f64).clamp(0., ph),
-        (b.x2 as f64).clamp(0., pw),
-        (b.y2 as f64).clamp(0., ph),
-    );
-    if x2 <= x1 || y2 <= y1 {
-        return None;
-    }
-    let (lx, ty, rx, by) = (
-        ox as i64 + x1.round() as i64,
-        oy as i64 + y1.round() as i64,
-        ox as i64 + x2.round() as i64,
-        oy as i64 + y2.round() as i64,
-    );
-    Some(rect(lx, ty, (rx - lx).max(1), (by - ty).max(1)))
+    fn clip_box_to_pane(b: &ScoredBox, ox: u32, oy: u32, pane_w: u32, pane_h: u32) -> Option<RectI> => { if ![b.x1, b.y1, b.x2, b.y2].into_iter().all(f32::is_finite) || b.x2 <= b.x1 || b.y2 <= b.y1 || pane_w == 0 || pane_h == 0 { return None; } let (pw, ph) = (pane_w as f64, pane_h as f64); let (x1, y1, x2, y2) = ( (b.x1 as f64).clamp(0., pw), (b.y1 as f64).clamp(0., ph), (b.x2 as f64).clamp(0., pw), (b.y2 as f64).clamp(0., ph), ); if x2 <= x1 || y2 <= y1 { return None; } let (lx, ty, rx, by) = ( ox as i64 + x1.round() as i64, oy as i64 + y1.round() as i64, ox as i64 + x2.round() as i64, oy as i64 + y2.round() as i64, ); Some(rect(lx, ty, (rx - lx).max(1), (by - ty).max(1))) };
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -229,58 +194,20 @@ crate::impl_fns! {
     fn stroke_rect(img: &mut RgbaImage, r: RectI, thickness: i64, color: [u8; 4], clip: RectI) => { let t = thickness.max(1); let mid_h = r.h.saturating_sub(2 * t).max(0); for side in [ rect(r.x, r.y, r.w, t), rect(r.x, r.y.saturating_add(r.h).saturating_sub(t), r.w, t), rect(r.x, r.y.saturating_add(t), t, mid_h), rect(r.x.saturating_add(r.w).saturating_sub(t), r.y.saturating_add(t), t, mid_h), ] { fill_rect_clipped(img, side, color, clip); } };
 }
 
-#[derive(Clone, Copy)]
-struct RectI {
-    x: i64,
-    y: i64,
-    w: i64,
-    h: i64,
-}
+crate::pub_structs! { #[derive(Clone, Copy)] struct RectI { x: i64, y: i64, w: i64, h: i64, } }
 impl RectI {
     crate::impl_fns! {
         fn intersects(self, o: RectI, pad: i64) -> bool => self.x < o.x + o.w + pad && self.x + self.w + pad > o.x && self.y < o.y + o.h + pad && self.y + self.h + pad > o.y;
     }
 }
 
-#[derive(Clone, Copy)]
-struct TextStyle {
-    font_px: f32,
-    scale: u32,
-    medium: bool,
-    color: [u8; 4],
-    clip: RectI,
-}
+crate::pub_structs! { #[derive(Clone, Copy)] struct TextStyle { font_px: f32, scale: u32, medium: bool, color: [u8; 4], clip: RectI, } }
 
 crate::impl_fns! {
     fn blend_pixel(dst: &mut image::Rgba<u8>, src: [u8; 4]) => { let sa = src[3] as u32; if sa == 0 { return; }; if sa == 255 { *dst = image::Rgba(src); return; } let inv = 255 - sa; for i in 0..3 { dst[i] = ((src[i] as u32 * sa + dst[i] as u32 * inv) / 255) as u8; } dst[3] = (sa + (dst[3] as u32 * inv) / 255).min(255) as u8; };
     fn fill_rect_clipped(img: &mut RgbaImage, r: RectI, color: [u8; 4], clip: RectI) => { if r.w <= 0 || r.h <= 0 { return; } let (x0, y0) = (r.x.max(clip.x).max(0), r.y.max(clip.y).max(0)); let x1 = r.x.saturating_add(r.w).min(clip.x + clip.w).min(img.width() as i64); let y1 = r.y.saturating_add(r.h).min(clip.y + clip.h).min(img.height() as i64); for py in y0..y1 { for px in x0..x1 { blend_pixel(img.get_pixel_mut(px as u32, py as u32), color); } } };
-}
-
-/// Normalizes ASCII and Unicode line/paragraph breaks into single spaces for single-line shaping.
-fn single_line_text(text: &str) -> Cow<'_, str> {
-    let is_break = |ch: char| {
-        matches!(
-            ch,
-            '\n' | '\r' | '\u{000B}' | '\u{000C}' | '\u{001C}'
-                ..='\u{001E}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
-        )
-    };
-    if !text.chars().any(is_break) {
-        return Cow::Borrowed(text);
-    }
-    let (mut out, mut prev_cr) = (String::with_capacity(text.len()), false);
-    for ch in text.chars() {
-        if ch == '\r' {
-            out.push(' ');
-            prev_cr = true;
-        } else {
-            if ch != '\n' || !prev_cr {
-                out.push(if is_break(ch) { ' ' } else { ch });
-            }
-            prev_cr = false;
-        }
-    }
-    Cow::Owned(out)
+    /// Normalizes ASCII and Unicode line/paragraph breaks into single spaces for single-line shaping.
+    fn single_line_text(text: &str) -> Cow<'_, str> => { let is_break = |ch: char| { matches!( ch, '\n' | '\r' | '\u{000B}' | '\u{000C}' | '\u{001C}' ..='\u{001E}' | '\u{0085}' | '\u{2028}' | '\u{2029}' ) }; if !text.chars().any(is_break) { return Cow::Borrowed(text); } let (mut out, mut prev_cr) = (String::with_capacity(text.len()), false); for ch in text.chars() { if ch == '\r' { out.push(' '); prev_cr = true; } else { if ch != '\n' || !prev_cr { out.push(if is_break(ch) { ' ' } else { ch }); } prev_cr = false; } } Cow::Owned(out) };
 }
 
 struct ExportText {
@@ -297,25 +224,7 @@ impl ExportText {
             wts.shape_line(s.clone(), px(font_px), &[TextRun::plain(s.len(), f, white())], None)
         };
         fn line_height(&self, font_px: f32, fallback_scale: u32) -> u32 => { let Some(wts) = &self.wts else { return 7 * fallback_scale }; let shaped = Self::shape(wts, "Ag", font_px, true); let h = (f32::from(shaped.ascent) + f32::from(shaped.descent)).ceil(); if h.is_finite() && h >= 1.0 { h as u32 } else { font_px.ceil().max(1.0) as u32 } };
-    }
-
-    fn measure(&self, text: &str, font_px: f32, fallback_scale: u32, medium: bool) -> (f32, f32) {
-        let clean = single_line_text(text);
-        if clean.is_empty() {
-            return (0.0, self.line_height(font_px, fallback_scale) as f32);
-        }
-        if let Some(wts) = &self.wts {
-            let shaped = Self::shape(wts, clean.into_owned(), font_px, medium);
-            return (
-                f32::from(shaped.width).max(0.0),
-                (f32::from(shaped.ascent) + f32::from(shaped.descent)).max(font_px),
-            );
-        }
-        let n = clean.chars().count() as u32;
-        (
-            (if n == 0 { 0 } else { n * 6 * fallback_scale - fallback_scale }) as f32,
-            (7 * fallback_scale) as f32,
-        )
+        fn measure(&self, text: &str, font_px: f32, fallback_scale: u32, medium: bool) -> (f32, f32) => { let clean = single_line_text(text); if clean.is_empty() { return (0.0, self.line_height(font_px, fallback_scale) as f32); }; if let Some(wts) = &self.wts { let shaped = Self::shape(wts, clean.into_owned(), font_px, medium); return ( f32::from(shaped.width).max(0.0), (f32::from(shaped.ascent) + f32::from(shaped.descent)).max(font_px), ); } let n = clean.chars().count() as u32; ( (if n == 0 { 0 } else { n * 6 * fallback_scale - fallback_scale }) as f32, (7 * fallback_scale) as f32, ) };
     }
 
     fn draw_clipped(&self, img: &mut RgbaImage, text: &str, area: RectI, style: TextStyle) {
@@ -404,58 +313,10 @@ impl ExportText {
         }
     }
 
-    fn truncate_to_width(
-        wts: &WindowTextSystem,
-        text: &str,
-        max_width: f32,
-        font_px: f32,
-        medium: bool,
-    ) -> String {
-        let width_of = |s: &str| f32::from(Self::shape(wts, s.to_string(), font_px, medium).width);
-        if width_of(text) <= max_width {
-            return text.to_string();
-        }
-        let chars: Vec<char> = text.chars().collect();
-        let (mut lo, mut hi) = (0usize, chars.len());
-        while lo < hi {
-            let mid = (lo + hi).div_ceil(2);
-            let mut cand: String = chars[..mid].iter().collect();
-            cand.push('…');
-            if width_of(&cand) <= max_width { lo = mid } else { hi = mid - 1 }
-        }
-        if lo == 0 {
-            if width_of("…") <= max_width { "…".into() } else { String::new() }
-        } else {
-            let mut out: String = chars[..lo].iter().collect();
-            out.push('…');
-            out
-        }
-    }
+    crate::impl_fns! { fn truncate_to_width(wts: &WindowTextSystem, text: &str, max_width: f32, font_px: f32, medium: bool,) -> String => { let width_of = |s: &str| f32::from(Self::shape(wts, s.to_string(), font_px, medium).width); if width_of(text) <= max_width { return text.to_string(); } let chars: Vec<char> = text.chars().collect(); let (mut lo, mut hi) = (0usize, chars.len()); while lo < hi { let mid = (lo + hi).div_ceil(2); let mut cand: String = chars[..mid].iter().collect(); cand.push('…'); if width_of(&cand) <= max_width { lo = mid } else { hi = mid - 1 } }; if lo == 0 { if width_of("…") <= max_width { "…".into() } else { String::new() } } else { let mut out: String = chars[..lo].iter().collect(); out.push('…'); out } }; }
 }
 
-fn draw_text_5x7(img: &mut RgbaImage, text: &str, x: i64, y: i64, max_width: u32, style: TextStyle) {
-    let (sc, max_x, mut cx) = (style.scale as i64, x.saturating_add(max_width as i64), x);
-    for ch in text.chars() {
-        if cx.saturating_add(5 * sc) > max_x {
-            break;
-        }
-        let packed = glyph_5x7(ch);
-        for row in 0..7i64 {
-            let bits = (packed >> ((6 - row) * 8)) & 0x1F;
-            for col in 0..5i64 {
-                if (bits & (1 << (4 - col))) != 0 {
-                    fill_rect_clipped(
-                        img,
-                        rect(cx + col * sc, y + row * sc, sc, sc),
-                        style.color,
-                        style.clip,
-                    );
-                }
-            }
-        }
-        cx = cx.saturating_add(6 * sc);
-    }
-}
+crate::impl_fns! { fn draw_text_5x7(img: &mut RgbaImage, text: &str, x: i64, y: i64, max_width: u32, style: TextStyle) => { let (sc, max_x, mut cx) = (style.scale as i64, x.saturating_add(max_width as i64), x); for ch in text.chars() { if cx.saturating_add(5 * sc) > max_x { break; } let packed = glyph_5x7(ch); for row in 0..7i64 { let bits = (packed >> ((6 - row) * 8)) & 0x1F; for col in 0..5i64 { if (bits & (1 << (4 - col))) != 0 { fill_rect_clipped( img, rect(cx + col * sc, y + row * sc, sc, sc), style.color, style.clip, ); } } } cx = cx.saturating_add(6 * sc); } }; }
 
 /// Crisp 5×7 bitmap fallback glyphs (7 rows packed MSB-first in 56 bits) used without a `TextSystem`.
 fn glyph_5x7(ch: char) -> u64 {

@@ -47,28 +47,9 @@ refineable! {
 }
 
 impl TextStyle {
-    /// This style with `style` applied: colors blend, other fields are replaced.
-    pub fn highlight(mut self, style: impl Into<HighlightStyle>) -> Self {
-        let style = style.into();
-        if let Some(weight) = style.font_weight {
-            self.font_weight = weight;
-        }
-        if let Some(style) = style.font_style {
-            self.font_style = style;
-        }
-        if let Some(color) = style.color {
-            self.color = self.color.blend(color);
-        }
-        if let Some(factor) = style.fade_out {
-            self.color.fade_out(factor);
-        }
-        self.background_color = style.background_color.or(self.background_color);
-        self.underline = style.underline.or(self.underline);
-        self.strikethrough = style.strikethrough.or(self.strikethrough);
-        self
-    }
-
     crate::impl_fns! {
+        /// This style with `style` applied: colors blend, other fields are replaced.
+        pub fn highlight(mut self, style: impl Into<HighlightStyle>) -> Self => { let style = style.into(); if let Some(weight) = style.font_weight { self.font_weight = weight; }; if let Some(style) = style.font_style { self.font_style = style; }; if let Some(color) = style.color { self.color = self.color.blend(color); }; if let Some(factor) = style.fade_out { self.color.fade_out(factor); } self.background_color = style.background_color.or(self.background_color); self.underline = style.underline.or(self.underline); self.strikethrough = style.strikethrough.or(self.strikethrough); self };
         /// The font this style selects.
         pub fn font(&self) -> Font => Font { family: self.font_family.clone(), features: self.font_features.clone(), fallbacks: self.font_fallbacks.clone(), weight: self.font_weight, style: self.font_style };
         /// Borrowed key view of the font this style selects (zero clones).
@@ -111,23 +92,8 @@ impl HighlightStyle {
     crate::impl_fns! {
         /// A highlight that only sets the color.
         pub fn color(color: Hsla) -> Self => Self { color: Some(color), ..Default::default() };
-    }
-
-    /// This highlight blended with `other`: colors blend and fades compound, other fields are replaced.
-    #[must_use]
-    pub fn highlight(self, other: HighlightStyle) -> Self {
-        Self {
-            color: other.color.map(|c| self.color.map_or(c, |base| base.blend(c))).or(self.color),
-            font_weight: other.font_weight.or(self.font_weight),
-            font_style: other.font_style.or(self.font_style),
-            background_color: other.background_color.or(self.background_color),
-            underline: other.underline.or(self.underline),
-            strikethrough: other.strikethrough.or(self.strikethrough),
-            fade_out: other
-                .fade_out
-                .map(|src| self.fade_out.map_or(src, |dst| (dst * (1. + src)).clamp(0., 1.)))
-                .or(self.fade_out),
-        }
+        /// This highlight blended with `other`: colors blend and fades compound, other fields are replaced.
+        #[must_use] pub fn highlight(self, other: HighlightStyle) -> Self => Self { color: other.color.map(|c| self.color.map_or(c, |base| base.blend(c))).or(self.color), font_weight: other.font_weight.or(self.font_weight), font_style: other.font_style.or(self.font_style), background_color: other.background_color.or(self.background_color), underline: other.underline.or(self.underline), strikethrough: other.strikethrough.or(self.strikethrough), fade_out: other .fade_out .map(|src| self.fade_out.map_or(src, |dst| (dst * (1. + src)).clamp(0., 1.))) .or(self.fade_out), };
     }
 }
 

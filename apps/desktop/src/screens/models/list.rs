@@ -11,36 +11,11 @@ use crate::arch::ArchFamily;
 use crate::controls::focus_tip;
 use crate::screens::{FirstStep, page_header, th};
 
-/// Filters `models` by optional architecture family, optional scale, and case-insensitive substring
-/// query across model name, id, architecture (`folo-*` / `folo2-*`), source run name, evaluation
-/// group label, published description and class names.
-pub fn filter_models_with_family<'a>(
-    store: &crate::store::Store,
-    models: &'a [Model],
-    family: Option<ArchFamily>,
-    arch: Option<Arch>,
-    query: &str,
-) -> Vec<&'a Model> {
-    let q = query.trim().to_lowercase();
-    models
-        .iter()
-        .filter(|m| {
-            let ma = store.model_arch(m);
-            family.is_none_or(|f| ma.family == f)
-                && arch.is_none_or(|a| ma.scale == a)
-                && (q.is_empty()
-                    || contains_query(&m.name, &q)
-                    || contains_query(&m.id, &q)
-                    || m.about.as_deref().is_some_and(|s| contains_query(s, &q))
-                    || ma.matches_query(&q)
-                    || m.classes.iter().any(|c| contains_query(c, &q))
-                    || m.run_id
-                        .as_deref()
-                        .and_then(|id| store.run(id))
-                        .is_some_and(|r| contains_query(&r.name, &q))
-                    || contains_query(&eval_set(store, m).label, &q))
-        })
-        .collect()
+crate::impl_fns! {
+    /// Filters `models` by optional architecture family, optional scale, and case-insensitive substring
+    /// query across model name, id, architecture (`folo-*` / `folo2-*`), source run name, evaluation
+    /// group label, published description and class names.
+    pub fn filter_models_with_family['a](store: &crate::store::Store, models: &'a [Model], family: Option<ArchFamily>, arch: Option<Arch>, query: &str,) -> Vec<&'a Model> => { let q = query.trim().to_lowercase(); models .iter() .filter(|m| { let ma = store.model_arch(m); family.is_none_or(|f| ma.family == f) && arch.is_none_or(|a| ma.scale == a) && (q.is_empty() || contains_query(&m.name, &q) || contains_query(&m.id, &q) || m.about.as_deref().is_some_and(|s| contains_query(s, &q)) || ma.matches_query(&q) || m.classes.iter().any(|c| contains_query(c, &q)) || m.run_id .as_deref() .and_then(|id| store.run(id)) .is_some_and(|r| contains_query(&r.name, &q)) || contains_query(&eval_set(store, m).label, &q)) }) .collect() };
 }
 
 /// Filters `models` by optional architecture and case-insensitive substring query.
@@ -330,16 +305,7 @@ const ARCH_W: f32 = 100.;
 const MAP_W: f32 = 130.;
 const SOURCE_W: f32 = 150.;
 
-fn group_head(t: &Theme, label: &str, n: usize, ranked: bool) -> folo_ui::Div {
-    row_rule(t, 8.)
-        .h(px(32.))
-        .bg(t.bg_raised)
-        .pair(
-            sm(t.text_secondary, label.to_string()).med().ellipsis(),
-            sm_tnum(t.text_tertiary, n.to_string()),
-        )
-        .child_if(!ranked, || muted(t, "not ranked").nw())
-}
+crate::impl_fns! { fn group_head(t: &Theme, label: &str, n: usize, ranked: bool) -> folo_ui::Div => row_rule(t, 8.) .h(px(32.)) .bg(t.bg_raised) .pair( sm(t.text_secondary, label.to_string()).med().ellipsis(), sm_tnum(t.text_tertiary, n.to_string()), ) .child_if(!ranked, || muted(t, "not ranked").nw()); }
 
 crate::screens::kit::cols_spec! {
     struct ModelCols {

@@ -29,19 +29,7 @@ crate::impl_fns! {
     pub(crate) fn needs_token() -> ApiError => ApiError::new("unauthorized", "This server needs a token").with_hint("It was started with `folo serve --token`, and FOLO Desktop can't send one. Start it without `--token`, or connect to another server.");
     fn status_error(status: u16) -> ApiError => if status == 401 { needs_token() } else { ApiError::new("http_error", format!("folo serve answered HTTP {status}")).with_status(status) };
     fn cond_query(sep: char, condition: Option<(&str, u8)>) -> String => condition.map_or_else(String::new, |(c, s)| format!("{sep}condition={}&severity={s}", seg(c)));
-}
-
-pub(super) fn tls_config() -> ureq::tls::TlsConfig {
-    static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
-    let provider =
-        Arc::clone(PROVIDER.get_or_init(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider())));
-    ureq::tls::TlsConfig::builder()
-        .provider(ureq::tls::TlsProvider::Rustls)
-        .unversioned_rustls_crypto_provider(provider)
-        .build()
-}
-
-crate::impl_fns! {
+    pub(super) fn tls_config() -> ureq::tls::TlsConfig => { static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new(); let provider = Arc::clone(PROVIDER.get_or_init(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()))); ureq::tls::TlsConfig::builder() .provider(ureq::tls::TlsProvider::Rustls) .unversioned_rustls_crypto_provider(provider) .build() };
     fn build_agent(global: Option<Duration>, recv: Option<Duration>, per_read: Option<Duration>) -> ureq::Agent => ureq::Agent::config_builder() .http_status_as_error(false) .timeout_connect(Some(Duration::from_secs(2))) .timeout_global(global) .timeout_recv_response(recv) .timeout_per_read(per_read) .tls_config(tls_config()) .build() .into();
     /// Format a server message/hint as a sentence (capitalized, ending in punctuation; backtick names preserved).
     fn sentence(s: &str) -> String => { let t = s.trim(); let mut chars = t.chars(); let mut out: String = match chars.next() { None => return String::new(), Some('`') => t.to_string(), Some(first) => first.to_uppercase().chain(chars).collect(), }; if !out.ends_with(['.', '!', '?']) { out.push('.'); } out };
@@ -66,52 +54,13 @@ pub(crate) fn address_ok(typed: &str) -> bool {
 
 crate::impl_fns! {
     fn port_ok(authority: &str) -> bool => { let hp = authority.rsplit('@').next().unwrap_or(authority); let after = match hp.strip_prefix('[') { Some(v6) => v6.split_once(']').map_or("", |(_, rest)| rest), None => hp.find(':').map_or("", |i| &hp[i..]), }; match after.strip_prefix(':') { None => after.is_empty(), Some(p) => { !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|n| n > 0) } } };
+    /// Split an SSE stream into `(event, data)` pairs until EOF, `go` returns false, or `on_event` returns false.
+    pub fn parse_sse_while(reader: impl BufRead, go: impl Fn() -> bool, mut on_event: impl FnMut(&str, &str) -> bool,) => { let (mut event, mut data) = (String::new(), String::new()); for line in reader.lines() { let Ok(line) = line else { return }; if !go() { return; } let line = line.trim_end_matches('\r'); if line.is_empty() { if !data.is_empty() && !on_event(if event.is_empty() { "message" } else { event.as_str() }, &data) { return; } event.clear(); data.clear(); } else if let Some(v) = line.strip_prefix("event:") { event = v.trim_start().to_string(); } else if let Some(v) = line.strip_prefix("data:") { if !data.is_empty() { data.push('\n'); } data.push_str(v.strip_prefix(' ').unwrap_or(v)); } } };
 }
 
-/// Split an SSE stream into `(event, data)` pairs until EOF, `go` returns false, or `on_event` returns false.
-pub fn parse_sse_while(
-    reader: impl BufRead,
-    go: impl Fn() -> bool,
-    mut on_event: impl FnMut(&str, &str) -> bool,
-) {
-    let (mut event, mut data) = (String::new(), String::new());
-    for line in reader.lines() {
-        let Ok(line) = line else { return };
-        if !go() {
-            return;
-        }
-        let line = line.trim_end_matches('\r');
-        if line.is_empty() {
-            if !data.is_empty() && !on_event(if event.is_empty() { "message" } else { event.as_str() }, &data)
-            {
-                return;
-            }
-            event.clear();
-            data.clear();
-        } else if let Some(v) = line.strip_prefix("event:") {
-            event = v.trim_start().to_string();
-        } else if let Some(v) = line.strip_prefix("data:") {
-            if !data.is_empty() {
-                data.push('\n');
-            }
-            data.push_str(v.strip_prefix(' ').unwrap_or(v));
-        }
-    }
-}
-
-#[derive(Default)]
-struct ArchCache {
-    generation: u64,
-    runs: HashMap<String, String>,
-    models: HashMap<String, String>,
-}
-
-pub struct HttpBackend {
-    base: String,
-    agent: ureq::Agent,
-    stream_agent: ureq::Agent,
-    not_an_address: Option<String>,
-    arch_cache: Mutex<ArchCache>,
+crate::pub_structs! {
+    #[derive(Default)] struct ArchCache { generation: u64, runs: HashMap<String, String>, models: HashMap<String, String>, }
+    pub struct HttpBackend { base: String, agent: ureq::Agent, stream_agent: ureq::Agent, not_an_address: Option<String>, arch_cache: Mutex<ArchCache>, }
 }
 
 impl HttpBackend {
@@ -184,67 +133,9 @@ impl HttpBackend {
     crate::impl_fns! {
         fn decode[T: DeserializeOwned](&self, mut resp: ureq::http::Response<ureq::Body>) -> ApiResult<T> => { let status = resp.status().as_u16(); if status >= 400 { return Err(self.error_response(resp)); }; if status == 204 { return serde_json::from_slice(b"null").map_err(|e| ApiError::new("bad_response", e.to_string())); } json(resp.body_mut(), 256 << 20) .map_err(|e| self.body_failed(e, "Unexpected response from folo serve: ")) };
         fn get_with_header[T: DeserializeOwned](&self, path: &str, header: &str,) -> ApiResult<(T, Option<String>)> => { let resp = self.agent.get(&self.url(path)).call().map_err(|e| self.unreachable(&e))?; let hdr = resp .headers() .get(header) .and_then(|v| v.to_str().ok()) .map(|s| s.trim().to_string()) .filter(|s| !s.is_empty()); Ok((self.decode(resp)?, hdr)) };
-    }
-
-    /// Fetch up to `limit` (default 100) items across server pages capped at 1000 each.
-    fn paged<P: DeserializeOwned, T>(
-        &self,
-        offset: u32,
-        limit: u32,
-        mut make_path: impl FnMut(u64, u64) -> String,
-        mut split: impl FnMut(P) -> (u64, Vec<T>),
-    ) -> ApiResult<(u64, Vec<T>)> {
-        let want = if limit == 0 { 100 } else { limit } as u64;
-        let (mut items, mut cur) = (Vec::new(), offset as u64);
-        let mut total;
-        loop {
-            let (t, page_items) =
-                split(self.get::<P>(&make_path(cur, (want - items.len() as u64).min(1000)))?);
-            total = t;
-            let n = page_items.len() as u64;
-            items.extend(page_items);
-            cur += n;
-            if n == 0 || items.len() as u64 >= want || cur >= total {
-                break;
-            }
-        }
-        Ok((total, items))
-    }
-
-    fn sse_stream<E: Send + 'static>(
-        &self,
-        path: &str,
-        parse: fn(&str, &str) -> Option<Result<E, serde_json::Error>>,
-        is_final: fn(&E) -> bool,
-    ) -> ApiResult<EventStream<E>> {
-        let resp = self.check_status(
-            self.stream_agent
-                .get(&self.url(path))
-                .header("Accept", "text/event-stream")
-                .call()
-                .map_err(|e| self.unreachable(&e))?,
-        )?;
-        let (tx, rx) = channel();
-        let (sub, cancel) = EventStream::new(rx);
-        let reader = BufReader::new(resp.into_body().into_reader());
-        std::thread::spawn(move || {
-            parse_sse_while(
-                reader,
-                || !cancel.load(Ordering::Relaxed),
-                |name, data| match parse(name, data) {
-                    Some(Ok(ev)) if is_final(&ev) => {
-                        let _ = tx.send(ev);
-                        false
-                    }
-                    Some(Ok(ev)) => tx.send(ev).is_ok(),
-                    _ => true,
-                },
-            );
-        });
-        Ok(sub)
-    }
-
-    crate::impl_fns! {
+        /// Fetch up to `limit` (default 100) items across server pages capped at 1000 each.
+        fn paged[P: DeserializeOwned, T](&self, offset: u32, limit: u32, mut make_path: impl FnMut(u64, u64) -> String, mut split: impl FnMut(P) -> (u64, Vec<T>),) -> ApiResult<(u64, Vec<T>)> => { let want = if limit == 0 { 100 } else { limit } as u64; let (mut items, mut cur) = (Vec::new(), offset as u64); let mut total; loop { let (t, page_items) = split(self.get::<P>(&make_path(cur, (want - items.len() as u64).min(1000)))?); total = t; let n = page_items.len() as u64; items.extend(page_items); cur += n; if n == 0 || items.len() as u64 >= want || cur >= total { break; } } Ok((total, items)) };
+        fn sse_stream[E: Send + 'static](&self, path: &str, parse: fn(&str, &str) -> Option<Result<E, serde_json::Error>>, is_final: fn(&E) -> bool,) -> ApiResult<EventStream<E>> => { let resp = self.check_status( self.stream_agent .get(&self.url(path)) .header("Accept", "text/event-stream") .call() .map_err(|e| self.unreachable(&e))?, )?; let (tx, rx) = channel(); let (sub, cancel) = EventStream::new(rx); let reader = BufReader::new(resp.into_body().into_reader()); std::thread::spawn(move || { parse_sse_while( reader, || !cancel.load(Ordering::Relaxed), |name, data| match parse(name, data) { Some(Ok(ev)) if is_final(&ev) => { let _ = tx.send(ev); false } Some(Ok(ev)) => tx.send(ev).is_ok(), _ => true, }, ); }); Ok(sub) };
         fn run_body(config: &TrainConfig, arch: Option<&str>, retries: Option<u32>,) -> ApiResult<serde_json::Value> => { let mut body = serde_json::to_value(config) .map_err(|e| ApiError::new("bad_request", format!("Could not encode run config: {e}")))?; if let Some(obj) = body.as_object_mut() { if let Some(arch) = arch { obj.insert("arch".into(), arch.into()); }; if let Some(n) = retries.filter(|_| config.compute.is_some()) { obj.insert("max_preempt_retries".into(), n.into()); } } Ok(body) };
         fn cache_arch(&self, cache_gen: u64, run_id: Option<String>, model_id: Option<String>, arch: String) => { let mut cache = self.arch_cache.lock().unwrap(); if cache.generation == cache_gen { if let Some(rid) = run_id { cache.runs.insert(rid, arch.clone()); }; if let Some(mid) = model_id { cache.models.insert(mid, arch); } } };
     }
@@ -394,30 +285,7 @@ impl Backend for HttpBackend {
         fn clear_arch_cache(&self) => { let mut c = self.arch_cache.lock().unwrap(); c.generation = c.generation.wrapping_add(1); c.runs.clear(); c.models.clear(); };
         fn forget_model_arch(&self, id: &str, run_id: Option<&str>) => { let mut c = self.arch_cache.lock().unwrap(); c.generation = c.generation.wrapping_add(1); c.models.remove(id); if let Some(rid) = run_id { c.runs.remove(rid); } };
         fn estimate_run_with_arch(&self, config: &TrainConfig, arch_override: Option<&str>) -> ApiResult<RunEstimate> => match arch_override { None => self.estimate_run(config), Some(arch) => self.post("/runs/estimate", &Self::run_body(config, Some(arch), None)?) };
-    }
-
-    fn health(&self) -> ApiResult<Health> {
-        let mut resp = self.agent.get(&self.url("/health")).call().map_err(|e| self.unreachable(&e))?;
-        let status = resp.status().as_u16();
-        let body = if resp.status().is_success() {
-            json::<Health>(resp.body_mut(), BODY_LIMIT).map(Ok)
-        } else {
-            json::<folo_api::ErrorBody>(resp.body_mut(), BODY_LIMIT).map(Err)
-        };
-        match body {
-            Ok(Ok(h)) if h.status == "ok" => Ok(h),
-            Ok(Ok(_)) => Err(self.not_folo(status)),
-            Ok(Err(b)) => Err(server_error(b, status)),
-            Err(ureq::Error::Io(_) | ureq::Error::Timeout(_) | ureq::Error::ConnectionFailed)
-                if status >= 400 =>
-            {
-                Err(status_error(status))
-            }
-            Err(e @ (ureq::Error::Io(_) | ureq::Error::Timeout(_) | ureq::Error::ConnectionFailed)) => {
-                Err(self.body_failed(e, ""))
-            }
-            Err(_) => Err(self.not_folo(status)),
-        }
+        fn health(&self) -> ApiResult<Health> => { let mut resp = self.agent.get(&self.url("/health")).call().map_err(|e| self.unreachable(&e))?; let status = resp.status().as_u16(); let body = if resp.status().is_success() { json::<Health>(resp.body_mut(), BODY_LIMIT).map(Ok) } else { json::<folo_api::ErrorBody>(resp.body_mut(), BODY_LIMIT).map(Err) }; match body { Ok(Ok(h)) if h.status == "ok" => Ok(h), Ok(Ok(_)) => Err(self.not_folo(status)), Ok(Err(b)) => Err(server_error(b, status)), Err(ureq::Error::Io(_) | ureq::Error::Timeout(_) | ureq::Error::ConnectionFailed) if status >= 400 => { Err(status_error(status)) } Err(e @ (ureq::Error::Io(_) | ureq::Error::Timeout(_) | ureq::Error::ConnectionFailed)) => { Err(self.body_failed(e, "")) } Err(_) => Err(self.not_folo(status)), } };
     }
 
     optional_routes!(http_routes);
@@ -451,116 +319,17 @@ impl Backend for HttpBackend {
         fn create_generated_bench(&self, req: &CreateGeneratedBench) -> Bench => post_slow("/bench/benchmarks", req);
     }
 
-    fn val_thresholds(
-        &self,
-        model_id: &str,
-        dataset_id: &str,
-        split: Split,
-    ) -> ApiResult<Option<folo_vision::ThresholdCalibration>> {
-        #[derive(serde::Deserialize)]
-        struct Resp {
-            #[serde(default)]
-            thresholds: Option<folo_vision::ThresholdCalibration>,
-        }
-        let body = serde_json::json!({ "model_id": model_id, "dataset_id": dataset_id, "split": split });
-        Ok(self.post_slow::<_, Resp>("/val", &body)?.thresholds)
-    }
-
-    fn export_model_with_options(&self, id: &str, opts: ModelExportOptions) -> ApiResult<ExportResult> {
-        if opts.format != "onnx" {
-            return self.export_model(id, opts.format);
-        }
-        let mut body =
-            serde_json::Map::from_iter([("format".into(), serde_json::json!(folo_api::ExportFormat::Onnx))]);
-        let both = opts.dynamic_batch && opts.dynamic_hw;
-        for (k, on) in [
-            ("decode", opts.decode),
-            ("dynamic", both),
-            ("dynamic_batch", !both && opts.dynamic_batch),
-            ("dynamic_hw", !both && opts.dynamic_hw),
-            ("half", opts.half),
-        ] {
-            if on {
-                body.insert(k.into(), true.into());
-            }
-        }
-        self.post(&format!("/models/{}/export", seg(id)), &body)
-    }
-
-    fn export_download_url_with_options(&self, id: &str, opts: ModelExportOptions) -> Option<String> {
-        if self.not_an_address.is_some() {
-            return None;
-        }
-        if opts.format != "onnx" {
-            return self.export_download_url(id, opts.format);
-        }
-        if opts.dynamic_batch != opts.dynamic_hw {
-            return None;
-        }
-        let mut url = self.url(&format!("/models/{}/weights?format=onnx", seg(id)));
-        for (flag, q) in
-            [(opts.decode, "&decode=true"), (opts.dynamic_batch, "&dynamic=true"), (opts.half, "&half=true")]
-        {
-            if flag {
-                url.push_str(q);
-            }
-        }
-        Some(url)
-    }
-
-    fn model_arch(&self, id: &str) -> ApiResult<Option<String>> {
-        let cache_gen = {
-            let cache = self.arch_cache.lock().unwrap();
-            if let Some(cached) = cache.models.get(id).cloned() {
-                return Ok(Some(cached));
-            }
-            cache.generation
-        };
-        let (model, header) =
-            self.get_with_header::<Model>(&format!("/models/{}", seg(id)), "x-folo-arch")?;
-        if let Some(arch) = header.as_deref().and_then(crate::arch::ModelArch::parse) {
-            let s = arch.as_str().to_string();
-            self.cache_arch(cache_gen, model.run_id, Some(id.to_string()), s.clone());
-            return Ok(Some(s));
-        }
-        Ok(None)
-    }
-
-    fn run_preemption(&self, id: &str) -> ApiResult<Option<RunPreemption>> {
-        #[derive(serde::Deserialize)]
-        struct Detail {
-            cloud_preemption: Option<RunPreemption>,
-        }
-        Ok(self.get::<Detail>(&format!("/runs/{}", seg(id)))?.cloud_preemption)
-    }
-
     crate::impl_fns! {
+        fn val_thresholds(&self, model_id: &str, dataset_id: &str, split: Split,) -> ApiResult<Option<folo_vision::ThresholdCalibration>> => { #[derive(serde::Deserialize)] struct Resp { #[serde(default)] thresholds: Option<folo_vision::ThresholdCalibration>, } let body = serde_json::json!({ "model_id": model_id, "dataset_id": dataset_id, "split": split }); Ok(self.post_slow::<_, Resp>("/val", &body)?.thresholds) };
+        fn export_model_with_options(&self, id: &str, opts: ModelExportOptions) -> ApiResult<ExportResult> => { if opts.format != "onnx" { return self.export_model(id, opts.format); } let mut body = serde_json::Map::from_iter([("format".into(), serde_json::json!(folo_api::ExportFormat::Onnx))]); let both = opts.dynamic_batch && opts.dynamic_hw; for (k, on) in [ ("decode", opts.decode), ("dynamic", both), ("dynamic_batch", !both && opts.dynamic_batch), ("dynamic_hw", !both && opts.dynamic_hw), ("half", opts.half), ] { if on { body.insert(k.into(), true.into()); } } self.post(&format!("/models/{}/export", seg(id)), &body) };
+        fn export_download_url_with_options(&self, id: &str, opts: ModelExportOptions) -> Option<String> => { if self.not_an_address.is_some() { return None; }; if opts.format != "onnx" { return self.export_download_url(id, opts.format); }; if opts.dynamic_batch != opts.dynamic_hw { return None; } let mut url = self.url(&format!("/models/{}/weights?format=onnx", seg(id))); for (flag, q) in [(opts.decode, "&decode=true"), (opts.dynamic_batch, "&dynamic=true"), (opts.half, "&half=true")] { if flag { url.push_str(q); } } Some(url) };
+        fn model_arch(&self, id: &str) -> ApiResult<Option<String>> => { let cache_gen = { let cache = self.arch_cache.lock().unwrap(); if let Some(cached) = cache.models.get(id).cloned() { return Ok(Some(cached)); } cache.generation }; let (model, header) = self.get_with_header::<Model>(&format!("/models/{}", seg(id)), "x-folo-arch")?; if let Some(arch) = header.as_deref().and_then(crate::arch::ModelArch::parse) { let s = arch.as_str().to_string(); self.cache_arch(cache_gen, model.run_id, Some(id.to_string()), s.clone()); return Ok(Some(s)); } Ok(None) };
+        fn run_preemption(&self, id: &str) -> ApiResult<Option<RunPreemption>> => { #[derive(serde::Deserialize)] struct Detail { cloud_preemption: Option<RunPreemption>, } Ok(self.get::<Detail>(&format!("/runs/{}", seg(id)))?.cloud_preemption) };
         fn create_run_with_options(&self, config: TrainConfig, arch_override: Option<&str>, retries: Option<u32>,) -> ApiResult<Run> => { if arch_override.is_none() && retries.is_none() { return self.create_run(config); } let cache_gen = self.arch_gen(); let run: Run = self.post("/runs", &Self::run_body(&config, arch_override, retries)?)?; if let Some(arch) = arch_override { self.cache_arch(cache_gen, Some(run.id.clone()), run.model_id.clone(), arch.into()); } Ok(run) };
         fn run_cli(&self, id: &str) -> ApiResult<CliCommand> => { let cache_gen = self.arch_gen(); let cmd: CliCommand = self.get(&format!("/runs/{}/cli", seg(id)))?; if let Some(arch) = crate::arch::ModelArch::from_cli_argv(&cmd.argv) { self.cache_arch(cache_gen, Some(id.to_string()), None, arch.as_str().to_string()); } Ok(cmd) };
         fn images(&self, id: &str, q: &ImageQuery) -> ApiResult<ImagePage> => { let base = format!("/datasets/{}/images", seg(id)); let (total, images) = self.paged( q.offset, q.limit, |offset, limit| { let mut path = format!("{base}?offset={offset}&limit={limit}"); if let Some(s) = q.split { path.push_str(&format!("&split={}", s.as_str())); }; if let Some(c) = q.class { path.push_str(&format!("&class={c}")); } path }, |p: ImagePage| (p.total, p.images), )?; Ok(ImagePage { total, images }) };
         fn label_images(&self, id: &str, offset: u32, limit: u32) -> ApiResult<LabelImagePage> => { let base = format!("/label/jobs/{}/images", seg(id)); let (total, images) = self.paged( offset, limit, |cur, chunk| format!("{base}?offset={cur}&limit={chunk}"), |p: LabelImagePage| (p.total, p.images), )?; Ok(LabelImagePage { total, images }) };
-    }
-
-    fn model_weights(&self, id: &str, etag: Option<&str>) -> ApiResult<Option<Weights>> {
-        let url = self.url(&format!("/models/{}/weights?format=f16", seg(id)));
-        let headers = Duration::from_secs(if etag.is_some() { 15 } else { 300 });
-        let mut req = build_agent(Some(Duration::from_secs(600)), Some(headers), None).get(&url);
-        if let Some(e) = etag {
-            req = req.header("If-None-Match", e);
-        }
-        let resp = req.call().map_err(|e| self.unreachable(&e))?;
-        if resp.status().as_u16() == 304 {
-            return Ok(None);
-        }
-        let mut resp = self.check_status(resp)?;
-        let etag = resp.headers().get("etag").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
-        let bytes = resp
-            .body_mut()
-            .with_config()
-            .limit(2 << 30)
-            .read_to_vec()
-            .map_err(|e| self.body_failed(e, ""))?;
-        Ok(Some(Weights { bytes, etag }))
+        fn model_weights(&self, id: &str, etag: Option<&str>) -> ApiResult<Option<Weights>> => { let url = self.url(&format!("/models/{}/weights?format=f16", seg(id))); let headers = Duration::from_secs(if etag.is_some() { 15 } else { 300 }); let mut req = build_agent(Some(Duration::from_secs(600)), Some(headers), None).get(&url); if let Some(e) = etag { req = req.header("If-None-Match", e); } let resp = req.call().map_err(|e| self.unreachable(&e))?; if resp.status().as_u16() == 304 { return Ok(None); } let mut resp = self.check_status(resp)?; let etag = resp.headers().get("etag").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string(); let bytes = resp .body_mut() .with_config() .limit(2 << 30) .read_to_vec() .map_err(|e| self.body_failed(e, ""))?; Ok(Some(Weights { bytes, etag })) };
     }
 
     fn predict(&self, req: &PredictRequest) -> ApiResult<PredictResponse> {

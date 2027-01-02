@@ -116,36 +116,8 @@ impl FoloApp {
         pub(crate) fn dataset_unreadable(&self, id: &str) -> bool => self.store.dataset.get(id).and_then(|l| l.error()).is_some_and(|e| dataset_problem(e).is_some());
         /// The quiet link from a panel to the list it previews ("All datasets →").
         pub fn view_all(&self, key: &str, label: &'static str, route: Route, window: &Window, cx: &mut Cx<'_>) -> El => self.quiet_link(key, label, window, cx, act(move |this, w, cx| this.navigate(route.clone(), w, cx)));
-    }
-
-    /// A panel header's quiet link to where it leads ("All runs →").
-    pub fn quiet_link(
-        &self,
-        key: &str,
-        label: &'static str,
-        w: &Window,
-        cx: &mut Cx<'_>,
-        action: crate::app::Action,
-    ) -> El {
-        let t = theme(cx);
-        let group = SharedString::from(format!("{key}-link"));
-        let el = hstack(4.)
-            .id(key.to_string())
-            .group(group.clone())
-            .px(px(6.))
-            .mr(px(-6.))
-            .h(px(28.))
-            .rad(radius::SM)
-            .click_bg(&t)
-            .pair(
-                sm(t.text_secondary, label)
-                    .med()
-                    .nw()
-                    .group_hover(group.clone(), |s| s.text_color(t.text_primary)),
-                icon("icons/arrow-right.svg", 12., t.text_secondary)
-                    .group_hover(group, |s| s.text_color(t.text_primary)),
-            );
-        self.bind(el, key, radius::SM, w, cx, action).any()
+        /// A panel header's quiet link to where it leads ("All runs →").
+        pub fn quiet_link(&self, key: &str, label: &'static str, w: &Window, cx: &mut Cx<'_>, action: crate::app::Action,) -> El => { let t = theme(cx); let group = SharedString::from(format!("{key}-link")); let el = hstack(4.) .id(key.to_string()) .group(group.clone()) .px(px(6.)) .mr(px(-6.)) .h(px(28.)) .rad(radius::SM) .click_bg(&t) .pair( sm(t.text_secondary, label) .med() .nw() .group_hover(group.clone(), |s| s.text_color(t.text_primary)), icon("icons/arrow-right.svg", 12., t.text_secondary) .group_hover(group, |s| s.text_color(t.text_primary)), ); self.bind(el, key, radius::SM, w, cx, action).any() };
     }
 }
 
@@ -159,20 +131,9 @@ crate::impl_fns! {
 
 const STRIP_H: f32 = 4.;
 
-/// The breakdown in words: classes largest first, the first ten and the rest summed.
-pub(crate) fn balance_text(classes: &[String], counts: &[u64]) -> String {
-    let mut ranked: Vec<(usize, u64)> = counts.iter().copied().enumerate().filter(|(_, n)| *n > 0).collect();
-    ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    if ranked.is_empty() {
-        return "no boxes yet".to_string();
-    }
-    let mut parts: Vec<String> =
-        ranked.iter().take(10).map(|&(i, n)| format!("{} {}", class_name(classes, i), int(n))).collect();
-    let rest = &ranked[ranked.len().min(10)..];
-    if !rest.is_empty() {
-        parts.push(format!("{} more classes {}", rest.len(), int(rest.iter().map(|r| r.1).sum())));
-    }
-    parts.join(" · ")
+crate::impl_fns! {
+    /// The breakdown in words: classes largest first, the first ten and the rest summed.
+    pub(crate) fn balance_text(classes: &[String], counts: &[u64]) -> String => { let mut ranked: Vec<(usize, u64)> = counts.iter().copied().enumerate().filter(|(_, n)| *n > 0).collect(); ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0))); if ranked.is_empty() { return "no boxes yet".to_string(); } let mut parts: Vec<String> = ranked.iter().take(10).map(|&(i, n)| format!("{} {}", class_name(classes, i), int(n))).collect(); let rest = &ranked[ranked.len().min(10)..]; if !rest.is_empty() { parts.push(format!("{} more classes {}", rest.len(), int(rest.iter().map(|r| r.1).sum()))); } parts.join(" · ") };
 }
 
 #[cfg(test)]

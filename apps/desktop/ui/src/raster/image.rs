@@ -14,22 +14,10 @@ use super::{
 use crate::RenderImage;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub(crate) struct ImageKey {
-    pub id: u64,
-    pub frame: usize,
-    pub grayscale: bool,
-    pub w: i32,
-    pub h: i32,
-    pub crop: [i64; 2],
-    pub bits: [u32; 4],
-}
-
-/// An image resampled to destination size: `0xAARRGGBB` premultiplied, rows top-down.
-pub(crate) struct ImageCopy {
-    pub w: usize,
-    pub px: Vec<u32>,
-    pub opaque: bool,
+crate::pub_structs! {
+    #[derive(Clone, PartialEq, Eq, Hash, Debug)] pub(crate) struct ImageKey { pub id: u64, pub frame: usize, pub grayscale: bool, pub w: i32, pub h: i32, pub crop: [i64; 2], pub bits: [u32; 4], }
+    /// An image resampled to destination size: `0xAARRGGBB` premultiplied, rows top-down.
+    pub(crate) struct ImageCopy { pub w: usize, pub px: Vec<u32>, pub opaque: bool, }
 }
 
 const PARALLEL_IMAGE_PIXELS: usize = 32_768;
@@ -111,26 +99,7 @@ impl ImageCopy {
     crate::impl_fns! {
         #[allow(clippy::too_many_arguments)]
         fn resample_grayscale(bytes: &[u8], iw: usize, ih: usize, w: usize, h: usize, ay: &Axis, crop_y: i64, cols: &[(Option<usize>, Option<usize>, u32)],) -> Self => { let (mut px, mut opaque) = (vec![0u32; w * h], true); let row = |y: Option<usize>| y.map(|y| &bytes[y * iw * 4..(y + 1) * iw * 4]); for (j, dst_row) in px.chunks_exact_mut(w).enumerate() { let (y0, y1, fy) = atlas_texels(ay, j as i64 + crop_y, ih); opaque &= sample_row_general(dst_row, cols, row(y0), row(y1), fy, true); } Self { w, px, opaque } };
-    }
-
-    fn copy_one_to_one(bytes: &[u8], w: usize, h: usize) -> Self {
-        let count = w * h;
-        let mut px = Vec::with_capacity(count);
-        let mut opaque = true;
-        for bgra in bytes[..count * 4].as_chunks::<4>().0 {
-            let a = bgra[3] as u32;
-            if a == 255 {
-                px.push(0xff00_0000 | (bgra[2] as u32) << 16 | (bgra[1] as u32) << 8 | bgra[0] as u32);
-            } else if a == 0 {
-                opaque = false;
-                px.push(0);
-            } else {
-                opaque = false;
-                let pm = |c: u8| (c as u32 * a + 127) / 255;
-                px.push(a << 24 | pm(bgra[2]) << 16 | pm(bgra[1]) << 8 | pm(bgra[0]));
-            }
-        }
-        Self { w, px, opaque }
+        fn copy_one_to_one(bytes: &[u8], w: usize, h: usize) -> Self => { let count = w * h; let mut px = Vec::with_capacity(count); let mut opaque = true; for bgra in bytes[..count * 4].as_chunks::<4>().0 { let a = bgra[3] as u32; if a == 255 { px.push(0xff00_0000 | (bgra[2] as u32) << 16 | (bgra[1] as u32) << 8 | bgra[0] as u32); } else if a == 0 { opaque = false; px.push(0); } else { opaque = false; let pm = |c: u8| (c as u32 * a + 127) / 255; px.push(a << 24 | pm(bgra[2]) << 16 | pm(bgra[1]) << 8 | pm(bgra[0])); } } Self { w, px, opaque } };
     }
 }
 
@@ -314,11 +283,7 @@ unsafe fn vert_blend_opaque_neon(dst: &mut [[u32; 4]], top: &[u16], bot: &[u16],
     }
 }
 
-struct HSlot {
-    sy: usize,
-    opaque: bool,
-    buf: Vec<u16>,
-}
+crate::pub_structs! { struct HSlot { sy: usize, opaque: bool, buf: Vec<u16>, } }
 
 impl HSlot {
     crate::impl_fns! {
@@ -415,35 +380,7 @@ crate::impl_fns! {
 
 const GRAY: [f32; 3] = [0.2126, 0.7152, 0.0722];
 
-#[inline]
-fn sample_general_opt(
-    r0: Option<&[u8]>,
-    r1: Option<&[u8]>,
-    x0: Option<usize>,
-    x1: Option<usize>,
-    fx: u32,
-    fy: u32,
-    grayscale: bool,
-) -> (u32, bool) {
-    let texel = |r: Option<&[u8]>, x: Option<usize>, c: usize| match (r, x) {
-        (Some(r), Some(x)) => r[x * 4 + c] as u32,
-        _ => 0,
-    };
-    let s: [u32; 4] = std::array::from_fn(|c| {
-        let top = texel(r0, x0, c) * (256 - fx) + texel(r0, x1, c) * fx;
-        let bot = texel(r1, x0, c) * (256 - fx) + texel(r1, x1, c) * fx;
-        top * (256 - fy) + bot * fy
-    });
-    let k = 1. / (255. * 65536.);
-    let (mut r, mut g, mut b, a) = (s[2] as f32 * k, s[1] as f32 * k, s[0] as f32 * k, s[3] as f32 * k);
-    if grayscale {
-        let l = r * GRAY[0] + g * GRAY[1] + b * GRAY[2];
-        (r, g, b) = (l, l, l);
-    }
-    let q = |v: f32| (sat(v) * 255. + 0.5) as u32;
-    let a8 = q(a);
-    (a8 << 24 | q(r * a) << 16 | q(g * a) << 8 | q(b * a), a8 == 255)
-}
+crate::impl_fns! { #[inline] fn sample_general_opt(r0: Option<&[u8]>, r1: Option<&[u8]>, x0: Option<usize>, x1: Option<usize>, fx: u32, fy: u32, grayscale: bool,) -> (u32, bool) => { let texel = |r: Option<&[u8]>, x: Option<usize>, c: usize| match (r, x) { (Some(r), Some(x)) => r[x * 4 + c] as u32, _ => 0, }; let s: [u32; 4] = std::array::from_fn(|c| { let top = texel(r0, x0, c) * (256 - fx) + texel(r0, x1, c) * fx; let bot = texel(r1, x0, c) * (256 - fx) + texel(r1, x1, c) * fx; top * (256 - fy) + bot * fy }); let k = 1. / (255. * 65536.); let (mut r, mut g, mut b, a) = (s[2] as f32 * k, s[1] as f32 * k, s[0] as f32 * k, s[3] as f32 * k); if grayscale { let l = r * GRAY[0] + g * GRAY[1] + b * GRAY[2]; (r, g, b) = (l, l, l); } let q = |v: f32| (sat(v) * 255. + 0.5) as u32; let a8 = q(a); (a8 << 24 | q(r * a) << 16 | q(g * a) << 8 | q(b * a), a8 == 255) }; }
 
 const ATLAS_MIN: usize = 1024;
 
@@ -452,29 +389,12 @@ crate::impl_fns! {
     fn atlas_texels(axis: &Axis, i: i64, n: usize) -> (Option<usize>, Option<usize>, u32) => { let (t0, f) = axis.raw_i64(i); let at = |t: i64| { if (0..n as i64).contains(&t) { Some(t as usize) } else if n >= ATLAS_MIN { Some(t.rem_euclid(n as i64) as usize) } else { None } }; (at(t0), at(t0 + 1), f) };
 }
 
-pub(crate) struct ImageDraw {
-    pub copy: std::sync::Arc<ImageCopy>,
-    pub origin: (i32, i32),
-    pub opacity: u32,
-    pub bounds_origin: [f32; 2],
-    pub bounds_size: [f32; 2],
-    pub radii: [f32; 4],
-}
+crate::pub_structs! { pub(crate) struct ImageDraw { pub copy: std::sync::Arc<ImageCopy>, pub origin: (i32, i32), pub opacity: u32, pub bounds_origin: [f32; 2], pub bounds_size: [f32; 2], pub radii: [f32; 4], } }
 
 impl ImageDraw {
     crate::impl_fns! {
         pub fn new(copy: std::sync::Arc<ImageCopy>, origin: (i32, i32), img: &crate::Image) -> Self => { let r = &img.corner_radii; Self { copy, origin, opacity: alpha16(img.opacity), bounds_origin: [img.bounds.origin.x.0, img.bounds.origin.y.0], bounds_size: [img.bounds.size.width.0, img.bounds.size.height.0], radii: [r.top_left.0, r.top_right.0, r.bottom_right.0, r.bottom_left.0], } };
-    }
-
-    fn plain_columns(&self, y: i32, r: &IRect) -> (i32, i32) {
-        let ([ox, oy], [w, h], py) = (self.bounds_origin, self.bounds_size, y as f32 + 0.5);
-        let top = py < oy + h / 2.;
-        let (rl, rr) = if top { (self.radii[0], self.radii[1]) } else { (self.radii[3], self.radii[2]) };
-        let dy = if top { py - oy } else { oy + h - py };
-        let a = if rl > 0. && dy < rl + 1. { ceil_i32(ox + rl + 0.5).clamp(r.x0, r.x1) } else { r.x0 };
-        let b =
-            if rr > 0. && dy < rr + 1. { (floor_i32(ox + w - rr - 1.5) + 1).clamp(a, r.x1) } else { r.x1 };
-        (a, b)
+        fn plain_columns(&self, y: i32, r: &IRect) -> (i32, i32) => { let ([ox, oy], [w, h], py) = (self.bounds_origin, self.bounds_size, y as f32 + 0.5); let top = py < oy + h / 2.; let (rl, rr) = if top { (self.radii[0], self.radii[1]) } else { (self.radii[3], self.radii[2]) }; let dy = if top { py - oy } else { oy + h - py }; let a = if rl > 0. && dy < rl + 1. { ceil_i32(ox + rl + 0.5).clamp(r.x0, r.x1) } else { r.x0 }; let b = if rr > 0. && dy < rr + 1. { (floor_i32(ox + w - rr - 1.5) + 1).clamp(a, r.x1) } else { r.x1 }; (a, b) };
     }
 
     pub fn draw(&self, t: &mut Target, r: IRect) {

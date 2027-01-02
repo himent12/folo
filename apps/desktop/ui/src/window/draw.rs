@@ -57,40 +57,15 @@ crate::impl_fns! {
 /// The smallest factor change a paint animation tick shows (one 8-bit level of alpha).
 const MIN_OPACITY_STEP: f32 = 1.0 / 255.0;
 
-/// An opacity animation registered by a paint (runs without rebuilding the UI).
-pub(crate) struct PaintAnimation {
-    pub(crate) group: u32,
-    pub(crate) start: Instant,
-    pub(crate) animation: Animation,
-    pub(crate) animator: Box<dyn Fn(f32) -> f32>,
-    pub(crate) done: bool,
-    pub(crate) factor: f32,
+crate::pub_structs! {
+    /// An opacity animation registered by a paint (runs without rebuilding the UI).
+    pub(crate) struct PaintAnimation { pub(crate) group: u32, pub(crate) start: Instant, pub(crate) animation: Animation, pub(crate) animator: Box<dyn Fn(f32) -> f32>, pub(crate) done: bool, pub(crate) factor: f32, }
 }
 
 impl Window {
-    /// Paints `f` inside a new opacity group with `factor` (`opacity.rs`), returning `(result, group)`.
-    pub(crate) fn with_opacity_group<R>(&mut self, factor: f32, f: impl FnOnce(&mut Self) -> R) -> (R, u32) {
-        let scene = &mut self.next_frame.scene;
-        let parent = self.opacity_group_stack.last().copied();
-        let outer = if parent.is_some() { 1.0 } else { self.element_opacity };
-        if let Some((parent, start)) = parent {
-            scene.push_group_span(parent, start);
-        }
-        let group = scene.push_opacity_group(parent.map(|(g, _)| g), outer, factor);
-        self.opacity_group_stack.push((group, scene.len()));
-        let element_opacity = std::mem::replace(&mut self.element_opacity, 1.0);
-        let result = f(self);
-        self.element_opacity = element_opacity;
-        let (_, start) = self.opacity_group_stack.pop().expect("pushed above");
-        let scene = &mut self.next_frame.scene;
-        scene.push_group_span(group, start);
-        if let Some((_, start)) = self.opacity_group_stack.last_mut() {
-            *start = scene.len();
-        }
-        (result, group)
-    }
-
     crate::impl_fns! {
+        /// Paints `f` inside a new opacity group with `factor` (`opacity.rs`), returning `(result, group)`.
+        pub(crate) fn with_opacity_group[R](&mut self, factor: f32, f: impl FnOnce(&mut Self) -> R) -> (R, u32) => { let scene = &mut self.next_frame.scene; let parent = self.opacity_group_stack.last().copied(); let outer = if parent.is_some() { 1.0 } else { self.element_opacity }; if let Some((parent, start)) = parent { scene.push_group_span(parent, start); } let group = scene.push_opacity_group(parent.map(|(g, _)| g), outer, factor); self.opacity_group_stack.push((group, scene.len())); let element_opacity = std::mem::replace(&mut self.element_opacity, 1.0); let result = f(self); self.element_opacity = element_opacity; let (_, start) = self.opacity_group_stack.pop().expect("pushed above"); let scene = &mut self.next_frame.scene; scene.push_group_span(group, start); if let Some((_, start)) = self.opacity_group_stack.last_mut() { *start = scene.len(); } (result, group) };
         /// Registers the paint animation of `group` for this frame.
         pub(crate) fn register_paint_animation(&mut self, animation: PaintAnimation) => self.next_frame.paint_animations.push(animation);
         /// Whether a paint animation of the frame on screen is still running.
@@ -99,69 +74,11 @@ impl Window {
         pub(crate) fn hit_test_mouse(&self, frame: &Frame) -> HitTest => if self.hovered.get() { frame.hit_test(self.mouse_position) } else { HitTest::default() };
         /// Sets the platform cursor from the rendered frame, when the mouse is over the window.
         pub(crate) fn reset_cursor_style(&self, cx: &App) => if self.hovered.get() { cx.platform.set_cursor_style(self.rendered_frame.cursor_style(self).unwrap_or_default()); };
-    }
-
-    /// Advances the paint animations of the frame on screen to now; returns whether the scene changed.
-    pub(crate) fn tick_paint_animations(&mut self, cx: &mut App) -> bool {
-        if self.rendered_frame.paint_animations.is_empty() {
-            return false;
-        }
-        let now = cx.background_executor().now();
-        let frame = &mut self.rendered_frame;
-        let (mut moved, mut running) = (false, false);
-        for anim in &mut frame.paint_animations {
-            if anim.done {
-                continue;
-            }
-            let (delta, done) = progress(&anim.animation, now.saturating_duration_since(anim.start));
-            let raw = (anim.animator)(delta);
-            let factor = if raw.is_finite() { raw } else { 1.0 };
-            let current = frame.scene.opacity_groups[anim.group as usize].factor;
-            moved |= factor != current && (done || (factor - current).abs() >= MIN_OPACITY_STEP);
-            anim.done = done;
-            anim.factor = factor;
-            running |= !done;
-        }
-        if moved {
-            for anim in &frame.paint_animations {
-                frame.scene.set_group_factor(anim.group, anim.factor);
-            }
-            frame.scene.apply_opacity_groups();
-        }
-        if running {
-            self.platform_window.request_frame();
-        }
-        moved
-    }
-
-    /// The `on_request_frame` callback: runs `on_next_frame` callbacks, draws/presents if dirty,
-    /// ticks paint animations, or satisfies `require_presentation`.
-    pub(crate) fn on_request_frame(&mut self, options: RequestFrameOptions, cx: &mut App) {
-        let callbacks = std::mem::take(&mut *self.next_frame_callbacks.borrow_mut());
-        for callback in callbacks {
-            callback(self, cx);
-        }
-        if options.force_render {
-            self.renderer.invalidate();
-        }
-        let (presented, traced) = if self.dirty.get() || options.force_render {
-            self.draw(cx);
-            (self.present(), true)
-        } else if self.tick_paint_animations(cx) {
-            self.frame_times = FrameTimes { frame: self.frame_times.frame + 1, ..FrameTimes::default() };
-            (self.present(), true)
-        } else if self.needs_present {
-            (self.present(), false)
-        } else {
-            (false, false)
-        };
-        if traced && trace_frames() {
-            print_frame(&self.frame_times);
-        }
-        if options.require_presentation && !presented {
-            self.present_all();
-        }
-        self.platform_window.completed_frame();
+        /// Advances the paint animations of the frame on screen to now; returns whether the scene changed.
+        pub(crate) fn tick_paint_animations(&mut self, cx: &mut App) -> bool => { if self.rendered_frame.paint_animations.is_empty() { return false; } let now = cx.background_executor().now(); let frame = &mut self.rendered_frame; let (mut moved, mut running) = (false, false); for anim in &mut frame.paint_animations { if anim.done { continue; } let (delta, done) = progress(&anim.animation, now.saturating_duration_since(anim.start)); let raw = (anim.animator)(delta); let factor = if raw.is_finite() { raw } else { 1.0 }; let current = frame.scene.opacity_groups[anim.group as usize].factor; moved |= factor != current && (done || (factor - current).abs() >= MIN_OPACITY_STEP); anim.done = done; anim.factor = factor; running |= !done; }; if moved { for anim in &frame.paint_animations { frame.scene.set_group_factor(anim.group, anim.factor); } frame.scene.apply_opacity_groups(); }; if running { self.platform_window.request_frame(); } moved };
+        /// The `on_request_frame` callback: runs `on_next_frame` callbacks, draws/presents if dirty,
+        /// ticks paint animations, or satisfies `require_presentation`.
+        pub(crate) fn on_request_frame(&mut self, options: RequestFrameOptions, cx: &mut App) => { let callbacks = std::mem::take(&mut *self.next_frame_callbacks.borrow_mut()); for callback in callbacks { callback(self, cx); }; if options.force_render { self.renderer.invalidate(); } let (presented, traced) = if self.dirty.get() || options.force_render { self.draw(cx); (self.present(), true) } else if self.tick_paint_animations(cx) { self.frame_times = FrameTimes { frame: self.frame_times.frame + 1, ..FrameTimes::default() }; (self.present(), true) } else if self.needs_present { (self.present(), false) } else { (false, false) }; if traced && trace_frames() { print_frame(&self.frame_times); }; if options.require_presentation && !presented { self.present_all(); } self.platform_window.completed_frame(); };
     }
 
     /// Builds the next frame and makes it the rendered one.
@@ -293,68 +210,8 @@ impl Window {
         pub(crate) fn on_resize(&mut self, content_size: Size<Pixels>, scale_factor: f32, _cx: &mut App) => { self.viewport_size = content_size; self.scale_factor = scale_factor; self.display_id = self.platform_window.display().map(|d| d.id()); self.resize_framebuffer(); self.renderer.invalidate(); self.refresh(); };
         /// The window moved: the display (and its scale) may have changed.
         pub(crate) fn on_moved(&mut self, cx: &mut App) => { self.display_id = self.platform_window.display().map(|d| d.id()); let scale_factor = self.platform_window.scale_factor(); let size = self.platform_window.content_size(); if scale_factor != self.scale_factor || size != self.viewport_size { self.on_resize(size, scale_factor, cx); } };
-    }
-
-    /// Lays out and prepaints the topmost active tooltip, clamped within the viewport.
-    pub(crate) fn prepaint_tooltip(&mut self, cx: &mut App) -> Option<AnyElement> {
-        let mut winner = None;
-        for ix in (0..self.next_frame.tooltip_requests.len()).rev() {
-            let Some(request) = self.next_frame.tooltip_requests[ix].take() else { continue };
-            let mut element = request.tooltip.view.clone().into_any_element();
-            let mouse = request.tooltip.mouse_position;
-            let tip_size = element.layout_as_root(AvailableSpace::min_size(), self, cx);
-            let bounds = Bounds::new(
-                point(
-                    clamp_tooltip_axis(mouse.x, tip_size.width, self.viewport_size.width),
-                    clamp_tooltip_axis(mouse.y, tip_size.height, self.viewport_size.height),
-                ),
-                tip_size,
-            );
-            if !(request.tooltip.check_visible_and_update)(bounds, request.source_hitbox, self, cx) {
-                continue;
-            }
-            self.with_absolute_element_offset(bounds.origin, |w| element.prepaint(w, cx));
-            self.tooltip_bounds = Some((request.id, bounds));
-            winner = Some(element);
-            break;
-        }
-        self.next_frame.tooltip_requests.clear();
-        winner
-    }
-
-    fn run_deferred_draws(
-        &mut self,
-        cx: &mut App,
-        sort_and_check: bool,
-        mut f: impl FnMut(&mut AnyElement, Point<Pixels>, &mut Window, &mut App),
-    ) {
-        let mut draws = std::mem::take(&mut self.next_frame.deferred_draws);
-        let mut order = std::mem::take(&mut self.scratch_order);
-        if sort_and_check {
-            order.clear();
-            order.extend(0..draws.len());
-            order.sort_by_key(|ix| draws[*ix].priority);
-        }
-        for &ix in &order {
-            let draw = &mut draws[ix];
-            self.element_id_stack.clone_from(&draw.element_id_stack);
-            self.text_style_stack.clear();
-            if let Some(style) = draw.text_style.clone() {
-                self.text_style_stack.push(style);
-            }
-            if draw.parent_node.0 < self.next_frame.dispatch_tree.len() {
-                self.next_frame.dispatch_tree.set_active_node(draw.parent_node);
-            }
-            if let Some(element) = draw.element.as_mut() {
-                f(element, draw.absolute_offset, self, cx);
-            }
-        }
-        if sort_and_check {
-            debug_assert!(self.next_frame.deferred_draws.is_empty(), "defer_draw during deferred drawing");
-        }
-        self.next_frame.deferred_draws = draws;
-        self.scratch_order = order;
-        self.element_id_stack.clear();
-        self.text_style_stack.clear();
+        /// Lays out and prepaints the topmost active tooltip, clamped within the viewport.
+        pub(crate) fn prepaint_tooltip(&mut self, cx: &mut App) -> Option<AnyElement> => { let mut winner = None; for ix in (0..self.next_frame.tooltip_requests.len()).rev() { let Some(request) = self.next_frame.tooltip_requests[ix].take() else { continue }; let mut element = request.tooltip.view.clone().into_any_element(); let mouse = request.tooltip.mouse_position; let tip_size = element.layout_as_root(AvailableSpace::min_size(), self, cx); let bounds = Bounds::new( point( clamp_tooltip_axis(mouse.x, tip_size.width, self.viewport_size.width), clamp_tooltip_axis(mouse.y, tip_size.height, self.viewport_size.height), ), tip_size, ); if !(request.tooltip.check_visible_and_update)(bounds, request.source_hitbox, self, cx) { continue; } self.with_absolute_element_offset(bounds.origin, |w| element.prepaint(w, cx)); self.tooltip_bounds = Some((request.id, bounds)); winner = Some(element); break; } self.next_frame.tooltip_requests.clear(); winner };
+        fn run_deferred_draws(&mut self, cx: &mut App, sort_and_check: bool, mut f: impl FnMut(&mut AnyElement, Point<Pixels>, &mut Window, &mut App),) => { let mut draws = std::mem::take(&mut self.next_frame.deferred_draws); let mut order = std::mem::take(&mut self.scratch_order); if sort_and_check { order.clear(); order.extend(0..draws.len()); order.sort_by_key(|ix| draws[*ix].priority); } for &ix in &order { let draw = &mut draws[ix]; self.element_id_stack.clone_from(&draw.element_id_stack); self.text_style_stack.clear(); if let Some(style) = draw.text_style.clone() { self.text_style_stack.push(style); }; if draw.parent_node.0 < self.next_frame.dispatch_tree.len() { self.next_frame.dispatch_tree.set_active_node(draw.parent_node); }; if let Some(element) = draw.element.as_mut() { f(element, draw.absolute_offset, self, cx); } }; if sort_and_check { debug_assert!(self.next_frame.deferred_draws.is_empty(), "defer_draw during deferred drawing"); } self.next_frame.deferred_draws = draws; self.scratch_order = order; self.element_id_stack.clear(); self.text_style_stack.clear(); };
     }
 }

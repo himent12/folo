@@ -36,39 +36,8 @@ crate::impl_fns! {
     fn sort_value(m: &Model, key: &str) -> Option<f64> => match key { "map" => m.metrics.as_ref().map(|x| x.map50_95 as f64), "map50" => m.metrics.as_ref().map(|x| x.map50 as f64), "size" => Some(m.bytes as f64), "classes" => Some(m.classes.len() as f64), _ => time::parse(&m.created).map(|t| t as f64) };
     /// The word beside a best value: "best", or "joint best" for a tie.
     pub fn best_word(m: &BestMark) -> &'static str => if m.joint { "joint best" } else { "best" };
-}
-
-/// What `m`'s score is on.
-pub fn eval_set(store: &Store, m: &Model) -> EvalSet {
-    if m.source == Some(ModelSource::Published) {
-        return unranked_set("~published", "Published weights · split unknown", 1, String::new());
-    }
-    let Some(run_id) = m.run_id.as_ref().filter(|_| m.source != Some(ModelSource::File)) else {
-        return unranked_set("~imported", "Imported · split unknown", 2, String::new());
-    };
-    let run = store.run(run_id);
-    let ds_id = run.map(|r| r.config.dataset_id.as_str());
-    match ds_id.and_then(|d| store.dataset_summary(d)) {
-        Some(ds) => {
-            let (split, word, rank) =
-                if ds.splits.val == 0 { ("train", "Training", 1) } else { ("val", "Validation", 0) };
-            EvalSet {
-                key: format!("{}:{split}", ds.id),
-                label: format!("{word} split of {}", ds.name),
-                ranked: true,
-                order: (0, ds.name.to_lowercase(), rank),
-            }
-        }
-        None => {
-            let name = run.map_or("Unknown dataset".into(), |r| store.run_dataset_name(r));
-            unranked_set(
-                format!("~unknown:{}", ds_id.unwrap_or_default()),
-                format!("{name} · split unknown"),
-                3,
-                name.to_lowercase(),
-            )
-        }
-    }
+    /// What `m`'s score is on.
+    pub fn eval_set(store: &Store, m: &Model) -> EvalSet => { if m.source == Some(ModelSource::Published) { return unranked_set("~published", "Published weights · split unknown", 1, String::new()); } let Some(run_id) = m.run_id.as_ref().filter(|_| m.source != Some(ModelSource::File)) else { return unranked_set("~imported", "Imported · split unknown", 2, String::new()); }; let run = store.run(run_id); let ds_id = run.map(|r| r.config.dataset_id.as_str()); match ds_id.and_then(|d| store.dataset_summary(d)) { Some(ds) => { let (split, word, rank) = if ds.splits.val == 0 { ("train", "Training", 1) } else { ("val", "Validation", 0) }; EvalSet { key: format!("{}:{split}", ds.id), label: format!("{word} split of {}", ds.name), ranked: true, order: (0, ds.name.to_lowercase(), rank), } } None => { let name = run.map_or("Unknown dataset".into(), |r| store.run_dataset_name(r)); unranked_set( format!("~unknown:{}", ds_id.unwrap_or_default()), format!("{name} · split unknown"), 3, name.to_lowercase(), ) } } };
 }
 
 /// What `m`'s evaluation report actually scored on when a loaded [`ModelEval`] carries concrete
@@ -106,30 +75,10 @@ pub fn eval_set_with_report(store: &Store, m: &Model, eval: Option<&ModelEval>) 
     EvalSet { key, label, ranked, order: (rank, lower, split_rank) }
 }
 
-/// `models` in their groups, in group order, each group's rows sorted by `sort` (ties by name; the
-/// server's order without a sort). Missing/unscored rows always sort last in both directions.
-pub fn group_models<'a>(
-    store: &Store,
-    models: impl IntoIterator<Item = &'a Model>,
-    sort: Option<(&str, bool)>,
-) -> Vec<Group<'a>> {
-    let mut groups: Vec<Group<'a>> = Vec::new();
-    for m in models {
-        let set = eval_set(store, m);
-        match groups.iter_mut().find(|g| g.set.key == set.key) {
-            Some(g) => g.rows.push(m),
-            None => groups.push(Group { set, rows: vec![m] }),
-        }
-    }
-    groups.sort_by(|a, b| a.set.order.cmp(&b.set.order));
-    if let Some((key, desc)) = sort {
-        for g in &mut groups {
-            g.rows.sort_by(|a, b| {
-                cmp_opt_f64(sort_value(a, key), sort_value(b, key), desc).then_with(|| a.name.cmp(&b.name))
-            });
-        }
-    }
-    groups
+crate::impl_fns! {
+    /// `models` in their groups, in group order, each group's rows sorted by `sort` (ties by name; the
+    /// server's order without a sort). Missing/unscored rows always sort last in both directions.
+    pub fn group_models['a](store: &Store, models: impl IntoIterator<Item = &'a Model>, sort: Option<(&str, bool)>,) -> Vec<Group<'a>> => { let mut groups: Vec<Group<'a>> = Vec::new(); for m in models { let set = eval_set(store, m); match groups.iter_mut().find(|g| g.set.key == set.key) { Some(g) => g.rows.push(m), None => groups.push(Group { set, rows: vec![m] }), } } groups.sort_by(|a, b| a.set.order.cmp(&b.set.order)); if let Some((key, desc)) = sort { for g in &mut groups { g.rows.sort_by(|a, b| { cmp_opt_f64(sort_value(a, key), sort_value(b, key), desc).then_with(|| a.name.cmp(&b.name)) }); } } groups };
 }
 
 /// Which values of a comparable group are its best (higher is better).
@@ -145,25 +94,7 @@ pub struct BestMark {
     pub decimals: usize,
 }
 
-pub fn best_mark(values: &[Option<f32>], decimals: usize, max: usize) -> BestMark {
-    let finite: Vec<(usize, f32)> =
-        values.iter().enumerate().filter_map(|(i, v)| v.filter(|v| v.is_finite()).map(|v| (i, v))).collect();
-    let none = BestMark { best: Vec::new(), joint: false, decimals };
-    if finite.len() < 2 {
-        return none;
-    }
-    let top = finite.iter().map(|f| f.1).fold(f32::NEG_INFINITY, f32::max);
-    if top.partial_cmp(&0.) != Some(Ordering::Greater) {
-        return none;
-    }
-    let best: Vec<usize> = finite.iter().filter(|f| f.1 == top).map(|f| f.0).collect();
-    let rest: Vec<f32> = finite.iter().filter(|f| f.1 != top).map(|f| f.1).collect();
-    let mut d = decimals;
-    while d < max && rest.iter().any(|v| format!("{v:.d$}") == format!("{top:.d$}")) {
-        d += 1;
-    }
-    BestMark { joint: best.len() > 1, best, decimals: d }
-}
+crate::impl_fns! { pub fn best_mark(values: &[Option<f32>], decimals: usize, max: usize) -> BestMark => { let finite: Vec<(usize, f32)> = values.iter().enumerate().filter_map(|(i, v)| v.filter(|v| v.is_finite()).map(|v| (i, v))).collect(); let none = BestMark { best: Vec::new(), joint: false, decimals }; if finite.len() < 2 { return none; } let top = finite.iter().map(|f| f.1).fold(f32::NEG_INFINITY, f32::max); if top.partial_cmp(&0.) != Some(Ordering::Greater) { return none; } let best: Vec<usize> = finite.iter().filter(|f| f.1 == top).map(|f| f.0).collect(); let rest: Vec<f32> = finite.iter().filter(|f| f.1 != top).map(|f| f.1).collect(); let mut d = decimals; while d < max && rest.iter().any(|v| format!("{v:.d$}") == format!("{top:.d$}")) { d += 1; } BestMark { joint: best.len() > 1, best, decimals: d } }; }
 
 #[cfg(test)]
 mod tests {

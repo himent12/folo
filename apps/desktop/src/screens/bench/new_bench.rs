@@ -10,48 +10,9 @@ use crate::bench::{
 };
 
 impl FoloApp {
-    /// A picker of image sources: the datasets (their split counts beside them), then labeling jobs.
-    pub(super) fn source_select(
-        &self,
-        key: &'static str,
-        sources: &[SourcePick],
-        choice: SourceChoice,
-        w: &Window,
-        cx: &mut Cx<'_>,
-        pick: impl Fn(&mut Self, SourceId, &mut Cx<'_>) + 'static,
-    ) -> El {
-        let label: SharedString = match choice {
-            SourceChoice::At(i) => sources[i].name().to_string().into(),
-            SourceChoice::Missing => "No datasets or labeling jobs".into(),
-            SourceChoice::Deleted => "Pick a source".into(),
-        };
-        let ids: Vec<SourceId> = sources.iter().map(SourcePick::id).collect();
-        let options = sources
-            .iter()
-            .map(|s| {
-                let meta = match s {
-                    SourcePick::Dataset { splits, .. } => format!(
-                        "{} train · {} val · {} test",
-                        int(splits.train),
-                        int(splits.val),
-                        int(splits.test)
-                    ),
-                    SourcePick::Job { labeled, .. } => format!("labeling job · {} labeled", int(*labeled)),
-                };
-                (s.name().to_string().into(), Some(meta.into()))
-            })
-            .collect();
-        self.kit(w, cx).select(
-            key,
-            label,
-            options,
-            choice.index().unwrap_or(sources.len()),
-            move |this, i, cx| {
-                if let Some(id) = ids.get(i) {
-                    pick(this, id.clone(), cx);
-                }
-            },
-        )
+    crate::impl_fns! {
+        /// A picker of image sources: the datasets (their split counts beside them), then labeling jobs.
+        pub(super) fn source_select(&self, key: &'static str, sources: &[SourcePick], choice: SourceChoice, w: &Window, cx: &mut Cx<'_>, pick: impl Fn(&mut Self, SourceId, &mut Cx<'_>) + 'static,) -> El => { let label: SharedString = match choice { SourceChoice::At(i) => sources[i].name().to_string().into(), SourceChoice::Missing => "No datasets or labeling jobs".into(), SourceChoice::Deleted => "Pick a source".into(), }; let ids: Vec<SourceId> = sources.iter().map(SourcePick::id).collect(); let options = sources .iter() .map(|s| { let meta = match s { SourcePick::Dataset { splits, .. } => format!( "{} train · {} val · {} test", int(splits.train), int(splits.val), int(splits.test) ), SourcePick::Job { labeled, .. } => format!("labeling job · {} labeled", int(*labeled)), }; (s.name().to_string().into(), Some(meta.into())) }) .collect(); self.kit(w, cx).select( key, label, options, choice.index().unwrap_or(sources.len()), move |this, i, cx| { if let Some(id) = ids.get(i) { pick(this, id.clone(), cx); } }, ) };
     }
 
     pub(super) fn new_bench_form(&mut self, t: &Theme, w: &mut Window, cx: &mut Cx<'_>) -> El {

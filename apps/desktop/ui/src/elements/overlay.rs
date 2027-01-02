@@ -8,15 +8,9 @@ use super::children_bounds_size;
 use crate::element::impl_simple_element;
 use crate::*;
 
-/// A new anchored element.
-pub fn anchored() -> Anchored {
-    Anchored {
-        children: SmallVec::new(),
-        anchor_corner: Corner::TopLeft,
-        fit_mode: AnchoredFitMode::SwitchAnchor,
-        anchor_position: None,
-        offset: None,
-    }
+crate::impl_fns! {
+    /// A new anchored element.
+    pub fn anchored() -> Anchored => Anchored { children: SmallVec::new(), anchor_corner: Corner::TopLeft, fit_mode: AnchoredFitMode::SwitchAnchor, anchor_position: None, offset: None, };
 }
 
 /// How an anchored element stays on screen.
@@ -28,13 +22,9 @@ pub enum AnchoredFitMode {
     SwitchAnchor,
 }
 
-/// The anchored element.
-pub struct Anchored {
-    pub(crate) children: SmallVec<[AnyElement; 2]>,
-    pub(crate) anchor_corner: Corner,
-    pub(crate) fit_mode: AnchoredFitMode,
-    pub(crate) anchor_position: Option<Point<Pixels>>,
-    pub(crate) offset: Option<Point<Pixels>>,
+crate::pub_structs! {
+    /// The anchored element.
+    pub struct Anchored { pub(crate) children: SmallVec<[AnyElement; 2]>, pub(crate) anchor_corner: Corner, pub(crate) fit_mode: AnchoredFitMode, pub(crate) anchor_position: Option<Point<Pixels>>, pub(crate) offset: Option<Point<Pixels>>, }
 }
 
 impl Anchored {

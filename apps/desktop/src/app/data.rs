@@ -18,79 +18,18 @@ pub(crate) use super::datasets::{DatasetScrollAnchor, IMAGE_PAGE};
 use super::lists::List;
 use super::{Cx, FoloApp, Route};
 
-#[derive(Debug, PartialEq, Eq)]
-struct StepVisibleSig {
-    epoch: u32,
-    epochs: u32,
-    spe: u64,
-    pct: u32,
-    sidebar_bar_px: u32,
-    sidebar_eta: Option<u64>,
-    table_bar_px: u32,
-    ahead_eta: Option<String>,
-    stop_epoch_done: bool,
-}
+crate::pub_structs! { #[derive(Debug, PartialEq, Eq)] struct StepVisibleSig { epoch: u32, epochs: u32, spe: u64, pct: u32, sidebar_bar_px: u32, sidebar_eta: Option<u64>, table_bar_px: u32, ahead_eta: Option<String>, stop_epoch_done: bool, } }
 
 impl FoloApp {
-    /// Runs a backend call on the background executor and applies its result on the main thread.
-    pub fn fetch<T: Send + 'static>(
-        &mut self,
-        cx: &mut Context<Self>,
-        call: impl FnOnce(&dyn Backend) -> ApiResult<T> + Send + 'static,
-        apply: impl FnOnce(&mut Self, ApiResult<T>, &mut Context<Self>) + 'static,
-    ) {
-        if self.hold_loading {
-            return;
-        }
-        let (api, generation, reconnects) = (self.store.api.clone(), self.backend_gen, self.reconnects);
-        cx.spawn(async move |this, cx| {
-            let r = cx.background_executor().spawn(async move { call(&*api) }).await;
-            this.update(cx, |this, cx| {
-                if this.backend_gen != generation {
-                    return;
-                }
-                let late =
-                    this.reconnects != reconnects && matches!(&r, Err(e) if e.code == "server_unreachable");
-                apply(this, r, cx);
-                this.trace_first_data();
-                if late && !this.store.unreachable() {
-                    this.clear_unreachable_dialogs();
-                    this.forget_unreachable_loads(cx);
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
     crate::impl_fns! {
+        /// Runs a backend call on the background executor and applies its result on the main thread.
+        pub fn fetch[T: Send + 'static](&mut self, cx: &mut Context<Self>, call: impl FnOnce(&dyn Backend) -> ApiResult<T> + Send + 'static, apply: impl FnOnce(&mut Self, ApiResult<T>, &mut Context<Self>) + 'static,) => { if self.hold_loading { return; } let (api, generation, reconnects) = (self.store.api.clone(), self.backend_gen, self.reconnects); cx.spawn(async move |this, cx| { let r = cx.background_executor().spawn(async move { call(&*api) }).await; this.update(cx, |this, cx| { if this.backend_gen != generation { return; } let late = this.reconnects != reconnects && matches!(&r, Err(e) if e.code == "server_unreachable"); apply(this, r, cx); this.trace_first_data(); if late && !this.store.unreachable() { this.clear_unreachable_dialogs(); this.forget_unreachable_loads(cx); } cx.notify(); }) .ok(); }) .detach(); };
         /// Runs a backend call on the background executor and applies its result on the main thread
         /// only if `epoch(self)` is unchanged when the call returns.
         pub(crate) fn fetch_epoch[T: Send + 'static](&mut self, epoch: fn(&Self) -> u64, cx: &mut Context<Self>, call: impl FnOnce(&dyn Backend) -> ApiResult<T> + Send + 'static, apply: impl FnOnce(&mut Self, ApiResult<T>, &mut Context<Self>) + 'static,) => { let snap = epoch(self); self.fetch(cx, call, move |this, r, cx| { if epoch(this) == snap { apply(this, r, cx); } }); };
         /// Transitions `slot(self)` to `Load::Loading` and starts an epoch-guarded fetch if needed.
         pub(crate) fn fetch_slot_epoch[T: Send + 'static](&mut self, epoch: fn(&Self) -> u64, slot: fn(&mut Self) -> &mut Load<T>, call: fn(&dyn Backend) -> ApiResult<T>, apply: impl FnOnce(&mut Self, ApiResult<T>, &mut Context<Self>) + 'static, cx: &mut Context<Self>,) => if slot(self).needs_fetch() { *slot(self) = Load::Loading; self.fetch_epoch(epoch, cx, call, apply); };
-    }
-
-    fn trace_first_data(&self) {
-        static LISTS: AtomicBool = AtomicBool::new(false);
-        static SYSTEM: AtomicBool = AtomicBool::new(false);
-        let s = &self.store;
-        if s.runs.ready().is_some()
-            && s.datasets.ready().is_some()
-            && s.models.ready().is_some()
-            && !LISTS.swap(true, Ordering::Relaxed)
-        {
-            folo_ui::trace_point("first-lists");
-            folo_ui::trace_at_next_frame("first-lists-frame");
-        }
-        if s.system.ready().is_some() && !SYSTEM.swap(true, Ordering::Relaxed) {
-            folo_ui::trace_point("system");
-            folo_ui::trace_at_next_frame("system-frame");
-        }
-    }
-
-    crate::impl_fns! {
+        fn trace_first_data(&self) => { static LISTS: AtomicBool = AtomicBool::new(false); static SYSTEM: AtomicBool = AtomicBool::new(false); let s = &self.store; if s.runs.ready().is_some() && s.datasets.ready().is_some() && s.models.ready().is_some() && !LISTS.swap(true, Ordering::Relaxed) { folo_ui::trace_point("first-lists"); folo_ui::trace_at_next_frame("first-lists-frame"); }; if s.system.ready().is_some() && !SYSTEM.swap(true, Ordering::Relaxed) { folo_ui::trace_point("system"); folo_ui::trace_at_next_frame("system-frame"); } };
         fn retry_list_reset(&mut self, list: List, cx: &mut Cx<'_>) => { self.list_tickets.restart(list); match list { List::Models => self.store.probing_model_archs.clear(), List::Runs => self.store.probing_run_archs.clear(), List::Datasets => {} } self.set_list_idle(list); self.ensure_core(cx); cx.notify(); };
         /// Retries a failed model list from scratch.
         pub fn retry_models(&mut self, cx: &mut Cx<'_>) => self.retry_list_reset(List::Models, cx);
@@ -119,33 +58,7 @@ impl FoloApp {
         /// Queues an off-UI-thread image fetch and decode into `key` (already marked loading).
         pub fn load_cached_image(&mut self, key: ImgKey, call: impl FnOnce(&dyn Backend) -> ApiResult<ImageData> + Send + 'static, cx: &mut Cx<'_>) => { self.store.image_queue.push(key, Box::new(call)); self.start_queued_images(cx); };
         fn step_needs_every_tick(&self, run_id: &str) -> bool => match &self.route { Route::Run(open) => open == run_id, Route::RunCompare => self.run_compare.ids.iter().any(|id| id == run_id), Route::Overview => self.store.live_run().is_some_and(|r| r.id == run_id), _ => false };
-    }
-
-    pub fn ensure_core(&mut self, cx: &mut Cx<'_>) {
-        for list in [List::Runs, List::Datasets, List::Models] {
-            if self.list_state(list).0 {
-                self.set_list_loading(list);
-                self.fetch_list(list, cx);
-            }
-        }
-        if self.store.system.needs_fetch() && !self.system_out {
-            self.store.system = Load::Loading;
-            self.fetch_system(cx);
-        }
-        if self.store.health.needs_fetch() {
-            self.store.health = Load::Loading;
-            self.fetch(
-                cx,
-                |api| api.health(),
-                |this, r, cx| {
-                    this.reached |= r.is_ok();
-                    if this.store.health.is_loading() {
-                        this.store.health = r.into();
-                        this.reconcile_play_capabilities(cx);
-                    }
-                },
-            );
-        }
+        pub fn ensure_core(&mut self, cx: &mut Cx<'_>) => { for list in [List::Runs, List::Datasets, List::Models] { if self.list_state(list).0 { self.set_list_loading(list); self.fetch_list(list, cx); } }; if self.store.system.needs_fetch() && !self.system_out { self.store.system = Load::Loading; self.fetch_system(cx); }; if self.store.health.needs_fetch() { self.store.health = Load::Loading; self.fetch( cx, |api| api.health(), |this, r, cx| { this.reached |= r.is_ok(); if this.store.health.is_loading() { this.store.health = r.into(); this.reconcile_play_capabilities(cx); } }, ); } };
     }
 
     fn fetch_system(&mut self, cx: &mut Cx<'_>) {
@@ -210,44 +123,8 @@ impl FoloApp {
         );
     }
 
-    fn fetch_run_metrics(&mut self, id: &str, in_place: bool, cx: &mut Cx<'_>) {
-        let spe = self.store.run(id).map_or(1, |r| r.steps_per_epoch);
-        let ticket = self.history_ticket(id, "metrics");
-        let (rid, key) = (id.to_string(), id.to_string());
-        self.fetch(
-            cx,
-            move |api| api.metrics(&rid),
-            move |this, r, cx| {
-                if this.history_tickets.get(&(key.clone(), "metrics")) != Some(&ticket) {
-                    return;
-                }
-                if !in_place {
-                    this.store.install_run_data(&key, r.map(|m| RunData::new(m, spe)));
-                    this.drop_lost_pick(&key);
-                    return;
-                }
-                match (r, this.store.run_data.get(&key)) {
-                    (Ok(m), Some(Load::Ready(_) | Load::Loading)) => {
-                        this.store.install_run_data(&key, Ok(RunData::new(m, spe)));
-                        this.drop_lost_pick(&key);
-                        cx.notify();
-                    }
-                    (Err(e), Some(Load::Loading)) => {
-                        this.store.install_run_data(&key, Err(e));
-                        cx.notify();
-                    }
-                    (Err(_), Some(Load::Ready(_)))
-                        if this.store.run(&key).is_some_and(|r| !r.status.is_active()) =>
-                    {
-                        this.history_retry.insert(key);
-                    }
-                    _ => {}
-                }
-            },
-        );
-    }
-
     crate::impl_fns! {
+        fn fetch_run_metrics(&mut self, id: &str, in_place: bool, cx: &mut Cx<'_>) => { let spe = self.store.run(id).map_or(1, |r| r.steps_per_epoch); let ticket = self.history_ticket(id, "metrics"); let (rid, key) = (id.to_string(), id.to_string()); self.fetch( cx, move |api| api.metrics(&rid), move |this, r, cx| { if this.history_tickets.get(&(key.clone(), "metrics")) != Some(&ticket) { return; }; if !in_place { this.store.install_run_data(&key, r.map(|m| RunData::new(m, spe))); this.drop_lost_pick(&key); return; } match (r, this.store.run_data.get(&key)) { (Ok(m), Some(Load::Ready(_) | Load::Loading)) => { this.store.install_run_data(&key, Ok(RunData::new(m, spe))); this.drop_lost_pick(&key); cx.notify(); } (Err(e), Some(Load::Loading)) => { this.store.install_run_data(&key, Err(e)); cx.notify(); } (Err(_), Some(Load::Ready(_))) if this.store.run(&key).is_some_and(|r| !r.status.is_active()) => { this.history_retry.insert(key); } _ => {} } }, ); };
         pub fn ensure_run_data(&mut self, id: &str, cx: &mut Cx<'_>) => { self.probe_run_arch(id, cx); if self.store.run_data.get(id).is_none_or(|l| l.needs_fetch()) { self.store.run_data.insert(id.to_string(), Load::Loading); self.fetch_run_metrics(id, false, cx); } };
     }
 
@@ -303,62 +180,11 @@ impl FoloApp {
     crate::impl_fns! {
         /// Retries a run's validation samples after a failed load or background refresh.
         pub fn retry_samples(&mut self, id: &str, cx: &mut Cx<'_>) => { self.store.samples_refresh_error.remove(id); if self.sample_epoch.is_none() && matches!(self.store.samples.get(id), Some(Load::Ready(_))) { self.store.samples_stale.insert(id.to_string()); } else { self.store.samples.remove(id); self.store.samples_stale.remove(id); } self.ensure_samples(id, cx); cx.notify(); };
-    }
-
-    pub fn ensure_logs(&mut self, id: &str, cx: &mut Cx<'_>) {
-        if !self.store.logs.get(id).is_none_or(|l| l.needs_fetch()) {
-            return;
-        }
-        self.store.logs.insert(id.to_string(), Load::Loading);
-        let ticket = self.history_ticket(id, "logs");
-        let (rid, key) = (id.to_string(), id.to_string());
-        self.fetch(
-            cx,
-            move |api| api.logs(&rid),
-            move |this, r, _| {
-                if this.history_tickets.get(&(key.clone(), "logs")) != Some(&ticket) {
-                    return;
-                }
-                this.store.install_logs(&key, r);
-                if matches!(&this.route, Route::Run(id) if *id == key) && this.log_follow {
-                    this.log_scroll.scroll_to_bottom();
-                }
-            },
-        );
-    }
-
-    crate::impl_fns! {
+        pub fn ensure_logs(&mut self, id: &str, cx: &mut Cx<'_>) => { if !self.store.logs.get(id).is_none_or(|l| l.needs_fetch()) { return; } self.store.logs.insert(id.to_string(), Load::Loading); let ticket = self.history_ticket(id, "logs"); let (rid, key) = (id.to_string(), id.to_string()); self.fetch( cx, move |api| api.logs(&rid), move |this, r, _| { if this.history_tickets.get(&(key.clone(), "logs")) != Some(&ticket) { return; } this.store.install_logs(&key, r); if matches!(&this.route, Route::Run(id) if *id == key) && this.log_follow { this.log_scroll.scroll_to_bottom(); } }, ); };
         pub fn ensure_eval(&mut self, id: &str, cx: &mut Cx<'_>) => { if !self.store.evals.get(id).is_none_or(|l| l.needs_fetch()) { return; } let ticket = self.list_tickets.model_report_ticket(id); self.store.evals.insert(id.to_string(), Load::Loading); let (a, b) = (id.to_string(), id.to_string()); self.fetch( cx, move |api| api.model_eval(&a), move |this, r, _| { if this.list_tickets.model_report_current(&b, ticket) { this.store.evals.insert(b, r.map(Arc::new).into()); } }, ); };
         fn refresh_all_lists(&mut self, dedup: bool, cx: &mut Cx<'_>) => { for list in [List::Datasets, List::Models, List::Runs] { let (_, ready, failed) = self.list_state(list); if failed { self.retry_list(list, cx); } else if ready { if dedup { self.refresh_list_if_idle(list, cx) } else { self.fetch_list(list, cx) } } } self.ensure_core(cx); };
-    }
-
-    /// Handles a terminal status on a run's stream: toasts, refreshes runs/models, reloads full history.
-    pub(super) fn run_ended(&mut self, id: &str, status: RunStatus, cx: &mut Cx<'_>) {
-        let name = self.store.run(id).map_or(id.to_string(), |r| r.name.clone());
-        match status {
-            RunStatus::Completed => {
-                self.toast_detail(
-                    Tone::Success,
-                    format!("{name} finished"),
-                    "Best weights saved to Models.",
-                    cx,
-                );
-                if self.store.models.ready().is_some() {
-                    self.fetch_list(List::Models, cx);
-                } else {
-                    self.ensure_core(cx);
-                }
-            }
-            RunStatus::Failed => self.toast(Tone::Danger, format!("{name} failed"), None, cx),
-            _ => {}
-        }
-        if self.store.runs.ready().is_some() {
-            self.list_tickets.changed(List::Runs);
-            self.refresh_runs(cx);
-        }
-        if matches!(self.store.run_data.get(id), Some(Load::Ready(_) | Load::Loading)) {
-            self.reload_run_history(id, cx);
-        }
+        /// Handles a terminal status on a run's stream: toasts, refreshes runs/models, reloads full history.
+        pub(super) fn run_ended(&mut self, id: &str, status: RunStatus, cx: &mut Cx<'_>) => { let name = self.store.run(id).map_or(id.to_string(), |r| r.name.clone()); match status { RunStatus::Completed => { self.toast_detail( Tone::Success, format!("{name} finished"), "Best weights saved to Models.", cx, ); if self.store.models.ready().is_some() { self.fetch_list(List::Models, cx); } else { self.ensure_core(cx); } } RunStatus::Failed => self.toast(Tone::Danger, format!("{name} failed"), None, cx), _ => {} }; if self.store.runs.ready().is_some() { self.list_tickets.changed(List::Runs); self.refresh_runs(cx); }; if matches!(self.store.run_data.get(id), Some(Load::Ready(_) | Load::Loading)) { self.reload_run_history(id, cx); } };
     }
 
     // ---- Decoded image fetching, queue scheduling, and bounded per-image retry timers ----
@@ -439,43 +265,8 @@ impl FoloApp {
     crate::impl_fns! {
         /// Subscribes to live events of every active run.
         pub fn subscribe_active(&mut self, cx: &mut Cx<'_>) => { if self.frozen { return; } let ids: Vec<String> = self .store .runs .ready() .map(|runs| runs.iter().filter(|r| r.status.is_active()).map(|r| r.id.clone()).collect()) .unwrap_or_default(); for id in ids { if !self.subscriptions.contains_key(&id) { self.resubscribe(id, cx); } } };
-    }
-
-    /// Opens a run's live event stream off the UI thread and reloads already-loaded history on arrival.
-    pub(crate) fn resubscribe(&mut self, id: String, cx: &mut Cx<'_>) {
-        if !self.subscribing.insert(id.clone()) {
-            return;
-        }
-        let (api, generation) = (self.store.api.clone(), self.backend_gen);
-        let attempt = self.sub_attempt.get(&id).copied().unwrap_or(0);
-        cx.spawn(async move |this, cx| {
-            let rid = id.clone();
-            let sub = cx.background_executor().spawn(async move { api.events(&rid) }).await;
-            this.update(cx, |this, cx| {
-                if this.backend_gen != generation
-                    || this.sub_attempt.get(&id).copied().unwrap_or(0) != attempt
-                {
-                    return;
-                }
-                this.subscribing.remove(&id);
-                let Ok(sub) = sub else { return };
-                if this.stream_lost.remove(&id) {
-                    this.invalidate_shown_samples(&id);
-                }
-                this.provisioning.remove(&id);
-                this.subscriptions.insert(id.clone(), sub);
-                this.load_run_data_again(&id, cx);
-                if this.store.logs.remove(&id).is_some() {
-                    this.ensure_logs(&id, cx);
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    crate::impl_fns! {
+        /// Opens a run's live event stream off the UI thread and reloads already-loaded history on arrival.
+        pub(crate) fn resubscribe(&mut self, id: String, cx: &mut Cx<'_>) => { if !self.subscribing.insert(id.clone()) { return; } let (api, generation) = (self.store.api.clone(), self.backend_gen); let attempt = self.sub_attempt.get(&id).copied().unwrap_or(0); cx.spawn(async move |this, cx| { let rid = id.clone(); let sub = cx.background_executor().spawn(async move { api.events(&rid) }).await; this.update(cx, |this, cx| { if this.backend_gen != generation || this.sub_attempt.get(&id).copied().unwrap_or(0) != attempt { return; } this.subscribing.remove(&id); let Ok(sub) = sub else { return }; if this.stream_lost.remove(&id) { this.invalidate_shown_samples(&id); } this.provisioning.remove(&id); this.subscriptions.insert(id.clone(), sub); this.load_run_data_again(&id, cx); if this.store.logs.remove(&id).is_some() { this.ensure_logs(&id, cx); } cx.notify(); }) .ok(); }) .detach(); };
         fn load_run_data_again(&mut self, id: &str, cx: &mut Cx<'_>) => if self.store.forget_run_data(id) { self.ensure_run_data(id, cx); };
     }
 
@@ -555,66 +346,10 @@ impl FoloApp {
         fn drop_lost_pick(&mut self, id: &str) => { let Some(Load::Ready(data)) = self.store.run_data.get(id) else { return }; let last = data.last_epoch().map_or(0, |e| e.epoch); if self.picked_epoch(id).is_some_and(|e| e > last) { self.sample_epoch = None; self.store.samples.remove(id); self.history_tickets.remove(&(id.to_string(), "samples")); } };
         /// Loads the sample pictures again: their epoch may have been trained anew. Only the newest stay until then.
         fn invalidate_shown_samples(&mut self, id: &str) => { self.store.samples_refreshing.remove(id); self.store.samples_refresh_error.remove(id); match self.store.samples.get(id) { Some(Load::Ready(_)) if self.picked_epoch(id).is_none() => { self.store.samples_stale.insert(id.to_string()); } Some(_) => { self.store.samples.insert(id.to_string(), Load::Idle); self.store.samples_stale.remove(id); } None => return, } self.history_tickets.remove(&(id.to_string(), "samples")); };
-    }
-
-    /// Retries failed final-history fetches and settles lost streams whose runs have since ended.
-    pub(crate) fn settle_lost_streams(&mut self, cx: &mut Cx<'_>) {
-        for id in std::mem::take(&mut self.history_retry) {
-            if matches!(self.store.run_data.get(&id), Some(Load::Ready(_))) {
-                self.reload_run_history(&id, cx);
-            }
-        }
-        let lost: Vec<String> = self
-            .stream_lost
-            .iter()
-            .filter(|id| !self.subscribing.contains(*id) && !self.subscriptions.contains_key(*id))
-            .cloned()
-            .collect();
-        for id in lost {
-            match self.store.run(&id).map(|r| r.status) {
-                Some(s) if s.is_active() => {}
-                Some(s) => self.end_unseen(&id, s, cx),
-                None => {
-                    self.stream_lost.remove(&id);
-                }
-            }
-        }
-    }
-
-    /// Periodic 10 Hz event pump and 2 s / 5 s / 30 s background refreshes.
-    pub(crate) fn start_pump(&mut self, cx: &mut Cx<'_>) {
-        let task = cx.spawn(async move |this, cx| {
-            let mut tick: u64 = 0;
-            loop {
-                cx.background_executor().timer(Duration::from_millis(100)).await;
-                tick += 1;
-                let alive = this
-                    .update(cx, |this, cx| {
-                        let changed = this.drain_streams(cx)
-                            | this.bench_pump(tick, cx)
-                            | this.label_pump(tick, cx)
-                            | this.world_pump(tick, cx)
-                            | this.rl_pump(tick, cx);
-                        if tick.is_multiple_of(20) {
-                            this.refresh_system(cx);
-                            this.ensure_core(cx);
-                        }
-                        if tick.is_multiple_of(50) {
-                            this.poll_lists(cx);
-                            this.ensure_overview_work(true, cx);
-                            this.poll_cloud_status(tick.is_multiple_of(300), cx);
-                        }
-                        if changed {
-                            cx.notify();
-                        }
-                    })
-                    .is_ok();
-                if !alive {
-                    break;
-                }
-            }
-        });
-        self._tasks.push(task);
+        /// Retries failed final-history fetches and settles lost streams whose runs have since ended.
+        pub(crate) fn settle_lost_streams(&mut self, cx: &mut Cx<'_>) => { for id in std::mem::take(&mut self.history_retry) { if matches!(self.store.run_data.get(&id), Some(Load::Ready(_))) { self.reload_run_history(&id, cx); } } let lost: Vec<String> = self .stream_lost .iter() .filter(|id| !self.subscribing.contains(*id) && !self.subscriptions.contains_key(*id)) .cloned() .collect(); for id in lost { match self.store.run(&id).map(|r| r.status) { Some(s) if s.is_active() => {} Some(s) => self.end_unseen(&id, s, cx), None => { self.stream_lost.remove(&id); } } } };
+        /// Periodic 10 Hz event pump and 2 s / 5 s / 30 s background refreshes.
+        pub(crate) fn start_pump(&mut self, cx: &mut Cx<'_>) => { let task = cx.spawn(async move |this, cx| { let mut tick: u64 = 0; loop { cx.background_executor().timer(Duration::from_millis(100)).await; tick += 1; let alive = this .update(cx, |this, cx| { let changed = this.drain_streams(cx) | this.bench_pump(tick, cx) | this.label_pump(tick, cx) | this.world_pump(tick, cx) | this.rl_pump(tick, cx); if tick.is_multiple_of(20) { this.refresh_system(cx); this.ensure_core(cx); }; if tick.is_multiple_of(50) { this.poll_lists(cx); this.ensure_overview_work(true, cx); this.poll_cloud_status(tick.is_multiple_of(300), cx); }; if changed { cx.notify(); } }) .is_ok(); if !alive { break; } } }); self._tasks.push(task); };
     }
 
     fn step_visible_sig(&self, run_id: &str) -> Option<StepVisibleSig> {

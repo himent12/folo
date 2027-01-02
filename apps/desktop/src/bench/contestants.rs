@@ -50,94 +50,12 @@ impl FoloApp {
         pub fn bench_unfit(&self, b: &Bench) -> Vec<Contender> => self.store.detectors().filter(|m| !model_fits(&m.classes, &b.classes)).map(|m| Contender::Model(m.id.clone())).collect();
         /// Loads the server's coding agents and labeling jobs, once each.
         pub fn ensure_agents(&mut self, cx: &mut Cx<'_>) => { if !self.agents_on() { return; }; if self.bench.agents.needs_fetch() { self.bench.agents = Load::Loading; self.fetch(cx, |api| api.label_agents(), |this, r, _| this.bench.agents = r.into()); }; if self.bench.jobs.needs_fetch() { self.bench.jobs = Load::Loading; self.fetch(cx, |api| api.label_jobs(), |this, r, _| this.bench.jobs = r.into()); } };
-    }
-
-    /// Runs the picked contestant on a benchmark.
-    pub fn run_bench_model(&mut self, bench: &str, cx: &mut Cx<'_>) {
-        let Some(b) = self.bench_by_id(bench).cloned() else { return };
-        let Some(who) = self.bench_run_model(&b) else { return };
-        if self.bench.starting {
-            return;
-        }
-        self.bench.starting = true;
-        let contestant = match who {
-            Contender::Model(model_id) => BenchContestantSpec::Model { model_id },
-            Contender::Agent(agent) => BenchContestantSpec::Agent { agent, model: None, effort: None },
-        };
-        let req = StartBenchEntry { contestant, name: None, max_images: None, conditions: None };
-        let (a, b, since) = (bench.to_string(), bench.to_string(), self.bench.ev_seq);
-        self.fetch(
-            cx,
-            move |api| api.start_bench_entry(&a, &req),
-            move |this, r, cx| {
-                this.bench.starting = false;
-                match r {
-                    Ok(e) => {
-                        let name = e.name.clone();
-                        this.apply_entry(&b, e, since);
-                        this.toast_detail(
-                            Tone::Info,
-                            format!("{name} started"),
-                            "It appears on the leaderboard as it runs.",
-                            cx,
-                        );
-                        this.refresh_benches(cx);
-                    }
-                    Err(e) => this.toast_detail(Tone::Danger, "Couldn't start the entry", e.message, cx),
-                }
-            },
-        );
-    }
-
-    /// Everyone the leaderboard of `b` can run: fitting models (same-dataset first, best first), then agents.
-    pub fn bench_contenders(&self, b: &Bench) -> Vec<Contender> {
-        let dataset = match &b.source {
-            BenchSource::Dataset { dataset_id, .. } if !is_generated_source(&b.source) => {
-                Some(dataset_id.as_str())
-            }
-            _ => None,
-        };
-        let mut models: Vec<&Model> =
-            self.store.detectors().filter(|m| model_fits(&m.classes, &b.classes)).collect();
-        let elsewhere = |m: &Model| dataset.is_none_or(|d| self.store.model_dataset(m) != Some(d));
-        models.sort_by(|a, b| elsewhere(a).cmp(&elsewhere(b)).then_with(|| better_model(a, b)));
-        models
-            .into_iter()
-            .map(|m| Contender::Model(m.id.clone()))
-            .chain(self.bench_agents().into_iter().map(|a| Contender::Agent(a.id)))
-            .collect()
-    }
-
-    crate::impl_fns! {
+        /// Runs the picked contestant on a benchmark.
+        pub fn run_bench_model(&mut self, bench: &str, cx: &mut Cx<'_>) => { let Some(b) = self.bench_by_id(bench).cloned() else { return }; let Some(who) = self.bench_run_model(&b) else { return }; if self.bench.starting { return; } self.bench.starting = true; let contestant = match who { Contender::Model(model_id) => BenchContestantSpec::Model { model_id }, Contender::Agent(agent) => BenchContestantSpec::Agent { agent, model: None, effort: None }, }; let req = StartBenchEntry { contestant, name: None, max_images: None, conditions: None }; let (a, b, since) = (bench.to_string(), bench.to_string(), self.bench.ev_seq); self.fetch( cx, move |api| api.start_bench_entry(&a, &req), move |this, r, cx| { this.bench.starting = false; match r { Ok(e) => { let name = e.name.clone(); this.apply_entry(&b, e, since); this.toast_detail( Tone::Info, format!("{name} started"), "It appears on the leaderboard as it runs.", cx, ); this.refresh_benches(cx); } Err(e) => this.toast_detail(Tone::Danger, "Couldn't start the entry", e.message, cx), } }, ); };
+        /// Everyone the leaderboard of `b` can run: fitting models (same-dataset first, best first), then agents.
+        pub fn bench_contenders(&self, b: &Bench) -> Vec<Contender> => { let dataset = match &b.source { BenchSource::Dataset { dataset_id, .. } if !is_generated_source(&b.source) => { Some(dataset_id.as_str()) } _ => None, }; let mut models: Vec<&Model> = self.store.detectors().filter(|m| model_fits(&m.classes, &b.classes)).collect(); let elsewhere = |m: &Model| dataset.is_none_or(|d| self.store.model_dataset(m) != Some(d)); models.sort_by(|a, b| elsewhere(a).cmp(&elsewhere(b)).then_with(|| better_model(a, b))); models .into_iter() .map(|m| Contender::Model(m.id.clone())) .chain(self.bench_agents().into_iter().map(|a| Contender::Agent(a.id))) .collect() };
         fn apply_bench_item[T](&mut self, id: &str, since: u64, item: T, map: fn(&mut super::BenchState) -> &mut std::collections::HashMap<String, Load<Vec<T>>>, bench: &str, upsert: fn(&mut Vec<T>, T),) => { if self.bench.touched.get(id).is_some_and(|&s| s > since) { return; } self.touch(id); if let Some(list) = map(&mut self.bench).get_mut(bench).and_then(|l| l.ready_mut()) { upsert(list, item); } };
-    }
-
-    fn stop_bench_item<T: Send + 'static>(
-        &mut self,
-        bench: &str,
-        id: &str,
-        err_title: &'static str,
-        req: impl FnOnce(&dyn Backend, &str, &str) -> ApiResult<T> + Send + 'static,
-        apply: fn(&mut Self, &str, T, u64),
-        cx: &mut Context<Self>,
-    ) {
-        if !self.bench.busy.insert(id.to_string()) {
-            return;
-        }
-        let (a, i1, b, i2, since) =
-            (bench.to_string(), id.to_string(), bench.to_string(), id.to_string(), self.bench.ev_seq);
-        self.fetch(
-            cx,
-            move |api| req(api, &a, &i1),
-            move |this, r, cx| {
-                this.bench.busy.remove(&i2);
-                match r {
-                    Ok(item) => apply(this, &b, item, since),
-                    Err(e) => this.toast_detail(Tone::Danger, err_title, e.message, cx),
-                }
-            },
-        );
-        cx.notify();
+        fn stop_bench_item[T: Send + 'static](&mut self, bench: &str, id: &str, err_title: &'static str, req: impl FnOnce(&dyn Backend, &str, &str) -> ApiResult<T> + Send + 'static, apply: fn(&mut Self, &str, T, u64), cx: &mut Context<Self>,) => { if !self.bench.busy.insert(id.to_string()) { return; } let (a, i1, b, i2, since) = (bench.to_string(), id.to_string(), bench.to_string(), id.to_string(), self.bench.ev_seq); self.fetch( cx, move |api| req(api, &a, &i1), move |this, r, cx| { this.bench.busy.remove(&i2); match r { Ok(item) => apply(this, &b, item, since), Err(e) => this.toast_detail(Tone::Danger, err_title, e.message, cx), } }, ); cx.notify(); };
     }
 
     /// Opens the New loop form for the benchmark on screen.

@@ -58,11 +58,9 @@ pub enum InputEvent {
     Changed(SharedString),
 }
 
-/// Opt-in metadata for the shared dialog widget. Only numeric fields expose a value.
-#[derive(Clone, Copy)]
-pub(crate) enum PublicField {
-    Label(&'static str),
-    Number(&'static str),
+crate::pub_enums! {
+    /// Opt-in metadata for the shared dialog widget. Only numeric fields expose a value.
+    #[derive(Clone, Copy)] pub(crate) enum PublicField { Label(&'static str), Number(&'static str), }
 }
 
 crate::struct_defaults! {
@@ -159,45 +157,14 @@ impl EntityInputHandler for TextInput {
         fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> => self.marked_range.as_ref().map(|r| self.range_to_utf16(r));
         fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) => { self.marked_range = None; };
         fn replace_text_in_range(&mut self, range_utf16: Option<Range<usize>>, new_text: &str, _: &mut Window, cx: &mut Context<Self>,) => { let (range, clean) = (self.target_range(range_utf16), one_line(new_text)); if range.is_empty() && clean.is_empty() && self.marked_range.is_none() { return; } self.splice(&range, &clean); let caret = range.start + clean.len(); (self.selected_range, self.selection_reversed, self.marked_range) = (caret..caret, false, None); self.changed(cx); };
-    }
-
-    fn replace_and_mark_text_in_range(
-        &mut self,
-        range_utf16: Option<Range<usize>>,
-        new_text: &str,
-        new_selected_range_utf16: Option<Range<usize>>,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let (range, clean) = (self.target_range(range_utf16), one_line(new_text));
-        self.splice(&range, &clean);
-        self.marked_range = (!clean.is_empty()).then(|| range.start..range.start + clean.len());
-        self.selected_range = new_selected_range_utf16
-            .as_ref()
-            .map(|r| {
-                let (a, b) =
-                    (one_line_utf16_to_utf8(new_text, r.start), one_line_utf16_to_utf8(new_text, r.end));
-                range.start + a.min(b)..range.start + a.max(b)
-            })
-            .unwrap_or_else(|| range.start + clean.len()..range.start + clean.len());
-        self.selection_reversed = false;
-        self.changed(cx);
-    }
-
-    crate::impl_fns! {
+        fn replace_and_mark_text_in_range(&mut self, range_utf16: Option<Range<usize>>, new_text: &str, new_selected_range_utf16: Option<Range<usize>>, _: &mut Window, cx: &mut Context<Self>,) => { let (range, clean) = (self.target_range(range_utf16), one_line(new_text)); self.splice(&range, &clean); self.marked_range = (!clean.is_empty()).then(|| range.start..range.start + clean.len()); self.selected_range = new_selected_range_utf16 .as_ref() .map(|r| { let (a, b) = (one_line_utf16_to_utf8(new_text, r.start), one_line_utf16_to_utf8(new_text, r.end)); range.start + a.min(b)..range.start + a.max(b) }) .unwrap_or_else(|| range.start + clean.len()..range.start + clean.len()); self.selection_reversed = false; self.changed(cx); };
         fn bounds_for_range(&mut self, range_utf16: Range<usize>, bounds: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>,) -> Option<Bounds<Pixels>> => { let (last_layout, range) = (self.last_layout.as_ref()?, self.range_from_utf16(&range_utf16)); let x = |o: usize| bounds.left() + last_layout.x_for_index(self.shown(o)) - self.scroll_x; let (x1, x2) = (x(range.start), x(range.end)); Some(Bounds::from_corners(point(x1.min(x2), bounds.top()), point(x1.max(x2), bounds.bottom()))) };
         fn character_index_for_point(&mut self, point: Point<Pixels>, _: &mut Window, _: &mut Context<Self>,) -> Option<usize> => { let line_point = self.last_bounds?.localize(&point)?; if self.content.is_empty() { return Some(0); } Some(self.offset_to_utf16( self.unshown(self.last_layout.as_ref()?.index_for_x(line_point.x + self.scroll_x)?), )) };
     }
 }
 
 struct TextElement(Entity<TextInput>);
-struct PrepaintState {
-    line: Option<ShapedLine>,
-    cursor: Option<PaintQuad>,
-    selection: Vec<PaintQuad>,
-    scroll_x: Pixels,
-    text_dx: Pixels,
-}
+crate::pub_structs! { struct PrepaintState { line: Option<ShapedLine>, cursor: Option<PaintQuad>, selection: Vec<PaintQuad>, scroll_x: Pixels, text_dx: Pixels, } }
 
 crate::impl_fns! {
     fn follow_caret(scroll: Pixels, caret: Pixels, text_w: Pixels, width: Pixels, margin: Pixels) -> Pixels => { let mut s = scroll; if caret - s > width - margin { s = caret - width + margin; }; if caret - s < px(0.) { s = caret; } s.min((text_w - width + margin).max(px(0.))).max(px(0.)) };
@@ -205,9 +172,7 @@ crate::impl_fns! {
 
 impl IntoElement for TextElement {
     type Element = Self;
-    fn into_element(self) -> Self::Element {
-        self
-    }
+    crate::impl_fns! { fn into_element(self) -> Self::Element => self; }
 }
 
 impl Element for TextElement {
@@ -306,40 +271,7 @@ impl Element for TextElement {
         }
     }
 
-    fn paint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&folo_ui::InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _: &mut (),
-        prepaint: &mut PrepaintState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let focus_handle = self.0.read(cx).focus_handle.clone();
-        window.handle_input(&focus_handle, ElementInputHandler::new(bounds, self.0.clone()), cx);
-        let (line, scroll_x, selection) =
-            (prepaint.line.take().unwrap(), prepaint.scroll_x, std::mem::take(&mut prepaint.selection));
-        let cursor = focus_handle.is_focused(window).then(|| prepaint.cursor.take()).flatten();
-        window.with_content_mask(Some(folo_ui::ContentMask { bounds }), |window| {
-            for quad in selection {
-                window.paint_quad(quad);
-            }
-            line.paint(
-                point(bounds.origin.x - scroll_x + prepaint.text_dx, bounds.origin.y),
-                window.line_height(),
-                window,
-                cx,
-            )
-            .unwrap();
-            if let Some(cursor) = cursor {
-                window.paint_quad(cursor);
-            }
-        });
-        self.0.update(cx, |input, _| {
-            (input.last_layout, input.last_bounds, input.scroll_x) = (Some(line), Some(bounds), scroll_x)
-        });
-    }
+    crate::impl_fns! { fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&folo_ui::InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), prepaint: &mut PrepaintState, window: &mut Window, cx: &mut App,) => { let focus_handle = self.0.read(cx).focus_handle.clone(); window.handle_input(&focus_handle, ElementInputHandler::new(bounds, self.0.clone()), cx); let (line, scroll_x, selection) = (prepaint.line.take().unwrap(), prepaint.scroll_x, std::mem::take(&mut prepaint.selection)); let cursor = focus_handle.is_focused(window).then(|| prepaint.cursor.take()).flatten(); window.with_content_mask(Some(folo_ui::ContentMask { bounds }), |window| { for quad in selection { window.paint_quad(quad); } line.paint( point(bounds.origin.x - scroll_x + prepaint.text_dx, bounds.origin.y), window.line_height(), window, cx, ) .unwrap(); if let Some(cursor) = cursor { window.paint_quad(cursor); } }); self.0.update(cx, |input, _| { (input.last_layout, input.last_bounds, input.scroll_x) = (Some(line), Some(bounds), scroll_x) }); }; }
 }
 
 impl Render for TextInput {
@@ -401,39 +333,12 @@ impl Render for TextInput {
 }
 
 impl Focusable for TextInput {
-    fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus_handle.clone()
-    }
+    crate::impl_fns! { fn focus_handle(&self, _: &App) -> FocusHandle => self.focus_handle.clone(); }
 }
 
 crate::impl_fns! {
     fn one_line(s: &str) -> String => s.replace("\r\n", " ") .chars() .filter_map(|c| match c { '\r' | '\n' | '\t' => Some(' '), c if c.is_control() => None, c => Some(c), }) .collect();
-}
-
-fn one_line_utf16_to_utf8(raw: &str, offset: usize) -> usize {
-    let (mut raw_utf16, mut clean_utf8, mut chars) = (0, 0, raw.chars().peekable());
-    while let Some(ch) = chars.next() {
-        if raw_utf16 >= offset {
-            break;
-        }
-        if ch == '\r' && chars.peek() == Some(&'\n') {
-            chars.next();
-            raw_utf16 += 2;
-            clean_utf8 += 1;
-        } else if matches!(ch, '\r' | '\n' | '\t') {
-            raw_utf16 += 1;
-            clean_utf8 += 1;
-        } else if ch.is_control() {
-            raw_utf16 += ch.len_utf16();
-        } else {
-            raw_utf16 += ch.len_utf16();
-            clean_utf8 += ch.len_utf8();
-        }
-    }
-    clean_utf8
-}
-
-crate::impl_fns! {
+    fn one_line_utf16_to_utf8(raw: &str, offset: usize) -> usize => { let (mut raw_utf16, mut clean_utf8, mut chars) = (0, 0, raw.chars().peekable()); while let Some(ch) = chars.next() { if raw_utf16 >= offset { break; }; if ch == '\r' && chars.peek() == Some(&'\n') { chars.next(); raw_utf16 += 2; clean_utf8 += 1; } else if matches!(ch, '\r' | '\n' | '\t') { raw_utf16 += 1; clean_utf8 += 1; } else if ch.is_control() { raw_utf16 += ch.len_utf16(); } else { raw_utf16 += ch.len_utf16(); clean_utf8 += ch.len_utf8(); } } clean_utf8 };
     fn utf16_to_utf8(s: &str, offset: usize) -> usize => { let (mut utf8, mut utf16) = (0, 0); for ch in s.chars() { if utf16 >= offset { break; } utf16 += ch.len_utf16(); utf8 += ch.len_utf8(); } utf8 };
 }
 

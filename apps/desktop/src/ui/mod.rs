@@ -141,9 +141,7 @@ pub(crate) struct ReduceMotionGuard(Option<bool>, std::marker::PhantomData<*cons
 
 #[cfg(test)]
 impl Drop for ReduceMotionGuard {
-    fn drop(&mut self) {
-        TEST_REDUCE_MOTION.with(|c| c.set(self.0));
-    }
+    crate::impl_fns! { fn drop(&mut self) => { TEST_REDUCE_MOTION.with(|c| c.set(self.0)); }; }
 }
 
 /// Whether the OS prefers reduced motion (deterministic `false` in unit tests).

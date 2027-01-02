@@ -7,15 +7,9 @@ use super::Theme;
 use super::tokens::{THEMES, TOKENS, TokenKind};
 use super::{Colors, Mode, ThemeId, rgba32};
 
-/// A validated custom theme with `colors` merged over its built-in `base`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct CustomTheme {
-    pub id: String,
-    pub name: String,
-    pub mode: Mode,
-    pub base: String,
-    pub description: String,
-    pub colors: Colors,
+crate::pub_structs! {
+    /// A validated custom theme with `colors` merged over its built-in `base`.
+    #[derive(Clone, Debug, PartialEq)] pub struct CustomTheme { pub id: String, pub name: String, pub mode: Mode, pub base: String, pub description: String, pub colors: Colors, }
 }
 
 /// Reserved theme id (`--theme system` selects System mode).

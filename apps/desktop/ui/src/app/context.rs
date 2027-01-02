@@ -75,12 +75,9 @@ impl<'a, T: 'static> Context<'a, T> {
     }
 }
 
-/// The app from inside a spawned future (weak reference; every call can fail once the app is gone).
-#[derive(Clone)]
-pub struct AsyncApp {
-    pub(crate) app: Weak<AppCell>,
-    pub(crate) background_executor: BackgroundExecutor,
-    pub(crate) foreground_executor: ForegroundExecutor,
+crate::pub_structs! {
+    /// The app from inside a spawned future (weak reference; every call can fail once the app is gone).
+    #[derive(Clone)] pub struct AsyncApp { pub(crate) app: Weak<AppCell>, pub(crate) background_executor: BackgroundExecutor, pub(crate) foreground_executor: ForegroundExecutor, }
 }
 
 impl AsyncApp {
@@ -165,13 +162,7 @@ delegate_app_context! {
 
 // --- Effect queue & flush ---
 
-pub(crate) enum Effect {
-    Notify { emitter: EntityId },
-    Emit { emitter: EntityId, event_type: TypeId, event: Box<dyn Any> },
-    RefreshWindows,
-    NotifyGlobalObservers { global_type: TypeId },
-    Defer { callback: Box<dyn FnOnce(&mut App) + 'static> },
-}
+crate::pub_enums! { pub(crate) enum Effect { Notify { emitter: EntityId }, Emit { emitter: EntityId, event_type: TypeId, event: Box<dyn Any> }, RefreshWindows, NotifyGlobalObservers { global_type: TypeId }, Defer { callback: Box<dyn FnOnce(&mut App) + 'static> }, } }
 
 impl App {
     crate::impl_fns! {
@@ -229,28 +220,7 @@ impl App {
 
     crate::impl_fns! {
         pub(crate) fn release_dropped_entities(&mut self) => loop { let dropped = self.entities.take_dropped(); if dropped.is_empty() { break; } for (entity_id, state) in dropped { drop(self.observers.remove(&entity_id)); drop(self.event_listeners.remove(&entity_id)); drop(state); } };
-    }
-
-    pub(crate) fn release_dropped_focus_handles(&mut self) {
-        let released: Vec<crate::FocusId> = {
-            let mut handles = self.focus_handles.handles.write();
-            let released: Vec<_> = handles
-                .iter()
-                .filter(|(_, f)| f.ref_count.load(std::sync::atomic::Ordering::SeqCst) == 0)
-                .map(|(id, _)| *id)
-                .collect();
-            for id in &released {
-                handles.remove(id);
-            }
-            released
-        };
-        if !released.is_empty() {
-            for window in self.windows.values_mut().flatten() {
-                if window.focus.is_some_and(|focus| released.contains(&focus)) {
-                    window.blur();
-                }
-            }
-        }
+        pub(crate) fn release_dropped_focus_handles(&mut self) => { let released: Vec<crate::FocusId> = { let mut handles = self.focus_handles.handles.write(); let released: Vec<_> = handles .iter() .filter(|(_, f)| f.ref_count.load(std::sync::atomic::Ordering::SeqCst) == 0) .map(|(id, _)| *id) .collect(); for id in &released { handles.remove(id); } released }; if !released.is_empty() { for window in self.windows.values_mut().flatten() { if window.focus.is_some_and(|focus| released.contains(&focus)) { window.blur(); } } } };
     }
 
     // --- Observers, subscriptions, global actions & quit handlers ---
@@ -270,45 +240,7 @@ impl App {
         /// Registers `on_quit` to run when the app quits; the quit waits briefly for the returned future.
         pub fn on_app_quit[Fut: 'static + Future<Output = ()>](&self, mut on_quit: impl FnMut(&mut App) -> Fut + 'static) -> Subscription => { let (sub, activate) = self.quit_observers.insert((), Box::new(move |cx| Box::pin(on_quit(cx)) as LocalBoxFuture)); activate(); sub };
         pub(crate) fn observe_internal[W: 'static](&mut self, entity: &Entity<W>, mut on_notify: impl FnMut(Entity<W>, &mut App) -> bool + 'static,) -> Subscription => { let handle = entity.downgrade(); let (sub, activate) = self.observers.insert( entity.entity_id(), Box::new(move |cx| handle.upgrade().is_some_and(|e| on_notify(e, cx))), ); self.defer(move |_| activate()); sub };
-    }
-
-    pub(crate) fn subscribe_internal<T: 'static + EventEmitter<Evt>, Evt: 'static>(
-        &mut self,
-        entity: &Entity<T>,
-        mut on_event: impl FnMut(Entity<T>, &Evt, &mut App) -> bool + 'static,
-    ) -> Subscription {
-        let handle = entity.downgrade();
-        let (sub, activate) = self.event_listeners.insert(
-            entity.entity_id(),
-            (
-                TypeId::of::<Evt>(),
-                Box::new(move |ev, cx| {
-                    let ev: &Evt = ev.downcast_ref().expect("event type");
-                    handle.upgrade().is_some_and(|e| on_event(e, ev, cx))
-                }),
-            ),
-        );
-        self.defer(move |_| activate());
-        sub
-    }
-
-    pub(crate) fn dispatch_global_action(&mut self, action: &dyn Action, phase: DispatchPhase) -> bool {
-        if phase == DispatchPhase::Capture {
-            self.propagate_event = true;
-        }
-        let Some(listeners) = self.global_action_listeners.get(&action.as_any().type_id()).cloned() else {
-            return true;
-        };
-        let mut run = |l: &crate::app::GlobalActionListener| {
-            if phase == DispatchPhase::Bubble {
-                self.propagate_event = false;
-            }
-            l(action.as_any(), phase, self);
-            self.propagate_event
-        };
-        match phase {
-            DispatchPhase::Capture => listeners.iter().all(&mut run),
-            DispatchPhase::Bubble => listeners.iter().rev().all(&mut run),
-        }
+        pub(crate) fn subscribe_internal[T: 'static + EventEmitter<Evt>, Evt: 'static](&mut self, entity: &Entity<T>, mut on_event: impl FnMut(Entity<T>, &Evt, &mut App) -> bool + 'static,) -> Subscription => { let handle = entity.downgrade(); let (sub, activate) = self.event_listeners.insert( entity.entity_id(), ( TypeId::of::<Evt>(), Box::new(move |ev, cx| { let ev: &Evt = ev.downcast_ref().expect("event type"); handle.upgrade().is_some_and(|e| on_event(e, ev, cx)) }), ), ); self.defer(move |_| activate()); sub };
+        pub(crate) fn dispatch_global_action(&mut self, action: &dyn Action, phase: DispatchPhase) -> bool => { if phase == DispatchPhase::Capture { self.propagate_event = true; } let Some(listeners) = self.global_action_listeners.get(&action.as_any().type_id()).cloned() else { return true; }; let mut run = |l: &crate::app::GlobalActionListener| { if phase == DispatchPhase::Bubble { self.propagate_event = false; } l(action.as_any(), phase, self); self.propagate_event }; match phase { DispatchPhase::Capture => listeners.iter().all(&mut run), DispatchPhase::Bubble => listeners.iter().rev().all(&mut run), } };
     }
 }

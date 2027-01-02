@@ -13,18 +13,7 @@ use super::{
     STEP_DT, ensure, err, log_line,
 };
 
-#[derive(Clone)]
-pub(super) struct Curve {
-    pub(super) seed: u64,
-    pub(super) epochs: u32,
-    pub(super) spe: u64,
-    pub(super) lr0: f32,
-    pub(super) batch: u32,
-    pub(super) map_max: f32,
-    pub(super) ips: f32,
-    pub(super) classes: u32,
-    pub(super) close_mosaic: u32,
-}
+crate::pub_structs! { #[derive(Clone)] pub(super) struct Curve { pub(super) seed: u64, pub(super) epochs: u32, pub(super) spe: u64, pub(super) lr0: f32, pub(super) batch: u32, pub(super) map_max: f32, pub(super) ips: f32, pub(super) classes: u32, pub(super) close_mosaic: u32, } }
 
 impl Curve {
     crate::impl_fns! {
@@ -33,116 +22,18 @@ impl Curve {
         fn lr(&self, frac: f32) -> f32 => if frac < 3.0 { self.lr0 * (0.1 + 0.9 * frac / 3.0) } else { self.lr0 * (1.0 - 0.99 * ((frac - 3.0) / (self.epochs as f32 - 3.0)).clamp(0.0, 1.0)) };
         fn loss_at(&self, frac: f32) -> Loss => { let e = self.epochs as f32; let k = 1.0 - 0.1 * (frac - (e - self.close_mosaic as f32)).clamp(0.0, 1.0); let (box_, cls, dfl) = ((0.92 + 1.38 * (-frac / (e * 0.2)).exp()) * k, (0.40 + 2.7 * (-frac / (e * 0.1)).exp()) * k, (0.86 + 0.58 * (-frac / (e * 0.24)).exp()) * k); Loss { box_, cls, dfl, total: box_ + cls + dfl } };
         pub(super) fn quality(&self, epoch: u32) -> f32 => { let (e, n, cm) = (epoch as f32, self.epochs as f32, self.close_mosaic as f32); let closing = if cm == 0.0 { 0.0 } else { (e - (n - cm)).clamp(0.0, cm) / cm }; ((1.0 - (-e / (n * 0.17)).exp()) * (1.0 + 0.012 * self.noise(epoch as u64, 9)) + 0.025 * closing).min(1.02) };
-    }
-
-    pub(super) fn step(&self, i: u64) -> Step {
-        let frac = i as f32 / self.spe as f32;
-        let base = self.loss_at(frac);
-        let j = |k| 1.0 + 0.045 * self.noise(i, k);
-        let (box_, cls, dfl) = (base.box_ * j(1), base.cls * j(2), base.dfl * j(3));
-        Step {
-            epoch: ((i.max(1) - 1) / self.spe + 1) as u32,
-            step: i,
-            lr: self.lr(frac),
-            loss: Loss { box_, cls, dfl, total: box_ + cls + dfl },
-            imgs_per_s: self.ips * (1.0 + 0.025 * self.noise(i, 4)),
-            eta_s: (self.epochs as u64 * self.spe).saturating_sub(i) as f64 * STEP_DT,
-            steps_per_epoch: self.spe,
-            epochs: self.epochs,
-        }
-    }
-
-    pub(super) fn epoch(&self, epoch: u32) -> Epoch {
-        let q = self.quality(epoch);
-        let m = (self.map_max * q).clamp(0.0, 0.99);
-        let (map50, denom) = ((m * 1.22 + 0.05 * (1.0 - m)).min(0.985), self.map_max.max(0.01));
-        let per_class = (0..self.classes)
-            .map(|c| {
-                let d = 1.0 + 0.09 * Rng::new(self.seed ^ c as u64).normal() - 0.03 * c as f32;
-                let cm = (m * d * (1.0 + 0.02 * self.noise(epoch as u64, 40 + c as u64))).clamp(0.0, 0.99);
-                ClassMetrics {
-                    class: c,
-                    map50: (cm * 1.22 + 0.05 * (1.0 - cm)).min(0.99),
-                    map50_95: cm,
-                    precision: (0.42 + 0.56 * cm / denom * 0.93).min(0.99),
-                    recall: (0.35 + 0.6 * cm / denom * 0.9).min(0.99),
-                }
-            })
-            .collect();
-        Epoch {
-            epoch,
-            train_loss: self.loss_at(epoch as f32 - 0.5),
-            val: ValMetrics {
-                map50,
-                map50_95: m,
-                precision: (0.42 + 0.52 * q).min(0.98),
-                recall: (0.33 + 0.56 * q).min(0.97),
-                per_class,
-                best_f1_conf: Some(
-                    ((0.12 + 0.35 * map50 + 0.02 * self.noise(epoch as u64, 22)).clamp(0.001, 0.999)
-                        * 1000.0)
-                        .round()
-                        / 1000.0,
-                ),
-            },
-            duration_s: (self.spe * self.batch as u64) as f64 / self.ips as f64 + 2.4,
-        }
+        pub(super) fn step(&self, i: u64) -> Step => { let frac = i as f32 / self.spe as f32; let base = self.loss_at(frac); let j = |k| 1.0 + 0.045 * self.noise(i, k); let (box_, cls, dfl) = (base.box_ * j(1), base.cls * j(2), base.dfl * j(3)); Step { epoch: ((i.max(1) - 1) / self.spe + 1) as u32, step: i, lr: self.lr(frac), loss: Loss { box_, cls, dfl, total: box_ + cls + dfl }, imgs_per_s: self.ips * (1.0 + 0.025 * self.noise(i, 4)), eta_s: (self.epochs as u64 * self.spe).saturating_sub(i) as f64 * STEP_DT, steps_per_epoch: self.spe, epochs: self.epochs, } };
+        pub(super) fn epoch(&self, epoch: u32) -> Epoch => { let q = self.quality(epoch); let m = (self.map_max * q).clamp(0.0, 0.99); let (map50, denom) = ((m * 1.22 + 0.05 * (1.0 - m)).min(0.985), self.map_max.max(0.01)); let per_class = (0..self.classes) .map(|c| { let d = 1.0 + 0.09 * Rng::new(self.seed ^ c as u64).normal() - 0.03 * c as f32; let cm = (m * d * (1.0 + 0.02 * self.noise(epoch as u64, 40 + c as u64))).clamp(0.0, 0.99); ClassMetrics { class: c, map50: (cm * 1.22 + 0.05 * (1.0 - cm)).min(0.99), map50_95: cm, precision: (0.42 + 0.56 * cm / denom * 0.93).min(0.99), recall: (0.35 + 0.6 * cm / denom * 0.9).min(0.99), } }) .collect(); Epoch { epoch, train_loss: self.loss_at(epoch as f32 - 0.5), val: ValMetrics { map50, map50_95: m, precision: (0.42 + 0.52 * q).min(0.98), recall: (0.33 + 0.56 * q).min(0.97), per_class, best_f1_conf: Some( ((0.12 + 0.35 * map50 + 0.02 * self.noise(epoch as u64, 22)).clamp(0.001, 0.999) * 1000.0) .round() / 1000.0, ), }, duration_s: (self.spe * self.batch as u64) as f64 / self.ips as f64 + 2.4, } };
     }
 }
 
-pub(super) struct RunFixture {
-    pub(super) run: Run,
-    pub(super) curve: Curve,
-    pub(super) live: Option<(u64, Instant)>,
-    pub(super) step: u64,
-    pub(super) logs: Vec<LogLine>,
-    pub(super) cloud: Option<CloudSim>,
-}
+crate::pub_structs! { pub(super) struct RunFixture { pub(super) run: Run, pub(super) curve: Curve, pub(super) live: Option<(u64, Instant)>, pub(super) step: u64, pub(super) logs: Vec<LogLine>, pub(super) cloud: Option<CloudSim>, } }
 
 impl RunFixture {
-    pub(super) fn new(
-        id: String,
-        config: TrainConfig,
-        status: RunStatus,
-        created: String,
-        spe: u64,
-        curve: Curve,
-        dataset: Option<RunDataset>,
-    ) -> Self {
-        let device = if config.device == "cpu" { CPU_DEVICE } else { GPU_DEVICE }.into();
-        let run = Run {
-            id,
-            name: config.name.clone(),
-            status,
-            created,
-            started: None,
-            finished: None,
-            paused_s: None,
-            epoch: 0,
-            epochs: config.epochs,
-            step: 0,
-            steps_per_epoch: spe,
-            eta_s: None,
-            best: None,
-            device,
-            model_id: None,
-            error: None,
-            error_code: None,
-            resolved: None,
-            queue_position: None,
-            cloud: None,
-            dataset,
-            config,
-        };
-        Self { run, curve, live: None, step: 0, logs: Vec::new(), cloud: None }
-    }
+    crate::impl_fns! { pub(super) fn new(id: String, config: TrainConfig, status: RunStatus, created: String, spe: u64, curve: Curve, dataset: Option<RunDataset>,) -> Self => { let device = if config.device == "cpu" { CPU_DEVICE } else { GPU_DEVICE }.into(); let run = Run { id, name: config.name.clone(), status, created, started: None, finished: None, paused_s: None, epoch: 0, epochs: config.epochs, step: 0, steps_per_epoch: spe, eta_s: None, best: None, device, model_id: None, error: None, error_code: None, resolved: None, queue_position: None, cloud: None, dataset, config, }; Self { run, curve, live: None, step: 0, logs: Vec::new(), cloud: None } }; }
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct Clock {
-    pub(super) frozen: bool,
-    pub(super) started: Instant,
-}
+crate::pub_structs! { #[derive(Clone, Copy)] pub(super) struct Clock { pub(super) frozen: bool, pub(super) started: Instant, } }
 
 impl Clock {
     crate::impl_fns! { pub(super) fn now(&self) -> f64 => MOCK_NOW as f64 + if self.frozen { 0. } else { self.started.elapsed().as_secs_f64() }; }
@@ -151,24 +42,7 @@ impl Clock {
 crate::impl_fns! {
     pub(super) fn epoch_line(e: u32, epochs: u32, ep: &Epoch) -> String => format!("epoch {e}/{epochs} · mAP50-95 {:.3} · mAP50 {:.3} · {:.1} s", ep.val.map50_95, ep.val.map50, ep.duration_s);
     pub(super) fn log_cloud_end(f: &mut RunFixture) => if let Some(now) = f.cloud.as_ref().map(|s| s.elapsed()) { log_cloud_end_at(f, now); };
-}
-
-pub(super) fn log_cloud_end_at(f: &mut RunFixture, now: f64) {
-    let Some(sim) = &f.cloud else { return };
-    if sim.ended.is_some_and(|(e, _)| e < sim.train_at()) {
-        return;
-    }
-    let Some(done) = sim.trained_by(now) else { return };
-    let lost = sim.lost_at.unwrap_or(f64::INFINITY);
-    let mut lines = vec![(done, "cloud: the run ended on the worker; copying its weights")];
-    if sim.base.instance_id.is_some() {
-        lines.push((done + COLLECT_S, "cloud: terminating the instance"));
-    }
-    for (at, msg) in lines {
-        if now >= at && at < lost && !f.logs.iter().any(|l| l.message == msg) {
-            f.logs.push(log_line(sim.at(at), LogLevel::Info, msg));
-        }
-    }
+    pub(super) fn log_cloud_end_at(f: &mut RunFixture, now: f64) => { let Some(sim) = &f.cloud else { return }; if sim.ended.is_some_and(|(e, _)| e < sim.train_at()) { return; } let Some(done) = sim.trained_by(now) else { return }; let lost = sim.lost_at.unwrap_or(f64::INFINITY); let mut lines = vec![(done, "cloud: the run ended on the worker; copying its weights")]; if sim.base.instance_id.is_some() { lines.push((done + COLLECT_S, "cloud: terminating the instance")); } for (at, msg) in lines { if now >= at && at < lost && !f.logs.iter().any(|l| l.message == msg) { f.logs.push(log_line(sim.at(at), LogLevel::Info, msg)); } } };
 }
 
 pub(super) fn initial_logs(f: &RunFixture, arch: ModelArch, created: i64) -> Vec<LogLine> {
@@ -325,56 +199,8 @@ crate::impl_fns! {
     fn reference_train(arch: Arch, imgsz: u32, amp: bool, cpu: bool) -> f64 => arch_ref(arch).1 * (640. / imgsz as f64).powi(2).min(3.6) * if amp { 1.15 } else { 1. } / if cpu { 25. } else { 1. };
     fn reference_latency(arch: Arch, imgsz: u32, f16: bool, cpu: bool) -> f64 => arch_ref(arch).2 * (imgsz as f64 / 640.).powi(2).max(0.3) * if f16 { 0.7 } else { 1. } * if cpu { 12. } else { 1. };
     fn train_row(dev: &str, on: &str, (arch, imgsz, batch, amp): (Arch, u32, u32, bool), imgs_per_s: f64, source: ThroughputSource,) -> TrainThroughput => TrainThroughput { device: dev.into(), measured_on: on.into(), arch, imgsz, batch, amp, imgs_per_s, mosaic: None, close_mosaic: None, val: None, startup_s: None, peak_vram_bytes: None, source, samples: 0, probes: 0, updated: None, note: (source == ThroughputSource::Reference).then(|| REF_NOTE.into()), };
-}
-
-fn infer_row(
-    dev: &str,
-    on: &str,
-    (arch, imgsz, f16): (Arch, u32, bool),
-    latency: f64,
-    source: ThroughputSource,
-) -> InferThroughput {
-    InferThroughput {
-        device: dev.into(),
-        measured_on: on.into(),
-        arch,
-        imgsz,
-        batch: 1,
-        precision: if f16 { InferPrecision::F16 } else { InferPrecision::F32 },
-        tensor_cores: f16,
-        latency_ms: latency,
-        latency_ms_low: latency * 0.9,
-        latency_ms_high: latency * 1.2,
-        inference_ms: Some(latency * 0.8),
-        imgs_per_s: 1000. / latency,
-        source,
-        samples: 0,
-        updated: None,
-        note: (source == ThroughputSource::Reference).then(|| REF_NOTE.into()),
-    }
-}
-
-pub(super) fn mock_measured() -> (Vec<TrainThroughput>, Vec<InferThroughput>) {
-    let at = |hrs: f64| Some(time::format(MOCK_NOW - (hrs * 3600.) as i64));
-    let training = [
-        (Arch::N, 640, 16, false, 431.8, 37, 0, 4.0),
-        (Arch::S, 640, 32, false, 247.3, 118, 0, 9.0),
-        (Arch::N, 320, 16, true, 1392.0, 1, 1, 26.0),
-    ]
-    .into_iter()
-    .map(|(a, sz, b, amp, rate, samples, probes, hrs)| TrainThroughput {
-        samples,
-        probes,
-        updated: at(hrs),
-        ..train_row("gpu:0", GPU_NAME, (a, sz, b, amp), rate, ThroughputSource::Measured)
-    })
-    .collect();
-    let inference = vec![InferThroughput {
-        samples: 54,
-        updated: at(2.0),
-        ..infer_row("gpu:0", GPU_NAME, (Arch::N, 640, false), 4.6, ThroughputSource::Measured)
-    }];
-    (training, inference)
+    fn infer_row(dev: &str, on: &str, (arch, imgsz, f16): (Arch, u32, bool), latency: f64, source: ThroughputSource,) -> InferThroughput => InferThroughput { device: dev.into(), measured_on: on.into(), arch, imgsz, batch: 1, precision: if f16 { InferPrecision::F16 } else { InferPrecision::F32 }, tensor_cores: f16, latency_ms: latency, latency_ms_low: latency * 0.9, latency_ms_high: latency * 1.2, inference_ms: Some(latency * 0.8), imgs_per_s: 1000. / latency, source, samples: 0, updated: None, note: (source == ThroughputSource::Reference).then(|| REF_NOTE.into()), };
+    pub(super) fn mock_measured() -> (Vec<TrainThroughput>, Vec<InferThroughput>) => { let at = |hrs: f64| Some(time::format(MOCK_NOW - (hrs * 3600.) as i64)); let training = [ (Arch::N, 640, 16, false, 431.8, 37, 0, 4.0), (Arch::S, 640, 32, false, 247.3, 118, 0, 9.0), (Arch::N, 320, 16, true, 1392.0, 1, 1, 26.0), ] .into_iter() .map(|(a, sz, b, amp, rate, samples, probes, hrs)| TrainThroughput { samples, probes, updated: at(hrs), ..train_row("gpu:0", GPU_NAME, (a, sz, b, amp), rate, ThroughputSource::Measured) }) .collect(); let inference = vec![InferThroughput { samples: 54, updated: at(2.0), ..infer_row("gpu:0", GPU_NAME, (Arch::N, 640, false), 4.6, ThroughputSource::Measured) }]; (training, inference) };
 }
 
 pub(super) fn with_reference(
@@ -427,20 +253,7 @@ pub(super) fn with_reference(
 }
 
 impl MockBackend {
-    fn check_arch_cloud(&self, config: &TrainConfig, arch_override: Option<&str>) -> ApiResult<ModelArch> {
-        let arch = arch_override
-            .and_then(ModelArch::parse)
-            .or_else(|| ModelArch::parse(self.model_archs.lock().unwrap().get(config.weights.as_deref()?)?))
-            .unwrap_or_else(|| ModelArch::v1(config.arch));
-        ensure!(
-            !(arch.is_v2() && config.compute.is_some()),
-            err(
-                "invalid_config",
-                "folo2 architectures are not supported for cloud runs yet (train locally, or use folo-n..folo-x for cloud compute)"
-            )
-        );
-        Ok(arch)
-    }
+    crate::impl_fns! { fn check_arch_cloud(&self, config: &TrainConfig, arch_override: Option<&str>) -> ApiResult<ModelArch> => { let arch = arch_override .and_then(ModelArch::parse) .or_else(|| ModelArch::parse(self.model_archs.lock().unwrap().get(config.weights.as_deref()?)?)) .unwrap_or_else(|| ModelArch::v1(config.arch)); ensure!( !(arch.is_v2() && config.compute.is_some()), err( "invalid_config", "folo2 architectures are not supported for cloud runs yet (train locally, or use folo-n..folo-x for cloud compute)" ) ); Ok(arch) }; }
 
     pub(super) fn create_run_inner(
         &self,
@@ -504,34 +317,7 @@ impl MockBackend {
         Ok(run)
     }
 
-    pub(super) fn cli_for(&self, c: &TrainConfig, arch_override: Option<&str>) -> CliCommand {
-        let ds = self
-            .datasets
-            .iter()
-            .find(|d| d.ds.id == c.dataset_id)
-            .map_or(c.dataset_id.clone(), |d| d.ds.path.replace('\\', "/"));
-        let (ep, b, sz) = (c.epochs.to_string(), c.batch.to_string(), c.imgsz.to_string());
-        let arch = arch_override.unwrap_or_else(|| c.arch.as_str());
-        let mut argv: Vec<String> = [
-            "folo", "train", "--data", &ds, "--arch", arch, "--epochs", &ep, "--batch", &b, "--imgsz", &sz,
-            "--device", &c.device,
-        ]
-        .into_iter()
-        .map(Into::into)
-        .collect();
-        if c.amp {
-            argv.push("--amp".into());
-        }
-        if c.head == Head::O2o {
-            argv.extend(["--head".into(), "o2o".into()]);
-        }
-        let cli = argv
-            .iter()
-            .map(|a| if a.contains(' ') { format!("'{a}'") } else { a.clone() })
-            .collect::<Vec<_>>()
-            .join(" ");
-        CliCommand { cli, argv, warning: None }
-    }
+    crate::impl_fns! { pub(super) fn cli_for(&self, c: &TrainConfig, arch_override: Option<&str>) -> CliCommand => { let ds = self .datasets .iter() .find(|d| d.ds.id == c.dataset_id) .map_or(c.dataset_id.clone(), |d| d.ds.path.replace('\\', "/")); let (ep, b, sz) = (c.epochs.to_string(), c.batch.to_string(), c.imgsz.to_string()); let arch = arch_override.unwrap_or_else(|| c.arch.as_str()); let mut argv: Vec<String> = [ "folo", "train", "--data", &ds, "--arch", arch, "--epochs", &ep, "--batch", &b, "--imgsz", &sz, "--device", &c.device, ] .into_iter() .map(Into::into) .collect(); if c.amp { argv.push("--amp".into()); }; if c.head == Head::O2o { argv.extend(["--head".into(), "o2o".into()]); } let cli = argv .iter() .map(|a| if a.contains(' ') { format!("'{a}'") } else { a.clone() }) .collect::<Vec<_>>() .join(" "); CliCommand { cli, argv, warning: None } }; }
 
     pub(super) fn benchmark_for(&self, req: &BenchmarkRequest) -> ApiResult<BenchmarkReport> {
         self.check()?;

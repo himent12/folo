@@ -6,21 +6,12 @@ use crate::screens::kit::prelude::*;
 use super::{UNDERREPRESENTED_BOXES, fmt_share};
 use crate::api::{Dataset, DatasetStats, Histogram, IssueCounts, SplitsExt};
 
-/// How much a finding matters.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Severity {
-    Danger,
-    Warning,
-    Ok,
-    Info,
+crate::pub_enums! {
+    /// How much a finding matters.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)] pub enum Severity { Danger, Warning, Ok, Info, }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct Finding {
-    pub severity: Severity,
-    pub short: String,
-    pub detail: &'static str,
-}
+crate::pub_structs! { #[derive(Clone, Debug, PartialEq)] pub struct Finding { pub severity: Severity, pub short: String, pub detail: &'static str, } }
 
 const IMBALANCE_WARN: f64 = 5.;
 const TINY_SIZE: f64 = 0.05;

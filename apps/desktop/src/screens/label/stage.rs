@@ -21,20 +21,7 @@ const HANDLE_HIT_RADIUS_PX: f32 = 8.0;
 
 // Prefer the selected box on exact ties (including imported coordinates) and on ties at the
 // editor's tenth-pixel precision, since moving a duplicate can change the low bits of an f32 span.
-fn label_hit(boxes: &[DrawBox], selected: Option<usize>, x: f32, y: f32) -> Option<usize> {
-    let hit = hit_box(boxes, x, y)?;
-    let Some(index) = selected.filter(|&i| i != hit) else { return Some(hit) };
-    let Some(b) = boxes.get(index) else { return Some(hit) };
-    if !(b.x1 <= x && x <= b.x2 && b.y1 <= y && y <= b.y2) {
-        return Some(hit);
-    }
-    let smallest = &boxes[hit];
-    let area = |b: &DrawBox| (b.x2 - b.x1) * (b.y2 - b.y1);
-    let span = |lo: f32, hi: f32| f64::from((hi * 10.).round()) - f64::from((lo * 10.).round());
-    let grid_area = |b: &DrawBox| span(b.x1, b.x2) * span(b.y1, b.y2);
-    let tied = area(b) == area(smallest) || grid_area(b) == grid_area(smallest);
-    Some(if tied { index } else { hit })
-}
+crate::impl_fns! { fn label_hit(boxes: &[DrawBox], selected: Option<usize>, x: f32, y: f32) -> Option<usize> => { let hit = hit_box(boxes, x, y)?; let Some(index) = selected.filter(|&i| i != hit) else { return Some(hit) }; let Some(b) = boxes.get(index) else { return Some(hit) }; if !(b.x1 <= x && x <= b.x2 && b.y1 <= y && y <= b.y2) { return Some(hit); } let smallest = &boxes[hit]; let area = |b: &DrawBox| (b.x2 - b.x1) * (b.y2 - b.y1); let span = |lo: f32, hi: f32| f64::from((hi * 10.).round()) - f64::from((lo * 10.).round()); let grid_area = |b: &DrawBox| span(b.x1, b.x2) * span(b.y1, b.y2); let tied = area(b) == area(smallest) || grid_area(b) == grid_area(smallest); Some(if tied { index } else { hit }) }; }
 
 impl FoloApp {
     #[allow(clippy::too_many_arguments)]

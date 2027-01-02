@@ -19,12 +19,9 @@ pub struct OpacityGroup {
     pub factor: f32,
 }
 
-/// A span of the scene's primitives painted inside its innermost group.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct GroupSpan {
-    pub(crate) start: u32,
-    pub(crate) end: u32,
-    pub(crate) group: u32,
+crate::pub_structs! {
+    /// A span of the scene's primitives painted inside its innermost group.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub(crate) struct GroupSpan { pub(crate) start: u32, pub(crate) end: u32, pub(crate) group: u32, }
 }
 
 impl Scene {
@@ -61,18 +58,4 @@ impl Scene {
     }
 }
 
-fn fade(dst: &mut Primitive, base: &Primitive, factor: f32) {
-    dst.clone_from(base);
-    match dst {
-        Primitive::Quad(q) => {
-            q.background = q.background.opacity(factor);
-            q.border_color = q.border_color.opacity(factor);
-        }
-        Primitive::Shadow(s) => s.color = s.color.opacity(factor),
-        Primitive::MonoSprite(s) => s.color = s.color.opacity(factor),
-        Primitive::ColorSprite(s) => s.opacity *= factor,
-        Primitive::Image(i) => i.opacity *= factor,
-        Primitive::Path(p) => p.paint = p.paint.opacity(factor),
-        Primitive::Underline(u) => u.color = u.color.opacity(factor),
-    }
-}
+crate::impl_fns! { fn fade(dst: &mut Primitive, base: &Primitive, factor: f32) => { dst.clone_from(base); match dst { Primitive::Quad(q) => { q.background = q.background.opacity(factor); q.border_color = q.border_color.opacity(factor); } Primitive::Shadow(s) => s.color = s.color.opacity(factor), Primitive::MonoSprite(s) => s.color = s.color.opacity(factor), Primitive::ColorSprite(s) => s.opacity *= factor, Primitive::Image(i) => i.opacity *= factor, Primitive::Path(p) => p.paint = p.paint.opacity(factor), Primitive::Underline(u) => u.color = u.color.opacity(factor), } }; }

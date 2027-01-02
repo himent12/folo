@@ -16,25 +16,11 @@ pub const MIN_BOX_PX: f32 = 4.0;
 pub const DRAG_THRESHOLD_PX: f32 = 3.0;
 const MIN_BOX_TENTHS: i64 = (MIN_BOX_PX as i64) * 10;
 
-/// Canvas pointer tool for the labeling review stage.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum EditTool {
-    #[default]
-    Select,
-    Draw,
-}
-
-/// The 8 interactive resize handles around a selected bounding box.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ResizeHandle {
-    Nw,
-    N,
-    Ne,
-    E,
-    Se,
-    S,
-    Sw,
-    W,
+crate::pub_enums! {
+    /// Canvas pointer tool for the labeling review stage.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)] pub enum EditTool { #[default] Select, Draw, }
+    /// The 8 interactive resize handles around a selected bounding box.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)] pub enum ResizeHandle { Nw, N, Ne, E, Se, S, Sw, W, }
 }
 
 impl ResizeHandle {
@@ -44,21 +30,14 @@ impl ResizeHandle {
     }
 }
 
-/// Kind of interactive transform currently in progress on a selected box.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum TransformKind {
-    Move,
-    Resize(ResizeHandle),
+crate::pub_enums! {
+    /// Kind of interactive transform currently in progress on a selected box.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)] pub enum TransformKind { Move, Resize(ResizeHandle), }
 }
 
-/// Shared pointer drag coordinates for box creation and box transforms.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct DragCoords {
-    pub start_img: (f32, f32),
-    pub cur_img: (f32, f32),
-    pub start_px: (f32, f32),
-    pub cur_px: (f32, f32),
-    pub moved: bool,
+crate::pub_structs! {
+    /// Shared pointer drag coordinates for box creation and box transforms.
+    #[derive(Clone, Copy, Debug, PartialEq)] pub struct DragCoords { pub start_img: (f32, f32), pub cur_img: (f32, f32), pub start_px: (f32, f32), pub cur_px: (f32, f32), pub moved: bool, }
 }
 
 impl DragCoords {
@@ -69,21 +48,11 @@ impl DragCoords {
     }
 }
 
-/// Active click-drag box creation on the review canvas.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct BoxDraft {
-    pub drag: DragCoords,
-    pub class: u32,
-}
-
-/// In-progress click-drag move or resize gesture on `draft[index]`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct BoxTransform {
-    pub index: usize,
-    pub orig: BBox,
-    pub drag: DragCoords,
-    pub kind: TransformKind,
-    pub start_draft_gen: u64,
+crate::pub_structs! {
+    /// Active click-drag box creation on the review canvas.
+    #[derive(Clone, Copy, Debug, PartialEq)] pub struct BoxDraft { pub drag: DragCoords, pub class: u32, }
+    /// In-progress click-drag move or resize gesture on `draft[index]`.
+    #[derive(Clone, Copy, Debug, PartialEq)] pub struct BoxTransform { pub index: usize, pub orig: BBox, pub drag: DragCoords, pub kind: TransformKind, pub start_draft_gen: u64, }
 }
 
 crate::impl_fns! {
@@ -101,31 +70,11 @@ impl BoxTransform {
     }
 }
 
-/// Deferred navigation/filter action awaiting user choice when unsaved box edits exist.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub enum PendingImageSwitch {
-    SelectImage(String),
-    JumpToImage { image_id: String, clear_filters: bool },
-    Step(i32),
-    SetFilter(LabelImageFilter),
-    SetClassFilter(Option<u32>),
-    Navigate(Route),
-    Shortcuts,
-    Back,
-    Forward,
-    RlLab,
-    CloseWindow,
-}
-
-/// Deferred route navigation executed on the next render frame (when `&mut Window` is available).
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub enum PendingRouteNav {
-    Navigate(Route),
-    Shortcuts,
-    Back,
-    Forward,
-    RlLab,
-    CloseWindow,
+crate::pub_enums! {
+    /// Deferred navigation/filter action awaiting user choice when unsaved box edits exist.
+    #[derive(Clone, PartialEq, Eq, Debug)] pub enum PendingImageSwitch { SelectImage(String), JumpToImage { image_id: String, clear_filters: bool }, Step(i32), SetFilter(LabelImageFilter), SetClassFilter(Option<u32>), Navigate(Route), Shortcuts, Back, Forward, RlLab, CloseWindow, }
+    /// Deferred route navigation executed on the next render frame (when `&mut Window` is available).
+    #[derive(Clone, PartialEq, Eq, Debug)] pub enum PendingRouteNav { Navigate(Route), Shortcuts, Back, Forward, RlLab, CloseWindow, }
 }
 
 crate::impl_fns! {
@@ -170,34 +119,8 @@ crate::impl_fns! {
     fn resize_axis(lo: &mut i64, hi: &mut i64, delta: i64, min_span: i64, max_t: i64, mv_lo: bool, mv_hi: bool) => if mv_lo { *lo = lo.saturating_add(delta).clamp(0, (*hi - min_span).max(0)); } else if mv_hi { *hi = hi.saturating_add(delta).clamp((*lo + min_span).min(max_t), max_t); };
     /// Translates `orig` by `(dx, dy)` preserving its dimensions and clamping inside `[0, img_w] × [0, img_h]`.
     pub fn apply_box_move(orig: BBox, dx: f32, dy: f32, img_w: f32, img_h: f32) -> BBox => { if ![dx, dy, img_w, img_h].iter().all(|v| v.is_finite()) || img_w <= 0.0 || img_h <= 0.0 { return orig; } let (x1, x2) = move_axis(orig.x1, orig.x2, dx, to_tenths(img_w).max(0)); let (y1, y2) = move_axis(orig.y1, orig.y2, dy, to_tenths(img_h).max(0)); BBox { class: orig.class, x1, y1, x2, y2 } };
-}
-
-/// Resizes `orig` by applying pointer `delta = (dx, dy)` to the edge(s) owned by `handle`.
-pub fn apply_box_resize(orig: BBox, handle: ResizeHandle, delta: (f32, f32), img_w: f32, img_h: f32) -> BBox {
-    use ResizeHandle::*;
-    if ![delta.0, delta.1, img_w, img_h].iter().all(|v| v.is_finite())
-        || img_w < MIN_BOX_PX
-        || img_h < MIN_BOX_PX
-    {
-        return orig;
-    }
-    let (max_w, max_h) = (to_tenths(img_w), to_tenths(img_h));
-    let (mut x1, mut x2) = (to_tenths(orig.x1).clamp(0, max_w), to_tenths(orig.x2).clamp(0, max_w));
-    let (mut y1, mut y2) = (to_tenths(orig.y1).clamp(0, max_h), to_tenths(orig.y2).clamp(0, max_h));
-    let (w, e) = (matches!(handle, Nw | W | Sw), matches!(handle, Ne | E | Se));
-    let (n, s) = (matches!(handle, Nw | N | Ne), matches!(handle, Sw | S | Se));
-    resize_axis(&mut x1, &mut x2, to_tenths(delta.0), MIN_BOX_TENTHS.min(max_w), max_w, w, e);
-    resize_axis(&mut y1, &mut y2, to_tenths(delta.1), MIN_BOX_TENTHS.min(max_h), max_h, n, s);
-    if x2 <= x1 || y2 <= y1 {
-        return orig;
-    }
-    BBox {
-        class: orig.class,
-        x1: from_tenths(x1),
-        y1: from_tenths(y1),
-        x2: from_tenths(x2),
-        y2: from_tenths(y2),
-    }
+    /// Resizes `orig` by applying pointer `delta = (dx, dy)` to the edge(s) owned by `handle`.
+    pub fn apply_box_resize(orig: BBox, handle: ResizeHandle, delta: (f32, f32), img_w: f32, img_h: f32) -> BBox => { use ResizeHandle::*; if ![delta.0, delta.1, img_w, img_h].iter().all(|v| v.is_finite()) || img_w < MIN_BOX_PX || img_h < MIN_BOX_PX { return orig; } let (max_w, max_h) = (to_tenths(img_w), to_tenths(img_h)); let (mut x1, mut x2) = (to_tenths(orig.x1).clamp(0, max_w), to_tenths(orig.x2).clamp(0, max_w)); let (mut y1, mut y2) = (to_tenths(orig.y1).clamp(0, max_h), to_tenths(orig.y2).clamp(0, max_h)); let (w, e) = (matches!(handle, Nw | W | Sw), matches!(handle, Ne | E | Se)); let (n, s) = (matches!(handle, Nw | N | Ne), matches!(handle, Sw | S | Se)); resize_axis(&mut x1, &mut x2, to_tenths(delta.0), MIN_BOX_TENTHS.min(max_w), max_w, w, e); resize_axis(&mut y1, &mut y2, to_tenths(delta.1), MIN_BOX_TENTHS.min(max_h), max_h, n, s); if x2 <= x1 || y2 <= y1 { return orig; } BBox { class: orig.class, x1: from_tenths(x1), y1: from_tenths(y1), x2: from_tenths(x2), y2: from_tenths(y2), } };
 }
 
 /// Screen-space center positions of the 8 resize handles for `bbox` painted inside `rect`.
@@ -318,33 +241,8 @@ impl LabelEditor {
         pub(crate) fn end_nudge(&mut self) => self.repeat = None;
         /// Deletes `draft[index]`. Returns `true` if a box was removed.
         pub fn delete_box(&mut self, index: usize) -> bool => index < self.draft.len() && self.edit_draft(|next| _ = next.remove(index));
-    }
-
-    /// Synchronizes the editor with the currently displayed server `image`.
-    pub fn sync_image(&mut self, job_id: &str, image: &LabelImage, num_classes: usize, saving: bool) {
-        self.draw_class = self.clamped_draw_class(num_classes);
-        if !self.is_for(job_id, &image.id) {
-            self.job_id = Some(job_id.to_string());
-            self.image_id = Some(image.id.clone());
-            self.set_clean_boxes(image.boxes.clone(), true);
-            self.pending_switch = None;
-            return;
-        }
-        if same_boxes(&self.base, &image.boxes) {
-            return;
-        }
-        if same_boxes(&self.draft, &self.base) {
-            self.set_clean_boxes(image.boxes.clone(), true);
-        } else if !saving {
-            self.base = image.boxes.clone();
-            self.changed_elsewhere = !same_boxes(&self.draft, &self.base);
-            if !self.changed_elsewhere {
-                self.expect_rev = label_box_revision(&self.base);
-            }
-        }
-    }
-
-    crate::impl_fns! {
+        /// Synchronizes the editor with the currently displayed server `image`.
+        pub fn sync_image(&mut self, job_id: &str, image: &LabelImage, num_classes: usize, saving: bool) => { self.draw_class = self.clamped_draw_class(num_classes); if !self.is_for(job_id, &image.id) { self.job_id = Some(job_id.to_string()); self.image_id = Some(image.id.clone()); self.set_clean_boxes(image.boxes.clone(), true); self.pending_switch = None; return; }; if same_boxes(&self.base, &image.boxes) { return; }; if same_boxes(&self.draft, &self.base) { self.set_clean_boxes(image.boxes.clone(), true); } else if !saving { self.base = image.boxes.clone(); self.changed_elsewhere = !same_boxes(&self.draft, &self.base); if !self.changed_elsewhere { self.expect_rev = label_box_revision(&self.base); } } };
         fn push_history(stack: &mut Vec<Vec<BBox>>, snap: Vec<BBox>) => { stack.push(snap); if stack.len() > MAX_HISTORY { stack.remove(0); } };
         fn push_edit(&mut self, next: Vec<BBox>) -> bool => { if same_boxes(&self.draft, &next) { return false; } self.clear_drag(); let prev = std::mem::replace(&mut self.draft, next); Self::push_history(&mut self.undo, prev); self.draft_gen += 1; self.redo.clear(); self.pending_switch = None; self.reconcile_clean(false); true };
         fn edit_draft(&mut self, f: impl FnOnce(&mut Vec<BBox>)) -> bool => { let mut next = self.draft.clone(); f(&mut next); self.push_edit(next) };
@@ -374,47 +272,8 @@ impl LabelEditor {
         pub fn finish_draw(&mut self, img_w: f32, img_h: f32) -> Option<usize> => { let d = self.drawing.take().filter(|d| d.drag.moved)?; Some(self.add_box(Self::draft_bbox(&d, img_w, img_h)?)) };
         /// Cancels an active drag gesture without modifying `draft`.
         pub fn cancel_draw(&mut self) -> bool => self.drawing.take().is_some();
-    }
-
-    /// Move or resize one selected box. A held arrow is a single undoable gesture.
-    pub(super) fn nudge(
-        &mut self,
-        index: usize,
-        delta: (i8, i8),
-        resize: bool,
-        held: bool,
-        dims: (f32, f32),
-    ) -> bool {
-        let Some(&orig) = self.draft.get(index) else { return false };
-        let (dx, dy) = delta;
-        let kind = if resize {
-            TransformKind::Resize(if dx != 0 { ResizeHandle::E } else { ResizeHandle::S })
-        } else {
-            TransformKind::Move
-        };
-        let gesture = (index, kind, dx, dy);
-        if held && self.repeat != Some(gesture) {
-            return false;
-        }
-        if !held {
-            self.end_nudge();
-        }
-        let next = apply_transform(orig, kind, (f32::from(dx), f32::from(dy)), dims.0, dims.1);
-        if next == orig {
-            return false;
-        }
-        if held {
-            self.draft[index] = next;
-            self.draft_gen += 1;
-            self.reconcile_clean(false);
-        } else {
-            self.update_box(index, next);
-            self.repeat = Some(gesture);
-        }
-        true
-    }
-
-    crate::impl_fns! {
+        /// Move or resize one selected box. A held arrow is a single undoable gesture.
+        pub(super) fn nudge(&mut self, index: usize, delta: (i8, i8), resize: bool, held: bool, dims: (f32, f32),) -> bool => { let Some(&orig) = self.draft.get(index) else { return false }; let (dx, dy) = delta; let kind = if resize { TransformKind::Resize(if dx != 0 { ResizeHandle::E } else { ResizeHandle::S }) } else { TransformKind::Move }; let gesture = (index, kind, dx, dy); if held && self.repeat != Some(gesture) { return false; }; if !held { self.end_nudge(); } let next = apply_transform(orig, kind, (f32::from(dx), f32::from(dy)), dims.0, dims.1); if next == orig { return false; }; if held { self.draft[index] = next; self.draft_gen += 1; self.reconcile_clean(false); } else { self.update_box(index, next); self.repeat = Some(gesture); } true };
         fn step_history(&mut self, undo: bool) -> bool => { self.clear_drag(); let (from, to) = if undo { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) }; let Some(target) = from.pop() else { return false }; Self::push_history(to, std::mem::replace(&mut self.draft, target)); self.draft_gen += 1; self.reconcile_clean(true); true };
         /// Reverts `draft` back to `base` (undoable for normal edits; clears history on conflict).
         pub fn discard(&mut self) -> bool => { self.clear_drag(); self.pending_switch = None; let was_conflict = std::mem::take(&mut self.changed_elsewhere); self.expect_rev = label_box_revision(&self.base); let base = self.base.clone(); if was_conflict { let changed = !same_boxes(&self.draft, &base); self.draft = base; self.draft_gen += 1; self.undo.clear(); self.redo.clear(); changed } else { self.push_edit(base) } };

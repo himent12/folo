@@ -12,33 +12,10 @@ use crate::arch::{ArchFamily, ModelArch};
 use crate::controls::{focus_tip, tip};
 use crate::screens::{FirstStep, loading_rows, page_header, th};
 
-/// Filters `runs` by status, optional architecture family, optional scale, and case-insensitive
-/// substring query across run name, id, dataset name, canonical architecture, and status label.
-fn filter_runs_with_family<'a>(
-    runs: &'a [Run],
-    status: RunFilter,
-    family: Option<ArchFamily>,
-    arch: Option<Arch>,
-    query: &str,
-    dataset_name: impl Fn(&Run) -> String,
-    arch_of: impl Fn(&Run) -> ModelArch,
-) -> Vec<(usize, &'a Run)> {
-    let q = query.trim().to_lowercase();
-    runs.iter()
-        .enumerate()
-        .filter(|(_, r)| {
-            let ra = arch_of(r);
-            matches_filter(r, status)
-                && family.is_none_or(|f| ra.family == f)
-                && arch.is_none_or(|a| ra.scale == a)
-                && (q.is_empty()
-                    || contains_query(&r.name, &q)
-                    || contains_query(&r.id, &q)
-                    || ra.matches_query(&q)
-                    || contains_query(r.status.label(), &q)
-                    || contains_query(&dataset_name(r), &q))
-        })
-        .collect()
+crate::impl_fns! {
+    /// Filters `runs` by status, optional architecture family, optional scale, and case-insensitive
+    /// substring query across run name, id, dataset name, canonical architecture, and status label.
+    fn filter_runs_with_family['a](runs: &'a [Run], status: RunFilter, family: Option<ArchFamily>, arch: Option<Arch>, query: &str, dataset_name: impl Fn(&Run) -> String, arch_of: impl Fn(&Run) -> ModelArch,) -> Vec<(usize, &'a Run)> => { let q = query.trim().to_lowercase(); runs.iter() .enumerate() .filter(|(_, r)| { let ra = arch_of(r); matches_filter(r, status) && family.is_none_or(|f| ra.family == f) && arch.is_none_or(|a| ra.scale == a) && (q.is_empty() || contains_query(&r.name, &q) || contains_query(&r.id, &q) || ra.matches_query(&q) || contains_query(r.status.label(), &q) || contains_query(&dataset_name(r), &q)) }) .collect() };
 }
 
 /// Filters `runs` by status, optional architecture, and case-insensitive substring query.
@@ -58,14 +35,7 @@ pub fn filter_runs<'a>(
 
 const ROW_HEIGHT: f32 = 36.;
 
-#[derive(Clone, Copy)]
-struct CellLayout {
-    columns: RunCols,
-    name_w: f32,
-    now: i64,
-    select_mode: bool,
-    is_pinned: bool,
-}
+crate::pub_structs! { #[derive(Clone, Copy)] struct CellLayout { columns: RunCols, name_w: f32, now: i64, select_mode: bool, is_pinned: bool, } }
 
 impl FoloApp {
     pub fn runs(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> El {
@@ -515,31 +485,9 @@ fn arch_filter_labels(
 }
 
 impl crate::screens::kit::ScreenUi<'_, '_, '_, '_> {
-    /// The Runs and Models lists have independent selections but share counts and option order.
-    pub(in crate::screens) fn arch_filters(
-        &mut self,
-        keys: (&str, &str),
-        arches: impl Iterator<Item = ModelArch>,
-        (family, scale): (Option<ArchFamily>, Option<Arch>),
-        set_family: impl Fn(&mut FoloApp, Option<ArchFamily>) + 'static,
-        set_scale: impl Fn(&mut FoloApp, Option<Arch>) + 'static,
-    ) -> (crate::screens::kit::S, crate::screens::kit::S) {
-        let (families, scales) = arch_filter_labels(arches, family);
-        let family = self.enum_seg(
-            keys.0,
-            &[None, Some(ArchFamily::Folo), Some(ArchFamily::Folo2)],
-            &families.each_ref().map(String::as_str),
-            family,
-            set_family,
-        );
-        let scale = self.enum_seg(
-            keys.1,
-            &[None, Some(Arch::N), Some(Arch::S), Some(Arch::M), Some(Arch::L), Some(Arch::X)],
-            &scales.each_ref().map(String::as_str),
-            scale,
-            set_scale,
-        );
-        (family, scale)
+    crate::impl_fns! {
+        /// The Runs and Models lists have independent selections but share counts and option order.
+        pub(in crate::screens) fn arch_filters(&mut self, keys: (&str, &str), arches: impl Iterator<Item = ModelArch>, (family, scale): (Option<ArchFamily>, Option<Arch>), set_family: impl Fn(&mut FoloApp, Option<ArchFamily>) + 'static, set_scale: impl Fn(&mut FoloApp, Option<Arch>) + 'static,) -> (crate::screens::kit::S, crate::screens::kit::S) => { let (families, scales) = arch_filter_labels(arches, family); let family = self.enum_seg( keys.0, &[None, Some(ArchFamily::Folo), Some(ArchFamily::Folo2)], &families.each_ref().map(String::as_str), family, set_family, ); let scale = self.enum_seg( keys.1, &[None, Some(Arch::N), Some(Arch::S), Some(Arch::M), Some(Arch::L), Some(Arch::X)], &scales.each_ref().map(String::as_str), scale, set_scale, ); (family, scale) };
     }
 }
 
@@ -560,41 +508,7 @@ crate::screens::kit::cols_spec! {
     }
 }
 
-fn run_trend(t: &crate::theme::Theme, values: Vec<f32>, epochs: u32, live: bool) -> El {
-    const H: f32 = 20.;
-    const INSET: f32 = 3.;
-    let values: Vec<f32> = values.into_iter().filter(|v| v.is_finite()).collect();
-    let n = values.len();
-    if n < 2 {
-        return div().h(px(H)).any();
-    }
-    let hi = values.iter().copied().fold(0.1f32, f32::max);
-    let span = (epochs.max(n as u32) - 1).max(1) as f32;
-    let w = 2. * INSET + (TREND_W - 2. * INSET) * ((n - 1) as f32 / span);
-    let end = (w - INSET, INSET + (H - 2. * INSET) * (1. - (values[n - 1] / hi).clamp(0.0, 1.0)));
-    div()
-        .relative()
-        .w(px(TREND_W))
-        .h(px(H))
-        .child(div().w(px(w)).h(px(H)).child(crate::charts::sparkline_in(
-            t,
-            std::sync::Arc::new(values),
-            t.text_tertiary,
-            H,
-            false,
-            Some((0., hi)),
-        )))
-        .child_if(live, || {
-            div()
-                .absolute()
-                .left(px(end.0 - 2.5))
-                .top(px(end.1 - 2.5))
-                .size(px(5.))
-                .rounded_full()
-                .bg(t.accent_fill())
-        })
-        .any()
-}
+crate::impl_fns! { fn run_trend(t: &crate::theme::Theme, values: Vec<f32>, epochs: u32, live: bool) -> El => { const H: f32 = 20.; const INSET: f32 = 3.; let values: Vec<f32> = values.into_iter().filter(|v| v.is_finite()).collect(); let n = values.len(); if n < 2 { return div().h(px(H)).any(); } let hi = values.iter().copied().fold(0.1f32, f32::max); let span = (epochs.max(n as u32) - 1).max(1) as f32; let w = 2. * INSET + (TREND_W - 2. * INSET) * ((n - 1) as f32 / span); let end = (w - INSET, INSET + (H - 2. * INSET) * (1. - (values[n - 1] / hi).clamp(0.0, 1.0))); div() .relative() .w(px(TREND_W)) .h(px(H)) .child(div().w(px(w)).h(px(H)).child(crate::charts::sparkline_in( t, std::sync::Arc::new(values), t.text_tertiary, H, false, Some((0., hi)), ))) .child_if(live, || { div() .absolute() .left(px(end.0 - 2.5)) .top(px(end.1 - 2.5)) .size(px(5.)) .rounded_full() .bg(t.accent_fill()) }) .any() }; }
 
 #[cfg(test)]
 mod tests {

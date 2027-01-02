@@ -29,9 +29,7 @@ crate::impl_fns! {
 }
 
 impl FoloApp {
-    fn entry_color(&self, t: &Theme, b: &Bench, entry: &BenchEntry) -> Hsla {
-        slot_color(t, self.bench.styles[&b.id].slot(&entry.id))
-    }
+    crate::impl_fns! { fn entry_color(&self, t: &Theme, b: &Bench, entry: &BenchEntry) -> Hsla => slot_color(t, self.bench.styles[&b.id].slot(&entry.id)); }
 
     pub fn bench_compare_view(&mut self, id: &str, w: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);

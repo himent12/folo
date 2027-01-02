@@ -316,9 +316,7 @@ mod tests {
     use crate::app::test_helpers::AppHarness;
     use crate::store::Load;
 
-    fn err() -> ApiError {
-        ApiError { status: Some(500), ..ApiError::new("internal", "Temporary failure") }
-    }
+    crate::impl_fns! { fn err() -> ApiError => ApiError { status: Some(500), ..ApiError::new("internal", "Temporary failure") }; }
 
     #[test]
     fn settings_cloud_retry_recovers_failed_providers_and_connections() {

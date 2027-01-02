@@ -12,11 +12,9 @@ use crate::app::{Drag, focus_ring};
 use crate::input::TextInput;
 use crate::theme::{radius, size as tsize, theme, ty};
 
-/// Which shared chart cursor a chart group drives.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Cursor {
-    Run,
-    Pr,
+crate::pub_enums! {
+    /// Which shared chart cursor a chart group drives.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)] pub enum Cursor { Run, Pr, }
 }
 
 pub struct Tab {

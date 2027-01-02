@@ -29,24 +29,7 @@ crate::impl_fns! {
 }
 
 // Describe the same values as the plotted legend without publishing private class names.
-fn pr_readout(
-    recall: Option<f32>,
-    mean: &crate::charts::Points,
-    curves: &[(u32, crate::charts::Points)],
-    lit: &[u32],
-) -> String {
-    let Some(r) = recall else { return "Use the arrow keys to inspect precision at a recall value.".into() };
-    let value = |p: &crate::charts::Points| {
-        crate::charts::value_near(p, r, 1.).map_or("unavailable".to_string(), |x| format!("{x:.3}"))
-    };
-    let mut out = format!("Recall {r:.2}. All classes precision {}.", value(mean));
-    for &id in lit {
-        if let Some((_, points)) = curves.iter().find(|(c, _)| *c == id) {
-            out.push_str(&format!(" Class {} precision {}.", u64::from(id) + 1, value(points)));
-        }
-    }
-    out
-}
+crate::impl_fns! { fn pr_readout(recall: Option<f32>, mean: &crate::charts::Points, curves: &[(u32, crate::charts::Points)], lit: &[u32],) -> String => { let Some(r) = recall else { return "Use the arrow keys to inspect precision at a recall value.".into() }; let value = |p: &crate::charts::Points| { crate::charts::value_near(p, r, 1.).map_or("unavailable".to_string(), |x| format!("{x:.3}")) }; let mut out = format!("Recall {r:.2}. All classes precision {}.", value(mean)); for &id in lit { if let Some((_, points)) = curves.iter().find(|(c, _)| *c == id) { out.push_str(&format!(" Class {} precision {}.", u64::from(id) + 1, value(points))); } } out }; }
 
 impl FoloApp {
     crate::impl_fns! {

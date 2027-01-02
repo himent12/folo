@@ -20,49 +20,11 @@ pub(crate) struct RegisterForm => fn new(path: Entity<TextInput>, name: Entity<T
 }
 }
 
-pub(crate) struct FolderFields {
-    pub name: String,
-    pub path: String,
-    pub format: DatasetFormat,
-}
+crate::pub_structs! { pub(crate) struct FolderFields { pub name: String, pub path: String, pub format: DatasetFormat, } }
 
-fn clean_path(raw: &str) -> &str {
-    let v = raw.trim();
-    ['"', '\''].into_iter().find_map(|q| v.strip_prefix(q)?.strip_suffix(q).map(str::trim)).unwrap_or(v)
-}
-
-fn folder_name(path: &str) -> String {
-    let mut parts = path.rsplit(['/', '\\']).filter(|v| !v.is_empty());
-    let last = parts.next().unwrap_or_default();
-    let mut base = last;
-    if let Some((stem, ext)) = last.rsplit_once('.') {
-        if ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml") {
-            base = parts.next().unwrap_or(last);
-        } else if ext.eq_ignore_ascii_case("json") {
-            base = if parts.next().is_some_and(|v| v.eq_ignore_ascii_case("annotations")) {
-                parts.next().unwrap_or(stem)
-            } else {
-                stem
-            };
-        }
-    }
-    let mut name = String::new();
-    for c in base.chars() {
-        if c.is_ascii_alphanumeric() {
-            name.push(c);
-        } else if !name.is_empty() {
-            if matches!(c, '.' | '_') {
-                name.push(c);
-            } else if !name.ends_with('-') {
-                name.push('-');
-            }
-        }
-        if name.len() == 64 {
-            break;
-        }
-    }
-    name.truncate(name.trim_end_matches(['.', '_', '-']).len());
-    name
+crate::impl_fns! {
+    fn clean_path(raw: &str) -> &str => { let v = raw.trim(); ['"', '\''].into_iter().find_map(|q| v.strip_prefix(q)?.strip_suffix(q).map(str::trim)).unwrap_or(v) };
+    fn folder_name(path: &str) -> String => { let mut parts = path.rsplit(['/', '\\']).filter(|v| !v.is_empty()); let last = parts.next().unwrap_or_default(); let mut base = last; if let Some((stem, ext)) = last.rsplit_once('.') { if ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml") { base = parts.next().unwrap_or(last); } else if ext.eq_ignore_ascii_case("json") { base = if parts.next().is_some_and(|v| v.eq_ignore_ascii_case("annotations")) { parts.next().unwrap_or(stem) } else { stem }; } } let mut name = String::new(); for c in base.chars() { if c.is_ascii_alphanumeric() { name.push(c); } else if !name.is_empty() { if matches!(c, '.' | '_') { name.push(c); } else if !name.ends_with('-') { name.push('-'); } }; if name.len() == 64 { break; } } name.truncate(name.trim_end_matches(['.', '_', '-']).len()); name };
 }
 
 impl RegisterForm {
@@ -79,31 +41,9 @@ impl FolderFields {
 }
 
 impl FoloApp {
-    /// Open the registration form, preserving the native folder picker as a shortcut.
-    pub fn add_dataset_folder(&mut self, w: &mut Window, cx: &mut Cx<'_>) {
-        if self.register.is_some()
-            || !self.require_server(
-                "Registering folders needs folo serve",
-                "The built-in demo has a fixed set of datasets.",
-                cx,
-            )
-        {
-            return;
-        }
-        self.remember_focus(w, cx);
-        let path = text_input("/data/parts or D:/datasets/parts", "", cx);
-        let name = text_input("Use the folder name", "", cx);
-        let listeners = [&path, &name].map(|input| {
-            cx.subscribe(input, |app, _, InputEvent::Changed(_), cx| {
-                if let Some(f) = &mut app.register {
-                    f.error = None;
-                    cx.notify();
-                }
-            })
-        });
-        w.focus(&path.read(cx).focus_handle(cx));
-        self.register = Some(RegisterForm::new(path, name, listeners));
-        cx.notify();
+    crate::impl_fns! {
+        /// Open the registration form, preserving the native folder picker as a shortcut.
+        pub fn add_dataset_folder(&mut self, w: &mut Window, cx: &mut Cx<'_>) => { if self.register.is_some() || !self.require_server( "Registering folders needs folo serve", "The built-in demo has a fixed set of datasets.", cx, ) { return; } self.remember_focus(w, cx); let path = text_input("/data/parts or D:/datasets/parts", "", cx); let name = text_input("Use the folder name", "", cx); let listeners = [&path, &name].map(|input| { cx.subscribe(input, |app, _, InputEvent::Changed(_), cx| { if let Some(f) = &mut app.register { f.error = None; cx.notify(); } }) }); w.focus(&path.read(cx).focus_handle(cx)); self.register = Some(RegisterForm::new(path, name, listeners)); cx.notify(); };
     }
 
     pub(crate) fn browse_dataset(&mut self, cx: &mut Cx<'_>) {

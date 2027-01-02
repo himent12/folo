@@ -16,26 +16,9 @@ use crate::theme::{Theme, radius, size as tsize, ty};
 use crate::viz::Fit;
 use crate::world::rl::METRICS;
 
-fn phase_label(phase: WorldRlPhase) -> &'static str {
-    match phase {
-        WorldRlPhase::Collecting => "Collecting episodes",
-        WorldRlPhase::WorldTraining => "Training the world model",
-        WorldRlPhase::Baseline => "Measuring baselines",
-        WorldRlPhase::ActorTraining => "Training the policy",
-        WorldRlPhase::Evaluating => "Testing the policy",
-        WorldRlPhase::Cancelling => "Stopping",
-        WorldRlPhase::Cancelled => "Stopped",
-        WorldRlPhase::Completed => "Completed",
-        WorldRlPhase::Failed => "Experiment failed",
-        WorldRlPhase::Unknown => "Unknown phase",
-    }
-}
-
-fn env_name(value: WorldRlEnvironment) -> &'static str {
-    match value {
-        WorldRlEnvironment::Arena => "Arena",
-        WorldRlEnvironment::Breakout => "Breakout",
-    }
+crate::impl_fns! {
+    fn phase_label(phase: WorldRlPhase) -> &'static str => match phase { WorldRlPhase::Collecting => "Collecting episodes", WorldRlPhase::WorldTraining => "Training the world model", WorldRlPhase::Baseline => "Measuring baselines", WorldRlPhase::ActorTraining => "Training the policy", WorldRlPhase::Evaluating => "Testing the policy", WorldRlPhase::Cancelling => "Stopping", WorldRlPhase::Cancelled => "Stopped", WorldRlPhase::Completed => "Completed", WorldRlPhase::Failed => "Experiment failed", WorldRlPhase::Unknown => "Unknown phase", };
+    fn env_name(value: WorldRlEnvironment) -> &'static str => match value { WorldRlEnvironment::Arena => "Arena", WorldRlEnvironment::Breakout => "Breakout", };
 }
 
 impl FoloApp {
@@ -409,9 +392,7 @@ impl FoloApp {
     }
 }
 
-fn signed(x: f32) -> String {
-    if x > 0. { format!("+{x:.3}") } else { format!("{x:.3}") }
-}
+crate::impl_fns! { fn signed(x: f32) -> String => if x > 0. { format!("+{x:.3}") } else { format!("{x:.3}") }; }
 
 fn returns(t: &Theme, r: &WorldRlReport) -> Div {
     let rows = [

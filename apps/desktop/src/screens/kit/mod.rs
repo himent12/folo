@@ -204,41 +204,8 @@ crate::impl_fns! {
     pub fn named_slug(name: &str, id: &str, max_len: usize, fallback: &str) -> String => slugify(if name.trim().is_empty() { id } else { name }, max_len, fallback);
     /// Rounded inline danger notice with icon, message, and optional secondary hint.
     pub fn error_note(t: &Theme, message: impl Str, hint: Option<String>) -> Div => div().top_row(8.).p(px(10.)).rounded(px(radius::MD)).bg(t.danger_muted).pair( icon("icons/circle-alert.svg", 14., t.danger_solid), vstack(2.) .min_w_0() .child(sm_wrap(t.danger_text, message)) .child_some(hint, |h| sm_wrap(t.text_secondary, h)), );
-}
-/// Styled `TextInput` container shared by screens, bench forms, and modal dialogs.
-#[allow(clippy::too_many_arguments)]
-pub fn input_box(
-    t: &Theme,
-    app: &FoloApp,
-    input: Entity<crate::input::TextInput>,
-    h: f32,
-    pad_x: f32,
-    text_sz: f32,
-    mono: bool,
-    bad: bool,
-    window: &Window,
-    cx: &Context<FoloApp>,
-) -> Div {
-    let fh = input.read(cx).focus_handle(cx);
-    let border = if bad {
-        t.danger_solid
-    } else if fh.is_focused(window) {
-        t.accent_line
-    } else {
-        t.line_control
-    };
-    div()
-        .relative()
-        .h(px(h))
-        .px(px(pad_x))
-        .row()
-        .surface_box(t.bg_raised, border, radius::MD)
-        .when(mono, |d| d.mono())
-        .text_size(px(text_sz))
-        .when(app.ring(&fh, window), |d| d.child(crate::app::focus_ring(t, radius::MD)))
-        .child(input)
-}
-crate::impl_fns! {
+    /// Styled `TextInput` container shared by screens, bench forms, and modal dialogs.
+    #[allow(clippy::too_many_arguments)] pub fn input_box(t: &Theme, app: &FoloApp, input: Entity<crate::input::TextInput>, h: f32, pad_x: f32, text_sz: f32, mono: bool, bad: bool, window: &Window, cx: &Context<FoloApp>,) -> Div => { let fh = input.read(cx).focus_handle(cx); let border = if bad { t.danger_solid } else if fh.is_focused(window) { t.accent_line } else { t.line_control }; div() .relative() .h(px(h)) .px(px(pad_x)) .row() .surface_box(t.bg_raised, border, radius::MD) .when(mono, |d| d.mono()) .text_size(px(text_sz)) .when(app.ring(&fh, window), |d| d.child(crate::app::focus_ring(t, radius::MD))) .child(input) };
     pub fn text_box(t: &Theme, app: &FoloApp, input: Entity<crate::input::TextInput>, mono: bool, h: f32, window: &Window, cx: &Context<FoloApp>,) -> Div => { let focus_fh = input.read(cx).focus_handle(cx); input_box(t, app, input, h, 10., ty::SM.size, mono, false, window, cx).cursor_text().on_mouse_down( folo_ui::MouseButton::Left, cx.listener(move |_, _: &folo_ui::MouseDownEvent, w, cx| { w.focus(&focus_fh); w.prevent_default(); cx.notify(); }), ) };
     pub fn sync_disabled_focus(app: &FoloApp, key: &'static str, dis: bool, w: &mut Window, cx: &mut Cx<'_>) => { let dis_key = format!("{key}-disabled"); if dis && app.fh(key, cx).is_focused(w) { w.focus(&app.fh(dis_key, cx)); } else if !dis && app.fh(&dis_key, cx).is_focused(w) { w.focus(&app.fh(key, cx)); } };
     /// Shell-quotes `path` or returns `tag` plus a manual replacement note if unsafe to quote.
@@ -270,42 +237,14 @@ impl RowKeys {
     crate::impl_fns! {
         /// Read the ids once, after the caller has sorted and filtered the displayed rows.
         pub fn new['a](prefix: &'static str, ids: impl Iterator<Item = &'a String>) -> Self => { let mut ids = ids.peekable(); let first = ids.next(); let ids = ids.peek().is_some().then(|| first.into_iter().chain(ids).cloned().collect()); Self { prefix, ids } };
-    }
-
-    /// Only consume navigation keys that have a destination.
-    pub fn at(
-        &self,
-        index: usize,
-    ) -> impl Fn(&mut FoloApp, &folo_ui::KeyDownEvent, &mut Window, &mut Cx<'_>) + use<> {
-        let (prefix, ids) = (self.prefix, self.ids.clone());
-        move |app, event, window, cx| {
-            let Some(ids) = &ids else { return };
-            let m = &event.keystroke.modifiers;
-            if m.control || m.alt || m.platform || m.shift {
-                return;
-            }
-            let next = match event.keystroke.key.as_str() {
-                "down" => index + 1,
-                "up" if index > 0 => index - 1,
-                "home" if index > 0 => 0,
-                "end" if index + 1 < ids.len() => ids.len() - 1,
-                _ => return,
-            };
-            if let Some(id) = ids.get(next) {
-                app.focus_key_and_reveal(&format!("{prefix}-{id}"), window, cx);
-                cx.stop_propagation();
-            }
-        }
+        /// Only consume navigation keys that have a destination.
+        pub fn at(&self, index: usize,) -> impl Fn(&mut FoloApp, &folo_ui::KeyDownEvent, &mut Window, &mut Cx<'_>) + use<> => { let (prefix, ids) = (self.prefix, self.ids.clone()); move |app, event, window, cx| { let Some(ids) = &ids else { return }; let m = &event.keystroke.modifiers; if m.control || m.alt || m.platform || m.shift { return; } let next = match event.keystroke.key.as_str() { "down" => index + 1, "up" if index > 0 => index - 1, "home" if index > 0 => 0, "end" if index + 1 < ids.len() => ids.len() - 1, _ => return, }; if let Some(id) = ids.get(next) { app.focus_key_and_reveal(&format!("{prefix}-{id}"), window, cx); cx.stop_propagation(); } } };
     }
 }
 
-/// Fixed-height virtualised row window configuration (`row_h` + `gap`, optional top/bottom `pad`).
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct VirtualList {
-    pub(crate) row_h: f32,
-    pub(crate) gap: f32,
-    pub(crate) pad: f32,
-    pub(crate) overscan: usize,
+crate::pub_structs! {
+    /// Fixed-height virtualised row window configuration (`row_h` + `gap`, optional top/bottom `pad`).
+    #[derive(Clone, Copy, Debug)] pub(crate) struct VirtualList { pub(crate) row_h: f32, pub(crate) gap: f32, pub(crate) pad: f32, pub(crate) overscan: usize, }
 }
 
 impl VirtualList {
@@ -323,74 +262,11 @@ impl VirtualList {
         /// Computes the mounted window using the scroll handle's measured height (or `fallback_h` before
         /// first layout) with upfront scroll-offset clamping. Returns `0..total` when `accessible` is true.
         pub(crate) fn window_for(&self, total: usize, scroll: &folo_ui::ScrollHandle, fallback_h: f32, accessible: bool,) -> std::ops::Range<usize> => { if accessible || total == 0 { return 0..total; } let measured_h = f32::from(scroll.bounds().size.height); let viewport_h = if measured_h > 0.0 { measured_h } else { fallback_h }; let max_scroll = (self.total_height(total) - viewport_h).max(0.0); let scroll_y = f32::from(-scroll.offset().y).clamp(0.0, max_scroll); self.visible_range(total, scroll_y, viewport_h) };
-    }
-
-    /// Emits spacers and mounted rows for the union of `ranges`, preserving total scroll height.
-    pub(crate) fn mount_ranges(
-        &self,
-        total: usize,
-        mut ranges: impl AsMut<[std::ops::Range<usize>]>,
-        mut build_row: impl FnMut(usize) -> AnyElement,
-    ) -> Vec<AnyElement> {
-        let ranges = ranges.as_mut();
-        ranges.sort_by_key(|r| r.start);
-        let row_cap: usize = ranges.iter().map(|r| r.end.min(total).saturating_sub(r.start.min(total))).sum();
-        let mut children = Vec::with_capacity(row_cap.min(total) + ranges.len() + 2);
-        let mut next = 0usize;
-        for range in ranges.iter() {
-            if range.is_empty() {
-                continue;
-            }
-            let end = range.end.min(total);
-            if end <= next {
-                continue;
-            }
-            let start = range.start.max(next).min(total);
-            if let Some(h) = self.spacer_height(start - next) {
-                children.push(div().h(px(h)).flex_none().any());
-            }
-            for idx in start..end {
-                children.push(build_row(idx));
-            }
-            next = end;
-        }
-        if let Some(h) = self.spacer_height(total.saturating_sub(next)) {
-            children.push(div().h(px(h)).flex_none().any());
-        }
-        children
-    }
-
-    /// Post-layout viewport resync canvas (out of flow so it adds zero height or flex gap).
-    /// Schedules one refresh if layout grows the scrollport or clamps the offset outside `built`.
-    pub(crate) fn sync_viewport(
-        &self,
-        total: usize,
-        scroll: &folo_ui::ScrollHandle,
-        built: std::ops::Range<usize>,
-        accessible: bool,
-    ) -> Option<AnyElement> {
-        (!accessible && total > 0).then(|| {
-            let scroll = scroll.clone();
-            let list = *self;
-            folo_ui::canvas(
-                move |_, window, _| {
-                    let post_h = f32::from(scroll.bounds().size.height);
-                    if post_h > 0.0 {
-                        let post_y = f32::from(-scroll.offset().y).max(0.0);
-                        let needed = list.visible_range(total, post_y, post_h);
-                        if needed.start < built.start || needed.end > built.end {
-                            window.on_next_frame(|w, _| w.refresh());
-                        }
-                    }
-                },
-                |_, _, _, _| {},
-            )
-            .absolute()
-            .top(px(self.pad))
-            .left(px(self.pad))
-            .size_0()
-            .any()
-        })
+        /// Emits spacers and mounted rows for the union of `ranges`, preserving total scroll height.
+        pub(crate) fn mount_ranges(&self, total: usize, mut ranges: impl AsMut<[std::ops::Range<usize>]>, mut build_row: impl FnMut(usize) -> AnyElement,) -> Vec<AnyElement> => { let ranges = ranges.as_mut(); ranges.sort_by_key(|r| r.start); let row_cap: usize = ranges.iter().map(|r| r.end.min(total).saturating_sub(r.start.min(total))).sum(); let mut children = Vec::with_capacity(row_cap.min(total) + ranges.len() + 2); let mut next = 0usize; for range in ranges.iter() { if range.is_empty() { continue; } let end = range.end.min(total); if end <= next { continue; } let start = range.start.max(next).min(total); if let Some(h) = self.spacer_height(start - next) { children.push(div().h(px(h)).flex_none().any()); } for idx in start..end { children.push(build_row(idx)); } next = end; }; if let Some(h) = self.spacer_height(total.saturating_sub(next)) { children.push(div().h(px(h)).flex_none().any()); } children };
+        /// Post-layout viewport resync canvas (out of flow so it adds zero height or flex gap).
+        /// Schedules one refresh if layout grows the scrollport or clamps the offset outside `built`.
+        pub(crate) fn sync_viewport(&self, total: usize, scroll: &folo_ui::ScrollHandle, built: std::ops::Range<usize>, accessible: bool,) -> Option<AnyElement> => (!accessible && total > 0).then(|| { let scroll = scroll.clone(); let list = *self; folo_ui::canvas( move |_, window, _| { let post_h = f32::from(scroll.bounds().size.height); if post_h > 0.0 { let post_y = f32::from(-scroll.offset().y).max(0.0); let needed = list.visible_range(total, post_y, post_h); if needed.start < built.start || needed.end > built.end { window.on_next_frame(|w, _| w.refresh()); } } }, |_, _, _, _| {}, ) .absolute() .top(px(self.pad)) .left(px(self.pad)) .size_0() .any() });
     }
 }
 

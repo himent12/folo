@@ -88,37 +88,7 @@ impl FoloApp {
         );
     }
 
-    fn scan_and_apply_batch(
-        &mut self,
-        req: OpenRequest,
-        empty_title: &'static str,
-        scan: impl FnOnce() -> ApiResult<(Vec<PathBuf>, usize)> + Send + 'static,
-        w: &mut Window,
-        cx: &mut Cx<'_>,
-    ) {
-        if req.ticket != self.play_open_seq {
-            return;
-        }
-        self.play_batch.load_gen += 1;
-        let load_gen = self.play_batch.load_gen;
-        self.spawn_bg_window(w, cx, scan, move |this, scanned, w, cx| {
-            if this.play_batch.load_gen != load_gen || req.ticket != this.play_open_seq {
-                return;
-            }
-            match scanned {
-                Ok((paths, truncated)) if !paths.is_empty() => {
-                    this.apply_file_batch(paths, truncated, req, w, cx)
-                }
-                Ok(_) => this.toast_detail(
-                    Tone::Neutral,
-                    empty_title,
-                    format!("Use {} files.", super::IMAGE_FORMATS),
-                    cx,
-                ),
-                Err(e) => this.toast_api_err(e, cx),
-            }
-        });
-    }
+    crate::impl_fns! { fn scan_and_apply_batch(&mut self, req: OpenRequest, empty_title: &'static str, scan: impl FnOnce() -> ApiResult<(Vec<PathBuf>, usize)> + Send + 'static, w: &mut Window, cx: &mut Cx<'_>,) => { if req.ticket != self.play_open_seq { return; } self.play_batch.load_gen += 1; let load_gen = self.play_batch.load_gen; self.spawn_bg_window(w, cx, scan, move |this, scanned, w, cx| { if this.play_batch.load_gen != load_gen || req.ticket != this.play_open_seq { return; } match scanned { Ok((paths, truncated)) if !paths.is_empty() => { this.apply_file_batch(paths, truncated, req, w, cx) } Ok(_) => this.toast_detail( Tone::Neutral, empty_title, format!("Use {} files.", super::IMAGE_FORMATS), cx, ), Err(e) => this.toast_api_err(e, cx), } }); }; }
 
     /// Opens picked/dropped files or folders in Playground (single image, folder scan, or batch).
     pub(super) fn open_play_paths(
@@ -235,71 +205,10 @@ impl FoloApp {
         self.install_play_batch(items, cx);
     }
 
-    /// Loads up to 6 validation images from the active sample dataset as a Playground batch.
-    pub fn load_play_demo_batch(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
-        if let Some(why) = self.open_image_blocked() {
-            return self.toast_detail(Tone::Neutral, "Can't load a batch yet", why, cx);
-        }
-        let Some(ds_id) = self.play_sample_dataset() else {
-            return self.toast_detail(
-                Tone::Neutral,
-                "No validation samples available",
-                "Select a model with a matching dataset, or pick local images/folders.",
-                cx,
-            );
-        };
-        self.navigate(Route::Playground, window, cx);
-        if let Some(imgs) = self.store.images.get(&ds_id).and_then(|l| l.ready()).cloned() {
-            return self.install_dataset_batch(&ds_id, &imgs, cx);
-        }
-        self.play_batch.load_gen += 1;
-        let (load_gen, ds_req) = (self.play_batch.load_gen, ds_id.clone());
-        self.fetch(
-            cx,
-            move |api| {
-                api.images(
-                    &ds_req,
-                    &ImageQuery { split: Some(Split::Val), offset: 0, limit: 24, class: None },
-                )
-            },
-            move |this, r, cx| {
-                if this.play_batch.load_gen != load_gen {
-                    return;
-                }
-                match r {
-                    Ok(page) => this.install_dataset_batch(&ds_id, &page.images, cx),
-                    Err(e) => this.toast_detail(Tone::Danger, "Could not load batch samples", e.message, cx),
-                }
-            },
-        );
-    }
-
-    fn install_dataset_batch(&mut self, ds_id: &str, imgs: &[ImageInfo], cx: &mut Cx<'_>) {
-        let samples = pick_val_samples(imgs, 6);
-        if samples.len() < 2 {
-            return self.toast_detail(
-                Tone::Neutral,
-                "Need at least 2 validation images for a batch",
-                "Pick multiple local images or open a folder instead.",
-                cx,
-            );
-        }
-        let items = samples
-            .into_iter()
-            .map(|m| PlayBatchItem {
-                name: self.dataset_image_label(
-                    ds_id,
-                    &m.id,
-                    Some(crate::screens::datasets::file_name(&m.file)),
-                ),
-                source: PlayBatchSource::Dataset { dataset_id: ds_id.to_string(), image_id: m.id },
-                status: BatchItemStatus::Pending,
-            })
-            .collect();
-        self.install_play_batch(items, cx);
-    }
-
     crate::impl_fns! {
+        /// Loads up to 6 validation images from the active sample dataset as a Playground batch.
+        pub fn load_play_demo_batch(&mut self, window: &mut Window, cx: &mut Cx<'_>) => { if let Some(why) = self.open_image_blocked() { return self.toast_detail(Tone::Neutral, "Can't load a batch yet", why, cx); } let Some(ds_id) = self.play_sample_dataset() else { return self.toast_detail( Tone::Neutral, "No validation samples available", "Select a model with a matching dataset, or pick local images/folders.", cx, ); }; self.navigate(Route::Playground, window, cx); if let Some(imgs) = self.store.images.get(&ds_id).and_then(|l| l.ready()).cloned() { return self.install_dataset_batch(&ds_id, &imgs, cx); } self.play_batch.load_gen += 1; let (load_gen, ds_req) = (self.play_batch.load_gen, ds_id.clone()); self.fetch( cx, move |api| { api.images( &ds_req, &ImageQuery { split: Some(Split::Val), offset: 0, limit: 24, class: None }, ) }, move |this, r, cx| { if this.play_batch.load_gen != load_gen { return; } match r { Ok(page) => this.install_dataset_batch(&ds_id, &page.images, cx), Err(e) => this.toast_detail(Tone::Danger, "Could not load batch samples", e.message, cx), } }, ); };
+        fn install_dataset_batch(&mut self, ds_id: &str, imgs: &[ImageInfo], cx: &mut Cx<'_>) => { let samples = pick_val_samples(imgs, 6); if samples.len() < 2 { return self.toast_detail( Tone::Neutral, "Need at least 2 validation images for a batch", "Pick multiple local images or open a folder instead.", cx, ); } let items = samples .into_iter() .map(|m| PlayBatchItem { name: self.dataset_image_label( ds_id, &m.id, Some(crate::screens::datasets::file_name(&m.file)), ), source: PlayBatchSource::Dataset { dataset_id: ds_id.to_string(), image_id: m.id }, status: BatchItemStatus::Pending, }) .collect(); self.install_play_batch(items, cx); };
         pub(crate) fn install_play_batch(&mut self, items: Vec<PlayBatchItem>, cx: &mut Cx<'_>) => { self.play_batch.clear(); (self.play_batch.items, self.play_batch.active) = (items, 0); self.load_active_batch_item(cx); cx.notify(); };
         pub fn cancel_play_batch(&mut self) => { self.play_batch.cancel(); };
         pub fn clear_play_batch(&mut self) => self.play_batch.clear();
@@ -309,194 +218,17 @@ impl FoloApp {
         pub fn export_play_batch_json(&mut self, cx: &mut Cx<'_>) => { let built = self.build_play_batch_export_json(); self.export_batch_text(built, ("Nothing to export yet", "Run at least one batch image first."), ("Exported Batch JSON", "Batch JSON export failed"), cx); };
         pub fn export_play_batch_csv(&mut self, cx: &mut Cx<'_>) => { let built = self.build_play_batch_export_csv().map(Ok); self.export_batch_text(built, ("Nothing to export yet", "Run at least one batch image first."), ("Exported Batch CSV", "Batch CSV export failed"), cx); };
         pub fn export_play_batch_summary_csv(&mut self, cx: &mut Cx<'_>) => { let built = self.build_play_batch_summary_csv().map(Ok); self.export_batch_text(built, ("Nothing to export", "No batch images match the active QA filter."), ("Exported Batch Summary CSV", "Batch Summary CSV export failed"), cx); };
-    }
-
-    pub(super) fn invalidate_play_batch(&mut self) {
-        self.play_batch.cancel();
-        self.play_batch.qa_filter = BatchQaFilter::All;
-        let active = self.play_batch.active;
-        let unstaged_fail = (self.play_image.as_ref().and_then(|i| i.batch_ref)
-            != Some((self.play_batch.batch_id, active)))
-        .then(|| {
-            self.play_batch.items.get(active).and_then(|it| match &it.status {
-                BatchItemStatus::Failed(msg) => Some(msg.clone()),
-                _ => None,
-            })
-        })
-        .flatten();
-        self.play_batch.invalidate_results();
-        if let (Some(msg), Some(slot)) = (unstaged_fail, self.play_batch.items.get_mut(active)) {
-            slot.status = BatchItemStatus::Failed(msg);
-        }
-    }
-
-    crate::impl_fns! {
+        pub(super) fn invalidate_play_batch(&mut self) => { self.play_batch.cancel(); self.play_batch.qa_filter = BatchQaFilter::All; let active = self.play_batch.active; let unstaged_fail = (self.play_image.as_ref().and_then(|i| i.batch_ref) != Some((self.play_batch.batch_id, active))) .then(|| { self.play_batch.items.get(active).and_then(|it| match &it.status { BatchItemStatus::Failed(msg) => Some(msg.clone()), _ => None, }) }) .flatten(); self.play_batch.invalidate_results(); if let (Some(msg), Some(slot)) = (unstaged_fail, self.play_batch.items.get_mut(active)) { slot.status = BatchItemStatus::Failed(msg); } };
         /// Selects item `idx` in the batch filmstrip and stages it on Playground.
         pub fn select_play_batch_item(&mut self, idx: usize, cx: &mut Cx<'_>) => { if idx >= self.play_batch.items.len() { return; } let already_staged = self.play_image.as_ref().and_then(|i| i.batch_ref) == Some((self.play_batch.batch_id, idx)) && !matches!(self.play_batch.items[idx].status, BatchItemStatus::Failed(_)); if self.play_batch.active == idx && already_staged { return; } self.play_batch.active = idx; self.load_active_batch_item(cx); cx.notify(); };
-    }
-
-    /// Keeps the staged batch item inside the active QA filter; returns `true` if switched.
-    pub(crate) fn reconcile_play_batch_active(&mut self, cx: &mut Cx<'_>) -> bool {
-        if !self.play_batch.is_active() || self.play_batch.qa_filter == BatchQaFilter::All {
-            return false;
-        }
-        let next = {
-            let view = self.batch_view();
-            let active = self.play_batch.active;
-            let mut matches = view.indices();
-            let Some(first) = matches.next() else { return false };
-            let next = std::iter::once(first).chain(matches).find(|&i| i >= active).unwrap_or(first);
-            if next == active {
-                return false;
-            }
-            next
-        };
-        self.select_play_batch_item(next, cx);
-        true
-    }
-
-    fn finish_batch_item_load(
-        &mut self,
-        seq: u64,
-        batch_id: u64,
-        idx: usize,
-        thumb: Option<ImgKey>,
-        r: ApiResult<PlayImage>,
-        cx: &mut Cx<'_>,
-    ) {
-        if seq != self.play_load_seq || batch_id != self.play_batch.batch_id {
-            if seq == self.play_load_seq {
-                self.play_loading = None;
-            }
-            if let Ok(img) = r {
-                cx.drop_image(img.image, None);
-            }
-            return;
-        }
-        self.play_loading = None;
-        match r {
-            Ok(img) => {
-                if let Some(thumb) = thumb {
-                    self.retry_failed_thumb(&thumb);
-                }
-                self.stage_batch_image(batch_id, idx, img, cx);
-            }
-            Err(e) => {
-                if let Some(slot) = self.play_batch.items.get_mut(idx) {
-                    slot.status = BatchItemStatus::Failed(e.message.clone());
-                }
-                if thumb.is_some() {
-                    self.toast_detail(Tone::Danger, "Could not open the image", e.message, cx);
-                } else {
-                    self.toast_api_err(e, cx);
-                }
-            }
-        }
-    }
-
-    fn load_active_batch_item(&mut self, cx: &mut Cx<'_>) {
-        let idx = self.play_batch.active;
-        let Some(item) = self.play_batch.items.get(idx).cloned() else { return };
-        self.play_load_seq += 1;
-        let (seq, batch_id, name) = (self.play_load_seq, self.play_batch.batch_id, item.name);
-        match item.source {
-            PlayBatchSource::Dataset { dataset_id, image_id } => {
-                let thumb =
-                    ImgKey { dataset: dataset_id.clone(), image: image_id.clone(), kind: ImgKind::Thumb };
-                self.play_loading = Some(Some((dataset_id.clone(), image_id.clone())));
-                self.fetch(
-                    cx,
-                    move |api| {
-                        fetch_dataset_play_image(api, dataset_id, image_id, name, Some((batch_id, idx)))
-                    },
-                    move |this, r, cx| this.finish_batch_item_load(seq, batch_id, idx, Some(thumb), r, cx),
-                );
-            }
-            PlayBatchSource::File(path) => {
-                self.play_loading = Some(None);
-                self.spawn_bg(
-                    cx,
-                    move || read_local_play_image(&path, name, Some((batch_id, idx)), false),
-                    move |this, r, cx| {
-                        this.finish_batch_item_load(seq, batch_id, idx, None, r, cx);
-                        cx.notify();
-                    },
-                );
-            }
-        }
-    }
-
-    fn stage_batch_image(&mut self, batch_id: u64, idx: usize, img: PlayImage, cx: &mut Cx<'_>) {
-        if self.play_batch.batch_id != batch_id
-            || self.play_batch.active != idx
-            || idx >= self.play_batch.items.len()
-        {
-            return cx.drop_image(img.image, None);
-        }
-        let img_hash = img.content_hash();
-        let cached = self.batch_view().fresh(idx).filter(|res| res.content_hash == img_hash).cloned();
-        if let Some(res) = cached {
-            self.set_play_image_with_cached_pred(img, res, cx);
-        } else {
-            if matches!(self.play_batch.items[idx].status, BatchItemStatus::Failed(_)) {
-                self.play_batch.items[idx].status = BatchItemStatus::Pending;
-            }
-            self.set_play_image(img, cx);
-        }
-    }
-
-    pub(super) fn sync_stage_pred_to_batch(
-        &mut self,
-        meta: Option<&PlayPredMeta>,
-        r: &ApiResult<PredictResponse>,
-    ) {
-        if !self.play_batch.is_active() {
-            return;
-        }
-        let Some(img) = self.play_image.as_ref() else { return };
-        let Some((_, idx)) = img.batch_ref.filter(|(b, _)| *b == self.play_batch.batch_id) else { return };
-        let (content_hash, width, height) = (img.content_hash(), img.width, img.height);
-        let Some(item) = self.play_batch.items.get_mut(idx) else { return };
-        match (r, meta) {
-            (Ok(pred), Some(meta)) => {
-                item.status = BatchItemStatus::Done(Box::new(BatchItemResult {
-                    pred: pred.clone(),
-                    width,
-                    height,
-                    model_id: meta.model_id.clone(),
-                    iou: meta.iou,
-                    target: meta.target,
-                    floor: meta.floor,
-                    candidate_cutoff: meta.candidate_cutoff,
-                    per_class_conf: meta.per_class_conf.clone(),
-                    content_hash,
-                }));
-            }
-            (Err(e), _) => item.status = BatchItemStatus::Failed(e.message.clone()),
-            _ => {}
-        }
-    }
-
-    /// Starts sequential Run All across pending/failed/stale items (or every item if `force_rerun`).
-    pub fn start_play_batch(&mut self, force_rerun: bool, cx: &mut Cx<'_>) {
-        if !self.play_batch.is_active() {
-            return;
-        }
-        if self.play_model.is_none() {
-            return self.toast(Tone::Neutral, "Select a model first", None, cx);
-        }
-        self.play_batch.cancel();
-        if force_rerun {
-            self.play_batch.invalidate_results();
-        }
-        let Some(start_idx) = self.batch_view().next_pending(0) else {
-            return self.toast(Tone::Neutral, "All batch images are already up to date", None, cx);
-        };
-        self.play_batch.run_gen += 1;
-        let run_gen = self.play_batch.run_gen;
-        self.play_batch.running = true;
-        self.run_play_batch_step(run_gen, start_idx, cx);
-        cx.notify();
+        /// Keeps the staged batch item inside the active QA filter; returns `true` if switched.
+        pub(crate) fn reconcile_play_batch_active(&mut self, cx: &mut Cx<'_>) -> bool => { if !self.play_batch.is_active() || self.play_batch.qa_filter == BatchQaFilter::All { return false; } let next = { let view = self.batch_view(); let active = self.play_batch.active; let mut matches = view.indices(); let Some(first) = matches.next() else { return false }; let next = std::iter::once(first).chain(matches).find(|&i| i >= active).unwrap_or(first); if next == active { return false; } next }; self.select_play_batch_item(next, cx); true };
+        fn finish_batch_item_load(&mut self, seq: u64, batch_id: u64, idx: usize, thumb: Option<ImgKey>, r: ApiResult<PlayImage>, cx: &mut Cx<'_>,) => { if seq != self.play_load_seq || batch_id != self.play_batch.batch_id { if seq == self.play_load_seq { self.play_loading = None; }; if let Ok(img) = r { cx.drop_image(img.image, None); } return; } self.play_loading = None; match r { Ok(img) => { if let Some(thumb) = thumb { self.retry_failed_thumb(&thumb); } self.stage_batch_image(batch_id, idx, img, cx); } Err(e) => { if let Some(slot) = self.play_batch.items.get_mut(idx) { slot.status = BatchItemStatus::Failed(e.message.clone()); }; if thumb.is_some() { self.toast_detail(Tone::Danger, "Could not open the image", e.message, cx); } else { self.toast_api_err(e, cx); } } } };
+        fn load_active_batch_item(&mut self, cx: &mut Cx<'_>) => { let idx = self.play_batch.active; let Some(item) = self.play_batch.items.get(idx).cloned() else { return }; self.play_load_seq += 1; let (seq, batch_id, name) = (self.play_load_seq, self.play_batch.batch_id, item.name); match item.source { PlayBatchSource::Dataset { dataset_id, image_id } => { let thumb = ImgKey { dataset: dataset_id.clone(), image: image_id.clone(), kind: ImgKind::Thumb }; self.play_loading = Some(Some((dataset_id.clone(), image_id.clone()))); self.fetch( cx, move |api| { fetch_dataset_play_image(api, dataset_id, image_id, name, Some((batch_id, idx))) }, move |this, r, cx| this.finish_batch_item_load(seq, batch_id, idx, Some(thumb), r, cx), ); } PlayBatchSource::File(path) => { self.play_loading = Some(None); self.spawn_bg( cx, move || read_local_play_image(&path, name, Some((batch_id, idx)), false), move |this, r, cx| { this.finish_batch_item_load(seq, batch_id, idx, None, r, cx); cx.notify(); }, ); } } };
+        fn stage_batch_image(&mut self, batch_id: u64, idx: usize, img: PlayImage, cx: &mut Cx<'_>) => { if self.play_batch.batch_id != batch_id || self.play_batch.active != idx || idx >= self.play_batch.items.len() { return cx.drop_image(img.image, None); } let img_hash = img.content_hash(); let cached = self.batch_view().fresh(idx).filter(|res| res.content_hash == img_hash).cloned(); if let Some(res) = cached { self.set_play_image_with_cached_pred(img, res, cx); } else { if matches!(self.play_batch.items[idx].status, BatchItemStatus::Failed(_)) { self.play_batch.items[idx].status = BatchItemStatus::Pending; } self.set_play_image(img, cx); } };
+        pub(super) fn sync_stage_pred_to_batch(&mut self, meta: Option<&PlayPredMeta>, r: &ApiResult<PredictResponse>,) => { if !self.play_batch.is_active() { return; } let Some(img) = self.play_image.as_ref() else { return }; let Some((_, idx)) = img.batch_ref.filter(|(b, _)| *b == self.play_batch.batch_id) else { return }; let (content_hash, width, height) = (img.content_hash(), img.width, img.height); let Some(item) = self.play_batch.items.get_mut(idx) else { return }; match (r, meta) { (Ok(pred), Some(meta)) => { item.status = BatchItemStatus::Done(Box::new(BatchItemResult { pred: pred.clone(), width, height, model_id: meta.model_id.clone(), iou: meta.iou, target: meta.target, floor: meta.floor, candidate_cutoff: meta.candidate_cutoff, per_class_conf: meta.per_class_conf.clone(), content_hash, })); } (Err(e), _) => item.status = BatchItemStatus::Failed(e.message.clone()), _ => {} } };
+        /// Starts sequential Run All across pending/failed/stale items (or every item if `force_rerun`).
+        pub fn start_play_batch(&mut self, force_rerun: bool, cx: &mut Cx<'_>) => { if !self.play_batch.is_active() { return; }; if self.play_model.is_none() { return self.toast(Tone::Neutral, "Select a model first", None, cx); } self.play_batch.cancel(); if force_rerun { self.play_batch.invalidate_results(); } let Some(start_idx) = self.batch_view().next_pending(0) else { return self.toast(Tone::Neutral, "All batch images are already up to date", None, cx); }; self.play_batch.run_gen += 1; let run_gen = self.play_batch.run_gen; self.play_batch.running = true; self.run_play_batch_step(run_gen, start_idx, cx); cx.notify(); };
     }
 
     fn run_play_batch_step(&mut self, run_gen: u64, idx: usize, cx: &mut Cx<'_>) {

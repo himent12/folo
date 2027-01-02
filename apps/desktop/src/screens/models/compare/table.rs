@@ -11,19 +11,10 @@ use super::ModelCompareState;
 use super::data::same_eval_set_with_evals;
 use super::evaluation::Evaluation;
 
-/// A class can be absent in the evaluated split even when it occurs in the dictionary.
-#[derive(Debug, PartialEq)]
-pub(super) struct ClassRow {
-    pub name: String,
-    pub cells: Vec<Option<(f32, f32)>>,
-}
-
-pub(super) struct Comparison {
-    pub saved: Vec<String>,
-    pub current: Vec<String>,
-    pub comparable: Vec<bool>,
-    pub rows: Vec<ClassRow>,
-    pub warnings: Vec<&'static str>,
+crate::pub_structs! {
+    /// A class can be absent in the evaluated split even when it occurs in the dictionary.
+    #[derive(Debug, PartialEq)] pub(super) struct ClassRow { pub name: String, pub cells: Vec<Option<(f32, f32)>>, }
+    pub(super) struct Comparison { pub saved: Vec<String>, pub current: Vec<String>, pub comparable: Vec<bool>, pub rows: Vec<ClassRow>, pub warnings: Vec<&'static str>, }
 }
 
 crate::impl_fns! {
@@ -76,25 +67,7 @@ fn align(models: &[&Model], reports: &[Option<&ModelEval>]) -> (Vec<ClassRow>, b
 }
 
 impl Comparison {
-    pub fn new(store: &Store, state: &ModelCompareState, models: &[&Model]) -> Self {
-        let reads: Vec<_> = models.iter().map(|m| state.reply(&m.id)).collect();
-        let evals: Vec<_> = reads.iter().map(|r| r.and_then(|read| read.ready())).collect();
-        let mut table = Self::from_evaluations(store, models, &evals);
-        for (i, reply) in reads.into_iter().enumerate() {
-            if let Some(error) = reply.and_then(|r| r.error()) {
-                table.current[i] = match error.code.as_str() {
-                    "no_matching_dataset" => "No matching dataset",
-                    "model_not_found" => "Model unavailable",
-                    _ => "Evaluation failed",
-                }
-                .into();
-            }
-        }
-        if models.iter().any(|m| state.reply(&m.id).is_some_and(|r| r.error().is_some())) {
-            table.warnings.push("Some evaluations are unavailable. Retry a model to fill in its scores.");
-        }
-        table
-    }
+    crate::impl_fns! { pub fn new(store: &Store, state: &ModelCompareState, models: &[&Model]) -> Self => { let reads: Vec<_> = models.iter().map(|m| state.reply(&m.id)).collect(); let evals: Vec<_> = reads.iter().map(|r| r.and_then(|read| read.ready())).collect(); let mut table = Self::from_evaluations(store, models, &evals); for (i, reply) in reads.into_iter().enumerate() { if let Some(error) = reply.and_then(|r| r.error()) { table.current[i] = match error.code.as_str() { "no_matching_dataset" => "No matching dataset", "model_not_found" => "Model unavailable", _ => "Evaluation failed", } .into(); } }; if models.iter().any(|m| state.reply(&m.id).is_some_and(|r| r.error().is_some())) { table.warnings.push("Some evaluations are unavailable. Retry a model to fill in its scores."); } table }; }
 
     pub fn from_evaluations(store: &Store, models: &[&Model], evals: &[Option<&Evaluation>]) -> Self {
         let reports: Vec<_> = evals.iter().map(|e| e.map(|x| &x.report)).collect();

@@ -30,39 +30,7 @@ pub struct Assets {
 }
 
 impl Assets {
-    pub fn new(rng: &mut Rng) -> Self {
-        let alpha = |rng: &mut Rng, w: i32, h: i32| {
-            let data: Vec<u8> =
-                (0..w * h).map(|_| if rng.one_in(3) { 0 } else { rng.int(0, 256) as u8 }).collect();
-            Arc::new(AlphaMask::new(dsize(w, h), data))
-        };
-        let glyphs = (0..12)
-            .map(|_| {
-                let (w, h) = (rng.int(2, 16), rng.int(3, 20));
-                alpha(rng, w, h)
-            })
-            .collect();
-        let icons = (0..4)
-            .map(|_| {
-                let s = rng.int(8, 40);
-                alpha(rng, s, s)
-            })
-            .collect();
-        let emoji = (0..3)
-            .map(|_| {
-                let (w, h) = (rng.int(6, 20), rng.int(6, 20));
-                let mut data = Vec::with_capacity((w * h * 4) as usize);
-                for _ in 0..w * h {
-                    let a = rng.pick(&[0u8, 255, 128, 40]);
-                    let mut c = || (rng.int(0, 256) as u32 * a as u32 / 255) as u8;
-                    data.extend_from_slice(&[c(), c(), c(), a]);
-                }
-                Arc::new(ColorMask::new(dsize(w, h), data))
-            })
-            .collect();
-        let images = vec![image(rng, 24, 18, false), image(rng, 40, 30, true), image(rng, 7, 9, true)];
-        Self { glyphs, icons, emoji, images }
-    }
+    folo_ui::impl_fns! { pub fn new(rng: &mut Rng) -> Self => { let alpha = |rng: &mut Rng, w: i32, h: i32| { let data: Vec<u8> = (0..w * h).map(|_| if rng.one_in(3) { 0 } else { rng.int(0, 256) as u8 }).collect(); Arc::new(AlphaMask::new(dsize(w, h), data)) }; let glyphs = (0..12) .map(|_| { let (w, h) = (rng.int(2, 16), rng.int(3, 20)); alpha(rng, w, h) }) .collect(); let icons = (0..4) .map(|_| { let s = rng.int(8, 40); alpha(rng, s, s) }) .collect(); let emoji = (0..3) .map(|_| { let (w, h) = (rng.int(6, 20), rng.int(6, 20)); let mut data = Vec::with_capacity((w * h * 4) as usize); for _ in 0..w * h { let a = rng.pick(&[0u8, 255, 128, 40]); let mut c = || (rng.int(0, 256) as u32 * a as u32 / 255) as u8; data.extend_from_slice(&[c(), c(), c(), a]); } Arc::new(ColorMask::new(dsize(w, h), data)) }) .collect(); let images = vec![image(rng, 24, 18, false), image(rng, 40, 30, true), image(rng, 7, 9, true)]; Self { glyphs, icons, emoji, images } }; }
 }
 
 folo_ui::impl_fns! {
@@ -187,32 +155,5 @@ pub fn primitive(rng: &mut Rng, a: &Assets, w: f32, h: f32) -> Primitive {
 
 folo_ui::impl_fns! {
     pub fn scene(rng: &mut Rng, a: &Assets, n: usize, w: f32, h: f32) -> Scene => { let mut s = Scene::new(); if rng.one_in(2) { s.push_quad(plain_quad(rect(0., 0., w, h), rect(0., 0., w, h), hsla(0.6, 0.1, 0.1, 1.))); } (0..n).for_each(|_| s.push(primitive(rng, a, w, h))); s };
-}
-
-pub fn mutate(rng: &mut Rng, a: &Assets, s: &Scene, w: f32, h: f32) -> Scene {
-    let mut out = s.clone();
-    for _ in 0..rng.int(1, 5) {
-        let n = out.primitives.len();
-        match rng.int(0, 4) {
-            0 if n > 0 => {
-                let i = rng.int(0, n as i32) as usize;
-                out.primitives[i] = primitive(rng, a, w, h);
-            }
-            1 if n > 0 => {
-                out.primitives.remove(rng.int(0, n as i32) as usize);
-            }
-            2 if n > 0 => {
-                let i = rng.int(0, n as i32) as usize;
-                if let Primitive::Quad(q) = &mut out.primitives[i] {
-                    q.bounds.origin.x =
-                        sp(f64::from(q.bounds.origin.x.round()) as f32 + rng.pick(&[1., 0.5, -3.]));
-                }
-            }
-            _ => {
-                let i = rng.int(0, n as i32 + 1) as usize;
-                out.primitives.insert(i, primitive(rng, a, w, h));
-            }
-        }
-    }
-    out
+    pub fn mutate(rng: &mut Rng, a: &Assets, s: &Scene, w: f32, h: f32) -> Scene => { let mut out = s.clone(); for _ in 0..rng.int(1, 5) { let n = out.primitives.len(); match rng.int(0, 4) { 0 if n > 0 => { let i = rng.int(0, n as i32) as usize; out.primitives[i] = primitive(rng, a, w, h); } 1 if n > 0 => { out.primitives.remove(rng.int(0, n as i32) as usize); } 2 if n > 0 => { let i = rng.int(0, n as i32) as usize; if let Primitive::Quad(q) = &mut out.primitives[i] { q.bounds.origin.x = sp(f64::from(q.bounds.origin.x.round()) as f32 + rng.pick(&[1., 0.5, -3.])); } } _ => { let i = rng.int(0, n as i32 + 1) as usize; out.primitives.insert(i, primitive(rng, a, w, h)); } } } out };
 }

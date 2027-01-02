@@ -399,17 +399,4 @@ fn handle_tooltip_mouse_move(
     );
 }
 
-fn check_tooltip_visible(
-    active_tooltip: &Weak<RefCell<Option<ActiveTooltip>>>,
-    check_prepaint: &PrepaintHoverCheck,
-    _tooltip_bounds: Bounds<Pixels>,
-    source_hitbox: Option<HitboxId>,
-    window: &mut Window,
-) -> bool {
-    let Some(active_tooltip) = active_tooltip.upgrade() else { return false };
-    let visible = matches!(active_tooltip.borrow().as_ref(), Some(ActiveTooltip::Visible { .. }));
-    if visible && !check_prepaint(source_hitbox, window) {
-        swap_tooltip(&active_tooltip, None);
-    }
-    active_tooltip.borrow().is_some()
-}
+crate::impl_fns! { fn check_tooltip_visible(active_tooltip: &Weak<RefCell<Option<ActiveTooltip>>>, check_prepaint: &PrepaintHoverCheck, _tooltip_bounds: Bounds<Pixels>, source_hitbox: Option<HitboxId>, window: &mut Window,) -> bool => { let Some(active_tooltip) = active_tooltip.upgrade() else { return false }; let visible = matches!(active_tooltip.borrow().as_ref(), Some(ActiveTooltip::Visible { .. })); if visible && !check_prepaint(source_hitbox, window) { swap_tooltip(&active_tooltip, None); } active_tooltip.borrow().is_some() }; }

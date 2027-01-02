@@ -17,12 +17,7 @@ pub(crate) const METRICS: [&str; 5] =
     ["Imagined return", "Actor loss", "Critic loss", "Entropy", "World loss"];
 pub(crate) const BUDGETS: [u32; 4] = [4, 8, 16, 32];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Pending {
-    Start(WorldRlConfig),
-    Poll,
-    Cancel,
-}
+crate::pub_enums! { #[derive(Clone, Copy, PartialEq, Eq)] enum Pending { Start(WorldRlConfig), Poll, Cancel, } }
 
 crate::struct_defaults! {
 pub(crate) struct Lab {
@@ -142,45 +137,8 @@ impl FoloApp {
     crate::impl_fns! {
         pub(crate) fn rl_available(&self) -> bool => self.store.features.iter().any(|f| f == FEATURE_WORLD_RL);
         pub(crate) fn open_rl_lab(&mut self, w: &mut Window, cx: &mut Cx<'_>) => { if self.label_route_has_renderable_dirty_draft() { self.label.editor.pending_switch = Some(crate::label::PendingImageSwitch::RlLab); return cx.notify(); } self.navigate(Route::World, w, cx); self.world_set_tab(WorldTab::Rl, cx); };
-    }
-
-    pub(crate) fn ensure_rl_lab(&mut self, cx: &mut Cx<'_>) {
-        if self.world.rl.seed.is_none() {
-            let input = text_input("Seed", "42", cx);
-            self.world.rl.seed_listener =
-                Some(cx.subscribe(&input, |_, _, InputEvent::Changed(_), cx| cx.notify()));
-            self.world.rl.seed = Some(input);
-        }
-        if self.world.rl.current.is_none() && self.world.rl.pending.is_none() {
-            let sample = include_str!("../../../../design/rl-example.json");
-            if let Ok(snapshot) =
-                serde_json::from_str(sample).map_err(|_| invalid()).and_then(Snapshot::decode)
-            {
-                self.world.rl.install(snapshot, true, cx);
-            }
-        }
-    }
-
-    pub(crate) fn rl_start(&mut self, cx: &mut Cx<'_>) {
-        if !self.rl_available() || self.hold_loading || self.world.rl.busy() {
-            return;
-        }
-        let lab = &self.world.rl;
-        let Some(seed) = lab.seed_value(cx) else { return };
-        let config = WorldRlConfig { environment: lab.environment, iterations: BUDGETS[lab.budget], seed };
-        let mut bytes = [0; 16];
-        if getrandom::fill(&mut bytes).is_err() {
-            self.world.rl.error =
-                Some(ApiError::new("invalid_request", "Could not create an experiment ID."));
-            cx.notify();
-            return;
-        }
-        let id = format!("{:032x}", u128::from_be_bytes(bytes));
-        self.world.rl.recovery = Some((id.clone(), config));
-        self.rl_request(Pending::Start(config), move |api| api.start_world_rl(config, &id), cx);
-    }
-
-    crate::impl_fns! {
+        pub(crate) fn ensure_rl_lab(&mut self, cx: &mut Cx<'_>) => { if self.world.rl.seed.is_none() { let input = text_input("Seed", "42", cx); self.world.rl.seed_listener = Some(cx.subscribe(&input, |_, _, InputEvent::Changed(_), cx| cx.notify())); self.world.rl.seed = Some(input); }; if self.world.rl.current.is_none() && self.world.rl.pending.is_none() { let sample = include_str!("../../../../design/rl-example.json"); if let Ok(snapshot) = serde_json::from_str(sample).map_err(|_| invalid()).and_then(Snapshot::decode) { self.world.rl.install(snapshot, true, cx); } } };
+        pub(crate) fn rl_start(&mut self, cx: &mut Cx<'_>) => { if !self.rl_available() || self.hold_loading || self.world.rl.busy() { return; } let lab = &self.world.rl; let Some(seed) = lab.seed_value(cx) else { return }; let config = WorldRlConfig { environment: lab.environment, iterations: BUDGETS[lab.budget], seed }; let mut bytes = [0; 16]; if getrandom::fill(&mut bytes).is_err() { self.world.rl.error = Some(ApiError::new("invalid_request", "Could not create an experiment ID.")); cx.notify(); return; } let id = format!("{:032x}", u128::from_be_bytes(bytes)); self.world.rl.recovery = Some((id.clone(), config)); self.rl_request(Pending::Start(config), move |api| api.start_world_rl(config, &id), cx); };
         pub(crate) fn rl_cancel(&mut self, cx: &mut Cx<'_>) => { if !self.rl_available() || self.hold_loading || !self.world.rl.running() || self.world.rl.stopping() { return; } let Some(id) = self.world.rl.current.as_ref().map(|r| r.id.clone()) else { return }; self.rl_request(Pending::Cancel, move |api| api.cancel_world_rl(&id), cx); };
         pub(crate) fn rl_poll(&mut self, cx: &mut Cx<'_>) => { if !self.rl_available() || self.hold_loading || !(self.world.rl.running() || self.world.rl.recovering()) || self.world.rl.pending.is_some() { return; } let Some((id, _)) = self.world.rl.tracked() else { return }; let id = id.to_owned(); self.rl_request(Pending::Poll, move |api| api.world_rl(&id), cx); };
     }

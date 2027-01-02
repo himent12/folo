@@ -260,47 +260,4 @@ impl FoloApp {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn world_diag_chart(
-    t: &Theme,
-    title: &str,
-    value: &str,
-    id: String,
-    series_name: &'static str,
-    color: folo_ui::Hsla,
-    pts: Vec<(f32, f32)>,
-    x_range: (f32, f32),
-    y_range: Option<(f32, f32)>,
-    x_fmt: fn(f32) -> String,
-    y_fmt: Option<fn(f32) -> String>,
-    x_name: &'static str,
-    empty_msg: &'static str,
-) -> El {
-    let chart: AnyElement = if pts.len() >= 2 {
-        let mut spec =
-            LineChart::new(id, vec![Series::new(series_name, color, Arc::new(pts)).area().width(1.75)]);
-        spec.x_range = Some(x_range);
-        spec.y_range = y_range;
-        spec.x_int = true;
-        spec.x_fmt = x_fmt;
-        spec.y_fmt = y_fmt;
-        spec.x_name = x_name;
-        spec.height = 148.;
-        spec.y_ticks = 4;
-        spec.readout = false;
-        line_chart(t, spec)
-    } else {
-        div().h(px(148.)).center().child(sm(t.text_tertiary, empty_msg)).any()
-    };
-    panel(t)
-        .grow()
-        .pad_xy(space::S_3, space::S_2)
-        .child(vstack(space::S_2).pair(
-            hstack(space::S_2).justify_between().min_w_0().pair(
-                text(ty::SM, t.text_primary).med().ellipsis().child(title.to_string()),
-                sm_tnum(t.text_secondary, value.to_string()).flex_none(),
-            ),
-            chart,
-        ))
-        .any()
-}
+crate::impl_fns! { #[allow(clippy::too_many_arguments)] fn world_diag_chart(t: &Theme, title: &str, value: &str, id: String, series_name: &'static str, color: folo_ui::Hsla, pts: Vec<(f32, f32)>, x_range: (f32, f32), y_range: Option<(f32, f32)>, x_fmt: fn(f32) -> String, y_fmt: Option<fn(f32) -> String>, x_name: &'static str, empty_msg: &'static str,) -> El => { let chart: AnyElement = if pts.len() >= 2 { let mut spec = LineChart::new(id, vec![Series::new(series_name, color, Arc::new(pts)).area().width(1.75)]); spec.x_range = Some(x_range); spec.y_range = y_range; spec.x_int = true; spec.x_fmt = x_fmt; spec.y_fmt = y_fmt; spec.x_name = x_name; spec.height = 148.; spec.y_ticks = 4; spec.readout = false; line_chart(t, spec) } else { div().h(px(148.)).center().child(sm(t.text_tertiary, empty_msg)).any() }; panel(t) .grow() .pad_xy(space::S_3, space::S_2) .child(vstack(space::S_2).pair( hstack(space::S_2).justify_between().min_w_0().pair( text(ty::SM, t.text_primary).med().ellipsis().child(title.to_string()), sm_tnum(t.text_secondary, value.to_string()).flex_none(), ), chart, )) .any() }; }

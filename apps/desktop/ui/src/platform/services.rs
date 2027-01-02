@@ -114,11 +114,9 @@ macro_rules! impl_callback_setters {
 }
 pub(crate) use impl_callback_setters;
 
-/// Counts consecutive clicks of the same button within a time interval and spatial tolerance.
-#[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct ClickTracker {
-    last: Option<(MouseButton, Instant, f32, f32)>,
-    pub(crate) count: usize,
+crate::pub_structs! {
+    /// Counts consecutive clicks of the same button within a time interval and spatial tolerance.
+    #[derive(Debug, Default, Clone, Copy)] pub(crate) struct ClickTracker { last: Option<(MouseButton, Instant, f32, f32)>, pub(crate) count: usize, }
 }
 
 impl ClickTracker {
@@ -172,28 +170,13 @@ pub(crate) fn process_age() -> Option<Duration> {
     }
 }
 
-pub(crate) fn trace_first_present() {
-    static DONE: AtomicBool = AtomicBool::new(false);
-    if DONE.swap(true, AtomicOrdering::Relaxed) || std::env::var_os("FOLO_UI_TRACE").is_none_or(|v| v != "1")
-    {
-        return;
-    }
-    match process_age() {
-        Some(age) => eprintln!("first-present {:.1}", age.as_secs_f64() * 1e3),
-        None => eprintln!("first-present ?"),
-    }
-}
+crate::impl_fns! { pub(crate) fn trace_first_present() => { static DONE: AtomicBool = AtomicBool::new(false); if DONE.swap(true, AtomicOrdering::Relaxed) || std::env::var_os("FOLO_UI_TRACE").is_none_or(|v| v != "1") { return; } match process_age() { Some(age) => eprintln!("first-present {:.1}", age.as_secs_f64() * 1e3), None => eprintln!("first-present ?"), } }; }
 
 /// Coalesced main-thread runnable queue shared by Win32 and winit dispatchers.
 #[derive(Default)]
 pub(crate) struct MainTaskQueue(Mutex<MainQueueState>);
 
-#[derive(Default)]
-struct MainQueueState {
-    tasks: VecDeque<Runnable>,
-    wake_pending: bool,
-    shut_down: bool,
-}
+crate::pub_structs! { #[derive(Default)] struct MainQueueState { tasks: VecDeque<Runnable>, wake_pending: bool, shut_down: bool, } }
 
 impl MainTaskQueue {
     crate::impl_fns! {
@@ -248,11 +231,9 @@ impl MainTaskQueue {
     }
 }
 
-/// Shared main-thread identity, background pool, and timer wheel for `WindowsDispatcher` and `WinitDispatcher`.
-pub(crate) struct DispatcherCore {
-    main_thread: ThreadId,
-    pool: Arc<BackgroundPool>,
-    timers: TimerQueue,
+crate::pub_structs! {
+    /// Shared main-thread identity, background pool, and timer wheel for `WindowsDispatcher` and `WinitDispatcher`.
+    pub(crate) struct DispatcherCore { main_thread: ThreadId, pool: Arc<BackgroundPool>, timers: TimerQueue, }
 }
 
 impl DispatcherCore {
@@ -268,54 +249,16 @@ impl DispatcherCore {
     }
 }
 
-pub(crate) struct BackgroundPool {
-    state: Mutex<PoolState>,
-    work: Condvar,
-    max_threads: usize,
-    idle_exit: Duration,
-    thread_name: &'static str,
-}
-
-#[derive(Default)]
-struct PoolState {
-    queue: VecDeque<Runnable>,
-    threads: usize,
-    idle: usize,
-    wakeups: usize,
-    shut_down: bool,
+crate::pub_structs! {
+    pub(crate) struct BackgroundPool { state: Mutex<PoolState>, work: Condvar, max_threads: usize, idle_exit: Duration, thread_name: &'static str, }
+    #[derive(Default)] struct PoolState { queue: VecDeque<Runnable>, threads: usize, idle: usize, wakeups: usize, shut_down: bool, }
 }
 
 impl BackgroundPool {
     crate::impl_fns! {
         pub(crate) fn new(max_threads: usize, idle_exit: Duration, thread_name: &'static str) -> Arc<Self> => Arc::new(Self { state: Mutex::default(), work: Condvar::new(), max_threads, idle_exit, thread_name });
         pub(crate) fn threads(&self) -> usize => self.state.lock().threads;
-    }
-
-    pub(crate) fn dispatch(self: &Arc<Self>, runnable: Runnable) {
-        let mut s = self.state.lock();
-        if s.shut_down {
-            drop(s);
-            return drop(runnable);
-        }
-        s.queue.push_back(runnable);
-        if s.idle > s.wakeups {
-            s.wakeups += 1;
-            self.work.notify_one();
-        } else if s.threads < self.max_threads {
-            let pool = self.clone();
-            if thread::Builder::new().name(self.thread_name.into()).spawn(move || pool.work()).is_ok() {
-                s.threads += 1;
-            } else if s.threads == 0 {
-                let runnable = s.queue.pop_back();
-                drop(s);
-                if let Some(runnable) = runnable {
-                    runnable.run();
-                }
-            }
-        }
-    }
-
-    crate::impl_fns! {
+        pub(crate) fn dispatch(self: &Arc<Self>, runnable: Runnable) => { let mut s = self.state.lock(); if s.shut_down { drop(s); return drop(runnable); } s.queue.push_back(runnable); if s.idle > s.wakeups { s.wakeups += 1; self.work.notify_one(); } else if s.threads < self.max_threads { let pool = self.clone(); if thread::Builder::new().name(self.thread_name.into()).spawn(move || pool.work()).is_ok() { s.threads += 1; } else if s.threads == 0 { let runnable = s.queue.pop_back(); drop(s); if let Some(runnable) = runnable { runnable.run(); } } } };
         fn work(&self) => { let mut s = self.state.lock(); loop { if let Some(runnable) = s.queue.pop_front() { MutexGuard::unlocked(&mut s, || runnable.run()); continue; }; if s.shut_down { s.threads -= 1; return; } s.idle += 1; let timed_out = self.work.wait_for(&mut s, self.idle_exit).timed_out(); s.idle -= 1; if s.wakeups > 0 { s.wakeups -= 1; } else if timed_out && s.queue.is_empty() { s.threads -= 1; return; } } };
         pub(crate) fn shut_down(&self) => { let queue = { let mut s = self.state.lock(); s.shut_down = true; std::mem::take(&mut s.queue) }; self.work.notify_all(); drop(queue); };
     }
@@ -327,17 +270,9 @@ pub(crate) struct TimerQueue {
     on_start: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
-enum TimerSlot {
-    NotStarted,
-    Running(Arc<TimerWorker>),
-    ShutDown,
-}
+crate::pub_enums! { enum TimerSlot { NotStarted, Running(Arc<TimerWorker>), ShutDown, } }
 
-struct TimerWorker {
-    queue: Mutex<BinaryHeap<Delayed>>,
-    changed: Condvar,
-    stopped: AtomicBool,
-}
+crate::pub_structs! { struct TimerWorker { queue: Mutex<BinaryHeap<Delayed>>, changed: Condvar, stopped: AtomicBool, } }
 
 struct Delayed(Instant, u64, Runnable);
 impl PartialEq for Delayed {
@@ -351,14 +286,8 @@ impl Ord for Delayed {
     crate::impl_fns! { fn cmp(&self, o: &Self) -> Ordering => (o.0, o.1).cmp(&(self.0, self.1)); }
 }
 
-fn push_delayed(heap: &mut BinaryHeap<Delayed>, at: Instant, runnable: Runnable) -> bool {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let earliest = heap.peek().is_none_or(|top| at < top.0);
-    heap.push(Delayed(at, SEQ.fetch_add(1, AtomicOrdering::Relaxed), runnable));
-    earliest
-}
-
 crate::impl_fns! {
+    fn push_delayed(heap: &mut BinaryHeap<Delayed>, at: Instant, runnable: Runnable) -> bool => { static SEQ: AtomicU64 = AtomicU64::new(0); let earliest = heap.peek().is_none_or(|top| at < top.0); heap.push(Delayed(at, SEQ.fetch_add(1, AtomicOrdering::Relaxed), runnable)); earliest };
     fn pop_due(heap: &mut BinaryHeap<Delayed>, now: Instant) -> Vec<Runnable> => { let mut due = Vec::new(); while heap.peek().is_some_and(|top| top.0 <= now) { due.push(heap.pop().expect("peeked").2); } due };
 }
 
@@ -445,9 +374,7 @@ pub(crate) fn call_each(
     prompt_for_paths: impl Fn(PathPromptOptions) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>>,
     prompt_for_new_path: impl Fn(&Path, Option<&str>) -> oneshot::Receiver<Result<Option<PathBuf>>>,
 ) -> (bool, bool) {
-    fn refused<T>(r: Result<Option<Result<T>>, oneshot::Canceled>) -> bool {
-        matches!(r, Ok(Some(Err(e))) if e.to_string() == REFUSED)
-    }
+    crate::impl_fns! { fn refused[T](r: Result<Option<Result<T>>, oneshot::Canceled>) -> bool => matches!(r, Ok(Some(Err(e))) if e.to_string() == REFUSED); }
     open_url("https://example.com/docs");
     reveal_path(Path::new("D:/folo/models/m.onnx"));
     let opts = PathPromptOptions { files: true, directories: false, multiple: false, prompt: None };

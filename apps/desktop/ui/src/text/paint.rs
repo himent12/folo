@@ -49,25 +49,9 @@ impl<T: PartialEq> Span<T> {
     }
 }
 
-struct WalkArgs<'a> {
-    origin: Point<Pixels>,
-    layout: &'a LineLayout,
-    line_height: Pixels,
-    align: TextAlign,
-    align_width: Option<Pixels>,
-    decoration_runs: &'a [DecorationRun],
-    wrap_boundaries: &'a [WrapBoundary],
-    text_system: &'a TextSystem,
-    last_font_id: Option<FontId>,
-    max_glyph_size: Size<Pixels>,
-}
+crate::pub_structs! { struct WalkArgs['a] { origin: Point<Pixels>, layout: &'a LineLayout, line_height: Pixels, align: TextAlign, align_width: Option<Pixels>, decoration_runs: &'a [DecorationRun], wrap_boundaries: &'a [WrapBoundary], text_system: &'a TextSystem, last_font_id: Option<FontId>, max_glyph_size: Size<Pixels>, } }
 
-enum WalkEvent<'a> {
-    Wrap(Pixels, Pixels, Pixels),
-    Run(Option<&'a DecorationRun>, Point<Pixels>, Pixels),
-    Glyph(FontId, &'a ShapedGlyph, Point<Pixels>, Size<Pixels>),
-    Finish(Pixels, Pixels),
-}
+crate::pub_enums! { enum WalkEvent['a] { Wrap(Pixels, Pixels, Pixels), Run(Option<&'a DecorationRun>, Point<Pixels>, Pixels), Glyph(FontId, &'a ShapedGlyph, Point<Pixels>, Size<Pixels>), Finish(Pixels, Pixels), } }
 
 fn walk_line(mut a: WalkArgs<'_>, mut visit: impl FnMut(WalkEvent<'_>) -> Result<()>) -> Result<()> {
     let align_w = a.align_width.unwrap_or(a.layout.width);

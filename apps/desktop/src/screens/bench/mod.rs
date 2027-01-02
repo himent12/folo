@@ -48,36 +48,7 @@ crate::impl_fns! {
     pub(super) fn when_reveal(d: Div, should: bool, scroll: ScrollHandle) -> Div => d.child_if(should, || folo_ui::canvas(move |b, w, _| crate::app::reveal_bounds_in_scroll(b, &scroll, w), |_, _, _, _| {}).inset_fill());
     pub(super) fn axis_val(e: &BenchEntry, a: BenchAxis) -> Option<f32> => e.score.as_ref().and_then(|s| s.axes.iter().find(|x| x.axis == a)).and_then(|x| x.value).filter(|v| v.is_finite()).map(|v| v.clamp(0., 1.));
     pub(super) fn readiness_tone(r: BenchReadiness) -> Tone => match r { BenchReadiness::Ready => Tone::Success, BenchReadiness::Partial => Tone::Warning, BenchReadiness::NotReady => Tone::Neutral };
-}
-pub(super) fn entry_draw_boxes(
-    b: &Bench,
-    e: &BenchEntry,
-    im: &BenchEntryImage,
-    stats: Option<&ImageErrorStats>,
-    show_truth: bool,
-    show_preds: bool,
-    errors_only: bool,
-) -> Vec<DrawBox> {
-    let mut boxes = Vec::new();
-    if show_truth {
-        for (gi, x) in im.image.boxes.iter().enumerate() {
-            if !errors_only || !stats.is_some_and(|s| s.gt_matched.get(gi).copied().unwrap_or(false)) {
-                boxes.push(DrawBox { truth: true, ..DrawBox::new(x.class, x.x1, x.y1, x.x2, x.y2) });
-            }
-        }
-    }
-    if show_preds {
-        for (di, d) in im.detections.iter().enumerate() {
-            if !errors_only || !stats.is_some_and(|s| s.det_matches.get(di).is_some_and(|m| m.is_tp())) {
-                boxes.push(DrawBox {
-                    label: b.classes.get(d.class as usize).cloned().map(Into::into),
-                    score: e.scored.then_some(d.score),
-                    ..DrawBox::new(d.class, d.x1, d.y1, d.x2, d.y2)
-                });
-            }
-        }
-    }
-    boxes
+    pub(super) fn entry_draw_boxes(b: &Bench, e: &BenchEntry, im: &BenchEntryImage, stats: Option<&ImageErrorStats>, show_truth: bool, show_preds: bool, errors_only: bool,) -> Vec<DrawBox> => { let mut boxes = Vec::new(); if show_truth { for (gi, x) in im.image.boxes.iter().enumerate() { if !errors_only || !stats.is_some_and(|s| s.gt_matched.get(gi).copied().unwrap_or(false)) { boxes.push(DrawBox { truth: true, ..DrawBox::new(x.class, x.x1, x.y1, x.x2, x.y2) }); } } }; if show_preds { for (di, d) in im.detections.iter().enumerate() { if !errors_only || !stats.is_some_and(|s| s.det_matches.get(di).is_some_and(|m| m.is_tp())) { boxes.push(DrawBox { label: b.classes.get(d.class as usize).cloned().map(Into::into), score: e.scored.then_some(d.score), ..DrawBox::new(d.class, d.x1, d.y1, d.x2, d.y2) }); } } } boxes };
 }
 
 impl BenchUi<'_, '_, '_, '_> {
@@ -99,27 +70,6 @@ impl FoloApp {
         pub(super) fn is_confirming(&self, bid: &str, item: Option<&str>) -> bool => self.bench.confirm_delete.as_ref().is_some_and(|(x, i)| x == bid && i.as_deref() == item);
         pub(super) fn retry_anchor(&self, k: &str, err_shown: bool, cx: &mut Cx<'_>) -> Option<Div> => kit::passing_anchor(self, k, err_shown, cx);
         pub(super) fn bench_unsupported_page(&self, t: &Theme, title: &'static str, w: &Window, cx: &mut Cx<'_>) -> El => self.page_frame(t, page_header(t, title, "Not available on this server", vec![]), self.bench_unsupported_panel(t, w, cx), cx);
-    }
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn bench_missing_page(
-        &self,
-        t: &Theme,
-        title: &'static str,
-        retry_key: &str,
-        skel: (&str, usize),
-        not_found: &str,
-        entries_for: Option<&str>,
-        w: &Window,
-        cx: &mut Cx<'_>,
-    ) -> El {
-        let err = entries_for
-            .and_then(|id| self.bench.entries.get(id).and_then(|l| l.error()))
-            .or_else(|| self.bench.list.error())
-            .or_else(|| self.bench_blocked_error())
-            .cloned();
-        let loading = self.bench.list.is_loading()
-            || self.bench_discovering()
-            || entries_for.is_some_and(|id| self.bench.entries.get(id).is_none_or(|l| l.is_loading()));
-        self.detail_missing_page(t, title, err.as_ref(), loading, retry_key, skel, not_found, w, cx)
+        #[allow(clippy::too_many_arguments)] pub(super) fn bench_missing_page(&self, t: &Theme, title: &'static str, retry_key: &str, skel: (&str, usize), not_found: &str, entries_for: Option<&str>, w: &Window, cx: &mut Cx<'_>,) -> El => { let err = entries_for .and_then(|id| self.bench.entries.get(id).and_then(|l| l.error())) .or_else(|| self.bench.list.error()) .or_else(|| self.bench_blocked_error()) .cloned(); let loading = self.bench.list.is_loading() || self.bench_discovering() || entries_for.is_some_and(|id| self.bench.entries.get(id).is_none_or(|l| l.is_loading())); self.detail_missing_page(t, title, err.as_ref(), loading, retry_key, skel, not_found, w, cx) };
     }
 }

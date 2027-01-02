@@ -24,37 +24,11 @@ crate::impl_fns! {
     fn value_with(t: &Theme, s: impl Into<SharedString>, faint: impl Into<SharedString>) -> Div => div().w_full().flex().flex_wrap().justify_end().gap_x(px(4.)).pair(sm_tnum(t.text_primary, s), sm_tnum(t.text_tertiary, faint).wrap());
     fn right_box(child: impl IntoElement) -> Div => div().w_full().flex().justify_end().child(child);
     fn nav_link(u: &mut ModelCtx<'_, '_, '_, '_>, t: &Theme, key: &'static str, label: impl Into<SharedString>, route: Route) -> El => u.bind_sm(hover_bg(t, row(3.).id(key).max_w_full().min_w_0().px(px(4.)).mx(px(-4.))).pair(sm(t.text_primary, label).min_w_0().ellipsis(), icon("icons/arrow-up-right.svg", 11., t.text_tertiary)), key, move |this, w, cx| this.navigate(route.clone(), w, cx)).any();
-}
-
-/// The Details' "Trained for": the epochs the model's run finished, of the planned ones when it
-/// ended early (`trained_with.epochs` is the planned count).
-pub(super) fn trained_for(m: &Model, run: Option<&Run>, done: Option<u32>) -> Option<String> {
-    let t = m.trained_with?;
-    let planned = t.epochs;
-    let unit = if planned == 1 { "epoch" } else { "epochs" };
-    let ran = done.filter(|_| run.is_some_and(|r| m.run_id.as_deref() == Some(r.id.as_str())));
-    Some(match ran {
-        None => format!("{} {unit} planned at {} px", int(planned as u64), t.imgsz),
-        Some(n) if n < planned => {
-            format!("{} of {} {unit} at {} px", int(n as u64), int(planned as u64), t.imgsz)
-        }
-        Some(_) => format!("{} {unit} at {} px", int(planned as u64), t.imgsz),
-    })
-}
-
-/// Which epoch a run model's weights are from (`<run>-best` vs `<run>-last`).
-pub(super) fn weights_epoch(m: &Model, run: Option<&Run>, done: Option<u32>) -> Option<String> {
-    let run = run.filter(|r| m.run_id.as_deref() == Some(r.id.as_str()))?;
-    let best = run.best.as_ref().map(|b| b.epoch);
-    if m.id.ends_with("-last") {
-        let Some(done) = done else { return Some("last finished epoch".into()) };
-        let same = if best == Some(done) { ", same weights as best" } else { "" };
-        let which = if done >= run.epochs { "last epoch" } else { "last finished epoch" };
-        return Some(format!("{which}, {done} of {}{same}", run.epochs));
-    }
-    let best = best?;
-    let same = if done == Some(best) { ", same weights as last" } else { "" };
-    Some(format!("best epoch {best} of {}{same}", run.epochs))
+    /// The Details' "Trained for": the epochs the model's run finished, of the planned ones when it
+    /// ended early (`trained_with.epochs` is the planned count).
+    pub(super) fn trained_for(m: &Model, run: Option<&Run>, done: Option<u32>) -> Option<String> => { let t = m.trained_with?; let planned = t.epochs; let unit = if planned == 1 { "epoch" } else { "epochs" }; let ran = done.filter(|_| run.is_some_and(|r| m.run_id.as_deref() == Some(r.id.as_str()))); Some(match ran { None => format!("{} {unit} planned at {} px", int(planned as u64), t.imgsz), Some(n) if n < planned => { format!("{} of {} {unit} at {} px", int(n as u64), int(planned as u64), t.imgsz) } Some(_) => format!("{} {unit} at {} px", int(planned as u64), t.imgsz), }) };
+    /// Which epoch a run model's weights are from (`<run>-best` vs `<run>-last`).
+    pub(super) fn weights_epoch(m: &Model, run: Option<&Run>, done: Option<u32>) -> Option<String> => { let run = run.filter(|r| m.run_id.as_deref() == Some(r.id.as_str()))?; let best = run.best.as_ref().map(|b| b.epoch); if m.id.ends_with("-last") { let Some(done) = done else { return Some("last finished epoch".into()) }; let same = if best == Some(done) { ", same weights as best" } else { "" }; let which = if done >= run.epochs { "last epoch" } else { "last finished epoch" }; return Some(format!("{which}, {done} of {}{same}", run.epochs)); } let best = best?; let same = if done == Some(best) { ", same weights as last" } else { "" }; Some(format!("best epoch {best} of {}{same}", run.epochs)) };
 }
 
 struct Facts<'a>(&'a Theme, Vec<(&'static str, AnyElement)>);

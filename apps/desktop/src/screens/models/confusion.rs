@@ -21,12 +21,9 @@ const LABEL_W: f32 = 84.;
 const CELL_MAX: f32 = 88.;
 const RAIL_W: f32 = 300.;
 
-/// A window on either axis. The background row and column stay visible on every page.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Page {
-    pub(super) start: usize,
-    pub(super) size: usize,
-    pub(super) classes: usize,
+crate::pub_structs! {
+    /// A window on either axis. The background row and column stay visible on every page.
+    #[derive(Clone, Copy, Debug, PartialEq)] pub(super) struct Page { pub(super) start: usize, pub(super) size: usize, pub(super) classes: usize, }
 }
 
 impl Page {
@@ -43,33 +40,7 @@ impl FoloApp {
         // Leaving the grid or entering a gap only clears a pointer-owned reading.
         fn hover_matrix_cell(&mut self, cell: Option<(usize, usize)>, cx: &mut Cx<'_>) => if cell.is_some() || self.cm_hovered { self.cm_hovered = cell.is_some(); if self.cm_cell != cell { self.cm_cell = cell; cx.notify(); } };
         fn reveal_cell(&mut self, (r, c): (usize, usize), classes: usize) => { (self.cm_anchor, self.cm_cell, self.cm_hovered) = ((if r < classes { r } else { self.cm_anchor.0 }, if c < classes { c } else { self.cm_anchor.1 }), Some((r, c)), false); };
-    }
-
-    fn matrix_pages(&self, page: Page, rows: bool, window: &Window, cx: &mut Cx<'_>) -> El {
-        let mut u = self.kit(window, cx);
-        let axis = if rows { "Rows" } else { "Columns" };
-        let mut button = |next| {
-            let (key, hint) = match (rows, next) {
-                (true, false) => ("cm-prev-rows", "Previous actual classes"),
-                (true, true) => ("cm-next-rows", "Next actual classes"),
-                (false, false) => ("cm-prev-cols", "Previous predicted classes"),
-                (false, true) => ("cm-next-cols", "Next predicted classes"),
-            };
-            let arrow = if next { "icons/chevron-right.svg" } else { "icons/chevron-left.svg" };
-            u.ico(key, arrow, hint, move |this, _, _| {
-                if rows {
-                    this.cm_anchor.0 = page.step(next);
-                } else {
-                    this.cm_anchor.1 = page.step(next);
-                }
-                this.cm_cell = None;
-                this.cm_hovered = false;
-            })
-        };
-        let range = format!("{axis} {}–{} of {}", page.start + 1, page.end(), page.classes);
-        let prev = button(false);
-        let next = button(true);
-        row(4.).trio(prev, sm_tnum(theme(cx).text_secondary, range), next).any()
+        fn matrix_pages(&self, page: Page, rows: bool, window: &Window, cx: &mut Cx<'_>) -> El => { let mut u = self.kit(window, cx); let axis = if rows { "Rows" } else { "Columns" }; let mut button = |next| { let (key, hint) = match (rows, next) { (true, false) => ("cm-prev-rows", "Previous actual classes"), (true, true) => ("cm-next-rows", "Next actual classes"), (false, false) => ("cm-prev-cols", "Previous predicted classes"), (false, true) => ("cm-next-cols", "Next predicted classes"), }; let arrow = if next { "icons/chevron-right.svg" } else { "icons/chevron-left.svg" }; u.ico(key, arrow, hint, move |this, _, _| { if rows { this.cm_anchor.0 = page.step(next); } else { this.cm_anchor.1 = page.step(next); } this.cm_cell = None; this.cm_hovered = false; }) }; let range = format!("{axis} {}–{} of {}", page.start + 1, page.end(), page.classes); let prev = button(false); let next = button(true); row(4.).trio(prev, sm_tnum(theme(cx).text_secondary, range), next).any() };
     }
 
     pub(super) fn confusion_panel(
@@ -490,21 +461,8 @@ impl FoloApp {
 }
 
 // Publish class positions without exposing user-supplied class names.
-fn cell_description(r: usize, c: usize, classes: usize, count: u32, share: f32) -> String {
-    let pct = if count == 0 { "0".into() } else { share_pct(share) };
-    match (r == classes, c == classes) {
-        (true, true) => "No object and no prediction. No value.".into(),
-        (true, false) => {
-            format!("No actual object, predicted class {}. {count}, {pct}% of false positives.", c + 1)
-        }
-        (false, true) => format!("Actual class {}, missed. {count}, {pct}% of this class.", r + 1),
-        (false, false) => {
-            format!("Actual class {}, predicted class {}. {count}, {pct}% of this class.", r + 1, c + 1)
-        }
-    }
-}
-
 crate::impl_fns! {
+    fn cell_description(r: usize, c: usize, classes: usize, count: u32, share: f32) -> String => { let pct = if count == 0 { "0".into() } else { share_pct(share) }; match (r == classes, c == classes) { (true, true) => "No object and no prediction. No value.".into(), (true, false) => { format!("No actual object, predicted class {}. {count}, {pct}% of false positives.", c + 1) } (false, true) => format!("Actual class {}, missed. {count}, {pct}% of this class.", r + 1), (false, false) => { format!("Actual class {}, predicted class {}. {count}, {pct}% of this class.", r + 1, c + 1) } } };
     fn short_name(name: &str) -> String => { let short: String = name.chars().take(3).collect(); if short.chars().count() < name.chars().count() { format!("{short}.") } else { short } };
 }
 

@@ -41,56 +41,8 @@ fn encode_base64(bytes: &[u8]) -> String {
 
 crate::impl_fns! {
     fn format_session_frame(session_id: &str, size: [u32; 2], index: u64, key: &str, png: &[u8], format: WorldStepFormat,) -> WorldStepFrame => { let (url, png_base64) = match format { WorldStepFormat::Url => (Some(format!("/api/world/sessions/{session_id}/frames/{key}")), None), WorldStepFormat::Base64 => (None, Some(encode_base64(png))), WorldStepFormat::None => (None, None), }; WorldStepFrame { index, width: size[0], height: size[1], url, png_base64 } };
-}
-
-fn resolve_sample_overrides(
-    default_solver: WorldOdeSolver,
-    default_steps: u32,
-    req_solver: Option<WorldOdeSolver>,
-    req_steps: Option<u32>,
-) -> ApiResult<(WorldOdeSolver, u32)> {
-    let solver = match req_solver {
-        Some(WorldOdeSolver::Unknown) => {
-            return Err(err(
-                "invalid_config",
-                "Unknown ODE solver (expected euler, midpoint, heun, or unipc2)",
-            ));
-        }
-        Some(s) => s,
-        None => default_solver,
-    };
-    let steps = match req_steps {
-        Some(n) if (1..=128).contains(&n) => n,
-        Some(_) => return Err(err("invalid_config", "denoise_steps must be in 1..=128")),
-        None => default_steps,
-    };
-    Ok((solver, steps))
-}
-
-fn validate_rollout_bounds(branches: &[Vec<WorldAction>]) -> ApiResult<()> {
-    ensure!(
-        !branches.is_empty() && branches.len() <= MAX_ROLLOUT_BRANCHES,
-        err("invalid_body", format!("branches count must be in 1..={MAX_ROLLOUT_BRANCHES}"))
-    );
-    let mut total = 0usize;
-    for (i, b) in branches.iter().enumerate() {
-        ensure!(
-            b.len() <= MAX_ROLLOUT_STEPS_PER_BRANCH,
-            err(
-                "invalid_body",
-                format!("branch {i} has {} steps (max {MAX_ROLLOUT_STEPS_PER_BRANCH})", b.len())
-            )
-        );
-        total += b.len();
-    }
-    ensure!(
-        total <= MAX_ROLLOUT_TOTAL_STEPS,
-        err(
-            "invalid_body",
-            format!("total rollout steps ({total}) exceeds limit ({MAX_ROLLOUT_TOTAL_STEPS})")
-        )
-    );
-    Ok(())
+    fn resolve_sample_overrides(default_solver: WorldOdeSolver, default_steps: u32, req_solver: Option<WorldOdeSolver>, req_steps: Option<u32>,) -> ApiResult<(WorldOdeSolver, u32)> => { let solver = match req_solver { Some(WorldOdeSolver::Unknown) => { return Err(err( "invalid_config", "Unknown ODE solver (expected euler, midpoint, heun, or unipc2)", )); } Some(s) => s, None => default_solver, }; let steps = match req_steps { Some(n) if (1..=128).contains(&n) => n, Some(_) => return Err(err("invalid_config", "denoise_steps must be in 1..=128")), None => default_steps, }; Ok((solver, steps)) };
+    fn validate_rollout_bounds(branches: &[Vec<WorldAction>]) -> ApiResult<()> => { ensure!( !branches.is_empty() && branches.len() <= MAX_ROLLOUT_BRANCHES, err("invalid_body", format!("branches count must be in 1..={MAX_ROLLOUT_BRANCHES}")) ); let mut total = 0usize; for (i, b) in branches.iter().enumerate() { ensure!( b.len() <= MAX_ROLLOUT_STEPS_PER_BRANCH, err( "invalid_body", format!("branch {i} has {} steps (max {MAX_ROLLOUT_STEPS_PER_BRANCH})", b.len()) ) ); total += b.len(); } ensure!( total <= MAX_ROLLOUT_TOTAL_STEPS, err( "invalid_body", format!("total rollout steps ({total}) exceeds limit ({MAX_ROLLOUT_TOTAL_STEPS})") ) ); Ok(()) };
 }
 
 pub(super) struct MockWorldSession {
@@ -124,25 +76,7 @@ impl MockWorldSession {
         fn cache_frame(&mut self, key: String, png: Vec<u8>) => { if self.frames.len() >= SESSION_FRAME_CACHE { self.frames.pop_front(); } self.frames.push_back((key, png)); };
         fn record_frame(&mut self, png: Vec<u8>) -> String => { let key = self.next_key(); self.cache_frame(key.clone(), png.clone()); (self.current_key, self.current_png) = (key.clone(), png); key };
         fn frame_meta(&self, index: u64, key: &str, png: &[u8], format: WorldStepFormat) -> WorldStepFrame => format_session_frame(&self.id, self.size, index, key, png, format);
-    }
-
-    fn to_api(&self, format: WorldStepFormat) -> WorldSession {
-        WorldSession {
-            id: self.id.clone(),
-            model_id: self.model_id.clone(),
-            arch: self.arch,
-            resolution: self.size[0].max(self.size[1]),
-            action_space: self.action_space.clone(),
-            denoise_steps: self.denoise_steps,
-            solver: self.solver,
-            step: self.step,
-            created: self.created.clone(),
-            frame: self.frame_meta(self.step, &self.current_key, &self.current_png, format),
-            width: Some(self.size[0]),
-            height: Some(self.size[1]),
-            memory_channels: self.memory_channels,
-            latent_space: self.latent_space,
-        }
+        fn to_api(&self, format: WorldStepFormat) -> WorldSession => WorldSession { id: self.id.clone(), model_id: self.model_id.clone(), arch: self.arch, resolution: self.size[0].max(self.size[1]), action_space: self.action_space.clone(), denoise_steps: self.denoise_steps, solver: self.solver, step: self.step, created: self.created.clone(), frame: self.frame_meta(self.step, &self.current_key, &self.current_png, format), width: Some(self.size[0]), height: Some(self.size[1]), memory_channels: self.memory_channels, latent_space: self.latent_space, };
     }
 }
 
@@ -366,22 +300,7 @@ impl MockWorlds {
         })
     }
 
-    pub(in crate::api::mock) fn reset_session(
-        &self,
-        id: &str,
-        req: &WorldResetRequest,
-    ) -> ApiResult<WorldSession> {
-        let mut g = self.inner.lock().unwrap();
-        let datasets = g.datasets.clone();
-        let sess = g.session_mut(id)?;
-        let init = req.init.clone().unwrap_or_else(|| sess.original_init.clone());
-        let seed = req.seed.unwrap_or(sess.original_seed);
-        let (env, png) =
-            Self::init_env(&datasets, &sess.model_env_name, &sess.data_action_space, sess.size, &init, seed)?;
-        (sess.env, sess.step) = (env, 0);
-        sess.record_frame(png);
-        Ok(sess.to_api(req.format))
-    }
+    crate::impl_fns! { pub(in crate::api::mock) fn reset_session(&self, id: &str, req: &WorldResetRequest,) -> ApiResult<WorldSession> => { let mut g = self.inner.lock().unwrap(); let datasets = g.datasets.clone(); let sess = g.session_mut(id)?; let init = req.init.clone().unwrap_or_else(|| sess.original_init.clone()); let seed = req.seed.unwrap_or(sess.original_seed); let (env, png) = Self::init_env(&datasets, &sess.model_env_name, &sess.data_action_space, sess.size, &init, seed)?; (sess.env, sess.step) = (env, 0); sess.record_frame(png); Ok(sess.to_api(req.format)) }; }
 
     pub(in crate::api::mock) fn rollout_session(
         &self,

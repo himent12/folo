@@ -20,61 +20,8 @@ impl FoloApp {
     crate::impl_fns! {
         pub(super) fn nr_selected_gpu(&self, device: &str) -> Option<crate::api::GpuInfo> => self.store.system.ready().and_then(|s| match gpu_index(device) { Some(i) => s.gpus.get(i), None if device == "auto" => s.gpus.first(), None => None }).cloned();
         fn nr_number_box(&self, t: &Theme, input: folo_ui::Entity<crate::input::TextInput>, bad: bool, w: &Window, cx: &Cx<'_>) -> El => self.dialog_input_box(t, input, crate::theme::size::CONTROL_MD, 8., ty::SM.size, bad, w, cx).w(px(84.)).font_family(crate::theme::SANS).any();
-    }
-
-    fn start_from_select(&self, window: &Window, cx: &mut Cx<'_>) -> El {
-        let choices = self.nr_start_choices();
-        let selected = self.nr_start_selected(&choices).unwrap_or(choices.len());
-        let shown: SharedString = choices
-            .get(selected)
-            .map_or_else(|| "Pick what to start from".into(), |c| c.label.clone().into());
-        let options = choices
-            .iter()
-            .map(|c| (SharedString::from(c.label.clone()), c.detail.clone().map(SharedString::from)))
-            .collect();
-        self.kit(window, cx).select("nr-weights", shown, options, selected, move |this, i, cx| {
-            if let Some(c) = choices.get(i) {
-                this.pick_start(c, cx);
-            }
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn nr_switch_row(
-        &mut self,
-        t: &Theme,
-        key: &'static str,
-        label_id: &'static str,
-        title: &'static str,
-        desc: Div,
-        on: bool,
-        disabled: bool,
-        toggle: fn(&mut crate::app::NewRunForm),
-        window: &mut Window,
-        cx: &mut Cx<'_>,
-    ) -> Div {
-        let flip = act(move |this, _, cx| {
-            if let Some(f) = this.new_run.as_mut() {
-                toggle(f);
-                cx.notify();
-            }
-        });
-        let on_label = flip.clone();
-        let switch = if disabled {
-            self.switch_disabled(key, cx).any()
-        } else {
-            self.switch(key, on, window, cx, flip).any()
-        };
-        hstack(16.).w(folo_ui::relative(0.5)).pr(px(8.)).justify_between().pair(
-            vstack(2.)
-                .id(label_id)
-                .when(!disabled, |d| {
-                    d.cursor_pointer().on_click(cx.listener(move |this, _, w, cx| on_label(this, w, cx)))
-                })
-                .grow()
-                .pair(field_label(t, title), desc),
-            switch,
-        )
+        fn start_from_select(&self, window: &Window, cx: &mut Cx<'_>) -> El => { let choices = self.nr_start_choices(); let selected = self.nr_start_selected(&choices).unwrap_or(choices.len()); let shown: SharedString = choices .get(selected) .map_or_else(|| "Pick what to start from".into(), |c| c.label.clone().into()); let options = choices .iter() .map(|c| (SharedString::from(c.label.clone()), c.detail.clone().map(SharedString::from))) .collect(); self.kit(window, cx).select("nr-weights", shown, options, selected, move |this, i, cx| { if let Some(c) = choices.get(i) { this.pick_start(c, cx); } }) };
+        #[allow(clippy::too_many_arguments)] fn nr_switch_row(&mut self, t: &Theme, key: &'static str, label_id: &'static str, title: &'static str, desc: Div, on: bool, disabled: bool, toggle: fn(&mut crate::app::NewRunForm), window: &mut Window, cx: &mut Cx<'_>,) -> Div => { let flip = act(move |this, _, cx| { if let Some(f) = this.new_run.as_mut() { toggle(f); cx.notify(); } }); let on_label = flip.clone(); let switch = if disabled { self.switch_disabled(key, cx).any() } else { self.switch(key, on, window, cx, flip).any() }; hstack(16.).w(folo_ui::relative(0.5)).pr(px(8.)).justify_between().pair( vstack(2.) .id(label_id) .when(!disabled, |d| { d.cursor_pointer().on_click(cx.listener(move |this, _, w, cx| on_label(this, w, cx))) }) .grow() .pair(field_label(t, title), desc), switch, ) };
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -630,16 +577,7 @@ impl FoloApp {
     }
 }
 
-fn arch_caption(arch: crate::arch::ModelArch, imgsz: u32) -> String {
-    const SIZE_NAMES: [&str; 5] = ["nano", "small", "medium", "large", "extra large"];
-    const PARAMS_V1: [&str; 5] = ["2.62 M", "9.46 M", "20.1 M", "25.4 M", "57.0 M"];
-    const PARAMS_V2: [&str; 5] = ["1.98 M", "7.18 M", "18.2 M", "25.1 M", "47.2 M"];
-    let idx = ARCHS.iter().position(|a| *a == arch.scale).unwrap_or(0);
-    let params = if arch.is_v2() { PARAMS_V2[idx] } else { PARAMS_V1[idx] };
-    let gflops = arch.gflops_640() * (imgsz as f64 / 640.0).powi(2);
-    let gf = if gflops >= 100.0 { format!("{gflops:.0}") } else { format!("{gflops:.1}") };
-    format!("{}, {} · {params} params · {gf} GFLOPs at {imgsz} px", arch.as_str(), SIZE_NAMES[idx])
-}
+crate::impl_fns! { fn arch_caption(arch: crate::arch::ModelArch, imgsz: u32) -> String => { const SIZE_NAMES: [&str; 5] = ["nano", "small", "medium", "large", "extra large"]; const PARAMS_V1: [&str; 5] = ["2.62 M", "9.46 M", "20.1 M", "25.4 M", "57.0 M"]; const PARAMS_V2: [&str; 5] = ["1.98 M", "7.18 M", "18.2 M", "25.1 M", "47.2 M"]; let idx = ARCHS.iter().position(|a| *a == arch.scale).unwrap_or(0); let params = if arch.is_v2() { PARAMS_V2[idx] } else { PARAMS_V1[idx] }; let gflops = arch.gflops_640() * (imgsz as f64 / 640.0).powi(2); let gf = if gflops >= 100.0 { format!("{gflops:.0}") } else { format!("{gflops:.1}") }; format!("{}, {} · {params} params · {gf} GFLOPs at {imgsz} px", arch.as_str(), SIZE_NAMES[idx]) }; }
 
 #[cfg(test)]
 mod tests {

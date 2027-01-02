@@ -59,11 +59,7 @@ fn job_edits(
     Ok(req)
 }
 
-enum LabelFormKind {
-    NewJob,
-    AddFolder,
-    ExportDs,
-}
+crate::pub_enums! { enum LabelFormKind { NewJob, AddFolder, ExportDs, } }
 
 impl FoloApp {
     crate::impl_fns! {
@@ -75,74 +71,17 @@ impl FoloApp {
         pub fn toggle_label_box(&mut self, image_id: String, index: usize, revision: String) => { let same = self.label.selected_box.as_ref().is_some_and(|s| s.image_id == image_id && s.index == index && s.revision == revision); self.label.selected_box = (!same).then_some(SelectedBox { image_id, index, revision }); };
         fn capture_label_return_focus(&self, openers: &[&'static str], w: &Window, cx: &Cx<'_>) -> Option<FocusHandle> => { let fh = w.focused(cx)?; openers.iter().any(|k| self.focus.borrow().get(*k).is_some_and(|h| h.id == fh.id)).then_some(fh) };
         fn restore_label_focus(&mut self, target: Option<FocusHandle>, fallback_key: &'static str, w: &mut Window, cx: &mut Cx<'_>) => { let fh = target.unwrap_or_else(|| self.fh(fallback_key, cx)); w.focus(&fh); self.verify_focus = Some(fh); cx.notify(); };
-    }
-
-    /// Ensures `label.selected_image` points to a valid image in the current filtered set (keeping
-    /// an image with unsaved local edits selected while it still exists in the job).
-    pub fn reconcile_selected_label_image(&mut self, job_id: &str) {
-        if let Some(dirty_id) = self.dirty_editor_image_id(job_id).map(str::to_string) {
-            self.label.selected_image = Some(dirty_id);
-            return;
-        }
-        let shown = self.current_filtered_label_images(job_id);
-        if shown.is_empty() {
-            (self.label.selected_image, self.label.selected_box) = (None, None);
-            return;
-        }
-        if !self.label.selected_image.as_deref().is_some_and(|sel| shown.iter().any(|im| im.id == sel)) {
-            self.label.selected_image = Some(shown[0].id.clone());
-            self.clear_box_selection();
-            (self.label.zoom, self.label.pan) = (1.0, (0., 0.));
-        }
-    }
-
-    crate::impl_fns! {
+        /// Ensures `label.selected_image` points to a valid image in the current filtered set (keeping
+        /// an image with unsaved local edits selected while it still exists in the job).
+        pub fn reconcile_selected_label_image(&mut self, job_id: &str) => { if let Some(dirty_id) = self.dirty_editor_image_id(job_id).map(str::to_string) { self.label.selected_image = Some(dirty_id); return; } let shown = self.current_filtered_label_images(job_id); if shown.is_empty() { (self.label.selected_image, self.label.selected_box) = (None, None); return; }; if !self.label.selected_image.as_deref().is_some_and(|sel| shown.iter().any(|im| im.id == sel)) { self.label.selected_image = Some(shown[0].id.clone()); self.clear_box_selection(); (self.label.zoom, self.label.pan) = (1.0, (0., 0.)); } };
         /// Selects a specific image in the review workspace, resetting box selection, draft, and zoom.
         pub fn select_label_image(&mut self, image_id: String, cx: &mut Cx<'_>) => { (self.label.pending_advance, self.label.editor.pending_switch) = (None, None); if self.label.selected_image.as_deref() != Some(image_id.as_str()) { self.label.selected_image = Some(image_id); self.clear_box_selection(); (self.label.zoom, self.label.pan, self.label.review_error, self.label.confirm_delete_image) = (1.0, (0., 0.), None, None); self.label.editor.clear_drag(); cx.notify(); } };
         /// Steps through the filtered images (`delta = -1` prev, `+1` next).
         pub fn step_label_image(&mut self, job_id: &str, delta: i32, cx: &mut Cx<'_>) => { let shown = self.current_filtered_label_images(job_id); if shown.is_empty() { return; } let cur = self .label .selected_image .as_deref() .and_then(|id| shown.iter().position(|im| im.id == id)) .unwrap_or(0); let next = (cur as i32 + delta).rem_euclid(shown.len() as i32) as usize; self.select_label_image(shown[next].id.clone(), cx); };
-    }
-
-    /// Return a clean, reviewed frame to the review queue without rewriting its boxes or source.
-    pub(crate) fn mark_label_not_reviewed(&mut self, job_id: &str, image_id: &str, cx: &mut Cx<'_>) {
-        let Some(im) = self.label_image_by_id(job_id, image_id) else { return };
-        if !im.reviewed
-            || im.status != LabelImageStatus::Labeled
-            || self.label_edit_blocked(job_id, im).is_some()
-            || self.label.editor.is_dirty()
-        {
-            return;
-        }
-        let req = UpdateLabelImage {
-            boxes: None,
-            reviewed: Some(false),
-            expect: Some(self.label.editor.expect_rev.clone()),
-        };
-        self.send_label_image_update(job_id, image_id, req, None, None, cx);
-    }
-
-    /// Save edits or approve an unreviewed image, then advance. Reviewed frames need no write.
-    pub fn approve_label_image(&mut self, job_id: &str, image_id: &str, cx: &mut Cx<'_>) {
-        let Some(im) = self.label_image_by_id(job_id, image_id) else { return };
-        if self.label_edit_blocked(job_id, im).is_some() {
-            return;
-        }
-        if self.label.editor.is_dirty_for(job_id, image_id) {
-            return self.save_label_edits(job_id, image_id, true, cx);
-        }
-        if im.status == LabelImageStatus::Labeled && im.reviewed {
-            return self.request_step_label_image(job_id, 1, cx);
-        }
-        let next_after = self.next_image_after(job_id, image_id);
-        let req = UpdateLabelImage {
-            boxes: (im.status != LabelImageStatus::Labeled).then(|| im.boxes.clone()),
-            reviewed: Some(true),
-            expect: Some(label_box_revision(&im.boxes)),
-        };
-        self.send_label_image_update(job_id, image_id, req, next_after, None, cx);
-    }
-
-    crate::impl_fns! {
+        /// Return a clean, reviewed frame to the review queue without rewriting its boxes or source.
+        pub(crate) fn mark_label_not_reviewed(&mut self, job_id: &str, image_id: &str, cx: &mut Cx<'_>) => { let Some(im) = self.label_image_by_id(job_id, image_id) else { return }; if !im.reviewed || im.status != LabelImageStatus::Labeled || self.label_edit_blocked(job_id, im).is_some() || self.label.editor.is_dirty() { return; } let req = UpdateLabelImage { boxes: None, reviewed: Some(false), expect: Some(self.label.editor.expect_rev.clone()), }; self.send_label_image_update(job_id, image_id, req, None, None, cx); };
+        /// Save edits or approve an unreviewed image, then advance. Reviewed frames need no write.
+        pub fn approve_label_image(&mut self, job_id: &str, image_id: &str, cx: &mut Cx<'_>) => { let Some(im) = self.label_image_by_id(job_id, image_id) else { return }; if self.label_edit_blocked(job_id, im).is_some() { return; }; if self.label.editor.is_dirty_for(job_id, image_id) { return self.save_label_edits(job_id, image_id, true, cx); }; if im.status == LabelImageStatus::Labeled && im.reviewed { return self.request_step_label_image(job_id, 1, cx); } let next_after = self.next_image_after(job_id, image_id); let req = UpdateLabelImage { boxes: (im.status != LabelImageStatus::Labeled).then(|| im.boxes.clone()), reviewed: Some(true), expect: Some(label_box_revision(&im.boxes)), }; self.send_label_image_update(job_id, image_id, req, next_after, None, cx); };
         fn begin_label_mutation(&mut self) -> u64 => { self.label.mutating = true; self.label.mutating_seq += 1; self.label.review_error = None; self.label.mutating_seq };
         fn end_label_mutation(&mut self, seq: u64) => if self.label.mutating_seq == seq { self.label.mutating = false; };
         pub(super) fn job_event_seq(&self, job_id: &str) -> u64 => self.label.job_event_seq.get(job_id).copied().unwrap_or(0);
@@ -252,29 +191,7 @@ impl FoloApp {
         );
     }
 
-    pub(super) fn on_label_image_removed(
-        &mut self,
-        job_id: &str,
-        image_id: &str,
-        next: Option<String>,
-        on_job: bool,
-    ) {
-        if let Some(list) = self.label.images.get_mut(job_id).and_then(|l| l.ready_mut()) {
-            list.retain(|i| i.id != image_id);
-        }
-        if self.label.editor.is_for(job_id, image_id) {
-            self.label.editor.reset();
-        }
-        if on_job {
-            if self.label.selected_image.as_deref() == Some(image_id) {
-                self.label.selected_image = next;
-                self.clear_box_selection();
-            } else if self.selected_box_is(image_id) {
-                self.clear_box_selection();
-            }
-            self.reconcile_selected_label_image(job_id);
-        }
-    }
+    crate::impl_fns! { pub(super) fn on_label_image_removed(&mut self, job_id: &str, image_id: &str, next: Option<String>, on_job: bool,) => { if let Some(list) = self.label.images.get_mut(job_id).and_then(|l| l.ready_mut()) { list.retain(|i| i.id != image_id); }; if self.label.editor.is_for(job_id, image_id) { self.label.editor.reset(); }; if on_job { if self.label.selected_image.as_deref() == Some(image_id) { self.label.selected_image = next; self.clear_box_selection(); } else if self.selected_box_is(image_id) { self.clear_box_selection(); } self.reconcile_selected_label_image(job_id); } }; }
 
     /// Removes an image from the labeling job (two-click confirmed).
     pub fn delete_label_image(&mut self, job_id: &str, image_id: &str, cx: &mut Cx<'_>) {
@@ -370,26 +287,8 @@ impl FoloApp {
         /// Stops an active agent labeling run on `job_id`.
         pub fn stop_label_run(&mut self, job_id: &str, cx: &mut Cx<'_>) => { let seen = self.job_event_seq(job_id); self.run_busy_job_op(job_id, cx, Backend::stop_labeling, move |this, _, r, cx| match r { Ok(job) => { this.upsert_label_job_if_fresh(job, seen); this.toast(Tone::Neutral, "Stopping labeling run", None, cx); } Err(e) if e.code == "label_job_not_active" => this.refresh_label_jobs(cx), Err(e) => this.toast_detail(Tone::Danger, "Couldn't stop labeling", e.message, cx), }); };
         pub(super) fn drop_label_job_cache(&mut self, job_id: &str) => { self.label.jobs_seq += 1; if let Some(list) = self.label.jobs.ready_mut() { list.retain(|j| j.id != job_id); } self.label.images.remove(job_id); self.label.logs.remove(job_id); self.label.logs_reqs.remove(job_id); self.label.pending_log_events.remove(job_id); };
-    }
-
-    /// Deletes a labeling job (two-click confirmed).
-    pub fn delete_label_job(&mut self, job_id: &str, cx: &mut Cx<'_>) {
-        if self.label.busy.contains(job_id) {
-            return;
-        }
-        self.label.confirm_delete_job = None;
-        let name = self.label_job_name(job_id);
-        self.run_busy_job_op(job_id, cx, Backend::delete_label_job, move |this, jid, r, cx| match r {
-            Ok(()) => {
-                this.label.removed.insert(jid.to_string());
-                this.drop_label_job_cache(jid);
-                if route_label(&this.route) == Some(jid) {
-                    this.route_pending = Some(Route::LabelJobs);
-                }
-                this.toast(Tone::Info, format!("Deleted {name}"), None, cx);
-            }
-            Err(e) => this.toast_detail(Tone::Danger, format!("Couldn't delete {name}"), e.message, cx),
-        });
+        /// Deletes a labeling job (two-click confirmed).
+        pub fn delete_label_job(&mut self, job_id: &str, cx: &mut Cx<'_>) => { if self.label.busy.contains(job_id) { return; } self.label.confirm_delete_job = None; let name = self.label_job_name(job_id); self.run_busy_job_op(job_id, cx, Backend::delete_label_job, move |this, jid, r, cx| match r { Ok(()) => { this.label.removed.insert(jid.to_string()); this.drop_label_job_cache(jid); if route_label(&this.route) == Some(jid) { this.route_pending = Some(Route::LabelJobs); } this.toast(Tone::Info, format!("Deleted {name}"), None, cx); } Err(e) => this.toast_detail(Tone::Danger, format!("Couldn't delete {name}"), e.message, cx), }); };
     }
 
     fn browse_label_folder(
@@ -426,35 +325,8 @@ impl FoloApp {
         .detach();
     }
 
-    fn fail_label_form(&mut self, kind: LabelFormKind, seq: u64, err: ApiError, cx: &mut Cx<'_>) {
-        let slot = match kind {
-            LabelFormKind::NewJob => self
-                .label
-                .new_job
-                .as_mut()
-                .filter(|f| f.seq == seq)
-                .map(|f| (&mut f.submitting, &mut f.error)),
-            LabelFormKind::AddFolder => self
-                .label
-                .add_folder
-                .as_mut()
-                .filter(|f| f.seq == seq)
-                .map(|f| (&mut f.submitting, &mut f.error)),
-            LabelFormKind::ExportDs => self
-                .label
-                .export_ds
-                .as_mut()
-                .filter(|f| f.seq == seq)
-                .map(|f| (&mut f.submitting, &mut f.error)),
-        };
-        if let Some((submitting, error)) = slot {
-            (*submitting, *error) = (false, Some(err));
-        } else {
-            self.toast(Tone::Danger, err.message, err.hint.map(Into::into), cx);
-        }
-    }
-
     crate::impl_fns! {
+        fn fail_label_form(&mut self, kind: LabelFormKind, seq: u64, err: ApiError, cx: &mut Cx<'_>) => { let slot = match kind { LabelFormKind::NewJob => self .label .new_job .as_mut() .filter(|f| f.seq == seq) .map(|f| (&mut f.submitting, &mut f.error)), LabelFormKind::AddFolder => self .label .add_folder .as_mut() .filter(|f| f.seq == seq) .map(|f| (&mut f.submitting, &mut f.error)), LabelFormKind::ExportDs => self .label .export_ds .as_mut() .filter(|f| f.seq == seq) .map(|f| (&mut f.submitting, &mut f.error)), }; if let Some((submitting, error)) = slot { (*submitting, *error) = (false, Some(err)); } else { self.toast(Tone::Danger, err.message, err.hint.map(Into::into), cx); } };
         fn begin_label_form(&mut self, openers: &[&'static str], placeholder: &'static str, initial: Option<String>, w: &mut Window, cx: &mut Cx<'_>,) -> (u64, Entity<TextInput>, Option<FocusHandle>) => { let ret = self.capture_label_return_focus(openers, w, cx); self.label.form_seq += 1; let input = cx.new(|cx| { let mut i = TextInput::new(placeholder, cx); if let Some(text) = initial { i.set_text(text, cx); } i }); w.focus(&input.read(cx).focus_handle(cx)); (self.label.form_seq, input, ret) };
         /// Open job details for an idle job. Keep the original values for a partial PUT.
         pub fn edit_label_job(&mut self, id: &str, window: &mut Window, cx: &mut Cx<'_>) => { let Some(job) = self.label_job_by_id(id).cloned() else { return }; if job.status.is_active() || self.label.editor.is_dirty() || self.label.new_job.is_some() { return; } self.label.add_folder = None; self.label.export_ds = None; self.label.confirm_delete_job = None; self.open_job_fields(Some(job), window, cx); };

@@ -14,73 +14,11 @@ crate::impl_fns! {
     pub(super) fn canonical_env(id: &str) -> ApiResult<&'static str> => { let l = id.trim().to_ascii_lowercase(); ENV_NAMES.iter().copied().find(|&n| n == l).ok_or_else(|| err("world_env_not_found", format!("Unknown world environment '{id}'"))) };
     pub(super) fn open_env(name: &str, resolution: [u32; 2], max_steps: u32) -> ApiResult<Box<dyn folo_data::world::Environment>> => create_env(name, EnvConfig { resolution, max_steps, ..EnvConfig::default() }).map_err(|e| err("internal", e.to_string()));
     pub(super) fn make_synth_id(name: &str, seq: u64) -> String => format!("wds_{:04x}", (hash(name) ^ seq) & 0xFFFF);
+    pub(super) fn env_catalog() -> Vec<WorldEnvInfo> => [ ("arena", "Arena", "2D physics arena with a controllable player disc, elastic bouncing shapes, static obstacles, and collectible stars."), ("breakout", "Breakout", "Arcade brick-breaker with a controllable paddle, swept ball-brick collisions, and a persistent 4x6 brick grid."), ("drive", "Drive", "Top-down driving on a winding closed track with continuous steering and throttle, checkpoint gates, and a patrolling hazard."), ] .into_iter() .map(|(id, name, description)| { let env = open_env(id, [DEFAULT_ENV_RES, DEFAULT_ENV_RES], DEFAULT_ENV_STEPS).expect("built-in world env"); WorldEnvInfo { id: id.into(), name: name.into(), description: description.into(), default_resolution: DEFAULT_ENV_RES, fps: env.fps(), action_space: action_space_to_api(&env.action_space()), default_steps: DEFAULT_ENV_STEPS, } }) .collect();
+    pub(super) fn make_eval_report(psnr_1: f32, ssim_1: f32, delta_psnr: f32, acs_acc: f32, acs_div: f32, horizon: u32, step_ms: f64,) -> WorldEvalReport => { let rollout = [1u32, 2, 4, 8] .into_iter() .filter(|&h| h <= horizon.max(1)) .map(|h| { let decay = (h - 1) as f32; let psnr = (psnr_1 - decay * 1.15).max(16.0); let ssim = (ssim_1 - decay * 0.028).clamp(0.45, 0.99); let mse = 10.0f32.powf(-psnr / 10.0); let delta_l1 = (0.018 + decay * 0.008).min(0.25); WorldHorizonMetric { horizon: h, psnr: Some(psnr), ssim, mse, delta_l1 } }) .collect(); WorldEvalReport { psnr_1step: Some(psnr_1), ssim_1step: ssim_1, copy_last_delta_psnr: Some(delta_psnr), acs_acc, acs_div, rollout, step_ms, fps: 1000.0 / step_ms.max(0.1), reward_mae: Some(0.042), done_f1: Some(0.96), } };
 }
 
-pub(super) fn env_catalog() -> Vec<WorldEnvInfo> {
-    [
-        ("arena", "Arena", "2D physics arena with a controllable player disc, elastic bouncing shapes, static obstacles, and collectible stars."),
-        ("breakout", "Breakout", "Arcade brick-breaker with a controllable paddle, swept ball-brick collisions, and a persistent 4x6 brick grid."),
-        ("drive", "Drive", "Top-down driving on a winding closed track with continuous steering and throttle, checkpoint gates, and a patrolling hazard."),
-    ]
-    .into_iter()
-    .map(|(id, name, description)| {
-        let env = open_env(id, [DEFAULT_ENV_RES, DEFAULT_ENV_RES], DEFAULT_ENV_STEPS).expect("built-in world env");
-        WorldEnvInfo {
-            id: id.into(),
-            name: name.into(),
-            description: description.into(),
-            default_resolution: DEFAULT_ENV_RES,
-            fps: env.fps(),
-            action_space: action_space_to_api(&env.action_space()),
-            default_steps: DEFAULT_ENV_STEPS,
-        }
-    })
-    .collect()
-}
-
-pub(super) fn make_eval_report(
-    psnr_1: f32,
-    ssim_1: f32,
-    delta_psnr: f32,
-    acs_acc: f32,
-    acs_div: f32,
-    horizon: u32,
-    step_ms: f64,
-) -> WorldEvalReport {
-    let rollout = [1u32, 2, 4, 8]
-        .into_iter()
-        .filter(|&h| h <= horizon.max(1))
-        .map(|h| {
-            let decay = (h - 1) as f32;
-            let psnr = (psnr_1 - decay * 1.15).max(16.0);
-            let ssim = (ssim_1 - decay * 0.028).clamp(0.45, 0.99);
-            let mse = 10.0f32.powf(-psnr / 10.0);
-            let delta_l1 = (0.018 + decay * 0.008).min(0.25);
-            WorldHorizonMetric { horizon: h, psnr: Some(psnr), ssim, mse, delta_l1 }
-        })
-        .collect();
-    WorldEvalReport {
-        psnr_1step: Some(psnr_1),
-        ssim_1step: ssim_1,
-        copy_last_delta_psnr: Some(delta_psnr),
-        acs_acc,
-        acs_div,
-        rollout,
-        step_ms,
-        fps: 1000.0 / step_ms.max(0.1),
-        reward_mae: Some(0.042),
-        done_f1: Some(0.96),
-    }
-}
-
-#[derive(Clone)]
-pub(super) struct MockWorldDataset {
-    pub(super) meta: WorldDataset,
-    pub(super) stats: WorldDatasetStats,
-    pub(super) env_name: String,
-    pub(super) steps_per_ep: u32,
-    pub(super) seed: u64,
-}
+crate::pub_structs! { #[derive(Clone)] pub(super) struct MockWorldDataset { pub(super) meta: WorldDataset, pub(super) stats: WorldDatasetStats, pub(super) env_name: String, pub(super) steps_per_ep: u32, pub(super) seed: u64, } }
 
 impl MockWorldDataset {
     #[allow(clippy::too_many_arguments)]
