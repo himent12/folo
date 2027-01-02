@@ -429,15 +429,11 @@ mod tests {
 
     use super::*;
 
-    fn health_ok_response() -> String {
-        let body = r#"{ "status": "ok", "version": "0.1.0", "mock": false }"#;
-        format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-            body.len()
-        )
+    fn health_ok_response() -> Vec<u8> {
+        super::super::tests::ok_json(r#"{ "status": "ok", "version": "0.1.0", "mock": false }"#)
     }
 
-    fn serve(listener: &TcpListener, answer: &str, stop: &AtomicBool) -> usize {
+    fn serve(listener: &TcpListener, answer: &[u8], stop: &AtomicBool) -> usize {
         listener.set_nonblocking(true).unwrap();
         let mut asked = 0;
         while !stop.load(Ordering::SeqCst) {
@@ -449,7 +445,7 @@ mod tests {
             sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             if sock.read(&mut [0u8; 4096]).unwrap_or(0) > 0 {
                 asked += 1;
-                let _ = sock.write_all(answer.as_bytes());
+                let _ = sock.write_all(answer);
             }
         }
         asked
@@ -460,9 +456,8 @@ mod tests {
         let (redirects, health) =
             (TcpListener::bind("127.0.0.1:0").unwrap(), TcpListener::bind("127.0.0.1:0").unwrap());
         let (from, to) = (redirects.local_addr().unwrap(), health.local_addr().unwrap());
-        let moved = format!(
-            "HTTP/1.1 302 Found\r\nlocation: http://{to}/api/health\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
-        );
+        let moved =
+            super::super::tests::http_resp("302 Found", &format!("location: http://{to}/api/health\r\n"), "");
         let (ok, stop) = (health_ok_response(), AtomicBool::new(false));
         struct Stop<'a>(&'a AtomicBool);
         impl Drop for Stop<'_> {
@@ -560,7 +555,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_server_whose_queue_the_check_filled_is_still_found() {
-        let health = health_ok_response().into_bytes();
+        let health = health_ok_response();
         let spawn_once = |listener: TcpListener| {
             let (tx, rx) = channel();
             let reply = health.clone();

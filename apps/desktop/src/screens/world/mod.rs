@@ -85,16 +85,17 @@ pub(super) fn world_kpi_row(t: &Theme, items: &[(&str, String, &str)]) -> Div {
 
 pub(super) fn world_horizon_rows(t: &Theme, rollout: &[WorldHorizonMetric]) -> (Div, Vec<Div>) {
     let w = space::S_16 * 1.5;
-    let head = dense_table_row(t, space::S_3)
-        .pair(
-            fixed_cell(w, crate::screens::th(t, "Horizon")),
-            right_cell(w, crate::screens::th(t, "PSNR (dB)")),
-        )
-        .trio(
-            right_cell(w, crate::screens::th(t, "SSIM")),
-            right_cell(w, crate::screens::th(t, "MSE")),
-            right_cell(w, crate::screens::th(t, "Δ L1")),
-        );
+    let head = dense_th_row(
+        t,
+        space::S_3,
+        &[
+            ("Horizon", w, false),
+            ("PSNR (dB)", w, true),
+            ("SSIM", w, true),
+            ("MSE", w, true),
+            ("Δ L1", w, true),
+        ],
+    );
     let rows = rollout
         .iter()
         .map(|h| {

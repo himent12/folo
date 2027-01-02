@@ -43,15 +43,18 @@ pub struct CloudState {
     pub reveal_instance: Option<String>,
 }
 
-pub struct ConnectForm {
-    pub id: u64,
+crate::struct_defaults! {
+/// State for the Connect cloud provider dialog.
+pub struct ConnectForm => fn new(id: u64, name: Entity<TextInput>) {
+    pub id: u64 = id,
     pub provider: usize,
     pub fields: Vec<Entity<TextInput>>,
-    pub name: Entity<TextInput>,
+    pub name: Entity<TextInput> = name,
     /// The public Colab login example is expanded.
     pub show_command: bool,
     pub submitting: bool,
     pub error: Option<ConnectError>,
+}
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -60,10 +63,13 @@ pub enum ConnectError {
     Dialog(ApiError),
 }
 
-pub struct Confirm {
-    pub id: String,
+crate::struct_defaults! {
+/// Confirmation dialog state for disconnecting a cloud provider or terminating an instance.
+pub struct Confirm => fn new(id: String) {
+    pub id: String = id,
     pub busy: bool,
     pub error: Option<ApiError>,
+}
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -432,15 +438,7 @@ impl FoloApp {
         self.remember_focus(window, cx);
         self.cloud.connect_seq += 1;
         let name = cx.new(|cx| TextInput::new("", cx));
-        self.cloud.connect = Some(ConnectForm {
-            id: self.cloud.connect_seq,
-            provider: 0,
-            fields: Vec::new(),
-            name,
-            show_command: false,
-            submitting: false,
-            error: None,
-        });
+        self.cloud.connect = Some(ConnectForm::new(self.cloud.connect_seq, name));
         self.set_connect_provider(0, cx);
         if let Some(first) = self.cloud.connect.as_ref().and_then(|f| f.fields.first()) {
             window.focus(&first.read(cx).focus_handle(cx));
@@ -535,7 +533,7 @@ impl FoloApp {
         cx: &mut Cx<'_>,
     ) {
         self.remember_focus(w, cx);
-        *slot(&mut self.cloud) = Some(Confirm { id, busy: false, error: None });
+        *slot(&mut self.cloud) = Some(Confirm::new(id));
         w.focus(&self.fh(cancel_key, cx));
         cx.notify();
     }

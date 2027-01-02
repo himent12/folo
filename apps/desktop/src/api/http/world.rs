@@ -13,9 +13,8 @@ pub(super) fn episodes_path(id: &str, split: Option<Split>, offset: u64, limit: 
 
 #[cfg(test)]
 mod tests {
-    use super::super::{
-        HttpBackend,
-        tests::{assert_api, canned_server, json, no_content, ok_json, png_resp, req_body_json},
+    use super::super::tests::{
+        assert_api, canned_api, json, no_content, ok_json, png_resp, recv_json, req_body_json,
     };
     use crate::api::*;
 
@@ -45,7 +44,7 @@ mod tests {
         );
         let fake_png = b"\x89PNG\r\n\x1a\nFAKE";
 
-        let (url, reqs) = canned_server(vec![
+        let (api, reqs) = canned_api(vec![
             ok_json(&format!(r#"{{"envs":[{env_j}]}}"#)),
             ok_json(&format!(r#"{{"datasets":[{ds_j}]}}"#)),
             ok_json(ds_j),
@@ -76,7 +75,6 @@ mod tests {
             png_resp(fake_png),
             no_content(),
         ]);
-        let api = HttpBackend::new(&url);
 
         assert_eq!(api.world_envs().unwrap().envs.len(), 1);
         assert_api(&reqs, "GET", "/world/envs");
@@ -115,11 +113,7 @@ mod tests {
         assert_eq!(api.world_run("wrun_1").unwrap().epoch, 2);
         assert_api(&reqs, "GET", "/world/runs/wrun_1");
         assert_eq!(api.world_create_run(&base_cfg()).unwrap().id, "wrun_1");
-        let raw_create = reqs.recv().unwrap();
-        assert!(
-            raw_create.starts_with("POST /api/world/runs HTTP/1.1")
-                && req_body_json(raw_create)["amp"] == false
-        );
+        assert_eq!(recv_json(&reqs, "POST /api/world/runs HTTP/1.1")["amp"], false);
         assert_eq!(api.world_stop_run("wrun_1").unwrap().status, RunStatus::Stopped);
         assert_api(&reqs, "POST", "/world/runs/wrun_1/stop");
         assert!(api.world_run_metrics("wrun_1").unwrap().epochs.is_empty());
@@ -207,8 +201,7 @@ mod tests {
             r#"{{"id":"wrun_wide","name":"wide-s","status":"running","config":{cfg_j},"created":"2026-11-08T06:00:00Z","started":"2026-11-08T06:00:01Z","finished":null,"epoch":5,"epochs":25,"step":20,"steps_per_epoch":4,"eta_s":40.0,"best":null,"device":"RTX 4090 at RunPod","model_id":null,"error":null,"error_code":null,"queue_position":null,"dataset_name":"arena-64","has_checkpoint":true,"has_best":true,"cloud":{{"connection_id":"cc_4d2a","provider":"runpod","offer":{{"id":"o_4090","gpu":"RTX 4090","gpu_count":1,"vram_bytes":25769803776,"price_per_hour":0.69,"availability":"high"}},"instance_id":"inst_1","phase":"training","max_hours":6.0}}}}"#
         );
         let sess_j = r#"{"id":"ws_wide","model_id":"wm_wide","arch":"folo-world-s","resolution":128,"width":128,"height":72,"memory_channels":32,"latent_space":true,"action_space":{"kind":"discrete","names":["Stay","Up"]},"denoise_steps":4,"solver":"midpoint","step":0,"created":"2026-11-08T07:00:00Z","frame":{"index":0,"width":128,"height":72,"url":"/api/world/sessions/ws_wide/frames/0","png_base64":null}}"#;
-        let (url, reqs) = canned_server(vec![json("201 Created", &run_j), json("201 Created", sess_j)]);
-        let api = HttpBackend::new(&url);
+        let (api, reqs) = canned_api(vec![json("201 Created", &run_j), json("201 Created", sess_j)]);
 
         let cfg: WorldTrainConfig = serde_json::from_str(cfg_j).unwrap();
         let run = api.world_create_run(&cfg).unwrap();

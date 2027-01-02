@@ -69,10 +69,6 @@ impl WorldSpyBackend {
     }
 }
 
-pub(super) fn open_world(w: f32, h: f32) -> AppHarness {
-    AppHarness::keys_on(w, h, Mode::Dark, Route::World)
-}
-
 impl AppHarness {
     /// Change the active tab and settle its data and layout.
     pub(super) fn world_tab(&mut self, tab: WorldTab) {
@@ -91,6 +87,17 @@ impl FoloApp {
     }
 }
 
+crate::impl_fns! {
+    pub(super) fn open_world(w: f32, h: f32) -> AppHarness => AppHarness::keys_on(w, h, Mode::Dark, Route::World);
+    pub(super) fn sess_req(model_id: &str, format: WorldStepFormat) -> CreateWorldSession => CreateWorldSession {
+        model_id: model_id.into(), run_id: None, checkpoint: None,
+        init: WorldSessionInit::EnvSeed { env: "arena".into(), seed: 7 },
+        denoise_steps: Some(4), solver: Some(WorldOdeSolver::Euler), seed: 7, format,
+    };
+    pub(super) fn step_req(action: WorldAction, denoise_steps: Option<u32>, solver: Option<WorldOdeSolver>, format: WorldStepFormat) -> WorldStepRequest =>
+        WorldStepRequest { action, steps: 1, denoise_steps, solver, format };
+}
+
 pub(super) fn open_world_spy(amp: bool, tab: WorldTab) -> (Arc<WorldSpyBackend>, AppHarness) {
     let api = WorldSpyBackend::new(amp);
     let mut h = AppHarness::open_api_keys(api.clone(), 1280., 800., Mode::Dark);
@@ -99,28 +106,6 @@ pub(super) fn open_world_spy(amp: bool, tab: WorldTab) -> (Arc<WorldSpyBackend>,
         h.world_tab(tab);
     }
     (api, h)
-}
-
-pub(super) fn sess_req(model_id: &str, format: WorldStepFormat) -> CreateWorldSession {
-    CreateWorldSession {
-        model_id: model_id.into(),
-        run_id: None,
-        checkpoint: None,
-        init: WorldSessionInit::EnvSeed { env: "arena".into(), seed: 7 },
-        denoise_steps: Some(4),
-        solver: Some(WorldOdeSolver::Euler),
-        seed: 7,
-        format,
-    }
-}
-
-pub(super) fn step_req(
-    action: WorldAction,
-    denoise_steps: Option<u32>,
-    solver: Option<WorldOdeSolver>,
-    format: WorldStepFormat,
-) -> WorldStepRequest {
-    WorldStepRequest { action, steps: 1, denoise_steps, solver, format }
 }
 
 impl Backend for WorldSpyBackend {

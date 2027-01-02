@@ -136,15 +136,18 @@ pub fn parse_images(s: &str) -> Option<u64> {
     parse_grouped_u64(s, 1, 100_000)
 }
 
-pub struct SynthForm {
-    pub id: u64,
-    pub name: Entity<TextInput>,
-    pub images: Entity<TextInput>,
-    pub imgsz: usize,
+crate::struct_defaults! {
+/// State for the Generate synthetic dataset dialog.
+pub struct SynthForm => pub(super) fn new(id: u64, name: Entity<TextInput>, images: Entity<TextInput>) {
+    pub id: u64 = id,
+    pub name: Entity<TextInput> = name,
+    pub images: Entity<TextInput> = images,
+    pub imgsz: usize = 1,
     pub classes: usize,
     pub submitting: bool,
     pub sent_name: String,
     pub error: Option<ApiError>,
+}
 }
 
 /// Validation message for a typed run name.

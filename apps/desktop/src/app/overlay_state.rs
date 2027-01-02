@@ -71,11 +71,12 @@ pub struct SampleSnapshot {
     pub samples: Vec<Sample>,
 }
 
+crate::struct_defaults! {
 /// Full-screen image inspector state over a dataset grid or run validation sample.
-pub struct Inspector {
-    pub dataset: String,
-    pub index: usize,
-    pub zoom: f32,
+pub struct Inspector => pub(crate) fn new(dataset: String, index: usize) {
+    pub dataset: String = dataset,
+    pub index: usize = index,
+    pub zoom: f32 = 1.0,
     pub pan: (f32, f32),
     pub drag_from: Option<(folo_ui::Point<Pixels>, (f32, f32))>,
     pub hover_box: Option<usize>,
@@ -83,12 +84,13 @@ pub struct Inspector {
     /// Whether the shortcut list is expanded in a short window.
     pub shortcuts_open: bool,
     pub focused_box: Option<usize>,
-    pub boxes: bool,
-    pub labels: bool,
+    pub boxes: bool = true,
+    pub labels: bool = true,
     pub want: Option<String>,
     pub shown: Option<(String, Option<u32>, bool, String, crate::screens::datasets::ImageSort, usize)>,
     pub sample: Option<(String, SampleView)>,
     pub sample_snapshot: Option<SampleSnapshot>,
+}
 }
 
 pub struct PlayImage {
@@ -346,23 +348,7 @@ impl FoloApp {
     pub fn open_inspector(&mut self, dataset: String, index: usize, w: &mut Window, cx: &mut Cx<'_>) {
         self.ds_scroll_anchor = None;
         self.close_menus();
-        self.inspector = Some(Inspector {
-            dataset,
-            index,
-            zoom: 1.0,
-            pan: (0., 0.),
-            drag_from: None,
-            hover_box: None,
-            hover_from_stage: false,
-            focused_box: None,
-            boxes: true,
-            labels: true,
-            want: None,
-            shown: None,
-            sample: None,
-            sample_snapshot: None,
-            shortcuts_open: false,
-        });
+        self.inspector = Some(Inspector::new(dataset, index));
         self.inspector_return = w.focused(cx);
         w.focus(&self.inspector_focus);
         cx.notify();

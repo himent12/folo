@@ -17,42 +17,29 @@ use crate::store::{ImageCache, ImgKey, ImgKind, ImgSlot, Load, LoadQueue};
 const DS: &str = "ds_3b91";
 const MAX: usize = LoadQueue::<()>::MAX_IN_FLIGHT;
 
-fn key(i: usize) -> ImgKey {
-    ImgKey { dataset: DS.into(), image: format!("img_{:05}", i + 1), kind: ImgKind::Thumb }
-}
-fn img_key(im: &str, kind: ImgKind) -> ImgKey {
-    ImgKey { dataset: DS.into(), image: im.into(), kind }
-}
-fn bad_resp() -> ApiError {
-    api_err("bad_response", "cut off")
-}
-fn ask_for(t: &mut FoloApp, tiles: usize, fetched: &Arc<Mutex<Vec<usize>>>, cx: &mut Context<FoloApp>) {
-    for i in 0..tiles {
+crate::impl_fns! {
+    fn key(i: usize) -> ImgKey => ImgKey { dataset: DS.into(), image: format!("img_{:05}", i + 1), kind: ImgKind::Thumb };
+    fn img_key(im: &str, kind: ImgKind) -> ImgKey => ImgKey { dataset: DS.into(), image: im.into(), kind };
+    fn bad_resp() -> ApiError => api_err("bad_response", "cut off");
+    fn ask_for(t: &mut FoloApp, tiles: usize, fetched: &Arc<Mutex<Vec<usize>>>, cx: &mut Context<FoloApp>) => for i in 0..tiles {
         let (k, log) = (key(i), fetched.clone());
         assert!(t.store.images_px.begin(&k));
-        t.load_cached_image(
-            k,
-            move |_| {
-                log.lock().unwrap().push(i);
-                Ok(ImageData::Rgba { width: 1, height: 1, pixels: vec![0; 4] })
-            },
-            cx,
-        );
-    }
+        t.load_cached_image(k, move |_| { log.lock().unwrap().push(i); Ok(ImageData::Rgba { width: 1, height: 1, pixels: vec![0; 4] }) }, cx);
+    };
+    fn slot(t: &FoloApp, i: usize) -> &'static str => t.slot_state(&key(i));
 }
+
 fn fail(t: &mut FoloApp, i: usize, e: ApiError, cx: &mut Context<FoloApp>) {
     assert!(t.store.images_px.begin(&key(i)));
     t.load_cached_image(key(i), move |_| Err(e), cx);
 }
+
 fn draw(t: &mut FoloApp, ids: &[usize], cx: &mut Context<FoloApp>) -> usize {
     let before = t.store.image_queue.started.len();
     for &i in ids {
         assert!(t.image(DS, &key(i).image, ImgKind::Thumb, cx).is_none());
     }
     t.store.image_queue.started.len() - before
-}
-fn slot(t: &FoloApp, i: usize) -> &'static str {
-    t.slot_state(&key(i))
 }
 
 #[test]

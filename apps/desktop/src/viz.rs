@@ -9,13 +9,15 @@ use folo_ui::{
 
 use crate::theme::{SANS, Theme, alpha, tokens, ty};
 
+crate::struct_defaults! {
+/// Detection or ground-truth bounding box rendered on an image canvas.
 #[derive(Clone, Debug)]
-pub struct DrawBox {
-    pub class: u32,
-    pub x1: f32,
-    pub y1: f32,
-    pub x2: f32,
-    pub y2: f32,
+pub struct DrawBox => pub fn new(class: u32, x1: f32, y1: f32, x2: f32, y2: f32) {
+    pub class: u32 = class,
+    pub x1: f32 = x1,
+    pub y1: f32 = y1,
+    pub x2: f32 = x2,
+    pub y2: f32 = y2,
     pub label: Option<SharedString>,
     pub score: Option<f32>,
     /// Ground truth drawn as a thin dashed outline without a label chip.
@@ -25,23 +27,6 @@ pub struct DrawBox {
     /// Shared-chip group: only the first eligible box placed receives a chip.
     pub one_of: bool,
 }
-
-impl DrawBox {
-    pub fn new(class: u32, x1: f32, y1: f32, x2: f32, y2: f32) -> Self {
-        Self {
-            class,
-            x1,
-            y1,
-            x2,
-            y2,
-            label: None,
-            score: None,
-            truth: false,
-            highlight: false,
-            dim: false,
-            one_of: false,
-        }
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

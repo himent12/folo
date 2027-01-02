@@ -78,13 +78,13 @@ impl FoloApp {
         state.dataset = id.clone();
         state.offset = offset;
         state.page = Load::Loading;
-        let (epoch, seq) = (self.world.epoch, state.sequence);
-        self.fetch(
+        let seq = state.sequence;
+        self.fetch_world(
             cx,
             move |api| api.world_episodes(&id, None, offset, PAGE_SIZE),
             move |app, result, cx| {
                 let state = &mut app.world.inspector;
-                if app.world.epoch != epoch || state.sequence != seq {
+                if state.sequence != seq {
                     return;
                 }
                 state.page = result.into();
@@ -110,8 +110,8 @@ impl FoloApp {
         state.index = 0;
         state.detail = Load::Loading;
         state.sequence += 1;
-        let (epoch, seq) = (self.world.epoch, state.sequence);
-        self.fetch(
+        let seq = state.sequence;
+        self.fetch_world(
             cx,
             move |api| {
                 let detail = api.world_episode(&dataset, &id)?;
@@ -121,7 +121,7 @@ impl FoloApp {
                 Ok(detail)
             },
             move |app, result, cx| {
-                if app.world.epoch != epoch || app.world.inspector.sequence != seq {
+                if app.world.inspector.sequence != seq {
                     return;
                 }
                 app.world.inspector.set_detail(result.into());
@@ -146,8 +146,8 @@ impl FoloApp {
         let (dataset, id) = (detail.dataset_id.clone(), detail.id.clone());
         state.release(cx);
         state.frame = Load::Loading;
-        let (epoch, seq) = (self.world.epoch, state.sequence);
-        self.fetch(
+        let seq = state.sequence;
+        self.fetch_world(
             cx,
             move |api| {
                 let raw = api.world_episode_frame(&dataset, &id, index)?;
@@ -156,7 +156,7 @@ impl FoloApp {
             },
             move |app, result, cx| {
                 let state = &mut app.world.inspector;
-                if app.world.epoch != epoch || state.sequence != seq {
+                if state.sequence != seq {
                     return;
                 }
                 if index != state.index {

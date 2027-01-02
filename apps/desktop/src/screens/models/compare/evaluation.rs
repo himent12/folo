@@ -34,10 +34,9 @@ pub(super) struct Evaluation {
 }
 
 fn dataset_id<'a>(store: &'a Store, model: &Model) -> Option<&'a str> {
-    if matches!(model.source, Some(ModelSource::Published | ModelSource::File)) {
-        return None;
-    }
-    Some(&store.run(model.run_id.as_deref()?)?.config.dataset_id)
+    (!matches!(model.source, Some(ModelSource::Published | ModelSource::File)))
+        .then(|| store.run(model.run_id.as_deref()?).map(|r| r.config.dataset_id.as_str()))
+        .flatten()
 }
 
 fn evaluate(api: &dyn Backend, id: &str, dataset: Option<&str>, demo: bool) -> ApiResult<Evaluation> {
@@ -60,31 +59,22 @@ fn evaluate(api: &dyn Backend, id: &str, dataset: Option<&str>, demo: bool) -> A
 }
 
 impl ModelCompareState {
-    /// Forget reports on navigation or explicit refresh. Outstanding callbacks are keyed by
-    /// monotonically increasing tickets so a rapid return cannot adopt an older response.
-    pub(crate) fn clear_reports(&mut self) {
-        self.reads.clear();
+    crate::impl_fns! {
+        /// Forget reports on navigation or explicit refresh. Outstanding callbacks are keyed by
+        /// monotonically increasing tickets so a rapid return cannot adopt an older response.
+        pub(crate) fn clear_reports(&mut self) => self.reads.clear();
+        /// Let the next render recover requests interrupted by a lost connection.
+        pub(crate) fn forget_unreachable(&mut self) =>
+            self.reads.retain(|_, read| read.reply.error().is_none_or(|e| e.code != "server_unreachable"));
+        pub(super) fn reply(&self, id: &str) -> Option<&Load<Evaluation>> => self.reads.get(id).map(|read| &read.reply);
+        pub(super) fn pending(&self) -> bool => self.ids.iter().any(|id| self.reply(id).is_none_or(Load::is_loading));
     }
 
-    /// Let the next render recover requests interrupted by a lost connection.
-    pub(crate) fn forget_unreachable(&mut self) {
-        self.reads.retain(|_, read| read.reply.error().is_none_or(|e| e.code != "server_unreachable"));
-    }
-
-    pub(super) fn reply(&self, id: &str) -> Option<&Load<Evaluation>> {
-        self.reads.get(id).map(|read| &read.reply)
-    }
-
-    pub(super) fn pending(&self) -> bool {
-        self.ids.iter().any(|id| self.reply(id).is_none_or(Load::is_loading))
-    }
-
+    // Adding or replacing a model refreshes its peers. Reordering the same group or removing a candidate preserves the remaining evaluations.
     fn keep_selection(&mut self, store: &Store, models: &[Model]) -> bool {
         self.reads.retain(|_, read| {
             models.iter().any(|m| m == &read.model && dataset_id(store, m) == read.dataset_id.as_deref())
         });
-        // Adding or replacing a model refreshes its peers. Reordering the same group or
-        // removing a candidate preserves the remaining evaluations.
         self.reads.len() != models.len()
     }
 }
@@ -93,10 +83,13 @@ impl FoloApp {
     pub(super) fn ensure_comparison(&mut self, models: &[Model], cx: &mut Cx<'_>) {
         if models.len() < 2 {
             self.model_compare.clear_reports();
-        } else if self.model_compare.keep_selection(&self.store, models) {
-            for model in models {
-                self.read_comparison(model, cx);
-            }
+            return;
+        }
+        if !self.model_compare.keep_selection(&self.store, models) {
+            return;
+        }
+        for model in models {
+            self.read_comparison(model, cx);
         }
     }
 

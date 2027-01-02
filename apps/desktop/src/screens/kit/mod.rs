@@ -8,11 +8,11 @@ pub use ui::*;
 pub mod prelude {
     pub use super::{
         ClickBgExt, El, S, SelOpts, Str, action_cell, class_name, col, compare_chip_frame,
-        danger_retry_panel, dense_table_panel, dense_table_row, ell_sm, empty_panel, error_note, fit_cols,
-        fmt_pair, form_field, hbetween, hrow, hstack, hwrap, loading_panel, mono_sm, muted_wrap, nbsp_count,
-        panel_col, panel_sub, passing_anchor, right_tnum, row, selectable_row, sm, sm_tnum, sm_wrap,
-        table_head, text_box, titled_loading_panel, tnum_cell, toned_empty_panel, vstack, w_fix, xs, xs_tnum,
-        xs_wrap,
+        danger_retry_panel, dense_table_panel, dense_table_row, dense_th_row, ell_sm, empty_panel,
+        error_note, fit_cols, fmt_pair, form_field, hbetween, hrow, hstack, hwrap, loading_panel, mono_sm,
+        muted_wrap, nbsp_count, panel_col, panel_sub, passing_anchor, right_tnum, row, selectable_row, sm,
+        sm_tnum, sm_wrap, table_head, th_cells, titled_loading_panel, tnum_cell, toned_empty_panel, vstack,
+        w_fix, xs, xs_tnum, xs_wrap,
     };
     pub(crate) use super::{RowKeys, elems};
     pub(crate) use crate::app::Cx;
@@ -176,6 +176,20 @@ pub fn fit_cols<const N: usize>(
         ok
     })
 }
+/// Appends column headers to `row` (`w == 0.` flexes, `right` right-aligns, else left-aligns).
+pub fn th_cells(row: Div, t: &Theme, cols: &[(&str, f32, bool)]) -> Div {
+    row.children(cols.iter().map(|&(label, w, right)| {
+        let h = crate::screens::th(t, label);
+        if w == 0. {
+            flex_cell(h)
+        } else if right {
+            right_cell(w, h)
+        } else {
+            fixed_cell(w, h)
+        }
+    }))
+}
+
 crate::impl_fns! {
     /// Inset monospace command box shared by CLI builders.
     pub fn cli_code_box(t: &Theme, cmd: impl Str, pad_x: f32, pad_y: f32) -> Div => div().pad_xy(pad_x, pad_y).surface_box(t.bg_inset, t.line_subtle, radius::MD).child(mono_sm(t.text_primary, cmd).wrap());
@@ -183,6 +197,8 @@ crate::impl_fns! {
     pub fn form_field(t: &Theme, label: &'static str, control: impl IntoElement) -> Div => vstack(space::S_1).pair(text(ty::SM, t.text_secondary).med().child(label), control);
     /// Dense header or data row aligned with inset, rounded rows.
     pub fn dense_table_row(t: &Theme, gap: f32) -> Div => hstack(gap).h(px(size::ROW_DENSE)).mx(px(space::S_1)).px(px(space::S_3)).rule_b(t);
+    /// Dense table header row populated from `(label, width, right_aligned)` column specs.
+    pub fn dense_th_row(t: &Theme, gap: f32, cols: &[(&str, f32, bool)]) -> Div => th_cells(dense_table_row(t, gap), t, cols);
     /// Selected rows keep their highlight on hover and press.
     pub fn selectable_row(t: &Theme, gap: f32, key: String, selected: bool) -> S => { let row = hstack(gap).id(key).h(px(size::ROW)).mx(px(space::S_1)).px(px(space::S_3)).rounded(px(radius::MD)); if selected { row.bg(t.bg_selected).cursor_pointer() } else { row.click_bg(t) } };
     /// Reserve a minimum width for actions without clipping their labels.

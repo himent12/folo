@@ -166,7 +166,7 @@ impl FoloApp {
         }
     }
 
-    fn fetch_world<T: Send + 'static>(
+    pub(super) fn fetch_world<T: Send + 'static>(
         &mut self,
         cx: &mut Cx<'_>,
         call: impl FnOnce(&dyn Backend) -> ApiResult<T> + Send + 'static,

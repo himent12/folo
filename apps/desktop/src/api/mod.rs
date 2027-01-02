@@ -117,20 +117,16 @@ pub struct CreateGeneratedBench {
     pub plan: Option<BenchPlan>,
 }
 
+crate::struct_defaults! {
 /// Options for `POST /api/models/{id}/export` (`folo-f16` or `onnx` with switches).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ModelExportOptions {
-    pub format: &'static str,
+pub struct ModelExportOptions => pub fn plain(format: &'static str) {
+    pub format: &'static str = format,
     pub decode: bool,
     pub dynamic_batch: bool,
     pub dynamic_hw: bool,
     pub half: bool,
 }
-
-impl ModelExportOptions {
-    pub fn plain(format: &'static str) -> Self {
-        Self { format, decode: false, dynamic_batch: false, dynamic_hw: false, half: false }
-    }
 }
 
 macro_rules! unsupported_methods {

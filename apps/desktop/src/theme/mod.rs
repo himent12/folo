@@ -193,22 +193,14 @@ impl From<Mode> for ModePref {
     }
 }
 
+crate::struct_defaults! {
 /// Stored user theme preference: mode and per-mode theme ids (unknown ids stay stored).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThemePrefs {
-    pub mode: ModePref,
-    pub dark: String,
-    pub light: String,
+    pub mode: ModePref = ModePref::Dark,
+    pub dark: String = Mode::Dark.default_theme().into(),
+    pub light: String = Mode::Light.default_theme().into(),
 }
-
-impl Default for ThemePrefs {
-    fn default() -> Self {
-        Self {
-            mode: ModePref::Dark,
-            dark: Mode::Dark.default_theme().into(),
-            light: Mode::Light.default_theme().into(),
-        }
-    }
 }
 
 impl ThemePrefs {

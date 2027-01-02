@@ -82,6 +82,7 @@ pub struct RunData {
     history: RefCell<History>,
 }
 
+crate::struct_defaults! {
 /// The series behind [`Derived`]. They take only what was logged since they were last read: a run keeps every step, so
 /// rebuilding them for each new one would cost more and more as it trains.
 struct History {
@@ -99,27 +100,8 @@ struct History {
     lr_max: f32,
     ips_max: f32,
     loss_max: [f32; 4],
-    loss_min: [f32; 4],
+    loss_min: [f32; 4] = [f32::INFINITY; 4],
 }
-
-impl Default for History {
-    fn default() -> Self {
-        Self {
-            taken: (0, 0),
-            spe: 0,
-            loss: Default::default(),
-            lr: Default::default(),
-            ips: Default::default(),
-            map50: Default::default(),
-            map50_95: Default::default(),
-            precision: Default::default(),
-            recall: Default::default(),
-            lr_max: 0.,
-            ips_max: 0.,
-            loss_max: [0.; 4],
-            loss_min: [f32::INFINITY; 4],
-        }
-    }
 }
 
 const LOSSES: [fn(&Step) -> f32; 4] = [|s| s.loss.box_, |s| s.loss.cls, |s| s.loss.dfl, |s| s.loss.total];

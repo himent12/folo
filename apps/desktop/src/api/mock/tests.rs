@@ -8,13 +8,13 @@ use super::cloud::{
 use super::training::resolve;
 use super::*;
 
-fn edit_sim<R>(m: &MockBackend, id: &str, f: impl FnOnce(&mut CloudSim) -> R) -> R {
-    let mut runs = m.runs.lock().unwrap();
-    f(runs.iter_mut().find(|r| r.run.id == id).and_then(|r| r.cloud.as_mut()).unwrap())
+crate::impl_fns! {
+    fn log_lines(m: &MockBackend, id: &str) -> Vec<String> => m.logs(id).unwrap().lines.into_iter().map(|l| l.message).collect();
+    fn new_cloud_run(m: &MockBackend) -> Run => m.create_run(cloud_cfg(RTX4090_OFFER, 12.)).unwrap();
 }
 
-fn log_lines(m: &MockBackend, id: &str) -> Vec<String> {
-    m.logs(id).unwrap().lines.into_iter().map(|l| l.message).collect()
+fn edit_sim<R>(m: &MockBackend, id: &str, f: impl FnOnce(&mut CloudSim) -> R) -> R {
+    f(m.runs.lock().unwrap().iter_mut().find(|r| r.run.id == id).and_then(|r| r.cloud.as_mut()).unwrap())
 }
 
 fn cloud_cfg(offer: &str, max_hours: f32) -> TrainConfig {
@@ -28,10 +28,6 @@ fn cloud_cfg(offer: &str, max_hours: f32) -> TrainConfig {
         swarm_size: 1,
     });
     c
-}
-
-fn new_cloud_run(m: &MockBackend) -> Run {
-    m.create_run(cloud_cfg(RTX4090_OFFER, 12.)).unwrap()
 }
 
 fn drain_until_stopped(rx: &Subscription) -> (Vec<u64>, bool) {

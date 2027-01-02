@@ -30,18 +30,14 @@ pub(super) struct Page {
 }
 
 impl Page {
+    crate::impl_fns! {
+        pub(super) fn end(self) -> usize => (self.start + self.size).min(self.classes);
+        pub(super) fn indices(self) -> impl Iterator<Item = usize> => (self.start..self.end()).chain(std::iter::once(self.classes));
+    }
+
     pub(super) fn new(classes: usize, capacity: usize, anchor: usize) -> Self {
         let size = capacity.max(1).min(classes.max(1));
-        let start = anchor.min(classes.saturating_sub(1)) / size * size;
-        Self { start, size, classes }
-    }
-
-    pub(super) fn end(self) -> usize {
-        (self.start + self.size).min(self.classes)
-    }
-
-    pub(super) fn indices(self) -> impl Iterator<Item = usize> {
-        (self.start..self.end()).chain(std::iter::once(self.classes))
+        Self { start: anchor.min(classes.saturating_sub(1)) / size * size, size, classes }
     }
 
     fn step(self, next: bool) -> usize {
@@ -58,13 +54,12 @@ impl Page {
 impl FoloApp {
     // Leaving the grid or entering a gap only clears a pointer-owned reading.
     fn hover_matrix_cell(&mut self, cell: Option<(usize, usize)>, cx: &mut Cx<'_>) {
-        if cell.is_none() && !self.cm_hovered {
-            return;
-        }
-        self.cm_hovered = cell.is_some();
-        if self.cm_cell != cell {
-            self.cm_cell = cell;
-            cx.notify();
+        if cell.is_some() || self.cm_hovered {
+            self.cm_hovered = cell.is_some();
+            if self.cm_cell != cell {
+                self.cm_cell = cell;
+                cx.notify();
+            }
         }
     }
 
@@ -75,8 +70,7 @@ impl FoloApp {
         if c < classes {
             self.cm_anchor.1 = c;
         }
-        self.cm_cell = Some((r, c));
-        self.cm_hovered = false;
+        (self.cm_cell, self.cm_hovered) = (Some((r, c)), false);
     }
 
     fn matrix_pages(&self, page: Page, rows: bool, window: &Window, cx: &mut Cx<'_>) -> El {

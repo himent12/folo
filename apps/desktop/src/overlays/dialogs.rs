@@ -552,11 +552,13 @@ impl FoloApp {
             input_box(self, name, name_err.is_some(), 200., cx),
             input_box(self, images, images_err.is_some(), 120., cx),
         );
-        let size_labels: Vec<String> = crate::app::SYNTH_IMGSZ.iter().map(|s| format!("{s} px")).collect();
-        let size_refs: Vec<&str> = size_labels.iter().map(String::as_str).collect();
-        let size_seg = self
-            .kit(window, cx)
-            .seg("syn-size", &size_refs, imgsz, |this, i, _| _ = this.synth.as_mut().map(|f| f.imgsz = i));
+        let size_seg = self.kit(window, cx).seg_nums(
+            "syn-size",
+            &crate::app::SYNTH_IMGSZ,
+            " px",
+            imgsz,
+            |this, i, _| _ = this.synth.as_mut().map(|f| f.imgsz = i),
+        );
         let class_seg = self.kit(window, cx).seg(
             "syn-classes",
             &["3 shapes", "5 shapes", "8 shapes"],

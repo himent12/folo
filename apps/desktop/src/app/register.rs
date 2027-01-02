@@ -9,13 +9,15 @@ use crate::api::{ApiError, DatasetFormat, RegisterDataset};
 use crate::input::{InputEvent, TextInput};
 use crate::ui::Tone;
 
-pub(crate) struct RegisterForm {
-    pub path: Entity<TextInput>,
-    pub name: Entity<TextInput>,
+crate::struct_defaults! {
+pub(crate) struct RegisterForm => fn new(path: Entity<TextInput>, name: Entity<TextInput>, listeners: [Subscription; 2]) {
+    pub path: Entity<TextInput> = path,
+    pub name: Entity<TextInput> = name,
     pub format: usize,
     pub submitting: bool,
     pub error: Option<ApiError>,
-    _listeners: [Subscription; 2],
+    _listeners: [Subscription; 2] = listeners,
+}
 }
 
 pub(crate) struct FolderFields {
@@ -25,13 +27,8 @@ pub(crate) struct FolderFields {
 }
 
 fn clean_path(raw: &str) -> &str {
-    let value = raw.trim();
-    for quote in ['"', '\''] {
-        if let Some(inner) = value.strip_prefix(quote).and_then(|v| v.strip_suffix(quote)) {
-            return inner.trim();
-        }
-    }
-    value
+    let v = raw.trim();
+    ['"', '\''].into_iter().find_map(|q| v.strip_prefix(q)?.strip_suffix(q).map(str::trim)).unwrap_or(v)
 }
 
 fn folder_name(path: &str) -> String {
@@ -70,11 +67,9 @@ fn folder_name(path: &str) -> String {
 
 impl RegisterForm {
     pub(crate) fn fields(&self, cx: &App) -> FolderFields {
-        let path = clean_path(&self.path.read(cx).text()).to_owned();
-        let name = self.name.read(cx).text().trim().to_owned();
         FolderFields {
-            name,
-            path,
+            path: clean_path(&self.path.read(cx).text()).to_owned(),
+            name: self.name.read(cx).text().trim().to_owned(),
             format: [DatasetFormat::Auto, DatasetFormat::Yolo, DatasetFormat::Coco][self.format],
         }
     }
@@ -120,14 +115,7 @@ impl FoloApp {
             })
         });
         w.focus(&path.read(cx).focus_handle(cx));
-        self.register = Some(RegisterForm {
-            path,
-            name,
-            format: 0,
-            submitting: false,
-            error: None,
-            _listeners: listeners,
-        });
+        self.register = Some(RegisterForm::new(path, name, listeners));
         cx.notify();
     }
 
