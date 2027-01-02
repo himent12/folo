@@ -269,17 +269,7 @@ pub(super) fn conv_ref_packed(
     (out_u8, out_f32)
 }
 
-#[derive(Clone, Copy)]
-struct Case<'a> {
-    n: usize,
-    hw: (usize, usize),
-    parts: &'a [usize],
-    o: usize,
-    ksp: (usize, usize, usize),
-    flags: u8, // bit 0: silu, 1: res, 2: u8_out, 3: pc_out, 4: decouple
-    gap: usize,
-    threads: &'a [usize],
-}
+type Case<'a> = (usize, (usize, usize), &'a [usize], usize, (usize, usize, usize), u8, usize, &'a [usize]);
 const F_SILU: u8 = 1;
 const F_RES: u8 = 2;
 const F_U8: u8 = 4;
@@ -290,31 +280,16 @@ const SU: u8 = F_SILU | F_U8;
 const RU: u8 = F_RES | F_U8;
 const SR: u8 = F_SILU | F_RES;
 
-#[allow(clippy::too_many_arguments)]
-fn case<'a>(
-    n: usize,
-    hw: (usize, usize),
-    parts: &'a [usize],
-    o: usize,
-    ksp: (usize, usize, usize),
-    flags: u8,
-    gap: usize,
-    threads: &'a [usize],
-) -> Case<'a> {
-    Case { n, hw, parts, o, ksp, flags, gap, threads }
-}
-
-fn check_case(rng: &mut Rng, s: Case<'_>, tag: &str) {
-    let ((h, w), (k, stride, pad), c, hw) = (s.hw, s.ksp, s.parts.iter().sum::<usize>(), s.hw.0 * s.hw.1);
-    let (silu, has_res, u8_out, pc_out, decouple) = (
-        s.flags & F_SILU != 0,
-        s.flags & F_RES != 0,
-        s.flags & F_U8 != 0,
-        s.flags & F_PC != 0,
-        s.flags & F_DEC != 0,
-    );
+fn check_case(
+    rng: &mut Rng,
+    (n, (h, w), parts, o, (k, stride, pad), flags, gap, threads): Case<'_>,
+    tag: &str,
+) {
+    let (c, hw) = (parts.iter().sum::<usize>(), h * w);
+    let (silu, has_res, u8_out, pc_out, decouple) =
+        (flags & F_SILU != 0, flags & F_RES != 0, flags & F_U8 != 0, flags & F_PC != 0, flags & F_DEC != 0);
     let p_grids: Vec<Vec<Grid>> =
-        s.parts
+        parts
             .iter()
             .enumerate()
             .map(|(i, &pc)| {
@@ -332,23 +307,22 @@ fn check_case(rng: &mut Rng, s: Case<'_>, tag: &str) {
     let p_zrefs: Vec<&[u8]> = p_zeros.iter().map(Vec::as_slice).collect();
     let mk_buf = |rng: &mut Rng, cnt: usize| {
         let d = codes(rng, cnt);
-        if s.gap > 0 { spread(rng, &d, s.n, cnt / s.n, s.gap) } else { d }
+        if gap > 0 { spread(rng, &d, n, cnt / n, gap) } else { d }
     };
-    let x_bufs: Vec<Vec<u32>> = s
-        .parts
+    let x_bufs: Vec<Vec<u32>> = parts
         .iter()
-        .map(|&pc| if pc == 0 { vec![0u32; SLACK] } else { mk_buf(rng, s.n * (pc / 4) * hw) })
+        .map(|&pc| if pc == 0 { vec![0u32; SLACK] } else { mk_buf(rng, n * (pc / 4) * hw) })
         .collect();
     let xvs: Vec<C4<'_>> = x_bufs
         .iter()
-        .zip(s.parts.iter().enumerate())
+        .zip(parts.iter().enumerate())
         .map(|(xb, (pi, &pc))| {
-            let (off, stride) = if pc == 0 { (0, 0) } else { (s.gap, (pc / 4) * hw + s.gap) };
-            c4(xb, off, stride, pc, p_grids[pi].first().map_or(0, |g| g.zero))
+            let (off, st) = if pc == 0 { (0, 0) } else { (gap, (pc / 4) * hw + gap) };
+            c4(xb, off, st, pc, p_grids[pi].first().map_or(0, |g| g.zero))
         })
         .collect();
-    let (wf, bias) = (rand_f32(rng, s.o * c * k * k, -0.6, 0.6), rand_f32(rng, s.o, -1.5, 1.5));
-    let cv = QConv::new_parts(&wf, &bias, (s.o, c, k), stride, pad, silu, &p_grefs, decouple);
+    let (wf, bias) = (rand_f32(rng, o * c * k * k, -0.6, 0.6), rand_f32(rng, o, -1.5, 1.5));
+    let cv = QConv::new_parts(&wf, &bias, (o, c, k), stride, pad, silu, &p_grefs, decouple);
     let flat_grids: Vec<Grid> = p_grids.iter().flatten().copied().collect();
     assert_eq!(cv.zeros, flat_grids.iter().map(|g| g.zero).collect::<Vec<_>>(), "{tag} zeros");
     let parts_g: Vec<&[Grid]> =
@@ -357,16 +331,16 @@ fn check_case(rng: &mut Rng, s: Case<'_>, tag: &str) {
     let (mut ch0, taps) = (0usize, k * k);
     for (part, pg) in cv.parts.iter().zip(parts_g) {
         let pc = pg.len();
-        let mut folded = Vec::with_capacity(s.o * pc * taps);
-        for oc in 0..s.o {
+        let mut folded = Vec::with_capacity(o * pc * taps);
+        for oc in 0..o {
             for (ic, g) in pg.iter().enumerate() {
                 folded.extend(wf[(oc * c + ch0 + ic) * taps..][..taps].iter().map(|&v| v * g.scale));
             }
         }
-        let (q, sc) = quantize_weights(&folded, s.o);
+        let (q, sc) = quantize_weights(&folded, o);
         assert_eq!(part.scale, sc, "{tag} scale");
         assert!(
-            (0..s.o).all(|oc| part.corr[oc]
+            (0..o).all(|oc| part.corr[oc]
                 == q[oc * pc * taps..(oc + 1) * pc * taps]
                     .iter()
                     .enumerate()
@@ -378,16 +352,16 @@ fn check_case(rng: &mut Rng, s: Case<'_>, tag: &str) {
     }
     let ((oh, ow), rg, og) =
         (cv.out_hw(h, w), Grid { scale: 0.03, zero: 17 }, Grid { scale: 0.05, zero: 40 });
-    let rb = if has_res { mk_buf(rng, s.n * (s.o / 4) * oh * ow) } else { Vec::new() };
-    let rv = has_res.then(|| (c4(&rb, s.gap, (s.o / 4) * oh * ow + s.gap, s.o, rg.zero), rg));
-    let ogs: Vec<Grid> = (0..s.o).map(|i| Grid::from_range(-2.0 - 0.1 * i as f32, 3.0)).collect();
+    let rb = if has_res { mk_buf(rng, n * (o / 4) * oh * ow) } else { Vec::new() };
+    let rv = has_res.then(|| (c4(&rb, gap, (o / 4) * oh * ow + gap, o, rg.zero), rg));
+    let ogs: Vec<Grid> = (0..o).map(|i| Grid::from_range(-2.0 - 0.1 * i as f32, 3.0)).collect();
     check_conv_vs_ref(
         (&xvs, &p_zrefs),
-        (s.n, h, w),
+        (n, h, w),
         &cv,
         rv,
         u8_out.then_some((og, pc_out.then_some(ogs.as_slice()))),
-        s.threads,
+        threads,
         tag,
     );
 }
@@ -459,15 +433,15 @@ fn check_thread_det(n: usize, c: usize, hw: usize, threads: usize, run: impl Fn(
 #[test]
 fn conv_matches_integer_reference_across_threads_and_tails() {
     let (mut rng, mt, s1) = (Rng::seed(100), &[1usize, 3, 8][..], &[1usize][..]);
-    let mt_cases = [
-        case(1, (7, 9), &[8], 8, (3, 1, 1), SRU, 0, mt),
-        case(2, (11, 10), &[12], 16, (3, 2, 1), SU, 0, mt),
-        case(1, (13, 13), &[4, 8, 4], 12, (1, 1, 0), RU, 0, mt),
-        case(2, (6, 11), &[8, 4], 8, (1, 1, 0), SRU, 37, mt),
-        case(2, (7, 9), &[8], 8, (3, 1, 1), SRU, 5, mt),
-        case(1, (7, 9), &[16], 8, (1, 1, 0), 0, 0, mt),
-        case(1, (5, 6), &[64], 4, (3, 1, 1), SU, 0, mt),
-        case(1, (9, 9), &[8], 8, (3, 2, 1), F_SILU, 0, mt),
+    let mt_cases: [Case<'_>; 8] = [
+        (1, (7, 9), &[8], 8, (3, 1, 1), SRU, 0, mt),
+        (2, (11, 10), &[12], 16, (3, 2, 1), SU, 0, mt),
+        (1, (13, 13), &[4, 8, 4], 12, (1, 1, 0), RU, 0, mt),
+        (2, (6, 11), &[8, 4], 8, (1, 1, 0), SRU, 37, mt),
+        (2, (7, 9), &[8], 8, (3, 1, 1), SRU, 5, mt),
+        (1, (7, 9), &[16], 8, (1, 1, 0), 0, 0, mt),
+        (1, (5, 6), &[64], 4, (3, 1, 1), SU, 0, mt),
+        (1, (9, 9), &[8], 8, (3, 2, 1), F_SILU, 0, mt),
     ];
     for task_macs in [0, 1] {
         TEST_TASK_MACS.store(task_macs, Ordering::Relaxed);
@@ -483,18 +457,18 @@ fn conv_matches_integer_reference_across_threads_and_tails() {
         (1, 47, 12, 8, RU), (1, 48, 12, 8, SU), (1, 49, 20, 8, SRU), (5, 5, 12, 8, SRU), (20, 20, 12, 16, SRU),
     ];
     for (h, w, c, o, f) in c1x1 {
-        check_case(&mut rng, case(1, (h, w), &[c], o, (1, 1, 0), f, 0, s1), "1x1");
+        check_case(&mut rng, (1, (h, w), &[c], o, (1, 1, 0), f, 0, s1), "1x1");
     }
     for dec in [0, F_DEC] {
         for (h, w) in [(1, 7), (1, 16), (1, 25), (1, 48), (1, 53), (4, 5)] {
-            check_case(&mut rng, case(1, (h, w), &[8, 12], 8, (1, 1, 0), SU | F_PC | dec, 0, s1), "m");
+            check_case(&mut rng, (1, (h, w), &[8, 12], 8, (1, 1, 0), SU | F_PC | dec, 0, s1), "m");
         }
         for (h, w) in [(1usize, 97usize), (1, 104)] {
-            check_case(&mut rng, case(1, (h, w), &[0, 4], 8, (1, 1, 0), SU | dec, 0, s1), "z");
+            check_case(&mut rng, (1, (h, w), &[0, 4], 8, (1, 1, 0), SU | dec, 0, s1), "z");
         }
     }
     for out_f in [F_U8, 0] {
-        check_case(&mut rng, case(1, (4, 52), &[8, 8], 8, (3, 1, 1), SR | F_DEC | out_f, 0, s1), "d3");
+        check_case(&mut rng, (1, (4, 52), &[8, 8], 8, (3, 1, 1), SR | F_DEC | out_f, 0, s1), "d3");
     }
     #[rustfmt::skip]
     let spatial = [
@@ -503,7 +477,7 @@ fn conv_matches_integer_reference_across_threads_and_tails() {
         (15, 55, 8, 8, 3, 2, 0), (7, 25, 8, 8, 5, 1, 2), (7, 51, 8, 8, 5, 1, 2),
     ];
     for (h, w, c, o, k, s, p) in spatial {
-        check_case(&mut rng, case(1, (h, w), &[c], o, (k, s, p), SRU, 0, s1), "spatial");
+        check_case(&mut rng, (1, (h, w), &[c], o, (k, s, p), SRU, 0, s1), "spatial");
     }
     #[rustfmt::skip]
     let packed = [
@@ -512,9 +486,9 @@ fn conv_matches_integer_reference_across_threads_and_tails() {
         ((20, 20), &[192][..], 16, SRU), ((17, 19), &[96, 96][..], 16, F_SILU),
     ];
     for (hw, parts, o, f) in packed {
-        check_case(&mut rng, case(1, hw, parts, o, (1, 1, 0), f, 0, s1), "packed-1x1");
+        check_case(&mut rng, (1, hw, parts, o, (1, 1, 0), f, 0, s1), "packed-1x1");
         if parts.len() > 1 {
-            check_case(&mut rng, case(1, hw, parts, o, (1, 1, 0), f | F_DEC, 0, s1), "packed-1x1-decoupled");
+            check_case(&mut rng, (1, hw, parts, o, (1, 1, 0), f | F_DEC, 0, s1), "packed-1x1-decoupled");
         }
     }
     #[rustfmt::skip]
@@ -524,7 +498,7 @@ fn conv_matches_integer_reference_across_threads_and_tails() {
         (2, 10, 18, 12, 8, 2, SRU), (1, 22, 40, 16, 16, 2, 0), (1, 40, 40, 32, 16, 2, SRU),
     ];
     for (n, h, w, c, o, s, f) in f3x3 {
-        check_case(&mut rng, case(n, (h, w), &[c], o, (3, s, 1), f, 0, s1), "fused-3x3");
+        check_case(&mut rng, (n, (h, w), &[c], o, (3, s, 1), f, 0, s1), "fused-3x3");
     }
     crate::cpu::test_support::with_poison_uninit(|| {
         for (h, w, k, s, p, f) in [
@@ -534,7 +508,7 @@ fn conv_matches_integer_reference_across_threads_and_tails() {
             (4, 24, 1, 1, 0, F_U8),
             (6, 25, 3, 1, 1, SU),
         ] {
-            check_case(&mut rng, case(1, (h, w), &[16], 12, (k, s, p), f, 0, s1), "poison-epi");
+            check_case(&mut rng, (1, (h, w), &[16], 12, (k, s, p), f, 0, s1), "poison-epi");
         }
     });
 }
@@ -574,6 +548,7 @@ fn microkernels_bit_exact_across_ks_and_extreme_values() {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn silu_q8_scalar_avx2_and_avx512_agree() {
+    use std::arch::x86_64::*;
     let mut rng = Rng::seed(10);
     let mut xs = rand_f32(&mut rng, 4096, -100.0, 100.0);
     for v in [0.0f32, 1e-30, 85.0, 86.9, 87.0, 88.0, 200.0, f32::MIN_POSITIVE, f32::INFINITY, f32::NAN] {
@@ -581,16 +556,20 @@ fn silu_q8_scalar_avx2_and_avx512_agree() {
     }
     xs.extend([f32::MAX, f32::MIN, f32::from_bits(0x7fc0_1234)]);
     xs.resize(xs.len().next_multiple_of(96), 0.37);
+    let check_arr = |src: &[f32], got: &[f32], tag: &str| {
+        src.iter().zip(got).for_each(|(&x, &y)| assert_same_val(y, silu_q8(x), tag));
+    };
     if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
         #[target_feature(enable = "avx2,fma")]
         unsafe fn eval_avx2(sc: &[f32; 32]) -> ([f32; 32], [f32; 32], [f32; 32]) {
-            use std::arch::x86_64::*;
             let (mut d1, mut d2, mut d4) = ([0f32; 32], [0f32; 32], [0f32; 32]);
             unsafe {
                 let x = [0, 8, 16, 24].map(|o| _mm256_loadu_ps(sc.as_ptr().add(o)));
-                let [a0, a1] = super::silu::silu_q8_avx2_x2([x[0], x[1]]);
-                let [a2, a3] = super::silu::silu_q8_avx2_x2([x[2], x[3]]);
-                let y = super::silu::silu_q8_avx2_x4(x);
+                let ([a0, a1], [a2, a3], y) = (
+                    super::silu::silu_q8_avx2_x2([x[0], x[1]]),
+                    super::silu::silu_q8_avx2_x2([x[2], x[3]]),
+                    super::silu::silu_q8_avx2_x4(x),
+                );
                 for (i, v2) in [a0, a1, a2, a3].into_iter().enumerate() {
                     _mm256_storeu_ps(d1.as_mut_ptr().add(8 * i), super::kernel::silu_q8_avx2(x[i]));
                     _mm256_storeu_ps(d2.as_mut_ptr().add(8 * i), v2);
@@ -601,7 +580,6 @@ fn silu_q8_scalar_avx2_and_avx512_agree() {
         }
         #[target_feature(enable = "avx2,fma")]
         unsafe fn eval_avx2_x3(sc: &[f32; 24]) -> [f32; 24] {
-            use std::arch::x86_64::*;
             let mut d3 = [0f32; 24];
             unsafe {
                 let x = [0, 8, 16].map(|o| _mm256_loadu_ps(sc.as_ptr().add(o)));
@@ -611,26 +589,20 @@ fn silu_q8_scalar_avx2_and_avx512_agree() {
             }
             d3
         }
-        for chunk in xs.as_chunks::<32>().0 {
-            let (g1, g2, g4) = unsafe { eval_avx2(chunk) };
-            for (((&x, &y1), &y2), &y4) in chunk.iter().zip(&g1).zip(&g2).zip(&g4) {
-                let want = silu_q8(x);
-                assert_same_val(y1, want, "silu_q8_avx2");
-                assert_same_val(y2, want, "silu_q8_avx2_x2");
-                assert_same_val(y4, want, "silu_q8_avx2_x4");
+        for ch in xs.as_chunks::<32>().0 {
+            let (g1, g2, g4) = unsafe { eval_avx2(ch) };
+            for (g, tag) in [(&g1, "silu_q8_avx2"), (&g2, "silu_q8_avx2_x2"), (&g4, "silu_q8_avx2_x4")] {
+                check_arr(ch, g, tag);
             }
         }
-        for chunk in xs.as_chunks::<24>().0 {
-            let g3 = unsafe { eval_avx2_x3(chunk) };
-            for (&x, &y3) in chunk.iter().zip(&g3) {
-                assert_same_val(y3, silu_q8(x), "silu_q8_avx2_x3");
-            }
-        }
+        xs.as_chunks::<24>()
+            .0
+            .iter()
+            .for_each(|ch| check_arr(ch, &unsafe { eval_avx2_x3(ch) }, "silu_q8_avx2_x3"));
     }
     if std::is_x86_feature_detected!("avx512f") {
         #[target_feature(enable = "avx512f")]
         unsafe fn eval32(src: &[f32; 32]) -> [f32; 32] {
-            use std::arch::x86_64::*;
             let mut out = [0.0f32; 32];
             unsafe {
                 let [r0, r1] = super::vnni512::silu_q8_avx512_x2([
@@ -642,12 +614,7 @@ fn silu_q8_scalar_avx2_and_avx512_agree() {
             }
             out
         }
-        for chunk in xs.as_chunks::<32>().0 {
-            unsafe { eval32(chunk) }
-                .iter()
-                .zip(chunk)
-                .for_each(|(&g, &x)| assert_same_val(g, silu_q8(x), "silu_q8_avx512"));
-        }
+        xs.as_chunks::<32>().0.iter().for_each(|ch| check_arr(ch, &unsafe { eval32(ch) }, "silu_q8_avx512"));
     }
 }
 
@@ -738,13 +705,18 @@ fn plan_supports_limits_and_invalid_inputs() {
     let (big_n, x_f, in_q) = ((usize::MAX / 4) + 10_000, vec![0.0f32; 64], vec![0u32; 64 + SLACK]);
     let (mut out_q, mut out_f, mut out_mp) = (vec![0u32; 64 + SLACK], vec![0.0f32; 64], vec![0u32; 64]);
     let view = c4(&in_q, 0, 0, 4, 0);
-    assert_panics_with("", || quantize(&x_f, big_n, 4, 1, g, &mut out_q));
-    assert_panics_with("", || quantize_per_channel(&x_f, big_n, 4, 1, &[g; 4], &mut out_q));
-    assert_panics_with("", || dequantize(view, big_n, 1, g, &mut out_f));
-    assert_panics_with("", || dequantize_per_channel(view, big_n, 1, &[g; 4], &mut out_f));
-    assert_panics_with("", || max_pool(view, usize::MAX, 1, 2, 3, &mut out_mp));
-    assert_panics_with("", || upsample2(view, big_n, 1, 1, &mut out_mp));
-    assert_panics_with("", || pack_f32_to_rgb0_u8(&x_f, (usize::MAX / 3) + 4, 1, 1, &mut out_mp));
+    macro_rules! panics {
+        ($($e:expr),+ $(,)?) => { $(assert_panics_with("", || $e);)+ };
+    }
+    panics!(
+        quantize(&x_f, big_n, 4, 1, g, &mut out_q),
+        quantize_per_channel(&x_f, big_n, 4, 1, &[g; 4], &mut out_q),
+        dequantize(view, big_n, 1, g, &mut out_f),
+        dequantize_per_channel(view, big_n, 1, &[g; 4], &mut out_f),
+        max_pool(view, usize::MAX, 1, 2, 3, &mut out_mp),
+        upsample2(view, big_n, 1, 1, &mut out_mp),
+        pack_f32_to_rgb0_u8(&x_f, (usize::MAX / 3) + 4, 1, 1, &mut out_mp),
+    );
 }
 
 #[test]
@@ -913,14 +885,9 @@ fn stem_u8_rotating_strip_and_wide_parallel_determinism() {
     for (oy, ox) in [(0, 0), (0, 15), (0, 16), (0, 23), (0, 24), (0, 31), (15, 17), (31, 0), (31, 31)] {
         for g in 0..o / 4 {
             let word = (0..MR).fold(0u32, |w0, r| {
-                let oc = 4 * g + r;
-                let acc = dot_part_pixel(&xb, geom, &cv.zeros, (0, g, r, oy, ox), p0);
-                w0 | ((out_grids[oc].quantize(silu_q8(fmadd(
-                    (acc - p0.corr[oc]) as f32,
-                    p0.scale[oc],
-                    cv.bias[oc],
-                ))) as u32)
-                    << (8 * r))
+                let (oc, acc) = (4 * g + r, dot_part_pixel(&xb, geom, &cv.zeros, (0, g, r, oy, ox), p0));
+                let y = silu_q8(fmadd((acc - p0.corr[oc]) as f32, p0.scale[oc], cv.bias[oc]));
+                w0 | ((out_grids[oc].quantize(y) as u32) << (8 * r))
             });
             assert_eq!(got[g * hw + oy * w + ox], word, "large 3x3 s1");
         }
@@ -928,23 +895,19 @@ fn stem_u8_rotating_strip_and_wide_parallel_determinism() {
     recycle(got);
 
     for has_res in [false, true] {
-        let ((h, w, o, hw), (g0, g1, gout, gres)) = (
+        let ((h, w, o, hw), g0, g1, gout, gres) = (
             (7usize, 31usize, 8usize, 7 * 31),
-            (
-                Grid { scale: 0.01, zero: 15 },
-                Grid { scale: 0.25, zero: 90 },
-                Grid { scale: 0.05, zero: 32 },
-                Grid { scale: 0.04, zero: 20 },
-            ),
+            Grid { scale: 0.01, zero: 15 },
+            Grid { scale: 0.25, zero: 90 },
+            Grid { scale: 0.05, zero: 32 },
+            Grid { scale: 0.04, zero: 20 },
         );
         let (x0, x1, res_buf) = (codes(&mut rng, hw), codes(&mut rng, 2 * hw), codes(&mut rng, o / 4 * hw));
         let (wt, bias) = (rand_f32(&mut rng, o * 108, -0.4, 0.4), rand_f32(&mut rng, o, -1.0, 1.0));
         let cv = QConv::new_parts(&wt, &bias, (o, 12, 3), 1, 1, true, &[&[g0; 4], &[g1; 8]], true);
         assert_eq!(cv.num_parts(), 2);
-        let (views, rv) = (
-            [c4(&x0, 0, hw, 4, g0.zero), c4(&x1, 0, 2 * hw, 8, g1.zero)],
-            has_res.then_some((c4(&res_buf, 0, o / 4 * hw, o, gres.zero), gres)),
-        );
+        let views = [c4(&x0, 0, hw, 4, g0.zero), c4(&x1, 0, 2 * hw, 8, g1.zero)];
+        let rv = has_res.then_some((c4(&res_buf, 0, o / 4 * hw, o, gres.zero), gres));
         check_thread_det(1, o, hw, 8, |out| {
             conv(&views, 1, h, w, &cv, rv, QOut::U8 { data: out, grid: gout })
         });

@@ -134,125 +134,6 @@ fn fill_k3s1_ring(
     iys
 }
 
-/// Shared body for SIMD depthwise forward plans (`K3S1`, `S1`, `S2`) parameterized by SIMD lane width and ops.
-macro_rules! dw_simd_plan_body {
-    (@store $lanes:expr, $orow:expr, $x0:expr, $nv:expr, $acc:expr, $reg:expr, $act:expr, $bv:expr, $store:expr, $apply_epi:expr) => {{
-        let ow = $orow.len();
-        for (v, &a) in $acc.iter().enumerate().take($nv) {
-            let c = $x0 + $lanes * v;
-            let r = if $reg { ($apply_epi)(a, $act, $bv) } else { a };
-            if c + $lanes <= ow {
-                // SAFETY: columns `c..c + $lanes` lie inside `orow`.
-                unsafe { ($store)($orow.as_mut_ptr().add(c), r) };
-            } else if c < ow {
-                let mut tmp = [0f32; $lanes];
-                // SAFETY: `tmp` holds `$lanes` floats.
-                unsafe { ($store)(tmp.as_mut_ptr(), r) };
-                $orow[c..].copy_from_slice(&tmp[..ow - c]);
-            }
-        }
-    }};
-    (
-        lanes: $lanes:expr, vec_ty: $vty:ty,
-        plan: $plan:expr, xp: $xp:expr, wk: $wk:expr, op: $op:expr, g: $g:expr,
-        accumulate: $acc_flag:expr, epi: $epi:expr, pad: $pad:expr,
-        splat: $splat:expr, load: $load:expr, store: $store:expr, fmadd: $fmadd:expr,
-        init_acc: $init_acc:expr, apply_epi: $apply_epi:expr
-    ) => {{
-        let ([sh, _], [ph, _], [dh, dw]) = ($g.p.stride, $g.p.padding, $g.p.dilation);
-        let (reg, act, bias) = dw_epi_params($epi);
-        let bv: $vty = ($splat)(bias);
-        prepare_dw_pad($plan, $xp, $op.len(), $g, $pad);
-        macro_rules! for_row_blocks {
-            ($orow:expr, $owp:expr, |$x0:ident, $nv:ident, $acc:ident| $body:block) => {{
-                let mut $x0 = 0;
-                while $x0 < $owp {
-                    let $nv = (($owp - $x0) / $lanes).min(4);
-                    let mut $acc: [$vty; 4] = ($init_acc)($orow, $x0, $nv, $acc_flag);
-                    $body
-                    dw_simd_plan_body!(@store $lanes, $orow, $x0, $nv, $acc, reg, act, bv, $store, $apply_epi);
-                    $x0 += $lanes * $nv;
-                }
-            }};
-        }
-        match $plan {
-            DwPlan::K3S1 { owp, wpd } => {
-                let mut loaded = [usize::MAX; 3];
-                let wv: [$vty; 9] = std::array::from_fn(|i| ($splat)($wk[i]));
-                for oy in 0..$g.oh {
-                    let iys = fill_k3s1_ring(oy, wpd, $g, $xp, $pad, &mut loaded);
-                    let orow = &mut $op[oy * $g.ow..(oy + 1) * $g.ow];
-                    macro_rules! k3_row {
-                        ($p:expr, $k:expr, $acc:ident, $x0:expr, $nv:expr) => {
-                            let (w0, w1, w2) = (wv[$k * 3], wv[$k * 3 + 1], wv[$k * 3 + 2]);
-                            // SAFETY: `x0 + $lanes * nv + 2 <= owp + 2 <= wpd` asserted in `prepare_dw_pad`.
-                            unsafe {
-                                for (v, a) in $acc.iter_mut().enumerate().take($nv) {
-                                    let r = $p.add($x0 + $lanes * v);
-                                    *a = ($fmadd)(w0, ($load)(r), *a);
-                                    *a = ($fmadd)(w1, ($load)(r.add(1)), *a);
-                                    *a = ($fmadd)(w2, ($load)(r.add(2)), *a);
-                                }
-                            }
-                        };
-                    }
-                    if let [Some(y0), Some(y1), Some(y2)] = iys {
-                        let [p0, p1, p2] = [y0, y1, y2].map(|y| $pad[(y % 3) * wpd..].as_ptr());
-                        for_row_blocks!(orow, owp, |x0, nv, acc| {
-                            k3_row!(p0, 0, acc, x0, nv);
-                            k3_row!(p1, 1, acc, x0, nv);
-                            k3_row!(p2, 2, acc, x0, nv);
-                        });
-                    } else {
-                        for_row_blocks!(orow, owp, |x0, nv, acc| {
-                            for (ky, iy) in iys.into_iter().enumerate() {
-                                if let Some(iy) = iy {
-                                    k3_row!($pad[(iy % 3) * wpd..].as_ptr(), ky, acc, x0, nv);
-                                }
-                            }
-                        });
-                    }
-                }
-            }
-            DwPlan::S1 { owp, wpd, .. } | DwPlan::S2 { owp, pairs: wpd } => {
-                let is_s2 = matches!($plan, DwPlan::S2 { .. });
-                let (stride_h, row_stride) = if is_s2 { (sh, 2 * wpd) } else { (1, wpd) };
-                for oy in 0..$g.oh {
-                    let orow = &mut $op[oy * $g.ow..(oy + 1) * $g.ow];
-                    for_row_blocks!(orow, owp, |x0, nv, acc| {
-                        for ky in 0..$g.kh {
-                            let Some(iy) = dw_iy(oy, stride_h, ky, dh, ph, $g.h) else { continue };
-                            let row = &$pad[iy * row_stride..(iy + 1) * row_stride];
-                            for kx in 0..$g.kw {
-                                let (wv, kxd) = (($splat)($wk[ky * $g.kw + kx]), kx * dw);
-                                let (prow, base) = if is_s2 {
-                                    let (ev, od) = row.split_at(wpd);
-                                    (if kxd & 1 == 0 { ev } else { od }, x0 + (kxd >> 1))
-                                } else {
-                                    (row, x0 + kxd)
-                                };
-                                assert!(base + $lanes * nv <= wpd);
-                                for (v, a) in acc.iter_mut().enumerate().take(nv) {
-                                    // SAFETY: `base + $lanes * nv <= wpd` (asserted), inside `prow`.
-                                    *a = ($fmadd)(
-                                        wv,
-                                        unsafe { ($load)(prow.as_ptr().add(base + $lanes * v)) },
-                                        *a,
-                                    );
-                                }
-                            }
-                        }
-                    });
-                }
-            }
-            DwPlan::Fallback => unreachable!(),
-        }
-        if let (false, Some(e)) = (reg, $epi) {
-            e.apply(0, $op);
-        }
-    }};
-}
-
 /// Dispatch the chosen overwriting Wasm SIMD128 depthwise plan.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_wasm_plan(
@@ -264,27 +145,122 @@ pub(super) fn run_wasm_plan(
     epi: Option<BiasAct<'_>>,
     pad: &mut Vec<f32>,
 ) {
-    let zero = f32x4_splat(0.0);
-    dw_simd_plan_body!(
-        lanes: 4,
-        vec_ty: v128,
-        plan: plan, xp: xp, wk: wk, op: op, g: g,
-        accumulate: false, epi: epi, pad: pad,
-        splat: |v: f32| f32x4_splat(v),
-        load: |p: *const f32| v128_load(p as *const v128),
-        store: |p: *mut f32, v: v128| v128_store(p as *mut v128, v),
-        fmadd: |w, x, a| f32x4_add(a, f32x4_mul(w, x)),
-        init_acc: |_orow: &[f32], _x0: usize, _nv: usize, _acc: bool| [zero; 4],
-        apply_epi: |a: v128, act: Option<UnaryOp>, bv: v128| {
-            let x = f32x4_add(a, bv);
-            match act {
-                None => x,
-                Some(UnaryOp::Silu) => crate::cpu::elementwise::silu4_wasm(x),
-                Some(UnaryOp::Relu) => f32x4_pmax(zero, x),
-                _ => unreachable!(),
+    let ([sh, _], [ph, _], [dh, dw]) = (g.p.stride, g.p.padding, g.p.dilation);
+    let (reg, act, bias) = dw_epi_params(epi);
+    let (zero, bv) = (f32x4_splat(0.0), f32x4_splat(bias));
+    prepare_dw_pad(plan, xp, op.len(), g, pad);
+    let store_blk = |orow: &mut [f32], x0: usize, nv: usize, acc: [v128; 4]| {
+        let ow = orow.len();
+        for (v, &a) in acc.iter().enumerate().take(nv) {
+            let c = x0 + 4 * v;
+            let r = if reg {
+                let x = f32x4_add(a, bv);
+                match act {
+                    None => x,
+                    Some(UnaryOp::Silu) => crate::cpu::elementwise::silu4_wasm(x),
+                    Some(UnaryOp::Relu) => f32x4_pmax(zero, x),
+                    _ => unreachable!(),
+                }
+            } else {
+                a
+            };
+            if c + 4 <= ow {
+                // SAFETY: columns `c..c + 4` lie inside `orow`.
+                unsafe { v128_store(orow.as_mut_ptr().add(c) as *mut v128, r) };
+            } else if c < ow {
+                let mut tmp = [0f32; 4];
+                // SAFETY: `tmp` holds 4 floats.
+                unsafe { v128_store(tmp.as_mut_ptr() as *mut v128, r) };
+                orow[c..].copy_from_slice(&tmp[..ow - c]);
             }
         }
-    );
+    };
+    macro_rules! for_row_blocks {
+        ($orow:expr, $owp:expr, |$x0:ident, $nv:ident, $acc:ident| $body:block) => {{
+            let mut $x0 = 0;
+            while $x0 < $owp {
+                let $nv = (($owp - $x0) / 4).min(4);
+                let mut $acc = [zero; 4];
+                $body
+                store_blk($orow, $x0, $nv, $acc);
+                $x0 += 4 * $nv;
+            }
+        }};
+    }
+    match plan {
+        DwPlan::K3S1 { owp, wpd } => {
+            let (mut loaded, wv) =
+                ([usize::MAX; 3], std::array::from_fn::<v128, 9, _>(|i| f32x4_splat(wk[i])));
+            let k3_row = |p: *const f32, k: usize, acc: &mut [v128; 4], x0: usize, nv: usize| {
+                let (w0, w1, w2) = (wv[k * 3], wv[k * 3 + 1], wv[k * 3 + 2]);
+                // SAFETY: `x0 + 4 * nv + 2 <= owp + 2 <= wpd` asserted in `prepare_dw_pad`.
+                unsafe {
+                    for (v, a) in acc.iter_mut().enumerate().take(nv) {
+                        let r = p.add(x0 + 4 * v);
+                        *a = f32x4_add(*a, f32x4_mul(w0, v128_load(r as *const v128)));
+                        *a = f32x4_add(*a, f32x4_mul(w1, v128_load(r.add(1) as *const v128)));
+                        *a = f32x4_add(*a, f32x4_mul(w2, v128_load(r.add(2) as *const v128)));
+                    }
+                }
+            };
+            for oy in 0..g.oh {
+                let iys = fill_k3s1_ring(oy, wpd, g, xp, pad, &mut loaded);
+                let orow = &mut op[oy * g.ow..(oy + 1) * g.ow];
+                if let [Some(y0), Some(y1), Some(y2)] = iys {
+                    let [p0, p1, p2] = [y0, y1, y2].map(|y| pad[(y % 3) * wpd..].as_ptr());
+                    for_row_blocks!(orow, owp, |x0, nv, acc| {
+                        k3_row(p0, 0, &mut acc, x0, nv);
+                        k3_row(p1, 1, &mut acc, x0, nv);
+                        k3_row(p2, 2, &mut acc, x0, nv);
+                    });
+                } else {
+                    for_row_blocks!(orow, owp, |x0, nv, acc| {
+                        for (ky, iy) in iys.into_iter().enumerate() {
+                            if let Some(iy) = iy {
+                                k3_row(pad[(iy % 3) * wpd..].as_ptr(), ky, &mut acc, x0, nv);
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        DwPlan::S1 { owp, wpd, .. } | DwPlan::S2 { owp, pairs: wpd } => {
+            let is_s2 = matches!(plan, DwPlan::S2 { .. });
+            let (stride_h, row_stride) = if is_s2 { (sh, 2 * wpd) } else { (1, wpd) };
+            for oy in 0..g.oh {
+                let orow = &mut op[oy * g.ow..(oy + 1) * g.ow];
+                for_row_blocks!(orow, owp, |x0, nv, acc| {
+                    for ky in 0..g.kh {
+                        let Some(iy) = dw_iy(oy, stride_h, ky, dh, ph, g.h) else { continue };
+                        let row = &pad[iy * row_stride..(iy + 1) * row_stride];
+                        for kx in 0..g.kw {
+                            let (wv, kxd) = (f32x4_splat(wk[ky * g.kw + kx]), kx * dw);
+                            let (prow, base) = if is_s2 {
+                                let (ev, od) = row.split_at(wpd);
+                                (if kxd & 1 == 0 { ev } else { od }, x0 + (kxd >> 1))
+                            } else {
+                                (row, x0 + kxd)
+                            };
+                            assert!(base + 4 * nv <= wpd);
+                            for (v, a) in acc.iter_mut().enumerate().take(nv) {
+                                // SAFETY: `base + 4 * nv <= wpd` (asserted), inside `prow`.
+                                *a = f32x4_add(
+                                    *a,
+                                    f32x4_mul(wv, unsafe {
+                                        v128_load(prow.as_ptr().add(base + 4 * v) as *const v128)
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                });
+            }
+        }
+        DwPlan::Fallback => unreachable!(),
+    }
+    if let (false, Some(e)) = (reg, epi) {
+        e.apply(0, op);
+    }
 }
 
 /// 8-lane Wasm SIMD128 dot product (`STRIDE = 1` or `2` on `b`), bitwise identical to `dot_scalar_strided`.

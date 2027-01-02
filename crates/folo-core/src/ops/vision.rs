@@ -2,7 +2,9 @@
 
 use smallvec::SmallVec;
 
-use super::{cast_dtype, grads, opt_unsupported, to_f32_detached, with_views_dyn, with_views_of};
+use super::{
+    cast_dtype, check_shape_eq, grads, opt_unsupported, to_f32_detached, with_views_dyn, with_views_of,
+};
 use crate::backend::{ClassSites, DETECT_RECORD_WORDS, DetectDecode, LetterboxImage, SiteLevel};
 use crate::{CpuStorage, DType, Device, Error, Result, Shape, Storage, Tensor};
 
@@ -270,20 +272,8 @@ impl Tensor {
             }
         }
         let (b, c, h, w) = self.check_nchw(OP)?;
-        if alpha_raw.dims() != [c] {
-            return Err(Error::ShapeMismatch {
-                op: OP,
-                lhs: Shape::new(&[c]),
-                rhs: alpha_raw.shape().clone(),
-            });
-        }
-        if gate_logit.dims() != [b, 1, h, w] {
-            return Err(Error::ShapeMismatch {
-                op: OP,
-                lhs: Shape::new(&[b, 1, h, w]),
-                rhs: gate_logit.shape().clone(),
-            });
-        }
+        check_shape_eq(OP, &Shape::new(&[c]), alpha_raw.shape())?;
+        check_shape_eq(OP, &Shape::new(&[b, 1, h, w]), gate_logit.shape())?;
 
         let dev = self.device();
         let (cls_dt, alpha_dt, gate_dt) = (self.dtype(), alpha_raw.dtype(), gate_logit.dtype());
@@ -446,32 +436,25 @@ fn peak_suppress_backward_cpu_f32(
             let alphas: Vec<f32> = als.iter().map(|&v| ps_softplus_f32(v)).collect();
             let gates: Vec<f32> = gs.iter().map(|&v| ps_sigmoid_f32(v)).collect();
             let par_pl = total >= crate::cpu::PAR_MIN && b * c > 1;
-            #[allow(clippy::too_many_arguments)]
-            fn visit_plane(
-                cs: &[f32],
-                dys: &[f32],
-                gates: &[f32],
-                c: usize,
-                h: usize,
-                w: usize,
-                pl: usize,
-                mut f: impl FnMut(usize, f32, usize, f32, f32),
-            ) {
-                let hw = h * w;
-                let (z_p, dy_p) = (&cs[pl * hw..(pl + 1) * hw], &dys[pl * hw..(pl + 1) * hw]);
-                for y in 0..h {
-                    for x in 0..w {
-                        let idx = y * w + x;
-                        let (m, win) = ps_window_argmax(z_p, h, w, y, x);
-                        f(idx, m - z_p[idx], win, dy_p[idx], gates[(pl / c) * hw + idx]);
+            macro_rules! visit_plane {
+                ($pl:expr, |$idx:tt, $diff:tt, $win:tt, $dy:tt, $g:tt| $body:expr) => {{
+                    let pl = $pl;
+                    let (z_p, dy_p) = (&cs[pl * hw..(pl + 1) * hw], &dys[pl * hw..(pl + 1) * hw]);
+                    for y in 0..h {
+                        for x in 0..w {
+                            let $idx = y * w + x;
+                            let (m, $win) = ps_window_argmax(z_p, h, w, y, x);
+                            let ($diff, $dy, $g) = (m - z_p[$idx], dy_p[$idx], gates[(pl / c) * hw + $idx]);
+                            $body
+                        }
                     }
-                }
+                }};
             }
             let dc_out = need[0].then(|| {
                 let mut dc = crate::cpu::alloc_zeroed(total);
                 crate::cpu::run_par_chunks(&mut dc, hw, par_pl, |pl, dc_p| {
                     let a = alphas[pl % c];
-                    visit_plane(&cs, &dys, &gates, c, h, w, pl, |idx, _, win, dy, g| {
+                    visit_plane!(pl, |idx, _diff, win, dy, g| {
                         let w_p = a * g;
                         if win == idx && w_p.is_finite() {
                             dc_p[idx] += dy;
@@ -487,7 +470,10 @@ fn peak_suppress_backward_cpu_f32(
                 let mut per_plane = vec![0.0f32; b * c];
                 crate::cpu::run_par_chunks(&mut per_plane, 1, par_pl, |pl, slot| {
                     let mut sum = 0.0f32;
-                    visit_plane(&cs, &dys, &gates, c, h, w, pl, |_, diff, _, dy, g| sum -= (dy * g) * diff);
+                    visit_plane!(pl, |idx, diff, _win, dy, g| {
+                        let _ = idx;
+                        sum -= (dy * g) * diff;
+                    });
                     slot[0] = sum;
                 });
                 (0..c)
@@ -498,7 +484,7 @@ fn peak_suppress_backward_cpu_f32(
                 let mut dg = crate::cpu::alloc_zeroed(b * hw);
                 crate::cpu::run_par_chunks(&mut dg, hw, total >= crate::cpu::PAR_MIN && b > 1, |bi, dg_b| {
                     for (ci, &a) in alphas.iter().enumerate() {
-                        visit_plane(&cs, &dys, &gates, c, h, w, bi * c + ci, |idx, diff, _, dy, _| {
+                        visit_plane!(bi * c + ci, |idx, diff, _win, dy, _g| {
                             dg_b[idx] -= (dy * a) * diff;
                         });
                     }

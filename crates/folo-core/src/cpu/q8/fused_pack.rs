@@ -24,52 +24,61 @@ pub(super) const PACK_MAX_KS: usize = PACK_WORDS / NR;
 /// Minimum output channel groups (`og = c_out / 4`) in a task to amortize B-panel packing.
 pub(super) const PACK_MIN_OG: usize = 4;
 
-/// 32-byte aligned L1-resident stack buffer for packed `[chunk][ks][NR]` `u32` C4 words.
+/// 64-byte aligned L1-resident stack buffer for packed `[chunk][ks][NR]` `u32` C4 words
+/// (satisfies both 32-byte AVX2 and 64-byte AVX-512 alignment).
 /// Stored as `MaybeUninit` so each task avoids a 24 KiB stack `memset` prologue on every call.
-#[repr(align(32))]
-struct PackedB(std::mem::MaybeUninit<[u32; PACK_WORDS]>);
+#[repr(align(64))]
+pub(super) struct PackedB(std::mem::MaybeUninit<[u32; PACK_WORDS]>);
 
 impl PackedB {
     #[inline(always)]
-    fn uninit() -> Self {
+    pub(super) fn uninit() -> Self {
         Self(std::mem::MaybeUninit::uninit())
     }
     #[inline(always)]
-    fn as_ptr(&self) -> *const u32 {
+    pub(super) fn as_ptr(&self) -> *const u32 {
         self.0.as_ptr() as *const u32
     }
     #[inline(always)]
-    fn as_mut_ptr(&mut self) -> *mut u32 {
+    pub(super) fn as_mut_ptr(&mut self) -> *mut u32 {
         self.0.as_mut_ptr() as *mut u32
     }
 }
 
 #[inline]
-fn pack_eligible(wq: usize, ow: usize, ob_len: usize, total_ks: usize, hw: usize) -> bool {
-    wq == ow
-        && ob_len >= PACK_MIN_OG
-        && (8..=PACK_MAX_KS).contains(&total_ks)
-        && (hw >= 1024 || total_ks >= 48)
+fn pack_eligible(wq: usize, ow: usize, ob_len: usize, total_ks: usize, hw: usize, max_ks: usize) -> bool {
+    wq == ow && ob_len >= PACK_MIN_OG && (8..=max_ks).contains(&total_ks) && (hw >= 1024 || total_ks >= 48)
+}
+
+#[inline]
+pub(super) fn should_pack_1x1_with(t: &SinglePartTask<'_>, max_ks: usize) -> bool {
+    let hw = match t.b_mode {
+        BMode::Pointwise1x1 { hw, .. } | BMode::Pointwise1x1Parts { hw, .. } => hw,
+        BMode::Rows => return false,
+    };
+    pack_eligible(t.c.wq, t.c.ow, t.c.ob_end.saturating_sub(t.c.ob_start), t.ks, hw, max_ks)
+}
+
+#[inline]
+pub(super) fn should_pack_1x1_multi_with(t: &MultiPartTask<'_>, max_ks: usize) -> bool {
+    if t.pointwise_hw == 0 || t.parts.is_empty() {
+        return false;
+    }
+    let total_ks: usize = t.parts.iter().map(|p| p.ks).sum();
+    pack_eligible(t.c.wq, t.c.ow, t.c.ob_end.saturating_sub(t.c.ob_start), total_ks, t.pointwise_hw, max_ks)
 }
 
 /// Returns true when `t` benefits from L1-resident B-panel packing on 256-bit x86-64 ISAs.
 #[inline]
 pub(super) fn should_pack_1x1(t: &SinglePartTask<'_>) -> bool {
-    let hw = match t.b_mode {
-        BMode::Pointwise1x1 { hw, .. } | BMode::Pointwise1x1Parts { hw, .. } => hw,
-        BMode::Rows => return false,
-    };
-    pack_eligible(t.c.wq, t.c.ow, t.c.ob_end.saturating_sub(t.c.ob_start), t.ks, hw)
+    should_pack_1x1_with(t, PACK_MAX_KS)
 }
 
 /// Returns true when a decoupled multi-part `1×1` conv benefits from packing all parts' B panels once per
 /// chunk block into L1D (`PackedB`).
 #[inline]
 pub(super) fn should_pack_1x1_multi(t: &MultiPartTask<'_>) -> bool {
-    let total_ks: usize = t.parts.iter().map(|p| p.ks).sum();
-    t.pointwise_hw != 0
-        && !t.parts.is_empty()
-        && pack_eligible(t.c.wq, t.c.ow, t.c.ob_end.saturating_sub(t.c.ob_start), total_ks, t.pointwise_hw)
+    should_pack_1x1_multi_with(t, PACK_MAX_KS)
 }
 
 #[inline(always)]

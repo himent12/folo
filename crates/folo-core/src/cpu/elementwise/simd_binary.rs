@@ -65,6 +65,22 @@ unsafe fn load_u8_mask8(p: *const u8) -> __m256 {
     _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_cvtepu8_epi32(bytes), _mm256_setzero_si256()))
 }
 
+macro_rules! where_k {
+    ($k:ident ($c:ident: &[$c_ty:ty], $a:ident: $at:ty, $b:ident: $bt:ty, $out:ident), $mask8:ident, $truthy:expr; init: { $($init:stmt;)* }; |$off:ident| ($va:expr, $vb:expr); tail: |$i:ident| ($sa:expr, $sb:expr)) => {
+        #[target_feature(enable = "avx2")]
+        unsafe fn $k($c: &[$c_ty], $a: $at, $b: $bt, $out: &mut [f32]) {
+            let cp = $c.as_ptr();
+            $($init)*
+            let done = x86_loop!(avx2, step; $out.len(), $out.as_mut_ptr(), |$off| {
+                _mm256_blendv_ps($vb, $va, $mask8(cp.add($off)))
+            });
+            for $i in done..$out.len() {
+                $out[$i] = if ($truthy)($c[$i]) { $sa } else { $sb };
+            }
+        }
+    };
+}
+
 macro_rules! define_where_avx2 {
     ($fn_name:ident, $c_ty:ty, $mask8:ident, $truthy:expr) => {
         pub(super) fn $fn_name(
@@ -78,71 +94,13 @@ macro_rules! define_where_avx2 {
             if !has_avx2() {
                 return where3(c, lc, a, la, b, lb, $truthy);
             }
-            #[target_feature(enable = "avx2")]
-            unsafe fn k111(c: &[$c_ty], a: &[f32], b: &[f32], out: &mut [f32]) {
-                assert!(c.len() == out.len() && a.len() == out.len() && b.len() == out.len());
-                let (cp, ap, bp) = (c.as_ptr(), a.as_ptr(), b.as_ptr());
-                let i = x86_loop!(avx2, step; out.len(), out.as_mut_ptr(), |off| _mm256_blendv_ps(
-                    _mm256_loadu_ps(bp.add(off)),
-                    _mm256_loadu_ps(ap.add(off)),
-                    $mask8(cp.add(off)),
-                ));
-                out[i..]
-                    .iter_mut()
-                    .zip(&c[i..])
-                    .zip(&a[i..])
-                    .zip(&b[i..])
-                    .for_each(|(((o, &cv), &av), &bv)| *o = if ($truthy)(cv) { av } else { bv });
-            }
-            #[target_feature(enable = "avx2")]
-            unsafe fn k110(c: &[$c_ty], a: &[f32], b: f32, out: &mut [f32]) {
-                assert!(c.len() == out.len() && a.len() == out.len());
-                let (cp, ap, bv) = (c.as_ptr(), a.as_ptr(), _mm256_set1_ps(b));
-                let i = x86_loop!(avx2, step; out.len(), out.as_mut_ptr(), |off| _mm256_blendv_ps(
-                    bv,
-                    _mm256_loadu_ps(ap.add(off)),
-                    $mask8(cp.add(off)),
-                ));
-                out[i..]
-                    .iter_mut()
-                    .zip(&c[i..])
-                    .zip(&a[i..])
-                    .for_each(|((o, &cv), &av)| *o = if ($truthy)(cv) { av } else { b });
-            }
-            #[target_feature(enable = "avx2")]
-            unsafe fn k101(c: &[$c_ty], a: f32, b: &[f32], out: &mut [f32]) {
-                assert!(c.len() == out.len() && b.len() == out.len());
-                let (cp, bp, av) = (c.as_ptr(), b.as_ptr(), _mm256_set1_ps(a));
-                let i = x86_loop!(avx2, step; out.len(), out.as_mut_ptr(), |off| _mm256_blendv_ps(
-                    _mm256_loadu_ps(bp.add(off)),
-                    av,
-                    $mask8(cp.add(off)),
-                ));
-                out[i..]
-                    .iter_mut()
-                    .zip(&c[i..])
-                    .zip(&b[i..])
-                    .for_each(|((o, &cv), &bv)| *o = if ($truthy)(cv) { a } else { bv });
-            }
-            #[target_feature(enable = "avx2")]
-            unsafe fn k100(c: &[$c_ty], a: f32, b: f32, out: &mut [f32]) {
-                assert_eq!(c.len(), out.len());
-                let (cp, av, bv) = (c.as_ptr(), _mm256_set1_ps(a), _mm256_set1_ps(b));
-                let i = x86_loop!(avx2, step; out.len(), out.as_mut_ptr(), |off| _mm256_blendv_ps(
-                    bv,
-                    av,
-                    $mask8(cp.add(off)),
-                ));
-                out[i..].iter_mut().zip(&c[i..]).for_each(|(o, &cv)| *o = if ($truthy)(cv) { a } else { b });
-            }
+            where_k!(k111 (c: &[$c_ty], a: &[f32], b: &[f32], out), $mask8, $truthy; init: { assert!(c.len() == out.len() && a.len() == out.len() && b.len() == out.len()); }; |off| (_mm256_loadu_ps(a.as_ptr().add(off)), _mm256_loadu_ps(b.as_ptr().add(off))); tail: |i| (a[i], b[i]));
+            where_k!(k110 (c: &[$c_ty], a: &[f32], b: f32, out), $mask8, $truthy; init: { assert!(c.len() == out.len() && a.len() == out.len()); let bv = _mm256_set1_ps(b); }; |off| (_mm256_loadu_ps(a.as_ptr().add(off)), bv); tail: |i| (a[i], b));
+            where_k!(k101 (c: &[$c_ty], a: f32, b: &[f32], out), $mask8, $truthy; init: { assert!(c.len() == out.len() && b.len() == out.len()); let av = _mm256_set1_ps(a); }; |off| (av, _mm256_loadu_ps(b.as_ptr().add(off))); tail: |i| (a, b[i]));
+            where_k!(k100 (c: &[$c_ty], a: f32, b: f32, out), $mask8, $truthy; init: { assert_eq!(c.len(), out.len()); let (av, bv) = (_mm256_set1_ps(a), _mm256_set1_ps(b)); }; |_off| (av, bv); tail: |_i| (a, b));
             // SAFETY: `has_avx2()` checked above; every slice has matching length.
             where3_with(
-                c,
-                lc,
-                a,
-                la,
-                b,
-                lb,
+                c, lc, a, la, b, lb,
                 |c, a, b, o| unsafe { k111(c, a, b, o) },
                 |c, a, b, o| unsafe { k110(c, a, b, o) },
                 |c, a, b, o| unsafe { k101(c, a, b, o) },

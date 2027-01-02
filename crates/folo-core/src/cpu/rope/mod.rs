@@ -101,6 +101,11 @@ pub(super) fn cast_dt(t: Tensor, dt: DType) -> Result<Tensor> {
     if t.dtype() == dt { Ok(t) } else { crate::with_no_grad(|| t.to_dtype(dt)) }
 }
 
+#[inline]
+pub(super) fn wrap_f32_cast(v: Vec<f32>, shape: Shape, dt: DType) -> Result<Tensor> {
+    cast_dt(Tensor::from_storage(Storage::Cpu(CpuStorage::F32(v)), shape)?, dt)
+}
+
 /// Serial, lock-safe gather of an `F32` or `F16` CPU view into a pre-allocated `f32` buffer.
 /// Never allocates and never enters Rayon.
 pub(super) fn gather_float_into(v: &View<'_>, out: &mut [f32], op: &'static str) -> Result<()> {
@@ -189,8 +194,7 @@ pub(super) struct SerialPrep {
 impl SerialPrep {
     /// Must be called BEFORE acquiring any storage read lock (`alloc_uninit` under `poison_uninit` may use Rayon).
     pub(super) fn new(t: &Tensor, len: usize) -> Self {
-        let range = (t.dtype() == DType::F32).then(|| t.layout().contiguous_range()).flatten();
-        let scratch = range.is_none().then(|| PooledSlice::Owned(alloc_uninit(len)));
+        let (range, scratch) = ParInput::prealloc(t, len);
         Self { range, scratch }
     }
 
@@ -277,7 +281,42 @@ impl TableLayout {
         Ok(())
     }
 
-    fn as_cfg<'a>(&self, p: &QkvCpuParams<'_>, buf: &'a [f32]) -> QkvKernelCfg<'a> {
+    pub(super) fn push_lens<const N: usize>(&self, hd: usize, lens: &mut SmallVec<[usize; N]>) {
+        if self.wq.is_some() {
+            lens.push(hd);
+        }
+        if self.wk.is_some() {
+            lens.push(hd);
+        }
+        if let Some(ref rl) = self.rope {
+            lens.extend(rl.ranges.iter().map(Range::len));
+        }
+    }
+
+    pub(super) fn as_cfg_from_slices<'a>(
+        &self,
+        p: &QkvCpuParams<'_>,
+        slices: &[&'a [f32]],
+    ) -> QkvKernelCfg<'a> {
+        QkvKernelCfg {
+            qk_norm: p.qk_norm,
+            wq: self.wq.as_ref().map(|(i, _)| slices[*i]),
+            wk: self.wk.as_ref().map(|(i, _)| slices[*i]),
+            eps_q: p.eps_q,
+            eps_k: p.eps_k,
+            rope: self.rope.as_ref().map(|rl| RopeTables {
+                ch: slices[rl.idxs[0]],
+                sh: slices[rl.idxs[1]],
+                cw: slices[rl.idxs[2]],
+                sw: slices[rl.idxs[3]],
+                gh: rl.gh,
+                gw: rl.gw,
+                q: p.hd / 4,
+            }),
+        }
+    }
+
+    pub(super) fn as_cfg<'a>(&self, p: &QkvCpuParams<'_>, buf: &'a [f32]) -> QkvKernelCfg<'a> {
         QkvKernelCfg {
             qk_norm: p.qk_norm,
             wq: self.wq.as_ref().map(|(_, r)| &buf[r.clone()]),
@@ -341,6 +380,45 @@ impl<'a> ParInput<'a> {
             Self::Owned(_) => true,
         }
     }
+
+    #[inline]
+    fn with_slice(&self, op: &'static str, f: impl FnOnce(&[f32])) -> bool {
+        match self {
+            Self::Owned(xs) => {
+                f(xs);
+                true
+            }
+            Self::Locked(t, range, wgen) => try_with_views_dyn(&[*t], |vs| {
+                if t.storage_write_generation() != *wgen {
+                    return false;
+                }
+                let Ok(data) = f32s(&vs[0], op) else { return false };
+                let Some(xs) = data.get(range.clone()) else { return false };
+                f(xs);
+                true
+            })
+            .unwrap_or(false),
+        }
+    }
+}
+
+fn gather_rope4(vs: &[View<'_>], td: &mut [f32], hq: usize, wq: usize, op: &'static str) -> Result<()> {
+    gather_float_into(&vs[0], &mut td[0..hq], op)?;
+    gather_float_into(&vs[1], &mut td[hq..2 * hq], op)?;
+    gather_float_into(&vs[2], &mut td[2 * hq..2 * hq + wq], op)?;
+    gather_float_into(&vs[3], &mut td[2 * hq + wq..2 * hq + 2 * wq], op)
+}
+
+fn rope4_tables(ts: &[f32], hq: usize, wq: usize, gh: usize, gw: usize, q: usize) -> RopeTables<'_> {
+    RopeTables {
+        ch: &ts[0..hq],
+        sh: &ts[hq..2 * hq],
+        cw: &ts[2 * hq..2 * hq + wq],
+        sw: &ts[2 * hq + wq..2 * hq + 2 * wq],
+        gh,
+        gw,
+        q,
+    }
 }
 
 // ---------- 1. Standalone 2-D RoPE (CPU F32 & F16) ----------
@@ -401,18 +479,14 @@ pub(crate) fn rope2d_cpu(
             rope2d_rows(xs, &mut dst, &tabs, 0, total_rows, d, inverse);
             Ok(())
         })?;
-        return cast_dt(Tensor::from_storage(Storage::Cpu(CpuStorage::F32(dst)), x.shape().clone())?, dt);
+        return wrap_f32_cast(dst, x.shape().clone(), dt);
     }
 
     // Pack all 4 tables AND validate/prepare `x` under ONE deduplicated deadlock-free read guard.
     let mut tab_buf = FlatBuf::alloc(tab_total);
     let (x_range, x_scratch) = ParInput::prealloc(x, total);
     let x_in = with_views_deadlock_free(&[x, cos_h, sin_h, cos_w, sin_w], |vs| -> Result<ParInput<'_>> {
-        let td = tab_buf.as_mut_slice();
-        gather_float_into(&vs[1], &mut td[0..hq], OP)?;
-        gather_float_into(&vs[2], &mut td[hq..2 * hq], OP)?;
-        gather_float_into(&vs[3], &mut td[2 * hq..2 * hq + wq], OP)?;
-        gather_float_into(&vs[4], &mut td[2 * hq + wq..tab_total], OP)?;
+        gather_rope4(&vs[1..5], tab_buf.as_mut_slice(), hq, wq, OP)?;
         ParInput::finalize_under_lock(x, &vs[0], x_range, x_scratch, OP)
     })?;
 
@@ -425,53 +499,20 @@ pub(crate) fn rope2d_cpu(
     let dst_ptr = SendPtr(dst.as_mut_ptr());
     let ok = AtomicBool::new(true);
     {
-        let ts = tab_buf.as_slice();
-        let tabs = RopeTables {
-            ch: &ts[0..hq],
-            sh: &ts[hq..2 * hq],
-            cw: &ts[2 * hq..2 * hq + wq],
-            sw: &ts[2 * hq + wq..tab_total],
-            gh,
-            gw,
-            q,
-        };
+        let tabs = rope4_tables(tab_buf.as_slice(), hq, wq, gh, gw, q);
         run_par(n_tasks, true, |ti| {
             if !ok.load(Ordering::Relaxed) {
                 return;
             }
             let r0 = ti * rows_per_task;
             let r1 = (r0 + rows_per_task).min(total_rows);
-            let elem0 = r0 * row_len;
-            let elem_len = (r1 - r0) * row_len;
+            let (elem0, elem_len) = (r0 * row_len, (r1 - r0) * row_len);
             // SAFETY: tasks own disjoint row ranges `r0..r1` within `0..total_rows` and `total` fits `isize::MAX`.
             let out_slice = unsafe { std::slice::from_raw_parts_mut(dst_ptr.ptr().add(elem0), elem_len) };
-            match &x_in {
-                ParInput::Owned(xs) => {
-                    rope2d_rows(&xs[elem0..elem0 + elem_len], out_slice, &tabs, r0, r1 - r0, d, inverse);
-                }
-                ParInput::Locked(xt, range, wgen) => {
-                    let done = try_with_views_dyn(&[*xt], |vs| {
-                        if xt.storage_write_generation() != *wgen {
-                            return false;
-                        }
-                        let Ok(data) = f32s(&vs[0], OP) else { return false };
-                        let Some(xs_all) = data.get(range.clone()) else { return false };
-                        rope2d_rows(
-                            &xs_all[elem0..elem0 + elem_len],
-                            out_slice,
-                            &tabs,
-                            r0,
-                            r1 - r0,
-                            d,
-                            inverse,
-                        );
-                        true
-                    })
-                    .unwrap_or(false);
-                    if !done {
-                        ok.store(false, Ordering::Relaxed);
-                    }
-                }
+            if !x_in.with_slice(OP, |xs| {
+                rope2d_rows(&xs[elem0..elem0 + elem_len], out_slice, &tabs, r0, r1 - r0, d, inverse);
+            }) {
+                ok.store(false, Ordering::Relaxed);
             }
         });
     }
@@ -483,27 +524,13 @@ pub(crate) fn rope2d_cpu(
         with_views_deadlock_free(&[x, cos_h, sin_h, cos_w, sin_w], |vs| -> Result<()> {
             let PooledSlice::Owned(ref mut xbuf) = x_retry else { unreachable!() };
             gather_float_into(&vs[0], xbuf, OP)?;
-            let td = tab_buf.as_mut_slice();
-            gather_float_into(&vs[1], &mut td[0..hq], OP)?;
-            gather_float_into(&vs[2], &mut td[hq..2 * hq], OP)?;
-            gather_float_into(&vs[3], &mut td[2 * hq..2 * hq + wq], OP)?;
-            gather_float_into(&vs[4], &mut td[2 * hq + wq..tab_total], OP)?;
-            Ok(())
+            gather_rope4(&vs[1..5], tab_buf.as_mut_slice(), hq, wq, OP)
         })?;
-        let ts = tab_buf.as_slice();
-        let tabs = RopeTables {
-            ch: &ts[0..hq],
-            sh: &ts[hq..2 * hq],
-            cw: &ts[2 * hq..2 * hq + wq],
-            sw: &ts[2 * hq + wq..tab_total],
-            gh,
-            gw,
-            q,
-        };
+        let tabs = rope4_tables(tab_buf.as_slice(), hq, wq, gh, gw, q);
         rope2d_rows(&x_retry, &mut dst, &tabs, 0, total_rows, d, inverse);
     }
 
-    cast_dt(Tensor::from_storage(Storage::Cpu(CpuStorage::F32(dst)), x.shape().clone())?, dt)
+    wrap_f32_cast(dst, x.shape().clone(), dt)
 }
 
 // ---------- 2. Fused QKV + QK-RMSNorm + 2-D RoPE Forward (CPU F32 & F16) ----------
@@ -555,17 +582,7 @@ pub(crate) fn qkv_qk_norm_rope2d_cpu(
 
     if !parallel {
         let mut lens: SmallVec<[usize; 7]> = smallvec::smallvec![qkv_elems];
-        if tlayout.wq.is_some() {
-            lens.push(hd);
-        }
-        if tlayout.wk.is_some() {
-            lens.push(hd);
-        }
-        if let Some(ref rl) = tlayout.rope {
-            for r in &rl.ranges {
-                lens.push(r.len());
-            }
-        }
+        tlayout.push_lens(hd, &mut lens);
         let mut preps: SmallVec<[SerialPrep; 7]> =
             ts.iter().zip(lens).map(|(t, len)| SerialPrep::new(t, len)).collect();
         with_views_deadlock_free(&ts, |vs| -> Result<()> {
@@ -573,22 +590,7 @@ pub(crate) fn qkv_qk_norm_rope2d_cpu(
             for (prep, v) in preps.iter_mut().zip(vs) {
                 slices.push(prep.as_slice(v, OP)?);
             }
-            let cfg = QkvKernelCfg {
-                qk_norm: p.qk_norm,
-                wq: tlayout.wq.as_ref().map(|(i, _)| slices[*i]),
-                wk: tlayout.wk.as_ref().map(|(i, _)| slices[*i]),
-                eps_q: p.eps_q,
-                eps_k: p.eps_k,
-                rope: tlayout.rope.as_ref().map(|rl| RopeTables {
-                    ch: slices[rl.idxs[0]],
-                    sh: slices[rl.idxs[1]],
-                    cw: slices[rl.idxs[2]],
-                    sw: slices[rl.idxs[3]],
-                    gh: rl.gh,
-                    gw: rl.gw,
-                    q: hd / 4,
-                }),
-            };
+            let cfg = tlayout.as_cfg_from_slices(p, &slices);
             for bi in 0..b {
                 // SAFETY: serial loop over disjoint batch indices `bi`; all dimensions checked above.
                 unsafe { qkv_fwd_tile(slices[0], out, &cfg, bi, 0, n, n, h, hd) };
@@ -621,27 +623,11 @@ pub(crate) fn qkv_qk_norm_rope2d_cpu(
                 let bi = ti / tiles_per_b;
                 let n0 = (ti % tiles_per_b) * nt;
                 let n1 = (n0 + nt).min(n);
-                match &qkv_in {
-                    ParInput::Owned(xs) => {
-                        // SAFETY: tasks own disjoint `(bi, n0..n1)` ranges; all dimensions checked above.
-                        unsafe { qkv_fwd_tile(xs, out, &cfg, bi, n0, n1, n, h, hd) };
-                    }
-                    ParInput::Locked(qt, range, wgen) => {
-                        let done = try_with_views_dyn(&[*qt], |vs| {
-                            if qt.storage_write_generation() != *wgen {
-                                return false;
-                            }
-                            let Ok(data) = f32s(&vs[0], OP) else { return false };
-                            let Some(xs) = data.get(range.clone()) else { return false };
-                            // SAFETY: tasks own disjoint `(bi, n0..n1)` ranges while `qt` is read-locked.
-                            unsafe { qkv_fwd_tile(xs, out, &cfg, bi, n0, n1, n, h, hd) };
-                            true
-                        })
-                        .unwrap_or(false);
-                        if !done {
-                            ok.store(false, Ordering::Relaxed);
-                        }
-                    }
+                if !qkv_in.with_slice(OP, |xs| {
+                    // SAFETY: tasks own disjoint `(bi, n0..n1)` ranges; all dimensions checked above.
+                    unsafe { qkv_fwd_tile(xs, out, &cfg, bi, n0, n1, n, h, hd) };
+                }) {
+                    ok.store(false, Ordering::Relaxed);
                 }
             });
         }
@@ -653,8 +639,7 @@ pub(crate) fn qkv_qk_norm_rope2d_cpu(
             with_views_deadlock_free(&ts, |vs| -> Result<()> {
                 let PooledSlice::Owned(ref mut qbuf) = qkv_retry else { unreachable!() };
                 gather_float_into(&vs[0], qbuf, OP)?;
-                tlayout.gather_from_views(vs, tab_buf.as_mut_slice(), OP)?;
-                Ok(())
+                tlayout.gather_from_views(vs, tab_buf.as_mut_slice(), OP)
             })?;
             let cfg = tlayout.as_cfg(p, tab_buf.as_slice());
             for bi in 0..b {
@@ -666,9 +651,9 @@ pub(crate) fn qkv_qk_norm_rope2d_cpu(
 
     let sh = Shape::new(&[b, h, n, hd]);
     Ok((
-        cast_dt(Tensor::from_storage(Storage::Cpu(CpuStorage::F32(qo)), sh.clone())?, dt)?,
-        cast_dt(Tensor::from_storage(Storage::Cpu(CpuStorage::F32(ko)), sh.clone())?, dt)?,
-        cast_dt(Tensor::from_storage(Storage::Cpu(CpuStorage::F32(vo)), sh)?, dt)?,
+        wrap_f32_cast(qo, sh.clone(), dt)?,
+        wrap_f32_cast(ko, sh.clone(), dt)?,
+        wrap_f32_cast(vo, sh, dt)?,
         save.then(|| Tensor::from_storage(Storage::Cpu(CpuStorage::F32(rstd)), Shape::new(&[2, b, h, n])))
             .transpose()?,
     ))

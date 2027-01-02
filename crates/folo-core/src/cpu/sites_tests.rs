@@ -83,13 +83,8 @@ fn sites_dense_parity_fallback_and_validation() {
         );
         if !expect_f4 {
             let b4 = winograd4_calls()[1];
-            assert_eq!(
-                (
-                    check_mode(&x, &wt, Some(&b), &P3, Some(UnaryOp::Silu), &at, false),
-                    winograd4_calls()[1] - b4
-                ),
-                (1, 0)
-            );
+            assert_eq!(check_mode(&x, &wt, Some(&b), &P3, Some(UnaryOp::Silu), &at, false), 1);
+            assert_eq!(winograd4_calls()[1] - b4, 0);
         } else {
             let _g = no_grad();
             let dense = to_f32(&x.conv2d_act(&wt, Some(&b), &P3, Some(UnaryOp::Silu)).unwrap());
@@ -99,10 +94,10 @@ fn sites_dense_parity_fallback_and_validation() {
             assert_eq!((winograd_calls()[1] - b2, winograd4_calls()[1] - b4), (1, 0));
             for &s in &at {
                 let (img, pix) = (s as usize / (h * w), s as usize % (h * w));
-                for oc in 0..o {
+                assert!((0..o).all(|oc| {
                     let i = (img * o + oc) * h * w + pix;
-                    assert!(y[i].is_finite() && (y[i] - dense[i]).abs() < 1e-4);
-                }
+                    y[i].is_finite() && (y[i] - dense[i]).abs() < 1e-4
+                }));
             }
         }
     }
@@ -218,11 +213,13 @@ fn winograd_sites_isolation_and_tile_exclusivity() {
         let (tw, all, mut dense) =
             (w.div_ceil(tile), h.div_ceil(tile) * w.div_ceil(tile), vec![0f32; n * o * h * w]);
         let u = if f4 { transform_weights4(&wt, o, c) } else { transform_weights(&wt, o, c) };
-        if f4 {
-            winograd4_forward(inp, &wt, &u, &mut dense, &g, None);
-        } else {
-            winograd_forward(inp, &u, &mut dense, &g, None);
-        }
+        let run_wino = |out: &mut [f32], at: Option<&[Vec<u32>]>| match (f4, at) {
+            (true, None) => winograd4_forward(inp, &wt, &u, out, &g, None),
+            (false, None) => winograd_forward(inp, &u, out, &g, None),
+            (true, Some(l)) => winograd4_forward_at(inp, &wt, &u, out, &g, None, l),
+            (false, Some(l)) => winograd_forward_at(inp, &u, out, &g, None, l),
+        };
+        run_wino(&mut dense, None);
         let list = vec![
             0,
             1,
@@ -233,24 +230,18 @@ fn winograd_sites_isolation_and_tile_exclusivity() {
             (all - 2) as u32,
             (all - 1) as u32,
         ];
-        let lists = vec![list.clone(), Vec::new()];
+        let lists = [list.clone(), Vec::new()];
         for threads in [1, 3, rayon::current_num_threads()] {
             let mut out = vec![f32::NAN; n * o * h * w];
-            with_threads(threads, || {
-                if f4 {
-                    winograd4_forward_at(inp, &wt, &u, &mut out, &g, None, &lists);
-                } else {
-                    winograd_forward_at(inp, &u, &mut out, &g, None, &lists);
-                }
-            });
+            with_threads(threads, || run_wino(&mut out, Some(&lists)));
             for (i, (&got, &want)) in out.iter().zip(&dense).enumerate() {
                 let (img, pix) = (i / (o * h * w), i % (h * w));
                 let t = ((pix / w) / tile * tw + (pix % w) / tile) as u32;
-                if img == 0 && list.contains(&t) {
-                    assert_eq!(got.to_bits(), want.to_bits());
+                assert!(if img == 0 && list.contains(&t) {
+                    got.to_bits() == want.to_bits()
                 } else {
-                    assert!(got.is_nan());
-                }
+                    got.is_nan()
+                });
             }
         }
     }

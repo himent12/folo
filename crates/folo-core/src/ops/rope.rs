@@ -7,7 +7,7 @@ use super::{
     cast_dtype, grads, opt_unsupported_f16, push_opt, to_f32_detached, with_views_dyn, with_views_of,
 };
 use crate::backend::{QkvNormRopeParams, Rope2dViews};
-use crate::cpu::rope::QkvCpuParams;
+pub(super) use crate::cpu::rope::QkvCpuParams as QkvCfg;
 use crate::{DType, Error, Result, Shape, Storage, Tensor};
 
 fn check_rope_tables(
@@ -159,20 +159,6 @@ fn rope2d_table_grads_one(
 
 pub(super) type Rope2dArg<'a> = (&'a Tensor, &'a Tensor, &'a Tensor, &'a Tensor, usize, usize);
 
-#[derive(Clone, Copy)]
-pub(super) struct QkvCfg<'a> {
-    pub b: usize,
-    pub n: usize,
-    pub h: usize,
-    pub hd: usize,
-    pub qk_norm: bool,
-    pub w_q: Option<&'a Tensor>,
-    pub w_k: Option<&'a Tensor>,
-    pub eps_q: f32,
-    pub eps_k: f32,
-    pub rope2d: Option<Rope2dArg<'a>>,
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn validate_qkv_cfg<'a>(
     qkv: &Tensor,
@@ -223,23 +209,6 @@ pub(super) fn validate_qkv_cfg<'a>(
     Ok(QkvCfg { b, n, h: num_heads, hd, qk_norm, w_q, w_k, eps_q, eps_k, rope2d })
 }
 
-impl<'a> QkvCfg<'a> {
-    fn as_cpu_params(&self) -> QkvCpuParams<'a> {
-        QkvCpuParams {
-            b: self.b,
-            n: self.n,
-            h: self.h,
-            hd: self.hd,
-            qk_norm: self.qk_norm,
-            w_q: self.w_q,
-            w_k: self.w_k,
-            eps_q: self.eps_q,
-            eps_k: self.eps_k,
-            rope2d: self.rope2d,
-        }
-    }
-}
-
 fn cast_opt4(mut raw: [Option<Tensor>; 4], dts: [DType; 4]) -> Result<[Option<Tensor>; 4]> {
     for i in 0..4 {
         if let Some(t) = raw[i].take() {
@@ -284,24 +253,12 @@ fn qkv_composite(
 #[cfg(test)]
 pub(crate) fn qkv_bwd_composite_for_test(
     qkv: &Tensor,
-    p: &QkvCpuParams<'_>,
+    p: &QkvCfg<'_>,
     grads_in: [Option<&Tensor>; 3],
     rstd_qk: Option<&Tensor>,
     need: [bool; 3],
 ) -> Result<(Option<Tensor>, Option<Tensor>, Option<Tensor>)> {
-    let c = QkvCfg {
-        b: p.b,
-        n: p.n,
-        h: p.h,
-        hd: p.hd,
-        qk_norm: p.qk_norm,
-        w_q: p.w_q,
-        w_k: p.w_k,
-        eps_q: p.eps_q,
-        eps_k: p.eps_k,
-        rope2d: p.rope2d,
-    };
-    qkv_bwd_composite(qkv, &c, grads_in, rstd_qk, need)
+    qkv_bwd_composite(qkv, p, grads_in, rstd_qk, need)
 }
 
 fn qkv_bwd_composite(
@@ -407,7 +364,7 @@ pub(super) fn qkv_qk_norm_rope2d_raw(
     const OP: &str = "qkv_qk_norm_rope2d";
     let out_shape = Shape::new(&[c.b, c.h, c.n, c.hd]);
     if qkv.device().is_cpu() {
-        return crate::cpu::rope::qkv_qk_norm_rope2d_cpu(qkv, &c.as_cpu_params(), save_rstd);
+        return crate::cpu::rope::qkv_qk_norm_rope2d_cpu(qkv, c, save_rstd);
     }
     if qkv.dims().contains(&0) {
         let z = || Tensor::zeros_with(out_shape.clone(), qkv.dtype(), qkv.device());
@@ -446,13 +403,7 @@ pub(super) fn qkv_qk_norm_rope2d_bwd_raw(
         return Ok((None, None, None));
     }
     if qkv.device().is_cpu() {
-        return crate::cpu::rope::qkv_qk_norm_rope2d_bwd_cpu(
-            qkv,
-            &c.as_cpu_params(),
-            grads_in,
-            rstd_qk,
-            need,
-        );
+        return crate::cpu::rope::qkv_qk_norm_rope2d_bwd_cpu(qkv, c, grads_in, rstd_qk, need);
     }
     if qkv.dims().contains(&0) {
         return Ok((

@@ -1,9 +1,33 @@
 use super::*;
 use crate::DType;
-use crate::cpu::test_support::{assert_tensor_same, to_f32, with_poison_uninit, with_threads_no_grad};
+use crate::cpu::test_support::{
+    assert_bits_eq, assert_same_slice, assert_tensor_same, bits, tensor_bits, to_f32, with_poison_uninit,
+    with_threads_no_grad,
+};
 use crate::ops::qkv_bwd_composite_for_test;
 use crate::rng::Rng;
 use crate::testing::{GradCheck, grad_check_with};
+
+fn mk_params<'a>(
+    (b, n, h, hd): (usize, usize, usize, usize),
+    qk_norm: bool,
+    (w_q, w_k): (Option<&'a Tensor>, Option<&'a Tensor>),
+    (eps_q, eps_k): (f32, f32),
+    rope2d: Option<(&'a Tensor, &'a Tensor, &'a Tensor, &'a Tensor, usize, usize)>,
+) -> QkvCpuParams<'a> {
+    QkvCpuParams { b, n, h, hd, qk_norm, w_q, w_k, eps_q, eps_k, rope2d }
+}
+
+fn assert_opt_close(got: Option<&Tensor>, want: Option<&Tensor>, tol: f32, tag: &str) {
+    match (got, want) {
+        (Some(gt), Some(wt)) => {
+            assert_eq!((gt.dtype(), gt.dims()), (wt.dtype(), wt.dims()), "{tag}: meta");
+            assert_slice_close(&to_f32_any(gt), &to_f32_any(wt), tol, tag);
+        }
+        (None, None) => {}
+        (a, b) => panic!("{tag}: Some/None mismatch ({:?} vs {:?})", a.is_some(), b.is_some()),
+    }
+}
 
 fn to_f32_any(t: &Tensor) -> Vec<f32> {
     if t.dtype() == DType::F32 {
@@ -165,14 +189,7 @@ fn rope2d_bitwise_parity_all_widths_layouts_and_special_values() -> Result<()> {
             for threads in [1usize, 4] {
                 with_threads_no_grad(threads, || -> Result<()> {
                     let got = to_f32(&rope2d_cpu(&x, &ch, &sh, &cw, &sw, inverse)?);
-                    assert_eq!(got.len(), want.len());
-                    for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
-                        assert_eq!(
-                            g.to_bits(),
-                            w.to_bits(),
-                            "rope2d inv={inverse} t={threads} d={d} [{i}]: {g} vs {w}"
-                        );
-                    }
+                    assert_bits_eq(&got, &want, &format!("rope2d inv={inverse} t={threads} d={d}"));
                     Ok(())
                 })?;
             }
@@ -213,13 +230,7 @@ fn rope2d_bitwise_parity_all_widths_layouts_and_special_values() -> Result<()> {
         true,
     );
     let got = to_f32(&rope2d_cpu(&x_strided, &ch16, &sh16, &cw16, &sw16, true)?);
-    for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
-        if w.is_nan() {
-            assert!(g.is_nan(), "special[{i}]: expected NaN, got {g}");
-        } else {
-            assert_eq!(g.to_bits(), w.to_bits(), "special[{i}]: {g} vs {w}");
-        }
-    }
+    assert_same_slice(&got, &want, "special");
 
     // Internal driver also supports strided F16 primary `x` (public `Tensor::rope2d` currently checks F32
     // CPU activations via `check_float` while accepting F16 RoPE tables).
@@ -278,18 +289,13 @@ fn qkv_forward_parity_all_modes_widths_extremes_and_grad_invariance() -> Result<
             (true, true, true, true),
             (true, true, true, false),
         ] {
-            let p = QkvCpuParams {
-                b,
-                n,
-                h,
-                hd,
+            let p = mk_params(
+                (b, n, h, hd),
                 qk_norm,
-                w_q: (qk_norm && use_w).then_some(&wq),
-                w_k: (qk_norm && use_w).then_some(&wk),
-                eps_q: 1e-6,
-                eps_k: 2e-6,
-                rope2d: use_rope.then_some((&ch, &sh, &cw, &sw, gh, gw)),
-            };
+                ((qk_norm && use_w).then_some(&wq), (qk_norm && use_w).then_some(&wk)),
+                (1e-6, 2e-6),
+                use_rope.then_some((&ch, &sh, &cw, &sw, gh, gw)),
+            );
             let wq_s = (qk_norm && use_w).then_some(&wqv[..]);
             let wk_s = (qk_norm && use_w).then_some(&wkv[..]);
             let r_s = use_rope.then_some((&chv[..], &shv[..], &cwv[..], &swv[..], gw));
@@ -299,10 +305,7 @@ fn qkv_forward_parity_all_modes_widths_extremes_and_grad_invariance() -> Result<
             let tag = format!("b={b},h={h},hd={hd},norm={qk_norm},w={use_w},rope={use_rope},sr={save_rstd}");
             assert_slice_close(&to_f32(&gq), &rq, 1e-5, &format!("{tag}:Q"));
             assert_slice_close(&to_f32(&gk), &rk, 1e-5, &format!("{tag}:K"));
-            assert_eq!(
-                to_f32(&gv).iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                rv.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
-            );
+            assert_eq!(tensor_bits(&gv), bits(&rv));
             if qk_norm && save_rstd {
                 assert_slice_close(&to_f32(gr.as_ref().unwrap()), &rr, 1e-5, &format!("{tag}:rstd"));
             } else {
@@ -323,18 +326,7 @@ fn qkv_forward_parity_all_modes_widths_extremes_and_grad_invariance() -> Result<
     let qkv13 = Tensor::randn([b, n, 3 * d + 5], 0.0, 1.0, &mut rng).narrow(2, 2, 3 * d)?;
     assert!(!qkv13.is_contiguous());
     let wq13 = Tensor::randn([hd], 1.0, 0.2, &mut rng);
-    let p13 = QkvCpuParams {
-        b,
-        n,
-        h,
-        hd,
-        qk_norm: true,
-        w_q: Some(&wq13),
-        w_k: None,
-        eps_q: 1e-6,
-        eps_k: 1e-6,
-        rope2d: None,
-    };
+    let p13 = mk_params((b, n, h, hd), true, (Some(&wq13), None), (1e-6, 1e-6), None);
     let (rq, rk, rv, rr) =
         qkv_scalar_ref(&to_f32(&qkv13), b, n, h, hd, true, Some(&to_f32(&wq13)), None, 1e-6, 1e-6, None);
     let (gq, gk, gv, gr) = qkv_qk_norm_rope2d_cpu(&qkv13, &p13, true)?;
@@ -351,18 +343,8 @@ fn qkv_forward_parity_all_modes_widths_extremes_and_grad_invariance() -> Result<
     )?;
     assert!(!qkv16_s.is_contiguous());
     let (ch4, sh4, cw4, sw4) = make_tables(4, 4, 4, &mut rng);
-    let p16 = QkvCpuParams {
-        b: 2,
-        n: 16,
-        h: 2,
-        hd: 16,
-        qk_norm: true,
-        w_q: None,
-        w_k: None,
-        eps_q: 1e-5,
-        eps_k: 1e-5,
-        rope2d: Some((&ch4, &sh4, &cw4, &sw4, 4, 4)),
-    };
+    let p16 =
+        mk_params((2, 16, 2, 16), true, (None, None), (1e-5, 1e-5), Some((&ch4, &sh4, &cw4, &sw4, 4, 4)));
     let (q16, k16, v16, _) = qkv_qk_norm_rope2d_cpu(&qkv16_s, &p16, false)?;
     let (q32, k32, v32, _) = qkv_qk_norm_rope2d_cpu(&qkv16_s.to_dtype(DType::F32)?, &p16, false)?;
     assert_eq!((q16.dtype(), k16.dtype(), v16.dtype()), (DType::F16, DType::F16, DType::F16));
@@ -394,18 +376,8 @@ fn qkv_forward_parity_all_modes_widths_extremes_and_grad_invariance() -> Result<
         let qkv = Tensor::from_vec(data.clone(), [b, n, 3 * d])?;
         let wq = Tensor::randn([hd], 1.0, 0.1, &mut rng);
         let (ch, sh, cw, sw) = make_tables(gh, gw, hd / 4, &mut rng);
-        let p = QkvCpuParams {
-            b,
-            n,
-            h,
-            hd,
-            qk_norm: true,
-            w_q: Some(&wq),
-            w_k: None,
-            eps_q: 0.0,
-            eps_k: 0.0,
-            rope2d: Some((&ch, &sh, &cw, &sw, gh, gw)),
-        };
+        let p =
+            mk_params((b, n, h, hd), true, (Some(&wq), None), (0.0, 0.0), Some((&ch, &sh, &cw, &sw, gh, gw)));
         let (rq, rk, rv, rr) = qkv_scalar_ref(
             &data,
             b,
@@ -459,35 +431,23 @@ fn qkv_backward_matches_composite_across_shapes_partial_grads_and_f16() -> Resul
             (false, false, false, [true, false, true], [true, false, false]),
             (true, true, true, [false, false, false], [true, true, true]),
         ] {
-            let p = QkvCpuParams {
-                b,
-                n,
-                h,
-                hd,
+            let p = mk_params(
+                (b, n, h, hd),
                 qk_norm,
-                w_q: (qk_norm && use_w).then_some(&wq),
-                w_k: (qk_norm && use_w).then_some(&wk),
-                eps_q: 1e-6,
-                eps_k: 1e-6,
-                rope2d: use_rope.then_some((&ch, &sh, &cw, &sw, gh, gw)),
-            };
+                ((qk_norm && use_w).then_some(&wq), (qk_norm && use_w).then_some(&wk)),
+                (1e-6, 1e-6),
+                use_rope.then_some((&ch, &sh, &cw, &sw, gh, gw)),
+            );
             let (_, _, _, rstd) = qkv_qk_norm_rope2d_cpu(&qkv, &p, qk_norm)?;
             let gin = [g_mask[0].then_some(&dq), g_mask[1].then_some(&dk), g_mask[2].then_some(&dv)];
             let (g_dqkv, g_dwq, g_dwk) = qkv_qk_norm_rope2d_bwd_cpu(&qkv, &p, gin, rstd.as_ref(), need)?;
             let (w_dqkv, w_dwq, w_dwk) = qkv_bwd_composite_for_test(&qkv, &p, gin, rstd.as_ref(), need)?;
 
             for (name, g, w) in [("dqkv", g_dqkv, w_dqkv), ("dwq", g_dwq, w_dwq), ("dwk", g_dwk, w_dwk)] {
-                match (g, w) {
-                    (Some(gt), Some(wt)) => {
-                        assert_eq!(gt.dtype(), wt.dtype());
-                        assert_eq!(gt.dims(), wt.dims());
-                        assert_slice_close(&to_f32(&gt), &to_f32(&wt), 2e-4, &format!("hd={hd}:{name}"));
-                    }
-                    (None, None) => {}
-                    (a, b) => {
-                        panic!("hd={hd}:{name}: Some/None mismatch ({:?} vs {:?})", a.is_some(), b.is_some())
-                    }
+                if let Some(gt) = &g {
+                    assert_eq!(gt.dtype(), DType::F32, "hd={hd}:{name}: expected F32");
                 }
+                assert_opt_close(g.as_ref(), w.as_ref(), 2e-4, &format!("hd={hd}:{name}"));
             }
         }
     }
@@ -509,48 +469,25 @@ fn qkv_backward_matches_composite_across_shapes_partial_grads_and_f16() -> Resul
         assert!(!t.is_contiguous());
         t
     });
-    let p = QkvCpuParams {
-        b,
-        n,
-        h,
-        hd,
-        qk_norm: true,
-        w_q: Some(&wq16),
-        w_k: None,
-        eps_q: 1e-5,
-        eps_k: 1e-5,
-        rope2d: Some((&ch, &sh, &cw, &sw, gh, gw)),
-    };
+    let p =
+        mk_params((b, n, h, hd), true, (Some(&wq16), None), (1e-5, 1e-5), Some((&ch, &sh, &cw, &sw, gh, gw)));
     let (_, _, _, rstd) = qkv_qk_norm_rope2d_cpu(&qkv16, &p, true)?;
     let gin = [Some(&dq16), Some(&dk16), Some(&dv16)];
     let (g0, g1, g2) = qkv_qk_norm_rope2d_bwd_cpu(&qkv16, &p, gin, rstd.as_ref(), [true, true, false])?;
     let (w0, w1, w2) = qkv_bwd_composite_for_test(&qkv16, &p, gin, rstd.as_ref(), [true, true, false])?;
-    assert_eq!(g0.as_ref().unwrap().dtype(), DType::F16);
-    assert_eq!(g1.as_ref().unwrap().dtype(), DType::F16);
+    let (g0, w0) = (g0.as_ref().unwrap(), w0.as_ref().unwrap());
+    let (g1, w1) = (g1.as_ref().unwrap(), w1.as_ref().unwrap());
+    assert_eq!((g0.dtype(), g1.dtype()), (DType::F16, DType::F16));
     assert!(g2.is_none() && w2.is_none());
-    assert_slice_close(
-        &to_f32_any(g0.as_ref().unwrap()),
-        &to_f32_any(w0.as_ref().unwrap()),
-        5e-3,
-        "f16 dqkv",
-    );
-    assert_slice_close(&to_f32_any(g1.as_ref().unwrap()), &to_f32_any(w1.as_ref().unwrap()), 5e-3, "f16 dwq");
+    assert_slice_close(&to_f32_any(g0), &to_f32_any(w0), 5e-3, "f16 dqkv");
+    assert_slice_close(&to_f32_any(g1), &to_f32_any(w1), 5e-3, "f16 dwq");
 
     // qk_norm=true with only dv and rstd=None must not panic.
-    let (g_only_v, _, _) = qkv_qk_norm_rope2d_bwd_cpu(
-        &qkv16.to_dtype(DType::F32)?,
-        &p,
-        [None, None, Some(&dv16)],
-        None,
-        [true, false, false],
-    )?;
-    let (w_only_v, _, _) = qkv_bwd_composite_for_test(
-        &qkv16.to_dtype(DType::F32)?,
-        &p,
-        [None, None, Some(&dv16)],
-        None,
-        [true, false, false],
-    )?;
+    let qkv16_f32 = qkv16.to_dtype(DType::F32)?;
+    let (g_only_v, _, _) =
+        qkv_qk_norm_rope2d_bwd_cpu(&qkv16_f32, &p, [None, None, Some(&dv16)], None, [true, false, false])?;
+    let (w_only_v, _, _) =
+        qkv_bwd_composite_for_test(&qkv16_f32, &p, [None, None, Some(&dv16)], None, [true, false, false])?;
     assert_slice_close(
         &to_f32(g_only_v.as_ref().unwrap()),
         &to_f32(w_only_v.as_ref().unwrap()),
@@ -573,33 +510,17 @@ fn qkv_backward_matches_composite_across_shapes_partial_grads_and_f16() -> Resul
     let ewq = Tensor::randn([ehd], 1.0, 0.1, &mut rng);
     let (ech, esh, ecw, esw) = make_tables(egh, egw, ehd / 4, &mut rng);
     let edq = Tensor::randn([eb, eh, en, ehd], 0.0, 0.5, &mut rng);
-    let ep = QkvCpuParams {
-        b: eb,
-        n: en,
-        h: eh,
-        hd: ehd,
-        qk_norm: true,
-        w_q: Some(&ewq),
-        w_k: None,
-        eps_q: 1e-6,
-        eps_k: 1e-6,
-        rope2d: Some((&ech, &esh, &ecw, &esw, egh, egw)),
-    };
+    let ep = mk_params(
+        (eb, en, eh, ehd),
+        true,
+        (Some(&ewq), None),
+        (1e-6, 1e-6),
+        Some((&ech, &esh, &ecw, &esw, egh, egw)),
+    );
     let (_, _, _, erstd) = qkv_qk_norm_rope2d_cpu(&eqkv, &ep, true)?;
-    let (ge0, ge1, _) = qkv_qk_norm_rope2d_bwd_cpu(
-        &eqkv,
-        &ep,
-        [Some(&edq), Some(&edq), Some(&edq)],
-        erstd.as_ref(),
-        [true, true, false],
-    )?;
-    let (we0, we1, _) = qkv_bwd_composite_for_test(
-        &eqkv,
-        &ep,
-        [Some(&edq), Some(&edq), Some(&edq)],
-        erstd.as_ref(),
-        [true, true, false],
-    )?;
+    let egin = [Some(&edq), Some(&edq), Some(&edq)];
+    let (ge0, ge1, _) = qkv_qk_norm_rope2d_bwd_cpu(&eqkv, &ep, egin, erstd.as_ref(), [true, true, false])?;
+    let (we0, we1, _) = qkv_bwd_composite_for_test(&eqkv, &ep, egin, erstd.as_ref(), [true, true, false])?;
     assert_slice_close(&to_f32(ge0.as_ref().unwrap()), &to_f32(we0.as_ref().unwrap()), 1e-4, "ext dqkv");
     assert_slice_close(&to_f32(ge1.as_ref().unwrap()), &to_f32(we1.as_ref().unwrap()), 1e-4, "ext dwq");
     Ok(())
@@ -619,45 +540,21 @@ fn poison_uninit_and_concurrent_writer_never_deadlock_or_tear() -> Result<()> {
     let wq = Tensor::randn([hd], 1.0, 0.2, &mut rng);
     let wk = Tensor::randn([hd], 1.0, 0.2, &mut rng);
     let (ch, sh, cw, sw) = make_tables(gh, gw, hd / 4, &mut rng);
-    let p = QkvCpuParams {
-        b,
-        n,
-        h,
-        hd,
-        qk_norm: true,
-        w_q: Some(&wq),
-        w_k: Some(&wk),
-        eps_q: 1e-6,
-        eps_k: 1e-6,
-        rope2d: Some((&ch, &sh, &cw, &sw, gh, gw)),
-    };
+    let p = mk_params(
+        (b, n, h, hd),
+        true,
+        (Some(&wq), Some(&wk)),
+        (1e-6, 1e-6),
+        Some((&ch, &sh, &cw, &sw, gh, gw)),
+    );
 
     // Serialize `poison_uninit` across parallel unit tests via the shared `test_support` guard.
     with_poison_uninit(|| -> Result<()> {
         let y_r = rope2d_cpu(&x, &ch, &sh, &cw, &sw, false)?;
         let y_rs = rope2d_cpu(&x_strided, &ch, &sh, &cw, &sw, true)?;
-        assert!(to_f32(&y_r).iter().all(|v| v.is_finite()));
-        assert!(to_f32(&y_rs).iter().all(|v| v.is_finite()));
         let (q, k, v, rstd) = qkv_qk_norm_rope2d_cpu(&qkv, &p, true)?;
-        for t in [&q, &k, &v, rstd.as_ref().unwrap()] {
-            assert!(to_f32(t).iter().all(|val| val.is_finite()));
-        }
-        let p_small = QkvCpuParams {
-            b: 1,
-            n: 16,
-            h: 2,
-            hd: 16,
-            qk_norm: true,
-            w_q: None,
-            w_k: None,
-            eps_q: 1e-6,
-            eps_k: 1e-6,
-            rope2d: None,
-        };
+        let p_small = mk_params((1, 16, 2, 16), true, (None, None), (1e-6, 1e-6), None);
         let (qs, ks, vs, _) = qkv_qk_norm_rope2d_cpu(&qkv_strided, &p_small, false)?;
-        for t in [&qs, &ks, &vs] {
-            assert!(to_f32(t).iter().all(|val| val.is_finite()));
-        }
         let (dqkv, dwq, dwk) = qkv_qk_norm_rope2d_bwd_cpu(
             &qkv,
             &p,
@@ -665,8 +562,21 @@ fn poison_uninit_and_concurrent_writer_never_deadlock_or_tear() -> Result<()> {
             rstd.as_ref(),
             [true, true, true],
         )?;
-        assert!(to_f32(dqkv.as_ref().unwrap()).iter().all(|val| val.is_finite()));
-        assert!(to_f32(dwq.as_ref().unwrap()).iter().all(|val| val.is_finite()));
+        for t in [
+            &y_r,
+            &y_rs,
+            &q,
+            &k,
+            &v,
+            rstd.as_ref().unwrap(),
+            &qs,
+            &ks,
+            &vs,
+            dqkv.as_ref().unwrap(),
+            dwq.as_ref().unwrap(),
+        ] {
+            assert!(to_f32(t).iter().all(|val| val.is_finite()));
+        }
         assert!(dwk.is_none());
         Ok(())
     })?;
@@ -682,128 +592,89 @@ fn poison_uninit_and_concurrent_writer_never_deadlock_or_tear() -> Result<()> {
         let _ng = no_grad();
         let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
         let deep_copy = |t: &Tensor| Tensor::from_vec(to_f32(t), t.shape().clone()).unwrap();
+        let check_no_tear = |got: &[&Tensor], before: &[&Tensor], after: &[&Tensor], tag: &str| {
+            let gb: Vec<_> = got.iter().map(|t| tensor_bits(t)).collect();
+            let bb: Vec<_> = before.iter().map(|t| tensor_bits(t)).collect();
+            let ab: Vec<_> = after.iter().map(|t| tensor_bits(t)).collect();
+            assert_ne!(bb, ab, "{tag}: references must differ");
+            assert!(gb == bb || gb == ab, "{tag}: concurrent writer produced a torn snapshot");
+        };
 
         // 1. Concurrent writer on QKV with `w_q` aliasing `qkv`'s storage (whole-storage update).
         //    Scale by `-2.0` so before (`+1x`), after (`~+2x`), and torn (`-1x`) outputs are all distinct.
+        let alias_wq = |t: &Tensor| t.reshape([b * n * 3 * d]).unwrap().narrow(0, 0, hd).unwrap();
         let aliased_before = deep_copy(&qkv);
-        let wq_alias_before = aliased_before.reshape([b * n * 3 * d])?.narrow(0, 0, hd)?;
+        let wq_alias_before = alias_wq(&aliased_before);
         let aliased_after = aliased_before.mul_scalar(-2.0)?;
-        let wq_alias_after = aliased_after.reshape([b * n * 3 * d])?.narrow(0, 0, hd)?;
-        let (q_before, _, _, _) = qkv_qk_norm_rope2d_cpu(
-            &aliased_before,
-            &QkvCpuParams { w_q: Some(&wq_alias_before), ..p },
-            false,
-        )?;
-        let (q_after, _, _, _) =
-            qkv_qk_norm_rope2d_cpu(&aliased_after, &QkvCpuParams { w_q: Some(&wq_alias_after), ..p }, false)?;
-
-        let target = deep_copy(&aliased_before);
-        let target_wq = target.reshape([b * n * 3 * d])?.narrow(0, 0, hd)?;
-        let got_q = pool.install(|| {
-            let (res, _) = rayon::join(
-                || {
-                    qkv_qk_norm_rope2d_cpu(&target, &QkvCpuParams { w_q: Some(&target_wq), ..p }, false)
-                        .unwrap()
-                        .0
-                },
-                || {
-                    let _g = no_grad();
-                    target.mul_scalar_assign(-2.0).unwrap();
-                },
-            );
-            res
-        });
-        let g_bits: Vec<u32> = to_f32(&got_q).into_iter().map(f32::to_bits).collect();
-        let b_bits: Vec<u32> = to_f32(&q_before).into_iter().map(f32::to_bits).collect();
-        let a_bits: Vec<u32> = to_f32(&q_after).into_iter().map(f32::to_bits).collect();
-        assert_ne!(b_bits, a_bits, "forward aliased references must differ");
-        assert!(
-            g_bits == b_bits || g_bits == a_bits,
-            "aliased QKV concurrent writer produced a torn snapshot"
-        );
-
-        // 2. Concurrent writer on `qkv_qk_norm_rope2d_bwd_cpu` with `w_q` aliasing `qkv` (whole-storage update).
+        let wq_alias_after = alias_wq(&aliased_after);
         let (q_b, k_b, v_b, rstd_b) = qkv_qk_norm_rope2d_cpu(
             &aliased_before,
             &QkvCpuParams { w_q: Some(&wq_alias_before), ..p },
             true,
         )?;
-        let (dqkv_b, dwq_b, _) = qkv_qk_norm_rope2d_bwd_cpu(
-            &aliased_before,
-            &QkvCpuParams { w_q: Some(&wq_alias_before), ..p },
-            [Some(&q_b), Some(&k_b), Some(&v_b)],
-            rstd_b.as_ref(),
-            [true, true, true],
-        )?;
-        let (dqkv_a, dwq_a, _) = qkv_qk_norm_rope2d_bwd_cpu(
-            &aliased_after,
-            &QkvCpuParams { w_q: Some(&wq_alias_after), ..p },
-            [Some(&q_b), Some(&k_b), Some(&v_b)],
-            rstd_b.as_ref(),
-            [true, true, true],
-        )?;
-        let bwd_target = deep_copy(&aliased_before);
-        let bwd_wq = bwd_target.reshape([b * n * 3 * d])?.narrow(0, 0, hd)?;
-        let (got_dqkv, got_dwq) = pool.install(|| {
-            let (res, _) = rayon::join(
+        let (q_after, _, _, _) =
+            qkv_qk_norm_rope2d_cpu(&aliased_after, &QkvCpuParams { w_q: Some(&wq_alias_after), ..p }, false)?;
+
+        let target = deep_copy(&aliased_before);
+        let target_wq = alias_wq(&target);
+        let got_q = pool.install(|| {
+            rayon::join(
                 || {
-                    let (dq, dw, _) = qkv_qk_norm_rope2d_bwd_cpu(
-                        &bwd_target,
-                        &QkvCpuParams { w_q: Some(&bwd_wq), ..p },
-                        [Some(&q_b), Some(&k_b), Some(&v_b)],
-                        rstd_b.as_ref(),
-                        [true, true, true],
-                    )
-                    .unwrap();
-                    (dq.unwrap(), dw.unwrap())
+                    qkv_qk_norm_rope2d_cpu(&target, &QkvCpuParams { w_q: Some(&target_wq), ..p }, false)
+                        .unwrap()
+                        .0
                 },
-                || {
-                    let _g = no_grad();
-                    bwd_target.mul_scalar_assign(-2.0).unwrap();
-                },
-            );
-            res
+                || crate::with_no_grad(|| target.mul_scalar_assign(-2.0).unwrap()),
+            )
+            .0
         });
-        let gd_bits: Vec<u32> = to_f32(&got_dqkv).into_iter().map(f32::to_bits).collect();
-        let gw_bits: Vec<u32> = to_f32(&got_dwq).into_iter().map(f32::to_bits).collect();
-        let bd_bits: Vec<u32> = to_f32(dqkv_b.as_ref().unwrap()).into_iter().map(f32::to_bits).collect();
-        let bw_bits: Vec<u32> = to_f32(dwq_b.as_ref().unwrap()).into_iter().map(f32::to_bits).collect();
-        let ad_bits: Vec<u32> = to_f32(dqkv_a.as_ref().unwrap()).into_iter().map(f32::to_bits).collect();
-        let aw_bits: Vec<u32> = to_f32(dwq_a.as_ref().unwrap()).into_iter().map(f32::to_bits).collect();
-        assert!(bd_bits != ad_bits || bw_bits != aw_bits, "backward aliased references must differ");
-        assert!(
-            (gd_bits == bd_bits && gw_bits == bw_bits) || (gd_bits == ad_bits && gw_bits == aw_bits),
-            "aliased QKV backward concurrent writer produced a torn snapshot"
-        );
+        check_no_tear(&[&got_q], &[&q_b], &[&q_after], "aliased QKV forward");
+
+        // 2. Concurrent writer on `qkv_qk_norm_rope2d_bwd_cpu` with `w_q` aliasing `qkv` (whole-storage update).
+        let gin = [Some(&q_b), Some(&k_b), Some(&v_b)];
+        let run_bwd = |t: &Tensor, wq_t: &Tensor| {
+            let (dq, dw, _) = qkv_qk_norm_rope2d_bwd_cpu(
+                t,
+                &QkvCpuParams { w_q: Some(wq_t), ..p },
+                gin,
+                rstd_b.as_ref(),
+                [true, true, true],
+            )
+            .unwrap();
+            (dq.unwrap(), dw.unwrap())
+        };
+        let (dqkv_b, dwq_b) = run_bwd(&aliased_before, &wq_alias_before);
+        let (dqkv_a, dwq_a) = run_bwd(&aliased_after, &wq_alias_after);
+        let bwd_target = deep_copy(&aliased_before);
+        let bwd_wq = alias_wq(&bwd_target);
+        let (got_dqkv, got_dwq) = pool.install(|| {
+            rayon::join(
+                || run_bwd(&bwd_target, &bwd_wq),
+                || crate::with_no_grad(|| bwd_target.mul_scalar_assign(-2.0).unwrap()),
+            )
+            .0
+        });
+        check_no_tear(&[&got_dqkv, &got_dwq], &[&dqkv_b, &dwq_b], &[&dqkv_a, &dwq_a], "aliased QKV backward");
 
         // 3. Concurrent writer on `rope2d` with `cos_h` aliasing `x`'s storage (>= ROPE_PAR_MIN).
+        let alias_ch = |t: &Tensor| {
+            t.reshape([2 * 4 * 256 * 64]).unwrap().narrow(0, 0, 16 * 16).unwrap().reshape([16, 16]).unwrap()
+        };
         let x_big = Tensor::randn([2, 4, 256, 64], 0.0, 1.0, &mut rng); // 131,072 elems -> parallel
-        let ch_alias_b = x_big.reshape([2 * 4 * 256 * 64])?.narrow(0, 0, 16 * 16)?.reshape([16, 16])?;
         let x_big_after = x_big.mul_scalar(-2.0)?;
-        let ch_alias_a = x_big_after.reshape([2 * 4 * 256 * 64])?.narrow(0, 0, 16 * 16)?.reshape([16, 16])?;
-        let y_before = rope2d_cpu(&x_big, &ch_alias_b, &sh, &cw, &sw, false)?;
-        let y_after = rope2d_cpu(&x_big_after, &ch_alias_a, &sh, &cw, &sw, false)?;
+        let y_before = rope2d_cpu(&x_big, &alias_ch(&x_big), &sh, &cw, &sw, false)?;
+        let y_after = rope2d_cpu(&x_big_after, &alias_ch(&x_big_after), &sh, &cw, &sw, false)?;
 
         let t_x = deep_copy(&x_big);
-        let t_ch = t_x.reshape([2 * 4 * 256 * 64])?.narrow(0, 0, 16 * 16)?.reshape([16, 16])?;
+        let t_ch = alias_ch(&t_x);
         let got_y = pool.install(|| {
-            let (res, _) = rayon::join(
+            rayon::join(
                 || rope2d_cpu(&t_x, &t_ch, &sh, &cw, &sw, false).unwrap(),
-                || {
-                    let _g = no_grad();
-                    t_x.mul_scalar_assign(-2.0).unwrap();
-                },
-            );
-            res
+                || crate::with_no_grad(|| t_x.mul_scalar_assign(-2.0).unwrap()),
+            )
+            .0
         });
-        let gy_bits: Vec<u32> = to_f32(&got_y).into_iter().map(f32::to_bits).collect();
-        let yb_bits: Vec<u32> = to_f32(&y_before).into_iter().map(f32::to_bits).collect();
-        let ya_bits: Vec<u32> = to_f32(&y_after).into_iter().map(f32::to_bits).collect();
-        assert_ne!(yb_bits, ya_bits, "rope2d aliased references must differ");
-        assert!(
-            gy_bits == yb_bits || gy_bits == ya_bits,
-            "aliased rope2d concurrent writer produced a torn snapshot"
-        );
+        check_no_tear(&[&got_y], &[&y_before], &[&y_after], "aliased rope2d");
 
         // 4. AB-BA lock-order deadlock regression: QKV forward/backward locks `(wq, wk)` while a
         //    concurrent `Tensor::scale_many_(&[&wk, &wq], ...)` writes them in reverse order.
@@ -816,23 +687,19 @@ fn poison_uninit_and_concurrent_writer_never_deadlock_or_tear() -> Result<()> {
             let (wq_w, wk_w) = (wq_ab.clone(), wk_ab.clone());
             let (f1, f2) = (Tensor::full([1], 1.0), Tensor::full([1], 1.0));
             let writer = std::thread::spawn(move || {
-                let _g2 = no_grad();
-                for _ in 0..40 {
-                    let _ = Tensor::scale_many_(&[&wk_w, &wq_w], &f1, &f2).unwrap();
-                }
+                crate::with_no_grad(|| {
+                    for _ in 0..40 {
+                        let _ = Tensor::scale_many_(&[&wk_w, &wq_w], &f1, &f2).unwrap();
+                    }
+                });
             });
-            let p_ab = QkvCpuParams {
-                b,
-                n,
-                h,
-                hd,
-                qk_norm: true,
-                w_q: Some(&wq_ab),
-                w_k: Some(&wk_ab),
-                eps_q: 1e-6,
-                eps_k: 1e-6,
-                rope2d: Some((&ch_ab, &sh_ab, &cw_ab, &sw_ab, gh, gw)),
-            };
+            let p_ab = mk_params(
+                (b, n, h, hd),
+                true,
+                (Some(&wq_ab), Some(&wk_ab)),
+                (1e-6, 1e-6),
+                Some((&ch_ab, &sh_ab, &cw_ab, &sw_ab, gh, gw)),
+            );
             for _ in 0..40 {
                 let _ = qkv_qk_norm_rope2d_cpu(&qkv_ab, &p_ab, false).unwrap();
                 let _ = qkv_qk_norm_rope2d_bwd_cpu(
@@ -858,18 +725,13 @@ fn poison_uninit_and_concurrent_writer_never_deadlock_or_tear() -> Result<()> {
         let (tx, rx) = mpsc::channel();
         fifo.spawn(move || {
             let _g = no_grad();
-            let p_f = QkvCpuParams {
-                b,
-                n,
-                h,
-                hd,
-                qk_norm: true,
-                w_q: Some(&wq_fifo),
-                w_k: Some(&wk_fifo),
-                eps_q: 1e-6,
-                eps_k: 1e-6,
-                rope2d: Some((&ch_f, &sh_f, &cw_f, &sw_f, gh, gw)),
-            };
+            let p_f = mk_params(
+                (b, n, h, hd),
+                true,
+                (Some(&wq_fifo), Some(&wk_fifo)),
+                (1e-6, 1e-6),
+                Some((&ch_f, &sh_f, &cw_f, &sw_f, gh, gw)),
+            );
             rayon::join(
                 || {
                     let _ = rope2d_cpu(&target_f32, &ch_f, &sh_f, &cw_f, &sw_f, false).unwrap();
@@ -884,10 +746,11 @@ fn poison_uninit_and_concurrent_writer_never_deadlock_or_tear() -> Result<()> {
                     .unwrap();
                 },
                 || {
-                    let _g2 = no_grad();
-                    target_f32.mul_scalar_assign(-1.0).unwrap();
-                    drop(target_f16.cell().write_unversioned());
-                    qkv_fifo.mul_scalar_assign(-1.0).unwrap();
+                    crate::with_no_grad(|| {
+                        target_f32.mul_scalar_assign(-1.0).unwrap();
+                        drop(target_f16.cell().write_unversioned());
+                        qkv_fifo.mul_scalar_assign(-1.0).unwrap();
+                    });
                 },
             );
             let _ = tx.send(());

@@ -273,58 +273,44 @@ fn storage_free_ops_do_not_retain_input_storage() -> Result<()> {
     assert!(loss_views.backward().is_ok());
 
     // Asymmetric requires_grad: Mul / Div / MatMul / Conv2d save ONLY operands read in backward.
+    let chk_free = |ts: &[&Tensor], y: Tensor| -> Result<()> {
+        assert!(ts.iter().all(|t| t.storage_ref_count() == 1) && y.sum_all()?.backward().is_ok());
+        Ok(())
+    };
     let a = make_act()?;
     let y_mul = a.mul(&frozen)?;
-    assert!(
-        a.storage_ref_count() == 1 && frozen.storage_ref_count() >= 2 && y_mul.sum_all()?.backward().is_ok()
-    );
-    drop(y_mul);
+    assert!(frozen.storage_ref_count() >= 2);
+    chk_free(&[&a], y_mul)?;
     assert_eq!(frozen.storage_ref_count(), 1);
     for y in [frozen.mul(&a)?, a.div(&frozen.abs()?.add_scalar(0.5)?)?] {
-        assert!(a.storage_ref_count() == 1 && y.sum_all()?.backward().is_ok());
+        chk_free(&[&a], y)?;
     }
 
     let x2_act = Tensor::randn([4, 8], 0.0, 1.0, &mut rng).requires_grad_().add_scalar(0.1)?;
     let w_frozen = Tensor::randn([8, 6], 0.0, 1.0, &mut rng);
-    let y_mm = x2_act.matmul(&w_frozen)?;
-    assert!(x2_act.storage_ref_count() == 1 && y_mm.sum_all()?.backward().is_ok());
+    chk_free(&[&x2_act], x2_act.matmul(&w_frozen)?)?;
     let w_grad = Tensor::randn([8, 6], 0.0, 1.0, &mut rng).requires_grad_();
-    let y_mm2 = Tensor::randn([4, 8], 0.0, 1.0, &mut rng).matmul(&w_grad)?;
-    assert!(w_grad.storage_ref_count() == 1 && y_mm2.sum_all()?.backward().is_ok());
-    let y_mm0 = x2_act.matmul_scaled_as(&w_grad, 0.0, DType::F32)?;
-    assert!(
-        (x2_act.storage_ref_count(), w_grad.storage_ref_count()) == (1, 1)
-            && y_mm0.sum_all()?.backward().is_ok()
-    );
+    chk_free(&[&w_grad], Tensor::randn([4, 8], 0.0, 1.0, &mut rng).matmul(&w_grad)?)?;
+    chk_free(&[&x2_act, &w_grad], x2_act.matmul_scaled_as(&w_grad, 0.0, DType::F32)?)?;
     let cw_frozen = Tensor::randn([4, 4, 3, 3], 0.0, 0.2, &mut rng);
     let cb_grad = Tensor::zeros([4]).requires_grad_();
-    let y_conv = a.conv2d(&cw_frozen, Some(&cb_grad), 1, 1, 1, 1)?;
-    assert!(
-        (a.storage_ref_count(), cb_grad.storage_ref_count()) == (1, 1)
-            && y_conv.sum_all()?.backward().is_ok()
-    );
+    chk_free(&[&a, &cb_grad], a.conv2d(&cw_frozen, Some(&cb_grad), 1, 1, 1, 1)?)?;
 
     // F16-capable backend: `to_dtype(F16)` and autocast `matmul` / `conv2d` never pin F32 activations.
     let dev = Device::Gpu(55);
-    let (be, _) = TrackingBackend::new(dev, true);
-    let _ = register_backend(dev, be);
+    let _ = register_backend(dev, TrackingBackend::new(dev, true).0);
     let on_dev = |t: Tensor| -> Result<Tensor> { Ok(t.to_device(dev)?.detach().requires_grad_()) };
     let (x, w) = (
         on_dev(Tensor::randn([2, 8], 0.0, 1.0, &mut rng))?,
         on_dev(Tensor::randn([8, 6], 0.0, 0.2, &mut rng))?,
     );
     let h = x.add_scalar(0.1)?;
-    let h16 = h.to_dtype(DType::F16)?;
-    assert!(h.storage_ref_count() == 1 && h16.to_dtype(DType::F32)?.sum_all()?.backward().is_ok());
-
+    chk_free(&[&h], h.to_dtype(DType::F16)?.to_dtype(DType::F32)?)?;
     let _ac = autocast();
-    let y_mm = h.matmul(&w)?;
-    assert!(h.storage_ref_count() == 1 && y_mm.to_dtype(DType::F32)?.sum_all()?.backward().is_ok());
-    let cx = on_dev(Tensor::randn([1, 4, 4, 4], 0.0, 1.0, &mut rng))?;
+    chk_free(&[&h], h.matmul(&w)?.to_dtype(DType::F32)?)?;
+    let ch = on_dev(Tensor::randn([1, 4, 4, 4], 0.0, 1.0, &mut rng))?.add_scalar(0.1)?;
     let cw = on_dev(Tensor::randn([4, 4, 3, 3], 0.0, 0.2, &mut rng))?;
-    let ch = cx.add_scalar(0.1)?;
-    let y_cv = ch.conv2d(&cw, None, 1, 1, 1, 1)?;
-    assert!(ch.storage_ref_count() == 1 && y_cv.to_dtype(DType::F32)?.sum_all()?.backward().is_ok());
+    chk_free(&[&ch], ch.conv2d(&cw, None, 1, 1, 1, 1)?.to_dtype(DType::F32)?)?;
     Ok(())
 }
 
@@ -339,81 +325,56 @@ fn pin_to(stash: Option<&mut Vec<Tensor>>) -> impl Fn(Tensor) -> Tensor {
     }
 }
 
-struct MiniNet {
-    c1_w: Tensor,
-    c1_b: Tensor,
-    c2_w: Tensor,
-    c2_b: Tensor,
-    c3_w: Tensor,
-    c3_b: Tensor,
-    q_w: Tensor,
-    k_w: Tensor,
-    v_w: Tensor,
-    o_w: Tensor,
-    ln_w: Tensor,
-    ln_b: Tensor,
-}
+struct MiniNet([Tensor; 12]);
 
 impl MiniNet {
+    const NAMES: [&'static str; 12] =
+        ["c1_w", "c1_b", "c2_w", "c2_b", "c3_w", "c3_b", "q_w", "k_w", "v_w", "o_w", "ln_w", "ln_b"];
+
     fn new(dev: Device, seed: u64) -> Result<Self> {
         let mut rng = Rng::seed(seed);
-        let p = |shape: &[usize], std: f32, rng: &mut Rng| -> Result<Tensor> {
-            Ok(Tensor::randn(shape, 0.0, std, rng).to_device(dev)?.detach().requires_grad_())
-        };
-        let z = |shape: &[usize]| -> Result<Tensor> {
-            Ok(Tensor::zeros(shape).to_device(dev)?.detach().requires_grad_())
-        };
-        Ok(Self {
-            c1_w: p(&[16, 8, 3, 3], 0.15, &mut rng)?,
-            c1_b: z(&[16])?,
-            c2_w: p(&[16, 16, 3, 3], 0.15, &mut rng)?,
-            c2_b: z(&[16])?,
-            c3_w: p(&[16, 32, 1, 1], 0.15, &mut rng)?,
-            c3_b: z(&[16])?,
-            q_w: p(&[16, 16], 0.2, &mut rng)?,
-            k_w: p(&[16, 16], 0.2, &mut rng)?,
-            v_w: p(&[16, 16], 0.2, &mut rng)?,
-            o_w: p(&[16, 16], 0.2, &mut rng)?,
-            ln_w: Tensor::ones([16]).to_device(dev)?.detach().requires_grad_(),
-            ln_b: z(&[16])?,
-        })
+        let mk = |t: Tensor| -> Result<Tensor> { Ok(t.to_device(dev)?.detach().requires_grad_()) };
+        #[rustfmt::skip]
+        let specs: [(&[usize], f32); 12] = [
+            (&[16, 8, 3, 3], 0.15), (&[16], 0.0), (&[16, 16, 3, 3], 0.15), (&[16], 0.0),
+            (&[16, 32, 1, 1], 0.15), (&[16], 0.0), (&[16, 16], 0.2), (&[16, 16], 0.2),
+            (&[16, 16], 0.2), (&[16, 16], 0.2), (&[16], -1.0), (&[16], 0.0),
+        ];
+        let mut ts = Vec::with_capacity(12);
+        for (sh, std) in specs {
+            let t = if std > 0.0 {
+                Tensor::randn(sh, 0.0, std, &mut rng)
+            } else if std < 0.0 {
+                Tensor::ones(sh)
+            } else {
+                Tensor::zeros(sh)
+            };
+            ts.push(mk(t)?);
+        }
+        Ok(Self(ts.try_into().unwrap()))
     }
 
     fn params(&self) -> [(&'static str, &Tensor); 12] {
-        [
-            ("c1_w", &self.c1_w),
-            ("c1_b", &self.c1_b),
-            ("c2_w", &self.c2_w),
-            ("c2_b", &self.c2_b),
-            ("c3_w", &self.c3_w),
-            ("c3_b", &self.c3_b),
-            ("q_w", &self.q_w),
-            ("k_w", &self.k_w),
-            ("v_w", &self.v_w),
-            ("o_w", &self.o_w),
-            ("ln_w", &self.ln_w),
-            ("ln_b", &self.ln_b),
-        ]
+        std::array::from_fn(|i| (Self::NAMES[i], &self.0[i]))
     }
 
     fn forward_ex(&self, x: &Tensor, amp: bool, pin_all: Option<&mut Vec<Tensor>>) -> Result<Tensor> {
+        let [c1_w, c1_b, c2_w, c2_b, c3_w, c3_b, q_w, k_w, v_w, o_w, ln_w, ln_b] = &self.0;
         let _ac = amp.then(autocast);
         let pin = pin_to(pin_all);
-        let h1 = pin(pin(x.conv2d(&self.c1_w, Some(&self.c1_b), 1, 1, 1, 1)?).silu()?);
+        let h1 = pin(pin(x.conv2d(c1_w, Some(c1_b), 1, 1, 1, 1)?).silu()?);
         let down = pin(h1.avg_pool2d(2, 2, 0)?);
-        let h2 = pin(pin(down.conv2d(&self.c2_w, Some(&self.c2_b), 1, 1, 1, 1)?).gelu()?);
+        let h2 = pin(pin(down.conv2d(c2_w, Some(c2_b), 1, 1, 1, 1)?).gelu()?);
         let up = pin(h2.upsample_nearest2d(2)?);
         let cat = pin(Tensor::cat(&[&h1, &up], 1)?);
-        let fused = pin(pin(cat.conv2d(&self.c3_w, Some(&self.c3_b), 1, 0, 1, 1)?).add(&h1)?);
+        let fused = pin(pin(cat.conv2d(c3_w, Some(c3_b), 1, 0, 1, 1)?).add(&h1)?);
         let (b, c, h, w) = fused.dims4()?;
         let tokens = pin(fused.reshape([b, c, h * w])?.transpose(1, 2)?);
-        let src =
-            if amp { tokens.clone() } else { tokens.layer_norm(Some(&self.ln_w), Some(&self.ln_b), 1e-5)? };
-        let (q, k, v) =
-            (pin(src.matmul(&self.q_w)?), pin(src.matmul(&self.k_w)?), pin(src.matmul(&self.v_w)?));
+        let src = if amp { tokens.clone() } else { tokens.layer_norm(Some(ln_w), Some(ln_b), 1e-5)? };
+        let (q, k, v) = (pin(src.matmul(q_w)?), pin(src.matmul(k_w)?), pin(src.matmul(v_w)?));
         let scores = pin(q.matmul(&k.transpose(1, 2)?)?.mul_scalar((c as f32).sqrt().recip())?);
         let attn = pin(scores.softmax(-1)?);
-        let out = pin(pin(pin(attn.matmul(&v)?).matmul(&self.o_w)?).add(&tokens)?);
+        let out = pin(pin(pin(attn.matmul(&v)?).matmul(o_w)?).add(&tokens)?);
         (if amp { out.to_dtype(DType::F32)? } else { out }).square()?.mean_all()
     }
 }

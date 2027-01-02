@@ -243,10 +243,7 @@ unsafe fn quantize_group_avx2(p: [&[f32]; 4], gs: [Grid; 4], out: &mut [u32]) {
     let [z0, z1, z2, z3] = gs.map(|g| g.zero as i16);
     let z01 = _mm256_setr_epi16(z0, z0, z0, z0, z1, z1, z1, z1, z0, z0, z0, z0, z1, z1, z1, z1);
     let z23 = _mm256_setr_epi16(z2, z2, z2, z2, z3, z3, z3, z3, z2, z2, z2, z2, z3, z3, z3, z3);
-    let transpose = _mm256_setr_epi8(
-        0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15, 0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7,
-        11, 15,
-    );
+    let transpose = unsafe { fused_epi::c4_transpose_mask() };
     macro_rules! quant8 {
         ($off:expr) => {{
             let q = |r: usize| {
@@ -684,17 +681,12 @@ pub fn max_pool(x: C4<'_>, n: usize, h: usize, w: usize, k: usize, out: &mut [u3
             }
         };
         if hw < crate::cpu::pool_alloc::MIN_POOLED {
-            let ran = MAX_POOL_TMP.try_with(|cell| {
-                let Ok(mut tmp) = cell.try_borrow_mut() else { return false };
+            crate::cpu::conv::with_tls_scratch(&MAX_POOL_TMP, usize::MAX, |tmp| {
                 if tmp.len() < hw {
                     tmp.resize(hw, 0);
                 }
                 run_serial(&mut tmp[..hw]);
-                true
             });
-            if !matches!(ran, Ok(true)) {
-                run_serial(&mut vec![0u32; hw]);
-            }
         } else {
             run_serial(&mut ScratchWords(words(hw)).0);
         }

@@ -322,6 +322,12 @@ mod tests {
             let d = t.to_device(dev)?;
             Ok((if f16 { d.to_dtype(DType::F16)? } else { d }).detach().requires_grad_())
         };
+        let check_grads = |gd: &crate::Grads, gr: &crate::Grads, pairs: &[(&Tensor, &Tensor)], tag: &str| {
+            for &(p, r) in pairs {
+                assert_eq!(gd.get(p).unwrap().dtype(), p.dtype());
+                assert_close(gd.get(p).unwrap(), gr.get(r).unwrap(), 3e-2, tag);
+            }
+        };
 
         // 1. conv2d_act_cat AMP training fallback: mixed F16/F32 with 5 branches (xs.len() > 4).
         let xs_cpu: Vec<Tensor> = (0..5).map(|_| Tensor::randn([1, 2, 4, 4], 0.0, 0.4, &mut rng)).collect();
@@ -330,13 +336,12 @@ mod tests {
             Tensor::randn([4], 0.0, 0.2, &mut rng),
             Tensor::randn([1, 4, 4, 4], 0.0, 0.3, &mut rng),
         );
-        let xs_ref: Vec<Tensor> = xs_cpu.iter().map(leaf).collect();
-        let [w_ref, b_ref] = [&w_cpu, &b_cpu].map(leaf);
+        let (xs_ref, [w_ref, b_ref]) =
+            (xs_cpu.iter().map(leaf).collect::<Vec<_>>(), [&w_cpu, &b_cpu].map(leaf));
         let y_ref = Tensor::cat(&xs_ref.iter().collect::<Vec<_>>(), 1)?
             .conv2d_with(&w_ref, Some(&b_ref), &CONV3X3_P1)?
             .sigmoid()?;
         let g_ref = y_ref.backward_with(&go_cpu)?;
-
         let xs_mix: Vec<Tensor> =
             xs_cpu.iter().enumerate().map(|(i, t)| lift(t, i % 2 == 0)).collect::<Result<_>>()?;
         let (w_d, b_d) = (lift(&w_cpu, false)?, lift(&b_cpu, false)?);
@@ -348,14 +353,8 @@ mod tests {
         };
         let y_mix = cat_sigmoid(&xs_mix, &w_d, &b_d)?;
         let g_mix = f16_backward(dev, &y_mix, &y_ref, &go_cpu, 2e-2, "cat AMP mixed fwd")?;
-        for (xd, xr) in xs_mix.iter().zip(&xs_ref) {
-            assert_eq!(g_mix.get(xd).unwrap().dtype(), xd.dtype());
-            assert_close(g_mix.get(xd).unwrap(), g_ref.get(xr).unwrap(), 3e-2, "cat AMP mixed dx");
-        }
-        for (p, r) in [(&w_d, &w_ref), (&b_d, &b_ref)] {
-            assert_eq!(g_mix.get(p).unwrap().dtype(), DType::F32);
-            assert_close(g_mix.get(p).unwrap(), g_ref.get(r).unwrap(), 3e-2, "cat AMP mixed dp");
-        }
+        let pairs: Vec<_> = xs_mix.iter().zip(&xs_ref).chain([(&w_d, &w_ref), (&b_d, &b_ref)]).collect();
+        check_grads(&g_mix, &g_ref, &pairs, "cat AMP mixed");
 
         // 2. All-F32 5-branch does not double-cast inputs.
         let xs_f32: Vec<Tensor> = xs_cpu.iter().map(|t| lift(t, false)).collect::<Result<_>>()?;
@@ -406,15 +405,12 @@ mod tests {
             (lift(&xd_c, true)?, lift(&wd_c, true)?, lift(&bd_c, false)?, lift(&rd_c, true)?);
         let y_dw = with_autocast(true, || x_f16.conv2d_add(&w_f16, Some(&b_f32), &r_f16, &p_dw))?;
         let g_dw = f16_backward(dev, &y_dw, &yd_ref, &god_c, 2e-2, "conv2d_add AMP dw fwd")?;
-        for (p, r, dt) in [
-            (&x_f16, &xdr, DType::F16),
-            (&w_f16, &wdr, DType::F16),
-            (&b_f32, &bdr, DType::F32),
-            (&r_f16, &rdr, DType::F16),
-        ] {
-            assert_eq!(g_dw.get(p).unwrap().dtype(), dt);
-            assert_close(g_dw.get(p).unwrap(), gd_ref.get(r).unwrap(), 3e-2, "conv2d_add AMP dw grad");
-        }
+        check_grads(
+            &g_dw,
+            &gd_ref,
+            &[(&x_f16, &xdr), (&w_f16, &wdr), (&b_f32, &bdr), (&r_f16, &rdr)],
+            "conv2d_add AMP dw",
+        );
 
         // 5. All-F32 depthwise does not double-cast x or residual.
         let (x_f32, w_f32, b_f32_2, r_f32) =

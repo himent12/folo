@@ -112,53 +112,22 @@ pub(crate) fn upsample_nearest2d_backward(g: &[f32], (np, h, w): Planes, [sh, sw
     gx
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn deinterleave_row_avx2(src: &[f32], even: &mut [f32], odd: &mut [f32]) -> usize {
-    use std::arch::x86_64::*;
-    let ((sc, _), (ec, _), (oc, _)) =
-        (src.as_chunks::<16>(), even.as_chunks_mut::<8>(), odd.as_chunks_mut::<8>());
-    for ((s, e), o) in sc.iter().zip(ec.iter_mut()).zip(oc.iter_mut()) {
-        // SAFETY: `s` holds 16 floats and `e`, `o` each hold 8 floats.
-        unsafe {
-            let v0 = _mm256_loadu_ps(s.as_ptr());
-            let v1 = _mm256_loadu_ps(s.as_ptr().add(8));
-            let ev_raw = _mm256_shuffle_ps::<0x88>(v0, v1);
-            let od_raw = _mm256_shuffle_ps::<0xDD>(v0, v1);
-            let ev = _mm256_castsi256_ps(_mm256_permute4x64_epi64::<0xD8>(_mm256_castps_si256(ev_raw)));
-            let od = _mm256_castsi256_ps(_mm256_permute4x64_epi64::<0xD8>(_mm256_castps_si256(od_raw)));
-            _mm256_storeu_ps(e.as_mut_ptr(), ev);
-            _mm256_storeu_ps(o.as_mut_ptr(), od);
-        }
-    }
-    ec.len() * 8
-}
-
-/// Deinterleave `src` (length `2 * ow`) into `even[ox] = src[2*ox]` and `odd[ox] = src[2*ox + 1]`.
-#[inline]
-fn deinterleave_row(src: &[f32], even: &mut [f32], odd: &mut [f32]) {
-    let ow = even.len();
-    assert!(odd.len() == ow && src.len() == 2 * ow);
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: AVX2 detected when selected and slice lengths asserted above.
-    let done = if ow >= 8 && has_avx2() { unsafe { deinterleave_row_avx2(src, even, odd) } } else { 0 };
-    #[cfg(not(target_arch = "x86_64"))]
-    let done = 0;
-    for ox in done..ow {
-        even[ox] = src[2 * ox];
-        odd[ox] = src[2 * ox + 1];
-    }
-}
-
 #[inline]
 fn spd_rows(src: &[f32], d0: &mut [f32], d1: &mut [f32], d2: &mut [f32], d3: &mut [f32], ow: usize) {
-    let w = 2 * ow;
-    let rows = d0.len() / ow;
+    let (w, rows) = (2 * ow, d0.len() / ow);
     for ry in 0..rows {
         let r_even = &src[(2 * ry) * w..(2 * ry + 1) * w];
         let r_odd = &src[(2 * ry + 1) * w..(2 * ry + 2) * w];
-        deinterleave_row(r_even, &mut d0[ry * ow..(ry + 1) * ow], &mut d1[ry * ow..(ry + 1) * ow]);
-        deinterleave_row(r_odd, &mut d2[ry * ow..(ry + 1) * ow], &mut d3[ry * ow..(ry + 1) * ow]);
+        crate::cpu::conv::deinterleave_f32_even_odd(
+            r_even,
+            &mut d0[ry * ow..(ry + 1) * ow],
+            &mut d1[ry * ow..(ry + 1) * ow],
+        );
+        crate::cpu::conv::deinterleave_f32_even_odd(
+            r_odd,
+            &mut d2[ry * ow..(ry + 1) * ow],
+            &mut d3[ry * ow..(ry + 1) * ow],
+        );
     }
 }
 

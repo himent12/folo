@@ -110,15 +110,8 @@ fn fused_conv_noncontiguous_and_rowband_fill_match_exact_reference() {
     }
     for &(h, w, k, pad, silu) in &[(13, 20, 3, 1, true), (9, 29, 1, 0, false)] {
         let gs = [lin_grids(8, 0.003, 0.0004, 25, 0), lin_grids(8, 0.04, 0.005, 85, 0)];
-        check_case(
-            &mut rng,
-            (2, h, w),
-            &gs,
-            (8, k, 1, pad),
-            (silu, true, true, true),
-            &[4],
-            &format!("multi k={k}"),
-        );
+        let tag = format!("multi k={k}");
+        check_case(&mut rng, (2, h, w), &gs, (8, k, 1, pad), (silu, true, true, true), &[4], &tag);
     }
 }
 
@@ -138,39 +131,17 @@ fn fused_3x3_strip_and_multipart_1x1_match_exact_reference() {
         if c1 > 0 {
             gs.push(range_grids(c1, -0.3, 0.0, 1.5, 0.1));
         }
-        check_case(
-            &mut rng,
-            (n, h, w),
-            &gs,
-            (o, 3, 2, 1),
-            (silu, false, has_res, true),
-            &[1, 4],
-            &format!("s2 {h}x{w}"),
-        );
+        let tag = format!("s2 {h}x{w}");
+        check_case(&mut rng, (n, h, w), &gs, (o, 3, 2, 1), (silu, false, has_res, true), &[1, 4], &tag);
     }
     for &w in &[80usize, 81, 88] {
-        let g = [range_grids(64, -0.3, 0.0, 1.8, 0.02)];
-        check_case(
-            &mut rng,
-            (1, 80, w),
-            &g,
-            (8, 3, 1, 1),
-            (true, false, true, true),
-            &[1, 4],
-            &format!("s1 w={w}"),
-        );
+        let (g, tag) = ([range_grids(64, -0.3, 0.0, 1.8, 0.02)], format!("s1 w={w}"));
+        check_case(&mut rng, (1, 80, w), &g, (8, 3, 1, 1), (true, false, true, true), &[1, 4], &tag);
     }
     for &pc in &[2usize, 4, 8, 9] {
         let gs: Vec<_> = (0..pc).map(|p| range_grids(4, -0.3, 0.0, 1.5 + 0.1 * p as f32, 0.1)).collect();
-        check_case(
-            &mut rng,
-            (2, 7, 13),
-            &gs,
-            (8, 1, 1, 0),
-            (true, false, false, true),
-            &[4],
-            &format!("1x1 {pc}-part"),
-        );
+        let tag = format!("1x1 {pc}-part");
+        check_case(&mut rng, (2, 7, 13), &gs, (8, 1, 1, 0), (true, false, false, true), &[4], &tag);
     }
     let gs = (lin_grids(8, 0.004, 0.0002, 20, 0), lin_grids(8, 0.04, 0.003, 90, 0));
     check_split_parity(&mut rng, (1, 7, 11), gs, 8, 1, (true, false));
@@ -183,15 +154,8 @@ fn long_3x3_reductions_match_reference_across_full_and_tail_tiles() {
     // loop followed by each tail width, with distinct zero points and an add.
     let grids = [lin_grids(128, 0.007, 0.0001, 17, 1)];
     for (stride, w) in [(1, 31), (2, 79), (1, 47)] {
-        check_case(
-            &mut rng,
-            (1, 5, w),
-            &grids,
-            (8, 3, stride, 1),
-            (true, false, true, true),
-            &[1, 4],
-            &format!("long 3x3 s{stride} w={w}"),
-        );
+        let tag = format!("long 3x3 s{stride} w={w}");
+        check_case(&mut rng, (1, 5, w), &grids, (8, 3, stride, 1), (true, false, true, true), &[1, 4], &tag);
     }
 }
 
