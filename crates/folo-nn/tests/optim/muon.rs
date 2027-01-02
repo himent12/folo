@@ -5,8 +5,8 @@ use folo_core::{DType, Tensor};
 use folo_nn::optim::*;
 
 use crate::{
-    G1, G2, bits, close, f32s, grads_map, in_threads, muon_mom_step_f64, no_grad_run, param, param_names,
-    sgd_ref_f64, t_f32, to_f64,
+    G1, G2, bits, close, f32s, grads_map, muon_mom_step_f64, no_grad_run, param, param_names, sgd_ref_f64,
+    t_f32, thread_pool, to_f64,
 };
 
 /// Newton–Schulz / Polar-FOLO in `f64` on a row-major `rows x cols` matrix.
@@ -154,16 +154,16 @@ fn ortho_schedules_match_f64_overflow_nan_and_contract() {
     let grp =
         |t: &Tensor| vec![ParamGroup::new("decay", vec![("w".into(), t.clone())]).lr(0.01).momentum(0.9)];
     let mut opt = MuSgd::with_ortho(grp(&w), MuSgdWeights::default(), MuonOrtho::Polar3Cs9).unwrap();
-    let js = crate::json_round_trip(&opt.contract());
+    let (c, js) = crate::json_round_trip(&opt.contract());
     assert!(js.contains("\"polar3_cs9\""));
     let mut opt2 = MuSgd::new(grp(&w)).unwrap();
-    opt2.apply_contract(&serde_json::from_str(&js).unwrap()).unwrap();
+    opt2.apply_contract(&c).unwrap();
     assert_eq!(opt2.ortho(), MuonOrtho::Polar3Cs9);
-    let leg_js = crate::json_round_trip(
+    let (leg_c, leg_js) = crate::json_round_trip(
         &MuSgd::with_ortho(grp(&w), MuSgdWeights::default(), MuonOrtho::Ns5).unwrap().contract(),
     );
     assert!(!leg_js.contains("muon_ortho"));
-    opt.apply_contract(&serde_json::from_str(&leg_js).unwrap()).unwrap();
+    opt.apply_contract(&leg_c).unwrap();
     assert_eq!(opt.ortho(), MuonOrtho::Ns5);
 
     // Input immutability & cross-aliasing safety.
@@ -207,13 +207,14 @@ fn cpu_directions_do_not_depend_on_companions_or_threads() {
         &[0, 64],
     ];
     let us: Vec<Tensor> = shapes.iter().map(|s| Tensor::randn(*s, 0.0, 0.3, &mut rng)).collect();
+    let pools = [1, 4].map(thread_pool);
     for ortho in [MuonOrtho::Ns5, MuonOrtho::Polar4, MuonOrtho::Polar5, MuonOrtho::Polar3Cs9] {
         let alone: Vec<_> = us.iter().map(|u| orthogonalize_with(u, ortho).unwrap()).collect();
         for (u, o) in us.iter().zip(&alone).filter(|(u, _)| u.numel() > 0) {
             close(&f32s(o), &scaled_ortho_ref(u, ortho), 5e-4);
         }
-        for threads in [1, 4] {
-            let many = in_threads(threads, || orthogonalize_many_with(&us, ortho).unwrap());
+        for pool in &pools {
+            let many = pool.install(|| orthogonalize_many_with(&us, ortho).unwrap());
             for (o, want) in many.iter().zip(&alone) {
                 assert_eq!(o.dims(), want.dims());
                 assert!(bits(o) == bits(want), "{ortho:?} {:?}", want.dims());

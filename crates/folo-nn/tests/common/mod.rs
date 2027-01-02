@@ -313,9 +313,14 @@ pub fn clone_leaf(t: &Tensor) -> Tensor {
     Tensor::from_vec(f32s(t), t.shape().clone()).unwrap().requires_grad_()
 }
 
+/// Upload each tensor in `cpu` into a fresh leaf tensor on `dev`.
+pub fn to_gpu_leaves(cpu: &[Tensor], dev: Device) -> Vec<Tensor> {
+    cpu.iter().map(|t| to_gpu_leaf(t, dev)).collect()
+}
+
 /// Clone each tensor in `init` into paired CPU and `dev` leaf tensors.
 pub fn paired_leaves(init: &[Tensor], dev: Device) -> (Vec<Tensor>, Vec<Tensor>) {
-    (init.iter().map(clone_leaf).collect(), init.iter().map(|t| to_gpu_leaf(t, dev)).collect())
+    (init.iter().map(clone_leaf).collect(), to_gpu_leaves(init, dev))
 }
 
 /// Assert `res` is `Err` and its display message contains `needle`.
@@ -386,12 +391,15 @@ pub fn assert_pair_close(got: &[Tensor], want: &[Tensor], atol: f32, rtol: f32, 
     }
 }
 
-/// Serialize `val` to JSON, deserialize it back, assert equality, and return the JSON string.
+/// Serialize `val` to JSON, deserialize it back, assert equality, and return `(deserialized, json)`.
 #[track_caller]
-pub fn json_round_trip<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(val: &T) -> String {
+pub fn json_round_trip<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(
+    val: &T,
+) -> (T, String) {
     let json = serde_json::to_string(val).unwrap();
-    assert_eq!(serde_json::from_str::<T>(&json).unwrap(), *val, "json round-trip: {json}");
-    json
+    let back: T = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, *val, "json round-trip: {json}");
+    (back, json)
 }
 
 /// Serialize `meta` and `tensors` to an in-memory safetensors byte buffer.

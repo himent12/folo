@@ -7,7 +7,7 @@ use folo_nn::*;
 
 use crate::{
     G1, G2, VecModule, assert_bits_eq, bits, clone_leaf, close, f32s, grads_for, json_round_trip, mk_opt,
-    non_contig_pair, param, param_names, step_cpu_pair, vec1,
+    non_contig_pair, param, param_names, step_cpu_pair, thread_pool, vec1,
 };
 
 #[test]
@@ -177,6 +177,7 @@ fn large_multi_group_sgd_and_adamw_parallel_plan_is_exact() {
             .map(|(n, i, wd)| ParamGroup::new(n, ps[i].clone()).lr(0.01).momentum(0.9).weight_decay(wd))
             .to_vec()
     };
+    let (p4, p1) = (thread_pool(4), thread_pool(1));
     for kind in [OptimKind::Sgd, OptimKind::AdamW] {
         let ps = make_ps(&mut rng);
         assert!(ps.iter().flatten().map(|(_, t)| t.numel()).sum::<usize>() >= 65_536);
@@ -189,7 +190,7 @@ fn large_multi_group_sgd_and_adamw_parallel_plan_is_exact() {
             .map(|((_, a), (_, b))| (a.clone(), b.clone()))
             .unzip();
         for _ in 0..3 {
-            step_cpu_pair((&mut *opt, &mut *opt_ref), (&pa, &pb), 0.1, Some((4, 1)), &mut rng);
+            step_cpu_pair((&mut *opt, &mut *opt_ref), (&pa, &pb), 0.1, Some((&p4, &p1)), &mut rng);
         }
         for ((n, p), (_, rp)) in ps.iter().flatten().zip(rps.iter().flatten()) {
             assert_bits_eq(p, rp, n);
@@ -212,9 +213,8 @@ fn adamw_per_param_step_bias_correction_and_contract() {
         (50, Some(0), Some(50), vec![1.0, -2.0])
     );
 
-    let parsed = opt.contract();
+    let (parsed, _) = json_round_trip(&opt.contract());
     assert_eq!((parsed.param_steps.len(), parsed.param_steps.get("bb")), (1, Some(&0)));
-    json_round_trip(&parsed);
 
     let (bb_res, head_res) = (param(&[1.0, -2.0]), clone_leaf(&head));
     let mut opt_res = mk(vec![("bb".into(), bb_res.clone()), ("head".into(), head_res.clone())]);

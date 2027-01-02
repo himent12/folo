@@ -21,6 +21,7 @@ fn close_nc(got: &Tensor, want: &Tensor, what: &str) {
 
 #[track_caller]
 fn close_all(gp: &[Tensor], cp: &[Tensor], strict: bool, tag: &str) {
+    assert_eq!(gp.len(), cp.len(), "{tag}: len mismatch");
     let (atol, rtol) = if strict { (1e-4, 1e-3) } else { (2e-4, 2e-3) };
     for (i, (pg, pc)) in gp.iter().zip(cp).enumerate() {
         close_or_nan_tol(pg, pc, atol, rtol, &format!("{tag}[{i}]"));
@@ -48,7 +49,7 @@ fn make_paired_params(
             Tensor::rand_uniform(*s, lo, hi, rng).requires_grad_()
         })
         .collect();
-    let gpu_ps = cpu_ps.iter().map(|t| to_gpu_leaf(t, dev)).collect();
+    let gpu_ps = to_gpu_leaves(&cpu_ps, dev);
     (cpu_ps, gpu_ps)
 }
 
@@ -539,11 +540,11 @@ fn musgd_fused_gpu_normuon_cautious_edges_and_aliasing() {
 
     // 1. All-disagreeing gradients (`active == 0`) on BOTH dense and depthwise, with and without NorMuon!
     for with_norm in [false, true] {
-        let init = [
-            Tensor::rand_uniform([16, 24], -0.5, 0.5, &mut rng),
-            Tensor::rand_uniform([16, 1, 3, 3], -0.5, 0.5, &mut rng),
+        let cp = vec![
+            Tensor::rand_uniform([16, 24], -0.5, 0.5, &mut rng).requires_grad_(),
+            Tensor::rand_uniform([16, 1, 3, 3], -0.5, 0.5, &mut rng).requires_grad_(),
         ];
-        let (cp, gp) = paired_leaves(&init, dev);
+        let gp = to_gpu_leaves(&cp, dev);
         let (mut oc, mut og) = (
             mk(&cp, &["d", "dw"], &[false, true], 0.1, 0.95, false, with_norm),
             mk(&gp, &["d", "dw"], &[false, true], 0.1, 0.95, false, with_norm),

@@ -59,6 +59,7 @@ pub(crate) fn build_opt(
 }
 
 impl Run {
+    /// Assemble a training `Run` with default schedule and a seeded `"data"` RNG stream.
     pub(crate) fn build(
         model: Sequential,
         ema: ModelEma<Sequential>,

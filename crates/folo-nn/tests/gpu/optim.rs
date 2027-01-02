@@ -217,9 +217,9 @@ fn mixed_step_adamw_and_amp_layers_gpu() {
     use folo_core::autocast;
     let dev = gpu!();
     let mut rng = Rng::seed(2029);
-    let init: Vec<Tensor> =
-        [32, 32, 16, 16].iter().map(|&n| Tensor::randn([n], 0.0, 0.5, &mut rng)).collect();
-    let (cp, gp) = paired_leaves(&init, dev);
+    let cp: Vec<Tensor> =
+        [32, 32, 16, 16].iter().map(|&n| Tensor::randn([n], 0.0, 0.5, &mut rng).requires_grad_()).collect();
+    let gp = to_gpu_leaves(&cp, dev);
     let mk_adam = |ps: &[Tensor]| {
         AdamW::new(vec![
             ParamGroup::new("decay", vec![("bb_w".into(), ps[0].clone()), ("hd_w".into(), ps[1].clone())])
@@ -251,10 +251,12 @@ fn mixed_step_adamw_and_amp_layers_gpu() {
     );
 
     // Non-uniform mixed-step cross-group alias: g1's grad aliases g0's p0 while g0 has distinct per-param steps.
-    let (ac, ag) = paired_leaves(
-        &[Tensor::full([8], 0.1f32), Tensor::full([8], -0.2f32), Tensor::full([8], 0.3f32)],
-        dev,
-    );
+    let ac = vec![
+        Tensor::full([8], 0.1f32).requires_grad_(),
+        Tensor::full([8], -0.2f32).requires_grad_(),
+        Tensor::full([8], 0.3f32).requires_grad_(),
+    ];
+    let ag = to_gpu_leaves(&ac, dev);
     let mk_ma = |p: &[Tensor]| {
         AdamW::new(vec![
             ParamGroup::new("g0", vec![("p0".into(), p[0].clone()), ("p1".into(), p[1].clone())]).lr(0.5),
@@ -392,11 +394,11 @@ fn heterogeneous_llrd_amp_unscale_clip_and_ema_gpu_parity() {
     let mut rng = Rng::seed(2031);
 
     // 14 LLRD depths x {decay, bn, bias} = 42 heterogeneous groups mixing aligned and odd shapes.
-    let init: Vec<Tensor> = (0..14usize)
+    let cp: Vec<Tensor> = (0..14usize)
         .flat_map(|d| [vec![8, 4, 3, 3], if d % 4 == 0 { vec![17] } else { vec![16] }, vec![3]])
-        .map(|sh| Tensor::randn(sh.as_slice(), 0.0, 0.4, &mut rng))
+        .map(|sh| Tensor::randn(sh.as_slice(), 0.0, 0.4, &mut rng).requires_grad_())
         .collect();
-    let (cp, gp) = paired_leaves(&init, dev);
+    let gp = to_gpu_leaves(&cp, dev);
     let mk_groups = |ps: &[Tensor]| -> Vec<ParamGroup> {
         (0..14usize)
             .flat_map(|d| {

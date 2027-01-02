@@ -11,8 +11,8 @@ use folo_nn::*;
 use super::muon::ortho_f64;
 use crate::{
     assert_bits_eq, bits, cautious_apply_f64, clone_leaf, close, f32s, gpu, grads_for, grads_map,
-    json_round_trip, muon_mom_step_f64, no_grad_run, non_contig_pair, paired_leaves, param, param_names,
-    sgd_ref_f64, step_cpu_pair, step_opt_pair, t_f32, to_f64,
+    json_round_trip, muon_mom_step_f64, no_grad_run, non_contig_pair, param, param_names, sgd_ref_f64,
+    step_cpu_pair, step_opt_pair, t_f32, thread_pool, to_f64, to_gpu_leaves,
 };
 
 fn normuon_f64(o: &[f64], v: &mut [f64], rows: usize, cols: usize, cfg: NorMuonConfig) -> Vec<f64> {
@@ -155,8 +155,7 @@ fn normuon_and_cautious_contract_state_resume_and_error_guards() {
             orig.step(&grads_map(&gs)).unwrap();
         }
 
-        let contract = orig.contract();
-        let json = json_round_trip(&contract);
+        let (contract, json) = json_round_trip(&orig.contract());
         assert_eq!(json.contains("muon_norm"), !norm.is_none());
         if !norm.is_none() {
             assert!(json.contains("\"normuon\""));
@@ -343,8 +342,9 @@ fn cautious_musgd_lyapunov_descent_non_contig_parallel_and_edge_cases() {
     let (mut opar, mut oser) = (mk_big(ps_par.clone()), mk_big(ps_ser.clone()));
     let (tp_vec, ts_vec): (Vec<Tensor>, Vec<Tensor>) =
         ps_par.iter().zip(&ps_ser).map(|((_, a), (_, b))| (a.clone(), b.clone())).unzip();
+    let (p4, p1) = (thread_pool(4), thread_pool(1));
     for _ in 0..2 {
-        step_cpu_pair((&mut opar, &mut oser), (&tp_vec, &ts_vec), 0.1, Some((4, 1)), &mut rng);
+        step_cpu_pair((&mut opar, &mut oser), (&tp_vec, &ts_vec), 0.1, Some((&p4, &p1)), &mut rng);
     }
     for (i, ((n, tp), (_, ts))) in ps_par.iter().zip(&ps_ser).enumerate() {
         assert_bits_eq(tp, ts, n);
@@ -391,9 +391,9 @@ fn normuon_cautious_musgd_gpu_parity() {
     ] {
         let mut rng = Rng::seed(2026);
         let shapes: [&[usize]; 5] = [&[16, 8, 3, 3], &[24, 12], &[12, 16], &[16, 1, 3, 3], &[16]];
-        let init: Vec<Tensor> =
-            shapes.iter().map(|s| Tensor::rand_uniform(*s, -0.4, 0.4, &mut rng)).collect();
-        let (cpu_ps, gpu_ps) = paired_leaves(&init, dev);
+        let cpu_ps: Vec<Tensor> =
+            shapes.iter().map(|s| Tensor::rand_uniform(*s, -0.4, 0.4, &mut rng).requires_grad_()).collect();
+        let gpu_ps = to_gpu_leaves(&cpu_ps, dev);
         let mk = |ps: &[Tensor]| {
             let grp = |n, items: Vec<(&str, usize)>, lr, wd, dw: &[bool]| {
                 let g =

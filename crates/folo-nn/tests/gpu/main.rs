@@ -15,7 +15,8 @@ mod common;
 pub(crate) use common::{
     TensorModule, assert_all_finite, assert_bits_eq, assert_pair_close, clone_leaf, close_or_nan_tol,
     close_tol as close, f32s, gpu, gpu_zeros, grads_map, mk_opt, no_grad_run, paired_grads, paired_leaves,
-    randomize_bn, refs, step_one_pair, step_opt_pair, t_f32, to_dev, to_gpu_leaf, weighted_bwd,
+    randomize_bn, refs, step_one_pair, step_opt_pair, t_f32, to_dev, to_gpu_leaf, to_gpu_leaves,
+    weighted_bwd,
 };
 
 macro_rules! gpu {
@@ -483,8 +484,9 @@ fn grad_accumulator_running_stats_and_clip_reductions_on_gpu() {
     let dev = gpu!();
     let rng = &mut Rng::seed(21);
     let shapes: [&[usize]; 3] = [&[8, 3, 3, 3], &[8], &[5, 7]];
-    let init: Vec<Tensor> = shapes.iter().map(|s| Tensor::randn(*s, 0.0, 1.0, rng)).collect();
-    let (params, dparams) = paired_leaves(&init, dev);
+    let params: Vec<Tensor> =
+        shapes.iter().map(|s| Tensor::randn(*s, 0.0, 1.0, rng).requires_grad_()).collect();
+    let dparams = to_gpu_leaves(&params, dev);
     let passes: Vec<Vec<Tensor>> =
         (0..3).map(|_| shapes.iter().map(|s| Tensor::randn(*s, 0.0, 2.0, rng)).collect()).collect();
 
