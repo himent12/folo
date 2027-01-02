@@ -46,6 +46,7 @@ def with_fields(obj: Any, **fields: Any) -> Any:
     other = copy.copy(obj); other.__dict__.update(fields); return other
 
 def make_prediction(*boxes: Any, width: int = 100, height: int = 50, timing: Any = None, effective: Any = None) -> Any:
+    """Builds a minimal ``folo.PredictionResult`` containing ``boxes`` for unit tests."""
     import folo
     return folo.PredictionResult(
         width, height, boxes, timing or folo.Timing(0, 0, 0, 0), "cpu", "f32",
@@ -53,9 +54,11 @@ def make_prediction(*boxes: Any, width: int = 100, height: int = 50, timing: Any
     )
 
 def assert_struct_sizes(tc: unittest.TestCase, *pairs: Tuple[Any, Any]) -> None:
+    """Asserts that every ``(struct_layout, ctypes_struct)`` pair matches in byte size."""
     for layout, kind in pairs: tc.assertEqual(layout.size, ctypes.sizeof(kind), kind.__name__)
 
 def assert_roundtrip(tc: unittest.TestCase, obj: Any) -> None:
+    """Asserts that ``obj`` preserves equality across pickle, deep copy, and shallow copy."""
     import pickle
     for other in (pickle.loads(pickle.dumps(obj)), copy.deepcopy(obj), copy.copy(obj)): tc.assertEqual(other, obj)
 

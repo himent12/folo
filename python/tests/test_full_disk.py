@@ -47,8 +47,9 @@ class TestFailedExport(unittest.TestCase):
         cases = [(self.folder / "file" / "new" / "out.file", "Not a directory")]
         if os.geteuid() != 0: cases.append((locked / "out.file", "Permission denied"))  # Root may write everywhere.
         for (output, reason), kind in product(cases, ("folo", "onnx")):
-            with self.subTest(reason=reason, kind=kind), self.assertRaises(folo.FoloIoError) as failed: folo.export(self.model, kind, output)
-            self.assertIn(f"cannot create {output}: ", str(failed.exception)); self.assertIn(reason, str(failed.exception))
+            with self.subTest(reason=reason, kind=kind):
+                with self.assertRaises(folo.FoloIoError) as failed: folo.export(self.model, kind, output)
+                self.assertIn(f"cannot create {output}: ", str(failed.exception)); self.assertIn(reason, str(failed.exception))
         self.assertEqual(os.listdir(locked), [])
 
 
