@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use common::{
     bench_bits, bench_med_min as bench,
-    detections::{Rng, bbox, jitter},
-    dets_digest, env, env_opt, env_str, hash_of, rand_boxes,
+    detections::{Rng, bbox, det_bits, jitter},
+    env, env_opt, env_str, hash_of, rand_boxes,
 };
 use folo_data::Dataset;
 use folo_vision::metrics::EvalReport;
@@ -225,7 +225,7 @@ fn real() {
     };
     let nms_dense = |i: usize, cfg: &NmsConfig| non_max_suppression(&decoded[i].0, &decoded[i].1, nc, cfg);
     let diou = NmsConfig { nms_kind: NmsKind::Diou, ..val_nms.clone() };
-    let dd = |d: &Vec<Vec<Detection>>| dets_digest(d);
+    let dd = |images: &Vec<Vec<Detection>>| hash_of(&images.iter().map(|d| det_bits(d)).collect::<Vec<_>>());
     bench_bits(&format!("nms val pairs ({imgs} images)"), iters, dd, || {
         (0..imgs).map(|i| nms_pairs(i, &val_nms)).collect()
     });

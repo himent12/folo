@@ -82,7 +82,12 @@ fn views(
     iters: usize,
 ) {
     const SIDES: [u32; 4] = [576, 640, 832, 1152];
-    let cfg = PredictConfig { imgsz: 640, max_det: 1000, ..sebf_rank_cfg(0.25) };
+    let cfg = PredictConfig {
+        imgsz: 640,
+        max_det: 1000,
+        rect: PredictConfig::default().rect,
+        ..sebf_rank_cfg(0.25)
+    };
     let pred = Predictor::open_on(path, cfg, dev, prec).expect("predictor");
     for (data, src) in [("original", images), ("720p", hd)] {
         for n in [1, 4] {
