@@ -236,6 +236,10 @@ mod tests {
         v.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / v.len() as f64
     }
 
+    fn randn_f64(m: usize, n: usize, rng: &mut Rng) -> Vec<f64> {
+        Tensor::randn([m, n], 0.0, 1.0, rng).to_vec::<f32>().unwrap().into_iter().map(f64::from).collect()
+    }
+
     #[test]
     fn bounds_and_priors() {
         assert_eq!(fans(&Shape::new(&[16, 3, 3, 3])), (27, 144));
@@ -359,12 +363,7 @@ mod tests {
         let mut rng = Rng::seed(124);
         for (m, n) in [(1, 1), (2, 1), (5, 5), (9, 4), (17, 13), (40, 33), (64, 64), (130, 37)] {
             for sparse in [false, true] {
-                let mut a: Vec<f64> = Tensor::randn([m, n], 0.0, 1.0, &mut rng)
-                    .to_vec::<f32>()
-                    .unwrap()
-                    .into_iter()
-                    .map(f64::from)
-                    .collect();
+                let mut a = randn_f64(m, n, &mut rng);
                 if sparse {
                     // A zero column and dependent ones.
                     a.iter_mut().enumerate().filter(|(at, _)| at % n % 3 == 1).for_each(|(_, x)| *x = 0.0);
@@ -384,12 +383,7 @@ mod tests {
     #[test]
     fn householder_qr_positive_diagonal_and_rank_deficient_orthogonality() {
         let (m, n, mut rng) = (10usize, 6usize, Rng::seed(123));
-        let orig: Vec<f64> = Tensor::randn([m, n], 0.0, 1.0, &mut rng)
-            .to_vec::<f32>()
-            .unwrap()
-            .into_iter()
-            .map(f64::from)
-            .collect();
+        let orig = randn_f64(m, n, &mut rng);
         let q = householder_qr_thin_q(&mut orig.clone(), m, n, 1.0);
         let mut r = vec![0.0f64; n * n];
         for i in 0..n {

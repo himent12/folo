@@ -7,12 +7,11 @@ fn config_v1_v2_and_metadata_rules() {
         assert_eq!(serde_json::from_str::<ModelConfig>(&s).unwrap(), *cfg);
         s
     };
+    let v2 = |s, nc| ModelConfig::new_v2(s, nc).unwrap();
+    let v2_leg = |s, nc| ModelConfig::new_v2_spec(s, nc, FOLO2_SPEC_LEGACY).unwrap();
     let c = ModelConfig::new("n", 80).unwrap();
     let s = rt(&c);
-    for k in [
-        "iou_head",
-        "spd_stem",
-        "fullpad",
+    let v2_omit = [
         "wide_p5",
         "spatial_pe",
         "area_attn",
@@ -25,32 +24,38 @@ fn config_v1_v2_and_metadata_rules() {
         "sparse_refine_k",
         "sparse_refine_layers",
         "sparse_refine_iter",
-    ] {
+    ];
+    for k in ["iou_head", "spd_stem", "fullpad"].into_iter().chain(v2_omit) {
         assert!(!s.contains(k), "v1 json must omit `{k}`");
     }
     let mut bad = ModelConfig { head: "dual".into(), ..c.clone() };
     assert!(bad.validate().unwrap_err().to_string().contains("unknown head `dual`"));
     bad.head = "o2o".into();
     assert!(bad.validate().is_ok() && bad.has_o2o() && !c.has_o2o());
-    for bad_v1 in [
-        ModelConfig { width: 0.5, ..c.clone() },
-        ModelConfig { iou_head: Some(true), ..c.clone() },
-        ModelConfig { fdr_loops: Some(1), ..c.clone() },
-        ModelConfig { mhc_neck: Some(true), ..c.clone() },
-        ModelConfig { wide_p5: Some(true), ..c.clone() },
-        ModelConfig { spatial_pe: Some(true), ..c.clone() },
-        ModelConfig { area_attn: Some(true), ..c.clone() },
-        ModelConfig { aifi_layers: Some(1), ..c.clone() },
-        ModelConfig { fdr_cls_ctx: Some(true), ..c.clone() },
-        ModelConfig { fdr_edge_sample: Some(true), ..c.clone() },
-        ModelConfig { vit_backbone: Some("dinov2_s".into()), ..c.clone() },
-        ModelConfig { convnext_backbone: Some("convnext_t".into()), ..c.clone() },
-        ModelConfig { sta_rich: Some(true), ..c.clone() },
-        ModelConfig { sparse_refine_k: Some(300), ..c.clone() },
-        ModelConfig { sparse_refine_layers: Some(2), ..c.clone() },
-        ModelConfig { sparse_refine_iter: Some(true), ..c.clone() },
+    let mut_err = |base: &ModelConfig, f: fn(&mut ModelConfig)| {
+        let mut m = base.clone();
+        f(&mut m);
+        m.validate().unwrap_err().to_string()
+    };
+    for f in [
+        (|m: &mut ModelConfig| m.width = 0.5) as fn(&mut ModelConfig),
+        |m| m.iou_head = Some(true),
+        |m| m.fdr_loops = Some(1),
+        |m| m.mhc_neck = Some(true),
+        |m| m.wide_p5 = Some(true),
+        |m| m.spatial_pe = Some(true),
+        |m| m.area_attn = Some(true),
+        |m| m.aifi_layers = Some(1),
+        |m| m.fdr_cls_ctx = Some(true),
+        |m| m.fdr_edge_sample = Some(true),
+        |m| m.vit_backbone = Some("dinov2_s".into()),
+        |m| m.convnext_backbone = Some("convnext_t".into()),
+        |m| m.sta_rich = Some(true),
+        |m| m.sparse_refine_k = Some(300),
+        |m| m.sparse_refine_layers = Some(2),
+        |m| m.sparse_refine_iter = Some(true),
     ] {
-        assert!(bad_v1.validate().is_err());
+        let _ = mut_err(&c, f);
     }
     assert!(serde_json::from_str::<ModelConfig>(&s.replace("\"family\"", "\"x\":1,\"family\"")).is_err());
     assert!(Metadata::new(FileKind::Weights, c, vec!["a".into()], 640).is_err());
@@ -71,107 +76,77 @@ fn config_v1_v2_and_metadata_rules() {
     assert!(Metadata::from_map(&BTreeMap::new()).unwrap_err().to_string().contains("import"));
 
     for scale in ["n", "s", "m", "l", "x"] {
-        let mut v2 = ModelConfig::new_v2(scale, 10).unwrap();
-        assert!(v2.is_v2() && v2.family == "folo2" && v2.spec == FOLO2_SPEC);
-        v2.head = "o2o".into();
-        (v2.iou_head, v2.plus, v2.spd_stem, v2.fullpad, v2.mal_bias_prior) =
+        let mut cfg = v2(scale, 10);
+        assert!(cfg.is_v2() && cfg.family == "folo2" && cfg.spec == FOLO2_SPEC);
+        cfg.head = "o2o".into();
+        (cfg.iou_head, cfg.plus, cfg.spd_stem, cfg.fullpad, cfg.mal_bias_prior) =
             (Some(true), Some(false), Some(true), Some(true), Some(true));
-        v2.validate().unwrap();
-        rt(&v2);
+        cfg.validate().unwrap();
+        rt(&cfg);
         let meta =
-            Metadata::new(FileKind::Weights, v2, (0..10).map(|i| format!("c{i}")).collect(), 640).unwrap();
+            Metadata::new(FileKind::Weights, cfg, (0..10).map(|i| format!("c{i}")).collect(), 640).unwrap();
         assert_eq!(meta.arch, format!("folo2-{scale}"));
         assert_eq!(Metadata::from_map(&meta.to_map()).unwrap(), meta);
-        assert_eq!(ModelConfig::new_v2_spec(scale, 10, FOLO2_SPEC_LEGACY).unwrap().spec, FOLO2_SPEC_LEGACY);
+        assert_eq!(v2_leg(scale, 10).spec, FOLO2_SPEC_LEGACY);
     }
+    let (v2n, v2l, v2l_leg) = (v2("n", 4), v2("l", 4), v2_leg("l", 4));
     for spec in [1, 4, FOLO2_SPEC_LEGACY] {
-        assert!(ModelConfig { spec, ..ModelConfig::new_v2("n", 4).unwrap() }.validate().is_err());
+        assert!(ModelConfig { spec, ..v2n.clone() }.validate().is_err());
     }
-    let v2_default_json = serde_json::to_string(&ModelConfig::new_v2("n", 80).unwrap()).unwrap();
-    for k in [
-        "wide_p5",
-        "spatial_pe",
-        "area_attn",
-        "aifi_layers",
-        "fdr_cls_ctx",
-        "fdr_edge_sample",
-        "vit_backbone",
-        "convnext_backbone",
-        "sta_rich",
-        "sparse_refine_k",
-        "sparse_refine_layers",
-        "sparse_refine_iter",
-    ] {
+    let v2_default_json = serde_json::to_string(&v2("n", 80)).unwrap();
+    for k in v2_omit {
         assert!(!v2_default_json.contains(k), "default v2 json must omit `{k}`");
     }
     for vit in VALID_VIT_BACKBONES {
-        let v2_vit = ModelConfig { vit_backbone: Some(vit.into()), ..ModelConfig::new_v2("l", 80).unwrap() };
-        v2_vit.validate().unwrap();
-        assert!(rt(&v2_vit).contains(vit));
+        let cfg = ModelConfig { vit_backbone: Some(vit.into()), ..v2("l", 80) };
+        cfg.validate().unwrap();
+        assert!(rt(&cfg).contains(vit));
     }
     for cnx in VALID_CONVNEXT_BACKBONES {
-        let v2_cnx =
-            ModelConfig { convnext_backbone: Some(cnx.into()), ..ModelConfig::new_v2("l", 80).unwrap() };
-        v2_cnx.validate().unwrap();
-        assert!(rt(&v2_cnx).contains(cnx));
+        let cfg = ModelConfig { convnext_backbone: Some(cnx.into()), ..v2("l", 80) };
+        cfg.validate().unwrap();
+        assert!(rt(&cfg).contains(cnx));
     }
-    let rich = ModelConfig {
-        vit_backbone: Some("vit_t".into()),
-        sta_rich: Some(true),
-        ..ModelConfig::new_v2("s", 80).unwrap()
-    };
+    let rich = ModelConfig { vit_backbone: Some("vit_t".into()), sta_rich: Some(true), ..v2("s", 80) };
     rich.validate().unwrap();
     assert!(rt(&rich).contains("\"sta_rich\":true"));
-    let cnx = |s: &str| Some(s.to_string());
-    for (bad_cnx, why) in [
+    for (base, f, why) in [
         (
-            ModelConfig { convnext_backbone: cnx("convnext_xl"), ..ModelConfig::new_v2("l", 4).unwrap() },
+            &v2l,
+            (|m: &mut ModelConfig| m.convnext_backbone = Some("convnext_xl".into())) as fn(&mut ModelConfig),
             "unknown convnext_backbone",
         ),
         (
-            ModelConfig {
-                convnext_backbone: cnx("convnext_t"),
-                vit_backbone: cnx("vit_t"),
-                ..ModelConfig::new_v2("l", 4).unwrap()
+            &v2l,
+            |m| {
+                m.convnext_backbone = Some("convnext_t".into());
+                m.vit_backbone = Some("vit_t".into());
             },
             "cannot be combined",
         ),
+        (&v2l_leg, |m| m.convnext_backbone = Some("convnext_t".into()), "requires spec"),
         (
-            ModelConfig {
-                convnext_backbone: cnx("convnext_t"),
-                ..ModelConfig::new_v2_spec("l", 4, FOLO2_SPEC_LEGACY).unwrap()
-            },
-            "requires spec",
-        ),
-        (
-            ModelConfig {
-                convnext_backbone: cnx("convnext_t"),
-                area_attn: Some(true),
-                ..ModelConfig::new_v2("l", 4).unwrap()
+            &v2l,
+            |m| {
+                m.convnext_backbone = Some("convnext_t".into());
+                m.area_attn = Some(true);
             },
             "CNN backbone extensions",
         ),
+        (&v2l, |m| m.sta_rich = Some(true), "sta_rich requires vit_backbone"),
+        (&v2l, |m| m.vit_backbone = Some("vit_huge".into()), ""),
+        (&v2l_leg, |m| m.vit_backbone = Some("dinov2_s".into()), ""),
         (
-            ModelConfig { sta_rich: Some(true), ..ModelConfig::new_v2("l", 4).unwrap() },
-            "sta_rich requires vit_backbone",
+            &v2l,
+            |m| {
+                m.vit_backbone = Some("dinov2_s".into());
+                m.aifi_layers = Some(1);
+            },
+            "",
         ),
     ] {
-        let err = bad_cnx.validate().unwrap_err().to_string();
+        let err = mut_err(base, f);
         assert!(err.contains(why), "{err}");
-    }
-    for bad_vit in [
-        ModelConfig { vit_backbone: Some("vit_huge".into()), ..ModelConfig::new_v2("l", 4).unwrap() },
-        ModelConfig {
-            vit_backbone: Some("dinov2_s".into()),
-            ..ModelConfig::new_v2_spec("l", 4, FOLO2_SPEC_LEGACY).unwrap()
-        },
-        ModelConfig {
-            vit_backbone: Some("dinov2_s".into()),
-            aifi_layers: Some(1),
-            ..ModelConfig::new_v2("l", 4).unwrap()
-        },
-    ] {
-        assert!(bad_vit.validate().is_err());
     }
     for (scale, wide_max) in [("n", 1024), ("s", 1024), ("m", 896), ("l", 512), ("x", 768)] {
         let v2w = ModelConfig {
@@ -186,70 +161,45 @@ fn config_v1_v2_and_metadata_rules() {
             sparse_refine_k: Some(300),
             sparse_refine_layers: Some(2),
             sparse_refine_iter: Some(true),
-            ..ModelConfig::new_v2(scale, 80).unwrap()
+            ..v2(scale, 80)
         };
         v2w.validate().unwrap();
         rt(&v2w);
     }
-    assert!(
-        ModelConfig { fdr_edge_sample: Some(true), ..ModelConfig::new_v2("n", 4).unwrap() }
-            .validate()
-            .is_err()
-    );
-    assert!(
-        ModelConfig {
-            fdr_loops: Some(0),
-            fdr_edge_sample: Some(true),
-            ..ModelConfig::new_v2("n", 4).unwrap()
-        }
-        .validate()
-        .is_err()
-    );
-    assert!(
-        ModelConfig { fdr_edge_sample: Some(false), ..ModelConfig::new_v2("n", 4).unwrap() }
-            .validate()
-            .is_ok()
-    );
-    assert!(ModelConfig { aifi_layers: Some(5), ..ModelConfig::new_v2("n", 4).unwrap() }.validate().is_err());
-    for bad_sr in [
-        ModelConfig { sparse_refine_k: Some(15), ..ModelConfig::new_v2("n", 4).unwrap() },
-        ModelConfig { sparse_refine_k: Some(513), ..ModelConfig::new_v2("n", 4).unwrap() },
-        ModelConfig {
-            sparse_refine_k: Some(32),
-            sparse_refine_layers: Some(5),
-            ..ModelConfig::new_v2("n", 4).unwrap()
+    for f in [
+        (|m: &mut ModelConfig| m.fdr_edge_sample = Some(true)) as fn(&mut ModelConfig),
+        |m| {
+            m.fdr_loops = Some(0);
+            m.fdr_edge_sample = Some(true);
         },
-        ModelConfig { sparse_refine_layers: Some(1), ..ModelConfig::new_v2("n", 4).unwrap() },
-        ModelConfig {
-            sparse_refine_k: Some(0),
-            sparse_refine_layers: Some(2),
-            ..ModelConfig::new_v2("n", 4).unwrap()
+        |m| m.aifi_layers = Some(5),
+        |m| m.sparse_refine_k = Some(15),
+        |m| m.sparse_refine_k = Some(513),
+        |m| {
+            m.sparse_refine_k = Some(32);
+            m.sparse_refine_layers = Some(5);
         },
-        ModelConfig { sparse_refine_iter: Some(true), ..ModelConfig::new_v2("n", 4).unwrap() },
-        ModelConfig {
-            sparse_refine_k: Some(32),
-            sparse_refine_iter: Some(true),
-            ..ModelConfig::new_v2("n", 4).unwrap()
+        |m| m.sparse_refine_layers = Some(1),
+        |m| {
+            m.sparse_refine_k = Some(0);
+            m.sparse_refine_layers = Some(2);
         },
-        ModelConfig {
-            sparse_refine_k: Some(32),
-            sparse_refine_layers: Some(1),
-            sparse_refine_iter: Some(true),
-            ..ModelConfig::new_v2("n", 4).unwrap()
+        |m| m.sparse_refine_iter = Some(true),
+        |m| {
+            m.sparse_refine_k = Some(32);
+            m.sparse_refine_iter = Some(true);
+        },
+        |m| {
+            m.sparse_refine_k = Some(32);
+            m.sparse_refine_layers = Some(1);
+            m.sparse_refine_iter = Some(true);
         },
     ] {
-        assert!(bad_sr.validate().is_err());
+        let _ = mut_err(&v2n, f);
     }
-    assert!(
-        ModelConfig { sparse_refine_iter: Some(false), ..ModelConfig::new_v2("n", 4).unwrap() }
-            .validate()
-            .is_ok()
-    );
-    assert!(
-        ModelConfig { wide_p5: Some(true), ..ModelConfig::new_v2_spec("n", 4, FOLO2_SPEC_LEGACY).unwrap() }
-            .validate()
-            .is_err()
-    );
+    assert!(ModelConfig { fdr_edge_sample: Some(false), ..v2n.clone() }.validate().is_ok());
+    assert!(ModelConfig { sparse_refine_iter: Some(false), ..v2n }.validate().is_ok());
+    assert!(ModelConfig { wide_p5: Some(true), ..v2_leg("n", 4) }.validate().is_err());
 
     let mut ckpt = Metadata::new(
         FileKind::Checkpoint,

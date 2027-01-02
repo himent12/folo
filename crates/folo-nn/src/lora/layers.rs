@@ -80,8 +80,7 @@ impl Path {
 
     fn merge(&mut self, weight: &Tensor) -> Result<()> {
         if self.unmerged.is_none() {
-            let base = Tensor::zeros_with(weight.shape(), weight.dtype(), weight.device())?;
-            copy_(&base, weight)?;
+            let base = super::clone_storage(weight)?;
             add_delta(weight, &self.a, &self.b, self.scale)?;
             self.unmerged = Some(base);
         }

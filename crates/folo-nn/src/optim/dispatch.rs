@@ -386,27 +386,25 @@ pub(crate) fn step_many_resolved<'a>(
             unique && clean
         };
 
-    let dispatch_items = |items: &[&Item<'a>], op: &OptimStep, done: &mut [Vec<bool>]| -> Result<bool> {
-        let ps: Vec<&Tensor> = items.iter().map(|it| it.p).collect();
-        let gr: Vec<&Tensor> = items.iter().map(|it| it.g.as_tensor()).collect();
-        let ss: Vec<Vec<&Tensor>> = items.iter().map(|it| st_of(it).to_vec()).collect();
-        let ok = Tensor::optimizer_step_many_(&ps, &gr, &ss, op)?;
+    let dispatch_done = |items: &[&Item<'a>], ok: bool, done: &mut [Vec<bool>]| {
         if ok {
             items.iter().for_each(|it| done[it.gi][it.pi] = true);
         }
-        Ok(ok)
+        ok
     };
-
+    fn collect_pg<'b, 'a>(items: &'b [&'b Item<'a>]) -> (Vec<&'a Tensor>, Vec<&'b Tensor>) {
+        (items.iter().map(|it| it.p).collect(), items.iter().map(|it| it.g.as_tensor()).collect())
+    }
+    let dispatch_items = |items: &[&Item<'a>], op: &OptimStep, done: &mut [Vec<bool>]| -> Result<bool> {
+        let (ps, gr) = collect_pg(items);
+        let ss: Vec<Vec<&Tensor>> = items.iter().map(|it| st_of(it).to_vec()).collect();
+        Ok(dispatch_done(items, Tensor::optimizer_step_many_(&ps, &gr, &ss, op)?, done))
+    };
     let dispatch_hetero = |items: &[&Item<'a>], done: &mut [Vec<bool>]| -> Result<bool> {
-        let ps: Vec<&Tensor> = items.iter().map(|it| it.p).collect();
-        let gr: Vec<&Tensor> = items.iter().map(|it| it.g.as_tensor()).collect();
+        let (ps, gr) = collect_pg(items);
         let ss: Vec<&[&Tensor]> = items.iter().map(|it| st_of(it)).collect();
         let ops: Vec<OptimStep> = items.iter().map(|it| it.op).collect();
-        let ok = Tensor::optimizer_step_many_hetero_(&ps, &gr, &ss, &ops)?;
-        if ok {
-            items.iter().for_each(|it| done[it.gi][it.pi] = true);
-        }
-        Ok(ok)
+        Ok(dispatch_done(items, Tensor::optimizer_step_many_hetero_(&ps, &gr, &ss, &ops)?, done))
     };
 
     if !globally_disjoint {
@@ -462,6 +460,32 @@ pub(crate) fn step_many_resolved<'a>(
     Ok(Some(StepDone { params: done_params }))
 }
 
+/// Records `(gi, pi)` if `p` is a GPU parameter with an active `F16` shadow on an `F16`-capable device.
+#[inline]
+pub(super) fn record_f16_shadow(
+    p: &Tensor,
+    gi: usize,
+    pi: usize,
+    cached_dev: &mut Option<(Device, bool)>,
+    out: &mut Vec<(usize, usize)>,
+) {
+    let dev = p.device();
+    if dev.is_cpu() || !p.has_f16_cache() {
+        return;
+    }
+    let f16 = match *cached_dev {
+        Some((d, ok)) if d == dev => ok,
+        _ => {
+            let ok = folo_core::backend::computes_f16(dev);
+            *cached_dev = Some((dev, ok));
+            ok
+        }
+    };
+    if f16 {
+        out.push((gi, pi));
+    }
+}
+
 /// Collects `(group_index, param_index)` for active GPU `F32` parameters that currently hold a cached
 /// `F16` shadow before an optimizer step mutates them and invalidates their `f16_cache`.
 ///
@@ -470,24 +494,11 @@ pub(crate) fn collect_f16_shadow_indices(
     groups: &[ParamGroup],
     grads: &dyn GradSource,
 ) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    let mut cached_dev: Option<(Device, bool)> = None;
+    let (mut out, mut cached_dev) = (Vec::new(), None);
     for (gi, grp) in groups.iter().enumerate() {
         for (pi, (_, p)) in grp.params.iter().enumerate() {
-            let dev = p.device();
-            if dev.is_cpu() || !p.has_f16_cache() || grads.grad(p).is_none() {
-                continue;
-            }
-            let f16 = match cached_dev {
-                Some((d, ok)) if d == dev => ok,
-                _ => {
-                    let ok = folo_core::backend::computes_f16(dev);
-                    cached_dev = Some((dev, ok));
-                    ok
-                }
-            };
-            if f16 {
-                out.push((gi, pi));
+            if grads.grad(p).is_some() {
+                record_f16_shadow(p, gi, pi, &mut cached_dev, &mut out);
             }
         }
     }

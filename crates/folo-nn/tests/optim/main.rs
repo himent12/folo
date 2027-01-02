@@ -9,36 +9,14 @@ mod normuon;
 mod sched_math;
 mod step;
 
-use folo_core::Tensor;
-use folo_nn::{Module, TensorKind};
-
 pub(crate) use common::{
-    assert_bits_eq, bits, close_f64 as close, f32s, gpu, grads_for, grads_map, in_threads, non_contig_pair,
-    paired_grads, param, param_names, to_gpu_leaf, vec1,
+    TensorModule as VecModule, assert_bits_eq, bits, clone_leaf, close_f64 as close, f32s, gpu, grads_for,
+    grads_map, in_threads, mk_opt, no_grad_run, non_contig_pair, param, param_names, step_opt_pair, t_f32,
+    to_gpu_leaf, vec1,
 };
 
 pub(crate) const G1: [f32; 2] = [0.5, 0.25];
 pub(crate) const G2: [f32; 2] = [-1.0, 2.0];
-
-pub(crate) struct VecModule(pub(crate) Vec<(String, Tensor, TensorKind)>);
-
-impl VecModule {
-    pub(crate) fn single(name: &str, t: Tensor) -> Self {
-        VecModule(vec![(name.into(), t, TensorKind::Parameter)])
-    }
-
-    pub(crate) fn params<S: Into<String>>(entries: impl IntoIterator<Item = (S, Tensor)>) -> Self {
-        VecModule(entries.into_iter().map(|(n, t)| (n.into(), t, TensorKind::Parameter)).collect())
-    }
-}
-
-impl Module for VecModule {
-    fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
-        for (name, t, kind) in &self.0 {
-            f(name, t, *kind);
-        }
-    }
-}
 
 pub(crate) fn cautious_apply_f64(p: &mut [f64], u: &[f64], ref_g: &[f64], lr: f64) {
     let same = |ui: f64, gi: f64| (ui > 0.0 && gi > 0.0) || (ui < 0.0 && gi < 0.0);

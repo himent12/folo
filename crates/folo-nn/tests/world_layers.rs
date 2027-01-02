@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 mod common;
 use common::{
     assert_all_finite, assert_world_weights_round_trip, bits, causal_mask, check_amp_fwd_bwd, clone_to_gpu,
-    close_rel as close, copy_module, core_err as core, f32s, gc, gpu, padded_last_row_mask,
-    param_names as group_names, randn, to_dev, to_gpu_leaf,
+    close_rel as close, copy_module, core_err as core, f32s, gc, gpu, no_grad_run, padded_last_row_mask,
+    param_names as group_names, randn, t_f32, t_i64, to_dev, to_gpu_leaf,
 };
 
 #[test]
@@ -101,33 +101,33 @@ fn simple_norm_embed_and_conditioning_grad_checks() {
 
     // Embedding (scalar/1D/2D + trainable F16) & SinusoidalTimeEmbedding (F32 & pure F16).
     let emb = Embedding::new(7, 5, &mut rng).unwrap();
+    let idx2 = t_i64(&[1, 4, 2, 1, 6, 0], [2, 3]);
     for (idx, want) in [
-        (Tensor::from_slice(&[3i64], []).unwrap(), vec![5]),
+        (t_i64(&[3], []), vec![5]),
         (Tensor::from_slice(&[0u32, 3, 6, 3], [4]).unwrap(), vec![4, 5]),
-        (Tensor::from_slice(&[1i64, 4, 2, 1, 6, 0], [2, 3]).unwrap(), vec![2, 3, 5]),
+        (idx2.clone(), vec![2, 3, 5]),
     ] {
         assert_eq!(emb.forward(&idx).unwrap().dims(), want.as_slice());
     }
-    let idx2 = Tensor::from_slice(&[1i64, 4, 2, 1, 6, 0], [2, 3]).unwrap();
     gc(&[emb.weight.detach()], &opts, |v| Embedding::from_tensor(v[0].clone())?.forward(&idx2));
 
     let ew = Tensor::randn([8, 4], 0.0, 0.1, &mut rng).to_dtype(DType::F16).unwrap().requires_grad_();
     let emb_f16 = Embedding::from_tensor(ew).unwrap();
-    let out = emb_f16.forward(&Tensor::from_slice(&[0i64, 3, 7, 3], [2, 2]).unwrap()).unwrap();
+    let out = emb_f16.forward(&t_i64(&[0, 3, 7, 3], [2, 2])).unwrap();
     assert_eq!((out.dtype(), out.dims()), (DType::F16, &[2, 2, 4][..]));
     let gw = out.to_dtype(DType::F32).unwrap().sum_all().unwrap().backward().unwrap();
     assert_all_finite(gw.get(&emb_f16.weight).unwrap(), "emb_f16 gw");
 
     let time_emb = SinusoidalTimeEmbedding::new(8).unwrap().max_period(1000.0).unwrap();
     assert_eq!(time_emb.named_buffers().len(), 1);
-    let t1 = Tensor::from_slice(&[0.25f32, 1.5, 4.0], [3]).unwrap();
+    let t1 = t_f32(&[0.25, 1.5, 4.0], [3]);
     let (e1, e2) = (time_emb.forward(&t1).unwrap(), time_emb.forward(&t1.reshape([3, 1]).unwrap()).unwrap());
     assert_eq!((e1.dims(), bits(&e1)), (&[3, 8][..], bits(&e2)));
     gc(&[t1], &opts, |v| time_emb.forward(&v[0]));
 
     let mut sin16 = SinusoidalTimeEmbedding::new(16).unwrap();
     sin16.to_dtype(DType::F16).unwrap();
-    let t16 = Tensor::from_slice(&[500.0f32, 999.0], [2]).unwrap().to_dtype(DType::F16).unwrap();
+    let t16 = t_f32(&[500.0, 999.0], [2]).to_dtype(DType::F16).unwrap();
     let got16 = sin16.forward(&t16).unwrap();
     assert_eq!(got16.dtype(), DType::F16);
     let t32 = t16.to_dtype(DType::F32).unwrap().reshape([2, 1]).unwrap();
@@ -174,15 +174,10 @@ fn rope_mha_kv_cache_and_rnn_cells() {
     let opts = GradCheck { eps: 1e-3, atol: 2e-3, rtol: 2e-2, max_checks: 20, seed: 40 };
 
     // 1-D & 2-D RoPE norm preservation, relative position invariance, F16 tables, and grad checks.
+    let norm_sq = |t: &Tensor| t.square().unwrap().sum(-1, false).unwrap();
     let rope = RoPE::new(8, 16).unwrap();
     let x = randn(&[2, 2, 5, 8], &mut rng);
-    let rx = rope.apply(&x, 3).unwrap();
-    close(
-        &rx.square().unwrap().sum(-1, false).unwrap(),
-        &x.square().unwrap().sum(-1, false).unwrap(),
-        1e-5,
-        "r1",
-    );
+    close(&norm_sq(&rope.apply(&x, 3).unwrap()), &norm_sq(&x), 1e-5, "r1");
     let (q, k) = (randn(&[1, 1, 1, 8], &mut rng), randn(&[1, 1, 1, 8], &mut rng));
     let dot1 = |a, b| rope.apply(&q, a).unwrap().mul(&rope.apply(&k, b).unwrap()).unwrap().sum_all().unwrap();
     close(&dot1(5, 2), &dot1(10, 7), 1e-5, "RoPE rel");
@@ -190,13 +185,7 @@ fn rope_mha_kv_cache_and_rnn_cells() {
 
     let mut r2 = RoPE2d::new(8, 6, 6).unwrap();
     let x2 = randn(&[2, 2, 6, 8], &mut rng);
-    let rx2 = r2.apply(&x2, 2, 3).unwrap();
-    close(
-        &rx2.square().unwrap().sum(-1, false).unwrap(),
-        &x2.square().unwrap().sum(-1, false).unwrap(),
-        1e-5,
-        "r2",
-    );
+    close(&norm_sq(&r2.apply(&x2, 2, 3).unwrap()), &norm_sq(&x2), 1e-5, "r2");
     let grid =
         |r: &mut Rng| randn(&[1, 1, 1, 8], r).broadcast_to([1, 1, 16, 8]).unwrap().contiguous().unwrap();
     let rq = r2.apply(&grid(&mut rng), 4, 4).unwrap().reshape([4, 4, 8]).unwrap();
@@ -271,25 +260,24 @@ fn rope_mha_kv_cache_and_rnn_cells() {
     assert!(f32s(&y_pad).iter().chain(&f32s(g_pad.get(&x1).unwrap())).all(|v| v.is_finite()));
 
     // KvCache streaming, chunked prefill, and branching clone + truncate.
-    {
-        let _g = no_grad();
+    no_grad_run(|| {
         let smha = MultiHeadAttention::new(MultiHeadAttentionConfig::new(12, 3).causal(true), &mut rng);
+        let fwd = |inp: &Tensor, cache: Option<&mut KvCache>| {
+            smha.forward_with(inp, Some(&rope4), None, cache, None).unwrap()
+        };
         let seq = randn(&[2, 6, 12], &mut rng);
-        let full = smha.forward_with(&seq, Some(&rope4), None, None, None).unwrap();
+        let full = fwd(&seq, None);
         let (mut cache, mut steps) = (KvCache::new(), Vec::new());
         for t in 0..6 {
-            let chunk = seq.narrow(1, t, 1).unwrap();
-            steps.push(smha.forward_with(&chunk, Some(&rope4), None, Some(&mut cache), None).unwrap());
+            steps.push(fwd(&seq.narrow(1, t, 1).unwrap(), Some(&mut cache)));
             assert_eq!(cache.len(), t + 1);
         }
         close(&Tensor::cat(&steps, 1).unwrap(), &full, 1e-5, "KvCache step");
         let mut cc = KvCache::new();
-        let o0 = smha
-            .forward_with(&seq.narrow(1, 0, 3).unwrap(), Some(&rope4), None, Some(&mut cc), None)
-            .unwrap();
-        let o1 = smha
-            .forward_with(&seq.narrow(1, 3, 3).unwrap(), Some(&rope4), None, Some(&mut cc), None)
-            .unwrap();
+        let (o0, o1) = (
+            fwd(&seq.narrow(1, 0, 3).unwrap(), Some(&mut cc)),
+            fwd(&seq.narrow(1, 3, 3).unwrap(), Some(&mut cc)),
+        );
         close(&Tensor::cat(&[o0, o1], 1).unwrap(), &full, 1e-5, "KvCache chunk");
         assert!(cache.truncate(7).is_err());
         let prefix = seq.narrow(1, 0, 3).unwrap();
@@ -297,17 +285,14 @@ fn rope_mha_kv_cache_and_rnn_cells() {
             let mut br = cache.clone();
             br.truncate(3).unwrap();
             let tail = randn(&[2, 2, 12], &mut rng);
-            let full_b = Tensor::cat(&[&prefix, &tail], 1).unwrap();
-            let want =
-                smha.forward_with(&full_b, Some(&rope4), None, None, None).unwrap().narrow(1, 3, 2).unwrap();
-            let out = smha.forward_with(&tail, Some(&rope4), None, Some(&mut br), None).unwrap();
-            close(&out, &want, 1e-5, "KvCache branch");
+            let want = fwd(&Tensor::cat(&[&prefix, &tail], 1).unwrap(), None).narrow(1, 3, 2).unwrap();
+            close(&fwd(&tail, Some(&mut br)), &want, 1e-5, "KvCache branch");
             if idx == 0 {
                 br.truncate(0).unwrap();
                 assert!(br.is_empty());
             }
         }
-    }
+    });
 
     // GRUCell & NormGRUCell grad checks + carried F16 hidden state.
     let (x0, x1) = (randn(&[2, 4], &mut rng), randn(&[2, 4], &mut rng));
@@ -407,11 +392,13 @@ fn checkpoint_module_standard_groups_and_folo_file() {
     let t = Tensor::from_slice(&[0.5f32, 2.0], [2]).unwrap().requires_grad_();
     let wl = randn(&[2, 8, 2, 2], &mut rng);
 
+    let ckpt_blk = |a: &Tensor, b: &Tensor| {
+        let b1 = blk.clone();
+        checkpoint_module(blk.as_ref(), &[a, b], move |ins| b1.forward_block(&ins[0], &ins[1]))
+    };
     let y_e = blk.forward_block(&x, &t).unwrap();
     let g_e = y_e.mul(&wl).unwrap().sum_all().unwrap().backward().unwrap();
-    let b1 = blk.clone();
-    let y_c =
-        checkpoint_module(blk.as_ref(), &[&x, &t], move |ins| b1.forward_block(&ins[0], &ins[1])).unwrap();
+    let y_c = ckpt_blk(&x, &t).unwrap();
     assert_eq!(y_c.grad_fn_name(), Some("checkpoint"));
     let g_c = y_c.mul(&wl).unwrap().sum_all().unwrap().backward().unwrap();
     close(&y_c, &y_e, 1e-6, "ckpt y");
@@ -421,29 +408,16 @@ fn checkpoint_module_standard_groups_and_folo_file() {
     for (n, p) in blk.named_parameters() {
         close(g_c.get(&p).unwrap(), g_e.get(&p).unwrap(), 1e-5, &n);
     }
-    let b_gc = blk.clone();
     let wl_gc = wl.clone();
     gc(
         &[x.detach(), t.detach()],
         &GradCheck { eps: 1e-3, atol: 2e-3, rtol: 2e-2, max_checks: 16, seed: 81 },
-        |ins| {
-            let b_in = b_gc.clone();
-            Ok(checkpoint_module(b_gc.as_ref(), &[&ins[0], &ins[1]], move |a| {
-                b_in.forward_block(&a[0], &a[1])
-            })?
-            .mul(&wl_gc)?
-            .sum_all()?)
-        },
+        |ins| Ok(ckpt_blk(&ins[0], &ins[1])?.mul(&wl_gc)?.sum_all()?),
     );
 
     // Mutating registered buffer before backward triggers ModifiedInPlace.
-    let b2 = blk.clone();
-    let y_m =
-        checkpoint_module(blk.as_ref(), &[&x, &t], move |ins| b2.forward_block(&ins[0], &ins[1])).unwrap();
-    {
-        let _g = no_grad();
-        blk.time_emb.freqs.fill_assign(1.0).unwrap();
-    }
+    let y_m = ckpt_blk(&x, &t).unwrap();
+    no_grad_run(|| blk.time_emb.freqs.fill_assign(1.0).unwrap());
     assert!(matches!(y_m.sum_all().unwrap().backward(), Err(folo_core::Error::ModifiedInPlace { .. })));
 
     // Non-leaf intermediate + detached input, and BatchNorm2d stats updated ONCE on replay.
@@ -465,16 +439,10 @@ fn checkpoint_module_standard_groups_and_folo_file() {
 
     let (bn_ref, bn_ck) = (BatchNorm2d::new(4), Arc::new(BatchNorm2d::new(4)));
     let img = Tensor::randn([2, 4, 4, 4], 1.5, 0.8, &mut rng).requires_grad_();
-    let g_br = bn_ref.forward(&img).unwrap().square().unwrap().sum_all().unwrap().backward().unwrap();
+    let sq_bwd = |t: Tensor| t.square().unwrap().sum_all().unwrap().backward().unwrap();
+    let g_br = sq_bwd(bn_ref.forward(&img).unwrap());
     let bc = Arc::clone(&bn_ck);
-    let g_bc = checkpoint_module(bn_ck.as_ref(), &[&img], move |i| bc.forward(&i[0]))
-        .unwrap()
-        .square()
-        .unwrap()
-        .sum_all()
-        .unwrap()
-        .backward()
-        .unwrap();
+    let g_bc = sq_bwd(checkpoint_module(bn_ck.as_ref(), &[&img], move |i| bc.forward(&i[0])).unwrap());
     assert_eq!(
         (bits(&bn_ck.running_mean), bits(&bn_ck.running_var)),
         (bits(&bn_ref.running_mean), bits(&bn_ref.running_var))
@@ -641,12 +609,14 @@ fn gpu_world_layers_parity_amp_and_forward_plans() {
         &|| cmha.forward_with(&seq_g, Some(&rope), None, None, None).unwrap(),
         &f32_sum,
     );
+    let const_lin =
+        |o: usize| Linear::from_tensors(Tensor::full([o, 64], 1.0 / 64.0).requires_grad_(), None).unwrap();
     let mut big = MultiHeadAttention::from_parts(
         MultiHeadAttentionConfig::new(64, 1).qk_norm(false).bias(false).causal(true),
-        Linear::from_tensors(Tensor::full([192, 64], 1.0 / 64.0).requires_grad_(), None).unwrap(),
+        const_lin(192),
         None,
         None,
-        Linear::from_tensors(Tensor::full([64, 64], 1.0 / 64.0).requires_grad_(), None).unwrap(),
+        const_lin(64),
     )
     .unwrap();
     // Q = K = 200 -> scaled logits = 200*200*64/sqrt(64) = 320_000 > f16::MAX (65_504).
@@ -675,29 +645,26 @@ fn gpu_world_layers_parity_amp_and_forward_plans() {
 
     // 4. Extra layer GPU parity: Embedding (F32 & F16 bwd), F16 Sinusoidal, AdaLNZero+LN, GRU, NormGRU.
     let mut emb = Embedding::new(12, 8, &mut rng).unwrap();
-    let idx = Tensor::from_slice(&[1i64, 5, 11, 2], [2, 2]).unwrap();
+    let idx = t_i64(&[1, 5, 11, 2], [2, 2]);
     let want_e = emb.forward(&idx).unwrap();
     emb.to_device(dev).unwrap();
     close(&emb.forward(&up(&idx)).unwrap(), &want_e, 1e-6, "gpu emb");
 
     let ef_w = up(&Tensor::randn([8, 4], 0.0, 0.1, &mut rng)).to_dtype(DType::F16).unwrap().requires_grad_();
     let ef = Embedding::from_tensor(ef_w).unwrap();
-    let gf = ef.forward(&up(&Tensor::from_slice(&[0i64, 2, 5, 2], [2, 2]).unwrap())).unwrap();
+    let gf = ef.forward(&up(&t_i64(&[0, 2, 5, 2], [2, 2]))).unwrap();
     let g_ef = gf.to_dtype(DType::F32).unwrap().sum_all().unwrap().backward().unwrap();
     assert_all_finite(g_ef.get(&ef.weight).unwrap(), "gpu emb_f16 gw");
 
     let mut sin = SinusoidalTimeEmbedding::new(16).unwrap();
-    let t16 = Tensor::from_slice(&[500.0f32, 999.0], [2]).unwrap().to_dtype(DType::F16).unwrap();
+    let t16 = t_f32(&[500.0, 999.0], [2]).to_dtype(DType::F16).unwrap();
     sin.to_dtype(DType::F16).unwrap();
     let want_s = sin.forward(&t16).unwrap();
     sin.to_device(dev).unwrap();
     close(&sin.forward(&up(&t16)).unwrap(), &want_s, 1e-3, "gpu f16 sin");
 
     let mut adaln = AdaLNZero::new(8, 12).unwrap();
-    {
-        let _g = no_grad();
-        adaln.proj.weight.copy_from(&Tensor::randn([72, 8], 0.0, 0.2, &mut rng)).unwrap();
-    }
+    no_grad_run(|| adaln.proj.weight.copy_from(&Tensor::randn([72, 8], 0.0, 0.2, &mut rng)).unwrap());
     let mut ln = LayerNorm::new(12).unwrap();
     let mut gru = GRUCell::new(8, 12, &mut rng).unwrap();
     let mut ngru = NormGRUCell::new(8, 12, &mut rng).unwrap();

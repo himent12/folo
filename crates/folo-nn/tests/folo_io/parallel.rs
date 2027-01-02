@@ -10,19 +10,10 @@ use folo_nn::*;
 use folo_test_support::TestDir;
 
 use crate::common::in_threads;
-use crate::{bits, classes, meta};
+use crate::{TensorModule, bits, classes, meta, mk_opt, state_bits};
 
 /// The size in bytes from which `folo-nn` copies in parallel (`PAR_BYTES` in `src/copy.rs`).
 const PARALLEL_BYTES: usize = 1 << 20;
-
-/// Named tensors.
-struct Named(Vec<(String, Tensor)>);
-
-impl Module for Named {
-    fn visit_tensors(&self, visit: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
-        self.0.iter().for_each(|(n, t)| visit(n, t, TensorKind::Parameter));
-    }
-}
 
 const SHAPES: [&[usize]; 8] =
     [&[64, 64, 3, 3], &[0, 3], &[1], &[31], &[300, 701], &[7, 1, 3], &[129], &[256, 257]];
@@ -36,21 +27,17 @@ fn filled(shape: &[usize], rng: &mut Rng) -> Tensor {
 }
 
 /// Tensors of [`SHAPES`], enough of them to be copied in parallel.
-fn named(seed: Option<u64>) -> Named {
+fn named(seed: Option<u64>) -> TensorModule {
     let bytes: usize = SHAPES.iter().map(|s| 4 * s.iter().product::<usize>()).sum();
     assert!(bytes > PARALLEL_BYTES, "{bytes} bytes are loaded on one thread");
     let mut rng = Rng::seed(seed.unwrap_or(0));
     let tensor = |s: &[usize], rng: &mut Rng| if seed.is_some() { filled(s, rng) } else { Tensor::zeros(s) };
-    Named(
-        SHAPES
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (format!("m.{i}"), tensor(s, &mut rng).requires_grad_()))
-            .collect(),
+    TensorModule::params(
+        SHAPES.iter().enumerate().map(|(i, s)| (format!("m.{i}"), tensor(s, &mut rng).requires_grad_())),
     )
 }
 
-fn all_bits(ts: &[(String, Tensor)]) -> Vec<(String, Vec<u32>)> {
+fn pair_bits(ts: &[(String, Tensor)]) -> Vec<(String, Vec<u32>)> {
     ts.iter().map(|(n, t)| (n.clone(), bits(t))).collect()
 }
 
@@ -61,20 +48,20 @@ fn parallel_load_matches_one_thread_and_the_source() {
     write_weights(&mut file, &meta(FileKind::Weights, 3), &src).unwrap();
     let file = ModelFile::from_bytes(file).unwrap();
     let mut half = Vec::new();
-    write_export(&mut half, &meta(FileKind::Weights, 3), src.0.clone(), FloatDType::F16).unwrap();
+    write_export(&mut half, &meta(FileKind::Weights, 3), src.named_parameters(), FloatDType::F16).unwrap();
     let half = ModelFile::from_bytes(half).unwrap();
     let widened: Vec<_> = src
-        .0
-        .iter()
-        .map(|(n, t)| (n.clone(), t.to_dtype(DType::F16).unwrap().to_dtype(DType::F32).unwrap()))
+        .named_parameters()
+        .into_iter()
+        .map(|(n, t)| (n, t.to_dtype(DType::F16).unwrap().to_dtype(DType::F32).unwrap()))
         .collect();
     for threads in [1, 2, 5] {
-        for (file, want) in [(&file, &src.0), (&half, &widened)] {
+        for (file, want) in [(&file, state_bits(&src)), (&half, pair_bits(&widened))] {
             let dst = named(None);
             let report =
                 in_threads(threads, || file.load(&dst, &LoadOptions::strict(Purpose::Inference))).unwrap();
-            assert_eq!(all_bits(&dst.0), all_bits(want), "{threads} threads");
-            assert_eq!(report.loaded, src.0.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>());
+            assert_eq!(state_bits(&dst), want, "{threads} threads");
+            assert_eq!(report.loaded, src.0.iter().map(|(n, _, _)| n.clone()).collect::<Vec<_>>());
             assert!(report.missing.is_empty() && report.skipped.is_empty());
         }
     }
@@ -86,11 +73,12 @@ fn the_last_tied_tensor_wins_on_any_thread_count() {
     let payload: Vec<(String, Tensor)> =
         (0..6).map(|i| (format!("m.{i}"), Tensor::randn([400, 500], 0.0, 1.0, &mut rng))).collect();
     let mut file = Vec::new();
-    write_weights(&mut file, &meta(FileKind::Weights, 3), &Named(payload.clone())).unwrap();
+    let src = TensorModule::params(payload.clone());
+    write_weights(&mut file, &meta(FileKind::Weights, 3), &src).unwrap();
     let file = ModelFile::from_bytes(file).unwrap();
     for threads in [1, 4] {
         let tied = Tensor::zeros([400, 500]);
-        let dst = Named(payload.iter().map(|(n, _)| (n.clone(), tied.detach())).collect());
+        let dst = TensorModule::params(payload.iter().map(|(n, _)| (n.clone(), tied.detach())));
         in_threads(threads, || file.load(&dst, &LoadOptions::strict(Purpose::Training))).unwrap();
         assert_eq!(bits(&tied), bits(&payload[5].1), "{threads} threads");
     }
@@ -98,14 +86,11 @@ fn the_last_tied_tensor_wins_on_any_thread_count() {
 
 #[test]
 fn parallel_resume_restores_every_state_tensor() {
-    let groups =
-        |m: &Named| vec![ParamGroup::new("decay", m.0.clone()).lr(1e-2).momentum(0.9).weight_decay(1e-3)];
-    let optimizer = |kind: OptimKind, m: &Named| -> Box<dyn Optimizer> {
-        match kind {
-            OptimKind::Sgd => Box::new(Sgd::new(groups(m)).unwrap()),
-            OptimKind::AdamW => Box::new(AdamW::new(groups(m)).unwrap()),
-            OptimKind::MuSgd => Box::new(MuSgd::new(groups(m)).unwrap()),
-        }
+    let optimizer = |kind: OptimKind, m: &TensorModule| {
+        mk_opt(
+            kind,
+            vec![ParamGroup::new("decay", m.named_parameters()).lr(1e-2).momentum(0.9).weight_decay(1e-3)],
+        )
     };
     for kind in [OptimKind::Sgd, OptimKind::AdamW, OptimKind::MuSgd] {
         let model = named(Some(1));
@@ -115,7 +100,7 @@ fn parallel_resume_restores_every_state_tensor() {
         let probe = named(None);
         let mut probe_opt = optimizer(kind, &probe);
         let mut grads = Grads::default();
-        probe.0.iter().for_each(|(_, p)| grads.insert(p, Tensor::zeros(p.shape().clone())));
+        probe.0.iter().for_each(|(_, p, _)| grads.insert(p, Tensor::zeros(p.shape().clone())));
         probe_opt.step(&grads).unwrap();
         let mut rng = Rng::seed(9);
         let state: HashMap<String, Tensor> = probe_opt
@@ -151,10 +136,10 @@ fn parallel_resume_restores_every_state_tensor() {
             let (mut o, mut e) = (optimizer(kind, &m), ModelEma::new(named(None), &m).unwrap());
             in_threads(threads, || file.resume(&m, o.as_mut(), Some(&mut e), Some(classes(3)))).unwrap();
             let label = format!("{kind:?}, {threads} threads");
-            assert_eq!(all_bits(&m.0), all_bits(&model.0), "{label}: model");
-            assert_eq!(all_bits(&e.module().0), all_bits(&ema.module().0), "{label}: ema");
+            assert_eq!(state_bits(&m), state_bits(&model), "{label}: model");
+            assert_eq!(state_bits(e.module()), state_bits(ema.module()), "{label}: ema");
             let restored = o.state_tensors().unwrap();
-            assert_eq!(all_bits(&restored), all_bits(&opt.state_tensors().unwrap()), "{label}: state");
+            assert_eq!(pair_bits(&restored), pair_bits(&opt.state_tensors().unwrap()), "{label}: state");
             restored.iter().for_each(|(n, t)| assert_eq!(bits(t), bits(&state[n]), "{label}: {n}"));
         }
     }
@@ -163,9 +148,12 @@ fn parallel_resume_restores_every_state_tensor() {
 #[test]
 fn ema_restore_from_its_own_tensors_does_not_block() {
     // Two EMA tensors restored from each other's storage: each copy reads what the other writes.
-    let (a, b) = (Tensor::full([600, 600], 1.0), Tensor::full([600, 600], 2.0));
-    let live = Named(vec![("a".into(), a), ("b".into(), b)]);
-    let zeros = Named(["a", "b"].map(|n| (n.to_string(), Tensor::zeros([600, 600]))).into());
+    let live = TensorModule::params(vec![
+        ("a", Tensor::full([600, 600], 1.0)),
+        ("b", Tensor::full([600, 600], 2.0)),
+    ]);
+    let zeros =
+        TensorModule::params(vec![("a", Tensor::zeros([600, 600])), ("b", Tensor::zeros([600, 600]))]);
     let mut ema = ModelEma::new(zeros, &live).unwrap();
     let own: HashMap<String, Tensor> = ema.ema_tensors().into_iter().collect();
     let crossed = HashMap::from([("a".to_string(), own["b"].clone()), ("b".to_string(), own["a"].clone())]);
@@ -183,10 +171,14 @@ fn a_soup_has_the_same_bytes_on_any_thread_count() {
     let inputs: Vec<_> = (0..3)
         .map(|i| {
             let mut rng = Rng::seed(i);
-            let tensor = |s: &[usize], rng: &mut Rng| Tensor::randn(s, 0.0, 1.0, rng);
-            let net = SHAPES.iter().enumerate().map(|(j, s)| (format!("m.{j}"), tensor(s, &mut rng)));
+            let net = TensorModule::params(
+                SHAPES
+                    .iter()
+                    .enumerate()
+                    .map(|(j, s)| (format!("m.{j}"), Tensor::randn(*s, 0.0, 1.0, &mut rng))),
+            );
             let path = dir.join(format!("{i}.folo"));
-            save_weights(&path, &meta(FileKind::Weights, 3), &Named(net.collect())).unwrap();
+            save_weights(&path, &meta(FileKind::Weights, 3), &net).unwrap();
             (path, 1.0 + i as f32)
         })
         .collect();

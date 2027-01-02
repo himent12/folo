@@ -478,46 +478,33 @@ impl ModelConfig {
                     !(self.spec == FOLO2_SPEC_LEGACY && wide),
                     "wide_p5 is not supported for legacy folo2 spec {FOLO2_SPEC_LEGACY} (requires spec {FOLO2_SPEC})"
                 );
-                if let Some(vit) = &self.vit_backbone {
-                    check!(
-                        VALID_VIT_BACKBONES.contains(&vit.as_str()),
-                        "unknown vit_backbone `{vit}` (expected {})",
-                        VALID_VIT_BACKBONES.join(", ")
-                    );
-                    check!(
-                        self.spec == FOLO2_SPEC,
-                        "vit_backbone is not supported for legacy folo2 spec {FOLO2_SPEC_LEGACY} (requires spec {FOLO2_SPEC})"
-                    );
-                    check!(
-                        !wide
-                            && !self.spatial_pe.unwrap_or(false)
-                            && !self.area_attn.unwrap_or(false)
-                            && self.aifi_layers.unwrap_or(0) == 0,
-                        "vit_backbone cannot be combined with CNN backbone extensions (wide_p5, spatial_pe, area_attn, aifi_layers)"
-                    );
+                for (field, val, valid) in [
+                    ("vit_backbone", &self.vit_backbone, VALID_VIT_BACKBONES.as_slice()),
+                    ("convnext_backbone", &self.convnext_backbone, VALID_CONVNEXT_BACKBONES.as_slice()),
+                ] {
+                    if let Some(name) = val {
+                        check!(
+                            valid.contains(&name.as_str()),
+                            "unknown {field} `{name}` (expected {})",
+                            valid.join(", ")
+                        );
+                        check!(
+                            self.spec == FOLO2_SPEC,
+                            "{field} is not supported for legacy folo2 spec {FOLO2_SPEC_LEGACY} (requires spec {FOLO2_SPEC})"
+                        );
+                        check!(
+                            !wide
+                                && !self.spatial_pe.unwrap_or(false)
+                                && !self.area_attn.unwrap_or(false)
+                                && self.aifi_layers.unwrap_or(0) == 0,
+                            "{field} cannot be combined with CNN backbone extensions (wide_p5, spatial_pe, area_attn, aifi_layers)"
+                        );
+                    }
                 }
-                if let Some(cnx) = &self.convnext_backbone {
-                    check!(
-                        VALID_CONVNEXT_BACKBONES.contains(&cnx.as_str()),
-                        "unknown convnext_backbone `{cnx}` (expected {})",
-                        VALID_CONVNEXT_BACKBONES.join(", ")
-                    );
-                    check!(
-                        self.vit_backbone.is_none(),
-                        "convnext_backbone and vit_backbone cannot be combined"
-                    );
-                    check!(
-                        self.spec == FOLO2_SPEC,
-                        "convnext_backbone is not supported for legacy folo2 spec {FOLO2_SPEC_LEGACY} (requires spec {FOLO2_SPEC})"
-                    );
-                    check!(
-                        !wide
-                            && !self.spatial_pe.unwrap_or(false)
-                            && !self.area_attn.unwrap_or(false)
-                            && self.aifi_layers.unwrap_or(0) == 0,
-                        "convnext_backbone cannot be combined with CNN backbone extensions (wide_p5, spatial_pe, area_attn, aifi_layers)"
-                    );
-                }
+                check!(
+                    self.convnext_backbone.is_none() || self.vit_backbone.is_none(),
+                    "convnext_backbone and vit_backbone cannot be combined"
+                );
                 check!(
                     !self.sta_rich.unwrap_or(false) || self.vit_backbone.is_some(),
                     "sta_rich requires vit_backbone"

@@ -15,16 +15,12 @@ use serde::{Deserialize, Serialize};
 mod common;
 use common::{
     assert_all_finite, assert_world_weights_round_trip, bits, causal_mask, check_amp_fwd_bwd,
-    check_gpu_fwd_bwd_parity, clone_to_gpu, close_rel as close, copy_module, f32s, gc, gpu,
-    padded_last_row_mask, param_names as group_names, randn, to_dev, to_gpu_leaf,
+    check_gpu_fwd_bwd_parity, clone_to_gpu, close_rel as close, copy_module, f32s, gc, gpu, no_grad_run,
+    padded_last_row_mask, param_names as group_names, randn, t_f32, t_i64, to_dev, to_gpu_leaf,
 };
 
 fn l2_norm(t: &Tensor) -> f64 {
     f32s(t).iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt()
-}
-
-fn t_f32<const N: usize>(v: &[f32], s: [usize; N]) -> Tensor {
-    Tensor::from_slice(v, s).unwrap()
 }
 
 #[track_caller]
@@ -162,7 +158,7 @@ fn sinkhorn_birkhoff_properties_conservation_and_grad_check() {
         (Tensor::zeros([4, 4]), 0),
         (Tensor::zeros([4]), 5),
         (Tensor::zeros([3, 4]), 5),
-        (Tensor::from_slice(&[1i64, 2, 3, 4], [2, 2]).unwrap(), 5),
+        (t_i64(&[1, 2, 3, 4], [2, 2]), 5),
     ] {
         assert!(sinkhorn_birkhoff(&t, it).is_err());
     }
@@ -231,9 +227,9 @@ fn mhc_step0_identity_determinism_and_grad_checks() {
         Tensor::randn([3], 0.0, 0.4, &mut rng),         // post_bias
         Tensor::rand_uniform([12], 0.5, 1.5, &mut rng), // dyn.norm.weight
         Tensor::randn([15, 12], 0.0, 0.3, &mut rng),    // dyn.proj.weight
-        Tensor::from_slice(&[0.35f32], [1]).unwrap(),   // alpha_res
-        Tensor::from_slice(&[-0.25f32], [1]).unwrap(),  // alpha_pre
-        Tensor::from_slice(&[0.4f32], [1]).unwrap(),    // alpha_post
+        t_f32(&[0.35], [1]),                            // alpha_res
+        t_f32(&[-0.25], [1]),                           // alpha_pre
+        t_f32(&[0.4], [1]),                             // alpha_post
     ];
     let dynamic = |v: &[Tensor]| {
         let dr = DynamicRouter {
@@ -253,7 +249,6 @@ fn mhc_step0_identity_determinism_and_grad_checks() {
 
     // 5. Module tree, complete StandardGroups membership (biases/gates in `bn`, only dyn.proj in `decay`),
     //    overflow checks, and validation errors.
-    let mhc_static = ManifoldHyperConnect::new(ManifoldHyperConnectConfig::new(4), &mut rng);
     let sg_static = StandardGroups::from_module(&mhc_static);
     assert_eq!(group_names(&sg_static.bn), ["res_bias", "pre_bias", "post_bias"]);
     assert!(sg_static.decay.is_empty() && sg_static.bias.is_empty());
@@ -286,20 +281,10 @@ fn mhc_step0_identity_determinism_and_grad_checks() {
     assert!(mhc_dyn.forward_spatial(&x4, |u| Ok(u.clone())).is_err());
     assert!(mhc_dyn.forward_tokens(&x5, |u| Ok(u.clone())).is_err());
     assert!(ManifoldHyperConnect::collapse_streams(&Tensor::zeros([2, 0, 4])).is_err());
-    // Mismatched RoutingWeights batch/shape and non-float branch_out are rejected explicitly.
     let w_bad = mhc_dyn.routing_weights(&randn(&[3, 4, 6], &mut rng)).unwrap();
-    assert!(mhc_dyn.read(&randn(&[2, 4, 6], &mut rng), &w_bad).is_err());
-    let w_ok = mhc_dyn.routing_weights(&randn(&[2, 4, 6], &mut rng)).unwrap();
-    assert!(
-        mhc_dyn
-            .mix_and_write(
-                &randn(&[2, 4, 6], &mut rng),
-                &Tensor::from_slice(&[1i64; 12], [2, 6]).unwrap(),
-                &w_ok
-            )
-            .is_err()
-    );
-    // from_parts rejects biased dyn.proj.
+    let w_ok = mhc_dyn.routing_weights(&x3).unwrap();
+    assert!(mhc_dyn.read(&x3, &w_bad).is_err());
+    assert!(mhc_dyn.mix_and_write(&x3, &t_i64(&[1; 12], [2, 6]), &w_ok).is_err());
     let bad_dr = DynamicRouter {
         norm: RmsNorm::new(12).unwrap(),
         proj: Linear::new(12, 15, true, &mut rng),
@@ -403,8 +388,7 @@ fn diff_mha_noise_cancellation_rope_masks_and_grad_checks() {
     let asym_lam = mk_ext(0.2, false, &mut rng);
     let x_asym = randn(&[1, 3, 8], &mut rng);
     assert_all_finite(&asym_lam.forward(&x_asym).unwrap(), "asym_lam");
-    {
-        let _g = no_grad();
+    no_grad_run(|| {
         let mut subln_f16 = RmsNorm::new(8).unwrap();
         subln_f16.to_dtype(DType::F16).unwrap();
         let asym_subln_f16 = diff_mha_no_norm(
@@ -416,16 +400,12 @@ fn diff_mha_noise_cancellation_rope_masks_and_grad_checks() {
                 .map(Tensor::detach),
         );
         assert_all_finite(&asym_subln_f16.forward(&x_asym).unwrap(), "asym_subln_f16");
-    }
+    });
 
     // 2d. Large-offset unnormalized training logits (qk_norm=false, equal ~1e8 scores) keep exact
     //     finite gradients (no FlashAttention LSE cancellation during training).
     let mut big_w = vec![0.0f32; 24 * 8];
-    for i in 0..8 {
-        for blk in [0, 8, 16] {
-            big_w[(blk + i) * 8 + i] = 1.0;
-        }
-    }
+    (0..8).for_each(|i| [0, 8, 16].into_iter().for_each(|blk| big_w[(blk + i) * 8 + i] = 1.0));
     let big_m = diff_mha_no_norm(
         Linear::from_tensors(Tensor::from_vec(big_w, [24, 8]).unwrap(), None).unwrap(),
         Linear::new(8, 8, false, &mut rng),
@@ -448,10 +428,9 @@ fn diff_mha_noise_cancellation_rope_masks_and_grad_checks() {
     let x_seq = randn(&[2, 4, 16], &mut rng);
     assert_eq!(bits(&d_a.forward(&x_seq).unwrap()), bits(&d_b.forward(&x_seq).unwrap()));
     let zero_mask = Tensor::zeros([1, 1, 4, 4]);
-    let (y_flash_ng, y_dense_ng) = {
-        let _g = no_grad();
+    let (y_flash_ng, y_dense_ng) = no_grad_run(|| {
         (dmha.forward(&x_seq).unwrap(), dmha.forward_with(&x_seq, None, None, Some(&zero_mask)).unwrap())
-    };
+    });
     close(&y_flash_ng, &y_dense_ng, 1e-5, "flash vs dense unmasked no_grad");
 
     // 4. Causal flag matches explicit upper-triangular -inf mask, and fully masked rows stay finite.
@@ -521,10 +500,7 @@ fn diff_mha_noise_cancellation_rope_masks_and_grad_checks() {
     // Query-tiled no_grad path (N = 260 > 256) matches dense full-sequence path under grad mode.
     let x_long = randn(&[1, 260, 16], &mut rng);
     let y_dense = dmha_nonmult.forward(&x_long).unwrap();
-    let y_tiled = {
-        let _g = no_grad();
-        dmha_nonmult.forward(&x_long).unwrap()
-    };
+    let y_tiled = no_grad_run(|| dmha_nonmult.forward(&x_long).unwrap());
     close(&y_tiled, &y_dense, 1e-5, "diff_mha query-tiled inference");
 
     // 7. StandardGroups places lambda_*, q_norm, k_norm, and subln weights into `bn` (no weight decay).
@@ -574,7 +550,7 @@ fn looped_step_modulator_identity_determinism_and_grad_checks() {
         assert_eq!(bits(&lsm.modulate(&x4, k).unwrap()), bits(&x4));
         assert_eq!(bits(&lsm.modulate(&x3, k).unwrap()), bits(&x3));
     }
-    let steps = Tensor::from_slice(&[0i64, 3], [2]).unwrap();
+    let steps = t_i64(&[0, 3], [2]);
     assert_eq!(bits(&lsm.modulate_4d_steps(&x4, &steps).unwrap()), bits(&x4));
     assert_eq!(bits(&lsm.modulate_3d_steps(&x3, &steps).unwrap()), bits(&x3));
 
@@ -630,16 +606,12 @@ fn looped_step_modulator_identity_determinism_and_grad_checks() {
         assert!(LoopedStepModulator::new(s, e, d, &mut rng).is_err());
     }
     assert!(lsm.modulate_4d(&x4, 8).is_err() && lsm.modulate(&Tensor::zeros([2, 6]), 0).is_err());
-    assert!(lsm.modulate_4d_steps(&x4, &Tensor::from_slice(&[0i64], [1]).unwrap()).is_err());
+    assert!(lsm.modulate_4d_steps(&x4, &t_i64(&[0], [1])).is_err());
     let lsm4 = LoopedStepModulator::new(4, 8, 6, &mut rng).unwrap();
-    for bad in [
-        Tensor::from_slice(&[0i64, 4], [2]).unwrap(),
-        Tensor::from_slice(&[-1i64, 2], [2]).unwrap(),
-        Tensor::from_slice(&[0u32, 4], [2]).unwrap(),
-    ] {
+    for bad in [t_i64(&[0, 4], [2]), t_i64(&[-1, 2], [2]), Tensor::from_slice(&[0u32, 4], [2]).unwrap()] {
         assert!(lsm4.modulate_4d_steps(&x4, &bad).is_err());
     }
-    assert!(lsm4.modulate_4d_steps_checked(&x4, &Tensor::from_slice(&[0i64, 3], [2]).unwrap()).is_ok());
+    assert!(lsm4.modulate_4d_steps_checked(&x4, &t_i64(&[0, 3], [2])).is_ok());
 
     // 5. End-to-end `.folo` weights round-trip covering all three frontier layers.
     struct FrontierBundle {
@@ -687,21 +659,22 @@ fn gpu_frontier_layers_parity_and_amp() {
     let (lg, wc) = (to_gpu_leaf(&lc, dev), randn(&[2, 4, 4], &mut rng));
     let (pc, pg) = (sinkhorn_birkhoff(&lc, 15).unwrap(), sinkhorn_birkhoff(&lg, 15).unwrap());
     close(&pg, &pc, 1e-4, "gpu sinkhorn");
-    let glc = pc.mul(&wc).unwrap().sum_all().unwrap().backward().unwrap();
-    let glg = pg.mul(&up(&wc)).unwrap().sum_all().unwrap().backward().unwrap();
+    let (glc, glg) = (
+        pc.mul(&wc).unwrap().sum_all().unwrap().backward().unwrap(),
+        pg.mul(&up(&wc)).unwrap().sum_all().unwrap().backward().unwrap(),
+    );
     close(glg.get(&lg).unwrap(), glc.get(&lc).unwrap(), 1e-3, "gpu sinkhorn grad");
 
     // 2. Dynamic ManifoldHyperConnect GPU forward/backward parity + AMP.
     let mhc_cfg = ManifoldHyperConnectConfig::new(4).dynamic(8);
     let mhc_c = ManifoldHyperConnect::new(mhc_cfg, &mut rng);
-    {
-        let _g = no_grad();
+    no_grad_run(|| {
         let dr = mhc_c.dynamic.as_ref().unwrap();
         for (t, v) in [(&dr.alpha_res, 0.3), (&dr.alpha_pre, 0.2), (&dr.alpha_post, 0.25)] {
             t.fill_assign(v).unwrap();
         }
         mhc_c.post_bias.copy_from(&Tensor::randn([4], 0.0, 0.3, &mut rng)).unwrap();
-    }
+    });
     let mhc_g = clone_to_gpu(&mhc_c, ManifoldHyperConnect::new(mhc_cfg, &mut Rng::seed(1)), dev);
     let xc = randn(&[2, 4, 8, 3, 3], &mut rng).requires_grad_();
     let xg = to_gpu_leaf(&xc, dev);
@@ -765,14 +738,14 @@ fn gpu_frontier_layers_parity_and_amp() {
     close(&lsmg.modulate_4d(&fmg, 2).unwrap(), &ylc, 1e-4, "gpu loop_mod");
     amp_sum(&ylc, &fmg, 2e-2, "amp loop_mod", &|| lsmg.modulate_4d(&fmg, 2).unwrap());
     // GPU valid batched steps (zero-readback) match CPU, while checked path rejects max_steps and -1.
-    let ok_steps_c = Tensor::from_slice(&[0i64, 3], [2]).unwrap();
+    let ok_steps_c = t_i64(&[0, 3], [2]);
     close(
         &lsmg.modulate_4d_steps(&fmg, &up(&ok_steps_c)).unwrap(),
         &lsmc.modulate_4d_steps(&fmc, &ok_steps_c).unwrap(),
         1e-4,
         "gpu loop_mod valid batched steps",
     );
-    for bad in [[0i64, 4], [-1, 1]] {
-        assert!(lsmg.modulate_4d_steps_checked(&fmg, &up(&Tensor::from_slice(&bad, [2]).unwrap())).is_err());
+    for bad in [[0, 4], [-1, 1]] {
+        assert!(lsmg.modulate_4d_steps_checked(&fmg, &up(&t_i64(&bad, [2]))).is_err());
     }
 }

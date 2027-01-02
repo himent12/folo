@@ -10,10 +10,12 @@ use folo_nn::optim::*;
 use folo_nn::*;
 use folo_test_support::TestDir;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use crate::checkpoint::{Run, build_opt, default_sched, snapshot, train_steps_shape, with_parts};
 use crate::{
-    assert_max_diff, assert_snapshots_eq, bits, classes, meta, net, parse_independently, perturb, state_bits,
+    TensorModule, assert_max_diff, assert_snapshots_eq, bits, classes, meta, net, parse_independently,
+    perturb, state_bits,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -142,6 +144,7 @@ fn detection_byte_identity_and_custom_metadata_validation() {
     }
 
     // CustomMetadata validation rules.
+    let assert_meta_err = |r: Result<CustomMetadata>| assert!(matches!(r, Err(Error::Metadata(_))));
     let base_map = valid.to_map();
     assert_eq!(valid.parse_config::<WorldConfig>().unwrap(), world_cfg());
     assert_eq!(FileMetadata::from_map(&base_map).unwrap(), FileMetadata::Custom(valid.clone()));
@@ -154,44 +157,39 @@ fn detection_byte_identity_and_custom_metadata_validation() {
         TaskKind::Other("1world".into()),
         TaskKind::Other("world.v1".into()),
     ] {
-        assert!(matches!(
-            CustomMetadata::new(bad, FileKind::Weights, "a", world_cfg()),
-            Err(Error::Metadata(_))
-        ));
+        assert_meta_err(CustomMetadata::new(bad, FileKind::Weights, "a", world_cfg()));
     }
     let other = CustomMetadata::new(
         TaskKind::Other("depth_v2-lite".into()),
         FileKind::Weights,
         "depth-s",
-        serde_json::json!({ "family": "folo-depth", "spec": 2 }),
+        json!({ "family": "folo-depth", "spec": 2 }),
     )
     .unwrap();
     assert_eq!(CustomMetadata::from_map(&other.to_map()).unwrap(), other);
     for bad_cfg in [
-        serde_json::json!([]),
-        serde_json::json!({ "spec": 1 }),
-        serde_json::json!({ "family": " folo ", "spec": 1 }),
-        serde_json::json!({ "family": "folo", "spec": 1 }),
-        serde_json::json!({ "family": "folo2", "spec": 3 }),
-        serde_json::json!({ "family": "folo-world", "spec": 0 }),
-        serde_json::json!({ "family": "folo-world", "spec": 4_294_967_296u64 }),
+        json!([]),
+        json!({ "spec": 1 }),
+        json!({ "family": " folo ", "spec": 1 }),
+        json!({ "family": "folo", "spec": 1 }),
+        json!({ "family": "folo2", "spec": 3 }),
+        json!({ "family": "folo-world", "spec": 0 }),
+        json!({ "family": "folo-world", "spec": 4_294_967_296u64 }),
     ] {
-        assert!(matches!(
-            CustomMetadata::new(TaskKind::World, FileKind::Weights, "a", bad_cfg),
-            Err(Error::Metadata(_))
-        ));
+        assert_meta_err(CustomMetadata::new(TaskKind::World, FileKind::Weights, "a", bad_cfg));
     }
     assert!(CustomMetadata::new(TaskKind::World, FileKind::Weights, "   ", world_cfg()).is_err());
 
-    for mutate in [
-        (|m: &mut CustomMetadata| m.family = "other".into()) as fn(&mut CustomMetadata),
+    let muts: [fn(&mut CustomMetadata); 5] = [
+        |m| m.family = "other".into(),
         |m| m.spec = 2,
         |m| m.task = TaskKind::Other("world".into()),
-        |m| m.metrics = Some(serde_json::json!([1, 2])),
+        |m| m.metrics = Some(json!([1, 2])),
         |m| {
             m.extra.insert("folo.classes".into(), r#"["a"]"#.into());
         },
-    ] {
+    ];
+    for mutate in muts {
         let mut m = valid.clone();
         mutate(&mut m);
         assert!(matches!(m.validate(), Err(Error::Metadata(_))));
@@ -206,11 +204,11 @@ fn detection_byte_identity_and_custom_metadata_validation() {
     ] {
         let mut m = base_map.clone();
         m.insert(k.into(), v.into());
-        assert!(matches!(CustomMetadata::from_map(&m), Err(Error::Metadata(_))), "{k}={v}");
+        assert_meta_err(CustomMetadata::from_map(&m));
     }
     let mut no_task = base_map;
     no_task.remove("folo.task");
-    assert!(matches!(CustomMetadata::from_map(&no_task), Err(Error::Metadata(_))));
+    assert_meta_err(CustomMetadata::from_map(&no_task));
 
     let mut ck = world_meta(FileKind::Checkpoint);
     ck.version = Some("0.0.1".into());
@@ -299,14 +297,11 @@ fn world_weights_export_import_and_guards() {
     assert!(FoloFile::import(plain_buf, FileMetadata::from(world_meta(FileKind::Checkpoint))).is_err());
 
     // Reserved prefix, fake fusion on non-BN model, valid Conv+BN fusion + bn_eps validation.
-    struct BadPrefix(Conv2d);
-    impl Module for BadPrefix {
-        fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-            f("ema", &self.0);
-        }
-    }
     let bad_p = dir.join("bad.folo");
-    let bad_m = BadPrefix(Conv2d::new(Conv2dConfig::new(3, 4, 1), &mut rng));
+    let bad_m = TensorModule::params(vec![
+        ("ema.weight", Tensor::zeros([4, 3, 1, 1])),
+        ("ema.bias", Tensor::zeros([4])),
+    ]);
     assert!(matches!(save_weights_any(&bad_p, &fm, &bad_m), Err(Error::Invalid(_))) && !bad_p.exists());
     let fake_p = dir.join("fake-fused.folo");
     assert!(
@@ -315,7 +310,7 @@ fn world_weights_export_import_and_guards() {
     );
 
     let bn_model = net(3, &mut Rng::seed(3));
-    let mut cfg = serde_json::json!({ "family": "folo-world", "spec": 1, "bn_eps": 1e-4 });
+    let mut cfg = json!({ "family": "folo-world", "spec": 1, "bn_eps": 1e-4 });
     let fused_p = dir.join("world-fused.folo");
     let bn_meta = FileMetadata::from(
         CustomMetadata::new(TaskKind::World, FileKind::Weights, "w-bn", cfg.clone()).unwrap(),
@@ -329,9 +324,7 @@ fn world_weights_export_import_and_guards() {
     let ff16 = dir.join("world-fused-f16.folo");
     ff.export(&ff16, FloatDType::F16, false).unwrap();
     assert!(FoloFile::open(&ff16).unwrap().file_metadata().fused());
-    for bad_eps in
-        [serde_json::json!(0.0), serde_json::json!(1e-50), serde_json::json!(-1e-3), serde_json::json!("bad")]
-    {
+    for bad_eps in [json!(0.0), json!(1e-50), json!(-1e-3), json!("bad")] {
         cfg["bn_eps"] = bad_eps;
         let cm = FileMetadata::from(
             CustomMetadata::new(TaskKind::World, FileKind::Weights, "w-bn", cfg.clone()).unwrap(),
@@ -415,11 +408,11 @@ fn world_checkpoint_resume_ema_export_and_non_floating_buffers() {
         }
     }
 
+    let mk_opt = |m: &IntBufMod| {
+        AdamW::new(vec![ParamGroup::new("all", m.named_parameters()).lr(1e-2).momentum(0.9)]).unwrap()
+    };
     let (path, src) = (dir.join("ckpt-intbuf.folo"), IntBufMod::new(5));
-    let (mut ema, mut opt) = (
-        ModelEma::new(IntBufMod::new(6), &src).unwrap(),
-        AdamW::new(vec![ParamGroup::new("all", src.named_parameters()).lr(1e-2).momentum(0.9)]).unwrap(),
-    );
+    let (mut ema, mut opt) = (ModelEma::new(IntBufMod::new(6), &src).unwrap(), mk_opt(&src));
     let (mut acc, mut sched) = (
         GradAccumulator::new(&src.parameters()),
         LrSchedule::new(DecayKind::Linear, 2, 2, 0.1, 0.0, 0.0, 0.9).unwrap(),
@@ -430,7 +423,7 @@ fn world_checkpoint_resume_ema_export_and_non_floating_buffers() {
     opt.step(&acc).unwrap();
     ema.update(&src).unwrap();
     sched.advance();
-    let tc = serde_json::json!({ "epochs": 2, "task": "world" });
+    let tc = json!({ "epochs": 2, "task": "world" });
     let parts = CheckpointParts {
         model: &src,
         ema: Some(&ema),
@@ -458,8 +451,7 @@ fn world_checkpoint_resume_ema_export_and_non_floating_buffers() {
     );
     let (dst, mut dema) =
         (IntBufMod::new(100), ModelEma::new(IntBufMod::new(101), &IntBufMod::new(100)).unwrap());
-    let mut dopt =
-        AdamW::new(vec![ParamGroup::new("all", dst.named_parameters()).lr(1e-2).momentum(0.9)]).unwrap();
+    let mut dopt = mk_opt(&dst);
     assert!(file.resume(&dst, &mut dopt, Some(&mut dema)).unwrap().report.missing.is_empty());
     assert_eq!(dst.indices.to_vec::<u32>().unwrap(), [5, 8, 6, 7]);
 }

@@ -20,6 +20,8 @@ pub const DEFAULT_SINKHORN_ITERS: usize = 20;
 /// Default diagonal logit boost for [`ManifoldHyperConnect`] so `H_res ≈ I_N` at initialisation (`14.0`).
 pub const DEFAULT_MHC_DIAG_INIT: f32 = 14.0;
 
+const OP: &str = "ManifoldHyperConnect";
+
 /// Project square matrices `[..., N, N]` onto the Birkhoff polytope of doubly stochastic matrices via
 /// differentiable `iters`-step log-domain Sinkhorn–Knopp normalisation with exact marginal completion.
 ///
@@ -33,9 +35,7 @@ pub const DEFAULT_MHC_DIAG_INIT: f32 = 14.0;
 /// Logits must be finite with pairwise spreads representable in `F32`; non-finite inputs or spreads
 /// exceeding `f32::MAX` propagate IEEE-754 `NaN`/`Inf` without panicking.
 pub fn sinkhorn_birkhoff(logits: &Tensor, iters: usize) -> Result<Tensor> {
-    if iters == 0 {
-        return Err(Error::Invalid("sinkhorn_birkhoff: iters must be >= 1".into()));
-    }
+    invalid_if!(iters == 0, "sinkhorn_birkhoff: iters must be >= 1");
     invalid_if!(
         !logits.dtype().is_float(),
         "sinkhorn_birkhoff: logits must be floating-point, got {}",
@@ -75,7 +75,7 @@ pub fn sinkhorn_birkhoff(logits: &Tensor, iters: usize) -> Result<Tensor> {
 }
 
 fn mul_checked(a: usize, b: usize, msg: &str) -> Result<usize> {
-    a.checked_mul(b).ok_or_else(|| Error::Invalid(format!("ManifoldHyperConnect: {msg} overflow")))
+    a.checked_mul(b).ok_or_else(|| Error::Invalid(format!("{OP}: {msg} overflow")))
 }
 
 fn check_rank(op: &str, x: &Tensor, rank: usize, expected: &str) -> Result<()> {
@@ -138,27 +138,19 @@ impl ManifoldHyperConnectConfig {
     }
 
     fn validate(&self) -> Result<()> {
-        invalid_if!(self.num_streams == 0, "ManifoldHyperConnect: num_streams must be >= 1");
-        invalid_if!(self.sinkhorn_iters == 0, "ManifoldHyperConnect: sinkhorn_iters must be >= 1");
-        invalid_if!(
-            !self.diag_init.is_finite(),
-            "ManifoldHyperConnect: diag_init must be finite, got {}",
-            self.diag_init
-        );
+        invalid_if!(self.num_streams == 0, "{OP}: num_streams must be >= 1");
+        invalid_if!(self.sinkhorn_iters == 0, "{OP}: sinkhorn_iters must be >= 1");
+        invalid_if!(!self.diag_init.is_finite(), "{OP}: diag_init must be finite, got {}", self.diag_init);
         let n2 = mul_checked(self.num_streams, self.num_streams, "num_streams²")?;
-        check_f32_alloc("ManifoldHyperConnect", "res_bias", n2)?;
+        check_f32_alloc(OP, "res_bias", n2)?;
         let out_dim = n2
             .checked_add(mul_checked(self.num_streams, 2, "2 * num_streams")?)
-            .ok_or_else(|| Error::Invalid("ManifoldHyperConnect: routing projection size overflow".into()))?;
+            .ok_or_else(|| Error::Invalid(format!("{OP}: routing projection size overflow")))?;
         if let Some(fd) = self.feature_dim {
-            invalid_if!(fd == 0, "ManifoldHyperConnect: feature_dim must be >= 1");
+            invalid_if!(fd == 0, "{OP}: feature_dim must be >= 1");
             let in_dim = mul_checked(self.num_streams, fd, "num_streams * feature_dim")?;
-            check_f32_alloc("ManifoldHyperConnect", "dyn.norm", in_dim)?;
-            check_f32_alloc(
-                "ManifoldHyperConnect",
-                "dyn.proj",
-                mul_checked(out_dim, in_dim, "dynamic router weight size")?,
-            )?;
+            check_f32_alloc(OP, "dyn.norm", in_dim)?;
+            check_f32_alloc(OP, "dyn.proj", mul_checked(out_dim, in_dim, "dynamic router weight size")?)?;
         }
         Ok(())
     }
@@ -299,36 +291,27 @@ impl ManifoldHyperConnect {
             ("pre_bias", &pre_bias, &[n]),
             ("post_bias", &post_bias, &[n]),
         ] {
-            check_float_shape("ManifoldHyperConnect", name, t, exp)?;
+            check_float_shape(OP, name, t, exp)?;
         }
         match (config.feature_dim, &dynamic) {
             (Some(fd), Some(dr)) => {
                 let (in_dim, out_dim) = (n * fd, n * n + 2 * n);
-                invalid_if!(
-                    dr.norm.dim() != in_dim,
-                    "ManifoldHyperConnect: dyn.norm dim {} != {in_dim}",
-                    dr.norm.dim()
-                );
-                check_float_shape(
-                    "ManifoldHyperConnect",
-                    "dyn.proj weight",
-                    &dr.proj.weight,
-                    &[out_dim, in_dim],
-                )?;
-                invalid_if!(dr.proj.bias.is_some(), "ManifoldHyperConnect: dyn.proj must be bias-free");
+                invalid_if!(dr.norm.dim() != in_dim, "{OP}: dyn.norm dim {} != {in_dim}", dr.norm.dim());
+                check_float_shape(OP, "dyn.proj weight", &dr.proj.weight, &[out_dim, in_dim])?;
+                invalid_if!(dr.proj.bias.is_some(), "{OP}: dyn.proj must be bias-free");
                 for (name, t) in [
                     ("alpha_res", &dr.alpha_res),
                     ("alpha_pre", &dr.alpha_pre),
                     ("alpha_post", &dr.alpha_post),
                 ] {
-                    check_float_shape("ManifoldHyperConnect", name, t, &[1])?;
+                    check_float_shape(OP, name, t, &[1])?;
                 }
             }
             (None, None) => {}
             _ => {
-                return Err(Error::Invalid(
-                    "ManifoldHyperConnect: dynamic router presence must match config.feature_dim".into(),
-                ));
+                return Err(Error::Invalid(format!(
+                    "{OP}: dynamic router presence must match config.feature_dim"
+                )));
             }
         }
         Ok(Self { res_bias, pre_bias, post_bias, dynamic, config })
@@ -351,16 +334,8 @@ impl ManifoldHyperConnect {
 
     /// Lift a single-stream tensor `[B, ...]` into `N` identical streams `[B, N, ...]`.
     pub fn expand_streams(x: &Tensor, num_streams: usize) -> Result<Tensor> {
-        if num_streams == 0 {
-            return Err(Error::Invalid(
-                "ManifoldHyperConnect::expand_streams: num_streams must be >= 1".into(),
-            ));
-        }
-        invalid_if!(
-            x.rank() < 2,
-            "ManifoldHyperConnect::expand_streams: expected rank >= 2 [B, ...], got {:?}",
-            x.dims()
-        );
+        invalid_if!(num_streams == 0, "{OP}::expand_streams: num_streams must be >= 1");
+        invalid_if!(x.rank() < 2, "{OP}::expand_streams: expected rank >= 2 [B, ...], got {:?}", x.dims());
         let mut target = Vec::with_capacity(x.rank() + 1);
         target.push(x.dims()[0]);
         target.push(num_streams);
@@ -399,9 +374,8 @@ impl ManifoldHyperConnect {
         let Some(dr) = &self.dynamic else {
             return self.routing_weights_static();
         };
-        let pooled = pooled.ok_or_else(|| {
-            Error::Invalid("ManifoldHyperConnect: dynamic routing requires input tensor".into())
-        })?;
+        let pooled =
+            pooled.ok_or_else(|| Error::Invalid(format!("{OP}: dynamic routing requires input tensor")))?;
         let (n, b, proj_dt) = (self.config.num_streams, pooled.dims()[0], dr.proj.weight.dtype());
         let dyn_raw = folo_core::with_autocast(false, || -> Result<Tensor> {
             let normed = dr.norm.forward(&match_dtype(&pooled, proj_dt)?)?;

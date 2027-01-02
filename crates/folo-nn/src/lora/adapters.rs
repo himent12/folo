@@ -6,7 +6,9 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Grads, Tensor, TensorId, no_grad};
 
 use super::layers::Adaptable;
-use super::{LORA_A, LORA_B, LoraConfig, add_delta, as_matrix, join, new_factors, visit_modules};
+use super::{
+    LORA_A, LORA_B, LoraConfig, add_delta, as_matrix, clone_storage, join, new_factors, visit_modules,
+};
 use crate::module::{Module, TensorKind};
 use crate::{Error, Result};
 
@@ -36,13 +38,9 @@ pub struct LoraFactors(pub Vec<LoraPair>);
 impl LoraFactors {
     /// A copy with its own storage and no gradients.
     pub fn snapshot(&self) -> Result<Self> {
-        let _g = no_grad();
-        let copy = |t: &Tensor| -> Result<Tensor> {
-            let c = Tensor::zeros_with(t.shape(), t.dtype(), t.device())?;
-            c.copy_from(t)?;
-            Ok(c)
+        let pair = |p: &LoraPair| {
+            Ok(LoraPair { layer: p.layer.clone(), a: clone_storage(&p.a)?, b: clone_storage(&p.b)? })
         };
-        let pair = |p: &LoraPair| Ok(LoraPair { layer: p.layer.clone(), a: copy(&p.a)?, b: copy(&p.b)? });
         self.0.iter().map(pair).collect::<Result<_>>().map(Self)
     }
 }
@@ -146,8 +144,7 @@ impl LoraAdapters {
                     weight.dtype()
                 );
                 let (a, b) = new_factors(weight, config.rank, rng)?;
-                let base = Tensor::zeros_with(weight.shape(), DType::F32, weight.device())?;
-                crate::init::copy_(&base, weight)?;
+                let base = clone_storage(weight)?;
                 weight.set_requires_grad(true);
                 factors.push(LoraPair { layer: path.to_string(), a, b });
                 weights.push((weight.clone(), base));

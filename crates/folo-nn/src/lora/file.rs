@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use super::adapters::{LoraAdapters, LoraFactors, LoraPair};
 use super::layers::{is_merged_layer, lora_layer};
-use super::{LORA_A, LORA_B, LoraConfig, add_delta, factor_dims, join, visit_modules};
+use super::{LORA_A, LORA_B, LoraConfig, add_delta, clone_storage, factor_dims, join, visit_modules};
 use crate::io::{CustomMetadata, FileContents, FileKind, FoloFile, Namespace, TaskKind, safetensors};
 use crate::module::{Module, TensorKind};
 use crate::{Error, Result};
@@ -323,8 +323,7 @@ impl LoraFile {
         for p in &self.factors.0 {
             let (name, [a, b]) = (p.weight_name(), [LORA_A, LORA_B].map(|f| join(&p.layer, f)));
             let weight = &tensors[&name];
-            let merged = Tensor::zeros_with(weight.shape(), weight.dtype(), weight.device())?;
-            merged.copy_from(weight)?;
+            let merged = clone_storage(weight)?;
             if let Some((_, to_a, to_b)) = layers.get(&p.layer) {
                 // The layer merges the factors as it stores them, and rounding to `F16` can make them larger.
                 let (value_a, value_b) = (like(to_a, &p.a)?, like(to_b, &p.b)?);

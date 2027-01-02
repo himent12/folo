@@ -10,8 +10,8 @@ use folo_test_support::TestDir;
 use serde_json::Value;
 
 use crate::{
-    assert_max_diff, bits, classes, le_f32, m_forward, meta, net, net_fused, parse_independently, perturb,
-    rewrite, state_bits, tmp,
+    TensorModule, assert_err_contains, assert_max_diff, bits, classes, f32s, le_f32, m_forward, meta, net,
+    net_fused, parse_independently, perturb, rewrite, state_bits, tmp,
 };
 
 #[test]
@@ -57,7 +57,7 @@ fn writer_output_parses_as_plain_safetensors() {
         let shape: Vec<usize> =
             e["shape"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as usize).collect();
         assert_eq!((off[0], shape), (cursor, by_name[name].dims().to_vec()));
-        assert_eq!(le_f32(&p.data[off[0]..off[1]]), by_name[name].to_vec::<f32>().unwrap(), "{name}");
+        assert_eq!(le_f32(&p.data[off[0]..off[1]]), f32s(&by_name[name]), "{name}");
         cursor = off[1];
     }
     assert_eq!(cursor, p.data.len());
@@ -159,30 +159,20 @@ fn reads_a_hand_built_safetensors_blob() {
     let r = f.load_for_inference(&m).unwrap();
     assert_eq!((r.source, r.loaded.as_slice()), (Source::Model, &["c.weight".into(), "c.bias".into()][..]));
     let c = m.named_parameters();
-    assert_eq!(
-        (c[0].1.to_vec::<f32>().unwrap(), c[1].1.to_vec::<f32>().unwrap()),
-        (vec![0.5, -1.25], vec![2.0])
-    );
+    assert_eq!((f32s(&c[0].1), f32s(&c[1].1)), (vec![0.5, -1.25], vec![2.0]));
 
     let plain = hand_built(false);
     assert!(safetensors::Container::parse(&plain).is_ok());
-    assert!(ModelFile::from_bytes(plain.clone()).err().unwrap().to_string().contains("import"));
+    assert_err_contains(ModelFile::from_bytes(plain.clone()), "import");
     let mut md = meta(FileKind::Weights, 1);
     md.dtype = FloatDType::F16;
     let m = tiny();
     ModelFile::import(plain, md).unwrap().load_for_inference(&m).unwrap();
-    assert_eq!(m.named_parameters()[0].1.to_vec::<f32>().unwrap(), [0.5, -1.25]);
+    assert_eq!(f32s(&m.named_parameters()[0].1), [0.5, -1.25]);
 }
 
 #[test]
 fn dense_load_matches_tensor_decode_in_views() {
-    struct Target(Tensor);
-    impl Module for Target {
-        fn visit_tensors(&self, visit: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
-            visit("weight", &self.0, TensorKind::Parameter);
-        }
-    }
-
     let halves: Vec<_> = (0..=u16::MAX).map(f16::from_bits).collect();
     let floats = vec![0., -0., f32::from_bits(1), f32::INFINITY, f32::from_bits(0xff80_4321), -1.25];
     for (dtype, tensor) in [
@@ -204,11 +194,11 @@ fn dense_load_matches_tensor_decode_in_views() {
             let base = Tensor::ones([rows + 2, cols]).to_dtype(dst).unwrap().requires_grad_();
             let view = base.narrow(0, 1, rows).unwrap();
             let strided = Tensor::zeros([cols, rows]).to_dtype(dst).unwrap().t().unwrap();
-            for target in [Target(view), Target(strided)] {
-                let version = target.0.storage_version();
-                file.load_for_inference(&target).unwrap();
-                assert_eq!(target.0.storage_version(), version + 1);
-                assert_eq!(target.0.to_cpu_storage().unwrap().as_bytes(), expected.as_bytes());
+            for t in [view, strided] {
+                let version = t.storage_version();
+                file.load_for_inference(&TensorModule::single("weight", t.clone())).unwrap();
+                assert_eq!(t.storage_version(), version + 1);
+                assert_eq!(t.to_cpu_storage().unwrap().as_bytes(), expected.as_bytes());
             }
             for row in [0, rows + 1] {
                 let edge = base.narrow(0, row, 1).unwrap().to_dtype(DType::F32).unwrap();
@@ -234,11 +224,9 @@ fn strict_and_partial_loading() {
     let mut swapped = classes(3);
     swapped.swap(0, 1);
     let same = net(3, &mut Rng::seed(4));
-    assert!(
-        f.load(&same, &LoadOptions::strict(Purpose::Training).with_classes(swapped.clone()))
-            .unwrap_err()
-            .to_string()
-            .contains("partial")
+    assert_err_contains(
+        f.load(&same, &LoadOptions::strict(Purpose::Training).with_classes(swapped.clone())),
+        "partial",
     );
     assert_ne!(state_bits(&same), state_bits(&src));
 
@@ -292,7 +280,7 @@ fn export_fuses_and_matches_unfused_eval() {
     perturb(&model, &mut rng);
     model.eval();
     let x = Tensor::randn([2, 3, 8, 8], 0.0, 1.0, &mut rng);
-    let want = m_forward(&model, &x).to_vec::<f32>().unwrap();
+    let want = f32s(&m_forward(&model, &x));
 
     let dir = TestDir::new("nn-tests-export");
     let ck = dir.join("export-src.folo");
@@ -309,14 +297,9 @@ fn export_fuses_and_matches_unfused_eval() {
         );
         let fused = net_fused(3, &mut Rng::seed(6));
         fused.eval();
-        assert!(
-            f.load(&fused, &LoadOptions::strict(Purpose::Training))
-                .unwrap_err()
-                .to_string()
-                .contains("inference")
-        );
+        assert_err_contains(f.load(&fused, &LoadOptions::strict(Purpose::Training)), "inference");
         f.load_for_inference(&fused).unwrap();
-        assert_max_diff(&m_forward(&fused, &x).to_vec::<f32>().unwrap(), &want, tol, dtype.as_str());
+        assert_max_diff(&f32s(&m_forward(&fused, &x)), &want, tol, dtype.as_str());
     }
     let fused_t =
         fuse_bn_tensors(model.named_tensors().into_iter().map(|t| (t.name, t.tensor)).collect(), BN_EPS)
@@ -333,14 +316,14 @@ fn export_fuses_and_matches_unfused_eval() {
     }
     blk.eval();
     let bx = Tensor::randn([1, 3, 6, 6], 0.0, 1.0, &mut rng);
-    let bwant = blk.forward(&bx).unwrap().to_vec::<f32>().unwrap();
+    let bwant = f32s(&blk.forward(&bx).unwrap());
     let rpath = dir.join("root-block.folo");
     export_module(&rpath, &meta(FileKind::Weights, 3), &blk, FloatDType::F32).unwrap();
     let rf = ModelFile::open(&rpath).unwrap();
     assert_eq!(rf.names(Namespace::Model), ["conv.bias", "conv.weight"]);
     let bfused = ConvBnAct::new_fused(3, 4, 3, 1, 1, Activation::Silu, &mut Rng::seed(9));
     rf.load_for_inference(&bfused).unwrap();
-    assert_max_diff(&bfused.forward(&bx).unwrap().to_vec::<f32>().unwrap(), &bwant, 1e-5, "root block");
+    assert_max_diff(&f32s(&bfused.forward(&bx).unwrap()), &bwant, 1e-5, "root block");
     assert!(
         fuse_bn_tensors(
             vec![

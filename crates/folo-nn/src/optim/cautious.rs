@@ -111,31 +111,15 @@ mod tests {
         assert!((f32s(oc.momentum_buffer(0, 0).unwrap())[0] - 8.5).abs() < 1e-6);
 
         let p_l2 = param(&[10.0, 10.0]);
-        step_one(
-            &mut Sgd::new(vec![
-                grp(&p_l2).lr(0.1).momentum(0.5).nesterov(false).weight_decay(1.0).cautious(true),
-            ])
-            .unwrap(),
-            &p_l2,
-            &[-2.0, -2.0],
-        );
+        let g_l2 = grp(&p_l2).lr(0.1).momentum(0.5).nesterov(false).weight_decay(1.0).cautious(true);
+        step_one(&mut Sgd::new(vec![g_l2]).unwrap(), &p_l2, &[-2.0, -2.0]);
         assert!(f32s(&p_l2).iter().all(|&v| (v - 9.2).abs() < 1e-6));
 
         for (decoupled, want0) in [(false, 1.89f32), (true, 1.79)] {
             let p_nm = param(&[2.0, -3.0]);
-            step_one(
-                &mut Sgd::new(vec![
-                    grp(&p_nm)
-                        .lr(0.1)
-                        .momentum(0.0)
-                        .weight_decay(0.05)
-                        .decoupled_wd(decoupled)
-                        .cautious(true),
-                ])
-                .unwrap(),
-                &p_nm,
-                &[1.0, 0.0],
-            );
+            let g_nm =
+                grp(&p_nm).lr(0.1).momentum(0.0).weight_decay(0.05).decoupled_wd(decoupled).cautious(true);
+            step_one(&mut Sgd::new(vec![g_nm]).unwrap(), &p_nm, &[1.0, 0.0]);
             let v = f32s(&p_nm);
             assert!((v[0] - want0).abs() < 1e-6 && (v[1] - (-2.985)).abs() < 1e-6);
         }
@@ -208,18 +192,14 @@ mod tests {
         let (fi, si) = make_pair(&[f32::INFINITY, -f32::INFINITY, 1.0, -2.0, 0.5, 3.0]);
         let ig = [0.0f32, 0.0, 0.5, -0.5, 0.0, 1.0];
         for t in [&fi, &si] {
-            Sgd::new(vec![
-                ParamGroup::new("decay", vec![("w".into(), t.clone())])
-                    .lr(0.05)
-                    .momentum(0.0)
-                    .weight_decay(0.1)
-                    .decoupled_wd(true)
-                    .cautious_wd(true)
-                    .cautious(true),
-            ])
-            .unwrap()
-            .step(&grads_for(t, &ig))
-            .unwrap();
+            let g = grp(t)
+                .lr(0.05)
+                .momentum(0.0)
+                .weight_decay(0.1)
+                .decoupled_wd(true)
+                .cautious_wd(true)
+                .cautious(true);
+            step_one(&mut Sgd::new(vec![g]).unwrap(), t, &ig);
         }
         assert_eq!(bits(&fi), bits(&si));
         assert!(fi.to_vec::<f32>().unwrap()[0] == f32::INFINITY);

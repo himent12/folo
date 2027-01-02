@@ -11,8 +11,8 @@ use folo_nn::*;
 use serde_json::Value;
 
 use crate::{
-    assert_optim_err, assert_snapshots_eq, bits, classes, meta, net, parse_independently, patch_optim,
-    rewrite, state_bits, tmp,
+    assert_err_contains, assert_optim_err, assert_snapshots_eq, bits, classes, meta, mk_opt, net,
+    parse_independently, patch_optim, rewrite, state_bits, tmp,
 };
 
 pub(crate) struct Run {
@@ -46,21 +46,15 @@ pub(crate) fn build_opt(
     weights: MuSgdWeights,
     boosted: bool,
 ) -> Box<dyn Optimizer> {
-    match kind {
-        OptimKind::Sgd => {
-            Box::new(Sgd::new(StandardGroups::from_module(model).into_groups(0.01, 0.9, 5e-4)).unwrap())
-        }
-        OptimKind::AdamW => {
-            Box::new(AdamW::new(StandardGroups::from_module(model).into_groups(0.01, 0.9, 5e-4)).unwrap())
-        }
-        OptimKind::MuSgd => {
-            let gs = if boosted {
-                boosted_groups(model)
-            } else {
-                StandardGroups::from_module(model).into_groups(0.01, 0.9, 5e-4)
-            };
-            Box::new(MuSgd::with_weights(gs, weights).unwrap())
-        }
+    let gs = if kind == OptimKind::MuSgd && boosted {
+        boosted_groups(model)
+    } else {
+        StandardGroups::from_module(model).into_groups(0.01, 0.9, 5e-4)
+    };
+    if kind == OptimKind::MuSgd {
+        Box::new(MuSgd::with_weights(gs, weights).unwrap())
+    } else {
+        mk_opt(kind, gs)
     }
 }
 
@@ -290,27 +284,16 @@ fn invalid_checkpoints_and_resume_mismatches() {
         .to_string();
     assert!(e.contains("head.cls.p3.out.weight.momentum_buffer") && e.contains("missing"));
 
+    let bad_ema = |p: &str| format!(r#"{{"decay":0.9999,"tau":2000.0,"power":{{{p}}}}}"#);
     for (k, v, needle) in [
-        ("folo.kind", "weights", "only the model namespace"),
-        ("folo.format", "2", "not supported"),
-        (
-            "folo.ema",
-            r#"{"decay":0.9999,"tau":2000.0,"power":{"gamma_0":-1.0,"rho":0.25,"lf_min":0.01,"t_0":0.0}}"#,
-            "folo.ema",
-        ),
-        (
-            "folo.ema",
-            r#"{"decay":0.9999,"tau":2000.0,"power":{"gamma_0":6.94,"rho":0.25,"lf_min":0.0,"t_0":0.0}}"#,
-            "folo.ema",
-        ),
-        (
-            "folo.ema",
-            r#"{"decay":0.9999,"tau":2000.0,"power":{"gamma_0":6.94,"rho":0.25,"lf_min":0.01,"t_0":-5.0}}"#,
-            "folo.ema",
-        ),
+        ("folo.kind", "weights".into(), "only the model namespace"),
+        ("folo.format", "2".into(), "not supported"),
+        ("folo.ema", bad_ema(r#""gamma_0":-1.0,"rho":0.25,"lf_min":0.01,"t_0":0.0"#), "folo.ema"),
+        ("folo.ema", bad_ema(r#""gamma_0":6.94,"rho":0.25,"lf_min":0.0,"t_0":0.0"#), "folo.ema"),
+        ("folo.ema", bad_ema(r#""gamma_0":6.94,"rho":0.25,"lf_min":0.01,"t_0":-5.0"#), "folo.ema"),
     ] {
         let mut m = map.clone();
-        m.insert(k.into(), v.into());
+        m.insert(k.into(), v.clone());
         assert!(err(&m, &tensors).contains(needle), "{k}={v}");
     }
 
@@ -325,12 +308,7 @@ fn invalid_checkpoints_and_resume_mismatches() {
     let moved = groups[2].params.pop().unwrap();
     groups[0].params.push(moved);
     e2.opt = Box::new(Sgd::new(groups).unwrap());
-    assert!(
-        f.resume(&e2.model, e2.opt.as_mut(), Some(&mut e2.ema), None)
-            .unwrap_err()
-            .to_string()
-            .contains("parameter set")
-    );
+    assert_err_contains(f.resume(&e2.model, e2.opt.as_mut(), Some(&mut e2.ema), None), "parameter set");
 
     assert_optim_err(
         &map,
@@ -343,18 +321,12 @@ fn invalid_checkpoints_and_resume_mismatches() {
     train_steps(&mut ar, 2);
     let (amap, atensors) =
         with_parts(&ar, |p| checkpoint_contents(&meta(FileKind::Checkpoint, 3), p).unwrap());
-    assert_optim_err(
-        &amap,
-        &atensors,
-        |o| o["param_steps"] = serde_json::json!({ "not.a.param": 0 }),
-        "param_steps",
-    );
-    assert_optim_err(
-        &amap,
-        &atensors,
-        |o| o["param_steps"] = serde_json::json!({ "backbone.stem.conv.weight": 99 }),
-        "exceeds optimizer step",
-    );
+    for (ps, needle) in [
+        (serde_json::json!({ "not.a.param": 0 }), "param_steps"),
+        (serde_json::json!({ "backbone.stem.conv.weight": 99 }), "exceeds optimizer step"),
+    ] {
+        assert_optim_err(&amap, &atensors, |o| o["param_steps"] = ps.clone(), needle);
+    }
     let opened = patch_optim(&amap, &atensors, |o| {
         o["param_steps"] = serde_json::json!({ "backbone.stem.conv.weight": 0 })
     })
@@ -362,43 +334,21 @@ fn invalid_checkpoints_and_resume_mismatches() {
     assert_eq!(opened.checkpoint().unwrap().optim.param_steps.get("backbone.stem.conv.weight"), Some(&0));
 }
 
-struct FakeAdapters(Conv2d);
+struct Prefixed<L>(&'static str, L);
 
-impl Module for FakeAdapters {
+impl<L: Layer> Module for Prefixed<L> {
     fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("distill_adapter.cwd.p3", &self.0);
+        f(self.0, &self.1);
     }
 }
 
-struct FakeAuxHead(ConvBnAct);
-
-impl Module for FakeAuxHead {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("aux_head.box.p3.conv0", &self.0);
-    }
-}
-
-trait ExtraLoss: Module {
-    fn extra_loss(&self, x: &Tensor) -> Tensor;
-}
-impl ExtraLoss for FakeAdapters {
-    fn extra_loss(&self, x: &Tensor) -> Tensor {
-        self.0.forward(x).unwrap().square().unwrap().mean_all().unwrap()
-    }
-}
-impl ExtraLoss for FakeAuxHead {
-    fn extra_loss(&self, x: &Tensor) -> Tensor {
-        self.0.forward(x).unwrap().square().unwrap().mean_all().unwrap()
-    }
-}
-
-struct ExtraRun<E: ExtraLoss> {
+struct ExtraRun<L> {
     run: Run,
-    extra: Option<E>,
+    extra: Option<Prefixed<L>>,
 }
 
-impl<E: ExtraLoss> ExtraRun<E> {
-    fn new(seed: u64, extra: Option<E>, kind: OptimKind, momentum: f64, normuon: bool) -> Self {
+impl<L: Layer> ExtraRun<L> {
+    fn new(seed: u64, extra: Option<Prefixed<L>>, kind: OptimKind, momentum: f64, normuon: bool) -> Self {
         let model = net(3, &mut Rng::seed(seed));
         let ema = ModelEma::new(net(3, &mut Rng::seed(seed + 100)), &model).unwrap();
         let mut sg = StandardGroups::from_module(&model);
@@ -412,16 +362,10 @@ impl<E: ExtraLoss> ExtraRun<E> {
             params.extend(ex.parameters());
         }
         let gs = sg.into_groups(0.01, momentum, 5e-4);
-        let opt: Box<dyn Optimizer> = match kind {
-            OptimKind::AdamW => Box::new(AdamW::new(gs).unwrap()),
-            OptimKind::MuSgd => {
-                let mut o = MuSgd::new(gs).unwrap();
-                if normuon {
-                    o = o.with_normuon(0.95).unwrap();
-                }
-                Box::new(o)
-            }
-            OptimKind::Sgd => Box::new(Sgd::new(gs).unwrap()),
+        let opt: Box<dyn Optimizer> = if kind == OptimKind::MuSgd && normuon {
+            Box::new(MuSgd::new(gs).unwrap().with_normuon(0.95).unwrap())
+        } else {
+            mk_opt(kind, gs)
         };
         let run = Run {
             acc: GradAccumulator::new(&params),
@@ -439,7 +383,7 @@ impl<E: ExtraLoss> ExtraRun<E> {
             let x = Tensor::randn([2, 3, 8, 8], 0.0, 1.0, self.run.rng.streams.get_mut("data").unwrap());
             let mut loss = self.run.model.forward(&x).unwrap().square().unwrap().mean_all().unwrap();
             if let Some(ex) = &self.extra {
-                loss = loss.add(&ex.extra_loss(&x)).unwrap();
+                loss = loss.add(&ex.1.forward(&x).unwrap().square().unwrap().mean_all().unwrap()).unwrap();
             }
             self.run.acc.add(&loss.backward().unwrap()).unwrap();
             self.run.sched.apply(self.run.opt.as_mut());
@@ -451,12 +395,10 @@ impl<E: ExtraLoss> ExtraRun<E> {
     }
 
     fn snap(&self) -> Vec<(String, Vec<u32>)> {
-        let mut s = state_bits(&self.run.model);
+        let mut s = snapshot(&self.run);
         if let Some(ex) = &self.extra {
             s.extend(state_bits(ex));
         }
-        s.extend(state_bits(self.run.ema.module()).into_iter().map(|(n, b)| (format!("ema.{n}"), b)));
-        s.extend(self.run.opt.state_tensors().unwrap().into_iter().map(|(n, t)| (n, bits(&t))));
         s
     }
 
@@ -501,22 +443,28 @@ impl<E: ExtraLoss> ExtraRun<E> {
     }
 }
 
-fn mk_adapter(seed: u64) -> FakeAdapters {
-    FakeAdapters(Conv2d::try_new(Conv2dConfig::new(3, 3, 1), &mut Rng::seed(seed ^ 99)).unwrap())
+fn mk_adapter(seed: u64) -> Prefixed<Conv2d> {
+    Prefixed(
+        "distill_adapter.cwd.p3",
+        Conv2d::try_new(Conv2dConfig::new(3, 3, 1), &mut Rng::seed(seed ^ 99)).unwrap(),
+    )
 }
 
-fn mk_aux(seed: u64) -> FakeAuxHead {
-    FakeAuxHead(ConvBnAct::new(3, 3, 3, 1, 1, Activation::Silu, &mut Rng::seed(seed ^ 0x55)))
+fn mk_aux(seed: u64) -> Prefixed<ConvBnAct> {
+    Prefixed(
+        "aux_head.box.p3.conv0",
+        ConvBnAct::new(3, 3, 3, 1, 1, Activation::Silu, &mut Rng::seed(seed ^ 0x55)),
+    )
 }
 
-fn check_extra_ckpt_roundtrip<E: ExtraLoss>(
-    mk: impl Fn(u64, bool) -> ExtraRun<E>,
+fn check_extra_ckpt_roundtrip<L: Layer>(
+    mk: impl Fn(u64, bool) -> ExtraRun<L>,
     ckpt_name: &str,
     is_aux: bool,
     must_have: &[&str],
     ema_prefix: &str,
     label: &str,
-) -> (ExtraRun<E>, FileContents, ModelFile) {
+) -> (ExtraRun<L>, FileContents, ModelFile) {
     let mut r1 = mk(11, true);
     r1.step(2);
     let ckpt_path = tmp(ckpt_name);
@@ -648,8 +596,10 @@ fn aux_head_namespace_checkpoint_resume_and_weights_rejection() {
     let mut r2 = mk(99, true);
     let clean_weights = tmp("clean-weights.folo");
     save_weights(&clean_weights, &meta(FileKind::Weights, 3), &r1.run.model).unwrap();
-    let err_kind = r2.resume(&ModelFile::open(&clean_weights).unwrap(), true, false).unwrap_err().to_string();
-    assert!(err_kind.contains("not a checkpoint"), "unexpected error: {err_kind}");
+    assert_err_contains(
+        r2.resume(&ModelFile::open(&clean_weights).unwrap(), true, false),
+        "not a checkpoint",
+    );
 
     let no_aux_ckpt = tmp("no-aux-ckpt.folo");
     mk(31, false).save(&no_aux_ckpt, true);

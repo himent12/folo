@@ -9,22 +9,15 @@ trait LoraLayer: Layer {
     fn merge(&mut self);
     fn unmerge(&mut self);
 }
-impl LoraLayer for LoraLinear {
-    fn merge(&mut self) {
-        self.merge_weights().unwrap();
-    }
-    fn unmerge(&mut self) {
-        self.unmerge_weights().unwrap();
-    }
+macro_rules! impl_lora_layer {
+    ($($t:ty),+) => {$(
+        impl LoraLayer for $t {
+            fn merge(&mut self) { self.merge_weights().unwrap(); }
+            fn unmerge(&mut self) { self.unmerge_weights().unwrap(); }
+        }
+    )+};
 }
-impl LoraLayer for LoraConv2d {
-    fn merge(&mut self) {
-        self.merge_weights().unwrap();
-    }
-    fn unmerge(&mut self) {
-        self.unmerge_weights().unwrap();
-    }
-}
+impl_lora_layer!(LoraLinear, LoraConv2d);
 
 fn linear(seed: u64) -> Linear {
     Linear::new(6, 5, true, &mut Rng::seed(seed))
@@ -90,10 +83,7 @@ fn gradients_match_finite_differences_and_the_base_gets_none() {
         for (name, t) in layer.named_buffers() {
             assert!(!t.requires_grad() && grads.get(&t).is_none(), "{what}: {name} is frozen");
         }
-        let loss = || {
-            let _g = no_grad();
-            weighted_sum(&layer.forward(&x).unwrap(), &w)
-        };
+        let loss = || no_grad_run(|| weighted_sum(&layer.forward(&x).unwrap(), &w));
         for (name, t) in params.iter().map(|(n, t)| (n.as_str(), t)).chain([("x", &x)]) {
             check_grad(&format!("{what} {name}"), t, grads.get(t).expect(name), &loss);
         }
@@ -228,6 +218,5 @@ fn only_factors_reach_the_optimizer() {
 fn grouped_convolutions_are_refused() {
     let r = &mut Rng::seed(4);
     let dw = Conv2d::new(Conv2dConfig::new(8, 8, 3).groups(8), r);
-    let e = LoraConv2d::new(dw, &LoraConfig::new(2), r).err().unwrap().to_string();
-    assert!(e.contains("one group, got 8"), "{e}");
+    assert_err_contains(LoraConv2d::new(dw, &LoraConfig::new(2), r), "one group, got 8");
 }

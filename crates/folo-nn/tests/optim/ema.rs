@@ -4,32 +4,27 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
 use folo_nn::*;
 
-use crate::{VecModule, bits, close, f32s, in_threads};
+use crate::{VecModule, bits, close, f32s, in_threads, no_grad_run, t_f32};
 
 #[test]
 fn ema_values() {
-    let live = Conv2d::from_tensors(
-        Conv2dConfig::new(1, 1, 1),
-        Tensor::full([1, 1, 1, 1], 2.0).requires_grad_(),
-        Some(Tensor::zeros([1]).requires_grad_()),
-    )
-    .unwrap();
-    let shadow = Conv2d::from_tensors(
-        Conv2dConfig::new(1, 1, 1),
-        Tensor::zeros([1, 1, 1, 1]),
-        Some(Tensor::zeros([1])),
-    )
-    .unwrap();
-    let mut ema = ModelEma::new(shadow, &live).unwrap();
+    let mk_conv = |w: Tensor, rg: bool| {
+        let b = Tensor::zeros([1]);
+        Conv2d::from_tensors(
+            Conv2dConfig::new(1, 1, 1),
+            if rg { w.requires_grad_() } else { w },
+            Some(if rg { b.requires_grad_() } else { b }),
+        )
+        .unwrap()
+    };
+    let live = mk_conv(Tensor::full([1, 1, 1, 1], 2.0), true);
+    let mut ema = ModelEma::new(mk_conv(Tensor::zeros([1, 1, 1, 1]), false), &live).unwrap();
     assert_eq!((f32s(&ema.module().weight), ema.module().weight.requires_grad()), (vec![2.0], false));
     let d = |u: f64| 0.9999 * (1.0 - (-u / 2000.0).exp());
     assert!((d(1.0) - 4.99825e-4).abs() < 1e-9);
     let mut want = 2.0f64;
     for (u, v) in [(1.0, 4.0f32), (2.0, 6.0)] {
-        {
-            let _g = no_grad();
-            live.weight.fill_assign(v).unwrap();
-        }
+        no_grad_run(|| live.weight.fill_assign(v).unwrap());
         ema.update(&live).unwrap();
         want = d(u) * want + (1.0 - d(u)) * v as f64;
         close(&f32s(&ema.module().weight), &[want], 1e-6);
@@ -167,20 +162,17 @@ fn ema_mismatches_non_contiguous_aliasing_and_parallel_safety() {
     let single_ema = |dst: Tensor, src: Tensor| {
         ModelEma::with_params(VecModule::single("w", dst), &VecModule::single("w", src), 0.9, 10.0).unwrap()
     };
-    let base = Tensor::from_slice(&[1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3]).unwrap();
+    let base = t_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3]);
     let (mut ema_nc, mut ema_c) = (
         single_ema(Tensor::zeros([3, 2]).t().unwrap(), base.clone()),
         single_ema(Tensor::zeros([2, 3]), base.clone()),
     );
-    {
-        let _g = no_grad();
-        base.add_assign(&Tensor::full([2, 3], 1.5)).unwrap();
-    }
+    no_grad_run(|| base.add_assign(&Tensor::full([2, 3], 1.5)).unwrap());
     ema_nc.update(&VecModule::single("w", base.clone())).unwrap();
     ema_c.update(&VecModule::single("w", base)).unwrap();
     assert_eq!(tracked_bits(ema_nc.module()), tracked_bits(ema_c.module()));
 
-    let src_t = Tensor::from_slice(&[1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0], [3, 2]).unwrap().t().unwrap();
+    let src_t = t_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [3, 2]).t().unwrap();
     let (mut s_nc, mut s_c) = (
         single_ema(Tensor::zeros([2, 3]), Tensor::full([2, 3], 2.0)),
         single_ema(Tensor::zeros([2, 3]), Tensor::full([2, 3], 2.0)),
@@ -203,14 +195,11 @@ fn ema_mismatches_non_contiguous_aliasing_and_parallel_safety() {
 
     // Self-alias, transposed alias, cross-alias, tied storage, and F16 buffer skipping.
     let pair = |a: Tensor, b: Tensor| VecModule::params([("a", a), ("b", b)]);
-    let w0 = Tensor::from_slice(&[2.0f32, 4.0, 6.0, 8.0], [2, 2]).unwrap();
-    let mut ema_al = ModelEma::with_params(
-        pair(Tensor::zeros([2, 2]), Tensor::zeros([2, 2])),
-        &pair(w0.clone(), w0),
-        0.5,
-        1.0,
-    )
-    .unwrap();
+    let pair_ema = |e: (Tensor, Tensor), s: (Tensor, Tensor), d, tau| {
+        ModelEma::with_params(pair(e.0, e.1), &pair(s.0, s.1), d, tau).unwrap()
+    };
+    let w0 = t_f32(&[2.0, 4.0, 6.0, 8.0], [2, 2]);
+    let mut ema_al = pair_ema((Tensor::zeros([2, 2]), Tensor::zeros([2, 2])), (w0.clone(), w0), 0.5, 1.0);
     let (d32, w) = (ema_al.decay_at(1) as f32, (1.0 - ema_al.decay_at(1)) as f32);
     let alias_src = pair(ema_al.module().0[0].1.detach(), ema_al.module().0[1].1.t().unwrap());
     ema_al.update(&alias_src).unwrap();
@@ -228,13 +217,12 @@ fn ema_mismatches_non_contiguous_aliasing_and_parallel_safety() {
     );
 
     let n = 65_552;
-    let mut ema_cross = ModelEma::with_params(
-        pair(Tensor::zeros([n]), Tensor::zeros([n])),
-        &pair(Tensor::full([n], 1.0), Tensor::full([n], 3.0)),
+    let mut ema_cross = pair_ema(
+        (Tensor::zeros([n]), Tensor::zeros([n])),
+        (Tensor::full([n], 1.0), Tensor::full([n], 3.0)),
         0.8,
         2.0,
-    )
-    .unwrap();
+    );
     let (d1, w1) = (ema_cross.decay_at(1) as f32, (1.0 - ema_cross.decay_at(1)) as f32);
     let crossed = pair(ema_cross.module().0[1].1.clone(), ema_cross.module().0[0].1.clone());
     ema_cross.update(&crossed).unwrap();
@@ -245,13 +233,8 @@ fn ema_mismatches_non_contiguous_aliasing_and_parallel_safety() {
     );
 
     let tied = Tensor::full([n], 2.0);
-    let mut ema_tied = ModelEma::with_params(
-        pair(tied.clone(), tied),
-        &pair(Tensor::full([n], 2.0), Tensor::full([n], 2.0)),
-        0.8,
-        2.0,
-    )
-    .unwrap();
+    let mut ema_tied =
+        pair_ema((tied.clone(), tied), (Tensor::full([n], 2.0), Tensor::full([n], 2.0)), 0.8, 2.0);
     ema_tied.update(&pair(Tensor::full([n], 5.0), Tensor::full([n], 9.0))).unwrap();
     assert_eq!(
         f32s(&ema_tied.module().0[0].1)[0].to_bits(),

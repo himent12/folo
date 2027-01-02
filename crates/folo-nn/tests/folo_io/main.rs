@@ -18,7 +18,7 @@ use folo_nn::*;
 use folo_test_support::TestFile;
 use serde_json::Value;
 
-pub(crate) use common::{assert_max_diff, bits};
+pub(crate) use common::{TensorModule, assert_err_contains, assert_max_diff, bits, f32s, mk_opt, state_bits};
 
 pub(crate) fn tmp(name: &str) -> TestFile {
     TestFile::new("nn-tests", name)
@@ -51,9 +51,6 @@ pub(crate) fn classes(n: usize) -> Vec<String> {
 }
 pub(crate) fn meta(kind: FileKind, nc: usize) -> Metadata {
     Metadata::new(kind, ModelConfig::new("n", nc).unwrap(), classes(nc), 64).unwrap()
-}
-pub(crate) fn state_bits(m: &dyn Module) -> Vec<(String, Vec<u32>)> {
-    m.named_tensors().into_iter().map(|t| (t.name, bits(&t.tensor))).collect()
 }
 
 pub(crate) fn assert_snapshots_eq(got: &[(String, Vec<u32>)], want: &[(String, Vec<u32>)], label: &str) {
@@ -134,6 +131,5 @@ pub(crate) fn assert_optim_err(
     f: impl FnOnce(&mut Value),
     needle: &str,
 ) {
-    let err = patch_optim(map, tensors, f).err().expect("expected error").to_string();
-    assert!(err.contains(needle), "expected `{needle}` in `{err}`");
+    assert_err_contains(patch_optim(map, tensors, f), needle);
 }

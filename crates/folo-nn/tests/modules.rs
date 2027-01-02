@@ -2,18 +2,16 @@
 
 use folo_core::rng::Rng;
 use folo_core::testing::GradCheck;
-use folo_core::{DType, Tensor, autocast, no_grad};
+use folo_core::{DType, Tensor, autocast};
 use folo_nn::*;
 
 mod common;
 #[path = "../../folo-core/benches/common/null_backend.rs"]
 mod null_backend;
-use common::{assert_bits_eq, assert_max_diff, bits, close_f64 as close, f32s, gc, in_threads, randomize_bn};
-
-fn no_grad_run<R>(f: impl FnOnce() -> R) -> R {
-    let _g = no_grad();
-    f()
-}
+use common::{
+    assert_bits_eq, assert_max_diff, bits, close_f64 as close, f32s, gc, in_threads, no_grad_run,
+    randomize_bn, t_f32,
+};
 
 fn no_grad_fwd(m: &dyn Layer, x: &Tensor) -> Tensor {
     no_grad_run(|| m.forward(x).unwrap())
@@ -86,7 +84,7 @@ fn simple_layers() {
     assert_eq!(Concat::channels().forward(&[&x, &mp]).unwrap().dims(), &[1, 4, 4, 4]);
     assert_eq!(f32s(&Identity.forward(&x).unwrap()), f32s(&x));
 
-    let a = Tensor::from_slice(&[-1.0f32, 2.0], [2]).unwrap();
+    let a = t_f32(&[-1.0, 2.0], [2]);
     assert_eq!(f32s(&Activation::LeakyRelu(0.1).forward(&a).unwrap()), [-0.1, 2.0]);
     assert_eq!(f32s(&Activation::Relu.forward(&a).unwrap()), [0.0, 2.0]);
     close(
@@ -158,7 +156,7 @@ fn batchnorm_hand_computed_train_and_eval() {
         bn.weight.fill_assign(2.0).unwrap();
         bn.bias.fill_assign(0.5).unwrap();
     });
-    let x = Tensor::from_slice(&[1.0f32, 2.0, 3.0, 4.0], [2, 1, 1, 2]).unwrap();
+    let x = t_f32(&[1.0, 2.0, 3.0, 4.0], [2, 1, 1, 2]);
     close(
         &f32s(&bn.forward(&x).unwrap()),
         &[-2.1822089039291006, -0.3940696346430336, 1.3940696346430337, 3.1822089039291006],
@@ -373,8 +371,11 @@ fn recorded_linear_matches_the_composite_bit_for_bit() -> Result<()> {
             };
             let (y, want) = (run(&|h| l.forward(h))?, run(&|h| linear_composite(&l, h))?);
             let tag = format!("{tag} case {case:04b}");
-            assert_eq!((y.dims(), bits(&y)), (want.dims(), bits(&want)), "{tag}: forward");
-            assert_eq!(y.requires_grad(), want.requires_grad(), "{tag}");
+            assert_eq!(
+                (y.dims(), bits(&y), y.requires_grad()),
+                (want.dims(), bits(&want), want.requires_grad()),
+                "{tag}"
+            );
             if !y.requires_grad() {
                 continue;
             }
