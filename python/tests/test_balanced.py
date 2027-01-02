@@ -109,20 +109,7 @@ class TestBalanced(unittest.TestCase):
     @unittest.skipUnless(has_library(), "the native library is not built")
     def test_a_library_from_before_it_still_tracks(self) -> None:
         load = ctypes.CDLL
-
-        class Older:
-            """The built library without the one function, for the real binding."""
-
-            def __init__(self, path: str) -> None:
-                self._library = load(path)
-                self._handle = self._library._handle
-
-            def __getattr__(self, name: str) -> Any:
-                if name == "folo_postprocess":
-                    raise AttributeError(name)
-                return getattr(self._library, name)
-
-        with mock.patch.object(ctypes, "CDLL", Older):
+        with mock.patch.object(ctypes, "CDLL", lambda path: _helpers.OlderCdll(load(path), "folo_postprocess")):
             lib = _ffi.FoloLib(get_lib().path)
         _helpers.start_patch(self, mock.patch.dict(_ffi._LIB_CACHE, {lib.path: lib}))
         self.assertIs(get_lib(), lib)

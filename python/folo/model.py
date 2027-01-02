@@ -78,9 +78,8 @@ class Folo:
         With ``pretrained=False`` it is an architecture such as ``folo2-n``, which :meth:`train` starts from scratch.
         For an exported model it is the file or folder. ``names`` are its class names, which only an engine from another tool needs.
         """
-        _require_bool(pretrained, name="pretrained")
-        _require_bool(auto_download, name="auto_download")
-        _require_bool(tensor_cores, name="tensor_cores")
+        for name, value in (("pretrained", pretrained), ("auto_download", auto_download), ("tensor_cores", tensor_cores)):
+            _require_bool(value, name=name)
         self.device, self.precision = device, precision
         self._imgsz, self._tensor_cores, self._lib = imgsz, tensor_cores, lib
         self._cli = ProgramOf(lib) if cli is None and lib is not None else cli

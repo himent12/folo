@@ -353,12 +353,7 @@ class TestFoloOnTaskModels(unittest.TestCase):
         with self.assertRaisesRegex(FoloInvalidConfigError, r"track\(\) follows boxes.*`classify` model"): _helpers.task_folo(self, "classify").track(self.FRAME, stream=True)
 
     def test_what_these_models_cannot_do(self) -> None:
-        for task in ("classify", "obb"):
-            model = _helpers.task_folo(self, task)
-            for call, error in ((lambda: model("clip.mp4"), "videos are for detection models"), (model.profile, r"profile\(\)"),
-                                (lambda: model.benchmark("d"), r"benchmark\(\)"), (lambda: model.val("d"), r"val\(\) is for detection, instance segmentation and pose models"),
-                                (lambda: model.train("d"), r"train\(\) is for detection, instance segmentation and pose models"), (model.export, "")):
-                with self.subTest(task, error=error), self.assertRaisesRegex(FoloInvalidConfigError, f"{error}.*`{task}` model"): call()
+        _helpers.assert_task_unsupported(self, ("classify", "obb"), val_train_export=True)
 
 
 @_helpers.needs_library

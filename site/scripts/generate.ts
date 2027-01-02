@@ -6,7 +6,7 @@ import { BLOB_URL, GEN_DIR, LANDING_SRC, LLMS_SRC, NAV, REPO_DIR, readRepoText, 
 import { detectorSources } from './detectors.ts';
 import { renderLanding } from './landing.ts';
 import { ICONS, shell, toc } from './layout.ts';
-import { clearListings, encodePath, extractHtmlAnchorHrefs, isExternalUrl, relUrl, resolveHref, rewriteLinks, rewriteMarkdown, type LinkContext, type PageRef } from './links.ts';
+import { clearListings, encodePath, extractHtmlAnchorHrefs, isExternalUrl, lineOf, relUrl, resolveHref, rewriteLinks, rewriteMarkdown, splitRef, type LinkContext, type PageRef } from './links.ts';
 import { attr, createMarkdown, escapeHtml, parsePage, sections, withoutTitle, type Heading, type ParsedPage } from './markdown.ts';
 import { tokensCss } from './tokens.ts';
 
@@ -24,7 +24,7 @@ const writeFile = (path: string, data: string | Buffer) => { mkdirSync(dirname(p
 
 function eachLinkHref(tokens: Token[], cb: (href: string, where: string) => void): void {
   for (const tok of tokens) {
-    const where = tok.map ? `:${tok.map[0] + 1}` : '';
+    const where = lineOf(tok);
     if (tok.type === 'html_block') for (const h of extractHtmlAnchorHrefs(tok.content)) cb(h, where);
     if (tok.type !== 'inline' || !tok.children) continue;
     for (const c of tok.children)
@@ -121,7 +121,7 @@ function checkDocsIndex(pages: Map<string, Page>, order: Page[], problems: strin
   const docsIndex = pages.get('docs/README.md');
   if (!docsIndex) return;
   const linked = new Set<string>();
-  eachLinkHref(docsIndex.parsed.tokens, (href) => { const t = href.split('#')[0].split('?')[0]; if (t) linked.add(t); });
+  eachLinkHref(docsIndex.parsed.tokens, (href) => { const { path } = splitRef(href); if (path) linked.add(path); });
   for (const p of order) if (p.src !== 'docs/README.md' && !linked.has(relUrl(docsIndex.slug, p.slug))) problems.push(`${p.src} is orphaned: not linked from docs/README.md`);
 }
 
@@ -134,7 +134,7 @@ function llmsTxt(md: MarkdownIt, pages: Map<string, Page>, media: Map<string, st
   const ctx: LinkContext = { src: LLMS_SRC, slug: '', pages: llmsPages, media, errors: problems }, linkedPages = new Set<string>();
   eachLinkHref(tokens, (href, where) => {
     if (!href || isExternalUrl(href)) return;
-    const rawPath = href.split('#')[0].split('?')[0];
+    const rawPath = splitRef(href).path;
     if (rawPath && !rawPath.startsWith('/')) {
       try {
         const decoded = decodeURIComponent(rawPath), norm = posix.normalize(decoded).replace(/\/$/, '');

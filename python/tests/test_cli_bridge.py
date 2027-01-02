@@ -419,12 +419,11 @@ class TestCliBridge(unittest.TestCase):
             model, other = (folo.Folo(path, device="cpu", lib=self.tmp / "alone") for path in (self.weights, masks))
             self.assertTrue(cast(folo.ExportPlan, model.export("onnx", dry_run=True)).ready)
             self.assertFalse(cast(folo.ExportPlan, other.export("onnx", dry_run=True)).ready)
-            for run in (
+            _helpers.assert_raises_all(self, folo.FoloCliNotFoundError, (
                 lambda: model.val("data.yaml"), lambda: model.predict("clip.mp4"), lambda: model.train("data.yaml", verbose=False),
                 lambda: model.export("folo", int8=True, data="data.yaml"), lambda: other.export("onnx"),
                 lambda: folo.Folo("folo-n", auto_download=True, lib=self.tmp / "alone"),
-            ):
-                with self.assertRaises(folo.FoloCliNotFoundError): run()
+            ))
         self.assertFalse((self.tmp / "other" / "calls.jsonl").exists())
 
 

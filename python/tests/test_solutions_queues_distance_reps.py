@@ -311,7 +311,7 @@ class TestRepCounter(unittest.TestCase):
 class TestSettings(unittest.TestCase):
     def test_bad_settings_are_refused(self) -> None:
         nan, joint = float("nan"), (0, 1, 2)
-        for make in (
+        _helpers.assert_raises_all(self, folo.FoloInvalidConfigError, (
             lambda: QueueManager({}), lambda: QueueManager([[(0, 0), (9, 9)]]), lambda: QueueManager([SQUARE], fps=0), lambda: QueueManager([SQUARE], min_wait=-1),
             lambda: QueueManager([SQUARE], max_length=1.5), lambda: QueueManager([SQUARE], max_length=-1), lambda: QueueManager([SQUARE], max_wait=nan),
             lambda: QueueManager([SQUARE], patience=-1), lambda: DistanceCalculator(pixels_per_meter=0), lambda: DistanceCalculator(min_distance=0),
@@ -319,8 +319,7 @@ class TestSettings(unittest.TestCase):
             lambda: RepCounter(joint[:2]), lambda: RepCounter((0, 1, 1)), lambda: RepCounter((0, 1, -1)), lambda: RepCounter((0, 1, True)), lambda: RepCounter("012"), lambda: RepCounter({0, 1, 2}),  # type: ignore[arg-type]
             lambda: RepCounter(5), lambda: RepCounter(joint, up_angle=90, down_angle=90), lambda: RepCounter(joint, up_angle=181), lambda: RepCounter(joint, down_angle=0),
             lambda: RepCounter(joint, min_conf=1.1), lambda: RepCounter(joint, forget_after=0), lambda: RepCounter(joint, classes=[]),
-        ):
-            with self.assertRaises(folo.FoloInvalidConfigError): make()
+        ))
 
 
 if __name__ == "__main__":

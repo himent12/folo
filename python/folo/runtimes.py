@@ -619,9 +619,8 @@ class ExportedDetector:
         session = self._open()
         if isinstance(sources, (str, bytes, bytearray, memoryview, os.PathLike)):
             raise _invalid_config("predict_batch expects an iterable of image sources: use predict() for a single image")
-        _require_bool(bgr, name="bgr")
-        _require_bool(conf_inclusive, name="conf_inclusive")
-        _require_bool(detailed_timing, name="detailed_timing")
+        for name, value in (("bgr", bgr), ("conf_inclusive", conf_inclusive), ("detailed_timing", detailed_timing)):
+            _require_bool(value, name=name)
         self._check_preset(preset, head, native)
         conf, iou = _given_fraction(conf, "conf"), _given_fraction(iou, "iou")
         rules = Rules(

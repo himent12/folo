@@ -63,7 +63,7 @@ class TestInput(unittest.TestCase):
 
     def test_bad_settings_are_refused(self) -> None:
         nan, line = float("nan"), [(0, 0), (9, 9)]
-        for make in (
+        _helpers.assert_raises_all(self, folo.FoloInvalidConfigError, (
             lambda: ObjectCounter([(1, 1)]), lambda: ObjectCounter([(1, 1), (1, 1)]), lambda: ObjectCounter([(0, 0), (1, 1), (2, 2)]),
             lambda: ObjectCounter([(0, nan), (1, 1)]), lambda: ObjectCounter("ab"), lambda: ObjectCounter(5), lambda: ObjectCounter(line, margin=-1),
             lambda: ObjectCounter(line, anchor="middle"), lambda: ObjectCounter(line, anchor=[]), lambda: ObjectCounter(line, forget_after=0),
@@ -74,8 +74,7 @@ class TestInput(unittest.TestCase):
             lambda: SpeedEstimator(pixels_per_meter=1, window=0), lambda: Heatmap(cell=0), lambda: Heatmap(decay=0), lambda: Heatmap(decay=1.1),
             lambda: Heatmap(size=(0, 5)), lambda: Heatmap(size=5), lambda: Heatmap(colormap="gray"), lambda: Heatmap(anchor="bottom"),
             lambda: ObjectBlurrer(mode="mosaic"), lambda: ObjectBlurrer(strength=0), lambda: ObjectBlurrer(padding=-1), lambda: ObjectBlurrer(hold=1.5),
-        ):
-            with self.assertRaises(folo.FoloInvalidConfigError): make()
+        ))
 
 
 class TestObjectCounter(unittest.TestCase):

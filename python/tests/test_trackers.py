@@ -293,15 +293,8 @@ class TestSkippedFrames(unittest.TestCase):
 
     def test_a_library_from_before_it_does_everything_else(self) -> None:
         with folo.Tracker() as tracker:
-            library = tracker._lib._cdll
-
-            class Older:
-                def __getattr__(self, name: str) -> Any:
-                    if name == "folo_tracker_skip_frames": raise AttributeError(name)
-                    return getattr(library, name)
-
             older = object.__new__(FoloLib)
-            older.path, older._cdll = "old.so", Older()  # type: ignore[assignment]
+            older.path, older._cdll = "old.so", _helpers.OlderCdll(tracker._lib._cdll, "folo_tracker_skip_frames")  # type: ignore[assignment]
             older._bind_symbols()
             tracker._lib = older
             self.assertEqual(tracker.update(boxes(9.0)).frame_id, 1)

@@ -399,11 +399,7 @@ class TestFoloOnTaskModels(unittest.TestCase):
             with self.assertRaisesRegex(FoloInvalidConfigError, "`mask_threshold` is not an option of `pose` models"): model(frame, mask_threshold=0.5)
 
     def test_what_only_detectors_can_do(self) -> None:
-        for task in ("segment", "pose"):
-            model = _helpers.task_folo(self, task)
-            for call, error in ((lambda: model("clip.mp4"), "videos are for detection models"), (lambda: model.track("rtsp://camera", stream=True), "videos"),
-                                (model.profile, "profile"), (lambda: model.benchmark("d"), "benchmark")):
-                with self.subTest(task, error=error), self.assertRaisesRegex(FoloInvalidConfigError, f"{error}.*`{task}` model"): call()
+        _helpers.assert_task_unsupported(self, ("segment", "pose"), track_video=True)
 
 
 def _filled(outlines: Sequence[Sequence[Tuple[float, float]]], height: int) -> Set[Tuple[int, int]]:
