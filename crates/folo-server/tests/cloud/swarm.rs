@@ -17,6 +17,15 @@ fn config(e: &Env, size: u32) -> TrainConfig {
     c
 }
 
+fn follower_of(e: &Env, id: &str) -> (String, usize) {
+    let lead = e.run(id).cloud.unwrap().instance_id.unwrap();
+    let insts = e.instances();
+    assert_eq!(insts.iter().filter(|i| i.id == lead).count(), 1, "leader {lead} in {insts:?}");
+    let f = insts.into_iter().find(|i| i.id != lead).unwrap();
+    let idx = f.provider_ref.unwrap().strip_prefix("pod-").unwrap().parse::<usize>().unwrap() - 1;
+    (f.id, idx)
+}
+
 #[test]
 fn swarm_checks_width_provider_dataset_and_paid_balance_before_renting() {
     let e = Env::new("cloud-swarm-preflight");
@@ -444,15 +453,13 @@ fn swarm_continuation_never_advertises_a_fresh_paid_command_even_after_restart()
 fn swarm_recovers_when_the_leader_also_disappears_while_draining() {
     let e = Env::tuning("cloud-swarm-group-loss", |t| t.swarm_check_every = Duration::from_millis(50));
     let id = held_pair(&e);
-    let leader = e.run(&id).cloud.unwrap().instance_id.unwrap();
-    let rank = e.instances().into_iter().find(|i| i.id == leader).unwrap();
-    let n = rank.provider_ref.unwrap().strip_prefix("pod-").unwrap().parse::<usize>().unwrap() - 1;
+    let (_, f_idx) = follower_of(&e, &id);
     e.cloud.gates.weights.store(true, Ordering::SeqCst);
-    e.cloud.kill(1 - n);
+    e.cloud.kill(f_idx);
     until("collection after losing follower", || {
         (e.cloud.gates.weights_held.load(Ordering::SeqCst) > 0).then_some(())
     });
-    e.cloud.kill(n);
+    e.cloud.kill(1 - f_idx);
     e.cloud.gates.weights.store(false, Ordering::SeqCst);
     e.cloud.hold_epochs(false);
     let done = e.finish(&id);
@@ -497,10 +504,7 @@ fn swarm_detects_disappearance_even_while_the_leader_is_between_epochs() {
         t.max_preemption_retries = 0;
     });
     let id = held_pair(&e);
-    let lead = e.run(&id).cloud.unwrap().instance_id.unwrap();
-    let follower = e.instances().into_iter().find(|i| i.id != lead).unwrap();
-    let n = follower.provider_ref.unwrap().strip_prefix("pod-").unwrap().parse::<usize>().unwrap();
-    e.cloud.kill(n - 1);
+    e.cloud.kill(follower_of(&e, &id).1);
     e.assert_lost(&id, 2, "a Colab swarm worker disappeared");
     assert!(e.weights(&id).join("best.folo").is_file());
     assert_eq!(e.cloud.live(), 0);
@@ -537,10 +541,7 @@ fn swarm_stop_and_resume_preserves_width_and_releases_both_attempts() {
 fn swarm_replaces_a_lost_follower_from_the_last_averaged_checkpoint() {
     let e = Env::new("cloud-swarm-preemption");
     let id = held_pair(&e);
-    let lead = e.run(&id).cloud.unwrap().instance_id.unwrap();
-    let follower = e.instances().into_iter().find(|i| i.id != lead).unwrap();
-    let n = follower.provider_ref.unwrap().strip_prefix("pod-").unwrap().parse::<usize>().unwrap();
-    e.cloud.kill(n - 1);
+    e.cloud.kill(follower_of(&e, &id).1);
     e.cloud.fail(Call::State, Fault::Hidden, 1); // first probe still reports the old Running state
     e.cloud.hold_epochs(false);
     let done = e.finish(&id);
@@ -570,9 +571,7 @@ fn swarm_reconnects_to_the_existing_workers_after_controller_restart() {
 fn manually_terminating_a_follower_never_rents_another_group() {
     let e = Env::new("cloud-swarm-terminate");
     let id = held_pair(&e);
-    let lead = e.run(&id).cloud.unwrap().instance_id.unwrap();
-    let follower = e.instances().into_iter().find(|i| i.id != lead).unwrap();
-    e.store.terminate_instance(&follower.id).unwrap();
+    e.store.terminate_instance(&follower_of(&e, &id).0).unwrap();
     e.assert_lost(&id, 2, "terminated by hand");
     assert_eq!(e.cloud.live(), 0);
 }

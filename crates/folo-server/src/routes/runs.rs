@@ -4,7 +4,6 @@ use std::convert::Infallible;
 
 use axum::Router;
 use axum::extract::State;
-use axum::http::StatusCode;
 use axum::response::Response;
 use axum::response::sse::{Event, Sse};
 use axum::routing::{get, post};
@@ -135,9 +134,7 @@ fn check_known_keys(prefix: &str, obj: &Map<String, Value>, allowed: &[&str], ex
 fn run_fields(body: Value, allow_run_controls: bool) -> Result<Map<String, Value>> {
     let Value::Object(fields) = body else { return Err(deserialize_err("expected a JSON object")) };
     if fields.contains_key("distill") {
-        return Err(Error::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_config",
+        return Err(Error::invalid_config(
             "distill (distillation from a teacher, docs/MODEL.md §8.9) is not a setting of the HTTP API",
         )
         .hint("train with a teacher from the CLI: folo train --teacher <weights> (docs/CLI.md)"));
@@ -171,11 +168,7 @@ fn extract_auto_batch(fields: &mut Map<String, Value>) -> Result<AutoBatchOption
     let auto_flag = take_field(fields, "auto_batch", "a boolean", Value::as_bool)?;
     let target = take_field(fields, "auto_batch_target", "a number", Value::as_f64)?;
     if batch_auto && auto_flag == Some(false) {
-        return Err(Error::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_config",
-            "`batch: \"auto\"` conflicts with `auto_batch: false`",
-        ));
+        return Err(Error::invalid_config("`batch: \"auto\"` conflicts with `auto_batch: false`"));
     }
     let opts =
         AutoBatchOptions { enabled: batch_auto || auto_flag.unwrap_or(false), target_utilization: target };
@@ -228,9 +221,7 @@ async fn create_run(State(st): St, ApiJson(body): ApiJson<Value>) -> Result<Resp
     }
     let (config, options) = parse_train_options(fields, true)?;
     if checkpoint.is_some() && options.auto_batch.enabled {
-        return Err(Error::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_config",
+        return Err(Error::invalid_config(
             "auto_batch cannot be combined with `checkpoint` (a continued checkpoint keeps its batch and schedule)",
         ));
     }
@@ -306,6 +297,7 @@ mod tests {
     use std::sync::Arc;
 
     use crate::routes::test_util::{assert_closed, assert_shared_sse, verify_status_sse_lag_resync};
+    use axum::http::StatusCode;
     use folo_api::{Loss, RunStatus, StatusEvent, Step};
 
     use super::*;

@@ -80,6 +80,10 @@ impl Http {
         pub async fn ds_get(&self, id: &str) -> Dataset => self.get(&format!("/api/datasets/{id}")).await;
         pub async fn ds_imgs(&self, id: &str, q: &str) -> ImagePage => self.get(&format!("/api/datasets/{id}/images{q}")).await;
         pub async fn ds_list(&self) -> Vec<Dataset> => self.get::<DatasetList>("/api/datasets").await.datasets;
+        pub async fn models_list(&self) -> Vec<Model> => self.get::<ModelList>("/api/models").await.models;
+        pub async fn model_id(&self, name: &str) -> String => self.models_list().await.into_iter().find(|m| m.name == name).unwrap_or_else(|| panic!("model {name}")).id;
+        pub async fn runs_list(&self) -> Vec<Run> => self.get::<RunList>("/api/runs").await.runs;
+        pub async fn has_feature(&self, feat: &str) -> bool => self.get::<SystemResponse>("/api/system").await.features.iter().any(|f| f == feat);
         /// Apply a queue operation and return the updated run.
         pub async fn run_queue(&self, id: &str, body: Value) -> Run => self.post(&format!("/api/runs/{id}/queue"), body).await;
         pub async fn run_get(&self, id: &str) -> Run => self.get(&format!("/api/runs/{id}")).await;
@@ -565,6 +569,17 @@ pub fn patch_json(path: &Path, f: impl FnOnce(&mut Value)) {
     let mut v = read_json(path);
     f(&mut v);
     std::fs::write(path, v.to_string()).unwrap();
+}
+
+pub fn patch_folo_header(bytes: &[u8], f: impl FnOnce(&mut Value)) -> Vec<u8> {
+    let n = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+    let mut header: Value = serde_json::from_slice(&bytes[8..8 + n]).unwrap();
+    f(&mut header);
+    let mut hb = serde_json::to_vec(&header).unwrap();
+    while !hb.len().is_multiple_of(8) {
+        hb.push(b' ');
+    }
+    [&(hb.len() as u64).to_le_bytes()[..], &hb, &bytes[8 + n..]].concat()
 }
 
 fn read_dir_names(dir: &Path, rd: std::fs::ReadDir) -> Vec<String> {

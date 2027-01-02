@@ -183,7 +183,7 @@ async fn mock_weights_are_a_real_folo_n_file() {
     assert!(load_model(&o2o).metadata().config.has_o2o() && !meta.config.has_o2o());
 
     let mut f16_models = 0;
-    for m in app.get::<ModelList>("/api/models").await.models {
+    for m in app.models_list().await {
         let (_, b) = app.bytes(&format!("/api/models/{}/weights", m.id)).await;
         let meta = load_model(&b).metadata().clone();
         let dtype = if meta.dtype == FloatDType::F16 { ModelPrecision::F16 } else { ModelPrecision::F32 };
@@ -219,7 +219,7 @@ async fn real_weights_stream_with_validators_and_a_cached_f16_export() {
 
     let store = Arc::new(RealStore::open(home.clone()).device("cpu"));
     let app = Http::from_store(store.clone());
-    let id = app.get::<ModelList>("/api/models").await.models[0].id.clone();
+    let id = app.models_list().await[0].id.clone();
     let uri = format!("/api/models/{id}/weights");
     let cache_dir = home.join("cache/weights");
 
@@ -333,14 +333,7 @@ async fn a_checkpoint_continues_on_another_server_and_history_has_cursors() {
 
     let with = |extra| merge(tiny_b(&ds_b.id, 2, 2), extra);
     save_model_at(&t.join("b/models/plain.folo"), "n", &["circle", "square"], 640, 1);
-    let plain_id = app_b
-        .get::<ModelList>("/api/models")
-        .await
-        .models
-        .into_iter()
-        .find(|x| x.name == "plain")
-        .unwrap()
-        .id;
+    let plain_id = app_b.model_id("plain").await;
     app_b
         .err_posts(
             "/api/runs",
@@ -363,7 +356,7 @@ async fn a_checkpoint_continues_on_another_server_and_history_has_cursors() {
             ],
         )
         .await;
-    assert!(app_b.get::<RunList>("/api/runs").await.runs.is_empty());
+    assert!(app_b.runs_list().await.is_empty());
 
     let cont: Run = app_b.created("/api/runs", with(json!({ "checkpoint": model.id, "epochs": 5 }))).await;
     assert_eq!((cont.status, cont.epochs, cont.best), (RunStatus::Queued, 2, stopped.best));
@@ -394,7 +387,7 @@ async fn a_checkpoint_continues_on_another_server_and_history_has_cursors() {
                 && e.hint.as_deref().is_some_and(|h| h.contains("weights"))
         );
     }
-    assert_eq!(app_b.get::<RunList>("/api/runs").await.runs.len(), 1);
+    assert_eq!(app_b.runs_list().await.len(), 1);
 }
 
 #[tokio::test]

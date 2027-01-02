@@ -56,12 +56,9 @@ pub(super) struct MockRlRunEntry {
 }
 
 impl MockRlRunEntry {
-    pub(super) fn status_event(r: &RlRun) -> StatusEvent {
-        StatusEvent::new(rl_status_to_run_status(r.status), r.error.clone())
-    }
-
-    pub(super) fn broadcast(&self, ev: &RlEvent) {
-        let _ = self.sse_tx.send(SseFrame::rl(ev));
+    crate::util::delegate_methods! {
+        pub(super) fn status_event(r: &RlRun) -> StatusEvent => StatusEvent::new(rl_status_to_run_status(r.status), r.error.clone());
+        pub(super) fn broadcast(&self, ev: &RlEvent) => { let _ = self.sse_tx.send(SseFrame::rl(ev)); };
     }
 
     fn lock_live(&self) -> Result<MutexGuard<'_, MockRlRunState>> {
@@ -192,15 +189,10 @@ impl MockRl {
         out
     }
 
-    fn find_base_model(&self, store: &dyn Store, id: &str) -> Result<RlBaseModel> {
-        self.all_base_models(store)
-            .into_iter()
-            .find(|m| m.id == id)
-            .ok_or_else(|| err_base_model_not_found(id))
-    }
-
-    fn find_run(&self, id: &str) -> Result<Arc<MockRlRunEntry>> {
-        read_rw(&self.runs).iter().find(|r| r.id == id).cloned().ok_or_else(|| err_run_not_found(id))
+    crate::util::delegate_methods! {
+        fn find_base_model(&self, store: &dyn Store, id: &str) -> Result<RlBaseModel> => self.all_base_models(store).into_iter().find(|m| m.id == id).ok_or_else(|| err_base_model_not_found(id));
+        fn find_run(&self, id: &str) -> Result<Arc<MockRlRunEntry>> => read_rw(&self.runs).iter().find(|r| r.id == id).cloned().ok_or_else(|| err_run_not_found(id));
+        fn find_policy(&self, id: &str) -> Result<MockPolicyEntry> => read_rw(&self.policies).iter().find(|p| p.policy.id == id).cloned().ok_or_else(|| err_policy_not_found(id));
     }
 }
 
@@ -211,12 +203,14 @@ impl Default for MockRl {
 }
 
 impl RlStore for MockRl {
-    fn list_agents(&self, _store: &dyn Store) -> Result<Vec<LabelAgent>> {
-        Ok(mock_agents())
-    }
-
-    fn list_base_models(&self, store: &dyn Store) -> Result<Vec<RlBaseModel>> {
-        Ok(self.all_base_models(store))
+    crate::util::delegate_methods! {
+        fn list_agents(&self, _store: &dyn Store) -> Result<Vec<LabelAgent>> => Ok(mock_agents());
+        fn list_base_models(&self, store: &dyn Store) -> Result<Vec<RlBaseModel>> => Ok(self.all_base_models(store));
+        fn list_envs(&self, filter: &RlEnvFilter) -> Result<Vec<RlEnv>> => Ok(list_saved_and_builtin(&self.envs, filter));
+        fn get_env(&self, id: &str) -> Result<RlEnv> => get_saved_or_builtin(&self.envs, id);
+        fn preview_env(&self, id: &str, seed: u64, step: u32) -> Result<ImageData> => preview_env_meta(self.get_env(id)?, seed, step);
+        fn get_run(&self, id: &str) -> Result<RlRun> => Ok(self.find_run(id)?.lock_live()?.run.clone());
+        fn get_policy(&self, id: &str) -> Result<RlPolicy> => Ok(self.find_policy(id)?.policy);
     }
 
     fn register_base_model(&self, req: RegisterRlBaseModel) -> Result<RlBaseModel> {
@@ -233,14 +227,6 @@ impl RlStore for MockRl {
         let model = arena_omni(source_id, name, path.to_owned(), 4_194_304, rfc3339(unix_now()));
         guard.push(model.clone());
         Ok(model)
-    }
-
-    fn list_envs(&self, filter: &RlEnvFilter) -> Result<Vec<RlEnv>> {
-        Ok(list_saved_and_builtin(&self.envs, filter))
-    }
-
-    fn get_env(&self, id: &str) -> Result<RlEnv> {
-        get_saved_or_builtin(&self.envs, id)
     }
 
     fn create_env(&self, req: CreateRlEnvRequest) -> Result<RlEnv> {
@@ -336,10 +322,6 @@ impl RlStore for MockRl {
         })
     }
 
-    fn preview_env(&self, id: &str, seed: u64, step: u32) -> Result<ImageData> {
-        preview_env_meta(self.get_env(id)?, seed, step)
-    }
-
     fn delete_env(&self, id: &str) -> Result<()> {
         if id.starts_with("builtin:") {
             return Err(err_invalid_body("built-in environments cannot be deleted"));
@@ -366,11 +348,7 @@ impl RlStore for MockRl {
             |eid| self.get_env(eid),
             |id, _| format!("'{id}' differs"),
         )?;
-        let run_name = config
-            .name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        let run_name = trimmed(config.name.as_deref())
             .map(str::to_string)
             .unwrap_or_else(|| format!("{}-rl-{}", base.name, config.preset.as_str()));
         config.name = Some(run_name.clone());
@@ -398,10 +376,6 @@ impl RlStore for MockRl {
         });
 
         Ok(run)
-    }
-
-    fn get_run(&self, id: &str) -> Result<RlRun> {
-        Ok(self.find_run(id)?.lock_live()?.run.clone())
     }
 
     fn stop_run(&self, id: &str) -> Result<RlRun> {
@@ -456,20 +430,8 @@ impl RlStore for MockRl {
         Ok(out)
     }
 
-    fn get_policy(&self, id: &str) -> Result<RlPolicy> {
-        read_rw(&self.policies)
-            .iter()
-            .find(|p| p.policy.id == id)
-            .map(|p| p.policy.clone())
-            .ok_or_else(|| err_policy_not_found(id))
-    }
-
     fn policy_weights(&self, id: &str) -> Result<Weights> {
-        let entry = read_rw(&self.policies)
-            .iter()
-            .find(|p| p.policy.id == id)
-            .cloned()
-            .ok_or_else(|| err_policy_not_found(id))?;
+        let entry = self.find_policy(id)?;
         let len = entry.weights.len() as u64;
         Ok(Weights {
             body: WeightsBody::Bytes(entry.weights),

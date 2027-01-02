@@ -135,12 +135,9 @@ impl MockDataset {
         }
     }
 
-    pub(super) fn episode_id(&self, idx: u64) -> String {
-        format!("{}-ep{idx:04}", self.env_name)
-    }
-
-    pub(super) fn split_of(&self, idx: u64) -> Split {
-        if idx < self.meta.splits.train { Split::Train } else { Split::Val }
+    crate::util::delegate_methods! {
+        pub(super) fn episode_id(&self, idx: u64) -> String => format!("{}-ep{idx:04}", self.env_name);
+        pub(super) fn split_of(&self, idx: u64) -> Split => if idx < self.meta.splits.train { Split::Train } else { Split::Val };
     }
 
     pub(super) fn parse_episode_idx(&self, episode_id: &str) -> Option<u64> {
@@ -333,24 +330,21 @@ impl MockWorlds {
         }
     }
 
-    fn find_dataset(&self, id: &str) -> Result<MockDataset> {
-        read_rw(&self.datasets)
-            .iter()
-            .find(|d| d.meta.id == id)
-            .cloned()
-            .ok_or_else(|| err_dataset_not_found(id))
+    crate::util::delegate_methods! {
+        fn find_dataset(&self, id: &str) -> Result<MockDataset> => read_rw(&self.datasets).iter().find(|d| d.meta.id == id).cloned().ok_or_else(|| err_dataset_not_found(id));
+        fn find_run(&self, id: &str) -> Result<Arc<MockRun>> => read_rw(&self.runs).iter().find(|r| r.id == id).cloned().ok_or_else(|| err_run_not_found(id));
+        fn find_model(&self, id: &str) -> Result<MockModelEntry> => read_rw(&self.models).iter().find(|m| m.model.id == id).cloned().ok_or_else(|| err_model_not_found(id));
     }
 
-    fn find_run(&self, id: &str) -> Result<Arc<MockRun>> {
-        read_rw(&self.runs).iter().find(|r| r.id == id).cloned().ok_or_else(|| err_run_not_found(id))
-    }
-
-    fn find_model(&self, id: &str) -> Result<MockModelEntry> {
-        read_rw(&self.models)
-            .iter()
-            .find(|m| m.model.id == id)
-            .cloned()
-            .ok_or_else(|| err_model_not_found(id))
+    pub(super) fn find_vae(&self, id: &str) -> Result<MockModelEntry> {
+        let vae = self.find_model(id)?;
+        if !vae.is_vae {
+            return Err(err_invalid_config(format!(
+                "vae_id '{id}' refers to a world flow model, not a `{}` spatial VAE",
+                folo_world::WORLD_VAE_TASK
+            )));
+        }
+        Ok(vae)
     }
 
     fn insert_dataset(&self, seed_str: &str, make: impl FnOnce(String) -> MockDataset) -> WorldDataset {
@@ -367,14 +361,6 @@ impl MockWorlds {
 }
 
 impl WorldStore for MockWorlds {
-    fn list_envs(&self) -> Result<Vec<WorldEnvInfo>> {
-        Ok(catalog())
-    }
-
-    fn list_datasets(&self) -> Result<Vec<WorldDataset>> {
-        Ok(read_rw(&self.datasets).iter().map(|d| d.meta.clone()).collect())
-    }
-
     fn register_dataset(&self, req: RegisterWorldDataset) -> Result<WorldDataset> {
         if req.format == WorldDatasetFormat::Unknown {
             return Err(err_unknown_format(
@@ -528,17 +514,10 @@ impl WorldStore for MockWorlds {
                 "flip_augment: horizontal flip augmentation could not be inferred for this dataset's action space",
             ));
         }
-        if let Some(ref vae_id) = config.vae_id {
-            let vae = self.find_model(vae_id)?;
-            if !vae.is_vae {
-                return Err(err_invalid_config(format!(
-                    "vae_id '{vae_id}' refers to a world flow model, not a `{}` spatial VAE",
-                    folo_world::WORLD_VAE_TASK
-                )));
-            }
-            if let Some(ref vae_cfg) = vae.vae_config {
-                crate::world::validate_latent_size(config.resolved_size(), vae_cfg)?;
-            }
+        if let Some(ref vae_id) = config.vae_id
+            && let Some(ref vae_cfg) = self.find_vae(vae_id)?.vae_config
+        {
+            crate::world::validate_latent_size(config.resolved_size(), vae_cfg)?;
         }
         if config.name.trim().is_empty() {
             config.name = default_world_run_name(&ds.meta.name, config.arch);
@@ -581,10 +560,6 @@ impl WorldStore for MockWorlds {
             simulate_mock_run(entry, models, ds, model_id, steps_per_epoch);
         });
         Ok(run)
-    }
-
-    fn get_run(&self, id: &str) -> Result<WorldRun> {
-        Ok(lock_m(&self.find_run(id)?.state).run.clone())
     }
 
     fn stop_run(&self, id: &str) -> Result<WorldRun> {
@@ -667,6 +642,9 @@ impl WorldStore for MockWorlds {
     }
 
     crate::util::delegate_methods! {
+        fn list_envs(&self) -> Result<Vec<WorldEnvInfo>> => Ok(catalog());
+        fn list_datasets(&self) -> Result<Vec<WorldDataset>> => Ok(read_rw(&self.datasets).iter().map(|d| d.meta.clone()).collect());
+        fn get_run(&self, id: &str) -> Result<WorldRun> => Ok(lock_m(&self.find_run(id)?.state).run.clone());
         fn list_models(&self) -> Result<Vec<WorldModel>> => self.list_models_impl();
         fn register_model(&self, req: RegisterWorldModel) -> Result<WorldModel> => self.register_model_impl(req);
         fn get_model(&self, id: &str) -> Result<WorldModel> => Ok(self.find_model(id)?.model);
@@ -675,11 +653,11 @@ impl WorldStore for MockWorlds {
         fn model_weights(&self, id: &str) -> Result<Weights> => self.model_weights_impl(id);
         fn delete_model(&self, id: &str) -> Result<()> => self.delete_model_impl(id);
         fn create_session(&self, req: CreateWorldSession) -> Result<WorldSession> => self.create_session_impl(req);
-        fn get_session(&self, id: &str) -> Result<WorldSession> => self.get_session_impl(id);
+        fn get_session(&self, id: &str) -> Result<WorldSession> => self.sessions.with(id, |s| Ok(s.to_api(folo_api::WorldStepFormat::Url)));
         fn step_session(&self, id: &str, req: WorldStepRequest) -> Result<WorldStepResponse> => self.step_session_impl(id, req);
         fn reset_session(&self, id: &str, req: WorldResetRequest) -> Result<WorldSession> => self.reset_session_impl(id, req);
         fn rollout_session(&self, id: &str, req: WorldRolloutRequest) -> Result<WorldRolloutResponse> => self.rollout_session_impl(id, req);
-        fn session_frame(&self, id: &str, key: &str) -> Result<ImageData> => self.session_frame_impl(id, key);
-        fn delete_session(&self, id: &str) -> Result<()> => self.delete_session_impl(id);
+        fn session_frame(&self, id: &str, key: &str) -> Result<ImageData> => self.sessions.with(id, |s| s.h.frames.get(id, key));
+        fn delete_session(&self, id: &str) -> Result<()> => self.sessions.delete(id);
     }
 }

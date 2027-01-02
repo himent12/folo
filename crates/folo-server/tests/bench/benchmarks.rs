@@ -17,19 +17,12 @@ async fn benchmarks_from_a_dataset_split_their_images_and_plans() {
     let f = Fixture::new(&t.join("home"));
     let c = &f.c;
 
-    assert!(
-        c.get::<Value>("/api/system").await["features"].as_array().unwrap().contains(&json!("vision_bench"))
-    );
+    assert!(c.has_feature("vision_bench").await);
     let cat: BenchCatalog = c.get("/api/bench/catalog").await;
     assert_eq!((cat.conditions.len(), cat.severities, cat.axes.len()), (12, 5, 5));
     let mock = Http::mock_app();
     mock.err_get("/api/bench/benchmarks", 501, "not_implemented").await;
-    assert!(
-        !mock.get::<Value>("/api/system").await["features"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("vision_bench"))
-    );
+    assert!(!mock.has_feature("vision_bench").await);
 
     let ds = f.ds("shapes", 20).await;
     let src = ds_src(&ds.id, None);

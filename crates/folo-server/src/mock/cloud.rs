@@ -120,11 +120,7 @@ fn connect(
         let v = req.values.get(&f.key).map(|v| v.trim()).unwrap_or_default();
         if v.is_empty() {
             if f.required {
-                return Err(Error::new(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_body",
-                    format!("`{}` is required", f.key),
-                ));
+                return Err(Error::invalid_body(format!("`{}` is required", f.key)));
             }
             continue;
         }

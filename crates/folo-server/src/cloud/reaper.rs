@@ -214,23 +214,13 @@ mod tests {
 
     struct TestProvider(&'static str, TermFn);
     impl Provider for TestProvider {
-        fn info(&self) -> CloudProvider {
-            test_provider_info(self.0, self.0)
-        }
-        fn check(&self, _: &Values) -> folo_cloud::Result<Account> {
-            Ok(Account::default())
-        }
-        fn offers(&self, _: &Values) -> folo_cloud::Result<Vec<CloudOffer>> {
-            Ok(vec![])
-        }
-        fn state(&self, _: &Values, _: &str) -> folo_cloud::Result<InstanceState> {
-            Ok(InstanceState::running("http://w"))
-        }
-        fn find(&self, _: &Values, _: &str) -> folo_cloud::Result<Vec<String>> {
-            Ok(vec![])
-        }
-        fn terminate(&self, _: &Values, r: &str) -> folo_cloud::Result<()> {
-            (self.1)(r)
+        crate::util::delegate_methods! {
+            fn info(&self) -> CloudProvider => test_provider_info(self.0, self.0);
+            fn check(&self, _v: &Values) -> folo_cloud::Result<Account> => Ok(Account::default());
+            fn offers(&self, _v: &Values) -> folo_cloud::Result<Vec<CloudOffer>> => Ok(vec![]);
+            fn state(&self, _v: &Values, _r: &str) -> folo_cloud::Result<InstanceState> => Ok(InstanceState::running("http://w"));
+            fn find(&self, _v: &Values, _r: &str) -> folo_cloud::Result<Vec<String>> => Ok(vec![]);
+            fn terminate(&self, _v: &Values, r: &str) -> folo_cloud::Result<()> => (self.1)(r);
         }
     }
 

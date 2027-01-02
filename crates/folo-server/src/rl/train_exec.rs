@@ -41,9 +41,13 @@ use super::{err_invalid_config, from_data_action_space, omni_error};
 pub(super) const MAX_COLLECT_STEPS: usize = 64;
 pub(super) const EVAL_EPISODES_PER_ENV: usize = 2;
 
-/// Effective per-episode step limit shared by preflight replay budgeting and rollout collection.
-pub(super) fn effective_collect_steps(max_steps: u32) -> u32 {
-    max_steps.clamp(4, MAX_COLLECT_STEPS as u32)
+crate::util::delegate_methods! {
+    /// Effective per-episode step limit shared by preflight replay budgeting and rollout collection.
+    pub(super) fn effective_collect_steps(max_steps: u32) -> u32 => max_steps.clamp(4, MAX_COLLECT_STEPS as u32);
+    pub(super) fn round_omni_dim(dim: u32) -> usize => (((dim.clamp(32, 128) + 15) / 32) * 32).clamp(32, 128) as usize;
+    fn omni_scale_for_world(scale: WorldScale) -> OmniScale => match scale { WorldScale::TinyTest => OmniScale::TinyTest, WorldScale::Nano => OmniScale::Nano, WorldScale::Small => OmniScale::Small, WorldScale::Medium => OmniScale::Medium };
+    fn is_perception_weight(name: &str) -> bool => name.ends_with(".weight") && (name.starts_with("encoder.") || name.starts_with("neck.") || name.starts_with("detect_head."));
+    fn finite_or_zero(v: f32) -> f32 => if v.is_finite() { v } else { 0.0 };
 }
 
 enum PreparedOmni {
@@ -198,27 +202,12 @@ pub(super) fn execute_rl_run(
 }
 
 fn instantiate_all(envs_store: &RlEnvs, env_ids: &[String]) -> Result<Vec<InstantiatedEnv>> {
-    let mut out = Vec::with_capacity(env_ids.len());
-    for id in env_ids {
-        let (env, classes, meta) = envs_store.instantiate(id)?;
-        out.push(InstantiatedEnv { env, meta, classes });
-    }
-    Ok(out)
-}
-
-pub(super) fn round_omni_dim(dim: u32) -> usize {
-    let clamped = dim.clamp(32, 128);
-    let rounded = ((clamped + 15) / 32) * 32;
-    rounded.clamp(32, 128) as usize
-}
-
-fn omni_scale_for_world(scale: WorldScale) -> OmniScale {
-    match scale {
-        WorldScale::TinyTest => OmniScale::TinyTest,
-        WorldScale::Nano => OmniScale::Nano,
-        WorldScale::Small => OmniScale::Small,
-        WorldScale::Medium => OmniScale::Medium,
-    }
+    env_ids
+        .iter()
+        .map(|id| {
+            envs_store.instantiate(id).map(|(env, classes, meta)| InstantiatedEnv { env, meta, classes })
+        })
+        .collect()
 }
 
 fn omni_scale_for_detect(arch: &str) -> OmniScale {
@@ -237,11 +226,6 @@ fn omni_scale_for_detect(arch: &str) -> OmniScale {
         Some("n") => OmniScale::Nano,
         _ => OmniScale::TinyTest,
     }
-}
-
-fn is_perception_weight(name: &str) -> bool {
-    name.ends_with(".weight")
-        && (name.starts_with("encoder.") || name.starts_with("neck.") || name.starts_with("detect_head."))
 }
 
 /// Choose `DynamicsAndBridgesOnly` for Detect-to-Omni adaptation only when a meaningful majority of
@@ -735,14 +719,11 @@ fn run_rl_and_eval<M: OmniModel>(
     save_omni_actor_critic(&policy_path, &trained_ac, action_space, Some(metrics_json))
         .map_err(omni_error)?;
 
-    let derived_omni_meta = if parent_omni_path.is_none() {
-        Some(
-            OmniWeightsMeta::new(mcfg.clone(), OdeSolver::Euler, 2, Some(action_space.clone()))
-                .map_err(omni_error)?,
-        )
-    } else {
-        None
-    };
+    let derived_omni_meta = parent_omni_path
+        .is_none()
+        .then(|| OmniWeightsMeta::new(mcfg.clone(), OdeSolver::Euler, 2, Some(action_space.clone())))
+        .transpose()
+        .map_err(omni_error)?;
     let parent_omni_to_save = derived_omni_meta.as_ref().map(|meta| (trained_world.omni_model(), meta));
 
     let run_snap = entry.run();
@@ -775,14 +756,10 @@ fn resolve_objectives(
         objs.into_iter()
             .filter(|o| match o {
                 OmniPlanObjective::NeuralReward { .. } => mcfg.predict_reward_done,
-                OmniPlanObjective::Approach { actor_class, target_class, .. } => {
-                    mcfg.class_names.contains(actor_class) && mcfg.class_names.contains(target_class)
-                }
-                OmniPlanObjective::Avoid { actor_class, hazard_class, .. } => {
-                    mcfg.class_names.contains(actor_class) && mcfg.class_names.contains(hazard_class)
-                }
-                OmniPlanObjective::AlignAxis { actor_class, target_class, .. } => {
-                    mcfg.class_names.contains(actor_class) && mcfg.class_names.contains(target_class)
+                OmniPlanObjective::Approach { actor_class, target_class: other, .. }
+                | OmniPlanObjective::Avoid { actor_class, hazard_class: other, .. }
+                | OmniPlanObjective::AlignAxis { actor_class, target_class: other, .. } => {
+                    mcfg.class_names.contains(actor_class) && mcfg.class_names.contains(other)
                 }
                 OmniPlanObjective::KeepVisible { class_name, .. } => mcfg.class_names.contains(class_name),
             })
@@ -806,10 +783,6 @@ fn resolve_objectives(
     }
     let cls = mcfg.class_names.first().cloned().unwrap_or_else(|| "object".into());
     vec![OmniPlanObjective::KeepVisible { class_name: cls, bonus: 1.0 }]
-}
-
-fn finite_or_zero(v: f32) -> f32 {
-    if v.is_finite() { v } else { 0.0 }
 }
 
 #[cfg(test)]

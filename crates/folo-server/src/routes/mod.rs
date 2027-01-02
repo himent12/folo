@@ -27,6 +27,22 @@ macro_rules! handler {
             crate::routes::serve_image(&st, &h, move |$s| { let ($a, $c): (&str, &str) = (&$a, &$c); $b }).await
         }
     };
+    (img2 |$s:ident, $a:ident, $c:ident| $b:expr) => {
+        |axum::extract::State(st): crate::routes::St, crate::error::ApiPath(($a, $c)): crate::routes::Path2, h: axum::http::HeaderMap| async move {
+            crate::routes::serve_image(&st, &h, move |$s| { let ($a, $c): (&str, &str) = (&$a, &$c); $b }).await
+        }
+    };
+    (img1 |$s:ident, $id:ident, ?$q:ident: $t:ty| $b:expr) => {
+        |axum::extract::State(st): crate::routes::St, crate::error::ApiPath($id): crate::routes::Path1, crate::error::ApiQuery($q): crate::error::ApiQuery<$t>, h: axum::http::HeaderMap| async move {
+            crate::routes::serve_image(&st, &h, move |$s| { let $id: &str = &$id; $b }).await
+        }
+    };
+    (weights |$s:ident, $id:ident| $b:expr) => {
+        |axum::extract::State(st): crate::routes::St, crate::error::ApiPath($id): crate::routes::Path1, h: axum::http::HeaderMap| async move {
+            let w = crate::routes::blocking(&st, move |$s| { let $id: &str = &$id; $b }).await?;
+            crate::routes::serve_weights(&h, w).await
+        }
+    };
     ($k:ident |$s:ident| $b:expr) => {
         |axum::extract::State(st): crate::routes::St| async move { handler!(@call $k st, |$s| $b) }
     };
@@ -253,6 +269,15 @@ crate::util::delegate_methods! {
     pub(super) fn is_multipart(req: &Request) -> bool => req.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|ct| ct.to_ascii_lowercase().starts_with("multipart/form-data"));
     pub(super) fn clamp_thumb(thumb: Option<u32>) -> Option<u32> => thumb.map(|t| t.clamp(16, 2048));
     pub(super) fn clamp_limit(limit: Option<u64>) -> u64 => limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
+}
+
+pub(super) fn parse_query_enum<T>(
+    raw: Option<&str>,
+    what: &str,
+    hint: &str,
+    parse: fn(&str) -> Option<T>,
+) -> Result<Option<T>> {
+    raw.map(|s| parse(s).ok_or_else(|| bad_query(format!("unknown {what} '{s}'")).hint(hint))).transpose()
 }
 
 /// 128-bit SHA-256 ETag over `parts`, formatted as `"<32 hex>"` (strong) or `W/"<32 hex>"` (weak).

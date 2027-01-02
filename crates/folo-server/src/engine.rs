@@ -26,17 +26,17 @@ pub fn engine_error(e: folo_vision::Error) -> Error {
     let msg = e.summary();
     match &e {
         E::Config(reason) if reason == folo_vision::LoadedRankTable::EMBEDDED_ALPHA_ERROR => {
-            Error::new(StatusCode::BAD_REQUEST, "invalid_config", msg)
+            Error::invalid_config(msg)
                 .hint(r#"Set "iou_alpha": 0 in the inference request to use the embedded IoU rank table."#)
         }
         E::Config(reason) if reason.contains("folo.rank_table") || reason.contains("folo.edge_table") => {
-            Error::new(StatusCode::BAD_REQUEST, "invalid_config", msg)
+            Error::invalid_config(msg)
                 .hint("Use a checkpoint with compatible calibration tables or disable the affected score or refinement option.")
         }
-        E::Config(_) => Error::new(StatusCode::BAD_REQUEST, "invalid_config", msg).hint(
+        E::Config(_) => Error::invalid_config(msg).hint(
             "TrainConfig in docs/API.md lists every field's accepted values (over MCP: the train tool's inputSchema)",
         ),
-        E::Dataset(_) => Error::new(StatusCode::BAD_REQUEST, "invalid_dataset", msg),
+        E::Dataset(_) => Error::invalid_dataset(msg),
         E::DeviceNotFound(_) => Error::new(StatusCode::NOT_FOUND, "device_not_found", msg).hint(format!(
             "this machine has {}; use device `auto` (the GPU when there is one) or `cpu`",
             crate::system::available_devices()
@@ -312,20 +312,11 @@ pub enum LoadedModel {
 }
 
 impl LoadedModel {
-    /// The predictor of a detector.
-    pub fn detector(&mut self) -> Result<&mut Predictor> {
-        match self {
-            Self::Detector(p) => Ok(p),
-            Self::Task(_) => Err(replaced()),
-        }
-    }
-
-    /// The model of a task other than detection.
-    pub fn task(&self) -> Result<&TaskModel> {
-        match self {
-            Self::Task(m) => Ok(m),
-            Self::Detector(_) => Err(replaced()),
-        }
+    crate::util::delegate_methods! {
+        /// The predictor of a detector.
+        pub fn detector(&mut self) -> Result<&mut Predictor> => match self { Self::Detector(p) => Ok(p), Self::Task(_) => Err(replaced()) };
+        /// The model of a task other than detection.
+        pub fn task(&self) -> Result<&TaskModel> => match self { Self::Task(m) => Ok(m), Self::Detector(_) => Err(replaced()) };
     }
 }
 
@@ -352,7 +343,7 @@ pub struct Predictors {
 
 impl Predictors {
     fn lock(&self) -> MutexGuard<'_, PredictorCache> {
-        self.cache.lock().unwrap_or_else(|p| p.into_inner())
+        crate::util::lock_m(&self.cache)
     }
 
     /// Returns or loads the model for `(path, device, precision)`, which is a detector when `task` is `None`.

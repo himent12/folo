@@ -138,157 +138,117 @@ pub(super) fn plan_dataset_split(
             fmt_sample_list(&unreviewed_reserved_test, 3)
         ));
     }
-    if eligible.is_empty() {
-        if req.reviewed_only && excluded_unreviewed > 0 {
-            warnings.push(format!(
-                "No reviewed images yet ({excluded_unreviewed} labeled images are still unreviewed)."
-            ));
-        } else {
-            warnings.push("No labeled images yet.".into());
-        }
-        for clip in &clips.test {
-            warnings.push(format!("Requested untouched test clip '{clip}' has no eligible images."));
-        }
-        for clip in &clips.val {
-            warnings.push(format!("Requested held-out clip '{clip}' has no eligible images."));
-        }
-        return Ok(SplitPlan {
-            train: Vec::new(),
-            val: Vec::new(),
-            test: Vec::new(),
-            unmatched_val_clips: clips.val,
-            unmatched_test_clips: clips.test,
-            unreviewed_reserved_test,
-            dedup_ran: false,
-            had_video_provenance: false,
-            summary: LabelSplitSummary {
-                strategy: req.split_strategy,
-                reviewed_only: req.reviewed_only,
-                total_images,
-                eligible_images: 0,
-                train_images: 0,
-                val_images: 0,
-                test_images: 0,
-                excluded_unreviewed,
-                excluded_unlabeled,
-                excluded_guard_gap: 0,
-                excluded_near_duplicates: 0,
-                guard_gap_s: req.guard_gap_s,
-                dedup_dhash_distance: req.dedup_dhash_distance,
-                train_clips: Vec::new(),
-                val_clips: Vec::new(),
-                test_clips: Vec::new(),
-                min_cross_split_gap_s: None,
-                min_cross_split_dhash_distance: None,
-                warnings,
-            },
-        });
-    }
+    let (mut train, mut val, mut test) = (Vec::new(), Vec::new(), Vec::new());
+    let (unmatched_val_clips, unmatched_test_clips);
+    let (mut excluded_guard_gap, mut excluded_near_duplicates) = (0u64, 0u64);
+    let (mut min_cross_split_dhash_distance, mut dedup_ran, mut had_video_provenance) = (None, false, false);
 
-    let had_video_provenance = eligible.iter().any(|c| c.provenance.is_some());
-    let TemporalPartition { mut train, mut val, mut test, unmatched_val_clips, unmatched_test_clips } =
-        match req.split_strategy {
+    if eligible.is_empty() {
+        warnings.push(if req.reviewed_only && excluded_unreviewed > 0 {
+            format!("No reviewed images yet ({excluded_unreviewed} labeled images are still unreviewed).")
+        } else {
+            "No labeled images yet.".into()
+        });
+        warn_unmatched(&clips.test, "untouched test", &mut warnings);
+        warn_unmatched(&clips.val, "held-out", &mut warnings);
+        unmatched_test_clips = clips.test;
+        unmatched_val_clips = clips.val;
+    } else {
+        had_video_provenance = eligible.iter().any(|c| c.provenance.is_some());
+        let part = match req.split_strategy {
             LabelSplitStrategy::Random => {
-                let (train, val) = partition_random(eligible, req.val_fraction, req.seed);
-                TemporalPartition::of(train, val, Vec::new(), Vec::new(), Vec::new())
+                let (tr, vl) = partition_random(eligible, req.val_fraction, req.seed);
+                TemporalPartition { train: tr, val: vl, ..Default::default() }
             }
             LabelSplitStrategy::TemporalBlocks => {
                 partition_temporal(eligible, req.val_fraction, &clips, &mut warnings)
             }
         };
+        (train, val, test, unmatched_val_clips, unmatched_test_clips) =
+            (part.train, part.val, part.test, part.unmatched_val_clips, part.unmatched_test_clips);
 
-    let initial_val_nonempty = !val.is_empty();
-    let mut warned_val_empty = false;
-    let mut excluded_guard_gap = 0u64;
-    if req.split_strategy == LabelSplitStrategy::TemporalBlocks
-        && let Some(gap_s) = req.guard_gap_s
-        && gap_s > 0.0
-    {
-        let (val_before, test_before) = (val.len(), test.len());
-        excluded_guard_gap = enforce_guard_gaps(&mut train, &mut val, &mut test, gap_s, &mut warnings);
-        if val_before > 0 && val.is_empty() {
-            warned_val_empty = true;
-            if !warnings.iter().any(|w| w.contains("validation") && w.contains("Guard gap")) {
-                warnings.push(format!(
-                    "Guard gap ({gap_s:.1}s) excluded all validation frames; use a longer clip, a smaller guard gap, or a separate validation clip."
+        let initial_val_nonempty = !val.is_empty();
+        let mut warned_val_empty = false;
+        if req.split_strategy == LabelSplitStrategy::TemporalBlocks
+            && let Some(gap_s) = req.guard_gap_s
+            && gap_s > 0.0
+        {
+            let (val_before, test_before) = (val.len(), test.len());
+            excluded_guard_gap = enforce_guard_gaps(&mut train, &mut val, &mut test, gap_s, &mut warnings);
+            for (before, now_empty, kind, noun, mark_val) in [
+                (val_before, val.is_empty(), "validation", "validation", true),
+                (test_before, test.is_empty(), "untouched test", "test", false),
+            ] {
+                if before > 0 && now_empty {
+                    warned_val_empty |= mark_val;
+                    if !warnings.iter().any(|w| w.contains(kind) && w.contains("Guard gap")) {
+                        warnings.push(format!(
+                            "Guard gap ({gap_s:.1}s) excluded all {kind} frames; use a longer clip, a smaller guard gap, or a separate {noun} clip."
+                        ));
+                    }
+                }
+            }
+        }
+
+        let (train_before_dedup, val_before_dedup, test_before_dedup) = (train.len(), val.len(), test.len());
+        dedup_ran = req.dedup_dhash_distance.is_some() || had_video_provenance;
+        if dedup_ran {
+            let need_perceptual = req.dedup_dhash_distance.is_some();
+            let use_local_luma = need_perceptual
+                && req.dedup_local_luma.unwrap_or(req.split_strategy == LabelSplitStrategy::TemporalBlocks);
+            hydrate_verified_hashes(
+                &mut train,
+                &mut val,
+                &mut test,
+                need_perceptual,
+                use_local_luma,
+                strict,
+                &mut warnings,
+            )?;
+            excluded_near_duplicates =
+                deduplicate_splits(&mut train, &mut val, &mut test, req.dedup_dhash_distance, use_local_luma);
+            if need_perceptual {
+                min_cross_split_dhash_distance = compute_min_cross_split_dhash(&train, &val, &test);
+            }
+            let dedup_msg = |dist_msg: &str, exact_msg: &str| {
+                req.dedup_dhash_distance
+                    .map_or_else(|| exact_msg.to_string(), |d| dist_msg.replace("{d}", &d.to_string()))
+            };
+            if train_before_dedup > 0 && train.is_empty() && !test.is_empty() {
+                warnings.push(dedup_msg(
+                    "All training images matched the reserved untouched test set within dHash distance {d} and were excluded to prevent leakage. Add independent training footage instead of repeating the held-out clip.",
+                    "All training images were exact byte duplicates of the reserved untouched test set and were excluded to prevent leakage. Add independent training footage instead of repeating the held-out clip.",
+                ));
+            }
+            if val_before_dedup > 0 && val.is_empty() && (!train.is_empty() || !test.is_empty()) {
+                warned_val_empty = true;
+                warnings.push(dedup_msg(
+                    "All held-out validation images matched training or test images within dHash distance {d} and were excluded to prevent leakage. Add a separate clip for held-out evaluation.",
+                    "All held-out validation images were exact byte duplicates of training or test images and were excluded to prevent leakage. Add a separate clip for held-out evaluation.",
+                ));
+            }
+            if test_before_dedup > 0 && test.is_empty() && !train.is_empty() {
+                warnings.push(dedup_msg(
+                    "All untouched test images were excluded during deduplication within dHash distance {d}. Add an independent clip for untouched test evaluation.",
+                    "All untouched test images were excluded as exact byte duplicates during deduplication. Add an independent clip for untouched test evaluation.",
                 ));
             }
         }
-        if test_before > 0
-            && test.is_empty()
-            && !warnings.iter().any(|w| w.contains("untouched test") && w.contains("Guard gap"))
+
+        if val.is_empty()
+            && !train.is_empty()
+            && !warned_val_empty
+            && (req.val_fraction > 0.0 || !clips.val.is_empty())
+            && !initial_val_nonempty
         {
-            warnings.push(format!(
-                "Guard gap ({gap_s:.1}s) excluded all untouched test frames; use a longer clip, a smaller guard gap, or a separate test clip."
-            ));
+            warnings.push(
+                "No held-out validation images were selected (too few eligible images for the requested val_fraction)."
+                    .into(),
+            );
         }
-    }
-
-    let mut excluded_near_duplicates = 0u64;
-    let mut min_cross_split_dhash_distance = None;
-    let (train_before_dedup, val_before_dedup, test_before_dedup) = (train.len(), val.len(), test.len());
-    let dedup_ran = req.dedup_dhash_distance.is_some() || had_video_provenance;
-    if dedup_ran {
-        let need_perceptual = req.dedup_dhash_distance.is_some();
-        let use_local_luma = need_perceptual
-            && req.dedup_local_luma.unwrap_or(req.split_strategy == LabelSplitStrategy::TemporalBlocks);
-        hydrate_verified_hashes(
-            &mut train,
-            &mut val,
-            &mut test,
-            need_perceptual,
-            use_local_luma,
-            strict,
-            &mut warnings,
-        )?;
-        excluded_near_duplicates =
-            deduplicate_splits(&mut train, &mut val, &mut test, req.dedup_dhash_distance, use_local_luma);
-        if need_perceptual {
-            min_cross_split_dhash_distance = compute_min_cross_split_dhash(&train, &val, &test);
+        if train.is_empty() && warnings.is_empty() {
+            warnings.push("No training images remained after applying the requested split rules.".into());
         }
-        let dedup_msg = |dist_msg: &str, exact_msg: &str| {
-            req.dedup_dhash_distance
-                .map_or_else(|| exact_msg.to_string(), |d| dist_msg.replace("{d}", &d.to_string()))
-        };
-        if train_before_dedup > 0 && train.is_empty() && !test.is_empty() {
-            warnings.push(dedup_msg(
-                "All training images matched the reserved untouched test set within dHash distance {d} and were excluded to prevent leakage. Add independent training footage instead of repeating the held-out clip.",
-                "All training images were exact byte duplicates of the reserved untouched test set and were excluded to prevent leakage. Add independent training footage instead of repeating the held-out clip.",
-            ));
-        }
-        if val_before_dedup > 0 && val.is_empty() && (!train.is_empty() || !test.is_empty()) {
-            warned_val_empty = true;
-            warnings.push(dedup_msg(
-                "All held-out validation images matched training or test images within dHash distance {d} and were excluded to prevent leakage. Add a separate clip for held-out evaluation.",
-                "All held-out validation images were exact byte duplicates of training or test images and were excluded to prevent leakage. Add a separate clip for held-out evaluation.",
-            ));
-        }
-        if test_before_dedup > 0 && test.is_empty() && !train.is_empty() {
-            warnings.push(dedup_msg(
-                "All untouched test images were excluded during deduplication within dHash distance {d}. Add an independent clip for untouched test evaluation.",
-                "All untouched test images were excluded as exact byte duplicates during deduplication. Add an independent clip for untouched test evaluation.",
-            ));
-        }
-    }
-
-    let min_cross_split_gap_s = compute_min_cross_split_gap_s(&train, &val, &test);
-    let train_clips = distinct_clips(&train);
-    let val_clips = distinct_clips(&val);
-    let test_clips = distinct_clips(&test);
-
-    if val.is_empty()
-        && !train.is_empty()
-        && !warned_val_empty
-        && (req.val_fraction > 0.0 || !clips.val.is_empty())
-        && !initial_val_nonempty
-    {
-        warnings.push(
-            "No held-out validation images were selected (too few eligible images for the requested val_fraction)."
-                .into(),
-        );
-    }
-    if train.is_empty() && warnings.is_empty() {
-        warnings.push("No training images remained after applying the requested split rules.".into());
     }
 
     let summary = LabelSplitSummary {
@@ -305,10 +265,10 @@ pub(super) fn plan_dataset_split(
         excluded_near_duplicates,
         guard_gap_s: req.guard_gap_s,
         dedup_dhash_distance: req.dedup_dhash_distance,
-        train_clips,
-        val_clips,
-        test_clips,
-        min_cross_split_gap_s,
+        train_clips: distinct_clips(&train),
+        val_clips: distinct_clips(&val),
+        test_clips: distinct_clips(&test),
+        min_cross_split_gap_s: compute_min_cross_split_gap_s(&train, &val, &test),
         min_cross_split_dhash_distance,
         warnings,
     };
@@ -348,20 +308,30 @@ fn partition_random(
     (train, val)
 }
 
-fn clip_of(c: &SplitCandidate) -> Option<&str> {
-    c.provenance.as_deref().map(|p| p.clip.as_str())
+crate::util::delegate_methods! {
+    fn clip_of(c: &SplitCandidate) -> Option<&str> => c.provenance.as_deref().map(|p| p.clip.as_str());
+    fn timestamp_of(c: &SplitCandidate) -> Option<u64> => c.provenance.as_deref().and_then(|p| p.timestamp_ms);
+    fn frame_index_of(c: &SplitCandidate) -> Option<u64> => c.provenance.as_deref().and_then(|p| p.frame_index);
+    fn split_hint_of(c: &SplitCandidate) -> Option<Split> => c.provenance.as_deref().and_then(|p| p.split_hint);
+    fn within_guard_gap(a_ms: u64, b_ms: u64, guard_gap_s: f64) -> bool => (a_ms.abs_diff(b_ms) as f64 / 1000.0) < guard_gap_s;
+    fn distinct_clips(items: &[SplitCandidate]) -> Vec<String> => items.iter().filter_map(|c| clip_of(c).map(str::to_string)).collect::<BTreeSet<_>>().into_iter().collect();
 }
 
-fn timestamp_of(c: &SplitCandidate) -> Option<u64> {
-    c.provenance.as_deref().and_then(|p| p.timestamp_ms)
+fn warn_unmatched(clips: &[String], kind: &str, warnings: &mut Vec<String>) {
+    for clip in clips {
+        warnings.push(format!("Requested {kind} clip '{clip}' has no eligible images."));
+    }
 }
 
-fn frame_index_of(c: &SplitCandidate) -> Option<u64> {
-    c.provenance.as_deref().and_then(|p| p.frame_index)
-}
-
-fn split_hint_of(c: &SplitCandidate) -> Option<Split> {
-    c.provenance.as_deref().and_then(|p| p.split_hint)
+fn collect_unmatched(
+    clips: &[String],
+    matched: &HashSet<&str>,
+    kind: &str,
+    warnings: &mut Vec<String>,
+) -> Vec<String> {
+    let unmatched: Vec<String> = clips.iter().filter(|c| !matched.contains(c.as_str())).cloned().collect();
+    warn_unmatched(&unmatched, kind, warnings);
+    unmatched
 }
 
 #[derive(Clone, Copy)]
@@ -385,24 +355,13 @@ fn temporal_sort_key(order: TemporalOrder, i: usize, c: &SplitCandidate) -> (&st
     (clip, primary, secondary, c.item.file.as_str(), i)
 }
 
+#[derive(Default)]
 struct TemporalPartition {
     train: Vec<SplitCandidate>,
     val: Vec<SplitCandidate>,
     test: Vec<SplitCandidate>,
     unmatched_val_clips: Vec<String>,
     unmatched_test_clips: Vec<String>,
-}
-
-impl TemporalPartition {
-    fn of(
-        train: Vec<SplitCandidate>,
-        val: Vec<SplitCandidate>,
-        test: Vec<SplitCandidate>,
-        unmatched_val_clips: Vec<String>,
-        unmatched_test_clips: Vec<String>,
-    ) -> Self {
-        Self { train, val, test, unmatched_val_clips, unmatched_test_clips }
-    }
 }
 
 fn partition_temporal(
@@ -440,13 +399,7 @@ fn partition_temporal(
             pool.push(c);
         }
     }
-    let mut unmatched_test = Vec::new();
-    for clip in &clips.test {
-        if !matched_test.contains(clip.as_str()) {
-            unmatched_test.push(clip.clone());
-            warnings.push(format!("Requested untouched test clip '{clip}' has no eligible images."));
-        }
-    }
+    let unmatched_test_clips = collect_unmatched(&clips.test, &matched_test, "untouched test", warnings);
     for clip in overridden_test_clips {
         warnings.push(format!("Clip '{clip}' had split_hint 'test' overridden to 'val' by val_clips."));
     }
@@ -455,10 +408,8 @@ fn partition_temporal(
         warnings.push(
             "Every eligible image belonged to the untouched test split, leaving no training images.".into(),
         );
-        for clip in &clips.val {
-            warnings.push(format!("Requested held-out clip '{clip}' has no eligible images."));
-        }
-        return TemporalPartition::of(Vec::new(), Vec::new(), test, clips.val.clone(), unmatched_test);
+        let unmatched_val_clips = collect_unmatched(&clips.val, &HashSet::new(), "held-out", warnings);
+        return TemporalPartition { test, unmatched_val_clips, unmatched_test_clips, ..Default::default() };
     }
 
     // Step 2: partition the remaining pool into `train` and checkpoint-selection `val`.
@@ -470,30 +421,24 @@ fn partition_temporal(
                 true
             })
         });
-        let mut unmatched_val = Vec::new();
-        for clip in &clips.val {
-            if !matched_val.contains(clip.as_str()) {
-                unmatched_val.push(clip.clone());
-                warnings.push(format!("Requested held-out clip '{clip}' has no eligible images."));
-            }
-        }
+        let unmatched_val_clips = collect_unmatched(&clips.val, &matched_val, "held-out", warnings);
         if train.is_empty() {
             warnings.push(
                 "Every eligible non-test image belonged to val_clips, leaving no training images.".into(),
             );
         }
-        return TemporalPartition::of(train, val, test, unmatched_val, unmatched_test);
+        return TemporalPartition { train, val, test, unmatched_val_clips, unmatched_test_clips };
     }
 
     if val_fraction == 0.0 {
-        return TemporalPartition::of(pool, Vec::new(), test, Vec::new(), unmatched_test);
+        return TemporalPartition { train: pool, test, unmatched_test_clips, ..Default::default() };
     }
 
     let has_val_hint = pool.iter().any(|c| split_hint_of(c) == Some(Split::Val));
     let has_train_hint = pool.iter().any(|c| split_hint_of(c) != Some(Split::Val));
     if has_val_hint && has_train_hint {
         let (val, train) = pool.into_iter().partition(|c| split_hint_of(c) == Some(Split::Val));
-        return TemporalPartition::of(train, val, test, Vec::new(), unmatched_test);
+        return TemporalPartition { train, val, test, unmatched_test_clips, ..Default::default() };
     }
 
     let mut clip_counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -508,7 +453,7 @@ fn partition_temporal(
         if !chosen.is_empty() {
             let (val, train) =
                 pool.into_iter().partition(|c| clip_of(c).is_some_and(|clip| chosen.contains(clip)));
-            return TemporalPartition::of(train, val, test, Vec::new(), unmatched_test);
+            return TemporalPartition { train, val, test, unmatched_test_clips, ..Default::default() };
         }
     }
 
@@ -535,7 +480,7 @@ fn partition_temporal(
     let mut iter = ordered.into_iter();
     let train: Vec<SplitCandidate> = iter.by_ref().take(split_at).collect();
     let val: Vec<SplitCandidate> = iter.collect();
-    TemporalPartition::of(train, val, test, Vec::new(), unmatched_test)
+    TemporalPartition { train, val, test, unmatched_test_clips, ..Default::default() }
 }
 
 /// Picks one or more whole clips for `val` approximating `target_val` while keeping at least 1 train image.
@@ -598,18 +543,15 @@ fn exclude_untimed_shared_clips(
     let mut dropped_untimed_by_clip: BTreeMap<String, u64> = BTreeMap::new();
     let mut dropped_val_for_untimed_train: BTreeMap<String, u64> = BTreeMap::new();
 
-    let untimed_clips = |xs: &[SplitCandidate]| -> HashSet<String> {
+    let clips_of = |xs: &[SplitCandidate], untimed_only: bool| -> HashSet<String> {
         xs.iter()
-            .filter(|c| timestamp_of(c).is_none())
+            .filter(|c| !untimed_only || timestamp_of(c).is_none())
             .filter_map(|c| clip_of(c).map(str::to_string))
             .collect()
     };
-    let all_clips = |xs: &[SplitCandidate]| -> HashSet<String> {
-        xs.iter().filter_map(|c| clip_of(c).map(str::to_string)).collect()
-    };
 
     // Protect reserved `test` frames unconditionally (timed or untimed).
-    let untimed_test_clips = untimed_clips(test);
+    let untimed_test_clips = clips_of(test, true);
     drop_clip_matches(train, &untimed_test_clips, false, &mut dropped_for_untimed_test);
     drop_clip_matches(val, &untimed_test_clips, false, &mut dropped_for_untimed_test);
 
@@ -625,8 +567,8 @@ fn exclude_untimed_shared_clips(
         clip_mask.into_iter().filter(|(_, mask)| mask.count_ones() >= 2).map(|(c, _)| c).collect();
     if !shared.is_empty() {
         drop_clip_matches(val, &shared, true, &mut dropped_untimed_by_clip);
-        drop_clip_matches(train, &all_clips(test), true, &mut dropped_untimed_by_clip);
-        let val_clips = all_clips(val);
+        drop_clip_matches(train, &clips_of(test, false), true, &mut dropped_untimed_by_clip);
+        let val_clips = clips_of(val, false);
         if !val_clips.is_empty() && !train.is_empty() {
             let surviving = train
                 .iter()
@@ -637,7 +579,7 @@ fn exclude_untimed_shared_clips(
             if surviving > 0 {
                 drop_clip_matches(train, &val_clips, true, &mut dropped_untimed_by_clip);
             } else {
-                drop_clip_matches(val, &untimed_clips(train), false, &mut dropped_val_for_untimed_train);
+                drop_clip_matches(val, &clips_of(train, true), false, &mut dropped_val_for_untimed_train);
             }
         }
     }
@@ -687,10 +629,6 @@ fn enforce_guard_gaps(
     dropped += enforce_pair_gap(val, test, guard_gap_s, false, "untouched test", warnings);
     dropped += enforce_pair_gap(train, val, guard_gap_s, true, "validation", warnings);
     dropped
-}
-
-fn within_guard_gap(a_ms: u64, b_ms: u64, guard_gap_s: f64) -> bool {
-    (a_ms.abs_diff(b_ms) as f64 / 1000.0) < guard_gap_s
 }
 
 fn clip_timestamps(side: &[SplitCandidate]) -> BTreeMap<&str, Vec<u64>> {
@@ -760,8 +698,4 @@ fn compute_min_cross_split_gap_s(
         }
     }
     min_ms.map(|ms| ms as f64 / 1000.0)
-}
-
-fn distinct_clips(items: &[SplitCandidate]) -> Vec<String> {
-    items.iter().filter_map(|c| clip_of(c).map(str::to_string)).collect::<BTreeSet<_>>().into_iter().collect()
 }
