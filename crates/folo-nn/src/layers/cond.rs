@@ -2,15 +2,14 @@
 
 use folo_core::{Shape, Tensor};
 
-use crate::layers::match_dtype;
 use crate::layers::simple::Linear;
+use crate::layers::{match_dtype, mul_checked};
 use crate::module::Forward;
 use crate::{Error, Result};
 
 fn zero_cond_linear(op: &str, cond_dim: usize, dim: usize, mult: usize) -> Result<Linear> {
     invalid_if!(cond_dim == 0 || dim == 0, "{op}: cond_dim ({cond_dim}) and dim ({dim}) must be > 0");
-    let out_f =
-        dim.checked_mul(mult).ok_or_else(|| Error::Invalid(format!("{op}: {mult} * dim overflow")))?;
+    let out_f = mul_checked(op, dim, mult, &format!("{mult} * dim"))?;
     Linear::zeros(cond_dim, out_f, true)
 }
 

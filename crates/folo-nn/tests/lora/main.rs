@@ -14,14 +14,15 @@ mod file;
 mod layers;
 
 pub(crate) use common::{
-    assert_bits_eq, assert_err_contains, bits, close_tol, f32s, mk_opt, no_grad_run, randn, state_bits,
+    assert_all_zero, assert_bits_eq, assert_err_contains, assert_unchanged_err, bits, close_tol, f32s,
+    mk_opt, no_grad_run, param_names, randn, state_bits, weighted_bwd,
 };
 
 /// Fill the factors of a layer or adapter set with random values, as if it had been trained.
 pub(crate) fn randomize(params: &[(String, Tensor)], rng: &mut Rng) {
     let _g = no_grad();
     for (name, t) in params.iter().filter(|(n, _)| n.ends_with(".lora_b") || n == "lora_b") {
-        assert!(f32s(t).iter().all(|v| *v == 0.0), "{name} starts at zero");
+        assert_all_zero(t, &format!("{name} starts at zero"));
         t.copy_from(&Tensor::randn(t.shape(), 0.0, 0.3, rng)).unwrap();
     }
 }
@@ -78,16 +79,10 @@ impl Net {
     }
 }
 
-impl Module for Net {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("backbone.stem", &self.stem);
-        f("backbone.attn.qkv", &self.qkv);
-        f("backbone.attn.pe", &self.pe);
-        f("backbone.attn.proj", &self.proj);
-        f("neck.gate.proj", &self.gate);
-        f("head", &self.head);
-    }
-}
+impl_module_children!(
+    Net => ("backbone.stem": stem), ("backbone.attn.qkv": qkv), ("backbone.attn.pe": pe),
+    ("backbone.attn.proj": proj), ("neck.gate.proj": gate), head
+);
 
 impl Forward for Net {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {

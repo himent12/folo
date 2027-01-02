@@ -9,11 +9,47 @@ mod normuon;
 mod sched_math;
 mod step;
 
+use folo_core::rng::Rng;
+use folo_core::{Grads, Tensor};
+use folo_nn::optim::Optimizer;
+
 pub(crate) use common::{
     TensorModule as VecModule, assert_bits_eq, bits, clone_leaf, close_f64 as close, f32s, gpu, grads_for,
-    grads_map, in_threads, mk_opt, no_grad_run, non_contig_pair, param, param_names, step_opt_pair, t_f32,
-    to_gpu_leaf, vec1,
+    grads_map, in_threads, json_round_trip, mk_opt, no_grad_run, non_contig_pair, paired_leaves, param,
+    param_names, step_opt_pair, t_f32, vec1,
 };
+
+pub(crate) fn to_f64(v: &[f32]) -> Vec<f64> {
+    v.iter().map(|&x| x as f64).collect()
+}
+
+pub(crate) fn muon_mom_step_f64(m: &mut [f64], g: &[f64], mu: f64) -> Vec<f64> {
+    for (mi, gi) in m.iter_mut().zip(g) {
+        *mi = mu * *mi + (1.0 - mu) * gi;
+    }
+    m.iter().zip(g).map(|(mi, gi)| mu * mi + (1.0 - mu) * gi).collect()
+}
+
+pub(crate) fn step_cpu_pair(
+    (oa, ob): (&mut dyn Optimizer, &mut dyn Optimizer),
+    (pa, pb): (&[Tensor], &[Tensor]),
+    std: f32,
+    threads: Option<(usize, usize)>,
+    rng: &mut Rng,
+) {
+    let (mut ga, mut gb) = (Grads::default(), Grads::default());
+    for (a, b) in pa.iter().zip(pb) {
+        let gv = Tensor::randn(a.shape().clone(), 0.0, std, rng);
+        ga.insert(a, gv.clone());
+        gb.insert(b, gv);
+    }
+    let run = |o: &mut dyn Optimizer, g: &Grads, t: Option<usize>| match t {
+        Some(n) => in_threads(n, || o.step(g).unwrap()),
+        None => o.step(g).unwrap(),
+    };
+    run(oa, &ga, threads.map(|t| t.0));
+    run(ob, &gb, threads.map(|t| t.1));
+}
 
 pub(crate) const G1: [f32; 2] = [0.5, 0.25];
 pub(crate) const G2: [f32; 2] = [-1.0, 2.0];

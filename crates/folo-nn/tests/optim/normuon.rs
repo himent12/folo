@@ -3,15 +3,16 @@
 
 use std::collections::HashMap;
 
+use folo_core::Tensor;
 use folo_core::rng::Rng;
-use folo_core::{Grads, Tensor};
 use folo_nn::optim::*;
 use folo_nn::*;
 
 use super::muon::ortho_f64;
 use crate::{
-    assert_bits_eq, bits, cautious_apply_f64, clone_leaf, close, f32s, gpu, grads_for, grads_map, in_threads,
-    no_grad_run, non_contig_pair, param, param_names, sgd_ref_f64, step_opt_pair, t_f32, to_gpu_leaf,
+    assert_bits_eq, bits, cautious_apply_f64, clone_leaf, close, f32s, gpu, grads_for, grads_map,
+    json_round_trip, muon_mom_step_f64, no_grad_run, non_contig_pair, paired_leaves, param, param_names,
+    sgd_ref_f64, step_cpu_pair, step_opt_pair, t_f32, to_f64,
 };
 
 fn normuon_f64(o: &[f64], v: &mut [f64], rows: usize, cols: usize, cfg: NorMuonConfig) -> Vec<f64> {
@@ -79,7 +80,6 @@ fn normuon_and_cautious_musgd_match_f64_reference_and_disabled_is_bit_exact() {
             [0.1, -0.2, 0.15, -0.03, 0.02, 0.01],
         ];
         let gb = [[0.5f32, -0.25], [-0.3, 0.4], [0.2, -0.1]];
-        let to_f64 = |v: &[f32]| v.iter().map(|&x| x as f64).collect::<Vec<f64>>();
         let (mut rw, mut rb) = (to_f64(&f32s(&w)), to_f64(&f32s(&bn)));
         let (mut mw, mut sw, mut sb, mut vw) = (vec![0.0; 6], vec![0.0; 6], vec![0.0; 2], vec![0.0; 2]);
 
@@ -87,10 +87,7 @@ fn normuon_and_cautious_musgd_match_f64_reference_and_disabled_is_bit_exact() {
             opt.step(&grads_map(&[(&w, t_f32(&gw[k], [2, 3])), (&bn, t_f32(&gb[k], [2]))])).unwrap();
 
             let gw64 = to_f64(&gw[k]);
-            for (mi, gi) in mw.iter_mut().zip(&gw64) {
-                *mi = mu * *mi + (1.0 - mu) * gi;
-            }
-            let u: Vec<f64> = mw.iter().zip(&gw64).map(|(mi, gi)| mu * mi + (1.0 - mu) * gi).collect();
+            let u = muon_mom_step_f64(&mut mw, &gw64, mu);
             let scale = muon_scale(&[2, 3]) as f64;
             let mut o: Vec<_> = ortho_f64(&u, 2, 3, ortho).into_iter().map(|v| v * scale).collect();
             if use_normuon {
@@ -158,9 +155,8 @@ fn normuon_and_cautious_contract_state_resume_and_error_guards() {
             orig.step(&grads_map(&gs)).unwrap();
         }
 
-        let json = serde_json::to_string(&orig.contract()).unwrap();
-        let parsed: OptimContract = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed, orig.contract());
+        let contract = orig.contract();
+        let json = json_round_trip(&contract);
         assert_eq!(json.contains("muon_norm"), !norm.is_none());
         if !norm.is_none() {
             assert!(json.contains("\"normuon\""));
@@ -176,18 +172,13 @@ fn normuon_and_cautious_contract_state_resume_and_error_guards() {
                 dst.copy_from(&src.detach()).unwrap();
             }
         });
-        resumed.apply_contract(&parsed).unwrap();
-        resumed.load_state(parsed.step, &st_map).unwrap();
+        resumed.apply_contract(&contract).unwrap();
+        resumed.load_state(contract.step, &st_map).unwrap();
         assert_eq!((resumed.norm_mode(), resumed.groups()[0].cautious), (norm, cautious));
 
         // 4 more identical steps -> bit-exact match!
         for _ in 0..4 {
-            let g_vals: Vec<Tensor> =
-                orig_ps.iter().map(|p| Tensor::randn(p.shape().clone(), 0.0, 0.25, &mut rng)).collect();
-            let g_orig: Vec<(&Tensor, Tensor)> = orig_ps.iter().zip(g_vals.iter().cloned()).collect();
-            let g_res: Vec<(&Tensor, Tensor)> = res_ps.iter().zip(g_vals).collect();
-            orig.step(&grads_map(&g_orig)).unwrap();
-            resumed.step(&grads_map(&g_res)).unwrap();
+            step_cpu_pair((&mut orig, &mut resumed), (&orig_ps, &res_ps), 0.25, None, &mut rng);
         }
         for (a, b) in orig_ps.iter().zip(&res_ps) {
             assert_bits_eq(a, b, "resumed param bit-exact");
@@ -350,15 +341,10 @@ fn cautious_musgd_lyapunov_descent_non_contig_parallel_and_edge_cases() {
     let ps_ser: Vec<(String, Tensor)> = ps_par.iter().map(|(n, t)| (n.clone(), clone_leaf(t))).collect();
     let mk_big = |ps| mk_decay_musgd(ps, 0.02, 0.9, 5e-4, true, true, w_half).with_normuon(0.95).unwrap();
     let (mut opar, mut oser) = (mk_big(ps_par.clone()), mk_big(ps_ser.clone()));
+    let (tp_vec, ts_vec): (Vec<Tensor>, Vec<Tensor>) =
+        ps_par.iter().zip(&ps_ser).map(|((_, a), (_, b))| (a.clone(), b.clone())).unzip();
     for _ in 0..2 {
-        let (mut gp, mut gs) = (Grads::default(), Grads::default());
-        for ((_, tp), (_, ts)) in ps_par.iter().zip(&ps_ser) {
-            let gv = Tensor::randn(tp.shape().clone(), 0.0, 0.1, &mut rng);
-            gp.insert(tp, gv.clone());
-            gs.insert(ts, gv);
-        }
-        in_threads(4, || opar.step(&gp).unwrap());
-        in_threads(1, || oser.step(&gs).unwrap());
+        step_cpu_pair((&mut opar, &mut oser), (&tp_vec, &ts_vec), 0.1, Some((4, 1)), &mut rng);
     }
     for (i, ((n, tp), (_, ts))) in ps_par.iter().zip(&ps_ser).enumerate() {
         assert_bits_eq(tp, ts, n);
@@ -371,13 +357,14 @@ fn cautious_musgd_lyapunov_descent_non_contig_parallel_and_edge_cases() {
 
     // 5. Cautious MuSGD when parameter b's gradient aliases parameter a (which flips sign on update)
     // matches an equivalent run with disjoint gradient tensors bit-for-bit.
-    let a_vals =
-        vec![0.1f32, 0.2, 0.15, 0.25, 0.05, 0.1, 0.2, 0.15, 0.12, 0.08, 0.18, 0.22, 0.09, 0.11, 0.16, 0.14];
-    let b_vals = vec![-0.3f32; 16];
-    let ga_vals = vec![1.0f32; 16];
-    let mk_t = |v: Vec<f32>| Tensor::from_vec(v, [4, 4]).unwrap().requires_grad_();
+    let a0 = t_f32(
+        &[0.1, 0.2, 0.15, 0.25, 0.05, 0.1, 0.2, 0.15, 0.12, 0.08, 0.18, 0.22, 0.09, 0.11, 0.16, 0.14],
+        [4, 4],
+    );
+    let b0 = Tensor::full([4, 4], -0.3f32);
+    let ga = Tensor::ones([4, 4]);
     let (a_alias, b_alias, a_disj, b_disj) =
-        (mk_t(a_vals.clone()), mk_t(b_vals.clone()), mk_t(a_vals.clone()), mk_t(b_vals));
+        (clone_leaf(&a0), clone_leaf(&b0), clone_leaf(&a0), clone_leaf(&b0));
     let mk_alias = |a, b| {
         mk_decay_musgd(vec![("a".into(), a), ("b".into(), b)], 0.8, 0.0, 0.0, true, true, w_only)
             .with_normuon(0.95)
@@ -385,18 +372,8 @@ fn cautious_musgd_lyapunov_descent_non_contig_parallel_and_edge_cases() {
     };
     let (mut o_alias, mut o_disj) =
         (mk_alias(a_alias.clone(), b_alias.clone()), mk_alias(a_disj.clone(), b_disj.clone()));
-    o_alias
-        .step(&grads_map(&[
-            (&a_alias, Tensor::from_vec(ga_vals.clone(), [4, 4]).unwrap()),
-            (&b_alias, a_alias.clone()),
-        ]))
-        .unwrap();
-    o_disj
-        .step(&grads_map(&[
-            (&a_disj, Tensor::from_vec(ga_vals, [4, 4]).unwrap()),
-            (&b_disj, Tensor::from_vec(a_vals, [4, 4]).unwrap()),
-        ]))
-        .unwrap();
+    o_alias.step(&grads_map(&[(&a_alias, ga.clone()), (&b_alias, a_alias.clone())])).unwrap();
+    o_disj.step(&grads_map(&[(&a_disj, ga), (&b_disj, a0)])).unwrap();
     assert!(f32s(&a_alias).iter().any(|&v| v < 0.0));
     assert_bits_eq(&a_alias, &a_disj, "aliased a");
     assert_bits_eq(&b_alias, &b_disj, "aliased b");
@@ -414,9 +391,9 @@ fn normuon_cautious_musgd_gpu_parity() {
     ] {
         let mut rng = Rng::seed(2026);
         let shapes: [&[usize]; 5] = [&[16, 8, 3, 3], &[24, 12], &[12, 16], &[16, 1, 3, 3], &[16]];
-        let cpu_ps: Vec<Tensor> =
-            shapes.iter().map(|s| Tensor::rand_uniform(*s, -0.4, 0.4, &mut rng).requires_grad_()).collect();
-        let gpu_ps: Vec<Tensor> = cpu_ps.iter().map(|t| to_gpu_leaf(t, dev)).collect();
+        let init: Vec<Tensor> =
+            shapes.iter().map(|s| Tensor::rand_uniform(*s, -0.4, 0.4, &mut rng)).collect();
+        let (cpu_ps, gpu_ps) = paired_leaves(&init, dev);
         let mk = |ps: &[Tensor]| {
             let grp = |n, items: Vec<(&str, usize)>, lr, wd, dw: &[bool]| {
                 let g =
@@ -444,9 +421,7 @@ fn normuon_cautious_musgd_gpu_parity() {
                 Some(Tensor::rand_uniform(pc.shape().clone(), -0.3, 0.3, &mut rng))
             });
         }
-        let close_t = |g: &Tensor, c: &Tensor, tol: f64| {
-            close(&f32s(g), &f32s(c).into_iter().map(f64::from).collect::<Vec<_>>(), tol);
-        };
+        let close_t = |g: &Tensor, c: &Tensor, tol: f64| close(&f32s(g), &to_f64(&f32s(c)), tol);
         for (i, (pc, pg)) in cpu_ps.iter().zip(&gpu_ps).enumerate() {
             close_t(pg, pc, 2e-3);
             if !norm.is_none() && i < 4 {

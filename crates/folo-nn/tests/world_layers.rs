@@ -14,9 +14,10 @@ use serde::{Deserialize, Serialize};
 
 mod common;
 use common::{
-    assert_all_finite, assert_world_weights_round_trip, bits, causal_mask, check_amp_fwd_bwd, clone_to_gpu,
-    close_rel as close, copy_module, core_err as core, f32s, gc, gpu, no_grad_run, padded_last_row_mask,
-    param_names as group_names, randn, t_f32, t_i64, to_dev, to_gpu_leaf,
+    assert_all_finite, assert_all_zero, assert_world_weights_round_trip, bits, causal_mask,
+    check_amp_fwd_bwd, clone_to_gpu, close_rel as close, copy_module, core_err as core, f32s, gc, gpu,
+    no_grad_run, padded_last_row_mask, param_names as group_names, randn, t_f32, t_i64, to_dev, to_gpu_leaf,
+    weighted_bwd,
 };
 
 #[test]
@@ -143,8 +144,8 @@ fn simple_norm_embed_and_conditioning_grad_checks() {
     assert_eq!(bits(&film.modulate_3d(&f3, &cond).unwrap()), bits(&f3));
     let m = adaln.forward(&cond).unwrap();
     assert_eq!(bits(&AdaLNZero::modulate(&f3, &m.shift_msa, &m.scale_msa).unwrap()), bits(&f3));
-    assert!(f32s(&AdaLNZero::gate(&f3, &m.gate_msa).unwrap()).iter().all(|&v| v == 0.0));
-    assert!(f32s(&AdaLNZero::gate(&f3, &m.gate_mlp).unwrap()).iter().all(|&v| v == 0.0));
+    assert_all_zero(&AdaLNZero::gate(&f3, &m.gate_msa).unwrap(), "adaln gate_msa");
+    assert_all_zero(&AdaLNZero::gate(&f3, &m.gate_mlp).unwrap(), "adaln gate_mlp");
 
     let (fw, fb) = (Tensor::randn([8, 6], 0.0, 0.3, &mut rng), Tensor::randn([8], 0.0, 0.3, &mut rng));
     gc(&[f4, cond.clone(), fw.clone(), fb.clone()], &opts, |v| {
@@ -205,7 +206,7 @@ fn rope_mha_kv_cache_and_rnn_cells() {
 
     // MultiHeadAttention: zero-init, causal+RoPE grad check, forward_2d grad check, mask & KvCache.
     let zmha = MultiHeadAttention::new(MultiHeadAttentionConfig::new(8, 2).out_zero_init(true), &mut rng);
-    assert!(f32s(&zmha.forward(&randn(&[2, 4, 8], &mut rng)).unwrap()).iter().all(|&v| v == 0.0));
+    assert_all_zero(&zmha.forward(&randn(&[2, 4, 8], &mut rng)).unwrap(), "mha out_zero_init");
 
     let cfg = MultiHeadAttentionConfig::new(8, 2).qk_norm(true).causal(true);
     let mha = MultiHeadAttention::new(cfg, &mut rng);
@@ -374,22 +375,14 @@ impl WorldBlock {
     }
 }
 
-impl Module for WorldBlock {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("time_emb", &self.time_emb);
-        f("norm", &self.norm);
-        f("film", &self.film);
-        f("attn", &self.attn);
-        f("rope2d", &self.rope2d);
-    }
-}
+impl_module_children!(WorldBlock => time_emb, norm, film, attn, rope2d);
 
 #[test]
 fn checkpoint_module_standard_groups_and_folo_file() {
     let mut rng = Rng::seed(80);
     let blk = Arc::new(WorldBlock::new(8, 2, 2, 6, 4, &mut rng));
     let x = randn(&[2, 8, 2, 2], &mut rng).requires_grad_();
-    let t = Tensor::from_slice(&[0.5f32, 2.0], [2]).unwrap().requires_grad_();
+    let t = t_f32(&[0.5, 2.0], [2]).requires_grad_();
     let wl = randn(&[2, 8, 2, 2], &mut rng);
 
     let ckpt_blk = |a: &Tensor, b: &Tensor| {
@@ -397,10 +390,10 @@ fn checkpoint_module_standard_groups_and_folo_file() {
         checkpoint_module(blk.as_ref(), &[a, b], move |ins| b1.forward_block(&ins[0], &ins[1]))
     };
     let y_e = blk.forward_block(&x, &t).unwrap();
-    let g_e = y_e.mul(&wl).unwrap().sum_all().unwrap().backward().unwrap();
+    let g_e = weighted_bwd(&y_e, &wl);
     let y_c = ckpt_blk(&x, &t).unwrap();
     assert_eq!(y_c.grad_fn_name(), Some("checkpoint"));
-    let g_c = y_c.mul(&wl).unwrap().sum_all().unwrap().backward().unwrap();
+    let g_c = weighted_bwd(&y_c, &wl);
     close(&y_c, &y_e, 1e-6, "ckpt y");
     for p in [&x, &t] {
         close(g_c.get(p).unwrap(), g_e.get(p).unwrap(), 1e-5, "ckpt in");
@@ -488,7 +481,7 @@ fn checkpoint_module_standard_groups_and_folo_file() {
         channels: usize,
     }
     let src = WorldBlock::new(16, 4, 4, 8, 8, &mut rng);
-    let (wx, wt) = (randn(&[2, 16, 4, 4], &mut rng), Tensor::from_slice(&[0.5f32, 1.5], [2]).unwrap());
+    let (wx, wt) = (randn(&[2, 16, 4, 4], &mut rng), t_f32(&[0.5, 1.5], [2]));
     let dst = WorldBlock::new(16, 4, 4, 8, 8, &mut Rng::seed(222));
     assert_world_weights_round_trip(
         "nn-world-layers-io",
@@ -532,16 +525,13 @@ fn gpu_world_layers_parity_amp_and_forward_plans() {
     let gpu_blk = clone_to_gpu(&cpu_blk, WorldBlock::new(16, 4, 4, 8, 8, &mut Rng::seed(999)), dev);
     let (xc, tc, wc) = (
         randn(&[2, 16, 4, 4], &mut rng).requires_grad_(),
-        Tensor::from_slice(&[0.2f32, 3.7], [2]).unwrap().requires_grad_(),
+        t_f32(&[0.2, 3.7], [2]).requires_grad_(),
         randn(&[2, 16, 4, 4], &mut rng),
     );
     let (xg, tg, wg) = (to_gpu_leaf(&xc, dev), to_gpu_leaf(&tc, dev), up(&wc));
     let (yc, yg) = (cpu_blk.forward_block(&xc, &tc).unwrap(), gpu_blk.forward_block(&xg, &tg).unwrap());
     close(&yg, &yc, 1e-4, "gpu WorldBlock");
-    let (gc_m, gg_m) = (
-        yc.mul(&wc).unwrap().sum_all().unwrap().backward().unwrap(),
-        yg.mul(&wg).unwrap().sum_all().unwrap().backward().unwrap(),
-    );
+    let (gc_m, gg_m) = (weighted_bwd(&yc, &wc), weighted_bwd(&yg, &wg));
     close(gg_m.get(&xg).unwrap(), gc_m.get(&xc).unwrap(), 2e-3, "gpu gx");
     close(gg_m.get(&tg).unwrap(), gc_m.get(&tc).unwrap(), 2e-3, "gpu gt");
     for ((n, pc), (_, pg)) in cpu_blk.named_parameters().into_iter().zip(gpu_blk.named_parameters()) {
@@ -630,8 +620,8 @@ fn gpu_world_layers_parity_amp_and_forward_plans() {
         let mk_c = MultiHeadAttention::new(cfg_k, &mut rng);
         let mk_g = clone_to_gpu(&mk_c, MultiHeadAttention::new(cfg_k, &mut Rng::seed(999)), dev);
         let (c1, c2) = (randn(&[1, 3, 32], &mut rng), randn(&[1, 2, 32], &mut rng));
-        let m1 = Tensor::from_slice(&[f32::NEG_INFINITY, 0.0, 0.0], [1, 1, 1, 3]).unwrap();
-        let m2 = Tensor::from_slice(&[0.0, f32::NEG_INFINITY, 0.0, 0.0, 0.0], [1, 1, 1, 5]).unwrap();
+        let m1 = t_f32(&[f32::NEG_INFINITY, 0.0, 0.0], [1, 1, 1, 3]);
+        let m2 = t_f32(&[0.0, f32::NEG_INFINITY, 0.0, 0.0, 0.0], [1, 1, 1, 5]);
         let (mut cc, mut cg) = (KvCache::new(), KvCache::new());
         let r1 = mk_c.forward_with(&c1, None, None, Some(&mut cc), Some(&m1)).unwrap();
         let r2 = mk_c.forward_with(&c2, None, None, Some(&mut cc), Some(&m2)).unwrap();

@@ -11,12 +11,14 @@ use folo_nn::{
     LrSchedule, Module, SchedContract,
 };
 
+use crate::json_round_trip;
+
 fn sched(kind: DecayKind, epochs: u64, lrf: f64, warmup_mom: f64) -> LrSchedule {
     LrSchedule::with_warmup_iters(kind, epochs, 1, lrf, 0, 0.0, warmup_mom).unwrap()
 }
 
 fn assert_contract_round_trip(s: &LrSchedule, needles: &[&str]) {
-    let json = serde_json::to_string(s.contract()).unwrap();
+    let json = json_round_trip(s.contract());
     for needle in needles {
         assert!(json.contains(needle), "missing {needle} in {json}");
     }

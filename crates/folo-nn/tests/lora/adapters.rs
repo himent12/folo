@@ -55,7 +55,7 @@ fn projected_gradients_match_finite_differences() {
     let x = randn(&[2, 3, 6, 6], &mut Rng::seed(23));
     let y = net.forward(&x).unwrap();
     let w = randn(y.dims(), &mut Rng::seed(24));
-    let mut grads = y.mul(&w).unwrap().sum_all().unwrap().backward().unwrap();
+    let mut grads = weighted_bwd(&y, &w);
     l.project_grads(&mut grads).unwrap();
     for t in net.named_tensors() {
         assert_eq!(grads.get(&t.tensor).is_some(), t.name.starts_with("head."), "{}", t.name);

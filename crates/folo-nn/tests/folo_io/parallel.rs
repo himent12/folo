@@ -10,7 +10,7 @@ use folo_nn::*;
 use folo_test_support::TestDir;
 
 use crate::common::in_threads;
-use crate::{TensorModule, bits, classes, meta, mk_opt, state_bits};
+use crate::{TensorModule, bits, classes, meta, mk_opt, rewrite, state_bits};
 
 /// The size in bytes from which `folo-nn` copies in parallel (`PAR_BYTES` in `src/copy.rs`).
 const PARALLEL_BYTES: usize = 1 << 20;
@@ -128,9 +128,7 @@ fn parallel_resume_restores_every_state_tensor() {
             },
         )
         .unwrap();
-        let mut bytes = Vec::new();
-        safetensors::write(&mut bytes, Some(&map), &tensors).unwrap();
-        let file = ModelFile::from_bytes(bytes).unwrap();
+        let file = rewrite(&map, &tensors).unwrap();
         for threads in [1, 4] {
             let m = named(None);
             let (mut o, mut e) = (optimizer(kind, &m), ModelEma::new(named(None), &m).unwrap());

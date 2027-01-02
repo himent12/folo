@@ -3,9 +3,9 @@
 use folo_core::Tensor;
 use folo_core::rng::Rng;
 
-use crate::layers::match_dtype;
 use crate::layers::norm::LayerNorm;
 use crate::layers::simple::Linear;
+use crate::layers::{match_dtype, mul_checked};
 use crate::module::Forward;
 use crate::{Error, Result};
 
@@ -17,7 +17,7 @@ fn check_gru_dims(op: &str, input_size: usize, hidden_size: usize) -> Result<usi
         input_size == 0 || hidden_size == 0,
         "{op}: input_size ({input_size}) and hidden_size ({hidden_size}) must be > 0"
     );
-    hidden_size.checked_mul(3).ok_or_else(|| Error::Invalid(format!("{op}: 3 * hidden_size overflow")))
+    mul_checked(op, hidden_size, 3, "3 * hidden_size")
 }
 
 fn prepare_step(

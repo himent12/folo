@@ -1,13 +1,13 @@
 //! SGD, AdamW, parameter groups, and LR schedule application tests.
 
+use folo_core::Tensor;
 use folo_core::rng::Rng;
-use folo_core::{Grads, Tensor};
 use folo_nn::optim::*;
 use folo_nn::*;
 
 use crate::{
-    G1, G2, VecModule, assert_bits_eq, bits, clone_leaf, close, f32s, grads_for, mk_opt, non_contig_pair,
-    param, param_names, vec1,
+    G1, G2, VecModule, assert_bits_eq, bits, clone_leaf, close, f32s, grads_for, json_round_trip, mk_opt,
+    non_contig_pair, param, param_names, step_cpu_pair, vec1,
 };
 
 #[test]
@@ -177,24 +177,19 @@ fn large_multi_group_sgd_and_adamw_parallel_plan_is_exact() {
             .map(|(n, i, wd)| ParamGroup::new(n, ps[i].clone()).lr(0.01).momentum(0.9).weight_decay(wd))
             .to_vec()
     };
-    let [pool_par, pool_ser] =
-        [4, 1].map(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap());
     for kind in [OptimKind::Sgd, OptimKind::AdamW] {
         let ps = make_ps(&mut rng);
         assert!(ps.iter().flatten().map(|(_, t)| t.numel()).sum::<usize>() >= 65_536);
         let rps = clone_ps(&ps);
         let (mut opt, mut opt_ref) = (mk_opt(kind, mk_gs(&ps)), mk_opt(kind, mk_gs(&rps)));
+        let (pa, pb): (Vec<Tensor>, Vec<Tensor>) = ps
+            .iter()
+            .flatten()
+            .zip(rps.iter().flatten())
+            .map(|((_, a), (_, b))| (a.clone(), b.clone()))
+            .unzip();
         for _ in 0..3 {
-            let (mut gs, mut gs_ref) = (Grads::default(), Grads::default());
-            for (g, rg) in ps.iter().zip(&rps) {
-                for ((_, p), (_, rp)) in g.iter().zip(rg) {
-                    let gv = Tensor::randn(p.shape().clone(), 0.0, 0.1, &mut rng);
-                    gs.insert(p, gv.clone());
-                    gs_ref.insert(rp, gv);
-                }
-            }
-            pool_par.install(|| opt.step(&gs).unwrap());
-            pool_ser.install(|| opt_ref.step(&gs_ref).unwrap());
+            step_cpu_pair((&mut *opt, &mut *opt_ref), (&pa, &pb), 0.1, Some((4, 1)), &mut rng);
         }
         for ((n, p), (_, rp)) in ps.iter().flatten().zip(rps.iter().flatten()) {
             assert_bits_eq(p, rp, n);
@@ -217,10 +212,9 @@ fn adamw_per_param_step_bias_correction_and_contract() {
         (50, Some(0), Some(50), vec![1.0, -2.0])
     );
 
-    let c = opt.contract();
-    assert_eq!((c.param_steps.len(), c.param_steps.get("bb")), (1, Some(&0)));
-    let parsed: OptimContract = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
-    assert_eq!(parsed, c);
+    let parsed = opt.contract();
+    assert_eq!((parsed.param_steps.len(), parsed.param_steps.get("bb")), (1, Some(&0)));
+    json_round_trip(&parsed);
 
     let (bb_res, head_res) = (param(&[1.0, -2.0]), clone_leaf(&head));
     let mut opt_res = mk(vec![("bb".into(), bb_res.clone()), ("head".into(), head_res.clone())]);

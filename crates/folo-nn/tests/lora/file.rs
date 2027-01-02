@@ -36,14 +36,20 @@ fn tuned() -> Sequential {
     net
 }
 
+fn file_names(path: &std::path::Path) -> Vec<String> {
+    FoloFile::open(path).unwrap().tensor_infos().iter().map(|t| t.name.clone()).collect()
+}
+
 #[test]
 fn a_saved_adapter_fits_the_plain_base_and_the_lora_model() {
     let dir = TestDir::new("lora-file");
     let (path, net) = (dir.join("a.folo"), tuned());
     save_lora_adapters(&path, &net, &cfg()).unwrap();
-    let names: Vec<String> =
-        FoloFile::open(&path).unwrap().tensor_infos().iter().map(|t| t.name.clone()).collect();
-    assert_eq!(names, ["body.conv.lora_a", "body.conv.lora_b"], "the file holds the adapter alone");
+    assert_eq!(
+        file_names(&path),
+        ["body.conv.lora_a", "body.conv.lora_b"],
+        "the file holds the adapter alone"
+    );
 
     let x = randn(&[2, 3, 6, 6], &mut Rng::seed(4));
     net.eval();
@@ -72,7 +78,7 @@ fn trained_tensors_travel_with_the_factors() {
         init::constant_(t, 1.5).unwrap();
     }
     let file = LoraFile::from_model(&net, &cfg()).unwrap();
-    let names: Vec<&str> = file.trained.iter().map(|(n, _)| n.as_str()).collect();
+    let names = param_names(&file.trained);
     assert_eq!(names, ["bn.weight", "bn.bias", "bn.running_mean", "bn.running_var"]);
     let base = plain();
     let report = file.apply(&base, LoraBaseCheck::Require).unwrap();
@@ -103,9 +109,7 @@ fn a_different_base_is_refused_unless_asked_for() {
     let mut v = f32s(w);
     v[7] += 1e-6;
     init::copy_(w, &Tensor::from_vec(v, w.shape().clone()).unwrap()).unwrap();
-    let before = state_bits(&other);
-    assert_err_contains(file.apply(&other, LoraBaseCheck::Require), "not the one");
-    assert_eq!(state_bits(&other), before, "a refused adapter changes nothing");
+    assert_unchanged_err(&other, "not the one", || file.apply(&other, LoraBaseCheck::Require));
     file.apply(&other, LoraBaseCheck::Ignore).unwrap();
 
     // Applying it twice would add the update twice.
@@ -118,24 +122,22 @@ fn a_different_base_is_refused_unless_asked_for() {
 fn an_adapter_that_does_not_fit_changes_nothing() {
     let file = LoraFile::from_model(&tuned(), &cfg()).unwrap();
     let r = &mut Rng::seed(1);
-    let wide = Sequential::new()
-        .push_named("body.conv", Conv2d::new(Conv2dConfig::new(4, 5, 3), r))
-        .push_named("bn", BatchNorm2d::new(5));
-    let missing = Sequential::new().push_named("bn", BatchNorm2d::new(5));
-    let half = LoraConv2d::new(conv(), &cfg().alpha(1.0), r).unwrap();
-    let scaled = Sequential::new().push_named("body.conv", half).push_named("bn", BatchNorm2d::new(5));
+    let with_bn = |s: Sequential| s.push_named("bn", BatchNorm2d::new(5));
+    let wide = with_bn(Sequential::new().push_named("body.conv", Conv2d::new(Conv2dConfig::new(4, 5, 3), r)));
+    let missing = with_bn(Sequential::new());
+    let scaled = with_bn(
+        Sequential::new().push_named("body.conv", LoraConv2d::new(conv(), &cfg().alpha(1.0), r).unwrap()),
+    );
     let mut merged = LoraConv2d::new(conv(), &cfg(), r).unwrap();
     merged.merge_weights().unwrap();
-    let merged = Sequential::new().push_named("body.conv", merged).push_named("bn", BatchNorm2d::new(5));
+    let merged = with_bn(Sequential::new().push_named("body.conv", merged));
     for (model, want) in [
         (&wide, "in the adapter"),
         (&missing, "no `body.conv.weight`"),
         (&scaled, "scale 0.5"),
         (&merged, "already merged"),
     ] {
-        let before = state_bits(model);
-        assert_err_contains(file.apply(model, LoraBaseCheck::Ignore), want);
-        assert_eq!(state_bits(model), before);
+        assert_unchanged_err(model, want, || file.apply(model, LoraBaseCheck::Ignore));
     }
     assert_err_contains(LoraFile::from_model(&merged, &cfg()), "unmerge");
     assert_err_contains(LoraFile::from_model(&tuned(), &cfg().alpha(1.0)), "scale");
@@ -204,11 +206,9 @@ fn inconsistent_adapters_are_refused_before_anything_changes() {
         let mut l = file();
         damage(&mut l);
         let base = plain();
-        let before = state_bits(&base);
         for check in [LoraBaseCheck::Ignore, LoraBaseCheck::Require] {
-            assert_err_contains(l.apply(&base, check), want);
+            assert_unchanged_err(&base, want, || l.apply(&base, check));
         }
-        assert_eq!(state_bits(&base), before, "{want}");
         assert_err_contains(l.save(dir.join("refused.folo")), want);
     }
     assert!(!dir.join("refused.folo").exists());
@@ -232,9 +232,9 @@ fn values_that_are_not_finite_are_refused() {
         let mut file = LoraFile::from_model(&tuned(), &cfg()).unwrap();
         file.trained.push(("bn.bias".into(), Tensor::from_vec(vec![0.0, 0.0, 0.0, bad, 0.0], [5]).unwrap()));
         let base = plain();
-        let before = state_bits(&base);
-        assert_err_contains(file.apply(&base, LoraBaseCheck::Ignore), "`bn.bias` a NaN or infinite");
-        assert_eq!(state_bits(&base), before);
+        assert_unchanged_err(&base, "`bn.bias` a NaN or infinite", || {
+            file.apply(&base, LoraBaseCheck::Ignore)
+        });
         // A run that went wrong can write its file, but nobody can read it.
         file.save(dir.join("a.folo")).unwrap();
         assert_err_contains(LoraFile::open(dir.join("a.folo")), "`bn.bias` a NaN or infinite");
@@ -318,8 +318,7 @@ fn an_adapter_without_a_fingerprint_cannot_be_checked() {
     file.save(dir.join("a.folo")).unwrap();
     let base = plain();
     let before = state_bits(&base);
-    assert_err_contains(load_lora_adapters(dir.join("a.folo"), &base), "cannot be checked");
-    assert_eq!(state_bits(&base), before);
+    assert_unchanged_err(&base, "cannot be checked", || load_lora_adapters(dir.join("a.folo"), &base));
     LoraFile::open(dir.join("a.folo")).unwrap().apply(&base, LoraBaseCheck::Ignore).unwrap();
     assert!(state_bits(&base) != before);
 }
@@ -349,9 +348,7 @@ fn a_model_that_is_one_layer_has_names_without_a_path() {
         let want = tuned.forward(&x).unwrap();
         let path = dir.join("a.folo");
         save_lora_adapters(&path, &*tuned, &cfg()).unwrap();
-        let names: Vec<String> =
-            FoloFile::open(&path).unwrap().tensor_infos().iter().map(|t| t.name.clone()).collect();
-        assert_eq!(names, ["lora_a", "lora_b"]);
+        assert_eq!(file_names(&path), ["lora_a", "lora_b"]);
         assert_eq!(load_lora_adapters(&path, &*plain).unwrap().merged, [""]);
         close_tol(&plain.forward(&x).unwrap(), &want, 2e-6, 2e-5, "merged");
         assert_eq!(load_lora_adapters(&path, &*other).unwrap().loaded, [""]);
@@ -390,7 +387,7 @@ fn base_and_adapter_rebuild_the_trained_model_exactly() {
     l.write_weights().unwrap();
     init::constant_(&net.head.weight, 0.25).unwrap();
     let trained = l.trained_tensors(&net);
-    assert_eq!(trained.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["head.weight", "head.bias"]);
+    assert_eq!(param_names(&trained), ["head.weight", "head.bias"]);
     let file = LoraFile {
         config: l.config().clone(),
         factors: l.factors().clone(),

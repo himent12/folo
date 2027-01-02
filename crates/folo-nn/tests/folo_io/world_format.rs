@@ -12,10 +12,10 @@ use folo_test_support::TestDir;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::checkpoint::{Run, build_opt, default_sched, snapshot, train_steps_shape, with_parts};
+use crate::checkpoint::{Run, build_opt, snapshot, train_steps_shape, with_parts};
 use crate::{
     TensorModule, assert_max_diff, assert_snapshots_eq, bits, classes, meta, net, parse_independently,
-    perturb, state_bits,
+    perturb, safetensors_bytes, state_bits,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -47,14 +47,8 @@ fn new_world_run(kind: OptimKind, seed: u64) -> Run {
     let model = world_net(4, &mut Rng::seed(seed));
     let ema = ModelEma::new(world_net(4, &mut Rng::seed(seed + 100)), &model).unwrap();
     let opt = build_opt(kind, &model, MuSgdWeights::default(), false);
-    Run {
-        acc: GradAccumulator::new(&model.parameters()),
-        model,
-        opt,
-        sched: default_sched(),
-        ema,
-        rng: RngState { seed, streams: [("data".into(), Rng::seed(seed ^ 0x5eed))].into() },
-    }
+    let params = model.parameters();
+    Run::build(model, ema, opt, &params, seed, 0x5eed)
 }
 
 fn step_world(r: &mut Run, steps: usize) {
@@ -125,13 +119,12 @@ fn detection_byte_identity_and_custom_metadata_validation() {
     let fm = FileMetadata::from(valid.clone());
     save_weights_any(&path, &fm, &world_net(4, &mut Rng::seed(1))).unwrap();
     let bytes = std::fs::read(&path).unwrap();
-    let mut malformed = Vec::new();
     let bad_meta = BTreeMap::from([
         ("folo.format".into(), "1".into()),
         ("folo.task".into(), "world".into()),
         ("folo.kind".into(), "weights".into()),
     ]);
-    safetensors::write(&mut malformed, Some(&bad_meta), &[("w".into(), Tensor::zeros([1]))]).unwrap();
+    let malformed = safetensors_bytes(Some(&bad_meta), &[("w".into(), Tensor::zeros([1]))]);
     for err in [
         ModelFile::open(&path).err().unwrap(),
         ModelFile::from_bytes(bytes.clone()).err().unwrap(),
@@ -212,18 +205,19 @@ fn detection_byte_identity_and_custom_metadata_validation() {
 
     let mut ck = world_meta(FileKind::Checkpoint);
     ck.version = Some("0.0.1".into());
-    for k in [
-        "folo.train",
-        "folo.optim",
-        "folo.sched",
-        "folo.ema",
-        "folo.rng",
-        "folo.epoch",
-        "folo.best",
-        "folo.amp",
-    ] {
-        ck.extra.insert(k.into(), "1".into());
-    }
+    ck.extra.extend(
+        [
+            "folo.train",
+            "folo.optim",
+            "folo.sched",
+            "folo.ema",
+            "folo.rng",
+            "folo.epoch",
+            "folo.best",
+            "folo.amp",
+        ]
+        .map(|k| (k.into(), "1".into())),
+    );
     let w = ck.for_weights();
     assert_eq!(
         (w.kind, w.version.as_deref(), w.extra.get("folo.world_fps").map(String::as_str), &w.metrics),
@@ -248,10 +242,7 @@ fn world_weights_export_import_and_guards() {
 
     let raw = parse_independently(&std::fs::read(&path).unwrap());
     let md = raw.header["__metadata__"].as_object().unwrap();
-    assert_eq!(
-        (&md["folo.task"], &md["folo.dtype"]),
-        (&serde_json::json!("world"), &serde_json::json!("F32"))
-    );
+    assert_eq!((&md["folo.task"], &md["folo.dtype"]), (&json!("world"), &json!("F32")));
     assert!(
         !md.contains_key("folo.classes") && !md.contains_key("folo.imgsz") && !md.contains_key("folo.fused")
     );
@@ -287,9 +278,8 @@ fn world_weights_export_import_and_guards() {
     f16_file.load(&dst_f16, &LoadOptions::strict(Purpose::Training)).unwrap();
 
     // Plain safetensors import.
-    let mut plain_buf = Vec::new();
     let plain_ts: Vec<_> = src.named_tensors().into_iter().map(|t| (t.name, t.tensor)).collect();
-    safetensors::write(&mut plain_buf, None, &plain_ts).unwrap();
+    let plain_buf = safetensors_bytes(None, &plain_ts);
     assert!(FoloFile::from_bytes(plain_buf.clone()).is_err());
     let dst_imp = world_net(4, &mut Rng::seed(303));
     FoloFile::import(plain_buf.clone(), fm.clone()).unwrap().load_for_inference(&dst_imp).unwrap();

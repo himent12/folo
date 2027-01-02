@@ -11,7 +11,7 @@ use folo_core::{DType, Shape, Tensor};
 use super::cond::apply_affine;
 use crate::layers::embed::Embedding;
 use crate::layers::simple::Linear;
-use crate::layers::{check_f32_alloc, match_dtype};
+use crate::layers::{check_f32_alloc, match_dtype, mul_checked};
 use crate::module::Forward;
 use crate::{Error, Result};
 
@@ -44,16 +44,10 @@ impl LoopedStepModulator {
             max_steps == 0 || step_dim == 0 || dim == 0,
             "LoopedStepModulator: max_steps ({max_steps}), step_dim ({step_dim}), and dim ({dim}) must be > 0"
         );
-        let out_f = dim
-            .checked_mul(2)
-            .ok_or_else(|| Error::Invalid("LoopedStepModulator: 2 * dim overflow".into()))?;
-        let emb_elems = max_steps
-            .checked_mul(step_dim)
-            .ok_or_else(|| Error::Invalid("LoopedStepModulator: max_steps * step_dim overflow".into()))?;
+        let out_f = mul_checked("LoopedStepModulator", dim, 2, "2 * dim")?;
+        let emb_elems = mul_checked("LoopedStepModulator", max_steps, step_dim, "max_steps * step_dim")?;
         check_f32_alloc("LoopedStepModulator", "step_embed", emb_elems)?;
-        let proj_elems = out_f
-            .checked_mul(step_dim)
-            .ok_or_else(|| Error::Invalid("LoopedStepModulator: 2 * dim * step_dim overflow".into()))?;
+        let proj_elems = mul_checked("LoopedStepModulator", out_f, step_dim, "2 * dim * step_dim")?;
         check_f32_alloc("LoopedStepModulator", "proj", proj_elems)?;
         let step_embed = Embedding::new(max_steps, step_dim, rng)?;
         let proj = Linear::zeros(step_dim, out_f, true)?;

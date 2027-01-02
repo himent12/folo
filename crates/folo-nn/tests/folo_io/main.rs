@@ -18,7 +18,10 @@ use folo_nn::*;
 use folo_test_support::TestFile;
 use serde_json::Value;
 
-pub(crate) use common::{TensorModule, assert_err_contains, assert_max_diff, bits, mk_opt, state_bits};
+pub(crate) use common::{
+    TensorModule, assert_err_contains, assert_max_diff, bits, json_round_trip, mk_opt, safetensors_bytes,
+    state_bits,
+};
 
 pub(crate) fn tmp(name: &str) -> TestFile {
     TestFile::new("nn-tests", name)
@@ -108,9 +111,7 @@ pub(crate) fn le_f32(b: &[u8]) -> Vec<f32> {
 }
 
 pub(crate) fn rewrite(map: &BTreeMap<String, String>, tensors: &[(String, Tensor)]) -> Result<ModelFile> {
-    let mut buf = Vec::new();
-    safetensors::write(&mut buf, Some(map), tensors).unwrap();
-    ModelFile::from_bytes(buf)
+    ModelFile::from_bytes(safetensors_bytes(Some(map), tensors))
 }
 
 pub(crate) fn patch_optim(

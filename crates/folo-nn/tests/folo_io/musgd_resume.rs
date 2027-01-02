@@ -8,8 +8,8 @@ use folo_nn::*;
 use serde_json::{Value, json};
 
 use crate::checkpoint::{
-    Run, assert_resume_exact, boosted_groups, default_sched, new_run, new_run_with, resume_run, save,
-    snapshot, train_steps, with_parts,
+    Run, assert_resume_exact, boosted_groups, new_run, new_run_with, resume_run, save, snapshot, train_steps,
+    with_parts,
 };
 use crate::{
     assert_err_contains, assert_optim_err, assert_snapshots_eq, classes, meta, optim_json, patch_optim,
@@ -134,14 +134,8 @@ fn musgd_weights_and_polar_geo_resume_through_checkpoint() {
         }
         let opt =
             Box::new(MuSgd::with_ortho_and_geo(gs, MuSgdWeights::default(), MuonOrtho::Polar4, geo).unwrap());
-        Run {
-            acc: GradAccumulator::new(&model.parameters()),
-            model,
-            opt,
-            sched: default_sched(),
-            ema,
-            rng: RngState { seed, streams: [("data".into(), Rng::seed(seed ^ 0xda7a))].into() },
-        }
+        let params = model.parameters();
+        Run::build(model, ema, opt, &params, seed, 0xda7a)
     };
 
     assert!(

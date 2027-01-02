@@ -5,10 +5,10 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Result as CoreResult, Tensor};
 
 use super::config_setters;
-use crate::layers::match_dtype;
 use crate::layers::norm::RmsNorm;
 use crate::layers::rope::{RoPE, RoPE2d};
 use crate::layers::simple::Linear;
+use crate::layers::{match_dtype, mul_checked};
 use crate::module::{Forward, Module};
 use crate::{Error, Result};
 
@@ -168,10 +168,7 @@ impl MultiHeadAttentionConfig {
 
     fn resolved_dims(&self) -> Result<(usize, usize)> {
         let hd = check_heads(OP, self.dim, self.num_heads)?;
-        let qkv_out = self
-            .dim
-            .checked_mul(3)
-            .ok_or_else(|| Error::Invalid("MultiHeadAttention: 3 * dim overflow".into()))?;
+        let qkv_out = mul_checked(OP, self.dim, 3, "3 * dim")?;
         Ok((hd, qkv_out))
     }
 }
@@ -347,9 +344,7 @@ impl MultiHeadAttention {
     /// Fallible constructor validating `config`.
     pub fn try_new(config: MultiHeadAttentionConfig, rng: &mut Rng) -> Result<Self> {
         let (hd, qkv_out) = config.resolved_dims()?;
-        let _ = qkv_out
-            .checked_mul(config.dim)
-            .ok_or_else(|| Error::Invalid("MultiHeadAttention: projection weight size overflow".into()))?;
+        let _ = mul_checked(OP, qkv_out, config.dim, "projection weight size")?;
         let (qkv, q_norm, k_norm, out_proj) = init_qkv_and_norms(
             config.dim,
             qkv_out,
@@ -569,9 +564,8 @@ impl WindowAttention {
                 let n_win = b.checked_mul(nh).and_then(|v| v.checked_mul(nw)).ok_or_else(|| {
                     Error::Invalid("MultiHeadAttention::forward_2d_windowed: window count overflow".into())
                 })?;
-                let win_tokens = window.checked_mul(window).ok_or_else(|| {
-                    Error::Invalid("MultiHeadAttention::forward_2d_windowed: window² overflow".into())
-                })?;
+                let win_tokens =
+                    mul_checked("MultiHeadAttention::forward_2d_windowed", window, window, "window²")?;
                 (n_win, win_tokens)
             }
             Self::Differential => (b * nh * nw, window * window),

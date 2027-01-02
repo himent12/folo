@@ -17,7 +17,7 @@ use crate::init;
 use crate::layers::norm::RmsNorm;
 use crate::layers::rope::{RoPE, RoPE2d};
 use crate::layers::simple::Linear;
-use crate::layers::{check_f32_alloc, match_dtype};
+use crate::layers::{check_f32_alloc, match_dtype, mul_checked};
 use crate::module::{Forward, Module, TensorKind};
 use crate::{Error, Result};
 
@@ -111,20 +111,19 @@ impl DiffMultiHeadAttentionConfig {
             self.lambda_init
         );
         invalid_if!(self.qk_head_dim == Some(0), "{OP}: qk_head_dim must be >= 1");
-        let ov = |what: &str| Error::Invalid(format!("{OP}: {what} overflow"));
-        let two_h = self.num_heads.checked_mul(2).ok_or_else(|| ov("2 * num_heads"))?;
+        let two_h = mul_checked(OP, self.num_heads, 2, "2 * num_heads")?;
         invalid_if!(
             self.qk_head_dim.is_none() && !self.dim.is_multiple_of(two_h),
             "{OP}: dim ({}) must be divisible by 2 * num_heads ({two_h}) when qk_head_dim is unset",
             self.dim
         );
         let qk_head_dim = self.qk_head_dim.unwrap_or(self.dim / two_h);
-        let q_dim = two_h.checked_mul(qk_head_dim).ok_or_else(|| ov("q_dim"))?;
+        let q_dim = mul_checked(OP, two_h, qk_head_dim, "q_dim")?;
         let qkv_out = q_dim
             .checked_mul(2)
             .and_then(|v| v.checked_add(self.dim))
-            .ok_or_else(|| ov("qkv projection size"))?;
-        let elems = qkv_out.checked_mul(self.dim).ok_or_else(|| ov("qkv weight size"))?;
+            .ok_or_else(|| Error::Invalid(format!("{OP}: qkv projection size overflow")))?;
+        let elems = mul_checked(OP, qkv_out, self.dim, "qkv weight size")?;
         check_f32_alloc(OP, "qkv weight", elems)?;
         Ok((qk_head_dim, v_head_dim, q_dim, qkv_out))
     }

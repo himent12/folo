@@ -11,7 +11,7 @@ use folo_core::{DType, Shape, Tensor};
 
 use crate::layers::norm::RmsNorm;
 use crate::layers::simple::Linear;
-use crate::layers::{check_f32_alloc, match_dtype};
+use crate::layers::{check_f32_alloc, match_dtype, mul_checked};
 use crate::module::{Forward, Module, TensorKind};
 use crate::{Error, Result};
 
@@ -72,10 +72,6 @@ pub fn sinkhorn_birkhoff(logits: &Tensor, iters: usize) -> Result<Tensor> {
         let correction = u.matmul(&v)?.div(&s.add_scalar(1e-12)?)?;
         Ok(p.add(&correction)?)
     })
-}
-
-fn mul_checked(a: usize, b: usize, msg: &str) -> Result<usize> {
-    a.checked_mul(b).ok_or_else(|| Error::Invalid(format!("{OP}: {msg} overflow")))
 }
 
 fn check_rank(op: &str, x: &Tensor, rank: usize, expected: &str) -> Result<()> {
@@ -141,16 +137,16 @@ impl ManifoldHyperConnectConfig {
         invalid_if!(self.num_streams == 0, "{OP}: num_streams must be >= 1");
         invalid_if!(self.sinkhorn_iters == 0, "{OP}: sinkhorn_iters must be >= 1");
         invalid_if!(!self.diag_init.is_finite(), "{OP}: diag_init must be finite, got {}", self.diag_init);
-        let n2 = mul_checked(self.num_streams, self.num_streams, "num_streams²")?;
+        let n2 = mul_checked(OP, self.num_streams, self.num_streams, "num_streams²")?;
         check_f32_alloc(OP, "res_bias", n2)?;
         let out_dim = n2
-            .checked_add(mul_checked(self.num_streams, 2, "2 * num_streams")?)
+            .checked_add(mul_checked(OP, self.num_streams, 2, "2 * num_streams")?)
             .ok_or_else(|| Error::Invalid(format!("{OP}: routing projection size overflow")))?;
         if let Some(fd) = self.feature_dim {
             invalid_if!(fd == 0, "{OP}: feature_dim must be >= 1");
-            let in_dim = mul_checked(self.num_streams, fd, "num_streams * feature_dim")?;
+            let in_dim = mul_checked(OP, self.num_streams, fd, "num_streams * feature_dim")?;
             check_f32_alloc(OP, "dyn.norm", in_dim)?;
-            check_f32_alloc(OP, "dyn.proj", mul_checked(out_dim, in_dim, "dynamic router weight size")?)?;
+            check_f32_alloc(OP, "dyn.proj", mul_checked(OP, out_dim, in_dim, "dynamic router weight size")?)?;
         }
         Ok(())
     }

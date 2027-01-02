@@ -185,9 +185,7 @@ fn dense_load_matches_tensor_decode_in_views() {
         let mut md = meta(FileKind::Weights, 1);
         md.dtype = dtype;
         let [rows, cols] = [tensor.dims()[0], tensor.dims()[1]];
-        let mut bytes = Vec::new();
-        safetensors::write(&mut bytes, Some(&md.to_map()), &[("weight".into(), tensor)]).unwrap();
-        let file = ModelFile::from_bytes(bytes).unwrap();
+        let file = rewrite(&md.to_map(), &[("weight".into(), tensor)]).unwrap();
         let decoded = file.tensor("weight").unwrap();
         for dst in [DType::F32, DType::F16] {
             if dst == DType::F16 && dtype == FloatDType::F32 {

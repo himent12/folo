@@ -14,18 +14,14 @@ use serde::{Deserialize, Serialize};
 
 mod common;
 use common::{
-    assert_all_finite, assert_world_weights_round_trip, bits, causal_mask, check_amp_fwd_bwd,
-    check_gpu_fwd_bwd_parity, clone_to_gpu, close_rel as close, copy_module, f32s, gc, gpu, no_grad_run,
-    padded_last_row_mask, param_names as group_names, randn, t_f32, t_i64, to_dev, to_gpu_leaf,
+    assert_all_finite, assert_all_zero, assert_world_weights_round_trip, bits, causal_mask,
+    check_amp_fwd_bwd, check_gpu_fwd_bwd_parity, clone_to_gpu, close_rel as close, copy_module, f32s, gc,
+    gpu, no_grad_run, padded_last_row_mask, param_names as group_names, randn, t_f32, t_i64, to_dev,
+    to_gpu_leaf, weighted_bwd,
 };
 
 fn l2_norm(t: &Tensor) -> f64 {
     f32s(t).iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt()
-}
-
-#[track_caller]
-fn assert_all_zero(t: &Tensor, label: &str) {
-    assert!(f32s(t).iter().all(|&v| v == 0.0), "{label}: expected exact 0");
 }
 
 fn eye_mat(n: usize) -> Tensor {
@@ -95,18 +91,18 @@ fn sinkhorn_birkhoff_properties_conservation_and_grad_check() {
     // On extreme ±500 logits where off-diagonal f32 exponentials underflow to 0, Sinkhorn converges at
     // O(1/t) on the support boundary: verify finiteness, spectral norm <= 1, and monotonic tightening.
     let extreme = t_f32(&[500.0, -500.0, 0.0, 100.0, 100.0, -50.0, -20.0, 400.0, 10.0], [3, 3]);
-    assert_birkhoff(&sinkhorn_birkhoff(&extreme, 40).unwrap(), 2e-2, "extreme-40");
-    assert_birkhoff(&sinkhorn_birkhoff(&extreme, 80).unwrap(), 1e-2, "extreme-80");
     let wide = t_f32(&[8.0, -8.0, 0.0, 4.0, 4.0, -2.0, -1.0, 6.0, 1.0], [3, 3]);
-    assert_birkhoff(&sinkhorn_birkhoff(&wide, 40).unwrap(), 1e-5, "wide");
+    for (t, iters, tol, tag) in [
+        (&extreme, 40, 2e-2, "extreme-40"),
+        (&extreme, 80, 1e-2, "extreme-80"),
+        (&wide, 40, 1e-5, "wide"),
+        (&Tensor::zeros([4, 4]), DEFAULT_SINKHORN_ITERS, 1e-5, "zeros"),
+    ] {
+        assert_birkhoff(&sinkhorn_birkhoff(t, iters).unwrap(), tol, tag);
+    }
     let p_col = sinkhorn_birkhoff(&t_f32(&[500.0, -500.0, 500.0, -500.0], [2, 2]), 2).unwrap();
     assert_birkhoff(&p_col, 1e-5, "col_underflow");
     close(&p_col, &Tensor::full([2, 2], 0.5), 1e-5, "col_underflow uniform");
-    assert_birkhoff(
-        &sinkhorn_birkhoff(&Tensor::zeros([4, 4]), DEFAULT_SINKHORN_ITERS).unwrap(),
-        1e-5,
-        "zeros",
-    );
 
     // Large logit offset does not cancel in f32 log_softmax (iters = 1 gives exact 0.5 uniform).
     let p_big = sinkhorn_birkhoff(&t_f32(&[1e8, 1e8, 0.0, 0.0], [2, 2]), 1).unwrap();
@@ -619,13 +615,7 @@ fn looped_step_modulator_identity_determinism_and_grad_checks() {
         dmha: DiffMultiHeadAttention,
         lsm: LoopedStepModulator,
     }
-    impl Module for FrontierBundle {
-        fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-            f("mhc", &self.mhc);
-            f("dmha", &self.dmha);
-            f("lsm", &self.lsm);
-        }
-    }
+    impl_module_children!(FrontierBundle => mhc, dmha, lsm);
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     struct BundleCfg {
         family: String,
@@ -659,10 +649,7 @@ fn gpu_frontier_layers_parity_and_amp() {
     let (lg, wc) = (to_gpu_leaf(&lc, dev), randn(&[2, 4, 4], &mut rng));
     let (pc, pg) = (sinkhorn_birkhoff(&lc, 15).unwrap(), sinkhorn_birkhoff(&lg, 15).unwrap());
     close(&pg, &pc, 1e-4, "gpu sinkhorn");
-    let (glc, glg) = (
-        pc.mul(&wc).unwrap().sum_all().unwrap().backward().unwrap(),
-        pg.mul(&up(&wc)).unwrap().sum_all().unwrap().backward().unwrap(),
-    );
+    let (glc, glg) = (weighted_bwd(&pc, &wc), weighted_bwd(&pg, &up(&wc)));
     close(glg.get(&lg).unwrap(), glc.get(&lc).unwrap(), 1e-3, "gpu sinkhorn grad");
 
     // 2. Dynamic ManifoldHyperConnect GPU forward/backward parity + AMP.
