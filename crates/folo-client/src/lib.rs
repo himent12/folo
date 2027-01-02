@@ -10,6 +10,39 @@ macro_rules! bail_if {
     };
 }
 
+/// Generate thin forwarding or expression-bodied methods/functions without repetitive braces.
+macro_rules! delegate_methods {
+    () => {};
+    (@gen [$($head:tt)*] [$($g:tt)*] > ($($args:tt)*) $(-> $ret:ty)? => $body:expr; $($rest:tt)*) => {
+        $($head)* < $($g)* > ($($args)*) $(-> $ret)? { $body }
+        delegate_methods!($($rest)*);
+    };
+    (@gen [$($head:tt)*] [$($g:tt)*] > ($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } $($rest:tt)*) => {
+        $($head)* < $($g)* > ($($args)*) $(-> $ret)? { $($body)* }
+        delegate_methods!($($rest)*);
+    };
+    (@gen [$($head:tt)*] [$($g:tt)*] >> ($($args:tt)*) $(-> $ret:ty)? => $body:expr; $($rest:tt)*) => {
+        $($head)* < $($g)* > > ($($args)*) $(-> $ret)? { $body }
+        delegate_methods!($($rest)*);
+    };
+    (@gen [$($head:tt)*] [$($g:tt)*] >> ($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } $($rest:tt)*) => {
+        $($head)* < $($g)* > > ($($args)*) $(-> $ret)? { $($body)* }
+        delegate_methods!($($rest)*);
+    };
+    (@gen [$($head:tt)*] [$($g:tt)*] $t:tt $($rest:tt)*) => {
+        delegate_methods!(@gen [$($head)*] [$($g)* $t] $($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis fn $name:ident < $($rest:tt)*) => { delegate_methods!(@gen [$(#[$m])* $vis fn $name] [] $($rest)*); };
+    ($(#[$m:meta])* $vis:vis fn $name:ident($($args:tt)*) $(-> $ret:ty)? => $body:expr; $($rest:tt)*) => {
+        $(#[$m])* $vis fn $name($($args)*) $(-> $ret)? { $body }
+        delegate_methods!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis fn $name:ident($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } $($rest:tt)*) => {
+        $(#[$m])* $vis fn $name($($args)*) $(-> $ret)? { $($body)* }
+        delegate_methods!($($rest)*);
+    };
+}
+
 pub mod sse;
 pub mod transfer;
 pub mod world;
@@ -264,40 +297,17 @@ pub fn encode(s: &str) -> String {
 }
 
 impl Client {
-    /// A client of the server at `base`: 5 s to connect, 10 minutes per request.
-    pub fn new(base: &str) -> Client {
-        Client::with_timeouts(base, Duration::from_secs(5), Duration::from_secs(600))
-    }
-
-    /// [`Client::new`] with custom `connect` and whole-request timeouts.
-    pub fn with_timeouts(base: &str, connect: Duration, request: Duration) -> Client {
-        Self::build(base, connect, request, None)
-    }
-
-    /// [`Client::with_timeouts`] trusting the validated custom CA bundle `ca` instead of the bundled web PKI roots.
-    pub fn with_tls_ca(base: &str, connect: Duration, request: Duration, ca: &TlsCa) -> Client {
-        Self::build(base, connect, request, Some(ca))
-    }
-
-    /// [`Client::with_timeouts`] trusting the PEM root certificate(s) in `ca_pem`.
-    pub fn with_tls_ca_pem(
-        base: &str,
-        connect: Duration,
-        request: Duration,
-        ca_pem: &[u8],
-    ) -> std::result::Result<Client, String> {
-        Ok(Self::build(base, connect, request, Some(&TlsCa::from_pem(ca_pem)?)))
-    }
-
-    /// [`Client::with_tls_ca_pem`] reading the PEM CA bundle from `ca_path`.
-    pub fn with_tls_ca_file(
-        base: &str,
-        connect: Duration,
-        request: Duration,
-        ca_path: &Path,
-    ) -> std::result::Result<Client, String> {
-        let ca = TlsCa::from_file(ca_path).map_err(|e| e.to_string())?;
-        Ok(Self::build(base, connect, request, Some(&ca)))
+    delegate_methods! {
+        /// A client of the server at `base`: 5 s to connect, 10 minutes per request.
+        pub fn new(base: &str) -> Client => Client::with_timeouts(base, Duration::from_secs(5), Duration::from_secs(600));
+        /// [`Client::new`] with custom `connect` and whole-request timeouts.
+        pub fn with_timeouts(base: &str, connect: Duration, request: Duration) -> Client => Self::build(base, connect, request, None);
+        /// [`Client::with_timeouts`] trusting the validated custom CA bundle `ca` instead of the bundled web PKI roots.
+        pub fn with_tls_ca(base: &str, connect: Duration, request: Duration, ca: &TlsCa) -> Client => Self::build(base, connect, request, Some(ca));
+        /// [`Client::with_timeouts`] trusting the PEM root certificate(s) in `ca_pem`.
+        pub fn with_tls_ca_pem(base: &str, connect: Duration, request: Duration, ca_pem: &[u8]) -> std::result::Result<Client, String> => Ok(Self::build(base, connect, request, Some(&TlsCa::from_pem(ca_pem)?)));
+        /// [`Client::with_tls_ca_pem`] reading the PEM CA bundle from `ca_path`.
+        pub fn with_tls_ca_file(base: &str, connect: Duration, request: Duration, ca_path: &Path) -> std::result::Result<Client, String> => Ok(Self::build(base, connect, request, Some(&TlsCa::from_file(ca_path).map_err(|e| e.to_string())?)));
     }
 
     fn build(base: &str, connect: Duration, request: Duration, ca: Option<&TlsCa>) -> Client {
@@ -329,18 +339,14 @@ impl Client {
         self
     }
 
-    /// This client with every request ending by `deadline` (shares the connection pool).
-    pub fn until(&self, deadline: Instant) -> Client {
-        Client { deadline: Some(deadline), ..self.clone() }
-    }
-
-    /// The server's base URL, without a trailing slash.
-    pub fn base(&self) -> &str {
-        &self.base
-    }
-
-    fn url(&self, path: &str) -> String {
-        format!("{}/api{path}", self.base)
+    delegate_methods! {
+        /// This client with every request ending by `deadline` (shares the connection pool).
+        pub fn until(&self, deadline: Instant) -> Client => Client { deadline: Some(deadline), ..self.clone() };
+        /// The server's base URL, without a trailing slash.
+        pub fn base(&self) -> &str => &self.base;
+        fn url(&self, path: &str) -> String => format!("{}/api{path}", self.base);
+        fn make_error(status: Option<StatusCode>, code: &str, message: String, hint: Option<&str>) -> Error => Error { status, error: ApiError { code: code.into(), message, hint: hint.map(str::to_string) } };
+        pub(crate) fn remaining(&self) -> Option<Duration> => self.deadline.map(|d| d.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)));
     }
 
     fn scrub(&self, text: &str) -> String {
@@ -351,14 +357,11 @@ impl Client {
     }
 
     fn check_deadline(&self) -> Result<()> {
-        if self.deadline.is_some_and(|d| Instant::now() >= d) {
-            return Err(self.unreachable("request deadline exceeded"));
-        }
+        bail_if!(
+            self.deadline.is_some_and(|d| Instant::now() >= d),
+            self.unreachable("request deadline exceeded")
+        );
         Ok(())
-    }
-
-    fn make_error(status: Option<StatusCode>, code: &str, message: String, hint: Option<&str>) -> Error {
-        Error { status, error: ApiError { code: code.into(), message, hint: hint.map(str::to_string) } }
     }
 
     fn unreachable(&self, e: impl std::fmt::Display) -> Error {
@@ -394,10 +397,6 @@ impl Client {
             ),
             other => self.unreachable(other),
         }
-    }
-
-    pub(crate) fn remaining(&self) -> Option<Duration> {
-        self.deadline.map(|d| d.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)))
     }
 
     fn auth<B>(&self, request: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
@@ -501,20 +500,13 @@ impl Client {
         Ok((headers, self.parse(&b)?))
     }
 
-    /// `GET /api{path}`, parsed.
-    pub fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
-        self.get_with_headers(path).map(|(_, v)| v)
-    }
-
-    /// `GET /api{path}`, returning response headers and the parsed body.
-    pub fn get_with_headers<T: DeserializeOwned>(&self, path: &str) -> Result<(HeaderMap, T)> {
-        let (headers, b) = self.get_bytes(path)?;
-        Ok((headers, self.parse(&b)?))
-    }
-
-    /// `GET /api{path}` as bytes with the answer's headers (images).
-    pub fn get_bytes(&self, path: &str) -> Result<(HeaderMap, Vec<u8>)> {
-        self.call_no_body(self.agent.get(self.url(path)))
+    delegate_methods! {
+        /// `GET /api{path}`, parsed.
+        pub fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> => self.get_with_headers(path).map(|(_, v)| v);
+        /// `GET /api{path}`, returning response headers and the parsed body.
+        pub fn get_with_headers<T: DeserializeOwned>(&self, path: &str) -> Result<(HeaderMap, T)> => { let (h, b) = self.get_bytes(path)?; Ok((h, self.parse(&b)?)) };
+        /// `GET /api{path}` as bytes with the answer's headers (images).
+        pub fn get_bytes(&self, path: &str) -> Result<(HeaderMap, Vec<u8>)> => self.call_no_body(self.agent.get(self.url(path)));
     }
 
     /// `GET /api{path}` as bytes, refusing any response body larger than `max_bytes` with `413 payload_too_large`
@@ -542,53 +534,23 @@ impl Client {
         Ok((headers, bytes))
     }
 
-    /// `POST /api{path}` with a JSON body, parsed.
-    pub fn post<B: Serialize + ?Sized, T: DeserializeOwned>(&self, path: &str, body: &B) -> Result<T> {
-        self.post_with_headers(path, body).map(|(_, v)| v)
-    }
-
-    /// `POST /api{path}` with a JSON body, returning response headers and the parsed body.
-    pub fn post_with_headers<B: Serialize + ?Sized, T: DeserializeOwned>(
-        &self,
-        path: &str,
-        body: &B,
-    ) -> Result<(HeaderMap, T)> {
-        self.send_json(self.agent.post(self.url(path)), body)
-    }
-
-    /// `POST /api{path}` without a body, parsed.
-    pub fn post_empty<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
-        self.check_deadline()?;
-        let (_, b) = self.finish(self.auth(self.agent.post(self.url(path))).send_empty())?;
-        self.parse(&b)
-    }
-
-    /// `POST /api{path}` with `body` as `content_type` (multipart forms), parsed.
-    pub fn send<T: DeserializeOwned>(&self, path: &str, content_type: &str, body: &[u8]) -> Result<T> {
-        let (_, b) = self.send_with_body(self.agent.post(self.url(path)), content_type, body)?;
-        self.parse(&b)
-    }
-
-    /// `PUT /api{path}` with `body` as `application/octet-stream` (an upload part), parsed.
-    pub fn put<T: DeserializeOwned>(&self, path: &str, body: &[u8]) -> Result<T> {
-        let (_, b) = self.send_with_body(self.agent.put(self.url(path)), "application/octet-stream", body)?;
-        self.parse(&b)
-    }
-
-    /// `PUT /api{path}` with a JSON body, parsed.
-    pub fn put_json<B: Serialize + ?Sized, T: DeserializeOwned>(&self, path: &str, body: &B) -> Result<T> {
-        self.send_json(self.agent.put(self.url(path)), body).map(|(_, v)| v)
-    }
-
-    /// `DELETE /api{path}`.
-    pub fn delete(&self, path: &str) -> Result<()> {
-        self.call_no_body(self.agent.delete(self.url(path))).map(|_| ())
-    }
-
-    /// `DELETE /api{path}` of an endpoint that answers with a body (`DELETE /api/cloud/instances/{id}`), parsed.
-    pub fn delete_json<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
-        let (_, b) = self.call_no_body(self.agent.delete(self.url(path)))?;
-        self.parse(&b)
+    delegate_methods! {
+        /// `POST /api{path}` with a JSON body, parsed.
+        pub fn post<B: Serialize + ?Sized, T: DeserializeOwned>(&self, path: &str, body: &B) -> Result<T> => self.post_with_headers(path, body).map(|(_, v)| v);
+        /// `POST /api{path}` with a JSON body, returning response headers and the parsed body.
+        pub fn post_with_headers<B: Serialize + ?Sized, T: DeserializeOwned>(&self, path: &str, body: &B) -> Result<(HeaderMap, T)> => self.send_json(self.agent.post(self.url(path)), body);
+        /// `POST /api{path}` without a body, parsed.
+        pub fn post_empty<T: DeserializeOwned>(&self, path: &str) -> Result<T> => { self.check_deadline()?; let (_, b) = self.finish(self.auth(self.agent.post(self.url(path))).send_empty())?; self.parse(&b) };
+        /// `POST /api{path}` with `body` as `content_type` (multipart forms), parsed.
+        pub fn send<T: DeserializeOwned>(&self, path: &str, content_type: &str, body: &[u8]) -> Result<T> => { let (_, b) = self.send_with_body(self.agent.post(self.url(path)), content_type, body)?; self.parse(&b) };
+        /// `PUT /api{path}` with `body` as `application/octet-stream` (an upload part), parsed.
+        pub fn put<T: DeserializeOwned>(&self, path: &str, body: &[u8]) -> Result<T> => { let (_, b) = self.send_with_body(self.agent.put(self.url(path)), "application/octet-stream", body)?; self.parse(&b) };
+        /// `PUT /api{path}` with a JSON body, parsed.
+        pub fn put_json<B: Serialize + ?Sized, T: DeserializeOwned>(&self, path: &str, body: &B) -> Result<T> => self.send_json(self.agent.put(self.url(path)), body).map(|(_, v)| v);
+        /// `DELETE /api{path}`.
+        pub fn delete(&self, path: &str) -> Result<()> => self.call_no_body(self.agent.delete(self.url(path))).map(|_| ());
+        /// `DELETE /api{path}` of an endpoint that answers with a body (`DELETE /api/cloud/instances/{id}`), parsed.
+        pub fn delete_json<T: DeserializeOwned>(&self, path: &str) -> Result<T> => { let (_, b) = self.call_no_body(self.agent.delete(self.url(path)))?; self.parse(&b) };
     }
 
     /// `GET /api{path}` for `range` bytes, with `If-Match: etag` when given (`412` if replaced, `416` past EOF).

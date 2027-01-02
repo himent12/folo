@@ -32,11 +32,9 @@ pub struct BoxEdit {
 }
 
 impl BoxEdit {
-    fn edits(&self) -> bool {
-        !(self.remove.is_empty() && self.relabel.is_empty() && self.add.is_empty())
-    }
-    fn coordinates(&self) -> bool {
-        !self.add.is_empty() || self.boxes.as_ref().is_some_and(|b| !b.is_empty())
+    delegate_methods! {
+        fn edits(&self) -> bool { !(self.remove.is_empty() && self.relabel.is_empty() && self.add.is_empty()) }
+        fn coordinates(&self) -> bool { !self.add.is_empty() || self.boxes.as_ref().is_some_and(|b| !b.is_empty()) }
     }
 }
 
@@ -47,83 +45,67 @@ pub struct CreateFailed {
     pub made: Option<String>,
 }
 
-/// `409 label_boxes_changed`: the image's boxes are not those of revision `expect`.
-pub fn boxes_changed(image_id: &str, expect: &str, now: &str) -> Error {
-    Error::new(
-        StatusCode::CONFLICT,
-        "label_boxes_changed",
-        format!("image '{image_id}' has other boxes than revision {expect} (now {now})"),
-    )
-}
-
-fn check_image_id(id: &str) -> Result<(), Error> {
-    crate::tools::ensure_with(!id.is_empty() && id.len() <= MAX_IMAGE_ID && !id.contains(','), || {
-        format!("`{}` is not an image id", crate::tools::short(id, 40))
-    })
-}
-
-fn check_frame(f: [u32; 2], width: u32, height: u32) -> Result<(), Error> {
-    let [fw, fh] = f;
-    if fw == 0 || fh == 0 || fw > 8192 || fh > 8192 || frame(width, height, fw.max(fh)) != f {
-        let example = frame(width, height, DEFAULT_VIEW_SIZE);
-        return Err(invalid_arguments(format!(
-            "size [{fw}, {fh}] does not have the image's shape ({width}x{height}): give the size of the view the \
-             boxes were read on, e.g. [{}, {}]",
-            example[0], example[1]
-        )));
+delegate_methods! {
+    /// `409 label_boxes_changed`: the image's boxes are not those of revision `expect`.
+    pub fn boxes_changed(image_id: &str, expect: &str, now: &str) -> Error {
+        Error::new(StatusCode::CONFLICT, "label_boxes_changed", format!("image '{image_id}' has other boxes than revision {expect} (now {now})"))
     }
-    Ok(())
-}
-
-fn run_key(j: &LabelJob) -> Option<(&str, &str)> {
-    j.run.as_ref().map(|r| (r.id.as_str(), r.started.as_str()))
-}
-
-fn status_result(
-    job: LabelJob,
-    reviewed: Option<u64>,
-    log: Option<&[folo_api::LogLine]>,
-) -> LabelStatusResult {
-    map_fields!(job => LabelStatusResult {
-        id, name, status, classes, counts, usage, dataset_id;
-        reviewed: reviewed,
-        run: job.run.map(Into::into),
-        log: log.map(|l| l.iter().map(compact::log_line).collect()),
-    })
-}
-
-fn validate_class(what: &str, c: u32, classes: u32) -> Result<(), Error> {
-    (c < classes).then_some(()).ok_or_else(|| {
-        invalid_arguments(format!(
-            "{what}: class {c} is not one of the job's {classes} classes (0 to {})",
-            classes.saturating_sub(1)
-        ))
-    })
+    fn check_image_id(id: &str) -> Result<(), Error> {
+        crate::tools::ensure_with(!id.is_empty() && id.len() <= MAX_IMAGE_ID && !id.contains(','), || format!("`{}` is not an image id", crate::tools::short(id, 40)))
+    }
+    fn check_frame(f: [u32; 2], width: u32, height: u32) -> Result<(), Error> {
+        let [fw, fh] = f;
+        if fw == 0 || fh == 0 || fw > 8192 || fh > 8192 || frame(width, height, fw.max(fh)) != f {
+            let ex = frame(width, height, DEFAULT_VIEW_SIZE);
+            return Err(invalid_arguments(format!("size [{fw}, {fh}] does not have the image's shape ({width}x{height}): give the size of the view the boxes were read on, e.g. [{}, {}]", ex[0], ex[1])));
+        }
+        Ok(())
+    }
+    fn run_key(j: &LabelJob) -> Option<(&str, &str)> { j.run.as_ref().map(|r| (r.id.as_str(), r.started.as_str())) }
+    fn status_result(job: LabelJob, reviewed: Option<u64>, log: Option<&[folo_api::LogLine]>) -> LabelStatusResult {
+        map_fields!(job => LabelStatusResult { id, name, status, classes, counts, usage, dataset_id; reviewed: reviewed, run: job.run.map(Into::into), log: log.map(|l| l.iter().map(compact::log_line).collect()) })
+    }
+    fn validate_class(what: &str, c: u32, classes: u32) -> Result<(), Error> {
+        (c < classes).then_some(()).ok_or_else(|| invalid_arguments(format!("{what}: class {c} is not one of the job's {classes} classes (0 to {})", classes.saturating_sub(1))))
+    }
 }
 
 fn parse_new_box(what: &str, p: &PxBox, classes: u32, size: (u32, u32), f: [u32; 2]) -> Result<BBox, Error> {
     validate_class(what, p[0], classes)?;
     let [_, x1, y1, x2, y2] = *p;
-    if x1 >= x2 || y1 >= y2 || x2 > f[0] || y2 > f[1] {
-        return Err(invalid_arguments(format!(
+    bail_if!(
+        x1 >= x2 || y1 >= y2 || x2 > f[0] || y2 > f[1],
+        invalid_arguments(format!(
             "{what}: {p:?} is not [class, x1, y1, x2, y2] with x1 < x2 <= {} and y1 < y2 <= {} (pixels of the {}x{} view)",
             f[0], f[1], f[0], f[1]
-        )));
-    }
+        ))
+    );
     let b = from_view(p, size, f);
-    if b.x2 - b.x1 < 1.0 || b.y2 - b.y1 < 1.0 {
-        return Err(invalid_arguments(format!("{what}: {p:?} is less than a pixel of the image")));
-    }
+    bail_if!(
+        b.x2 - b.x1 < 1.0 || b.y2 - b.y1 < 1.0,
+        invalid_arguments(format!("{what}: {p:?} is less than a pixel of the image"))
+    );
     Ok(b)
 }
 
 impl Labels {
-    /// The job with its review count and its last `log_lines` log lines (`label_status`).
-    pub fn status(&self, id: &str, log_lines: usize) -> Result<LabelStatusResult, Error> {
-        let job = self.job(id)?;
-        let reviewed = self.count(id, Some(LabelImageStatus::Labeled), Some(true))?;
-        let log = if log_lines == 0 { Vec::new() } else { self.logs(id, log_lines)? };
-        Ok(status_result(job, Some(reviewed), Some(&log)))
+    delegate_methods! {
+        /// The job with its review count and its last `log_lines` log lines (`label_status`).
+        pub fn status(&self, id: &str, log_lines: usize) -> Result<LabelStatusResult, Error> {
+            let (job, reviewed) = (self.job(id)?, self.count(id, Some(LabelImageStatus::Labeled), Some(true))?);
+            let log = if log_lines == 0 { Vec::new() } else { self.logs(id, log_lines)? };
+            Ok(status_result(job, Some(reviewed), Some(&log)))
+        }
+        fn count(&self, id: &str, status: Option<LabelImageStatus>, reviewed: Option<bool>) -> Result<u64, Error> {
+            Ok(self.images(id, &LabelImageQuery { status, reviewed, limit: 0, ..Default::default() })?.total)
+        }
+        /// Labeled images of job `id` that are not reviewed.
+        pub fn to_review(&self, id: &str) -> Result<u64, Error> { self.count(id, Some(LabelImageStatus::Labeled), Some(false)) }
+        /// A page of job `id`'s images as summaries (`list_label_images`).
+        pub fn image_page(&self, id: &str, status: Option<LabelImageStatus>, reviewed: Option<bool>, include_boxes: bool, offset: u64, limit: u64) -> Result<(Vec<LabelImageSummary>, u64), Error> {
+            let page = self.images(id, &LabelImageQuery { status, reviewed, offset, limit: limit.min(PAGE), ..Default::default() })?;
+            Ok((page.images.iter().map(|i| compact::image_summary(i, include_boxes)).collect(), page.total))
+        }
     }
 
     /// [`Self::status`] of a job already read, omitting review count/log if a newer run superseded `job`.
@@ -136,20 +118,6 @@ impl Labels {
             (reviewed, log) = (None, None);
         }
         status_result(job, reviewed, log.as_deref())
-    }
-
-    fn count(
-        &self,
-        id: &str,
-        status: Option<LabelImageStatus>,
-        reviewed: Option<bool>,
-    ) -> Result<u64, Error> {
-        Ok(self.images(id, &LabelImageQuery { status, reviewed, limit: 0, ..Default::default() })?.total)
-    }
-
-    /// Labeled images of job `id` that are not reviewed.
-    pub fn to_review(&self, id: &str) -> Result<u64, Error> {
-        self.count(id, Some(LabelImageStatus::Labeled), Some(false))
     }
 
     /// Image `image_id` of job `id` (exact id).
@@ -167,23 +135,6 @@ impl Labels {
                 format!("labeling job '{id}' has no image '{image_id}'"),
             )
         })
-    }
-
-    /// A page of job `id`'s images as summaries (`list_label_images`).
-    pub fn image_page(
-        &self,
-        id: &str,
-        status: Option<LabelImageStatus>,
-        reviewed: Option<bool>,
-        include_boxes: bool,
-        offset: u64,
-        limit: u64,
-    ) -> Result<(Vec<LabelImageSummary>, u64), Error> {
-        let page = self.images(
-            id,
-            &LabelImageQuery { status, reviewed, offset, limit: limit.min(PAGE), ..Default::default() },
-        )?;
-        Ok((page.images.iter().map(|i| compact::image_summary(i, include_boxes)).collect(), page.total))
     }
 
     /// Renders `image_id` (or the next unreviewed labeled image) with numbered boxes and pixel ticks.
@@ -417,42 +368,28 @@ impl Labels {
         Ok(compact::added(&job.id, &adds, adds.last().map_or(0, |a| a.job.counts.images)))
     }
 
-    /// Adds the images of `paths` to job `id`.
-    pub fn add_paths(&self, id: &str, paths: &[String]) -> Result<LabelImagesAddedResult, Error> {
-        let adds = paths.iter().map(|p| self.add_path(id, p)).collect::<Result<Vec<_>, _>>()?;
-        let images = match adds.last() {
-            Some(a) => a.job.counts.images,
-            None => self.job(id)?.counts.images,
-        };
-        Ok(compact::added(id, &adds, images))
-    }
-
-    /// Starts an agent run (`start_labeling`).
-    pub fn start_run(&self, id: &str, req: StartLabeling) -> Result<LabelRunStarted, Error> {
-        Ok((&self.start(id, req)?).into())
-    }
-
-    /// Stops the active run (`stop_labeling`).
-    pub fn stop_run(&self, id: &str) -> Result<LabelJobState, Error> {
-        let job = self.stop(id)?;
-        Ok(LabelJobState { job_id: job.id, status: job.status })
-    }
-
-    /// Writes and registers the dataset of the job's labeled images (`export_label_dataset`).
-    pub fn export(&self, id: &str, req: LabelDatasetRequest) -> Result<LabelDatasetResult, Error> {
-        let d = self.dataset(id, req)?;
-        Ok(
-            map_fields!(d => LabelDatasetResult { name, path; dataset_id: d.id, train: d.splits.train, val: d.splits.val }),
-        )
-    }
-
-    /// The agents as summaries (`folo label agents`).
-    pub fn agent_list(&self) -> Result<LabelAgentsResult, Error> {
-        Ok(LabelAgentsResult { agents: self.agents()?.into_iter().map(compact::agent).collect() })
-    }
-
-    /// The jobs as summaries, newest first (`list_label_jobs`).
-    pub fn job_list(&self) -> Result<Vec<LabelJobSummary>, Error> {
-        Ok(self.jobs()?.into_iter().map(compact::job).collect())
+    delegate_methods! {
+        /// Adds the images of `paths` to job `id`.
+        pub fn add_paths(&self, id: &str, paths: &[String]) -> Result<LabelImagesAddedResult, Error> {
+            let adds = paths.iter().map(|p| self.add_path(id, p)).collect::<Result<Vec<_>, _>>()?;
+            let images = match adds.last() { Some(a) => a.job.counts.images, None => self.job(id)?.counts.images };
+            Ok(compact::added(id, &adds, images))
+        }
+        /// Starts an agent run (`start_labeling`).
+        pub fn start_run(&self, id: &str, req: StartLabeling) -> Result<LabelRunStarted, Error> { Ok((&self.start(id, req)?).into()) }
+        /// Stops the active run (`stop_labeling`).
+        pub fn stop_run(&self, id: &str) -> Result<LabelJobState, Error> {
+            let job = self.stop(id)?;
+            Ok(LabelJobState { job_id: job.id, status: job.status })
+        }
+        /// Writes and registers the dataset of the job's labeled images (`export_label_dataset`).
+        pub fn export(&self, id: &str, req: LabelDatasetRequest) -> Result<LabelDatasetResult, Error> {
+            let d = self.dataset(id, req)?;
+            Ok(map_fields!(d => LabelDatasetResult { name, path; dataset_id: d.id, train: d.splits.train, val: d.splits.val }))
+        }
+        /// The agents as summaries (`folo label agents`).
+        pub fn agent_list(&self) -> Result<LabelAgentsResult, Error> { Ok(LabelAgentsResult { agents: self.agents()?.into_iter().map(compact::agent).collect() }) }
+        /// The jobs as summaries, newest first (`list_label_jobs`).
+        pub fn job_list(&self) -> Result<Vec<LabelJobSummary>, Error> { Ok(self.jobs()?.into_iter().map(compact::job).collect()) }
     }
 }

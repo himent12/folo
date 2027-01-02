@@ -84,10 +84,18 @@ pub(super) fn train<T: HeadTask>(args: &TrainArgs, out: Out) -> Result<(), CliEr
     run::train(args, plan, Training::<T> { data, trainer, cfg, skipped: 0 }, out)
 }
 
-fn open<T: HeadTask>(arg: &str) -> Result<LoadedTask<Label<T>>, CliError> {
-    let path = Path::new(arg);
-    let accepted = format!("a YOLO dataset folder with {} labels, or its data.yaml", T::NAME);
-    open_path(path, arg, &accepted, || T::open(path))
+delegate_methods! {
+    fn open<T: HeadTask>(arg: &str) -> Result<LoadedTask<Label<T>>, CliError> { let path = Path::new(arg); let accepted = format!("a YOLO dataset folder with {} labels, or its data.yaml", T::NAME); open_path(path, arg, &accepted, || T::open(path)) }
+    /// The `train` object of `config.json`.
+    fn together(cfg: &TaskTrainConfig, loss: &impl Serialize) -> Value { let mut all = serde_json::to_value(cfg).expect("the settings serialize"); all["loss"] = serde_json::to_value(loss).expect("the settings serialize"); all }
+    /// Applies `--set KEY=VALUE` to the settings and, below `loss.`, to those of the loss.
+    fn apply_sets<L: Serialize + DeserializeOwned>(cfg: TaskTrainConfig, loss: L, sets: &[String]) -> Result<(TaskTrainConfig, L), CliError> { const EXAMPLE: &str = "loss.detect.box_gain=5"; let mut all: Value = setup::apply_sets(together(&cfg, &loss), sets, EXAMPLE)?; let loss = all.as_object_mut().and_then(|o| o.remove("loss")).expect("set above"); let wrong = |e: serde_json::Error| setup::bad_set(format!("--set: {e}"), EXAMPLE); Ok((serde_json::from_value(all).map_err(wrong)?, serde_json::from_value(loss).map_err(wrong)?)) }
+    /// Copies the tensors of `source` that fit to `model`, and returns how many did. Outputs with another meaning stay
+    /// fresh, also when they have the same size: those for the classes when the classes are others, and those that
+    /// [`HeadTask::redefines`] names.
+    fn transfer<T: HeadTask>(source: &T::Model, model: &T::Model) -> folo_vision::Result<usize> { let classes = source.detector().classes() == model.detector().classes(); let same = |name: &str| (classes || !is_class_output(name)) && !T::redefines(source, model, name); setup::copy_fitting(source, model, same) }
+    /// `folo val` of a model of `T`.
+    pub(super) fn evaluate<T: HeadTask>(model: &T::Model, on: &Evaluation<'_>) -> Result<Measured, CliError> { let data = open::<T>(on.data)?; let split = setup::pick(on, [&data.train, &data.val, &data.test], &data.report, |split| split.len())?; let report = model.validate(split, on.imgsz, on.batch).map_err(|e| engine_error("val", e))?; let mut measured = T::measured(report); measured.warnings.extend(setup::other_classes(&data.classes, model.detector().classes())); Ok(measured) }
 }
 
 /// The settings of the flags and of `--set`, checked as for a detector.
@@ -116,26 +124,6 @@ fn settings<T: HeadTask>(args: &TrainArgs) -> Result<(TaskTrainConfig, Loss<T>),
     // The detection trainer knows the range of each setting.
     setup::as_detector_cfg!(&cfg, args.patience).validate().map_err(|e| engine_error("train", e))?;
     Ok((cfg, loss))
-}
-
-/// The `train` object of `config.json`.
-fn together(cfg: &TaskTrainConfig, loss: &impl Serialize) -> Value {
-    let mut all = serde_json::to_value(cfg).expect("the settings serialize");
-    all["loss"] = serde_json::to_value(loss).expect("the settings serialize");
-    all
-}
-
-/// Applies `--set KEY=VALUE` to the settings and, below `loss.`, to those of the loss.
-fn apply_sets<L: Serialize + DeserializeOwned>(
-    cfg: TaskTrainConfig,
-    loss: L,
-    sets: &[String],
-) -> Result<(TaskTrainConfig, L), CliError> {
-    const EXAMPLE: &str = "loss.detect.box_gain=5";
-    let mut all: Value = setup::apply_sets(together(&cfg, &loss), sets, EXAMPLE)?;
-    let loss = all.as_object_mut().and_then(|o| o.remove("loss")).expect("set above");
-    let wrong = |e: serde_json::Error| setup::bad_set(format!("--set: {e}"), EXAMPLE);
-    Ok((serde_json::from_value(all).map_err(wrong)?, serde_json::from_value(loss).map_err(wrong)?))
 }
 
 /// The model for the classes and labels of `data`, on the CPU, with all weights of `start` that fit. Takes `start`, so
@@ -180,15 +168,6 @@ fn build<T: HeadTask>(
     Ok((model, vec![log]))
 }
 
-/// Copies the tensors of `source` that fit to `model`, and returns how many did. Outputs with another meaning stay
-/// fresh, also when they have the same size: those for the classes when the classes are others, and those that
-/// [`HeadTask::redefines`] names.
-fn transfer<T: HeadTask>(source: &T::Model, model: &T::Model) -> folo_vision::Result<usize> {
-    let classes = source.detector().classes() == model.detector().classes();
-    let same = |name: &str| (classes || !is_class_output(name)) && !T::redefines(source, model, name);
-    setup::copy_fitting(source, model, same)
-}
-
 struct Training<T: HeadTask> {
     data: LoadedTask<Label<T>>,
     trainer: TaskTrainer<T::Model>,
@@ -198,8 +177,9 @@ struct Training<T: HeadTask> {
 }
 
 impl<T: HeadTask> Epochs for Training<T> {
-    fn batches(&self) -> usize {
-        self.data.train.len().div_ceil(self.cfg.batch)
+    delegate_methods! {
+        fn batches(&self) -> usize { self.data.train.len().div_ceil(self.cfg.batch) }
+        fn save(&self, path: &Path, metrics: &Value) -> folo_vision::Result<()> { let model = self.trainer.model(); save_weights(path, T::metadata(model)?.into(), metrics, model) }
     }
 
     fn epoch(
@@ -241,21 +221,6 @@ impl<T: HeadTask> Epochs for Training<T> {
         }));
         Ok(Some(Epoch { loss, total, val }))
     }
-
-    fn save(&self, path: &Path, metrics: &Value) -> folo_vision::Result<()> {
-        let model = self.trainer.model();
-        save_weights(path, T::metadata(model)?.into(), metrics, model)
-    }
-}
-
-/// `folo val` of a model of `T`.
-pub(super) fn evaluate<T: HeadTask>(model: &T::Model, on: &Evaluation<'_>) -> Result<Measured, CliError> {
-    let data = open::<T>(on.data)?;
-    let split = setup::pick(on, [&data.train, &data.val, &data.test], &data.report, |split| split.len())?;
-    let report = model.validate(split, on.imgsz, on.batch).map_err(|e| engine_error("val", e))?;
-    let mut measured = T::measured(report);
-    measured.warnings.extend(setup::other_classes(&data.classes, model.detector().classes()));
-    Ok(measured)
 }
 
 /// The names under which a task's own metrics are reported.

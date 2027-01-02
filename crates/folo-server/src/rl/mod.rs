@@ -231,6 +231,9 @@ pub fn to_data_action_space(space: &WorldActionSpace) -> Result<ActionSpace> {
     Ok(data)
 }
 
+/// Shared error message when a latent world model is used without an Omni checkpoint + VAE.
+pub(super) const LATENT_WORLD_ERR: &str = "latent world models require an Omni checkpoint + VAE; register a pixel world model or an Omni model + VAE";
+
 /// Maps an [`RlRunStatus`] onto the shared wire [`RunStatus`] carried by [`StatusEvent`].
 pub fn rl_status_to_run_status(status: RlRunStatus) -> RunStatus {
     match status {

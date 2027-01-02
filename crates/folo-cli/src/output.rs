@@ -26,8 +26,9 @@ pub fn record_path(p: impl AsRef<std::path::Path>) -> String {
     if ok { shown } else { raw.into_owned() }
 }
 
-pub(crate) fn fmt_gib(bytes: u64) -> String {
-    format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
+delegate_methods! {
+    /// Formats a byte count in GiB with one decimal place.
+    pub(crate) fn fmt_gib(bytes: u64) -> String { format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64) }
 }
 
 pub(crate) fn truncate_chars(s: &str, max: usize) -> String {
@@ -64,36 +65,13 @@ impl ExitCode {
     pub const ALL: [ExitCode; 5] =
         [ExitCode::Ok, ExitCode::Runtime, ExitCode::Usage, ExitCode::NotFound, ExitCode::NotImplemented];
 
-    /// Maps an error code (`folo_api::codes`) to its CLI exit code.
-    pub fn of(code: &str) -> ExitCode {
-        match folo_api::codes::exit_code(code) {
-            2 => ExitCode::Usage,
-            3 => ExitCode::NotFound,
-            4 => ExitCode::NotImplemented,
-            _ => ExitCode::Runtime,
-        }
-    }
-
-    /// Short name.
-    pub fn name(self) -> &'static str {
-        match self {
-            ExitCode::Ok => "ok",
-            ExitCode::Runtime => "runtime_error",
-            ExitCode::Usage => "usage_error",
-            ExitCode::NotFound => "not_found",
-            ExitCode::NotImplemented => "not_implemented",
-        }
-    }
-
-    /// What it means.
-    pub fn meaning(self) -> &'static str {
-        match self {
-            ExitCode::Ok => "success",
-            ExitCode::Runtime => "the command ran and failed",
-            ExitCode::Usage => "invalid arguments or flags",
-            ExitCode::NotFound => "a named file, dataset, model or run does not exist",
-            ExitCode::NotImplemented => "the command exists but is not implemented yet",
-        }
+    delegate_methods! {
+        /// Maps an error code (`folo_api::codes`) to its CLI exit code.
+        pub fn of(code: &str) -> ExitCode { match folo_api::codes::exit_code(code) { 2 => ExitCode::Usage, 3 => ExitCode::NotFound, 4 => ExitCode::NotImplemented, _ => ExitCode::Runtime } }
+        /// Short name.
+        pub fn name(self) -> &'static str { match self { ExitCode::Ok => "ok", ExitCode::Runtime => "runtime_error", ExitCode::Usage => "usage_error", ExitCode::NotFound => "not_found", ExitCode::NotImplemented => "not_implemented" } }
+        /// What it means.
+        pub fn meaning(self) -> &'static str { match self { ExitCode::Ok => "success", ExitCode::Runtime => "the command ran and failed", ExitCode::Usage => "invalid arguments or flags", ExitCode::NotFound => "a named file, dataset, model or run does not exist", ExitCode::NotImplemented => "the command exists but is not implemented yet" } }
     }
 }
 
@@ -111,41 +89,25 @@ pub struct CliError {
 }
 
 impl CliError {
-    /// A new error.
-    pub fn new(exit: ExitCode, code: &str, message: impl Into<String>) -> CliError {
-        CliError { exit, code: code.into(), message: message.into(), hint: None }
-    }
-
-    /// Adds a hint.
-    pub fn hint(mut self, hint: impl Into<String>) -> CliError {
-        self.hint = Some(hint.into());
-        self
-    }
-
-    pub(crate) fn opt_hint(mut self, hint: Option<impl Into<String>>) -> CliError {
-        if let Some(h) = hint {
-            self.hint = Some(h.into());
-        }
-        self
-    }
-
-    /// The JSON envelope.
-    pub fn to_json(&self) -> Value {
-        json!({ "error": { "code": self.code, "message": self.message, "hint": self.hint } })
+    delegate_methods! {
+        /// A new error.
+        pub fn new(exit: ExitCode, code: &str, message: impl Into<String>) -> CliError { CliError { exit, code: code.into(), message: message.into(), hint: None } }
+        /// Adds a hint.
+        pub fn hint(mut self, hint: impl Into<String>) -> CliError { self.hint = Some(hint.into()); self }
+        /// Adds an optional hint if present.
+        pub(crate) fn opt_hint(mut self, hint: Option<impl Into<String>>) -> CliError { if let Some(h) = hint { self.hint = Some(h.into()); } self }
+        /// The JSON envelope.
+        pub fn to_json(&self) -> Value { json!({ "error": { "code": self.code, "message": self.message, "hint": self.hint } }) }
     }
 }
 
-pub(crate) fn invalid_config(msg: impl Into<String>) -> CliError {
-    CliError::new(ExitCode::Usage, "invalid_config", msg)
-}
-
-pub(crate) fn usage_err(msg: impl Into<String>) -> CliError {
-    CliError::new(ExitCode::Usage, "usage", msg)
-}
-
-/// Description of the error envelope for `folo describe`.
-pub fn error_shape() -> Value {
-    json!({ "error": { "code": "string (stable, snake_case)", "message": "string", "hint": "string | null" } })
+delegate_methods! {
+    /// Builds an `invalid_config` usage error.
+    pub(crate) fn invalid_config(msg: impl Into<String>) -> CliError { CliError::new(ExitCode::Usage, "invalid_config", msg) }
+    /// Builds a generic `usage` error.
+    pub(crate) fn usage_err(msg: impl Into<String>) -> CliError { CliError::new(ExitCode::Usage, "usage", msg) }
+    /// Description of the error envelope for `folo describe`.
+    pub fn error_shape() -> Value { json!({ "error": { "code": "string (stable, snake_case)", "message": "string", "hint": "string | null" } }) }
 }
 
 /// Where a command writes.
@@ -156,34 +118,19 @@ pub struct Out {
 }
 
 impl Out {
-    /// Human text: stdout normally, stderr in `--json` mode.
-    pub fn human(&self, text: impl AsRef<str>) {
-        if self.json { eprintln!("{}", text.as_ref()) } else { println!("{}", text.as_ref()) }
-    }
-
-    /// Emits several human text lines in order.
-    pub(crate) fn human_lines(&self, lines: impl IntoIterator<Item = impl AsRef<str>>) {
-        for line in lines {
-            self.human(line);
-        }
-    }
-
-    /// Emits one compact JSON line on stdout in `--json` mode (with clean floats).
-    pub fn record<T: Serialize>(&self, value: &T) {
-        let _ = self.try_record(value);
-    }
-
-    /// [`Out::record`] for a value that is already JSON: nothing is copied.
-    pub(crate) fn record_value(&self, value: Value) {
-        let _ = self.try_record_value(value);
-    }
-
-    /// Write and flush a record, allowing streaming producers to notice a closed reader.
-    pub(crate) fn try_record<T: Serialize>(&self, value: &T) -> std::io::Result<()> {
-        if !self.json {
-            return Ok(());
-        }
-        self.try_record_value(serde_json::to_value(value)?)
+    delegate_methods! {
+        /// Human text: stdout normally, stderr in `--json` mode.
+        pub fn human(&self, text: impl AsRef<str>) { if self.json { eprintln!("{}", text.as_ref()) } else { println!("{}", text.as_ref()) } }
+        /// Emits several human text lines in order.
+        pub(crate) fn human_lines(&self, lines: impl IntoIterator<Item = impl AsRef<str>>) { for line in lines { self.human(line); } }
+        /// Emits one compact JSON line on stdout in `--json` mode (with clean floats).
+        pub fn record<T: Serialize>(&self, value: &T) { let _ = self.try_record(value); }
+        /// [`Out::record`] for a value that is already JSON: nothing is copied.
+        pub(crate) fn record_value(&self, value: Value) { let _ = self.try_record_value(value); }
+        /// Write and flush a record, allowing streaming producers to notice a closed reader.
+        pub(crate) fn try_record<T: Serialize>(&self, value: &T) -> std::io::Result<()> { if !self.json { return Ok(()); } self.try_record_value(serde_json::to_value(value)?) }
+        /// Reports an error: JSON envelope on stdout in `--json` mode, human text on stderr always.
+        pub fn error(&self, e: &CliError) { self.record(&e.to_json()); eprintln!("error: {}", e.message); if let Some(h) = &e.hint { eprintln!("  hint: {h}"); } }
     }
 
     /// Clean and emit an owned JSON record in place, including large arrays of predictions.
@@ -198,15 +145,6 @@ impl Out {
             stdout.flush()?;
         }
         Ok(())
-    }
-
-    /// Reports an error: JSON envelope on stdout in `--json` mode, human text on stderr always.
-    pub fn error(&self, e: &CliError) {
-        self.record(&e.to_json());
-        eprintln!("error: {}", e.message);
-        if let Some(h) = &e.hint {
-            eprintln!("  hint: {h}");
-        }
     }
 }
 

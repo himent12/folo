@@ -49,22 +49,42 @@ pub(super) struct InspectedWorld {
     pub(super) test: InspectedSplit,
 }
 
-fn invalid_dataset_err(path: &Path, msg: impl std::fmt::Display) -> Error {
-    invalid_dataset(format!("invalid world dataset {}: {msg}", folo_api::json::path(path)))
-        .hint("verify `world.yaml`, shard files, and episode folders")
-}
-
-fn open_regular(
-    policy: &PathPolicy,
-    path: &Path,
-    not_reg_msg: impl std::fmt::Display,
-) -> Result<std::fs::File, Error> {
-    match policy.open_confined_file(path, None)? {
-        ConfinedFile::File(f, _) => Ok(f),
-        ConfinedFile::NotRegularFile(_) => Err(invalid_dataset_err(path, not_reg_msg)),
+delegate_methods! {
+    fn invalid_dataset_err(path: &Path, msg: impl std::fmt::Display) -> Error {
+        invalid_dataset(format!("invalid world dataset {}: {msg}", folo_api::json::path(path))).hint("verify `world.yaml`, shard files, and episode folders")
+    }
+    fn open_regular(policy: &PathPolicy, path: &Path, not_reg_msg: impl std::fmt::Display) -> Result<std::fs::File, Error> {
+        match policy.open_confined_file(path, None)? { ConfinedFile::File(f, _) => Ok(f), ConfinedFile::NotRegularFile(_) => Err(invalid_dataset_err(path, not_reg_msg)) }
+    }
+    fn is_image_path(path: &Path) -> bool {
+        path.extension().and_then(|s| s.to_str()).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp"))
+    }
+    fn sorted_dir_paths(dir: &Path, keep: impl Fn(&Path) -> bool) -> Result<Vec<PathBuf>, Error> {
+        let mut out: Vec<PathBuf> = std::fs::read_dir(dir).map_err(|e| map_world_data_err(dir, DataError::Io { path: dir.to_path_buf(), source: e }))?.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| keep(p)).collect();
+        out.sort();
+        Ok(out)
+    }
+    fn read_exact_at(file: &mut std::fs::File, off: u64, buf: &mut [u8], io_map: &impl Fn(std::io::Error) -> Error) -> Result<(), Error> {
+        file.seek(SeekFrom::Start(off)).map_err(io_map)?;
+        file.read_exact(buf).map_err(io_map)
+    }
+    fn read_u32_le(buf: &[u8], off: usize) -> Result<u32, DataError> {
+        let slice = buf.get(off..off + 4).ok_or_else(|| DataError::Format(format!("truncated u32 at offset {off}")))?;
+        Ok(u32::from_le_bytes(slice.try_into().expect("4 bytes")))
+    }
+    fn align_up(v: usize, align: usize) -> Result<usize, DataError> {
+        let mask = align - 1;
+        v.checked_add(mask).map(|x| x & !mask).ok_or_else(|| DataError::Format("alignment overflow".into()))
+    }
+    fn check_discrete_val(ep_id: &str, step: usize, a: u32, max_a: usize, errors: &mut Vec<String>) {
+        if (a as usize) >= max_a && errors.len() < MAX_REPORTED_ACTION_ERRORS { errors.push(format!("episode `{ep_id}` step {step}: discrete action {a} out of range [0, {max_a})")); }
+    }
+    fn check_continuous_val(ep_id: &str, step: usize, d: usize, v: f32, lo: f32, hi: f32, errors: &mut Vec<String>) {
+        if (!v.is_finite() || v < lo || v > hi) && errors.len() < MAX_REPORTED_ACTION_ERRORS { errors.push(format!("episode `{ep_id}` step {step} dim {d}: continuous action {v} outside [{lo}, {hi}]")); }
     }
 }
 
+/// Maps a [`DataError`] encountered while inspecting a world dataset into an MCP [`Error`].
 pub(super) fn map_world_data_err(path: &Path, err: DataError) -> Error {
     let shown = folo_api::json::path(path);
     if err.to_string().contains(folo_data::guard::DENIED) {
@@ -105,99 +125,46 @@ fn read_bounded_bytes(file: &mut std::fs::File, path: &Path, max_bytes: u64) -> 
     Ok(buf)
 }
 
-fn is_image_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp"))
-}
-
-fn sorted_dir_paths(dir: &Path, keep: impl Fn(&Path) -> bool) -> Result<Vec<PathBuf>, Error> {
-    let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
-        .map_err(|e| map_world_data_err(dir, DataError::Io { path: dir.to_path_buf(), source: e }))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| keep(p))
-        .collect();
-    out.sort();
-    Ok(out)
-}
-
-fn read_exact_at(
-    file: &mut std::fs::File,
-    off: u64,
-    buf: &mut [u8],
-    io_map: &impl Fn(std::io::Error) -> Error,
-) -> Result<(), Error> {
-    file.seek(SeekFrom::Start(off)).map_err(io_map)?;
-    file.read_exact(buf).map_err(io_map)
-}
-
-fn read_u32_le(buf: &[u8], off: usize) -> Result<u32, DataError> {
-    let slice =
-        buf.get(off..off + 4).ok_or_else(|| DataError::Format(format!("truncated u32 at offset {off}")))?;
-    Ok(u32::from_le_bytes(slice.try_into().expect("4 bytes")))
-}
-
-fn align_up(v: usize, align: usize) -> Result<usize, DataError> {
-    let mask = align - 1;
-    v.checked_add(mask).map(|x| x & !mask).ok_or_else(|| DataError::Format("alignment overflow".into()))
-}
-
 fn validate_shard_header(hdr: &FepHeader, manifest: &WorldManifest, path: &Path) -> Result<(), DataError> {
-    let err = |msg: String| Err(DataError::Format(format!("shard {} {msg}", folo_api::json::path(path))));
-    if hdr.continuous_actions != manifest.action_space.is_continuous() {
-        return err("action kind disagrees with world.yaml action_space".into());
-    }
-    if hdr.action_dim as usize != manifest.action_space.size() {
-        return err(format!(
+    let err = |msg: String| DataError::Format(format!("shard {} {msg}", folo_api::json::path(path)));
+    bail_if!(
+        hdr.continuous_actions != manifest.action_space.is_continuous(),
+        err("action kind disagrees with world.yaml action_space".into())
+    );
+    bail_if!(
+        hdr.action_dim as usize != manifest.action_space.size(),
+        err(format!(
             "action_dim={} disagrees with world.yaml action_space size {}",
             hdr.action_dim,
             manifest.action_space.size()
-        ));
-    }
-    if hdr.codec != manifest.codec {
-        return err(format!("codec {:?} disagrees with world.yaml codec {:?}", hdr.codec, manifest.codec));
-    }
-    if [hdr.width, hdr.height] != manifest.resolution {
-        return err(format!(
+        ))
+    );
+    bail_if!(
+        hdr.codec != manifest.codec,
+        err(format!("codec {:?} disagrees with world.yaml codec {:?}", hdr.codec, manifest.codec))
+    );
+    bail_if!(
+        [hdr.width, hdr.height] != manifest.resolution,
+        err(format!(
             "resolution {}x{} disagrees with world.yaml {}x{}",
             hdr.width, hdr.height, manifest.resolution[0], manifest.resolution[1]
-        ));
-    }
-    if hdr.has_rewards != manifest.has_rewards {
-        return err(format!(
+        ))
+    );
+    bail_if!(
+        hdr.has_rewards != manifest.has_rewards,
+        err(format!(
             "has_rewards={} disagrees with world.yaml has_rewards={}",
             hdr.has_rewards, manifest.has_rewards
-        ));
-    }
-    if hdr.has_dones != manifest.has_dones {
-        return err(format!(
+        ))
+    );
+    bail_if!(
+        hdr.has_dones != manifest.has_dones,
+        err(format!(
             "has_dones={} disagrees with world.yaml has_dones={}",
             hdr.has_dones, manifest.has_dones
-        ));
-    }
+        ))
+    );
     Ok(())
-}
-
-fn check_discrete_val(ep_id: &str, step: usize, a: u32, max_a: usize, errors: &mut Vec<String>) {
-    if (a as usize) >= max_a && errors.len() < MAX_REPORTED_ACTION_ERRORS {
-        errors.push(format!("episode `{ep_id}` step {step}: discrete action {a} out of range [0, {max_a})"));
-    }
-}
-
-fn check_continuous_val(
-    ep_id: &str,
-    step: usize,
-    d: usize,
-    v: f32,
-    lo: f32,
-    hi: f32,
-    errors: &mut Vec<String>,
-) {
-    if (!v.is_finite() || v < lo || v > hi) && errors.len() < MAX_REPORTED_ACTION_ERRORS {
-        errors.push(format!(
-            "episode `{ep_id}` step {step} dim {d}: continuous action {v} outside [{lo}, {hi}]"
-        ));
-    }
 }
 
 fn validate_recorded_actions(

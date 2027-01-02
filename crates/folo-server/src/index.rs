@@ -110,17 +110,8 @@ enum Probe {
 }
 
 impl Probe {
-    fn of(p: &Path, exclude: &[PathBuf]) -> Probe {
-        if excluded(p, exclude) || !links::guard_allows_probe(p) {
-            Probe::Skipped
-        } else {
-            match std::fs::metadata(p) {
-                Ok(md) if md.is_dir() => Probe::Dir,
-                Ok(md) if md.is_file() => Probe::File { len: md.len(), mtime: mtime_nanos(&md) },
-                Ok(_) => Probe::Other,
-                Err(_) => Probe::Unreadable,
-            }
-        }
+    delegate_methods! {
+        fn of(p: &Path, exclude: &[PathBuf]) -> Probe => if excluded(p, exclude) || !links::guard_allows_probe(p) { Probe::Skipped } else { match std::fs::metadata(p) { Ok(md) if md.is_dir() => Probe::Dir, Ok(md) if md.is_file() => Probe::File { len: md.len(), mtime: mtime_nanos(&md) }, Ok(_) => Probe::Other, Err(_) => Probe::Unreadable } };
     }
 }
 
@@ -137,10 +128,8 @@ struct Walk<'a> {
 }
 
 impl Walk<'_> {
-    fn feed(&mut self, data: &[u8]) {
-        for &b in data {
-            self.hash = (self.hash ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
-        }
+    delegate_methods! {
+        fn feed(&mut self, data: &[u8]) { for &b in data { self.hash = (self.hash ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3); } }
     }
 
     /// Probes `paths` (entries of one folder), in their order. This is nearly all of a fingerprint's time: one or two
@@ -197,18 +186,8 @@ impl Walk<'_> {
     }
 }
 
-fn excluded(p: &Path, exclude: &[PathBuf]) -> bool {
-    let p = lexical(p);
-    exclude.iter().any(|x| {
-        p.starts_with(x)
-            || x.parent().zip(x.file_name()).is_some_and(|(dir, name)| {
-                let prefix = format!(".{}.", name.to_string_lossy());
-                p.parent() == Some(dir)
-                    && p.file_name()
-                        .map(|n| n.to_string_lossy())
-                        .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".tmp"))
-            })
-    })
+delegate_methods! {
+    fn excluded(p: &Path, exclude: &[PathBuf]) -> bool { let p = lexical(p); exclude.iter().any(|x| p.starts_with(x) || x.parent().zip(x.file_name()).is_some_and(|(dir, name)| { let prefix = format!(".{}.", name.to_string_lossy()); p.parent() == Some(dir) && p.file_name().map(|n| n.to_string_lossy()).is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".tmp")) })) }
 }
 
 /// One image of an [`Index`].
@@ -258,17 +237,9 @@ pub struct Index {
 use crate::runs::data_format;
 use crate::world::from_data_split as api_split;
 
-/// The API stats object of `folo-data` statistics.
-pub fn api_stats(s: folo_data::DatasetStats) -> DatasetStats {
-    let hist = |h: folo_data::Histogram| Histogram { edges: h.edges, counts: h.counts };
-    DatasetStats {
-        boxes: s.boxes,
-        empty_images: s.empty_images,
-        broken_labels: s.broken_labels,
-        class_counts: s.class_counts,
-        box_size_hist: hist(s.box_size_hist),
-        boxes_per_image_hist: hist(s.boxes_per_image_hist),
-    }
+delegate_methods! {
+    /// The API stats object of `folo-data` statistics.
+    pub fn api_stats(s: folo_data::DatasetStats) -> DatasetStats { let hist = |h: folo_data::Histogram| Histogram { edges: h.edges, counts: h.counts }; DatasetStats { boxes: s.boxes, empty_images: s.empty_images, broken_labels: s.broken_labels, class_counts: s.class_counts, box_size_hist: hist(s.box_size_hist), boxes_per_image_hist: hist(s.boxes_per_image_hist) } }
 }
 
 /// Maps a `folo-data` error on dataset `path` to the API's error codes.
@@ -446,6 +417,12 @@ delegate_methods! {
     pub(crate) fn resolve_abs(p: &Path) -> PathBuf => resolve_dotdot(&std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()));
     pub(crate) fn resolve_input_path(path: &str) -> PathBuf => resolve_abs(Path::new(path));
     fn add_watch_dir(dirs: &mut Vec<PathBuf>, d: PathBuf) => if !dirs.iter().any(|w| d.starts_with(w)) { dirs.retain(|w| !w.starts_with(&d)); dirs.push(d); };
+    fn images_under(dir: &Path, budget: usize) -> usize => walkdir::WalkDir::new(dir).max_depth(4).into_iter().take(budget).filter_map(std::result::Result::ok).filter(|e| e.file_type().is_file() && folo_data::is_image_path(e.path())).count();
+    /// Checks that `path` exists and looks like a dataset without walking it.
+    pub fn preflight(path: &str, format: DatasetFormat) -> Result<()> { let p = resolve_input_path(path); bail_if!(!p.exists(), data_error(folo_data::DataError::Io { path: p, source: std::io::ErrorKind::NotFound.into() }, path)); folo_data::detect_format(&p, data_format(format)).map(|_| ()).map_err(|e| data_error(e, path)) }
+    /// Cleans surrounding whitespace/quotes from a requested dataset path and requires it to be absolute.
+    pub fn requested_path(raw: &str) -> Result<String> { let t = raw.trim(); let t = ['"', '\''].iter().find_map(|&q| t.strip_prefix(q)?.strip_suffix(q)).unwrap_or(t).trim(); bail_if!(t.is_empty(), Error::invalid_body("path must not be empty")); if !Path::new(t).is_absolute() { let example = if cfg!(windows) { "C:/data/my-dataset" } else { "/data/my-dataset" }; return Err(Error::invalid_body(format!("'{t}' is not a full path")).hint(format!("use the folder's full path on the machine running folo serve, such as {example}"))); } Ok(t.to_string()) }
+    fn watch_dirs(input_path: &Path, base: &Path, ds: &folo_data::LoadedDataset) -> Vec<PathBuf> { let mut dirs = vec![base.to_path_buf()]; add_watch_dir(&mut dirs, resolve_dotdot(&ds.root)); for abs in ds.sources.iter().map(|s| resolve_dotdot(s)).chain(links::diagnostic_watch_paths(input_path, &ds.root, ds.format).iter().map(|s| resolve_abs(s))) { if links::guard_allows_probe(&abs) { add_watch_dir(&mut dirs, abs); } } dirs.sort(); dirs }
 }
 
 fn open_without_waiting(p: &Path) -> std::io::Result<std::fs::File> {
@@ -459,40 +436,6 @@ fn open_without_waiting(p: &Path) -> std::io::Result<std::fs::File> {
         })?);
     }
     open.open(p)
-}
-
-fn images_under(dir: &Path, budget: usize) -> usize {
-    walkdir::WalkDir::new(dir)
-        .max_depth(4)
-        .into_iter()
-        .take(budget)
-        .filter_map(std::result::Result::ok)
-        .filter(|e| e.file_type().is_file() && folo_data::is_image_path(e.path()))
-        .count()
-}
-
-/// Checks that `path` exists and looks like a dataset without walking it.
-pub fn preflight(path: &str, format: DatasetFormat) -> Result<()> {
-    let p = resolve_input_path(path);
-    bail_if!(
-        !p.exists(),
-        data_error(folo_data::DataError::Io { path: p, source: std::io::ErrorKind::NotFound.into() }, path,)
-    );
-    folo_data::detect_format(&p, data_format(format)).map(|_| ()).map_err(|e| data_error(e, path))
-}
-
-/// Cleans surrounding whitespace/quotes from a requested dataset path and requires it to be absolute.
-pub fn requested_path(raw: &str) -> Result<String> {
-    let t = raw.trim();
-    let t = ['"', '\''].iter().find_map(|&q| t.strip_prefix(q)?.strip_suffix(q)).unwrap_or(t).trim();
-    bail_if!(t.is_empty(), Error::invalid_body("path must not be empty"));
-    if !Path::new(t).is_absolute() {
-        let example = if cfg!(windows) { "C:/data/my-dataset" } else { "/data/my-dataset" };
-        return Err(Error::invalid_body(format!("'{t}' is not a full path")).hint(format!(
-            "use the folder's full path on the machine running folo serve, such as {example}"
-        )));
-    }
-    Ok(t.to_string())
 }
 
 /// Derives a default dataset name from `path`, suffixing `-2`, `-3`, ... while `taken` returns true.
@@ -558,22 +501,6 @@ fn resolve_dotdot(p: &Path) -> PathBuf {
         }
         out
     }
-}
-
-fn watch_dirs(input_path: &Path, base: &Path, ds: &folo_data::LoadedDataset) -> Vec<PathBuf> {
-    let mut dirs = vec![base.to_path_buf()];
-    add_watch_dir(&mut dirs, resolve_dotdot(&ds.root));
-    for abs in
-        ds.sources.iter().map(|s| resolve_dotdot(s)).chain(
-            links::diagnostic_watch_paths(input_path, &ds.root, ds.format).iter().map(|s| resolve_abs(s)),
-        )
-    {
-        if links::guard_allows_probe(&abs) {
-            add_watch_dir(&mut dirs, abs);
-        }
-    }
-    dirs.sort();
-    dirs
 }
 
 /// Returns the canonical paths that the dataset at `path` reads its images and labels from.
@@ -708,36 +635,8 @@ impl Index {
         pub fn image_path(&self, image_id: &str) -> Result<PathBuf> => { let im = self.at(image_id)?; Ok(if Path::new(&im.file).is_absolute() { PathBuf::from(&im.file) } else { self.root.join(&im.file) }) };
         /// Size and ground truth of an image.
         pub fn truth(&self, image_id: &str) -> Result<(u32, u32, Vec<BBox>)> => { let im = self.at(image_id)?; Ok((im.width, im.height, im.boxes.clone())) };
-    }
-
-    fn at(&self, image_id: &str) -> Result<&IndexImage> {
-        image_id
-            .parse::<usize>()
-            .ok()
-            .filter(|i| i.to_string() == image_id)
-            .and_then(|i| self.images.get(i))
-            .ok_or_else(|| Error::not_found("image", image_id))
-    }
-
-    fn split_slice(&self, split: Split) -> Option<(usize, &[IndexImage])> {
-        let train = usize::try_from(self.splits.train).ok()?;
-        let val = usize::try_from(self.splits.val).ok()?;
-        let test = usize::try_from(self.splits.test).ok()?;
-        if train.checked_add(val)?.checked_add(test)? != self.images.len() {
-            return None;
-        }
-        let (start, len) = match split {
-            Split::Train => (0, train),
-            Split::Val => (train, val),
-            Split::Test => (train + val, test),
-        };
-        let slice = self.images.get(start..start + len)?;
-        if slice.first().is_some_and(|im| im.split != split)
-            || slice.last().is_some_and(|im| im.split != split)
-        {
-            return None;
-        }
-        Some((start, slice))
+        fn at(&self, image_id: &str) -> Result<&IndexImage> => image_id.parse::<usize>().ok().filter(|i| i.to_string() == image_id).and_then(|i| self.images.get(i)).ok_or_else(|| Error::not_found("image", image_id));
+        fn split_slice(&self, split: Split) -> Option<(usize, &[IndexImage])> { let (train, val, test) = (usize::try_from(self.splits.train).ok()?, usize::try_from(self.splits.val).ok()?, usize::try_from(self.splits.test).ok()?); if train.checked_add(val)?.checked_add(test)? != self.images.len() { return None; } let (start, len) = match split { Split::Train => (0, train), Split::Val => (train, val), Split::Test => (train + val, test) }; let slice = self.images.get(start..start + len)?; if slice.first().is_some_and(|im| im.split != split) || slice.last().is_some_and(|im| im.split != split) { return None; } Some((start, slice)) }
     }
 
     /// Returns a page of images, slicing contiguously when split layout allows.
@@ -782,15 +681,7 @@ impl Index {
 delegate_methods! {
     /// Atomically writes `bytes` to `path` via a sibling temporary file and brief rename retry.
     pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> => crate::util::write_atomic_file(path, bytes, false);
-}
-
-fn content_type(path: &Path) -> &'static str {
-    match path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
-        "png" => "image/png",
-        "bmp" => "image/bmp",
-        "webp" => "image/webp",
-        _ => "image/jpeg",
-    }
+    fn content_type(path: &Path) -> &'static str => match path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str() { "png" => "image/png", "bmp" => "image/bmp", "webp" => "image/webp", _ => "image/jpeg" };
 }
 
 /// Reads an image file or a cached JPEG thumbnail resized to `thumb` on its long side.

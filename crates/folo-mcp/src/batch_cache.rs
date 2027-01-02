@@ -37,44 +37,47 @@ pub(crate) struct BatchImages {
 }
 
 impl BatchImages {
-    /// Adds an image and returns true, or returns false when the images no longer fit into the cache.
-    pub(crate) fn push(&mut self, image: Value) -> bool {
-        self.bytes = self.bytes.saturating_add(estimate_json_bytes(&image));
-        let fits = self.bytes <= self.max_bytes;
-        if fits {
-            self.images.push(image);
+    delegate_methods! {
+        /// Adds an image and returns true, or returns false when the images no longer fit into the cache.
+        pub(crate) fn push(&mut self, image: Value) -> bool {
+            self.bytes = self.bytes.saturating_add(estimate_json_bytes(&image));
+            let fits = self.bytes <= self.max_bytes;
+            if fits { self.images.push(image); }
+            fits
         }
-        fits
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.images.len()
-    }
-
-    pub(crate) fn into_json(self) -> Value {
-        Value::Array(self.images)
+        /// Number of accumulated batch images.
+        pub(crate) fn len(&self) -> usize { self.images.len() }
+        /// Consumes the builder into a JSON array.
+        pub(crate) fn into_json(self) -> Value { Value::Array(self.images) }
     }
 }
 
 impl BatchCache {
-    /// Starts the list of images of a batch.
-    pub(crate) fn images(&self) -> BatchImages {
-        BatchImages { images: Vec::new(), bytes: 0, max_bytes: self.max_bytes }
-    }
-
-    pub(crate) fn new() -> Self {
-        Self::with_limits(MAX_BATCHES, MAX_BATCH_BYTES)
-    }
-
-    pub(crate) fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
-        Self {
-            max_entries,
-            max_bytes,
-            total_bytes: 0,
-            seq: 0,
-            order: VecDeque::new(),
-            entries: HashMap::new(),
+    delegate_methods! {
+        /// Starts the list of images of a batch.
+        pub(crate) fn images(&self) -> BatchImages { BatchImages { images: Vec::new(), bytes: 0, max_bytes: self.max_bytes } }
+        /// Creates a cache with the default limits.
+        pub(crate) fn new() -> Self { Self::with_limits(MAX_BATCHES, MAX_BATCH_BYTES) }
+        /// Creates a cache with explicit entry and byte limits.
+        pub(crate) fn with_limits(max_entries: usize, max_bytes: usize) -> Self { Self { max_entries, max_bytes, total_bytes: 0, seq: 0, order: VecDeque::new(), entries: HashMap::new() } }
+        /// Looks up `id` and promotes it to MRU.
+        pub(crate) fn get(&mut self, id: &str) -> Option<Arc<Value>> { let value = Arc::clone(&self.entries.get(id)?.value); self.promote(id); Some(value) }
+        /// Looks up `id`, distinguishing present, evicted, and never-issued batch ids.
+        pub(crate) fn lookup(&mut self, id: &str) -> BatchLookup {
+            if let Some(v) = self.get(id) { return BatchLookup::Found(v); }
+            if is_issued_batch_id(id, self.seq) { BatchLookup::Evicted } else { BatchLookup::NotFound }
         }
+        fn promote(&mut self, id: &str) {
+            if !self.order.back().is_some_and(|k| k == id) && let Some(pos) = self.order.iter().position(|k| k == id) && let Some(key) = self.order.remove(pos) {
+                self.order.push_back(key);
+            }
+        }
+        /// Number of cached batches.
+        #[cfg(test)] pub(crate) fn len(&self) -> usize { self.entries.len() }
+        /// Total estimated cached bytes.
+        #[cfg(test)] pub(crate) fn total_bytes(&self) -> usize { self.total_bytes }
+        /// Whether `id` is currently cached.
+        #[cfg(test)] pub(crate) fn contains(&self, id: &str) -> bool { self.entries.contains_key(id) }
     }
 
     /// Allocates `pb_<n>`, builds its payload, and inserts it; leaves `seq` and cache untouched if oversized.
@@ -114,49 +117,13 @@ impl BatchCache {
         }
         true
     }
-
-    pub(crate) fn get(&mut self, id: &str) -> Option<Arc<Value>> {
-        let value = Arc::clone(&self.entries.get(id)?.value);
-        self.promote(id);
-        Some(value)
-    }
-
-    pub(crate) fn lookup(&mut self, id: &str) -> BatchLookup {
-        if let Some(v) = self.get(id) {
-            return BatchLookup::Found(v);
-        }
-        if is_issued_batch_id(id, self.seq) { BatchLookup::Evicted } else { BatchLookup::NotFound }
-    }
-
-    fn promote(&mut self, id: &str) {
-        if !self.order.back().is_some_and(|k| k == id)
-            && let Some(pos) = self.order.iter().position(|k| k == id)
-            && let Some(key) = self.order.remove(pos)
-        {
-            self.order.push_back(key);
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
-    }
-    #[cfg(test)]
-    pub(crate) fn total_bytes(&self) -> usize {
-        self.total_bytes
-    }
-    #[cfg(test)]
-    pub(crate) fn contains(&self, id: &str) -> bool {
-        self.entries.contains_key(id)
-    }
 }
 
-fn is_issued_batch_id(id: &str, issued: u64) -> bool {
-    let Some(rest) = id.strip_prefix("pb_") else { return false };
-    !rest.is_empty()
-        && !rest.starts_with('0')
-        && rest.bytes().all(|b| b.is_ascii_digit())
-        && rest.parse::<u64>().is_ok_and(|n| n <= issued)
+delegate_methods! {
+    fn is_issued_batch_id(id: &str, issued: u64) -> bool {
+        let Some(rest) = id.strip_prefix("pb_") else { return false };
+        !rest.is_empty() && !rest.starts_with('0') && rest.bytes().all(|b| b.is_ascii_digit()) && rest.parse::<u64>().is_ok_and(|n| n <= issued)
+    }
 }
 
 fn estimate_json_bytes(v: &Value) -> usize {

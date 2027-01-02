@@ -67,50 +67,46 @@ impl FindTask for Classify {
     const RANKS: bool = true;
     type Found = Ranked;
 
-    fn train(args: &TrainArgs, out: Out) -> Result<(), CliError> {
-        train(args, out)
-    }
-
-    fn predict(
-        model: &FoloClassifier,
-        images: &[Image],
-        size: InputSize,
-        nms: &NmsConfig,
-    ) -> folo_vision::Result<Vec<Vec<Ranked>>> {
-        if images.is_empty() {
-            return Ok(Vec::new());
+    delegate_methods! {
+        fn train(args: &TrainArgs, out: Out) -> Result<(), CliError> { train(args, out) }
+        fn predict(model: &FoloClassifier, images: &[Image], size: InputSize, nms: &NmsConfig) -> folo_vision::Result<Vec<Vec<Ranked>>> {
+            if images.is_empty() { return Ok(Vec::new()); }
+            let squares: Vec<_> = images.iter().map(|image| center_crop(image, size.imgsz)).collect();
+            Ok(model.classify(&fit::input(&squares, size.imgsz, model.device())?)?.into_iter().map(|r| rank(&r.probs, nms.max_det)).collect())
         }
-        let squares: Vec<_> = images.iter().map(|image| center_crop(image, size.imgsz)).collect();
-        let results = model.classify(&fit::input(&squares, size.imgsz, model.device())?)?;
-        Ok(results.into_iter().map(|r| rank(&r.probs, nms.max_det)).collect())
-    }
-
-    fn label(found: &Ranked) -> (u32, f32) {
-        (found.class, found.score)
-    }
-
-    /// The class of an image is nowhere in particular.
-    fn place(_: &Ranked) -> Value {
-        json!({})
-    }
-
-    fn draw(model: &FoloClassifier, canvas: &mut Image, found: &[Ranked]) {
-        let row = |f: &Ranked| draw::Row {
-            name: draw::printable(&class_name(model.classes(), f.class), f.class),
-            value: format!("{:.2}", f.score),
-            bar: f.score,
-            color: class_color(f.class),
-        };
-        draw::list(canvas, &found.iter().map(row).collect::<Vec<_>>());
+        fn label(found: &Ranked) -> (u32, f32) { (found.class, found.score) }
+        /// The class of an image is nowhere in particular.
+        fn place(_: &Ranked) -> Value { json!({}) }
+        fn draw(model: &FoloClassifier, canvas: &mut Image, found: &[Ranked]) {
+            let rows: Vec<_> = found.iter().map(|f| draw::Row { name: draw::printable(&class_name(model.classes(), f.class), f.class), value: format!("{:.2}", f.score), bar: f.score, color: class_color(f.class) }).collect();
+            draw::list(canvas, &rows);
+        }
     }
 }
 
-/// The `k` most likely classes, best first. Equal ones are in the order of their ids.
-fn rank(probs: &[f32], k: usize) -> Vec<Ranked> {
-    let mut all: Vec<_> = (0..).zip(probs).map(|(class, &score)| Ranked { class, score }).collect();
-    all.sort_by(|a, b| b.score.total_cmp(&a.score));
-    all.truncate(k);
-    all
+delegate_methods! {
+    /// The `k` most likely classes, best first. Equal ones are in the order of their ids.
+    fn rank(probs: &[f32], k: usize) -> Vec<Ranked> {
+        let mut all: Vec<_> = (0..).zip(probs).map(|(class, &score)| Ranked { class, score }).collect();
+        all.sort_by(|a, b| b.score.total_cmp(&a.score)); all.truncate(k); all
+    }
+    fn open(arg: &str) -> Result<LoadedClassifyDataset, CliError> {
+        let path = Path::new(arg);
+        open_path(path, arg, "a folder with train/<class>/<image>, and val/ or test/ alike", || open_image_folder(path))
+    }
+    /// The head of a classifier that a run starts from, and the default one for another model or none.
+    fn head_of(source: Option<&Source>) -> ClassifyHeadConfig {
+        serde_json::from_value(source.and_then(|s| s.file.as_custom_metadata()).map(|m| m.config.clone()).unwrap_or_default()).unwrap_or_default()
+    }
+    /// The config of the detector whose backbone the file has. Every model with a detector's backbone will do.
+    fn backbone_config(source: &Source) -> Result<ModelConfig, CliError> {
+        let config = match source.file.file_metadata() {
+            FileMetadata::Detect(meta) => Some(meta.config.clone()),
+            FileMetadata::Custom(meta) if find(meta.task.as_str()).is_some() => serde_json::from_value(meta.config["detector"].clone()).ok(),
+            FileMetadata::Custom(_) => None,
+        };
+        config.ok_or_else(|| source.refuse(Classify::NAME, "a detector or a model that `folo train --task` wrote"))
+    }
 }
 
 /// The settings of a run that only classifiers have.
@@ -172,12 +168,6 @@ fn train(args: &TrainArgs, out: Out) -> Result<(), CliError> {
     run::train(args, plan, Training { trainer, train, val }, out)
 }
 
-fn open(arg: &str) -> Result<LoadedClassifyDataset, CliError> {
-    let path = Path::new(arg);
-    let accepted = "a folder with train/<class>/<image>, and val/ or test/ alike";
-    open_path(path, arg, accepted, || open_image_folder(path))
-}
-
 /// The settings of the flags and of `--set`. `dropout` is the one of the model that the run starts from.
 fn settings(args: &TrainArgs, dropout: f32) -> Result<Settings<Own>, CliError> {
     // These flags have a detector's default.
@@ -191,13 +181,6 @@ fn settings(args: &TrainArgs, dropout: f32) -> Result<Settings<Own>, CliError> {
     let Own { dropout, .. } = settings.task;
     invalid_if!(!(0.0..1.0).contains(&dropout), "dropout must be in [0, 1), got {dropout}");
     Ok(settings)
-}
-
-/// The head of a classifier that a run starts from, and the default one for another model or none.
-fn head_of(source: Option<&Source>) -> ClassifyHeadConfig {
-    let config = source.and_then(|s| s.file.as_custom_metadata()).map(|m| m.config.clone());
-    let config = config.unwrap_or_default();
-    serde_json::from_value(config).unwrap_or_default()
 }
 
 /// A classifier for `classes` on the CPU, with all weights of `source` that fit.
@@ -222,19 +205,6 @@ fn build(
     let loaded = model.transfer_from(&source.file).map_err(nn)?;
     let log = setup::transferred(loaded.loaded.len(), &model, &source.path);
     Ok((model, vec![log]))
-}
-
-/// The config of the detector whose backbone the file has. Every model with a detector's backbone will do.
-fn backbone_config(source: &Source) -> Result<ModelConfig, CliError> {
-    let config = match source.file.file_metadata() {
-        FileMetadata::Detect(meta) => Some(meta.config.clone()),
-        FileMetadata::Custom(meta) if find(meta.task.as_str()).is_some() => {
-            serde_json::from_value(meta.config["detector"].clone()).ok()
-        }
-        FileMetadata::Custom(_) => None,
-    };
-    config
-        .ok_or_else(|| source.refuse(Classify::NAME, "a detector or a model that `folo train --task` wrote"))
 }
 
 struct Training {

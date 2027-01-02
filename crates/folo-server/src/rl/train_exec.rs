@@ -36,7 +36,7 @@ use super::base_models::ResolvedBaseModel;
 use super::envs::RlEnvs;
 use super::policies::{RegisterTrainedPolicy, RlPolicies};
 use super::runs::RlRunEntry;
-use super::{err_invalid_config, from_data_action_space, omni_error};
+use super::{LATENT_WORLD_ERR, err_invalid_config, from_data_action_space, omni_error};
 
 pub(super) const MAX_COLLECT_STEPS: usize = 64;
 pub(super) const EVAL_EPISODES_PER_ENV: usize = 2;
@@ -101,7 +101,6 @@ pub(super) fn execute_rl_run(
     let action_cfg = WorldActionConfig::from_action_space(&action_space)
         .map_err(|e| err_invalid_config(format!("action_space: {e}")))?;
 
-    // Merge classes across base model and all selected environments.
     let mut merged_classes = Vec::new();
     for c in base.model.classes.iter().chain(envs.iter().flat_map(|e| &e.classes)) {
         if !c.trim().is_empty() && !merged_classes.contains(c) {
@@ -113,19 +112,20 @@ pub(super) fn execute_rl_run(
     }
 
     // Phase 1: Prepare base model
-    entry.set_phase(
+    let set_phase = |phase, detail, transfer| entry.set_phase(phase, Some(detail), transfer);
+    set_phase(
         RlRunPhase::PreparingBase,
-        Some(format!("Preparing {} base model '{}'", base.model.kind.as_str(), base.model.name)),
+        format!("Preparing {} base model '{}'", base.model.kind.as_str(), base.model.name),
         None,
     );
     let (prepared, transfer) =
         prepare_base_model(base, &envs, &action_cfg, &merged_classes, device, cfg.seed)?;
-    entry.set_phase(
+    set_phase(
         RlRunPhase::PreparingBase,
-        Some(format!(
+        format!(
             "Prepared {} ({}/{} tensors)",
             base.model.name, transfer.loaded_tensors, transfer.total_tensors
-        )),
+        ),
         Some(transfer),
     );
     if entry.stop_requested() {
@@ -133,9 +133,9 @@ pub(super) fn execute_rl_run(
     }
 
     // Phase 2: Collect initial multi-env episodes
-    entry.set_phase(
+    set_phase(
         RlRunPhase::CollectingEpisodes,
-        Some(format!("Collecting {} episode(s) across {} environment(s)", cfg.episodes_per_env, envs.len())),
+        format!("Collecting {} episode(s) across {} environment(s)", cfg.episodes_per_env, envs.len()),
         None,
     );
     let target_size = match &prepared {
@@ -264,14 +264,9 @@ fn prepare_base_model(
         }
         RlBaseModelKind::World => {
             let wmeta = inspect_world_meta(&base.path).map_err(crate::world::world_error)?;
-            if wmeta.model.latent_space {
-                return Err(err_invalid_config(
-                    "latent world models require an Omni checkpoint + VAE; register a pixel world model or an Omni model + VAE",
-                ));
-            }
+            bail_if!(wmeta.model.latent_space, err_invalid_config(LATENT_WORLD_ERR));
             let scale = omni_scale_for_world(wmeta.model.scale);
-            let w_size =
-                [round_omni_dim(wmeta.model.image_size[0]), round_omni_dim(wmeta.model.image_size[1])];
+            let w_size = wmeta.model.image_size.map(round_omni_dim);
             let mcfg = OmniModelConfig::new(
                 scale,
                 w_size,
@@ -352,13 +347,14 @@ fn prepare_omni(
     let total = if let Some(ac) = &ac {
         let expected_dim =
             OmniActorCriticConfig::feature_dim_for_model_mode(omni.config(), ac.config().feature_mode);
-        if ac.config().feature_dim != expected_dim {
-            return Err(err_invalid_config(format!(
+        bail_if!(
+            ac.config().feature_dim != expected_dim,
+            err_invalid_config(format!(
                 "RL policy '{}' feature_dim ({}) does not match parent Omni model feature_dim ({expected_dim})",
                 base.model.id,
                 ac.config().feature_dim
-            )));
-        }
+            ))
+        );
         ac.named_tensors().len()
     } else {
         omni.named_tensors().len()
@@ -430,12 +426,14 @@ fn collect_initial_dataset(
             }
             let ep_seed = mix_seed(&[seed, env_i as u64, ep_i as u64, 0x4550_5344]);
             let reset = item.env.reset(ep_seed);
-            let mut frames = Vec::with_capacity(max_steps + 1);
+            let (mut frames, mut actions_discrete, mut actions_continuous, mut rewards, mut dones) = (
+                Vec::with_capacity(max_steps + 1),
+                Vec::new(),
+                Vec::new(),
+                Vec::with_capacity(max_steps),
+                Vec::with_capacity(max_steps),
+            );
             frames.push(resize_if_needed(reset.frame, target_size));
-            let mut actions_discrete = Vec::new();
-            let mut actions_continuous = Vec::new();
-            let mut rewards = Vec::with_capacity(max_steps);
-            let mut dones = Vec::with_capacity(max_steps);
 
             let mut held_action = sample_exploration_action(action_space, &mut rng);
             for step in 0..max_steps {
@@ -448,7 +446,7 @@ fn collect_initial_dataset(
                     Action::Discrete(idx) => actions_discrete.push(*idx),
                     Action::Continuous(vals) => actions_continuous.extend_from_slice(vals),
                 }
-                rewards.push(if out.reward.is_finite() { out.reward } else { 0.0 });
+                rewards.push(finite_or_zero(out.reward));
                 dones.push(out.done);
                 if out.done != DoneFlag::Running {
                     break;
@@ -470,9 +468,10 @@ fn collect_initial_dataset(
         }
     }
 
-    if episodes.is_empty() {
-        return Err(err_invalid_config("no episodes could be collected from the selected environments"));
-    }
+    bail_if!(
+        episodes.is_empty(),
+        err_invalid_config("no episodes could be collected from the selected environments")
+    );
 
     Ok(Some(InMemoryWorldDataset {
         split: Split::Train,
@@ -556,12 +555,13 @@ fn run_rl_and_eval<M: OmniModel>(
     let rank_actions = cfg.ranked && (!is_discrete || discrete_count >= 2);
 
     let ac_cfg = if let Some(ref ac) = resumed_ac {
-        if rank_actions && is_discrete && !ac.config().use_q_critic {
-            return Err(err_invalid_config(format!(
+        bail_if!(
+            rank_actions && is_discrete && !ac.config().use_q_critic,
+            err_invalid_config(format!(
                 "RL policy '{}' was trained without a Q critic (use_q_critic=false) and cannot be resumed with ranked=true on a discrete action space",
                 base.model.id
-            )));
-        }
+            ))
+        );
         ac.config().clone()
     } else {
         let mut c = match cfg.preset {
@@ -595,9 +595,7 @@ fn run_rl_and_eval<M: OmniModel>(
     train_cfg.imagination_horizon = cfg.horizon as usize;
     train_cfg.rank_actions = rank_actions;
     train_cfg.objectives = objectives;
-    train_cfg.amp = cfg.amp;
-    train_cfg.seed = cfg.seed;
-    train_cfg.device = device;
+    (train_cfg.amp, train_cfg.seed, train_cfg.device) = (cfg.amp, cfg.seed, device);
     train_cfg.sample = SampleConfig::new(OdeSolver::Euler, if cfg.preset == RlPreset::Fast { 1 } else { 2 });
 
     let actor_critic = match resumed_ac {
@@ -791,18 +789,19 @@ mod tests {
 
     #[test]
     fn omni_scale_for_detect_preserves_model_capacity_tiers() {
-        assert_eq!(omni_scale_for_detect("folo2-n"), OmniScale::Nano);
-        assert_eq!(omni_scale_for_detect("folo2-n-plus"), OmniScale::Nano);
-        assert_eq!(omni_scale_for_detect("folo-n"), OmniScale::Nano);
-        assert_eq!(omni_scale_for_detect("folo2-s"), OmniScale::Small);
-        assert_eq!(omni_scale_for_detect("folo2-s-plus"), OmniScale::Small);
-        assert_eq!(omni_scale_for_detect("folo2-m"), OmniScale::Medium);
-        assert_eq!(omni_scale_for_detect("folo2-l"), OmniScale::Medium);
-        assert_eq!(omni_scale_for_detect("folo2-x"), OmniScale::Medium);
-        assert_eq!(omni_scale_for_detect("custom"), OmniScale::TinyTest);
-
-        // Zero-match or sparse transfer must keep `OmniAdaptScope::Full` instead of freezing
-        // randomly initialized perception weights.
+        for (arch, want) in [
+            ("folo2-n", OmniScale::Nano),
+            ("folo2-n-plus", OmniScale::Nano),
+            ("folo-n", OmniScale::Nano),
+            ("folo2-s", OmniScale::Small),
+            ("folo2-s-plus", OmniScale::Small),
+            ("folo2-m", OmniScale::Medium),
+            ("folo2-l", OmniScale::Medium),
+            ("folo2-x", OmniScale::Medium),
+            ("custom", OmniScale::TinyTest),
+        ] {
+            assert_eq!(omni_scale_for_detect(arch), want, "{arch}");
+        }
         let omni = FoloOmniModel::new(
             OmniModelConfig::new(
                 OmniScale::TinyTest,
@@ -814,10 +813,12 @@ mod tests {
             &mut Rng::seed(1),
         )
         .unwrap();
-        assert_eq!(detect_transfer_adapt_scope(&omni, &[]), OmniAdaptScope::Full);
         assert_eq!(
-            detect_transfer_adapt_scope(&omni, &["encoder.down5.conv.weight".into()]),
-            OmniAdaptScope::Full
+            (
+                detect_transfer_adapt_scope(&omni, &[]),
+                detect_transfer_adapt_scope(&omni, &["encoder.down5.conv.weight".into()]),
+            ),
+            (OmniAdaptScope::Full, OmniAdaptScope::Full)
         );
         let all_perc_weights: Vec<String> = omni
             .named_tensors()

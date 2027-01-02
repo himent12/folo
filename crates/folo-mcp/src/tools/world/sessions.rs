@@ -31,77 +31,47 @@ enum FrameAttach {
     Failed(String),
 }
 
-fn shutting_down_err() -> Error {
-    Error::new(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "shutting_down",
-        "MCP server is shutting down; cannot open a new world session",
-    )
-}
-
-/// Validates `WorldSessionInit::FrameBase64` byte size upfront before uploading over HTTP or decoding.
-fn validate_init_frame_base64(init: Option<&WorldSessionInit>) -> Result<(), Error> {
-    let Some(WorldSessionInit::FrameBase64 { png_base64 }) = init else { return Ok(()) };
-    bail_if!(png_base64.trim().is_empty(), invalid_arguments("png_base64 must not be empty"));
-    decode_bounded_base64(
-        png_base64,
-        MAX_FRAME_BASE64_BYTES as u64,
-        || {
-            payload_too_large(format!(
-                "frame_base64 exceeds maximum decoded size of {MAX_FRAME_BASE64_BYTES} bytes"
-            ))
-        },
-        |e| invalid_arguments(format!("invalid frame_base64: {e}")),
-    )?;
-    Ok(())
-}
-
-/// Decoded byte length estimate for a base64 string (exact for valid padded base64).
-fn decoded_base64_len(b64: &str) -> usize {
-    let t = b64.trim();
-    let pad = t.bytes().rev().take_while(|&b| b == b'=').count().min(2);
-    (t.len() / 4).saturating_mul(3).saturating_sub(pad)
-}
-
-/// Best-effort fetch of an optional inline PNG frame AFTER a session mutation has already committed.
-/// Never fails the committed mutation; enforces [`MAX_INLINE_WORLD_IMAGE_BYTES`] before base64 encoding.
-fn fetch_optional_session_frame(
-    w: &dyn WorldStore,
-    session_id: &str,
-    url: Option<&str>,
-    include_image: bool,
-) -> FrameAttach {
-    let Some(key) = include_image.then(|| frame_key_from_url(url)).flatten() else {
-        return FrameAttach::None;
-    };
-    match w.session_frame(session_id, key) {
-        Ok(img) if img.bytes.len() > MAX_INLINE_WORLD_IMAGE_BYTES => FrameAttach::TooLarge(img.bytes.len()),
-        Ok(img) => FrameAttach::Attached(BASE64.encode(&img.bytes)),
-        Err(e) => {
-            tracing::warn!(session = %session_id, key = %key, code = %e.body.code, "optional inline world frame fetch failed: {}", e.body.message);
-            FrameAttach::Failed(e.body.code)
+delegate_methods! {
+    fn shutting_down_err() -> Error {
+        Error::new(StatusCode::SERVICE_UNAVAILABLE, "shutting_down", "MCP server is shutting down; cannot open a new world session")
+    }
+    /// Validates `WorldSessionInit::FrameBase64` byte size upfront before uploading over HTTP or decoding.
+    fn validate_init_frame_base64(init: Option<&WorldSessionInit>) -> Result<(), Error> {
+        let Some(WorldSessionInit::FrameBase64 { png_base64 }) = init else { return Ok(()) };
+        bail_if!(png_base64.trim().is_empty(), invalid_arguments("png_base64 must not be empty"));
+        decode_bounded_base64(png_base64, MAX_FRAME_BASE64_BYTES as u64, || payload_too_large(format!("frame_base64 exceeds maximum decoded size of {MAX_FRAME_BASE64_BYTES} bytes")), |e| invalid_arguments(format!("invalid frame_base64: {e}")))?;
+        Ok(())
+    }
+    /// Decoded byte length estimate for a base64 string (exact for valid padded base64).
+    fn decoded_base64_len(b64: &str) -> usize {
+        let t = b64.trim();
+        let pad = t.bytes().rev().take_while(|&b| b == b'=').count().min(2);
+        (t.len() / 4).saturating_mul(3).saturating_sub(pad)
+    }
+    /// Best-effort fetch of an optional inline PNG frame AFTER a session mutation has already committed.
+    /// Never fails the committed mutation; enforces [`MAX_INLINE_WORLD_IMAGE_BYTES`] before base64 encoding.
+    fn fetch_optional_session_frame(w: &dyn WorldStore, session_id: &str, url: Option<&str>, include_image: bool) -> FrameAttach {
+        let Some(key) = include_image.then(|| frame_key_from_url(url)).flatten() else { return FrameAttach::None };
+        match w.session_frame(session_id, key) {
+            Ok(img) if img.bytes.len() > MAX_INLINE_WORLD_IMAGE_BYTES => FrameAttach::TooLarge(img.bytes.len()),
+            Ok(img) => FrameAttach::Attached(BASE64.encode(&img.bytes)),
+            Err(e) => { tracing::warn!(session = %session_id, key = %key, code = %e.body.code, "optional inline world frame fetch failed: {}", e.body.message); FrameAttach::Failed(e.body.code) }
         }
     }
-}
-
-fn apply_frame_attach(o: &mut Output, attach: FrameAttach) {
-    match attach {
-        FrameAttach::None => {}
-        FrameAttach::Attached(b64) => o.links.push(ContentBlock::image(b64, "image/png")),
-        FrameAttach::TooLarge(bytes) => o.summary.push_str(&format!(
-            "; inline image omitted ({bytes} B > {MAX_INLINE_WORLD_IMAGE_BYTES} B limit, use frame_uri)"
-        )),
-        FrameAttach::Failed(code) => {
-            o.summary.push_str(&format!("; inline image unavailable ({code}, use frame_uri)"))
+    fn apply_frame_attach(o: &mut Output, attach: FrameAttach) {
+        match attach {
+            FrameAttach::None => {}
+            FrameAttach::Attached(b64) => o.links.push(ContentBlock::image(b64, "image/png")),
+            FrameAttach::TooLarge(bytes) => o.summary.push_str(&format!("; inline image omitted ({bytes} B > {MAX_INLINE_WORLD_IMAGE_BYTES} B limit, use frame_uri)")),
+            FrameAttach::Failed(code) => o.summary.push_str(&format!("; inline image unavailable ({code}, use frame_uri)")),
         }
     }
-}
-
-/// Sums per-step branch rewards; returns `None` if rewards are absent, any step reward is
-/// non-finite, or the cumulative sum overflows to a non-finite value.
-pub(crate) fn sum_finite_rewards(rewards: Option<&[f32]>) -> Option<f32> {
-    let rs = rewards?;
-    rs.iter().all(|v| v.is_finite()).then(|| rs.iter().copied().sum::<f32>()).filter(|s| s.is_finite())
+    /// Sums per-step branch rewards; returns `None` if rewards are absent, any step reward is
+    /// non-finite, or the cumulative sum overflows to a non-finite value.
+    pub(crate) fn sum_finite_rewards(rewards: Option<&[f32]>) -> Option<f32> {
+        let rs = rewards?;
+        rs.iter().all(|v| v.is_finite()).then(|| rs.iter().copied().sum::<f32>()).filter(|s| s.is_finite())
+    }
 }
 
 impl Inner {

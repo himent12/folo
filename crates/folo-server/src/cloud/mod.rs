@@ -148,26 +148,12 @@ pub(crate) struct Connected {
 }
 
 impl Core {
-    fn provider(&self, id: &str) -> Result<Arc<dyn Provider>> {
-        self.providers.iter().find(|p| p.info().id == id).cloned().ok_or_else(|| {
-            Error::not_found("provider", id).hint(
-                "GET /api/cloud/providers (`folo cloud providers`) lists the providers this server knows",
-            )
-        })
-    }
-
-    pub fn connected(&self, id: &str) -> Result<Connected> {
-        let connection = self.connections.get(id)?;
-        let provider = self.provider(&connection.provider)?;
-        Ok(Connected { connection, provider })
-    }
-
-    pub fn run_dir(&self, id: &str) -> PathBuf {
-        if id.starts_with("wrun_") {
-            self.data_dir.join("world").join("runs").join(id)
-        } else {
-            self.data_dir.join("runs").join(id)
-        }
+    crate::util::delegate_methods! {
+        fn provider(&self, id: &str) -> Result<Arc<dyn Provider>> { self.providers.iter().find(|p| p.info().id == id).cloned().ok_or_else(|| Error::not_found("provider", id).hint("GET /api/cloud/providers (`folo cloud providers`) lists the providers this server knows")) }
+        /// Resolves a stored connection together with its provider implementation.
+        pub fn connected(&self, id: &str) -> Result<Connected> { let connection = self.connections.get(id)?; let provider = self.provider(&connection.provider)?; Ok(Connected { connection, provider }) }
+        /// Returns the directory for either a detector run or a world run (`wrun_*`).
+        pub fn run_dir(&self, id: &str) -> PathBuf { if id.starts_with("wrun_") { self.data_dir.join("world").join("runs").join(id) } else { self.data_dir.join("runs").join(id) } }
     }
 
     fn offers(&self, c: &Connected, refresh: bool) -> Result<CloudOfferList> {
@@ -260,18 +246,26 @@ impl Cloud {
     }
 
     crate::util::delegate_methods! {
+        /// Lists registered cloud providers.
         pub fn providers(&self) -> Vec<CloudProvider> => self.core.providers.iter().map(|p| p.info()).collect();
+        /// Lists configured cloud connections.
         pub fn connections(&self) -> Result<Vec<CloudConnection>> => Ok(self.core.connections.list()?.iter().map(|c| self.api(c)).collect());
+        /// Lists tracked cloud instances.
         pub fn instances(&self) -> Vec<CloudInstance> => self.core.ledger.list();
+        /// Attempts a single termination pass for cloud instance `id`.
         pub fn terminate(&self, id: &str) -> Result<CloudInstance> => self.core.terminate_once(id);
+        /// Lists GPU offers for connection `id`, optionally refreshing cache.
         pub fn offers(&self, id: &str, refresh: bool) -> Result<CloudOfferList> => self.core.offers(&self.core.connected(id)?, refresh);
         fn api(&self, c: &Stored) -> CloudConnection => c.api(self.core.provider(&c.provider).ok().map(|p| p.info()).as_ref());
-    }
-
-    fn track_thread(&self, thread: Background) {
-        let mut threads = self.threads.lock().unwrap();
-        threads.retain(|t| !t.has_ended());
-        threads.push(thread);
+        fn track_thread(&self, thread: Background) { let mut threads = self.threads.lock().unwrap(); threads.retain(|t| !t.has_ended()); threads.push(thread); }
+        /// Removes connection `id` after verifying it is not in use.
+        pub fn disconnect(&self, id: &str) -> Result<()> { self.core.connections.remove(id, || self.core.in_use(id))?; self.core.offers.lock().unwrap().remove(id); Ok(()) }
+        /// Validates compute limits and resolves the connection and offer target.
+        pub(crate) fn target(&self, compute: &Compute) -> Result<(Connected, CloudOffer)> { check_limits(compute)?; let c = self.core.connected(&compute.connection_id)?; bail_if!(compute.swarm_size > 1 && !c.provider.supports_swarm(), Error::invalid_config("compute.swarm_size above 1 requires Google Colab")); let offer = find_offer(self.core.offers(&c, false)?.offers, compute)?; Ok((c, offer)) }
+        /// Starts or recovers a cloud detector training executor thread.
+        pub(crate) fn start(&self, job: Job, mode: Mode) -> Result<()> { let lock = files::try_lock_run_io(job.entry.dir(), job.entry.id())?; if mode == Mode::Recover && !job.entry.follow() { return Ok(()); } let handle = executor::spawn(self.core.clone(), job, lock, mode).map_err(|e| Error::internal(format!("could not start the cloud run's thread: {e}")))?; self.track_thread(handle); Ok(()) }
+        /// Starts a cloud world-model training executor thread.
+        pub(crate) fn start_world(&self, job: WorldJob) -> Result<()> { let lock = files::try_lock_run_io(job.entry.dir(), job.entry.id())?; let handle = world::spawn(self.core.clone(), job, lock).map_err(|e| Error::internal(format!("could not start the cloud world run's thread: {e}")))?; self.track_thread(handle); Ok(()) }
     }
 
     pub fn connect(&self, req: ConnectCloud) -> Result<CloudConnection> {
@@ -299,12 +293,6 @@ impl Cloud {
         Ok(stored.api(info.as_ref()))
     }
 
-    pub fn disconnect(&self, id: &str) -> Result<()> {
-        self.core.connections.remove(id, || self.core.in_use(id))?;
-        self.core.offers.lock().unwrap().remove(id);
-        Ok(())
-    }
-
     pub(crate) fn preemption_status(
         &self,
         entry: &crate::runs::RunEntry,
@@ -320,35 +308,6 @@ impl Cloud {
             recovering: ps.recovering_preemption && run.status.is_active(),
             preempted_instances: ps.prior_instance_ids,
         })
-    }
-
-    pub(crate) fn target(&self, compute: &Compute) -> Result<(Connected, CloudOffer)> {
-        check_limits(compute)?;
-        let c = self.core.connected(&compute.connection_id)?;
-        if compute.swarm_size > 1 && !c.provider.supports_swarm() {
-            return Err(Error::invalid_config("compute.swarm_size above 1 requires Google Colab"));
-        }
-        let offer = find_offer(self.core.offers(&c, false)?.offers, compute)?;
-        Ok((c, offer))
-    }
-
-    pub(crate) fn start(&self, job: Job, mode: Mode) -> Result<()> {
-        let lock = files::try_lock_run_io(job.entry.dir(), job.entry.id())?;
-        if mode == Mode::Recover && !job.entry.follow() {
-            return Ok(());
-        }
-        let handle = executor::spawn(self.core.clone(), job, lock, mode)
-            .map_err(|e| Error::internal(format!("could not start the cloud run's thread: {e}")))?;
-        self.track_thread(handle);
-        Ok(())
-    }
-
-    pub(crate) fn start_world(&self, job: WorldJob) -> Result<()> {
-        let lock = files::try_lock_run_io(job.entry.dir(), job.entry.id())?;
-        let handle = world::spawn(self.core.clone(), job, lock)
-            .map_err(|e| Error::internal(format!("could not start the cloud world run's thread: {e}")))?;
-        self.track_thread(handle);
-        Ok(())
     }
 
     pub(crate) fn recover_and_reap(&self, runs: &crate::runs::Runs) {
@@ -391,9 +350,13 @@ impl Drop for Cloud {
     }
 }
 
-pub(crate) fn estimate_device(offer: &CloudOffer) -> crate::throughput::DeviceId {
-    let device = if offer.id == folo_cloud::remote::CPU_OFFER { "cpu:cloud" } else { "gpu:cloud" };
-    crate::throughput::DeviceId { device: device.into(), device_name: offer.gpu.clone() }
+crate::util::delegate_methods! {
+    /// Maps a cloud offer to a synthetic throughput device identifier.
+    pub(crate) fn estimate_device(offer: &CloudOffer) -> crate::throughput::DeviceId { let device = if offer.id == folo_cloud::remote::CPU_OFFER { "cpu:cloud" } else { "gpu:cloud" }; crate::throughput::DeviceId { device: device.into(), device_name: offer.gpu.clone() } }
+    /// Looks up the requested offer id in `offers`.
+    pub(crate) fn find_offer(offers: Vec<CloudOffer>, compute: &Compute) -> Result<CloudOffer> { offers.into_iter().find(|o| o.id == compute.offer_id).ok_or_else(|| Error::not_found("offer", &compute.offer_id).hint(format!("GET /api/cloud/connections/{}/offers lists what the connection can run on now", compute.connection_id))) }
+    /// Validates `config.device` when `compute` is set.
+    pub(crate) fn check_device(config: &folo_api::TrainConfig) -> Result<()> { if config.device == "hybrid" { return if config.compute.as_ref().is_some_and(|c| c.swarm_size == 2) { Ok(()) } else { Err(Error::invalid_config("hybrid training needs compute.swarm_size = 2")) }; } else if matches!(config.device.trim().to_ascii_lowercase().as_str(), "" | "auto") { return Ok(()); } Err(Error::invalid_config(format!("device is `{}`, but a cloud run trains on the device its worker picks", config.device)).hint("leave `device` out (or set it to auto) when `compute` is set")) }
 }
 
 pub(crate) fn swarm_estimate(mut e: folo_api::RunEstimate, size: u32, hybrid: bool) -> folo_api::RunEstimate {
@@ -458,16 +421,6 @@ pub(crate) fn check_limits(compute: &Compute) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn find_offer(offers: Vec<CloudOffer>, compute: &Compute) -> Result<CloudOffer> {
-    offers.into_iter().find(|o| o.id == compute.offer_id).ok_or_else(|| {
-        let hint = format!(
-            "GET /api/cloud/connections/{}/offers lists what the connection can run on now",
-            compute.connection_id
-        );
-        Error::not_found("offer", &compute.offer_id).hint(hint)
-    })
-}
-
 pub(crate) fn run_cloud(compute: &Compute, connected: &Connected, offer: CloudOffer) -> RunCloud {
     let info = connected.provider.info();
     RunCloud {
@@ -484,24 +437,6 @@ pub(crate) fn run_cloud(compute: &Compute, connected: &Connected, offer: CloudOf
         ended_in: None,
         unanswered_since: None,
     }
-}
-
-pub(crate) fn check_device(config: &folo_api::TrainConfig) -> Result<()> {
-    if config.device == "hybrid" {
-        return if config.compute.as_ref().is_some_and(|c| c.swarm_size == 2) {
-            Ok(())
-        } else {
-            Err(Error::invalid_config("hybrid training needs compute.swarm_size = 2"))
-        };
-    }
-    if matches!(config.device.trim().to_ascii_lowercase().as_str(), "" | "auto") {
-        return Ok(());
-    }
-    Err(Error::invalid_config(format!(
-        "device is `{}`, but a cloud run trains on the device its worker picks",
-        config.device
-    ))
-    .hint("leave `device` out (or set it to auto) when `compute` is set"))
 }
 
 #[cfg(test)]

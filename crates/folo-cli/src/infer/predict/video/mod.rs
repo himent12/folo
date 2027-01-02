@@ -30,21 +30,62 @@ const MAX_VIDEO_FRAME_BYTES_ENV: &str = "FOLO_VIDEO_MAX_FRAME_BYTES";
 /// Default decoded RGB24 frame-size cap (64 MiB — fits 4K/5K/6K frames while rejecting pathological probes).
 const DEFAULT_MAX_VIDEO_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
-/// Returns true when `path` has a recognized video container extension (case-insensitive).
-pub(super) fn is_video_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| VIDEO_EXTENSIONS.iter().any(|&v| ext.eq_ignore_ascii_case(v)))
-}
-
-/// Returns true when `scheme` is `rtsp` or `rtsps` (case-insensitive).
-pub(super) fn is_rtsp_scheme(scheme: &str) -> bool {
-    scheme.eq_ignore_ascii_case("rtsp") || scheme.eq_ignore_ascii_case("rtsps")
-}
-
-/// Returns the configured `ffmpeg` binary path (`--ffmpeg` / `FOLO_FFMPEG`), defaulting to `"ffmpeg"` on `PATH`.
-pub(super) fn resolve_ffmpeg_bin(explicit: Option<&Path>) -> PathBuf {
-    explicit.map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("ffmpeg"))
+delegate_methods! {
+    /// Returns true when `path` has a recognized video container extension (case-insensitive).
+    pub(super) fn is_video_path(path: &Path) -> bool { path.extension().and_then(|e| e.to_str()).is_some_and(|ext| VIDEO_EXTENSIONS.iter().any(|&v| ext.eq_ignore_ascii_case(v))) }
+    /// Returns true when `scheme` is `rtsp` or `rtsps` (case-insensitive).
+    pub(super) fn is_rtsp_scheme(scheme: &str) -> bool { scheme.eq_ignore_ascii_case("rtsp") || scheme.eq_ignore_ascii_case("rtsps") }
+    /// Returns the configured `ffmpeg` binary path (`--ffmpeg` / `FOLO_FFMPEG`), defaulting to `"ffmpeg"` on `PATH`.
+    pub(super) fn resolve_ffmpeg_bin(explicit: Option<&Path>) -> PathBuf { explicit.map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("ffmpeg")) }
+    /// Actionable `ffmpeg_not_found` (exit 3) error when `ffmpeg` is missing.
+    pub(super) fn ffmpeg_not_found_err(ffmpeg_bin: &Path) -> CliError {
+        not_found_err("ffmpeg_not_found", format!("ffmpeg binary `{}` was not found", json::path(ffmpeg_bin)))
+            .hint("install ffmpeg (https://ffmpeg.org) and ensure it is on PATH, or pass `--ffmpeg <PATH>` / set `FOLO_FFMPEG`")
+    }
+    /// On Windows, spawning a missing `.cmd`/`.bat` launches `cmd.exe` (exit 1) instead of `ErrorKind::NotFound`.
+    /// Scoping the pre-check to batch extensions preserves valid extensionless Windows paths like `C:\bin\ffmpeg`.
+    fn is_missing_windows_batch(path: &Path) -> bool {
+        cfg!(windows) && path.parent().is_some_and(|p| !p.as_os_str().is_empty()) && path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat")) && !path.is_file()
+    }
+    /// Maps an `ffmpeg` spawn/run `io::Error` into `ffmpeg_not_found`, `interrupted`, or `stream_error`.
+    pub(super) fn map_ffmpeg_spawn_err(e: std::io::Error, ffmpeg_bin: &Path, ctx: &str) -> CliError {
+        match e.kind() { ErrorKind::NotFound => ffmpeg_not_found_err(ffmpeg_bin), ErrorKind::Interrupted => rt_err("interrupted", "video process cancelled"), _ => rt_err("stream_error", format!("{ctx}: {e}")) }
+    }
+    /// Prefix nonempty diagnostic detail with a colon and a space.
+    pub(super) fn non_empty_suffix(detail: &str) -> String { if detail.is_empty() { String::new() } else { format!(": {detail}") } }
+    fn valid_fps(fps: f64) -> Option<f64> { (fps.is_finite() && (0.05..=1000.0).contains(&fps)).then_some(fps) }
+    fn parse_fps_str(raw: &str) -> Option<f64> {
+        let trimmed = raw.trim();
+        let fps = match trimmed.split_once('/') { Some((n, d)) => { let (n, d) = (n.trim().parse::<f64>().ok()?, d.trim().parse::<f64>().ok()?); (n > 0.0 && d > 0.0).then_some(n / d)? } None => trimmed.parse::<f64>().ok()? };
+        valid_fps(fps)
+    }
+    /// Returns true when a `displaymatrix` / `rotate` tag angle is a ±90° or ±270° quarter turn that FFmpeg's
+    /// default `-autorotate` transposes to `(height, width)`.
+    fn is_quarter_turn(deg: f64) -> bool { deg.is_finite() && { let norm = deg.abs() % 360.0; (norm - 90.0).abs() < 1.0 || (norm - 270.0).abs() < 1.0 } }
+    fn parse_rotation_value(v: &serde_json::Value) -> Option<f64> { v.as_f64().or_else(|| v.as_i64().map(|n| n as f64)).or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok())) }
+    fn stream_is_rotated_quarter_turn(st: &serde_json::Value) -> bool {
+        if let Some(side_data) = st.get("side_data_list").and_then(|v| v.as_array()) { for item in side_data { if let Some(deg) = item.get("rotation").and_then(parse_rotation_value) { return is_quarter_turn(deg); } } }
+        st.get("tags").and_then(|t| t.get("rotate")).and_then(parse_rotation_value).is_some_and(is_quarter_turn)
+    }
+    /// The rate in the time base that the `framecrc` format of `ffmpeg` writes, such as `#tb 0: 1001/30000`.
+    fn parse_framecrc_fps(stdout: &[u8]) -> Option<f64> {
+        let (seconds, frames) = std::str::from_utf8(stdout).ok()?.lines().find_map(|line| line.strip_prefix("#tb 0: "))?.split_once('/')?;
+        let (seconds, frames) = (seconds.parse::<u32>().ok()?, frames.trim_end().parse::<u32>().ok()?);
+        valid_fps(f64::from(frames) / f64::from(seconds))
+    }
+    fn parse_stderr_rotation_line(line: &str) -> Option<f64> {
+        let trimmed = line.trim();
+        if let Some(idx) = trimmed.find("rotation of ") { return trimmed[idx + "rotation of ".len()..].split_whitespace().next()?.parse::<f64>().ok(); }
+        if let Some((k, v)) = trimmed.split_once(':') && k.trim().eq_ignore_ascii_case("rotate") { return v.trim().parse::<f64>().ok(); }
+        None
+    }
+    /// Redacts raw URLs, embedded credentials, multi-line redirect URLs, and standalone echoed secret fragments
+    /// from `ffmpeg`/`ffprobe` stderr before returning them to JSON or human output.
+    pub(super) fn sanitize_ffmpeg_stderr(stderr: &str, raw_input: Option<&str>, safe_label: &str) -> String {
+        let mut cleaned = redact_urls_in_text(&match raw_input { Some(raw) if !raw.is_empty() => stderr.replace(raw, safe_label), _ => stderr.to_string() });
+        if let Some(raw) = raw_input { for secret in extract_url_secrets(raw) { if secret.len() >= 3 { cleaned = cleaned.replace(&secret, "***"); } } }
+        cleaned
+    }
 }
 
 /// Derives candidate `ffprobe` paths next to an explicit `ffmpeg` path (or `"ffprobe"` on `PATH`).
@@ -74,43 +115,6 @@ pub(super) fn resolve_ffprobe_candidates(ffmpeg_bin: &Path) -> Vec<PathBuf> {
         push_unique(parent.join(fallback));
     }
     out
-}
-
-/// Actionable `ffmpeg_not_found` (exit 3) error when `ffmpeg` is missing.
-pub(super) fn ffmpeg_not_found_err(ffmpeg_bin: &Path) -> CliError {
-    not_found_err(
-        "ffmpeg_not_found",
-        format!("ffmpeg binary `{}` was not found", json::path(ffmpeg_bin)),
-    )
-    .hint(
-        "install ffmpeg (https://ffmpeg.org) and ensure it is on PATH, or pass `--ffmpeg <PATH>` / set `FOLO_FFMPEG`",
-    )
-}
-
-/// On Windows, spawning a missing `.cmd`/`.bat` launches `cmd.exe` (exit 1) instead of `ErrorKind::NotFound`.
-/// Scoping the pre-check to batch extensions preserves valid extensionless Windows paths like `C:\bin\ffmpeg`.
-fn is_missing_windows_batch(path: &Path) -> bool {
-    cfg!(windows)
-        && path.parent().is_some_and(|p| !p.as_os_str().is_empty())
-        && path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
-        && !path.is_file()
-}
-
-/// Maps an `ffmpeg` spawn/run `io::Error` into `ffmpeg_not_found`, `interrupted`, or `stream_error`.
-pub(super) fn map_ffmpeg_spawn_err(e: std::io::Error, ffmpeg_bin: &Path, ctx: &str) -> CliError {
-    match e.kind() {
-        ErrorKind::NotFound => ffmpeg_not_found_err(ffmpeg_bin),
-        ErrorKind::Interrupted => rt_err("interrupted", "video process cancelled"),
-        _ => rt_err("stream_error", format!("{ctx}: {e}")),
-    }
-}
-
-/// Prefix nonempty diagnostic detail with a colon and a space.
-pub(super) fn non_empty_suffix(detail: &str) -> String {
-    if detail.is_empty() { String::new() } else { format!(": {detail}") }
 }
 
 /// Checks that `ffmpeg` exists and is runnable before starting video decode or `--save-video` encoding.
@@ -149,51 +153,6 @@ pub(super) struct VideoProbe {
     pub(super) fps: f64,
     /// Whether the highest rate is another one or unknown. `ffmpeg` may then write at another rate than `fps`.
     pub(super) uneven: bool,
-}
-
-fn valid_fps(fps: f64) -> Option<f64> {
-    (fps.is_finite() && (0.05..=1000.0).contains(&fps)).then_some(fps)
-}
-
-fn parse_fps_str(raw: &str) -> Option<f64> {
-    let trimmed = raw.trim();
-    let fps = match trimmed.split_once('/') {
-        Some((n, d)) => {
-            let (n, d) = (n.trim().parse::<f64>().ok()?, d.trim().parse::<f64>().ok()?);
-            (n > 0.0 && d > 0.0).then_some(n / d)?
-        }
-        None => trimmed.parse::<f64>().ok()?,
-    };
-    valid_fps(fps)
-}
-
-/// Returns true when a `displaymatrix` / `rotate` tag angle is a ±90° or ±270° quarter turn that FFmpeg's
-/// default `-autorotate` transposes to `(height, width)`.
-fn is_quarter_turn(deg: f64) -> bool {
-    deg.is_finite() && {
-        let norm = deg.abs() % 360.0;
-        (norm - 90.0).abs() < 1.0 || (norm - 270.0).abs() < 1.0
-    }
-}
-
-fn parse_rotation_value(v: &serde_json::Value) -> Option<f64> {
-    v.as_f64()
-        .or_else(|| v.as_i64().map(|n| n as f64))
-        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
-}
-
-fn stream_is_rotated_quarter_turn(st: &serde_json::Value) -> bool {
-    if let Some(side_data) = st.get("side_data_list").and_then(|v| v.as_array()) {
-        for item in side_data {
-            if let Some(deg) = item.get("rotation").and_then(parse_rotation_value) {
-                return is_quarter_turn(deg);
-            }
-        }
-    }
-    if let Some(deg) = st.get("tags").and_then(|t| t.get("rotate")).and_then(parse_rotation_value) {
-        return is_quarter_turn(deg);
-    }
-    false
 }
 
 /// Parses `ffprobe -of json -show_entries stream=width,height,avg_frame_rate,r_frame_rate:stream_tags=rotate:stream_side_data=rotation`.
@@ -247,29 +206,6 @@ fn parse_stderr_stream_line(line: &str) -> Option<(u32, u32, Option<f64>, Option
     dims.map(|(w, h)| (w, h, average, highest))
 }
 
-/// The rate in the time base that the `framecrc` format of `ffmpeg` writes, such as `#tb 0: 1001/30000`.
-fn parse_framecrc_fps(stdout: &[u8]) -> Option<f64> {
-    let text = std::str::from_utf8(stdout).ok()?;
-    let (seconds, frames) = text.lines().find_map(|line| line.strip_prefix("#tb 0: "))?.split_once('/')?;
-    let (seconds, frames) = (seconds.parse::<u32>().ok()?, frames.trim_end().parse::<u32>().ok()?);
-    valid_fps(f64::from(frames) / f64::from(seconds))
-}
-
-fn parse_stderr_rotation_line(line: &str) -> Option<f64> {
-    let trimmed = line.trim();
-    if let Some(idx) = trimmed.find("rotation of ") {
-        let rest = &trimmed[idx + "rotation of ".len()..];
-        let num = rest.split_whitespace().next()?;
-        return num.parse::<f64>().ok();
-    }
-    if let Some((k, v)) = trimmed.split_once(':')
-        && k.trim().eq_ignore_ascii_case("rotate")
-    {
-        return v.trim().parse::<f64>().ok();
-    }
-    None
-}
-
 /// Fallback parser extracting `(width, height, fps)` (accounting for display rotation and skipping attached-pic
 /// thumbnails) from `ffmpeg -i <input>` stderr output.
 pub(super) fn parse_ffmpeg_stderr_probe(stderr: &str) -> Option<VideoProbe> {
@@ -315,24 +251,6 @@ pub(super) fn parse_ffmpeg_stderr_probe(stderr: &str) -> Option<VideoProbe> {
         i += 1;
     }
     fallback
-}
-
-/// Redacts raw URLs, embedded credentials, multi-line redirect URLs, and standalone echoed secret fragments
-/// from `ffmpeg`/`ffprobe` stderr before returning them to JSON or human output.
-pub(super) fn sanitize_ffmpeg_stderr(stderr: &str, raw_input: Option<&str>, safe_label: &str) -> String {
-    let mut cleaned = match raw_input {
-        Some(raw) if !raw.is_empty() => stderr.replace(raw, safe_label),
-        _ => stderr.to_string(),
-    };
-    cleaned = redact_urls_in_text(&cleaned);
-    if let Some(raw) = raw_input {
-        for secret in extract_url_secrets(raw) {
-            if secret.len() >= 3 {
-                cleaned = cleaned.replace(&secret, "***");
-            }
-        }
-    }
-    cleaned
 }
 
 /// Resolves an existing file or folder through the filesystem (`canonicalize`, stripping Windows `\\?\`

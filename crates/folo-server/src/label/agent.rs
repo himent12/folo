@@ -73,18 +73,11 @@ pub enum AgentError {
 }
 
 impl AgentError {
-    /// [`AgentError::Failed`] with `message` alone.
-    pub fn failed(message: impl Into<String>) -> AgentError {
-        AgentError::Failed(Failure::new(message))
-    }
-
-    /// Attaches `used` when this error is a timeout or a cancel.
-    pub fn with_used(self, used: LabelUsage) -> AgentError {
-        match self {
-            AgentError::Timeout(_) => AgentError::Timeout(used),
-            AgentError::Cancelled(_) => AgentError::Cancelled(used),
-            other => other,
-        }
+    crate::util::delegate_methods! {
+        /// [`AgentError::Failed`] with `message` alone.
+        pub fn failed(message: impl Into<String>) -> AgentError => AgentError::Failed(Failure::new(message));
+        /// Attaches `used` when this error is a timeout or a cancel.
+        pub fn with_used(self, used: LabelUsage) -> AgentError => match self { AgentError::Timeout(_) => AgentError::Timeout(used), AgentError::Cancelled(_) => AgentError::Cancelled(used), other => other };
     }
 }
 
@@ -127,15 +120,8 @@ pub trait Agent: Send + Sync + 'static {
         fn notice(&self) -> Option<String> => None;
         /// Actionable hint for a failure message.
         fn hint(&self, _message: &str) -> Option<String> => None;
-    }
-    /// Resolves `(model, effort)` before a run or benchmark records them.
-    fn resolve_request(
-        &self,
-        model: Option<String>,
-        effort: Option<LabelEffort>,
-    ) -> Result<(Option<String>, LabelEffort), String> {
-        let info = self.info();
-        Ok((model.or(info.default_model), effort.unwrap_or(info.default_effort)))
+        /// Resolves `(model, effort)` before a run or benchmark records them.
+        fn resolve_request(&self, model: Option<String>, effort: Option<LabelEffort>) -> Result<(Option<String>, LabelEffort), String> { let info = self.info(); Ok((model.or(info.default_model), effort.unwrap_or(info.default_effort))) }
     }
     /// Labels one batch: one model request, no tools.
     fn label(&self, req: &AgentRequest<'_>) -> Result<AgentReply, AgentError>;
@@ -145,33 +131,15 @@ pub trait Agent: Send + Sync + 'static {
 pub struct Memo<T>(Mutex<Option<(Instant, T)>>);
 
 impl<T: Clone> Memo<T> {
-    /// An empty memo.
-    pub const fn new() -> Memo<T> {
-        Memo(Mutex::new(None))
-    }
-    /// The remembered value, or `find()`'s when absent or expired.
-    pub fn get(&self, find: impl FnOnce() -> T) -> T {
-        self.get_where(|_| true, find)
-    }
-    /// Forgets the remembered value when `stale` holds.
-    pub fn forget_if(&self, stale: impl FnOnce(&T) -> bool) {
-        let mut slot = self.0.lock().unwrap();
-        if slot.as_ref().is_some_and(|(_, v)| stale(v)) {
-            *slot = None;
-        }
-    }
-    /// Like [`Memo::get`], recomputing when `current` is false.
-    pub fn get_where(&self, current: impl FnOnce(&T) -> bool, find: impl FnOnce() -> T) -> T {
-        let mut slot = self.0.lock().unwrap();
-        if let Some((at, v)) = &*slot
-            && at.elapsed() < PROBE_TTL
-            && current(v)
-        {
-            return v.clone();
-        }
-        let v = find();
-        *slot = Some((Instant::now(), v.clone()));
-        v
+    crate::util::delegate_methods! {
+        /// An empty memo.
+        pub const fn new() -> Memo<T> { Memo(Mutex::new(None)) }
+        /// The remembered value, or `find()`'s when absent or expired.
+        pub fn get(&self, find: impl FnOnce() -> T) -> T => self.get_where(|_| true, find);
+        /// Forgets the remembered value when `stale` holds.
+        pub fn forget_if(&self, stale: impl FnOnce(&T) -> bool) { let mut slot = self.0.lock().unwrap(); if slot.as_ref().is_some_and(|(_, v)| stale(v)) { *slot = None; } }
+        /// Like [`Memo::get`], recomputing when `current` is false.
+        pub fn get_where(&self, current: impl FnOnce(&T) -> bool, find: impl FnOnce() -> T) -> T { let mut slot = self.0.lock().unwrap(); if let Some((at, v)) = &*slot && at.elapsed() < PROBE_TTL && current(v) { return v.clone(); } let v = find(); *slot = Some((Instant::now(), v.clone())); v }
     }
 }
 
@@ -189,9 +157,19 @@ pub struct Cli {
 }
 
 impl Cli {
-    /// The CLI called `name` on `PATH`, unless `env` names another executable.
-    pub const fn new(name: &'static str, env: &'static str) -> Cli {
-        Cli { name, env, probed: Memo::new() }
+    crate::util::delegate_methods! {
+        /// The CLI called `name` on `PATH`, unless `env` names another executable.
+        pub const fn new(name: &'static str, env: &'static str) -> Cli { Cli { name, env, probed: Memo::new() } }
+        /// The executable to start, or why there is none.
+        pub fn path(&self) -> Result<PathBuf, AgentError> => self.found_pair().map(|(p, _)| p).ok_or_else(|| AgentError::Unavailable(format!("`{}` was not found on this machine", self.name)));
+        /// The version `--version` printed (`None`: not installed).
+        pub fn version(&self) -> Option<String> => self.found_pair().map(|(_, v)| v);
+        #[cfg(test)]
+        pub(crate) fn remember(&self, path: &str, version: &str) => { self.probed.get_where(|_| false, || Some((PathBuf::from(path), version.into()))); };
+        /// Forgets the probe when it found `version`.
+        pub fn forget_version(&self, version: &str) => self.probed.forget_if(|f| f.as_ref().is_some_and(|(_, v)| v == version));
+        /// How to make the CLI available.
+        pub fn hint(&self, install: &str) -> String => format!("{install}, or point {} at its executable; then reload", self.env);
     }
 
     /// The executable and its version, from one probe (`None`: not installed).
@@ -206,19 +184,6 @@ impl Cli {
             let out = run(cmd, None, PROBE_TIMEOUT, &AtomicBool::new(false)).ok()?;
             Some((path, out.success.then(|| version_of(&out.stdout)).flatten()?))
         })
-    }
-
-    crate::util::delegate_methods! {
-        /// The executable to start, or why there is none.
-        pub fn path(&self) -> Result<PathBuf, AgentError> => self.found_pair().map(|(p, _)| p).ok_or_else(|| AgentError::Unavailable(format!("`{}` was not found on this machine", self.name)));
-        /// The version `--version` printed (`None`: not installed).
-        pub fn version(&self) -> Option<String> => self.found_pair().map(|(_, v)| v);
-        #[cfg(test)]
-        pub(crate) fn remember(&self, path: &str, version: &str) => { self.probed.get_where(|_| false, || Some((PathBuf::from(path), version.into()))); };
-        /// Forgets the probe when it found `version`.
-        pub fn forget_version(&self, version: &str) => self.probed.forget_if(|f| f.as_ref().is_some_and(|(_, v)| v == version));
-        /// How to make the CLI available.
-        pub fn hint(&self, install: &str) -> String => format!("{install}, or point {} at its executable; then reload", self.env);
     }
 
     pub(super) fn agent_info(
@@ -245,20 +210,10 @@ impl Cli {
     }
 }
 
-fn version_of(stdout: &str) -> Option<String> {
-    stdout.split_whitespace().find(|w| w.starts_with(|c: char| c.is_ascii_digit())).map(str::to_string)
-}
-
-fn which(name: &str) -> Option<PathBuf> {
-    let exts: &[&str] = if cfg!(windows) { &[".exe", ".cmd", ".bat"] } else { &[""] };
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .flat_map(|dir| exts.iter().map(move |ext| dir.join(format!("{name}{ext}"))))
-        .find(|p| p.is_file())
-}
-
-pub(super) fn user_home() -> Option<PathBuf> {
-    let (a, b) = if cfg!(windows) { ("USERPROFILE", "HOME") } else { ("HOME", "USERPROFILE") };
-    std::env::var_os(a).or_else(|| std::env::var_os(b)).filter(|v| !v.is_empty()).map(PathBuf::from)
+crate::util::delegate_methods! {
+    fn version_of(stdout: &str) -> Option<String> => stdout.split_whitespace().find(|w| w.starts_with(|c: char| c.is_ascii_digit())).map(str::to_string);
+    fn which(name: &str) -> Option<PathBuf> { let exts: &[&str] = if cfg!(windows) { &[".exe", ".cmd", ".bat"] } else { &[""] }; std::env::split_paths(&std::env::var_os("PATH")?).flat_map(|dir| exts.iter().map(move |ext| dir.join(format!("{name}{ext}")))).find(|p| p.is_file()) }
+    pub(super) fn user_home() -> Option<PathBuf> { let (a, b) = if cfg!(windows) { ("USERPROFILE", "HOME") } else { ("HOME", "USERPROFILE") }; std::env::var_os(a).or_else(|| std::env::var_os(b)).filter(|v| !v.is_empty()).map(PathBuf::from) }
 }
 
 pub(super) fn cli_hint(
@@ -297,41 +252,18 @@ pub(super) struct DoneSignal {
 }
 
 impl DoneSignal {
-    pub(super) fn new() -> DoneSignal {
-        DoneSignal { done: Mutex::new(false), cv: Condvar::new() }
-    }
     crate::util::delegate_methods! {
+        pub(super) fn new() -> DoneSignal => DoneSignal { done: Mutex::new(false), cv: Condvar::new() };
         fn lock(&self) -> MutexGuard<'_, bool> => lock_m(&self.done);
         pub(super) fn mark(&self) => { *self.lock() = true; self.cv.notify_all(); };
         pub(super) fn is_done(&self) -> bool => *self.lock();
-    }
-    pub(super) fn wait_timeout(&self, wait: Duration) -> bool {
-        let done = self.lock();
-        if *done || wait.is_zero() {
-            return *done;
-        }
-        *self.cv.wait_timeout_while(done, wait, |d| !*d).unwrap_or_else(|p| p.into_inner()).0
+        pub(super) fn wait_timeout(&self, wait: Duration) -> bool { let done = self.lock(); if *done || wait.is_zero() { return *done; } *self.cv.wait_timeout_while(done, wait, |d| !*d).unwrap_or_else(|p| p.into_inner()).0 }
     }
 }
 
-pub(super) fn join_bounded(handle: JoinHandle<()>, done: &DoneSignal, wait: Duration) -> bool {
-    done.wait_timeout(wait) && {
-        let _ = handle.join();
-        true
-    }
-}
-
-pub(super) fn spawn_tree(cmd: &mut Command, strict: bool) -> Result<(Child, Tree, String), AgentError> {
-    Tree::prepare(cmd);
-    let program = cmd.get_program().to_string_lossy().into_owned();
-    let unavail = |e: std::io::Error| AgentError::Unavailable(format!("starting `{program}`: {e}"));
-    let mut child = cmd.spawn().map_err(unavail)?;
-    let tree = (if strict { Tree::start_strict(&child) } else { Tree::start(&child) }).map_err(|e| {
-        let _ = child.kill();
-        let _ = child.wait();
-        unavail(e)
-    })?;
-    Ok((child, tree, program))
+crate::util::delegate_methods! {
+    pub(super) fn join_bounded(handle: JoinHandle<()>, done: &DoneSignal, wait: Duration) -> bool => done.wait_timeout(wait) && { let _ = handle.join(); true };
+    pub(super) fn spawn_tree(cmd: &mut Command, strict: bool) -> Result<(Child, Tree, String), AgentError> { Tree::prepare(cmd); let program = cmd.get_program().to_string_lossy().into_owned(); let unavail = |e: std::io::Error| AgentError::Unavailable(format!("starting `{program}`: {e}")); let mut child = cmd.spawn().map_err(unavail)?; let tree = (if strict { Tree::start_strict(&child) } else { Tree::start(&child) }).map_err(|e| { let _ = child.kill(); let _ = child.wait(); unavail(e) })?; Ok((child, tree, program)) }
 }
 
 /// Why [`run_kept`]'s child was killed, and what it had printed by then.
@@ -358,6 +290,7 @@ impl Piped {
     crate::util::delegate_methods! {
         pub(super) fn new(max_bytes: usize) -> Arc<Piped> => Arc::new(Piped { bytes: Mutex::new(VecDeque::new()), max_bytes, done: DoneSignal::new() });
         pub(super) fn text(&self) -> String => self.drain_text(Duration::ZERO);
+        pub(super) fn drain_text(&self, wait: Duration) -> String { let _ = self.done.wait_timeout(wait); let all: Vec<u8> = lock_m(&self.bytes).iter().copied().collect(); String::from_utf8_lossy(&all).into_owned() }
     }
 
     pub(super) fn read_joined(
@@ -388,38 +321,15 @@ impl Piped {
             buf.extend(chunk);
         }
     }
-
-    pub(super) fn drain_text(&self, wait: Duration) -> String {
-        let _ = self.done.wait_timeout(wait);
-        let all: Vec<u8> = lock_m(&self.bytes).iter().copied().collect();
-        String::from_utf8_lossy(&all).into_owned()
-    }
 }
 
-/// Runs `cmd` to its end, feeding it `stdin` (then closing it), and returns what it printed.
-pub fn run(
-    cmd: Command,
-    stdin: Option<Vec<u8>>,
-    timeout: Duration,
-    cancel: &AtomicBool,
-) -> Result<Output, AgentError> {
-    run_kept(cmd, stdin, timeout, cancel).map_err(|killed| killed.0)
-}
-
-/// [`run`], keeping what the child printed when it was killed (a timeout, a cancel).
-pub fn run_kept(
-    cmd: Command,
-    stdin: Option<Vec<u8>>,
-    timeout: Duration,
-    cancel: &AtomicBool,
-) -> Result<Output, Killed> {
-    let (outcome, stdout, stderr) =
-        run_to_end(cmd, stdin, timeout, cancel, PIPE_GRACE).map_err(|e| Box::new((e, Output::default())))?;
-    let out = Output { success: false, stdout: stdout.text(), stderr: stderr.text() };
-    match outcome {
-        Ok(success) => Ok(Output { success, ..out }),
-        Err(e) => Err(Box::new((e, out))),
-    }
+crate::util::delegate_methods! {
+    /// Runs `cmd` to its end, feeding it `stdin` (then closing it), and returns what it printed.
+    pub fn run(cmd: Command, stdin: Option<Vec<u8>>, timeout: Duration, cancel: &AtomicBool) -> Result<Output, AgentError> => run_kept(cmd, stdin, timeout, cancel).map_err(|killed| killed.0);
+    /// [`run`], keeping what the child printed when it was killed (a timeout, a cancel).
+    pub fn run_kept(cmd: Command, stdin: Option<Vec<u8>>, timeout: Duration, cancel: &AtomicBool) -> Result<Output, Killed> { let (outcome, stdout, stderr) = run_to_end(cmd, stdin, timeout, cancel, PIPE_GRACE).map_err(|e| Box::new((e, Output::default())))?; let out = Output { success: false, stdout: stdout.text(), stderr: stderr.text() }; match outcome { Ok(success) => Ok(Output { success, ..out }), Err(e) => Err(Box::new((e, out))) } }
+    /// The last non-empty line of `text`, shortened.
+    pub fn last_line(text: &str) -> Option<String> { let line = text.lines().rev().map(str::trim).find(|l| !l.is_empty())?; Some(folo_api::codes::cap(line, folo_api::codes::MAX_MESSAGE_CHARS)) }
 }
 
 type Ended = (Result<bool, AgentError>, Arc<Piped>, Arc<Piped>);
@@ -469,15 +379,11 @@ fn run_to_end(
     Ok((outcome, stdout, stderr))
 }
 
-/// The last non-empty line of `text`, shortened.
-pub fn last_line(text: &str) -> Option<String> {
-    let line = text.lines().rev().map(str::trim).find(|l| !l.is_empty())?;
-    Some(folo_api::codes::cap(line, folo_api::codes::MAX_MESSAGE_CHARS))
-}
-
 #[cfg(test)]
-pub(super) fn output(stdout: &str, stderr: &str, success: bool) -> Output {
-    Output { success, stdout: stdout.into(), stderr: stderr.into() }
+crate::util::delegate_methods! {
+    pub(super) fn output(stdout: &str, stderr: &str, success: bool) -> Output => Output { success, stdout: stdout.into(), stderr: stderr.into() };
+    pub(super) fn shell(script: &str) -> Command { let mut cmd = Command::new(if cfg!(windows) { "cmd" } else { "sh" }); cmd.arg(if cfg!(windows) { "/C" } else { "-c" }).arg(script); cmd }
+    pub(super) fn cancel_when(marker: PathBuf) -> Arc<AtomicBool> { let cancel = Arc::new(AtomicBool::new(false)); let set = cancel.clone(); std::thread::spawn(move || { let t0 = Instant::now(); while !marker.exists() && t0.elapsed() < Duration::from_secs(60) { std::thread::sleep(Duration::from_millis(10)); } set.store(true, Ordering::Relaxed); }); cancel }
 }
 
 #[cfg(test)]
@@ -503,32 +409,11 @@ pub(super) fn test_req<'a>(
 }
 
 #[cfg(test)]
-pub(super) fn shell(script: &str) -> Command {
-    let mut cmd = Command::new(if cfg!(windows) { "cmd" } else { "sh" });
-    cmd.arg(if cfg!(windows) { "/C" } else { "-c" }).arg(script);
-    cmd
-}
-
-#[cfg(test)]
 pub(super) const PRINT_AND_HANG: &str = if cfg!(windows) {
     "type out.txt & type nul > printed & ping -n 60 127.0.0.1 > NUL"
 } else {
     "cat out.txt; touch printed; sleep 60"
 };
-
-#[cfg(test)]
-pub(super) fn cancel_when(marker: PathBuf) -> Arc<AtomicBool> {
-    let cancel = Arc::new(AtomicBool::new(false));
-    let set = cancel.clone();
-    std::thread::spawn(move || {
-        let t0 = Instant::now();
-        while !marker.exists() && t0.elapsed() < Duration::from_secs(60) {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        set.store(true, Ordering::Relaxed);
-    });
-    cancel
-}
 
 #[cfg(test)]
 mod tests {

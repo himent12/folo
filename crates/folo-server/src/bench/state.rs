@@ -65,20 +65,11 @@ pub struct BenchFile {
 }
 
 impl BenchFile {
-    /// True boxes per class.
-    pub fn class_boxes(&self) -> Vec<u64> {
-        let mut counts = vec![0u64; self.classes.len()];
-        for b in self.images.iter().flat_map(|i| &i.boxes) {
-            if let Some(c) = counts.get_mut(b.class as usize) {
-                *c += 1;
-            }
-        }
-        counts
-    }
-
-    /// Finds image `id`.
-    pub fn image(&self, id: &str) -> Option<&ImageRecord> {
-        self.images.iter().find(|i| i.id == id)
+    crate::util::delegate_methods! {
+        /// True boxes per class.
+        pub fn class_boxes(&self) -> Vec<u64> { let mut counts = vec![0u64; self.classes.len()]; for b in self.images.iter().flat_map(|i| &i.boxes) { if let Some(c) = counts.get_mut(b.class as usize) { *c += 1; } } counts }
+        /// Finds image `id`.
+        pub fn image(&self, id: &str) -> Option<&ImageRecord> => self.images.iter().find(|i| i.id == id);
     }
 }
 
@@ -128,9 +119,9 @@ pub struct ResultParts {
 }
 
 impl ResultParts {
-    /// Confidence threshold at which per-image outcomes were taken.
-    pub fn images_conf(&self) -> f32 {
-        self.images_conf.unwrap_or(self.accuracy.best_conf)
+    crate::util::delegate_methods! {
+        /// Confidence threshold at which per-image outcomes were taken.
+        pub fn images_conf(&self) -> f32 => self.images_conf.unwrap_or(self.accuracy.best_conf);
     }
 }
 
@@ -262,18 +253,10 @@ pub fn ranked<'a>(entries: &[&'a BenchEntry], fingerprint: &str) -> Vec<&'a Benc
     order
 }
 
-/// `404 bench_not_found`.
-pub fn bench_not_found(id: &str) -> Error {
-    Error::new(StatusCode::NOT_FOUND, "bench_not_found", format!("benchmark '{id}' does not exist"))
-        .hint("GET /api/bench/benchmarks lists the benchmarks that exist")
-}
-
-fn sub_not_found(code: &str, noun: &str, plural: &str, bench: &str, id: &str) -> Error {
-    Error::new(StatusCode::NOT_FOUND, code, format!("benchmark '{bench}' has no {noun} '{id}'"))
-        .hint(format!("GET /api/bench/benchmarks/{{id}}/{plural} lists its {plural}"))
-}
-
 crate::util::delegate_methods! {
+    /// `404 bench_not_found`.
+    pub fn bench_not_found(id: &str) -> Error => Error::new(StatusCode::NOT_FOUND, "bench_not_found", format!("benchmark '{id}' does not exist")).hint("GET /api/bench/benchmarks lists the benchmarks that exist");
+    fn sub_not_found(code: &str, noun: &str, plural: &str, bench: &str, id: &str) -> Error => Error::new(StatusCode::NOT_FOUND, code, format!("benchmark '{bench}' has no {noun} '{id}'")).hint(format!("GET /api/bench/benchmarks/{{id}}/{plural} lists its {plural}"));
     pub fn entry_not_found(bench: &str, id: &str) -> Error => sub_not_found("bench_entry_not_found", "entry", "entries", bench, id);
     pub fn loop_not_found(bench: &str, id: &str) -> Error => sub_not_found("bench_loop_not_found", "loop", "loops", bench, id);
     pub fn image_not_found(bench: &str, id: &str) -> Error => sub_not_found("image_not_found", "image", "images", bench, id);
@@ -288,9 +271,24 @@ pub struct Slot {
 }
 
 impl Slot {
-    pub fn new(dir: PathBuf, state: State) -> Slot {
-        let events = broadcast::channel(EVENT_BUFFER).0;
-        Slot { id: state.file.id.clone(), dir, state: Mutex::new(state), events }
+    crate::util::delegate_methods! {
+        pub fn new(dir: PathBuf, state: State) -> Slot => Slot { id: state.file.id.clone(), dir, state: Mutex::new(state), events: broadcast::channel(EVENT_BUFFER).0 };
+        pub fn readable(bytes: &[u8]) -> bool => serde_json::from_slice::<BenchFile>(bytes).is_ok_and(|f| f.version == VERSION);
+        pub fn lock(&self) -> MutexGuard<'_, State> => lock(&self.state);
+        pub fn live(&self) -> Result<MutexGuard<'_, State>> => { let st = self.lock(); if st.deleted { Err(bench_not_found(&self.id)) } else { Ok(st) } };
+        pub fn image_path(&self, im: &ImageRecord) -> PathBuf => self.dir.join("images").join(&im.file);
+        fn item_path(&self, sub: &str, id: &str) -> PathBuf => self.dir.join(sub).join(format!("{id}.json"));
+        pub fn save_file(&self, state: &State, file: &BenchFile) -> Result<()> => self.save_if_live(state, &self.dir.join("bench.json"), file);
+        pub fn read_entry(&self, id: &str) -> Result<EntryFile> => read_json(&self.item_path("entries", id));
+        pub fn save_loop(&self, state: &State, lp: &BenchLoop) -> Result<()> => self.save_if_live(state, &self.item_path("loops", &lp.id), &LoopFile { version: VERSION, lp: lp.clone() });
+        pub fn emit(&self, event: BenchEvent) => if self.events.receiver_count() > 0 { let _ = self.events.send(SseFrame::bench(&event)); };
+        pub fn emit_bench(&self, state: &State) => if self.events.receiver_count() > 0 { self.emit(BenchEvent::Bench(Box::new(state.bench()))); };
+        pub fn subscribe(&self) -> broadcast::Receiver<SseFrame> => self.events.subscribe();
+        pub fn save_entry(&self, state: &State, entry: &BenchEntry, parts: Option<(&ResultParts, &[ImageOutcome])>) -> Result<()> => self.save_if_live(state, &self.item_path("entries", &entry.id), &EntryFile { version: VERSION, entry: entry.clone(), result: parts.map(|p| p.0.clone()), images: parts.map(|p| p.1.to_vec()).unwrap_or_default() });
+        pub fn remove_item(&self, sub: &str, id: &str) -> Result<()> { let path = self.item_path(sub, id); match std::fs::remove_file(&path) { Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(Error::internal(format!("removing {}: {e}", path.display()))), _ => Ok(()) } }
+        fn mutate(&self, bench_changed: bool, op: impl FnOnce(&mut State) -> Option<(Result<()>, BenchEvent)>) { let mut st = self.lock(); let was = st.busy(); let Some((saved, ev)) = op(&mut st) else { return }; if let Err(err) = saved { tracing::warn!(bench = %self.id, "{err}"); } self.emit(ev); if bench_changed || st.busy() != was { self.emit_bench(&st); } }
+        pub fn update_entry(&self, id: &str, bench_changed: bool, change: impl FnOnce(&mut BenchEntry)) => self.mutate(bench_changed, |st| { let e = st.entry_mut(id)?; change(&mut e.entry); let entry = e.entry.clone(); Some((self.save_entry(st, &entry, None), BenchEvent::Entry(Box::new(entry)))) });
+        pub fn update_loop(&self, id: &str, change: impl FnOnce(&mut BenchLoop)) => self.mutate(false, |st| { let l = st.lp_mut(id)?; change(&mut l.lp); let lp = l.lp.clone(); Some((self.save_loop(st, &lp), BenchEvent::Loop(Box::new(lp)))) });
     }
 
     /// Loads `bench.json`, entries, and loops from `dir`, recovering records left active by a previous process.
@@ -366,76 +364,8 @@ impl Slot {
         Ok(slot)
     }
 
-    crate::util::delegate_methods! {
-        pub fn readable(bytes: &[u8]) -> bool => serde_json::from_slice::<BenchFile>(bytes).is_ok_and(|f| f.version == VERSION);
-        pub fn lock(&self) -> MutexGuard<'_, State> => lock(&self.state);
-        pub fn live(&self) -> Result<MutexGuard<'_, State>> => { let st = self.lock(); if st.deleted { Err(bench_not_found(&self.id)) } else { Ok(st) } };
-        pub fn image_path(&self, im: &ImageRecord) -> PathBuf => self.dir.join("images").join(&im.file);
-        fn item_path(&self, sub: &str, id: &str) -> PathBuf => self.dir.join(sub).join(format!("{id}.json"));
-        pub fn save_file(&self, state: &State, file: &BenchFile) -> Result<()> => self.save_if_live(state, &self.dir.join("bench.json"), file);
-        pub fn read_entry(&self, id: &str) -> Result<EntryFile> => read_json(&self.item_path("entries", id));
-        pub fn save_loop(&self, state: &State, lp: &BenchLoop) -> Result<()> => self.save_if_live(state, &self.item_path("loops", &lp.id), &LoopFile { version: VERSION, lp: lp.clone() });
-        pub fn emit(&self, event: BenchEvent) => if self.events.receiver_count() > 0 { let _ = self.events.send(SseFrame::bench(&event)); };
-        pub fn emit_bench(&self, state: &State) => if self.events.receiver_count() > 0 { self.emit(BenchEvent::Bench(Box::new(state.bench()))); };
-        pub fn subscribe(&self) -> broadcast::Receiver<SseFrame> => self.events.subscribe();
-    }
-
     fn save_if_live<T: Serialize>(&self, state: &State, path: &Path, val: &T) -> Result<()> {
         if state.deleted { Ok(()) } else { write_json(path, val) }
-    }
-    pub fn save_entry(
-        &self,
-        state: &State,
-        entry: &BenchEntry,
-        parts: Option<(&ResultParts, &[ImageOutcome])>,
-    ) -> Result<()> {
-        let ef = EntryFile {
-            version: VERSION,
-            entry: entry.clone(),
-            result: parts.map(|p| p.0.clone()),
-            images: parts.map(|p| p.1.to_vec()).unwrap_or_default(),
-        };
-        self.save_if_live(state, &self.item_path("entries", &entry.id), &ef)
-    }
-    pub fn remove_item(&self, sub: &str, id: &str) -> Result<()> {
-        let path = self.item_path(sub, id);
-        match std::fs::remove_file(&path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                Err(Error::internal(format!("removing {}: {e}", path.display())))
-            }
-            _ => Ok(()),
-        }
-    }
-
-    fn mutate(&self, bench_changed: bool, op: impl FnOnce(&mut State) -> Option<(Result<()>, BenchEvent)>) {
-        let mut st = self.lock();
-        let was = st.busy();
-        let Some((saved, ev)) = op(&mut st) else { return };
-        if let Err(err) = saved {
-            tracing::warn!(bench = %self.id, "{err}");
-        }
-        self.emit(ev);
-        if bench_changed || st.busy() != was {
-            self.emit_bench(&st);
-        }
-    }
-
-    pub fn update_entry(&self, id: &str, bench_changed: bool, change: impl FnOnce(&mut BenchEntry)) {
-        self.mutate(bench_changed, |st| {
-            let e = st.entry_mut(id)?;
-            change(&mut e.entry);
-            let entry = e.entry.clone();
-            Some((self.save_entry(st, &entry, None), BenchEvent::Entry(Box::new(entry))))
-        });
-    }
-
-    pub fn update_loop(&self, id: &str, change: impl FnOnce(&mut BenchLoop)) {
-        self.mutate(false, |st| {
-            let l = st.lp_mut(id)?;
-            change(&mut l.lp);
-            let lp = l.lp.clone();
-            Some((self.save_loop(st, &lp), BenchEvent::Loop(Box::new(lp))))
-        });
     }
 }
 
@@ -484,52 +414,11 @@ pub(super) mod test_util {
 
     use super::*;
 
-    pub(in crate::bench) fn plan_cond(c: &str, sevs: &[u8]) -> BenchPlanCondition {
-        BenchPlanCondition { condition: c.into(), severities: sevs.to_vec(), weight: 1.0, why: None }
-    }
-
-    pub(in crate::bench) fn image_rec(id: &str, side: u32, boxes: Vec<BBox>) -> ImageRecord {
-        ImageRecord {
-            id: id.into(),
-            file: format!("{id}.jpg"),
-            width: side,
-            height: side,
-            bytes: 1,
-            sha256: id.into(),
-            boxes,
-        }
-    }
-
-    pub(in crate::bench) fn bench_file(id: &str, classes: &[&str], images: Vec<ImageRecord>) -> BenchFile {
-        BenchFile {
-            version: VERSION,
-            id: id.into(),
-            name: "b".into(),
-            description: String::new(),
-            classes: classes.iter().map(|c| (*c).into()).collect(),
-            created: "2026-11-09T00:00:00Z".into(),
-            source: BenchSource::LabelJob { job_id: "lb_1".into() },
-            source_name: "src".into(),
-            seed: 0,
-            plan: BenchPlan::default(),
-            images,
-        }
-    }
-
-    pub(in crate::bench) fn bench_entry(
-        id: &str,
-        status: BenchEntryStatus,
-        score: Option<(f32, bool)>,
-    ) -> BenchEntry {
-        let mut e: BenchEntry = serde_json::from_value(serde_json::json!({
-            "id": id, "bench_id": "bn_1", "name": id, "contestant": { "kind": "external" },
-            "status": status, "created": "2026-11-09T00:00:00Z", "images": 1, "conditions": false,
-            "scored": true, "fingerprint": "", "missing_classes": [], "conditions_run": 0,
-            "progress": { "done": 0, "total": 0 }
-        }))
-        .unwrap();
-        e.score = score.map(|(total, partial)| BenchScore { total, partial, axes: vec![] });
-        e
+    crate::util::delegate_methods! {
+        pub(in crate::bench) fn plan_cond(c: &str, sevs: &[u8]) -> BenchPlanCondition => BenchPlanCondition { condition: c.into(), severities: sevs.to_vec(), weight: 1.0, why: None };
+        pub(in crate::bench) fn image_rec(id: &str, side: u32, boxes: Vec<BBox>) -> ImageRecord => ImageRecord { id: id.into(), file: format!("{id}.jpg"), width: side, height: side, bytes: 1, sha256: id.into(), boxes };
+        pub(in crate::bench) fn bench_file(id: &str, classes: &[&str], images: Vec<ImageRecord>) -> BenchFile => BenchFile { version: VERSION, id: id.into(), name: "b".into(), description: String::new(), classes: classes.iter().map(|c| (*c).into()).collect(), created: "2026-11-09T00:00:00Z".into(), source: BenchSource::LabelJob { job_id: "lb_1".into() }, source_name: "src".into(), seed: 0, plan: BenchPlan::default(), images };
+        pub(in crate::bench) fn bench_entry(id: &str, status: BenchEntryStatus, score: Option<(f32, bool)>) -> BenchEntry { let mut e: BenchEntry = serde_json::from_value(serde_json::json!({ "id": id, "bench_id": "bn_1", "name": id, "contestant": { "kind": "external" }, "status": status, "created": "2026-11-09T00:00:00Z", "images": 1, "conditions": false, "scored": true, "fingerprint": "", "missing_classes": [], "conditions_run": 0, "progress": { "done": 0, "total": 0 } })).unwrap(); e.score = score.map(|(total, partial)| BenchScore { total, partial, axes: vec![] }); e }
     }
 }
 

@@ -144,12 +144,9 @@ fn envs(out: Out) -> Result<(), CliError> {
 
 // ---- stats -------------------------------------------------------------------------------------------------------
 
-/// Canonical storage format name (`"packed"` or `"frames"`).
-pub(super) fn storage_str(s: WorldStorage) -> &'static str {
-    match s {
-        WorldStorage::Packed => "packed",
-        WorldStorage::Frames => "frames",
-    }
+delegate_methods! {
+    /// Canonical storage format name (`"packed"` or `"frames"`).
+    pub(super) fn storage_str(s: WorldStorage) -> &'static str { match s { WorldStorage::Packed => "packed", WorldStorage::Frames => "frames" } }
 }
 
 fn stats(args: WorldStatsArgs, out: Out) -> Result<(), CliError> {
@@ -312,30 +309,126 @@ pub(super) fn print_steps_after_done(out: Out, mut episodes: impl ExactSizeItera
 
 // ---- shared helpers ----------------------------------------------------------------------------------------------
 
-pub(crate) fn validate_env_name(name: &str) -> Result<String, CliError> {
-    let canonical = name.trim().to_ascii_lowercase();
-    if ALL_ENV_NAMES.contains(&canonical.as_str()) {
-        Ok(canonical)
-    } else {
-        Err(not_found_err("world_env_not_found", format!("unknown built-in world environment `{name}`"))
-            .hint(format!("available environments: {} (`folo world envs`)", ALL_ENV_NAMES.join(", "))))
+delegate_methods! {
+    /// Validates a built-in world environment name and returns its canonical lowercase ID.
+    pub(crate) fn validate_env_name(name: &str) -> Result<String, CliError> {
+        let canonical = name.trim().to_ascii_lowercase();
+        if ALL_ENV_NAMES.contains(&canonical.as_str()) { Ok(canonical) } else { Err(not_found_err("world_env_not_found", format!("unknown built-in world environment `{name}`")).hint(format!("available environments: {} (`folo world envs`)", ALL_ENV_NAMES.join(", ")))) }
     }
-}
-
-pub(super) fn validate_bench_env_name(name: &str) -> Result<String, CliError> {
-    let canonical = validate_env_name(name)?;
-    if ENV_NAMES.contains(&canonical.as_str()) {
-        Ok(canonical)
-    } else {
-        Err(invalid_config(format!(
-            "environment `{canonical}` is not part of the 4-axis benchmark suite (supported: {})",
-            ENV_NAMES.join(", ")
-        ))
-        .hint(format!(
-            "use one of {} with `folo world bench`, or run `folo world eval --env {canonical}`",
-            ENV_NAMES.join(", ")
-        )))
+    /// Validates that `name` is part of the 4-axis world benchmark suite.
+    pub(super) fn validate_bench_env_name(name: &str) -> Result<String, CliError> {
+        let canonical = validate_env_name(name)?;
+        if ENV_NAMES.contains(&canonical.as_str()) { Ok(canonical) } else { Err(invalid_config(format!("environment `{canonical}` is not part of the 4-axis benchmark suite (supported: {})", ENV_NAMES.join(", "))).hint(format!("use one of {} with `folo world bench`, or run `folo world eval --env {canonical}`", ENV_NAMES.join(", ")))) }
     }
+    /// Formats a [`TimeSchedule`] into its CLI flag form.
+    pub(super) fn format_schedule(schedule: TimeSchedule) -> String {
+        match schedule { TimeSchedule::Uniform => "uniform".to_string(), TimeSchedule::Cosine => "cosine".to_string(), TimeSchedule::Shifted(s) => format!("shifted:{s}") }
+    }
+    /// Normalizes `-0.0` to `0.0`.
+    #[inline] pub(super) fn normalize_zero(v: f32) -> f32 { if v == 0.0 { 0.0 } else { v } }
+    /// Initializes and validates the compute device requested for a world command.
+    pub(crate) fn resolve_world_device(command: &str, device_str: &str) -> Result<Device, CliError> {
+        crate::engine::init_device(device_str);
+        let device = folo_vision::train::resolve_device(device_str).map_err(|e| crate::engine::engine_error(command, e))?;
+        folo_vision::train::can_place(device).map_err(|e| crate::engine::engine_error(command, e))?;
+        Ok(device)
+    }
+    /// Canonical display string for a compute [`Device`].
+    pub(crate) fn device_label(device: Device) -> String { match device { Device::Cpu => "cpu".to_string(), Device::Gpu(i) => format!("gpu:{i}") } }
+    /// Opens a world dataset directory or manifest path.
+    pub(crate) fn open_world_dataset(path: &Path) -> Result<LoadedWorldDataset, CliError> {
+        bail_if!(!path.exists(), not_found_err("world_dataset_not_found", format!("{} does not exist", json::path(path))).hint("pass a world dataset folder or `world.yaml` path (generate one with `folo world synth`)"));
+        open_world(path).map_err(|e| world_data_error(e, path))
+    }
+    /// Formats an error path with fallback when empty.
+    pub(super) fn display_data_path(err_path: &Path, fallback: &Path) -> String {
+        if !err_path.as_os_str().is_empty() { json::path(err_path) } else if !fallback.as_os_str().is_empty() { json::path(fallback) } else { "<unknown path>".into() }
+    }
+    /// Rejects an empty CLI path flag value.
+    pub(crate) fn check_non_empty_path(flag: &str, path: &Path) -> Result<(), CliError> { usage_if!(path.as_os_str().is_empty(), "{flag} path must not be empty"); Ok(()) }
+    /// Rejects an empty optional CLI path flag value.
+    pub(crate) fn check_optional_path(flag: &str, path: Option<&Path>) -> Result<(), CliError> { path.map_or(Ok(()), |p| check_non_empty_path(flag, p)) }
+    /// Checks an integer flag is at least 1.
+    pub(crate) fn check_pos(flag: &str, v: impl Into<Option<u64>>) -> Result<(), CliError> { check_bound_u64(flag, v, bounds::POSITIVE_INT, "at least 1") }
+    /// Checks an optional integer flag against [`NumericBounds`].
+    pub(crate) fn check_bound_u64(flag: &str, v: impl Into<Option<u64>>, b: NumericBounds, desc: &str) -> Result<(), CliError> { let Some(v) = v.into() else { return Ok(()) }; invalid_if!(!b.contains_u64(v), "{flag} must be {desc}, got {v}"); Ok(()) }
+    /// Checks an optional `f64` flag against [`NumericBounds`].
+    pub(crate) fn check_bound_f64(flag: &str, v: impl Into<Option<f64>>, b: NumericBounds, desc: &str) -> Result<(), CliError> { let Some(v) = v.into() else { return Ok(()) }; invalid_if!(!b.contains_f64(v), "{flag} must be finite {desc}, got {v}"); Ok(()) }
+    fn check_bound_f32(flag: &str, v: Option<f32>, b: NumericBounds, desc: &str) -> Result<(), CliError> { let Some(v) = v else { return Ok(()) }; invalid_if!(!b.contains_f64(f64::from(v)), "{flag} must be finite {desc}, got {v}"); Ok(()) }
+    /// Checks an optional `f32` flag is in `0..=1`.
+    pub(crate) fn check_unit_f32(flag: &str, v: impl Into<Option<f32>>) -> Result<(), CliError> { check_bound_f32(flag, v.into(), bounds::UNIT_INTERVAL, "in 0..=1") }
+    /// Checks an optional `f32` flag is finite and non-negative.
+    pub(crate) fn check_non_neg_f32(flag: &str, v: impl Into<Option<f32>>) -> Result<(), CliError> { check_bound_f32(flag, v.into(), bounds::NON_NEGATIVE_FLOAT, "and >= 0") }
+    /// Probes a built-in environment's action space.
+    pub(crate) fn probe_env_action_space(env_id: &str, resolution: [u32; 2], continuous: bool) -> Result<ActionSpace, CliError> {
+        let cfg = EnvConfig { resolution, fps: 15.0, max_steps: 32, continuous: Some(continuous) };
+        Ok(create_env(env_id, cfg).map_err(|e| invalid_config(e.to_string()))?.action_space())
+    }
+    /// Checks that a candidate action space matches a world checkpoint's saved action space.
+    pub(super) fn check_action_space_compat(meta: &WorldWeightsMeta, candidate: &ActionSpace, source_label: &str) -> Result<(), CliError> {
+        check_action_space_compat_raw(meta.action_space.as_ref(), &meta.model.action, candidate, source_label)
+    }
+    /// Loads an RGB image from disk for world inference.
+    pub(crate) fn load_rgb_image(path: &Path) -> Result<Image, CliError> {
+        bail_if!(!path.exists(), not_found_err("image_not_found", format!("{} does not exist", json::path(path))).hint("pass a readable `.png`, `.jpg`, `.jpeg`, `.bmp`, or `.webp` image path"));
+        let rgb = image::open(path).map_err(|e| rt_err("image_decode_failed", format!("cannot decode image {}: {e}", json::path(path))))?.to_rgb8();
+        Image::from_raw(rgb.width(), rgb.height(), rgb.into_raw()).map_err(|e| rt_err("image_decode_failed", format!("invalid RGB image {}: {e}", json::path(path))))
+    }
+    /// Extracts transition action `idx` from [`EpisodeTransitions`].
+    pub(crate) fn extract_transition_action(space: &ActionSpace, trans: &EpisodeTransitions, idx: usize) -> Option<Action> {
+        match space {
+            ActionSpace::Discrete { .. } => trans.actions_discrete.get(idx).copied().map(Action::Discrete),
+            ActionSpace::Continuous { dim, .. } => { let start = idx.checked_mul(*dim)?; trans.actions_continuous.get(start..start.checked_add(*dim)?).map(|s| Action::Continuous(s.to_vec())) }
+        }
+    }
+    /// Open a training dataset and report an empty split with the calling command's recovery hint.
+    pub(crate) fn open_training_dataset(data_path: &Path, hint: &str) -> Result<LoadedWorldDataset, CliError> {
+        let loaded = open_world_dataset(data_path)?;
+        bail_if!(loaded.train.is_empty(), rt_err("invalid_dataset", format!("{} has no training episodes", json::path(data_path))).hint(hint));
+        Ok(loaded)
+    }
+    /// Creates `path`'s parent directory if non-empty.
+    pub(crate) fn ensure_parent_dir(path: &Path) -> Result<(), CliError> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) { std::fs::create_dir_all(parent).map_err(|e| io_err(format!("cannot create {}: {e}", json::path(parent))))?; }
+        Ok(())
+    }
+    /// Installs Ctrl+C and optional stop-file watchers returning a shared stop flag.
+    pub(crate) fn watch_run_stop(dir: Option<&Path>, interrupt_msg: &'static str) -> Arc<AtomicBool> {
+        let stop = Arc::new(AtomicBool::new(false));
+        crate::train::watch_interrupt(stop.clone(), interrupt_msg);
+        if let Some(d) = dir { crate::train::watch_stop_file(d, stop.clone()); }
+        stop
+    }
+    /// Builds `{ last_path, best_path }` JSON for a training run directory.
+    pub(crate) fn run_weights_json(dir: &Path, best_ok: bool) -> Value {
+        let weights = dir.join("weights");
+        let (last, best) = (weights.join("last.folo"), weights.join("best.folo"));
+        json!({ "last_path": last.is_file().then(|| json::path(&last)), "best_path": (best_ok && best.is_file()).then(|| json::path(&best)) })
+    }
+    /// Counts non-excluded model parameters in a `.folo` file.
+    pub(crate) fn count_model_params(file: &FoloFile, exclude: impl Fn(&str) -> bool) -> u64 {
+        file.tensor_infos().iter().filter(|t| Namespace::of(&t.name) == Namespace::Model && !exclude(&t.name)).map(|t| t.shape.iter().fold(1u64, |acc, &d| acc.saturating_mul(d as u64))).sum()
+    }
+    /// Loads a [`FlowWorldModel`] from disk, moves it to `device`, and sets eval mode.
+    pub(super) fn load_world_model(path: &Path, device: Device) -> Result<(FlowWorldModel, WorldWeightsMeta), CliError> {
+        require_model_exists(path, true, "pass a `.folo` world weights or checkpoint file written by `folo world train` or `folo world export`")?;
+        let (mut model, meta) = load_world_weights(path).map_err(|e| world_weights_error(path, e))?;
+        place_eval(&mut model, device, |e| world_error("world", WorldError::Nn(e)))?;
+        Ok((model, meta))
+    }
+    /// Formats a [`WorldError`] for a world checkpoint path.
+    pub(super) fn world_weights_error(path: &Path, e: WorldError) -> CliError {
+        world_file_error(path, e, "world", "pass a `.folo` file with `folo.task = \"world\"` produced by `folo world train` or `folo world export`")
+    }
+    /// Converts a dataset [`ActionSpace`] to its API wire type.
+    pub(super) fn action_space_to_api(space: &ActionSpace) -> WorldActionSpace {
+        match space {
+            ActionSpace::Discrete { names } => WorldActionSpace::Discrete { names: names.clone() },
+            ActionSpace::Continuous { dim, names, low, high } => WorldActionSpace::Continuous { dim: *dim as u32, names: names.clone(), low: low.clone(), high: high.clone() },
+        }
+    }
+    /// Human-readable description of an [`ActionSpace`].
+    pub(crate) fn describe_action_space(space: &ActionSpace) -> String { describe_api_action_space(&action_space_to_api(space)) }
 }
 
 pub(super) fn parse_schedule(spec: &str) -> Result<TimeSchedule, CliError> {
@@ -362,19 +455,6 @@ pub(super) fn parse_schedule(spec: &str) -> Result<TimeSchedule, CliError> {
     }
 }
 
-pub(super) fn format_schedule(schedule: TimeSchedule) -> String {
-    match schedule {
-        TimeSchedule::Uniform => "uniform".to_string(),
-        TimeSchedule::Cosine => "cosine".to_string(),
-        TimeSchedule::Shifted(s) => format!("shifted:{s}"),
-    }
-}
-
-#[inline]
-pub(super) fn normalize_zero(v: f32) -> f32 {
-    if v == 0.0 { 0.0 } else { v }
-}
-
 pub(crate) fn parse_size(spec: &str, min: u32, max: u32, multiple_of: u32) -> Result<[u32; 2], CliError> {
     let s = spec.trim();
     let (w_str, h_str) = match s.split_once(['x', 'X']) {
@@ -395,40 +475,6 @@ pub(crate) fn parse_size(spec: &str, min: u32, max: u32, multiple_of: u32) -> Re
         );
     }
     Ok([w, h])
-}
-
-pub(crate) fn resolve_world_device(command: &str, device_str: &str) -> Result<Device, CliError> {
-    crate::engine::init_device(device_str);
-    let device = folo_vision::train::resolve_device(device_str)
-        .map_err(|e| crate::engine::engine_error(command, e))?;
-    folo_vision::train::can_place(device).map_err(|e| crate::engine::engine_error(command, e))?;
-    Ok(device)
-}
-
-pub(crate) fn device_label(device: Device) -> String {
-    match device {
-        Device::Cpu => "cpu".to_string(),
-        Device::Gpu(i) => format!("gpu:{i}"),
-    }
-}
-
-pub(crate) fn open_world_dataset(path: &Path) -> Result<LoadedWorldDataset, CliError> {
-    bail_if!(
-        !path.exists(),
-        not_found_err("world_dataset_not_found", format!("{} does not exist", json::path(path)))
-            .hint("pass a world dataset folder or `world.yaml` path (generate one with `folo world synth`)",)
-    );
-    open_world(path).map_err(|e| world_data_error(e, path))
-}
-
-pub(super) fn display_data_path(err_path: &Path, fallback: &Path) -> String {
-    if !err_path.as_os_str().is_empty() {
-        json::path(err_path)
-    } else if !fallback.as_os_str().is_empty() {
-        json::path(fallback)
-    } else {
-        "<unknown path>".into()
-    }
 }
 
 pub(crate) fn world_data_error(e: DataError, path: &Path) -> CliError {
@@ -460,64 +506,6 @@ pub(crate) fn world_data_error(e: DataError, path: &Path) -> CliError {
         DataError::Config(m) => invalid_config(m),
         e => io_err(e.to_string()),
     }
-}
-
-pub(crate) fn check_non_empty_path(flag: &str, path: &Path) -> Result<(), CliError> {
-    usage_if!(path.as_os_str().is_empty(), "{flag} path must not be empty");
-    Ok(())
-}
-
-pub(crate) fn check_optional_path(flag: &str, path: Option<&Path>) -> Result<(), CliError> {
-    path.map_or(Ok(()), |p| check_non_empty_path(flag, p))
-}
-
-pub(crate) fn check_pos(flag: &str, v: impl Into<Option<u64>>) -> Result<(), CliError> {
-    check_bound_u64(flag, v, bounds::POSITIVE_INT, "at least 1")
-}
-
-pub(crate) fn check_bound_u64(
-    flag: &str,
-    v: impl Into<Option<u64>>,
-    b: NumericBounds,
-    desc: &str,
-) -> Result<(), CliError> {
-    let Some(v) = v.into() else { return Ok(()) };
-    invalid_if!(!b.contains_u64(v), "{flag} must be {desc}, got {v}");
-    Ok(())
-}
-
-pub(crate) fn check_bound_f64(
-    flag: &str,
-    v: impl Into<Option<f64>>,
-    b: NumericBounds,
-    desc: &str,
-) -> Result<(), CliError> {
-    let Some(v) = v.into() else { return Ok(()) };
-    invalid_if!(!b.contains_f64(v), "{flag} must be finite {desc}, got {v}");
-    Ok(())
-}
-
-fn check_bound_f32(flag: &str, v: Option<f32>, b: NumericBounds, desc: &str) -> Result<(), CliError> {
-    let Some(v) = v else { return Ok(()) };
-    invalid_if!(!b.contains_f64(f64::from(v)), "{flag} must be finite {desc}, got {v}");
-    Ok(())
-}
-
-pub(crate) fn check_unit_f32(flag: &str, v: impl Into<Option<f32>>) -> Result<(), CliError> {
-    check_bound_f32(flag, v.into(), bounds::UNIT_INTERVAL, "in 0..=1")
-}
-
-pub(crate) fn check_non_neg_f32(flag: &str, v: impl Into<Option<f32>>) -> Result<(), CliError> {
-    check_bound_f32(flag, v.into(), bounds::NON_NEGATIVE_FLOAT, "and >= 0")
-}
-
-pub(crate) fn probe_env_action_space(
-    env_id: &str,
-    resolution: [u32; 2],
-    continuous: bool,
-) -> Result<ActionSpace, CliError> {
-    let cfg = EnvConfig { resolution, fps: 15.0, max_steps: 32, continuous: Some(continuous) };
-    Ok(create_env(env_id, cfg).map_err(|e| invalid_config(e.to_string()))?.action_space())
 }
 
 pub(crate) fn resolve_default_action_space(
@@ -563,14 +551,6 @@ pub(crate) fn check_action_space_compat_raw(
     Ok(())
 }
 
-pub(super) fn check_action_space_compat(
-    meta: &WorldWeightsMeta,
-    candidate: &ActionSpace,
-    source_label: &str,
-) -> Result<(), CliError> {
-    check_action_space_compat_raw(meta.action_space.as_ref(), &meta.model.action, candidate, source_label)
-}
-
 pub(super) fn load_vae_for_world_model(
     meta: &WorldWeightsMeta,
     model_path: &Path,
@@ -595,27 +575,17 @@ pub(super) fn load_vae_for_world_model(
     }
 }
 
-pub(crate) fn load_rgb_image(path: &Path) -> Result<Image, CliError> {
-    if !path.exists() {
-        return Err(not_found_err("image_not_found", format!("{} does not exist", json::path(path)))
-            .hint("pass a readable `.png`, `.jpg`, `.jpeg`, `.bmp`, or `.webp` image path"));
-    }
-    let rgb = image::open(path)
-        .map_err(|e| rt_err("image_decode_failed", format!("cannot decode image {}: {e}", json::path(path))))?
-        .to_rgb8();
-    Image::from_raw(rgb.width(), rgb.height(), rgb.into_raw())
-        .map_err(|e| rt_err("image_decode_failed", format!("invalid RGB image {}: {e}", json::path(path))))
-}
-
 pub(crate) fn list_frame_files(dir: &Path, empty_hint: &str) -> Result<Vec<PathBuf>, CliError> {
-    if !dir.exists() {
-        return Err(not_found_err("path_not_found", format!("{} does not exist", json::path(dir)))
-            .hint("pass a directory containing `.png` / `.jpg` frames for `--frames`"));
-    }
-    if !dir.is_dir() {
-        return Err(invalid_config(format!("--frames {} is not a directory", json::path(dir)))
-            .hint("pass a directory of image frames"));
-    }
+    bail_if!(
+        !dir.exists(),
+        not_found_err("path_not_found", format!("{} does not exist", json::path(dir)))
+            .hint("pass a directory containing `.png` / `.jpg` frames for `--frames`")
+    );
+    bail_if!(
+        !dir.is_dir(),
+        invalid_config(format!("--frames {} is not a directory", json::path(dir)))
+            .hint("pass a directory of image frames")
+    );
     let mut files = Vec::new();
     for entry in std::fs::read_dir(dir)
         .map_err(|e| io_err(format!("cannot read --frames {}: {e}", json::path(dir))))?
@@ -630,32 +600,18 @@ pub(crate) fn list_frame_files(dir: &Path, empty_hint: &str) -> Result<Vec<PathB
         }
     }
     files.sort();
-    if files.is_empty() {
-        return Err(rt_err(
+    bail_if!(
+        files.is_empty(),
+        rt_err(
             "invalid_dataset",
             format!(
                 "--frames {} contains no supported image files (.png/.jpg/.jpeg/.bmp/.webp)",
                 json::path(dir)
             ),
         )
-        .hint(empty_hint));
-    }
+        .hint(empty_hint)
+    );
     Ok(files)
-}
-
-pub(crate) fn extract_transition_action(
-    space: &ActionSpace,
-    trans: &EpisodeTransitions,
-    idx: usize,
-) -> Option<Action> {
-    match space {
-        ActionSpace::Discrete { .. } => trans.actions_discrete.get(idx).copied().map(Action::Discrete),
-        ActionSpace::Continuous { dim, .. } => {
-            let start = idx.checked_mul(*dim)?;
-            let end = start.checked_add(*dim)?;
-            trans.actions_continuous.get(start..end).map(|s| Action::Continuous(s.to_vec()))
-        }
-    }
 }
 
 pub(crate) fn open_world_episode<'a>(
@@ -671,61 +627,18 @@ pub(crate) fn open_world_episode<'a>(
             .hint("pass `--split train` or generate a dataset with a non-empty validation split")
     );
     let ep_idx = episode.unwrap_or(0);
-    if ep_idx >= split_ds.len() {
-        return Err(not_found_err(
+    bail_if!(
+        ep_idx >= split_ds.len(),
+        not_found_err(
             "world_episode_not_found",
             format!(
                 "episode index {ep_idx} is out of range for split `{split}` (has {} episode(s))",
                 split_ds.len()
             ),
         )
-        .hint(format!("pass `--episode` in 0..{}", split_ds.len())));
-    }
+        .hint(format!("pass `--episode` in 0..{}", split_ds.len()))
+    );
     Ok((split_ds, ep_idx))
-}
-
-/// Open a training dataset and report an empty split with the calling command's recovery hint.
-pub(crate) fn open_training_dataset(data_path: &Path, hint: &str) -> Result<LoadedWorldDataset, CliError> {
-    let loaded = open_world_dataset(data_path)?;
-    if loaded.train.is_empty() {
-        return Err(rt_err("invalid_dataset", format!("{} has no training episodes", json::path(data_path)))
-            .hint(hint));
-    }
-    Ok(loaded)
-}
-
-pub(crate) fn ensure_parent_dir(path: &Path) -> Result<(), CliError> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| io_err(format!("cannot create {}: {e}", json::path(parent))))?;
-    }
-    Ok(())
-}
-
-pub(crate) fn watch_run_stop(dir: Option<&Path>, interrupt_msg: &'static str) -> Arc<AtomicBool> {
-    let stop = Arc::new(AtomicBool::new(false));
-    crate::train::watch_interrupt(stop.clone(), interrupt_msg);
-    if let Some(d) = dir {
-        crate::train::watch_stop_file(d, stop.clone());
-    }
-    stop
-}
-
-pub(crate) fn run_weights_json(dir: &Path, best_ok: bool) -> Value {
-    let weights = dir.join("weights");
-    let (last, best) = (weights.join("last.folo"), weights.join("best.folo"));
-    json!({
-        "last_path": last.is_file().then(|| json::path(&last)),
-        "best_path": (best_ok && best.is_file()).then(|| json::path(&best)),
-    })
-}
-
-pub(crate) fn count_model_params(file: &FoloFile, exclude: impl Fn(&str) -> bool) -> u64 {
-    file.tensor_infos()
-        .iter()
-        .filter(|t| Namespace::of(&t.name) == Namespace::Model && !exclude(&t.name))
-        .map(|t| t.shape.iter().fold(1u64, |acc, &d| acc.saturating_mul(d as u64)))
-        .sum()
 }
 
 pub(super) fn world_file_error(path: &Path, e: WorldError, kind: &str, hint: &str) -> CliError {
@@ -745,29 +658,6 @@ pub(super) fn world_file_error(path: &Path, e: WorldError, kind: &str, hint: &st
     }
 }
 
-pub(super) fn load_world_model(
-    path: &Path,
-    device: Device,
-) -> Result<(FlowWorldModel, WorldWeightsMeta), CliError> {
-    require_model_exists(
-        path,
-        true,
-        "pass a `.folo` world weights or checkpoint file written by `folo world train` or `folo world export`",
-    )?;
-    let (mut model, meta) = load_world_weights(path).map_err(|e| world_weights_error(path, e))?;
-    place_eval(&mut model, device, |e| world_error("world", WorldError::Nn(e)))?;
-    Ok((model, meta))
-}
-
-pub(super) fn world_weights_error(path: &Path, e: WorldError) -> CliError {
-    world_file_error(
-        path,
-        e,
-        "world",
-        "pass a `.folo` file with `folo.task = \"world\"` produced by `folo world train` or `folo world export`",
-    )
-}
-
 pub(crate) fn world_error(command: &str, e: WorldError) -> CliError {
     let msg = folo_api::codes::cap(&e.to_string(), folo_api::codes::MAX_MESSAGE_CHARS);
     match e {
@@ -780,22 +670,6 @@ pub(crate) fn world_error(command: &str, e: WorldError) -> CliError {
         WorldError::Core(core) => crate::engine::engine_error(command, core.into()),
         WorldError::Stopped => rt_err("interrupted", msg),
     }
-}
-
-pub(super) fn action_space_to_api(space: &ActionSpace) -> WorldActionSpace {
-    match space {
-        ActionSpace::Discrete { names } => WorldActionSpace::Discrete { names: names.clone() },
-        ActionSpace::Continuous { dim, names, low, high } => WorldActionSpace::Continuous {
-            dim: *dim as u32,
-            names: names.clone(),
-            low: low.clone(),
-            high: high.clone(),
-        },
-    }
-}
-
-pub(crate) fn describe_action_space(space: &ActionSpace) -> String {
-    describe_api_action_space(&action_space_to_api(space))
 }
 
 fn describe_api_action_space(space: &WorldActionSpace) -> String {

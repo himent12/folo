@@ -20,6 +20,48 @@ macro_rules! bail_if {
     };
 }
 
+/// Generate thin forwarding or expression-bodied functions/methods without repetitive braces.
+macro_rules! delegate_methods {
+    () => {};
+    (@gen [$($head:tt)*] [$($g:tt)*] > ($($args:tt)*) $(-> $ret:ty)? => $body:expr; $($rest:tt)*) => {
+        $($head)* < $($g)* > ($($args)*) $(-> $ret)? { $body }
+        delegate_methods!($($rest)*);
+    };
+    (@gen [$($head:tt)*] [$($g:tt)*] > ($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } $($rest:tt)*) => {
+        $($head)* < $($g)* > ($($args)*) $(-> $ret)? { $($body)* }
+        delegate_methods!($($rest)*);
+    };
+    (@gen [$($head:tt)*] [$($g:tt)*] >> ($($args:tt)*) $(-> $ret:ty)? => $body:expr; $($rest:tt)*) => {
+        $($head)* < $($g)* > > ($($args)*) $(-> $ret)? { $body }
+        delegate_methods!($($rest)*);
+    };
+    (@gen [$($head:tt)*] [$($g:tt)*] >> ($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } $($rest:tt)*) => {
+        $($head)* < $($g)* > > ($($args)*) $(-> $ret)? { $($body)* }
+        delegate_methods!($($rest)*);
+    };
+    (@gen [$($head:tt)*] [$($g:tt)*] $t:tt $($rest:tt)*) => {
+        delegate_methods!(@gen [$($head)*] [$($g)* $t] $($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis async fn $name:ident < $($rest:tt)*) => { delegate_methods!(@gen [$(#[$m])* $vis async fn $name] [] $($rest)*); };
+    ($(#[$m:meta])* $vis:vis fn $name:ident < $($rest:tt)*) => { delegate_methods!(@gen [$(#[$m])* $vis fn $name] [] $($rest)*); };
+    ($(#[$m:meta])* $vis:vis fn $name:ident($($args:tt)*) $(-> $ret:ty)? => $body:expr; $($rest:tt)*) => {
+        $(#[$m])* $vis fn $name($($args)*) $(-> $ret)? { $body }
+        delegate_methods!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis async fn $name:ident($($args:tt)*) $(-> $ret:ty)? => $body:expr; $($rest:tt)*) => {
+        $(#[$m])* $vis async fn $name($($args)*) $(-> $ret)? { $body }
+        delegate_methods!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis fn $name:ident($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } $($rest:tt)*) => {
+        $(#[$m])* $vis fn $name($($args)*) $(-> $ret)? { $($body)* }
+        delegate_methods!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis async fn $name:ident($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } $($rest:tt)*) => {
+        $(#[$m])* $vis async fn $name($($args)*) $(-> $ret)? { $($body)* }
+        delegate_methods!($($rest)*);
+    };
+}
+
 mod batch_cache;
 pub mod bench;
 mod confine;

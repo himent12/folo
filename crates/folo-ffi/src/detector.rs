@@ -34,29 +34,10 @@ struct DetectorInner {
 }
 
 impl DetectorInner {
-    fn checkpoint_profile(&self) -> CheckpointProfile {
-        let mut cp = CheckpointProfile::from_detector(self.predictor.detector());
-        cp.default_head = self.default_head;
-        cp.imgsz = self.model_imgsz;
-        cp
-    }
-
-    fn restore_default_head(&mut self) {
-        if self.predictor.detector().head_mode() != self.default_head {
-            let mut cfg = self.predictor.config().clone();
-            cfg.head = Some(self.default_head);
-            let _ = self.predictor.set_config(cfg);
-        }
-    }
-
-    fn resolve_predict(
-        &self,
-        opts: &PredictOptions,
-    ) -> FfiResult<(ResolvedInference, Option<std::collections::BTreeMap<u32, f32>>)> {
-        let (resolved, per_class_conf) = opts.resolve(&self.checkpoint_profile(), self.default_imgsz)?;
-        let resolved =
-            resolved.with_model_tables(self.predictor.detector()).map_err(FfiError::from_vision)?;
-        Ok((resolved, per_class_conf))
+    crate::error::delegate_methods! {
+        fn checkpoint_profile(&self) -> CheckpointProfile { let mut cp = CheckpointProfile::from_detector(self.predictor.detector()); cp.default_head = self.default_head; cp.imgsz = self.model_imgsz; cp }
+        fn restore_default_head(&mut self) { if self.predictor.detector().head_mode() != self.default_head { let mut cfg = self.predictor.config().clone(); cfg.head = Some(self.default_head); let _ = self.predictor.set_config(cfg); } }
+        fn resolve_predict(&self, opts: &PredictOptions) -> FfiResult<(ResolvedInference, Option<std::collections::BTreeMap<u32, f32>>)> { let (resolved, per_class_conf) = opts.resolve(&self.checkpoint_profile(), self.default_imgsz)?; Ok((resolved.with_model_tables(self.predictor.detector()).map_err(FfiError::from_vision)?, per_class_conf)) }
     }
 }
 
@@ -78,8 +59,19 @@ pub(crate) struct DetectorHandle {
 
 pub(crate) static DETECTORS: HandleTable<DetectorHandle, FoloDetector> = HandleTable::new("detector");
 
-fn precision_str(predictor: &Predictor) -> &'static str {
-    if predictor.detector().int8().is_some() { "int8" } else { predictor.precision().as_str() }
+crate::error::delegate_methods! {
+    fn precision_str(predictor: &Predictor) -> &'static str { if predictor.detector().int8().is_some() { "int8" } else { predictor.precision().as_str() } }
+    fn metadata_json(predictor: &Predictor, resolved: &ResolvedInference) -> FfiResult<MetadataJson> { MetadataJson::new(&Metadata { device: predictor.device().to_string(), precision: precision_str(predictor), effective: resolved.to_api(), iou_rank_blend: (resolved.iou_rank_blend > 0.0).then_some(resolved.iou_rank_blend) }) }
+    fn add_decode_time(pred: &mut Prediction, decode_ms: f64) { if decode_ms > 0.0 { pred.timing = folo_vision::Timing::new(pred.timing.preprocess_ms + decode_ms, pred.timing.inference_ms, pred.timing.postprocess_ms); } }
+    /// Runs single-image prediction on borrowed pixels, adding `extra_decode_ms` to preprocess timing.
+    pub(crate) fn predict_view(handle: &DetectorHandle, view: ImageView<'_>, opts: &PredictOptions, extra_decode_ms: f64) -> FfiResult<*mut FoloPrediction> { with_predictor(handle, opts, false, |predictor, resolved| { let mut pred = predictor.predict_view(view).map_err(FfiError::from_vision)?; add_decode_time(&mut pred, extra_decode_ms); let metadata = metadata_json(predictor, resolved)?; let json = prediction_json(&pred, predictor.classes(), &metadata)?; Ok(alloc_prediction(&pred, json)) }) }
+    fn validate_predict_opts(handle: &DetectorHandle, opts: &PredictOptions) -> FfiResult<()> { lock_unpoisoned(&handle.inner).resolve_predict(opts).map(|_| ()) }
+    /// Decodes an image file on disk and predicts it.
+    pub(crate) fn predict_file(handle: &DetectorHandle, path: &Path, opts: &PredictOptions) -> FfiResult<*mut FoloPrediction> { check_non_empty_path(path, "image_path")?; validate_predict_opts(handle, opts)?; let t0 = Instant::now(); let img = folo_data::read_image(path).map_err(FfiError::from_data)?; predict_view(handle, (&img).into(), opts, t0.elapsed().as_secs_f64() * 1e3) }
+    fn decode_file_bytes(path: &Path, bytes: &[u8]) -> folo_data::Result<Image> { folo_data::decode(bytes).map_err(|err| match err { DataError::Image { message, .. } => DataError::Image { path: path.into(), message }, other => other }) }
+    fn read_candidate(path: &Path, len: u64) -> std::io::Result<Option<Vec<u8>>> { match read_regular(path, len) { Err(err) if cfg!(unix) && err.kind() == std::io::ErrorKind::WouldBlock => Ok(None), result => result } }
+    /// Runs hardware latency-budget preset profiling on the detector's live device and weights.
+    pub(crate) fn profile_detector_handle(handle: &DetectorHandle, probe: Option<&Image>, opts: &ProfileOptions) -> FfiResult<String> { let mut guard = lock_unpoisoned(&handle.inner); guard.restore_default_head(); let cfg = opts.to_profile_config(guard.default_imgsz, guard.model_imgsz)?; let report: InferenceProfileReport = profile_predictor(&mut guard.predictor, probe.map(std::slice::from_ref), &cfg).map_err(FfiError::from_vision)?; to_json(&report) }
 }
 
 /// Loads a `.folo` checkpoint (`folo-*` or `folo2-*`) according to `opts`.
@@ -146,15 +138,6 @@ pub(crate) fn detector_info_json(handle: &DetectorHandle) -> FfiResult<String> {
     to_json(&info)
 }
 
-fn metadata_json(predictor: &Predictor, resolved: &ResolvedInference) -> FfiResult<MetadataJson> {
-    MetadataJson::new(&Metadata {
-        device: predictor.device().to_string(),
-        precision: precision_str(predictor),
-        effective: resolved.to_api(),
-        iou_rank_blend: (resolved.iou_rank_blend > 0.0).then_some(resolved.iou_rank_blend),
-    })
-}
-
 /// Keep the lock and head restoration guard alive until all results have been staged.
 fn with_predictor<T>(
     handle: &DetectorHandle,
@@ -175,49 +158,6 @@ fn with_predictor<T>(
         predictor.set_max_nms(resolved.nms_kind.is_matrix().then_some(MAX_MATRIX_NMS_CANDIDATES));
     }
     run(predictor, &resolved)
-}
-
-fn add_decode_time(pred: &mut Prediction, decode_ms: f64) {
-    if decode_ms > 0.0 {
-        pred.timing = folo_vision::Timing::new(
-            pred.timing.preprocess_ms + decode_ms,
-            pred.timing.inference_ms,
-            pred.timing.postprocess_ms,
-        );
-    }
-}
-
-/// Runs single-image prediction on borrowed pixels, adding `extra_decode_ms` to preprocess timing.
-pub(crate) fn predict_view(
-    handle: &DetectorHandle,
-    view: ImageView<'_>,
-    opts: &PredictOptions,
-    extra_decode_ms: f64,
-) -> FfiResult<*mut FoloPrediction> {
-    with_predictor(handle, opts, false, |predictor, resolved| {
-        let mut pred = predictor.predict_view(view).map_err(FfiError::from_vision)?;
-        add_decode_time(&mut pred, extra_decode_ms);
-        let metadata = metadata_json(predictor, resolved)?;
-        let json = prediction_json(&pred, predictor.classes(), &metadata)?;
-        Ok(alloc_prediction(&pred, json))
-    })
-}
-
-fn validate_predict_opts(handle: &DetectorHandle, opts: &PredictOptions) -> FfiResult<()> {
-    lock_unpoisoned(&handle.inner).resolve_predict(opts).map(|_| ())
-}
-
-/// Decodes an image file on disk and predicts it.
-pub(crate) fn predict_file(
-    handle: &DetectorHandle,
-    path: &Path,
-    opts: &PredictOptions,
-) -> FfiResult<*mut FoloPrediction> {
-    check_non_empty_path(path, "image_path")?;
-    validate_predict_opts(handle, opts)?;
-    let t0 = Instant::now();
-    let img = folo_data::read_image(path).map_err(FfiError::from_data)?;
-    predict_view(handle, (&img).into(), opts, t0.elapsed().as_secs_f64() * 1e3)
 }
 
 /// Runs batched prediction on borrowed pixels.
@@ -267,13 +207,6 @@ const _: () = assert!(MAX_SIDE as u64 * MAX_SIDE as u64 <= DECODE_LIMITS.pixels)
 
 /// Files read ahead, with their encoded bytes.
 type Group<'a> = Vec<(&'a Path, Vec<u8>)>;
-
-fn decode_file_bytes(path: &Path, bytes: &[u8]) -> folo_data::Result<Image> {
-    folo_data::decode(bytes).map_err(|err| match err {
-        DataError::Image { message, .. } => DataError::Image { path: path.into(), message },
-        other => other,
-    })
-}
 
 // The pixel count of an image that can decode beside others. Probe the exact bytes we decode. Limit header
 // allocations (including PNG metadata) and long, thin images as well as RGB output. Any probe failure just
@@ -374,16 +307,6 @@ fn candidate_len(path: &Path) -> Option<u64> {
         return None;
     }
     (meta.is_file() && (1..=MAX_ENCODED).contains(&meta.len())).then_some(meta.len())
-}
-
-// Read in caller order. Do not open a special file until earlier decodes have succeeded. `len` from
-// `candidate_len` is only a hint, so bound the read even if the file grows.
-fn read_candidate(path: &Path, len: u64) -> std::io::Result<Option<Vec<u8>>> {
-    match read_regular(path, len) {
-        // A nonblocking read can report WouldBlock. Retry in order.
-        Err(err) if cfg!(unix) && err.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
-        result => result,
-    }
 }
 
 // Even an O_NONBLOCK read-only open can take a waiting FIFO writer. Pin the directory entry
@@ -541,35 +464,11 @@ pub(crate) fn validate_profile_options(handle: &DetectorHandle, opts: &ProfileOp
     Ok(())
 }
 
-/// Runs hardware latency-budget preset profiling on the detector's live device and weights.
-pub(crate) fn profile_detector_handle(
-    handle: &DetectorHandle,
-    probe: Option<&Image>,
-    opts: &ProfileOptions,
-) -> FfiResult<String> {
-    let mut guard = lock_unpoisoned(&handle.inner);
-    guard.restore_default_head();
-    let cfg = opts.to_profile_config(guard.default_imgsz, guard.model_imgsz)?;
-    let slice = probe.map(std::slice::from_ref);
-    let report: InferenceProfileReport =
-        profile_predictor(&mut guard.predictor, slice, &cfg).map_err(FfiError::from_vision)?;
-    to_json(&report)
-}
-
 #[cfg(test)]
-fn on_two_workers<T: Send>(f: impl FnOnce() -> T + Send) -> T {
-    rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap().install(f)
-}
-
-#[cfg(test)]
-fn decode_on_two_workers(paths: &[&Path]) -> folo_data::Result<Vec<Image>> {
-    on_two_workers(|| decode_files(paths))
-}
-
-#[cfg(test)]
-fn write_padded_copy(src: &Path, dst: &Path) {
-    std::fs::copy(src, dst).unwrap();
-    std::fs::OpenOptions::new().write(true).open(dst).unwrap().set_len(MAX_ENCODED + 1).unwrap();
+crate::error::delegate_methods! {
+    fn on_two_workers<T: Send>(f: impl FnOnce() -> T + Send) -> T { rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap().install(f) }
+    fn decode_on_two_workers(paths: &[&Path]) -> folo_data::Result<Vec<Image>> { on_two_workers(|| decode_files(paths)) }
+    fn write_padded_copy(src: &Path, dst: &Path) { std::fs::copy(src, dst).unwrap(); std::fs::OpenOptions::new().write(true).open(dst).unwrap().set_len(MAX_ENCODED + 1).unwrap(); }
 }
 
 #[test]

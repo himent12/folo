@@ -26,12 +26,54 @@ pub(crate) use crash::{catch_crash, promise};
 pub(crate) use track::parse_track_boxes;
 pub(crate) use validate::*;
 
-pub(crate) fn js_err(msg: impl std::fmt::Display) -> JsValue {
-    js_sys::Error::new(&msg.to_string()).into()
-}
-
-pub(crate) fn js_present(v: Option<&JsValue>) -> Option<&JsValue> {
-    v.filter(|val| !val.is_undefined() && !val.is_null())
+delegate_methods! {
+    /// Converts a displayable message into a JS `Error`.
+    pub(crate) fn js_err(msg: impl std::fmt::Display) -> JsValue => js_sys::Error::new(&msg.to_string()).into();
+    /// Returns `Some` when the JS value is neither `undefined` nor `null`.
+    pub(crate) fn js_present(v: Option<&JsValue>) -> Option<&JsValue> => v.filter(|val| !val.is_undefined() && !val.is_null());
+    /// Checks `Array.isArray(v)`.
+    pub(crate) fn is_js_array(v: &JsValue) -> Result<bool, JsValue> => is_array(v).map_err(|_| js_err("options are not readable"));
+    fn own_keys(cur: &JsValue) -> Result<js_sys::Array, JsValue> => object_keys(cur).map_err(|_| js_err("options are not readable"));
+    fn unreadable_prop(name: &str) -> JsValue => js_err(format!("invalid options: cannot read property `{name}`"));
+    fn is_boxed_primitive(v: &JsValue) -> bool => v.is_instance_of::<js_sys::Number>() || v.is_instance_of::<js_sys::JsString>() || v.is_instance_of::<js_sys::Boolean>();
+    /// Converts a JS value to JSON using the default omitted-field policy.
+    pub(crate) fn js_to_json_value(v: &JsValue, path: &str, depth: usize) -> Result<Option<Value>, JsValue> => js_to_json_value_with(v, path, depth, reject_omitted_js_field);
+    fn js_content_to_json(cur: &JsValue, path: &str, depth: usize, reject_omitted: fn(&str, &str, bool) -> Result<(), String>) -> Result<Option<Value>, JsValue> => js_content_to_json_without(cur, &[], path, depth, reject_omitted);
+    /// Parses generic options with f64 range checks.
+    pub(crate) fn parse_options<T: DeserializeOwned + Default>(v: Option<&JsValue>) -> Result<T, JsValue> => parse_options_with_policy(v, validate_option_f64_ranges, reject_omitted_js_field);
+    /// Parses tracker options with f64 range checks.
+    pub(crate) fn parse_track_options(v: Option<&JsValue>) -> Result<TrackerOptions, JsValue> => parse_options_with_policy(v, validate_track_option_f64_ranges, reject_omitted_js_field);
+    /// Parses world plan options with strict omitted-field checks.
+    pub(crate) fn parse_world_plan_options(v: Option<&JsValue>) -> Result<WorldPlanOptions, JsValue> => parse_options_with_policy(v, validate_world_plan_option_ranges, reject_omitted_world_plan_field);
+    /// Parses an optional non-negative integer seed.
+    pub(crate) fn parse_optional_seed(v: Option<&JsValue>, op: &str) -> Result<Option<u64>, JsValue> => js_present(v).map(|val| parse_js_int(val, op, "seed", 0.0, 18446744073709551616.0, false, "a non-negative integer").map(|f| f as u64)).transpose();
+    /// Parses an optional seed, defaulting to `default`.
+    pub(crate) fn parse_seed_or(v: Option<&JsValue>, op: &str, default: u64) -> Result<u64, JsValue> => Ok(parse_optional_seed(v, op)?.unwrap_or(default));
+    /// Parses a required `u32` JS argument.
+    pub(crate) fn parse_u32_arg(v: &JsValue, op: &str, what: &str) -> Result<u32, JsValue> => parse_js_int(v, op, what, 0.0, u32::MAX as f64, true, "a non-negative integer").map(|f| f as u32);
+    /// Parses a snapshot handle `u32`.
+    pub(crate) fn parse_u32_handle(v: &JsValue, op: &str) -> Result<u32, JsValue> => parse_u32_arg(v, op, "handle");
+    /// Parses a non-negative frame count `u32`.
+    pub(crate) fn parse_frame_count(v: &JsValue, op: &str) -> Result<u32, JsValue> => parse_u32_arg(v, op, "frames");
+    /// Parses a positive integer in `1..=max`.
+    pub(crate) fn parse_bounded_usize(v: &JsValue, op: &str, name: &str, max: usize) -> Result<usize, JsValue> => parse_js_int(v, op, name, 1.0, max as f64, true, format_args!("an integer in 1..={max}")).map(|f| f as usize);
+    /// Serializes a Rust value to a JS value via JSON.
+    pub(crate) fn to_js(v: &impl Serialize) -> Result<JsValue, JsValue> => js_sys::JSON::parse(&serde_json::to_string(v).map_err(js_err)?);
+    /// Packs `{ plan, step }` for `planAndStep`.
+    pub(crate) fn plan_and_step_to_js(plan: &impl Serialize, step_js: JsValue) -> Result<JsValue, JsValue> => set_js_props("planAndStep", &[("plan", to_js(plan)?), ("step", step_js)]);
+    /// Encodes an optional finite `f32` as a JS number or `null`.
+    pub(crate) fn js_opt_f32(v: Option<f32>) -> JsValue => v.filter(|x| x.is_finite()).map_or(JsValue::NULL, |x| JsValue::from_f64(f64::from(x)));
+    /// Encodes an optional `bool` as a JS boolean or `null`.
+    pub(crate) fn js_opt_bool(v: Option<bool>) -> JsValue => v.map_or(JsValue::NULL, JsValue::from_bool);
+    /// Encodes an optional byte slice as a `Uint8Array` or `null`.
+    pub(crate) fn js_opt_u8(v: Option<&Vec<u8>>) -> JsValue => v.map_or(JsValue::NULL, |b| Uint8Array::from(b.as_slice()).into());
+    fn num(v: &JsValue, key: &str) -> Option<f64> => Reflect::get(v, &key.into()).ok()?.as_f64();
+    /// Parses an optional positive `u32` image dimension.
+    pub(crate) fn parse_dim(v: Option<&JsValue>, op: &str, name: &str) -> Result<Option<u32>, JsValue> => js_present(v).map(|val| parse_js_int(val, op, name, 1.0, u32::MAX as f64, true, "a positive integer").map(|f| f as u32)).transpose();
+    /// Copies bytes out of a typed array or `ArrayBuffer`.
+    pub(crate) fn bytes_of(v: &JsValue, what: &str) -> Result<Vec<u8>, JsValue> => Ok(byte_view(v, what)?.0.map_or_else(Vec::new, |v| v.to_vec()));
+    /// A new buffer for [`copy_exact_rgba`].
+    pub(crate) fn zeroed(len: usize) -> Result<Vec<u8>, String> => with_len(Vec::new(), len);
 }
 
 #[wasm_bindgen]
@@ -45,18 +87,6 @@ extern "C" {
     type MaybeToJson;
     #[wasm_bindgen(method, getter, catch, js_name = toJSON)]
     fn to_json(this: &MaybeToJson) -> Result<JsValue, JsValue>;
-}
-
-pub(crate) fn is_js_array(v: &JsValue) -> Result<bool, JsValue> {
-    is_array(v).map_err(|_| js_err("options are not readable"))
-}
-
-fn own_keys(cur: &JsValue) -> Result<js_sys::Array, JsValue> {
-    object_keys(cur).map_err(|_| js_err("options are not readable"))
-}
-
-fn unreadable_prop(name: &str) -> JsValue {
-    js_err(format!("invalid options: cannot read property `{name}`"))
 }
 
 /// Read the properties `keys[from..]` of `cur` in order, each once.
@@ -97,12 +127,11 @@ fn parse_js_int(
     inclusive_max: bool,
     desc: impl std::fmt::Display,
 ) -> Result<f64, JsValue> {
-    let Some(f) = v.as_f64() else {
-        return Err(js_err(format!("{op}: {what} must be {desc}")));
-    };
-    if !is_int_in_range(f, min, max, inclusive_max) {
-        return Err(js_err(format!("{op}: {what} must be {desc}, got {f}")));
-    }
+    let f = v.as_f64().ok_or_else(|| js_err(format!("{op}: {what} must be {desc}")))?;
+    bail_if!(
+        !is_int_in_range(f, min, max, inclusive_max),
+        js_err(format!("{op}: {what} must be {desc}, got {f}"))
+    );
     Ok(f)
 }
 
@@ -136,10 +165,6 @@ fn try_js_primitive(v: &JsValue, path: &str) -> Result<Option<Value>, JsValue> {
     Ok(None)
 }
 
-pub(crate) fn js_to_json_value(v: &JsValue, path: &str, depth: usize) -> Result<Option<Value>, JsValue> {
-    js_to_json_value_with(v, path, depth, reject_omitted_js_field)
-}
-
 pub(crate) fn js_to_json_value_with(
     v: &JsValue,
     path: &str,
@@ -147,20 +172,8 @@ pub(crate) fn js_to_json_value_with(
     reject_omitted: fn(&str, &str, bool) -> Result<(), String>,
 ) -> Result<Option<Value>, JsValue> {
     bail_if!(depth > 8, js_err("invalid options: object nesting too deep"));
-    match maybe_to_json(v)? {
-        Some(replaced) => js_content_to_json(&replaced, path, depth, reject_omitted),
-        None => js_content_to_json(v, path, depth, reject_omitted),
-    }
-}
-
-/// [`js_to_json_value_with`] for a value whose `toJSON` was already looked up.
-fn js_content_to_json(
-    cur: &JsValue,
-    path: &str,
-    depth: usize,
-    reject_omitted: fn(&str, &str, bool) -> Result<(), String>,
-) -> Result<Option<Value>, JsValue> {
-    js_content_to_json_without(cur, &[], path, depth, reject_omitted)
+    let replaced = maybe_to_json(v)?;
+    js_content_to_json(replaced.as_ref().unwrap_or(v), path, depth, reject_omitted)
 }
 
 /// [`js_content_to_json`] that leaves out the properties `skip` of `cur` itself.
@@ -240,12 +253,6 @@ fn insert_json_prop(
     Ok(())
 }
 
-fn is_boxed_primitive(v: &JsValue) -> bool {
-    v.is_instance_of::<js_sys::Number>()
-        || v.is_instance_of::<js_sys::JsString>()
-        || v.is_instance_of::<js_sys::Boolean>()
-}
-
 fn json_number_from_f64(f: f64, path: &str) -> Result<Value, JsValue> {
     bail_if!(!f.is_finite(), js_err(format!("invalid options: {path} must be finite, got {f}")));
     if f.fract() == 0.0 && f >= 0.0 && f <= u64::MAX as f64 && (f as u64) as f64 == f {
@@ -273,14 +280,6 @@ pub(crate) fn parse_options_with_policy<T: DeserializeOwned + Default>(
     };
     validate(&map).map_err(js_err)?;
     serde_json::from_value(Value::Object(map)).map_err(|e| js_err(format!("invalid options: {e}")))
-}
-
-pub(crate) fn parse_options<T: DeserializeOwned + Default>(v: Option<&JsValue>) -> Result<T, JsValue> {
-    parse_options_with_policy(v, validate_option_f64_ranges, reject_omitted_js_field)
-}
-
-pub(crate) fn parse_track_options(v: Option<&JsValue>) -> Result<TrackerOptions, JsValue> {
-    parse_options_with_policy(v, validate_track_option_f64_ranges, reject_omitted_js_field)
 }
 
 /// Parse load options while extracting binary `vaeBytes` without element-by-element JSON traversal.
@@ -342,40 +341,12 @@ pub(crate) fn parse_world_step_options(v: Option<&JsValue>) -> Result<WorldStepO
     Ok(opts)
 }
 
-pub(crate) fn parse_world_plan_options(v: Option<&JsValue>) -> Result<WorldPlanOptions, JsValue> {
-    parse_options_with_policy(v, validate_world_plan_option_ranges, reject_omitted_world_plan_field)
-}
-
 pub(crate) fn parse_required_world_step_options(v: &JsValue, op: &str) -> Result<WorldStepOptions, JsValue> {
-    if js_present(Some(v)).is_none() || !v.is_object() || is_js_array(v)? {
-        return Err(js_err(format!("{op}: options must be an object")));
-    }
+    bail_if!(
+        js_present(Some(v)).is_none() || !v.is_object() || is_js_array(v)?,
+        js_err(format!("{op}: options must be an object"))
+    );
     parse_world_step_options(Some(v))
-}
-
-pub(crate) fn parse_optional_seed(v: Option<&JsValue>, op: &str) -> Result<Option<u64>, JsValue> {
-    js_present(v)
-        .map(|val| {
-            parse_js_int(val, op, "seed", 0.0, 18446744073709551616.0, false, "a non-negative integer")
-                .map(|f| f as u64)
-        })
-        .transpose()
-}
-
-pub(crate) fn parse_seed_or(v: Option<&JsValue>, op: &str, default: u64) -> Result<u64, JsValue> {
-    Ok(parse_optional_seed(v, op)?.unwrap_or(default))
-}
-
-pub(crate) fn parse_u32_arg(v: &JsValue, op: &str, what: &str) -> Result<u32, JsValue> {
-    parse_js_int(v, op, what, 0.0, u32::MAX as f64, true, "a non-negative integer").map(|f| f as u32)
-}
-
-pub(crate) fn parse_u32_handle(v: &JsValue, op: &str) -> Result<u32, JsValue> {
-    parse_u32_arg(v, op, "handle")
-}
-
-pub(crate) fn parse_frame_count(v: &JsValue, op: &str) -> Result<u32, JsValue> {
-    parse_u32_arg(v, op, "frames")
 }
 
 /// Shared `wasm-bindgen` lifecycle & snapshot methods for [`crate::FoloWorld`] and [`crate::FoloOmni`].
@@ -438,16 +409,6 @@ macro_rules! impl_world_js_common {
 }
 pub(crate) use impl_world_js_common;
 
-pub(crate) fn parse_bounded_usize(v: &JsValue, op: &str, name: &str, max: usize) -> Result<usize, JsValue> {
-    parse_js_int(v, op, name, 1.0, max as f64, true, format_args!("an integer in 1..={max}"))
-        .map(|f| f as usize)
-}
-
-pub(crate) fn to_js(v: &impl Serialize) -> Result<JsValue, JsValue> {
-    let s = serde_json::to_string(v).map_err(js_err)?;
-    js_sys::JSON::parse(&s)
-}
-
 pub(crate) fn set_js_props(op: &str, props: &[(&str, JsValue)]) -> Result<JsValue, JsValue> {
     let obj = Object::new();
     for (key, val) in props {
@@ -455,34 +416,6 @@ pub(crate) fn set_js_props(op: &str, props: &[(&str, JsValue)]) -> Result<JsValu
             .map_err(|_| js_err(format!("{op}: failed to set result field `{key}`")))?;
     }
     Ok(obj.into())
-}
-
-pub(crate) fn plan_and_step_to_js(plan: &impl Serialize, step_js: JsValue) -> Result<JsValue, JsValue> {
-    set_js_props("planAndStep", &[("plan", to_js(plan)?), ("step", step_js)])
-}
-
-pub(crate) fn js_opt_f32(v: Option<f32>) -> JsValue {
-    v.filter(|x| x.is_finite()).map_or(JsValue::NULL, |x| JsValue::from_f64(f64::from(x)))
-}
-
-pub(crate) fn js_opt_bool(v: Option<bool>) -> JsValue {
-    v.map_or(JsValue::NULL, JsValue::from_bool)
-}
-
-pub(crate) fn js_opt_u8(v: Option<&Vec<u8>>) -> JsValue {
-    v.map_or(JsValue::NULL, |b| Uint8Array::from(b.as_slice()).into())
-}
-
-fn num(v: &JsValue, key: &str) -> Option<f64> {
-    Reflect::get(v, &key.into()).ok()?.as_f64()
-}
-
-pub(crate) fn parse_dim(v: Option<&JsValue>, op: &str, name: &str) -> Result<Option<u32>, JsValue> {
-    js_present(v)
-        .map(|val| {
-            parse_js_int(val, op, name, 1.0, u32::MAX as f64, true, "a positive integer").map(|f| f as u32)
-        })
-        .transpose()
 }
 
 fn object_dim(v: &JsValue, op: &str, key: &str) -> Result<Option<u32>, JsValue> {
@@ -537,9 +470,10 @@ pub(crate) fn prepare_rgba_input(
 
 /// Rejects a buffer that was transferred, for example to a worker.
 fn check_attached(buffer: &JsValue, what: &str) -> Result<(), JsValue> {
-    if Reflect::get(buffer, &"detached".into()).is_ok_and(|d| d.is_truthy()) {
-        return Err(js_err(format!("{what}: the buffer is detached (it was transferred)")));
-    }
+    bail_if!(
+        Reflect::get(buffer, &"detached".into()).is_ok_and(|d| d.is_truthy()),
+        js_err(format!("{what}: the buffer is detached (it was transferred)"))
+    );
     Ok(())
 }
 
@@ -553,9 +487,10 @@ pub(crate) fn byte_view(v: &JsValue, what: &str) -> Result<(Option<Uint8Array>, 
         (buf, num(v, "byteOffset").ok_or_else(bad)?, num(v, "byteLength").ok_or_else(bad)?)
     };
     check_attached(&buf, what)?;
-    if !off.is_finite() || off < 0.0 || !len.is_finite() || len < 0.0 || len > isize::MAX as f64 {
-        return Err(bad());
-    }
+    bail_if!(
+        !off.is_finite() || off < 0.0 || !len.is_finite() || len < 0.0 || len > isize::MAX as f64,
+        bad()
+    );
     if len as usize == 0 {
         return Ok((None, 0));
     }
@@ -573,16 +508,6 @@ pub(crate) fn header_bytes_of(v: &JsValue, what: &str) -> Result<Vec<u8>, JsValu
     Ok(start(header))
 }
 
-pub(crate) fn bytes_of(v: &JsValue, what: &str) -> Result<Vec<u8>, JsValue> {
-    let (view, _) = byte_view(v, what)?;
-    Ok(view.map_or_else(Vec::new, |v| v.to_vec()))
-}
-
-/// A new buffer for [`copy_exact_rgba`].
-pub(crate) fn zeroed(len: usize) -> Result<Vec<u8>, String> {
-    with_len(Vec::new(), len)
-}
-
 /// Take an `expected`-byte buffer from `alloc` before re-acquiring the view so any wasm memory growth detaching `v`
 /// yields a clean JS Error.
 fn copy_detached_safe_bytes<B: AsMut<[u8]>>(
@@ -595,12 +520,11 @@ fn copy_detached_safe_bytes<B: AsMut<[u8]>>(
 ) -> Result<B, JsValue> {
     let mut out = alloc(expected).map_err(|e| js_err(format!("{op}: {e}")))?;
     let (view, post_len) = byte_view(v, op)?;
-    let Some(view) = view else {
-        return Err(js_err(empty_err()));
-    };
-    if post_len != expected || view.length() as usize != expected {
-        return Err(js_err(detach_err(view.length() as usize)));
-    }
+    let view = view.ok_or_else(|| js_err(empty_err()))?;
+    bail_if!(
+        post_len != expected || view.length() as usize != expected,
+        js_err(detach_err(view.length() as usize))
+    );
     view.copy_to(out.as_mut());
     Ok(out)
 }
@@ -630,9 +554,10 @@ pub(crate) fn copy_exact_rgba<B: AsMut<[u8]>>(
 
 pub(crate) fn parse_world_action(v: &JsValue, op: &str) -> Result<Action, JsValue> {
     if let Some(f) = v.as_f64() {
-        if !is_int_in_range(f, 0.0, u32::MAX as f64, true) {
-            return Err(js_err(format!("{op}: discrete action must be a non-negative integer, got {f}")));
-        }
+        bail_if!(
+            !is_int_in_range(f, 0.0, u32::MAX as f64, true),
+            js_err(format!("{op}: discrete action must be a non-negative integer, got {f}"))
+        );
         return Ok(Action::Discrete(f as u32));
     }
     if v.is_instance_of::<Float32Array>() {

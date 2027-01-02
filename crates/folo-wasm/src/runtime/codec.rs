@@ -15,35 +15,41 @@ use crate::detector::{BackendChoice, err};
 use crate::simd::{neg_one_planar_to_rgba, rgb_to_rgba};
 use crate::world::{WorldPrecision, WorldPrecisionChoice};
 
-/// Number of model velocity evaluations per ODE integration step for `solver`.
-#[inline]
-pub(crate) fn solver_evals_per_step(solver: OdeSolver) -> usize {
-    match solver {
-        OdeSolver::Euler | OdeSolver::UniPc2 => 1,
-        OdeSolver::Midpoint | OdeSolver::Heun => 2,
-    }
-}
-
-/// Decode a host `f32` frame tensor (planar `[3, H, W]` in `[-1, 1]`) to opaque RGBA bytes, reading its storage in
-/// place.
-pub(crate) fn frame_tensor_to_rgba(frame: &Tensor, width: u32, height: u32) -> Result<Vec<u8>, String> {
-    frame.with_f32_slice(|planar| neg_one_planar_to_rgba(planar, width, height)).map_err(err)?.map_err(err)
-}
-
-/// Ensure `(frame, reward, done)` tensors are `f32` prior to host readback.
-pub(crate) fn prepare_step_triplet(
-    frame: &Tensor,
-    reward: Option<&Tensor>,
-    done: Option<&Tensor>,
-) -> Result<(Tensor, Option<Tensor>, Option<Tensor>), String> {
-    Ok((ensure_f32(frame)?, reward.map(ensure_f32).transpose()?, done.map(ensure_f32).transpose()?))
+delegate_methods! {
+    /// Number of model velocity evaluations per ODE integration step for `solver`.
+    #[inline]
+    pub(crate) fn solver_evals_per_step(solver: OdeSolver) -> usize => match solver { OdeSolver::Euler | OdeSolver::UniPc2 => 1, OdeSolver::Midpoint | OdeSolver::Heun => 2 };
+    /// Decode a host `f32` frame tensor (planar `[3, H, W]` in `[-1, 1]`) to opaque RGBA bytes, reading its storage in place.
+    pub(crate) fn frame_tensor_to_rgba(frame: &Tensor, width: u32, height: u32) -> Result<Vec<u8>, String> => frame.with_f32_slice(|planar| neg_one_planar_to_rgba(planar, width, height)).map_err(err)?.map_err(err);
+    /// Ensure `(frame, reward, done)` tensors are `f32` prior to host readback.
+    pub(crate) fn prepare_step_triplet(frame: &Tensor, reward: Option<&Tensor>, done: Option<&Tensor>) -> Result<(Tensor, Option<Tensor>, Option<Tensor>), String> => Ok((ensure_f32(frame)?, reward.map(ensure_f32).transpose()?, done.map(ensure_f32).transpose()?));
+    /// CPU thread count (`1` on wasm32).
+    pub(crate) fn available_threads() -> usize => if cfg!(target_arch = "wasm32") { 1 } else { std::thread::available_parallelism().map_or(1, |n| n.get()) };
+    /// Non-empty WebGPU adapter display name.
+    pub(crate) fn gpu_adapter_name(gpu: Option<&GpuContext>) -> Option<String> => gpu.map(|g| g.summary().name.clone()).filter(|n| !n.is_empty());
+    /// Casts `t` to `f32` when needed.
+    pub(crate) fn ensure_f32(t: &Tensor) -> Result<Tensor, String> => if t.dtype() == DType::F32 { Ok(t.clone()) } else { let _ng = no_grad(); t.to_dtype(DType::F32).map_err(err) };
+    fn fit_frame(img: Image, target_size: [u32; 2]) -> Image => if [img.width, img.height] == target_size { img } else { resize_frame(&img, target_size, ResizeMode::Stretch) };
+    /// Returns `true` iff every floating-point field of `b` is finite (`!NaN` and `!Infinity`).
+    #[inline]
+    pub(crate) fn is_finite_scored_box(b: &ScoredBox) -> bool => b.score.is_finite() && b.x1.is_finite() && b.y1.is_finite() && b.x2.is_finite() && b.y2.is_finite();
+    /// Fallback explanation when `f16` was requested on the CPU backend.
+    pub(crate) fn cpu_precision_fallback(precision: WorldPrecisionChoice) -> Option<String> => (precision == WorldPrecisionChoice::F16).then(|| "f16 inference requires GPU with shader-f16; running in f32".to_string());
+    /// Whether `file` starts with a complete `.folo` header. Reads the header only, never the tensors.
+    pub(crate) fn has_folo_header(file: &[u8]) -> bool => folo_nn::io::safetensors::Container::parse(file).is_ok();
+    fn read_first_f32(t: Option<&Tensor>) -> Result<Option<f32>, String> => t.map(|t| Ok(t.to_vec::<f32>().map_err(err)?.first().copied().unwrap_or(0.0))).transpose();
+    /// Decodes a symlog reward scalar from a host tensor.
+    pub(crate) fn decode_reward_host(t: Option<&Tensor>) -> Result<Option<f32>, String> => Ok(read_first_f32(t)?.map(symexp_f32));
+    /// World-model done flag matching native `RolloutStep::done()` (`done_logit > running`).
+    pub(crate) fn decode_done_flag_host(t: Option<&Tensor>) -> Result<Option<bool>, String> => Ok(decode_done_logits_host(t)?.map(|(running, done_logit)| done_logit > running));
 }
 
 /// Validate `iou_raw` shape `[batch, 1, anchors]` and ensure `f32` dtype.
 pub(crate) fn ensure_iou_f32(iou: &Tensor, batch: usize, anchors: usize) -> Result<Tensor, String> {
-    if iou.dims() != [batch, 1, anchors] {
-        return Err(format!("iou_raw {:?} does not match [{batch}, 1, {anchors}]", iou.dims()));
-    }
+    bail_if!(
+        iou.dims() != [batch, 1, anchors],
+        format!("iou_raw {:?} does not match [{batch}, 1, {anchors}]", iou.dims())
+    );
     ensure_f32(iou)
 }
 
@@ -203,31 +209,6 @@ where
     .await
 }
 
-pub(crate) fn available_threads() -> usize {
-    if cfg!(target_arch = "wasm32") { 1 } else { std::thread::available_parallelism().map_or(1, |n| n.get()) }
-}
-
-pub(crate) fn gpu_adapter_name(gpu: Option<&GpuContext>) -> Option<String> {
-    gpu.map(|g| g.summary().name.clone()).filter(|n| !n.is_empty())
-}
-
-pub(crate) fn ensure_f32(t: &Tensor) -> Result<Tensor, String> {
-    if t.dtype() == DType::F32 {
-        Ok(t.clone())
-    } else {
-        let _ng = no_grad();
-        t.to_dtype(DType::F32).map_err(err)
-    }
-}
-
-fn fit_frame(img: Image, target_size: [u32; 2]) -> Image {
-    if [img.width, img.height] == target_size {
-        img
-    } else {
-        resize_frame(&img, target_size, ResizeMode::Stretch)
-    }
-}
-
 /// Geometry of how an input RGBA frame was fitted into a model's `[width, height]`, enabling exact
 /// box coordinate unmapping back to the caller's original `(width, height)`.
 #[derive(Clone, Copy, Debug)]
@@ -274,22 +255,6 @@ impl FrameFit {
         }
         boxes.retain(is_finite_scored_box);
     }
-}
-
-/// Returns `true` iff every floating-point field of `b` is finite (`!NaN` and `!Infinity`).
-#[inline]
-pub(crate) fn is_finite_scored_box(b: &ScoredBox) -> bool {
-    b.score.is_finite() && b.x1.is_finite() && b.y1.is_finite() && b.x2.is_finite() && b.y2.is_finite()
-}
-
-pub(crate) fn cpu_precision_fallback(precision: WorldPrecisionChoice) -> Option<String> {
-    (precision == WorldPrecisionChoice::F16)
-        .then(|| "f16 inference requires GPU with shader-f16; running in f32".to_string())
-}
-
-/// Whether `file` starts with a complete `.folo` header. Reads the header only, never the tensors.
-pub(crate) fn has_folo_header(file: &[u8]) -> bool {
-    folo_nn::io::safetensors::Container::parse(file).is_ok()
 }
 
 /// Try loading onto WebGPU when `backend != Cpu`, falling back to CPU on `BackendChoice::Auto`.
@@ -353,9 +318,10 @@ pub(crate) fn validate_step_action(
 ) -> Result<(), String> {
     match (model_act, action) {
         (WorldActionConfig::Discrete { num_actions }, Action::Discrete(idx)) => {
-            if (*idx as usize) >= *num_actions {
-                return Err(format!("step: discrete action {idx} is out of range 0..{num_actions}"));
-            }
+            bail_if!(
+                (*idx as usize) >= *num_actions,
+                format!("step: discrete action {idx} is out of range 0..{num_actions}")
+            );
         }
         (WorldActionConfig::Continuous { dim }, Action::Continuous(vals)) => {
             bail_if!(
@@ -371,12 +337,13 @@ pub(crate) fn validate_step_action(
     }
     if let Some(env) = shadow_env {
         let space = env.action_space();
-        if !space.contains(action) {
-            return Err(format!(
+        bail_if!(
+            !space.contains(action),
+            format!(
                 "step: action {action:?} is outside active shadow environment `{}` action space {space:?}",
                 env.name()
-            ));
-        }
+            )
+        );
     }
     Ok(())
 }
@@ -397,24 +364,27 @@ pub(crate) fn create_validated_shadow_env(
     let mut env = create_env(env_id, env_cfg).map_err(err)?;
     let env_space = env.action_space();
     if let Some(space) = named_space {
-        if env_space != *space {
-            return Err(format!(
+        bail_if!(
+            env_space != *space,
+            format!(
                 "reset_env: environment `{env_id}` action space {env_space:?} does not match model action space {space:?}"
-            ));
-        }
+            )
+        );
     } else {
         let env_act = WorldActionConfig::from_action_space(&env_space).map_err(err)?;
-        if env_act != *model_action {
-            return Err(format!(
+        bail_if!(
+            env_act != *model_action,
+            format!(
                 "reset_env: environment `{env_id}` action config {env_act:?} does not match model {model_action:?}"
-            ));
-        }
-        if let Some(ps) = policy_space
-            && env_space != *ps
-        {
-            return Err(format!(
-                "reset_env: environment `{env_id}` action space {env_space:?} does not match loaded policy action space {ps:?}"
-            ));
+            )
+        );
+        if let Some(ps) = policy_space {
+            bail_if!(
+                env_space != *ps,
+                format!(
+                    "reset_env: environment `{env_id}` action space {env_space:?} does not match loaded policy action space {ps:?}"
+                )
+            );
         }
     }
     let init = env.reset(seed);
@@ -431,14 +401,6 @@ pub(crate) fn step_shadow_env(
     (rgb_to_rgba(&fitted.data), out.reward, out.done.is_done())
 }
 
-fn read_first_f32(t: Option<&Tensor>) -> Result<Option<f32>, String> {
-    t.map(|t| Ok(t.to_vec::<f32>().map_err(err)?.first().copied().unwrap_or(0.0))).transpose()
-}
-
-pub(crate) fn decode_reward_host(t: Option<&Tensor>) -> Result<Option<f32>, String> {
-    Ok(read_first_f32(t)?.map(symexp_f32))
-}
-
 /// Strict Omni reward decoder inverting symlog and rejecting non-finite raw or inverted values.
 pub(crate) fn decode_omni_reward_host(t: Option<&Tensor>) -> Result<Option<f32>, String> {
     let Some(raw) = read_first_f32(t)? else { return Ok(None) };
@@ -448,20 +410,19 @@ pub(crate) fn decode_omni_reward_host(t: Option<&Tensor>) -> Result<Option<f32>,
 
 /// Validate an optional scalar float emitted by Omni is finite (`!NaN` and `!Infinity`).
 pub(crate) fn validate_finite_opt_f32(v: Option<f32>, field: &str) -> Result<Option<f32>, String> {
-    if let Some(x) = v
-        && !x.is_finite()
-    {
-        return Err(format!("{field} contains non-finite value ({x})"));
+    if let Some(x) = v {
+        bail_if!(!x.is_finite(), format!("{field} contains non-finite value ({x})"));
     }
     Ok(v)
 }
 
 /// Validate an optional probability scalar emitted by Omni is finite and in `[0.0, 1.0]`.
 pub(crate) fn validate_finite_opt_prob(v: Option<f32>, field: &str) -> Result<Option<f32>, String> {
-    if let Some(x) = v
-        && (!x.is_finite() || !(0.0..=1.0).contains(&x))
-    {
-        return Err(format!("{field} must be finite and in [0, 1], got {x}"));
+    if let Some(x) = v {
+        bail_if!(
+            !x.is_finite() || !(0.0..=1.0).contains(&x),
+            format!("{field} must be finite and in [0, 1], got {x}")
+        );
     }
     Ok(v)
 }
@@ -473,17 +434,13 @@ fn decode_done_logits_host(t: Option<&Tensor>) -> Result<Option<(f32, f32)>, Str
     Ok(Some((v[0], v[1])))
 }
 
-/// World-model done flag matching native `RolloutStep::done()` (`done_logit > running`).
-pub(crate) fn decode_done_flag_host(t: Option<&Tensor>) -> Result<Option<bool>, String> {
-    Ok(decode_done_logits_host(t)?.map(|(running, done_logit)| done_logit > running))
-}
-
 /// Strict Omni done decoder returning `(done_prob, done_flag)` and rejecting non-finite logits.
 pub(crate) fn decode_done_host(t: Option<&Tensor>) -> Result<(Option<f32>, Option<bool>), String> {
     let Some((running, done_logit)) = decode_done_logits_host(t)? else { return Ok((None, None)) };
-    if !running.is_finite() || !done_logit.is_finite() {
-        return Err(format!("done_logits contains non-finite values ({running}, {done_logit})"));
-    }
+    bail_if!(
+        !running.is_finite() || !done_logit.is_finite(),
+        format!("done_logits contains non-finite values ({running}, {done_logit})")
+    );
     let prob = folo_omni::OmniRolloutStep::done_prob_from_logits(running, done_logit).map_err(err)?;
     validate_finite_opt_prob(Some(prob), "done_prob")?;
     Ok((Some(prob), Some(done_logit > running)))

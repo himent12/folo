@@ -24,21 +24,31 @@ const DEFAULT_RETRY_BASE: Duration = Duration::from_millis(500);
 const RETRY_MAX_DELAY: Duration = Duration::from_secs(10);
 const RATE_MIN_ELAPSED: Duration = Duration::from_millis(100);
 
-/// The mirror that [`BASE_URL_ENV`] names.
-fn mirror() -> Option<String> {
-    let url = std::env::var(BASE_URL_ENV).ok()?;
-    let url = url.trim();
-    (!url.is_empty()).then(|| url.trim_end_matches('/').to_string())
-}
-
-pub fn base_url(repo: &str) -> String {
-    mirror().unwrap_or_else(|| format!("https://github.com/{repo}/releases/download"))
-}
-
-/// Whether the weights come from another repository than FOLO's own or from a mirror, so that the cache may well hold
-/// other files.
-pub fn custom_source(repo: &str) -> bool {
-    !repo.eq_ignore_ascii_case(folo_cli::WEIGHTS_REPO) || mirror().is_some()
+delegate_methods! {
+    /// The mirror that [`BASE_URL_ENV`] names.
+    fn mirror() -> Option<String> { let url = std::env::var(BASE_URL_ENV).ok()?; let url = url.trim(); (!url.is_empty()).then(|| url.trim_end_matches('/').to_string()) }
+    /// Base URL for downloading published release weights.
+    pub fn base_url(repo: &str) -> String { mirror().unwrap_or_else(|| format!("https://github.com/{repo}/releases/download")) }
+    /// Whether the weights come from another repository than FOLO's own or from a mirror, so that the cache may well hold other files.
+    pub fn custom_source(repo: &str) -> bool { !repo.eq_ignore_ascii_case(folo_cli::WEIGHTS_REPO) || mirror().is_some() }
+    fn is_retryable_status(status: u16) -> bool { matches!(status, 408 | 429 | 500..=599) }
+    fn parse_retry_after(raw: Option<&str>, now: SystemTime) -> Option<Duration> {
+        let raw = raw?.trim();
+        if let Ok(secs) = raw.parse::<u64>() { return Some(Duration::from_secs(secs)); }
+        Some(parse_http_date(raw, now)?.duration_since(now).unwrap_or(Duration::ZERO))
+    }
+    fn fixed_digits(s: &str, len: usize) -> Option<i64> { (s.len() == len && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse().ok()).flatten() }
+    fn retry_delay_base() -> Duration { std::env::var(RETRY_DELAY_ENV).ok().and_then(|raw| raw.trim().parse::<u64>().ok()).map_or(DEFAULT_RETRY_BASE, |ms| Duration::from_millis(ms).min(RETRY_MAX_DELAY)) }
+    fn backoff_delay(attempt: u32, base: Duration, retry_after: Option<Duration>) -> Duration {
+        if base.is_zero() { return Duration::ZERO; }
+        let exp = base.saturating_mul(1u32 << attempt.min(10)).min(RETRY_MAX_DELAY);
+        retry_after.map_or(exp, |ra| exp.max(ra).min(RETRY_MAX_DELAY))
+    }
+    fn format_delay(d: Duration) -> String {
+        if d < Duration::from_secs(1) { format!("{}ms", d.as_millis()) } else if d.subsec_millis() == 0 { format!("{}s", d.as_secs()) } else { format!("{:.1}s", d.as_secs_f64()) }
+    }
+    fn mb(bytes: u64) -> String { format!("{:.1} MB", bytes as f64 / 1e6) }
+    fn render_progress_clear(prev_width: usize, max_width: usize) -> String { format!("\r{:w$}\r", "", w = prev_width.min(max_width.max(1))) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +58,7 @@ pub enum Via {
 }
 
 impl Via {
+    /// Wire name of the download transport (`"https"` or `"gh"`).
     pub fn name(self) -> &'static str {
         match self {
             Via::Https => "https",
@@ -113,10 +124,6 @@ enum Attempt {
     Fatal(CliError),
 }
 
-fn is_retryable_status(status: u16) -> bool {
-    matches!(status, 408 | 429 | 500..=599)
-}
-
 fn is_retryable_transport(err: &ureq::Error) -> bool {
     use ErrorKind::*;
     match err {
@@ -141,18 +148,6 @@ fn is_retryable_transport(err: &ureq::Error) -> bool {
         | ureq::Error::BodyStalled => true,
         _ => false,
     }
-}
-
-fn parse_retry_after(raw: Option<&str>, now: SystemTime) -> Option<Duration> {
-    let raw = raw?.trim();
-    if let Ok(secs) = raw.parse::<u64>() {
-        return Some(Duration::from_secs(secs));
-    }
-    Some(parse_http_date(raw, now)?.duration_since(now).unwrap_or(Duration::ZERO))
-}
-
-fn fixed_digits(s: &str, len: usize) -> Option<i64> {
-    (s.len() == len && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse().ok()).flatten()
 }
 
 /// Parses RFC 9110 §5.6.7 HTTP-date formats (IMF-fixdate, RFC 850, asctime) as UTC `SystemTime`.
@@ -220,31 +215,6 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let m = u64::from(month);
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
     era * 146_097 + (yoe * 365 + yoe / 4 - yoe / 100 + doy) as i64 - 719_468
-}
-
-fn retry_delay_base() -> Duration {
-    std::env::var(RETRY_DELAY_ENV)
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .map_or(DEFAULT_RETRY_BASE, |ms| Duration::from_millis(ms).min(RETRY_MAX_DELAY))
-}
-
-fn backoff_delay(attempt: u32, base: Duration, retry_after: Option<Duration>) -> Duration {
-    if base.is_zero() {
-        return Duration::ZERO;
-    }
-    let exp = base.saturating_mul(1u32 << attempt.min(10)).min(RETRY_MAX_DELAY);
-    retry_after.map_or(exp, |ra| exp.max(ra).min(RETRY_MAX_DELAY))
-}
-
-fn format_delay(d: Duration) -> String {
-    if d < Duration::from_secs(1) {
-        format!("{}ms", d.as_millis())
-    } else if d.subsec_millis() == 0 {
-        format!("{}s", d.as_secs())
-    } else {
-        format!("{:.1}s", d.as_secs_f64())
-    }
 }
 
 fn fetch(
@@ -378,10 +348,6 @@ fn gh(repo: &str, tag: &str, files: &[&str], dir: &Path, refused: &Refused) -> R
     Ok(())
 }
 
-fn mb(bytes: u64) -> String {
-    format!("{:.1} MB", bytes as f64 / 1e6)
-}
-
 fn format_progress(name: &str, done: u64, total: Option<u64>, elapsed: Duration) -> String {
     let of = total.map_or(String::new(), |t| {
         format!(" / {} ({:.0}%)", mb(t), (100.0 * done as f64 / t.max(1) as f64).min(100.0))
@@ -426,10 +392,6 @@ fn render_progress_frame(line: &str, prev_width: usize, max_width: usize) -> (St
     let width = fitted.chars().count();
     let pad = prev_width.min(mw).saturating_sub(width);
     (format!("\r{fitted}{:pad$}", ""), width)
-}
-
-fn render_progress_clear(prev_width: usize, max_width: usize) -> String {
-    format!("\r{:w$}\r", "", w = prev_width.min(max_width.max(1)))
 }
 
 struct Progress {

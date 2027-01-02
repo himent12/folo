@@ -423,15 +423,10 @@ fn resource_error(uri: &str, e: Error) -> McpError {
     }
 }
 
-fn not_found(uri: &str) -> McpError {
-    McpError::resource_not_found(format!("resource not found: {uri}"), Some(json!({ "uri": uri })))
-}
-fn json_resource(uri: String, mut v: Value) -> ResourceContents {
-    folo_api::json::clean_floats(&mut v);
-    ResourceContents::text(v.to_string(), uri).with_mime_type("application/json")
-}
-fn blob_resource(uri: String, bytes: &[u8], mime: &str) -> ResourceContents {
-    ResourceContents::blob(base64::engine::general_purpose::STANDARD.encode(bytes), uri).with_mime_type(mime)
+delegate_methods! {
+    fn not_found(uri: &str) -> McpError => McpError::resource_not_found(format!("resource not found: {uri}"), Some(json!({ "uri": uri })));
+    fn json_resource(uri: String, mut v: Value) -> ResourceContents => { folo_api::json::clean_floats(&mut v); ResourceContents::text(v.to_string(), uri).with_mime_type("application/json") };
+    fn blob_resource(uri: String, bytes: &[u8], mime: &str) -> ResourceContents => ResourceContents::blob(base64::engine::general_purpose::STANDARD.encode(bytes), uri).with_mime_type(mime);
 }
 
 /// Tail-caps `metrics.steps` and `metrics.epochs` for `folo://world/runs/{id}` so long runs
@@ -501,31 +496,14 @@ impl ServerHandler for FoloMcp {
             .with_instructions(instructions(self.inner.opts.read_only))
     }
 
-    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
-        Cow::Borrowed(&VERSIONS)
-    }
-
-    #[allow(deprecated)]
-    async fn set_level(
-        &self,
-        _: rmcp::model::SetLevelRequestParams,
-        _: RequestContext<RoleServer>,
-    ) -> Result<(), McpError> {
-        Ok(())
-    }
-
-    async fn list_tools(
-        &self,
-        _: Option<PaginatedRequestParams>,
-        _: RequestContext<RoleServer>,
-    ) -> Result<ListToolsResult, McpError> {
-        Ok(ListToolsResult::with_all_items(
-            tools::listed(self.inner.opts.read_only).map(tools::ToolDef::tool).collect(),
-        ))
-    }
-
-    fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
-        tools::listed(self.inner.opts.read_only).find(|t| t.name == name).map(tools::ToolDef::tool)
+    delegate_methods! {
+        fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> => Cow::Borrowed(&VERSIONS);
+        #[allow(deprecated)] async fn set_level(&self, _: rmcp::model::SetLevelRequestParams, _: RequestContext<RoleServer>) -> Result<(), McpError> => Ok(());
+        async fn list_tools(&self, _: Option<PaginatedRequestParams>, _: RequestContext<RoleServer>) -> Result<ListToolsResult, McpError> => Ok(ListToolsResult::with_all_items(tools::listed(self.inner.opts.read_only).map(tools::ToolDef::tool).collect()));
+        fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> => tools::listed(self.inner.opts.read_only).find(|t| t.name == name).map(tools::ToolDef::tool);
+        async fn list_resource_templates(&self, _: Option<PaginatedRequestParams>, _: RequestContext<RoleServer>) -> Result<ListResourceTemplatesResult, McpError> => Ok(ListResourceTemplatesResult::with_all_items(resources::templates()));
+        async fn unsubscribe(&self, request: UnsubscribeRequestParams, _: RequestContext<RoleServer>) -> Result<(), McpError> => { if let Some(h) = self.inner.legacy_subs.lock().unwrap().remove(&request.uri) { h.abort(); } Ok(()) };
+        async fn list_prompts(&self, _: Option<PaginatedRequestParams>, _: RequestContext<RoleServer>) -> Result<ListPromptsResult, McpError> => Ok(ListPromptsResult::with_all_items(prompts::list(self.inner.opts.read_only)));
     }
 
     async fn call_tool(
@@ -580,14 +558,6 @@ impl ServerHandler for FoloMcp {
         let mut res = ListResourcesResult::with_all_items(all.get(offset..end).unwrap_or_default().to_vec());
         res.next_cursor = (end < all.len()).then(|| format!("o{end}"));
         Ok(res)
-    }
-
-    async fn list_resource_templates(
-        &self,
-        _: Option<PaginatedRequestParams>,
-        _: RequestContext<RoleServer>,
-    ) -> Result<ListResourceTemplatesResult, McpError> {
-        Ok(ListResourceTemplatesResult::with_all_items(resources::templates()))
     }
 
     async fn read_resource(
@@ -750,17 +720,6 @@ impl ServerHandler for FoloMcp {
         Ok(())
     }
 
-    async fn unsubscribe(
-        &self,
-        request: UnsubscribeRequestParams,
-        _: RequestContext<RoleServer>,
-    ) -> Result<(), McpError> {
-        if let Some(h) = self.inner.legacy_subs.lock().unwrap().remove(&request.uri) {
-            h.abort();
-        }
-        Ok(())
-    }
-
     fn accepted_subscription_filter(&self, requested: &SubscriptionFilter) -> Option<SubscriptionFilter> {
         let uris: Vec<String> = requested
             .resource_subscriptions
@@ -787,14 +746,6 @@ impl ServerHandler for FoloMcp {
         });
         tokio::select! { _ = watch => context.cancelled().await, _ = context.cancelled() => {} }
         Ok(())
-    }
-
-    async fn list_prompts(
-        &self,
-        _: Option<PaginatedRequestParams>,
-        _: RequestContext<RoleServer>,
-    ) -> Result<ListPromptsResult, McpError> {
-        Ok(ListPromptsResult::with_all_items(prompts::list(self.inner.opts.read_only)))
     }
 
     async fn get_prompt(

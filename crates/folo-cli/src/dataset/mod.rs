@@ -31,20 +31,60 @@ pub fn run(cmd: DatasetCommand, out: Out) -> Result<(), CliError> {
     }
 }
 
-pub(crate) fn format_of(f: FormatArg) -> Format {
-    f.into()
-}
-
-pub(super) fn target_format_of(f: TargetFormatArg) -> Format {
-    f.into()
-}
-
-pub(super) fn format_name(f: Format) -> &'static str {
-    match f {
-        Format::Auto => "auto",
-        Format::Yolo => "yolo",
-        Format::Coco => "coco",
-        Format::Voc => "voc",
+delegate_methods! {
+    /// Converts a CLI dataset format flag into [`Format`].
+    pub(crate) fn format_of(f: FormatArg) -> Format { f.into() }
+    /// Converts a CLI target format flag into [`Format`].
+    pub(super) fn target_format_of(f: TargetFormatArg) -> Format { f.into() }
+    /// Canonical lowercase name of a dataset [`Format`].
+    pub(super) fn format_name(f: Format) -> &'static str { match f { Format::Auto => "auto", Format::Yolo => "yolo", Format::Coco => "coco", Format::Voc => "voc" } }
+    /// Builds an `invalid_config` error for a `folo dataset` subcommand.
+    pub(super) fn invalid_ds(cmd: &str, msg: impl Into<String>, flags_and: bool) -> CliError {
+        CliError::new(ExitCode::Usage, "invalid_config", msg).hint(format!("see `folo describe dataset {cmd} --json` for the accepted {}", if flags_and { "flags and ranges" } else { "ranges" }))
+    }
+    /// Maps a dataset write error into a [`CliError`].
+    pub(super) fn write_dataset_error(e: DataError, out_dir: &Path) -> CliError { match e { DataError::Config(m) => rt_err("invalid_dataset", m), e => output_data_error(e, out_dir) } }
+    /// Rejects non-empty or existing non-directory output targets.
+    pub(crate) fn ensure_empty_output(dir: &Path) -> Result<(), CliError> {
+        let busy = if dir.is_dir() { std::fs::read_dir(dir).map(|mut rd| rd.next().is_some()).unwrap_or(true) } else { dir.exists() || std::fs::symlink_metadata(dir).is_ok() };
+        bail_if!(busy, output_exists(dir, dir.join(folo_data::unfinished::MARKER).exists()));
+        Ok(())
+    }
+    /// Builds an `output_exists` error for an occupied dataset output folder.
+    pub(crate) fn output_exists(dir: &Path, unfinished: bool) -> CliError {
+        rt_err("output_exists", format!("{} exists and is not an empty folder", json::path(dir)))
+            .hint(if unfinished { folo_data::unfinished::HINT } else { "pick a new folder, or delete this one first" })
+    }
+    /// Formats `p` relative to `root`.
+    pub(super) fn rel(p: &Path, root: &Path) -> String { folo_data::paths::relative_to(p, root) }
+    /// Serializes `[train, val, test]` counts into a JSON object.
+    pub(super) fn splits_json(s: [usize; 3]) -> Value { json!({ "train": s[0], "val": s[1], "test": s[2] }) }
+    /// Prints a human warning when images were skipped while reading a dataset.
+    pub(super) fn warn_skipped(skipped: usize, input: &Path, out: Out) {
+        if skipped > 0 { out.human(format!("  {skipped} image(s) were skipped (unreadable or broken labels); {}", json::cli_command("run `folo dataset check {dataset}`", &[("dataset", input)]))); }
+    }
+    /// Opens a dataset verifying all images exist.
+    pub(super) fn open(path: &Path, format: Format) -> Result<LoadedDataset, CliError> {
+        folo_data::open_with(path, &OpenOptions { format, verify_images: true }).map_err(|e| data_error(e, path))
+    }
+    /// Fails if whole COCO annotation files or Pascal VOC `ImageSets/Main/*.txt` split manifests could not be read.
+    pub(super) fn check_split_manifests(ds: &LoadedDataset, input: &Path) -> Result<(), CliError> {
+        if let Some(msg) = folo_mcp::first_unreadable_split(ds, input) {
+            return Err(rt_err("invalid_dataset", msg).hint(json::cli_command("fix the corrupt annotation or split file; run `folo dataset check {dataset}` to inspect all issues", &[("dataset", input)])));
+        }
+        Ok(())
+    }
+    fn sparkline(values: &[u64]) -> String {
+        let max = values.iter().copied().max().unwrap_or(0);
+        values.iter().map(|&v| if v == 0 || max == 0 { BLOCKS[0] } else { BLOCKS[((v * 7).div_ceil(max)) as usize] }).collect()
+    }
+    fn bar(v: u64, max: u64, width: usize) -> String {
+        const PARTS: [char; 8] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉'];
+        if v == 0 || max == 0 { return String::new(); }
+        let eighths = ((v as f64 / max as f64) * (width * 8) as f64).round().max(1.0) as usize;
+        let mut s = "█".repeat(eighths / 8);
+        if !eighths.is_multiple_of(8) { s.push(PARTS[eighths % 8]); }
+        s
     }
 }
 
@@ -83,20 +123,6 @@ pub(super) fn output_data_error(e: DataError, out_dir: &Path) -> CliError {
             }
         }
         other => data_error(other, out_dir),
-    }
-}
-
-pub(super) fn invalid_ds(cmd: &str, msg: impl Into<String>, flags_and: bool) -> CliError {
-    CliError::new(ExitCode::Usage, "invalid_config", msg).hint(format!(
-        "see `folo describe dataset {cmd} --json` for the accepted {}",
-        if flags_and { "flags and ranges" } else { "ranges" }
-    ))
-}
-
-pub(super) fn write_dataset_error(e: DataError, out_dir: &Path) -> CliError {
-    match e {
-        DataError::Config(m) => rt_err("invalid_dataset", m),
-        e => output_data_error(e, out_dir),
     }
 }
 
@@ -179,22 +205,6 @@ pub(super) fn check_convert_output_outside(
     Ok(())
 }
 
-pub(crate) fn ensure_empty_output(dir: &Path) -> Result<(), CliError> {
-    let busy = if dir.is_dir() {
-        std::fs::read_dir(dir).map(|mut rd| rd.next().is_some()).unwrap_or(true)
-    } else {
-        dir.exists() || std::fs::symlink_metadata(dir).is_ok()
-    };
-    bail_if!(busy, output_exists(dir, dir.join(folo_data::unfinished::MARKER).exists()));
-    Ok(())
-}
-
-pub(crate) fn output_exists(dir: &Path, unfinished: bool) -> CliError {
-    rt_err("output_exists", format!("{} exists and is not an empty folder", json::path(dir))).hint(
-        if unfinished { folo_data::unfinished::HINT } else { "pick a new folder, or delete this one first" },
-    )
-}
-
 /// Returns normalized-unique class names from `names` that are absent from `known`, preserving order.
 pub(super) fn unmatched_class_names<'a>(
     known: &std::collections::HashSet<String>,
@@ -210,27 +220,6 @@ pub(super) fn unmatched_class_names<'a>(
         })
         .map(str::to_string)
         .collect()
-}
-
-pub(super) fn rel(p: &Path, root: &Path) -> String {
-    folo_data::paths::relative_to(p, root)
-}
-
-pub(super) fn splits_json(s: [usize; 3]) -> Value {
-    json!({ "train": s[0], "val": s[1], "test": s[2] })
-}
-
-pub(super) fn warn_skipped(skipped: usize, input: &Path, out: Out) {
-    if skipped > 0 {
-        out.human(format!(
-            "  {skipped} image(s) were skipped (unreadable or broken labels); {}",
-            json::cli_command("run `folo dataset check {dataset}`", &[("dataset", input)])
-        ));
-    }
-}
-
-pub(super) fn open(path: &Path, format: Format) -> Result<LoadedDataset, CliError> {
-    folo_data::open_with(path, &OpenOptions { format, verify_images: true }).map_err(|e| data_error(e, path))
 }
 
 /// Shared opening, split-manifest validation, output-containment check, and empty-output check for write commands.
@@ -290,27 +279,6 @@ fn stats(args: StatsArgs, out: Out) -> Result<(), CliError> {
 }
 
 const BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-
-fn sparkline(values: &[u64]) -> String {
-    let max = values.iter().copied().max().unwrap_or(0);
-    values
-        .iter()
-        .map(|&v| if v == 0 || max == 0 { BLOCKS[0] } else { BLOCKS[((v * 7).div_ceil(max)) as usize] })
-        .collect()
-}
-
-fn bar(v: u64, max: u64, width: usize) -> String {
-    const PARTS: [char; 8] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉'];
-    if v == 0 || max == 0 {
-        return String::new();
-    }
-    let eighths = ((v as f64 / max as f64) * (width * 8) as f64).round().max(1.0) as usize;
-    let mut s = "█".repeat(eighths / 8);
-    if !eighths.is_multiple_of(8) {
-        s.push(PARTS[eighths % 8]);
-    }
-    s
-}
 
 fn hist_rows(h: &Histogram, label: impl Fn(f64, f64, bool) -> String) -> Vec<String> {
     let (max, total, n) = (h.counts.iter().copied().max().unwrap_or(0), h.total().max(1), h.counts.len());
@@ -400,17 +368,6 @@ fn stats_table(name: &str, ds: &LoadedDataset, s: &DatasetStats) -> Vec<String> 
 }
 
 // ---- convert & split manifest checks -----------------------------------------------------------------------------
-
-/// Fails if whole COCO annotation files or Pascal VOC `ImageSets/Main/*.txt` split manifests could not be read.
-pub(super) fn check_split_manifests(ds: &LoadedDataset, input: &Path) -> Result<(), CliError> {
-    if let Some(msg) = folo_mcp::first_unreadable_split(ds, input) {
-        return Err(rt_err("invalid_dataset", msg).hint(json::cli_command(
-            "fix the corrupt annotation or split file; run `folo dataset check {dataset}` to inspect all issues",
-            &[("dataset", input)],
-        )));
-    }
-    Ok(())
-}
 
 fn convert(args: ConvertArgs, out: Out) -> Result<(), CliError> {
     let to = target_format_of(args.to);

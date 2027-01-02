@@ -105,28 +105,17 @@ impl Store for RealStore {
         fn cloud_offers(&self, id: &str, refresh: bool) -> Result<CloudOfferList> => self.cloud.offers(id, refresh);
         fn cloud_instances(&self) -> Result<Vec<CloudInstance>> => Ok(self.cloud.instances());
         fn terminate_instance(&self, id: &str) -> Result<CloudInstance> => self.cloud.terminate(id);
-    }
-
-    fn features(&self) -> &'static [&'static str] {
-        &[
-            folo_api::FEATURE_UPLOADS,
-            folo_api::FEATURE_RUN_CURSORS,
-            folo_api::FEATURE_RUN_CHECKPOINT,
-            folo_api::FEATURE_CLOUD,
-            folo_api::FEATURE_COLAB_SWARM,
-            folo_api::FEATURE_WORLD_MODELS,
-            folo_api::FEATURE_WORLD_RL,
-            crate::store::FEATURE_CLOUD_SPOT_RESUME,
-        ]
-    }
-
-    fn throughput(&self) -> Result<ThroughputTable> {
-        let auto = engine::device_id(engine::resolve("auto")?);
-        let mut devices = vec![auto.clone()];
-        if auto.is_gpu() {
-            devices.push(engine::device_id(Device::Cpu));
-        }
-        Ok(self.throughput.table(&auto, &devices))
+        fn features(&self) -> &'static [&'static str] => &[folo_api::FEATURE_UPLOADS, folo_api::FEATURE_RUN_CURSORS, folo_api::FEATURE_RUN_CHECKPOINT, folo_api::FEATURE_CLOUD, folo_api::FEATURE_COLAB_SWARM, folo_api::FEATURE_WORLD_MODELS, folo_api::FEATURE_WORLD_RL, crate::store::FEATURE_CLOUD_SPOT_RESUME];
+        fn throughput(&self) -> Result<ThroughputTable> { let auto = engine::device_id(engine::resolve("auto")?); let mut devices = vec![auto.clone()]; if auto.is_gpu() { devices.push(engine::device_id(Device::Cpu)); } Ok(self.throughput.table(&auto, &devices)) }
+        fn benchmark(&self, req: BenchmarkRequest) -> Result<BenchmarkReport> { crate::probe::check(&req)?; let _gpu = self.idle.using(); let device = engine::resolve(&self.device)?; _gpu.on(device); let _gate = self.runs.probe_gate()?; crate::probe::run(&req, device, self.precision, &self.throughput) }
+        fn list_datasets(&self) -> Result<Vec<Dataset>> { self.registry_loaded()?; Ok(read_rw(&self.entries).list.clone().iter().map(|e| { let idx = match &lock_m(&e.slot).state { State::Ready(i) => Some(i.clone()), _ => None }; Dataset { stats: None, revision: None, ..Self::meta(&e.reg(), idx.as_deref()) } }).collect()) }
+        fn model_eval(&self, id: &str) -> Result<ModelEval> { let _gpu = self.idle.using(); let m = self.detector(id)?; let (ds, key) = self.eval_dataset(&m)?; let device = engine::resolve(&self.device)?; _gpu.on(device); self.models.eval(&m, &ds, key.as_deref(), device) }
+        fn model_weights(&self, id: &str, format: WeightsFormat) -> Result<Weights> { let m = self.model(id)?; let name = weights_file_name(&m.model.name, format); match format { WeightsFormat::Stored => Weights::open(&m.path, id, name), WeightsFormat::F16 | WeightsFormat::Onnx(_) => { require_detector(&m.model)?; let (path, file) = self.models.derived_weights(&m, format)?; Weights::from_file(file, &path, id, name) } } }
+        fn delete_run(&self, id: &str) -> Result<()> { let dir = self.runs.delete(id)?; for (last, f) in [(false, "best.folo"), (true, "last.folo")] { self.predictors.forget(&dir.join("weights").join(f)); let model = run_model_id(id, last); let _ = std::fs::remove_file(self.data_dir.join("cache/eval").join(format!("{model}.json"))); self.models.forget_weights(&model); } Ok(()) }
+        fn ready(&self) -> Result<()> { self.registry_loaded()?; std::fs::read_dir(&self.data_dir).map_err(|e| Error::io_at("reading", &self.data_dir, e))?; RealStore::check_layout(&self.data_dir).map_err(Error::io) }
+        fn benches(&self) -> Result<&Benches> => self.benches.as_ref().ok_or_else(|| Error::new(StatusCode::NOT_IMPLEMENTED, "not_supported", "vision benchmarks are not enabled on this store").hint("vision benchmarks were disabled when this store was opened"));
+        fn create_upload(&self, req: CreateUpload) -> Result<UploadCreated> { Uploads::check_target(&req)?; if let Some(existing) = req.fingerprint.as_deref().and_then(|f| self.uploaded(req.kind, f)) { return Ok(UploadCreated { upload: None, existing: Some(existing) }); } Uploads::check(&req)?; Ok(UploadCreated { upload: Some(self.uploads.create(&req)?), existing: None }) }
+        fn shutdown(&self) { self.uploads.shutdown(); self.cloud.shutdown(); if let Some(benches) = &self.benches { benches.shutdown(); } self.labeler.shutdown(); self.rl.shutdown(Some(SHUTDOWN_WAIT)); self.worlds.shutdown(Some(SHUTDOWN_WAIT)); self.runs.shutdown(Some(SHUTDOWN_WAIT)); self.throughput.flush(); }
     }
 
     fn estimate_run_with_options(
@@ -211,30 +200,6 @@ impl Store for RealStore {
         Ok(cmd)
     }
 
-    fn benchmark(&self, req: BenchmarkRequest) -> Result<BenchmarkReport> {
-        crate::probe::check(&req)?;
-        let _gpu = self.idle.using();
-        let device = engine::resolve(&self.device)?;
-        _gpu.on(device);
-        let _gate = self.runs.probe_gate()?;
-        crate::probe::run(&req, device, self.precision, &self.throughput)
-    }
-
-    fn list_datasets(&self) -> Result<Vec<Dataset>> {
-        self.registry_loaded()?;
-        let list = read_rw(&self.entries).list.clone();
-        Ok(list
-            .iter()
-            .map(|e| {
-                let idx = match &lock_m(&e.slot).state {
-                    State::Ready(i) => Some(i.clone()),
-                    _ => None,
-                };
-                Dataset { stats: None, revision: None, ..Self::meta(&e.reg(), idx.as_deref()) }
-            })
-            .collect())
-    }
-
     fn create_synthetic(&self, req: SyntheticDataset) -> Result<Dataset> {
         bail_if!(req.name.trim().is_empty(), Error::invalid_body("name must not be empty"));
         bail_if!(
@@ -317,28 +282,6 @@ impl Store for RealStore {
         read_image_with(&path, thumb, cache.as_deref(), write_thumb)
     }
 
-    fn model_eval(&self, id: &str) -> Result<ModelEval> {
-        let _gpu = self.idle.using();
-        let m = self.detector(id)?;
-        let (ds, key) = self.eval_dataset(&m)?;
-        let device = engine::resolve(&self.device)?;
-        _gpu.on(device);
-        self.models.eval(&m, &ds, key.as_deref(), device)
-    }
-
-    fn model_weights(&self, id: &str, format: WeightsFormat) -> Result<Weights> {
-        let m = self.model(id)?;
-        let name = weights_file_name(&m.model.name, format);
-        match format {
-            WeightsFormat::Stored => Weights::open(&m.path, id, name),
-            WeightsFormat::F16 | WeightsFormat::Onnx(_) => {
-                require_detector(&m.model)?;
-                let (path, file) = self.models.derived_weights(&m, format)?;
-                Weights::from_file(file, &path, id, name)
-            }
-        }
-    }
-
     fn continue_run_with_options(
         &self,
         checkpoint: &str,
@@ -398,17 +341,6 @@ impl Store for RealStore {
             max_preempt_retries,
         )?;
         self.start_cloud(entry, connected, fingerprint)
-    }
-
-    fn delete_run(&self, id: &str) -> Result<()> {
-        let dir = self.runs.delete(id)?;
-        for (last, f) in [(false, "best.folo"), (true, "last.folo")] {
-            self.predictors.forget(&dir.join("weights").join(f));
-            let model = run_model_id(id, last);
-            let _ = std::fs::remove_file(self.data_dir.join("cache/eval").join(format!("{model}.json")));
-            self.models.forget_weights(&model);
-        }
-        Ok(())
     }
 
     fn predict_with_spec(&self, input: PredictInput, spec: InferenceSpec) -> Result<PredictResponse> {
@@ -585,31 +517,6 @@ impl Store for RealStore {
         crate::models::val_with_spec(&m, &ds, req.split, req.imgsz, spec, device, p, diag)
     }
 
-    fn ready(&self) -> Result<()> {
-        self.registry_loaded()?;
-        std::fs::read_dir(&self.data_dir).map_err(|e| Error::io_at("reading", &self.data_dir, e))?;
-        RealStore::check_layout(&self.data_dir).map_err(Error::io)
-    }
-
-    fn benches(&self) -> Result<&Benches> {
-        self.benches.as_ref().ok_or_else(|| {
-            Error::new(
-                StatusCode::NOT_IMPLEMENTED,
-                "not_supported",
-                "vision benchmarks are not enabled on this store",
-            )
-            .hint("vision benchmarks were disabled when this store was opened")
-        })
-    }
-
-    fn create_upload(&self, req: CreateUpload) -> Result<UploadCreated> {
-        Uploads::check_target(&req)?;
-        if let Some(existing) = req.fingerprint.as_deref().and_then(|f| self.uploaded(req.kind, f)) {
-            return Ok(UploadCreated { upload: None, existing: Some(existing) });
-        }
-        Uploads::check(&req)?;
-        Ok(UploadCreated { upload: Some(self.uploads.create(&req)?), existing: None })
-    }
     fn complete_upload(&self, id: &str) -> Result<Uploaded> {
         let done = self.uploads.finish(id)?;
         let (made, content, uploaded) = match done.kind() {
@@ -639,19 +546,6 @@ impl Store for RealStore {
         tracing::info!(upload = %id, made = %made, "upload completed");
         Ok(uploaded)
     }
-
-    fn shutdown(&self) {
-        self.uploads.shutdown();
-        self.cloud.shutdown();
-        if let Some(benches) = &self.benches {
-            benches.shutdown();
-        }
-        self.labeler.shutdown();
-        self.rl.shutdown(Some(SHUTDOWN_WAIT));
-        self.worlds.shutdown(Some(SHUTDOWN_WAIT));
-        self.runs.shutdown(Some(SHUTDOWN_WAIT));
-        self.throughput.flush();
-    }
 }
 
 struct StagedCheckpoint(PathBuf);
@@ -661,33 +555,7 @@ impl Drop for StagedCheckpoint {
     }
 }
 
-fn stage_checkpoint(data_dir: &Path, src: &Path) -> Result<StagedCheckpoint> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let runs_dir = data_dir.join("runs");
-    std::fs::create_dir_all(&runs_dir)
-        .map_err(|e| Error::internal(format!("creating {}: {e}", runs_dir.display())))?;
-    let path = runs_dir.join(format!(
-        ".ckpt-stage-{}-{}.folo",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    if let Err(e) = std::fs::copy(src, &path) {
-        let _ = std::fs::remove_file(&path);
-        return Err(Error::io(format!("copying {} to {}: {e}", src.display(), path.display())));
-    }
-    Ok(StagedCheckpoint(path))
-}
-
-pub(super) fn claim_generated(dir: &Path) -> Result<folo_data::unfinished::Claim> {
-    use std::io::ErrorKind;
-    folo_data::unfinished::claim(dir).map_err(|e| match e {
-        folo_data::DataError::Io { source, .. }
-            if matches!(source.kind(), ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty) =>
-        {
-            let e = Error::new(StatusCode::CONFLICT, "output_exists", source.to_string());
-            if source.kind() == ErrorKind::AlreadyExists { e.hint(folo_data::unfinished::HINT) } else { e }
-        }
-        e => data_error(e, &dir.to_string_lossy()),
-    })
+crate::util::delegate_methods! {
+    fn stage_checkpoint(data_dir: &Path, src: &Path) -> Result<StagedCheckpoint> { use std::sync::atomic::{AtomicU64, Ordering}; static SEQ: AtomicU64 = AtomicU64::new(0); let runs_dir = data_dir.join("runs"); std::fs::create_dir_all(&runs_dir).map_err(|e| Error::internal(format!("creating {}: {e}", runs_dir.display())))?; let path = runs_dir.join(format!(".ckpt-stage-{}-{}.folo", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed))); if let Err(e) = std::fs::copy(src, &path) { let _ = std::fs::remove_file(&path); return Err(Error::io(format!("copying {} to {}: {e}", src.display(), path.display()))); } Ok(StagedCheckpoint(path)) }
+    pub(super) fn claim_generated(dir: &Path) -> Result<folo_data::unfinished::Claim> { use std::io::ErrorKind; folo_data::unfinished::claim(dir).map_err(|e| match e { folo_data::DataError::Io { source, .. } if matches!(source.kind(), ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty) => { let e = Error::new(StatusCode::CONFLICT, "output_exists", source.to_string()); if source.kind() == ErrorKind::AlreadyExists { e.hint(folo_data::unfinished::HINT) } else { e } } e => data_error(e, &dir.to_string_lossy()) }) }
 }

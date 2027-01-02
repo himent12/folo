@@ -30,11 +30,32 @@ pub struct Output {
     pub links: Vec<ContentBlock>,
 }
 
-/// `s` cut to at most `max` characters (with an ellipsis when cut).
-pub(crate) fn short(s: &str, max: usize) -> String {
-    match s.char_indices().nth(max) {
-        None => s.to_string(),
-        Some((i, _)) => format!("{}…", &s[..i]),
+delegate_methods! {
+    /// `s` cut to at most `max` characters (with an ellipsis when cut).
+    pub(crate) fn short(s: &str, max: usize) -> String { match s.char_indices().nth(max) { None => s.to_string(), Some((i, _)) => format!("{}…", &s[..i]) } }
+    /// The first [`SUMMARY_CLASSES`] class names, each cut to 64 characters.
+    pub(crate) fn summary_classes(classes: &[String]) -> Vec<String> { classes.iter().take(SUMMARY_CLASSES).map(|c| short(c, 64)).collect() }
+    /// JSON byte length of `v` (or `usize::MAX` if serialization fails).
+    pub(super) fn json_len<T: Serialize>(v: &T) -> usize { serde_json::to_vec(v).map_or(usize::MAX, |b| b.len()) }
+    /// Serializes a string-represented enum variant to its wire name.
+    pub(super) fn enum_word<T: Serialize>(v: T) -> String { serde_json::to_value(v).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default() }
+    /// Repeatedly calls `shrink` until `value` fits within `budget` JSON bytes, returning how many times it shrunk.
+    pub(super) fn trim_to_budget<T: Serialize>(value: &mut T, budget: usize, mut shrink: impl FnMut(&mut T) -> bool) -> usize {
+        let mut steps = 0;
+        while json_len(value) > budget && shrink(value) { steps += 1; }
+        steps
+    }
+    /// Formats a pagination cursor for `offset`.
+    pub(super) fn cursor_at(offset: u64) -> String { format!("o{offset}") }
+    /// A page of an in-memory list for an already validated `(offset, limit)` window from [`page_window`].
+    pub(super) fn page_of_window<T: Serialize>(all: Vec<T>, offset: u64, limit: u64) -> Page<T> {
+        let total = all.len() as u64;
+        fit_page(all.into_iter().skip(usize::try_from(offset).unwrap_or(usize::MAX)), offset, limit, total)
+    }
+    /// A page of an in-memory list.
+    #[cfg(test)] pub(super) fn page_of<T: Serialize>(all: Vec<T>, cursor: Option<&str>, limit: Option<u32>) -> Result<Page<T>, Error> {
+        let (offset, limit) = page_window(cursor, limit)?;
+        Ok(page_of_window(all, offset, limit))
     }
 }
 
@@ -44,44 +65,18 @@ pub(super) fn out<T: Serialize>(value: &T, summary: impl Into<String>) -> Result
     let value =
         folo_api::json::to_value(value).map_err(|e| Error::internal(format!("serializing a result: {e}")))?;
     let n = json_len(&value);
-    if n > MAX_RESULT_BYTES {
-        return Err(Error::new(
+    bail_if!(
+        n > MAX_RESULT_BYTES,
+        Error::new(
             http::StatusCode::PAYLOAD_TOO_LARGE,
             "result_too_large",
             format!("the result would be {n} bytes of JSON, over the {MAX_RESULT_BYTES}-byte limit"),
         )
         .hint(
-            "read the matching folo:// resource instead (e.g. folo://datasets/{id}), or narrow the request",
-        ));
-    }
+            "read the matching folo:// resource instead (e.g. folo://datasets/{id}), or narrow the request"
+        )
+    );
     Ok(Output { value, summary: short(&summary.into(), MAX_SUMMARY_CHARS), links: Vec::new() })
-}
-
-/// The first [`SUMMARY_CLASSES`] class names, each cut to 64 characters.
-pub(crate) fn summary_classes(classes: &[String]) -> Vec<String> {
-    classes.iter().take(SUMMARY_CLASSES).map(|c| short(c, 64)).collect()
-}
-
-pub(super) fn json_len<T: Serialize>(v: &T) -> usize {
-    serde_json::to_vec(v).map_or(usize::MAX, |b| b.len())
-}
-
-/// Serializes a string-represented enum variant to its wire name.
-pub(super) fn enum_word<T: Serialize>(v: T) -> String {
-    serde_json::to_value(v).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
-}
-
-/// Repeatedly calls `shrink` until `value` fits within `budget` JSON bytes, returning how many times it shrunk.
-pub(super) fn trim_to_budget<T: Serialize>(
-    value: &mut T,
-    budget: usize,
-    mut shrink: impl FnMut(&mut T) -> bool,
-) -> usize {
-    let mut steps = 0;
-    while json_len(value) > budget && shrink(value) {
-        steps += 1;
-    }
-    steps
 }
 
 /// `(offset, limit)` of a page request.
@@ -98,10 +93,6 @@ pub(super) fn page_window(cursor: Option<&str>, limit: Option<u32>) -> Result<(u
     let limit = limit.unwrap_or(DEFAULT_LIMIT);
     check_range("limit", limit, 1, MAX_LIMIT)?;
     Ok((offset, limit as u64))
-}
-
-pub(super) fn cursor_at(offset: u64) -> String {
-    format!("o{offset}")
 }
 
 /// A page of `items` (already starting at `offset`), shortened to fit [`PAGE_BUDGET`].
@@ -122,21 +113,4 @@ pub(super) fn fit_page<T: Serialize>(
     }
     let end = offset.saturating_add(page.len() as u64);
     Page { next_cursor: (end < total).then(|| cursor_at(end)), total, items: page }
-}
-
-/// A page of an in-memory list for an already validated `(offset, limit)` window from [`page_window`].
-pub(super) fn page_of_window<T: Serialize>(all: Vec<T>, offset: u64, limit: u64) -> Page<T> {
-    let total = all.len() as u64;
-    fit_page(all.into_iter().skip(usize::try_from(offset).unwrap_or(usize::MAX)), offset, limit, total)
-}
-
-/// A page of an in-memory list.
-#[cfg(test)]
-pub(super) fn page_of<T: Serialize>(
-    all: Vec<T>,
-    cursor: Option<&str>,
-    limit: Option<u32>,
-) -> Result<Page<T>, Error> {
-    let (offset, limit) = page_window(cursor, limit)?;
-    Ok(page_of_window(all, offset, limit))
 }

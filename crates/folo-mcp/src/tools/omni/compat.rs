@@ -18,40 +18,19 @@ use crate::types::*;
 struct Issues(Vec<OmniCompatIssue>);
 
 impl Issues {
-    fn push(
-        &mut self,
-        severity: CompatSeverity,
-        category: &str,
-        msg: impl Into<String>,
-        hint: impl Into<String>,
-    ) {
-        self.0.push(OmniCompatIssue {
-            severity,
-            category: category.into(),
-            message: short(&msg.into(), 400),
-            fix_hint: short(&hint.into(), 300),
-        })
-    }
-
-    fn err(&mut self, cat: &str, msg: impl Into<String>, hint: impl Into<String>) {
-        self.push(CompatSeverity::Error, cat, msg, hint)
-    }
-
-    fn warn(&mut self, cat: &str, msg: impl Into<String>, hint: impl Into<String>) {
-        self.push(CompatSeverity::Warning, cat, msg, hint)
-    }
-
-    fn info(&mut self, cat: &str, msg: impl Into<String>, hint: impl Into<String>) {
-        self.push(CompatSeverity::Info, cat, msg, hint)
-    }
-
-    fn count(&self, sev: CompatSeverity) -> u32 {
-        self.0.iter().filter(|i| i.severity == sev).count() as u32
+    delegate_methods! {
+        fn push(&mut self, severity: CompatSeverity, category: &str, msg: impl Into<String>, hint: impl Into<String>) {
+            self.0.push(OmniCompatIssue { severity, category: category.into(), message: short(&msg.into(), 400), fix_hint: short(&hint.into(), 300) })
+        }
+        fn err(&mut self, cat: &str, msg: impl Into<String>, hint: impl Into<String>) { self.push(CompatSeverity::Error, cat, msg, hint) }
+        fn warn(&mut self, cat: &str, msg: impl Into<String>, hint: impl Into<String>) { self.push(CompatSeverity::Warning, cat, msg, hint) }
+        fn info(&mut self, cat: &str, msg: impl Into<String>, hint: impl Into<String>) { self.push(CompatSeverity::Info, cat, msg, hint) }
+        fn count(&self, sev: CompatSeverity) -> u32 { self.0.iter().filter(|i| i.severity == sev).count() as u32 }
     }
 }
 
-fn more_suffix(total: usize) -> String {
-    if total > 1 { format!(" (+{} more)", total - 1) } else { String::new() }
+delegate_methods! {
+    fn more_suffix(total: usize) -> String { if total > 1 { format!(" (+{} more)", total - 1) } else { String::new() } }
 }
 
 fn check_action_compat(meta: &OmniWeightsMeta, ds: &InspectedWorld, issues: &mut Issues) -> bool {

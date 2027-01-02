@@ -182,23 +182,17 @@ fn parse_bounded_meta(bytes: &[u8]) -> Result<Vec<UploadImageMeta>> {
     struct OptBoxes<'a>(&'a mut usize);
     impl<'de> DeserializeSeed<'de> for OptBoxes<'_> {
         type Value = Option<Vec<folo_api::BBox>>;
-        fn deserialize<D: Deserializer<'de>>(self, de: D) -> DeRes<Self::Value, D::Error> {
-            de.deserialize_option(self)
+        crate::util::delegate_methods! {
+            fn deserialize<D: Deserializer<'de>>(self, de: D) -> DeRes<Self::Value, D::Error> { de.deserialize_option(self) }
         }
     }
     impl<'de> Visitor<'de> for OptBoxes<'_> {
         type Value = Option<Vec<folo_api::BBox>>;
-        fn expecting(&self, f: &mut Fmt<'_>) -> std::fmt::Result {
-            write!(f, "null or a JSON array of at most {MAX_BOXES} boxes")
-        }
-        fn visit_none<E: DeError>(self) -> DeRes<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_unit<E: DeError>(self) -> DeRes<Self::Value, E> {
-            Ok(None)
-        }
-        fn visit_some<D: Deserializer<'de>>(self, de: D) -> DeRes<Self::Value, D::Error> {
-            de.deserialize_seq(self)
+        crate::util::delegate_methods! {
+            fn expecting(&self, f: &mut Fmt<'_>) -> std::fmt::Result { write!(f, "null or a JSON array of at most {MAX_BOXES} boxes") }
+            fn visit_none<E: DeError>(self) -> DeRes<Self::Value, E> { Ok(None) }
+            fn visit_unit<E: DeError>(self) -> DeRes<Self::Value, E> { Ok(None) }
+            fn visit_some<D: Deserializer<'de>>(self, de: D) -> DeRes<Self::Value, D::Error> { de.deserialize_seq(self) }
         }
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> DeRes<Self::Value, A::Error> {
             let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(MAX_BOXES.min(*self.0)));
@@ -223,14 +217,14 @@ fn parse_bounded_meta(bytes: &[u8]) -> Result<Vec<UploadImageMeta>> {
     struct EntrySeed<'a>(&'a mut usize);
     impl<'de> DeserializeSeed<'de> for EntrySeed<'_> {
         type Value = UploadImageMeta;
-        fn deserialize<D: Deserializer<'de>>(self, de: D) -> DeRes<Self::Value, D::Error> {
-            de.deserialize_map(self)
+        crate::util::delegate_methods! {
+            fn deserialize<D: Deserializer<'de>>(self, de: D) -> DeRes<Self::Value, D::Error> { de.deserialize_map(self) }
         }
     }
     impl<'de> Visitor<'de> for EntrySeed<'_> {
         type Value = UploadImageMeta;
-        fn expecting(&self, f: &mut Fmt<'_>) -> std::fmt::Result {
-            f.write_str("an UploadImageMeta JSON object")
+        crate::util::delegate_methods! {
+            fn expecting(&self, f: &mut Fmt<'_>) -> std::fmt::Result { f.write_str("an UploadImageMeta JSON object") }
         }
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> DeRes<Self::Value, A::Error> {
             let (mut file, mut provenance, mut boxes) = (None, None, None);
@@ -258,16 +252,17 @@ fn parse_bounded_meta(bytes: &[u8]) -> Result<Vec<UploadImageMeta>> {
     struct MetaVec;
     impl<'de> Visitor<'de> for MetaVec {
         type Value = Vec<UploadImageMeta>;
-        fn expecting(&self, f: &mut Fmt<'_>) -> std::fmt::Result {
-            write!(f, "a JSON array of at most {MAX_IMAGES} UploadImageMeta entries")
+        crate::util::delegate_methods! {
+            fn expecting(&self, f: &mut Fmt<'_>) -> std::fmt::Result { write!(f, "a JSON array of at most {MAX_IMAGES} UploadImageMeta entries") }
         }
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> DeRes<Self::Value, A::Error> {
             let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(MAX_IMAGES));
             let mut remaining_boxes = MAX_META_TOTAL_BOXES;
             while let Some(entry) = seq.next_element_seed(EntrySeed(&mut remaining_boxes))? {
-                if out.len() >= MAX_IMAGES {
-                    return Err(A::Error::custom(format!("meta holds at most {MAX_IMAGES} entries")));
-                }
+                bail_if!(
+                    out.len() >= MAX_IMAGES,
+                    A::Error::custom(format!("meta holds at most {MAX_IMAGES} entries"))
+                );
                 out.push(entry);
             }
             Ok(out)
@@ -376,57 +371,17 @@ struct LabelImagesParams {
     limit: Option<u64>,
 }
 
-async fn label_images(
-    State(st): St,
-    ApiPath(id): Path1,
-    ApiQuery(p): ApiQuery<LabelImagesParams>,
-) -> Result<Response> {
-    let status = parse_query_enum(
-        p.status.as_deref(),
-        "image status",
-        "status is one of pending, labeling, labeled, failed",
-        LabelImageStatus::parse,
-    )?;
-    let ids =
-        p.ids.map(|s| s.split(',').map(str::trim).filter(|i| !i.is_empty()).map(String::from).collect());
-    let q = crate::label::LabelImageQuery {
-        status,
-        reviewed: p.reviewed,
-        ids,
-        path: p.path.map(std::path::PathBuf::from),
-        offset: p.offset,
-        limit: clamp_limit(p.limit),
-    };
-    json(&st, move |s| s.labeler()?.query(&id, &q)).await
-}
-
-fn snapshot_sse_frames(
-    initial: SseFrame,
-    rx: broadcast::Receiver<SseFrame>,
-    prefix_on_lag: Option<SseFrame>,
-    resync: impl Fn() -> Option<(SseFrame, broadcast::Receiver<SseFrame>)> + Send + 'static,
-) -> impl Stream<Item = SseFrame> {
-    resync_sse_frames(initial, rx, move |_, _, pending| {
-        let (frame, new_rx) = resync()?;
-        if let Some(pre) = &prefix_on_lag {
-            pending.push_back(pre.clone());
-        }
-        pending.push_back(frame);
-        Some(Some(new_rx))
-    })
-}
-
-async fn label_events(
-    State(st): St,
-    ApiPath(id): Path1,
-) -> Result<Sse<impl Stream<Item = std::result::Result<Event, Infallible>>>> {
-    let (initial, rx, job) = blocking(&st, move |s| s.labeler()?.subscribe_sse(&id)).await?;
-    Ok(sse_response(
-        &st,
-        snapshot_sse_frames(initial, rx, Some(SseFrame::label(&LabelEvent::Reload)), move || {
-            Labeler::resync_sse(&job)
-        }),
-    ))
+crate::util::delegate_methods! {
+    async fn label_images(State(st): St, ApiPath(id): Path1, ApiQuery(p): ApiQuery<LabelImagesParams>) -> Result<Response> { let status = parse_query_enum(p.status.as_deref(), "image status", "status is one of pending, labeling, labeled, failed", LabelImageStatus::parse)?; let ids = p.ids.map(|s| s.split(',').map(str::trim).filter(|i| !i.is_empty()).map(String::from).collect()); let q = crate::label::LabelImageQuery { status, reviewed: p.reviewed, ids, path: p.path.map(std::path::PathBuf::from), offset: p.offset, limit: clamp_limit(p.limit) }; json(&st, move |s| s.labeler()?.query(&id, &q)).await }
+    fn snapshot_sse_frames(initial: SseFrame, rx: broadcast::Receiver<SseFrame>, prefix_on_lag: Option<SseFrame>, resync: impl Fn() -> Option<(SseFrame, broadcast::Receiver<SseFrame>)> + Send + 'static) -> impl Stream<Item = SseFrame> { resync_sse_frames(initial, rx, move |_, _, pending| { let (frame, new_rx) = resync()?; if let Some(pre) = &prefix_on_lag { pending.push_back(pre.clone()); } pending.push_back(frame); Some(Some(new_rx)) }) }
+    async fn label_events(State(st): St, ApiPath(id): Path1) -> Result<Sse<impl Stream<Item = std::result::Result<Event, Infallible>>>> { let (initial, rx, job) = blocking(&st, move |s| s.labeler()?.subscribe_sse(&id)).await?; Ok(sse_response(&st, snapshot_sse_frames(initial, rx, Some(SseFrame::label(&LabelEvent::Reload)), move || Labeler::resync_sse(&job)))) }
+    fn agree<T: Eq + std::fmt::Display>(a: Option<T>, b: Option<T>, names: (&str, &str, &str), default: T) -> Result<T> { match (a, b) { (Some(x), Some(y)) if x != y => Err(invalid_body(format!("{} ({x}) and {} ({y}) disagree: give one or the same {}", names.0, names.1, names.2))), (Some(v), _) | (_, Some(v)) => Ok(v), (None, None) => Ok(default) } }
+    async fn create_bench(State(st): St, ApiJson(body): ApiJson<serde_json::Value>) -> Result<Response> { if body.get("source").and_then(|s| s.get("kind")).and_then(serde_json::Value::as_str) == Some("generated") { let req = parse_generated_bench(body)?; created(&st, move |s| s.benches()?.create_generated(req)).await } else { let req: CreateBench = serde_json::from_value(body).map_err(deserialize_err)?; created(&st, move |s| s.benches()?.create(s, req)).await } }
+    async fn bench_image(State(st): St, ApiPath((id, image_id)): Path2, ApiQuery(p): ApiQuery<BenchImageParams>, headers: HeaderMap) -> Result<Response> { let (v, thumb) = (parse_variant(p.condition, p.severity)?, clamp_thumb(p.thumb)); serve_image(&st, &headers, move |s| s.benches()?.image(&id, &image_id, v, thumb)).await }
+    fn entry_images(s: &dyn Store, id: &str, entry_id: &str, p: EntryImagesParams) -> Result<BenchEntryImagePage> { let worst = match p.sort.as_deref().map(str::trim) { None | Some("") | Some("order") => false, Some("worst") => true, Some(other) => return Err(bad_query(format!("unknown sort '{other}'")).hint("sort is order or worst")) }; s.benches()?.entry_images(id, entry_id, worst, p.offset, clamp_limit(p.limit)) }
+    fn stop_entry(s: &dyn Store, id: &str, entry_id: &str, p: StopEntryParams) -> Result<BenchEntry> { bail_if!(p.delete && !p.only_if_open, bad_query("delete=true requires only_if_open=true")); match (p.only_if_open, p.delete) { (true, true) => s.benches()?.discard_open_entry(id, entry_id), (true, false) => s.benches()?.stop_open_entry(id, entry_id), (false, _) => s.benches()?.stop_entry(id, entry_id) } }
+    async fn start_loop(State(st): St, ApiPath(id): Path1, ApiJson(req): ApiJson<StartBenchLoop>) -> Result<Response> { let weak = Arc::downgrade(&st.store); created(&st, move |s| s.benches()?.start_loop(s, weak, &id, req)).await }
+    async fn bench_events(State(st): St, ApiPath(id): Path1) -> Result<Sse<impl Stream<Item = std::result::Result<Event, Infallible>>>> { let (initial, rx, slot) = blocking(&st, move |s| s.benches()?.subscribe(&id)).await?; Ok(sse_response(&st, snapshot_sse_frames(initial, rx, None, move || Benches::resync(&slot)))) }
 }
 
 fn parse_variant(condition: Option<String>, severity: Option<String>) -> Result<Option<(Condition, u8)>> {
@@ -475,22 +430,6 @@ struct GeneratedSourceBody {
     vary_aspect: bool,
 }
 
-fn agree<T: Eq + std::fmt::Display>(
-    a: Option<T>,
-    b: Option<T>,
-    names: (&str, &str, &str),
-    default: T,
-) -> Result<T> {
-    match (a, b) {
-        (Some(x), Some(y)) if x != y => Err(invalid_body(format!(
-            "{} ({x}) and {} ({y}) disagree: give one or the same {}",
-            names.0, names.1, names.2
-        ))),
-        (Some(v), _) | (_, Some(v)) => Ok(v),
-        (None, None) => Ok(default),
-    }
-}
-
 fn parse_generated_bench(body: serde_json::Value) -> Result<CreateGeneratedBench> {
     let raw: CreateGeneratedBody = serde_json::from_value(body).map_err(deserialize_err)?;
     debug_assert_eq!(raw.source.kind, "generated");
@@ -516,17 +455,6 @@ fn parse_generated_bench(body: serde_json::Value) -> Result<CreateGeneratedBench
     })
 }
 
-async fn create_bench(State(st): St, ApiJson(body): ApiJson<serde_json::Value>) -> Result<Response> {
-    if body.get("source").and_then(|s| s.get("kind")).and_then(serde_json::Value::as_str) == Some("generated")
-    {
-        let req = parse_generated_bench(body)?;
-        created(&st, move |s| s.benches()?.create_generated(req)).await
-    } else {
-        let req: CreateBench = serde_json::from_value(body).map_err(deserialize_err)?;
-        created(&st, move |s| s.benches()?.create(s, req)).await
-    }
-}
-
 #[derive(Deserialize)]
 struct BenchImagesParams {
     #[serde(default)]
@@ -543,16 +471,6 @@ struct BenchImageParams {
     thumb: Option<u32>,
 }
 
-async fn bench_image(
-    State(st): St,
-    ApiPath((id, image_id)): Path2,
-    ApiQuery(p): ApiQuery<BenchImageParams>,
-    headers: HeaderMap,
-) -> Result<Response> {
-    let (v, thumb) = (parse_variant(p.condition, p.severity)?, clamp_thumb(p.thumb));
-    serve_image(&st, &headers, move |s| s.benches()?.image(&id, &image_id, v, thumb)).await
-}
-
 #[derive(Deserialize)]
 struct StartEntryParams {
     entry_id: Option<String>,
@@ -566,54 +484,12 @@ struct EntryImagesParams {
     limit: Option<u64>,
 }
 
-fn entry_images(
-    s: &dyn Store,
-    id: &str,
-    entry_id: &str,
-    p: EntryImagesParams,
-) -> Result<BenchEntryImagePage> {
-    let worst = match p.sort.as_deref().map(str::trim) {
-        None | Some("") | Some("order") => false,
-        Some("worst") => true,
-        Some(other) => {
-            return Err(bad_query(format!("unknown sort '{other}'")).hint("sort is order or worst"));
-        }
-    };
-    s.benches()?.entry_images(id, entry_id, worst, p.offset, clamp_limit(p.limit))
-}
-
 #[derive(Deserialize)]
 struct StopEntryParams {
     #[serde(default)]
     only_if_open: bool,
     #[serde(default)]
     delete: bool,
-}
-
-fn stop_entry(s: &dyn Store, id: &str, entry_id: &str, p: StopEntryParams) -> Result<BenchEntry> {
-    bail_if!(p.delete && !p.only_if_open, bad_query("delete=true requires only_if_open=true"));
-    match (p.only_if_open, p.delete) {
-        (true, true) => s.benches()?.discard_open_entry(id, entry_id),
-        (true, false) => s.benches()?.stop_open_entry(id, entry_id),
-        (false, _) => s.benches()?.stop_entry(id, entry_id),
-    }
-}
-
-async fn start_loop(
-    State(st): St,
-    ApiPath(id): Path1,
-    ApiJson(req): ApiJson<StartBenchLoop>,
-) -> Result<Response> {
-    let weak = Arc::downgrade(&st.store);
-    created(&st, move |s| s.benches()?.start_loop(s, weak, &id, req)).await
-}
-
-async fn bench_events(
-    State(st): St,
-    ApiPath(id): Path1,
-) -> Result<Sse<impl Stream<Item = std::result::Result<Event, Infallible>>>> {
-    let (initial, rx, slot) = blocking(&st, move |s| s.benches()?.subscribe(&id)).await?;
-    Ok(sse_response(&st, snapshot_sse_frames(initial, rx, None, move || Benches::resync(&slot))))
 }
 
 #[cfg(test)]

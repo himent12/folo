@@ -50,31 +50,58 @@ use full_card::FullCard;
 const TC_F16_NOTE: &str =
     "note: --tensor-cores only affects f16 inference (--half on a GPU); running without them";
 
-pub(super) fn nn_error(command: &str, e: folo_nn::Error) -> CliError {
-    engine_error(command, e.into())
-}
-
-pub(crate) fn class_name(classes: &[String], class: u32) -> String {
-    classes.get(class as usize).cloned().unwrap_or_else(|| class.to_string())
-}
-
-pub(crate) fn invalid_config(command: &str, message: impl Into<String>) -> CliError {
-    CliError::new(ExitCode::Usage, "invalid_config", message)
-        .hint(format!("see `folo describe {command} --json` for the accepted ranges"))
-}
-
-pub(super) fn check_unit(command: &str, flag: &str, v: f32) -> Result<(), CliError> {
-    bounds::UNIT_INTERVAL
-        .contains_f64(f64::from(v))
-        .then_some(())
-        .ok_or_else(|| invalid_config(command, format!("{flag} must be in 0..=1, got {v}")))
-}
-
-pub(super) fn check_pos(command: &str, flag: &str, v: u64) -> Result<(), CliError> {
-    bounds::POSITIVE_INT
-        .contains_u64(v)
-        .then_some(())
-        .ok_or_else(|| invalid_config(command, format!("{flag} must be at least 1")))
+delegate_methods! {
+    /// Converts a `folo_nn::Error` into an engine `CliError` for `command`.
+    pub(super) fn nn_error(command: &str, e: folo_nn::Error) -> CliError { engine_error(command, e.into()) }
+    /// Returns the class name for `class`, falling back to its numeric id.
+    pub(crate) fn class_name(classes: &[String], class: u32) -> String { classes.get(class as usize).cloned().unwrap_or_else(|| class.to_string()) }
+    /// Builds an `invalid_config` usage error with a `folo describe` hint for `command`.
+    pub(crate) fn invalid_config(command: &str, message: impl Into<String>) -> CliError { CliError::new(ExitCode::Usage, "invalid_config", message).hint(format!("see `folo describe {command} --json` for the accepted ranges")) }
+    /// Validates `v` lies in `[0, 1]`.
+    pub(super) fn check_unit(command: &str, flag: &str, v: f32) -> Result<(), CliError> { bounds::UNIT_INTERVAL.contains_f64(f64::from(v)).then_some(()).ok_or_else(|| invalid_config(command, format!("{flag} must be in 0..=1, got {v}"))) }
+    /// Validates `v >= 1`.
+    pub(super) fn check_pos(command: &str, flag: &str, v: u64) -> Result<(), CliError> { bounds::POSITIVE_INT.contains_u64(v).then_some(()).ok_or_else(|| invalid_config(command, format!("{flag} must be at least 1"))) }
+    /// Returns `"int8"`, `"f16"`, or `"f32"` for the loaded detector.
+    pub(super) fn precision_of(model: &Detector) -> &'static str { if model.int8().is_some() { "int8" } else if model.dtype() == Precision::F16.dtype() { Precision::F16.as_str() } else { Precision::F32.as_str() } }
+    /// Check the inference canvas side and name the offending flag in a usage error.
+    pub(crate) fn check_infer_imgsz_usage(imgsz: u32, from: &str) -> Result<(), CliError> { bounds::INFER_IMGSZ.contains_u64(u64::from(imgsz)).then_some(()).ok_or_else(|| usage_err(format!("{from} {imgsz} must be a multiple of 32 in 32..={}", bounds::INFER_IMGSZ_MAX))) }
+    /// Validates `--fusion-iou` lies in `[0, 1]`.
+    pub(super) fn check_fusion_iou(v: f32) -> Result<(), CliError> { bounds::UNIT_INTERVAL.contains_f64(f64::from(v)).then_some(()).ok_or_else(|| usage_err(format!("--fusion-iou must be in 0..=1, got {v}"))) }
+    /// Whether `id` was explicitly passed on the CLI.
+    pub(super) fn has_explicit(explicit: &[String], id: &str) -> bool { explicit.iter().any(|s| s == id) }
+    fn check_auto_batch(command: &str, auto_size: bool, batch: u32) -> Result<(), CliError> { bail_if!(auto_size && batch != 1, invalid_config(command, "--auto-size requires --batch 1")); Ok(()) }
+    fn check_val_views(args: &ValArgs) -> Result<(), CliError> { check_paired_size("val", args.imgsz, args.paired_imgsz)?; check_auto_batch("val", args.auto_size, args.batch) }
+    /// Validates `--iou-alpha` and `--iou-rank-blend` and their mutual exclusion.
+    pub(super) fn check_iou_args(command: &str, iou_alpha: f32, iou_rank_blend: f32) -> Result<(), CliError> {
+        bail_if!(!bounds::IOU_ALPHA.contains_f64(f64::from(iou_alpha)), invalid_config(command, format!("--iou-alpha must be in [0, 1), got {iou_alpha}")));
+        check_unit(command, "--iou-rank-blend", iou_rank_blend)?;
+        bail_if!(iou_rank_blend > 0.0 && iou_alpha > 0.0, invalid_config(command, format!("--iou-rank-blend ({iou_rank_blend}) requires --iou-alpha 0.0, got --iou-alpha {iou_alpha}")));
+        Ok(())
+    }
+    /// Validates optional `--edge-max-area-frac` in `(0, 1]`.
+    pub(super) fn check_edge_max_area_frac(command: &str, frac: Option<f32>) -> Result<(), CliError> {
+        if let Some(v) = frac && !bounds::EDGE_MAX_AREA_FRAC.contains_f64(f64::from(v)) { return Err(invalid_config(command, format!("--edge-max-area-frac must be in (0, 1], got {v}"))); }
+        Ok(())
+    }
+    /// Validates `--conf`, `--iou`, `--max-det`, `--imgsz`, and optional `--batch` upfront.
+    pub(crate) fn check_infer_args(command: &str, conf: f32, iou: f32, max_det: u32, imgsz: Option<u32>, imgsz_bounds: bounds::NumericBounds, batch: Option<u32>) -> Result<(), CliError> {
+        check_unit(command, "--conf", conf)?; check_unit(command, "--iou", iou)?; check_pos(command, "--max-det", u64::from(max_det))?; check_imgsz(command, imgsz, imgsz_bounds)?;
+        if let Some(b) = batch { check_pos(command, "--batch", u64::from(b))?; }
+        Ok(())
+    }
+    fn check_imgsz(command: &str, imgsz: Option<u32>, imgsz_bounds: bounds::NumericBounds) -> Result<(), CliError> {
+        if let Some(s) = imgsz && !imgsz_bounds.contains_u64(u64::from(s)) {
+            let msg = match imgsz_bounds.max { Some(bounds::BoundValue::Int(max)) => format!("--imgsz must be a multiple of 32 in 32..={max}, got {s}"), _ => format!("--imgsz must be a positive multiple of 32, got {s}") };
+            return Err(invalid_config(command, msg));
+        }
+        Ok(())
+    }
+    /// What `--agnostic-nms` still does for a one-to-one head.
+    fn agnostic_note(head: folo_vision::model::HeadMode) -> Option<String> {
+        (head == folo_vision::model::HeadMode::O2o).then(|| "the o2o head runs no NMS, so --agnostic-nms only applies where several views or tiles are merged".into())
+    }
+    /// Evaluates a detector or task model on a dataset split (`folo val`).
+    pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> { let card = FullCard::new(&args.runtime, args.batch); measure(args, out).map_err(|e| card.explain(e)) }
 }
 
 /// Prints the human-readable mAP/P/R table shared by `folo val` and `folo train` summaries.
@@ -98,47 +125,6 @@ pub(crate) fn print_metrics_table(
     for c in per_class {
         row(&class_name(names, c.class), c.map50, c.map50_95, c.precision, c.recall);
     }
-}
-
-pub(super) fn precision_of(model: &Detector) -> &'static str {
-    if model.int8().is_some() {
-        "int8"
-    } else if model.dtype() == Precision::F16.dtype() {
-        Precision::F16.as_str()
-    } else {
-        Precision::F32.as_str()
-    }
-}
-
-/// Check the inference canvas side and name the offending flag in a usage error.
-pub(crate) fn check_infer_imgsz_usage(imgsz: u32, from: &str) -> Result<(), CliError> {
-    bounds::INFER_IMGSZ.contains_u64(u64::from(imgsz)).then_some(()).ok_or_else(|| {
-        usage_err(format!("{from} {imgsz} must be a multiple of 32 in 32..={}", bounds::INFER_IMGSZ_MAX))
-    })
-}
-
-pub(super) fn check_fusion_iou(v: f32) -> Result<(), CliError> {
-    bounds::UNIT_INTERVAL
-        .contains_f64(f64::from(v))
-        .then_some(())
-        .ok_or_else(|| usage_err(format!("--fusion-iou must be in 0..=1, got {v}")))
-}
-
-pub(super) fn has_explicit(explicit: &[String], id: &str) -> bool {
-    explicit.iter().any(|s| s == id)
-}
-
-fn check_auto_batch(command: &str, auto_size: bool, batch: u32) -> Result<(), CliError> {
-    if auto_size && batch != 1 {
-        Err(invalid_config(command, "--auto-size requires --batch 1"))
-    } else {
-        Ok(())
-    }
-}
-
-fn check_val_views(args: &ValArgs) -> Result<(), CliError> {
-    check_paired_size("val", args.imgsz, args.paired_imgsz)?;
-    check_auto_batch("val", args.auto_size, args.batch)
 }
 
 pub(super) use crate::output_file::{ensure_parent, write_atomic};
@@ -260,31 +246,6 @@ fn int8_kernel_note(
     Some(format!("note: --precision int8: using {} kernel ({why}); {tail}", simd.int8_kernel))
 }
 
-pub(super) fn check_iou_args(command: &str, iou_alpha: f32, iou_rank_blend: f32) -> Result<(), CliError> {
-    if !bounds::IOU_ALPHA.contains_f64(f64::from(iou_alpha)) {
-        return Err(invalid_config(command, format!("--iou-alpha must be in [0, 1), got {iou_alpha}")));
-    }
-    check_unit(command, "--iou-rank-blend", iou_rank_blend)?;
-    if iou_rank_blend > 0.0 && iou_alpha > 0.0 {
-        return Err(invalid_config(
-            command,
-            format!(
-                "--iou-rank-blend ({iou_rank_blend}) requires --iou-alpha 0.0, got --iou-alpha {iou_alpha}"
-            ),
-        ));
-    }
-    Ok(())
-}
-
-pub(super) fn check_edge_max_area_frac(command: &str, frac: Option<f32>) -> Result<(), CliError> {
-    if let Some(v) = frac
-        && !bounds::EDGE_MAX_AREA_FRAC.contains_f64(f64::from(v))
-    {
-        return Err(invalid_config(command, format!("--edge-max-area-frac must be in (0, 1], got {v}")));
-    }
-    Ok(())
-}
-
 pub(crate) fn load_edge_table(
     command: &str,
     path: Option<&Path>,
@@ -326,45 +287,6 @@ pub(crate) fn load_rank_table(
         ));
     }
     Ok(Some(Arc::new(table)))
-}
-
-/// Validates `--conf`, `--iou`, `--max-det`, `--imgsz`, and optional `--batch` upfront.
-pub(crate) fn check_infer_args(
-    command: &str,
-    conf: f32,
-    iou: f32,
-    max_det: u32,
-    imgsz: Option<u32>,
-    imgsz_bounds: bounds::NumericBounds,
-    batch: Option<u32>,
-) -> Result<(), CliError> {
-    check_unit(command, "--conf", conf)?;
-    check_unit(command, "--iou", iou)?;
-    check_pos(command, "--max-det", u64::from(max_det))?;
-    check_imgsz(command, imgsz, imgsz_bounds)?;
-    if let Some(b) = batch {
-        check_pos(command, "--batch", u64::from(b))?;
-    }
-    Ok(())
-}
-
-fn check_imgsz(
-    command: &str,
-    imgsz: Option<u32>,
-    imgsz_bounds: bounds::NumericBounds,
-) -> Result<(), CliError> {
-    if let Some(s) = imgsz
-        && !imgsz_bounds.contains_u64(u64::from(s))
-    {
-        let msg = match imgsz_bounds.max {
-            Some(bounds::BoundValue::Int(max)) => {
-                format!("--imgsz must be a multiple of 32 in 32..={max}, got {s}")
-            }
-            _ => format!("--imgsz must be a positive multiple of 32, got {s}"),
-        };
-        return Err(invalid_config(command, msg));
-    }
-    Ok(())
 }
 
 /// Return the four pyramid sides after checking bounds and incompatible modes, or None if omitted.
@@ -646,19 +568,6 @@ macro_rules! prepare_common_infer {
     }};
 }
 pub(super) use prepare_common_infer;
-
-/// What `--agnostic-nms` still does for a one-to-one head.
-fn agnostic_note(head: folo_vision::model::HeadMode) -> Option<String> {
-    (head == folo_vision::model::HeadMode::O2o).then(|| {
-        "the o2o head runs no NMS, so --agnostic-nms only applies where several views or tiles are merged"
-            .into()
-    })
-}
-
-pub fn val(args: ValArgs, out: Out) -> Result<(), CliError> {
-    let card = FullCard::new(&args.runtime, args.batch);
-    measure(args, out).map_err(|e| card.explain(e))
-}
 
 fn measure(args: ValArgs, out: Out) -> Result<(), CliError> {
     if let Some(file) = crate::task::open(&args.model) {

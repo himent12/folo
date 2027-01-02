@@ -222,30 +222,29 @@ pub(crate) struct Commands {
     train_flags: &'static [&'static str],
 }
 
-const fn finds<T: FindTask>() -> Commands {
-    Commands {
-        name: T::NAME,
-        train: Some(T::train),
-        val: infer::val::<T>,
-        predict: predict::objects::<T>,
-        export: infer::export::<T>,
-        head: !T::RANKS,
-        flags: T::FLAGS,
-        train_flags: T::TRAIN_FLAGS,
+delegate_methods! {
+    const fn finds<T: FindTask>() -> Commands { Commands { name: T::NAME, train: Some(T::train), val: infer::val::<T>, predict: predict::objects::<T>, export: infer::export::<T>, head: !T::RANKS, flags: T::FLAGS, train_flags: T::TRAIN_FLAGS } }
+    const fn maps<T: MapTask>() -> Commands { Commands { name: T::NAME, train: T::TRAIN, val: infer::val::<T>, predict: predict::maps::<T>, export: infer::export::<T>, head: false, flags: T::FLAGS, train_flags: T::TRAIN_FLAGS } }
+    fn find(name: &str) -> Option<&'static Commands> { TASKS.iter().find(|t| t.name == name) }
+    /// The input size a model was trained for.
+    fn imgsz(meta: &CustomMetadata) -> u32 { meta.config["imgsz"].as_u64().and_then(|n| n.try_into().ok()).unwrap_or(640) }
+    /// The file of `model` (a path or a published name) if it belongs to one of the [`TASKS`]. `None` leaves every other
+    /// file, and one that cannot be read, to the detector's code and its errors.
+    pub(crate) fn open(model: &Path) -> Option<TaskFile> {
+        let path = crate::weights::resolve(model).ok()?;
+        let file = FoloFile::open(&path).ok()?;
+        Some(TaskFile { task: find(file.task().as_str())?, file })
     }
-}
-
-const fn maps<T: MapTask>() -> Commands {
-    Commands {
-        name: T::NAME,
-        train: T::TRAIN,
-        val: infer::val::<T>,
-        predict: predict::maps::<T>,
-        export: infer::export::<T>,
-        head: false,
-        flags: T::FLAGS,
-        train_flags: T::TRAIN_FLAGS,
+    /// Runs `folo train` for `--task` other than `detect`. `None` is a detector's run.
+    pub(crate) fn train(args: &TrainArgs, out: Out) -> Option<Result<(), CliError>> {
+        if args.task == TaskArg::Detect { return other_task(args).or_else(|| other_flag(args)).map(Err); }
+        let value = args.task.to_possible_value().expect("no --task value is hidden");
+        Some(find(value.get_name()).and_then(|t| t.train).expect("every --task value has its training")(args, out))
     }
+    /// `name` with its article.
+    fn a(name: &str) -> String { format!("{} {name}", if name.starts_with(['a', 'e', 'i', 'o', 'u']) { "an" } else { "a" }) }
+    /// Whether the flag with this clap id is on the command line.
+    fn given(explicit: &[String], id: &str) -> bool { explicit.iter().any(|given| given == id) }
 }
 
 static TASKS: [Commands; 6] = [
@@ -256,10 +255,6 @@ static TASKS: [Commands; 6] = [
     maps::<depth::Depth>(),
     maps::<semseg::SemSeg>(),
 ];
-
-fn find(name: &str) -> Option<&'static Commands> {
-    TASKS.iter().find(|t| t.name == name)
-}
 
 /// What `folo <command>` says about a valid `.folo` file of a task that it does not support. `None` for the file of a
 /// detector, and for one that cannot be read.
@@ -313,61 +308,25 @@ pub(crate) fn describe(path: &Path) -> Option<Value> {
     Some(summary)
 }
 
-/// The input size a model was trained for.
-fn imgsz(meta: &CustomMetadata) -> u32 {
-    meta.config["imgsz"].as_u64().and_then(|n| n.try_into().ok()).unwrap_or(640)
-}
-
 /// An opened `.folo` file of one of the [`TASKS`].
 pub(crate) struct TaskFile {
     file: FoloFile,
     task: &'static Commands,
 }
 
-/// The file of `model` (a path or a published name) if it belongs to one of the [`TASKS`]. `None` leaves every other
-/// file, and one that cannot be read, to the detector's code and its errors.
-pub(crate) fn open(model: &Path) -> Option<TaskFile> {
-    let path = crate::weights::resolve(model).ok()?;
-    let file = FoloFile::open(&path).ok()?;
-    let task = find(file.task().as_str())?;
-    Some(TaskFile { file, task })
-}
-
 impl TaskFile {
-    pub(crate) fn val(&self, args: &ValArgs, out: Out) -> Result<(), CliError> {
-        (self.task.val)(self, args, out)
+    delegate_methods! {
+        /// Evaluates this task model.
+        pub(crate) fn val(&self, args: &ValArgs, out: Out) -> Result<(), CliError> { (self.task.val)(self, args, out) }
+        /// Runs prediction with this task model.
+        pub(crate) fn predict(&self, args: PredictArgs, out: Out) -> Result<(), CliError> { (self.task.predict)(self, args, out) }
+        /// Exports this task model.
+        pub(crate) fn export(&self, args: &ExportArgs, target: ExportTarget, out: Out) -> Result<(), CliError> { (self.task.export)(self, args, target, out) }
+        fn meta(&self) -> &CustomMetadata { self.file.as_custom_metadata().expect("a task file has custom metadata") }
+        fn classes(&self) -> Vec<String> { serde_json::from_value(self.meta().config["classes"].clone()).unwrap_or_default() }
+        /// The input size the model was trained for.
+        fn imgsz(&self) -> u32 { imgsz(self.meta()) }
     }
-
-    pub(crate) fn predict(&self, args: PredictArgs, out: Out) -> Result<(), CliError> {
-        (self.task.predict)(self, args, out)
-    }
-
-    pub(crate) fn export(&self, args: &ExportArgs, target: ExportTarget, out: Out) -> Result<(), CliError> {
-        (self.task.export)(self, args, target, out)
-    }
-
-    fn meta(&self) -> &CustomMetadata {
-        self.file.as_custom_metadata().expect("a task file has custom metadata")
-    }
-
-    fn classes(&self) -> Vec<String> {
-        serde_json::from_value(self.meta().config["classes"].clone()).unwrap_or_default()
-    }
-
-    /// The input size the model was trained for.
-    fn imgsz(&self) -> u32 {
-        imgsz(self.meta())
-    }
-}
-
-/// Runs `folo train` for `--task` other than `detect`. `None` is a detector's run.
-pub(crate) fn train(args: &TrainArgs, out: Out) -> Option<Result<(), CliError>> {
-    if args.task == TaskArg::Detect {
-        return other_task(args).or_else(|| other_flag(args)).map(Err);
-    }
-    let value = args.task.to_possible_value().expect("no --task value is hidden");
-    let train = find(value.get_name()).and_then(|t| t.train).expect("every --task value has its training");
-    Some(train(args, out))
 }
 
 /// Refuses a flag of `folo train` that only one of the [`TASKS`] has, for a detector's run.
@@ -403,17 +362,6 @@ fn other_task(args: &TrainArgs) -> Option<CliError> {
         usage_err(format!("{start} is {} model", a(name)))
             .hint(format!("add --task {name} to train it further")),
     )
-}
-
-/// `name` with its article.
-fn a(name: &str) -> String {
-    let article = if name.starts_with(['a', 'e', 'i', 'o', 'u']) { "an" } else { "a" };
-    format!("{article} {name}")
-}
-
-/// Whether the flag with this clap id is on the command line.
-fn given(explicit: &[String], id: &str) -> bool {
-    explicit.iter().any(|given| given == id)
 }
 
 /// Refuses the flags of `val` and `predict` that only some of the [`TASKS`] have, for a `model` of none of them. Leaves a

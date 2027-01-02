@@ -21,26 +21,50 @@ use crate::errors::{Error, invalid_arguments};
 use crate::server::Inner;
 use crate::types::*;
 
-fn invalid_config(msg: impl Into<String>) -> Error {
-    Error::new(http::StatusCode::BAD_REQUEST, "invalid_config", msg)
-}
-
-/// A run as a list item: names and the error cut so every item is small.
-fn run_summary(mut r: Run) -> Run {
-    r.name = short(&r.name, MAX_NAME_CHARS);
-    r.config.name = short(&r.config.name, MAX_NAME_CHARS);
-    r.error = r.error.map(|e| short(&e, 500));
-    r
+delegate_methods! {
+    fn invalid_config(msg: impl Into<String>) -> Error { Error::new(http::StatusCode::BAD_REQUEST, "invalid_config", msg) }
+    /// A run as a list item: names and the error cut so every item is small.
+    fn run_summary(mut r: Run) -> Run {
+        (r.name, r.config.name, r.error) = (short(&r.name, MAX_NAME_CHARS), short(&r.config.name, MAX_NAME_CHARS), r.error.map(|e| short(&e, 500)));
+        r
+    }
 }
 
 impl Inner {
-    /// Tracks embedded local runs so they are stopped on disconnect; proxied and cloud runs outlive the session.
-    fn track_local_run(&self, run: &Run) {
-        if self.proxy.is_none() && run.config.compute.is_none() {
-            let mut created = self.created_runs.lock().unwrap();
-            if !created.contains(&run.id) {
-                created.push(run.id.clone());
+    delegate_methods! {
+        /// Tracks embedded local runs so they are stopped on disconnect; proxied and cloud runs outlive the session.
+        fn track_local_run(&self, run: &Run) {
+            if self.proxy.is_none() && run.config.compute.is_none() {
+                let mut created = self.created_runs.lock().unwrap();
+                if !created.contains(&run.id) { created.push(run.id.clone()); }
             }
+        }
+        async fn resume(&self, id: String, args: JsonObject) -> Result<Output, Error> {
+            let rid = id.clone();
+            let dataset_id = self.blocking(move |s| Ok(s.get_run(&rid)?.config.dataset_id)).await?;
+            self.ensure_dataset(&dataset_id).await?;
+            let run = self.blocking(move |s| s.resume_run(&id, &args)).await.map_err(|e| self.amp_hint(e, true))?;
+            self.track_local_run(&run);
+            let summary = format!("resuming {} ({}) after epoch {} of {}; follow it with run_status or folo://runs/{}", run.id, run.name, run.epoch, run.epochs, run.id);
+            out(&TrainResult { run_id: run.id, status: run.status }, summary)
+        }
+        pub(super) async fn list_runs(&self, a: ListRunsArgs) -> Result<Output, Error> {
+            let (offset, limit) = page_window(a.cursor.as_deref(), a.limit)?;
+            let mut all = self.blocking(|s| s.list_runs()).await?;
+            if let Some(st) = a.status { all.retain(|r| r.status == st); }
+            let page = page_of_window(all.into_iter().map(run_summary).collect(), offset, limit);
+            out(&page, format!("{} of {} runs", page.items.len(), page.total))
+        }
+        pub(super) async fn stop_run(&self, a: RunIdArgs) -> Result<Output, Error> {
+            let run = self.blocking(move |s| s.stop_run(&a.run_id)).await?;
+            out(&run, format!("{}: {}", run.id, enum_word(run.status)))
+        }
+        pub(super) async fn reorder_run(&self, a: ReorderRunArgs) -> Result<Output, Error> {
+            let mv = QueueMove::parse(QueueRequest { action: a.action, position: a.position })?;
+            let run = self.blocking(move |s| s.move_run(&a.run_id, mv)).await?;
+            let place = run.queue_position.map_or_else(|| enum_word(run.status), |p| format!("queue position {p}"));
+            let summary = format!("{}: {place}", run.id);
+            out(&crate::map_fields!(run => ReorderResult { status, queue_position; run_id: run.id }), summary)
         }
     }
 
@@ -151,20 +175,6 @@ impl Inner {
         e
     }
 
-    async fn resume(&self, id: String, args: JsonObject) -> Result<Output, Error> {
-        let rid = id.clone();
-        let dataset_id = self.blocking(move |s| Ok(s.get_run(&rid)?.config.dataset_id)).await?;
-        self.ensure_dataset(&dataset_id).await?;
-        let run =
-            self.blocking(move |s| s.resume_run(&id, &args)).await.map_err(|e| self.amp_hint(e, true))?;
-        self.track_local_run(&run);
-        let summary = format!(
-            "resuming {} ({}) after epoch {} of {}; follow it with run_status or folo://runs/{}",
-            run.id, run.name, run.epoch, run.epochs, run.id
-        );
-        out(&TrainResult { run_id: run.id, status: run.status }, summary)
-    }
-
     pub(super) async fn run_status(&self, a: RunStatusArgs) -> Result<Output, Error> {
         check_range("log_lines", a.log_lines, 0, 200)?;
         let (id, n) = (a.run_id, a.log_lines as usize);
@@ -205,30 +215,6 @@ impl Inner {
             }
         }
         out(&r, line)
-    }
-
-    pub(super) async fn list_runs(&self, a: ListRunsArgs) -> Result<Output, Error> {
-        let (offset, limit) = page_window(a.cursor.as_deref(), a.limit)?;
-        let mut all = self.blocking(|s| s.list_runs()).await?;
-        if let Some(st) = a.status {
-            all.retain(|r| r.status == st);
-        }
-        let page = page_of_window(all.into_iter().map(run_summary).collect(), offset, limit);
-        out(&page, format!("{} of {} runs", page.items.len(), page.total))
-    }
-
-    pub(super) async fn stop_run(&self, a: RunIdArgs) -> Result<Output, Error> {
-        let run = self.blocking(move |s| s.stop_run(&a.run_id)).await?;
-        out(&run, format!("{}: {}", run.id, enum_word(run.status)))
-    }
-
-    pub(super) async fn reorder_run(&self, a: ReorderRunArgs) -> Result<Output, Error> {
-        let mv = QueueMove::parse(QueueRequest { action: a.action, position: a.position })?;
-        let run = self.blocking(move |s| s.move_run(&a.run_id, mv)).await?;
-        let place =
-            run.queue_position.map_or_else(|| enum_word(run.status), |p| format!("queue position {p}"));
-        let summary = format!("{}: {place}", run.id);
-        out(&crate::map_fields!(run => ReorderResult { status, queue_position; run_id: run.id }), summary)
     }
 
     /// The runs of `ids` and their metrics, each run read at the same time as the others. Awaited in the order of
@@ -318,31 +304,25 @@ const WARNING_SCAN_LINES: usize = 5000;
 /// Distinct `warn` lines `run_status` reports.
 pub(super) const MAX_WARNINGS: usize = 5;
 
-/// The distinct `warn`-level messages of a run's log, oldest first, at most [`MAX_WARNINGS`] (each capped at 400
-/// characters).
-pub(super) fn log_warnings(log: &[LogLine]) -> Vec<String> {
-    let mut out = Vec::new();
-    for l in log.iter().filter(|l| l.level == LogLevel::Warn) {
-        let m = folo_api::codes::cap(&l.message, 400);
-        if !out.contains(&m) {
-            out.push(m);
-            if out.len() == MAX_WARNINGS {
-                break;
-            }
+delegate_methods! {
+    /// The distinct `warn`-level messages of a run's log, oldest first, at most [`MAX_WARNINGS`] (each capped at 400 characters).
+    pub(super) fn log_warnings(log: &[LogLine]) -> Vec<String> {
+        let mut out = Vec::new();
+        for l in log.iter().filter(|l| l.level == LogLevel::Warn) {
+            let m = folo_api::codes::cap(&l.message, 400);
+            if !out.contains(&m) { out.push(m); if out.len() == MAX_WARNINGS { break; } }
         }
+        out
     }
-    out
-}
-
-/// Removes the oldest lines until the JSON of `log` is at least `over` bytes shorter, or nothing is left.
-pub(super) fn drop_oldest(log: &mut Vec<LogLine>, over: usize) {
-    let (mut freed, mut dropped) = (0, 0);
-    while freed < over && dropped < log.len() {
-        // The last line has no comma after it.
-        freed += json_len(&log[dropped]) + usize::from(dropped + 1 < log.len());
-        dropped += 1;
+    /// Removes the oldest lines until the JSON of `log` is at least `over` bytes shorter, or nothing is left.
+    pub(super) fn drop_oldest(log: &mut Vec<LogLine>, over: usize) {
+        let (mut freed, mut dropped) = (0, 0);
+        while freed < over && dropped < log.len() {
+            freed += json_len(&log[dropped]) + usize::from(dropped + 1 < log.len());
+            dropped += 1;
+        }
+        log.drain(..dropped);
     }
-    log.drain(..dropped);
 }
 
 fn run_line(r: &Run, preemption: Option<&CloudPreemptionSummary>) -> String {

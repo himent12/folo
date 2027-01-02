@@ -122,36 +122,16 @@ pub(crate) struct HandleTable<H, C> {
 }
 
 impl<H, C> HandleTable<H, C> {
-    pub(crate) const fn new(kind: &'static str) -> Self {
-        Self { kind, entries: OnceLock::new(), _marker: PhantomData }
-    }
-
-    fn map(&self) -> &RwLock<HashMap<usize, Arc<H>>> {
-        self.entries.get_or_init(|| RwLock::new(HashMap::new()))
-    }
-
-    pub(crate) fn insert(&self, handle: H) -> FfiResult<*mut C> {
-        let token = next_handle_token()?;
-        self.map().write().unwrap_or_else(|e| e.into_inner()).insert(token, Arc::new(handle));
-        Ok(std::ptr::without_provenance_mut(token))
-    }
-
-    pub(crate) fn lookup(&self, ptr: *const C) -> FfiResult<Arc<H>> {
-        if ptr.is_null() {
-            return Err(FfiError::invalid_handle(self.kind));
-        }
-        self.map()
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&ptr.addr())
-            .cloned()
-            .ok_or_else(|| FfiError::invalid_handle(self.kind))
-    }
-
-    pub(crate) fn remove(&self, ptr: *mut C) {
-        if !ptr.is_null() {
-            let _ = self.map().write().unwrap_or_else(|e| e.into_inner()).remove(&ptr.addr());
-        }
+    crate::error::delegate_methods! {
+        /// Creates a new handle table for handles of type `kind`.
+        pub(crate) const fn new(kind: &'static str) -> Self { Self { kind, entries: OnceLock::new(), _marker: PhantomData } }
+        fn map(&self) -> &RwLock<HashMap<usize, Arc<H>>> => self.entries.get_or_init(|| RwLock::new(HashMap::new()));
+        /// Inserts `handle` and returns its opaque C handle token.
+        pub(crate) fn insert(&self, handle: H) -> FfiResult<*mut C> { let token = next_handle_token()?; self.map().write().unwrap_or_else(|e| e.into_inner()).insert(token, Arc::new(handle)); Ok(std::ptr::without_provenance_mut(token)) }
+        /// Looks up the live handle for opaque C pointer `ptr`.
+        pub(crate) fn lookup(&self, ptr: *const C) -> FfiResult<Arc<H>> { if ptr.is_null() { return Err(FfiError::invalid_handle(self.kind)); } self.map().read().unwrap_or_else(|e| e.into_inner()).get(&ptr.addr()).cloned().ok_or_else(|| FfiError::invalid_handle(self.kind)) }
+        /// Removes `ptr` from the table if non-null.
+        pub(crate) fn remove(&self, ptr: *mut C) { if !ptr.is_null() { let _ = self.map().write().unwrap_or_else(|e| e.into_inner()).remove(&ptr.addr()); } }
     }
 }
 
@@ -384,77 +364,19 @@ impl StagedPrediction {
     }
 }
 
-fn boxed_slice_into_raw<T>(slice: Box<[T]>) -> (*mut T, usize) {
-    let len = slice.len();
-    if len == 0 { (std::ptr::null_mut(), 0) } else { (Box::into_raw(slice) as *mut T, len) }
-}
-
-unsafe fn free_boxed_slice<T>(ptr: *mut T, len: usize) {
-    if !ptr.is_null() && len > 0 {
-        // SAFETY: `ptr` and `len` came from `boxed_slice_into_raw` with matching type `T`.
-        let _ = unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)) };
-    }
-}
-
-unsafe fn free_struct_cstring(ptr: *const c_char) {
-    if !ptr.is_null() {
-        // SAFETY: `ptr` came from `CString::into_raw` in this module and has not been freed.
-        let _ = unsafe { CString::from_raw(ptr.cast_mut()) };
-    }
-}
-
-unsafe fn free_named_slice<T>(ptr: *mut T, len: usize, name: impl Fn(&T) -> *const c_char) {
-    if !ptr.is_null() {
-        // SAFETY: `ptr` and `len` came from `boxed_slice_into_raw`, each item's `name` from `CString::into_raw`.
-        unsafe {
-            for i in 0..len {
-                free_struct_cstring(name(&*ptr.add(i)));
-            }
-            free_boxed_slice(ptr, len);
-        }
-    }
-}
-
-unsafe fn free_boxed<T>(ptr: *mut T, drop_fields: impl FnOnce(&mut T)) {
-    if !ptr.is_null() {
-        // SAFETY: Caller guarantees `ptr` came from `Box::into_raw` in this module and has not been freed.
-        let mut boxed = unsafe { Box::from_raw(ptr) };
-        drop_fields(&mut boxed);
-    }
-}
-
-/// Box a single [`FoloPrediction`].
-pub(crate) fn alloc_prediction(pred: &Prediction, json: CString) -> *mut FoloPrediction {
-    Box::into_raw(Box::new(StagedPrediction::new(pred, json).into_raw_struct()))
-}
-
-unsafe fn drop_prediction_fields(pred: &mut FoloPrediction) {
-    // SAFETY: `detections`/`num_detections` and `json` were allocated by `StagedPrediction::into_raw_struct`.
-    unsafe {
-        free_boxed_slice(pred.detections, pred.num_detections);
-        free_struct_cstring(pred.json);
-    }
-    (pred.detections, pred.num_detections, pred.json) = (std::ptr::null_mut(), 0, std::ptr::null());
-}
-
-/// Box a [`FoloBatchPrediction`] from already-staged items and batch JSON.
-pub(crate) fn alloc_batch_prediction(
-    staged_items: Vec<StagedPrediction>,
-    json: CString,
-) -> *mut FoloBatchPrediction {
-    let (items, count) =
-        boxed_slice_into_raw(staged_items.into_iter().map(StagedPrediction::into_raw_struct).collect());
-    Box::into_raw(Box::new(FoloBatchPrediction { items, count, json: json.into_raw().cast_const() }))
-}
-
-/// Box a [`FoloTrackList`].
-pub(crate) fn alloc_track_list(
-    tracks_vec: &[TrackedDetection],
-    frame_id: u64,
-    json: CString,
-) -> *mut FoloTrackList {
-    let (tracks, count) = boxed_slice_into_raw(tracks_vec.iter().map(FoloTrackedDetection::from).collect());
-    Box::into_raw(Box::new(FoloTrackList { tracks, count, frame_id, json: json.into_raw().cast_const() }))
+crate::error::delegate_methods! {
+    fn boxed_slice_into_raw<T>(slice: Box<[T]>) -> (*mut T, usize) { let len = slice.len(); if len == 0 { (std::ptr::null_mut(), 0) } else { (Box::into_raw(slice) as *mut T, len) } }
+    unsafe fn free_boxed_slice<T>(ptr: *mut T, len: usize) { if !ptr.is_null() && len > 0 { let _ = unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)) }; } }
+    unsafe fn free_struct_cstring(ptr: *const c_char) { if !ptr.is_null() { let _ = unsafe { CString::from_raw(ptr.cast_mut()) }; } }
+    unsafe fn free_named_slice<T>(ptr: *mut T, len: usize, name: impl Fn(&T) -> *const c_char) { if !ptr.is_null() { unsafe { for i in 0..len { free_struct_cstring(name(&*ptr.add(i))); } free_boxed_slice(ptr, len); } } }
+    unsafe fn free_boxed<T>(ptr: *mut T, drop_fields: impl FnOnce(&mut T)) { if !ptr.is_null() { let mut boxed = unsafe { Box::from_raw(ptr) }; drop_fields(&mut boxed); } }
+    /// Box a single [`FoloPrediction`].
+    pub(crate) fn alloc_prediction(pred: &Prediction, json: CString) -> *mut FoloPrediction => Box::into_raw(Box::new(StagedPrediction::new(pred, json).into_raw_struct()));
+    unsafe fn drop_prediction_fields(pred: &mut FoloPrediction) { unsafe { free_boxed_slice(pred.detections, pred.num_detections); free_struct_cstring(pred.json); } (pred.detections, pred.num_detections, pred.json) = (std::ptr::null_mut(), 0, std::ptr::null()); }
+    /// Box a [`FoloBatchPrediction`] from already-staged items and batch JSON.
+    pub(crate) fn alloc_batch_prediction(staged_items: Vec<StagedPrediction>, json: CString) -> *mut FoloBatchPrediction { let (items, count) = boxed_slice_into_raw(staged_items.into_iter().map(StagedPrediction::into_raw_struct).collect()); Box::into_raw(Box::new(FoloBatchPrediction { items, count, json: json.into_raw().cast_const() })) }
+    /// Box a [`FoloTrackList`].
+    pub(crate) fn alloc_track_list(tracks_vec: &[TrackedDetection], frame_id: u64, json: CString) -> *mut FoloTrackList { let (tracks, count) = boxed_slice_into_raw(tracks_vec.iter().map(FoloTrackedDetection::from).collect()); Box::into_raw(Box::new(FoloTrackList { tracks, count, frame_id, json: json.into_raw().cast_const() })) }
 }
 
 /// The masks of one image, packed into one buffer. Each mask's `data` is still NULL, and `offsets` tells where in

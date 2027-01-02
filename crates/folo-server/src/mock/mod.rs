@@ -69,17 +69,9 @@ pub struct MockStore {
     rl: rl::MockRl,
 }
 
-/// Reject GPU ordinals other than the single mock adapter.
-pub(super) fn check_mock_gpu_ord(n: u32) -> Result<()> {
-    if n != 0 {
-        return Err(Error::new(
-            StatusCode::NOT_FOUND,
-            "device_not_found",
-            format!("gpu:{n} does not exist (this mock server has only gpu:0)"),
-        )
-        .hint("use auto, cpu or gpu:0"));
-    }
-    Ok(())
+crate::util::delegate_methods! {
+    /// Reject GPU ordinals other than the single mock adapter.
+    pub(super) fn check_mock_gpu_ord(n: u32) -> Result<()> { bail_if!(n != 0, Error::new(StatusCode::NOT_FOUND, "device_not_found", format!("gpu:{n} does not exist (this mock server has only gpu:0)")).hint("use auto, cpu or gpu:0")); Ok(()) }
 }
 
 /// Environment variable that picks the mock GPU's tensor-core state ([`MockTensorCores`]): `on`, `off`, or `none`.
@@ -393,88 +385,17 @@ impl Store for MockStore {
         fn val_with_spec(&self, req: ValRequest, diag: Option<ValDiagConfig>, spec: st::InferenceSpec) -> Result<ValExtended> => models::val_with_spec(self, req, diag, spec);
         fn worlds(&self) -> Result<&dyn crate::world::WorldStore> => Ok(&self.worlds);
         fn rl(&self) -> Result<&dyn crate::rl::RlStore> => Ok(&self.rl);
+        fn features(&self) -> &'static [&'static str] => if self.cloud == MockCloud::Off { &[folo_api::FEATURE_RUN_CURSORS, folo_api::FEATURE_WORLD_MODELS] } else { &[folo_api::FEATURE_RUN_CURSORS, folo_api::FEATURE_CLOUD, folo_api::FEATURE_COLAB_SWARM, folo_api::FEATURE_WORLD_MODELS] };
+        fn gpus(&self) -> Vec<GpuInfo> { let busy = self.all_runs().iter().any(|r| r.snap().status == RunStatus::Running); let t = unix_now() as u64; let util = if busy { 0.9 + 0.06 * noise(&[t, 1]) } else { 0.03 + 0.02 * noise(&[t, 2]).abs() }; vec![GpuInfo { ordinal: 0, name: MOCK_GPU.into(), backend: self.tensor_cores.backend(), memory_bytes: 17_171_480_576, util: Some(r2(util as f64) as f32) }] }
+        fn list_runs(&self) -> Result<Vec<Run>> { let mut runs: Vec<Run> = self.all_runs().into_iter().map(|r| r.to_api()).collect(); runs.sort_by(|a, b| b.created.cmp(&a.created).then(b.id.cmp(&a.id))); Ok(runs) }
+        fn create_run_with_options(&self, config: TrainConfig, options: RunOptions) -> Result<Run> { st::check_auto_batch_options(&options.auto_batch)?; st::check_max_preempt_retries(options.max_preempt_retries, config.compute.is_some())?; bail_if!(options.max_preempt_retries.is_some(), Error::not_implemented("per-run cloud preemption retries")); self.create_run_inner(config, options) }
+        fn run_cli(&self, id: &str) -> Result<CliCommand> { let (run, ds) = self.run(id)?; crate::cli::check_optimizer(&run.config)?; let cmd = train_cli(&run.config, ds.meta(), run.arch_override.as_deref(), run.auto_batch); crate::cli::with_swarm_options(cmd, &run.config, run.arch_override.as_deref(), None) }
+        fn stop_run(&self, id: &str) -> Result<Run> { let (run, _) = self.run(id)?; if !run.stop() { let status = serde_json::to_value(run.to_api().status).unwrap(); return Err(Error::run_not_active(id, status.as_str().unwrap_or(""))); } reschedule(&self.queue.lock().unwrap(), Instant::now()); Ok(run.to_api()) }
+        fn move_run(&self, id: &str, mv: QueueMove) -> Result<Run> { let (run, _) = self.run(id)?; if let Some((from, to, waiting)) = move_waiting(&mut self.queue.lock().unwrap(), id, mv) { let after = run.to_api(); run.note(LogLevel::Info, crate::runs::queue_move_log(mv, from, to, waiting, after.status != RunStatus::Running)); return Ok(after); } Err(crate::runs::not_queued_err(id, run.to_api().status, "is not in the training queue")) }
+        fn delete_run(&self, id: &str) -> Result<()> { let (run, _) = self.run(id)?; let api = run.to_api(); let never_started = api.status == RunStatus::Queued && api.started.is_none() && api.config.compute.is_none(); bail_if!(run.is_active() && !never_started, Error::conflict("run_active", format!("run '{id}' is still active")).hint(format!("stop it first: POST /api/runs/{id}/stop"))); run.delete(); self.runs.write().unwrap().retain(|r| r.0.id != id); let mut queue = self.queue.lock().unwrap(); queue.retain(|r| r.id != id); reschedule(&queue, Instant::now()); Ok(()) }
+        fn dataset_root(&self, id: &str) -> Result<Option<std::path::PathBuf>> => Ok(match &*self.dataset(id)? { DatasetEntry::Disk(_, idx, _) => Some(idx.root.clone()), DatasetEntry::Proc(_) => None });
     }
 
-    fn features(&self) -> &'static [&'static str] {
-        if self.cloud == MockCloud::Off {
-            &[folo_api::FEATURE_RUN_CURSORS, folo_api::FEATURE_WORLD_MODELS]
-        } else {
-            &[
-                folo_api::FEATURE_RUN_CURSORS,
-                folo_api::FEATURE_CLOUD,
-                folo_api::FEATURE_COLAB_SWARM,
-                folo_api::FEATURE_WORLD_MODELS,
-            ]
-        }
-    }
-    fn gpus(&self) -> Vec<GpuInfo> {
-        let busy = self.all_runs().iter().any(|r| r.snap().status == RunStatus::Running);
-        let t = unix_now() as u64;
-        let util = if busy { 0.9 + 0.06 * noise(&[t, 1]) } else { 0.03 + 0.02 * noise(&[t, 2]).abs() };
-        vec![GpuInfo {
-            ordinal: 0,
-            name: MOCK_GPU.into(),
-            backend: self.tensor_cores.backend(),
-            memory_bytes: 17_171_480_576,
-            util: Some(r2(util as f64) as f32),
-        }]
-    }
-    fn list_runs(&self) -> Result<Vec<Run>> {
-        let mut runs: Vec<Run> = self.all_runs().into_iter().map(|r| r.to_api()).collect();
-        runs.sort_by(|a, b| b.created.cmp(&a.created).then(b.id.cmp(&a.id)));
-        Ok(runs)
-    }
-    fn create_run_with_options(&self, config: TrainConfig, options: RunOptions) -> Result<Run> {
-        st::check_auto_batch_options(&options.auto_batch)?;
-        st::check_max_preempt_retries(options.max_preempt_retries, config.compute.is_some())?;
-        if options.max_preempt_retries.is_some() {
-            return Err(Error::not_implemented("per-run cloud preemption retries"));
-        }
-        self.create_run_inner(config, options)
-    }
-    fn run_cli(&self, id: &str) -> Result<CliCommand> {
-        let (run, ds) = self.run(id)?;
-        crate::cli::check_optimizer(&run.config)?;
-        let cmd = train_cli(&run.config, ds.meta(), run.arch_override.as_deref(), run.auto_batch);
-        crate::cli::with_swarm_options(cmd, &run.config, run.arch_override.as_deref(), None)
-    }
-    fn stop_run(&self, id: &str) -> Result<Run> {
-        let (run, _) = self.run(id)?;
-        if !run.stop() {
-            let status = serde_json::to_value(run.to_api().status).unwrap();
-            return Err(Error::run_not_active(id, status.as_str().unwrap_or("")));
-        }
-        reschedule(&self.queue.lock().unwrap(), Instant::now());
-        Ok(run.to_api())
-    }
-    fn move_run(&self, id: &str, mv: QueueMove) -> Result<Run> {
-        let (run, _) = self.run(id)?;
-        if let Some((from, to, waiting)) = move_waiting(&mut self.queue.lock().unwrap(), id, mv) {
-            let after = run.to_api();
-            run.note(
-                LogLevel::Info,
-                crate::runs::queue_move_log(mv, from, to, waiting, after.status != RunStatus::Running),
-            );
-            return Ok(after);
-        }
-        Err(crate::runs::not_queued_err(id, run.to_api().status, "is not in the training queue"))
-    }
-    fn delete_run(&self, id: &str) -> Result<()> {
-        let (run, _) = self.run(id)?;
-        let api = run.to_api();
-        let never_started =
-            api.status == RunStatus::Queued && api.started.is_none() && api.config.compute.is_none();
-        if run.is_active() && !never_started {
-            return Err(Error::conflict("run_active", format!("run '{id}' is still active"))
-                .hint(format!("stop it first: POST /api/runs/{id}/stop")));
-        }
-        run.delete();
-        self.runs.write().unwrap().retain(|r| r.0.id != id);
-        let mut queue = self.queue.lock().unwrap();
-        queue.retain(|r| r.id != id);
-        reschedule(&queue, Instant::now());
-        Ok(())
-    }
     fn run_samples(&self, id: &str, epoch: Option<u32>) -> Result<RunSamples> {
         let (run, ds) = self.run(id)?;
         let done = run.epochs_done(&run.snap());
@@ -501,11 +422,5 @@ impl Store for MockStore {
             })
             .collect();
         Ok(RunSamples { epoch, samples })
-    }
-    fn dataset_root(&self, id: &str) -> Result<Option<std::path::PathBuf>> {
-        Ok(match &*self.dataset(id)? {
-            DatasetEntry::Disk(_, idx, _) => Some(idx.root.clone()),
-            DatasetEntry::Proc(_) => None,
-        })
     }
 }

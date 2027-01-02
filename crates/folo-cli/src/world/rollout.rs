@@ -30,76 +30,46 @@ use super::{
 
 const DEFAULT_ROLLOUT_STEPS: usize = 8;
 
-/// Validate each supplied value in flag order, skipping absent optional flags.
-pub(crate) fn check_pos_all<T: Copy + Into<Option<usize>>>(pairs: &[(&str, T)]) -> Result<(), CliError> {
-    pairs.iter().try_for_each(|&(f, v)| check_pos(f, v.into().map(|n| n as u64)))
-}
-/// Validate that every supplied `(flag, value)` pair is finite and in `0..=1`.
-pub(crate) fn check_unit_all<T: Copy + Into<Option<f32>>>(pairs: &[(&str, T)]) -> Result<(), CliError> {
-    pairs.iter().try_for_each(|&(f, v)| check_unit_f32(f, v))
-}
-/// Validate that every supplied `(flag, value)` pair is finite and non-negative.
-pub(crate) fn check_non_neg_all<T: Copy + Into<Option<f32>>>(pairs: &[(&str, T)]) -> Result<(), CliError> {
-    pairs.iter().try_for_each(|&(f, v)| check_non_neg_f32(f, v))
-}
-
-/// Validate that every present `(flag, Some(path))` pair is non-empty.
-pub(crate) fn check_opt_paths(pairs: &[(&str, Option<&Path>)]) -> Result<(), CliError> {
-    pairs.iter().try_for_each(|&(f, opt)| check_optional_path(f, opt))
-}
-
-/// Clamped `[0, 100]` dB PSNR between a predicted frame and ground truth, if computable.
-pub(crate) fn clamped_psnr(frame: &Image, gt: &Image) -> Option<f64> {
-    psnr(frame, gt).ok().map(|p| if p.is_finite() { p.clamp(0.0, 100.0) } else { 100.0 })
-}
-
-/// Atomically write `bytes` to `path`, creating parent directories as needed.
-pub(crate) fn write_bytes_atomic(command: &'static str, path: &Path, bytes: &[u8]) -> Result<(), CliError> {
-    ensure_parent_dir(path)?;
-    let mut o = OutputFile::new_explicit(command, path.to_path_buf())?;
-    o.write_bytes(bytes)?;
-    o.publish().map(|_| ())
-}
-
-/// Format an optional value with `f`, returning `"n/a"` when `None`.
-pub(crate) fn fmt_opt<T>(v: Option<T>, f: impl FnOnce(T) -> String) -> String {
-    v.map_or_else(|| "n/a".into(), f)
-}
-
-/// Validate world ODE sampling arguments and parse `--schedule`.
-pub(crate) fn check_world_sample_args(
-    denoise_steps: Option<usize>,
-    schedule: &str,
-    cfg: f32,
-    cfg_rescale: f32,
-) -> Result<folo_world::TimeSchedule, CliError> {
-    check_pos_all(&[("--denoise-steps", denoise_steps)])?;
-    let s = parse_schedule(schedule)?;
-    check_non_neg_f32("--cfg", cfg)?;
-    check_unit_f32("--cfg-rescale", cfg_rescale)?;
-    Ok(s)
-}
-
-/// Resize `img` to `target_size` only when its dimensions differ.
-pub(crate) fn fit_frame(img: Image, target_size: [u32; 2]) -> Image {
-    if [img.width, img.height] == target_size {
-        img
-    } else {
-        resize_frame(&img, target_size, ResizeMode::default())
-    }
-}
-
-/// Return the canonical lowercase label for a [`DoneFlag`].
-pub(crate) fn done_label(d: DoneFlag) -> &'static str {
-    match d {
-        DoneFlag::Running => "running",
-        DoneFlag::Terminated => "terminated",
-        DoneFlag::Truncated => "truncated",
-    }
-}
-
-fn invalid_action(msg: impl Into<String>) -> CliError {
-    CliError::new(ExitCode::Usage, "invalid_action", msg)
+delegate_methods! {
+    /// Validate each supplied value in flag order, skipping absent optional flags.
+    pub(crate) fn check_pos_all<T: Copy + Into<Option<usize>>>(pairs: &[(&str, T)]) -> Result<(), CliError> { pairs.iter().try_for_each(|&(f, v)| check_pos(f, v.into().map(|n| n as u64))) }
+    /// Validate that every supplied `(flag, value)` pair is finite and in `0..=1`.
+    pub(crate) fn check_unit_all<T: Copy + Into<Option<f32>>>(pairs: &[(&str, T)]) -> Result<(), CliError> { pairs.iter().try_for_each(|&(f, v)| check_unit_f32(f, v)) }
+    /// Validate that every supplied `(flag, value)` pair is finite and non-negative.
+    pub(crate) fn check_non_neg_all<T: Copy + Into<Option<f32>>>(pairs: &[(&str, T)]) -> Result<(), CliError> { pairs.iter().try_for_each(|&(f, v)| check_non_neg_f32(f, v)) }
+    /// Validate that every present `(flag, Some(path))` pair is non-empty.
+    pub(crate) fn check_opt_paths(pairs: &[(&str, Option<&Path>)]) -> Result<(), CliError> { pairs.iter().try_for_each(|&(f, opt)| check_optional_path(f, opt)) }
+    /// Clamped `[0, 100]` dB PSNR between a predicted frame and ground truth, if computable.
+    pub(crate) fn clamped_psnr(frame: &Image, gt: &Image) -> Option<f64> { psnr(frame, gt).ok().map(|p| if p.is_finite() { p.clamp(0.0, 100.0) } else { 100.0 }) }
+    /// Atomically write `bytes` to `path`, creating parent directories as needed.
+    pub(crate) fn write_bytes_atomic(command: &'static str, path: &Path, bytes: &[u8]) -> Result<(), CliError> { ensure_parent_dir(path)?; let mut o = OutputFile::new_explicit(command, path.to_path_buf())?; o.write_bytes(bytes)?; o.publish().map(|_| ()) }
+    /// Format an optional value with `f`, returning `"n/a"` when `None`.
+    pub(crate) fn fmt_opt<T>(v: Option<T>, f: impl FnOnce(T) -> String) -> String { v.map_or_else(|| "n/a".into(), f) }
+    /// Validate world ODE sampling arguments and parse `--schedule`.
+    pub(crate) fn check_world_sample_args(denoise_steps: Option<usize>, schedule: &str, cfg: f32, cfg_rescale: f32) -> Result<folo_world::TimeSchedule, CliError> { check_pos_all(&[("--denoise-steps", denoise_steps)])?; let s = parse_schedule(schedule)?; check_non_neg_f32("--cfg", cfg)?; check_unit_f32("--cfg-rescale", cfg_rescale)?; Ok(s) }
+    /// Resize `img` to `target_size` only when its dimensions differ.
+    pub(crate) fn fit_frame(img: Image, target_size: [u32; 2]) -> Image { if [img.width, img.height] == target_size { img } else { resize_frame(&img, target_size, ResizeMode::default()) } }
+    /// Return the canonical lowercase label for a [`DoneFlag`].
+    pub(crate) fn done_label(d: DoneFlag) -> &'static str { match d { DoneFlag::Running => "running", DoneFlag::Terminated => "terminated", DoneFlag::Truncated => "truncated" } }
+    fn invalid_action(msg: impl Into<String>) -> CliError { CliError::new(ExitCode::Usage, "invalid_action", msg) }
+    /// Shared upfront check for an optional `--out` file path that must never overwrite an existing entry.
+    pub(crate) fn check_new_out_file(path: Option<&Path>, hint: &str) -> Result<(), CliError> { if let Some(out_path) = path { check_non_empty_path("--out", out_path)?; bail_if!(std::fs::symlink_metadata(out_path).is_ok(), rt_err("output_exists", format!("{} already exists", json::path(out_path))).hint(hint)); } Ok(()) }
+    /// Encode an RGB [`Image`] as PNG and publish it atomically to `path`.
+    pub(crate) fn write_image_png_atomic(command: &'static str, path: &Path, img: &Image) -> Result<(), CliError> { let rgb = RgbImage::from_raw(img.width, img.height, img.data.clone()).ok_or_else(|| rt_err("internal", "predicted frame buffer size mismatch"))?; let mut buf = Cursor::new(Vec::new()); rgb.write_to(&mut buf, ImageFormat::Png).map_err(|e| io_err(format!("failed to encode PNG {}: {e}", json::path(path))))?; write_bytes_atomic(command, path, &buf.into_inner()) }
+    /// Reject `--color-feedback` / `--motion-feedback` when the model is not a 3-channel RGB pixel model.
+    pub(crate) fn check_rgb_feedback(color_feedback: bool, motion_feedback: bool, latent_space: bool, latent_channels: usize) -> Result<(), CliError> { if (color_feedback || motion_feedback) && (latent_space || latent_channels != 3) { return Err(invalid_config(if motion_feedback { "--motion-feedback requires an RGB pixel model" } else { "--color-feedback requires an RGB pixel model" })); } Ok(()) }
+    /// Build a [`SampleConfig`] for `world eval` / `world rollout` / `omni rollout` with feedback & CFG options.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_feedback_sample(solver_override: Option<WorldSolverArg>, default_solver: OdeSolver, denoise_override: Option<usize>, default_denoise: usize, forecast_noise: ForecastNoiseArg, color_feedback: bool, motion_feedback: bool, cfg: f32) -> (OdeSolver, usize, SampleConfig) { let solver = solver_override.map_or(default_solver, |s| s.to_solver()); let denoise_steps = denoise_override.unwrap_or(default_denoise); let sample = forecast_noise.apply(SampleConfig::new(solver, denoise_steps)).with_color_feedback(color_feedback).with_motion_feedback(motion_feedback).with_cfg_scale(normalize_zero(cfg)); (solver, denoise_steps, sample) }
+    /// Shared validation of `--discount` and `--terminal-penalty` in `f32` precision for MPC planners.
+    pub(crate) fn check_discount_and_penalty(discount: f64, terminal_penalty: f64, penalty_bound: &str) -> Result<(), CliError> { invalid_if!(!bounds::WORLD_DISCOUNT.contains_f64(discount) || (discount as f32) <= 0.0 || (discount as f32) > 1.0, "--discount must be finite and in (0, 1], got {discount}"); invalid_if!(!bounds::NON_NEGATIVE_FLOAT.contains_f64(terminal_penalty) || !(terminal_penalty as f32).is_finite(), "--terminal-penalty must be finite and {penalty_bound}, got {terminal_penalty}"); Ok(()) }
+    /// Append a stepped environment frame and action into the bounded context window used by MPC planners.
+    pub(crate) fn push_context_window(ctx_frames: &mut Vec<Image>, ctx_actions: &mut Vec<Action>, frame: Image, action: Action, ctx_len: usize, target_size: [u32; 2]) { ctx_frames.push(fit_frame(frame, target_size)); ctx_actions.push(action); while ctx_frames.len() > ctx_len { ctx_frames.remove(0); } while ctx_actions.len() > ctx_frames.len().saturating_sub(1) { ctx_actions.remove(0); } }
+    /// Shallow-merge fields from `extra` into `base` when both are JSON objects.
+    pub(crate) fn merge_json(mut base: serde_json::Value, extra: serde_json::Value) -> serde_json::Value { if let (Some(b), Some(e)) = (base.as_object_mut(), extra.as_object()) { b.extend(e.iter().map(|(k, v)| (k.clone(), v.clone()))); } base }
+    /// Shared validation & [`SampleConfig`] setup for `world eval` and `world rollout`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_world_sample(meta: &WorldWeightsMeta, solver: Option<WorldSolverArg>, denoise_steps: Option<usize>, schedule: folo_world::TimeSchedule, forecast_noise: ForecastNoiseArg, color_feedback: bool, motion_feedback: bool, cfg: f32, cfg_rescale: f32) -> Result<(OdeSolver, usize, SampleConfig), CliError> { check_rgb_feedback(color_feedback, motion_feedback, meta.model.latent_space, meta.model.latent_channels)?; let (solver, steps, sample) = build_feedback_sample(solver, meta.default_solver, denoise_steps, meta.default_denoise_steps, forecast_noise, color_feedback, motion_feedback, cfg); Ok((solver, steps, sample.with_schedule(schedule).with_cfg_rescale(normalize_zero(cfg_rescale)))) }
 }
 
 /// Dispatch a block over either a pixel-space `FlowWorldModel` or a VAE-wrapped `LatentFlowWorldModel`.
@@ -119,32 +89,6 @@ macro_rules! with_world_model {
     };
 }
 pub(crate) use with_world_model;
-
-/// Shared upfront check for an optional `--out` file path that must never overwrite an existing entry.
-pub(crate) fn check_new_out_file(path: Option<&Path>, hint: &str) -> Result<(), CliError> {
-    if let Some(out_path) = path {
-        check_non_empty_path("--out", out_path)?;
-        bail_if!(
-            std::fs::symlink_metadata(out_path).is_ok(),
-            rt_err("output_exists", format!("{} already exists", json::path(out_path))).hint(hint)
-        );
-    }
-    Ok(())
-}
-
-/// Encode an RGB [`Image`] as PNG and publish it atomically to `path`.
-pub(crate) fn write_image_png_atomic(
-    command: &'static str,
-    path: &Path,
-    img: &Image,
-) -> Result<(), CliError> {
-    let rgb = RgbImage::from_raw(img.width, img.height, img.data.clone())
-        .ok_or_else(|| rt_err("internal", "predicted frame buffer size mismatch"))?;
-    let mut buf = Cursor::new(Vec::new());
-    rgb.write_to(&mut buf, ImageFormat::Png)
-        .map_err(|e| io_err(format!("failed to encode PNG {}: {e}", json::path(path))))?;
-    write_bytes_atomic(command, path, &buf.into_inner())
-}
 
 /// Atomically serialize `value` as pretty JSON (optionally normalized via `folo_api::json::to_value`)
 /// to `path`, creating parent directories as needed.
@@ -166,89 +110,6 @@ pub(crate) fn write_pretty_json_atomic<T: Serialize>(
         serde_json::to_vec_pretty(value).map_err(serialize_err)?
     };
     write_bytes_atomic(command, path, &bytes)
-}
-
-/// Reject `--color-feedback` / `--motion-feedback` when the model is not a 3-channel RGB pixel model.
-pub(crate) fn check_rgb_feedback(
-    color_feedback: bool,
-    motion_feedback: bool,
-    latent_space: bool,
-    latent_channels: usize,
-) -> Result<(), CliError> {
-    if (color_feedback || motion_feedback) && (latent_space || latent_channels != 3) {
-        return Err(invalid_config(if motion_feedback {
-            "--motion-feedback requires an RGB pixel model"
-        } else {
-            "--color-feedback requires an RGB pixel model"
-        }));
-    }
-    Ok(())
-}
-
-/// Build a [`SampleConfig`] for `world eval` / `world rollout` / `omni rollout` with feedback & CFG options.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_feedback_sample(
-    solver_override: Option<WorldSolverArg>,
-    default_solver: OdeSolver,
-    denoise_override: Option<usize>,
-    default_denoise: usize,
-    forecast_noise: ForecastNoiseArg,
-    color_feedback: bool,
-    motion_feedback: bool,
-    cfg: f32,
-) -> (OdeSolver, usize, SampleConfig) {
-    let solver = solver_override.map_or(default_solver, |s| s.to_solver());
-    let denoise_steps = denoise_override.unwrap_or(default_denoise);
-    let sample = forecast_noise
-        .apply(SampleConfig::new(solver, denoise_steps))
-        .with_color_feedback(color_feedback)
-        .with_motion_feedback(motion_feedback)
-        .with_cfg_scale(normalize_zero(cfg));
-    (solver, denoise_steps, sample)
-}
-
-/// Shared validation of `--discount` and `--terminal-penalty` in `f32` precision for MPC planners.
-pub(crate) fn check_discount_and_penalty(
-    discount: f64,
-    terminal_penalty: f64,
-    penalty_bound: &str,
-) -> Result<(), CliError> {
-    invalid_if!(
-        !bounds::WORLD_DISCOUNT.contains_f64(discount) || (discount as f32) <= 0.0 || (discount as f32) > 1.0,
-        "--discount must be finite and in (0, 1], got {discount}"
-    );
-    invalid_if!(
-        !bounds::NON_NEGATIVE_FLOAT.contains_f64(terminal_penalty) || !(terminal_penalty as f32).is_finite(),
-        "--terminal-penalty must be finite and {penalty_bound}, got {terminal_penalty}"
-    );
-    Ok(())
-}
-
-/// Append a stepped environment frame and action into the bounded context window used by MPC planners.
-pub(crate) fn push_context_window(
-    ctx_frames: &mut Vec<Image>,
-    ctx_actions: &mut Vec<Action>,
-    frame: Image,
-    action: Action,
-    ctx_len: usize,
-    target_size: [u32; 2],
-) {
-    ctx_frames.push(fit_frame(frame, target_size));
-    ctx_actions.push(action);
-    while ctx_frames.len() > ctx_len {
-        ctx_frames.remove(0);
-    }
-    while ctx_actions.len() > ctx_frames.len().saturating_sub(1) {
-        ctx_actions.remove(0);
-    }
-}
-
-/// Shallow-merge fields from `extra` into `base` when both are JSON objects.
-pub(crate) fn merge_json(mut base: serde_json::Value, extra: serde_json::Value) -> serde_json::Value {
-    if let (Some(b), Some(e)) = (base.as_object_mut(), extra.as_object()) {
-        b.extend(e.iter().map(|(k, v)| (k.clone(), v.clone())));
-    }
-    base
 }
 
 /// Build the common JSON fields describing a world-model sampling run.
@@ -274,33 +135,6 @@ pub(crate) fn world_sample_json(
         "cfg_rescale": sample.cfg_rescale, "color_feedback": sample.color_feedback,
         "motion_feedback": sample.motion_feedback, "forecast_noise": forecast_noise,
     })
-}
-
-/// Shared validation & [`SampleConfig`] setup for `world eval` and `world rollout`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn prepare_world_sample(
-    meta: &WorldWeightsMeta,
-    solver: Option<WorldSolverArg>,
-    denoise_steps: Option<usize>,
-    schedule: folo_world::TimeSchedule,
-    forecast_noise: ForecastNoiseArg,
-    color_feedback: bool,
-    motion_feedback: bool,
-    cfg: f32,
-    cfg_rescale: f32,
-) -> Result<(OdeSolver, usize, SampleConfig), CliError> {
-    check_rgb_feedback(color_feedback, motion_feedback, meta.model.latent_space, meta.model.latent_channels)?;
-    let (solver, steps, sample) = build_feedback_sample(
-        solver,
-        meta.default_solver,
-        denoise_steps,
-        meta.default_denoise_steps,
-        forecast_noise,
-        color_feedback,
-        motion_feedback,
-        cfg,
-    );
-    Ok((solver, steps, sample.with_schedule(schedule).with_cfg_rescale(normalize_zero(cfg_rescale))))
 }
 
 /// Prepared context, actions, and optional ground-truth frames shared by `world rollout` and `omni rollout`.

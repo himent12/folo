@@ -441,12 +441,6 @@ struct StaticBase {
     crossed_missing_dir: bool,
 }
 
-fn canonical_inside(root: &Path, path: &Path) -> Result<PathBuf, Error> {
-    let canon = std::fs::canonicalize(path).map_err(|_| path_outside_error(root, path))?;
-    outside_error(root, &canon)?;
-    Ok(canon)
-}
-
 fn resolve_static_prefix(
     parsed: &ParsedGlob,
     static_segs: &[Seg],
@@ -503,46 +497,15 @@ fn resolve_static_prefix(
     Ok(StaticBase { dir: cur, exists: !missing, crossed_missing_dir })
 }
 
-fn step_unconfined_parent(cur: &mut PathBuf) {
-    if cfg!(windows) && cur.as_os_str().to_string_lossy().starts_with(r"\\?\") {
-        let _ = cur.pop();
-    } else {
-        cur.push("..");
-    }
-}
-
-fn check_link_confined(root: &Path, path: &Path) -> Result<(), Error> {
-    if std::fs::read_link(path).is_ok()
-        || std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
-    {
-        check_confined(root, path)?;
-    }
-    Ok(())
-}
-
-fn sorted_dir_names(dir: &Path) -> Option<Vec<OsString>> {
-    let mut names: Vec<_> =
-        std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok().map(|e| e.file_name())).collect();
-    names.sort();
-    Some(names)
-}
-
-fn path_outside_error(root: &Path, path: &Path) -> Error {
-    forbidden_outside(format!(
-        "{} is outside the data dir {}",
-        folo_api::json::path(path),
-        folo_api::json::path(root)
-    ))
-}
-
-fn outside_error(root: &Path, canon: &Path) -> Result<(), Error> {
-    if canon.starts_with(root) { Ok(()) } else { Err(path_outside_error(root, canon)) }
-}
-
-/// `too_many_inputs`.
-pub fn too_many_inputs(message: impl Into<String>) -> Error {
-    Error::new(StatusCode::BAD_REQUEST, "too_many_inputs", message)
-        .hint(format!("split the images into batches of at most {MAX_BATCH}"))
+delegate_methods! {
+    fn canonical_inside(root: &Path, path: &Path) -> Result<PathBuf, Error> => { let canon = std::fs::canonicalize(path).map_err(|_| path_outside_error(root, path))?; outside_error(root, &canon)?; Ok(canon) };
+    fn step_unconfined_parent(cur: &mut PathBuf) => if cfg!(windows) && cur.as_os_str().to_string_lossy().starts_with(r"\\?\") { let _ = cur.pop(); } else { cur.push(".."); };
+    fn check_link_confined(root: &Path, path: &Path) -> Result<(), Error> => { if std::fs::read_link(path).is_ok() || std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) { check_confined(root, path)?; } Ok(()) };
+    fn sorted_dir_names(dir: &Path) -> Option<Vec<OsString>> => { let mut names: Vec<_> = std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok().map(|e| e.file_name())).collect(); names.sort(); Some(names) };
+    fn path_outside_error(root: &Path, path: &Path) -> Error => forbidden_outside(format!("{} is outside the data dir {}", folo_api::json::path(path), folo_api::json::path(root)));
+    fn outside_error(root: &Path, canon: &Path) -> Result<(), Error> => if canon.starts_with(root) { Ok(()) } else { Err(path_outside_error(root, canon)) };
+    /// `too_many_inputs`.
+    pub fn too_many_inputs(message: impl Into<String>) -> Error => Error::new(StatusCode::BAD_REQUEST, "too_many_inputs", message).hint(format!("split the images into batches of at most {MAX_BATCH}"));
 }
 
 struct Frame {

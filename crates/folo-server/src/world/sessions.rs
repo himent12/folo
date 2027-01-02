@@ -120,88 +120,25 @@ impl SessionHeader {
         }
     }
 
-    /// Borrow the current session settings for an imagined rollout.
-    pub(crate) fn rollout_spec(&self, start_step: u64, format: WorldStepFormat) -> RolloutSpec<'_> {
-        RolloutSpec {
-            session_id: &self.id,
-            size: self.size,
-            start_step,
-            start_seq: self.frames.seq,
-            format,
-            predict_reward: self.predict_reward,
-            predict_done: self.predict_done,
-        }
-    }
-
-    /// Record the latest step and format its image for the response.
-    pub(crate) fn finish_step(
-        &mut self,
-        step: u64,
-        png: Vec<u8>,
-        format: WorldStepFormat,
-        reward: Option<f32>,
-        done: Option<bool>,
-        latency_ms: f64,
-    ) -> WorldStepResponse {
-        let key = self.frames.push_current(png.clone());
-        let frame = format_session_frame(&self.id, self.size, step, &key, &png, format);
-        WorldStepResponse { session_id: self.id.clone(), step, frame, reward, done, latency_ms }
-    }
-
-    /// Finish a rollout response and publish staged frames for URL output.
-    pub(crate) fn finish_rollout(
-        &mut self,
-        start_step: u64,
-        format: WorldStepFormat,
-        (branches, next_seq, staged): RolloutBatch,
-        started: Instant,
-    ) -> WorldRolloutResponse {
-        if format == WorldStepFormat::Url {
-            self.frames.commit_staged(next_seq, staged);
-        }
-        WorldRolloutResponse {
-            session_id: self.id.clone(),
-            start_step,
-            branches,
-            latency_ms: started.elapsed().as_secs_f64() * 1e3,
-        }
-    }
-
-    /// Resolve the reset context, seed and output settings.
-    pub(crate) fn reset_target(&self, req: WorldResetRequest) -> (WorldSessionInit, u64, WorldStepFormat) {
-        (
-            req.init.unwrap_or_else(|| self.original_init.clone()),
-            req.seed.unwrap_or(self.original_seed),
-            req.format,
-        )
+    crate::util::delegate_methods! {
+        /// Borrow the current session settings for an imagined rollout.
+        pub(crate) fn rollout_spec(&self, start_step: u64, format: WorldStepFormat) -> RolloutSpec<'_> => RolloutSpec { session_id: &self.id, size: self.size, start_step, start_seq: self.frames.seq, format, predict_reward: self.predict_reward, predict_done: self.predict_done };
+        /// Record the latest step and format its image for the response.
+        pub(crate) fn finish_step(&mut self, step: u64, png: Vec<u8>, format: WorldStepFormat, reward: Option<f32>, done: Option<bool>, latency_ms: f64) -> WorldStepResponse { let key = self.frames.push_current(png.clone()); let frame = format_session_frame(&self.id, self.size, step, &key, &png, format); WorldStepResponse { session_id: self.id.clone(), step, frame, reward, done, latency_ms } }
+        /// Finish a rollout response and publish staged frames for URL output.
+        pub(crate) fn finish_rollout(&mut self, start_step: u64, format: WorldStepFormat, (branches, next_seq, staged): RolloutBatch, started: Instant) -> WorldRolloutResponse { if format == WorldStepFormat::Url { self.frames.commit_staged(next_seq, staged); } WorldRolloutResponse { session_id: self.id.clone(), start_step, branches, latency_ms: started.elapsed().as_secs_f64() * 1e3 } }
+        /// Resolve the reset context, seed and output settings.
+        pub(crate) fn reset_target(&self, req: WorldResetRequest) -> (WorldSessionInit, u64, WorldStepFormat) => (req.init.unwrap_or_else(|| self.original_init.clone()), req.seed.unwrap_or(self.original_seed), req.format);
     }
 }
 
 crate::util::delegate_methods! {
     /// Treat termination and truncation as the end of an episode.
     pub(crate) fn is_terminal_done(d: DoneFlag) -> bool => matches!(d, DoneFlag::Terminated | DoneFlag::Truncated);
-}
-
-pub(crate) fn validate_step_repeat(steps: u32) -> Result<()> {
-    ensure((1..=MAX_STEP_REPEAT).contains(&steps), || {
-        Error::invalid_body(format!("steps must be in 1..={MAX_STEP_REPEAT}"))
-    })
-}
-
-pub(crate) fn validate_rollout_actions(
-    space: &ActionSpace,
-    branches: &[Vec<WorldAction>],
-) -> Result<Vec<Vec<Action>>> {
-    branches.iter().map(|b| b.iter().map(|a| validate_action(space, a)).collect::<Result<Vec<_>>>()).collect()
-}
-
-/// Reuse the frame when its dimensions already match the target.
-pub(crate) fn resize_if_needed(img: Image, target_size: [u32; 2]) -> Image {
-    if [img.width, img.height] == target_size {
-        img
-    } else {
-        resize_frame(&img, target_size, ResizeMode::default())
-    }
+    pub(crate) fn validate_step_repeat(steps: u32) -> Result<()> => ensure((1..=MAX_STEP_REPEAT).contains(&steps), || Error::invalid_body(format!("steps must be in 1..={MAX_STEP_REPEAT}")));
+    pub(crate) fn validate_rollout_actions(space: &ActionSpace, branches: &[Vec<WorldAction>]) -> Result<Vec<Vec<Action>>> => branches.iter().map(|b| b.iter().map(|a| validate_action(space, a)).collect::<Result<Vec<_>>>()).collect();
+    /// Reuse the frame when its dimensions already match the target.
+    pub(crate) fn resize_if_needed(img: Image, target_size: [u32; 2]) -> Image => if [img.width, img.height] == target_size { img } else { resize_frame(&img, target_size, ResizeMode::default()) };
 }
 
 fn evict_expired<S: SessionActivity>(sessions: &mut HashMap<String, Arc<Mutex<S>>>, ttl: Duration) {
@@ -237,16 +174,8 @@ impl<S: SessionActivity> BoundedSessionPool<S> {
     crate::util::delegate_methods! {
         pub(crate) fn new(max_sessions: usize, idle_ttl: Duration) -> Self => Self { inner: Mutex::new(PoolInner { sessions: HashMap::new(), reserved: 0 }), max_sessions, idle_ttl };
         pub(crate) fn delete(&self, id: &str) -> Result<()> => lock_m(&self.inner).sessions.remove(id).map(|_| ()).ok_or_else(|| err_session_not_found(id));
-    }
-
-    pub(crate) fn reserve(&self) -> Result<SlotGuard<'_, S>> {
-        let mut pool = lock_m(&self.inner);
-        evict_expired(&mut pool.sessions, self.idle_ttl);
-        if pool.sessions.len() + pool.reserved >= self.max_sessions {
-            return Err(err_session_limit(self.max_sessions));
-        }
-        pool.reserved += 1;
-        Ok(SlotGuard { pool: &self.inner, committed: false })
+        pub(crate) fn reserve(&self) -> Result<SlotGuard<'_, S>> { let mut pool = lock_m(&self.inner); evict_expired(&mut pool.sessions, self.idle_ttl); bail_if!(pool.sessions.len() + pool.reserved >= self.max_sessions, err_session_limit(self.max_sessions)); pool.reserved += 1; Ok(SlotGuard { pool: &self.inner, committed: false }) }
+        pub(crate) fn lookup(&self, id: &str) -> Result<Arc<Mutex<S>>> { let mut pool = lock_m(&self.inner); evict_expired(&mut pool.sessions, self.idle_ttl); pool.sessions.get(id).cloned().ok_or_else(|| err_session_not_found(id)) }
     }
 
     pub(crate) fn commit<R>(
@@ -266,12 +195,6 @@ impl<S: SessionActivity> BoundedSessionPool<S> {
         out
     }
 
-    pub(crate) fn lookup(&self, id: &str) -> Result<Arc<Mutex<S>>> {
-        let mut pool = lock_m(&self.inner);
-        evict_expired(&mut pool.sessions, self.idle_ttl);
-        pool.sessions.get(id).cloned().ok_or_else(|| err_session_not_found(id))
-    }
-
     /// Apply an operation to a live session by identifier.
     pub(crate) fn with<R>(&self, id: &str, f: impl FnOnce(&mut S) -> Result<R>) -> Result<R> {
         let handle = self.lookup(id)?;
@@ -289,58 +212,13 @@ pub(crate) struct SessionFrames {
 }
 
 impl SessionFrames {
-    pub(crate) fn new(initial_png: Vec<u8>) -> Self {
-        let mut cache = VecDeque::with_capacity(16);
-        cache.push_back(("0".to_string(), initial_png.clone()));
-        Self { seq: 0, current_key: "0".to_string(), current_png: initial_png, cache }
-    }
-
-    fn cache_frame(&mut self, key: String, png: Vec<u8>) {
-        if self.cache.len() >= SESSION_FRAME_CACHE {
-            self.cache.pop_front();
-        }
-        self.cache.push_back((key, png));
-    }
-
-    pub(crate) fn push_current(&mut self, png: Vec<u8>) -> String {
-        self.seq += 1;
-        let key = self.seq.to_string();
-        self.cache_frame(key.clone(), png.clone());
-        self.current_key = key.clone();
-        self.current_png = png;
-        key
-    }
-
-    pub(crate) fn current_frame(
-        &self,
-        session_id: &str,
-        size: [u32; 2],
-        step: u64,
-        format: WorldStepFormat,
-    ) -> WorldStepFrame {
-        format_session_frame(session_id, size, step, &self.current_key, &self.current_png, format)
-    }
-
-    pub(crate) fn commit_staged(&mut self, next_seq: u64, staged: Vec<(String, Vec<u8>)>) {
-        self.seq = next_seq;
-        for (k, png) in staged {
-            self.cache_frame(k, png);
-        }
-    }
-
-    pub(crate) fn get(&self, session_id: &str, key: &str) -> Result<ImageData> {
-        let bytes = if key == self.current_key {
-            self.current_png.clone()
-        } else {
-            self.cache.iter().rev().find(|(k, _)| k == key).map(|(_, b)| b.clone()).ok_or_else(|| {
-                Error::new(
-                    StatusCode::NOT_FOUND,
-                    "image_not_found",
-                    format!("frame '{key}' is not cached in world session '{session_id}'"),
-                )
-            })?
-        };
-        Ok(ImageData { content_type: "image/png", bytes, immutable: true })
+    crate::util::delegate_methods! {
+        pub(crate) fn new(initial_png: Vec<u8>) -> Self { let mut cache = VecDeque::with_capacity(16); cache.push_back(("0".to_string(), initial_png.clone())); Self { seq: 0, current_key: "0".to_string(), current_png: initial_png, cache } }
+        fn cache_frame(&mut self, key: String, png: Vec<u8>) { if self.cache.len() >= SESSION_FRAME_CACHE { self.cache.pop_front(); } self.cache.push_back((key, png)); }
+        pub(crate) fn push_current(&mut self, png: Vec<u8>) -> String { self.seq += 1; let key = self.seq.to_string(); self.cache_frame(key.clone(), png.clone()); self.current_key = key.clone(); self.current_png = png; key }
+        pub(crate) fn current_frame(&self, session_id: &str, size: [u32; 2], step: u64, format: WorldStepFormat) -> WorldStepFrame => format_session_frame(session_id, size, step, &self.current_key, &self.current_png, format);
+        pub(crate) fn commit_staged(&mut self, next_seq: u64, staged: Vec<(String, Vec<u8>)>) { self.seq = next_seq; for (k, png) in staged { self.cache_frame(k, png); } }
+        pub(crate) fn get(&self, session_id: &str, key: &str) -> Result<ImageData> { let bytes = if key == self.current_key { self.current_png.clone() } else { self.cache.iter().rev().find(|(k, _)| k == key).map(|(_, b)| b.clone()).ok_or_else(|| Error::new(StatusCode::NOT_FOUND, "image_not_found", format!("frame '{key}' is not cached in world session '{session_id}'")))? }; Ok(ImageData { content_type: "image/png", bytes, immutable: true }) }
     }
 }
 
@@ -433,21 +311,9 @@ pub(crate) fn run_rollout_branches<B>(
     Ok((out_branches, next_seq, staged))
 }
 
-/// Formats a [`WorldStepFrame`] for `session_id`.
-pub(crate) fn format_session_frame(
-    session_id: &str,
-    size: [u32; 2],
-    index: u64,
-    key: &str,
-    png: &[u8],
-    format: WorldStepFormat,
-) -> WorldStepFrame {
-    let (url, png_base64) = match format {
-        WorldStepFormat::Url => (Some(format!("/api/world/sessions/{session_id}/frames/{key}")), None),
-        WorldStepFormat::Base64 => (None, Some(BASE64.encode(png))),
-        WorldStepFormat::None => (None, None),
-    };
-    WorldStepFrame { index, width: size[0], height: size[1], url, png_base64 }
+crate::util::delegate_methods! {
+    /// Formats a [`WorldStepFrame`] for `session_id`.
+    pub(crate) fn format_session_frame(session_id: &str, size: [u32; 2], index: u64, key: &str, png: &[u8], format: WorldStepFormat) -> WorldStepFrame { let (url, png_base64) = match format { WorldStepFormat::Url => (Some(format!("/api/world/sessions/{session_id}/frames/{key}")), None), WorldStepFormat::Base64 => (None, Some(BASE64.encode(png))), WorldStepFormat::None => (None, None) }; WorldStepFrame { index, width: size[0], height: size[1], url, png_base64 } }
 }
 
 // --- Real RolloutEngine-backed WorldSessions ---
@@ -499,9 +365,8 @@ impl SessionActivity for LiveSession {
 }
 
 impl LiveSession {
-    fn to_api(&self, format: WorldStepFormat) -> WorldSession {
-        let sc = self.engine.sample_config();
-        self.h.to_api(self.engine.state().step, sc.num_steps as u32, sc.solver.to_api(), format)
+    crate::util::delegate_methods! {
+        fn to_api(&self, format: WorldStepFormat) -> WorldSession { let sc = self.engine.sample_config(); self.h.to_api(self.engine.state().step, sc.num_steps as u32, sc.solver.to_api(), format) }
     }
 }
 

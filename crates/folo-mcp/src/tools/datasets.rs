@@ -20,15 +20,19 @@ use crate::types::*;
 /// `get_dataset` lists at most this many issues.
 const MAX_ISSUES: usize = 50;
 
-fn confined_remote_err(tool: &str, base: &str) -> Error {
-    not_supported(
-        format!("{tool} with --confine is not available through remote server {base}"),
-        "run `folo mcp --confine` against a local `folo serve` sharing --data-dir, without --server, or without --confine",
-    )
-}
-
-fn has_counts(p: &IssuePage) -> bool {
-    p.counts.error > 0 || p.counts.warning > 0 || p.counts.info > 0
+delegate_methods! {
+    fn confined_remote_err(tool: &str, base: &str) -> Error {
+        not_supported(
+            format!("{tool} with --confine is not available through remote server {base}"),
+            "run `folo mcp --confine` against a local `folo serve` sharing --data-dir, without --server, or without --confine",
+        )
+    }
+    fn has_counts(p: &IssuePage) -> bool { p.counts.error > 0 || p.counts.warning > 0 || p.counts.info > 0 }
+    /// An issue with its file, message and fix cut to 300 characters, so a page always makes progress.
+    fn short_issue(mut i: folo_api::DatasetIssue) -> folo_api::DatasetIssue {
+        (i.file, i.message, i.fix) = (short(&i.file, 300), short(&i.message, 300), i.fix.map(|f| short(&f, 300)));
+        i
+    }
 }
 
 fn fetch_all_issues_from(
@@ -115,14 +119,6 @@ pub(super) fn collect_dataset_issues(
         );
     }
     Ok((issues, counts))
-}
-
-/// An issue with its file, message and fix cut to 300 characters, so a page always makes progress.
-fn short_issue(mut i: folo_api::DatasetIssue) -> folo_api::DatasetIssue {
-    i.file = short(&i.file, 300);
-    i.message = short(&i.message, 300);
-    i.fix = i.fix.map(|f| short(&f, 300));
-    i
 }
 
 impl Inner {
@@ -392,18 +388,9 @@ mod tests {
         spawn_canned_http, synth_dataset, system_json, write_file, write_rgb,
     };
 
-    fn mk_issue(kind: &str, severity: IssueSeverity) -> DatasetIssue {
-        DatasetIssue {
-            kind: kind.into(),
-            severity,
-            file: "images/a.jpg".into(),
-            line: None,
-            message: "msg".into(),
-            fix: None,
-        }
-    }
-    fn rep(n: usize, kind: &str, sev: IssueSeverity) -> Vec<DatasetIssue> {
-        (0..n).map(|_| mk_issue(kind, sev)).collect()
+    delegate_methods! {
+        fn mk_issue(kind: &str, severity: IssueSeverity) -> DatasetIssue { DatasetIssue { kind: kind.into(), severity, file: "images/a.jpg".into(), line: None, message: "msg".into(), fix: None } }
+        fn rep(n: usize, kind: &str, sev: IssueSeverity) -> Vec<DatasetIssue> { (0..n).map(|_| mk_issue(kind, sev)).collect() }
     }
 
     #[test]

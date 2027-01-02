@@ -52,22 +52,11 @@ impl DflWants {
             ent: nms.score.wants_dfl_entropy(),
         }
     }
-    #[inline]
-    fn moments(self) -> bool {
-        self.side || self.bin
-    }
-    #[inline]
-    fn any_stats(self) -> bool {
-        self.side || self.bin || self.ent
-    }
-    #[inline]
-    fn stats_mask(self) -> u32 {
-        (u32::from(self.moments()) * folo_gpu::DETECT_STATS_MOMENTS)
-            | (u32::from(self.ent) * folo_gpu::DETECT_STATS_ENTROPY)
-    }
-    #[inline]
-    fn wants_strides(mode: HeadMode, nms: &NmsConfig) -> bool {
-        mode == HeadMode::O2m && nms.score.wants_strides()
+    delegate_methods! {
+        #[inline] fn moments(self) -> bool => self.side || self.bin;
+        #[inline] fn any_stats(self) -> bool => self.side || self.bin || self.ent;
+        #[inline] fn stats_mask(self) -> u32 => (u32::from(self.moments()) * folo_gpu::DETECT_STATS_MOMENTS) | (u32::from(self.ent) * folo_gpu::DETECT_STATS_ENTROPY);
+        #[inline] fn wants_strides(mode: HeadMode, nms: &NmsConfig) -> bool => mode == HeadMode::O2m && nms.score.wants_strides();
     }
 }
 
@@ -452,14 +441,9 @@ fn device_dfl_stats(box_raw: &Tensor, rm: usize, wants: DflWants) -> Result<Tens
     Tensor::cat(&parts, 1).map_err(BatchError::from_core)
 }
 
-#[inline]
-fn moment_var(mean: f32, m2: f32) -> f32 {
-    (m2 - mean * mean).max(0.0)
-}
-
-#[inline]
-fn sanitize_entropy(v: f32) -> f32 {
-    if v.is_finite() { v.max(0.0) } else { f32::NAN }
+delegate_methods! {
+    #[inline] fn moment_var(mean: f32, m2: f32) -> f32 => (m2 - mean * mean).max(0.0);
+    #[inline] fn sanitize_entropy(v: f32) -> f32 => if v.is_finite() { v.max(0.0) } else { f32::NAN };
 }
 
 #[inline]
@@ -560,13 +544,14 @@ async fn download_candidate_records_batch(
     let dl = dl_batch.download_core(ctx).await.map_err(BatchError::from_core)?;
     let head = dl[hi].to_vec::<u32>().map_err(BatchError::from_core)?;
     let iou_vals = unpack_iou_vals(&dl, ii, b * a)?;
-    if head.len() != b * stride {
-        return Err(BatchError::Other(format!(
+    bail_if!(
+        head.len() != b * stride,
+        BatchError::Other(format!(
             "detect_candidates: expected {} header words, got {}",
             b * stride,
             head.len()
-        )));
-    }
+        ))
+    );
     let mut records: Vec<Option<Vec<u32>>> = Vec::with_capacity(b);
     let (mut overflow_indices, mut overflow_views) = (Vec::new(), Vec::new());
     for (i, row) in head.chunks_exact(stride).enumerate() {

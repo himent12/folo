@@ -33,23 +33,14 @@ use crate::paths::{BatchPath, MAX_BATCH, too_many_inputs};
 use crate::server::Inner;
 use crate::types::*;
 
-fn to_invalid_args(e: Error) -> Error {
-    invalid_arguments(e.body.message)
-}
-
-fn check_inference_args(conf: Option<f32>, iou: Option<f32>, imgsz: Option<u32>) -> Result<(), Error> {
-    if let Some(c) = conf {
-        check_unit("conf", c)?;
+delegate_methods! {
+    fn to_invalid_args(e: Error) -> Error { invalid_arguments(e.body.message) }
+    fn check_inference_args(conf: Option<f32>, iou: Option<f32>, imgsz: Option<u32>) -> Result<(), Error> {
+        if let Some(c) = conf { check_unit("conf", c)?; }
+        if let Some(i) = iou { check_unit("iou", i)?; }
+        if let Some(s) = imgsz { ensure_with(s.is_multiple_of(32) && (32..=4096).contains(&s), || format!("imgsz must be a multiple of 32 in 32..=4096, got {s}"))?; }
+        Ok(())
     }
-    if let Some(i) = iou {
-        check_unit("iou", i)?;
-    }
-    if let Some(s) = imgsz {
-        ensure_with(s.is_multiple_of(32) && (32..=4096).contains(&s), || {
-            format!("imgsz must be a multiple of 32 in 32..=4096, got {s}")
-        })?;
-    }
-    Ok(())
 }
 
 macro_rules! build_spec {
@@ -609,15 +600,51 @@ impl Inner {
     }
 }
 
-fn threshold_calibration_out(c: ThresholdCalibration) -> ThresholdCalibrationOut {
-    ThresholdCalibrationOut {
-        global: map_fields!(c.global => OperatingPointOut { best_conf, best_f1, precision, recall }),
-        per_class: c
-            .per_class
-            .into_iter()
-            .map(|p| map_fields!(p => ClassThresholdOut { class, best_conf, best_f1, precision, recall, truths, preds }))
-            .collect(),
-        macro_f1: c.macro_f1,
+delegate_methods! {
+    fn threshold_calibration_out(c: ThresholdCalibration) -> ThresholdCalibrationOut {
+        ThresholdCalibrationOut {
+            global: map_fields!(c.global => OperatingPointOut { best_conf, best_f1, precision, recall }),
+            per_class: c.per_class.into_iter().map(|p| map_fields!(p => ClassThresholdOut { class, best_conf, best_f1, precision, recall, truths, preds })).collect(),
+            macro_f1: c.macro_f1,
+        }
+    }
+    /// Reads a regular file up to `max_bytes`, mapping metadata errors via `on_meta_err` and oversize via `on_too_large`.
+    fn read_bounded_file(path: &Path, max_bytes: u64, on_meta_err: impl FnOnce(&str, std::io::Error) -> Error, on_too_large: impl FnOnce(&str, u64) -> Error) -> Result<(String, Vec<u8>), Error> {
+        let shown = folo_api::json::path(path);
+        let meta = std::fs::metadata(path).map_err(|e| on_meta_err(&shown, e))?;
+        bail_if!(!meta.is_file(), invalid_arguments(format!("{shown} is not a file")));
+        bail_if!(meta.len() > max_bytes, on_too_large(&shown, meta.len()));
+        Ok((shown.clone(), std::fs::read(path).map_err(|e| Error::internal(format!("reading {shown}: {e}")))?))
+    }
+    /// Reads and validates a `ThresholdCalibration` JSON file saved by `folo val --save-thresholds`.
+    fn read_thresholds(path: &Path) -> Result<ThresholdCalibration, Error> {
+        let (shown, bytes) = read_bounded_file(path, MAX_THRESHOLDS_BYTES, |shown, e| match e.kind() { std::io::ErrorKind::NotFound => path_not_found_shown(shown), _ => Error::internal(format!("reading {shown}: {e}")) }, |shown, len| invalid_arguments(format!("{shown} is too large ({len} bytes, max {MAX_THRESHOLDS_BYTES})")))?;
+        let cal: ThresholdCalibration = serde_json::from_slice(&bytes).map_err(|e| invalid_arguments(format!("{shown} is not valid ThresholdCalibration JSON: {e}")))?;
+        cal.validate().map_err(|e| invalid_arguments(format!("{shown}: {e}")))?;
+        Ok(cal)
+    }
+    fn val_diagnostics_out(d: ValDiagnostics) -> ValDiagnosticsOut {
+        let summary = map_fields!(d.summary => ValDiagnosticsSummaryOut { num_truths, num_preds, tp, fp, fn_count, localization_errors, class_confusions, duplicate_errors, background_fp, mean_f1, mean_tp_iou });
+        let worst_images = d.worst_images.into_iter().map(|w| map_fields!(w => ImageDiagnosticsOut { image_index, image_id, num_truths, num_preds, tp, fp, fn_count, localization_errors, class_confusions, duplicate_errors, background_fp, f1, mean_tp_iou })).collect();
+        map_fields!(d => ValDiagnosticsOut { conf, tp_iou, bg_iou, images_diagnosed, failing_images; summary, worst_images })
+    }
+    /// Reads an image file for inference (non-empty, at most 64 MiB).
+    fn read_image(path: &Path) -> Result<Vec<u8>, Error> {
+        let (_, bytes) = read_bounded_file(path, MAX_IMAGE_BYTES, |shown, _| path_not_found_shown(shown), |shown, _| payload_too_large(format!("{shown} is larger than 64 MiB")))?;
+        ensure(!bytes.is_empty(), "image must not be empty")?;
+        Ok(bytes)
+    }
+    /// Decodes standard base64 with an upfront encoded-length bound and exact decoded-length bound.
+    pub(super) fn decode_bounded_base64(raw: &str, max: u64, on_too_large: impl Fn() -> Error, on_invalid: impl Fn(base64::DecodeError) -> Error) -> Result<Vec<u8>, Error> {
+        let trimmed = raw.trim();
+        bail_if!(trimmed.len() as u64 > max.div_ceil(3) * 4, on_too_large());
+        let bytes = base64::engine::general_purpose::STANDARD.decode(trimmed).map_err(on_invalid)?;
+        bail_if!(bytes.len() as u64 > max, on_too_large());
+        Ok(bytes)
+    }
+    /// The bytes of an `image_base64`, refused as too large over `max` of them.
+    pub(super) fn decode_image_base64(b64: &str, max: u64) -> Result<Vec<u8>, Error> {
+        decode_bounded_base64(b64, max, || payload_too_large("image_base64 is larger than 64 MiB"), |e| invalid_arguments(format!("image_base64 is not valid base64: {e}")))
     }
 }
 
@@ -648,58 +675,6 @@ fn fit_val_result(result: &mut ValToolResult) -> bool {
         trim_worst(result);
     }
     omitted
-}
-
-/// Reads a regular file up to `max_bytes`, mapping metadata errors via `on_meta_err` and oversize via `on_too_large`.
-fn read_bounded_file(
-    path: &Path,
-    max_bytes: u64,
-    on_meta_err: impl FnOnce(&str, std::io::Error) -> Error,
-    on_too_large: impl FnOnce(&str, u64) -> Error,
-) -> Result<(String, Vec<u8>), Error> {
-    let shown = folo_api::json::path(path);
-    let meta = std::fs::metadata(path).map_err(|e| on_meta_err(&shown, e))?;
-    bail_if!(!meta.is_file(), invalid_arguments(format!("{shown} is not a file")));
-    bail_if!(meta.len() > max_bytes, on_too_large(&shown, meta.len()));
-    let bytes = std::fs::read(path).map_err(|e| Error::internal(format!("reading {shown}: {e}")))?;
-    Ok((shown, bytes))
-}
-
-/// Reads and validates a `ThresholdCalibration` JSON file saved by `folo val --save-thresholds`.
-fn read_thresholds(path: &Path) -> Result<ThresholdCalibration, Error> {
-    let (shown, bytes) = read_bounded_file(
-        path,
-        MAX_THRESHOLDS_BYTES,
-        |shown, e| match e.kind() {
-            std::io::ErrorKind::NotFound => path_not_found_shown(shown),
-            _ => Error::internal(format!("reading {shown}: {e}")),
-        },
-        |shown, len| {
-            invalid_arguments(format!("{shown} is too large ({len} bytes, max {MAX_THRESHOLDS_BYTES})"))
-        },
-    )?;
-    let cal: ThresholdCalibration = serde_json::from_slice(&bytes)
-        .map_err(|e| invalid_arguments(format!("{shown} is not valid ThresholdCalibration JSON: {e}")))?;
-    cal.validate().map_err(|e| invalid_arguments(format!("{shown}: {e}")))?;
-    Ok(cal)
-}
-
-fn val_diagnostics_out(d: ValDiagnostics) -> ValDiagnosticsOut {
-    let summary = map_fields!(d.summary => ValDiagnosticsSummaryOut {
-        num_truths, num_preds, tp, fp, fn_count, localization_errors,
-        class_confusions, duplicate_errors, background_fp, mean_f1, mean_tp_iou,
-    });
-    let worst_images = d
-        .worst_images
-        .into_iter()
-        .map(|w| {
-            map_fields!(w => ImageDiagnosticsOut {
-                image_index, image_id, num_truths, num_preds, tp, fp, fn_count,
-                localization_errors, class_confusions, duplicate_errors, background_fp, f1, mean_tp_iou,
-            })
-        })
-        .collect();
-    map_fields!(d => ValDiagnosticsOut { conf, tp_iou, bg_iou, images_diagnosed, failing_images; summary, worst_images })
 }
 
 /// Builds and validates optional SAHI tiling or TTA settings upfront before touching the store or proxy.
@@ -748,42 +723,6 @@ fn build_predict_options(
     let opts = PredictOptions { tta: tta_cfg, tile: tile_cfg };
     check_predict_options(&opts).map_err(to_invalid_args)?;
     Ok(opts)
-}
-
-/// Reads an image file for inference (non-empty, at most 64 MiB).
-fn read_image(path: &Path) -> Result<Vec<u8>, Error> {
-    let (_, bytes) = read_bounded_file(
-        path,
-        MAX_IMAGE_BYTES,
-        |shown, _| path_not_found_shown(shown),
-        |shown, _| payload_too_large(format!("{shown} is larger than 64 MiB")),
-    )?;
-    ensure(!bytes.is_empty(), "image must not be empty")?;
-    Ok(bytes)
-}
-
-/// Decodes standard base64 with an upfront encoded-length bound and exact decoded-length bound.
-pub(super) fn decode_bounded_base64(
-    raw: &str,
-    max: u64,
-    on_too_large: impl Fn() -> Error,
-    on_invalid: impl Fn(base64::DecodeError) -> Error,
-) -> Result<Vec<u8>, Error> {
-    let trimmed = raw.trim();
-    bail_if!(trimmed.len() as u64 > max.div_ceil(3) * 4, on_too_large());
-    let bytes = base64::engine::general_purpose::STANDARD.decode(trimmed).map_err(on_invalid)?;
-    bail_if!(bytes.len() as u64 > max, on_too_large());
-    Ok(bytes)
-}
-
-/// The bytes of an `image_base64`, refused as too large over `max` of them.
-pub(super) fn decode_image_base64(b64: &str, max: u64) -> Result<Vec<u8>, Error> {
-    decode_bounded_base64(
-        b64,
-        max,
-        || payload_too_large("image_base64 is larger than 64 MiB"),
-        |e| invalid_arguments(format!("image_base64 is not valid base64: {e}")),
-    )
 }
 
 #[cfg(test)]

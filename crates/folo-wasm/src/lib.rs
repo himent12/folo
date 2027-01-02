@@ -57,6 +57,39 @@ macro_rules! bail_if {
     };
 }
 
+/// Generates concise one-expression methods and functions while preserving docs and signatures.
+macro_rules! delegate_methods {
+    () => {};
+    (@gen [$($head:tt)*] [$($g:tt)*] > ($($args:tt)*) $(-> $ret:ty)? => $body:expr; $($rest:tt)*) => {
+        $($head)* < $($g)* > ($($args)*) $(-> $ret)? { $body }
+        delegate_methods!($($rest)*);
+    };
+    (@gen [$($head:tt)*] [$($g:tt)*] > ($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } $($rest:tt)*) => {
+        $($head)* < $($g)* > ($($args)*) $(-> $ret)? { $($body)* }
+        delegate_methods!($($rest)*);
+    };
+    (@gen [$($head:tt)*] [$($g:tt)*] >> ($($args:tt)*) $(-> $ret:ty)? => $body:expr; $($rest:tt)*) => {
+        $($head)* < $($g)* > > ($($args)*) $(-> $ret)? { $body }
+        delegate_methods!($($rest)*);
+    };
+    (@gen [$($head:tt)*] [$($g:tt)*] >> ($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } $($rest:tt)*) => {
+        $($head)* < $($g)* > > ($($args)*) $(-> $ret)? { $($body)* }
+        delegate_methods!($($rest)*);
+    };
+    (@gen [$($head:tt)*] [$($g:tt)*] $t:tt $($rest:tt)*) => {
+        delegate_methods!(@gen [$($head)*] [$($g)* $t] $($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis fn $name:ident < $($rest:tt)*) => { delegate_methods!(@gen [$(#[$m])* $vis fn $name] [] $($rest)*); };
+    ($(#[$m:meta])* $vis:vis fn $name:ident($($args:tt)*) $(-> $ret:ty)? => $body:expr; $($rest:tt)*) => {
+        $(#[$m])* $vis fn $name($($args)*) $(-> $ret)? { $body }
+        delegate_methods!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis fn $name:ident($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } $($rest:tt)*) => {
+        $(#[$m])* $vis fn $name($($args)*) $(-> $ret)? { $($body)* }
+        delegate_methods!($($rest)*);
+    };
+}
+
 pub mod detector;
 mod js_util;
 pub mod omni;
@@ -178,23 +211,22 @@ impl FoloDetector {
         options_: Option<JsValue>,
     ) -> Result<ParsedProfileCall, JsValue> {
         let Some(first) = image_or_opts.filter(|v| !v.is_undefined() && !v.is_null()) else {
-            if js_present(width.as_ref()).is_some() || js_present(height.as_ref()).is_some() {
-                return Err(js_err(
-                    "profile: width and height cannot be passed without an image (use profile(options) or profile(null, undefined, undefined, options))",
-                ));
-            }
-            let opts: ProfileOptions = parse_options(options_.as_ref())?;
-            return Ok((None, opts));
+            bail_if!(
+                js_present(width.as_ref()).is_some() || js_present(height.as_ref()).is_some(),
+                js_err(
+                    "profile: width and height cannot be passed without an image (use profile(options) or profile(null, undefined, undefined, options))"
+                )
+            );
+            return Ok((None, parse_options(options_.as_ref())?));
         };
         let has_tail = js_present(width.as_ref()).is_some()
             || js_present(height.as_ref()).is_some()
             || js_present(options_.as_ref()).is_some();
         if !has_tail && !is_image_arg(&first)? {
-            let opts: ProfileOptions = parse_options(Some(&first))?;
-            return Ok((None, opts));
+            return Ok((None, parse_options(Some(&first))?));
         }
-        let call = ImageCall { image: first, width, height, options: options_ };
-        let (rgba, w, h, opts) = call.read("profile", &self.pool)?;
+        let (rgba, w, h, opts) =
+            ImageCall { image: first, width, height, options: options_ }.read("profile", &self.pool)?;
         Ok((Some((rgba, w, h)), opts))
     }
 }

@@ -21,8 +21,8 @@ use crate::error::{Error, Result};
 use crate::runs::{TrainingQueue, now, run_files};
 use crate::store::{SseFrame, check_run_name, default_run_name_for_arch, weak_status_resync};
 use crate::util::{
-    delegate_methods, fnv1a, lock_m, read_json, read_rw, remove_dir_if_exists, sort_newest, trimmed,
-    unique_id, unix_now, write_pretty, write_pretty_warn, write_rw,
+    fnv1a, lock_m, read_json, read_rw, remove_dir_if_exists, sort_newest, trimmed, unique_id, unix_now,
+    write_pretty, write_pretty_warn, write_rw,
 };
 
 use super::base_models::ResolvedBaseModel;
@@ -30,8 +30,8 @@ use super::envs::RlEnvs;
 use super::policies::{PolicyPin, RlPolicies};
 use super::train_exec::{EVAL_EPISODES_PER_ENV, execute_rl_run, round_omni_dim};
 use super::{
-    RlRunSseSubscription, err_invalid_config, err_run_active, err_run_not_active, err_run_not_found,
-    rl_status_to_run_status, to_data_action_space,
+    LATENT_WORLD_ERR, RlRunSseSubscription, err_invalid_config, err_run_active, err_run_not_active,
+    err_run_not_found, rl_status_to_run_status, to_data_action_space,
 };
 
 const EVENT_BUFFER: usize = 1024;
@@ -49,19 +49,9 @@ struct RunState {
 }
 
 impl RunState {
-    fn update_return(&mut self, mean: f32) {
-        if mean.is_finite() {
-            self.run.mean_return = Some(mean);
-            self.run.best_return = Some(self.run.best_return.map_or(mean, |best| best.max(mean)));
-        }
-    }
-
-    fn metrics(&self, id: &str) -> RlRunMetrics {
-        RlRunMetrics {
-            run_id: id.to_string(),
-            iterations: self.iterations.clone(),
-            env_scores: self.run.env_scores.clone(),
-        }
+    crate::util::delegate_methods! {
+        fn update_return(&mut self, mean: f32) { if mean.is_finite() { self.run.mean_return = Some(mean); self.run.best_return = Some(self.run.best_return.map_or(mean, |best| best.max(mean))); } }
+        fn metrics(&self, id: &str) -> RlRunMetrics => RlRunMetrics { run_id: id.to_string(), iterations: self.iterations.clone(), env_scores: self.run.env_scores.clone() };
     }
 }
 
@@ -75,25 +65,10 @@ pub struct RlRunEntry {
 }
 
 impl RlRunEntry {
-    fn new(
-        id: String,
-        dir: PathBuf,
-        run: RlRun,
-        iterations: Vec<RlRunIteration>,
-        pin: Option<PolicyPin>,
-    ) -> Self {
-        let (sse_tx, _) = broadcast::channel(EVENT_BUFFER);
-        Self {
-            id,
-            dir,
-            state: Mutex::new(RunState { run, iterations, claimed: false, deleted: false, pin }),
-            sse_tx,
-            stop: Arc::new(AtomicBool::new(false)),
-        }
-    }
-
-    delegate_methods! {
+    crate::util::delegate_methods! {
+        fn new(id: String, dir: PathBuf, run: RlRun, iterations: Vec<RlRunIteration>, pin: Option<PolicyPin>) -> Self { let (sse_tx, _) = broadcast::channel(EVENT_BUFFER); Self { id, dir, state: Mutex::new(RunState { run, iterations, claimed: false, deleted: false, pin }), sse_tx, stop: Arc::new(AtomicBool::new(false)) } }
         fn lock(&self) -> MutexGuard<'_, RunState> => lock_m(&self.state);
+        fn lock_live(&self) -> Result<MutexGuard<'_, RunState>> { let st = self.lock(); if st.deleted { Err(err_run_not_found(&self.id)) } else { Ok(st) } }
         pub(crate) fn id(&self) -> &str => &self.id;
         pub(crate) fn dir(&self) -> &Path => &self.dir;
         pub(crate) fn stop_flag(&self) -> Arc<AtomicBool> => self.stop.clone();
@@ -105,22 +80,9 @@ impl RlRunEntry {
         fn persist_run_checked(&self, st: &RunState) -> Result<()> => write_pretty(&self.dir.join("run.json"), &st.run);
         fn persist_run(&self, st: &RunState) => write_pretty_warn(&self.dir.join("run.json"), &st.run);
         fn persist_metrics(&self, st: &RunState) => write_pretty_warn(&self.dir.join("metrics.json"), &st.metrics(&self.id));
-    }
-
-    fn lock_live(&self) -> Result<MutexGuard<'_, RunState>> {
-        let st = self.lock();
-        if st.deleted { Err(err_run_not_found(&self.id)) } else { Ok(st) }
-    }
-
-    pub(crate) fn mark_running(&self) {
-        let ev = {
-            let mut st = self.lock();
-            st.run.status = RlRunStatus::Running;
-            st.run.started.get_or_insert_with(now);
-            self.persist_run(&st);
-            Self::status_event(&st.run)
-        };
-        self.broadcast(&RlEvent::Status(ev));
+        pub(crate) fn mark_running(&self) { let ev = { let mut st = self.lock(); st.run.status = RlRunStatus::Running; st.run.started.get_or_insert_with(now); self.persist_run(&st); Self::status_event(&st.run) }; self.broadcast(&RlEvent::Status(ev)); }
+        pub(crate) fn finish_done(&self, policy_id: Option<String>) { let mut st = self.lock(); st.run.policy_id = policy_id.clone(); let done = RlRunDone { mean_return: st.run.mean_return, best_return: st.run.best_return, policy_id }; self.finish(st, RlRunStatus::Done, RlRunPhase::Done, RlEvent::Done(done), |_| ()); }
+        pub(crate) fn finish_failed(&self, error: String) { let mut st = self.lock(); st.run.error = Some(error.clone()); self.finish(st, RlRunStatus::Failed, RlRunPhase::Failed, RlEvent::Failed(RunFailed { error }), |_| ()); }
     }
 
     pub(crate) fn set_phase(
@@ -166,25 +128,6 @@ impl RlRunEntry {
             self.persist_run(&st);
         }
         self.broadcast(&RlEvent::EnvEval(RlEnvEvalEvent { iteration, scores }));
-    }
-
-    pub(crate) fn finish_done(&self, policy_id: Option<String>) {
-        let mut st = self.lock();
-        st.run.policy_id = policy_id.clone();
-        let done = RlRunDone { mean_return: st.run.mean_return, best_return: st.run.best_return, policy_id };
-        self.finish(st, RlRunStatus::Done, RlRunPhase::Done, RlEvent::Done(done), |_| ());
-    }
-
-    pub(crate) fn finish_failed(&self, error: String) {
-        let mut st = self.lock();
-        st.run.error = Some(error.clone());
-        self.finish(
-            st,
-            RlRunStatus::Failed,
-            RlRunPhase::Failed,
-            RlEvent::Failed(RunFailed { error }),
-            |_| (),
-        );
     }
 
     fn stop_locked<T>(&self, st: MutexGuard<'_, RunState>, snapshot: impl FnOnce(&RlRun) -> T) -> T {
@@ -264,20 +207,21 @@ impl RlRuns {
         })
     }
 
-    delegate_methods! {
+    crate::util::delegate_methods! {
         pub(crate) fn set_default_device(&self, device: &str) => *write_rw(&self.default_device) = device.to_string();
         fn get_entry(&self, id: &str) -> Result<Arc<RlRunEntry>> => read_rw(&self.list).iter().find(|e| e.id == id).cloned().ok_or_else(|| err_run_not_found(id));
         /// Returns one RL run by id.
         pub fn get_run(&self, id: &str) -> Result<RlRun> => Ok(self.get_entry(id)?.lock_live()?.run.clone());
         /// Returns per-iteration metric history and latest per-env evaluation scores.
         pub fn metrics(&self, id: &str) -> Result<RlRunMetrics> => Ok(self.get_entry(id)?.lock_live()?.metrics(id));
-    }
-
-    /// Lists all RL runs, newest first.
-    pub fn list(&self) -> Vec<RlRun> {
-        let mut runs: Vec<RlRun> = read_rw(&self.list).iter().map(|e| e.run()).collect();
-        sort_newest(&mut runs, |r| (&r.created, &r.id));
-        runs
+        /// Lists all RL runs, newest first.
+        pub fn list(&self) -> Vec<RlRun> { let mut runs: Vec<RlRun> = read_rw(&self.list).iter().map(|e| e.run()).collect(); sort_newest(&mut runs, |r| (&r.created, &r.id)); runs }
+        /// Requests a stop on a queued or running RL run.
+        pub fn stop(&self, id: &str) -> Result<RlRun> { let e = self.get_entry(id)?; let st = e.lock_live()?; match st.run.status { RlRunStatus::Queued if !st.claimed => { self.queue.lock().runs.retain(|x| x.entry.id != id); Ok(e.stop_locked(st, Clone::clone)) } RlRunStatus::Queued | RlRunStatus::Running => { e.stop.store(true, Ordering::Release); Ok(st.run.clone()) } s => Err(err_run_not_active(id, s.as_str())) } }
+        /// Deletes a finished RL run (`409 run_active` while active).
+        pub fn delete(&self, id: &str) -> Result<()> { let e = self.get_entry(id)?; { let mut st = e.lock_live()?; bail_if!(!st.run.status.is_terminal() || st.claimed, err_run_active(id)); remove_dir_if_exists(&e.dir)?; st.deleted = true; } write_rw(&self.list).retain(|x| x.id != id); Ok(()) }
+        /// Subscribes to an RL run's live SSE events with an initial status frame and atomic lag resync.
+        pub fn subscribe_sse(&self, id: &str) -> Result<RlRunSseSubscription> { let e = self.get_entry(id)?; let (initial, stream) = { let st = e.lock_live()?; (SseFrame::rl(&RlEvent::Status(RlRunEntry::status_event(&st.run))), e.sse_tx.subscribe()) }; let resync = weak_status_resync(&e, |entry| { let st = entry.lock(); (!st.deleted).then(|| (RlRunEntry::status_event(&st.run), entry.sse_tx.subscribe())) }); Ok(RlRunSseSubscription { initial, stream, resync: Some(resync) }) }
     }
 
     /// Validates, persists, and enqueues a new RL training run.
@@ -310,14 +254,11 @@ impl RlRuns {
             |eid| self.envs.get(eid),
             |id, first| format!("'{id}' differs from '{first}'"),
         )?;
-        if base.model.kind == RlBaseModelKind::World
-            && let Ok(wmeta) = inspect_world_meta(&base.path)
-            && wmeta.model.latent_space
-        {
-            return Err(err_invalid_config(
-                "latent world models require an Omni checkpoint + VAE; register a pixel world model or an Omni model + VAE",
-            ));
-        }
+        bail_if!(
+            base.model.kind == RlBaseModelKind::World
+                && inspect_world_meta(&base.path).is_ok_and(|w| w.model.latent_space),
+            err_invalid_config(LATENT_WORLD_ERR)
+        );
 
         // Pin server-managed source policies before checking files on disk so a concurrent delete
         // cannot remove the `.folo` policy or its owned `.omni.folo` backbone while queued or running.
@@ -418,50 +359,6 @@ impl RlRuns {
         Ok(out)
     }
 
-    /// Requests a stop on a queued or running RL run.
-    pub fn stop(&self, id: &str) -> Result<RlRun> {
-        let e = self.get_entry(id)?;
-        let st = e.lock_live()?;
-        match st.run.status {
-            RlRunStatus::Queued if !st.claimed => {
-                self.queue.lock().runs.retain(|x| x.entry.id != id);
-                Ok(e.stop_locked(st, Clone::clone))
-            }
-            RlRunStatus::Queued | RlRunStatus::Running => {
-                e.stop.store(true, Ordering::Release);
-                Ok(st.run.clone())
-            }
-            s => Err(err_run_not_active(id, s.as_str())),
-        }
-    }
-
-    /// Deletes a finished RL run (`409 run_active` while active).
-    pub fn delete(&self, id: &str) -> Result<()> {
-        let e = self.get_entry(id)?;
-        {
-            let mut st = e.lock_live()?;
-            bail_if!(!st.run.status.is_terminal() || st.claimed, err_run_active(id));
-            remove_dir_if_exists(&e.dir)?;
-            st.deleted = true;
-        }
-        write_rw(&self.list).retain(|x| x.id != id);
-        Ok(())
-    }
-
-    /// Subscribes to an RL run's live SSE events with an initial status frame and atomic lag resync.
-    pub fn subscribe_sse(&self, id: &str) -> Result<RlRunSseSubscription> {
-        let e = self.get_entry(id)?;
-        let (initial, stream) = {
-            let st = e.lock_live()?;
-            (SseFrame::rl(&RlEvent::Status(RlRunEntry::status_event(&st.run))), e.sse_tx.subscribe())
-        };
-        let resync = weak_status_resync(&e, |entry| {
-            let st = entry.lock();
-            (!st.deleted).then(|| (RlRunEntry::status_event(&st.run), entry.sse_tx.subscribe()))
-        });
-        Ok(RlRunSseSubscription { initial, stream, resync: Some(resync) })
-    }
-
     /// Stops queued and active RL runs cleanly on shutdown.
     pub fn shutdown(&self, wait: Option<Duration>) {
         for item in self.queue.close() {
@@ -507,49 +404,14 @@ impl RlRuns {
     }
 }
 
-/// Target operating frame layout `([op_w, op_h], channels)` that `OmniRlTrainer` retains in `f32`.
-pub(crate) fn target_replay_frame_spec(base: &ResolvedBaseModel, first_env_res: [u32; 2]) -> ([u32; 2], u32) {
-    let rounded = |size: [u32; 2]| (size.map(|d| round_omni_dim(d) as u32), 3);
-    let path = match base.model.kind {
-        RlBaseModelKind::Omni => Some(base.path.as_path()),
-        RlBaseModelKind::OmniRl => base.parent_omni_path.as_deref(),
-        RlBaseModelKind::World => {
-            let size = inspect_world_meta(&base.path).map_or(base.model.resolution, |m| m.model.image_size);
-            return rounded(size);
-        }
-        RlBaseModelKind::Detect => return rounded(first_env_res),
-    };
-    path.and_then(|p| inspect_omni_meta(p).ok())
-        .map(|m| (m.model.operating_size().map(|d| d as u32), m.model.latent_channels as u32))
-        .unwrap_or((base.model.resolution, 3))
-}
-
-/// Total episodes stored per environment across initial collection, Dyna online rounds, and evaluation.
-pub(crate) fn planned_episodes_per_env(config: &RlRunConfig) -> Option<u32> {
-    let dyna = config.dyna_rounds.min(config.iterations).saturating_sub(1);
-    config.episodes_per_env.checked_add(dyna)?.checked_add(EVAL_EPISODES_PER_ENV as u32)
-}
-
-/// Computes the worst-case retained replay frame byte footprint for one environment using checked
-/// arithmetic: `total_episodes * (effective_collect_steps(max_steps) + 1) * max(f32_codec_bytes, u8_rgb_bytes)`.
-pub(crate) fn env_replay_bytes(
-    total_episodes: u32,
-    max_steps: u32,
-    env_resolution: [u32; 2],
-    target_op_resolution: [u32; 2],
-    target_channels: u32,
-) -> Option<u64> {
-    let steps = super::train_exec::effective_collect_steps(max_steps);
-    let frames = u64::from(steps).checked_add(1)?;
-    let retained_frame = u64::from(target_op_resolution[0])
-        .checked_mul(u64::from(target_op_resolution[1]))?
-        .checked_mul(u64::from(target_channels))?
-        .checked_mul(std::mem::size_of::<f32>() as u64)?;
-    let capture_frame = u64::from(env_resolution[0].max(target_op_resolution[0]))
-        .checked_mul(u64::from(env_resolution[1].max(target_op_resolution[1])))?
-        .checked_mul(3)?;
-    let frame_bytes = retained_frame.max(capture_frame);
-    u64::from(total_episodes).checked_mul(frames)?.checked_mul(frame_bytes)
+crate::util::delegate_methods! {
+    /// Target operating frame layout `([op_w, op_h], channels)` that `OmniRlTrainer` retains in `f32`.
+    pub(crate) fn target_replay_frame_spec(base: &ResolvedBaseModel, first_env_res: [u32; 2]) -> ([u32; 2], u32) { let rounded = |size: [u32; 2]| (size.map(|d| round_omni_dim(d) as u32), 3); let path = match base.model.kind { RlBaseModelKind::Omni => Some(base.path.as_path()), RlBaseModelKind::OmniRl => base.parent_omni_path.as_deref(), RlBaseModelKind::World => return rounded(inspect_world_meta(&base.path).map_or(base.model.resolution, |m| m.model.image_size)), RlBaseModelKind::Detect => return rounded(first_env_res) }; path.and_then(|p| inspect_omni_meta(p).ok()).map(|m| (m.model.operating_size().map(|d| d as u32), m.model.latent_channels as u32)).unwrap_or((base.model.resolution, 3)) }
+    /// Total episodes stored per environment across initial collection, Dyna online rounds, and evaluation.
+    pub(crate) fn planned_episodes_per_env(config: &RlRunConfig) -> Option<u32> { let dyna = config.dyna_rounds.min(config.iterations).saturating_sub(1); config.episodes_per_env.checked_add(dyna)?.checked_add(EVAL_EPISODES_PER_ENV as u32) }
+    /// Computes the worst-case retained replay frame byte footprint for one environment using checked
+    /// arithmetic: `total_episodes * (effective_collect_steps(max_steps) + 1) * max(f32_codec_bytes, u8_rgb_bytes)`.
+    pub(crate) fn env_replay_bytes(total_episodes: u32, max_steps: u32, env_resolution: [u32; 2], target_op_resolution: [u32; 2], target_channels: u32) -> Option<u64> { let frames = u64::from(super::train_exec::effective_collect_steps(max_steps)).checked_add(1)?; let retained_frame = u64::from(target_op_resolution[0]).checked_mul(u64::from(target_op_resolution[1]))?.checked_mul(u64::from(target_channels))?.checked_mul(std::mem::size_of::<f32>() as u64)?; let capture_frame = u64::from(env_resolution[0].max(target_op_resolution[0])).checked_mul(u64::from(env_resolution[1].max(target_op_resolution[1])))?.checked_mul(3)?; u64::from(total_episodes).checked_mul(frames)?.checked_mul(retained_frame.max(capture_frame)) }
 }
 
 /// Validates static numeric bounds of an [`RlRunConfig`].
@@ -565,25 +427,26 @@ pub fn validate_rl_run_config(c: &RlRunConfig) -> Result<()> {
     );
     let mut seen_envs = HashSet::with_capacity(c.env_ids.len());
     for env_id in &c.env_ids {
-        if !seen_envs.insert(env_id.as_str()) {
-            return Err(err_invalid_config(format!("duplicate env_id '{env_id}'")));
-        }
+        bail_if!(
+            !seen_envs.insert(env_id.as_str()),
+            err_invalid_config(format!("duplicate env_id '{env_id}'"))
+        );
     }
-    let checks = [
+    for (ok, field, why) in [
         ((1..=10_000).contains(&c.iterations), "iterations", "must be in 1..=10000"),
         ((1..=500).contains(&c.episodes_per_env), "episodes_per_env", "must be in 1..=500"),
         ((1..=100).contains(&c.dyna_rounds), "dyna_rounds", "must be in 1..=100"),
         ((1..=64).contains(&c.horizon), "horizon", "must be in 1..=64"),
         ((1..=512).contains(&c.batch_size), "batch_size", "must be in 1..=512"),
         ((0..=100).contains(&c.adapt_epochs), "adapt_epochs", "must be in 0..=100"),
-    ];
-    for (ok, field, why) in checks {
+    ] {
         bail_if!(!ok, err_invalid_config(format!("{field}: {why}")));
     }
     let gpu_ord = c.device.strip_prefix("gpu:").and_then(|n| n.parse::<u32>().ok());
-    if !c.device.is_empty() && c.device != "auto" && c.device != "cpu" && gpu_ord.is_none() {
-        return Err(err_invalid_config("device: must be `auto`, `cpu`, or `gpu:<n>`"));
-    }
+    bail_if!(
+        !c.device.is_empty() && c.device != "auto" && c.device != "cpu" && gpu_ord.is_none(),
+        err_invalid_config("device: must be `auto`, `cpu`, or `gpu:<n>`")
+    );
     Ok(())
 }
 
@@ -615,11 +478,12 @@ pub(crate) fn validate_run_envs_and_space(
     let env_space = shared_space.expect("env_ids validated non-empty");
     if let Some(base_sp) = base_space {
         let base_data_sp = to_data_action_space(base_sp)?;
-        if base_data_sp != env_space {
-            return Err(err_invalid_config(format!(
+        bail_if!(
+            base_data_sp != env_space,
+            err_invalid_config(format!(
                 "base model '{base_id}' action space ({base_data_sp:?}) does not match selected environment action space ({env_space:?})"
-            )));
-        }
+            ))
+        );
     }
     Ok((envs, env_space))
 }
@@ -684,32 +548,29 @@ mod tests {
     }
 
     #[test]
-    fn validate_config_rejects_duplicate_and_excess_env_ids() {
-        let dup = validate_rl_run_config(&base_cfg(vec!["builtin:arena".into(), "builtin:arena".into()]))
-            .unwrap_err();
-        assert_eq!(dup.body.code, "invalid_config");
-        assert!(dup.body.message.contains("duplicate env_id"), "{}", dup.body.message);
-
-        let too_many =
-            validate_rl_run_config(&base_cfg((0..=MAX_RL_RUN_ENVS).map(|i| format!("rlenv_{i}")).collect()))
-                .unwrap_err();
-        assert_eq!(too_many.body.code, "invalid_config");
-        assert!(too_many.body.message.contains("at most 12"), "{}", too_many.body.message);
-    }
-
-    #[test]
-    fn env_replay_bytes_uses_checked_arithmetic_f32_layout_and_collect_step_cap() {
-        // 128-step env is capped at MAX_COLLECT_STEPS (64) -> 65 frames, f32 pixel layout (3 * 4 = 12 B/px).
-        assert_eq!(env_replay_bytes(2, 128, [64, 64], [64, 64], 3), Some(2 * 65 * 64 * 64 * 3 * 4));
-        // A 2048-step env shares the same 64-step collection cap and is not falsely rejected.
-        assert_eq!(env_replay_bytes(2, 2048, [64, 64], [64, 64], 3), Some(2 * 65 * 64 * 64 * 3 * 4));
-        assert_eq!(env_replay_bytes(u32::MAX, u32::MAX, [u32::MAX, u32::MAX], [u32::MAX, u32::MAX], 3), None);
-
-        // 128x128 pixel Omni with 1 initial + 77 Dyna + 2 eval = 80 episodes exceeds 256 MiB in f32 (~975 MiB).
-        let mut dyna_cfg = base_cfg(vec!["builtin:arena".into()]);
-        dyna_cfg.episodes_per_env = 1;
-        dyna_cfg.dyna_rounds = 78;
-        dyna_cfg.iterations = 78;
+    fn validate_config_and_replay_byte_budget() {
+        for (ids, needle) in [
+            (vec!["builtin:arena".into(), "builtin:arena".into()], "duplicate env_id"),
+            ((0..=MAX_RL_RUN_ENVS).map(|i| format!("rlenv_{i}")).collect(), "at most 12"),
+        ] {
+            let err = validate_rl_run_config(&base_cfg(ids)).unwrap_err();
+            assert!(err.body.code == "invalid_config" && err.body.message.contains(needle), "{err}");
+        }
+        let want = Some(2 * 65 * 64 * 64 * 3 * 4);
+        assert_eq!(
+            (
+                env_replay_bytes(2, 128, [64, 64], [64, 64], 3),
+                env_replay_bytes(2, 2048, [64, 64], [64, 64], 3),
+                env_replay_bytes(u32::MAX, u32::MAX, [u32::MAX, u32::MAX], [u32::MAX, u32::MAX], 3),
+            ),
+            (want, want, None)
+        );
+        let dyna_cfg = RlRunConfig {
+            episodes_per_env: 1,
+            dyna_rounds: 78,
+            iterations: 78,
+            ..base_cfg(vec!["builtin:arena".into()])
+        };
         assert_eq!(planned_episodes_per_env(&dyna_cfg), Some(80));
         assert!(env_replay_bytes(80, 64, [128, 128], [128, 128], 3).unwrap() > MAX_RL_REPLAY_BYTES);
     }

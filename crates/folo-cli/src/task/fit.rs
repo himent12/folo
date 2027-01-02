@@ -90,23 +90,13 @@ impl<T: Serialize + DeserializeOwned> Settings<T> {
     }
 }
 
-/// The three gains of `--hsv`.
-pub(super) fn hsv(args: &TrainArgs) -> Result<[f32; 3], CliError> {
-    args.hsv.as_slice().try_into().map_err(|_| {
-        usage_err(format!("--hsv takes three gains h,s,v (e.g. 0.015,0.7,0.4), got {}", args.hsv.len()))
-    })
-}
-
-/// The error of a dataset or a loader's settings, for `map_err` in `folo <command>`.
-pub(super) fn data_error(command: &str) -> impl Fn(DataError) -> CliError + '_ {
-    move |e| {
-        let e = match e {
-            // The loaders check the augmentation, which is a setting of the run and no part of the dataset.
-            DataError::Config(reason) => folo_vision::Error::Config(reason),
-            e => e.into(),
-        };
-        engine_error(command, e)
-    }
+delegate_methods! {
+    /// The three gains of `--hsv`.
+    pub(super) fn hsv(args: &TrainArgs) -> Result<[f32; 3], CliError> { args.hsv.as_slice().try_into().map_err(|_| usage_err(format!("--hsv takes three gains h,s,v (e.g. 0.015,0.7,0.4), got {}", args.hsv.len()))) }
+    /// The error of a dataset or a loader's settings, for `map_err` in `folo <command>`.
+    pub(super) fn data_error(command: &str) -> impl Fn(DataError) -> CliError + '_ { move |e| engine_error(command, match e { DataError::Config(reason) => folo_vision::Error::Config(reason), e => e.into() }) }
+    /// Images of `size` by `size` pixels as the input of a model on `device`.
+    pub(super) fn input(images: &[Image], size: u32, device: Device) -> folo_vision::Result<Tensor> { let side = size as usize; let planes: Vec<f32> = images.iter().flat_map(image_to_chw).collect(); Ok(Tensor::from_vec(planes, [images.len(), 3, side, side])?.to_device(device)?) }
 }
 
 /// Learns from the batches of an epoch with `step`, which returns the images of a batch and its loss terms. Returns the
@@ -126,13 +116,6 @@ pub(super) fn mean_losses<B, const N: usize>(
         }
     }
     Ok(Some(sums.map(|sum| (sum / images.max(1) as f64) as f32)))
-}
-
-/// Images of `size` by `size` pixels as the input of a model on `device`.
-pub(super) fn input(images: &[Image], size: u32, device: Device) -> folo_vision::Result<Tensor> {
-    let side = size as usize;
-    let planes: Vec<f32> = images.iter().flat_map(image_to_chw).collect();
-    Ok(Tensor::from_vec(planes, [images.len(), 3, side, side])?.to_device(device)?)
 }
 
 #[cfg(test)]

@@ -15,33 +15,17 @@ use folo_test_support::ChildGuard;
 
 use crate::{Error, ErrorKind, LaunchSpec, Values};
 
-/// Builds [`Values`] from `(key, value)` pairs.
-pub fn values(pairs: &[(&str, &str)]) -> Values {
-    Values::from(pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<BTreeMap<_, _>>())
-}
-
-/// Builds an `authorized_user` ADC JSON payload for tests.
-pub fn adc_json(client_id: &str, client_secret: &str, refresh: &str, extra: &str) -> String {
-    format!(
-        r#"{{"type":"authorized_user","client_id":"{client_id}","client_secret":"{client_secret}","refresh_token":"{refresh}"{extra}}}"#
-    )
-}
-
-/// Scripted OAuth2 token response for `token`.
-pub fn oauth_ok(token: &str) -> Answer {
-    Answer::json(200, format!(r#"{{"access_token":"{token}","expires_in":3600}}"#))
-}
-
-/// Builds a [`LaunchSpec`] for provider unit tests.
-pub fn launch_spec(name: &str, offer_id: &str, disk_gb: u32, token: &str, base_url: &str) -> LaunchSpec {
-    LaunchSpec {
-        name: name.into(),
-        offer_id: offer_id.into(),
-        disk_gb,
-        token: token.into(),
-        lifetime_s: 3600,
-        worker_base_url: base_url.into(),
-    }
+delegate_methods! {
+    /// Builds [`Values`] from `(key, value)` pairs.
+    pub fn values(pairs: &[(&str, &str)]) -> Values => Values::from(pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<BTreeMap<_, _>>());
+    /// Builds an `authorized_user` ADC JSON payload for tests.
+    pub fn adc_json(client_id: &str, client_secret: &str, refresh: &str, extra: &str) -> String => format!(r#"{{"type":"authorized_user","client_id":"{client_id}","client_secret":"{client_secret}","refresh_token":"{refresh}"{extra}}}"#);
+    /// Scripted OAuth2 token response for `token`.
+    pub fn oauth_ok(token: &str) -> Answer => Answer::json(200, format!(r#"{{"access_token":"{token}","expires_in":3600}}"#));
+    /// Builds a [`LaunchSpec`] for provider unit tests.
+    pub fn launch_spec(name: &str, offer_id: &str, disk_gb: u32, token: &str, base_url: &str) -> LaunchSpec => LaunchSpec { name: name.into(), offer_id: offer_id.into(), disk_gb, token: token.into(), lifetime_s: 3600, worker_base_url: base_url.into() };
+    /// `s` with every character as a JSON `\uXXXX` escape: the same string to a JSON reader, other bytes.
+    pub fn escaped(s: &str) -> String => s.chars().map(|c| format!("\\u{:04x}", c as u32)).collect();
 }
 
 /// Asserts `e` has `kind`, contains `part`, and leaks none of `secrets` in `message` or `{e:?}`.
@@ -52,11 +36,6 @@ pub fn assert_error(e: &Error, kind: ErrorKind, part: &str, secrets: &[&str]) {
     for s in secrets {
         assert!(!e.message.contains(s) && !dbg.contains(s), "leaked secret in {dbg}");
     }
-}
-
-/// `s` with every character as a JSON `\uXXXX` escape: the same string to a JSON reader, other bytes.
-pub fn escaped(s: &str) -> String {
-    s.chars().map(|c| format!("\\u{:04x}", c as u32)).collect()
 }
 
 /// One scripted answer.
@@ -96,12 +75,9 @@ pub struct Request {
 }
 
 impl Request {
-    pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
-    }
-
-    pub fn json(&self) -> serde_json::Value {
-        serde_json::from_slice(&self.body).unwrap()
+    delegate_methods! {
+        pub fn header(&self, name: &str) -> Option<&str> => self.headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str());
+        pub fn json(&self) -> serde_json::Value => serde_json::from_slice(&self.body).unwrap();
     }
 }
 
@@ -179,16 +155,10 @@ impl Fixture {
         Fixture { addr, requests, stop, thread: Some(thread) }
     }
 
-    pub fn base(&self) -> String {
-        format!("http://{}", self.addr)
-    }
-
-    pub fn url(&self, path: &str) -> String {
-        format!("{}{path}", self.base())
-    }
-
-    pub fn requests(&self) -> Vec<Request> {
-        self.requests.lock().unwrap().clone()
+    delegate_methods! {
+        pub fn base(&self) -> String => format!("http://{}", self.addr);
+        pub fn url(&self, path: &str) -> String => format!("{}{path}", self.base());
+        pub fn requests(&self) -> Vec<Request> => self.requests.lock().unwrap().clone();
     }
 }
 

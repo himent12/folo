@@ -21,38 +21,18 @@ pub(crate) const ENVELOPE_BYTES: usize = 256;
 pub(crate) struct Json(Vec<u8>);
 
 impl Json {
-    pub(crate) fn with_capacity(bytes: usize) -> Self {
-        Self(Vec::with_capacity(bytes))
-    }
-
-    pub(crate) fn finish(self) -> FfiResult<CString> {
-        make_cstring(self.0)
-    }
-
-    pub(crate) fn text(&mut self, text: &str) {
-        self.0.extend_from_slice(text.as_bytes());
-    }
-
-    /// Appends `key` (with its quotes, colon and any punctuation before it), then `value` as `serde_json` writes it.
-    #[inline]
-    pub(crate) fn field(&mut self, key: &str, value: &(impl Serialize + ?Sized)) -> FfiResult<()> {
-        self.text(key);
-        serde_json::to_writer(&mut self.0, value).map_err(json_error)
-    }
-
-    /// Appends `items`, separated by commas.
-    pub(crate) fn list<T>(
-        &mut self,
-        items: impl IntoIterator<Item = T>,
-        mut write: impl FnMut(&mut Self, T) -> FfiResult<()>,
-    ) -> FfiResult<()> {
-        for (i, item) in items.into_iter().enumerate() {
-            if i > 0 {
-                self.text(",");
-            }
-            write(self, item)?;
-        }
-        Ok(())
+    crate::error::delegate_methods! {
+        /// Allocates a JSON buffer with capacity `bytes`.
+        pub(crate) fn with_capacity(bytes: usize) -> Self => Self(Vec::with_capacity(bytes));
+        /// Converts the buffer into an owned `CString`.
+        pub(crate) fn finish(self) -> FfiResult<CString> => make_cstring(self.0);
+        /// Appends raw UTF-8 text to the JSON buffer.
+        pub(crate) fn text(&mut self, text: &str) => self.0.extend_from_slice(text.as_bytes());
+        /// Appends `key` (with its quotes, colon and any punctuation before it), then `value` as `serde_json` writes it.
+        #[inline]
+        pub(crate) fn field(&mut self, key: &str, value: &(impl Serialize + ?Sized)) -> FfiResult<()> { self.text(key); serde_json::to_writer(&mut self.0, value).map_err(json_error) }
+        /// Appends `items`, separated by commas.
+        pub(crate) fn list<T>(&mut self, items: impl IntoIterator<Item = T>, mut write: impl FnMut(&mut Self, T) -> FfiResult<()>) -> FfiResult<()> { for (i, item) in items.into_iter().enumerate() { if i > 0 { self.text(","); } write(self, item)?; } Ok(()) }
     }
 }
 
@@ -82,54 +62,14 @@ impl MetadataJson {
     }
 }
 
-/// Opens an object with a class, its name and its score.
-pub(crate) fn write_class(out: &mut Json, class: u32, score: f32, classes: &[String]) -> FfiResult<()> {
-    out.field("{\"class\":", &class)?;
-    match classes.get(class as usize) {
-        Some(name) => out.field(",\"name\":", name)?,
-        None => out.field(",\"name\":", &format_args!("class{class}"))?,
-    }
-    out.field(",\"score\":", &score)
-}
-
-/// Appends the fields of a box, up to but without the closing brace.
-pub(crate) fn write_box(out: &mut Json, d: &Detection, classes: &[String]) -> FfiResult<()> {
-    write_class(out, d.class, d.score, classes)?;
-    out.field(",\"x1\":", &d.bbox.x1)?;
-    out.field(",\"y1\":", &d.bbox.y1)?;
-    out.field(",\"x2\":", &d.bbox.x2)?;
-    out.field(",\"y2\":", &d.bbox.y2)
-}
-
-fn write_prediction(
-    out: &mut Json,
-    pred: &Prediction,
-    classes: &[String],
-    metadata: &MetadataJson,
-) -> FfiResult<()> {
-    out.field("{\"image\":", &ImageSize { width: pred.width, height: pred.height })?;
-    out.text(",\"boxes\":[");
-    out.list(&pred.detections, |out, d| {
-        write_box(out, d, classes)?;
-        out.text("}");
-        Ok(())
-    })?;
-    out.field("],\"timing\":", &pred.timing.to_api())?;
-    out.text(",");
-    out.text(&metadata.0);
-    out.text("}");
-    Ok(())
-}
-
-/// The JSON of one prediction.
-pub(crate) fn prediction_json(
-    pred: &Prediction,
-    classes: &[String],
-    metadata: &MetadataJson,
-) -> FfiResult<CString> {
-    let mut out = Json::with_capacity(metadata.prediction_bytes(pred));
-    write_prediction(&mut out, pred, classes, metadata)?;
-    out.finish()
+crate::error::delegate_methods! {
+    /// Opens an object with a class, its name and its score.
+    pub(crate) fn write_class(out: &mut Json, class: u32, score: f32, classes: &[String]) -> FfiResult<()> { out.field("{\"class\":", &class)?; match classes.get(class as usize) { Some(name) => out.field(",\"name\":", name)?, None => out.field(",\"name\":", &format_args!("class{class}"))? } out.field(",\"score\":", &score) }
+    /// Appends the fields of a box, up to but without the closing brace.
+    pub(crate) fn write_box(out: &mut Json, d: &Detection, classes: &[String]) -> FfiResult<()> { write_class(out, d.class, d.score, classes)?; out.field(",\"x1\":", &d.bbox.x1)?; out.field(",\"y1\":", &d.bbox.y1)?; out.field(",\"x2\":", &d.bbox.x2)?; out.field(",\"y2\":", &d.bbox.y2) }
+    fn write_prediction(out: &mut Json, pred: &Prediction, classes: &[String], metadata: &MetadataJson) -> FfiResult<()> { out.field("{\"image\":", &ImageSize { width: pred.width, height: pred.height })?; out.text(",\"boxes\":["); out.list(&pred.detections, |out, d| { write_box(out, d, classes)?; out.text("}"); Ok(()) })?; out.field("],\"timing\":", &pred.timing.to_api())?; out.text(","); out.text(&metadata.0); out.text("}"); Ok(()) }
+    /// The JSON of one prediction.
+    pub(crate) fn prediction_json(pred: &Prediction, classes: &[String], metadata: &MetadataJson) -> FfiResult<CString> { let mut out = Json::with_capacity(metadata.prediction_bytes(pred)); write_prediction(&mut out, pred, classes, metadata)?; out.finish() }
 }
 
 /// The JSON of a batch, and of each prediction in it.

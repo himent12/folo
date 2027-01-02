@@ -130,24 +130,13 @@ pub(crate) struct Reply {
 }
 
 impl Reply {
-    /// Return a successful JSON response.
-    pub fn ok(body: impl Into<String>) -> Self {
-        Self::json("200 OK", body)
-    }
-
-    /// Build a JSON response with the supplied HTTP status.
-    pub fn json(status: &'static str, body: impl Into<String>) -> Self {
-        Self {
-            status,
-            headers: vec!["Content-Type: application/json".into()],
-            body: body.into().into_bytes(),
-        }
-    }
-
-    /// Include an additional response header.
-    pub fn header(mut self, h: impl Into<String>) -> Self {
-        self.headers.push(h.into());
-        self
+    delegate_methods! {
+        /// Return a successful JSON response.
+        pub fn ok(body: impl Into<String>) -> Self => Self::json("200 OK", body);
+        /// Build a JSON response with the supplied HTTP status.
+        pub fn json(status: &'static str, body: impl Into<String>) -> Self => Self { status, headers: vec!["Content-Type: application/json".into()], body: body.into().into_bytes() };
+        /// Include an additional response header.
+        pub fn header(mut self, h: impl Into<String>) -> Self => { self.headers.push(h.into()); self };
     }
 }
 
@@ -340,166 +329,73 @@ pub(crate) fn bounded<T: Send>(call: impl FnOnce() -> T + Send, release: impl Fn
     })
 }
 
-/// Build a single-threaded Tokio runtime for a synchronous test.
-pub(crate) fn test_rt() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
-}
-
-/// Build test server options rooted at the supplied directory.
-pub(crate) fn opts(dir: &Path, confine: bool) -> Options {
-    Options {
-        data_dir: dir.to_path_buf(),
-        read_only: false,
-        confine,
-        device: "cpu".into(),
-        published_weights: None,
-    }
-}
-
-/// Create an MCP server and retain its mock store for fixture setup and assertions.
-pub(crate) fn with_mock_store(options: Options) -> (Arc<folo_server::MockStore>, FoloMcp) {
-    let store = Arc::new(folo_server::MockStore::new());
-    let mcp = FoloMcp::new(store.clone(), None, options);
-    (store, mcp)
-}
-
-/// Create a writable mock MCP server for a test directory.
-pub(crate) fn mock_mcp(dir: &Path, confine: bool) -> FoloMcp {
-    with_mock_store(opts(dir, confine)).1
-}
-
-/// Create a read-only MCP server alongside its mock store.
-pub(crate) fn read_only_mock(dir: &Path, confine: bool) -> (Arc<folo_server::MockStore>, FoloMcp) {
-    with_mock_store(Options { read_only: true, ..opts(dir, confine) })
-}
-
-/// Expose a real store through the test MCP server.
-pub(crate) fn real_mcp(store: &Arc<RealStore>, dir: &Path, confine: bool) -> FoloMcp {
-    FoloMcp::new(store.clone(), None, opts(dir, confine))
-}
-
-/// Proxy tool calls to the test HTTP endpoint.
-pub(crate) fn proxy_mcp(url: &str, dir: &Path, confine: bool) -> FoloMcp {
-    proxy_mcp_with(Arc::new(HttpStore::new(url, None)), dir, confine)
-}
-
-/// Create the MCP server around an existing HTTP store.
-pub(crate) fn proxy_mcp_with(http: Arc<HttpStore>, dir: &Path, confine: bool) -> FoloMcp {
-    FoloMcp::new(http.clone(), Some(http), opts(dir, confine))
-}
-
-/// Create a proxy with explicit advertised server features.
-pub(crate) fn proxy_mcp_features(url: &str, dir: &Path, confine: bool, features: &[&str]) -> FoloMcp {
-    let feats = features.iter().map(|s| (*s).to_string()).collect();
-    proxy_mcp_with(Arc::new(HttpStore::new(url, None).assume_features(feats)), dir, confine)
-}
-
-/// Take ownership of the fields of a JSON object.
-pub(crate) fn obj(v: Value) -> Map<String, Value> {
-    let Value::Object(fields) = v else { panic!("expected a JSON object") };
-    fields
-}
-
-/// Merge fixture fields into a JSON object, replacing any matching keys.
-pub(crate) fn json_merge(mut base: Value, extra: Value) -> Value {
-    base.as_object_mut().unwrap().extend(obj(extra));
-    base
-}
-
-/// Invoke a registered tool without progress notifications.
-pub(crate) async fn call_raw(s: &FoloMcp, tool: &str, args: Value) -> Result<Output, Error> {
-    s.inner.call(find(tool).unwrap(), obj(args), &mut Progress::none()).await
-}
-
-/// Require a successful tool call and return its structured result.
-pub(crate) async fn call_ok(s: &FoloMcp, tool: &str, args: Value) -> Value {
-    call_raw(s, tool, args)
-        .await
-        .unwrap_or_else(|e| panic!("{tool}: {} {}", e.body.code, e.body.message))
-        .value
-}
-
-/// Require a failed tool call and return its error.
-pub(crate) async fn call_err(s: &FoloMcp, tool: &str, args: Value) -> Error {
-    call_raw(s, tool, args).await.err().unwrap_or_else(|| panic!("{tool} should fail"))
-}
-
-/// Return the error code from a rejected tool call.
-pub(crate) async fn call_code(s: &FoloMcp, tool: &str, args: Value) -> String {
-    call_err(s, tool, args).await.body.code
-}
-
-/// Assert that a tool call fails with the expected error code.
-pub(crate) async fn expect_code(s: &FoloMcp, tool: &str, args: Value, want: &str) {
-    let error = call_err(s, tool, args).await;
-    assert_eq!(error.body.code, want, "{tool}: {}", error.body.message);
-}
-
-/// Check error codes across tools and argument combinations.
-pub(crate) async fn expect_codes(s: &FoloMcp, cases: &[(&str, Value, &str)]) {
-    for (tool, args, want) in cases {
-        expect_code(s, tool, args.clone(), want).await;
-    }
-}
-
-/// Check that every argument set for a tool fails with the same code.
-pub(crate) async fn expect_tool_code(s: &FoloMcp, tool: &str, cases: &[Value], want: &str) {
-    for args in cases {
-        expect_code(s, tool, args.clone(), want).await;
-    }
-}
-
-/// Read a required string field from a JSON fixture.
-#[track_caller]
-pub(crate) fn str_field(v: &Value, key: &str) -> String {
-    v[key].as_str().unwrap().to_string()
-}
-
-/// Checks just the named fields, comparing each value exactly (including arrays and nulls).
-#[track_caller]
-pub(crate) fn assert_fields(actual: &Value, expected: Value) {
-    for (key, value) in expected.as_object().unwrap() {
-        assert_eq!(actual.get(key), Some(value), "field {key} in {actual}");
-    }
-}
-
-/// Check both the HTTP status and stable API error code.
-#[track_caller]
-pub(crate) fn assert_err(e: &Error, status: StatusCode, code: &str) {
-    assert_eq!((e.status, e.body.code.as_str()), (status, code));
-}
-
-/// Check the response for an unsupported operation.
-#[track_caller]
-pub(crate) fn assert_not_impl(e: &Error) {
-    assert_err(e, StatusCode::NOT_IMPLEMENTED, "not_implemented");
-}
-
-/// Check that every unsupported operation returns the standard error.
-#[track_caller]
-pub(crate) fn assert_all_not_impl(errs: impl IntoIterator<Item = Error>) {
-    for e in errs {
-        assert_not_impl(&e);
-    }
-}
-
-/// Build the body of a mock API error.
-pub(crate) fn canned_err(code: &str, msg: &str) -> String {
-    format!(r#"{{"error":{{"code":"{code}","message":"{msg}","hint":null}}}}"#)
-}
-
-/// Pair a mock error body with its HTTP status.
-pub(crate) fn api_err(status: &'static str, code: &str, msg: &str) -> (&'static str, String) {
-    (status, canned_err(code, msg))
-}
-
-/// Require the error hint to contain each requested fragment.
-#[track_caller]
-pub(crate) fn assert_hint(e: &Error, needles: &[&str]) {
-    let h = e.body.hint.as_deref().unwrap_or_default();
-    for n in needles {
-        assert!(h.contains(n), "missing {n:?} in {e:?}");
-    }
+delegate_methods! {
+    /// Build a single-threaded Tokio runtime for a synchronous test.
+    pub(crate) fn test_rt() -> tokio::runtime::Runtime => tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    /// Build test server options rooted at the supplied directory.
+    pub(crate) fn opts(dir: &Path, confine: bool) -> Options => Options { data_dir: dir.to_path_buf(), read_only: false, confine, device: "cpu".into(), published_weights: None };
+    /// Create an MCP server and retain its mock store for fixture setup and assertions.
+    pub(crate) fn with_mock_store(options: Options) -> (Arc<folo_server::MockStore>, FoloMcp) => { let store = Arc::new(folo_server::MockStore::new()); (store.clone(), FoloMcp::new(store, None, options)) };
+    /// Create a writable mock MCP server for a test directory.
+    pub(crate) fn mock_mcp(dir: &Path, confine: bool) -> FoloMcp => with_mock_store(opts(dir, confine)).1;
+    /// Create a read-only MCP server alongside its mock store.
+    pub(crate) fn read_only_mock(dir: &Path, confine: bool) -> (Arc<folo_server::MockStore>, FoloMcp) => with_mock_store(Options { read_only: true, ..opts(dir, confine) });
+    /// Expose a real store through the test MCP server.
+    pub(crate) fn real_mcp(store: &Arc<RealStore>, dir: &Path, confine: bool) -> FoloMcp => FoloMcp::new(store.clone(), None, opts(dir, confine));
+    /// Proxy tool calls to the test HTTP endpoint.
+    pub(crate) fn proxy_mcp(url: &str, dir: &Path, confine: bool) -> FoloMcp => proxy_mcp_with(Arc::new(HttpStore::new(url, None)), dir, confine);
+    /// Create the MCP server around an existing HTTP store.
+    pub(crate) fn proxy_mcp_with(http: Arc<HttpStore>, dir: &Path, confine: bool) -> FoloMcp => FoloMcp::new(http.clone(), Some(http), opts(dir, confine));
+    /// Create a proxy with explicit advertised server features.
+    pub(crate) fn proxy_mcp_features(url: &str, dir: &Path, confine: bool, features: &[&str]) -> FoloMcp => proxy_mcp_with(Arc::new(HttpStore::new(url, None).assume_features(features.iter().map(|s| (*s).to_string()).collect())), dir, confine);
+    /// Take ownership of the fields of a JSON object.
+    pub(crate) fn obj(v: Value) -> Map<String, Value> => { let Value::Object(fields) = v else { panic!("expected a JSON object") }; fields };
+    /// Merge fixture fields into a JSON object, replacing any matching keys.
+    pub(crate) fn json_merge(mut base: Value, extra: Value) -> Value => { base.as_object_mut().unwrap().extend(obj(extra)); base };
+    /// Invoke a registered tool without progress notifications.
+    pub(crate) async fn call_raw(s: &FoloMcp, tool: &str, args: Value) -> Result<Output, Error> => s.inner.call(find(tool).unwrap(), obj(args), &mut Progress::none()).await;
+    /// Require a successful tool call and return its structured result.
+    pub(crate) async fn call_ok(s: &FoloMcp, tool: &str, args: Value) -> Value => call_raw(s, tool, args).await.unwrap_or_else(|e| panic!("{tool}: {} {}", e.body.code, e.body.message)).value;
+    /// Require a failed tool call and return its error.
+    pub(crate) async fn call_err(s: &FoloMcp, tool: &str, args: Value) -> Error => call_raw(s, tool, args).await.err().unwrap_or_else(|| panic!("{tool} should fail"));
+    /// Return the error code from a rejected tool call.
+    pub(crate) async fn call_code(s: &FoloMcp, tool: &str, args: Value) -> String => call_err(s, tool, args).await.body.code;
+    /// Assert that a tool call fails with the expected error code.
+    pub(crate) async fn expect_code(s: &FoloMcp, tool: &str, args: Value, want: &str) => { let e = call_err(s, tool, args).await; assert_eq!(e.body.code, want, "{tool}: {}", e.body.message); };
+    /// Check error codes across tools and argument combinations.
+    pub(crate) async fn expect_codes(s: &FoloMcp, cases: &[(&str, Value, &str)]) { for (tool, args, want) in cases { expect_code(s, tool, args.clone(), want).await; } }
+    /// Check that every argument set for a tool fails with the same code.
+    pub(crate) async fn expect_tool_code(s: &FoloMcp, tool: &str, cases: &[Value], want: &str) { for args in cases { expect_code(s, tool, args.clone(), want).await; } }
+    /// Read a required string field from a JSON fixture.
+    #[track_caller] pub(crate) fn str_field(v: &Value, key: &str) -> String => v[key].as_str().unwrap().to_string();
+    /// Checks just the named fields, comparing each value exactly (including arrays and nulls).
+    #[track_caller] pub(crate) fn assert_fields(actual: &Value, expected: Value) { for (k, v) in expected.as_object().unwrap() { assert_eq!(actual.get(k), Some(v), "field {k} in {actual}"); } }
+    /// Check both the HTTP status and stable API error code.
+    #[track_caller] pub(crate) fn assert_err(e: &Error, status: StatusCode, code: &str) => assert_eq!((e.status, e.body.code.as_str()), (status, code));
+    /// Check the response for an unsupported operation.
+    #[track_caller] pub(crate) fn assert_not_impl(e: &Error) => assert_err(e, StatusCode::NOT_IMPLEMENTED, "not_implemented");
+    /// Check that every unsupported operation returns the standard error.
+    #[track_caller] pub(crate) fn assert_all_not_impl(errs: impl IntoIterator<Item = Error>) { for e in errs { assert_not_impl(&e); } }
+    /// Build the body of a mock API error.
+    pub(crate) fn canned_err(code: &str, msg: &str) -> String => format!(r#"{{"error":{{"code":"{code}","message":"{msg}","hint":null}}}}"#);
+    /// Pair a mock error body with its HTTP status.
+    pub(crate) fn api_err(status: &'static str, code: &str, msg: &str) -> (&'static str, String) => (status, canned_err(code, msg));
+    /// Require the error hint to contain each requested fragment.
+    #[track_caller] pub(crate) fn assert_hint(e: &Error, needles: &[&str]) => { let h = e.body.hint.as_deref().unwrap_or_default(); for n in needles { assert!(h.contains(n), "missing {n:?} in {e:?}"); } };
+    /// Write a binary fixture, creating parent directories as needed.
+    pub(crate) fn write_file(path: &Path, data: &[u8]) => { if let Some(p) = path.parent() { std::fs::create_dir_all(p).unwrap(); } std::fs::write(path, data).unwrap(); };
+    /// Write a solid RGB image fixture.
+    pub(crate) fn write_rgb(path: &Path, w: u32, h: u32, rgb: [u8; 3]) => { if let Some(p) = path.parent() { std::fs::create_dir_all(p).unwrap(); } image::RgbImage::from_pixel(w, h, image::Rgb(rgb)).save(path).unwrap(); };
+    /// Encode a solid RGB fixture as PNG.
+    pub(crate) fn png_bytes(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> => folo_data::encode(&folo_data::Image::new(w, h, rgb), folo_data::ImageFormat::Png).unwrap();
+    /// Describe a mock health response with the given feature flags.
+    pub(crate) fn health_json(mock: bool, features: &[&str]) -> String => json!({ "status": "ok", "version": "0.1.0", "mock": mock, "features": features }).to_string();
+    /// Open a test store and register a synthetic shapes dataset.
+    pub(crate) fn shapes_store(home: &Path) -> (Arc<RealStore>, String) => { let store = Arc::new(RealStore::open(home.to_path_buf()).device("cpu")); let id = synth_dataset(&store, "shapes", 20, &["circle", "square"], 3).id; (store, id) };
+    /// Prepare an open benchmark entry with supplied predictions.
+    pub(crate) fn open_entry(name: &str, predictions: Vec<folo_api::BenchPrediction>) -> folo_api::StartBenchEntry => folo_api::StartBenchEntry { contestant: folo_api::BenchContestantSpec::External { scored: true, open: true, predictions }, name: Some(name.into()), max_images: None, conditions: None };
+    /// Register a deterministic synthetic dataset in the test store.
+    pub(crate) fn synth_dataset(store: &RealStore, name: &str, images: u64, classes: &[&str], seed: u64) -> folo_api::Dataset => store.create_synthetic(folo_api::SyntheticDataset { name: name.into(), images, classes: classes.iter().map(|c| (*c).into()).collect(), imgsz: 64, seed }).unwrap();
 }
 
 /// Check the count and format of returned PNG image blocks.
@@ -523,32 +419,6 @@ pub(crate) fn validate_output_schema(tool: &str, value: &Value) {
     if let Err(e) = validator.validate(value) {
         panic!("{tool} output failed schema validation: {e}\n{value}");
     }
-}
-
-/// Write a binary fixture, creating parent directories as needed.
-pub(crate) fn write_file(path: &Path, data: &[u8]) {
-    if let Some(p) = path.parent() {
-        std::fs::create_dir_all(p).unwrap();
-    }
-    std::fs::write(path, data).unwrap();
-}
-
-/// Write a solid RGB image fixture.
-pub(crate) fn write_rgb(path: &Path, w: u32, h: u32, rgb: [u8; 3]) {
-    if let Some(p) = path.parent() {
-        std::fs::create_dir_all(p).unwrap();
-    }
-    image::RgbImage::from_pixel(w, h, image::Rgb(rgb)).save(path).unwrap();
-}
-
-/// Encode a solid RGB fixture as PNG.
-pub(crate) fn png_bytes(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
-    folo_data::encode(&folo_data::Image::new(w, h, rgb), folo_data::ImageFormat::Png).unwrap()
-}
-
-/// Describe a mock health response with the given feature flags.
-pub(crate) fn health_json(mock: bool, features: &[&str]) -> String {
-    json!({ "status": "ok", "version": "0.1.0", "mock": mock, "features": features }).to_string()
 }
 
 /// Describe test CPU capabilities and advertised features.
@@ -595,43 +465,4 @@ pub(crate) fn dataset_json(id: &str) -> String {
         "size_bytes": 100, "created": "2026-11-27T00:00:00Z"
     })
     .to_string()
-}
-
-/// Open a test store and register a synthetic shapes dataset.
-pub(crate) fn shapes_store(home: &Path) -> (Arc<RealStore>, String) {
-    let store = Arc::new(RealStore::open(home.to_path_buf()).device("cpu"));
-    let ds = synth_dataset(&store, "shapes", 20, &["circle", "square"], 3);
-    (store, ds.id)
-}
-
-/// Prepare an open benchmark entry with supplied predictions.
-pub(crate) fn open_entry(
-    name: &str,
-    predictions: Vec<folo_api::BenchPrediction>,
-) -> folo_api::StartBenchEntry {
-    folo_api::StartBenchEntry {
-        contestant: folo_api::BenchContestantSpec::External { scored: true, open: true, predictions },
-        name: Some(name.into()),
-        max_images: None,
-        conditions: None,
-    }
-}
-
-/// Register a deterministic synthetic dataset in the test store.
-pub(crate) fn synth_dataset(
-    store: &RealStore,
-    name: &str,
-    images: u64,
-    classes: &[&str],
-    seed: u64,
-) -> folo_api::Dataset {
-    store
-        .create_synthetic(folo_api::SyntheticDataset {
-            name: name.into(),
-            images,
-            classes: classes.iter().map(|c| (*c).into()).collect(),
-            imgsz: 64,
-            seed,
-        })
-        .unwrap()
 }

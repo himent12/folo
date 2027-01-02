@@ -4,15 +4,13 @@ use super::*;
 use folo_test_support::TestDir;
 use serde_json::json;
 
-fn cfg() -> TrainConfig {
-    serde_json::from_value(json!({ "dataset_id": "ds_1" })).unwrap()
-}
-fn write_cfg(dir: &std::path::Path, train: serde_json::Value) {
-    std::fs::write(dir.join("config.json"), json!({ "train": train }).to_string()).unwrap();
+crate::util::delegate_methods! {
+    fn cfg() -> TrainConfig => serde_json::from_value(json!({ "dataset_id": "ds_1" })).unwrap();
+    fn write_cfg(dir: &std::path::Path, train: serde_json::Value) => std::fs::write(dir.join("config.json"), json!({ "train": train }).to_string()).unwrap();
 }
 
 #[test]
-fn swarm_command_inherits_the_head_of_registered_weights() {
+fn swarm_command_head_inheritance_and_refusals() {
     let dir = TestDir::new("cli-compact-swarm");
     let mut c: TrainConfig = serde_json::from_value(json!({
         "dataset_id":"ds_1", "weights":"m_1",
@@ -21,45 +19,34 @@ fn swarm_command_inherits_the_head_of_registered_weights() {
     .unwrap();
     let arch = Some("folo-n");
     let mut recorded = folo_vision::TrainConfig::from_api_with_arch(&c, arch).unwrap();
-    recorded.compact_box = Some(true);
-    recorded.cls_channels = Some(80);
+    (recorded.compact_box, recorded.cls_channels) = (Some(true), Some(80));
     let recipe = |c: &TrainConfig| {
-        let base = train_command(c, "/data", DatasetFormat::Auto, None);
-        with_recorded_v2_recipe(base, c, arch, &dir)
+        with_recorded_v2_recipe(train_command(c, "/data", DatasetFormat::Auto, None), c, arch, &dir)
     };
-    // Every run from weights records their DFL margin, 0 for most.
     for margin in [0, 2] {
         recorded.dfl_margin = Some(margin);
         write_cfg(&dir, serde_json::to_value(&recorded).unwrap());
         c.weights = Some("m_1".into());
         let cmd = with_swarm_options(recipe(&c), &c, arch, None).unwrap();
-        assert!(cmd.cli.contains("--weights m_1"));
-        assert!(!cmd.cli.contains("--set"), "{}", cmd.cli);
+        assert!(cmd.cli.contains("--weights m_1") && !cmd.cli.contains("--set"), "{}", cmd.cli);
         c.weights = None;
         let without_weights = recipe(&c).cli;
-        assert!(without_weights.contains("compact_box=true"));
-        assert!(without_weights.contains("cls_channels=80"));
+        assert!(without_weights.contains("compact_box=true") && without_weights.contains("cls_channels=80"));
         assert_eq!(without_weights.contains("dfl_margin=2"), margin == 2);
         assert!(!without_weights.contains("dfl_margin=0"));
     }
-}
-
-#[test]
-fn swarm_cli_refuses_settings_that_only_the_api_can_repeat() {
-    let c: TrainConfig = serde_json::from_value(serde_json::json!({
-        "dataset_id":"ds_1", "compute":{"connection_id":"cc_1", "offer_id":"L4", "swarm_size":2}
-    }))
-    .unwrap();
-    let cli = |c: &TrainConfig, arch| {
-        let cmd = train_command(c, "/data", DatasetFormat::Auto, None);
-        with_swarm_options(cmd, c, arch, None)
+    let cli = |c: &TrainConfig, a| {
+        with_swarm_options(train_command(c, "/data", DatasetFormat::Auto, None), c, a, None)
     };
     assert!(cli(&c, None).is_ok());
     assert!(cli(&c, Some("folo2-n")).unwrap_err().body.message.contains("v2"));
-    let with_override = TrainConfig { patience: Some(5), ..c.clone() };
-    assert!(cli(&with_override, None).unwrap_err().body.message.contains("--patience"));
-
-    let dir = TestDir::new("cli-swarm-classes");
+    assert!(
+        cli(&TrainConfig { patience: Some(5), ..c.clone() }, None)
+            .unwrap_err()
+            .body
+            .message
+            .contains("--patience")
+    );
     for names in [["car", "id:3"], ["-1", "car"], ["car", "a,b"]] {
         let run = folo_vision::TrainConfig {
             classes: Some(names.map(String::from).to_vec()),
@@ -513,23 +500,25 @@ fn folo2_recorded_recipe_pins_only_legacy_differences() {
         assert!(flat_cmd.cli.contains(needle), "missing {needle} in: {}", flat_cmd.cli);
     }
 
-    let mut frontier = folo_vision::TrainConfig::for_arch("folo2-s");
-    frontier.v2_plus = Some(true);
-    frontier.v2_fdr_loops = Some(1);
-    frontier.v2_mhc_neck = Some(true);
-    frontier.v2_wide_p5 = Some(true);
-    frontier.v2_spatial_pe = Some(true);
-    frontier.v2_area_attn = Some(true);
-    frontier.v2_aifi_layers = Some(2);
-    frontier.v2_fdr_cls_ctx = Some(true);
-    frontier.v2_fdr_edge_sample = Some(true);
-    frontier.grad_checkpoint = true;
-    frontier.v2_sparse_refine_k = Some(300);
-    frontier.v2_sparse_refine_layers = Some(2);
-    frontier.v2_sparse_refine_iter = Some(true);
-    frontier.sparse_aux_gain = 0.5;
-    frontier.sparse_cdn_gain = 0.75;
-    frontier.sparse_cdn_groups = 3;
+    let frontier = folo_vision::TrainConfig {
+        v2_plus: Some(true),
+        v2_fdr_loops: Some(1),
+        v2_mhc_neck: Some(true),
+        v2_wide_p5: Some(true),
+        v2_spatial_pe: Some(true),
+        v2_area_attn: Some(true),
+        v2_aifi_layers: Some(2),
+        v2_fdr_cls_ctx: Some(true),
+        v2_fdr_edge_sample: Some(true),
+        grad_checkpoint: true,
+        v2_sparse_refine_k: Some(300),
+        v2_sparse_refine_layers: Some(2),
+        v2_sparse_refine_iter: Some(true),
+        sparse_aux_gain: 0.5,
+        sparse_cdn_gain: 0.75,
+        sparse_cdn_groups: 3,
+        ..folo_vision::TrainConfig::for_arch("folo2-s")
+    };
     write_cfg(&dir, serde_json::to_value(frontier).unwrap());
     let s_base = with_arch(train_command(&c, "D:/coco", DatasetFormat::Coco, None), Some("folo2-s"));
     let fcmd = with_recorded_v2_recipe(s_base, &c, Some("folo2-s"), &dir);
@@ -554,12 +543,13 @@ fn folo2_recorded_recipe_pins_only_legacy_differences() {
         assert!(fcmd.cli.contains(needle), "missing {needle} in: {}", fcmd.cli);
     }
 
-    // Exact comparison against 0.0: tiny non-zero gains like 1e-7 must not be dropped.
-    let mut tiny_sparse = folo_vision::TrainConfig::for_arch("folo2-s");
-    tiny_sparse.v2_sparse_refine_k = Some(32);
-    tiny_sparse.v2_sparse_refine_layers = Some(2);
-    tiny_sparse.sparse_aux_gain = 1e-7;
-    tiny_sparse.sparse_cdn_gain = 1e-7;
+    let tiny_sparse = folo_vision::TrainConfig {
+        v2_sparse_refine_k: Some(32),
+        v2_sparse_refine_layers: Some(2),
+        sparse_aux_gain: 1e-7,
+        sparse_cdn_gain: 1e-7,
+        ..folo_vision::TrainConfig::for_arch("folo2-s")
+    };
     write_cfg(&dir, serde_json::to_value(tiny_sparse).unwrap());
     let t_base = with_arch(train_command(&c, "D:/coco", DatasetFormat::Coco, None), Some("folo2-s"));
     let tcmd = with_recorded_v2_recipe(t_base, &c, Some("folo2-s"), &dir);

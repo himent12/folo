@@ -23,20 +23,15 @@ use super::video::CancelSlot;
 use super::video_writer::VideoWriter;
 use super::{PredictSession, box_summary, boxes_json, image_line, save_frame};
 
-/// Shared HTTP read and video probe timeout.
-pub(super) fn stream_timeout() -> Duration {
-    Duration::from_millis(
-        std::env::var("FOLO_STREAM_TIMEOUT_MS")
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(15_000),
-    )
-}
-
-/// Read a positive per-frame size cap, ignoring invalid overrides.
-pub(super) fn frame_byte_limit(name: &str, default: usize) -> usize {
-    std::env::var(name).ok().and_then(|s| s.trim().parse().ok()).filter(|&v| v > 0).unwrap_or(default)
+delegate_methods! {
+    /// Shared HTTP read and video probe timeout.
+    pub(super) fn stream_timeout() -> Duration { Duration::from_millis(std::env::var("FOLO_STREAM_TIMEOUT_MS").ok().and_then(|s| s.trim().parse::<u64>().ok()).filter(|&v| v > 0).unwrap_or(15_000)) }
+    /// Read a positive per-frame size cap, ignoring invalid overrides.
+    pub(super) fn frame_byte_limit(name: &str, default: usize) -> usize { std::env::var(name).ok().and_then(|s| s.trim().parse().ok()).filter(|&v| v > 0).unwrap_or(default) }
+    /// Runs streaming inference with Ctrl+C graceful stop handling.
+    pub(super) fn run_stream(session: PredictSession, sources: Vec<StreamOpener>, args: &PredictArgs, out: Out) -> Result<(), CliError> { let stop = Arc::new(AtomicBool::new(false)); crate::train::watch_interrupt(stop.clone(), "stopping after the current frame (interrupt again to abort)…"); run_stream_with_stop(session, sources, args, out, stop) }
+    /// Core streaming inference loop accepting an explicit stop flag (for Ctrl+C and deterministic tests).
+    pub(super) fn run_stream_with_stop(session: PredictSession, sources: Vec<StreamOpener>, args: &PredictArgs, out: Out, stop: Arc<AtomicBool>) -> Result<(), CliError> { run_stream_with_sink(session, sources, args, out, stop, |value| out.try_record_value(value).map_err(|e| rt_err("io_error", format!("writing stream output: {e}")))) }
 }
 
 /// Payload delivered by a [`FrameSource`].
@@ -78,21 +73,6 @@ pub(super) type StreamOpenFn = Box<dyn FnOnce(CancelSlot) -> Result<Box<dyn Fram
 /// Lazy stream source opener paired with its redacted display label.
 pub(super) type StreamOpener = (String, StreamOpenFn);
 
-/// Runs streaming inference with Ctrl+C graceful stop handling.
-pub(super) fn run_stream(
-    session: PredictSession,
-    sources: Vec<StreamOpener>,
-    args: &PredictArgs,
-    out: Out,
-) -> Result<(), CliError> {
-    let stop = Arc::new(AtomicBool::new(false));
-    crate::train::watch_interrupt(
-        stop.clone(),
-        "stopping after the current frame (interrupt again to abort)…",
-    );
-    run_stream_with_stop(session, sources, args, out, stop)
-}
-
 /// Counts the tracks of a run. It forgets an ID once the tracker has dropped it, so a long stream needs no more memory
 /// than its current tracks.
 #[derive(Default)]
@@ -103,16 +83,10 @@ struct TrackCounter {
 }
 
 impl TrackCounter {
-    fn reset_clip(&mut self) {
-        self.counted.clear()
-    }
-
-    /// `coasting` are the tracks whose object is hidden. Any of them can come back with its ID.
-    fn record(&mut self, active: &[TrackedDetection], coasting: &[CoastingTrack]) {
-        let hidden = coasting.iter().map(|c| c.track.track_id).filter(|id| self.counted.contains(id));
-        let held = hidden.chain(active.iter().map(|t| t.track_id)).collect();
-        self.total += active.iter().filter(|t| !self.counted.contains(&t.track_id)).count();
-        self.counted = held;
+    delegate_methods! {
+        fn reset_clip(&mut self) { self.counted.clear() }
+        /// `coasting` are the tracks whose object is hidden. Any of them can come back with its ID.
+        fn record(&mut self, active: &[TrackedDetection], coasting: &[CoastingTrack]) { let hidden = coasting.iter().map(|c| c.track.track_id).filter(|id| self.counted.contains(id)); let held = hidden.chain(active.iter().map(|t| t.track_id)).collect(); self.total += active.iter().filter(|t| !self.counted.contains(&t.track_id)).count(); self.counted = held; }
     }
 }
 
@@ -127,30 +101,26 @@ struct Notes {
 }
 
 impl Notes {
-    fn say(said: &mut bool, text: &str) {
-        if !std::mem::replace(said, true) {
-            eprintln!("note: {text}");
-        }
+    delegate_methods! {
+        fn say(said: &mut bool, text: &str) { if !std::mem::replace(said, true) { eprintln!("note: {text}"); } }
+        fn dropped(&mut self) { Self::say(&mut self.dropped, "the predictions are slower than the live stream, so only its newest frame is used each time. --every-frame uses all of them, but then the results fall behind"); }
     }
 
     fn opened(&mut self, reader: &FrameReader, args: &PredictArgs) {
         if reader.newest_only() {
             self.newest_only = true;
             if args.batch > 1 {
-                let text = "the newest frame of a live stream is predicted alone, so --batch has no effect on it. \
-                            With --every-frame it has";
-                Self::say(&mut self.batch, text);
+                Self::say(
+                    &mut self.batch,
+                    "the newest frame of a live stream is predicted alone, so --batch has no effect on it. With --every-frame it has",
+                );
             }
         } else if reader.is_live() && !args.every_frame {
-            let text = "--save-video writes every frame of a live stream, so the results can fall behind it";
-            Self::say(&mut self.every_frame, text);
+            Self::say(
+                &mut self.every_frame,
+                "--save-video writes every frame of a live stream, so the results can fall behind it",
+            );
         }
-    }
-
-    fn dropped(&mut self) {
-        let text = "the predictions are slower than the live stream, so only its newest frame is used each time. \
-                    --every-frame uses all of them, but then the results fall behind";
-        Self::say(&mut self.dropped, text);
     }
 }
 
@@ -163,19 +133,6 @@ struct FrameMeta {
     reset: bool,
     /// How many frames a live stream left out since the prediction before.
     dropped: Option<usize>,
-}
-
-/// Core streaming inference loop accepting an explicit stop flag (for Ctrl+C and deterministic tests).
-pub(super) fn run_stream_with_stop(
-    session: PredictSession,
-    sources: Vec<StreamOpener>,
-    args: &PredictArgs,
-    out: Out,
-    stop: Arc<AtomicBool>,
-) -> Result<(), CliError> {
-    run_stream_with_sink(session, sources, args, out, stop, |value| {
-        out.try_record_value(value).map_err(|e| rt_err("io_error", format!("writing stream output: {e}")))
-    })
 }
 
 fn run_stream_with_sink(
@@ -494,43 +451,18 @@ mod tests {
     struct FnSource<F>(Reading, F);
 
     impl<F: FnMut(Vec<u8>) -> Result<Option<RawFrame>, CliError> + Send + 'static> FrameSource for FnSource<F> {
-        fn reading(&self) -> Reading {
-            self.0
-        }
-        fn next_frame(&mut self, pixels: Vec<u8>) -> Result<Option<RawFrame>, CliError> {
-            (self.1)(pixels)
+        delegate_methods! {
+            fn reading(&self) -> Reading { self.0 }
+            fn next_frame(&mut self, pixels: Vec<u8>) -> Result<Option<RawFrame>, CliError> { (self.1)(pixels) }
         }
     }
 
-    fn fn_source<F: FnMut(Vec<u8>) -> Result<Option<RawFrame>, CliError> + Send + 'static>(
-        reading: Reading,
-        f: F,
-    ) -> Box<dyn FrameSource> {
-        Box::new(FnSource(reading, f))
-    }
-
-    fn raw_frame(source: &str, idx: usize, data: RawFrameData, reset: bool) -> RawFrame {
-        RawFrame { data, source_frame: idx, timestamp_ms: idx as f64, source: source.into(), reset }
-    }
-
-    fn solid_frame(source: &str, idx: usize, r: u8) -> RawFrame {
-        raw_frame(source, idx, RawFrameData::Image(Image::new(32, 32, [r, 80, 120])), false)
-    }
-
-    fn reading_of(ahead: bool) -> Reading {
-        if ahead { Reading::OneAhead } else { Reading::WhenAsked }
-    }
-
-    fn run_one(
-        args: &mut PredictArgs,
-        label: &str,
-        open: StreamOpenFn,
-        stop: Arc<AtomicBool>,
-    ) -> Result<(), CliError> {
-        let out = Out { json: false };
-        let (_, prepared) = validate_upfront(args).unwrap();
-        let session = setup_session(args, prepared, None, out).unwrap();
-        run_stream_with_stop(session, vec![(label.into(), open)], args, out, stop)
+    delegate_methods! {
+        fn fn_source<F: FnMut(Vec<u8>) -> Result<Option<RawFrame>, CliError> + Send + 'static>(reading: Reading, f: F) -> Box<dyn FrameSource> { Box::new(FnSource(reading, f)) }
+        fn raw_frame(source: &str, idx: usize, data: RawFrameData, reset: bool) -> RawFrame { RawFrame { data, source_frame: idx, timestamp_ms: idx as f64, source: source.into(), reset } }
+        fn solid_frame(source: &str, idx: usize, r: u8) -> RawFrame { raw_frame(source, idx, RawFrameData::Image(Image::new(32, 32, [r, 80, 120])), false) }
+        fn reading_of(ahead: bool) -> Reading { if ahead { Reading::OneAhead } else { Reading::WhenAsked } }
+        fn run_one(args: &mut PredictArgs, label: &str, open: StreamOpenFn, stop: Arc<AtomicBool>) -> Result<(), CliError> { let out = Out { json: false }; let (_, prepared) = validate_upfront(args).unwrap(); let session = setup_session(args, prepared, None, out).unwrap(); run_stream_with_stop(session, vec![(label.into(), open)], args, out, stop) }
     }
 
     fn tiny_predict_fixture(name: &str) -> (TestDir, PredictArgs) {

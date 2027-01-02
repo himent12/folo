@@ -71,28 +71,36 @@ impl Inner {
         run_blocking(move || f(&b)).await.map_err(|e| hints::decorate(e, Front::Mcp))
     }
 
-    pub(super) async fn bench_catalog(&self, _: NoArgs) -> Result<Output, Error> {
-        let r = self.benchmarks(|b| b.catalog_result()).await?;
-        let summary = format!(
-            "{} conditions at severities 1 to {}; the default plan runs {}",
-            r.conditions.len(),
-            r.severities,
-            r.default_plan.len()
-        );
-        out(&r, summary)
-    }
-
-    pub(super) async fn list_benchmarks(&self, a: PageArgs) -> Result<Output, Error> {
-        let (offset, limit) = page_window(a.cursor.as_deref(), a.limit)?;
-        let all = self.benchmarks(|b| b.summaries()).await?;
-        let page = page_of_window(all, offset, limit);
-        let names: Vec<String> =
-            page.items.iter().take(5).map(|b| format!("{} {}", b.id, short(&b.name, 40))).collect();
-        let summary = match page.total {
-            0 => "no benchmarks; create_benchmark makes one".to_string(),
-            n => format!("{n} benchmark(s): {}", names.join(", ")),
-        };
-        out(&page, summary)
+    delegate_methods! {
+        pub(super) async fn bench_catalog(&self, _: NoArgs) -> Result<Output, Error> {
+            let r = self.benchmarks(|b| b.catalog_result()).await?;
+            out(&r, format!("{} conditions at severities 1 to {}; the default plan runs {}", r.conditions.len(), r.severities, r.default_plan.len()))
+        }
+        pub(super) async fn list_benchmarks(&self, a: PageArgs) -> Result<Output, Error> {
+            let (offset, limit) = page_window(a.cursor.as_deref(), a.limit)?;
+            let page = page_of_window(self.benchmarks(|b| b.summaries()).await?, offset, limit);
+            let names: Vec<String> = page.items.iter().take(5).map(|b| format!("{} {}", b.id, short(&b.name, 40))).collect();
+            let summary = match page.total { 0 => "no benchmarks; create_benchmark makes one".to_string(), n => format!("{n} benchmark(s): {}", names.join(", ")) };
+            out(&page, summary)
+        }
+        pub(super) async fn delete_benchmark(&self, a: BenchmarkIdArgs) -> Result<Output, Error> {
+            let (id, gone) = (a.benchmark_id.clone(), a.benchmark_id);
+            self.benchmarks(move |b| b.delete(&id)).await?;
+            out(&BenchDeleted { benchmark_id: gone.clone(), deleted: true }, format!("deleted {gone}"))
+        }
+        pub(super) async fn bench_entry(&self, a: BenchEntryArgs) -> Result<Output, Error> {
+            check_range("wait", a.wait, 0, MAX_WAIT_SECONDS)?;
+            let (poll, wait, id, entry) = (if self.proxy.is_some() { POLL_SERVER } else { POLL_HERE }, Duration::from_secs(a.wait.into()), a.benchmark_id, a.entry_id);
+            let mut r = self.benchmarks(move |b| wait_state(b, &id, &entry, poll, wait, GRACE)).await?;
+            let cut = fit_state(&mut r);
+            out(&r, fitted_summary(&r, cut))
+        }
+        pub(super) async fn stop_bench_entry(&self, a: BenchEntryIdArgs) -> Result<Output, Error> {
+            let (id, entry) = (a.benchmark_id, a.entry_id);
+            let r = self.benchmarks(move |b| b.stop(&id, &entry)).await?;
+            let summary = entry_summary(&r);
+            out(&BenchEntryBrief::from(r), summary)
+        }
     }
 
     pub(super) async fn get_benchmark(&self, a: BenchmarkIdArgs) -> Result<Output, Error> {
@@ -182,13 +190,6 @@ impl Inner {
         out(&made, summary)
     }
 
-    pub(super) async fn delete_benchmark(&self, a: BenchmarkIdArgs) -> Result<Output, Error> {
-        let id = a.benchmark_id;
-        let gone = id.clone();
-        self.benchmarks(move |b| b.delete(&id)).await?;
-        out(&BenchDeleted { benchmark_id: gone.clone(), deleted: true }, format!("deleted {gone}"))
-    }
-
     pub(super) async fn start_bench_entry(&self, a: StartBenchEntryArgs) -> Result<Output, Error> {
         let who = match (a.model_id, a.predictions_file) {
             (Some(model_id), None) => {
@@ -206,24 +207,6 @@ impl Inner {
         };
         let (id, name) = (a.benchmark_id, a.name);
         let r = self.benchmarks(move |b| b.start(&id, who, name)).await?;
-        let summary = entry_summary(&r);
-        out(&BenchEntryBrief::from(r), summary)
-    }
-
-    pub(super) async fn bench_entry(&self, a: BenchEntryArgs) -> Result<Output, Error> {
-        check_range("wait", a.wait, 0, MAX_WAIT_SECONDS)?;
-        let poll = if self.proxy.is_some() { POLL_SERVER } else { POLL_HERE };
-        let wait = Duration::from_secs(a.wait.into());
-        let (id, entry) = (a.benchmark_id, a.entry_id);
-        let mut r = self.benchmarks(move |b| wait_state(b, &id, &entry, poll, wait, GRACE)).await?;
-        let cut = fit_state(&mut r);
-        let summary = fitted_summary(&r, cut);
-        out(&r, summary)
-    }
-
-    pub(super) async fn stop_bench_entry(&self, a: BenchEntryIdArgs) -> Result<Output, Error> {
-        let (id, entry) = (a.benchmark_id, a.entry_id);
-        let r = self.benchmarks(move |b| b.stop(&id, &entry)).await?;
         let summary = entry_summary(&r);
         out(&BenchEntryBrief::from(r), summary)
     }
@@ -284,12 +267,21 @@ pub(super) fn wait_state(
     })
 }
 
-/// Cuts `s` to `max` characters; true when that changed it.
-fn cut_to(s: &mut String, max: usize) -> bool {
-    let t = short(s, max);
-    let cut = t != *s;
-    *s = t;
-    cut
+delegate_methods! {
+    /// Cuts `s` to `max` characters; true when that changed it.
+    fn cut_to(s: &mut String, max: usize) -> bool { let t = short(s, max); let cut = t != *s; *s = t; cut }
+    /// Fits a benchmark comparison within the result limit: shortens long names first, then drops per-severity
+    /// arrays if needed while keeping per-condition summaries intact.
+    fn fit_compare(r: &mut BenchCompareResult) {
+        if json_len(r) <= FIT { return; }
+        cut_to(&mut r.benchmark_name, 120); cut_to(&mut r.baseline.name, 80); cut_to(&mut r.candidate.name, 80);
+        if json_len(r) > FIT { for c in &mut r.conditions { c.severities.clear(); } }
+    }
+    /// An entry's summary, keeping room for where the whole text is when `cut`.
+    pub(super) fn fitted_summary(r: &BenchEntryState, cut: bool) -> String {
+        let summary = entry_summary(r);
+        if !cut { summary } else { format!("{}{ENTRY_CUT}", short(&summary, MAX_SUMMARY_CHARS - ENTRY_CUT.len() - 1)) }
+    }
 }
 
 /// Fits a benchmark within the result limit whatever its names, keeping the ranking longest: a shorter description,
@@ -346,32 +338,6 @@ pub(super) fn fit_state(r: &mut BenchEntryState) -> bool {
         cut = true;
     }
     cut
-}
-
-/// Fits a benchmark comparison within the result limit: shortens long names first, then drops per-severity
-/// arrays if needed while keeping per-condition summaries intact.
-fn fit_compare(r: &mut BenchCompareResult) {
-    if json_len(r) <= FIT {
-        return;
-    }
-    cut_to(&mut r.benchmark_name, 120);
-    cut_to(&mut r.baseline.name, 80);
-    cut_to(&mut r.candidate.name, 80);
-    if json_len(r) > FIT {
-        for c in &mut r.conditions {
-            c.severities.clear();
-        }
-    }
-}
-
-/// An entry's summary, keeping room for where the whole text is when `cut`.
-pub(super) fn fitted_summary(r: &BenchEntryState, cut: bool) -> String {
-    let summary = entry_summary(r);
-    if !cut {
-        return summary;
-    }
-    // `short` may add one character, the ellipsis.
-    format!("{}{ENTRY_CUT}", short(&summary, MAX_SUMMARY_CHARS - ENTRY_CUT.len() - 1))
 }
 
 /// One line of an entry's state: its progress, or its score.

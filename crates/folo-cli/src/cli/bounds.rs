@@ -271,18 +271,9 @@ pub enum BoundValue {
 }
 
 impl BoundValue {
-    fn to_json(self) -> Value {
-        match self {
-            Self::Int(v) => json!(v),
-            Self::Float(v) => json!(v),
-        }
-    }
-
-    fn as_f64(self) -> f64 {
-        match self {
-            Self::Int(n) => n as f64,
-            Self::Float(f) => f,
-        }
+    delegate_methods! {
+        fn to_json(self) -> Value { match self { Self::Int(v) => json!(v), Self::Float(v) => json!(v) } }
+        fn as_f64(self) -> f64 { match self { Self::Int(n) => n as f64, Self::Float(f) => f } }
     }
 }
 
@@ -304,62 +295,22 @@ pub struct NumericBounds {
 }
 
 impl NumericBounds {
-    const fn new(
-        min: Option<BoundValue>,
-        max: Option<BoundValue>,
-        min_inclusive: bool,
-        max_inclusive: bool,
-        multiple_of: Option<u64>,
-    ) -> Self {
-        Self { min, max, min_inclusive, max_inclusive, multiple_of, allowed_values: &[] }
-    }
-
-    /// Inclusive integer range `[min..=max]`.
-    pub const fn int_range(min: u64, max: u64) -> Self {
-        Self::new(Some(BoundValue::Int(min)), Some(BoundValue::Int(max)), true, true, None)
-    }
-
-    /// Inclusive integer range `[min..=max]` plus explicit extra allowed sentinel values (e.g. `&[0]`).
-    pub const fn int_range_or(min: u64, max: u64, allowed_values: &'static [u64]) -> Self {
-        Self {
-            min: Some(BoundValue::Int(min)),
-            max: Some(BoundValue::Int(max)),
-            min_inclusive: true,
-            max_inclusive: true,
-            multiple_of: None,
-            allowed_values,
-        }
-    }
-
-    /// Lower-bounded integer `[>= min]`.
-    pub const fn int_min(min: u64) -> Self {
-        Self::new(Some(BoundValue::Int(min)), None, true, true, None)
-    }
-
-    /// Inclusive integer range `[min..=max]` restricted to multiples of `step`.
-    pub const fn int_range_multiple(min: u64, max: u64, step: u64) -> Self {
-        Self::new(Some(BoundValue::Int(min)), Some(BoundValue::Int(max)), true, true, Some(step))
-    }
-
-    /// Lower-bounded integer `[>= min]` restricted to multiples of `step`.
-    pub const fn int_min_multiple(min: u64, step: u64) -> Self {
-        Self::new(Some(BoundValue::Int(min)), None, true, true, Some(step))
-    }
-
-    /// Floating-point range with configurable endpoint inclusivity.
-    pub const fn float_range(min: f64, min_inclusive: bool, max: f64, max_inclusive: bool) -> Self {
-        Self::new(
-            Some(BoundValue::Float(min)),
-            Some(BoundValue::Float(max)),
-            min_inclusive,
-            max_inclusive,
-            None,
-        )
-    }
-
-    /// Lower-bounded finite float `[>= min]` or `(> min)`.
-    pub const fn float_min(min: f64, min_inclusive: bool) -> Self {
-        Self::new(Some(BoundValue::Float(min)), None, min_inclusive, true, None)
+    delegate_methods! {
+        const fn new(min: Option<BoundValue>, max: Option<BoundValue>, min_inclusive: bool, max_inclusive: bool, multiple_of: Option<u64>) -> Self { Self { min, max, min_inclusive, max_inclusive, multiple_of, allowed_values: &[] } }
+        /// Inclusive integer range `[min..=max]`.
+        pub const fn int_range(min: u64, max: u64) -> Self { Self::new(Some(BoundValue::Int(min)), Some(BoundValue::Int(max)), true, true, None) }
+        /// Inclusive integer range `[min..=max]` plus explicit extra allowed sentinel values (e.g. `&[0]`).
+        pub const fn int_range_or(min: u64, max: u64, allowed_values: &'static [u64]) -> Self { Self { min: Some(BoundValue::Int(min)), max: Some(BoundValue::Int(max)), min_inclusive: true, max_inclusive: true, multiple_of: None, allowed_values } }
+        /// Lower-bounded integer `[>= min]`.
+        pub const fn int_min(min: u64) -> Self { Self::new(Some(BoundValue::Int(min)), None, true, true, None) }
+        /// Inclusive integer range `[min..=max]` restricted to multiples of `step`.
+        pub const fn int_range_multiple(min: u64, max: u64, step: u64) -> Self { Self::new(Some(BoundValue::Int(min)), Some(BoundValue::Int(max)), true, true, Some(step)) }
+        /// Lower-bounded integer `[>= min]` restricted to multiples of `step`.
+        pub const fn int_min_multiple(min: u64, step: u64) -> Self { Self::new(Some(BoundValue::Int(min)), None, true, true, Some(step)) }
+        /// Floating-point range with configurable endpoint inclusivity.
+        pub const fn float_range(min: f64, min_inclusive: bool, max: f64, max_inclusive: bool) -> Self { Self::new(Some(BoundValue::Float(min)), Some(BoundValue::Float(max)), min_inclusive, max_inclusive, None) }
+        /// Lower-bounded finite float `[>= min]` or `(> min)`.
+        pub const fn float_min(min: f64, min_inclusive: bool) -> Self { Self::new(Some(BoundValue::Float(min)), None, min_inclusive, true, None) }
     }
 
     /// Whether an unsigned integer value satisfies these bounds.

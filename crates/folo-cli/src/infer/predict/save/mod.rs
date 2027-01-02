@@ -38,13 +38,16 @@ enum Check {
     Absent,
 }
 
-/// The encoding of an annotated copy, by the extension the planner gave it.
-pub(super) fn copy_format(path: &Path) -> ImageFormat {
-    if is_png(path) { ImageFormat::Png } else { ImageFormat::Jpeg(92) }
-}
-
-fn is_png(path: &Path) -> bool {
-    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"))
+delegate_methods! {
+    /// The encoding of an annotated copy, by the extension the planner gave it.
+    pub(super) fn copy_format(path: &Path) -> ImageFormat { if is_png(path) { ImageFormat::Png } else { ImageFormat::Jpeg(92) } }
+    fn is_png(path: &Path) -> bool { path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) }
+    /// Plan the selected names in order, retaining all original inputs and what their datasets have for them for overwrite checks.
+    pub(super) fn plan(dir: &Path, images: &[(PathBuf, PathBuf)], stride: usize, limit: usize, may_have_dangling_links: bool) -> Result<Vec<Destination>, CliError> { plan_kind(Kind::Copy, dir, images, stride, limit, may_have_dangling_links) }
+    /// [`plan`] for the `--save-txt` files in `dir`.
+    pub(super) fn plan_labels(dir: &Path, images: &[(PathBuf, PathBuf)], stride: usize, limit: usize, may_have_dangling_links: bool) -> Result<Vec<Destination>, CliError> { plan_kind(Kind::Label, dir, images, stride, limit, may_have_dangling_links) }
+    /// [`plan`] for the `--save-maps` files in `dir`.
+    pub(super) fn plan_maps(dir: &Path, images: &[(PathBuf, PathBuf)], stride: usize, limit: usize, may_have_dangling_links: bool) -> Result<Vec<Destination>, CliError> { plan_kind(Kind::Map, dir, images, stride, limit, may_have_dangling_links) }
 }
 
 /// What a dataset can have for each image: the folder next to `images`, the extension and the name for people. The copy of
@@ -61,43 +64,24 @@ enum Kind {
 }
 
 impl Kind {
-    fn extension(self, input: &Path) -> &'static str {
-        match self {
-            Self::Label => ".txt",
-            Self::Map => ".png",
-            Self::Copy if is_png(input) => ".png",
-            Self::Copy => ".jpg",
+    delegate_methods! {
+        fn extension(self, input: &Path) -> &'static str { match self { Self::Label => ".txt", Self::Map => ".png", Self::Copy if is_png(input) => ".png", Self::Copy => ".jpg" } }
+        /// Whether an output of this kind can have the name of `path`.
+        fn writes(self, path: &Path) -> bool {
+            let ext = path.extension().unwrap_or_default();
+            let names: &[&str] = match self { Self::Copy => &["png", "jpg"], Self::Label => &["txt"], Self::Map => &["png"] };
+            names.iter().any(|name| ext.eq_ignore_ascii_case(name))
         }
-    }
-
-    /// Whether an output of this kind can have the name of `path`.
-    fn writes(self, path: &Path) -> bool {
-        let extension = path.extension().unwrap_or_default();
-        let names: &[&str] = match self {
-            Self::Copy => &["png", "jpg"],
-            Self::Label => &["txt"],
-            Self::Map => &["png"],
-        };
-        names.iter().any(|name| extension.eq_ignore_ascii_case(name))
-    }
-
-    fn flag(self) -> &'static str {
-        match self {
-            Self::Copy => "--save",
-            Self::Label => "--save-txt",
-            Self::Map => "--save-maps",
-        }
+        fn flag(self) -> &'static str { match self { Self::Copy => "--save", Self::Label => "--save-txt", Self::Map => "--save-maps" } }
     }
 }
 
 impl Destination {
-    /// The planned path, unless planning already found that the write must fail.
-    pub(super) fn planned(&self) -> Option<&Path> {
-        self.check.is_ok().then_some(&self.path)
-    }
-
-    pub(super) fn path(&self) -> &Path {
-        &self.path
+    delegate_methods! {
+        /// The planned path, unless planning already found that the write must fail.
+        pub(super) fn planned(&self) -> Option<&Path> { self.check.is_ok().then_some(&self.path) }
+        /// The planned destination path.
+        pub(super) fn path(&self) -> &Path { &self.path }
     }
 
     /// Report write errors only for frames that decoded successfully, in processing order.
@@ -623,40 +607,6 @@ impl<'a> Checked<'a> {
         }
         Ok(Reservation::Free(check))
     }
-}
-
-/// Plan the selected names in order, retaining all original inputs and what their datasets have for them for
-/// overwrite checks.
-pub(super) fn plan(
-    dir: &Path,
-    images: &[(PathBuf, PathBuf)],
-    stride: usize,
-    limit: usize,
-    may_have_dangling_links: bool,
-) -> Result<Vec<Destination>, CliError> {
-    plan_kind(Kind::Copy, dir, images, stride, limit, may_have_dangling_links)
-}
-
-/// [`plan`] for the `--save-txt` files in `dir`.
-pub(super) fn plan_labels(
-    dir: &Path,
-    images: &[(PathBuf, PathBuf)],
-    stride: usize,
-    limit: usize,
-    may_have_dangling_links: bool,
-) -> Result<Vec<Destination>, CliError> {
-    plan_kind(Kind::Label, dir, images, stride, limit, may_have_dangling_links)
-}
-
-/// [`plan`] for the `--save-maps` files in `dir`.
-pub(super) fn plan_maps(
-    dir: &Path,
-    images: &[(PathBuf, PathBuf)],
-    stride: usize,
-    limit: usize,
-    may_have_dangling_links: bool,
-) -> Result<Vec<Destination>, CliError> {
-    plan_kind(Kind::Map, dir, images, stride, limit, may_have_dangling_links)
 }
 
 /// Refuses a map, which people call `name`, and a picture that would be the same file. Each plan only knows its own files,

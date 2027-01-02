@@ -48,17 +48,30 @@ const LOCAL_ONLY_FLAGS: &[&str] = &[
 ];
 const CLOUD_ONLY_CONN_FLAGS: &[&str] = &["data_dir", "server", "token", "tls_ca"];
 
-fn flag_name(id: &str) -> String {
-    format!("--{}", id.replace('_', "-"))
-}
-
-/// Rejects explicit `--server` / `--data-dir` / `--token` / `--tls-ca` on a local run while ignoring env vars.
-pub(super) fn reject_explicit_cloud_conn_flags(args: &TrainArgs) -> Result<(), CliError> {
-    if let Some(id) = CLOUD_ONLY_CONN_FLAGS.iter().find(|&&id| args.explicit.iter().any(|e| e == id)) {
-        return Err(usage_err(format!("{} on `folo train` requires `--cloud <CONNECTION_ID>`", flag_name(id)))
-            .hint("pass `--cloud <CONNECTION_ID>` to train on a cloud connection, or omit the flag for local training"));
+delegate_methods! {
+    fn flag_name(id: &str) -> String { format!("--{}", id.replace('_', "-")) }
+    /// Rejects explicit `--server` / `--data-dir` / `--token` / `--tls-ca` on a local run while ignoring env vars.
+    pub(super) fn reject_explicit_cloud_conn_flags(args: &TrainArgs) -> Result<(), CliError> {
+        if let Some(id) = CLOUD_ONLY_CONN_FLAGS.iter().find(|&&id| args.explicit.iter().any(|e| e == id)) {
+            return Err(usage_err(format!("{} on `folo train` requires `--cloud <CONNECTION_ID>`", flag_name(id))).hint("pass `--cloud <CONNECTION_ID>` to train on a cloud connection, or omit the flag for local training"));
+        }
+        Ok(())
     }
-    Ok(())
+    fn open_session(args: &TrainArgs) -> Result<StoreSession, CliError> {
+        StoreSession::open(args.server.as_deref(), args.data_dir.clone(), args.token.as_deref(), args.tls_ca.as_deref(), None, false, None).map(|(s, _)| s)
+    }
+    fn resolve_cloud_head(explicit: Option<HeadArg>, weights_head: Option<Head>) -> Head { explicit.map(Into::into).or(weights_head).unwrap_or(Head::O2m) }
+    fn select_default_offer(offers: &[CloudOffer], connection_id: &str) -> Result<String, CliError> {
+        offers.iter().find(|o| o.availability != CloudAvailability::None).map(|o| o.id.clone()).ok_or_else(|| not_found_err("offer_not_found", format!("connection '{connection_id}' has no in-stock offers right now")).hint("run `folo cloud offers <CONNECTION_ID>` to inspect availability or pass `--offer <OFFER_ID>`"))
+    }
+    fn failed_run_error(run: &Run) -> CliError {
+        let code = run.error_code.as_deref().unwrap_or("training_failed");
+        CliError::new(ExitCode::of(code), code, run.error.clone().unwrap_or_else(|| format!("cloud run {} failed", run.id)))
+    }
+    fn emit_record(mut rec: serde_json::Value, preemption: Option<&CloudPreemptionStatus>, out: Out) {
+        if let Some(p) = preemption { rec["cloud_preemption"] = json!(p); }
+        out.record(&rec);
+    }
 }
 
 /// Validates cloud-mode arguments before touching disk or the network.
@@ -150,19 +163,6 @@ pub(super) fn validate_cloud_args(args: &TrainArgs) -> Result<(folo_api::Arch, O
         hint: "pick a v1 architecture (`folo-n`..`folo-x`) for `--cloud`, or omit `--cloud` to train locally"
     );
     Ok((arch, None))
-}
-
-fn open_session(args: &TrainArgs) -> Result<StoreSession, CliError> {
-    StoreSession::open(
-        args.server.as_deref(),
-        args.data_dir.clone(),
-        args.token.as_deref(),
-        args.tls_ca.as_deref(),
-        None,
-        false,
-        None,
-    )
-    .map(|(s, _)| s)
 }
 
 pub(super) fn train_cloud(mut args: TrainArgs, out: Out) -> Result<(), CliError> {
@@ -285,36 +285,6 @@ pub(super) fn train_cloud(mut args: TrainArgs, out: Out) -> Result<(), CliError>
 
     let poll = if session.local.is_some() { POLL_LOCAL } else { POLL_SERVER };
     follow_cloud_run_with_poll(&session, &run.id, &stop, args.json_events, out, poll)
-}
-
-fn resolve_cloud_head(explicit: Option<HeadArg>, weights_head: Option<Head>) -> Head {
-    explicit.map(Into::into).or(weights_head).unwrap_or(Head::O2m)
-}
-
-fn select_default_offer(offers: &[CloudOffer], connection_id: &str) -> Result<String, CliError> {
-    offers.iter().find(|o| o.availability != CloudAvailability::None).map(|o| o.id.clone()).ok_or_else(|| {
-        not_found_err(
-            "offer_not_found",
-            format!("connection '{connection_id}' has no in-stock offers right now"),
-        )
-        .hint("run `folo cloud offers <CONNECTION_ID>` to inspect availability or pass `--offer <OFFER_ID>`")
-    })
-}
-
-fn failed_run_error(run: &Run) -> CliError {
-    let code = run.error_code.as_deref().unwrap_or("training_failed");
-    CliError::new(
-        ExitCode::of(code),
-        code,
-        run.error.clone().unwrap_or_else(|| format!("cloud run {} failed", run.id)),
-    )
-}
-
-fn emit_record(mut rec: serde_json::Value, preemption: Option<&CloudPreemptionStatus>, out: Out) {
-    if let Some(p) = preemption {
-        rec["cloud_preemption"] = json!(p);
-    }
-    out.record(&rec);
 }
 
 #[derive(PartialEq, Eq)]

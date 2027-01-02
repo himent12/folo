@@ -100,41 +100,25 @@ impl CancelSlot {
         Ok(child)
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, CancelState> {
-        self.inner.0.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    pub(in super::super) fn is_cancelled(&self) -> bool {
-        self.lock().cancelled
-    }
-
-    pub(in super::super) fn had_child(&self) -> bool {
-        self.lock().had_child
-    }
-
-    #[cfg(test)]
-    pub(in super::super) fn mark_child_for_test(&self) {
-        self.lock().had_child = true;
+    delegate_methods! {
+        fn lock(&self) -> std::sync::MutexGuard<'_, CancelState> { self.inner.0.lock().unwrap_or_else(|e| e.into_inner()) }
+        /// Returns whether the slot has been cancelled.
+        pub(in super::super) fn is_cancelled(&self) -> bool { self.lock().cancelled }
+        /// Returns whether a child subprocess was spawned on this slot.
+        pub(in super::super) fn had_child(&self) -> bool { self.lock().had_child }
+        /// Marks the slot cancelled and forcefully terminates any active subprocess tree while still unreaped.
+        pub(in super::super) fn cancel(&self) { let mut g = self.lock(); g.cancelled = true; self.inner.1.notify_all(); if let Some(pid) = g.active_pid.take() { terminate_pid_tree(pid); } }
+        /// Terminates the still-unreaped process group/tree (even if a direct wrapper child already exited to
+        /// zombie while a background helper survives), clears `active_pid` atomically, and reaps `child`.
+        fn kill_and_reap_child(&self, child: &mut Child, pid: u32) { let need_kill = { let mut g = self.lock(); (g.active_pid == Some(pid)).then(|| g.active_pid = None).is_some() }; if need_kill { terminate_pid_tree(pid); } let _ = child.kill(); let _ = child.wait(); }
     }
 
     #[cfg(test)]
-    pub(in super::super) fn wait_cancelled(&self, timeout: Duration) -> bool {
-        self.inner
-            .1
-            .wait_timeout_while(self.lock(), timeout, |s| !s.cancelled)
-            .unwrap_or_else(|e| e.into_inner())
-            .0
-            .cancelled
-    }
-
-    /// Marks the slot cancelled and forcefully terminates any active subprocess tree while still unreaped.
-    pub(in super::super) fn cancel(&self) {
-        let mut g = self.lock();
-        g.cancelled = true;
-        self.inner.1.notify_all();
-        if let Some(pid) = g.active_pid.take() {
-            terminate_pid_tree(pid);
-        }
+    delegate_methods! {
+        /// Marks the slot as having spawned a child in unit tests.
+        pub(in super::super) fn mark_child_for_test(&self) { self.lock().had_child = true; }
+        /// Waits until the slot is cancelled or `timeout` elapses in unit tests.
+        pub(in super::super) fn wait_cancelled(&self, timeout: Duration) -> bool { self.inner.1.wait_timeout_while(self.lock(), timeout, |s| !s.cancelled).unwrap_or_else(|e| e.into_inner()).0.cancelled }
     }
 
     /// Reaps `child` while holding the slot lock across `try_wait` + `active_pid` removal, optionally
@@ -169,34 +153,12 @@ impl CancelSlot {
             return status.ok_or_else(timeout_io_err);
         }
     }
-
-    /// Terminates the still-unreaped process group/tree (even if a direct wrapper child already exited to
-    /// zombie while a background helper survives), clears `active_pid` atomically, and reaps `child`.
-    fn kill_and_reap_child(&self, child: &mut Child, pid: u32) {
-        let need_kill = {
-            let mut g = self.lock();
-            (g.active_pid == Some(pid)).then(|| g.active_pid = None).is_some()
-        };
-        if need_kill {
-            terminate_pid_tree(pid);
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-    }
 }
 
-fn cancelled_io_err() -> std::io::Error {
-    std::io::Error::new(ErrorKind::Interrupted, "video process cancelled")
-}
-
-fn timeout_io_err() -> std::io::Error {
-    std::io::Error::new(ErrorKind::TimedOut, "video probe timed out")
-}
-
-fn kill_tree_and_wait(child: &mut Child, pid: u32) {
-    terminate_pid_tree(pid);
-    let _ = child.kill();
-    let _ = child.wait();
+delegate_methods! {
+    fn cancelled_io_err() -> std::io::Error { std::io::Error::new(ErrorKind::Interrupted, "video process cancelled") }
+    fn timeout_io_err() -> std::io::Error { std::io::Error::new(ErrorKind::TimedOut, "video probe timed out") }
+    fn kill_tree_and_wait(child: &mut Child, pid: u32) { terminate_pid_tree(pid); let _ = child.kill(); let _ = child.wait(); }
 }
 
 /// Drain continuously, retaining only the start of probe JSON or the end of diagnostics.
@@ -284,11 +246,14 @@ pub(in super::super) struct ChildProcessGuard {
 }
 
 impl ChildProcessGuard {
-    /// Only decoders and probes have a cancellation slot. The encoder is stopped by its writer.
-    pub(in super::super) fn new(mut child: Child, cancel_slot: Option<CancelSlot>) -> Self {
-        let pid = child.id();
-        let stderr_rx = child.stderr.take().map(|pipe| Capture::Diagnostics.drain(pipe));
-        Self { child: Some(child), pid, stderr_rx, cancel_slot }
+    delegate_methods! {
+        /// Only decoders and probes have a cancellation slot. The encoder is stopped by its writer.
+        pub(in super::super) fn new(mut child: Child, cancel_slot: Option<CancelSlot>) -> Self { let pid = child.id(); let stderr_rx = child.stderr.take().map(|pipe| Capture::Diagnostics.drain(pipe)); Self { child: Some(child), pid, stderr_rx, cancel_slot } }
+        /// Terminates and reaps the guarded child process tree and drains remaining stderr briefly.
+        pub(in super::super) fn kill_and_reap(&mut self) {
+            if let Some(mut child) = self.child.take() { if let Some(slot) = &self.cancel_slot { slot.kill_and_reap_child(&mut child, self.pid); } else { kill_tree_and_wait(&mut child, self.pid); } }
+            if let Some(rx) = self.stderr_rx.take() { let _ = rx.recv_timeout(POST_KILL_STDERR_GRACE); }
+        }
     }
 
     /// Reaps the child safely (while stderr drains asynchronously), then collects buffered stderr with a
@@ -310,19 +275,6 @@ impl ChildProcessGuard {
         let status = status_res?;
         let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
         Ok((status, stderr))
-    }
-
-    pub(in super::super) fn kill_and_reap(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            if let Some(slot) = &self.cancel_slot {
-                slot.kill_and_reap_child(&mut child, self.pid);
-            } else {
-                kill_tree_and_wait(&mut child, self.pid);
-            }
-        }
-        if let Some(rx) = self.stderr_rx.take() {
-            let _ = rx.recv_timeout(POST_KILL_STDERR_GRACE);
-        }
     }
 }
 

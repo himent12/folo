@@ -49,6 +49,50 @@ macro_rules! ensure_ffi {
 }
 pub(crate) use ensure_ffi;
 
+/// Generate thin forwarding or expression/block-bodied functions/methods without repetitive formatting.
+macro_rules! delegate_methods {
+    () => {};
+    (@gen [$($head:tt)*] [$($g:tt)*] > ($($args:tt)*) $(-> $ret:ty)? => $body:expr; $($rest:tt)*) => {
+        $($head)* < $($g)* > ($($args)*) $(-> $ret)? { $body }
+        $crate::error::delegate_methods!($($rest)*);
+    };
+    (@gen [$($head:tt)*] [$($g:tt)*] > ($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } $($rest:tt)*) => {
+        $($head)* < $($g)* > ($($args)*) $(-> $ret)? { $($body)* }
+        $crate::error::delegate_methods!($($rest)*);
+    };
+    (@gen [$($head:tt)*] [$($g:tt)*] >> ($($args:tt)*) $(-> $ret:ty)? => $body:expr; $($rest:tt)*) => {
+        $($head)* < $($g)* > > ($($args)*) $(-> $ret)? { $body }
+        $crate::error::delegate_methods!($($rest)*);
+    };
+    (@gen [$($head:tt)*] [$($g:tt)*] >> ($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } $($rest:tt)*) => {
+        $($head)* < $($g)* > > ($($args)*) $(-> $ret)? { $($body)* }
+        $crate::error::delegate_methods!($($rest)*);
+    };
+    (@gen [$($head:tt)*] [$($g:tt)*] $t:tt $($rest:tt)*) => {
+        $crate::error::delegate_methods!(@gen [$($head)*] [$($g)* $t] $($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis const fn $name:ident < $($rest:tt)*) => { $crate::error::delegate_methods!(@gen [$(#[$m])* $vis const fn $name] [] $($rest)*); };
+    ($(#[$m:meta])* $vis:vis unsafe fn $name:ident < $($rest:tt)*) => { $crate::error::delegate_methods!(@gen [$(#[$m])* $vis unsafe fn $name] [] $($rest)*); };
+    ($(#[$m:meta])* $vis:vis fn $name:ident < $($rest:tt)*) => { $crate::error::delegate_methods!(@gen [$(#[$m])* $vis fn $name] [] $($rest)*); };
+    ($(#[$m:meta])* $vis:vis const fn $name:ident($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } $($rest:tt)*) => {
+        $(#[$m])* $vis const fn $name($($args)*) $(-> $ret)? { $($body)* }
+        $crate::error::delegate_methods!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis unsafe fn $name:ident($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } $($rest:tt)*) => {
+        $(#[$m])* $vis unsafe fn $name($($args)*) $(-> $ret)? { $($body)* }
+        $crate::error::delegate_methods!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis fn $name:ident($($args:tt)*) $(-> $ret:ty)? => $body:expr; $($rest:tt)*) => {
+        $(#[$m])* $vis fn $name($($args)*) $(-> $ret)? { $body }
+        $crate::error::delegate_methods!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis fn $name:ident($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } $($rest:tt)*) => {
+        $(#[$m])* $vis fn $name($($args)*) $(-> $ret)? { $($body)* }
+        $crate::error::delegate_methods!($($rest)*);
+    };
+}
+pub(crate) use delegate_methods;
+
 /// Structured internal FFI error mapped to [`FoloStatus`] and thread-local diagnostics.
 #[derive(Debug, Clone)]
 pub(crate) struct FfiError {
@@ -65,20 +109,13 @@ macro_rules! err_ctors {
 }
 
 impl FfiError {
-    pub(crate) fn new(status: FoloStatus, message: impl Into<String>) -> Self {
-        Self { status, message: message.into() }
-    }
-
-    pub(crate) fn null_ptr(name: &str) -> Self {
-        Self::new(FoloStatus::NullPointer, format!("required pointer `{name}` must not be NULL"))
-    }
-
-    pub(crate) fn invalid_utf8(name: &str, err: std::str::Utf8Error) -> Self {
-        Self::new(FoloStatus::InvalidUtf8, format!("argument `{name}` is not valid UTF-8: {err}"))
-    }
-
-    pub(crate) fn invalid_handle(kind: &str) -> Self {
-        Self::new(FoloStatus::InvalidHandle, format!("invalid or already freed {kind} handle"))
+    delegate_methods! {
+        pub(crate) fn new(status: FoloStatus, message: impl Into<String>) -> Self => Self { status, message: message.into() };
+        pub(crate) fn null_ptr(name: &str) -> Self => Self::new(FoloStatus::NullPointer, format!("required pointer `{name}` must not be NULL"));
+        pub(crate) fn invalid_utf8(name: &str, err: std::str::Utf8Error) -> Self => Self::new(FoloStatus::InvalidUtf8, format!("argument `{name}` is not valid UTF-8: {err}"));
+        pub(crate) fn invalid_handle(kind: &str) -> Self => Self::new(FoloStatus::InvalidHandle, format!("invalid or already freed {kind} handle"));
+        pub(crate) fn from_nn(err: folo_nn::Error) -> Self => Self::from_vision(folo_vision::Error::Nn(err));
+        pub(crate) fn from_data(err: folo_data::DataError) -> Self => match &err { folo_data::DataError::Io { .. } => Self::io(err.to_string()), _ => Self::invalid_image(err.to_string()) };
     }
 
     err_ctors! {
@@ -103,17 +140,6 @@ impl FfiError {
         };
         Self::new(status, err.summary())
     }
-
-    pub(crate) fn from_nn(err: folo_nn::Error) -> Self {
-        Self::from_vision(folo_vision::Error::Nn(err))
-    }
-
-    pub(crate) fn from_data(err: folo_data::DataError) -> Self {
-        match &err {
-            folo_data::DataError::Io { .. } => Self::io(err.to_string()),
-            _ => Self::invalid_image(err.to_string()),
-        }
-    }
 }
 
 struct LastErrorSlot {
@@ -127,192 +153,62 @@ thread_local! {
     };
 }
 
-/// Clears the current thread's last-error slot (TLS-teardown safe).
-pub(crate) fn clear_last_error() {
-    let _ = LAST_ERROR.try_with(|slot| {
-        if let Ok(mut s) = slot.try_borrow_mut() {
-            s.message = None;
-            s.code = None;
-        }
-    });
-}
-
-/// Records `err` into the current thread's last-error slot and returns its integer status code
-/// (TLS-teardown safe).
-pub(crate) fn set_last_error(err: &FfiError) -> i32 {
-    let sanitized =
-        if err.message.contains('\0') { err.message.replace('\0', " ") } else { err.message.clone() };
-    let cmsg = CString::new(sanitized).unwrap_or_else(|_| c"error formatting message".to_owned());
-    let _ = LAST_ERROR.try_with(|slot| {
-        if let Ok(mut s) = slot.try_borrow_mut() {
-            s.message = Some(cmsg);
-            s.code = Some(err.status.as_code_cstr());
-        }
-    });
-    err.status.code()
-}
-
-fn read_last_error(pick: impl FnOnce(&LastErrorSlot) -> Option<*const c_char>) -> *const c_char {
-    LAST_ERROR
-        .try_with(|slot| slot.try_borrow().ok().and_then(|s| pick(&s)).unwrap_or(std::ptr::null()))
-        .unwrap_or(std::ptr::null())
-}
-
-/// Returns a borrowed pointer to the thread-local error message, or NULL if no error is stored
-/// (or during TLS teardown).
-pub(crate) fn last_error_ptr() -> *const c_char {
-    read_last_error(|s| s.message.as_ref().map(|m| m.as_ptr()))
-}
-
-/// Returns a borrowed pointer to the thread-local snake_case error code, or NULL if no error is stored
-/// (or during TLS teardown).
-pub(crate) fn last_error_code_ptr() -> *const c_char {
-    read_last_error(|s| s.code.map(CStr::as_ptr))
-}
-
-fn panic_message(payload: &(dyn Any + Send)) -> String {
-    if let Some(s) = payload.downcast_ref::<&str>() {
-        format!("internal panic: {s}")
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        format!("internal panic: {s}")
-    } else {
-        "internal panic: non-string payload".into()
-    }
-}
-
-/// Runs an FFI operation inside `catch_unwind`, clearing or populating `LAST_ERROR`.
-pub(crate) fn ffi_guard<F: FnOnce() -> FfiResult<()>>(f: F) -> i32 {
-    clear_last_error();
-    match catch_unwind(AssertUnwindSafe(f)) {
-        Ok(Ok(())) => FoloStatus::Ok.code(),
-        Ok(Err(err)) => set_last_error(&err),
-        Err(p) => set_last_error(&FfiError::new(FoloStatus::Panic, panic_message(p.as_ref()))),
-    }
-}
-
-/// Runs a `*_free` cleanup inside `catch_unwind` without touching `LAST_ERROR`.
-pub(crate) fn ffi_free_guard<F: FnOnce()>(f: F) {
-    let _ = catch_unwind(AssertUnwindSafe(f));
-}
-
-/// Validates and borrows a required NUL-terminated UTF-8 C string, constructing the argument label
-/// lazily only on error so hot paths allocate nothing.
-///
-/// # Safety
-/// If non-null, `ptr` must point to a valid NUL-terminated byte sequence readable for the
-/// duration of `'a`.
-pub(crate) unsafe fn read_cstr_lazy<'a, N: AsRef<str>>(
-    ptr: *const c_char,
-    name: impl FnOnce() -> N,
-) -> FfiResult<&'a str> {
-    ensure_ffi!(!ptr.is_null(), FfiError::null_ptr(name().as_ref()));
-    // SAFETY: Caller guarantees `ptr` points to a readable NUL-terminated C string.
-    unsafe { CStr::from_ptr(ptr) }.to_str().map_err(|e| FfiError::invalid_utf8(name().as_ref(), e))
-}
-
-/// Validates and borrows a required NUL-terminated UTF-8 C string.
-///
-/// # Safety
-/// If non-null, `ptr` must point to a valid NUL-terminated byte sequence readable for the
-/// duration of `'a`.
-pub(crate) unsafe fn read_cstr<'a>(ptr: *const c_char, name: &str) -> FfiResult<&'a str> {
-    // SAFETY: Forwarded from caller.
-    unsafe { read_cstr_lazy(ptr, || name) }
-}
-
-/// Validates and borrows an optional NUL-terminated UTF-8 C string (`NULL` or empty returns `None`).
-///
-/// # Safety
-/// If non-null, `ptr` must point to a valid NUL-terminated byte sequence readable for the
-/// duration of `'a`.
-pub(crate) unsafe fn read_opt_cstr<'a>(ptr: *const c_char, name: &str) -> FfiResult<Option<&'a str>> {
-    if ptr.is_null() {
-        return Ok(None);
-    }
-    // SAFETY: Caller guarantees `ptr` points to a readable NUL-terminated C string.
-    let s = unsafe { read_cstr(ptr, name)? };
-    if s.trim().is_empty() { Ok(None) } else { Ok(Some(s)) }
-}
-
-/// Clear a required output before validation and publish it only after the operation succeeds.
-/// The pointer checks, operation and writes all run inside the usual panic and error guard.
-///
-/// # Safety
-/// If non-null, `out` must stay aligned and writable for a pointer throughout the call.
-pub(crate) unsafe fn ffi_out<T>(
-    out: *mut *mut T,
-    name: &str,
-    operation: impl FnOnce() -> FfiResult<*mut T>,
-) -> i32 {
-    ffi_guard(|| {
-        ensure_ffi!(!out.is_null(), FfiError::null_ptr(name));
-        // SAFETY: The caller guarantees a valid output slot when non-null.
-        unsafe { *out = std::ptr::null_mut() };
-        let result = operation()?;
-        // SAFETY: The same slot is still writable. Transfer ownership to the caller.
-        unsafe { *out = result };
-        Ok(())
-    })
-}
-
-pub(crate) fn to_json(value: &impl serde::Serialize) -> FfiResult<String> {
-    serde_json::to_string(value).map_err(json_error)
-}
-
-pub(crate) fn json_error(e: serde_json::Error) -> FfiError {
-    FfiError::internal(format!("JSON serialization failed: {e}"))
-}
-
-/// Converts `s` into a [`CString`], failing cleanly on unexpected interior NUL bytes.
-pub(crate) fn make_cstring(s: impl Into<Vec<u8>>) -> FfiResult<CString> {
-    CString::new(s)
-        .map_err(|_| FfiError::internal("output string unexpectedly contained an interior NUL byte"))
-}
-
-/// Converts `s` into a heap-allocated NUL-terminated C string owned by the caller
-/// (must be freed at most once with `folo_string_free`).
-pub(crate) fn alloc_owned_cstring(s: String) -> FfiResult<*mut c_char> {
-    Ok(make_cstring(s)?.into_raw())
-}
-
-/// Frees a C string previously allocated by [`alloc_owned_cstring`].
-/// Safe on NULL; non-null pointers must be freed at most once.
-///
-/// # Safety
-/// `ptr` must be NULL or a live pointer previously returned by [`alloc_owned_cstring`].
-pub(crate) unsafe fn free_owned_cstring(ptr: *mut c_char) {
-    if ptr.is_null() {
-        return;
-    }
-    // SAFETY: Caller guarantees `ptr` came from `CString::into_raw` and has not been freed.
-    let _ = unsafe { CString::from_raw(ptr) };
-}
-
-pub(crate) fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-pub(crate) fn check_non_empty_path(path: &Path, name: &str) -> FfiResult<()> {
-    ensure_ffi!(!path.as_os_str().is_empty(), FfiError::invalid_config(format!("{name} must not be empty")));
-    Ok(())
-}
-
-/// Reads a model file for loading or export. Its tensors are the first large buffers of a process, so the CPU buffer
-/// cache is fitted to the container before.
-pub(crate) fn read_model_file(path: &Path) -> FfiResult<folo_nn::io::ModelFile> {
-    check_non_empty_path(path, "model_path")?;
-    crate::device::fit_cpu_cache();
-    let bytes =
-        std::fs::read(path).map_err(|e| FfiError::io(format!("cannot read {}: {e}", path.display())))?;
-    folo_nn::io::ModelFile::from_bytes(bytes).map_err(FfiError::from_nn)
-}
-
-pub(crate) fn validate_imgsz(sz: u32, label: &str) -> FfiResult<()> {
-    ensure_ffi!(
-        sz > 0 && sz.is_multiple_of(32) && sz <= 8192,
-        FfiError::invalid_config(format!("{label} must be a multiple of 32 in 32..=8192, got {sz}")),
-    );
-    Ok(())
+delegate_methods! {
+    /// Clears the current thread's last-error slot (TLS-teardown safe).
+    pub(crate) fn clear_last_error() { let _ = LAST_ERROR.try_with(|slot| { if let Ok(mut s) = slot.try_borrow_mut() { (s.message, s.code) = (None, None); } }); }
+    /// Records `err` into the current thread's last-error slot and returns its integer status code (TLS-teardown safe).
+    pub(crate) fn set_last_error(err: &FfiError) -> i32 { let sanitized = if err.message.contains('\0') { err.message.replace('\0', " ") } else { err.message.clone() }; let cmsg = CString::new(sanitized).unwrap_or_else(|_| c"error formatting message".to_owned()); let _ = LAST_ERROR.try_with(|slot| { if let Ok(mut s) = slot.try_borrow_mut() { (s.message, s.code) = (Some(cmsg), Some(err.status.as_code_cstr())); } }); err.status.code() }
+    fn read_last_error(pick: impl FnOnce(&LastErrorSlot) -> Option<*const c_char>) -> *const c_char { LAST_ERROR.try_with(|slot| slot.try_borrow().ok().and_then(|s| pick(&s)).unwrap_or(std::ptr::null())).unwrap_or(std::ptr::null()) }
+    /// Returns a borrowed pointer to the thread-local error message, or NULL if no error is stored (or during TLS teardown).
+    pub(crate) fn last_error_ptr() -> *const c_char => read_last_error(|s| s.message.as_ref().map(|m| m.as_ptr()));
+    /// Returns a borrowed pointer to the thread-local snake_case error code, or NULL if no error is stored (or during TLS teardown).
+    pub(crate) fn last_error_code_ptr() -> *const c_char => read_last_error(|s| s.code.map(CStr::as_ptr));
+    /// Runs a `*_free` cleanup inside `catch_unwind` without touching `LAST_ERROR`.
+    pub(crate) fn ffi_free_guard<F: FnOnce()>(f: F) => { let _ = catch_unwind(AssertUnwindSafe(f)); };
+    /// Serializes `value` to JSON, mapping errors to [`FfiError::internal`].
+    pub(crate) fn to_json(value: &impl serde::Serialize) -> FfiResult<String> => serde_json::to_string(value).map_err(json_error);
+    /// Wraps a `serde_json::Error` as an internal [`FfiError`].
+    pub(crate) fn json_error(e: serde_json::Error) -> FfiError => FfiError::internal(format!("JSON serialization failed: {e}"));
+    /// Converts `s` into a [`CString`], failing cleanly on unexpected interior NUL bytes.
+    pub(crate) fn make_cstring(s: impl Into<Vec<u8>>) -> FfiResult<CString> => CString::new(s).map_err(|_| FfiError::internal("output string unexpectedly contained an interior NUL byte"));
+    /// Converts `s` into a heap-allocated NUL-terminated C string owned by the caller (must be freed at most once with `folo_string_free`).
+    pub(crate) fn alloc_owned_cstring(s: String) -> FfiResult<*mut c_char> => Ok(make_cstring(s)?.into_raw());
+    /// Locks `m`, recovering transparently from poison.
+    pub(crate) fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> => m.lock().unwrap_or_else(|e| e.into_inner());
+    /// Rejects an empty path argument with [`FoloStatus::InvalidConfig`].
+    pub(crate) fn check_non_empty_path(path: &Path, name: &str) -> FfiResult<()> => { ensure_ffi!(!path.as_os_str().is_empty(), FfiError::invalid_config(format!("{name} must not be empty"))); Ok(()) };
+    /// Validates `sz` as a multiple of 32 in `32..=8192`.
+    pub(crate) fn validate_imgsz(sz: u32, label: &str) -> FfiResult<()> => { ensure_ffi!(sz > 0 && sz.is_multiple_of(32) && sz <= 8192, FfiError::invalid_config(format!("{label} must be a multiple of 32 in 32..=8192, got {sz}"))); Ok(()) };
+    fn panic_message(payload: &(dyn Any + Send)) -> String { if let Some(s) = payload.downcast_ref::<&str>() { format!("internal panic: {s}") } else if let Some(s) = payload.downcast_ref::<String>() { format!("internal panic: {s}") } else { "internal panic: non-string payload".into() } }
+    /// Runs an FFI operation inside `catch_unwind`, clearing or populating `LAST_ERROR`.
+    pub(crate) fn ffi_guard<F: FnOnce() -> FfiResult<()>>(f: F) -> i32 { clear_last_error(); match catch_unwind(AssertUnwindSafe(f)) { Ok(Ok(())) => FoloStatus::Ok.code(), Ok(Err(err)) => set_last_error(&err), Err(p) => set_last_error(&FfiError::new(FoloStatus::Panic, panic_message(p.as_ref()))) } }
+    /// Validates and borrows a required NUL-terminated UTF-8 C string, constructing the argument label lazily only on error so hot paths allocate nothing.
+    ///
+    /// # Safety
+    /// If non-null, `ptr` must point to a valid NUL-terminated byte sequence readable for the duration of `'a`.
+    pub(crate) unsafe fn read_cstr_lazy<'a, N: AsRef<str>>(ptr: *const c_char, name: impl FnOnce() -> N) -> FfiResult<&'a str> { ensure_ffi!(!ptr.is_null(), FfiError::null_ptr(name().as_ref())); unsafe { CStr::from_ptr(ptr) }.to_str().map_err(|e| FfiError::invalid_utf8(name().as_ref(), e)) }
+    /// Validates and borrows a required NUL-terminated UTF-8 C string.
+    ///
+    /// # Safety
+    /// If non-null, `ptr` must point to a valid NUL-terminated byte sequence readable for the duration of `'a`.
+    pub(crate) unsafe fn read_cstr<'a>(ptr: *const c_char, name: &str) -> FfiResult<&'a str> { unsafe { read_cstr_lazy(ptr, || name) } }
+    /// Validates and borrows an optional NUL-terminated UTF-8 C string (`NULL` or empty returns `None`).
+    ///
+    /// # Safety
+    /// If non-null, `ptr` must point to a valid NUL-terminated byte sequence readable for the duration of `'a`.
+    pub(crate) unsafe fn read_opt_cstr<'a>(ptr: *const c_char, name: &str) -> FfiResult<Option<&'a str>> { if ptr.is_null() { return Ok(None); } let s = unsafe { read_cstr(ptr, name)? }; if s.trim().is_empty() { Ok(None) } else { Ok(Some(s)) } }
+    /// Clear a required output before validation and publish it only after the operation succeeds.
+    ///
+    /// # Safety
+    /// If non-null, `out` must stay aligned and writable for a pointer throughout the call.
+    pub(crate) unsafe fn ffi_out<T>(out: *mut *mut T, name: &str, operation: impl FnOnce() -> FfiResult<*mut T>) -> i32 { ffi_guard(|| { ensure_ffi!(!out.is_null(), FfiError::null_ptr(name)); unsafe { *out = std::ptr::null_mut() }; let result = operation()?; unsafe { *out = result }; Ok(()) }) }
+    /// Frees a C string previously allocated by [`alloc_owned_cstring`].
+    ///
+    /// # Safety
+    /// `ptr` must be NULL or a live pointer previously returned by [`alloc_owned_cstring`].
+    pub(crate) unsafe fn free_owned_cstring(ptr: *mut c_char) { if !ptr.is_null() { let _ = unsafe { CString::from_raw(ptr) }; } }
+    /// Reads a model file for loading or export. Its tensors are the first large buffers of a process, so the CPU buffer cache is fitted to the container before.
+    pub(crate) fn read_model_file(path: &Path) -> FfiResult<folo_nn::io::ModelFile> { check_non_empty_path(path, "model_path")?; crate::device::fit_cpu_cache(); let bytes = std::fs::read(path).map_err(|e| FfiError::io(format!("cannot read {}: {e}", path.display())))?; folo_nn::io::ModelFile::from_bytes(bytes).map_err(FfiError::from_nn) }
 }
 
 #[cfg(test)]

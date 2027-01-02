@@ -197,6 +197,10 @@ impl InferenceSpec {
         pub fn needs_val_preset_feature(&self) -> bool => self.needs_preset_feature() || self.max_det.is_some();
         /// Builds a legacy-raw spec from `ValRequest` (for older Rust `Store::val` callers).
         pub fn legacy_val(req: &ValRequest) -> Self => Self { conf: Some(req.conf), iou: Some(req.iou), ..Self::default() };
+        /// Extracts legacy [`PredictPostproc`] fields for fallback forwarding.
+        pub fn to_legacy_postproc(&self) -> PredictPostproc => PredictPostproc { fusion: self.fusion.unwrap_or_default(), fusion_iou: self.fusion_iou.unwrap_or(FUSION_IOU), score: self.score.unwrap_or_default(), nms_kind: self.nms_kind.unwrap_or(NmsKind::Standard), iou_alpha: self.iou_alpha.unwrap_or(DEFAULT_IOU_FUSION_ALPHA) };
+        /// Converts explicit fields into [`PresetOverrides`] for centralized resolution.
+        pub fn to_preset_overrides(&self, imgsz: Option<u32>, multi_view: MultiViewMode) -> PresetOverrides => PresetOverrides { imgsz, rect: self.rect, conf: self.conf, iou: self.iou, max_det: self.max_det.map(|m| m as usize), multi_label: None, head: None, fusion: self.fusion, fusion_iou: self.fusion_iou, score: self.score, nms_kind: self.nms_kind, iou_alpha: self.iou_alpha, iou_rank_blend: None, refine_edges: self.refine_edges, multi_view, ..PresetOverrides::default() };
     }
 
     /// Builds a legacy-raw spec from `PredictInput` and `PredictPostproc` (for older Rust `Store::predict` callers).
@@ -215,114 +219,34 @@ impl InferenceSpec {
             refine_edges: None,
         }
     }
-
-    /// Extracts legacy [`PredictPostproc`] fields for fallback forwarding.
-    pub fn to_legacy_postproc(&self) -> PredictPostproc {
-        PredictPostproc {
-            fusion: self.fusion.unwrap_or_default(),
-            fusion_iou: self.fusion_iou.unwrap_or(FUSION_IOU),
-            score: self.score.unwrap_or_default(),
-            nms_kind: self.nms_kind.unwrap_or(NmsKind::Standard),
-            iou_alpha: self.iou_alpha.unwrap_or(DEFAULT_IOU_FUSION_ALPHA),
-        }
-    }
-
-    /// Converts explicit fields into [`PresetOverrides`] for centralized resolution.
-    pub fn to_preset_overrides(&self, imgsz: Option<u32>, multi_view: MultiViewMode) -> PresetOverrides {
-        PresetOverrides {
-            imgsz,
-            rect: self.rect,
-            conf: self.conf,
-            iou: self.iou,
-            max_det: self.max_det.map(|m| m as usize),
-            multi_label: None,
-            head: None,
-            fusion: self.fusion,
-            fusion_iou: self.fusion_iou,
-            score: self.score,
-            nms_kind: self.nms_kind,
-            iou_alpha: self.iou_alpha,
-            iou_rank_blend: None,
-            refine_edges: self.refine_edges,
-            multi_view,
-            ..PresetOverrides::default()
-        }
-    }
 }
 
-/// Clamps tile/TTA `max_det` overrides against `resolved_max_det` and returns the effective `max_det`.
-pub(crate) fn clamp_predict_max_det(options: &mut PredictOptions, resolved_max_det: usize) -> usize {
-    if let Some(tile) = &mut options.tile {
-        tile.max_det = tile.max_det.min(resolved_max_det);
-        return tile.max_det;
-    }
-    if let Some(tta) = &mut options.tta {
-        let cap = tta.max_det.map_or(resolved_max_det, |n| n.min(resolved_max_det));
-        tta.max_det = Some(cap);
-        return cap;
-    }
-    resolved_max_det
-}
-
-/// Parses an optional JSON value into [`Option<NmsKind>`] (`null` / absent returns `None`).
-pub fn parse_nms_kind_value(raw: Option<serde_json::Value>) -> Result<Option<NmsKind>> {
-    match raw {
-        None | Some(serde_json::Value::Null) => Ok(None),
-        Some(serde_json::Value::String(s)) => parse_nms_kind_str(&s).map(Some),
-        Some(v) => serde_json::from_value(v).map(Some).map_err(|e| bad_field("nms_kind", e)),
-    }
-}
-
-/// Runs model-independent validation shared by real and mock `predict_with_spec`.
-pub(crate) fn prevalidate_predict(input: &crate::store::PredictInput, spec: &InferenceSpec) -> Result<()> {
-    check_predict_options(&input.options)?;
-    check_inference_spec(spec, &input.options)?;
-    input.output.check()?;
-    if let Some(map) = &input.per_class_conf {
-        check_per_class_conf(map, None)?;
-    }
-    Ok(())
-}
-
-/// Parses a string or JSON object form of [`NmsKind`] for HTTP multipart and MCP inputs.
-pub fn parse_nms_kind_str(s: &str) -> Result<NmsKind> {
-    let trimmed = s.trim();
-    if trimmed.starts_with('{') {
-        return serde_json::from_str(trimmed).map_err(|e| bad_field("nms_kind", e));
-    }
-    let sigma = folo_vision::nms::DEFAULT_SOFT_NMS_SIGMA;
-    match trimmed.to_ascii_lowercase().as_str() {
-        "standard" => Ok(NmsKind::Standard),
-        "diou" => Ok(NmsKind::Diou),
-        "soft_linear" | "soft-linear" => Ok(NmsKind::SoftLinear),
-        "soft_gaussian" | "soft-gaussian" => Ok(NmsKind::SoftGaussian { sigma }),
-        "matrix_linear" | "matrix-linear" => Ok(NmsKind::MatrixLinear),
-        "matrix_gaussian" | "matrix-gaussian" => Ok(NmsKind::MatrixGaussian { sigma }),
-        other => Err(bad_field(
-            "nms_kind",
-            format!(
-                "expected standard, diou, soft_linear, soft_gaussian, matrix_linear, matrix_gaussian, or a \
-                 tagged JSON object, got `{other}`"
-            ),
-        )),
-    }
-}
-
-/// Validates [`InferenceSpec`] and its compatibility with `options` before touching models or proxies.
-pub fn check_inference_spec(spec: &InferenceSpec, options: &PredictOptions) -> Result<()> {
-    ensure(spec.preset != Some(InferencePreset::Unknown), || {
-        bad_field("preset", "expected fast, balanced, or accurate")
-    })?;
-    check_unit("conf", spec.conf)?;
-    check_unit("iou", spec.iou)?;
-    ensure(spec.max_det != Some(0), || bad_field("max_det", "must be at least 1"))?;
-    check_predict_postproc(&spec.to_legacy_postproc())?;
-    ensure(!(spec.refine_edges == Some(true) && (options.tile.is_some() || options.tta.is_some())), || {
-        bad_field(
-            "refine_edges",
-            "cannot be combined with tile or tta; RGB edge refinement only applies to single-pass inference",
-        )
-    })
+crate::util::delegate_methods! {
+    /// Clamps tile/TTA `max_det` overrides against `resolved_max_det` and returns the effective `max_det`.
+    pub(crate) fn clamp_predict_max_det(options: &mut PredictOptions, resolved_max_det: usize) -> usize { if let Some(tile) = &mut options.tile { tile.max_det = tile.max_det.min(resolved_max_det); tile.max_det } else if let Some(tta) = &mut options.tta { let cap = tta.max_det.map_or(resolved_max_det, |n| n.min(resolved_max_det)); tta.max_det = Some(cap); cap } else { resolved_max_det } }
+    /// Parses an optional JSON value into [`Option<NmsKind>`] (`null` / absent returns `None`).
+    pub fn parse_nms_kind_value(raw: Option<serde_json::Value>) -> Result<Option<NmsKind>> => match raw { None | Some(serde_json::Value::Null) => Ok(None), Some(serde_json::Value::String(s)) => parse_nms_kind_str(&s).map(Some), Some(v) => serde_json::from_value(v).map(Some).map_err(|e| bad_field("nms_kind", e)) };
+    /// Runs model-independent validation shared by real and mock `predict_with_spec`.
+    pub(crate) fn prevalidate_predict(input: &crate::store::PredictInput, spec: &InferenceSpec) -> Result<()> { check_predict_options(&input.options)?; check_inference_spec(spec, &input.options)?; input.output.check()?; if let Some(map) = &input.per_class_conf { check_per_class_conf(map, None)?; } Ok(()) }
+    /// Parses a string or JSON object form of [`NmsKind`] for HTTP multipart and MCP inputs.
+    pub fn parse_nms_kind_str(s: &str) -> Result<NmsKind> { let trimmed = s.trim(); if trimmed.starts_with('{') { return serde_json::from_str(trimmed).map_err(|e| bad_field("nms_kind", e)); } let sigma = folo_vision::nms::DEFAULT_SOFT_NMS_SIGMA; match trimmed.to_ascii_lowercase().as_str() { "standard" => Ok(NmsKind::Standard), "diou" => Ok(NmsKind::Diou), "soft_linear" | "soft-linear" => Ok(NmsKind::SoftLinear), "soft_gaussian" | "soft-gaussian" => Ok(NmsKind::SoftGaussian { sigma }), "matrix_linear" | "matrix-linear" => Ok(NmsKind::MatrixLinear), "matrix_gaussian" | "matrix-gaussian" => Ok(NmsKind::MatrixGaussian { sigma }), other => Err(bad_field("nms_kind", format!("expected standard, diou, soft_linear, soft_gaussian, matrix_linear, matrix_gaussian, or a tagged JSON object, got `{other}`"))) } }
+    /// Validates [`InferenceSpec`] and its compatibility with `options` before touching models or proxies.
+    pub fn check_inference_spec(spec: &InferenceSpec, options: &PredictOptions) -> Result<()> { ensure(spec.preset != Some(InferencePreset::Unknown), || bad_field("preset", "expected fast, balanced, or accurate"))?; check_unit("conf", spec.conf)?; check_unit("iou", spec.iou)?; ensure(spec.max_det != Some(0), || bad_field("max_det", "must be at least 1"))?; check_predict_postproc(&spec.to_legacy_postproc())?; ensure(!(spec.refine_edges == Some(true) && (options.tile.is_some() || options.tta.is_some())), || bad_field("refine_edges", "cannot be combined with tile or tta; RGB edge refinement only applies to single-pass inference")) }
+    fn axis_tile_count(img_len: u32, tile_len: u32, overlap: f32) -> usize { let tw = tile_len.min(img_len); if tw == img_len || tw == 0 { return 1; } let overlap_px = ((tw as f64) * (overlap as f64)).round() as u32; let stride = tw.saturating_sub(overlap_px.min(tw - 1)).max(1); ((img_len - tw) as usize).div_ceil(stride as usize) + 1 }
+    /// Validates optional per-class confidence thresholds.
+    pub fn check_per_class_conf(map: &BTreeMap<u32, f32>, num_classes: Option<usize>) -> Result<()> { validate_per_class_conf(map).map_err(|e| bad_field("per_class_conf", e))?; if let Some(nc) = num_classes && let Some(&class) = map.keys().find(|&&c| (c as usize) >= nc) { return Err(bad_config(format!("per_class_conf: class {class} is out of range for model with {nc} classes (0..{nc})"))); } Ok(()) }
+    /// Validates `max_preempt_retries` (`0..=20`, cloud compute only).
+    pub fn check_max_preempt_retries(retries: Option<u32>, has_compute: bool) -> Result<()> { let Some(n) = retries else { return Ok(()) }; ensure(has_compute, || bad_config("max_preempt_retries is only valid for cloud runs (set `compute` alongside it)").hint("omit `max_preempt_retries` for local training, or pass `compute` to train on cloud"))?; ensure(n <= MAX_PREEMPT_RETRIES, || bad_config(format!("max_preempt_retries must be in 0..={MAX_PREEMPT_RETRIES}, got {n}")).hint("pick a value in 0..=20 (0 disables automatic preemption recovery)")) }
+    /// Parses `folo-{n..x}` or `folo2-{n..x}` into `(Arch, Option<override>)`.
+    pub fn parse_arch_override(raw: &str) -> Result<(folo_api::Arch, Option<String>)> { if let Some(arch) = folo_api::Arch::parse(raw) { Ok((arch, None)) } else if let Some(scale) = raw.strip_prefix("folo2-") && let Some(arch) = folo_api::Arch::parse(&format!("folo-{scale}")) { Ok((arch, Some(raw.to_string()))) } else { Err(Error::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_body", format!("arch: expected one of folo-n, folo-s, folo-m, folo-l, folo-x, folo2-n, folo2-s, folo2-m, folo2-l, folo2-x, got {raw:?}"))) } }
+    /// Validates an optional architecture override and returns its scale [`folo_api::Arch`].
+    pub fn check_arch_override(arch: Option<&str>) -> Result<Option<folo_api::Arch>> => match arch { None => Ok(None), Some(raw) => parse_arch_override(raw).map(|(a, _)| Some(a)).map_err(|_| bad_config(format!("arch: unknown architecture {raw:?} (expected folo-n..folo-x or folo2-n..folo2-x)"))) };
+    /// Default run name for an explicit architecture string, truncated to [`crate::store::MAX_RUN_NAME_CHARS`].
+    pub fn default_run_name_for_arch(dataset: &str, arch: &str) -> String { let size = arch.strip_prefix("folo-").unwrap_or(arch); let room = crate::store::MAX_RUN_NAME_CHARS.saturating_sub(size.chars().count() + 1); format!("{}-{size}", dataset.chars().take(room).collect::<String>().trim_end()) }
+    /// Validates [`AutoBatchOptions`].
+    pub fn check_auto_batch_options(opts: &AutoBatchOptions) -> Result<()> { let Some(target) = opts.target_utilization else { return Ok(()) }; let (min, max) = (folo_vision::train::MIN_AUTO_BATCH_UTILIZATION, folo_vision::train::MAX_AUTO_BATCH_UTILIZATION); ensure(target.is_finite() && (min..=max).contains(&target), || bad_config(format!("auto_batch_target must be finite in {min}..={max}, got {target}")))?; ensure(opts.enabled, || bad_config("auto_batch_target requires auto-batch sizing (`batch: \"auto\"` or `auto_batch: true`)")) }
+    /// Validates [`ValDiagConfig`].
+    pub fn check_val_diag_config(cfg: &ValDiagConfig) -> Result<()> { ensure((1..=MAX_VAL_DIAG_WORST).contains(&cfg.worst), || bad_body(format!("worst must be in 1..={MAX_VAL_DIAG_WORST}, got {}", cfg.worst)))?; ensure([cfg.conf, cfg.tp_iou, cfg.bg_iou].iter().all(|x| (0.0..=1.0).contains(x)), || bad_body(format!("diag_conf, diag_tp_iou and diag_bg_iou must be in 0..=1, got conf {} tp_iou {} bg_iou {}", cfg.conf, cfg.tp_iou, cfg.bg_iou)))?; ensure(cfg.bg_iou <= cfg.tp_iou, || bad_body(format!("diag_bg_iou ({}) must not exceed diag_tp_iou ({})", cfg.bg_iou, cfg.tp_iou))) }
 }
 
 /// Validates [`InferenceProfileRequest`] upfront (`400 invalid_body`) before acquiring the GPU or proxying.
@@ -422,16 +346,6 @@ pub fn check_predict_options(options: &PredictOptions) -> Result<()> {
     Ok(())
 }
 
-fn axis_tile_count(img_len: u32, tile_len: u32, overlap: f32) -> usize {
-    let tw = tile_len.min(img_len);
-    if tw == img_len || tw == 0 {
-        return 1;
-    }
-    let overlap_px = ((tw as f64) * (overlap as f64)).round() as u32;
-    let stride = tw.saturating_sub(overlap_px.min(tw - 1)).max(1);
-    ((img_len - tw) as usize).div_ceil(stride as usize) + 1
-}
-
 /// Validates `options` against `model_imgsz` and optional image `(width, height)`.
 pub fn check_predict_workload(
     options: &PredictOptions,
@@ -486,19 +400,6 @@ pub fn check_predict_workload(
     Ok(())
 }
 
-/// Validates optional per-class confidence thresholds.
-pub fn check_per_class_conf(map: &BTreeMap<u32, f32>, num_classes: Option<usize>) -> Result<()> {
-    validate_per_class_conf(map).map_err(|e| bad_field("per_class_conf", e))?;
-    if let Some(nc) = num_classes
-        && let Some(&class) = map.keys().find(|&&c| (c as usize) >= nc)
-    {
-        return Err(bad_config(format!(
-            "per_class_conf: class {class} is out of range for model with {nc} classes (0..{nc})"
-        )));
-    }
-    Ok(())
-}
-
 /// Extended validation output returned by [`crate::Store::val_extended`].
 #[derive(Clone, Debug)]
 pub struct ValExtended {
@@ -542,58 +443,6 @@ pub struct CloudPreemptionStatus {
     pub preempted_instances: Vec<String>,
 }
 
-/// Validates `max_preempt_retries` (`0..=20`, cloud compute only).
-pub fn check_max_preempt_retries(retries: Option<u32>, has_compute: bool) -> Result<()> {
-    let Some(n) = retries else { return Ok(()) };
-    ensure(has_compute, || {
-        bad_config("max_preempt_retries is only valid for cloud runs (set `compute` alongside it)")
-            .hint("omit `max_preempt_retries` for local training, or pass `compute` to train on cloud")
-    })?;
-    ensure(n <= MAX_PREEMPT_RETRIES, || {
-        bad_config(format!("max_preempt_retries must be in 0..={MAX_PREEMPT_RETRIES}, got {n}"))
-            .hint("pick a value in 0..=20 (0 disables automatic preemption recovery)")
-    })
-}
-
-/// Parses `folo-{n..x}` or `folo2-{n..x}` into `(Arch, Option<override>)`.
-pub fn parse_arch_override(raw: &str) -> Result<(folo_api::Arch, Option<String>)> {
-    if let Some(arch) = folo_api::Arch::parse(raw) {
-        return Ok((arch, None));
-    }
-    if let Some(scale) = raw.strip_prefix("folo2-")
-        && let Some(arch) = folo_api::Arch::parse(&format!("folo-{scale}"))
-    {
-        return Ok((arch, Some(raw.to_string())));
-    }
-    Err(Error::new(
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "invalid_body",
-        format!(
-            "arch: expected one of folo-n, folo-s, folo-m, folo-l, folo-x, folo2-n, folo2-s, folo2-m, folo2-l, \
-             folo2-x, got {raw:?}"
-        ),
-    ))
-}
-
-/// Validates an optional architecture override and returns its scale [`folo_api::Arch`].
-pub fn check_arch_override(arch: Option<&str>) -> Result<Option<folo_api::Arch>> {
-    match arch {
-        None => Ok(None),
-        Some(raw) => parse_arch_override(raw).map(|(a, _)| Some(a)).map_err(|_| {
-            bad_config(format!(
-                "arch: unknown architecture {raw:?} (expected folo-n..folo-x or folo2-n..folo2-x)"
-            ))
-        }),
-    }
-}
-
-/// Default run name for an explicit architecture string, truncated to [`crate::store::MAX_RUN_NAME_CHARS`].
-pub fn default_run_name_for_arch(dataset: &str, arch: &str) -> String {
-    let size = arch.strip_prefix("folo-").unwrap_or(arch);
-    let room = crate::store::MAX_RUN_NAME_CHARS.saturating_sub(size.chars().count() + 1);
-    format!("{}-{size}", dataset.chars().take(room).collect::<String>().trim_end())
-}
-
 /// Opt-in GPU VRAM-budget auto-batch settings.
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AutoBatchOptions {
@@ -610,19 +459,6 @@ impl AutoBatchOptions {
         /// True when auto-batch is disabled and no target utilization is set.
         pub fn is_default(&self) -> bool => !self.enabled && self.target_utilization.is_none();
     }
-}
-
-/// Validates [`AutoBatchOptions`].
-pub fn check_auto_batch_options(opts: &AutoBatchOptions) -> Result<()> {
-    let Some(target) = opts.target_utilization else { return Ok(()) };
-    let (min, max) =
-        (folo_vision::train::MIN_AUTO_BATCH_UTILIZATION, folo_vision::train::MAX_AUTO_BATCH_UTILIZATION);
-    ensure(target.is_finite() && (min..=max).contains(&target), || {
-        bad_config(format!("auto_batch_target must be finite in {min}..={max}, got {target}"))
-    })?;
-    ensure(opts.enabled, || {
-        bad_config("auto_batch_target requires auto-batch sizing (`batch: \"auto\"` or `auto_batch: true`)")
-    })
 }
 
 /// Default number of worst failing images returned for validation diagnostics.
@@ -704,20 +540,4 @@ pub struct ValDiagnostics {
     pub summary: ValDiagnosticsSummary,
     /// Worst failing images ranked by total errors descending.
     pub worst_images: Vec<ImageDiagnostics>,
-}
-
-/// Validates [`ValDiagConfig`].
-pub fn check_val_diag_config(cfg: &ValDiagConfig) -> Result<()> {
-    ensure((1..=MAX_VAL_DIAG_WORST).contains(&cfg.worst), || {
-        bad_body(format!("worst must be in 1..={MAX_VAL_DIAG_WORST}, got {}", cfg.worst))
-    })?;
-    ensure([cfg.conf, cfg.tp_iou, cfg.bg_iou].iter().all(|x| (0.0..=1.0).contains(x)), || {
-        bad_body(format!(
-            "diag_conf, diag_tp_iou and diag_bg_iou must be in 0..=1, got conf {} tp_iou {} bg_iou {}",
-            cfg.conf, cfg.tp_iou, cfg.bg_iou
-        ))
-    })?;
-    ensure(cfg.bg_iou <= cfg.tp_iou, || {
-        bad_body(format!("diag_bg_iou ({}) must not exceed diag_tp_iou ({})", cfg.bg_iou, cfg.tp_iou))
-    })
 }

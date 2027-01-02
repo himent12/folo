@@ -7,47 +7,63 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Defines concise delegating methods in traits and impls while preserving `self` hygiene.
+/// Defines concise delegating or compact-bodied functions and methods while preserving `self` hygiene.
 macro_rules! delegate_methods {
     () => {};
-    ($(#[$meta:meta])* $vis:vis fn $m:ident(&mut $this:ident $(, $a:ident: $t:ty)*) $(-> $r:ty)? => $body:expr; $($rest:tt)*) => {
-        $(#[$meta])* $vis fn $m(&mut $this $(, $a: $t)*) $(-> $r)? { $body }
-        crate::util::delegate_methods! { $($rest)* }
+    (@gen [$($head:tt)*] [$($g:tt)*] > ($($args:tt)*) $(-> $ret:ty)? => $body:expr; $($rest:tt)*) => {
+        $($head)* < $($g)* > ($($args)*) $(-> $ret)? { $body }
+        $crate::util::delegate_methods!($($rest)*);
     };
-    ($(#[$meta:meta])* $vis:vis fn $m:ident(&$this:ident $(, $a:ident: $t:ty)*) $(-> $r:ty)? => $body:expr; $($rest:tt)*) => {
-        $(#[$meta])* $vis fn $m(&$this $(, $a: $t)*) $(-> $r)? { $body }
-        crate::util::delegate_methods! { $($rest)* }
+    (@gen [$($head:tt)*] [$($g:tt)*] > ($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } $($rest:tt)*) => {
+        $($head)* < $($g)* > ($($args)*) $(-> $ret)? { $($body)* }
+        $crate::util::delegate_methods!($($rest)*);
     };
-    ($(#[$meta:meta])* $vis:vis fn $m:ident(mut $this:ident $(, $a:ident: $t:ty)*) $(-> $r:ty)? => $body:expr; $($rest:tt)*) => {
-        $(#[$meta])* $vis fn $m(mut $this $(, $a: $t)*) $(-> $r)? { $body }
-        crate::util::delegate_methods! { $($rest)* }
+    (@gen [$($head:tt)*] [$($g:tt)*] >> ($($args:tt)*) $(-> $ret:ty)? => $body:expr; $($rest:tt)*) => {
+        $($head)* < $($g)* > > ($($args)*) $(-> $ret)? { $body }
+        $crate::util::delegate_methods!($($rest)*);
     };
-    ($(#[$meta:meta])* $vis:vis fn $m:ident($this:ident $(, $a:ident: $t:ty)*) $(-> $r:ty)? => $body:expr; $($rest:tt)*) => {
-        $(#[$meta])* $vis fn $m($this $(, $a: $t)*) $(-> $r)? { $body }
-        crate::util::delegate_methods! { $($rest)* }
+    (@gen [$($head:tt)*] [$($g:tt)*] >> ($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } $($rest:tt)*) => {
+        $($head)* < $($g)* > > ($($args)*) $(-> $ret)? { $($body)* }
+        $crate::util::delegate_methods!($($rest)*);
     };
-    ($(#[$meta:meta])* $vis:vis fn $m:ident($($a:ident: $t:ty),* $(,)?) $(-> $r:ty)? => $body:expr; $($rest:tt)*) => {
-        $(#[$meta])* $vis fn $m($($a: $t),*) $(-> $r)? { $body }
-        crate::util::delegate_methods! { $($rest)* }
+    (@gen [$($head:tt)*] [$($g:tt)*] $t:tt $($rest:tt)*) => {
+        $crate::util::delegate_methods!(@gen [$($head)*] [$($g)* $t] $($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis const fn $name:ident < $($rest:tt)*) => { $crate::util::delegate_methods!(@gen [$(#[$m])* $vis const fn $name] [] $($rest)*); };
+    ($(#[$m:meta])* $vis:vis async fn $name:ident < $($rest:tt)*) => { $crate::util::delegate_methods!(@gen [$(#[$m])* $vis async fn $name] [] $($rest)*); };
+    ($(#[$m:meta])* $vis:vis fn $name:ident < $($rest:tt)*) => { $crate::util::delegate_methods!(@gen [$(#[$m])* $vis fn $name] [] $($rest)*); };
+    ($(#[$m:meta])* $vis:vis const fn $name:ident($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } $($rest:tt)*) => {
+        $(#[$m])* $vis const fn $name($($args)*) $(-> $ret)? { $($body)* }
+        $crate::util::delegate_methods!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis fn $name:ident($($args:tt)*) $(-> $ret:ty)? => $body:expr; $($rest:tt)*) => {
+        $(#[$m])* $vis fn $name($($args)*) $(-> $ret)? { $body }
+        $crate::util::delegate_methods!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis fn $name:ident($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } $($rest:tt)*) => {
+        $(#[$m])* $vis fn $name($($args)*) $(-> $ret)? { $($body)* }
+        $crate::util::delegate_methods!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis async fn $name:ident($($args:tt)*) $(-> $ret:ty)? => $body:expr; $($rest:tt)*) => {
+        $(#[$m])* $vis async fn $name($($args)*) $(-> $ret)? { $body }
+        $crate::util::delegate_methods!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis async fn $name:ident($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } $($rest:tt)*) => {
+        $(#[$m])* $vis async fn $name($($args)*) $(-> $ret)? { $($body)* }
+        $crate::util::delegate_methods!($($rest)*);
     };
 }
 pub(crate) use delegate_methods;
 
-/// Returns `Ok(())` when `ok` is true, else calls `err`.
-pub(crate) fn ensure<E>(ok: bool, err: impl FnOnce() -> E) -> std::result::Result<(), E> {
-    if ok { Ok(()) } else { Err(err()) }
-}
-/// Acquires a mutex, recovering from poison.
-pub(crate) fn lock_m<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-/// Acquires a read lock, recovering from poison.
-pub(crate) fn read_rw<T>(rw: &RwLock<T>) -> RwLockReadGuard<'_, T> {
-    rw.read().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-/// Acquires a write lock, recovering from poison.
-pub(crate) fn write_rw<T>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
-    rw.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+delegate_methods! {
+    /// Returns `Ok(())` when `ok` is true, else calls `err`.
+    pub(crate) fn ensure<E>(ok: bool, err: impl FnOnce() -> E) -> std::result::Result<(), E> { if ok { Ok(()) } else { Err(err()) } }
+    /// Acquires a mutex, recovering from poison.
+    pub(crate) fn lock_m<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(std::sync::PoisonError::into_inner) }
+    /// Acquires a read lock, recovering from poison.
+    pub(crate) fn read_rw<T>(rw: &RwLock<T>) -> RwLockReadGuard<'_, T> { rw.read().unwrap_or_else(std::sync::PoisonError::into_inner) }
+    /// Acquires a write lock, recovering from poison.
+    pub(crate) fn write_rw<T>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> { rw.write().unwrap_or_else(std::sync::PoisonError::into_inner) }
 }
 
 /// Single-flight coordination shared by concurrent callers for the same key.
@@ -405,56 +421,21 @@ pub(crate) fn assert_openai_strict_schema(v: &serde_json::Value) {
     }
 }
 
-/// Reads and deserializes a JSON file, returning `None` if missing or unreadable.
-pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
-    std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok())
-}
-/// Missing catalogs start empty. Keep malformed JSON visible in the startup log.
-pub(crate) fn read_catalog<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
-    std::fs::read(path)
-        .ok()
-        .and_then(|b| {
-            serde_json::from_slice(&b)
-                .map_err(|e| tracing::warn!("ignoring unreadable {}: {e}", path.display()))
-                .ok()
-        })
-        .unwrap_or_default()
-}
-/// Sorts items newest first by `(created, id)` descending.
-pub(crate) fn sort_newest<T>(items: &mut [T], key: impl Fn(&T) -> (&str, &str)) {
-    items.sort_by(|a, b| {
-        let ((ac, ai), (bc, bi)) = (key(a), key(b));
-        bc.cmp(ac).then_with(|| bi.cmp(ai))
-    });
-}
-
-/// Removes `path` (file), ignoring `NotFound` and warning on other IO errors.
-pub(crate) fn remove_file_warn(path: &Path, what: &str) {
-    if let Err(e) = std::fs::remove_file(path)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        tracing::warn!("removing {what} {}: {e}", path.display());
-    }
-}
-
-/// Best-effort pretty JSON write, logging a warning on failure.
-pub(crate) fn write_pretty_warn(path: &Path, value: &impl serde::Serialize) {
-    if let Err(e) = write_pretty(path, value) {
-        tracing::warn!("{e}");
-    }
-}
-
-/// File modification timestamp in Unix nanoseconds (0 when unavailable).
-pub(crate) fn mtime_nanos(meta: &std::fs::Metadata) -> u128 {
-    meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos())
-}
-
-/// File modification timestamp in Unix seconds (0.0 when unavailable).
-pub(crate) fn mtime_secs(meta: &std::fs::Metadata) -> f64 {
-    meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0.0, |d| d.as_secs_f64())
-}
-
 delegate_methods! {
+    /// Reads and deserializes a JSON file, returning `None` if missing or unreadable.
+    pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> { std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()) }
+    /// Missing catalogs start empty. Keep malformed JSON visible in the startup log.
+    pub(crate) fn read_catalog<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T { std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).map_err(|e| tracing::warn!("ignoring unreadable {}: {e}", path.display())).ok()).unwrap_or_default() }
+    /// Sorts items newest first by `(created, id)` descending.
+    pub(crate) fn sort_newest<T>(items: &mut [T], key: impl Fn(&T) -> (&str, &str)) { items.sort_by(|a, b| { let ((ac, ai), (bc, bi)) = (key(a), key(b)); bc.cmp(ac).then_with(|| bi.cmp(ai)) }); }
+    /// Removes `path` (file), ignoring `NotFound` and warning on other IO errors.
+    pub(crate) fn remove_file_warn(path: &Path, what: &str) { if let Err(e) = std::fs::remove_file(path) && e.kind() != std::io::ErrorKind::NotFound { tracing::warn!("removing {what} {}: {e}", path.display()); } }
+    /// Best-effort pretty JSON write, logging a warning on failure.
+    pub(crate) fn write_pretty_warn(path: &Path, value: &impl serde::Serialize) { if let Err(e) = write_pretty(path, value) { tracing::warn!("{e}"); } }
+    /// File modification timestamp in Unix nanoseconds (0 when unavailable).
+    pub(crate) fn mtime_nanos(meta: &std::fs::Metadata) -> u128 { meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos()) }
+    /// File modification timestamp in Unix seconds (0.0 when unavailable).
+    pub(crate) fn mtime_secs(meta: &std::fs::Metadata) -> f64 { meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0.0, |d| d.as_secs_f64()) }
     /// Trims an optional string and filters out blanks.
     pub(crate) fn trimmed(s: Option<&str>) -> Option<&str> => s.map(str::trim).filter(|s| !s.is_empty());
     /// `(byte_len, mtime_nanos)` stamp for file cache validation.
@@ -470,14 +451,19 @@ delegate_methods! {
     /// Short lowercase hex id with prefix (e.g. `ds_8f2c`).
     pub fn short_id(prefix: &str, h: u64) -> String => format!("{prefix}_{:04x}", (mix64(h) >> 48) as u16);
     fn copy_order(dir: &Path, id: &str) -> (bool, PathBuf) => (dir.file_name() != Some(std::ffi::OsStr::new(id)), dir.to_path_buf());
-}
-
-/// Store a pretty-printed JSON record, distinguishing serialization failures from disk errors.
-pub(crate) fn write_pretty(path: &Path, value: &impl serde::Serialize) -> crate::error::Result<()> {
-    use crate::error::Error;
-    let bytes = serde_json::to_vec_pretty(value)
-        .map_err(|e| Error::internal(format!("serializing {}: {e}", path.display())))?;
-    crate::index::write_atomic(path, &bytes).map_err(|e| Error::io_at("writing", path, e))
+    /// Store a pretty-printed JSON record, distinguishing serialization failures from disk errors.
+    pub(crate) fn write_pretty(path: &Path, value: &impl serde::Serialize) -> crate::error::Result<()> { use crate::error::Error; let bytes = serde_json::to_vec_pretty(value).map_err(|e| Error::internal(format!("serializing {}: {e}", path.display())))?; crate::index::write_atomic(path, &bytes).map_err(|e| Error::io_at("writing", path, e)) }
+    /// Formats Unix seconds as RFC 3339 UTC with second precision.
+    pub fn rfc3339(unix_secs: f64) -> String { let secs = unix_secs.floor() as i64; let (y, m, d) = civil_from_days(secs.div_euclid(86_400)); let tod = secs.rem_euclid(86_400); format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", tod / 3600, (tod / 60) % 60, tod % 60) }
+    /// Parses RFC 3339 UTC (second or millisecond precision) to Unix milliseconds.
+    pub fn parse_rfc3339_millis(s: &str) -> Option<i64> { match s.len() { 20 => Some(parse_rfc3339(s)? as i64 * 1000), 24 if s.as_bytes()[19] == b'.' && s.ends_with('Z') => Some(parse_rfc3339(&format!("{}Z", &s[..19]))? as i64 * 1000 + s.get(20..23)?.parse::<i64>().ok()?), _ => None } }
+    /// Parses `YYYY-MM-DDTHH:MM:SSZ` to Unix seconds.
+    pub fn parse_rfc3339(s: &str) -> Option<f64> { let b = s.as_bytes(); if b.len() != 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[19] != b'Z' { return None; } let num = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok(); Some((days_from_civil(num(0..4)?, num(5..7)?, num(8..10)?) * 86_400 + num(11..13)? * 3600 + num(14..16)? * 60 + num(17..19)?) as f64) }
+    fn civil_from_days(z: i64) -> (i64, u32, u32) { let z = z + 719_468; let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097)); let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); let mp = (5 * doy + 2) / 153; let d = (doy - (153 * mp + 2) / 5 + 1) as u32; let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; (yoe + era * 400 + i64::from(m <= 2), m, d) }
+    fn days_from_civil(y: i64, m: i64, d: i64) -> i64 { let y = y - i64::from(m <= 2); let (era, yoe) = (y.div_euclid(400), y.rem_euclid(400)); era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + (153 * ((m + 9) % 12) + 2) / 5 + d - 1 - 719_468 }
+    /// First [`short_id`] derived from `seed` for which `taken` is false.
+    pub fn unique_id(prefix: &str, mut h: u64, taken: impl Fn(&str) -> bool) -> String { loop { let id = short_id(prefix, h); if !taken(&id) { return id; } h = mix64(h); } }
+    fn is_device_name(s: &str) -> bool { matches!(s.as_bytes(), b"con" | b"prn" | b"aux" | b"nul") || matches!(s.as_bytes(), [b'c', b'o', b'm', d] | [b'l', b'p', b't', d] if d.is_ascii_digit()) }
 }
 
 /// SplitMix64 finaliser.
@@ -514,67 +500,6 @@ impl Rng {
     }
 }
 
-/// Formats Unix seconds as RFC 3339 UTC with second precision.
-pub fn rfc3339(unix_secs: f64) -> String {
-    let secs = unix_secs.floor() as i64;
-    let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
-    let tod = secs.rem_euclid(86_400);
-    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", tod / 3600, (tod / 60) % 60, tod % 60)
-}
-
-/// Parses RFC 3339 UTC (second or millisecond precision) to Unix milliseconds.
-pub fn parse_rfc3339_millis(s: &str) -> Option<i64> {
-    match s.len() {
-        20 => Some(parse_rfc3339(s)? as i64 * 1000),
-        24 if s.as_bytes()[19] == b'.' && s.ends_with('Z') => {
-            let ms = s.get(20..23)?.parse::<i64>().ok()?;
-            Some(parse_rfc3339(&format!("{}Z", &s[..19]))? as i64 * 1000 + ms)
-        }
-        _ => None,
-    }
-}
-
-/// Parses `YYYY-MM-DDTHH:MM:SSZ` to Unix seconds.
-pub fn parse_rfc3339(s: &str) -> Option<f64> {
-    let b = s.as_bytes();
-    if b.len() != 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[19] != b'Z' {
-        return None;
-    }
-    let num = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
-    let (y, mo, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
-    let (h, mi, se) = (num(11..13)?, num(14..16)?, num(17..19)?);
-    Some((days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + se) as f64)
-}
-
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (yoe + era * 400 + i64::from(m <= 2), m, d)
-}
-
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = y - i64::from(m <= 2);
-    let (era, yoe) = (y.div_euclid(400), y.rem_euclid(400));
-    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
-    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
-}
-
-/// First [`short_id`] derived from `seed` for which `taken` is false.
-pub fn unique_id(prefix: &str, mut h: u64, taken: impl Fn(&str) -> bool) -> String {
-    loop {
-        let id = short_id(prefix, h);
-        if !taken(&id) {
-            return id;
-        }
-        h = mix64(h);
-    }
-}
-
 /// Converts a display name into a portable lowercase folder slug (avoiding Windows device names).
 pub fn slug(name: &str, fallback: &str) -> String {
     let mut s = String::new();
@@ -593,14 +518,6 @@ pub fn slug(name: &str, fallback: &str) -> String {
         format!("{s}-set")
     } else {
         s.into()
-    }
-}
-
-fn is_device_name(s: &str) -> bool {
-    match s.as_bytes() {
-        b"con" | b"prn" | b"aux" | b"nul" => true,
-        [b'c', b'o', b'm', d] | [b'l', b'p', b't', d] => d.is_ascii_digit(),
-        _ => false,
     }
 }
 

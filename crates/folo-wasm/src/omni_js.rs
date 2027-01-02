@@ -209,19 +209,10 @@ fn parse_omni_step_opts<O: serde::de::DeserializeOwned + Default>(
     parse_options_with_policy(opts, validate_omni_step_ranges, reject_omitted_js_field)
 }
 
-fn validate_omni_load_ranges(map: &Map<String, Value>) -> Result<(), String> {
-    validate_world_load_option_ranges(map)?;
-    check_bounded_int(map, "maxSnapshots", MAX_OMNI_SNAPSHOTS_CAP)
-}
-
-fn validate_omni_step_ranges(map: &Map<String, Value>) -> Result<(), String> {
-    validate_world_step_option_ranges(map)?;
-    validate_option_f64_ranges(map)
-}
-
-fn validate_omni_plan_ranges(map: &Map<String, Value>) -> Result<(), String> {
-    validate_world_plan_option_ranges(map)?;
-    validate_option_f64_ranges(map)
+delegate_methods! {
+    fn validate_omni_load_ranges(map: &Map<String, Value>) -> Result<(), String> => { validate_world_load_option_ranges(map)?; check_bounded_int(map, "maxSnapshots", MAX_OMNI_SNAPSHOTS_CAP) };
+    fn validate_omni_step_ranges(map: &Map<String, Value>) -> Result<(), String> => { validate_world_step_option_ranges(map)?; validate_option_f64_ranges(map) };
+    fn validate_omni_plan_ranges(map: &Map<String, Value>) -> Result<(), String> => { validate_world_plan_option_ranges(map)?; validate_option_f64_ranges(map) };
 }
 
 fn reset_output_to_js(out: OmniResetOutput) -> Result<JsValue, JsValue> {

@@ -158,9 +158,11 @@ impl Server {
         })
     }
 
-    fn client(&self) -> Result<(folo_client::Client, bool)> {
-        let tls_ca = if self.https { crate::tls_ca_from_env()? } else { None };
-        Ok(self.client_with_ca(tls_ca.as_ref()))
+    delegate_methods! {
+        fn client(&self) -> Result<(folo_client::Client, bool)> => { let tls_ca = if self.https { crate::tls_ca_from_env()? } else { None }; Ok(self.client_with_ca(tls_ca.as_ref())) };
+        fn not_folo(&self, why: impl std::fmt::Display) -> Error => Error::new(ErrorKind::Unavailable, format!("the server at {} does not look like a FOLO server (GET /api/health: {})", self.url, self.detail(why)));
+        fn detail(&self, e: impl std::fmt::Display) -> String => { let text = self.scrub(e); text.strip_prefix(&format!("{}: ", self.url)).map(str::to_string).unwrap_or(text) };
+        fn scrub(&self, text: impl std::fmt::Display) -> String => crate::scrub(&text.to_string(), [self.token.as_str()]);
     }
 
     fn client_with_ca(&self, tls_ca: Option<&folo_client::TlsCa>) -> (folo_client::Client, bool) {
@@ -219,26 +221,6 @@ impl Server {
         } else {
             "is `folo serve --host 0.0.0.0` running there?"
         }
-    }
-
-    fn not_folo(&self, why: impl std::fmt::Display) -> Error {
-        Error::new(
-            ErrorKind::Unavailable,
-            format!(
-                "the server at {} does not look like a FOLO server (GET /api/health: {})",
-                self.url,
-                self.detail(why)
-            ),
-        )
-    }
-
-    fn detail(&self, e: impl std::fmt::Display) -> String {
-        let text = self.scrub(e);
-        text.strip_prefix(&format!("{}: ", self.url)).map(str::to_string).unwrap_or(text)
-    }
-
-    fn scrub(&self, text: impl std::fmt::Display) -> String {
-        crate::scrub(&text.to_string(), [self.token.as_str()])
     }
 }
 

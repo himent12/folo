@@ -49,36 +49,53 @@ pub(super) const TRAIN_FLAGS: [&str; 19] = [
 /// What a dataset without training images needs.
 pub(super) const YOLO_HINT: &str = "YOLO datasets need images/train (or a `train:` entry in data.yaml)";
 
-/// Refuses values of the common flags that only detectors take, and returns the batch size.
-pub(super) fn batch_size(args: &TrainArgs, task: &str) -> Result<usize, CliError> {
-    let BatchArg::Fixed(batch) = args.batch else {
-        return Err(usage_err(format!("--batch auto is for detectors: give {task} models a batch size"))
-            .hint("the default is --batch 16"));
-    };
-    if args.device.contains(',') || is_all_gpus_spec(&args.device) {
-        return Err(usage_err(format!("{task} models train on one device, not on {}", args.device))
-            .hint("pass auto, cpu or gpu:<n> to --device"));
+delegate_methods! {
+    /// Refuses values of the common flags that only detectors take, and returns the batch size.
+    pub(super) fn batch_size(args: &TrainArgs, task: &str) -> Result<usize, CliError> {
+        let BatchArg::Fixed(batch) = args.batch else { return Err(usage_err(format!("--batch auto is for detectors: give {task} models a batch size")).hint("the default is --batch 16")); };
+        bail_if!(args.device.contains(',') || is_all_gpus_spec(&args.device), usage_err(format!("{task} models train on one device, not on {}", args.device)).hint("pass auto, cpu or gpu:<n> to --device"));
+        Ok(batch as usize)
     }
-    Ok(batch as usize)
-}
-
-/// Refuses `--format` for anything but the YOLO datasets that a task reads.
-pub(super) fn yolo_only(args: &TrainArgs, task: &str) -> Result<(), CliError> {
-    if matches!(args.format, FormatArg::Auto | FormatArg::Yolo) {
-        return Ok(());
+    /// Refuses `--format` for anything but the YOLO datasets that a task reads.
+    pub(super) fn yolo_only(args: &TrainArgs, task: &str) -> Result<(), CliError> {
+        bail_if!(!matches!(args.format, FormatArg::Auto | FormatArg::Yolo), usage_err(format!("{task} models train on YOLO datasets only")).hint("leave out --format and pass a YOLO folder or data.yaml to --data"));
+        Ok(())
     }
-    Err(usage_err(format!("{task} models train on YOLO datasets only"))
-        .hint("leave out --format and pass a YOLO folder or data.yaml to --data"))
-}
-
-/// The dataset named by `--data`.
-pub(super) fn data_arg(args: &TrainArgs) -> &str {
-    args.data.as_deref().expect("clap requires --data without --resume")
-}
-
-/// The device of `--device`, ready to train on.
-pub(super) fn device(args: &TrainArgs) -> Result<Device, CliError> {
-    crate::world::resolve_world_device("train", &args.device)
+    /// The dataset named by `--data`.
+    pub(super) fn data_arg(args: &TrainArgs) -> &str { args.data.as_deref().expect("clap requires --data without --resume") }
+    /// The device of `--device`, ready to train on.
+    pub(super) fn device(args: &TrainArgs) -> Result<Device, CliError> { crate::world::resolve_world_device("train", &args.device) }
+    /// Reports newly discovered unreadable training images once per count increase.
+    pub(super) fn training_unreadable(unreadable: &std::collections::BTreeMap<usize, String>, skipped: &mut usize, path_of: impl FnOnce(usize) -> String) -> Option<String> {
+        if unreadable.len() <= *skipped { return None; }
+        *skipped = unreadable.len();
+        let (&index, reason) = unreadable.iter().next()?;
+        Some(format!("{} training image(s) could not be read; the first: {}: {reason}", unreadable.len(), path_of(index)))
+    }
+    /// The error of a `--set` that cannot be used. `example` is one that works, for the hint.
+    pub(super) fn bad_set(message: String, example: &str) -> CliError {
+        invalid_config(message).hint(format!("--set takes KEY=VALUE with a key of the run's config.json `train` object, e.g. --set {example}"))
+    }
+    /// Whether `--set` gives this key a value.
+    pub(super) fn sets(sets: &[String], key: &str) -> bool { sets.iter().filter_map(|set| set.split_once('=')).any(|(name, _)| name.trim() == key) }
+    /// Optimizer steps per epoch on `images` images.
+    pub(super) fn steps_per_epoch(like: &TrainConfig, images: usize) -> u64 { images.div_ceil(like.batch).div_ceil(like.accumulate()) as u64 }
+    /// The config of an architecture such as `folo-n` or `folo2-s`. The caller sets the classes.
+    pub(super) fn scratch_config(arch: &str) -> folo_vision::Result<ModelConfig> {
+        let named = TrainConfig { arch: arch.into(), ..Default::default() };
+        let scale = named.scale()?;
+        Ok(if named.is_v2() { ModelConfig::new_v2(scale, 1)? } else { ModelConfig::new(scale, 1)? })
+    }
+    /// The log line for `loaded` tensors of `model` that come from the file at `path`.
+    pub(super) fn transferred(loaded: usize, model: &dyn Module, path: &Path) -> (LogLevel, String) {
+        (LogLevel::Info, format!("{loaded} of {} tensors come from {}", model.named_tensors().len(), json::path(path)))
+    }
+    /// Says that an evaluation goes without these images.
+    pub(super) fn unreadable(images: &[Unreadable]) -> Option<String> { Some(format!("{} image(s) could not be read and are left out: {}", images.len(), images.first()?.reason)) }
+    /// Says that class ids of the dataset and the model may not mean the same.
+    pub(super) fn other_classes(data: &[String], model: &[String]) -> Option<String> { (data != model).then(|| format!("the dataset's classes {data:?} differ from the model's {model:?}; class ids are compared as is")) }
+    /// The error of a dataset without training images.
+    pub(super) fn no_training_images(hint: &str) -> CliError { rt_err("invalid_dataset", "the dataset has no training images").hint(hint) }
 }
 
 /// Converts a task's training config (`TaskTrainConfig` or `DepthTrainConfig`) into a [`TrainConfig`] for
@@ -107,33 +124,6 @@ macro_rules! as_detector_cfg {
     }};
 }
 pub(super) use as_detector_cfg;
-
-/// Reports newly discovered unreadable training images once per count increase.
-pub(super) fn training_unreadable(
-    unreadable: &std::collections::BTreeMap<usize, String>,
-    skipped: &mut usize,
-    path_of: impl FnOnce(usize) -> String,
-) -> Option<String> {
-    if unreadable.len() <= *skipped {
-        return None;
-    }
-    *skipped = unreadable.len();
-    let (&index, reason) = unreadable.iter().next()?;
-    let file = path_of(index);
-    Some(format!("{} training image(s) could not be read; the first: {file}: {reason}", unreadable.len()))
-}
-
-/// The error of a `--set` that cannot be used. `example` is one that works, for the hint.
-pub(super) fn bad_set(message: String, example: &str) -> CliError {
-    invalid_config(message).hint(format!(
-        "--set takes KEY=VALUE with a key of the run's config.json `train` object, e.g. --set {example}"
-    ))
-}
-
-/// Whether `--set` gives this key a value.
-pub(super) fn sets(sets: &[String], key: &str) -> bool {
-    sets.iter().filter_map(|set| set.split_once('=')).any(|(name, _)| name.trim() == key)
-}
 
 /// Applies `--set KEY=VALUE` to `settings`, the `train` object of `config.json`, and reads it back.
 pub(super) fn apply_sets<S: DeserializeOwned>(
@@ -200,11 +190,6 @@ pub(super) fn own_short_run_warnings(
     Ok(short.into_iter().chain(short_run_warnings(like, images, false)?).collect())
 }
 
-/// Optimizer steps per epoch on `images` images.
-pub(super) fn steps_per_epoch(like: &TrainConfig, images: usize) -> u64 {
-    images.div_ceil(like.batch).div_ceil(like.accumulate()) as u64
-}
-
 /// The file that a run starts from.
 pub(super) struct Source {
     /// As it was given.
@@ -267,13 +252,6 @@ impl<M> Start<M> {
     }
 }
 
-/// The config of an architecture such as `folo-n` or `folo2-s`. The caller sets the classes.
-pub(super) fn scratch_config(arch: &str) -> folo_vision::Result<ModelConfig> {
-    let named = TrainConfig { arch: arch.into(), ..Default::default() };
-    let scale = named.scale()?;
-    Ok(if named.is_v2() { ModelConfig::new_v2(scale, 1)? } else { ModelConfig::new(scale, 1)? })
-}
-
 /// Copies the tensors of `source` that fit to `model`, and returns how many did. `same` says whether a tensor means the
 /// same in both: an output with another meaning stays fresh, also when it has the same size.
 pub(super) fn copy_fitting(
@@ -292,12 +270,6 @@ pub(super) fn copy_fitting(
         }
     }
     Ok(copied)
-}
-
-/// The log line for `loaded` tensors of `model` that come from the file at `path`.
-pub(super) fn transferred(loaded: usize, model: &dyn Module, path: &Path) -> (LogLevel, String) {
-    let total = model.named_tensors().len();
-    (LogLevel::Info, format!("{loaded} of {total} tensors come from {}", json::path(path)))
 }
 
 /// A run about to start.
@@ -365,26 +337,6 @@ pub(super) fn pick<D>(
             .hint("pass --split train, val or test for a split that has images"));
     }
     Ok(data)
-}
-
-/// Says that an evaluation goes without these images.
-pub(super) fn unreadable(images: &[Unreadable]) -> Option<String> {
-    let (n, first) = (images.len(), images.first()?);
-    Some(format!("{n} image(s) could not be read and are left out: {}", first.reason))
-}
-
-/// Says that class ids of the dataset and the model may not mean the same.
-pub(super) fn other_classes(data: &[String], model: &[String]) -> Option<String> {
-    (data != model).then(|| {
-        format!(
-            "the dataset's classes {data:?} differ from the model's {model:?}; class ids are compared as is"
-        )
-    })
-}
-
-/// The error of a dataset without training images.
-pub(super) fn no_training_images(hint: &str) -> CliError {
-    rt_err("invalid_dataset", "the dataset has no training images").hint(hint)
 }
 
 #[cfg(test)]
