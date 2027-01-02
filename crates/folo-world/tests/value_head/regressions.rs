@@ -18,6 +18,19 @@ use super::{build_synthetic_value_dataset, mock_value_world, output_f32};
 
 #[test]
 fn symlog_twohot_nan_inf_scale_and_header_validation_cpu_and_gpu() {
+    for (k, m) in [(255usize, 1e-38f32), (3, 1e-8), (4, 10.0), (11, 100.0)] {
+        assert!(SymlogTwoHot::new(k, m).is_err(), "expected invalid SymlogTwoHot({k}, {m})");
+    }
+    let deg = SymlogTwoHot { num_bins: 0, max_symlog: 1.0 };
+    assert!(deg.bin_step() == 0.0 && deg.bin_centers().is_empty());
+    for &(k, m) in &[(255usize, 20.0f32), (51, 3.0), (11, 6.0)] {
+        let c = SymlogTwoHot::new(k, m).unwrap().bin_centers();
+        assert_eq!(c[k / 2].to_bits(), 0.0f32.to_bits());
+        for i in 0..(k / 2) {
+            assert_eq!(c[i].to_bits(), (-c[k - 1 - i]).to_bits());
+        }
+    }
+
     let check = |dev: Device, label: &str| {
         let codec = SymlogTwoHot::new(11, 6.0).unwrap();
         let w = output_f32(

@@ -156,7 +156,8 @@ fn ode_hoist_cfg_solvers_actions_zero_std_and_gpu_f32_f16_amp_parity() {
 
 #[test]
 fn multi_step_calibrated_future_pyramid_and_antithetic_pairs() {
-    // 1. Calibrated t <= 0.5 FuturePyramid capture for Euler-4, Shifted, Midpoint-2, and Heun-4.
+    // 1. Calibrated t <= 0.5 FuturePyramid capture for Euler-4/8, Cosine, Shifted, Midpoint-2, and Heun-4
+    //    under both grad and no_grad, plus 2e-5 grad-vs-no_grad parity.
     let model = make_tiny_model(disc_act(4), 2, 8, false, 601);
     let mut rng = Rng::seed(602);
     let (ctx, z0, act, mem) = (
@@ -165,37 +166,92 @@ fn multi_step_calibrated_future_pyramid_and_antithetic_pairs() {
         t_u32(&[1, 3], [1, 2]),
         randn([1, 8, 4, 4], 0.3, &mut rng),
     );
-    let (pctx, tau) = (model.extract_perception_context(&ctx).unwrap(), Tensor::zeros([1]));
-    let pv = |x: &Tensor, t: f32, emit: bool| {
-        vel_step(&model, x, &ctx, &Tensor::full([1], t), &tau, &act, Some(&mem), Some(&pctx), emit)
-    };
-    let run_fp = |sc: &SampleConfig| {
-        sample_next_frame_omni(&model, &ctx, &act, &z0, Some(&mem), Some(&pctx), sc, true)
-            .unwrap()
-            .future_pyramid
-            .unwrap()
-    };
-
-    for (cfg, target_step, label) in [
-        (SampleConfig::new(OdeSolver::Euler, 4), 2usize, "euler4"),
-        (SampleConfig::new(OdeSolver::Euler, 4).with_schedule(TimeSchedule::Shifted(3.0)), 1, "euler4_sh3"),
-    ] {
-        let got_fp = run_fp(&cfg);
-        let (mut x, mut w, mut o) = (z0.clone(), None, None);
-        for s in 0..cfg.num_steps {
-            let (t0, t1) = (cfg.schedule.t_at(s, cfg.num_steps), cfg.schedule.t_at(s + 1, cfg.num_steps));
-            let out = pv(&x, t0, s == target_step || s + 1 == cfg.num_steps);
-            if s == target_step {
-                w = out.future_pyramid.clone();
+    let check_cal = || {
+        let (pctx, tau) = (model.extract_perception_context(&ctx).unwrap(), Tensor::zeros([1]));
+        let pv = |x: &Tensor, t: f32, emit: bool| {
+            vel_step(&model, x, &ctx, &Tensor::full([1], t), &tau, &act, Some(&mem), Some(&pctx), emit)
+        };
+        let run_fp = |sc: &SampleConfig| {
+            sample_next_frame_omni(&model, &ctx, &act, &z0, Some(&mem), Some(&pctx), sc, true)
+                .unwrap()
+                .future_pyramid
+                .unwrap()
+        };
+        for (cfg, target_step, label) in [
+            (SampleConfig::new(OdeSolver::Euler, 4), 2usize, "euler4"),
+            (SampleConfig::new(OdeSolver::Euler, 8), 4, "euler8"),
+            (SampleConfig::new(OdeSolver::Euler, 4).with_schedule(TimeSchedule::Cosine), 2, "euler4_cos"),
+            (
+                SampleConfig::new(OdeSolver::Euler, 4).with_schedule(TimeSchedule::Shifted(3.0)),
+                1,
+                "euler4_sh3",
+            ),
+        ] {
+            let got_fp = run_fp(&cfg);
+            let (mut x, mut w, mut o) = (z0.clone(), None, None);
+            for s in 0..cfg.num_steps {
+                let (t0, t1) = (cfg.schedule.t_at(s, cfg.num_steps), cfg.schedule.t_at(s + 1, cfg.num_steps));
+                let out = pv(&x, t0, s == target_step || s + 1 == cfg.num_steps);
+                if s == target_step {
+                    w = out.future_pyramid.clone();
+                }
+                if s + 1 == cfg.num_steps {
+                    o = out.future_pyramid;
+                }
+                x = x.add(&out.velocity.mul_scalar(t1 - t0).unwrap()).unwrap();
             }
-            if s + 1 == cfg.num_steps {
-                o = out.future_pyramid;
+            assert_fp_bits_eq(&got_fp, &w.unwrap(), label);
+            if label == "euler4" && folo_core::is_grad_enabled() {
+                let ng_fp = folo_core::with_no_grad(|| run_fp(&cfg));
+                assert_pairs_close(
+                    &[
+                        (&got_fp.f3, &ng_fp.f3, "e4 f3"),
+                        (&got_fp.f4, &ng_fp.f4, "e4 f4"),
+                        (&got_fp.f5, &ng_fp.f5, "e4 f5"),
+                    ],
+                    2e-5,
+                    2e-5,
+                );
             }
-            x = x.add(&out.velocity.mul_scalar(t1 - t0).unwrap()).unwrap();
+            assert!(fp_max_diff(&got_fp, &o.unwrap()) > 1e-4);
         }
-        assert_fp_bits_eq(&got_fp, &w.unwrap(), label);
-        assert!(fp_max_diff(&got_fp, &o.unwrap()) > 1e-4);
-    }
+
+        let mp_fp = run_fp(&SampleConfig::new(OdeSolver::Midpoint, 2));
+        let o1 = pv(&z0, 0.0, false);
+        let o2 = pv(&z0.add(&o1.velocity.mul_scalar(0.25).unwrap()).unwrap(), 0.25, false);
+        let x1 = z0.add(&o2.velocity.mul_scalar(0.5).unwrap()).unwrap();
+        let o3 = pv(&x1, 0.5, true);
+        let o4 = pv(&x1.add(&o3.velocity.mul_scalar(0.25).unwrap()).unwrap(), 0.75, true);
+        assert_bits_eq(&mp_fp.f3, &o3.future_pyramid.unwrap().f3, "midpoint-2");
+        assert!(fp_max_diff(&mp_fp, &o4.future_pyramid.unwrap()) > 1e-4);
+
+        let heun_fp = run_fp(&SampleConfig::new(OdeSolver::Heun, 4));
+        let (mut x, mut w, mut o) = (z0.clone(), None, None);
+        for s in 0..4usize {
+            let (t0, t1) = (s as f32 / 4.0, (s + 1) as f32 / 4.0);
+            let o1 = pv(&x, t0, s >= 2);
+            if s == 2 {
+                w = o1.future_pyramid;
+            } else if s == 3 {
+                o = o1.future_pyramid;
+            }
+            let xp = x.add(&o1.velocity.mul_scalar(t1 - t0).unwrap()).unwrap();
+            x = if s < 3 {
+                let o2 = pv(&xp, t1, false);
+                x.add(&o1.velocity.add(&o2.velocity).unwrap().mul_scalar(0.5 * (t1 - t0)).unwrap()).unwrap()
+            } else {
+                xp
+            };
+        }
+        assert_bits_eq(&heun_fp.f3, &w.unwrap().f3, "heun-4");
+        assert!(fp_max_diff(&heun_fp, &o.unwrap()) > 1e-4);
+        assert_all_finite(
+            &run_fp(&SampleConfig::new(OdeSolver::Euler, 4).with_cfg_scale(1.7).with_cfg_rescale(0.5)).f3,
+            "cfg4",
+        );
+    };
+    check_cal();
+    folo_core::with_no_grad(check_cal);
 
     // 2. Antithetic endpoints average raw_frame, heads, memory, and all FuturePyramid levels before feedback.
     {
@@ -269,6 +325,22 @@ fn multi_step_calibrated_future_pyramid_and_antithetic_pairs() {
     let _gpu_guard = gpu_plan_lock();
     check_temporal(dev, OdeSolver::Euler);
     let frames = test_images(32, 32, &[3, 7]);
+    for num_steps in [4usize, 8] {
+        let gm_base = make_tiny_model(disc_act(4), 2, 8, false, 630 + num_steps as u64);
+        let mut ce = rollout_reset(clone_w(&gm_base), &frames, num_steps, false, 123);
+        let mut ge = rollout_reset(clone_eval_on(&gm_base, dev, DType::F32), &frames, num_steps, false, 123);
+        for a in disc_acts(&[1, 2, 0, 3]) {
+            let (sc, sg) = (ce.step(&a).unwrap(), ge.step(&a).unwrap());
+            pairs_close(
+                &[
+                    (&sg.frame, &sc.frame, "cal frame"),
+                    (&sg.future_pyramid.unwrap().f3, &sc.future_pyramid.unwrap().f3, "cal f3"),
+                ],
+                2e-3,
+            );
+        }
+        assert!(ge.plan_replays() >= 2, "euler-{num_steps} refusal={:?}", ge.plan_refusal());
+    }
     let base = SampleConfig::new(OdeSolver::Euler, 1);
     let cm = make_calibrated_model(disc_act(4), 2, 8, 533);
     for dt in gpu_dtypes(dev) {
