@@ -75,12 +75,24 @@ class RunnerCase(TempDirCase):
             code = runners.main(["--data", str(self.data), "--out", str(self.out), "--variants-file", str(self.root / "variants.json"), f"--variants={variants}", f"--datasets={datasets}", *(["--sweep"] if sweep else []), *args])
         return code, said.getvalue()
 
-    def home(self, variant: str = "s", dataset: str = "alpha") -> Path: return self.out / variant / dataset
-    def best(self, variant: str = "s", dataset: str = "alpha") -> Path: return self.home(variant, dataset) / "train" / "run" / "weights" / "best.folo"
+    def home(self, variant: str = "s", dataset: str = "alpha") -> Path:
+        """Job output directory for `(variant, dataset)`."""
+        return self.out / variant / dataset
+
+    def best(self, variant: str = "s", dataset: str = "alpha") -> Path:
+        """Path to `best.folo` for `(variant, dataset)`."""
+        return self.home(variant, dataset) / "train" / "run" / "weights" / "best.folo"
+
     def calls(self, command: str) -> list[list[str]]: return [c for c in fake_folo.FAKE["calls"] if c[0] == command]
     def result(self, variant: str = "s", dataset: str = "alpha") -> dict: return read_json(self.home(variant, dataset) / "result.json")
-    def epochs(self, variant: str = "s", dataset: str = "alpha") -> list[int]: return [r["epoch"] for r in runners.json_lines(self.home(variant, dataset) / "train.jsonl") if r["event"] == "epoch"]
-    def change_variants(self, **base) -> None: write_json(self.root / "variants.json", {**VARIANTS, "base": {**VARIANTS["base"], **base}})
+
+    def epochs(self, variant: str = "s", dataset: str = "alpha") -> list[int]:
+        """Epoch numbers recorded in `train.jsonl` for `(variant, dataset)`."""
+        return [r["epoch"] for r in runners.json_lines(self.home(variant, dataset) / "train.jsonl") if r["event"] == "epoch"]
+
+    def change_variants(self, **base) -> None:
+        """Rewrite `variants.json` with updated `base` settings."""
+        write_json(self.root / "variants.json", {**VARIANTS, "base": {**VARIANTS["base"], **base}})
 
 
 class Runs(RunnerCase):
