@@ -12,7 +12,9 @@ export interface AccessWatch { readonly checks: number; refused(seen: number): v
 export type Check = (signal: AbortSignal) => Promise<AccessAnswer>;
 
 /** Backoff delays (ms) between probes while offline, refused, or connecting. */
-export const PROBE_DELAYS = [2000, 3000, 5000], PROBE_TIMEOUT = 2500;
+export const PROBE_DELAYS = [2000, 3000, 5000];
+/** Timeout (ms) after which an unanswered probe counts as failed. */
+export const PROBE_TIMEOUT = 2500;
 /** Returns the probe backoff delay (ms) for 0-based `attempt`. */
 export const probeDelay = (attempt: number) => PROBE_DELAYS[Math.min(attempt, PROBE_DELAYS.length - 1)]!;
 

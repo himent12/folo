@@ -8,9 +8,15 @@ const MANTISSAS = [1, 2, 2.5, 5], THIN = [1, 2, 5];
 const UNIT_STEPS = [0.001, 0.002, 0.0025, 0.005, 0.01, 0.02, 0.025, 0.05, 0.1, 0.2, 0.25, 0.5];
 
 /** Maximum linear y ticks drawn on a chart. */
-export const MAX_TICKS = 5, UNIT_ZOOM_BELOW = 0.25, UNIT_ZOOM_NOTE = 'Zoomed in · full scale 0–1', FIT_BELOW = 0.3;
+export const MAX_TICKS = 5;
+/** Below this top a 0–1 metric's axis is zoomed in and carries `UNIT_ZOOM_NOTE`. */
+export const UNIT_ZOOM_BELOW = 0.25;
+/** Y-axis caption of a zoomed 0–1 axis. */
+export const UNIT_ZOOM_NOTE = 'Zoomed in · full scale 0–1';
 /** Zoom thresholds and height for near-perfect precision-recall plots (`prDomain`). */
 export const PR_ZOOM = { below: 0.95, above: 0.9, floor: 0.8, plotPx: 200 } as const;
+/** Share of comparison values a fitted floor may leave below it (`unitFitDomain`). */
+export const FIT_BELOW = 0.3;
 
 const gridTicks = (first: number, n: number, step: number, d: number) => Array.from({ length: n }, (_, k) => +((first + k) * step).toFixed(d));
 /** Decimals a tick step needs: 0.25 -> 2, 0.2 -> 1, 5 -> 0. */

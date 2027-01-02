@@ -1,7 +1,16 @@
 // Chunked multipart uploads for labeling jobs (under the server's 64 MiB request cap).
 import type { LabelImagesAdded, UploadImageMeta } from './types';
 
-export const UPLOAD_CHUNK_BYTES = 48 * 2 ** 20, UPLOAD_CHUNK_FILES = 50, UPLOAD_CHUNK_META_BYTES = 4 * 2 ** 20, UPLOAD_CHUNK_META_BOXES = 50_000, UPLOAD_MAX_BOXES_PER_IMAGE = 1_000;
+/** Maximum multipart byte budget per chunk (under the server's 64 MiB cap). */
+export const UPLOAD_CHUNK_BYTES = 48 * 2 ** 20;
+/** Maximum number of image files per upload chunk. */
+export const UPLOAD_CHUNK_FILES = 50;
+/** Server cap on the multipart `meta` JSON field (`MAX_META_BYTES` in `bench_label.rs`). */
+export const UPLOAD_CHUNK_META_BYTES = 4 * 2 ** 20;
+/** Server cap on total proposed boxes across all entries in one upload (`MAX_META_TOTAL_BOXES`). */
+export const UPLOAD_CHUNK_META_BOXES = 50_000;
+/** Server cap on boxes for a single image (`crate::label::prompt::MAX_BOXES`). */
+export const UPLOAD_MAX_BOXES_PER_IMAGE = 1_000;
 export interface UploadProgress { sent: number; total: number; }
 export interface UploadChunkLimits { maxBytes?: number; maxFiles?: number; maxMetaBytes?: number; maxMetaBoxes?: number; maxBoxesPerImage?: number; makeError?: (message: string) => Error; }
 export interface ResolvedUploadMeta { readonly positional: boolean; readonly entries: readonly (UploadImageMeta | undefined)[]; }
