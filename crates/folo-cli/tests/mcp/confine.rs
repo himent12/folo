@@ -30,11 +30,28 @@ fn assert_hidden_id(c: &mut Client, id: &str, alias: &str) {
 fn read_only_hides_and_rejects_mutating_tools() {
     let mut c = spawn_old(&["--mock", "--read-only"]);
     c.check_tools(&READ_ONLY_TOOLS);
+    let env_seed = json!({"model_id": "wm_arena", "init": {"kind": "env_seed", "env": "arena"}});
     c.tool_errors(&[
         ("train", json!({"dataset_id": "ds_5a1e"}), "read_only"),
+        ("create_synthetic_dataset", json!({"name": "x"}), "read_only"),
+        ("register_dataset", json!({"path": "."}), "read_only"),
+        ("stop_run", json!({"run_id": "run_3c02"}), "read_only"),
+        ("reorder_run", json!({"run_id": "run_3c02", "action": "top"}), "read_only"),
         ("export", json!({"model_id": "m_31aa", "format": "onnx"}), "read_only"),
+        ("cloud_terminate", json!({"instance_id": "ci_3c01"}), "read_only"),
         ("create_label_job", json!({"name": "x", "classes": ["a"]}), "read_only"),
+        ("start_labeling", json!({"job_id": "lb_1", "agent": "claude"}), "read_only"),
+        ("set_label_boxes", json!({"job_id": "lb_1", "image_id": "1", "boxes": []}), "read_only"),
+        ("export_label_dataset", json!({"job_id": "lb_1"}), "read_only"),
+        ("create_benchmark", json!({"name": "x", "dataset_id": "ds_5a1e"}), "read_only"),
+        ("delete_benchmark", json!({"benchmark_id": "bn_1"}), "read_only"),
+        ("start_bench_entry", json!({"benchmark_id": "bn_1", "model_id": "m_31aa"}), "read_only"),
+        ("stop_bench_entry", json!({"benchmark_id": "bn_1", "entry_id": "be_1"}), "read_only"),
+        ("world_synth", json!({"env": "arena", "name": "x"}), "read_only"),
         ("world_train", json!({"dataset_id": "wds_arena"}), "read_only"),
+        ("world_eval", json!({"model_id": "wm_arena"}), "read_only"),
+        ("world_session_open", env_seed, "read_only"),
+        ("world_step", json!({"session_id": "ws_1", "action": 0}), "read_only"),
     ]);
     assert_eq!(c.ok0("folo_info")["read_only"], true);
     let prompts = c.res0("prompts/list");
@@ -47,6 +64,13 @@ fn read_only_hides_and_rejects_mutating_tools() {
             -32602,
             Some("did you mean `predict`?"),
             None,
+        ),
+        (
+            "prompts/get",
+            json!({"name": "label_folders", "arguments": {}}),
+            -32602,
+            None,
+            Some("did you mean"),
         ),
     ]);
     c.finish();
@@ -68,7 +92,9 @@ fn confine_blocks_outside_paths_yaml_escapes_links_and_persisted_indexes() {
         ("predict_batch", json!({"model_id": "m_31aa", "glob": "../*.jpg"}), ood),
         ("register_dataset", json!({"path": root.path()}), ood),
         ("create_label_job", json!({"name": "x", "classes": ["a"], "paths": [root.path()]}), ood),
+        ("create_label_job", json!({"job_id": "lb_1", "paths": ["../outside.jpg"]}), ood),
         ("create_benchmark", json!({"name": "x", "dataset_id": "ds_5a1e"}), "not_supported"),
+        ("bench_catalog", json!({}), "not_supported"),
     ]);
     mc.finish();
 
@@ -87,6 +113,7 @@ fn confine_blocks_outside_paths_yaml_escapes_links_and_persisted_indexes() {
     c.tool_error("list_benchmarks", json!({}), "not_supported");
     let sneaky =
         format!("path: {}\ntrain: images/train\nval: images/train\nnames: [thing]\n", slash(&outside));
+    let far = format!("train: {}\nnames: [thing]\n", slash(&root.join("list.txt")));
     let listed_txt = format!("{}\n", slash(&outside.join("images/train/a.jpg")));
     for (dir_name, file_name, yaml, extra, want_err) in [
         ("sneaky", "data.yaml", sneaky.as_str(), None, ood),
@@ -97,7 +124,12 @@ fn confine_blocks_outside_paths_yaml_escapes_links_and_persisted_indexes() {
             Some(("train.txt", listed_txt.as_str())),
             ood,
         ),
+        ("far", "data.yaml", far.as_str(), None, ood),
+        ("comma", "data.yaml", "train: ../../secret,list.txt\nnames: [thing]\n", None, ood),
+        ("indented", "data.yaml", "  train: ../../list.txt\nnames: [thing]\n", None, "invalid_dataset"),
+        ("tabbed", "data.yaml", "train:\t../../list.txt\nnames: [thing]\n", None, ood),
         ("escaped", "data.yaml", "train: \"../../l\\u0069st.txt\"\nnames: [thing]\n", None, ood),
+        ("alt", "dataset.yml", "train: ../../list.txt\nnames: [thing]\n", None, ood),
     ] {
         let d = data.join(dir_name);
         if let Some((f, txt)) = extra {
