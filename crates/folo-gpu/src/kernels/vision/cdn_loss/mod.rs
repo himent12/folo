@@ -34,27 +34,21 @@ use shader::{
 /// Kernel definition for `sparse_cdn_decode_fwd`.
 pub(in crate::kernels::vision) static SPARSE_CDN_DECODE_FWD: KernelDef =
     KernelDef::generated("sparse_cdn_decode_fwd", &[R, R, RW], gen_sparse_cdn_decode_fwd);
-
 /// Kernel definition for `sparse_cdn_decode_bwd`.
 pub(in crate::kernels::vision) static SPARSE_CDN_DECODE_BWD: KernelDef =
     KernelDef::generated("sparse_cdn_decode_bwd", &[R, R, R, R, RW], gen_sparse_cdn_decode_bwd);
-
 /// Kernel definition for `sparse_cdn_box_fwd`.
 pub(in crate::kernels::vision) static SPARSE_CDN_BOX_FWD: KernelDef =
     KernelDef::generated("sparse_cdn_box_fwd", &[R, R, R, R, R, RW, RW, RW], gen_sparse_cdn_box_fwd);
-
 /// Kernel definition for `sparse_cdn_box_bwd`.
 pub(in crate::kernels::vision) static SPARSE_CDN_BOX_BWD: KernelDef =
     KernelDef::generated("sparse_cdn_box_bwd", &[R, R, R, R, R, R, RW, RW], gen_sparse_cdn_box_bwd);
-
 /// Kernel definition for `sparse_cdn_cls_fwd`.
 pub(in crate::kernels::vision) static SPARSE_CDN_CLS_FWD: KernelDef =
     KernelDef::generated("sparse_cdn_cls_fwd", &[R, R, R, R, R, R, RW], gen_sparse_cdn_cls_fwd);
-
 /// Kernel definition for `sparse_cdn_cls_bwd`.
 pub(in crate::kernels::vision) static SPARSE_CDN_CLS_BWD: KernelDef =
     KernelDef::generated("sparse_cdn_cls_bwd", &[R, R, R, R, R, R, R, RW], gen_sparse_cdn_cls_bwd);
-
 /// Kernel definition for `sparse_cdn_reduce_sum`.
 pub(in crate::kernels::vision) static SPARSE_CDN_REDUCE_SUM: KernelDef =
     KernelDef::generated("sparse_cdn_reduce_sum", &[R, RW], gen_sparse_cdn_reduce_sum);
@@ -62,14 +56,8 @@ pub(in crate::kernels::vision) static SPARSE_CDN_REDUCE_SUM: KernelDef =
 /// Precompile spec validation for all `sparse_cdn_*` kernels (called from `kernels::bounds`).
 pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
     let req_bools = |ks: &[&str]| ks.iter().all(|k| matches!(spec.get(k), Some(SpecVal::Bool(_))));
-    let u32_in =
-        |k: &str, lo: u32, hi: u32| matches!(spec.get(k), Some(SpecVal::U32(v)) if (lo..=hi).contains(&v));
-    let r_ok = || {
-        matches!(
-            spec.get("R"),
-            Some(SpecVal::U32(r)) if r == 0 || (2..=MAX_REG_MAX).contains(&(r as usize))
-        )
-    };
+    let u32_in = |k, lo: u32, hi: u32| matches!(spec.get(k), Some(SpecVal::U32(v)) if (lo..=hi).contains(&v));
+    let r_ok = || matches!(spec.get("R"), Some(SpecVal::U32(r)) if r == 0 || (2..=MAX_REG_MAX).contains(&(r as usize)));
     if spec.is_f16() || spec.is_subgroups() {
         return false;
     }
@@ -156,40 +144,24 @@ fn r_spec_for(reg_max: usize) -> u32 {
     if reg_max <= MAX_REG_MAX { reg_max as u32 } else { 0 }
 }
 
-#[inline]
-fn box_fwd_wgs(n: usize) -> usize {
-    n.div_ceil(BOX_FWD_WG as usize).clamp(1, MAX_REDUCE_WGS)
+fn check_f32_slices(ctx: &GpuContext, items: &[(BufSlice<'_>, usize, &str)], op: &'static str) -> Result<()> {
+    for &(s, elems, label) in items {
+        let end = s
+            .offset
+            .checked_add(elems)
+            .ok_or_else(|| crate::error::GpuError::Limit(format!("{label}: offset + elems overflows")))?;
+        check_u32_len(end, op)?;
+        check_aligned_storage_fit(ctx, s.buf, end, DType::F32, label)?;
+    }
+    Ok(())
 }
 
-#[inline]
-fn cls_fwd_wgs(total: usize) -> usize {
-    total.div_ceil(CLS_FWD_WG as usize).clamp(1, MAX_REDUCE_WGS)
-}
-
-fn check_f32_slice(
-    ctx: &GpuContext,
-    s: BufSlice<'_>,
-    elems: usize,
-    op: &'static str,
-    label: &str,
-) -> Result<()> {
-    let end = s
-        .offset
-        .checked_add(elems)
-        .ok_or_else(|| crate::error::GpuError::Limit(format!("{label}: offset + elems overflows")))?;
-    check_u32_len(end, op)?;
-    check_aligned_storage_fit(ctx, s.buf, end, DType::F32, label)
-}
-
-fn check_f32_out(
-    ctx: &GpuContext,
-    buf: &wgpu::Buffer,
-    elems: usize,
-    op: &'static str,
-    label: &str,
-) -> Result<()> {
-    check_u32_len(elems, op)?;
-    check_aligned_storage_fit(ctx, buf, elems, DType::F32, label)
+fn check_f32_outs(ctx: &GpuContext, items: &[(&wgpu::Buffer, usize, &str)], op: &'static str) -> Result<()> {
+    for &(buf, elems, label) in items {
+        check_u32_len(elems, op)?;
+        check_aligned_storage_fit(ctx, buf, elems, DType::F32, label)?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -203,39 +175,53 @@ fn check_box_inputs<'a>(
     p: &CdnBoxParams,
     op: &'static str,
 ) -> Result<(usize, usize, bool, BufSlice<'a>)> {
-    let box_elems = check_box_params(p, op)?;
-    let anc_elems = prod(&[4, p.n])?;
-    let box4_elems = prod(&[p.n, 4])?;
-    check_f32_slice(ctx, box_base, box_elems, op, "box_base")?;
-    check_f32_slice(ctx, d_box, box_elems, op, "d_box")?;
-    check_f32_slice(ctx, anchors, anc_elems, op, "anchors")?;
-    check_f32_slice(ctx, gt_boxes, box4_elems, op, "gt_boxes")?;
-    let has_iou = d_iou.is_some() && p.iou_scale > 0.0;
+    shape_error_if!(p.reg_max < 2, format!("{op}: reg_max must be >= 2, got {}", p.reg_max));
+    shape_error_if!(
+        !p.img_w.is_finite() || p.img_w <= 0.0 || !p.img_h.is_finite() || p.img_h <= 0.0,
+        format!("{op}: img_w/img_h must be finite and > 0, got ({}, {})", p.img_w, p.img_h)
+    );
+    shape_error_if!(
+        !p.box_scale.is_finite() || p.box_scale < 0.0 || !p.iou_scale.is_finite() || p.iou_scale < 0.0,
+        format!("{op}: box_scale/iou_scale must be finite and >= 0, got ({}, {})", p.box_scale, p.iou_scale)
+    );
+    let (box_elems, anc_elems, box4_elems) =
+        (prod(&[p.n, 4, p.reg_max])?, prod(&[4, p.n])?, prod(&[p.n, 4])?);
+    check_f32_slices(
+        ctx,
+        &[
+            (box_base, box_elems, "box_base"),
+            (d_box, box_elems, "d_box"),
+            (anchors, anc_elems, "anchors"),
+            (gt_boxes, box4_elems, "gt_boxes"),
+        ],
+        op,
+    )?;
     if let Some(di) = d_iou {
-        check_f32_slice(ctx, di, p.n, op, "d_iou")?;
+        check_f32_slices(ctx, &[(di, p.n, "d_iou")], op)?;
     }
-    Ok((box_elems, box4_elems, has_iou, d_iou.unwrap_or(d_box)))
+    Ok((box_elems, box4_elems, d_iou.is_some() && p.iou_scale > 0.0, d_iou.unwrap_or(d_box)))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn check_cls_inputs(
     ctx: &GpuContext,
-    cls_base: BufSlice<'_>,
-    d_cls: BufSlice<'_>,
-    pos_onehot: BufSlice<'_>,
-    pos_weight: BufSlice<'_>,
-    active_mask: BufSlice<'_>,
-    iou_det: BufSlice<'_>,
+    slices: [BufSlice<'_>; 6],
     p: &CdnClsParams,
     op: &'static str,
 ) -> Result<usize> {
     let total = prod(&[p.n, p.nc])?;
-    check_f32_slice(ctx, cls_base, total, op, "cls_base")?;
-    check_f32_slice(ctx, d_cls, total, op, "d_cls")?;
-    check_f32_slice(ctx, pos_onehot, total, op, "pos_onehot")?;
-    check_f32_slice(ctx, pos_weight, p.n, op, "pos_weight")?;
-    check_f32_slice(ctx, active_mask, p.n, op, "active_mask")?;
-    check_f32_slice(ctx, iou_det, p.n, op, "iou_det")?;
+    check_f32_slices(
+        ctx,
+        &[
+            (slices[0], total, "cls_base"),
+            (slices[1], total, "d_cls"),
+            (slices[2], total, "pos_onehot"),
+            (slices[3], p.n, "pos_weight"),
+            (slices[4], p.n, "active_mask"),
+            (slices[5], p.n, "iou_det"),
+        ],
+        op,
+    )?;
     Ok(total)
 }
 
@@ -248,8 +234,7 @@ fn dispatch_reduce_sum(
 ) -> Result<()> {
     if let Some(part) = part_buf {
         let rk = ctx.kernel(&SPARSE_CDN_REDUCE_SUM, Spec::new())?;
-        let rp = Params::new().uz(num_wgs)?.f(scale);
-        ctx.dispatch(&rk, &[part, loss_out], &rp, [1, 1, 1])?;
+        ctx.dispatch(&rk, &[part, loss_out], &Params::new().uz(num_wgs)?.f(scale), [1, 1, 1])?;
     }
     Ok(())
 }
@@ -261,57 +246,30 @@ fn box_uniforms(uz: &[usize], p: &CdnBoxParams, has_iou: bool) -> Result<Params>
     ))
 }
 
-fn cls_uniforms(uz: &[usize], scalars: [f32; 4]) -> Result<Params> {
-    Ok(push_f(push_uz(Params::new(), uz)?, &scalars))
-}
-
-fn check_box_params(p: &CdnBoxParams, op: &'static str) -> Result<usize> {
-    shape_error_if!(p.reg_max < 2, format!("{op}: reg_max must be >= 2, got {}", p.reg_max));
-    shape_error_if!(
-        !p.img_w.is_finite() || p.img_w <= 0.0 || !p.img_h.is_finite() || p.img_h <= 0.0,
-        format!("{op}: img_w/img_h must be finite and > 0, got ({}, {})", p.img_w, p.img_h)
-    );
-    shape_error_if!(
-        !p.box_scale.is_finite() || p.box_scale < 0.0 || !p.iou_scale.is_finite() || p.iou_scale < 0.0,
-        format!("{op}: box_scale/iou_scale must be finite and >= 0, got ({}, {})", p.box_scale, p.iou_scale)
-    );
-    prod(&[p.n, 4, p.reg_max])
-}
-
 fn cls_spec_and_scalars(p: &CdnClsParams, op: &'static str) -> Result<(Spec, f32, f32, f32)> {
-    shape_error_if!(
-        !p.cls_scale.is_finite() || p.cls_scale < 0.0,
-        format!("{op}: cls_scale must be finite and >= 0, got {}", p.cls_scale)
-    );
+    let check_nonneg = |v: f32, name: &str| -> Result<()> {
+        shape_error_if!(!v.is_finite() || v < 0.0, format!("{op}: {name} must be finite and >= 0, got {v}"));
+        Ok(())
+    };
+    check_nonneg(p.cls_scale, "cls_scale")?;
     let (cls_kind, neg_sc, neg_gm, qfl_beta, uses_quality) = match p.cls_loss {
         ClsLossKind::Bce => {
-            shape_error_if!(
-                !p.mal_gamma.is_finite() || p.mal_gamma < 0.0,
-                format!("{op}: mal_gamma must be finite and >= 0, got {}", p.mal_gamma)
-            );
+            check_nonneg(p.mal_gamma, "mal_gamma")?;
             (0u32, 1.0f32, p.mal_gamma, 0.0f32, p.mal_gamma > 0.0)
         }
         ClsLossKind::Vfl => {
-            shape_error_if!(
-                !p.vfl_alpha.is_finite()
-                    || p.vfl_alpha < 0.0
-                    || !p.vfl_gamma.is_finite()
-                    || p.vfl_gamma < 0.0,
-                format!("{op}: invalid vfl_alpha={} / vfl_gamma={}", p.vfl_alpha, p.vfl_gamma)
-            );
-            (1u32, p.vfl_alpha, p.vfl_gamma, 0.0f32, true)
+            check_nonneg(p.vfl_alpha, "vfl_alpha")?;
+            check_nonneg(p.vfl_gamma, "vfl_gamma")?;
+            (1, p.vfl_alpha, p.vfl_gamma, 0.0, true)
         }
         ClsLossKind::Qfl => {
-            shape_error_if!(
-                !p.qfl_beta.is_finite() || p.qfl_beta < 0.0,
-                format!("{op}: qfl_beta must be finite and >= 0, got {}", p.qfl_beta)
-            );
-            (2u32, 1.0f32, p.qfl_beta, p.qfl_beta, true)
+            check_nonneg(p.qfl_beta, "qfl_beta")?;
+            (2, 1.0, p.qfl_beta, p.qfl_beta, true)
         }
     };
-    let mode_of = |e: f32| -> u32 {
+    let mode_of = |e: f32| {
         if e == 0.0 {
-            0
+            0u32
         } else if e == 1.0 {
             1
         } else if e == 2.0 {
@@ -320,12 +278,10 @@ fn cls_spec_and_scalars(p: &CdnClsParams, op: &'static str) -> Result<(Spec, f32
             3
         }
     };
-    let neg_mode = mode_of(neg_gm);
-    let qfl_mode = if cls_kind == 2 { mode_of(qfl_beta) } else { 0 };
     let spec = Spec::new()
         .u32("CLS_KIND", cls_kind)
-        .u32("NEG_MODE", neg_mode)
-        .u32("QFL_MODE", qfl_mode)
+        .u32("NEG_MODE", mode_of(neg_gm))
+        .u32("QFL_MODE", if cls_kind == 2 { mode_of(qfl_beta) } else { 0 })
         .bool("USES_QUALITY", uses_quality);
     Ok((spec, neg_sc, neg_gm, qfl_beta))
 }
@@ -343,18 +299,21 @@ pub fn sparse_cdn_decode_fwd(
     const OP: &str = "sparse_cdn_decode_fwd";
     check_storage_slots(ctx, 3, OP)?;
     shape_error_if!(reg_max < 2, format!("{OP}: reg_max must be >= 2, got {reg_max}"));
-    let box_elems = prod(&[n, 4, reg_max])?;
-    let anc_elems = prod(&[4, n])?;
-    let pd_elems = prod(&[n, 4])?;
-    check_f32_slice(ctx, box_logits, box_elems, OP, "sparse_cdn_decode_fwd box_logits")?;
-    check_f32_slice(ctx, anchors, anc_elems, OP, "sparse_cdn_decode_fwd anchors")?;
-    check_f32_out(ctx, pd_boxes, pd_elems, OP, "sparse_cdn_decode_fwd pd_boxes")?;
+    let (box_elems, anc_elems, pd_elems) = (prod(&[n, 4, reg_max])?, prod(&[4, n])?, prod(&[n, 4])?);
+    check_f32_slices(
+        ctx,
+        &[(box_logits, box_elems, "decode_fwd box_logits"), (anchors, anc_elems, "decode_fwd anchors")],
+        OP,
+    )?;
+    check_f32_outs(ctx, &[(pd_boxes, pd_elems, "decode_fwd pd_boxes")], OP)?;
     check_no_rw_alias(&[box_logits.buf, anchors.buf], &[pd_boxes], OP)?;
     if n == 0 {
         return Ok(());
     }
-    let spec = Spec::new().u32("R", r_spec_for(reg_max)).bool("HAS_MARGIN", dfl_margin > 0);
-    let kern = ctx.kernel(&SPARSE_CDN_DECODE_FWD, spec)?;
+    let kern = ctx.kernel(
+        &SPARSE_CDN_DECODE_FWD,
+        Spec::new().u32("R", r_spec_for(reg_max)).bool("HAS_MARGIN", dfl_margin > 0),
+    )?;
     let params =
         push_uz(Params::new(), &[n, reg_max, box_logits.offset, anchors.offset])?.f(dfl_margin as f32);
     ctx.dispatch(&kern, &[box_logits.buf, anchors.buf, pd_boxes], &params, ctx.grid_1d(n as u64, 64)?)
@@ -376,20 +335,26 @@ pub fn sparse_cdn_decode_bwd(
     const OP: &str = "sparse_cdn_decode_bwd";
     check_storage_slots(ctx, 5, OP)?;
     shape_error_if!(reg_max < 2, format!("{OP}: reg_max must be >= 2, got {reg_max}"));
-    let box_elems = prod(&[n, 4, reg_max])?;
-    let anc_elems = prod(&[4, n])?;
-    let gb_elems = prod(&[n, 4])?;
-    check_f32_slice(ctx, box_base, box_elems, OP, "sparse_cdn_decode_bwd box_base")?;
-    check_f32_slice(ctx, d_box, box_elems, OP, "sparse_cdn_decode_bwd d_box")?;
-    check_f32_slice(ctx, anchors, anc_elems, OP, "sparse_cdn_decode_bwd anchors")?;
-    check_f32_slice(ctx, grad_boxes, gb_elems, OP, "sparse_cdn_decode_bwd grad_boxes")?;
-    check_f32_out(ctx, grad_d_box, box_elems, OP, "sparse_cdn_decode_bwd grad_d_box")?;
+    let (box_elems, anc_elems, gb_elems) = (prod(&[n, 4, reg_max])?, prod(&[4, n])?, prod(&[n, 4])?);
+    check_f32_slices(
+        ctx,
+        &[
+            (box_base, box_elems, "decode_bwd box_base"),
+            (d_box, box_elems, "decode_bwd d_box"),
+            (anchors, anc_elems, "decode_bwd anchors"),
+            (grad_boxes, gb_elems, "decode_bwd grad_boxes"),
+        ],
+        OP,
+    )?;
+    check_f32_outs(ctx, &[(grad_d_box, box_elems, "decode_bwd grad_d_box")], OP)?;
     check_no_rw_alias(&[box_base.buf, d_box.buf, anchors.buf, grad_boxes.buf], &[grad_d_box], OP)?;
     if n == 0 {
         return Ok(());
     }
-    let spec = Spec::new().u32("R", r_spec_for(reg_max)).bool("HAS_MARGIN", dfl_margin > 0);
-    let kern = ctx.kernel(&SPARSE_CDN_DECODE_BWD, spec)?;
+    let kern = ctx.kernel(
+        &SPARSE_CDN_DECODE_BWD,
+        Spec::new().u32("R", r_spec_for(reg_max)).bool("HAS_MARGIN", dfl_margin > 0),
+    )?;
     let params = push_uz(
         Params::new(),
         &[n, reg_max, box_base.offset, d_box.offset, anchors.offset, grad_boxes.offset],
@@ -423,23 +388,23 @@ pub fn sparse_cdn_box_fwd(
     check_storage_slots(ctx, 8, OP)?;
     let (_, box4_elems, has_iou, diou_slice) =
         check_box_inputs(ctx, box_base, d_box, anchors, gt_boxes, d_iou, p, OP)?;
-    check_f32_out(ctx, pd_boxes, box4_elems, OP, "sparse_cdn_box_fwd pd_boxes")?;
-    check_f32_out(ctx, iou_det, p.n, OP, "sparse_cdn_box_fwd iou_det")?;
-    check_f32_out(ctx, loss_out, 1, OP, "sparse_cdn_box_fwd loss_out")?;
-    check_no_rw_alias(
-        &[box_base.buf, d_box.buf, anchors.buf, gt_boxes.buf, diou_slice.buf],
-        &[pd_boxes, iou_det, loss_out],
+    check_f32_outs(
+        ctx,
+        &[
+            (pd_boxes, box4_elems, "box_fwd pd_boxes"),
+            (iou_det, p.n, "box_fwd iou_det"),
+            (loss_out, 1, "box_fwd loss_out"),
+        ],
         OP,
     )?;
+    let reads = [box_base.buf, d_box.buf, anchors.buf, gt_boxes.buf, diou_slice.buf];
+    check_no_rw_alias(&reads, &[pd_boxes, iou_det, loss_out], OP)?;
     if p.n == 0 {
-        fill_words(ctx, loss_out, 1, 0, 0)?;
-        return Ok(());
+        return fill_words(ctx, loss_out, 1, 0, 0);
     }
-
-    let num_wgs = box_fwd_wgs(p.n);
+    let num_wgs = p.n.div_ceil(BOX_FWD_WG as usize).clamp(1, MAX_REDUCE_WGS);
     let part_buf = (num_wgs > 1).then(|| ctx.alloc((num_wgs as u64) * 4)).transpose()?;
     let loss_target = part_buf.as_ref().map_or(loss_out, |b| b.raw());
-
     let spec = Spec::new()
         .u32("R", r_spec_for(p.reg_max))
         .bool("HAS_MARGIN", p.dfl_margin > 0)
@@ -461,11 +426,10 @@ pub fn sparse_cdn_box_fwd(
     )?;
     ctx.dispatch(
         &kern,
-        &[box_base.buf, d_box.buf, anchors.buf, gt_boxes.buf, diou_slice.buf, pd_boxes, iou_det, loss_target],
+        &[reads[0], reads[1], reads[2], reads[3], reads[4], pd_boxes, iou_det, loss_target],
         &params,
         ctx.grid_1d(num_wgs as u64 * BOX_FWD_WG as u64, BOX_FWD_WG)?,
     )?;
-
     dispatch_reduce_sum(ctx, part_buf.as_ref().map(|b| b.raw()), loss_out, num_wgs, 1.0)
 }
 
@@ -487,28 +451,16 @@ pub fn sparse_cdn_box_bwd(
     check_storage_slots(ctx, 8, OP)?;
     let (box_elems, _, has_iou, diou_slice) =
         check_box_inputs(ctx, box_base, d_box, anchors, gt_boxes, d_iou, p, OP)?;
-    check_f32_slice(ctx, grad_out, 1, OP, "sparse_cdn_box_bwd grad_out")?;
+    check_f32_slices(ctx, &[(grad_out, 1, "box_bwd grad_out")], OP)?;
     if let Some(gb) = grad_d_box {
-        check_f32_out(ctx, gb, box_elems, OP, "sparse_cdn_box_bwd grad_d_box")?;
+        check_f32_outs(ctx, &[(gb, box_elems, "box_bwd grad_d_box")], OP)?;
     }
     if let Some(gi) = grad_d_iou {
-        check_f32_out(ctx, gi, p.n, OP, "sparse_cdn_box_bwd grad_d_iou")?;
+        check_f32_outs(ctx, &[(gi, p.n, "box_bwd grad_d_iou")], OP)?;
     }
-    check_no_rw_alias_opt(
-        &[
-            Some(box_base.buf),
-            Some(d_box.buf),
-            Some(anchors.buf),
-            Some(gt_boxes.buf),
-            Some(diou_slice.buf),
-            Some(grad_out.buf),
-        ],
-        &[grad_d_box, grad_d_iou],
-        OP,
-    )?;
-
-    let need_box = grad_d_box.is_some();
-    let need_iou = grad_d_iou.is_some() && has_iou;
+    let reads = [box_base.buf, d_box.buf, anchors.buf, gt_boxes.buf, diou_slice.buf, grad_out.buf];
+    check_no_rw_alias_opt(&reads.map(Some), &[grad_d_box, grad_d_iou], OP)?;
+    let (need_box, need_iou) = (grad_d_box.is_some(), grad_d_iou.is_some() && has_iou);
     if let Some(gi) = grad_d_iou
         && !has_iou
     {
@@ -517,7 +469,6 @@ pub fn sparse_cdn_box_bwd(
     if !(need_box || need_iou) || p.n == 0 {
         return Ok(());
     }
-
     let scratch_box = (!need_box).then(|| ctx.alloc(4)).transpose()?;
     let scratch_iou = (!need_iou).then(|| ctx.alloc(4)).transpose()?;
     let out_box = grad_d_box.unwrap_or_else(|| scratch_box.as_ref().expect("scratch_box").raw());
@@ -526,7 +477,6 @@ pub fn sparse_cdn_box_bwd(
     } else {
         scratch_iou.as_ref().expect("scratch_iou").raw()
     };
-
     let spec = Spec::new()
         .u32("R", r_spec_for(p.reg_max))
         .bool("HAS_MARGIN", p.dfl_margin > 0)
@@ -550,7 +500,7 @@ pub fn sparse_cdn_box_bwd(
     )?;
     ctx.dispatch(
         &kern,
-        &[box_base.buf, d_box.buf, anchors.buf, gt_boxes.buf, diou_slice.buf, grad_out.buf, out_box, out_iou],
+        &[reads[0], reads[1], reads[2], reads[3], reads[4], reads[5], out_box, out_iou],
         &params,
         ctx.grid_1d(p.n as u64, 64)?,
     )
@@ -573,43 +523,41 @@ pub fn sparse_cdn_cls_fwd(
     const OP: &str = "sparse_cdn_cls_fwd";
     check_storage_slots(ctx, 7, OP)?;
     let (spec, neg_sc, neg_gm, qfl_beta) = cls_spec_and_scalars(p, OP)?;
-    let total = check_cls_inputs(ctx, cls_base, d_cls, pos_onehot, pos_weight, active_mask, iou_det, p, OP)?;
-    check_f32_out(ctx, loss_out, 1, OP, "sparse_cdn_cls_fwd loss_out")?;
-    check_no_rw_alias(
-        &[cls_base.buf, d_cls.buf, pos_onehot.buf, pos_weight.buf, active_mask.buf, iou_det.buf],
-        &[loss_out],
-        OP,
-    )?;
+    let slices = [cls_base, d_cls, pos_onehot, pos_weight, active_mask, iou_det];
+    let total = check_cls_inputs(ctx, slices, p, OP)?;
+    check_f32_outs(ctx, &[(loss_out, 1, "cls_fwd loss_out")], OP)?;
+    let reads = slices.map(|s| s.buf);
+    check_no_rw_alias(&reads, &[loss_out], OP)?;
     if total == 0 {
-        fill_words(ctx, loss_out, 1, 0, 0)?;
-        return Ok(());
+        return fill_words(ctx, loss_out, 1, 0, 0);
     }
-
-    let num_wgs = cls_fwd_wgs(total);
+    let num_wgs = total.div_ceil(CLS_FWD_WG as usize).clamp(1, MAX_REDUCE_WGS);
     let part_buf = (num_wgs > 1).then(|| ctx.alloc((num_wgs as u64) * 4)).transpose()?;
     let loss_target = part_buf.as_ref().map_or(loss_out, |b| b.raw());
     let kern = ctx.kernel(&SPARSE_CDN_CLS_FWD, spec)?;
-    let params = cls_uniforms(
-        &[
-            total,
-            p.nc,
-            num_wgs,
-            cls_base.offset,
-            d_cls.offset,
-            pos_onehot.offset,
-            pos_weight.offset,
-            active_mask.offset,
-            iou_det.offset,
-        ],
-        [neg_sc, neg_gm, qfl_beta, if num_wgs == 1 { p.cls_scale } else { 1.0 }],
-    )?;
+    let params = push_f(
+        push_uz(
+            Params::new(),
+            &[
+                total,
+                p.nc,
+                num_wgs,
+                cls_base.offset,
+                d_cls.offset,
+                pos_onehot.offset,
+                pos_weight.offset,
+                active_mask.offset,
+                iou_det.offset,
+            ],
+        )?,
+        &[neg_sc, neg_gm, qfl_beta, if num_wgs == 1 { p.cls_scale } else { 1.0 }],
+    );
     ctx.dispatch(
         &kern,
-        &[cls_base.buf, d_cls.buf, pos_onehot.buf, pos_weight.buf, active_mask.buf, iou_det.buf, loss_target],
+        &[reads[0], reads[1], reads[2], reads[3], reads[4], reads[5], loss_target],
         &params,
         ctx.grid_1d(num_wgs as u64 * CLS_FWD_WG as u64, CLS_FWD_WG)?,
     )?;
-
     dispatch_reduce_sum(ctx, part_buf.as_ref().map(|b| b.raw()), loss_out, num_wgs, p.cls_scale)
 }
 
@@ -630,52 +578,37 @@ pub fn sparse_cdn_cls_bwd(
     const OP: &str = "sparse_cdn_cls_bwd";
     check_storage_slots(ctx, 8, OP)?;
     let (spec, neg_sc, neg_gm, qfl_beta) = cls_spec_and_scalars(p, OP)?;
-    let total = check_cls_inputs(ctx, cls_base, d_cls, pos_onehot, pos_weight, active_mask, iou_det, p, OP)?;
-    check_f32_slice(ctx, grad_out, 1, OP, "sparse_cdn_cls_bwd grad_out")?;
-    check_f32_out(ctx, grad_d_cls, total, OP, "sparse_cdn_cls_bwd grad_d_cls")?;
-    check_no_rw_alias(
-        &[
-            cls_base.buf,
-            d_cls.buf,
-            pos_onehot.buf,
-            pos_weight.buf,
-            active_mask.buf,
-            iou_det.buf,
-            grad_out.buf,
-        ],
-        &[grad_d_cls],
-        OP,
-    )?;
+    let slices = [cls_base, d_cls, pos_onehot, pos_weight, active_mask, iou_det];
+    let total = check_cls_inputs(ctx, slices, p, OP)?;
+    check_f32_slices(ctx, &[(grad_out, 1, "cls_bwd grad_out")], OP)?;
+    check_f32_outs(ctx, &[(grad_d_cls, total, "cls_bwd grad_d_cls")], OP)?;
+    let reads =
+        [cls_base.buf, d_cls.buf, pos_onehot.buf, pos_weight.buf, active_mask.buf, iou_det.buf, grad_out.buf];
+    check_no_rw_alias(&reads, &[grad_d_cls], OP)?;
     if total == 0 {
         return Ok(());
     }
     let kern = ctx.kernel(&SPARSE_CDN_CLS_BWD, spec)?;
-    let params = cls_uniforms(
-        &[
-            total,
-            p.nc,
-            cls_base.offset,
-            d_cls.offset,
-            pos_onehot.offset,
-            pos_weight.offset,
-            active_mask.offset,
-            iou_det.offset,
-            grad_out.offset,
-        ],
-        [neg_sc, neg_gm, qfl_beta, p.cls_scale],
-    )?;
+    let params = push_f(
+        push_uz(
+            Params::new(),
+            &[
+                total,
+                p.nc,
+                cls_base.offset,
+                d_cls.offset,
+                pos_onehot.offset,
+                pos_weight.offset,
+                active_mask.offset,
+                iou_det.offset,
+                grad_out.offset,
+            ],
+        )?,
+        &[neg_sc, neg_gm, qfl_beta, p.cls_scale],
+    );
     ctx.dispatch(
         &kern,
-        &[
-            cls_base.buf,
-            d_cls.buf,
-            pos_onehot.buf,
-            pos_weight.buf,
-            active_mask.buf,
-            iou_det.buf,
-            grad_out.buf,
-            grad_d_cls,
-        ],
+        &[reads[0], reads[1], reads[2], reads[3], reads[4], reads[5], reads[6], grad_d_cls],
         &params,
         ctx.grid_1d(total as u64, 256)?,
     )

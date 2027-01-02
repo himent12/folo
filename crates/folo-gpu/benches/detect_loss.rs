@@ -254,19 +254,17 @@ fn main() {
         let out = next().step();
         let ops = ctx.trace_end();
         ctx.sync().unwrap();
-        let w1 = ctx.work_stats();
-        let peak = ctx.peak_memory().peak_live_bytes.saturating_sub(base);
+        let (w1, peak) = (ctx.work_stats(), ctx.peak_memory().peak_live_bytes.saturating_sub(base));
         drop(out);
         let mut by_name: BTreeMap<&str, usize> = BTreeMap::new();
         ops.iter().for_each(|op| *by_name.entry(op.name).or_default() += 1);
         let encoder_ops = by_name.get("copy").unwrap_or(&0) + by_name.get("clear").unwrap_or(&0);
         println!(
-            "dispatches {}  copies+clears {encoder_ops}  submissions {}  peak {:.1} MiB",
+            "dispatches {}  copies+clears {encoder_ops}  submissions {}  peak {:.1} MiB\nops {by_name:?}",
             w1.dispatches - w0.dispatches,
             w1.submissions - w0.submissions,
             mib(peak)
         );
-        println!("ops {by_name:?}");
 
         if ctx.profiling() {
             ctx.profile_take();

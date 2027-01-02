@@ -37,13 +37,10 @@ fn gen_gather_last_shared(spec: &Spec) -> String {
             &[("Y", "vec4<u32>")],
             "",
             "pu(0u)",
-            "  let d_ch = pu(1u); let hw = pu(2u); let e4 = pu(3u);\n\
-             \x20 let e_idx = i % e4; let bc = i / e4; let b = bc / d_ch;\n\
+            "  let d_ch = pu(1u); let hw = pu(2u); let e4 = pu(3u); let e_idx = i % e4; let bc = i / e4; let b = bc / d_ch;\n\
              \x20 let iv = IDX[b * e4 + e_idx]; let base = bc * hw;\n\
-             \x20 var v0 = 0u; if (iv.x < hw) { v0 = X[base + iv.x]; }\n\
-             \x20 var v1 = 0u; if (iv.y < hw) { v1 = X[base + iv.y]; }\n\
-             \x20 var v2 = 0u; if (iv.z < hw) { v2 = X[base + iv.z]; }\n\
-             \x20 var v3 = 0u; if (iv.w < hw) { v3 = X[base + iv.w]; }\n\
+             \x20 var v0 = 0u; if (iv.x < hw) { v0 = X[base + iv.x]; } var v1 = 0u; if (iv.y < hw) { v1 = X[base + iv.y]; }\n\
+             \x20 var v2 = 0u; if (iv.z < hw) { v2 = X[base + iv.z]; } var v3 = 0u; if (iv.w < hw) { v3 = X[base + iv.w]; }\n\
              \x20 Y[i] = vec4<u32>(v0, v1, v2, v3);\n",
         )
     } else {
@@ -52,11 +49,8 @@ fn gen_gather_last_shared(spec: &Spec) -> String {
             &[("Y", "u32")],
             "",
             "pu(0u)",
-            "  let d_ch = pu(1u); let hw = pu(2u); let e_len = pu(3u);\n\
-             \x20 let e = i % e_len; let bc = i / e_len; let b = bc / d_ch;\n\
-             \x20 let pos = IDX[b * e_len + e];\n\
-             \x20 var v = 0u; if (pos < hw) { v = X[bc * hw + pos]; }\n\
-             \x20 Y[i] = v;\n",
+            "  let d_ch = pu(1u); let hw = pu(2u); let e_len = pu(3u); let e = i % e_len; let bc = i / e_len; let b = bc / d_ch;\n\
+             \x20 let pos = IDX[b * e_len + e]; var v = 0u; if (pos < hw) { v = X[bc * hw + pos]; } Y[i] = v;\n",
         )
     }
 }
@@ -71,51 +65,27 @@ fn gen_bwd_mark(spec: &Spec) -> String {
         &format!(
             "  let e_len = pu(1u); let hw = pu(2u); let words4 = pu(3u); let r_buckets = pu(4u);\n\
              \x20 let b = i / e_len; let e = i % e_len; let pos = IDX[i];\n\
-             \x20 if (pos < hw) {{\n\
-             \x20   let bucket = {bucket_expr};\n\
-             \x20   let w = e >> 5u;\n\
-             \x20   let idx_u32 = ((b * words4 + (w >> 2u)) * r_buckets + bucket) * 4u + (w & 3u);\n\
-             \x20   atomicOr(&BM[idx_u32], 1u << (e & 31u));\n\
-             \x20 }}\n"
+             \x20 if (pos < hw) {{ let w = e >> 5u; atomicOr(&BM[((b * words4 + (w >> 2u)) * r_buckets + ({bucket_expr})) * 4u + (w & 3u)], 1u << (e & 31u)); }}\n"
         ),
     )
 }
 
 fn emit_bwd_word_step(mask_expr: &str, e_base_expr: &str, direct: bool, c4: bool) -> String {
     let hit = match (direct, c4) {
-        (true, false) => "        acc += DG[dg0 + e];\n",
-        (true, true) => {
-            "        acc0 += DG[dg0 + e]; acc1 += DG[dg1 + e];\n\
-             \x20       acc2 += DG[dg2 + e]; acc3 += DG[dg3 + e];\n"
-        }
-        (false, _) => {
-            "        let pos = IDX[idx_base + e];\n\
-             \x20       DP[dp0 + pos] += DG[dg0 + e];\n"
-        }
+        (true, false) => "acc += DG[dg0 + e];",
+        (true, true) => "acc0 += DG[dg0 + e]; acc1 += DG[dg1 + e]; acc2 += DG[dg2 + e]; acc3 += DG[dg3 + e];",
+        (false, _) => "DP[dp0 + IDX[idx_base + e]] += DG[dg0 + e];",
     };
     format!(
-        "    {{\n\
-         \x20     var m = {mask_expr};\n\
-         \x20     if (m != 0u) {{\n\
-         \x20       let e_base = {e_base_expr};\n\
-         \x20       loop {{\n\
-         \x20         let e = e_base + countTrailingZeros(m);\n\
-         {hit}\
-         \x20         m &= m - 1u;\n\
-         \x20         if (m == 0u) {{ break; }}\n\
-         \x20       }}\n\
-         \x20     }}\n\
-         \x20   }}\n"
+        "    {{ var m = {mask_expr}; if (m != 0u) {{ let e_base = {e_base_expr}; loop {{ let e = e_base + countTrailingZeros(m); {hit} m &= m - 1u; if (m == 0u) {{ break; }} }} }} }}\n"
     )
 }
 
 fn emit_bwd_vec4_step(mv: &str, wg_expr: &str, direct: bool, c4: bool) -> String {
-    let mut s =
-        format!("  if (({mv}.x | {mv}.y | {mv}.z | {mv}.w) != 0u) {{\n    let eb = ({wg_expr}) << 7u;\n");
-    s.push_str(&emit_bwd_word_step(&format!("{mv}.x"), "eb", direct, c4));
-    s.push_str(&emit_bwd_word_step(&format!("{mv}.y"), "eb + 32u", direct, c4));
-    s.push_str(&emit_bwd_word_step(&format!("{mv}.z"), "eb + 64u", direct, c4));
-    s.push_str(&emit_bwd_word_step(&format!("{mv}.w"), "eb + 96u", direct, c4));
+    let mut s = format!("  if (({mv}.x | {mv}.y | {mv}.z | {mv}.w) != 0u) {{ let eb = ({wg_expr}) << 7u;\n");
+    for (ch, off) in [("x", "eb"), ("y", "eb + 32u"), ("z", "eb + 64u"), ("w", "eb + 96u")] {
+        s.push_str(&emit_bwd_word_step(&format!("{mv}.{ch}"), off, direct, c4));
+    }
     s.push_str("  }\n");
     s
 }
@@ -124,56 +94,31 @@ fn gen_bwd_accum(spec: &Spec) -> String {
     let direct = spec.get_bool("DIRECT");
     let c4 = direct && spec.get_bool("C4");
     let binds = emit_binds(&[("DG", "f32"), ("IDX", "u32"), ("BM", "vec4<u32>")], &[("DP", "f32")]);
-    let mut body = String::from(
-        "  let i = linear_id(wid, nwg, lid, 64u); if (i >= pu(0u)) { return; }\n\
-         \x20 let d_groups = pu(1u); let hw = pu(2u); let e_len = pu(3u); let words4 = pu(4u);\n\
-         \x20 let r_buckets = pu(5u); let r_mask = pu(6u); let r_shift = pu(7u);\n",
-    );
-    if direct {
-        body.push_str("  let bucket = i % hw; let bc_g = i / hw; let b = bc_g / d_groups;\n");
+    let bkt = if direct { "i % hw; let bc_g = i / hw" } else { "i & r_mask; let bc_g = i >> r_shift" };
+    let ptrs = if c4 {
+        "  let bc0 = bc_g * 4u; let dg0 = bc0 * e_len; let dg1 = dg0 + e_len; let dg2 = dg1 + e_len; let dg3 = dg2 + e_len;\n\
+         \x20 let dp0 = bc0 * hw; let dp1 = dp0 + hw; let dp2 = dp1 + hw; let dp3 = dp2 + hw;\n"
     } else {
-        body.push_str("  let bucket = i & r_mask; let bc_g = i >> r_shift; let b = bc_g / d_groups;\n");
-    }
-    body.push_str("  let bm_base = b * words4 * r_buckets + bucket;\n");
-    if c4 {
-        body.push_str("  let bc0 = bc_g * 4u;\n");
-        body.push_str(
-            "  let dg0 = bc0 * e_len; let dg1 = dg0 + e_len; let dg2 = dg1 + e_len; let dg3 = dg2 + e_len;\n",
-        );
-        body.push_str("  let dp0 = bc0 * hw; let dp1 = dp0 + hw; let dp2 = dp1 + hw; let dp3 = dp2 + hw;\n");
-    } else {
-        body.push_str("  let dg0 = bc_g * e_len; let dp0 = bc_g * hw;\n");
-    }
-    if !direct {
-        body.push_str("  let idx_base = b * e_len;\n");
-    }
-    if direct {
-        if c4 {
-            body.push_str("  var acc0 = 0.0; var acc1 = 0.0; var acc2 = 0.0; var acc3 = 0.0;\n");
-        } else {
-            body.push_str("  var acc = 0.0;\n");
-        }
-    }
-    body.push_str("  var wg = 0u;\n  while (wg + 1u < words4) {\n");
-    body.push_str("    let mv0 = BM[bm_base + wg * r_buckets];\n");
-    body.push_str("    let mv1 = BM[bm_base + (wg + 1u) * r_buckets];\n");
-    body.push_str(&emit_bwd_vec4_step("mv0", "wg", direct, c4));
-    body.push_str(&emit_bwd_vec4_step("mv1", "wg + 1u", direct, c4));
-    body.push_str("    wg += 2u;\n  }\n  if (wg < words4) {\n");
-    body.push_str("    let mv0 = BM[bm_base + wg * r_buckets];\n");
-    body.push_str(&emit_bwd_vec4_step("mv0", "wg", direct, c4));
-    body.push_str("  }\n");
-    if direct {
-        if c4 {
-            body.push_str(
-                "  DP[dp0 + bucket] = acc0; DP[dp1 + bucket] = acc1;\n\
-                 \x20 DP[dp2 + bucket] = acc2; DP[dp3 + bucket] = acc3;\n",
-            );
-        } else {
-            body.push_str("  DP[dp0 + bucket] = acc;\n");
-        }
-    }
-    format!("{binds}{WGSL_MAIN_64}{body}}}\n")
+        "  let dg0 = bc_g * e_len; let dp0 = bc_g * hw;\n"
+    };
+    let (init, store) = match (direct, c4) {
+        (true, true) => (
+            "  var acc0 = 0.0; var acc1 = 0.0; var acc2 = 0.0; var acc3 = 0.0;\n",
+            "  DP[dp0 + bucket] = acc0; DP[dp1 + bucket] = acc1; DP[dp2 + bucket] = acc2; DP[dp3 + bucket] = acc3;\n",
+        ),
+        (true, false) => ("  var acc = 0.0;\n", "  DP[dp0 + bucket] = acc;\n"),
+        (false, _) => ("  let idx_base = b * e_len;\n", ""),
+    };
+    let (s0, s1) =
+        (emit_bwd_vec4_step("mv0", "wg", direct, c4), emit_bwd_vec4_step("mv1", "wg + 1u", direct, c4));
+    format!(
+        "{binds}{WGSL_MAIN_64}\
+         \x20 let i = linear_id(wid, nwg, lid, 64u); if (i >= pu(0u)) {{ return; }}\n\
+         \x20 let d_groups = pu(1u); let hw = pu(2u); let e_len = pu(3u); let words4 = pu(4u); let r_buckets = pu(5u); let r_mask = pu(6u); let r_shift = pu(7u);\n\
+         \x20 let bucket = {bkt}; let b = bc_g / d_groups; let bm_base = b * words4 * r_buckets + bucket;\n{ptrs}{init}\
+         \x20 var wg = 0u;\n  while (wg + 1u < words4) {{ let mv0 = BM[bm_base + wg * r_buckets]; let mv1 = BM[bm_base + (wg + 1u) * r_buckets];\n{s0}{s1}    wg += 2u; }}\n\
+         \x20 if (wg < words4) {{ let mv0 = BM[bm_base + wg * r_buckets];\n{s0}  }}\n{store}}}\n"
+    )
 }
 
 static GATHER_LAST_SHARED: KernelDef =

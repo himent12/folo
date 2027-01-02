@@ -38,15 +38,7 @@ fn source() -> String {
     for j in 0..4 {
         let _ = writeln!(
             store,
-            r#"{{
-  let c = row + ty + {j}u * TY;
-  let off = (b * out_ch + c) * area + fine_pos;
-  let t = vec4<f32>(f32(bias[c]));
-  let u = a{j} + t;
-  let v = b{j} + t;
-  dst[off] = vec4<T>(u / (vec4<f32>(1.) + exp(-u)));
-  dst[off + pitch] = vec4<T>(v / (vec4<f32>(1.) + exp(-v)));
-}}"#
+            "{{ let c = row + ty + {j}u * TY; let off = (b * out_ch + c) * area + fine_pos; let t = vec4<f32>(f32(bias[c])); let u = a{j} + t; let v = b{j} + t; dst[off] = vec4<T>(u / (vec4<f32>(1.) + exp(-u))); dst[off + pitch] = vec4<T>(v / (vec4<f32>(1.) + exp(-v))); }}"
         );
     }
     let mut s = emit_binds(

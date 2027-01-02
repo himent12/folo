@@ -123,72 +123,41 @@ fn radix_helpers(radix10: bool, sg: bool) -> String {
     };
     let find_fn = if sg {
         "fn find_bin(lid: u32, sgid: u32, lane: u32, bins: u32, rem_k: u32) -> vec4<u32> {\n\
-         \x20 let bpt = bins >> 8u;\n\
-         \x20 let tid = sgid * 32u + lane;\n\
-         \x20 var s = 0u; let b0 = tid * bpt;\n\
+         \x20 let bpt = bins >> 8u; let tid = sgid * 32u + lane; var s = 0u; let b0 = tid * bpt;\n\
          \x20 for (var t = 0u; t < bpt; t++) { s += atomicLoad(&hist[b0 + t]); }\n\
-         \x20 let w_inc = subgroupInclusiveAdd(s);\n\
-         \x20 if (lane == 31u) { sh_k[min(sgid, 7u)] = w_inc; }\n\
-         \x20 workgroupBarrier();\n\
-         \x20 var prev_w = 0u;\n\
-         \x20 for (var w = 0u; w < 8u; w++) { if (w < sgid) { prev_w += sh_k[w]; } }\n\
+         \x20 let w_inc = subgroupInclusiveAdd(s); if (lane == 31u) { sh_k[min(sgid, 7u)] = w_inc; } workgroupBarrier();\n\
+         \x20 var prev_w = 0u; for (var w = 0u; w < 8u; w++) { if (w < sgid) { prev_w += sh_k[w]; } }\n\
          \x20 let end_c = prev_w + w_inc; let start_c = end_c - s;\n\
-         \x20 if (start_c < rem_k && rem_k <= end_c) {\n\
-         \x20   var acc = start_c; var wb = b0; var wc = 0u;\n\
+         \x20 if (start_c < rem_k && rem_k <= end_c) { var acc = start_c; var wb = b0; var wc = 0u;\n\
          \x20   for (var t = 0u; t < bpt; t++) { let b = b0 + t; let c = atomicLoad(&hist[b]); if (acc + c >= rem_k) { wb = b; wc = c; break; } acc += c; }\n\
-         \x20   sh_meta = vec4<u32>(wb, acc, wc, 0u);\n\
-         \x20 }\n\
-         \x20 return workgroupUniformLoad(&sh_meta);\n\
-         }\n"
+         \x20   sh_meta = vec4<u32>(wb, acc, wc, 0u); }\n\
+         \x20 return workgroupUniformLoad(&sh_meta);\n}\n"
     } else {
         "fn find_bin(lid: u32, sgid: u32, lane: u32, bins: u32, rem_k: u32) -> vec4<u32> {\n\
-         \x20 let bpt = bins >> 8u;\n\
-         \x20 var s = 0u; let b0 = lid * bpt;\n\
+         \x20 let bpt = bins >> 8u; var s = 0u; let b0 = lid * bpt;\n\
          \x20 for (var t = 0u; t < bpt; t++) { s += atomicLoad(&hist[b0 + t]); }\n\
-         \x20 sh_k[lid] = s;\n\
+         \x20 sh_k[lid] = s; workgroupBarrier();\n\
+         \x20 if (lid < 16u) { var s16 = 0u; let o16 = lid * 16u; for (var t = 0u; t < 16u; t++) { s16 += sh_k[o16 + t]; } sh_k[256u + lid] = s16; }\n\
          \x20 workgroupBarrier();\n\
-         \x20 if (lid < 16u) {\n\
-         \x20   var s16 = 0u; let o16 = lid * 16u;\n\
-         \x20   for (var t = 0u; t < 16u; t++) { s16 += sh_k[o16 + t]; }\n\
-         \x20   sh_k[256u + lid] = s16;\n\
-         \x20 }\n\
-         \x20 workgroupBarrier();\n\
-         \x20 if (lid == 0u) {\n\
-         \x20   var acc = 0u; var g16 = 0u;\n\
+         \x20 if (lid == 0u) { var acc = 0u; var g16 = 0u;\n\
          \x20   for (var t = 0u; t < 16u; t++) { let c = sh_k[256u + t]; if (acc + c >= rem_k) { g16 = t; break; } acc += c; }\n\
-         \x20   var g1 = g16 * 16u;\n\
-         \x20   for (var t = 0u; t < 16u; t++) { let idx = g16 * 16u + t; let c = sh_k[idx]; if (acc + c >= rem_k) { g1 = idx; break; } acc += c; }\n\
+         \x20   var g1 = g16 * 16u; for (var t = 0u; t < 16u; t++) { let idx = g16 * 16u + t; let c = sh_k[idx]; if (acc + c >= rem_k) { g1 = idx; break; } acc += c; }\n\
          \x20   var wb = g1 * bpt; var wc = 0u;\n\
          \x20   for (var t = 0u; t < bpt; t++) { let b = g1 * bpt + t; let c = atomicLoad(&hist[b]); if (acc + c >= rem_k) { wb = b; wc = c; break; } acc += c; }\n\
-         \x20   sh_meta = vec4<u32>(wb, acc, wc, 0u);\n\
-         \x20 }\n\
-         \x20 return workgroupUniformLoad(&sh_meta);\n\
-         }\n"
+         \x20   sh_meta = vec4<u32>(wb, acc, wc, 0u); }\n\
+         \x20 return workgroupUniformLoad(&sh_meta);\n}\n"
     };
     format!(
-        "var<workgroup> hist: array<atomic<u32>, {hist_n}>;\n\
-         var<workgroup> sh_meta: vec4<u32>;\n\
-         var<workgroup> sh_cnt: atomic<u32>;\n\
-         {pass_fns}\
-         fn clear_hist(lid: u32, bins: u32) {{\n\
-         \x20 for (var b = lid; b < bins; b += 256u) {{ atomicStore(&hist[b], 0u); }}\n\
-         \x20 workgroupBarrier();\n\
-         }}\n\
-         {find_fn}"
+        "var<workgroup> hist: array<atomic<u32>, {hist_n}>; var<workgroup> sh_meta: vec4<u32>; var<workgroup> sh_cnt: atomic<u32>;\n\
+         {pass_fns}fn clear_hist(lid: u32, bins: u32) {{ for (var b = lid; b < bins; b += 256u) {{ atomicStore(&hist[b], 0u); }} workgroupBarrier(); }}\n{find_fn}"
     )
 }
 
 /// Emits one shared-memory bitonic compare-swap step across `stride` (with `workgroupBarrier()`).
 fn emit_bitonic_step(header: &str, pair: &str, asc_expr: &str) -> String {
     format!(
-        "    {header} {{\n\
-         \x20     let lo = {pair} & (stride - 1u); let p = (({pair} - lo) << 1u) | lo; let q = p | stride;\n\
-         \x20     let kp = sh_k[p]; let ip = sh_i[p]; let kq = sh_k[q]; let iq = sh_i[q];\n\
-         \x20     if (select(sort_before(kp, ip, kq, iq), sort_before(kq, iq, kp, ip), {asc_expr})) {{\n\
-         \x20       sh_k[p] = kq; sh_i[p] = iq; sh_k[q] = kp; sh_i[q] = ip;\n\
-         \x20     }}\n\
-         \x20   }}\n\
-         \x20   workgroupBarrier();\n"
+        "    {header} {{ let lo = {pair} & (stride - 1u); let p = (({pair} - lo) << 1u) | lo; let q = p | stride; let kp = sh_k[p]; let ip = sh_i[p]; let kq = sh_k[q]; let iq = sh_i[q];\n\
+         \x20     if (select(sort_before(kp, ip, kq, iq), sort_before(kq, iq, kp, ip), {asc_expr})) {{ sh_k[p] = kq; sh_i[p] = iq; sh_k[q] = kp; sh_i[q] = ip; }} }} workgroupBarrier();\n"
     )
 }
 
@@ -201,14 +170,9 @@ fn smem_bitonic_epilogue(sort_cap: usize) -> String {
         ("for (var pair = lid; pair < half; pair += 256u)", "pair")
     };
     format!(
-        "  for (var j = gathered_n + lid; j < n_pad_k; j += 256u) {{ sh_k[j] = 0xffffffffu; sh_i[j] = TOPK_EMPTY; }}\n\
-         \x20 workgroupBarrier();\n\
-         \x20 let half = n_pad_k >> 1u;\n\
-         \x20 for (var size = 2u; size <= n_pad_k; size = size << 1u) {{\n\
-         \x20   for (var stride = size >> 1u; stride > 0u; stride = stride >> 1u) {{\n{}\x20   }}\n\x20 }}\n\
-         \x20 for (var j = lid; j < k; j += 256u) {{\n\
-         \x20   let idx = sh_i[j]; V[row * k + j] = X[x_base + idx]; I[2u * (row * k + j)] = idx; I[2u * (row * k + j) + 1u] = 0u;\n\
-         \x20 }}",
+        "  for (var j = gathered_n + lid; j < n_pad_k; j += 256u) {{ sh_k[j] = 0xffffffffu; sh_i[j] = TOPK_EMPTY; }} workgroupBarrier(); let half = n_pad_k >> 1u;\n\
+         \x20 for (var size = 2u; size <= n_pad_k; size = size << 1u) {{ for (var stride = size >> 1u; stride > 0u; stride = stride >> 1u) {{\n{}\x20 }} }}\n\
+         \x20 for (var j = lid; j < k; j += 256u) {{ let idx = sh_i[j]; V[row * k + j] = X[x_base + idx]; I[2u * (row * k + j)] = idx; I[2u * (row * k + j) + 1u] = 0u; }}",
         emit_bitonic_step(hdr, pair, "(p & size) == 0u"),
     )
 }
@@ -231,75 +195,30 @@ struct RadixBody<'a> {
 fn emit_radix_body(b: &RadixBody<'_>) -> String {
     format!(
         "{}\
-         \x20 var prefix = 0u; var n_less = 0u; var rem_k = k; var thresh = 0u;\n\
-         \x20 var idx_thresh = 0xffffffffu; var need_idx_tie = false; var gathered_n = k;\n\
+         \x20 var prefix = 0u; var n_less = 0u; var rem_k = k; var thresh = 0u; var idx_thresh = 0xffffffffu; var need_idx_tie = false; var gathered_n = k;\n\
          \x20 for (var p = 0u; p < RADIX_PASSES; p++) {{\n\
-         \x20   let shift = pass_shift(p); let bins = pass_bins(p); let bmask = pass_bmask(p); let pmask = pass_pmask(p);\n\
-         \x20   clear_hist(lid, bins);\n\
-         \x20   var prev_b = 0xffffffffu; var run = 0u;\n\
-         \x20   for (var j = lid; j < len; j += 256u) {{\n\
-         \x20     let ok = {};\n\
-         \x20     if ((ok & pmask) == prefix) {{\n\
-         \x20       let bin = (ok >> shift) & bmask;\n\
-         \x20       {HIST_RUN_INC}\n\
-         \x20     }}\n\
-         \x20   }}\n\
-         \x20   if (run > 0u) {{ atomicAdd(&hist[prev_b], run); }}\n\
-         \x20   workgroupBarrier();\n\
-         \x20   let bm = find_bin(lid, sgid, lane, bins, rem_k);\n\
-         \x20   let wb = bm.x; let wless = bm.y; let wcnt = bm.z;\n\
-         \x20   prefix = prefix | (wb << shift);\n\
-         \x20   n_less = n_less + wless;\n\
-         \x20   rem_k = rem_k - wless;\n\
-         \x20   let cand_total = n_less + wcnt;\n\
-         \x20   let low_mask = (1u << shift) - 1u;\n\
-         \x20   if (cand_total <= ({})) {{\n\
-         \x20     thresh = prefix | low_mask; idx_thresh = 0xffffffffu; gathered_n = cand_total; need_idx_tie = false; break;\n\
-         \x20   }}\n\
-         \x20   if (p + 1u == RADIX_PASSES) {{\n\
-         \x20     thresh = prefix; need_idx_tie = true; gathered_n = k;\n\
-         \x20   }}\n\
+         \x20   let shift = pass_shift(p); let bins = pass_bins(p); let bmask = pass_bmask(p); let pmask = pass_pmask(p); clear_hist(lid, bins); var prev_b = 0xffffffffu; var run = 0u;\n\
+         \x20   for (var j = lid; j < len; j += 256u) {{ let ok = {}; if ((ok & pmask) == prefix) {{ let bin = (ok >> shift) & bmask; {HIST_RUN_INC} }} }}\n\
+         \x20   if (run > 0u) {{ atomicAdd(&hist[prev_b], run); }} workgroupBarrier();\n\
+         \x20   let bm = find_bin(lid, sgid, lane, bins, rem_k); let wb = bm.x; let wless = bm.y; let wcnt = bm.z;\n\
+         \x20   prefix = prefix | (wb << shift); n_less = n_less + wless; rem_k = rem_k - wless; let cand_total = n_less + wcnt; let low_mask = (1u << shift) - 1u;\n\
+         \x20   if (cand_total <= ({})) {{ thresh = prefix | low_mask; idx_thresh = 0xffffffffu; gathered_n = cand_total; need_idx_tie = false; break; }}\n\
+         \x20   if (p + 1u == RADIX_PASSES) {{ thresh = prefix; need_idx_tie = true; gathered_n = k; }}\n\
          \x20 }}\n\
          \x20 if (need_idx_tie) {{\n\
          \x20   var ipref = 0u; var irem = rem_k; let max_i = {};\n\
          \x20   for (var p = 0u; p < RADIX_PASSES; p++) {{\n\
-         \x20     let shift = pass_shift(p);\n\
-         \x20     if (shift > 0u && (max_i >> shift) == 0u) {{ continue; }}\n\
-         \x20     let bins = pass_bins(p); let bmask = pass_bmask(p); let pmask = pass_pmask(p);\n\
-         \x20     clear_hist(lid, bins);\n\
-         \x20     var prev_b = 0xffffffffu; var run = 0u;\n\
-         \x20     for (var j = lid; j < len; j += 256u) {{\n\
-         \x20       let ok = {};\n\
-         \x20       if (ok == thresh) {{\n\
-         \x20         let ti = {};\n\
-         \x20         if ((ti & pmask) == ipref) {{\n\
-         \x20           let bin = (ti >> shift) & bmask;\n\
-         \x20           {HIST_RUN_INC}\n\
-         \x20         }}\n\
-         \x20       }}\n\
-         \x20     }}\n\
-         \x20     if (run > 0u) {{ atomicAdd(&hist[prev_b], run); }}\n\
-         \x20     workgroupBarrier();\n\
-         \x20     let ibm = find_bin(lid, sgid, lane, bins, irem);\n\
-         \x20     let wb = ibm.x; let wless = ibm.y; let wcnt = ibm.z;\n\
-         \x20     ipref = ipref | (wb << shift);\n\
-         \x20     irem = irem - wless;\n\
-         \x20     if (wcnt == irem || p + 1u == RADIX_PASSES) {{\n\
-         \x20       idx_thresh = ipref | ((1u << shift) - 1u); break;\n\
-         \x20     }}\n\
+         \x20     let shift = pass_shift(p); if (shift > 0u && (max_i >> shift) == 0u) {{ continue; }}\n\
+         \x20     let bins = pass_bins(p); let bmask = pass_bmask(p); let pmask = pass_pmask(p); clear_hist(lid, bins); var prev_b = 0xffffffffu; var run = 0u;\n\
+         \x20     for (var j = lid; j < len; j += 256u) {{ let ok = {}; if (ok == thresh) {{ let ti = {}; if ((ti & pmask) == ipref) {{ let bin = (ti >> shift) & bmask; {HIST_RUN_INC} }} }} }}\n\
+         \x20     if (run > 0u) {{ atomicAdd(&hist[prev_b], run); }} workgroupBarrier();\n\
+         \x20     let ibm = find_bin(lid, sgid, lane, bins, irem); ipref = ipref | (ibm.x << shift); irem = irem - ibm.y;\n\
+         \x20     if (ibm.z == irem || p + 1u == RADIX_PASSES) {{ idx_thresh = ipref | ((1u << shift) - 1u); break; }}\n\
          \x20   }}\n\
          \x20 }}\n\
-         \x20 if (lid == 0u) {{ atomicStore(&sh_cnt, 0u); }}\n\
-         \x20 workgroupBarrier();\n\
-         \x20 for (var j = lid; j < len; j += 256u) {{\n\
-         \x20   let ok = {};\n\
-         \x20   if (ok < thresh || (ok == thresh && ({}) <= idx_thresh)) {{\n\
-         \x20     let pos = atomicAdd(&sh_cnt, 1u);\n\
-         \x20     {}\n\
-         \x20   }}\n\
-         \x20 }}\n\
-         \x20 workgroupBarrier();\n\
-         {}\n}}\n",
+         \x20 if (lid == 0u) {{ atomicStore(&sh_cnt, 0u); }} workgroupBarrier();\n\
+         \x20 for (var j = lid; j < len; j += 256u) {{ let ok = {}; if (ok < thresh || (ok == thresh && ({}) <= idx_thresh)) {{ let pos = atomicAdd(&sh_cnt, 1u); {} }} }}\n\
+         \x20 workgroupBarrier();\n{}\n}}\n",
         b.setup,
         b.load_ok,
         b.early_cap,
@@ -449,14 +368,10 @@ fn gen_topk_bitonic_step(_s: &Spec) -> String {
     format!(
         "{}{TOPK_SORT_COMMON}{WGSL_MAIN_1D}\
          \x20 let tid = linear_id(wid, nwg, lid, 256u); let total_pairs = pu(0u); if (tid >= total_pairs) {{ return; }}\n\
-         \x20 let n_pad = pu(1u); let size = pu(2u); let stride = pu(3u); let half = n_pad >> 1u;\n\
-         \x20 let row = tid / half; let pair = tid % half;\n\
-         \x20 let lo = pair & (stride - 1u); let p = ((pair - lo) << 1u) | lo; let q = p | stride;\n\
-         \x20 let base = row * n_pad; let gp = base + p; let gq = base + q;\n\
+         \x20 let n_pad = pu(1u); let size = pu(2u); let stride = pu(3u); let half = n_pad >> 1u; let row = tid / half; let pair = tid % half;\n\
+         \x20 let lo = pair & (stride - 1u); let p = ((pair - lo) << 1u) | lo; let q = p | stride; let base = row * n_pad; let gp = base + p; let gq = base + q;\n\
          \x20 let kp = TMP_K[gp]; let ip = TMP_I[gp]; let kq = TMP_K[gq]; let iq = TMP_I[gq];\n\
-         \x20 if (select(sort_before(kp, ip, kq, iq), sort_before(kq, iq, kp, ip), (p & size) == 0u)) {{\n\
-         \x20   TMP_K[gp] = kq; TMP_I[gp] = iq; TMP_K[gq] = kp; TMP_I[gq] = ip;\n\
-         \x20 }}\n}}\n",
+         \x20 if (select(sort_before(kp, ip, kq, iq), sort_before(kq, iq, kp, ip), (p & size) == 0u)) {{ TMP_K[gp] = kq; TMP_I[gp] = iq; TMP_K[gq] = kp; TMP_I[gq] = ip; }}\n}}\n",
         emit_binds(&[], &[("TMP_K", "u32"), ("TMP_I", "u32")]),
     )
 }
@@ -464,10 +379,8 @@ fn gen_topk_bitonic_step(_s: &Spec) -> String {
 fn gen_topk_finish(_s: &Spec) -> String {
     format!(
         "{}{WGSL_MAIN_1D}\
-         \x20 let tid = linear_id(wid, nwg, lid, 256u); let total = pu(0u); if (tid >= total) {{ return; }}\n\
-         \x20 let d = pu(1u); let k = pu(2u); let n_pad = pu(3u);\n\
-         \x20 let row = tid / k; let j = tid % k;\n\
-         \x20 let idx = TMP_I[row * n_pad + j];\n\
+         \x20 let tid = linear_id(wid, nwg, lid, 256u); if (tid >= pu(0u)) {{ return; }}\n\
+         \x20 let d = pu(1u); let k = pu(2u); let n_pad = pu(3u); let row = tid / k; let idx = TMP_I[row * n_pad + tid % k];\n\
          \x20 V[tid] = X[row * d + idx]; I[2u * tid] = idx; I[2u * tid + 1u] = 0u;\n}}\n",
         emit_binds(&[("X", "u32"), ("TMP_I", "u32")], &[("V", "u32"), ("I", "u32")]),
     )

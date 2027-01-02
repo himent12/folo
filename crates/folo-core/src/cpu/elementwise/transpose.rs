@@ -34,47 +34,81 @@ fn check_2d_bounds(
     dst_need
 }
 
-/// Transpose a `src_rows × src_cols` matrix in `src` (row stride `src_rs`) into a `src_cols × src_rows` matrix
-/// in `dst` (row stride `dst_rs`): `dst[j * dst_rs + i] = src[i * src_rs + j]`.
-///
-/// Parallelises across `TILE`-row destination bands or `src_rows` strips when `src_rows * src_cols >= PAR_MIN`.
-pub(crate) fn transpose_f32_2d(
+/// Parallel/serial band-vs-strip transpose scheduler shared by 2D and 4D block transposes.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn schedule_transpose(
+    dst: &mut [f32],
+    elems: usize,
+    rows: usize,
+    cols: usize,
+    tr: usize,
+    tc: usize,
+    band_chunk: usize,
+    row_elems: usize,
+    par: bool,
+    run_band: impl Fn(usize, &mut [f32]) + Sync,
+    run_strip: impl Fn(usize, usize, SendPtr<f32>) + Sync,
+) {
+    let (col_bands, row_bands) = (cols.div_ceil(tc), rows.div_ceil(tr));
+    if par && elems >= PAR_MIN {
+        if cols > tc && (col_bands >= 8 || col_bands >= row_bands) {
+            par_chunks(dst, band_chunk, &run_band);
+            return;
+        }
+        if rows >= 2 * tr {
+            let strip = ((CHUNK / row_elems.max(1)).max(tr)).div_ceil(tr) * tr;
+            let dst_ptr = SendPtr(dst.as_mut_ptr());
+            par_for(rows.div_ceil(strip), &|t| {
+                let r0 = t * strip;
+                run_strip(r0, (r0 + strip).min(rows), dst_ptr);
+            });
+            return;
+        }
+    }
+    for (b, band_dst) in dst.chunks_mut(band_chunk).enumerate() {
+        run_band(b, band_dst);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transpose_f32_2d_impl(
     src: &[f32],
     src_rs: usize,
     dst: &mut [f32],
     dst_rs: usize,
     src_rows: usize,
     src_cols: usize,
+    par: bool,
+    label: &str,
 ) {
     if src_rows == 0 || src_cols == 0 {
         return;
     }
-    let dst_need =
-        check_2d_bounds(src.len(), src_rs, dst.len(), dst_rs, src_rows, src_cols, "transpose_f32_2d");
+    let dst_need = check_2d_bounds(src.len(), src_rs, dst.len(), dst_rs, src_rows, src_cols, label);
     let dst = &mut dst[..dst_need];
-    if src_rows.saturating_mul(src_cols) < PAR_MIN {
-        transpose_f32_2d_serial(src, src_rs, dst, dst_rs, src_rows, src_cols);
-        return;
-    }
-    let (col_bands, row_bands) = (src_cols.div_ceil(TILE), src_rows.div_ceil(TILE));
-    if src_cols > TILE && (col_bands >= 8 || col_bands >= row_bands) {
-        par_chunks(dst, TILE * dst_rs, &|b, band_dst| {
+    schedule_transpose(
+        dst,
+        src_rows.saturating_mul(src_cols),
+        src_rows,
+        src_cols,
+        TILE,
+        TILE,
+        TILE * dst_rs,
+        src_cols,
+        par,
+        |b, band_dst| {
             let j0 = b * TILE;
             let bh = (src_cols - j0).min(TILE);
             // SAFETY: `band_dst` holds rows `j0..j0 + bh` exclusively, and `src` bounds were checked above.
             unsafe { transpose_band_ptr(src, src_rs, band_dst.as_mut_ptr(), dst_rs, src_rows, j0, bh) };
-        });
-    } else if src_rows >= 2 * TILE {
-        // Tall-skinny matrix (e.g. NHWC -> NCHW): split `src_rows` into cache-line-aligned strips.
-        let strip = ((CHUNK / src_cols).max(TILE)).div_ceil(TILE) * TILE;
-        let dst_ptr = SendPtr(dst.as_mut_ptr());
-        par_for(src_rows.div_ceil(strip), &|t| {
-            let i0 = t * strip;
-            let rows_t = (src_rows - i0).min(strip);
+        },
+        |i0, i1, dst_ptr| {
+            let rows_t = i1 - i0;
             let src_sub = &src[i0 * src_rs..(i0 + rows_t - 1) * src_rs + src_cols];
             for j0 in (0..src_cols).step_by(TILE) {
                 let bh = (src_cols - j0).min(TILE);
-                // SAFETY: each task owns disjoint column range `i0..i0 + rows_t` of every destination row.
+                // SAFETY: each task owns disjoint column range `i0..i1` of every destination row.
                 unsafe {
                     transpose_band_ptr(
                         src_sub,
@@ -87,10 +121,23 @@ pub(crate) fn transpose_f32_2d(
                     );
                 }
             }
-        });
-    } else {
-        transpose_f32_2d_serial(src, src_rs, dst, dst_rs, src_rows, src_cols);
-    }
+        },
+    );
+}
+
+/// Transpose a `src_rows × src_cols` matrix in `src` (row stride `src_rs`) into a `src_cols × src_rows` matrix
+/// in `dst` (row stride `dst_rs`): `dst[j * dst_rs + i] = src[i * src_rs + j]`.
+///
+/// Parallelises across `TILE`-row destination bands or `src_rows` strips when `src_rows * src_cols >= PAR_MIN`.
+pub(crate) fn transpose_f32_2d(
+    src: &[f32],
+    src_rs: usize,
+    dst: &mut [f32],
+    dst_rs: usize,
+    src_rows: usize,
+    src_cols: usize,
+) {
+    transpose_f32_2d_impl(src, src_rs, dst, dst_rs, src_rows, src_cols, true, "transpose_f32_2d");
 }
 
 /// Serial variant of [`transpose_f32_2d`], used inside outer batch parallelism.
@@ -102,23 +149,7 @@ pub(crate) fn transpose_f32_2d_serial(
     src_rows: usize,
     src_cols: usize,
 ) {
-    if src_rows == 0 || src_cols == 0 {
-        return;
-    }
-    let dst_need =
-        check_2d_bounds(src.len(), src_rs, dst.len(), dst_rs, src_rows, src_cols, "transpose_f32_2d_serial");
-    let dst = &mut dst[..dst_need];
-    if src_cols <= TILE {
-        // SAFETY: `dst` covers all `src_cols` rows of stride `dst_rs >= src_rows`, and `src` bounds were checked.
-        unsafe { transpose_band_ptr(src, src_rs, dst.as_mut_ptr(), dst_rs, src_rows, 0, src_cols) };
-        return;
-    }
-    for (b, band_dst) in dst.chunks_mut(TILE * dst_rs).enumerate() {
-        let j0 = b * TILE;
-        let bh = (src_cols - j0).min(TILE);
-        // SAFETY: `band_dst` holds rows `j0..j0 + bh` exclusively, and `src` bounds were checked above.
-        unsafe { transpose_band_ptr(src, src_rs, band_dst.as_mut_ptr(), dst_rs, src_rows, j0, bh) };
-    }
+    transpose_f32_2d_impl(src, src_rs, dst, dst_rs, src_rows, src_cols, false, "transpose_f32_2d_serial");
 }
 
 /// Transpose destination rows `j0..j0 + bh` (across `src_rows` columns) into raw `dst_ptr` (row stride `dst_rs`).
@@ -615,33 +646,40 @@ unsafe fn copy_block_strip(
 
 /// Cache-blocked transpose of a `rows × cols` grid of `block`-float contiguous strips:
 /// `dst[(c * rows + r) * block .. + block] = src[r * src_rs + c * block .. + block]`.
-fn transpose_blocks_f32(src: &[f32], src_rs: usize, dst: &mut [f32], rows: usize, cols: usize, block: usize) {
+fn transpose_blocks_f32_impl(
+    src: &[f32],
+    src_rs: usize,
+    dst: &mut [f32],
+    rows: usize,
+    cols: usize,
+    block: usize,
+    par: bool,
+) {
     if rows == 0 || cols == 0 || block == 0 {
         return;
     }
     let dst_need =
         check_blocks_bounds(src.len(), src_rs, dst.len(), rows, cols, block, "transpose_blocks_f32");
     let (tc, tr) = block_tile_dims(block);
-    if dst_need < PAR_MIN {
-        transpose_blocks_f32_serial(src, src_rs, dst, rows, cols, block);
-        return;
-    }
-    let (col_bands, row_bands) = (cols.div_ceil(tc), rows.div_ceil(tr));
-    if cols > tc && (col_bands >= 8 || col_bands >= row_bands) {
-        par_chunks(dst, tc * rows * block, &|b, band_dst| {
+    schedule_transpose(
+        dst,
+        dst_need,
+        rows,
+        cols,
+        tr,
+        tc,
+        tc * rows * block,
+        cols * block,
+        par,
+        |b, band_dst| {
             let c0 = b * tc;
             let c1 = (c0 + tc).min(cols);
             // SAFETY: `band_dst` exclusively holds columns `c0..c1`, starting at `col_base = c0`.
             unsafe {
                 copy_block_strip(src, src_rs, band_dst.as_mut_ptr(), rows, c0, c0, c1, 0, rows, tr, block)
             };
-        });
-    } else if rows >= 2 * tr {
-        let strip = ((CHUNK / (cols * block).max(1)).max(tr)).div_ceil(tr) * tr;
-        let dst_ptr = SendPtr(dst.as_mut_ptr());
-        par_for(rows.div_ceil(strip), &|t| {
-            let r_start = t * strip;
-            let r_end = (r_start + strip).min(rows);
+        },
+        |r_start, r_end, dst_ptr| {
             for c0 in (0..cols).step_by(tc) {
                 let c1 = (c0 + tc).min(cols);
                 // SAFETY: each task owns disjoint `r in r_start..r_end` across all `c`.
@@ -649,32 +687,8 @@ fn transpose_blocks_f32(src: &[f32], src_rs: usize, dst: &mut [f32], rows: usize
                     copy_block_strip(src, src_rs, dst_ptr.ptr(), rows, 0, c0, c1, r_start, r_end, tr, block)
                 };
             }
-        });
-    } else {
-        transpose_blocks_f32_serial(src, src_rs, dst, rows, cols, block);
-    }
-}
-
-/// Serial variant of [`transpose_blocks_f32`], used inside outer batch parallelism.
-fn transpose_blocks_f32_serial(
-    src: &[f32],
-    src_rs: usize,
-    dst: &mut [f32],
-    rows: usize,
-    cols: usize,
-    block: usize,
-) {
-    if rows == 0 || cols == 0 || block == 0 {
-        return;
-    }
-    check_blocks_bounds(src.len(), src_rs, dst.len(), rows, cols, block, "transpose_blocks_f32_serial");
-    let (tc, tr) = block_tile_dims(block);
-    let dst_ptr = dst.as_mut_ptr();
-    for c0 in (0..cols).step_by(tc) {
-        let c1 = (c0 + tc).min(cols);
-        // SAFETY: exclusive mutable access to `dst`, bounds checked above.
-        unsafe { copy_block_strip(src, src_rs, dst_ptr, rows, 0, c0, c1, 0, rows, tr, block) };
-    }
+        },
+    );
 }
 
 /// Dispatch batched plane transposes (`batches` planes of `plane` elements) serially or in parallel.
@@ -728,11 +742,7 @@ pub(crate) fn copy_strided_f32_into_slice(src: &[f32], layout: &Layout, out: &mu
         let block = plan.len;
         let run = |par: bool, b: usize, dst: &mut [f32]| {
             let sub = &src[plan.start_offset(b * cols * rows)[0]..];
-            if par {
-                transpose_blocks_f32(sub, src_rs, dst, rows, cols, block);
-            } else {
-                transpose_blocks_f32_serial(sub, src_rs, dst, rows, cols, block);
-            }
+            transpose_blocks_f32_impl(sub, src_rs, dst, rows, cols, block, par);
         };
         dispatch_batched_planes(
             out,
@@ -762,11 +772,7 @@ mod tests {
     use super::super::copy_strided;
     use super::*;
     use crate::Tensor;
-    use crate::cpu::test_support::{assert_bits_eq, lay, to_f32};
-
-    fn pattern(n: usize) -> Vec<f32> {
-        (0..n).map(|i| ((i as u32).wrapping_mul(2654435761) >> 8) as f32 * 0.001 - 500.0).collect()
-    }
+    use crate::cpu::test_support::{assert_bits_eq, hash_data, lay, to_f32};
 
     fn check_transpose_2d(src: &[f32], srs: usize, drs: usize, rows: usize, cols: usize, fill: f32) {
         let mut dst = vec![fill; cols * drs];
@@ -791,14 +797,10 @@ mod tests {
             (13, 37), (129, 257), (512, 512),
         ];
         for (r, c) in shapes {
-            check_transpose_2d(&pattern(r * c), c, r, r, c, f32::NAN);
+            check_transpose_2d(&hash_data(r * c, 0), c, r, r, c, f32::NAN);
         }
-    }
-
-    #[test]
-    fn transpose_2d_strided_c4_bit_exact() {
-        check_transpose_2d(&pattern(29 * 11)[2..], 11, 35, 29, 4, f32::NAN);
-        check_transpose_2d(&pattern(4 * 40)[3..], 40, 7, 4, 27, f32::NAN);
+        check_transpose_2d(&hash_data(29 * 11, 1)[2..], 11, 35, 29, 4, f32::NAN);
+        check_transpose_2d(&hash_data(4 * 40, 2)[3..], 40, 7, 4, 27, f32::NAN);
     }
 
     #[test]
@@ -815,14 +817,15 @@ mod tests {
             (&[1, 64, 32, 19], &[0, 2, 1, 3]),
         ];
         for &(shape, perm) in cases {
-            let (src, layout) = (pattern(shape.iter().product()), Layout::contiguous(shape).permute(perm));
+            let (src, layout) =
+                (hash_data(shape.iter().product(), 0), Layout::contiguous(shape).permute(perm));
             assert_bits_eq(
                 &copy_strided_f32(&src, &layout),
                 &copy_strided(&src, &layout),
                 &format!("{shape:?} {perm:?}"),
             );
         }
-        let x = Tensor::from_vec(pattern(2 * 30 * 12 * 16), [2, 30, 12, 16]).unwrap();
+        let x = Tensor::from_vec(hash_data(2 * 30 * 12 * 16, 0), [2, 30, 12, 16]).unwrap();
         let view = x.narrow(1, 3, 20).unwrap().narrow(2, 2, 8).unwrap().permute([0, 2, 1, 3]).unwrap();
         assert!(
             RowPlan::<1>::new(view.dims(), [view.layout().strides()], [view.layout().offset()])

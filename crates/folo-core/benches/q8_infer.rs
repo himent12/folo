@@ -51,7 +51,7 @@ fn main() {
 }
 
 fn run() {
-    let filter = std::env::args().skip(1).find(|a| !a.starts_with('-'));
+    let filter = common::filter_arg();
     let (model, shapes, filter) = match filter.as_deref() {
         Some("folo2-s-3x3") => ("folo2-s Plus 3×3", SMALL_3X3, None),
         f => ("folo-n", SHAPES, f),

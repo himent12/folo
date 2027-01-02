@@ -37,12 +37,7 @@ fn main() -> folo_core::Result<()> {
                     x.conv2d_up2x(&wt, Some(&bias))
                 }
             };
-            let (a, b) = (run(false)?.to_vec::<f32>()?, run(true)?.to_vec::<f32>()?);
-            assert_eq!(a.len(), b.len());
-            let max = a.iter().zip(b).fold(0f32, |m, (x, y)| {
-                assert!(x.is_finite() && y.is_finite());
-                m.max((x - y).abs())
-            });
+            let max = common::max_abs_diff(&run(false)?, &run(true)?, "up2x");
             assert!(max < 3e-5, "max {max}");
             let [ta, tb] =
                 common::paired_medians(11, 0, (100_000_000 / (o * c * h * w * 9)).clamp(1, 12), 1e6, run)?;

@@ -57,19 +57,10 @@ impl BenchSparseLayer {
         let h1 = ln_f32(&self.norm1, x);
         let qkv = lin_f32(&self.qkv, &h1);
         let attn_out = with_autocast(false, || {
-            if fused {
+            let (probs, v) = if fused {
                 let (q, k_t, v) = try_qkv_split_heads(&qkv, self.heads).unwrap().unwrap();
                 let scores = q.matmul_scaled_as(&k_t.transpose(2, 3).unwrap(), scale, DType::F32).unwrap();
-                let probs = try_bias_mask_softmax(&scores, geo_bias, attn_mask).unwrap().unwrap();
-                probs
-                    .matmul(&v)
-                    .unwrap()
-                    .transpose(1, 2)
-                    .unwrap()
-                    .contiguous()
-                    .unwrap()
-                    .reshape([b, k, d_q])
-                    .unwrap()
+                (try_bias_mask_softmax(&scores, geo_bias, attn_mask).unwrap().unwrap(), v)
             } else {
                 let hv = |off| {
                     qkv.narrow(2, off, d_q)
@@ -84,17 +75,17 @@ impl BenchSparseLayer {
                 if let Some(m) = attn_mask {
                     scores = scores.add(m).unwrap();
                 }
-                let probs = scores.softmax(3).unwrap();
-                probs
-                    .matmul(&v)
-                    .unwrap()
-                    .transpose(1, 2)
-                    .unwrap()
-                    .contiguous()
-                    .unwrap()
-                    .reshape([b, k, d_q])
-                    .unwrap()
-            }
+                (scores.softmax(3).unwrap(), v)
+            };
+            probs
+                .matmul(&v)
+                .unwrap()
+                .transpose(1, 2)
+                .unwrap()
+                .contiguous()
+                .unwrap()
+                .reshape([b, k, d_q])
+                .unwrap()
         });
 
         if fused {
@@ -139,10 +130,7 @@ fn main() {
     let mut rng = Rng::seed(2027);
 
     println!("\n=== 1. Standalone Kernel Micro-Benchmarks (fwd+bwd) ===");
-    println!(
-        "{:<46} {:>8} {:>8} {:>8} {:>6} {:>11} {:>15} {:>8}",
-        "op", "unfus_ms", "fused_ms", "speedup", "wins", "dispatches", "peak_vram", "max_err"
-    );
+    common::print_train_pair_header(46, 15, "op", ("unfus_ms", "fused_ms", "speedup"));
 
     if has_f16 {
         for &(label, b, n, d, act, out_dt) in &[
@@ -167,8 +155,7 @@ fn main() {
                     try_bias_act(&x, Some(&bi), act, out_dt).unwrap().unwrap()
                 } else {
                     // The kernels of `Linear`'s AMP bias addition, an optional cast to F32 and the activation.
-                    let pre = common::amp_linear_bias(&x, &bi);
-                    let pre = if pre.dtype() == out_dt { pre } else { pre.to_dtype(out_dt).unwrap() };
+                    let pre = common::to_dt(common::amp_linear_bias(&x, &bi), out_dt);
                     match act {
                         BiasAct::Gelu => pre.gelu().unwrap(),
                         BiasAct::Silu => pre.silu().unwrap(),
@@ -209,16 +196,11 @@ fn main() {
     }
 
     println!("\n=== 2. Full SparseRefineLayer Stack (B=24, K=300, L=2, fwd+bwd) ===");
-    println!(
-        "{:<46} {:>8} {:>8} {:>8} {:>6} {:>11} {:>15} {:>8}",
+    common::print_train_pair_header(
+        46,
+        15,
         "workload (L=2 SparseRefineLayer)",
-        "unfus_ms",
-        "fused_ms",
-        "speedup",
-        "wins",
-        "dispatches",
-        "peak_vram",
-        "max_err"
+        ("unfus_ms", "fused_ms", "speedup"),
     );
     let workloads: &[(&str, usize, usize, usize, usize, bool, bool)] = if has_f16 {
         &[

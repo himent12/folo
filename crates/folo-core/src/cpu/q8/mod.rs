@@ -63,6 +63,23 @@ pub use stem::{
     stem_spd12_u8, stem_u8,
 };
 
+/// Dispatch a `q8` helper across AVX2+FMA (`x86_64`), Wasm SIMD128 (`wasm32 +simd128`), and scalar fallback.
+macro_rules! q8_dispatch {
+    (avx2: $avx:expr, wasm: $wasm:expr, scalar: $sc:expr) => {{
+        #[cfg(target_arch = "x86_64")]
+        if $crate::cpu::q8::kernel::uses_avx2() {
+            // SAFETY: AVX2+FMA detected; caller validated slice lengths.
+            return unsafe { $avx };
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if $crate::cpu::q8::kernel::uses_wasm_simd() {
+            return $wasm;
+        }
+        $sc
+    }};
+}
+pub(super) use q8_dispatch;
+
 /// Monomorphize an 8-way `(SILU, HAS_RES, OUT_U8)` dispatch onto a const-generic function.
 #[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
 macro_rules! dispatch_epi8 {
@@ -221,16 +238,11 @@ pub(super) fn quantize_group_tail(p: [&[f32]; 4], gs: [Grid; 4], out: &mut [u32]
 fn quantize_group(p: [&[f32]; 4], gs: [Grid; 4], out: &mut [u32]) {
     let len = out.len();
     assert!(p.iter().all(|s| s.len() >= len));
-    #[cfg(target_arch = "x86_64")]
-    if kernel::uses_avx2() {
-        // SAFETY: AVX2 and FMA were detected; slices have at least `len` elements (asserted above).
-        return unsafe { quantize_group_avx2(p, gs, out) };
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    if kernel::uses_wasm_simd() {
-        return wasm_simd::quantize_group_wasm(p, gs, out);
-    }
-    quantize_group_tail(p, gs, out, 0);
+    q8_dispatch!(
+        avx2: quantize_group_avx2(p, gs, out),
+        wasm: wasm_simd::quantize_group_wasm(p, gs, out),
+        scalar: quantize_group_tail(p, gs, out, 0)
+    );
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -289,16 +301,11 @@ pub(super) fn deinterleave_tail(src: &[u32], even: &mut [u32], odd: &mut [u32], 
 /// for `0 <= j < pairs`, using AVX2 `vshufps` + `vpermq` when available.
 pub(super) fn deinterleave_even_odd(src: &[u32], even: &mut [u32], odd: &mut [u32], pad: u32) {
     assert_eq!(odd.len(), even.len(), "q8::deinterleave_even_odd: output length mismatch");
-    #[cfg(target_arch = "x86_64")]
-    if kernel::uses_avx2() {
-        // SAFETY: AVX2 was detected; bounds checked inside.
-        return unsafe { deinterleave_even_odd_avx2(src, even, odd, pad) };
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    if kernel::uses_wasm_simd() {
-        return wasm_simd::deinterleave_even_odd_wasm(src, even, odd, pad);
-    }
-    deinterleave_tail(src, even, odd, pad, 0);
+    q8_dispatch!(
+        avx2: deinterleave_even_odd_avx2(src, even, odd, pad),
+        wasm: wasm_simd::deinterleave_even_odd_wasm(src, even, odd, pad),
+        scalar: deinterleave_tail(src, even, odd, pad, 0)
+    );
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -423,16 +430,11 @@ pub(super) fn dequantize_group_tail(src: &[u32], gs: [Grid; 4], p: &mut [&mut [f
 fn dequantize_group(src: &[u32], gs: [Grid; 4], mut p: [&mut [f32]; 4]) {
     let len = src.len();
     assert!(p.iter().all(|s| s.len() >= len));
-    #[cfg(target_arch = "x86_64")]
-    if kernel::uses_avx2() {
-        // SAFETY: AVX2 and FMA were detected; slice lengths asserted above.
-        return unsafe { dequantize_group_avx2(src, gs, &mut p) };
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    if kernel::uses_wasm_simd() {
-        return wasm_simd::dequantize_group_wasm(src, gs, &mut p);
-    }
-    dequantize_group_tail(src, gs, &mut p, 0);
+    q8_dispatch!(
+        avx2: dequantize_group_avx2(src, gs, &mut p),
+        wasm: wasm_simd::dequantize_group_wasm(src, gs, &mut p),
+        scalar: dequantize_group_tail(src, gs, &mut p, 0)
+    );
 }
 
 #[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
@@ -561,27 +563,24 @@ fn max_pool_plane(src: &[u32], h: usize, w: usize, r: usize, tmp: &mut [u32], o:
     if hw == 0 {
         return;
     }
-    #[cfg(target_arch = "x86_64")]
-    if kernel::uses_avx2() {
-        // SAFETY: AVX2 was detected; buffer lengths asserted above.
-        return unsafe { max_pool_plane_avx2(src, h, w, r, tmp, o) };
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    if kernel::uses_wasm_simd() {
-        return wasm_simd::max_pool_plane_wasm(src, h, w, r, tmp, o);
-    }
-    for y in 0..h {
-        let row = &src[y * w..(y + 1) * w];
-        for (xo, d) in tmp[y * w..(y + 1) * w].iter_mut().enumerate() {
-            *d = max_row_window(row, xo, r);
+    q8_dispatch!(
+        avx2: max_pool_plane_avx2(src, h, w, r, tmp, o),
+        wasm: wasm_simd::max_pool_plane_wasm(src, h, w, r, tmp, o),
+        scalar: {
+            for y in 0..h {
+                let row = &src[y * w..(y + 1) * w];
+                for (xo, d) in tmp[y * w..(y + 1) * w].iter_mut().enumerate() {
+                    *d = max_row_window(row, xo, r);
+                }
+            }
+            for y in 0..h {
+                let (lo, hi) = (y.saturating_sub(r), y.saturating_add(r).min(h - 1));
+                for (xo, d) in o[y * w..(y + 1) * w].iter_mut().enumerate() {
+                    *d = max_col_window(tmp, w, xo, lo, hi);
+                }
+            }
         }
-    }
-    for y in 0..h {
-        let (lo, hi) = (y.saturating_sub(r), y.saturating_add(r).min(h - 1));
-        for (xo, d) in o[y * w..(y + 1) * w].iter_mut().enumerate() {
-            *d = max_col_window(tmp, w, xo, lo, hi);
-        }
-    }
+    );
 }
 
 #[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]
@@ -710,19 +709,14 @@ fn upsample2_plane(src: &[u32], h: usize, w: usize, o: &mut [u32]) {
     let ow = w.checked_mul(2).expect("q8::upsample2_plane: width overflow");
     let ohw = hw.checked_mul(4).expect("q8::upsample2_plane: output size overflow");
     assert!(src.len() >= hw && o.len() >= ohw);
-    #[cfg(target_arch = "x86_64")]
-    if kernel::uses_avx2() {
-        // SAFETY: AVX2 was detected; buffer lengths asserted above.
-        return unsafe { upsample2_plane_avx2(src, h, w, o) };
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    if kernel::uses_wasm_simd() {
-        return wasm_simd::upsample2_plane_wasm(src, h, w, o);
-    }
-    for y in 0..h {
-        let (d0, d1) = o[2 * y * ow..(2 * y + 2) * ow].split_at_mut(ow);
-        upsample2_row_tail(&src[y * w..(y + 1) * w], d0, d1, 0);
-    }
+    q8_dispatch!(
+        avx2: upsample2_plane_avx2(src, h, w, o),
+        wasm: wasm_simd::upsample2_plane_wasm(src, h, w, o),
+        scalar: for y in 0..h {
+            let (d0, d1) = o[2 * y * ow..(2 * y + 2) * ow].split_at_mut(ow);
+            upsample2_row_tail(&src[y * w..(y + 1) * w], d0, d1, 0);
+        }
+    );
 }
 
 #[cfg(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128")))]

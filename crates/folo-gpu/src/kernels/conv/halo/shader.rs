@@ -48,22 +48,14 @@ fn products(src: &mut String, shape: Strip) {
     for r in 0..inputs * 3 {
         let base = (r / 3) * plane + (r % 3) * pitch;
         if stride == 2 {
-            let _ = writeln!(src, "{{let j = first + {base}u; let b = strip[j + 1u];");
-            src.push_str(
-                r#"let c = strip[j + 2u];
-let left = vec4<f32>(strip[j].w, b.y, b.w, c.y);
-let mid = vec4<f32>(b.xz, c.xz);
-let right = vec4<f32>(b.yw, c.yw);
-"#,
+            let _ = writeln!(
+                src,
+                "{{let j = first + {base}u; let b = strip[j + 1u]; let c = strip[j + 2u]; let left = vec4<f32>(strip[j].w, b.y, b.w, c.y); let mid = vec4<f32>(b.xz, c.xz); let right = vec4<f32>(b.yw, c.yw);"
             );
         } else {
             let _ = writeln!(
                 src,
-                "{{
-            let j = first + {base}u;
-            let mid = strip[j + 1u];
-            let left = vec4<f32>(strip[j].w, mid.xyz);
-            let right = vec4<f32>(mid.yzw, strip[j + 2u].x);"
+                "{{let j = first + {base}u; let mid = strip[j + 1u]; let left = vec4<f32>(strip[j].w, mid.xyz); let right = vec4<f32>(mid.yzw, strip[j + 2u].x);"
             );
         }
         for (col, pixels) in ["left", "mid", "right"].iter().enumerate() {
@@ -103,57 +95,30 @@ pub(super) fn strip_shader(shape: Strip, res: bool, act: HaloAct) -> String {
     let (kind, panel_len) = if rgb { ("T", channels * 27) } else { ("vec4<T>", channels * 9) };
     let shared = if rgb { "f32" } else { "vec4<f32>" };
     let mut src = format!(
-        r#"@group(0) @binding(1) var<storage, read> X: array<vec4<T>>;
-@group(0) @binding(2) var<storage, read> W: array<{kind}>;
-@group(0) @binding(3) var<storage, read> B: array<T>;
-@group(0) @binding(4) var<storage, read_write> Y: array<vec4<T>>;
-"#
+        "@group(0) @binding(1) var<storage, read> X: array<vec4<T>>;\n\
+         @group(0) @binding(2) var<storage, read> W: array<{kind}>;\n\
+         @group(0) @binding(3) var<storage, read> B: array<T>;\n\
+         @group(0) @binding(4) var<storage, read_write> Y: array<vec4<T>>;\n"
     );
     if res {
         src.push_str("@group(0) @binding(5) var<storage, read> R: array<vec4<T>>;\n");
     }
     if act == HaloAct::Tanh {
         src.push_str(
-            "fn tanh_safe(x: vec4<f32>) -> vec4<f32> {\n    let is_nan = (bitcast<vec4<u32>>(x) & vec4<u32>(0x7fffffffu)) > vec4<u32>(0x7f800000u);\n    return select(select(tanh(clamp(x, vec4<f32>(-9.0), vec4<f32>(9.0))), sign(x), abs(x) >= vec4<f32>(9.0)), x, is_nan);\n}\n",
+            "fn tanh_safe(x: vec4<f32>) -> vec4<f32> { let is_nan = (bitcast<vec4<u32>>(x) & vec4<u32>(0x7fffffffu)) > vec4<u32>(0x7f800000u); return select(select(tanh(clamp(x, vec4<f32>(-9.0), vec4<f32>(9.0))), sign(x), abs(x) >= vec4<f32>(9.0)), x, is_nan); }\n",
         );
     }
-    let _ = writeln!(
-        src,
-        "var<workgroup> filter_tile: array<{shared}, {panel_len}>;\nvar<workgroup> strip: array<vec4<f32>, {strip_len}>;"
-    );
-    if rgb {
-        src.push_str("fn load_filter(i: u32, m0: u32) { filter_tile[i] = f32(W[m0 * 27u + i]); }\n");
+    let lf = if rgb {
+        "fn load_filter(i: u32, m0: u32) { filter_tile[i] = f32(W[m0 * 27u + i]); }"
     } else {
-        src.push_str(
-            r#"fn load_filter(i: u32, m0: u32, packets: u32, p: u32) {
-    filter_tile[i] = vec4<f32>(W[((m0 + i / 9u) * packets + p) * 9u + i % 9u]);
-}
-"#,
-        );
-    }
+        "fn load_filter(i: u32, m0: u32, packets: u32, p: u32) { filter_tile[i] = vec4<f32>(W[((m0 + i / 9u) * packets + p) * 9u + i % 9u]); }"
+    };
     let _ = writeln!(
         src,
-        r#"fn load_strip(i: u32, x0: u32, y0: u32, p: u32, h: u32, w4: u32, offset: u32) {{
-    let y = y0 * {stride}u + (i / {pitch}u) % {height}u - 1u;
-    let x = x0 * {stride}u + i % {pitch}u - 1u;
-    var v = vec4<f32>(0.);
-    if (x < w4 * {stride}u && y < h * {stride}u) {{
-        v = vec4<f32>(X[offset + (({inputs}u * p + i / {plane}u) * h * {stride}u + y) * w4 * {stride}u + x]);
-    }}
-    strip[i] = v;
-}}
-
-@compute @workgroup_size({threads})
-fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lid: u32) {{
-    let h = pu(0u); let w4 = pu(1u);
-    let m_tiles = pu(5u);
-    let b = group.z / m_tiles;
-    let m0 = (group.z % m_tiles) * {channels}u;
-    let offset = pu(2u) + b * pu(6u);
-    let y_off = b * pu(7u);
-    let x0 = group.x * {vectors}u; let y0 = group.y * {rows}u;
-    let oc = lid / {area}u; let row = (lid / {vectors}u) % {rows}u; let col = lid % {vectors}u;
-    let first = (row * {pitch}u + col) * {stride}u;"#,
+        "var<workgroup> filter_tile: array<{shared}, {panel_len}>; var<workgroup> strip: array<vec4<f32>, {strip_len}>;\n{lf}\n\
+         fn load_strip(i: u32, x0: u32, y0: u32, p: u32, h: u32, w4: u32, offset: u32) {{ let y = y0 * {stride}u + (i / {pitch}u) % {height}u - 1u; let x = x0 * {stride}u + i % {pitch}u - 1u; var v = vec4<f32>(0.); if (x < w4 * {stride}u && y < h * {stride}u) {{ v = vec4<f32>(X[offset + (({inputs}u * p + i / {plane}u) * h * {stride}u + y) * w4 * {stride}u + x]); }} strip[i] = v; }}\n\
+         @compute @workgroup_size({threads}) fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lid: u32) {{\n\
+         \x20 let h = pu(0u); let w4 = pu(1u); let m_tiles = pu(5u); let b = group.z / m_tiles; let m0 = (group.z % m_tiles) * {channels}u; let offset = pu(2u) + b * pu(6u); let y_off = b * pu(7u); let x0 = group.x * {vectors}u; let y0 = group.y * {rows}u; let oc = lid / {area}u; let row = (lid / {vectors}u) % {rows}u; let col = lid % {vectors}u; let first = (row * {pitch}u + col) * {stride}u;",
         area = rows * vectors,
     );
     for i in 0..lanes {

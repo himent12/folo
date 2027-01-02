@@ -33,6 +33,29 @@ pub fn dt_label(dt: CoreDType) -> &'static str {
     if dt == CoreDType::F16 { "F16" } else { "F32" }
 }
 
+/// Cast `t` to `dt` only when its dtype differs.
+pub fn to_dt(t: Tensor, dt: CoreDType) -> Tensor {
+    if t.dtype() == dt { t } else { t.to_dtype(dt).unwrap() }
+}
+
+/// Print tensor-core status and `shader_f16` capability for `ctx`.
+pub fn print_tc_caps(ctx: &GpuContext) {
+    println!(
+        "tensor_cores: {} ({}), shader_f16: {}",
+        ctx.tensor_cores(),
+        ctx.tensor_cores_status(),
+        ctx.caps().shader_f16
+    );
+}
+
+/// Print the table header matching [`bench_train_pair`].
+pub fn print_train_pair_header(w: usize, vram_w: usize, col0: &str, (a, b, ratio): (&str, &str, &str)) {
+    println!(
+        "{col0:<w$} {a:>8} {b:>8} {ratio:>8} {:>6} {:>11} {:>vram_w$} {:>8}",
+        "wins", "dispatches", "peak_vram", "max_err"
+    );
+}
+
 pub fn to_f32(t: &Tensor) -> Tensor {
     if t.dtype() == CoreDType::F32 { t.clone() } else { t.to_dtype(CoreDType::F32).unwrap() }
 }
@@ -589,11 +612,6 @@ pub fn conv_pair(ctx: &GpuContext, out: &folo_gpu::GpuTensor, dispatch: impl Fn(
             };
         }
     }
-    let [old, auto] = [0, 1].map(|mode| {
-        let mut x: Vec<f64> = samples.iter().map(|pair| pair[mode]).collect();
-        x.sort_by(f64::total_cmp);
-        x[x.len() / 2]
-    });
-
+    let [old, auto] = [0, 1].map(|m| median(samples.iter().map(|p| p[m]).collect()));
     (old, auto, max_err)
 }

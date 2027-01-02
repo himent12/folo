@@ -73,53 +73,25 @@ pub(super) fn gen_split(spec: &Spec, bias: bool) -> String {
         s.push_str(&emit_binds(&[("QKV", "E")], &outs));
     }
     s.push_str(WGSL_MAIN_1D);
-    s.push_str(
-        "  let gid = linear_id(wid, nwg, lid, 256u);\n\
-         \x20 if (gid >= pu(0u)) { return; }\n\
-         \x20 let total_n = pu(1u); let heads = pu(2u); let hd_u = pu(3u); let c_u = heads * hd_u;\n\
-         \x20 let j = gid % hd_u; let t0 = gid / hd_u;\n",
-    );
-    if windowed {
-        s.push_str(
-            "  let num_win = pu(4u); let nw_w = pu(5u); let wh = pu(6u); let ww = pu(7u);\n\
-             \x20 let gw = pu(8u); let num_reg = pu(9u); let seq_w = pu(10u);\n\
-             \x20 let si = t0 % seq_w; let t1 = t0 / seq_w;\n\
-             \x20 let hi = t1 % heads; let bw = t1 / heads;\n\
-             \x20 let bi = bw / num_win; let wi = bw - bi * num_win;\n\
-             \x20 var src_tok = si;\n\
-             \x20 if (si >= num_reg) {\n\
-             \x20   let sp = si - num_reg; let ry = sp / ww; let rx = sp - ry * ww;\n\
-             \x20   let wy = wi / nw_w; let wx = wi - wy * nw_w;\n\
-             \x20   src_tok = num_reg + (wy * wh + ry) * gw + (wx * ww + rx);\n\
-             \x20 }\n\
-             \x20 let src_q = (bi * total_n + src_tok) * (3u * c_u) + hi * hd_u + j;\n",
-        );
+    s.push_str("  let gid = linear_id(wid, nwg, lid, 256u); if (gid >= pu(0u)) { return; } let total_n = pu(1u); let heads = pu(2u); let hd_u = pu(3u); let c_u = heads * hd_u; let j = gid % hd_u; let t0 = gid / hd_u;\n");
+    s.push_str(if windowed {
+        "  let num_win = pu(4u); let nw_w = pu(5u); let wh = pu(6u); let ww = pu(7u); let gw = pu(8u); let num_reg = pu(9u); let seq_w = pu(10u);
+  let si = t0 % seq_w; let t1 = t0 / seq_w; let hi = t1 % heads; let bw = t1 / heads; let bi = bw / num_win; let wi = bw - bi * num_win; var src_tok = si;
+  if (si >= num_reg) { let sp = si - num_reg; let ry = sp / ww; let rx = sp - ry * ww; let wy = wi / nw_w; let wx = wi - wy * nw_w; src_tok = num_reg + (wy * wh + ry) * gw + (wx * ww + rx); }
+  let src_q = (bi * total_n + src_tok) * (3u * c_u) + hi * hd_u + j;\n"
     } else {
-        s.push_str(
-            "  let ni = t0 % total_n; let t1 = t0 / total_n;\n\
-             \x20 let hi = t1 % heads; let bi = t1 / heads;\n\
-             \x20 let src_q = (bi * total_n + ni) * (3u * c_u) + hi * hd_u + j;\n",
-        );
-    }
+        "  let ni = t0 % total_n; let t1 = t0 / total_n; let hi = t1 % heads; let bi = t1 / heads; let src_q = (bi * total_n + ni) * (3u * c_u) + hi * hd_u + j;\n"
+    });
     s.push_str(if bias {
-        "  let bc = hi * hd_u + j;\n\
-         \x20 Q_OUT[gid] = OUT(VE(QKV[src_q]) + VB(BIAS[bc]));\n\
-         \x20 K_OUT[gid] = OUT(VE(QKV[src_q + c_u]) + VB(BIAS[bc + c_u]));\n\
-         \x20 V_OUT[gid] = OUT(VE(QKV[src_q + 2u * c_u]) + VB(BIAS[bc + 2u * c_u]));\n\
-         }\n"
+        "  let bc = hi * hd_u + j; Q_OUT[gid] = OUT(VE(QKV[src_q]) + VB(BIAS[bc])); K_OUT[gid] = OUT(VE(QKV[src_q + c_u]) + VB(BIAS[bc + c_u])); V_OUT[gid] = OUT(VE(QKV[src_q + 2u * c_u]) + VB(BIAS[bc + 2u * c_u]));\n}\n"
     } else {
-        "  Q_OUT[gid] = QKV[src_q];\n\
-         \x20 K_OUT[gid] = QKV[src_q + c_u];\n\
-         \x20 V_OUT[gid] = QKV[src_q + 2u * c_u];\n\
-         }\n"
+        "  Q_OUT[gid] = QKV[src_q]; K_OUT[gid] = QKV[src_q + c_u]; V_OUT[gid] = QKV[src_q + 2u * c_u];\n}\n"
     });
     s
 }
 
 fn gen_vit_qkv_pack_bwd(spec: &Spec) -> String {
-    let vec4 = spec.get_bool("VEC4");
-    let f16 = spec.is_f16();
-    let windowed = spec.get_bool("WINDOWED");
+    let (vec4, f16, windowed) = (spec.get_bool("VEC4"), spec.is_f16(), spec.get_bool("WINDOWED"));
     let (has_dq, has_dk, has_dv) =
         (spec.get_bool("HAS_DQ"), spec.get_bool("HAS_DK"), spec.get_bool("HAS_DV"));
     let zero = zero_expr(vec4, f16);
@@ -127,142 +99,70 @@ fn gen_vit_qkv_pack_bwd(spec: &Spec) -> String {
     s.push_str(vec_prelude_for(spec));
     s.push_str(&emit_binds(&[("DQ", "E"), ("DK", "E"), ("DV", "E")], &[("D_QKV", "E")]));
     s.push_str(WGSL_MAIN_1D);
-    s.push_str(
-        "  let gid = linear_id(wid, nwg, lid, 256u);\n\
-         \x20 if (gid >= pu(0u)) { return; }\n\
-         \x20 let total_n = pu(1u); let heads = pu(2u); let hd_u = pu(3u); let c_u = heads * hd_u;\n\
-         \x20 let j = gid % hd_u; let t0 = gid / hd_u;\n\
-         \x20 let hi = t0 % heads; let bn = t0 / heads;\n\
-         \x20 let bi = bn / total_n; let tok = bn - bi * total_n;\n\
-         \x20 let dst_q = bn * (3u * c_u) + hi * hd_u + j;\n",
-    );
-    let q_direct = if has_dq { "DQ[src]" } else { zero };
-    let k_direct = if has_dk { "DK[src]" } else { zero };
-    let v_direct = if has_dv { "DV[src]" } else { zero };
+    s.push_str("  let gid = linear_id(wid, nwg, lid, 256u); if (gid >= pu(0u)) { return; } let total_n = pu(1u); let heads = pu(2u); let hd_u = pu(3u); let c_u = heads * hd_u; let j = gid % hd_u; let t0 = gid / hd_u; let hi = t0 % heads; let bn = t0 / heads; let bi = bn / total_n; let tok = bn - bi * total_n; let dst_q = bn * (3u * c_u) + hi * hd_u + j;\n");
+    let [q_direct, k_direct, v_direct] = [(has_dq, "DQ[src]"), (has_dk, "DK[src]"), (has_dv, "DV[src]")]
+        .map(|(on, e)| if on { e } else { zero });
     if !windowed {
         let _ = writeln!(
             s,
-            "  let src = ((bi * heads + hi) * total_n + tok) * hd_u + j;\n\
-             \x20 D_QKV[dst_q] = {q_direct};\n\
-             \x20 D_QKV[dst_q + c_u] = {k_direct};\n\
-             \x20 D_QKV[dst_q + 2u * c_u] = {v_direct};\n}}"
+            "  let src = ((bi * heads + hi) * total_n + tok) * hd_u + j; D_QKV[dst_q] = {q_direct}; D_QKV[dst_q + c_u] = {k_direct}; D_QKV[dst_q + 2u * c_u] = {v_direct};\n}}"
         );
         return s;
     }
     let _ = writeln!(
         s,
-        "{}\
-         \x20 if (tok >= num_reg) {{\n\
-         {}\
-         \x20   D_QKV[dst_q] = {q_direct};\n\
-         \x20   D_QKV[dst_q + c_u] = {k_direct};\n\
-         \x20   D_QKV[dst_q + 2u * c_u] = {v_direct};\n\
-         \x20 }} else {{",
+        "{}  if (tok >= num_reg) {{\n{}    D_QKV[dst_q] = {q_direct}; D_QKV[dst_q + c_u] = {k_direct}; D_QKV[dst_q + 2u * c_u] = {v_direct};\n  }} else {{",
         wgsl_window_params(),
         wgsl_window_src(),
     );
-    if has_dq {
-        s.push_str("    var aq = vec4<f32>(0.0);\n");
+    for (on, a) in [(has_dq, "aq"), (has_dk, "ak"), (has_dv, "av")] {
+        if on {
+            let _ = writeln!(s, "    var {a} = vec4<f32>(0.0);");
+        }
     }
-    if has_dk {
-        s.push_str("    var ak = vec4<f32>(0.0);\n");
+    s.push_str("    let base_bw = bi * num_win; for (var wi = 0u; wi < num_win; wi += 1u) { let src = (((base_bw + wi) * heads + hi) * seq_w + tok) * hd_u + j;\n");
+    for (on, a, b) in [(has_dq, "aq", "DQ"), (has_dk, "ak", "DK"), (has_dv, "av", "DV")] {
+        if on {
+            let _ = writeln!(s, "      {a} += V4({b}[src]);");
+        }
     }
-    if has_dv {
-        s.push_str("    var av = vec4<f32>(0.0);\n");
-    }
-    s.push_str(
-        "    let base_bw = bi * num_win;\n\
-         \x20   for (var wi = 0u; wi < num_win; wi += 1u) {\n\
-         \x20     let src = (((base_bw + wi) * heads + hi) * seq_w + tok) * hd_u + j;\n",
-    );
-    if has_dq {
-        s.push_str("      aq += V4(DQ[src]);\n");
-    }
-    if has_dk {
-        s.push_str("      ak += V4(DK[src]);\n");
-    }
-    if has_dv {
-        s.push_str("      av += V4(DV[src]);\n");
-    }
-    let q_acc = if has_dq { "OUT(aq)" } else { zero };
-    let k_acc = if has_dk { "OUT(ak)" } else { zero };
-    let v_acc = if has_dv { "OUT(av)" } else { zero };
+    let [q_acc, k_acc, v_acc] = [(has_dq, "OUT(aq)"), (has_dk, "OUT(ak)"), (has_dv, "OUT(av)")]
+        .map(|(on, e)| if on { e } else { zero });
     let _ = writeln!(
         s,
-        "    }}\n\
-         \x20   D_QKV[dst_q] = {q_acc};\n\
-         \x20   D_QKV[dst_q + c_u] = {k_acc};\n\
-         \x20   D_QKV[dst_q + 2u * c_u] = {v_acc};\n\
-         \x20 }}\n}}"
+        "    }}\n    D_QKV[dst_q] = {q_acc}; D_QKV[dst_q + c_u] = {k_acc}; D_QKV[dst_q + 2u * c_u] = {v_acc};\n  }}\n}}"
     );
     s
 }
 
 fn gen_vit_win_unpart_fwd(spec: &Spec) -> String {
-    let mut s = String::with_capacity(1536);
-    s.push_str(vec_prelude_for(spec));
-    s.push_str(&emit_binds(&[("IN_W", "E")], &[("OUT_T", "E")]));
-    s.push_str(WGSL_MAIN_1D);
-    s.push_str(
-        "  let gid = linear_id(wid, nwg, lid, 256u);\n\
-         \x20 if (gid >= pu(0u)) { return; }\n\
-         \x20 let total_n = pu(1u); let c_u = pu(2u); let num_win = pu(3u); let nw_w = pu(4u);\n\
-         \x20 let wh = pu(5u); let ww = pu(6u); let gw = pu(7u); let num_reg = pu(8u);\n\
-         \x20 let seq_w = pu(9u); let inv_win = pf(10u);\n\
-         \x20 let u = gid % c_u; let bn = gid / c_u;\n\
-         \x20 let bi = bn / total_n; let tok = bn - bi * total_n;\n\
-         \x20 if (tok >= num_reg) {\n\
-         \x20   let sp = tok - num_reg; let y = sp / gw; let x = sp - y * gw;\n\
-         \x20   let wy = y / wh; let ry = y - wy * wh; let wx = x / ww; let rx = x - wx * ww;\n\
-         \x20   let wi = wy * nw_w + wx; let si = num_reg + ry * ww + rx;\n\
-         \x20   OUT_T[gid] = IN_W[((bi * num_win + wi) * seq_w + si) * c_u + u];\n\
-         \x20 } else {\n\
-         \x20   var acc = vec4<f32>(0.0);\n\
-         \x20   let base_bw = bi * num_win;\n\
-         \x20   for (var wi = 0u; wi < num_win; wi += 1u) {\n\
-         \x20     acc += V4(IN_W[((base_bw + wi) * seq_w + tok) * c_u + u]);\n\
-         \x20   }\n\
-         \x20   OUT_T[gid] = OUT(acc * inv_win);\n\
-         \x20 }\n\
-         }\n",
-    );
-    s
+    format!(
+        "{}{}{WGSL_MAIN_1D}  let gid = linear_id(wid, nwg, lid, 256u); if (gid >= pu(0u)) {{ return; }}
+  let total_n = pu(1u); let c_u = pu(2u); let num_win = pu(3u); let nw_w = pu(4u); let wh = pu(5u); let ww = pu(6u); let gw = pu(7u); let num_reg = pu(8u); let seq_w = pu(9u); let inv_win = pf(10u);
+  let u = gid % c_u; let bn = gid / c_u; let bi = bn / total_n; let tok = bn - bi * total_n;
+  if (tok >= num_reg) {{ let sp = tok - num_reg; let y = sp / gw; let x = sp - y * gw; let wy = y / wh; let ry = y - wy * wh; let wx = x / ww; let rx = x - wx * ww; let wi = wy * nw_w + wx; let si = num_reg + ry * ww + rx; OUT_T[gid] = IN_W[((bi * num_win + wi) * seq_w + si) * c_u + u]; }}
+  else {{ var acc = vec4<f32>(0.0); let base_bw = bi * num_win; for (var wi = 0u; wi < num_win; wi += 1u) {{ acc += V4(IN_W[((base_bw + wi) * seq_w + tok) * c_u + u]); }} OUT_T[gid] = OUT(acc * inv_win); }}\n}}\n",
+        vec_prelude_for(spec),
+        emit_binds(&[("IN_W", "E")], &[("OUT_T", "E")]),
+    )
 }
 
 fn gen_vit_win_unpart_bwd(spec: &Spec) -> String {
-    let vec4 = spec.get_bool("VEC4");
-    let f16 = spec.is_f16();
-    let g_f16 = f16 && spec.get_bool("G_F16");
-    let out_f16 = f16 && spec.get_bool("OUT_F16");
-    let mut s = String::with_capacity(1536);
-    s.push_str(&typed_io("EG", "VG", None, g_f16, vec4));
-    s.push_str(&typed_io("EO", "VO", Some("OUT_O"), out_f16, vec4));
-    s.push_str(&emit_binds(&[("D_OUT", "EG")], &[("D_IN_W", "EO")]));
+    let (vec4, f16) = (spec.get_bool("VEC4"), spec.is_f16());
+    let (g_f16, out_f16) = (f16 && spec.get_bool("G_F16"), f16 && spec.get_bool("OUT_F16"));
     let spatial_store = if g_f16 == out_f16 {
         "D_IN_W[gid] = D_OUT[(bi * total_n + src_tok) * c_u + u];"
     } else {
         "D_IN_W[gid] = OUT_O(VG(D_OUT[(bi * total_n + src_tok) * c_u + u]));"
     };
-    let _ = write!(
-        s,
-        "{WGSL_MAIN_1D}\
-         \x20 let gid = linear_id(wid, nwg, lid, 256u);\n\
-         \x20 if (gid >= pu(0u)) {{ return; }}\n\
-         \x20 let total_n = pu(1u); let c_u = pu(2u); let num_win = pu(3u); let nw_w = pu(4u);\n\
-         \x20 let wh = pu(5u); let ww = pu(6u); let gw = pu(7u); let num_reg = pu(8u);\n\
-         \x20 let seq_w = pu(9u); let inv_win = pf(10u);\n\
-         \x20 let u = gid % c_u; let t0 = gid / c_u;\n\
-         \x20 let si = t0 % seq_w; let bw = t0 / seq_w;\n\
-         \x20 let bi = bw / num_win; let wi = bw - bi * num_win;\n\
-         \x20 if (si < num_reg) {{\n\
-         \x20   D_IN_W[gid] = OUT_O(VG(D_OUT[(bi * total_n + si) * c_u + u]) * inv_win);\n\
-         \x20 }} else {{\n\
-         \x20   let sp = si - num_reg; let ry = sp / ww; let rx = sp - ry * ww;\n\
-         \x20   let wy = wi / nw_w; let wx = wi - wy * nw_w;\n\
-         \x20   let src_tok = num_reg + (wy * wh + ry) * gw + (wx * ww + rx);\n\
-         \x20   {spatial_store}\n\
-         \x20 }}\n\
-         }}\n"
-    );
-    s
+    format!(
+        "{}{}{}{WGSL_MAIN_1D}  let gid = linear_id(wid, nwg, lid, 256u); if (gid >= pu(0u)) {{ return; }}
+  let total_n = pu(1u); let c_u = pu(2u); let num_win = pu(3u); let nw_w = pu(4u); let wh = pu(5u); let ww = pu(6u); let gw = pu(7u); let num_reg = pu(8u); let seq_w = pu(9u); let inv_win = pf(10u);
+  let u = gid % c_u; let t0 = gid / c_u; let si = t0 % seq_w; let bw = t0 / seq_w; let bi = bw / num_win; let wi = bw - bi * num_win;
+  if (si < num_reg) {{ D_IN_W[gid] = OUT_O(VG(D_OUT[(bi * total_n + si) * c_u + u]) * inv_win); }}
+  else {{ let sp = si - num_reg; let ry = sp / ww; let rx = sp - ry * ww; let wy = wi / nw_w; let wx = wi - wy * nw_w; let src_tok = num_reg + (wy * wh + ry) * gw + (wx * ww + rx); {spatial_store} }}\n}}\n",
+        typed_io("EG", "VG", None, g_f16, vec4),
+        typed_io("EO", "VO", Some("OUT_O"), out_f16, vec4),
+        emit_binds(&[("D_OUT", "EG")], &[("D_IN_W", "EO")]),
+    )
 }

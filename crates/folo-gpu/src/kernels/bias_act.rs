@@ -101,64 +101,31 @@ fn vec_types_prelude(vec: bool) -> &'static str {
 fn act_prelude(act: u32, bwd: bool) -> &'static str {
     macro_rules! tanh_pre {
         () => {
-            "fn ba_isnan(x: V) -> BV { return (bitcast<UV>(x) & UV(0x7fffffffu)) > UV(0x7f800000u); }\n\
-             fn ba_tanh(x: V) -> V {\n\
-               return select(select(tanh(clamp(x, V(-9.0), V(9.0))), sign(x), abs(x) >= V(9.0)), x, ba_isnan(x));\n\
-             }\n"
+            "fn ba_isnan(x: V) -> BV { return (bitcast<UV>(x) & UV(0x7fffffffu)) > UV(0x7f800000u); }
+fn ba_tanh(x: V) -> V { return select(select(tanh(clamp(x, V(-9.0), V(9.0))), sign(x), abs(x) >= V(9.0)), x, ba_isnan(x)); }\n"
         };
     }
     match (act, bwd) {
         (0, false) => concat!(
             tanh_pre!(),
-            "fn ba_fwd(x: V) -> V {\n\
-               let xc = clamp(x, V(-10.0), V(10.0));\n\
-               let u = V(0.7978845608028654) * (xc + V(0.044715) * xc * xc * xc);\n\
-               let raw = V(0.5) * xc * (V(1.0) + ba_tanh(u));\n\
-               let sat = select(V(0.0), x, x >= V(0.0));\n\
-               return select(select(raw, sat, abs(x) >= V(10.0)), x, ba_isnan(x));\n\
-             }\n"
+            "fn ba_fwd(x: V) -> V { let xc = clamp(x, V(-10.0), V(10.0)); let u = V(0.7978845608028654) * (xc + V(0.044715) * xc * xc * xc); let raw = V(0.5) * xc * (V(1.0) + ba_tanh(u)); let sat = select(V(0.0), x, x >= V(0.0)); return select(select(raw, sat, abs(x) >= V(10.0)), x, ba_isnan(x)); }\n"
         ),
         (0, true) => concat!(
             tanh_pre!(),
-            "fn ba_bwd(g: V, x: V) -> V {\n\
-               let xc = clamp(x, V(-10.0), V(10.0)); let x2 = xc * xc;\n\
-               let u = V(0.7978845608028654) * (xc + V(0.044715) * x2 * xc);\n\
-               let t = ba_tanh(u); let e = exp(max(V(-2.0) * abs(u), V(-104.0)));\n\
-               let r = V(1.0) / (V(1.0) + e); let sech2 = min(V(4.0) * e * r * r, V(1.0));\n\
-               let du = V(0.7978845608028654) * (V(1.0) + V(0.134145) * x2);\n\
-               let raw = V(0.5) * (V(1.0) + t + xc * sech2 * du);\n\
-               let sat = select(V(0.0), V(1.0), x >= V(0.0));\n\
-               return g * select(select(raw, sat, abs(x) >= V(10.0)), x, ba_isnan(x));\n\
-             }\n"
+            "fn ba_bwd(g: V, x: V) -> V { let xc = clamp(x, V(-10.0), V(10.0)); let x2 = xc * xc; let u = V(0.7978845608028654) * (xc + V(0.044715) * x2 * xc); let t = ba_tanh(u); let e = exp(max(V(-2.0) * abs(u), V(-104.0))); let r = V(1.0) / (V(1.0) + e); let sech2 = min(V(4.0) * e * r * r, V(1.0)); let du = V(0.7978845608028654) * (V(1.0) + V(0.134145) * x2); let raw = V(0.5) * (V(1.0) + t + xc * sech2 * du); let sat = select(V(0.0), V(1.0), x >= V(0.0)); return g * select(select(raw, sat, abs(x) >= V(10.0)), x, ba_isnan(x)); }\n"
         ),
         (_, false) => {
-            "fn ba_fwd(x: V) -> V {\n\
-               let e = exp(-abs(x)); let r = V(1.0) / (V(1.0) + e);\n\
-               return select(x * e, x, x >= V(0.0)) * r;\n\
-             }\n"
+            "fn ba_fwd(x: V) -> V { let e = exp(-abs(x)); let r = V(1.0) / (V(1.0) + e); return select(x * e, x, x >= V(0.0)) * r; }\n"
         }
         (_, true) => {
-            "fn ba_sigm(x: V) -> V {\n\
-               let e = exp(-abs(x)); let r = V(1.0) / (V(1.0) + e);\n\
-               return select(e * r, r, x >= V(0.0));\n\
-             }\n\
-             fn ba_bwd(g: V, x: V) -> V {\n\
-               let s = ba_sigm(x); return g * (s + x * s * (V(1.0) - s));\n\
-             }\n"
+            "fn ba_sigm(x: V) -> V { let e = exp(-abs(x)); let r = V(1.0) / (V(1.0) + e); return select(e * r, r, x >= V(0.0)); }\nfn ba_bwd(g: V, x: V) -> V { let s = ba_sigm(x); return g * (s + x * s * (V(1.0) - s)); }\n"
         }
     }
 }
 
 fn bias_act_1d(io_pre: &str, binds: &str, store: &str) -> String {
     format!(
-        "{io_pre}{binds}{WGSL_MAIN_1D}\
-         \x20 let gid = linear_id(wid, nwg, lid, 256u);\n\
-         \x20 if (gid >= pu(0u)) {{ return; }}\n\
-         \x20 let units = pu(1u);\n\
-         \x20 var z = VX(X[gid]);\n\
-         \x20 if (HAS_BIAS) {{ z += VB(BIAS[gid % units]); }}\n\
-         \x20 {store}\n\
-         }}\n"
+        "{io_pre}{binds}{WGSL_MAIN_1D}  let gid = linear_id(wid, nwg, lid, 256u); if (gid >= pu(0u)) {{ return; }} let units = pu(1u); var z = VX(X[gid]); if (HAS_BIAS) {{ z += VB(BIAS[gid % units]); }} {store}\n}}\n"
     )
 }
 
@@ -199,32 +166,13 @@ fn gen_bias_act_bwd(s: &Spec) -> String {
     let dx_stmt = if s.get_bool("NEED_DX") { "      D_X[idx] = DXOUT(dz);\n" } else { "" };
     let col_sum = wgsl_sum8_col("sh_db");
     format!(
-        "{io_pre}{binds}var<workgroup> sh_db: array<V, 256>;\n\
-         @compute @workgroup_size(32, 8)\n\
-         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
-         \x20       @builtin(local_invocation_id) lid: vec3<u32>) {{\n\
-         \x20 let g = wid.y * nwg.x + wid.x;\n\
-         \x20 let outer = pu(0u); let units = pu(1u); let col_groups = pu(2u);\n\
-         \x20 let splits = pu(3u); let chunk = pu(4u);\n\
-         \x20 let sidx = g / col_groups; let col = (g % col_groups) * 32u + lid.x;\n\
-         \x20 let valid = sidx < splits && col < units;\n\
-         \x20 var a_db = V(0.0);\n\
-         \x20 if (valid) {{\n\
-         \x20   let b_v = VB(BIAS[col]);\n\
-         \x20   let start = sidx * chunk; let end = min(start + chunk, outer);\n\
-         \x20   for (var o = start + lid.y; o < end; o += 8u) {{\n\
-         \x20     let idx = o * units + col;\n\
-         \x20     let dz = ba_bwd(VG(G[idx]), VX(X[idx]) + b_v);\n\
-         {dx_stmt}\
-         \x20     a_db += dz;\n\
-         \x20   }}\n\
-         \x20 }}\n\
-         \x20 sh_db[lid.y * 32u + lid.x] = a_db;\n\
-         \x20 workgroupBarrier();\n\
-         \x20 if (lid.y == 0u && valid) {{\n\
-         \x20   OUT_DB[sidx * units + col] = {col_sum};\n\
-         \x20 }}\n\
-         }}\n"
+        "{io_pre}{binds}var<workgroup> sh_db: array<V, 256>;
+@compute @workgroup_size(32, 8) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{
+  let g = wid.y * nwg.x + wid.x; let outer = pu(0u); let units = pu(1u); let col_groups = pu(2u); let splits = pu(3u); let chunk = pu(4u);
+  let sidx = g / col_groups; let col = (g % col_groups) * 32u + lid.x; let valid = sidx < splits && col < units; var a_db = V(0.0);
+  if (valid) {{ let b_v = VB(BIAS[col]); let start = sidx * chunk; let end = min(start + chunk, outer); for (var o = start + lid.y; o < end; o += 8u) {{ let idx = o * units + col; let dz = ba_bwd(VG(G[idx]), VX(X[idx]) + b_v); {dx_stmt}a_db += dz; }} }}
+  sh_db[lid.y * 32u + lid.x] = a_db; workgroupBarrier(); if (lid.y == 0u && valid) {{ OUT_DB[sidx * units + col] = {col_sum}; }}
+}}\n"
     )
 }
 

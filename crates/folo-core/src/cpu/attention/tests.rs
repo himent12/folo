@@ -113,6 +113,11 @@ fn every_shape_matches_the_f64_reference_on_every_thread_count() -> Result<()> {
                 let (y4, lse4) = with_threads(4, run);
                 assert_tensor_bits_eq(&y4, &y, &ctx);
                 assert_tensor_bits_eq(&lse4.unwrap(), &lse, &ctx);
+                if case.2 * case.3 < 4000 {
+                    let (yp, lsep) = with_poison_uninit(run);
+                    assert_tensor_bits_eq(&yp, &y, &format!("{ctx} poisoned"));
+                    assert_tensor_bits_eq(&lsep.unwrap(), &lse, &format!("{ctx} poisoned lse"));
+                }
             }
         }
     }
@@ -188,19 +193,6 @@ fn strided_and_aliased_inputs_match_contiguous_copies() -> Result<()> {
 }
 
 #[test]
-fn promoted_half_inputs_are_rounded_once() -> Result<()> {
-    use crate::DType::{F16, F32};
-    let mut rng = Rng::seed(57120);
-    let [q, k, v] = [0, 1, 2].map(|_| Tensor::randn([1, 2, 64, 24], 0., 1., &mut rng).to_dtype(F16).unwrap());
-    let [q32, k32, v32] = [&q, &k, &v].map(|x| x.to_dtype(F32).unwrap());
-    let want = Tensor::flash_attn_with(&q32, &k32, &v32, 0.3, false, 0, true)?.to_dtype(F16)?;
-    let got = Tensor::flash_attn_with(&q, &k, &v, 0.3, false, 0, true)?;
-    assert_eq!(got.dtype(), F16);
-    assert_tensor_same(&got.to_dtype(F32)?, &want.to_dtype(F32)?, "half");
-    Ok(())
-}
-
-#[test]
 fn extreme_logits_and_non_finite_rows_stay_in_their_lane() -> Result<()> {
     let mut rng = Rng::seed(75134);
     let (nan, inf) = (f32::from_bits(0x7fc0_1234), f32::INFINITY);
@@ -238,12 +230,20 @@ fn extreme_logits_and_non_finite_rows_stay_in_their_lane() -> Result<()> {
 }
 
 #[test]
-fn uniform_scores_average_the_values_exactly() -> Result<()> {
-    // Zero dot products of either sign: every weight is exactly 1/16.
+fn edge_cases_half_uniform_empty_and_overflow() -> Result<()> {
+    use crate::DType::{F16, F32};
+    let mut rng = Rng::seed(57120);
+    let [q, k, v] = [0, 1, 2].map(|_| Tensor::randn([1, 2, 64, 24], 0., 1., &mut rng).to_dtype(F16).unwrap());
+    let [q32, k32, v32] = [&q, &k, &v].map(|x| x.to_dtype(F32).unwrap());
+    let want = Tensor::flash_attn_with(&q32, &k32, &v32, 0.3, false, 0, true)?.to_dtype(F16)?;
+    let got = Tensor::flash_attn_with(&q, &k, &v, 0.3, false, 0, true)?;
+    assert_eq!(got.dtype(), F16);
+    assert_tensor_same(&got.to_dtype(F32)?, &want.to_dtype(F32)?, "half");
+
     for nq in [1usize, 4, 8, 9] {
-        let mut k = vec![0.0f32; 16 * 8];
-        (k[0], k[64]) = (-0.0, -0.0);
-        let (q, k) = (Tensor::zeros([1, 1, nq, 8]), Tensor::from_vec(k, [1, 1, 16, 8])?);
+        let mut kd = vec![0.0f32; 16 * 8];
+        (kd[0], kd[64]) = (-0.0, -0.0);
+        let (q, k) = (Tensor::zeros([1, 1, nq, 8]), Tensor::from_vec(kd, [1, 1, 16, 8])?);
         let v = Tensor::arange(0.0, 128.0, 1.0)?.reshape([1, 1, 16, 8])?;
         let want: Vec<f32> = (0..nq * 8).map(|i| 60.0 + (i % 8) as f32).collect();
         for (scale, simd) in [(1.0, false), (-1.0, false), (1.0, has_simd()), (-1.0, has_simd())] {
@@ -252,11 +252,7 @@ fn uniform_scores_average_the_values_exactly() -> Result<()> {
             assert_near(&to_f32(&lse.unwrap()), &vec![16f64.ln(); nq], 1e-7, "uniform lse");
         }
     }
-    Ok(())
-}
 
-#[test]
-fn empty_shapes_and_unreachable_masks() -> Result<()> {
     for dims in [[0, 1, 8, 8], [1, 0, 8, 8], [1, 1, 8, 0]] {
         let x = Tensor::zeros(dims);
         let (y, lse) = forward([&x; 3], params(1.0, Some(0), true))?;
@@ -264,26 +260,34 @@ fn empty_shapes_and_unreachable_masks() -> Result<()> {
     }
     let x = Tensor::randn([1, 1, 16, 16], 0., 1., &mut Rng::seed(3));
     let open = forward([&x; 3], params(0.25, None, false))?.0;
-    let far = forward([&x; 3], params(0.25, Some(usize::MAX - 2), false))?.0;
-    assert_tensor_bits_eq(&far, &open, "past_len beyond every key");
-    let p = FlashAttnParams { save_lse: false, ..params(0.25, None, false) };
-    let (y, lse) = forward([&x; 3], p)?;
+    assert_tensor_bits_eq(&forward([&x; 3], params(0.25, Some(usize::MAX - 2), false))?.0, &open, "past_len");
+    let (y, lse) = forward([&x; 3], FlashAttnParams { save_lse: false, ..params(0.25, None, false) })?;
     assert!(lse.is_none());
     assert_tensor_bits_eq(&y, &open, "without log sums");
-    Ok(())
-}
 
-#[test]
-fn uninitialised_buffers_never_leak() -> Result<()> {
-    let mut rng = Rng::seed(991133);
-    for &case in CASES.iter().filter(|case| case.2 * case.3 < 4000) {
-        let x = inputs(case, &mut rng);
-        for (bnhd, simd) in [(false, false), (true, false), (false, has_simd()), (true, has_simd())] {
-            let run = || forward_impl(x.each_ref(), params(0.3, case.5, bnhd), simd);
-            let (want, (y, lse)) = (run()?, with_poison_uninit(run)?);
-            assert_tensor_bits_eq(&y, &want.0, "poisoned");
-            assert_tensor_bits_eq(&lse.unwrap(), &want.1.unwrap(), "poisoned lse");
-        }
+    let [q0, kv0] = [2, 3].map(|n| Tensor::zeros([1, 1, n, 0]));
+    for (causal, visible) in [(None, [3.0, 3.0]), (Some(0), [1.0, 2.0]), (Some(1), [2.0, 3.0])] {
+        let (y, lse) = forward([&q0, &kv0, &kv0], params(1.0, causal, false))?;
+        assert_eq!(y.dims(), [1, 1, 2, 0]);
+        assert_near(&to_f32(&lse.unwrap()), &visible.map(f64::ln), 1e-7, "log sums");
+    }
+    let (_, lse) = forward([&q0, &q0.narrow(2, 0, 0)?, &q0.narrow(2, 0, 0)?], params(1.0, None, false))?;
+    assert_eq!(to_f32(&lse.unwrap()), [f32::NEG_INFINITY; 2]);
+
+    let exp = |dims: [usize; 4]| Tensor::zeros([1, 1, 1, 1]).expand(dims);
+    let (wide, many, one, p) = (
+        exp([1, 1, 1, usize::MAX / 8])?,
+        exp([1, 1, usize::MAX / 2 + 1, 1])?,
+        exp([1, 1, 1, 1])?,
+        params(1.0, None, false),
+    );
+    for [q, kv] in [[&wide, &wide], [&one, &many]] {
+        assert!(matches!(forward([q, kv, kv], p), Err(Error::InvalidArgument { .. })));
+        let lse = Tensor::zeros([1, 1, 1]);
+        assert!(matches!(
+            backward([q, kv, kv, q, q, &lse], p, [true; 3]),
+            Err(Error::InvalidArgument { .. })
+        ));
     }
     Ok(())
 }

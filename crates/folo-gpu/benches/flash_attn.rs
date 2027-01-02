@@ -179,7 +179,7 @@ fn main() {
     let filter = std::env::var("FOLO_BENCH_FILTER").ok();
 
     println!(
-        "\n{:<32} | {:>7} {:>7} {:>6} | {:>7} {:>7} {:>7} {:>6} {:>6} | {:>6} {:>6} | {:>6} {:>6} | kern",
+        "\n{:<32} | {:>7} {:>7} {:>6} | {:>7} {:>7} {:>7} {:>6} {:>6} | {:>6} {:>6} | {:>6} {:>6} | kern\n{}",
         "shape",
         "fwd32",
         "fwdTC",
@@ -192,9 +192,9 @@ fn main() {
         "dqSc",
         "dqTC",
         "dkvSc",
-        "dkvTC"
+        "dkvTC",
+        "-".repeat(146)
     );
-    println!("{}", "-".repeat(146));
 
     for &(label, [b, heads, n, head_dim], layout) in CASES {
         if filter.as_ref().is_some_and(|f| !label.contains(f.as_str())) {

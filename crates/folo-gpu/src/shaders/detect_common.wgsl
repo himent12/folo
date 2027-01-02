@@ -24,14 +24,10 @@ fn log1p_unit(e: f32) -> f32 {
     let u = 2.0 * z; return fma(u * z2, s, u);
 }
 fn softplus_f(x: f32) -> f32 { return max(x, 0.0) + log1p_unit(fexp(-abs(x))); }
-fn sigmoid_f(x: f32) -> f32 {
-    if (is_nan_f(x)) { return x; } if (x <= -88.72284) { return 0.0; }
-    let e = fexp(-abs(x)); let r = 1.0 / (1.0 + e); return select(e * r, r, x >= 0.0);
-}
+fn sigmoid_f(x: f32) -> f32 { if (is_nan_f(x)) { return x; } if (x <= -88.72284) { return 0.0; } let e = fexp(-abs(x)); let r = 1.0 / (1.0 + e); return select(e * r, r, x >= 0.0); }
 fn fuse_cls_iou_f(p_cls: f32, p_iou: f32, iou_fac: f32, iou_alpha: f32, has_iou: u32) -> f32 {
     if (has_iou == 0u) { return p_cls; } if (iou_alpha == 0.5) { return sqrt(p_cls * p_iou); }
-    if (p_cls <= 0.0) { return 0.0; } if (p_cls >= 1.0) { return iou_fac; }
-    return pow(p_cls, 1.0 - iou_alpha) * iou_fac;
+    if (p_cls <= 0.0) { return 0.0; } if (p_cls >= 1.0) { return iou_fac; } return pow(p_cls, 1.0 - iou_alpha) * iou_fac;
 }
 fn atan_wh(w: f32, h: f32) -> f32 {
     let aw = abs(w); let ah = abs(h); let gt_hi = aw > 2.414213562 * ah; let gt_lo = aw > 0.414213562 * ah;
@@ -50,52 +46,30 @@ fn ciou_eps(a: vec4<f32>, b: vec4<f32>) -> f32 {
     let d = atan_wh(w2, h2) - atan_wh(w1, h1); let v = V_K * d * d;
     return iou - (((dx * dx + dy * dy) / 4.0) / c2 + v * (v / (v - iou + (1.0 + eps))));
 }
-fn log_ge1(z: f32) -> f32 {
-    let bits = bitcast<u32>(z); let k = i32((bits >> 23u) & 0xffu) - 127;
-    return f32(k) * 0.6931471805599453 + log1p_unit(bitcast<f32>((bits & 0x007fffffu) | 0x3f800000u) - 1.0);
-}
-fn pow_pos(x: f32, y: f32) -> f32 {
-    if (y == 0.0) { return 1.0; } if (x <= 0.0) { return 0.0; }
-    if (y == 2.0) { return x * x; } if (y == 1.0) { return x; } return pow(x, y);
-}
+fn log_ge1(z: f32) -> f32 { let bits = bitcast<u32>(z); let k = i32((bits >> 23u) & 0xffu) - 127; return f32(k) * 0.6931471805599453 + log1p_unit(bitcast<f32>((bits & 0x007fffffu) | 0x3f800000u) - 1.0); }
+fn pow_pos(x: f32, y: f32) -> f32 { if (y == 0.0) { return 1.0; } if (x <= 0.0) { return 0.0; } if (y == 2.0) { return x * x; } if (y == 1.0) { return x; } return pow(x, y); }
 fn iou_plain(a: vec4<f32>, b: vec4<f32>) -> f32 {
     let w1 = max(a.z - a.x, 0.0); let h1 = max(a.w - a.y, 0.0); let w2 = max(b.z - b.x, 0.0); let h2 = max(b.w - b.y, 0.0);
     let inter = max(min(a.z, b.z) - max(a.x, b.x), 0.0) * max(min(a.w, b.w) - max(a.y, b.y), 0.0);
     return inter / (w1 * h1 + w2 * h2 - inter + 1e-7);
 }
 fn nwd_dist(a: vec4<f32>, b: vec4<f32>) -> f32 {
-    let dcx = 0.5 * (a.x + a.z - b.x - b.z); let dcy = 0.5 * (a.y + a.w - b.y - b.w);
-    let dw = (a.z - a.x) - (b.z - b.x); let dh = (a.w - a.y) - (b.w - b.y);
+    let dcx = 0.5 * (a.x + a.z - b.x - b.z); let dcy = 0.5 * (a.y + a.w - b.y - b.w); let dw = (a.z - a.x) - (b.z - b.x); let dh = (a.w - a.y) - (b.w - b.y);
     return sqrt(dcx * dcx + dcy * dcy + 0.25 * (dw * dw + dh * dh) + 1e-6);
 }
 fn nwd_box(a: vec4<f32>, b: vec4<f32>, c: f32) -> f32 { return fexp(-nwd_dist(a, b) / c); }
-fn nwd_lambda(gt_w_px: f32, gt_h_px: f32, weight: f32) -> f32 {
-    if (weight <= 0.0) { return 0.0; }
-    return weight * fexp(-(max(gt_w_px, 0.0) * max(gt_h_px, 0.0)) / (24.0 * 24.0));
-}
+fn nwd_lambda(gt_w_px: f32, gt_h_px: f32, weight: f32) -> f32 { if (weight <= 0.0) { return 0.0; } return weight * fexp(-(max(gt_w_px, 0.0) * max(gt_h_px, 0.0)) / (24.0 * 24.0)); }
 fn is_stal_small(gt: vec4<f32>, stal_min_px: f32) -> bool {
-    if (!is_finite_f(stal_min_px) || !(stal_min_px > 0.0)) { return false; }
-    if (!is_finite_f(gt.x) || !is_finite_f(gt.y) || !is_finite_f(gt.z) || !is_finite_f(gt.w)) { return false; }
+    if (!is_finite_f(stal_min_px) || !(stal_min_px > 0.0) || !is_finite_f(gt.x) || !is_finite_f(gt.y) || !is_finite_f(gt.z) || !is_finite_f(gt.w)) { return false; }
     let w = gt.z - gt.x; let h = gt.w - gt.y; if (!(w > 0.0 && h > 0.0)) { return false; }
     let area = w * h; return is_finite_f(area) && area > 0.0 && sqrt(area) < stal_min_px;
 }
 fn stal_nwd_scale(stal_min_px: f32) -> f32 { return max(stal_min_px * 0.8, 4.0); }
-fn safe_stal_score(gt: vec4<f32>, pd: vec4<f32>, stal_c: f32) -> f32 {
-    let dist = nwd_dist(gt, pd); if (!is_finite_f(dist)) { return 0.1; }
-    let s = fexp(-dist / stal_c); return select(0.1, clamp(s, 0.1, 1.0), is_finite_f(s));
-}
-fn dist_before(da: f32, aa: u32, db: f32, ab: u32) -> bool {
-    if (ab == DET_NONE) { return aa != DET_NONE; } if (aa == DET_NONE) { return false; }
-    if (da != db) { return da < db; } return aa < ab;
-}
-// Split raw IEEE-754 bits into `(m, e)` with `|m| in [1, 2)` and `x = m * 2^e` (FTZ-safe).
+fn safe_stal_score(gt: vec4<f32>, pd: vec4<f32>, stal_c: f32) -> f32 { let dist = nwd_dist(gt, pd); if (!is_finite_f(dist)) { return 0.1; } let s = fexp(-dist / stal_c); return select(0.1, clamp(s, 0.1, 1.0), is_finite_f(s)); }
+fn dist_before(da: f32, aa: u32, db: f32, ab: u32) -> bool { if (ab == DET_NONE) { return aa != DET_NONE; } if (aa == DET_NONE) { return false; } if (da != db) { return da < db; } return aa < ab; }
 fn norm_f32_bits(bits: u32) -> vec2<f32> {
     let exp_bits = (bits >> 23u) & 0xffu; let mant_bits = bits & 0x007fffffu; let sign_bit = bits & 0x80000000u;
-    if (exp_bits == 0u) {
-        if (mant_bits == 0u) { return vec2<f32>(0.0); }
-        let shift = countLeadingZeros(mant_bits) - 8u;
-        return vec2<f32>(bitcast<f32>(sign_bit | 0x3f800000u | ((mant_bits << shift) & 0x007fffffu)), f32(-126 - i32(shift)));
-    }
+    if (exp_bits == 0u) { if (mant_bits == 0u) { return vec2<f32>(0.0); } let shift = countLeadingZeros(mant_bits) - 8u; return vec2<f32>(bitcast<f32>(sign_bit | 0x3f800000u | ((mant_bits << shift) & 0x007fffffu)), f32(-126 - i32(shift))); }
     if (exp_bits == 255u) { return vec2<f32>(bitcast<f32>(bits), 0.0); }
     return vec2<f32>(bitcast<f32>(sign_bit | 0x3f800000u | mant_bits), f32(i32(exp_bits) - 127));
 }
@@ -108,16 +82,8 @@ fn pack_pos_f32_bits(a: vec2<f32>) -> u32 {
     let q = sig >> shift; let rem = sig & ((1u << shift) - 1u); let half = 1u << (shift - 1u);
     return q + select(0u, 1u, rem > half || (rem == half && (q & 1u) != 0u));
 }
-fn sqrt_split(x: vec2<f32>) -> vec2<f32> {
-    if (!(x.x > 0.0)) { return vec2<f32>(0.0); }
-    var m = x.x; var e = i32(x.y); if ((e & 1) != 0) { m = m * 2.0; e = e - 1; }
-    let n = norm_f32(sqrt(m)); return vec2<f32>(n.x, n.y + f32(e / 2));
-}
-fn pow_int_split(base_in: vec2<f32>, e_in: u32) -> vec2<f32> {
-    var r = vec2<f32>(1.0, 0.0); var b = base_in; var e = e_in;
-    while (e > 0u) { if ((e & 1u) == 1u) { r = mul_split(r, b); } b = mul_split(b, b); e = e >> 1u; }
-    return r;
-}
+fn sqrt_split(x: vec2<f32>) -> vec2<f32> { if (!(x.x > 0.0)) { return vec2<f32>(0.0); } var m = x.x; var e = i32(x.y); if ((e & 1) != 0) { m = m * 2.0; e = e - 1; } let n = norm_f32(sqrt(m)); return vec2<f32>(n.x, n.y + f32(e / 2)); }
+fn pow_int_split(base_in: vec2<f32>, e_in: u32) -> vec2<f32> { var r = vec2<f32>(1.0, 0.0); var b = base_in; var e = e_in; while (e > 0u) { if ((e & 1u) == 1u) { r = mul_split(r, b); } b = mul_split(b, b); e = e >> 1u; } return r; }
 fn pow_gen_split(x: vec2<f32>, y: f32) -> vec2<f32> {
     if (y == 0.0) { return vec2<f32>(1.0, 0.0); } if (!(x.x > 0.0)) { return vec2<f32>(0.0); }
     let ey = (x.y + log_ge1(x.x) * 1.442695041) * y;
@@ -125,49 +91,26 @@ fn pow_gen_split(x: vec2<f32>, y: f32) -> vec2<f32> {
     let k = floor(ey); let n = norm_f32(fexp((ey - k) * 0.6931471805599453)); return vec2<f32>(n.x, n.y + k);
 }
 fn mul_pow2(x: f32, e: i32) -> f32 {
-    if (x == 0.0) { return 0.0; } if (!is_finite_f(x)) { return x; }
-    var v = x; var r = e;
-    if (r > 127) { v = v * bitcast<f32>(0x7f000000u); r = r - 127; }
-    if (r > 127) { v = v * bitcast<f32>(0x7f000000u); r = r - 127; }
-    if (r < -126) { v = v * bitcast<f32>(0x00800000u); r = r + 126; }
-    if (r < -126) { v = v * bitcast<f32>(0x00800000u); r = r + 126; }
+    if (x == 0.0) { return 0.0; } if (!is_finite_f(x)) { return x; } var v = x; var r = e;
+    if (r > 127) { v = v * bitcast<f32>(0x7f000000u); r = r - 127; } if (r > 127) { v = v * bitcast<f32>(0x7f000000u); r = r - 127; }
+    if (r < -126) { v = v * bitcast<f32>(0x00800000u); r = r + 126; } if (r < -126) { v = v * bitcast<f32>(0x00800000u); r = r + 126; }
     return v * bitcast<f32>(u32(clamp(r, -126, 127) + 127) << 23u);
 }
 fn exp_split_neg(x: f32) -> vec2<f32> {
     if (x <= -700.0) { return vec2<f32>(0.0); }
     let n = round(x * 1.442695041); let r = x - n * 0.6933594 - n * -2.1219444e-4;
-    var p = 1.9875691e-4; p = p * r + 1.3981999e-3; p = p * r + 8.333452e-3;
-    p = p * r + 4.1665796e-2; p = p * r + 1.6666665e-1; p = p * r + 0.5;
+    var p = 1.9875691e-4; p = p * r + 1.3981999e-3; p = p * r + 8.333452e-3; p = p * r + 4.1665796e-2; p = p * r + 1.6666665e-1; p = p * r + 0.5;
     let yn = norm_f32(p * r * r + r + 1.0); return vec2<f32>(yn.x, yn.y + n);
 }
 fn add_split(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
-    if (!is_finite_f(a.x) || !is_finite_f(b.x)) { return vec2<f32>(a.x + b.x, 0.0); }
-    if (a.x == 0.0) { return b; } if (b.x == 0.0) { return a; }
-    var hi = a; var lo = b; if (b.y > a.y) { hi = b; lo = a; }
-    let diff = i32(hi.y) - i32(lo.y); if (diff > 26) { return hi; }
-    let s = hi.x + mul_pow2(lo.x, -diff); if (s == 0.0) { return vec2<f32>(0.0); }
-    let sn = norm_f32(s); return vec2<f32>(sn.x, sn.y + hi.y);
+    if (!is_finite_f(a.x) || !is_finite_f(b.x)) { return vec2<f32>(a.x + b.x, 0.0); } if (a.x == 0.0) { return b; } if (b.x == 0.0) { return a; }
+    var hi = a; var lo = b; if (b.y > a.y) { hi = b; lo = a; } let diff = i32(hi.y) - i32(lo.y); if (diff > 26) { return hi; }
+    let s = hi.x + mul_pow2(lo.x, -diff); if (s == 0.0) { return vec2<f32>(0.0); } let sn = norm_f32(s); return vec2<f32>(sn.x, sn.y + hi.y);
 }
-fn mul_split(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
-    if (!is_finite_f(a.x) || !is_finite_f(b.x)) { return vec2<f32>(a.x * b.x, 0.0); }
-    if (a.x == 0.0 || b.x == 0.0) { return vec2<f32>(0.0); }
-    let pn = norm_f32(a.x * b.x); return vec2<f32>(pn.x, pn.y + a.y + b.y);
-}
-fn div_split(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
-    if (!is_finite_f(a.x) || !is_finite_f(b.x) || b.x == 0.0) { return vec2<f32>(a.x / b.x, 0.0); }
-    if (a.x == 0.0) { return vec2<f32>(0.0); }
-    let qn = norm_f32(a.x / b.x); return vec2<f32>(qn.x, qn.y + a.y - b.y);
-}
-fn split_to_f32(a: vec2<f32>) -> f32 {
-    if (!is_finite_f(a.x)) { return a.x; }
-    if (a.x == 0.0 || a.y < -160.0) { return 0.0; }
-    if (a.y > 160.0) { return mul_pow2(a.x, 200); }
-    return mul_pow2(a.x, i32(a.y));
-}
-fn scaled_edge_u(dx: f32, q_m: f32, e_q: i32) -> f32 {
-    if (dx == 0.0) { return 0.0; }
-    let dn = norm_f32(dx); return mul_pow2(dn.x * q_m, i32(dn.y) + e_q);
-}
+fn mul_split(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> { if (!is_finite_f(a.x) || !is_finite_f(b.x)) { return vec2<f32>(a.x * b.x, 0.0); } if (a.x == 0.0 || b.x == 0.0) { return vec2<f32>(0.0); } let pn = norm_f32(a.x * b.x); return vec2<f32>(pn.x, pn.y + a.y + b.y); }
+fn div_split(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> { if (!is_finite_f(a.x) || !is_finite_f(b.x) || b.x == 0.0) { return vec2<f32>(a.x / b.x, 0.0); } if (a.x == 0.0) { return vec2<f32>(0.0); } let qn = norm_f32(a.x / b.x); return vec2<f32>(qn.x, qn.y + a.y - b.y); }
+fn split_to_f32(a: vec2<f32>) -> f32 { if (!is_finite_f(a.x)) { return a.x; } if (a.x == 0.0 || a.y < -160.0) { return 0.0; } if (a.y > 160.0) { return mul_pow2(a.x, 200); } return mul_pow2(a.x, i32(a.y)); }
+fn scaled_edge_u(dx: f32, q_m: f32, e_q: i32) -> f32 { if (dx == 0.0) { return 0.0; } let dn = norm_f32(dx); return mul_pow2(dn.x * q_m, i32(dn.y) + e_q); }
 fn focal_iou_scaled(a: vec4<f32>, b: vec4<f32>, beta: f32, inv_sx: f32, inv_sy: f32, eps_eff: f32) -> f32 {
     let w1s = max(a.z - a.x, 0.0) * inv_sx; let h1s = max(a.w - a.y, 0.0) * inv_sy;
     let w2s = max(b.z - b.x, 0.0) * inv_sx; let h2s = max(b.w - b.y, 0.0) * inv_sy;

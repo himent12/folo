@@ -119,12 +119,54 @@ fn has_f16(dts: &[CoreDType], opts: &[Option<&Tensor>]) -> bool {
     dts.iter().copied().chain(opts.iter().flatten().map(|t| t.dtype())).any(|dt| dt == CoreDType::F16)
 }
 
-fn token_batch_seq_d(dims: &[usize]) -> Option<(usize, usize, usize)> {
-    if dims.len() < 2 {
+fn check_delta_bias(db: Option<&Tensor>, dev: Device, width: usize) -> bool {
+    db.is_none_or(|t| t.device() == dev && is_gpu_float(t.dtype()) && t.dims() == [width])
+}
+
+fn check_opt_param(
+    opt: Option<&Tensor>,
+    dev: Device,
+    shape_ok: impl FnOnce(&[usize]) -> Option<bool>,
+) -> Option<bool> {
+    let Some(t) = opt else { return Some(false) };
+    (t.device() == dev && is_gpu_float(t.dtype())).then(|| shape_ok(t.dims())).flatten()
+}
+
+fn any_grad(ts: &[Option<&Tensor>]) -> bool {
+    ts.iter().flatten().any(|t| t.requires_grad())
+}
+
+fn collect_refs<'a>(ts: &[Option<&'a Tensor>]) -> Vec<&'a Tensor> {
+    ts.iter().flatten().copied().collect()
+}
+
+fn preflight_res(
+    dev: Device,
+    min_bufs: u32,
+    need_f16: bool,
+    (batch, mid, inner): (usize, usize, usize),
+    dts: [CoreDType; 3],
+    need_param_bwd: bool,
+) -> Option<(GpuContext, usize, usize, bool)> {
+    let ctx = ctx_ready(dev, min_bufs, need_f16)?;
+    let outer = batch.checked_mul(mid)?;
+    let total = outer.checked_mul(inner)?;
+    let vec4 = inner.is_multiple_of(4);
+    let units = if vec4 { inner / 4 } else { inner };
+    if outer.checked_mul(units).is_none_or(|n| n > u32::MAX as usize)
+        || !all_storage_fit(&ctx, &[(dts[0], total), (dts[1], total), (dts[2], total)])
+        || (need_param_bwd && !split_part_fits(&ctx, outer, inner, vec4))
+    {
         return None;
     }
-    let s_len = dims[1..dims.len() - 1].iter().try_fold(1usize, |a, &v| a.checked_mul(v))?;
-    Some((dims[0], s_len, dims[dims.len() - 1]))
+    Some((ctx, outer, total, vec4))
+}
+
+fn token_batch_seq_d(dims: &[usize]) -> Option<(usize, usize, usize)> {
+    (dims.len() >= 2).then(|| {
+        let s_len = dims[1..dims.len() - 1].iter().try_fold(1usize, |a, &v| a.checked_mul(v))?;
+        Some((dims[0], s_len, dims[dims.len() - 1]))
+    })?
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -142,45 +184,26 @@ fn attach_gated_res_bwd(
     const OP_NODE: &str = "gated_residual_add_gpu";
     const OP_BWD: &str = "gated_res_bwd";
     let (need_x, need_delta) = (x.requires_grad(), delta.requires_grad());
-    let need_db = delta_bias.is_some_and(Tensor::requires_grad);
-    let need_gate = gate.is_some_and(Tensor::requires_grad);
+    let (need_db, need_gate) =
+        (delta_bias.is_some_and(Tensor::requires_grad), gate.is_some_and(Tensor::requires_grad));
     if !folo_core::is_grad_enabled() || !(need_x || need_delta || need_db || need_gate) {
         return Ok(out);
     }
 
-    let mut inputs: Vec<&Tensor> = Vec::with_capacity(4);
-    inputs.push(x);
-    inputs.push(delta);
-    let has_db = delta_bias.is_some();
-    let has_gate = gate.is_some();
-    if let Some(db) = delta_bias {
-        inputs.push(db);
-    }
-    if let Some(gt) = gate {
-        inputs.push(gt);
-    }
-
+    let (has_db, has_gate) = (delta_bias.is_some(), gate.is_some());
+    let inputs = collect_refs(&[Some(x), Some(delta), delta_bias, gate]);
     let delta_saved = need_gate.then(|| delta.detach());
     let db_saved = (need_gate && has_db).then(|| delta_bias.unwrap().detach());
     let gate_saved = ((need_delta || need_db) && has_gate).then(|| gate.unwrap().detach());
-    let mut saved: Vec<&Tensor> = Vec::with_capacity(3);
-    if need_gate {
-        saved.push(delta);
-        if let Some(db) = delta_bias {
-            saved.push(db);
-        }
-    }
-    if (need_delta || need_db)
-        && let Some(gt) = gate
-    {
-        saved.push(gt);
-    }
+    let saved = collect_refs(&[
+        need_gate.then_some(delta),
+        need_gate.then_some(delta_bias).flatten(),
+        (need_delta || need_db).then_some(gate).flatten(),
+    ]);
 
     let (x_shape, x_dt, d_dt) = (x.shape().clone(), x.dtype(), delta.dtype());
-    let db_dt = delta_bias.map(Tensor::dtype);
-    let gate_dt = gate.map(Tensor::dtype);
-    let total = outer * d;
-    let ctx_bwd = ctx.clone();
+    let (db_dt, gate_dt, total, ctx_bwd) =
+        (delta_bias.map(Tensor::dtype), gate.map(Tensor::dtype), outer * d, ctx.clone());
 
     Tensor::custom_op_only_saved(OP_NODE, &inputs, &saved, out, move |g| {
         let g_work = prep_bwd_grad(&ctx_bwd, g, dev, x_shape.dims(), OP_BWD)?;
@@ -232,9 +255,7 @@ fn attach_gated_res_bwd(
             }
         }
 
-        let mut grads = Vec::with_capacity(2 + usize::from(has_db) + usize::from(has_gate));
-        grads.push(dx);
-        grads.push(d_delta);
+        let mut grads = vec![dx, d_delta];
         if has_db {
             grads.push(d_db);
         }
@@ -260,41 +281,26 @@ fn attach_norm_res_ln_bwd(
 ) -> Result<Tensor> {
     const OP_NODE: &str = "norm_res_ln_gpu";
     const OP_BWD: &str = "norm_res_bwd";
-    let need_t1 = t1.requires_grad();
-    let need_w = weight.is_some_and(Tensor::requires_grad);
-    let need_b = bias.is_some_and(Tensor::requires_grad);
+    let (need_t1, need_w, need_b) = (
+        t1.requires_grad(),
+        weight.is_some_and(Tensor::requires_grad),
+        bias.is_some_and(Tensor::requires_grad),
+    );
     if !folo_core::is_grad_enabled() || !(need_t1 || need_w || need_b) {
         return Ok(y);
     }
 
-    let (has_w, has_b) = (weight.is_some(), bias.is_some());
-    let mut inputs: Vec<&Tensor> = Vec::with_capacity(3);
-    inputs.push(t1);
-    if let Some(w) = weight {
-        inputs.push(w);
-    }
-    if let Some(b) = bias {
-        inputs.push(b);
-    }
-
-    let need_x_stats = need_t1 || need_w;
-    let t1_saved = need_x_stats.then(|| t1.detach());
-    let stats_saved = need_x_stats.then(|| stats.detach());
+    let (has_w, has_b, need_x_stats) = (weight.is_some(), bias.is_some(), need_t1 || need_w);
+    let inputs = collect_refs(&[Some(t1), weight, bias]);
+    let (t1_saved, stats_saved) = (need_x_stats.then(|| t1.detach()), need_x_stats.then(|| stats.detach()));
     let w_saved = (need_t1 && has_w).then(|| weight.unwrap().detach());
-    let mut saved: Vec<&Tensor> = Vec::with_capacity(3);
-    if need_x_stats {
-        saved.push(t1);
-        saved.push(&stats);
-    }
-    if need_t1 && let Some(w) = weight {
-        saved.push(w);
-    }
-
-    let x_dt = t1.dtype();
-    let w_dt = weight.map(Tensor::dtype);
-    let b_dt = bias.map(Tensor::dtype);
-    let total = outer * d;
-    let ctx_bwd = ctx.clone();
+    let saved = collect_refs(&[
+        need_x_stats.then_some(t1),
+        need_x_stats.then_some(&stats),
+        need_t1.then_some(weight).flatten(),
+    ]);
+    let (x_dt, w_dt, b_dt, total, ctx_bwd) =
+        (t1.dtype(), weight.map(Tensor::dtype), bias.map(Tensor::dtype), outer * d, ctx.clone());
 
     Tensor::custom_op_only_saved(OP_NODE, &inputs, &saved, y, move |g| {
         let g_work = prep_bwd_grad(&ctx_bwd, g, dev, x_shape.dims(), OP_BWD)?;
@@ -320,8 +326,7 @@ fn attach_norm_res_ln_bwd(
         )
         .core()?;
 
-        let mut grads = Vec::with_capacity(1 + usize::from(has_w) + usize::from(has_b));
-        grads.push(dx_buf.map(|b| tensor_from_buffer(dev, x_dt, x_shape.clone(), b)).transpose()?);
+        let mut grads = vec![dx_buf.map(|b| tensor_from_buffer(dev, x_dt, x_shape.clone(), b)).transpose()?];
         if has_w {
             grads.push(dw_buf.map(|b| wrap_param_grad(dev, d, w_dt.unwrap(), b)).transpose()?);
         }
@@ -346,76 +351,58 @@ fn try_norm_residual_impl(
     y_dtype: CoreDType,
 ) -> Result<Option<(Option<Tensor>, Tensor)>> {
     const OP: &str = "norm_res_fwd";
-    if !eps.is_finite() || eps < 0.0 {
-        return Ok(None);
-    }
-    let grad_on = folo_core::is_grad_enabled();
-    if adaln && grad_on {
-        return Ok(None);
-    }
-    let dev = x.device();
-    if dev.is_cpu() || x.rank() < 2 || x.dims() != delta.dims() {
-        return Ok(None);
-    }
-    let (x_dt, d_dt) = (x.dtype(), delta.dtype());
-    if !is_gpu_float(x_dt) || !is_gpu_float(d_dt) || !is_gpu_float(y_dtype) {
+    let (grad_on, dev, x_dt, d_dt) = (folo_core::is_grad_enabled(), x.device(), x.dtype(), delta.dtype());
+    if !eps.is_finite()
+        || eps < 0.0
+        || (adaln && grad_on)
+        || dev.is_cpu()
+        || delta.device() != dev
+        || x.dims() != delta.dims()
+        || !is_gpu_float(x_dt)
+        || !is_gpu_float(d_dt)
+        || !is_gpu_float(y_dtype)
+    {
         return Ok(None);
     }
     let x_dims = x.dims();
     let Some((batch, s_len, d)) = token_batch_seq_d(x_dims) else { return Ok(None) };
-    if d == 0 {
-        return Ok(None);
-    }
-    if let Some(db) = delta_bias
-        && (db.device() != dev || !is_gpu_float(db.dtype()) || db.dims() != [d])
-    {
+    if d == 0 || !check_delta_bias(delta_bias, dev, d) {
         return Ok(None);
     }
     let mut param_bcast = [false; 3];
     for (slot, opt) in [gate, scale, shift].into_iter().enumerate() {
-        if let Some(p) = opt {
-            if p.device() != dev || !is_gpu_float(p.dtype()) {
-                return Ok(None);
-            }
-            let Some(bc) = is_token_param_shape(p.dims(), x_dims) else {
-                return Ok(None);
-            };
-            if !adaln && slot > 0 && !bc {
-                // Affine LayerNorm weight/bias are 1-D `[D]`.
-                return Ok(None);
-            }
-            param_bcast[slot] = bc;
+        let Some(bc) = check_opt_param(opt, dev, |dims| is_token_param_shape(dims, x_dims)) else {
+            return Ok(None);
+        };
+        if !adaln && slot > 0 && opt.is_some() && !bc {
+            // Affine LayerNorm weight/bias are 1-D `[D]`.
+            return Ok(None);
         }
+        param_bcast[slot] = bc;
     }
-    if delta.device() != dev {
-        return Ok(None);
-    }
-    let track_res = grad_on
-        && (x.requires_grad()
-            || delta.requires_grad()
-            || delta_bias.is_some_and(Tensor::requires_grad)
-            || gate.is_some_and(Tensor::requires_grad));
-    let track_ln = grad_on
-        && (track_res
-            || scale.is_some_and(Tensor::requires_grad)
-            || shift.is_some_and(Tensor::requires_grad));
+    let track_res = grad_on && any_grad(&[Some(x), Some(delta), delta_bias, gate]);
+    let track_ln = grad_on && (track_res || any_grad(&[scale, shift]));
     if track_ln && gate.is_some() && !param_bcast[0] {
-        // Differentiable affine path supports 1-D `[D]` broadcast LayerScale gates.
         return Ok(None);
     }
 
     let need_f16 = has_f16(&[x_dt, d_dt, y_dtype], &[delta_bias, gate, scale, shift]);
-    let min_bufs = if track_ln { 9 } else { 8 };
-    let Some(ctx) = ctx_ready(dev, min_bufs, need_f16) else { return Ok(None) };
-    let Some(outer) = batch.checked_mul(s_len) else { return Ok(None) };
-    let Some(total) = outer.checked_mul(d) else { return Ok(None) };
-    let Some(stats_len) = outer.checked_mul(2) else { return Ok(None) };
-    let vec4 = d.is_multiple_of(4);
-    let units = if vec4 { d / 4 } else { d };
-    if outer.checked_mul(units).is_none_or(|n| n > u32::MAX as usize) {
+    let need_param_bwd = track_ln && any_grad(&[delta_bias, gate, scale, shift]);
+    let Some((ctx, outer, total, vec4)) = preflight_res(
+        dev,
+        if track_ln { 9 } else { 8 },
+        need_f16,
+        (batch, s_len, d),
+        [x_dt, d_dt, y_dtype],
+        track_ln && ((batch > 0 && s_len > 0) || need_param_bwd),
+    ) else {
         return Ok(None);
-    }
-    if track_ln && stats_len > u32::MAX as usize {
+    };
+    let Some(stats_len) = outer.checked_mul(2) else { return Ok(None) };
+    let units = if vec4 { d / 4 } else { d };
+    if track_ln
+        && (stats_len > u32::MAX as usize || storage_bytes_fit(&ctx, CoreDType::F32, stats_len).is_none())
+    {
         return Ok(None);
     }
     if total > 0
@@ -427,19 +414,6 @@ fn try_norm_residual_impl(
             return Ok(None);
         }
     }
-    if !all_storage_fit(&ctx, &[(x_dt, total), (d_dt, total), (y_dtype, total)])
-        || (track_ln && storage_bytes_fit(&ctx, CoreDType::F32, stats_len).is_none())
-    {
-        return Ok(None);
-    }
-    let need_param_bwd = track_ln
-        && (delta_bias.is_some_and(Tensor::requires_grad)
-            || gate.is_some_and(Tensor::requires_grad)
-            || scale.is_some_and(Tensor::requires_grad)
-            || shift.is_some_and(Tensor::requires_grad));
-    if track_ln && (outer > 0 || need_param_bwd) && !split_part_fits(&ctx, outer, d, vec4) {
-        return Ok(None);
-    }
 
     let _p = profile::scope(|| {
         format!(
@@ -448,23 +422,20 @@ fn try_norm_residual_impl(
             if adaln { "adaln" } else { "affine" }
         )
     });
-    let need_x_buf = write_x || track_ln;
-    let x_out_buf = need_x_buf.then(|| alloc_poison_min4(&ctx, x_dt, total)).transpose()?;
+    let x_out_buf = (write_x || track_ln).then(|| alloc_poison_min4(&ctx, x_dt, total)).transpose()?;
     let y_buf = alloc_poison_min4(&ctx, y_dtype, total)?;
     let stats_buf = track_ln.then(|| alloc_poison_min4(&ctx, CoreDType::F32, stats_len)).transpose()?;
     if total > 0 {
-        let xd = owned_dense_tensor(&ctx, x, OP)?;
-        let dd = owned_dense_tensor(&ctx, delta, OP)?;
-        let dbd = prepare_vec_opt(&ctx, delta_bias, OP)?;
-        let gd = gate
-            .map(|t| prepare_strided_param(&ctx, t, param_bcast[0], false, batch, d, vec4, OP))
-            .transpose()?;
-        let scd = scale
-            .map(|t| prepare_strided_param(&ctx, t, param_bcast[1], false, batch, d, vec4, OP))
-            .transpose()?;
-        let shd = shift
-            .map(|t| prepare_strided_param(&ctx, t, param_bcast[2], false, batch, d, vec4, OP))
-            .transpose()?;
+        let (xd, dd, dbd) = (
+            owned_dense_tensor(&ctx, x, OP)?,
+            owned_dense_tensor(&ctx, delta, OP)?,
+            prepare_vec_opt(&ctx, delta_bias, OP)?,
+        );
+        let prep = |opt: Option<&Tensor>, bc| {
+            opt.map(|t| prepare_strided_param(&ctx, t, bc, false, batch, d, vec4, OP)).transpose()
+        };
+        let (gd, scd, shd) =
+            (prep(gate, param_bcast[0])?, prep(scale, param_bcast[1])?, prep(shift, param_bcast[2])?);
         let cfg = NormResConfig {
             batch,
             s_len,
@@ -572,78 +543,50 @@ fn try_gated_res_add_impl(
     nchw: bool,
 ) -> Result<Option<Tensor>> {
     const OP: &str = "gated_res_add";
-    let grad_on = folo_core::is_grad_enabled();
-    if nchw && grad_on {
-        return Ok(None);
-    }
-    let dev = x.device();
-    if dev.is_cpu() || delta.device() != dev || x.dims() != delta.dims() {
-        return Ok(None);
-    }
-    let (x_dt, d_dt) = (x.dtype(), delta.dtype());
-    if !is_gpu_float(x_dt) || !is_gpu_float(d_dt) || !is_gpu_float(out_dtype) {
+    let (grad_on, dev, x_dt, d_dt) = (folo_core::is_grad_enabled(), x.device(), x.dtype(), delta.dtype());
+    if (nchw && grad_on)
+        || dev.is_cpu()
+        || delta.device() != dev
+        || x.dims() != delta.dims()
+        || !is_gpu_float(x_dt)
+        || !is_gpu_float(d_dt)
+        || !is_gpu_float(out_dtype)
+    {
         return Ok(None);
     }
     let (batch, mid, inner, param_w, gate_bcast) = if nchw {
         let Ok((b, c, h, w)) = x.dims4() else { return Ok(None) };
         let Some(hw) = h.checked_mul(w) else { return Ok(None) };
-        let gb = match gate {
-            Some(g) => {
-                if g.device() != dev || !is_gpu_float(g.dtype()) {
-                    return Ok(None);
-                }
-                let Some(bc) = is_nchw_param_shape(g.dims(), b, c) else { return Ok(None) };
-                bc
-            }
-            None => false,
+        let Some(gb) = check_opt_param(gate, dev, |dims| is_nchw_param_shape(dims, b, c)) else {
+            return Ok(None);
         };
         (b, c, hw, c, gb)
     } else {
         let Some((b, s_len, d)) = token_batch_seq_d(x.dims()) else { return Ok(None) };
-        let gb = match gate {
-            Some(g) => {
-                if g.device() != dev || !is_gpu_float(g.dtype()) {
-                    return Ok(None);
-                }
-                let Some(bc) = is_token_param_shape(g.dims(), x.dims()) else { return Ok(None) };
-                bc
-            }
-            None => false,
+        let Some(gb) = check_opt_param(gate, dev, |dims| is_token_param_shape(dims, x.dims())) else {
+            return Ok(None);
         };
         (b, s_len, d, d, gb)
     };
-    if let Some(db) = delta_bias
-        && (db.device() != dev || !is_gpu_float(db.dtype()) || db.dims() != [param_w])
-    {
+    if !check_delta_bias(delta_bias, dev, param_w) {
         return Ok(None);
     }
-    let track = grad_on
-        && (x.requires_grad()
-            || delta.requires_grad()
-            || delta_bias.is_some_and(Tensor::requires_grad)
-            || gate.is_some_and(Tensor::requires_grad));
+    let track = grad_on && any_grad(&[Some(x), Some(delta), delta_bias, gate]);
     if track && gate.is_some() && !gate_bcast {
-        // Differentiable path supports 1-D `[D]` broadcast LayerScale gates.
         return Ok(None);
     }
-    let need_param_bwd =
-        track && (delta_bias.is_some_and(Tensor::requires_grad) || gate.is_some_and(Tensor::requires_grad));
+    let need_param_bwd = track && any_grad(&[delta_bias, gate]);
     let need_f16 = has_f16(&[x_dt, d_dt, out_dtype], &[delta_bias, gate]);
-    let min_bufs = if need_param_bwd { 7 } else { 5 };
-    let Some(ctx) = ctx_ready(dev, min_bufs, need_f16) else { return Ok(None) };
-    let Some(outer) = batch.checked_mul(mid) else { return Ok(None) };
-    let Some(total) = outer.checked_mul(inner) else { return Ok(None) };
-    let vec4 = inner.is_multiple_of(4);
-    let units = if vec4 { inner / 4 } else { inner };
-    if outer.checked_mul(units).is_none_or(|n| n > u32::MAX as usize) {
+    let Some((ctx, outer, total, vec4)) = preflight_res(
+        dev,
+        if need_param_bwd { 7 } else { 5 },
+        need_f16,
+        (batch, mid, inner),
+        [x_dt, d_dt, out_dtype],
+        need_param_bwd,
+    ) else {
         return Ok(None);
-    }
-    if !all_storage_fit(&ctx, &[(x_dt, total), (d_dt, total), (out_dtype, total)]) {
-        return Ok(None);
-    }
-    if need_param_bwd && !split_part_fits(&ctx, outer, inner, vec4) {
-        return Ok(None);
-    }
+    };
 
     let _p = profile::scope(|| {
         format!(

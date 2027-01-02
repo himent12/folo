@@ -75,33 +75,22 @@ impl SamplerBench {
     fn sample_unfused(&self, lv: &LevelCase) -> Tensor {
         let (b, d, h, w) = lv.feat.dims4().unwrap();
         let m = self.k * 9;
-        let feat_f32 = if lv.feat.dtype() == DType::F32 {
-            lv.feat.clone()
-        } else {
-            lv.feat.to_dtype(DType::F32).unwrap()
-        };
-        let max_x = (w - 1) as f32;
-        let max_y = (h - 1) as f32;
+        let feat_f32 = common::to_f32(&lv.feat);
+        let (max_x, max_y) = ((w - 1) as f32, (h - 1) as f32);
         let gx = self.px.div_scalar(lv.stride).unwrap().sub_scalar(0.5).unwrap().clamp(0.0, max_x).unwrap();
         let gy = self.py.div_scalar(lv.stride).unwrap().sub_scalar(0.5).unwrap().clamp(0.0, max_y).unwrap();
         let (x0_f, y0_f, idx_4) = with_no_grad(|| {
-            let x0_f = gx.floor().unwrap();
-            let y0_f = gy.floor().unwrap();
+            let (x0_f, y0_f) = (gx.floor().unwrap(), gy.floor().unwrap());
             let x1_f = x0_f.add_scalar(1.0).unwrap().clamp(0.0, max_x).unwrap();
             let y1_f = y0_f.add_scalar(1.0).unwrap().clamp(0.0, max_y).unwrap();
-            let wf = w as f32;
-            let y0_row = y0_f.mul_scalar(wf).unwrap();
-            let y1_row = y1_f.mul_scalar(wf).unwrap();
-            let i00 = y0_row.add(&x0_f).unwrap().to_dtype(DType::U32).unwrap();
-            let i01 = y0_row.add(&x1_f).unwrap().to_dtype(DType::U32).unwrap();
-            let i10 = y1_row.add(&x0_f).unwrap().to_dtype(DType::U32).unwrap();
-            let i11 = y1_row.add(&x1_f).unwrap().to_dtype(DType::U32).unwrap();
+            let (y0_row, y1_row) = (y0_f.mul_scalar(w as f32).unwrap(), y1_f.mul_scalar(w as f32).unwrap());
+            let ix = |yr: &Tensor, xf: &Tensor| yr.add(xf).unwrap().to_dtype(DType::U32).unwrap();
+            let [i00, i01, i10, i11] =
+                [ix(&y0_row, &x0_f), ix(&y0_row, &x1_f), ix(&y1_row, &x0_f), ix(&y1_row, &x1_f)];
             (x0_f, y0_f, Tensor::cat(&[&i00, &i01, &i10, &i11], 1).unwrap())
         });
-        let wx1 = gx.sub(&x0_f).unwrap();
-        let wy1 = gy.sub(&y0_f).unwrap();
-        let wx0 = wx1.rsub_scalar(1.0).unwrap();
-        let wy0 = wy1.rsub_scalar(1.0).unwrap();
+        let (wx1, wy1) = (gx.sub(&x0_f).unwrap(), gy.sub(&y0_f).unwrap());
+        let (wx0, wy0) = (wx1.rsub_scalar(1.0).unwrap(), wy1.rsub_scalar(1.0).unwrap());
         let weights = Tensor::stack(
             &[
                 &wy0.mul(&wx0).unwrap(),
@@ -125,15 +114,8 @@ impl SamplerBench {
             feat_3d.gather(2, &idx_exp).unwrap().reshape([b, d, 4, m]).unwrap()
         };
         let sampled = gathered.mul(&weights).unwrap().sum(2, false).unwrap();
-        sampled
-            .reshape([b, d, self.k, 9])
-            .unwrap()
-            .transpose(1, 2)
-            .unwrap()
-            .contiguous()
-            .unwrap()
-            .reshape([b, self.k, 9 * d])
-            .unwrap()
+        let t = sampled.reshape([b, d, self.k, 9]).unwrap().transpose(1, 2).unwrap().contiguous().unwrap();
+        t.reshape([b, self.k, 9 * d]).unwrap()
     }
 
     fn forward(&self, fused: bool) -> Vec<Tensor> {
@@ -249,19 +231,13 @@ fn main() {
             let (g_u, g_f) = (bench.backward(o_u), bench.backward(o_f));
             let tol = if dt == DType::F16 { 5e-2 } else { 5e-4 };
             for ((gu, gf), lv) in g_u.iter().zip(&g_f).zip(&bench.levels) {
-                assert!(
-                    common::max_abs_err(gu.get(&lv.feat).unwrap(), gf.get(&lv.feat).unwrap()) < tol,
-                    "{label}: d_feat mismatch"
-                );
-                if coords_grad {
-                    assert!(
-                        common::max_abs_err(gu.get(&bench.px).unwrap(), gf.get(&bench.px).unwrap()) < tol,
-                        "{label}: d_px mismatch"
-                    );
-                    assert!(
-                        common::max_abs_err(gu.get(&bench.py).unwrap(), gf.get(&bench.py).unwrap()) < tol,
-                        "{label}: d_py mismatch"
-                    );
+                for (name, p) in [("d_feat", &lv.feat), ("d_px", &bench.px), ("d_py", &bench.py)] {
+                    if name == "d_feat" || coords_grad {
+                        assert!(
+                            common::max_abs_err(gu.get(p).unwrap(), gf.get(p).unwrap()) < tol,
+                            "{label}: {name} mismatch"
+                        );
+                    }
                 }
             }
             drop((g_u, g_f));
@@ -276,11 +252,8 @@ fn main() {
             common::trace_count_pair(&ctx, |f| bench.run_infer(f))
         };
         let reps = if b <= 4 { 20 } else { 8 };
-        let ms = if train {
-            common::time_pair::<7, 2>(&ctx, reps, 1e3, || bench.run_train(false), || bench.run_train(true))
-        } else {
-            common::time_pair::<7, 2>(&ctx, reps, 1e3, || bench.run_infer(false), || bench.run_infer(true))
-        };
+        let run = |f| if train { bench.run_train(f) } else { bench.run_infer(f) };
+        let ms = common::time_pair::<7, 2>(&ctx, reps, 1e3, || run(false), || run(true));
         common::print_ab_row(30, label, ms, u_m, f_m);
         drop(bench);
         ctx.release_memory().unwrap();

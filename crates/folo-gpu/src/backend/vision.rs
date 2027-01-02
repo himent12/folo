@@ -9,13 +9,13 @@ use folo_core::{DType as CoreDType, Error, NormAct, Result, Shape, Storage, Tens
 use super::convert::{Core, elem, kdt, strided_of};
 use super::storage::{Dense, OwnedDense, alloc_min4, owned_dense_tensor, strided_row_layout};
 use super::validate::{
-    check_device_eq, check_dtype_eq, check_eps, check_film_shape, check_gpu_float, check_inference_only,
-    check_layout_fits, check_min_storage_buffers, check_norm_param_float, check_shape_eq, check_stats_mask,
-    check_unit_alpha, ctx_ready, detect_output_plan, require_ctx_with_bufs, storage_bytes_fit,
+    check_device_eq, check_dtype_eq, check_eps, check_film_shape, check_float_dt, check_gpu_float,
+    check_inference_only, check_layout_fits, check_min_storage_buffers, check_norm_param_float,
+    check_shape_eq, check_stats_mask, check_unit_alpha, ctx_ready, detect_output_plan, inv_arg, inv_shape,
+    not_supported, require_ctx_with_bufs, storage_bytes_fit,
 };
-use super::{BACKEND_NAME, GpuBackend, raw_storage_buf};
+use super::{GpuBackend, raw_storage_buf};
 use crate::context::GpuContext;
-use crate::error::GpuError;
 use crate::kernels::peak_suppress::{self, PeakSuppressConfig, PeakSuppressGradOut};
 use crate::kernels::pooling;
 use crate::kernels::strided;
@@ -231,25 +231,20 @@ fn rgb_feedback<const MOTION: bool>(
     history: &folo_core::Tensor,
 ) -> Result<folo_core::Tensor> {
     let op = if MOTION { "motion_feedback" } else { "color_feedback" };
-    let unsupported = || Error::NotSupported { op, backend: BACKEND_NAME };
-    let dev = raw.device();
-    let dt = raw.dtype();
+    let (dev, dt) = (raw.device(), raw.dtype());
     check_device_eq(op, dev, history.device())?;
-    if !matches!(dt, CoreDType::F16 | CoreDType::F32) {
-        return Err(Error::UnsupportedDType { op, dtype: dt });
-    }
+    check_float_dt(op, dt)?;
     check_dtype_eq(op, dt, history.dtype())?;
     check_inference_only(op, [raw, history])?;
     let (b, cc, h, w) = history.dims4()?;
     check_shape_eq(op, &[b, 3, h, w], raw.shape())?;
-    let ctx = super::context_for(dev).ok_or_else(unsupported)?;
-    let x = raw.contiguous()?;
-    let prev = history.contiguous()?;
+    let ctx = super::context_for(dev).ok_or_else(|| not_supported(op))?;
+    let (x, prev) = (raw.contiguous()?, history.contiguous()?);
     let out = ctx.alloc(kdt(dt).bytes(x.numel())).core()?;
     vision::rgb_feedback::<MOTION>(
         &ctx,
-        &super::raw_tensor_buf(&x).ok_or_else(unsupported)?,
-        &super::raw_tensor_buf(&prev).ok_or_else(unsupported)?,
+        &super::raw_tensor_buf(&x).ok_or_else(|| not_supported(op))?,
+        &super::raw_tensor_buf(&prev).ok_or_else(|| not_supported(op))?,
         out.raw(),
         [b, cc, h, w],
         [x.layout().offset(), prev.layout().offset()],
@@ -267,7 +262,7 @@ fn film_gpu_tensor(
     op: &'static str,
 ) -> Result<(OwnedDense, usize, usize)> {
     t.with_view(|v| {
-        let src = raw_storage_buf(v.storage).ok_or(Error::NotSupported { op, backend: BACKEND_NAME })?;
+        let src = raw_storage_buf(v.storage).ok_or_else(|| not_supported(op))?;
         check_layout_fits(v.layout, v.storage.len(), op)?;
         if let Some((off, row_stride)) = strided_row_layout(&v, batch, channels, v.layout.strides()[1], false)
         {
@@ -318,18 +313,13 @@ pub fn group_norm_film_act(
     let dt = check_gpu_float(&ctx, x.dtype(), OP)?;
     check_eps(eps, OP)?;
     check_inference_only(OP, [x].into_iter().chain(gamma).chain(beta).chain(film_scale).chain(film_shift))?;
-    let (batch, channels, height, width) = x.dims4().map_err(|_| Error::InvalidShape {
-        op: OP,
-        shape: x.shape().clone(),
-        msg: "expected NCHW [B, C, H, W]".into(),
-    })?;
+    let (batch, channels, height, width) =
+        x.dims4().map_err(|_| inv_shape(OP, x.shape(), "expected NCHW [B, C, H, W]"))?;
     if num_groups == 0 || channels == 0 || !channels.is_multiple_of(num_groups) || height == 0 || width == 0 {
-        return Err(Error::InvalidArgument {
-            op: OP,
-            msg: format!(
-                "invalid NCHW/groups (B={batch}, C={channels}, H={height}, W={width}, G={num_groups})"
-            ),
-        });
+        return Err(inv_arg(
+            OP,
+            format!("invalid NCHW/groups (B={batch}, C={channels}, H={height}, W={width}, G={num_groups})"),
+        ));
     }
     let check_opt_dt = |t: &Tensor| -> Result<()> {
         check_device_eq(OP, dev, t.device())?;
@@ -403,44 +393,34 @@ pub fn qk_rmsnorm_rope2d(
     let x_dt = check_gpu_float(&ctx, x.dtype(), OP)?;
     check_eps(eps, OP)?;
     check_inference_only(OP, [x, cos_h, sin_h, cos_w, sin_w].into_iter().chain(weight))?;
-    let (batch, heads, seq_len, head_dim) = x.dims4().map_err(|_| Error::InvalidShape {
-        op: OP,
-        shape: x.shape().clone(),
-        msg: "expected [B, H, T, D]".into(),
-    })?;
+    let (batch, heads, seq_len, head_dim) =
+        x.dims4().map_err(|_| inv_shape(OP, x.shape(), "expected [B, H, T, D]"))?;
     if head_dim < 4 || !head_dim.is_multiple_of(4) {
-        return Err(Error::InvalidArgument {
-            op: OP,
-            msg: format!("head_dim must be >= 4 and divisible by 4, got {head_dim}"),
-        });
+        return Err(inv_arg(OP, format!("head_dim must be >= 4 and divisible by 4, got {head_dim}")));
     }
     if grid_h.checked_mul(grid_w) != Some(seq_len) {
-        return Err(Error::InvalidShape {
-            op: OP,
-            shape: x.shape().clone(),
-            msg: format!("sequence length {seq_len} != grid_h * grid_w ({grid_h} * {grid_w})"),
-        });
+        return Err(inv_shape(
+            OP,
+            x.shape(),
+            format!("sequence length {seq_len} != grid_h * grid_w ({grid_h} * {grid_w})"),
+        ));
     }
     let q = head_dim / 4;
-    let w_dt = if let Some(w) = weight {
-        check_device_eq(OP, dev, w.device())?;
-        let dt = check_gpu_float(&ctx, w.dtype(), OP)?;
-        check_shape_eq(OP, &[head_dim], w.shape())?;
-        dt
-    } else {
-        CoreDType::F32
+    let w_dt = match weight {
+        Some(w) => {
+            check_device_eq(OP, dev, w.device())?;
+            let dt = check_gpu_float(&ctx, w.dtype(), OP)?;
+            check_shape_eq(OP, &[head_dim], w.shape())?;
+            dt
+        }
+        None => CoreDType::F32,
     };
     let table_dt = check_gpu_float(&ctx, cos_h.dtype(), OP)?;
     for (t, min_rows) in [(cos_h, grid_h), (sin_h, grid_h), (cos_w, grid_w), (sin_w, grid_w)] {
         check_device_eq(OP, dev, t.device())?;
         check_dtype_eq(OP, table_dt, t.dtype())?;
-        let dims = t.dims();
-        if dims.len() != 2 || dims[0] < min_rows || dims[1] != q {
-            return Err(Error::InvalidShape {
-                op: OP,
-                shape: t.shape().clone(),
-                msg: format!("expected RoPE2d table [>={min_rows}, {q}]"),
-            });
+        if !matches!(t.dims(), &[r, c] if r >= min_rows && c == q) {
+            return Err(inv_shape(OP, t.shape(), format!("expected RoPE2d table [>={min_rows}, {q}]")));
         }
     }
 
@@ -684,11 +664,9 @@ impl GpuBackend {
         p: &DetectDecode,
         iou_alpha: f32,
     ) -> Result<Storage> {
-        let stats_mask = 0;
         const OP: &str = "detect_candidates";
         check_min_storage_buffers(&self.ctx, 5, OP)?;
         check_unit_alpha(OP, "iou_alpha", iou_alpha)?;
-        check_stats_mask(OP, stats_mask)?;
         self.check_views([&box_raw, &cls_raw, &anchors].into_iter().chain(iou_raw.as_ref()), OP)?;
         let box_dt = self.check_float(&box_raw, OP)?;
         check_detect_head_dtypes(
@@ -707,22 +685,23 @@ impl GpuBackend {
             anchors.shape(),
             p,
         )?;
-        let rec_words = vision::detect_record_words(stats_mask);
-        let words = rec_words
-            .checked_mul(a)
-            .and_then(|n| n.checked_add(1))
-            .and_then(|row| b.checked_mul(row))
-            .ok_or_else(|| Error::InvalidShape {
-                op: OP,
-                shape: box_raw.shape().clone(),
-                msg: "candidate output size overflows".into(),
-            })?;
         let max_in = checked_detect_max_in(OP, box_raw.shape(), b, a, p.num_classes, box_ch)?;
-        if (words as u64).max(max_in as u64) > u32::MAX as u64 {
-            return Err(GpuError::Limit("detect_candidates: head too large".into()).into());
-        }
+        let (row_words, _) = detect_output_plan(
+            &self.ctx,
+            OP,
+            box_raw.shape(),
+            "detect_candidates: head too large",
+            b,
+            a,
+            1,
+            max_in,
+            false,
+            0,
+            &[],
+        )?
+        .expect("stats_mask == 0 never returns Ok(None)");
         let use_iou = iou_raw.filter(|_| iou_alpha > 0.0);
-        self.alloc_wrap(CoreDType::U32, words, |out| {
+        self.alloc_wrap(CoreDType::U32, b * row_words, |out| {
             self.encode_detect_candidates(
                 &box_raw,
                 &cls_raw,
@@ -733,7 +712,7 @@ impl GpuBackend {
                 a,
                 p,
                 iou_alpha,
-                stats_mask,
+                0,
                 box_dt,
             )
         })
@@ -750,11 +729,7 @@ impl GpuBackend {
         let (cls_dt, alpha_dt, gate_dt) =
             (self.check_float(cls, op)?, self.check_float(alpha_raw, op)?, self.check_float(gate_logit, op)?);
         let [b, c, h, w] = *cls.shape().dims() else {
-            return Err(Error::InvalidShape {
-                op,
-                shape: cls.shape().clone(),
-                msg: "expected NCHW [B, C, H, W]".into(),
-            });
+            return Err(inv_shape(op, cls.shape(), "expected NCHW [B, C, H, W]"));
         };
         check_shape_eq(op, &[c], alpha_raw.shape())?;
         check_shape_eq(op, &[b, 1, h, w], gate_logit.shape())?;
@@ -805,21 +780,19 @@ impl GpuBackend {
         self.check_views([&grad], OP)?;
         let grad_dt = self.check_float(&grad, OP)?;
         check_shape_eq(OP, cls.shape().dims(), grad.shape())?;
-        let (total, gate_n) = (cls.layout.numel(), gate_logit.layout.numel());
         let _p = profile::scope(|| {
             format!("peak_suppress_bwd {}x{}x{}x{} {cls_dt:?}/{grad_dt:?}", cfg.b, cfg.c, cfg.h, cfg.w)
         });
-        let dc_buf = self.alloc_opt(need[0], cls_dt, total)?;
-        let da_buf = self.alloc_opt(need[1], CoreDType::F32, cfg.c)?;
-        let dg_buf = self.alloc_opt(need[2], gate_dt, gate_n)?;
+        let outs = self.alloc_outs([
+            (need[0], cls_dt, cls.layout.numel()),
+            (need[1], CoreDType::F32, cfg.c),
+            (need[2], gate_dt, gate_logit.layout.numel()),
+        ])?;
         if need.iter().any(|&v| v) {
             let (cd, ad, gd, dyd) =
                 (self.dense(&cls)?, self.dense(&alpha_raw)?, self.dense(&gate_logit)?, self.dense(&grad)?);
-            let out = PeakSuppressGradOut {
-                d_cls: dc_buf.as_ref().map(|b| b.raw()),
-                d_alpha: da_buf.as_ref().map(|b| b.raw()),
-                d_gate: dg_buf.as_ref().map(|b| b.raw()),
-            };
+            let out =
+                PeakSuppressGradOut { d_cls: outs[0].raw(), d_alpha: outs[1].raw(), d_gate: outs[2].raw() };
             peak_suppress::peak_suppress_backward(
                 &self.ctx,
                 cd.raw(),
@@ -832,11 +805,7 @@ impl GpuBackend {
             )
             .core()?;
         }
-        Ok([
-            dc_buf.map(|b| self.wrap(cls_dt, total, b)),
-            da_buf.map(|b| self.wrap(CoreDType::F32, cfg.c, b)),
-            dg_buf.map(|b| self.wrap(gate_dt, gate_n, b)),
-        ])
+        Ok(self.wrap_outs(outs))
     }
 }
 

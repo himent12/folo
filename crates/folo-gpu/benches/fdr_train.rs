@@ -23,22 +23,15 @@ fn fdr_summary_ref(box_logits: &Tensor, reg_max: usize, bins: &Tensor, out_dt: D
     let safe_lp = p.gt_scalar(0.0).unwrap().where_cond(&log_p, &zeros).unwrap();
     let ent =
         p.mul(&safe_lp).unwrap().sum(2, false).unwrap().mul_scalar(-1.0 / (reg_max as f32).ln()).unwrap();
-    let out = Tensor::cat(&[&dist, &ent], 1).unwrap();
-    if out_dt == DType::F32 { out } else { out.to_dtype(out_dt).unwrap() }
+    common::to_dt(Tensor::cat(&[&dist, &ent], 1).unwrap(), out_dt)
 }
 
 fn fdr_film_ref(h: &Tensor, step_gamma: &Tensor, bias: &Tensor) -> Tensor {
     let (dt, c) = (h.dtype(), step_gamma.numel());
     let scale =
         common::to_f32(step_gamma).tanh().unwrap().add_scalar(1.0).unwrap().reshape([1, c, 1, 1]).unwrap();
-    let out = common::to_f32(h)
-        .mul(&scale)
-        .unwrap()
-        .add(&common::to_f32(bias).reshape([1, c, 1, 1]).unwrap())
-        .unwrap()
-        .silu()
-        .unwrap();
-    if dt == DType::F32 { out } else { out.to_dtype(dt).unwrap() }
+    let b = common::to_f32(bias).reshape([1, c, 1, 1]).unwrap();
+    common::to_dt(common::to_f32(h).mul(&scale).unwrap().add(&b).unwrap().silu().unwrap(), dt)
 }
 
 struct LevelInputs {
@@ -207,18 +200,9 @@ fn main() {
                 let (u_ms, f_ms) =
                     common::time_pair::<5, 2>(&ctx, 5, 1e3, || bench.run(op, false), || bench.run(op, true));
                 println!(
-                    "{:<22} {:<7} {:>8.2} {:>8.2} {:>7.2}x {:>8} {:>8} {:>10.1} {:>10.1} {:>10.1} {:>10.1}",
+                    "{:<22} {mode:<7} {u_ms:>8.2} {f_ms:>8.2} {:>7.2}x {u_disp:>8} {f_disp:>8} {u_tape:>10.1} {f_tape:>10.1} {u_peak:>10.1} {f_peak:>10.1}",
                     format!("{name} B{b}/{img}"),
-                    mode,
-                    u_ms,
-                    f_ms,
-                    u_ms / f_ms,
-                    u_disp,
-                    f_disp,
-                    u_tape,
-                    f_tape,
-                    u_peak,
-                    f_peak
+                    u_ms / f_ms
                 );
             }
             drop(bench);
@@ -353,13 +337,8 @@ fn bench_fdr_edge_sample(dev: Device, ctx: &GpuContext, has_f16: bool, rng: &mut
             let total_us = common::time_ctx(ctx, common::FAST, fwd_bwd) * 1e6;
             let bwd_us = (total_us - fwd_us).max(0.0);
             println!(
-                "{:<24} {:<5} {:>10.1} {:>10.1} {:>10.1} {:>9}",
-                label,
-                common::dt_label(dt),
-                fwd_us,
-                bwd_us,
-                total_us,
-                disp_fb
+                "{label:<24} {:<5} {fwd_us:>10.1} {bwd_us:>10.1} {total_us:>10.1} {disp_fb:>9}",
+                common::dt_label(dt)
             );
         }
         ctx.release_memory().unwrap();

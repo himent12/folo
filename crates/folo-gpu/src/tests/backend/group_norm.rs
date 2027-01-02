@@ -4,8 +4,8 @@ use folo_core::{DType, NormAct, Tensor};
 
 use super::fixtures::{
     assert_close_t, assert_registered, assert_traced_ops, check, check_norm_mixed_params, check_one,
-    check_selective_grads, close_t, dev, f16_dtypes, f16_randn, f16_round, f32_t, f32_v, force_no_subgroups,
-    g_full, g_slice, g_vec, gn_film, lift, randn, randn_s, randn_w, to_dev,
+    check_selective_grads, close_t, dev, f16_dtypes, f16_randn, f16_round, f32_t, f32_v, for_portable,
+    g_full, g_slice, g_vec, gn_film, lift, lift_all, randn, randn_s, randn_w, to_dev,
 };
 use crate::tests::{alloc_private_dev, raw_buf, trace_with};
 
@@ -29,13 +29,16 @@ fn group_norm_matches_cpu_all_paths() {
         let (c, s) = (shape[1], 1000 + idx as u64 * 3);
         let (x, w, b) = (randn(&shape, s), randn_w(&[c], s + 1), randn(&[c], s + 2));
         let tol = if shape.iter().product::<usize>() >= 8192 { 2e-3 } else { 2e-4 };
-        for portable in [false, true] {
-            let _fg = force_no_subgroups(portable);
-            let ins = [x.clone(), w.clone(), b.clone()];
-            check(dev, &ins, tol, 3e-4, &format!("gn {label} p={portable}"), |v| {
-                v[0].group_norm(g, Some(&v[1]), Some(&v[2]), 1e-5)
-            });
-        }
+        for_portable(|portable| {
+            check(
+                dev,
+                &[x.clone(), w.clone(), b.clone()],
+                tol,
+                3e-4,
+                &format!("gn {label} p={portable}"),
+                |v| v[0].group_norm(g, Some(&v[1]), Some(&v[2]), 1e-5),
+            );
+        });
     }
 
     let (x, w, b) = (randn(&[2, 8, 3, 5], 1101), randn_w(&[8], 1102), randn(&[8], 1103));
@@ -100,8 +103,7 @@ fn group_norm_edge_cases_and_validation() {
     (g_1e38_v[0], g_1e38_v[1]) = (1e38, -1e38);
     let (inv_s3, s32) = (1.0f32 / 3.0f32.sqrt(), 32.0f32.sqrt());
 
-    for portable in [false, true] {
-        let _fg = force_no_subgroups(portable);
+    for_portable(|_| {
         for (vals, shape, g) in [
             (vec![1e20f32, -1e20, 1e20, -1e20], [1usize, 2, 1, 2], 1usize),
             (vec![1e-23, -1e-23, 1e-23, -1e-23], [1, 1, 1, 4], 1),
@@ -119,8 +121,7 @@ fn group_norm_edge_cases_and_validation() {
         let y_asym = asym.group_norm(1, Some(&w1), None, 0.0).unwrap();
         let want_asym = [inv_s3, inv_s3, -3.0 * inv_s3, inv_s3];
         assert!(f32_v(&y_asym).iter().zip(want_asym).all(|(g, w)| (g - w).abs() < 1e-5));
-        let go_a = g_slice(&[1.0f32, 0.0, 0.0, 0.0], [1, 1, 1, 4], dev);
-        let gr_a = y_asym.backward_with(&go_a).unwrap();
+        let gr_a = y_asym.backward_with(&g_slice(&[1.0f32, 0.0, 0.0, 0.0], [1, 1, 1, 4], dev)).unwrap();
         assert!(
             (f32_v(gr_a.get(&w1).unwrap())[0] - inv_s3).abs() < 1e-5
                 && f32_v(gr_a.get(&asym).unwrap()).iter().all(|v| v.is_finite())
@@ -145,10 +146,15 @@ fn group_norm_edge_cases_and_validation() {
                 && f32_v(gr_m.get(&x_min).unwrap()).iter().all(|v| v.is_finite())
         );
 
-        let x_ext = g_slice(&[1e35f32, -1e35, 1e35, -1e35], [1, 1, 2, 2], dev).requires_grad_();
-        let w_ext = g_full([1], 1.0, dev).requires_grad_();
-        let go_e = g_slice(&[1.0f32, 2.0, -1.0, 0.5], [1, 1, 2, 2], dev);
-        let gr_e = x_ext.group_norm(1, Some(&w_ext), None, 0.0).unwrap().backward_with(&go_e).unwrap();
+        let (x_ext, w_ext) = (
+            g_slice(&[1e35f32, -1e35, 1e35, -1e35], [1, 1, 2, 2], dev).requires_grad_(),
+            g_full([1], 1.0, dev).requires_grad_(),
+        );
+        let gr_e = x_ext
+            .group_norm(1, Some(&w_ext), None, 0.0)
+            .unwrap()
+            .backward_with(&g_slice(&[1.0f32, 2.0, -1.0, 0.5], [1, 1, 2, 2], dev))
+            .unwrap();
         assert!(
             f32_v(gr_e.get(&x_ext).unwrap())
                 .iter()
@@ -157,15 +163,21 @@ fn group_norm_edge_cases_and_validation() {
         );
 
         let x_2e18 = g_vec(x_2e18_v.clone(), [1, 1, 1, 128], dev).requires_grad_();
-        let go_1e38 = g_vec(g_1e38_v.clone(), [1, 1, 1, 128], dev);
-        let gr_2e18 = x_2e18.group_norm(1, None, None, 0.0).unwrap().backward_with(&go_1e38).unwrap();
-        let dx_2e18 = f32_v(gr_2e18.get(&x_2e18).unwrap());
+        let dx_2e18 = f32_v(
+            x_2e18
+                .group_norm(1, None, None, 0.0)
+                .unwrap()
+                .backward_with(&g_vec(g_1e38_v.clone(), [1, 1, 1, 128], dev))
+                .unwrap()
+                .get(&x_2e18)
+                .unwrap(),
+        );
         assert!(
             (dx_2e18[0] - 5e19).abs() < 1e15
                 && (dx_2e18[1] + 5e19).abs() < 1e15
                 && dx_2e18[2..].iter().all(|&v| v == 0.0)
         );
-    }
+    });
 
     // 4. NaN and +Inf propagation match CPU.
     let sp = Tensor::from_slice(&[1.0f32, f32::NAN, 2.0, 3.0, f32::INFINITY, 1.0, 2.0, 3.0], [1, 2, 2, 2])
@@ -272,14 +284,13 @@ fn group_norm_and_norm_f16_amp_all_paths_and_zero_cast_trace() {
         let (c, s) = (shape[1], 1200 + idx as u64 * 4);
         let (x_q, w_f32, b_f32, gu_q) =
             (f16_randn(&shape, s), randn_w(&[c], s + 1), randn(&[c], s + 2), f16_randn(&shape, s + 3));
-        let [x32, wr, br] = [&x_q, &w_f32, &b_f32].map(|t| lift(t, dev, DType::F32));
+        let [x32, wr, br] = lift_all([&x_q, &w_f32, &b_f32], dev, DType::F32);
         let y32 = x32.group_norm(g, Some(&wr), Some(&br), 1e-5).unwrap();
         let g32 = y32.backward_with(&gu_q.to_device(dev).unwrap()).unwrap();
         let dw_tol = if shape.iter().product::<usize>() >= 8192 { 6e-2 } else { 1.5e-2 };
-        for portable in [false, true] {
-            let _fg = force_no_subgroups(portable);
-            let (x16, w32, b32) =
-                (lift(&x_q, dev, DType::F16), lift(&w_f32, dev, DType::F32), lift(&b_f32, dev, DType::F32));
+        for_portable(|portable| {
+            let (x16, [w32, b32]) =
+                (lift(&x_q, dev, DType::F16), lift_all([&w_f32, &b_f32], dev, DType::F32));
             let y16 = x16.group_norm(g, Some(&w32), Some(&b32), 1e-5).unwrap();
             assert_eq!(y16.dtype(), DType::F16);
             close_t(&f32_t(&y16), &y32, 4e-3, &format!("gn f16 {label} y p={portable}"));
@@ -289,7 +300,7 @@ fn group_norm_and_norm_f16_amp_all_paths_and_zero_cast_trace() {
             assert_close_t(&f32_t(dx16), g32.get(&x32).unwrap(), 8e-3, 6e-3, &format!("gn f16 {label} dx"));
             assert_close_t(dw16, g32.get(&wr).unwrap(), dw_tol, 5e-3, &format!("gn f16 {label} dw"));
             assert_close_t(db16, g32.get(&br).unwrap(), dw_tol, 5e-3, &format!("gn f16 {label} db"));
-        }
+        });
     }
 
     // 2. Large upstream grad (db = 131_072 > f16::MAX) accumulates in F32 without overflow.
@@ -488,8 +499,7 @@ fn group_norm_spatial_split_portable_and_subgroups() {
         (xq, goq, r0, r1)
     });
 
-    for portable in [false, true] {
-        let _fg = force_no_subgroups(portable);
+    for_portable(|_| {
         for (&(act, film, wa, wp, wd), (yc, dxc)) in f32_cases.iter().zip(&f32_refs) {
             let ((yg, dxg), ops) = trace_with(&ctx, || run(dev, DType::F32, &x, &go, act, film, true));
             assert!(["gn_stats_part", wa, wp, wd].iter().all(|req| ops.contains(req)));
@@ -514,6 +524,6 @@ fn group_norm_spatial_split_portable_and_subgroups() {
                 assert_close_t(&f32_t(&dxg), dxc, 4e-2, 3e-2, "split f16 dx");
             }
         }
-    }
+    });
     assert_registered(&ctx);
 }

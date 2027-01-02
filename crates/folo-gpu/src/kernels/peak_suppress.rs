@@ -54,11 +54,7 @@ fn softplus_safe(x: f32) -> f32 { if (isnan1(x) || x > 88.0) { return x; } if (x
 
 fn emit_sh_tile_load(dim: u32, halo: u32, dst: &str, expr: &str) -> String {
     format!(
-        "for (var idx = lid; idx < {}u; idx += 256u) {{\n\
-         \x20 let ly = idx / {dim}u; let lx = idx - ly * {dim}u;\n\
-         \x20 let sy = i32(ty0 + ly) - {halo}; let sx = i32(tx0 + lx) - {halo};\n\
-         \x20 if (sy >= 0 && sy < i32(h) && sx >= 0 && sx < i32(w)) {{ let off = u32(sy) * w + u32(sx); {dst}[idx] = {expr}; }}\n\
-         \x20 else {{ {dst}[idx] = 0.0; }}\n}}\n",
+        "for (var idx = lid; idx < {}u; idx += 256u) {{ let ly = idx / {dim}u; let lx = idx - ly * {dim}u; let sy = i32(ty0 + ly) - {halo}; let sx = i32(tx0 + lx) - {halo}; if (sy >= 0 && sy < i32(h) && sx >= 0 && sx < i32(w)) {{ let off = u32(sy) * w + u32(sx); {dst}[idx] = {expr}; }} else {{ {dst}[idx] = 0.0; }} }}\n",
         dim * dim
     )
 }
@@ -70,25 +66,13 @@ fn tile_hdr(has_c: bool) -> String {
         "let b_idx = tmp / tiles_y;"
     };
     format!(
-        "let tile_id = wid.y * nwg.x + wid.x; let valid = tile_id < pu(0u);\n\
-         let c_dim = pu(1u); let h = pu(2u); let w = pu(3u); let tiles_x = pu(4u); let tiles_y = pu(5u);\n\
-         let tx = tile_id % tiles_x; let tmp = tile_id / tiles_x; let ty = tmp % tiles_y;\n\
-         let tx0 = tx * 16u; let ty0 = ty * 16u; let hw = h * w; {tail}\n"
+        "let tile_id = wid.y * nwg.x + wid.x; let valid = tile_id < pu(0u); let c_dim = pu(1u); let h = pu(2u); let w = pu(3u); let tiles_x = pu(4u); let tiles_y = pu(5u); let tx = tile_id % tiles_x; let tmp = tile_id / tiles_x; let ty = tmp % tiles_y; let tx0 = tx * 16u; let ty0 = ty * 16u; let hw = h * w; {tail}\n"
     )
 }
 
-const MAX3X3_SH_Z18: &str = "\
-let z = sh_z[(ly + 1u) * 18u + (lx + 1u)]; var best = z; let r0 = ly * 18u + lx;\n\
-let y0 = select(0u, 1u, iy == 0u); let y1 = select(3u, 2u, iy + 1u >= h); let x0 = select(0u, 1u, ix == 0u); let x1 = select(3u, 2u, ix + 1u >= w);\n\
-for (var dy = y0; dy < y1; dy++) { let row = r0 + dy * 18u; for (var dx = x0; dx < x1; dx++) { let v = sh_z[row + dx]; if (v > best || (isnan1(v) && !isnan1(best))) { best = v; } } }\n";
+const MAX3X3_SH_Z18: &str = "let z = sh_z[(ly + 1u) * 18u + (lx + 1u)]; var best = z; let r0 = ly * 18u + lx; let y0 = select(0u, 1u, iy == 0u); let y1 = select(3u, 2u, iy + 1u >= h); let x0 = select(0u, 1u, ix == 0u); let x1 = select(3u, 2u, ix + 1u >= w); for (var dy = y0; dy < y1; dy++) { let row = r0 + dy * 18u; for (var dx = x0; dx < x1; dx++) { let v = sh_z[row + dx]; if (v > best || (isnan1(v) && !isnan1(best))) { best = v; } } }\n";
 
-const ALPHA_FINISH: &str = "\
-let tile_sum = wg_sum(lid, sgid, lane, alpha_term);\n\
-if (valid && lid == 0u) {\n\
-  let tiles_per_c = pu(6u);\n\
-  if (tiles_per_c == 1u) { PART_ALPHA[c_idx] = tile_sum * sigmoid_f(AL(ALPHA[c_idx])); }\n\
-  else { PART_ALPHA[c_idx * tiles_per_c + (b_idx * tiles_y + ty) * tiles_x + tx] = tile_sum; }\n\
-}\n";
+const ALPHA_FINISH: &str = "let tile_sum = wg_sum(lid, sgid, lane, alpha_term); if (valid && lid == 0u) { let tiles_per_c = pu(6u); if (tiles_per_c == 1u) { PART_ALPHA[c_idx] = tile_sum * sigmoid_f(AL(ALPHA[c_idx])); } else { PART_ALPHA[c_idx * tiles_per_c + (b_idx * tiles_y + ty) * tiles_x + tx] = tile_sum; } }\n";
 
 fn ps_prelude(spec: &Spec, c_out: bool, g_out: bool, has_dy: bool) -> String {
     let f16 = spec.is_f16();
@@ -149,45 +133,18 @@ fn gen_bwd_cls_impl(spec: &Spec, write_alpha: bool) -> String {
     };
     let alpha_fin = if write_alpha { ALPHA_FINISH } else { "" };
     format!(
-        "{}{}var<workgroup> sh_z: array<f32, 400>;\nvar<workgroup> sh_dg: array<f32, 324>;\nvar<workgroup> sh_idx: array<u32, 324>;\n{red_hdr}\
-         fn run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {{\n\
-           {}if (valid) {{\n{}let g_base = b_idx * hw;\n{}}}\n\
-           workgroupBarrier();\n\
-           if (valid) {{\n\
-             for (var idx = lid; idx < 324u; idx += 256u) {{\n\
-               let ly = idx / 18u; let lx = idx - ly * 18u; let py = i32(ty0 + ly) - 1; let px = i32(tx0 + lx) - 1;\n\
-               if (py < 0 || py >= i32(h) || px < 0 || px >= i32(w)) {{ sh_idx[idx] = 0xffffffffu; }}\n\
-               else {{\n\
-                 var best = 0.0; var bi = 0xffffffffu;\n\
-                 for (var ky = 0u; ky < 3u; ky++) {{\n\
-                   let ny = py + i32(ky) - 1; if (ny < 0 || ny >= i32(h)) {{ continue; }}\n\
-                   let zrow = (ly + ky) * 20u + lx;\n\
-                   for (var kx = 0u; kx < 3u; kx++) {{\n\
-                     let nx = px + i32(kx) - 1; if (nx < 0 || nx >= i32(w)) {{ continue; }}\n\
-                     let v = sh_z[zrow + kx];\n\
-                     if (bi == 0xffffffffu || v > best || (isnan1(v) && !isnan1(best))) {{ best = v; bi = u32(ny) * w + u32(nx); }}\n\
-                   }}\n\
-                 }}\n\
-                 sh_idx[idx] = bi;\n\
-               }}\n\
-             }}\n\
-           }}\n\
-           workgroupBarrier();\n\
-           let lx = lid & 15u; let ly = lid >> 4u; let iy = ty0 + ly; let ix = tx0 + lx; var alpha_term = 0.0;\n\
-           if (valid && iy < h && ix < w) {{\n\
-             let own = iy * w + ix; let a = softplus_safe(AL(ALPHA[c_idx]));\n\
-             let dy_q = DYL(GRAD[base + own]); let g_q = sigmoid_f(GL(GATE[b_idx * hw + own])); let w_q = a * g_q;\n\
-             let win_q = sh_idx[(ly + 1u) * 18u + (lx + 1u)];\n\
-             var acc = select(dy_q * (1.0 + w_q), dy_q, win_q == own && is_finite_f(w_q));\n\
-             if (win_q == own && !is_finite_f(w_q)) {{ acc -= dy_q * w_q; }}\n\
-             for (var dy = 0u; dy < 3u; dy++) {{\n\
-               let row = (ly + dy) * 18u + lx;\n\
-               for (var dx = 0u; dx < 3u; dx++) {{ if ((dy != 1u || dx != 1u) && sh_idx[row + dx] == own) {{ acc -= a * sh_dg[row + dx]; }} }}\n\
-             }}\n\
-             D_CLS[base + own] = COUT(acc); {alpha_accum}\
-           }}\n\
-           {alpha_fin}\
-         }}{}",
+        "{}{}var<workgroup> sh_z: array<f32, 400>; var<workgroup> sh_dg: array<f32, 324>; var<workgroup> sh_idx: array<u32, 324>;\n{red_hdr}\
+fn run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {{
+  {}if (valid) {{ {}let g_base = b_idx * hw; {} }} workgroupBarrier();
+  if (valid) {{ for (var idx = lid; idx < 324u; idx += 256u) {{ let ly = idx / 18u; let lx = idx - ly * 18u; let py = i32(ty0 + ly) - 1; let px = i32(tx0 + lx) - 1; if (py < 0 || py >= i32(h) || px < 0 || px >= i32(w)) {{ sh_idx[idx] = 0xffffffffu; }} else {{ var best = 0.0; var bi = 0xffffffffu; for (var ky = 0u; ky < 3u; ky++) {{ let ny = py + i32(ky) - 1; if (ny < 0 || ny >= i32(h)) {{ continue; }} let zrow = (ly + ky) * 20u + lx; for (var kx = 0u; kx < 3u; kx++) {{ let nx = px + i32(kx) - 1; if (nx < 0 || nx >= i32(w)) {{ continue; }} let v = sh_z[zrow + kx]; if (bi == 0xffffffffu || v > best || (isnan1(v) && !isnan1(best))) {{ best = v; bi = u32(ny) * w + u32(nx); }} }} }} sh_idx[idx] = bi; }} }} }} workgroupBarrier();
+  let lx = lid & 15u; let ly = lid >> 4u; let iy = ty0 + ly; let ix = tx0 + lx; var alpha_term = 0.0;
+  if (valid && iy < h && ix < w) {{
+    let own = iy * w + ix; let a = softplus_safe(AL(ALPHA[c_idx])); let dy_q = DYL(GRAD[base + own]); let g_q = sigmoid_f(GL(GATE[b_idx * hw + own])); let w_q = a * g_q; let win_q = sh_idx[(ly + 1u) * 18u + (lx + 1u)];
+    var acc = select(dy_q * (1.0 + w_q), dy_q, win_q == own && is_finite_f(w_q)); if (win_q == own && !is_finite_f(w_q)) {{ acc -= dy_q * w_q; }}
+    for (var dy = 0u; dy < 3u; dy++) {{ let row = (ly + dy) * 18u + lx; for (var dx = 0u; dx < 3u; dx++) {{ if ((dy != 1u || dx != 1u) && sh_idx[row + dx] == own) {{ acc -= a * sh_dg[row + dx]; }} }} }}
+    D_CLS[base + own] = COUT(acc); {alpha_accum}
+  }}
+  {alpha_fin}}}{}",
         ps_prelude(spec, true, false, true),
         emit_binds(&[("CLS", "CE"), ("ALPHA", "AE"), ("GATE", "GE"), ("GRAD", "DYE")], &rws),
         tile_hdr(true),
@@ -486,21 +443,17 @@ mod tests {
                 assert!(!portable || !use_subgroups(&ctx));
                 let out_buf = alloc(total);
                 peak_suppress_forward(&ctx, cb.raw(), ab.raw(), gb.raw(), out_buf.raw(), cfg).unwrap();
-                let ftag = format!("fwd {b}x{c}x{h}x{w} portable={portable}");
-                assert_close(&read_pod::<f32>(&ctx, out_buf.raw(), total), &y_ref, 1e-5, 1e-5, &ftag);
-
-                // `[true, true, true]` hits `bwd_cls_alpha` (+ `bwd_alpha_reduce` on multi-tile);
-                // `[false, true, false]` hits `bwd_alpha_part` (+ `bwd_alpha_reduce` on multi-tile).
+                assert_close(&read_pod::<f32>(&ctx, out_buf.raw(), total), &y_ref, 1e-5, 1e-5, "fwd");
                 for need in [[true, true, true], [false, true, false]] {
-                    let (dc_buf, da_buf, dg_buf) = (
+                    let (dc_b, da_b, dg_b) = (
                         need[0].then(|| alloc(total)),
                         need[1].then(|| alloc(c)),
                         need[2].then(|| alloc(gate_n)),
                     );
                     let grad_out = PeakSuppressGradOut {
-                        d_cls: dc_buf.as_ref().map(|x| x.raw()),
-                        d_alpha: da_buf.as_ref().map(|x| x.raw()),
-                        d_gate: dg_buf.as_ref().map(|x| x.raw()),
+                        d_cls: dc_b.as_ref().map(|x| x.raw()),
+                        d_alpha: da_b.as_ref().map(|x| x.raw()),
+                        d_gate: dg_b.as_ref().map(|x| x.raw()),
                     };
                     peak_suppress_backward(
                         &ctx,
@@ -515,9 +468,9 @@ mod tests {
                     .unwrap();
                     let tag = format!("{b}x{c}x{h}x{w} portable={portable} need={need:?}");
                     for (buf, want, tol) in [
-                        (dc_buf.as_ref(), &dc_ref[..], 2e-5),
-                        (da_buf.as_ref(), &da_ref[..], 1e-4),
-                        (dg_buf.as_ref(), &dg_ref[..], 2e-5),
+                        (dc_b.as_ref(), &dc_ref[..], 2e-5),
+                        (da_b.as_ref(), &da_ref[..], 1e-4),
+                        (dg_b.as_ref(), &dg_ref[..], 2e-5),
                     ] {
                         if let Some(buf) = buf {
                             assert_close(&read_pod::<f32>(&ctx, buf.raw(), want.len()), want, tol, tol, &tag);

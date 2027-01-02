@@ -17,6 +17,18 @@ pub(super) fn is_gpu_float(dt: CoreDType) -> bool {
     matches!(dt, CoreDType::F32 | CoreDType::F16)
 }
 
+pub(super) fn work_float_dt(has_f16: bool, dt: CoreDType) -> CoreDType {
+    if dt == CoreDType::F16 && !has_f16 { CoreDType::F32 } else { dt }
+}
+
+/// Checks both left-to-right (`Shape::numel`) and right-to-left (`contiguous_strides`) products so
+/// zero-dim shapes cannot overflow stride math.
+pub(super) fn checked_shape_numel(dims: &[usize]) -> Option<usize> {
+    let lr = dims.iter().try_fold(1usize, |a, &d| a.checked_mul(d))?;
+    let rl = dims.iter().rev().try_fold(1usize, |a, &d| a.checked_mul(d))?;
+    (lr == rl).then_some(lr)
+}
+
 pub(super) fn cast_grad_owned(t: Tensor, dt: CoreDType) -> Result<Tensor> {
     if t.dtype() == dt {
         Ok(t)
@@ -205,6 +217,13 @@ pub(super) fn check_dtype_eq(op: &'static str, expected: CoreDType, got: CoreDTy
 
 pub(super) fn check_device_eq(op: &'static str, expected: Device, actual: Device) -> Result<()> {
     (actual == expected).then_some(()).ok_or(Error::DeviceMismatch { op, lhs: expected, rhs: actual })
+}
+
+pub(super) fn check_devices_eq(op: &'static str, expected: Device, others: &[Device]) -> Result<()> {
+    for &dev in others {
+        check_device_eq(op, expected, dev)?;
+    }
+    Ok(())
 }
 
 pub(super) fn check_dim_in_range(op: &'static str, dim: usize, rank: usize) -> Result<()> {

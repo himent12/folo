@@ -1,13 +1,14 @@
 //! Building blocks of the fused FOLO v2 `LoopedFdrHead` refinement step. They record no autograd state:
 //! `folo_vision` composes them, together with the `1×1` convolutions, into one step with one backward.
 
-use folo_core::{DType as CoreDType, Device, Error, Result, Tensor};
+use folo_core::{DType as CoreDType, Device, Result, Tensor};
 
 use super::convert::{Core, kdt};
-use super::storage::{alloc_poison_min4, detached_dense_tensor};
+use super::storage::{alloc_poison_min4, alloc_poison_opt, detached_dense_tensor, wrap_opt};
 use super::tensor_from_buffer;
 use super::validate::{
-    check_device_eq, check_shape_eq, ctx_ready, inv_arg, not_supported, storage_bytes_fit,
+    check_device_eq, check_dtype_eq, check_float_dt, check_shape_eq, ctx_ready, inv_arg, not_supported,
+    storage_bytes_fit,
 };
 use crate::context::GpuContext;
 use crate::kernels::vision::{self, DWFILM_PACK_STRIDE, EdgeReach, FDR_MAX_EDGE_CHANNELS};
@@ -18,9 +19,7 @@ const SUMMARY: usize = 8;
 
 /// Context for one fused kernel over activations of `dtype`, or why it cannot run.
 fn ready(op: &'static str, dev: Device, dtype: CoreDType, bufs: u32) -> Result<GpuContext> {
-    if !matches!(dtype, CoreDType::F32 | CoreDType::F16) {
-        return Err(Error::UnsupportedDType { op, dtype });
-    }
+    check_float_dt(op, dtype)?;
     ctx_ready(dev, bufs, dtype == CoreDType::F16).ok_or_else(|| not_supported(op))
 }
 
@@ -33,11 +32,28 @@ fn operand(
     dims: &[usize],
 ) -> Result<(Tensor, wgpu::Buffer)> {
     check_device_eq(op, like.0, t.device())?;
-    if t.dtype() != like.1 {
-        return Err(Error::DTypeMismatch { op, expected: like.1, got: t.dtype() });
-    }
+    check_dtype_eq(op, like.1, t.dtype())?;
     check_shape_eq(op, dims, t.shape())?;
     detached_dense_tensor(ctx, like.0, t, op)
+}
+
+type BufPair = (Tensor, wgpu::Buffer);
+
+fn dwfilm_operands(
+    ctx: &GpuContext,
+    op: &'static str,
+    pre: &Tensor,
+    cls: Option<&Tensor>,
+    table: &Tensor,
+) -> Result<([usize; 4], BufPair, Option<BufPair>, BufPair)> {
+    let (dev, dt, (b, c, h, w)) = (pre.device(), pre.dtype(), pre.dims4()?);
+    let dims = [b, c, h, w];
+    Ok((
+        dims,
+        operand(ctx, op, pre, (dev, dt), &dims)?,
+        cls.map(|t| operand(ctx, op, t, (dev, dt), &dims)).transpose()?,
+        operand(ctx, op, table, (dev, CoreDType::F32), &[c, DWFILM_PACK_STRIDE])?,
+    ))
 }
 
 /// `(dims, reg_max, c_e)` of a step's box logits and compressed edge features.
@@ -119,7 +135,7 @@ pub fn fdr_edge_summary(
     let (_feat, feat_buf) = operand(&ctx, OP, edge_feat, (dev, dt), &[b, c_e, h, w])?;
     let ch = SUMMARY + 4 * c_e;
     let out = alloc_poison_min4(&ctx, dt, b * ch * h * w)?;
-    let dist = distances.then(|| alloc_poison_min4(&ctx, CoreDType::F32, b * 4 * h * w)).transpose()?;
+    let dist = alloc_poison_opt(&ctx, distances, CoreDType::F32, b * 4 * h * w)?;
     let _p = profile::scope(|| format!("fdr_edge_summary_fwd {b}x{r}x{h}x{w} ce={c_e} {dt:?}"));
     vision::fdr_edge_summary_fwd(
         &ctx,
@@ -133,8 +149,7 @@ pub fn fdr_edge_summary(
         kdt(dt),
     )
     .core()?;
-    let dist = dist.map(|d| tensor_from_buffer(dev, CoreDType::F32, [b, 4, h, w], d)).transpose()?;
-    Ok((tensor_from_buffer(dev, dt, [b, ch, h, w], out)?, dist))
+    Ok((tensor_from_buffer(dev, dt, [b, ch, h, w], out)?, wrap_opt(dev, CoreDType::F32, [b, 4, h, w], dist)?))
 }
 
 /// Gradient of the box logits through [`fdr_edge_summary`] plus the residual gradient that already flows into
@@ -227,15 +242,20 @@ pub fn fdr_dwfilm(pre: &Tensor, cls: Option<&Tensor>, table: &Tensor) -> Result<
     const OP: &str = "fdr_dwfilm";
     let (dev, dt) = (pre.device(), pre.dtype());
     let ctx = ready(OP, dev, dt, 4)?;
-    let (b, c, h, w) = pre.dims4()?;
-    let dims = [b, c, h, w];
-    let (_pre, pre_buf) = operand(&ctx, OP, pre, (dev, dt), &dims)?;
-    let cls = cls.map(|t| operand(&ctx, OP, t, (dev, dt), &dims)).transpose()?;
-    let (_t, t_buf) = operand(&ctx, OP, table, (dev, CoreDType::F32), &[c, DWFILM_PACK_STRIDE])?;
+    let (dims @ [b, c, h, w], (_pre, pre_buf), cls, (_t, t_buf)) =
+        dwfilm_operands(&ctx, OP, pre, cls, table)?;
     let out = alloc_poison_min4(&ctx, dt, b * c * h * w)?;
     let _p = profile::scope(|| format!("fdr_dwfilm_fwd {b}x{c}x{h}x{w} {dt:?}"));
-    let cls_buf = cls.as_ref().map(|(_, buf)| buf);
-    vision::fdr_dwfilm_fwd(&ctx, &pre_buf, cls_buf, &t_buf, out.raw(), dims, kdt(dt)).core()?;
+    vision::fdr_dwfilm_fwd(
+        &ctx,
+        &pre_buf,
+        cls.as_ref().map(|(_, buf)| buf),
+        &t_buf,
+        out.raw(),
+        dims,
+        kdt(dt),
+    )
+    .core()?;
     tensor_from_buffer(dev, dt, dims, out)
 }
 
@@ -250,15 +270,16 @@ pub fn fdr_dwfilm_backward(
     const OP: &str = "fdr_dwfilm_backward";
     let (dev, dt) = (pre.device(), pre.dtype());
     let ctx = ready(OP, dev, dt, 6)?;
-    let (b, c, h, w) = pre.dims4()?;
-    let dims = [b, c, h, w];
-    let (_pre, pre_buf) = operand(&ctx, OP, pre, (dev, dt), &dims)?;
-    let cls = cls.map(|t| operand(&ctx, OP, t, (dev, dt), &dims)).transpose()?;
+    let (dims @ [b, c, h, w], (_pre, pre_buf), cls, (_t, t_buf)) =
+        dwfilm_operands(&ctx, OP, pre, cls, table)?;
     let (_dy, dy_buf) = operand(&ctx, OP, dy, (dev, dt), &dims)?;
-    let (_t, t_buf) = operand(&ctx, OP, table, (dev, CoreDType::F32), &[c, DWFILM_PACK_STRIDE])?;
     let dz = alloc_poison_min4(&ctx, dt, b * c * h * w)?;
-    let f32_buf = |n: usize| alloc_poison_min4(&ctx, CoreDType::F32, n);
-    let (dw, db, dg, ds) = (f32_buf(c * 9)?, f32_buf(c)?, f32_buf(c)?, f32_buf(c)?);
+    let (dw, db, dg, ds) = (
+        alloc_poison_min4(&ctx, CoreDType::F32, c * 9)?,
+        alloc_poison_min4(&ctx, CoreDType::F32, c)?,
+        alloc_poison_min4(&ctx, CoreDType::F32, c)?,
+        alloc_poison_min4(&ctx, CoreDType::F32, c)?,
+    );
     let _p = profile::scope(|| format!("fdr_dwfilm_bwd {b}x{c}x{h}x{w} {dt:?}"));
     vision::fdr_dwfilm_bwd(
         &ctx,

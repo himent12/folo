@@ -109,12 +109,10 @@ pub(super) fn with_locked_cells<R>(
 ) -> Option<R> {
     let mut unique: SmallVec<[(&StorageCell, u64); 9]> = SmallVec::new();
     for &(cell, gen_id) in cells {
-        if let Some(&(_, prev)) = unique.iter().find(|&&(u, _)| std::ptr::eq(u, cell)) {
-            if prev != gen_id {
-                return None;
-            }
-        } else {
-            unique.push((cell, gen_id));
+        match unique.iter().find(|&&(u, _)| std::ptr::eq(u, cell)) {
+            Some(&(_, prev)) if prev != gen_id => return None,
+            Some(_) => {}
+            None => unique.push((cell, gen_id)),
         }
     }
     unique.sort_unstable_by_key(|&(cell, _)| cell as *const StorageCell as usize);
@@ -126,17 +124,36 @@ pub(super) fn with_locked_cells<R>(
         }
         guards.push(g);
     }
-    let mut unique_slices: SmallVec<[&[f32]; 9]> = SmallVec::with_capacity(guards.len());
-    for g in &guards {
-        let Storage::Cpu(CpuStorage::F32(v)) = &**g else { return None };
-        unique_slices.push(v.as_slice());
-    }
-    let mut mapped: SmallVec<[&[f32]; 9]> = SmallVec::with_capacity(cells.len());
-    for &(cell, _) in cells {
-        let idx = unique.iter().position(|&(u, _)| std::ptr::eq(u, cell))?;
-        mapped.push(unique_slices[idx]);
-    }
+    let unique_slices: SmallVec<[&[f32]; 9]> = guards
+        .iter()
+        .map(|g| match &**g {
+            Storage::Cpu(CpuStorage::F32(v)) => Some(v.as_slice()),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    let mapped: SmallVec<[&[f32]; 9]> = cells
+        .iter()
+        .map(|&(cell, _)| unique.iter().position(|&(u, _)| std::ptr::eq(u, cell)).map(|i| unique_slices[i]))
+        .collect::<Option<_>>()?;
     f(&mapped)
+}
+
+#[inline]
+pub(super) fn collect_locked_planes<'a>(
+    parts: &[LockedPart<'_>],
+    slices: &[&'a [f32]],
+    img: usize,
+    c: usize,
+    hw: usize,
+) -> Option<SmallVec<[&'a [f32]; MAX_CH]>> {
+    let mut planes = SmallVec::<[&'a [f32]; MAX_CH]>::new();
+    for (p, &data) in parts.iter().zip(slices) {
+        let start = p.offset.checked_add(img.checked_mul(p.img_stride)?)?;
+        let slice = data.get(start..start.checked_add(p.c.checked_mul(hw)?)?)?;
+        planes.extend(slice.chunks_exact(hw));
+    }
+    debug_assert_eq!(planes.len(), c);
+    Some(planes)
 }
 
 impl PlanesSrc<'_> {
@@ -148,17 +165,7 @@ impl PlanesSrc<'_> {
                 let cells: SmallVec<[(&StorageCell, u64); 8]> =
                     parts.iter().map(|p| (p.x.cell().as_ref(), p.gen_id)).collect();
                 with_locked_cells(&cells, |slices| {
-                    let mut planes: [&[f32]; MAX_CH] = [&[]; MAX_CH];
-                    let mut ci = 0;
-                    for (p, &data) in parts.iter().zip(slices) {
-                        let start = p.offset.checked_add(img.checked_mul(p.img_stride)?)?;
-                        let slice = data.get(start..start.checked_add(p.c.checked_mul(hw)?)?)?;
-                        for ch in slice.chunks_exact(hw) {
-                            planes[ci] = ch;
-                            ci += 1;
-                        }
-                    }
-                    debug_assert_eq!(ci, c);
+                    let planes = collect_locked_planes(parts, slices, img, c, hw)?;
                     Some(f(&planes[..c]))
                 })
             }
@@ -275,77 +282,65 @@ pub(crate) fn try_conv2d_act_cat_polyphase(
     }
     let zero_copy = w_range.is_some() && part_layouts.len() == xs.len();
 
-    let mut out = alloc_uninit(out_elems);
-    let mut b_buf = alloc_uninit(o);
+    let (mut out, mut b_buf) = (alloc_uninit(out_elems), alloc_uninit(o));
     let mut a_buf = (!zero_copy).then(|| alloc_uninit(in_elems));
     let mut f_buf = (!zero_copy).then(|| alloc_uninit(weight.numel()));
-
     let mut ts: SmallVec<[&Tensor; 10]> = SmallVec::with_capacity(xs.len() + 2);
     ts.extend_from_slice(xs);
-    ts.push(weight);
-    ts.push(bias);
+    ts.extend_from_slice(&[weight, bias]);
     let k = xs.len();
 
     let snap_res = with_views_dyn(&ts, |vs| -> Result<_> {
         const OP: &str = "downsample_silu";
         let (xvs, wv, bv) = (&vs[..k], vs[k], vs[k + 1]);
-        let wt_data = f32s(&wv, OP)?;
-        let b_data = f32s(&bv, OP)?;
-        if zero_copy {
-            let wr = w_range.as_ref().unwrap();
-            let Some(wt_slice) = wt_data.get(wr.clone()) else {
-                return Ok((None, SmallVec::new(), 0u64));
+        let (wt_data, b_data) = (f32s(&wv, OP)?, f32s(&bv, OP)?);
+        let filter = if zero_copy {
+            let Some(wt_slice) = wt_data.get(w_range.clone().unwrap()) else {
+                return Ok((None, SmallVec::new(), 0));
             };
             for (xv, &(off, img_stride, cx)) in xvs.iter().zip(&part_layouts) {
                 let xd = f32s(xv, OP)?;
-                let last_start = (n - 1).checked_mul(img_stride).and_then(|s| off.checked_add(s));
-                let last_end = last_start.and_then(|s| s.checked_add(cx * hw));
-                if last_end.is_none_or(|e| e > xd.len()) {
-                    return Ok((None, SmallVec::new(), 0u64));
+                if (n - 1)
+                    .checked_mul(img_stride)
+                    .and_then(|s| off.checked_add(s))
+                    .and_then(|s| s.checked_add(cx * hw))
+                    .is_none_or(|e| e > xd.len())
+                {
+                    return Ok((None, SmallVec::new(), 0));
                 }
             }
-            let filter =
-                wv.derived(derived_key(DERIVED_TAG, wv.layout), || PolyphaseFilter::new(wt_slice, o, c));
-            if filter.is_none() {
-                return Ok((None, SmallVec::new(), 0u64));
-            }
-            snapshot_into(b_data, bv.layout, &mut b_buf);
-            let mut x_gens: SmallVec<[u64; 8]> = SmallVec::with_capacity(k);
-            for &x in xs {
-                x_gens.push(x.cell().write_generation());
-            }
-            let w_gen = weight.cell().write_generation();
-            Ok((Some(filter), x_gens, w_gen))
+            wv.derived(derived_key(DERIVED_TAG, wv.layout), || PolyphaseFilter::new(wt_slice, o, c))
         } else {
-            let f_dst = f_buf.as_mut().unwrap();
-            let a_dst = a_buf.as_mut().unwrap();
+            let (f_dst, a_dst) = (f_buf.as_mut().unwrap(), a_buf.as_mut().unwrap());
             snapshot_into(wt_data, wv.layout, f_dst);
-            let filter =
-                wv.derived(derived_key(DERIVED_TAG, wv.layout), || PolyphaseFilter::new(f_dst, o, c));
-            if filter.is_none() {
-                return Ok((None, SmallVec::new(), 0u64));
+            let f = wv.derived(derived_key(DERIVED_TAG, wv.layout), || PolyphaseFilter::new(f_dst, o, c));
+            if f.is_none() {
+                return Ok((None, SmallVec::new(), 0));
             }
             let mut c_off = 0usize;
             for xv in xvs {
-                let xd = f32s(xv, OP)?;
-                gather_part_into(xd, xv.layout, c_off, c, hw, a_dst);
+                gather_part_into(f32s(xv, OP)?, xv.layout, c_off, c, hw, a_dst);
                 c_off += xv.shape().dims()[1];
             }
-            snapshot_into(b_data, bv.layout, &mut b_buf);
-            Ok((Some(filter), SmallVec::new(), 0u64))
+            f
+        };
+        if filter.is_none() {
+            return Ok((None, SmallVec::new(), 0));
         }
+        snapshot_into(b_data, bv.layout, &mut b_buf);
+        let x_gens: SmallVec<[u64; 8]> = if zero_copy {
+            xs.iter().map(|x| x.cell().write_generation()).collect()
+        } else {
+            SmallVec::new()
+        };
+        let w_gen = if zero_copy { weight.cell().write_generation() } else { 0 };
+        Ok((Some(filter), x_gens, w_gen))
     });
 
     let cleanup = |a: Option<Vec<f32>>, f: Option<Vec<f32>>, b: Vec<f32>| {
-        if let Some(v) = a {
-            recycle(v);
-        }
-        if let Some(v) = f {
-            recycle(v);
-        }
+        a.into_iter().chain(f).for_each(recycle);
         recycle(b);
     };
-
     let (filter_opt, x_gens, w_gen) = match snap_res {
         Ok(v) => v,
         Err(err) => {
@@ -360,44 +355,31 @@ pub(crate) fn try_conv2d_act_cat_polyphase(
         return Ok(None);
     };
 
-    let grid = Grid { c, o, h, w };
-    let ohw = hw / 4;
-    let mut ok = true;
-    if zero_copy {
+    let (grid, ohw) = (Grid { c, o, h, w }, hw / 4);
+    let ok = if zero_copy {
         let wr = w_range.unwrap();
-        let mut locked: SmallVec<[LockedPart<'_>; 8]> = SmallVec::with_capacity(k);
-        for ((&x, &(offset, img_stride, cx)), &gen_id) in xs.iter().zip(&part_layouts).zip(&x_gens) {
-            locked.push(LockedPart { x, offset, img_stride, c: cx, gen_id });
-        }
+        let locked: SmallVec<[LockedPart<'_>; 8]> = xs
+            .iter()
+            .zip(&part_layouts)
+            .zip(&x_gens)
+            .map(|((&x, &(offset, img_stride, c)), &gen_id)| LockedPart { x, offset, img_stride, c, gen_id })
+            .collect();
         let w_src = WeightsSrc::Locked { w: weight, start: wr.start, end: wr.end, gen_id: w_gen };
-        for (img, out_img) in out.chunks_exact_mut(o * ohw).enumerate() {
-            if !grid.compute(PlanesSrc::Locked { parts: &locked, img }, w_src, u, &b_buf, out_img) {
-                ok = false;
-                break;
-            }
-        }
-        if ok
-            && (weight.cell().write_generation() != w_gen
-                || locked.iter().any(|p| p.x.cell().write_generation() != p.gen_id))
-        {
-            ok = false;
-        }
+        out.chunks_exact_mut(o * ohw).enumerate().all(|(img, out_img)| {
+            grid.compute(PlanesSrc::Locked { parts: &locked, img }, w_src, u, &b_buf, out_img)
+        }) && weight.cell().write_generation() == w_gen
+            && locked.iter().all(|p| p.x.cell().write_generation() == p.gen_id)
     } else {
-        let a_slice = a_buf.as_deref().unwrap();
-        let f_slice = f_buf.as_deref().unwrap();
-        for (img, out_img) in out.chunks_exact_mut(o * ohw).enumerate() {
-            let img_slice = &a_slice[img * c * hw..(img + 1) * c * hw];
+        let (a_slice, f_slice) = (a_buf.as_deref().unwrap(), f_buf.as_deref().unwrap());
+        out.chunks_exact_mut(o * ohw).enumerate().all(|(img, out_img)| {
             let mut planes: [&[f32]; MAX_CH] = [&[]; MAX_CH];
-            for (dst, ch) in planes[..c].iter_mut().zip(img_slice.chunks_exact(hw)) {
-                *dst = ch;
-            }
-            if !grid.compute(PlanesSrc::Slices(&planes[..c]), WeightsSrc::Slice(f_slice), u, &b_buf, out_img)
-            {
-                ok = false;
-                break;
-            }
-        }
-    }
+            planes[..c]
+                .iter_mut()
+                .zip(a_slice[img * c * hw..(img + 1) * c * hw].chunks_exact(hw))
+                .for_each(|(d, ch)| *d = ch);
+            grid.compute(PlanesSrc::Slices(&planes[..c]), WeightsSrc::Slice(f_slice), u, &b_buf, out_img)
+        })
+    };
 
     cleanup(a_buf, f_buf, b_buf);
     if !ok {

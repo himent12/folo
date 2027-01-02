@@ -9,7 +9,7 @@ use crate::cpu::test_support::{assert_bits_eq, hash_data, with_threads};
 use crate::rng::Rng;
 
 #[test]
-fn depthwise_k3s1_s2_and_relu_silu_match_scalar() {
+fn depthwise_scalar_epilogues_and_grad_checks() {
     let mut rng = Rng::seed(77);
     #[rustfmt::skip]
     let cases = [
@@ -31,20 +31,31 @@ fn depthwise_k3s1_s2_and_relu_silu_match_scalar() {
             }
         }
     }
-}
 
-#[test]
-fn depthwise_s2_backward_grad_check_and_nonfinite_weight() {
-    let mut rng = Rng::seed(88);
-    let (x, w, b, w5) = (
-        Tensor::randn([2, 8, 19, 21], 0.0, 1.0, &mut rng).requires_grad_(),
-        Tensor::randn([8, 1, 3, 3], 0.0, 0.4, &mut rng).requires_grad_(),
-        Tensor::randn([8], 0.0, 0.2, &mut rng).requires_grad_(),
-        Tensor::randn([8, 1, 5, 5], 0.0, 0.3, &mut rng).requires_grad_(),
-    );
-    crate::testing::grad_check(|xs| xs[0].conv2d(&xs[1], Some(&xs[2]), 2, 1, 1, 8), &[x.clone(), w, b])
-        .unwrap();
-    crate::testing::grad_check(|xs| xs[0].conv2d(&xs[1], None, 2, 2, 1, 8), &[x, w5]).unwrap();
+    let mut r2 = Rng::seed(88);
+    // (c, hw, mult, k, stride, pad, dil, with_bias)
+    #[rustfmt::skip]
+    let gcases = [
+        (8, [19, 21], 1, 3, 2, 1, 1, true),  (8, [19, 21], 1, 5, 2, 2, 1, false),
+        (3, [9, 13],  1, 5, 1, 2, 1, false), (3, [9, 13],  1, 7, 1, 3, 1, false),
+        (3, [10, 17], 1, 5, 2, 2, 1, false), (3, [11, 18], 2, 3, 2, 1, 1, false),
+        (3, [10, 14], 1, 3, 1, 2, 2, false), (3, [13, 14], 1, 3, 3, 1, 1, false),
+    ];
+    for (c, hw, mult, k, stride, pad, dil, with_bias) in gcases {
+        let x = Tensor::randn([2, c, hw[0], hw[1]], 0.0, 1.0, &mut r2).requires_grad_();
+        let w = Tensor::randn([c * mult, 1, k, k], 0.0, 0.3, &mut r2).requires_grad_();
+        if with_bias {
+            let b = Tensor::randn([c * mult], 0.0, 0.2, &mut r2).requires_grad_();
+            crate::testing::grad_check(
+                |xs| xs[0].conv2d(&xs[1], Some(&xs[2]), stride, pad, dil, c),
+                &[x, w, b],
+            )
+            .unwrap();
+        } else {
+            crate::testing::grad_check(|xs| xs[0].conv2d(&xs[1], None, stride, pad, dil, c), &[x, w])
+                .unwrap_or_else(|e| panic!("{hw:?} x{mult} k{k} s{stride} p{pad} d{dil}: {e}"));
+        }
+    }
 
     let g = geom(1, 2, [6, 6], 2, [3, 3], iso(2, 1, 1, 2));
     let mut wt = vec![0.5f32; 18];
@@ -151,7 +162,7 @@ fn checked_results(g: &ConvGeom, seed: u32, threads: usize) -> [Vec<f32>; 4] {
 }
 
 #[test]
-fn every_tap_geometry_matches_the_exact_sums_on_any_thread_count() {
+fn tap_geometries_match_exact_sums_and_scalar_epilogues() {
     for (i, g) in tap_cases().iter().enumerate() {
         let seed = 900 + 10 * i as u32;
         let one = checked_results(g, seed, 1);
@@ -160,13 +171,19 @@ fn every_tap_geometry_matches_the_exact_sums_on_any_thread_count() {
                 assert_bits_eq(got, one, &format!("case {i}, {threads} threads"));
             }
         }
+        let s2 = 1900 + 10 * i as u32;
+        let (x, wt) = (hash_data(g.n * g.c * g.h * g.w, s2), hash_data(g.o * g.kh * g.kw, s2 + 1));
+        let (bias, init) = (hash_data(g.o, s2 + 2), hash_data(g.n * g.o * g.ohw(), s2 + 3));
+        for act in [None, Some(UnaryOp::Relu), Some(UnaryOp::Silu), Some(UnaryOp::Sigmoid)] {
+            for acc in [false, true] {
+                check_dw_vs_scalar(&x, &wt, g, init.clone(), acc, epi(Some(&bias), act), Some(2e-5));
+            }
+        }
     }
 }
 
 #[test]
 fn every_small_axis_matches_the_exact_sums() {
-    // Each size, kernel, stride, padding and dilation of one axis, next to a short other one: taps outside the input,
-    // phases without taps, rows of one pixel.
     let mut checked = 0;
     for (size, k, stride) in (1..=9).flat_map(|n| (1..=3).flat_map(move |k| (1..=4).map(move |s| (n, k, s))))
     {
@@ -179,30 +196,14 @@ fn every_small_axis_matches_the_exact_sums() {
                     dilation: pick(dil, 1),
                     groups: 1,
                 };
-                let (hw, kernel) = (pick(size, 3), pick(k, 2));
                 if size + 2 * pad > dil * (k - 1) {
-                    checked_results(&geom(1, 1, hw, 1, kernel, p), checked, 1);
+                    checked_results(&geom(1, 1, pick(size, 3), 1, pick(k, 2), p), checked, 1);
                     checked += 1;
                 }
             }
         }
     }
     assert!(checked > 2000, "{checked} geometries");
-}
-
-#[test]
-fn epilogues_of_every_tap_geometry_match_the_scalar_kernel() {
-    for (i, g) in tap_cases().iter().enumerate() {
-        let seed = 1900 + 10 * i as u32;
-        let (x, wt) = (hash_data(g.n * g.c * g.h * g.w, seed), hash_data(g.o * g.kh * g.kw, seed + 1));
-        let (bias, init) = (hash_data(g.o, seed + 2), hash_data(g.n * g.o * g.ohw(), seed + 3));
-        // Three in the registers and one that runs after the plane.
-        for act in [None, Some(UnaryOp::Relu), Some(UnaryOp::Silu), Some(UnaryOp::Sigmoid)] {
-            for acc in [false, true] {
-                check_dw_vs_scalar(&x, &wt, g, init.clone(), acc, epi(Some(&bias), act), Some(2e-5));
-            }
-        }
-    }
 }
 
 #[test]
@@ -254,43 +255,26 @@ fn non_finite_inputs_and_weights_reach_only_their_own_taps() {
 }
 
 #[test]
-fn gradients_of_larger_kernels_strides_and_multipliers_pass_finite_differences() {
-    let mut rng = Rng::seed(91);
-    // (hw, multiplier, k, stride, padding, dilation)
-    let cases = [
-        ([9, 13], 1, 5, 1, 2, 1),
-        ([9, 13], 1, 7, 1, 3, 1),
-        ([10, 17], 1, 5, 2, 2, 1),
-        ([11, 18], 2, 3, 2, 1, 1),
-        ([10, 14], 1, 3, 1, 2, 2),
-        ([13, 14], 1, 3, 3, 1, 1),
-    ];
-    for (hw, mult, k, stride, pad, dil) in cases {
-        let x = Tensor::randn([2, 3, hw[0], hw[1]], 0.0, 1.0, &mut rng).requires_grad_();
-        let w = Tensor::randn([3 * mult, 1, k, k], 0.0, 0.3, &mut rng).requires_grad_();
-        crate::testing::grad_check(|xs| xs[0].conv2d(&xs[1], None, stride, pad, dil, 3), &[x, w])
-            .unwrap_or_else(|e| panic!("{hw:?} x{mult} k{k} s{stride} p{pad} d{dil}: {e}"));
-    }
-}
-
-#[test]
-fn input_gradient_that_overflows_on_the_way_is_added_in_row_order() {
-    // The middle input gets `-a`, `a` and `3a`. That is finite from first to last output, and infinite backwards, since
-    // `3a + a` is `2^128`. The row loops go from output row to output row, but from tap to tap within one: the tall
-    // plane has to come out finite, and the wide one infinite as ever.
+fn edge_geometries_precision_and_overflow() {
+    // Overflowing partial sums are added in row order (tall stays finite, wide overflows).
     let a = 2f32.powi(126);
-    let wt = [[a, 0.0, a, 0.0, -a], [1.0, 2.0, 3.0, 4.0, 5.0]].concat();
-    let gy = [1.0f32, 1.0, 3.0, 1.0, 1.0, 3.0];
+    let (wt, gy) =
+        ([[a, 0.0, a, 0.0, -a], [1.0, 2.0, 3.0, 4.0, 5.0]].concat(), [1.0f32, 1.0, 3.0, 1.0, 1.0, 3.0]);
     for (hw, k, stride, middle) in
         [([9, 1], [5, 1], [2, 1], 3.0 * a), ([1, 9], [1, 5], [1, 2], f32::INFINITY)]
     {
         let g = geom(1, 2, hw, 2, k, Conv2dParams { stride, padding: [0, 0], dilation: [1, 1], groups: 2 });
         let mut want = vec![0f32; 18];
-        for (c, oy, ky) in (0..2).flat_map(|c| (0..g.oh).flat_map(move |y| (0..g.kh).map(move |k| (c, y, k))))
-        {
-            for (kx, ox) in (0..g.kw).flat_map(|k| (0..g.ow).map(move |x| (k, x))) {
-                want[c * 9 + oy * stride[0] + ky + ox * stride[1] + kx] +=
-                    gy[c * 3 + oy + ox] * wt[c * 5 + ky + kx];
+        for c in 0..2 {
+            for oy in 0..g.oh {
+                for ky in 0..g.kh {
+                    for kx in 0..g.kw {
+                        for ox in 0..g.ow {
+                            want[c * 9 + oy * stride[0] + ky + ox * stride[1] + kx] +=
+                                gy[c * 3 + oy + ox] * wt[c * 5 + ky + kx];
+                        }
+                    }
+                }
             }
         }
         assert_eq!(want[4], middle);
@@ -298,37 +282,26 @@ fn input_gradient_that_overflows_on_the_way_is_added_in_row_order() {
         depthwise_backward_input(&gy, &wt, &mut gx, &g);
         assert_eq!(gx, want, "{g:?}");
     }
-}
 
-#[test]
-fn strides_too_long_to_multiply_match_the_exact_sums() {
     let far = 1usize << (usize::BITS - 3);
     for (hw, kernel, stride, padding) in [
         ([3, 4], [3, 3], [usize::MAX, 1], [0, 1]),
         ([3, 9], [2, 3], [usize::MAX, 2], [0, 1]),
-        // Three output rows, of which one is inside the input.
         ([1, 4], [1, 3], [far, 1], [far, 1]),
     ] {
         let p = Conv2dParams { stride, padding, dilation: [1, 1], groups: 2 };
         checked_results(&geom(2, 2, hw, 2, kernel, p), 77, 1);
     }
-}
 
-#[test]
-fn kernels_much_larger_than_the_output_take_the_row_loops() {
-    // Nearly all of the 16,384 taps of each input would be padding: 65,536 products against a billion.
-    let g = geom(1, 2, [256, 256], 2, [256, 256], iso(2, 0, 1, 2));
-    assert_eq!([g.oh, g.ow], [1, 1]);
-    assert!(!depthwise_input_overwrites(&g));
-    let (wt, gy) = (hash_data(2 * 65536, 5), [2.0f32, -3.0]);
-    let mut gx = vec![0.0; 2 * 65536];
-    depthwise_backward_input(&gy, &wt, &mut gx, &g);
-    assert!(gx.iter().zip(&wt).enumerate().all(|(i, (&x, &w))| x == w * gy[i / 65536]));
-
-    // Real shapes stay with the kernels, down to a single output and up to kernels wider than the map.
+    // Kernel much larger than output takes row loops; real shapes stay with the kernels.
+    let g_huge = geom(1, 2, [256, 256], 2, [256, 256], iso(2, 0, 1, 2));
+    assert_eq!(([g_huge.oh, g_huge.ow], depthwise_input_overwrites(&g_huge)), ([1, 1], false));
+    let (wt_h, gy_h, mut gx_h) = (hash_data(2 * 65536, 5), [2.0f32, -3.0], vec![0.0; 2 * 65536]);
+    depthwise_backward_input(&gy_h, &wt_h, &mut gx_h, &g_huge);
+    assert!(gx_h.iter().zip(&wt_h).enumerate().all(|(i, (&x, &w))| x == w * gy_h[i / 65536]));
     #[cfg(target_arch = "x86_64")]
     if crate::cpu::has_avx2_fma() {
-        for (hw, k, stride, pad) in [
+        for (hw, k, s, pad) in [
             (40, 3, 1, 1),
             (3, 3, 1, 0),
             (7, 7, 1, 0),
@@ -337,29 +310,21 @@ fn kernels_much_larger_than_the_output_take_the_row_loops() {
             (4, 3, 2, 1),
             (1, 3, 2, 1),
         ] {
-            let g = geom(1, 2, [hw, hw], 2, [k, k], iso(stride, pad, 1, 2));
-            assert!(depthwise_input_overwrites(&g), "{g:?}");
+            assert!(depthwise_input_overwrites(&geom(1, 2, [hw, hw], 2, [k, k], iso(s, pad, 1, 2))));
         }
     }
-}
 
-#[test]
-fn weight_gradient_of_a_long_constant_row_keeps_its_precision() {
-    let strided = [(65536, 1, 2), (12030, 1, 3), (18000, 1, 3), (98304, 1, 3)];
-    for (w, kw, stride) in [(32768, 1, 1), (32768 + 5, 3, 1)].into_iter().chain(strided) {
+    for (w, kw, stride) in
+        [(32768, 1, 1), (32768 + 5, 3, 1), (65536, 1, 2), (12030, 1, 3), (18000, 1, 3), (98304, 1, 3)]
+    {
         let p = Conv2dParams { stride: [1, stride], padding: [0, 0], dilation: [1, 1], groups: 2 };
         let g = geom(1, 2, [1, w], 2, [1, kw], p);
-        let (x, gy) = (vec![0.1f32; 2 * w], vec![1.0f32; 2 * g.ow]);
-        let mut gw = vec![f32::NAN; 2 * kw];
+        let (x, gy, mut gw) = (vec![0.1f32; 2 * w], vec![1.0f32; 2 * g.ow], vec![f32::NAN; 2 * kw]);
         depthwise_backward_weight(&x, &gy, &mut gw, &g);
         let want = 0.1f32 as f64 * g.ow as f64;
-        // One running sum per lane is off by more than 2e-5.
         assert!(gw.iter().all(|&v| (v as f64 - want).abs() <= 1e-5 * want), "{gw:?} vs {want}");
     }
-}
 
-#[test]
-fn shapes_without_outputs_or_taps_leave_a_zero_input_gradient() {
     let full = geom(1, 2, [5, 6], 2, [3, 3], iso(1, 1, 1, 2));
     for g in [
         ConvGeom { o: 0, ..full },

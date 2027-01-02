@@ -9,27 +9,15 @@ use crate::kernels::{
 };
 use crate::pipeline::Spec;
 
-pub(super) const GN_XH_HELPER: &str = "
-fn gn_xh(x: vec4<f32>, mean: f32, rstd_s: f32, scale: f32) -> vec4<f32> {
-    if (scale != 1.0) { return (x * scale - vec4<f32>(mean * scale)) * rstd_s; }
-    return (x - vec4<f32>(mean)) * rstd_s;
-}
-";
+pub(super) const GN_XH_HELPER: &str = "\nfn gn_xh(x: vec4<f32>, mean: f32, rstd_s: f32, scale: f32) -> vec4<f32> { if (scale != 1.0) { return (x * scale - vec4<f32>(mean * scale)) * rstd_s; } return (x - vec4<f32>(mean)) * rstd_s; }\n";
 
 pub(super) const GN_DX_HELPER: &str = "
 fn gn_dx(d: vec4<f32>, rstd_s: f32, scale: f32) -> E {
-    if (scale == 1.0) { return OUT(rstd_s * d); }
-    if (scale == ldexp(1.0, 64i)) {
-        if (abs(rstd_s) > 1.8e19) { return OUT(ldexp(d * rstd_s, vec4<i32>(64i))); }
-        return OUT(d * (rstd_s * scale));
-    }
-    if (scale == ldexp(1.0, -64i)) {
-        if (abs(rstd_s) < 2.2e-19) { return OUT(ldexp(d * rstd_s, vec4<i32>(-64i))); }
-        return OUT(d * (rstd_s * scale));
-    }
-    return OUT((d * rstd_s) * scale);
-}
-";
+  if (scale == 1.0) { return OUT(rstd_s * d); }
+  if (scale == ldexp(1.0, 64i)) { if (abs(rstd_s) > 1.8e19) { return OUT(ldexp(d * rstd_s, vec4<i32>(64i))); } return OUT(d * (rstd_s * scale)); }
+  if (scale == ldexp(1.0, -64i)) { if (abs(rstd_s) < 2.2e-19) { return OUT(ldexp(d * rstd_s, vec4<i32>(-64i))); } return OUT(d * (rstd_s * scale)); }
+  return OUT((d * rstd_s) * scale);
+}\n";
 
 pub(super) fn gn_param_preludes(s: &Spec, has_b: bool, has_film: bool) -> String {
     let f16 = s.is_f16();
@@ -73,26 +61,11 @@ pub(super) fn act_prelude(act: u32, need_bwd: bool) -> &'static str {
         (0, true) => "fn gn_act_bwd(g: vec4<f32>, x: vec4<f32>) -> vec4<f32> { return g; }\n",
         (1, false) => concat!(
             tanh_pre!(),
-            "fn gn_act_fwd(x: vec4<f32>) -> vec4<f32> {\n\
-                 let xc = clamp(x, vec4<f32>(-10.0), vec4<f32>(10.0));\n\
-                 let u = 0.7978845608028654 * (xc + 0.044715 * xc * xc * xc);\n\
-                 let raw = 0.5 * xc * (vec4<f32>(1.0) + gn_tanh4(u));\n\
-                 let sat = select(vec4<f32>(0.0), x, x >= vec4<f32>(0.0));\n\
-                 return select(select(raw, sat, abs(x) >= vec4<f32>(10.0)), x, gn_isnan4(x));\n\
-             }\n"
+            "fn gn_act_fwd(x: vec4<f32>) -> vec4<f32> { let xc = clamp(x, vec4<f32>(-10.0), vec4<f32>(10.0)); let u = 0.7978845608028654 * (xc + 0.044715 * xc * xc * xc); let raw = 0.5 * xc * (vec4<f32>(1.0) + gn_tanh4(u)); let sat = select(vec4<f32>(0.0), x, x >= vec4<f32>(0.0)); return select(select(raw, sat, abs(x) >= vec4<f32>(10.0)), x, gn_isnan4(x)); }\n"
         ),
         (1, true) => concat!(
             tanh_pre!(),
-            "fn gn_act_bwd(g: vec4<f32>, x: vec4<f32>) -> vec4<f32> {\n\
-                 let xc = clamp(x, vec4<f32>(-10.0), vec4<f32>(10.0)); let x2 = xc * xc;\n\
-                 let u = 0.7978845608028654 * (xc + 0.044715 * x2 * xc);\n\
-                 let t = gn_tanh4(u); let e = exp(max(-2.0 * abs(u), vec4<f32>(-104.0)));\n\
-                 let r = vec4<f32>(1.0) / (vec4<f32>(1.0) + e); let sech2 = min(4.0 * e * r * r, vec4<f32>(1.0));\n\
-                 let du = 0.7978845608028654 * (vec4<f32>(1.0) + 0.134145 * x2);\n\
-                 let raw = 0.5 * (vec4<f32>(1.0) + t + xc * sech2 * du);\n\
-                 let sat = select(vec4<f32>(0.0), vec4<f32>(1.0), x >= vec4<f32>(0.0));\n\
-                 return g * select(select(raw, sat, abs(x) >= vec4<f32>(10.0)), x, gn_isnan4(x));\n\
-             }\n"
+            "fn gn_act_bwd(g: vec4<f32>, x: vec4<f32>) -> vec4<f32> { let xc = clamp(x, vec4<f32>(-10.0), vec4<f32>(10.0)); let x2 = xc * xc; let u = 0.7978845608028654 * (xc + 0.044715 * x2 * xc); let t = gn_tanh4(u); let e = exp(max(-2.0 * abs(u), vec4<f32>(-104.0))); let r = vec4<f32>(1.0) / (vec4<f32>(1.0) + e); let sech2 = min(4.0 * e * r * r, vec4<f32>(1.0)); let du = 0.7978845608028654 * (vec4<f32>(1.0) + 0.134145 * x2); let raw = 0.5 * (vec4<f32>(1.0) + t + xc * sech2 * du); let sat = select(vec4<f32>(0.0), vec4<f32>(1.0), x >= vec4<f32>(0.0)); return g * select(select(raw, sat, abs(x) >= vec4<f32>(10.0)), x, gn_isnan4(x)); }\n"
         ),
         (_, false) => {
             "// Compute `(x * e) * r` for x < 0 to match `adagn_act` bit-for-bit and avoid the observed NVIDIA Vulkan Tier-2 reassociation.\n\
@@ -225,16 +198,10 @@ pub(super) fn gen_gn_fwd(s: &Spec, has_film: bool) -> String {
     }
     let binds = emit_binds(&reads, &[("Y", "E"), ("STATS", "f32")]);
     let hooks = format!(
-        "{}struct NormFwdRow {{ inv_m: f32, eps: f32, eps_sqrt: f32, a: u32, b: u32, c: u32, d: u32 }};\n\
-         fn norm_fwd_row(row: u32) -> NormFwdRow {{\n\
-           let cpg = pu(2u); let hw_or_hwu = pu(3u); let num_groups = pu(4u);\n\
-           let n_idx = row / num_groups; let g_base_c = (row - n_idx * num_groups) * cpg;\n\
-           var fs_base = 0u; var fb_base = 0u;\n\
-           if (HAS_FILM) {{ fs_base = pu(8u) + n_idx * pu(9u); fb_base = pu(10u) + n_idx * pu(11u); }}\n\
-           return NormFwdRow(pf(5u), pf(6u), pf(7u), g_base_c, fs_base, fb_base, hw_or_hwu);\n}}\n\
-         fn norm_write_stats(row: u32, mean: f32, rstd_s: f32, scale_pow: f32, shift_s: i32, need_scale: bool) {{\n\
-           STATS[row * 3u] = mean; STATS[row * 3u + 1u] = rstd_s; STATS[row * 3u + 2u] = scale_pow;\n}}\n\
-         fn norm_apply_out(xh: vec4<f32>, idx: u32, r: NormFwdRow) -> E {{ return apply_affine(xh, r.a, r.b, r.c, idx, r.d); }}\n",
+        "{}struct NormFwdRow {{ inv_m: f32, eps: f32, eps_sqrt: f32, a: u32, b: u32, c: u32, d: u32 }};
+fn norm_fwd_row(row: u32) -> NormFwdRow {{ let cpg = pu(2u); let hw_or_hwu = pu(3u); let num_groups = pu(4u); let n_idx = row / num_groups; let g_base_c = (row - n_idx * num_groups) * cpg; var fs_base = 0u; var fb_base = 0u; if (HAS_FILM) {{ fs_base = pu(8u) + n_idx * pu(9u); fb_base = pu(10u) + n_idx * pu(11u); }} return NormFwdRow(pf(5u), pf(6u), pf(7u), g_base_c, fs_base, fb_base, hw_or_hwu); }}
+fn norm_write_stats(row: u32, mean: f32, rstd_s: f32, scale_pow: f32, shift_s: i32, need_scale: bool) {{ STATS[row * 3u] = mean; STATS[row * 3u + 1u] = rstd_s; STATS[row * 3u + 2u] = scale_pow; }}
+fn norm_apply_out(xh: vec4<f32>, idx: u32, r: NormFwdRow) -> E {{ return apply_affine(xh, r.a, r.b, r.c, idx, r.d); }}\n",
         gen_apply_affine(has_film)
     );
     gn_row_prelude(
@@ -251,17 +218,12 @@ pub(super) fn gen_gn_bwd_dx(s: &Spec, has_b: bool, has_film: bool) -> String {
     let act = s.get_u32("ACT", 0);
     let binds = emit_binds(&gn_dx_reads(has_b, has_film, ("STATS", "f32")), &[("DX", "E")]);
     let hooks = format!(
-        "{GN_DX_HELPER}{}struct NormBwdRow {{ inv_m: f32, a: u32, b: u32, c: u32, d: u32 }};\n\
-         fn norm_bwd_row(row: u32) -> NormBwdRow {{\n\
-           let cpg = pu(2u); let hw_or_hwu = pu(3u); let num_groups = pu(4u);\n\
-           let n_idx = row / num_groups; let g_base_c = (row - n_idx * num_groups) * cpg;\n\
-           var fs_base = 0u; var fb_base = 0u;\n\
-           if (HAS_FILM) {{ fs_base = pu(6u) + n_idx * pu(7u); fb_base = pu(8u) + n_idx * pu(9u); }}\n\
-           return NormBwdRow(pf(5u), g_base_c, fs_base, fb_base, hw_or_hwu);\n}}\n\
-         fn norm_bwd_stats(row: u32) -> vec3<f32> {{ return vec3<f32>(STATS[row * 3u], STATS[row * 3u + 1u], STATS[row * 3u + 2u]); }}\n\
-         fn norm_bwd_xh(x: vec4<f32>, st: vec3<f32>) -> vec4<f32> {{ return gn_xh(x, st.x, st.y, st.z); }}\n\
-         fn norm_bwd_gw(xh: vec4<f32>, g: vec4<f32>, idx: u32, r: NormBwdRow) -> vec4<f32> {{ return eval_gw(xh, g, r.a, r.b, r.c, idx, r.d); }}\n\
-         fn norm_bwd_out(d: vec4<f32>, st: vec3<f32>) -> E {{ return gn_dx(d, st.y, st.z); }}\n",
+        "{GN_DX_HELPER}{}struct NormBwdRow {{ inv_m: f32, a: u32, b: u32, c: u32, d: u32 }};
+fn norm_bwd_row(row: u32) -> NormBwdRow {{ let cpg = pu(2u); let hw_or_hwu = pu(3u); let num_groups = pu(4u); let n_idx = row / num_groups; let g_base_c = (row - n_idx * num_groups) * cpg; var fs_base = 0u; var fb_base = 0u; if (HAS_FILM) {{ fs_base = pu(6u) + n_idx * pu(7u); fb_base = pu(8u) + n_idx * pu(9u); }} return NormBwdRow(pf(5u), g_base_c, fs_base, fb_base, hw_or_hwu); }}
+fn norm_bwd_stats(row: u32) -> vec3<f32> {{ return vec3<f32>(STATS[row * 3u], STATS[row * 3u + 1u], STATS[row * 3u + 2u]); }}
+fn norm_bwd_xh(x: vec4<f32>, st: vec3<f32>) -> vec4<f32> {{ return gn_xh(x, st.x, st.y, st.z); }}
+fn norm_bwd_gw(xh: vec4<f32>, g: vec4<f32>, idx: u32, r: NormBwdRow) -> vec4<f32> {{ return eval_gw(xh, g, r.a, r.b, r.c, idx, r.d); }}
+fn norm_bwd_out(d: vec4<f32>, st: vec3<f32>) -> E {{ return gn_dx(d, st.y, st.z); }}\n",
         gen_eval_gw(has_b, has_film, act != 0)
     );
     gn_row_prelude(
@@ -324,23 +286,12 @@ pub(super) fn gen_gn_bwd_dwb(spec: &Spec, two_out: bool, with_act: bool) -> Stri
         ("var acc = 0.0;", body, red)
     };
     format!(
-        "{}{param_pre}const RMS: bool = false;\n{WGSL_LANE_SUM}{LANE_HELPERS}{GN_XH_HELPER}\n{}{sh_decls}\n\
-         fn gn_bwd_dwb_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {{\n\
-             let gid = wid.y * nwg.x + wid.x;\n\
-             let channels = pu(0u); let hw_u = pu(1u); let m_u = pu(2u);\n\
-             let cpg = pu(3u); let num_groups = pu(4u); let splits = pu(5u); let chunk = pu(6u);\n\
-             let sidx = gid / channels; let c = gid % channels; let g = c / cpg; let valid = sidx < splits;\n\
-             {acc_decls}\n\
-             if (valid) {{\n\
-                 {load_wb}\n\
-                 let start = sidx * chunk; let end = min(start + chunk, m_u);\n\
-                 for (var e = start + lid; e < end; e += 256u) {{\n\
-                     let n = e / hw_u; let s = e - n * hw_u; let idx = (n * channels + c) * hw_u + s;\n\
-                     let gv = V4(G[idx]); {loop_body}\n\
-                 }}\n\
-             }}\n\
-             {reduce_store}\
-         }}{}",
+        "{}{param_pre}const RMS: bool = false;\n{WGSL_LANE_SUM}{LANE_HELPERS}{GN_XH_HELPER}\n{}{sh_decls}
+fn gn_bwd_dwb_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {{
+  let gid = wid.y * nwg.x + wid.x; let channels = pu(0u); let hw_u = pu(1u); let m_u = pu(2u); let cpg = pu(3u); let num_groups = pu(4u); let splits = pu(5u); let chunk = pu(6u);
+  let sidx = gid / channels; let c = gid % channels; let g = c / cpg; let valid = sidx < splits; {acc_decls}
+  if (valid) {{ {load_wb} let start = sidx * chunk; let end = min(start + chunk, m_u); for (var e = start + lid; e < end; e += 256u) {{ let n = e / hw_u; let s = e - n * hw_u; let idx = (n * channels + c) * hw_u + s; let gv = V4(G[idx]); {loop_body} }} }}
+{reduce_store}}}{}",
         vec_prelude_for(spec),
         emit_binds(reads, rws),
         wg256_entry("gn_bwd_dwb_run", sg),
@@ -399,27 +350,18 @@ pub(super) fn gen_gn_film_bwd_nc(spec: &Spec) -> String {
         o
     });
     format!(
-        "{}{}{}const RMS: bool = false;\n{WGSL_LANE_SUM}{LANE_HELPERS}{GN_XH_HELPER}\n{}{sh_decls}\n\
-         fn gn_film_bwd_nc_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {{\n\
-             let gid = wid.y * nwg.x + wid.x;\n\
-             let n = pu(0u); let c = pu(1u); let hw_u = pu(2u); let cpg = pu(3u); let num_groups = pu(4u);\n\
-             let splits = pu(5u); let chunk = pu(6u);\n\
-             let fs_off = pu(7u); let fs_stride = pu(8u); let fb_off = pu(9u); let fb_stride = pu(10u);\n\
-             let nc_total = n * c; let sidx = gid / nc_total; let nc = gid - sidx * nc_total; let valid = sidx < splits;\n\
-         {acc_decls}\
-             if (valid) {{\n\
-                 let n_idx = nc / c; let c_idx = nc - n_idx * c; let g_idx = c_idx / cpg;\n\
-                 let sb = (n_idx * num_groups + g_idx) * 3u;\n\
-                 let mean = STATS[sb]; let rstd_s = STATS[sb + 1u]; let scale = STATS[sb + 2u];\n\
-                 var wc = 1.0; if (HAS_W) {{ wc = PWS(W[c_idx]); }}\n\
-                 var bc = 0.0; if (HAS_B) {{ bc = PBS(B[c_idx]); }}\n\
-                 var s_eff = 1.0; if (HAS_FS) {{ s_eff = 1.0 + PFSS(FS[fs_off + n_idx * fs_stride + c_idx]); }}\n\
-                 var fbc = 0.0; if (HAS_FB) {{ fbc = PFBS(FB[fb_off + n_idx * fb_stride + c_idx]); }}\n\
-                 let start = sidx * chunk; let end = min(start + chunk, hw_u); let row_base = nc * hw_u;\n\
-                 for (var s = start + lid; s < end; s += 256u) {{ let idx = row_base + s;\n{inner} }}\n\
-             }}\n\
-         {reduce}\
-         }}{}",
+        "{}{}{}const RMS: bool = false;\n{WGSL_LANE_SUM}{LANE_HELPERS}{GN_XH_HELPER}\n{}{sh_decls}
+fn gn_film_bwd_nc_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {{
+  let gid = wid.y * nwg.x + wid.x; let n = pu(0u); let c = pu(1u); let hw_u = pu(2u); let cpg = pu(3u); let num_groups = pu(4u); let splits = pu(5u); let chunk = pu(6u);
+  let fs_off = pu(7u); let fs_stride = pu(8u); let fb_off = pu(9u); let fb_stride = pu(10u);
+  let nc_total = n * c; let sidx = gid / nc_total; let nc = gid - sidx * nc_total; let valid = sidx < splits;\n{acc_decls}  if (valid) {{
+    let n_idx = nc / c; let c_idx = nc - n_idx * c; let g_idx = c_idx / cpg; let sb = (n_idx * num_groups + g_idx) * 3u;
+    let mean = STATS[sb]; let rstd_s = STATS[sb + 1u]; let scale = STATS[sb + 2u];
+    var wc = 1.0; if (HAS_W) {{ wc = PWS(W[c_idx]); }} var bc = 0.0; if (HAS_B) {{ bc = PBS(B[c_idx]); }}
+    var s_eff = 1.0; if (HAS_FS) {{ s_eff = 1.0 + PFSS(FS[fs_off + n_idx * fs_stride + c_idx]); }} var fbc = 0.0; if (HAS_FB) {{ fbc = PFBS(FB[fb_off + n_idx * fb_stride + c_idx]); }}
+    let start = sidx * chunk; let end = min(start + chunk, hw_u); let row_base = nc * hw_u;
+    for (var s = start + lid; s < end; s += 256u) {{ let idx = row_base + s;\n{inner} }}
+  }}\n{reduce}}}{}",
         vec_prelude_for(spec),
         gn_param_preludes(spec, true, true),
         act_prelude(act, true),

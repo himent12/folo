@@ -14,9 +14,30 @@ pub fn budget(default_ms: u64) -> Duration {
     Duration::from_millis(env_u64("FOLO_BENCH_BUDGET_MS", default_ms))
 }
 
+/// First non-flag CLI argument used as a benchmark case substring filter.
+pub fn filter_arg() -> Option<String> {
+    std::env::args().skip(1).find(|a| !a.starts_with('-'))
+}
+
 pub fn median(mut v: Vec<f64>) -> f64 {
     v.sort_by(f64::total_cmp);
     v[v.len() / 2]
+}
+
+/// Lower quartile of `v`.
+pub fn quartile(mut v: Vec<f64>) -> f64 {
+    v.sort_by(f64::total_cmp);
+    v[v.len() / 4]
+}
+
+/// Maximum absolute elementwise difference between two finite `f32` tensors of matching length.
+pub fn max_abs_diff(a: &Tensor, b: &Tensor, label: &str) -> f32 {
+    let (av, bv) = (a.to_vec::<f32>().unwrap(), b.to_vec::<f32>().unwrap());
+    assert_eq!(av.len(), bv.len(), "{label}: len");
+    av.iter().zip(&bv).fold(0.0f32, |worst, (&x, &y)| {
+        assert!(x.is_finite() && y.is_finite(), "{label}: non-finite output ({x} vs {y})");
+        worst.max((x - y).abs())
+    })
 }
 
 pub fn median_and_min(budget: Duration, mut f: impl FnMut()) -> (f64, f64) {

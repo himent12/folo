@@ -25,14 +25,8 @@ fn unfused_cwd(s: &[Tensor; 3], t: &[Tensor; 3], temp: f32, gain: f32) -> Tensor
                 let lpt = prep(&t[l], true).log_softmax(2).unwrap();
                 (lpt.exp().unwrap(), lpt)
             });
-            pt.mul(&log_pt.sub(&log_ps).unwrap())
-                .unwrap()
-                .sum(2, false)
-                .unwrap()
-                .sum_all()
-                .unwrap()
-                .mul_scalar(t2 / (bl * c) as f32)
-                .unwrap()
+            let kl = pt.mul(&log_pt.sub(&log_ps).unwrap()).unwrap().sum(2, false).unwrap();
+            kl.sum_all().unwrap().mul_scalar(t2 / (bl * c) as f32).unwrap()
         })
         .reduce(|a, b| a.add(&b).unwrap())
         .unwrap();
@@ -99,15 +93,9 @@ fn run_cmp(
         || _ = fused().backward_with(seed).unwrap(),
     );
     println!(
-        "{label:<34} {:<4} {:>9.2} {:>9.2} {:>7.2}x {:>10.1} {:>10.2} {:>10.1} {:>10.1} {:>9.1}",
+        "{label:<34} {:<4} {u_ms:>9.2} {f_ms:>9.2} {:>7.2}x {u_tape:>10.1} {f_tape:>10.2} {u_pk:>10.1} {f_pk:>10.1} {:>9.1}",
         common::dt_label(dt),
-        u_ms,
-        f_ms,
         u_ms / f_ms,
-        u_tape,
-        f_tape,
-        u_pk,
-        f_pk,
         u_pk - f_pk
     );
 }
@@ -158,8 +146,7 @@ fn main() {
             let p = common::dev_leaf(dev, &d, 0.0, 1.0, dt, &mut rng);
             let t = common::dev_randn(dev, &d, 0.0, 1.0, dt, &mut rng);
             let mv: Vec<f32> = (0..b * h * w).map(|i| if i % 8 == 0 { 0.0 } else { 1.0 }).collect();
-            let m0 = Tensor::from_vec(mv, [b, 1, h, w]).unwrap().to_device(dev).unwrap();
-            let m = if dt == DType::F16 { m0.to_dtype(DType::F16).unwrap() } else { m0 };
+            let m = common::to_dt(Tensor::from_vec(mv, [b, 1, h, w]).unwrap().to_device(dev).unwrap(), dt);
             run_cmp(
                 (&ctx, &seed, dt),
                 label,
@@ -174,12 +161,14 @@ fn main() {
     }
 
     for &dt in dtypes {
-        let p4 = common::dev_leaf(dev, &[64, 384, 50, 50], 0.0, 1.0, dt, &mut rng);
-        let t4 = common::dev_randn(dev, &[64, 384, 50, 50], 0.0, 1.0, dt, &mut rng);
-        let m4 = Tensor::full_with([64, 1, 50, 50], 1.0, dt, dev).unwrap();
-        let p5 = common::dev_leaf(dev, &[64, 384, 25, 25], 0.0, 1.0, dt, &mut rng);
-        let t5 = common::dev_randn(dev, &[64, 384, 25, 25], 0.0, 1.0, dt, &mut rng);
-        let m5 = Tensor::full_with([64, 1, 25, 25], 1.0, dt, dev).unwrap();
+        let mk_vfm = |s, rng: &mut Rng| {
+            (
+                common::dev_leaf(dev, &[64, 384, s, s], 0.0, 1.0, dt, rng),
+                common::dev_randn(dev, &[64, 384, s, s], 0.0, 1.0, dt, rng),
+                Tensor::full_with([64, 1, s, s], 1.0, dt, dev).unwrap(),
+            )
+        };
+        let ((p4, t4, m4), (p5, t5, m5)) = (mk_vfm(50, &mut rng), mk_vfm(25, &mut rng));
         run_cmp(
             (&ctx, &seed, dt),
             "Dual VFM P4+P5 800p B=64 C=384",

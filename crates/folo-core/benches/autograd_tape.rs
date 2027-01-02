@@ -109,12 +109,6 @@ fn multi_view(ws: &[Tensor], xs: &[Tensor]) -> Result<Tensor> {
     Ok(total.expect("at least one view"))
 }
 
-/// Lower quartile of `v`: steadier than the median on a machine that runs other work.
-fn quartile(mut v: Vec<f64>) -> f64 {
-    v.sort_by(f64::total_cmp);
-    v[v.len() / 4]
-}
-
 fn run(name: &str, nodes: usize, consuming: bool, forward: &dyn Fn() -> Result<Tensor>) {
     let (filter, steps) = null_backend::args();
     if filter.is_some_and(|f| !name.contains(&f)) {
@@ -136,7 +130,7 @@ fn run(name: &str, nodes: usize, consuming: bool, forward: &dyn Fn() -> Result<T
         bwd.push(t1.elapsed().as_secs_f64() * 1e6);
     }
     let ((allocs, bytes), peak) = (count_allocs(step), peak_device_bytes(step));
-    let (f, b) = (quartile(fwd), quartile(bwd));
+    let (f, b) = (common::quartile(fwd), common::quartile(bwd));
     println!(
         "{name:<22} {nodes:>5} nodes  forward {f:8.1} us  backward {b:8.1} us  {:6.0} ns/node  {allocs:>6} allocs \
          {:7.0} KiB  peak {:9.1} MiB",

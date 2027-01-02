@@ -317,6 +317,12 @@ impl GroupGridBuf {
             Self::Heap((0..og).map(f).collect())
         }
     }
+    pub(super) fn from_grids(og: usize, grids: &[Grid], f: impl Fn(&Grid) -> f32) -> Self {
+        Self::from_fn(og, |g| {
+            let s = &grids[4 * g..4 * g + 4];
+            ([0, 1, 2, 3].map(|i| f(&s[i])), [0, 1, 2, 3].map(|i| s[i].zero as i32))
+        })
+    }
     pub(super) fn as_slice(&self) -> &[GroupGrid] {
         match self {
             Self::Stack { buf, len } => &buf[..*len],
@@ -348,11 +354,12 @@ pub(super) fn prepare_qout(
         QOut::U8PerChannel { data, grids } => {
             assert!(data.len() >= u8_need, "{label}: output too short");
             assert_eq!(grids.len(), o, "{label}: output grids length");
-            let gbuf = GroupGridBuf::from_fn(og, |g| {
-                let s = &grids[4 * g..4 * g + 4];
-                ([0, 1, 2, 3].map(|i| s[i].inv()), [0, 1, 2, 3].map(|i| s[i].zero as i32))
-            });
-            (OutPtr(data.as_mut_ptr()), OutPtr(std::ptr::null_mut()), true, gbuf)
+            (
+                OutPtr(data.as_mut_ptr()),
+                OutPtr(std::ptr::null_mut()),
+                true,
+                GroupGridBuf::from_grids(og, grids, Grid::inv),
+            )
         }
         QOut::F32 { data } => {
             assert!(data.len() >= f32_need, "{label}: output too short");
@@ -520,12 +527,7 @@ fn conv_inner(
     let (qptr, fptr, is_u8, group_out_buf) =
         prepare_qout(out, cv.o, n * og * ohw, n * cv.o * ohw, "q8::conv");
     let group_out = group_out_buf.as_slice();
-    let group_res_buf = res.as_ref().map(|(_, gs)| {
-        GroupGridBuf::from_fn(og, |g| {
-            let s = &gs[4 * g..4 * g + 4];
-            ([0, 1, 2, 3].map(|i| s[i].scale), [0, 1, 2, 3].map(|i| s[i].zero as i32))
-        })
-    });
+    let group_res_buf = res.as_ref().map(|(_, gs)| GroupGridBuf::from_grids(og, gs, |g| g.scale));
     let group_res = group_res_buf.as_ref().map_or(&[][..], GroupGridBuf::as_slice);
     let res_view = res.map(|(r, _)| r);
     if n == 0 || ohw == 0 || og == 0 {
@@ -853,10 +855,6 @@ fn conv_inner(
             }
         }
     };
-    if tasks <= 1 {
-        (0..tasks).for_each(run_task)
-    } else {
-        crate::cpu::par_for(tasks, &run_task)
-    };
+    crate::cpu::run_par(tasks, tasks > 1, run_task);
     rows_storage.into_iter().for_each(|r| recycle(r.buf));
 }

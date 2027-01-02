@@ -98,7 +98,7 @@ fn main() -> Result<()> {
 }
 
 fn run() -> Result<()> {
-    let filter = std::env::args().skip(1).find(|a| !a.starts_with('-'));
+    let filter = common::filter_arg();
     let mut rng = Rng::seed(2316);
     println!(
         "attention: {} threads, median ms of alternating pairs, scalar -> native",

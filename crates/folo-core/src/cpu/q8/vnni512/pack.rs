@@ -5,7 +5,7 @@ use std::arch::x86_64::*;
 
 use super::super::fused_epi::{AlignedTile, GroupEpi, MultiPartTask, Scratch256, SinglePartTask};
 use super::super::fused_pack::{
-    PACK_WORDS, PackedB, bmode_parts, should_pack_1x1_multi_with, should_pack_1x1_with,
+    PACK_WORDS, PackedB, bmode_parts, define_pack_panel_fns, should_pack_1x1_multi_with, should_pack_1x1_with,
 };
 use super::super::kernel::{MR, NR};
 use super::{
@@ -26,99 +26,23 @@ pub(super) fn should_pack_1x1_multi_512(t: &MultiPartTask<'_>) -> bool {
     should_pack_1x1_multi_with(t, PACK_MAX_KS_512)
 }
 
-/// Pack `count` full `NR512`-word (`48`-col) chunks across `parts` into 64-byte-aligned `[chunk][ks][NR512]`.
-#[target_feature(enable = "avx512f")]
-#[inline]
-unsafe fn pack_chunks_48(
-    parts: impl Iterator<Item = (*const u32, usize)>,
-    total_ks: usize,
-    hw: usize,
-    col0: usize,
-    count: usize,
-    dst: *mut u32,
-) {
-    let (stride, mut pg) = (total_ks * NR512, 0usize);
-    // SAFETY: caller guarantees `col0 + count * NR512 <= hw` per non-empty part, `dst` is 64-byte aligned with
-    // at least `count * total_ks * NR512` words, and `NR512 * 4 = 192 = 3 * 64` preserves 64-byte alignment.
-    unsafe {
-        for (base, g_cnt) in parts {
-            if g_cnt == 0 {
-                continue;
-            }
-            let mut src_p = base.add(col0);
-            for _ in 0..g_cnt {
-                let (mut sp, mut dp) = (src_p, dst.add(pg * NR512));
-                for _ in 0..count {
-                    for v in 0..3 {
-                        _mm512_store_si512(
-                            dp.add(16 * v) as *mut __m512i,
-                            _mm512_loadu_si512(sp.add(16 * v) as *const __m512i),
-                        );
-                    }
-                    sp = sp.wrapping_add(NR512);
-                    dp = dp.wrapping_add(stride);
-                }
-                src_p = src_p.wrapping_add(hw);
-                pg += 1;
-            }
-        }
-    }
-}
-
-/// Pack one tail chunk (`ZVECS * 16` readable words at `col`) across `parts` into 64-byte-aligned `[ks][NR512]`.
-#[target_feature(enable = "avx512f")]
-#[inline]
-unsafe fn pack_tail_512<const ZVECS: usize>(
-    parts: impl Iterator<Item = (*const u32, usize)>,
-    hw: usize,
-    col: usize,
-    mut dp: *mut u32,
-) {
-    // SAFETY: caller guarantees `col + ZVECS * 16` readable words (within `hw + SLACK`) per non-empty part and
-    // 64-byte alignment of `dp` (`NR512 * 4 = 192` is a multiple of 64).
-    unsafe {
-        for (base, g_cnt) in parts {
-            if g_cnt == 0 {
-                continue;
-            }
-            let mut sp = base.add(col);
-            for _ in 0..g_cnt {
-                for v in 0..ZVECS {
-                    _mm512_store_si512(
-                        dp.add(16 * v) as *mut __m512i,
-                        _mm512_loadu_si512(sp.add(16 * v) as *const __m512i),
-                    );
-                }
-                sp = sp.wrapping_add(hw);
-                dp = dp.wrapping_add(NR512);
-            }
-        }
-    }
-}
+define_pack_panel_fns!(
+    pack_chunks_48,
+    pack_tail_512,
+    "avx512f",
+    NR512,
+    16,
+    __m512i,
+    _mm512_loadu_si512,
+    _mm512_store_si512
+);
 
 /// Pack one narrow (`1..=8`) tail chunk across `parts` into 32-byte-aligned `[ks][8]`.
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn pack_tail_8(
-    parts: impl Iterator<Item = (*const u32, usize)>,
-    hw: usize,
-    col: usize,
-    mut dp: *mut u32,
-) {
-    // SAFETY: caller guarantees `col + 8` readable words (within `hw + SLACK`) per non-empty part and 32-byte alignment.
-    unsafe {
-        for (base, g_cnt) in parts {
-            if g_cnt == 0 {
-                continue;
-            }
-            let mut sp = base.add(col);
-            for _ in 0..g_cnt {
-                _mm256_store_si256(dp as *mut __m256i, _mm256_loadu_si256(sp as *const __m256i));
-                sp = sp.wrapping_add(hw);
-                dp = dp.wrapping_add(8);
-            }
-        }
-    }
+unsafe fn pack_tail_8(parts: impl Iterator<Item = (*const u32, usize)>, hw: usize, col: usize, dp: *mut u32) {
+    // SAFETY: caller guarantees `col + 8` readable words and 32-byte alignment of `dp`.
+    unsafe { super::super::fused_pack::pack_tail_vecs::<1>(parts, hw, col, dp, 8) }
 }
 
 /// 4× K-unrolled 64-byte-aligned packed microkernel over `GROUPS` (`1` = `4 × 48` or `2` = `8 × 48`) groups.
@@ -213,7 +137,7 @@ macro_rules! drive_packed_512 {
         if rem_col < col_end {
             macro_rules! tail_z {
                 ($c:expr, $zlit:literal, $l:expr) => {{
-                    pack_tail_512::<$zlit>($parts_iter, $hw, $c, $packed.as_mut_ptr());
+                    pack_tail_512::<$zlit>($parts_iter, $hw, $c, $packed.as_mut_ptr(), NR512);
                     for_og_groups!($tc.ob_start, $tc.ob_end, |$g, $gr| {
                         const $zv: usize = $zlit;
                         let ($b_ptr, $col, $len) = ($packed.as_ptr(), $c, $l);
@@ -329,6 +253,7 @@ pub(super) unsafe fn run_packed_1x1_multi_512_spec<
                     t.pointwise_hw,
                     col,
                     packed.as_mut_ptr(),
+                    NR512,
                 );
                 for_og_groups!(tc.ob_start, tc.ob_end, |g, G| {
                     const ZV1: usize = 1;

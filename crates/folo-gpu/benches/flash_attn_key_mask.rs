@@ -67,18 +67,10 @@ fn run_masked_attn(
         qkv.narrow(2, off, DIM).unwrap().reshape([batch, seq, HEADS, HD]).unwrap().transpose(1, 2).unwrap()
     };
     let (q, k, v) = (view(0), view(DIM), view(2 * DIM));
-    let probs = q
-        .matmul_scaled_as(&k.transpose(2, 3).unwrap(), scale, DType::F32)
-        .unwrap()
-        .reshape([b, num_win, HEADS * seq, seq])
-        .unwrap()
-        .add(mask_4d)
-        .unwrap()
-        .reshape([batch, HEADS, seq, seq])
-        .unwrap()
-        .softmax(3)
-        .unwrap();
-    let probs_mm = probs.to_dtype(attn_dt).unwrap();
+    let sc = q.matmul_scaled_as(&k.transpose(2, 3).unwrap(), scale, DType::F32).unwrap();
+    let probs = sc.reshape([b, num_win, HEADS * seq, seq]).unwrap().add(mask_4d).unwrap();
+    let probs_mm =
+        probs.reshape([batch, HEADS, seq, seq]).unwrap().softmax(3).unwrap().to_dtype(attn_dt).unwrap();
     probs_mm
         .matmul(&v)
         .unwrap()
@@ -133,24 +125,12 @@ impl PaddedVitBlock {
         let attn = with_autocast(false, || {
             let qkv_reg = qkv.narrow(1, 0, NUM_REG).unwrap();
             let qkv_sp = qkv.narrow(1, NUM_REG, sp_n).unwrap();
-            let qkv_reg_w = qkv_reg
-                .unsqueeze(1)
-                .unwrap()
-                .repeat(&[1, num_win, 1, 1])
-                .unwrap()
-                .reshape([b * num_win, NUM_REG, c3])
-                .unwrap();
+            let qkv_reg_w = qkv_reg.unsqueeze(1).unwrap().repeat(&[1, num_win, 1, 1]).unwrap();
+            let qkv_reg_w = qkv_reg_w.reshape([b * num_win, NUM_REG, c3]).unwrap();
             let padded =
                 qkv_sp.reshape([b, gh, gw, c3]).unwrap().pad(&[(0, pad_h), (0, pad_w), (0, 0)], 0.0).unwrap();
-            let qkv_sp_w = padded
-                .reshape([b * nw_h, wh, nw_w, ww * c3])
-                .unwrap()
-                .transpose(1, 2)
-                .unwrap()
-                .contiguous()
-                .unwrap()
-                .reshape([b * num_win, win_tok, c3])
-                .unwrap();
+            let qkv_sp_w = padded.reshape([b * nw_h, wh, nw_w, ww * c3]).unwrap().transpose(1, 2).unwrap();
+            let qkv_sp_w = qkv_sp_w.contiguous().unwrap().reshape([b * num_win, win_tok, c3]).unwrap();
             let qkv_w = Tensor::cat(&[&qkv_reg_w, &qkv_sp_w], 1).unwrap();
             let out_w = run_masked_attn(&qkv_w, (b, num_win, NUM_REG + win_tok), scale, mask_4d, fused_attn);
             let out_reg = out_w
@@ -160,26 +140,12 @@ impl PaddedVitBlock {
                 .unwrap()
                 .mean(1, false)
                 .unwrap();
-            let out_sp = out_w
-                .narrow(1, NUM_REG, win_tok)
-                .unwrap()
-                .reshape([b * nw_h, nw_w, wh, ww * c])
-                .unwrap()
-                .transpose(1, 2)
-                .unwrap()
-                .contiguous()
-                .unwrap()
-                .reshape([b, ph, pw, c])
-                .unwrap()
-                .narrow(1, 0, gh)
-                .unwrap()
-                .narrow(2, 0, gw)
-                .unwrap()
-                .contiguous()
-                .unwrap()
-                .reshape([b, sp_n, c])
-                .unwrap();
-            Tensor::cat(&[&out_reg, &out_sp], 1).unwrap()
+            let out_sp =
+                out_w.narrow(1, NUM_REG, win_tok).unwrap().reshape([b * nw_h, nw_w, wh, ww * c]).unwrap();
+            let out_sp =
+                out_sp.transpose(1, 2).unwrap().contiguous().unwrap().reshape([b, ph, pw, c]).unwrap();
+            let out_sp = out_sp.narrow(1, 0, gh).unwrap().narrow(2, 0, gw).unwrap().contiguous().unwrap();
+            Tensor::cat(&[&out_reg, &out_sp.reshape([b, sp_n, c]).unwrap()], 1).unwrap()
         });
 
         let (proj_d, proj_b) = common::linear_no_bias(&self.proj, &attn);
@@ -205,12 +171,7 @@ impl PaddedVitBlock {
 
 fn main() {
     let Some((dev, ctx)) = common::init_with_buffers("flash_attn_key_mask", 9) else { return };
-    println!(
-        "tensor_cores: {} ({}), shader_f16: {}",
-        ctx.tensor_cores(),
-        ctx.tensor_cores_status(),
-        ctx.caps().shader_f16
-    );
+    common::print_tc_caps(&ctx);
     if !folo_core::backend::computes_f16(dev) {
         eprintln!("skipping F16 AMP benchmark (shader_f16 unavailable)");
         return;
@@ -224,16 +185,11 @@ fn main() {
     println!(
         "\n=== 1. Standalone Padded Window Attention (`run_masked_attn`: unfused vs fused QKV + key-mask FlashAttn-2 TC, F16 fwd+bwd) ==="
     );
-    println!(
-        "{:<44} {:>8} {:>8} {:>8} {:>6} {:>11} {:>17} {:>8}",
+    common::print_train_pair_header(
+        44,
+        17,
         "case (dim=384, h=6, hd=64, ws=10, reg=4)",
-        "unfus_ms",
-        "fused_ms",
-        "speedup",
-        "wins",
-        "dispatches",
-        "peak_vram",
-        "max_err"
+        ("unfus_ms", "fused_ms", "speedup"),
     );
     for &(res_lbl, gh, gw) in &shapes {
         let (num_win, seq, mask_v) = build_vit_window_mask(gh, gw, WS, NUM_REG);
@@ -255,16 +211,11 @@ fn main() {
     println!(
         "\n=== 2. Full Padded Windowed VitBlock (`DINOv2-S reg4`, F16 AMP fwd+bwd: unfused vs masked FlashAttn-2 TC) ==="
     );
-    println!(
-        "{:<44} {:>8} {:>8} {:>8} {:>6} {:>11} {:>17} {:>8}",
+    common::print_train_pair_header(
+        44,
+        17,
         "workload (single VitBlock, AMP fwd+bwd)",
-        "unfus_ms",
-        "fused_ms",
-        "speedup",
-        "wins",
-        "dispatches",
-        "peak_vram",
-        "max_err"
+        ("unfus_ms", "fused_ms", "speedup"),
     );
     let blk = PaddedVitBlock::new(dev, &mut rng);
     for &(res_lbl, gh, gw) in &shapes {
@@ -287,16 +238,11 @@ fn main() {
     println!(
         "\n=== 3. Key-Mask Overhead vs Unmasked FlashAttention-2 TC (`[B*num_win, 6, 104, 64]`, F16 fwd+bwd) ==="
     );
-    println!(
-        "{:<44} {:>8} {:>8} {:>8} {:>6} {:>11} {:>17} {:>8}",
+    common::print_train_pair_header(
+        44,
+        17,
         "comparison (unmasked vs key-masked FA2 TC)",
-        "unmsk_ms",
-        "maskd_ms",
-        "ratio",
-        "wins",
-        "dispatches",
-        "peak_vram",
-        "max_err"
+        ("unmsk_ms", "maskd_ms", "ratio"),
     );
     for &(res_lbl, gh, gw) in &shapes {
         let (num_win, seq, mask_v) = build_vit_window_mask(gh, gw, WS, NUM_REG);

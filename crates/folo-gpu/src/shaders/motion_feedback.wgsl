@@ -1,33 +1,22 @@
 // Motion feedback for a clamped RGB prediction and the last two frames.
-// pu: pixel count, plane size, width, history channels, raw offset, history offset.
 @group(0) @binding(1) var<storage, read> X: array<T>;
 @group(0) @binding(2) var<storage, read> HISTORY: array<T>;
 @group(0) @binding(3) var<storage, read_write> Y: array<T>;
-
-fn prior(i: u32, hw: u32) -> vec3<f32> {
-    return vec3<f32>(f32(HISTORY[i]), f32(HISTORY[i + hw]), f32(HISTORY[i + 2u * hw]));
-}
-
+fn prior(i: u32, hw: u32) -> vec3<f32> { return vec3<f32>(f32(HISTORY[i]), f32(HISTORY[i + hw]), f32(HISTORY[i + 2u * hw])); }
 fn prediction(i: u32, hw: u32) -> vec3<f32> {
     let v = vec3<f32>(f32(X[i]), f32(X[i + hw]), f32(X[i + 2u * hw]));
-    // clamp may replace a NaN by a bound. Preserve it through the
-    // stencil so affected neighbors keep their own proposal, as on CPU.
     let nan = (bitcast<vec3u>(v) & vec3u(0x7fffffffu)) > vec3u(0x7f800000u);
     return select(clamp(v, vec3f(-1.0), vec3f(1.0)), v, nan);
 }
-
 fn energy(v: vec3f) -> f32 { return dot(v, v) / 3.0; }
 fn agreement(a: vec3f, b: vec3f) -> f32 { return (2.0 * (dot(a, b) / 3.0)) / (0.0004 + energy(a) + energy(b)); }
 fn log_rms(e: f32) -> f32 { return log(1.0 + 64.0 * sqrt(e)); }
 fn limit(a: vec3f, radius: f32) -> vec3f { return a * (radius / sqrt(radius * radius + energy(a))); }
 fn mean(c: vec3f) -> f32 { return (c.x + c.y + c.z) / 3.0; }
 fn chroma(c: vec3f) -> f32 { return log_rms(energy(c - vec3f(mean(c)))); }
-
 @compute @workgroup_size(64)
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,
-        @builtin(local_invocation_index) lid: u32) {
-    let id = linear_id(wid, nwg, lid, 64u);
-    if (id >= pu(0u)) { return; }
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    let id = linear_id(wid, nwg, lid, 64u); if (id >= pu(0u)) { return; }
     let hw = pu(1u); let w = pu(2u); let h = hw / w;
     let batch = id / hw; let i = id % hw; let x = i % w; let y = i / w;
     let dst = batch * 3u * hw + i; let start = pu(4u) + batch * 3u * hw;

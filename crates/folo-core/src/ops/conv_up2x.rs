@@ -147,6 +147,34 @@ fn finish_conv2d_add(
     )
 }
 
+struct AutocastConv {
+    on: bool,
+    x: Option<Tensor>,
+    res: Option<Tensor>,
+    w: Option<Tensor>,
+    b: Option<Tensor>,
+}
+
+fn autocast_conv_args(
+    x: &Tensor,
+    weight: &Tensor,
+    bias: Option<&Tensor>,
+    res: Option<&Tensor>,
+    op: &'static str,
+) -> Result<AutocastConv> {
+    let on = casts(x) || casts(weight) || res.is_some_and(casts) || bias.is_some_and(casts);
+    if !on {
+        return Ok(AutocastConv { on: false, x: None, res: None, w: None, b: None });
+    }
+    for t in [x, weight].into_iter().chain(res).chain(bias) {
+        t.check_float(op)?;
+        x.check_same_device(t, op)?;
+    }
+    let (x16, res16) = (x.to_dtype(DType::F16)?, res.map(|r| r.to_dtype(DType::F16)).transpose()?);
+    let (w16, b16) = cast_conv_wb_f16(weight, bias)?;
+    Ok(AutocastConv { on: true, x: Some(x16), res: res16, w: Some(w16), b: b16 })
+}
+
 impl Tensor {
     /// Algebraically exact 4-quadrant `Conv3x3(Upsample2x(self), weight, bias)` (`stride=1, pad=1, dilation=1, groups=1`).
     ///
@@ -154,25 +182,15 @@ impl Tensor {
     /// `[B, C_out, 2*H, 2*W]`, saving only coarse `self` on the autograd tape and cutting MACs 2.25× on GPU.
     pub fn conv2d_up2x(&self, weight: &Tensor, bias: Option<&Tensor>) -> Result<Tensor> {
         const OP: &str = "conv2d_up2x";
-        let autocast = casts(self) || casts(weight) || bias.is_some_and(casts);
-        let (x_buf, w16, b16) = if autocast {
-            for t in [self, weight].into_iter().chain(bias) {
-                t.check_float(OP)?;
-                self.check_same_device(t, OP)?;
-            }
-            let (w16, b16) = cast_conv_wb_f16(weight, bias)?;
-            (Some(self.to_dtype(DType::F16)?), Some(w16), b16)
-        } else {
-            (None, None, None)
-        };
+        let ac = autocast_conv_args(self, weight, bias, None, OP)?;
         let (x, w_run, b_run) = (
-            x_buf.as_ref().unwrap_or(self),
-            w16.as_ref().unwrap_or(weight),
-            if autocast { b16.as_ref() } else { bias },
+            ac.x.as_ref().unwrap_or(self),
+            ac.w.as_ref().unwrap_or(weight),
+            if ac.on { ac.b.as_ref() } else { bias },
         );
         let shape = check_conv2d_up2x(x, w_run, b_run)?;
         let out = conv2d_up2x_fwd_raw(x, w_run, b_run, &shape)?;
-        Ok(finish_conv2d(OP, out, x, w16, weight, None, bias, true, conv2d_up2x_bwd_in, conv2d_up2x_bwd_w))
+        Ok(finish_conv2d(OP, out, x, ac.w, weight, None, bias, true, conv2d_up2x_bwd_in, conv2d_up2x_bwd_w))
     }
 
     /// Fused `conv2d_with(self, weight, bias, p) + residual` (adds `residual` in F32 registers on GPU before
@@ -185,37 +203,26 @@ impl Tensor {
         p: &Conv2dParams,
     ) -> Result<Tensor> {
         const OP: &str = "conv2d_add";
-        let autocast = casts(self) || casts(weight) || casts(residual) || bias.is_some_and(casts);
-        let (x_buf, res_buf, w16, b16) = if autocast {
-            for t in [self, weight, residual].into_iter().chain(bias) {
-                t.check_float(OP)?;
-                self.check_same_device(t, OP)?;
-            }
-            let (x, res) = (self.to_dtype(DType::F16)?, residual.to_dtype(DType::F16)?);
-            let (w16, b16) = cast_conv_wb_f16(weight, bias)?;
-            (Some(x), Some(res), Some(w16), b16)
-        } else {
-            (None, None, None, None)
-        };
-        let (x, res) = (x_buf.as_ref().unwrap_or(self), res_buf.as_ref().unwrap_or(residual));
-        let (w_run, b_run) = if autocast { (w16.as_ref().unwrap(), b16.as_ref()) } else { (weight, bias) };
+        let ac = autocast_conv_args(self, weight, bias, Some(residual), OP)?;
+        let (x, res) = (ac.x.as_ref().unwrap_or(self), ac.res.as_ref().unwrap_or(residual));
+        let (w_run, b_run) = if ac.on { (ac.w.as_ref().unwrap(), ac.b.as_ref()) } else { (weight, bias) };
         let shape = x.check_conv2d(w_run, b_run, p)?;
-        if !autocast {
+        if !ac.on {
             res.check_float_like(x, OP)?;
             x.check_same_device(res, OP)?;
         }
         check_shape_eq(OP, &shape, res.shape())?;
         if shape.numel() == 0 {
             let out = Tensor::zeros_with(&shape, x.dtype(), x.device())?;
-            return Ok(finish_conv2d_add(out, x, w16, weight, res, bias, *p));
+            return Ok(finish_conv2d_add(out, x, ac.w, weight, res, bias, *p));
         }
         if x.dims()[1] > 0
             && let Some(s) = conv2d_add_kernel(x, w_run, b_run, res, p)?
         {
             let out = Tensor::wrap(s, shape, OP)?;
-            return Ok(finish_conv2d_add(out, x, w16, weight, res, bias, *p));
+            return Ok(finish_conv2d_add(out, x, ac.w, weight, res, bias, *p));
         }
-        if autocast && !casts(weight) && bias.is_some_and(casts) {
+        if ac.on && !casts(weight) && bias.is_some_and(casts) {
             let b_fb = bias.map(|b| b.to_dtype(DType::F16)).transpose()?;
             return x.conv2d_with(weight, b_fb.as_ref(), p)?.add_into_unique(res);
         }

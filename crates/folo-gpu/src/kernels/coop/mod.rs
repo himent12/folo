@@ -441,37 +441,34 @@ mod tests {
             let before = pick_config_conv_batched(m, n, batch);
             assert_eq!(pick_config_forward_experimental(m, n, batch), before, "{m} x {n} x{batch}");
         }
-        // Default windowed_config is unchanged; opt-in shortens only when split-K boundaries match.
-        assert_eq!(windowed_config((32, 1600, 288), 1, true), C::C32X128);
-        assert_eq!(windowed_config((32, 6400, 144), 1, true), C::C32X128);
-        assert_eq!(windowed_config((16, 6400, 288), 1, true), C::C16X256);
-        assert_eq!(windowed_config((32, 6400, 2304), 1, true), C::C32X128);
-
-        assert_eq!(windowed_config_for((32, 1600, 288), 1, true, true), C::C32X32);
-        assert_eq!(windowed_config_for((32, 1600, 576), 1, true, true), C::C32X32);
-        assert_eq!(windowed_config_for((32, 6400, 144), 1, true, true), C::C32X64);
-        assert_eq!(windowed_config_for((32, 6400, 576), 1, true, true), C::C32X64);
-        assert_eq!(windowed_config_for((16, 6400, 288), 1, true, true), C::C16X64);
-        assert_eq!(windowed_config_for((16, 1600, 16), 1, true, true), C::C16X32.with_bk(16));
-
-        // Input gradients, batch > 1, and long-K > 1152 wide layers never change under opt-in.
-        assert_eq!(windowed_config_for((32, 1600, 288), 1, false, true), C::C32X128);
-        assert_eq!(windowed_config_for((32, 1600, 288), 2, true, true), C::C32X128);
-        assert_eq!(windowed_config_for((32, 1600, 288), 4, true, true), C::C32X128);
-        assert_eq!(windowed_config_for((16, 6400, 288), 2, true, true), C::C16X256);
-        assert_eq!(windowed_config_for((256, 1600, 2304), 1, true, true), C::C64X64);
-
-        // Shapes whose split-K count or chunk boundary would shift stay on the default wide tile
-        // (including B1 M32 N6400 K2304: 8x288 vs 5x480).
+        for ((m, n, k), batch, tall, exp, want) in [
+            ((32, 1600, 288), 1, true, false, C::C32X128),
+            ((32, 6400, 144), 1, true, false, C::C32X128),
+            ((16, 6400, 288), 1, true, false, C::C16X256),
+            ((32, 6400, 2304), 1, true, false, C::C32X128),
+            ((32, 1600, 288), 1, true, true, C::C32X32),
+            ((32, 1600, 576), 1, true, true, C::C32X32),
+            ((32, 6400, 144), 1, true, true, C::C32X64),
+            ((32, 6400, 576), 1, true, true, C::C32X64),
+            ((16, 6400, 288), 1, true, true, C::C16X64),
+            ((16, 1600, 16), 1, true, true, C::C16X32.with_bk(16)),
+            ((32, 1600, 288), 1, false, true, C::C32X128),
+            ((32, 1600, 288), 2, true, true, C::C32X128),
+            ((32, 1600, 288), 4, true, true, C::C32X128),
+            ((16, 6400, 288), 2, true, true, C::C16X256),
+            ((256, 1600, 2304), 1, true, true, C::C64X64),
+            ((32, 6400, 2304), 1, true, true, C::C32X128),
+            ((32, 6400, 1728), 1, true, true, C::C32X128),
+            ((16, 6400, 1728), 1, true, true, C::C16X256),
+            ((32, 4096, 1440), 1, true, true, C::C32X128),
+        ] {
+            assert_eq!(windowed_config_for((m, n, k), batch, tall, exp), want);
+        }
         let plan_split = |c: C, m, n, k| {
             crate::kernels::conv::split::plan(c.bk as usize, k, c.groups(m, n, 1), 1, m * n, None)
         };
         assert_eq!(plan_split(C::C32X128, 32, 6400, 2304), (8, 288));
         assert_eq!(plan_split(C::C32X64, 32, 6400, 2304), (5, 480));
-        assert_eq!(windowed_config_for((32, 6400, 2304), 1, true, true), C::C32X128);
-        assert_eq!(windowed_config_for((32, 6400, 1728), 1, true, true), C::C32X128);
-        assert_eq!(windowed_config_for((16, 6400, 1728), 1, true, true), C::C16X256);
-        assert_eq!(windowed_config_for((32, 4096, 1440), 1, true, true), C::C32X128);
 
         for m in [1, 16, 24, 32] {
             for n in [401, 1600, 4096, 6400, 8064, 8192, 8193] {

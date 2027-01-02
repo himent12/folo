@@ -29,16 +29,9 @@ pub(super) fn minps(a: f32, b: f32) -> f32 {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[inline(always)]
-pub(super) fn has_avx2() -> bool {
-    std::is_x86_feature_detected!("avx2")
-}
-
+pub(super) use crate::cpu::has_avx2;
 #[cfg(target_arch = "x86_64")]
-#[inline(always)]
-fn has_avx2_fma() -> bool {
-    std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
-}
+use crate::cpu::has_avx2_fma;
 
 // Both x86 backends use identical unrolling, length assertions, and tail handling.
 // Select the intrinsics at expansion time. Callers retain their target-feature guards.
@@ -245,91 +238,36 @@ pub(super) use x86_loop;
 // Backend op abstractions shared by scalar, AVX2, and Wasm SIMD128 formulas
 // ---------------------------------------------------------------------------
 
+#[rustfmt::skip]
 macro_rules! scalar_v {
-    (ty) => {
-        f32
-    };
-    (splat $x:expr) => {
-        $x
-    };
-    (isplat $x:expr) => {
-        $x
-    };
-    (add $a:expr, $b:expr) => {
-        ($a) + ($b)
-    };
-    (sub $a:expr, $b:expr) => {
-        ($a) - ($b)
-    };
-    (mul $a:expr, $b:expr) => {
-        ($a) * ($b)
-    };
-    (div $a:expr, $b:expr) => {
-        ($a) / ($b)
-    };
-    (abs $a:expr) => {
-        f32::from_bits(($a).to_bits() & 0x7FFF_FFFF)
-    };
-    (neg_abs $a:expr) => {
-        f32::from_bits(($a).to_bits() | 0x8000_0000)
-    };
-    (select_sign $pos:expr, $neg:expr, $x:expr) => {
-        if ($x).is_sign_negative() { $neg } else { $pos }
-    };
-    (sign $a:expr) => {
-        ($a).to_bits() & 0x8000_0000
-    };
-    (or_sign $a:expr, $s:expr) => {
-        f32::from_bits(($a).to_bits() | ($s))
-    };
-    (max_b $a:expr, $b:expr) => {
-        crate::cpu::elementwise::simd::maxps($a, $b)
-    };
-    (min_b $a:expr, $b:expr) => {
-        crate::cpu::elementwise::simd::minps($a, $b)
-    };
-    (ge $a:expr, $b:expr) => {
-        ($a) >= ($b)
-    };
-    (lt $a:expr, $b:expr) => {
-        ($a) < ($b)
-    };
-    (eq $a:expr, $b:expr) => {
-        ($a) == ($b)
-    };
-    (is_nan $a:expr) => {
-        ($a).is_nan()
-    };
-    (select $m:expr, $t:expr, $f:expr) => {
-        if $m { $t } else { $f }
-    };
-    (cast_i $a:expr) => {
-        ($a).to_bits() as i32
-    };
-    (cast_f $a:expr) => {
-        f32::from_bits(($a) as u32)
-    };
-    (iadd $a:expr, $b:expr) => {
-        ($a).wrapping_add($b)
-    };
-    (isub $a:expr, $b:expr) => {
-        ($a).wrapping_sub($b)
-    };
-    (iand $a:expr, $b:expr) => {
-        ($a) & ($b)
-    };
-    (ishr $a:expr, $k:literal) => {
-        ($a) >> $k
-    };
-    (ishl $a:expr, $k:literal) => {
-        ($a) << $k
-    };
-    (itof $a:expr) => {
-        ($a) as f32
-    };
-    (mask_i $m:expr, $val:expr) => {
-        if $m { $val } else { 0i32 }
-    };
+    (ty) => { f32 };
+    (splat $x:expr) => { $x };
+    (isplat $x:expr) => { $x };
+    (add $a:expr, $b:expr) => { ($a) + ($b) };
+    (sub $a:expr, $b:expr) => { ($a) - ($b) };
+    (mul $a:expr, $b:expr) => { ($a) * ($b) };
+    (div $a:expr, $b:expr) => { ($a) / ($b) };
+    (abs $a:expr) => { f32::from_bits(($a).to_bits() & 0x7FFF_FFFF) };
+    (neg_abs $a:expr) => { f32::from_bits(($a).to_bits() | 0x8000_0000) };
+    (select_sign $pos:expr, $neg:expr, $x:expr) => { if ($x).is_sign_negative() { $neg } else { $pos } };
+    (sign $a:expr) => { ($a).to_bits() & 0x8000_0000 };
+    (or_sign $a:expr, $s:expr) => { f32::from_bits(($a).to_bits() | ($s)) };
+    (max_b $a:expr, $b:expr) => { crate::cpu::elementwise::simd::maxps($a, $b) };
+    (min_b $a:expr, $b:expr) => { crate::cpu::elementwise::simd::minps($a, $b) };
+    (ge $a:expr, $b:expr) => { ($a) >= ($b) };
+    (lt $a:expr, $b:expr) => { ($a) < ($b) };
+    (eq $a:expr, $b:expr) => { ($a) == ($b) };
+    (is_nan $a:expr) => { ($a).is_nan() };
+    (select $m:expr, $t:expr, $f:expr) => { if $m { $t } else { $f } };
+    (cast_i $a:expr) => { ($a).to_bits() as i32 };
+    (cast_f $a:expr) => { f32::from_bits(($a) as u32) };
+    (iadd $a:expr, $b:expr) => { ($a).wrapping_add($b) };
+    (isub $a:expr, $b:expr) => { ($a).wrapping_sub($b) };
+    (iand $a:expr, $b:expr) => { ($a) & ($b) };
+    (ishr $a:expr, $k:literal) => { ($a) >> $k };
+    (ishl $a:expr, $k:literal) => { ($a) << $k };
+    (itof $a:expr) => { ($a) as f32 };
+    (mask_i $m:expr, $val:expr) => { if $m { $val } else { 0i32 } };
 }
 pub(super) use scalar_v;
 
@@ -536,47 +474,41 @@ pub(crate) fn silu8(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256 {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[inline]
-pub(crate) fn silu8_x2([x0, x1]: [std::arch::x86_64::__m256; 2]) -> [std::arch::x86_64::__m256; 2] {
+pub(crate) fn silu8_x2(x: [std::arch::x86_64::__m256; 2]) -> [std::arch::x86_64::__m256; 2] {
     use std::arch::x86_64::*;
+    macro_rules! map2 {
+        (|$i:ident| $e:expr) => {
+            [{ let $i = 0usize; $e }, { let $i = 1usize; $e }]
+        };
+    }
     let (one, magic0, sign, lo) = (
         _mm256_set1_ps(1.0),
         _mm256_set1_ps(EXP_MAGIC_0 + 190.0),
         _mm256_set1_ps(-0.0),
         _mm256_set1_ps(-104.0),
     );
-    let (t0, t1) = (_mm256_max_ps(_mm256_or_ps(x0, sign), lo), _mm256_max_ps(_mm256_or_ps(x1, sign), lo));
+    let t = map2!(|i| _mm256_max_ps(_mm256_or_ps(x[i], sign), lo));
     let log2e = _mm256_set1_ps(LOG2E);
-    let (z0, z1) = (_mm256_fmadd_ps(t0, log2e, magic0), _mm256_fmadd_ps(t1, log2e, magic0));
-    let (n0, n1) = (_mm256_sub_ps(z0, magic0), _mm256_sub_ps(z1, magic0));
+    let z = map2!(|i| _mm256_fmadd_ps(t[i], log2e, magic0));
+    let n = map2!(|i| _mm256_sub_ps(z[i], magic0));
     let (ln2_hi, ln2_lo) = (_mm256_set1_ps(LN2_HI), _mm256_set1_ps(LN2_LO));
-    let (r0, r1) = (
-        _mm256_fnmadd_ps(n0, ln2_lo, _mm256_fnmadd_ps(n0, ln2_hi, t0)),
-        _mm256_fnmadd_ps(n1, ln2_lo, _mm256_fnmadd_ps(n1, ln2_hi, t1)),
-    );
+    let r = map2!(|i| _mm256_fnmadd_ps(n[i], ln2_lo, _mm256_fnmadd_ps(n[i], ln2_hi, t[i])));
     let (c5, c4) = (_mm256_set1_ps(EXP5_C5), _mm256_set1_ps(EXP5_C4));
-    let (mut y0, mut y1) = (_mm256_fmadd_ps(c5, r0, c4), _mm256_fmadd_ps(c5, r1, c4));
-    let c3 = _mm256_set1_ps(EXP5_C3);
-    (y0, y1) = (_mm256_fmadd_ps(y0, r0, c3), _mm256_fmadd_ps(y1, r1, c3));
-    let c2 = _mm256_set1_ps(EXP5_C2);
-    (y0, y1) = (_mm256_fmadd_ps(y0, r0, c2), _mm256_fmadd_ps(y1, r1, c2));
-    let c1 = _mm256_set1_ps(EXP5_C1);
-    (y0, y1) = (_mm256_fmadd_ps(y0, r0, c1), _mm256_fmadd_ps(y1, r1, c1));
-    (y0, y1) = (_mm256_fmadd_ps(y0, r0, one), _mm256_fmadd_ps(y1, r1, one));
+    let mut y = map2!(|i| _mm256_fmadd_ps(c5, r[i], c4));
+    for c in [EXP5_C3, EXP5_C2, EXP5_C1] {
+        let cv = _mm256_set1_ps(c);
+        y = map2!(|i| _mm256_fmadd_ps(y[i], r[i], cv));
+    }
+    y = map2!(|i| _mm256_fmadd_ps(y[i], r[i], one));
     let s63 = _mm256_set1_ps(f32::from_bits(64 << 23));
-    let (e0, e1) = (
-        _mm256_mul_ps(
-            _mm256_mul_ps(y0, _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_castps_si256(z0)))),
-            s63,
-        ),
-        _mm256_mul_ps(
-            _mm256_mul_ps(y1, _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_castps_si256(z1)))),
-            s63,
-        ),
-    );
-    let (d0, d1) = (_mm256_add_ps(one, e0), _mm256_add_ps(one, e1));
-    let (num0, num1) =
-        (_mm256_blendv_ps(x0, _mm256_mul_ps(x0, e0), x0), _mm256_blendv_ps(x1, _mm256_mul_ps(x1, e1), x1));
-    [_mm256_div_ps(num0, d0), _mm256_div_ps(num1, d1)]
+    let e = map2!(|i| _mm256_mul_ps(
+        _mm256_mul_ps(y[i], _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_castps_si256(z[i])))),
+        s63
+    ));
+    map2!(|i| _mm256_div_ps(
+        _mm256_blendv_ps(x[i], _mm256_mul_ps(x[i], e[i]), x[i]),
+        _mm256_add_ps(one, e[i])
+    ))
 }
 
 macro_rules! dispatch_x86_wasm {

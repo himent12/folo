@@ -22,10 +22,10 @@ fn sparse_geo_bias_wgsl_is_portable_and_clean() {
             );
             let banned = &["select(0.0, ld_w2(", "select(0.0, ld_grad("];
             assert_clean_portable_wgsl(&SPARSE_GEO_BIAS_BWD_BOXES, sb.clone(), w1f || gf, banned);
-            for h_wide in [false, true] {
+            for hw in [false, true] {
                 assert_clean_portable_wgsl(
                     &SPARSE_GEO_BIAS_BWD_PARAMS_PART,
-                    sb.clone().bool("H_WIDE", h_wide),
+                    sb.clone().bool("H_WIDE", hw),
                     w1f || gf,
                     banned,
                 );
@@ -39,7 +39,7 @@ fn sparse_geo_bias_wgsl_is_portable_and_clean() {
         (false, false, true),
         (true, false, true),
     ] {
-        for &f16_on in &[false, true] {
+        for f16_on in [false, true] {
             let sr = spec_f16_flags(
                 Spec::new().bool("NEED_W1", nw1).bool("NEED_B1", nb1).bool("NEED_W2", nw2),
                 &[("W1_F16", nw1 && f16_on), ("B1_F16", nb1 && f16_on), ("W2_F16", nw2 && f16_on)],
@@ -58,103 +58,52 @@ fn cpu_ref(
     grad_out: &[f32],
     [b, n, h_geo, heads]: [usize; 4],
 ) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
-    let mut out = vec![0.0f32; b * heads * n * n];
-    let mut d_boxes = vec![0.0f64; b * n * 4];
-    let mut d_w1 = vec![0.0f64; h_geo * 5];
-    let mut d_b1 = vec![0.0f64; h_geo];
-    let mut d_w2 = vec![0.0f64; heads * h_geo];
-
-    let max_wa = |a: f64, b: f64| {
-        if a > b {
-            1.0
-        } else if a == b {
+    let (mut out, mut d_boxes) = (vec![0.0f32; b * heads * n * n], vec![0.0f64; b * n * 4]);
+    let (mut d_w1, mut d_b1, mut d_w2) =
+        (vec![0.0f64; h_geo * 5], vec![0.0f64; h_geo], vec![0.0f64; heads * h_geo]);
+    let cmp_w = |a: f64, b: f64, max: bool| {
+        if a == b {
             0.5
+        } else if (a > b) == max {
+            1.0
         } else {
             0.0
         }
     };
-    let min_wa = |a: f64, b: f64| {
-        if a < b {
-            1.0
-        } else if a == b {
-            0.5
-        } else {
-            0.0
-        }
+    let box4 = |off: usize| {
+        let [x1, y1, x2, y2] = std::array::from_fn(|k| f64::from(boxes[off + k]));
+        let (dx, dy) = (x2 - x1, y2 - y1);
+        let (bw, bh) = (dx.max(1e-3), dy.max(1e-3));
+        ([x1, y1, x2, y2], (0.5 * (x1 + x2), 0.5 * (y1 + y2)), (dx, dy), (bw, bh), bw * bh)
     };
-
     for bi in 0..b {
         for i in 0..n {
             let off_i = (bi * n + i) * 4;
-            let (x1i, y1i, x2i, y2i) = (
-                f64::from(boxes[off_i]),
-                f64::from(boxes[off_i + 1]),
-                f64::from(boxes[off_i + 2]),
-                f64::from(boxes[off_i + 3]),
-            );
-            let (cxi, cyi) = (0.5 * (x1i + x2i), 0.5 * (y1i + y2i));
-            let (dxi_b, dyi_b) = (x2i - x1i, y2i - y1i);
-            let (bwi, bhi) = (dxi_b.max(1e-3), dyi_b.max(1e-3));
-            let areai = bwi * bhi;
-
+            let ([x1i, y1i, x2i, y2i], (cxi, cyi), (dxi_b, dyi_b), (bwi, bhi), areai) = box4(off_i);
             for j in 0..n {
                 let off_j = (bi * n + j) * 4;
-                let (x1j, y1j, x2j, y2j) = (
-                    f64::from(boxes[off_j]),
-                    f64::from(boxes[off_j + 1]),
-                    f64::from(boxes[off_j + 2]),
-                    f64::from(boxes[off_j + 3]),
-                );
-                let (cxj, cyj) = (0.5 * (x1j + x2j), 0.5 * (y1j + y2j));
-                let (dxj_b, dyj_b) = (x2j - x1j, y2j - y1j);
-                let (bwj, bhj) = (dxj_b.max(1e-3), dyj_b.max(1e-3));
-                let areaj = bwj * bhj;
-
+                let ([x1j, y1j, x2j, y2j], (cxj, cyj), (dxj_b, dyj_b), (bwj, bhj), areaj) = box4(off_j);
                 let (dcx, dcy) = (cxi - cxj, cyi - cyj);
-                let abs_dx = (dcx * dcx + 1e-6).sqrt();
-                let abs_dy = (dcy * dcy + 1e-6).sqrt();
-                let t0 = abs_dx / bwi + 1e-3;
-                let t1 = abs_dy / bhi + 1e-3;
-                let rw_raw = bwj / bwi;
-                let rh_raw = bhj / bhi;
-                let rw = rw_raw.clamp(1e-4, 1e4);
-                let rh = rh_raw.clamp(1e-4, 1e4);
-
-                let ix1 = x1i.max(x1j);
-                let iy1 = y1i.max(y1j);
-                let ix2 = x2i.min(x2j);
-                let iy2 = y2i.min(y2j);
-                let iw_raw = ix2 - ix1;
-                let ih_raw = iy2 - iy1;
-                let iw = iw_raw.max(0.0);
-                let ih = ih_raw.max(0.0);
+                let (abs_dx, abs_dy) = ((dcx * dcx + 1e-6).sqrt(), (dcy * dcy + 1e-6).sqrt());
+                let (t0, t1, rw_raw, rh_raw) =
+                    (abs_dx / bwi + 1e-3, abs_dy / bhi + 1e-3, bwj / bwi, bhj / bhi);
+                let (iw_raw, ih_raw) = (x2i.min(x2j) - x1i.max(x1j), y2i.min(y2j) - y1i.max(y1j));
+                let (iw, ih) = (iw_raw.max(0.0), ih_raw.max(0.0));
                 let inter = iw * ih;
-                let union_raw = areai + areaj - inter;
-                let union_v = union_raw.max(1e-6);
+                let (union_raw, union_v) = (areai + areaj - inter, (areai + areaj - inter).max(1e-6));
                 let iou = inter / union_v;
-                let r = [t0.ln(), t1.ln(), rw.ln(), rh.ln(), iou];
-
-                let mut a = vec![0.0f64; h_geo];
-                let mut dsilu = vec![0.0f64; h_geo];
+                let r = [t0.ln(), t1.ln(), rw_raw.clamp(1e-4, 1e4).ln(), rh_raw.clamp(1e-4, 1e4).ln(), iou];
+                let (mut a, mut dsilu) = (vec![0.0f64; h_geo], vec![0.0f64; h_geo]);
                 for h in 0..h_geo {
-                    let mut u = f64::from(b1[h]);
-                    for k in 0..5 {
-                        u += f64::from(w1[h * 5 + k]) * r[k];
-                    }
+                    let u = f64::from(b1[h]) + (0..5).map(|k| f64::from(w1[h * 5 + k]) * r[k]).sum::<f64>();
                     let sig = 1.0 / (1.0 + (-u).exp());
-                    a[h] = u * sig;
-                    dsilu[h] = sig + u * sig * (1.0 - sig);
+                    (a[h], dsilu[h]) = (u * sig, sig + u * sig * (1.0 - sig));
                 }
-
-                let mut dr = [0.0f64; 5];
                 for p in 0..heads {
-                    let mut y = 0.0f64;
-                    for h in 0..h_geo {
-                        y += f64::from(w2[p * h_geo + h]) * a[h];
-                    }
-                    let oi = ((bi * heads + p) * n + i) * n + j;
-                    out[oi] = y as f32;
+                    out[((bi * heads + p) * n + i) * n + j] =
+                        (0..h_geo).map(|h| f64::from(w2[p * h_geo + h]) * a[h]).sum::<f64>() as f32;
                 }
+                let mut dr = [0.0f64; 5];
                 for h in 0..h_geo {
                     let mut da = 0.0f64;
                     for p in 0..heads {
@@ -169,90 +118,88 @@ fn cpu_ref(
                         dr[k] += du * f64::from(w1[h * 5 + k]);
                     }
                 }
-
-                let dt0 = dr[0] / t0;
-                let dt1 = dr[1] / t1;
-                let d_dcx = dt0 * dcx / (bwi * abs_dx);
-                let d_dcy = dt1 * dcy / (bhi * abs_dy);
-                let mut dbwi = -dt0 * abs_dx / (bwi * bwi);
-                let mut dbhi = -dt1 * abs_dy / (bhi * bhi);
-                let mut dbwj = 0.0f64;
-                let mut dbhj = 0.0f64;
+                let (dt0, dt1) = (dr[0] / t0, dr[1] / t1);
+                let (d_dcx, d_dcy) = (dt0 * dcx / (bwi * abs_dx), dt1 * dcy / (bhi * abs_dy));
+                let (mut dbwi, mut dbhi, mut dbwj, mut dbhj) =
+                    (-dt0 * abs_dx / (bwi * bwi), -dt1 * abs_dy / (bhi * bhi), 0.0, 0.0);
                 if (1e-4..=1e4).contains(&rw_raw) {
-                    dbwi -= dr[2] / bwi;
-                    dbwj += dr[2] / bwj;
+                    (dbwi, dbwj) = (dbwi - dr[2] / bwi, dbwj + dr[2] / bwj);
                 }
                 if (1e-4..=1e4).contains(&rh_raw) {
-                    dbhi -= dr[3] / bhi;
-                    dbhj += dr[3] / bhj;
+                    (dbhi, dbhj) = (dbhi - dr[3] / bhi, dbhj + dr[3] / bhj);
                 }
-                let d_union = -dr[4] * iou / union_v;
-                let d_union_raw = if union_raw >= 1e-6 { d_union } else { 0.0 };
+                let d_union_raw = if union_raw >= 1e-6 { -dr[4] * iou / union_v } else { 0.0 };
                 let d_inter = dr[4] / union_v - d_union_raw;
-                dbwi += d_union_raw * bhi;
-                dbhi += d_union_raw * bwi;
-                dbwj += d_union_raw * bhj;
-                dbhj += d_union_raw * bwj;
-                let d_iw_raw = if iw_raw > 0.0 { d_inter * ih } else { 0.0 };
-                let d_ih_raw = if ih_raw > 0.0 { d_inter * iw } else { 0.0 };
-                let wx1 = max_wa(x1i, x1j);
-                let wy1 = max_wa(y1i, y1j);
-                let wx2 = min_wa(x2i, x2j);
-                let wy2 = min_wa(y2i, y2j);
-                let ddxi = if dxi_b >= 1e-3 { dbwi } else { 0.0 };
-                let ddyi = if dyi_b >= 1e-3 { dbhi } else { 0.0 };
-                let ddxj = if dxj_b >= 1e-3 { dbwj } else { 0.0 };
-                let ddyj = if dyj_b >= 1e-3 { dbhj } else { 0.0 };
-                d_boxes[off_i] += 0.5 * d_dcx - ddxi - d_iw_raw * wx1;
-                d_boxes[off_i + 1] += 0.5 * d_dcy - ddyi - d_ih_raw * wy1;
-                d_boxes[off_i + 2] += 0.5 * d_dcx + ddxi + d_iw_raw * wx2;
-                d_boxes[off_i + 3] += 0.5 * d_dcy + ddyi + d_ih_raw * wy2;
-                d_boxes[off_j] += -0.5 * d_dcx - ddxj - d_iw_raw * (1.0 - wx1);
-                d_boxes[off_j + 1] += -0.5 * d_dcy - ddyj - d_ih_raw * (1.0 - wy1);
-                d_boxes[off_j + 2] += -0.5 * d_dcx + ddxj + d_iw_raw * (1.0 - wx2);
-                d_boxes[off_j + 3] += -0.5 * d_dcy + ddyj + d_ih_raw * (1.0 - wy2);
+                (dbwi, dbhi, dbwj, dbhj) = (
+                    dbwi + d_union_raw * bhi,
+                    dbhi + d_union_raw * bwi,
+                    dbwj + d_union_raw * bhj,
+                    dbhj + d_union_raw * bwj,
+                );
+                let (d_iw_raw, d_ih_raw) = (
+                    if iw_raw > 0.0 { d_inter * ih } else { 0.0 },
+                    if ih_raw > 0.0 { d_inter * iw } else { 0.0 },
+                );
+                let (wx1, wy1, wx2, wy2) = (
+                    cmp_w(x1i, x1j, true),
+                    cmp_w(y1i, y1j, true),
+                    cmp_w(x2i, x2j, false),
+                    cmp_w(y2i, y2j, false),
+                );
+                let (ddxi, ddyi, ddxj, ddyj) = (
+                    if dxi_b >= 1e-3 { dbwi } else { 0.0 },
+                    if dyi_b >= 1e-3 { dbhi } else { 0.0 },
+                    if dxj_b >= 1e-3 { dbwj } else { 0.0 },
+                    if dyj_b >= 1e-3 { dbhj } else { 0.0 },
+                );
+                for (k, dv) in [
+                    (0, 0.5 * d_dcx - ddxi - d_iw_raw * wx1),
+                    (1, 0.5 * d_dcy - ddyi - d_ih_raw * wy1),
+                    (2, 0.5 * d_dcx + ddxi + d_iw_raw * wx2),
+                    (3, 0.5 * d_dcy + ddyi + d_ih_raw * wy2),
+                ] {
+                    d_boxes[off_i + k] += dv;
+                }
+                for (k, dv) in [
+                    (0, -0.5 * d_dcx - ddxj - d_iw_raw * (1.0 - wx1)),
+                    (1, -0.5 * d_dcy - ddyj - d_ih_raw * (1.0 - wy1)),
+                    (2, -0.5 * d_dcx + ddxj + d_iw_raw * (1.0 - wx2)),
+                    (3, -0.5 * d_dcy + ddyj + d_ih_raw * (1.0 - wy2)),
+                ] {
+                    d_boxes[off_j + k] += dv;
+                }
             }
         }
     }
-    (
-        out,
-        d_boxes.into_iter().map(|v| v as f32).collect(),
-        d_w1.into_iter().map(|v| v as f32).collect(),
-        d_b1.into_iter().map(|v| v as f32).collect(),
-        d_w2.into_iter().map(|v| v as f32).collect(),
-    )
+    let f32s = |v: Vec<f64>| v.into_iter().map(|x| x as f32).collect();
+    (out, f32s(d_boxes), f32s(d_w1), f32s(d_b1), f32s(d_w2))
 }
 
 #[test]
 fn sparse_geo_bias_raw_kernels_match_cpu_f32_and_f16() {
-    let Some(ctx) = ctx() else { return };
-    if ctx.caps().max_storage_buffers < 6 {
-        return;
-    }
+    let Some(ctx) = ctx().filter(|c| c.caps().max_storage_buffers >= 6) else { return };
     let mut rng = Rng::seed(7101);
     for &(b, n, h_geo, heads) in &[
-        (1usize, 1usize, 16usize, 2usize), // N=1 singleton, heads=2 tail
-        (2, 11, 16, 3),                    // P_MODE=0 odd heads=3 tail
-        (2, 13, 16, 4),                    // P_MODE=0, H<=16
-        (2, 37, 16, 6),                    // P_MODE=1, heads=6 tail, crosses 32-col tile boundary
-        (1, 19, 24, 11),                   // P_MODE=2, odd heads=11 tail, H_WIDE=true
-        (1, 9, 32, 32),                    // max H=32, max heads=32
+        (1usize, 1usize, 16usize, 2usize),
+        (2, 11, 16, 3),
+        (2, 13, 16, 4),
+        (2, 37, 16, 6),
+        (1, 19, 24, 11),
+        (1, 9, 32, 32),
     ] {
         let mut boxes = Vec::with_capacity(b * n * 4);
         for k in 0..b * n {
-            let (x1, y1, x2, y2) = match k % 7 {
-                0 => (0.0, 0.0, 0.0, 0.0),         // zero-size degenerate
-                1 => (40.0, 30.0, 35.0, 28.0),     // inverted box (clamped bw/bh=1e-3)
-                2 => (10.0, 10.0, 50.0, 50.0),     // tied edge candidate
-                3 => (10.0, 10.0, 50.0, 50.0),     // exact duplicate box
-                4 => (200.0, 200.0, 240.0, 260.0), // disjoint box
+            let b4 = match k % 7 {
+                0 => [0.0; 4],
+                1 => [40.0, 30.0, 35.0, 28.0],
+                2 | 3 => [10.0, 10.0, 50.0, 50.0],
+                4 => [200.0, 200.0, 240.0, 260.0],
                 _ => {
-                    let x1 = rng.uniform(0.0, 100.0);
-                    let y1 = rng.uniform(0.0, 100.0);
-                    (x1, y1, x1 + rng.uniform(2.0, 80.0), y1 + rng.uniform(2.0, 80.0))
+                    let (x1, y1) = (rng.uniform(0.0, 100.0), rng.uniform(0.0, 100.0));
+                    [x1, y1, x1 + rng.uniform(2.0, 80.0), y1 + rng.uniform(2.0, 80.0)]
                 }
             };
-            boxes.extend_from_slice(&[x1, y1, x2, y2]);
+            boxes.extend_from_slice(&b4);
         }
         let (w1, b1, w2, grad) = (
             unif_vec(&mut rng, h_geo * 5, -0.5, 0.5),
@@ -260,20 +207,15 @@ fn sparse_geo_bias_raw_kernels_match_cpu_f32_and_f16() {
             unif_vec(&mut rng, heads * h_geo, -0.4, 0.4),
             unif_vec(&mut rng, b * heads * n * n, -0.5, 0.5),
         );
-        let dims = [b, n, h_geo, heads];
-        let bb = upload_pod(&ctx, &boxes);
+        let (dims, bb) = ([b, n, h_geo, heads], upload_pod(&ctx, &boxes));
         let (out_b, dbox_b) = (alloc_f32(&ctx, b * heads * n * n), alloc_f32(&ctx, boxes.len()));
         let dts: &[DType] =
             if ctx.caps().shader_f16 && heads <= 12 { &[DType::F32, DType::F16] } else { &[DType::F32] };
         let tag = format!("b={b} n={n} h={h_geo} p={heads}");
-
         for &dt in dts {
-            let (w1r, b1r, w2r, gr) = if dt == DType::F16 {
-                (f16_round(&w1), f16_round(&b1), f16_round(&w2), f16_round(&grad))
-            } else {
-                (w1.clone(), b1.clone(), w2.clone(), grad.clone())
-            };
-            let (w_out, w_db, w_dw1, w_db1, w_dw2) = cpu_ref(&boxes, &w1r, &b1r, &w2r, &gr, dims);
+            let rnd = |v: &[f32]| if dt == DType::F16 { f16_round(v) } else { v.to_vec() };
+            let (w_out, w_db, w_dw1, w_db1, w_dw2) =
+                cpu_ref(&boxes, &rnd(&w1), &rnd(&b1), &rnd(&w2), &rnd(&grad), dims);
             let (w1b, b1b, w2b, gb) = (
                 upload_dtype(&ctx, &w1, dt),
                 upload_dtype(&ctx, &b1, dt),
@@ -282,7 +224,6 @@ fn sparse_geo_bias_raw_kernels_match_cpu_f32_and_f16() {
             );
             let (dw1_b, db1_b, dw2_b) =
                 (alloc_dt(&ctx, w1.len(), dt), alloc_dt(&ctx, b1.len(), dt), alloc_dt(&ctx, w2.len(), dt));
-
             sparse_geo_bias_fwd(&ctx, bb.raw(), w1b.raw(), b1b.raw(), w2b.raw(), out_b.raw(), dims, [dt; 3])
                 .unwrap();
             sparse_geo_bias_bwd_boxes(
@@ -311,7 +252,6 @@ fn sparse_geo_bias_raw_kernels_match_cpu_f32_and_f16() {
                 [dt; 4],
             )
             .unwrap();
-
             let pfx = format!("{tag} {dt:?}");
             assert_close_slice(
                 &read_pod(&ctx, out_b.raw(), w_out.len()),
@@ -325,22 +265,22 @@ fn sparse_geo_bias_raw_kernels_match_cpu_f32_and_f16() {
                 ..=2e-4,
                 &format!("{pfx} d_boxes"),
             );
-            for (buf, want, f32_tol, lbl) in [
+            for (buf, want, tol, lbl) in [
                 (dw1_b.raw(), &w_dw1[..], 2e-3f32, "d_w1"),
                 (db1_b.raw(), &w_db1[..], 1e-3, "d_b1"),
                 (dw2_b.raw(), &w_dw2[..], 2e-3, "d_w2"),
             ] {
                 let got = read_dtype(&ctx, buf, want.len(), dt);
                 if dt == DType::F16 {
-                    assert!(got.iter().all(|v| v.is_finite()), "{pfx} {lbl}: non-finite GPU grad");
-                    assert!(want.iter().all(|v| v.is_finite()), "{pfx} {lbl}: non-finite CPU grad");
+                    assert!(
+                        got.iter().all(|v| v.is_finite()) && want.iter().all(|v| v.is_finite()),
+                        "{pfx} {lbl}: non-finite"
+                    );
                     crate::tests::assert_close(&got, want, 2e-2, 2e-3, &format!("{pfx} {lbl}"));
                 } else {
-                    assert_close_slice(&got, want, ..=f32_tol, &format!("{pfx} {lbl}"));
+                    assert_close_slice(&got, want, ..=tol, &format!("{pfx} {lbl}"));
                 }
             }
-
-            // Verify every partial parameter-grad subset binds distinct writable buffers with zero aliasing.
             if dt == DType::F32 && heads == 6 {
                 for &(nw1, nb1, nw2) in &[
                     (true, false, false),
@@ -386,14 +326,9 @@ fn sparse_geo_bias_raw_kernels_match_cpu_f32_and_f16() {
 
 #[test]
 fn sparse_geo_bias_raw_kernels_validate_aliasing_bounds_and_empty() {
-    let Some(ctx) = ctx() else { return };
-    if ctx.caps().max_storage_buffers < 6 {
-        return;
-    }
-    let [a, b, c, d, e, f, g] = [(); 7].map(|()| ctx.alloc(1024).unwrap());
-    let (a, b, c, d, e, f, g) = (a.raw(), b.raw(), c.raw(), d.raw(), e.raw(), f.raw(), g.raw());
-
-    // Out-of-bounds h_geo / heads and writable output aliasing rejected.
+    let Some(ctx) = ctx().filter(|c| c.caps().max_storage_buffers >= 6) else { return };
+    let bufs = [(); 7].map(|()| ctx.alloc(1024).unwrap());
+    let [a, b, c, d, e, f, g] = bufs.each_ref().map(|x| x.raw());
     for (out, dims) in [(e, [1, 2, 0, 2]), (e, [1, 2, 33, 2]), (e, [1, 2, 16, 33]), (a, [1, 2, 4, 2])] {
         assert!(matches!(
             sparse_geo_bias_fwd(&ctx, a, b, c, d, out, dims, [DType::F32; 3]),
@@ -420,10 +355,7 @@ fn sparse_geo_bias_raw_kernels_validate_aliasing_bounds_and_empty() {
         ),
         Err(GpuError::Shape(_))
     ));
-
-    // Zero-dim N=0 clears requested param outputs cleanly.
-    let init = upload_pod(&ctx, &[1.5f32; 20]);
-    let z = [2, 0, 4, 2];
+    let (init, z) = (upload_pod(&ctx, &[1.5f32; 20]), [2, 0, 4, 2]);
     sparse_geo_bias_fwd(&ctx, a, b, c, d, e, z, [DType::F32; 3]).unwrap();
     sparse_geo_bias_bwd_boxes(&ctx, a, b, c, d, e, f, z, [DType::F32; 4]).unwrap();
     sparse_geo_bias_bwd_params(&ctx, a, b, c, d, e, Some(init.raw()), Some(f), Some(g), z, [DType::F32; 4])

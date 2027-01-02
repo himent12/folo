@@ -12,7 +12,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use super::check_buf;
 use crate::DType;
 use crate::context::GpuContext;
-use crate::error::{GpuError, Result, shape_err};
+use crate::error::{GpuError, Result};
 use crate::pipeline::{KernelDef, Params, Spec, SpecVal};
 
 pub use norm::{
@@ -182,30 +182,26 @@ pub(crate) fn many_def_for(name: &str, spec: &Spec) -> Option<&'static KernelDef
 
 /// Validates recorded kernel-list specs for the new optimizer/norm kernels (`kernels::bounds::precompilable`).
 pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
-    let opt_bools = |ks: &[&str]| ks.iter().all(|k| matches!(spec.get(k), None | Some(SpecVal::Bool(_))));
-    let req_bools = |ks: &[&str]| ks.iter().all(|k| matches!(spec.get(k), Some(SpecVal::Bool(_))));
-    let u32_in =
-        |k: &str, lo: u32, hi: u32| matches!(spec.get(k), Some(SpecVal::U32(v)) if (lo..=hi).contains(&v));
+    let opt_b = |ks: &[&str]| ks.iter().all(|k| matches!(spec.get(k), None | Some(SpecVal::Bool(_))));
+    let req_b = |ks: &[&str]| ks.iter().all(|k| matches!(spec.get(k), Some(SpecVal::Bool(_))));
+    let u32_in = |k, lo, hi| matches!(spec.get(k), Some(SpecVal::U32(v)) if (lo..=hi).contains(&v));
     match name {
         "optim_many_hetero" => {
-            if spec.is_f16()
-                || spec.is_subgroups()
-                || !req_bools(&["VEC4"])
-                || !opt_bools(&["PER_BC2", "NESTEROV"])
-            {
+            if spec.is_f16() || spec.is_subgroups() || !req_b(&["VEC4"]) || !opt_b(&["PER_BC2", "NESTEROV"]) {
                 return false;
             }
-            let Some(SpecVal::U32(mode)) = spec.get("MODE") else { return false };
-            let Some(SpecVal::U32(ns)) = spec.get("NS") else { return false };
-            let Some(SpecVal::U32(j)) = spec.get("J") else { return false };
-            let per_bc2 = spec.get_bool("PER_BC2");
+            let (Some(SpecVal::U32(mode)), Some(SpecVal::U32(ns)), Some(SpecVal::U32(j))) =
+                (spec.get("MODE"), spec.get("NS"), spec.get("J"))
+            else {
+                return false;
+            };
+            let cap = if spec.get_bool("PER_BC2") { HETERO_ADAMW_PER_BC2_MAX_J } else { HETERO_ADAMW_MAX_J };
             match mode {
                 2 => {
-                    let cap = if per_bc2 { HETERO_ADAMW_PER_BC2_MAX_J } else { HETERO_ADAMW_MAX_J } as u32;
                     ns == 2
-                        && req_bools(&["PER_BC2"])
+                        && req_b(&["PER_BC2"])
                         && spec.get("NESTEROV").is_none()
-                        && (1..=cap).contains(&j)
+                        && (1..=cap as u32).contains(&j)
                 }
                 0 | 4 | 6 => {
                     ns == 0
@@ -216,21 +212,18 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
                 1 | 5 | 7 => {
                     ns == 1
                         && spec.get("PER_BC2").is_none()
-                        && req_bools(&["NESTEROV"])
+                        && req_b(&["NESTEROV"])
                         && (1..=HETERO_SGD_MAX_J as u32).contains(&j)
                 }
                 _ => false,
             }
         }
         "ema_update_many" => {
-            !spec.is_f16()
-                && !spec.is_subgroups()
-                && opt_bools(&["VEC4"])
-                && u32_in("J", 1, EMA_MAX_PAIRS as u32)
+            !spec.is_f16() && !spec.is_subgroups() && opt_b(&["VEC4"]) && u32_in("J", 1, EMA_MAX_PAIRS as u32)
         }
         "unscale_check_and_norm_many" => {
             !spec.is_f16()
-                && opt_bools(&["WRITE_UNSCALED", "HAS_FLAG", "VEC4"])
+                && opt_b(&["WRITE_UNSCALED", "HAS_FLAG", "VEC4"])
                 && u32_in("J", 1, MAX_PACK as u32)
         }
         "norm_scaled_part" | "norm_scaled_clip" => !spec.is_f16(),
@@ -241,7 +234,6 @@ pub(crate) fn precompilable(name: &str, spec: &Spec) -> bool {
 pub(super) fn storage_slots(ctx: &GpuContext) -> usize {
     crate::backend::ctx_storage_slots(ctx) as usize
 }
-
 pub(super) fn vty(vec4: bool) -> &'static str {
     if vec4 { "vec4<f32>" } else { "f32" }
 }
@@ -273,8 +265,7 @@ pub(super) fn emit_optim_pgs(s: &mut String, j: usize, ns: u32, p_acc: &str, s_a
     for t in 0..j {
         let _ = writeln!(
             s,
-            "@group(0) @binding({b}) var<storage, {p_acc}> P{t}: array<{ty}>;\n\
-             @group(0) @binding({}) var<storage, read> G{t}: array<{ty}>;",
+            "@group(0) @binding({b}) var<storage, {p_acc}> P{t}: array<{ty}>; @group(0) @binding({}) var<storage, read> G{t}: array<{ty}>;",
             b + 1
         );
         b += 2;
@@ -311,12 +302,7 @@ pub(super) fn emit_packed_main_hdr(
 ) {
     let _ = write!(
         s,
-        "@compute @workgroup_size({wg})\n\
-         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, \
-         @builtin(local_invocation_index) lid: u32{extra}) {{\n\
-         {pre_w}  let w = wid.y * nwg.x + wid.x;\n\
-         \x20 if (w >= pu(0u)) {{ return; }}\n\
-         \x20 var j = 0u;\n"
+        "@compute @workgroup_size({wg}) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) lid: u32{extra}) {{\n{pre_w}  let w = wid.y * nwg.x + wid.x; if (w >= pu(0u)) {{ return; }} var j = 0u;\n"
     );
     emit_bsearch_j(s, 0, j, start_word);
 }
@@ -337,13 +323,10 @@ pub(super) fn emit_packed_switch(s: &mut String, j: usize, wg: u32, case_body: i
 }
 
 pub(super) fn emit_many_hdr(s: &mut String, j: usize, wg: u32, extra: &str, guard_w: Option<u32>) {
-    let guard = guard_w.map_or(String::new(), |u| format!("  if (w >= pu({u}u)) {{ return; }}\n"));
+    let guard = guard_w.map_or(String::new(), |u| format!(" if (w >= pu({u}u)) {{ return; }}"));
     let _ = write!(
         s,
-        "@compute @workgroup_size({wg})\n\
-         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, \
-         @builtin(local_invocation_index) lid: u32{extra}) {{\n\
-         \x20 let w = wid.y * nwg.x + wid.x;\n{guard}  var j = 0u;\n"
+        "@compute @workgroup_size({wg}) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_index) lid: u32{extra}) {{\n  let w = wid.y * nwg.x + wid.x;{guard} var j = 0u;\n"
     );
     for t in 1..j {
         let _ = writeln!(s, "  if (w >= pu({}u)) {{ j = {t}u; }}", 16 + t);
@@ -368,14 +351,20 @@ pub(super) fn many_switch(
     s.push_str("  default: {}\n  }\n");
 }
 
-pub(super) fn many_params_wg(mut p: Params, ns: &[usize], wg: u64) -> Result<(Params, u64)> {
-    let (mut start, mut starts) = (0u64, [0u32; MANY]);
-    for (i, &n) in ns.iter().enumerate() {
-        starts[i] = u32::try_from(start).map_err(|_| GpuError::Limit("too many elements".into()))?;
+fn fill_wg_starts(starts: &mut [u32], units: &[usize], wg: u64) -> Result<u64> {
+    let mut start = 0u64;
+    for (s, &u) in starts.iter_mut().zip(units) {
+        *s = u32::try_from(start).map_err(|_| GpuError::Limit("too many elements".into()))?;
         start = start
-            .checked_add((n as u64).div_ceil(wg))
+            .checked_add((u as u64).div_ceil(wg))
             .ok_or_else(|| GpuError::Limit("workgroup count overflow".into()))?;
     }
+    Ok(start)
+}
+
+pub(super) fn many_params_wg(mut p: Params, ns: &[usize], wg: u64) -> Result<(Params, u64)> {
+    let mut starts = [0u32; MANY];
+    let start = fill_wg_starts(&mut starts, ns, wg)?;
     p = p.at(16);
     for &s in &starts[..ns.len()] {
         p = p.u(s);
@@ -390,13 +379,8 @@ pub(super) fn many_params_wg(mut p: Params, ns: &[usize], wg: u64) -> Result<(Pa
 /// Packs up to [`MAX_PACK`] tensors into the 64-word `Params` layout:
 /// `0 = total_wgs`, `1..4 = (w1, w2, w3)`, `4..4+J = start_wg[t]`, `34..34+J = units[t]`.
 pub(super) fn packed_params_wg(w1: u32, w2: u32, w3: u32, units: &[usize], wg: u64) -> Result<(Params, u64)> {
-    let (mut start, mut starts) = (0u64, [0u32; MAX_PACK]);
-    for (i, &u) in units.iter().enumerate() {
-        starts[i] = u32::try_from(start).map_err(|_| GpuError::Limit("too many elements".into()))?;
-        start = start
-            .checked_add((u as u64).div_ceil(wg))
-            .ok_or_else(|| GpuError::Limit("workgroup count overflow".into()))?;
-    }
+    let mut starts = [0u32; MAX_PACK];
+    let start = fill_wg_starts(&mut starts, units, wg)?;
     let total_u32 = u32::try_from(start).map_err(|_| GpuError::Limit("too many elements".into()))?;
     let mut p = Params::new().u(total_u32).u(w1).u(w2).u(w3);
     for &s in &starts[..units.len()] {
@@ -409,7 +393,7 @@ pub(super) fn packed_params_wg(w1: u32, w2: u32, w3: u32, units: &[usize], wg: u
     Ok((p, start))
 }
 
-pub(super) fn max_total_wgs(ctx: &GpuContext) -> u64 {
+pub(crate) fn max_total_wgs(ctx: &GpuContext) -> u64 {
     let max_wg = ctx.caps().max_workgroups_per_dim as u64;
     if max_wg > 65535 && max_wg < u32::MAX as u64 {
         (u32::MAX as u64 / max_wg) * max_wg
@@ -443,7 +427,7 @@ pub(super) fn check_f32_xs(xs: &[(&wgpu::Buffer, usize)], what: &str) -> Result<
 }
 
 /// Rejects duplicate writable bindings or read/write buffer aliasing across a single multi-buffer kernel call.
-pub(super) fn check_no_rw_alias<'a>(
+pub(crate) fn check_no_rw_alias<'a>(
     writes: impl IntoIterator<Item = &'a wgpu::Buffer>,
     reads: impl IntoIterator<Item = &'a wgpu::Buffer>,
     what: &str,
@@ -456,15 +440,14 @@ pub(super) fn check_no_rw_alias<'a>(
     let mut seen: HashMap<u64, Vec<&'a wgpu::Buffer>> = HashMap::new();
     for b in writes {
         let bucket = seen.entry(key_of(b)).or_default();
-        if bucket.contains(&b) {
-            return Err(shape_err(format!("{what}: duplicate writable buffer binding")));
-        }
+        shape_error_if!(bucket.contains(&b), format!("{what}: duplicate writable buffer binding"));
         bucket.push(b);
     }
     for r in reads {
-        if seen.get(&key_of(r)).is_some_and(|bucket| bucket.contains(&r)) {
-            return Err(shape_err(format!("{what}: writable buffer aliases a read buffer")));
-        }
+        shape_error_if!(
+            seen.get(&key_of(r)).is_some_and(|bucket| bucket.contains(&r)),
+            format!("{what}: writable buffer aliases a read buffer")
+        );
     }
     Ok(())
 }
@@ -595,47 +578,31 @@ mod tests {
         ] {
             assert_eq!(precompilable(name, &spec), want, "{name} {spec:?}");
         }
-        // Momentum modes {1, 5, 7} require `NESTEROV`.
         for mode in [1u32, 5, 7] {
             assert!(!precompilable("optim_many_hetero", &het(mode, 1, 4, true)));
             assert!(precompilable("optim_many_hetero", &het(mode, 1, 4, true).bool("NESTEROV", false)));
         }
-
-        // Verify generated WGSL never embeds const-evaluated non-finite bitcasts and keeps all
-        // barriers/subgroup ops in workgroup-uniform control flow (only the uniform `w >= pu(0u)` return).
         for sg in [false, true] {
-            for vec4 in [false, true] {
-                for write_unscaled in [false, true] {
-                    for has_flag in [false, true] {
-                        let s = Spec::new()
-                            .u32("J", 4)
-                            .bool("WRITE_UNSCALED", write_unscaled)
-                            .bool("HAS_FLAG", has_flag)
-                            .bool("VEC4", vec4)
-                            .subgroups(sg);
-                        let def = many_def_for("unscale_check_and_norm_many", &s).unwrap();
-                        if let crate::pipeline::Source::Generated(gen_fn) = def.source {
-                            let wgsl = gen_fn(&s);
-                            assert_no_const_nonfinite(&wgsl, "unscale_check_and_norm_many");
-                            let returns: Vec<_> = wgsl.match_indices("return;").collect();
-                            assert_eq!(
-                                returns.len(),
-                                1,
-                                "unscale_check_and_norm_many(sg={sg},v4={vec4}) must have only the uniform w>=pu(0u) return"
-                            );
-                            let sh_pos = wgsl.find("sh_max[").expect("sh_max reduction");
-                            assert!(
-                                returns[0].0 < sh_pos,
-                                "no early return allowed after reading non-uniform workgroup sh_max"
-                            );
-                        }
-                    }
-                }
+            for mask in 0..8u8 {
+                let (v4, wu, hf) = (mask & 1 != 0, mask & 2 != 0, mask & 4 != 0);
+                let s = Spec::new()
+                    .u32("J", 4)
+                    .bool("WRITE_UNSCALED", wu)
+                    .bool("HAS_FLAG", hf)
+                    .bool("VEC4", v4)
+                    .subgroups(sg);
+                let wgsl =
+                    crate::pipeline::render(many_def_for("unscale_check_and_norm_many", &s).unwrap(), &s);
+                assert_no_const_nonfinite(&wgsl, "unscale_check_and_norm_many");
+                let returns: Vec<_> = wgsl.match_indices("return;").collect();
+                assert_eq!(returns.len(), 1, "sg={sg} v4={v4}");
+                assert!(returns[0].0 < wgsl.find("sh_max[").expect("sh_max"));
             }
             for def in [&norm::NORM_SCALED_PART, &norm::NORM_SCALED_CLIP] {
-                if let crate::pipeline::Source::Generated(gen_fn) = def.source {
-                    assert_no_const_nonfinite(&gen_fn(&Spec::new().subgroups(sg)), def.name);
-                }
+                assert_no_const_nonfinite(
+                    &crate::pipeline::render(def, &Spec::new().subgroups(sg)),
+                    def.name,
+                );
             }
         }
     }
@@ -645,24 +612,19 @@ mod tests {
         for vec4 in [false, true] {
             let spec = Spec::new().u32("MODE", 2).u32("NS", 2).u32("J", 3).bool("VEC4", vec4);
             let word = if vec4 { "vec4<u32>" } else { "u32" };
-            for (def, per_bc2, directions) in [
+            for (def, per_bc2, dirs) in [
                 (&step::OPTIM, None, 1),
                 (step::many_def(2, 3), None, 3),
                 (step::many_hetero_def(2, 3), Some(false), 1),
                 (step::many_hetero_def(2, 3), Some(true), 1),
             ] {
-                let spec = per_bc2.map_or(spec.clone(), |on| spec.clone().bool("PER_BC2", on));
-                let wgsl = crate::pipeline::render(def, &spec);
+                let sp = per_bc2.map_or_else(|| spec.clone(), |on| spec.clone().bool("PER_BC2", on));
+                let wgsl = crate::pipeline::render(def, &sp);
                 let fixed: usize = ["m", "s0"]
                     .iter()
                     .map(|m| wgsl.matches(&format!("bitcast<{word}>({m} / (sqrt(")).count())
                     .sum();
-                assert_eq!(
-                    [fixed, wgsl.matches(" / (sqrt(").count()],
-                    [directions; 2],
-                    "{} {spec:?}",
-                    def.name
-                );
+                assert_eq!([fixed, wgsl.matches(" / (sqrt(").count()], [dirs; 2], "{} {sp:?}", def.name);
             }
         }
     }

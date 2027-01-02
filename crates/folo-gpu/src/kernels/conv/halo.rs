@@ -550,36 +550,38 @@ pub(super) mod tests {
                 );
                 if act == UnaryOp::Tanh && batch == 1 && c_in == 32 {
                     let mut x_edge = vec![0.0f32; c_in * SIDE * SIDE];
-                    x_edge[0] = f32::NAN;
-                    x_edge[4] = f32::INFINITY;
-                    x_edge[8] = f32::NEG_INFINITY;
+                    (x_edge[0], x_edge[4], x_edge[8]) = (f32::NAN, f32::INFINITY, f32::NEG_INFINITY);
                     let mut w_edge = vec![0.0f32; 3 * c_in * 9];
                     for m in 0..3 {
-                        w_edge[m * c_in * 9 + 4] = 1.0; // identity center tap on channel 0
+                        w_edge[m * c_in * 9 + 4] = 1.0;
                     }
-                    let gx_edge = upload_tensor(&ctx, &x_edge, dtype);
-                    let gw_edge = upload_tensor(&ctx, &w_edge, dtype);
-                    let gb_zero = upload_tensor(&ctx, &[0.0f32; 3], dtype);
-                    let gy_edge = upload_tensor(&ctx, &vec![0.0f32; 3 * SIDE * SIDE], dtype);
+                    let (gx_e, gw_e, gb_z, gy_e) = (
+                        upload_tensor(&ctx, &x_edge, dtype),
+                        upload_tensor(&ctx, &w_edge, dtype),
+                        upload_tensor(&ctx, &[0.0f32; 3], dtype),
+                        upload_tensor(&ctx, &vec![0.0f32; 3 * SIDE * SIDE], dtype),
+                    );
+                    let at0 = ConvInput { offset: 0, n_stride: 0 };
                     let names = trace_names(&ctx, || {
                         conv2d_input(
                             &ctx,
                             &d,
-                            (gx_edge.raw(), ConvInput { offset: 0, n_stride: 0 }),
-                            gw_edge.raw(),
-                            Some(gb_zero.raw()),
-                            gy_edge.raw(),
+                            (gx_e.raw(), at0),
+                            gw_e.raw(),
+                            Some(gb_z.raw()),
+                            gy_e.raw(),
                             None,
                         )
                         .unwrap();
                     });
                     assert_eq!(names, [HALO_OUT3_TANH.name]);
-                    let out = gy_edge.to_vec().unwrap();
+                    let out = gy_e.to_vec().unwrap();
                     for m in 0..3 {
                         let base = m * SIDE * SIDE;
-                        assert!(out[base].is_nan(), "conv_halo_out3_tanh must preserve NaN ({dtype:?})");
-                        assert_eq!(out[base + 4], 1.0, "conv_halo_out3_tanh(+Inf) ({dtype:?})");
-                        assert_eq!(out[base + 8], -1.0, "conv_halo_out3_tanh(-Inf) ({dtype:?})");
+                        assert!(
+                            out[base].is_nan() && out[base + 4] == 1.0 && out[base + 8] == -1.0,
+                            "{dtype:?}"
+                        );
                     }
                 }
             }
@@ -589,40 +591,27 @@ pub(super) mod tests {
             && OUT3.smem_bytes() <= ctx.caps().max_workgroup_storage
         {
             let d = conv_desc((1, 32, SIDE, SIDE, 3, 1, sq(3, 1, 1)), UnaryOp::Tanh, DType::F16);
-            let gx = upload_tensor(&ctx, &draw(&mut rng, 32 * SIDE * SIDE, 0.1, DType::F16), DType::F16);
-            let gw = upload_tensor(&ctx, &draw(&mut rng, 3 * 32 * 9, 0.1, DType::F16), DType::F16);
-            let gb = upload_tensor(&ctx, &draw(&mut rng, 3, 0.1, DType::F16), DType::F16);
-            let gy_ref = upload_tensor(&ctx, &vec![0.0f32; 3 * SIDE * SIDE], DType::F16);
-            let gy_tc = upload_tensor(&ctx, &vec![0.0f32; 3 * SIDE * SIDE], DType::F16);
+            let up = |v: &[f32]| upload_tensor(&ctx, v, DType::F16);
+            let (gx, gw, gb) = (
+                up(&draw(&mut rng, 32 * SIDE * SIDE, 0.1, DType::F16)),
+                up(&draw(&mut rng, 3 * 32 * 9, 0.1, DType::F16)),
+                up(&draw(&mut rng, 3, 0.1, DType::F16)),
+            );
+            let (gy_ref, gy_tc) = (up(&vec![0.0; 3 * SIDE * SIDE]), up(&vec![0.0; 3 * SIDE * SIDE]));
+            let at0 = ConvInput { offset: 0, n_stride: 0 };
             let _ng = folo_core::no_grad();
-            conv2d_input(
-                &ctx,
-                &d,
-                (gx.raw(), ConvInput { offset: 0, n_stride: 0 }),
-                gw.raw(),
-                Some(gb.raw()),
-                gy_ref.raw(),
-                None,
-            )
-            .unwrap();
+            conv2d_input(&ctx, &d, (gx.raw(), at0), gw.raw(), Some(gb.raw()), gy_ref.raw(), None).unwrap();
             ctx.set_tensor_cores(true);
             let names = trace_names(&ctx, || {
-                conv2d_input(
-                    &ctx,
-                    &d,
-                    (gx.raw(), ConvInput { offset: 0, n_stride: 0 }),
-                    gw.raw(),
-                    Some(gb.raw()),
-                    gy_tc.raw(),
-                    None,
-                )
-                .unwrap();
+                conv2d_input(&ctx, &d, (gx.raw(), at0), gw.raw(), Some(gb.raw()), gy_tc.raw(), None).unwrap();
             });
             ctx.set_tensor_cores(false);
             assert_eq!(names, [HALO_OUT3_TANH.name]);
             let (got, want) = (gy_tc.to_vec().unwrap(), gy_ref.to_vec().unwrap());
-            assert!(got.iter().all(|v| v.is_finite()));
-            assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()));
+            assert!(
+                got.iter().all(|v| v.is_finite())
+                    && got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits())
+            );
         }
     }
 }

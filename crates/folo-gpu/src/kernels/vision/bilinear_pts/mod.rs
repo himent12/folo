@@ -18,7 +18,7 @@ mod shader;
 #[cfg(test)]
 mod tests;
 
-use super::fdr_mhc::{check_aligned_storage_fit, check_u32_len};
+use super::fdr_mhc::{check_aligned_fits, check_aligned_storage_fit, check_u32_len};
 use crate::DType;
 use crate::backend::{ctx_storage_limit, storage_fits_limit};
 use crate::context::GpuContext;
@@ -36,26 +36,18 @@ use shader::{
 
 /// Default upper bound on spatial hash buckets `R` per batch item for [`bilinear_pts_bwd_feat`].
 pub const BILINEAR_PTS_DEFAULT_BUCKETS: usize = 128;
-
-/// Maximum spatial size `HW` eligible for the zero-clear, register-accumulated `DIRECT` backward
-/// path (`R == HW`) under the default policy when its bitmap fits within [`DIRECT_EXTRA_MAX_BYTES`].
-/// Covers `SparseQueryRefiner` 640p `P5` (`20×20 = 400`) and `P4` (`40×40 = 1600`) as well as 800p
-/// `P5` (`25×25 = 625`).
 const BILINEAR_PTS_DIRECT_MAX_HW: usize = 2048;
 const DIRECT_EXTRA_MAX_BYTES: u64 = 16 << 20;
 
 /// Kernel definition for `bilinear_pts_fwd`.
 pub(in crate::kernels::vision) static BILINEAR_PTS_FWD: KernelDef =
     KernelDef::generated("bilinear_pts_fwd", &[R, R, R, RW], gen_bilinear_pts_fwd);
-
 /// Kernel definition for `bilinear_pts_bwd_coords`.
 pub(in crate::kernels::vision) static BILINEAR_PTS_BWD_COORDS: KernelDef =
     KernelDef::generated("bilinear_pts_bwd_coords", &[R, R, R, R, RW, RW], gen_bilinear_pts_bwd_coords);
-
 /// Kernel definition for `bilinear_pts_bwd_mark`.
 pub(in crate::kernels::vision) static BILINEAR_PTS_BWD_MARK: KernelDef =
     KernelDef::generated("bilinear_pts_bwd_mark", &[R, R, RW], gen_bilinear_pts_bwd_mark);
-
 /// Kernel definition for `bilinear_pts_bwd_accum`.
 pub(in crate::kernels::vision) static BILINEAR_PTS_BWD_ACCUM: KernelDef =
     KernelDef::generated("bilinear_pts_bwd_accum", &[R, R, R, R, RW], gen_bilinear_pts_bwd_accum);
@@ -73,21 +65,20 @@ pub fn bilinear_pts_bwd_buckets(
     if b == 0 || hw == 0 || m == 0 {
         return None;
     }
-    let cap_max = if max_buckets == 0 { BILINEAR_PTS_DEFAULT_BUCKETS } else { max_buckets };
-    let words4 = m.div_ceil(32).div_ceil(4);
-    let limit = ctx_storage_limit(ctx);
+    let (cap_max, words4, limit) = (
+        if max_buckets == 0 { BILINEAR_PTS_DEFAULT_BUCKETS } else { max_buckets },
+        m.div_ceil(32).div_ceil(4),
+        ctx_storage_limit(ctx),
+    );
     let try_fit = |r: usize| -> Option<(usize, usize, u64)> {
         let bm_words = b.checked_mul(words4)?.checked_mul(r)?.checked_mul(4)?;
-        if bm_words > u32::MAX as usize {
-            return None;
-        }
-        let bm_bytes = (bm_words as u64).checked_mul(4)?;
+        let bm_bytes = (bm_words <= u32::MAX as usize).then(|| (bm_words as u64).checked_mul(4))??;
         storage_fits_limit(limit, bm_bytes).then_some((r, bm_words, bm_bytes))
     };
     if hw <= cap_max
-        && let Some((r, bm_words, bm_bytes)) = try_fit(hw)
+        && let Some((r, w, by)) = try_fit(hw)
     {
-        return Some((r, true, bm_words, bm_bytes));
+        return Some((r, true, w, by));
     }
     if hw <= 1 {
         return None;
@@ -95,8 +86,8 @@ pub fn bilinear_pts_bwd_buckets(
     let cap = (hw - 1).min(cap_max);
     let mut r = 1usize << (usize::BITS - 1 - cap.leading_zeros());
     while r >= 1 {
-        if let Some((r, bm_words, bm_bytes)) = try_fit(r) {
-            return Some((r, false, bm_words, bm_bytes));
+        if let Some((r, w, by)) = try_fit(r) {
+            return Some((r, false, w, by));
         }
         r >>= 1;
     }
@@ -116,11 +107,10 @@ pub fn bilinear_pts_bwd_default_buckets(
 ) -> Option<(usize, bool, usize, u64)> {
     if hw > BILINEAR_PTS_DEFAULT_BUCKETS
         && hw <= BILINEAR_PTS_DIRECT_MAX_HW
-        && let Some((r, true, bm_words, bm_bytes)) =
-            bilinear_pts_bwd_buckets(ctx, b, hw, m, BILINEAR_PTS_DIRECT_MAX_HW)
-        && bm_bytes <= DIRECT_EXTRA_MAX_BYTES
+        && let Some((r, true, w, by)) = bilinear_pts_bwd_buckets(ctx, b, hw, m, BILINEAR_PTS_DIRECT_MAX_HW)
+        && by <= DIRECT_EXTRA_MAX_BYTES
     {
-        return Some((r, true, bm_words, bm_bytes));
+        return Some((r, true, w, by));
     }
     bilinear_pts_bwd_buckets(ctx, b, hw, m, BILINEAR_PTS_DEFAULT_BUCKETS)
 }
@@ -137,11 +127,8 @@ fn check_bilinear_dims(
         !stride.is_finite() || stride <= 0.0,
         format!("{op}: stride must be finite and > 0, got {stride}")
     );
-    let hw = prod(&[h, w])?;
-    let m = prod(&[k, pts])?;
-    let coord_elems = prod(&[b, m])?;
-    let feat_elems = prod(&[b, c, hw])?;
-    let out_elems = prod(&[b, k, c, pts])?;
+    let (hw, m) = (prod(&[h, w])?, prod(&[k, pts])?);
+    let (coord_elems, feat_elems, out_elems) = (prod(&[b, m])?, prod(&[b, c, hw])?, prod(&[b, k, c, pts])?);
     shape_error_if!(
         out_elems > 0 && hw == 0,
         format!("{op}: cannot sample non-empty output from empty spatial map {h}x{w}")
@@ -159,7 +146,7 @@ pub fn bilinear_pts_fwd(
     px: &wgpu::Buffer,
     py: &wgpu::Buffer,
     out: &wgpu::Buffer,
-    [b, c, h, w]: [usize; 4],
+    dims @ [_, c, h, w]: [usize; 4],
     k: usize,
     pts: usize,
     stride: f32,
@@ -168,21 +155,29 @@ pub fn bilinear_pts_fwd(
     const OP: &str = "bilinear_pts_fwd";
     check_storage_slots(ctx, 4, OP)?;
     check_dtypes(ctx, &[feat_dtype], OP)?;
-    let (_, _, coord_elems, feat_elems, out_elems) = check_bilinear_dims([b, c, h, w], k, pts, stride, OP)?;
-    check_aligned_storage_fit(ctx, feat, feat_elems, feat_dtype, "bilinear_pts_fwd feat")?;
-    check_aligned_storage_fit(ctx, px, coord_elems, DType::F32, "bilinear_pts_fwd px")?;
-    check_aligned_storage_fit(ctx, py, coord_elems, DType::F32, "bilinear_pts_fwd py")?;
-    check_aligned_storage_fit(ctx, out, out_elems, DType::F32, "bilinear_pts_fwd out")?;
+    let (_, _, coord_elems, feat_elems, out_elems) = check_bilinear_dims(dims, k, pts, stride, OP)?;
+    check_aligned_fits(
+        ctx,
+        &[
+            (feat, feat_elems, feat_dtype, "feat"),
+            (px, coord_elems, DType::F32, "px"),
+            (py, coord_elems, DType::F32, "py"),
+            (out, out_elems, DType::F32, "out"),
+        ],
+    )?;
     check_no_rw_alias(&[feat, px, py], &[out], OP)?;
     if out_elems == 0 {
         return Ok(());
     }
     check_u32_len(feat_elems.max(coord_elems).max(out_elems), OP)?;
-
-    let spec = spec_f16_flags(Spec::new(), &[("FEAT_F16", feat_dtype == DType::F16)]);
-    let kern = ctx.kernel(&BILINEAR_PTS_FWD, spec)?;
-    let p = push_uz(Params::new(), &[out_elems, c, h, w, k, pts])?.f(stride);
-    ctx.dispatch(&kern, &[feat, px, py, out], &p, ctx.grid_1d(out_elems as u64, 256)?)
+    let kern = ctx
+        .kernel(&BILINEAR_PTS_FWD, spec_f16_flags(Spec::new(), &[("FEAT_F16", feat_dtype == DType::F16)]))?;
+    ctx.dispatch(
+        &kern,
+        &[feat, px, py, out],
+        &push_uz(Params::new(), &[out_elems, c, h, w, k, pts])?.f(stride),
+        ctx.grid_1d(out_elems as u64, 256)?,
+    )
 }
 
 /// Atomic-free coordinate backward for `bilinear_pts`: computes `d_px` and/or `d_py` (`[B, K·pts]`
@@ -196,22 +191,27 @@ pub fn bilinear_pts_bwd_coords(
     grad_out: &wgpu::Buffer,
     d_px: Option<&wgpu::Buffer>,
     d_py: Option<&wgpu::Buffer>,
-    [b, c, h, w]: [usize; 4],
+    dims @ [_, c, h, w]: [usize; 4],
     k: usize,
     pts: usize,
     stride: f32,
-    [feat_dtype, grad_dtype]: [DType; 2],
+    dts @ [feat_dtype, grad_dtype]: [DType; 2],
 ) -> Result<()> {
     const OP: &str = "bilinear_pts_bwd_coords";
     let (need_px, need_py) = (d_px.is_some(), d_py.is_some());
     check_storage_slots(ctx, 6, OP)?;
-    check_dtypes(ctx, &[feat_dtype, grad_dtype], OP)?;
-    let (hw, _, coord_elems, feat_elems, out_elems) = check_bilinear_dims([b, c, h, w], k, pts, stride, OP)?;
-    check_aligned_storage_fit(ctx, feat, feat_elems, feat_dtype, "bilinear_pts_bwd_coords feat")?;
-    check_aligned_storage_fit(ctx, px, coord_elems, DType::F32, "bilinear_pts_bwd_coords px")?;
-    check_aligned_storage_fit(ctx, py, coord_elems, DType::F32, "bilinear_pts_bwd_coords py")?;
-    check_aligned_storage_fit(ctx, grad_out, out_elems, grad_dtype, "bilinear_pts_bwd_coords grad_out")?;
-    for (opt, name) in [(d_px, "bilinear_pts_bwd_coords d_px"), (d_py, "bilinear_pts_bwd_coords d_py")] {
+    check_dtypes(ctx, &dts, OP)?;
+    let (hw, _, coord_elems, feat_elems, out_elems) = check_bilinear_dims(dims, k, pts, stride, OP)?;
+    check_aligned_fits(
+        ctx,
+        &[
+            (feat, feat_elems, feat_dtype, "feat"),
+            (px, coord_elems, DType::F32, "px"),
+            (py, coord_elems, DType::F32, "py"),
+            (grad_out, out_elems, grad_dtype, "grad_out"),
+        ],
+    )?;
+    for (opt, name) in [(d_px, "d_px"), (d_py, "d_py")] {
         if let Some(buf) = opt {
             check_aligned_storage_fit(ctx, buf, coord_elems, DType::F32, name)?;
         }
@@ -221,25 +221,21 @@ pub fn bilinear_pts_bwd_coords(
         return Ok(());
     }
     if c == 0 || hw == 0 {
-        let bytes = DType::F32.bytes(coord_elems);
         for buf in [d_px, d_py].into_iter().flatten() {
-            ctx.clear(buf, bytes);
+            ctx.clear(buf, DType::F32.bytes(coord_elems));
         }
         return Ok(());
     }
     check_u32_len(feat_elems.max(coord_elems).max(out_elems), OP)?;
-
     let spec = spec_f16_flags(
         Spec::new().bool("NEED_PX", need_px).bool("NEED_PY", need_py),
         &[("FEAT_F16", feat_dtype == DType::F16), ("GRAD_F16", grad_dtype == DType::F16)],
     );
-    let kern = ctx.kernel(&BILINEAR_PTS_BWD_COORDS, spec)?;
-    let p = push_uz(Params::new(), &[coord_elems, c, h, w, k, pts])?.f(stride);
-    let d = ctx.dummy();
+    let (kern, d) = (ctx.kernel(&BILINEAR_PTS_BWD_COORDS, spec)?, ctx.dummy());
     ctx.dispatch(
         &kern,
         &[feat, px, py, grad_out, d_px.unwrap_or(d), d_py.unwrap_or(d)],
-        &p,
+        &push_uz(Params::new(), &[coord_elems, c, h, w, k, pts])?.f(stride),
         ctx.grid_1d(coord_elems as u64, 256)?,
     )
 }
@@ -254,24 +250,14 @@ pub fn bilinear_pts_bwd_feat(
     py: &wgpu::Buffer,
     grad_out: &wgpu::Buffer,
     d_feat_f32: &wgpu::Buffer,
-    [b, c, h, w]: [usize; 4],
+    dims: [usize; 4],
     k: usize,
     pts: usize,
     stride: f32,
     grad_dtype: DType,
 ) -> Result<()> {
     bilinear_pts_bwd_feat_with_policy(
-        ctx,
-        px,
-        py,
-        grad_out,
-        d_feat_f32,
-        [b, c, h, w],
-        k,
-        pts,
-        stride,
-        grad_dtype,
-        None,
+        ctx, px, py, grad_out, d_feat_f32, dims, k, pts, stride, grad_dtype, None,
     )
 }
 
@@ -312,7 +298,7 @@ fn bilinear_pts_bwd_feat_with_policy(
     py: &wgpu::Buffer,
     grad_out: &wgpu::Buffer,
     d_feat_f32: &wgpu::Buffer,
-    [b, c, h, w]: [usize; 4],
+    dims @ [b, c, h, w]: [usize; 4],
     k: usize,
     pts: usize,
     stride: f32,
@@ -322,11 +308,16 @@ fn bilinear_pts_bwd_feat_with_policy(
     const OP: &str = "bilinear_pts_bwd_feat";
     check_storage_slots(ctx, 5, OP)?;
     check_dtypes(ctx, &[grad_dtype], OP)?;
-    let (hw, m, coord_elems, feat_elems, out_elems) = check_bilinear_dims([b, c, h, w], k, pts, stride, OP)?;
-    check_aligned_storage_fit(ctx, px, coord_elems, DType::F32, "bilinear_pts_bwd_feat px")?;
-    check_aligned_storage_fit(ctx, py, coord_elems, DType::F32, "bilinear_pts_bwd_feat py")?;
-    check_aligned_storage_fit(ctx, grad_out, out_elems, grad_dtype, "bilinear_pts_bwd_feat grad_out")?;
-    check_aligned_storage_fit(ctx, d_feat_f32, feat_elems, DType::F32, "bilinear_pts_bwd_feat d_feat")?;
+    let (hw, m, coord_elems, feat_elems, out_elems) = check_bilinear_dims(dims, k, pts, stride, OP)?;
+    check_aligned_fits(
+        ctx,
+        &[
+            (px, coord_elems, DType::F32, "px"),
+            (py, coord_elems, DType::F32, "py"),
+            (grad_out, out_elems, grad_dtype, "grad_out"),
+            (d_feat_f32, feat_elems, DType::F32, "d_feat"),
+        ],
+    )?;
     check_no_rw_alias(&[px, py, grad_out], &[d_feat_f32], OP)?;
     if feat_elems == 0 {
         return Ok(());
@@ -336,12 +327,11 @@ fn bilinear_pts_bwd_feat_with_policy(
         return Ok(());
     }
     check_u32_len(feat_elems.max(coord_elems).max(out_elems), OP)?;
-
     let plan = match explicit_max_buckets {
         Some(max_b) => bilinear_pts_bwd_buckets(ctx, b, hw, m, max_b),
         None => bilinear_pts_bwd_default_buckets(ctx, b, hw, m),
     };
-    let Some((r_buckets, direct, _bm_words, bm_bytes)) = plan else {
+    let Some((r_buckets, direct, _, bm_bytes)) = plan else {
         return Err(GpuError::Limit(format!(
             "{OP}: bitmap for ({b}, {hw}, {m}) exceeds storage buffer limits"
         )));
@@ -351,32 +341,31 @@ fn bilinear_pts_bwd_feat_with_policy(
     let d_groups = if c4 { c / 4 } else { c };
     let invoc = prod(&[b, d_groups, r_buckets])?;
     check_u32_len(invoc, OP)?;
-
     let bm = ctx.alloc(bm_bytes.max(16))?;
     ctx.clear(bm.raw(), bm_bytes);
     if !direct {
         ctx.clear(d_feat_f32, DType::F32.bytes(feat_elems));
     }
-
-    let r_mask = r_buckets - 1;
-    let r_shift = r_buckets.trailing_zeros() as usize;
-
+    let (r_mask, r_shift) = (r_buckets - 1, r_buckets.trailing_zeros() as usize);
     let mark_k = ctx.kernel(&BILINEAR_PTS_BWD_MARK, Spec::new().bool("DIRECT", direct))?;
-    let mark_p = push_uz(Params::new(), &[coord_elems, m, h, w, words4, r_buckets, r_mask])?.f(stride);
-    ctx.dispatch(&mark_k, &[px, py, bm.raw()], &mark_p, ctx.grid_1d(coord_elems as u64, 256)?)?;
-
-    let accum_spec = spec_f16_flags(
-        Spec::new().bool("DIRECT", direct).bool("C4", c4),
-        &[("GRAD_F16", grad_dtype == DType::F16)],
-    );
-    let accum_k = ctx.kernel(&BILINEAR_PTS_BWD_ACCUM, accum_spec)?;
-    let accum_p =
-        push_uz(Params::new(), &[invoc, d_groups, c, h, w, k, pts, words4, r_buckets, r_mask, r_shift])?
-            .f(stride);
+    ctx.dispatch(
+        &mark_k,
+        &[px, py, bm.raw()],
+        &push_uz(Params::new(), &[coord_elems, m, h, w, words4, r_buckets, r_mask])?.f(stride),
+        ctx.grid_1d(coord_elems as u64, 256)?,
+    )?;
+    let accum_k = ctx.kernel(
+        &BILINEAR_PTS_BWD_ACCUM,
+        spec_f16_flags(
+            Spec::new().bool("DIRECT", direct).bool("C4", c4),
+            &[("GRAD_F16", grad_dtype == DType::F16)],
+        ),
+    )?;
     ctx.dispatch(
         &accum_k,
         &[grad_out, px, py, bm.raw(), d_feat_f32],
-        &accum_p,
+        &push_uz(Params::new(), &[invoc, d_groups, c, h, w, k, pts, words4, r_buckets, r_mask, r_shift])?
+            .f(stride),
         ctx.grid_1d(invoc as u64, 64)?,
     )
 }

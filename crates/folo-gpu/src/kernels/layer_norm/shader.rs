@@ -34,30 +34,30 @@ fn param_read_preludes(s: &Spec, vec: bool, specs: &[(&str, &str, &str)]) -> Str
 
 /// Subgroup sum and maximum reductions for numerically scaled normalization.
 pub(in crate::kernels) const REDUCE_EXTRA_SG: &str = "\
-fn reduce_sum_max(lid: u32, sgid: u32, lane: u32, s: f32, mx: f32) -> vec2<f32> {\n\
-    let rs = subgroupAdd(s); let rm = subgroupMax(mx); let sg = min(sgid, 7u);\n\
-    if (lane == 0u) { sh_a[sg] = rs; sh_b[sg] = rm; } workgroupBarrier();\n\
-    if (lid == 0u) {\n\
-        let vs = ((sh_a[0] + sh_a[1]) + (sh_a[2] + sh_a[3])) + ((sh_a[4] + sh_a[5]) + (sh_a[6] + sh_a[7]));\n\
-        let vm = max(max(max(sh_b[0], sh_b[1]), max(sh_b[2], sh_b[3])), max(max(sh_b[4], sh_b[5]), max(sh_b[6], sh_b[7])));\n\
-        sh_u = vec2<f32>(vs, vm);\n    }\n    return workgroupUniformLoad(&sh_u);\n}\n\
-fn reduce_sum3(lid: u32, sgid: u32, lane: u32, a: f32, b: f32, c: f32) -> vec3<f32> {\n\
-    let ra = subgroupAdd(a); let rb = subgroupAdd(b); let rc = subgroupAdd(c); let sg = min(sgid, 7u);\n\
-    if (lane == 0u) { sh_a[sg] = ra; sh_b[sg] = rb; sh_c[sg] = rc; } workgroupBarrier();\n\
-    var va = sh_a[lane & 7u]; var vb = sh_b[lane & 7u]; var vc = sh_c[lane & 7u];\n\
-    for (var m = 4u; m > 0u; m >>= 1u) { va += subgroupShuffleXor(va, m); vb += subgroupShuffleXor(vb, m); vc += subgroupShuffleXor(vc, m); }\n\
-    return vec3<f32>(va, vb, vc);\n}\n";
+fn reduce_sum_max(lid: u32, sgid: u32, lane: u32, s: f32, mx: f32) -> vec2<f32> {
+  let rs = subgroupAdd(s); let rm = subgroupMax(mx); let sg = min(sgid, 7u); if (lane == 0u) { sh_a[sg] = rs; sh_b[sg] = rm; } workgroupBarrier();
+  if (lid == 0u) { let vs = ((sh_a[0] + sh_a[1]) + (sh_a[2] + sh_a[3])) + ((sh_a[4] + sh_a[5]) + (sh_a[6] + sh_a[7])); let vm = max(max(max(sh_b[0], sh_b[1]), max(sh_b[2], sh_b[3])), max(max(sh_b[4], sh_b[5]), max(sh_b[6], sh_b[7]))); sh_u = vec2<f32>(vs, vm); }
+  return workgroupUniformLoad(&sh_u);
+}
+fn reduce_sum3(lid: u32, sgid: u32, lane: u32, a: f32, b: f32, c: f32) -> vec3<f32> {
+  let ra = subgroupAdd(a); let rb = subgroupAdd(b); let rc = subgroupAdd(c); let sg = min(sgid, 7u); if (lane == 0u) { sh_a[sg] = ra; sh_b[sg] = rb; sh_c[sg] = rc; } workgroupBarrier();
+  var va = sh_a[lane & 7u]; var vb = sh_b[lane & 7u]; var vc = sh_c[lane & 7u];
+  for (var m = 4u; m > 0u; m >>= 1u) { va += subgroupShuffleXor(va, m); vb += subgroupShuffleXor(vb, m); vc += subgroupShuffleXor(vc, m); }
+  return vec3<f32>(va, vb, vc);
+}\n";
 
 /// Workgroup reductions for adapters without subgroups.
 pub(in crate::kernels) const REDUCE_EXTRA_PORTABLE: &str = "\
-fn reduce_sum_max(lid: u32, sgid: u32, lane: u32, s: f32, mx: f32) -> vec2<f32> {\n\
-    sh_a[lid] = s; sh_b[lid] = mx; workgroupBarrier();\n\
-    for (var step = 128u; step > 0u; step >>= 1u) { if (lid < step) { sh_a[lid] += sh_a[lid + step]; sh_b[lid] = max(sh_b[lid], sh_b[lid + step]); } workgroupBarrier(); }\n\
-    if (lid == 0u) { sh_u = vec2<f32>(sh_a[0], sh_b[0]); } return workgroupUniformLoad(&sh_u);\n}\n\
-fn reduce_sum3(lid: u32, sgid: u32, lane: u32, a: f32, b: f32, c: f32) -> vec3<f32> {\n\
-    sh_a[lid] = a; sh_b[lid] = b; sh_c[lid] = c; workgroupBarrier();\n\
-    for (var step = 128u; step > 0u; step >>= 1u) { if (lid < step) { sh_a[lid] += sh_a[lid + step]; sh_b[lid] += sh_b[lid + step]; sh_c[lid] += sh_c[lid + step]; } workgroupBarrier(); }\n\
-    let res = vec3<f32>(sh_a[0], sh_b[0], sh_c[0]); workgroupBarrier(); return res;\n}\n";
+fn reduce_sum_max(lid: u32, sgid: u32, lane: u32, s: f32, mx: f32) -> vec2<f32> {
+  sh_a[lid] = s; sh_b[lid] = mx; workgroupBarrier();
+  for (var step = 128u; step > 0u; step >>= 1u) { if (lid < step) { sh_a[lid] += sh_a[lid + step]; sh_b[lid] = max(sh_b[lid], sh_b[lid + step]); } workgroupBarrier(); }
+  if (lid == 0u) { sh_u = vec2<f32>(sh_a[0], sh_b[0]); } return workgroupUniformLoad(&sh_u);
+}
+fn reduce_sum3(lid: u32, sgid: u32, lane: u32, a: f32, b: f32, c: f32) -> vec3<f32> {
+  sh_a[lid] = a; sh_b[lid] = b; sh_c[lid] = c; workgroupBarrier();
+  for (var step = 128u; step > 0u; step >>= 1u) { if (lid < step) { sh_a[lid] += sh_a[lid + step]; sh_b[lid] += sh_b[lid + step]; sh_c[lid] += sh_c[lid + step]; } workgroupBarrier(); }
+  let res = vec3<f32>(sh_a[0], sh_b[0], sh_c[0]); workgroupBarrier(); return res;
+}\n";
 
 /// Lane-wise reductions and arithmetic for the vectorized row kernels.
 pub(in crate::kernels) const LANE_HELPERS: &str = "\
@@ -124,18 +124,12 @@ pub(super) fn gen_col_reduce_32x8(spec: &Spec, two_out: bool, adaln: bool) -> St
         )
     };
     format!(
-        "{pre}{pf}{rms_const}{WGSL_LANE_SUM}{LANE_HELPERS}\n{}{sh_decls}\n\
-         @compute @workgroup_size(32, 8)\n\
-         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{\n\
-             let g = wid.y * nwg.x + wid.x; {header_idx}\n\
-             {acc_decls} let valid = sidx < splits && col < units;\n\
-             if (valid) {{\n\
-                 let start = sidx * chunk; let end = min(start + chunk, limit);\n\
-                 for (var o = start + lid.y; o < end; o += 8u) {{ {loop_hdr} let idx = row * units + col; let gv = V4(G[idx]); {loop_body} }}\n\
-             }}\n\
-             let slot = lid.y * 32u + lid.x; {sh_store} workgroupBarrier();\n\
-             if (lid.y == 0u && valid) {{ {out_idx} {reduce_store} }}\n\
-         }}\n",
+        "{pre}{pf}{rms_const}{WGSL_LANE_SUM}{LANE_HELPERS}\n{}{sh_decls}
+@compute @workgroup_size(32, 8) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{
+  let g = wid.y * nwg.x + wid.x; {header_idx} {acc_decls} let valid = sidx < splits && col < units;
+  if (valid) {{ let start = sidx * chunk; let end = min(start + chunk, limit); for (var o = start + lid.y; o < end; o += 8u) {{ {loop_hdr} let idx = row * units + col; let gv = V4(G[idx]); {loop_body} }} }}
+  let slot = lid.y * 32u + lid.x; {sh_store} workgroupBarrier(); if (lid.y == 0u && valid) {{ {out_idx} {reduce_store} }}
+}}\n",
         emit_binds(reads, rws),
     )
 }
@@ -311,19 +305,13 @@ pub(super) fn gen_adaln_bwd_wb_finish(spec: &Spec) -> String {
     let vec = spec.get_bool("VEC4");
     format!(
         "{}{}\n{}{}\
-         @compute @workgroup_size(32, 8)\n\
-         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{\n\
-             let g = wid.y * nwg.x + wid.x; let batch = pu(0u); let units = pu(1u); let splits = pu(2u);\n\
-             let sc_off = pu(3u); let sc_stride = pu(4u); let col = g * 32u + lid.x;\n\
-             var aw = vec4<f32>(0.0); var ab = vec4<f32>(0.0); let valid = col < units;\n\
-             if (valid) {{ let total_sb = splits * batch;\n\
-                 for (var sb = lid.y; sb < total_sb; sb += 8u) {{\n\
-                     var sf = vec4<f32>(1.0); if (HAS_SC) {{ sf += PSC4(SC[sc_off + (sb % batch) * sc_stride + col]); }}\n\
-                     let p = sb * units + col; if ((MODE & 1u) != 0u) {{ aw += sf * PF4(PA[p]); }} if ((MODE & 2u) != 0u) {{ ab += sf * PF4(PC[p]); }}\n\
-                 }}\n             }}\n\
-             let slot = lid.y * 32u + lid.x; sh_w[slot] = aw; sh_b[slot] = ab; workgroupBarrier();\n\
-             if (lid.y == 0u && valid) {{ if ((MODE & 1u) != 0u) {{ DW[col] = PFOUT({}); }} if ((MODE & 2u) != 0u) {{ DB[col] = PFOUT({}); }} }}\n\
-         }}\n",
+@compute @workgroup_size(32, 8) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{
+  let g = wid.y * nwg.x + wid.x; let batch = pu(0u); let units = pu(1u); let splits = pu(2u); let sc_off = pu(3u); let sc_stride = pu(4u); let col = g * 32u + lid.x;
+  var aw = vec4<f32>(0.0); var ab = vec4<f32>(0.0); let valid = col < units;
+  if (valid) {{ let total_sb = splits * batch; for (var sb = lid.y; sb < total_sb; sb += 8u) {{ var sf = vec4<f32>(1.0); if (HAS_SC) {{ sf += PSC4(SC[sc_off + (sb % batch) * sc_stride + col]); }} let p = sb * units + col; if ((MODE & 1u) != 0u) {{ aw += sf * PF4(PA[p]); }} if ((MODE & 2u) != 0u) {{ ab += sf * PF4(PC[p]); }} }} }}
+  let slot = lid.y * 32u + lid.x; sh_w[slot] = aw; sh_b[slot] = ab; workgroupBarrier();
+  if (lid.y == 0u && valid) {{ if ((MODE & 1u) != 0u) {{ DW[col] = PFOUT({}); }} if ((MODE & 2u) != 0u) {{ DB[col] = PFOUT({}); }} }}
+}}\n",
         param_f32_prelude(vec),
         param_read_preludes(spec, vec, &ADALN_PARAMS[2..3]),
         emit_binds(&[("PA", "PF"), ("PC", "PF"), ("SC", "PSC")], &[("DW", "PF"), ("DB", "PF")]),

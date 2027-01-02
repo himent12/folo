@@ -55,14 +55,7 @@ fn gen_gated_res_bwd_dd(s: &Spec) -> String {
     .concat();
     let binds = emit_binds(&[("G", "EG"), ("GATE", "EGT")], &[("D_DELTA", "EDD")]);
     format!(
-        "{io_pre}{binds}{WGSL_MAIN_1D}\
-         \x20 let gid = linear_id(wid, nwg, lid, 256u);\n\
-         \x20 if (gid >= pu(0u)) {{ return; }}\n\
-         \x20 let units = pu(1u); let u = gid % units;\n\
-         \x20 var v = VG_IN(G[gid]);\n\
-         \x20 if (HAS_GATE) {{ v *= VGT(GATE[u]); }}\n\
-         \x20 D_DELTA[gid] = DDOUT(v);\n\
-         }}\n"
+        "{io_pre}{binds}{WGSL_MAIN_1D}  let gid = linear_id(wid, nwg, lid, 256u); if (gid >= pu(0u)) {{ return; }} let units = pu(1u); let u = gid % units; var v = VG_IN(G[gid]); if (HAS_GATE) {{ v *= VGT(GATE[u]); }} D_DELTA[gid] = DDOUT(v);\n}}\n"
     )
 }
 
@@ -82,33 +75,12 @@ fn emit_split_col_32x8(
         out_wr.push_str(&format!("    {out}[out_i] = PFOUT({});\n", wgsl_sum8_col(sh_name)));
     }
     format!(
-        "{prelude}{sh}\
-         @compute @workgroup_size(32, 8)\n\
-         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
-         \x20       @builtin(local_invocation_id) lid: vec3<u32>) {{\n\
-         \x20 let g = wid.y * nwg.x + wid.x;\n\
-         \x20 let outer = pu(0u); let units = pu(1u); let col_groups = pu(2u);\n\
-         \x20 let splits = pu(3u); let chunk = pu(4u);\n\
-         \x20 let sidx = g / col_groups; let col = (g % col_groups) * 32u + lid.x;\n\
-         \x20 let valid = sidx < splits && col < units;\n\
-         {decls}\
-         \x20 if (valid) {{\n\
-         {pre_loop}\
-         \x20   let start = sidx * chunk; let end = min(start + chunk, outer);\n\
-         \x20   for (var o = start + lid.y; o < end; o += 8u) {{\n\
-         \x20     let idx = o * units + col;\n\
-         \x20     let gv = VG_IN(G[idx]);\n\
-         {loop_body}\
-         \x20   }}\n\
-         \x20 }}\n\
-         \x20 let slot = lid.y * 32u + lid.x;\n\
-         {sh_wr}\
-         \x20 workgroupBarrier();\n\
-         \x20 if (lid.y == 0u && valid) {{\n\
-         \x20   let out_i = sidx * units + col;\n\
-         {out_wr}\
-         \x20 }}\n\
-         }}\n"
+        "{prelude}{sh}@compute @workgroup_size(32, 8) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{
+  let g = wid.y * nwg.x + wid.x; let outer = pu(0u); let units = pu(1u); let col_groups = pu(2u); let splits = pu(3u); let chunk = pu(4u);
+  let sidx = g / col_groups; let col = (g % col_groups) * 32u + lid.x; let valid = sidx < splits && col < units;\n{decls}  if (valid) {{\n{pre_loop}    let start = sidx * chunk; let end = min(start + chunk, outer);
+    for (var o = start + lid.y; o < end; o += 8u) {{ let idx = o * units + col; let gv = VG_IN(G[idx]);\n{loop_body}    }}
+  }}
+  let slot = lid.y * 32u + lid.x;\n{sh_wr}  workgroupBarrier(); if (lid.y == 0u && valid) {{ let out_i = sidx * units + col;\n{out_wr}  }}\n}}\n"
     )
 }
 
@@ -181,22 +153,15 @@ fn gen_norm_res_bwd_dx(s: &Spec) -> String {
     if warp {
         format!(
             "{vec_const}{io_pre}const RMS: bool = false;\n{WGSL_LANE_SUM}{LANE_HELPERS}{binds}\
-             fn norm_warp_bwd_dx_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {{\n\
-             \x20 let sg = min(sgid, 1u);\n\
-             \x20 let row = (wid.y * nwg.x + wid.x) * 2u + sg;\n\
-             \x20 let rows = pu(0u); let units = pu(1u); let inv_m = pf(2u);\n\
-             \x20 let valid = row < rows; let base = row * units;\n\
-             \x20 var mean = 0.0; var rstd = 0.0;\n\
-             \x20 if (valid) {{ mean = STATS[row * 2u]; rstd = STATS[row * 2u + 1u]; }}\n\
-             \x20 let u0 = lane; let u1 = lane + 32u; let u2 = lane + 64u; let u3 = lane + 96u;\n\
-             \x20 var xh0 = vec4<f32>(0.0); var xh1 = vec4<f32>(0.0); var xh2 = vec4<f32>(0.0); var xh3 = vec4<f32>(0.0);\n\
-             \x20 var gw0 = vec4<f32>(0.0); var gw1 = vec4<f32>(0.0); var gw2 = vec4<f32>(0.0); var gw3 = vec4<f32>(0.0);\n\
-             \x20 var s1 = 0.0; var s2 = 0.0; var s3 = 0.0;\n\
-             \x20 if (valid) {{\n{}\x20 }}\n\
-             \x20 let sum1 = subgroupAdd(s1); let sum2 = subgroupAdd(s2); let sum3 = subgroupAdd(s3);\n\
-             \x20 let c2_d = sum2 * inv_m; let c1_adj = sum1 * inv_m - (sum3 * inv_m) * c2_d;\n\
-             \x20 if (!valid) {{ return; }}\n{}\
-             }}\n{}",
+fn norm_warp_bwd_dx_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {{
+  let sg = min(sgid, 1u); let row = (wid.y * nwg.x + wid.x) * 2u + sg; let rows = pu(0u); let units = pu(1u); let inv_m = pf(2u); let valid = row < rows; let base = row * units;
+  var mean = 0.0; var rstd = 0.0; if (valid) {{ mean = STATS[row * 2u]; rstd = STATS[row * 2u + 1u]; }}
+  let u0 = lane; let u1 = lane + 32u; let u2 = lane + 64u; let u3 = lane + 96u;
+  var xh0 = vec4<f32>(0.0); var xh1 = vec4<f32>(0.0); var xh2 = vec4<f32>(0.0); var xh3 = vec4<f32>(0.0);
+  var gw0 = vec4<f32>(0.0); var gw1 = vec4<f32>(0.0); var gw2 = vec4<f32>(0.0); var gw3 = vec4<f32>(0.0);
+  var s1 = 0.0; var s2 = 0.0; var s3 = 0.0; if (valid) {{\n{}  }}
+  let sum1 = subgroupAdd(s1); let sum2 = subgroupAdd(s2); let sum3 = subgroupAdd(s3); let c2_d = sum2 * inv_m; let c1_adj = sum1 * inv_m - (sum3 * inv_m) * c2_d;
+  if (!valid) {{ return; }}\n{}}}\n{}",
             dx_slots("    ", false),
             dx_slots("  ", true),
             wg_entry(64, "norm_warp_bwd_dx_run", true),
@@ -205,38 +170,19 @@ fn gen_norm_res_bwd_dx(s: &Spec) -> String {
         let n = if sg { 8 } else { 256 };
         let extra = if sg { REDUCE_EXTRA_SG } else { REDUCE_EXTRA_PORTABLE };
         format!(
-            "{vec_const}{io_pre}const RMS: bool = false;\nconst CACHE_ROW: bool = {};\n\
-             {WGSL_LANE_SUM}{LANE_HELPERS}{}var<workgroup> sh_u: vec2<f32>;\n{}{extra}{binds}\
-             fn norm_res_bwd_dx_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {{\n\
-             \x20 let row = wid.y * nwg.x + wid.x;\n\
-             \x20 let rows = pu(0u); let units = pu(1u); let inv_m = pf(2u);\n\
-             \x20 let valid = row < rows; let base = row * units;\n\
-             \x20 var mean = 0.0; var rstd = 0.0;\n\
-             \x20 if (valid) {{ mean = STATS[row * 2u]; rstd = STATS[row * 2u + 1u]; }}\n\
-             \x20 let u0 = lid; let u1 = lid + 256u; let u2 = lid + 512u; let u3 = lid + 768u;\n\
-             \x20 var xh0 = vec4<f32>(0.0); var xh1 = vec4<f32>(0.0); var xh2 = vec4<f32>(0.0); var xh3 = vec4<f32>(0.0);\n\
-             \x20 var gw0 = vec4<f32>(0.0); var gw1 = vec4<f32>(0.0); var gw2 = vec4<f32>(0.0); var gw3 = vec4<f32>(0.0);\n\
-             \x20 var s1 = 0.0; var s2 = 0.0; var s3 = 0.0;\n\
-             \x20 if (CACHE_ROW && valid) {{\n{}\
-             \x20 }} else if (!CACHE_ROW && valid) {{\n\
-             \x20   for (var i = lid; i < units; i += 256u) {{\n\
-             \x20     let xh = norm_xh(VX(X[base + i]), mean, rstd);\n\
-             \x20     var gw = VG_IN(G[base + i]); if (HAS_W) {{ gw *= VW(W[i]); }}\n\
-             \x20     s1 += lane_sum(gw); s2 += lane_sum(gw * xh); s3 += lane_sum(xh);\n\
-             \x20   }}\n\
-             \x20 }}\n\
-             \x20 let sums = reduce_sum3(lid, sgid, lane, s1, s2, s3);\n\
-             \x20 let c2_d = sums.y * inv_m; let c1_adj = sums.x * inv_m - (sums.z * inv_m) * c2_d;\n\
-             \x20 if (!valid) {{ return; }}\n\
-             \x20 if (CACHE_ROW) {{\n{}\
-             \x20 }} else {{\n\
-             \x20   for (var i = lid; i < units; i += 256u) {{\n\
-             \x20     let xh = norm_xh(VX(X[base + i]), mean, rstd);\n\
-             \x20     var gw = VG_IN(G[base + i]); if (HAS_W) {{ gw *= VW(W[i]); }}\n\
-             \x20     DX[base + i] = XOUT(rstd * (gw - (vec4<f32>(c1_adj) + xh * c2_d)));\n\
-             \x20   }}\n\
-             \x20 }}\n\
-             }}\n{}",
+            "{vec_const}{io_pre}const RMS: bool = false;\nconst CACHE_ROW: bool = {};\n{WGSL_LANE_SUM}{LANE_HELPERS}{}var<workgroup> sh_u: vec2<f32>;\n{}{extra}{binds}\
+fn norm_res_bwd_dx_run(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {{
+  let row = wid.y * nwg.x + wid.x; let rows = pu(0u); let units = pu(1u); let inv_m = pf(2u); let valid = row < rows; let base = row * units;
+  var mean = 0.0; var rstd = 0.0; if (valid) {{ mean = STATS[row * 2u]; rstd = STATS[row * 2u + 1u]; }}
+  let u0 = lid; let u1 = lid + 256u; let u2 = lid + 512u; let u3 = lid + 768u;
+  var xh0 = vec4<f32>(0.0); var xh1 = vec4<f32>(0.0); var xh2 = vec4<f32>(0.0); var xh3 = vec4<f32>(0.0);
+  var gw0 = vec4<f32>(0.0); var gw1 = vec4<f32>(0.0); var gw2 = vec4<f32>(0.0); var gw3 = vec4<f32>(0.0);
+  var s1 = 0.0; var s2 = 0.0; var s3 = 0.0;
+  if (CACHE_ROW && valid) {{\n{}  }} else if (!CACHE_ROW && valid) {{ for (var i = lid; i < units; i += 256u) {{ let xh = norm_xh(VX(X[base + i]), mean, rstd); var gw = VG_IN(G[base + i]); if (HAS_W) {{ gw *= VW(W[i]); }} s1 += lane_sum(gw); s2 += lane_sum(gw * xh); s3 += lane_sum(xh); }} }}
+  let sums = reduce_sum3(lid, sgid, lane, s1, s2, s3); let c2_d = sums.y * inv_m; let c1_adj = sums.x * inv_m - (sums.z * inv_m) * c2_d;
+  if (!valid) {{ return; }}
+  if (CACHE_ROW) {{\n{}  }} else {{ for (var i = lid; i < units; i += 256u) {{ let xh = norm_xh(VX(X[base + i]), mean, rstd); var gw = VG_IN(G[base + i]); if (HAS_W) {{ gw *= VW(W[i]); }} DX[base + i] = XOUT(rstd * (gw - (vec4<f32>(c1_adj) + xh * c2_d))); }} }}
+}}\n{}",
             s.get_bool("CACHE"),
             wgsl_sh_decls(&["sh_a", "sh_b", "sh_c"], "f32", n),
             wg256_reduce_sum_fn("reduce_sum1", "sh_a", sg, true),

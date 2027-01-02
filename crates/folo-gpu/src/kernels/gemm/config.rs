@@ -451,23 +451,31 @@ mod tests {
             compact_projection(&desc, 0x10de, "Vulkan", POINTWISE.workgroup_bytes()) == Some(POINTWISE)
         };
         assert!(POINTWISE.valid());
-        assert!(fits(d.clone()));
-        assert!(fits(GemmDesc { m: 64, n: 6400, k: 192, ..d.clone() }));
-        assert!(fits(GemmDesc { m: 384, n: 400, k: 768, ..d.clone() }));
-        assert!(fits(GemmDesc { m: 512, n: 400, k: 1024, ..d.clone() }));
-        assert!(!fits(GemmDesc { m: 528, n: 400, k: 512, ..d.clone() }));
-        assert!(!fits(GemmDesc { m: 384, n: 400, k: 1056, ..d.clone() }));
+        for g in [
+            d.clone(),
+            GemmDesc { m: 64, n: 6400, k: 192, ..d.clone() },
+            GemmDesc { m: 384, n: 400, k: 768, ..d.clone() },
+            GemmDesc { m: 512, n: 400, k: 1024, ..d.clone() },
+        ] {
+            assert!(fits(g));
+        }
         assert_eq!(compact_projection(&d, 0x1002, "Vulkan", 32768), None);
         assert_eq!(compact_projection(&d, 0x10de, "Dx12", 32768), None);
         assert_eq!(compact_projection(&d, 0x10de, "Vulkan", POINTWISE.workgroup_bytes() - 1), None);
-        assert!(!fits(GemmDesc { batch: (2, 1), ..d.clone() }));
-        assert!(!fits(GemmDesc { batch: (1, 2), ..d.clone() }));
-        assert!(!fits(GemmDesc { k: 129, ..d.clone() }));
-        assert!(!fits(GemmDesc { k: 64, ..d.clone() }));
-        assert!(!fits(GemmDesc { n: 399, ..d.clone() }));
-        assert!(!fits(GemmDesc { n: 1604, ..d.clone() }));
-        assert!(!fits(GemmDesc { act: UnaryOp::Identity, ..d.clone() }));
-        assert!(!fits(GemmDesc { bias: GemmBias::None, ..d }));
+        for bad in [
+            GemmDesc { m: 528, n: 400, k: 512, ..d.clone() },
+            GemmDesc { m: 384, n: 400, k: 1056, ..d.clone() },
+            GemmDesc { batch: (2, 1), ..d.clone() },
+            GemmDesc { batch: (1, 2), ..d.clone() },
+            GemmDesc { k: 129, ..d.clone() },
+            GemmDesc { k: 64, ..d.clone() },
+            GemmDesc { n: 399, ..d.clone() },
+            GemmDesc { n: 1604, ..d.clone() },
+            GemmDesc { act: UnaryOp::Identity, ..d.clone() },
+            GemmDesc { bias: GemmBias::None, ..d },
+        ] {
+            assert!(!fits(bad));
+        }
     }
 
     #[test]
@@ -596,69 +604,66 @@ mod tests {
     }
 
     #[test]
-    fn conv_tiles_follow_grid_size_and_row_waste() {
+    fn conv_and_plain_tiles_follow_grid_size_and_layout() {
+        type T = TileConfig;
         let desc = |m, n, k, batch| GemmDesc::new(m, n, k, false, false, batch);
-        let conv = |m, n, k, batch| pick_config_conv_for(49_152, &desc(m, n, k, batch));
-        assert_eq!(conv(64, 400, 576, 1), TileConfig::COMPACT_32X64);
-        assert_eq!(conv(128, 1600, 1152, 1), TileConfig::SMALL);
-        assert_eq!(conv(128, 6400, 1152, 8), TileConfig::MEDIUM);
-        assert_eq!(conv(16, 6400, 144, 1), TileConfig::ROWS16);
-        assert_eq!(conv(32, 6400, 288, 1), TileConfig::HALF);
-        assert_eq!(conv(80, 6400, 720, 1), TileConfig::HALF); // 128 rows would be 1.6 times 80
-        assert_eq!(conv(160, 6400, 1440, 1), TileConfig::MEDIUM);
-        assert_eq!(conv(256, 49, 2304, 8), TileConfig::SMALL); // one partly filled column of tiles
-        let sparse = |m, n, k, batch| pick_config_sparse_for(49_152, &desc(m, n, k, batch));
-        assert_eq!(sparse(128, 400, 256, 1), POINTWISE);
-        assert_eq!(sparse(256, 1600, 256, 1), POINTWISE); // 52 groups of 64×128
-        assert_eq!(sparse(128, 400, 256, 16), TileConfig::SMALL);
-        assert_eq!(sparse(256, 1600, 256, 8), TileConfig::SMALL_8X8);
-        assert_eq!(sparse(32, 6400, 64, 8), TileConfig::HALF);
-    }
-
-    #[test]
-    fn plain_tiles_follow_grid_size_and_operand_layout() {
-        let pick = |m, n, k, ta, tb, batch| pick_config_for(49_152, &GemmDesc::new(m, n, k, ta, tb, batch));
-        assert_eq!(pick(6416, 384, 384, false, true, 1), TileConfig::MEDIUM);
-        assert_eq!(pick(512, 512, 2048, false, true, 1), TileConfig::DEEP); // 32 groups
-        assert_eq!(pick(256, 384, 384, false, true, 1), POINTWISE); // 12 groups
-        assert_eq!(pick(32, 32_000, 512, false, true, 1), TileConfig::DEEP);
-        assert_eq!(pick(400, 400, 64, false, true, 64), TileConfig::SMALL_8X8); // 512 columns for 400
-        assert_eq!(pick(256, 80, 256, false, false, 96), TileConfig::DEEP); // 128 columns for 80
-        assert_eq!(pick(384, 384, 6416, true, false, 1), POINTWISE);
-        assert_eq!(pick(384, 1536, 6416, true, false, 1), TileConfig::MEDIUM);
+        for (m, n, k, b, want) in [
+            (64, 400, 576, 1, T::COMPACT_32X64),
+            (128, 1600, 1152, 1, T::SMALL),
+            (128, 6400, 1152, 8, T::MEDIUM),
+            (16, 6400, 144, 1, T::ROWS16),
+            (32, 6400, 288, 1, T::HALF),
+            (80, 6400, 720, 1, T::HALF),
+            (160, 6400, 1440, 1, T::MEDIUM),
+            (256, 49, 2304, 8, T::SMALL),
+        ] {
+            assert_eq!(pick_config_conv_for(49_152, &desc(m, n, k, b)), want);
+        }
+        for (m, n, k, b, want) in [
+            (128, 400, 256, 1, POINTWISE),
+            (256, 1600, 256, 1, POINTWISE),
+            (128, 400, 256, 16, T::SMALL),
+            (256, 1600, 256, 8, T::SMALL_8X8),
+            (32, 6400, 64, 8, T::HALF),
+        ] {
+            assert_eq!(pick_config_sparse_for(49_152, &desc(m, n, k, b)), want);
+        }
+        for (m, n, k, ta, tb, b, want) in [
+            (6416, 384, 384, false, true, 1, T::MEDIUM),
+            (512, 512, 2048, false, true, 1, T::DEEP),
+            (256, 384, 384, false, true, 1, POINTWISE),
+            (32, 32_000, 512, false, true, 1, T::DEEP),
+            (400, 400, 64, false, true, 64, T::SMALL_8X8),
+            (256, 80, 256, false, false, 96, T::DEEP),
+            (384, 384, 6416, true, false, 1, POINTWISE),
+            (384, 1536, 6416, true, false, 1, T::MEDIUM),
+        ] {
+            assert_eq!(pick_config_for(49_152, &GemmDesc::new(m, n, k, ta, tb, b)), want);
+        }
     }
 
     #[test]
     fn pick_config_respects_storage_limits_wide_n_and_batched_narrow_n() {
         for cfg in [TileConfig::WIDE_16K, TileConfig::TALL_16K] {
-            assert!(cfg.valid());
-            assert_eq!(cfg.workgroup_bytes(), 12_800);
+            assert!(cfg.valid() && cfg.workgroup_bytes() == 12_800);
         }
-        // Wide-N fallbacks must never exceed 65,535 workgroups on X across 16, 32, and 48 KiB adapters.
         for max_wg in [16_384u32, 32_768, 49_152] {
-            for d in [
-                GemmDesc::new(1, 4_194_241, 1, false, false, 1),
-                GemmDesc::new(8, 3_000_000, 64, false, false, 1),
-                GemmDesc::new(24, 5_000_000, 64, false, false, 1),
-            ] {
+            for (m, n, k) in [(1, 4_194_241, 1), (8, 3_000_000, 64), (24, 5_000_000, 64)] {
+                let d = GemmDesc::new(m, n, k, false, false, 1);
                 let cfg = pick_config_for(max_wg, &d);
-                assert!(cfg.valid(), "max_wg={max_wg} {cfg:?}");
-                assert!(cfg.workgroup_bytes() <= max_wg, "max_wg={max_wg} {cfg:?}");
                 assert!(
-                    d.n.div_ceil(cfg.bn as usize) <= 65_535,
-                    "max_wg={max_wg} {d:?} -> {cfg:?} exceeds MAX_WG"
+                    cfg.valid() && cfg.workgroup_bytes() <= max_wg && d.n.div_ceil(cfg.bn as usize) <= 65_535
                 );
             }
-            // Batched narrow-N with M <= 32 must stay on compact tiles rather than overshooting to bn=128.
-            let b16 = GemmDesc::new(16, 16, 64, false, false, 512);
-            assert_eq!(pick_config_for(max_wg, &b16), TileConfig::COMPACT_16X32_BK32);
-            let b16_n48 = GemmDesc::new(16, 48, 64, false, false, 512);
-            assert_eq!(pick_config_for(max_wg, &b16_n48), TileConfig::COMPACT_16X32_BK32);
-            let b24_n32 = GemmDesc::new(24, 32, 64, false, false, 256);
             let deep = if max_wg == 16_384 { TileConfig::COMPACT_32X32 } else { POINTWISE };
-            assert_eq!(pick_config_for(max_wg, &b24_n32), deep);
-            let b24_n48 = GemmDesc::new(24, 48, 64, false, false, 256);
-            assert_eq!(pick_config_for(max_wg, &b24_n48), TileConfig::COMPACT_32X64);
+            for (m, n, b, want) in [
+                (16, 16, 512, TileConfig::COMPACT_16X32_BK32),
+                (16, 48, 512, TileConfig::COMPACT_16X32_BK32),
+                (24, 32, 256, deep),
+                (24, 48, 256, TileConfig::COMPACT_32X64),
+            ] {
+                assert_eq!(pick_config_for(max_wg, &GemmDesc::new(m, n, 64, false, false, b)), want);
+            }
         }
     }
 }

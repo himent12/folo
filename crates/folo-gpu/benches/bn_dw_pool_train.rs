@@ -101,13 +101,12 @@ fn batch_norm(b: &Bench, dt: DType, tag: &str, n: usize, size: usize, x: &GpuTen
         let d = BnDesc { n, c, hw: h * w, act: BnAct::Silu, dtype: dt };
         let mut forward = || {
             let run = BnRunning { mean: rm.raw(), var: rv.raw(), momentum: 0.03 };
-            let (w, bias) = (w_buf.raw(), b_buf.raw());
             norm::batch_norm_forward(
                 ctx,
                 &d,
                 x.raw(),
-                w,
-                bias,
+                w_buf.raw(),
+                b_buf.raw(),
                 1e-3,
                 Some(run),
                 y.raw(),

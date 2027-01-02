@@ -168,22 +168,20 @@ fn gen_optim_many_hetero(spec: &Spec) -> String {
     let mut s = format!("alias V = {};\n", vty(spec.get_bool("VEC4")));
     emit_optim_pgs(&mut s, j, ns, "read_write", "read_write", "V");
     emit_packed_main_hdr(&mut s, j, 256, "", "", &|t| base_off + t * stride);
-    s.push_str("  var i = 0u;\n  var in_b = false;\n  var p = V(0.0);\n  var g = V(0.0);\n");
-    if ns >= 1 {
-        s.push_str("  var s0 = V(0.0);\n");
-    }
-    if ns >= 2 {
-        s.push_str("  var s1 = V(0.0);\n");
-    }
-    if mode == 2 {
-        s.push_str("  var dec = 1.0;\n  var step_sz = 0.0;\n");
-        if per_bc2 {
-            s.push_str("  var bc2 = 1.0;\n");
+    let _ = writeln!(
+        s,
+        "  var i = 0u; var in_b = false; var p = V(0.0); var g = V(0.0);{}{}\n  switch j {{",
+        match ns {
+            0 => "",
+            1 => " var s0 = V(0.0);",
+            _ => " var s0 = V(0.0); var s1 = V(0.0);",
+        },
+        match (mode == 2, per_bc2) {
+            (true, true) => " var dec = 1.0; var step_sz = 0.0; var bc2 = 1.0;",
+            (true, false) => " var dec = 1.0; var step_sz = 0.0;",
+            (false, _) => " var lr = 0.0; var wd = 0.0;",
         }
-    } else {
-        s.push_str("  var lr = 0.0;\n  var wd = 0.0;\n");
-    }
-    s.push_str("  switch j {\n");
+    );
     for t in 0..j {
         let off = base_off + t * stride;
         let load_s = match ns {
@@ -192,18 +190,14 @@ fn gen_optim_many_hetero(spec: &Spec) -> String {
             _ => format!(" s0 = S0_{t}[i]; s1 = S1_{t}[i];"),
         };
         let load_u = if mode == 2 {
-            if per_bc2 {
-                format!(" dec = pf({}u); step_sz = pf({}u); bc2 = pf({}u);", off + 2, off + 3, off + 4)
-            } else {
-                format!(" dec = pf({}u); step_sz = pf({}u);", off + 2, off + 3)
-            }
+            let b = if per_bc2 { format!(" bc2 = pf({}u);", off + 4) } else { String::new() };
+            format!(" dec = pf({}u); step_sz = pf({}u);{b}", off + 2, off + 3)
         } else {
             format!(" lr = pf({}u); wd = pf({}u);", off + 2, off + 3)
         };
         let _ = writeln!(
             s,
-            "  case {t}u: {{ i = (w - pu({off}u)) * 256u + lid; in_b = i < pu({}u); \
-             if (in_b) {{ p = P{t}[i]; g = G{t}[i];{load_s}{load_u} }} }}",
+            "  case {t}u: {{ i = (w - pu({off}u)) * 256u + lid; in_b = i < pu({}u); if (in_b) {{ p = P{t}[i]; g = G{t}[i];{load_s}{load_u} }} }}",
             off + 1,
         );
     }
@@ -212,10 +206,7 @@ fn gen_optim_many_hetero(spec: &Spec) -> String {
         let bc2 = if per_bc2 { "bc2" } else { "pf(6u)" };
         let _ = writeln!(
             s,
-            "  if (dec != 1.0) {{ p = p * dec; }}\n\
-             \x20 s0 = pf(1u) * s0 + pf(2u) * g;\n\
-             \x20 s1 = pf(3u) * s1 + pf(4u) * (g * g);\n\
-             \x20 p = p + (-step_sz) * {};",
+            "  if (dec != 1.0) {{ p = p * dec; }} s0 = pf(1u) * s0 + pf(2u) * g; s1 = pf(3u) * s1 + pf(4u) * (g * g); p = p + (-step_sz) * {};",
             adamw_direction(spec.get_bool("VEC4"), 7, "s0", "s1", bc2, "pf(5u)"),
         );
     } else {
@@ -423,56 +414,50 @@ enum HeteroFamily {
 }
 
 fn exact_update_bits(u: &OptimUpdate) -> (u8, [u32; 8], bool, bool) {
+    let b = f32::to_bits;
     match *u {
-        OptimUpdate::Sgd { lr, momentum, weight_decay, nesterov } => {
-            (0, [lr.to_bits(), momentum.to_bits(), weight_decay.to_bits(), 0, 0, 0, 0, 0], nesterov, false)
+        OptimUpdate::Sgd { lr, momentum: m, weight_decay: w, nesterov: n } => {
+            (0, [b(lr), b(m), b(w), 0, 0, 0, 0, 0], n, false)
         }
-        OptimUpdate::SgdDecoupled { lr, momentum, wd_step, nesterov, cautious } => {
-            (1, [lr.to_bits(), momentum.to_bits(), wd_step.to_bits(), 0, 0, 0, 0, 0], nesterov, cautious)
+        OptimUpdate::SgdDecoupled { lr, momentum: m, wd_step: w, nesterov: n, cautious: c } => {
+            (1, [b(lr), b(m), b(w), 0, 0, 0, 0, 0], n, c)
         }
-        OptimUpdate::SgdCautious { lr, momentum, weight_decay, nesterov } => {
-            (2, [lr.to_bits(), momentum.to_bits(), weight_decay.to_bits(), 0, 0, 0, 0, 0], nesterov, false)
+        OptimUpdate::SgdCautious { lr, momentum: m, weight_decay: w, nesterov: n } => {
+            (2, [b(lr), b(m), b(w), 0, 0, 0, 0, 0], n, false)
         }
-        OptimUpdate::SgdDecoupledCautious { lr, momentum, wd_step, nesterov, cautious_wd } => {
-            (3, [lr.to_bits(), momentum.to_bits(), wd_step.to_bits(), 0, 0, 0, 0, 0], nesterov, cautious_wd)
+        OptimUpdate::SgdDecoupledCautious { lr, momentum: m, wd_step: w, nesterov: n, cautious_wd: c } => {
+            (3, [b(lr), b(m), b(w), 0, 0, 0, 0, 0], n, c)
         }
         OptimUpdate::AdamW {
             decay,
-            beta1,
-            one_minus_beta1,
-            beta2,
-            one_minus_beta2,
-            step_size,
-            bc2_sqrt,
+            beta1: b1,
+            one_minus_beta1: ob1,
+            beta2: b2,
+            one_minus_beta2: ob2,
+            step_size: ss,
+            bc2_sqrt: bc2,
             eps,
         } => (
             4,
-            [
-                decay.map_or(0, f32::to_bits),
-                beta1.to_bits(),
-                one_minus_beta1.to_bits(),
-                beta2.to_bits(),
-                one_minus_beta2.to_bits(),
-                step_size.to_bits(),
-                bc2_sqrt.to_bits(),
-                eps.to_bits(),
-            ],
+            [decay.map_or(0, b), b(b1), b(ob1), b(b2), b(ob2), b(ss), b(bc2), b(eps)],
             decay.is_some(),
             false,
         ),
-        OptimUpdate::Axpby { a, b } => (5, [a.to_bits(), b.to_bits(), 0, 0, 0, 0, 0, 0], false, false),
+        OptimUpdate::Axpby { a, b: bb } => (5, [b(a), b(bb), 0, 0, 0, 0, 0, 0], false, false),
     }
 }
 
 fn family_of(u: &OptimUpdate, ns: usize) -> Result<HeteroFamily> {
     match *u {
-        OptimUpdate::AdamW { beta1, one_minus_beta1, beta2, one_minus_beta2, eps, .. } => {
+        OptimUpdate::AdamW {
+            beta1: b1, one_minus_beta1: ob1, beta2: b2, one_minus_beta2: ob2, eps, ..
+        } => {
             shape_error_if!(ns != 2, "optimizer_step_many_hetero: AdamW needs exp_avg and exp_avg_sq");
             Ok(HeteroFamily::AdamW {
-                b1: beta1.to_bits(),
-                ob1: one_minus_beta1.to_bits(),
-                b2: beta2.to_bits(),
-                ob2: one_minus_beta2.to_bits(),
+                b1: b1.to_bits(),
+                ob1: ob1.to_bits(),
+                b2: b2.to_bits(),
+                ob2: ob2.to_bits(),
                 eps: eps.to_bits(),
             })
         }
@@ -531,27 +516,21 @@ pub fn optimizer_step_many_hetero(ctx: &GpuContext, items: &[ManyHeteroItem<'_>]
         "optimizer_step_many_hetero",
     )?;
 
-    type ExactUpdateBits = (u8, [u32; 8], bool, bool);
-    struct HeteroBucket<'a> {
-        fam: HeteroFamily,
-        exact: Option<ExactUpdateBits>,
-        items: Vec<ManyHeteroItem<'a>>,
-    }
-
-    let mut buckets: Vec<HeteroBucket<'_>> = Vec::new();
+    type ExactBits = (u8, [u32; 8], bool, bool);
+    let mut buckets: Vec<(HeteroFamily, Option<ExactBits>, Vec<ManyHeteroItem<'_>>)> = Vec::new();
     for (&it, fam) in items.iter().zip(families) {
         if it.n == 0 {
             continue;
         }
         let exact = matches!(fam, HeteroFamily::Exact(_)).then(|| exact_update_bits(&it.update));
-        if let Some(b) = buckets.iter_mut().find(|b| b.fam == fam && b.exact == exact) {
-            b.items.push(it);
+        if let Some(b) = buckets.iter_mut().find(|b| b.0 == fam && b.1 == exact) {
+            b.2.push(it);
         } else {
-            buckets.push(HeteroBucket { fam, exact, items: vec![it] });
+            buckets.push((fam, exact, vec![it]));
         }
     }
 
-    for HeteroBucket { fam, items: bucket, .. } in buckets {
+    for (fam, _, bucket) in buckets {
         let first_bits = exact_update_bits(&bucket[0].update);
         if matches!(fam, HeteroFamily::Exact(_))
             || bucket.iter().all(|it| exact_update_bits(&it.update) == first_bits)

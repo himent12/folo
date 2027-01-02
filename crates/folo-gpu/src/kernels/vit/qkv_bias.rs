@@ -38,25 +38,13 @@ fn gen_pack_bias_bwd(s: &Spec) -> String {
     w.push_str(&typed_io("E", "VD", Some("OUT"), s.get_bool("T_F16"), vec4));
     let _ = write!(
         w,
-        "alias V = {v};\n{}\
-         var<workgroup> sh_q: array<V, 256>;\n\
-         var<workgroup> sh_k: array<V, 256>;\n\
-         var<workgroup> sh_v: array<V, 256>;\n\
-         @compute @workgroup_size(32, 8)\n\
-         fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>,\n\
-         \x20       @builtin(local_invocation_id) lid: vec3<u32>) {{\n\
-         \x20 let g = wid.y * nwg.x + wid.x;\n\
-         \x20 let rows = pu(0u); let total_n = pu(1u); let heads = pu(2u); let hd_u = pu(3u); let c_u = heads * hd_u;\n\
-         {}\
-         \x20 let col_groups = pu({base}u); let splits = pu({}u); let chunk = pu({}u);\n\
-         \x20 let sidx = g / col_groups; let col = (g % col_groups) * 32u + lid.x;\n\
-         \x20 let valid = sidx < splits && col < c_u;\n\
-         \x20 let hi = col / hd_u; let j = col - hi * hd_u;\n\
-         \x20 var aq = V(0.0); var ak = V(0.0); var av = V(0.0);\n\
-         \x20 if (valid) {{\n\
-         \x20   let start = sidx * chunk; let end = min(start + chunk, rows);\n\
-         \x20   for (var bn = start + lid.y; bn < end; bn += 8u) {{\n\
-         \x20     let bi = bn / total_n; let tok = bn - bi * total_n;\n",
+        "alias V = {v};\n{}var<workgroup> sh_q: array<V, 256>; var<workgroup> sh_k: array<V, 256>; var<workgroup> sh_v: array<V, 256>;
+@compute @workgroup_size(32, 8) fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{
+  let g = wid.y * nwg.x + wid.x; let rows = pu(0u); let total_n = pu(1u); let heads = pu(2u); let hd_u = pu(3u); let c_u = heads * hd_u;
+{}  let col_groups = pu({base}u); let splits = pu({}u); let chunk = pu({}u);
+  let sidx = g / col_groups; let col = (g % col_groups) * 32u + lid.x; let valid = sidx < splits && col < c_u;
+  let hi = col / hd_u; let j = col - hi * hd_u; var aq = V(0.0); var ak = V(0.0); var av = V(0.0);
+  if (valid) {{ let start = sidx * chunk; let end = min(start + chunk, rows); for (var bn = start + lid.y; bn < end; bn += 8u) {{ let bi = bn / total_n; let tok = bn - bi * total_n;\n",
         emit_binds(&[("DQ", "EG"), ("DK", "EG"), ("DV", "EG")], &[("D_QKV", "E"), ("PART_B", "V")]),
         if windowed { wgsl_window_params() } else { "" },
         base + 1,
@@ -65,40 +53,20 @@ fn gen_pack_bias_bwd(s: &Spec) -> String {
     if windowed {
         let _ = write!(
             w,
-            "      var vq = V(0.0); var vk = V(0.0); var vv = V(0.0);\n\
-             \x20     if (tok >= num_reg) {{\n\
-             {}\
-             \x20       vq = VE(DQ[src]); vk = VE(DK[src]); vv = VE(DV[src]);\n\
-             \x20     }} else {{\n\
-             \x20       for (var wi = 0u; wi < num_win; wi += 1u) {{\n\
-             \x20         let src = (((bi * num_win + wi) * heads + hi) * seq_w + tok) * hd_u + j;\n\
-             \x20         vq += VE(DQ[src]); vk += VE(DK[src]); vv += VE(DV[src]);\n\
-             \x20       }}\n\
-             \x20     }}\n",
+            "      var vq = V(0.0); var vk = V(0.0); var vv = V(0.0);
+      if (tok >= num_reg) {{\n{}        vq = VE(DQ[src]); vk = VE(DK[src]); vv = VE(DV[src]);
+      }} else {{ for (var wi = 0u; wi < num_win; wi += 1u) {{ let src = (((bi * num_win + wi) * heads + hi) * seq_w + tok) * hd_u + j; vq += VE(DQ[src]); vk += VE(DK[src]); vv += VE(DV[src]); }} }}\n",
             wgsl_window_src(),
         );
     } else {
-        w.push_str(
-            "      let src = ((bi * heads + hi) * total_n + tok) * hd_u + j;\n\
-             \x20     let vq = VE(DQ[src]); let vk = VE(DK[src]); let vv = VE(DV[src]);\n",
-        );
+        w.push_str("      let src = ((bi * heads + hi) * total_n + tok) * hd_u + j; let vq = VE(DQ[src]); let vk = VE(DK[src]); let vv = VE(DV[src]);\n");
     }
     let _ = write!(
         w,
-        "      let dst = bn * (3u * c_u) + col;\n\
-         \x20     D_QKV[dst] = OUT(vq); D_QKV[dst + c_u] = OUT(vk); D_QKV[dst + 2u * c_u] = OUT(vv);\n\
-         \x20     aq += vq; ak += vk; av += vv;\n\
-         \x20   }}\n\
-         \x20 }}\n\
-         \x20 let slot = lid.y * 32u + lid.x; sh_q[slot] = aq; sh_k[slot] = ak; sh_v[slot] = av;\n\
-         \x20 workgroupBarrier();\n\
-         \x20 if (lid.y == 0u && valid) {{\n\
-         \x20   let p = sidx * (3u * c_u) + col;\n\
-         \x20   PART_B[p] = {};\n\
-         \x20   PART_B[p + c_u] = {};\n\
-         \x20   PART_B[p + 2u * c_u] = {};\n\
-         \x20 }}\n\
-         }}\n",
+        "      let dst = bn * (3u * c_u) + col; D_QKV[dst] = OUT(vq); D_QKV[dst + c_u] = OUT(vk); D_QKV[dst + 2u * c_u] = OUT(vv); aq += vq; ak += vk; av += vv;
+  }} }}
+  let slot = lid.y * 32u + lid.x; sh_q[slot] = aq; sh_k[slot] = ak; sh_v[slot] = av; workgroupBarrier();
+  if (lid.y == 0u && valid) {{ let p = sidx * (3u * c_u) + col; PART_B[p] = {}; PART_B[p + c_u] = {}; PART_B[p + 2u * c_u] = {}; }}\n}}\n",
         wgsl_sum8_col("sh_q"),
         wgsl_sum8_col("sh_k"),
         wgsl_sum8_col("sh_v"),

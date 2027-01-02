@@ -31,13 +31,9 @@ use crate::pipeline::{Access, KernelDef, Params, Spec};
 
 use Access::{Read as R, ReadWrite as RW};
 
-/// Most blocks of 4×4 values that one lane holds: `C <= 1024`.
 pub(crate) const MAX_COLS: usize = 8;
-/// Subgroups of a forward workgroup, which together read 32 neighbouring positions of every channel.
 const FWD_WARPS: u32 = 8;
-/// Subgroups to aim for in a backward: enough to keep the memory busy, few enough that the partial sums stay small.
 const TARGET_SUBGROUPS: usize = 512;
-/// Below this `eps` the ordinary LayerNorm also rescales tiny variances.
 const MIN_EPS: f32 = 1e-30;
 
 static NORM_PLANES_FWD: KernelDef =
@@ -112,30 +108,20 @@ fn io(s: &Spec, types: &[(&str, &str, Option<&str>, &str)]) -> String {
 fn gen_norm_planes_fwd(s: &Spec) -> String {
     let body = repeat(
         "fn planes_fwd(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {\n\
-         \x20 let quad = (wid.y * nwg.x + wid.x) * WARPS + min(sgid, WARPS - 1u);\n\
-         \x20 let live = quad < pu(0u); let n4 = pu(1u); let units = pu(2u);\n\
-         \x20 let inv_c = pf(3u); let eps = vec4<f32>(pf(4u));\n\
-         \x20 let src = quad / n4 * units * 4u * n4 + quad % n4; let dst = quad * 4u * units;\n\
+         \x20 let quad = (wid.y * nwg.x + wid.x) * WARPS + min(sgid, WARPS - 1u); let live = quad < pu(0u); let n4 = pu(1u); let units = pu(2u); let inv_c = pf(3u); let eps = vec4<f32>(pf(4u)); let src = quad / n4 * units * 4u * n4 + quad % n4; let dst = quad * 4u * units;\n\
          \x20 let u# = lane + #u * 32u; let on# = live && u# < units; let a# = select(0u, src + u# * 4u * n4, on#);\n\
          \x20 let x#_@ = select(vec4<f32>(0.0), VX(X[a# + @u * n4]), on#);\n\
-         \x20 let first = subgroupBroadcastFirst(x0_0);\n\
-         \x20 var s = vec4<f32>(0.0);\n\
+         \x20 let first = subgroupBroadcastFirst(x0_0); var s = vec4<f32>(0.0);\n\
          \x20 if (on#) { s += (x#_0 - first) + (x#_1 - first) + (x#_2 - first) + (x#_3 - first); }\n\
-         \x20 let mean = first + subgroupAdd(s) * inv_c;\n\
-         \x20 var q = vec4<f32>(0.0);\n\
+         \x20 let mean = first + subgroupAdd(s) * inv_c; var q = vec4<f32>(0.0);\n\
          \x20 if (on#) { let a = x#_0 - mean; let b = x#_1 - mean; let c = x#_2 - mean; let d = x#_3 - mean; q += a * a + b * b + c * c + d * d; }\n\
-         \x20 let rstd = inverseSqrt(subgroupAdd(q) * inv_c + eps);\n\
-         \x20 if (STATS && live && lane == 0u) { ST[quad * 2u] = mean; ST[quad * 2u + 1u] = rstd; }\n\
-         \x20 if (on#) { planes_out(x#_0, x#_1, x#_2, x#_3, mean, rstd, u#, dst + u#, units); }\n\
-         }\n",
+         \x20 let rstd = inverseSqrt(subgroupAdd(q) * inv_c + eps); if (STATS && live && lane == 0u) { ST[quad * 2u] = mean; ST[quad * 2u + 1u] = rstd; }\n\
+         \x20 if (on#) { planes_out(x#_0, x#_1, x#_2, x#_3, mean, rstd, u#, dst + u#, units); }\n}\n",
         s.get_u32("COLS", 1),
     );
     format!(
         "const WARPS: u32 = {FWD_WARPS}u;\n{}{}\
-         fn planes_out(x0: vec4<f32>, x1: vec4<f32>, x2: vec4<f32>, x3: vec4<f32>, mean: vec4<f32>, rstd: vec4<f32>, u: u32, at: u32, units: u32) {{\n\
-         \x20 var w = vec4<f32>(1.0); if (HAS_W) {{ w = VW(W[u]); }} var b = vec4<f32>(0.0); if (HAS_B) {{ b = VB(B[u]); }}\n\
-         \x20 let y0 = (x0 - mean) * rstd * w.x + b.x; let y1 = (x1 - mean) * rstd * w.y + b.y;\n\
-         \x20 let y2 = (x2 - mean) * rstd * w.z + b.z; let y3 = (x3 - mean) * rstd * w.w + b.w;\n{}}}\n{body}{}",
+         fn planes_out(x0: vec4<f32>, x1: vec4<f32>, x2: vec4<f32>, x3: vec4<f32>, mean: vec4<f32>, rstd: vec4<f32>, u: u32, at: u32, units: u32) {{ var w = vec4<f32>(1.0); if (HAS_W) {{ w = VW(W[u]); }} var b = vec4<f32>(0.0); if (HAS_B) {{ b = VB(B[u]); }} let y0 = (x0 - mean) * rstd * w.x + b.x; let y1 = (x1 - mean) * rstd * w.y + b.y; let y2 = (x2 - mean) * rstd * w.z + b.z; let y3 = (x3 - mean) * rstd * w.w + b.w;\n{}}}\n{body}{}",
         io(s, &[("EX", "VX", None, "X_F16"), ("EW", "VW", None, "W_F16"), ("EB", "VB", None, "B_F16")]),
         io(s, &[("EY", "VY", Some("YOUT"), "Y_F16")])
             + &emit_binds(&[("X", "EX"), ("W", "EW"), ("B", "EB")], &[("Y", "EY"), ("ST", "vec4<f32>")]),
@@ -148,56 +134,36 @@ fn gen_norm_planes_bwd(s: &Spec) -> String {
     let cols = s.get_u32("COLS", 1);
     let start = repeat(
         "fn planes_bwd(wid: vec3<u32>, nwg: vec3<u32>, lid: u32, sgid: u32, lane: u32) {\n\
-         \x20 let part = (wid.y * nwg.x + wid.x) * 2u + min(sgid, 1u);\n\
-         \x20 let quads = pu(0u); let n4 = pu(1u); let units = pu(2u); let inv_c = pf(5u);\n\
-         \x20 let live = part < pu(3u); let out = part * units; let l4 = lane & 3u;\n\
-         \x20 let u# = lane + #u * 32u; let in# = live && u# < units;\n\
-         \x20 var w# = vec4<f32>(1.0); if (HAS_W && in#) { w# = VW(W[u#]); }\n\
-         \x20 var aw# = vec4<f32>(0.0); var ab# = vec4<f32>(0.0);\n\
-         \x20 for (var k = 0u; k < pu(4u); k += 1u) {\n\
-         \x20   let first = (k * pu(3u) + part) * 4u;\n",
+         \x20 let part = (wid.y * nwg.x + wid.x) * 2u + min(sgid, 1u); let quads = pu(0u); let n4 = pu(1u); let units = pu(2u); let inv_c = pf(5u); let live = part < pu(3u); let out = part * units; let l4 = lane & 3u;\n\
+         \x20 let u# = lane + #u * 32u; let in# = live && u# < units; var w# = vec4<f32>(1.0); if (HAS_W && in#) { w# = VW(W[u#]); } var aw# = vec4<f32>(0.0); var ab# = vec4<f32>(0.0);\n\
+         \x20 for (var k = 0u; k < pu(4u); k += 1u) { let first = (k * pu(3u) + part) * 4u;\n",
         cols,
     );
     let quad = repeat(
         "    var d#_$_@: vec4<f32>;\n\
-         \x20   {\n\
-         \x20     let on = live && first + $u < quads; let quad = select(0u, first + $u, on);\n\
-         \x20     let src = quad / n4 * units * 4u * n4 + quad % n4; let tok = quad * 4u * units;\n\
-         \x20     let mean = ST[quad * 2u]; let rstd = ST[quad * 2u + 1u];\n\
+         \x20   { let on = live && first + $u < quads; let quad = select(0u, first + $u, on); let src = quad / n4 * units * 4u * n4 + quad % n4; let tok = quad * 4u * units; let mean = ST[quad * 2u]; let rstd = ST[quad * 2u + 1u];\n\
          \x20     let on# = on && in#; let a# = select(0u, src + u# * 4u * n4, on#); let t# = select(0u, tok + u#, on#);\n\
          \x20     let x#_@ = VX(X[a# + @u * n4]); let r#_@ = VG(G[t# + @u * units]);\n\
-         \x20     let g#_@ = select(vec4<f32>(0.0), vec4<f32>(r#_0[@], r#_1[@], r#_2[@], r#_3[@]), on#);\n\
-         \x20     let h#_@ = select(vec4<f32>(0.0), (x#_@ - mean) * rstd, on#); let v#_@ = g#_@ * w#[@];\n\
+         \x20     let g#_@ = select(vec4<f32>(0.0), vec4<f32>(r#_0[@], r#_1[@], r#_2[@], r#_3[@]), on#); let h#_@ = select(vec4<f32>(0.0), (x#_@ - mean) * rstd, on#); let v#_@ = g#_@ * w#[@];\n\
          \x20     var gh = vec4<f32>(0.0); var sg = vec4<f32>(0.0); var sh = vec4<f32>(0.0);\n\
-         \x20     gh += v#_0 * h#_0 + v#_1 * h#_1 + v#_2 * h#_2 + v#_3 * h#_3;\n\
-         \x20     sg += v#_0 + v#_1 + v#_2 + v#_3; sh += h#_0 + h#_1 + h#_2 + h#_3;\n\
-         \x20     let c2 = subgroupAdd(gh) * inv_c;\n\
-         \x20     let c1 = subgroupAdd(sg) * inv_c - subgroupAdd(sh) * inv_c * c2;\n\
+         \x20     gh += v#_0 * h#_0 + v#_1 * h#_1 + v#_2 * h#_2 + v#_3 * h#_3; sg += v#_0 + v#_1 + v#_2 + v#_3; sh += h#_0 + h#_1 + h#_2 + h#_3;\n\
+         \x20     let c2 = subgroupAdd(gh) * inv_c; let c1 = subgroupAdd(sg) * inv_c - subgroupAdd(sh) * inv_c * c2;\n\
          \x20     d#_$_@ = rstd * (v#_@ - (c1 + h#_@ * c2));\n\
-         \x20     aw# += vec4<f32>(dot(g#_0, h#_0), dot(g#_1, h#_1), dot(g#_2, h#_2), dot(g#_3, h#_3));\n\
-         \x20     ab# += (vec4<f32>(g#_0.x, g#_1.x, g#_2.x, g#_3.x) + vec4<f32>(g#_0.y, g#_1.y, g#_2.y, g#_3.y)) + (vec4<f32>(g#_0.z, g#_1.z, g#_2.z, g#_3.z) + vec4<f32>(g#_0.w, g#_1.w, g#_2.w, g#_3.w));\n\
-         \x20   }\n",
+         \x20     aw# += vec4<f32>(dot(g#_0, h#_0), dot(g#_1, h#_1), dot(g#_2, h#_2), dot(g#_3, h#_3)); ab# += (vec4<f32>(g#_0.x, g#_1.x, g#_2.x, g#_3.x) + vec4<f32>(g#_0.y, g#_1.y, g#_2.y, g#_3.y)) + (vec4<f32>(g#_0.z, g#_1.z, g#_2.z, g#_3.z) + vec4<f32>(g#_0.w, g#_1.w, g#_2.w, g#_3.w)); }\n",
         cols,
     );
     let quads: String = (0..4).map(|q: u32| quad.replace('$', &q.to_string())).collect();
-    // Lane `l4` of four neighbours now holds four quads of its own channels. It swaps them for quad `l4` of the
-    // channels of all four, so that the four lanes write 32 neighbouring bytes.
     let end = repeat(
-        "    swap1(&d#_0_@, &d#_1_@, (lane & 1u) != 0u); swap1(&d#_2_@, &d#_3_@, (lane & 1u) != 0u);\n\
-         \x20   swap2(&d#_0_@, &d#_2_@, (lane & 2u) != 0u); swap2(&d#_1_@, &d#_3_@, (lane & 2u) != 0u);\n\
-         \x20   let mine = live && first + l4 < quads; let to = select(0u, first + l4, mine);\n\
-         \x20   let dst = to / n4 * units * 4u * n4 + to % n4;\n\
-         \x20   let o#_@ = u# - l4 + @u; let e#_@ = dst + o#_@ * 4u * n4;\n\
-         \x20   if (mine && o#_@ < units) { DX[e#_@] = XOUT(d#_@_0); DX[e#_@ + n4] = XOUT(d#_@_1); DX[e#_@ + 2u * n4] = XOUT(d#_@_2); DX[e#_@ + 3u * n4] = XOUT(d#_@_3); }\n\
+        "    swap1(&d#_0_@, &d#_1_@, (lane & 1u) != 0u); swap1(&d#_2_@, &d#_3_@, (lane & 1u) != 0u); swap2(&d#_0_@, &d#_2_@, (lane & 2u) != 0u); swap2(&d#_1_@, &d#_3_@, (lane & 2u) != 0u);\n\
+         \x20   let mine = live && first + l4 < quads; let to = select(0u, first + l4, mine); let dst = to / n4 * units * 4u * n4 + to % n4;\n\
+         \x20   let o#_@ = u# - l4 + @u; let e#_@ = dst + o#_@ * 4u * n4; if (mine && o#_@ < units) { DX[e#_@] = XOUT(d#_@_0); DX[e#_@ + n4] = XOUT(d#_@_1); DX[e#_@ + 2u * n4] = XOUT(d#_@_2); DX[e#_@ + 3u * n4] = XOUT(d#_@_3); }\n\
          \x20 }\n\
-         \x20 if (in#) { PART_W[out + u#] = aw#; PART_B[out + u#] = ab#; }\n\
-         }\n",
+         \x20 if (in#) { PART_W[out + u#] = aw#; PART_B[out + u#] = ab#; }\n}\n",
         cols,
     );
     let swap = |bit: u32| {
         format!(
-            "fn swap{bit}(a: ptr<function, vec4<f32>>, b: ptr<function, vec4<f32>>, high: bool) {{\n\
-             \x20 let y = subgroupShuffleXor(select(*b, *a, high), {bit}u); *a = select(*a, y, high); *b = select(y, *b, high);\n}}\n"
+            "fn swap{bit}(a: ptr<function, vec4<f32>>, b: ptr<function, vec4<f32>>, high: bool) {{ let y = subgroupShuffleXor(select(*b, *a, high), {bit}u); *a = select(*a, y, high); *b = select(y, *b, high); }}\n"
         )
     };
     format!(
@@ -214,6 +180,16 @@ fn gen_norm_planes_bwd(s: &Spec) -> String {
         swap(2),
         wg_entry(64, "planes_bwd", true),
     )
+}
+
+fn planes_spec(has_w: bool, units: usize, opt: &[(&'static str, bool)]) -> Spec {
+    let base = Spec::new()
+        .bool("HAS_W", has_w)
+        .u32("COLS", units.div_ceil(32) as u32)
+        .bool("X_F16", true)
+        .f16(true)
+        .subgroups(true);
+    spec_opt_flags(base, opt)
 }
 
 /// The subgroups of the backward, and the blocks of 16 neighbouring positions that each of them walks.
@@ -255,23 +231,15 @@ pub fn norm_planes_forward(
     }
     let [quads, n4, units] = p.units();
     let half = |t: Option<(&wgpu::Buffer, DType)>| t.is_some_and(|(_, dt)| dt == DType::F16);
-    let spec = Spec::new()
-        .bool("HAS_W", weight.is_some())
-        .bool("HAS_B", bias.is_some())
-        .bool("STATS", stats.is_some())
-        .u32("COLS", units.div_ceil(32) as u32)
-        .bool("X_F16", true)
-        .f16(true)
-        .subgroups(true);
     let flags = [("Y_F16", y.1 == DType::F16), ("W_F16", half(weight)), ("B_F16", half(bias))];
-    let k = ctx.kernel(&NORM_PLANES_FWD, spec_opt_flags(spec, &flags))?;
+    let spec = planes_spec(weight.is_some(), units, &flags)
+        .bool("HAS_B", bias.is_some())
+        .bool("STATS", stats.is_some());
+    let k = ctx.kernel(&NORM_PLANES_FWD, spec)?;
     let params = push_uz(Params::new(), &[quads, n4, units])?.f((1.0 / p.channels as f64) as f32).f(eps);
-    // An unused read-write binding still needs a buffer of its own.
     let scratch = stats.is_none().then(|| ctx.alloc(16)).transpose()?;
     let st = stats.unwrap_or_else(|| scratch.as_ref().expect("allocated above").raw());
-    let read = |t: Option<(&'_ wgpu::Buffer, DType)>| t.map(|(b, _)| b.clone());
-    let (w, b) = (read(weight), read(bias));
-    let (w, b) = (w.as_ref().unwrap_or(ctx.dummy()), b.as_ref().unwrap_or(ctx.dummy()));
+    let (w, b) = (weight.map_or(ctx.dummy(), |(b, _)| b), bias.map_or(ctx.dummy(), |(b, _)| b));
     let wg = FWD_WARPS as usize;
     let grid = ctx.grid_1d((quads.div_ceil(wg) * wg * 32) as u64, FWD_WARPS * 32)?;
     ctx.dispatch(&k, &[x, w, b, y.0, st], &params, grid)
@@ -306,14 +274,8 @@ pub fn norm_planes_backward(
     check_u32_span(prod(&[splits + 1, units.max(4 * (steps + 1))])?, OP)?;
     let part_bytes = DType::F32.bytes(planes_split_values(p));
     let (part_w, part_b) = (ctx.alloc(part_bytes)?, ctx.alloc(part_bytes)?);
-    let spec = Spec::new()
-        .bool("HAS_W", weight.is_some())
-        .u32("COLS", units.div_ceil(32) as u32)
-        .bool("X_F16", true)
-        .f16(true)
-        .subgroups(true);
     let flags = [("G_F16", grad.1 == DType::F16), ("W_F16", weight.is_some_and(|(_, dt)| dt == DType::F16))];
-    let k = ctx.kernel(&NORM_PLANES_BWD, spec_opt_flags(spec, &flags))?;
+    let k = ctx.kernel(&NORM_PLANES_BWD, planes_spec(weight.is_some(), units, &flags))?;
     let params =
         push_uz(Params::new(), &[quads, n4, units, splits, steps])?.f((1.0 / p.channels as f64) as f32);
     let w = weight.map_or(ctx.dummy(), |(w, _)| w);

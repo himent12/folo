@@ -196,6 +196,10 @@ pub(crate) fn try_stride1_maxpool(
 
 const MAX_NAN_SCALAR: &str =
     "fn max_nan(a: f32, b: f32) -> f32 { return select(select(a, b, b > a || isnan1(b)), a, isnan1(a)); }\n";
+const MAX_NAN_BOTH: &str = concat!(
+    "fn max_nan(a: f32, b: f32) -> f32 { return select(select(a, b, b > a || isnan1(b)), a, isnan1(a)); }\n",
+    "fn max_nan4(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> { return select(select(a, b, (b > a) | isnan4(b)), a, isnan4(a)); }\n"
+);
 const VI_HELPERS: &str = "struct VI { v: f32, i: i32 }\nstruct VI4 { v: vec4<f32>, i: vec4<i32> }\n\
 fn pick_vi(a: VI, b: VI) -> VI { if (b.i < 0) { return a; } if (a.i < 0) { return b; } let take_b = !isnan1(a.v) && (isnan1(b.v) || b.v > a.v); return VI(select(a.v, b.v, take_b), select(a.i, b.i, take_b)); }\n\
 fn take_vi4(av: vec4<f32>, ai: vec4<i32>, bv: vec4<f32>, bi: vec4<i32>) -> vec4<bool> { return (bi >= vec4<i32>(0)) & ((ai < vec4<i32>(0)) | (!isnan4(av) & (isnan4(bv) | (bv > av)))); }\n";
@@ -256,14 +260,7 @@ fn vec4_pool_hdr(with_idx: bool, in_n: u32, h_n: u32, kw: u32) -> String {
         if with_idx { &[("Y", "vec4<T>"), ("YI", "vec4<u32>")] } else { &[("Y", "vec4<T>")] };
     let sh_hi =
         if with_idx { format!("var<workgroup> sh_hi: array<vec4<i32>, {h_n}u>;\n") } else { String::new() };
-    let extra = if with_idx {
-        VI_HELPERS
-    } else {
-        concat!(
-            "fn max_nan(a: f32, b: f32) -> f32 { return select(select(a, b, b > a || isnan1(b)), a, isnan1(a)); }\n",
-            "fn max_nan4(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> { return select(select(a, b, (b > a) | isnan4(b)), a, isnan4(a)); }\n"
-        )
-    };
+    let extra = if with_idx { VI_HELPERS } else { MAX_NAN_BOTH };
     format!(
         "{}var<workgroup> sh_in: array<vec4<f32>, {in_n}u>; var<workgroup> sh_h: array<vec4<f32>, {h_n}u>;\n{sh_hi}{WGSL_ISNAN1}{WGSL_ISNAN4}{extra}{}",
         emit_binds(&[("X", "vec4<T>")], rws),
@@ -497,11 +494,11 @@ const SPPF_TILED_SMEM_BYTES: u32 = (28 * 28 + 28 * 24) * 4; // 5,824 B
 
 fn sppf_vec4_plan(ctx: &GpuContext, hw4: usize) -> Option<(u32, u32)> {
     let (cap, wg) = if hw4 <= SPPF_VEC4_TINY_CAP as usize {
-        (SPPF_VEC4_TINY_CAP, 128u32)
+        (SPPF_VEC4_TINY_CAP, 128)
     } else if hw4 <= PLANE_VEC4_SMALL_CAP {
-        (PLANE_VEC4_SMALL_CAP as u32, 128u32)
+        (PLANE_VEC4_SMALL_CAP as u32, 128)
     } else if hw4 <= PLANE_VEC4_LARGE_CAP {
-        (PLANE_VEC4_LARGE_CAP as u32, 256u32)
+        (PLANE_VEC4_LARGE_CAP as u32, 256)
     } else {
         return None;
     };
@@ -510,31 +507,25 @@ fn sppf_vec4_plan(ctx: &GpuContext, hw4: usize) -> Option<(u32, u32)> {
 
 fn sppf_scalar_plan(ctx: &GpuContext, hw: usize) -> Option<(u32, u32)> {
     let cap = SPPF_SCALAR_CAPS.into_iter().find(|&c| hw <= c as usize)?;
-    let wg = if cap <= 256 { 128u32 } else { 256u32 };
-    (cap.saturating_mul(8) <= ctx.caps().max_workgroup_storage).then_some((cap, wg))
+    (cap.saturating_mul(8) <= ctx.caps().max_workgroup_storage)
+        .then_some((cap, if cap <= 256 { 128 } else { 256 }))
 }
 
 fn gen_sppf_vec4(cap: u32) -> String {
     let wg = if cap > 256 { 256u32 } else { 128u32 };
-    let one_slot = cap <= wg;
     let hdr = format!(
         "{}var<workgroup> sh_a: array<vec4<f32>, {cap}u>; var<workgroup> sh_b: array<vec4<f32>, {cap}u>;\n\
-         {WGSL_ISNAN1}{WGSL_ISNAN4}\
-         fn max_nan(a: f32, b: f32) -> f32 {{ return select(select(a, b, b > a || isnan1(b)), a, isnan1(a)); }}\n\
-         fn max_nan4(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {{ return select(select(a, b, (b > a) | isnan4(b)), a, isnan4(a)); }}\n\
-         {}",
+         {WGSL_ISNAN1}{WGSL_ISNAN4}{MAX_NAN_BOTH}{}",
         emit_binds(&[("X", "vec4<T>")], &[("Y", "vec4<T>")]),
         emit_horiz_vec4(5, false),
     );
-    // Unroll the 3 pooling stages so every `workgroupBarrier()` sits in top-level uniform control flow
-    // (FXC rejects `workgroupBarrier()` inside loops / `if (s < 3u)` with error X3663).
-    // When `one_slot`, every active thread owns one vec4 slot so geometry and clamped vertical indices hoist once.
-    let (setup, init, stages) = if one_slot {
-        let mut st = String::new();
+    // Unroll the 3 stages so every workgroupBarrier() stays in top-level uniform control flow (FXC X3663).
+    let mut stages = String::new();
+    let (setup, init) = if cap <= wg {
         for s in 1..=3u32 {
             let (wb, bar) = if s < 3 { (" sh_a[lid] = m;", "\n  workgroupBarrier();") } else { ("", "") };
             let _ = write!(
-                st,
+                stages,
                 "  if (live) {{ let left = select(neg_inf, sh_a[l_idx], hl); let right = select(neg_inf, sh_a[r_idx], hr); sh_b[lid] = horiz_max_vec4(left, sh_a[lid], right); }}\n\
                  \x20 workgroupBarrier();\n\
                  \x20 if (live) {{ let m = max_nan4(max_nan4(max_nan4(max_nan4(sh_b[r0], sh_b[r1]), sh_b[lid]), sh_b[r3]), sh_b[r4]);{wb} Y[y_base4 + {s}u * c_stride4 + lid] = vec4<T>(m); }}{bar}\n"
@@ -546,16 +537,13 @@ fn gen_sppf_vec4(cap: u32) -> String {
              \x20 let l_idx = select(0u, lid - 1u, hl); let r_idx = select(0u, lid + 1u, hr); let yi = i32(y);\n\
              \x20 let r0 = u32(max(yi - 2, 0)) * w4 + x4; let r1 = u32(max(yi - 1, 0)) * w4 + x4;\n\
              \x20 let r3 = u32(min(yi + 1, h_max)) * w4 + x4; let r4 = u32(min(yi + 2, h_max)) * w4 + x4;\n",
-            "  if (live) { let v = vec4<f32>(X[x_base4 + lid]); sh_a[lid] = v; Y[y_base4 + lid] = vec4<T>(v); }\n"
-                .to_string(),
-            st,
+            "  if (live) { let v = vec4<f32>(X[x_base4 + lid]); sh_a[lid] = v; Y[y_base4 + lid] = vec4<T>(v); }\n".into(),
         )
     } else {
-        let mut st = String::new();
         for s in 1..=3u32 {
             let (wb, bar) = if s < 3 { (" sh_a[u] = m;", "\n  workgroupBarrier();") } else { ("", "") };
             let _ = write!(
-                st,
+                stages,
                 "  if (valid) {{ for (var u = lid; u < hw4; u += {wg}u) {{ let y = u / w4; let x4 = u - y * w4; let hl = x4 > 0u; let hr = x4 + 1u < w4; let left = select(neg_inf, sh_a[select(0u, u - 1u, hl)], hl); let right = select(neg_inf, sh_a[select(0u, u + 1u, hr)], hr); sh_b[u] = horiz_max_vec4(left, sh_a[u], right); }} }}\n\
                  \x20 workgroupBarrier();\n\
                  \x20 if (valid) {{ let dst_base4 = y_base4 + {s}u * c_stride4; for (var u = lid; u < hw4; u += {wg}u) {{ let y = u / w4; let x4 = u - y * w4; let yi = i32(y); let r0 = u32(max(yi - 2, 0)) * w4 + x4; let r1 = u32(max(yi - 1, 0)) * w4 + x4; let r3 = u32(min(yi + 1, h_max)) * w4 + x4; let r4 = u32(min(yi + 2, h_max)) * w4 + x4; let m = max_nan4(max_nan4(max_nan4(max_nan4(sh_b[r0], sh_b[r1]), sh_b[u]), sh_b[r3]), sh_b[r4]);{wb} Y[dst_base4 + u] = vec4<T>(m); }} }}{bar}\n"
@@ -566,7 +554,6 @@ fn gen_sppf_vec4(cap: u32) -> String {
             format!(
                 "  if (valid) {{ for (var u = lid; u < hw4; u += {wg}u) {{ let v = vec4<f32>(X[x_base4 + u]); sh_a[u] = v; Y[y_base4 + u] = vec4<T>(v); }} }}\n"
             ),
-            st,
         )
     };
     format!(

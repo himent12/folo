@@ -223,14 +223,13 @@ mod tests {
             );
             let [b33, b13, b31, b11, bg] = [&w33, &w13, &w31, &w11, &gid].map(|v| upload_pod(&ctx, v));
             let out = alloc_f32(&ctx, pairs * 9);
-            let g_opt = has_gid.then_some(bg.raw());
             ws_repconv_fold_fwd(
                 &ctx,
                 b33.raw(),
                 b13.raw(),
                 b31.raw(),
                 b11.raw(),
-                g_opt,
+                has_gid.then_some(bg.raw()),
                 out.raw(),
                 [co, ci],
                 DType::F32,
@@ -259,10 +258,9 @@ mod tests {
                     (0..9).for_each(|k| assert_eq!(got[b9 + k].to_bits(), want[k].to_bits()));
                 }
             }
-
             let grad = unif_vec(&mut rng, pairs * 9, -2.0, 2.0);
-            let bgrad = upload_pod(&ctx, &grad);
-            let [dw13, dw31, dw11, dgid] = [pairs * 3, pairs * 3, pairs, co].map(|n| alloc_f32(&ctx, n));
+            let (bgrad, [dw13, dw31, dw11, dgid]) =
+                (upload_pod(&ctx, &grad), [pairs * 3, pairs * 3, pairs, co].map(|n| alloc_f32(&ctx, n)));
             ws_repconv_fold_bwd(
                 &ctx,
                 bgrad.raw(),
@@ -281,13 +279,20 @@ mod tests {
             );
             for (idx, &v11) in g11.iter().enumerate() {
                 let (b9, b3) = (idx * 9, idx * 3);
-                assert_eq!(&g13[b3..b3 + 3], &[grad[b9 + 3], grad[b9 + 4], grad[b9 + 5]]);
-                assert_eq!(&g31[b3..b3 + 3], &[grad[b9 + 1], grad[b9 + 4], grad[b9 + 7]]);
-                assert_eq!(v11, grad[b9 + 4]);
+                assert_eq!(
+                    (&g13[b3..b3 + 3], &g31[b3..b3 + 3], v11),
+                    (
+                        &[grad[b9 + 3], grad[b9 + 4], grad[b9 + 5]][..],
+                        &[grad[b9 + 1], grad[b9 + 4], grad[b9 + 7]][..],
+                        grad[b9 + 4]
+                    )
+                );
             }
             if has_gid {
-                let gg: Vec<f32> = read_pod(&ctx, dgid.raw(), co);
-                gg.iter().enumerate().for_each(|(c0, &v)| assert_eq!(v, grad[(c0 * ci + c0) * 9 + 4]));
+                read_pod::<f32>(&ctx, dgid.raw(), co)
+                    .iter()
+                    .enumerate()
+                    .for_each(|(c0, &v)| assert_eq!(v, grad[(c0 * ci + c0) * 9 + 4]));
             }
         }
         let d = ctx.alloc(16).unwrap();

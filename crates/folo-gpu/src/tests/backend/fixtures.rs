@@ -60,12 +60,42 @@ pub(super) fn to_dev(t: &Tensor, dev: Device, dt: DType) -> Tensor {
     if g.dtype() == dt { g } else { g.to_dtype(dt).unwrap() }
 }
 
+pub(super) fn to_dev_all<const N: usize>(ts: [&Tensor; N], dev: Device, dt: DType) -> [Tensor; N] {
+    ts.map(|t| to_dev(t, dev, dt))
+}
+
 pub(super) fn lift(t: &Tensor, dev: Device, dt: DType) -> Tensor {
     to_dev(t, dev, dt).detach().requires_grad_()
 }
 
+pub(super) fn lift_all<const N: usize>(ts: [&Tensor; N], dev: Device, dt: DType) -> [Tensor; N] {
+    ts.map(|t| lift(t, dev, dt))
+}
+
 pub(super) fn f32_t(t: &Tensor) -> Tensor {
     t.to_dtype(DType::F32).unwrap()
+}
+
+pub(super) fn bits_v(t: &Tensor) -> Vec<u32> {
+    f32_v(t).into_iter().map(f32::to_bits).collect()
+}
+
+pub(super) fn for_portable(mut f: impl FnMut(bool)) {
+    for portable in [false, true] {
+        let _fg = force_no_subgroups(portable);
+        f(portable);
+    }
+}
+
+#[track_caller]
+pub(super) fn assert_f16_ov4(vals: &[f32]) {
+    assert!(
+        vals[0] == f32::INFINITY
+            && (vals[1] - 65_504.0).abs() < 1.0
+            && vals[2].is_nan()
+            && (vals[3] - 1.0).abs() < 1e-2,
+        "unexpected f16 overflow/NaN lanes: {vals:?}"
+    );
 }
 
 pub(super) fn g_slice(v: &[f32], s: impl Into<Shape>, dev: Device) -> Tensor {

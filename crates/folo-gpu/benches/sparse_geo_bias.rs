@@ -56,41 +56,21 @@ impl GeoBench {
     fn forward_unfused(&self) -> Tensor {
         let (b, n, _) = self.boxes.dims3().unwrap();
         let (heads, _) = self.w2.dims2().unwrap();
-        let x1 = self.boxes.narrow(2, 0, 1).unwrap().reshape([b, n]).unwrap();
-        let y1 = self.boxes.narrow(2, 1, 1).unwrap().reshape([b, n]).unwrap();
-        let x2 = self.boxes.narrow(2, 2, 1).unwrap().reshape([b, n]).unwrap();
-        let y2 = self.boxes.narrow(2, 3, 1).unwrap().reshape([b, n]).unwrap();
-        let cx = x1.add(&x2).unwrap().mul_scalar(0.5).unwrap();
-        let cy = y1.add(&y2).unwrap().mul_scalar(0.5).unwrap();
-        let bw = x2.sub(&x1).unwrap().maximum_scalar(1e-3).unwrap();
-        let bh = y2.sub(&y1).unwrap().maximum_scalar(1e-3).unwrap();
-
-        let abs_dx = cx
-            .unsqueeze(2)
-            .unwrap()
-            .sub(&cx.unsqueeze(1).unwrap())
-            .unwrap()
-            .square()
-            .unwrap()
-            .add_scalar(1e-6)
-            .unwrap()
-            .sqrt()
-            .unwrap();
-        let abs_dy = cy
-            .unsqueeze(2)
-            .unwrap()
-            .sub(&cy.unsqueeze(1).unwrap())
-            .unwrap()
-            .square()
-            .unwrap()
-            .add_scalar(1e-6)
-            .unwrap()
-            .sqrt()
-            .unwrap();
-        let bw_i = bw.unsqueeze(2).unwrap();
-        let bh_i = bh.unsqueeze(2).unwrap();
-        let g0 = abs_dx.div(&bw_i).unwrap().add_scalar(1e-3).unwrap().log().unwrap();
-        let g1 = abs_dy.div(&bh_i).unwrap().add_scalar(1e-3).unwrap().log().unwrap();
+        let [x1, y1, x2, y2] =
+            [0, 1, 2, 3].map(|i| self.boxes.narrow(2, i, 1).unwrap().reshape([b, n]).unwrap());
+        let (cx, cy) =
+            (x1.add(&x2).unwrap().mul_scalar(0.5).unwrap(), y1.add(&y2).unwrap().mul_scalar(0.5).unwrap());
+        let (bw, bh) = (
+            x2.sub(&x1).unwrap().maximum_scalar(1e-3).unwrap(),
+            y2.sub(&y1).unwrap().maximum_scalar(1e-3).unwrap(),
+        );
+        let pair_abs = |c: &Tensor| {
+            let d = c.unsqueeze(2).unwrap().sub(&c.unsqueeze(1).unwrap()).unwrap().square().unwrap();
+            d.add_scalar(1e-6).unwrap().sqrt().unwrap()
+        };
+        let (bw_i, bh_i) = (bw.unsqueeze(2).unwrap(), bh.unsqueeze(2).unwrap());
+        let g0 = pair_abs(&cx).div(&bw_i).unwrap().add_scalar(1e-3).unwrap().log().unwrap();
+        let g1 = pair_abs(&cy).div(&bh_i).unwrap().add_scalar(1e-3).unwrap().log().unwrap();
         let g2 = bw.unsqueeze(1).unwrap().div(&bw_i).unwrap().clamp(1e-4, 1e4).unwrap().log().unwrap();
         let g3 = bh.unsqueeze(1).unwrap().div(&bh_i).unwrap().clamp(1e-4, 1e4).unwrap().log().unwrap();
 
@@ -101,39 +81,32 @@ impl GeoBench {
         let inter =
             ix2.sub(&ix1).unwrap().relu().unwrap().mul(&iy2.sub(&iy1).unwrap().relu().unwrap()).unwrap();
         let area = bw.mul(&bh).unwrap();
-        let union = area
-            .unsqueeze(2)
-            .unwrap()
-            .add(&area.unsqueeze(1).unwrap())
-            .unwrap()
-            .sub(&inter)
-            .unwrap()
-            .maximum_scalar(1e-6)
-            .unwrap();
-        let iou = inter.div(&union).unwrap();
-        let geo_rel = Tensor::stack(&[&g0, &g1, &g2, &g3, &iou], 3).unwrap();
+        let union = area.unsqueeze(2).unwrap().add(&area.unsqueeze(1).unwrap()).unwrap();
+        let union = union.sub(&inter).unwrap().maximum_scalar(1e-6).unwrap();
+        let geo_rel = Tensor::stack(&[&g0, &g1, &g2, &g3, &inter.div(&union).unwrap()], 3).unwrap();
 
-        let w1_f = common::to_f32(&self.w1);
-        let b1_f = common::to_f32(&self.b1);
-        let w2_f = common::to_f32(&self.w2);
-        let w1_t = w1_f.t().unwrap();
-        let w2_t = w2_f.t().unwrap();
-
+        let (w1_t, b1_f, w2_t) = (
+            common::to_f32(&self.w1).t().unwrap(),
+            common::to_f32(&self.b1),
+            common::to_f32(&self.w2).t().unwrap(),
+        );
+        let mlp =
+            |x: &Tensor| x.matmul(&w1_t).unwrap().add(&b1_f).unwrap().silu().unwrap().matmul(&w2_t).unwrap();
         let total_rows = b * n * n;
         let geo_flat = geo_rel.reshape([total_rows, 5]).unwrap();
         let out_flat = if total_rows <= GEO_MLP_MAX_ROWS {
-            let h = geo_flat.matmul(&w1_t).unwrap().add(&b1_f).unwrap().silu().unwrap();
-            h.matmul(&w2_t).unwrap()
+            mlp(&geo_flat)
         } else {
-            let mut parts = Vec::with_capacity(total_rows.div_ceil(GEO_MLP_MAX_ROWS));
-            let mut start = 0;
-            while start < total_rows {
-                let len = GEO_MLP_MAX_ROWS.min(total_rows - start);
-                let chunk = geo_flat.narrow(0, start, len).unwrap().contiguous().unwrap();
-                let h = chunk.matmul(&w1_t).unwrap().add(&b1_f).unwrap().silu().unwrap();
-                parts.push(h.matmul(&w2_t).unwrap());
-                start += len;
-            }
+            let parts: Vec<_> = (0..total_rows)
+                .step_by(GEO_MLP_MAX_ROWS)
+                .map(|s| {
+                    mlp(&geo_flat
+                        .narrow(0, s, GEO_MLP_MAX_ROWS.min(total_rows - s))
+                        .unwrap()
+                        .contiguous()
+                        .unwrap())
+                })
+                .collect();
             Tensor::cat(&parts, 0).unwrap()
         };
         out_flat.reshape([b, n, n, heads]).unwrap().transpose(2, 3).unwrap().transpose(1, 2).unwrap()
@@ -233,11 +206,8 @@ fn main() {
         } else {
             4
         };
-        let ms = if train {
-            common::time_pair::<7, 2>(&ctx, reps, 1e3, || bench.run_train(false), || bench.run_train(true))
-        } else {
-            common::time_pair::<7, 2>(&ctx, reps, 1e3, || bench.run_fwd(false), || bench.run_fwd(true))
-        };
+        let run = |f| if train { bench.run_train(f) } else { bench.run_fwd(f) };
+        let ms = common::time_pair::<7, 2>(&ctx, reps, 1e3, || run(false), || run(true));
         common::print_ab_row(34, label, ms, u_m, f_m);
         drop(bench);
         ctx.release_memory().unwrap();

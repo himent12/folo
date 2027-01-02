@@ -4,9 +4,9 @@
 use folo_core::{DType, NormAct, Tensor, with_no_grad};
 
 use super::fixtures::{
-    assert_registered, assert_traced_ops, check, check_modulated_norm, check_plans_replay_many,
-    check_selective_grads, close_t, dev, f16_dtypes, f16_randn, f16_round, f32_t, f32_v, force_no_subgroups,
-    g_full, g_slice, g_vec, gn_film, lift, randn, randn_s, randn_w, to_dev,
+    assert_registered, assert_traced_ops, bits_v, check, check_modulated_norm, check_plans_replay_many,
+    check_selective_grads, close_t, dev, f16_dtypes, f16_randn, f16_round, f32_t, f32_v, for_portable,
+    force_no_subgroups, g_full, g_slice, g_vec, gn_film, lift, randn, randn_s, randn_w, to_dev, to_dev_all,
 };
 use crate::tests::{alloc_private_dev, trace_with};
 
@@ -29,11 +29,10 @@ fn group_norm_film_act_matches_cpu_all_paths() {
         let big = shape.iter().product::<usize>() >= 8192;
         let tol = if big { 3e-3 } else { 3e-4 };
         for act in [NormAct::None, NormAct::Gelu, NormAct::Silu] {
-            for portable in [false, true] {
+            for_portable(|portable| {
                 if big && portable && act == NormAct::Silu {
-                    continue;
+                    return;
                 }
-                let _fg = force_no_subgroups(portable);
                 if act != NormAct::None {
                     let ins = [x.clone(), w.clone(), b.clone()];
                     check(dev, &ins, tol, 4e-4, &format!("gn_act {label} {act:?} p={portable}"), |v| {
@@ -44,7 +43,7 @@ fn group_norm_film_act_matches_cpu_all_paths() {
                 check(dev, &ins, tol, 4e-4, &format!("gn_film_act {label} {act:?} p={portable}"), |v| {
                     gn_film(&v[0], g, [Some(&v[1]), Some(&v[2])], [Some(&v[3]), Some(&v[4])], 1e-5, act)
                 });
-            }
+            });
         }
     }
 
@@ -219,9 +218,8 @@ fn adagn_act_portable_subgroup_parity_and_streaming_cancellation() {
     let dev = dev!();
     let dtypes = f16_dtypes(dev);
 
-    // 1. Register-cached (`CACHE = true`) shapes match `gn_fwd` / `gn_film_fwd` bit-for-bit on portable & subgroup.
-    for &portable in &[true, false] {
-        let _fg = force_no_subgroups(portable);
+    // 1. Register-cached (`CACHE = true`) shapes match `gn_fwd` / `gn_film_fwd` bit-for-bit.
+    for_portable(|portable| {
         for (si, &([b, c, h, w], groups)) in
             [([2, 32, 8, 8], 8), ([1, 16, 1, 3], 4), ([2, 12, 5, 7], 4)].iter().enumerate()
         {
@@ -234,7 +232,7 @@ fn adagn_act_portable_subgroup_parity_and_streaming_cancellation() {
                 randn_s(&[b, c], s + 4, 0.15),
             ];
             for &dt in dtypes {
-                let [x, wt, bt, fs, fb] = srcs.each_ref().map(|t| to_dev(t, dev, dt));
+                let [x, wt, bt, fs, fb] = to_dev_all(srcs.each_ref(), dev, dt);
                 for has_film in [false, true] {
                     for act in [NormAct::None, NormAct::Gelu, NormAct::Silu] {
                         let (fo, bo) = (has_film.then_some(&fs), has_film.then_some(&fb));
@@ -254,19 +252,14 @@ fn adagn_act_portable_subgroup_parity_and_streaming_cancellation() {
                                 gn_film(&x, groups, [Some(&wt), Some(&bt)], [fo, bo], 1e-5, act).unwrap(),
                             )
                         });
-                        let bits = |t: &Tensor| f32_v(t).into_iter().map(f32::to_bits).collect::<Vec<_>>();
-                        assert_eq!(
-                            bits(&ya),
-                            bits(&yg),
-                            "adagn_act p={portable} [{b},{c},{h},{w}] {act:?} {dt:?}"
-                        );
+                        assert_eq!(bits_v(&ya), bits_v(&yg), "adagn_act p={portable} {act:?} {dt:?}");
                     }
                 }
             }
         }
-    }
+    });
 
-    // 2. Streaming (`CACHE = false`) balanced 256-thread binary Chan tree preserves opposing half-workgroup cancellation.
+    // 2. Streaming (`CACHE = false`) balanced 256-thread binary Chan tree preserves opposing cancellation.
     let mut opposing = Vec::with_capacity(5120);
     for _ in 0..5 {
         opposing.extend(std::iter::repeat_n(1_000_000.0f32 + 0.0625, 512));
@@ -274,8 +267,7 @@ fn adagn_act_portable_subgroup_parity_and_streaming_cancellation() {
     }
     let want_mag = (0.0625f64 / (0.0625f64 * 0.0625f64 + 1e-5f64).sqrt()) as f32;
     let x_opp = g_vec(opposing, [1, 1, 1, 5120], dev);
-    for portable in [false, true] {
-        let _fg = force_no_subgroups(portable);
+    for_portable(|portable| {
         let got = f32_v(&with_no_grad(|| {
             crate::group_norm_film_act(&x_opp, 1, None, None, None, None, 1e-5, NormAct::None).unwrap()
         }));
@@ -283,7 +275,7 @@ fn adagn_act_portable_subgroup_parity_and_streaming_cancellation() {
             let want = if (i % 1024) < 512 { want_mag } else { -want_mag };
             assert!((v - want).abs() < 1e-4, "streaming opposing p={portable} [{i}]: {v} vs {want}");
         }
-    }
+    });
 
     // 3. Streaming (`CACHE = false`) shape with FiLM + SiLU under `force_no_subgroups(true)` matches CPU.
     let _fg = force_no_subgroups(true);
@@ -356,8 +348,7 @@ fn group_norm_fwd_extreme_rescaling_cached_and_uncached_all_variants() {
         (&uncached_lo, [1, 1, 1, 4100], 1, 0.0, "uncached subnormal 4100"),
     ];
 
-    for portable in [false, true] {
-        let _fg = force_no_subgroups(portable);
+    for_portable(|portable| {
         for &(vals, shape, groups, eps, label) in f32_cases {
             let [n, c, ..] = shape;
             let (x_g, w_g, b_g) =
@@ -392,7 +383,7 @@ fn group_norm_fwd_extreme_rescaling_cached_and_uncached_all_variants() {
                 }
             }
         }
-    }
+    });
 
     // NaN / +Inf propagation on both `gn_fwd` and `gn_film_fwd` (cached + uncached, native + portable).
     let mut uncached_sp = vec![1.0f32; 2 * 4100];
@@ -403,8 +394,7 @@ fn group_norm_fwd_extreme_rescaling_cached_and_uncached_all_variants() {
     ];
     let (fs_sp, fb_sp) = (Tensor::zeros([1, 2]), Tensor::zeros([1, 2]));
     let (fs_sp_g, fb_sp_g) = (g_full([1, 2], 0.0, dev), g_full([1, 2], 0.0, dev));
-    for portable in [false, true] {
-        let _fg = force_no_subgroups(portable);
+    for_portable(|_| {
         for &(vals, shape, label) in special_cases {
             let sp = Tensor::from_slice(vals, shape).unwrap();
             let sp_g = to_dev(&sp, dev, DType::F32);
@@ -418,11 +408,14 @@ fn group_norm_fwd_extreme_rescaling_cached_and_uncached_all_variants() {
                 })
                 .unwrap()
             });
-            let want_film =
-                gn_film(&sp, 2, [None, None], [Some(&fs_sp), Some(&fb_sp)], 1e-5, NormAct::Silu).unwrap();
-            close_t(&got_film, &want_film, 0.0, label);
+            close_t(
+                &got_film,
+                &gn_film(&sp, 2, [None, None], [Some(&fs_sp), Some(&fb_sp)], 1e-5, NormAct::Silu).unwrap(),
+                0.0,
+                label,
+            );
         }
-    }
+    });
 
     // F16 cached + uncached non-split parity when supported by the adapter.
     if folo_core::backend::computes_f16(dev) {

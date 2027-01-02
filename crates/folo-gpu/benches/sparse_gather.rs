@@ -57,17 +57,10 @@ impl SamplerBench {
                         }
                     }
                     let lim = side - 1;
-                    for (&x0, &y0) in x0s.iter().zip(&y0s) {
-                        idx_v.push((y0 * side + x0) as u32);
-                    }
-                    for (&x0, &y0) in x0s.iter().zip(&y0s) {
-                        idx_v.push((y0 * side + (x0 + 1).min(lim)) as u32);
-                    }
-                    for (&x0, &y0) in x0s.iter().zip(&y0s) {
-                        idx_v.push(((y0 + 1).min(lim) * side + x0) as u32);
-                    }
-                    for (&x0, &y0) in x0s.iter().zip(&y0s) {
-                        idx_v.push(((y0 + 1).min(lim) * side + (x0 + 1).min(lim)) as u32);
+                    for (dy, dx) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                        for (&x0, &y0) in x0s.iter().zip(&y0s) {
+                            idx_v.push(((y0 + dy).min(lim) * side + (x0 + dx).min(lim)) as u32);
+                        }
                     }
                 }
                 let base_feat = common::dev_leaf(dev, &[b, d, hw], 0.0, 0.5, DType::F32, rng);
@@ -112,15 +105,14 @@ impl SamplerBench {
                 };
                 drop(feat_proj);
                 let sampled = gathered.mul(&lv.weights).unwrap().sum(2, false).unwrap();
-                sampled
+                let t = sampled
                     .reshape([self.b, self.d, self.k, 9])
                     .unwrap()
                     .transpose(1, 2)
                     .unwrap()
                     .contiguous()
-                    .unwrap()
-                    .reshape([self.b, self.k, 9 * self.d])
-                    .unwrap()
+                    .unwrap();
+                t.reshape([self.b, self.k, 9 * self.d]).unwrap()
             })
             .collect()
     }

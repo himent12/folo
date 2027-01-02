@@ -355,34 +355,24 @@ unsafe fn stem_spd12_row_avx2(
                 }
             }
         }
-        let mut oc = 0;
-        let run_oc = |oc: usize, n: usize| {
-            // SAFETY: `n` output rows `(img, oc..oc+n, oy)` are disjointly owned; `wt` covers `(oc + n) * 12`.
-            unsafe {
-                if n == 4 {
-                    let b4 = bias.map(|b| std::array::from_fn(|j| b[oc + j]));
-                    let dsts = std::array::from_fn(|j| out.add((img * o + oc + j) * ohw + oy * ow + x0));
-                    stem_spd12_oc_avx2::<4>(tile, strip, &wt[oc * 12..(oc + 4) * 12], b4, dsts, tlen, tpad);
-                } else {
-                    let dsts = [out.add((img * o + oc) * ohw + oy * ow + x0)];
-                    stem_spd12_oc_avx2::<1>(
-                        tile,
-                        strip,
-                        &wt[oc * 12..(oc + 1) * 12],
-                        bias.map(|b| [b[oc]]),
-                        dsts,
-                        tlen,
-                        tpad,
-                    );
+        macro_rules! run_oc {
+            ($n:literal, $oc:expr) => {
+                // SAFETY: `$n` output rows `(img, oc..oc+$n, oy)` are disjointly owned; `wt` covers `(oc + $n) * 12`.
+                unsafe {
+                    let b = bias.map(|b| std::array::from_fn::<f32, $n, _>(|j| b[$oc + j]));
+                    let dsts =
+                        std::array::from_fn::<*mut f32, $n, _>(|j| out.add((img * o + $oc + j) * ohw + oy * ow + x0));
+                    stem_spd12_oc_avx2::<$n>(tile, strip, &wt[$oc * 12..($oc + $n) * 12], b, dsts, tlen, tpad);
                 }
-            }
-        };
+            };
+        }
+        let mut oc = 0;
         while oc + 4 <= o {
-            run_oc(oc, 4);
+            run_oc!(4, oc);
             oc += 4;
         }
         while oc < o {
-            run_oc(oc, 1);
+            run_oc!(1, oc);
             oc += 1;
         }
         x0 += tlen;
