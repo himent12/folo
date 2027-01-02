@@ -121,7 +121,8 @@ fn weights_soup_greedy_describe_and_cli_constraints() {
         "--greedy-data ds --greedy-min-delta 1.5",
         "--greedy-data ds --greedy-min-delta NaN",
     ]);
-    s.err_extra(2, "usage", "", &["--greedy-data", ""]);
+    let (code, lines, _) = s.run_extra("", &["--greedy-data", ""]);
+    assert_eq!((code, lines[0]["error"]["code"].as_str()), (2, Some("usage")));
 }
 
 #[test]

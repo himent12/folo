@@ -283,7 +283,10 @@ fn world_vae_train_progress_events_calibrated_scale_and_cache_ram() {
     assert!((0.05..=20.0).contains(&done_scale) && (done_scale - 1.0).abs() > 1e-3);
     assert_near(&t.ok("world vae inspect @vae_json/weights/best.folo")["latent_scale"], done_scale, 1e-6);
 
-    let hstdout = t.text("world vae train --data @arena_ds --out @vae_human --downsample 4 --latent-channels 4 --base-channels 8 --groups 4 --size 32 --epochs 1 --batch 8 --cache ram --device cpu --seed 5");
+    let hstdout = t.text(
+        "world vae train --data @arena_ds --out @vae_human --downsample 4 --latent-channels 4 \
+         --base-channels 8 --groups 4 --size 32 --epochs 1 --batch 8 --cache ram --device cpu --seed 5",
+    );
     assert_contains_all(&hstdout, &["epoch 1/1", "val_psnr=", "latent_scale "]);
 }
 

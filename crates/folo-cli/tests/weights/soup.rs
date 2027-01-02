@@ -330,7 +330,8 @@ fn weights_soup_recalibration_errors_and_temp_hygiene() {
         "--imgsz 32",
         "--imgsz 65",
     ]);
-    base.err_extra(2, "usage", "", &["--recalibrate-data", ""]);
+    let (code, lines, _) = base.run_extra("", &["--recalibrate-data", ""]);
+    assert_eq!((code, lines[0]["error"]["code"].as_str()), (2, Some("usage")));
 
     for (needle, inputs, data) in [
         ("LUT-packed", "@lut1_init.folo @m2.folo", "@no-such-dataset"),

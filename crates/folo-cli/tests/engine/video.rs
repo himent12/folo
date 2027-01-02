@@ -39,6 +39,7 @@ impl FakeFfmpeg {
             .prefix("predict --model {0}")
     }
 
+    /// Returns a `folo predict` runner wired to the scripted fake `ffmpeg` and `ffprobe` fixtures.
     pub(super) fn cli_video(&self, root: &TestDir, model: &Path, frames: &Path) -> Cli {
         self.cli(root, model)
             .sub("--ffmpeg {1}")

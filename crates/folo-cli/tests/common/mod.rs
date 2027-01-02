@@ -58,7 +58,7 @@ pub fn first_event<'a>(lines: &'a [Value], event: &str) -> &'a Value {
 
 /// Collect the message text of every `"log"` record in emission order.
 pub fn log_messages(lines: &[Value]) -> Vec<String> {
-    events_of(lines, "log").into_iter().filter_map(|v| v["message"].as_str().map(str::to_owned)).collect()
+    events_of(lines, "log").into_iter().map(|v| vstr(&v["message"])).collect()
 }
 
 /// Collect the message text of every `"warn"`-level `"log"` record in emission order.
@@ -66,7 +66,7 @@ pub fn warn_messages(lines: &[Value]) -> Vec<String> {
     events_of(lines, "log")
         .into_iter()
         .filter(|v| v["level"] == "warn")
-        .filter_map(|v| v["message"].as_str().map(str::to_owned))
+        .map(|v| vstr(&v["message"]))
         .collect()
 }
 

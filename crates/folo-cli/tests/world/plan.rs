@@ -33,7 +33,10 @@ fn world_plan_describe_and_discrete_env_frames_synthetic_e2e() {
     assert!(varr(&d["episode_returns"]).len() == 2 && varr(&d["random_episode_returns"]).len() == 2);
 
     save_tiny_world(&t.join("pong_tiny.folo"), "pong", false, None, true, 13);
-    let stdout = t.text("world plan --model @pong_tiny.folo --env pong --planner exhaustive --horizon 2 --branches 16 --steps 2 --episodes 1 --compare-random --device cpu --seed 3");
+    let stdout = t.text(
+        "world plan --model @pong_tiny.folo --env pong --planner exhaustive --horizon 2 --branches 16 \
+         --steps 2 --episodes 1 --compare-random --device cpu --seed 3",
+    );
     assert_contains_all(&stdout, &["mpc (exhaustive)", "random", "return_gain"]);
 
     write_frames(
