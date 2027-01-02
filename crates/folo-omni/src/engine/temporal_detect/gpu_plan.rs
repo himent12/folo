@@ -23,7 +23,10 @@ use folo_world::SampleConfig;
 use crate::error::{OmniError, Result, ensure_omni};
 use crate::model::PreparedObjectPrior;
 use crate::model::dynamics::DynamicsInput;
-use crate::model::fast_infer::{GpuDetectSpec, rgb8_u8_to_neg_one_gpu};
+use crate::model::fast_infer::{
+    GpuDetectSpec, candidate_tail_slice, checked_candidate_count, decode_cands_with_tail,
+    host_tensor_to_f32_vec, rgb8_u8_to_neg_one_gpu, slice_candidate_prefix,
+};
 use crate::uncertainty::surprise::{prepare_planned_reliability, resolve_planned_telemetry};
 
 use super::super::helpers::{
@@ -32,9 +35,9 @@ use super::super::helpers::{
 };
 use super::super::sampler::sample_next_frame_omni_prepared_opts;
 use super::super::{
-    OmniModel, cast_dtype, decode_symlog_reward, download_gpu_candidates_and_f32, pack_flags,
-    push_future_pyramid_inputs, push_opt_input, push_slot, read_future_pyramid_inputs, resolve_slot_mask,
-    take_future_pyramid, take_slot, upload_or_encode_frame_gpu, validate_memory_out,
+    OmniModel, cast_dtype, decode_symlog_reward, pack_flags, push_future_pyramid_inputs, push_opt_input,
+    push_slot, read_future_pyramid_inputs, resolve_slot_mask, take_future_pyramid, take_slot,
+    upload_or_encode_frame_gpu, validate_memory_out,
 };
 use super::anticipate::sample_prior_z0;
 use super::{
@@ -642,22 +645,67 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             };
 
             // ONE single GPU->CPU submission downloading ALL host-needed tensors together.
-            let mut cand_reqs: Vec<(&Tensor, &GpuDetectSpec)> = Vec::with_capacity(2);
-            cand_reqs.push((&det_cands, &det));
-            if let Some(ref ac) = ant_cands {
-                cand_reqs.push((ac, &ant));
-            }
-            let (mut det_batches, [rd_h, tele_h]) = download_gpu_candidates_and_f32(
-                &gpu_ctx,
-                &cand_reqs,
-                [reward_done_f32.as_ref(), telemetry_t.as_ref()],
-                &self.nms,
-                omni.detect_head.dfl_margin,
-                "detect_candidates",
-            )?;
-            let anticipated_detections =
-                if ant_cands.is_some() { det_batches.pop().unwrap_or_default() } else { Vec::new() };
-            let detections = det_batches.pop().expect("det_cands");
+            let (det_slice, det_cap, det_rw) = slice_candidate_prefix(&det_cands, det.num_anchors)?;
+            let ant_prep =
+                ant_cands.as_ref().map(|t| slice_candidate_prefix(t, ant.num_anchors)).transpose()?;
+
+            let mut dl: Vec<&Tensor> = Vec::with_capacity(4);
+            dl.push(&det_slice);
+            dl.extend(
+                [ant_prep.as_ref().map(|p| &p.0), reward_done_f32.as_ref(), telemetry_t.as_ref()]
+                    .into_iter()
+                    .flatten(),
+            );
+            let mut host = folo_gpu::download_many(&gpu_ctx, &dl)?.into_iter();
+            let det_h = host.next().expect("det_cands host").to_vec::<u32>()?;
+            let ant_h = ant_prep
+                .as_ref()
+                .map(|_| host.next().expect("ant_cands host").to_vec::<u32>())
+                .transpose()?;
+            let rd_h = reward_done_f32
+                .as_ref()
+                .map(|_| host_tensor_to_f32_vec(&host.next().expect("rd host")))
+                .transpose()?;
+            let tele_h = telemetry_t
+                .as_ref()
+                .map(|_| host_tensor_to_f32_vec(&host.next().expect("telemetry host")))
+                .transpose()?;
+
+            let det_n = checked_candidate_count(&det_h, det.num_anchors, "detect_candidates")?;
+            let ant_n = ant_h
+                .as_ref()
+                .map(|v| checked_candidate_count(v, ant.num_anchors, "detect_candidates"))
+                .transpose()?;
+
+            let det_tail_t = candidate_tail_slice(&det_cands, det_n, det_cap, det_rw)?;
+            let ant_tail_t = ant_cands
+                .as_ref()
+                .zip(ant_prep.as_ref())
+                .zip(ant_n)
+                .map(|((ac, &(_, cap, rw)), n)| candidate_tail_slice(ac, n, cap, rw))
+                .transpose()?
+                .flatten();
+            let tail_dl: Vec<&Tensor> =
+                [det_tail_t.as_ref(), ant_tail_t.as_ref()].into_iter().flatten().collect();
+            let mut th =
+                if tail_dl.is_empty() { Vec::new() } else { folo_gpu::download_many(&gpu_ctx, &tail_dl)? }
+                    .into_iter();
+            let det_tail_h =
+                det_tail_t.as_ref().map(|_| th.next().expect("det tail").to_vec::<u32>()).transpose()?;
+            let ant_tail_h =
+                ant_tail_t.as_ref().map(|_| th.next().expect("ant tail").to_vec::<u32>()).transpose()?;
+
+            let dfl_margin = omni.detect_head.dfl_margin;
+            let dec = |h: &[u32], tail: Option<&[u32]>, n, cap, mode| {
+                decode_cands_with_tail(h, tail, n, cap, mode, &self.nms, dfl_margin)
+            };
+            let detections = dec(&det_h, det_tail_h.as_deref(), det_n, det_cap, det.head_mode);
+            let anticipated_detections = match (&ant_h, ant_n, &ant_prep) {
+                (Some(h), Some(n), Some((_, cap, _))) => {
+                    dec(h, ant_tail_h.as_deref(), n, *cap, ant.head_mode)
+                }
+                _ => Vec::new(),
+            };
             let (reward, done_prob) = match rd_h {
                 Some(v) => {
                     ensure_omni!(

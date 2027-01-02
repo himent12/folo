@@ -58,10 +58,7 @@ use folo_world::{SampleConfig, WorldModel, symexp_f32};
 use helpers::canonical_f32_bits;
 
 use crate::error::{OmniError, Result, ensure_omni};
-use crate::model::fast_infer::{
-    GpuDetectSpec, candidate_tail_slice, checked_candidate_count, decode_cands_with_tail,
-    host_tensor_to_f32_vec, slice_candidate_prefix,
-};
+use crate::model::fast_infer::host_tensor_to_f32_vec;
 use crate::model::{
     ActionForecastSampling, FoloOmniModel, FuturePyramid, LatentOmniModel, PreparedObjectPrior,
 };
@@ -220,65 +217,6 @@ pub(crate) fn delta_n3_or_zeros(n3: &Tensor, prev_n3: Option<&Tensor>) -> Result
         Some(prev) => Ok(n3.sub(prev)?),
         None => Ok(Tensor::zeros_with(n3.dims(), n3.dtype(), n3.device())?),
     }
-}
-
-pub(super) type GpuCandReadback<const N: usize> = (Vec<Vec<Detection>>, [Option<Vec<f32>>; N]);
-
-/// Download GPU sparse detection candidate tensors plus optional `f32` auxiliary tensors in ONE
-/// primary `download_many` submission (and at most ONE overflow-tail `download_many` if any
-/// candidate buffer exceeded `OMNI_CANDIDATE_READBACK`).
-pub(super) fn download_gpu_candidates_and_f32<const N: usize>(
-    gpu_ctx: &folo_gpu::GpuContext,
-    cands: &[(&Tensor, &GpuDetectSpec)],
-    extras: [Option<&Tensor>; N],
-    nms: &NmsConfig,
-    dfl_margin: u32,
-    label: &str,
-) -> Result<GpuCandReadback<N>> {
-    let preps: Vec<_> =
-        cands.iter().map(|&(t, s)| slice_candidate_prefix(t, s.num_anchors)).collect::<Result<_>>()?;
-    let dl: Vec<&Tensor> = preps.iter().map(|(s, _, _)| s).chain(extras.into_iter().flatten()).collect();
-    let mut host = folo_gpu::download_many(gpu_ctx, &dl)?.into_iter();
-    let cand_hosts: Vec<Vec<u32>> = (0..cands.len())
-        .map(|_| host.next().expect("cand host").to_vec::<u32>().map_err(OmniError::from))
-        .collect::<Result<_>>()?;
-    let mut extra_hosts: [Option<Vec<f32>>; N] = std::array::from_fn(|_| None);
-    for (slot, opt) in extra_hosts.iter_mut().zip(extras) {
-        if opt.is_some() {
-            *slot = Some(host_tensor_to_f32_vec(&host.next().expect("extra host"))?);
-        }
-    }
-    let counts: Vec<usize> = cands
-        .iter()
-        .enumerate()
-        .map(|(i, &(_, s))| checked_candidate_count(&cand_hosts[i], s.num_anchors, label))
-        .collect::<Result<_>>()?;
-    let tails: Vec<Option<Tensor>> = cands
-        .iter()
-        .enumerate()
-        .map(|(i, &(t, _))| candidate_tail_slice(t, counts[i], preps[i].1, preps[i].2))
-        .collect::<Result<_>>()?;
-    let tail_dl: Vec<&Tensor> = tails.iter().filter_map(Option::as_ref).collect();
-    let mut th =
-        if tail_dl.is_empty() { Vec::new() } else { folo_gpu::download_many(gpu_ctx, &tail_dl)? }.into_iter();
-    let dets = cands
-        .iter()
-        .enumerate()
-        .map(|(i, &(_, s))| {
-            let tail_h =
-                tails[i].as_ref().map(|_| th.next().expect("cand tail").to_vec::<u32>()).transpose()?;
-            Ok(decode_cands_with_tail(
-                &cand_hosts[i],
-                tail_h.as_deref(),
-                counts[i],
-                preps[i].1,
-                s.head_mode,
-                nms,
-                dfl_margin,
-            ))
-        })
-        .collect::<Result<_>>()?;
-    Ok((dets, extra_hosts))
 }
 
 /// Decode a batch of host symlog rewards (`len == k`) and 2-class done logits (`len == 2 * k`).

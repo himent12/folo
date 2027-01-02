@@ -555,27 +555,47 @@ pub fn prepare_action_batch_tensor_for(
         "{caller}: got {} actions for batch_size {batch_size}",
         actions.len()
     );
-    validate_action_slice(action_cfg, actions, caller)?;
     match *action_cfg {
-        WorldActionConfig::Discrete { .. } => {
-            let ids: Vec<u32> = actions
-                .iter()
-                .map(|a| match *a {
-                    Action::Discrete(idx) => idx,
-                    _ => unreachable!(),
-                })
-                .collect();
+        WorldActionConfig::Discrete { num_actions } => {
+            let mut ids = Vec::with_capacity(batch_size);
+            for (idx, act) in actions.iter().enumerate() {
+                match *act {
+                    Action::Discrete(a) if (a as usize) < num_actions => ids.push(a),
+                    Action::Discrete(a) => invalid_if!(
+                        true,
+                        "{caller}: actions[{idx}] discrete action {a} out of range 0..{num_actions}"
+                    ),
+                    ref other => {
+                        invalid_if!(true, "{caller}: actions[{idx}] {other:?} does not match {action_cfg:?}")
+                    }
+                }
+            }
             let shape: &[usize] = if use_history { &[batch_size, 1] } else { &[batch_size] };
             to_device_if_needed(Tensor::from_vec(ids, shape)?, device)
         }
         WorldActionConfig::Continuous { dim } => {
             let stride = dim + usize::from(use_history);
             let mut buf = Vec::with_capacity(batch_size * stride);
-            for act in actions {
-                let Action::Continuous(vals) = act else { unreachable!() };
-                buf.extend_from_slice(vals);
-                if use_history {
-                    buf.push(1.0);
+            for (idx, act) in actions.iter().enumerate() {
+                match act {
+                    Action::Continuous(vals) => {
+                        invalid_if!(
+                            vals.len() != dim,
+                            "{caller}: actions[{idx}] continuous action length {} != expected dim {dim}",
+                            vals.len()
+                        );
+                        invalid_if!(
+                            vals.iter().any(|v| !v.is_finite()),
+                            "{caller}: actions[{idx}] continuous action contains non-finite value"
+                        );
+                        buf.extend_from_slice(vals);
+                        if use_history {
+                            buf.push(1.0);
+                        }
+                    }
+                    other => {
+                        invalid_if!(true, "{caller}: actions[{idx}] {other:?} does not match {action_cfg:?}")
+                    }
                 }
             }
             let shape: &[usize] = if use_history { &[batch_size, 1, dim + 1] } else { &[batch_size, dim] };

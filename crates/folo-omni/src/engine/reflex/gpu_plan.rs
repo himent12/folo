@@ -5,15 +5,18 @@ use folo_data::Image;
 
 use crate::error::{OmniError, Result};
 use crate::model::each_module_tensor;
-use crate::model::fast_infer::{GpuDetectSpec, rgb8_u8_to_neg_one_gpu};
+use crate::model::fast_infer::{
+    GpuDetectSpec, candidate_tail_slice, checked_candidate_count, decode_cands_with_tail,
+    host_tensor_to_f32_vec, rgb8_u8_to_neg_one_gpu, slice_candidate_prefix,
+};
 use crate::rl::features::geospatial_static_externals;
 use crate::rl::{OmniActorCritic, OmniCriticAgg, OmniRlFeatureMode};
 use crate::uncertainty::surprise::{prepare_planned_reliability, resolve_planned_telemetry};
 
 use super::super::helpers::{ensure_tight_dense, fuse_neck_in_plan};
 use super::super::{
-    OmniModel, download_gpu_candidates_and_f32, pack_flags, push_future_pyramid_inputs, push_opt_input,
-    read_future_pyramid_inputs, upload_or_encode_frame_gpu,
+    OmniModel, pack_flags, push_future_pyramid_inputs, push_opt_input, read_future_pyramid_inputs,
+    upload_or_encode_frame_gpu,
 };
 use super::{OmniReflexRunner, ReflexOutput, eval_reflex_ac};
 
@@ -224,16 +227,50 @@ impl OmniReflexRunner {
         let telemetry_t =
             (use_reliability_gate || emit_no_prior_obs).then(|| iter.next().expect("telemetry"));
 
-        let (mut det_batches, [policy_scores, val_vec, tele_h]) = download_gpu_candidates_and_f32(
-            &gpu_ctx,
-            &[(&det_cands, &det)],
-            [scores_t.as_ref(), val_t.as_ref(), telemetry_t.as_ref()],
+        // ONE single GPU->CPU batched readback for detections + policy/Q scores + optional value + telemetry!
+        let (det_cands_slice, cap, row_words) = slice_candidate_prefix(&det_cands, det.num_anchors)?;
+
+        let mut dl: Vec<&Tensor> = Vec::with_capacity(4);
+        dl.push(&det_cands_slice);
+        for opt in [scores_t.as_ref(), val_t.as_ref(), telemetry_t.as_ref()].into_iter().flatten() {
+            dl.push(opt);
+        }
+
+        let mut host = folo_gpu::download_many(&gpu_ctx, &dl)?.into_iter();
+        let det_cands_h = host.next().expect("det_cands host").to_vec::<u32>()?;
+        let policy_scores = scores_t
+            .as_ref()
+            .map(|_| host_tensor_to_f32_vec(&host.next().expect("scores host")))
+            .transpose()?;
+        let state_value = val_t
+            .as_ref()
+            .map(|_| -> Result<f32> {
+                Ok(host_tensor_to_f32_vec(&host.next().expect("val host"))?
+                    .first()
+                    .copied()
+                    .unwrap_or(f32::NAN))
+            })
+            .transpose()?;
+        let tele_h = telemetry_t
+            .as_ref()
+            .map(|_| host_tensor_to_f32_vec(&host.next().expect("telemetry host")))
+            .transpose()?;
+
+        let det_n = checked_candidate_count(&det_cands_h, det.num_anchors, "OmniReflexRunner")?;
+        let tail_h = candidate_tail_slice(&det_cands, det_n, cap, row_words)?
+            .map(|t| -> Result<Vec<u32>> {
+                Ok(folo_gpu::download_many(&gpu_ctx, &[&t])?.pop().expect("det tail").to_vec::<u32>()?)
+            })
+            .transpose()?;
+        let detections = decode_cands_with_tail(
+            &det_cands_h,
+            tail_h.as_deref(),
+            det_n,
+            cap,
+            det.head_mode,
             &self.nms,
             omni.detect_head.dfl_margin,
-            "OmniReflexRunner",
-        )?;
-        let detections = det_batches.pop().expect("det_cands");
-        let state_value = val_vec.map(|v| v.first().copied().unwrap_or(f32::NAN));
+        );
         // Materialize fallible `next_prev_n3` and telemetry BEFORE mutating `self.tracker`,
         // `self.prev_n3`, or `self.frame_index` so an error leaves the runner strictly unchanged.
         let next_prev_n3_dense = next_prev_n3.as_ref().map(ensure_tight_dense).transpose()?;
