@@ -26,7 +26,7 @@ use super::trainer::step::{validate_dataset_classes, vision_batch_to_neg_one_ten
 use super::trainer::val::{
     U8_TO_ZERO_ONE, append_image_planar_lut, clip_detections_to_image, fit_frame, val_det_chunk_size,
 };
-use crate::error::{OmniError, Result, check_ge1, check_prob_f32, ensure_omni};
+use crate::error::{OmniError, Result, check_fields, check_ge1, check_prob_f32, ensure_omni};
 use crate::model::FoloOmniModel;
 use crate::objective::{OmniObjectiveConfig, frame_boxes_to_image_targets};
 
@@ -69,15 +69,9 @@ impl OmniDiagnoseConfig {
         const C: &str = "OmniDiagnoseConfig";
         self.tiny.validate().map_err(OmniError::Invalid)?;
         check_ge1(C, "batch_size", self.batch_size)?;
-        if let Some(m) = self.max_images {
-            check_ge1(C, "max_images", m)?;
-        }
-        if let Some(a) = self.iou_alpha {
-            check_prob_f32(C, "iou_alpha", a)?;
-        }
-        check_prob_f32(C, "nms.conf", self.nms.conf)?;
-        check_prob_f32(C, "nms.iou", self.nms.iou)?;
-        check_ge1(C, "nms.max_det", self.nms.max_det)?;
+        self.max_images.map_or(Ok(()), |m| check_ge1(C, "max_images", m))?;
+        self.iou_alpha.map_or(Ok(()), |a| check_prob_f32(C, "iou_alpha", a))?;
+        check_fields!(self.nms, C, prob: [conf, iou], ge1: [max_det]);
         AssignDiagConfig {
             tal: self.tal,
             reg_max: model.config().reg_max,
@@ -228,19 +222,10 @@ impl DiagState {
             // Drop detections lying wholly in letterbox padding that collapsed to zero area on clip.
             clipped.retain(|d| {
                 let b = d.bbox;
-                b.x1.is_finite()
-                    && b.y1.is_finite()
-                    && b.x2.is_finite()
-                    && b.y2.is_finite()
-                    && b.x2 > b.x1
-                    && b.y2 > b.y1
+                b.to_array().into_iter().all(f32::is_finite) && b.x2 > b.x1 && b.y2 > b.y1
             });
-            let truths: Vec<Truth> = tgt
-                .boxes
-                .iter()
-                .zip(tgt.labels.iter())
-                .map(|(&bbox, &class)| Truth { bbox, class })
-                .collect();
+            let truths: Vec<Truth> =
+                tgt.boxes.iter().zip(&tgt.labels).map(|(&bbox, &class)| Truth { bbox, class }).collect();
             self.tiny.add_image(&clipped, &truths);
         }
         self.images += targets.len() as u64;
@@ -338,13 +323,10 @@ pub fn diagnose_omni_world_split(
         let b_n = chunk.len();
         let mut planar = Vec::with_capacity(b_n * 3 * (target_w as usize) * (target_h as usize));
         let mut box_slices = Vec::with_capacity(b_n);
+        let lut = if encode_for_vision.is_some() { &U8_TO_ZERO_ONE } else { &U8_TO_NEG_ONE_ONE };
         for (ep, fi, boxes) in chunk {
             let img = fit_frame(ds.get_frame(*ep, *fi)?, target_size);
-            if encode_for_vision.is_some() {
-                append_image_planar_lut(&img, &U8_TO_ZERO_ONE, &mut planar)?;
-            } else {
-                append_image_planar_lut(&img, &U8_TO_NEG_ONE_ONE, &mut planar)?;
-            }
+            append_image_planar_lut(&img, lut, &mut planar)?;
             box_slices.push(boxes.clone());
         }
         let mut imgs = Tensor::from_vec(planar, [b_n, 3, target_h as usize, target_w as usize])?;

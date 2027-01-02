@@ -61,13 +61,7 @@ fn differential_lr_and_encoder_freeze_across_resume_and_standalone_steps() {
     let e0_bits = snapshot_param_bits(ftr.model());
     assert!(assert_enc_frozen(&init_bits, &e0_bits, "epoch0") > 10);
     drop(ftr);
-    let mut fres = OmniTrainer::resume(
-        frun.path().join("weights/last.folo"),
-        train_ds.clone(),
-        None,
-        Some(frun.path().to_path_buf()),
-    )
-    .unwrap();
+    let mut fres = resume_world(frun.join("weights/last.folo"), train_ds.clone(), None, Some(&frun));
     fres.train_epoch(1, None).unwrap().unwrap();
     let e1_bits = snapshot_param_bits(fres.model());
     assert!(e0_bits.iter().zip(&e1_bits).filter(|((n, a), (_, b))| is_enc(n) && a != b).count() > 10);
@@ -143,16 +137,10 @@ fn auxiliary_vision_class_order_cadence_and_bit_exact_resume() {
     let aug = Some(
         set_fields!(AugmentConfig::default(); mosaic = 0.0, mixup = 0.0, copy_paste = 0.0, fliplr = 0.5),
     );
-    let mut full = OmniTrainer::new_world(
-        init_m.clone_weights().unwrap(),
-        unboxed_w.clone(),
-        None,
-        ct_cfg.clone(),
-        None,
-    )
-    .unwrap()
-    .with_aux_vision_dataset(ct_vis.clone(), aug)
-    .unwrap();
+    let mut full = OmniTrainer::new_world(clone_w(&init_m), unboxed_w.clone(), None, ct_cfg.clone(), None)
+        .unwrap()
+        .with_aux_vision_dataset(ct_vis.clone(), aug)
+        .unwrap();
     let fsum = full.run(None, None).unwrap();
     assert!(
         fsum.epoch_reports[0].train_loss.det > 0.0
@@ -171,9 +159,8 @@ fn auxiliary_vision_class_order_cadence_and_bit_exact_resume() {
     .unwrap();
     split.train_epoch(0, None).unwrap().unwrap();
     drop(split);
-    let ckpt = ct_run.path().join("weights/last.folo");
-    let mut unatt =
-        OmniTrainer::resume(&ckpt, unboxed_w.clone(), None, Some(ct_run.path().to_path_buf())).unwrap();
+    let ckpt = ct_run.join("weights/last.folo");
+    let mut unatt = resume_world(&ckpt, unboxed_w.clone(), None, Some(&ct_run));
     let wb_u = first_world_batch(unboxed_w.clone(), 2, false, false, false, 0);
     let vb_u = first_vision_batch(ct_vis.clone(), 2, 32, false, false, 0);
     assert!(
@@ -184,8 +171,7 @@ fn auxiliary_vision_class_order_cadence_and_bit_exact_resume() {
             && unatt.step_vision_batch(&vb_u).is_err()
     );
     assert!(
-        OmniTrainer::resume(&ckpt, unboxed_w.clone(), None, None)
-            .unwrap()
+        resume_world(&ckpt, unboxed_w.clone(), None, None)
             .with_aux_vision_dataset(ct_vis.clone(), None)
             .is_err()
     );
@@ -253,7 +239,7 @@ fn rectangular_vision_train_val_and_resume() {
     let mut sp_r =
         new_vision_tr(rmcfg, 11, r_tr.clone(), Some(r_va.clone()), rtcfg.clone(), Some(&rdir)).unwrap();
     sp_r.train_epoch(0, None).unwrap().unwrap();
-    let ep2 = resume_vis_cfg(rdir.path().join("weights/last.folo"), rtcfg, r_tr, Some(r_va), Some(&rdir))
+    let ep2 = resume_vis_cfg(rdir.join("weights/last.folo"), rtcfg, r_tr, Some(r_va), Some(&rdir))
         .train_epoch(1, None)
         .unwrap()
         .unwrap();

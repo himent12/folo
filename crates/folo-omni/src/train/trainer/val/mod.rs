@@ -120,14 +120,25 @@ pub(super) fn compute_epoch_fitness(
     }
 }
 
-/// Clip predicted detections to `[x1_min, x2_max] x [y1_min, y2_max]`.
-fn clip_detections_to_bounds(
+/// Clip predicted detections to the valid letterboxed image content bounds (`ImageMeta`) when
+/// available, or `[0, pixel_w] x [0, pixel_h]` for full-frame world images, matching
+/// `folo-vision`'s standard validator behavior.
+pub(crate) fn clip_detections_to_image(
     dets: &[Detection],
-    x1_min: f32,
-    y1_min: f32,
-    x2_max: f32,
-    y2_max: f32,
+    meta: Option<&ImageMeta>,
+    pixel_w: u32,
+    pixel_h: u32,
 ) -> Vec<Detection> {
+    let (fw, fh) = (pixel_w as f32, pixel_h as f32);
+    let (x1_min, y1_min, x2_max, y2_max) = match meta {
+        Some(m) => (
+            m.pad[0].max(0.0),
+            m.pad[1].max(0.0),
+            (m.pad[0] + m.orig_size[0] as f32 * m.ratio[0]).min(fw),
+            (m.pad[1] + m.orig_size[1] as f32 * m.ratio[1]).min(fh),
+        ),
+        None => (0.0, 0.0, fw, fh),
+    };
     dets.iter()
         .map(|d| Detection {
             bbox: Xyxy::new(
@@ -139,25 +150,6 @@ fn clip_detections_to_bounds(
             ..*d
         })
         .collect()
-}
-
-/// Clip predicted detections to the valid letterboxed image content bounds (`ImageMeta`) when
-/// available, or `[0, pixel_w] x [0, pixel_h]` for full-frame world images, matching
-/// `folo-vision`'s standard validator behavior.
-pub(crate) fn clip_detections_to_image(
-    dets: &[Detection],
-    meta: Option<&ImageMeta>,
-    pixel_w: u32,
-    pixel_h: u32,
-) -> Vec<Detection> {
-    if let Some(m) = meta {
-        let (fw, fh) = (pixel_w as f32, pixel_h as f32);
-        let ([rx, ry], [px, py]) = (m.ratio, m.pad);
-        let (x2, y2) = ((px + m.orig_size[0] as f32 * rx).min(fw), (py + m.orig_size[1] as f32 * ry).min(fh));
-        clip_detections_to_bounds(dets, px.max(0.0), py.max(0.0), x2, y2)
-    } else {
-        clip_detections_to_bounds(dets, 0.0, 0.0, pixel_w as f32, pixel_h as f32)
-    }
 }
 
 /// Compute a safe validation chunk size that respects `WorldVae`'s GPU binding budget when
@@ -306,11 +298,17 @@ impl OmniTrainer {
                             self.cfg.sample,
                             self.cfg.seed ^ 0xE7A1,
                         )?;
-                        let res = WorldEvaluator::evaluate_dataset(
-                            &mut engine,
-                            vds.as_ref(),
-                            &self.build_world_eval_cfg(),
-                        )?;
+                        let eval_cfg = WorldEvalConfig {
+                            sample: self.cfg.sample,
+                            horizon: self.cfg.val_horizon,
+                            max_episodes: self.cfg.val_episodes,
+                            counterfactual_pairs: self.cfg.val_episodes.min(4),
+                            counterfactual_horizon: self.cfg.val_horizon.min(4),
+                            entity_color_tol: 36,
+                            seed: self.cfg.seed ^ 0xE7A2,
+                            ..WorldEvalConfig::default()
+                        };
+                        let res = WorldEvaluator::evaluate_dataset(&mut engine, vds.as_ref(), &eval_cfg)?;
                         let (val_det_loss, val_map50, expect_det) = self.eval_optional_world_det(
                             engine.model().omni(),
                             Some(engine.model().vae()),
@@ -360,19 +358,6 @@ impl OmniTrainer {
                 })
             }
             _ => Ok(ValMetrics::default()),
-        }
-    }
-
-    fn build_world_eval_cfg(&self) -> WorldEvalConfig {
-        WorldEvalConfig {
-            sample: self.cfg.sample,
-            horizon: self.cfg.val_horizon,
-            max_episodes: self.cfg.val_episodes,
-            counterfactual_pairs: self.cfg.val_episodes.min(4),
-            counterfactual_horizon: self.cfg.val_horizon.min(4),
-            entity_color_tol: 36,
-            seed: self.cfg.seed ^ 0xE7A2,
-            ..WorldEvalConfig::default()
         }
     }
 

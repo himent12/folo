@@ -66,10 +66,10 @@ impl Fit {
     // Xᵀ(Y - X B) = XᵀY - XᵀX B. Reuse the centered statistics so both
     // candidate selection and the final target use the same residuals.
     fn remove_drift(&mut self, common: Slopes) {
-        let [xx, xy, yy] = self.xx;
-        for k in 0..2 {
-            self.xy[0][k] -= xx * common[0][k] + xy * common[1][k];
-            self.xy[1][k] -= xy * common[0][k] + yy * common[1][k];
+        let ([xx, xy, yy], [c0, c1], [xy0_row, xy1_row]) = (self.xx, common, &mut self.xy);
+        for ((xy0, xy1), (&b0, &b1)) in xy0_row.iter_mut().zip(xy1_row).zip(c0.iter().zip(&c1)) {
+            *xy0 -= xx * b0 + xy * b1;
+            *xy1 -= xy * b0 + yy * b1;
         }
     }
 }

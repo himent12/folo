@@ -48,14 +48,11 @@ fn complete_table_matches_per_action_cross_entropies_and_detaches_teacher() {
     for member in ac.forward_q_critic_logits(&x).unwrap() {
         for a in 0..3 {
             let one = ac.gather_action_q_logits(&member, &t_u32(&[a as u32; 2], [2, 1])).unwrap();
-            total += ac
-                .twohot_loss_from_logits(&one, &y.narrow(1, a, 1).unwrap(), Some(&w))
-                .unwrap()
-                .to_vec::<f32>()
-                .unwrap()[0];
+            total +=
+                f32_vec(&ac.twohot_loss_from_logits(&one, &y.narrow(1, a, 1).unwrap(), Some(&w)).unwrap())[0];
         }
     }
-    assert!((critics.to_vec::<f32>().unwrap()[0] - total / 6.).abs() < 1e-5);
+    assert!((f32_vec(&critics)[0] - total / 6.).abs() < 1e-5);
     let grads = actor.add(&critics).unwrap().backward().unwrap();
     assert!(
         grads.get(&y).is_none()
@@ -113,15 +110,11 @@ fn invalid_supervision_edge_cases_and_bias_cancellation() {
         ac.distill_action_values(&x, &gaps.add_scalar(100_000_016.).unwrap(), 1.25, None).unwrap();
     close(&actual, &r_shift, 1e-6, "teacher translation invariance");
     assert!(
-        ac.distill_action_values(&x, &Tensor::full([2, 3], 1e35), 1e-6, None)
-            .unwrap()
-            .0
-            .to_vec::<f32>()
-            .unwrap()[0]
+        f32_vec(&ac.distill_action_values(&x, &Tensor::full([2, 3], 1e35), 1e-6, None).unwrap().0)[0]
             .is_finite()
     );
     let (a0, v0) = ac.distill_action_values(&x, &y, 0.5, Some(&Tensor::zeros([2]))).unwrap();
-    assert_eq!((a0.to_vec::<f32>().unwrap(), v0.to_vec::<f32>().unwrap()), (vec![0.0], vec![0.0]));
+    assert_eq!((f32_vec(&a0), f32_vec(&v0)), (vec![0.0], vec![0.0]));
 
     {
         let _ng = no_grad();
@@ -156,11 +149,7 @@ fn folded_raw_inputs_match_standardized_inputs_in_every_trunk() {
     let (x, _, _) = samples();
     let mean = [1., -0.25, 2., 0.5];
     let std = [0.25, 3., 1.5, 0.75];
-    let z = x
-        .sub(&Tensor::from_slice(&mean, [1, 4]).unwrap())
-        .unwrap()
-        .div(&Tensor::from_slice(&std, [1, 4]).unwrap())
-        .unwrap();
+    let z = x.sub(&t_f32(&mean, [1, 4])).unwrap().div(&t_f32(&std, [1, 4])).unwrap();
     for q in [false, true] {
         let ac = learner(q);
         ac.eval();

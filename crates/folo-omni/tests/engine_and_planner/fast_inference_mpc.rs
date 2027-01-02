@@ -50,7 +50,7 @@ fn unified_mixed_policy_mpc_parity_chunks_fast_rl_and_gpu_replays() {
         .with_policy_prior_fraction(0.25)
         .with_value_weight(0.8);
         let mk = || {
-            mk_planner(model.clone_weights().unwrap(), 1, true, space.clone(), pcfg.clone())
+            mk_planner(clone_w(&model), 1, true, space.clone(), pcfg.clone())
                 .with_actor_critic(ac.clone_weights().unwrap())
                 .unwrap()
         };
@@ -63,7 +63,7 @@ fn unified_mixed_policy_mpc_parity_chunks_fast_rl_and_gpu_replays() {
             (&r2.action_sequence, r2.expected_return, r2.branches_evaluated)
         );
 
-        let mut single = rollout_reset(model.clone_weights().unwrap(), &frames, 1, true, 0);
+        let mut single = rollout_reset(clone_w(&model), &frames, 1, true, 0);
         let (mut ret, mut surv, gamma) = (0.0f64, 1.0f64, f64::from(pcfg.planner.discount));
         for (h, act) in r1.action_sequence.iter().enumerate() {
             let st = single.step(act).unwrap();
@@ -74,17 +74,10 @@ fn unified_mixed_policy_mpc_parity_chunks_fast_rl_and_gpu_replays() {
                 gamma.powf(h as f64) * (surv * r_obj - f64::from(pcfg.planner.terminal_penalty) * surv * dp);
             surv = (surv * (1.0 - dp)).clamp(0.0, 1.0);
         }
-        let v_term = {
-            let _ng = no_grad();
-            f64::from(
-                ac.predict_value(
-                    extract_rl_features_from_state(single.omni_model(), single.state()).unwrap().as_tensor(),
-                )
-                .unwrap()
-                .to_vec::<f32>()
-                .unwrap()[0],
-            )
-        };
+        let v_term = folo_core::with_no_grad(|| {
+            let f = extract_rl_features_from_state(single.omni_model(), single.state()).unwrap();
+            f64::from(f32_vec(&ac.predict_value(f.as_tensor()).unwrap())[0])
+        });
         ret += gamma.powf(3.0) * surv * f64::from(pcfg.value_weight) * v_term;
         assert!((f64::from(r1.expected_return) - ret).abs() < 1e-3);
     }
@@ -95,7 +88,7 @@ fn unified_mixed_policy_mpc_parity_chunks_fast_rl_and_gpu_replays() {
             .with_policy_prior_fraction(pol_frac)
             .with_fast_future_prior(true)
             .with_fast_future_rl_features(true);
-        let mut pl = planner_eng(model.clone_weights().unwrap(), bs, 1, true, 43, space.clone(), pcfg)
+        let mut pl = planner_eng(clone_w(&model), bs, 1, true, 43, space.clone(), pcfg)
             .with_actor_critic(ac.clone_weights().unwrap())
             .unwrap();
         assert_eq!(pl.engine().prior_mode(), BatchedPriorMode::FuturePyramidReuse);
@@ -117,7 +110,7 @@ fn unified_mixed_policy_mpc_parity_chunks_fast_rl_and_gpu_replays() {
     .with_value_weight(1.0)
     .with_fast_future_rl_features(true);
     let mk_cont = |bs: usize| {
-        planner_eng(cont_m.clone_weights().unwrap(), bs, 1, true, 55, cont_sp.clone(), beam_cfg.clone())
+        planner_eng(clone_w(&cont_m), bs, 1, true, 55, cont_sp.clone(), beam_cfg.clone())
             .with_actor_critic(cont_ac.clone_weights().unwrap())
             .unwrap()
     };
@@ -153,7 +146,7 @@ fn unified_mixed_policy_mpc_parity_chunks_fast_rl_and_gpu_replays() {
             .with_policy_prior_weight(0.25)
             .with_value_weight(1.0);
         let run = |c| {
-            planner_eng(np_m.clone_weights().unwrap(), bs, 1, true, 71, space.clone(), c)
+            planner_eng(clone_w(&np_m), bs, 1, true, 71, space.clone(), c)
                 .with_actor_critic(np_ac.clone_weights().unwrap())
                 .unwrap()
                 .plan_from_context_frames(&frames)
@@ -195,7 +188,7 @@ fn future_pyramid_reuse_prev_n3_separation_tag_auth_and_gpu_replays() {
     let acts = [disc_acts(&[0, 1, 2, 3]), disc_acts(&[3, 2, 1, 0]), disc_acts(&[1, 3, 0, 2])];
 
     let mk_bat = |m: &FoloOmniModel, mode, f: &[Image], seed| {
-        let mut e = batched_eng(m.clone_weights().unwrap(), B, 1, true, seed).with_prior_mode(mode);
+        let mut e = batched_eng(clone_w(m), B, 1, true, seed).with_prior_mode(mode);
         e.reset_broadcast(f, &[], Some(seed)).unwrap();
         e
     };
@@ -212,7 +205,7 @@ fn future_pyramid_reuse_prev_n3_separation_tag_auth_and_gpu_replays() {
         (eng_sw.step_batch_latents(&acts[1]).unwrap(), eng_full.step_batch_latents(&acts[1]).unwrap());
     assert!(tensor_max_abs(&s1_fp.raw_latents, &s1_full.raw_latents) > 1e-5);
     let snap_h1 = eng_sw.fork_state();
-    let mut eng_clean = batched_eng(model.clone_weights().unwrap(), B, 1, true, 41);
+    let mut eng_clean = batched_eng(clone_w(&model), B, 1, true, 41);
     eng_clean.restore_state(&snap_h1).unwrap();
     {
         let _ng = no_grad();
@@ -248,19 +241,19 @@ fn future_pyramid_reuse_prev_n3_separation_tag_auth_and_gpu_replays() {
                 let mut sn = e.fork_state();
                 let mut fp = sn.last_future.unwrap();
                 if mode == 0 {
-                    fp.f3 = Tensor::randn(fp.f3.dims(), 0.0, 2.0, &mut rng);
+                    fp.f3 = randn(fp.f3.dims(), 2.0, &mut rng);
                 } else {
-                    fp.f5 = Tensor::randn(fp.f5.dims(), 0.0, 2.0, &mut rng);
+                    fp.f5 = randn(fp.f5.dims(), 2.0, &mut rng);
                 }
                 sn.last_future = Some(fp);
                 e.restore_state(&sn).unwrap();
             }
             2 => {
                 let fp = e.state().last_future.as_ref().unwrap();
-                copy_no_grad(&fp.f4, &Tensor::randn(fp.f4.dims(), 0.0, 3.0, &mut rng));
+                copy_no_grad(&fp.f4, &randn(fp.f4.dims(), 3.0, &mut rng));
             }
             _ => {
-                let mut ref_e = batched_eng(model.clone_weights().unwrap(), B, 1, true, 41);
+                let mut ref_e = batched_eng(clone_w(&model), B, 1, true, 41);
                 ref_e.restore_state(&e.fork_state()).unwrap();
                 let alt = Tensor::randn([B, 6, 32, 32], -0.2, 0.5, &mut rng);
                 copy_no_grad(&e.fork_state().context, &alt);
@@ -278,7 +271,7 @@ fn future_pyramid_reuse_prev_n3_separation_tag_auth_and_gpu_replays() {
     {
         let _ng = no_grad();
         let w_fp = &e1_fp.omni_model().future_adapter.named_tensors()[0].tensor;
-        let d = Tensor::randn(w_fp.dims(), 0.0, 0.5, &mut Rng::seed(2206));
+        let d = randn(w_fp.dims(), 0.5, &mut Rng::seed(2206));
         w_fp.copy_from(&d).unwrap();
         e1_full.omni_model().future_adapter.named_tensors()[0].tensor.copy_from(&d).unwrap();
     }
@@ -323,28 +316,16 @@ fn temporal_detect_emit_reward_done_false_parity_and_gpu_f32_f16_replays() {
     base.eval();
     let nms = nms_conf_iou(0.25, 0.45);
     let frames: Vec<_> = (0..6u8).map(|i| make_test_image(32, 32, 40 + i)).collect();
-    let actions = [
-        Some(Action::Discrete(0)),
-        Some(Action::Discrete(2)),
-        None,
-        Some(Action::Discrete(1)),
-        Some(Action::Discrete(3)),
-    ];
+    let actions = [Some(act_d(0)), Some(act_d(2)), None, Some(act_d(1)), Some(act_d(3))];
 
     for scfg in
         [sample_euler(1, true), SampleConfig::new(OdeSolver::Midpoint, 1).with_deterministic_init(true)]
     {
         for fusion in [true, false] {
             let mk_td = |emit_rd: bool| {
-                TemporalDetectEngine::with_sample_config(
-                    base.clone_weights().unwrap(),
-                    scfg,
-                    nms.clone(),
-                    DEFAULT_IOU_FUSION_ALPHA,
-                )
-                .unwrap()
-                .with_predictive_fusion(fusion)
-                .with_emit_reward_done(emit_rd)
+                td_with_sample(clone_w(&base), scfg, &nms)
+                    .with_predictive_fusion(fusion)
+                    .with_emit_reward_done(emit_rd)
             };
             let (mut on, mut off) = (mk_td(true), mk_td(false));
             let (ro, rf) = (on.reset(&frames[0], 17).unwrap(), off.reset(&frames[0], 17).unwrap());
@@ -398,9 +379,8 @@ fn temporal_detect_emit_reward_done_false_parity_and_gpu_f32_f16_replays() {
         );
         assert!(m_on.vision_plan_replays() >= 1);
 
-        let mut gd_on = td_eng(m_on, &nms, DEFAULT_IOU_FUSION_ALPHA);
-        let mut gd_off = td_eng(clone_eval_on(&base, dev, dt), &nms, DEFAULT_IOU_FUSION_ALPHA)
-            .with_emit_reward_done(false);
+        let mut gd_on = td_default(m_on, &nms);
+        let mut gd_off = td_default(clone_eval_on(&base, dev, dt), &nms).with_emit_reward_done(false);
         let _ = (gd_on.reset(&frames[0], 17).unwrap(), gd_off.reset(&frames[0], 17).unwrap());
         for (i, a) in known.iter().enumerate() {
             let (oo, of) = (

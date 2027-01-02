@@ -15,12 +15,10 @@ fn temporal_prior_grad_flows_into_memory_and_future_adapter_with_zero_x1_leakage
     perturb_zero_inits(&model, 9102);
 
     let mut rng = Rng::seed(9103);
-    let x1_a = Tensor::randn([2, 3, 32, 32], 0.0, 0.5, &mut rng).clamp(-1.0, 1.0).unwrap();
+    let (x1_a, ctx, act, _) = step_inputs(2, 2, 0, &mut rng);
     let x1_b = x1_a.mul_scalar(-1.8).unwrap().add_scalar(0.45).unwrap().clamp(-1.0, 1.0).unwrap();
-    let ctx = Tensor::randn([2, 6, 32, 32], 0.0, 0.5, &mut rng).clamp(-1.0, 1.0).unwrap();
-    let act = Tensor::from_vec(vec![0u32, 1, 2, 3], [2, 2]).unwrap();
-    let mem = Tensor::randn([2, 8, 4, 4], 0.0, 0.35, &mut rng);
-    let boxes = vec![vec![mk_box(0, 0.45, 0.45, 0.25, 0.25)], vec![mk_box(1, 0.6, 0.55, 0.25, 0.25)]];
+    let mem = randn([2, 8, 4, 4], 0.35, &mut rng);
+    let boxes = tiny_boxes(&[(0, 0.45, 0.45, 0.25, 0.25), (1, 0.6, 0.55, 0.25, 0.25)]);
 
     let mk_obj = |temporal_prior_grad: bool, temporal_det_weight: f32| {
         OmniObjective::new(set_fields!(zero_aux_obj_cfg();
@@ -165,7 +163,7 @@ fn sustained_occlusion_config_guards_presets_and_resume_compat() {
     );
     let mut tr = new_world_tr(mcfg_mem, 9203, ds.clone(), None, tcfg.clone(), Some(&run_dir)).unwrap();
     tr.run(None, None).unwrap();
-    let ckpt = run_dir.path().join("weights").join("last.folo");
+    let ckpt = run_dir.join("weights/last.folo");
 
     let resume = |cfg| {
         OmniTrainer::resume_with_config(&ckpt, cfg, ds.clone(), None, Some(run_dir.path().to_path_buf()))

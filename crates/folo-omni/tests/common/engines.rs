@@ -45,6 +45,16 @@ pub fn td_eng<M: OmniModel>(model: M, nms: &NmsConfig, alpha: f32) -> TemporalDe
     TemporalDetectEngine::new(model, nms.clone(), alpha).unwrap()
 }
 
+/// Construct a `TemporalDetectEngine` with [`DEFAULT_IOU_FUSION_ALPHA`].
+pub fn td_default<M: OmniModel>(model: M, nms: &NmsConfig) -> TemporalDetectEngine<M> {
+    td_eng(model, nms, DEFAULT_IOU_FUSION_ALPHA)
+}
+
+/// Construct a `TemporalDetectEngine` with a custom `SampleConfig` and [`DEFAULT_IOU_FUSION_ALPHA`].
+pub fn td_with_sample<M: OmniModel>(model: M, sc: SampleConfig, nms: &NmsConfig) -> TemporalDetectEngine<M> {
+    TemporalDetectEngine::with_sample_config(model, sc, nms.clone(), DEFAULT_IOU_FUSION_ALPHA).unwrap()
+}
+
 pub fn planner_eng<M: OmniModel>(
     model: M,
     batch: usize,
@@ -103,13 +113,7 @@ pub fn td_pair(
     planned_pair(
         || {
             let m = clone_eval_on(base, dev, dt);
-            match scfg {
-                Some(sc) => {
-                    TemporalDetectEngine::with_sample_config(m, sc, nms.clone(), DEFAULT_IOU_FUSION_ALPHA)
-                }
-                None => TemporalDetectEngine::new(m, nms.clone(), DEFAULT_IOU_FUSION_ALPHA),
-            }
-            .unwrap()
+            if let Some(sc) = scfg { td_with_sample(m, sc, nms) } else { td_default(m, nms) }
         },
         |e| e.set_plans_enabled(false),
     )
@@ -280,24 +284,23 @@ pub fn assert_omni_forward_finite(model: &FoloOmniModel) {
     let cfg = model.config();
     let ([w, h], c, l) = (cfg.image_size, cfg.latent_channels, cfg.context_len);
     let mut rng = Rng::seed(1234);
-    let x = Tensor::randn([1, c, h, w], 0.0, 0.5, &mut rng).clamp(-1.0, 1.0).unwrap();
+    let x = super::randn_clamped([1, c, h, w], 0.5, &mut rng);
     let (head, neck, cls) = model.forward_vision(&x).unwrap();
     for t in [&head.box_raw, &head.cls_raw, &neck.n3, &neck.n4, &neck.n5, &cls[0]] {
         assert_all_finite(t, "forward_vision");
     }
-    let ctx = Tensor::randn([1, c * l, h, w], 0.0, 0.5, &mut rng).clamp(-1.0, 1.0).unwrap();
-    let out = model
-        .predict_velocity_omni(
-            &x,
-            &ctx,
-            &Tensor::from_vec(vec![0.5f32], [1]).unwrap(),
-            &Tensor::zeros([1]),
-            &Tensor::from_vec(vec![0u32; l], [1, l]).unwrap(),
-            None,
-            None,
-            true,
-        )
-        .unwrap();
+    let ctx = super::randn_clamped([1, c * l, h, w], 0.5, &mut rng);
+    let out = vel_step(
+        model,
+        &x,
+        &ctx,
+        &super::t_f32(&[0.5], [1]),
+        &Tensor::zeros([1]),
+        &super::t_u32(&vec![0u32; l], [1, l]),
+        None,
+        None,
+        true,
+    );
     assert_all_finite(&out.velocity, "velocity");
     assert_all_finite(&out.future_pyramid.unwrap().f3, "future_pyramid.f3");
 }

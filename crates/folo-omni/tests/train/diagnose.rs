@@ -57,10 +57,12 @@ fn diagnose_world_and_vision_reports_o2m_o2o_stal_and_preserves_mode() {
     // 2. Vision dataset path (YOLO) + max_images cap.
     let dir = TestDir::new("omni-diagnose-vision");
     let (_, val_ds, vis_cfg) = make_tiny_vision_ds(&dir, 6, 32, 7);
-    let vis_model = new_model(vis_cfg, 9);
-    vis_model.eval();
-    let vcfg = OmniDiagnoseConfig { batch_size: 2, max_images: Some(2), ..OmniDiagnoseConfig::default() };
-    let vrep = diagnose_omni_vision_dataset(&vis_model, Arc::clone(&val_ds), "val", &vcfg).unwrap();
+    let diag_v = |m: &FoloOmniModel, ds: &Arc<dyn folo_data::Dataset>, c: &OmniDiagnoseConfig| {
+        diagnose_omni_vision_dataset(m, Arc::clone(ds), "val", c)
+    };
+    let vis_model = to_dev_eval(new_model(vis_cfg, 9), Device::Cpu);
+    let vcfg = OmniDiagnoseConfig { batch_size: 2, max_images: Some(2), ..Default::default() };
+    let vrep = diag_v(&vis_model, &val_ds, &vcfg).unwrap();
     assert_eq!(
         (
             vrep.source.as_str(),
@@ -87,51 +89,36 @@ fn diagnose_world_and_vision_reports_o2m_o2o_stal_and_preserves_mode() {
 
     let mut swapped_vcfg = vis_model.config().clone();
     swapped_vcfg.class_names.reverse();
-    let swapped_vm = new_model(swapped_vcfg, 10);
-    swapped_vm.eval();
-    assert!(
-        diagnose_omni_vision_dataset(&swapped_vm, Arc::clone(&val_ds), "val", &vcfg)
-            .unwrap_err()
-            .to_string()
-            .contains("class order")
-    );
+    let swapped_vm = to_dev_eval(new_model(swapped_vcfg, 10), Device::Cpu);
+    assert!(diag_v(&swapped_vm, &val_ds, &vcfg).unwrap_err().to_string().contains("class order"));
 
     // 4. Stripped `o2o_cls = None` omits `o2o_assign`.
-    let mut stripped = new_model(model.config().clone(), 42);
+    let mut stripped = to_dev_eval(new_model(model.config().clone(), 42), Device::Cpu);
     stripped.detect_head.o2o_cls = None;
-    stripped.eval();
     let rep_stripped = diag_w(&stripped, sidecar, &cfg).unwrap();
     assert!(!rep_stripped.o2o_head && rep_stripped.o2o_assign.is_none());
 
     // 5. Invalid TAL eps rejected.
-    let mut bad_tal = cfg.clone();
-    bad_tal.tal.eps = -1.0;
+    let bad_tal = set_fields!(cfg.clone(); tal.eps = -1.0);
     assert!(diag_w(&model, sidecar, &bad_tal).unwrap_err().to_string().contains("tal.eps"));
 
     // 6. Corrupt vision image: fails inside prefix, succeeds strictly after prefix.
     let corrupt_dir = TestDir::new("omni-diagnose-corrupt");
     let (_, cval, ccfg) = make_tiny_vision_ds(&corrupt_dir, 10, 32, 17);
     assert!(cval.len() >= 2);
-    let cmodel = new_model(ccfg, 19);
-    cmodel.eval();
+    let cmodel = to_dev_eval(new_model(ccfg, 19), Device::Cpu);
     std::fs::write(cval.image_path(1).unwrap(), b"not-a-valid-png").unwrap();
-    let ok_prefix = diagnose_omni_vision_dataset(
+    let ok_prefix = diag_v(
         &cmodel,
-        Arc::clone(&cval),
-        "val",
+        &cval,
         &OmniDiagnoseConfig { batch_size: 1, max_images: Some(1), ..Default::default() },
     )
     .unwrap();
     assert_eq!(ok_prefix.num_images, 1);
     assert!(
-        diagnose_omni_vision_dataset(
-            &cmodel,
-            Arc::clone(&cval),
-            "val",
-            &OmniDiagnoseConfig { batch_size: 2, ..Default::default() }
-        )
-        .unwrap_err()
-        .to_string()
-        .contains("unreadable")
+        diag_v(&cmodel, &cval, &OmniDiagnoseConfig { batch_size: 2, ..Default::default() })
+            .unwrap_err()
+            .to_string()
+            .contains("unreadable")
     );
 }

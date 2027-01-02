@@ -209,14 +209,7 @@ fn pixel_identity_lut_matches_codec_encode_bit_for_bit() {
     let mut fast = vec![0.0f32; 256 * 3];
     pack_rgb(&rgb, 256, &mut fast, true);
     let mut zero_one = vec![0.0f32; 256 * 3];
-    let lut01 = &crate::engine::helpers::U8_TO_ZERO_ONE_LUT;
-    let (r, rest) = zero_one.split_at_mut(256);
-    let (g, b) = rest.split_at_mut(256);
-    for (idx, px) in rgb.as_chunks::<3>().0.iter().enumerate() {
-        r[idx] = lut01[px[0] as usize];
-        g[idx] = lut01[px[1] as usize];
-        b[idx] = lut01[px[2] as usize];
-    }
+    pack_rgb(&rgb, 256, &mut zero_one, false);
     let reference = folo_world::PIXEL_IDENTITY_CODEC
         .encode(&Tensor::from_vec(zero_one, [1, 3, 16, 16]).unwrap())
         .unwrap()
@@ -229,16 +222,13 @@ fn pixel_identity_lut_matches_codec_encode_bit_for_bit() {
 }
 
 fn arena_env() -> Box<dyn folo_data::world::Environment> {
-    folo_data::world::create_env(
-        "arena",
-        folo_data::world::EnvConfig {
-            resolution: [32, 32],
-            fps: 15.0,
-            max_steps: 10,
-            continuous: Some(false),
-        },
-    )
-    .unwrap()
+    let cfg = folo_data::world::EnvConfig {
+        resolution: [32, 32],
+        fps: 15.0,
+        max_steps: 10,
+        continuous: Some(false),
+    };
+    folo_data::world::create_env("arena", cfg).unwrap()
 }
 
 fn arena_seed_ep() -> OmniRlEpisode {
@@ -366,32 +356,25 @@ fn collect_env_episodes_bounds_capacity_on_early_termination_with_huge_max_steps
     use folo_data::world::{Action, ActionSpace, Environment, StepInfo, StepOut};
 
     struct OneStepEnv(Box<dyn Environment>);
+    macro_rules! fwd {
+        ($(fn $m:ident(&self $(, $a:ident: $t:ty)*) -> $r:ty;)*) => {
+            $(fn $m(&self $(, $a: $t)*) -> $r { self.0.$m($($a),*) })*
+        };
+    }
     impl Environment for OneStepEnv {
-        fn name(&self) -> &'static str {
-            self.0.name()
-        }
-        fn action_space(&self) -> ActionSpace {
-            self.0.action_space()
-        }
-        fn resolution(&self) -> [u32; 2] {
-            self.0.resolution()
-        }
-        fn fps(&self) -> f32 {
-            self.0.fps()
+        fwd! {
+            fn name(&self) -> &'static str;
+            fn action_space(&self) -> ActionSpace;
+            fn resolution(&self) -> [u32; 2];
+            fn fps(&self) -> f32;
+            fn render(&self) -> folo_data::Image;
+            fn state_info(&self) -> StepInfo;
         }
         fn reset(&mut self, seed: u64) -> StepOut {
             self.0.reset(seed)
         }
         fn step(&mut self, action: &Action) -> StepOut {
-            let mut out = self.0.step(action);
-            out.done = DoneFlag::Terminated;
-            out
-        }
-        fn render(&self) -> folo_data::Image {
-            self.0.render()
-        }
-        fn state_info(&self) -> StepInfo {
-            self.0.state_info()
+            StepOut { done: DoneFlag::Terminated, ..self.0.step(action) }
         }
         fn clone_box(&self) -> Box<dyn Environment> {
             Box::new(Self(self.0.clone_box()))
@@ -411,21 +394,10 @@ fn collect_env_episodes_bounds_capacity_on_early_termination_with_huge_max_steps
     // Large max_steps must not overflow capacity arithmetic or leave huge over-allocated vectors
     // inside persistent replay after immediate termination.
     let rep = tr.collect_env_episodes(&mut env, 1, 100_000, true, None).unwrap();
-    assert_eq!(rep.transitions_collected, 1);
     let cached = &tr.episodes[1];
-    assert_eq!(cached.episode.num_frames, 2);
-    assert!(
-        cached.episode.frames.capacity() <= cached.episode.frames.len() + cached.episode.frame_elems(),
-        "oversized frames cap {} vs len {}",
-        cached.episode.frames.capacity(),
-        cached.episode.frames.len()
-    );
-    assert!(
-        cached.features.capacity() <= cached.features.len() + cached.feature_dim,
-        "oversized features cap {} vs len {}",
-        cached.features.capacity(),
-        cached.features.len()
-    );
+    assert_eq!((rep.transitions_collected, cached.episode.num_frames), (1, 2));
+    assert!(cached.episode.frames.capacity() <= cached.episode.frames.len() + cached.episode.frame_elems());
+    assert!(cached.features.capacity() <= cached.features.len() + cached.feature_dim);
 }
 
 #[test]
@@ -436,12 +408,7 @@ fn collect_env_episodes_gpu_batched_readback_matches_build_cached_episode_f32_an
     let Some((gpu_dev, ctx)) = crate::test_util::gpu_ctx() else {
         return;
     };
-    let mut dtypes = vec![DType::F32];
-    if ctx.caps().shader_f16 {
-        dtypes.push(DType::F16);
-    }
-
-    for dt in dtypes {
+    for dt in [DType::F32].into_iter().chain(ctx.caps().shader_f16.then_some(DType::F16)) {
         let tol = if dt == DType::F16 { 5e-2f32 } else { 1e-3f32 };
         for mode in [OmniRlFeatureMode::GeoSpatial, OmniRlFeatureMode::ObjectRelations] {
             let (mut model, ac) = arena_model_and_ac(7201, 4, 4, false, false, mode);

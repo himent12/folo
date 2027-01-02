@@ -27,7 +27,7 @@ use super::tiled::{
     validate_nms_and_alpha_for, view_letterbox,
 };
 use super::{OmniModel, helpers};
-use crate::error::Result;
+use crate::error::{Result, pub_accessors};
 
 /// Tolerance in original-frame pixels for detecting whether a crop detection touches an interior
 /// crop boundary.
@@ -130,21 +130,13 @@ impl AdaptiveCropRunner {
         self
     }
 
-    /// Replace or clear the active crop-model → primary-model class index remap table.
-    pub fn set_class_remap(&mut self, remap: Option<Vec<Option<u32>>>) {
-        self.class_remap = remap;
-    }
-
-    /// Borrow the active [`AdaptiveCropConfig`].
-    #[inline]
-    pub fn config(&self) -> &AdaptiveCropConfig {
-        self.proposer.config()
-    }
-
-    /// Borrow the underlying [`AdaptiveCropProposer`].
-    #[inline]
-    pub fn proposer(&self) -> &AdaptiveCropProposer {
-        &self.proposer
+    pub_accessors! {
+        /// Replace or clear the active crop-model → primary-model class index remap table.
+        set set_class_remap => class_remap: Option<Vec<Option<u32>>>;
+        /// Borrow the active [`AdaptiveCropConfig`].
+        call config => proposer.config() -> &AdaptiveCropConfig;
+        /// Borrow the underlying [`AdaptiveCropProposer`].
+        ref proposer => proposer: AdaptiveCropProposer;
     }
 
     /// Reset temporal proposer state while preserving scratch buffer capacities.
@@ -389,7 +381,10 @@ fn merge_full_and_crop_detections_inner(
             .enumerate()
             .filter(|(_, cl)| cl.owner.class == c.class)
             .filter_map(|(idx, cl)| {
-                let ov = box_overlap(&cl.owner.bbox, &c.bbox, cfg.merge_metric);
+                let ov = match cfg.merge_metric {
+                    TileMergeMetric::Iou => box_iou(&cl.owner.bbox, &c.bbox, IouKind::Iou),
+                    TileMergeMetric::Ios => box_ios(&cl.owner.bbox, &c.bbox),
+                };
                 (ov > 0.0 && ov >= threshold).then_some((idx, ov))
             })
             .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
@@ -532,14 +527,6 @@ fn box_ios(a: &Xyxy, b: &Xyxy) -> f32 {
     }
     let min_area = box_area_f64(a).min(box_area_f64(b));
     if min_area <= 0.0 { 0.0 } else { (inter / min_area).min(1.0) as f32 }
-}
-
-#[inline]
-fn box_overlap(a: &Xyxy, b: &Xyxy, metric: TileMergeMetric) -> f32 {
-    match metric {
-        TileMergeMetric::Iou => box_iou(a, b, IouKind::Iou),
-        TileMergeMetric::Ios => box_ios(a, b),
-    }
 }
 
 /// Translate primary-space `crop_classes` through `class_remap` into crop-model class IDs and

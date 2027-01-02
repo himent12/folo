@@ -14,14 +14,14 @@ fn make_active_tiny_model(hw: [usize; 2], seed: u64) -> FoloOmniModel {
 }
 
 fn assert_tiles_cover_image(tiles: &[TileRect], img_w: u32, img_h: u32) {
-    assert!(!tiles.is_empty());
     assert!(
-        tiles
-            .iter()
-            .all(|t| t.width > 0 && t.height > 0 && t.x + t.width <= img_w && t.y + t.height <= img_h)
+        !tiles.is_empty()
+            && tiles
+                .iter()
+                .all(|t| t.width > 0 && t.height > 0 && t.x + t.width <= img_w && t.y + t.height <= img_h)
+            && (0..img_w).all(|x| tiles.iter().any(|t| x >= t.x && x < t.x + t.width))
+            && (0..img_h).all(|y| tiles.iter().any(|t| y >= t.y && y < t.y + t.height))
     );
-    assert!((0..img_w).all(|x| tiles.iter().any(|t| x >= t.x && x < t.x + t.width)));
-    assert!((0..img_h).all(|y| tiles.iter().any(|t| y >= t.y && y < t.y + t.height)));
 }
 
 #[test]
@@ -109,13 +109,12 @@ fn batched_vs_unbatched_numerical_parity_and_determinism() {
     let img = make_test_image(96, 64, 5);
     let nms = nms_conf_iou_max(0.45, 0.5, 30);
 
-    let cfg_b1 = OmniTileConfig::new(32, 32).with_overlap(0.25, 0.25).with_batch_tiles(1);
-    let out_b1 = detect_image_tiled(&model, &img, &nms, 0.5, &cfg_b1).unwrap();
-    let out_b4 = detect_image_tiled(&model, &img, &nms, 0.5, &cfg_b1.clone().with_batch_tiles(4)).unwrap();
-    let out_b16 = detect_image_tiled(&model, &img, &nms, 0.5, &cfg_b1.clone().with_batch_tiles(16)).unwrap();
+    let cfg_b1 = OmniTileConfig::new(32, 32).with_overlap(0.25, 0.25);
+    let run = |b| detect_image_tiled(&model, &img, &nms, 0.5, &cfg_b1.clone().with_batch_tiles(b)).unwrap();
+    let (out_b1, out_b4, out_b16) = (run(1), run(4), run(16));
 
     assert!(out_b1.tile_count >= 4 && !out_b1.detections.is_empty() && out_b1.tiles == out_b4.tiles);
-    assert_eq!(out_b4, detect_image_tiled(&model, &img, &nms, 0.5, &cfg_b1.with_batch_tiles(4)).unwrap());
+    assert_eq!(out_b4, run(4));
     assert_dets_close(&out_b4.detections, &out_b1.detections, 1e-5, 1e-4, "batch=4");
     assert_dets_close(&out_b16.detections, &out_b1.detections, 1e-5, 1e-4, "batch=16");
 }
@@ -174,26 +173,18 @@ fn cross_tile_merging_ios_vs_iou_and_full_frame_preservation() {
         .with_merge_metric(TileMergeMetric::Ios)
         .with_merge_threshold(0.5)
         .with_merge_fusion(BoxFusion::Vote);
-    let merged_ios =
-        merge_tiled_detections(vec![frag_left, full_box, dup_b, dup_a, bad_nan], 320, 180, &ios_cfg.tile)
-            .unwrap();
+    let merge = |dets, cfg: &OmniTileConfig| merge_tiled_detections(dets, 320, 180, &cfg.tile).unwrap();
+    let merged_ios = merge(vec![frag_left, full_box, dup_b, dup_a, bad_nan], &ios_cfg);
     assert!(
         merged_ios.len() == 2
             && merged_ios[0].class == 0
             && merged_ios[0].bbox == full_box.bbox
             && merged_ios[1].class == 1
-            && merged_ios[1].bbox.x1 > 260.0
-            && merged_ios[1].bbox.x1 < 262.0
+            && (260.0..262.0).contains(&merged_ios[1].bbox.x1)
     );
     assert_eq!(
-        merge_tiled_detections(
-            vec![frag_left, full_box, dup_b, dup_a],
-            320,
-            180,
-            &ios_cfg.with_merge_metric(TileMergeMetric::Iou).tile
-        )
-        .unwrap()
-        .len(),
+        merge(vec![frag_left, full_box, dup_b, dup_a], &ios_cfg.with_merge_metric(TileMergeMetric::Iou))
+            .len(),
         3
     );
 
@@ -224,6 +215,9 @@ fn validation_rejects_invalid_configs_alpha_nms_and_images() {
     let nms = NmsConfig::default();
 
     let ok_cfg = OmniTileConfig::new(32, 32);
+    let err_t = |i: &Image, n: &NmsConfig, a: f32, c: &OmniTileConfig| {
+        assert!(detect_image_tiled(&model, i, n, a, c).is_err());
+    };
     for bad in [
         OmniTileConfig::new(0, 32),
         OmniTileConfig::new(32, 0),
@@ -236,10 +230,11 @@ fn validation_rejects_invalid_configs_alpha_nms_and_images() {
         ok_cfg.clone().with_merge_threshold(f32::NAN),
         ok_cfg.clone().with_max_det(0),
     ] {
-        assert!(bad.validate().is_err() && detect_image_tiled(&model, &img, &nms, 0.5, &bad).is_err());
+        assert!(bad.validate().is_err());
+        err_t(&img, &nms, 0.5, &bad);
     }
     for bad_alpha in [-0.01, 1.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        assert!(detect_image_tiled(&model, &img, &nms, bad_alpha, &ok_cfg).is_err());
+        err_t(&img, &nms, bad_alpha, &ok_cfg);
     }
     for bad_nms in [
         NmsConfig { conf: -0.1, ..Default::default() },
@@ -247,10 +242,10 @@ fn validation_rejects_invalid_configs_alpha_nms_and_images() {
         NmsConfig { iou: 1.5, ..Default::default() },
         NmsConfig { max_det: 0, ..Default::default() },
     ] {
-        assert!(detect_image_tiled(&model, &img, &bad_nms, 0.5, &ok_cfg).is_err());
+        err_t(&img, &bad_nms, 0.5, &ok_cfg);
     }
     for bad_img in &invalid_test_images(32) {
-        assert!(detect_image_tiled(&model, bad_img, &nms, 0.5, &ok_cfg).is_err());
+        err_t(bad_img, &nms, 0.5, &ok_cfg);
     }
 
     let base_lb = Letterbox::identity(32, 32);

@@ -54,6 +54,14 @@ fn validate_detection(det: &Detection, caller: &str) -> Result<()> {
     check_prob_f32(caller, "detection score", det.score)
 }
 
+fn validate_gbox(g: &GaussianBox, det_caller: &str, var_caller: &str, var_field: &str) -> Result<()> {
+    validate_detection(&g.det, det_caller)?;
+    for v in g.var_px2 {
+        check_pos_f32(var_caller, var_field, v)?;
+    }
+    Ok(())
+}
+
 #[inline]
 fn xyxy_iou_f64(a: Xyxy, b: Xyxy) -> f64 {
     box_iou_f64(a.to_array().map(f64::from), b.to_array().map(f64::from))
@@ -72,11 +80,9 @@ pub struct GaussianBox {
 impl GaussianBox {
     /// Construct and validate a [`GaussianBox`] from a [`Detection`] and positive per-side variances.
     pub fn new(det: Detection, var_px2: [f32; 4]) -> Result<Self> {
-        validate_detection(&det, "GaussianBox::new")?;
-        for v in var_px2 {
-            check_pos_f32("GaussianBox::new", "var_px2", v)?;
-        }
-        Ok(Self { det, var_px2 })
+        let g = Self { det, var_px2 };
+        validate_gbox(&g, "GaussianBox::new", "GaussianBox::new", "var_px2")?;
+        Ok(g)
     }
 
     /// Construct a [`GaussianBox`] from per-side standard deviations `std_px` (floored by `min_std_px`).
@@ -235,30 +241,26 @@ impl KalmanBoxFusionConfig {
 /// Exact 4-DOF squared Mahalanobis innovation distance between two diagonal Gaussian boxes:
 /// `d_M^2 = sum_{i=0..4} (b_a[i] - b_b[i])^2 / (var_a[i] + var_b[i])`.
 pub fn gaussian_box_mahalanobis_sq(a: &GaussianBox, b: &GaussianBox) -> f64 {
-    let ba = a.det.bbox.to_array();
-    let bb = b.det.bbox.to_array();
-    let mut sum = 0.0f64;
-    for i in 0..4 {
-        let diff = f64::from(ba[i]) - f64::from(bb[i]);
-        let innov_var = f64::from(a.var_px2[i]) + f64::from(b.var_px2[i]);
-        sum += (diff * diff) / innov_var;
-    }
-    sum
+    let (ba, bb) = (a.det.bbox.to_array(), b.det.bbox.to_array());
+    (0..4)
+        .map(|i| {
+            (f64::from(ba[i]) - f64::from(bb[i])).powi(2)
+                / (f64::from(a.var_px2[i]) + f64::from(b.var_px2[i]))
+        })
+        .sum()
 }
 
 /// Exact squared 2-Wasserstein distance between two axis-aligned Gaussian boxes
 /// `N(b_a, diag(var_a))` and `N(b_b, diag(var_b))`:
 /// `W_2^2 = ||b_a - b_b||_2^2 + sum_{i=0..4} (sqrt(var_a[i]) - sqrt(var_b[i]))^2`.
 pub fn gaussian_box_w2_sq(a: &GaussianBox, b: &GaussianBox) -> f64 {
-    let ba = a.det.bbox.to_array();
-    let bb = b.det.bbox.to_array();
-    let mut sum = 0.0f64;
-    for i in 0..4 {
-        let dm = f64::from(ba[i]) - f64::from(bb[i]);
-        let ds = f64::from(a.var_px2[i]).sqrt() - f64::from(b.var_px2[i]).sqrt();
-        sum += dm * dm + ds * ds;
-    }
-    sum
+    let (ba, bb) = (a.det.bbox.to_array(), b.det.bbox.to_array());
+    (0..4)
+        .map(|i| {
+            (f64::from(ba[i]) - f64::from(bb[i])).powi(2)
+                + (f64::from(a.var_px2[i]).sqrt() - f64::from(b.var_px2[i]).sqrt()).powi(2)
+        })
+        .sum()
 }
 
 /// Result of pairwise precision-weighted Gaussian information fusion ([`fuse_gaussian_box_pair`]).
@@ -292,8 +294,7 @@ pub fn fuse_gaussian_box_pair(obs: &GaussianBox, pred: &GaussianBox, tau_gate: f
         check_pos_f32("fuse_gaussian_box_pair", "variance", v)?;
     }
 
-    let dm2 = gaussian_box_mahalanobis_sq(obs, pred);
-    let w2 = gaussian_box_w2_sq(obs, pred);
+    let (dm2, w2) = (gaussian_box_mahalanobis_sq(obs, pred), gaussian_box_w2_sq(obs, pred));
     if obs.det.class != pred.det.class || dm2 > f64::from(tau_gate) {
         return Ok(FusedBoxPair {
             fused: *obs,
@@ -303,20 +304,13 @@ pub fn fuse_gaussian_box_pair(obs: &GaussianBox, pred: &GaussianBox, tau_gate: f
         });
     }
 
-    let bo = obs.det.bbox.to_array();
-    let bp = pred.det.bbox.to_array();
-    let mut lam_obs = [0.0f64; 4];
-    let mut lam_pred = [0.0f64; 4];
-    let mut b_post = [0.0f64; 4];
-    let mut var_post = [0.0f64; 4];
-
+    let (bo, bp) = (obs.det.bbox.to_array(), pred.det.bbox.to_array());
+    let (mut lam_obs, mut lam_pred, mut b_post, mut var_post) =
+        ([0.0f64; 4], [0.0f64; 4], [0.0f64; 4], [0.0f64; 4]);
     for i in 0..4 {
-        let lo = 1.0 / f64::from(obs.var_px2[i]);
-        let lp = 1.0 / f64::from(pred.var_px2[i]);
+        let (lo, lp) = (1.0 / f64::from(obs.var_px2[i]), 1.0 / f64::from(pred.var_px2[i]));
         let lpost = lo + lp;
-        lam_obs[i] = lo;
-        lam_pred[i] = lp;
-        var_post[i] = 1.0 / lpost;
+        (lam_obs[i], lam_pred[i], var_post[i]) = (lo, lp, 1.0 / lpost);
         b_post[i] = (lo * f64::from(bo[i]) + lp * f64::from(bp[i])) / lpost;
     }
 
@@ -324,14 +318,14 @@ pub fn fuse_gaussian_box_pair(obs: &GaussianBox, pred: &GaussianBox, tau_gate: f
     // back on any inverted axis to equalized (convex) axis precision.
     for (lo_idx, hi_idx) in [(0usize, 2usize), (1usize, 3usize)] {
         if !b_post[lo_idx].is_finite() || !b_post[hi_idx].is_finite() || b_post[lo_idx] >= b_post[hi_idx] {
-            let lo_axis = 0.5 * (lam_obs[lo_idx] + lam_obs[hi_idx]);
-            let lp_axis = 0.5 * (lam_pred[lo_idx] + lam_pred[hi_idx]);
-            let lpost_axis = lo_axis + lp_axis;
-            let v_axis = 1.0 / lpost_axis;
-            b_post[lo_idx] = (lo_axis * f64::from(bo[lo_idx]) + lp_axis * f64::from(bp[lo_idx])) / lpost_axis;
-            b_post[hi_idx] = (lo_axis * f64::from(bo[hi_idx]) + lp_axis * f64::from(bp[hi_idx])) / lpost_axis;
-            var_post[lo_idx] = v_axis;
-            var_post[hi_idx] = v_axis;
+            let (lo_a, lp_a) =
+                (0.5 * (lam_obs[lo_idx] + lam_obs[hi_idx]), 0.5 * (lam_pred[lo_idx] + lam_pred[hi_idx]));
+            let lpost_a = lo_a + lp_a;
+            let v_a = 1.0 / lpost_a;
+            for idx in [lo_idx, hi_idx] {
+                b_post[idx] = (lo_a * f64::from(bo[idx]) + lp_a * f64::from(bp[idx])) / lpost_a;
+                var_post[idx] = v_a;
+            }
         }
     }
 
@@ -428,10 +422,12 @@ pub fn fuse_temporal_gaussian_boxes(
     cfg.validate()?;
     for (label, slice) in [("observed", observed), ("anticipated", anticipated)] {
         for (i, g) in slice.iter().enumerate() {
-            validate_detection(&g.det, &format!("fuse_temporal_gaussian_boxes({label}[{i}])"))?;
-            for v in g.var_px2 {
-                check_pos_f32("fuse_temporal_gaussian_boxes", label, v)?;
-            }
+            validate_gbox(
+                g,
+                &format!("fuse_temporal_gaussian_boxes({label}[{i}])"),
+                "fuse_temporal_gaussian_boxes",
+                label,
+            )?;
         }
     }
 
@@ -505,10 +501,8 @@ pub fn fuse_temporal_gaussian_boxes(
             }
             let coast_score = (f64::from(pred.det.score) * decay).clamp(0.0, 1.0) as f32;
             if coast_score >= cfg.min_coast_score {
-                let mut coast_var = pred.var_px2;
-                for v in &mut coast_var {
-                    *v = (f64::from(*v) * var_inflate).min(f64::from(f32::MAX)) as f32;
-                }
+                let coast_var =
+                    pred.var_px2.map(|v| (f64::from(v) * var_inflate).min(f64::from(f32::MAX)) as f32);
                 coasted_count += 1;
                 boxes.push(FusedTemporalBox {
                     gaussian: GaussianBox {

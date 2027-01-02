@@ -48,10 +48,7 @@ fn config_validation_and_folo_backward_compat_roundtrip() {
     );
 
     let mut rng = Rng::seed(703);
-    let (x_t, ctx) = (
-        Tensor::randn([1, 3, 32, 32], 0.0, 0.5, &mut rng),
-        Tensor::randn([1, 6, 32, 32], 0.0, 0.5, &mut rng),
-    );
+    let (x_t, ctx) = (randn([1, 3, 32, 32], 0.5, &mut rng), randn([1, 6, 32, 32], 0.5, &mut rng));
     let (t, tau, act) = (t_f32(&[0.25], [1]), Tensor::zeros([1]), t_u32(&[1, 2], [1, 2]));
     gated_model.eval();
     let _ng = no_grad();
@@ -69,8 +66,7 @@ fn config_validation_and_folo_backward_compat_roundtrip() {
 fn memory_write_gate_zero_init_parity_and_grad_check() {
     let mut rng = Rng::seed(801);
     let gate = MemoryWriteGate::new(16, 4, &mut rng).unwrap();
-    let mid1 = Tensor::randn([2, 16, 4, 4], 0.0, 0.5, &mut rng);
-    let prior_spatial = Tensor::randn([2, 16, 4, 4], 0.0, 1.5, &mut rng);
+    let (mid1, prior_spatial) = (randn([2, 16, 4, 4], 0.5, &mut rng), randn([2, 16, 4, 4], 1.5, &mut rng));
 
     {
         let _ng = no_grad();
@@ -86,10 +82,7 @@ fn memory_write_gate_zero_init_parity_and_grad_check() {
     let model = FoloOmniModel::new(cfg, &mut rng).unwrap();
     {
         let _ng = no_grad();
-        let (x_t, ctx) = (
-            Tensor::randn([1, 3, 32, 32], 0.0, 0.5, &mut rng),
-            Tensor::randn([1, 6, 32, 32], 0.0, 0.5, &mut rng),
-        );
+        let (x_t, ctx) = (randn([1, 3, 32, 32], 0.5, &mut rng), randn([1, 6, 32, 32], 0.5, &mut rng));
         let (t, tau, act) = (t_f32(&[0.25], [1]), t_f32(&[0.2], [1]), t_u32(&[0, 1], [1, 2]));
         let out = vel_step(&model, &x_t, &ctx, &t, &tau, &act, None, None, false);
         let expected_v = ctx
@@ -113,13 +106,11 @@ fn memory_write_gate_zero_init_parity_and_grad_check() {
             (&gate.gate_conv.weight, 0.25),
             (gate.gate_conv.bias.as_ref().unwrap(), 0.1),
         ] {
-            dst.copy_from(&Tensor::randn(dst.dims(), 0.0, std, &mut rng)).unwrap();
+            dst.copy_from(&randn(dst.dims(), std, &mut rng)).unwrap();
         }
     }
-    let (wm, wg_w) =
-        (Tensor::randn([1, 16, 2, 2], 0.0, 0.4, &mut rng), Tensor::randn([1, 1, 2, 2], 0.0, 0.4, &mut rng));
-    let (m_in, p_in) =
-        (Tensor::randn([1, 16, 2, 2], 0.0, 0.5, &mut rng), Tensor::randn([1, 16, 2, 2], 0.0, 0.5, &mut rng));
+    let (wm, wg_w) = (randn([1, 16, 2, 2], 0.4, &mut rng), randn([1, 1, 2, 2], 0.4, &mut rng));
+    let (m_in, p_in) = (randn([1, 16, 2, 2], 0.5, &mut rng), randn([1, 16, 2, 2], 0.5, &mut rng));
     grad_check_with(
         |ins| {
             let (mo, wgo) = gate.forward(&ins[0], &ins[1]).map_err(|e| map_err("MemoryWriteGate", e))?;
@@ -135,19 +126,12 @@ fn memory_write_gate_zero_init_parity_and_grad_check() {
             .iter()
             .any(|k| name.contains(k))
         {
-            p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.2, &mut rng)).unwrap();
+            p.copy_from(&randn(p.dims(), 0.2, &mut rng)).unwrap();
         }
     });
-    let (x_t, ctx) = (
-        Tensor::randn([1, 3, 32, 32], 0.0, 0.4, &mut rng),
-        Tensor::randn([1, 6, 32, 32], 0.0, 0.4, &mut rng),
-    );
-    let (t, tau, act, h0) = (
-        t_f32(&[0.25], [1]),
-        Tensor::zeros([1]),
-        t_u32(&[0, 1], [1, 2]),
-        Tensor::randn([1, 8, 4, 4], 0.0, 0.4, &mut rng),
-    );
+    let (x_t, ctx) = (randn([1, 3, 32, 32], 0.4, &mut rng), randn([1, 6, 32, 32], 0.4, &mut rng));
+    let (t, tau, act, h0) =
+        (t_f32(&[0.25], [1]), Tensor::zeros([1]), t_u32(&[0, 1], [1, 2]), randn([1, 8, 4, 4], 0.4, &mut rng));
     let out = vel_step(&model, &x_t, &ctx, &t, &tau, &act, Some(&h0), None, false);
     let grads = sq_mean_sum(&[&out.velocity, out.memory_out.as_ref().unwrap()]).backward().unwrap();
     let mut gate_param_count = 0usize;
@@ -239,11 +223,11 @@ fn temporal_detect_300_frame_occlusion_persistence_and_fused_feedback() {
     model.eval();
 
     let nms = nms_conf_iou(0.50, 0.45);
-    let mut eng_default = td_eng(model.clone_weights().unwrap(), &nms, 0.0);
-    let mut eng_no_fb = td_eng(model.clone_weights().unwrap(), &nms, 0.0)
+    let mut eng_default = td_eng(clone_w(&model), &nms, 0.0);
+    let mut eng_no_fb = td_eng(clone_w(&model), &nms, 0.0)
         .with_persistence(tp_def.clone().with_feedback_fused_neck(false))
         .unwrap();
-    let mut eng_fb = td_eng(model.clone_weights().unwrap(), &nms, 0.0)
+    let mut eng_fb = td_eng(clone_w(&model), &nms, 0.0)
         .with_persistence(tp_def.clone().with_feedback_fused_neck(true))
         .unwrap();
 

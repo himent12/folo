@@ -24,7 +24,7 @@ use folo_vision::nms::{Detection, NmsConfig};
 use folo_vision::predict::{PredictConfig, Predictor};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{OmniError, Result, check_ge1, check_prob_f32, ensure_omni};
+use crate::error::{Result, check_fields, check_ge1, ensure_omni};
 use crate::model::FoloOmniModel;
 
 /// Configuration for [`pseudo_label_world_dataset`].
@@ -71,11 +71,11 @@ impl PseudoLabelConfig {
     /// Validate every threshold and window bound.
     pub fn validate(&self) -> Result<()> {
         const C: &str = "PseudoLabelConfig";
-        check_prob_f32(C, "conf_threshold", self.conf_threshold)?;
-        check_prob_f32(C, "iou_threshold", self.iou_threshold)?;
-        check_prob_f32(C, "min_box_area_frac", self.min_box_area_frac)?;
-        check_prob_f32(C, "temporal_iou_confirm", self.temporal_iou_confirm)?;
-        check_ge1(C, "max_boxes_per_frame", self.max_boxes_per_frame)?;
+        check_fields!(
+            self, C,
+            prob: [conf_threshold, iou_threshold, min_box_area_frac, temporal_iou_confirm],
+            ge1: [max_boxes_per_frame],
+        );
         if self.temporal_iou_confirm > 0.0 {
             check_ge1(C, "temporal_window", self.temporal_window)?;
         }
@@ -183,19 +183,16 @@ fn detections_to_frame_boxes(
     let (wf, hf) = (width as f32, height as f32);
     let mut out = Vec::with_capacity(dets.len().min(cfg.max_boxes_per_frame));
     for d in dets {
-        if (d.class as usize) >= num_classes {
+        if (d.class as usize) >= num_classes || !d.bbox.to_array().into_iter().all(f32::is_finite) {
             continue;
         }
-        let (x1, y1, x2, y2) = (d.bbox.x1, d.bbox.y1, d.bbox.x2, d.bbox.y2);
-        if !(x1.is_finite() && y1.is_finite() && x2.is_finite() && y2.is_finite()) {
-            continue;
-        }
-        let nx0 = (x1.clamp(0.0, wf) / wf).clamp(0.0, 1.0);
-        let nx1 = (x2.clamp(0.0, wf) / wf).clamp(0.0, 1.0);
-        let ny0 = (y1.clamp(0.0, hf) / hf).clamp(0.0, 1.0);
-        let ny1 = (y2.clamp(0.0, hf) / hf).clamp(0.0, 1.0);
-        let w = nx1 - nx0;
-        let h = ny1 - ny0;
+        let [nx0, ny0, nx1, ny1] = [
+            (d.bbox.x1.clamp(0.0, wf) / wf).clamp(0.0, 1.0),
+            (d.bbox.y1.clamp(0.0, hf) / hf).clamp(0.0, 1.0),
+            (d.bbox.x2.clamp(0.0, wf) / wf).clamp(0.0, 1.0),
+            (d.bbox.y2.clamp(0.0, hf) / hf).clamp(0.0, 1.0),
+        ];
+        let (w, h) = (nx1 - nx0, ny1 - ny0);
         if w <= 0.0 || h <= 0.0 || (w * h) < cfg.min_box_area_frac {
             continue;
         }
@@ -369,14 +366,12 @@ pub fn pseudo_label_world_dataset(
             }
             let (ep_kept, dropped) =
                 filter_temporal_boxes(&ep_raw, cfg.temporal_iou_confirm, cfg.temporal_window);
-            let ep_kept_count: usize = ep_kept.iter().map(Vec::len).sum();
-            kept_boxes += ep_kept_count;
+            kept_boxes += ep_kept.iter().map(Vec::len).sum::<usize>();
             temporal_filtered_boxes += dropped;
-            if episodes.insert(ep_id.clone(), ep_kept).is_some() {
-                return Err(OmniError::Invalid(format!(
-                    "pseudo_label_world_dataset: duplicate episode_id `{ep_id}` in split `{split_name}`"
-                )));
-            }
+            ensure_omni!(
+                episodes.insert(ep_id.clone(), ep_kept).is_none(),
+                "pseudo_label_world_dataset: duplicate episode_id `{ep_id}` in split `{split_name}`"
+            );
             episodes_processed += 1;
         }
         let sidecar = WorldBoxSidecar { classes: classes.clone(), episodes };

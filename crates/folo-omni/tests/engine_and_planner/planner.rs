@@ -99,7 +99,7 @@ fn omni_planner_zero_shot_goal_switching_and_object_only_skip() {
         } else if name.contains("cond_embed.") && name.ends_with(".weight") {
             p.copy_from(&p.mul_scalar(4.0).unwrap()).unwrap();
         } else if name.contains("future_adapter.film.proj.") {
-            p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.8, &mut rng)).unwrap();
+            p.copy_from(&randn(p.dims(), 0.8, &mut rng)).unwrap();
         }
     });
     model.eval();
@@ -176,7 +176,7 @@ fn omni_planner_all_four_strategies_value_head_and_gpu_key_isolation() {
         },
         OmniPlanObjective::KeepVisible { class_name: "actor".into(), bonus: 0.25 },
     ];
-    let mk_pl = |cfg| mk_planner(model.clone_weights().unwrap(), 1, true, space.clone(), cfg);
+    let mk_pl = |cfg| mk_planner(clone_w(&model), 1, true, space.clone(), cfg);
     let mut exhaustive_ret = 0.0f32;
     for (idx, pcfg) in [
         PlannerConfig::exhaustive(2).with_seed(11),
@@ -208,7 +208,7 @@ fn omni_planner_all_four_strategies_value_head_and_gpu_key_isolation() {
     let beam_cfg =
         plan_cfg(PlannerConfig::beam_search(2, 2).with_seed(19), objectives.clone()).with_nms(nms.clone());
     let rf = mk_pl(beam_cfg.clone()).plan_from_context_frames(&frames).unwrap();
-    let rc = planner_eng(model.clone_weights().unwrap(), 2, 1, true, 19, space.clone(), beam_cfg)
+    let rc = planner_eng(clone_w(&model), 2, 1, true, 19, space.clone(), beam_cfg)
         .plan_from_context_frames(&frames)
         .unwrap();
     assert!(
@@ -218,13 +218,7 @@ fn omni_planner_all_four_strategies_value_head_and_gpu_key_isolation() {
     let cont_model = make_tiny_model(cont_act(2), 2, 0, false, 805);
     let cont_sp = cont_space(2, -1.0, 1.0);
     for pcfg in [PlannerConfig::cem(2, 6, 3, 2).with_seed(23), PlannerConfig::mppi(2, 6, 1.0).with_seed(23)] {
-        let mut pl = mk_planner(
-            cont_model.clone_weights().unwrap(),
-            1,
-            true,
-            cont_sp.clone(),
-            plan_cfg(pcfg, neural_obj()),
-        );
+        let mut pl = mk_planner(clone_w(&cont_model), 1, true, cont_sp.clone(), plan_cfg(pcfg, neural_obj()));
         assert!(
             !pl.scorer().needs_detections()
                 && pl.plan_from_context_frames(&frames).unwrap().expected_return.is_finite()
@@ -239,19 +233,14 @@ fn omni_planner_all_four_strategies_value_head_and_gpu_key_isolation() {
         neural_obj(),
     )
     .with_value_weight(vw);
-    let mut single = rollout_reset(model.clone_weights().unwrap(), &frames, 1, true, 41);
+    let mut single = rollout_reset(clone_w(&model), &frames, 1, true, 41);
     let root_state = single.fork_state();
     let res_plain = mk_pl(base_cfg.clone()).plan_from_state(&root_state).unwrap();
     let res_vh = mk_pl(base_cfg).plan_from_state_with_value_head(&root_state, &vh).unwrap();
     single.restore_state(&root_state).unwrap();
     let st = single.step(&res_vh.best_action).unwrap();
     let v_h = folo_core::with_no_grad(|| {
-        f64::from(
-            vh.predict_value(&single.state().context.narrow(1, 3, 3).unwrap())
-                .unwrap()
-                .to_vec::<f32>()
-                .unwrap()[0],
-        )
+        f64::from(f32_vec(&vh.predict_value(&single.state().context.narrow(1, 3, 3).unwrap()).unwrap())[0])
     });
     let want = f64::from(st.reward().unwrap().unwrap())
         + f64::from(gamma) * (1.0 - f64::from(st.done_prob().unwrap().unwrap())) * f64::from(vw) * v_h;

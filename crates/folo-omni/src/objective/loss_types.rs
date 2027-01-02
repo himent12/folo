@@ -45,6 +45,24 @@ pub struct OmniLossValues {
     pub action_prior: f32,
 }
 
+macro_rules! for_loss_fields {
+    ($m:ident) => {
+        $m!(
+            flow,
+            perceptual,
+            straightness,
+            det,
+            future_feat,
+            future_det,
+            temporal_det,
+            shortcut,
+            reward,
+            done,
+            action_prior
+        )
+    };
+}
+
 impl OmniLossValues {
     pub(crate) fn vision_only(loss: &Tensor) -> Result<Self> {
         let det = with_autocast(false, || loss.detach().to_device(Device::Cpu)?.item::<f32>())?;
@@ -52,20 +70,8 @@ impl OmniLossValues {
     }
 
     pub(crate) fn as_array(&self) -> [f32; NUM_LOSS_SLOTS] {
-        [
-            self.total,
-            self.flow,
-            self.perceptual,
-            self.straightness,
-            self.det,
-            self.future_feat,
-            self.future_det,
-            self.temporal_det,
-            self.shortcut,
-            self.reward,
-            self.done,
-            self.action_prior,
-        ]
+        macro_rules! arr { ($($f:ident),+) => { [self.total, $(self.$f),+] }; }
+        for_loss_fields!(arr)
     }
 
     /// True if all scalar loss values are finite.
@@ -119,40 +125,14 @@ impl OmniLoss {
         v: OmniLossValues,
         temporal_prior: Option<FuturePyramid>,
     ) -> Self {
-        Self {
-            total,
-            total_value: v.total,
-            flow: v.flow,
-            perceptual: v.perceptual,
-            straightness: v.straightness,
-            det: v.det,
-            future_feat: v.future_feat,
-            future_det: v.future_det,
-            temporal_det: v.temporal_det,
-            shortcut: v.shortcut,
-            reward: v.reward,
-            done: v.done,
-            action_prior: v.action_prior,
-            temporal_prior,
-        }
+        macro_rules! build { ($($f:ident),+) => { Self { total, total_value: v.total, $($f: v.$f,)+ temporal_prior } }; }
+        for_loss_fields!(build)
     }
 
     /// Extract the pure copyable [`OmniLossValues`] scalar summary.
     pub fn values(&self) -> OmniLossValues {
-        OmniLossValues {
-            total: self.total_value,
-            flow: self.flow,
-            perceptual: self.perceptual,
-            straightness: self.straightness,
-            det: self.det,
-            future_feat: self.future_feat,
-            future_det: self.future_det,
-            temporal_det: self.temporal_det,
-            shortcut: self.shortcut,
-            reward: self.reward,
-            done: self.done,
-            action_prior: self.action_prior,
-        }
+        macro_rules! vals { ($($f:ident),+) => { OmniLossValues { total: self.total_value, $($f: self.$f),+ } }; }
+        for_loss_fields!(vals)
     }
 
     /// True if every reported loss component is finite.
@@ -200,19 +180,8 @@ pub(super) fn guard_wasm32_gpu_readback(device: Device, fn_name: &str) -> Result
 #[cfg(not(target_arch = "wasm32"))]
 impl OmniLossTensors {
     fn components(&mut self) -> [&mut Option<Tensor>; NUM_LOSS_SLOTS - 1] {
-        [
-            &mut self.flow,
-            &mut self.perceptual,
-            &mut self.straightness,
-            &mut self.det,
-            &mut self.future_feat,
-            &mut self.future_det,
-            &mut self.temporal_det,
-            &mut self.shortcut,
-            &mut self.reward,
-            &mut self.done,
-            &mut self.action_prior,
-        ]
+        macro_rules! refs { ($($f:ident),+) => { [$(&mut self.$f),+] }; }
+        for_loss_fields!(refs)
     }
 
     /// Accumulate detached metrics in step order while preserving the total's BPTT graph.
@@ -256,19 +225,8 @@ impl OmniLossTensors {
 
 impl OmniLossTensors {
     fn components_ref(&self) -> [&Option<Tensor>; NUM_LOSS_SLOTS - 1] {
-        [
-            &self.flow,
-            &self.perceptual,
-            &self.straightness,
-            &self.det,
-            &self.future_feat,
-            &self.future_det,
-            &self.temporal_det,
-            &self.shortcut,
-            &self.reward,
-            &self.done,
-            &self.action_prior,
-        ]
+        macro_rules! refs { ($($f:ident),+) => { [$(&self.$f),+] }; }
+        for_loss_fields!(refs)
     }
 
     pub(crate) fn pack_12(&self, device: Device) -> Result<Tensor> {

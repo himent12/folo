@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use folo_data::Dataset;
-use folo_data::world::{FlipActionMap, SequenceLoader, SequenceLoaderConfig, WorldBoxSidecar};
+use folo_data::world::{FlipActionMap, SequenceLoader, WorldBoxSidecar};
 use folo_nn::io::{
     BestState, CheckpointParts, FileKind, FileMetadata, FloatDType, FoloFile, Metadata, ModelConfig,
     RngState, save_checkpoint_any, save_weights,
@@ -16,8 +16,8 @@ use folo_nn::{Conv2d, Conv2dConfig, DecayKind, LrSchedule, ModelEma, TensorKind}
 use folo_vision::model::FoloModel;
 use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
 use folo_world::{
-    FlowWorldModel, LatentEpisodeCache, WorldModelConfig, WorldScale, WorldVae, WorldVaeConfig,
-    WorldWeightsMeta, save_world_weights,
+    FlowWorldModel, LatentEpisodeCache, WorldModelConfig, WorldScale, WorldVae, WorldWeightsMeta,
+    save_world_weights,
 };
 
 use crate::prelude::*;
@@ -63,7 +63,7 @@ fn latent_trainer_joint_self_supervised_flip_lr_val_and_resume() {
     drop(tr);
 
     let mut res = OmniTrainer::resume_latent(
-        run_dir.path().join("weights/last.folo"),
+        run_dir.join("weights/last.folo"),
         vae_res,
         tr_ds,
         Some(va_ds.clone()),
@@ -77,7 +77,7 @@ fn latent_trainer_joint_self_supervised_flip_lr_val_and_resume() {
     assert!(lm.detect_image(&f0, &NmsConfig::val(), 0.5).unwrap().iter().all(|d| d.score.is_finite()));
     let mut eng = OmniRolloutEngine::new(lm, sample1, 7).unwrap();
     eng.reset_frames(&[f0.clone(), f0], Some(7)).unwrap();
-    assert_eq!(eng.step(&Action::Discrete(0)).unwrap().frame.dims(), [1, 3, 128, 128]);
+    assert_eq!(eng.step(&act_d(0)).unwrap().frame.dims(), [1, 3, 128, 128]);
 
     // 2. WorldSelfSupervised + flip_lr convergence + pixel HSV rejection.
     let ss_dir = TestDir::new("omni-lat-ss");
@@ -86,7 +86,7 @@ fn latent_trainer_joint_self_supervised_flip_lr_val_and_resume() {
     let bad_hsv = set_fields!(OmniTrainConfig::default(); mode = OmniTrainMode::WorldSelfSupervised, augment.hsv = [0.02, 0.0, 0.0]);
     assert!(
         OmniTrainer::new_latent(
-            ss_m.clone_weights().unwrap(),
+            clone_w(&ss_m),
             ss_vae.clone_weights().unwrap(),
             ss_ds.clone(),
             None,
@@ -118,15 +118,16 @@ fn latent_guards_vae_fingerprint_sidecar_rare_class_aux_and_f16_cache() {
     let cache_a = Arc::new(LatentEpisodeCache::build(ds.as_ref(), &vae_a, [128, 128], 4).unwrap());
     let model = new_model(tiny_latent_arena_cfg().with_reward_done(false), 4304);
     let tcfg = joint_cfg(2, 2, 4305);
-    let lat_cached =
-        |m: FoloOmniModel,
-         v: WorldVae,
-         c: &Arc<LatentEpisodeCache>,
-         sc: Option<WorldBoxSidecar>,
-         tc: OmniTrainConfig,
-         d: Option<&TestDir>| { new_latent_cached_tr(m, v, c.clone(), sc, None, tc, d) };
     let lat_a = |v: &WorldVae, sc: Option<WorldBoxSidecar>, d: Option<&TestDir>| {
-        lat_cached(model.clone_weights().unwrap(), v.clone_weights().unwrap(), &cache_a, sc, tcfg.clone(), d)
+        new_latent_cached_tr(
+            clone_w(&model),
+            v.clone_weights().unwrap(),
+            cache_a.clone(),
+            sc,
+            None,
+            tcfg.clone(),
+            d,
+        )
     };
 
     // 1. VAE weight fingerprint & pixel<->latent resume mismatch.
@@ -135,7 +136,7 @@ fn latent_guards_vae_fingerprint_sidecar_rare_class_aux_and_f16_cache() {
     let mut ltr = lat_a(&vae_a, Some(sidecar.clone()), Some(&lrun)).unwrap();
     ltr.train_epoch(0, None).unwrap();
     drop(ltr);
-    let lckpt = lrun.path().join("weights/last.folo");
+    let lckpt = lrun.join("weights/last.folo");
     assert!(
         OmniTrainer::resume_latent(&lckpt, vae_b, ds.clone(), None, None).is_err()
             && OmniTrainer::resume(&lckpt, ds.clone(), None, None).is_err()
@@ -156,7 +157,7 @@ fn latent_guards_vae_fingerprint_sidecar_rare_class_aux_and_f16_cache() {
     drop(ptr);
     assert!(
         OmniTrainer::resume_latent(
-            prun.path().join("weights/last.folo"),
+            prun.join("weights/last.folo"),
             vae_a.clone_weights().unwrap(),
             pds,
             None,
@@ -172,7 +173,7 @@ fn latent_guards_vae_fingerprint_sidecar_rare_class_aux_and_f16_cache() {
     assert!(lat_a(&vae_a, Some(miss_sc.clone()), None).is_err());
     let with_sidecar = |boxes, ids| {
         OmniTrainer::new_latent(
-            model.clone_weights().unwrap(),
+            clone_w(&model),
             vae_a.clone_weights().unwrap(),
             wrap_world(ds.clone(), Some(boxes), ids, None),
             None,
@@ -202,27 +203,26 @@ fn latent_guards_vae_fingerprint_sidecar_rare_class_aux_and_f16_cache() {
     };
     let pl = SequenceLoader::new(
         wrap_world(rbase.clone(), Some(rsc.clone()), None, None),
-        SequenceLoaderConfig {
-            size: [128, 128],
-            terminal_oversample: 1,
-            rare_class_oversample: 8,
-            ..seq_loader_cfg(1, true, 4502)
-        },
+        set_fields!(seq_loader_cfg(1, true, 4502); size = [128, 128], terminal_oversample = 1, rare_class_oversample = 8),
     )
     .unwrap();
     assert_eq!(pl.batches_per_epoch(), 9);
     let rvae = tiny_d4_vae(4503);
     let rcache = Arc::new(LatentEpisodeCache::build(rbase.as_ref(), &rvae, [128, 128], 4).unwrap());
+    let mk_rtr = |mc: OmniModelConfig, seed, sc, c| {
+        new_latent_cached_tr(
+            new_model(mc, seed),
+            rvae.clone_weights().unwrap(),
+            rcache.clone(),
+            sc,
+            None,
+            c,
+            None,
+        )
+    };
     let rmcfg = tiny_disc_cfg([128, 128], 3, 2, 9).with_latent(4, 4).with_reward_done(false);
-    let rtr = lat_cached(
-        new_model(rmcfg, 4504),
-        rvae.clone_weights().unwrap(),
-        &rcache,
-        Some(rsc),
-        OmniTrainConfig { rare_class_oversample: 8, ..joint_cfg(1, 1, 4502) },
-        None,
-    )
-    .unwrap();
+    let rtr = mk_rtr(rmcfg, 4504, Some(rsc), set_fields!(joint_cfg(1, 1, 4502); rare_class_oversample = 8))
+        .unwrap();
     assert_eq!(rtr.batches_per_epoch(), pl.batches_per_epoch());
 
     // 4. Latent Joint rejects swapped aux vision classes (empty model.class_names) & bad val_ds action space.
@@ -236,20 +236,13 @@ fn latent_guards_vae_fingerprint_sidecar_rare_class_aux_and_f16_cache() {
         )]),
     };
     let e2_cfg = tiny_disc_cfg([128, 128], 2, 2, 9).with_latent(4, 4).with_reward_done(false);
-    let aux_cfg = OmniTrainConfig { aux_vision_every: 1, ..joint_cfg(1, 2, 4604) };
+    let aux_cfg = set_fields!(joint_cfg(1, 2, 4604); aux_vision_every = 1);
     for (classes, expect_ok) in [(vec!["b".into(), "a".into()], false), (vec!["a".into(), "b".into()], true)]
     {
         let v: Arc<dyn Dataset> = Arc::new(RenamedVisionDs { inner: vbase.clone(), classes });
-        let r = lat_cached(
-            new_model(e2_cfg.clone(), 1),
-            rvae.clone_weights().unwrap(),
-            &rcache,
-            Some(ab_sc.clone()),
-            aux_cfg.clone(),
-            None,
-        )
-        .unwrap()
-        .with_aux_vision_dataset(v, None);
+        let r = mk_rtr(e2_cfg.clone(), 1, Some(ab_sc.clone()), aux_cfg.clone())
+            .unwrap()
+            .with_aux_vision_dataset(v, None);
         assert_eq!(r.is_ok(), expect_ok);
     }
     let bad_val = wrap_world(rbase.clone(), None, None, Some(disc_space(4)));
@@ -270,27 +263,20 @@ fn latent_guards_vae_fingerprint_sidecar_rare_class_aux_and_f16_cache() {
     if let Some(gpu_dev) = common::gpu()
         && gpu_supports_f16(gpu_dev)
     {
-        let vcfg = WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4);
-        let mut v_f16 = WorldVae::new(vcfg.clone(), &mut Rng::seed(7102)).unwrap();
+        let mut v_f16 = tiny_d4_vae(7102);
         v_f16.to_device(gpu_dev).unwrap();
         v_f16.to_dtype(DType::F16).unwrap();
         let f16_cache = Arc::new(LatentEpisodeCache::build(rbase.as_ref(), &v_f16, [128, 128], 2).unwrap());
-        let ss_cfg = OmniTrainConfig { mode: OmniTrainMode::WorldSelfSupervised, ..joint_cfg(1, 2, 7103) };
-        let mut v_prom = WorldVae::new(vcfg, &mut Rng::seed(7102)).unwrap();
+        let ss_cfg = set_fields!(joint_cfg(1, 2, 7103); mode = OmniTrainMode::WorldSelfSupervised);
+        let mut v_prom = tiny_d4_vae(7102);
         v_prom.to_dtype(DType::F16).unwrap();
         v_prom.to_dtype(DType::F32).unwrap();
         for (i, v) in [v_f16, v_prom].into_iter().enumerate() {
-            let err = lat_cached(
-                new_model(e2_cfg.clone(), 1 + i as u64),
-                v,
-                &f16_cache,
-                None,
-                ss_cfg.clone(),
-                None,
-            )
-            .err()
-            .unwrap()
-            .to_string();
+            let m = new_model(e2_cfg.clone(), 1 + i as u64);
+            let err = new_latent_cached_tr(m, v, f16_cache.clone(), None, None, ss_cfg.clone(), None)
+                .err()
+                .unwrap()
+                .to_string();
             assert!(err.contains("F32-encoded"), "{err}");
         }
     }
@@ -582,17 +568,11 @@ fn transfer_from_omni_world_folo_v1_v2_ema_atomic_rollback_and_low_coverage() {
     save_err("orph", &v2_f.metadata().unwrap(), &FilteredTensors(orph), nano_tgt, "unfused tensor");
 
     let tw3 = find_v2(".w3x3");
-    for (tag, shp) in [("r3", vec![16usize, 16, 3]), ("s5", vec![16, 16, 5, 5])] {
+    for (tag, shp) in [("r3", &[16usize, 16, 3][..]), ("s5", &[16, 16, 5, 5][..])] {
         let ents = v2_u
             .named_tensors()
             .into_iter()
-            .map(|nt| {
-                (
-                    nt.name.clone(),
-                    if nt.name == tw3 { Tensor::zeros(shp.as_slice()) } else { nt.tensor },
-                    nt.kind,
-                )
-            })
+            .map(|nt| (nt.name.clone(), if nt.name == tw3 { Tensor::zeros(shp) } else { nt.tensor }, nt.kind))
             .collect();
         save_err(&format!("bw3_{tag}"), &v2_m, &FilteredTensors(ents), nano_tgt, ".w3x3");
     }

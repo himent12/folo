@@ -58,13 +58,7 @@ fn assert_grads_match(model: &FoloOmniModel, ga: &folo_core::Grads, gb: &folo_co
 #[test]
 fn self_perceptual_grad_check_and_no_grad_scale_short_circuit() {
     let mut rng = Rng::seed(2026);
-    let mk3 = |r: &mut Rng| {
-        [
-            Tensor::randn([2, 6, 4, 4], 0.0, 0.5, r),
-            Tensor::randn([2, 8, 2, 2], 0.0, 0.5, r),
-            Tensor::randn([2, 8, 1, 1], 0.0, 0.5, r),
-        ]
-    };
+    let mk3 = |r: &mut Rng| [[2, 6, 4, 4], [2, 8, 2, 2], [2, 8, 1, 1]].map(|s| Tensor::randn(s, 0.0, 0.5, r));
     let ([p3, p4, p5], [q3, q4, q5]) = (mk3(&mut rng), mk3(&mut rng));
     let tw = Tensor::from_slice(&[0.25f32, 0.90], [2, 1, 1, 1]).unwrap();
     grad_check_with(
@@ -73,36 +67,21 @@ fn self_perceptual_grad_check_and_no_grad_scale_short_circuit() {
         &GradCheck { eps: 1e-3, atol: 2e-3, rtol: 2e-2, max_checks: 20, seed: 17 },
     )
     .unwrap();
+    let grads_all = |gs: &folo_core::Grads, ls: [&Tensor; 3], pred: fn(f32) -> bool| {
+        ls.iter().all(|l| gs.get(l).unwrap().to_vec::<f32>().unwrap().into_iter().all(pred))
+    };
     for scale in [1.0f32, 1e-3, 0.0] {
         let [l3, l4, l5] = [&p3, &p4, &p5].map(|t| t.mul_scalar(scale).unwrap().detach().requires_grad_());
         let loss =
             self_perceptual_feature_loss([&l3, &l4, &l5], [&l3.detach(), &l4.detach(), &l5.detach()], &tw)
                 .unwrap();
         assert_eq!(loss.item::<f32>().unwrap(), 0.0);
-        let gs = loss.backward().unwrap();
-        assert!(
-            [&l3, &l4, &l5].iter().all(|l| gs
-                .get(l)
-                .unwrap()
-                .to_vec::<f32>()
-                .unwrap()
-                .iter()
-                .all(|&v| v == 0.0))
-        );
+        assert!(grads_all(&loss.backward().unwrap(), [&l3, &l4, &l5], |v| v == 0.0));
     }
     let [z3, z4, z5] = [[2, 6, 4, 4], [2, 8, 2, 2], [2, 8, 1, 1]].map(|s| Tensor::zeros(s).requires_grad_());
     let zl = self_perceptual_feature_loss([&z3, &z4, &z5], [&q3, &q4, &q5], &tw).unwrap();
     assert!(zl.item::<f32>().unwrap().is_finite() && zl.item::<f32>().unwrap() > 0.0);
-    let zgs = zl.backward().unwrap();
-    assert!(
-        [&z3, &z4, &z5].iter().all(|l| zgs
-            .get(l)
-            .unwrap()
-            .to_vec::<f32>()
-            .unwrap()
-            .iter()
-            .all(|v| v.is_finite()))
-    );
+    assert!(grads_all(&zl.backward().unwrap(), [&z3, &z4, &z5], f32::is_finite));
 
     let leaf = p3.detach().requires_grad_();
     let ctx_ng = OmniPerceptionContext {
@@ -280,9 +259,6 @@ fn straight_flow_t_hi_oracle_and_teacher_o2o_safety() {
     let np_obj = OmniObjective::new(OmniObjectiveConfig {
         t_zero_prob: 0.0,
         logit_mean: 2.0,
-        context_noise_prob: 0.0,
-        cfg_drop_prob: 0.0,
-        det_loss_weight: 0.5,
         future_feat_weight: 0.1,
         future_det_weight: 0.1,
         temporal_det_weight: 0.1,
@@ -290,7 +266,7 @@ fn straight_flow_t_hi_oracle_and_teacher_o2o_safety() {
         context_corrupt_prob: 0.5,
         flow_straightness_weight: 0.2,
         prior_grad_scale: 0.25,
-        ..OmniObjectiveConfig::default()
+        ..minimal_sf_cfg(0.5)
     })
     .unwrap();
     let ol_np = step(&np_obj, &np_m, None, Some(&boxes), Some(&boxes), 8233);
@@ -347,9 +323,7 @@ fn teacher_perception_cache_guard_parity_and_self_distillation_o2o_cleanup() {
 
     let (student, teacher) = (make_test_model(7101, true, false), make_test_model(7102, true, false));
     teacher.eval();
-    for p in teacher.parameters() {
-        p.set_requires_grad(false);
-    }
+    teacher.parameters().into_iter().for_each(|p| p.set_requires_grad(false));
     for (sc, sf) in [(0.5f32, 0.5f32), (0.25, 0.75), (0.75, 0.25)] {
         check(&student, Some(&teacher), 0.0, None, sc, sf, &format!("teacher sc={sc} sf={sf}"));
     }

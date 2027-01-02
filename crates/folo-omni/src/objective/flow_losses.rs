@@ -117,8 +117,7 @@ fn store_cached_teacher_ctx(
     rows: usize,
     ctx: &OmniPerceptionContext,
 ) {
-    let active = TEACHER_CTX_CACHE.with(|cell| cell.borrow().active_depth > 0);
-    if !active {
+    if !TEACHER_CTX_CACHE.with(|cell| cell.borrow().active_depth > 0) {
         return;
     }
     let Some(key) = teacher_ctx_key(teacher, ctx_noisy) else {
@@ -132,13 +131,6 @@ fn store_cached_teacher_ctx(
     });
 }
 
-fn concat_perception_ctx(
-    a: &OmniPerceptionContext,
-    b: &OmniPerceptionContext,
-) -> Result<OmniPerceptionContext> {
-    a.try_zip_map(b, |x, y| Ok(Tensor::cat(&[x.clone(), match_dtype(y, x.dtype())?], 0)?))
-}
-
 fn take_cached_teacher_ctx(
     teacher: &FoloOmniModel,
     ctx_noisy: &Tensor,
@@ -146,18 +138,12 @@ fn take_cached_teacher_ctx(
 ) -> Result<Option<OmniPerceptionContext>> {
     let cached = TEACHER_CTX_CACHE.with(|cell| {
         let mut st = cell.borrow_mut();
-        if st.active_depth == 0 {
-            return None;
-        }
-        st.entry.take()
+        (st.active_depth > 0).then(|| st.entry.take()).flatten()
     });
     let Some(entry) = cached else {
         return Ok(None);
     };
-    let Some(key) = teacher_ctx_key(teacher, ctx_noisy) else {
-        return Ok(None);
-    };
-    if entry.key != key {
+    if teacher_ctx_key(teacher, ctx_noisy) != Some(entry.key) {
         return Ok(None);
     }
     if entry.rows == want_rows {
@@ -172,10 +158,13 @@ fn take_cached_teacher_ctx(
     if entry.rows > want_rows {
         return Ok(Some(slice_perception_ctx(&entry.ctx, want_rows, entry.rows)?));
     }
-    let tail_rows = want_rows - entry.rows;
-    let ctx_tail = ctx_noisy.detach().narrow(0, entry.rows, tail_rows)?.contiguous()?;
+    let ctx_tail = ctx_noisy.detach().narrow(0, entry.rows, want_rows - entry.rows)?.contiguous()?;
     let tail_ctx = teacher.extract_perception_context(&ctx_tail)?;
-    Ok(Some(concat_perception_ctx(&entry.ctx, &tail_ctx)?))
+    Ok(Some(
+        entry
+            .ctx
+            .try_zip_map(&tail_ctx, |x, y| Ok(Tensor::cat(&[x.clone(), match_dtype(y, x.dtype())?], 0)?))?,
+    ))
 }
 
 /// Object-weighted zero-anchored smooth Charbonnier L1 loss:
@@ -377,17 +366,13 @@ pub(super) fn compute_straight_flow_reference(
     let slice_b = |t: &Tensor| -> Result<Tensor> {
         if k == batch { Ok(t.detach()) } else { Ok(t.detach().narrow(0, 0, k)?.contiguous()?) }
     };
-    let x1_sub = slice_b(x1_f32)?;
-    let z0_sub = slice_b(z0)?;
-    let ctx_sub = slice_b(ctx_noisy)?;
-    let tau_sub = slice_b(tau_dev)?;
-    let act_sub = slice_b(action_in)?;
+    let (x1_sub, z0_sub, ctx_sub, tau_sub, act_sub) =
+        (slice_b(x1_f32)?, slice_b(z0)?, slice_b(ctx_noisy)?, slice_b(tau_dev)?, slice_b(action_in)?);
     let mem_sub = memory.map(slice_b).transpose()?;
     let pctx_sub = if !teacher.config().object_prior {
         None
     } else if let Some(c) = cached_ctx {
-        let det = detach_perception_ctx(c);
-        Some(slice_perception_ctx(&det, k, batch)?)
+        Some(slice_perception_ctx(&detach_perception_ctx(c), k, batch)?)
     } else if let Some(reused) = take_cached_teacher_ctx(teacher, ctx_noisy, k)? {
         Some(reused)
     } else {
@@ -528,11 +513,8 @@ pub(super) fn compute_omni_shortcut_predictions(
         if k == batch { Ok(t.clone()) } else { Ok(t.narrow(0, 0, k)?.contiguous()?) }
     };
 
-    let x1_sc = slice_b(x1_f32)?;
-    let z0_sc = slice_b(z0)?;
-    let ctx_sc = slice_b(ctx_noisy)?;
-    let tau_sc = slice_b(tau_dev)?;
-    let act_sc = slice_b(action_in)?;
+    let (x1_sc, z0_sc, ctx_sc, tau_sc, act_sc) =
+        (slice_b(x1_f32)?, slice_b(z0)?, slice_b(ctx_noisy)?, slice_b(tau_dev)?, slice_b(action_in)?);
 
     let (t_sc, x_t_sc) = with_autocast(false, || -> Result<(Tensor, Tensor)> {
         let max_t = (1.0f32 - 2.0 * dt).min(0.95 - dt).max(0.0);
@@ -579,37 +561,27 @@ pub(super) fn compute_omni_shortcut_predictions(
             None => None,
         };
         drop(teacher_ctx);
-        let out1 = teacher.predict_velocity_omni_prepared(
-            &x_t_sc,
-            &ctx_sc,
-            &t_sc,
-            &tau_sc,
-            &act_sc,
-            mem_sc_det.as_ref(),
-            prepared_prior.as_ref(),
-            false,
-            false,
-        )?;
+        let run_half = |x: &Tensor, t: &Tensor| {
+            teacher.predict_velocity_omni_prepared(
+                x,
+                &ctx_sc,
+                t,
+                &tau_sc,
+                &act_sc,
+                mem_sc_det.as_ref(),
+                prepared_prior.as_ref(),
+                false,
+                false,
+            )
+        };
+        let out1 = run_half(&x_t_sc, &t_sc)?;
         let (v1_f32, x_mid, t_mid) = with_autocast(false, || -> Result<(Tensor, Tensor, Tensor)> {
             let v1 = match_dtype(&out1.velocity, DType::F32)?;
-            let x_mid = x_t_sc.add(&v1.mul_scalar(dt)?)?;
-            let t_mid = t_sc.add_scalar(dt)?;
-            Ok((v1, x_mid, t_mid))
+            Ok((v1.clone(), x_t_sc.add(&v1.mul_scalar(dt)?)?, t_sc.add_scalar(dt)?))
         })?;
-        let out2 = teacher.predict_velocity_omni_prepared(
-            &x_mid,
-            &ctx_sc,
-            &t_mid,
-            &tau_sc,
-            &act_sc,
-            mem_sc_det.as_ref(),
-            prepared_prior.as_ref(),
-            false,
-            false,
-        )?;
+        let out2 = run_half(&x_mid, &t_mid)?;
         with_autocast(false, || -> Result<Tensor> {
-            let v2 = match_dtype(&out2.velocity, DType::F32)?;
-            Ok(v1_f32.add(&v2)?.mul_scalar(0.5)?.detach())
+            Ok(v1_f32.add(&match_dtype(&out2.velocity, DType::F32)?)?.mul_scalar(0.5)?.detach())
         })?
     };
 

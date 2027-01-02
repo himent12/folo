@@ -154,11 +154,7 @@ pub(super) fn match_head_convs(
     let mut dst_assigned: Vec<Option<usize>> = vec![None; dst_convs.len()];
     let mut src_used: Vec<bool> = vec![false; src_convs.len()];
 
-    let try_assign = |di: usize,
-                      dst: &DstConv,
-                      candidates: &[String],
-                      dst_assigned: &mut [Option<usize>],
-                      src_used: &mut [bool]| {
+    let mut try_assign = |di: usize, dst: &DstConv, candidates: &[String]| {
         if dst_assigned[di].is_some() {
             return;
         }
@@ -179,12 +175,10 @@ pub(super) fn match_head_convs(
 
     // Priority 1: `cls.*.conv1` claims `head.cls.*.conv1` (or `LazyAlignHead`'s `head.cls.*.conv0`).
     for (di, dst) in dst_convs.iter().enumerate() {
-        let Some(rest) = dst.block_prefix.strip_prefix("detect_head.") else {
-            continue;
-        };
-        if let Some(lvl) = rest.strip_prefix("cls.").and_then(|s| s.strip_suffix(".conv1")) {
-            let cands = [format!("head.cls.{lvl}.conv1"), format!("head.cls.{lvl}.conv0")];
-            try_assign(di, dst, &cands, &mut dst_assigned, &mut src_used);
+        if let Some(lvl) =
+            dst.block_prefix.strip_prefix("detect_head.cls.").and_then(|s| s.strip_suffix(".conv1"))
+        {
+            try_assign(di, dst, &[format!("head.cls.{lvl}.conv1"), format!("head.cls.{lvl}.conv0")]);
         }
     }
 
@@ -194,17 +188,13 @@ pub(super) fn match_head_convs(
         let Some(rest) = dst.block_prefix.strip_prefix("detect_head.") else {
             continue;
         };
-        if rest.starts_with("box.")
+        let blocked = (rest.starts_with("box.")
             && (rest.ends_with(".out") || rest.ends_with(".iou_out"))
-            && !allow_box_out
-        {
-            continue;
+            && !allow_box_out)
+            || (rest.starts_with("cls.") && rest.ends_with(".out") && !allow_cls_out);
+        if !blocked {
+            try_assign(di, dst, &[format!("head.{rest}")]);
         }
-        if rest.starts_with("cls.") && rest.ends_with(".out") && !allow_cls_out {
-            continue;
-        }
-        let cands = [format!("head.{rest}")];
-        try_assign(di, dst, &cands, &mut dst_assigned, &mut src_used);
     }
 
     dst_assigned.into_iter().enumerate().filter_map(|(di, si)| si.map(|s| (di, s))).collect()

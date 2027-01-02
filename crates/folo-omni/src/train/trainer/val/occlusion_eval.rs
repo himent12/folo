@@ -26,7 +26,7 @@ use super::super::validate_dataset_classes;
 use super::fit_frame;
 use crate::engine::TemporalDetectEngine;
 use crate::engine::to_cpu_f32_vec;
-use crate::error::{OmniError, Result, check_ge1, check_prob_f32, ensure_omni};
+use crate::error::{OmniError, Result, check_fields, check_ge1, ensure_omni};
 use crate::model::FoloOmniModel;
 use crate::objective::frame_box_to_occlusion_rect;
 use crate::train::config::validate_dataset_action_compat;
@@ -60,8 +60,7 @@ impl OcclusionPersistenceConfig {
             ensure_omni!(h >= 1, "{C}: horizons[{i}] must be >= 1, got {h}");
         }
         check_ge1(C, "episodes", self.episodes)?;
-        check_prob_f32(C, "nms.conf", self.nms.conf)?;
-        check_prob_f32(C, "nms.iou", self.nms.iou)?;
+        check_fields!(self.nms, C, prob: [conf, iou]);
         Ok(())
     }
 }
@@ -203,6 +202,12 @@ struct GapFrameStep {
     fully_covered: bool,
     reappear: Option<ReappearProbe>,
     next_action: Option<Action>,
+}
+
+impl GapFrameStep {
+    fn probe_action(&self) -> Option<&Action> {
+        self.reappear.as_ref().map_or(self.next_action.as_ref(), |r| r.action.as_ref())
+    }
 }
 
 /// Evaluate multi-horizon object persistence under sustained occlusion on pixel-space
@@ -407,20 +412,13 @@ pub fn evaluate_occlusion_persistence(
         let mut h_cursor = 0usize;
 
         for step in 1..=max_gap {
-            let (occ_ref, act_ref, gt_xyxy, gt_cls, fully_covered, re_probe_opt, probe_act) =
-                if let Some(rs) = real_gap_steps.get(step - 1) {
-                    (
-                        &rs.occ_img,
-                        rs.action.as_ref(),
-                        rs.gt_xyxy,
-                        rs.gt_class,
-                        rs.fully_covered,
-                        rs.reappear.as_ref(),
-                        rs.reappear.as_ref().map_or(rs.next_action.as_ref(), |r| r.action.as_ref()),
-                    )
-                } else {
-                    (&tail_occ_img, None, tail_gt_xyxy, tail_gt_cls, true, None, None)
-                };
+            let rs = real_gap_steps.get(step - 1);
+            let occ_ref = rs.map_or(&tail_occ_img, |s| &s.occ_img);
+            let act_ref = rs.and_then(|s| s.action.as_ref());
+            let (gt_xyxy, gt_cls, fully_covered) =
+                rs.map_or((tail_gt_xyxy, tail_gt_cls, true), |s| (s.gt_xyxy, s.gt_class, s.fully_covered));
+            let re_probe_opt = rs.and_then(|s| s.reappear.as_ref());
+            let probe_act = rs.and_then(GapFrameStep::probe_action);
 
             let out = engine.detect_next(occ_ref, act_ref)?;
             if step == 1
@@ -474,14 +472,10 @@ pub fn evaluate_occlusion_persistence(
             stream_prefix(&mut engine, true)?;
             let mut b_cursor = 0usize;
             for step in 1..=max_gap {
-                let (occ_ref, act_ref, probe_act) =
-                    real_gap_steps.get(step - 1).map_or((&tail_occ_img, None, None), |rs| {
-                        (
-                            &rs.occ_img,
-                            rs.action.as_ref(),
-                            rs.reappear.as_ref().map_or(rs.next_action.as_ref(), |r| r.action.as_ref()),
-                        )
-                    });
+                let rs = real_gap_steps.get(step - 1);
+                let occ_ref = rs.map_or(&tail_occ_img, |s| &s.occ_img);
+                let act_ref = rs.and_then(|s| s.action.as_ref());
+                let probe_act = rs.and_then(GapFrameStep::probe_action);
                 let _ = engine.detect_next(occ_ref, act_ref)?;
                 if b_cursor < unique_horizons.len() && unique_horizons[b_cursor] == step {
                     let snap = engine.snapshot_state();

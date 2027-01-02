@@ -17,7 +17,7 @@ use folo_world::WorldActionConfig;
 use super::super::OmniTrainer;
 use super::{U8_TO_NEG_ONE_ONE, append_image_planar_lut, fit_frame};
 use crate::engine::sampler::sample_next_frame_omni_opts;
-use crate::engine::to_cpu_f32_vec;
+use crate::engine::{cast_dtype_device, to_cpu_f32_vec};
 use crate::error::{Result, bail_omni, check_mul_usize, ensure_omni};
 use crate::model::FoloOmniModel;
 
@@ -108,25 +108,17 @@ impl OmniTrainer {
                     }
                 }
             }
-            if vds.has_rewards()
-                && let Some(ref r) = trans.rewards
-            {
-                ensure_omni!(
-                    r.len() >= expected_trans,
-                    "val episode {ep} (`{}`): rewards len {} < expected {expected_trans}",
-                    vds.episode_id(ep),
-                    r.len()
-                );
-            }
-            if vds.has_dones()
-                && let Some(ref d) = trans.dones
-            {
-                ensure_omni!(
-                    d.len() >= expected_trans,
-                    "val episode {ep} (`{}`): dones len {} < expected {expected_trans}",
-                    vds.episode_id(ep),
-                    d.len()
-                );
+            for (has_flag, len, kind) in [
+                (vds.has_rewards(), trans.rewards.as_ref().map(Vec::len), "rewards"),
+                (vds.has_dones(), trans.dones.as_ref().map(Vec::len), "dones"),
+            ] {
+                if has_flag && let Some(got) = len {
+                    ensure_omni!(
+                        got >= expected_trans,
+                        "val episode {ep} (`{}`): {kind} len {got} < expected {expected_trans}",
+                        vds.episode_id(ep)
+                    );
+                }
             }
             qualifying.push(QualifiedValEpisode { ep, trans });
         }
@@ -160,14 +152,8 @@ impl OmniTrainer {
                     gt_frames.push(fit_frame(vds.get_frame(q.ep, ctx_len)?, target_size));
                 }
 
-                let mut ctx_batch = Tensor::from_vec(ctx_buf, [k, 3 * ctx_len, h, w])?;
-                if dtype != DType::F32 {
-                    ctx_batch = ctx_batch.to_dtype(dtype)?;
-                }
-                if !device.is_cpu() {
-                    ctx_batch = ctx_batch.to_device(device)?;
-                }
-
+                let ctx_batch =
+                    cast_dtype_device(Tensor::from_vec(ctx_buf, [k, 3 * ctx_len, h, w])?, dtype, device)?;
                 let act_batch = build_val_action_batch(chunk, &mcfg.action, ctx_len, dtype, device)?;
 
                 let z0_batch = if self.cfg.sample.deterministic_init {
@@ -263,15 +249,11 @@ fn build_val_action_batch(
                     vals.push(1.0);
                 }
             }
-            let mut t = if ctx_len > 1 {
-                Tensor::from_vec(vals, [k, ctx_len, dim + 1])?
-            } else {
-                Tensor::from_vec(vals, [k, dim + 1])?
-            };
-            if dtype != DType::F32 {
-                t = t.to_dtype(dtype)?;
-            }
-            Ok(if device.is_cpu() { t } else { t.to_device(device)? })
+            let t = Tensor::from_vec(
+                vals,
+                if ctx_len > 1 { vec![k, ctx_len, dim + 1] } else { vec![k, dim + 1] },
+            )?;
+            cast_dtype_device(t, dtype, device)
         }
     }
 }

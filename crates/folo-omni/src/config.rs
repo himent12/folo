@@ -9,8 +9,8 @@ use folo_world::{WorldActionConfig, WorldModelConfig, WorldScale};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{
-    OmniError, Result, builder_setters, check_mul_usize, check_prob_f32, check_range_usize, ensure_omni,
-    pub_accessors,
+    OmniError, Result, builder_setters, check_fields, check_mul_usize, check_prob_f32, check_range_usize,
+    ensure_omni, pub_accessors,
 };
 
 /// Maximum recurrent spatial memory width (`memory_channels`), matching `folo-world`.
@@ -470,9 +470,8 @@ impl OmniModelConfig {
     /// Configure latent-space operation paired with a [`folo_world::SpatialCodec`] of
     /// `(latent_channels, latent_downsample)`.
     pub fn with_latent(mut self, latent_channels: usize, latent_downsample: usize) -> Self {
-        self.latent_space = true;
-        self.latent_channels = latent_channels;
-        self.latent_downsample = latent_downsample;
+        (self.latent_space, self.latent_channels, self.latent_downsample) =
+            (true, latent_channels, latent_downsample);
         self
     }
 
@@ -540,8 +539,7 @@ impl OmniModelConfig {
             self.class_names.len(),
             self.num_classes
         );
-        check_range_usize(C, "context_len", self.context_len, 1, MAX_CONTEXT_LEN)?;
-        check_range_usize(C, "reg_max", self.reg_max, 2, MAX_REG_MAX)?;
+        check_fields!(self, C, range: [(context_len, 1, MAX_CONTEXT_LEN), (reg_max, 2, MAX_REG_MAX)]);
         ensure_omni!(
             self.dfl_margin <= MAX_DFL_MARGIN,
             "{C}: dfl_margin ({}) exceeds MAX_DFL_MARGIN ({MAX_DFL_MARGIN})",
@@ -728,13 +726,11 @@ impl OmniModelConfig {
                 self.bridge_loops
             );
         }
-        if self.bridge_step_mod {
-            ensure_omni!(
-                self.bridge_loops > 1,
-                "{C}: bridge_step_mod = true requires bridge_loops > 1 (got {})",
-                self.bridge_loops
-            );
-        }
+        ensure_omni!(
+            !self.bridge_step_mod || self.bridge_loops > 1,
+            "{C}: bridge_step_mod = true requires bridge_loops > 1 (got {})",
+            self.bridge_loops
+        );
         if self.diff_attn {
             let two_h = spec.attn_heads.saturating_mul(2);
             ensure_omni!(

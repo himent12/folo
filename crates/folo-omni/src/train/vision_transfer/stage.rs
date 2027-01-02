@@ -61,12 +61,6 @@ fn fold_with_bn(
 ) -> Result<(Tensor, Option<Tensor>)> {
     let (gamma, beta, rm, rv) =
         (load_f32(file, bn_w)?, load_f32(file, bn_b)?, load_f32(file, bn_rm)?, load_f32(file, bn_rv)?);
-    check_bn_var_positive(&rv, bn_eps, label)?;
-    let (wf, bf) = fuse_conv_bn(w, cb, &gamma, &beta, &rm, &rv, bn_eps)?;
-    Ok((wf, Some(bf)))
-}
-
-fn check_bn_var_positive(rv: &Tensor, bn_eps: f64, label: &str) -> Result<()> {
     let eps = bn_eps as f32;
     for (c, &v) in rv.to_vec::<f32>()?.iter().enumerate() {
         ensure_omni!(
@@ -74,7 +68,8 @@ fn check_bn_var_positive(rv: &Tensor, bn_eps: f64, label: &str) -> Result<()> {
             "transfer_from_world_or_vision: `{label}.bn.running_var[{c}]` = {v} yields invalid variance with eps={bn_eps}"
         );
     }
-    Ok(())
+    let (wf, bf) = fuse_conv_bn(w, cb, &gamma, &beta, &rm, &rv, bn_eps)?;
+    Ok((wf, Some(bf)))
 }
 
 pub(super) fn check_tensor_finite(t_f32: &Tensor, src_label: &str, what: &str) -> Result<()> {
@@ -150,12 +145,11 @@ where
     for ((name, dst, src), backup) in plan.into_iter().zip(backups) {
         if let Err(err) = write_fn(&dst, &src) {
             let mut rollback_errs = Vec::new();
-            if let Err(rb_err) = dst.copy_from(&backup) {
-                rollback_errs.push(format!("{name}: {rb_err}"));
-            }
-            for (prev_name, prev_dst, prev_backup) in applied.into_iter().rev() {
-                if let Err(rb_err) = prev_dst.copy_from(&prev_backup) {
-                    rollback_errs.push(format!("{prev_name}: {rb_err}"));
+            for (rb_name, rb_dst, rb_backup) in
+                std::iter::once((name.clone(), dst, backup)).chain(applied.into_iter().rev())
+            {
+                if let Err(rb_err) = rb_dst.copy_from(&rb_backup) {
+                    rollback_errs.push(format!("{rb_name}: {rb_err}"));
                 }
             }
             if !rollback_errs.is_empty() {

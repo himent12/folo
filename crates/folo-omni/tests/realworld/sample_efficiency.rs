@@ -115,7 +115,7 @@ fn vision_transfer_is_stage_safe_transfers_lazy_align_head_and_preserves_bn_bias
 
     let v1 = FoloModel::with_rng(ModelConfig::new("n", 4).unwrap(), &mut Rng::seed(801)).unwrap();
     perturb_bn_and_gamma(&v1, 802);
-    let v1_path = dir.path().join("v1.folo");
+    let v1_path = dir.join("v1.folo");
     v1.save(&v1_path).unwrap();
 
     let tiny = new_model(tiny_disc_cfg([32, 32], 4, 2, 4), 803);
@@ -136,7 +136,7 @@ fn vision_transfer_is_stage_safe_transfers_lazy_align_head_and_preserves_bn_bias
     let v2_u = FoloV2Model::with_rng(v2_cfg(4), &mut Rng::seed(804)).unwrap();
     perturb_bn_and_gamma(&v2_u, 805);
     let v2_f = v2_u.fused_eval_clone().unwrap();
-    let (v2_up, v2_fp) = (dir.path().join("v2_u.folo"), dir.path().join("v2_f.folo"));
+    let (v2_up, v2_fp) = (dir.join("v2_u.folo"), dir.join("v2_f.folo"));
     v2_u.save(&v2_up).unwrap();
     v2_f.save(&v2_fp).unwrap();
 
@@ -205,7 +205,7 @@ fn vision_transfer_is_stage_safe_transfers_lazy_align_head_and_preserves_bn_bias
             let t = bn_shifted.named_tensors().into_iter().find(|nt| nt.name == name).unwrap().tensor;
             copy_no_grad(&t, &Tensor::full(t.dims(), val));
         }
-        let shifted_p = dir.path().join("v2_bn_shifted.folo");
+        let shifted_p = dir.join("v2_bn_shifted.folo");
         bn_shifted.save(&shifted_p).unwrap();
         let o_s = new_model(nano_cfg, 808);
         transfer_from_world_or_vision(&o_s, &shifted_p).unwrap();
@@ -215,7 +215,7 @@ fn vision_transfer_is_stage_safe_transfers_lazy_align_head_and_preserves_bn_bias
         assert!(to_cpu_f32(&p5).into_iter().fold(f32::NEG_INFINITY, f32::max) > 0.25);
     }
 
-    let v2_named_p = dir.path().join("v2_named.folo");
+    let v2_named_p = dir.join("v2_named.folo");
     let v2_named = FoloV2Model::with_rng(v2_cfg(2), &mut Rng::seed(810)).unwrap();
     let v2_named_meta = folo_nn::io::Metadata::new(
         folo_nn::io::FileKind::Weights,
@@ -299,13 +299,7 @@ fn adapt_scope_bitwise_freezes_excluded_params_and_resumes_bit_exactly() {
     split_tr.train_epoch(0, None).unwrap().unwrap();
     drop(split_tr);
 
-    let mut resumed = OmniTrainer::resume(
-        run_dir.path().join("weights/last.folo"),
-        ds,
-        None,
-        Some(run_dir.path().to_path_buf()),
-    )
-    .unwrap();
+    let mut resumed = resume_world(run_dir.join("weights/last.folo"), ds, None, Some(&run_dir));
     resumed.run(None, None).unwrap();
     assert_eq!(tensor_bits_map(&resumed.into_model()), ref_bits);
 

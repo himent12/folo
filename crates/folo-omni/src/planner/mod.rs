@@ -32,9 +32,7 @@ use crate::engine::helpers::check_wasm_gpu_readback;
 use crate::engine::{
     BatchedOmniRolloutEngine, BatchedOmniState, BatchedPriorMode, OmniModel, OmniRolloutState,
 };
-use crate::error::{
-    Result, builder_setters, check_ge1, check_nonneg_f32, check_prob_f32, ensure_omni, pub_accessors,
-};
+use crate::error::{Result, builder_setters, check_fields, check_nonneg_f32, ensure_omni, pub_accessors};
 use crate::rl::OmniActorCritic;
 
 use self::sampling::{OmniWarmStart, plan_sampling};
@@ -207,18 +205,15 @@ impl OmniPlannerConfig {
     ) -> Result<ObjectAwareBranchScorer> {
         const C: &str = "OmniPlannerConfig";
         self.planner.validate(action_space)?;
-        check_prob_f32(C, "iou_alpha", self.iou_alpha)?;
-        check_prob_f32(C, "policy_prior_fraction", self.policy_prior_fraction)?;
-        for (name, v) in [
-            ("value_weight", self.value_weight),
-            ("policy_prior_weight", self.policy_prior_weight),
-            ("critic_uncertainty_beta", self.critic_uncertainty_beta),
-            ("flow_uncertainty_beta", self.flow_uncertainty_beta),
-            ("horizon_reliability_decay", self.horizon_reliability_decay),
-        ] {
-            check_nonneg_f32(C, name, v)?;
-        }
-        check_ge1(C, "uncertainty_replicas", self.uncertainty_replicas)?;
+        check_fields!(
+            self, C,
+            prob: [iou_alpha, policy_prior_fraction],
+            nonneg: [
+                value_weight, policy_prior_weight, critic_uncertainty_beta, flow_uncertainty_beta,
+                horizon_reliability_decay,
+            ],
+            ge1: [uncertainty_replicas],
+        );
         if let Some(max_u) = self.max_plan_uncertainty {
             check_nonneg_f32(C, "max_plan_uncertainty", max_u)?;
         }
@@ -719,26 +714,24 @@ mod tests {
         let frames = [make_img(2), make_img(11)];
         let space = ActionSpace::Discrete { names: vec!["a".into(), "b".into(), "c".into(), "d".into()] };
         let obj = vec![OmniPlanObjective::NeuralReward { weight: 1.0 }];
-        let cfg_full = OmniPlannerConfig::new(PlannerConfig::cem(3, 4, 2, 1).with_seed(19), obj.clone())
+        let cfg_full = OmniPlannerConfig::new(PlannerConfig::cem(3, 4, 2, 1).with_seed(19), obj)
             .with_fast_future_prior(false);
-        let cfg_fast = OmniPlannerConfig::new(PlannerConfig::cem(3, 4, 2, 1).with_seed(19), obj)
-            .with_fast_future_prior(true);
+        let cfg_fast = cfg_full.clone().with_fast_future_prior(true);
 
-        let mut eng_borrowed =
-            BatchedOmniRolloutEngine::new(model.clone_weights().unwrap(), sample_cfg, 4, 19)
-                .unwrap()
-                .with_prior_mode(BatchedPriorMode::FuturePyramidReuse);
-        let mut eng_full =
-            BatchedOmniRolloutEngine::new(model.clone_weights().unwrap(), sample_cfg, 4, 19).unwrap();
-        let mut eng_fast = BatchedOmniRolloutEngine::new(model, sample_cfg, 4, 19)
-            .unwrap()
-            .with_prior_mode(BatchedPriorMode::FuturePyramidReuse);
-
-        let r_b =
-            plan_with_borrowed_engine(&mut eng_borrowed, &frames, &[], &space, &cfg_full, None, 5).unwrap();
-        let r_f = plan_with_borrowed_engine(&mut eng_full, &frames, &[], &space, &cfg_full, None, 5).unwrap();
-        let r_fast =
-            plan_with_borrowed_engine(&mut eng_fast, &frames, &[], &space, &cfg_fast, None, 5).unwrap();
+        let mk_eng = |m, fast: bool| {
+            let e = BatchedOmniRolloutEngine::new(m, sample_cfg, 4, 19).unwrap();
+            if fast { e.with_prior_mode(BatchedPriorMode::FuturePyramidReuse) } else { e }
+        };
+        let (mut eng_borrowed, mut eng_full, mut eng_fast) = (
+            mk_eng(model.clone_weights().unwrap(), true),
+            mk_eng(model.clone_weights().unwrap(), false),
+            mk_eng(model, true),
+        );
+        let run = |e: &mut BatchedOmniRolloutEngine<FoloOmniModel>, c: &OmniPlannerConfig| {
+            plan_with_borrowed_engine(e, &frames, &[], &space, c, None, 5).unwrap()
+        };
+        let (r_b, r_f, r_fast) =
+            (run(&mut eng_borrowed, &cfg_full), run(&mut eng_full, &cfg_full), run(&mut eng_fast, &cfg_fast));
 
         assert_eq!(eng_borrowed.prior_mode(), BatchedPriorMode::FuturePyramidReuse);
         assert_eq!(r_b.action_sequence, r_f.action_sequence);

@@ -150,51 +150,43 @@ pub(super) fn assemble_joint_losses(inp: JointLossInputs<'_>) -> Result<OmniLoss
             head_opt: Option<(&'a HeadOutputV2, &'a [ImageTargets])>,
             is_pseudo: Option<&[bool]>,
             pseudo_label_weight: f32,
-            device: Device,
-            owned: &mut Vec<(HeadOutputV2, Vec<ImageTargets>)>,
-            entries: &mut Vec<DetSpecRef<'a>>,
+            device: folo_core::Device,
+            owned_heads: &mut Vec<(HeadOutputV2, Vec<ImageTargets>)>,
+            raw_entries: &mut Vec<DetSpecRef<'a>>,
         ) -> Result<Option<HeadSlot>> {
             let Some((head, targets)) = head_opt else { return Ok(None) };
             let n_total = targets.len();
             let Some(mask) = is_pseudo.filter(|m| m.len() == n_total && m.iter().any(|&p| p)) else {
-                let slot = entries.len();
-                entries.push(DetSpecRef::Borrowed(head, targets));
+                let slot = raw_entries.len();
+                raw_entries.push(DetSpecRef::Borrowed(head, targets));
                 return Ok(Some(HeadSlot::Whole { slot, all_pseudo: false }));
             };
             let n_pseudo = mask.iter().filter(|&&p| p).count();
             if n_pseudo == n_total || pseudo_label_weight == 1.0 {
-                let slot = entries.len();
-                entries.push(DetSpecRef::Borrowed(head, targets));
+                let slot = raw_entries.len();
+                raw_entries.push(DetSpecRef::Borrowed(head, targets));
                 return Ok(Some(HeadSlot::Whole { slot, all_pseudo: n_pseudo == n_total }));
             }
-            let mut gt_idx = Vec::with_capacity(n_total - n_pseudo);
-            let mut ps_idx = Vec::with_capacity(n_pseudo);
-            let mut gt_t = Vec::with_capacity(n_total - n_pseudo);
-            let mut ps_t = Vec::with_capacity(n_pseudo);
+            let (mut gt_idx, mut ps_idx) =
+                (Vec::with_capacity(n_total - n_pseudo), Vec::with_capacity(n_pseudo));
+            let (mut gt_t, mut ps_t) = (Vec::with_capacity(n_total - n_pseudo), Vec::with_capacity(n_pseudo));
             for (i, &is_p) in mask.iter().enumerate() {
-                if is_p {
-                    ps_idx.push(i as u32);
-                    ps_t.push(targets[i].clone());
-                } else {
-                    gt_idx.push(i as u32);
-                    gt_t.push(targets[i].clone());
-                }
+                let (idx_v, tgt_v) = if is_p { (&mut ps_idx, &mut ps_t) } else { (&mut gt_idx, &mut gt_t) };
+                idx_v.push(i as u32);
+                tgt_v.push(targets[i].clone());
             }
-            let gt_head = slice_head_output_v2(head, &gt_idx, device)?;
-            let ps_head = slice_head_output_v2(head, &ps_idx, device)?;
-            let gt_owned = owned.len();
-            owned.push((gt_head, gt_t));
-            let ps_owned = owned.len();
-            owned.push((ps_head, ps_t));
-            let gt_slot = entries.len();
-            entries.push(DetSpecRef::Owned(gt_owned));
-            let pseudo_slot = entries.len();
-            entries.push(DetSpecRef::Owned(ps_owned));
+            let mut push_sliced = |idx: &[u32], tgts: Vec<ImageTargets>| -> Result<usize> {
+                let owned_i = owned_heads.len();
+                owned_heads.push((slice_head_output_v2(head, idx, device)?, tgts));
+                let slot = raw_entries.len();
+                raw_entries.push(DetSpecRef::Owned(owned_i));
+                Ok(slot)
+            };
+            let (gt_slot, pseudo_slot) = (push_sliced(&gt_idx, gt_t)?, push_sliced(&ps_idx, ps_t)?);
             Ok(Some(HeadSlot::Split { gt_slot, pseudo_slot, n_gt: n_total - n_pseudo, n_pseudo }))
         }
         let mut owned_heads: Vec<(HeadOutputV2, Vec<ImageTargets>)> = Vec::new();
         let mut raw_entries: Vec<DetSpecRef<'_>> = Vec::with_capacity(6);
-
         let cur_plan = plan_head(
             inp.cur_head_opt.zip(cur_targets_opt.as_deref()),
             inp.cur_is_pseudo,
@@ -249,7 +241,6 @@ pub(super) fn assemble_joint_losses(inp: JointLossInputs<'_>) -> Result<OmniLoss
         let det_known_finite = det_losses.iter().all(|d| d.known_finite);
         let det_tensors: Vec<Tensor> = det_losses.into_iter().map(|d| d.tensor).collect();
 
-        let pw = inp.pseudo_label_weight;
         fn finalize_det(
             det_tensors: &[Tensor],
             plan: Option<HeadSlot>,
@@ -273,8 +264,7 @@ pub(super) fn assemble_joint_losses(inp: JointLossInputs<'_>) -> Result<OmniLoss
                 }
                 HeadSlot::Split { gt_slot, pseudo_slot, n_gt, n_pseudo } => {
                     let denom = (n_gt + n_pseudo) as f32;
-                    let fg = n_gt as f32 / denom;
-                    let fp = n_pseudo as f32 / denom;
+                    let (fg, fp) = (n_gt as f32 / denom, n_pseudo as f32 / denom);
                     let gt_raw = maybe_pre(det_tensors[gt_slot].clone())?;
                     let ps_raw = maybe_pre(det_tensors[pseudo_slot].clone())?;
                     let raw = gt_raw.mul_scalar(fg)?.add(&ps_raw.mul_scalar(fp)?)?;
@@ -289,6 +279,7 @@ pub(super) fn assemble_joint_losses(inp: JointLossInputs<'_>) -> Result<OmniLoss
             }
         }
 
+        let pw = inp.pseudo_label_weight;
         let det = finalize_det(
             &det_tensors,
             cur_plan,

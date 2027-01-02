@@ -39,7 +39,7 @@ fn single_view_fast_path_matches_detect_image_on_native_resolution() {
             for side in 0..4 {
                 vals[side * 16 + 15] = 8.0;
             }
-            copy_no_grad(bias, &Tensor::from_vec(vals, bias.dims()).unwrap());
+            copy_no_grad(bias, &t_f32(&vals, bias.dims()));
         }
         if let Some(bias) = &lvl.cls_branch.out.bias {
             copy_no_grad(bias, &Tensor::full(bias.dims(), 0.5));
@@ -191,17 +191,8 @@ fn cross_view_wbf_ranks_consensus_above_single_view_fp_and_enforces_min_votes() 
     ] {
         assert!(fuse_tta_views(&[vec![bad_det]], [64, 64], 0.55, 1, 10).is_err());
     }
-    assert!(
-        unmap_view_detection(
-            det_xyxy(0.0, f32::NEG_INFINITY, 10.0, 10.0, 0.5, 0),
-            TtaCropRect::full(64, 64),
-            [32, 32],
-            [64, 64],
-            false,
-            None,
-        )
-        .is_err()
-    );
+    let bad_u = det_xyxy(0.0, f32::NEG_INFINITY, 10.0, 10.0, 0.5, 0);
+    assert!(unmap_view_detection(bad_u, TtaCropRect::full(64, 64), [32, 32], [64, 64], false, None).is_err());
 }
 
 #[test]
@@ -261,26 +252,19 @@ fn config_serde_and_validation_errors() {
 
     let tta_err =
         |a, n: &NmsConfig, c: &OmniTtaConfig| assert!(detect_image_tta(&model, &img, n, a, c).is_err());
-    let mut bad_cfgs: Vec<OmniTtaConfig> =
-        [vec![], vec![0.25], vec![0.1], vec![-0.5], vec![1.01], vec![f32::NAN], vec![f32::INFINITY]]
-            .into_iter()
-            .map(|s| OmniTtaConfig::default().with_crop_scales(s))
-            .collect();
-    bad_cfgs.extend(
-        [0.0, -0.2, 1.1, f32::NAN, f32::INFINITY].map(|v| OmniTtaConfig::default().with_fusion_iou(v)),
-    );
-    bad_cfgs.extend([
-        OmniTtaConfig::default().with_min_view_votes(0),
-        OmniTtaConfig::single_view().with_min_view_votes(2),
-    ]);
-    for c in &bad_cfgs {
+    for c in [vec![], vec![0.25], vec![0.1], vec![-0.5], vec![1.01], vec![f32::NAN], vec![f32::INFINITY]]
+        .into_iter()
+        .map(|s| def.clone().with_crop_scales(s))
+        .chain([0.0, -0.2, 1.1, f32::NAN, f32::INFINITY].map(|v| def.clone().with_fusion_iou(v)))
+        .chain([def.clone().with_min_view_votes(0), OmniTtaConfig::single_view().with_min_view_votes(2)])
+    {
         assert!(c.validate().is_err());
-        tta_err(0.0, &nms, c);
+        tta_err(0.0, &nms, &c);
     }
     tta_err(
         0.0,
         &nms,
-        &OmniTtaConfig::default().with_flip_lr(false).with_crop_scales(vec![1.0, 1.0]).with_min_view_votes(2),
+        &def.clone().with_flip_lr(false).with_crop_scales(vec![1.0, 1.0]).with_min_view_votes(2),
     );
 
     for bad_map in [vec![], vec![0, 1], vec![0, 1, 2, 3], vec![0, 1, 3], vec![0, 0, 2], vec![1, 2, 0]] {
@@ -321,7 +305,7 @@ fn config_serde_and_validation_errors() {
         &make_test_image(1, 32, 3),
         &NmsConfig { conf: 0.001, max_det: 16, ..Default::default() },
         0.0,
-        &OmniTtaConfig::default(),
+        &def,
     )
     .unwrap();
     assert_sorted_and_bounded(&thin_out.detections, 1, 32, "thin_1px");

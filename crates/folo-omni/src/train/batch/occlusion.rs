@@ -6,7 +6,7 @@ use folo_core::{DType, Device, Tensor, no_grad};
 use folo_data::world::SequenceBatch;
 use folo_world::WorldActionConfig;
 
-use super::{move_to, u32_idx_on};
+use super::{merge_rows_at_lanes, move_to, u32_idx_on};
 use crate::config::OmniModelConfig;
 use crate::error::Result;
 use crate::model::FoloOmniModel;
@@ -88,47 +88,6 @@ fn pick_lane_target_rect(
     let x0 = if w > rw { (rng.next_u64() as usize) % (w - rw + 1) } else { 0 };
     let y0 = if h > rh { (rng.next_u64() as usize) % (h - rh + 1) } else { 0 };
     [x0, y0, x0 + rw, y0 + rh]
-}
-
-fn null_action_window(
-    action_cfg: &WorldActionConfig,
-    batch: usize,
-    context_len: usize,
-    device: Device,
-) -> Result<Tensor> {
-    match *action_cfg {
-        WorldActionConfig::Discrete { num_actions } => {
-            let null_idx = num_actions as u32;
-            move_to(Tensor::from_vec(vec![null_idx; batch * context_len], [batch, context_len])?, device)
-        }
-        WorldActionConfig::Continuous { dim } => {
-            Ok(Tensor::zeros_with([batch, context_len, dim + 1], DType::F32, device)?)
-        }
-    }
-}
-
-fn splice_gap_memory(
-    base: Tensor,
-    updates: Tensor,
-    lanes: &[u32],
-    batch: usize,
-    device: Device,
-) -> Result<Tensor> {
-    let mut merge: Vec<u32> = (0..batch as u32).collect();
-    for (pos, &lane) in lanes.iter().enumerate() {
-        merge[lane as usize] = (batch + pos) as u32;
-    }
-    let m_idx = u32_idx_on(&merge, device)?;
-    let dt = if device.is_cpu()
-        && base.dtype() == DType::F16
-        && base.requires_grad()
-        && folo_core::is_grad_enabled()
-    {
-        DType::F32
-    } else {
-        base.dtype()
-    };
-    Ok(Tensor::cat(&[match_dtype(&base, dt)?, match_dtype(&updates, dt)?], 0)?.index_select(0, &m_idx)?)
 }
 
 impl SustainedOcclusionState {
@@ -356,7 +315,18 @@ impl SustainedOcclusionState {
             let z0 = Tensor::zeros_with([k_gap, self.c_z, h, w], DType::F32, device)?;
             let t0 = Tensor::zeros_with([k_gap], DType::F32, device)?;
             let tau0 = Tensor::zeros_with([k_gap], DType::F32, device)?;
-            let null_act = null_action_window(&model.config().action, k_gap, self.context_len, device)?;
+            let null_act = match model.config().action {
+                WorldActionConfig::Discrete { num_actions } => move_to(
+                    Tensor::from_vec(
+                        vec![num_actions as u32; k_gap * self.context_len],
+                        [k_gap, self.context_len],
+                    )?,
+                    device,
+                )?,
+                WorldActionConfig::Continuous { dim } => {
+                    Tensor::zeros_with([k_gap, self.context_len, dim + 1], DType::F32, device)?
+                }
+            };
             model.dynamics.roll_memory_gap_no_grad(
                 &z0,
                 &occ_ctx,
@@ -372,7 +342,22 @@ impl SustainedOcclusionState {
         if all_lanes {
             Ok(match_dtype(&h_gap_out, h_after_cue.dtype())?)
         } else {
-            splice_gap_memory(h_after_cue, h_gap_out, &active_lanes, b, device)
+            let dt = if device.is_cpu()
+                && h_after_cue.dtype() == DType::F16
+                && h_after_cue.requires_grad()
+                && folo_core::is_grad_enabled()
+            {
+                DType::F32
+            } else {
+                h_after_cue.dtype()
+            };
+            merge_rows_at_lanes(
+                match_dtype(&h_after_cue, dt)?,
+                match_dtype(&h_gap_out, dt)?,
+                &active_lanes,
+                b,
+                device,
+            )
         }
     }
 }
@@ -382,29 +367,6 @@ mod tests {
     use super::*;
     use crate::test_util::tiny_disc_cfg;
     use folo_data::world::FrameBox;
-
-    fn dummy_batch(
-        b: usize,
-        t: usize,
-        h: usize,
-        w: usize,
-        boxes: Option<Vec<Vec<Vec<FrameBox>>>>,
-    ) -> SequenceBatch {
-        SequenceBatch {
-            frames: vec![0.5f32; b * t * 3 * h * w],
-            frames_u8: Vec::new(),
-            shape: [b, t, 3, h, w],
-            actions_discrete: vec![0u32; b * (t - 1)],
-            actions_continuous: Vec::new(),
-            action_dim: 0,
-            rewards: Vec::new(),
-            dones: Vec::new(),
-            frame_mask: vec![1u8; b * t],
-            step_mask: vec![1u8; b * (t - 1)],
-            meta: Vec::new(),
-            frame_boxes: boxes,
-        }
-    }
 
     #[test]
     fn post_gap_masks_all_context_slots_and_gap_only_populates_lanes() {
@@ -417,7 +379,20 @@ mod tests {
                 .collect();
             2
         ];
-        let batch = dummy_batch(2, 5, 32, 32, Some(boxes));
+        let batch = SequenceBatch {
+            frames: vec![0.5f32; 2 * 5 * 3 * 32 * 32],
+            frames_u8: Vec::new(),
+            shape: [2, 5, 3, 32, 32],
+            actions_discrete: vec![0u32; 2 * 4],
+            actions_continuous: Vec::new(),
+            action_dim: 0,
+            rewards: Vec::new(),
+            dones: Vec::new(),
+            frame_mask: vec![1u8; 2 * 5],
+            step_mask: vec![1u8; 2 * 4],
+            meta: Vec::new(),
+            frame_boxes: Some(boxes),
+        };
 
         // 1. Sustained occlusion + gap >= context_len masks ALL L=3 slots on post-gap step k=1.
         let mk_ocfg = |prob: f32, gap: usize| OmniObjectiveConfig {

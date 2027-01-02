@@ -20,7 +20,7 @@ fn make_risk_model(num_actions: usize, seed: u64) -> FoloOmniModel {
             .any(|k| name.contains(k))
             || name.ends_with(".gamma")
         {
-            p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.25, &mut rng)).unwrap();
+            p.copy_from(&randn(p.dims(), 0.25, &mut rng)).unwrap();
         } else if name.contains("cond_embed.") && name.ends_with(".weight") {
             p.copy_from(&p.mul_scalar(3.0).unwrap()).unwrap();
         } else if name.contains("reward_done_head.") {
@@ -37,7 +37,7 @@ fn critic_ensemble_disagreement_lcb_and_reliability_gate() {
     let frames = test_images(32, 32, &[3, 19]);
     let space = ActionSpace::Discrete { names: vec!["risky_a".into(), "safe_b".into()] };
 
-    let mut rollout = rollout_reset(model.clone_weights().unwrap(), &frames, 1, true, 17);
+    let mut rollout = rollout_reset(clone_w(&model), &frames, 1, true, 17);
     let root_state = rollout.fork_state();
 
     let ac = new_ac(
@@ -80,7 +80,7 @@ fn critic_ensemble_disagreement_lcb_and_reliability_gate() {
     let (mean_a, std_a, mean_b, std_b) = {
         let _ng = no_grad();
         let members = ac.predict_critic_values_per_member(&feats_ab).unwrap();
-        let (v0, v1) = (members[0].to_vec::<f32>().unwrap(), members[1].to_vec::<f32>().unwrap());
+        let (v0, v1) = (f32_vec(&members[0]), f32_vec(&members[1]));
         (
             0.5 * (v0[0] + v1[0]),
             0.5 * (v0[0] - v1[0]).abs(),
@@ -188,7 +188,7 @@ fn conservative_safety_asymmetry_horizon_decay_and_confidence_weighting() {
         let c_dec =
             c_base.clone().with_horizon_reliability_decay(0.5).with_confidence_weighted_objectives(true);
         let run = |c| {
-            mk_planner(model.clone_weights().unwrap(), 1, true, space.clone(), c)
+            mk_planner(clone_w(&model), 1, true, space.clone(), c)
                 .plan_from_context_frames_report(&frames)
                 .unwrap()
         };
@@ -220,7 +220,7 @@ fn multi_replica_flow_uncertainty_lcb_and_deterministic_parity() {
     let mut rng = Rng::seed(4302);
     with_named_params(&model, |name, p| {
         if name.contains("reward_done_head.") && name.ends_with(".weight") {
-            p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.05, &mut rng)).unwrap();
+            p.copy_from(&randn(p.dims(), 0.05, &mut rng)).unwrap();
         }
     });
     let frames = test_images(32, 32, &[7, 23]);
@@ -228,9 +228,7 @@ fn multi_replica_flow_uncertainty_lcb_and_deterministic_parity() {
     let obj = neural_obj();
 
     let run_rep = |m: &FoloOmniModel, det: bool, cfg: OmniPlannerConfig| {
-        mk_planner(m.clone_weights().unwrap(), 1, det, space.clone(), cfg)
-            .plan_from_context_frames_report(&frames)
-            .unwrap()
+        mk_planner(clone_w(m), 1, det, space.clone(), cfg).plan_from_context_frames_report(&frames).unwrap()
     };
     for pcfg in [
         PlannerConfig::exhaustive(2).with_seed(13),
@@ -289,7 +287,7 @@ fn multi_replica_flow_uncertainty_lcb_and_deterministic_parity() {
     let mut rng_b = Rng::seed(4302);
     with_named_params(&m_beam, |name, p| {
         if name.contains("reward_done_head.") && name.ends_with(".weight") {
-            p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.25, &mut rng_b)).unwrap();
+            p.copy_from(&randn(p.dims(), 0.25, &mut rng_b)).unwrap();
         }
     });
     let mk_u = |p: PlannerConfig| {
@@ -300,10 +298,9 @@ fn multi_replica_flow_uncertainty_lcb_and_deterministic_parity() {
     let r_exh = run_rep(&m_beam, false, mk_u(PlannerConfig::exhaustive(1)));
     let beam_cfg = mk_u(PlannerConfig::beam_search(1, 1));
     for bs in [4usize, 2] {
-        let rb =
-            planner_eng(m_beam.clone_weights().unwrap(), bs, 1, false, 77, space.clone(), beam_cfg.clone())
-                .plan_from_context_frames_report(&frames)
-                .unwrap();
+        let rb = planner_eng(clone_w(&m_beam), bs, 1, false, 77, space.clone(), beam_cfg.clone())
+            .plan_from_context_frames_report(&frames)
+            .unwrap();
         assert!(
             rb.plan.action_sequence == r_exh.plan.action_sequence
                 && (rb.plan.expected_return - r_exh.plan.expected_return).abs() < 1e-5
@@ -335,7 +332,7 @@ fn multi_replica_flow_uncertainty_lcb_and_deterministic_parity() {
             .with_flow_uncertainty_beta(1.0)
             .with_critic_uncertainty_beta(1.0)
             .with_value_weight(0.0);
-        let rep = mk_planner(m_beam.clone_weights().unwrap(), 1, false, space.clone(), mcfg)
+        let rep = mk_planner(clone_w(&m_beam), 1, false, space.clone(), mcfg)
             .plan_from_context_frames_with_actor_critic_report(&frames, &[], &ac_q)
             .unwrap();
         assert!(

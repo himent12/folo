@@ -8,7 +8,7 @@ use folo_world::{SampleConfig, symexp_f32};
 
 use crate::engine::helpers::{check_wasm_gpu_readback, done_prob_from_logits, tile_batch};
 use crate::engine::sampler::sample_next_frame_omni_prepared_opts;
-use crate::engine::{OmniModel, cast_dtype};
+use crate::engine::{OmniModel, cast_dtype, to_cpu_f32_vec};
 use crate::error::{Result, ensure_omni};
 use crate::model::{FuturePyramid, OmniPerceptionContext, PreparedObjectPrior};
 
@@ -51,13 +51,14 @@ impl OmniEnsembleOutput {
     pub fn to_uncertainty(&self) -> PredictiveUncertainty {
         let disp = self.flow_dispersion + self.future_feat_dispersion.unwrap_or(0.0);
         let reliability = if disp.is_finite() { (1.0 / (1.0 + disp.max(0.0))).clamp(0.0, 1.0) } else { 0.0 };
-        let mut unc = super::surprise::base_uncertainty(1.0, [0.0; 3], reliability, false, false);
-        unc.flow_dispersion = Some(self.flow_dispersion);
-        unc.future_feat_dispersion = self.future_feat_dispersion;
-        unc.reward_std = self.reward_std;
-        unc.done_entropy = self.done_entropy;
-        unc.done_bald_mi = self.done_bald_mi;
-        unc
+        PredictiveUncertainty {
+            flow_dispersion: Some(self.flow_dispersion),
+            future_feat_dispersion: self.future_feat_dispersion,
+            reward_std: self.reward_std,
+            done_entropy: self.done_entropy,
+            done_bald_mi: self.done_bald_mi,
+            ..super::surprise::base_uncertainty(1.0, [0.0; 3], reliability, false, false)
+        }
     }
 }
 
@@ -264,16 +265,14 @@ pub fn sample_next_frame_omni_ensemble<M: OmniModel + ?Sized>(
 
     let (reward_mean, reward_std) = match sampled.reward.as_ref() {
         Some(rt) => {
-            let vals = rt.to_dtype(DType::F32)?.to_device(Device::Cpu)?.to_vec::<f32>()?;
+            let vals = to_cpu_f32_vec(rt)?;
             ensure_omni!(
                 vals.len() == bk,
                 "sample_next_frame_omni_ensemble: reward expected {bk} elements, got {}",
                 vals.len()
             );
-            let mut mean_acc = 0.0f64;
-            let mut std_acc = 0.0f64;
-            for bi in 0..b {
-                let row = &vals[bi * num_samples..(bi + 1) * num_samples];
+            let (mut mean_acc, mut std_acc) = (0.0f64, 0.0f64);
+            for row in vals.chunks_exact(num_samples) {
                 let decoded: Vec<f64> = row.iter().map(|&r| f64::from(symexp_f32(r))).collect();
                 let m = decoded.iter().sum::<f64>() / num_samples as f64;
                 let v = if num_samples <= 1 {
@@ -291,27 +290,23 @@ pub fn sample_next_frame_omni_ensemble<M: OmniModel + ?Sized>(
 
     let (done_prob_mean, done_entropy, done_bald_mi) = match sampled.done_logits.as_ref() {
         Some(dt) => {
-            let vals = dt.to_dtype(DType::F32)?.to_device(Device::Cpu)?.to_vec::<f32>()?;
+            let vals = to_cpu_f32_vec(dt)?;
             ensure_omni!(
                 vals.len() == bk * 2,
                 "sample_next_frame_omni_ensemble: done_logits expected {} elements, got {}",
                 bk * 2,
                 vals.len()
             );
-            let mut p_acc = 0.0f64;
-            let mut h_acc = 0.0f64;
-            let mut mi_acc = 0.0f64;
+            let (mut p_acc, mut h_acc, mut mi_acc) = (0.0f64, 0.0f64, 0.0f64);
             let mut probs = Vec::with_capacity(num_samples);
-            for bi in 0..b {
+            for batch_logits in vals.chunks_exact(num_samples * 2) {
                 probs.clear();
-                for ki in 0..num_samples {
-                    let base = (bi * num_samples + ki) * 2;
-                    probs.push(done_prob_from_logits(vals[base], vals[base + 1])?);
+                for &[l0, l1] in batch_logits.as_chunks::<2>().0 {
+                    probs.push(done_prob_from_logits(l0, l1)?);
                 }
                 let (pm, hp, mi) = binary_entropy_and_bald_mi(&probs)?;
-                p_acc += f64::from(pm);
-                h_acc += f64::from(hp);
-                mi_acc += f64::from(mi);
+                (p_acc, h_acc, mi_acc) =
+                    (p_acc + f64::from(pm), h_acc + f64::from(hp), mi_acc + f64::from(mi));
             }
             let inv_b = 1.0 / b as f64;
             (Some((p_acc * inv_b) as f32), Some((h_acc * inv_b) as f32), Some((mi_acc * inv_b) as f32))

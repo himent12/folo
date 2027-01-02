@@ -2,7 +2,7 @@
 //! controls (`stal_min_px`, `min_box_size`, `Vfl`, `Qfl`, `mal_gamma`, `subcell_weight`,
 //! `dfl_margin` serde/checkpoint round-trip, and `omni -> omni` / `vision -> omni` transfer guards).
 
-use folo_data::{BBox, Dataset, Sample, Split};
+use folo_data::{BBox, Dataset, InMemoryDataset, Sample, Split};
 use folo_nn::io::FoloFile;
 use folo_vision::loss::{ClsLossKind, ImageTargets, LossConfig, assign_batch};
 use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
@@ -10,34 +10,13 @@ use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
 use crate::prelude::*;
 use crate::{common, set_fields, *};
 
-const BOX_MARGIN_HEAD_NAMES: [&str; 12] = [
-    "detect_head.box.p3.out.weight",
-    "detect_head.box.p3.out.bias",
-    "detect_head.box.p3.iou_out.weight",
-    "detect_head.box.p3.iou_out.bias",
-    "detect_head.box.p4.out.weight",
-    "detect_head.box.p4.out.bias",
-    "detect_head.box.p4.iou_out.weight",
-    "detect_head.box.p4.iou_out.bias",
-    "detect_head.box.p5.out.weight",
-    "detect_head.box.p5.out.bias",
-    "detect_head.box.p5.iou_out.weight",
-    "detect_head.box.p5.iou_out.bias",
-];
-
-struct TinySubStrideDataset {
-    classes: Vec<String>,
-    samples: Vec<Sample>,
-}
-
-impl TinySubStrideDataset {
-    fn new(count: usize) -> Self {
-        let mut samples = Vec::with_capacity(count);
-        for i in 0..count {
+fn sub_stride_ds(count: usize) -> Arc<dyn Dataset> {
+    let samples = (0..count)
+        .map(|i| {
             let (x0, y0, cls) = ((2 + (i * 5) % 24) as i64, (2 + (i * 7) % 24) as i64, (i % 2) as u32);
             let mut image = Image::new(32, 32, [24, 24, 24]);
             image.fill_rect(x0, y0, x0 + 4, y0 + 4, if cls == 0 { [240, 40, 40] } else { [40, 240, 40] });
-            samples.push(Sample {
+            Sample {
                 image,
                 boxes: vec![BBox::new(
                     cls,
@@ -47,28 +26,10 @@ impl TinySubStrideDataset {
                     4.0 / 32.0,
                 )],
                 weights: None,
-            });
-        }
-        Self { classes: vec!["dot_r".into(), "dot_g".into()], samples }
-    }
-}
-
-impl Dataset for TinySubStrideDataset {
-    fn len(&self) -> usize {
-        self.samples.len()
-    }
-    fn get(&self, index: usize) -> folo_data::Result<Sample> {
-        Ok(self.samples[index].clone())
-    }
-    fn boxes(&self, index: usize) -> &[BBox] {
-        &self.samples[index].boxes
-    }
-    fn split(&self) -> Split {
-        Split::Train
-    }
-    fn class_names(&self) -> &[String] {
-        &self.classes
-    }
+            }
+        })
+        .collect();
+    Arc::new(InMemoryDataset { samples, classes: vec!["dot_r".into(), "dot_g".into()], split: Split::Train })
 }
 
 #[test]
@@ -93,7 +54,7 @@ fn dfl_margin_config_serde_and_checkpoint_round_trip() {
 
     // Full `.folo` weights & checkpoint round-trip for both `0` and `4`.
     let dir = TestDir::new("omni-dfl-margin-ckpt");
-    let ds = Arc::new(TinySubStrideDataset::new(2));
+    let ds = sub_stride_ds(2);
     for (tag, cfg, expect_key) in [("m0", base, false), ("m4", m4, true)] {
         let m = new_model(cfg.clone(), 41);
         assert_eq!(m.detect_head.dfl_margin, cfg.dfl_margin);
@@ -142,27 +103,34 @@ fn dfl_margin_transfer_guards_omni_and_vision() {
     save_omni_euler(&p_omni_m0, &src_m0, 1);
     save_omni_euler(&p_omni_m4, &src_m4, 1);
 
-    let check_transfer =
-        |src_path: &std::path::Path, dst_cfg: &OmniModelConfig, should_match: bool, omni: bool| {
-            let (seed, conv) = if omni {
-                (103, "detect_head.box.p3.conv0.conv.weight")
-            } else {
-                (203, "detect_head.box.p3.conv1.conv.weight")
-            };
-            let dst = new_model(dst_cfg.clone(), seed);
-            let before = tensor_bits_map(&dst);
-            let rep = transfer_from_world_or_vision(&dst, src_path).unwrap();
-            let after = tensor_bits_map(&dst);
-            assert!(rep.loaded_names.iter().any(|n| n == conv));
-            assert!(rep.loaded_names.iter().any(|n| n == "detect_head.cls.p3.out.weight"));
-            for name in BOX_MARGIN_HEAD_NAMES {
-                assert_eq!(rep.loaded_names.iter().any(|n| n == name), should_match, "{name}");
-                if !should_match {
-                    assert!(!omni || rep.skipped_names.iter().any(|n| n == name), "skipped `{name}`");
-                    assert_eq!(after[name], before[name], "skipped `{name}` mutated");
+    let check_transfer = |src_path: &std::path::Path,
+                          dst_cfg: &OmniModelConfig,
+                          should_match: bool,
+                          omni: bool| {
+        let (seed, conv) = if omni {
+            (103, "detect_head.box.p3.conv0.conv.weight")
+        } else {
+            (203, "detect_head.box.p3.conv1.conv.weight")
+        };
+        let dst = new_model(dst_cfg.clone(), seed);
+        let before = tensor_bits_map(&dst);
+        let rep = transfer_from_world_or_vision(&dst, src_path).unwrap();
+        let after = tensor_bits_map(&dst);
+        assert!(rep.loaded_names.iter().any(|n| n == conv));
+        assert!(rep.loaded_names.iter().any(|n| n == "detect_head.cls.p3.out.weight"));
+        for lvl in ["p3", "p4", "p5"] {
+            for slot in ["out", "iou_out"] {
+                for part in ["weight", "bias"] {
+                    let name = format!("detect_head.box.{lvl}.{slot}.{part}");
+                    assert_eq!(rep.loaded_names.iter().any(|n| n == &name), should_match, "{name}");
+                    if !should_match {
+                        assert!(!omni || rep.skipped_names.iter().any(|n| n == &name), "skipped `{name}`");
+                        assert_eq!(after[&name], before[&name], "skipped `{name}` mutated");
+                    }
                 }
             }
-        };
+        }
+    };
     for (src_path, dst_cfg, should_match) in
         [(&p_omni_m0, &cfg_m4, false), (&p_omni_m4, &cfg_m0, false), (&p_omni_m4, &cfg_m4, true)]
     {
@@ -201,7 +169,7 @@ fn dfl_margin_transfer_guards_omni_and_vision() {
 fn stal_min_px_lifts_sub_stride_target_on_cpu_and_gpu() {
     let cfg = tiny_disc_cfg([32, 32], 2, 2, 4).with_reg_max(4).with_iou_head(true);
     let model = new_model(cfg.clone(), 301);
-    let x = Tensor::randn([1, 3, 32, 32], 0.0, 0.5, &mut Rng::seed(302));
+    let x = randn([1, 3, 32, 32], 0.5, &mut Rng::seed(302));
     // 2x2 box centered at (6, 6): strictly between P3 (4, 12), P4 (8, 24), and P5 (16) centers.
     let starved_targets =
         vec![ImageTargets { boxes: vec![Xyxy::new(5.0, 5.0, 7.0, 7.0)], labels: vec![0], weights: None }];
@@ -239,7 +207,7 @@ fn stal_min_px_lifts_sub_stride_target_on_cpu_and_gpu() {
 
     // GPU clean host-assigner fallback + GPU differentiable loss parity & finite gradients.
     let Some(gpu_dev) = common::gpu() else { return };
-    let mut model_g = model.clone_weights().unwrap();
+    let mut model_g = clone_w(&model);
     model_g.to_device(gpu_dev).unwrap();
     let x_g = x.to_device(gpu_dev).unwrap();
     let loss_gpu = obj.compute_vision_only_step(&model_g, &x_g, &starved_norm).unwrap();
@@ -277,7 +245,7 @@ fn cls_losses_vfl_qfl_mal_and_sub_stride_training_convergence() {
     chk_obj(|c| c.loss_cfg.qfl_beta = 0.5, false);
 
     // 2. Finite gradients and multi-epoch convergence on tiny synthetic sub-stride data.
-    let ds: Arc<dyn Dataset> = Arc::new(TinySubStrideDataset::new(4));
+    let ds = sub_stride_ds(4);
     let mcfg = tiny_disc_cfg([32, 32], 2, 2, 4)
         .with_class_names(vec!["dot_r".into(), "dot_g".into()])
         .with_reg_max(4)
