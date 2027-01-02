@@ -6,11 +6,8 @@
 //! `--images` takes the first `--count` (default 16) images of a folder instead of generated ones. The sides of a
 //! comparison take turns, `--rounds` (default 15) times. Run it with `RAYON_NUM_THREADS=1` for one thread.
 
-mod common;
-
-use common::{arg_usize_strict, arg_val, generated_photo, median_f64, sorted_image_paths};
 use folo_data::warp::{Affine, Projective, warp_projective};
-use folo_data::{Image, ImageFormat, encode, read_image, resize::resize};
+use folo_data::{Image, ImageFormat, encode, is_image_path, read_image, resize::resize};
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -28,23 +25,49 @@ fn compare(name: &str, images: usize, rounds: usize, sides: &mut [(&str, &mut dy
             }
         }
     }
+    let median = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
     print!("| {name:<26} |");
     let last = &times[times.len() - 1];
     for ((side, _), time) in sides.iter().zip(&times) {
-        let ratio = median_f64(time.iter().zip(last).map(|(a, b)| a / b).collect(), false);
-        print!(" {side} {:.3} ms ({ratio:.2}x) |", median_f64(time.clone(), false));
+        let ratio = median(time.iter().zip(last).map(|(a, b)| a / b).collect());
+        print!(" {side} {:.3} ms ({ratio:.2}x) |", median(time.clone()));
     }
     println!();
 }
 
+/// Soft shapes with a little noise, which compress about as well as a photo.
+fn generated(seed: usize) -> Image {
+    let (w, h) = (640, 480);
+    let mut noise = seed as u32 + 1;
+    let data = (0..w * h * 3).map(|i| {
+        let (x, y, c) = ((i / 3 % w) as f32, (i / 3 / w) as f32, i % 3);
+        noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let wave = (x * 0.02 + seed as f32).sin() * (y * 0.03 + c as f32).cos();
+        let edge =
+            if ((x / 60.0) as usize + (y / 45.0) as usize + seed).is_multiple_of(3) { 40.0 } else { 0.0 };
+        (110.0 + 60.0 * wave + edge + (noise >> 29) as f32) as u8
+    });
+    Image { width: w as u32, height: h as u32, data: data.collect() }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let (count, rounds) =
-        (arg_usize_strict(&args, "--count", 16).max(1), arg_usize_strict(&args, "--rounds", 15).max(1));
-    let photos: Vec<Image> = match arg_val(&args, "--images") {
-        None => (0..count).map(|s| generated_photo(s, (640, 480))).collect(),
+    let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1));
+    let number = |name: &str, default: usize| value(name).map_or(default, |v| v.parse().expect(name));
+    let (count, rounds) = (number("--count", 16).max(1), number("--rounds", 15).max(1));
+    let photos: Vec<Image> = match value("--images") {
+        None => (0..count).map(generated).collect(),
         Some(dir) => {
-            sorted_image_paths(dir, count).iter().map(|p| read_image(p).expect("an image")).collect()
+            let mut paths: Vec<_> = std::fs::read_dir(dir)
+                .expect(dir)
+                .map(|e| e.expect(dir).path())
+                .filter(|p| is_image_path(p))
+                .collect();
+            paths.sort();
+            paths.iter().take(count).map(|p| read_image(p).expect("an image")).collect()
         }
     };
     assert!(!photos.is_empty(), "no images");

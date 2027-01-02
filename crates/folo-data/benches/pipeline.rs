@@ -8,9 +8,6 @@
 //! `--no-val`, `--cache ram|disk [--cache-dir DIR]` (filled before the timing starts), `--rect`,
 //! `--multi-scale M`, `--same-epoch`, and env `SCAN_CACHE=DIR`.
 
-mod common;
-
-use common::{arg_flag, arg_usize, arg_val, bench_per_image, median_f64};
 use folo_data::augment::{flip_lr, mosaic4, random_affine, random_hsv, resize_long_side};
 use folo_data::synthetic::{SyntheticConfig, write_yolo};
 use folo_data::{
@@ -22,8 +19,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-fn per_image(label: &str, n: usize, f: impl FnMut(usize)) {
-    bench_per_image(label, 34, 0, n, f);
+fn per_image(label: &str, n: usize, mut f: impl FnMut(usize)) {
+    f(0);
+    let t = Instant::now();
+    for i in 0..n {
+        f(i);
+    }
+    let s = t.elapsed().as_secs_f64();
+    println!("| {label:<34} | {:>8.3} | {:>9.0} |", s * 1e3 / n as f64, n as f64 / s);
 }
 
 struct Args {
@@ -47,37 +50,41 @@ struct Args {
 impl Args {
     fn parse() -> Self {
         let argv: Vec<String> = std::env::args().collect();
+        let val =
+            |n: &str| argv.iter().position(|a| a == n).and_then(|i| argv.get(i + 1)).map(String::as_str);
+        let num = |n: &str, d: usize| val(n).and_then(|v| v.parse().ok()).unwrap_or(d);
+        let flag = |n: &str| argv.iter().any(|a| a == n);
         let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
-        let mut workers: Vec<usize> = match arg_val(&argv, "--workers") {
+        let mut workers: Vec<usize> = match val("--workers") {
             Some(w) => w.split(',').filter_map(|v| v.parse().ok()).collect(),
             None => vec![1, 8.min(threads), threads],
         };
         workers.dedup();
-        let height = arg_val(&argv, "--height").map(|v| v.parse().expect("--height needs an integer"));
+        let height = val("--height").map(|v| v.parse().expect("--height needs an integer"));
         Args {
-            images: arg_usize(&argv, "--images", 256),
-            data: arg_val(&argv, "--data").map(PathBuf::from),
-            split: match arg_val(&argv, "--split") {
+            images: num("--images", 256),
+            data: val("--data").map(PathBuf::from),
+            split: match val("--split") {
                 Some("val") => Split::Val,
                 Some("test") => Split::Test,
                 _ => Split::Train,
             },
-            imgsz: arg_usize(&argv, "--imgsz", 640) as u32,
+            imgsz: val("--imgsz").and_then(|v| v.parse().ok()).unwrap_or(640),
             workers,
-            batches: arg_usize(&argv, "--batches", usize::MAX),
-            rounds: arg_usize(&argv, "--rounds", 3).max(1),
+            batches: num("--batches", usize::MAX),
+            rounds: num("--rounds", 3).max(1),
             height,
-            stages: height.is_none() && !arg_flag(&argv, "--no-stages"),
-            val: !arg_flag(&argv, "--no-val"),
-            cache: match arg_val(&argv, "--cache") {
+            stages: height.is_none() && !flag("--no-stages"),
+            val: !flag("--no-val"),
+            cache: match val("--cache") {
                 Some("ram") => CacheMode::Ram,
                 Some("disk") => CacheMode::Disk,
                 _ => CacheMode::None,
             },
-            cache_dir: arg_val(&argv, "--cache-dir").map(PathBuf::from),
-            rect: arg_flag(&argv, "--rect"),
-            multi_scale: arg_val(&argv, "--multi-scale").map_or(0.0, |v| v.parse().expect("--multi-scale")),
-            same_epoch: arg_flag(&argv, "--same-epoch"),
+            cache_dir: val("--cache-dir").map(PathBuf::from),
+            rect: flag("--rect"),
+            multi_scale: val("--multi-scale").map_or(0.0, |v| v.parse().expect("--multi-scale")),
+            same_epoch: flag("--same-epoch"),
         }
     }
 
@@ -107,9 +114,9 @@ impl Args {
                 .map(|r| epoch_rate(&loader, round_epoch(r), self.batches))
                 .collect::<folo_data::Result<Vec<_>>>()?;
             rates.sort_by(f64::total_cmp);
-            let (lo, hi) = (rates[0], *rates.last().unwrap());
-            let med = median_f64(rates, true);
-            println!("| {workers:>7} | {med:>7.1} | {lo:>6.1} - {hi:>6.1} |");
+            let n = rates.len();
+            let med = if n % 2 == 1 { rates[n / 2] } else { (rates[n / 2 - 1] + rates[n / 2]) / 2.0 };
+            println!("| {workers:>7} | {med:>7.1} | {:>6.1} - {:>6.1} |", rates[0], rates[n - 1]);
         }
         Ok(())
     }

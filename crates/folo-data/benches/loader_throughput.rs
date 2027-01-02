@@ -16,9 +16,6 @@
 //!    multi-epoch reuse, and worker counts `1, 4, 8, 16`, for both `CacheMode::Ram` and JPEG decode (also with
 //!    the default scale jitter plus Copy-Paste and MixUp, multi-scale, rotation, and validation letterboxing).
 
-mod common;
-
-use common::{arg_usize, arg_val, bench_per_image, median_f64};
 use folo_data::augment::{copy_paste, mosaic_affine, random_hsv, resize_long_side};
 use folo_data::synthetic::{SyntheticConfig, write_yolo};
 use folo_data::{
@@ -45,19 +42,22 @@ struct Args {
 impl Args {
     fn parse() -> Self {
         let argv: Vec<String> = std::env::args().collect();
-        let workers = match arg_val(&argv, "--workers") {
+        let val =
+            |n: &str| argv.iter().position(|a| a == n).and_then(|i| argv.get(i + 1)).map(String::as_str);
+        let num = |n: &str, d: usize| val(n).and_then(|v| v.parse().ok()).unwrap_or(d);
+        let workers = match val("--workers") {
             Some(w) => w.split(',').filter_map(|v| v.parse().ok()).collect(),
             None => vec![1, 4, 8, 16],
         };
         Args {
-            images: arg_val(&argv, "--images").and_then(|v| v.parse().ok()),
-            epochs: arg_usize(&argv, "--epochs", 4) as u32,
-            batch_size: arg_usize(&argv, "--batch", 24),
-            imgsz: arg_usize(&argv, "--imgsz", 640) as u32,
+            images: val("--images").and_then(|v| v.parse().ok()),
+            epochs: num("--epochs", 4) as u32,
+            batch_size: num("--batch", 24),
+            imgsz: num("--imgsz", 640) as u32,
             workers,
-            data: arg_val(&argv, "--data").map(PathBuf::from),
-            split: if arg_val(&argv, "--split") == Some("val") { Split::Val } else { Split::Train },
-            only: arg_val(&argv, "--only").map(str::to_owned),
+            data: val("--data").map(PathBuf::from),
+            split: if val("--split") == Some("val") { Split::Val } else { Split::Train },
+            only: val("--only").map(str::to_owned),
         }
     }
 }
@@ -73,8 +73,14 @@ fn lsj_aug(copy_paste: f32) -> AugmentConfig {
     }
 }
 
-fn stage_bench(label: &str, n: usize, f: impl FnMut(usize)) {
-    bench_per_image(label, 44, 1, n, f);
+fn stage_bench(label: &str, n: usize, mut f: impl FnMut(usize)) {
+    f(0);
+    let t = Instant::now();
+    for i in 0..n {
+        f(i);
+    }
+    let s = t.elapsed().as_secs_f64();
+    println!("| {label:<44} | {:>8.3} | {:>9.1} |", s * 1e3 / n as f64, n as f64 / s);
 }
 
 fn run_multi_epoch(loader: &DataLoader, epochs: u32, recycle: bool) -> folo_data::Result<(f64, f64)> {
@@ -103,7 +109,10 @@ fn run_multi_epoch(loader: &DataLoader, epochs: u32, recycle: bool) -> folo_data
         rates.push(imgs as f64 / t.elapsed().as_secs_f64());
     }
     let wall_rate = total_imgs as f64 / t_all.elapsed().as_secs_f64();
-    Ok((wall_rate, median_f64(rates, true)))
+    rates.sort_by(f64::total_cmp);
+    let mid = rates.len() / 2;
+    let med = if rates.len() % 2 == 1 { rates[mid] } else { (rates[mid - 1] + rates[mid]) * 0.5 };
+    Ok((wall_rate, med))
 }
 
 fn bench_table(
