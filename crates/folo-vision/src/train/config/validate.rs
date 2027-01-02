@@ -175,23 +175,18 @@ impl TrainConfig {
             !(self.v2_sta_rich == Some(true) && self.v2_vit_backbone.is_none() && !self.transfer),
             "v2_sta_rich requires v2_vit_backbone"
         );
-        if self.v2_convnext_backbone.is_some() {
-            check!(
-                self.v2_vit_backbone.is_none() && self.v2_sta_rich != Some(true),
-                "v2_convnext_backbone cannot be combined with v2_vit_backbone or v2_sta_rich"
-            );
-        }
         let has_cnn_ext = self.v2_wide_p5 == Some(true)
             || self.v2_spatial_pe == Some(true)
             || self.v2_area_attn == Some(true)
             || self.v2_aifi_layers.unwrap_or(0) > 0;
-        for (field, opt, valid) in [
+        for (field, opt, valid, check_excl) in [
             (
                 "v2_convnext_backbone",
                 &self.v2_convnext_backbone,
                 folo_nn::io::VALID_CONVNEXT_BACKBONES.as_slice(),
+                true,
             ),
-            ("v2_vit_backbone", &self.v2_vit_backbone, folo_nn::io::VALID_VIT_BACKBONES.as_slice()),
+            ("v2_vit_backbone", &self.v2_vit_backbone, folo_nn::io::VALID_VIT_BACKBONES.as_slice(), false),
         ] {
             if let Some(name) = opt {
                 check!(
@@ -199,6 +194,12 @@ impl TrainConfig {
                     "{field}: unknown `{name}` (expected {})",
                     valid.join(", ")
                 );
+                if check_excl {
+                    check!(
+                        self.v2_vit_backbone.is_none() && self.v2_sta_rich != Some(true),
+                        "v2_convnext_backbone cannot be combined with v2_vit_backbone or v2_sta_rich"
+                    );
+                }
                 check!(
                     !has_cnn_ext,
                     "{field} cannot be combined with CNN backbone extensions (v2_wide_p5, v2_spatial_pe, v2_area_attn, v2_aifi_layers)"

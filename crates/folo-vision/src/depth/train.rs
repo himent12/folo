@@ -166,7 +166,11 @@ impl DepthTrainer {
         Ok(DepthTrainer { stepper, loss, cfg, num_images, unreadable: BTreeMap::new() })
     }
 
-    stepper_accessors!(FoloDepthModel, "DepthTrainer");
+    stepper_accessors!(
+        FoloDepthModel,
+        "DepthTrainer",
+        " Without a measured depth in any of the batches, only the schedule moves on."
+    );
 
     /// One forward and backward pass. The optimizer steps once enough batches are summed.
     ///

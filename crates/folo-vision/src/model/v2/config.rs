@@ -374,13 +374,9 @@ impl FoloV2Config {
             !(self.is_legacy_spec() && self.wide_p5),
             "wide_p5 requires spec {FOLO2_SPEC} (not supported on legacy spec {FOLO2_SPEC_LEGACY})"
         );
-        check!(
-            !(self.vit_backbone.is_some() && self.convnext_backbone.is_some()),
-            "convnext_backbone and vit_backbone cannot be combined"
-        );
-        for (field, opt, valid) in [
-            ("vit_backbone", &self.vit_backbone, VALID_VIT_BACKBONES.as_slice()),
-            ("convnext_backbone", &self.convnext_backbone, VALID_CONVNEXT_BACKBONES.as_slice()),
+        for (field, opt, valid, check_excl) in [
+            ("vit_backbone", &self.vit_backbone, VALID_VIT_BACKBONES.as_slice(), false),
+            ("convnext_backbone", &self.convnext_backbone, VALID_CONVNEXT_BACKBONES.as_slice(), true),
         ] {
             if let Some(name) = opt {
                 check!(
@@ -388,6 +384,12 @@ impl FoloV2Config {
                     "unknown {field} `{name}` (expected {})",
                     valid.join(", ")
                 );
+                if check_excl {
+                    check!(
+                        self.vit_backbone.is_none(),
+                        "convnext_backbone and vit_backbone cannot be combined"
+                    );
+                }
                 check!(
                     !self.is_legacy_spec(),
                     "{field} requires spec {FOLO2_SPEC} (not supported on legacy spec {FOLO2_SPEC_LEGACY})"

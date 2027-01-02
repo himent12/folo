@@ -123,18 +123,17 @@ pub(crate) fn check_f16_plans(
             "{tag} {h}x{w} ForwardPlans refused: {:?}",
             m_f16.plan_refusal()
         );
-        assert_slice_bits_eq(
-            &f32_host(&r1.box_raw),
-            &f32_host(&r2.box_raw),
-            &format!("{tag} {h}x{w} f16 plan box"),
-        );
-        assert_slice_bits_eq(
-            &f32_host(&r1.cls_raw),
-            &f32_host(&r2.cls_raw),
-            &format!("{tag} {h}x{w} f16 plan cls"),
-        );
-        let d = max_abs_diff(&f32_host(&ref_out.box_raw), &f32_host(&r0.box_raw));
-        assert!(d < 5e-2, "{tag} {h}x{w} f16 vs ref box diff={d}");
+        let (ref_box, r0_box, r0_cls) =
+            (f32_host(&ref_out.box_raw), f32_host(&r0.box_raw), f32_host(&r0.cls_raw));
+        for (i, (r, rtag)) in [(&r0, "r0"), (&r1, "r1"), (&r2, "r2")].into_iter().enumerate() {
+            let (b, c) = (f32_host(&r.box_raw), f32_host(&r.cls_raw));
+            let d = max_abs_diff(&ref_box, &b);
+            assert!(d < 5e-2, "{tag} {h}x{w} {rtag} f16 vs ref box diff={d}");
+            if i > 0 {
+                assert_slice_bits_eq(&r0_box, &b, &format!("{tag} {h}x{w} {rtag} f16 plan box"));
+                assert_slice_bits_eq(&r0_cls, &c, &format!("{tag} {h}x{w} {rtag} f16 plan cls"));
+            }
+        }
     }
 }
 
@@ -322,8 +321,14 @@ pub(crate) fn assert_v2_heads_close(
     tag: &str,
 ) {
     for (mode, lhs, rhs) in [("o2m", &a.0, &b.0), ("o2o", &a.1, &b.1)] {
-        let check =
-            |field, x, y| assert_rel_close(&f32_host(x), &f32_host(y), tol, &format!("{tag} {mode}.{field}"));
+        let check = |field, x, y| {
+            let (xv, yv, label) = (f32_host(x), f32_host(y), format!("{tag} {mode}.{field}"));
+            if tol == 0.0 {
+                assert_slice_bits_eq(&xv, &yv, &label);
+            } else {
+                assert_rel_close(&xv, &yv, tol, &label);
+            }
+        };
         check("box", &lhs.box_raw, &rhs.box_raw);
         check("cls", &lhs.cls_raw, &rhs.cls_raw);
         match (&lhs.iou_raw, &rhs.iou_raw) {
@@ -388,7 +393,10 @@ pub(crate) fn check_v2_io_and_fuse(
         FoloV2Model::from_file(&ModelFile::open(&unfused_path).unwrap(), Purpose::Training).unwrap();
     assert!(rep.skipped.is_empty() && rep.missing.is_empty() && reloaded.config() == m.config(), "{tag}");
     reloaded.eval();
-    assert_v2_heads_close(&h0, &run_v2_both_heads(&reloaded, x), 1e-6, &format!("{tag} reload"));
+    assert_v2_heads_close(&h0, &run_v2_both_heads(&reloaded, x), 0.0, &format!("{tag} reload"));
+    let opened_unfused = FoloV2Model::open(&unfused_path).unwrap();
+    assert_eq!(opened_unfused.config(), m.config(), "{tag} open unfused config");
+    assert_v2_heads_close(&h0, &run_v2_both_heads(&opened_unfused, x), 0.0, &format!("{tag} open unfused"));
 
     let fused = m.fused_eval_clone().unwrap();
     let h1 = run_v2_both_heads(&fused, x);
@@ -402,11 +410,11 @@ pub(crate) fn check_v2_io_and_fuse(
     )
     .unwrap();
     assert!(inf.is_fused() && inf.config() == m.config(), "{tag}");
-    assert_v2_heads_close(&h1, &run_v2_both_heads(&inf, x), 1e-6, &format!("{tag} fused reload"));
+    assert_v2_heads_close(&h1, &run_v2_both_heads(&inf, x), 0.0, &format!("{tag} fused reload"));
     (unfused_path, fused_path, fused, h1)
 }
 
-/// Run a 1-epoch v2 `Trainer`, then verify `--weights` transfer inherits the v2 config.
+/// Run a 1-epoch v2 `Trainer`, verify `FoloV2Model::open` round-trip, then verify `--weights` transfer inherits the v2 config.
 #[track_caller]
 pub(crate) fn run_v2_train_and_inherit(
     dir: &folo_test_support::TestDir,
@@ -421,6 +429,8 @@ pub(crate) fn run_v2_train_and_inherit(
     assert_eq!((trainer.run().unwrap().status, trainer.epochs_completed()), (RunStatus::Completed, 1));
     let last = dir.path().join("weights/last.folo");
     let saved_mc = ModelFile::open(&last).unwrap().metadata().config.clone();
+    let opened = FoloV2Model::open(&last).unwrap();
+    assert_eq!(opened.config(), &FoloV2Config::from_model_config(&saved_mc).unwrap());
     let opts = TrainOptions { weights: Some(inherit_from.unwrap_or(last)), ..Default::default() };
     let t_inh = Trainer::new(tiny_v2(1, 2), synth_train_data(ds), opts).unwrap();
     (saved_mc, t_inh)

@@ -222,13 +222,21 @@ pub struct TaskTrainer<M: TaskModel> {
 /// [`TaskTrainer`], [`crate::semseg::SemSegTrainer`], and [`crate::depth::DepthTrainer`].
 macro_rules! stepper_accessors {
     ($model:ty, $trainer:literal) => {
-        /// The weights to use: the average when `ema` is on, else the model being trained. Both are in evaluation
-        /// mode during and after `fit`; the model being trained is in training mode after a `step`.
+        crate::task_head::stepper_accessors!($model, $trainer, "");
+    };
+    ($model:ty, $trainer:literal, $update_extra:literal) => {
+        #[doc = concat!(
+            "The weights to use: the average when `ema` is on, else the model being trained. Both are in evaluation mode during and after [`",
+            $trainer,
+            "::fit`]; the model being trained is in training mode after a [`",
+            $trainer,
+            "::step`]."
+        )]
         pub fn model(&self) -> &$model {
             self.stepper.best()
         }
 
-        #[doc = concat!("Ends the training and returns the weights of `", $trainer, "::model`, in evaluation mode.")]
+        #[doc = concat!("Ends the training and returns the weights of [`", $trainer, "::model`], in evaluation mode.")]
         pub fn into_model(self) -> Result<$model> {
             self.stepper.into_model()
         }
@@ -243,8 +251,10 @@ macro_rules! stepper_accessors {
             &self.unreadable
         }
 
-        /// Steps the optimizer with the gradients summed so far, if any. Fails when one is not finite. The gradients
-        /// are then dropped, and the model is what it was before the first of their batches.
+        #[doc = concat!(
+            "Steps the optimizer with the gradients summed so far, if any. Fails when one is not finite. The gradients are then dropped, and the model is what it was before the first of their batches.",
+            $update_extra
+        )]
         pub fn update(&mut self) -> Result<()> {
             self.stepper.update()
         }
@@ -252,6 +262,7 @@ macro_rules! stepper_accessors {
 }
 pub(crate) use stepper_accessors;
 
+/// Checks that a training split has the exact image count the trainer was initialized for.
 pub(crate) fn check_train_len(have: usize, want: usize) -> Result<()> {
     if have != want {
         return Err(Error::Dataset(format!("the trainer was made for {want} images, not {have}")));
@@ -259,6 +270,7 @@ pub(crate) fn check_train_len(have: usize, want: usize) -> Result<()> {
     Ok(())
 }
 
+/// Checks that an optional validation split uses the same class names as the training split.
 pub(crate) fn check_val_classes(train: &[String], val: Option<&[String]>) -> Result<()> {
     if val.is_some_and(|v| v != train) {
         return Err(Error::Dataset("the training and validation splits have different class names".into()));

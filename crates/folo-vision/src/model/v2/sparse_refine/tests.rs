@@ -177,9 +177,10 @@ pub(super) fn assert_leaves_nonzero(grads: &Grads, leaves: &[(&str, &Tensor)], m
 
 pub(super) fn assert_plan_replays(m: &FoloV2Model, x: &Tensor, tag: &str) -> super::super::HeadOutputV2 {
     let (p0, p1, p2) = (m.forward(x).unwrap(), m.forward(x).unwrap(), m.forward(x).unwrap());
-    assert_eq!(f32v(&p0.box_raw), f32v(&p1.box_raw), "{tag}: p0 vs p1 box");
-    assert_eq!(f32v(&p1.box_raw), f32v(&p2.box_raw), "{tag}: p1 vs p2 box");
-    assert_eq!(f32v(&p1.cls_raw), f32v(&p2.cls_raw), "{tag}: p1 vs p2 cls");
+    let bytes = |t: &Tensor| t.to_cpu_storage().unwrap().as_bytes().to_vec();
+    assert_eq!(bytes(&p0.box_raw), bytes(&p1.box_raw), "{tag}: p0 vs p1 box");
+    assert_eq!(bytes(&p1.box_raw), bytes(&p2.box_raw), "{tag}: p1 vs p2 box");
+    assert_eq!(bytes(&p1.cls_raw), bytes(&p2.cls_raw), "{tag}: p1 vs p2 cls");
     assert!(m.plan_replays() >= 1, "{tag}: expected plan replay, refusal={:?}", m.plan_refusal());
     p0
 }

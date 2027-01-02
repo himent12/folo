@@ -111,7 +111,7 @@ fn check_attention<B: Forward + Module>(
     fuse: Option<fn(&mut B)>,
 ) {
     cpu.train();
-    copy_module_tensors(&cpu, &gpu);
+    copy_module_tensors(&gpu, &cpu);
     gpu.to_device(dev).unwrap();
     gpu.train();
 
