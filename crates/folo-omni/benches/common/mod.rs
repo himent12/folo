@@ -3,8 +3,9 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use folo_api::OmniPlanObjective;
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor};
+use folo_core::{DType, Device, Tensor, no_grad};
 use folo_data::Image;
 use folo_data::world::{
     Action, ActionSpace, EnvConfig, WorldDataset, WorldSynthConfig, create_env, env_entity_classes,
@@ -151,6 +152,55 @@ pub fn discrete_space(n: usize) -> ActionSpace {
     ActionSpace::Discrete { names: (0..n).map(|i| format!("a{i}")).collect() }
 }
 
+pub fn continuous_space(names: &[&str]) -> ActionSpace {
+    ActionSpace::Continuous {
+        dim: names.len(),
+        low: vec![-1.0; names.len()],
+        high: vec![1.0; names.len()],
+        names: names.iter().map(|s| (*s).to_string()).collect(),
+    }
+}
+
+pub fn arg_value(args: &[String], flag: &str) -> Option<String> {
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+}
+
+pub fn perturb_params(m: &dyn Module, std: f32, rng: &mut Rng, mut pred: impl FnMut(&str) -> bool) {
+    let _ng = no_grad();
+    for (name, p) in m.named_parameters() {
+        if pred(&name) {
+            p.copy_from(&Tensor::randn(p.dims(), 0.0, std, rng)).unwrap();
+        }
+    }
+}
+
+pub fn arena_objectives(object_aware: bool, hazard: Option<&str>) -> Vec<OmniPlanObjective> {
+    let mut out = vec![OmniPlanObjective::NeuralReward { weight: 1.0 }];
+    if object_aware {
+        let c = arena_classes();
+        out.push(OmniPlanObjective::Approach {
+            actor_class: c[0].clone(),
+            target_class: c[1].clone(),
+            weight: 0.5,
+        });
+        out.push(OmniPlanObjective::Avoid {
+            actor_class: c[0].clone(),
+            hazard_class: hazard.map_or_else(|| c[2].clone(), str::to_owned),
+            min_dist_norm: 0.2,
+            penalty: 1.0,
+        });
+    }
+    out
+}
+
+pub fn gpu_dtypes(dev: Device) -> Vec<(&'static str, DType)> {
+    if folo_gpu::context_for(dev).is_some_and(|c| c.caps().shader_f16) {
+        vec![("F32", DType::F32), ("F16", DType::F16)]
+    } else {
+        vec![("F32", DType::F32)]
+    }
+}
+
 pub fn default_nms() -> NmsConfig {
     NmsConfig { conf: 0.25, iou: 0.45, ..NmsConfig::default() }
 }
@@ -263,10 +313,8 @@ pub fn init_bench_device(
         );
         let dtypes = if prefer_single_f16 {
             vec![if ctx.caps().shader_f16 { ("F16", DType::F16) } else { ("F32", DType::F32) }]
-        } else if ctx.caps().shader_f16 {
-            vec![("F32", DType::F32), ("F16", DType::F16)]
         } else {
-            vec![("F32", DType::F32)]
+            gpu_dtypes(dev)
         };
         (dev, dtypes)
     } else {

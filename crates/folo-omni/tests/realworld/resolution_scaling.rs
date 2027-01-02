@@ -7,20 +7,6 @@ use folo_core::testing::{GradCheck, grad_check_with};
 use folo_data::{Letterbox, LetterboxOptions, letterbox};
 use folo_world::{WorldModel, WorldVae, WorldVaeConfig};
 
-fn make_rgb_image(w: u32, h: u32, phase: u32) -> Image {
-    let mut data = Vec::with_capacity((w as usize) * (h as usize) * 3);
-    for y in 0..h {
-        for x in 0..w {
-            data.extend_from_slice(&[
-                ((x * 3 + phase * 17) & 0xFF) as u8,
-                ((y * 5 + phase * 29) & 0xFF) as u8,
-                (((x + y) * 7 + phase * 11) & 0xFF) as u8,
-            ]);
-        }
-    }
-    Image { width: w, height: h, data }
-}
-
 fn assert_dets_match_unmapped(got: &[Detection], raw: &[Detection], lb: &Letterbox, label: &str) {
     assert_eq!(got.len(), raw.len(), "{label}: count mismatch");
     assert!(!got.is_empty(), "{label}: expected non-empty detections");
@@ -87,7 +73,7 @@ fn spd_stem_and_windowed_attn_grad_check_roundtrip_and_non_square() {
         (out.velocity.dims(), fp.f3.dims(), fp.f4.dims(), fp.f5.dims()),
         (&[1, 3, 96, 128][..], neck.n3.dims(), neck.n4.dims(), neck.n5.dims())
     );
-    let _ = model.detect_image(&make_rgb_image(128, 96, 1), &NmsConfig::default(), 0.25).unwrap();
+    let _ = model.detect_image(&make_test_image(128, 96, 1), &NmsConfig::default(), 0.25).unwrap();
 
     let (loaded, loaded_meta) = roundtrip_omni_bytes(&model, OdeSolver::Euler, 2, None);
     assert_eq!(loaded_meta.model, cfg);
@@ -216,8 +202,8 @@ fn latent_d4_pixel_perception_validation_zero_init_detect_and_roundtrip() {
         (&[1, spec.neck[0], 12, 16][..], 12 * 16 + 6 * 8 + 3 * 4)
     );
 
-    let (img, img2) = (make_rgb_image(128, 96, 2), make_rgb_image(128, 96, 3));
-    let nms = NmsConfig { conf: 0.05, iou: 0.5, max_det: 16, ..NmsConfig::default() };
+    let (img, img2) = (make_test_image(128, 96, 2), make_test_image(128, 96, 3));
+    let nms = nms_conf_iou_max(0.05, 0.5, 16);
     assert_eq!(
         latent_model.detect_image(&img, &nms, 0.25).unwrap().len(),
         latent_model.omni().detect_image(&img, &nms, 0.25).unwrap().len()
@@ -238,7 +224,7 @@ fn latent_d4_pixel_perception_validation_zero_init_detect_and_roundtrip() {
         );
     }
 
-    let _ = latent_model.detect_image_letterboxed(&make_rgb_image(320, 180, 5), &nms, 0.25).unwrap();
+    let _ = latent_model.detect_image_letterboxed(&make_test_image(320, 180, 5), &nms, 0.25).unwrap();
     assert!(
         latent_model.omni().predict_velocity_omni(&z_t, &z_ctx, &t, &tau, &act, None, None, false).is_err()
     );
@@ -301,9 +287,9 @@ fn letterbox_unletterbox_streaming_1080p_and_720p_coordinate_roundtrip() {
     let model =
         new_model(tiny_cfg(128, 96, 2, 2).with_spd_stem(true).with_attn_window(4).with_max_grid_hw(4), 921);
     boost_cls_bias(&model, 1.5);
-    let nms = NmsConfig { conf: 0.1, iou: 0.5, max_det: 12, ..NmsConfig::default() };
+    let nms = nms_conf_iou_max(0.1, 0.5, 12);
 
-    let (img_1080, img_720) = (make_rgb_image(1920, 1080, 1), make_rgb_image(1280, 720, 2));
+    let (img_1080, img_720) = (make_test_image(1920, 1080, 1), make_test_image(1280, 720, 2));
     let (lb_img_1080, lb_1080) = letterbox(&img_1080, 128, 96, &LetterboxOptions::default());
     let (lb_img_720, lb_720) = letterbox(&img_720, 128, 96, &LetterboxOptions::default());
     assert_eq!(
@@ -376,7 +362,7 @@ fn letterbox_unletterbox_streaming_1080p_and_720p_coordinate_roundtrip() {
         assert_dets_match_unmapped(g, r, lb, tag);
     }
 
-    let native_img = make_rgb_image(128, 96, 9);
+    let native_img = make_test_image(128, 96, 9);
     let (raw_t2, lb_t2) = (
         tde_raw.detect_next(&native_img, Some(&Action::Discrete(0))).unwrap(),
         tde_lb.detect_next(&native_img, Some(&Action::Discrete(0))).unwrap(),

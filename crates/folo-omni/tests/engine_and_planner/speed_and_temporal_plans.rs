@@ -543,13 +543,11 @@ fn temporal_pixel_perception_replays_rgb_and_keeps_latent_history() {
         let base = new_perturbed_model(cfg, 983);
         boost_cls_bias(&base, 1.2);
         let make = || {
-            let vae = WorldVae::new(
-                WorldVaeConfig::new(4, 4).with_base_channels(8).with_groups(4),
-                &mut Rng::seed(984),
+            let model = LatentOmniModel::new(
+                clone_eval_on(&base, dev, DType::F32),
+                to_dev_eval(tiny_d4_vae(984), dev),
             )
             .unwrap();
-            let model =
-                LatentOmniModel::new(clone_eval_on(&base, dev, DType::F32), to_dev_eval(vae, dev)).unwrap();
             td_eng(model, &nms, DEFAULT_IOU_FUSION_ALPHA)
         };
         let (mut planned, mut eager) = (make(), make());
@@ -664,13 +662,7 @@ fn temporal_detect_latent_d4_context1_gpu_split_plans_parity_and_rollback() {
     .unwrap();
     vae_base.eval();
 
-    let make_lat = || {
-        LatentOmniModel::new(
-            clone_eval_on(&omni_base, dev, DType::F32),
-            to_dev_eval(vae_base.clone_weights().unwrap(), dev),
-        )
-        .unwrap()
-    };
+    let make_lat = || clone_latent_on(&omni_base, &vae_base, dev, DType::F32);
 
     let nms = nms_conf_iou(0.25, 0.45);
     let mut planned = td_eng(make_lat(), &nms, DEFAULT_IOU_FUSION_ALPHA);

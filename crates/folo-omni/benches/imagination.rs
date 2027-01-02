@@ -11,14 +11,12 @@ mod common;
 use std::time::Instant;
 
 use common::{
-    WorkMeter, arena_classes, discrete_space, init_bench_device, make_arena_omni, make_synth_arena,
-    median_ms, mix, module_hash, place_eval,
+    WorkMeter, arena_objectives, arg_value, continuous_space, discrete_space, init_bench_device,
+    make_arena_omni, make_synth_arena, median_ms, mix, module_hash, perturb_params, place_eval,
 };
-use folo_api::OmniPlanObjective;
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor, no_grad};
+use folo_core::{DType, Device, Tensor};
 use folo_data::world::{Action, ActionSpace, DoneFlag, WorldDataset};
-use folo_nn::Module;
 use folo_omni::{
     BatchedOmniRolloutEngine, FoloOmniModel, OmniActorCritic, OmniActorCriticConfig, OmniPlanner,
     OmniPlannerConfig, OmniRlEpisode, OmniRlTrainConfig, OmniRlTrainer, OmniScale,
@@ -41,15 +39,9 @@ impl Args {
 /// Random weights leave several output layers at zero. Give them values so actions, rewards and boxes
 /// differ between branches.
 fn perturbed(m: FoloOmniModel, dtype: DType, dev: Device) -> FoloOmniModel {
-    let mut rng = Rng::seed(43);
-    {
-        let _ng = no_grad();
-        for (name, p) in m.named_parameters() {
-            if ["spatial_proj.", "cond_fc2.", "out_conv.", "film.proj."].iter().any(|k| name.contains(k)) {
-                p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.05, &mut rng)).unwrap();
-            }
-        }
-    }
+    perturb_params(&m, 0.05, &mut Rng::seed(43), |name| {
+        ["spatial_proj.", "cond_fc2.", "out_conv.", "film.proj."].iter().any(|k| name.contains(k))
+    });
     place_eval(m, dtype, dev)
 }
 
@@ -62,12 +54,7 @@ fn continuous(dtype: DType, dev: Device) -> (FoloOmniModel, ActionSpace, Vec<Omn
     let mut cfg = make_arena_omni(OmniScale::Nano, 64, 4, 1, 0, true, 42).config().clone();
     cfg.action = WorldActionConfig::Continuous { dim: 2 };
     let m = FoloOmniModel::new(cfg, &mut Rng::seed(42)).unwrap();
-    let space = ActionSpace::Continuous {
-        dim: 2,
-        low: vec![-1.0; 2],
-        high: vec![1.0; 2],
-        names: vec!["x".into(), "y".into()],
-    };
+    let space = continuous_space(&["x", "y"]);
     let mut rng = Rng::seed(5);
     let episodes = (0..2)
         .map(|_| OmniRlEpisode {
@@ -104,25 +91,6 @@ fn measure(label: &str, dev: Device, samples: usize, mut f: impl FnMut() -> u64)
     println!("{label:<34} median={:.3} min={min:.3} ms{work} fp={fingerprint:016x}", median_ms(&mut ms));
 }
 
-fn objectives(object_aware: bool) -> Vec<OmniPlanObjective> {
-    let mut out = vec![OmniPlanObjective::NeuralReward { weight: 1.0 }];
-    if object_aware {
-        let c = arena_classes();
-        out.push(OmniPlanObjective::Approach {
-            actor_class: c[0].clone(),
-            target_class: c[1].clone(),
-            weight: 0.5,
-        });
-        out.push(OmniPlanObjective::Avoid {
-            actor_class: c[0].clone(),
-            hazard_class: c[2].clone(),
-            min_dist_norm: 0.2,
-            penalty: 1.0,
-        });
-    }
-    out
-}
-
 fn planners(name: &str, dtype: DType, dev: Device, args: &Args) {
     let sample = SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true);
     let context = Tensor::randn([1, 12, 64, 64], 0.0, 0.5, &mut Rng::seed(7));
@@ -146,7 +114,8 @@ fn planners(name: &str, dtype: DType, dev: Device, args: &Args) {
         let root = engine.state().branch_state(0).unwrap();
         // Untrained class scores sit near 0.01. A low cutoff keeps box decoding and NMS in the measurement.
         let nms = NmsConfig { conf: 0.01, iou: 0.45, ..NmsConfig::default() };
-        let config = OmniPlannerConfig::new(planner.with_seed(42), objectives(objects)).with_nms(nms);
+        let config =
+            OmniPlannerConfig::new(planner.with_seed(42), arena_objectives(objects, None)).with_nms(nms);
         let ac = policy.then(|| {
             let cfg = OmniActorCriticConfig::for_model(engine.model().config());
             place_eval(OmniActorCritic::new(cfg, &mut Rng::seed(99)).unwrap(), dtype, dev)
@@ -181,7 +150,7 @@ fn imagination(name: &str, dtype: DType, dev: Device, data: &dyn WorldDataset, a
             continue;
         }
         let config = OmniRlTrainConfig {
-            objectives: objectives(objects),
+            objectives: arena_objectives(objects, None),
             nms: NmsConfig { conf: 0.01, iou: 0.45, ..NmsConfig::default() },
             sample: SampleConfig::new(OdeSolver::Euler, 1),
             use_future_pyramid_features: future,
@@ -219,10 +188,9 @@ fn imagination(name: &str, dtype: DType, dev: Device, data: &dyn WorldDataset, a
 
 fn main() {
     let raw: Vec<String> = std::env::args().collect();
-    let value = |flag: &str| raw.iter().position(|a| a == flag).and_then(|i| raw.get(i + 1)).cloned();
     let args = Args {
-        only: value("--only"),
-        samples: value("--samples").map_or(12, |v| v.parse().expect("--samples N")),
+        only: arg_value(&raw, "--only"),
+        samples: arg_value(&raw, "--samples").map_or(12, |v| v.parse().expect("--samples N")),
     };
     assert!(args.samples > 0, "--samples must be at least 1");
     let (dev, dtypes) = init_bench_device(&raw, None, false);

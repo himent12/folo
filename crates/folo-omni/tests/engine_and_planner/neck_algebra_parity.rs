@@ -87,33 +87,17 @@ fn loss_weights(out: &OmniNeckFeatures, std: f32, rng: &mut Rng) -> [Tensor; 3] 
     [&out.n3, &out.n4, &out.n5].map(|t| Tensor::randn(t.dims(), 0.0, std, rng).to_device(t.device()).unwrap())
 }
 
-fn check_finite_difference(target: &Tensor, gradient: &[f32], loss: impl Fn() -> Tensor) {
-    let values = target.to_vec::<f32>().unwrap();
-    for idx in (0..values.len()).step_by((values.len() / 6).max(1)) {
-        let _ng = no_grad();
-        let eval = |delta: f32| {
-            let mut v = values.clone();
-            v[idx] += delta;
-            target.copy_from(&Tensor::from_vec(v, target.dims()).unwrap()).unwrap();
-            loss().to_vec::<f32>().unwrap()[0]
-        };
-        let num = (eval(1e-3) - eval(-1e-3)) / 2e-3;
-        target.copy_from(&Tensor::from_vec(values.clone(), target.dims()).unwrap()).unwrap();
-        assert!(
-            (num - gradient[idx]).abs() <= 2e-2 + 2e-2 * num.abs(),
-            "fd[{idx}]: {} vs {num}",
-            gradient[idx]
-        );
-    }
-}
-
-fn neck_on(cfg: &OmniModelConfig, seed: u64, dev: Device, dt: DType) -> OmniNeck {
+fn neck_on(cfg: &OmniModelConfig, seed: u64, dev: Device, dt: DType, eval: bool) -> OmniNeck {
     let mut n = OmniNeck::new(cfg, &mut Rng::seed(seed)).unwrap();
     if dt != DType::F32 {
         n.to_dtype(dt).unwrap();
     }
-    n.to_device(dev).unwrap();
-    n.eval();
+    if !dev.is_cpu() {
+        n.to_device(dev).unwrap();
+    }
+    if eval {
+        n.eval();
+    }
     n
 }
 
@@ -130,14 +114,7 @@ fn check_vision_replays(base_m: &FoloOmniModel, dev: Device, sz: u32, phase: u8)
 }
 
 fn neck_pair_on(cfg: &OmniModelConfig, seed: u64, dev: Device) -> (OmniNeck, OmniNeck) {
-    let mk = || {
-        let mut n = OmniNeck::new(cfg, &mut Rng::seed(seed)).unwrap();
-        if !dev.is_cpu() {
-            n.to_device(dev).unwrap();
-        }
-        n
-    };
-    (mk(), mk())
+    (neck_on(cfg, seed, dev, DType::F32, false), neck_on(cfg, seed, dev, DType::F32, false))
 }
 
 /// Distance between neighbouring F16 values at the largest magnitude in `t`, at least the subnormal 2^-24. Tensor
@@ -154,9 +131,9 @@ fn check_gpu_neck_grids(
     grids: &[(&str, PerceptionPyramid)],
     check_n2: bool,
 ) {
-    let exact = neck_on(cfg, seed, dev, DType::F32);
+    let exact = neck_on(cfg, seed, dev, DType::F32, true);
     for dt in gpu_dtypes(dev) {
-        let gn = neck_on(cfg, seed, dev, dt);
+        let gn = neck_on(cfg, seed, dev, dt, true);
         let _ng = no_grad();
         for (lbl, pyr) in grids {
             let gp = pyr_to(pyr, dev, dt, false);
@@ -257,18 +234,19 @@ fn omni_neck_algebra_forward_autograd_amp_and_gpu_plans() {
     );
     let o_fd = n_fd.forward(&p_fd).unwrap();
     let ws_fd = loss_weights(&o_fd, 0.3, &mut Rng::seed(2027));
-    let fd_g = neck_loss(&o_fd, &ws_fd, false).backward().unwrap();
-    for target in [
-        &p_fd.s2,
-        &p_fd.p5,
-        &n_fd.p2_proj.conv.weight,
-        &n_fd.td4_proj.conv.weight,
-        &n_fd.out3_proj.conv.weight,
-    ] {
-        check_finite_difference(target, &fd_g.get(target).unwrap().to_vec::<f32>().unwrap(), || {
-            neck_loss(&n_fd.forward(&p_fd).unwrap(), &ws_fd, false)
-        });
-    }
+    check_param_grads(
+        &[
+            p_fd.s2.clone(),
+            p_fd.p5.clone(),
+            n_fd.p2_proj.conv.weight.clone(),
+            n_fd.td4_proj.conv.weight.clone(),
+            n_fd.out3_proj.conv.weight.clone(),
+        ],
+        || neck_loss(&n_fd.forward(&p_fd).unwrap(), &ws_fd, false),
+        1e-3,
+        2e-2,
+        2e-2,
+    );
 
     let Some(dev) = gpu() else { return };
     let _gpu_guard = gpu_plan_lock();
@@ -371,9 +349,14 @@ fn omni_neck_p2_algebra_forward_autograd_and_gpu_plans() {
         assert_max_abs(g_o.get(&t1).unwrap(), g_r.get(&t2).unwrap(), 1e-4, &format!("p2 grad {name}"));
     }
     let out2_w = &n_opt.out2_proj.as_ref().unwrap().conv.weight;
-    let gvec = g_o.get(out2_w).unwrap().to_vec::<f32>().unwrap();
-    assert!(gvec.iter().any(|v| v.abs() > 1e-5));
-    check_finite_difference(out2_w, &gvec, || loss_with_n2(&n_opt.forward(&p_opt).unwrap()));
+    assert_grad_nonzero(&g_o, out2_w, 1e-5, "p2 out2_proj.conv.weight");
+    check_param_grads(
+        std::slice::from_ref(out2_w),
+        || loss_with_n2(&n_opt.forward(&p_opt).unwrap()),
+        1e-3,
+        2e-2,
+        2e-2,
+    );
 
     let Some(dev) = gpu() else { return };
     let _gpu_guard = gpu_plan_lock();

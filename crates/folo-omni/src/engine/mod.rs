@@ -243,6 +243,30 @@ pub(crate) fn push_opt_input<'a>(inputs: &mut Vec<&'a Tensor>, t: Option<&'a Ten
     Some(idx)
 }
 
+#[inline]
+pub(super) fn push_future_pyramid_inputs<'a>(
+    inputs: &mut Vec<&'a Tensor>,
+    fp: Option<&'a FuturePyramid>,
+) -> Option<[usize; 3]> {
+    let p = fp?;
+    let base = inputs.len();
+    inputs.extend([&p.f3, &p.f4, &p.f5]);
+    Some([base, base + 1, base + 2])
+}
+
+#[inline]
+pub(super) fn read_future_pyramid_inputs(ins: &[&Tensor], idxs: Option<[usize; 3]>) -> Option<FuturePyramid> {
+    idxs.map(|[i3, i4, i5]| FuturePyramid { f3: ins[i3].clone(), f4: ins[i4].clone(), f5: ins[i5].clone() })
+}
+
+#[inline]
+pub(super) fn push_slot(out: &mut Vec<Tensor>, mask: &mut u16, bit: u16, val: Option<Tensor>) {
+    if let Some(t) = val {
+        out.push(t);
+        *mask |= bit;
+    }
+}
+
 pub(super) fn resolve_slot_mask<K: Eq + Hash>(
     recorded: Option<u16>,
     cache: &mut HashMap<K, u16>,
@@ -614,19 +638,13 @@ impl<M: OmniModel> RolloutPlan<'_, M> {
                 (HISTORY, history.is_some().then_some(full_action)),
                 (MEMORY, self.checked_memory(sampled.memory, step)?),
             ] {
-                if let Some(t) = value {
-                    out.push(t);
-                    mask |= bit;
-                }
+                push_slot(&mut out, &mut mask, bit, value);
             }
             if let Some(fp) = sampled.future_pyramid {
                 out.extend([fp.f3, fp.f4, fp.f5]);
                 mask |= FUTURE;
             }
-            if let Some(n3) = next_prev_n3 {
-                out.push(n3);
-                mask |= PREV_N3;
-            }
+            push_slot(&mut out, &mut mask, PREV_N3, next_prev_n3);
             recorded = Some(mask);
             Ok(out)
         })?;

@@ -83,6 +83,14 @@ pub fn assert_bits_eq(a: &Tensor, b: &Tensor, label: &str) {
 }
 
 #[track_caller]
+pub fn assert_opt_bits_eq(a: Option<&Tensor>, b: Option<&Tensor>, label: &str) {
+    assert_eq!(a.is_some(), b.is_some(), "{label}: presence mismatch");
+    if let (Some(ta), Some(tb)) = (a, b) {
+        assert_bits_eq(ta, tb, label);
+    }
+}
+
+#[track_caller]
 pub fn assert_pairs_close(pairs: &[(&Tensor, &Tensor, &str)], atol: f32, rtol: f32) {
     pairs.iter().for_each(|&(g, w, l)| assert_close(g, w, atol, rtol, l));
 }

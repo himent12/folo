@@ -4,17 +4,20 @@ use folo_core::{DType, Tensor, no_grad, with_autocast};
 use folo_data::Image;
 
 use crate::error::{OmniError, Result};
+use crate::model::each_module_tensor;
 use crate::model::fast_infer::{
     GpuDetectSpec, candidate_tail_slice, checked_candidate_count, decode_cands_with_tail,
     host_tensor_to_f32_vec, rgb8_u8_to_neg_one_gpu, slice_candidate_prefix,
 };
-use crate::model::{FuturePyramid, each_module_tensor};
 use crate::rl::features::geospatial_static_externals;
 use crate::rl::{OmniActorCritic, OmniCriticAgg, OmniRlFeatureMode};
 use crate::uncertainty::surprise::{prepare_planned_reliability, resolve_planned_telemetry};
 
 use super::super::helpers::{ensure_tight_dense, fuse_neck_in_plan};
-use super::super::{OmniModel, pack_flags, push_opt_input, upload_or_encode_frame_gpu};
+use super::super::{
+    OmniModel, pack_flags, push_future_pyramid_inputs, push_opt_input, read_future_pyramid_inputs,
+    upload_or_encode_frame_gpu,
+};
 use super::{OmniReflexRunner, ReflexOutput, eval_reflex_ac};
 
 type ReflexPlanKey = [u64; 16];
@@ -95,13 +98,7 @@ impl OmniReflexRunner {
 
         let mut active_inputs: Vec<&Tensor> = Vec::with_capacity(7);
         active_inputs.push(&frame_input);
-        let prior_idxs = prior_in.as_ref().map(|p| {
-            (
-                push_opt_input(&mut active_inputs, Some(&p.f3)).unwrap(),
-                push_opt_input(&mut active_inputs, Some(&p.f4)).unwrap(),
-                push_opt_input(&mut active_inputs, Some(&p.f5)).unwrap(),
-            )
-        });
+        let prior_idxs = push_future_pyramid_inputs(&mut active_inputs, prior_in.as_ref());
         let prev_n3_idx = push_opt_input(&mut active_inputs, prev_n3_in.as_ref());
         let mem_idx = push_opt_input(&mut active_inputs, mem_in.as_ref());
         let rel_params_idx = push_opt_input(&mut active_inputs, rel_params.as_ref());
@@ -188,11 +185,7 @@ impl OmniReflexRunner {
                 let neck_raw = omni.neck.forward_from_inputs(&pyr)?;
                 drop(pyr);
 
-                let prior_fp = prior_idxs.map(|(i3, i4, i5)| FuturePyramid {
-                    f3: ins[i3].clone(),
-                    f4: ins[i4].clone(),
-                    f5: ins[i5].clone(),
-                });
+                let prior_fp = read_future_pyramid_inputs(ins, prior_idxs);
                 let (neck_for_det, telemetry_t) = fuse_neck_in_plan(
                     omni.predictive_gate.as_ref(),
                     &neck_raw,

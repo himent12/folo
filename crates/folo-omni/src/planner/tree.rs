@@ -21,7 +21,8 @@ use super::mixed::{extract_batched_slots_rl_features, extract_states_rl_features
 use super::sampling::{OmniWarmStart, cmp_desc_f64, finalize_plan_report};
 use super::scoring::{
     BatchEvalOutput, OmniTrajectoryAccumulator, RolloutScores, aggregate_replica_outputs,
-    evaluate_omni_trajectories, evaluate_omni_trajectories_single_replica, replica_seed, should_emit_future,
+    evaluate_omni_trajectories, evaluate_omni_trajectories_single_replica, replica_seed, run_replicas,
+    should_emit_future,
 };
 use super::{OmniPlanReport, PlanCtx};
 
@@ -48,19 +49,7 @@ pub(super) fn plan_exhaustive<M: OmniModel>(ctx: &mut PlanCtx<'_, M>) -> Result<
         && ctx.engine.noise_mode() == BatchedNoiseMode::Shared
         && sequences.len() > ctx.engine.batch_size();
     let eval = if share {
-        let replicas = ctx.config.uncertainty_replicas.max(1);
-        let mut outputs = (0..replicas)
-            .map(|rep| {
-                let mut root = ctx.root_state.clone();
-                root.seed = replica_seed(root.seed, rep);
-                evaluate_prefix_tree(ctx, &root, names.len())
-            })
-            .collect::<Result<Vec<_>>>()?;
-        if replicas == 1 {
-            outputs.remove(0)
-        } else {
-            aggregate_replica_outputs(&outputs, ctx.config.flow_uncertainty_beta)
-        }
+        run_replicas(ctx, false, |ctx, root| evaluate_prefix_tree(ctx, root, names.len()))?
     } else {
         evaluate_omni_trajectories(ctx, &sequences, 0)?
     };

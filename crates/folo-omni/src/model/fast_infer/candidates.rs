@@ -430,13 +430,10 @@ mod tests {
 
     #[test]
     fn gpu_sparse_iou_fusion_preserves_first_class_tie_breaking_vs_dense() {
-        let Ok(ctx) = folo_gpu::GpuContext::shared() else { return };
-        if (ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err())
-            || ctx.caps().max_storage_buffers < 5
-        {
+        let Some((dev, ctx)) = crate::test_util::gpu_ctx() else { return };
+        if ctx.caps().max_storage_buffers < 5 {
             return;
         }
-        let Ok(dev) = folo_gpu::init() else { return };
 
         let (reg_max, num_classes, strides, pixel_hw) = (4usize, 2usize, [8u32, 16, 32], [32usize, 32]);
         let anchors_cpu = folo_vision::decode::make_anchors(32, 32, &strides, 0.5);

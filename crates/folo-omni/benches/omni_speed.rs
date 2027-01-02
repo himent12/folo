@@ -19,8 +19,8 @@ mod common;
 use std::time::Instant;
 
 use common::{
-    arena_classes, default_nms, discrete_space, init_bench_device, make_arena_frames, make_arena_omni,
-    measure_ms, measure_replays, opt_refusal, place_eval,
+    arena_classes, arena_objectives, default_nms, discrete_space, init_bench_device, make_arena_frames,
+    make_arena_omni, measure_ms, measure_replays, opt_refusal, place_eval,
 };
 use folo_api::OmniPlanObjective;
 use folo_core::rng::Rng;
@@ -272,21 +272,8 @@ fn bench_planners(dtypes: &[(&str, DType)], dev: Device) {
     let action_space = discrete_space(4);
     let sample = SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true);
     let init_ctx = Tensor::randn([1, 12, 64, 64], 0.0, 0.5, &mut Rng::seed(7));
-    let obj_reward = vec![OmniPlanObjective::NeuralReward { weight: 1.0 }];
-    let obj_aware = vec![
-        OmniPlanObjective::NeuralReward { weight: 1.0 },
-        OmniPlanObjective::Approach {
-            actor_class: "player".into(),
-            target_class: "star".into(),
-            weight: 0.5,
-        },
-        OmniPlanObjective::Avoid {
-            actor_class: "player".into(),
-            hazard_class: "bouncer".into(),
-            min_dist_norm: 0.2,
-            penalty: 1.0,
-        },
-    ];
+    let obj_reward = arena_objectives(false, None);
+    let obj_aware = arena_objectives(true, Some("bouncer"));
     let configs = [
         ("BeamSearch (H=6, W=4, A=4 -> B=16)", PlannerConfig::beam_search(6, 4).with_seed(42), 16usize),
         ("CEM        (H=6, N=16, E=4, it=2)", PlannerConfig::cem(6, 16, 4, 2).with_seed(42), 16usize),

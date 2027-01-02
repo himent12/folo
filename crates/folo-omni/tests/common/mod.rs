@@ -41,6 +41,52 @@ macro_rules! set_fields {
 }
 pub(crate) use set_fields;
 
+/// Forward `WorldModel` and `OmniModel` from a test wrapper struct to an inner field.
+#[allow(unused_macros)]
+macro_rules! delegate_omni_model {
+    ($ty:ty, $inner:tt $(, codec = $codec:tt)?) => {
+        impl folo_world::WorldModel for $ty {
+            fn config(&self) -> &folo_world::WorldModelConfig {
+                folo_world::WorldModel::config(&self.$inner)
+            }
+            $(fn codec(&self) -> &dyn folo_world::SpatialCodec { &self.$codec })?
+            fn supports_action_history(&self) -> bool {
+                self.$inner.supports_action_history()
+            }
+            fn memory_shape(&self, batch: usize, latent_hw: [usize; 2]) -> Option<[usize; 4]> {
+                self.$inner.memory_shape(batch, latent_hw)
+            }
+            fn predict_velocity(
+                &self,
+                x_t: &folo_core::Tensor,
+                context: &folo_core::Tensor,
+                t: &folo_core::Tensor,
+                tau: &folo_core::Tensor,
+                action: &folo_core::Tensor,
+            ) -> folo_world::Result<folo_world::VelocityOutput> {
+                self.$inner.predict_velocity(x_t, context, t, tau, action)
+            }
+            fn predict_velocity_with_memory(
+                &self,
+                x_t: &folo_core::Tensor,
+                context: &folo_core::Tensor,
+                t: &folo_core::Tensor,
+                tau: &folo_core::Tensor,
+                action: &folo_core::Tensor,
+                memory: Option<&folo_core::Tensor>,
+            ) -> folo_world::Result<folo_world::VelocityOutput> {
+                self.$inner.predict_velocity_with_memory(x_t, context, t, tau, action, memory)
+            }
+        }
+        impl folo_omni::OmniModel for $ty {
+            fn omni_model(&self) -> &folo_omni::FoloOmniModel {
+                folo_omni::OmniModel::omni_model(&self.$inner)
+            }
+        }
+    };
+}
+pub(crate) use delegate_omni_model;
+
 use std::sync::{Mutex, MutexGuard};
 
 use folo_core::{DType, Device, Tensor, no_grad};
@@ -93,6 +139,12 @@ pub fn gpu_dtypes(dev: Device) -> impl Iterator<Item = DType> {
 
 pub fn devices() -> impl Iterator<Item = Device> {
     std::iter::once(Device::Cpu).chain(gpu())
+}
+
+pub fn targets() -> Vec<(Device, DType)> {
+    let mut out = vec![(Device::Cpu, DType::F32)];
+    out.extend(gpu().into_iter().flat_map(|dev| gpu_dtypes(dev).map(move |dt| (dev, dt))));
+    out
 }
 
 pub fn map_err(op: &'static str, e: impl std::fmt::Display) -> folo_core::Error {

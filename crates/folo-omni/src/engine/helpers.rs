@@ -13,6 +13,8 @@ use folo_world::{WorldActionConfig, image_to_neg_one_tensor, images_to_context_t
 use crate::error::{OmniError, Result, bail_omni, check_mul_usize, ensure_omni};
 use crate::model::{ActionForecastSampling, FoloOmniModel, FuturePyramid, OmniPerceptionContext};
 
+use crate::rl::dist::move_to;
+
 use super::{OmniModel, cast_dtype_device, check_tensor_spec};
 
 const fn build_u8_lut(scale: f32, bias: f32, last: f32) -> [f32; 256] {
@@ -32,6 +34,18 @@ pub(crate) const U8_TO_NEG_ONE_LUT: [f32; 256] = build_u8_lut(2.0 / 255.0, -1.0,
 /// Exact `u8 -> [0.0, 1.0]` lookup table for [`folo_world::WorldVae::encode`] and RL frames.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const U8_TO_ZERO_ONE_LUT: [f32; 256] = build_u8_lut(1.0 / 255.0, 0.0, 1.0);
+
+/// Scatter interleaved RGB24 bytes into contiguous planar `[3, H, W]` `dst` via a 256-entry LUT.
+#[inline]
+pub(crate) fn pack_rgb_lut(rgb: &[u8], plane: usize, dst: &mut [f32], lut: &[f32; 256]) {
+    let (r, rest) = dst.split_at_mut(plane);
+    let (g, b) = rest.split_at_mut(plane);
+    for (idx, px) in rgb.as_chunks::<3>().0.iter().enumerate() {
+        r[idx] = lut[px[0] as usize];
+        g[idx] = lut[px[1] as usize];
+        b[idx] = lut[px[2] as usize];
+    }
+}
 
 /// Convert a flat planar `[-1.0, 1.0]` `F32` slice of `[B, 3, H, W]` frames into RGB [`Image`]s.
 pub(crate) fn neg_one_f32_slice_to_images(vals: &[f32], h: usize, w: usize) -> Vec<Image> {
@@ -202,20 +216,25 @@ impl Hasher for Fnv1a64 {
     }
 }
 
-fn hash_module_tensors(m: &dyn Module, h: &mut Fnv1a64) {
-    crate::model::each_module_tensor(m, &mut |t| {
-        t.id().hash(h);
-        t.storage_version().hash(h);
-    });
+#[inline]
+fn hash_tensor_ver(t: &Tensor, h: &mut Fnv1a64) {
+    t.id().hash(h);
+    t.storage_version().hash(h);
+}
+
+fn hash_modules(visit: impl FnOnce(&mut dyn FnMut(&dyn Module))) -> u64 {
+    let mut h = Fnv1a64::new();
+    visit(&mut |m| crate::model::each_module_tensor(m, &mut |t| hash_tensor_ver(t, &mut h)));
+    h.finish()
 }
 
 /// Deterministic 64-bit signature of the perception `encoder` + `neck` tensor identities and
 /// storage mutation versions, invalidating cached `prev_n3` whenever weights change.
 pub(crate) fn perception_weights_sig(omni: &FoloOmniModel) -> u64 {
-    let mut h = Fnv1a64::new();
-    hash_module_tensors(&omni.encoder, &mut h);
-    hash_module_tensors(&omni.neck, &mut h);
-    h.finish()
+    hash_modules(|f| {
+        f(&omni.encoder);
+        f(&omni.neck);
+    })
 }
 
 /// Build a [`PrevN3Tag`] binding `prev_n3` to `(engine_id, context, omni.encoder + omni.neck)`.
@@ -238,7 +257,7 @@ pub(crate) struct PreparedPriorTag {
     pub(crate) weights_sig: u64,
 }
 
-fn visit_object_prior_modules(omni: &FoloOmniModel, f: &mut dyn FnMut(&dyn Module)) {
+fn visit_prior_modules(omni: &FoloOmniModel, include_world: bool, f: &mut dyn FnMut(&dyn Module)) {
     f(&omni.encoder);
     f(&omni.neck);
     f(&omni.detect_head);
@@ -253,29 +272,23 @@ fn visit_object_prior_modules(omni: &FoloOmniModel, f: &mut dyn FnMut(&dyn Modul
             f(step_mod);
         }
     }
-}
-
-fn visit_future_pyramid_modules(omni: &FoloOmniModel, f: &mut dyn FnMut(&dyn Module)) {
-    visit_object_prior_modules(omni, f);
-    f(&omni.future_adapter);
-    f(&omni.dynamics);
+    if include_world {
+        f(&omni.future_adapter);
+        f(&omni.dynamics);
+    }
 }
 
 /// Deterministic 64-bit signature of the weights that feed [`crate::model::PreparedObjectPrior`]
 /// (`encoder`, `neck`, `detect_head`, and `object_prior`).
 pub(crate) fn object_prior_weights_sig(omni: &FoloOmniModel) -> u64 {
-    let mut h = Fnv1a64::new();
-    visit_object_prior_modules(omni, &mut |m| hash_module_tensors(m, &mut h));
-    h.finish()
+    hash_modules(|f| visit_prior_modules(omni, false, f))
 }
 
 /// Deterministic 64-bit signature of the weights that produce and interpret a [`FuturePyramid`]
 /// (`encoder`, `neck`, `detect_head`, optional `object_prior`, `future_adapter`, and `dynamics`),
 /// invalidating cached `last_future` and `prev_future_f3` whenever any relevant weight mutates.
 pub(crate) fn future_pyramid_weights_sig(omni: &FoloOmniModel) -> u64 {
-    let mut h = Fnv1a64::new();
-    visit_future_pyramid_modules(omni, &mut |m| hash_module_tensors(m, &mut h));
-    h.finish()
+    hash_modules(|f| visit_prior_modules(omni, true, f))
 }
 
 /// Collect a flat tensor list in the exact same traversal order as [`future_pyramid_weights_sig`]
@@ -283,7 +296,7 @@ pub(crate) fn future_pyramid_weights_sig(omni: &FoloOmniModel) -> u64 {
 /// with zero module-tree traversal on hot rollout steps.
 pub(crate) fn collect_future_pyramid_weight_tensors(omni: &FoloOmniModel) -> Vec<Tensor> {
     let mut out = Vec::new();
-    visit_future_pyramid_modules(omni, &mut |m| {
+    visit_prior_modules(omni, true, &mut |m| {
         crate::model::each_module_tensor(m, &mut |t| out.push(t.clone()))
     });
     out
@@ -293,10 +306,7 @@ pub(crate) fn collect_future_pyramid_weight_tensors(omni: &FoloOmniModel) -> Vec
 /// [`future_pyramid_weights_sig`] bit-for-bit.
 pub(crate) fn hash_tensor_slice(tensors: &[Tensor]) -> u64 {
     let mut h = Fnv1a64::new();
-    for t in tensors {
-        t.id().hash(&mut h);
-        t.storage_version().hash(&mut h);
-    }
+    tensors.iter().for_each(|t| hash_tensor_ver(t, &mut h));
     h.finish()
 }
 
@@ -629,8 +639,7 @@ pub(crate) fn build_action_history(
                     buf[start_slot + offset] = idx;
                 }
             }
-            let t = Tensor::from_vec(buf, [1, context_len])?;
-            Ok(if device.is_cpu() { t } else { t.to_device(device)? })
+            move_to(Tensor::from_vec(buf, [1, context_len])?, device)
         }
         WorldActionConfig::Continuous { dim } => {
             let stride = dim + 1;
@@ -719,14 +728,13 @@ pub(crate) fn prepare_action_batch_tensor(
         WorldActionConfig::Discrete { .. } => {
             let ids: Vec<u32> = actions
                 .iter()
-                .map(|a| match a {
-                    Action::Discrete(idx) => *idx,
+                .map(|a| match *a {
+                    Action::Discrete(idx) => idx,
                     _ => unreachable!(),
                 })
                 .collect();
             let shape: &[usize] = if use_history { &[batch_size, 1] } else { &[batch_size] };
-            let t = Tensor::from_vec(ids, shape)?;
-            Ok(if device.is_cpu() { t } else { t.to_device(device)? })
+            move_to(Tensor::from_vec(ids, shape)?, device)
         }
         WorldActionConfig::Continuous { dim } => {
             let stride = if use_history { *dim + 1 } else { *dim };
@@ -753,22 +761,17 @@ pub(crate) fn validate_action_history(
     dtype: DType,
     caller: &str,
 ) -> Result<()> {
-    let (expected_dt, valid_shape) = match action_cfg {
-        WorldActionConfig::Discrete { .. } => {
-            (DType::U32, action_history.dims() == [batch_size, context_len])
-        }
-        WorldActionConfig::Continuous { dim } => {
-            (dtype, action_history.dims() == [batch_size, context_len, dim + 1])
-        }
+    let (expected_dt, exp_dims): (DType, &[usize]) = match *action_cfg {
+        WorldActionConfig::Discrete { .. } => (DType::U32, &[batch_size, context_len]),
+        WorldActionConfig::Continuous { dim } => (dtype, &[batch_size, context_len, dim + 1]),
     };
-    ensure_omni!(
-        valid_shape && action_history.device() == device && action_history.dtype() == expected_dt,
-        "{caller}: invalid action_history ({:?}, {:?}, {})",
-        action_history.dims(),
-        action_history.device(),
-        action_history.dtype()
-    );
-    Ok(())
+    check_tensor_spec(
+        action_history,
+        exp_dims,
+        device,
+        expected_dt,
+        format_args!("{caller}: invalid action_history"),
+    )
 }
 
 pub(crate) fn validate_memory<M: OmniModel + ?Sized>(
@@ -897,12 +900,9 @@ pub(super) fn encode_latent_and_rgb<M: OmniModel + ?Sized>(
     dtype: DType,
     caller: &str,
 ) -> Result<(Tensor, Tensor)> {
-    let _ng = no_grad();
-    with_autocast(false, || {
-        let rgb = normalize_single_frame(model, frame, device, dtype, caller)?;
-        let latent = encode_neg_one_batch_via_codec(model, &rgb, 1, device, dtype, caller)?;
-        Ok((latent, rgb))
-    })
+    let rgb = normalize_single_frame(model, frame, device, dtype, caller)?;
+    let latent = encode_neg_one_batch_via_codec(model, &rgb, 1, device, dtype, caller)?;
+    Ok((latent, rgb))
 }
 
 #[cfg(test)]

@@ -82,12 +82,6 @@ fn step_by_step(
     out
 }
 
-fn targets() -> Vec<(Device, DType)> {
-    let mut out = vec![(Device::Cpu, DType::F32)];
-    out.extend(gpu().into_iter().flat_map(|dev| gpu_dtypes(dev).map(move |dt| (dev, dt))));
-    out
-}
-
 fn assert_scores(label: &str, plan: &folo_world::PlanResult, want: (f64, f64)) {
     let got = (f64::from(plan.expected_return), f64::from(plan.survival_prob));
     assert!((got.0 - want.0).abs() < 2e-5 && (got.1 - want.1).abs() < 1e-5, "{label}: {got:?} vs {want:?}");

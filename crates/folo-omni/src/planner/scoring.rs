@@ -611,6 +611,30 @@ fn decode_critic_member_stds(members_cpu: &Tensor, k: usize, active_branches: us
         .collect()
 }
 
+pub(super) fn run_replicas<M: OmniModel>(
+    ctx: &mut super::PlanCtx<'_, M>,
+    short_circuit: bool,
+    mut eval_one: impl FnMut(&mut super::PlanCtx<'_, M>, &BatchedOmniState) -> Result<BatchEvalOutput>,
+) -> Result<BatchEvalOutput> {
+    let replicas = ctx.config.uncertainty_replicas.max(1);
+    ensure_omni!(
+        replicas == 1 || matches!(ctx.engine.noise_mode(), BatchedNoiseMode::Shared),
+        "OmniPlanner: uncertainty_replicas ({replicas}) > 1 requires BatchedNoiseMode::Shared for Common Random Numbers within each replica"
+    );
+    let root_state = ctx.root_state;
+    if replicas == 1 || short_circuit {
+        return eval_one(ctx, root_state);
+    }
+    let outputs = (0..replicas)
+        .map(|rep| {
+            let mut rep_root = root_state.clone();
+            rep_root.seed = replica_seed(root_state.seed, rep);
+            eval_one(ctx, &rep_root)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(aggregate_replica_outputs(&outputs, ctx.config.flow_uncertainty_beta))
+}
+
 /// Evaluate candidate `sequences` across `config.uncertainty_replicas` independent noise replicas
 /// (Common Random Numbers across candidates within each replica, independent across replicas),
 /// scoring each sequence by LCB `mu_R - flow_uncertainty_beta * sigma_R` when `R > 1`.
@@ -619,24 +643,9 @@ pub(super) fn evaluate_omni_trajectories<M: OmniModel>(
     sequences: &[Vec<Action>],
     iter_tag: u64,
 ) -> Result<BatchEvalOutput> {
-    let replicas = ctx.config.uncertainty_replicas.max(1);
-    if replicas > 1 {
-        ensure_omni!(
-            matches!(ctx.engine.noise_mode(), BatchedNoiseMode::Shared),
-            "OmniPlanner: uncertainty_replicas ({replicas}) > 1 requires BatchedNoiseMode::Shared for Common Random Numbers within each replica"
-        );
-    }
-    let root_state = ctx.root_state;
-    if replicas == 1 || sequences.is_empty() {
-        return evaluate_omni_trajectories_single_replica(ctx, root_state, sequences, iter_tag);
-    }
-    let mut outputs = Vec::with_capacity(replicas);
-    for rep in 0..replicas {
-        let mut rep_root = root_state.clone();
-        rep_root.seed = replica_seed(root_state.seed, rep);
-        outputs.push(evaluate_omni_trajectories_single_replica(ctx, &rep_root, sequences, iter_tag)?);
-    }
-    Ok(aggregate_replica_outputs(&outputs, ctx.config.flow_uncertainty_beta))
+    run_replicas(ctx, sequences.is_empty(), |ctx, root| {
+        evaluate_omni_trajectories_single_replica(ctx, root, sequences, iter_tag)
+    })
 }
 
 /// Single-replica evaluation of candidate `sequences` (of length `eval_horizon <= config.planner.horizon`)

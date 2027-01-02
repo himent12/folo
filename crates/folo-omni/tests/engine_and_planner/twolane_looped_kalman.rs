@@ -217,43 +217,19 @@ fn bridge_loops_finite_difference_grad_check_and_iterative_refinement() {
     };
     let n3_leaf = base_ctx.n3.detach().requires_grad_();
     let grads = make_loss(&n3_leaf).backward().unwrap();
-
-    let mut targets: Vec<(&str, Tensor)> = vec![("input.n3", n3_leaf.clone())];
-    for key in [
+    let keys = [
         "object_prior.spatial_proj.weight",
         "object_prior.cond_fc2.weight",
         "predictive_gate.p3.gamma",
         "predictive_gate.p3.gate_conv.weight",
         "future_adapter.film.proj.weight",
         "detect_head.cls.p3.out.weight",
-    ] {
-        targets.push((key, find_param(&model, key)));
-    }
-    let eps = 2e-3f32;
-    for (name, param) in targets {
-        let ana = to_cpu_f32(grads.get(&param).unwrap_or_else(|| panic!("missing grad {name}")));
-        assert!(ana.iter().all(|v| v.is_finite()));
-        let (idx, &g_ana) = ana.iter().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap();
-        assert!(g_ana.abs() > 1e-6);
-        let orig = to_cpu_f32(&param);
-        let eval_at = |delta: f32| -> f32 {
-            let mut v = orig.clone();
-            v[idx] += delta;
-            let _ng = no_grad();
-            param.copy_from(&Tensor::from_slice(&v, param.dims()).unwrap()).unwrap();
-            make_loss(&n3_leaf).to_vec::<f32>().unwrap()[0]
-        };
-        let (lp, lm) = (eval_at(eps), eval_at(-eps));
-        {
-            let _ng = no_grad();
-            param.copy_from(&Tensor::from_slice(&orig, param.dims()).unwrap()).unwrap();
-        }
-        let g_num = (lp - lm) / (2.0 * eps);
-        assert!(
-            (g_ana - g_num).abs() <= 3e-2 * g_ana.abs().max(g_num.abs()) + 5e-4,
-            "{name}[{idx}]: {g_ana} vs {g_num}"
-        );
-    }
+    ];
+    assert_grad_nonzero(&grads, &n3_leaf, 1e-6, "input.n3");
+    assert_param_grads_nonzero(&model, &grads, &keys, 1e-6);
+    let mut targets = vec![n3_leaf.clone()];
+    targets.extend(keys.iter().map(|k| find_param(&model, k)));
+    check_param_grads(&targets, || make_loss(&n3_leaf), 2e-3, 5e-4, 3e-2);
 }
 
 #[test]
