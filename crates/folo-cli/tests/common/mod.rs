@@ -546,7 +546,7 @@ pub fn run_cmd_timeout(mut cmd: Command, deadline: Duration) -> (i32, String, St
 pub struct JsonPipe {
     child: ChildGuard,
     lines: mpsc::Receiver<String>,
-    stderr: mpsc::Receiver<String>,
+    stderr: std::thread::JoinHandle<std::io::Result<String>>,
 }
 
 impl JsonPipe {
@@ -568,11 +568,9 @@ impl JsonPipe {
             }
         });
         let mut stderr_r = child.stderr.take().unwrap();
-        let (err_tx, stderr) = mpsc::channel();
-        std::thread::spawn(move || {
+        let stderr = std::thread::spawn(move || {
             let mut buf = String::new();
-            let _ = stderr_r.read_to_string(&mut buf);
-            let _ = err_tx.send(buf);
+            stderr_r.read_to_string(&mut buf).map(|_| buf)
         });
         Self { child, lines, stderr }
     }
@@ -617,7 +615,7 @@ impl JsonPipe {
         let status = wait_exit_within(&mut self.child, DEFAULT_TIMEOUT).expect("process exit");
         assert_eq!(status.code(), Some(expected_code));
         assert_eq!(self.lines.recv_timeout(DEFAULT_TIMEOUT), Err(mpsc::RecvTimeoutError::Disconnected));
-        self.stderr.recv_timeout(DEFAULT_TIMEOUT).expect("stderr drainer finish")
+        self.stderr.join().expect("stderr drainer thread").expect("read child stderr")
     }
 }
 

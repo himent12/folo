@@ -168,7 +168,7 @@ fn a_public_release_downloads_over_https_with_its_redirect() {
     // Cached: nothing asked for; `--force` downloads again.
     let cached_rec = cli.one(&format!("pull {NAME}"));
     assert!(cached_rec["downloaded"] == false && cached_rec["via"].is_null() && server.paths().len() == 3);
-    assert!(cli.ok(&format!("pull {NAME} --force"))["downloaded"] == true && server.paths().len() == 6);
+    assert!(cli.one(&format!("pull {NAME} --force"))["downloaded"] == true && server.paths().len() == 6);
     assert_eq!(cached(&cache), ["folo-n.folo"]);
 }
 
