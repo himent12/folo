@@ -29,24 +29,17 @@ pub(crate) struct NeckInputs {
     pub scene_vec: Tensor,
 }
 
-/// Multi-scale feature pyramid emitted by [`OmniPerceptionEncoder`].
-#[derive(Debug, Clone)]
-pub struct PerceptionPyramid {
-    /// Full-resolution stem features `[B, c0, H, W]` (stride 1), or the raw input `[B, C_in, H, W]`
-    /// when `spd_stem == true` (which bypasses the stride-1 stem via lossless `2x2` space-to-depth).
-    pub s0: Tensor,
-    /// Half-resolution stage-1 features `[B, c1, H/2, W/2]` (stride 2).
-    pub s1: Tensor,
-    /// Quarter-resolution stage-2 features `[B, c2, H/4, W/4]` (stride 4; P2 tap for SPD-P2→P3).
-    pub s2: Tensor,
-    /// P3 detection & dynamics-scale features `[B, c3, H/8, W/8]` (stride 8).
-    pub p3: Tensor,
-    /// P4 detection-scale features `[B, c4, H/16, W/16]` (stride 16).
-    pub p4: Tensor,
-    /// P5 global-context features `[B, c5, H/32, W/32]` (stride 32; post-SPPF + 2-D RoPE attention).
-    pub p5: Tensor,
-    /// Pooled global scene descriptor `[B, 2 * c5]` (`cat[GAP(p5), GMP(p5)]`).
-    pub scene_vec: Tensor,
+folo_data::data_structs! {
+    /// Multi-scale feature pyramid emitted by [`OmniPerceptionEncoder`].
+    @plain Debug, Clone PerceptionPyramid {
+        pub s0: Tensor => "Full-resolution stem features `[B, c0, H, W]` (stride 1), or the raw input `[B, C_in, H, W]` when `spd_stem == true` (which bypasses the stride-1 stem via lossless `2x2` space-to-depth).",
+        pub s1: Tensor => "Half-resolution stage-1 features `[B, c1, H/2, W/2]` (stride 2).",
+        pub s2: Tensor => "Quarter-resolution stage-2 features `[B, c2, H/4, W/4]` (stride 4; P2 tap for SPD-P2→P3).",
+        pub p3: Tensor => "P3 detection & dynamics-scale features `[B, c3, H/8, W/8]` (stride 8).",
+        pub p4: Tensor => "P4 detection-scale features `[B, c4, H/16, W/16]` (stride 16).",
+        pub p5: Tensor => "P5 global-context features `[B, c5, H/32, W/32]` (stride 32; post-SPPF + 2-D RoPE attention).",
+        pub scene_vec: Tensor => "Pooled global scene descriptor `[B, 2 * c5]` (`cat[GAP(p5), GMP(p5)]`).",
+    }
 }
 
 /// Lightweight GroupNorm + SiLU Spatial Pyramid Pooling Fast (SPPF) at P5.

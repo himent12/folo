@@ -19,7 +19,6 @@ use folo_vision::model::HeadMode;
 use folo_vision::model::v2::{DEFAULT_IOU_FUSION_ALPHA, HeadOutputV2};
 use folo_vision::nms::NmsConfig;
 use folo_world::{SpatialCodec, WorldVae};
-use serde::{Deserialize, Serialize};
 
 use super::batch::U8_TO_NEG_ONE_LUT as U8_TO_NEG_ONE_ONE;
 use super::trainer::step::{validate_dataset_classes, vision_batch_to_neg_one_tensor};
@@ -30,36 +29,37 @@ use crate::error::{OmniError, Result, bail_omni, check_ge1, check_prob_f32, ensu
 use crate::model::FoloOmniModel;
 use crate::objective::{OmniObjectiveConfig, frame_boxes_to_image_targets};
 
-/// Configuration for [`diagnose_omni_world_split`] and [`diagnose_omni_vision_dataset`].
-#[derive(Clone, Debug, PartialEq)]
-pub struct OmniDiagnoseConfig {
-    /// Tiny-object evaluation configuration (`conf_thresh`, `center_radius_px`, `nwd_scale_c`, buckets).
-    pub tiny: TinyEvalConfig,
-    /// Task-aligned assigner settings to diagnose (defaults to [`OmniObjectiveConfig::default`]'s TAL).
-    pub tal: TalConfig,
-    /// Detection decoding & NMS settings (defaults to low `conf = 0.001` so AP curves cover full recall).
-    pub nms: NmsConfig,
-    /// Optional override for `iou_head` score fusion exponent (`None` uses `0.5` if `model.config().iou_head` else `0.0`).
-    pub iou_alpha: Option<f32>,
-    /// Evaluation microbatch size (`>= 1`, default `8`).
-    pub batch_size: usize,
-    /// Optional cap on evaluated images/frames (`None` evaluates the full split).
-    pub max_images: Option<usize>,
-    /// Execution device (must match `model.device()`).
-    pub device: Device,
-}
-
-impl Default for OmniDiagnoseConfig {
-    fn default() -> Self {
-        Self {
-            tiny: TinyEvalConfig::default(),
-            tal: OmniObjectiveConfig::default().loss_cfg.tal,
-            nms: NmsConfig::val(),
-            iou_alpha: None,
-            batch_size: 8,
-            max_images: None,
-            device: Device::Cpu,
-        }
+folo_data::data_structs! {
+    /// Configuration for [`diagnose_omni_world_split`] and [`diagnose_omni_vision_dataset`].
+    @default @plain Clone, Debug, PartialEq OmniDiagnoseConfig {
+        pub tiny: TinyEvalConfig => "Tiny-object evaluation configuration (`conf_thresh`, `center_radius_px`, `nwd_scale_c`, buckets).",
+        pub tal: TalConfig = OmniObjectiveConfig::default().loss_cfg.tal => "Task-aligned assigner settings to diagnose (defaults to [`OmniObjectiveConfig::default`]'s TAL).",
+        pub nms: NmsConfig = NmsConfig::val() => "Detection decoding & NMS settings (defaults to low `conf = 0.001` so AP curves cover full recall).",
+        pub iou_alpha: Option<f32> => "Optional override for `iou_head` score fusion exponent (`None` uses `0.5` if `model.config().iou_head` else `0.0`).",
+        pub batch_size: usize = 8 => "Evaluation microbatch size (`>= 1`, default `8`).",
+        pub max_images: Option<usize> => "Optional cap on evaluated images/frames (`None` evaluates the full split).",
+        pub device: Device = Device::Cpu => "Execution device (must match `model.device()`).",
+    }
+    /// Combined tiny-object evaluation and assignment / pre-NMS diagnostic report for [`FoloOmniModel`].
+    OmniDiagnoseReport {
+        pub source: String => "Dataset source kind (`\"world\"` or `\"vision\"`).",
+        pub split: String => "Evaluated dataset split name (`\"train\"`, `\"val\"`, `\"test\"`).",
+        pub class_names: Vec<String> => "Model class names in class-id order.",
+        pub image_size: [usize; 2] => "Model input resolution `[width, height]`.",
+        pub strides: Vec<u32> => "Detection head feature-map strides in input pixels.",
+        pub dfl_margin: u32 => "DFL pixel margin configured on the detection head (`0` for standard nonnegative DFL).",
+        pub iou_head: bool => "Whether the model includes an `iou_head` localization-quality branch.",
+        pub o2o_head: bool => "Whether the model includes an `o2o_head` one-to-one inference branch.",
+        pub active_head: String => "Active evaluation head mode (`\"o2o\"` or `\"o2m\"`).",
+        pub iou_alpha: f32 => "Effective `iou_head` score fusion exponent applied during detection decoding and pre-NMS diagnostics.",
+        pub nms_conf: f32 => "Low confidence floor passed to NMS/top-k decoding before evaluation.",
+        pub nms_iou: f32 => "Configured NMS IoU threshold (used in O2M mode; unused by NMS-free O2O top-k decoding).",
+        pub max_det: usize => "Per-image detection cap applied during decoding before evaluation.",
+        pub num_images: u64 => "Total images or frames evaluated.",
+        pub latency_ms_per_image: f64 => "Mean wall-clock inference latency (forward + active head decode/NMS) in milliseconds per image.",
+        pub tiny: TinyEvalReport => "Tiny-object evaluation metrics (per-class AP50, NWD-AP, center hits/recall/FP, size buckets).",
+        pub o2m_assign: AssignDiagReport => "One-to-many (`O2m`) assignment, IoU-target, geometry-ceiling, and pre-NMS score diagnostics.",
+        @opt pub o2o_assign: Option<AssignDiagReport> => "One-to-one (`O2o`) assignment, IoU-target, and pre-NMS score diagnostics (present when `o2o_head == true`).",
     }
 }
 
@@ -95,48 +95,6 @@ impl OmniDiagnoseConfig {
     fn effective_iou_alpha(&self, model: &FoloOmniModel) -> f32 {
         self.iou_alpha.unwrap_or(if model.config().iou_head { DEFAULT_IOU_FUSION_ALPHA } else { 0.0 })
     }
-}
-
-/// Combined tiny-object evaluation and assignment / pre-NMS diagnostic report for [`FoloOmniModel`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct OmniDiagnoseReport {
-    /// Dataset source kind (`"world"` or `"vision"`).
-    pub source: String,
-    /// Evaluated dataset split name (`"train"`, `"val"`, `"test"`).
-    pub split: String,
-    /// Model class names in class-id order.
-    pub class_names: Vec<String>,
-    /// Model input resolution `[width, height]`.
-    pub image_size: [usize; 2],
-    /// Detection head feature-map strides in input pixels.
-    pub strides: Vec<u32>,
-    /// DFL pixel margin configured on the detection head (`0` for standard nonnegative DFL).
-    pub dfl_margin: u32,
-    /// Whether the model includes an `iou_head` localization-quality branch.
-    pub iou_head: bool,
-    /// Whether the model includes an `o2o_head` one-to-one inference branch.
-    pub o2o_head: bool,
-    /// Active evaluation head mode (`"o2o"` or `"o2m"`).
-    pub active_head: String,
-    /// Effective `iou_head` score fusion exponent applied during detection decoding and pre-NMS diagnostics.
-    pub iou_alpha: f32,
-    /// Low confidence floor passed to NMS/top-k decoding before evaluation.
-    pub nms_conf: f32,
-    /// Configured NMS IoU threshold (used in O2M mode; unused by NMS-free O2O top-k decoding).
-    pub nms_iou: f32,
-    /// Per-image detection cap applied during decoding before evaluation.
-    pub max_det: usize,
-    /// Total images or frames evaluated.
-    pub num_images: u64,
-    /// Mean wall-clock inference latency (forward + active head decode/NMS) in milliseconds per image.
-    pub latency_ms_per_image: f64,
-    /// Tiny-object evaluation metrics (per-class AP50, NWD-AP, center hits/recall/FP, size buckets).
-    pub tiny: TinyEvalReport,
-    /// One-to-many (`O2m`) assignment, IoU-target, geometry-ceiling, and pre-NMS score diagnostics.
-    pub o2m_assign: AssignDiagReport,
-    /// One-to-one (`O2o`) assignment, IoU-target, and pre-NMS score diagnostics (present when `o2o_head == true`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub o2o_assign: Option<AssignDiagReport>,
 }
 
 struct DiagState {

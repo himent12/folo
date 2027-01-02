@@ -134,6 +134,18 @@ pub(crate) fn ensure_tight_dense(t: &Tensor) -> Result<Tensor> {
     wbr::ensure_tight_dense(t).map_err(world_to_omni_err)
 }
 
+macro_rules! fwd_wbr {
+    ($( $(#[$doc:meta])* $vis:vis fn $name:ident => $target:ident ($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty; )*) => {
+        $(
+            $(#[$doc])*
+            #[allow(clippy::too_many_arguments)]
+            $vis fn $name($($arg: $ty),*) -> Result<$ret> {
+                wbr::$target($($arg),*).map_err(world_to_omni_err)
+            }
+        )*
+    };
+}
+
 /// Provenance tag validating that a cached `prev_n3` tensor matches the originating engine
 /// instance, the exact `context` tensor identity & storage version, and the live perception
 /// (`encoder` + `neck`) parameter versions.
@@ -416,14 +428,11 @@ pub(crate) fn resolve_restored_prev_n3<M: OmniModel + ?Sized>(
     Ok((prev_n3, tag))
 }
 
-/// Validate that `dims` element count and byte size for `dtype` do not exceed `isize::MAX`.
-pub(crate) fn checked_shape_bytes(dims: &[usize], dtype: DType, label: &str) -> Result<usize> {
-    wbr::checked_shape_bytes(dims, dtype, label).map_err(world_to_omni_err)
-}
-
-/// Broadcast a `[1, d1, ...]` tensor to a tight, contiguous `[batch_size, d1, ...]` tensor on device.
-pub(crate) fn tile_batch(single: &Tensor, batch_size: usize) -> Result<Tensor> {
-    wbr::tile_batch(single, batch_size).map_err(world_to_omni_err)
+fwd_wbr! {
+    /// Validate that `dims` element count and byte size for `dtype` do not exceed `isize::MAX`.
+    pub(crate) fn checked_shape_bytes => checked_shape_bytes(dims: &[usize], dtype: DType, label: &str) -> usize;
+    /// Broadcast a `[1, d1, ...]` tensor to a tight, contiguous `[batch_size, d1, ...]` tensor on device.
+    pub(crate) fn tile_batch => tile_batch(single: &Tensor, batch_size: usize) -> Tensor;
 }
 
 /// Numerically stable 2-class softmax termination probability `P(terminated)` in `[0.0, 1.0]`
@@ -448,28 +457,8 @@ pub(crate) fn validate_omni_model_codec<M: OmniModel + ?Sized>(
     model: &M,
     caller: &str,
 ) -> Result<(usize, usize, usize, usize)> {
-    let cfg = model.config();
-    let codec = model.codec();
-    let (c_z, ds) = (codec.latent_channels(), codec.spatial_downsample());
-    ensure_omni!(
-        c_z > 0 && ds > 0,
-        "{caller}: codec latent_channels ({c_z}) and spatial_downsample ({ds}) must be >= 1"
-    );
-    ensure_omni!(
-        c_z == cfg.latent_channels,
-        "{caller}: codec latent_channels ({c_z}) != model.config().latent_channels ({}); wrap latent backbones with LatentOmniModel",
-        cfg.latent_channels
-    );
-    ensure_omni!(
-        !(cfg.latent_space && codec.is_pixel_identity()),
-        "{caller}: latent-space model (latent_space=true) cannot run with PixelIdentityCodec; pair it with WorldVae via LatentOmniModel"
-    );
-    let [w, h] = cfg.image_size;
-    ensure_omni!(
-        (w as usize).is_multiple_of(ds) && (h as usize).is_multiple_of(ds),
-        "{caller}: image_size [{w}, {h}] must be divisible by codec spatial_downsample {ds}"
-    );
-    let (latent_h, latent_w) = ((h as usize) / ds, (w as usize) / ds);
+    let (c_z, ds, latent_h, latent_w) =
+        wbr::validate_rollout_model(model, caller).map_err(world_to_omni_err)?;
     let min_div = if model.omni_model().config().pixel_perception { 8 } else { 32 };
     ensure_omni!(
         latent_h >= min_div
@@ -528,71 +517,19 @@ pub(crate) fn build_discrete_action_cache(
     wbr::build_discrete_action_cache(cfg, use_history, true, device).map_err(world_to_omni_err)
 }
 
-pub(crate) fn empty_action_history(
-    cfg: &WorldActionConfig,
-    batch_size: usize,
-    context_len: usize,
-    dtype: DType,
-    device: Device,
-) -> Result<Tensor> {
-    wbr::empty_batched_action_history(cfg, batch_size, context_len, dtype, device).map_err(world_to_omni_err)
-}
-
-pub(crate) fn build_action_history(
-    cfg: &WorldActionConfig,
-    context_len: usize,
-    context_actions: &[Action],
-    dtype: DType,
-    device: Device,
-) -> Result<Tensor> {
-    wbr::build_single_action_history(cfg, context_len, context_actions, dtype, device)
-        .map_err(world_to_omni_err)
-}
-
-/// Null steps include a zero conditioning flag for continuous actions, even without history.
-pub(super) fn null_action_batch_tensor(
-    action_cfg: &WorldActionConfig,
-    batch_size: usize,
-    use_history: bool,
-    dtype: DType,
-    device: Device,
-) -> Result<Tensor> {
-    wbr::null_action_batch_tensor(action_cfg, batch_size, use_history, dtype, device)
-        .map_err(world_to_omni_err)
-}
-
-pub(crate) fn validate_action_slice(
-    action_cfg: &WorldActionConfig,
-    actions: &[Action],
-    caller: &str,
-) -> Result<()> {
-    wbr::validate_action_slice(action_cfg, actions, caller).map_err(world_to_omni_err)
-}
-
-pub(crate) fn prepare_action_batch_tensor(
-    action_cfg: &WorldActionConfig,
-    actions: &[Action],
-    batch_size: usize,
-    use_history: bool,
-    dtype: DType,
-    device: Device,
-    caller: &str,
-) -> Result<Tensor> {
-    wbr::prepare_action_batch_tensor_for(action_cfg, actions, batch_size, use_history, dtype, device, caller)
-        .map_err(world_to_omni_err)
-}
-
-pub(crate) fn validate_action_history(
-    action_history: &Tensor,
-    action_cfg: &WorldActionConfig,
-    batch_size: usize,
-    context_len: usize,
-    device: Device,
-    dtype: DType,
-    caller: &str,
-) -> Result<()> {
-    wbr::validate_action_history(action_history, action_cfg, batch_size, context_len, device, dtype, caller)
-        .map_err(world_to_omni_err)
+fwd_wbr! {
+    /// Build an initial batched action-history tensor filled with null tokens.
+    pub(crate) fn empty_action_history => empty_batched_action_history(cfg: &WorldActionConfig, batch_size: usize, context_len: usize, dtype: DType, device: Device) -> Tensor;
+    /// Build a single-episode (`B = 1`) right-aligned action history tensor.
+    pub(crate) fn build_action_history => build_single_action_history(cfg: &WorldActionConfig, context_len: usize, context_actions: &[Action], dtype: DType, device: Device) -> Tensor;
+    /// Null steps include a zero conditioning flag for continuous actions, even without history.
+    pub(super) fn null_action_batch_tensor => null_action_batch_tensor(action_cfg: &WorldActionConfig, batch_size: usize, use_history: bool, dtype: DType, device: Device) -> Tensor;
+    /// Validate a slice of actions against `action_cfg`.
+    pub(crate) fn validate_action_slice => validate_action_slice(action_cfg: &WorldActionConfig, actions: &[Action], caller: &str) -> ();
+    /// Encode a batch of actions into a device tensor.
+    pub(crate) fn prepare_action_batch_tensor => prepare_action_batch_tensor_for(action_cfg: &WorldActionConfig, actions: &[Action], batch_size: usize, use_history: bool, dtype: DType, device: Device, caller: &str) -> Tensor;
+    /// Validate an action history tensor's shape, dtype, and device.
+    pub(crate) fn validate_action_history => validate_action_history(action_history: &Tensor, action_cfg: &WorldActionConfig, batch_size: usize, context_len: usize, device: Device, dtype: DType, caller: &str) -> ();
 }
 
 pub(crate) fn validate_memory<M: OmniModel + ?Sized>(

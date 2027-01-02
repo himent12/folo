@@ -33,6 +33,8 @@ pub enum WorldError {
 /// Convenience result alias for `folo-world`.
 pub type Result<T> = std::result::Result<T, WorldError>;
 
+pub(crate) use folo_data::pub_accessors;
+
 #[inline]
 pub(crate) fn check_pos_usize(val: usize, name: &str) -> Result<()> {
     invalid_if!(val == 0, "{name} must be >= 1");
@@ -45,25 +47,26 @@ pub(crate) fn check_range_usize(val: usize, lo: usize, hi: usize, name: &str) ->
     Ok(())
 }
 
-#[inline]
-pub(crate) fn check_finite_nonneg_f32(val: f32, name: &str) -> Result<()> {
-    invalid_if!(!val.is_finite() || val < 0.0, "{name} must be finite and >= 0.0, got {val}");
-    Ok(())
+macro_rules! def_check_float {
+    ($($(#[$meta:meta])* $name:ident($ty:ty, $desc:literal, |$v:ident| $bad:expr);)+) => {
+        $(
+            $(#[$meta])*
+            #[inline]
+            pub(crate) fn $name($v: $ty, name: &str) -> Result<()> {
+                invalid_if!(!$v.is_finite() || ($bad), "{name} must be finite and {}, got {}", $desc, $v);
+                Ok(())
+            }
+        )+
+    };
 }
 
-#[inline]
-pub(crate) fn check_finite_pos_f32(val: f32, name: &str) -> Result<()> {
-    invalid_if!(!val.is_finite() || val <= 0.0, "{name} must be finite and > 0.0, got {val}");
-    Ok(())
-}
-
-#[inline]
-pub(crate) fn check_unit_f32(val: f32, name: &str) -> Result<()> {
-    invalid_if!(
-        !val.is_finite() || !(0.0..=1.0).contains(&val),
-        "{name} must be finite and in [0.0, 1.0], got {val}"
-    );
-    Ok(())
+def_check_float! {
+    check_finite_nonneg_f32(f32, ">= 0.0", |v| v < 0.0);
+    check_finite_pos_f32(f32, "> 0.0", |v| v <= 0.0);
+    check_unit_f32(f32, "in [0.0, 1.0]", |v| !(0.0..=1.0).contains(&v));
+    #[cfg(not(target_arch = "wasm32"))] check_finite_nonneg_f64(f64, ">= 0", |v| v < 0.0);
+    #[cfg(not(target_arch = "wasm32"))] check_finite_pos_f64(f64, "> 0", |v| v <= 0.0);
+    #[cfg(not(target_arch = "wasm32"))] check_half_open_01_f64(f64, "in (0, 1]", |v| v <= 0.0 || v > 1.0);
 }
 
 #[inline]
@@ -71,30 +74,6 @@ pub(crate) fn check_half_open_f32(val: f32, hi: f32, name: &str) -> Result<()> {
     invalid_if!(
         !val.is_finite() || val <= 0.0 || val > hi,
         "{name} must be finite and in (0.0, {hi}], got {val}"
-    );
-    Ok(())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[inline]
-pub(crate) fn check_finite_nonneg_f64(val: f64, name: &str) -> Result<()> {
-    invalid_if!(!val.is_finite() || val < 0.0, "{name} must be finite and >= 0, got {val}");
-    Ok(())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[inline]
-pub(crate) fn check_finite_pos_f64(val: f64, name: &str) -> Result<()> {
-    invalid_if!(!val.is_finite() || val <= 0.0, "{name} must be finite and > 0, got {val}");
-    Ok(())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[inline]
-pub(crate) fn check_half_open_01_f64(val: f64, name: &str) -> Result<()> {
-    invalid_if!(
-        !val.is_finite() || val <= 0.0 || val > 1.0,
-        "{name} must be finite and in (0, 1], got {val}"
     );
     Ok(())
 }

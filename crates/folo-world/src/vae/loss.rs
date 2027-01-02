@@ -2,7 +2,6 @@
 //! for [`super::WorldVae`].
 
 use folo_core::{DType, Tensor, with_autocast};
-use serde::{Deserialize, Serialize};
 
 use crate::codec::PackedScalars;
 use crate::error::{Result, WorldError, check_finite_nonneg_f32, check_finite_pos_f32};
@@ -20,45 +19,17 @@ fn default_legacy_zero() -> f32 {
     0.0
 }
 
-/// Hyperparameters for [`VaeLoss::compute`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct VaeLossConfig {
-    /// Weight on the smooth Charbonnier L1 pixel reconstruction loss (`>= 0.0`).
-    pub l1_weight: f32,
-    /// Weight on the pixel MSE reconstruction loss (`>= 0.0`).
-    pub mse_weight: f32,
-    /// Weight on the spatial-gradient (`dx` / `dy`) edge loss (`>= 0.0`).
-    pub grad_weight: f32,
-    /// Weight on the differentiable local patch SSIM structural loss `1 - SSIM(recon, target)` (`>= 0.0`).
-    ///
-    /// Defaults to `0.25` in [`Self::default`] and `0.0` when deserialising legacy configs that omit
-    /// this field.
-    #[serde(default = "default_legacy_zero")]
-    pub ssim_weight: f32,
-    /// Weight on the 2nd-order finite-difference (`d2x` / `d2y`) Charbonnier sharpness loss (`>= 0.0`).
-    ///
-    /// Defaults to `0.25` in [`Self::default`] and `0.0` when deserialising legacy configs that omit
-    /// this field.
-    #[serde(default = "default_legacy_zero")]
-    pub laplacian_weight: f32,
-    /// Weight on `KL(q(z|x) || N(0, I))` averaged per latent element (`>= 0.0`).
-    pub kl_weight: f32,
-    /// Smoothing epsilon for Charbonnier L1 `sqrt(diff^2 + eps^2) - eps` (`> 0.0`).
-    pub charbonnier_eps: f32,
-}
-
-impl Default for VaeLossConfig {
-    fn default() -> Self {
-        Self {
-            l1_weight: 1.0,
-            mse_weight: 1.0,
-            grad_weight: 0.5,
-            ssim_weight: 0.25,
-            laplacian_weight: 0.25,
-            kl_weight: 1e-5,
-            charbonnier_eps: 1e-3,
-        }
+folo_data::data_structs! {
+    /// Hyperparameters for [`VaeLoss::compute`].
+    #[serde(default)]
+    @default VaeLossConfig {
+        pub l1_weight: f32 = 1.0 => "Weight on the smooth Charbonnier L1 pixel reconstruction loss (`>= 0.0`).",
+        pub mse_weight: f32 = 1.0 => "Weight on the pixel MSE reconstruction loss (`>= 0.0`).",
+        pub grad_weight: f32 = 0.5 => "Weight on the spatial-gradient (`dx` / `dy`) edge loss (`>= 0.0`).",
+        @def("default_legacy_zero") pub ssim_weight: f32 = 0.25 => "Weight on the differentiable local patch SSIM structural loss `1 - SSIM(recon, target)` (`>= 0.0`). Defaults to `0.25` in [`Self::default`] and `0.0` when deserialising legacy configs that omit this field.",
+        @def("default_legacy_zero") pub laplacian_weight: f32 = 0.25 => "Weight on the 2nd-order finite-difference (`d2x` / `d2y`) Charbonnier sharpness loss (`>= 0.0`). Defaults to `0.25` in [`Self::default`] and `0.0` when deserialising legacy configs that omit this field.",
+        pub kl_weight: f32 = 1e-5 => "Weight on `KL(q(z|x) || N(0, I))` averaged per latent element (`>= 0.0`).",
+        pub charbonnier_eps: f32 = 1e-3 => "Smoothing epsilon for Charbonnier L1 `sqrt(diff^2 + eps^2) - eps` (`> 0.0`).",
     }
 }
 
@@ -92,27 +63,19 @@ impl VaeLossConfig {
     }
 }
 
-/// Differentiable VAE training loss and scalar component breakdown.
-#[derive(Debug, Clone)]
-pub struct VaeLoss {
-    /// Scalar differentiable total loss (`w_l1 * l1 + w_mse * mse + w_grad * grad + w_ssim * ssim_loss + w_lap * laplacian + w_kl * kl`).
-    pub total: Tensor,
-    /// Mean Charbonnier L1 reconstruction loss.
-    pub l1: f32,
-    /// Mean squared pixel error in `[0, 1]`.
-    pub mse: f32,
-    /// Mean spatial-gradient (`dx`/`dy`) Charbonnier edge loss (`0.0` when disabled or frame `< 2×2`).
-    pub grad: f32,
-    /// Mean differentiable patch SSIM loss `1 - SSIM(recon, target)` (`0.0` when disabled or frame `< 3×3`).
-    pub ssim_loss: f32,
-    /// Mean 2nd-order finite-difference (`d2x`/`d2y`) Charbonnier sharpness loss (`0.0` when disabled or frame `< 3×3`).
-    pub laplacian: f32,
-    /// Mean per-element KL divergence `KL(q(z|x) || N(0, I))`.
-    pub kl: f32,
-    /// Total weighted scalar loss value.
-    pub total_value: f32,
-    /// Batch reconstruction PSNR in dB computed from `mse` (`[0, 1]` pixel range).
-    pub psnr: f32,
+folo_data::data_structs! {
+    /// Differentiable VAE training loss and scalar component breakdown.
+    @plain Debug, Clone VaeLoss {
+        pub total: Tensor => "Scalar differentiable total loss (`w_l1 * l1 + w_mse * mse + w_grad * grad + w_ssim * ssim_loss + w_lap * laplacian + w_kl * kl`).",
+        pub l1: f32 => "Mean Charbonnier L1 reconstruction loss.",
+        pub mse: f32 => "Mean squared pixel error in `[0, 1]`.",
+        pub grad: f32 => "Mean spatial-gradient (`dx`/`dy`) Charbonnier edge loss (`0.0` when disabled or frame `< 2×2`).",
+        pub ssim_loss: f32 => "Mean differentiable patch SSIM loss `1 - SSIM(recon, target)` (`0.0` when disabled or frame `< 3×3`).",
+        pub laplacian: f32 => "Mean 2nd-order finite-difference (`d2x`/`d2y`) Charbonnier sharpness loss (`0.0` when disabled or frame `< 3×3`).",
+        pub kl: f32 => "Mean per-element KL divergence `KL(q(z|x) || N(0, I))`.",
+        pub total_value: f32 => "Total weighted scalar loss value.",
+        pub psnr: f32 => "Batch reconstruction PSNR in dB computed from `mse` (`[0, 1]` pixel range).",
+    }
 }
 
 impl VaeLoss {

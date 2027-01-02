@@ -27,157 +27,47 @@ pub enum WorldOptimizerChoice {
     MuSgd,
 }
 
-/// Training hyperparameters for [`super::WorldTrainer`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct WorldTrainConfig {
-    /// World model architecture configuration.
-    pub model: WorldModelConfig,
-    /// Rectified Flow objective settings (logit-normal time, context noise, CFG dropout, auxiliary weights).
-    pub flow: FlowObjectiveConfig,
-    /// Default ODE sampling config used for validation rollouts and saved in `.folo` metadata.
-    pub sample: SampleConfig,
-    /// Optimizer choice (`AdamW` or `MuSgd`).
-    pub optimizer: WorldOptimizerChoice,
-    /// Total training epochs (`>= 1`).
-    pub epochs: u32,
-    /// Minibatch size (`>= 1`).
-    pub batch_size: usize,
-    /// Peak learning rate.
-    pub lr0: f64,
-    /// Final LR fraction (`lr_end / lr0` in `(0, 1]`).
-    pub lrf: f64,
-    /// Weight decay applied to the `decay` parameter group (`bn` and `bias` always have 0 weight decay).
-    pub weight_decay: f64,
-    /// Linear warmup steps (clamped automatically to `total_iters`).
-    pub warmup_iters: u64,
-    /// Fraction of post-warmup WSD schedule spent decaying (`(0, 1]`).
-    pub wsd_decay_fraction: f64,
-    /// Decay tail shape for the WSD schedule.
-    pub wsd_tail: WsdTail,
-    /// Global gradient norm clipping threshold (`0.0` disables clipping).
-    pub grad_clip: f32,
-    /// Gradient accumulation micro-batches per optimizer step (`>= 1`).
-    pub grad_accum_steps: usize,
-    /// Number of consecutive rollout steps unrolled per training batch for truncated BPTT through
-    /// recurrent spatial memory (`>= 1`, default `1`). When `bptt_steps > 1`, [`folo_data::world::SequenceLoader`]
-    /// loads `rollout_len = bptt_steps` consecutive targets and averages the flow loss across all steps.
-    #[serde(default = "default_one_usize")]
-    pub bptt_steps: usize,
-    /// Maintain a `PC-PEMA` shadow copy of the model for evaluation and best-weights export.
-    pub use_ema: bool,
-    /// `PC-PEMA` power-law EMA configuration (`t_0 = 0.0` for from-scratch training).
-    pub ema_power: EmaPowerConfig,
-    /// Enable automatic mixed precision (`f16` autocast + [`folo_nn::amp::GradScaler`]).
-    pub amp: bool,
-    /// Master deterministic RNG seed.
-    pub seed: u64,
-    /// Target device (`Device::Cpu` or `Device::Gpu(ordinal)`).
-    #[serde(skip)]
-    pub device: Device,
-    /// Run validation every `eval_every` epochs (`0` disables in-loop validation).
-    pub eval_every: u32,
-    /// Maximum validation episodes evaluated per validation pass.
-    pub eval_episodes: usize,
-    /// Autoregressive rollout horizon during validation.
-    pub eval_horizon: usize,
-    /// Worker threads for [`folo_data::world::SequenceLoader`] (`0` runs inline deterministically).
-    pub loader_workers: usize,
-    /// Cache decoded & resized training episodes in RAM (`folo_data::world::WorldRamCache`) during
-    /// pixel-space training so repeated epochs avoid PNG/JPEG disk decoding overhead (default `false`;
-    /// ignored in latent mode where [`super::LatentEpisodeCache`] pre-encodes all episodes).
+folo_data::data_structs! {
+    /// Training hyperparameters for [`super::WorldTrainer`].
     #[serde(default)]
-    pub cache_ram: bool,
-    /// Temporally consistent per-window training augmentation (HSV jitter + action-mapped horizontal
-    /// flip), passed to [`folo_data::world::SequenceLoaderConfig`] during training only (never
-    /// validation). Latent-space pre-encoded training supports `flip_lr` with `flip_action_map` but
-    /// rejects pixel-only HSV jitter.
-    #[serde(default)]
-    pub augment: SequenceAugmentConfig,
-    /// Repeat factor (`1..=64`, default `4`, legacy serde default `1`) applied to terminal (`done == 1`)
-    /// training transitions when `model.predict_reward_done && train_ds.has_dones()`.
-    #[serde(default = "default_one_usize")]
-    pub terminal_oversample: usize,
-    /// Probability in `[0.0, 1.0]` (default `0.2`, legacy serde default `0.0`) of replacing the
-    /// final context frame slot(s) (`[L - self_forcing_steps .. L]` for `bptt_steps == 1`, or slot
-    /// `L - 1` for `bptt_steps > 1`) with detached (`no_grad`) 1-step `t = 0` model predictions
-    /// after warmup (Self-Forcing; clamped to `[-1, 1]` in pixel space, unclamped when
-    /// `model.latent_space == true`).
-    ///
-    /// - When `bptt_steps == 1`, samples per microbatch using `self_forcing_steps` extra preceding
-    ///   context frames (`T = L + self_forcing_steps + 1`); if `model.memory_channels > 0`, both the
-    ///   generated predecessors and supervised transition start from zero recurrent state.
-    /// - When `bptt_steps > 1`, samples per eligible non-boundary, unpadded batch lane on each unroll step
-    ///   `k = 1..bptt_steps`, generating `x1_hat` from step `k - 1`'s context, action, and detached incoming
-    ///   recurrent state while preserving differentiable BPTT memory threading `h_0 -> ... -> h_{K-1}`.
-    #[serde(default)]
-    pub self_forcing_prob: f32,
-    /// Linear ramp duration in epochs (default `0`) over which effective Self-Forcing probability
-    /// ramps from `0.0` at `warmup_iters` to `self_forcing_prob` across `self_forcing_ramp_epochs *
-    /// steps_per_epoch` optimizer steps (applies to both `bptt_steps == 1` and `bptt_steps > 1`).
-    /// `0` switches immediately to `self_forcing_prob` once `step_count >= warmup_iters`.
-    #[serde(default)]
-    pub self_forcing_ramp_epochs: u32,
-    /// Number of consecutive detached (`no_grad`) 1-step `t = 0` self-generated context rollouts
-    /// chained during single-step (`bptt_steps == 1`) Self-Forcing (default `1`, valid
-    /// `1..=model.context_len`; ignored when `bptt_steps > 1`, where BPTT unrolling already chains
-    /// across steps). When `> 1` and `self_forcing_prob > 0.0`, loads `self_forcing_steps` extra
-    /// preceding transitions (`T = L + self_forcing_steps + 1`, keeping `rollout_len = 1` so
-    /// episode-final terminal transitions remain included) and substitutes the final
-    /// `self_forcing_steps` context slots `[L - K .. L]` on eligible non-boundary lanes.
-    #[serde(default = "default_one_usize")]
-    pub self_forcing_steps: usize,
-    /// Diffusion Forcing independent per-context-frame zero-mean Gaussian noise standard deviation
-    /// (`>= 0.0`, default `0.0` disabled). When `> 0.0`, each conditioned context frame `k` in
-    /// `0..context_len` receives an independent noise level `u_k ~ U[0, 1)` on device (`eps * u_k *
-    /// context_noise_std`), clamped to `[-1, 1]` in pixel space and unclamped in latent space, while
-    /// keeping targets (`x1`), reward/done labels, and Self-Forcing ground truth clean.
-    #[serde(default)]
-    pub context_noise_std: f32,
-    /// Optional run directory for writing `weights/last.folo` and `weights/best.folo`.
-    pub save_dir: Option<PathBuf>,
+    @default WorldTrainConfig {
+        pub model: WorldModelConfig => "World model architecture configuration.",
+        pub flow: FlowObjectiveConfig => "Rectified Flow objective settings (logit-normal time, context noise, CFG dropout, auxiliary weights).",
+        pub sample: SampleConfig => "Default ODE sampling config used for validation rollouts and saved in `.folo` metadata.",
+        pub optimizer: WorldOptimizerChoice = WorldOptimizerChoice::AdamW => "Optimizer choice (`AdamW` or `MuSgd`).",
+        pub epochs: u32 = 50 => "Total training epochs (`>= 1`).",
+        pub batch_size: usize = 16 => "Minibatch size (`>= 1`).",
+        pub lr0: f64 = 3e-4 => "Peak learning rate.",
+        pub lrf: f64 = 0.05 => "Final LR fraction (`lr_end / lr0` in `(0, 1]`).",
+        pub weight_decay: f64 = 1e-2 => "Weight decay applied to the `decay` parameter group (`bn` and `bias` always have 0 weight decay).",
+        pub warmup_iters: u64 = 100 => "Linear warmup steps (clamped automatically to `total_iters`).",
+        pub wsd_decay_fraction: f64 = 0.2 => "Fraction of post-warmup WSD schedule spent decaying (`(0, 1]`).",
+        pub wsd_tail: WsdTail = WsdTail::Cosine => "Decay tail shape for the WSD schedule.",
+        pub grad_clip: f32 = 1.0 => "Global gradient norm clipping threshold (`0.0` disables clipping).",
+        pub grad_accum_steps: usize = 1 => "Gradient accumulation micro-batches per optimizer step (`>= 1`).",
+        @def("default_one_usize") pub bptt_steps: usize = 1 => "Consecutive rollout steps unrolled per training batch for truncated BPTT through recurrent spatial memory (`>= 1`).",
+        pub use_ema: bool = true => "Maintain a `PC-PEMA` shadow copy of the model for evaluation and best-weights export.",
+        pub ema_power: EmaPowerConfig = EmaPowerConfig::new(0.0) => "`PC-PEMA` power-law EMA configuration (`t_0 = 0.0` for from-scratch training).",
+        pub amp: bool => "Enable automatic mixed precision (`f16` autocast + `GradScaler`).",
+        pub seed: u64 => "Master deterministic RNG seed.",
+        #[serde(skip)] pub device: Device = Device::Cpu => "Target device (`Device::Cpu` or `Device::Gpu(ordinal)`).",
+        pub eval_every: u32 = 5 => "Run validation every `eval_every` epochs (`0` disables in-loop validation).",
+        pub eval_episodes: usize = 2 => "Maximum validation episodes evaluated per validation pass.",
+        pub eval_horizon: usize = 4 => "Autoregressive rollout horizon during validation.",
+        pub loader_workers: usize => "Worker threads for `SequenceLoader` (`0` runs inline deterministically).",
+        @def pub cache_ram: bool => "Cache decoded & resized training episodes in RAM (`WorldRamCache`) during pixel-space training.",
+        @def pub augment: SequenceAugmentConfig => "Temporally consistent per-window training augmentation (HSV jitter + action-mapped horizontal flip).",
+        @def("default_one_usize") pub terminal_oversample: usize = 4 => "Repeat factor (`1..=64`, default `4`, legacy serde default `1`) applied to terminal transitions.",
+        @def pub self_forcing_prob: f32 = 0.2 => "Probability in `[0.0, 1.0]` (default `0.2`, legacy serde default `0.0`) of Self-Forcing context substitution after warmup.",
+        @def pub self_forcing_ramp_epochs: u32 => "Linear ramp duration in epochs (default `0`) over which effective Self-Forcing probability ramps after `warmup_iters`.",
+        @def("default_one_usize") pub self_forcing_steps: usize = 1 => "Consecutive detached 1-step `t = 0` self-generated context rollouts chained during `bptt_steps == 1` Self-Forcing.",
+        @def pub context_noise_std: f32 => "Diffusion Forcing independent per-context-frame zero-mean Gaussian noise standard deviation (`0.0` disables).",
+        pub save_dir: Option<PathBuf> => "Optional run directory for writing `weights/last.folo` and `weights/best.folo`.",
+    }
 }
 
 const fn default_one_usize() -> usize {
     1
-}
-impl Default for WorldTrainConfig {
-    fn default() -> Self {
-        Self {
-            model: WorldModelConfig::default(),
-            flow: FlowObjectiveConfig::default(),
-            sample: SampleConfig::default(),
-            optimizer: WorldOptimizerChoice::AdamW,
-            epochs: 50,
-            batch_size: 16,
-            lr0: 3e-4,
-            lrf: 0.05,
-            weight_decay: 1e-2,
-            warmup_iters: 100,
-            wsd_decay_fraction: 0.2,
-            wsd_tail: WsdTail::Cosine,
-            grad_clip: 1.0,
-            grad_accum_steps: 1,
-            bptt_steps: 1,
-            use_ema: true,
-            ema_power: EmaPowerConfig::new(0.0),
-            amp: false,
-            seed: 0,
-            device: Device::Cpu,
-            eval_every: 5,
-            eval_episodes: 2,
-            eval_horizon: 4,
-            loader_workers: 0,
-            cache_ram: false,
-            augment: SequenceAugmentConfig::default(),
-            terminal_oversample: 4,
-            self_forcing_prob: 0.2,
-            self_forcing_ramp_epochs: 0,
-            self_forcing_steps: 1,
-            context_noise_std: 0.0,
-            save_dir: None,
-        }
-    }
 }
 
 impl WorldTrainConfig {
@@ -235,12 +125,9 @@ impl WorldTrainConfig {
 }
 
 impl_with_setters!(WorldTrainConfig {
-    /// Set the linear Self-Forcing probability ramp duration in epochs after `warmup_iters`.
-    with_self_forcing_ramp_epochs(epochs: u32) => self_forcing_ramp_epochs,
-    /// Set the number of chained single-step Self-Forcing rollout steps (`1..=model.context_len`).
-    with_self_forcing_steps(steps: usize) => self_forcing_steps,
-    /// Set the Diffusion Forcing per-context-frame Gaussian noise standard deviation (`0.0` disables).
-    with_context_noise_std(std: f32) => context_noise_std,
+    with_self_forcing_ramp_epochs(epochs: u32) => self_forcing_ramp_epochs: "Set the linear Self-Forcing probability ramp duration in epochs after `warmup_iters`.",
+    with_self_forcing_steps(steps: usize) => self_forcing_steps: "Set the number of chained single-step Self-Forcing rollout steps (`1..=model.context_len`).",
+    with_context_noise_std(std: f32) => context_noise_std: "Set the Diffusion Forcing per-context-frame Gaussian noise standard deviation (`0.0` disables).",
 });
 
 fn validate_augment_for_action(aug: &SequenceAugmentConfig, action: &WorldActionConfig) -> Result<()> {

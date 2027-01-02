@@ -30,59 +30,39 @@ use super::{
     validate_state_common,
 };
 
-/// Immutable device-resident snapshot of an [`OmniRolloutEngine`]'s context ring, action history
-/// ring, optional recurrent spatial memory, latest [`FuturePyramid`], step index, and Philox RNG
-/// stream.
-///
-/// Cloning an [`OmniRolloutState`] is O(1) (shared immutable tensor storage + counters), making
-/// counterfactual branching instantaneous and deterministic.
-#[derive(Debug, Clone)]
-pub struct OmniRolloutState {
-    /// Device-resident context tensor `[1, C_z * L, H_op, W_op]`.
-    pub context: Tensor,
-    /// Device-resident rolling action history (`[1, L]` `U32` for discrete, `[1, L, dim + 1]` for
-    /// continuous), right-aligned so `narrow(1, 1, L - 1)` yields the `L - 1` actions immediately
-    /// preceding the next transition.
-    pub action_history: Tensor,
-    /// Optional device-resident recurrent spatial memory `[1, C_mem, H_op/8, W_op/8]`.
-    pub memory: Option<Tensor>,
-    /// Optional device-resident [`FuturePyramid`] produced by the most recent step.
-    pub last_future: Option<FuturePyramid>,
-    /// Optional cached P3 neck feature `n3(c_prev)` (`[1, neck_c3, H_op/8, W_op/8]`) avoiding
-    /// double-frame perception encoding across consecutive rollout steps.
-    pub(crate) prev_n3: Option<Tensor>,
-    /// Provenance tag validating that `prev_n3` matches this engine, `context`, and live weights.
-    pub(crate) prev_n3_tag: Option<PrevN3Tag>,
-    /// Number of transitions stepped since the last reset.
-    pub step: u64,
-    /// Base Philox seed for sampling noise.
-    pub seed: u64,
-    /// Monotonic counter deriving each step's Philox noise stream.
-    pub philox_counter: u64,
+folo_data::data_structs! {
+    /// Immutable device-resident snapshot of an [`OmniRolloutEngine`]'s context ring, action history
+    /// ring, optional recurrent spatial memory, latest [`FuturePyramid`], step index, and Philox RNG
+    /// stream.
+    ///
+    /// Cloning an [`OmniRolloutState`] is O(1) (shared immutable tensor storage + counters), making
+    /// counterfactual branching instantaneous and deterministic.
+    @plain Debug, Clone OmniRolloutState {
+        pub context: Tensor => "Device-resident context tensor `[1, C_z * L, H_op, W_op]`.",
+        pub action_history: Tensor => "Device-resident rolling action history (`[1, L]` `U32` for discrete, `[1, L, dim + 1]` for continuous), right-aligned so `narrow(1, 1, L - 1)` yields the `L - 1` actions immediately preceding the next transition.",
+        pub memory: Option<Tensor> => "Optional device-resident recurrent spatial memory `[1, C_mem, H_op/8, W_op/8]`.",
+        pub last_future: Option<FuturePyramid> => "Optional device-resident [`FuturePyramid`] produced by the most recent step.",
+        pub(crate) prev_n3: Option<Tensor> => "Optional cached P3 neck feature `n3(c_prev)` (`[1, neck_c3, H_op/8, W_op/8]`) avoiding double-frame perception encoding across consecutive rollout steps.",
+        pub(crate) prev_n3_tag: Option<PrevN3Tag> => "Provenance tag validating that `prev_n3` matches this engine, `context`, and live weights.",
+        pub step: u64 => "Number of transitions stepped since the last reset.",
+        pub seed: u64 => "Base Philox seed for sampling noise.",
+        pub philox_counter: u64 => "Monotonic counter deriving each step's Philox noise stream.",
+    }
+    /// Output of one autoregressive [`OmniRolloutEngine::step`].
+    @plain Debug, Clone OmniRolloutStep {
+        pub frame: Tensor => "Device-resident predicted RGB frame `[1, 3, H, W]` in `[-1.0, 1.0]`.",
+        pub raw_latent: Tensor => "Pre-clamp sampled latent `[1, C_z, H_op, W_op]` directly from the ODE integrator.",
+        pub reward_tensor: Option<Tensor> => "Optional device-resident symlog reward `[1, 1]`.",
+        pub done_logits: Option<Tensor> => "Optional device-resident 2-class done logits `[1, 2]` (`[running, done]`).",
+        pub future_pyramid: Option<FuturePyramid> => "Optional World → Vision [`FuturePyramid`] emitted on the calibrated conditioned ODE evaluation (`t <= 0.5`).",
+        pub step: u64 => "1-based step index after applying the action.",
+    }
 }
 
 impl OmniRolloutState {
     fn active_prev_n3(&self, id: u64, model: &FoloOmniModel) -> Option<&Tensor> {
         self.prev_n3.as_ref().filter(|_| self.prev_n3_tag == Some(make_prev_n3_tag(id, &self.context, model)))
     }
-}
-
-/// Output of one autoregressive [`OmniRolloutEngine::step`].
-#[derive(Debug, Clone)]
-pub struct OmniRolloutStep {
-    /// Device-resident predicted RGB frame `[1, 3, H, W]` in `[-1.0, 1.0]`.
-    pub frame: Tensor,
-    /// Pre-clamp sampled latent `[1, C_z, H_op, W_op]` directly from the ODE integrator.
-    pub raw_latent: Tensor,
-    /// Optional device-resident symlog reward `[1, 1]`.
-    pub reward_tensor: Option<Tensor>,
-    /// Optional device-resident 2-class done logits `[1, 2]` (`[running, done]`).
-    pub done_logits: Option<Tensor>,
-    /// Optional World → Vision [`FuturePyramid`] emitted on the calibrated conditioned ODE
-    /// evaluation (`t <= 0.5`).
-    pub future_pyramid: Option<FuturePyramid>,
-    /// 1-based step index after applying the action.
-    pub step: u64,
 }
 
 impl OmniRolloutStep {

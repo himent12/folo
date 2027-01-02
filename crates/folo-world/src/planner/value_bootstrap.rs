@@ -128,24 +128,11 @@ impl<'a> ValueBootstrappedScorer<'a> {
         self.value_head
     }
 
-    /// Total rollout transitions (`horizon * action_repeat`) at which terminal bootstrapping triggers.
-    pub fn terminal_horizon_steps(&self) -> usize {
-        self.terminal_horizon_steps
-    }
-
-    /// Discount factor `gamma` used for the terminal bootstrap term.
-    pub fn discount(&self) -> f32 {
-        self.discount
-    }
-
-    /// Scalar multiplier applied to `V(s_H)`.
-    pub fn value_weight(&self) -> f32 {
-        self.value_weight
-    }
-
-    /// Whether the terminal bootstrap term is weighted by cumulative survival `S_H`.
-    pub fn survival_weighting(&self) -> bool {
-        self.survival_weighting
+    crate::error::pub_accessors! {
+        copy terminal_horizon_steps => terminal_horizon_steps: usize = "Total rollout transitions (`horizon * action_repeat`) at which terminal bootstrapping triggers.";
+        copy discount => discount: f32 = "Discount factor `gamma` used for the terminal bootstrap term.";
+        copy value_weight => value_weight: f32 = "Scalar multiplier applied to `V(s_H)`.";
+        copy survival_weighting => survival_weighting: bool = "Whether the terminal bootstrap term is weighted by cumulative survival `S_H`.";
     }
 
     fn should_bootstrap(&self, ctx: &BranchScoreContext<'_>) -> bool {

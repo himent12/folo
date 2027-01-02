@@ -6,28 +6,20 @@ use std::borrow::Cow;
 use folo_data::{Image, Letterbox, LetterboxOptions, letterbox, resize};
 use folo_vision::boxes::Xyxy;
 use folo_vision::nms::Detection;
-use serde::{Deserialize, Serialize};
 
 use crate::error::{OmniError, Result, ensure_omni};
 
 use super::helpers::validate_rgb24_image;
 
-/// How incoming RGB [`Image`] frames whose resolution differs from a model's `image_size`
-/// are adapted before inference and how output detections are mapped back to source pixels.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OmniResizePolicy {
-    /// Require `frame.width == model.image_size[0]` and `frame.height == model.image_size[1]`
-    /// (zero implicit resizing; default for backward compatibility).
-    #[default]
-    Strict,
-    /// Aspect-ratio-preserving letterbox resize + grey-114 padding via [`folo_data::letterbox`],
-    /// automatically unmapping output detections back to original source pixel coordinates via
-    /// [`folo_data::Letterbox::unmap_xyxy`].
-    Letterbox,
-    /// Anisotropic bilinear stretch resize via [`folo_data::resize::resize`], automatically
-    /// unmapping output detections back to original source pixel coordinates.
-    Stretch,
+folo_data::data_enums! {
+    /// How incoming RGB [`Image`] frames whose resolution differs from a model's `image_size`
+    /// are adapted before inference and how output detections are mapped back to source pixels.
+    #[serde(rename_all = "snake_case")]
+    [Default, Hash] OmniResizePolicy {
+        #[default] Strict => "Require `frame.width == model.image_size[0]` and `frame.height == model.image_size[1]` (zero implicit resizing; default for backward compatibility).",
+        Letterbox => "Aspect-ratio-preserving letterbox resize + grey-114 padding via [`folo_data::letterbox`], automatically unmapping output detections back to original source pixel coordinates via [`folo_data::Letterbox::unmap_xyxy`].",
+        Stretch => "Anisotropic bilinear stretch resize via [`folo_data::resize::resize`], automatically unmapping output detections back to original source pixel coordinates.",
+    }
 }
 
 /// Prepare `frame` to match `target_wh = [target_w, target_h]` according to `policy`.

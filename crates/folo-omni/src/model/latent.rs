@@ -89,10 +89,8 @@ impl LatentOmniModel {
     }
 
     pub_accessors! {
-        /// Borrow the underlying latent-space [`FoloOmniModel`].
-        ref omni => omni: FoloOmniModel;
-        /// Borrow the underlying [`WorldVae`] spatial codec.
-        ref vae => vae: WorldVae;
+        ref omni => omni: FoloOmniModel = "Borrow the underlying latent-space [`FoloOmniModel`].";
+        ref vae => vae: WorldVae = "Borrow the underlying [`WorldVae`] spatial codec.";
     }
 
     /// Consume `self` and return `(omni, vae)`.

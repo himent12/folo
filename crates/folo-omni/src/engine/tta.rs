@@ -19,7 +19,7 @@ use folo_data::Image;
 use folo_data::world::{ResizeMode, resize_frame};
 use folo_vision::boxes::Xyxy;
 use folo_vision::nms::{Detection, NmsConfig};
-use serde::{Deserialize, Serialize};
+use folo_vision::tile::{TileRect, crop_tile};
 
 use crate::error::{
     OmniError, Result, builder_setters, check_fields, check_ge1, check_mul_usize, check_prob_f32,
@@ -38,36 +38,16 @@ pub const DEFAULT_CROP_SCALES: &[f32] = &[1.0, 0.85];
 /// Default cross-view Weighted Box Fusion IoU threshold (`0.55`).
 pub const DEFAULT_FUSION_IOU: f32 = 0.55;
 
-/// Configuration for multi-scale and horizontal-flip Test-Time Augmentation
-/// ([`detect_image_tta`]).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct OmniTtaConfig {
-    /// Include a horizontally flipped view (`x_orig = [W - x2, W - x1]`) at every crop scale.
-    pub flip_lr: bool,
-    /// Centered crop scale ratios in `(0.25, 1.0]` (`1.0` = full frame; `< 1.0` = centered zoom
-    /// region `[round(W * s), round(H * s)]` resized to `model.config().image_size`).
-    pub crop_scales: Vec<f32>,
-    /// Cross-view Weighted Box Fusion (WBF) IoU threshold in `(0.0, 1.0]`.
-    pub fusion_iou: f32,
-    /// Minimum number of distinct augmented views that must support a fused detection (`>= 1`).
-    pub min_view_votes: usize,
-    /// Optional class-ID remapping applied when unflipping detections from horizontally flipped
-    /// views (e.g. swapping `left_arrow <-> right_arrow`). When `Some`, its length must match
-    /// `model.omni_model().config().num_classes` and it must be a valid involution
-    /// (`map[map[c]] == c` for every class `c`, guaranteeing reflection symmetry and bijectivity).
-    pub flip_class_map: Option<Vec<u32>>,
-}
-
-impl Default for OmniTtaConfig {
-    fn default() -> Self {
-        Self {
-            flip_lr: true,
-            crop_scales: DEFAULT_CROP_SCALES.to_vec(),
-            fusion_iou: DEFAULT_FUSION_IOU,
-            min_view_votes: 1,
-            flip_class_map: None,
-        }
+folo_data::data_structs! {
+    /// Configuration for multi-scale and horizontal-flip Test-Time Augmentation
+    /// ([`detect_image_tta`]).
+    #[serde(default)]
+    @default OmniTtaConfig {
+        pub flip_lr: bool = true => "Include a horizontally flipped view (`x_orig = [W - x2, W - x1]`) at every crop scale.",
+        pub crop_scales: Vec<f32> = DEFAULT_CROP_SCALES.to_vec() => "Centered crop scale ratios in `(0.25, 1.0]` (`1.0` = full frame; `< 1.0` = centered zoom region `[round(W * s), round(H * s)]` resized to `model.config().image_size`).",
+        pub fusion_iou: f32 = DEFAULT_FUSION_IOU => "Cross-view Weighted Box Fusion (WBF) IoU threshold in `(0.0, 1.0]`.",
+        pub min_view_votes: usize = 1 => "Minimum number of distinct augmented views that must support a fused detection (`>= 1`).",
+        pub flip_class_map: Option<Vec<u32>> = None => "Optional class-ID remapping applied when unflipping detections from horizontally flipped views (e.g. swapping `left_arrow <-> right_arrow`). When `Some`, its length must match `model.omni_model().config().num_classes` and it must be a valid involution (`map[map[c]] == c` for every class `c`, guaranteeing reflection symmetry and bijectivity).",
     }
 }
 
@@ -83,16 +63,11 @@ impl OmniTtaConfig {
     }
 
     builder_setters! {
-        /// Enable or disable horizontal-flip augmentation.
-        with_flip_lr(flip_lr: bool);
-        /// Set centered multi-scale crop ratios in `(0.25, 1.0]`.
-        with_crop_scales(crop_scales: Vec<f32>);
-        /// Set cross-view Weighted Box Fusion IoU threshold in `(0.0, 1.0]`.
-        with_fusion_iou(fusion_iou: f32);
-        /// Set minimum distinct view votes required to keep a fused detection (`>= 1`).
-        with_min_view_votes(min_view_votes: usize);
-        /// Set optional class-ID remapping applied when unflipping horizontally flipped detections.
-        with_flip_class_map(flip_class_map: Option<Vec<u32>>);
+        with_flip_lr(flip_lr: bool) => "Enable or disable horizontal-flip augmentation.";
+        with_crop_scales(crop_scales: Vec<f32>) => "Set centered multi-scale crop ratios in `(0.25, 1.0]`.";
+        with_fusion_iou(fusion_iou: f32) => "Set cross-view Weighted Box Fusion IoU threshold in `(0.0, 1.0]`.";
+        with_min_view_votes(min_view_votes: usize) => "Set minimum distinct view votes required to keep a fused detection (`>= 1`).";
+        with_flip_class_map(flip_class_map: Option<Vec<u32>>) => "Set optional class-ID remapping applied when unflipping horizontally flipped detections.";
     }
 
     /// Validate all model-independent configuration invariants.
@@ -145,29 +120,20 @@ impl OmniTtaConfig {
     }
 }
 
-/// Result of [`detect_image_tta`] in original-image pixel coordinates.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct OmniTtaOutput {
-    /// Fused detections in original-image pixel coordinates `[0, W] x [0, H]`, sorted in strict
-    /// deterministic total order (`score desc`, `class asc`, `x1/y1/x2/y2 asc`).
-    pub detections: Vec<Detection>,
-    /// Number of augmented views evaluated and fused (`>= 1`).
-    pub num_views: usize,
-    /// Original input image resolution `[width, height]` in pixels.
-    pub image_size: [u32; 2],
-}
-
-/// Axis-aligned centered crop region in original-image pixel coordinates.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TtaCropRect {
-    /// Left pixel offset (`0..img_w`).
-    pub x: u32,
-    /// Top pixel offset (`0..img_h`).
-    pub y: u32,
-    /// Crop width in pixels (`1..=img_w - x`).
-    pub width: u32,
-    /// Crop height in pixels (`1..=img_h - y`).
-    pub height: u32,
+folo_data::data_structs! {
+    /// Result of [`detect_image_tta`] in original-image pixel coordinates.
+    OmniTtaOutput {
+        pub detections: Vec<Detection> => "Fused detections in original-image pixel coordinates `[0, W] x [0, H]`, sorted in strict deterministic total order (`score desc`, `class asc`, `x1/y1/x2/y2 asc`).",
+        pub num_views: usize => "Number of augmented views evaluated and fused (`>= 1`).",
+        pub image_size: [u32; 2] => "Original input image resolution `[width, height]` in pixels.",
+    }
+    /// Axis-aligned centered crop region in original-image pixel coordinates.
+    [Copy, Eq] TtaCropRect {
+        pub x: u32 => "Left pixel offset (`0..img_w`).",
+        pub y: u32 => "Top pixel offset (`0..img_h`).",
+        pub width: u32 => "Crop width in pixels (`1..=img_w - x`).",
+        pub height: u32 => "Crop height in pixels (`1..=img_h - y`).",
+    }
 }
 
 impl TtaCropRect {
@@ -252,27 +218,24 @@ pub fn unmap_view_detection(
         "unmap_view_detection: view_size {view_size:?} and image_size {image_size:?} must be non-zero"
     );
     check_crop_in_bounds(crop, img_w, img_h, "unmap_view_detection")?;
-    let class = if flipped {
-        match flip_class_map {
-            Some(map) => {
-                let mapped = *map.get(det.class as usize).ok_or_else(|| {
-                    OmniError::Invalid(format!(
-                        "unmap_view_detection: detection class {} out of bounds for flip_class_map (len {})",
-                        det.class,
-                        map.len()
-                    ))
-                })?;
-                ensure_omni!(
-                    (mapped as usize) < map.len() && map[mapped as usize] == det.class,
-                    "unmap_view_detection: flip_class_map is not a valid involution at {} -> {mapped}",
-                    det.class
-                );
-                mapped
-            }
-            None => det.class,
+    let map = flip_class_map;
+    let class = match (flipped, map) {
+        (true, Some(map)) => {
+            let mapped = *map.get(det.class as usize).ok_or_else(|| {
+                OmniError::Invalid(format!(
+                    "unmap_view_detection: detection class {} out of bounds for flip_class_map (len {})",
+                    det.class,
+                    map.len()
+                ))
+            })?;
+            ensure_omni!(
+                (mapped as usize) < map.len() && map[mapped as usize] == det.class,
+                "unmap_view_detection: flip_class_map is not a valid involution at {} -> {mapped}",
+                det.class
+            );
+            mapped
         }
-    } else {
-        det.class
+        _ => det.class,
     };
 
     let (vw_f, vh_f) = (f64::from(vw), f64::from(vh));
@@ -281,21 +244,16 @@ pub fn unmap_view_detection(
     } else {
         (f64::from(det.bbox.x1).clamp(0.0, vw_f), f64::from(det.bbox.x2).clamp(0.0, vw_f))
     };
-    let v1 = f64::from(det.bbox.y1).clamp(0.0, vh_f);
-    let v2 = f64::from(det.bbox.y2).clamp(0.0, vh_f);
-
-    let sx = f64::from(crop.width) / vw_f;
-    let sy = f64::from(crop.height) / vh_f;
-    let (fw, fh) = (f64::from(img_w), f64::from(img_h));
-    let x1 = (f64::from(crop.x) + u1 * sx).clamp(0.0, fw) as f32;
-    let y1 = (f64::from(crop.y) + v1 * sy).clamp(0.0, fh) as f32;
-    let x2 = (f64::from(crop.x) + u2 * sx).clamp(0.0, fw) as f32;
-    let y2 = (f64::from(crop.y) + v2 * sy).clamp(0.0, fh) as f32;
-
-    if !(x2 > x1 && y2 > y1) {
-        return Ok(None);
-    }
-    Ok(Some(Detection { bbox: Xyxy::new(x1, y1, x2, y2), score: det.score, class }))
+    let (v1, v2) = (f64::from(det.bbox.y1).clamp(0.0, vh_f), f64::from(det.bbox.y2).clamp(0.0, vh_f));
+    let (sx, sy, fw, fh) =
+        (f64::from(crop.width) / vw_f, f64::from(crop.height) / vh_f, f64::from(img_w), f64::from(img_h));
+    let [x1, y1, x2, y2] = [
+        (f64::from(crop.x) + u1 * sx).clamp(0.0, fw) as f32,
+        (f64::from(crop.y) + v1 * sy).clamp(0.0, fh) as f32,
+        (f64::from(crop.x) + u2 * sx).clamp(0.0, fw) as f32,
+        (f64::from(crop.y) + v2 * sy).clamp(0.0, fh) as f32,
+    ];
+    Ok((x2 > x1 && y2 > y1).then_some(Detection { bbox: Xyxy::new(x1, y1, x2, y2), score: det.score, class }))
 }
 
 #[inline]
@@ -318,24 +276,20 @@ fn crop_coverage_f64(b: [f64; 4], crop: TtaCropRect) -> f64 {
     if area <= 0.0 {
         return 0.0;
     }
-    let cx1 = f64::from(crop.x);
-    let cy1 = f64::from(crop.y);
-    let cx2 = f64::from(crop.x) + f64::from(crop.width);
-    let cy2 = f64::from(crop.y) + f64::from(crop.height);
+    let (cx1, cy1) = (f64::from(crop.x), f64::from(crop.y));
+    let (cx2, cy2) = (cx1 + f64::from(crop.width), cy1 + f64::from(crop.height));
     let iw = (b[2].min(cx2) - b[0].max(cx1)).max(0.0);
     let ih = (b[3].min(cy2) - b[1].max(cy1)).max(0.0);
     ((iw * ih) / area).clamp(0.0, 1.0)
 }
 
 #[inline]
-fn touches_interior_crop_edge(bbox: Xyxy, crop: TtaCropRect, image_size: [u32; 2]) -> bool {
-    const EDGE_EPS: f32 = 1e-3;
-    let [img_w, img_h] = image_size;
-    let left_int = crop.x > 0 && bbox.x1 <= crop.x as f32 + EDGE_EPS;
-    let right_int = crop.x + crop.width < img_w && bbox.x2 >= (crop.x + crop.width) as f32 - EDGE_EPS;
-    let top_int = crop.y > 0 && bbox.y1 <= crop.y as f32 + EDGE_EPS;
-    let bot_int = crop.y + crop.height < img_h && bbox.y2 >= (crop.y + crop.height) as f32 - EDGE_EPS;
-    left_int || right_int || top_int || bot_int
+fn touches_interior_crop_edge(bbox: Xyxy, crop: TtaCropRect, [img_w, img_h]: [u32; 2]) -> bool {
+    const EPS: f32 = 1e-3;
+    (crop.x > 0 && bbox.x1 <= crop.x as f32 + EPS)
+        || (crop.x + crop.width < img_w && bbox.x2 >= (crop.x + crop.width) as f32 - EPS)
+        || (crop.y > 0 && bbox.y1 <= crop.y as f32 + EPS)
+        || (crop.y + crop.height < img_h && bbox.y2 >= (crop.y + crop.height) as f32 - EPS)
 }
 
 struct WbfCluster {
@@ -507,19 +461,6 @@ pub fn fuse_tta_views_with_crops(
     Ok(out)
 }
 
-fn crop_image(image: &Image, rect: TtaCropRect) -> Image {
-    let row_bytes = rect.width as usize * 3;
-    let mut data = vec![0u8; row_bytes * rect.height as usize];
-    let src_stride = image.stride();
-    let x_off = rect.x as usize * 3;
-    for row in 0..rect.height as usize {
-        let src_start = (rect.y as usize + row) * src_stride + x_off;
-        let dst_start = row * row_bytes;
-        data[dst_start..dst_start + row_bytes].copy_from_slice(&image.data[src_start..src_start + row_bytes]);
-    }
-    Image { width: rect.width, height: rect.height, data }
-}
-
 fn build_flipped_nms<'a>(nms: &'a NmsConfig, flip_class_map: Option<&[u32]>) -> Cow<'a, NmsConfig> {
     let Some(map) = flip_class_map else {
         return Cow::Borrowed(nms);
@@ -607,8 +548,14 @@ pub fn detect_image_tta<M: OmniModel>(
 
     for &rect in &crop_rects {
         let is_zoomed_with_full = has_full_view && rect != full_rect;
-        let cropped: Cow<'_, Image> =
-            if rect == full_rect { Cow::Borrowed(image) } else { Cow::Owned(crop_image(image, rect)) };
+        let cropped: Cow<'_, Image> = if rect == full_rect {
+            Cow::Borrowed(image)
+        } else {
+            Cow::Owned(crop_tile(
+                image,
+                TileRect { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+            )?)
+        };
         let view_img: Cow<'_, Image> = if [cropped.width, cropped.height] == model_size {
             cropped
         } else {

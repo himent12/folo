@@ -11,21 +11,16 @@ use crate::codec::{
 use crate::error::{Result, WorldError, check_divisible_hw, check_pos_usize};
 use crate::vae::WorldVae;
 
-/// One training episode pre-encoded into contiguous host `f32` latents plus transitions.
-#[derive(Debug, Clone)]
-pub struct CachedLatentEpisode {
-    /// Stable episode identifier from the source [`WorldDataset`].
-    pub id: String,
-    /// Number of frames `N >= 2` in this episode.
-    pub num_frames: usize,
-    /// Original episode `[width, height]` before resizing to the VAE input resolution.
-    pub orig_size: [u32; 2],
-    /// Contiguous `[N, C_z, H_z, W_z]` scaled latents produced by [`WorldVae::encode`].
-    pub latents: Vec<f32>,
-    /// Optional horizontally flipped `[N, C_z, H_z, W_z]` scaled latents pre-encoded when `flip_lr > 0`.
-    pub latents_flipped: Option<Vec<f32>>,
-    /// Episode transitions (`N - 1` steps: actions, optional rewards, optional dones).
-    pub transitions: EpisodeTransitions,
+folo_data::data_structs! {
+    /// One training episode pre-encoded into contiguous host `f32` latents plus transitions.
+    @plain Debug, Clone CachedLatentEpisode {
+        pub id: String => "Stable episode identifier from the source [`WorldDataset`].",
+        pub num_frames: usize => "Number of frames `N >= 2` in this episode.",
+        pub orig_size: [u32; 2] => "Original episode `[width, height]` before resizing to the VAE input resolution.",
+        pub latents: Vec<f32> => "Contiguous `[N, C_z, H_z, W_z]` scaled latents produced by [`WorldVae::encode`].",
+        pub latents_flipped: Option<Vec<f32>> => "Optional horizontally flipped `[N, C_z, H_z, W_z]` scaled latents pre-encoded when `flip_lr > 0`.",
+        pub transitions: EpisodeTransitions => "Episode transitions (`N - 1` steps: actions, optional rewards, optional dones).",
+    }
 }
 
 impl CachedLatentEpisode {
@@ -176,14 +171,19 @@ impl LatentEpisodeCache {
         })
     }
 
-    /// Number of pre-encoded episodes in the cache.
-    pub fn len(&self) -> usize {
-        self.episodes.len()
-    }
-
-    /// True if the cache holds zero episodes.
-    pub fn is_empty(&self) -> bool {
-        self.episodes.is_empty()
+    crate::error::pub_accessors! {
+        call len => episodes.len() -> usize = "Number of pre-encoded episodes in the cache.";
+        call is_empty => episodes.is_empty() -> bool = "True if the cache holds zero episodes.";
+        const latent_channels(&self) -> usize => self.latent_channels => "Latent channel count `C_z`.";
+        const latent_hw(&self) -> [usize; 2] => self.latent_hw => "Latent spatial resolution `[H_z, W_z]`.";
+        const image_size(&self) -> [u32; 2] => self.image_size => "Source RGB `[width, height]` passed to [`WorldVae::encode`].";
+        const downsample(&self) -> usize => self.downsample => "Spatial downsampling factor of the [`WorldVae`] used to build this cache.";
+        const latent_scale(&self) -> f32 => self.latent_scale => "Latent scaling factor of the [`WorldVae`] used to build this cache.";
+        const vae_dtype(&self) -> DType => self.vae_dtype => "Weight dtype of the [`WorldVae`] used to encode this cache.";
+        const vae_fingerprint(&self) -> u64 => self.vae_fingerprint => "Deterministic 64-bit fingerprint of the [`WorldVae`] config and weights used to build this cache.";
+        const has_rewards(&self) -> bool => self.has_rewards => "Whether cached episodes include reward targets.";
+        const has_dones(&self) -> bool => self.has_dones => "Whether cached episodes include terminal (`done`) flags.";
+        ref action_space => action_space: ActionSpace = "Action space shared by all cached episodes.";
     }
 
     /// Total number of cached latent frames across all episodes.
@@ -191,59 +191,9 @@ impl LatentEpisodeCache {
         self.episodes.iter().map(|e| e.num_frames).sum()
     }
 
-    /// Latent channel count `C_z`.
-    pub const fn latent_channels(&self) -> usize {
-        self.latent_channels
-    }
-
-    /// Latent spatial resolution `[H_z, W_z]`.
-    pub const fn latent_hw(&self) -> [usize; 2] {
-        self.latent_hw
-    }
-
-    /// Source RGB `[width, height]` passed to [`WorldVae::encode`].
-    pub const fn image_size(&self) -> [u32; 2] {
-        self.image_size
-    }
-
-    /// Spatial downsampling factor of the [`WorldVae`] used to build this cache.
-    pub const fn downsample(&self) -> usize {
-        self.downsample
-    }
-
-    /// Latent scaling factor of the [`WorldVae`] used to build this cache.
-    pub const fn latent_scale(&self) -> f32 {
-        self.latent_scale
-    }
-
-    /// Weight dtype of the [`WorldVae`] used to encode this cache.
-    pub const fn vae_dtype(&self) -> DType {
-        self.vae_dtype
-    }
-
-    /// Deterministic 64-bit fingerprint of the [`WorldVae`] config and weights used to build this cache.
-    pub const fn vae_fingerprint(&self) -> u64 {
-        self.vae_fingerprint
-    }
-
     /// True if horizontally flipped latent frames were also pre-encoded.
     pub fn has_flipped(&self) -> bool {
         self.episodes.first().is_some_and(|e| e.latents_flipped.is_some())
-    }
-
-    /// Whether cached episodes include reward targets.
-    pub const fn has_rewards(&self) -> bool {
-        self.has_rewards
-    }
-
-    /// Whether cached episodes include terminal (`done`) flags.
-    pub const fn has_dones(&self) -> bool {
-        self.has_dones
-    }
-
-    /// Action space shared by all cached episodes.
-    pub fn action_space(&self) -> &ActionSpace {
-        &self.action_space
     }
 
     /// Number of `f32` elements per latent frame (`C_z * H_z * W_z`).

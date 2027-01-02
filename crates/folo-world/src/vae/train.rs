@@ -14,7 +14,6 @@ use folo_data::world::{ResizeMode, WorldDataset, WorldRamCache};
 use folo_nn::amp::GradScaler;
 use folo_nn::optim::{AdamW, GradAccumulator, Optimizer};
 use folo_nn::{LrSchedule, ModelEma, Module};
-use serde::{Deserialize, Serialize};
 
 use super::augment::augment_vae_pair;
 pub use super::config::WorldVaeTrainConfig;
@@ -88,21 +87,29 @@ fn calibration_merges_batch_moments_before_rounding_the_scale() {
     assert_eq!(stats.estimate(), ScaleEstimate::Calibrated(1.0));
 }
 
-/// Per-epoch progress summary emitted by [`WorldVaeTrainer`] when an event callback is registered.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct WorldVaeEpochEvent {
-    /// 1-based completed epoch index.
-    pub epoch: u32,
-    /// Total configured epochs for this run.
-    pub epochs: u32,
-    /// Mean total training loss across the epoch, or `None` when non-finite.
-    pub train_loss: Option<f32>,
-    /// Mean training reconstruction PSNR (dB) across the epoch, or `None` when non-finite.
-    pub train_psnr: Option<f32>,
-    /// Finite validation reconstruction PSNR (dB), if validation ran on this epoch.
-    pub val_psnr: Option<f32>,
-    /// Wall-clock duration of the epoch (including validation and checkpointing) in seconds.
-    pub duration_s: f64,
+folo_data::data_structs! {
+    /// Per-epoch progress summary emitted by [`WorldVaeTrainer`] when an event callback is registered.
+    WorldVaeEpochEvent {
+        pub epoch: u32 => "1-based completed epoch index.",
+        pub epochs: u32 => "Total configured epochs for this run.",
+        pub train_loss: Option<f32> => "Mean total training loss across the epoch, or `None` when non-finite.",
+        pub train_psnr: Option<f32> => "Mean training reconstruction PSNR (dB) across the epoch, or `None` when non-finite.",
+        pub val_psnr: Option<f32> => "Finite validation reconstruction PSNR (dB), if validation ran on this epoch.",
+        pub duration_s: f64 => "Wall-clock duration of the epoch (including validation and checkpointing) in seconds.",
+    }
+    /// Summary returned when [`WorldVaeTrainer::train`] completes or stops cleanly.
+    @plain Debug, Clone WorldVaeTrainSummary {
+        pub epochs_completed: u32 => "Total completed epochs.",
+        pub steps_completed: u64 => "Total completed optimiser steps.",
+        pub initial_train_loss: f32 => "Mean total training loss of epoch 1.",
+        pub final_train_loss: f32 => "Mean total training loss of the final epoch.",
+        pub initial_train_psnr: f32 => "Mean training reconstruction PSNR (dB) of epoch 1.",
+        pub final_train_psnr: f32 => "Mean training reconstruction PSNR (dB) of the final epoch.",
+        pub best_val_psnr: Option<f32> => "Best finite validation reconstruction PSNR (dB) observed, if validation ran.",
+        pub best_epoch: Option<u32> => "1-based epoch achieving the best checkpoint (by finite validation PSNR once validation has run, or by lowest training loss before the first validation epoch).",
+        pub latent_scale: f32 => "Final `latent_scale` (`z_scaled = mu * latent_scale`) of the trained model (calibrated over training frames when `cfg.calibrate_latent_scale` is enabled, matching `vae_best.folo` when saved, otherwise the EMA or live model).",
+        pub stopped: bool => "True if training terminated early via the stop flag.",
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -110,34 +117,6 @@ enum ScaleEstimate {
     Calibrated(f32),
     Unchanged,
     Stopped,
-}
-
-/// Summary returned when [`WorldVaeTrainer::train`] completes or stops cleanly.
-#[derive(Debug, Clone)]
-pub struct WorldVaeTrainSummary {
-    /// Total completed epochs.
-    pub epochs_completed: u32,
-    /// Total completed optimiser steps.
-    pub steps_completed: u64,
-    /// Mean total training loss of epoch 1.
-    pub initial_train_loss: f32,
-    /// Mean total training loss of the final epoch.
-    pub final_train_loss: f32,
-    /// Mean training reconstruction PSNR (dB) of epoch 1.
-    pub initial_train_psnr: f32,
-    /// Mean training reconstruction PSNR (dB) of the final epoch.
-    pub final_train_psnr: f32,
-    /// Best finite validation reconstruction PSNR (dB) observed, if validation ran.
-    pub best_val_psnr: Option<f32>,
-    /// 1-based epoch achieving the best checkpoint (by finite validation PSNR once validation has run,
-    /// or by lowest training loss before the first validation epoch).
-    pub best_epoch: Option<u32>,
-    /// Final `latent_scale` (`z_scaled = mu * latent_scale`) of the trained model (calibrated over
-    /// training frames when `cfg.calibrate_latent_scale` is enabled, matching `vae_best.folo` when
-    /// saved, otherwise the EMA or live model).
-    pub latent_scale: f32,
-    /// True if training terminated early via the stop flag.
-    pub stopped: bool,
 }
 
 type VaeEventCallback = Box<dyn FnMut(WorldVaeEpochEvent) + Send>;

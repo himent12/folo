@@ -187,10 +187,8 @@ impl SurpriseTracker {
     }
 
     pub_accessors! {
-        /// Current per-level EMA observation neck norms `[ema_p3, ema_p4, ema_p5]`, if seeded.
-        copy ema_obs_norm => ema_obs_norm: Option<[f32; 3]>;
-        /// Current EMA RGB frame luminance energy, if seeded.
-        copy ema_frame_energy => ema_frame_energy: Option<f32>;
+        copy ema_obs_norm => ema_obs_norm: Option<[f32; 3]> = "Current per-level EMA observation neck norms `[ema_p3, ema_p4, ema_p5]`, if seeded.";
+        copy ema_frame_energy => ema_frame_energy: Option<f32> = "Current EMA RGB frame luminance energy, if seeded.";
     }
 
     /// Directly seed EMA baselines from known clean observation norms and optional frame energy.

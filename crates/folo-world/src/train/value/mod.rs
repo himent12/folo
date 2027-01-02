@@ -9,7 +9,6 @@ mod trainer;
 
 use folo_core::Device;
 use folo_data::world::DoneFlag;
-use serde::{Deserialize, Serialize};
 
 use crate::error::{
     Result, WorldError, check_all_finite_f32, check_finite_nonneg_f32, check_finite_pos_f32,
@@ -111,86 +110,36 @@ pub fn compute_lambda_returns(
     Ok(returns)
 }
 
-/// Learning-rate schedule for [`ValueHeadTrainer`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ValueHeadLrSchedule {
-    /// Cosine annealing from `lr` down to `lr * lrf`.
-    #[default]
-    Cosine,
-    /// Constant learning rate `lr` across every optimizer step.
-    Constant,
+folo_data::data_enums! {
+    /// Learning-rate schedule for [`ValueHeadTrainer`].
+    #[serde(rename_all = "snake_case")]
+    [Default] ValueHeadLrSchedule {
+        #[default] Cosine => "Cosine annealing from `lr` down to `lr * lrf`.",
+        Constant => "Constant learning rate `lr` across every optimizer step.",
+    }
 }
 
-/// Configuration for [`ValueHeadTrainer`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ValueHeadTrainConfig {
-    /// Architecture and [`crate::SymlogTwoHot`] configuration for [`crate::WorldValueHead`].
-    pub model: WorldValueHeadConfig,
-    /// Target RGB `[width, height]` when decoding episodes from a [`folo_data::world::WorldDataset`].
-    pub image_size: [u32; 2],
-    /// Number of training epochs (`>= 1`).
-    pub epochs: usize,
-    /// Transition minibatch size (`>= 1`).
-    pub batch_size: usize,
-    /// Discount factor `gamma` in `[0.0, 1.0]` (default `0.99`).
-    pub gamma: f32,
-    /// TD(λ) trace parameter `lambda` in `[0.0, 1.0]` (default `0.95`).
-    pub lambda: f32,
-    /// Slow EMA target network decay updated every optimizer step (`in [0.0, 1.0]`, default `0.98`).
-    pub target_ema_decay: f32,
-    /// AdamW learning rate (`> 0.0`, default `3e-4`).
-    pub lr: f32,
-    /// Final LR multiplier for [`ValueHeadLrSchedule::Cosine`] in `(0.0, 1.0]` (default `0.1`).
-    pub lrf: f32,
-    /// Learning-rate schedule (`Cosine` or `Constant`).
-    pub lr_schedule: ValueHeadLrSchedule,
-    /// AdamW decoupled weight decay (`>= 0.0`, default `1e-4`).
-    pub weight_decay: f32,
-    /// Global gradient-norm clip threshold (`> 0.0`, default `10.0`).
-    pub grad_clip: f32,
-    /// Enable `F16` automatic mixed precision with [`folo_nn::amp::GradScaler`] (two-hot loss &
-    /// decode always stay in `F32`).
-    pub amp: bool,
-    /// Deterministic RNG seed for initialisation and epoch transition shuffling.
-    pub seed: u64,
-    /// Execution device (`Device::Cpu` or GPU).
-    #[serde(skip)]
-    pub device: Device,
-    /// Chunk size used when pre-encoding episodes through an optional [`crate::SpatialCodec`].
-    pub encode_batch_size: usize,
-    /// Number of stacked frames `L >= 1` per state (`model.in_channels == C_z * context_len`,
-    /// default `1`).
-    ///
-    /// When planning with [`crate::ValueBootstrappedScorer`], `context_len` must be `<=` the world
-    /// model's `context_len` (trailing `context_len` post-step context frames are sliced directly on
-    /// device; direct `BranchScorer::score_step` calls without post-step context require
-    /// `context_len == 1`).
-    pub context_len: usize,
-}
-
-impl Default for ValueHeadTrainConfig {
-    fn default() -> Self {
-        Self {
-            model: WorldValueHeadConfig::default(),
-            image_size: [64, 64],
-            epochs: 20,
-            batch_size: 64,
-            gamma: 0.99,
-            lambda: 0.95,
-            target_ema_decay: DEFAULT_VALUE_TARGET_EMA_DECAY,
-            lr: 3e-4,
-            lrf: 0.1,
-            lr_schedule: ValueHeadLrSchedule::Cosine,
-            weight_decay: 1e-4,
-            grad_clip: 10.0,
-            amp: false,
-            seed: 0,
-            device: Device::Cpu,
-            encode_batch_size: 32,
-            context_len: 1,
-        }
+folo_data::data_structs! {
+    /// Configuration for [`ValueHeadTrainer`].
+    #[serde(default)]
+    @default ValueHeadTrainConfig {
+        pub model: WorldValueHeadConfig = WorldValueHeadConfig::default() => "Architecture and [`crate::SymlogTwoHot`] configuration for [`crate::WorldValueHead`].",
+        pub image_size: [u32; 2] = [64, 64] => "Target RGB `[width, height]` when decoding episodes from a [`folo_data::world::WorldDataset`].",
+        pub epochs: usize = 20 => "Number of training epochs (`>= 1`).",
+        pub batch_size: usize = 64 => "Transition minibatch size (`>= 1`).",
+        pub gamma: f32 = 0.99 => "Discount factor `gamma` in `[0.0, 1.0]` (default `0.99`).",
+        pub lambda: f32 = 0.95 => "TD(λ) trace parameter `lambda` in `[0.0, 1.0]` (default `0.95`).",
+        pub target_ema_decay: f32 = DEFAULT_VALUE_TARGET_EMA_DECAY => "Slow EMA target network decay updated every optimizer step (`in [0.0, 1.0]`, default `0.98`).",
+        pub lr: f32 = 3e-4 => "AdamW learning rate (`> 0.0`, default `3e-4`).",
+        pub lrf: f32 = 0.1 => "Final LR multiplier for [`ValueHeadLrSchedule::Cosine`] in `(0.0, 1.0]` (default `0.1`).",
+        pub lr_schedule: ValueHeadLrSchedule = ValueHeadLrSchedule::Cosine => "Learning-rate schedule (`Cosine` or `Constant`).",
+        pub weight_decay: f32 = 1e-4 => "AdamW decoupled weight decay (`>= 0.0`, default `1e-4`).",
+        pub grad_clip: f32 = 10.0 => "Global gradient-norm clip threshold (`> 0.0`, default `10.0`).",
+        pub amp: bool = false => "Enable `F16` automatic mixed precision with [`folo_nn::amp::GradScaler`] (two-hot loss & decode always stay in `F32`).",
+        pub seed: u64 = 0 => "Deterministic RNG seed for initialisation and epoch transition shuffling.",
+        #[serde(skip)] pub device: Device = Device::Cpu => "Execution device (`Device::Cpu` or GPU).",
+        pub encode_batch_size: usize = 32 => "Chunk size used when pre-encoding episodes through an optional [`crate::SpatialCodec`].",
+        pub context_len: usize = 1 => "Number of stacked frames `L >= 1` per state (`model.in_channels == C_z * context_len`, default `1`). When planning with [`crate::ValueBootstrappedScorer`], `context_len` must be `<=` the world model's `context_len` (trailing `context_len` post-step context frames are sliced directly on device; direct `BranchScorer::score_step` calls without post-step context require `context_len == 1`).",
     }
 }
 
@@ -245,20 +194,13 @@ impl ValueHeadTrainConfig {
 }
 
 impl_with_setters!(ValueHeadTrainConfig {
-    /// Set the training device.
-    with_device(device: Device) => device,
-    /// Set the number of epochs.
-    with_epochs(epochs: usize) => epochs,
-    /// Set the minibatch size.
-    with_batch_size(batch_size: usize) => batch_size,
-    /// Set the slow target EMA decay (`0.98` by default).
-    with_target_ema_decay(decay: f32) => target_ema_decay,
-    /// Enable or disable `F16` AMP + `GradScaler`.
-    with_amp(amp: bool) => amp,
-    /// Set the deterministic seed.
-    with_seed(seed: u64) => seed,
-    /// Set the number of stacked frames `L >= 1` per input state.
-    with_context_len(context_len: usize) => context_len,
+    with_device(device: Device) => device: "Set the training device.",
+    with_epochs(epochs: usize) => epochs: "Set the number of epochs.",
+    with_batch_size(batch_size: usize) => batch_size: "Set the minibatch size.",
+    with_target_ema_decay(decay: f32) => target_ema_decay: "Set the slow target EMA decay (`0.98` by default).",
+    with_amp(amp: bool) => amp: "Enable or disable `F16` AMP + `GradScaler`.",
+    with_seed(seed: u64) => seed: "Set the deterministic seed.",
+    with_context_len(context_len: usize) => context_len: "Set the number of stacked frames `L >= 1` per input state.",
 });
 
 /// One pre-encoded episode of latent (or pixel) frames plus transitions for [`ValueHeadTrainer`].
@@ -336,22 +278,15 @@ pub(super) fn extract_value_transitions(
     Ok((rewards, dones))
 }
 
-/// Metrics summary returned by [`ValueHeadTrainer::train`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ValueHeadTrainReport {
-    /// Per-epoch mean two-hot cross-entropy loss across finite training minibatches (`NaN` if all
-    /// minibatches in an epoch were non-finite and skipped).
-    pub epoch_losses: Vec<f32>,
-    /// Total completed optimizer steps.
-    pub steps_completed: u64,
-    /// Final dataset-wide two-hot cross-entropy against the final TD(λ) targets.
-    pub final_twohot_ce: f32,
-    /// Final value-space MSE `mean((V(s) - G^lambda)^2)` against the final TD(λ) targets.
-    pub final_mse: f32,
-    /// Final value-space MAE `mean(|V(s) - G^lambda|)` against the final TD(λ) targets.
-    pub final_mae: f32,
-    /// Mean predicted scalar value `mean(V(s))` across dataset states.
-    pub mean_predicted_value: f32,
-    /// Mean final TD(λ) target return `mean(G^lambda)` across dataset states.
-    pub mean_target_value: f32,
+folo_data::data_structs! {
+    /// Metrics summary returned by [`ValueHeadTrainer::train`].
+    ValueHeadTrainReport {
+        pub epoch_losses: Vec<f32> => "Per-epoch mean two-hot cross-entropy loss across finite training minibatches (`NaN` if all minibatches in an epoch were non-finite and skipped).",
+        pub steps_completed: u64 => "Total completed optimizer steps.",
+        pub final_twohot_ce: f32 => "Final dataset-wide two-hot cross-entropy against the final TD(λ) targets.",
+        pub final_mse: f32 => "Final value-space MSE `mean((V(s) - G^lambda)^2)` against the final TD(λ) targets.",
+        pub final_mae: f32 => "Final value-space MAE `mean(|V(s) - G^lambda|)` against the final TD(λ) targets.",
+        pub mean_predicted_value: f32 => "Mean predicted scalar value `mean(V(s))` across dataset states.",
+        pub mean_target_value: f32 => "Mean final TD(λ) target return `mean(G^lambda)` across dataset states.",
+    }
 }

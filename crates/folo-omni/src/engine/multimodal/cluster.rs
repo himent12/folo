@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use folo_data::Image;
 use folo_vision::nms::Detection;
-use serde::{Deserialize, Serialize};
 
 /// Clean `-0.0` to `+0.0` for canonical deterministic outputs.
 #[inline]
@@ -13,80 +12,47 @@ fn clean_f64(v: f64) -> f64 {
     if v == 0.0 { 0.0 } else { v }
 }
 
-/// One predicted step along a single sampled future trajectory.
-#[derive(Debug, Clone)]
-pub struct FutureStepSample {
-    /// 1-based future horizon offset (`1..=H`).
-    pub horizon: usize,
-    /// Decoded pixel-space object detections for this branch at this horizon.
-    pub detections: Vec<Detection>,
-    /// Predicted scalar reward at this horizon (if the model has a reward/done head).
-    pub reward: Option<f32>,
-    /// Predicted termination probability `P(terminated)` in `[0.0, 1.0]` (if enabled).
-    pub done_prob: Option<f32>,
-    /// Optional decoded RGB frame (populated only when `MultiFutureConfig::decode_frames == true`).
-    pub frame: Option<Image>,
-}
-
-/// One complete `H`-step future rollout sampled from an initial noise realization `z0`.
-#[derive(Debug, Clone)]
-pub struct FutureBranch {
-    /// 0-based branch index (`0..K`).
-    pub branch_id: usize,
-    /// Chronological future steps (`len == H`).
-    pub steps: Vec<FutureStepSample>,
-}
-
-/// A clustered plausible outcome mode produced by deterministic medoid clustering over `K` futures.
-#[derive(Debug, Clone)]
-pub struct OutcomeMode {
-    /// 0-based mode index sorted by descending [`Self::probability`] (tie-broken by ascending
-    /// [`Self::medoid_branch`]).
-    pub mode_id: usize,
-    /// Empirical probability `member_branches.len() as f64 / K as f64` in `(0.0, 1.0]`.
-    pub probability: f64,
-    /// Branch index of the deterministic cluster medoid minimizing sum of intra-cluster distances.
-    pub medoid_branch: usize,
-    /// Sorted branch indices assigned to this mode (`0..K`).
-    pub member_branches: Vec<usize>,
-    /// Mean normalized trajectory distance from cluster members to the medoid (`0.0` for singletons).
-    pub intra_mode_spread: f64,
-    /// Representative medoid trajectory steps (`branches[medoid_branch].steps`).
-    pub steps: Vec<FutureStepSample>,
-}
-
-/// Per-class ensemble agreement statistics at a single future horizon.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ClassHorizonConsensus {
-    /// Object class identifier.
-    pub class_id: u32,
-    /// Fraction of the `K` branches detecting at least one instance of `class_id` in `[0.0, 1.0]`.
-    pub presence_prob: f64,
-    /// Mean normalized centroid `[cx, cy]` in `[0.0, 1.0]^2` across branches where `class_id` is present.
-    pub mean_centroid: [f64; 2],
-    /// Population standard deviation `[std_x, std_y]` of normalized centroids across present branches.
-    pub centroid_std: [f64; 2],
-    /// RMS radial spread `sqrt(var_x + var_y)` of normalized centroids across present branches.
-    pub centroid_spread: f64,
-}
-
-/// Ensemble consensus and uncertainty summary at a single future horizon `h = 1..=H`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct HorizonConsensus {
-    /// 1-based future horizon offset (`1..=H`).
-    pub horizon: usize,
-    /// Per-class presence probability and centroid uncertainty, sorted by ascending `class_id`.
-    pub classes: Vec<ClassHorizonConsensus>,
-    /// Ensemble mean predicted reward at this horizon (if reward head is present).
-    pub reward_mean: Option<f64>,
-    /// Ensemble population standard deviation of predicted reward at this horizon.
-    pub reward_std: Option<f64>,
-    /// Ensemble mean predicted termination probability at this horizon (if done head is present).
-    pub done_prob_mean: Option<f64>,
-    /// Ensemble population standard deviation of predicted termination probability at this horizon.
-    pub done_prob_std: Option<f64>,
-    /// RMS per-element latent spread across the `K` branches (`0.0` when `K <= 1`).
-    pub latent_spread: f64,
+folo_data::data_structs! {
+    /// One predicted step along a single sampled future trajectory.
+    @plain Debug, Clone FutureStepSample {
+        pub horizon: usize => "1-based future horizon offset (`1..=H`).",
+        pub detections: Vec<Detection> => "Decoded pixel-space object detections for this branch at this horizon.",
+        pub reward: Option<f32> => "Predicted scalar reward at this horizon (if the model has a reward/done head).",
+        pub done_prob: Option<f32> => "Predicted termination probability `P(terminated)` in `[0.0, 1.0]` (if enabled).",
+        pub frame: Option<Image> => "Optional decoded RGB frame (populated only when `MultiFutureConfig::decode_frames == true`).",
+    }
+    /// One complete `H`-step future rollout sampled from an initial noise realization `z0`.
+    @plain Debug, Clone FutureBranch {
+        pub branch_id: usize => "0-based branch index (`0..K`).",
+        pub steps: Vec<FutureStepSample> => "Chronological future steps (`len == H`).",
+    }
+    /// A clustered plausible outcome mode produced by deterministic medoid clustering over `K` futures.
+    @plain Debug, Clone OutcomeMode {
+        pub mode_id: usize => "0-based mode index sorted by descending [`Self::probability`] (tie-broken by ascending [`Self::medoid_branch`]).",
+        pub probability: f64 => "Empirical probability `member_branches.len() as f64 / K as f64` in `(0.0, 1.0]`.",
+        pub medoid_branch: usize => "Branch index of the deterministic cluster medoid minimizing sum of intra-cluster distances.",
+        pub member_branches: Vec<usize> => "Sorted branch indices assigned to this mode (`0..K`).",
+        pub intra_mode_spread: f64 => "Mean normalized trajectory distance from cluster members to the medoid (`0.0` for singletons).",
+        pub steps: Vec<FutureStepSample> => "Representative medoid trajectory steps (`branches[medoid_branch].steps`).",
+    }
+    /// Per-class ensemble agreement statistics at a single future horizon.
+    ClassHorizonConsensus {
+        pub class_id: u32 => "Object class identifier.",
+        pub presence_prob: f64 => "Fraction of the `K` branches detecting at least one instance of `class_id` in `[0.0, 1.0]`.",
+        pub mean_centroid: [f64; 2] => "Mean normalized centroid `[cx, cy]` in `[0.0, 1.0]^2` across branches where `class_id` is present.",
+        pub centroid_std: [f64; 2] => "Population standard deviation `[std_x, std_y]` of normalized centroids across present branches.",
+        pub centroid_spread: f64 => "RMS radial spread `sqrt(var_x + var_y)` of normalized centroids across present branches.",
+    }
+    /// Ensemble consensus and uncertainty summary at a single future horizon `h = 1..=H`.
+    HorizonConsensus {
+        pub horizon: usize => "1-based future horizon offset (`1..=H`).",
+        pub classes: Vec<ClassHorizonConsensus> => "Per-class presence probability and centroid uncertainty, sorted by ascending `class_id`.",
+        pub reward_mean: Option<f64> => "Ensemble mean predicted reward at this horizon (if reward head is present).",
+        pub reward_std: Option<f64> => "Ensemble population standard deviation of predicted reward at this horizon.",
+        pub done_prob_mean: Option<f64> => "Ensemble mean predicted termination probability at this horizon (if done head is present).",
+        pub done_prob_std: Option<f64> => "Ensemble population standard deviation of predicted termination probability at this horizon.",
+        pub latent_spread: f64 => "RMS per-element latent spread across the `K` branches (`0.0` when `K <= 1`).",
+    }
 }
 
 #[inline]

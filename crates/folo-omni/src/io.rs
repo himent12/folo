@@ -11,7 +11,6 @@ use folo_nn::io::safetensors::{Container, TensorInfo};
 use folo_nn::io::{CustomMetadata, FileKind, FileMetadata, FoloFile, TaskKind};
 use folo_world::io::{build_custom_metadata, write_module_to_bytes};
 use folo_world::{OdeSolver, WorldActionConfig};
-use serde::{Deserialize, Serialize};
 
 use crate::config::{MAX_BRIDGE_LOOPS, OmniModelConfig};
 use crate::error::{OmniError, Result, ensure_omni};
@@ -36,27 +35,17 @@ const fn default_denoise_steps() -> usize {
     4
 }
 
-/// Metadata stored inside `folo.config` of a `folo.task = "omni"` `.folo` file.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct OmniWeightsMeta {
-    /// Always [`OMNI_FAMILY`] (`"folo-omni"`).
-    pub family: String,
-    /// Schema revision ([`OMNI_FORMAT_SPEC`] = `1`).
-    pub spec: u32,
-    /// Complete [`FoloOmniModel`] architecture configuration.
-    pub model: OmniModelConfig,
-    /// Default ODE solver used for world rollouts and forecasting.
-    #[serde(default)]
-    pub default_solver: OdeSolver,
-    /// Default ODE denoising steps per frame.
-    #[serde(default = "default_denoise_steps")]
-    pub default_denoise_steps: usize,
-    /// Optional human-readable action space (discrete names / continuous bounds).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub action_space: Option<ActionSpace>,
-    /// Optional post-hoc confidence, horizon-decay, conformal, and OOD calibration parameters.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub calibration: Option<OmniCalibration>,
+folo_data::data_structs! {
+    /// Metadata stored inside `folo.config` of a `folo.task = "omni"` `.folo` file.
+    OmniWeightsMeta {
+        pub family: String => "Always [`OMNI_FAMILY`] (`\"folo-omni\"`).",
+        pub spec: u32 => "Schema revision ([`OMNI_FORMAT_SPEC`] = `1`).",
+        pub model: OmniModelConfig => "Complete [`FoloOmniModel`] architecture configuration.",
+        @def pub default_solver: OdeSolver => "Default ODE solver used for world rollouts and forecasting.",
+        @def("default_denoise_steps") pub default_denoise_steps: usize => "Default ODE denoising steps per frame.",
+        @opt pub action_space: Option<ActionSpace> => "Optional human-readable action space (discrete names / continuous bounds).",
+        @opt pub calibration: Option<OmniCalibration> => "Optional post-hoc confidence, horizon-decay, conformal, and OOD calibration parameters.",
+    }
 }
 
 impl OmniWeightsMeta {

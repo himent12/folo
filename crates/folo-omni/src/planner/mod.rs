@@ -26,7 +26,6 @@ use folo_data::{Image, mix_seed};
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use folo_vision::nms::NmsConfig;
 use folo_world::{BatchedNoiseMode, PlanResult, PlannerConfig, PlannerKind, SampleConfig, WorldValueHead};
-use serde::{Deserialize, Serialize};
 
 use crate::engine::helpers::check_wasm_gpu_readback;
 use crate::engine::{
@@ -49,112 +48,38 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
-/// Extended output of one risk-averse [`OmniPlanner`] call, pairing [`PlanResult`] with epistemic
-/// uncertainty diagnostics and reliability gating.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct OmniPlanReport {
-    /// Underlying MPC plan (`best_action`, `action_sequence`, `expected_return`, `survival_prob`,
-    /// `branches_evaluated`, `imagined_steps`).
-    pub plan: PlanResult,
-    /// Epistemic terminal critic ensemble standard deviation `std_k(V_k(s_H))` of the chosen
-    /// trajectory when an [`OmniActorCritic`] ensemble is evaluated (`None` otherwise).
-    pub critic_std: Option<f32>,
-    /// Standard deviation of trajectory returns across `uncertainty_replicas > 1` independent flow
-    /// noise replicas for the chosen trajectory (`None` when `uncertainty_replicas == 1`).
-    pub flow_return_std: Option<f32>,
-    /// Mean per-step horizon reliability `mean_{h=1..=H*R} exp(-horizon_reliability_decay * h)`
-    /// in `(0.0, 1.0]` (`1.0` when `horizon_reliability_decay == 0.0`).
-    pub mean_horizon_reliability: f32,
-    /// `true` unless `max_plan_uncertainty` is `Some(limit)` and either `critic_std` or
-    /// `flow_return_std` exceeds `limit`.
-    pub reliable: bool,
-}
-
-/// Configuration for [`OmniPlanner`]: wraps [`folo_world::PlannerConfig`] with object-aware
-/// [`OmniPlanObjective`]s, detection decoding [`NmsConfig`] + `iou_alpha`, optional terminal
-/// value bootstrapping weight, TD-MPC2 policy-guided search weights, and risk-averse uncertainty
-/// controls.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct OmniPlannerConfig {
-    /// Underlying MPC search & trajectory accumulation settings (`Exhaustive`, `BeamSearch`,
-    /// `Cem`, `Mppi`, horizon, discount `gamma`, terminal_penalty, survival_weighting,
-    /// action_repeat, warm_start, noise_mode, etc.).
-    pub planner: PlannerConfig,
-    /// Object-aware and neural-reward objectives summed at every imagined transition.
-    pub objectives: Vec<OmniPlanObjective>,
-    /// Post-processing / NMS settings used when decoding imagined [`crate::FuturePyramid`] boxes.
-    pub nms: NmsConfig,
-    /// IoU score fusion exponent in `[0.0, 1.0]` used when decoding imagined detections.
-    pub iou_alpha: f32,
-    /// Multiplier applied to optional terminal [`WorldValueHead`] or [`OmniActorCritic`] critic
-    /// bootstrapping (`gamma^H * S_H * value_weight * V(s_H)`). Must be finite and `>= 0.0` (`0.0` disables).
-    pub value_weight: f32,
-    /// Fraction of `Cem` / `Mppi` candidate trajectories seeded by [`OmniActorCritic`]'s Actor
-    /// policy when attached (in `[0.0, 1.0]`, default `0.25`). Ignored when no actor-critic is attached.
-    pub policy_prior_fraction: f32,
-    /// Prior log-probability bonus weight (`policy_prior_weight * log_pi(a | s)`) used for
-    /// policy-guided [`PlannerKind::BeamSearch`] ranking when an [`OmniActorCritic`] is attached
-    /// (`>= 0.0`, default `0.15`).
-    pub policy_prior_weight: f32,
-    /// Opt-in fast multi-step imagination prior mode: switches [`BatchedOmniRolloutEngine`] to
-    /// [`BatchedPriorMode::FuturePyramidReuse`] on steps `h >= 1`, building Vision → World priors
-    /// directly from the preceding step's V-JEPA-aligned [`crate::FuturePyramid`] without re-running
-    /// `OmniPerceptionEncoder + OmniNeck` (default `false` for exact backward compatibility).
-    pub fast_future_prior: bool,
-    /// Opt-in fast RL state feature extraction: when an [`OmniActorCritic`] is attached, extracts
-    /// Actor features at rollout steps `h >= 1` (Policy-Guided `Cem`/`Mppi`/`BeamSearch`) and
-    /// terminal critic features `V(s_H)` directly from [`crate::FuturePyramid`] via
-    /// [`crate::extract_rl_features_from_future_mode`] (honoring `actor_critic.config().feature_mode`)
-    /// instead of re-encoding imagined frames through `OmniPerceptionEncoder + OmniNeck`
-    /// (default `false` for exact backward compatibility).
-    pub fast_future_rl_features: bool,
-    /// Terminal LCB epistemic uncertainty penalty weight (`-critic_uncertainty_beta * std_k(V_k(s_H))`)
-    /// applied to attached [`OmniActorCritic`] ensemble disagreement (`>= 0.0`, default `0.0`).
-    pub critic_uncertainty_beta: f32,
-    /// Multi-replica flow rollout LCB penalty weight (`mu_R - flow_uncertainty_beta * sigma_R`)
-    /// when `uncertainty_replicas > 1` (`>= 0.0`, default `0.0`).
-    pub flow_uncertainty_beta: f32,
-    /// Number of independent flow-noise replicas (`>= 1`, default `1`) evaluated per candidate
-    /// action sequence (Common Random Numbers within each replica, independent across replicas).
-    pub uncertainty_replicas: usize,
-    /// Exponential horizon reliability decay rate (`>= 0.0`, default `0.0`) discounting optimistic
-    /// object rewards (`Approach`, `AlignAxis`, `KeepVisible`) by `exp(-lambda * h)` while keeping
-    /// `Avoid` hazard penalties at full conservative strength.
-    pub horizon_reliability_decay: f32,
-    /// When `true`, weights optimistic object rewards (`Approach`, `AlignAxis`, `KeepVisible`) by
-    /// detection confidence (`det.score`) while keeping `Avoid` un-attenuated (default `false`).
-    pub confidence_weighted_objectives: bool,
-    /// Optional uncertainty threshold flagging [`OmniPlanReport::reliable`] as `false` whenever
-    /// `critic_std` or `flow_return_std` exceeds this bound (`>= 0.0`, default `None`).
-    pub max_plan_uncertainty: Option<f32>,
-    /// Opt-in Quasi-Monte-Carlo (Cranley-Patterson randomized prime-base Halton sequence with
-    /// Acklam inverse-normal mapping) for continuous `Cem` and `Mppi` action sampling
-    /// (default `false` for bit-exact backward compatibility).
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub qmc_sampling: bool,
-}
-
-impl Default for OmniPlannerConfig {
-    fn default() -> Self {
-        Self {
-            planner: PlannerConfig::default(),
-            objectives: vec![OmniPlanObjective::NeuralReward { weight: 1.0 }],
-            nms: NmsConfig::default(),
-            iou_alpha: DEFAULT_IOU_FUSION_ALPHA,
-            value_weight: 1.0,
-            policy_prior_fraction: 0.25,
-            policy_prior_weight: 0.15,
-            fast_future_prior: false,
-            fast_future_rl_features: false,
-            critic_uncertainty_beta: 0.0,
-            flow_uncertainty_beta: 0.0,
-            uncertainty_replicas: 1,
-            horizon_reliability_decay: 0.0,
-            confidence_weighted_objectives: false,
-            max_plan_uncertainty: None,
-            qmc_sampling: false,
-        }
+folo_data::data_structs! {
+    /// Extended output of one risk-averse [`OmniPlanner`] call, pairing [`PlanResult`] with epistemic
+    /// uncertainty diagnostics and reliability gating.
+    OmniPlanReport {
+        pub plan: PlanResult => "Underlying MPC plan (`best_action`, `action_sequence`, `expected_return`, `survival_prob`, `branches_evaluated`, `imagined_steps`).",
+        pub critic_std: Option<f32> => "Epistemic terminal critic ensemble standard deviation `std_k(V_k(s_H))` of the chosen trajectory when an [`OmniActorCritic`] ensemble is evaluated (`None` otherwise).",
+        pub flow_return_std: Option<f32> => "Standard deviation of trajectory returns across `uncertainty_replicas > 1` independent flow noise replicas for the chosen trajectory (`None` when `uncertainty_replicas == 1`).",
+        pub mean_horizon_reliability: f32 => "Mean per-step horizon reliability `mean_{h=1..=H*R} exp(-horizon_reliability_decay * h)` in `(0.0, 1.0]` (`1.0` when `horizon_reliability_decay == 0.0`).",
+        pub reliable: bool => "`true` unless `max_plan_uncertainty` is `Some(limit)` and either `critic_std` or `flow_return_std` exceeds `limit`.",
+    }
+    /// Configuration for [`OmniPlanner`]: wraps [`folo_world::PlannerConfig`] with object-aware
+    /// [`OmniPlanObjective`]s, detection decoding [`NmsConfig`] + `iou_alpha`, optional terminal
+    /// value bootstrapping weight, TD-MPC2 policy-guided search weights, and risk-averse uncertainty
+    /// controls.
+    #[serde(default)]
+    @default OmniPlannerConfig {
+        pub planner: PlannerConfig = PlannerConfig::default() => "Underlying MPC search & trajectory accumulation settings (`Exhaustive`, `BeamSearch`, `Cem`, `Mppi`, horizon, discount `gamma`, terminal_penalty, survival_weighting, action_repeat, warm_start, noise_mode, etc.).",
+        pub objectives: Vec<OmniPlanObjective> = vec![OmniPlanObjective::NeuralReward { weight: 1.0 }] => "Object-aware and neural-reward objectives summed at every imagined transition.",
+        pub nms: NmsConfig = NmsConfig::default() => "Post-processing / NMS settings used when decoding imagined [`crate::FuturePyramid`] boxes.",
+        pub iou_alpha: f32 = DEFAULT_IOU_FUSION_ALPHA => "IoU score fusion exponent in `[0.0, 1.0]` used when decoding imagined detections.",
+        pub value_weight: f32 = 1.0 => "Multiplier applied to optional terminal [`WorldValueHead`] or [`OmniActorCritic`] critic bootstrapping (`gamma^H * S_H * value_weight * V(s_H)`). Must be finite and `>= 0.0` (`0.0` disables).",
+        pub policy_prior_fraction: f32 = 0.25 => "Fraction of `Cem` / `Mppi` candidate trajectories seeded by [`OmniActorCritic`]'s Actor policy when attached (in `[0.0, 1.0]`, default `0.25`). Ignored when no actor-critic is attached.",
+        pub policy_prior_weight: f32 = 0.15 => "Prior log-probability bonus weight (`policy_prior_weight * log_pi(a | s)`) used for policy-guided [`PlannerKind::BeamSearch`] ranking when an [`OmniActorCritic`] is attached (`>= 0.0`, default `0.15`).",
+        pub fast_future_prior: bool = false => "Opt-in fast multi-step imagination prior mode: switches [`BatchedOmniRolloutEngine`] to [`BatchedPriorMode::FuturePyramidReuse`] on steps `h >= 1`, building Vision → World priors directly from the preceding step's V-JEPA-aligned [`crate::FuturePyramid`] without re-running `OmniPerceptionEncoder + OmniNeck` (default `false` for exact backward compatibility).",
+        pub fast_future_rl_features: bool = false => "Opt-in fast RL state feature extraction: when an [`OmniActorCritic`] is attached, extracts Actor features at rollout steps `h >= 1` (Policy-Guided `Cem`/`Mppi`/`BeamSearch`) and terminal critic features `V(s_H)` directly from [`crate::FuturePyramid`] via [`crate::extract_rl_features_from_future_mode`] (honoring `actor_critic.config().feature_mode`) instead of re-encoding imagined frames through `OmniPerceptionEncoder + OmniNeck` (default `false` for exact backward compatibility).",
+        pub critic_uncertainty_beta: f32 = 0.0 => "Terminal LCB epistemic uncertainty penalty weight (`-critic_uncertainty_beta * std_k(V_k(s_H))`) applied to attached [`OmniActorCritic`] ensemble disagreement (`>= 0.0`, default `0.0`).",
+        pub flow_uncertainty_beta: f32 = 0.0 => "Multi-replica flow rollout LCB penalty weight (`mu_R - flow_uncertainty_beta * sigma_R`) when `uncertainty_replicas > 1` (`>= 0.0`, default `0.0`).",
+        pub uncertainty_replicas: usize = 1 => "Number of independent flow-noise replicas (`>= 1`, default `1`) evaluated per candidate action sequence (Common Random Numbers within each replica, independent across replicas).",
+        pub horizon_reliability_decay: f32 = 0.0 => "Exponential horizon reliability decay rate (`>= 0.0`, default `0.0`) discounting optimistic object rewards (`Approach`, `AlignAxis`, `KeepVisible`) by `exp(-lambda * h)` while keeping `Avoid` hazard penalties at full conservative strength.",
+        pub confidence_weighted_objectives: bool = false => "When `true`, weights optimistic object rewards (`Approach`, `AlignAxis`, `KeepVisible`) by detection confidence (`det.score`) while keeping `Avoid` un-attenuated (default `false`).",
+        pub max_plan_uncertainty: Option<f32> = None => "Optional uncertainty threshold flagging [`OmniPlanReport::reliable`] as `false` whenever `critic_std` or `flow_return_std` exceeds this bound (`>= 0.0`, default `None`).",
+        #[serde(default, skip_serializing_if = "is_false")] pub qmc_sampling: bool = false => "Opt-in Quasi-Monte-Carlo (Cranley-Patterson randomized prime-base Halton sequence with Acklam inverse-normal mapping) for continuous `Cem` and `Mppi` action sampling (default `false` for bit-exact backward compatibility).",
     }
 }
 
@@ -165,35 +90,20 @@ impl OmniPlannerConfig {
     }
 
     builder_setters! {
-        /// Replace the [`NmsConfig`] used for imagined detection decoding.
-        with_nms(nms: NmsConfig);
-        /// Set the IoU score fusion exponent in `[0.0, 1.0]`.
-        with_iou_alpha(iou_alpha: f32);
-        /// Set the terminal [`WorldValueHead`] / [`OmniActorCritic`] critic bootstrap weight (`>= 0.0`).
-        with_value_weight(value_weight: f32);
-        /// Set the fraction of `Cem` / `Mppi` trajectories proposed by [`OmniActorCritic`] in `[0.0, 1.0]`.
-        with_policy_prior_fraction(policy_prior_fraction: f32);
-        /// Set the `BeamSearch` policy prior bonus weight (`>= 0.0`).
-        with_policy_prior_weight(policy_prior_weight: f32);
-        /// Enable or disable [`BatchedPriorMode::FuturePyramidReuse`] during multi-step MPC imagination.
-        with_fast_future_prior(fast_future_prior: bool);
-        /// Enable or disable direct [`crate::FuturePyramid`] RL feature extraction for Policy-Guided
-        /// MPC rollouts (`h >= 1`) and terminal critic bootstrapping.
-        with_fast_future_rl_features(fast_future_rl_features: bool);
-        /// Set the terminal critic-ensemble LCB penalty weight (`>= 0.0`).
-        with_critic_uncertainty_beta(critic_uncertainty_beta: f32);
-        /// Set the multi-replica flow rollout LCB penalty weight (`>= 0.0`).
-        with_flow_uncertainty_beta(flow_uncertainty_beta: f32);
-        /// Set the number of independent flow-noise replicas (`>= 1`).
-        with_uncertainty_replicas(uncertainty_replicas: usize);
-        /// Set the exponential horizon reliability decay rate (`>= 0.0`) for optimistic object rewards.
-        with_horizon_reliability_decay(horizon_reliability_decay: f32);
-        /// Enable or disable detection-confidence weighting on optimistic object rewards (`Avoid` stays full strength).
-        with_confidence_weighted_objectives(confidence_weighted_objectives: bool);
-        /// Set the optional uncertainty ceiling above which [`OmniPlanReport::reliable`] becomes `false`.
-        with_max_plan_uncertainty(max_plan_uncertainty: Option<f32>);
-        /// Enable or disable Quasi-Monte-Carlo (randomized Halton) continuous action sampling in CEM/MPPI.
-        with_qmc_sampling(qmc_sampling: bool);
+        with_nms(nms: NmsConfig) => "Replace the [`NmsConfig`] used for imagined detection decoding.";
+        with_iou_alpha(iou_alpha: f32) => "Set the IoU score fusion exponent in `[0.0, 1.0]`.";
+        with_value_weight(value_weight: f32) => "Set the terminal [`WorldValueHead`] / [`OmniActorCritic`] critic bootstrap weight (`>= 0.0`).";
+        with_policy_prior_fraction(policy_prior_fraction: f32) => "Set the fraction of `Cem` / `Mppi` trajectories proposed by [`OmniActorCritic`] in `[0.0, 1.0]`.";
+        with_policy_prior_weight(policy_prior_weight: f32) => "Set the `BeamSearch` policy prior bonus weight (`>= 0.0`).";
+        with_fast_future_prior(fast_future_prior: bool) => "Enable or disable [`BatchedPriorMode::FuturePyramidReuse`] during multi-step MPC imagination.";
+        with_fast_future_rl_features(fast_future_rl_features: bool) => "Enable or disable direct [`crate::FuturePyramid`] RL feature extraction for Policy-Guided MPC rollouts (`h >= 1`) and terminal critic bootstrapping.";
+        with_critic_uncertainty_beta(critic_uncertainty_beta: f32) => "Set the terminal critic-ensemble LCB penalty weight (`>= 0.0`).";
+        with_flow_uncertainty_beta(flow_uncertainty_beta: f32) => "Set the multi-replica flow rollout LCB penalty weight (`>= 0.0`).";
+        with_uncertainty_replicas(uncertainty_replicas: usize) => "Set the number of independent flow-noise replicas (`>= 1`).";
+        with_horizon_reliability_decay(horizon_reliability_decay: f32) => "Set the exponential horizon reliability decay rate (`>= 0.0`) for optimistic object rewards.";
+        with_confidence_weighted_objectives(confidence_weighted_objectives: bool) => "Enable or disable detection-confidence weighting on optimistic object rewards (`Avoid` stays full strength).";
+        with_max_plan_uncertainty(max_plan_uncertainty: Option<f32>) => "Set the optional uncertainty ceiling above which [`OmniPlanReport::reliable`] becomes `false`.";
+        with_qmc_sampling(qmc_sampling: bool) => "Enable or disable Quasi-Monte-Carlo (randomized Halton) continuous action sampling in CEM/MPPI.";
     }
 
     /// Validate planner, NMS/IoU, value/policy/uncertainty weights, and objectives against `(action_space, class_names, num_classes)`.
@@ -323,20 +233,13 @@ impl<M: OmniModel> OmniPlanner<M> {
     }
 
     pub_accessors! {
-        /// Borrow the attached [`WorldValueHead`], if any.
-        opt_ref value_head => value_head: WorldValueHead;
-        /// Borrow the attached [`OmniActorCritic`], if any.
-        opt_ref actor_critic => actor_critic: OmniActorCritic;
-        /// Borrow the underlying [`BatchedOmniRolloutEngine`].
-        ref engine => engine: BatchedOmniRolloutEngine<M>;
-        /// Mutably borrow the underlying [`BatchedOmniRolloutEngine`].
-        mut engine_mut => engine: BatchedOmniRolloutEngine<M>;
-        /// Active [`OmniPlannerConfig`].
-        ref config => config: OmniPlannerConfig;
-        /// Active [`ObjectAwareBranchScorer`].
-        ref scorer => scorer: ObjectAwareBranchScorer;
-        /// Action space planned over.
-        ref action_space => action_space: ActionSpace;
+        opt_ref value_head => value_head: WorldValueHead = "Borrow the attached [`WorldValueHead`], if any.";
+        opt_ref actor_critic => actor_critic: OmniActorCritic = "Borrow the attached [`OmniActorCritic`], if any.";
+        ref engine => engine: BatchedOmniRolloutEngine<M> = "Borrow the underlying [`BatchedOmniRolloutEngine`].";
+        mut engine_mut => engine: BatchedOmniRolloutEngine<M> = "Mutably borrow the underlying [`BatchedOmniRolloutEngine`].";
+        ref config => config: OmniPlannerConfig = "Active [`OmniPlannerConfig`].";
+        ref scorer => scorer: ObjectAwareBranchScorer = "Active [`ObjectAwareBranchScorer`].";
+        ref action_space => action_space: ActionSpace = "Action space planned over.";
     }
 
     /// Attach an owned [`OmniActorCritic`] for TD-MPC2 Policy-Guided MPC proposals, BeamSearch

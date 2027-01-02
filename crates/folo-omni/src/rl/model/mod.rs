@@ -115,14 +115,10 @@ impl OmniActorCritic {
     }
 
     pub_accessors! {
-        /// Model architecture and distribution configuration.
-        ref config => config: OmniActorCriticConfig;
-        /// Distributional [`SymlogTwoHot`] codec shared by all critics.
-        copy twohot => config.twohot: SymlogTwoHot;
-        /// Device on which this Actor-Critic resides.
-        call device => actor.device() -> Device;
-        /// Floating weight dtype of this Actor-Critic (`F32` or `F16`).
-        call weight_dtype => actor.weight_dtype() -> DType;
+        ref config => config: OmniActorCriticConfig = "Model architecture and distribution configuration.";
+        copy twohot => config.twohot: SymlogTwoHot = "Distributional [`SymlogTwoHot`] codec shared by all critics.";
+        call device => actor.device() -> Device = "Device on which this Actor-Critic resides.";
+        call weight_dtype => actor.weight_dtype() -> DType = "Floating weight dtype of this Actor-Critic (`F32` or `F16`).";
     }
 
     /// Cached device-resident `[1, num_bins]` `F32` symlog two-hot bin centers (for GPU plan externals).

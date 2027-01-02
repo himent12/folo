@@ -3,24 +3,66 @@
 use std::sync::Arc;
 
 use folo_core::rng::Rng;
-use folo_core::{DType, NormAct, Tensor, is_grad_enabled};
+use folo_core::{NormAct, Tensor, is_grad_enabled};
 use folo_nn::{Conv2d, Conv2dConfig, FiLM, Forward, GroupNorm, RoPE2d, checkpoint_module};
 
 use super::blocks::{AdaGnResBlock, BottleneckAttnBlock, CondEmbed, RewardDoneHead};
 use super::{
     BottleneckMemory, VelocityOutput, VelocityRequest, WorldModel, checkpoint_block_rope, fused_ops,
-    match_dtype_into, step_bottleneck_memory, validate_xt_and_context, world_to_nn_err, zero_conv2d,
+    impl_native_world_model, match_dtype_into, step_bottleneck_memory, validate_xt_and_context,
+    world_to_nn_err, zero_conv2d,
 };
 use crate::codec::clone_module_structure;
 use crate::config::WorldModelConfig;
 use crate::error::Result;
 
-struct DownLevel {
-    blocks: Vec<Arc<AdaGnResBlock>>,
-    downsample: Option<Conv2d>,
+/// Shared UNet encoder level (`blocks` + optional stride-2 `downsample` conv).
+#[doc(hidden)]
+pub struct UnetDownLevel {
+    /// Residual AdaGN blocks at this spatial scale.
+    pub blocks: Vec<Arc<AdaGnResBlock>>,
+    /// Optional stride-2 downsampling convolution into the next level.
+    pub downsample: Option<Conv2d>,
 }
 
-folo_nn::impl_module_children!(DownLevel => (each deref "b": blocks), (opt "down": downsample));
+folo_nn::impl_module_children!(UnetDownLevel => (each deref "b": blocks), (opt "down": downsample));
+
+/// Construct the 4-level UNet encoder stack shared by `FlowWorldModel` and `folo-omni` dynamics.
+#[doc(hidden)]
+pub fn build_unet_down_levels(
+    ch: [usize; 4],
+    blocks_per_level: usize,
+    cond_dim: usize,
+    groups: usize,
+    rng: &mut Rng,
+) -> Result<Vec<UnetDownLevel>> {
+    (0..4)
+        .map(|level| {
+            let c = ch[level];
+            let blocks = (0..blocks_per_level)
+                .map(|_| Ok(Arc::new(AdaGnResBlock::new(c, c, cond_dim, groups, rng)?)))
+                .collect::<Result<Vec<_>>>()?;
+            let downsample = (level < 3)
+                .then(|| Conv2d::try_new(Conv2dConfig::new(c, ch[level + 1], 3).stride(2).padding(1), rng))
+                .transpose()?;
+            Ok(UnetDownLevel { blocks, downsample })
+        })
+        .collect()
+}
+
+/// Construct the `blocks_per_level` residual blocks for one UNet decoder level (`2*c -> c` then `c -> c`).
+#[doc(hidden)]
+pub fn build_unet_up_blocks(
+    c: usize,
+    blocks_per_level: usize,
+    cond_dim: usize,
+    groups: usize,
+    rng: &mut Rng,
+) -> Result<Vec<Arc<AdaGnResBlock>>> {
+    (0..blocks_per_level)
+        .map(|i| Ok(Arc::new(AdaGnResBlock::new(if i == 0 { 2 * c } else { c }, c, cond_dim, groups, rng)?)))
+        .collect()
+}
 
 struct UpStage {
     conv: Conv2d,
@@ -91,7 +133,7 @@ pub struct FlowWorldModel {
     format_spec: u32,
     in_conv: Conv2d,
     pub(super) cond_embed: CondEmbed,
-    down_levels: Vec<DownLevel>,
+    down_levels: Vec<UnetDownLevel>,
     mid_res1: Arc<AdaGnResBlock>,
     spatial_memory: Option<BottleneckMemory>,
     rope2d: Arc<RoPE2d>,
@@ -139,20 +181,7 @@ impl FlowWorldModel {
             rng,
         )?;
 
-        let down_levels = (0..4)
-            .map(|level| {
-                let c = ch[level];
-                let blocks = (0..spec.blocks_per_level)
-                    .map(|_| Ok(Arc::new(AdaGnResBlock::new(c, c, cond_dim, groups, rng)?)))
-                    .collect::<Result<Vec<_>>>()?;
-                let downsample = (level < 3)
-                    .then(|| {
-                        Conv2d::try_new(Conv2dConfig::new(c, ch[level + 1], 3).stride(2).padding(1), rng)
-                    })
-                    .transpose()?;
-                Ok(DownLevel { blocks, downsample })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let down_levels = build_unet_down_levels(ch, spec.blocks_per_level, cond_dim, groups, rng)?;
 
         let mid_c = ch[3];
         let mid_res1 = Arc::new(AdaGnResBlock::new(mid_c, mid_c, cond_dim, groups, rng)?);
@@ -170,17 +199,7 @@ impl FlowWorldModel {
             .map(|level| {
                 let c = ch[level];
                 // First block receives concatenated `[decoder_feat, skip_feat]` with `2 * c` channels.
-                let blocks = (0..spec.blocks_per_level)
-                    .map(|i| {
-                        Ok(Arc::new(AdaGnResBlock::new(
-                            if i == 0 { 2 * c } else { c },
-                            c,
-                            cond_dim,
-                            groups,
-                            rng,
-                        )?))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
+                let blocks = build_unet_up_blocks(c, spec.blocks_per_level, cond_dim, groups, rng)?;
                 let upsample = (level > 0).then(|| UpStage::new(c, ch[level - 1], rng)).transpose()?;
                 Ok(UpLevel { blocks, upsample })
             })
@@ -245,58 +264,15 @@ folo_nn::impl_module_children!(FlowWorldModel =>
     out_norm, out_film, out_conv, (opt reward_done_head),
 );
 
-impl WorldModel for FlowWorldModel {
-    fn config(&self) -> &WorldModelConfig {
-        &self.config
-    }
-
-    fn supports_action_history(&self) -> bool {
-        self.format_spec >= crate::io::WORLD_FORMAT_SPEC_V2
-    }
-
-    fn memory_shape(&self, batch: usize, latent_hw: [usize; 2]) -> Option<[usize; 4]> {
+impl_native_world_model!(
+    FlowWorldModel,
+    Unet,
+    config(self) => &self.config,
+    supports_action_history(self) => self.format_spec >= crate::io::WORLD_FORMAT_SPEC_V2,
+    memory_shape(self, batch, latent_hw) => {
         self.spatial_memory.as_ref().map(|cell| cell.state_shape(batch, latent_hw[0] / 8, latent_hw[1] / 8))
     }
-
-    fn memory_dtype(&self, default_dtype: DType) -> DType {
-        self.spatial_memory.as_ref().map_or(default_dtype, |cell| cell.init_dtype(default_dtype))
-    }
-
-    fn predict_velocity(
-        &self,
-        x_t: &Tensor,
-        context: &Tensor,
-        t: &Tensor,
-        tau: &Tensor,
-        action: &Tensor,
-    ) -> Result<VelocityOutput> {
-        self.predict_velocity_with_memory(x_t, context, t, tau, action, None)
-    }
-
-    fn predict_velocity_with_memory(
-        &self,
-        x_t: &Tensor,
-        context: &Tensor,
-        t: &Tensor,
-        tau: &Tensor,
-        action: &Tensor,
-        memory: Option<&Tensor>,
-    ) -> Result<VelocityOutput> {
-        self.forward_velocity(VelocityRequest::single(x_t, context, t, tau, action, memory))
-    }
-
-    fn native_sampler(&self) -> Option<super::NativeSampler<'_>> {
-        Some(super::NativeSampler::Unet(self))
-    }
-
-    fn supports_deferred_scoring(&self) -> bool {
-        true
-    }
-
-    fn supports_variable_batch(&self) -> bool {
-        true
-    }
-}
+);
 
 impl FlowWorldModel {
     pub(super) fn forward_velocity(&self, mut req: VelocityRequest<'_>) -> Result<VelocityOutput> {

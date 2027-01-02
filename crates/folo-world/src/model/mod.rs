@@ -31,12 +31,17 @@ pub use dit::{
     DiTWorldModel, LatentDiTWorldModel, SwiGluFfn,
 };
 #[doc(hidden)]
-pub use fused_ops::{set_force_mha_qk_rope_override, set_fused_world_ops_override};
+pub use fused_ops::{
+    qk_rope2d_gpu_eligible, set_force_mha_qk_rope_override, set_fused_world_ops_override,
+    try_gpu_adagn_act_with_policy,
+};
 pub use latent::LatentFlowWorldModel;
 pub use memory::SpatialMemoryCell;
 pub use sampling::NativeSampler;
 pub(crate) use sampling::{EvaluationCache, SolveCache, VelocityRequest};
 pub use unet::FlowWorldModel;
+#[doc(hidden)]
+pub use unet::{UnetDownLevel, build_unet_down_levels, build_unet_up_blocks};
 #[cfg(not(target_arch = "wasm32"))]
 pub use value_head::inspect_world_value_head_meta;
 pub use value_head::{
@@ -45,18 +50,14 @@ pub use value_head::{
     world_value_task_kind,
 };
 
-/// Output of one velocity-field evaluation (`v_theta(x_t, context, t, tau, action[, memory])`).
-#[derive(Debug, Clone)]
-pub struct VelocityOutput {
-    /// Predicted rectified-flow velocity `[B, C_z, H_z, W_z]` (`[B, 3, H, W]` in pixel space).
-    pub velocity: Tensor,
-    /// Optional predicted scalar reward in symlog space `[B, 1]`.
-    pub reward: Option<Tensor>,
-    /// Optional 2-class termination logits `[B, 2]` (`[running, done]`).
-    pub done_logits: Option<Tensor>,
-    /// Optional updated recurrent spatial memory state (`[B, C_mem, H_b, W_b]` for `ConvGru`
-    /// or `[B, C_mem, head_dim, 1]` for `DeltaNet`).
-    pub memory_out: Option<Tensor>,
+folo_data::data_structs! {
+    /// Output of one velocity-field evaluation (`v_theta(x_t, context, t, tau, action[, memory])`).
+    @plain Debug, Clone VelocityOutput {
+        pub velocity: Tensor => "Predicted rectified-flow velocity `[B, C_z, H_z, W_z]` (`[B, 3, H, W]` in pixel space).",
+        pub reward: Option<Tensor> => "Optional predicted scalar reward in symlog space `[B, 1]`.",
+        pub done_logits: Option<Tensor> => "Optional 2-class termination logits `[B, 2]` (`[running, done]`).",
+        pub memory_out: Option<Tensor> => "Optional updated recurrent spatial memory state (`[B, C_mem, H_b, W_b]` for `ConvGru` or `[B, C_mem, head_dim, 1]` for `DeltaNet`).",
+    }
 }
 
 /// Trait implemented by action-conditioned flow-matching world models.
@@ -549,6 +550,53 @@ pub(crate) fn validate_xt_and_context(
     );
     Ok((b, h, w))
 }
+
+macro_rules! impl_native_world_model {
+    ($ty:ty, $variant:ident, config($sc:ident) => $cfg:expr, supports_action_history($sa:ident) => $ah:expr, memory_shape($sm:ident, $b:ident, $hw:ident) => $ms:expr) => {
+        impl crate::model::WorldModel for $ty {
+            fn config(&$sc) -> &crate::config::WorldModelConfig { $cfg }
+            fn supports_action_history(&$sa) -> bool { $ah }
+            fn memory_shape(&$sm, $b: usize, $hw: [usize; 2]) -> Option<[usize; 4]> { $ms }
+            fn memory_dtype(&self, dt: folo_core::DType) -> folo_core::DType {
+                self.spatial_memory.as_ref().map_or(dt, |c| c.init_dtype(dt))
+            }
+            fn predict_velocity(&self, x_t: &folo_core::Tensor, ctx: &folo_core::Tensor, t: &folo_core::Tensor, tau: &folo_core::Tensor, act: &folo_core::Tensor) -> crate::error::Result<crate::model::VelocityOutput> {
+                self.predict_velocity_with_memory(x_t, ctx, t, tau, act, None)
+            }
+            fn predict_velocity_with_memory(&self, x_t: &folo_core::Tensor, ctx: &folo_core::Tensor, t: &folo_core::Tensor, tau: &folo_core::Tensor, act: &folo_core::Tensor, mem: Option<&folo_core::Tensor>) -> crate::error::Result<crate::model::VelocityOutput> {
+                self.forward_velocity(crate::model::VelocityRequest::single(x_t, ctx, t, tau, act, mem))
+            }
+            fn native_sampler(&self) -> Option<crate::model::NativeSampler<'_>> { Some(crate::model::NativeSampler::$variant(self)) }
+            fn supports_deferred_scoring(&self) -> bool { true }
+            fn supports_variable_batch(&self) -> bool { true }
+        }
+    };
+}
+pub(crate) use impl_native_world_model;
+
+macro_rules! impl_world_module_common {
+    ($ty:ty, $cfg:ty, device($sd:ident) => $dev:expr) => {
+        impl $ty {
+            /// Model configuration.
+            pub fn config(&self) -> &$cfg { &self.config }
+            /// Device on which this model's parameters reside.
+            pub fn device(&$sd) -> folo_core::Device { $dev }
+            /// Floating dtype of this model's parameters (`F32` or `F16`).
+            pub fn weight_dtype(&self) -> folo_core::DType { folo_nn::Module::dtype(self) }
+            /// Allocate a fresh instance with the exact same architecture, device, and dtype.
+            pub fn clone_structure(&self, seed: u64) -> crate::error::Result<Self> {
+                crate::codec::clone_module_structure(|| Self::new(self.config.clone(), &mut folo_core::rng::Rng::seed(seed)), self.weight_dtype(), self.device())
+            }
+            /// Deep-copy this model's structure and parameter weights onto the same device and dtype.
+            pub fn clone_weights(&self) -> crate::error::Result<Self> {
+                let copy = self.clone_structure(0)?;
+                crate::codec::copy_module_weights(&copy, self)?;
+                Ok(copy)
+            }
+        }
+    };
+}
+pub(crate) use impl_world_module_common;
 
 macro_rules! impl_latent_world_model {
     ($wrapper:ty, $field:ident, $child_name:literal, $inner:ty) => {

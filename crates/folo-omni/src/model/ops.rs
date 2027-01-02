@@ -181,24 +181,35 @@ struct AttnCheckpointPair {
 
 folo_nn::impl_module_children!(AttnCheckpointPair => (deref "block": block), (deref "rope": rope));
 
+fn run_ckpt_or<M: folo_nn::Module + Send + Sync + 'static, X>(
+    block: &Arc<M>,
+    x: X,
+    extra: Option<&Tensor>,
+    ckpt: bool,
+    as_ref: impl FnOnce(&X) -> &Tensor,
+    fwd: impl Fn(&M, &[Tensor]) -> Result<Tensor> + Send + Sync + 'static,
+    direct: impl FnOnce(X) -> Result<Tensor>,
+) -> Result<Tensor> {
+    if ckpt && is_grad_enabled() {
+        let (b, xr) = (Arc::clone(block), as_ref(&x));
+        let ins: &[&Tensor] = match extra {
+            Some(c) => &[xr, c],
+            None => &[xr],
+        };
+        Ok(checkpoint_module(block.as_ref(), ins, move |xs| fwd(b.as_ref(), xs).map_err(omni_to_nn_err))?)
+    } else {
+        direct(x)
+    }
+}
+
 /// Run a [`GnResBlock`], optionally wrapping in [`checkpoint_module`] during training.
 pub(crate) fn run_gn_res_block(block: &Arc<GnResBlock>, x: &Tensor, ckpt: bool) -> Result<Tensor> {
-    if ckpt && is_grad_enabled() {
-        let b = Arc::clone(block);
-        Ok(checkpoint_module(block.as_ref(), &[x], move |xs| b.forward(&xs[0]).map_err(omni_to_nn_err))?)
-    } else {
-        block.forward(x)
-    }
+    run_ckpt_or(block, x, None, ckpt, |t| t, |b, xs| b.forward(&xs[0]), |t| block.forward(t))
 }
 
 /// Run a [`GnResBlock`] consuming `x`, releasing `x` immediately after its last use.
 pub(crate) fn run_gn_res_block_owned(block: &Arc<GnResBlock>, x: Tensor, ckpt: bool) -> Result<Tensor> {
-    if ckpt && is_grad_enabled() {
-        let b = Arc::clone(block);
-        Ok(checkpoint_module(block.as_ref(), &[&x], move |xs| b.forward(&xs[0]).map_err(omni_to_nn_err))?)
-    } else {
-        block.forward_owned(x)
-    }
+    run_ckpt_or(block, x, None, ckpt, |t| t, |b, xs| b.forward(&xs[0]), |t| block.forward_owned(t))
 }
 
 /// Run a [`folo_world::AdaGnResBlock`], optionally wrapping in [`checkpoint_module`] during training.
@@ -209,14 +220,15 @@ pub(crate) fn run_adagn_res_block(
     cond: &Tensor,
     ckpt: bool,
 ) -> Result<Tensor> {
-    if ckpt && is_grad_enabled() {
-        let b = Arc::clone(block);
-        Ok(checkpoint_module(block.as_ref(), &[x, cond], move |xs| {
-            b.forward(&xs[0], &xs[1]).map_err(|e| omni_to_nn_err(OmniError::World(e)))
-        })?)
-    } else {
-        adagn_res_block_infer(block.as_ref(), x, cond)
-    }
+    run_ckpt_or(
+        block,
+        x,
+        Some(cond),
+        ckpt,
+        |t| t,
+        |b, xs| b.forward(&xs[0], &xs[1]).map_err(OmniError::World),
+        |t| adagn_res_block_infer(block.as_ref(), t, cond),
+    )
 }
 
 /// Run a [`folo_world::AdaGnResBlock`] consuming `x`, releasing `x` immediately after its last use.
@@ -226,14 +238,15 @@ pub(crate) fn run_adagn_res_block_owned(
     cond: &Tensor,
     ckpt: bool,
 ) -> Result<Tensor> {
-    if ckpt && is_grad_enabled() {
-        let b = Arc::clone(block);
-        Ok(checkpoint_module(block.as_ref(), &[&x, cond], move |xs| {
-            b.forward(&xs[0], &xs[1]).map_err(|e| omni_to_nn_err(OmniError::World(e)))
-        })?)
-    } else {
-        adagn_res_block_infer_owned(block.as_ref(), x, cond)
-    }
+    run_ckpt_or(
+        block,
+        x,
+        Some(cond),
+        ckpt,
+        |t| t,
+        |b, xs| b.forward(&xs[0], &xs[1]).map_err(OmniError::World),
+        |t| adagn_res_block_infer_owned(block.as_ref(), t, cond),
+    )
 }
 
 /// Run a [`folo_world::BottleneckAttnBlock`] with optional windowed 2-D RoPE attention

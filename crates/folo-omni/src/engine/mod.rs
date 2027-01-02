@@ -822,32 +822,20 @@ macro_rules! stream_runner_common_methods {
         }
 
         $crate::error::pub_accessors! {
-            /// Borrow the attached [`OmniTracker`], if tracking is enabled.
-            opt_ref tracker => tracker : OmniTracker;
-            /// Active NMS post-processing config.
-            ref nms_config => nms : NmsConfig;
-            /// Update the active NMS post-processing config.
-            set set_nms_config => nms : NmsConfig;
-            /// Active incoming-frame resize policy (default [`OmniResizePolicy::Strict`]).
-            copy resize_policy => resize_policy : OmniResizePolicy;
-            /// Update the incoming-frame resize policy for arbitrary-resolution video streams.
-            set set_resize_policy => resize_policy : OmniResizePolicy;
-            /// Active predictive fusion reliability gating policy.
-            ref reliability_policy => reliability_policy : FusionReliabilityPolicy;
-            /// Toggle World → Vision [`crate::PredictiveFusionGate`] blending.
-            set set_use_predictive_fusion => use_predictive_fusion : bool;
-            /// Active [`SceneCutGuardConfig`].
-            call scene_cut_guard_config => cut_guard.config() -> &SceneCutGuardConfig;
-            /// Scene-cut event triggered on the most recent committed step, if any.
-            call last_scene_cut => cut_guard.last_cut() -> Option<SceneCutEvent>;
-            /// Total automatic scene-cut resets triggered since creation or the last manual [`Self::reset`].
-            call scene_cut_count => cut_guard.cut_count() -> usize;
+            opt_ref tracker => tracker : OmniTracker = "Borrow the attached [`OmniTracker`], if tracking is enabled.";
+            ref nms_config => nms : NmsConfig = "Active NMS post-processing config.";
+            set set_nms_config => nms : NmsConfig = "Update the active NMS post-processing config.";
+            copy resize_policy => resize_policy : OmniResizePolicy = "Active incoming-frame resize policy (default [`OmniResizePolicy::Strict`]).";
+            set set_resize_policy => resize_policy : OmniResizePolicy = "Update the incoming-frame resize policy for arbitrary-resolution video streams.";
+            ref reliability_policy => reliability_policy : FusionReliabilityPolicy = "Active predictive fusion reliability gating policy.";
+            set set_use_predictive_fusion => use_predictive_fusion : bool = "Toggle World → Vision [`crate::PredictiveFusionGate`] blending.";
+            call scene_cut_guard_config => cut_guard.config() -> &SceneCutGuardConfig = "Active [`SceneCutGuardConfig`].";
+            call last_scene_cut => cut_guard.last_cut() -> Option<SceneCutEvent> = "Scene-cut event triggered on the most recent committed step, if any.";
+            call scene_cut_count => cut_guard.cut_count() -> usize = "Total automatic scene-cut resets triggered since creation or the last manual [`Self::reset`].";
         }
         $crate::error::builder_setters! {
-            /// Builder-style setter for the incoming-frame resize policy.
-            with_resize_policy(resize_policy: OmniResizePolicy);
-            /// Builder-style setter for the predictive fusion reliability gating policy.
-            with_reliability_policy(reliability_policy: FusionReliabilityPolicy);
+            with_resize_policy(resize_policy: OmniResizePolicy) => "Builder-style setter for the incoming-frame resize policy.";
+            with_reliability_policy(reliability_policy: FusionReliabilityPolicy) => "Builder-style setter for the predictive fusion reliability gating policy.";
         }
 
         /// Update and validate the active predictive fusion reliability gating policy.
@@ -875,24 +863,15 @@ macro_rules! stream_runner_common_methods {
 macro_rules! rollout_engine_common_methods {
     ($state:ty) => {
         $crate::error::pub_accessors! {
-            /// Borrow the underlying [`OmniModel`].
-            ref model => model : M;
-            /// Borrow the underlying [`FoloOmniModel`].
-            call omni_model => model.omni_model() -> &FoloOmniModel;
-            /// Execution device of the model and state tensors.
-            copy device => device : Device;
-            /// Weight / activation dtype of the model and state tensors.
-            copy dtype => dtype : DType;
-            /// Active ODE sampling configuration.
-            ref sample_config => sample_cfg : SampleConfig;
-            /// Current rollout state.
-            ref state => state : $state;
-            /// Snapshot the current state in O(1) for counterfactual branching.
-            call fork_state => state.clone() -> $state;
-            /// Number of GPU rollout steps answered from a cached [`ForwardPlans`] command list.
-            call plan_replays => plans.replays() -> u64;
-            /// Reason the last GPU plan recording was declined, if any.
-            call plan_refusal => plans.refusal() -> Option<String>;
+            ref model => model : M = "Borrow the underlying [`OmniModel`].";
+            call omni_model => model.omni_model() -> &FoloOmniModel = "Borrow the underlying [`FoloOmniModel`].";
+            copy device => device : Device = "Execution device of the model and state tensors.";
+            copy dtype => dtype : DType = "Weight / activation dtype of the model and state tensors.";
+            ref sample_config => sample_cfg : SampleConfig = "Active ODE sampling configuration.";
+            ref state => state : $state = "Current rollout state.";
+            call fork_state => state.clone() -> $state = "Snapshot the current state in O(1) for counterfactual branching.";
+            call plan_replays => plans.replays() -> u64 = "Number of GPU rollout steps answered from a cached [`ForwardPlans`] command list.";
+            call plan_refusal => plans.refusal() -> Option<String> = "Reason the last GPU plan recording was declined, if any.";
         }
 
         /// Update the active ODE sampling configuration.

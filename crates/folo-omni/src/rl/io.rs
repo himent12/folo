@@ -13,7 +13,6 @@ use folo_nn::Module;
 use folo_nn::io::{CustomMetadata, FileKind, FileMetadata, FoloFile, TaskKind};
 use folo_world::WorldActionConfig;
 use folo_world::io::{build_custom_metadata, write_module_to_bytes};
-use serde::{Deserialize, Serialize};
 
 use crate::error::{OmniError, Result, bail_omni, ensure_omni};
 
@@ -45,21 +44,15 @@ pub fn omni_rl_task_kind() -> TaskKind {
     TaskKind::Other(OMNI_RL_TASK.to_string())
 }
 
-/// Metadata stored inside `folo.config` of a `folo.task = "omni-rl"` `.folo` file.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct OmniActorCriticMeta {
-    /// Always [`OMNI_RL_FAMILY`] (`"folo-omni-rl"`).
-    pub family: String,
-    /// Schema revision (`1` for legacy `LegacyPool` / `V(s)` models; [`OMNI_RL_FORMAT_SPEC`] = `2`
-    /// when non-legacy features, `SimNorm`, or `Q(s, a)` critics are active).
-    pub spec: u32,
-    /// Complete [`OmniActorCriticConfig`].
-    pub config: OmniActorCriticConfig,
-    /// Environment [`ActionSpace`] (discrete names or continuous bounds).
-    pub action_space: ActionSpace,
-    /// DreamerV3 percentile [`ReturnNormalizer`] state.
-    #[serde(default)]
-    pub return_normalizer: ReturnNormalizer,
+folo_data::data_structs! {
+    /// Metadata stored inside `folo.config` of a `folo.task = "omni-rl"` `.folo` file.
+    OmniActorCriticMeta {
+        pub family: String => "Always [`OMNI_RL_FAMILY`] (`\"folo-omni-rl\"`).",
+        pub spec: u32 => "Schema revision (`1` for legacy `LegacyPool` / `V(s)` models; [`OMNI_RL_FORMAT_SPEC`] = `2` when non-legacy features, `SimNorm`, or `Q(s, a)` critics are active).",
+        pub config: OmniActorCriticConfig => "Complete [`OmniActorCriticConfig`].",
+        pub action_space: ActionSpace => "Environment [`ActionSpace`] (discrete names or continuous bounds).",
+        @def pub return_normalizer: ReturnNormalizer => "DreamerV3 percentile [`ReturnNormalizer`] state.",
+    }
 }
 
 impl OmniActorCriticMeta {

@@ -317,21 +317,15 @@ pub fn resume_omni_checkpoint(
     })
 }
 
-/// Summary of a partial transfer/upgrade weight load into [`FoloOmniModel`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TransferReport {
-    /// Source `.folo` file task (`"world"`, `"detect"`, `"omni"`, ...).
-    pub source_task: String,
-    /// Number of destination tensors copied from the source checkpoint.
-    pub loaded: usize,
-    /// Destination tensor names copied from the source checkpoint.
-    pub loaded_names: Vec<String>,
-    /// Destination tensor names skipped (absent or shape mismatch).
-    pub skipped_names: Vec<String>,
-    /// Populated when matched tensor coverage is below 25% of destination tensors (e.g. loading a
-    /// BatchNorm `folo-vision` detector into a pure-GroupNorm `FoloOmniModel` or mismatched
-    /// scale/config). Callers such as `folo-cli` surface this warning to the user.
-    pub low_coverage_warning: Option<String>,
+folo_data::data_structs! {
+    /// Summary of a partial transfer/upgrade weight load into [`FoloOmniModel`].
+    @plain Debug, Clone, Default, PartialEq, Eq TransferReport {
+        pub source_task: String => "Source `.folo` file task (`\"world\"`, `\"detect\"`, `\"omni\"`, ...).",
+        pub loaded: usize => "Number of destination tensors copied from the source checkpoint.",
+        pub loaded_names: Vec<String> => "Destination tensor names copied from the source checkpoint.",
+        pub skipped_names: Vec<String> => "Destination tensor names skipped (absent or shape mismatch).",
+        pub low_coverage_warning: Option<String> => "Populated when matched tensor coverage is below 25% of destination tensors (e.g. loading a BatchNorm `folo-vision` detector into a pure-GroupNorm `FoloOmniModel` or mismatched scale/config). Callers such as `folo-cli` surface this warning to the user.",
+    }
 }
 
 impl TransferReport {

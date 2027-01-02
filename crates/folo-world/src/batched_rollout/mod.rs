@@ -30,24 +30,17 @@ pub use self::helpers::{
     empty_batched_action_history, encode_single_action_tensor, ensure_tight_dense, init_memory_with_dtype,
     null_action_batch_tensor, null_action_step_tensor, prepare_action_batch_tensor_for, sample_step_z0,
     tile_batch, validate_action_history, validate_action_slice, validate_memory_with_dtype,
+    validate_rollout_model,
 };
 pub use self::state::{BatchedRolloutState, BatchedRolloutStep};
 
-/// How per-step Gaussian noise `z0` is sampled across the `B` parallel branches of a
-/// [`BatchedRolloutEngine`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub enum BatchedNoiseMode {
-    /// Common Random Numbers (CRN): sample one `[1, C_z, H_z, W_z]` Philox Gaussian tensor from
-    /// `(seed, rng_counter)` and broadcast it across all `B` branches on device.
-    ///
-    /// Guarantees exact parity against `B` independent [`crate::RolloutEngine`] streams seeded
-    /// identically and removes inter-branch Monte Carlo noise variance during counterfactual MPC
-    /// action comparison.
-    #[default]
-    Shared,
-    /// Independent draws: sample `[B, C_z, H_z, W_z]` in one on-device Philox dispatch so each
-    /// branch receives its own stochastic realization (useful for ensemble uncertainty estimation).
-    Independent,
+folo_data::data_enums! {
+    /// How per-step Gaussian noise `z0` is sampled across the `B` parallel branches of a
+    /// [`BatchedRolloutEngine`].
+    @plain Debug, Clone, Copy, Default, PartialEq, Eq, Hash BatchedNoiseMode {
+        #[default] Shared => "Common Random Numbers (CRN): sample one `[1, C_z, H_z, W_z]` Philox Gaussian tensor from `(seed, rng_counter)` and broadcast it across all `B` branches on device. Guarantees exact parity against `B` independent [`crate::RolloutEngine`] streams seeded identically and removes inter-branch Monte Carlo noise variance during counterfactual MPC action comparison.",
+        Independent => "Independent draws: sample `[B, C_z, H_z, W_z]` in one on-device Philox dispatch so each branch receives its own stochastic realization (useful for ensemble uncertainty estimation).",
+    }
 }
 
 /// Parallel batched autoregressive rollout engine over any [`WorldModel`].
@@ -72,29 +65,19 @@ impl<W: WorldModel> BatchedRolloutEngine<W> {
         Ok(Self { model, core })
     }
 
-    /// Borrow the underlying world model.
-    pub fn model(&self) -> &W {
-        &self.model
-    }
-
-    /// Number of parallel trajectories `B` managed by this engine.
-    pub fn batch_size(&self) -> usize {
-        self.core.batch_size()
-    }
-
-    /// Active sampling configuration.
-    pub fn sample_config(&self) -> &SampleConfig {
-        self.core.sample_config()
+    crate::error::pub_accessors! {
+        ref model => model: W = "Borrow the underlying world model.";
+        call batch_size => core.batch_size() -> usize = "Number of parallel trajectories `B` managed by this engine.";
+        call sample_config => core.sample_config() -> &SampleConfig = "Active sampling configuration.";
+        call noise_mode => core.noise_mode() -> BatchedNoiseMode = "Active noise sampling strategy across parallel branches.";
+        call state => core.state() -> &BatchedRolloutState = "Current batched rollout state.";
+        call plan_replays => core.plan_replays() -> u64 = "Number of GPU batched rollout steps answered from a cached [`folo_gpu::ForwardPlans`] command list.";
+        call plan_refusal => core.plan_refusal() -> Option<String> = "Reason the last GPU plan recording was declined, if any.";
     }
 
     /// Update the active sampling configuration.
     pub fn set_sample_config(&mut self, cfg: SampleConfig) -> Result<()> {
         self.core.set_sample_config(cfg, self.model.codec())
-    }
-
-    /// Active noise sampling strategy across parallel branches.
-    pub fn noise_mode(&self) -> BatchedNoiseMode {
-        self.core.noise_mode()
     }
 
     /// Switch between [`BatchedNoiseMode::Shared`] (Common Random Numbers) and
@@ -103,24 +86,9 @@ impl<W: WorldModel> BatchedRolloutEngine<W> {
         self.core.set_noise_mode(mode);
     }
 
-    /// Current batched rollout state.
-    pub fn state(&self) -> &BatchedRolloutState {
-        self.core.state()
-    }
-
     /// Enable or disable [`folo_gpu::ForwardPlans::run_many`] command-list caching (enabled by default).
     pub fn set_plans_enabled(&self, on: bool) {
         self.core.set_plans_enabled(on);
-    }
-
-    /// Number of GPU batched rollout steps answered from a cached [`folo_gpu::ForwardPlans`] command list.
-    pub fn plan_replays(&self) -> u64 {
-        self.core.plan_replays()
-    }
-
-    /// Reason the last GPU plan recording was declined, if any.
-    pub fn plan_refusal(&self) -> Option<String> {
-        self.core.plan_refusal()
     }
 
     /// Encode the shared visual context (`frames`, oldest to newest) and chronological

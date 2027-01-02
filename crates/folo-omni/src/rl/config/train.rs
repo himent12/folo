@@ -6,144 +6,49 @@ use folo_core::Device;
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use folo_vision::nms::NmsConfig;
 use folo_world::SampleConfig;
-use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, builder_setters, check_fields, ensure_omni};
 use crate::planner::OmniPlannerConfig;
 
-/// Native configuration for [`crate::rl::OmniRlTrainer`] (DreamerV3 / TD-MPC2 / PPO / Expected-Q
-/// imagination Actor-Critic with optional epistemic curiosity, TD-error prioritized replay,
-/// offline critic grounding, behavior-cloning anchor, MPC expert distillation, and zero-duplicate-
-/// perception `FuturePyramid` imagination).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct OmniRlTrainConfig {
-    /// Total imagination Actor-Critic update iterations (`>= 1`).
-    pub iterations: usize,
-    /// Number of parallel imagination trajectories `B` rolled out per iteration (`>= 1`).
-    pub batch_size: usize,
-    /// Compare actions at each replay root. Use three branches for discrete policies
-    /// with at least three actions, or a pair for binary and continuous policies.
-    pub rank_actions: bool,
-    /// Weight of replay-derived action preferences for ObjectRelations policies.
-    /// Zero disables the extra actor loss. Requires scored replay with action and reward variation.
-    pub relation_weight: f32,
-    /// Imagination rollout horizon `H >= 1` (default `8`).
-    pub imagination_horizon: usize,
-    /// Discount factor `gamma` in `[0.0, 1.0]` (default `0.99`).
-    pub gamma: f32,
-    /// TD(λ) trace parameter `lambda` in `[0.0, 1.0]` (default `0.95`).
-    pub lambda: f32,
-    /// AdamW learning rate for the Actor (`> 0.0`, default `3e-4`).
-    pub actor_lr: f64,
-    /// AdamW learning rate for the Critic ensemble (`> 0.0`, default `3e-4`).
-    pub critic_lr: f64,
-    /// AdamW decoupled weight decay (`>= 0.0`, default `1e-4`).
-    pub weight_decay: f64,
-    /// Global gradient-norm clip threshold (`> 0.0`, default `10.0`).
-    pub grad_clip: f32,
-    /// Policy entropy bonus coefficient (`>= 0.0`, default `3e-4`).
-    pub entropy_coef: f32,
-    /// Slow EMA update rate `tau` for target critics (`target <- (1 - tau) * target + tau * live`,
-    /// in `(0.0, 1.0]`, default `0.02`).
-    pub critic_ema_tau: f32,
-    /// DreamerV3 slow-EMA target critic regularization weight (`>= 0.0`, default `1.0`).
-    pub critic_slow_reg: f32,
-    /// DreamerV3 percentile return normalizer EMA decay in `[0.0, 1.0)` (default `0.99`).
-    pub return_ema_decay: f32,
-    /// Minimum scale floor for [`crate::rl::ReturnNormalizer`] (`> 0.0`, default `1.0`).
-    pub return_scale_floor: f32,
-    /// Weight on offline real-dataset TD(λ) critic grounding loss (`>= 0.0`, default `0.25`;
-    /// automatically skipped when episodes carry no rewards).
-    pub offline_critic_weight: f32,
-    /// Optional behavior-cloning NLL anchor weight on offline dataset actions (`>= 0.0`, default `0.0`).
-    pub bc_weight: f32,
-    /// Number of gradient reuse epochs over each imagined rollout batch (`>= 1`, default `1`, SOTA `3`).
-    pub ppo_epochs: usize,
-    /// PPO clipped trust-region epsilon in `[0.0, 1.0)` (`0.0` = unclipped PG [default], SOTA `0.2`).
-    pub ppo_clip_eps: f32,
-    /// When `true`, whiten advantages by batch standard deviation after percentile scaling
-    /// (default `false` for legacy parity, SOTA `true`).
-    pub normalize_advantage_std: bool,
-    /// Epistemic curiosity weight `beta >= 0.0` adding clamped critic-ensemble disagreement
-    /// `beta * std_k(V_k(s_{h+1}))` to imagined rewards (default `0.0`, SOTA `0.05`).
-    pub curiosity_beta: f32,
-    /// TD-error prioritized replay exponent `alpha >= 0.0` controlling start-state sampling focus
-    /// (`0.0` = uniform [default], SOTA `0.6`).
-    pub prioritized_replay_alpha: f32,
-    /// Optional MPC-to-policy expert distillation NLL loss weight (`>= 0.0`, default `0.0`).
-    pub mpc_distill_weight: f32,
-    /// Run MPC expert distillation every `mpc_distill_every` iterations (`>= 1`, default `4`).
-    pub mpc_distill_every: usize,
-    /// Number of sampled root states distilled via MPC per distillation step (`>= 1`, default `2`,
-    /// capped at `batch_size`).
-    pub mpc_distill_batch_size: usize,
-    /// Optional [`OmniPlannerConfig`] used when `mpc_distill_weight > 0.0` to query an Object-Aware
-    /// MPC expert on sampled root states and distill its action into the sub-ms Actor.
-    pub mpc_distill_planner: Option<OmniPlannerConfig>,
-    /// When `true`, extract imagination step `h >= 1` RL features directly from
-    /// `step_out.future_pyramid` (`extract_rl_features_from_future_mode`) instead of re-running
-    /// `encoder + neck` (default `false` for legacy parity, SOTA `true`).
-    pub use_future_pyramid_features: bool,
-    /// Imagination reward objectives evaluated at every imagined step (default `[NeuralReward { weight: 1.0 }]`;
-    /// supports zero-shot object-aware objectives like `Approach`, `Avoid`, `AlignAxis`, `KeepVisible`).
-    pub objectives: Vec<OmniPlanObjective>,
-    /// ODE sampling config for imagination rollouts inside [`crate::BatchedOmniRolloutEngine`].
-    pub sample: SampleConfig,
-    /// NMS configuration used when `objectives` require decoding imagined [`crate::FuturePyramid`] boxes.
-    pub nms: NmsConfig,
-    /// IoU score fusion exponent in `[0.0, 1.0]` for imagined detections.
-    pub iou_alpha: f32,
-    /// Enable `F16` AMP + [`folo_nn::amp::GradScaler`] for Critic ensemble trunk updates
-    /// (Actor sampling, Actor policy-gradient updates, and two-hot / policy distribution math
-    /// always run in strict `F32`).
-    pub amp: bool,
-    /// Deterministic master seed.
-    pub seed: u64,
-    /// Execution device (`Device::Cpu` or GPU).
-    #[serde(skip)]
-    pub device: Device,
-}
-
-impl Default for OmniRlTrainConfig {
-    fn default() -> Self {
-        Self {
-            iterations: 100,
-            batch_size: 16,
-            rank_actions: false,
-            relation_weight: 0.0,
-            imagination_horizon: 8,
-            gamma: 0.99,
-            lambda: 0.95,
-            actor_lr: 3e-4,
-            critic_lr: 3e-4,
-            weight_decay: 1e-4,
-            grad_clip: 10.0,
-            entropy_coef: 3e-4,
-            critic_ema_tau: 0.02,
-            critic_slow_reg: 1.0,
-            return_ema_decay: 0.99,
-            return_scale_floor: 1.0,
-            offline_critic_weight: 0.25,
-            bc_weight: 0.0,
-            ppo_epochs: 1,
-            ppo_clip_eps: 0.0,
-            normalize_advantage_std: false,
-            curiosity_beta: 0.0,
-            prioritized_replay_alpha: 0.0,
-            mpc_distill_weight: 0.0,
-            mpc_distill_every: 4,
-            mpc_distill_batch_size: 2,
-            mpc_distill_planner: None,
-            use_future_pyramid_features: false,
-            objectives: vec![OmniPlanObjective::NeuralReward { weight: 1.0 }],
-            sample: SampleConfig::default(),
-            nms: NmsConfig::default(),
-            iou_alpha: DEFAULT_IOU_FUSION_ALPHA,
-            amp: false,
-            seed: 0,
-            device: Device::Cpu,
-        }
+folo_data::data_structs! {
+    /// Native configuration for [`crate::rl::OmniRlTrainer`] (DreamerV3 / TD-MPC2 / PPO / Expected-Q imagination Actor-Critic).
+    #[serde(default)]
+    @default OmniRlTrainConfig {
+        pub iterations: usize = 100 => "Total imagination Actor-Critic update iterations (`>= 1`).",
+        pub batch_size: usize = 16 => "Number of parallel imagination trajectories `B` rolled out per iteration (`>= 1`).",
+        pub rank_actions: bool => "Compare actions at each replay root (3 branches for discrete >= 3 actions, or 2 for binary/continuous).",
+        pub relation_weight: f32 => "Weight of replay-derived action preferences for ObjectRelations policies (`0.0` disables).",
+        pub imagination_horizon: usize = 8 => "Imagination rollout horizon `H >= 1` (default `8`).",
+        pub gamma: f32 = 0.99 => "Discount factor `gamma` in `[0.0, 1.0]` (default `0.99`).",
+        pub lambda: f32 = 0.95 => "TD(λ) trace parameter `lambda` in `[0.0, 1.0]` (default `0.95`).",
+        pub actor_lr: f64 = 3e-4 => "AdamW learning rate for the Actor (`> 0.0`, default `3e-4`).",
+        pub critic_lr: f64 = 3e-4 => "AdamW learning rate for the Critic ensemble (`> 0.0`, default `3e-4`).",
+        pub weight_decay: f64 = 1e-4 => "AdamW decoupled weight decay (`>= 0.0`, default `1e-4`).",
+        pub grad_clip: f32 = 10.0 => "Global gradient-norm clip threshold (`> 0.0`, default `10.0`).",
+        pub entropy_coef: f32 = 3e-4 => "Policy entropy bonus coefficient (`>= 0.0`, default `3e-4`).",
+        pub critic_ema_tau: f32 = 0.02 => "Slow EMA update rate `tau` for target critics in `(0.0, 1.0]` (default `0.02`).",
+        pub critic_slow_reg: f32 = 1.0 => "DreamerV3 slow-EMA target critic regularization weight (`>= 0.0`, default `1.0`).",
+        pub return_ema_decay: f32 = 0.99 => "DreamerV3 percentile return normalizer EMA decay in `[0.0, 1.0)` (default `0.99`).",
+        pub return_scale_floor: f32 = 1.0 => "Minimum scale floor for `ReturnNormalizer` (`> 0.0`, default `1.0`).",
+        pub offline_critic_weight: f32 = 0.25 => "Weight on offline real-dataset TD(λ) critic grounding loss (`>= 0.0`, default `0.25`).",
+        pub bc_weight: f32 => "Optional behavior-cloning NLL anchor weight on offline dataset actions (`>= 0.0`, default `0.0`).",
+        pub ppo_epochs: usize = 1 => "Number of gradient reuse epochs over each imagined rollout batch (`>= 1`, default `1`, SOTA `3`).",
+        pub ppo_clip_eps: f32 => "PPO clipped trust-region epsilon in `[0.0, 1.0)` (`0.0` = unclipped PG, SOTA `0.2`).",
+        pub normalize_advantage_std: bool => "When `true`, whiten advantages by batch standard deviation after percentile scaling.",
+        pub curiosity_beta: f32 => "Epistemic curiosity weight `beta >= 0.0` adding clamped critic-ensemble disagreement to imagined rewards.",
+        pub prioritized_replay_alpha: f32 => "TD-error prioritized replay exponent `alpha >= 0.0` (`0.0` = uniform, SOTA `0.6`).",
+        pub mpc_distill_weight: f32 => "Optional MPC-to-policy expert distillation NLL loss weight (`>= 0.0`, default `0.0`).",
+        pub mpc_distill_every: usize = 4 => "Run MPC expert distillation every `mpc_distill_every` iterations (`>= 1`, default `4`).",
+        pub mpc_distill_batch_size: usize = 2 => "Number of sampled root states distilled via MPC per distillation step (`>= 1`, default `2`).",
+        pub mpc_distill_planner: Option<OmniPlannerConfig> => "Optional `OmniPlannerConfig` used when `mpc_distill_weight > 0.0`.",
+        pub use_future_pyramid_features: bool => "When `true`, extract imagination step `h >= 1` RL features directly from `FuturePyramid`.",
+        pub objectives: Vec<OmniPlanObjective> = vec![OmniPlanObjective::NeuralReward { weight: 1.0 }] => "Imagination reward objectives evaluated at every imagined step.",
+        pub sample: SampleConfig => "ODE sampling config for imagination rollouts inside `BatchedOmniRolloutEngine`.",
+        pub nms: NmsConfig => "NMS configuration used when `objectives` require decoding imagined `FuturePyramid` boxes.",
+        pub iou_alpha: f32 = DEFAULT_IOU_FUSION_ALPHA => "IoU score fusion exponent in `[0.0, 1.0]` for imagined detections.",
+        pub amp: bool => "Enable `F16` AMP + `GradScaler` for Critic ensemble trunk updates.",
+        pub seed: u64 => "Deterministic master seed.",
+        #[serde(skip)] pub device: Device = Device::Cpu => "Execution device (`Device::Cpu` or GPU).",
     }
 }
 
@@ -203,42 +108,24 @@ impl OmniRlTrainConfig {
     }
 
     builder_setters! {
-        /// Set total imagination update iterations (`>= 1`).
-        with_iterations(iterations: usize);
-        /// Set parallel imagination batch size `B >= 1`.
-        with_batch_size(batch_size: usize);
-        /// Set imagination horizon `H >= 1`.
-        with_imagination_horizon(imagination_horizon: usize);
-        /// Set entropy bonus coefficient.
-        with_entropy_coef(entropy_coef: f32);
-        /// Set offline critic grounding weight (`>= 0.0`).
-        with_offline_critic_weight(offline_critic_weight: f32);
-        /// Set offline behavior-cloning NLL weight (`>= 0.0`).
-        with_bc_weight(bc_weight: f32);
-        /// Guide discrete or continuous actions using motion and returns observed in replay.
-        with_relation_weight(relation_weight: f32);
-        /// Enable or disable batch standard-deviation advantage whitening.
-        with_normalize_advantage_std(normalize_advantage_std: bool);
-        /// Set critic-ensemble epistemic curiosity bonus weight (`>= 0.0`).
-        with_curiosity_beta(curiosity_beta: f32);
-        /// Set TD-error prioritized start-state sampling exponent `alpha >= 0.0`.
-        with_prioritized_replay_alpha(prioritized_replay_alpha: f32);
-        /// Set how many sampled root states are queried by MPC on each distillation step (`>= 1`).
-        with_mpc_distill_batch_size(mpc_distill_batch_size: usize);
-        /// Enable or disable zero-re-encode `FuturePyramid` RL features on imagination steps `h >= 1`.
-        with_use_future_pyramid_features(use_future_pyramid_features: bool);
-        /// Set imagination reward objectives (`NeuralReward`, `Approach`, `Avoid`, `AlignAxis`, `KeepVisible`).
-        with_objectives(objectives: Vec<OmniPlanObjective>);
-        /// Set imagination rollout ODE sampling configuration.
-        with_sample(sample: SampleConfig);
-        /// Set NMS config for object-aware imagination scoring.
-        with_nms(nms: NmsConfig);
-        /// Enable or disable `F16` AMP + `GradScaler`.
-        with_amp(amp: bool);
-        /// Set deterministic seed.
-        with_seed(seed: u64);
-        /// Set execution device (`Device::Cpu` or GPU).
-        with_device(device: Device);
+        with_iterations(iterations: usize) => "Set total imagination update iterations (`>= 1`).";
+        with_batch_size(batch_size: usize) => "Set parallel imagination batch size `B >= 1`.";
+        with_imagination_horizon(imagination_horizon: usize) => "Set imagination horizon `H >= 1`.";
+        with_entropy_coef(entropy_coef: f32) => "Set entropy bonus coefficient.";
+        with_offline_critic_weight(offline_critic_weight: f32) => "Set offline critic grounding weight (`>= 0.0`).";
+        with_bc_weight(bc_weight: f32) => "Set offline behavior-cloning NLL weight (`>= 0.0`).";
+        with_relation_weight(relation_weight: f32) => "Guide discrete or continuous actions using motion and returns observed in replay.";
+        with_normalize_advantage_std(normalize_advantage_std: bool) => "Enable or disable batch standard-deviation advantage whitening.";
+        with_curiosity_beta(curiosity_beta: f32) => "Set critic-ensemble epistemic curiosity bonus weight (`>= 0.0`).";
+        with_prioritized_replay_alpha(prioritized_replay_alpha: f32) => "Set TD-error prioritized start-state sampling exponent `alpha >= 0.0`.";
+        with_mpc_distill_batch_size(mpc_distill_batch_size: usize) => "Set how many sampled root states are queried by MPC on each distillation step (`>= 1`).";
+        with_use_future_pyramid_features(use_future_pyramid_features: bool) => "Enable or disable zero-re-encode `FuturePyramid` RL features on imagination steps `h >= 1`.";
+        with_objectives(objectives: Vec<OmniPlanObjective>) => "Set imagination reward objectives (`NeuralReward`, `Approach`, `Avoid`, `AlignAxis`, `KeepVisible`).";
+        with_sample(sample: SampleConfig) => "Set imagination rollout ODE sampling configuration.";
+        with_nms(nms: NmsConfig) => "Set NMS config for object-aware imagination scoring.";
+        with_amp(amp: bool) => "Enable or disable `F16` AMP + `GradScaler`.";
+        with_seed(seed: u64) => "Set deterministic seed.";
+        with_device(device: Device) => "Set execution device (`Device::Cpu` or GPU).";
     }
 
     /// Set `(gamma, lambda)` for survival-weighted TD(λ) returns.
@@ -303,53 +190,31 @@ impl OmniRlTrainConfig {
     }
 }
 
-/// Metrics summary returned by [`crate::rl::OmniRlTrainer::train`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct OmniRlTrainReport {
-    /// Whether replay provided a usable motion and reward signal for the relation loss.
-    #[serde(default)]
-    pub relation_prior_active: bool,
-    /// Total imagination iterations executed.
-    pub iterations_completed: usize,
-    /// Total finite Actor optimizer steps applied.
-    pub actor_steps: u64,
-    /// Total finite Critic optimizer steps applied.
-    pub critic_steps: u64,
-    /// Per-iteration total Critic loss (imagination two-hot CE + slow reg + optional offline grounding).
-    pub critic_losses: Vec<f32>,
-    /// Per-iteration total Actor loss (advantage/expected-Q PG - entropy bonus + optional BC/MPC distill).
-    pub actor_losses: Vec<f32>,
-    /// Per-iteration mean policy entropy across imagined steps.
-    pub entropies: Vec<f32>,
-    /// Per-iteration mean imagined TD(λ) return `mean(R_0^lambda)` at the root step `h = 0`.
-    pub mean_imagined_returns: Vec<f32>,
-    /// Per-iteration mean predicted live critic value `mean(V(s_h))`.
-    pub mean_critic_values: Vec<f32>,
-    /// Final [`crate::rl::ReturnNormalizer::scale`] after training.
-    pub return_scale: f32,
-    /// Final 5th-percentile EMA bound of [`crate::rl::ReturnNormalizer`].
-    pub return_ema_lo: f32,
-    /// Final 95th-percentile EMA bound of [`crate::rl::ReturnNormalizer`].
-    pub return_ema_hi: f32,
-    /// Last recorded Critic loss (`NaN` if zero iterations).
-    pub final_critic_loss: f32,
-    /// Last recorded Actor loss (`NaN` if zero iterations).
-    pub final_actor_loss: f32,
-    /// Last recorded mean imagined return (`NaN` if zero iterations).
-    pub final_imagined_return: f32,
-}
-
-/// Summary returned by [`crate::rl::OmniRlTrainer::collect_env_episodes`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct OmniCollectReport {
-    /// Number of newly collected episodes appended to the trainer's episode pool.
-    pub episodes_collected: usize,
-    /// Total transitions collected across all new episodes.
-    pub transitions_collected: usize,
-    /// Mean undiscounted environment episode return across collected episodes.
-    pub mean_episode_return: f32,
-    /// Mean episode length in steps across collected episodes.
-    pub mean_episode_steps: f32,
-    /// Total episodes currently in the trainer's replay pool after collection.
-    pub total_pool_episodes: usize,
+folo_data::data_structs! {
+    /// Metrics summary returned by [`crate::rl::OmniRlTrainer::train`].
+    OmniRlTrainReport {
+        @def pub relation_prior_active: bool => "Whether replay provided a usable motion and reward signal for the relation loss.",
+        pub iterations_completed: usize => "Total imagination iterations executed.",
+        pub actor_steps: u64 => "Total finite Actor optimizer steps applied.",
+        pub critic_steps: u64 => "Total finite Critic optimizer steps applied.",
+        pub critic_losses: Vec<f32> => "Per-iteration total Critic loss.",
+        pub actor_losses: Vec<f32> => "Per-iteration total Actor loss.",
+        pub entropies: Vec<f32> => "Per-iteration mean policy entropy across imagined steps.",
+        pub mean_imagined_returns: Vec<f32> => "Per-iteration mean imagined TD(λ) return at the root step `h = 0`.",
+        pub mean_critic_values: Vec<f32> => "Per-iteration mean predicted live critic value `mean(V(s_h))`.",
+        pub return_scale: f32 => "Final `ReturnNormalizer::scale` after training.",
+        pub return_ema_lo: f32 => "Final 5th-percentile EMA bound of `ReturnNormalizer`.",
+        pub return_ema_hi: f32 => "Final 95th-percentile EMA bound of `ReturnNormalizer`.",
+        pub final_critic_loss: f32 => "Last recorded Critic loss (`NaN` if zero iterations).",
+        pub final_actor_loss: f32 => "Last recorded Actor loss (`NaN` if zero iterations).",
+        pub final_imagined_return: f32 => "Last recorded mean imagined return (`NaN` if zero iterations).",
+    }
+    /// Summary returned by [`crate::rl::OmniRlTrainer::collect_env_episodes`].
+    OmniCollectReport {
+        pub episodes_collected: usize => "Number of newly collected episodes appended to the trainer's episode pool.",
+        pub transitions_collected: usize => "Total transitions collected across all new episodes.",
+        pub mean_episode_return: f32 => "Mean undiscounted environment episode return across collected episodes.",
+        pub mean_episode_steps: f32 => "Mean episode length in steps across collected episodes.",
+        pub total_pool_episodes: usize => "Total episodes currently in the trainer's replay pool after collection.",
+    }
 }

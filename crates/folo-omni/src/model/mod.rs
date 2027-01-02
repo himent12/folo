@@ -63,19 +63,15 @@ pub(crate) struct OmniVelocityOpts {
     pub compute_reward_done: bool,
 }
 
-/// Output of one unified FOLO-Omni velocity evaluation ([`FoloOmniModel::predict_velocity_omni`]).
-#[derive(Debug, Clone)]
-pub struct OmniVelocityOutput {
-    /// Predicted rectified-flow velocity `[B, C_z, H_op, W_op]`.
-    pub velocity: Tensor,
-    /// Optional predicted scalar reward in symlog space `[B, 1]`.
-    pub reward: Option<Tensor>,
-    /// Optional 2-class termination logits `[B, 2]` (`[running, done]`).
-    pub done_logits: Option<Tensor>,
-    /// Optional updated recurrent spatial memory state `[B, C_mem, H_op/8, W_op/8]`.
-    pub memory_out: Option<Tensor>,
-    /// Optional World → Vision future feature pyramid (`emit_future = true`).
-    pub future_pyramid: Option<FuturePyramid>,
+folo_data::data_structs! {
+    /// Output of one unified FOLO-Omni velocity evaluation ([`FoloOmniModel::predict_velocity_omni`]).
+    @plain Debug, Clone OmniVelocityOutput {
+        pub velocity: Tensor => "Predicted rectified-flow velocity `[B, C_z, H_op, W_op]`.",
+        pub reward: Option<Tensor> => "Optional predicted scalar reward in symlog space `[B, 1]`.",
+        pub done_logits: Option<Tensor> => "Optional 2-class termination logits `[B, 2]` (`[running, done]`).",
+        pub memory_out: Option<Tensor> => "Optional updated recurrent spatial memory state `[B, C_mem, H_op/8, W_op/8]`.",
+        pub future_pyramid: Option<FuturePyramid> => "Optional World → Vision future feature pyramid (`emit_future = true`).",
+    }
 }
 
 impl From<OmniVelocityOutput> for VelocityOutput {
@@ -215,15 +211,10 @@ impl FoloOmniModel {
     }
 
     pub_accessors! {
-        /// Number of single-frame GPU `detect_image` calls answered from a cached [`ForwardPlans`] replay.
-        call vision_plan_replays => vision_plans.replays() -> u64;
-        /// Number of GPU `decode_future_head_eval` / `decode_branch_detections` calls answered from a
-        /// cached [`ForwardPlans`] replay.
-        call future_head_plan_replays => future_head_plans.replays() -> u64;
-        /// Unified model configuration.
-        ref config => config: OmniModelConfig;
-        /// Cached [`WorldModelConfig`] view for `folo-world` runtime compatibility.
-        ref world_config => world_config: WorldModelConfig;
+        call vision_plan_replays => vision_plans.replays() -> u64 = "Number of single-frame GPU `detect_image` calls answered from a cached [`ForwardPlans`] replay.";
+        call future_head_plan_replays => future_head_plans.replays() -> u64 = "Number of GPU `decode_future_head_eval` / `decode_branch_detections` calls answered from a cached [`ForwardPlans`] replay.";
+        ref config => config: OmniModelConfig = "Unified model configuration.";
+        ref world_config => world_config: WorldModelConfig = "Cached [`WorldModelConfig`] view for `folo-world` runtime compatibility.";
     }
 
     /// Total learnable parameter count (buffers excluded).

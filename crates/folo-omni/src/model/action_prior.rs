@@ -23,18 +23,17 @@ pub(crate) const ACTION_PRIOR_LOG_STD_MAX: f32 = 2.0;
 /// Small output projection initialization std so step-0 action priors start near-uniform / zero-mean.
 const ACTION_PRIOR_OUT_INIT_STD: f32 = 0.01;
 
-/// Sampling strategy for converting an [`ActionPriorOutput`] into a concrete next action.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub enum ActionForecastSampling {
-    /// Deterministic argmax (discrete) or predicted mean (continuous).
-    #[default]
-    Greedy,
-    /// Stochastic sampling with positive finite `temperature > 0.0` (Gumbel-Max on-device for
-    /// discrete; Gaussian `mean + temperature * exp(clamped_log_std) * eps` for continuous).
-    Sample {
-        /// Positive sampling temperature (`> 0.0`, finite).
-        temperature: f32,
-    },
+folo_data::data_enums! {
+    /// Sampling strategy for converting an [`ActionPriorOutput`] into a concrete next action.
+    @plain Debug, Clone, Copy, Default, PartialEq ActionForecastSampling {
+        #[default] Greedy => "Deterministic argmax (discrete) or predicted mean (continuous).",
+        Sample { temperature: f32 => "Positive sampling temperature (`> 0.0`, finite)." } => "Stochastic sampling with positive finite `temperature > 0.0` (Gumbel-Max on-device for discrete; Gaussian `mean + temperature * exp(clamped_log_std) * eps` for continuous).",
+    }
+    /// Causal next-action distribution emitted by [`ActionPriorHead::forward`].
+    @plain Debug, Clone ActionPriorOutput {
+        Discrete { logits: Tensor => "Raw action logits `[B, num_actions]` in `F32`." } => "Unnormalized categorical logits `[B, num_actions]` in `F32`.",
+        Continuous { mean: Tensor => "Predicted action mean `[B, dim]` in `F32`.", log_std: Tensor => "Unclamped log standard deviation `[B, dim]` in `F32`." } => "Diagonal Gaussian action prior in `F32`.",
+    }
 }
 
 impl ActionForecastSampling {
@@ -53,23 +52,6 @@ impl ActionForecastSampling {
         }
         Ok(())
     }
-}
-
-/// Causal next-action distribution emitted by [`ActionPriorHead::forward`].
-#[derive(Debug, Clone)]
-pub enum ActionPriorOutput {
-    /// Unnormalized categorical logits `[B, num_actions]` in `F32`.
-    Discrete {
-        /// Raw action logits `[B, num_actions]` in `F32`.
-        logits: Tensor,
-    },
-    /// Diagonal Gaussian action prior in `F32`.
-    Continuous {
-        /// Predicted action mean `[B, dim]` in `F32`.
-        mean: Tensor,
-        /// Unclamped log standard deviation `[B, dim]` in `F32`.
-        log_std: Tensor,
-    },
 }
 
 impl ActionPriorOutput {

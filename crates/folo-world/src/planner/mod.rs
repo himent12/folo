@@ -29,13 +29,6 @@ mod mppi;
 mod scoring;
 mod value_bootstrap;
 
-use folo_core::rng::Rng;
-use folo_data::{
-    Image, mix_seed,
-    world::{Action, ActionSpace},
-};
-use serde::{Deserialize, Serialize};
-
 use crate::batched_rollout::helpers::own_memory;
 use crate::batched_rollout::{BatchedNoiseMode, BatchedRolloutEngine, BatchedRolloutState};
 use crate::config::WorldActionConfig;
@@ -45,6 +38,11 @@ use crate::error::{
 use crate::model::WorldModel;
 use crate::rollout::RolloutState;
 use crate::sampler::SampleConfig;
+use folo_core::rng::Rng;
+use folo_data::{
+    Image, mix_seed,
+    world::{Action, ActionSpace},
+};
 
 use self::beam::plan_beam;
 use self::cem::plan_sampling;
@@ -63,21 +61,15 @@ pub use self::{
     scoring::{chunk_root_state, decode_done_logits_f64, decode_symlog_rewards, pad_actions_to_batch},
 };
 
-/// Planning algorithm executed by [`WorldPlanner`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PlannerKind {
-    /// Exact tree search evaluating every discrete action sequence in `A^H` (bounded by
-    /// `PlannerConfig::max_branches`).
-    Exhaustive,
-    /// Batched beam search expanding the top `beam_width` trajectories per step and pruning
-    /// on-device via [`BatchedRolloutEngine::select_branches`].
-    BeamSearch,
-    /// Cross-Entropy Method iterating elite selection and momentum distribution updates.
-    #[default]
-    Cem,
-    /// Model Predictive Path Integral with softmax importance-weighted trajectory updates.
-    Mppi,
+folo_data::data_enums! {
+    /// Planning algorithm executed by [`WorldPlanner`].
+    #[serde(rename_all = "snake_case")]
+    [Default, Hash] PlannerKind {
+        Exhaustive => "Exact tree search evaluating every discrete action sequence in `A^H` (bounded by `PlannerConfig::max_branches`).",
+        BeamSearch => "Batched beam search expanding the top `beam_width` trajectories per step and pruning on-device via [`BatchedRolloutEngine::select_branches`].",
+        #[default] Cem => "Cross-Entropy Method iterating elite selection and momentum distribution updates.",
+        Mppi => "Model Predictive Path Integral with softmax importance-weighted trajectory updates.",
+    }
 }
 
 mod noise_mode_serde {
@@ -105,75 +97,29 @@ mod noise_mode_serde {
     }
 }
 
-/// Configuration for [`WorldPlanner`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PlannerConfig {
-    /// Planning algorithm (`Exhaustive`, `BeamSearch`, `Cem`, or `Mppi`).
-    pub kind: PlannerKind,
-    /// Number of planned macro-actions (`H >= 1`).
-    pub horizon: usize,
-    /// Per-step reward discount factor `gamma` in `(0.0, 1.0]`.
-    pub discount: f32,
-    /// Non-negative penalty subtracted proportionally to termination probability (`>= 0.0`).
-    pub terminal_penalty: f32,
-    /// Multiply future rewards and penalties by cumulative survival probability `prod (1 - p_done)`.
-    pub survival_weighting: bool,
-    /// Carry and shift (`step t <- step t+1`) the optimized plan across consecutive planning calls.
-    pub warm_start: bool,
-    /// Deterministic RNG seed for action sampling and frame-context rollout seeding.
-    pub seed: u64,
-    /// Number of consecutive world-model transitions per planned macro-action (`>= 1`).
-    pub action_repeat: usize,
-    /// Noise sharing mode across parallel branches (default [`BatchedNoiseMode::Shared`] CRN).
-    #[serde(with = "noise_mode_serde")]
-    pub noise_mode: BatchedNoiseMode,
-    /// Maximum `A^H` sequence count allowed by [`PlannerKind::Exhaustive`].
-    pub max_branches: usize,
-    /// Number of surviving beams kept after each step of [`PlannerKind::BeamSearch`].
-    pub beam_width: usize,
-    /// Number of continuous candidate actions expanded per beam in [`PlannerKind::BeamSearch`].
-    pub continuous_branch_factor: usize,
-    /// Candidate trajectories evaluated per iteration of [`PlannerKind::Cem`] or [`PlannerKind::Mppi`].
-    pub num_samples: usize,
-    /// Top trajectories retained to refit the distribution in [`PlannerKind::Cem`].
-    pub num_elites: usize,
-    /// Number of optimization rounds for [`PlannerKind::Cem`] or [`PlannerKind::Mppi`].
-    pub iterations: usize,
-    /// Initial Gaussian exploration standard deviation (in action units) for continuous planners.
-    pub init_std: f32,
-    /// Lower bound on Gaussian standard deviation for continuous CEM / iterative MPPI.
-    pub min_std: f32,
-    /// Exponential moving-average retention factor in `[0.0, 1.0)` for CEM distribution updates
-    /// (`new = momentum * old + (1 - momentum) * elite_fit`).
-    pub momentum: f32,
-    /// Softmax inverse-temperature (`lambda > 0.0`) for [`PlannerKind::Mppi`].
-    pub temperature: f32,
-}
-
-impl Default for PlannerConfig {
-    fn default() -> Self {
-        Self {
-            kind: PlannerKind::Cem,
-            horizon: 6,
-            discount: 0.99,
-            terminal_penalty: 0.0,
-            survival_weighting: true,
-            warm_start: true,
-            seed: 0,
-            action_repeat: 1,
-            noise_mode: BatchedNoiseMode::Shared,
-            max_branches: 1024,
-            beam_width: 8,
-            continuous_branch_factor: 8,
-            num_samples: 32,
-            num_elites: 8,
-            iterations: 3,
-            init_std: 0.5,
-            min_std: 0.05,
-            momentum: 0.25,
-            temperature: 1.0,
-        }
+folo_data::data_structs! {
+    /// Configuration for [`WorldPlanner`].
+    #[serde(default)]
+    @default PlannerConfig {
+        pub kind: PlannerKind = PlannerKind::Cem => "Planning algorithm (`Exhaustive`, `BeamSearch`, `Cem`, or `Mppi`).",
+        pub horizon: usize = 6 => "Number of planned macro-actions (`H >= 1`).",
+        pub discount: f32 = 0.99 => "Per-step reward discount factor `gamma` in `(0.0, 1.0]`.",
+        pub terminal_penalty: f32 = 0.0 => "Non-negative penalty subtracted proportionally to termination probability (`>= 0.0`).",
+        pub survival_weighting: bool = true => "Multiply future rewards and penalties by cumulative survival probability `prod (1 - p_done)`.",
+        pub warm_start: bool = true => "Carry and shift (`step t <- step t+1`) the optimized plan across consecutive planning calls.",
+        pub seed: u64 = 0 => "Deterministic RNG seed for action sampling and frame-context rollout seeding.",
+        pub action_repeat: usize = 1 => "Number of consecutive world-model transitions per planned macro-action (`>= 1`).",
+        #[serde(with = "noise_mode_serde")] pub noise_mode: BatchedNoiseMode = BatchedNoiseMode::Shared => "Noise sharing mode across parallel branches (default [`BatchedNoiseMode::Shared`] CRN).",
+        pub max_branches: usize = 1024 => "Maximum `A^H` sequence count allowed by [`PlannerKind::Exhaustive`].",
+        pub beam_width: usize = 8 => "Number of surviving beams kept after each step of [`PlannerKind::BeamSearch`].",
+        pub continuous_branch_factor: usize = 8 => "Number of continuous candidate actions expanded per beam in [`PlannerKind::BeamSearch`].",
+        pub num_samples: usize = 32 => "Candidate trajectories evaluated per iteration of [`PlannerKind::Cem`] or [`PlannerKind::Mppi`].",
+        pub num_elites: usize = 8 => "Top trajectories retained to refit the distribution in [`PlannerKind::Cem`].",
+        pub iterations: usize = 3 => "Number of optimization rounds for [`PlannerKind::Cem`] or [`PlannerKind::Mppi`].",
+        pub init_std: f32 = 0.5 => "Initial Gaussian exploration standard deviation (in action units) for continuous planners.",
+        pub min_std: f32 = 0.05 => "Lower bound on Gaussian standard deviation for continuous CEM / iterative MPPI.",
+        pub momentum: f32 = 0.25 => "Exponential moving-average retention factor in `[0.0, 1.0)` for CEM distribution updates (`new = momentum * old + (1 - momentum) * elite_fit`).",
+        pub temperature: f32 = 1.0 => "Softmax inverse-temperature (`lambda > 0.0`) for [`PlannerKind::Mppi`].",
     }
 }
 
@@ -311,56 +257,38 @@ impl PlannerConfig {
 }
 
 impl_with_setters!(PlannerConfig {
-    /// Set the discount factor `gamma` in `(0.0, 1.0]`.
-    with_discount(discount: f32) => discount,
-    /// Set the non-negative terminal penalty subtracted on predicted terminations.
-    with_terminal_penalty(penalty: f32) => terminal_penalty,
-    /// Enable or disable survival-probability weighting across future steps.
-    with_survival_weighting(on: bool) => survival_weighting,
-    /// Enable or disable receding-horizon warm-start shifting between planning calls.
-    with_warm_start(on: bool) => warm_start,
-    /// Set the deterministic planner seed.
-    with_seed(seed: u64) => seed,
-    /// Set the number of consecutive transitions per planned macro-action (`>= 1`).
-    with_action_repeat(action_repeat: usize) => action_repeat,
-    /// Set the batched noise sharing mode (`Shared` CRN vs `Independent`).
-    with_noise_mode(noise_mode: BatchedNoiseMode) => noise_mode,
-    /// Set the CEM momentum factor in `[0.0, 1.0)`.
-    with_momentum(momentum: f32) => momentum,
-    /// Set the number of optimization iterations (CEM / iterative MPPI).
-    with_iterations(iterations: usize) => iterations,
-    /// Set the continuous candidate branch factor per beam for [`PlannerKind::BeamSearch`].
-    with_continuous_branch_factor(factor: usize) => continuous_branch_factor,
-    /// Set the maximum allowed `A^H` branch count for [`PlannerKind::Exhaustive`].
-    with_max_branches(max_branches: usize) => max_branches,
+    with_discount(discount: f32) => discount: "Set the discount factor `gamma` in `(0.0, 1.0]`.",
+    with_terminal_penalty(penalty: f32) => terminal_penalty: "Set the non-negative terminal penalty subtracted on predicted terminations.",
+    with_survival_weighting(on: bool) => survival_weighting: "Enable or disable survival-probability weighting across future steps.",
+    with_warm_start(on: bool) => warm_start: "Enable or disable receding-horizon warm-start shifting between planning calls.",
+    with_seed(seed: u64) => seed: "Set the deterministic planner seed.",
+    with_action_repeat(action_repeat: usize) => action_repeat: "Set the number of consecutive transitions per planned macro-action (`>= 1`).",
+    with_noise_mode(noise_mode: BatchedNoiseMode) => noise_mode: "Set the batched noise sharing mode (`Shared` CRN vs `Independent`).",
+    with_momentum(momentum: f32) => momentum: "Set the CEM momentum factor in `[0.0, 1.0)`.",
+    with_iterations(iterations: usize) => iterations: "Set the number of optimization iterations (CEM / iterative MPPI).",
+    with_continuous_branch_factor(factor: usize) => continuous_branch_factor: "Set the continuous candidate branch factor per beam for [`PlannerKind::BeamSearch`].",
+    with_max_branches(max_branches: usize) => max_branches: "Set the maximum allowed `A^H` branch count for [`PlannerKind::Exhaustive`].",
 });
 
-/// Output of one MPC planning call.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PlanResult {
-    /// Immediate macro-action recommended for execution (`action_sequence[0]`).
-    pub best_action: Action,
-    /// Full planned macro-action sequence of length `PlannerConfig::horizon`.
-    pub action_sequence: Vec<Action>,
-    /// Expected discounted (and optionally survival-weighted) cumulative return of the plan.
-    pub expected_return: f32,
-    /// Predicted survival probability `prod_t (1 - done_prob_t)` in `[0.0, 1.0]` over the plan.
-    pub survival_prob: f32,
-    /// Total candidate branches / trajectories evaluated during this planning call.
-    pub branches_evaluated: usize,
-    /// Imagined single-branch transitions of all evaluated trajectories. Trajectories with a common prefix can
-    /// share its transitions, so a planner may execute fewer.
-    pub imagined_steps: usize,
+folo_data::data_structs! {
+    /// Output of one MPC planning call.
+    PlanResult {
+        pub best_action: Action => "Immediate macro-action recommended for execution (`action_sequence[0]`).",
+        pub action_sequence: Vec<Action> => "Full planned macro-action sequence of length `PlannerConfig::horizon`.",
+        pub expected_return: f32 => "Expected discounted (and optionally survival-weighted) cumulative return of the plan.",
+        pub survival_prob: f32 => "Predicted survival probability `prod_t (1 - done_prob_t)` in `[0.0, 1.0]` over the plan.",
+        pub branches_evaluated: usize => "Total candidate branches / trajectories evaluated during this planning call.",
+        pub imagined_steps: usize => "Imagined single-branch transitions of all evaluated trajectories. Trajectories with a common prefix can share its transitions, so a planner may execute fewer.",
+    }
 }
 
-/// Persisted warm-start payload carried across receding-horizon planning calls.
-#[doc(hidden)]
-#[derive(Debug, Clone)]
-pub enum WarmStartState {
-    /// Nominal action sequence for beam search.
-    Beam(BeamWarmStart),
-    /// Action-distribution parameters for CEM / MPPI sampling planners.
-    Dist(DistWarmStart),
+folo_data::data_enums! {
+    /// Persisted warm-start payload carried across receding-horizon planning calls.
+    #[doc(hidden)]
+    @plain Debug, Clone WarmStartState {
+        Beam(BeamWarmStart) => "Nominal action sequence for beam search.",
+        Dist(DistWarmStart) => "Action-distribution parameters for CEM / MPPI sampling planners.",
+    }
 }
 
 impl WarmStartState {

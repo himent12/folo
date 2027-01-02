@@ -129,8 +129,7 @@ impl ObjectAwareBranchScorer {
     }
 
     pub_accessors! {
-        /// Active list of [`OmniPlanObjective`]s.
-        ref objectives => objectives : [OmniPlanObjective];
+        ref objectives => objectives : [OmniPlanObjective] = "Active list of [`OmniPlanObjective`]s.";
         /// `true` iff any objective inspects detected objects (`Approach`, `Avoid`, `AlignAxis`, or
         /// `KeepVisible`). When `false`, planners can skip `decode_future_head` completely!
         #[inline]

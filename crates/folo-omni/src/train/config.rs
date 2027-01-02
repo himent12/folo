@@ -8,7 +8,6 @@ use folo_data::world::{ActionSpace, FlipActionMap, SequenceAugmentConfig};
 use folo_nn::optim::{AdamW, MuSgd, Optimizer, StandardGroups};
 use folo_nn::{EmaPowerConfig, LrSchedule, WsdTail};
 use folo_world::{SampleConfig, WorldActionConfig, WorldOptimizerChoice};
-use serde::{Deserialize, Serialize};
 
 use super::teacher::VisionTeacherConfig;
 use crate::config::OmniModelConfig;
@@ -22,28 +21,28 @@ const fn default_one_usize() -> usize {
     1
 }
 
-/// Criterion used to select `weights/best.folo` during [`super::OmniTrainer`] validation.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OmniBestMetric {
-    /// Select by 1-step world validation PSNR in `Joint`/`WorldSelfSupervised` modes, or
-    /// negative `val_det_loss` in `VisionOnly` mode (default, backward-compatible).
-    #[default]
-    ValPsnr,
-    /// Select by lowest validation detection loss (`-val_det_loss`), falling back to negative
-    /// training loss when detection validation is unavailable.
-    ValDetLoss,
-    /// Select by a weighted composite of 1-step world validation PSNR (dB) and validation
-    /// `mAP@50` (`[0.0, 1.0]`): `psnr_weight * val_psnr_1step + map50_weight * val_map50`.
+folo_data::data_enums! {
+    /// Criterion used to select `weights/best.folo` during [`super::OmniTrainer`] validation.
+    #[serde(rename_all = "snake_case")]
+    @data [Copy, Default] OmniBestMetric {
+        #[default] ValPsnr => "Select by 1-step world validation PSNR in `Joint`/`WorldSelfSupervised` modes, or negative `val_det_loss` in `VisionOnly` mode (default, backward-compatible).",
+        ValDetLoss => "Select by lowest validation detection loss (`-val_det_loss`), falling back to negative training loss when detection validation is unavailable.",
+        JointComposite {
+            psnr_weight: f32 => "Weight multiplying `val_psnr_1step` (dB, `>= 0.0`).",
+            map50_weight: f32 => "Weight multiplying `val_map50` (`[0.0, 1.0]`, `>= 0.0`).",
+        } => "Select by a weighted composite of 1-step world validation PSNR (dB) and validation `mAP@50` (`[0.0, 1.0]`): `psnr_weight * val_psnr_1step + map50_weight * val_map50`. Example: `psnr_weight = 1.0, map50_weight = 20.0` (see [`Self::joint_balanced`]) weights `+0.05` `mAP@50` equally to `+1.0 dB` 1-step PSNR.",
+    }
+    /// Parameter subset updated during [`super::OmniTrainer`] optimization steps.
     ///
-    /// Example: `psnr_weight = 1.0, map50_weight = 20.0` (see [`Self::joint_balanced`]) weights
-    /// `+0.05` `mAP@50` equally to `+1.0 dB` 1-step PSNR.
-    JointComposite {
-        /// Weight multiplying `val_psnr_1step` (dB, `>= 0.0`).
-        psnr_weight: f32,
-        /// Weight multiplying `val_map50` (`[0.0, 1.0]`, `>= 0.0`).
-        map50_weight: f32,
-    },
+    /// Frozen parameters are held bitwise constant via `set_requires_grad(false)` during each step while
+    /// preserving exact optimizer parameter group layouts for 100% checkpoint resume compatibility.
+    #[serde(rename_all = "snake_case")]
+    [Default, Hash] OmniAdaptScope {
+        #[default] Full => "Train every parameter of `FoloOmniModel` (default; still honors `freeze_encoder_epochs`).",
+        DynamicsAndBridgesOnly => "Freeze perception (`encoder.*`, `neck.*`, `detect_head.*`) and train only `dynamics.*` and bidirectional bridges (`object_prior.*`, `future_adapter.*`, `predictive_gate.*`).",
+        BridgesAndHeadOnly => "Freeze `encoder.*`, `neck.*`, and `dynamics.*`; train only bidirectional bridges (`object_prior.*`, `future_adapter.*`, `predictive_gate.*`) and `detect_head.*`.",
+        DynamicsNormAndBridges => "Parameter-efficient few-shot adaptation (~10–15% of params): freeze perception and heavy dynamics spatial convolutions/attention, training only bridges (`object_prior.*`, `future_adapter.*`, `predictive_gate.*`), conditioning (`dynamics.cond_embed.*`, `dynamics.*.film.*`, `dynamics.out_film.*`), dynamics normalization (`dynamics.*.norm*`, `dynamics.out_norm.*`), stems (`dynamics.in_conv.*`, `dynamics.out_conv.*`), and `dynamics.reward_done_head.*`.",
+    }
 }
 
 impl OmniBestMetric {
@@ -66,31 +65,6 @@ impl OmniBestMetric {
         }
         Ok(())
     }
-}
-
-/// Parameter subset updated during [`super::OmniTrainer`] optimization steps.
-///
-/// Frozen parameters are held bitwise constant via `set_requires_grad(false)` during each step while
-/// preserving exact optimizer parameter group layouts for 100% checkpoint resume compatibility.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OmniAdaptScope {
-    /// Train every parameter of `FoloOmniModel` (default; still honors `freeze_encoder_epochs`).
-    #[default]
-    Full,
-    /// Freeze perception (`encoder.*`, `neck.*`, `detect_head.*`) and train only `dynamics.*` and
-    /// bidirectional bridges (`object_prior.*`, `future_adapter.*`, `predictive_gate.*`).
-    DynamicsAndBridgesOnly,
-    /// Freeze `encoder.*`, `neck.*`, and `dynamics.*`; train only bidirectional bridges
-    /// (`object_prior.*`, `future_adapter.*`, `predictive_gate.*`) and `detect_head.*`.
-    BridgesAndHeadOnly,
-    /// Parameter-efficient few-shot adaptation (~10–15% of params): freeze perception and heavy
-    /// dynamics spatial convolutions/attention, training only bridges (`object_prior.*`,
-    /// `future_adapter.*`, `predictive_gate.*`), conditioning (`dynamics.cond_embed.*`,
-    /// `dynamics.*.film.*`, `dynamics.out_film.*`), dynamics normalization (`dynamics.*.norm*`,
-    /// `dynamics.out_norm.*`), stems (`dynamics.in_conv.*`, `dynamics.out_conv.*`), and
-    /// `dynamics.reward_done_head.*`.
-    DynamicsNormAndBridges,
 }
 
 impl OmniAdaptScope {
@@ -120,176 +94,55 @@ impl OmniAdaptScope {
     }
 }
 
-/// Complete training hyperparameters for [`super::OmniTrainer`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct OmniTrainConfig {
-    /// Training mode (`Joint`, `VisionOnly`, or `WorldSelfSupervised`).
-    pub mode: OmniTrainMode,
-    /// Total training epochs (`>= 1`).
-    pub epochs: u32,
-    /// Minibatch size (`>= 1`).
-    pub batch_size: usize,
-    /// Optimizer choice (`AdamW` default, or `MuSgd`).
-    pub optimizer: WorldOptimizerChoice,
-    /// Peak learning rate (default `3e-4`).
-    pub lr0: f64,
-    /// Learning-rate multiplier applied to `detect_head.*` parameters during `Joint` training
-    /// so the YOLO detection head (initialized with `MAL_CLS_BIAS_PRIOR = -4.595`) converges at
-    /// detection-scale LR (`~1e-3`) while the Rectified Flow dynamics U-Net stays at `lr0` (`~3e-4`).
-    pub head_lr_scale: f64,
-    /// Differential learning-rate multiplier applied to `encoder.*` and `neck.*` parameters
-    /// (default `1.0`; e.g. `0.25` when warm-starting from pretrained `folo-vision` weights).
-    pub encoder_lr_scale: f64,
-    /// Differential learning-rate multiplier applied to `dynamics.*`, `future_adapter.*`, and
-    /// `object_prior.*` parameters (default `1.0`).
-    pub dynamics_lr_scale: f64,
-    /// Number of initial epochs (`0..freeze_encoder_epochs`) during which `encoder.*` and `neck.*`
-    /// parameters are frozen (bitwise unchanged, zero optimizer updates) while detection heads,
-    /// bridges, and dynamics warm up (`0` disables).
-    pub freeze_encoder_epochs: u32,
-    /// Parameter subset trained during each optimization step (`Full` by default; narrow scopes
-    /// freeze excluded parameters bitwise for few-shot / transferred adaptation).
+folo_data::data_structs! {
+    /// Complete training hyperparameters for [`super::OmniTrainer`].
     #[serde(default)]
-    pub adapt_scope: OmniAdaptScope,
-    /// Weight decay applied to the `decay` parameter group (default `1e-2`).
-    pub weight_decay: f64,
-    /// Linear warmup duration in epochs (`>= 0.0`, converted to `round(warmup_epochs * steps_per_epoch)`).
-    pub warmup_epochs: f32,
-    /// Final LR ratio (`lr_end / lr0` in `(0, 1]`, default `0.05`).
-    #[serde(alias = "lrf")]
-    pub lr_min_ratio: f64,
-    /// Fraction of post-warmup WSD schedule spent decaying (`(0, 1]`, default `0.2`).
-    pub wsd_decay_fraction: f64,
-    /// Decay tail shape for the WSD schedule.
-    pub wsd_tail: WsdTail,
-    /// Global gradient norm clipping threshold (`0.0` disables clipping).
-    pub grad_clip: f32,
-    /// Gradient accumulation microbatches per optimizer step (`>= 1`).
-    pub grad_accum_steps: usize,
-    /// Maintain a `PC-PEMA` shadow copy of the model for evaluation and `weights/best.folo` export.
-    pub use_ema: bool,
-    /// `PC-PEMA` power-law EMA configuration.
-    pub ema_power: EmaPowerConfig,
-    /// Enable automatic mixed precision (`F16` autocast + [`folo_nn::amp::GradScaler`]).
-    pub amp: bool,
-    /// Consecutive rollout steps unrolled per world training microbatch for truncated BPTT through
-    /// `SpatialMemoryCell` (`>= 1`, default `1`).
-    pub bptt_steps: usize,
-    /// Probability in `[0.0, 1.0]` of Self-Forcing context substitution after warmup.
-    pub self_forcing_prob: f32,
-    /// Number of consecutive detached Self-Forcing rollouts chained when `bptt_steps == 1`.
-    pub self_forcing_steps: usize,
-    /// Number of stochastic Euler ODE steps (`>= 1`, default `1`) integrated from `z0 ~ N(0, I)`
-    /// per Self-Forcing frame. Setting `2` or `4` injects committed multimodal samples instead of
-    /// 1-step `t = 0` conditional-mean blurs while `1` preserves bit-identical legacy parity.
-    #[serde(default = "default_one_usize")]
-    pub self_forcing_ode_steps: usize,
-    /// Linear ramp duration in epochs over which effective Self-Forcing probability ramps from `0.0`
-    /// at warmup end to `self_forcing_prob` (`0` switches immediately).
-    pub self_forcing_ramp_epochs: u32,
-    /// Probability in `[0.0, 1.0]` of dropping the current action slot `L - 1` to the null token
-    /// during Self-Forcing unrolls so multi-step autonomous rollouts stay in-distribution
-    /// (`0.0` disables for bit-identical legacy parity).
-    #[serde(default)]
-    pub self_forcing_action_drop_prob: f32,
-    /// Diffusion Forcing independent per-context-frame Gaussian noise std (`0.0` disables).
-    pub context_noise_std: f32,
-    /// Repeat factor (`1..=64`, default `4`) applied to terminal (`done == 1`) transitions.
-    pub terminal_oversample: usize,
-    /// Maximum repeat factor (`1..=16`, default `1` = disabled) applied to training windows
-    /// containing minority-class entity boxes when box sidecars are present (`Joint` mode).
-    pub rare_class_oversample: usize,
-    /// Interleave 1 auxiliary static-image vision batch every `aux_vision_every` world optimizer
-    /// steps when an auxiliary dataset is attached via
-    /// [`super::OmniTrainer::with_aux_vision_dataset`] (`0` disables).
-    pub aux_vision_every: usize,
-    /// Loss weight multiplying the auxiliary vision detection loss during interleaved co-training
-    /// (default `1.0`).
-    pub aux_vision_weight: f32,
-    /// Enable deterministic, resumable EMA running-scale balancing between flow and detection
-    /// losses in `Joint` mode (clamped multiplier in `[0.5, 2.5]` applied to `det_loss_weight`;
-    /// default `false` for backward compatibility).
-    pub adaptive_task_balance: bool,
-    /// Criterion used to select `weights/best.folo` during validation (default [`OmniBestMetric::ValPsnr`]).
-    pub best_metric: OmniBestMetric,
-    /// Cache decoded & resized world episodes in RAM (`WorldRamCache` / `CacheMode::Ram`).
-    pub cache_ram: bool,
-    /// Temporally consistent sequence augmentation for `Joint` / `WorldSelfSupervised` training.
-    pub augment: SequenceAugmentConfig,
-    /// Image augmentation for `VisionOnly` training (`None` disables augmentation).
-    pub vision_augment: Option<AugmentConfig>,
-    /// Multi-task Vision-World objective settings.
-    pub objective: OmniObjectiveConfig,
-    /// Frozen vision teacher pseudo-labeling settings for unlabeled or partially-labeled video
-    /// datasets (default disabled — exact legacy behavior).
-    pub vision_teacher: VisionTeacherConfig,
-    /// Default ODE sampling config used for validation rollouts and saved in `.folo` metadata.
-    pub sample: SampleConfig,
-    /// Run validation every `val_every` epochs (`0` disables in-loop validation).
-    pub val_every: u32,
-    /// Maximum validation episodes evaluated per world validation pass.
-    pub val_episodes: usize,
-    /// Autoregressive rollout horizon during world validation.
-    pub val_horizon: usize,
-    /// Worker threads for `SequenceLoader` / `DataLoader` (`0` runs inline deterministically).
-    pub loader_workers: usize,
-    /// Master deterministic RNG seed.
-    pub seed: u64,
-    /// Target compute device (`Device::Cpu` or `Device::Gpu(ordinal)`).
-    #[serde(skip)]
-    pub device: Device,
-}
-
-impl Default for OmniTrainConfig {
-    fn default() -> Self {
-        Self {
-            mode: OmniTrainMode::Joint,
-            epochs: 50,
-            batch_size: 16,
-            optimizer: WorldOptimizerChoice::AdamW,
-            lr0: 3e-4,
-            head_lr_scale: 1.0,
-            encoder_lr_scale: 1.0,
-            dynamics_lr_scale: 1.0,
-            freeze_encoder_epochs: 0,
-            adapt_scope: OmniAdaptScope::Full,
-            weight_decay: 1e-2,
-            warmup_epochs: 3.0,
-            lr_min_ratio: 0.05,
-            wsd_decay_fraction: 0.2,
-            wsd_tail: WsdTail::Cosine,
-            grad_clip: 5.0,
-            grad_accum_steps: 1,
-            use_ema: true,
-            ema_power: EmaPowerConfig::new(0.0),
-            amp: false,
-            bptt_steps: 1,
-            self_forcing_prob: 0.2,
-            self_forcing_steps: 1,
-            self_forcing_ode_steps: 1,
-            self_forcing_ramp_epochs: 0,
-            self_forcing_action_drop_prob: 0.0,
-            context_noise_std: 0.0,
-            terminal_oversample: 4,
-            rare_class_oversample: 1,
-            aux_vision_every: 0,
-            aux_vision_weight: 1.0,
-            adaptive_task_balance: false,
-            best_metric: OmniBestMetric::default(),
-            cache_ram: false,
-            augment: SequenceAugmentConfig::default(),
-            vision_augment: None,
-            objective: OmniObjectiveConfig::default(),
-            vision_teacher: VisionTeacherConfig::default(),
-            sample: SampleConfig::default(),
-            val_every: 5,
-            val_episodes: 2,
-            val_horizon: 4,
-            loader_workers: 0,
-            seed: 0,
-            device: Device::Cpu,
-        }
+    @default OmniTrainConfig {
+        pub mode: OmniTrainMode = OmniTrainMode::Joint => "Training mode (`Joint`, `VisionOnly`, or `WorldSelfSupervised`).",
+        pub epochs: u32 = 50 => "Total training epochs (`>= 1`).",
+        pub batch_size: usize = 16 => "Minibatch size (`>= 1`).",
+        pub optimizer: WorldOptimizerChoice = WorldOptimizerChoice::AdamW => "Optimizer choice (`AdamW` default, or `MuSgd`).",
+        pub lr0: f64 = 3e-4 => "Peak learning rate (default `3e-4`).",
+        pub head_lr_scale: f64 = 1.0 => "Learning-rate multiplier applied to `detect_head.*` parameters during `Joint` training.",
+        pub encoder_lr_scale: f64 = 1.0 => "Differential learning-rate multiplier applied to `encoder.*` and `neck.*` parameters.",
+        pub dynamics_lr_scale: f64 = 1.0 => "Differential learning-rate multiplier applied to `dynamics.*`, `future_adapter.*`, and `object_prior.*`.",
+        pub freeze_encoder_epochs: u32 => "Initial epochs (`0..freeze_encoder_epochs`) during which `encoder.*` and `neck.*` are frozen (`0` disables).",
+        @def pub adapt_scope: OmniAdaptScope = OmniAdaptScope::Full => "Parameter subset trained during each optimization step (`Full` by default).",
+        pub weight_decay: f64 = 1e-2 => "Weight decay applied to the `decay` parameter group (default `1e-2`).",
+        pub warmup_epochs: f32 = 3.0 => "Linear warmup duration in epochs (`>= 0.0`).",
+        #[serde(alias = "lrf")] pub lr_min_ratio: f64 = 0.05 => "Final LR ratio (`lr_end / lr0` in `(0, 1]`, default `0.05`).",
+        pub wsd_decay_fraction: f64 = 0.2 => "Fraction of post-warmup WSD schedule spent decaying (`(0, 1]`, default `0.2`).",
+        pub wsd_tail: WsdTail = WsdTail::Cosine => "Decay tail shape for the WSD schedule.",
+        pub grad_clip: f32 = 5.0 => "Global gradient norm clipping threshold (`0.0` disables clipping).",
+        pub grad_accum_steps: usize = 1 => "Gradient accumulation microbatches per optimizer step (`>= 1`).",
+        pub use_ema: bool = true => "Maintain a `PC-PEMA` shadow copy of the model for evaluation and `weights/best.folo` export.",
+        pub ema_power: EmaPowerConfig = EmaPowerConfig::new(0.0) => "`PC-PEMA` power-law EMA configuration.",
+        pub amp: bool => "Enable automatic mixed precision (`F16` autocast + `GradScaler`).",
+        pub bptt_steps: usize = 1 => "Consecutive rollout steps unrolled per world training microbatch for truncated BPTT (`>= 1`, default `1`).",
+        pub self_forcing_prob: f32 = 0.2 => "Probability in `[0.0, 1.0]` of Self-Forcing context substitution after warmup.",
+        pub self_forcing_steps: usize = 1 => "Number of consecutive detached Self-Forcing rollouts chained when `bptt_steps == 1`.",
+        @def("default_one_usize") pub self_forcing_ode_steps: usize = 1 => "Number of stochastic Euler ODE steps (`>= 1`, default `1`) integrated per Self-Forcing frame.",
+        pub self_forcing_ramp_epochs: u32 => "Linear ramp duration in epochs for Self-Forcing probability (`0` switches immediately).",
+        @def pub self_forcing_action_drop_prob: f32 => "Probability in `[0.0, 1.0]` of dropping the current action slot `L - 1` during Self-Forcing unrolls.",
+        pub context_noise_std: f32 => "Diffusion Forcing independent per-context-frame Gaussian noise std (`0.0` disables).",
+        pub terminal_oversample: usize = 4 => "Repeat factor (`1..=64`, default `4`) applied to terminal (`done == 1`) transitions.",
+        pub rare_class_oversample: usize = 1 => "Maximum repeat factor (`1..=16`, default `1` = disabled) for windows with minority-class boxes.",
+        pub aux_vision_every: usize => "Interleave 1 auxiliary static-image vision batch every `aux_vision_every` world steps (`0` disables).",
+        pub aux_vision_weight: f32 = 1.0 => "Loss weight multiplying the auxiliary vision detection loss during interleaved co-training.",
+        pub adaptive_task_balance: bool => "Enable deterministic, resumable EMA running-scale balancing between flow and detection losses.",
+        pub best_metric: OmniBestMetric => "Criterion used to select `weights/best.folo` during validation (default `ValPsnr`).",
+        pub cache_ram: bool => "Cache decoded & resized world episodes in RAM (`WorldRamCache` / `CacheMode::Ram`).",
+        pub augment: SequenceAugmentConfig => "Temporally consistent sequence augmentation for `Joint` / `WorldSelfSupervised` training.",
+        pub vision_augment: Option<AugmentConfig> => "Image augmentation for `VisionOnly` training (`None` disables augmentation).",
+        pub objective: OmniObjectiveConfig => "Multi-task Vision-World objective settings.",
+        pub vision_teacher: VisionTeacherConfig => "Frozen vision teacher pseudo-labeling settings for unlabeled or partially-labeled video datasets.",
+        pub sample: SampleConfig => "Default ODE sampling config used for validation rollouts and saved in `.folo` metadata.",
+        pub val_every: u32 = 5 => "Run validation every `val_every` epochs (`0` disables in-loop validation).",
+        pub val_episodes: usize = 2 => "Maximum validation episodes evaluated per world validation pass.",
+        pub val_horizon: usize = 4 => "Autoregressive rollout horizon during world validation.",
+        pub loader_workers: usize => "Worker threads for `SequenceLoader` / `DataLoader` (`0` runs inline deterministically).",
+        pub seed: u64 => "Master deterministic RNG seed.",
+        #[serde(skip)] pub device: Device = Device::Cpu => "Target compute device (`Device::Cpu` or `Device::Gpu(ordinal)`).",
     }
 }
 
@@ -463,67 +316,35 @@ impl OmniTrainConfig {
     }
 }
 
-/// Per-epoch training & optional validation report emitted by [`super::OmniTrainer::train_epoch`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct OmniEpochReport {
-    /// 1-based completed epoch index.
-    pub epoch: u32,
-    /// Total optimizer steps completed at the end of this epoch.
-    pub steps_completed: u64,
-    /// Optimizer step windows skipped during this epoch due to non-finite loss or gradient overflow.
-    #[serde(default)]
-    pub steps_skipped: u64,
-    /// Mean training loss breakdown across all samples in this epoch.
-    pub train_loss: OmniLossValues,
-    /// Optional 1-step world validation PSNR (dB) when world validation ran on this epoch.
-    pub val_psnr_1step: Option<f32>,
-    /// Optional vision validation mean detection loss when validation ran on this epoch
-    /// (`VisionOnly` with `val_ds`, or `Joint` when `val_ds` carries bounding-box annotations).
-    pub val_det_loss: Option<f32>,
-    /// Optional validation `mAP@0.50` computed over the exact same detection forward pass as
-    /// `val_det_loss` (zero extra forwards) when validation boxes exist.
-    #[serde(default)]
-    pub val_map50: Option<f32>,
-    /// Active learning rate at the end of the epoch.
-    pub lr: f32,
-    /// Wall-clock duration of this epoch in seconds.
-    pub duration_s: f64,
-    /// True if this epoch achieved a new best fitness metric.
-    pub is_best: bool,
-}
-
-/// Summary returned when [`super::OmniTrainer::run`] finishes or stops early.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OmniTrainSummary {
-    /// Training mode executed.
-    pub mode: OmniTrainMode,
-    /// Total epochs completed (including prior epochs when resumed).
-    pub epochs_completed: u32,
-    /// Total optimizer steps completed.
-    pub steps_completed: u64,
-    /// Total optimizer step windows skipped across this `run` invocation due to non-finite loss or gradient overflow.
-    #[serde(default)]
-    pub steps_skipped: u64,
-    /// Total teacher pseudo-label boxes generated across this `run` invocation (`0` when no
-    /// vision teacher is active).
-    #[serde(default)]
-    pub teacher_pseudo_boxes_generated: u64,
-    /// Mean training loss breakdown of the final completed epoch.
-    pub final_train_loss: OmniLossValues,
-    /// Best 1-step validation PSNR observed, if world validation ran.
-    pub best_val_psnr: Option<f32>,
-    /// Validation detection loss at `best_epoch`, if detection validation ran (`VisionOnly` with
-    /// `val_ds`, or `Joint` when `val_ds` carries bounding-box annotations).
-    pub best_val_det_loss: Option<f32>,
-    /// Validation `mAP@0.50` at `best_epoch`, if detection validation ran.
-    #[serde(default)]
-    pub best_val_map50: Option<f32>,
-    /// 1-based epoch number achieving the best tracked metric.
-    pub best_epoch: Option<u32>,
-    /// True if training stopped early via the cooperative stop flag.
-    pub stopped: bool,
-    /// Chronological reports of epochs completed in this `run` invocation.
-    pub epoch_reports: Vec<OmniEpochReport>,
+folo_data::data_structs! {
+    /// Per-epoch training & optional validation report emitted by [`super::OmniTrainer::train_epoch`].
+    OmniEpochReport {
+        pub epoch: u32 => "1-based completed epoch index.",
+        pub steps_completed: u64 => "Total optimizer steps completed at the end of this epoch.",
+        @def pub steps_skipped: u64 => "Optimizer step windows skipped during this epoch due to non-finite loss or gradient overflow.",
+        pub train_loss: OmniLossValues => "Mean training loss breakdown across all samples in this epoch.",
+        pub val_psnr_1step: Option<f32> => "Optional 1-step world validation PSNR (dB) when world validation ran on this epoch.",
+        pub val_det_loss: Option<f32> => "Optional vision validation mean detection loss when validation ran on this epoch (`VisionOnly` with `val_ds`, or `Joint` when `val_ds` carries bounding-box annotations).",
+        @def pub val_map50: Option<f32> => "Optional validation `mAP@0.50` computed over the exact same detection forward pass as `val_det_loss` (zero extra forwards) when validation boxes exist.",
+        pub lr: f32 => "Active learning rate at the end of the epoch.",
+        pub duration_s: f64 => "Wall-clock duration of this epoch in seconds.",
+        pub is_best: bool => "True if this epoch achieved a new best fitness metric.",
+    }
+    /// Summary returned when [`super::OmniTrainer::run`] finishes or stops early.
+    OmniTrainSummary {
+        pub mode: OmniTrainMode => "Training mode executed.",
+        pub epochs_completed: u32 => "Total epochs completed (including prior epochs when resumed).",
+        pub steps_completed: u64 => "Total optimizer steps completed.",
+        @def pub steps_skipped: u64 => "Total optimizer step windows skipped across this `run` invocation due to non-finite loss or gradient overflow.",
+        @def pub teacher_pseudo_boxes_generated: u64 => "Total teacher pseudo-label boxes generated across this `run` invocation (`0` when no vision teacher is active).",
+        pub final_train_loss: OmniLossValues => "Mean training loss breakdown of the final completed epoch.",
+        pub best_val_psnr: Option<f32> => "Best 1-step validation PSNR observed, if world validation ran.",
+        pub best_val_det_loss: Option<f32> => "Validation detection loss at `best_epoch`, if detection validation ran (`VisionOnly` with `val_ds`, or `Joint` when `val_ds` carries bounding-box annotations).",
+        @def pub best_val_map50: Option<f32> => "Validation `mAP@0.50` at `best_epoch`, if detection validation ran.",
+        pub best_epoch: Option<u32> => "1-based epoch number achieving the best tracked metric.",
+        pub stopped: bool => "True if training stopped early via the cooperative stop flag.",
+        pub epoch_reports: Vec<OmniEpochReport> => "Chronological reports of epochs completed in this `run` invocation.",
+    }
 }
 
 /// True if `aug` enables any pixel-space or horizontal flip augmentation.

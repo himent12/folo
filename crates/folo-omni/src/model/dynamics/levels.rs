@@ -12,12 +12,7 @@ use super::super::diff_attn_block::{DiffBottleneckAttnBlock, run_diff_attn_block
 use super::super::ops::run_attn_block_windowed;
 use crate::error::Result;
 
-pub(super) struct DownLevel {
-    pub(super) blocks: Vec<Arc<AdaGnResBlock>>,
-    pub(super) downsample: Option<Conv2d>,
-}
-
-folo_nn::impl_module_children!(DownLevel => (each deref "b": blocks), (opt "down": downsample));
+pub(super) use folo_world::model::UnetDownLevel as DownLevel;
 
 pub(super) struct UpStage {
     pub(super) conv: Conv2d,

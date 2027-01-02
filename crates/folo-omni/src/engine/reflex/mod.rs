@@ -37,30 +37,19 @@ use super::preprocess::{OmniResizePolicy, prepare_frame_for_policy, unmap_detect
 use super::tracker::{OmniTrackConfig, OmniTracker};
 use super::{OmniModel, delta_n3_or_zeros, download_pair_f32, map_future_pyramid};
 
-/// Output of one zero-dynamics single-pass reflex step from [`OmniReflexRunner::step`].
-#[derive(Debug, Clone)]
-pub struct ReflexOutput {
-    /// 0-based monotonically increasing reflex frame counter (reset by [`OmniReflexRunner::reset`]).
-    pub frame_index: u64,
-    /// Current-frame detections decoded with eval/inference head semantics.
-    pub detections: Vec<Detection>,
-    /// Optional action scores emitted by [`OmniActorCritic`] in the exact same GPU plan:
-    /// - `Q(s, a)` (`[A]`) when `is_q_values == true`,
-    /// - discrete `log pi(a|s)` (`[A]`) or continuous `tanh(mean)` (`[D]`) when `is_q_values == false`.
-    pub policy_scores: Option<Vec<f32>>,
-    /// Optional scalar state value `V(s)` when evaluating state-value critics. Absent in actor-only mode.
-    pub state_value: Option<f32>,
-    /// `true` when `policy_scores` holds distributional `Q(s, a)` values from a Q-critic ensemble.
-    pub is_q_values: bool,
-    /// `true` iff a cached [`FuturePyramid`] was fused via [`crate::PredictiveFusionGate`].
-    pub used_prior: bool,
-    /// `true` iff this frame executed on the cached GPU [`ForwardPlans`] single-plan path.
-    pub used_plan: bool,
-    /// Persistent multi-object tracks (empty when tracking is disabled).
-    pub tracks: Vec<TrackedDetection>,
-    /// Optional predictive uncertainty, surprise telemetry, and reliability-gating status
-    /// (`None` when [`FusionReliabilityPolicy::enabled`] is `false`).
-    pub uncertainty: Option<PredictiveUncertainty>,
+folo_data::data_structs! {
+    /// Output of one zero-dynamics single-pass reflex step from [`OmniReflexRunner::step`].
+    @plain Debug, Clone ReflexOutput {
+        pub frame_index: u64 => "0-based monotonically increasing reflex frame counter (reset by [`OmniReflexRunner::reset`]).",
+        pub detections: Vec<Detection> => "Current-frame detections decoded with eval/inference head semantics.",
+        pub policy_scores: Option<Vec<f32>> => "Optional action scores emitted by [`OmniActorCritic`] in the exact same GPU plan: `Q(s, a)` (`[A]`) when `is_q_values == true`, or discrete `log pi(a|s)` (`[A]`) or continuous `tanh(mean)` (`[D]`) when `is_q_values == false`.",
+        pub state_value: Option<f32> => "Optional scalar state value `V(s)` when evaluating state-value critics. Absent in actor-only mode.",
+        pub is_q_values: bool => "`true` when `policy_scores` holds distributional `Q(s, a)` values from a Q-critic ensemble.",
+        pub used_prior: bool => "`true` iff a cached [`FuturePyramid`] was fused via [`crate::PredictiveFusionGate`].",
+        pub used_plan: bool => "`true` iff this frame executed on the cached GPU [`ForwardPlans`] single-plan path.",
+        pub tracks: Vec<TrackedDetection> => "Persistent multi-object tracks (empty when tracking is disabled).",
+        pub uncertainty: Option<PredictiveUncertainty> => "Optional predictive uncertainty, surprise telemetry, and reliability-gating status (`None` when [`FusionReliabilityPolicy::enabled`] is `false`).",
+    }
 }
 
 /// Zero-weight-duplication, single-plan 60+ Hz reflex runner borrowing `&M` and `Option<&OmniActorCritic>`.
@@ -134,19 +123,11 @@ impl OmniReflexRunner {
     }
 
     pub_accessors! {
-        /// Use just the actor on each frame. Discrete scores are log probabilities and continuous
-        /// scores are tanh-transformed means. This skips all critics and returns no state value.
-        /// Defaults to false, which preserves Q scores for Q policies and a value for V policies.
-        set set_actor_only => actor_only: bool;
-        /// Number of reflex steps answered from a cached GPU [`ForwardPlans`] replay.
-        call plan_replays => plans.replays() -> u64;
-        /// Last GPU plan refusal reason, if any.
-        call plan_refusal => plans.refusal() -> Option<String>;
-        /// Number of frames elapsed since the last [`Self::set_world_prior`] refresh.
-        copy prior_age_frames => prior_age_frames: u64;
-        /// Seed or replace the cached stride-8 `prev_n3` feature map (e.g., right after a System-2
-        /// [`super::TemporalDetectEngine`] frame so `delta_n3` stays continuous across the handoff).
-        set set_prev_n3 => prev_n3: Option<Tensor>;
+        set set_actor_only => actor_only: bool = "Use just the actor on each frame. Discrete scores are log probabilities and continuous scores are tanh-transformed means. This skips all critics and returns no state value. Defaults to false, which preserves Q scores for Q policies and a value for V policies.";
+        call plan_replays => plans.replays() -> u64 = "Number of reflex steps answered from a cached GPU [`ForwardPlans`] replay.";
+        call plan_refusal => plans.refusal() -> Option<String> = "Last GPU plan refusal reason, if any.";
+        copy prior_age_frames => prior_age_frames: u64 = "Number of frames elapsed since the last [`Self::set_world_prior`] refresh.";
+        set set_prev_n3 => prev_n3: Option<Tensor> = "Seed or replace the cached stride-8 `prev_n3` feature map (e.g., right after a System-2 [`super::TemporalDetectEngine`] frame so `delta_n3` stays continuous across the handoff).";
         /// Borrow the cached stride-8 `prev_n3` tensor, if populated.
         #[inline] opt_ref prev_n3 => prev_n3: Tensor;
     }

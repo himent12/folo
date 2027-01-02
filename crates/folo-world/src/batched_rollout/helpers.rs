@@ -17,7 +17,8 @@ use crate::sampler::{SampleConfig, canonical_f32_bits, sample_next_frame_from_no
 
 /// Validate codec/config invariants shared by [`crate::RolloutEngine`] and
 /// [`super::BatchedRolloutEngine`], returning `(c_z, ds, latent_h, latent_w)`.
-pub(crate) fn validate_rollout_model<W: WorldModel>(
+#[doc(hidden)]
+pub fn validate_rollout_model<W: WorldModel + ?Sized>(
     model: &W,
     caller: &str,
 ) -> Result<(usize, usize, usize, usize)> {

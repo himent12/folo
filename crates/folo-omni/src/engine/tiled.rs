@@ -16,7 +16,6 @@ use folo_vision::fusion::BoxFusion;
 use folo_vision::model::v2::HeadOutputV2;
 use folo_vision::nms::{Detection, NmsConfig, NmsKind};
 use folo_vision::tile::{TileConfig, TileMergeMetric, TileRect, TiledBoxes, compute_tiles, crop_tile_into};
-use serde::{Deserialize, Serialize};
 
 use super::{
     OmniModel, cast_dtype_device,
@@ -25,24 +24,16 @@ use super::{
 use crate::config::OmniModelConfig;
 use crate::error::{OmniError, Result, check_ge1, check_prob_f32, ensure_omni};
 
-/// Configuration for SAHI-style tiled high-resolution detection ([`detect_image_tiled`]).
-///
-/// Wraps [`folo_vision::tile::TileConfig`] (tile dimensions, overlap ratios, optional full-frame
-/// global pass, batch size `tile.tile_batch`, IoS/IoU merge metric/threshold/fusion, and global
-/// `max_det`) alongside Omni's letterbox padding byte.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct OmniTileConfig {
-    /// Underlying SAHI slicing, full-frame pass, batching, and cross-tile merge configuration.
-    #[serde(flatten)]
-    pub tile: TileConfig,
-    /// Padding grey level used when letterboxing views into `model.config().image_size` (default `114`).
-    pub pad_value: u8,
-}
-
-impl Default for OmniTileConfig {
-    fn default() -> Self {
-        Self { tile: TileConfig::default(), pad_value: PAD_VALUE }
+folo_data::data_structs! {
+    /// Configuration for SAHI-style tiled high-resolution detection ([`detect_image_tiled`]).
+    ///
+    /// Wraps [`folo_vision::tile::TileConfig`] (tile dimensions, overlap ratios, optional full-frame
+    /// global pass, batch size `tile.tile_batch`, IoS/IoU merge metric/threshold/fusion, and global
+    /// `max_det`) alongside Omni's letterbox padding byte.
+    #[serde(default)]
+    @default OmniTileConfig {
+        #[serde(flatten)] pub tile: TileConfig = TileConfig::default() => "Underlying SAHI slicing, full-frame pass, batching, and cross-tile merge configuration.",
+        pub pad_value: u8 = PAD_VALUE => "Padding grey level used when letterboxing views into `model.config().image_size` (default `114`).",
     }
 }
 
@@ -125,22 +116,15 @@ tile_field_setters! {
     with_max_det(max_det: usize) -> max_det;
 }
 
-/// Output of SAHI-style tiled high-resolution detection ([`detect_image_tiled`]).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct OmniTiledOutput {
-    /// Final merged detections in original-image pixel coordinates `[0, width] x [0, height]`,
-    /// ordered deterministically by descending score with total-order tie-breaking.
-    pub detections: Vec<Detection>,
-    /// Deterministic tile grid evaluated over the input image (in original-image pixels).
-    pub tiles: Vec<TileRect>,
-    /// Number of tiles evaluated (`tiles.len()`).
-    pub tile_count: usize,
-    /// Whether an additional full-frame global pass was executed alongside the tiles.
-    ///
-    /// Always `false` when the image fits in a single tile (`tile_count == 1`).
-    pub full_frame_included: bool,
-    /// Original input image dimensions `[width, height]` in pixels.
-    pub image_size: [u32; 2],
+folo_data::data_structs! {
+    /// Output of SAHI-style tiled high-resolution detection ([`detect_image_tiled`]).
+    OmniTiledOutput {
+        pub detections: Vec<Detection> => "Final merged detections in original-image pixel coordinates `[0, width] x [0, height]`, ordered deterministically by descending score with total-order tie-breaking.",
+        pub tiles: Vec<TileRect> => "Deterministic tile grid evaluated over the input image (in original-image pixels).",
+        pub tile_count: usize => "Number of tiles evaluated (`tiles.len()`).",
+        pub full_frame_included: bool => "Whether an additional full-frame global pass was executed alongside the tiles. Always `false` when the image fits in a single tile (`tile_count == 1`).",
+        pub image_size: [u32; 2] => "Original input image dimensions `[width, height]` in pixels.",
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -388,7 +372,9 @@ fn is_gpu_oom_or_limit(err: &OmniError) -> bool {
         return true;
     }
     let core = match err {
-        OmniError::Core(e) | OmniError::Nn(folo_nn::Error::Core(e)) => Some(e),
+        OmniError::Core(e)
+        | OmniError::Nn(folo_nn::Error::Core(e))
+        | OmniError::World(folo_world::WorldError::Core(e)) => Some(e),
         _ => None,
     };
     if matches!(
@@ -495,8 +481,7 @@ pub(super) fn run_views_batched<M: OmniModel + ?Sized>(
 ) -> Result<Vec<(Option<TileRect>, Vec<Detection>)>> {
     let mut out = Vec::with_capacity(views.len());
     let mut on_oom = || release_gpu_pool(exec.device);
-    let mut start = 0usize;
-    while start < views.len() {
+    for start in (0..views.len()).step_by(batch_size) {
         let end = (start + batch_size).min(views.len());
         let chunk = run_range_with_oom_fallback(start..end, &mut on_oom, &mut |sub| {
             let sub_views = &views[sub];
@@ -516,16 +501,23 @@ pub(super) fn run_views_batched<M: OmniModel + ?Sized>(
                 batch_dets.len(),
                 sub_views.len()
             );
-            let mut pairs = Vec::with_capacity(sub_views.len());
-            for (dets_raw, view) in batch_dets.into_iter().zip(sub_views) {
-                let image_size = [image.width, image.height];
-                let mapped = unmap_tile_detections(&dets_raw, &view.letterbox, view.crop, image_size)?;
-                pairs.push((view.crop, mapped));
-            }
-            Ok(pairs)
+            batch_dets
+                .into_iter()
+                .zip(sub_views)
+                .map(|(dets_raw, view)| {
+                    Ok((
+                        view.crop,
+                        unmap_tile_detections(
+                            &dets_raw,
+                            &view.letterbox,
+                            view.crop,
+                            [image.width, image.height],
+                        )?,
+                    ))
+                })
+                .collect()
         })?;
         out.extend(chunk);
-        start = end;
     }
     Ok(out)
 }
@@ -672,24 +664,26 @@ mod tests {
         model
     }
 
-    /// `max_det` counts only boxes of the wanted classes, with and without padding around a view.
     #[test]
-    fn o2o_class_filter_applies_before_max_det() {
-        let model = tiled_test_model(true);
+    fn o2o_class_filter_batch_invariance_and_cut_boxes() {
+        let (o2o, o2m) = (tiled_test_model(true), tiled_test_model(false));
         let all = NmsConfig { conf: 0.05, max_det: 10_000, ..NmsConfig::default() };
         let tiles = OmniTileConfig::new(64, 64).with_full_image(false).with_max_det(10_000);
-        // Tiles that fill the model input, and one narrow image with padding at its sides.
         for (w, h, count) in [(128, 64, 3), (40, 64, 1)] {
             let img = rect_img(w, h, 8, 12, 30, 44);
             let views = |nms: &NmsConfig| {
-                let out = detect_image_tiled(&model, &img, nms, 0.5, &tiles).unwrap();
+                let out = detect_image_tiled(&o2o, &img, nms, 0.5, &tiles).unwrap();
                 assert_eq!(out.tile_count, count, "{w}x{h}");
                 out.detections
             };
             let top = views(&NmsConfig { max_det: 2, ..all.clone() });
-            assert!(!top.is_empty() && top.iter().all(|d| d.class == 0), "{w}x{h}: {top:?}");
             let one = views(&NmsConfig { max_det: 2, classes: Some(vec![1]), ..all.clone() });
-            assert!(!one.is_empty() && one.iter().all(|d| d.class == 1), "{w}x{h}: {one:?}");
+            assert!(
+                !top.is_empty()
+                    && top.iter().all(|d| d.class == 0)
+                    && !one.is_empty()
+                    && one.iter().all(|d| d.class == 1)
+            );
             if count == 1 {
                 let mut want = views(&all);
                 want.retain(|d| d.class == 1);
@@ -697,21 +691,14 @@ mod tests {
                 assert_eq!(one, want, "{w}x{h}");
             }
         }
-    }
 
-    /// Tiles without padding share a batch with the letterboxed full image. The limit per view stays the same.
-    #[test]
-    fn detections_do_not_depend_on_the_tile_batch() {
         let img = rect_img(128, 64, 8, 12, 30, 44);
-        for (name, model) in [("o2o", tiled_test_model(true)), ("o2m", tiled_test_model(false))] {
+        for (name, model) in [("o2o", &o2o), ("o2m", &o2m)] {
             for (score, limit) in [
                 (ScoreRule::None, None),
                 (ScoreRule::Consensus, None),
                 (ScoreRule::Consensus, Some([(0, 1.0)].into())),
             ] {
-                let case = format!("{name} {score:?} {limit:?}");
-                // A one-to-one head applies the limit per class to its best boxes, here all of class 0.
-                let empty = name == "o2o" && limit.is_some();
                 let nms = NmsConfig {
                     conf: 0.001,
                     max_det: 2,
@@ -721,18 +708,46 @@ mod tests {
                     ..NmsConfig::default()
                 };
                 let detect = |batch| {
-                    let cfg = OmniTileConfig::new(64, 64).with_max_det(10_000).with_batch_tiles(batch);
-                    let out = detect_image_tiled(&model, &img, &nms, 0.5, &cfg).unwrap();
+                    let out = detect_image_tiled(
+                        model,
+                        &img,
+                        &nms,
+                        0.5,
+                        &OmniTileConfig::new(64, 64).with_max_det(10_000).with_batch_tiles(batch),
+                    )
+                    .unwrap();
                     assert_eq!((out.tile_count, out.full_frame_included), (3, true));
                     out.detections
                 };
                 let one = detect(1);
-                assert_eq!(one.is_empty(), empty, "{case}");
+                assert_eq!(one.is_empty(), name == "o2o" && nms.per_class_conf.is_some());
                 for batch in [2, 3, 8] {
-                    assert_eq!(detect(batch), one, "{case}, batches of {batch}");
+                    assert_eq!(detect(batch), one, "{name} {score:?}, batch {batch}");
                 }
             }
         }
+
+        let nms = NmsConfig { conf: 0.05, ..NmsConfig::default() };
+        let img = rect_img(128, 64, 30, 12, 90, 44);
+        let detect = |im: &Image, cfg: &OmniTileConfig| {
+            let out = detect_image_tiled(&o2o, im, &nms, 0.5, cfg).unwrap();
+            (out.detections, out.full_frame_included)
+        };
+        let (whole, cfg) = (OmniTileConfig::new(128, 64), OmniTileConfig::new(64, 64).with_batch_tiles(1));
+        let (mut all_d, mut boxes) = (detect(&img, &whole).0, TiledBoxes::new(128, 64));
+        boxes.add(None, all_d.iter().copied());
+        for tile in compute_tiles(128, 64, &cfg.tile).unwrap() {
+            let moved: Vec<_> = detect(&crop_tile(&img, tile).unwrap(), &whole)
+                .0
+                .into_iter()
+                .map(|d| Detection { bbox: d.bbox.translate(tile.x as f32, tile.y as f32), ..d })
+                .collect();
+            all_d.extend(moved.iter().copied());
+            boxes.add(Some(tile), moved);
+        }
+        let want = boxes.merge(&cfg.tile).unwrap();
+        assert_ne!(want, merge_tiled_detections(all_d, 128, 64, &cfg.tile).unwrap());
+        assert_eq!(detect(&img, &cfg), (want, true));
     }
 
     /// A view of 64x64 pixels that shows a part of an image, with padding if its shape is another.
@@ -847,32 +862,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn boxes_cut_between_tiles_come_last() {
-        let model = tiled_test_model(true);
-        let nms = NmsConfig { conf: 0.05, ..NmsConfig::default() };
-        let img = rect_img(128, 64, 30, 12, 90, 44);
-        let detect = |img: &Image, cfg: &OmniTileConfig| {
-            let out = detect_image_tiled(&model, img, &nms, 0.5, cfg).unwrap();
-            (out.detections, out.full_frame_included)
-        };
-        // The same views one by one, each with one tile for everything.
-        let (whole, cfg) = (OmniTileConfig::new(128, 64), OmniTileConfig::new(64, 64).with_batch_tiles(1));
-        let (mut all, mut boxes) = (detect(&img, &whole).0, TiledBoxes::new(128, 64));
-        boxes.add(None, all.iter().copied());
-        for tile in compute_tiles(128, 64, &cfg.tile).unwrap() {
-            let (x, y) = (tile.x as f32, tile.y as f32);
-            let dets = detect(&crop_tile(&img, tile).unwrap(), &whole).0;
-            let moved: Vec<_> =
-                dets.into_iter().map(|d| Detection { bbox: d.bbox.translate(x, y), ..d }).collect();
-            all.extend(moved.iter().copied());
-            boxes.add(Some(tile), moved);
-        }
-        let want = boxes.merge(&cfg.tile).unwrap();
-        assert_ne!(want, merge_tiled_detections(all, 128, 64, &cfg.tile).unwrap(), "no cut box matters");
-        assert_eq!(detect(&img, &cfg), (want, true));
     }
 
     #[test]

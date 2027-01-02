@@ -8,11 +8,10 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Device, NormAct, Tensor, with_autocast};
 use folo_nn::io::{FileKind, FileMetadata, FoloFile, TaskKind};
 use folo_nn::{Conv2d, Conv2dConfig, Forward, GroupNorm, Linear, Module};
-use serde::{Deserialize, Serialize};
 
 use super::blocks::max_reduce_safe;
-use super::{match_dtype, symexp, symexp_f32, symlog, zero_linear};
-use crate::codec::{clone_module_structure, copy_module_weights, to_device_if_needed};
+use super::{impl_world_module_common, match_dtype, symexp, symexp_f32, symlog, zero_linear};
+use crate::codec::to_device_if_needed;
 use crate::error::{Result, WorldError, check_finite_pos_f32, check_pos_usize, check_range_usize};
 use crate::io::{
     check_required_folo_tensor, impl_simple_folo_meta, load_folo_module, parse_folo_meta,
@@ -40,23 +39,16 @@ pub fn world_value_task_kind() -> TaskKind {
     TaskKind::Other(WORLD_VALUE_TASK.to_string())
 }
 
-/// DreamerV3 symlog two-hot distributional codec (Hafner et al., 2023).
-///
-/// Maps arbitrary scalar returns across many orders of magnitude into `num_bins` uniformly spaced
-/// bin centers in `[-max_symlog, +max_symlog]` in symlog space (`sign(x) * ln(1 + |x|)`), placing
-/// sparse linear interpolation weights onto the two adjacent bins.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SymlogTwoHot {
-    /// Number of discrete support bins (`>= 3` and odd so `0.0` is an exact bin center).
-    pub num_bins: usize,
-    /// Symmetric symlog support limit `B > 0` (`bin_centers` span `[-B, +B]`).
-    pub max_symlog: f32,
-}
-
-impl Default for SymlogTwoHot {
-    fn default() -> Self {
-        Self { num_bins: DEFAULT_VALUE_NUM_BINS, max_symlog: DEFAULT_VALUE_MAX_SYMLOG }
+folo_data::data_structs! {
+    /// DreamerV3 symlog two-hot distributional codec (Hafner et al., 2023).
+    ///
+    /// Maps arbitrary scalar returns across many orders of magnitude into `num_bins` uniformly spaced
+    /// bin centers in `[-max_symlog, +max_symlog]` in symlog space (`sign(x) * ln(1 + |x|)`), placing
+    /// sparse linear interpolation weights onto the two adjacent bins.
+    #[serde(default)]
+    @default [Copy] SymlogTwoHot {
+        pub num_bins: usize = DEFAULT_VALUE_NUM_BINS => "Number of discrete support bins (`>= 3` and odd so `0.0` is an exact bin center).",
+        pub max_symlog: f32 = DEFAULT_VALUE_MAX_SYMLOG => "Symmetric symlog support limit `B > 0` (`bin_centers` span `[-B, +B]`).",
     }
 }
 
@@ -289,31 +281,15 @@ fn validate_logits(logits: &Tensor, num_bins: usize, op: &str) -> Result<(usize,
     Ok((b, k))
 }
 
-/// Configuration for [`WorldValueHead`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct WorldValueHeadConfig {
-    /// Input channel count (`C_z` for a single latent/pixel frame, or `C_z * L` for stacked context).
-    pub in_channels: usize,
-    /// Output channels for each strided `Conv3x3(stride=2) + GroupNorm + SiLU` trunk stage.
-    pub channels: Vec<usize>,
-    /// Hidden width of the post-pooling MLP (`2 * channels.last() -> hidden_dim -> dist.num_bins`).
-    pub hidden_dim: usize,
-    /// Maximum `GroupNorm` group count per stage (clamped to the largest divisor of each stage's channels).
-    pub groups: usize,
-    /// Symlog two-hot distributional specification.
-    pub dist: SymlogTwoHot,
-}
-
-impl Default for WorldValueHeadConfig {
-    fn default() -> Self {
-        Self {
-            in_channels: 3,
-            channels: vec![32, 64, 128],
-            hidden_dim: 256,
-            groups: 8,
-            dist: SymlogTwoHot::default(),
-        }
+folo_data::data_structs! {
+    /// Configuration for [`WorldValueHead`].
+    #[serde(default)]
+    @default WorldValueHeadConfig {
+        pub in_channels: usize = 3 => "Input channel count (`C_z` for a single latent/pixel frame, or `C_z * L` for stacked context).",
+        pub channels: Vec<usize> = vec![32, 64, 128] => "Output channels for each strided `Conv3x3(stride=2) + GroupNorm + SiLU` trunk stage.",
+        pub hidden_dim: usize = 256 => "Hidden width of the post-pooling MLP (`2 * channels.last() -> hidden_dim -> dist.num_bins`).",
+        pub groups: usize = 8 => "Maximum `GroupNorm` group count per stage (clamped to the largest divisor of each stage's channels).",
+        pub dist: SymlogTwoHot = SymlogTwoHot::default() => "Symlog two-hot distributional specification.",
     }
 }
 
@@ -359,18 +335,12 @@ impl WorldValueHeadConfig {
 }
 
 impl_with_setters!(WorldValueHeadConfig {
-    /// Override the conv trunk stage channels (e.g. `vec![32, 64]` or `vec![64, 128, 256]`).
-    with_channels(channels: Vec<usize>) => channels,
-    /// Override the post-pooling MLP hidden dimension.
-    with_hidden_dim(hidden_dim: usize) => hidden_dim,
-    /// Override the maximum `GroupNorm` groups per conv stage.
-    with_groups(groups: usize) => groups,
-    /// Override the [`SymlogTwoHot`] bin configuration.
-    with_dist(dist: SymlogTwoHot) => dist,
-    /// Override `dist.num_bins`.
-    with_num_bins(num_bins: usize) => dist.num_bins,
-    /// Override `dist.max_symlog`.
-    with_max_symlog(max_symlog: f32) => dist.max_symlog,
+    with_channels(channels: Vec<usize>) => channels: "Override the conv trunk stage channels (e.g. `vec![32, 64]` or `vec![64, 128, 256]`).",
+    with_hidden_dim(hidden_dim: usize) => hidden_dim: "Override the post-pooling MLP hidden dimension.",
+    with_groups(groups: usize) => groups: "Override the maximum `GroupNorm` groups per conv stage.",
+    with_dist(dist: SymlogTwoHot) => dist: "Override the [`SymlogTwoHot`] bin configuration.",
+    with_num_bins(num_bins: usize) => dist.num_bins: "Override `dist.num_bins`.",
+    with_max_symlog(max_symlog: f32) => dist.max_symlog: "Override `dist.max_symlog`.",
 });
 
 #[inline]
@@ -437,40 +407,9 @@ impl WorldValueHead {
         Ok(Self { config, stages, fc1, out, bins_f32, idx_grid_f32 })
     }
 
-    /// Model configuration (architecture & [`SymlogTwoHot`] codec).
-    pub fn config(&self) -> &WorldValueHeadConfig {
-        &self.config
-    }
-
     /// Distributional symlog two-hot codec used by this value head.
     pub fn dist(&self) -> SymlogTwoHot {
         self.config.dist
-    }
-
-    /// Device on which this value head's parameters reside.
-    pub fn device(&self) -> Device {
-        self.named_tensors().first().map_or(Device::Cpu, |nt| nt.tensor.device())
-    }
-
-    /// Floating dtype of this value head's parameters (`F32` or `F16`).
-    pub fn weight_dtype(&self) -> DType {
-        Module::dtype(self)
-    }
-
-    /// Allocate a fresh [`WorldValueHead`] with the exact same architecture, device, and dtype.
-    pub fn clone_structure(&self, seed: u64) -> Result<Self> {
-        clone_module_structure(
-            || Self::new(self.config.clone(), &mut Rng::seed(seed)),
-            self.weight_dtype(),
-            self.device(),
-        )
-    }
-
-    /// Deep-copy this value head's structure and parameter weights onto the same device and dtype.
-    pub fn clone_weights(&self) -> Result<Self> {
-        let copy = self.clone_structure(0)?;
-        copy_module_weights(&copy, self)?;
-        Ok(copy)
     }
 
     /// Run the forward pass on `x` (`[B, in_channels, H, W]`), returning raw two-hot logits
@@ -579,15 +518,19 @@ impl Module for WorldValueHead {
     }
 }
 
-/// Metadata stored inside `folo.config` of a standalone `folo.task = "world-value"` `.folo` file.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct WorldValueHeadMeta {
-    /// Always [`WORLD_VALUE_FAMILY`] (`"folo-world-value"`).
-    pub family: String,
-    /// Schema revision (always [`WORLD_VALUE_FORMAT_SPEC`] = `1`).
-    pub spec: u32,
-    /// Complete [`WorldValueHeadConfig`].
-    pub value_head: WorldValueHeadConfig,
+impl_world_module_common!(
+    WorldValueHead,
+    WorldValueHeadConfig,
+    device(self) => self.named_tensors().first().map_or(Device::Cpu, |nt| nt.tensor.device())
+);
+
+folo_data::data_structs! {
+    /// Metadata stored inside `folo.config` of a standalone `folo.task = "world-value"` `.folo` file.
+    WorldValueHeadMeta {
+        pub family: String => "Always [`WORLD_VALUE_FAMILY`] (`\"folo-world-value\"`).",
+        pub spec: u32 => "Schema revision (always [`WORLD_VALUE_FORMAT_SPEC`] = `1`).",
+        pub value_head: WorldValueHeadConfig => "Complete [`WorldValueHeadConfig`].",
+    }
 }
 
 impl_simple_folo_meta!(

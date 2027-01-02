@@ -139,20 +139,8 @@ impl OmniDynamicsCore {
             Conv2d::try_new(Conv2dConfig::new(config.dynamics_in_channels(), ch[0], 3).padding(1), rng)?;
         let cond_embed = CondEmbed::new(spec.time_dim, cond_dim, config.context_len, &config.action, rng)?;
 
-        let down_levels = (0..4)
-            .map(|level| {
-                let c = ch[level];
-                let blocks = (0..spec.blocks_per_level)
-                    .map(|_| Ok(Arc::new(AdaGnResBlock::new(c, c, cond_dim, groups, rng)?)))
-                    .collect::<Result<Vec<_>>>()?;
-                let downsample = (level < 3)
-                    .then(|| {
-                        Conv2d::try_new(Conv2dConfig::new(c, ch[level + 1], 3).stride(2).padding(1), rng)
-                    })
-                    .transpose()?;
-                Ok(DownLevel { blocks, downsample })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let down_levels =
+            folo_world::model::build_unet_down_levels(ch, spec.blocks_per_level, cond_dim, groups, rng)?;
 
         let mid_c = ch[3];
         let mid_res1 = Arc::new(AdaGnResBlock::new(mid_c, mid_c, cond_dim, groups, rng)?);
@@ -197,11 +185,8 @@ impl OmniDynamicsCore {
             .rev()
             .map(|level| {
                 let c = ch[level];
-                let mut blocks = Vec::with_capacity(spec.blocks_per_level);
-                blocks.push(Arc::new(AdaGnResBlock::new(2 * c, c, cond_dim, groups, rng)?));
-                for _ in 1..spec.blocks_per_level {
-                    blocks.push(Arc::new(AdaGnResBlock::new(c, c, cond_dim, groups, rng)?));
-                }
+                let blocks =
+                    folo_world::model::build_unet_up_blocks(c, spec.blocks_per_level, cond_dim, groups, rng)?;
                 let upsample = (level > 0).then(|| UpStage::new(c, ch[level - 1], rng)).transpose()?;
                 Ok(UpLevel { blocks, upsample })
             })

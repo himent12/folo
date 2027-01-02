@@ -22,22 +22,13 @@ pub(super) fn tensor_sig(t: &Tensor) -> (TensorId, u64) {
     (t.id(), t.storage_version())
 }
 
-/// Vision → World perception prior strategy for multi-step imagination inside
-/// [`super::BatchedOmniRolloutEngine`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub enum BatchedPriorMode {
-    /// Run `OmniPerceptionEncoder + OmniNeck` on imagined frames at every step (100% bit-exact
-    /// backward-compatible default).
-    #[default]
-    FullEncode,
-    /// On imagination steps `h >= 1` (after step 0 encodes the real root frame), build
-    /// [`crate::OmniPerceptionContext`] directly from the preceding step's V-JEPA-aligned
-    /// [`FuturePyramid`] (`state.last_future`) inside a dedicated cached [`folo_gpu::ForwardPlans`]
-    /// slot — skipping `OmniPerceptionEncoder` and `OmniNeck` completely.
-    ///
-    /// Falls back cleanly to [`Self::FullEncode`] on step 0, when `state.last_future` is absent or
-    /// invalidated, or when `neck_c5 != enc_c5`.
-    FuturePyramidReuse,
+folo_data::data_enums! {
+    /// Vision → World perception prior strategy for multi-step imagination inside
+    /// [`super::BatchedOmniRolloutEngine`].
+    @plain Debug, Clone, Copy, Default, PartialEq, Eq, Hash BatchedPriorMode {
+        #[default] FullEncode => "Run `OmniPerceptionEncoder + OmniNeck` on imagined frames at every step (100% bit-exact backward-compatible default).",
+        FuturePyramidReuse => "On imagination steps `h >= 1` (after step 0 encodes the real root frame), build [`crate::OmniPerceptionContext`] directly from the preceding step's V-JEPA-aligned [`FuturePyramid`] (`state.last_future`) inside a dedicated cached [`folo_gpu::ForwardPlans`] slot — skipping `OmniPerceptionEncoder` and `OmniNeck` completely. Falls back cleanly to [`Self::FullEncode`] on step 0, when `state.last_future` is absent or invalidated, or when `neck_c5 != enc_c5`.",
+    }
 }
 
 /// Tamper-proof provenance tag authenticating [`BatchedOmniState::last_future`] against the
@@ -118,52 +109,39 @@ impl PrevFutureF3Tag {
     }
 }
 
-/// Snapshot of a [`super::BatchedOmniRolloutEngine`]'s device-resident batched context ring,
-/// action history ring, optional recurrent spatial memory, latest batched [`FuturePyramid`],
-/// batch size, step count, and Philox RNG stream.
-///
-/// Cloning is O(1) (shared immutable tensor storage + counters).
-#[derive(Debug, Clone)]
-pub struct BatchedOmniState {
-    /// Device-resident context tensor `[B, C_z * L, H_op, W_op]`.
-    pub context: Tensor,
-    /// Device-resident rolling action history (`[B, L]` `U32` or `[B, L, dim + 1]`).
-    pub action_history: Tensor,
-    /// Optional device-resident recurrent spatial memory `[B, C_mem, H_op/8, W_op/8]`.
-    pub memory: Option<Tensor>,
-    /// Optional device-resident batched [`FuturePyramid`] `[B, ...]`.
-    pub last_future: Option<FuturePyramid>,
-    /// Tamper-proof provenance tag authenticating `last_future.{f3, f4, f5}`, `context`,
-    /// `engine_id`, and live world/perception weights before reusing `last_future`.
-    pub(crate) last_future_tag: Option<FuturePyramidTag>,
-    /// Optional cached exact P3 neck feature `n3(c_prev)` (`[B, neck_c3, H_op/8, W_op/8]`)
-    /// produced strictly by `OmniPerceptionEncoder + OmniNeck` (`FullEncode` or `reset_*`).
-    pub(crate) prev_n3: Option<Tensor>,
-    /// Provenance tag validating that exact `prev_n3` matches this engine, `context`, and live
-    /// perception weights.
-    pub(crate) prev_n3_tag: Option<PrevN3Tag>,
-    /// Optional cached approximate P3 feature `f3(c_prev)` (`[B, neck_c3, H_op/8, W_op/8]`)
-    /// carried across [`BatchedPriorMode::FuturePyramidReuse`] steps, kept strictly separate from
-    /// exact [`Self::prev_n3`] so `FullEncode` and exact RL extraction never consume approximate `f3`.
-    pub(crate) prev_future_f3: Option<Tensor>,
-    /// Provenance tag validating `prev_future_f3` against this engine, `context`, tensor version,
-    /// and live world/perception weights.
-    pub(crate) prev_future_f3_tag: Option<PrevFutureF3Tag>,
-    /// True immediately after a single-root broadcast reset (`reset_broadcast`,
-    /// `reset_tensor_broadcast`, `reset_from_rollout_state`) so step 0 runs perception once at
-    /// `B = 1` and tiles across `B` branches; cleared after stepping.
-    pub(crate) broadcast_root: bool,
-    /// Tamper-proof `(engine_id, context.id(), context.storage_version())` tag verifying that
-    /// `broadcast_root` still corresponds to an unmodified broadcast context across `restore_state`.
-    pub(crate) broadcast_root_tag: Option<(u64, TensorId, u64)>,
-    /// Number of parallel trajectories `B >= 1`.
-    pub batch_size: usize,
-    /// Number of transitions stepped since the last reset.
-    pub step: u64,
-    /// Base Philox seed for sampling noise.
-    pub seed: u64,
-    /// Monotonic counter deriving each step's Philox noise stream.
-    pub philox_counter: u64,
+folo_data::data_structs! {
+    /// Snapshot of a [`super::BatchedOmniRolloutEngine`]'s device-resident batched context ring,
+    /// action history ring, optional recurrent spatial memory, latest batched [`FuturePyramid`],
+    /// batch size, step count, and Philox RNG stream.
+    ///
+    /// Cloning is O(1) (shared immutable tensor storage + counters).
+    @plain Debug, Clone BatchedOmniState {
+        pub context: Tensor => "Device-resident context tensor `[B, C_z * L, H_op, W_op]`.",
+        pub action_history: Tensor => "Device-resident rolling action history (`[B, L]` `U32` or `[B, L, dim + 1]`).",
+        pub memory: Option<Tensor> => "Optional device-resident recurrent spatial memory `[B, C_mem, H_op/8, W_op/8]`.",
+        pub last_future: Option<FuturePyramid> => "Optional device-resident batched [`FuturePyramid`] `[B, ...]`.",
+        pub(crate) last_future_tag: Option<FuturePyramidTag> => "Tamper-proof provenance tag authenticating `last_future.{f3, f4, f5}`, `context`, `engine_id`, and live world/perception weights before reusing `last_future`.",
+        pub(crate) prev_n3: Option<Tensor> => "Optional cached exact P3 neck feature `n3(c_prev)` (`[B, neck_c3, H_op/8, W_op/8]`) produced strictly by `OmniPerceptionEncoder + OmniNeck` (`FullEncode` or `reset_*`).",
+        pub(crate) prev_n3_tag: Option<PrevN3Tag> => "Provenance tag validating that exact `prev_n3` matches this engine, `context`, and live perception weights.",
+        pub(crate) prev_future_f3: Option<Tensor> => "Optional cached approximate P3 feature `f3(c_prev)` (`[B, neck_c3, H_op/8, W_op/8]`) carried across [`BatchedPriorMode::FuturePyramidReuse`] steps, kept strictly separate from exact [`Self::prev_n3`] so `FullEncode` and exact RL extraction never consume approximate `f3`.",
+        pub(crate) prev_future_f3_tag: Option<PrevFutureF3Tag> => "Provenance tag validating `prev_future_f3` against this engine, `context`, tensor version, and live world/perception weights.",
+        pub(crate) broadcast_root: bool => "True immediately after a single-root broadcast reset (`reset_broadcast`, `reset_tensor_broadcast`, `reset_from_rollout_state`) so step 0 runs perception once at `B = 1` and tiles across `B` branches; cleared after stepping.",
+        pub(crate) broadcast_root_tag: Option<(u64, TensorId, u64)> => "Tamper-proof `(engine_id, context.id(), context.storage_version())` tag verifying that `broadcast_root` still corresponds to an unmodified broadcast context across `restore_state`.",
+        pub batch_size: usize => "Number of parallel trajectories `B >= 1`.",
+        pub step: u64 => "Number of transitions stepped since the last reset.",
+        pub seed: u64 => "Base Philox seed for sampling noise.",
+        pub philox_counter: u64 => "Monotonic counter deriving each step's Philox noise stream.",
+    }
+    /// Output of one batched autoregressive transition ([`super::BatchedOmniRolloutEngine::step_batch`]
+    /// or [`super::BatchedOmniRolloutEngine::step_batch_latents`]).
+    @plain Debug, Clone BatchedOmniStep {
+        pub frames: Option<Tensor> => "Device-resident predicted RGB frames `[B, 3, H, W]` in `[-1.0, 1.0]`, or `None` when pixel decoding was skipped via `step_batch_latents`.",
+        pub raw_latents: Tensor => "Pre-clamp sampled latents `[B, C_z, H_op, W_op]` directly from the ODE integrator.",
+        pub reward_tensor: Option<Tensor> => "Optional device-resident symlog rewards `[B, 1]`.",
+        pub done_logits: Option<Tensor> => "Optional device-resident 2-class done logits `[B, 2]` (`[running, done]`).",
+        pub future_pyramid: Option<FuturePyramid> => "Optional device-resident batched [`FuturePyramid`] (`[B, ...]`) for zero-pixel-decode anticipatory detection across all `B` branches.",
+        pub step: u64 => "1-based step index after applying the action batch.",
+    }
 }
 
 impl BatchedOmniState {
@@ -242,26 +220,6 @@ impl BatchedOmniState {
             philox_counter: self.philox_counter,
         })
     }
-}
-
-/// Output of one batched autoregressive transition ([`super::BatchedOmniRolloutEngine::step_batch`]
-/// or [`super::BatchedOmniRolloutEngine::step_batch_latents`]).
-#[derive(Debug, Clone)]
-pub struct BatchedOmniStep {
-    /// Device-resident predicted RGB frames `[B, 3, H, W]` in `[-1.0, 1.0]`, or `None` when
-    /// pixel decoding was skipped via `step_batch_latents`.
-    pub frames: Option<Tensor>,
-    /// Pre-clamp sampled latents `[B, C_z, H_op, W_op]` directly from the ODE integrator.
-    pub raw_latents: Tensor,
-    /// Optional device-resident symlog rewards `[B, 1]`.
-    pub reward_tensor: Option<Tensor>,
-    /// Optional device-resident 2-class done logits `[B, 2]` (`[running, done]`).
-    pub done_logits: Option<Tensor>,
-    /// Optional device-resident batched [`FuturePyramid`] (`[B, ...]`) for zero-pixel-decode
-    /// anticipatory detection across all `B` branches.
-    pub future_pyramid: Option<FuturePyramid>,
-    /// 1-based step index after applying the action batch.
-    pub step: u64,
 }
 
 impl BatchedOmniStep {

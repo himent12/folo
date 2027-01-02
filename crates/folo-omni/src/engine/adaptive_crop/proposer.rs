@@ -12,7 +12,6 @@
 use folo_data::{Image, PAD_VALUE};
 use folo_vision::fusion::BoxFusion;
 use folo_vision::tile::{TileConfig, TileMergeMetric, TileRect, compute_tiles};
-use serde::{Deserialize, Serialize};
 
 use super::super::helpers::validate_rgb24_dims_len;
 use crate::error::{Result, builder_setters, check_fields, check_mul_usize, ensure_omni};
@@ -20,211 +19,101 @@ use crate::error::{Result, builder_setters, check_fields, check_mul_usize, ensur
 /// Upper bound on per-frame adaptive crops ([`AdaptiveCropConfig::max_crops`]).
 pub const MAX_ADAPTIVE_CROPS: usize = 16;
 
-/// Temporal luma differencing mode for [`AdaptiveCropProposer`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MotionDiffMode {
-    /// Two-frame absolute BT.601 luma difference `|L_t - L_{t-1}|` (default).
-    #[default]
-    TwoFrame,
-    /// Three-frame minimum difference `min(|L_t - L_{t-1}|, |L_t - L_{t-2}|)`, suppressing
-    /// single-frame ghost trails and isolated transient spikes.
-    ThreeFrameMin,
+folo_data::data_enums! {
+    /// Temporal luma differencing mode for [`AdaptiveCropProposer`].
+    #[serde(rename_all = "snake_case")]
+    [Default, Hash] MotionDiffMode {
+        #[default] TwoFrame => "Two-frame absolute BT.601 luma difference `|L_t - L_{t-1}|` (default).",
+        ThreeFrameMin => "Three-frame minimum difference `min(|L_t - L_{t-1}|, |L_t - L_{t-2}|)`, suppressing single-frame ghost trails and isolated transient spikes.",
+    }
+    /// Origin tag explaining why an [`AdaptiveCropProposal`] was selected.
+    #[serde(rename_all = "snake_case")]
+    [Hash] CropOrigin {
+        TrackPrior => "Placed around a causal object track hint from frame `<= t - 1`.",
+        MotionSalience => "Selected by inner-core submodular max-coverage over motion salience.",
+        SweepFallback => "Selected round-robin from the frame sweep grid (cold start, static scene, or remaining budget).",
+    }
 }
 
-/// Origin tag explaining why an [`AdaptiveCropProposal`] was selected.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CropOrigin {
-    /// Placed around a causal object track hint from frame `<= t - 1`.
-    TrackPrior,
-    /// Selected by inner-core submodular max-coverage over motion salience.
-    MotionSalience,
-    /// Selected round-robin from the frame sweep grid (cold start, static scene, or remaining budget).
-    SweepFallback,
-}
-
-/// One proposed high-resolution crop window in original-frame pixel coordinates.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct AdaptiveCropProposal {
-    /// Axis-aligned crop rectangle in original-image pixel coordinates `[0..width] x [0..height]`.
-    pub rect: TileRect,
-    /// Selection origin (`track_prior`, `motion_salience`, or `sweep_fallback`).
-    pub origin: CropOrigin,
-    /// Salience or priority score associated with this proposal (`0.0` for `sweep_fallback`).
-    pub salience: f32,
-}
-
-/// Causal track or previous-frame detection hint from frame `<= t - 1` fed into
-/// [`AdaptiveCropProposer`].
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct CropTrackHint {
-    /// Object center `[cx, cy]` in original-frame pixel coordinates.
-    pub center_px: [f32; 2],
-    /// Primary-model class identifier.
-    pub class_id: u32,
-    /// Higher-priority hints are placed first (must be finite).
-    pub priority: f32,
-}
-
-/// Configuration for motion-guided adaptive high-resolution cropping ([`AdaptiveCropProposer`],
-/// [`super::merge_full_and_crop_detections`], and [`super::AdaptiveCropRunner`]).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct AdaptiveCropConfig {
-    /// Strict upper bound on proposed crops per frame (`1..=16`, default `4`).
-    pub max_crops: usize,
-    /// Maximum crops reserved for causal track priors (`<= max_crops`, default `1`).
-    pub max_track_crops: usize,
-    /// Crop dimensions `[width, height]` in original-frame pixels (each side `>= 16`, default `[480, 480]`).
-    pub crop_size: [u32; 2],
-    /// Target downsampled working width for integer luma motion estimation (`>= 16`, default `480`).
-    pub work_width: u32,
-    /// Side length of one motion-grid cell in working-resolution pixels (`>= 1`, default `5`).
-    pub cell_size_work: u32,
-    /// Margin in cells inset around each crop's inner core to prevent border-ring stalling (default `1`).
-    pub core_pad_cells: usize,
-    /// Temporal luma differencing mode (default [`MotionDiffMode::TwoFrame`]).
-    pub diff_mode: MotionDiffMode,
-    /// Dead-zone floor subtracted from per-pixel luma differences before capping (default `12`).
-    pub noise_floor: u8,
-    /// Upper cap on per-pixel motion difference after subtracting `noise_floor` (`> 0`, default `64.0`).
-    pub pixel_cap: f32,
-    /// Causal EMA learning rate for stationary background flicker suppression in `(0, 1]` (default `0.08`).
-    pub ema_alpha: f32,
-    /// Penalty multiplier on `ema_bg` subtracted from raw cell energy (`>= 0`, default `4.0`).
-    pub ema_penalty: f32,
-    /// Chebyshev radius in cells of the surround ring used for compact-object boost (default `3`).
-    pub surround_radius_cells: usize,
-    /// Sublinear compression exponent on cleaned cell energy in `(0, 1]` (default `0.5`).
-    pub sublinear_gamma: f32,
-    /// Weight multiplying the capped center-to-surround compactness ratio (`>= 0`, default `1.5`).
-    pub compact_weight: f32,
-    /// Denominator floor `eps` in the center-to-surround compactness ratio (`> 0`, default `1.5`).
-    pub compact_eps: f32,
-    /// Upper cap on the center-to-surround compactness ratio (`>= 1`, default `3.0`).
-    pub compact_ratio_cap: f32,
-    /// Minimum inner-core residual salience sum required to accept a motion crop (`>= 0`, default `0.20`).
-    pub min_window_salience: f32,
-    /// Overlap ratio in `[0, 0.9)` used to construct the round-robin sweep fallback grid (default `0.15`).
-    pub sweep_overlap: f32,
-    /// Maximum allowed IoU in `[0, 1]` between a new track/sweep crop and existing proposals (default `0.25`).
-    pub max_sweep_iou: f32,
-    /// Maximum crops executed together per forward batch (`>= 1`, default `4`).
-    pub batch_crops: usize,
-    /// Letterbox padding grey level used when packing crops for the model (default `114`).
-    pub pad_value: u8,
-    /// Optional allow-list of primary-model class IDs kept from crop detections (`None` keeps all).
-    pub crop_classes: Option<Vec<u32>>,
-    /// Maximum box span fraction of the crop width/height permitted when a crop box touches an
-    /// interior crop boundary in `(0, 1]` (default `0.15`).
-    pub crop_edge_max_frac: f32,
-    /// Area ratio threshold in `(0, 1]` below which an overlapping crop box (`IoS >= merge_threshold`)
-    /// is suppressed to protect the intact full-frame box (default `0.75`).
-    pub full_frame_protect_area_ratio: f32,
-    /// Overlap metric used for cross-crop deduplication and same-scale merging (default [`TileMergeMetric::Ios`]).
-    pub merge_metric: TileMergeMetric,
-    /// Overlap threshold in `[0, 1]` for cross-crop deduplication, protection, and merging (default `0.50`).
-    pub merge_threshold: f32,
-    /// Box refinement strategy for agreeing detections (default [`BoxFusion::Vote`]).
-    pub merge_fusion: BoxFusion,
-    /// Maximum merged detections returned per frame (`>= 1`, default `300`).
-    pub max_det: usize,
-}
-
-impl Default for AdaptiveCropConfig {
-    fn default() -> Self {
-        Self {
-            max_crops: 4,
-            max_track_crops: 1,
-            crop_size: [480, 480],
-            work_width: 480,
-            cell_size_work: 5,
-            core_pad_cells: 1,
-            diff_mode: MotionDiffMode::TwoFrame,
-            noise_floor: 12,
-            pixel_cap: 64.0,
-            ema_alpha: 0.08,
-            ema_penalty: 4.0,
-            surround_radius_cells: 3,
-            sublinear_gamma: 0.5,
-            compact_weight: 1.5,
-            compact_eps: 1.5,
-            compact_ratio_cap: 3.0,
-            min_window_salience: 0.20,
-            sweep_overlap: 0.15,
-            max_sweep_iou: 0.25,
-            batch_crops: 4,
-            pad_value: PAD_VALUE,
-            crop_classes: None,
-            crop_edge_max_frac: 0.15,
-            full_frame_protect_area_ratio: 0.75,
-            merge_metric: TileMergeMetric::Ios,
-            merge_threshold: 0.50,
-            merge_fusion: BoxFusion::Vote,
-            max_det: 300,
-        }
+folo_data::data_structs! {
+    /// One proposed high-resolution crop window in original-frame pixel coordinates.
+    [Copy] AdaptiveCropProposal {
+        pub rect: TileRect => "Axis-aligned crop rectangle in original-image pixel coordinates `[0..width] x [0..height]`.",
+        pub origin: CropOrigin => "Selection origin (`track_prior`, `motion_salience`, or `sweep_fallback`).",
+        pub salience: f32 => "Salience or priority score associated with this proposal (`0.0` for `sweep_fallback`).",
+    }
+    /// Causal track or previous-frame detection hint from frame `<= t - 1` fed into
+    /// [`AdaptiveCropProposer`].
+    [Copy] CropTrackHint {
+        pub center_px: [f32; 2] => "Object center `[cx, cy]` in original-frame pixel coordinates.",
+        pub class_id: u32 => "Primary-model class identifier.",
+        pub priority: f32 => "Higher-priority hints are placed first (must be finite).",
+    }
+    /// Configuration for motion-guided adaptive high-resolution cropping ([`AdaptiveCropProposer`],
+    /// [`super::merge_full_and_crop_detections`], and [`super::AdaptiveCropRunner`]).
+    #[serde(default)]
+    @default AdaptiveCropConfig {
+        pub max_crops: usize = 4 => "Strict upper bound on proposed crops per frame (`1..=16`, default `4`).",
+        pub max_track_crops: usize = 1 => "Maximum crops reserved for causal track priors (`<= max_crops`, default `1`).",
+        pub crop_size: [u32; 2] = [480, 480] => "Crop dimensions `[width, height]` in original-frame pixels (each side `>= 16`, default `[480, 480]`).",
+        pub work_width: u32 = 480 => "Target downsampled working width for integer luma motion estimation (`>= 16`, default `480`).",
+        pub cell_size_work: u32 = 5 => "Side length of one motion-grid cell in working-resolution pixels (`>= 1`, default `5`).",
+        pub core_pad_cells: usize = 1 => "Margin in cells inset around each crop's inner core to prevent border-ring stalling (default `1`).",
+        pub diff_mode: MotionDiffMode = MotionDiffMode::TwoFrame => "Temporal luma differencing mode (default [`MotionDiffMode::TwoFrame`]).",
+        pub noise_floor: u8 = 12 => "Dead-zone floor subtracted from per-pixel luma differences before capping (default `12`).",
+        pub pixel_cap: f32 = 64.0 => "Upper cap on per-pixel motion difference after subtracting `noise_floor` (`> 0`, default `64.0`).",
+        pub ema_alpha: f32 = 0.08 => "Causal EMA learning rate for stationary background flicker suppression in `(0, 1]` (default `0.08`).",
+        pub ema_penalty: f32 = 4.0 => "Penalty multiplier on `ema_bg` subtracted from raw cell energy (`>= 0`, default `4.0`).",
+        pub surround_radius_cells: usize = 3 => "Chebyshev radius in cells of the surround ring used for compact-object boost (default `3`).",
+        pub sublinear_gamma: f32 = 0.5 => "Sublinear compression exponent on cleaned cell energy in `(0, 1]` (default `0.5`).",
+        pub compact_weight: f32 = 1.5 => "Weight multiplying the capped center-to-surround compactness ratio (`>= 0`, default `1.5`).",
+        pub compact_eps: f32 = 1.5 => "Denominator floor `eps` in the center-to-surround compactness ratio (`> 0`, default `1.5`).",
+        pub compact_ratio_cap: f32 = 3.0 => "Upper cap on the center-to-surround compactness ratio (`>= 1`, default `3.0`).",
+        pub min_window_salience: f32 = 0.20 => "Minimum inner-core residual salience sum required to accept a motion crop (`>= 0`, default `0.20`).",
+        pub sweep_overlap: f32 = 0.15 => "Overlap ratio in `[0, 0.9)` used to construct the round-robin sweep fallback grid (default `0.15`).",
+        pub max_sweep_iou: f32 = 0.25 => "Maximum allowed IoU in `[0, 1]` between a new track/sweep crop and existing proposals (default `0.25`).",
+        pub batch_crops: usize = 4 => "Maximum crops executed together per forward batch (`>= 1`, default `4`).",
+        pub pad_value: u8 = PAD_VALUE => "Letterbox padding grey level used when packing crops for the model (default `114`).",
+        pub crop_classes: Option<Vec<u32>> = None => "Optional allow-list of primary-model class IDs kept from crop detections (`None` keeps all).",
+        pub crop_edge_max_frac: f32 = 0.15 => "Maximum box span fraction of the crop width/height permitted when a crop box touches an interior crop boundary in `(0, 1]` (default `0.15`).",
+        pub full_frame_protect_area_ratio: f32 = 0.75 => "Area ratio threshold in `(0, 1]` below which an overlapping crop box (`IoS >= merge_threshold`) is suppressed to protect the intact full-frame box (default `0.75`).",
+        pub merge_metric: TileMergeMetric = TileMergeMetric::Ios => "Overlap metric used for cross-crop deduplication and same-scale merging (default [`TileMergeMetric::Ios`]).",
+        pub merge_threshold: f32 = 0.50 => "Overlap threshold in `[0, 1]` for cross-crop deduplication, protection, and merging (default `0.50`).",
+        pub merge_fusion: BoxFusion = BoxFusion::Vote => "Box refinement strategy for agreeing detections (default [`BoxFusion::Vote`]).",
+        pub max_det: usize = 300 => "Maximum merged detections returned per frame (`>= 1`, default `300`).",
     }
 }
 
 impl AdaptiveCropConfig {
     builder_setters! {
-        /// Set the strict upper bound on crops proposed per frame (`1..=16`).
-        with_max_crops(max_crops: usize);
-        /// Set the maximum crops allocated to causal track priors (`<= max_crops`).
-        with_max_track_crops(max_track_crops: usize);
-        /// Set the crop dimensions `[width, height]` in original-frame pixels (each side `>= 16`).
-        with_crop_size(crop_size: [u32; 2]);
-        /// Set the target downsampled working width (`>= 16`).
-        with_work_width(work_width: u32);
-        /// Set the motion-grid cell size in working-resolution pixels (`>= 1`).
-        with_cell_size_work(cell_size_work: u32);
-        /// Set the inner-core padding margin in grid cells.
-        with_core_pad_cells(core_pad_cells: usize);
-        /// Set the temporal luma differencing mode.
-        with_diff_mode(diff_mode: MotionDiffMode);
-        /// Set the per-pixel luma diff noise floor.
-        with_noise_floor(noise_floor: u8);
-        /// Set the per-pixel luma diff cap (`> 0`).
-        with_pixel_cap(pixel_cap: f32);
-        /// Set the causal background EMA learning rate in `(0, 1]`.
-        with_ema_alpha(ema_alpha: f32);
-        /// Set the background EMA penalty multiplier (`>= 0`).
-        with_ema_penalty(ema_penalty: f32);
-        /// Set the surround-ring Chebyshev radius in cells.
-        with_surround_radius_cells(surround_radius_cells: usize);
-        /// Set the sublinear salience compression exponent in `(0, 1]`.
-        with_sublinear_gamma(sublinear_gamma: f32);
-        /// Set the compact-object surround-ratio weight (`>= 0`).
-        with_compact_weight(compact_weight: f32);
-        /// Set the compact-object surround-ratio denominator floor (`> 0`).
-        with_compact_eps(compact_eps: f32);
-        /// Set the compact-object surround-ratio cap (`>= 1`).
-        with_compact_ratio_cap(compact_ratio_cap: f32);
-        /// Set the minimum inner-core residual salience sum required to emit a motion crop (`>= 0`).
-        with_min_window_salience(min_window_salience: f32);
-        /// Set the sweep fallback grid overlap ratio in `[0, 0.9)`.
-        with_sweep_overlap(sweep_overlap: f32);
-        /// Set the maximum IoU allowed between a new track/sweep crop and existing proposals in `[0, 1]`.
-        with_max_sweep_iou(max_sweep_iou: f32);
-        /// Set the maximum crops executed together per forward batch (`>= 1`).
-        with_batch_crops(batch_crops: usize);
-        /// Set the letterbox padding grey value.
-        with_pad_value(pad_value: u8);
-        /// Set the optional primary-model class allow-list kept from crop detections.
-        with_crop_classes(crop_classes: Option<Vec<u32>>);
-        /// Set the maximum crop-span fraction allowed for interior-crop-edge detections in `(0, 1]`.
-        with_crop_edge_max_frac(crop_edge_max_frac: f32);
-        /// Set the full-frame large-object protection area ratio in `(0, 1]`.
-        with_full_frame_protect_area_ratio(full_frame_protect_area_ratio: f32);
-        /// Set the overlap metric used when merging crop and full-frame detections.
-        with_merge_metric(merge_metric: TileMergeMetric);
-        /// Set the overlap threshold in `[0, 1]` used for deduplication, protection, and merging.
-        with_merge_threshold(merge_threshold: f32);
-        /// Set the box refinement strategy across agreeing detections.
-        with_merge_fusion(merge_fusion: BoxFusion);
-        /// Set the maximum merged detections kept per frame (`>= 1`).
-        with_max_det(max_det: usize);
+        with_max_crops(max_crops: usize) => "Set the strict upper bound on crops proposed per frame (`1..=16`).";
+        with_max_track_crops(max_track_crops: usize) => "Set the maximum crops allocated to causal track priors (`<= max_crops`).";
+        with_crop_size(crop_size: [u32; 2]) => "Set the crop dimensions `[width, height]` in original-frame pixels (each side `>= 16`).";
+        with_work_width(work_width: u32) => "Set the target downsampled working width (`>= 16`).";
+        with_cell_size_work(cell_size_work: u32) => "Set the motion-grid cell size in working-resolution pixels (`>= 1`).";
+        with_core_pad_cells(core_pad_cells: usize) => "Set the inner-core padding margin in grid cells.";
+        with_diff_mode(diff_mode: MotionDiffMode) => "Set the temporal luma differencing mode.";
+        with_noise_floor(noise_floor: u8) => "Set the per-pixel luma diff noise floor.";
+        with_pixel_cap(pixel_cap: f32) => "Set the per-pixel luma diff cap (`> 0`).";
+        with_ema_alpha(ema_alpha: f32) => "Set the causal background EMA learning rate in `(0, 1]`.";
+        with_ema_penalty(ema_penalty: f32) => "Set the background EMA penalty multiplier (`>= 0`).";
+        with_surround_radius_cells(surround_radius_cells: usize) => "Set the surround-ring Chebyshev radius in cells.";
+        with_sublinear_gamma(sublinear_gamma: f32) => "Set the sublinear salience compression exponent in `(0, 1]`.";
+        with_compact_weight(compact_weight: f32) => "Set the compact-object surround-ratio weight (`>= 0`).";
+        with_compact_eps(compact_eps: f32) => "Set the compact-object surround-ratio denominator floor (`> 0`).";
+        with_compact_ratio_cap(compact_ratio_cap: f32) => "Set the compact-object surround-ratio cap (`>= 1`).";
+        with_min_window_salience(min_window_salience: f32) => "Set the minimum inner-core residual salience sum required to emit a motion crop (`>= 0`).";
+        with_sweep_overlap(sweep_overlap: f32) => "Set the sweep fallback grid overlap ratio in `[0, 0.9)`.";
+        with_max_sweep_iou(max_sweep_iou: f32) => "Set the maximum IoU allowed between a new track/sweep crop and existing proposals in `[0, 1]`.";
+        with_batch_crops(batch_crops: usize) => "Set the maximum crops executed together per forward batch (`>= 1`).";
+        with_pad_value(pad_value: u8) => "Set the letterbox padding grey value.";
+        with_crop_classes(crop_classes: Option<Vec<u32>>) => "Set the optional primary-model class allow-list kept from crop detections.";
+        with_crop_edge_max_frac(crop_edge_max_frac: f32) => "Set the maximum crop-span fraction allowed for interior-crop-edge detections in `(0, 1]`.";
+        with_full_frame_protect_area_ratio(full_frame_protect_area_ratio: f32) => "Set the full-frame large-object protection area ratio in `(0, 1]`.";
+        with_merge_metric(merge_metric: TileMergeMetric) => "Set the overlap metric used when merging crop and full-frame detections.";
+        with_merge_threshold(merge_threshold: f32) => "Set the overlap threshold in `[0, 1]` used for deduplication, protection, and merging.";
+        with_merge_fusion(merge_fusion: BoxFusion) => "Set the box refinement strategy across agreeing detections.";
+        with_max_det(max_det: usize) => "Set the maximum merged detections kept per frame (`>= 1`).";
     }
 
     /// Validate all proposer, batching, filtering, and merging invariants.

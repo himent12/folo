@@ -18,14 +18,12 @@
 //! sudden genuine object motion or teleportation is never smeared, while occluded or noisy
 //! detections smoothly lock onto physical trajectories.
 
-use folo_vision::boxes::Xyxy;
-use folo_vision::nms::Detection;
-use serde::{Deserialize, Serialize};
-
 use crate::engine::tta::{box_iou_f64, cmp_detection_desc};
 use crate::error::{
     Result, builder_setters, check_fields, check_nonneg_f32, check_pos_f32, check_prob_f32, ensure_omni,
 };
+use folo_vision::boxes::Xyxy;
+use folo_vision::nms::Detection;
 
 use super::CalibratedDetection;
 
@@ -67,14 +65,13 @@ fn xyxy_iou_f64(a: Xyxy, b: Xyxy) -> f64 {
     box_iou_f64(a.to_array().map(f64::from), b.to_array().map(f64::from))
 }
 
-/// Detection bounding box paired with diagonal per-side Gaussian coordinate variance
-/// `var_px2 = [sigma_x1^2, sigma_y1^2, sigma_x2^2, sigma_y2^2]` in pixel^2 (`> 0`).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct GaussianBox {
-    /// Underlying detection (`bbox`, `score`, `class`).
-    pub det: Detection,
-    /// Diagonal per-side `[x1, y1, x2, y2]` coordinate variance `sigma^2` in pixel^2 (`> 0`).
-    pub var_px2: [f32; 4],
+folo_data::data_structs! {
+    /// Detection bounding box paired with diagonal per-side Gaussian coordinate variance
+    /// `var_px2 = [sigma_x1^2, sigma_y1^2, sigma_x2^2, sigma_y2^2]` in pixel^2 (`> 0`).
+    [Copy] GaussianBox {
+        pub det: Detection => "Underlying detection (`bbox`, `score`, `class`).",
+        pub var_px2: [f32; 4] => "Diagonal per-side `[x1, y1, x2, y2]` coordinate variance `sigma^2` in pixel^2 (`> 0`).",
+    }
 }
 
 impl GaussianBox {
@@ -166,63 +163,31 @@ impl GaussianBox {
     }
 }
 
-/// Configuration for precision-weighted Kalman / information-filter temporal box fusion.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct KalmanBoxFusionConfig {
-    /// Mahalanobis chi-squared gating threshold `tau_gate > 0` (`d_M^2 <= tau_gate`).
-    /// Defaults to [`CHI2_4DOF_99`] (`13.2767`, 99% confidence for 4-DOF box coordinates).
-    pub tau_gate: f32,
-    /// Optional minimum geometric IoU in `[0.0, 1.0]` required in addition to Mahalanobis gating
-    /// (default `0.0`, relying purely on uncertainty-calibrated `d_M^2 <= tau_gate`).
-    pub min_iou: f32,
-    /// Minimum coordinate standard deviation floor in pixels (`> 0.0`, default `1.0`).
-    pub min_std_px: f32,
-    /// Relative coordinate std at `score = 1.0` when inferring `sigma_obs` from plain [`Detection`]s.
-    pub obs_base_rel_std: f32,
-    /// Relative coordinate std at `score = 1.0` when inferring `sigma_pred` from plain anticipated [`Detection`]s.
-    pub pred_base_rel_std: f32,
-    /// When `true`, emit unmatched confident anticipated priors during full occlusion (default `true`).
-    pub emit_unmatched_priors: bool,
-    /// Score multiplier in `(0.0, 1.0]` applied to unmatched anticipated priors coasted across occlusion.
-    pub occlusion_coast_score_decay: f32,
-    /// Minimum decayed score in `[0.0, 1.0]` required to emit a coasted prior box during occlusion.
-    pub min_coast_score: f32,
-}
-
-impl Default for KalmanBoxFusionConfig {
-    fn default() -> Self {
-        Self {
-            tau_gate: CHI2_4DOF_99,
-            min_iou: 0.0,
-            min_std_px: 1.0,
-            obs_base_rel_std: 0.08,
-            pred_base_rel_std: 0.10,
-            emit_unmatched_priors: true,
-            occlusion_coast_score_decay: 0.85,
-            min_coast_score: 0.25,
-        }
+folo_data::data_structs! {
+    /// Configuration for precision-weighted Kalman / information-filter temporal box fusion.
+    #[serde(default)]
+    @default [Copy] KalmanBoxFusionConfig {
+        pub tau_gate: f32 = CHI2_4DOF_99 => "Mahalanobis chi-squared gating threshold `tau_gate > 0` (`d_M^2 <= tau_gate`). Defaults to [`CHI2_4DOF_99`] (`13.2767`, 99% confidence for 4-DOF box coordinates).",
+        pub min_iou: f32 = 0.0 => "Optional minimum geometric IoU in `[0.0, 1.0]` required in addition to Mahalanobis gating (default `0.0`, relying purely on uncertainty-calibrated `d_M^2 <= tau_gate`).",
+        pub min_std_px: f32 = 1.0 => "Minimum coordinate standard deviation floor in pixels (`> 0.0`, default `1.0`).",
+        pub obs_base_rel_std: f32 = 0.08 => "Relative coordinate std at `score = 1.0` when inferring `sigma_obs` from plain [`Detection`]s.",
+        pub pred_base_rel_std: f32 = 0.10 => "Relative coordinate std at `score = 1.0` when inferring `sigma_pred` from plain anticipated [`Detection`]s.",
+        pub emit_unmatched_priors: bool = true => "When `true`, emit unmatched confident anticipated priors during full occlusion (default `true`).",
+        pub occlusion_coast_score_decay: f32 = 0.85 => "Score multiplier in `(0.0, 1.0]` applied to unmatched anticipated priors coasted across occlusion.",
+        pub min_coast_score: f32 = 0.25 => "Minimum decayed score in `[0.0, 1.0]` required to emit a coasted prior box during occlusion.",
     }
 }
 
 impl KalmanBoxFusionConfig {
     builder_setters! {
-        /// Set the 4-DOF Mahalanobis chi-squared innovation gate `tau_gate > 0.0`.
-        with_tau_gate(tau_gate: f32);
-        /// Set an optional extra geometric IoU floor in `[0.0, 1.0]`.
-        with_min_iou(min_iou: f32);
-        /// Set the minimum per-side standard deviation floor in pixels (`> 0.0`).
-        with_min_std_px(min_std_px: f32);
-        /// Set the base relative std for confidence-derived observed box uncertainty (`> 0.0`).
-        with_obs_base_rel_std(obs_base_rel_std: f32);
-        /// Set the base relative std for confidence-derived predicted box uncertainty (`> 0.0`).
-        with_pred_base_rel_std(pred_base_rel_std: f32);
-        /// Enable or disable coasting unmatched confident priors across full occlusions.
-        with_emit_unmatched_priors(emit_unmatched_priors: bool);
-        /// Set the score decay multiplier `(0.0, 1.0]` for coasted priors.
-        with_occlusion_coast_score_decay(occlusion_coast_score_decay: f32);
-        /// Set the minimum decayed score `[0.0, 1.0]` to emit a coasted prior.
-        with_min_coast_score(min_coast_score: f32);
+        with_tau_gate(tau_gate: f32) => "Set the 4-DOF Mahalanobis chi-squared innovation gate `tau_gate > 0.0`.";
+        with_min_iou(min_iou: f32) => "Set an optional extra geometric IoU floor in `[0.0, 1.0]`.";
+        with_min_std_px(min_std_px: f32) => "Set the minimum per-side standard deviation floor in pixels (`> 0.0`).";
+        with_obs_base_rel_std(obs_base_rel_std: f32) => "Set the base relative std for confidence-derived observed box uncertainty (`> 0.0`).";
+        with_pred_base_rel_std(pred_base_rel_std: f32) => "Set the base relative std for confidence-derived predicted box uncertainty (`> 0.0`).";
+        with_emit_unmatched_priors(emit_unmatched_priors: bool) => "Enable or disable coasting unmatched confident priors across full occlusions.";
+        with_occlusion_coast_score_decay(occlusion_coast_score_decay: f32) => "Set the score decay multiplier `(0.0, 1.0]` for coasted priors.";
+        with_min_coast_score(min_coast_score: f32) => "Set the minimum decayed score `[0.0, 1.0]` to emit a coasted prior.";
     }
 
     /// Validate all fusion thresholds and scale parameters.
@@ -263,17 +228,14 @@ pub fn gaussian_box_w2_sq(a: &GaussianBox, b: &GaussianBox) -> f64 {
         .sum()
 }
 
-/// Result of pairwise precision-weighted Gaussian information fusion ([`fuse_gaussian_box_pair`]).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct FusedBoxPair {
-    /// Posterior [`GaussianBox`] (equals `obs` unchanged when `gated_in == false`).
-    pub fused: GaussianBox,
-    /// Squared 4-DOF Mahalanobis innovation distance `d_M^2`.
-    pub mahalanobis_sq: f32,
-    /// Squared 2-Wasserstein distance `W_2^2` between `obs` and `pred`.
-    pub w2_sq: f32,
-    /// `true` iff `obs.class == pred.class` and `d_M^2 <= tau_gate` (so fusion was applied).
-    pub gated_in: bool,
+folo_data::data_structs! {
+    /// Result of pairwise precision-weighted Gaussian information fusion ([`fuse_gaussian_box_pair`]).
+    @plain Debug, Clone, Copy, PartialEq FusedBoxPair {
+        pub fused: GaussianBox => "Posterior [`GaussianBox`] (equals `obs` unchanged when `gated_in == false`).",
+        pub mahalanobis_sq: f32 => "Squared 4-DOF Mahalanobis innovation distance `d_M^2`.",
+        pub w2_sq: f32 => "Squared 2-Wasserstein distance `W_2^2` between `obs` and `pred`.",
+        pub gated_in: bool => "`true` iff `obs.class == pred.class` and `d_M^2 <= tau_gate` (so fusion was applied).",
+    }
 }
 
 /// Fuse one observed [`GaussianBox`] `(b_obs, Sigma_obs)` with one predicted prior [`GaussianBox`]
@@ -349,54 +311,38 @@ pub fn fuse_gaussian_box_pair(obs: &GaussianBox, pred: &GaussianBox, tau_gate: f
     })
 }
 
-/// Provenance of one box returned by frame-level temporal information fusion.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum TemporalFusionSource {
-    /// Observed and anticipated boxes matched within `d_M^2 <= tau_gate` and fused.
-    Fused {
-        /// Index into the input `observed` slice.
-        obs_index: usize,
-        /// Index into the input `anticipated` slice.
-        pred_index: usize,
-        /// Squared 4-DOF Mahalanobis distance `d_M^2`.
-        mahalanobis_sq: f32,
-        /// Squared 2-Wasserstein distance `W_2^2`.
-        w2_sq: f32,
-    },
-    /// Observed detection kept untouched (either no same-class prior or gated out by `d_M^2 > tau_gate`).
-    ObservedOnly {
-        /// Index into the input `observed` slice.
-        obs_index: usize,
-        /// `true` if a same-class anticipated box existed but failed the Mahalanobis/IoU gate.
-        gated_out: bool,
-    },
-    /// Unmatched anticipated prior coasted forward across an occlusion drop.
-    PriorCoasted {
-        /// Index into the input `anticipated` slice.
-        pred_index: usize,
-    },
+folo_data::data_enums! {
+    /// Provenance of one box returned by frame-level temporal information fusion.
+    @plain Debug, Clone, Copy, PartialEq TemporalFusionSource {
+        Fused {
+            obs_index: usize => "Index into the input `observed` slice.",
+            pred_index: usize => "Index into the input `anticipated` slice.",
+            mahalanobis_sq: f32 => "Squared 4-DOF Mahalanobis distance `d_M^2`.",
+            w2_sq: f32 => "Squared 2-Wasserstein distance `W_2^2`.",
+        } => "Observed and anticipated boxes matched within `d_M^2 <= tau_gate` and fused.",
+        ObservedOnly {
+            obs_index: usize => "Index into the input `observed` slice.",
+            gated_out: bool => "`true` if a same-class anticipated box existed but failed the Mahalanobis/IoU gate.",
+        } => "Observed detection kept untouched (either no same-class prior or gated out by `d_M^2 > tau_gate`).",
+        PriorCoasted {
+            pred_index: usize => "Index into the input `anticipated` slice.",
+        } => "Unmatched anticipated prior coasted forward across an occlusion drop.",
+    }
 }
 
-/// One fused or carried detection box returned by [`fuse_temporal_gaussian_boxes`].
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct FusedTemporalBox {
-    /// Posterior [`GaussianBox`] (detection + posterior per-side variances).
-    pub gaussian: GaussianBox,
-    /// Origin and gating diagnostics of this output box.
-    pub source: TemporalFusionSource,
-}
-
-/// Complete frame-level output of [`fuse_temporal_gaussian_boxes`] and [`fuse_temporal_detections`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct KalmanBoxFusionOutput {
-    /// Output boxes sorted deterministically by descending score.
-    pub boxes: Vec<FusedTemporalBox>,
-    /// Number of matched `(observed, anticipated)` pairs fused inside `d_M^2 <= tau_gate`.
-    pub matched_count: usize,
-    /// Number of observed detections that had a same-class prior rejected by the gate (`d_M^2 > tau_gate`).
-    pub gated_out_count: usize,
-    /// Number of unmatched anticipated priors coasted across occlusion.
-    pub coasted_count: usize,
+folo_data::data_structs! {
+    /// One fused or carried detection box returned by [`fuse_temporal_gaussian_boxes`].
+    @plain Debug, Clone, Copy, PartialEq FusedTemporalBox {
+        pub gaussian: GaussianBox => "Posterior [`GaussianBox`] (detection + posterior per-side variances).",
+        pub source: TemporalFusionSource => "Origin and gating diagnostics of this output box.",
+    }
+    /// Complete frame-level output of [`fuse_temporal_gaussian_boxes`] and [`fuse_temporal_detections`].
+    @plain Debug, Clone, PartialEq KalmanBoxFusionOutput {
+        pub boxes: Vec<FusedTemporalBox> => "Output boxes sorted deterministically by descending score.",
+        pub matched_count: usize => "Number of matched `(observed, anticipated)` pairs fused inside `d_M^2 <= tau_gate`.",
+        pub gated_out_count: usize => "Number of observed detections that had a same-class prior rejected by the gate (`d_M^2 > tau_gate`).",
+        pub coasted_count: usize => "Number of unmatched anticipated priors coasted across occlusion.",
+    }
 }
 
 impl KalmanBoxFusionOutput {

@@ -2,7 +2,6 @@
 //! perception-reuse helpers for [`super::OmniObjective`].
 
 use folo_core::{DType, Device, Tensor, with_autocast};
-use serde::{Deserialize, Serialize};
 
 use crate::engine::helpers::check_wasm_gpu_readback;
 use crate::error::Result;
@@ -12,36 +11,39 @@ use crate::model::{FuturePyramid, OmniPerceptionContext};
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) const NUM_LOSS_SLOTS: usize = 12;
 
-/// Pure scalar breakdown of every loss component emitted by [`super::OmniObjective`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-pub struct OmniLossValues {
-    /// Total weighted loss value.
-    pub total: f32,
-    /// Object- and motion-weighted Rectified Flow loss.
-    pub flow: f32,
-    /// Multi-scale (`P3 + P4 + P5`) EMA teacher-encoder self-perceptual feature loss (`0.0` when disabled).
-    #[serde(default)]
-    pub perceptual: f32,
-    /// Two-point Straight-Flow trajectory rectification MSE (`0.0` when disabled).
-    #[serde(default)]
-    pub straightness: f32,
-    /// Current-frame detection loss (`box + cls + dfl + iou`).
-    pub det: f32,
-    /// Calibrated JEPA future feature pyramid loss.
-    pub future_feat: f32,
-    /// Calibrated anticipatory future detection loss.
-    pub future_det: f32,
-    /// Temporal occlusion/corruption recovery detection loss through `PredictiveFusionGate`.
-    pub temporal_det: f32,
-    /// Rectified-Flow self-consistency / shortcut distillation velocity MSE.
-    pub shortcut: f32,
-    /// Auxiliary symlog reward MSE.
-    pub reward: f32,
-    /// Auxiliary 2-class done cross-entropy.
-    pub done: f32,
-    /// Causal [`crate::ActionPriorHead`] supervision loss (`0.0` when disabled).
-    #[serde(default)]
-    pub action_prior: f32,
+folo_data::data_structs! {
+    /// Pure scalar breakdown of every loss component emitted by [`super::OmniObjective`].
+    [Copy, Default] OmniLossValues {
+        pub total: f32 => "Total weighted loss value.",
+        pub flow: f32 => "Object- and motion-weighted Rectified Flow loss.",
+        @def pub perceptual: f32 => "Multi-scale (`P3 + P4 + P5`) EMA teacher-encoder self-perceptual feature loss (`0.0` when disabled).",
+        @def pub straightness: f32 => "Two-point Straight-Flow trajectory rectification MSE (`0.0` when disabled).",
+        pub det: f32 => "Current-frame detection loss (`box + cls + dfl + iou`).",
+        pub future_feat: f32 => "Calibrated JEPA future feature pyramid loss.",
+        pub future_det: f32 => "Calibrated anticipatory future detection loss.",
+        pub temporal_det: f32 => "Temporal occlusion/corruption recovery detection loss through `PredictiveFusionGate`.",
+        pub shortcut: f32 => "Rectified-Flow self-consistency / shortcut distillation velocity MSE.",
+        pub reward: f32 => "Auxiliary symlog reward MSE.",
+        pub done: f32 => "Auxiliary 2-class done cross-entropy.",
+        @def pub action_prior: f32 => "Causal [`crate::ActionPriorHead`] supervision loss (`0.0` when disabled).",
+    }
+    /// Differentiable total loss plus scalar breakdowns returned by [`super::OmniObjective`].
+    @plain Debug, Clone OmniLoss {
+        pub total: Tensor => "Scalar differentiable total loss tensor on the model's device.",
+        pub total_value: f32 => "Scalar value of `total`.",
+        pub flow: f32 => "Object- and motion-weighted Rectified Flow loss.",
+        pub perceptual: f32 => "Multi-scale (`P3 + P4 + P5`) EMA teacher-encoder self-perceptual feature loss (`0.0` when disabled).",
+        pub straightness: f32 => "Two-point Straight-Flow trajectory rectification MSE (`0.0` when disabled).",
+        pub det: f32 => "Current-frame detection loss.",
+        pub future_feat: f32 => "Calibrated JEPA future feature pyramid loss.",
+        pub future_det: f32 => "Calibrated anticipatory future detection loss.",
+        pub temporal_det: f32 => "Temporal occlusion/corruption recovery detection loss.",
+        pub shortcut: f32 => "Shortcut self-consistency velocity MSE (`0.0` when disabled).",
+        pub reward: f32 => "Auxiliary symlog reward MSE (`0.0` when disabled or absent).",
+        pub done: f32 => "Auxiliary 2-class done cross-entropy (`0.0` when disabled or absent).",
+        pub action_prior: f32 => "Causal [`crate::ActionPriorHead`] supervision loss (`0.0` when disabled or absent).",
+        pub temporal_prior: Option<FuturePyramid> => "Detached causal `t = 0` future pyramid fed into `PredictiveFusionGate` during `TemporalOcclusionTraining` (`None` when temporal occlusion training is inactive).",
+    }
 }
 
 macro_rules! for_loss_fields {
@@ -77,40 +79,6 @@ impl OmniLossValues {
     pub fn is_finite(&self) -> bool {
         self.as_array().iter().all(|v| v.is_finite())
     }
-}
-
-/// Differentiable total loss plus scalar breakdowns returned by [`super::OmniObjective`].
-#[derive(Debug, Clone)]
-pub struct OmniLoss {
-    /// Scalar differentiable total loss tensor on the model's device.
-    pub total: Tensor,
-    /// Scalar value of `total`.
-    pub total_value: f32,
-    /// Object- and motion-weighted Rectified Flow loss.
-    pub flow: f32,
-    /// Multi-scale (`P3 + P4 + P5`) EMA teacher-encoder self-perceptual feature loss (`0.0` when disabled).
-    pub perceptual: f32,
-    /// Two-point Straight-Flow trajectory rectification MSE (`0.0` when disabled).
-    pub straightness: f32,
-    /// Current-frame detection loss.
-    pub det: f32,
-    /// Calibrated JEPA future feature pyramid loss.
-    pub future_feat: f32,
-    /// Calibrated anticipatory future detection loss.
-    pub future_det: f32,
-    /// Temporal occlusion/corruption recovery detection loss.
-    pub temporal_det: f32,
-    /// Shortcut self-consistency velocity MSE (`0.0` when disabled).
-    pub shortcut: f32,
-    /// Auxiliary symlog reward MSE (`0.0` when disabled or absent).
-    pub reward: f32,
-    /// Auxiliary 2-class done cross-entropy (`0.0` when disabled or absent).
-    pub done: f32,
-    /// Causal [`crate::ActionPriorHead`] supervision loss (`0.0` when disabled or absent).
-    pub action_prior: f32,
-    /// Detached causal `t = 0` future pyramid fed into `PredictiveFusionGate` during
-    /// `TemporalOcclusionTraining` (`None` when temporal occlusion training is inactive).
-    pub temporal_prior: Option<FuturePyramid>,
 }
 
 impl OmniLoss {

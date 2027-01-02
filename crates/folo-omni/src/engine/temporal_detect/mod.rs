@@ -62,48 +62,28 @@ pub(super) struct TransitionFlags {
     pub used_prior: bool,
 }
 
-/// Output of one streaming frame processed by [`TemporalDetectEngine::reset`] or
-/// [`TemporalDetectEngine::detect_next`].
-#[derive(Debug, Clone)]
-pub struct TemporalDetectOutput {
-    /// 0-based frame index (`0` on `reset`, incremented by `1` on every `detect_next`).
-    pub frame_index: u64,
-    /// Current-frame object detections (using eval/inference head semantics and fused with
-    /// [`crate::PredictiveFusionGate`] when enabled and a prior is available).
-    pub detections: Vec<Detection>,
-    /// Anticipated next-frame (`t + 1`) object detections decoded directly from the world model's
-    /// [`FuturePyramid`] with zero pixel re-encoding (empty when `emit_anticipated` is `false`).
-    pub anticipated_detections: Vec<Detection>,
-    /// Predicted scalar reward for the next transition (if reward/done head and `emit_anticipated`
-    /// are enabled).
-    pub reward: Option<f32>,
-    /// Predicted termination probability `P(terminated)` in `[0.0, 1.0]` (if enabled).
-    pub done_prob: Option<f32>,
-    /// `true` iff [`crate::PredictiveFusionGate`] fused a world-model prior into `detections`.
-    pub used_prior: bool,
-    /// Persistent object slots tracked across visible and occluded frames (empty when temporal
-    /// persistence is disabled via [`TemporalDetectEngine::with_persistence`]).
-    pub persistent_objects: Vec<PersistentObjectSlot>,
-    /// Persistent world-prior-guided multi-object tracks (empty when tracking is disabled).
-    pub tracks: Vec<TrackedDetection>,
-    /// Optional predictive uncertainty, surprise telemetry, and reliability-gating status
-    /// (`None` when [`FusionReliabilityPolicy::enabled`] is `false`).
-    pub uncertainty: Option<PredictiveUncertainty>,
-}
-
-/// One horizon step returned by [`TemporalDetectEngine::anticipate`].
-#[derive(Debug, Clone)]
-pub struct AnticipatedStep {
-    /// 1-based future horizon offset (`1..=actions.len()`).
-    pub horizon: usize,
-    /// Anticipated object detections at this horizon decoded directly from [`FuturePyramid`].
-    pub detections: Vec<Detection>,
-    /// Predicted scalar reward at this horizon (if enabled).
-    pub reward: Option<f32>,
-    /// Predicted termination probability `P(terminated)` in `[0.0, 1.0]` at this horizon (if enabled).
-    pub done_prob: Option<f32>,
-    /// Optional horizon reliability and uncertainty summary (populated by [`TemporalDetectEngine::anticipate_calibrated`]).
-    pub uncertainty: Option<PredictiveUncertainty>,
+folo_data::data_structs! {
+    /// Output of one streaming frame processed by [`TemporalDetectEngine::reset`] or
+    /// [`TemporalDetectEngine::detect_next`].
+    @plain Debug, Clone TemporalDetectOutput {
+        pub frame_index: u64 => "0-based frame index (`0` on `reset`, incremented by `1` on every `detect_next`).",
+        pub detections: Vec<Detection> => "Current-frame object detections (using eval/inference head semantics and fused with [`crate::PredictiveFusionGate`] when enabled and a prior is available).",
+        pub anticipated_detections: Vec<Detection> => "Anticipated next-frame (`t + 1`) object detections decoded directly from the world model's [`FuturePyramid`] with zero pixel re-encoding (empty when `emit_anticipated` is `false`).",
+        pub reward: Option<f32> => "Predicted scalar reward for the next transition (if reward/done head and `emit_anticipated` are enabled).",
+        pub done_prob: Option<f32> => "Predicted termination probability `P(terminated)` in `[0.0, 1.0]` (if enabled).",
+        pub used_prior: bool => "`true` iff [`crate::PredictiveFusionGate`] fused a world-model prior into `detections`.",
+        pub persistent_objects: Vec<PersistentObjectSlot> => "Persistent object slots tracked across visible and occluded frames (empty when temporal persistence is disabled via [`TemporalDetectEngine::with_persistence`]).",
+        pub tracks: Vec<TrackedDetection> => "Persistent world-prior-guided multi-object tracks (empty when tracking is disabled).",
+        pub uncertainty: Option<PredictiveUncertainty> => "Optional predictive uncertainty, surprise telemetry, and reliability-gating status (`None` when [`FusionReliabilityPolicy::enabled`] is `false`).",
+    }
+    /// One horizon step returned by [`TemporalDetectEngine::anticipate`].
+    @plain Debug, Clone AnticipatedStep {
+        pub horizon: usize => "1-based future horizon offset (`1..=actions.len()`).",
+        pub detections: Vec<Detection> => "Anticipated object detections at this horizon decoded directly from [`FuturePyramid`].",
+        pub reward: Option<f32> => "Predicted scalar reward at this horizon (if enabled).",
+        pub done_prob: Option<f32> => "Predicted termination probability `P(terminated)` in `[0.0, 1.0]` at this horizon (if enabled).",
+        pub uncertainty: Option<PredictiveUncertainty> => "Optional horizon reliability and uncertainty summary (populated by [`TemporalDetectEngine::anticipate_calibrated`]).",
+    }
 }
 
 #[derive(Default)]
@@ -226,42 +206,23 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
     }
 
     pub_accessors! {
-        /// Borrow the underlying [`OmniModel`].
-        call model => rollout.model() -> &M;
-        /// Borrow the underlying [`OmniRolloutEngine`].
-        ref rollout_engine => rollout: OmniRolloutEngine<M>;
-        /// Current live rollout state.
-        call rollout_state => rollout.state() -> &OmniRolloutState;
-        /// Latest cached stride-8 neck feature map (`[1, neck_c3, H/8, W/8]`), if tracked.
-        opt_ref latest_prev_n3 => prev_n3: Tensor;
-        /// Active IoU score fusion exponent.
-        copy iou_alpha => iou_alpha: f32;
-        /// Active ODE sampling configuration for temporal priors and [`Self::anticipate`].
-        call sample_config => rollout.sample_config() -> &SampleConfig;
-        /// Whether World → Vision [`crate::PredictiveFusionGate`] blending is enabled (default `true`).
-        copy use_predictive_fusion => use_predictive_fusion: bool;
-        /// Whether speculative null-action next-frame anticipation is computed on each frame.
-        copy emit_anticipated => emit_anticipated: bool;
-        /// Toggle speculative null-action next-frame anticipation.
-        set set_emit_anticipated => emit_anticipated: bool;
-        /// Whether reward and termination probability are computed during streaming anticipation.
-        copy emit_reward_done => emit_reward_done: bool;
-        /// Toggle reward/done head evaluation during streaming detection.
-        set set_emit_reward_done => emit_reward_done: bool;
-        /// Active post-hoc confidence and horizon calibration parameters.
-        ref calibration => calibration: OmniCalibration;
-        /// Replace or clear the pending [`FuturePyramid`] waiting to fuse into the next observed frame.
-        set set_pending_prior => pending_prior: Option<FuturePyramid>;
-        /// Number of GPU `detect_next` perception/detection passes answered from a cached
-        /// [`ForwardPlans`] replay (1 per replayed `detect_next` frame).
-        call plan_replays => detect_plans.replays() -> u64;
-        /// Number of GPU `detect_next` dynamics passes (action transitions and speculative anticipation)
-        /// answered from a cached [`ForwardPlans`] replay.
-        call dynamics_plan_replays => dynamics_plans.replays() -> u64;
-        /// Reason the last GPU `detect_next` dynamics plan recording was declined, if any.
-        call dynamics_plan_refusal => dynamics_plans.refusal() -> Option<String>;
-        /// Most recently predicted [`FuturePyramid`] waiting to fuse into the next observed frame.
-        opt_ref pending_prior => pending_prior: FuturePyramid;
+        call model => rollout.model() -> &M = "Borrow the underlying [`OmniModel`].";
+        ref rollout_engine => rollout: OmniRolloutEngine<M> = "Borrow the underlying [`OmniRolloutEngine`].";
+        call rollout_state => rollout.state() -> &OmniRolloutState = "Current live rollout state.";
+        opt_ref latest_prev_n3 => prev_n3: Tensor = "Latest cached stride-8 neck feature map (`[1, neck_c3, H/8, W/8]`), if tracked.";
+        copy iou_alpha => iou_alpha: f32 = "Active IoU score fusion exponent.";
+        call sample_config => rollout.sample_config() -> &SampleConfig = "Active ODE sampling configuration for temporal priors and [`Self::anticipate`].";
+        copy use_predictive_fusion => use_predictive_fusion: bool = "Whether World → Vision [`crate::PredictiveFusionGate`] blending is enabled (default `true`).";
+        copy emit_anticipated => emit_anticipated: bool = "Whether speculative null-action next-frame anticipation is computed on each frame.";
+        set set_emit_anticipated => emit_anticipated: bool = "Toggle speculative null-action next-frame anticipation.";
+        copy emit_reward_done => emit_reward_done: bool = "Whether reward and termination probability are computed during streaming anticipation.";
+        set set_emit_reward_done => emit_reward_done: bool = "Toggle reward/done head evaluation during streaming detection.";
+        ref calibration => calibration: OmniCalibration = "Active post-hoc confidence and horizon calibration parameters.";
+        set set_pending_prior => pending_prior: Option<FuturePyramid> = "Replace or clear the pending [`FuturePyramid`] waiting to fuse into the next observed frame.";
+        call plan_replays => detect_plans.replays() -> u64 = "Number of GPU `detect_next` perception/detection passes answered from a cached [`ForwardPlans`] replay (1 per replayed `detect_next` frame).";
+        call dynamics_plan_replays => dynamics_plans.replays() -> u64 = "Number of GPU `detect_next` dynamics passes (action transitions and speculative anticipation) answered from a cached [`ForwardPlans`] replay.";
+        call dynamics_plan_refusal => dynamics_plans.refusal() -> Option<String> = "Reason the last GPU `detect_next` dynamics plan recording was declined, if any.";
+        opt_ref pending_prior => pending_prior: FuturePyramid = "Most recently predicted [`FuturePyramid`] waiting to fuse into the next observed frame.";
     }
 
     /// Latest recurrent spatial memory tensor (`[1, C_mem, H_op/8, W_op/8]`), if stateful.
@@ -284,14 +245,10 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
     }
 
     builder_setters! {
-        /// Builder-style toggle for `use_predictive_fusion`.
-        with_predictive_fusion(use_predictive_fusion: bool);
-        /// Builder-style toggle for `emit_anticipated`.
-        with_emit_anticipated(emit_anticipated: bool);
-        /// Builder-style toggle for `emit_reward_done`.
-        with_emit_reward_done(emit_reward_done: bool);
-        /// Builder-style setter for post-hoc confidence and horizon calibration.
-        with_calibration(calibration: OmniCalibration);
+        with_predictive_fusion(use_predictive_fusion: bool) => "Builder-style toggle for `use_predictive_fusion`.";
+        with_emit_anticipated(emit_anticipated: bool) => "Builder-style toggle for `emit_anticipated`.";
+        with_emit_reward_done(emit_reward_done: bool) => "Builder-style toggle for `emit_reward_done`.";
+        with_calibration(calibration: OmniCalibration) => "Builder-style setter for post-hoc confidence and horizon calibration.";
     }
 
     /// Update and validate the active post-hoc calibration parameters.

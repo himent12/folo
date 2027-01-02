@@ -20,7 +20,6 @@ pub mod surprise;
 
 use folo_api::OmniUncertaintySummary;
 use folo_vision::nms::Detection;
-use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, builder_setters, check_fields, check_pos_f32, check_prob_f32, ensure_omni};
 
@@ -40,36 +39,24 @@ pub use surprise::{
     image_frame_energy, no_prior_uncertainty, stale_prior_uncertainty,
 };
 
-/// Predictive uncertainty, surprise telemetry, ensemble dispersion, and reliability-gating status
-/// for one omni perception/world step or forecast horizon.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PredictiveUncertainty {
-    /// Mean absolute surprise across neck levels: `mean_l mean(|f_l - n_l|)`.
-    pub surprise_l1: f32,
-    /// Mean relative surprise across neck levels: `mean_l (mean(|f_l - n_l|) / (mean(|n_l|) + eps))`.
-    pub surprise_rel: f32,
-    /// Per-level relative surprise `[s_p3, s_p4, s_p5]`.
-    pub level_surprise: [f32; 3],
-    /// Ratio of current observation energy to its running EMA baseline (drops under blackout/low-light).
-    pub obs_energy_ratio: f32,
-    /// Mean sigmoid fusion gate activation per pyramid level `[g_p3, g_p4, g_p5]`.
-    pub gate_mean: [f32; 3],
-    /// Optional mean per-element standard deviation across K sampled next frames/latents.
-    pub flow_dispersion: Option<f32>,
-    /// Optional mean per-element standard deviation across K sampled [`crate::FuturePyramid`]s.
-    pub future_feat_dispersion: Option<f32>,
-    /// Optional standard deviation of predicted scalar rewards across K ensemble members.
-    pub reward_std: Option<f32>,
-    /// Optional predictive Shannon entropy `H(p_bar)` of terminal (`done`) probabilities (nats).
-    pub done_entropy: Option<f32>,
-    /// Optional BALD mutual information `I = H(p_bar) - (1/K) sum_k H(p^(k)) >= 0` (nats).
-    pub done_bald_mi: Option<f32>,
-    /// Scalar reliability score in `[0.0, 1.0]`.
-    pub reliability: f32,
-    /// `true` when predictive prior fusion was abstained due to OOD mismatch or stale prior age.
-    pub abstained_prior: bool,
-    /// `true` when relative surprise exceeded the reliability threshold on a healthy-energy observation.
-    pub ood_flagged: bool,
+folo_data::data_structs! {
+    /// Predictive uncertainty, surprise telemetry, ensemble dispersion, and reliability-gating status
+    /// for one omni perception/world step or forecast horizon.
+    PredictiveUncertainty {
+        pub surprise_l1: f32 => "Mean absolute surprise across neck levels: `mean_l mean(|f_l - n_l|)`.",
+        pub surprise_rel: f32 => "Mean relative surprise across neck levels: `mean_l (mean(|f_l - n_l|) / (mean(|n_l|) + eps))`.",
+        pub level_surprise: [f32; 3] => "Per-level relative surprise `[s_p3, s_p4, s_p5]`.",
+        pub obs_energy_ratio: f32 => "Ratio of current observation energy to its running EMA baseline (drops under blackout/low-light).",
+        pub gate_mean: [f32; 3] => "Mean sigmoid fusion gate activation per pyramid level `[g_p3, g_p4, g_p5]`.",
+        pub flow_dispersion: Option<f32> => "Optional mean per-element standard deviation across K sampled next frames/latents.",
+        pub future_feat_dispersion: Option<f32> => "Optional mean per-element standard deviation across K sampled [`crate::FuturePyramid`]s.",
+        pub reward_std: Option<f32> => "Optional standard deviation of predicted scalar rewards across K ensemble members.",
+        pub done_entropy: Option<f32> => "Optional predictive Shannon entropy `H(p_bar)` of terminal (`done`) probabilities (nats).",
+        pub done_bald_mi: Option<f32> => "Optional BALD mutual information `I = H(p_bar) - (1/K) sum_k H(p^(k)) >= 0` (nats).",
+        pub reliability: f32 => "Scalar reliability score in `[0.0, 1.0]`.",
+        pub abstained_prior: bool => "`true` when predictive prior fusion was abstained due to OOD mismatch or stale prior age.",
+        pub ood_flagged: bool => "`true` when relative surprise exceeded the reliability threshold on a healthy-energy observation.",
+    }
 }
 
 impl PredictiveUncertainty {
@@ -101,55 +88,29 @@ impl PredictiveUncertainty {
     }
 }
 
-/// Detection annotated with calibrated confidence, 4-side DFL localization uncertainty,
-/// optional ensemble agreement, and reliability gating status.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CalibratedDetection {
-    /// Decoded detection (with `det.score` set to `calibrated_score`).
-    pub det: Detection,
-    /// Original uncalibrated detection confidence score.
-    pub raw_score: f32,
-    /// Temperature- and horizon-calibrated confidence score in `[0.0, 1.0]`.
-    pub calibrated_score: f32,
-    /// Mean 4-side DFL bin Shannon entropy in nats (`>= 0.0`).
-    pub dfl_entropy: f32,
-    /// Per-side `[left, top, right, bottom]` DFL standard deviation in input pixels.
-    pub box_std_px: [f32; 4],
-    /// Optional fraction of ensemble trajectories agreeing on this detection (`[0.0, 1.0]`).
-    pub ensemble_agreement: Option<f32>,
-    /// Whether this detection satisfies reliability and conformal gating.
-    pub reliable: bool,
-}
-
-/// Reliability-gating policy controlling surprise-based abstention, blackout protection,
-/// soft attenuation, and cached-prior staleness limits for [`crate::PredictiveFusionGate`].
-///
-/// Defaults to `enabled: false` for exact bit-identical backward compatibility and zero overhead.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct FusionReliabilityPolicy {
-    /// Master switch enabling surprise telemetry and reliability gating (default `false`).
-    pub enabled: bool,
-    /// Maximum tolerated relative surprise `surprise_rel` on a healthy observation before gating/abstention.
-    pub max_surprise_rel: f32,
-    /// Minimum observation energy ratio `obs_energy_ratio` considered healthy (below this indicates blackout/low-light).
-    pub min_obs_energy_ratio: f32,
-    /// When `true`, smoothly attenuates `gamma` between `0.5 * max_surprise_rel` and `max_surprise_rel`
-    /// before hard-abstaining above `max_surprise_rel`.
-    pub soft_attenuate: bool,
-    /// Maximum number of reflex frames a cached prior may be reused without refresh before abstaining.
-    pub max_prior_age: u64,
-}
-
-impl Default for FusionReliabilityPolicy {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            max_surprise_rel: 1.0,
-            min_obs_energy_ratio: 0.25,
-            soft_attenuate: false,
-            max_prior_age: 8,
-        }
+folo_data::data_structs! {
+    /// Detection annotated with calibrated confidence, 4-side DFL localization uncertainty,
+    /// optional ensemble agreement, and reliability gating status.
+    CalibratedDetection {
+        pub det: Detection => "Decoded detection (with `det.score` set to `calibrated_score`).",
+        pub raw_score: f32 => "Original uncalibrated detection confidence score.",
+        pub calibrated_score: f32 => "Temperature- and horizon-calibrated confidence score in `[0.0, 1.0]`.",
+        pub dfl_entropy: f32 => "Mean 4-side DFL bin Shannon entropy in nats (`>= 0.0`).",
+        pub box_std_px: [f32; 4] => "Per-side `[left, top, right, bottom]` DFL standard deviation in input pixels.",
+        pub ensemble_agreement: Option<f32> => "Optional fraction of ensemble trajectories agreeing on this detection (`[0.0, 1.0]`).",
+        pub reliable: bool => "Whether this detection satisfies reliability and conformal gating.",
+    }
+    /// Reliability-gating policy controlling surprise-based abstention, blackout protection,
+    /// soft attenuation, and cached-prior staleness limits for [`crate::PredictiveFusionGate`].
+    ///
+    /// Defaults to `enabled: false` for exact bit-identical backward compatibility and zero overhead.
+    #[serde(default)]
+    @default [Copy] FusionReliabilityPolicy {
+        pub enabled: bool = false => "Master switch enabling surprise telemetry and reliability gating (default `false`).",
+        pub max_surprise_rel: f32 = 1.0 => "Maximum tolerated relative surprise `surprise_rel` on a healthy observation before gating/abstention.",
+        pub min_obs_energy_ratio: f32 = 0.25 => "Minimum observation energy ratio `obs_energy_ratio` considered healthy (below this indicates blackout/low-light).",
+        pub soft_attenuate: bool = false => "When `true`, smoothly attenuates `gamma` between `0.5 * max_surprise_rel` and `max_surprise_rel` before hard-abstaining above `max_surprise_rel`.",
+        pub max_prior_age: u64 = 8 => "Maximum number of reflex frames a cached prior may be reused without refresh before abstaining.",
     }
 }
 
@@ -160,16 +121,11 @@ impl FusionReliabilityPolicy {
     }
 
     builder_setters! {
-        /// Toggle `enabled`.
-        with_enabled(enabled: bool);
-        /// Set `max_surprise_rel` (must be finite and `> 0.0`).
-        with_max_surprise_rel(max_surprise_rel: f32);
-        /// Set `min_obs_energy_ratio` (must be finite and `>= 0.0`).
-        with_min_obs_energy_ratio(min_obs_energy_ratio: f32);
-        /// Toggle `soft_attenuate`.
-        with_soft_attenuate(soft_attenuate: bool);
-        /// Set `max_prior_age` (maximum frames before a cached reflex prior auto-abstains).
-        with_max_prior_age(max_prior_age: u64);
+        with_enabled(enabled: bool) => "Toggle `enabled`.";
+        with_max_surprise_rel(max_surprise_rel: f32) => "Set `max_surprise_rel` (must be finite and `> 0.0`).";
+        with_min_obs_energy_ratio(min_obs_energy_ratio: f32) => "Set `min_obs_energy_ratio` (must be finite and `>= 0.0`).";
+        with_soft_attenuate(soft_attenuate: bool) => "Toggle `soft_attenuate`.";
+        with_max_prior_age(max_prior_age: u64) => "Set `max_prior_age` (maximum frames before a cached reflex prior auto-abstains).";
     }
 
     /// Validate all threshold invariants.
@@ -183,40 +139,19 @@ const fn default_one() -> f32 {
     1.0
 }
 
-/// Post-hoc confidence, terminal-probability, horizon-decay, conformal, and OOD calibration
-/// parameters optionally embedded in [`crate::OmniWeightsMeta`].
-///
-/// Defaults to exact identity (`cls_temperature = 1.0`, `done_temperature = 1.0`,
-/// `horizon_decay_lambda = 0.0`, `conformal_score_quantile = None`, `ood_surprise_threshold = None`).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct OmniCalibration {
-    /// Detection classification logit temperature `T_cls > 0` (`1.0` = identity).
-    #[serde(default = "default_one")]
-    pub cls_temperature: f32,
-    /// Terminal (`done`) logit temperature `T_done > 0` (`1.0` = identity).
-    #[serde(default = "default_one")]
-    pub done_temperature: f32,
-    /// Exponential horizon reliability decay rate `lambda >= 0` (`r(h) = exp(-lambda * (h - 1))`).
+folo_data::data_structs! {
+    /// Post-hoc confidence, terminal-probability, horizon-decay, conformal, and OOD calibration
+    /// parameters optionally embedded in [`crate::OmniWeightsMeta`].
+    ///
+    /// Defaults to exact identity (`cls_temperature = 1.0`, `done_temperature = 1.0`,
+    /// `horizon_decay_lambda = 0.0`, `conformal_score_quantile = None`, `ood_surprise_threshold = None`).
     #[serde(default)]
-    pub horizon_decay_lambda: f32,
-    /// Optional split-conformal nonconformity score quantile `q_hat in [0, 1]`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub conformal_score_quantile: Option<f32>,
-    /// Optional calibrated OOD relative-surprise threshold (`> 0.0`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ood_surprise_threshold: Option<f32>,
-}
-
-impl Default for OmniCalibration {
-    fn default() -> Self {
-        Self {
-            cls_temperature: 1.0,
-            done_temperature: 1.0,
-            horizon_decay_lambda: 0.0,
-            conformal_score_quantile: None,
-            ood_surprise_threshold: None,
-        }
+    @default [Copy] OmniCalibration {
+        @def("default_one") pub cls_temperature: f32 = 1.0 => "Detection classification logit temperature `T_cls > 0` (`1.0` = identity).",
+        @def("default_one") pub done_temperature: f32 = 1.0 => "Terminal (`done`) logit temperature `T_done > 0` (`1.0` = identity).",
+        @def pub horizon_decay_lambda: f32 = 0.0 => "Exponential horizon reliability decay rate `lambda >= 0` (`r(h) = exp(-lambda * (h - 1))`).",
+        @opt pub conformal_score_quantile: Option<f32> = None => "Optional split-conformal nonconformity score quantile `q_hat in [0, 1]`.",
+        @opt pub ood_surprise_threshold: Option<f32> = None => "Optional calibrated OOD relative-surprise threshold (`> 0.0`).",
     }
 }
 

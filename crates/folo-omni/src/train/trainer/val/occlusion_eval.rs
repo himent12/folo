@@ -20,7 +20,6 @@ use folo_nn::Module;
 use folo_vision::boxes::{IouKind, Xyxy, iou};
 use folo_vision::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use folo_vision::nms::{Detection, NmsConfig};
-use serde::{Deserialize, Serialize};
 
 use super::super::validate_dataset_classes;
 use super::fit_frame;
@@ -31,23 +30,14 @@ use crate::model::FoloOmniModel;
 use crate::objective::frame_box_to_occlusion_rect;
 use crate::train::config::validate_dataset_action_compat;
 
-/// Configuration for [`evaluate_occlusion_persistence`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct OcclusionPersistenceConfig {
-    /// Occlusion gap lengths (in consecutive frames) to evaluate (e.g. `[4, 16, 50, 150, 300]`).
-    pub horizons: Vec<usize>,
-    /// Maximum number of boxed episodes evaluated per horizon (`>= 1`).
-    pub episodes: usize,
-    /// Master deterministic RNG seed.
-    pub seed: u64,
-    /// NMS post-processing config passed to [`TemporalDetectEngine`].
-    pub nms: NmsConfig,
-}
-
-impl Default for OcclusionPersistenceConfig {
-    fn default() -> Self {
-        Self { horizons: vec![4, 16, 50, 150, 300], episodes: 4, seed: 0, nms: NmsConfig::val() }
+folo_data::data_structs! {
+    /// Configuration for [`evaluate_occlusion_persistence`].
+    #[serde(default)]
+    @default OcclusionPersistenceConfig {
+        pub horizons: Vec<usize> = vec![4, 16, 50, 150, 300] => "Occlusion gap lengths (in consecutive frames) to evaluate (e.g. `[4, 16, 50, 150, 300]`).",
+        pub episodes: usize = 4 => "Maximum number of boxed episodes evaluated per horizon (`>= 1`).",
+        pub seed: u64 = 0 => "Master deterministic RNG seed.",
+        pub nms: NmsConfig = NmsConfig::val() => "NMS post-processing config passed to [`TemporalDetectEngine`].",
     }
 }
 
@@ -66,29 +56,19 @@ impl OcclusionPersistenceConfig {
     }
 }
 
-/// Per-horizon occlusion persistence metrics emitted by [`evaluate_occlusion_persistence`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct OcclusionHorizonScore {
-    /// Number of consecutive occluded frames evaluated.
-    pub gap_frames: usize,
-    /// Mean recall (`[0.0, 1.0]`) of detecting the target object (IoU >= 0.5, matching class) on
-    /// the final frame of the `gap_frames` occlusion window.
-    pub in_occlusion_recall: f64,
-    /// Mean recall (`[0.0, 1.0]`) of detecting the target object (IoU >= 0.5, matching class) on
-    /// the immediate reappearance frame after the occlusion window.
-    pub reappearance_recall: f64,
-    /// Mean counterfactual slow-memory signal-to-noise ratio after `gap_frames` occluded steps:
-    /// `||h_with_obj - h_without_obj||_2 / (||h_0||_2 + 1e-8)` (`0.0` when `memory_channels == 0`).
-    pub memory_snr: f64,
-}
-
-/// Multi-horizon occlusion persistence report returned by [`evaluate_occlusion_persistence`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct OcclusionPersistenceReport {
-    /// Number of boxed episodes actually evaluated.
-    pub episodes_evaluated: usize,
-    /// Per-horizon scores ordered identically to [`OcclusionPersistenceConfig::horizons`].
-    pub horizons: Vec<OcclusionHorizonScore>,
+folo_data::data_structs! {
+    /// Per-horizon occlusion persistence metrics emitted by [`evaluate_occlusion_persistence`].
+    OcclusionHorizonScore {
+        pub gap_frames: usize => "Number of consecutive occluded frames evaluated.",
+        pub in_occlusion_recall: f64 => "Mean recall (`[0.0, 1.0]`) of detecting the target object (IoU >= 0.5, matching class) on the final frame of the `gap_frames` occlusion window.",
+        pub reappearance_recall: f64 => "Mean recall (`[0.0, 1.0]`) of detecting the target object (IoU >= 0.5, matching class) on the immediate reappearance frame after the occlusion window.",
+        pub memory_snr: f64 => "Mean counterfactual slow-memory signal-to-noise ratio after `gap_frames` occluded steps: `||h_with_obj - h_without_obj||_2 / (||h_0||_2 + 1e-8)` (`0.0` when `memory_channels == 0`).",
+    }
+    /// Multi-horizon occlusion persistence report returned by [`evaluate_occlusion_persistence`].
+    OcclusionPersistenceReport {
+        pub episodes_evaluated: usize => "Number of boxed episodes actually evaluated.",
+        pub horizons: Vec<OcclusionHorizonScore> => "Per-horizon scores ordered identically to [`OcclusionPersistenceConfig::horizons`].",
+    }
 }
 
 fn mask_image_rect(img: &Image, rect: [usize; 4]) -> Image {

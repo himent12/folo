@@ -15,7 +15,6 @@ use folo_nn::Module;
 use folo_vision::model::HeadMode;
 use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
 use folo_vision::nms::{Detection, NmsConfig};
-use serde::{Deserialize, Serialize};
 
 use std::hash::Hasher;
 
@@ -24,52 +23,20 @@ use crate::config::OmniModelConfig;
 use crate::engine::helpers::Fnv1a64;
 use crate::error::{OmniError, Result, check_fields, ensure_omni, pub_accessors};
 
-/// Configuration for frozen [`FoloV2Model`] vision-teacher pseudo-labeling during
-/// [`super::OmniTrainer`] training.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct VisionTeacherConfig {
-    /// Enable frozen vision teacher pseudo-labeling (default `false` — exact legacy no-op).
-    pub enabled: bool,
-    /// Confidence threshold in `(0.0, 1.0)` for keeping teacher detections (default `0.35`).
-    pub conf_threshold: f32,
-    /// NMS IoU threshold in `(0.0, 1.0]` for one-to-many (`HeadMode::O2m`) teacher post-processing
-    /// (default `0.55`). Has no effect when the teacher uses its one-to-one (`HeadMode::O2o`) head,
-    /// which selects top-k detections without NMS.
-    pub nms_iou: f32,
-    /// Maximum pseudo-label detections kept per frame (`>= 1`, default `64`).
-    pub max_detections: usize,
-    /// IoU quality fusion exponent in `[0.0, 1.0]` for `FoloV2Model` heads with `iou_head` (default `0.5`).
-    pub iou_alpha: f32,
-    /// Minimum normalized box width and height in `[0.0, 1.0)` (default `0.01`); smaller boxes are dropped.
-    pub min_box_side_norm: f32,
-    /// Multiplier (`>= 0.0`, finite, default `0.5`) scaling the detection loss weight on steps that
-    /// use teacher pseudo-labels so noisy pseudo-labels do not destabilize world dynamics.
-    pub pseudo_label_weight: f32,
-    /// When `false` (default), preserve real ground-truth `FrameBox` annotations whenever a frame
-    /// already supplies them and only generate pseudo-boxes for unlabeled/empty frames.
-    pub override_ground_truth: bool,
-    /// Optional deterministic mapping from teacher class index (`0..teacher_nc`) to student Omni
-    /// class index (`Some(student_class_id)` or `None` to ignore that teacher class).
-    ///
-    /// When `None`, teacher class names must match student class names (when present) and teacher
-    /// class count must match student `num_classes`.
-    pub class_map: Option<Vec<Option<u32>>>,
-}
-
-impl Default for VisionTeacherConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            conf_threshold: 0.35,
-            nms_iou: 0.55,
-            max_detections: 64,
-            iou_alpha: 0.5,
-            min_box_side_norm: 0.01,
-            pseudo_label_weight: 0.5,
-            override_ground_truth: false,
-            class_map: None,
-        }
+folo_data::data_structs! {
+    /// Configuration for frozen [`FoloV2Model`] vision-teacher pseudo-labeling during
+    /// [`super::OmniTrainer`] training.
+    #[serde(default)]
+    @default VisionTeacherConfig {
+        pub enabled: bool = false => "Enable frozen vision teacher pseudo-labeling (default `false` — exact legacy no-op).",
+        pub conf_threshold: f32 = 0.35 => "Confidence threshold in `(0.0, 1.0)` for keeping teacher detections (default `0.35`).",
+        pub nms_iou: f32 = 0.55 => "NMS IoU threshold in `(0.0, 1.0]` for one-to-many (`HeadMode::O2m`) teacher post-processing (default `0.55`). Has no effect when the teacher uses its one-to-one (`HeadMode::O2o`) head, which selects top-k detections without NMS.",
+        pub max_detections: usize = 64 => "Maximum pseudo-label detections kept per frame (`>= 1`, default `64`).",
+        pub iou_alpha: f32 = 0.5 => "IoU quality fusion exponent in `[0.0, 1.0]` for `FoloV2Model` heads with `iou_head` (default `0.5`).",
+        pub min_box_side_norm: f32 = 0.01 => "Minimum normalized box width and height in `[0.0, 1.0)` (default `0.01`); smaller boxes are dropped.",
+        pub pseudo_label_weight: f32 = 0.5 => "Multiplier (`>= 0.0`, finite, default `0.5`) scaling the detection loss weight on steps that use teacher pseudo-labels so noisy pseudo-labels do not destabilize world dynamics.",
+        pub override_ground_truth: bool = false => "When `false` (default), preserve real ground-truth `FrameBox` annotations whenever a frame already supplies them and only generate pseudo-boxes for unlabeled/empty frames.",
+        pub class_map: Option<Vec<Option<u32>>> = None => "Optional deterministic mapping from teacher class index (`0..teacher_nc`) to student Omni class index (`Some(student_class_id)` or `None` to ignore that teacher class). When `None`, teacher class names must match student class names (when present) and teacher class count must match student `num_classes`.",
     }
 }
 
@@ -247,26 +214,16 @@ impl FrozenVisionTeacher {
     }
 
     pub_accessors! {
-        /// Read-only architecture configuration of the frozen [`FoloV2Model`].
-        call model_config => model.config() -> &FoloV2Config;
-        /// Active evaluation head mode (`O2m` or `O2o`) of the frozen teacher.
-        call head_mode => model.head_mode() -> HeadMode;
-        /// Whether the frozen teacher has fused Conv+BN / `WS-QARepConv3x3` layers.
-        call is_fused => model.is_fused() -> bool;
-        /// Whether the internal frozen teacher is in training mode (always `false`).
-        call is_training => model.is_training() -> bool;
-        /// Borrow the teacher's [`VisionTeacherConfig`].
-        ref config => config: VisionTeacherConfig;
-        /// Teacher semantic class names supplied at construction (may be empty if anonymous).
-        ref teacher_classes => teacher_classes: [String];
-        /// Student semantic class names supplied at construction (may be empty if anonymous).
-        ref student_classes => student_classes: [String];
-        /// Resolved deterministic mapping from teacher class index to optional student class index.
-        ref resolved_class_map => resolved_class_map: [Option<u32>];
-        /// Device holding the frozen teacher weights.
-        call device => model.device() -> Device;
-        /// Floating dtype of the frozen teacher weights.
-        call dtype => model.dtype() -> DType;
+        call model_config => model.config() -> &FoloV2Config = "Read-only architecture configuration of the frozen [`FoloV2Model`].";
+        call head_mode => model.head_mode() -> HeadMode = "Active evaluation head mode (`O2m` or `O2o`) of the frozen teacher.";
+        call is_fused => model.is_fused() -> bool = "Whether the frozen teacher has fused Conv+BN / `WS-QARepConv3x3` layers.";
+        call is_training => model.is_training() -> bool = "Whether the internal frozen teacher is in training mode (always `false`).";
+        ref config => config: VisionTeacherConfig = "Borrow the teacher's [`VisionTeacherConfig`].";
+        ref teacher_classes => teacher_classes: [String] = "Teacher semantic class names supplied at construction (may be empty if anonymous).";
+        ref student_classes => student_classes: [String] = "Student semantic class names supplied at construction (may be empty if anonymous).";
+        ref resolved_class_map => resolved_class_map: [Option<u32>] = "Resolved deterministic mapping from teacher class index to optional student class index.";
+        call device => model.device() -> Device = "Device holding the frozen teacher weights.";
+        call dtype => model.dtype() -> DType = "Floating dtype of the frozen teacher weights.";
     }
 
     /// Whether any internal teacher parameter has `requires_grad == true` (always `false`).
