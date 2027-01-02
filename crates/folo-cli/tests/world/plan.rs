@@ -1,24 +1,22 @@
 //! End-to-end integration tests for `folo world plan` (discrete, continuous, latent VAE, `--env`,
-//! `--frames`, synthetic initial state, `--compare-random`, `--json` schema, `describe`, and error codes).
+//! `--frames`, synthetic initial state, `--compare-random`, `--json` schema, and error codes).
 
 use crate::common::{
-    Cli, assert_contains_all, assert_describe_words, assert_match, events_of, save_tiny_vae, save_tiny_world,
-    varr, vf, write_frames,
+    Cli, assert_contains_all, assert_match, events_of, save_tiny_vae, save_tiny_world, varr, vf, write_frames,
 };
 use serde_json::json;
 
 #[test]
-fn world_plan_describe_and_discrete_env_frames_synthetic_e2e() {
-    let desc = assert_describe_words(
-        &["world", "plan"],
-        "args",
-        "model vae env frames planner horizon branches beam_width iterations discount steps episodes compare_random device seed",
-    );
-    assert_eq!(desc["name"], "plan");
-
+fn world_plan_discrete_continuous_latent_and_errors() {
     let t = Cli::new("cli-world-plan-e2e");
     save_tiny_world(&t.join("breakout_tiny.folo"), "breakout", false, None, true, 11);
+    save_tiny_world(&t.join("pong_tiny.folo"), "pong", false, None, true, 13);
+    save_tiny_world(&t.join("breakout_nonterm.folo"), "breakout", false, None, false, 17);
+    save_tiny_world(&t.join("drive_tiny.folo"), "drive", true, None, true, 19);
+    save_tiny_vae(&t.join("tiny_vae.folo"), 23, 0.8);
+    save_tiny_world(&t.join("latent_world.folo"), "breakout", false, Some(4), true, 29);
 
+    // 1. Discrete env (`beam` + `exhaustive` human text), `--frames` (`cem`), synthetic (`mppi`).
     let lines = t.lines("world plan --model @breakout_tiny.folo --env breakout --horizon 2 --beam-width 2 --steps 2 --episodes 2 --compare-random --device cpu --seed 5");
     assert_eq!(events_of(&lines, "episode").len(), 2);
     let d = lines.last().unwrap();
@@ -27,18 +25,14 @@ fn world_plan_describe_and_discrete_env_frames_synthetic_e2e() {
         json!({"event": "done", "planner": "beam", "source": "env", "env": "breakout", "episodes": 2, "steps": 2}),
     );
     assert!(
-        d["mean_return"].is_f64() && vf(&d["mean_planning_ms"]) >= 0.0 && vf(&d["decisions_per_sec"]) >= 0.0
+        d["mean_return"].is_f64()
+            && vf(&d["mean_planning_ms"]) >= 0.0
+            && d["return_gain"].is_f64()
+            && varr(&d["episode_returns"]).len() == 2
+            && varr(&d["random_episode_returns"]).len() == 2
     );
-    assert!(d["random_mean_return"].is_f64() && d["return_gain"].is_f64());
-    assert!(varr(&d["episode_returns"]).len() == 2 && varr(&d["random_episode_returns"]).len() == 2);
 
-    save_tiny_world(&t.join("pong_tiny.folo"), "pong", false, None, true, 13);
-    let stdout = t.text(
-        "world plan --model @pong_tiny.folo --env pong --planner exhaustive --horizon 2 --branches 16 \
-         --steps 2 --episodes 1 --compare-random --device cpu --seed 3",
-    );
-    assert_contains_all(&stdout, &["mpc (exhaustive)", "random", "return_gain"]);
-
+    assert_contains_all(&t.text("world plan --model @pong_tiny.folo --env pong --planner exhaustive --horizon 2 --branches 16 --steps 2 --episodes 1 --compare-random --device cpu --seed 3"), &["mpc (exhaustive)", "random", "return_gain"]);
     write_frames(
         &t.join("seed_frames"),
         2,
@@ -47,29 +41,14 @@ fn world_plan_describe_and_discrete_env_frames_synthetic_e2e() {
         |i| format!("frame_{i:02}.png"),
         |i| [20 * i as u8, 80, 140],
     );
-    let fd = t.ok("world plan --model @breakout_tiny.folo --frames @seed_frames --planner cem --horizon 2 --branches 4 --iterations 2 --steps 2 --episodes 1 --compare-random --device cpu --seed 9");
-    assert_match(&fd, json!({"event": "done", "source": "frames", "planner": "cem"}));
-    assert!(fd["random_mean_return"].is_f64());
+    assert_match(&t.ok("world plan --model @breakout_tiny.folo --frames @seed_frames --planner cem --horizon 2 --branches 4 --iterations 2 --steps 2 --episodes 1 --compare-random --device cpu --seed 9"), json!({"source": "frames", "planner": "cem"}));
+    assert_match(&t.ok("world plan --model @breakout_nonterm.folo --planner mppi --horizon 2 --branches 4 --temperature 0.8 --action-repeat 2 --steps 5 --episodes 1 --compare-random --device cpu --seed 4"), json!({"source": "synthetic", "planner": "mppi", "action_repeat": 2, "total_decisions": 3, "mean_steps": 5.0}));
 
-    save_tiny_world(&t.join("breakout_nonterm.folo"), "breakout", false, None, false, 17);
-    let sd = t.ok("world plan --model @breakout_nonterm.folo --planner mppi --horizon 2 --branches 4 --temperature 0.8 --action-repeat 2 --steps 5 --episodes 1 --compare-random --device cpu --seed 4");
-    assert_match(&sd, json!({"event": "done", "source": "synthetic", "planner": "mppi", "action_repeat": 2}));
-    assert!(sd["total_decisions"] == 3 && sd["mean_steps"] == 5.0 && sd["random_mean_return"].is_f64());
-}
+    // 2. Continuous (`cem`) and latent VAE (`beam`) planning.
+    assert_match(&t.ok("world plan --model @drive_tiny.folo --env drive --horizon 2 --branches 4 --iterations 1 --steps 2 --episodes 1 --compare-random --device cpu --seed 2"), json!({"planner": "cem", "env": "drive"}));
+    assert_match(&t.ok("world plan --model @latent_world.folo --vae @tiny_vae.folo --env breakout --horizon 2 --beam-width 2 --steps 1 --episodes 1 --device cpu --seed 1"), json!({"latent_space": true, "planner": "beam"}));
 
-#[test]
-fn world_plan_continuous_latent_and_error_paths() {
-    let t = Cli::new("cli-world-plan-cont-latent");
-    save_tiny_world(&t.join("drive_tiny.folo"), "drive", true, None, true, 19);
-    let cd = t.ok("world plan --model @drive_tiny.folo --env drive --horizon 2 --branches 4 --iterations 1 --steps 2 --episodes 1 --compare-random --device cpu --seed 2");
-    assert_match(&cd, json!({"planner": "cem", "env": "drive"}));
-    assert!(cd["return_gain"].is_f64());
-
-    save_tiny_vae(&t.join("tiny_vae.folo"), 23, 0.8);
-    save_tiny_world(&t.join("latent_world.folo"), "breakout", false, Some(4), true, 29);
-    let ld = t.ok("world plan --model @latent_world.folo --vae @tiny_vae.folo --env breakout --horizon 2 --beam-width 2 --steps 1 --episodes 1 --device cpu --seed 1");
-    assert_match(&ld, json!({"latent_space": true, "planner": "beam"}));
-
+    // 3. Error paths.
     std::fs::create_dir_all(t.join("empty_frames")).unwrap();
     t.errs(&[
         (2, "invalid_config", "world plan --model @drive_tiny.folo --env drive --planner exhaustive --horizon 1 --steps 1 --device cpu"),

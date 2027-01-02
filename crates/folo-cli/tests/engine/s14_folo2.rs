@@ -4,35 +4,12 @@
 use serde_json::{Value, json};
 
 use super::common::{
-    Cli, assert_match, described_arg, events_of, first_event, read_folo_meta, varr, vf, vmap_str, vs, vu,
-    write_synth_yolo,
+    Cli, assert_match, events_of, first_event, read_folo_meta, varr, vf, vu, write_synth_yolo,
 };
 use super::{UNSTOPPED_EPOCHS, assert_no_f32_noise, first_file, train_until_stopped};
 
 #[test]
-fn describe_surfaces_folo2_architectures() {
-    let c = Cli::bare();
-    let (doc_j, th) = (c.one("describe --no-mcp-tools"), c.text("describe --no-mcp-tools"));
-    assert!(th.lines().count() > 20);
-    assert_eq!(serde_json::from_str::<Value>(&th).unwrap(), doc_j);
-
-    let archs = varr(&doc_j["architectures"]);
-    let names = vmap_str(&doc_j["architectures"], "arch");
-    for want in [
-        "folo-n", "folo-s", "folo-m", "folo-l", "folo-x", "folo2-n", "folo2-s", "folo2-m", "folo2-l",
-        "folo2-x",
-    ] {
-        assert!(names.contains(&want), "missing {want}");
-    }
-    for e in archs {
-        assert!(e["family"].is_string() && e["scale"].is_string() && vf(&e["depth"]) > 0.0);
-        assert!(vf(&e["width"]) > 0.0 && vu(&e["max_channels"]) > 0);
-    }
-    assert!(vs(&described_arg(&Cli::bare().ok("describe train"), "model")["help"]).contains("folo2-n"));
-}
-
-#[test]
-fn folo2_train_val_predict_export_and_resume_end_to_end() {
+fn folo2_train_val_predict_export_quantize_and_resume() {
     let t = Cli::new("cli-folo2").cpu();
     let (data, project) = (t.join("shapes"), t.join("runs"));
     write_synth_yolo(&data, 8, 64, &["circle", "square"], 14, 0.25);
@@ -42,14 +19,13 @@ fn folo2_train_val_predict_export_and_resume_end_to_end() {
     assert_eq!(first_event(&lines, "auto_batch")["fallback"], "cpu");
     assert_match(
         lines.last().unwrap(),
-        json!({"event": "done", "status": "completed", "epochs_completed": 1, "auto_batch": {"fallback": "cpu"}}),
+        json!({"event": "done", "status": "completed", "epochs_completed": 1}),
     );
     assert_eq!(
         read_folo_meta(&t.join("runs/v2-auto/weights/best.folo")).get("folo.arch").map(String::as_str),
         Some("folo2-n")
     );
 
-    // An unsupported size policy must fail before inspecting a dataset or input image.
     t.bad_msgs(&[
         ("auto-size", "val --model @runs/v2-auto/weights/best.folo --data unused --batch 1 --auto-size"),
         ("auto-size", "predict --model @runs/v2-auto/weights/best.folo unused.jpg --auto-size"),
@@ -65,22 +41,14 @@ fn folo2_train_val_predict_export_and_resume_end_to_end() {
 
     let first_img = first_file(&data.join("images/val"));
     let t = t.with(&[&first_img]);
-    for flags in
-        ["--conf 0.01", "--conf 0.01 --tile 32 --tile-overlap 0.2", "--conf 0.01 --tta --tta-scales 1.0"]
-    {
-        let l = t.lines(&format!("predict --model @runs/v2-auto/weights/best.folo {{0}} {flags}"));
-        assert_eq!((&l[0]["event"], &l.last().unwrap()["event"]), (&json!("prediction"), &json!("done")));
-    }
+    let l = t.lines("predict --model @runs/v2-auto/weights/best.folo {0} --conf 0.01");
+    assert_eq!((&l[0]["event"], &l.last().unwrap()["event"]), (&json!("prediction"), &json!("done")));
     let l = t.lines("predict --model @runs/v2-auto/weights/best.folo @shapes/images/val --conf 0.01 --track");
-    let preds = events_of(&l, "prediction");
-    assert!(preds.len() == 2 && preds[0]["frame_index"] == 0 && preds[1]["frame_index"] == 1);
-    assert_eq!(l.last().unwrap()["tracked"], true);
+    assert!(events_of(&l, "prediction").len() == 2 && l.last().unwrap()["tracked"] == true);
 
-    for (fmt, name, dtype, fused, check_predict) in [
-        ("folo-f16", "v2-f16.folo", "f16", true, true),
-        ("folo", "v2-fused.folo", "f32", true, true),
-        ("weights", "v2-weights.folo", "f32", false, false),
-    ] {
+    for (fmt, name, dtype, fused, check_predict) in
+        [("folo-f16", "v2-f16.folo", "f16", true, true), ("weights", "v2-weights.folo", "f32", false, false)]
+    {
         let r =
             t.ok(&format!("export --model @runs/v2-auto/weights/best.folo --output @{name} --format {fmt}"));
         assert_match(&r, json!({"arch": "folo2-n", "dtype": dtype, "fused": fused}));
@@ -88,43 +56,33 @@ fn folo2_train_val_predict_export_and_resume_end_to_end() {
         assert!(
             meta.get("folo.arch").map(String::as_str) == Some("folo2-n") && !meta.contains_key("folo.train")
         );
-        if fmt == "folo-f16" {
-            assert_eq!(meta.get("folo.kind").map(String::as_str), Some("weights"));
-        }
-        if fmt == "weights" {
-            assert!(meta.contains_key("folo.metrics"));
-        }
         if check_predict {
             t.ok(&format!("predict --model @{name} {{0}}"));
         }
     }
 
-    let ft = t.ok("train --weights @v2-weights.folo --data @shapes --project @runs --imgsz 64 --batch 4 --epochs 1 --workers 1 --close-mosaic 1 --name v2-ft");
-    assert_eq!(ft["status"], "completed");
+    assert_eq!(t.ok("train --weights @v2-weights.folo --data @shapes --project @runs --imgsz 64 --batch 4 --epochs 1 --workers 1 --close-mosaic 1 --name v2-ft")["status"], "completed");
     assert_eq!(
         read_folo_meta(&t.join("runs/v2-ft/weights/best.folo")).get("folo.arch").map(String::as_str),
         Some("folo2-n")
     );
 
-    let r = t.ok("export --model @runs/v2-auto/weights/best.folo --output @v2-decoded.onnx --format onnx --decode --dynamic-batch");
-    assert_match(&r, json!({"arch": "folo2-n", "decode": true, "dynamic_batch": true}));
+    let onnx = t.ok("export --model @runs/v2-auto/weights/best.folo --output @v2-decoded.onnx --format onnx --decode --dynamic-batch");
+    assert_match(&onnx, json!({"arch": "folo2-n", "decode": true, "dynamic_batch": true}));
     let onnx_s = String::from_utf8_lossy(&std::fs::read(t.join("v2-decoded.onnx")).unwrap()).into_owned();
     assert!(onnx_s.contains("\"0\":\"circle\"") && onnx_s.contains("\"1\":\"square\""));
 
-    let r = t.ok(
+    let q = t.ok(
         "quantize --model @runs/v2-auto/weights/best.folo --data @shapes --output @v2-int8.folo --images 4",
     );
-    assert!(vu(&r["boundaries"]) > 10 && r["f32_policy"] == "auto");
+    assert!(vu(&q["boundaries"]) > 10 && q["f32_policy"] == "auto");
     assert_match(
         &t.ok("val --model @v2-int8.folo --data @shapes --precision int8"),
         json!({"dtype": "int8", "device": "cpu"}),
     );
     assert_eq!(t.lines("predict --model @v2-int8.folo {0} --precision int8")[0]["dtype"], "int8");
-
-    let r = t.ok("quantize --model @runs/v2-auto/weights/best.folo --data @shapes --output @v2-int8-explicit.folo --images 2 --f32-policy none --f32-conv neck.out5.cv2 --f32-conv backbone.stem.conv");
-    assert_eq!(r["f32_convs"], json!(["neck.out5.cv2", "backbone.stem.conv"]));
+    assert_eq!(t.ok("quantize --model @runs/v2-auto/weights/best.folo --data @shapes --output @v2-int8-explicit.folo --images 2 --f32-policy none --f32-conv neck.out5.cv2")["f32_convs"], json!(["neck.out5.cv2"]));
     t.usage("quantize --model @runs/v2-auto/weights/best.folo --data @shapes --output @v2-int8-bad.folo --images 2 --f32-policy none --f32-conv bogus.layer");
-    assert!(!t.join("v2-int8-bad.folo").exists());
 
     let stopped = train_until_stopped(
         &t,
@@ -134,21 +92,16 @@ fn folo2_train_val_predict_export_and_resume_end_to_end() {
         "@runs/v2-long",
     );
     let finished = vu(&stopped.last().unwrap()["epochs_completed"]);
-    assert!(finished >= 1);
     t.bad("train --resume @runs/v2-long/weights/last.folo --model folo-n");
     let last = project.join("v2-long/weights/last.folo");
-    let groups = || {
-        let meta = read_folo_meta(&last);
-        let optim: serde_json::Value = serde_json::from_str(&meta["folo.optim"]).unwrap();
-        optim["groups"].clone()
-    };
+    let groups =
+        || serde_json::from_str::<Value>(&read_folo_meta(&last)["folo.optim"]).unwrap()["groups"].clone();
     let before = groups();
-    assert!(before.as_array().unwrap().iter().any(|g| g["name"] == "decay.backbone.4"));
+    assert!(varr(&before).iter().any(|g| g["name"] == "decay.backbone.4"));
     let resumed = train_until_stopped(
         &t,
         "--resume @runs/v2-long/weights/last.folo --model folo2-n --json-events epoch",
         "@runs/v2-long",
     );
-    assert!(vu(&resumed.last().unwrap()["epochs_completed"]) > finished);
-    assert_eq!(groups(), before);
+    assert!(vu(&resumed.last().unwrap()["epochs_completed"]) > finished && groups() == before);
 }

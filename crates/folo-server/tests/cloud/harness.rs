@@ -38,8 +38,19 @@ fn gpu_acceptance() -> bool {
     })
 }
 
-pub(super) fn no_gpu() {
-    gpu_acceptance();
+crate::test_fns! {
+    /// Initializes GPU acceptance mode once for cloud tests (disabling GPU unless opted in).
+    pub(super) fn no_gpu() => { gpu_acceptance(); };
+    /// Builds a [`TestCloud`] offer fixture with the given availability.
+    pub(super) fn offer(id: &str, availability: CloudAvailability) -> CloudOffer => CloudOffer { id: id.into(), gpu: "Test GPU".into(), gpu_count: 1, vram_bytes: 8 << 30, price_per_hour: Some(0.36), region: Some("loopback".into()), detail: None, availability };
+    /// Opens a control-plane [`RealStore`] wired to `cloud` and `tuning`.
+    pub(super) fn plane(home: &Path, cloud: &Arc<TestCloud>, tuning: Tuning) -> Arc<RealStore> => Arc::new(RealStore::open_with_cloud(home.to_path_buf(), vec![cloud.clone() as Arc<dyn Provider>], tuning).recheck_every(Duration::ZERO));
+    /// Creates the default 5-image 64px synthetic dataset in `store`.
+    pub(super) fn dataset(store: &RealStore) -> Dataset => store.create_synthetic(SyntheticDataset { name: "tiny".into(), images: 5, classes: vec!["circle".into(), "square".into()], imgsz: 64, seed: 5 }).unwrap();
+    /// Connects `store` to the `"test"` cloud provider with [`SECRET`].
+    pub(super) fn connect(store: &RealStore) -> CloudConnection => store.connect_cloud(ConnectCloud { provider: "test".into(), name: String::new(), values: BTreeMap::from([("api_key".into(), SECRET.into())]) }).unwrap();
+    /// Builds a small cloud [`TrainConfig`] targeting `cpu@test`.
+    pub(super) fn cloud_run(ds: &Dataset, conn: &str, epochs: u32) -> TrainConfig => serde_json::from_value(json!({ "dataset_id": ds.id, "epochs": epochs, "batch": 2, "imgsz": 64, "augment": { "close_mosaic": 1 }, "compute": { "connection_id": conn, "offer_id": "cpu@test" } })).unwrap();
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -196,20 +207,8 @@ pub(super) struct TestCloud {
     pub(super) quota: AtomicU32,
 }
 
-pub(super) fn offer(id: &str, availability: CloudAvailability) -> CloudOffer {
-    CloudOffer {
-        id: id.into(),
-        gpu: "Test GPU".into(),
-        gpu_count: 1,
-        vram_bytes: 8 << 30,
-        price_per_hour: Some(0.36),
-        region: Some("loopback".into()),
-        detail: None,
-        availability,
-    }
-}
-
 impl TestCloud {
+    /// Creates a new in-process [`TestCloud`] rooted at `root`.
     pub(super) fn new(root: &Path) -> Arc<Self> {
         Arc::new(Self {
             root: root.to_path_buf(),
@@ -319,15 +318,10 @@ impl Provider for TestCloud {
         }
         Ok(Account { label: Some("tester@example.com".into()), balance_usd: Some(12.5), note: None })
     }
-    fn offers(&self, _: &Values) -> folo_cloud::Result<Vec<CloudOffer>> {
-        self.call(Call::Offers, "")?;
-        Ok(vec![offer("cpu@test", CloudAvailability::High), offer("none@test", CloudAvailability::None)])
-    }
-    fn supports_swarm(&self) -> bool {
-        self.swarm.load(Ordering::SeqCst)
-    }
-    fn check_swarm_balance(&self, _: &Values) -> folo_cloud::Result<()> {
-        self.call(Call::Balance, "").map(drop)
+    crate::test_fns! {
+        fn supports_swarm(&self) -> bool => self.swarm.load(Ordering::SeqCst);
+        fn check_swarm_balance(&self, _v: &Values) -> folo_cloud::Result<()> => self.call(Call::Balance, "").map(drop);
+        fn offers(&self, _v: &Values) -> folo_cloud::Result<Vec<CloudOffer>> => { self.call(Call::Offers, "")?; Ok(vec![offer("cpu@test", CloudAvailability::High), offer("none@test", CloudAvailability::None)]) };
     }
     fn launch_swarm_worker(
         &self,
@@ -409,6 +403,7 @@ impl Provider for TestCloud {
     }
 }
 
+/// Fast cloud polling/reaper [`Tuning`] for deterministic integration tests.
 pub(super) fn fast() -> Tuning {
     Tuning {
         poll: Duration::from_millis(20),
@@ -425,38 +420,6 @@ pub(super) fn fast() -> Tuning {
         preemption_backoff: Duration::from_millis(50),
         ..Tuning::default()
     }
-}
-
-pub(super) fn plane(home: &Path, cloud: &Arc<TestCloud>, tuning: Tuning) -> Arc<RealStore> {
-    Arc::new(
-        RealStore::open_with_cloud(home.to_path_buf(), vec![cloud.clone() as Arc<dyn Provider>], tuning)
-            .recheck_every(Duration::ZERO),
-    )
-}
-
-pub(super) fn dataset(store: &RealStore) -> Dataset {
-    store
-        .create_synthetic(SyntheticDataset {
-            name: "tiny".into(),
-            images: 5,
-            classes: vec!["circle".into(), "square".into()],
-            imgsz: 64,
-            seed: 5,
-        })
-        .unwrap()
-}
-
-pub(super) fn connect(store: &RealStore) -> CloudConnection {
-    let values = BTreeMap::from([("api_key".into(), SECRET.into())]);
-    store.connect_cloud(ConnectCloud { provider: "test".into(), name: String::new(), values }).unwrap()
-}
-
-pub(super) fn cloud_run(ds: &Dataset, conn: &str, epochs: u32) -> TrainConfig {
-    serde_json::from_value(json!({
-        "dataset_id": ds.id, "epochs": epochs, "batch": 2, "imgsz": 64, "augment": { "close_mosaic": 1 },
-        "compute": { "connection_id": conn, "offer_id": "cpu@test" }
-    }))
-    .unwrap()
 }
 
 async fn remote_gate(
@@ -499,10 +462,16 @@ pub(super) struct RemoteEnv {
 }
 
 impl RemoteEnv {
-    pub(super) fn new(tag: &str) -> Self {
-        Self::open(tag, "remote-token-0123456789", false)
+    crate::test_fns! {
+        /// Opens a default loopback remote worker environment.
+        pub(super) fn new(tag: &str) -> Self => Self::open(tag, "remote-token-0123456789", false);
+        /// Returns the `compute` JSON object targeting this remote worker.
+        pub(super) fn remote_compute(&self) -> Value => json!({ "connection_id": self.conn.id, "offer_id": "cpu" });
+        /// Builds a [`TrainConfig`] targeting this remote worker.
+        pub(super) fn config(&self, epochs: u32, batch: u32, weights: Option<&str>) -> TrainConfig => serde_json::from_value(json!({ "dataset_id": self.ds.id, "epochs": epochs, "batch": batch, "imgsz": 64, "augment": { "close_mosaic": 1 }, "weights": weights, "compute": self.remote_compute() })).unwrap();
     }
 
+    /// Opens a loopback remote worker with custom token and optional FOLO2 feature stripping.
     pub(super) fn open(tag: &str, token: &str, no_folo2: bool) -> Self {
         no_gpu();
         let dir = TestDir::new(tag);
@@ -525,19 +494,6 @@ impl RemoteEnv {
             .connect_cloud(ConnectCloud { provider: "remote".into(), name: String::new(), values })
             .unwrap();
         Self { store, worker, gates, ds, conn, home, _live: live, _dir: dir }
-    }
-
-    pub(super) fn remote_compute(&self) -> Value {
-        json!({ "connection_id": self.conn.id, "offer_id": "cpu" })
-    }
-
-    pub(super) fn config(&self, epochs: u32, batch: u32, weights: Option<&str>) -> TrainConfig {
-        serde_json::from_value(json!({
-            "dataset_id": self.ds.id, "epochs": epochs, "batch": batch, "imgsz": 64,
-            "augment": { "close_mosaic": 1 }, "weights": weights,
-            "compute": self.remote_compute()
-        }))
-        .unwrap()
     }
 }
 

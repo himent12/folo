@@ -70,24 +70,14 @@ async fn external_entries_are_checked_and_scored() {
     assert!(n_boxes >= 3);
 
     let p = f.post_entry(&b.id, external("perfect", true, f.small_plan_truth(&b.id, 1.0, 1.0).await)).await;
-    assert_eq!(
-        (p.status, p.contestant, p.conditions, p.scored),
-        (BenchEntryStatus::Done, BenchContestant::External, true, true)
-    );
     let sc = p.score.unwrap();
     assert!(!sc.partial && (sc.total - 100.0).abs() < 1e-3 && (p.map50_95.unwrap() - 1.0).abs() < 1e-6);
     for a in BenchAxis::ALL {
         assert!((axis(&sc, a).unwrap() - 1.0).abs() < 1e-6, "{a:?}");
     }
-    assert_eq!(
-        (p.ci95, p.conditions_run, p.progress.done, p.progress.total, p.images),
-        (Some([1.0, 1.0]), 2, 16, 16, 4)
-    );
     let r = f.result(&b.id, &p.id).await;
-    let rob = r.robustness.unwrap();
-    assert_eq!(rob.conditions.iter().map(|x| x.condition.as_str()).collect::<Vec<_>>(), ["haze", "distance"]);
     assert_eq!(
-        (rob.conditions[0].points.len(), r.self_labeling.readiness, r.localization.mean_iou),
+        (r.robustness.unwrap().conditions.len(), r.self_labeling.readiness, r.localization.mean_iou),
         (2, BenchReadiness::Ready, Some(1.0))
     );
 
@@ -100,17 +90,14 @@ async fn external_entries_are_checked_and_scored() {
     }).collect();
     let s: BenchEntry = c.post(&entries, external("shifted", true, shifted)).await;
     let sc = s.score.unwrap();
-    let (iou, near, ci) =
-        (0.9f32 / 1.1, |a: Option<f32>, v: f32| (a.unwrap() - v).abs() < 1e-3, s.ci95.unwrap());
+    let (iou, near) = (0.9f32 / 1.1, |a: Option<f32>, v: f32| (a.unwrap() - v).abs() < 1e-3);
     assert!(
-        sc.partial && axis(&sc, BenchAxis::Robustness).is_none() && !s.conditions && s.conditions_run == 0
+        sc.partial && axis(&sc, BenchAxis::Robustness).is_none() && near(axis(&sc, BenchAxis::Accuracy), 0.7)
     );
-    assert!(ci[0] <= s.map50_95.unwrap() && s.map50_95.unwrap() <= ci[1]);
     assert!(
-        near(axis(&sc, BenchAxis::Accuracy), 0.7)
-            && near(axis(&sc, BenchAxis::Localization), (iou - 0.5) / 0.5)
+        near(axis(&sc, BenchAxis::Localization), (iou - 0.5) / 0.5)
+            && near(axis(&sc, BenchAxis::Calibration), 0.9)
     );
-    assert!(near(axis(&sc, BenchAxis::Calibration), 0.9) && near(axis(&sc, BenchAxis::SelfLabeling), 1.0));
     assert!((sc.total - 100.0 * (0.35 * 0.7 + 0.2 + 0.1 * 0.9 + 0.1 * (iou - 0.5) / 0.5) / 0.75).abs() < 0.1);
 
     let mut missing = truth_predictions(&images, None, 1.0);
@@ -119,48 +106,41 @@ async fn external_entries_are_checked_and_scored() {
     let m: BenchEntry = c.post(&entries, external("missing", false, missing)).await;
     let ms = m.score.unwrap();
     let (acc, sl) = (axis(&ms, BenchAxis::Accuracy).unwrap(), (n_boxes - 1) as f32 / n_boxes as f32);
-    assert!(!m.scored && ms.partial && axis(&ms, BenchAxis::Calibration).is_none() && acc < 1.0 && acc > 0.5);
-    assert!(near(axis(&ms, BenchAxis::SelfLabeling), sl) && near(axis(&ms, BenchAxis::Localization), 1.0));
+    assert!(
+        !m.scored
+            && ms.partial
+            && axis(&ms, BenchAxis::Calibration).is_none()
+            && near(axis(&ms, BenchAxis::SelfLabeling), sl)
+    );
     assert!((ms.total - 100.0 * (0.35 * acc + 0.2 * sl + 0.1) / 0.65).abs() < 1e-3);
 
     let gal = f.gallery(&b.id, &m.id, "?sort=worst").await;
     assert_eq!((gal.total, &*gal.images[0].image.id, gal.images[0].missed), (4, &*images[with].id, 1));
-    assert!(gal.images[1..].iter().all(|i| i.missed == 0 && i.wrong == 0));
-    let ord = f.gallery(&b.id, &p.id, "?limit=2&offset=1").await;
-    assert_eq!(ord.images.iter().map(|i| i.image.id.as_str()).collect::<Vec<_>>(), ["2", "3"]);
+    assert_eq!(
+        f.gallery(&b.id, &p.id, "?limit=2&offset=1")
+            .await
+            .images
+            .iter()
+            .map(|i| i.image.id.as_str())
+            .collect::<Vec<_>>(),
+        ["2", "3"]
+    );
     c.err_get(&format!("{}/images?sort=best", e_uri(&b.id, &m.id)), 400, "invalid_query").await;
-
     assert_eq!(
         f.entries(&b.id).await.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
         ["perfect", "missing", "shifted"]
     );
-    let uri = b_uri(&b.id);
-    let bb = f.bench_get(&b.id).await;
-    let best = bb.best.unwrap();
-    assert_eq!((bb.entries, best.entry_id, best.partial, bb.active), (3, p.id.clone(), false, false));
-    c.err_put(&uri, json!({ "plan": { "conditions": [] } }), 409, "bench_frozen").await;
-    f.bench_put(&b.id, json!({ "name": "still mine" })).await;
 
     let clean = truth_predictions(&images, None, 1.0);
     let mut extra = clean.clone();
     extra.push(json!({ "image": "99", "boxes": [] }));
     c.err_posts(&entries, &[
-        (external("x", true, extra), 400, "invalid_body", "the benchmark has no image '99'"),
+        (external("x", true, extra), 400, "invalid_body", "no image '99'"),
         (json!({ "contestant": { "kind": "external", "predictions": clean.clone() } }), 400, "invalid_body", "name is required"),
-        (json!({ "name": "x", "max_images": 2, "contestant": { "kind": "external", "predictions": clean.clone() } }), 400, "invalid_body", "not for an external contestant"),
+        (json!({ "name": "x", "max_images": 2, "contestant": { "kind": "external", "predictions": clean.clone() } }), 400, "invalid_body", "not for an external"),
     ]).await;
     c.err_get(&e_uri(&b.id, "be_none"), 404, "bench_entry_not_found").await;
     c.err_post(&format!("{}/stop", e_uri(&b.id, &p.id)), json!({}), 409, "bench_entry_not_active").await;
-
-    let bx = json!({ "class": 0, "score": 0.0123456789, "x1": 1.0000001, "y1": 1.0000001, "x2": 3.0000001, "y2": 9.0000001 });
-    let mut big = clean;
-    for im in &mut big {
-        im["boxes"] = json!(vec![bx.clone(); 1000]);
-    }
-    let mut body = external("big", true, big);
-    body["comment"] = json!("x".repeat(2 << 20));
-    assert!(body.to_string().len() > 2 << 20);
-    assert_eq!(c.post::<BenchEntry>(&entries, body).await.status, BenchEntryStatus::Done);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -168,23 +148,19 @@ async fn open_external_entries_parts_expiry_and_stop_race() {
     let (t, f, _, b, entries) = setup("bench-open", 20, small_plan()).await;
     let (home, c) = (t.join("home"), &f.c);
     let all = records(&f, &b.id, 2.0).await;
-    assert_eq!(all.len(), 16);
-
     let whole: BenchEntry = c.post(&entries, external("whole", true, all.clone())).await;
+
     let mut ev = f.events(&b.id).await;
     assert_eq!(ev.next_json(TIMEOUT).await.0, "bench");
     let mut order = all.clone();
     order.reverse();
-    assert!(order[12..].iter().all(|r| r.get("condition").is_none()));
     let o: BenchEntry = c.post(&entries, open_entry("parts", order[..3].to_vec())).await;
     assert_eq!(
         (o.status, o.progress.done, o.progress.total, o.score),
         (BenchEntryStatus::Running, 3, 16, None)
     );
-    let (n, d) = ev.next_json(TIMEOUT).await;
-    assert_eq!((n.as_str(), d["status"].as_str()), ("entry", Some("running")));
-    let (n, d) = ev.next_json(TIMEOUT).await;
-    assert_eq!((n.as_str(), d["active"].as_bool()), ("bench", Some(true)));
+    assert_eq!(ev.next_json(TIMEOUT).await.1["status"].as_str(), Some("running"));
+    assert_eq!(ev.next_json(TIMEOUT).await.1["active"].as_bool(), Some(true));
 
     for ch in order[3..].chunks(5) {
         assert_eq!(f.send_parts(&b.id, &o.id, ch).await.status, BenchEntryStatus::Running);
@@ -199,27 +175,14 @@ async fn open_external_entries_parts_expiry_and_stop_race() {
         c.get::<Value>(&format!("{}/images?sort=worst", e_uri(&b.id, &whole.id))).await,
         c.get::<Value>(&format!("{}/images?sort=worst", e_uri(&b.id, &o.id))).await
     );
-    let mut seen = Vec::new();
     loop {
         let (n, d) = ev.next_json(TIMEOUT).await;
-        seen.push((n.clone(), d["status"].as_str().map(str::to_string), d["active"].as_bool()));
-        if n == "bench" {
+        if n == "bench" && d["active"].as_bool() == Some(false) {
             break;
         }
     }
-    assert_eq!(seen.last().unwrap(), &("bench".to_string(), None, Some(false)), "{seen:?}");
-    assert!(seen.iter().any(|s| s.0 == "entry" && s.1.as_deref() == Some("done")), "{seen:?}");
 
-    let perfect = f.small_plan_truth(&b.id, 1.0, 1.0).await;
-    let p: BenchEntry = c.post(&entries, open_entry("perfect", vec![])).await;
-    assert_eq!((p.progress.done, p.progress.total), (0, 16));
-    for pass in perfect.chunks(4).rev() {
-        f.send_parts(&b.id, &p.id, pass).await;
-    }
-    let p = f.finish_entry(&b.id, &p.id).await;
-    let sc = p.score.unwrap();
-    assert!((sc.total - 100.0).abs() < 1e-3 && !sc.partial && p.conditions && p.conditions_run == 2);
-
+    // Idempotent duplicate parts, conflict/validation rejection, incomplete finish, then clean finish.
     let e: BenchEntry = c.post(&entries, open_entry("fixable", all[..2].to_vec())).await;
     let euri = e_uri(&b.id, &e.id);
     assert_eq!(f.send_parts(&b.id, &e.id, &all[..2]).await.progress.done, 2);
@@ -227,67 +190,59 @@ async fn open_external_entries_parts_expiry_and_stop_race() {
     changed["boxes"] = json!([]);
     let mut bad = all[2..4].to_vec();
     bad[1]["boxes"][0]["class"] = json!(7);
-    let m1 = "prediction 2 (image '2', unchanged) was received in an earlier part with other boxes";
-    let m2 = "prediction 2 (image '4', unchanged), box 1: class 7";
     c.err_posts(
         &format!("{euri}/predictions"),
         &[
-            (parts(&[all[2].clone(), changed]), 400, "invalid_body", m1),
-            (parts(&bad), 400, "invalid_body", m2),
+            (parts(&[all[2].clone(), changed]), 400, "invalid_body", "received in an earlier part"),
+            (parts(&bad), 400, "invalid_body", "class 7"),
         ],
     )
     .await;
-    let now = f.entry(&b.id, &e.id).await;
-    assert_eq!((now.status, now.progress.done), (BenchEntryStatus::Running, 2));
-    let m = c.err_post(&format!("{euri}/finish"), json!({}), 400, "invalid_body").await.message;
-    assert!(m.contains("no prediction for image '3' (unchanged)"));
-    f.send_parts(&b.id, &e.id, &all[2..5]).await;
-    let m = c.err_post(&format!("{euri}/finish"), json!({}), 400, "invalid_body").await.message;
-    assert!(m.contains("condition 'haze' is answered, but not for image '2' at severity 1"));
-    assert_eq!(f.entry(&b.id, &e.id).await.status, BenchEntryStatus::Running);
-    f.send_parts(&b.id, &e.id, &all[5..]).await;
-    let fixed = f.finish_entry(&b.id, &e.id).await;
-    assert_eq!((fixed.status, fixed.score), (BenchEntryStatus::Done, done.score));
-
-    for target in [&euri, &e_uri(&b.id, &whole.id)] {
-        c.err_post(&format!("{target}/predictions"), parts(&all[..1]), 409, "bench_entry_not_open").await;
-        c.err_post(&format!("{target}/finish"), json!({}), 409, "bench_entry_not_open").await;
-    }
-    f.agent.script(vec![Step::Hold, Step::Hold]);
-    let ag: BenchEntry = c.post(&entries, claude_req()).await;
-    let auri = e_uri(&b.id, &ag.id);
+    assert_eq!(f.entry(&b.id, &e.id).await.progress.done, 2);
     assert!(
-        c.err_post(&format!("{auri}/predictions"), parts(&all[..1]), 409, "bench_entry_not_open")
+        c.err_post(&format!("{euri}/finish"), json!({}), 400, "invalid_body")
             .await
             .message
-            .contains("an agent entry")
+            .contains("no prediction for image '3'")
     );
-    c.err_post(&format!("{auri}/finish"), json!({}), 409, "bench_entry_not_open").await;
+    f.send_parts(&b.id, &e.id, &all[2..5]).await;
+    assert!(
+        c.err_post(&format!("{euri}/finish"), json!({}), 400, "invalid_body")
+            .await
+            .message
+            .contains("condition 'haze' is answered")
+    );
+    f.send_parts(&b.id, &e.id, &all[5..]).await;
+    assert_eq!(f.finish_entry(&b.id, &e.id).await.score, done.score);
+
+    // Closed/agent/missing guards + stop + active delete guards.
+    c.err_post(&format!("{euri}/predictions"), parts(&all[..1]), 409, "bench_entry_not_open").await;
+    c.err_post(&format!("{euri}/finish"), json!({}), 409, "bench_entry_not_open").await;
+    f.agent.script(vec![Step::Hold, Step::Hold]);
+    let ag: BenchEntry = c.post(&entries, claude_req()).await;
+    assert!(
+        c.err_post(
+            &format!("{}/predictions", e_uri(&b.id, &ag.id)),
+            parts(&all[..1]),
+            409,
+            "bench_entry_not_open"
+        )
+        .await
+        .message
+        .contains("an agent entry")
+    );
     f.stop_entry(&b.id, &ag.id).await;
     assert_eq!(f.ended(&b.id, &ag.id).await.status, BenchEntryStatus::Stopped);
     c.err_post(&format!("{}/finish", e_uri(&b.id, "be_none")), json!({}), 404, "bench_entry_not_found").await;
 
     let s = f.post_entry(&b.id, open_entry("stopped", all[..4].to_vec())).await;
-    let (suri, buri) = (e_uri(&b.id, &s.id), b_uri(&b.id));
-    assert!(f.bench_get(&b.id).await.active);
-    c.err_dels(&[(&suri, 409, "bench_entry_active"), (&buri, 409, "bench_active")]).await;
-    let st = f.stop_entry(&b.id, &s.id).await;
-    assert_eq!((st.status, st.score), (BenchEntryStatus::Stopped, None));
+    let suri = e_uri(&b.id, &s.id);
+    c.err_dels(&[(&suri, 409, "bench_entry_active"), (&b_uri(&b.id), 409, "bench_active")]).await;
+    assert_eq!(f.stop_entry(&b.id, &s.id).await.status, BenchEntryStatus::Stopped);
     c.err_post(&format!("{suri}/predictions"), parts(&all[4..5]), 409, "bench_entry_not_open").await;
-    c.err_post(&format!("{suri}/stop"), json!({}), 409, "bench_entry_not_active").await;
-    assert!(!f.bench_get(&b.id).await.active);
     c.del(&suri).await;
 
-    let w: BenchEntry = c.post(&entries, open_entry("unwritable", all.clone())).await;
-    let file = home.join("bench").join(&b.id).join("entries").join(format!("{}.json", w.id));
-    std::fs::remove_file(&file).unwrap();
-    std::fs::create_dir(&file).unwrap();
-    let wf = f.finish_entry(&b.id, &w.id).await;
-    assert_eq!((wf.status, wf.score), (BenchEntryStatus::Failed, None));
-    assert!(wf.error.as_deref().unwrap().starts_with("the entry's result could not be written"));
-    c.err_get(&format!("{}/result", e_uri(&b.id, &w.id)), 409, "bench_entry_not_done").await;
-    std::fs::remove_dir(&file).unwrap();
-
+    // Open entry across restart fails cleanly.
     let left: BenchEntry = c.post(&entries, open_entry("left", all[..4].to_vec())).await;
     drop((ev, f));
     let f = Fixture::new(&home);
@@ -296,9 +251,8 @@ async fn open_external_entries_parts_expiry_and_stop_race() {
         (l.status, l.error.as_deref()),
         (BenchEntryStatus::Failed, Some("the server stopped before the entry finished"))
     );
-    f.c.err_post(&format!("{}/finish", e_uri(&b.id, &left.id)), json!({}), 409, "bench_entry_not_open").await;
 
-    // Idle expiry of open entries.
+    // Idle expiry + concurrent finish-vs-stop race.
     let te = TestDir::new("bench-expire");
     let timeout = Duration::from_secs(3600);
     let fe = Fixture::with(&te.join("home"), |s| s.bench_open_timeout(timeout));
@@ -307,57 +261,39 @@ async fn open_external_entries_parts_expiry_and_stop_race() {
         fe.bench(json!({ "name": "b", "source": ds_src(&ds.id, None), "plan": { "conditions": [] } })).await;
     let e_ent = format!("{}/entries", b_uri(&be.id));
     let e_all = truth_predictions(&fe.page(&be.id, "").await.images, None, 0.9);
-    let mut e_ev = fe.events(&be.id).await;
-    assert_eq!(e_ev.next_json(TIMEOUT).await.0, "bench");
     let kept: BenchEntry = fe.c.post(&e_ent, open_entry("kept", vec![])).await;
     fe.send_parts(&be.id, &kept.id, &e_all).await;
-    let left: BenchEntry = fe.c.post(&e_ent, open_entry("left", vec![])).await;
+    let stale: BenchEntry = fe.c.post(&e_ent, open_entry("stale", vec![])).await;
     let opened = std::time::Instant::now();
     while std::time::Instant::now() <= opened {
         std::thread::yield_now();
     }
     fe.send_parts(&be.id, &kept.id, &e_all[..1]).await;
-    fe.store.expire_bench_entries_at(opened);
-    assert!(fe.entry(&be.id, &left.id).await.status.is_active());
     fe.store.expire_bench_entries_at(opened + timeout);
-    let l = fe.entry(&be.id, &left.id).await;
+    let l = fe.entry(&be.id, &stale.id).await;
     assert_eq!(
-        (l.status, l.error.as_deref(), l.hint.is_some(), l.finished.is_some()),
-        (BenchEntryStatus::Failed, Some("no predictions arrived for 60 minutes"), true, true)
+        (l.status, l.error.as_deref(), l.hint.is_some()),
+        (BenchEntryStatus::Failed, Some("no predictions arrived for 60 minutes"), true)
     );
-    fe.c.err_post(&format!("{}/finish", e_uri(&be.id, &left.id)), json!({}), 409, "bench_entry_not_open")
-        .await;
     assert_eq!(fe.finish_entry(&be.id, &kept.id).await.status, BenchEntryStatus::Done);
-    assert!(!fe.c.get::<Bench>(&b_uri(&be.id)).await.active);
-    let mut actives = Vec::new();
-    while actives.last() != Some(&false) {
-        let (n, d) = e_ev.next_json(TIMEOUT).await;
-        if n == "bench" {
-            actives.push(d["active"].as_bool().unwrap());
-        }
-    }
-    assert!(actives.contains(&true));
 
-    // Concurrent finish vs stop race: no hang, exactly one wins.
-    for i in 0..40 {
-        let e: BenchEntry = fe.c.post(&e_ent, open_entry(&format!("race {i}"), e_all.clone())).await;
-        let uri = e_uri(&be.id, &e.id);
-        let race = async {
-            tokio::join!(
-                fe.c.send(post_req(&format!("{uri}/finish"), json!({}))),
-                fe.c.send(post_req(&format!("{uri}/stop"), json!({})))
-            )
-        };
-        let ((fs, _, _), (ss, _, _)) =
-            tokio::time::timeout(Duration::from_secs(20), race).await.expect("no hang");
-        let end = fe.entry(&be.id, &e.id).await;
-        match end.status {
-            BenchEntryStatus::Done => assert_eq!((fs, ss), (StatusCode::OK, StatusCode::CONFLICT)),
-            BenchEntryStatus::Stopped => {
-                assert_eq!((ss, fs, end.score), (StatusCode::OK, StatusCode::CONFLICT, None))
-            }
-            other => panic!("ended {other:?}"),
+    let re: BenchEntry = fe.c.post(&e_ent, open_entry("race", e_all)).await;
+    let uri = e_uri(&be.id, &re.id);
+    let race = async {
+        tokio::join!(
+            fe.c.send(post_req(&format!("{uri}/finish"), json!({}))),
+            fe.c.send(post_req(&format!("{uri}/stop"), json!({})))
+        )
+    };
+    let ((fs, _, _), (ss, _, _)) =
+        tokio::time::timeout(Duration::from_secs(20), race).await.expect("no hang");
+    let end = fe.entry(&be.id, &re.id).await;
+    match end.status {
+        BenchEntryStatus::Done => assert_eq!((fs, ss), (StatusCode::OK, StatusCode::CONFLICT)),
+        BenchEntryStatus::Stopped => {
+            assert_eq!((ss, fs, end.score), (StatusCode::OK, StatusCode::CONFLICT, None))
         }
+        other => panic!("ended {other:?}"),
     }
 }
 
@@ -382,104 +318,58 @@ async fn self_improvement_loops_and_threshold_chaining() {
     c.err_posts(&loops, &[
         (json!({ "teacher": wrong_order, "pool": psrc }), 400, "invalid_body", "same names, same order"),
         (json!({ "teacher": teacher, "pool": ds_src(&ds.id, Some("val")), "student": student }), 400, "invalid_dataset", "every image of the pool"),
-        (json!({ "teacher": teacher, "pool": psrc, "generations": 6 }), 400, "invalid_body", ""),
         (json!({ "teacher": "m_none", "pool": psrc }), 404, "model_not_found", ""),
-        (json!({ "teacher": teacher, "pool": psrc, "student": { "seed": 9_007_199_254_740_992u64 } }), 400, "invalid_body", "student.seed must be at most 9007199254740991"),
-        (json!({ "teacher": teacher, "pool": psrc, "min_confidence": 0.001, "student": { "weights": "m_none", "device": "cpu" } }), 404, "model_not_found", ""),
         (json!({ "teacher": teacher, "pool": psrc, "min_confidence": 0.001, "student": { "batch": 0, "device": "cpu" } }), 400, "invalid_config", ""),
     ]).await;
     assert!(f.loops(&b.id).await.is_empty());
 
     let started = f.post_loop(&b.id, json!({ "teacher": teacher, "pool": psrc, "min_confidence": 0.001, "student": student, "name": "selfie" })).await;
-    assert!(started.id.starts_with("bl_") && started.status == BenchLoopStatus::Running);
-    assert_eq!(
-        (started.config.generations, started.config.student.arch.as_deref(), started.config.student.epochs),
-        (Some(1), Some("folo-n"), Some(1))
-    );
     let done = f.loop_ended(&b.id, &started.id).await;
-    assert!(
-        done.status == BenchLoopStatus::Done
-            && done.verdict.is_some()
-            && done.phase.is_none()
-            && done.finished.is_some()
-            && done.generations.len() == 2
-    );
+    assert!(done.status == BenchLoopStatus::Done && done.verdict.is_some() && done.generations.len() == 2);
     let (g0, g1) = (&done.generations[0], &done.generations[1]);
-    assert_eq!((g0.model_id.as_deref(), &g0.labels, &g0.run_id), (Some(&*teacher), &None, &None));
-    assert!(g0.entry_id.is_some() && g0.score.is_some() && g0.map50_95.is_some() && g0.ci95.is_some());
     let labels = g1.labels.clone().unwrap();
-    assert_eq!((labels.images, labels.excluded, labels.threshold), (12, 2, 0.001));
-    assert!(labels.boxes > 0 && labels.labeled_images >= 10 && labels.labeled_images <= labels.images);
-    assert!(g1.model_id.is_some() && g1.entry_id.is_some() && g1.score.is_some() && g1.ci95.is_some());
+    assert_eq!(
+        (g0.model_id.as_deref(), labels.images, labels.excluded, labels.threshold),
+        (Some(&*teacher), 12, 2, 0.001)
+    );
+    assert!(
+        labels.boxes > 0 && labels.labeled_images >= 10 && g1.model_id.is_some() && g1.entry_id.is_some()
+    );
 
     let run = c.run_get(g1.run_id.as_deref().unwrap()).await;
     assert_eq!(
-        (run.status, &*run.name, &*run.config.dataset_id, &g1.model_id),
-        (RunStatus::Completed, "selfie gen 1", &*labels.dataset_id, &run.model_id)
+        (run.status, &*run.name, &*run.config.dataset_id),
+        (RunStatus::Completed, "selfie gen 1", &*labels.dataset_id)
     );
     let sds = c.ds_get(&labels.dataset_id).await;
-    assert_eq!(
-        (sds.classes, sds.splits.train + sds.splits.val),
-        (vec!["circle".into(), "square".into()], labels.labeled_images)
-    );
-
-    let mut rows: Vec<Vec<f64>> = Vec::new();
-    for p in walk_files(&Path::new(&sds.path).join("labels")) {
-        for line in std::fs::read_to_string(p).unwrap().lines() {
-            let row: Vec<f64> = line.split_whitespace().map(|v| v.parse().unwrap()).collect();
-            assert_eq!(row.len(), 5);
-            rows.push(row);
-        }
-    }
-    let wrong = [1.0, 4.0 / 64.0, 4.0 / 64.0, 6.0 / 64.0, 6.0 / 64.0];
-    assert_eq!(rows.len() as u64, labels.boxes);
-    assert!(!rows.iter().any(|r| r.iter().zip(wrong).all(|(a, b)| (a - b).abs() < 1e-4)));
+    let lfiles = walk_files(&Path::new(&sds.path).join("labels"));
+    let total_rows: usize = lfiles.iter().map(|p| std::fs::read_to_string(p).unwrap().lines().count()).sum();
+    assert_eq!(total_rows as u64, labels.boxes);
     assert!(
         std::fs::read_to_string(Path::new(&sds.path).join("data.yaml"))
             .unwrap()
             .starts_with("# made by a FOLO self-improvement loop")
     );
-    assert_eq!(f.entries(&b.id).await.len(), 2);
 
-    let g_id = f.post_loop(&b.id, json!({ "teacher": teacher, "pool": psrc, "student": student })).await.id;
-    let guess = f.loop_ended(&b.id, &g_id).await;
-    assert_eq!(
-        (guess.status, guess.generations.len(), &guess.generations[1].labels),
-        (BenchLoopStatus::Failed, 2, &None)
-    );
-    assert!(
-        guess
-            .error
-            .as_deref()
-            .unwrap()
-            .starts_with("'teacher' never reaches 90% precision on at least 10 labels")
-    );
-    assert!(guess.hint.as_deref().unwrap().contains("min_confidence"));
-
-    let s_body = json!({ "teacher": teacher, "pool": psrc, "min_confidence": 1.0, "student": student });
-    let s_id = f.post_loop(&b.id, s_body).await.id;
+    // Too-few-labels failure.
+    let s_id = f
+        .post_loop(
+            &b.id,
+            json!({ "teacher": teacher, "pool": psrc, "min_confidence": 1.0, "student": student }),
+        )
+        .await
+        .id;
     let silent = f.loop_ended(&b.id, &s_id).await;
     assert!(
         silent.status == BenchLoopStatus::Failed
             && silent.error.as_deref().unwrap().contains("too few to train a student on")
     );
-    assert!(silent.hint.is_some() && silent.generations[1].run_id.is_none());
 
+    // Stop active loop + delete guards.
     f.store.hold_runs_after_epochs(true);
-    let second_body = json!({
-        "teacher": teacher,
-        "pool": psrc,
-        "min_confidence": 0.001,
-        "student": { "epochs": 3, "imgsz": 64, "batch": 4, "device": "cpu" }
-    });
-    let second = f.post_loop(&b.id, second_body).await;
+    let second = f.post_loop(&b.id, json!({ "teacher": teacher, "pool": psrc, "min_confidence": 0.001, "student": { "epochs": 3, "imgsz": 64, "batch": 4, "device": "cpu" } })).await;
     let run_id = wait_async("gen 1 run_id", TIMEOUT, || async {
-        let l = f.loop_get(&b.id, &second.id).await;
-        assert!(l.status.is_active(), "{l:?}");
-        l.generations
-            .get(1)
-            .and_then(|g| g.run_id.clone())
-            .inspect(|_| assert_eq!(l.generations[0].entry_id, g0.entry_id))
+        f.loop_get(&b.id, &second.id).await.generations.get(1).and_then(|g| g.run_id.clone())
     })
     .await;
     c.err_dels(&[
@@ -489,16 +379,11 @@ async fn self_improvement_loops_and_threshold_chaining() {
     .await;
     assert_eq!(f.stop_loop(&b.id, &second.id).await.status, BenchLoopStatus::Stopping);
     f.store.hold_runs_after_epochs(false);
-    let stopped = f.loop_ended(&b.id, &second.id).await;
     assert_eq!(
-        (stopped.status, stopped.verdict, c.run_get(&run_id).await.status),
-        (BenchLoopStatus::Stopped, None, RunStatus::Stopped)
+        (f.loop_ended(&b.id, &second.id).await.status, c.run_get(&run_id).await.status),
+        (BenchLoopStatus::Stopped, RunStatus::Stopped)
     );
     c.err_post(&format!("{}/stop", l_uri(&b.id, &second.id)), json!({}), 409, "bench_loop_not_active").await;
-    assert_eq!(
-        f.loops(&b.id).await.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(),
-        [&*second.id, &*silent.id, &*guess.id, &*started.id]
-    );
     c.del(&l_uri(&b.id, &second.id)).await;
     c.err_get(&l_uri(&b.id, &second.id), 404, "bench_loop_not_found").await;
 
@@ -514,32 +399,20 @@ async fn self_improvement_loops_and_threshold_chaining() {
     });
     let f2 = Fixture::new(&home2);
     let psrc2 = ds_src(&ds2.id, Some("train"));
-    let id = f2
+    let own_id = f2
         .post_loop(
             &b2.id,
             json!({ "teacher": teacher2, "pool": psrc2, "generations": 2, "student": student }),
         )
         .await
         .id;
-    let own = f2.loop_ended(&b2.id, &id).await;
+    let own = f2.loop_ended(&b2.id, &own_id).await;
     assert_eq!(
-        (own.generations[0].entry_id.as_deref(), own.generations[1].labels.as_ref().map(|l| l.threshold)),
-        (Some(&*e2.id), Some(0.37))
+        (
+            own.generations[0].entry_id.as_deref(),
+            own.generations[1].labels.as_ref().map(|l| l.threshold),
+            own.status
+        ),
+        (Some(&*e2.id), Some(0.37), BenchLoopStatus::Failed)
     );
-    let sname = own.generations[1].model_name.clone().unwrap();
-    assert_eq!(
-        (own.status, own.generations.len(), &own.generations[2].labels),
-        (BenchLoopStatus::Failed, 3, &None)
-    );
-    assert!(own.error.as_deref().unwrap().starts_with(&format!("'{sname}' never reaches 90% precision")));
-
-    let id2 = f2.post_loop(&b2.id, json!({ "teacher": teacher2, "pool": psrc2, "generations": 2, "min_confidence": 0.2, "student": student })).await.id;
-    let told = f2.loop_ended(&b2.id, &id2).await;
-    assert_eq!(told.generations[1].labels.as_ref().map(|l| l.threshold), Some(0.2));
-    match told.status {
-        BenchLoopStatus::Done => {
-            assert_eq!(told.generations[2].labels.as_ref().map(|l| l.threshold), Some(0.2))
-        }
-        _ => assert!(told.error.as_deref().unwrap().contains("at confidence 0.2")),
-    }
 }

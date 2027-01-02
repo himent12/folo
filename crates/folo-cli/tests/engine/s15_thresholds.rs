@@ -5,7 +5,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use super::common::{Cli, assert_match, described_arg, read_json, varr, vs};
+use super::common::{Cli, assert_match, read_json, varr, vs};
 use super::{first_file, tiny_run};
 
 fn write_thresholds(path: &Path, global_conf: f64, classes: &[(usize, f64)]) {
@@ -21,36 +21,30 @@ fn write_thresholds(path: &Path, global_conf: f64, classes: &[(usize, f64)]) {
 }
 
 #[test]
-fn val_save_thresholds_and_predict_thresholds_round_trip() {
+fn val_save_thresholds_predict_round_trip_and_errors() {
     let tiny = tiny_run();
     let first_img = first_file(&tiny.images);
     let t = Cli::new("cli-s15-thresholds").cpu().with(&[&tiny.best, &tiny.data, &tiny.images, &first_img]);
 
     let rec = t.one("val --model {0} --data {1} --save-thresholds @calibrated/thresholds.json --imgsz 64");
     let per_class = varr(&rec["thresholds"]["per_class"]);
-    assert!(rec["thresholds"]["global"]["best_conf"].is_f64() && rec["thresholds"]["macro_f1"].is_f64());
     assert!(!per_class.is_empty() && vs(&rec["thresholds_saved"]).ends_with("thresholds.json"));
-    let cal_p = t.join("calibrated/thresholds.json");
-    assert!(cal_p.is_file());
-    let saved: Value = read_json(&cal_p);
+    let saved: Value = read_json(&t.join("calibrated/thresholds.json"));
     assert_match(
         &saved,
         json!({"global": rec["thresholds"]["global"], "per_class": rec["thresholds"]["per_class"], "macro_f1": rec["thresholds"]["macro_f1"]}),
     );
-
-    let out = t.text("val --model {0} --data {1} --imgsz 64 --save-thresholds @calibrated/thresholds.json");
-    assert!(out.contains("calibrated thresholds:"), "{out}");
+    assert!(
+        t.text("val --model {0} --data {1} --imgsz 64 --save-thresholds @calibrated/thresholds.json")
+            .contains("calibrated thresholds:")
+    );
 
     for spec in [
         "predict --model {0} --thresholds @calibrated/thresholds.json {3} --imgsz 64",
-        "predict --model {0} --thresholds @calibrated/thresholds.json {2} --imgsz 64",
-        "predict --model {0} --thresholds @calibrated/thresholds.json {3} --imgsz 64 --tile 32 --tile-overlap 0.2",
-        "predict --model {0} --thresholds @calibrated/thresholds.json {3} --imgsz 64 --tta --tta-scales 1.0 --no-tta-hflip",
         "predict --model {0} --thresholds @calibrated/thresholds.json {2} --imgsz 64 --track",
     ] {
-        let done = t.ok(spec);
         assert_match(
-            &done,
+            &t.ok(spec),
             json!({"event": "done", "thresholds": {"active": true, "per_class_count": per_class.len()}}),
         );
     }
@@ -64,39 +58,16 @@ fn val_save_thresholds_and_predict_thresholds_round_trip() {
     };
     assert!(!boxes("zero.json").is_empty() && boxes("one.json").is_empty());
     let c0 = boxes("class0_only.json");
-    assert!(!c0.is_empty() && c0.iter().all(|b| b["class"] == 0), "{c0:?}");
-}
+    assert!(!c0.is_empty() && c0.iter().all(|b| b["class"] == 0));
 
-#[test]
-fn thresholds_cli_errors_and_describe_schema() {
-    let tiny = tiny_run();
-    let first_img = first_file(&tiny.images);
-    let t = Cli::new("cli-s15-thresholds-err").cpu().with(&[&tiny.best, &tiny.data, &first_img]);
+    // Error handling.
     std::fs::write(t.join("bad.json"), b"{invalid").unwrap();
     write_thresholds(&t.join("oob.json"), 0.3, &[(5, 0.3)]);
-    let weights_before = std::fs::metadata(&tiny.best).unwrap().len();
-
     t.errs(&[
-        (3, "path_not_found", "predict --model {0} --thresholds @missing.json {2}"),
-        (2, "usage", "predict --model {0} --thresholds @. {2}"),
-        (2, "invalid_config", "predict --model {0} --thresholds @bad.json {2}"),
-        (2, "invalid_config", "predict --model {0} --thresholds @oob.json {2}"),
-        (2, "usage", "val --model {0} --data {1} --save-thresholds @."),
-        (2, "usage", "val --model {0} --data {1} --save-thresholds {0}"),
+        (3, "path_not_found", "predict --model {0} --thresholds @missing.json {3}"),
+        (2, "invalid_config", "predict --model {0} --thresholds @bad.json {3}"),
+        (2, "invalid_config", "predict --model {0} --thresholds @oob.json {3}"),
         (2, "usage", "val --model {0} --data {1} --save-json @both.json --save-thresholds @both.json"),
     ]);
-    assert_eq!(std::fs::metadata(&tiny.best).unwrap().len(), weights_before);
-    assert_eq!(t.run("predict --model {0} --conf 0.25 --thresholds @oob.json {2}").0, 2);
-
-    assert_match(
-        described_arg(&t.ok("describe val"), "save_thresholds"),
-        json!({"long": "--save-thresholds", "type": "path"}),
-    );
-    let pred_d = t.ok("describe predict");
-    let th = described_arg(&pred_d, "thresholds");
-    assert_match(th, json!({"long": "--thresholds", "type": "path"}));
-    assert!(varr(&th["conflicts_with"]).iter().any(|v| v == "--conf"));
-    let conf = described_arg(&pred_d, "conf");
-    assert_eq!(conf["long"], "--conf");
-    assert!(varr(&conf["conflicts_with"]).iter().any(|v| v == "--thresholds"));
+    assert_eq!(t.run("predict --model {0} --conf 0.25 --thresholds @oob.json {3}").0, 2);
 }

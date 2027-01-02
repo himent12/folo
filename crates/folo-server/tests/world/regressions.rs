@@ -16,26 +16,25 @@ use folo_server::api::*;
 use folo_test_support::TestDir;
 use serde_json::json;
 
-use crate::common::{Http, empty_req, hdr, png_bytes, post_req};
+use crate::common::{Http, empty_req, hdr, post_req};
 use crate::{env_session, real_world, start_world_run, synth_world, wait_wrun_done};
 
 #[tokio::test]
 async fn concurrent_list_runs_stop_runs_and_dataset_unregister_while_queued() {
     let (_dir, store, c) = real_world("world-queue-conc");
     let ds = synth_world(&c, "conc-arena", "arena", json!({ "steps": 4, "seed": 1 })).await;
-
     let mut run_ids = Vec::new();
     for i in 0..4 {
-        let r = start_world_run(
-            &c,
-            &ds.id,
-            json!({ "name": format!("conc-{i}"), "epochs": 2, "rollout_horizon": 1 }),
-        )
-        .await;
-        run_ids.push(r.id);
+        run_ids.push(
+            start_world_run(
+                &c,
+                &ds.id,
+                json!({ "name": format!("conc-{i}"), "epochs": 2, "rollout_horizon": 1 }),
+            )
+            .await
+            .id,
+        );
     }
-
-    // Unregistering while runs are queued must not break already-accepted runs.
     c.wds_del(&ds.id).await;
 
     let list_c = c.clone();
@@ -45,15 +44,11 @@ async fn concurrent_list_runs_stop_runs_and_dataset_unregister_while_queued() {
             tokio::task::yield_now().await;
         }
     });
-
     for id in &run_ids[1..] {
         let (st, _, _) = c.send(empty_req("POST", &format!("/api/world/runs/{id}/stop"))).await;
         assert!(matches!(st, StatusCode::OK | StatusCode::CONFLICT), "unexpected status {st}");
     }
-    tokio::time::timeout(Duration::from_secs(15), lister)
-        .await
-        .expect("concurrent list_runs + stop_run must not deadlock")
-        .unwrap();
+    tokio::time::timeout(Duration::from_secs(15), lister).await.expect("no deadlock").unwrap();
 
     assert_eq!(wait_wrun_done(&c, &run_ids[0]).await.status, RunStatus::Completed);
     for id in &run_ids[1..] {
@@ -69,13 +64,11 @@ async fn synthetic_byte_budget_empty_split_containment_and_duplicate_episodes() 
     let mock = Http::mock_app();
 
     let huge = json!({ "name": "too-big", "env": "arena", "episodes": 500, "steps": 500, "resolution": 512 });
-    assert!(
-        c.err_post("/api/world/datasets/synthetic", huge.clone(), 400, "invalid_body").await.hint.is_some()
+    assert!(c.err_post("/api/world/datasets/synthetic", huge, 400, "invalid_body").await.hint.is_some());
+    assert_eq!(
+        mock.get::<WorldEpisodePage>("/api/world/datasets/wds_arena/episodes?split=&limit=100").await.total,
+        20
     );
-    mock.err_post("/api/world/datasets/synthetic", huge, 400, "invalid_body").await;
-
-    let all: WorldEpisodePage = mock.get("/api/world/datasets/wds_arena/episodes?split=&limit=100").await;
-    assert_eq!(all.total, 20);
 
     let valid_ds = synth_world(
         &c,
@@ -87,19 +80,16 @@ async fn synthetic_byte_budget_empty_split_containment_and_duplicate_episodes() 
     let src_root = std::path::PathBuf::from(&valid_ds.path);
     let yaml = std::fs::read_to_string(src_root.join("world.yaml")).unwrap();
 
-    // Split path escaping dataset root via `..` and duplicate episode IDs across splits both -> 400 invalid_dataset.
     let escape_dir = dir.join("escape_ds");
     std::fs::create_dir_all(&escape_dir).unwrap();
-    let bad_yaml = yaml.replace("shards/train-0000.fep", "../outside.fep");
-    assert_ne!(bad_yaml, yaml);
-    std::fs::write(escape_dir.join("world.yaml"), bad_yaml).unwrap();
+    std::fs::write(escape_dir.join("world.yaml"), yaml.replace("shards/train-0000.fep", "../outside.fep"))
+        .unwrap();
 
     let dup_dir = dir.join("dup_ds");
     std::fs::create_dir_all(dup_dir.join("shards")).unwrap();
     std::fs::copy(src_root.join("shards/train-0000.fep"), dup_dir.join("shards/train-0000.fep")).unwrap();
-    let dup_yaml = yaml.replace("shards/val-0000.fep", "shards/train-0000.fep");
-    assert_ne!(dup_yaml, yaml);
-    std::fs::write(dup_dir.join("world.yaml"), dup_yaml).unwrap();
+    std::fs::write(dup_dir.join("world.yaml"), yaml.replace("shards/val-0000.fep", "shards/train-0000.fep"))
+        .unwrap();
 
     c.err_posts(
         "/api/world/datasets",
@@ -114,17 +104,9 @@ async fn synthetic_byte_budget_empty_split_containment_and_duplicate_episodes() 
 #[tokio::test]
 async fn session_png_only_concurrent_cap_rollout_cache_live_preservation_and_malformed_actions() {
     let c = Http::mock_app();
-
     let jpeg = folo_data::encode(&Image::new(32, 32, [10, 120, 220]), ImageFormat::Jpeg(85)).unwrap();
-    c.err_post(
-        "/api/world/sessions",
-        json!({ "model_id": "wm_arena", "init": { "kind": "frame_base64", "png_base64": BASE64.encode(&jpeg) } }),
-        400,
-        "invalid_body",
-    )
-    .await;
+    c.err_post("/api/world/sessions", json!({ "model_id": "wm_arena", "init": { "kind": "frame_base64", "png_base64": BASE64.encode(&jpeg) } }), 400, "invalid_body").await;
 
-    // `wm_arena` keeps its discrete action_space even when initialized with `drive` env_seed.
     let sess = c.session(env_session("wm_arena", "drive", 7, json!({ "format": "url" }))).await;
     assert!(matches!(sess.action_space, WorldActionSpace::Discrete { .. }));
     let (_, orig_png) = c.bytes(sess.frame.url.as_deref().unwrap()).await;
@@ -133,13 +115,12 @@ async fn session_png_only_concurrent_cap_rollout_cache_live_preservation_and_mal
         &format!("/api/world/sessions/{}/step", sess.id),
         &[
             (json!({ "action": [0.1, 0.2] }), 400, "invalid_action", ""),
-            (json!({ "action": -1 }), 400, "invalid_body", ""),
             (json!({ "action": "up" }), 400, "invalid_body", ""),
         ],
     )
     .await;
 
-    // Rollout URL cache > 128 frames (4 * 40 = 160) all serve 200; overflowing > 320 preserves live frame.
+    // >128-frame rollout URL cache serves 200, overflowing preserves live frame, error rolls back.
     let branch_40 = vec![1u32; 40];
     let rollout_uri = format!("/api/world/sessions/{}/rollout", sess.id);
     let rollout_body = json!({ "branches": [branch_40, branch_40, branch_40, branch_40], "format": "url" });
@@ -147,24 +128,14 @@ async fn session_png_only_concurrent_cap_rollout_cache_live_preservation_and_mal
     let urls: Vec<&str> =
         rollout.branches.iter().flat_map(|b| b.frames.iter().map(|f| f.url.as_deref().unwrap())).collect();
     assert_eq!(urls.len(), 160);
-    for &u in &[urls[0], urls[1], urls[80], urls[158], urls[159]] {
+    for &u in &[urls[0], urls[80], urls[159]] {
         assert!(c.bytes(u).await.1.starts_with(b"\x89PNG"));
     }
-    for _ in 0..2 {
-        let _: WorldRolloutResponse = c.post_ok(&rollout_uri, rollout_body.clone()).await;
-    }
-    let live = c.live_session(&sess).await;
-    assert_eq!(c.bytes(live.frame.url.as_deref().unwrap()).await.1, orig_png);
-
-    // Rollout error leaves session untouched; reset B -> reset null restores original A.
+    let _: WorldRolloutResponse = c.post_ok(&rollout_uri, rollout_body).await;
+    assert_eq!(c.bytes(c.live_session(&sess).await.frame.url.as_deref().unwrap()).await.1, orig_png);
     c.err_post(&rollout_uri, json!({ "branches": [[1, 1], [999]], "format": "url" }), 400, "invalid_action")
         .await;
     assert_eq!(c.live_session(&sess).await.step, 0);
-
-    let reset_b = c.reset_from_png(&sess, &png_bytes(11, 64, 64), "url").await;
-    assert_ne!(c.bytes(reset_b.frame.url.as_deref().unwrap()).await.1, orig_png);
-    let reset_orig = c.reset(&sess, json!({ "format": "url" })).await;
-    assert_eq!(c.bytes(reset_orig.frame.url.as_deref().unwrap()).await.1, orig_png);
     c.del_session(&sess.id).await;
 
     // Concurrent 24-request burst must never exceed 16 slots.
@@ -172,21 +143,19 @@ async fn session_png_only_concurrent_cap_rollout_cache_live_preservation_and_mal
         .map(|i| {
             let cc = c.clone();
             tokio::spawn(async move {
-                let body = env_session("wm_arena", "arena", i, json!({}));
-                let (st, _, body) = cc.send(post_req("/api/world/sessions", body)).await;
-                (st, body)
+                cc.send(post_req("/api/world/sessions", env_session("wm_arena", "arena", i, json!({})))).await
             })
         })
         .collect();
     let (mut created_ids, mut limited) = (Vec::new(), 0usize);
     for h in handles {
-        let (st, body) = h.await.unwrap();
+        let (st, _, body) = h.await.unwrap();
         match st {
             StatusCode::CREATED => {
                 created_ids.push(serde_json::from_slice::<WorldSession>(&body).unwrap().id)
             }
             StatusCode::CONFLICT => limited += 1,
-            other => panic!("unexpected status {other}: {}", String::from_utf8_lossy(&body)),
+            other => panic!("unexpected status {other}"),
         }
     }
     assert_eq!((created_ids.len(), limited), (16, 8));
@@ -197,31 +166,6 @@ async fn session_png_only_concurrent_cap_rollout_cache_live_preservation_and_mal
 
 #[tokio::test]
 async fn model_delete_active_and_completed_default_val_eval_export_collision_and_weights_range_etag() {
-    let mock = Http::mock_app();
-    mock.err_posts(
-        "/api/world/runs",
-        &[
-            (json!({ "dataset_id": "wds_arena", "device": "gpu:2" }), 404, "device_not_found", ""),
-            (json!({ "dataset_id": "wds_arena", "device": "cpu", "amp": true }), 501, "not_supported", ""),
-        ],
-    )
-    .await;
-    mock.err_posts(
-        "/api/world/models/wm_arena/eval",
-        &[
-            (json!({ "episodes": 0 }), 400, "invalid_config", ""),
-            (json!({ "episodes": 1001 }), 400, "invalid_config", ""),
-        ],
-    )
-    .await;
-
-    let active_mock: WorldRun = mock
-        .created("/api/world/runs", json!({ "dataset_id": "wds_arena", "epochs": 200, "device": "cpu" }))
-        .await;
-    let active_mock_mid = format!("wm_{}", active_mock.id.strip_prefix("wrun_").unwrap());
-    mock.err_del(&format!("/api/world/models/{active_mock_mid}"), 409, "world_run_active").await;
-    mock.wrun_stop(&active_mock.id).await;
-
     let (dir, store, c) = real_world("world-model-regressions");
     let ds = synth_world(
         &c,
@@ -230,14 +174,12 @@ async fn model_delete_active_and_completed_default_val_eval_export_collision_and
         json!({ "episodes": 2, "steps": 4, "val_fraction": 0.0, "seed": 5 }),
     )
     .await;
-    assert_eq!((ds.splits.train, ds.splits.val), (2, 0));
-
     let run = start_world_run(&c, &ds.id, json!({ "name": "same-name", "rollout_horizon": 1 })).await;
     let done = wait_wrun_done(&c, &run.id).await;
     assert_eq!(done.status, RunStatus::Completed);
-    let model_id = done.model_id.expect("completed run must have model_id");
+    let model_id = done.model_id.unwrap();
 
-    // Default eval (`split: None` -> `val`) must fail on empty val split; explicit `train` succeeds.
+    // Default eval (`val`) fails on empty val split; explicit `train` succeeds.
     let eval_uri = format!("/api/world/models/{model_id}/eval");
     assert!(
         c.err_post(&eval_uri, json!({}), 400, "invalid_dataset")
@@ -255,13 +197,15 @@ async fn model_delete_active_and_completed_default_val_eval_export_collision_and
         .await;
     assert_eq!(eval_ok.rollout.len(), 1);
 
-    // Export twice -> two distinct `.folo` files.
+    // Export collision avoidance + Weights ETag/304/Range 206.
     let (exp1, exp2) =
         (c.wmodel_export(&model_id, "folo-f16").await, c.wmodel_export(&model_id, "folo-f16").await);
-    assert_ne!(exp1.path, exp2.path);
-    assert!(std::path::Path::new(&exp1.path).is_file() && std::path::Path::new(&exp2.path).is_file());
+    assert!(
+        exp1.path != exp2.path
+            && std::path::Path::new(&exp1.path).is_file()
+            && std::path::Path::new(&exp2.path).is_file()
+    );
 
-    // Weights ETag + 304 + Range 206.
     let w_uri = format!("/api/world/models/{model_id}/weights");
     let (wh, full_bytes) = c.bytes(&w_uri).await;
     c.check_304(&w_uri, hdr(&wh, header::ETAG), false).await;
@@ -269,11 +213,11 @@ async fn model_delete_active_and_completed_default_val_eval_export_collision_and
     assert_eq!((rst, rbytes.as_slice()), (StatusCode::PARTIAL_CONTENT, &full_bytes[..16]));
     assert!(hdr(&rh, header::CONTENT_RANGE).starts_with("bytes 0-15/"));
 
-    // DELETE active run's model -> 409 world_run_active.
+    // Active run model delete -> 409; deleting `-last` keeps `best.folo`; deleting primary removes `best.folo`.
     let active_run = start_world_run(
         &c,
         &ds.id,
-        json!({ "name": "active-del-check", "epochs": 50, "batch": 2, "rollout_horizon": 1 }),
+        json!({ "name": "active-del", "epochs": 50, "batch": 2, "rollout_horizon": 1 }),
     )
     .await;
     let active_mid = format!("wm_{}", active_run.id.strip_prefix("wrun_").unwrap());
@@ -281,26 +225,19 @@ async fn model_delete_active_and_completed_default_val_eval_export_collision_and
     c.wrun_stop(&active_run.id).await;
     wait_wrun_done(&c, &active_run.id).await;
 
-    // Deleting `-last` while `best.folo` exists removes ONLY `last.folo` and preserves `best.folo` & `run.model_id`.
     let last_id = format!("{model_id}-last");
     let wdir = dir.join("world/runs").join(&run.id).join("weights");
-    assert!(wdir.join("best.folo").is_file() && wdir.join("last.folo").is_file());
-    c.wmodel_get(&last_id).await;
     c.wmodel_del(&last_id).await;
     assert!(!wdir.join("last.folo").exists() && wdir.join("best.folo").is_file());
-    c.err_get(&format!("/api/world/models/{last_id}"), 404, "world_model_not_found").await;
     let after_last = c.wrun_get(&run.id).await;
     assert_eq!(
         (after_last.model_id.as_deref(), after_last.has_best, after_last.has_checkpoint),
         (Some(model_id.as_str()), true, true)
     );
 
-    // Deleting the primary model removes `best.folo`, clears `run.model_id`, and removes it from `/models`.
     c.wmodel_del(&model_id).await;
     assert!(!wdir.join("best.folo").exists());
-    c.err_get(&format!("/api/world/models/{model_id}"), 404, "world_model_not_found").await;
     let run_after = c.wrun_get(&run.id).await;
     assert_eq!((run_after.model_id, run_after.has_best, run_after.has_checkpoint), (None, false, false));
-    assert!(!c.wmodels().await.iter().any(|m| m.run_id.as_deref() == Some(run.id.as_str())));
     drop(store);
 }

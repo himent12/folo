@@ -24,8 +24,21 @@ const TOTAL_BYTES: usize = 144 * 1024;
 const BENCH_BYTES: usize = 13 * 1024;
 const WORLD_BYTES: usize = 19 * 1024;
 
-pub(super) type RpcErrCase<'a> = (&'a str, Value, i64, Option<&'a str>, Option<&'a str>);
+macro_rules! mcp_fns {
+    () => {};
+    ($(#[$m:meta])* $v:vis fn $n:ident(&mut $this:ident $(, $a:ident: $t:ty)*) $(-> $r:ty)? => $b:expr; $($rest:tt)*) => {
+        $(#[$m])* $v fn $n(&mut $this $(, $a: $t)*) $(-> $r)? { $b }
+        mcp_fns! { $($rest)* }
+    };
+    ($(#[$m:meta])* $v:vis fn $n:ident($($a:ident: $t:ty),* $(,)?) $(-> $r:ty)? => $b:expr; $($rest:tt)*) => {
+        $(#[$m])* $v fn $n($($a: $t),*) $(-> $r)? { $b }
+        mcp_fns! { $($rest)* }
+    };
+}
 
+type RpcErrCase<'a> = (&'a str, Value, i64, Option<&'a str>, Option<&'a str>);
+
+/// JSON-RPC stdio client driving a spawned `folo mcp` child process.
 pub(super) struct Client {
     child: ChildGuard,
     pub(super) stdin: ChildStdin,
@@ -38,30 +51,26 @@ pub(super) struct Client {
     pub(super) inline: Option<&'static str>,
 }
 
-pub(super) fn spawn(args: &[&str], inline: Option<&'static str>) -> Client {
-    spawn_with_weights(args, inline, &folo_test_support::root().join("folo-mcp-test-no-weights"))
-}
-pub(super) fn spawn_old(args: &[&str]) -> Client {
-    let mut c = spawn(args, None);
-    c.init_old();
-    c
-}
-pub(super) fn spawn_data(dir: &Path) -> Client {
-    spawn_old(&["--data-dir", s(dir)])
-}
-pub(super) fn spawn_cpu(dir: &Path) -> Client {
-    spawn_old(&["--data-dir", s(dir), "--device", "cpu"])
-}
-pub(super) fn spawn_confined(dir: &Path) -> Client {
-    spawn_old(&["--confine", "--data-dir", s(dir)])
-}
-pub(super) fn spawn_weights_old(args: &[&str], weights: &Path) -> Client {
-    let mut c = spawn_with_weights(args, None, weights);
-    c.init_old();
-    c
+mcp_fns! {
+    /// Spawns `folo mcp` with an empty isolated weights dir.
+    pub(super) fn spawn(args: &[&str], inline: Option<&'static str>) -> Client => spawn_with_weights(args, inline, &folo_test_support::root().join("folo-mcp-test-no-weights"));
+    /// Spawns `folo mcp` and performs the legacy `2025-11-25` initialize handshake.
+    pub(super) fn spawn_old(args: &[&str]) -> Client => { let mut c = spawn(args, None); c.init_old(); c };
+    /// Spawns `folo mcp --data-dir <dir>` on the legacy handshake.
+    pub(super) fn spawn_data(dir: &Path) -> Client => spawn_old(&["--data-dir", s(dir)]);
+    /// Spawns `folo mcp --data-dir <dir> --device cpu` on the legacy handshake.
+    pub(super) fn spawn_cpu(dir: &Path) -> Client => spawn_old(&["--data-dir", s(dir), "--device", "cpu"]);
+    /// Spawns `folo mcp --confine --data-dir <dir>` on the legacy handshake.
+    pub(super) fn spawn_confined(dir: &Path) -> Client => spawn_old(&["--confine", "--data-dir", s(dir)]);
+    /// Spawns `folo mcp` with a custom `FOLO_WEIGHTS_DIR` on the legacy handshake.
+    pub(super) fn spawn_weights_old(args: &[&str], weights: &Path) -> Client => { let mut c = spawn_with_weights(args, None, weights); c.init_old(); c };
+    /// Spawns `folo serve` with extra args/env for MCP proxy tests.
+    pub(super) fn spawn_serve_with(args: &[&str], envs: &[(&str, &str)], capture_stderr: bool) -> Served => serve_cmd(args, envs, None, false, capture_stderr);
+    /// Creates an MCP-prefixed [`TestDir`].
+    pub(super) fn tmp_dir(name: &str) -> TestDir => TestDir::new(&format!("mcp-test-{name}"));
 }
 
-pub(super) fn spawn_with_weights(args: &[&str], inline: Option<&'static str>, weights: &Path) -> Client {
+fn spawn_with_weights(args: &[&str], inline: Option<&'static str>, weights: &Path) -> Client {
     let mut cmd = folo_cmd();
     cmd.arg("mcp")
         .args(args)
@@ -85,10 +94,6 @@ pub(super) fn spawn_with_weights(args: &[&str], inline: Option<&'static str>, we
         }
     });
     Client { child, stdin, rx, lines, reader, notes: vec![], schemas: HashMap::new(), next_id: 1, inline }
-}
-
-pub(super) fn spawn_serve_with(args: &[&str], envs: &[(&str, &str)], capture_stderr: bool) -> Served {
-    serve_cmd(args, envs, None, false, capture_stderr)
 }
 
 impl Client {
@@ -137,46 +142,46 @@ impl Client {
         }
     }
 
-    pub(super) fn response(&mut self, id: u64) -> Value {
-        self.wait_msg(30, |v| v.get("id") == Some(&json!(id)) && v.get("method").is_none())
+    mcp_fns! {
+        /// Waits for the JSON-RPC response matching `id`.
+        pub(super) fn response(&mut self, id: u64) -> Value => self.wait_msg(30, |v| v.get("id") == Some(&json!(id)) && v.get("method").is_none());
+        /// Waits for a JSON-RPC invalid-request error with null/missing id.
+        pub(super) fn invalid_request_error(&mut self) -> Value => self.wait_msg(10, |v| v.get("error").is_some() && v.get("id").is_none_or(Value::is_null));
+        /// Sends a JSON-RPC request and returns the raw response object.
+        pub(super) fn request(&mut self, method: &str, params: Value) -> Value => { let id = self.start(method, params, json!({})); self.response(id) };
+        /// Sends a JSON-RPC request, asserts no error, and returns `result`.
+        pub(super) fn result(&mut self, method: &str, params: Value) -> Value => { let r = self.request(method, params); assert!(r.get("error").is_none(), "{method} failed: {r}"); r["result"].clone() };
+        /// Calls a zero-parameter JSON-RPC method and returns `result`.
+        pub(super) fn res0(&mut self, method: &str) -> Value => self.result(method, json!({}));
+        /// Reads the first content item of an MCP resource URI.
+        pub(super) fn read(&mut self, uri: &str) -> Value => self.result("resources/read", json!({"uri": uri}))["contents"][0].clone();
+        /// Reads a JSON MCP resource and parses its text payload.
+        pub(super) fn read_json(&mut self, uri: &str) -> Value => { let c = self.read(uri); assert_eq!(c["mimeType"], "application/json", "{uri}: {c}"); serde_json::from_str(vs(&c["text"])).unwrap() };
+        /// Reads a JPEG MCP resource and base64-decodes its blob payload.
+        pub(super) fn read_jpeg(&mut self, uri: &str) -> Vec<u8> => { let c = self.read(uri); assert_eq!(c["mimeType"], "image/jpeg", "{uri}: {c}"); base64::engine::general_purpose::STANDARD.decode(vs(&c["blob"])).unwrap() };
+        /// Reads an MCP resource expecting a JSON-RPC error object.
+        pub(super) fn read_err(&mut self, uri: &str) -> Value => { let r = self.request("resources/read", json!({"uri": uri})); assert!(r["error"]["code"].is_i64(), "{uri}: {r}"); r["error"].clone() };
+        /// Invokes `tools/call` and returns the raw tool result envelope.
+        pub(super) fn call(&mut self, name: &str, args: Value) -> Value => self.result("tools/call", json!({"name": name, "arguments": args}));
+        /// Calls a zero-argument tool expecting success and returns `structuredContent`.
+        pub(super) fn ok0(&mut self, name: &str) -> Value => self.ok(name, json!({}));
+        /// Calls a tool, validates `structuredContent` against its `outputSchema`, and returns it.
+        pub(super) fn chk(&mut self, name: &str, args: Value) -> Value => { let v = self.ok(name, args); validate(&self.schemas[name], &v, name); v };
+        /// Calls a zero-argument tool and validates `structuredContent` against `outputSchema`.
+        pub(super) fn chk0(&mut self, name: &str) -> Value => self.chk(name, json!({}));
+        /// Calls a tool, validates `outputSchema`, and matches fields against `want`.
+        #[track_caller] pub(super) fn chk_match(&mut self, name: &str, args: Value, want: Value) -> Value => { let v = self.chk(name, args); assert_match(&v, want); v };
+        /// Runs each `(tool, args, code)` case through [`Client::tool_error`].
+        pub(super) fn tool_errors(&mut self, cases: &[(&str, Value, &str)]) => for (tool, args, code) in cases { self.tool_error(tool, args.clone(), code); };
+        /// Creates a 64px synthetic dataset via `create_synthetic_dataset` and validates its schema.
+        pub(super) fn synth_ds(&mut self, name: &str, images: u64, classes: &[&str], seed: u64) -> Value => self.chk("create_synthetic_dataset", json!({"name": name, "images": images, "imgsz": 64, "classes": classes, "seed": seed}));
     }
-    pub(super) fn invalid_request_error(&mut self) -> Value {
-        self.wait_msg(10, |v| v.get("error").is_some() && v.get("id").is_none_or(Value::is_null))
-    }
-    pub(super) fn request(&mut self, method: &str, params: Value) -> Value {
-        let id = self.start(method, params, json!({}));
-        self.response(id)
-    }
-    pub(super) fn result(&mut self, method: &str, params: Value) -> Value {
-        let r = self.request(method, params);
-        assert!(r.get("error").is_none(), "{method} failed: {r}");
-        r["result"].clone()
-    }
-    pub(super) fn res0(&mut self, method: &str) -> Value {
-        self.result(method, json!({}))
-    }
-    pub(super) fn read(&mut self, uri: &str) -> Value {
-        self.result("resources/read", json!({"uri": uri}))["contents"][0].clone()
-    }
-    pub(super) fn read_json(&mut self, uri: &str) -> Value {
-        let c = self.read(uri);
-        assert_eq!(c["mimeType"], "application/json", "{uri}: {c}");
-        serde_json::from_str(vs(&c["text"])).unwrap()
-    }
-    pub(super) fn read_jpeg(&mut self, uri: &str) -> Vec<u8> {
-        let c = self.read(uri);
-        assert_eq!(c["mimeType"], "image/jpeg", "{uri}: {c}");
-        base64::engine::general_purpose::STANDARD.decode(vs(&c["blob"])).unwrap()
-    }
-    pub(super) fn read_err(&mut self, uri: &str) -> Value {
-        let r = self.request("resources/read", json!({"uri": uri}));
-        assert!(r["error"]["code"].is_i64(), "{uri}: {r}");
-        r["error"].clone()
-    }
-    pub(super) fn call(&mut self, name: &str, args: Value) -> Value {
-        self.result("tools/call", json!({"name": name, "arguments": args}))
+    /// Registers a dataset path via `register_dataset` and returns its dataset id.
+    pub(super) fn register_id(&mut self, path: impl serde::Serialize) -> String {
+        vstr(&self.ok("register_dataset", json!({"path": path}))["id"])
     }
 
+    /// Calls a tool expecting success, checks size limits, and returns `structuredContent`.
     pub(super) fn ok(&mut self, name: &str, args: Value) -> Value {
         let r = self.call(name, args.clone());
         assert_ne!(r["isError"], json!(true), "{name} {args} failed: {r}");
@@ -185,23 +190,7 @@ impl Client {
         assert!(serde_json::to_vec(&r["structuredContent"]).unwrap().len() <= 32 * 1024, "{name} > 32 KB");
         r["structuredContent"].clone()
     }
-    pub(super) fn ok0(&mut self, name: &str) -> Value {
-        self.ok(name, json!({}))
-    }
-    pub(super) fn chk(&mut self, name: &str, args: Value) -> Value {
-        let v = self.ok(name, args);
-        validate(&self.schemas[name], &v, name);
-        v
-    }
-    pub(super) fn chk0(&mut self, name: &str) -> Value {
-        self.chk(name, json!({}))
-    }
-    #[track_caller]
-    pub(super) fn chk_match(&mut self, name: &str, args: Value, want: Value) -> Value {
-        let v = self.chk(name, args);
-        assert_match(&v, want);
-        v
-    }
+    /// Calls a tool expecting `isError: true` with `code` and returns the parsed error JSON.
     #[track_caller]
     pub(super) fn tool_error(&mut self, name: &str, args: Value, code: &str) -> Value {
         let r = self.call(name, args.clone());
@@ -212,11 +201,7 @@ impl Client {
         assert!(e["code"] == code && e["message"].is_string() && e.get("hint").is_some(), "{e}");
         e
     }
-    pub(super) fn tool_errors(&mut self, cases: &[(&str, Value, &str)]) {
-        for (tool, args, code) in cases {
-            self.tool_error(tool, args.clone(), code);
-        }
-    }
+    /// Asserts a batch of raw JSON-RPC error responses.
     pub(super) fn rpc_errors(&mut self, cases: &[RpcErrCase<'_>]) {
         for (method, params, code, must_have, must_not) in cases {
             let r = self.request(method, params.clone());
@@ -227,16 +212,6 @@ impl Client {
                 "{r}"
             );
         }
-    }
-
-    pub(super) fn register_id(&mut self, path: impl serde::Serialize) -> String {
-        vstr(&self.ok("register_dataset", json!({"path": path}))["id"])
-    }
-    pub(super) fn synth_ds(&mut self, name: &str, images: u64, classes: &[&str], seed: u64) -> Value {
-        self.chk(
-            "create_synthetic_dataset",
-            json!({"name": name, "images": images, "imgsz": 64, "classes": classes, "seed": seed}),
-        )
     }
 
     pub(super) fn call_with_progress(&mut self, name: &str, args: Value, token: Value) -> (Value, Vec<f64>) {
@@ -313,13 +288,14 @@ impl Client {
         }
     }
 
-    pub(super) fn init_old(&mut self) {
+    fn init_old(&mut self) {
         self.result(
             "initialize",
             json!({"protocolVersion": OLD, "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}),
         );
     }
 
+    /// Closes stdin, waits for clean exit, and checks every stdout line is valid JSON-RPC 2.0.
     pub(super) fn finish(mut self) {
         drop(self.stdin);
         assert!(wait_exit_within(&mut self.child, EXIT_DEADLINE).is_some(), "folo mcp did not exit");
@@ -332,15 +308,11 @@ impl Client {
     }
 }
 
-pub(super) fn validate(schema: &Value, instance: &Value, what: &str) {
+fn validate(schema: &Value, instance: &Value, what: &str) {
     let v = jsonschema::validator_for(schema).unwrap_or_else(|e| panic!("{what}: bad schema: {e}"));
     if let Err(e) = v.validate(instance) {
         panic!("{what}: result does not match outputSchema: {e}\n{instance}");
     }
-}
-
-pub(super) fn tmp_dir(name: &str) -> TestDir {
-    TestDir::new(&format!("mcp-test-{name}"))
 }
 
 #[rustfmt::skip]

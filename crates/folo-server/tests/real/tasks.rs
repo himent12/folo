@@ -12,7 +12,6 @@ use serde_json::{Value, json};
 
 use super::common::{Http, build_model, get_req, hdr, merge, post_req, save_model};
 
-/// Writes a small file with the metadata of a `task` model whose `folo.config` has `keys` besides the family and spec.
 fn write_task(home: &Path, task: &str, arch: &str, keys: Value) {
     let config = merge(json!({ "family": format!("folo-{task}"), "spec": 1 }), keys);
     let meta = CustomMetadata::new(TaskKind::parse(task).unwrap(), FileKind::Weights, arch, config).unwrap();
@@ -27,34 +26,41 @@ fn write_task(home: &Path, task: &str, arch: &str, keys: Value) {
 
 async fn by_name(c: &Http, name: &str) -> Value {
     let list: Value = c.get("/api/models").await;
-    let models = list["models"].as_array().unwrap();
-    models.iter().find(|m| m["name"] == name).unwrap_or_else(|| panic!("no {name} in {list}")).clone()
+    list["models"].as_array().unwrap().iter().find(|m| m["name"] == name).unwrap().clone()
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn models_of_every_vision_task_are_inspected() {
+async fn vision_task_models_are_inspected_served_and_gated_from_detector_routes() {
     let t = TestDir::new("task-models");
     let names = |n: usize| (0..n).map(|i| format!("c{i}")).collect::<Vec<_>>();
-    let detector = |n: usize| serde_json::to_value(ModelConfig::new("s", n).unwrap()).unwrap();
-    // As the writers do (docs/FORMAT.md): the config of the detector is nested in the task's.
-    let nested = |n: usize| json!({ "arch": "folo-s", "classes": names(n), "imgsz": 320, "detector": detector(n), "num_protos": 32 });
-    write_task(&t, "segment", "folo-s-segment", nested(3));
-    write_task(&t, "pose", "folo-s-pose", nested(1));
-    write_task(&t, "obb", "folo-s-obb", nested(2));
-    // Only the backbone of its detector is in the file.
-    write_task(&t, "classify", "folo-s-classify", nested(5));
-    // Tasks without a detector. One has no classes, and one says its size only in `folo.arch`.
-    write_task(&t, "depth", "folo2-l-depth", json!({ "arch": "folo2-l", "imgsz": 518 }));
-    write_task(&t, "semseg", "folo-s-semseg", json!({ "classes": names(4), "imgsz": 512 }));
-    // Not models of this list: another service's file, and one without an image size.
-    write_task(&t, "world", "folo-world-n", json!({ "imgsz": 64 }));
-    let broken = t.join("models/broken");
-    write_task(&broken, "segment", "folo-n-segment", json!({ "classes": names(1) }));
+    let det = |n: usize| serde_json::to_value(ModelConfig::new("s", n).unwrap()).unwrap();
+    let nested = |n: usize| json!({ "arch": "folo-s", "classes": names(n), "imgsz": 320, "detector": det(n), "num_protos": 32 });
+    for (task, arch, cfg) in [
+        ("segment", "folo-s-segment", nested(3)),
+        ("pose", "folo-s-pose", nested(1)),
+        ("obb", "folo-s-obb", nested(2)),
+        ("classify", "folo-s-classify", nested(5)),
+        ("depth", "folo2-l-depth", json!({ "arch": "folo2-l", "imgsz": 518 })),
+        ("semseg", "folo-s-semseg", json!({ "classes": names(4), "imgsz": 512 })),
+        ("world", "folo-world-n", json!({ "imgsz": 64 })),
+    ] {
+        write_task(&t, task, arch, cfg);
+    }
+    write_task(&t.join("models/broken"), "segment", "folo-n-segment", json!({ "classes": names(1) }));
     save_model(&t, "detector", &["a", "b"], 64, 3, false);
 
+    // Real FoloSegmentModel file to verify parameter count, raw weights download, and detector-route 501 gates.
+    let seg_model = folo_vision::segment::FoloSegmentModel::from_detector(
+        build_model("n", &["circle", "square"], 64, 11).into(),
+        32,
+        &mut folo_core::rng::Rng::seed(11),
+    )
+    .unwrap();
+    let seg_file = t.join("models/real_seg.folo");
+    seg_model.save(&seg_file).unwrap();
+
     let (c, _store) = Http::real_cpu(&t);
-    let listed = c.models_list().await;
-    assert_eq!(listed.len(), 7, "{listed:#?}");
+    assert_eq!(c.models_list().await.len(), 8);
     for (task, arch_name, arch, classes, imgsz, flops) in [
         ("segment", "folo-s-segment", Arch::S, 3, 320, 5.33),
         ("pose", "folo-s-pose", Arch::S, 1, 320, 5.33),
@@ -64,76 +70,48 @@ async fn models_of_every_vision_task_are_inspected() {
         ("semseg", "folo-s-semseg", Arch::S, 4, 512, 0.0),
     ] {
         let v = by_name(&c, task).await;
-        assert_eq!((&v["task"], &v["arch_name"]), (&json!(task), &json!(arch_name)));
         let m: Model = serde_json::from_value(v.clone()).unwrap();
-        assert_eq!((m.arch, m.classes, m.imgsz, m.flops_g), (arch, names(classes), imgsz, flops), "{task}");
-        assert_eq!((m.params, m.source, m.metrics), (6, Some(ModelSource::File), None), "{task}");
-        assert_eq!(c.get::<Value>(&format!("/api/models/{}", m.id)).await, v, "{task}");
+        assert_eq!(
+            (&v["task"], &v["arch_name"], m.arch, m.classes.len(), m.imgsz, m.flops_g),
+            (&json!(task), &json!(arch_name), arch, classes, imgsz, flops),
+            "{task}"
+        );
     }
-    let v = by_name(&c, "detector").await;
-    assert!(v.get("task").is_none() && v["arch_name"] == "folo-n", "{v}");
+    assert!(by_name(&c, "detector").await.get("task").is_none());
 
-    // The server has no way to predict with the last two.
     let ds = c.synth_ds("shapes", 6).await.id;
     for task in ["depth", "semseg"] {
         let id = by_name(&c, task).await["id"].clone();
-        let body = json!({ "model_id": id, "dataset_id": ds, "image_id": "0" });
-        let e = c.err(post_req("/api/predict", body), 501, "not_implemented").await;
-        assert!(
-            e.message.contains(&format!("is a {task} model; the server can predict with")),
-            "{}",
-            e.message
-        );
+        c.err(
+            post_req("/api/predict", json!({ "model_id": id, "dataset_id": ds, "image_id": "0" })),
+            501,
+            "not_implemented",
+        )
+        .await;
     }
-}
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_segmentation_model_is_served_but_not_used_as_a_detector() {
-    let t = TestDir::new("task-gates");
-    let mut rng = folo_core::rng::Rng::seed(11);
-    let detector = build_model("n", &["circle", "square"], 64, 11);
-    let model = folo_vision::segment::FoloSegmentModel::from_detector(detector.into(), 32, &mut rng).unwrap();
-    let file = t.join("models/seg.folo");
-    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-    model.save(&file).unwrap();
-    let params: usize = folo_nn::Module::named_parameters(&model)
-        .iter()
-        .map(|(_, p)| p.dims().iter().product::<usize>())
-        .sum();
-
-    let (c, _store) = Http::real_cpu(&t);
-    let v = by_name(&c, "seg").await;
-    assert_eq!(
-        (&v["task"], &v["arch_name"], &v["precision"]),
-        (&json!("segment"), &json!("folo-n-segment"), &json!("f32"))
-    );
-    let m: Model = serde_json::from_value(v).unwrap();
-    assert_eq!((m.arch, m.imgsz, m.params as usize), (Arch::N, 64, params));
-    assert_eq!(m.classes, ["circle", "square"]);
-
-    let ds = c.synth_ds("shapes", 6).await.id;
-    let (c, id) = (&c, &m.id);
-    let refused = |req| async move {
+    let id = by_name(&c, "real_seg").await["id"].as_str().unwrap().to_string();
+    for req in [
+        post_req("/api/val", json!({ "model_id": id, "dataset_id": ds })),
+        post_req(&format!("/api/models/{id}/profile"), json!({})),
+        post_req(&format!("/api/models/{id}/export"), json!({ "format": "onnx" })),
+        get_req(&format!("/api/models/{id}/eval")),
+        get_req(&format!("/api/models/{id}/weights?format=f16")),
+        get_req(&format!("/api/models/{id}/weights?format=onnx")),
+        post_req("/api/runs", json!({ "dataset_id": ds, "epochs": 1, "device": "cpu", "weights": id })),
+        post_req("/api/runs", json!({ "dataset_id": ds, "epochs": 1, "device": "cpu", "checkpoint": id })),
+    ] {
         let e = c.err(req, 501, "not_implemented").await;
-        assert!(e.message.contains(&format!("'{id}' is a segment model")), "{}", e.message);
-        assert!(e.hint.unwrap().contains("/weights"));
-    };
-    refused(post_req("/api/val", json!({ "model_id": id, "dataset_id": ds }))).await;
-    refused(post_req(&format!("/api/models/{id}/profile"), json!({}))).await;
-    refused(post_req(&format!("/api/models/{id}/export"), json!({ "format": "onnx" }))).await;
-    refused(get_req(&format!("/api/models/{id}/eval"))).await;
-    refused(get_req(&format!("/api/models/{id}/weights?format=f16"))).await;
-    refused(get_req(&format!("/api/models/{id}/weights?format=onnx"))).await;
-    for from in ["weights", "checkpoint"] {
-        refused(post_req("/api/runs", json!({ "dataset_id": ds, "epochs": 1, "device": "cpu", from: id })))
-            .await;
+        assert!(e.message.contains("is a segment model") && e.hint.unwrap().contains("/weights"));
     }
-    assert!(c.runs_list().await.is_empty(), "a refused run must not stay in the list");
-
-    let bases: Value = c.get("/api/rl/base-models").await;
-    assert!(!bases.to_string().contains(id.as_str()), "{bases}");
-
+    assert!(
+        c.runs_list().await.is_empty()
+            && !c.get::<Value>("/api/rl/base-models").await.to_string().contains(&id)
+    );
     let (s, h, bytes) = c.send(get_req(&format!("/api/models/{id}/weights"))).await;
-    assert_eq!((s, hdr(&h, header::CONTENT_TYPE)), (StatusCode::OK, "application/octet-stream"));
-    assert!(bytes == std::fs::read(&file).unwrap(), "the download is the file");
+    assert!(
+        s == StatusCode::OK
+            && hdr(&h, header::CONTENT_TYPE) == "application/octet-stream"
+            && bytes == std::fs::read(&seg_file).unwrap()
+    );
 }

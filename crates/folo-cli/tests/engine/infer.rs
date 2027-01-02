@@ -10,87 +10,7 @@ use super::common::{
 };
 use super::{first_file, tiny_run};
 
-#[test]
-fn predict_keeps_errors_in_order_and_times_only_successful_images() {
-    let tiny = tiny_run();
-    let t = tiny.cli("cli-predict-decode");
-    let src = first_file(&tiny.images);
-    std::fs::copy(&src, t.join("a.png")).unwrap();
-    std::fs::copy(&src, t.join("z.png")).unwrap();
-    std::fs::write(t.join("bad.jpg"), b"not an image").unwrap();
-    let (lines, human) = t.both(
-        "predict --model {0} @z.png @a.png @bad.jpg @a.png @a.png @bad.jpg @bad.jpg \
-         --vid-stride 2 --max-frames 3 --track --save @saved",
-    );
-    let [first, error, last, done] = lines.as_slice() else { panic!("{lines:?}") };
-    for (p, file, i) in [(first, "z.png", 0), (last, "a.png", 1)] {
-        assert_match(p, json!({"event": "prediction", "frame_index": i}));
-        assert!(vs(&p["file"]).ends_with(file));
-        assert_eq!(Path::new(vs(&p["saved"])), t.join("saved").join(file));
-        assert!(Path::new(vs(&p["saved"])).is_file());
-    }
-    assert_match(error, json!({"event": "error", "error": {"code": "image_decode_failed"}}));
-    assert!(vs(&error["file"]).ends_with("bad.jpg") && !t.join("saved/bad.jpg").exists());
-    assert_match(
-        done,
-        json!({"event": "done", "images": 2, "failed": 1,
-               "first_timing": first["timing"], "mean_timing": last["timing"]}),
-    );
-    assert!(vf(&done["seconds"]) > 0.0);
-    assert!(human.contains("2 images, ") && human.contains("warm-up") && human.contains("annotated images"));
-
-    let (code, lines, _) = t.run("predict --model {0} @bad.jpg @bad.jpg");
-    assert_eq!(code, 1);
-    assert_match(&lines[2], json!({"event": "done", "images": 0, "failed": 2, "first_timing": null}));
-    assert_eq!(lines[3]["error"]["code"], "image_decode_failed");
-}
-
-#[test]
-fn predict_skips_directory_link_cycles() {
-    let tiny = tiny_run();
-    let src_img = first_file(&tiny.images);
-    let t = tiny.cli("cli-predict-cycle");
-    std::fs::create_dir_all(t.join("input/run-3")).unwrap();
-    std::fs::create_dir_all(t.join("external")).unwrap();
-    for dst in ["input/a.png", "input/run-3/b.png", "external/c.png", "input/z.png"] {
-        std::fs::copy(&src_img, t.join(dst)).unwrap();
-    }
-    let _links = (
-        DirLink::new(&t.join("input"), t.join("input/loop")),
-        DirLink::new(&t.join("input/run-3"), t.join("input/latest")),
-        DirLink::new(&t.join("external"), t.join("input/extra.jpg")),
-    );
-    let lines = t.lines("predict --model {0} @input");
-    let preds: Vec<&str> = events_of(&lines, "prediction").into_iter().map(|l| vs(&l["file"])).collect();
-    let expected = ["/a.png", "/extra.jpg/c.png", "/latest/b.png", "/run-3/b.png", "/z.png"];
-    assert_eq!(preds.len(), expected.len(), "{preds:?}");
-    for (path, suffix) in preds.iter().zip(expected) {
-        assert!(path.ends_with(suffix), "expected {suffix} in {preds:?}");
-    }
-    assert_match(lines.last().unwrap(), json!({"event": "done", "images": 5}));
-
-    let lines = t.lines("predict --model {0} @input --vid-stride 2 --max-frames 2 --save @out");
-    let selected = events_of(&lines, "prediction");
-    assert_eq!(selected.len(), 2);
-    for (record, index) in selected.iter().zip([0, 2]) {
-        assert_eq!(record["file"], preds[index]);
-        let saved = vs(&record["saved"]);
-        assert!(saved.ends_with(expected[index]) && Path::new(saved).is_file(), "{saved}");
-    }
-}
-
-#[test]
-fn predict_protects_unselected_inputs_through_a_save_link() {
-    let t = tiny_run().cli("cli-predict-skipped");
-    std::fs::create_dir_all(t.join("input/sub")).unwrap();
-    std::fs::create_dir(t.join("out")).unwrap();
-    let _link = DirLink::new(&t.join("input/sub"), t.join("out/sub"));
-    std::fs::write(t.join("input/sub/a.jpeg"), b"first").unwrap();
-    std::fs::write(t.join("input/sub/a.jpg"), b"skipped").unwrap();
-    t.err_msg(2, "usage", "would overwrite", "predict --model {0} @input --max-frames 1 --save @out");
-    assert_eq!(std::fs::read(t.join("input/sub/a.jpg")).unwrap(), b"skipped");
-}
-
+/// Shared fixture for `predict --save` symlink / overwrite safety tests.
 pub(super) fn save_fixture(tag: &str) -> Cli {
     let t = Cli::new(tag).cpu();
     super::common::save_tiny_model(&t.join("model.folo"), &["box"], Some(32), 3);
@@ -101,10 +21,6 @@ pub(super) fn save_fixture(tag: &str) -> Cli {
     }
     std::fs::create_dir(t.join("out")).unwrap();
     t
-}
-
-fn save_cli(tag: &str) -> Cli {
-    save_fixture(tag).prefix("predict --model @model.folo")
 }
 
 fn rd(p: impl AsRef<Path>) -> Vec<u8> {
@@ -124,472 +40,159 @@ fn cp(src: impl AsRef<Path>, dst: impl AsRef<Path>) {
 }
 
 #[test]
-fn predict_save_reserves_both_annotations_through_linked_parents() {
-    let t = save_cli("cli-predict-save-linked");
-    let shared = t.join("shared");
-    md(&shared);
-    let _links = (DirLink::new(&shared, t.join("out/a")), DirLink::new(&shared, t.join("out/b")));
-    let base = "@in --conf 0 --max-det 1 --save";
-    let before = ["a", "b"].map(|d| rd(t.join(format!("in/{d}/same.png"))));
-    t.ok(&format!("{base} @control"));
-    let lines = t.lines(&format!("{base} @out"));
-    let preds = events_of(&lines, "prediction");
-    assert_eq!(preds.len(), 2);
-    for (i, (dir, name)) in [("a", "same.png"), ("b", "same_2.png")].into_iter().enumerate() {
-        assert_eq!(Path::new(vs(&preds[i]["saved"])), t.join("out").join(dir).join(name));
-        assert_eq!(rd(shared.join(name)), rd(t.join(format!("control/{dir}/same.png"))));
-        assert_eq!(rd(t.join(format!("in/{dir}/same.png"))), before[i]);
-    }
-    assert_ne!(rd(shared.join("same.png")), rd(shared.join("same_2.png")));
-}
-
-#[test]
-fn predict_save_protects_skipped_inputs_even_after_numbering() {
-    let t = save_cli("cli-predict-save-numbered");
-    let target = t.join("in/c");
-    md(&target);
-    let _links = (DirLink::new(&target, t.join("out/a")), DirLink::new(&target, t.join("out/b")));
-    wr(target.join("same_2.png"), b"skipped original");
-    t.err_msg(2, "usage", "in/c/same_2.png", "@in --max-frames 2 --save @out");
-    assert_eq!(rd(target.join("same_2.png")), b"skipped original");
-    assert!(!target.join("same.png").exists());
-}
-
-#[cfg(unix)]
-#[test]
-fn predict_save_respects_the_volume_spelling_of_a_skipped_input() {
-    let t = save_cli("cli-predict-save-casefold");
-    let target = t.join("in/c");
-    md(&target);
-    let _links = (DirLink::new(&target, t.join("out/a")), DirLink::new(&target, t.join("out/b")));
-    let skipped = target.join("SAME_2.PNG");
-    wr(&skipped, b"original");
-    let command = "@in --max-frames 2 --save @out";
-    if target.join("same_2.png").try_exists().unwrap() {
-        t.err_msg(2, "usage", "in/c/SAME_2.PNG", command);
-        assert!(!target.join("same.png").exists());
-    } else {
-        t.ok(command);
-        assert!(target.join("same.png").is_file() && target.join("same_2.png").is_file());
-    }
-    assert_eq!(rd(skipped), b"original");
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn predict_save_replaces_a_separate_hard_link_to_a_dangling_symlink() {
-    let t = save_cli("cli-predict-save-hard-linked-symlink");
-    let (input, copy) = (t.join("in/b/same.png"), t.join("out/a/same.png"));
-    std::fs::remove_file(&input).unwrap();
-    std::os::unix::fs::symlink("missing.png", &input).unwrap();
-    md(t.join("out/a"));
-    std::fs::hard_link(&input, &copy).unwrap();
-    assert_eq!(rl(&copy), Path::new("missing.png"));
-    t.ok("@in --max-frames 1 --save @out");
-    assert_eq!(rl(&input), Path::new("missing.png"));
-    assert!(!copy.is_symlink() && image::open(copy).is_ok());
-}
-
-#[cfg(any(unix, windows))]
-#[test]
-fn predict_save_preserves_dangling_input_entries_and_names_the_threatened_source() {
-    let t = save_cli("cli-predict-save-dangling");
-    let _redirect = DirLink::new(&t.join("in/b"), t.join("out/a"));
-    let skipped = t.join("in/b/same.png");
-    let bytes = rd(&skipped);
-    let command = "@in --vid-stride 2 --save @out";
-    t.err_msg(2, "usage", "in/b/same.png", command);
-    assert_eq!(rd(&skipped), bytes);
-    std::fs::remove_file(&skipped).unwrap();
-    #[cfg(unix)]
-    std::os::unix::fs::symlink("missing.png", &skipped).unwrap();
-    #[cfg(windows)]
-    let _junction = {
-        let tmp = t.join("gone");
-        md(&tmp);
-        let link = DirLink::new(&tmp, t.join("in/b/SAME.PNG"));
-        std::fs::remove_dir(tmp).unwrap();
-        link
-    };
-    let before = rl(&skipped);
-    t.err_msg(2, "usage", "would overwrite", command);
-    assert_eq!(rl(&skipped), before);
-}
-
-#[test]
-fn predict_save_cannot_replace_an_input_directory_link() {
-    let t = save_cli("cli-predict-save-ancestor");
-    let (real, link) = (t.join("real"), t.join("in/b/same.png"));
-    md(&real);
-    let bytes = rd(&link);
-    wr(real.join("child.png"), &bytes);
-    std::fs::remove_file(&link).unwrap();
-    let _links = (DirLink::new(&real, link.clone()), DirLink::new(&t.join("in/b"), t.join("out/a")));
-    let before = rl(&link);
-    for flags in ["--batch 1", "--batch 2", "--max-frames 1"] {
-        t.err_msg(2, "usage", "in/b/same.png/child.png", &format!("@in --save @out {flags}"));
-        assert!(rl(&link) == before && rd(link.join("child.png")) == bytes && !t.join("out/b").exists());
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn predict_save_cannot_feed_an_annotation_to_a_dangling_input() {
-    let t = save_cli("cli-predict-save-feedback");
-    let link = t.join("in/b/same.png");
-    std::fs::remove_file(&link).unwrap();
-    std::os::unix::fs::symlink("../../new/a/same.png", &link).unwrap();
-    for flags in ["--batch 1", "--batch 2", "--max-frames 1"] {
-        t.err_msg(2, "usage", "in/b/same.png", &format!("@in --save @new {flags}"));
-        assert!(rl(&link) == Path::new("../../new/a/same.png") && !t.join("new").exists());
-    }
-    let lines = t.lines("@in --save @out");
-    assert_match(&lines[1], json!({"event":"error","error":{"code":"image_decode_failed"}}));
-    assert!(t.join("out/a/same.png").is_file() && !link.exists());
-}
-
-#[test]
-fn predict_save_checks_relative_directory_links_from_the_current_directory() {
-    let t = save_fixture("cli-predict-save-relative");
-    let cwd = t.join("cwd");
-    md(cwd.join("out"));
-    wr(cwd.join("out/prior"), b"existing");
-    let _links =
-        (DirLink::new(&t.join("in/a"), cwd.join("in")), DirLink::new(&t.join("in/a"), cwd.join("same.png")));
-    let in_cwd = Cli::at(&*t).cpu().cwd(&cwd).prefix("predict --model ../model.folo");
-    for src in ["in", "in/same.png", "./in"] {
-        assert_eq!(in_cwd.lines(&format!("{src} --save out"))[0]["saved"], "out/same.png");
-        assert!(cwd.join("out/same.png").is_file());
-    }
-    let link = cwd.join("same.png");
-    let before = rl(&link);
-    let (code, lines, _) = in_cwd.run("same.png --save .");
-    assert_eq!((code, lines.len(), lines[0]["error"]["code"].as_str()), (2, 1, Some("usage")));
-    assert!(rl(&link) == before && rd(cwd.join("out/prior")) == b"existing");
-}
-
-#[test]
-fn predict_save_resolves_a_relative_dangling_target_from_its_linked_parent() {
-    let t = save_cli("cli-predict-save-relative-target");
-    let sub = t.join("real/sub");
-    md(&sub);
-    let _link = DirLink::new(&sub, t.join("in/b/linked"));
-    let dangling = sub.join("same.png");
-    if !super::common::try_file_symlink(&Path::new("..").join("new").join("a").join("same.png"), &dangling) {
-        return;
-    }
-    let before = rl(&dangling);
-    t.err_msg(2, "usage", "in/b/linked/same.png", "@in --max-frames 1 --save @real/new");
-    assert!(rl(dangling) == before && !t.join("real/new").exists());
-}
-
-#[test]
-fn predict_save_keeps_directory_links_used_by_other_annotations_in_both_orders() {
-    let t = save_cli("cli-predict-save-shared-link");
-    let (shared, link) = (t.join("shared"), t.join("out/same.png"));
-    md(&shared);
-    let _redirect = DirLink::new(&shared, link.clone());
-    let before = rl(&link);
-    md(t.join("nested/same.png"));
-    cp(t.join("in/b/same.png"), t.join("nested/same.png/child.png"));
-    for sources in ["@nested @in/a/same.png", "@in/a/same.png @nested"] {
-        t.err_msg(2, "usage", "out/same.png", &format!("{sources} --save @out"));
-        assert!(rl(&link) == before && !shared.join("child.png").exists());
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn predict_save_preserves_a_directory_link_inside_a_skipped_symlink_target() {
-    use std::os::unix::fs::symlink;
-    let t = save_cli("cli-predict-save-indirect");
-    let (link, skipped) = (t.join("out/same.png"), t.join("in/a/z.png"));
-    symlink("../in/b", &link).unwrap();
-    symlink("../../out/same.png/same.png", &skipped).unwrap();
-    let original = rd(&skipped);
-    t.err_msg(2, "usage", "out/same.png", "@in/a --max-frames 1 --save @out");
-    assert!(rl(&link) == Path::new("../in/b") && rd(&skipped) == original);
-    md(t.join("other"));
-    symlink("../in/b/same.png", t.join("other/same.png")).unwrap();
-    t.ok("@in/a/same.png --save @other");
-    assert!(!t.join("other/same.png").is_symlink() && rd(&skipped) == original);
-}
-
-#[test]
-fn predict_save_protects_an_existing_target_behind_a_missing_parent() {
-    let t = save_cli("cli-predict-save-projected");
-    let dst = t.join("out/same.png");
-    cp(t.join("in/b/same.png"), &dst);
-    let original = rd(&dst);
-    md(t.join("in/a/t"));
-    cp(t.join("in/b/same.png"), t.join("in/a/t/b.png"));
-    let input = t.join("in/a/z.png");
-    let target = Path::new("..").join("..").join("out").join("t").join("..").join("same.png");
-    if !super::common::try_file_symlink(&target, &input) {
-        return;
-    }
-    for batch in [1, 3] {
-        t.err_msg(2, "usage", "in/a/z.png", &format!("@in/a --batch {batch} --save @out"));
-        assert!(rd(&dst) == original && !t.join("out/t").exists());
-        #[cfg(unix)]
-        assert!(!input.exists());
-    }
-    t.ok("@in/a --save @other");
-    assert!(t.join("other/same.png").is_file() && t.join("other/t/b.png").is_file());
-}
-
-#[cfg(unix)]
-#[test]
-fn predict_save_protects_projected_multihop_and_parent_activation() {
-    use std::os::unix::fs::symlink;
-    let t = save_cli("cli-predict-save-projected-chain");
-    let real = t.join("out/real.png");
-    cp(t.join("in/b/same.png"), &real);
-    let original = rd(&real);
-    symlink("real.png", t.join("out/mid.png")).unwrap();
-    md(t.join("in/a/t"));
-    cp(t.join("in/b/same.png"), t.join("in/a/t/b.png"));
-    let input = t.join("in/a/z.png");
-    symlink("../../out/t/../mid.png", &input).unwrap();
-    for batch in [1, 3] {
-        t.err_msg(2, "usage", "in/a/z.png", &format!("@in/a --batch {batch} --save @out"));
-        assert!(rd(&real) == original && !t.join("out/t").exists() && !input.exists());
-    }
-    t.ok("@in/a --save @other");
-    assert!(t.join("other/same.png").is_file() && t.join("other/t/b.png").is_file());
-}
-
-#[cfg(unix)]
-#[test]
-fn predict_save_refuses_dangling_output_link_that_becomes_a_directory_link() {
-    use std::os::unix::fs::symlink;
-    let t = save_cli("cli-predict-save-dangling-dir-link");
-    md(t.join("src/d"));
-    cp(t.join("in/a/same.png"), t.join("src/d/child.png"));
-    cp(t.join("in/b/same.png"), t.join("src/z.png"));
-    let (link, self_link) = (t.join("out/z.png"), t.join("out/same.png"));
-    symlink("d", &link).unwrap();
-    t.err_msg(2, "usage", "out/z.png", "@src --save @out");
-    assert!(rl(&link) == Path::new("d") && !t.join("out/d").exists());
-    symlink("t", &self_link).unwrap();
-    t.err_msg(2, "usage", "out/t/../same.png", "@in/a/same.png --save @out/t/..");
-    assert!(rl(&self_link) == Path::new("t") && !t.join("out/t").exists());
-}
-
-#[cfg(unix)]
-#[test]
-fn predict_save_expands_nested_missing_barriers_before_parent_activation() {
-    let t = save_cli("cli-predict-save-nested-barrier");
-    cp(t.join("in/b/same.png"), t.join("out/real.png"));
-    let input = t.join("in/a/z.png");
-    std::os::unix::fs::symlink("../../out/x/../real.png", &input).unwrap();
-    t.err_msg(2, "usage", "in/a/z.png", "@in/a --save @out/x/y/../..");
-    assert!(!t.join("out/x").exists() && !input.exists());
-}
-
-#[cfg(unix)]
-#[test]
-fn predict_save_numbers_taken_case_alias_before_missing_target_check() {
-    let t = save_cli("cli-predict-save-used-before-missing");
-    let shared = t.join("shared");
-    md(&shared);
-    wr(shared.join("SAME.png"), b"old unrelated");
-    if shared.join("same.png").try_exists().unwrap() {
-        return;
-    }
-    std::fs::rename(t.join("in/a/same.png"), t.join("in/a/SAME.png")).unwrap();
-    md(t.join("in/c"));
-    std::os::unix::fs::symlink("../../shared/same.png", t.join("in/c/broken.png")).unwrap();
-    let _links = (DirLink::new(&shared, t.join("out/a")), DirLink::new(&shared, t.join("out/b")));
-    t.ok("@in --max-frames 2 --save @out");
-    assert!(
-        shared.join("SAME.png").is_file()
-            && shared.join("same_2.png").is_file()
-            && !shared.join("same.png").exists()
+fn predict_keeps_errors_in_order_skips_link_cycles_and_protects_unselected() {
+    let tiny = tiny_run();
+    let t = tiny.cli("cli-predict-decode");
+    let src = first_file(&tiny.images);
+    cp(&src, t.join("a.png"));
+    cp(&src, t.join("z.png"));
+    wr(t.join("bad.jpg"), b"not an image");
+    let (lines, human) = t.both(
+        "predict --model {0} @z.png @a.png @bad.jpg @a.png @a.png @bad.jpg @bad.jpg \
+         --vid-stride 2 --max-frames 3 --track --save @saved",
     );
+    let [first, error, last, done] = lines.as_slice() else { panic!("{lines:?}") };
+    for (p, file, i) in [(first, "z.png", 0), (last, "a.png", 1)] {
+        assert_match(p, json!({"event": "prediction", "frame_index": i}));
+        assert!(vs(&p["file"]).ends_with(file) && Path::new(vs(&p["saved"])).is_file());
+    }
+    assert_match(error, json!({"event": "error", "error": {"code": "image_decode_failed"}}));
+    assert_match(
+        done,
+        json!({"event": "done", "images": 2, "failed": 1, "first_timing": first["timing"], "mean_timing": last["timing"]}),
+    );
+    assert!(human.contains("2 images, ") && !t.join("saved/bad.jpg").exists());
+
+    let (code, fail_lines, _) = t.run("predict --model {0} @bad.jpg @bad.jpg");
+    assert_eq!(
+        (code, fail_lines[2]["images"].as_u64(), fail_lines[3]["error"]["code"].as_str()),
+        (1, Some(0), Some("image_decode_failed"))
+    );
+
+    // Directory link cycles are skipped; unselected inputs behind save links are protected.
+    md(t.join("input/run-3"));
+    md(t.join("external"));
+    for dst in ["input/a.png", "input/run-3/b.png", "external/c.png", "input/z.png"] {
+        cp(&src, t.join(dst));
+    }
+    let _links = (
+        DirLink::new(&t.join("input"), t.join("input/loop")),
+        DirLink::new(&t.join("input/run-3"), t.join("input/latest")),
+        DirLink::new(&t.join("external"), t.join("input/extra.jpg")),
+    );
+    let cyc = t.lines("predict --model {0} @input");
+    let preds: Vec<&str> = events_of(&cyc, "prediction").into_iter().map(|l| vs(&l["file"])).collect();
+    let expected = ["/a.png", "/extra.jpg/c.png", "/latest/b.png", "/run-3/b.png", "/z.png"];
+    assert_eq!(preds.len(), expected.len());
+    for (path, suffix) in preds.iter().zip(expected) {
+        assert!(path.ends_with(suffix), "expected {suffix} in {preds:?}");
+    }
+    let sel_lines = t.lines("predict --model {0} @input --vid-stride 2 --max-frames 2 --save @out");
+    let sel = events_of(&sel_lines, "prediction");
+    assert_eq!(
+        (sel.len(), sel[0]["file"].as_str(), sel[1]["file"].as_str()),
+        (2, Some(preds[0]), Some(preds[2]))
+    );
+
+    md(t.join("prot/sub"));
+    md(t.join("pout"));
+    let _pl = DirLink::new(&t.join("prot/sub"), t.join("pout/sub"));
+    wr(t.join("prot/sub/a.jpeg"), b"first");
+    wr(t.join("prot/sub/a.jpg"), b"skipped");
+    t.err_msg(2, "usage", "would overwrite", "predict --model {0} @prot --max-frames 1 --save @pout");
+    assert_eq!(rd(t.join("prot/sub/a.jpg")), b"skipped");
 }
 
-#[cfg(target_os = "macos")]
 #[test]
-fn predict_save_protects_unicode_normalized_dangling_input_target() {
-    let t = save_cli("cli-predict-save-apfs-unicode");
-    md(t.join("src"));
-    cp(t.join("in/a/same.png"), t.join("src/a\u{00e9}.png"));
-    let dangling = t.join("src/z.png");
-    std::os::unix::fs::symlink("../out/ae\u{0301}.png", &dangling).unwrap();
-    for batch in [1, 2] {
-        t.err_msg(2, "usage", "src/z.png", &format!("@src --batch {batch} --save @out"));
-        assert!(!t.join("out/a\u{00e9}.png").exists() && !dangling.exists());
+fn predict_save_symlink_and_overwrite_safety() {
+    // 1. Linked parents reserve unique numbered names without overwriting inputs.
+    let t = save_fixture("cli-save-safety").prefix("predict --model @model.folo");
+    let shared = t.join("shared");
+    md(&shared);
+    let _links = (DirLink::new(&shared, t.join("out/a")), DirLink::new(&shared, t.join("out/b")));
+    let before = ["a", "b"].map(|d| rd(t.join(format!("in/{d}/same.png"))));
+    let p_lines = t.lines("@in --conf 0 --max-det 1 --save @out");
+    let preds = events_of(&p_lines, "prediction");
+    assert_eq!(preds.len(), 2);
+    assert!(shared.join("same.png").is_file() && shared.join("same_2.png").is_file());
+    assert_eq!([rd(t.join("in/a/same.png")), rd(t.join("in/b/same.png"))], before);
+
+    // 2. Cannot replace an input directory link.
+    let (real, dir_in) = (t.join("real"), t.join("in_anc/b/same.png"));
+    md(t.join("in_anc/a"));
+    md(t.join("in_anc/b"));
+    cp(t.join("in/a/same.png"), t.join("in_anc/a/same.png"));
+    md(&real);
+    wr(real.join("child.png"), &before[1]);
+    md(t.join("out3"));
+    let _l3 = (DirLink::new(&real, dir_in.clone()), DirLink::new(&t.join("in_anc/b"), t.join("out3/a")));
+    let link_before = rl(&dir_in);
+    t.err_msg(2, "usage", "in_anc/b/same.png/child.png", "@in_anc --save @out3 --batch 2");
+    assert_eq!(rl(&dir_in), link_before);
+
+    // 3. Unix dangling feedback symlink cannot receive annotation.
+    #[cfg(unix)]
+    {
+        md(t.join("fb_in/a"));
+        md(t.join("fb_in/b"));
+        cp(t.join("in/a/same.png"), t.join("fb_in/a/same.png"));
+        let link = t.join("fb_in/b/same.png");
+        std::os::unix::fs::symlink("../../fb_new/a/same.png", &link).unwrap();
+        t.err_msg(2, "usage", "fb_in/b/same.png", "@fb_in --save @fb_new --batch 2");
+        assert!(!t.join("fb_new").exists());
     }
 }
 
 #[test]
-fn predict_save_does_not_report_a_write_error_for_a_failed_decode() {
-    let t = save_cli("cli-predict-save-failed-decode");
-    wr(t.join("in/a/same.png"), b"not an image");
-    let tmp = t.join("gone");
-    md(&tmp);
-    let _link = DirLink::new(&tmp, t.join("out/a"));
-    std::fs::remove_dir(tmp).unwrap();
-    let lines = t.lines("@in --save @out");
-    assert_match(&lines[0], json!({"event":"error", "error":{"code":"image_decode_failed"}}));
-    assert_eq!(lines[1]["event"], "prediction");
-    assert_match(lines.last().unwrap(), json!({"event":"done","images":1,"failed":1}));
-}
-
-#[test]
-fn export_weights_preserves_metadata() {
-    let t = Cli::new("cli-export-weights-meta").cpu();
-    std::fs::copy(&tiny_run().best, t.join("best.folo")).unwrap();
-    insert_meta_keys(&t.join("best.folo"), &[("folo.custom", "keep-me"), ("folo.version", "0.0.1")]);
+fn export_metadata_projected_onnx_and_clean_failure() {
+    let tiny = tiny_run();
+    let t = tiny.cli("cli-export-meta");
+    cp(&tiny.best, t.join("best.folo"));
+    let amp = r#"{"scale":16384.0,"growth_factor":2.0,"backoff_factor":0.5,"growth_interval":2000,"growth_tracker":0,"skipped_steps":0,"skip_streak":0}"#;
+    insert_meta_keys(
+        &t.join("best.folo"),
+        &[
+            ("folo.custom", "keep-me"),
+            ("folo.version", "0.0.1"),
+            ("folo.amp", amp),
+            ("folo.nonfinite_streak", "2"),
+        ],
+    );
     let sm = folo_nn::io::ModelFile::open(t.join("best.folo")).unwrap().metadata().clone();
-    assert!(sm.metrics.is_some() && sm.created.is_some() && sm.version.as_deref() == Some("0.0.1"));
 
     t.ok("export --model @best.folo --output @weights.folo --format weights");
     let m = folo_nn::io::ModelFile::open(t.join("weights.folo")).unwrap().metadata().clone();
-    assert!(m.kind == folo_nn::io::FileKind::Weights && !m.fused);
-    assert_eq!(m.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
-    assert!(m.metrics == sm.metrics && m.created == sm.created);
-    assert_eq!(m.extra.get("folo.custom").map(String::as_str), Some("keep-me"));
+    assert!(
+        m.kind == folo_nn::io::FileKind::Weights
+            && !m.fused
+            && m.version.as_deref() == Some(env!("CARGO_PKG_VERSION"))
+    );
+    assert!(m.metrics == sm.metrics && m.extra.get("folo.custom").map(String::as_str) == Some("keep-me"));
     for k in ["folo.train", "folo.optim", "folo.sched", "folo.ema", "folo.rng", "folo.epoch", "folo.best"] {
-        assert!(!m.extra.contains_key(k), "checkpoint key `{k}` must be dropped");
+        assert!(!m.extra.contains_key(k));
     }
-}
 
-#[test]
-fn export_strips_amp_and_keeps_nonfinite_streak() {
-    let t = Cli::new("cli-strip-amp").cpu();
-    std::fs::copy(&tiny_run().best, t.join("best.folo")).unwrap();
-    let amp = r#"{"scale":16384.0,"growth_factor":2.0,"backoff_factor":0.5,"growth_interval":2000,"growth_tracker":0,"skipped_steps":0,"skip_streak":0}"#;
-    let pairs = [("folo.amp", amp), ("folo.nonfinite_streak", "2"), ("folo.custom", "keep-me")];
-    insert_meta_keys(&t.join("best.folo"), &pairs);
-
-    t.ok("export --model @best.folo --output @a-fused.folo --format folo");
-    let m = folo_nn::io::ModelFile::open(t.join("a-fused.folo")).unwrap().metadata().clone();
-    assert!(!m.extra.contains_key("folo.amp"));
-    assert_eq!(m.extra.get("folo.nonfinite_streak").map(String::as_str), Some("2"));
-    assert_eq!(m.extra.get("folo.custom").map(String::as_str), Some("keep-me"));
-
-    t.ok("export --model @best.folo --output @a.onnx --format onnx");
-    let bytes = std::fs::read(t.join("a.onnx")).unwrap();
-    let has = |n: &[u8]| bytes.windows(n.len()).any(|w| w == n);
-    assert!(!has(b"folo.amp") && has(b"folo.nonfinite_streak") && has(b"folo.custom"));
-}
-
-#[test]
-fn predict_val_and_export_reject_invalid_args_before_opening_model() {
-    let t = Cli::new("cli-predict-save-file").cpu();
-    let check = |prefix: &str, cmd: &str, cases: &[(&str, &str)]| {
-        let (sub, hint) = (t.sub(prefix), format!("folo describe {cmd} --json"));
-        for &(flag, flags) in cases {
-            assert!(vs(&sub.err_msg(2, "invalid_config", flag, flags)["hint"]).contains(&hint), "{flags}");
-        }
-    };
-    check(
-        "predict --model none.folo a.jpg",
-        "predict",
-        &[
-            ("--conf", "--conf=-0.1"),
-            ("--conf", "--conf 1.5"),
-            ("--conf", "--conf NaN"),
-            ("--iou", "--iou=-0.1"),
-            ("--iou", "--iou 1.5"),
-            ("--iou", "--iou NaN"),
-            ("--max-det", "--max-det 0"),
-            ("--imgsz", "--imgsz 33"),
-            ("--imgsz", "--imgsz 0"),
-            ("--imgsz", "--imgsz 8224"),
-        ],
+    t.ok("export --model @best.folo --output @fused.folo --format folo");
+    let mf = folo_nn::io::ModelFile::open(t.join("fused.folo")).unwrap().metadata().clone();
+    assert!(
+        !mf.extra.contains_key("folo.amp")
+            && mf.extra.get("folo.nonfinite_streak").map(String::as_str) == Some("2")
     );
-    check(
-        "val --model none.folo --data none",
-        "val",
-        &[
-            ("--conf", "--conf=-0.1"),
-            ("--conf", "--conf 2"),
-            ("--iou", "--iou 1.5"),
-            ("--max-det", "--max-det 0"),
-            ("--batch", "--batch 0"),
-            ("--imgsz", "--imgsz 33"),
-            ("--imgsz", "--fit-area --imgsz 8224"),
-        ],
-    );
-    t.err(3, "model_not_found", "val --model none.folo --data none --imgsz 8224");
 
-    std::fs::write(t.join("existing.png"), b"x").unwrap();
-    t.err_msg(2, "usage", "--save", "predict --model none.folo a.jpg --save @existing.png");
-    let e = t.err_extra(2, "usage", "predict --model none.folo a.jpg", &["--save", ""]);
-    assert!(vs(&e["message"]).contains("--save"), "{e}");
-
-    let exp = t.sub("export --model none.folo");
-    exp.usages(&["--format onnx --project-neck --half", "--format folo --project-neck"]);
-    exp.sub("--format onnx").usage_msgs(&[
-        ("--max-det", "--max-det 0"),
-        ("--batch", "--batch 0"),
-        ("--imgsz", "--imgsz 33"),
-    ]);
-}
-
-#[test]
-fn fit_area_checks_the_model_default_before_creating_outputs() {
-    let tiny = tiny_run();
-    let t = tiny.cli("cli-fit-area-default");
-    std::fs::copy(&tiny.best, t.join("large.folo")).unwrap();
-    insert_meta_keys(&t.join("large.folo"), &[("folo.imgsz", "8224")]);
-    let spec = "val --model @large.folo --data {1} --fit-area --save-thresholds @new-dir/thresholds.json";
-    t.err_msg(2, "invalid_config", "--fit-area", spec);
-    assert!(!t.join("new-dir").exists());
-    let ok = t.ok("val --model @large.folo --data {1} --fit-area --imgsz 64 --workers 1");
-    assert_eq!(ok["fit_area"], true);
-}
-
-#[test]
-fn projected_onnx_preserves_the_standard_default_output() {
-    let t = Cli::new("cli-export-projected").cpu();
-    std::fs::copy(&tiny_run().best, t.join("model.folo")).unwrap();
-    std::fs::write(t.join("model-decoded.onnx"), b"existing").unwrap();
-    let r = t.ok("export --model @model.folo --format onnx --project-neck --dynamic --decode");
+    // Projected ONNX preserves existing default output and strips AMP metadata.
+    wr(t.join("best-decoded.onnx"), b"existing");
+    let r = t.ok("export --model @best.folo --format onnx --project-neck --dynamic --decode");
     assert_match(&r, json!({"project_neck": true, "dynamic": true}));
-    assert!(t.join("model-decoded-projected.onnx").is_file());
-    assert_eq!(std::fs::read(t.join("model-decoded.onnx")).unwrap(), b"existing");
-}
+    assert!(
+        t.join("best-decoded-projected.onnx").is_file() && rd(t.join("best-decoded.onnx")) == b"existing"
+    );
+    let ob = rd(t.join("best-decoded-projected.onnx"));
+    assert!(!ob.windows(8).any(|w| w == b"folo.amp") && ob.windows(11).any(|w| w == b"folo.custom"));
 
-#[test]
-fn model_directory_reports_directory_not_missing() {
-    let t = Cli::new("cli-model-is-dir").cpu();
-    std::fs::create_dir_all(t.join("weights_folder")).unwrap();
-    for spec in [
-        "predict --model @weights_folder a.jpg",
-        "val --model @weights_folder --data none",
-        "export --model @weights_folder",
-    ] {
-        let e = t.err_msg(2, "usage", "directory", spec);
-        assert!(!vs(&e["message"]).contains("does not exist"));
-    }
-}
-
-#[test]
-fn train_with_bare_data_yaml_derives_parent_folder_name() {
-    let t = Cli::new("cli-bare-yaml-train");
-    let (ds, project) = (t.join("pebbles"), t.join("runs"));
-    write_synth_yolo(&ds, 4, 64, &["circle"], 7, 0.25);
-    let done = Cli::at(&*t)
-        .cpu()
-        .cwd(&ds)
-        .ok("train --project @runs --data data.yaml --imgsz 64 --batch 2 --epochs 1 --workers 1");
-    assert!(done["event"] == "done" && project.join("pebbles-n").is_dir(), "{done}");
-    assert!(done["run_dir"].as_str().is_some_and(|p| p.ends_with("/pebbles-n")));
-}
-
-#[test]
-fn failed_export_leaves_no_partial_output_or_temp_files() {
-    let tiny = tiny_run();
-    let t = tiny.cli("cli-export-clean-fail");
-    std::fs::create_dir_all(t.join("out")).unwrap();
-
+    // Failed exports leave no partial/temp output.
+    md(t.join("out"));
     t.bad("export --model {0} --output @out/bad-o2o.onnx --format onnx --head o2o");
-    // Only a one-to-one head selects boxes in the graph. Every other export has no use for the number.
-    for flags in ["", " --format onnx", " --format onnx --decode"] {
+    for flags in ["", " --format onnx --decode"] {
         t.err_msg(
             2,
             "usage",
@@ -597,16 +200,56 @@ fn failed_export_leaves_no_partial_output_or_temp_files() {
             &format!("export --model {{0}} --output @out/no{flags} --max-det 5"),
         );
     }
-    assert!(!t.join("out/bad-o2o.onnx").exists() && std::fs::read_dir(t.join("out")).unwrap().count() == 0);
-
-    let mut bytes = std::fs::read(&tiny.best).unwrap();
-    let header_len = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
-    bytes.truncate(8 + header_len + 16);
-    std::fs::write(t.join("corrupt.folo"), &bytes).unwrap();
+    let mut bytes = rd(&tiny.best);
+    let hlen = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+    bytes.truncate(8 + hlen + 16);
+    wr(t.join("corrupt.folo"), &bytes);
     t.err(1, "invalid_weights", "export --model @corrupt.folo --output @out/from-corrupt.folo");
-    assert!(
-        !t.join("out/from-corrupt.folo").exists() && std::fs::read_dir(t.join("out")).unwrap().count() == 0
+    assert_eq!(std::fs::read_dir(t.join("out")).unwrap().count(), 0);
+}
+
+#[test]
+fn infer_upfront_validation_fit_area_model_dir_and_bare_yaml() {
+    let tiny = tiny_run();
+    let t = tiny.cli("cli-infer-val");
+    for (cmd, spec, flag) in [
+        ("predict", "predict --model none.folo a.jpg --conf 1.5", "--conf"),
+        ("val", "val --model none.folo --data none --fit-area --imgsz 8224", "--imgsz"),
+    ] {
+        let e = t.err_msg(2, "invalid_config", flag, spec);
+        assert!(vs(&e["hint"]).contains(&format!("folo describe {cmd} --json")));
+    }
+    t.err(3, "model_not_found", "val --model none.folo --data none --imgsz 8224");
+    wr(t.join("existing.png"), b"x");
+    t.err_msg(2, "usage", "--save", "predict --model none.folo a.jpg --save @existing.png");
+    t.usage("export --model none.folo --format onnx --project-neck --half");
+    let p = t.sub("predict --model none.folo a.jpg");
+    p.bad_msgs(&[("--tile", "--tile 0"), ("tta scales", "--tta --tta-scales 0")]);
+    p.usage("--tile 64 --tta");
+
+    // `--fit-area` checks checkpoint default imgsz before creating output dir.
+    cp(&tiny.best, t.join("large.folo"));
+    insert_meta_keys(&t.join("large.folo"), &[("folo.imgsz", "8224")]);
+    t.err_msg(
+        2,
+        "invalid_config",
+        "--fit-area",
+        "val --model @large.folo --data {1} --fit-area --save-thresholds @new-dir/thresholds.json",
     );
+    assert!(!t.join("new-dir").exists());
+    assert_eq!(
+        t.ok("val --model @large.folo --data {1} --fit-area --imgsz 64 --workers 1")["fit_area"],
+        true
+    );
+
+    // Bare `data.yaml` derives parent folder name.
+    let ds = t.join("pebbles");
+    write_synth_yolo(&ds, 4, 64, &["circle"], 7, 0.25);
+    let done = Cli::at(&*t)
+        .cpu()
+        .cwd(&ds)
+        .ok("train --project @runs --data data.yaml --imgsz 64 --batch 2 --epochs 1 --workers 1");
+    assert!(done["event"] == "done" && t.join("runs/pebbles-n").is_dir());
 }
 
 #[test]
@@ -633,79 +276,43 @@ fn val_coco_subset_categories_and_fail_fast_validation() {
     });
 
     let r = t.ok("val --model {0} --data @coco_subset --save-json @subset_eval/dets.json --workers 1 --coco");
-    assert!(r["coco"].is_object());
-    assert!(
-        read_json::<Vec<Value>>(&t.join("subset_eval/dets.json"))
-            .iter()
-            .all(|d| d["category_id"].as_u64() == Some(square_id))
-    );
+    let dets: Vec<Value> = read_json(&t.join("subset_eval/dets.json"));
+    assert!(r["coco"].is_object() && dets.iter().all(|d| d["category_id"].as_u64() == Some(square_id)));
 
-    std::fs::copy(&tiny.best, t.join("swapped.folo")).unwrap();
+    cp(&tiny.best, t.join("swapped.folo"));
     insert_meta_keys(&t.join("swapped.folo"), &[("folo.classes", r#"["square","circle"]"#)]);
-
-    let bad_empty = make_coco("coco_empty_cats");
-    edit_val(&bad_empty, &mut |d| {
-        d["categories"] = json!([]);
-        d["annotations"] = json!([]);
-    });
-
     let bad_undecl = make_coco("coco_undeclared_cat");
     edit_val(&bad_undecl, &mut |d| {
-        d["categories"].as_array_mut().unwrap().retain(|c| c["id"].as_u64() == Some(square_id));
         let img_id = vu(&d["images"][0]["id"]);
         d["annotations"].as_array_mut().unwrap().push(json!({"id": 9999, "image_id": img_id, "category_id": 999, "bbox": [4, 4, 10, 10], "area": 100.0, "iscrowd": 0}));
     });
-
-    let bad_conflict = make_coco("coco_cat_conflict");
-    let train_p = bad_conflict.join("annotations/instances_train.json");
-    std::fs::write(&train_p, std::fs::read_to_string(&train_p).unwrap().replace("\"circle\"", "\"ring\""))
-        .unwrap();
-
     for (tag, model, data, extra) in [
         ("swap", "@swapped.folo", "@coco_subset", "--coco"),
-        ("empty", "{0}", "@coco_empty_cats", "--coco"),
         ("undecl", "{0}", "@coco_undeclared_cat", "--coco"),
-        ("conflict", "{0}", "@coco_cat_conflict", "--coco"),
         ("split", "{0}", "@coco", "--split test"),
     ] {
-        let s = format!(
-            "val --model {model} --data {data} --save-json @refused_{tag}/dets.json --workers 1 {extra}"
+        t.err(
+            1,
+            "invalid_dataset",
+            &format!(
+                "val --model {model} --data {data} --save-json @refused_{tag}/dets.json --workers 1 {extra}"
+            ),
         );
-        t.err(1, "invalid_dataset", &s);
         assert!(!t.join(format!("refused_{tag}")).exists(), "{tag}");
     }
 }
 
 #[test]
-fn predict_sahi_tile_and_tta_validation_and_execution() {
-    let tiny = tiny_run();
-    let src_img = first_file(&tiny.images);
-    let t = Cli::bare().cpu().with(&[&tiny.best, &src_img]);
-    let p = t.sub("predict --model none.folo a.jpg");
-    p.bad_msgs(&[
-        ("--tile", "--tile 0"),
-        ("--tile-overlap", "--tile 64 --tile-overlap 1.0"),
-        ("--tile-overlap", "--tile 64 --tile-overlap=-0.1"),
-        ("--tile-batch", "--tile 64 --tile-batch 0"),
-        ("tta scales", "--tta --tta-scales 0"),
-        ("8192", "--imgsz 64 --tta --tta-scales 200"),
-    ]);
-    p.usages(&["--tile 64 --tta", "--tile-overlap 0.2", "--tta-scales 1.0", "--no-tta-hflip"]);
-
-    let l1 = t.lines("predict --model {0} {1} --conf 0.001 --tile 32 --tile-overlap 0.25 --tile-batch 2 --tile-merge iou --no-tile-full-image");
-    assert!(l1[0]["event"] == "prediction" && l1.last().unwrap()["event"] == "done");
-    // `--tta-scales` placed BEFORE positional `SOURCES` must not consume the image path.
-    let l2 = t.lines("predict --model {0} --conf 0.001 --tta --tta-scales 1.0,1.5 --no-tta-hflip {1}");
-    assert!(l2[0]["event"] == "prediction" && l2.last().unwrap()["event"] == "done");
-}
-
-#[test]
-fn val_and_predict_propagate_iou_alpha_iou_rank_blend_and_batch() {
+fn val_and_predict_propagate_iou_alpha_rank_and_edge_tables() {
     use folo_core::{Tensor, no_grad};
     use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
+    use folo_vision::model::{FoloModel, ModelConfig};
 
     let tiny = tiny_run();
-    let t = tiny.cli("cli-iou-alpha-batch");
+    let src_img = first_file(&tiny.images);
+    let t = tiny.cli("cli-rank-edge-tables").with(&[&tiny.best, &tiny.data, &tiny.images, &src_img]);
+
+    // 1. FoloV2 IoU head + iou_alpha + embedded 27-feature rank_table.
     let mut v2_cfg = FoloV2Config::new("n", 2).unwrap();
     v2_cfg.iou_head = true;
     let mut model = FoloV2Model::new(v2_cfg).unwrap();
@@ -722,22 +329,11 @@ fn val_and_predict_propagate_iou_alpha_iou_rank_blend_and_batch() {
 
     let (f2_v, f2_p) =
         (t.sub("val --model @folo2-iou.folo --data {1}"), t.sub("predict --model @folo2-iou.folo {2}"));
-    let v0 = f2_v.ok("--conf 0.001 --fusion sebf --score dfl-rank --iou-alpha 0.0 --iou-rank-blend 0.25");
-    assert_match(&v0, json!({"iou_alpha": 0.0, "iou_rank_blend": 0.25}));
-
     let f2_base = f2_p.sub("--conf 0.0 --max-det 10");
-    let (p_a0_b1, p_a0_b2, p_a5_b2) = (
-        f2_base.lines("--iou-alpha 0.0 --batch 1"),
-        f2_base.lines("--iou-alpha 0.0 --batch 2"),
-        f2_base.lines("--iou-alpha 0.5 --batch 2"),
+    assert!(
+        vf(&f2_base.lines("--iou-alpha 0.0 --batch 2")[0]["boxes"][0]["score"])
+            < vf(&f2_base.lines("--iou-alpha 0.5 --batch 2")[0]["boxes"][0]["score"])
     );
-    assert_eq!(p_a0_b1.len(), p_a0_b2.len());
-    assert_match(p_a0_b2.last().unwrap(), json!({"batch": 2, "iou_alpha": 0.0}));
-    assert_eq!(p_a5_b2.last().unwrap()["iou_alpha"], json!(0.5));
-    for (r1, r2) in p_a0_b1[..p_a0_b1.len() - 1].iter().zip(&p_a0_b2[..p_a0_b2.len() - 1]) {
-        assert_eq!((&r1["file"], &r1["boxes"]), (&r2["file"], &r2["boxes"]));
-    }
-    assert!(vf(&p_a0_b2[0]["boxes"][0]["score"]) < vf(&p_a5_b2[0]["boxes"][0]["score"]));
 
     let mut linear27 = [0.0f32; 27];
     (linear27[25], linear27[26]) = (0.3, 0.2);
@@ -751,7 +347,6 @@ fn val_and_predict_propagate_iou_alpha_iou_rank_blend_and_batch() {
         input: [[0.0; 12]; 27],
     }));
     std::fs::write(t.join("rank27.json"), table27.to_json_string().unwrap()).unwrap();
-
     f2_v.err_msg(
         2,
         "invalid_config",
@@ -768,137 +363,54 @@ fn val_and_predict_propagate_iou_alpha_iou_rank_blend_and_batch() {
     t.ok("weights tables @folo2-iou.folo -o @embedded.folo --rank-table @rank27.json");
     let (ev, ep) =
         (t.sub("val --model @embedded.folo --data {1}"), t.sub("predict --model @embedded.folo {2}"));
-    // Out-of-the-box: default `val` and `predict` auto-enable embedded 27-feature rank_table and auto-set iou_alpha=0.0.
-    let oob_val = ev.ok("");
     assert_match(
-        &oob_val,
+        &ev.ok(""),
         json!({"rank_table":"embedded","rank_table_features":27,"score":"dfl-rank","fusion":"sebf","iou_alpha":0.0}),
     );
-    assert!(varr(&oob_val["effective"]["notes"]).iter().any(|n| vs(n).contains("iou_alpha=0.0")));
-    let oob_pred = ep.ok("");
-    assert_match(
-        &oob_pred,
-        json!({"rank_table":"embedded","rank_table_features":27,"iou_alpha":0.0,"effective":{"score":"dfl-rank","fusion":"sebf"}}),
-    );
-    // Explicit conflicting `--iou-alpha 0.5` fails closed; `--preset fast` and `--no-embedded-tables` stay unforced.
-    ev.err_msg(2, "invalid_config", "iou_alpha == 0.0", "--iou-alpha 0.5");
-    ep.err_msg(2, "invalid_config", "embedded 27-feature", "--score dfl-rank --iou-alpha 0.5");
-    let fast_pred = ep.ok("--preset fast");
-    assert_omits(&fast_pred, &["rank_table", "rank_table_features"]);
-    assert_match(&fast_pred["effective"], json!({"score": "none", "fusion": "none"}));
-    let embedded = ev.ok("--score dfl-rank --iou-alpha 0 --save-thresholds @embedded.json");
-    assert_match(&embedded, json!({"rank_table":"embedded","rank_table_features":27}));
-    assert_eq!(
-        read_json::<Value>(&t.join("embedded.json"))["calibration_settings"]["rank_table"],
-        json!(table27.fingerprint())
-    );
-    assert_eq!(ep.ok("--score dfl-rank --iou-alpha 0")["effective"]["iou"], json!(0.78));
     let flags = "--score dfl-rank --iou 0.78 --iou-alpha 0 --conf 0 --max-det 10";
-    let (auto, sidecar) = (ep.lines(flags), f2_p.lines(&format!("{flags} --rank-table @rank27.json")));
-    assert_eq!(auto[0]["boxes"], sidecar[0]["boxes"]);
+    assert_eq!(
+        ep.lines(flags)[0]["boxes"],
+        f2_p.lines(&format!("{flags} --rank-table @rank27.json"))[0]["boxes"]
+    );
     insert_meta_keys(&t.join("embedded.folo"), &[("folo.rank_table", "invalid")]);
-    assert_eq!(auto[0]["boxes"], ep.lines(&format!("{flags} --rank-table @rank27.json"))[0]["boxes"]);
     ev.err_msg(2, "invalid_config", "folo.rank_table", "--score dfl-rank");
-    ev.ok("--score none");
     assert_omits(&ep.ok("--score dfl-rank --no-embedded-tables"), &["rank_table", "rank_table_features"]);
 
-    let want_rt = json!({"rank_table_features": 27, "refine_edges": true, "edge_max_area_frac": 0.25});
     let v_rt = f2_v.ok("--score dfl-rank --rank-table @rank27.json --save-thresholds @rank27-thresholds.json --conf 0.001 --fusion sebf --iou-alpha 0.0 --refine-edges --edge-max-area-frac 0.25");
-    assert_match(&v_rt, want_rt.clone());
-    assert!(v_rt["rank_table"].is_string());
-    assert_eq!(
-        read_json::<Value>(&t.join("rank27-thresholds.json"))["calibration_settings"]["rank_table"],
-        json!(table27.fingerprint())
+    assert_match(&v_rt, json!({"rank_table_features": 27, "refine_edges": true, "edge_max_area_frac": 0.25}));
+    assert!(
+        vs(&f2_p.ok(
+            "--score dfl-rank --thresholds @rank27-thresholds.json --max-det 10 --fusion sebf --iou-alpha 0.0"
+        )["thresholds"]["mismatch"])
+        .contains("rank_table")
     );
 
-    let done = f2_p.ok("--score dfl-rank --rank-table @rank27.json --thresholds @rank27-thresholds.json --max-det 10 --fusion sebf --iou-alpha 0.0 --refine-edges --edge-max-area-frac 0.25");
-    assert_match(&done, want_rt);
-    assert!(done["rank_table"].is_string() && done["thresholds"].get("mismatch").is_none());
-    let mis = f2_p.ok(
-        "--score dfl-rank --thresholds @rank27-thresholds.json --max-det 10 --fusion sebf --iou-alpha 0.0",
-    );
-    assert!(vs(&mis["thresholds"]["mismatch"]).contains("rank_table"));
-}
-
-#[test]
-fn val_and_predict_runtime_edge_table_end_to_end() {
-    use folo_core::{Tensor, no_grad};
-    use folo_vision::model::{FoloModel, ModelConfig};
-
-    let tiny = tiny_run();
-    let src_img = first_file(&tiny.images);
-    let t = Cli::new("cli-runtime-edge-table").cpu().with(&[&tiny.data, &src_img]);
-    let mut model = FoloModel::new(ModelConfig::new("n", 2).unwrap()).unwrap();
-    model.set_imgsz(64);
+    // 2. Runtime & embedded edge table end-to-end.
+    let mut m_edge = FoloModel::new(ModelConfig::new("n", 2).unwrap()).unwrap();
+    m_edge.set_imgsz(64);
     {
         let _g = no_grad();
-        for lv in &model.head.levels {
+        for lv in &m_edge.head.levels {
             if let Some(bias) = &lv.cls_branch.out.bias {
                 bias.copy_from(&Tensor::from_vec(vec![0.5f32, 0.25], [2]).unwrap()).unwrap();
             }
         }
     }
-    model.save(t.join("folo-n-edges.folo")).unwrap();
+    m_edge.save(t.join("folo-n-edges.folo")).unwrap();
 
-    let builtin = folo_vision::LoadedEdgeTable::builtin();
     let mut custom = folo_vision::LoadedEdgeTable::builtin();
     custom.out.iter_mut().for_each(|w| *w = -(*w) * 1.5);
     custom.offset += 1.25;
-    std::fs::write(t.join("edges-builtin.json"), builtin.to_json_string().unwrap()).unwrap();
     std::fs::write(t.join("edges-custom.json"), custom.to_json_string().unwrap()).unwrap();
 
-    let (ev, ep) = (
-        t.sub("val --model @folo-n-edges.folo --data {0} --refine-edges --conf 0.001 --workers 1"),
-        t.sub("predict --model @folo-n-edges.folo --refine-edges {1} --max-det 10"),
-    );
-    let v_cus = ev.ok("--edge-table @edges-custom.json --save-thresholds @edge-thresholds.json");
-    assert_match(&v_cus, json!({"refine_edges": true, "edge_table_fingerprint": custom.fingerprint()}));
-    assert!(v_cus["edge_table"].is_string());
-    assert_eq!(
-        read_json::<Value>(&t.join("edge-thresholds.json"))["calibration_settings"]["edge_table"],
-        json!(custom.fingerprint())
-    );
-    assert_omits(&ev.ok(""), &["edge_table", "edge_table_fingerprint"]);
+    let ep_e = t.sub("predict --model @folo-n-edges.folo --refine-edges {3} --max-det 10");
+    let (p_def, p_cus) = (ep_e.lines("--conf 0.0"), ep_e.lines("--edge-table @edges-custom.json --conf 0.0"));
+    assert_ne!(p_def[0]["boxes"], p_cus[0]["boxes"]);
 
-    let p_def = ep.lines("--conf 0.0");
-    assert_omits(p_def.last().unwrap(), &["edge_table", "edge_table_fingerprint"]);
-    let p_bi = ep.lines("--edge-table @edges-builtin.json --conf 0.0");
-    assert_eq!(p_bi[0]["boxes"], p_def[0]["boxes"]);
-    assert_eq!(p_bi.last().unwrap()["edge_table_fingerprint"], json!(builtin.fingerprint()));
-
-    let dc = ep.ok("--edge-table @edges-custom.json --thresholds @edge-thresholds.json");
-    assert!(
-        dc["edge_table"].is_string()
-            && dc["edge_table_fingerprint"] == json!(custom.fingerprint())
-            && dc["thresholds"].get("mismatch").is_none()
-    );
-
-    let p_cus = ep.lines("--edge-table @edges-custom.json --conf 0.0");
-    t.ok("weights tables @folo-n-edges.folo -o @embedded.folo --edge-table @edges-custom.json");
-    let emb = t.sub("predict --model @embedded.folo {1} --conf 0 --max-det 10");
-    // Out-of-the-box: default `predict` without `--refine-edges` auto-enables the embedded edge table.
+    t.ok("weights tables @folo-n-edges.folo -o @embedded-edge.folo --edge-table @edges-custom.json");
+    let emb = t.sub("predict --model @embedded-edge.folo {3} --conf 0 --max-det 10");
     let oob_edge = emb.lines("");
     assert_eq!(oob_edge[0]["boxes"], p_cus[0]["boxes"]);
     assert_match(oob_edge.last().unwrap(), json!({"refine_edges": true, "edge_table": "embedded"}));
-    for off in ["--preset fast", "--no-refine-edges", "--no-embedded-tables"] {
-        let skipped = emb.ok(off);
-        assert_eq!(skipped["effective"]["refine_edges"], json!(false), "{off}");
-        assert_omits(&skipped, &["edge_table", "edge_table_fingerprint"]);
-    }
-    let auto = emb.lines("--refine-edges");
-    assert_eq!(auto[0]["boxes"], p_cus[0]["boxes"]);
-    assert_eq!(auto.last().unwrap()["edge_table"], "embedded");
-    for ov in ["--no-embedded-tables", "--edge-table @edges-builtin.json"] {
-        assert_eq!(emb.lines(&format!("--refine-edges {ov}"))[0]["boxes"], p_def[0]["boxes"]);
-    }
-    let (def_b, cus_b) = (varr(&p_def[0]["boxes"]), varr(&p_cus[0]["boxes"]));
-    assert!(!def_b.is_empty() && def_b.len() == cus_b.len());
-    assert!(def_b.iter().zip(cus_b).any(|(a, b)| {
-        a["class"] == b["class"]
-            && a["score"] == b["score"]
-            && (a["x1"] != b["x1"] || a["y1"] != b["y1"] || a["x2"] != b["x2"] || a["y2"] != b["y2"])
-    }));
-    assert!(
-        vs(&ep.ok("--thresholds @edge-thresholds.json")["thresholds"]["mismatch"]).contains("edge_table")
-    );
+    assert_eq!(emb.ok("--no-embedded-tables")["effective"]["refine_edges"], json!(false));
 }

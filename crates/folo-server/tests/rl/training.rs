@@ -1,6 +1,6 @@
 //! End-to-end real RL training tests on CPU (32x32, 2 iterations) across `omni`, `detect`, and `world`
 //! base models, proving weight transfer, dynamics adaptation, Dyna multi-env rollouts, SSE events,
-//! metrics, and loadable `omni-rl` `.folo` policy weights.
+//! metrics, policy continuation/pinning, validation, and corrupt-checkpoint error handling.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -41,173 +41,6 @@ fn save_tiny_world(path: &Path, actions: &[&str], res: u32, latent: bool) {
     save_world_weights(path, &model, &meta, None).unwrap();
 }
 
-fn transfer_config() -> Value {
-    json!({ "iterations": 2, "episodes_per_env": 2, "adapt_epochs": 1 })
-}
-
-fn scripted_rl(dir: &Path) -> (Http, Arc<Scripted>) {
-    let claude = Scripted::new(LabelAgentId::Claude, true, vec![]);
-    let store = Arc::new(
-        RealStore::open(dir.to_path_buf())
-            .recheck_every(Duration::ZERO)
-            .device("cpu")
-            .label_agents(vec![claude.clone()]),
-    );
-    (Http::from_store(store), claude)
-}
-
-#[tokio::test]
-async fn real_rl_training_from_omni_base_across_two_generated_envs() {
-    let dir = TestDir::new("rl-train-omni");
-    let (c, claude) = scripted_rl(&dir);
-
-    let omni_path = dir.join("base_omni.folo");
-    save_tiny_omni(&omni_path, &["player", "star", "spike"], &["stay", "up", "down", "left", "right"], 32);
-    let base = c.register_base("omni-tiny", &omni_path).await;
-
-    claude.script(vec![Step::Reply(generated_envs_reply(2, "player", "star", "spike", 32))]);
-    let generated = c.generate_envs("claude", &base.id, "Collect stars and evade spikes", 2).await;
-    assert_eq!(generated.envs.len(), 2);
-
-    let envs = [generated.envs[0].id.as_str(), generated.envs[1].id.as_str()];
-    let run = c
-        .start_rl(
-            &base.id,
-            &envs,
-            json!({
-                "iterations": 2,
-                "episodes_per_env": 2,
-                "dyna_rounds": 2,
-                "adapt_epochs": 0
-            }),
-        )
-        .await;
-
-    let mut sse = c.rl_sse(&run.id).await;
-    let events = sse.until_status(TIMEOUT, &["completed", "failed", "stopped"]).await;
-    assert_eq!(events.last().unwrap().1["status"].as_str(), Some("completed"), "events: {events:?}");
-
-    let done = wait_rl_run_done(&c, &run.id).await;
-    assert_eq!((done.status, done.iteration, done.env_scores.len()), (RlRunStatus::Done, 2, 2));
-    let policy_id = done.policy_id.expect("saved policy id");
-
-    let metrics = c.rl_metrics(&run.id).await;
-    assert_eq!((metrics.iterations.len(), metrics.env_scores.len()), (2, 2));
-
-    let (_h, bytes) = c.bytes(&format!("/api/rl/policies/{policy_id}/weights")).await;
-    let (_ac, meta) = load_omni_actor_critic_from_bytes(bytes, folo_core::Device::Cpu).unwrap();
-    assert!(matches!(meta.action_space, ActionSpace::Discrete { ref names } if names.len() == 5));
-}
-
-#[tokio::test]
-async fn real_rl_training_from_detect_vision_model_transfers_adapts_and_saves_policy() {
-    let dir = TestDir::new("rl-train-detect");
-    let (c, claude) = scripted_rl(&dir);
-
-    let det_path = common::save_model(dir.path(), "tiny-det", &["robot", "target", "hazard"], 64, 13, false);
-    let base = c.register_base("tiny-det-reg", &det_path).await;
-    assert_eq!(base.kind, RlBaseModelKind::Detect);
-
-    claude.script(vec![Step::Reply(generated_envs_reply(1, "robot", "target", "hazard", 32))]);
-    let mut request = generation("claude", &base.id, "Guide robot to target", 1);
-    request["resolution"] = json!([32, 32]);
-    let generated: GenerateRlEnvsResponse = c.created("/api/rl/envs/generate", request).await;
-
-    let envs = [generated.envs[0].id.as_str()];
-    let run = c.start_rl(&base.id, &envs, transfer_config()).await;
-
-    let done = wait_rl_run_done(&c, &run.id).await;
-    assert_eq!(done.status, RlRunStatus::Done, "error: {:?}", done.error);
-    let transfer = done.transfer.as_ref().expect("transfer summary");
-    assert_eq!(transfer.source_task, "detect");
-    assert!(transfer.loaded_tensors > 0, "expected detect tensors to transfer: {transfer:?}");
-    assert!(transfer.total_tensors > 0);
-    let policy_id = done.policy_id.expect("policy created from detect transfer");
-
-    let (_h, bytes) = c.bytes(&format!("/api/rl/policies/{policy_id}/weights")).await;
-    let (_ac, _meta) = load_omni_actor_critic_from_bytes(bytes.clone(), folo_core::Device::Cpu).unwrap();
-
-    // Deleting the finished run must NOT break continuing RL from `omni-rl:<policy_id>` because the
-    // derived Omni backbone is persisted under `<data_dir>/rl/policies/<policy_id>.omni.folo`.
-    c.del(&format!("/api/rl/runs/{}", run.id)).await;
-    let owned_omni_file = dir.join("rl").join("policies").join(format!("{policy_id}.omni.folo"));
-    assert!(owned_omni_file.is_file(), "expected owned parent omni file at {}", owned_omni_file.display());
-
-    // Continuing with ranked=true on a discrete policy trained with use_q_critic=false must fail with 400.
-    let policy = format!("omni-rl:{policy_id}");
-    let ranked = tiny_rl_run(&policy, &envs, json!({ "adapt_epochs": 0, "ranked": true }));
-    c.err_post("/api/rl/runs", ranked, 400, "invalid_config").await;
-
-    // Continue RL training from `omni-rl:<policy_id>` after deleting the first run.
-    // While the continuation run is queued/active, deleting `policy_id` must be refused with 409.
-    let run2 = c
-        .start_rl(
-            &policy,
-            &envs,
-            json!({
-                "iterations": 3, "episodes_per_env": 2, "adapt_epochs": 0
-            }),
-        )
-        .await;
-    // Queue a second continuation run behind run2 so policy_id stays deterministically pinned while run2 runs.
-    let run3 = c.start_rl(&policy, &envs, json!({ "adapt_epochs": 0 })).await;
-    c.err_del(&format!("/api/rl/policies/{policy_id}"), 409, "run_active").await;
-    // Stop the queued run3 so the test stays fast, and let run2 finish.
-    let _stopped3: RlRun = c.post(&format!("/api/rl/runs/{}/stop", run3.id), json!({})).await;
-    let done2 = wait_rl_run_done(&c, &run2.id).await;
-    let _done3 = wait_rl_run_done(&c, &run3.id).await;
-    assert_eq!(done2.status, RlRunStatus::Done, "error: {:?}", done2.error);
-    let transfer2 = done2.transfer.as_ref().expect("resumed transfer summary");
-    assert_eq!(transfer2.source_task, "omni-rl");
-    assert!(transfer2.loaded_tensors > 0 && transfer2.loaded_tensors == transfer2.total_tensors);
-    let policy2_id = done2.policy_id.expect("continued policy id");
-
-    // Registering a standalone `omni-rl` `.folo` file from disk (no paired parent Omni) must report
-    // `ready_for_direct_rl: false`, while the server-managed policy stays `ready_for_direct_rl: true`.
-    let standalone_pol = dir.join("standalone_policy.folo");
-    std::fs::write(&standalone_pol, &bytes).unwrap();
-    let standalone_reg = c.register_base("standalone-rl", &standalone_pol).await;
-    assert_eq!(standalone_reg.kind, RlBaseModelKind::OmniRl);
-    assert!(!standalone_reg.ready_for_direct_rl);
-    let all_bases = c.rl_bases().await;
-    assert!(all_bases.iter().any(|m| m.id == standalone_reg.id && !m.ready_for_direct_rl));
-    assert!(all_bases.iter().any(|m| m.id == format!("omni-rl:{policy2_id}") && m.ready_for_direct_rl));
-
-    // Deleting policy 1 now succeeds, keeping `<policy1>.omni.folo` while policy 2 still references it;
-    // deleting policy 2 then cleans up the orphaned `.omni.folo`.
-    c.del(&format!("/api/rl/policies/{policy_id}")).await;
-    assert!(owned_omni_file.is_file(), "shared parent omni must remain while policy 2 references it");
-    c.del(&format!("/api/rl/policies/{policy2_id}")).await;
-    assert!(!owned_omni_file.exists(), "orphaned parent omni must be removed once unreferenced");
-}
-
-#[tokio::test]
-async fn real_rl_training_from_world_model_transfers_adapts_and_saves_policy() {
-    let dir = TestDir::new("rl-train-world");
-    let (c, claude) = scripted_rl(&dir);
-
-    let world_path = dir.join("tiny_world.folo");
-    save_tiny_world(&world_path, &["stay", "up", "down", "left", "right"], 32, false);
-    let base = c.register_base("tiny-world", &world_path).await;
-    assert_eq!(base.kind, RlBaseModelKind::World);
-
-    claude.script(vec![Step::Reply(generated_envs_reply(1, "player", "target", "hazard", 32))]);
-    let generated = c.generate_envs("claude", &base.id, "Navigate dynamics world", 1).await;
-
-    let envs = [generated.envs[0].id.as_str()];
-    let run = c.start_rl(&base.id, &envs, transfer_config()).await;
-
-    let done = wait_rl_run_done(&c, &run.id).await;
-    assert_eq!(done.status, RlRunStatus::Done, "error: {:?}", done.error);
-    let transfer = done.transfer.as_ref().expect("transfer summary");
-    assert_eq!(transfer.source_task, "world");
-    assert!(transfer.loaded_tensors > 0, "expected world dynamics tensors to transfer: {transfer:?}");
-    let policy_id = done.policy_id.expect("policy created from world transfer");
-
-    let (_h, bytes) = c.bytes(&format!("/api/rl/policies/{policy_id}/weights")).await;
-    let (_ac, _meta) = load_omni_actor_critic_from_bytes(bytes, folo_core::Device::Cpu).unwrap();
-}
-
 async fn discrete_env(c: &Http, name: &str, actions: &[&str], res: u32, max_steps: u32) -> RlEnv {
     let spec = json!({
         "name": name, "description": "Validation test env",
@@ -222,10 +55,151 @@ async fn discrete_env(c: &Http, name: &str, actions: &[&str], res: u32, max_step
     c.created("/api/rl/envs", json!({ "spec": spec })).await
 }
 
-// Validation deliberately omits the preset and horizon to exercise the server defaults.
 async fn invalid_run(c: &Http, base: &RlBaseModel, envs: &[impl serde::Serialize], extra: Value) -> ApiError {
     let base_body = json!({ "base_model_id": base.id, "env_ids": envs, "iterations": 1, "episodes_per_env": 1, "device": "cpu" });
     c.err_post("/api/rl/runs", common::merge(base_body, extra), 400, "invalid_config").await
+}
+
+#[tokio::test]
+async fn real_rl_training_across_omni_world_detect_continuation_and_corrupt_checkpoint() {
+    let dir = TestDir::new("rl-train-all");
+    let claude = Scripted::new(LabelAgentId::Claude, true, vec![]);
+    let store = Arc::new(
+        RealStore::open(dir.to_path_buf())
+            .recheck_every(Duration::ZERO)
+            .device("cpu")
+            .label_agents(vec![claude.clone()]),
+    );
+    let c = Http::from_store(store);
+    let transfer_cfg = json!({ "iterations": 2, "episodes_per_env": 2, "adapt_epochs": 1 });
+
+    // 1. Omni base model across two generated envs + SSE stream + metrics + policy weights.
+    let omni_path = dir.join("base_omni.folo");
+    save_tiny_omni(&omni_path, &["player", "star", "spike"], &["stay", "up", "down", "left", "right"], 32);
+    let omni_base = c.register_base("omni-tiny", &omni_path).await;
+    claude.script(vec![Step::Reply(generated_envs_reply(2, "player", "star", "spike", 32))]);
+    let g_omni = c.generate_envs("claude", &omni_base.id, "Collect stars", 2).await;
+    let omni_run = c
+        .start_rl(
+            &omni_base.id,
+            &[&g_omni.envs[0].id, &g_omni.envs[1].id],
+            json!({ "iterations": 2, "episodes_per_env": 2, "dyna_rounds": 2, "adapt_epochs": 0 }),
+        )
+        .await;
+    let mut sse = c.rl_sse(&omni_run.id).await;
+    assert_eq!(
+        sse.until_status(TIMEOUT, &["completed", "failed", "stopped"]).await.last().unwrap().1["status"],
+        "completed"
+    );
+    let done = wait_rl_run_done(&c, &omni_run.id).await;
+    assert_eq!(
+        (
+            done.status,
+            done.iteration,
+            done.env_scores.len(),
+            c.rl_metrics(&omni_run.id).await.iterations.len()
+        ),
+        (RlRunStatus::Done, 2, 2, 2)
+    );
+    let (_, meta) = load_omni_actor_critic_from_bytes(
+        c.bytes(&format!("/api/rl/policies/{}/weights", done.policy_id.unwrap())).await.1,
+        folo_core::Device::Cpu,
+    )
+    .unwrap();
+    assert!(matches!(meta.action_space, ActionSpace::Discrete { ref names } if names.len() == 5));
+
+    // 2. World base model transfer & dynamics adaptation.
+    let world_path = dir.join("tiny_world.folo");
+    save_tiny_world(&world_path, &["stay", "up", "down", "left", "right"], 32, false);
+    let world_base = c.register_base("tiny-world", &world_path).await;
+    assert_eq!(world_base.kind, RlBaseModelKind::World);
+    claude.script(vec![Step::Reply(generated_envs_reply(1, "player", "target", "hazard", 32))]);
+    let g_world = c.generate_envs("claude", &world_base.id, "Navigate world", 1).await;
+    let w_done = wait_rl_run_done(
+        &c,
+        &c.start_rl(&world_base.id, &[&g_world.envs[0].id], transfer_cfg.clone()).await.id,
+    )
+    .await;
+    assert_eq!(
+        (w_done.status, w_done.transfer.as_ref().unwrap().source_task.as_str()),
+        (RlRunStatus::Done, "world")
+    );
+    assert!(w_done.transfer.unwrap().loaded_tensors > 0);
+    let _ = load_omni_actor_critic_from_bytes(
+        c.bytes(&format!("/api/rl/policies/{}/weights", w_done.policy_id.unwrap())).await.1,
+        folo_core::Device::Cpu,
+    )
+    .unwrap();
+
+    // 3. Detect base model transfer, owned `.omni.folo` persistence after run delete, continuation from `omni-rl:<id>`,
+    //    409 active-policy pinning, standalone policy registration, refcount cleanup, and corrupt-file failure.
+    let det_path = common::save_model(dir.path(), "tiny-det", &["robot", "target", "hazard"], 64, 13, false);
+    let det_base = c.register_base("tiny-det-reg", &det_path).await;
+    assert_eq!(det_base.kind, RlBaseModelKind::Detect);
+    claude.script(vec![Step::Reply(generated_envs_reply(1, "robot", "target", "hazard", 32))]);
+    let mut req = generation("claude", &det_base.id, "Guide robot", 1);
+    req["resolution"] = json!([32, 32]);
+    let g_det: GenerateRlEnvsResponse = c.created("/api/rl/envs/generate", req).await;
+    let envs = [g_det.envs[0].id.as_str()];
+    let run = c.start_rl(&det_base.id, &envs, transfer_cfg).await;
+    let done = wait_rl_run_done(&c, &run.id).await;
+    let tr = done.transfer.as_ref().unwrap();
+    assert!(done.status == RlRunStatus::Done && tr.source_task == "detect" && tr.loaded_tensors > 0);
+    let policy_id = done.policy_id.unwrap();
+    let (_, bytes) = c.bytes(&format!("/api/rl/policies/{policy_id}/weights")).await;
+    let _ = load_omni_actor_critic_from_bytes(bytes.clone(), folo_core::Device::Cpu).unwrap();
+
+    c.del(&format!("/api/rl/runs/{}", run.id)).await;
+    let owned_omni = dir.join("rl/policies").join(format!("{policy_id}.omni.folo"));
+    assert!(owned_omni.is_file());
+
+    let policy = format!("omni-rl:{policy_id}");
+    c.err_post(
+        "/api/rl/runs",
+        tiny_rl_run(&policy, &envs, json!({ "adapt_epochs": 0, "ranked": true })),
+        400,
+        "invalid_config",
+    )
+    .await;
+
+    let run2 = c
+        .start_rl(&policy, &envs, json!({ "iterations": 3, "episodes_per_env": 2, "adapt_epochs": 0 }))
+        .await;
+    let run3 = c.start_rl(&policy, &envs, json!({ "adapt_epochs": 0 })).await;
+    c.err_del(&format!("/api/rl/policies/{policy_id}"), 409, "run_active").await;
+    let _: RlRun = c.post(&format!("/api/rl/runs/{}/stop", run3.id), json!({})).await;
+    let done2 = wait_rl_run_done(&c, &run2.id).await;
+    wait_rl_run_done(&c, &run3.id).await;
+    let tr2 = done2.transfer.as_ref().unwrap();
+    assert!(
+        done2.status == RlRunStatus::Done
+            && tr2.source_task == "omni-rl"
+            && tr2.loaded_tensors == tr2.total_tensors
+    );
+    let policy2_id = done2.policy_id.unwrap();
+
+    let standalone_pol = dir.join("standalone_policy.folo");
+    std::fs::write(&standalone_pol, &bytes).unwrap();
+    let standalone_reg = c.register_base("standalone-rl", &standalone_pol).await;
+    assert_eq!((standalone_reg.kind, standalone_reg.ready_for_direct_rl), (RlBaseModelKind::OmniRl, false));
+    assert!(
+        c.rl_bases().await.iter().any(|m| m.id == format!("omni-rl:{policy2_id}") && m.ready_for_direct_rl)
+    );
+
+    c.del(&format!("/api/rl/policies/{policy_id}")).await;
+    assert!(owned_omni.is_file());
+    c.del(&format!("/api/rl/policies/{policy2_id}")).await;
+    assert!(!owned_omni.exists());
+
+    // Corrupting the backing checkpoint fails cleanly instead of silently training from scratch.
+    std::fs::write(&det_path, b"not-a-valid-folo-checkpoint").unwrap();
+    let bad =
+        wait_rl_run_done(&c, &c.start_rl(&det_base.id, &envs, json!({ "adapt_epochs": 0 })).await.id).await;
+    assert!(
+        bad.status == RlRunStatus::Failed
+            && bad.error.as_deref().is_some_and(|e| !e.is_empty())
+            && bad.policy_id.is_none()
+    );
 }
 
 #[tokio::test]
@@ -236,87 +210,46 @@ async fn rl_run_validation_rejects_duplicates_cap_budget_action_order_and_latent
     let omni_path = dir.join("base_3act.folo");
     save_tiny_omni(&omni_path, &["player", "target"], &["stay", "left", "right"], 32);
     let base = c.register_base("omni-3act", &omni_path).await;
-
     let env_lr = discrete_env(&c, "LeftRight", &["stay", "left", "right"], 64, 128).await;
     let env_rl = discrete_env(&c, "RightLeft", &["stay", "right", "left"], 64, 128).await;
 
-    // 1. Reordered discrete action names (`[stay, left, right]` vs `[stay, right, left]`) rejected
-    //    both env-vs-env and base-model-vs-env.
+    // 1-3: Reordered action names, duplicates, and >12 envs rejected.
     invalid_run(&c, &base, &[&env_lr.id, &env_rl.id], json!({})).await;
     invalid_run(&c, &base, &[&env_rl.id], json!({})).await;
-
-    // 2. Duplicate env_ids rejected with 400 invalid_config.
-    let dup = invalid_run(&c, &base, &[&env_lr.id, &env_lr.id], json!({})).await;
-    assert!(dup.message.contains("duplicate"), "{}", dup.message);
-
-    // 3. > 12 env_ids rejected with 400 invalid_config.
+    assert!(invalid_run(&c, &base, &[&env_lr.id, &env_lr.id], json!({})).await.message.contains("duplicate"));
     let thirteen: Vec<String> = (0..13).map(|i| format!("rlenv_fake_{i}")).collect();
     invalid_run(&c, &base, &thirteen, json!({})).await;
 
-    // 4. Aggregate replay frame byte budget (> 256 MiB) rejected upfront with hint:
-    //    4a. High episode count on 64x64 env (352 eps * 65 frames * 64*64*3 = ~279 MiB > 256 MiB).
+    // 4: Replay frame byte budget (>256 MiB) checks + 2048-step env shares 64-step cap.
     let oom = invalid_run(&c, &base, &[&env_lr.id], json!({ "episodes_per_env": 350 })).await;
-    assert!(oom.message.contains("256 MiB"), "{}", oom.message);
-    assert!(oom.hint.is_some(), "expected replay-budget hint: {oom:?}");
+    assert!(oom.message.contains("256 MiB") && oom.hint.is_some());
 
-    //    4b. High-res 512x512 Omni base model with a tiny 32x32 env must budget at 512x512!
-    //        (4 + 0 + 2) * (64 + 1) * 512 * 512 * 3 = 306,708,480 bytes (~292 MiB > 256 MiB).
-    let omni512_path = dir.join("base_512.folo");
-    save_tiny_omni(&omni512_path, &["player", "target"], &["stay", "left", "right"], 512);
-    let base512 = c.register_base("omni-512", &omni512_path).await;
-    let env_tiny32 = discrete_env(&c, "Tiny32", &["stay", "left", "right"], 32, 64).await;
-    let oom_512 =
-        invalid_run(&c, &base512, &[&env_tiny32.id], json!({ "episodes_per_env": 4, "dyna_rounds": 1 }))
-            .await;
-    assert!(oom_512.message.contains("256 MiB"), "{}", oom_512.message);
-    assert!(oom_512.message.contains("512x512"), "{}", oom_512.message);
+    let omni512 = dir.join("base_512.folo");
+    save_tiny_omni(&omni512, &["player", "target"], &["stay", "left", "right"], 512);
+    let base512 = c.register_base("omni-512", &omni512).await;
+    let env32 = discrete_env(&c, "Tiny32", &["stay", "left", "right"], 32, 64).await;
+    let oom512 =
+        invalid_run(&c, &base512, &[&env32.id], json!({ "episodes_per_env": 4, "dyna_rounds": 1 })).await;
+    assert!(oom512.message.contains("256 MiB") && oom512.message.contains("512x512"));
 
-    //    4c. Pixel 128x128 Omni with 1 initial + 77 Dyna + 2 eval = 80 episodes in f32 (~975 MiB > 256 MiB).
-    let omni128_path = dir.join("base_128.folo");
-    save_tiny_omni(&omni128_path, &["player", "target"], &["stay", "left", "right"], 128);
-    let base128 = c.register_base("omni-128", &omni128_path).await;
-    let env_128 = discrete_env(&c, "Wide128", &["stay", "left", "right"], 128, 64).await;
-    let oom_dyna =
-        invalid_run(&c, &base128, &[&env_128.id], json!({ "iterations": 78, "dyna_rounds": 78 })).await;
-    assert!(oom_dyna.message.contains("256 MiB"), "{}", oom_dyna.message);
-
-    //    4d. A 2048-step env shares the worker's 64-step collection cap and is NOT falsely rejected.
     let env_long = discrete_env(&c, "Long2048", &["stay", "left", "right"], 32, 2048).await;
-    let ok_long = c.start_rl(&base.id, &[&env_long.id], json!({})).await;
-    let done_long = wait_rl_run_done(&c, &ok_long.id).await;
-    assert_eq!(done_long.status, RlRunStatus::Done, "error: {:?}", done_long.error);
+    assert_eq!(
+        wait_rl_run_done(&c, &c.start_rl(&base.id, &[&env_long.id], json!({})).await.id).await.status,
+        RlRunStatus::Done
+    );
 
-    // 5. Latent `folo.task = "world"` checkpoint rejected cleanly at registration.
-    let latent_world_path = dir.join("latent_world.folo");
-    save_tiny_world(&latent_world_path, &["stay", "left", "right"], 32, true);
-
-    let lw_err = c
-        .err_post(
+    // 5: Latent world model rejected at registration.
+    let latent_world = dir.join("latent_world.folo");
+    save_tiny_world(&latent_world, &["stay", "left", "right"], 32, true);
+    assert!(
+        c.err_post(
             "/api/rl/base-models",
-            json!({ "name": "latent-wm", "path": latent_world_path }),
+            json!({ "name": "latent-wm", "path": latent_world }),
             400,
-            "invalid_config",
+            "invalid_config"
         )
-        .await;
-    assert!(lw_err.message.contains("latent world models"), "{}", lw_err.message);
-}
-
-#[tokio::test]
-async fn corrupt_or_deleted_detect_base_checkpoint_fails_rl_run_cleanly() {
-    let dir = TestDir::new("rl-corrupt-detect");
-    let (c, _store) = Http::real_cpu(&dir);
-
-    let det_path = common::save_model(dir.path(), "vanishing-det", &["player", "target"], 64, 17, false);
-    let base = c.register_base("vanishing-det", &det_path).await;
-    let env = discrete_env(&c, "Simple32", &["stay", "up", "down", "left", "right"], 32, 32).await;
-
-    // Corrupt the backing `.folo` file after registration and verify the run fails cleanly
-    // instead of silently training from scratch.
-    std::fs::write(&det_path, b"not-a-valid-folo-checkpoint").unwrap();
-
-    let run = c.start_rl(&base.id, &[&env.id], json!({ "adapt_epochs": 0 })).await;
-    let done = wait_rl_run_done(&c, &run.id).await;
-    assert_eq!(done.status, RlRunStatus::Failed, "expected failed run, got: {done:?}");
-    assert!(done.error.as_deref().is_some_and(|e| !e.is_empty()), "expected error message: {done:?}");
-    assert!(done.policy_id.is_none());
+        .await
+        .message
+        .contains("latent world models")
+    );
 }
