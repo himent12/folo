@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::cpu::test_support::{
-    assert_same_slice, assert_tensor_bits_eq, assert_tensor_same, hash_data, tensor_bits, to_f32,
-    while_writing, with_poison_uninit, with_threads,
+    assert_same_slice, assert_tensor_bits_eq, assert_tensor_same, hash_data, sparse_tensor, tensor_bits,
+    to_f32, while_writing, with_poison_uninit, with_threads,
 };
 use crate::{no_grad, rng::Rng};
 
@@ -188,6 +188,43 @@ fn strided_and_aliased_inputs_match_contiguous_copies() -> Result<()> {
                 assert_tensor_bits_eq(&got.1.unwrap(), want.1.as_ref().unwrap(), "strided lse");
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn extreme_logits_and_non_finite_rows_stay_in_their_lane() -> Result<()> {
+    let mut rng = Rng::seed(75134);
+    let (nan, inf) = (f32::from_bits(0x7fc0_1234), f32::INFINITY);
+    let rows = [-0.0, nan, 1e20, -1e20, inf, -inf, 1e-40, f32::MIN_POSITIVE];
+    for (nq, nkv, d, causal) in [
+        (64, 64, 16, None),
+        (13, 19, 12, None),
+        (13, 19, 20, Some(3)),
+        (8, 8, 64, Some(0)),
+        (9, 9, 7, Some(0)),
+    ] {
+        // Query `r` is `rows[r]` along the first feature, and later queries are zero.
+        let entries: Vec<_> = rows.iter().take(nq).enumerate().map(|(r, &x)| (r * d, x)).collect();
+        let q = sparse_tensor([1, 1, nq, d], &entries);
+        let k = Tensor::randn([1, 1, nkv, d], 0., 0.5, &mut rng);
+        let mut v = to_f32(&Tensor::randn([1, 1, nkv, d], 0., 0.5, &mut rng));
+        if causal.is_some() {
+            (v[(nkv - 1) * d], v[(nkv - 1) * d + 1]) = (nan, inf);
+        }
+        let v = Tensor::from_vec(v, [1, 1, nkv, d])?;
+        let p = params(1.0, causal, false);
+        let want = reference([&q, &k, &v], None, p);
+        for simd in [false, has_simd()] {
+            let ctx = format!("{nq}x{nkv}x{d} {causal:?} simd={simd}");
+            let (y, lse) = forward_impl([&q, &k, &v], p, simd)?;
+            assert_near(&to_f32(&y), &want.y, 1e-6, &ctx);
+            assert_near(&to_f32(&lse.unwrap()), &want.lse, 1e-6, &ctx);
+        }
+        // Only NaN and infinite queries, and rows that see the poisoned last value, are NaN.
+        let finite = want.y.chunks(d).map(|row| row.iter().all(|x| x.is_finite())).collect::<Vec<_>>();
+        let sees_last = |r: usize| causal.is_some_and(|past| past + r + 1 >= nkv);
+        assert!(finite.iter().enumerate().all(|(r, &ok)| ok != ([1, 4, 5].contains(&r) || sees_last(r))));
     }
     Ok(())
 }
