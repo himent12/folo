@@ -46,43 +46,17 @@ pub_structs! {
 }
 
 impl ImageDiagnostics {
-    /// Total detection errors on this image (`fp + fn_count`).
-    #[inline]
-    pub fn total_errors(&self) -> u32 {
-        self.fp.saturating_add(self.fn_count)
-    }
-
-    /// Per-image precision (`1.0` when `tp + fp == 0 && fn_count == 0`, else `0.0`).
-    #[inline]
-    pub fn precision(&self) -> f32 {
-        ratio_or_unit(self.tp, self.tp as u64 + self.fp as u64, self.fn_count == 0)
-    }
-
-    /// Per-image recall (`1.0` when `num_truths == 0 && fp == 0`, else `0.0`).
-    #[inline]
-    pub fn recall(&self) -> f32 {
-        ratio_or_unit(self.tp, self.num_truths as u64, self.fp == 0)
-    }
+    crate::short_fns!(
+        #[inline] pub fn total_errors(&self) -> u32 => self.fp.saturating_add(self.fn_count) => "Total detection errors on this image (`fp + fn_count`).";
+        #[inline] pub fn precision(&self) -> f32 => ratio_or_unit(self.tp, self.tp as u64 + self.fp as u64, self.fn_count == 0) => "Per-image precision (`1.0` when `tp + fp == 0 && fn_count == 0`, else `0.0`).";
+        #[inline] pub fn recall(&self) -> f32 => ratio_or_unit(self.tp, self.num_truths as u64, self.fp == 0) => "Per-image recall (`1.0` when `num_truths == 0 && fp == 0`, else `0.0`).";
+    );
 }
 
-#[inline]
-fn ratio_or_unit(num: u32, denom: u64, empty_ok: bool) -> f32 {
-    if denom > 0 {
-        (num as f64 / denom as f64) as f32
-    } else if empty_ok {
-        1.0
-    } else {
-        0.0
-    }
-}
-
-#[inline]
-pub(crate) fn normalize_diag_thresholds(conf: f32, tp_iou: f32, bg_iou: f32) -> (f32, f32, f32) {
-    let conf = if conf.is_finite() { conf } else { 0.25 };
-    let tp_iou = if tp_iou.is_finite() { tp_iou.clamp(0.0, 1.0) } else { 0.50 };
-    let bg_iou = if bg_iou.is_finite() { bg_iou.clamp(0.0, tp_iou) } else { 0.10f32.min(tp_iou) };
-    (conf, tp_iou, bg_iou)
-}
+crate::short_fns!(
+    #[inline] fn ratio_or_unit(num: u32, denom: u64, empty_ok: bool) -> f32 => if denom > 0 { (num as f64 / denom as f64) as f32 } else if empty_ok { 1.0 } else { 0.0 };
+    #[inline] pub(crate) fn normalize_diag_thresholds(conf: f32, tp_iou: f32, bg_iou: f32) -> (f32, f32, f32) => { let conf = if conf.is_finite() { conf } else { 0.25 }; let tp_iou = if tp_iou.is_finite() { tp_iou.clamp(0.0, 1.0) } else { 0.50 }; let bg_iou = if bg_iou.is_finite() { bg_iou.clamp(0.0, tp_iou) } else { 0.10f32.min(tp_iou) }; (conf, tp_iou, bg_iou) };
+);
 
 /// Diagnose one image's predictions against its ground-truth boxes into conservation-preserving buckets.
 #[allow(clippy::too_many_arguments)]

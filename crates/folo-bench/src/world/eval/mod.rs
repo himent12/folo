@@ -29,15 +29,10 @@ pub(crate) struct OptionConsistency {
 }
 
 impl OptionConsistency {
-    #[inline]
-    pub(crate) fn record(&mut self, is_some: bool) {
-        *(if is_some { &mut self.seen_some } else { &mut self.seen_none }) = true;
-    }
-
-    #[inline]
-    pub(crate) fn check(&self, msg: &str) -> std::result::Result<(), String> {
-        if self.seen_some && self.seen_none { Err(msg.to_owned()) } else { Ok(()) }
-    }
+    crate::short_fns!(
+        #[inline] pub(crate) fn record(&mut self, is_some: bool) => { *(if is_some { &mut self.seen_some } else { &mut self.seen_none }) = true; };
+        #[inline] pub(crate) fn check(&self, msg: &str) -> std::result::Result<(), String> => if self.seen_some && self.seen_none { Err(msg.to_owned()) } else { Ok(()) };
+    );
 }
 
 use super::config::WorldBenchConfig;
@@ -45,17 +40,9 @@ use super::report::{WorldBenchReport, WorldEnvReport, clean_f64};
 use super::{Result, WorldBenchError, WorldEntry, WorldStepPrediction};
 
 impl WorldBenchConfig {
-    fn episode_spec<'a>(&'a self, env_name: &'a str, env_tag: u64) -> EpisodeSpec<'a> {
-        EpisodeSpec {
-            env_name,
-            env_tag,
-            context_len: self.context_len as usize,
-            resolution: self.resolution,
-            seed: self.seed,
-            policy: &self.policy,
-            continuous: self.continuous,
-        }
-    }
+    crate::short_fns!(
+        fn episode_spec<'a>(&'a self, env_name: &'a str, env_tag: u64) -> EpisodeSpec<'a> => EpisodeSpec { env_name, env_tag, context_len: self.context_len as usize, resolution: self.resolution, seed: self.seed, policy: &self.policy, continuous: self.continuous, };
+    );
 }
 
 /// Inputs shared by a suite's rollout, counterfactual and planning probes.
@@ -241,22 +228,9 @@ pub fn evaluate_world_suite<E: WorldEntry + ?Sized>(
     WorldBenchReport::new(entry.name().to_string(), normalized_cfg, env_reports)
 }
 
-/// Evaluates `entry` on a single built-in environment (`"arena"`, `"breakout"`, or `"drive"`).
-pub fn evaluate_world_entry<E: WorldEntry + ?Sized>(
-    env_name: &str,
-    cfg: &WorldBenchConfig,
-    entry: &mut E,
-) -> Result<WorldEnvReport> {
-    let canonical = cfg.validate_for_single_env(env_name)?;
-    let (report, _, _) = evaluate_world_entry_inner(&canonical, cfg, entry)?;
-    crate::ensure!(
-        report.is_finite(),
-        WorldBenchError::Entry(format!(
-            "world environment report for {canonical:?} contains a non-finite float"
-        )),
-    );
-    Ok(report)
-}
+crate::short_fns!(
+    pub fn evaluate_world_entry<E: WorldEntry + ?Sized>(env_name: &str, cfg: &WorldBenchConfig, entry: &mut E,) -> Result<WorldEnvReport> => { let canonical = cfg.validate_for_single_env(env_name)?; let (report, _, _) = evaluate_world_entry_inner(&canonical, cfg, entry)?; crate::ensure!(report.is_finite(), WorldBenchError::Entry(format!("world environment report for {canonical:?} contains a non-finite float")),); Ok(report) } => "Evaluates `entry` on a single built-in environment (`\"arena\"`, `\"breakout\"`, or `\"drive\"`).";
+);
 
 fn evaluate_world_entry_inner<E: WorldEntry + ?Sized>(
     env_name: &str,
@@ -308,23 +282,9 @@ pub(crate) fn validate_frame_and_reward(
     Ok(())
 }
 
-pub(super) fn validate_prediction(pred: &WorldStepPrediction, resolution: [u32; 2]) -> Result<()> {
-    validate_frame_and_reward(Some(&pred.frame), pred.reward, resolution).map_err(WorldBenchError::Entry)
-}
-
-pub(crate) fn report_psnr(mse: f64) -> f64 {
-    clean_f64(folo_data::world::metrics::capped_psnr(mse))
-}
-
-pub(crate) fn env_domain_tag(env_name: &str) -> u64 {
-    match env_name {
-        "arena" => 0xA8E4_A000,
-        "breakout" => 0xB8EA_0000,
-        "drive" => 0xD817_E000,
-        other => crate::pixels::fnv1a_64(other.as_bytes()),
-    }
-}
-
-pub(super) fn env_err(err: folo_data::DataError) -> WorldBenchError {
-    WorldBenchError::Env(err.to_string())
-}
+crate::short_fns!(
+    pub(super) fn validate_prediction(pred: &WorldStepPrediction, resolution: [u32; 2]) -> Result<()> => validate_frame_and_reward(Some(&pred.frame), pred.reward, resolution).map_err(WorldBenchError::Entry);
+    pub(crate) fn report_psnr(mse: f64) -> f64 => clean_f64(folo_data::world::metrics::capped_psnr(mse));
+    pub(crate) fn env_domain_tag(env_name: &str) -> u64 => match env_name { "arena" => 0xA8E4_A000, "breakout" => 0xB8EA_0000, "drive" => 0xD817_E000, other => crate::pixels::fnv1a_64(other.as_bytes()), };
+    pub(super) fn env_err(err: folo_data::DataError) -> WorldBenchError => WorldBenchError::Env(err.to_string());
+);

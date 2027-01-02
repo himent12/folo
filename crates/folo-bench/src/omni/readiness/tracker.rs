@@ -77,14 +77,9 @@ impl KalmanAxis {
             (p00 + 2.0 * d * p01 + d * d * p11 + pos_q, d * p01 + d * d * p11, d * d * p11 + vel_q);
     }
 
-    #[inline]
-    fn update(&mut self, meas: f64, meas_r: f64) {
-        let (innov, s) = (meas - self.x, (self.p00 + meas_r).max(1e-9));
-        let (k0, k1, p00_old, p01_old) = (self.p00 / s, self.p01 / s, self.p00, self.p01);
-        (self.x, self.v) = (self.x + k0 * innov, self.v + k1 * innov);
-        (self.p00, self.p01, self.p11) =
-            (((1.0 - k0) * p00_old).max(1e-9), (1.0 - k0) * p01_old, (self.p11 - k1 * p01_old).max(1e-9));
-    }
+    crate::short_fns!(
+        #[inline] fn update(&mut self, meas: f64, meas_r: f64) => { let (innov, s) = (meas - self.x, (self.p00 + meas_r).max(1e-9)); let (k0, k1, p00_old, p01_old) = (self.p00 / s, self.p01 / s, self.p00, self.p01); (self.x, self.v) = (self.x + k0 * innov, self.v + k1 * innov); (self.p00, self.p01, self.p11) = (((1.0 - k0) * p00_old).max(1e-9), (1.0 - k0) * p01_old, (self.p11 - k1 * p01_old).max(1e-9)); };
+    );
 }
 
 #[derive(Clone, Debug)]
@@ -98,20 +93,10 @@ struct KalmanTrack {
 }
 
 impl KalmanTrack {
-    fn cxcywh(det: &Detection) -> [f64; 4] {
-        let c = det.bbox.to_cxcywh();
-        [c.cx as f64, c.cy as f64, (c.w as f64).max(1.0), (c.h as f64).max(1.0)]
-    }
-
-    fn from_detection(id: u64, det: &Detection) -> Self {
-        Self {
-            id,
-            class: det.class,
-            score: det.score.clamp(0.0, 1.0),
-            time_since_update: 0,
-            axes: Self::cxcywh(det).map(KalmanAxis::new),
-        }
-    }
+    crate::short_fns!(
+        fn cxcywh(det: &Detection) -> [f64; 4] => { let c = det.bbox.to_cxcywh(); [c.cx as f64, c.cy as f64, (c.w as f64).max(1.0), (c.h as f64).max(1.0)] };
+        fn from_detection(id: u64, det: &Detection) -> Self => Self { id, class: det.class, score: det.score.clamp(0.0, 1.0), time_since_update: 0, axes: Self::cxcywh(det).map(KalmanAxis::new), };
+    );
 
     fn predict(&mut self, cfg: &KalmanTrackerConfig, frame_size: [u32; 2]) {
         for (i, ax) in self.axes.iter_mut().enumerate() {
@@ -175,34 +160,11 @@ crate::impl_named_default!(
 );
 
 impl DetectorKalmanTrackerEntry {
-    /// Wraps any [`OmniEntry`] detector inside the constant-velocity Kalman + greedy IoU tracker.
-    pub fn wrapping(name: impl Into<String>, detector: Box<dyn OmniEntry>) -> Self {
-        Self {
-            name: name.into(),
-            detector,
-            config: KalmanTrackerConfig::default(),
-            tracks: Vec::new(),
-            next_track_id: 0,
-            frame_size: [64, 64],
-        }
-    }
-
-    /// Replaces the tracker hyperparameters (sanitizing non-finite or out-of-range fields).
-    pub fn with_config(mut self, config: KalmanTrackerConfig) -> Self {
-        self.config = config.sanitized();
-        self
-    }
-
-    fn sanitize_input(det: &Detection, frame_size: [u32; 2]) -> Option<Detection> {
-        if !det.score.is_finite() {
-            return None;
-        }
-        Some(Detection {
-            bbox: clip_box(det.bbox, frame_size)?,
-            score: det.score.clamp(0.0, 1.0),
-            class: det.class,
-        })
-    }
+    crate::short_fns!(
+        pub fn wrapping(name: impl Into<String>, detector: Box<dyn OmniEntry>) -> Self => Self { name: name.into(), detector, config: KalmanTrackerConfig::default(), tracks: Vec::new(), next_track_id: 0, frame_size: [64, 64], } => "Wraps any [`OmniEntry`] detector inside the constant-velocity Kalman + greedy IoU tracker.";
+        pub fn with_config(mut self, config: KalmanTrackerConfig) -> Self => { self.config = config.sanitized(); self } => "Replaces the tracker hyperparameters (sanitizing non-finite or out-of-range fields).";
+        fn sanitize_input(det: &Detection, frame_size: [u32; 2]) -> Option<Detection> => { if !det.score.is_finite() { return None; } Some(Detection { bbox: clip_box(det.bbox, frame_size)?, score: det.score.clamp(0.0, 1.0), class: det.class, }) };
+    );
 
     fn step_tracks(&mut self, dets: &[Detection]) -> Vec<Detection> {
         let frame_size = self.frame_size;
@@ -245,15 +207,9 @@ impl DetectorKalmanTrackerEntry {
         self.emit_tracks()
     }
 
-    fn emit_tracks(&self) -> Vec<Detection> {
-        let mut out: Vec<(u64, Detection)> = self
-            .tracks
-            .iter()
-            .filter_map(|t| t.to_detection(self.frame_size, self.config.score_decay).map(|d| (t.id, d)))
-            .collect();
-        out.sort_by(|a, b| b.1.score.total_cmp(&a.1.score).then_with(|| a.0.cmp(&b.0)));
-        out.into_iter().map(|(_, d)| d).collect()
-    }
+    crate::short_fns!(
+        fn emit_tracks(&self) -> Vec<Detection> => { let mut out: Vec<(u64, Detection)> = self.tracks.iter().filter_map(|t| t.to_detection(self.frame_size, self.config.score_decay).map(|d| (t.id, d))).collect(); out.sort_by(|a, b| b.1.score.total_cmp(&a.1.score).then_with(|| a.0.cmp(&b.0))); out.into_iter().map(|(_, d)| d).collect() };
+    );
 }
 
 impl OmniEntry for DetectorKalmanTrackerEntry {
@@ -278,18 +234,9 @@ impl OmniEntry for DetectorKalmanTrackerEntry {
         Ok(())
     }
 
-    fn fork(&self) -> Option<Box<dyn OmniEntry>> {
-        self.detector.fork().map(|detector| {
-            Box::new(Self {
-                name: self.name.clone(),
-                detector,
-                config: self.config,
-                tracks: self.tracks.clone(),
-                next_track_id: self.next_track_id,
-                frame_size: self.frame_size,
-            }) as Box<dyn OmniEntry>
-        })
-    }
+    crate::short_fns!(
+        fn fork(&self) -> Option<Box<dyn OmniEntry>> => self.detector.fork().map(|detector| { Box::new(Self { name: self.name.clone(), detector, config: self.config, tracks: self.tracks.clone(), next_track_id: self.next_track_id, frame_size: self.frame_size, }) as Box<dyn OmniEntry> });
+    );
 }
 
 #[cfg(test)]

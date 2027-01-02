@@ -25,19 +25,8 @@ impl ConvNeXtSpec {
     pub const CONVNEXT_B: Self =
         Self { name: "convnext_b", dims: [128, 256, 512, 1024], depths: [3, 3, 27, 3] };
 
-    /// Look up a built-in ConvNeXt specification by config name.
-    pub fn from_name(name: &str) -> Option<Self> {
-        [Self::CONVNEXT_T, Self::CONVNEXT_S, Self::CONVNEXT_B].into_iter().find(|s| s.name == name)
-    }
-
-    /// Reject empty stages and zero widths.
-    pub fn validate(&self) -> Result<()> {
-        if self.dims.contains(&0) || self.depths.contains(&0) {
-            return Err(Error::Invalid(format!(
-                "ConvNeXtSpec: dims {:?} and depths {:?} must be positive",
-                self.dims, self.depths
-            )));
-        }
-        Ok(())
-    }
+    crate::short_fns!(
+        pub fn from_name(name: &str) -> Option<Self> => [Self::CONVNEXT_T, Self::CONVNEXT_S, Self::CONVNEXT_B].into_iter().find(|s| s.name == name) => "Look up a built-in ConvNeXt specification by config name.";
+        pub fn validate(&self) -> Result<()> => { if self.dims.contains(&0) || self.depths.contains(&0) { return Err(Error::Invalid(format!("ConvNeXtSpec: dims {:?} and depths {:?} must be positive", self.dims, self.depths))); } Ok(()) } => "Reject empty stages and zero widths.";
+    );
 }

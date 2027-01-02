@@ -110,34 +110,17 @@ impl AifiBlock {
         })
     }
 
-    /// Per-head dimension (`channels / heads`).
-    pub fn head_dim(&self) -> usize {
-        self.channels / self.heads
-    }
-
-    /// Return the cached analytical 2-D sinusoidal PE `[1, H·W, C]` in `dt` on `dev`.
-    pub(crate) fn cached_pe(&self, dev: Device, dt: DType, h: usize, w: usize) -> Result<Tensor> {
-        lru_get_or_insert(&self.pe_cache, (dev, dt, h, w), PE_CACHE_CAPACITY, || {
-            let data = build_2d_sincos_pe_vec(h, w, self.channels);
-            Ok(to_dtype_if_needed(Tensor::from_vec(data, [1, h * w, self.channels])?, dt)?.to_device(dev)?)
-        })
-    }
+    crate::short_fns!(
+        pub fn head_dim(&self) -> usize => self.channels / self.heads => "Per-head dimension (`channels / heads`).";
+        pub(crate) fn cached_pe(&self, dev: Device, dt: DType, h: usize, w: usize) -> Result<Tensor> => lru_get_or_insert(&self.pe_cache, (dev, dt, h, w), PE_CACHE_CAPACITY, || { let data = build_2d_sincos_pe_vec(h, w, self.channels); Ok(to_dtype_if_needed(Tensor::from_vec(data, [1, h * w, self.channels])?, dt)?.to_device(dev)?) }) => "Return the cached analytical 2-D sinusoidal PE `[1, H·W, C]` in `dt` on `dev`.";
+    );
 }
 
 impl Module for AifiBlock {
-    fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
-        f("gamma1", &self.gamma1, TensorKind::Parameter);
-        f("gamma2", &self.gamma2, TensorKind::Parameter);
-    }
-
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("norm1", &self.norm1);
-        f("qkv", &self.qkv);
-        f("proj", &self.proj);
-        f("norm2", &self.norm2);
-        f("ffn1", &self.ffn1);
-        f("ffn2", &self.ffn2);
-    }
+    crate::short_fns!(
+        fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) => { f("gamma1", &self.gamma1, TensorKind::Parameter); f("gamma2", &self.gamma2, TensorKind::Parameter); };
+        fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) => { f("norm1", &self.norm1); f("qkv", &self.qkv); f("proj", &self.proj); f("norm2", &self.norm2); f("ffn1", &self.ffn1); f("ffn2", &self.ffn2); };
+    );
 }
 
 impl Fuse for AifiBlock {

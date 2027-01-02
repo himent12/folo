@@ -4,19 +4,9 @@ use super::*;
 use crate::decode::make_anchors;
 use crate::fusion::{BoxFusion, ScoreRule};
 
-#[cfg(not(target_arch = "wasm32"))]
-fn fifo_join_read<T: Send + 'static>(
-    pool: &rayon::ThreadPool,
-    read: impl FnOnce() -> T + Send + 'static,
-    dst: Tensor,
-) -> T {
-    let (tx, rx) = std::sync::mpsc::channel();
-    pool.spawn(move || {
-        let (out, ()) = rayon::join(read, || dst.update_f32(|v| v.fill(1.)).unwrap());
-        tx.send(out).unwrap();
-    });
-    rx.recv_timeout(std::time::Duration::from_secs(10)).expect("blocked tensor writer")
-}
+crate::short_fns!(
+    #[cfg(not(target_arch = "wasm32"))] fn fifo_join_read<T: Send + 'static>(pool: &rayon::ThreadPool, read: impl FnOnce() -> T + Send + 'static, dst: Tensor,) -> T => { let (tx, rx) = std::sync::mpsc::channel(); pool.spawn(move || { let (out, ()) = rayon::join(read, || dst.update_f32(|v| v.fill(1.)).unwrap()); tx.send(out).unwrap(); }); rx.recv_timeout(std::time::Duration::from_secs(10)).expect("blocked tensor writer") };
+);
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]

@@ -93,22 +93,10 @@ impl ClassifyTrainer {
         })
     }
 
-    /// Trains on every batch of the next epoch and returns the mean loss.
-    pub fn train_epoch(&mut self, loader: &ClassifyLoader) -> Result<f32> {
-        let (mut sum, mut n) = (0.0f64, 0usize);
-        for batch in loader.epoch(self.fitter.epoch()) {
-            let batch = batch?;
-            sum += self.train_step(&batch)? as f64 * batch.labels.len() as f64;
-            n += batch.labels.len();
-        }
-        self.end_epoch()?;
-        Ok((sum / n.max(1) as f64) as f32)
-    }
-
-    /// Metrics of the averaged weights (or of the model itself without averaging).
-    pub fn validate(&self, loader: &ClassifyLoader) -> Result<ClassifyReport> {
-        self.with_averaged(|m| evaluate_classifier(m, loader))
-    }
+    crate::short_fns!(
+        pub fn train_epoch(&mut self, loader: &ClassifyLoader) -> Result<f32> => { let (mut sum, mut n) = (0.0f64, 0usize); for batch in loader.epoch(self.fitter.epoch()) { let batch = batch?; sum += self.train_step(&batch)? as f64 * batch.labels.len() as f64; n += batch.labels.len(); } self.end_epoch()?; Ok((sum / n.max(1) as f64) as f32) } => "Trains on every batch of the next epoch and returns the mean loss.";
+        pub fn validate(&self, loader: &ClassifyLoader) -> Result<ClassifyReport> => self.with_averaged(|m| evaluate_classifier(m, loader)) => "Metrics of the averaged weights (or of the model itself without averaging).";
+    );
 }
 
 /// Metrics of `model` on every batch of `loader`. The model must be in evaluation mode.

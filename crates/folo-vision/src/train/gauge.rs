@@ -20,34 +20,23 @@ const MAX_ALPHA: f32 = 4.0;
 /// `wgpu` limits.
 const MAX_GPU_DOWNLOAD_BYTES: usize = 16 * 1024 * 1024;
 
-/// Summary of [`apply_floor_gauge_norm`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct GaugeNormReport {
-    /// Total unfused bias-free `ConvBnAct` and `WsQARepConv3x3` layers visited.
-    pub layers_visited: usize,
-    /// Total layers that had at least one channel rescaled upward.
-    pub layers_rescaled: usize,
-    /// Output channels rescaled upward (`α_c > 1.0`).
-    pub channels_rescaled: usize,
-    /// Total output channels inspected.
-    pub total_channels: usize,
-    /// Unfused `WsQARepConv3x3` layers visited (included in `layers_visited`).
-    pub rep_layers_visited: usize,
-    /// Unfused `WsQARepConv3x3` layers with at least one channel rescaled upward (included in `layers_rescaled`).
-    pub rep_layers_rescaled: usize,
+crate::pub_structs! {
+    /// Summary of [`apply_floor_gauge_norm`].
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct GaugeNormReport {
+        pub layers_visited: usize => "Total unfused bias-free `ConvBnAct` and `WsQARepConv3x3` layers visited.",
+        pub layers_rescaled: usize => "Total layers that had at least one channel rescaled upward.",
+        pub channels_rescaled: usize => "Output channels rescaled upward (`α_c > 1.0`).",
+        pub total_channels: usize => "Total output channels inspected.",
+        pub rep_layers_visited: usize => "Unfused `WsQARepConv3x3` layers visited (included in `layers_visited`).",
+        pub rep_layers_rescaled: usize => "Unfused `WsQARepConv3x3` layers with at least one channel rescaled upward (included in `layers_rescaled`).",
+    }
 }
 
 impl GaugeNormReport {
-    fn record(&mut self, is_rep: bool, rescaled: usize, total: usize) {
-        self.layers_visited += 1;
-        self.layers_rescaled += usize::from(rescaled > 0);
-        self.channels_rescaled += rescaled;
-        self.total_channels += total;
-        if is_rep {
-            self.rep_layers_visited += 1;
-            self.rep_layers_rescaled += usize::from(rescaled > 0);
-        }
-    }
+    crate::short_fns!(
+        fn record(&mut self, is_rep: bool, rescaled: usize, total: usize) => { self.layers_visited += 1; self.layers_rescaled += usize::from(rescaled > 0); self.channels_rescaled += rescaled; self.total_channels += total; if is_rep { self.rep_layers_visited += 1; self.rep_layers_rescaled += usize::from(rescaled > 0); } };
+    );
 }
 
 struct WsQARepLayer {
@@ -69,43 +58,13 @@ enum GaugeLayer {
 }
 
 impl GaugeLayer {
-    fn is_rep(&self) -> bool {
-        matches!(self, Self::WsQARep(_))
-    }
-
-    fn tensor_count(&self) -> usize {
-        match self {
-            Self::ConvBn { .. } => 3,
-            Self::WsQARep(r) => 6 + usize::from(r.gamma_id.is_some()),
-        }
-    }
-
-    fn push_tensors<'a>(&'a self, out: &mut Vec<&'a Tensor>) {
-        match self {
-            Self::ConvBn { weight, running_mean, running_var, .. } => {
-                out.extend([weight, running_mean, running_var]);
-            }
-            Self::WsQARep(r) => {
-                out.extend([&r.w3x3, &r.w1x3, &r.w3x1, &r.w1x1]);
-                out.extend(r.gamma_id.as_ref());
-                out.extend([&r.running_mean, &r.running_var]);
-            }
-        }
-    }
-
-    fn uniform_gpu_device(&self) -> Option<Device> {
-        let mut refs = Vec::with_capacity(self.tensor_count());
-        self.push_tensors(&mut refs);
-        let dev = refs.first()?.device();
-        (!dev.is_cpu() && refs.iter().all(|t| t.device() == dev) && folo_gpu::context_for(dev).is_some())
-            .then_some(dev)
-    }
-
-    fn total_bytes(&self) -> usize {
-        let mut refs = Vec::with_capacity(self.tensor_count());
-        self.push_tensors(&mut refs);
-        refs.iter().map(|t| t.numel().saturating_mul(std::mem::size_of::<f32>())).sum()
-    }
+    crate::short_fns!(
+        fn is_rep(&self) -> bool => matches!(self, Self::WsQARep(_));
+        fn tensor_count(&self) -> usize => match self { Self::ConvBn { .. } => 3, Self::WsQARep(r) => 6 + usize::from(r.gamma_id.is_some()), };
+        fn push_tensors<'a>(&'a self, out: &mut Vec<&'a Tensor>) => match self { Self::ConvBn { weight, running_mean, running_var, .. } => { out.extend([weight, running_mean, running_var]); } Self::WsQARep(r) => { out.extend([&r.w3x3, &r.w1x3, &r.w3x1, &r.w1x1]); out.extend(r.gamma_id.as_ref()); out.extend([&r.running_mean, &r.running_var]); } };
+        fn uniform_gpu_device(&self) -> Option<Device> => { let mut refs = Vec::with_capacity(self.tensor_count()); self.push_tensors(&mut refs); let dev = refs.first()?.device(); (!dev.is_cpu() && refs.iter().all(|t| t.device() == dev) && folo_gpu::context_for(dev).is_some()).then_some(dev) };
+        fn total_bytes(&self) -> usize => { let mut refs = Vec::with_capacity(self.tensor_count()); self.push_tensors(&mut refs); refs.iter().map(|t| t.numel().saturating_mul(std::mem::size_of::<f32>())).sum() };
+    );
 }
 
 /// Apply exact function-preserving Floor Conv+BN Gauge Normalization in place to every unfused, bias-free
@@ -216,12 +175,9 @@ fn flush_gpu_batch(dev: Device, batch: &mut Vec<GaugeLayer>, report: &mut GaugeN
     Ok(())
 }
 
-fn apply_layer_direct(layer: &GaugeLayer) -> Result<(usize, usize)> {
-    let mut refs = Vec::with_capacity(layer.tensor_count());
-    layer.push_tensors(&mut refs);
-    let mut iter = refs.into_iter();
-    apply_layer_with(layer, &mut || Ok(iter.next().expect("layer tensor").to_vec::<f32>()?))
-}
+crate::short_fns!(
+    fn apply_layer_direct(layer: &GaugeLayer) -> Result<(usize, usize)> => { let mut refs = Vec::with_capacity(layer.tensor_count()); layer.push_tensors(&mut refs); let mut iter = refs.into_iter(); apply_layer_with(layer, &mut || Ok(iter.next().expect("layer tensor").to_vec::<f32>()?)) };
+);
 
 fn apply_layer_with(
     layer: &GaugeLayer,
@@ -239,30 +195,11 @@ fn apply_layer_with(
     }
 }
 
-#[inline]
-fn channel_alpha(norm: f32) -> Option<f32> {
-    if !(norm > MIN_LIVE_NORM && norm < GAUGE_TARGET_NORM) {
-        return None;
-    }
-    let alpha = (GAUGE_TARGET_NORM / norm).clamp(1.0, MAX_ALPHA);
-    (alpha > 1.0).then_some(alpha)
-}
-
-#[inline]
-fn try_rescale_bn_channel(mu: f32, var: f32, alpha: f32, eps: f32) -> Option<(f32, f32)> {
-    if !mu.is_finite() || !var.is_finite() || var < 0.0 || !eps.is_finite() {
-        return None;
-    }
-    let (new_mu, a2) = (mu * alpha, f64::from(alpha) * f64::from(alpha));
-    let new_var = (a2 * (f64::from(var) + f64::from(eps)) - f64::from(eps)) as f32;
-    (new_mu.is_finite() && new_var.is_finite()).then(|| (new_mu, new_var.max(0.0)))
-}
-
-fn write_back_f32(dst: &Tensor, data: Vec<f32>) -> Result<()> {
-    let src = Tensor::from_vec(data, dst.shape())?.to_device(dst.device())?;
-    dst.copy_from(&src)?;
-    Ok(())
-}
+crate::short_fns!(
+    #[inline] fn channel_alpha(norm: f32) -> Option<f32> => { if !(norm > MIN_LIVE_NORM && norm < GAUGE_TARGET_NORM) { return None; } let alpha = (GAUGE_TARGET_NORM / norm).clamp(1.0, MAX_ALPHA); (alpha > 1.0).then_some(alpha) };
+    #[inline] fn try_rescale_bn_channel(mu: f32, var: f32, alpha: f32, eps: f32) -> Option<(f32, f32)> => { if !mu.is_finite() || !var.is_finite() || var < 0.0 || !eps.is_finite() { return None; } let (new_mu, a2) = (mu * alpha, f64::from(alpha) * f64::from(alpha)); let new_var = (a2 * (f64::from(var) + f64::from(eps)) - f64::from(eps)) as f32; (new_mu.is_finite() && new_var.is_finite()).then(|| (new_mu, new_var.max(0.0))) };
+    fn write_back_f32(dst: &Tensor, data: Vec<f32>) -> Result<()> => { let src = Tensor::from_vec(data, dst.shape())?.to_device(dst.device())?; dst.copy_from(&src)?; Ok(()) };
+);
 
 fn rescale_conv_bn_host(
     weight: &Tensor,
@@ -371,16 +308,9 @@ mod tests {
     use crate::model::v2::WsQARepConv3x3;
     use crate::test_util::{f32v, max_abs_diff};
 
-    fn rep_effective_channel_norms(rep: &WsQARepConv3x3) -> Vec<f32> {
-        let w = f32v(&rep.effective_weight().unwrap());
-        let fan = w.len() / rep.out_channels;
-        (0..rep.out_channels)
-            .map(|c| {
-                w[c * fan..(c + 1) * fan].iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>().sqrt()
-                    as f32
-            })
-            .collect()
-    }
+    crate::short_fns!(
+        fn rep_effective_channel_norms(rep: &WsQARepConv3x3) -> Vec<f32> => { let w = f32v(&rep.effective_weight().unwrap()); let fan = w.len() / rep.out_channels; (0..rep.out_channels).map(|c| { w[c * fan..(c + 1) * fan].iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>().sqrt() as f32 }).collect() };
+    );
 
     fn clone_rep(src: &WsQARepConv3x3, seed: u64) -> WsQARepConv3x3 {
         let mut rng = Rng::seed(seed);

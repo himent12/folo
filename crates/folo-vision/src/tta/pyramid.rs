@@ -56,22 +56,10 @@ struct Forest {
 }
 
 impl Forest {
-    fn new() -> Self {
-        let parent = std::array::from_fn(|i| i as u16);
-        let members = std::array::from_fn(|i| {
-            let mut group = [ABSENT; VIEWS];
-            group[i / LIMIT] = (i % LIMIT) as u8;
-            group
-        });
-        Self { parent, members }
-    }
-    fn root(&self, i: u16) -> usize {
-        let mut x = i as usize;
-        while self.parent[x] as usize != x {
-            x = self.parent[x] as usize;
-        }
-        x
-    }
+    crate::short_fns!(
+        fn new() -> Self => { let parent = std::array::from_fn(|i| i as u16); let members = std::array::from_fn(|i| { let mut group = [ABSENT; VIEWS]; group[i / LIMIT] = (i % LIMIT) as u8; group }); Self { parent, members } };
+        fn root(&self, i: u16) -> usize => { let mut x = i as usize; while self.parent[x] as usize != x { x = self.parent[x] as usize; } x };
+    );
     fn join(&mut self, edge: Edge) {
         let (x, y) = (self.root(edge.a), self.root(edge.b));
         if x == y {
@@ -99,19 +87,10 @@ struct Scales([f32; VIEWS]);
 impl Scales {
     // The most reliable scale puts this length near 112 canvas pixels.
     // Offset the exponents by their peak to keep even extreme ratios finite.
-    fn weights(&self, length: f32, precision: f32, min: f32) -> [f32; VIEWS] {
-        let u = length.max(1e-4).ln();
-        let logs = self.0.map(|s| -precision * (s + u).powi(2));
-        let peak = logs.into_iter().fold(f32::NEG_INFINITY, f32::max);
-        logs.map(|w| if w == f32::NEG_INFINITY { 0. } else { (w - peak).exp().max(min) })
-    }
-
-    fn single(&self, v: usize, mut d: Detection) -> Detection {
-        let a = self.weights(d.bbox.area().sqrt(), 1.25, 1e-25);
-        let share = a[v] / a.iter().sum::<f32>();
-        d.score *= share * share.sqrt();
-        d
-    }
+    crate::short_fns!(
+        fn weights(&self, length: f32, precision: f32, min: f32) -> [f32; VIEWS] => { let u = length.max(1e-4).ln(); let logs = self.0.map(|s| -precision * (s + u).powi(2)); let peak = logs.into_iter().fold(f32::NEG_INFINITY, f32::max); logs.map(|w| if w == f32::NEG_INFINITY { 0. } else { (w - peak).exp().max(min) }) };
+        fn single(&self, v: usize, mut d: Detection) -> Detection => { let a = self.weights(d.bbox.area().sqrt(), 1.25, 1e-25); let share = a[v] / a.iter().sum::<f32>(); d.score *= share * share.sqrt(); d };
+    );
 
     fn combine(&self, group: Group, views: Observations<'_>) -> Detection {
         let members = || {
@@ -171,23 +150,10 @@ impl Scales {
     }
 }
 
-pub(super) fn fuse(views: Observations<'_>, sides: [u32; VIEWS], size: [u32; 2]) -> Vec<Detection> {
-    collect(views, sides, size, |_, _| {})
-}
-
-/// Exclude skipped views from agreement. The readout still uses the
-/// original scale coordinates of the complete schedule.
-pub(super) fn refine_active(
-    views: Observations<'_>,
-    sides: [u32; VIEWS],
-    size: [u32; 2],
-    active: [u32; VIEWS],
-) -> Vec<Detection> {
-    let mut groups = Vec::with_capacity(NODES);
-    let mut out = collect(views, active, size, |i, group| groups.push((i, group)));
-    readout::refine(&mut out, &groups, views, sides, size);
-    out
-}
+crate::short_fns!(
+    pub(super) fn fuse(views: Observations<'_>, sides: [u32; VIEWS], size: [u32; 2]) -> Vec<Detection> => collect(views, sides, size, |_, _| {});
+    pub(super) fn refine_active(views: Observations<'_>, sides: [u32; VIEWS], size: [u32; 2], active: [u32; VIEWS],) -> Vec<Detection> => { let mut groups = Vec::with_capacity(NODES); let mut out = collect(views, active, size, |i, group| groups.push((i, group))); readout::refine(&mut out, &groups, views, sides, size); out } => "Exclude skipped views from agreement. The readout still uses the\noriginal scale coordinates of the complete schedule.";
+);
 
 fn collect(
     views: Observations<'_>,

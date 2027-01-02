@@ -18,13 +18,9 @@ use super::{
 use crate::error::{Error, Result};
 use crate::loss::BoxLossKind;
 
-/// Opens the checkpoint that a run continues from, with the errors of [`open_named`], and compares its checksum if it has
-/// one.
-pub fn open_checkpoint(path: &Path) -> Result<ModelFile> {
-    let file = open_named(path, "a checkpoint")?;
-    folo_nn::io::check_checkpoint(file.as_folo_file(), path, &folo_api::json::path(path))?;
-    Ok(file)
-}
+crate::short_fns!(
+    pub fn open_checkpoint(path: &Path) -> Result<ModelFile> => { let file = open_named(path, "a checkpoint")?; folo_nn::io::check_checkpoint(file.as_folo_file(), path, &folo_api::json::path(path))?; Ok(file) } => "Opens the checkpoint that a run continues from, with the errors of [`open_named`], and compares its checksum if it has\none.";
+);
 
 /// Opens a file that a run needs, which should be `what`. If its content is unreadable, the error names the file, and says
 /// what to do about a damaged one. That is part of the message because the server shows a failed run's message only.
@@ -48,11 +44,9 @@ pub(super) fn open_named(path: &Path, what: &str) -> Result<ModelFile> {
 }
 
 impl Trainer {
-    /// Write the complete training state (FORMAT.md checkpoint) to `path`, atomically, at an epoch boundary.
-    pub fn save_checkpoint(&self, path: impl AsRef<Path>) -> Result<()> {
-        let (map, tensors) = self.checkpoint_snapshot()?;
-        Ok(folo_nn::io::write_checkpoint(path.as_ref(), &map, &tensors)?)
-    }
+    crate::short_fns!(
+        pub fn save_checkpoint(&self, path: impl AsRef<Path>) -> Result<()> => { let (map, tensors) = self.checkpoint_snapshot()?; Ok(folo_nn::io::write_checkpoint(path.as_ref(), &map, &tensors)?) } => "Write the complete training state (FORMAT.md checkpoint) to `path`, atomically, at an epoch boundary.";
+    );
 
     pub(super) fn checkpoint_snapshot(&self) -> Result<FileContents> {
         config_error_if!(
@@ -123,14 +117,9 @@ impl Trainer {
         Ok((map, tensors))
     }
 
-    fn init_weights_meta(&self, epoch: u32) -> Result<folo_nn::io::Metadata> {
-        let mut meta = self.model.metadata()?;
-        meta.kind = FileKind::Weights;
-        meta.created = Some(rfc3339_now());
-        meta.extra.insert("folo.epoch".into(), (epoch + 1).to_string());
-        self.name_start_record(&mut meta.extra);
-        Ok(meta)
-    }
+    crate::short_fns!(
+        fn init_weights_meta(&self, epoch: u32) -> Result<folo_nn::io::Metadata> => { let mut meta = self.model.metadata()?; meta.kind = FileKind::Weights; meta.created = Some(rfc3339_now()); meta.extra.insert("folo.epoch".into(), (epoch + 1).to_string()); self.name_start_record(&mut meta.extra); Ok(meta) };
+    );
 
     /// Build metadata for an unfused `weights/epoch_NNN.folo` snapshot (`folo.kind = "weights"`,
     /// `folo.fused = "false"`, 1-based `folo.epoch`, and epoch validation metrics).
@@ -217,29 +206,15 @@ pub(super) struct StepLogContext {
     pub(super) imgs_per_s: f64,
 }
 
-/// Filter an already-downloaded checkpoint tensor list down to unfused weights tensors
-/// (`Namespace::Model` plus optional complete `ema.*`, excluding `ema.__*` counters and all
-/// training-only namespaces) without cloning tensor storage or triggering device transfers.
-pub(super) fn filter_weights_snapshot_tensors(
-    tensors: Vec<(String, folo_core::Tensor)>,
-) -> Vec<(String, folo_core::Tensor)> {
-    tensors
-        .into_iter()
-        .filter(|(name, _)| match Namespace::of(name) {
-            Namespace::Model => true,
-            Namespace::Ema => !name.starts_with("ema.__"),
-            _ => false,
-        })
-        .collect()
-}
+crate::short_fns!(
+    pub(super) fn filter_weights_snapshot_tensors(tensors: Vec<(String, folo_core::Tensor)>,) -> Vec<(String, folo_core::Tensor)> => tensors.into_iter().filter(|(name, _)| match Namespace::of(name) { Namespace::Model => true, Namespace::Ema => !name.starts_with("ema.__"), _ => false, }).collect() => "Filter an already-downloaded checkpoint tensor list down to unfused weights tensors\n(`Namespace::Model` plus optional complete `ema.*`, excluding `ema.__*` counters and all\ntraining-only namespaces) without cloning tensor storage or triggering device transfers.";
+);
 
 pub(crate) const DOWNLOAD_CHUNK: u64 = 128 << 20;
 
-/// Replace device tensors by host copies in batched chunks of at most [`DOWNLOAD_CHUNK`] bytes per dtype. A larger
-/// tensor is a chunk of its own.
-pub(crate) fn download_all(tensors: &mut [(String, folo_core::Tensor)]) -> folo_core::Result<()> {
-    download_all_chunked(tensors, DOWNLOAD_CHUNK)
-}
+crate::short_fns!(
+    pub(crate) fn download_all(tensors: &mut [(String, folo_core::Tensor)]) -> folo_core::Result<()> => download_all_chunked(tensors, DOWNLOAD_CHUNK) => "Replace device tensors by host copies in batched chunks of at most [`DOWNLOAD_CHUNK`] bytes per dtype. A larger\ntensor is a chunk of its own.";
+);
 
 pub(super) fn download_all_chunked(
     tensors: &mut [(String, folo_core::Tensor)],

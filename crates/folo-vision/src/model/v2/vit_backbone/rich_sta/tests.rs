@@ -9,21 +9,11 @@ use crate::test_util::{assert_param_grads_match_finite_differences, assert_tenso
 
 const OUT: [usize; 4] = [8, 16, 16, 16];
 
-fn set_gammas(m: &dyn Module, v: f32) {
-    let gammas: Vec<_> = m.named_parameters().into_iter().filter(|(n, _)| n.ends_with("gamma")).collect();
-    assert!(!gammas.is_empty());
-    gammas.iter().for_each(|(_, g)| folo_nn::init::constant_(g, v).unwrap());
-}
-
-fn autograd_err(e: Error) -> folo_core::Error {
-    folo_core::Error::Autograd(e.to_string())
-}
-
-fn outputs(bb: &VitStaBackbone, x: &Tensor) -> [Tensor; 5] {
-    let _g = no_grad();
-    let (p2, p3, p4, p5, gs) = bb.forward_pyramid(x).unwrap();
-    [p2, p3, p4, p5, gs]
-}
+crate::short_fns!(
+    fn set_gammas(m: &dyn Module, v: f32) => { let gammas: Vec<_> = m.named_parameters().into_iter().filter(|(n, _)| n.ends_with("gamma")).collect(); assert!(!gammas.is_empty()); gammas.iter().for_each(|(_, g)| folo_nn::init::constant_(g, v).unwrap()); };
+    fn autograd_err(e: Error) -> folo_core::Error => folo_core::Error::Autograd(e.to_string());
+    fn outputs(bb: &VitStaBackbone, x: &Tensor) -> [Tensor; 5] => { let _g = no_grad(); let (p2, p3, p4, p5, gs) = bb.forward_pyramid(x).unwrap(); [p2, p3, p4, p5, gs] };
+);
 
 #[test]
 fn rich_block_gradients_match_finite_differences_for_the_inputs_and_every_parameter() {

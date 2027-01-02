@@ -31,14 +31,9 @@ use crate::loss::LossConfig;
 use crate::model::{Detector, HeadMode};
 use crate::preset::COCO_FIT_META_KEY;
 
-/// The closing epochs a resumed run keeps: [`CLOSE_MOSAIC_KEY`] of its `folo.train`, or `min(close_mosaic, epochs)`.
-pub fn resumed_close_mosaic(train: &serde_json::Value, cfg: &TrainConfig) -> u32 {
-    train
-        .get(CLOSE_MOSAIC_KEY)
-        .and_then(|v| v.as_u64())
-        .map_or(cfg.augment.close_mosaic, |n| u32::try_from(n).unwrap_or(u32::MAX))
-        .min(cfg.epochs)
-}
+crate::short_fns!(
+    pub fn resumed_close_mosaic(train: &serde_json::Value, cfg: &TrainConfig) -> u32 => train.get(CLOSE_MOSAIC_KEY).and_then(|v| v.as_u64()).map_or(cfg.augment.close_mosaic, |n| u32::try_from(n).unwrap_or(u32::MAX)).min(cfg.epochs) => "The closing epochs a resumed run keeps: [`CLOSE_MOSAIC_KEY`] of its `folo.train`, or `min(close_mosaic, epochs)`.";
+);
 
 /// Warnings for a run too short to learn from or whose warmup exceeds half of the run.
 pub fn schedule_warnings(
@@ -150,17 +145,9 @@ impl Trainer {
         Ok(t)
     }
 
-    /// Continue the run a checkpoint (`last.folo` or `best.folo`) belongs to, with its stored config (`folo.train`).
-    pub fn resume(
-        checkpoint: impl AsRef<Path>,
-        data: TrainData,
-        opts: TrainOptions,
-        overrides: ResumeOverrides,
-    ) -> Result<Self> {
-        let path = checkpoint.as_ref();
-        let file = super::checkpoint::open_checkpoint(path)?;
-        Self::resume_from(path, &file, Source::Whole(data), opts, overrides)
-    }
+    crate::short_fns!(
+        pub fn resume(checkpoint: impl AsRef<Path>, data: TrainData, opts: TrainOptions, overrides: ResumeOverrides,) -> Result<Self> => { let path = checkpoint.as_ref(); let file = super::checkpoint::open_checkpoint(path)?; Self::resume_from(path, &file, Source::Whole(data), opts, overrides) } => "Continue the run a checkpoint (`last.folo` or `best.folo`) belongs to, with its stored config (`folo.train`).";
+    );
 
     /// Continues the run of `file`, which [`open_checkpoint`](super::open_checkpoint) opened at `path`.
     pub(super) fn resume_from(

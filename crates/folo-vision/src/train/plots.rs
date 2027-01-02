@@ -45,27 +45,11 @@ struct Drawing {
 }
 
 impl RunPlots {
-    pub(super) fn new(dir: PathBuf, classes: &[String], epochs: Vec<EpochRecord>) -> Self {
-        let classes = classes.into();
-        Self { dir, classes, epochs, best: None, behind: false, failing: false, drawing: None }
-    }
-
-    /// Draws a finished epoch, with its evaluation if no epoch before it was better. If the thread is still busy, the
-    /// next call does. Returns a warning to log.
-    pub(super) fn add(&mut self, epoch: &folo_api::Epoch, best: Option<EvalReport>) -> Option<String> {
-        let warning = self.settle(false);
-        self.epochs.push(epoch.into());
-        self.best = best.map(Arc::new).or(self.best.take());
-        self.behind = true;
-        let no_thread = self.start();
-        warning.or(no_thread).map(|w| w + "; every epoch tries again, without more warnings")
-    }
-
-    /// Waits until all epochs are drawn, or cannot be. Returns a warning to log.
-    pub(super) fn finish(mut self) -> Option<String> {
-        let warnings = [self.settle(true), self.start(), self.settle(true)];
-        warnings.into_iter().flatten().next().filter(|_| self.failing)
-    }
+    crate::short_fns!(
+        pub(super) fn new(dir: PathBuf, classes: &[String], epochs: Vec<EpochRecord>) -> Self => { let classes = classes.into(); Self { dir, classes, epochs, best: None, behind: false, failing: false, drawing: None } };
+        pub(super) fn add(&mut self, epoch: &folo_api::Epoch, best: Option<EvalReport>) -> Option<String> => { let warning = self.settle(false); self.epochs.push(epoch.into()); self.best = best.map(Arc::new).or(self.best.take()); self.behind = true; let no_thread = self.start(); warning.or(no_thread).map(|w| w + "; every epoch tries again, without more warnings") } => "Draws a finished epoch, with its evaluation if no epoch before it was better. If the thread is still busy, the\nnext call does. Returns a warning to log.";
+        pub(super) fn finish(mut self) -> Option<String> => { let warnings = [self.settle(true), self.start(), self.settle(true)]; warnings.into_iter().flatten().next().filter(|_| self.failing) } => "Waits until all epochs are drawn, or cannot be. Returns a warning to log.";
+    );
 
     /// Starts a thread if there is something to draw and none is busy. Returns a warning if the system refuses one.
     fn start(&mut self) -> Option<String> {
@@ -97,12 +81,9 @@ impl RunPlots {
         None
     }
 
-    /// Keeps what is missing to be drawn again. Returns a warning for the first failure in a row.
-    fn failed(&mut self, e: &str) -> Option<String> {
-        self.behind = true;
-        let reported = std::mem::replace(&mut self.failing, true);
-        (!reported).then(|| format!("the plots of the run could not be drawn: {e}"))
-    }
+    crate::short_fns!(
+        fn failed(&mut self, e: &str) -> Option<String> => { self.behind = true; let reported = std::mem::replace(&mut self.failing, true); (!reported).then(|| format!("the plots of the run could not be drawn: {e}")) } => "Keeps what is missing to be drawn again. Returns a warning for the first failure in a row.";
+    );
 }
 
 impl Drop for RunPlots {
@@ -138,13 +119,9 @@ fn draw_all(
     (!failed.is_empty()).then(|| failed.join(", "))
 }
 
-/// Runs `draw` and returns what went wrong. A mistake in a plot must not cost the run, so a panic is a failure too.
-fn attempt(draw: impl FnOnce() -> Result<()>) -> Option<String> {
-    match catch_unwind(AssertUnwindSafe(draw)) {
-        Ok(result) => result.err().map(|e| e.summary()),
-        Err(_) => Some("the drawing panicked".into()),
-    }
-}
+crate::short_fns!(
+    fn attempt(draw: impl FnOnce() -> Result<()>) -> Option<String> => match catch_unwind(AssertUnwindSafe(draw)) { Ok(result) => result.err().map(|e| e.summary()), Err(_) => Some("the drawing panicked".into()), } => "Runs `draw` and returns what went wrong. A mistake in a plot must not cost the run, so a panic is a failure too.";
+);
 
 /// The first `completed` epochs from the `metrics.jsonl` of a run that is resumed. An epoch that was trained again
 /// counts as it was the last time.
@@ -165,31 +142,15 @@ fn recorded_epochs(metrics: &Path, completed: u32) -> Vec<EpochRecord> {
     epochs.into_values().collect()
 }
 
-/// Image `i` of a training input: `[n, 3, h, w]` in `0..=1`, on any device.
-pub(super) fn input_image(x: &Tensor, i: usize) -> Result<Image> {
-    let (h, w) = (x.dims()[2], x.dims()[3]);
-    let planes = x.narrow(0, i, 1)?.to_device(Device::Cpu)?.to_dtype(DType::F32)?.to_vec::<f32>()?;
-    let mut out = Image::new(w as u32, h as u32, [0; 3]);
-    for (c, plane) in planes.chunks_exact(h * w).enumerate() {
-        for (p, v) in out.data.as_chunks_mut::<3>().0.iter_mut().zip(plane) {
-            p[c] = (v * 255.0).round() as u8;
-        }
-    }
-    Ok(out)
-}
+crate::short_fns!(
+    pub(super) fn input_image(x: &Tensor, i: usize) -> Result<Image> => { let (h, w) = (x.dims()[2], x.dims()[3]); let planes = x.narrow(0, i, 1)?.to_device(Device::Cpu)?.to_dtype(DType::F32)?.to_vec::<f32>()?; let mut out = Image::new(w as u32, h as u32, [0; 3]); for (c, plane) in planes.chunks_exact(h * w).enumerate() { for (p, v) in out.data.as_chunks_mut::<3>().0.iter_mut().zip(plane) { p[c] = (v * 255.0).round() as u8; } } Ok(out) } => "Image `i` of a training input: `[n, 3, h, w]` in `0..=1`, on any device.";
+);
 
 impl Trainer {
-    /// Where this trainer draws plots, if it does. In a swarm that is the leader's job.
-    fn plots_dir(&self) -> Option<&Path> {
-        let leads = self.swarm.as_ref().is_none_or(|s| s.rank() == 0);
-        self.opts_dir.as_deref().filter(|_| self.cfg.plots && leads)
-    }
-
-    fn warn_of_plot(&mut self, file: &str, failed: Option<String>) {
-        if let Some(e) = failed {
-            self.emitter.log(LogLevel::Warn, format!("{file} could not be drawn: {e}"));
-        }
-    }
+    crate::short_fns!(
+        fn plots_dir(&self) -> Option<&Path> => { let leads = self.swarm.as_ref().is_none_or(|s| s.rank() == 0); self.opts_dir.as_deref().filter(|_| self.cfg.plots && leads) } => "Where this trainer draws plots, if it does. In a swarm that is the leader's job.";
+        fn warn_of_plot(&mut self, file: &str, failed: Option<String>) => if let Some(e) = failed { self.emitter.log(LogLevel::Warn, format!("{file} could not be drawn: {e}")); };
+    );
 
     /// Draws the labels of a new run, and returns the plots to keep up to date. A resumed run continues them.
     pub(super) fn start_plots(&mut self) -> Option<RunPlots> {

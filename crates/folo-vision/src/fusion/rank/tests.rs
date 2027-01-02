@@ -8,20 +8,9 @@ fn rect(x: f32) -> Xyxy {
 
 type RankScene = ([Xyxy; 4], [f32; 4], [u32; 4], [f32; 4], [f32; 4], [Candidate; 4]);
 
-fn sample_scene() -> RankScene {
-    let boxes = [rect(0.), rect(1.), rect(8.), rect(0.)];
-    let scores = [0.91, 0.68, 0.73, 0.53];
-    let classes = [2, 2, 2, 5];
-    let entropy = [0.5, 1.1, 0.6, 1.];
-    let strides = [8., 16., 8., 8.];
-    let cands = [0, 1, 2, 3].map(|i| Candidate {
-        anchor: i as u32,
-        class: classes[i],
-        score: scores[i],
-        bbox: boxes[i],
-    });
-    (boxes, scores, classes, entropy, strides, cands)
-}
+crate::short_fns!(
+    fn sample_scene() -> RankScene => { let boxes = [rect(0.), rect(1.), rect(8.), rect(0.)]; let scores = [0.91, 0.68, 0.73, 0.53]; let classes = [2, 2, 2, 5]; let entropy = [0.5, 1.1, 0.6, 1.]; let strides = [8., 16., 8., 8.]; let cands = [0, 1, 2, 3].map(|i| Candidate { anchor: i as u32, class: classes[i], score: scores[i], bbox: boxes[i], }); (boxes, scores, classes, entropy, strides, cands) };
+);
 
 struct SebfCase<'a> {
     kept: &'a [usize],
@@ -145,17 +134,9 @@ fn missing_fields_and_malformed_cluster_data_preserve_loop_scores() {
     }
 }
 
-fn const_rank_input<'a>(
-    kept: &'a [usize],
-    boxes: &'a [Xyxy],
-    scores: &'a [f32],
-    classes: &'a [u32],
-    members: &'a Members,
-    entropy: &'a dyn Fn(usize) -> f32,
-    stride: &'a dyn Fn(usize) -> f32,
-) -> RankInput<'a> {
-    RankInput { kept, boxes, fused: boxes, scores, classes, members, entropy, stride }
-}
+crate::short_fns!(
+    fn const_rank_input<'a>(kept: &'a [usize], boxes: &'a [Xyxy], scores: &'a [f32], classes: &'a [u32], members: &'a Members, entropy: &'a dyn Fn(usize) -> f32, stride: &'a dyn Fn(usize) -> f32,) -> RankInput<'a> => RankInput { kept, boxes, fused: boxes, scores, classes, members, entropy, stride };
+);
 
 #[test]
 fn ambiguity_and_shape_evidence_read_only_frozen_senders() {
@@ -513,15 +494,10 @@ fn fuse_sebf_and_dfl_rank_matches_reference_for_custom_owners_non_finite_and_mis
     }
 }
 
-fn frozen_rank() -> RankTable<FEATURES> {
-    FROZEN_TABLE
-}
-
-fn iou_rank(coefficients: [f32; 2]) -> RankTable<IOU_FEATURES> {
-    let mut t = crate::test_util::test_rank_table(0.0);
-    t.linear[FEATURES..].copy_from_slice(&coefficients);
-    t
-}
+crate::short_fns!(
+    fn frozen_rank() -> RankTable<FEATURES> => FROZEN_TABLE;
+    fn iou_rank(coefficients: [f32; 2]) -> RankTable<IOU_FEATURES> => { let mut t = crate::test_util::test_rank_table(0.0); t.linear[FEATURES..].copy_from_slice(&coefficients); t };
+);
 
 #[test]
 fn rank_table_matches_frozen_25_and_evaluates_27_feature_iou_table() {

@@ -48,16 +48,9 @@ struct ConvIdentity {
 }
 
 impl ConvIdentity {
-    #[inline]
-    fn from_view(conv: ConvView<'_>) -> Self {
-        let cfg = conv.conv.config();
-        ConvIdentity {
-            weight_id: conv.conv.weight.id(),
-            bias_id: conv.conv.bias.as_ref().map(folo_core::Tensor::id),
-            geometry: [cfg.in_channels, cfg.out_channels, cfg.kernel, cfg.stride, cfg.padding],
-            silu: conv.act == Activation::Silu,
-        }
-    }
+    crate::short_fns!(
+        #[inline] fn from_view(conv: ConvView<'_>) -> Self => { let cfg = conv.conv.config(); ConvIdentity { weight_id: conv.conv.weight.id(), bias_id: conv.conv.bias.as_ref().map(folo_core::Tensor::id), geometry: [cfg.in_channels, cfg.out_channels, cfg.kernel, cfg.stride, cfg.padding], silu: conv.act == Activation::Silu, } };
+    );
 
     crate::short_fns!(#[inline] fn matches(&self, conv: ConvView<'_>) -> bool => *self == Self::from_view(conv););
 }
@@ -90,21 +83,9 @@ impl ConvCacheEntry {
                 .all(|((ga, off, ch), &(pa, poff, pch))| Arc::ptr_eq(ga, pa) && *off == poff && *ch == pch)
     }
 
-    fn new(
-        conv: ConvView<'_>,
-        parts: &[(&Arc<[Grid]>, usize, usize)],
-        allow_decouple: bool,
-        liveness: ConvLiveness,
-        qconv: Arc<QConv>,
-    ) -> Self {
-        ConvCacheEntry {
-            id: ConvIdentity::from_view(conv),
-            allow_decouple,
-            part_refs: parts.iter().map(|&(a, off, ch)| (Arc::clone(a), off, ch)).collect(),
-            liveness,
-            conv: qconv,
-        }
-    }
+    crate::short_fns!(
+        fn new(conv: ConvView<'_>, parts: &[(&Arc<[Grid]>, usize, usize)], allow_decouple: bool, liveness: ConvLiveness, qconv: Arc<QConv>,) -> Self => ConvCacheEntry { id: ConvIdentity::from_view(conv), allow_decouple, part_refs: parts.iter().map(|&(a, off, ch)| (Arc::clone(a), off, ch)).collect(), liveness, conv: qconv, };
+    );
 }
 
 /// Cached packed [`QStem`] for the direct `u8` stem inside a [`ScratchPool`].
@@ -142,23 +123,8 @@ impl ScratchPool {
         pub(crate) fn store_stem(&mut self, conv: &ConvBnAct, liveness: StemLiveness, stem: Arc<QStem>) => self.stem_cache = Some(StemCacheEntry::new(conv, liveness, stem)) => "Store packed `stem` (with its `derived` liveness token) in `stem_cache`.";
         #[inline] pub(crate) fn stem(&self) -> &QStem => &self.stem_cache.as_ref().expect("stem_cache populated").stem => "Borrow the cached [`QStem`] (caller verified hit or just stored it).";
         #[inline] pub(crate) fn boundary_slot(&self, step: usize) -> Option<usize> => self.boundary_slots.get(step).copied().filter(|&v| v != u16::MAX).map(usize::from) => "Cached boundary table index for walk step `step`, if recorded.";
+        pub(crate) fn store_conv(&mut self, step: usize, conv: ConvView<'_>, parts: &[(&Arc<[Grid]>, usize, usize)], allow_decouple: bool, liveness: ConvLiveness, qconv: Arc<QConv>,) => { if self.conv_cache.len() <= step { self.conv_cache.resize_with(step + 1, || None); } self.conv_cache[step] = Some(ConvCacheEntry::new(conv, parts, allow_decouple, liveness, qconv)); } => "Store packed `qconv` (with its `derived` liveness token) at `conv_cache[step]`.";
     );
-
-    /// Store packed `qconv` (with its `derived` liveness token) at `conv_cache[step]`.
-    pub(crate) fn store_conv(
-        &mut self,
-        step: usize,
-        conv: ConvView<'_>,
-        parts: &[(&Arc<[Grid]>, usize, usize)],
-        allow_decouple: bool,
-        liveness: ConvLiveness,
-        qconv: Arc<QConv>,
-    ) {
-        if self.conv_cache.len() <= step {
-            self.conv_cache.resize_with(step + 1, || None);
-        }
-        self.conv_cache[step] = Some(ConvCacheEntry::new(conv, parts, allow_decouple, liveness, qconv));
-    }
 
     /// Record boundary table index `slot` for walk step `step`.
     pub(crate) fn store_boundary_slot(&mut self, step: usize, slot: usize) {
@@ -202,75 +168,21 @@ impl ScratchPool {
         q8::alloc(n, c, hw)
     }
 
-    /// Return an uncommitted buffer (e.g. on an error path) back to the free list.
-    pub(crate) fn return_buf(&mut self, buf: Vec<u32>) {
-        if buf.is_empty() {
-            return;
-        }
-        let blen = buf.len();
-        if self.free_bufs.len() < MAX_FREE_BUFS && self.free_words.saturating_add(blen) <= MAX_RETAINED_WORDS
-        {
-            self.free_words += blen;
-            self.free_bufs.push(buf);
-        } else {
-            q8::recycle(buf);
-        }
-    }
-
-    /// Store `buf` in a slot with `refs = 1` and return its slot index.
-    pub(crate) fn insert_slot(&mut self, buf: Vec<u32>) -> u16 {
-        if let Some(idx) = self.free_slots.pop() {
-            let slot = &mut self.slots[idx as usize];
-            debug_assert!(slot.refs == 0 && slot.buf.is_empty());
-            slot.buf = buf;
-            slot.refs = 1;
-            idx
-        } else {
-            let idx = u16::try_from(self.slots.len()).expect("ScratchPool: too many simultaneous live slots");
-            self.slots.push(Slot { buf, refs: 1 });
-            idx
-        }
-    }
-
     crate::short_fns!(
+        pub(crate) fn return_buf(&mut self, buf: Vec<u32>) => { if buf.is_empty() { return; } let blen = buf.len(); if self.free_bufs.len() < MAX_FREE_BUFS && self.free_words.saturating_add(blen) <= MAX_RETAINED_WORDS { self.free_words += blen; self.free_bufs.push(buf); } else { q8::recycle(buf); } } => "Return an uncommitted buffer (e.g. on an error path) back to the free list.";
+        pub(crate) fn insert_slot(&mut self, buf: Vec<u32>) -> u16 => if let Some(idx) = self.free_slots.pop() { let slot = &mut self.slots[idx as usize]; debug_assert!(slot.refs == 0 && slot.buf.is_empty()); slot.buf = buf; slot.refs = 1; idx } else { let idx = u16::try_from(self.slots.len()).expect("ScratchPool: too many simultaneous live slots"); self.slots.push(Slot { buf, refs: 1 }); idx } => "Store `buf` in a slot with `refs = 1` and return its slot index.";
         #[inline] pub(crate) fn slice(&self, slot: u16) -> &[u32] => &self.slots[slot as usize].buf;
         #[inline] fn inc_ref(&mut self, slot: u16) => { self.slots[slot as usize].refs += 1; };
         pub(crate) fn stats(&self) -> ScratchStats => self.stats;
+        #[inline] fn dec_ref(&mut self, slot: u16) => { let s = &mut self.slots[slot as usize]; debug_assert!(s.refs > 0); s.refs -= 1; if s.refs == 0 { let buf = std::mem::take(&mut s.buf); self.free_slots.push(slot); self.return_buf(buf); } };
+        pub(crate) fn trim_for_checkin(&mut self) => while self.free_bufs.len() > MAX_FREE_BUFS || self.free_words > MAX_RETAINED_WORDS { let Some(buf) = self.free_bufs.pop() else { break }; self.free_words = self.free_words.saturating_sub(buf.len()); q8::recycle(buf); } => "Trim excess retained buffers when returning a pool to [`super::Int8Plan`] after a huge batch.";
     );
-
-    #[inline]
-    fn dec_ref(&mut self, slot: u16) {
-        let s = &mut self.slots[slot as usize];
-        debug_assert!(s.refs > 0);
-        s.refs -= 1;
-        if s.refs == 0 {
-            let buf = std::mem::take(&mut s.buf);
-            self.free_slots.push(slot);
-            self.return_buf(buf);
-        }
-    }
-
-    /// Trim excess retained buffers when returning a pool to [`super::Int8Plan`] after a huge batch.
-    pub(crate) fn trim_for_checkin(&mut self) {
-        while self.free_bufs.len() > MAX_FREE_BUFS || self.free_words > MAX_RETAINED_WORDS {
-            let Some(buf) = self.free_bufs.pop() else { break };
-            self.free_words = self.free_words.saturating_sub(buf.len());
-            q8::recycle(buf);
-        }
-    }
 }
 
 impl Drop for ScratchPool {
-    fn drop(&mut self) {
-        for buf in self.free_bufs.drain(..) {
-            q8::recycle(buf);
-        }
-        for slot in self.slots.drain(..) {
-            if !slot.buf.is_empty() {
-                q8::recycle(slot.buf);
-            }
-        }
-    }
+    crate::short_fns!(
+        fn drop(&mut self) => { for buf in self.free_bufs.drain(..) { q8::recycle(buf); } for slot in self.slots.drain(..) { if !slot.buf.is_empty() { q8::recycle(slot.buf); } } };
+    );
 }
 
 /// Ref-counted handle to one C4 activation buffer inside a [`ScratchPool`] (non-atomic, zero heap allocs).

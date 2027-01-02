@@ -16,21 +16,12 @@ use crate::test_util::{
     assert_all_params_finite_nonzero, assert_slice_close, assert_tensors_close, f32v, max_abs_diff, test_gpu,
 };
 
-fn config(v2: bool) -> ModelConfig {
-    if v2 { ModelConfig::new_v2("n", 6) } else { ModelConfig::new("n", 6) }.unwrap()
-}
-
-fn images(n: usize) -> Tensor {
-    Tensor::rand_uniform([n, 3, 64, 64], 0.0, 1.0, &mut Rng::seed(9))
-}
-
-fn small_head(dropout: f32) -> ClassifyHeadConfig {
-    ClassifyHeadConfig { embed: 64, dropout }
-}
-
-fn param(m: &dyn Module, name: &str) -> Vec<f32> {
-    f32v(&m.named_tensors().into_iter().find(|t| t.name == name).expect(name).tensor)
-}
+crate::short_fns!(
+    fn config(v2: bool) -> ModelConfig => if v2 { ModelConfig::new_v2("n", 6) } else { ModelConfig::new("n", 6) }.unwrap();
+    fn images(n: usize) -> Tensor => Tensor::rand_uniform([n, 3, 64, 64], 0.0, 1.0, &mut Rng::seed(9));
+    fn small_head(dropout: f32) -> ClassifyHeadConfig => ClassifyHeadConfig { embed: 64, dropout };
+    fn param(m: &dyn Module, name: &str) -> Vec<f32> => f32v(&m.named_tensors().into_iter().find(|t| t.name == name).expect(name).tensor);
+);
 
 #[test]
 fn every_parameter_learns_from_one_step() {

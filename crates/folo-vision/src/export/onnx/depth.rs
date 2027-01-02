@@ -33,13 +33,9 @@ impl Graph {
 }
 
 impl FoloDepthModel {
-    /// Exports this fused model as an ONNX graph.
-    ///
-    /// Its only output is `depth` `[B, 1, H / 4, W / 4]`, what [`FoloDepthModel::forward`] returns: depths between
-    /// `min_depth` and `max_depth`. The options for detections (`decode`, `max_det` and `head`) have no effect.
-    pub fn to_onnx(&self, opts: &OnnxOptions) -> Result<OnnxExport> {
-        self.to_onnx_with_axes(opts, opts.dynamic_axes())
-    }
+    crate::short_fns!(
+        pub fn to_onnx(&self, opts: &OnnxOptions) -> Result<OnnxExport> => self.to_onnx_with_axes(opts, opts.dynamic_axes()) => "Exports this fused model as an ONNX graph.\n\nIts only output is `depth` `[B, 1, H / 4, W / 4]`, what [`FoloDepthModel::forward`] returns: depths between\n`min_depth` and `max_depth`. The options for detections (`decode`, `max_det` and `head`) have no effect.";
+    );
 
     /// [`FoloDepthModel::to_onnx`] with independent [`DynamicAxes`].
     pub fn to_onnx_with_axes(&self, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> {

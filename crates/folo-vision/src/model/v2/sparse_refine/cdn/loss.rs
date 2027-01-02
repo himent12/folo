@@ -144,17 +144,9 @@ fn dn_cls_loss(
     neg_loss.add(&pos_loss)?.sum_all()
 }
 
-fn dn_cls_loss_scaled(
-    dn: &DnBatch,
-    d_cls: &Tensor,
-    iou_det: &Tensor,
-    loss_cfg: &LossConfig,
-    inv_norm: f32,
-) -> folo_core::Result<Tensor> {
-    let cls_logits = dn.dn_cls_base.add(d_cls)?.reshape([dn.b * dn.n_dn, dn.dn_cls_base.dims()[2]])?;
-    dn_cls_loss(&cls_logits, &dn.pos_onehot, &dn.pos_weight, &dn.active_mask, iou_det, loss_cfg)?
-        .mul_scalar(loss_cfg.cls_gain * inv_norm)
-}
+crate::short_fns!(
+    fn dn_cls_loss_scaled(dn: &DnBatch, d_cls: &Tensor, iou_det: &Tensor, loss_cfg: &LossConfig, inv_norm: f32,) -> folo_core::Result<Tensor> => { let cls_logits = dn.dn_cls_base.add(d_cls)?.reshape([dn.b * dn.n_dn, dn.dn_cls_base.dims()[2]])?; dn_cls_loss(&cls_logits, &dn.pos_onehot, &dn.pos_weight, &dn.active_mask, iou_det, loss_cfg)? .mul_scalar(loss_cfg.cls_gain * inv_norm) };
+);
 
 /// Unfused tensor-composite reference implementation of one decoder layer's CDN loss (`box + cls +
 /// optional iou`) strictly in `F32` (used on CPU, as GPU fallback, and for GPU-vs-reference tests).
@@ -193,13 +185,9 @@ pub(in super::super) fn cdn_layer_loss_ref(
     })
 }
 
-fn map_cls_loss_kind(kind: ClsLossKind) -> GpuClsLossKind {
-    match kind {
-        ClsLossKind::Bce => GpuClsLossKind::Bce,
-        ClsLossKind::Vfl => GpuClsLossKind::Vfl,
-        ClsLossKind::Qfl => GpuClsLossKind::Qfl,
-    }
-}
+crate::short_fns!(
+    fn map_cls_loss_kind(kind: ClsLossKind) -> GpuClsLossKind => match kind { ClsLossKind::Bce => GpuClsLossKind::Bce, ClsLossKind::Vfl => GpuClsLossKind::Vfl, ClsLossKind::Qfl => GpuClsLossKind::Qfl, };
+);
 
 /// Evaluate one decoder layer's CDN loss (`box + cls + optional iou`) strictly in `F32`, using the
 /// fused differentiable WGSL kernels on GPU (`try_sparse_cdn_box_loss` + `try_sparse_cdn_cls_loss`)

@@ -91,17 +91,9 @@ fn lighting_luts() -> &'static [[[u8; 256]; 3]; LIGHTING_VARIANTS] {
     })
 }
 
-/// Applies a deterministic zero-`libm` warm/cool/contrast/gamma RGB lighting & palette shift to `frame`.
-pub fn apply_lighting_shift(frame: &Image, variant: usize) -> Image {
-    let lut = &lighting_luts()[variant % LIGHTING_VARIANTS];
-    let mut data = vec![0u8; frame.data.len()];
-    for (dst, src) in data.as_chunks_mut::<3>().0.iter_mut().zip(frame.data.as_chunks::<3>().0) {
-        dst[0] = lut[0][src[0] as usize];
-        dst[1] = lut[1][src[1] as usize];
-        dst[2] = lut[2][src[2] as usize];
-    }
-    Image { width: frame.width, height: frame.height, data }
-}
+crate::short_fns!(
+    pub fn apply_lighting_shift(frame: &Image, variant: usize) -> Image => { let lut = &lighting_luts()[variant % LIGHTING_VARIANTS]; let mut data = vec![0u8; frame.data.len()]; for (dst, src) in data.as_chunks_mut::<3>().0.iter_mut().zip(frame.data.as_chunks::<3>().0) { dst[0] = lut[0][src[0] as usize]; dst[1] = lut[1][src[1] as usize]; dst[2] = lut[2][src[2] as usize]; } Image { width: frame.width, height: frame.height, data } } => "Applies a deterministic zero-`libm` warm/cool/contrast/gamma RGB lighting & palette shift to `frame`.";
+);
 
 struct ReadinessSuite<'a> {
     env_name: String,
@@ -396,18 +388,10 @@ fn run_blackout_gaps<E: OmniEntry + ?Sized>(
     Ok((gaps.iter().zip(&evals).map(|(&gap, ev)| (gap, eval_map50(ev))).collect(), total_gt))
 }
 
-fn grade(samples: usize, ready: bool, partial: bool) -> ReadinessGrade {
-    match (samples, ready, partial) {
-        (0, _, _) => ReadinessGrade::NotEvaluated,
-        (_, true, _) => ReadinessGrade::Ready,
-        (_, _, true) => ReadinessGrade::Partial,
-        _ => ReadinessGrade::Weak,
-    }
-}
-
-fn grade_map(samples: usize, map: f64, ready: f64, partial: f64) -> ReadinessGrade {
-    grade(samples, map >= ready, map >= partial)
-}
+crate::short_fns!(
+    fn grade(samples: usize, ready: bool, partial: bool) -> ReadinessGrade => match (samples, ready, partial) { (0, _, _) => ReadinessGrade::NotEvaluated, (_, true, _) => ReadinessGrade::Ready, (_, _, true) => ReadinessGrade::Partial, _ => ReadinessGrade::Weak, };
+    fn grade_map(samples: usize, map: f64, ready: f64, partial: f64) -> ReadinessGrade => grade(samples, map >= ready, map >= partial);
+);
 
 fn build_capabilities(
     l: &LightingSummary,

@@ -26,18 +26,9 @@ struct Node {
 }
 
 impl Node {
-    fn new(base: f64) -> Self {
-        let prior = branch_safe_sigmoid(base);
-        Self {
-            base,
-            prior,
-            strength: prior.sqrt().sqrt(),
-            odds8: (8.0 * base).exp(),
-            next: base,
-            edges: [Edge::default(); FAN_IN],
-            count: 0,
-        }
-    }
+    crate::short_fns!(
+        fn new(base: f64) -> Self => { let prior = branch_safe_sigmoid(base); Self { base, prior, strength: prior.sqrt().sqrt(), odds8: (8.0 * base).exp(), next: base, edges: [Edge::default(); FAN_IN], count: 0, } };
+    );
 
     fn consider(&mut self, from: usize, d: f64, donor: f64) {
         let d3 = d * d * d;

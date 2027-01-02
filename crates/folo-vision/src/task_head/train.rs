@@ -28,20 +28,10 @@ pub_structs! {
 }
 
 impl TaskLossItems {
-    /// The sum of all terms.
-    pub fn total(&self) -> f32 {
-        self.detect.total() + self.aux + self.task[0].1 + self.task[1].1
-    }
-
-    fn add_scaled(&mut self, other: &Self, k: f32) {
-        self.detect.box_ += k * other.detect.box_;
-        self.detect.cls += k * other.detect.cls;
-        self.detect.dfl += k * other.detect.dfl;
-        self.aux += k * other.aux;
-        for (a, b) in self.task.iter_mut().zip(other.task) {
-            *a = (b.0, a.1 + k * b.1);
-        }
-    }
+    crate::short_fns!(
+        pub fn total(&self) -> f32 => self.detect.total() + self.aux + self.task[0].1 + self.task[1].1 => "The sum of all terms.";
+        fn add_scaled(&mut self, other: &Self, k: f32) => { self.detect.box_ += k * other.detect.box_; self.detect.cls += k * other.detect.cls; self.detect.dfl += k * other.detect.dfl; self.aux += k * other.aux; for (a, b) in self.task.iter_mut().zip(other.task) { *a = (b.0, a.1 + k * b.1); } };
+    );
 }
 
 pub_structs! {
@@ -126,20 +116,9 @@ impl TaskTrainConfig {
     }
 }
 
-/// Checks positive `epochs`/`batch`/`nbs` and stride-aligned `imgsz` for task/depth training configs.
-pub(crate) fn check_train_grid(
-    epochs: usize,
-    batch: usize,
-    nbs: usize,
-    imgsz: u32,
-    stride: u32,
-) -> Result<()> {
-    config_checks!(
-        epochs == 0 || batch == 0 || nbs == 0 => "epochs, batch and nbs must be positive";
-        imgsz == 0 || !imgsz.is_multiple_of(stride) => "imgsz {imgsz} must be a positive multiple of {stride}";
-    );
-    Ok(())
-}
+crate::short_fns!(
+    pub(crate) fn check_train_grid(epochs: usize, batch: usize, nbs: usize, imgsz: u32, stride: u32,) -> Result<()> => { config_checks!(epochs == 0 || batch == 0 || nbs == 0 => "epochs, batch and nbs must be positive"; imgsz == 0 || !imgsz.is_multiple_of(stride) => "imgsz {imgsz} must be a positive multiple of {stride}";); Ok(()) } => "Checks positive `epochs`/`batch`/`nbs` and stride-aligned `imgsz` for task/depth training configs.";
+);
 
 /// Builds a [`Recipe`] from a training config struct carrying the shared optimizer/schedule fields.
 macro_rules! train_config_recipe {
@@ -319,20 +298,9 @@ impl<M: TaskModel> TaskTrainer<M> {
     }
 }
 
-/// Prepares `images` under `no_grad` for `detector` and invokes `run(input, letterboxes)`, returning empty on empty input.
-pub(crate) fn predict_batch<T>(
-    images: &[Image],
-    size: InputSize,
-    detector: &Detector,
-    run: impl FnOnce(Tensor, Vec<Letterbox>) -> Result<Vec<T>>,
-) -> Result<Vec<T>> {
-    if images.is_empty() {
-        return Ok(Vec::new());
-    }
-    let _g = no_grad();
-    let (input, letterboxes) = network_input(images, size, detector)?;
-    run(input, letterboxes)
-}
+crate::short_fns!(
+    pub(crate) fn predict_batch<T>(images: &[Image], size: InputSize, detector: &Detector, run: impl FnOnce(Tensor, Vec<Letterbox>) -> Result<Vec<T>>,) -> Result<Vec<T>> => { if images.is_empty() { return Ok(Vec::new()); } let _g = no_grad(); let (input, letterboxes) = network_input(images, size, detector)?; run(input, letterboxes) } => "Prepares `images` under `no_grad` for `detector` and invokes `run(input, letterboxes)`, returning empty on empty input.";
+);
 
 /// Decodes `len` samples batch by batch, in order. Leaves out those that cannot be read and returns them, but fails
 /// when that is all of them.
@@ -362,27 +330,10 @@ pub(crate) fn read_batches<S: Send>(
     Ok(unreadable)
 }
 
-/// [`read_batches`] of a dataset, with the images and the labels apart.
-pub(crate) fn for_each_batch<L: TaskLabel>(
-    data: &dyn TaskDataset<L>,
-    batch: usize,
-    mut f: impl FnMut(&[Image], &[Vec<L>]) -> Result<()>,
-) -> Result<Vec<Unreadable>> {
-    let get = |i| data.get(i);
-    read_batches(data.len(), get, batch, |samples| {
-        let (images, labels): (Vec<_>, Vec<_>) = samples.into_iter().map(|s| (s.image, s.labels)).unzip();
-        f(&images, &labels)
-    })
-}
-
-/// The sizes `[B, H, W]` of a training batch with labels for each image.
-pub(crate) fn batch_size<L>(images: &Tensor, labels: &[Vec<L>]) -> Result<[usize; 3]> {
-    let [b, _, h, w] = images.dims()[..] else {
-        return Err(Error::Config(format!("images must be [B, 3, H, W], got {}", images.shape())));
-    };
-    config_error_if!(labels.len() != b, "labels of {} images for a batch of {b}", labels.len());
-    Ok([b, h, w])
-}
+crate::short_fns!(
+    pub(crate) fn for_each_batch<L: TaskLabel>(data: &dyn TaskDataset<L>, batch: usize, mut f: impl FnMut(&[Image], &[Vec<L>]) -> Result<()>,) -> Result<Vec<Unreadable>> => { let get = |i| data.get(i); read_batches(data.len(), get, batch, |samples| { let (images, labels): (Vec<_>, Vec<_>) = samples.into_iter().map(|s| (s.image, s.labels)).unzip(); f(&images, &labels) }) } => "[`read_batches`] of a dataset, with the images and the labels apart.";
+    pub(crate) fn batch_size<L>(images: &Tensor, labels: &[Vec<L>]) -> Result<[usize; 3]> => { let [b, _, h, w] = images.dims()[..] else { return Err(Error::Config(format!("images must be [B, 3, H, W], got {}", images.shape()))); }; config_error_if!(labels.len() != b, "labels of {} images for a batch of {b}", labels.len()); Ok([b, h, w]) } => "The sizes `[B, H, W]` of a training batch with labels for each image.";
+);
 
 /// Joins the detector's losses and the task's terms, whose sum is `task`. `None` when an output was not finite.
 pub(crate) fn join_loss(

@@ -32,19 +32,8 @@ impl Gate {
         pub(super) fn polled(&self) => { self.state.lock().unwrap().0 += 1; self.cv.notify_all(); };
         pub(super) fn dropped(&self) => { self.state.lock().unwrap().1 = true; self.cv.notify_all(); };
         pub(in crate::train) fn state(&self) -> (u32, bool, bool) => *self.state.lock().unwrap() => "How often the trainer asked for the writer, and whether the writer was dropped and gave up waiting.";
+        fn wait(&self) => { let deadline = Instant::now() + GATE_TIMEOUT; let mut s = self.state.lock().unwrap(); while s.0 < self.polls && !s.1 { let left = deadline.saturating_duration_since(Instant::now()); if left.is_zero() { s.2 = true; break; } s = self.cv.wait_timeout(s, left).unwrap().0; } };
     );
-    fn wait(&self) {
-        let deadline = Instant::now() + GATE_TIMEOUT;
-        let mut s = self.state.lock().unwrap();
-        while s.0 < self.polls && !s.1 {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                s.2 = true;
-                break;
-            }
-            s = self.cv.wait_timeout(s, left).unwrap().0;
-        }
-    }
 }
 
 crate::short_fns!(
@@ -52,26 +41,10 @@ crate::short_fns!(
     fn ckpt_epoch(dir: &Path) -> u64 => folo_nn::io::ModelFile::open(dir.join("weights/last.folo")).unwrap().checkpoint().unwrap().epoch;
     fn writers_in(dir: &Path) -> Vec<ThreadId> => WRITERS.lock().unwrap().iter().filter(|(p, _)| p.starts_with(dir)).map(|(_, t)| *t).collect();
     fn reference_before(upto: &str) -> &'static [Value] => { let r = reference(); &r[..r.iter().position(|v| label(v) == upto).unwrap()] };
+    pub(in crate::train) fn gate(dir: &Path, epoch: u32, polls: u32) -> Arc<Gate> => { let g = Arc::new(Gate { polls, state: Mutex::default(), cv: Condvar::new() }); GATES.lock().unwrap().push((dir.to_path_buf(), epoch, g.clone())); g } => "Holds the checkpoint of `epoch` in `dir` back until the trainer has asked for it `polls` times.";
+    pub(super) fn knobs(last: &Path, epoch: u32) -> (bool, Option<Arc<Gate>>) => { let Some(dir) = last.parent().and_then(Path::parent) else { return (false, None) }; let mut gates = GATES.lock().unwrap(); let g = gates.iter().position(|(d, e, _)| d == dir && *e == epoch).map(|i| gates.remove(i).2); (INLINE.lock().unwrap().iter().any(|d| d == dir), g) };
+    pub(super) fn wrote(f: &EpochFiles) => { WRITERS.lock().unwrap().push((f.last.clone(), std::thread::current().id())); if let Some(g) = &f.gate { g.wait(); } };
 );
-
-/// Holds the checkpoint of `epoch` in `dir` back until the trainer has asked for it `polls` times.
-pub(in crate::train) fn gate(dir: &Path, epoch: u32, polls: u32) -> Arc<Gate> {
-    let g = Arc::new(Gate { polls, state: Mutex::default(), cv: Condvar::new() });
-    GATES.lock().unwrap().push((dir.to_path_buf(), epoch, g.clone()));
-    g
-}
-pub(super) fn knobs(last: &Path, epoch: u32) -> (bool, Option<Arc<Gate>>) {
-    let Some(dir) = last.parent().and_then(Path::parent) else { return (false, None) };
-    let mut gates = GATES.lock().unwrap();
-    let g = gates.iter().position(|(d, e, _)| d == dir && *e == epoch).map(|i| gates.remove(i).2);
-    (INLINE.lock().unwrap().iter().any(|d| d == dir), g)
-}
-pub(super) fn wrote(f: &EpochFiles) {
-    WRITERS.lock().unwrap().push((f.last.clone(), std::thread::current().id()));
-    if let Some(g) = &f.gate {
-        g.wait();
-    }
-}
 
 fn canonical(mut v: Value) -> Value {
     let o = v.as_object_mut().unwrap();
@@ -90,14 +63,9 @@ fn canonical(mut v: Value) -> Value {
     }
     v
 }
-fn label(v: &Value) -> String {
-    match v["event"].as_str().unwrap() {
-        "step" => format!("step {}/{}", v["epoch"], v["step"]),
-        "epoch" => format!("epoch {}", v["epoch"]),
-        "status" => format!("status {}", v["status"].as_str().unwrap()),
-        other => other.to_string(),
-    }
-}
+crate::short_fns!(
+    fn label(v: &Value) -> String => match v["event"].as_str().unwrap() { "step" => format!("step {}/{}", v["epoch"], v["step"]), "epoch" => format!("epoch {}", v["epoch"]), "status" => format!("status {}", v["status"].as_str().unwrap()), other => other.to_string(), };
+);
 
 type Probe = Box<dyn FnMut(&RunEvent) + Send>;
 
@@ -128,23 +96,10 @@ fn run_in(
     (micro(3, 100, opts).run(), seen.lock().unwrap().clone())
 }
 
-fn reference() -> &'static [Value] {
-    static EVENTS: OnceLock<Vec<Value>> = OnceLock::new();
-    EVENTS.get_or_init(|| {
-        let dir = TestDir::new("train-writer-inline");
-        inline(&dir);
-        let (r, seen) = run_in(&dir, None, None);
-        assert_eq!(r.unwrap().epochs_completed, 3);
-        let mine = writers_in(&dir);
-        assert!(mine.len() == 3 && mine.iter().all(|&t| t == std::thread::current().id()));
-        seen
-    })
-}
-fn assert_failed(seen: &[Value], code: &str) {
-    let [log, status] = &seen[seen.len() - 2..] else { unreachable!() };
-    assert_eq!((label(log), label(status)), ("log".into(), "status failed".into()));
-    assert!(log["message"].as_str().unwrap().starts_with(&format!("run failed ({code})")));
-}
+crate::short_fns!(
+    fn reference() -> &'static [Value] => { static EVENTS: OnceLock<Vec<Value>> = OnceLock::new(); EVENTS.get_or_init(|| { let dir = TestDir::new("train-writer-inline"); inline(&dir); let (r, seen) = run_in(&dir, None, None); assert_eq!(r.unwrap().epochs_completed, 3); let mine = writers_in(&dir); assert!(mine.len() == 3 && mine.iter().all(|&t| t == std::thread::current().id())); seen }) };
+    fn assert_failed(seen: &[Value], code: &str) => { let [log, status] = &seen[seen.len() - 2..] else { unreachable!() }; assert_eq!((label(log), label(status)), ("log".into(), "status failed".into())); assert!(log["message"].as_str().unwrap().starts_with(&format!("run failed ({code})"))); };
+);
 
 #[test]
 fn epoch_files_are_written_while_the_next_epoch_trains() {

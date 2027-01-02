@@ -44,11 +44,9 @@ pub(super) trait TaskHead {
     fn decode(&self, g: &mut Graph, raw: &str) -> String;
 }
 
-fn prefixed(prefix: &str, m: &dyn Module) -> Vec<NamedTensor> {
-    let mut tensors = m.named_tensors();
-    tensors.iter_mut().for_each(|t| t.name = format!("{prefix}.{}", t.name));
-    tensors
-}
+crate::short_fns!(
+    fn prefixed(prefix: &str, m: &dyn Module) -> Vec<NamedTensor> => { let mut tensors = m.named_tensors(); tensors.iter_mut().for_each(|t| t.name = format!("{prefix}.{}", t.name)); tensors };
+);
 
 impl Graph {
     fn anchor_branch(
@@ -74,13 +72,10 @@ impl Graph {
 }
 
 impl TaskHead for FoloSegmentModel {
-    fn metadata(&self) -> Result<CustomMetadata> {
-        FoloSegmentModel::metadata(self)
-    }
-
-    fn tensors(&self) -> Vec<NamedTensor> {
-        [prefixed("proto", &self.proto), prefixed("coef", &self.coef)].concat()
-    }
+    crate::short_fns!(
+        fn metadata(&self) -> Result<CustomMetadata> => FoloSegmentModel::metadata(self);
+        fn tensors(&self) -> Vec<NamedTensor> => [prefixed("proto", &self.proto), prefixed("coef", &self.coef)].concat();
+    );
 
     fn nodes(
         &self,
@@ -117,28 +112,11 @@ impl TaskHead for FoloSegmentModel {
 }
 
 impl TaskHead for FoloPoseModel {
-    fn metadata(&self) -> Result<CustomMetadata> {
-        FoloPoseModel::metadata(self)
-    }
-
-    fn tensors(&self) -> Vec<NamedTensor> {
-        prefixed("kpt", &self.kpt)
-    }
-
-    fn nodes(
-        &self,
-        g: &mut Graph,
-        feats: &[String; 3],
-        _: &Dim,
-        _: DynamicAxes,
-        _: &OnnxOptions,
-    ) -> Result<HeadNodes> {
-        Ok(HeadNodes {
-            anchors: g.anchor_branch("kpt", "kpt_raw", &self.kpt, feats)?,
-            channels: self.kpt.outputs(),
-            others: Vec::new(),
-        })
-    }
+    crate::short_fns!(
+        fn metadata(&self) -> Result<CustomMetadata> => FoloPoseModel::metadata(self);
+        fn tensors(&self) -> Vec<NamedTensor> => prefixed("kpt", &self.kpt);
+        fn nodes(&self, g: &mut Graph, feats: &[String; 3], _: &Dim, _: DynamicAxes, _: &OnnxOptions,) -> Result<HeadNodes> => Ok(HeadNodes { anchors: g.anchor_branch("kpt", "kpt_raw", &self.kpt, feats)?, channels: self.kpt.outputs(), others: Vec::new(), });
+    );
 
     /// [`crate::pose::decode_point`] and the sigmoid of the visibility, in `F32` like the boxes.
     fn decode(&self, g: &mut Graph, raw: &str) -> String {

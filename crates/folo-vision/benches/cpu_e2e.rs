@@ -19,17 +19,9 @@ use folo_vision::Prediction;
 use folo_vision::model::{FoloModel, ModelConfig};
 use folo_vision::predict::{PredictConfig, Predictor};
 
-fn bench_batch(pred: &Predictor, label: &str, set: &[Image], iters: usize) {
-    let st = time_ms(3, iters.div_ceil(4), || pred.predict_batch(set).expect("predict"));
-    let n = set.len() as f64 * 1e3;
-    println!(
-        "{label:<38} median {:>7.2} ms   min {:>7.2}   {:>6.1} img/s (best {:.1})",
-        st.median,
-        st.min,
-        n / st.median,
-        n / st.min
-    );
-}
+crate::common::short_fns!(
+    fn bench_batch(pred: &Predictor, label: &str, set: &[Image], iters: usize) => { let st = time_ms(3, iters.div_ceil(4), || pred.predict_batch(set).expect("predict")); let n = set.len() as f64 * 1e3; println!("{label:<38} median {:>7.2} ms   min {:>7.2}   {:>6.1} img/s (best {:.1})", st.median, st.min, n / st.median, n / st.min); };
+);
 
 fn bench_single(
     name: &str,

@@ -36,13 +36,9 @@ impl MultiLabelRows {
     }
 }
 
-/// A conservative rejection test only. sigmoid(x) <= exp(x), so log(conf)
-/// is a lower bound even for scores rounded to 1. Leave slack for exp/log
-/// rounding and keep all rows for zero, subnormal or invalid thresholds.
-fn logit_floor(nms: &NmsConfig) -> f32 {
-    let conf = nms.candidate_conf();
-    if conf >= f32::MIN_POSITIVE { conf.min(0.5).ln() - 1e-3 } else { f32::NEG_INFINITY }
-}
+crate::short_fns!(
+    fn logit_floor(nms: &NmsConfig) -> f32 => { let conf = nms.candidate_conf(); if conf >= f32::MIN_POSITIVE { conf.min(0.5).ln() - 1e-3 } else { f32::NEG_INFINITY } } => "A conservative rejection test only. sigmoid(x) <= exp(x), so log(conf)\nis a lower bound even for scores rounded to 1. Leave slack for exp/log\nrounding and keep all rows for zero, subnormal or invalid thresholds.";
+);
 
 // Take the read lock inside each image task. The two maps may share storage.
 // Do all work under the lock serially, including any gather for a strided view:

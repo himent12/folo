@@ -7,16 +7,10 @@ use crate::test_util::f32v;
 
 const IGNORE: u8 = 255;
 
-fn logits(dims: [usize; 4], size: f32, seed: u64) -> Tensor {
-    Tensor::rand_uniform(dims, -size, size, &mut Rng::seed(seed))
-}
-
-/// Random masks of the given classes, with every fifth pixel or so ignored.
-fn masks(len: usize, classes: &[u8], seed: u64) -> Vec<u8> {
-    let picks = Tensor::rand_uniform([len], 0.0, 1.0, &mut Rng::seed(seed));
-    let n = classes.len() as f32 * 1.25;
-    f32v(&picks).iter().map(|v| classes.get((v * n) as usize).copied().unwrap_or(IGNORE)).collect()
-}
+crate::short_fns!(
+    fn logits(dims: [usize; 4], size: f32, seed: u64) -> Tensor => Tensor::rand_uniform(dims, -size, size, &mut Rng::seed(seed));
+    fn masks(len: usize, classes: &[u8], seed: u64) -> Vec<u8> => { let picks = Tensor::rand_uniform([len], 0.0, 1.0, &mut Rng::seed(seed)); let n = classes.len() as f32 * 1.25; f32v(&picks).iter().map(|v| classes.get((v * n) as usize).copied().unwrap_or(IGNORE)).collect() } => "Random masks of the given classes, with every fifth pixel or so ignored.";
+);
 
 /// The value of a plane upsampled by `factor`, from the definition of bilinear sampling with half-pixel centers.
 pub(in crate::semseg) fn sample(plane: &[f32], [h, w]: [usize; 2], factor: usize, [y, x]: [usize; 2]) -> f64 {

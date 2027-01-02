@@ -91,29 +91,15 @@ struct Minimum {
 impl Minimum {
     const EMPTY: Self = Self { cost: DISALLOWED_COST, index: None };
 
-    fn offer(&mut self, cost: f64, index: usize) {
-        if cost < self.cost {
-            *self = Self { cost, index: Some(index) };
-        } else if cost == self.cost {
-            self.index = None;
-        }
-    }
-
-    fn active(&self) -> bool {
-        self.cost < DISALLOWED_COST
-    }
+    crate::short_fns!(
+        fn offer(&mut self, cost: f64, index: usize) => if cost < self.cost { *self = Self { cost, index: Some(index) }; } else if cost == self.cost { self.index = None; };
+        fn active(&self) -> bool => self.cost < DISALLOWED_COST;
+    );
 }
 
-fn compact_active(minima: &[Minimum]) -> (Vec<usize>, Vec<usize>) {
-    let (mut active, mut to_compact) = (Vec::new(), vec![usize::MAX; minima.len()]);
-    for (i, m) in minima.iter().enumerate() {
-        if m.active() {
-            to_compact[i] = active.len();
-            active.push(i);
-        }
-    }
-    (active, to_compact)
-}
+crate::short_fns!(
+    fn compact_active(minima: &[Minimum]) -> (Vec<usize>, Vec<usize>) => { let (mut active, mut to_compact) = (Vec::new(), vec![usize::MAX; minima.len()]); for (i, m) in minima.iter().enumerate() { if m.active() { to_compact[i] = active.len(); active.push(i); } } (active, to_compact) };
+);
 
 /// Indexed in original input order, including tracks and detections with no allowed edges.
 pub(super) struct Association {
@@ -151,14 +137,9 @@ pub(super) struct Edges {
 }
 
 impl Edges {
-    /// Allows the current track to take detection `di` at `cost`, which must be far below [`DISALLOWED_COST`].
-    #[inline]
-    pub(super) fn allow(&mut self, di: usize, cost: f64) {
-        debug_assert!(cost.abs() < 1e3);
-        self.list.push((self.track, di, cost));
-        self.rows[self.track].offer(cost, di);
-        self.cols[di].offer(cost, self.track);
-    }
+    crate::short_fns!(
+        #[inline] pub(super) fn allow(&mut self, di: usize, cost: f64) => { debug_assert!(cost.abs() < 1e3); self.list.push((self.track, di, cost)); self.rows[self.track].offer(cost, di); self.cols[di].offer(cost, self.track); } => "Allows the current track to take detection `di` at `cost`, which must be far below [`DISALLOWED_COST`].";
+    );
 }
 
 /// Assigns `nt` tracks to `nd` detections at the lowest total cost. `row` allows the pairs of one track.
@@ -198,11 +179,9 @@ pub(super) fn solve(nt: usize, nd: usize, mut row: impl FnMut(usize, &mut Edges)
     result
 }
 
-/// Whether the boxes share no area. Boxes that only touch do not overlap.
-#[inline]
-pub(super) fn disjoint(a: &Xyxy, b: &Xyxy) -> bool {
-    a.x2 <= b.x1 || a.x1 >= b.x2 || a.y2 <= b.y1 || a.y1 >= b.y2
-}
+crate::short_fns!(
+    #[inline] pub(super) fn disjoint(a: &Xyxy, b: &Xyxy) -> bool => a.x2 <= b.x1 || a.x1 >= b.x2 || a.y2 <= b.y1 || a.y1 >= b.y2 => "Whether the boxes share no area. Boxes that only touch do not overlap.";
+);
 
 /// Matches the predicted boxes of `tracks` to `dets` by their overlap alone.
 pub(super) fn associate<F: BoxFilter, M>(

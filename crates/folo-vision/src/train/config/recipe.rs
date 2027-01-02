@@ -5,79 +5,28 @@ use serde::{Deserialize, Serialize};
 use super::{LrScheduleKind, OptimizerChoice, TrainConfig};
 use crate::error::{Error, Result};
 
-/// Built-in zero-teacher training recipe presets for [`TrainConfig::for_recipe`].
-///
-/// Every recipe is pure zero-teacher (no external teacher weights or VFM banks required) and
-/// can be overridden field-by-field via explicit CLI flags or `--set KEY=VALUE`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TrainRecipe {
-    /// Default unified training recipe ([`TrainConfig::for_arch`]); supports `folo-*` and `folo2-*`.
-    #[default]
-    Standard,
-    /// Pure zero-teacher FOLO v2 CNN frontier recipe (`folo2-*` only).
+crate::pub_enums! {
+    /// Built-in zero-teacher training recipe presets for [`TrainConfig::for_recipe`].
     ///
-    /// Enables Looped-FDR (`2` loops + cls-context + 4-edge bilinear sampling), mHC neck,
-    /// IoU head, FullPAD-Lite, `SparseQueryRefiner` (`K = 300`, `2` layers, CDN + aux),
-    /// MAL (`gamma = 1.5`), DFL-OT (`0.25`), GoLSD (`0.5`), eps-free STAL (`16 px`),
-    /// LSJ (`0.1..=2.0`, 6-epoch taper), multi-scale (`0.25`, interval `16`),
-    /// `keep_last_epochs = 5`, Power EMA, and cosine LR decay.
-    Frontier,
-    /// Pure zero-teacher FOLO v2 ViT+STA frontier recipe (`folo2-*` only).
-    ///
-    /// Builds on [`Self::Frontier`] with a scale-matched ViT+STA backbone (`vit_t` for `n`/`s`,
-    /// `dinov2_s_reg4` for `m`/`l`/`x`; [`Self::vit_backbones_for_scale`] lists the larger choices for
-    /// `v2_vit_backbone`), Rich-STA detail refinement, per-block gradient checkpointing, and `optimizer = auto`
-    /// (`auto_rule >= 7` auto-resolves AdamW `lr0 = 5e-4`, `wd = 0.05`, `backbone_lr_scale = 0.5`,
-    /// and `backbone_layer_decay = 0.85`).
-    Vit,
-    /// Pure zero-teacher FOLO v2 ConvNeXt recipe (`folo2-*` only).
-    ///
-    /// [`Self::Frontier`] with a scale-matched ConvNeXt backbone (`convnext_t` for `n`/`s`/`m`, `convnext_s` for
-    /// `l`, `convnext_b` for `x`), per-block gradient checkpointing, and the same `optimizer = auto` AdamW and
-    /// layer-wise LR decay as [`Self::Vit`]. Start it from a converted checkpoint
-    /// (`scripts/convert_backbone.py`) with `--weights`.
-    ConvNeXt,
+    /// Every recipe is pure zero-teacher (no external teacher weights or VFM banks required) and
+    /// can be overridden field-by-field via explicit CLI flags or `--set KEY=VALUE`.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    pub enum TrainRecipe {
+        #[default] Standard => "Default unified training recipe ([`TrainConfig::for_arch`]); supports `folo-*` and `folo2-*`.",
+        Frontier => "Pure zero-teacher FOLO v2 CNN frontier recipe (`folo2-*` only).\n\nEnables Looped-FDR (`2` loops + cls-context + 4-edge bilinear sampling), mHC neck,\nIoU head, FullPAD-Lite, `SparseQueryRefiner` (`K = 300`, `2` layers, CDN + aux),\nMAL (`gamma = 1.5`), DFL-OT (`0.25`), GoLSD (`0.5`), eps-free STAL (`16 px`),\nLSJ (`0.1..=2.0`, 6-epoch taper), multi-scale (`0.25`, interval `16`),\n`keep_last_epochs = 5`, Power EMA, and cosine LR decay.",
+        Vit => "Pure zero-teacher FOLO v2 ViT+STA frontier recipe (`folo2-*` only).\n\nBuilds on [`Self::Frontier`] with a scale-matched ViT+STA backbone (`vit_t` for `n`/`s`,\n`dinov2_s_reg4` for `m`/`l`/`x`; [`Self::vit_backbones_for_scale`] lists the larger choices for\n`v2_vit_backbone`), Rich-STA detail refinement, per-block gradient checkpointing, and `optimizer = auto`\n(`auto_rule >= 7` auto-resolves AdamW `lr0 = 5e-4`, `wd = 0.05`, `backbone_lr_scale = 0.5`,\nand `backbone_layer_decay = 0.85`).",
+        ConvNeXt => "Pure zero-teacher FOLO v2 ConvNeXt recipe (`folo2-*` only).\n\n[`Self::Frontier`] with a scale-matched ConvNeXt backbone (`convnext_t` for `n`/`s`/`m`, `convnext_s` for\n`l`, `convnext_b` for `x`), per-block gradient checkpointing, and the same `optimizer = auto` AdamW and\nlayer-wise LR decay as [`Self::Vit`]. Start it from a converted checkpoint\n(`scripts/convert_backbone.py`) with `--weights`.",
+    }
 }
 
 impl TrainRecipe {
-    /// Canonical lowercase name (`"standard"`, `"frontier"`, `"vit"`, `"convnext"`).
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Standard => "standard",
-            Self::Frontier => "frontier",
-            Self::Vit => "vit",
-            Self::ConvNeXt => "convnext",
-        }
-    }
-
-    /// Scale-matched ViT+STA backbone for [`Self::Vit`]: `vit_t` on `n`/`s`, `dinov2_s_reg4` on `m`/`l`/`x`.
-    pub fn vit_backbone_for_scale(scale: &str) -> Result<&'static str> {
-        Ok(Self::vit_backbones_for_scale(scale)?[0])
-    }
-
-    /// ViT+STA backbones that suit `scale`, smallest first. The first one is the [`Self::Vit`] default; pick a
-    /// larger one with `--set v2_vit_backbone=NAME` or by starting from weights that have it.
-    pub fn vit_backbones_for_scale(scale: &str) -> Result<&'static [&'static str]> {
-        match scale {
-            "n" | "s" => Ok(&["vit_t", "dinov2_s_reg4"]),
-            "m" => Ok(&["dinov2_s_reg4"]),
-            "l" => Ok(&["dinov2_s_reg4", "dinov2_b_reg4"]),
-            "x" => Ok(&["dinov2_s_reg4", "dinov2_b_reg4", "dinov2_l_reg4"]),
-            other => Err(unknown_scale(other)),
-        }
-    }
-
-    /// Scale-matched backbone for [`Self::ConvNeXt`]: `convnext_t` on `n`/`s`/`m`, `convnext_s` on `l`,
-    /// `convnext_b` on `x`.
-    pub fn convnext_backbone_for_scale(scale: &str) -> Result<&'static str> {
-        match scale {
-            "n" | "s" | "m" => Ok("convnext_t"),
-            "l" => Ok("convnext_s"),
-            "x" => Ok("convnext_b"),
-            other => Err(unknown_scale(other)),
-        }
-    }
+    crate::short_fns!(
+        pub const fn as_str(self) -> &'static str => match self { Self::Standard => "standard", Self::Frontier => "frontier", Self::Vit => "vit", Self::ConvNeXt => "convnext", } => "Canonical lowercase name (`\"standard\"`, `\"frontier\"`, `\"vit\"`, `\"convnext\"`).";
+        pub fn vit_backbone_for_scale(scale: &str) -> Result<&'static str> => Ok(Self::vit_backbones_for_scale(scale)?[0]) => "Scale-matched ViT+STA backbone for [`Self::Vit`]: `vit_t` on `n`/`s`, `dinov2_s_reg4` on `m`/`l`/`x`.";
+        pub fn vit_backbones_for_scale(scale: &str) -> Result<&'static [&'static str]> => match scale { "n" | "s" => Ok(&["vit_t", "dinov2_s_reg4"]), "m" => Ok(&["dinov2_s_reg4"]), "l" => Ok(&["dinov2_s_reg4", "dinov2_b_reg4"]), "x" => Ok(&["dinov2_s_reg4", "dinov2_b_reg4", "dinov2_l_reg4"]), other => Err(unknown_scale(other)), } => "ViT+STA backbones that suit `scale`, smallest first. The first one is the [`Self::Vit`] default; pick a\nlarger one with `--set v2_vit_backbone=NAME` or by starting from weights that have it.";
+        pub fn convnext_backbone_for_scale(scale: &str) -> Result<&'static str> => match scale { "n" | "s" | "m" => Ok("convnext_t"), "l" => Ok("convnext_s"), "x" => Ok("convnext_b"), other => Err(unknown_scale(other)), } => "Scale-matched backbone for [`Self::ConvNeXt`]: `convnext_t` on `n`/`s`/`m`, `convnext_s` on `l`,\n`convnext_b` on `x`.";
+    );
 }
 
 fn unknown_scale(scale: &str) -> Error {
@@ -93,17 +42,9 @@ impl std::fmt::Display for TrainRecipe {
 impl std::str::FromStr for TrainRecipe {
     type Err = Error;
 
-    fn from_str(s: &str) -> Result<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "standard" => Ok(Self::Standard),
-            "frontier" => Ok(Self::Frontier),
-            "vit" => Ok(Self::Vit),
-            "convnext" => Ok(Self::ConvNeXt),
-            other => Err(Error::Config(format!(
-                "unknown training recipe `{other}` (expected standard, frontier, vit, or convnext)"
-            ))),
-        }
-    }
+    crate::short_fns!(
+        fn from_str(s: &str) -> Result<Self> => match s.trim().to_ascii_lowercase().as_str() { "standard" => Ok(Self::Standard), "frontier" => Ok(Self::Frontier), "vit" => Ok(Self::Vit), "convnext" => Ok(Self::ConvNeXt), other => Err(Error::Config(format!("unknown training recipe `{other}` (expected standard, frontier, vit, or convnext)"))), };
+    );
 }
 
 impl TrainConfig {

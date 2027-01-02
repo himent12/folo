@@ -1,38 +1,13 @@
 use super::*;
 
-fn pattern_img(w: u32, h: u32, pixel: impl Fn(usize, usize, usize) -> usize) -> Image {
-    let mut img = Image::new(w, h, [0; 3]);
-    let w = w as usize;
-    for (n, byte) in img.data.iter_mut().enumerate() {
-        *byte = pixel((n / 3) % w, n / (w * 3), n % 3) as u8;
-    }
-    img
-}
-
-fn pattern() -> Image {
-    pattern_img(96, 63, |x, y, k| {
-        x * 3 + y * 5 + k * 37 + usize::from(x >= 15) * 90 + usize::from(y >= 49) * 72
-    })
-}
-
-fn candidate() -> Detection {
-    Detection { score: 0.75, class: 9, bbox: Xyxy::new(13., 5.125, 81., 50.5) }
-}
-
-fn map_det(lb: &Letterbox, score: f32, class: u32, xyxy: [f32; 4]) -> Detection {
-    Detection { score, class, bbox: Xyxy::from_array(lb.map_xyxy(xyxy)) }
-}
-
-fn make_planar_f32(img: &Image, lb: &Letterbox) -> Vec<f32> {
-    let mut out = vec![0f32; 3 * lb.out[0] as usize * lb.out[1] as usize];
-    lb.apply_planar_f32(img, 114, 1.0 / 255.0, &mut out);
-    out
-}
-fn make_rgb0(img: &Image, lb: &Letterbox) -> Vec<u32> {
-    let mut out = vec![0u32; lb.out[0] as usize * lb.out[1] as usize];
-    lb.apply_rgb0_u8(img, 114, &mut out);
-    out
-}
+crate::short_fns!(
+    fn pattern_img(w: u32, h: u32, pixel: impl Fn(usize, usize, usize) -> usize) -> Image => { let mut img = Image::new(w, h, [0; 3]); let w = w as usize; for (n, byte) in img.data.iter_mut().enumerate() { *byte = pixel((n / 3) % w, n / (w * 3), n % 3) as u8; } img };
+    fn pattern() -> Image => pattern_img(96, 63, |x, y, k| { x * 3 + y * 5 + k * 37 + usize::from(x >= 15) * 90 + usize::from(y >= 49) * 72 });
+    fn candidate() -> Detection => Detection { score: 0.75, class: 9, bbox: Xyxy::new(13., 5.125, 81., 50.5) };
+    fn map_det(lb: &Letterbox, score: f32, class: u32, xyxy: [f32; 4]) -> Detection => Detection { score, class, bbox: Xyxy::from_array(lb.map_xyxy(xyxy)) };
+    fn make_planar_f32(img: &Image, lb: &Letterbox) -> Vec<f32> => { let mut out = vec![0f32; 3 * lb.out[0] as usize * lb.out[1] as usize]; lb.apply_planar_f32(img, 114, 1.0 / 255.0, &mut out); out };
+    fn make_rgb0(img: &Image, lb: &Letterbox) -> Vec<u32> => { let mut out = vec![0u32; lb.out[0] as usize * lb.out[1] as usize]; lb.apply_rgb0_u8(img, 114, &mut out); out };
+);
 
 #[test]
 fn batch_rows_read_their_own_pixels_and_padding() {
@@ -456,11 +431,9 @@ fn multi_image_planar_f32_and_rgb0_batches_match_reference_with_distinct_padding
     );
 }
 
-fn planar_u8(img: &Image, lb: &Letterbox, pad: u8) -> (ImageMeta, Vec<u8>) {
-    let canvas = lb.apply(img, pad);
-    let bytes = (0..3).flat_map(|k| canvas.data.iter().skip(k).step_by(3).copied()).collect();
-    (ImageMeta { index: 0, orig_size: lb.orig, ratio: lb.ratio, pad: lb.pad }, bytes)
-}
+crate::short_fns!(
+    fn planar_u8(img: &Image, lb: &Letterbox, pad: u8) -> (ImageMeta, Vec<u8>) => { let canvas = lb.apply(img, pad); let bytes = (0..3).flat_map(|k| canvas.data.iter().skip(k).step_by(3).copied()).collect(); (ImageMeta { index: 0, orig_size: lb.orig, ratio: lb.ratio, pad: lb.pad }, bytes) };
+);
 
 // Compare every pixel layout against the RGB result for the same gate and edge table.
 #[track_caller]
@@ -490,14 +463,9 @@ fn check_layouts(
     assert_eq!(out, expected, "planar u8 {w}x{h}");
 }
 
-fn custom_table() -> LoadedEdgeTable {
-    let mut custom = LoadedEdgeTable::builtin();
-    for w in &mut custom.out {
-        *w = -(*w) * 1.5;
-    }
-    custom.offset += 1.25;
-    custom
-}
+crate::short_fns!(
+    fn custom_table() -> LoadedEdgeTable => { let mut custom = LoadedEdgeTable::builtin(); for w in &mut custom.out { *w = -(*w) * 1.5; } custom.offset += 1.25; custom };
+);
 #[test]
 fn edge_max_area_frac_preserves_large_boxes_refines_small_and_rejects_invalid() {
     let img = pattern(); // 96 x 63 = 6048 px²

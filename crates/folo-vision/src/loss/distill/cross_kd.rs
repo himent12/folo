@@ -12,12 +12,9 @@ use super::{
 };
 use crate::loss::{invalid, zero_connected};
 
-fn zero_cross_total(box_f32: &Tensor, cls_f32: &Tensor) -> Result<Tensor> {
-    if cls_f32.device() != box_f32.device() {
-        return Err(invalid("cross_kd_loss: student_cross_box and student_cross_cls must share a device"));
-    }
-    zero_connected("cross_kd_zero", &[box_f32, cls_f32])
-}
+crate::short_fns!(
+    fn zero_cross_total(box_f32: &Tensor, cls_f32: &Tensor) -> Result<Tensor> => { if cls_f32.device() != box_f32.device() { return Err(invalid("cross_kd_loss: student_cross_box and student_cross_cls must share a device")); } zero_connected("cross_kd_zero", &[box_f32, cls_f32]) };
+);
 
 fn prepare_cross_kd(
     op: &'static str,

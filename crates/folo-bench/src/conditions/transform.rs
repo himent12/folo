@@ -23,14 +23,9 @@ use super::{
 // Applying a condition
 // ---------------------------------------------------------------------------------------------------------------
 
-/// The table index of a severity, or [`Error::Severity`] outside `1..=BENCH_SEVERITIES`.
-pub(super) fn level(severity: u8) -> Result<usize, Error> {
-    if (1..=BENCH_SEVERITIES).contains(&severity) {
-        Ok(severity as usize - 1)
-    } else {
-        Err(Error::Severity(severity))
-    }
-}
+crate::short_fns!(
+    pub(super) fn level(severity: u8) -> Result<usize, Error> => if (1..=BENCH_SEVERITIES).contains(&severity) { Ok(severity as usize - 1) } else { Err(Error::Severity(severity)) } => "The table index of a severity, or [`Error::Severity`] outside `1..=BENCH_SEVERITIES`.";
+);
 
 /// `image` under `condition` at `severity` (`1..=5`), and the true boxes in the variant's coordinates.
 ///
@@ -154,74 +149,15 @@ pub fn moved_boxes(
     Ok(boxes)
 }
 
-/// [`Condition::Distance`]'s box mapping: input coordinate x lands on `ox + x · w2 / w` (`area_taps`), as the
-/// pixels do.
-fn distance_boxes(boxes: &mut [BBox], w: usize, h: usize, s: f32) {
-    let (w2, h2) = (shrink(w, s), shrink(h, s));
-    let (ox, oy) = ((w - w2) / 2, (h - h2) / 2);
-    let (sx, sy) = (w2 as f64 / w as f64, h2 as f64 / h as f64);
-    let (fx, fy) = (|x: f32| (ox as f64 + x as f64 * sx) as f32, |y: f32| (oy as f64 + y as f64 * sy) as f32);
-    for b in boxes {
-        (b.x1, b.y1, b.x2, b.y2) = (fx(b.x1), fy(b.y1), fx(b.x2), fy(b.y2));
-    }
-}
-
-/// `n · s` rounded, at least 1 and at most `n`.
-fn shrink(n: usize, s: f32) -> usize {
-    ((n as f64 * s as f64).round() as usize).clamp(1, n)
-}
-
-/// Allocate an output RGB buffer matching `raw` and run `f(y, src_row, dst_row)` over every row.
-fn map_rows(raw: &[u8], w: usize, f: impl Fn(usize, &[u8], &mut [u8]) + Sync) -> Vec<u8> {
-    let stride = w * 3;
-    let mut out = vec![0u8; raw.len()];
-    for_rows(&mut out, stride, |y, dst| f(y, &raw[y * stride..(y + 1) * stride], dst));
-    out
-}
-
-/// Every value through `f(value)`, by one shared 256-entry table over contiguous bytes.
-fn map_values_shared(raw: &[u8], w: usize, f: impl Fn(u8) -> u8) -> Vec<u8> {
-    let lut: [u8; 256] = std::array::from_fn(|v| f(v as u8));
-    map_rows(raw, w, |_, src, dst| {
-        for (o, &s) in dst.iter_mut().zip(src) {
-            *o = lut[s as usize];
-        }
-    })
-}
-
-/// Every value through `f(channel, value)`, by a table per channel.
-fn map_values(raw: &[u8], w: usize, f: impl Fn(usize, u8) -> u8) -> Vec<u8> {
-    let luts: [[u8; 256]; 3] = std::array::from_fn(|c| std::array::from_fn(|v| f(c, v as u8)));
-    let [l0, l1, l2] = &luts;
-    map_rows(raw, w, |_, src, dst| {
-        for (o, s) in dst.as_chunks_mut::<3>().0.iter_mut().zip(src.as_chunks::<3>().0) {
-            o[0] = l0[s[0] as usize];
-            o[1] = l1[s[1] as usize];
-            o[2] = l2[s[2] as usize];
-        }
-    })
-}
-
-/// Additive row-seeded Gaussian noise (per pixel and channel, in 8-bit levels).
-pub(crate) fn sensor_noise(raw: &[u8], w: usize, sigma: f32, seed: u64) -> Vec<u8> {
-    map_rows(raw, w, |y, src, dst| {
-        let mut rng = row_rng(seed, y);
-        for (o, &v) in dst.iter_mut().zip(src) {
-            *o = (v as f32 + sigma * gauss(&mut rng) + 0.5).clamp(0.0, 255.0) as u8;
-        }
-    })
-}
-
-/// Gain in linear light, then shot and read noise in linear light (per pixel and channel).
-pub(crate) fn low_light(raw: &[u8], w: usize, gain: f32, n: f32, seed: u64) -> Vec<u8> {
-    let t = srgb();
-    let s_lut: [f32; 256] = std::array::from_fn(|v| t.lin(v as u8) * gain);
-    let sigma_lut: [f32; 256] = std::array::from_fn(|v| n * (s_lut[v] + 0.004).sqrt());
-    map_rows(raw, w, |y, src, dst| {
-        let mut rng = row_rng(seed, y);
-        t.enc_row(src, dst, |v| s_lut[v as usize] + sigma_lut[v as usize] * gauss(&mut rng));
-    })
-}
+crate::short_fns!(
+    fn distance_boxes(boxes: &mut [BBox], w: usize, h: usize, s: f32) => { let (w2, h2) = (shrink(w, s), shrink(h, s)); let (ox, oy) = ((w - w2) / 2, (h - h2) / 2); let (sx, sy) = (w2 as f64 / w as f64, h2 as f64 / h as f64); let (fx, fy) = (|x: f32| (ox as f64 + x as f64 * sx) as f32, |y: f32| (oy as f64 + y as f64 * sy) as f32); for b in boxes { (b.x1, b.y1, b.x2, b.y2) = (fx(b.x1), fy(b.y1), fx(b.x2), fy(b.y2)); } } => "[`Condition::Distance`]'s box mapping: input coordinate x lands on `ox + x · w2 / w` (`area_taps`), as the\npixels do.";
+    fn shrink(n: usize, s: f32) -> usize => ((n as f64 * s as f64).round() as usize).clamp(1, n) => "`n · s` rounded, at least 1 and at most `n`.";
+    fn map_rows(raw: &[u8], w: usize, f: impl Fn(usize, &[u8], &mut [u8]) + Sync) -> Vec<u8> => { let stride = w * 3; let mut out = vec![0u8; raw.len()]; for_rows(&mut out, stride, |y, dst| f(y, &raw[y * stride..(y + 1) * stride], dst)); out } => "Allocate an output RGB buffer matching `raw` and run `f(y, src_row, dst_row)` over every row.";
+    fn map_values_shared(raw: &[u8], w: usize, f: impl Fn(u8) -> u8) -> Vec<u8> => { let lut: [u8; 256] = std::array::from_fn(|v| f(v as u8)); map_rows(raw, w, |_, src, dst| { for (o, &s) in dst.iter_mut().zip(src) { *o = lut[s as usize]; } }) } => "Every value through `f(value)`, by one shared 256-entry table over contiguous bytes.";
+    fn map_values(raw: &[u8], w: usize, f: impl Fn(usize, u8) -> u8) -> Vec<u8> => { let luts: [[u8; 256]; 3] = std::array::from_fn(|c| std::array::from_fn(|v| f(c, v as u8))); let [l0, l1, l2] = &luts; map_rows(raw, w, |_, src, dst| { for (o, s) in dst.as_chunks_mut::<3>().0.iter_mut().zip(src.as_chunks::<3>().0) { o[0] = l0[s[0] as usize]; o[1] = l1[s[1] as usize]; o[2] = l2[s[2] as usize]; } }) } => "Every value through `f(channel, value)`, by a table per channel.";
+    pub(crate) fn sensor_noise(raw: &[u8], w: usize, sigma: f32, seed: u64) -> Vec<u8> => map_rows(raw, w, |y, src, dst| { let mut rng = row_rng(seed, y); for (o, &v) in dst.iter_mut().zip(src) { *o = (v as f32 + sigma * gauss(&mut rng) + 0.5).clamp(0.0, 255.0) as u8; } }) => "Additive row-seeded Gaussian noise (per pixel and channel, in 8-bit levels).";
+    pub(crate) fn low_light(raw: &[u8], w: usize, gain: f32, n: f32, seed: u64) -> Vec<u8> => { let t = srgb(); let s_lut: [f32; 256] = std::array::from_fn(|v| t.lin(v as u8) * gain); let sigma_lut: [f32; 256] = std::array::from_fn(|v| n * (s_lut[v] + 0.004).sqrt()); map_rows(raw, w, |y, src, dst| { let mut rng = row_rng(seed, y); t.enc_row(src, dst, |v| s_lut[v as usize] + sigma_lut[v as usize] * gauss(&mut rng)); }) } => "Gain in linear light, then shot and read noise in linear light (per pixel and channel).";
+);
 
 /// The taps of a linear blur of `length` px along a direction drawn from `seed`: the segment, centred on the
 /// pixel, sampled every half pixel and splatted bilinearly onto the pixel grid, normalised to sum 1.

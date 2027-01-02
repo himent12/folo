@@ -2,21 +2,9 @@
 
 use crate::boxes::{Xyxy, iou_f64};
 
-/// Matrix-NMS (Wang et al. 2020) over `boxes` and `scores` (not required to be pre-sorted).
-///
-/// - `sigma == None`: Linear Matrix-NMS; `sigma == Some(s)`: Gaussian Matrix-NMS.
-///
-/// # Panics
-/// If `boxes.len() != scores.len()`, or `sigma` is `Some(s)` with `!s.is_finite() || s <= 0.0`.
-pub fn matrix_nms_sorted(
-    boxes: &[Xyxy],
-    scores: &[f32],
-    score_thr: f32,
-    sigma: Option<f32>,
-    limit: usize,
-) -> Vec<(usize, f32)> {
-    matrix_nms_sorted_inner(boxes, scores, |_| score_thr, false, sigma, limit)
-}
+crate::short_fns!(
+    pub fn matrix_nms_sorted(boxes: &[Xyxy], scores: &[f32], score_thr: f32, sigma: Option<f32>, limit: usize,) -> Vec<(usize, f32)> => matrix_nms_sorted_inner(boxes, scores, |_| score_thr, false, sigma, limit) => "Matrix-NMS (Wang et al. 2020) over `boxes` and `scores` (not required to be pre-sorted).\n\n- `sigma == None`: Linear Matrix-NMS; `sigma == Some(s)`: Gaussian Matrix-NMS.\n\n# Panics\nIf `boxes.len() != scores.len()`, or `sigma` is `Some(s)` with `!s.is_finite() || s <= 0.0`.";
+);
 
 pub(super) fn matrix_nms_sorted_inner(
     boxes: &[Xyxy],

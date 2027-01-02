@@ -11,26 +11,11 @@ use crate::model::head::LEVELS;
 use crate::model::{Backbone, FoloModel, HeadMode};
 
 impl Graph {
-    fn bottleneck(&mut self, p: &str, b: &Bottleneck, x: &str) -> Result<String> {
-        let y = self.conv(&format!("{p}.cv1"), &b.cv1, x)?;
-        let y = self.conv(&format!("{p}.cv2"), &b.cv2, &y)?;
-        Ok(if b.residual { self.add(&format!("{p}.add"), x, &y) } else { y })
-    }
-
-    fn c3k(&mut self, p: &str, c: &C3k, x: &str) -> Result<String> {
-        let mut a = self.conv(&format!("{p}.cv1"), &c.cv1, x)?;
-        for (j, b) in c.blocks.iter().enumerate() {
-            a = self.bottleneck(&format!("{p}.block{j}"), b, &a)?;
-        }
-        let b = self.conv(&format!("{p}.cv2"), &c.cv2, x)?;
-        let cat = self.concat(&format!("{p}.cat"), &[&a, &b], 1);
-        self.conv(&format!("{p}.cv3"), &c.cv3, &cat)
-    }
-
-    fn c3k2(&mut self, p: &str, c: &C3k2, x: &str) -> Result<String> {
-        let y = self.conv(&format!("{p}.cv1"), &c.cv1, x)?;
-        self.c3k2_after_projection(p, c, &y)
-    }
+    crate::short_fns!(
+        fn bottleneck(&mut self, p: &str, b: &Bottleneck, x: &str) -> Result<String> => { let y = self.conv(&format!("{p}.cv1"), &b.cv1, x)?; let y = self.conv(&format!("{p}.cv2"), &b.cv2, &y)?; Ok(if b.residual { self.add(&format!("{p}.add"), x, &y) } else { y }) };
+        fn c3k(&mut self, p: &str, c: &C3k, x: &str) -> Result<String> => { let mut a = self.conv(&format!("{p}.cv1"), &c.cv1, x)?; for (j, b) in c.blocks.iter().enumerate() { a = self.bottleneck(&format!("{p}.block{j}"), b, &a)?; } let b = self.conv(&format!("{p}.cv2"), &c.cv2, x)?; let cat = self.concat(&format!("{p}.cat"), &[&a, &b], 1); self.conv(&format!("{p}.cv3"), &c.cv3, &cat) };
+        fn c3k2(&mut self, p: &str, c: &C3k2, x: &str) -> Result<String> => { let y = self.conv(&format!("{p}.cv1"), &c.cv1, x)?; self.c3k2_after_projection(p, c, &y) };
+    );
 
     fn c3k2_after_projection(&mut self, p: &str, c: &C3k2, y: &str) -> Result<String> {
         let half = (out_channels(&c.cv1) / 2) as i64;
@@ -46,15 +31,9 @@ impl Graph {
         self.conv(&format!("{p}.cv2"), &c.cv2, &cat)
     }
 
-    pub(super) fn sppf(&mut self, p: &str, s: &Sppf, x: &str) -> Result<String> {
-        let mut ys = vec![self.conv(&format!("{p}.cv1"), &s.cv1, x)?];
-        let (k, pad) = (s.k as i64, (s.k / 2) as i64);
-        for i in 1..=3 {
-            ys.push(self.maxpool(&format!("{p}.pool{i}"), &ys[i - 1], k, pad));
-        }
-        let cat = self.concat(&format!("{p}.cat"), &ys, 1);
-        self.conv(&format!("{p}.cv2"), &s.cv2, &cat)
-    }
+    crate::short_fns!(
+        pub(super) fn sppf(&mut self, p: &str, s: &Sppf, x: &str) -> Result<String> => { let mut ys = vec![self.conv(&format!("{p}.cv1"), &s.cv1, x)?]; let (k, pad) = (s.k as i64, (s.k / 2) as i64); for i in 1..=3 { ys.push(self.maxpool(&format!("{p}.pool{i}"), &ys[i - 1], k, pad)); } let cat = self.concat(&format!("{p}.cat"), &ys, 1); self.conv(&format!("{p}.cv2"), &s.cv2, &cat) };
+    );
 
     fn attention(&mut self, p: &str, at: &Attention, x: &str) -> Result<String> {
         let (heads, kd, hd) = (at.heads as i64, at.key_dim as i64, at.head_dim as i64);
@@ -76,13 +55,9 @@ impl Graph {
         self.conv(&format!("{p}.proj"), &at.proj, &sum)
     }
 
-    fn psa_block(&mut self, p: &str, b: &PsaBlock, x: &str) -> Result<String> {
-        let a = self.attention(&format!("{p}.attn"), &b.attn, x)?;
-        let x = self.add(&format!("{p}.attn_add"), x, &a);
-        let y = self.conv(&format!("{p}.ffn1"), &b.ffn1, &x)?;
-        let y = self.conv(&format!("{p}.ffn2"), &b.ffn2, &y)?;
-        Ok(self.add(&format!("{p}.ffn_add"), &x, &y))
-    }
+    crate::short_fns!(
+        fn psa_block(&mut self, p: &str, b: &PsaBlock, x: &str) -> Result<String> => { let a = self.attention(&format!("{p}.attn"), &b.attn, x)?; let x = self.add(&format!("{p}.attn_add"), x, &a); let y = self.conv(&format!("{p}.ffn1"), &b.ffn1, &x)?; let y = self.conv(&format!("{p}.ffn2"), &b.ffn2, &y)?; Ok(self.add(&format!("{p}.ffn_add"), &x, &y)) };
+    );
 
     fn c2psa(&mut self, p: &str, c: &C2Psa, x: &str) -> Result<String> {
         let y = self.conv(&format!("{p}.cv1"), &c.cv1, x)?;
@@ -95,15 +70,9 @@ impl Graph {
         self.conv(&format!("{p}.cv2"), &c.cv2, &cat)
     }
 
-    pub(super) fn upsample(&mut self, name: &str, x: &str) -> String {
-        let scales = self.f32_init("const.f32.upsample_scales", &[4], &[1.0, 1.0, 2.0, 2.0]);
-        let a = &[
-            ("mode", AttrValue::Str("nearest".into())),
-            ("coordinate_transformation_mode", AttrValue::Str("asymmetric".into())),
-            ("nearest_mode", AttrValue::Str("floor".into())),
-        ];
-        self.node("Resize", name, &[x, "", &scales], a)
-    }
+    crate::short_fns!(
+        pub(super) fn upsample(&mut self, name: &str, x: &str) -> String => { let scales = self.f32_init("const.f32.upsample_scales", &[4], &[1.0, 1.0, 2.0, 2.0]); let a = &[("mode", AttrValue::Str("nearest".into())), ("coordinate_transformation_mode", AttrValue::Str("asymmetric".into())), ("nearest_mode", AttrValue::Str("floor".into())),]; self.node("Resize", name, &[x, "", &scales], a) };
+    );
 
     // For a pointwise projection, W [up(x), y] + b = up(W0 x) + (W1 y + b).
     // Keep one ordinary weight initializer so consumers can fold the constant split.

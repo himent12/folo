@@ -47,16 +47,9 @@ pub_enums! {
 }
 
 impl CheckpointTier {
-    /// Wire / diagnostic identifier for this capability tier.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::CocoO2m => "coco_o2m",
-            Self::CustomO2m => "custom_o2m",
-            Self::IouHeadO2m => "iou_head",
-            Self::O2o => "o2o",
-            Self::NonStandard => "non_standard",
-        }
-    }
+    crate::short_fns!(
+        pub fn as_str(self) -> &'static str => match self { Self::CocoO2m => "coco_o2m", Self::CustomO2m => "custom_o2m", Self::IouHeadO2m => "iou_head", Self::O2o => "o2o", Self::NonStandard => "non_standard", } => "Wire / diagnostic identifier for this capability tier.";
+    );
 }
 
 pub_structs! {
@@ -94,14 +87,9 @@ impl CheckpointProfile {
         }
     }
 
-    /// Inspect capabilities from an opened `.folo` [`ModelFile`] without loading tensor weights.
-    ///
-    /// Recognizes explicit `folo.coco_fit` metadata as well as known published COCO checkpoint digests.
-    pub fn from_file(file: &ModelFile) -> Self {
-        let mut profile = Self::from_metadata(file.metadata());
-        profile.coco_fit = file_has_coco_fit(file);
-        profile
-    }
+    crate::short_fns!(
+        pub fn from_file(file: &ModelFile) -> Self => { let mut profile = Self::from_metadata(file.metadata()); profile.coco_fit = file_has_coco_fit(file); profile } => "Inspect capabilities from an opened `.folo` [`ModelFile`] without loading tensor weights.\n\nRecognizes explicit `folo.coco_fit` metadata as well as known published COCO checkpoint digests.";
+    );
 
     /// Inspect capabilities from a `.folo` file's [`Metadata`] without loading weights.
     ///
@@ -181,16 +169,9 @@ pub_enums! {
 impl MultiViewMode {
     short_fns!(#[inline] pub fn supports_refine_edges(self) -> bool => matches!(self, Self::SinglePass) => "True when single-pass RGB edge refinement (`refine_edges`) can run in this mode.";);
 
-    /// Human-readable name for error and advisory messages.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::SinglePass => "single-pass",
-            Self::Tile => "SAHI tiled inference",
-            Self::Tta => "TTA",
-            Self::Paired => "paired views",
-            Self::Pyramid => "pyramid views",
-        }
-    }
+    crate::short_fns!(
+        pub fn as_str(self) -> &'static str => match self { Self::SinglePass => "single-pass", Self::Tile => "SAHI tiled inference", Self::Tta => "TTA", Self::Paired => "paired views", Self::Pyramid => "pyramid views", } => "Human-readable name for error and advisory messages.";
+    );
 }
 
 pub_structs! {
@@ -236,17 +217,9 @@ pub_structs! {
     }
 }
 
-/// Wire name for [`NmsKind`] matching `folo-server`'s `nms_kind` strings.
-pub fn nms_kind_as_str(kind: NmsKind) -> &'static str {
-    match kind {
-        NmsKind::Standard => "standard",
-        NmsKind::Diou => "diou",
-        NmsKind::SoftLinear => "soft_linear",
-        NmsKind::SoftGaussian { .. } => "soft_gaussian",
-        NmsKind::MatrixLinear => "matrix_linear",
-        NmsKind::MatrixGaussian { .. } => "matrix_gaussian",
-    }
-}
+crate::short_fns!(
+    pub fn nms_kind_as_str(kind: NmsKind) -> &'static str => match kind { NmsKind::Standard => "standard", NmsKind::Diou => "diou", NmsKind::SoftLinear => "soft_linear", NmsKind::SoftGaussian { .. } => "soft_gaussian", NmsKind::MatrixLinear => "matrix_linear", NmsKind::MatrixGaussian { .. } => "matrix_gaussian", } => "Wire name for [`NmsKind`] matching `folo-server`'s `nms_kind` strings.";
+);
 
 const EDGE_ADVISORY: &str = "explicit refine_edges enabled on";
 const RANK_ADVISORY: &str = "explicit score=dfl-rank enabled on";
@@ -406,22 +379,9 @@ impl ResolvedInference {
         }
     }
 
-    /// Build an [`NmsConfig`] carrying these resolved post-processing settings.
-    pub fn nms_config(&self) -> NmsConfig {
-        NmsConfig {
-            conf: self.conf,
-            iou: self.iou,
-            max_det: self.max_det,
-            multi_label: self.multi_label,
-            fusion: self.fusion,
-            fusion_iou: self.fusion_iou,
-            score: self.score,
-            nms_kind: self.nms_kind,
-            iou_rank_blend: self.iou_rank_blend,
-            rank_table: self.rank_table.clone(),
-            ..NmsConfig::default()
-        }
-    }
+    crate::short_fns!(
+        pub fn nms_config(&self) -> NmsConfig => NmsConfig { conf: self.conf, iou: self.iou, max_det: self.max_det, multi_label: self.multi_label, fusion: self.fusion, fusion_iou: self.fusion_iou, score: self.score, nms_kind: self.nms_kind, iou_rank_blend: self.iou_rank_blend, rank_table: self.rank_table.clone(), ..NmsConfig::default() } => "Build an [`NmsConfig`] carrying these resolved post-processing settings.";
+    );
 
     /// Build a [`ValConfig`] carrying these resolved NMS, size, head, and `iou_alpha` settings at `batch`
     /// images per forward pass.

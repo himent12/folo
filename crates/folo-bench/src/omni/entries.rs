@@ -14,79 +14,20 @@ use super::{OmniBenchError, OmniEntry, OmniStepOut, Result};
 use crate::world::{WorldRolloutContext, replay_env};
 
 impl OmniStepOut {
-    pub(super) fn boxes_only(anticipated_detections: Vec<Detection>, step_ms: f64) -> Self {
-        Self {
-            frame: None,
-            detections: Vec::new(),
-            anticipated_detections,
-            reward: None,
-            done: None,
-            predicted_action: None,
-            step_ms,
-        }
-    }
-    pub(super) fn oracle(frame: Image, detections: Vec<Detection>, reward: f32, done: DoneFlag) -> Self {
-        Self {
-            frame: Some(frame),
-            anticipated_detections: detections.clone(),
-            detections,
-            reward: Some(reward),
-            done: Some(done),
-            predicted_action: None,
-            step_ms: 0.25,
-        }
-    }
-    pub(super) fn copy_last(frame: &Option<Image>, op: &str) -> Result<Self> {
-        let frame =
-            frame.clone().ok_or_else(|| OmniBenchError::Entry(format!("{op} called before reset")))?;
-        Ok(Self {
-            frame: Some(frame),
-            reward: Some(0.0),
-            done: Some(DoneFlag::Running),
-            ..Self::boxes_only(Vec::new(), 0.05)
-        })
-    }
-}
-
-/// Converts a normalized `[0, 1]` [`FrameBox`] into pixel-space [`Xyxy`] coordinates clamped to `resolution`.
-#[inline]
-pub fn frame_box_to_xyxy(fb: &FrameBox, resolution: [u32; 2]) -> Xyxy {
-    let (wf, hf) = (resolution[0] as f32, resolution[1] as f32);
-    Xyxy::new(
-        ((fb.cx - fb.w * 0.5) * wf).clamp(0.0, wf),
-        ((fb.cy - fb.h * 0.5) * hf).clamp(0.0, hf),
-        ((fb.cx + fb.w * 0.5) * wf).clamp(0.0, wf),
-        ((fb.cy + fb.h * 0.5) * hf).clamp(0.0, hf),
-    )
-}
-
-/// Converts normalized [`FrameBox`]es into valid pixel-space `(class_id, Xyxy)` pairs.
-pub(super) fn valid_frame_boxes<'a>(
-    boxes: &'a [FrameBox],
-    resolution: [u32; 2],
-) -> impl Iterator<Item = (u32, Xyxy)> + 'a {
-    boxes.iter().filter_map(move |fb| {
-        let bbox = frame_box_to_xyxy(fb, resolution);
-        (bbox.x2 > bbox.x1 && bbox.y2 > bbox.y1).then_some((fb.class_id, bbox))
-    })
+    crate::short_fns!(
+        pub(super) fn boxes_only(anticipated_detections: Vec<Detection>, step_ms: f64) -> Self => Self { frame: None, detections: Vec::new(), anticipated_detections, reward: None, done: None, predicted_action: None, step_ms, };
+        pub(super) fn oracle(frame: Image, detections: Vec<Detection>, reward: f32, done: DoneFlag) -> Self => Self { frame: Some(frame), anticipated_detections: detections.clone(), detections, reward: Some(reward), done: Some(done), predicted_action: None, step_ms: 0.25, };
+        pub(super) fn copy_last(frame: &Option<Image>, op: &str) -> Result<Self> => { let frame = frame.clone().ok_or_else(|| OmniBenchError::Entry(format!("{op} called before reset")))?; Ok(Self { frame: Some(frame), reward: Some(0.0), done: Some(DoneFlag::Running), ..Self::boxes_only(Vec::new(), 0.05) }) };
+    );
 }
 
 crate::short_fns!(
+    #[inline] pub fn frame_box_to_xyxy(fb: &FrameBox, resolution: [u32; 2]) -> Xyxy => { let (wf, hf) = (resolution[0] as f32, resolution[1] as f32); Xyxy::new(((fb.cx - fb.w * 0.5) * wf).clamp(0.0, wf), ((fb.cy - fb.h * 0.5) * hf).clamp(0.0, hf), ((fb.cx + fb.w * 0.5) * wf).clamp(0.0, wf), ((fb.cy + fb.h * 0.5) * hf).clamp(0.0, hf),) } => "Converts a normalized `[0, 1]` [`FrameBox`] into pixel-space [`Xyxy`] coordinates clamped to `resolution`.";
+    pub(super) fn valid_frame_boxes<'a>(boxes: &'a [FrameBox], resolution: [u32; 2],) -> impl Iterator<Item = (u32, Xyxy)> + 'a => boxes.iter().filter_map(move |fb| { let bbox = frame_box_to_xyxy(fb, resolution); (bbox.x2 > bbox.x1 && bbox.y2 > bbox.y1).then_some((fb.class_id, bbox)) }) => "Converts normalized [`FrameBox`]es into valid pixel-space `(class_id, Xyxy)` pairs.";
     pub fn frame_boxes_to_truths(boxes: &[FrameBox], resolution: [u32; 2]) -> Vec<Truth> => valid_frame_boxes(boxes, resolution).map(|(class, bbox)| Truth { bbox, class }).collect() => "Converts normalized [`FrameBox`]es into pixel-space [`Truth`] boxes for [`folo_vision::Evaluator`].";
     pub fn frame_boxes_to_detections(boxes: &[FrameBox], resolution: [u32; 2]) -> Vec<Detection> => valid_frame_boxes(boxes, resolution).map(|(class, bbox)| Detection { bbox, score: 1.0, class }).collect() => "Converts normalized [`FrameBox`]es into exact pixel-space [`Detection`]s with confidence `1.0`.";
+    pub(crate) fn frame_digest_128(frame: &Image) -> (u64, u64) => { let (mut hi, mut lo) = (0xCBF2_9CE4_8422_2325u64, 0xAF63_DC4C_8601_EC8Cu64); for slice in [&frame.width.to_le_bytes()[..], &frame.height.to_le_bytes()[..], &frame.data] { for &b in slice { lo = (lo ^ b as u64).wrapping_mul(0x0100_0000_01B3); hi = (hi ^ ((b as u64) << 1) ^ (lo >> 56)).wrapping_mul(0x0100_0000_01B3); } } (hi, lo) } => "Deterministic 128-bit FNV-1a digest of an RGB frame's dimensions and pixel bytes.";
 );
-
-/// Deterministic 128-bit FNV-1a digest of an RGB frame's dimensions and pixel bytes.
-pub(crate) fn frame_digest_128(frame: &Image) -> (u64, u64) {
-    let (mut hi, mut lo) = (0xCBF2_9CE4_8422_2325u64, 0xAF63_DC4C_8601_EC8Cu64);
-    for slice in [&frame.width.to_le_bytes()[..], &frame.height.to_le_bytes()[..], &frame.data] {
-        for &b in slice {
-            lo = (lo ^ b as u64).wrapping_mul(0x0100_0000_01B3);
-            hi = (hi ^ ((b as u64) << 1) ^ (lo >> 56)).wrapping_mul(0x0100_0000_01B3);
-        }
-    }
-    (hi, lo)
-}
 
 /// Filters detections to those not hidden under a blackout occlusion patch in `observed` relative to `clean`.
 pub(crate) fn visible_under_occlusion(observed: &Image, clean: &Image, dets: &[Detection]) -> Vec<Detection> {
@@ -136,22 +77,10 @@ pub(super) struct OracleVisionCore {
 }
 
 impl OracleVisionCore {
-    pub(super) fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            env: None,
-            env_name: String::new(),
-            clean_cache: HashMap::new(),
-            last_observed: None,
-            prev_unmatched_gt: Vec::new(),
-            next_synth_gt_id: 1_000_000,
-        }
-    }
-
-    fn cache_current(&mut self, env: &dyn Environment, frame: &Image) {
-        let dets = frame_boxes_to_detections(&env.render_boxes(), env.resolution());
-        self.clean_cache.insert(frame_digest_128(frame), dets);
-    }
+    crate::short_fns!(
+        pub(super) fn new(name: impl Into<String>) -> Self => Self { name: name.into(), env: None, env_name: String::new(), clean_cache: HashMap::new(), last_observed: None, prev_unmatched_gt: Vec::new(), next_synth_gt_id: 1_000_000, };
+        fn cache_current(&mut self, env: &dyn Environment, frame: &Image) => { let dets = frame_boxes_to_detections(&env.render_boxes(), env.resolution()); self.clean_cache.insert(frame_digest_128(frame), dets); };
+    );
 
     pub(super) fn detect_static(&self, frame: &Image) -> Result<(Vec<Detection>, f64)> {
         let digest = frame_digest_128(frame);
@@ -183,22 +112,9 @@ impl OracleVisionCore {
         Ok(())
     }
 
-    fn cache_obs(
-        &mut self,
-        obs: &Image,
-        clean: &Image,
-        boxes: &[FrameBox],
-        res: [u32; 2],
-        rec: bool,
-    ) -> (Vec<Detection>, Vec<Detection>) {
-        let dets = frame_boxes_to_detections(boxes, res);
-        self.clean_cache.insert(frame_digest_128(clean), dets.clone());
-        let visible = visible_under_occlusion(obs, clean, &dets);
-        if rec {
-            self.last_observed = Some((frame_digest_128(obs), visible.clone()));
-        }
-        (dets, visible)
-    }
+    crate::short_fns!(
+        fn cache_obs(&mut self, obs: &Image, clean: &Image, boxes: &[FrameBox], res: [u32; 2], rec: bool,) -> (Vec<Detection>, Vec<Detection>) => { let dets = frame_boxes_to_detections(boxes, res); self.clean_cache.insert(frame_digest_128(clean), dets.clone()); let visible = visible_under_occlusion(obs, clean, &dets); if rec { self.last_observed = Some((frame_digest_128(obs), visible.clone())); } (dets, visible) };
+    );
 
     pub(super) fn observe(
         &mut self,
@@ -287,17 +203,9 @@ impl OracleVisionCore {
         Ok((out, ret))
     }
 
-    pub(super) fn fork_core(&self) -> Option<Self> {
-        self.env.as_ref().map(|env| Self {
-            name: self.name.clone(),
-            env: Some(env.clone_box()),
-            env_name: self.env_name.clone(),
-            clean_cache: self.clean_cache.clone(),
-            last_observed: self.last_observed.clone(),
-            prev_unmatched_gt: self.prev_unmatched_gt.clone(),
-            next_synth_gt_id: self.next_synth_gt_id,
-        })
-    }
+    crate::short_fns!(
+        pub(super) fn fork_core(&self) -> Option<Self> => self.env.as_ref().map(|env| Self { name: self.name.clone(), env: Some(env.clone_box()), env_name: self.env_name.clone(), clean_cache: self.clean_cache.clone(), last_observed: self.last_observed.clone(), prev_unmatched_gt: self.prev_unmatched_gt.clone(), next_synth_gt_id: self.next_synth_gt_id, });
+    );
 }
 
 macro_rules! impl_oracle_core_methods {
@@ -330,15 +238,8 @@ impl OmniEntry for OmniOracleEntry {
         fn step_observe(&mut self, observed_frame: &Image, prev_action: Option<&Action>) -> Result<Vec<Detection>> => self.0.observe(observed_frame, prev_action, false, "OmniOracleEntry");
         fn step_observe_tracked(&mut self, observed_frame: &Image, prev_action: Option<&Action>) -> Result<Option<Vec<TrackedDetection>>> => self.0.observe_tracked(observed_frame, prev_action, "OmniOracleEntry").map(Some);
         fn step_rollout(&mut self, action: &Action) -> Result<OmniStepOut> => { let (out, dets) = self.0.step_sim(action, "OmniOracleEntry", true)?; Ok(OmniStepOut::oracle(out.frame, dets, out.reward, out.done)) };
+        fn plan_action(&mut self, ctx: &WorldRolloutContext, env_name: &str) -> Result<Option<(Action, f64)>> => { if env_entity_classes(env_name).is_none() { return Err(OmniBenchError::Env(format!("unknown environment {env_name:?}"))); } let env = replay_env(ctx).map_err(OmniBenchError::Env)?; Ok(Some((expert_action(env_name, &ctx.action_space, &env.state_info()), 0.5))) };
     );
-
-    fn plan_action(&mut self, ctx: &WorldRolloutContext, env_name: &str) -> Result<Option<(Action, f64)>> {
-        if env_entity_classes(env_name).is_none() {
-            return Err(OmniBenchError::Env(format!("unknown environment {env_name:?}")));
-        }
-        let env = replay_env(ctx).map_err(OmniBenchError::Env)?;
-        Ok(Some((expert_action(env_name, &ctx.action_space, &env.state_info()), 0.5)))
-    }
 }
 
 /// Naive copy-last-frame baseline implementing [`OmniEntry`].
@@ -364,14 +265,8 @@ impl OmniEntry for CopyLastOmniEntry {
         fn step_rollout(&mut self, _action: &Action) -> Result<OmniStepOut> => OmniStepOut::copy_last(&self.last_frame, "CopyLastOmniEntry::step_rollout");
         fn step_rollout_autonomous(&mut self) -> Result<Option<OmniStepOut>> => OmniStepOut::copy_last(&self.last_frame, "CopyLastOmniEntry::step_rollout_autonomous").map(Some);
         fn fork(&self) -> Option<Box<dyn OmniEntry>> => Some(Box::new(self.clone()));
+        fn reset(&mut self, ctx: &WorldRolloutContext) -> Result<()> => { self.last_frame = Some(ctx.context_frames.last().cloned().ok_or_else(|| { OmniBenchError::Entry("CopyLastOmniEntry::reset received empty context_frames".into()) })?); Ok(()) };
     );
-
-    fn reset(&mut self, ctx: &WorldRolloutContext) -> Result<()> {
-        self.last_frame = Some(ctx.context_frames.last().cloned().ok_or_else(|| {
-            OmniBenchError::Entry("CopyLastOmniEntry::reset received empty context_frames".into())
-        })?);
-        Ok(())
-    }
 }
 
 /// Ideal single-frame stateless vision detector reference entry implementing [`OmniEntry`].

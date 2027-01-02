@@ -25,41 +25,23 @@ const FEATURES: usize = 25;
 /// Feature width of an IoU-aware DFL-Rank table (`25` base features + `kept_iou_logit`, `cluster_mean_iou_logit`).
 pub(super) const IOU_FEATURES: usize = FEATURES + 2;
 
-/// Compressed 12-unit SiLU + linear-skip readout table for either standard (`25`) or IoU-aware (`27`) DFL-Rank.
-#[derive(Clone, Debug, PartialEq)]
-pub struct RankTable<const F: usize> {
-    /// Per-feature normalization centers (`(x - center) * gain`).
-    pub center: [f32; F],
-    /// Per-feature normalization gains (non-zero finite scale factors).
-    pub gain: [f32; F],
-    /// Hidden-layer biases (`12` SiLU units).
-    pub bias: [f32; HIDDEN],
-    /// Hidden-to-output projection weights (`12` units).
-    pub output: [f32; HIDDEN],
-    /// Folded linear-skip weights (`F` features).
-    pub linear: [f32; F],
-    /// Constant output logit offset.
-    pub shift: f32,
-    /// Input-to-hidden weights (`F × 12`).
-    pub input: [[f32; HIDDEN]; F],
+crate::pub_structs! {
+    /// Compressed 12-unit SiLU + linear-skip readout table for either standard (`25`) or IoU-aware (`27`) DFL-Rank.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct RankTable<const F: usize> {
+        pub center: [f32; F] => "Per-feature normalization centers (`(x - center) * gain`).",
+        pub gain: [f32; F] => "Per-feature normalization gains (non-zero finite scale factors).",
+        pub bias: [f32; HIDDEN] => "Hidden-layer biases (`12` SiLU units).",
+        pub output: [f32; HIDDEN] => "Hidden-to-output projection weights (`12` units).",
+        pub linear: [f32; F] => "Folded linear-skip weights (`F` features).",
+        pub shift: f32 => "Constant output logit offset.",
+        pub input: [[f32; HIDDEN]; F] => "Input-to-hidden weights (`F × 12`).",
+    }
 }
 
-/// Append finite `(kept_iou_logit, cluster_mean_iou_logit)` to a 25-feature base vector for IoU-aware DFL-Rank.
-#[inline]
-pub(super) fn append_iou_features(
-    base: [f32; FEATURES],
-    kept_iou_logit: f32,
-    cluster_mean_iou_logit: f32,
-) -> Option<[f32; IOU_FEATURES]> {
-    if !kept_iou_logit.is_finite() || !cluster_mean_iou_logit.is_finite() {
-        return None;
-    }
-    let mut out = [0.0f32; IOU_FEATURES];
-    out[..FEATURES].copy_from_slice(&base);
-    out[FEATURES] = kept_iou_logit;
-    out[FEATURES + 1] = cluster_mean_iou_logit;
-    Some(out)
-}
+crate::short_fns!(
+    #[inline] pub(super) fn append_iou_features(base: [f32; FEATURES], kept_iou_logit: f32, cluster_mean_iou_logit: f32,) -> Option<[f32; IOU_FEATURES]> => { if !kept_iou_logit.is_finite() || !cluster_mean_iou_logit.is_finite() { return None; } let mut out = [0.0f32; IOU_FEATURES]; out[..FEATURES].copy_from_slice(&base); out[FEATURES] = kept_iou_logit; out[FEATURES + 1] = cluster_mean_iou_logit; Some(out) } => "Append finite `(kept_iou_logit, cluster_mean_iou_logit)` to a 25-feature base vector for IoU-aware DFL-Rank.";
+);
 
 #[inline]
 fn apply_readout_correction(p: f32, z: f32, correction: f32, fallback_nonfinite: bool) -> f32 {
@@ -116,22 +98,9 @@ pub(super) struct ClusterStats {
 }
 
 impl ClusterStats {
-    #[inline]
-    pub(super) fn push(&mut self, r: f32, st: f32, st_k: f32, uncertainty: f32, box_overlap: f32) {
-        if !(st > 0. && st.is_finite() && uncertainty >= 0. && uncertainty.is_finite()) {
-            self.valid = false;
-            return;
-        }
-        self.mass += r;
-        self.power += r * r.sqrt();
-        self.square += r * r;
-        self.entropy += r * uncertainty;
-        if st != st_k {
-            self.other += r;
-            self.octave += r * (st / st_k).log2();
-        }
-        self.scatter += r * (1. - box_overlap);
-    }
+    crate::short_fns!(
+        #[inline] pub(super) fn push(&mut self, r: f32, st: f32, st_k: f32, uncertainty: f32, box_overlap: f32) => { if !(st > 0. && st.is_finite() && uncertainty >= 0. && uncertainty.is_finite()) { self.valid = false; return; } self.mass += r; self.power += r * r.sqrt(); self.square += r * r; self.entropy += r * uncertainty; if st != st_k { self.other += r; self.octave += r * (st / st_k).log2(); } self.scatter += r * (1. - box_overlap); };
+    );
 }
 
 /// Structure-of-arrays frozen sender table (`<= 24` highest-scoring usable detections).
@@ -207,16 +176,10 @@ impl Sources {
     }
 }
 
-#[inline]
-pub(super) fn usable(b: &Xyxy) -> bool {
-    b.is_finite() && b.width() > 0. && b.height() > 0. && b.area().is_normal()
-}
-
-#[inline]
-fn feature_logit(s: f32) -> f32 {
-    let q = s.clamp(1e-8, FEATURE_CEILING);
-    (q / (1. - q)).ln()
-}
+crate::short_fns!(
+    #[inline] pub(super) fn usable(b: &Xyxy) -> bool => b.is_finite() && b.width() > 0. && b.height() > 0. && b.area().is_normal();
+    #[inline] fn feature_logit(s: f32) -> f32 => { let q = s.clamp(1e-8, FEATURE_CEILING); (q / (1. - q)).ln() };
+);
 
 /// Gather `(kept_iou_logit, cluster_mean_iou_logit)` per kept box using exclusive NMS ownership,
 /// matching `fit::export_image` (`FOLO_RANK_WITH_IOU=1`) bit-for-bit.
@@ -435,14 +398,9 @@ pub(super) struct RankInput<'a> {
 
 #[cfg(test)]
 impl RankInput<'_> {
-    pub(super) fn refine(&self, probabilities: &mut [f32]) {
-        let senders = Sources::select(self.fused, probabilities, self.kept, self.classes);
-        for (i, p) in probabilities.iter_mut().enumerate() {
-            if let Some(features) = self.features(i, *p, &senders) {
-                *p = readout(features);
-            }
-        }
-    }
+    crate::short_fns!(
+        pub(super) fn refine(&self, probabilities: &mut [f32]) => { let senders = Sources::select(self.fused, probabilities, self.kept, self.classes); for (i, p) in probabilities.iter_mut().enumerate() { if let Some(features) = self.features(i, *p, &senders) { *p = readout(features); } } };
+    );
 
     fn features(&self, i: usize, p: f32, senders: &Sources) -> Option<[f32; FEATURES]> {
         let k = self.kept[i];
@@ -481,11 +439,9 @@ impl RankInput<'_> {
         )
     }
 
-    fn neighbors(&self, i: usize, p: f32, senders: &Sources) -> Option<[f32; 10]> {
-        let b = &self.fused[i];
-        let (w, h) = (b.width().max(1.), b.height().max(1.));
-        neighbors_soa(i, p, b, b.area(), w, h, self.classes[self.kept[i]], senders)
-    }
+    crate::short_fns!(
+        fn neighbors(&self, i: usize, p: f32, senders: &Sources) -> Option<[f32; 10]> => { let b = &self.fused[i]; let (w, h) = (b.width().max(1.), b.height().max(1.)); neighbors_soa(i, p, b, b.area(), w, h, self.classes[self.kept[i]], senders) };
+    );
 }
 
 #[derive(Default)]

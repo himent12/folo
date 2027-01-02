@@ -86,18 +86,9 @@ impl Default for SegLossConfig {
 }
 
 impl FoloSegmentModel {
-    /// Finds and outlines objects in `images`, letterboxed to `size`: a number for the square, or an [`InputSize`]. The
-    /// model must be in evaluation mode.
-    pub fn predict(
-        &self,
-        images: &[Image],
-        size: impl Into<InputSize>,
-        cfg: &SegPredictConfig,
-    ) -> Result<Vec<Vec<SegDetection>>> {
-        predict_batch(images, size.into(), &self.detector, |input, letterboxes| {
-            postprocess(&self.forward(&input)?, &letterboxes, cfg)
-        })
-    }
+    crate::short_fns!(
+        pub fn predict(&self, images: &[Image], size: impl Into<InputSize>, cfg: &SegPredictConfig,) -> Result<Vec<Vec<SegDetection>>> => predict_batch(images, size.into(), &self.detector, |input, letterboxes| { postprocess(&self.forward(&input)?, &letterboxes, cfg) }) => "Finds and outlines objects in `images`, letterboxed to `size`: a number for the square, or an [`InputSize`]. The\nmodel must be in evaluation mode.";
+    );
 }
 
 impl TaskModel for FoloSegmentModel {
@@ -105,21 +96,12 @@ impl TaskModel for FoloSegmentModel {
     type LossConfig = SegLossConfig;
     type Report = SegReport;
 
-    fn detector(&self) -> &Detector {
-        &self.detector
-    }
-
-    fn detector_mut(&mut self) -> &mut Detector {
-        &mut self.detector
-    }
-
-    fn check_layout(&self, (): &()) -> Result<()> {
-        Ok(())
-    }
-
-    fn same_shape(&self) -> Result<Self> {
-        FoloSegmentModel::same_shape(self)
-    }
+    crate::short_fns!(
+        fn detector(&self) -> &Detector => &self.detector;
+        fn detector_mut(&mut self) -> &mut Detector => &mut self.detector;
+        fn check_layout(&self, (): &()) -> Result<()> => Ok(());
+        fn same_shape(&self) -> Result<Self> => FoloSegmentModel::same_shape(self);
+    );
 
     fn loss(&self, images: &Tensor, labels: &[Vec<SegLabel>], cfg: &SegLossConfig) -> Result<TaskLoss> {
         let [b, h, w] = batch_size(images, labels)?;

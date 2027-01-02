@@ -25,26 +25,24 @@ use super::feed;
 use crate::error::{Error, Result};
 use crate::model::Detector;
 
-/// Summary of an EMA BatchNorm recalibration pass.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BnRecalReport {
-    /// Number of [`BatchNorm2d`] layers recalibrated.
-    pub layers: usize,
-    /// Number of clean batches processed.
-    pub batches: usize,
-    /// Number of images processed across those batches.
-    pub images: usize,
-    /// `true` if any updated running statistic was non-finite and the previous snapshot was restored.
-    pub restored_on_nonfinite: bool,
-}
+crate::pub_structs! {
+    /// Summary of an EMA BatchNorm recalibration pass.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct BnRecalReport {
+        pub layers: usize => "Number of [`BatchNorm2d`] layers recalibrated.",
+        pub batches: usize => "Number of clean batches processed.",
+        pub images: usize => "Number of images processed across those batches.",
+        pub restored_on_nonfinite: bool => "`true` if any updated running statistic was non-finite and the previous snapshot was restored.",
+    }
 
-struct BnSlot {
-    running_mean: Tensor,
-    running_var: Tensor,
-    zero: Tensor,
-    acc_mean: Tensor,
-    acc_var: Tensor,
-    momentum: f64,
+    struct BnSlot {
+        running_mean: Tensor,
+        running_var: Tensor,
+        zero: Tensor,
+        acc_mean: Tensor,
+        acc_var: Tensor,
+        momentum: f64,
+    }
 }
 
 struct RestoreEval<'a>(&'a Detector);

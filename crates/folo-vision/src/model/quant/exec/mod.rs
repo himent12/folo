@@ -108,32 +108,11 @@ impl<'a> Int8<'a> {
         )
     }
 
-    #[cfg(test)]
-    fn qconv(&self, conv: &ConvBnAct, parts: &[&QActU8<'a>]) -> Result<Arc<QConv>> {
-        Ok(self.qconv_view(ConvView::from_cba(conv), parts)?.0)
-    }
-
-    pub(super) fn input_dims(&self, x: &Tensor) -> Result<(usize, usize, usize, usize)> {
-        match self.rgb0_input {
-            Some((_, [n, h, w])) => Ok((n, 3, h, w)),
-            None => Ok(x.dims4()?),
-        }
-    }
-
-    fn conv_int8_hw(
-        conv: &ConvBnAct,
-        parts: &[&QAct<'a>],
-        res: Option<&QAct<'a>>,
-        is_f32: bool,
-    ) -> Option<(usize, usize, usize, usize)> {
-        let [n, _, h, w] = parts[0].dims();
-        let c = parts.iter().map(|a| a.dims()[1]).sum();
-        let o = conv.conv.config().out_channels;
-        (!is_f32 && parts.iter().all(|a| a.dims()[1].is_multiple_of(4)))
-            .then(|| int8_able(conv, [n, c, h, w], res.map(QAct::dims)))
-            .flatten()
-            .map(|(oh, ow)| (n, o, oh, ow))
-    }
+    crate::short_fns!(
+        #[cfg(test)] fn qconv(&self, conv: &ConvBnAct, parts: &[&QActU8<'a>]) -> Result<Arc<QConv>> => Ok(self.qconv_view(ConvView::from_cba(conv), parts)?.0);
+        pub(super) fn input_dims(&self, x: &Tensor) -> Result<(usize, usize, usize, usize)> => match self.rgb0_input { Some((_, [n, h, w])) => Ok((n, 3, h, w)), None => Ok(x.dims4()?), };
+        fn conv_int8_hw(conv: &ConvBnAct, parts: &[&QAct<'a>], res: Option<&QAct<'a>>, is_f32: bool,) -> Option<(usize, usize, usize, usize)> => { let [n, _, h, w] = parts[0].dims(); let c = parts.iter().map(|a| a.dims()[1]).sum(); let o = conv.conv.config().out_channels; (!is_f32 && parts.iter().all(|a| a.dims()[1].is_multiple_of(4))).then(|| int8_able(conv, [n, c, h, w], res.map(QAct::dims))).flatten().map(|(oh, ow)| (n, o, oh, ow)) };
+    );
 
     /// Run `conv_f32` over `parts` without heap `Vec` allocations for `parts.len() <= 8`.
     fn run_conv_f32_parts(conv: &ConvBnAct, parts: &[&QAct<'a>], res: Option<&QAct<'a>>) -> Result<Tensor> {
@@ -156,15 +135,9 @@ impl<'a> Int8<'a> {
         }
     }
 
-    fn max_pool_u8(&mut self, u: &QActU8<'a>, k: usize) -> QAct<'a> {
-        let [n, c, h, w] = u.m.dims;
-        let mut out = self.pool.borrow_mut().take_buf(n, c, h * w);
-        {
-            let pool = self.pool.borrow();
-            q8::max_pool(u.view(&pool), n, h, w, k, &mut out);
-        }
-        u.with_new_buf(&self.pool, out, u.m.dims)
-    }
+    crate::short_fns!(
+        fn max_pool_u8(&mut self, u: &QActU8<'a>, k: usize) -> QAct<'a> => { let [n, c, h, w] = u.m.dims; let mut out = self.pool.borrow_mut().take_buf(n, c, h * w); { let pool = self.pool.borrow(); q8::max_pool(u.view(&pool), n, h, w, k, &mut out); } u.with_new_buf(&self.pool, out, u.m.dims) };
+    );
 
     /// Fused 3-stage `SPPF` C4 max pooling (`y0 -> y1 -> y2 -> y3`) running all 3 stages per C4 group in L1
     /// cache across Rayon workers, keeping worker threads warm for `sppf.cv2` and staying bit-exact with 3×
@@ -298,21 +271,9 @@ impl<'a> Int8<'a> {
         Ok([n, qc.out_channels(), oh, ow])
     }
 
-    pub(super) fn run_parts_into(
-        &self,
-        name: &str,
-        conv: ConvView<'_>,
-        parts: &[&QAct<'a>],
-        res: Option<&QAct<'a>>,
-        out: QOut<'_>,
-    ) -> Result<[usize; 4]> {
-        let u8_res = res.map(|r| r.as_u8(&self.pool)).transpose()?;
-        map_parts_try(
-            parts,
-            |a| a.as_u8(&self.pool),
-            |u8_parts| self.run_view(name, conv, u8_parts, u8_res, out),
-        )
-    }
+    crate::short_fns!(
+        pub(super) fn run_parts_into(&self, name: &str, conv: ConvView<'_>, parts: &[&QAct<'a>], res: Option<&QAct<'a>>, out: QOut<'_>,) -> Result<[usize; 4]> => { let u8_res = res.map(|r| r.as_u8(&self.pool)).transpose()?; map_parts_try(parts, |a| a.as_u8(&self.pool), |u8_parts| self.run_view(name, conv, u8_parts, u8_res, out),) };
+    );
 
     pub(super) fn run_pooled_u8(
         &self,
@@ -396,18 +357,9 @@ impl<'a> Int8<'a> {
         Ok((pin, extra))
     }
 
-    pub(super) fn f32_stem_fallback(
-        &self,
-        x: &Tensor,
-        bg: GridOwner<'a>,
-        run: impl FnOnce(&Tensor) -> Result<Tensor>,
-    ) -> Result<QAct<'a>> {
-        let y = match self.rgb0_input {
-            Some((rgb0, dims)) => run(&Self::rgb0_to_f32_tensor(rgb0, dims)?)?,
-            None => run(x)?,
-        };
-        QAct::from_f32_lazy(y, bg)
-    }
+    crate::short_fns!(
+        pub(super) fn f32_stem_fallback(&self, x: &Tensor, bg: GridOwner<'a>, run: impl FnOnce(&Tensor) -> Result<Tensor>,) -> Result<QAct<'a>> => { let y = match self.rgb0_input { Some((rgb0, dims)) => run(&Self::rgb0_to_f32_tensor(rgb0, dims)?)?, None => run(x)?, }; QAct::from_f32_lazy(y, bg) };
+    );
 
     fn run_conv_to_f32(
         &self,
@@ -440,15 +392,9 @@ impl<'a> Int8<'a> {
         self.run_qconv_act(name, ConvView::from_cba(conv), parts, res, n, o, oh, ow, bg, out_f32)
     }
 
-    fn upsample2_u8(&mut self, u: &QActU8<'a>) -> QAct<'a> {
-        let [n, c, h, w] = u.m.dims;
-        let mut out = self.pool.borrow_mut().take_buf(n, c, 4 * h * w);
-        {
-            let pool = self.pool.borrow();
-            q8::upsample2(u.view(&pool), n, h, w, &mut out);
-        }
-        u.with_new_buf(&self.pool, out, [n, c, 2 * h, 2 * w])
-    }
+    crate::short_fns!(
+        fn upsample2_u8(&mut self, u: &QActU8<'a>) -> QAct<'a> => { let [n, c, h, w] = u.m.dims; let mut out = self.pool.borrow_mut().take_buf(n, c, 4 * h * w); { let pool = self.pool.borrow(); q8::upsample2(u.view(&pool), n, h, w, &mut out); } u.with_new_buf(&self.pool, out, [n, c, 2 * h, 2 * w]) };
+    );
 
     pub(super) fn rgb0_to_f32_tensor(rgb0: &[u32], [n, h, w]: [usize; 3]) -> Result<Tensor> {
         let hw = h * w;
@@ -576,27 +522,10 @@ impl<'a> Exec for Int8<'a> {
         )
     }
 
-    fn materialize_f32(&mut self, x: &QAct<'a>) -> Result<Option<QAct<'a>>> {
-        match &x.repr {
-            QActRepr::U8(u) => {
-                let u8_cache = OnceCell::new();
-                let _ = u8_cache.set(u.clone());
-                Ok(Some(QAct {
-                    repr: QActRepr::F32(QActF32 { tensor: u.to_f32()?, m: u.m.clone(), u8_cache }),
-                }))
-            }
-            QActRepr::F32(_) => Ok(None),
-        }
-    }
-
-    fn ensure_u8(&mut self, x: &QAct<'a>) -> Result<()> {
-        if let QActRepr::F32(f) = &x.repr
-            && f.m.dims[1].is_multiple_of(4)
-        {
-            let _ = x.as_u8(&self.pool)?;
-        }
-        Ok(())
-    }
+    crate::short_fns!(
+        fn materialize_f32(&mut self, x: &QAct<'a>) -> Result<Option<QAct<'a>>> => match &x.repr { QActRepr::U8(u) => { let u8_cache = OnceCell::new(); let _ = u8_cache.set(u.clone()); Ok(Some(QAct { repr: QActRepr::F32(QActF32 { tensor: u.to_f32()?, m: u.m.clone(), u8_cache }), })) } QActRepr::F32(_) => Ok(None), };
+        fn ensure_u8(&mut self, x: &QAct<'a>) -> Result<()> => { if let QActRepr::F32(f) = &x.repr && f.m.dims[1].is_multiple_of(4) { let _ = x.as_u8(&self.pool)?; } Ok(()) };
+    );
 
     fn narrow(&mut self, x: &QAct<'a>, start: usize, len: usize) -> Result<QAct<'a>> {
         match &x.repr {
@@ -627,39 +556,11 @@ impl<'a> Exec for Int8<'a> {
         }
     }
 
-    fn max_pool(&mut self, x: &QAct<'a>, k: usize) -> Result<QAct<'a>> {
-        if let Some(u) = x.cached_u8() {
-            return Ok(self.max_pool_u8(u, k));
-        }
-        let QActRepr::F32(f) = &x.repr else { unreachable!() };
-        let tensor = f.tensor.max_pool2d(k, 1, k / 2)?;
-        let (n, c, oh, ow) = tensor.dims4()?;
-        Ok(f.with_tensor(tensor, [n, c, oh, ow]))
-    }
-
-    fn sppf_pools(&mut self, y0: &QAct<'a>, k: usize) -> Result<[QAct<'a>; 3]> {
-        if let Some(u) = y0.cached_u8() {
-            return Ok(self.sppf_pools_u8(&u.clone(), k));
-        }
-        let y1 = self.max_pool(y0, k)?;
-        let y2 = self.max_pool(&y1, k)?;
-        let y3 = self.max_pool(&y2, k)?;
-        Ok([y1, y2, y3])
-    }
-
-    fn upsample2_for(&mut self, x: &QAct<'a>, consumer_is_f32: bool) -> Result<QAct<'a>> {
-        match &x.repr {
-            QActRepr::U8(u) => Ok(self.upsample2_u8(u)),
-            QActRepr::F32(f) => {
-                if !consumer_is_f32 && f.m.dims[1].is_multiple_of(4) {
-                    let u = x.as_u8(&self.pool)?.clone();
-                    return Ok(self.upsample2_u8(&u));
-                }
-                let [n, c, h, w] = f.m.dims;
-                Ok(f.with_tensor(f.tensor.upsample_nearest2d(2)?, [n, c, 2 * h, 2 * w]))
-            }
-        }
-    }
+    crate::short_fns!(
+        fn max_pool(&mut self, x: &QAct<'a>, k: usize) -> Result<QAct<'a>> => { if let Some(u) = x.cached_u8() { return Ok(self.max_pool_u8(u, k)); } let QActRepr::F32(f) = &x.repr else { unreachable!() }; let tensor = f.tensor.max_pool2d(k, 1, k / 2)?; let (n, c, oh, ow) = tensor.dims4()?; Ok(f.with_tensor(tensor, [n, c, oh, ow])) };
+        fn sppf_pools(&mut self, y0: &QAct<'a>, k: usize) -> Result<[QAct<'a>; 3]> => { if let Some(u) = y0.cached_u8() { return Ok(self.sppf_pools_u8(&u.clone(), k)); } let y1 = self.max_pool(y0, k)?; let y2 = self.max_pool(&y1, k)?; let y3 = self.max_pool(&y2, k)?; Ok([y1, y2, y3]) };
+        fn upsample2_for(&mut self, x: &QAct<'a>, consumer_is_f32: bool) -> Result<QAct<'a>> => match &x.repr { QActRepr::U8(u) => Ok(self.upsample2_u8(u)), QActRepr::F32(f) => { if !consumer_is_f32 && f.m.dims[1].is_multiple_of(4) { let u = x.as_u8(&self.pool)?.clone(); return Ok(self.upsample2_u8(&u)); } let [n, c, h, w] = f.m.dims; Ok(f.with_tensor(f.tensor.upsample_nearest2d(2)?, [n, c, 2 * h, 2 * w])) } };
+    );
 }
 
 fn run_walk_with<'a>(
@@ -685,25 +586,10 @@ fn run_walk_with<'a>(
     res
 }
 
-/// Layers 0–22 of `model` on `x` with the int8 plan: the head's three inputs (`f32`). Call it on the CPU, inside
-/// folo-core's pool, under `no_grad`, on a fused eval-mode `f32` model.
-pub fn features(model: &FoloModel, plan: &Int8Plan, x: &Tensor) -> Result<[Tensor; 3]> {
-    run_walk_with(plan, None, |exec| walk::features(model, exec, x))
-}
-
-/// [`features`] reading a pre-packed `[n, h, w]` `u32` `[R, G, B, 0]` canvas (from `Letterbox::apply_rgb0_u8`)
-/// straight into the direct `u8` AVX-VNNI stem with zero `f32` image materialisation.
-pub fn features_rgb0_u8(
-    model: &FoloModel,
-    plan: &Int8Plan,
-    rgb0: &[u32],
-    n: usize,
-    h: usize,
-    w: usize,
-) -> Result<[Tensor; 3]> {
-    let dummy = Tensor::zeros([0]);
-    run_walk_with(plan, Some((rgb0, [n, h, w])), |exec| walk::features(model, exec, &dummy))
-}
+crate::short_fns!(
+    pub fn features(model: &FoloModel, plan: &Int8Plan, x: &Tensor) -> Result<[Tensor; 3]> => run_walk_with(plan, None, |exec| walk::features(model, exec, x)) => "Layers 0–22 of `model` on `x` with the int8 plan: the head's three inputs (`f32`). Call it on the CPU, inside\nfolo-core's pool, under `no_grad`, on a fused eval-mode `f32` model.";
+    pub fn features_rgb0_u8(model: &FoloModel, plan: &Int8Plan, rgb0: &[u32], n: usize, h: usize, w: usize,) -> Result<[Tensor; 3]> => { let dummy = Tensor::zeros([0]); run_walk_with(plan, Some((rgb0, [n, h, w])), |exec| walk::features(model, exec, &dummy)) } => "[`features`] reading a pre-packed `[n, h, w]` `u32` `[R, G, B, 0]` canvas (from `Letterbox::apply_rgb0_u8`)\nstraight into the direct `u8` AVX-VNNI stem with zero `f32` image materialisation.";
+);
 
 #[cfg(test)]
 mod tests;

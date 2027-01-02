@@ -95,20 +95,9 @@ pub(super) fn evaluate_counterfactuals<E: OmniEntry + ?Sized>(
     })
 }
 
-fn rollout_cf_branch<E: OmniEntry + ?Sized>(
-    entry: &mut E,
-    action: &Action,
-    steps: usize,
-    resolution: [u32; 2],
-) -> Result<Vec<OmniStepOut>> {
-    let mut out = Vec::with_capacity(steps);
-    for _ in 0..steps {
-        let step = entry.step_rollout(action)?;
-        validate_step_out("step_rollout", &step, resolution)?;
-        out.push(step);
-    }
-    Ok(out)
-}
+crate::short_fns!(
+    fn rollout_cf_branch<E: OmniEntry + ?Sized>(entry: &mut E, action: &Action, steps: usize, resolution: [u32; 2],) -> Result<Vec<OmniStepOut>> => { let mut out = Vec::with_capacity(steps); for _ in 0..steps { let step = entry.step_rollout(action)?; validate_step_out("step_rollout", &step, resolution)?; out.push(step); } Ok(out) };
+);
 
 fn score_object_cf_pair(
     pred_1: &[OmniStepOut],
@@ -149,22 +138,10 @@ fn score_object_cf_pair(
     (eligible, eligible && !missing_pred && (sum_d11 + sum_d22) < (sum_d12 + sum_d21))
 }
 
-#[inline]
-fn dist2d(ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
-    ((ax - bx).powi(2) + (ay - by).powi(2)).sqrt()
-}
-
-fn gt_actor_centroid(boxes: &[FrameBox]) -> Option<(f64, f64)> {
-    boxes
-        .iter()
-        .find(|b| {
-            b.class_id == 0
-                && [b.cx, b.cy, b.w, b.h].into_iter().all(f32::is_finite)
-                && b.w > 0.0
-                && b.h > 0.0
-        })
-        .map(|b| (b.cx as f64, b.cy as f64))
-}
+crate::short_fns!(
+    #[inline] fn dist2d(ax: f64, ay: f64, bx: f64, by: f64) -> f64 => ((ax - bx).powi(2) + (ay - by).powi(2)).sqrt();
+    fn gt_actor_centroid(boxes: &[FrameBox]) -> Option<(f64, f64)> => boxes.iter().find(|b| { b.class_id == 0 && [b.cx, b.cy, b.w, b.h].into_iter().all(f32::is_finite) && b.w > 0.0 && b.h > 0.0 }).map(|b| (b.cx as f64, b.cy as f64));
+);
 
 fn best_pred_actor_centroid(
     dets: &[Detection],

@@ -21,20 +21,11 @@ const OP: &str = "go_lsd_loss";
 /// Maximum supported GO-LSD distillation temperature (`T² <= 1e12` stays strictly finite in `f32`).
 pub const GOLSD_MAX_TEMP: f32 = 1e6;
 
-/// Shared temperature validity check for [`crate::loss::LossConfig::validate_params`], [`go_lsd_loss`],
-/// and [`go_lsd_loss_for_assignment`].
-#[inline]
-pub(crate) fn is_valid_golsd_temp(temp: f32) -> bool {
-    temp.is_finite() && temp > 0.0 && temp <= GOLSD_MAX_TEMP && (1.0 / temp).is_finite()
-}
-
-fn invalid(msg: impl Into<String>) -> Error {
-    Error::InvalidArgument { op: OP, msg: msg.into() }
-}
-
-fn as_f32(t: &Tensor) -> Result<Tensor> {
-    if t.dtype() == DType::F32 { Ok(t.clone()) } else { t.to_dtype(DType::F32) }
-}
+crate::short_fns!(
+    #[inline] pub(crate) fn is_valid_golsd_temp(temp: f32) -> bool => temp.is_finite() && temp > 0.0 && temp <= GOLSD_MAX_TEMP && (1.0 / temp).is_finite() => "Shared temperature validity check for [`crate::loss::LossConfig::validate_params`], [`go_lsd_loss`],\nand [`go_lsd_loss_for_assignment`].";
+    fn invalid(msg: impl Into<String>) -> Error => Error::InvalidArgument { op: OP, msg: msg.into() };
+    fn as_f32(t: &Tensor) -> Result<Tensor> => if t.dtype() == DType::F32 { Ok(t.clone()) } else { t.to_dtype(DType::F32) };
+);
 
 fn dfl_kl(early_scaled: &Tensor, prepare_teacher: impl FnOnce() -> Result<Tensor>) -> Result<Tensor> {
     let log_ps = early_scaled.log_softmax(2)?;

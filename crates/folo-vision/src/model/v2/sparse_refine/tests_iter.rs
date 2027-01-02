@@ -159,13 +159,9 @@ fn iter_pair(
     (sp_off, sp_on)
 }
 
-fn iter_v2_model(nc: usize, k: usize, seed: u64, sp_seed: u64, gm_seed: u64) -> (FoloV2Config, FoloV2Model) {
-    let cfg = sparse_v2_cfg("n", nc, k, 2).with_iou_head(true).with_sparse_refine_iter(true);
-    let m = v2_model(cfg.clone(), seed);
-    randomize_sparse(sparse_of(&m), &mut Rng::seed(sp_seed));
-    randomize_iter_gammas(sparse_of(&m), &mut Rng::seed(gm_seed));
-    (cfg, m)
-}
+crate::short_fns!(
+    fn iter_v2_model(nc: usize, k: usize, seed: u64, sp_seed: u64, gm_seed: u64) -> (FoloV2Config, FoloV2Model) => { let cfg = sparse_v2_cfg("n", nc, k, 2).with_iou_head(true).with_sparse_refine_iter(true); let m = v2_model(cfg.clone(), seed); randomize_sparse(sparse_of(&m), &mut Rng::seed(sp_seed)); randomize_iter_gammas(sparse_of(&m), &mut Rng::seed(gm_seed)); (cfg, m) };
+);
 
 #[test]
 fn sparse_refine_iter_grad_flow_active_delta_and_finite_diff_check() {

@@ -59,22 +59,10 @@ impl PredictorFrameDetector {
 }
 
 impl StaticFrameDetector for PredictorFrameDetector {
-    fn detect(&mut self, frame: &Image) -> Result<(Vec<Detection>, f64)> {
-        let pred = self.predictor.predict(frame).map_err(|e| OmniBenchError::Entry(e.to_string()))?;
-        let mut dets = pred.detections;
-        if let Some(ref map) = self.class_remap {
-            for d in &mut dets {
-                if let Some(&canonical) = map.get(d.class as usize) {
-                    d.class = canonical;
-                }
-            }
-        }
-        Ok((dets, pred.timing.total_ms))
-    }
-
-    fn fork_detector(&self) -> Option<Box<dyn StaticFrameDetector>> {
-        Some(Box::new(self.clone()))
-    }
+    crate::short_fns!(
+        fn detect(&mut self, frame: &Image) -> Result<(Vec<Detection>, f64)> => { let pred = self.predictor.predict(frame).map_err(|e| OmniBenchError::Entry(e.to_string()))?; let mut dets = pred.detections; if let Some(ref map) = self.class_remap { for d in &mut dets { if let Some(&canonical) = map.get(d.class as usize) { d.class = canonical; } } } Ok((dets, pred.timing.total_ms)) };
+        fn fork_detector(&self) -> Option<Box<dyn StaticFrameDetector>> => Some(Box::new(self.clone()));
+    );
 }
 
 /// [`StaticFrameDetector`] adapter wrapping any deterministic closure
@@ -110,15 +98,9 @@ struct Tracking {
 }
 
 impl Tracking {
-    fn new() -> Self {
-        Self {
-            tracker: ByteTracker::new(TrackConfig::default()).expect("default TrackConfig is valid"),
-            coast_max_age: DEFAULT_TRACKER_COAST_MAX_AGE,
-            resolution: [64, 64],
-            rollout_step: 0,
-            primed: false,
-        }
-    }
+    crate::short_fns!(
+        fn new() -> Self => Self { tracker: ByteTracker::new(TrackConfig::default()).expect("default TrackConfig is valid"), coast_max_age: DEFAULT_TRACKER_COAST_MAX_AGE, resolution: [64, 64], rollout_step: 0, primed: false, };
+    );
 
     fn prime(
         &mut self,
@@ -145,18 +127,8 @@ impl Tracking {
         fn require_reset(&self, op: &str) -> Result<()> => { crate::ensure!(self.primed, OmniBenchError::Entry(format!("{op} called before reset"))); Ok(()) };
         fn observe(&mut self, frame: &Image, dets: &[Detection]) -> Vec<TrackedDetection> => { let active = self.tracker.update(dets); emit_active_and_coasting_tracks(&active, &self.tracker, self.coast_max_age, [frame.width, frame.height]) };
         fn set_track_config(&mut self, track_cfg: TrackConfig) -> Result<()> => { self.tracker = ByteTracker::new(track_cfg).map_err(|e| OmniBenchError::Config(e.to_string()))?; Ok(()) };
+        fn forecast(&mut self) -> OmniStepOut => { self.rollout_step = self.rollout_step.saturating_add(1); let forecasted = self.tracker.forecast(self.rollout_step, true); let anticipated_detections = forecasted.iter().filter_map(|t| clamp_tracked(t, self.resolution, 1.0)).map(as_detection).collect(); OmniStepOut::boxes_only(anticipated_detections, 0.05) };
     );
-
-    fn forecast(&mut self) -> OmniStepOut {
-        self.rollout_step = self.rollout_step.saturating_add(1);
-        let forecasted = self.tracker.forecast(self.rollout_step, true);
-        let anticipated_detections = forecasted
-            .iter()
-            .filter_map(|t| clamp_tracked(t, self.resolution, 1.0))
-            .map(as_detection)
-            .collect();
-        OmniStepOut::boxes_only(anticipated_detections, 0.05)
-    }
 }
 
 /// First-class `Detector + ByteTracker` baseline implementing [`OmniEntry`].
@@ -205,15 +177,9 @@ impl<D: StaticFrameDetector + 'static> OmniEntry for DetectorTrackerOmniEntry<D>
         fn step_rollout(&mut self, _action: &Action) -> Result<OmniStepOut> => { self.tracking.require_reset("DetectorTrackerOmniEntry::step_rollout")?; Ok(self.tracking.forecast()) };
     );
     impl_step_observe_from_tracked!();
-    fn step_observe_tracked(
-        &mut self,
-        observed_frame: &Image,
-        _prev_action: Option<&Action>,
-    ) -> Result<Option<Vec<TrackedDetection>>> {
-        self.tracking.require_reset("DetectorTrackerOmniEntry::step_observe")?;
-        let (dets, _) = self.detector.detect(observed_frame)?;
-        Ok(Some(self.tracking.observe(observed_frame, &dets)))
-    }
+    crate::short_fns!(
+        fn step_observe_tracked(&mut self, observed_frame: &Image, _prev_action: Option<&Action>,) -> Result<Option<Vec<TrackedDetection>>> => { self.tracking.require_reset("DetectorTrackerOmniEntry::step_observe")?; let (dets, _) = self.detector.detect(observed_frame)?; Ok(Some(self.tracking.observe(observed_frame, &dets))) };
+    );
 }
 
 /// Ideal oracle single-frame detector (seeing only unoccluded entities) paired with [`ByteTracker`].
@@ -241,25 +207,12 @@ impl OmniEntry for OracleDetectorTrackerEntry {
     crate::short_fns!(
         fn name(&self) -> &str => &self.core.name;
         fn detect_static(&mut self, frame: &Image) -> Result<(Vec<Detection>, f64)> => self.core.detect_static(frame);
+        fn reset(&mut self, ctx: &WorldRolloutContext) -> Result<()> => { crate::ensure!(!ctx.context_frames.is_empty(), OmniBenchError::Entry("OracleDetectorTrackerEntry::reset received empty context_frames".into()),); self.core.reset(ctx)?; self.tracking.prime(ctx, "OracleDetectorTrackerEntry", |frame| self.core.detect_static(frame)) };
     );
-    fn reset(&mut self, ctx: &WorldRolloutContext) -> Result<()> {
-        crate::ensure!(
-            !ctx.context_frames.is_empty(),
-            OmniBenchError::Entry("OracleDetectorTrackerEntry::reset received empty context_frames".into()),
-        );
-        self.core.reset(ctx)?;
-        self.tracking.prime(ctx, "OracleDetectorTrackerEntry", |frame| self.core.detect_static(frame))
-    }
     impl_step_observe_from_tracked!();
-    fn step_observe_tracked(
-        &mut self,
-        observed_frame: &Image,
-        prev_action: Option<&Action>,
-    ) -> Result<Option<Vec<TrackedDetection>>> {
-        self.tracking.require_reset("OracleDetectorTrackerEntry::step_observe")?;
-        let visible = self.core.observe(observed_frame, prev_action, true, "OracleDetectorTrackerEntry")?;
-        Ok(Some(self.tracking.observe(observed_frame, &visible)))
-    }
+    crate::short_fns!(
+        fn step_observe_tracked(&mut self, observed_frame: &Image, prev_action: Option<&Action>,) -> Result<Option<Vec<TrackedDetection>>> => { self.tracking.require_reset("OracleDetectorTrackerEntry::step_observe")?; let visible = self.core.observe(observed_frame, prev_action, true, "OracleDetectorTrackerEntry")?; Ok(Some(self.tracking.observe(observed_frame, &visible))) };
+    );
     fn step_rollout(&mut self, action: &Action) -> Result<OmniStepOut> {
         self.tracking.require_reset("OracleDetectorTrackerEntry::step_rollout")?;
         // Advance the underlying simulator strictly to populate `clean_cache` for Axis 1
@@ -291,21 +244,7 @@ fn emit_active_and_coasting_tracks(
     out
 }
 
-pub(super) fn clamp_tracked(
-    tr: &TrackedDetection,
-    resolution: [u32; 2],
-    score_scale: f32,
-) -> Option<TrackedDetection> {
-    if !tr.score.is_finite() {
-        return None;
-    }
-    Some(TrackedDetection {
-        score: (tr.score * score_scale).clamp(0.0, 1.0),
-        bbox: super::eval::clip_box(tr.bbox, resolution)?,
-        ..*tr
-    })
-}
-
-pub(super) fn as_detection(t: TrackedDetection) -> Detection {
-    Detection { bbox: t.bbox, score: t.score, class: t.class_id }
-}
+crate::short_fns!(
+    pub(super) fn clamp_tracked(tr: &TrackedDetection, resolution: [u32; 2], score_scale: f32,) -> Option<TrackedDetection> => { if !tr.score.is_finite() { return None; } Some(TrackedDetection { score: (tr.score * score_scale).clamp(0.0, 1.0), bbox: super::eval::clip_box(tr.bbox, resolution)?, ..*tr }) };
+    pub(super) fn as_detection(t: TrackedDetection) -> Detection => Detection { bbox: t.bbox, score: t.score, class: t.class_id };
+);

@@ -20,18 +20,10 @@ struct Embedded<T> {
 }
 
 impl<T> Embedded<T> {
-    fn new(json: &str) -> Arc<Self> {
-        Arc::new(Self { json: json.to_owned(), parsed: OnceLock::new() })
-    }
-
-    fn get(&self, key: &str, parse: fn(&str) -> Result<T>) -> Result<Arc<T>> {
-        self.parsed
-            .get_or_init(|| {
-                parse(&self.json).map(Arc::new).map_err(|e| format!("invalid embedded {key}: {e}"))
-            })
-            .clone()
-            .map_err(Error::Config)
-    }
+    crate::short_fns!(
+        fn new(json: &str) -> Arc<Self> => Arc::new(Self { json: json.to_owned(), parsed: OnceLock::new() });
+        fn get(&self, key: &str, parse: fn(&str) -> Result<T>) -> Result<Arc<T>> => self.parsed.get_or_init(|| { parse(&self.json).map(Arc::new).map_err(|e| format!("invalid embedded {key}: {e}")) }).clone().map_err(Error::Config);
+    );
 }
 
 #[derive(Clone, Default)]
@@ -79,15 +71,9 @@ impl EmbeddedTables {
     }
 }
 
-/// Narrow a JSON number only after checking both its source and destination range.
-pub(crate) fn finite(table: &str, field: impl Display, i: usize, v: f64) -> Result<f32> {
-    let f = v as f32;
-    config_checks!(
-        !v.is_finite() => "{table} table `{field}[{i}]` must be finite, got {v}";
-        !f.is_finite() => "{table} table `{field}[{i}]` overflows f32 (must be finite), got {v}";
-    );
-    Ok(f)
-}
+crate::short_fns!(
+    pub(crate) fn finite(table: &str, field: impl Display, i: usize, v: f64) -> Result<f32> => { let f = v as f32; config_checks!(!v.is_finite() => "{table} table `{field}[{i}]` must be finite, got {v}"; !f.is_finite() => "{table} table `{field}[{i}]` overflows f32 (must be finite), got {v}";); Ok(f) } => "Narrow a JSON number only after checking both its source and destination range.";
+);
 
 /// Decode a fixed-length coefficient vector with the schema's own gain or scale rules.
 pub(crate) fn vector<const N: usize>(
@@ -138,25 +124,11 @@ pub(crate) fn matrix<const R: usize, const C: usize, T: Copy, U: Default + Copy>
 pub(crate) struct Fingerprint(u128);
 
 impl Fingerprint {
-    pub(crate) fn new(tag: u32) -> Self {
-        let mut h = Self(0x6c62_272e_07bb_0142_62b8_2175_6295_c58d);
-        h.bytes(tag.to_le_bytes());
-        h
-    }
-
-    fn bytes(&mut self, bytes: impl IntoIterator<Item = u8>) {
-        for b in bytes {
-            self.0 ^= u128::from(b);
-            self.0 = self.0.wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
-        }
-    }
-
-    pub(crate) fn floats(&mut self, values: &[f32]) {
-        for &value in values {
-            let bits = if value == 0.0 { 0 } else { value.to_bits() };
-            self.bytes(bits.to_le_bytes());
-        }
-    }
+    crate::short_fns!(
+        pub(crate) fn new(tag: u32) -> Self => { let mut h = Self(0x6c62_272e_07bb_0142_62b8_2175_6295_c58d); h.bytes(tag.to_le_bytes()); h };
+        fn bytes(&mut self, bytes: impl IntoIterator<Item = u8>) => for b in bytes { self.0 ^= u128::from(b); self.0 = self.0.wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b); };
+        pub(crate) fn floats(&mut self, values: &[f32]) => for &value in values { let bits = if value == 0.0 { 0 } else { value.to_bits() }; self.bytes(bits.to_le_bytes()); };
+    );
 
     short_fns! {
         pub(crate) fn quantized(&mut self, values: &[i8]) => self.bytes(values.iter().map(|&v| v as u8)) => "Feeds quantized `i8` bytes into the fingerprint.";

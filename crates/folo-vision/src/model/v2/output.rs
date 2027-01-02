@@ -48,28 +48,11 @@ impl HeadOutputV2 {
             && nms.candidate_conf_for(mode) > f32::MIN_POSITIVE.sqrt()
     }
 
-    /// Batch size `B`.
-    pub fn batch(&self) -> usize {
-        self.box_raw.dims()[0]
-    }
-
-    /// Anchors per image `A`.
-    pub fn num_anchors(&self) -> usize {
-        self.anchors.len()
-    }
-
-    /// Convert into v1's [`HeadOutput`] for compatibility with existing decode/NMS/loss utilities.
-    pub fn into_head_output(self) -> HeadOutput {
-        HeadOutput {
-            box_raw: self.box_raw,
-            cls_raw: self.cls_raw,
-            mode: self.mode,
-            o2o: self.o2o,
-            anchors: self.anchors,
-            reg_max: self.reg_max,
-            num_classes: self.num_classes,
-        }
-    }
+    crate::short_fns!(
+        pub fn batch(&self) -> usize => self.box_raw.dims()[0] => "Batch size `B`.";
+        pub fn num_anchors(&self) -> usize => self.anchors.len() => "Anchors per image `A`.";
+        pub fn into_head_output(self) -> HeadOutput => HeadOutput { box_raw: self.box_raw, cls_raw: self.cls_raw, mode: self.mode, o2o: self.o2o, anchors: self.anchors, reg_max: self.reg_max, num_classes: self.num_classes, } => "Convert into v1's [`HeadOutput`] for compatibility with existing decode/NMS/loss utilities.";
+    );
 
     /// Validate `box_raw`, `cls_raw`, `anchors`, and optional `iou_raw` shapes before decoding.
     fn check_decode_shapes(&self, check_iou: bool) -> Result<(usize, usize, usize)> {
@@ -119,17 +102,9 @@ impl HeadOutputV2 {
         Ok((decoded, iou_vals))
     }
 
-    fn fuse_iou_batch(
-        decoded: &mut [(Vec<Xyxy>, Vec<f32>)],
-        iou_vals: &[f32],
-        a: usize,
-        nc: usize,
-        iou_alpha: f32,
-    ) {
-        for ((_, scores), iou_img) in decoded.iter_mut().zip(iou_vals.chunks_exact(a)) {
-            fuse_cls_iou_scores(scores, iou_img, nc, iou_alpha);
-        }
-    }
+    crate::short_fns!(
+        fn fuse_iou_batch(decoded: &mut [(Vec<Xyxy>, Vec<f32>)], iou_vals: &[f32], a: usize, nc: usize, iou_alpha: f32,) => for ((_, scores), iou_img) in decoded.iter_mut().zip(iou_vals.chunks_exact(a)) { fuse_cls_iou_scores(scores, iou_img, nc, iou_alpha); };
+    );
 
     pub(in crate::model) fn download_decoded_with_iou(
         head: &HeadOutput,

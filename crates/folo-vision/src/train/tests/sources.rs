@@ -13,42 +13,14 @@ use crate::model::ModelConfig;
 use crate::preset::coco::sha256_hex;
 use crate::train::local_swarm::build_ranks_parallel;
 
-/// Writes an untrained two-class `folo-n` and returns the SHA-256 of the file.
-fn write_model(path: &Path, seed: u64) -> String {
-    FoloModel::with_rng(ModelConfig::new("n", 2).unwrap(), &mut Rng::seed(seed)).unwrap().save(path).unwrap();
-    sha256_hex(&std::fs::read(path).unwrap())
-}
-
-fn two_classes() -> TrainData {
-    synthetic_data(5, &["circle", "square"], 3, 0.2)
-}
-
-fn distilled(teachers: &[&Path]) -> TrainConfig {
-    let list: Vec<_> = teachers.iter().map(|p| p.display().to_string()).collect();
-    TrainConfig {
-        epochs: 4,
-        distill: Some(DistillConfig::new(list.join(","))),
-        ..small_cfg(OptimizerChoice::Sgd)
-    }
-}
-
-/// Options of a run in `dir` that stops after `epoch`.
-fn until(epoch: u32, dir: &Path, weights: Option<PathBuf>) -> TrainOptions {
-    TrainOptions { weights, ..opts_stop(dir, epoch) }
-}
-
-fn resume(dir: &Path, epoch: u32, overrides: ResumeOverrides) -> Result<Trainer> {
-    Trainer::resume(dir.join("weights/last.folo"), two_classes(), until(epoch, dir, None), overrides)
-}
-
-/// The records in `last.folo` and in `config.json`.
-fn stored(dir: &Path) -> [Value; 2] {
-    let file = ModelFile::open(dir.join("weights/last.folo")).unwrap();
-    [
-        file.checkpoint().unwrap().train[SOURCES_KEY].clone(),
-        read_json(dir.join("config.json"))[SOURCES_KEY].clone(),
-    ]
-}
+crate::short_fns!(
+    fn write_model(path: &Path, seed: u64) -> String => { FoloModel::with_rng(ModelConfig::new("n", 2).unwrap(), &mut Rng::seed(seed)).unwrap().save(path).unwrap(); sha256_hex(&std::fs::read(path).unwrap()) } => "Writes an untrained two-class `folo-n` and returns the SHA-256 of the file.";
+    fn two_classes() -> TrainData => synthetic_data(5, &["circle", "square"], 3, 0.2);
+    fn distilled(teachers: &[&Path]) -> TrainConfig => { let list: Vec<_> = teachers.iter().map(|p| p.display().to_string()).collect(); TrainConfig { epochs: 4, distill: Some(DistillConfig::new(list.join(","))), ..small_cfg(OptimizerChoice::Sgd) } };
+    fn until(epoch: u32, dir: &Path, weights: Option<PathBuf>) -> TrainOptions => TrainOptions { weights, ..opts_stop(dir, epoch) } => "Options of a run in `dir` that stops after `epoch`.";
+    fn resume(dir: &Path, epoch: u32, overrides: ResumeOverrides) -> Result<Trainer> => Trainer::resume(dir.join("weights/last.folo"), two_classes(), until(epoch, dir, None), overrides);
+    fn stored(dir: &Path) -> [Value; 2] => { let file = ModelFile::open(dir.join("weights/last.folo")).unwrap(); [file.checkpoint().unwrap().train[SOURCES_KEY].clone(), read_json(dir.join("config.json"))[SOURCES_KEY].clone(),] } => "The records in `last.folo` and in `config.json`.";
+);
 
 /// Changes the record in `last.folo` (`None` removes it).
 fn rewrite(dir: &Path, record: Option<Value>) {

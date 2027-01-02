@@ -28,24 +28,15 @@ pub_structs! {
 }
 
 impl CocoTruth {
-    /// A regular (non-crowd) truth from an `xyxy` box, whose area is its box area.
-    pub fn from_box(b: Xyxy, class: u32) -> Self {
-        let (x, y) = (b.x1 as f64, b.y1 as f64);
-        let (w, h) = (b.x2 as f64 - x, b.y2 as f64 - y);
-        CocoTruth { xywh: [x, y, w, h], class, area: w * h, iscrowd: false }
-    }
+    crate::short_fns!(
+        pub fn from_box(b: Xyxy, class: u32) -> Self => { let (x, y) = (b.x1 as f64, b.y1 as f64); let (w, h) = (b.x2 as f64 - x, b.y2 as f64 - y); CocoTruth { xywh: [x, y, w, h], class, area: w * h, iscrowd: false } } => "A regular (non-crowd) truth from an `xyxy` box, whose area is its box area.";
+    );
 }
 
-#[inline]
-fn box_area(b: &Xyxy) -> f64 {
-    (b.x2 as f64 - b.x1 as f64) * (b.y2 as f64 - b.y1 as f64)
-}
-
-#[inline]
-fn in_range(area: f64, a: usize) -> bool {
-    let (_, lo, hi) = AREA_RANGES[a];
-    !(area < lo || area > hi)
-}
+crate::short_fns!(
+    #[inline] fn box_area(b: &Xyxy) -> f64 => (b.x2 as f64 - b.x1 as f64) * (b.y2 as f64 - b.y1 as f64);
+    #[inline] fn in_range(area: f64, a: usize) -> bool => { let (_, lo, hi) = AREA_RANGES[a]; !(area < lo || area > hi) };
+);
 
 #[derive(Clone, Copy, Debug)]
 struct Rec {
@@ -159,25 +150,10 @@ impl CocoStats {
 }
 
 impl CocoEval {
-    /// An evaluator for `num_classes` classes.
-    pub fn new(num_classes: usize) -> Self {
-        CocoEval {
-            num_classes,
-            thresholds: iou_thresholds(),
-            max_dets: *MAX_DETS.last().unwrap(),
-            num_images: 0,
-            num_dets: 0,
-            num_crowd: 0,
-            recs: vec![Vec::new(); num_classes],
-            npig: vec![[0; NA]; num_classes],
-            s: CocoScratch::default(),
-        }
-    }
-
-    /// Number of images added so far.
-    pub fn num_images(&self) -> u64 {
-        self.num_images
-    }
+    crate::short_fns!(
+        pub fn new(num_classes: usize) -> Self => CocoEval { num_classes, thresholds: iou_thresholds(), max_dets: *MAX_DETS.last().unwrap(), num_images: 0, num_dets: 0, num_crowd: 0, recs: vec![Vec::new(); num_classes], npig: vec![[0; NA]; num_classes], s: CocoScratch::default(), } => "An evaluator for `num_classes` classes.";
+        pub fn num_images(&self) -> u64 => self.num_images => "Number of images added so far.";
+    );
 
     /// Add one image (`image` orders equal-score ties across images; NaN-scored detections are ignored).
     ///
@@ -415,18 +391,9 @@ impl CocoEval {
     }
 }
 
-#[inline]
-fn iou_crowd(d: &Xyxy, g: &[f64; 4], crowd: bool) -> f64 {
-    let (dx, dy) = (d.x1 as f64, d.y1 as f64);
-    let (dw, dh) = (d.x2 as f64 - dx, d.y2 as f64 - dy);
-    let [gx, gy, gw, gh] = *g;
-    let (w, h) = ((dw + dx).min(gw + gx) - dx.max(gx), (dh + dy).min(gh + gy) - dy.max(gy));
-    if w <= 0.0 || h <= 0.0 {
-        return 0.0;
-    }
-    let (inter, da) = (w * h, dw * dh);
-    inter / if crowd { da } else { da + gw * gh - inter }
-}
+crate::short_fns!(
+    #[inline] fn iou_crowd(d: &Xyxy, g: &[f64; 4], crowd: bool) -> f64 => { let (dx, dy) = (d.x1 as f64, d.y1 as f64); let (dw, dh) = (d.x2 as f64 - dx, d.y2 as f64 - dy); let [gx, gy, gw, gh] = *g; let (w, h) = ((dw + dx).min(gw + gx) - dx.max(gx), (dh + dy).min(gh + gy) - dy.max(gy)); if w <= 0.0 || h <= 0.0 { return 0.0; } let (inter, da) = (w * h, dw * dh); inter / if crowd { da } else { da + gw * gh - inter } };
+);
 
 #[cfg(test)]
 mod tests {

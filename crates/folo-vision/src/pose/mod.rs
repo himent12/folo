@@ -133,18 +133,9 @@ pub fn postprocess(
 }
 
 impl FoloPoseModel {
-    /// Finds objects and their keypoints in `images`, letterboxed to `size`: a number for the square, or an
-    /// [`InputSize`]. The model must be in evaluation mode. Box fusion, score rules and soft NMS are not supported.
-    pub fn predict(
-        &self,
-        images: &[Image],
-        size: impl Into<InputSize>,
-        nms: &NmsConfig,
-    ) -> Result<Vec<Vec<PoseDetection>>> {
-        predict_batch(images, size.into(), &self.detector, |input, letterboxes| {
-            postprocess(&self.forward(&input)?, self.layout(), &letterboxes, nms)
-        })
-    }
+    crate::short_fns!(
+        pub fn predict(&self, images: &[Image], size: impl Into<InputSize>, nms: &NmsConfig,) -> Result<Vec<Vec<PoseDetection>>> => predict_batch(images, size.into(), &self.detector, |input, letterboxes| { postprocess(&self.forward(&input)?, self.layout(), &letterboxes, nms) }) => "Finds objects and their keypoints in `images`, letterboxed to `size`: a number for the square, or an\n[`InputSize`]. The model must be in evaluation mode. Box fusion, score rules and soft NMS are not supported.";
+    );
 }
 
 impl TaskModel for FoloPoseModel {
@@ -152,28 +143,12 @@ impl TaskModel for FoloPoseModel {
     type LossConfig = PoseLossConfig;
     type Report = PoseReport;
 
-    fn detector(&self) -> &Detector {
-        &self.detector
-    }
-
-    fn detector_mut(&mut self) -> &mut Detector {
-        &mut self.detector
-    }
-
-    fn check_layout(&self, layout: &KeypointLayout) -> Result<()> {
-        if layout.kpt_shape != self.layout().kpt_shape {
-            return Err(crate::Error::Dataset(format!(
-                "the dataset has kpt_shape {:?}, the model {:?}",
-                layout.kpt_shape,
-                self.layout().kpt_shape
-            )));
-        }
-        Ok(())
-    }
-
-    fn same_shape(&self) -> Result<Self> {
-        FoloPoseModel::same_shape(self)
-    }
+    crate::short_fns!(
+        fn detector(&self) -> &Detector => &self.detector;
+        fn detector_mut(&mut self) -> &mut Detector => &mut self.detector;
+        fn check_layout(&self, layout: &KeypointLayout) -> Result<()> => { if layout.kpt_shape != self.layout().kpt_shape { return Err(crate::Error::Dataset(format!("the dataset has kpt_shape {:?}, the model {:?}", layout.kpt_shape, self.layout().kpt_shape))); } Ok(()) };
+        fn same_shape(&self) -> Result<Self> => FoloPoseModel::same_shape(self);
+    );
 
     fn loss(&self, images: &Tensor, labels: &[Vec<PoseLabel>], cfg: &PoseLossConfig) -> Result<TaskLoss> {
         let [b, h, w] = batch_size(images, labels)?;

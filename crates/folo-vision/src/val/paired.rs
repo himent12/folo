@@ -46,46 +46,17 @@ pub(super) struct Predicted {
 }
 
 impl Predicted {
-    fn unmap(&mut self, reflection: Option<ViewPair>) {
-        let width = self.mirrored_width.map(|w| w as f32).or_else(|| reflection.map(|r| r.mirrored as f32));
-        self.dets.par_iter_mut().zip(&self.meta).for_each(|(dets, meta)| {
-            for d in dets {
-                if let Some(w) = width {
-                    d.bbox = reflect_box_h(d.bbox, w);
-                }
-                d.bbox = unmap_box(meta, &d.bbox);
-            }
-        });
-    }
-
-    fn unmapped_cands(&self, i: usize, reflection: Option<ViewPair>) -> impl Iterator<Item = Detection> + '_ {
-        let width = self.mirrored_width.map(|w| w as f32).or_else(|| reflection.map(|r| r.mirrored as f32));
-        self.dets[i].iter().take(LIMIT).map(move |d| {
-            let b = width.map_or(d.bbox, |w| reflect_box_h(d.bbox, w));
-            Detection { bbox: unmap_box(&self.meta[i], &b), ..*d }
-        })
-    }
-
-    fn check_prefix_len(prefix: &[Self]) -> Result<usize> {
-        let n = prefix[0].meta.len();
-        if prefix.iter().any(|p| p.dets.len() != n || p.meta.len() != n) {
-            return Err(Error::Dataset("adaptive views have different lengths".into()));
-        }
-        Ok(n)
-    }
+    crate::short_fns!(
+        fn unmap(&mut self, reflection: Option<ViewPair>) => { let width = self.mirrored_width.map(|w| w as f32).or_else(|| reflection.map(|r| r.mirrored as f32)); self.dets.par_iter_mut().zip(&self.meta).for_each(|(dets, meta)| { for d in dets { if let Some(w) = width { d.bbox = reflect_box_h(d.bbox, w); } d.bbox = unmap_box(meta, &d.bbox); } }); };
+        fn unmapped_cands(&self, i: usize, reflection: Option<ViewPair>) -> impl Iterator<Item = Detection> + '_ => { let width = self.mirrored_width.map(|w| w as f32).or_else(|| reflection.map(|r| r.mirrored as f32)); self.dets[i].iter().take(LIMIT).map(move |d| { let b = width.map_or(d.bbox, |w| reflect_box_h(d.bbox, w)); Detection { bbox: unmap_box(&self.meta[i], &b), ..*d } }) };
+        fn check_prefix_len(prefix: &[Self]) -> Result<usize> => { let n = prefix[0].meta.len(); if prefix.iter().any(|p| p.dets.len() != n || p.meta.len() != n) { return Err(Error::Dataset("adaptive views have different lengths".into())); } Ok(n) };
+    );
 
     // Unmap only the candidates used for selection. The original
     // proposals and truth remain in canvas coordinates until join.
-    pub(super) fn select(prefix: &[Self], views: ViewSet) -> Result<Vec<Option<usize>>> {
-        debug_assert_eq!(Some(prefix.len()), views.decide_after());
-        let n = Self::check_prefix_len(prefix)?;
-        Ok((0..n)
-            .map(|i| {
-                let cands = prefix.iter().zip(views.iter()).flat_map(|(p, (_, r))| p.unmapped_cands(i, r));
-                views.select(cands, prefix[0].meta[i].orig_size)
-            })
-            .collect())
-    }
+    crate::short_fns!(
+        pub(super) fn select(prefix: &[Self], views: ViewSet) -> Result<Vec<Option<usize>>> => { debug_assert_eq!(Some(prefix.len()), views.decide_after()); let n = Self::check_prefix_len(prefix)?; Ok((0..n).map(|i| { let cands = prefix.iter().zip(views.iter()).flat_map(|(p, (_, r))| p.unmapped_cands(i, r)); views.select(cands, prefix[0].meta[i].orig_size) }).collect()) };
+    );
 
     /// Flip-symmetric adaptive slot selection over doubled prefix `[orig_0, flip_0, orig_1, flip_1, ...]`.
     pub(super) fn select_hflip(prefix: &[Self], views: ViewSet) -> Result<Vec<Option<usize>>> {
@@ -143,13 +114,9 @@ impl Predicted {
         Ok(())
     }
 
-    fn unmap_truth_row(meta: &mut ImageMeta, truths: &mut [Truth]) {
-        for t in truths {
-            t.bbox = unmap_box(meta, &t.bbox);
-        }
-        meta.ratio = [1., 1.];
-        meta.pad = [0., 0.];
-    }
+    crate::short_fns!(
+        fn unmap_truth_row(meta: &mut ImageMeta, truths: &mut [Truth]) => { for t in truths { t.bbox = unmap_box(meta, &t.bbox); } meta.ratio = [1., 1.]; meta.pad = [0., 0.]; };
+    );
 
     /// Merge one unflipped batch and its horizontally reflected twin into original-image coordinates.
     pub(super) fn join_hflip_single(mut self, mut flipped: Self, nms: &NmsConfig) -> Result<Self> {

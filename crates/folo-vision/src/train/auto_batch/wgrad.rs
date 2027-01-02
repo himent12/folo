@@ -15,18 +15,11 @@ pub(super) struct ConvWgradShape {
     pub(super) ow: usize,
 }
 
-#[inline]
-fn mul3(a: u64, b: u64, c: u64) -> u64 {
-    a.saturating_mul(b).saturating_mul(c)
-}
-
-pub(super) fn max_wgrad_scratch_bytes(convs: &[ConvWgradShape], batch: usize, amp: bool) -> u64 {
-    convs.iter().map(|&c| conv_wgrad_scratch_bytes(c, batch, amp)).max().unwrap_or(0)
-}
-
-fn slabs_bytes(slabs: usize, wn: usize) -> u64 {
-    if slabs > 1 { mul3(slabs as u64, wn as u64, 4) } else { 0 }
-}
+crate::short_fns!(
+    #[inline] fn mul3(a: u64, b: u64, c: u64) -> u64 => a.saturating_mul(b).saturating_mul(c);
+    pub(super) fn max_wgrad_scratch_bytes(convs: &[ConvWgradShape], batch: usize, amp: bool) -> u64 => convs.iter().map(|&c| conv_wgrad_scratch_bytes(c, batch, amp)).max().unwrap_or(0);
+    fn slabs_bytes(slabs: usize, wn: usize) -> u64 => if slabs > 1 { mul3(slabs as u64, wn as u64, 4) } else { 0 };
+);
 
 fn conv_wgrad_scratch_bytes(c: ConvWgradShape, batch: usize, amp: bool) -> u64 {
     if batch == 0 || c.groups == 0 {
@@ -110,21 +103,7 @@ fn pick_coop_tile(m: usize, n: usize) -> Tile {
     }
 }
 
-fn pick_pw_tile(m: usize, n: usize) -> Tile {
-    match (m, n) {
-        (0..=32, 0..=32) => (32, 32, 16, 64),
-        (0..=32, 33..=64) => (32, 64, 16, 128),
-        (33..=64, 0..=32) => (64, 32, 16, 128),
-        _ => pick_wg_tile(m, n),
-    }
-}
-
-fn pick_wg_tile(m: usize, n: usize) -> Tile {
-    match m {
-        0..=16 if n <= 32 => (16, 32, 32, 32),
-        _ if n < 128 => (64, 64, 16, 256),
-        0..=32 => (32, 128, 32, 256),
-        _ if m.div_ceil(128) * 128 * 4 <= m * 5 => (128, 128, 8, 256),
-        _ => (64, 128, 16, 256),
-    }
-}
+crate::short_fns!(
+    fn pick_pw_tile(m: usize, n: usize) -> Tile => match (m, n) { (0..=32, 0..=32) => (32, 32, 16, 64), (0..=32, 33..=64) => (32, 64, 16, 128), (33..=64, 0..=32) => (64, 32, 16, 128), _ => pick_wg_tile(m, n), };
+    fn pick_wg_tile(m: usize, n: usize) -> Tile => match m { 0..=16 if n <= 32 => (16, 32, 32, 32), _ if n < 128 => (64, 64, 16, 256), 0..=32 => (32, 128, 32, 256), _ if m.div_ceil(128) * 128 * 4 <= m * 5 => (128, 128, 8, 256), _ => (64, 128, 16, 256), };
+);

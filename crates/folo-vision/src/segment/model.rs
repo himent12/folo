@@ -48,13 +48,9 @@ impl_module_children!(ProtoNet => cv1, cv2, out);
 impl_fuse!(ProtoNet => cv1, cv2);
 
 impl ProtoNet {
-    fn new(channels: usize, protos: usize, init: &mut Init) -> Self {
-        ProtoNet {
-            cv1: init.conv(channels, channels, 3, 1),
-            cv2: init.conv(channels, channels, 3, 1),
-            out: Conv2d::new(Conv2dConfig::new(channels, protos, 1), init.rng),
-        }
-    }
+    crate::short_fns!(
+        fn new(channels: usize, protos: usize, init: &mut Init) -> Self => ProtoNet { cv1: init.conv(channels, channels, 3, 1), cv2: init.conv(channels, channels, 3, 1), out: Conv2d::new(Conv2dConfig::new(channels, protos, 1), init.rng), };
+    );
 }
 
 impl Forward for ProtoNet {
@@ -71,14 +67,10 @@ struct SegHeadConfig {
 }
 
 impl Module for FoloSegmentModel {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        self.detector.visit_children(f);
-        f("proto", &self.proto);
-        f("coef", &self.coef);
-    }
-    fn mode(&self) -> Option<&Mode> {
-        self.detector.mode()
-    }
+    crate::short_fns!(
+        fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) => { self.detector.visit_children(f); f("proto", &self.proto); f("coef", &self.coef); };
+        fn mode(&self) -> Option<&Mode> => self.detector.mode();
+    );
 }
 
 impl FoloSegmentModel {
@@ -105,37 +97,16 @@ impl FoloSegmentModel {
         Ok(FoloSegmentModel { detector, proto, coef })
     }
 
-    /// Number of mask prototypes.
-    pub fn num_protos(&self) -> usize {
-        self.coef.outputs()
-    }
-
-    /// Runs the network on `[B, 3, H, W]` values in `0..=1`. `H` and `W` must be multiples of 32.
-    pub fn forward(&self, x: &Tensor) -> Result<SegOutput> {
-        let (detect, feats) = self.detector.forward_head_with_pyramid(x, HeadMode::O2m)?;
-        Ok(SegOutput { detect, coef_raw: self.coef.forward(&feats)?, protos: self.proto.forward(&feats[0])? })
-    }
+    crate::short_fns!(
+        pub fn num_protos(&self) -> usize => self.coef.outputs() => "Number of mask prototypes.";
+        pub fn forward(&self, x: &Tensor) -> Result<SegOutput> => { let (detect, feats) = self.detector.forward_head_with_pyramid(x, HeadMode::O2m)?; Ok(SegOutput { detect, coef_raw: self.coef.forward(&feats)?, protos: self.proto.forward(&feats[0])? }) } => "Runs the network on `[B, 3, H, W]` values in `0..=1`. `H` and `W` must be multiples of 32.";
+    );
 
     task_head::task_model_common!(fuse: proto, coef; io);
 
-    /// The `.folo` metadata of this model (`folo.task = "segment"`).
-    pub fn metadata(&self) -> Result<CustomMetadata> {
-        task_head::metadata(&self.detector, TASK, SegHeadConfig { num_protos: self.num_protos() })
-    }
-
-    /// Reads a model. Fused files can be loaded for inference only.
-    pub fn from_file(file: &FoloFile, purpose: Purpose) -> Result<Self> {
-        task_head::from_file(
-            file,
-            TASK,
-            purpose,
-            |d, h: SegHeadConfig, rng| Self::from_detector(d, h.num_protos, rng),
-            Self::fuse,
-        )
-    }
-
-    pub(super) fn same_shape(&self) -> Result<Self> {
-        let detector = task_head::same_detector(&self.detector)?;
-        Self::from_detector(detector, self.num_protos(), &mut Rng::seed(0))
-    }
+    crate::short_fns!(
+        pub fn metadata(&self) -> Result<CustomMetadata> => task_head::metadata(&self.detector, TASK, SegHeadConfig { num_protos: self.num_protos() }) => "The `.folo` metadata of this model (`folo.task = \"segment\"`).";
+        pub fn from_file(file: &FoloFile, purpose: Purpose) -> Result<Self> => task_head::from_file(file, TASK, purpose, |d, h: SegHeadConfig, rng| Self::from_detector(d, h.num_protos, rng), Self::fuse,) => "Reads a model. Fused files can be loaded for inference only.";
+        pub(super) fn same_shape(&self) -> Result<Self> => { let detector = task_head::same_detector(&self.detector)?; Self::from_detector(detector, self.num_protos(), &mut Rng::seed(0)) };
+    );
 }

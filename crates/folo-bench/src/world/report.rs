@@ -196,58 +196,13 @@ impl WorldBenchSummary {
 }
 
 impl WorldBenchReport {
-    /// Creates a [`WorldBenchReport`] from validated inputs and enforces finite-float safety.
-    pub(crate) fn new(
-        entry_name: String,
-        config: WorldBenchConfig,
-        envs: Vec<WorldEnvReport>,
-    ) -> Result<Self> {
-        let summary = WorldBenchSummary::from_envs(&envs);
-        let report = Self { engine_version: WORLD_BENCH_ENGINE_VERSION, entry_name, config, envs, summary };
-        report.check_finite()?;
-        Ok(report)
-    }
-
-    /// Returns `true` if every floating-point number in the report (including `config.policy`) is finite.
-    pub fn is_finite(&self) -> bool {
-        policy_is_finite(&self.config.policy)
-            && self.envs.iter().all(WorldEnvReport::is_finite)
-            && self.summary.is_finite()
-    }
-
-    /// Returns an error if any floating-point field in the report is `NaN` or infinite.
-    pub fn check_finite(&self) -> Result<()> {
-        crate::ensure!(
-            self.is_finite(),
-            WorldBenchError::Entry(
-                "world benchmark report contains a non-finite floating-point value".into()
-            ),
-        );
-        Ok(())
-    }
-
-    /// Deterministic 128-bit lowercase hexadecimal fingerprint covering the suite engine version and config.
-    ///
-    /// Two entries evaluated under the same suite version and configuration share an identical
-    /// `config_fingerprint()`.
-    pub fn config_fingerprint(&self) -> String {
-        let mut h = Digest128::new(0x574F_524C_4443_4647);
-        digest_write!(h; u32: self.engine_version, call: hash_config(&self.config));
-        h.finish_hex()
-    }
-
-    /// Deterministic 128-bit lowercase hexadecimal fingerprint covering `engine_version`, `entry_name`,
-    /// `config`, every per-environment metric, and `summary`.
-    ///
-    /// Bit-identical across Linux/Windows, debug/release builds, and rayon thread counts.
-    pub fn fingerprint(&self) -> String {
-        let mut h = Digest128::new(0x574F_524C_4452_5054);
-        digest_write!(h;
-            u32: self.engine_version, str: &self.entry_name, call: hash_config(&self.config),
-            list: &self.envs => hash_env_report, call: hash_summary(&self.summary)
-        );
-        h.finish_hex()
-    }
+    crate::short_fns!(
+        pub(crate) fn new(entry_name: String, config: WorldBenchConfig, envs: Vec<WorldEnvReport>,) -> Result<Self> => { let summary = WorldBenchSummary::from_envs(&envs); let report = Self { engine_version: WORLD_BENCH_ENGINE_VERSION, entry_name, config, envs, summary }; report.check_finite()?; Ok(report) } => "Creates a [`WorldBenchReport`] from validated inputs and enforces finite-float safety.";
+        pub fn is_finite(&self) -> bool => policy_is_finite(&self.config.policy) && self.envs.iter().all(WorldEnvReport::is_finite) && self.summary.is_finite() => "Returns `true` if every floating-point number in the report (including `config.policy`) is finite.";
+        pub fn check_finite(&self) -> Result<()> => { crate::ensure!(self.is_finite(), WorldBenchError::Entry("world benchmark report contains a non-finite floating-point value".into()),); Ok(()) } => "Returns an error if any floating-point field in the report is `NaN` or infinite.";
+        pub fn config_fingerprint(&self) -> String => { let mut h = Digest128::new(0x574F_524C_4443_4647); digest_write!(h; u32: self.engine_version, call: hash_config(&self.config)); h.finish_hex() } => "Deterministic 128-bit lowercase hexadecimal fingerprint covering the suite engine version and config.\n\nTwo entries evaluated under the same suite version and configuration share an identical\n`config_fingerprint()`.";
+        pub fn fingerprint(&self) -> String => { let mut h = Digest128::new(0x574F_524C_4452_5054); digest_write!(h; u32: self.engine_version, str: &self.entry_name, call: hash_config(&self.config), list: &self.envs => hash_env_report, call: hash_summary(&self.summary)); h.finish_hex() } => "Deterministic 128-bit lowercase hexadecimal fingerprint covering `engine_version`, `entry_name`,\n`config`, every per-environment metric, and `summary`.\n\nBit-identical across Linux/Windows, debug/release builds, and rayon thread counts.";
+    );
 }
 
 /// Deterministic two-lane 128-bit FNV-1a + SplitMix64 digest with zero external dependencies.
@@ -257,18 +212,10 @@ pub(crate) struct Digest128 {
 }
 
 impl Digest128 {
-    pub(crate) fn new(domain: u64) -> Self {
-        let mut d = Self { hi: 0xCBF2_9CE4_8422_2325 ^ domain, lo: 0xAF63_DC4C_8601_EC8C ^ !domain };
-        d.write_u64(domain);
-        d
-    }
-
-    fn write_bytes(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.lo = (self.lo ^ b as u64).wrapping_mul(0x0100_0000_01B3);
-            self.hi = (self.hi ^ ((b as u64) << 1) ^ (self.lo >> 56)).wrapping_mul(0x0100_0000_01B3);
-        }
-    }
+    crate::short_fns!(
+        pub(crate) fn new(domain: u64) -> Self => { let mut d = Self { hi: 0xCBF2_9CE4_8422_2325 ^ domain, lo: 0xAF63_DC4C_8601_EC8C ^ !domain }; d.write_u64(domain); d };
+        fn write_bytes(&mut self, bytes: &[u8]) => for &b in bytes { self.lo = (self.lo ^ b as u64).wrapping_mul(0x0100_0000_01B3); self.hi = (self.hi ^ ((b as u64) << 1) ^ (self.lo >> 56)).wrapping_mul(0x0100_0000_01B3); };
+    );
 
     short_fns! {
         pub(crate) fn write_opt<T>(&mut self, v: Option<T>, f: impl FnOnce(&mut Self, T)) => { self.write_u8(u8::from(v.is_some())); if let Some(x) = v { f(self, x); } } => "Writes a presence tag followed by the inner value when `Some`.";
@@ -284,20 +231,9 @@ impl Digest128 {
         pub(crate) fn write_strs<S: AsRef<str>>(&mut self, ss: &[S]) => self.write_list(ss, |h, s| h.write_str(s.as_ref())) => "Writes a length-prefixed slice of strings.";
         pub(crate) fn finish_hex(self) -> String => { let hi = crate::pixels::fmix(self.hi ^ self.lo.rotate_left(17)); let lo = crate::pixels::fmix(self.lo ^ hi.rotate_left(31)); format!("{hi:016x}{lo:016x}") } => "Finalises the digest as 32 lowercase hex characters.";
     }
-    pub(crate) fn write_policy(&mut self, policy: &PolicyKind) {
-        match *policy {
-            PolicyKind::Random { sticky_prob } => {
-                self.write_u8(0);
-                self.write_f32(sticky_prob);
-            }
-            PolicyKind::Expert => self.write_u8(1),
-            PolicyKind::Paired => self.write_u8(3),
-            PolicyKind::Mixed { expert_prob, sticky_prob, edge_probe_prob } => {
-                self.write_u8(2);
-                self.write_f32s(&[expert_prob, sticky_prob, edge_probe_prob]);
-            }
-        }
-    }
+    crate::short_fns!(
+        pub(crate) fn write_policy(&mut self, policy: &PolicyKind) => match *policy { PolicyKind::Random { sticky_prob } => { self.write_u8(0); self.write_f32(sticky_prob); } PolicyKind::Expert => self.write_u8(1), PolicyKind::Paired => self.write_u8(3), PolicyKind::Mixed { expert_prob, sticky_prob, edge_probe_prob } => { self.write_u8(2); self.write_f32s(&[expert_prob, sticky_prob, edge_probe_prob]); } };
+    );
 }
 
 macro_rules! digest_fwd {
@@ -342,14 +278,9 @@ macro_rules! digest_write {
 }
 pub(crate) use digest_write;
 
-fn hash_config(h: &mut Digest128, c: &WorldBenchConfig) {
-    digest_write!(*h;
-        strs: &c.envs,
-        u32s: &[c.resolution[0], c.resolution[1], c.context_len, c.horizon, c.episodes_per_env, c.counterfactual_pairs, c.counterfactual_horizon],
-        u64: c.seed, policy: &c.policy, u8: c.entity_color_tol,
-        u8: match c.continuous { None => 0, Some(false) => 1, Some(true) => 2 }
-    );
-}
+crate::short_fns!(
+    fn hash_config(h: &mut Digest128, c: &WorldBenchConfig) => { digest_write!(*h; strs: &c.envs, u32s: &[c.resolution[0], c.resolution[1], c.context_len, c.horizon, c.episodes_per_env, c.counterfactual_pairs, c.counterfactual_horizon], u64: c.seed, policy: &c.policy, u8: c.entity_color_tol, u8: match c.continuous { None => 0, Some(false) => 1, Some(true) => 2 }); };
+);
 
 fn hash_env_report(h: &mut Digest128, e: &WorldEnvReport) {
     let (cf, et) = (&e.counterfactual, &e.entity_tracking);
@@ -366,11 +297,6 @@ fn hash_env_report(h: &mut Digest128, e: &WorldEnvReport) {
     );
 }
 
-fn hash_summary(h: &mut Digest128, s: &WorldBenchSummary) {
-    digest_write!(*h;
-        f64s: &s.horizon_means(), opt_f64: s.acs_accuracy,
-        f64s: &[s.acs_divergence, s.gt_divergence, s.divergence_ratio],
-        opt_f64: s.mean_centroid_err_px, f64: s.presence_accuracy,
-        u64: s.tracked_samples, opt_f64s: &s.reward_done_opts()
-    );
-}
+crate::short_fns!(
+    fn hash_summary(h: &mut Digest128, s: &WorldBenchSummary) => { digest_write!(*h; f64s: &s.horizon_means(), opt_f64: s.acs_accuracy, f64s: &[s.acs_divergence, s.gt_divergence, s.divergence_ratio], opt_f64: s.mean_centroid_err_px, f64: s.presence_accuracy, u64: s.tracked_samples, opt_f64s: &s.reward_done_opts()); };
+);

@@ -10,42 +10,13 @@ use super::checkpoint::open_named;
 use crate::error::Result;
 use crate::loss::DistillConfig;
 
-/// [`folo_nn::io::check_weights`], with `path` as FOLO shows it.
-pub fn check_weights(path: &Path, file: &FoloFile, reads: Reads) -> Result<()> {
-    Ok(folo_nn::io::check_weights(file, reads, folo_api::json::path(path))?)
-}
-
-/// [`folo_nn::io::check_start`], with `path` as FOLO shows it.
-pub fn check_start(path: &Path, file: &FoloFile, averaged: &str) -> Result<()> {
-    Ok(folo_nn::io::check_start(file, folo_api::json::path(path), averaged)?)
-}
-
-/// Opens the weights that a new run starts from, and refuses a damaged checkpoint. `load_ema` is
-/// [`TrainConfig::transfer_load_ema`](super::TrainConfig::transfer_load_ema): the averaged weights are read then, if the
-/// file has them.
-pub(super) fn open_start(path: &Path, load_ema: bool) -> Result<ModelFile> {
-    let file = open_named(path, "a .folo file")?;
-    if load_ema {
-        check_weights(path, file.as_folo_file(), Reads::Averaged)?;
-    } else {
-        check_start(path, file.as_folo_file(), "--set transfer_load_ema=true starts from those")?;
-    }
-    Ok(file)
-}
-
-/// Opens a teacher, and refuses a damaged checkpoint: the student would learn from the damage.
-pub(super) fn open_teacher(path: &Path) -> Result<ModelFile> {
-    let file = open_named(path, "a .folo file")?;
-    check_weights(path, file.as_folo_file(), Reads::Averaged)?;
-    Ok(file)
-}
-
-/// Refuses a run with a damaged teacher before its images are cached. The teacher is opened and compared again when its
-/// model is made.
-pub(super) fn check_teachers(distill: Option<&DistillConfig>) -> Result<()> {
-    let Some(distill) = distill.filter(|d| d.has_teacher()) else { return Ok(()) };
-    super::resolve_teachers(&distill.teacher)?.iter().try_for_each(|path| open_teacher(path).map(drop))
-}
+crate::short_fns!(
+    pub fn check_weights(path: &Path, file: &FoloFile, reads: Reads) -> Result<()> => Ok(folo_nn::io::check_weights(file, reads, folo_api::json::path(path))?) => "[`folo_nn::io::check_weights`], with `path` as FOLO shows it.";
+    pub fn check_start(path: &Path, file: &FoloFile, averaged: &str) -> Result<()> => Ok(folo_nn::io::check_start(file, folo_api::json::path(path), averaged)?) => "[`folo_nn::io::check_start`], with `path` as FOLO shows it.";
+    pub(super) fn open_start(path: &Path, load_ema: bool) -> Result<ModelFile> => { let file = open_named(path, "a .folo file")?; if load_ema { check_weights(path, file.as_folo_file(), Reads::Averaged)?; } else { check_start(path, file.as_folo_file(), "--set transfer_load_ema=true starts from those")?; } Ok(file) } => "Opens the weights that a new run starts from, and refuses a damaged checkpoint. `load_ema` is\n[`TrainConfig::transfer_load_ema`](super::TrainConfig::transfer_load_ema): the averaged weights are read then, if the\nfile has them.";
+    pub(super) fn open_teacher(path: &Path) -> Result<ModelFile> => { let file = open_named(path, "a .folo file")?; check_weights(path, file.as_folo_file(), Reads::Averaged)?; Ok(file) } => "Opens a teacher, and refuses a damaged checkpoint: the student would learn from the damage.";
+    pub(super) fn check_teachers(distill: Option<&DistillConfig>) -> Result<()> => { let Some(distill) = distill.filter(|d| d.has_teacher()) else { return Ok(()) }; super::resolve_teachers(&distill.teacher)?.iter().try_for_each(|path| open_teacher(path).map(drop)) } => "Refuses a run with a damaged teacher before its images are cached. The teacher is opened and compared again when its\nmodel is made.";
+);
 
 #[cfg(test)]
 mod tests {
@@ -68,12 +39,9 @@ mod tests {
     /// Integers, which no average holds.
     const INDEX: &str = "backbone.index";
 
-    fn model(seed: u64) -> FoloModel {
-        let mut m = FoloModel::with_rng(ModelConfig::new("n", 1).unwrap(), &mut Rng::seed(seed)).unwrap();
-        m.set_classes(vec!["cat".into()]).unwrap();
-        m.set_imgsz(64);
-        m
-    }
+    crate::short_fns!(
+        fn model(seed: u64) -> FoloModel => { let mut m = FoloModel::with_rng(ModelConfig::new("n", 1).unwrap(), &mut Rng::seed(seed)).unwrap(); m.set_classes(vec!["cat".into()]).unwrap(); m.set_imgsz(64); m };
+    );
 
     fn checkpoint(path: &Path, averaged: bool, index: bool) -> Vec<u8> {
         let live = model(1);
@@ -98,32 +66,12 @@ mod tests {
         std::fs::read(path).unwrap()
     }
 
-    /// What [`intact`] says about `bytes` with one bit of the tensor `name` flipped, for the averaged weights and for all.
-    fn flipped(bytes: &[u8], name: &str) -> [Option<bool>; 2] {
-        let at = FoloFile::from_bytes(bytes.to_vec()).unwrap().info(name).unwrap().offsets.0;
-        let data = 8 + u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
-        let mut bytes = bytes.to_vec();
-        bytes[data + at] ^= 1;
-        answers(bytes)
-    }
-
-    fn answers(bytes: Vec<u8>) -> [Option<bool>; 2] {
-        let file = FoloFile::from_bytes(bytes).unwrap();
-        [Reads::Averaged, Reads::All].map(|reads| intact(&file, reads))
-    }
-
-    /// The same file with the first `old` in its header replaced by `new`, which is as long.
-    fn replaced(bytes: &[u8], old: &str, new: &str) -> Vec<u8> {
-        let at = bytes.windows(old.len()).position(|w| w == old.as_bytes()).unwrap();
-        let mut bytes = bytes.to_vec();
-        bytes[at..at + old.len()].copy_from_slice(new.as_bytes());
-        bytes
-    }
-
-    /// The same file without the checksum `key`.
-    fn without(bytes: &[u8], key: &str) -> Vec<u8> {
-        replaced(bytes, &format!("{key}\\\""), &format!("x{}\\\"", &key[1..]))
-    }
+    crate::short_fns!(
+        fn flipped(bytes: &[u8], name: &str) -> [Option<bool>; 2] => { let at = FoloFile::from_bytes(bytes.to_vec()).unwrap().info(name).unwrap().offsets.0; let data = 8 + u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize; let mut bytes = bytes.to_vec(); bytes[data + at] ^= 1; answers(bytes) } => "What [`intact`] says about `bytes` with one bit of the tensor `name` flipped, for the averaged weights and for all.";
+        fn answers(bytes: Vec<u8>) -> [Option<bool>; 2] => { let file = FoloFile::from_bytes(bytes).unwrap(); [Reads::Averaged, Reads::All].map(|reads| intact(&file, reads)) };
+        fn replaced(bytes: &[u8], old: &str, new: &str) -> Vec<u8> => { let at = bytes.windows(old.len()).position(|w| w == old.as_bytes()).unwrap(); let mut bytes = bytes.to_vec(); bytes[at..at + old.len()].copy_from_slice(new.as_bytes()); bytes } => "The same file with the first `old` in its header replaced by `new`, which is as long.";
+        fn without(bytes: &[u8], key: &str) -> Vec<u8> => replaced(bytes, &format!("{key}\\\""), &format!("x{}\\\"", &key[1..])) => "The same file without the checksum `key`.";
+    );
 
     #[test]
     fn checksum_rules_for_checkpoints_and_weights() {

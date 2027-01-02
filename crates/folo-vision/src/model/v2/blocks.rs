@@ -36,18 +36,9 @@ const MAX_HYPER_TLS_ELEMS: usize = 1 << 20;
 pub(super) const CONV3X3_S1_P1: Conv2dParams =
     Conv2dParams { stride: [1, 1], padding: [1, 1], dilation: [1, 1], groups: 1 };
 
-/// Lossless `2×2` space-to-depth transform matching ONNX opset-17 `SpaceToDepth(blocksize=2)`:
-/// maps `[B, C, H, W]` (with even `H, W`) to `[B, 4·C, H/2, W/2]` by concatenating the four sub-pixel
-/// phases `(0,0), (0,1), (1,0), (1,1)` along the channel axis.
-pub fn space_to_depth_2x2(x: &Tensor) -> Result<Tensor> {
-    let (_, _, h, w) = x
-        .dims4()
-        .map_err(|_| Error::Invalid(format!("space_to_depth_2x2: expected NCHW, got {:?}", x.dims())))?;
-    if !h.is_multiple_of(2) || !w.is_multiple_of(2) {
-        return Err(Error::Invalid(format!("space_to_depth_2x2: spatial dims ({h}, {w}) must be even")));
-    }
-    Ok(x.space_to_depth_2x2()?)
-}
+crate::short_fns!(
+    pub fn space_to_depth_2x2(x: &Tensor) -> Result<Tensor> => { let (_, _, h, w) = x.dims4().map_err(|_| Error::Invalid(format!("space_to_depth_2x2: expected NCHW, got {:?}", x.dims())))?; if !h.is_multiple_of(2) || !w.is_multiple_of(2) { return Err(Error::Invalid(format!("space_to_depth_2x2: spatial dims ({h}, {w}) must be even"))); } Ok(x.space_to_depth_2x2()?) } => "Lossless `2×2` space-to-depth transform matching ONNX opset-17 `SpaceToDepth(blocksize=2)`:\nmaps `[B, C, H, W]` (with even `H, W`) to `[B, 4·C, H/2, W/2]` by concatenating the four sub-pixel\nphases `(0,0), (0,1), (1,0), (1,1)` along the channel axis.";
+);
 
 crate::pub_structs! {
     /// Lossless `SPD(2×2)` + `Conv1×1(4·c_in → c_out)` stem (or standard `Conv3×3 s=2` when `spd == false`).
@@ -157,18 +148,9 @@ impl Forward for StemV2 {
 }
 
 impl QARepBranches {
-    fn eye_on(&self, dev: Device, dt: DType, c: usize) -> Result<Tensor> {
-        let lock = self.eye_cache.as_ref().expect("eye_cache present iff gamma_id is Some");
-        {
-            let g = lock.read().expect("eye_cache lock");
-            if g.device() == dev && g.dtype() == dt {
-                return Ok(g.clone());
-            }
-        }
-        let eye = with_no_grad(|| Tensor::eye(c).to_device(dev)?.to_dtype(dt))?;
-        *lock.write().expect("eye_cache lock") = eye.clone();
-        Ok(eye)
-    }
+    crate::short_fns!(
+        fn eye_on(&self, dev: Device, dt: DType, c: usize) -> Result<Tensor> => { let lock = self.eye_cache.as_ref().expect("eye_cache present iff gamma_id is Some"); { let g = lock.read().expect("eye_cache lock"); if g.device() == dev && g.dtype() == dt { return Ok(g.clone()); } } let eye = with_no_grad(|| Tensor::eye(c).to_device(dev)?.to_dtype(dt))?; *lock.write().expect("eye_cache lock") = eye.clone(); Ok(eye) };
+    );
 }
 
 impl WsQARepConv3x3 {
@@ -267,17 +249,9 @@ impl WsQARepConv3x3 {
 }
 
 impl Module for WsQARepConv3x3 {
-    fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
-        if let Some(b) = &self.branches {
-            f("w3x3", &b.w3x3, TensorKind::Parameter);
-            f("w1x3", &b.w1x3, TensorKind::Parameter);
-            f("w3x1", &b.w3x1, TensorKind::Parameter);
-            f("w1x1", &b.w1x1, TensorKind::Parameter);
-            if let Some(g) = &b.gamma_id {
-                f("gamma_id", g, TensorKind::Parameter);
-            }
-        }
-    }
+    crate::short_fns!(
+        fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) => if let Some(b) = &self.branches { f("w3x3", &b.w3x3, TensorKind::Parameter); f("w1x3", &b.w1x3, TensorKind::Parameter); f("w3x1", &b.w3x1, TensorKind::Parameter); f("w1x1", &b.w1x1, TensorKind::Parameter); if let Some(g) = &b.gamma_id { f("gamma_id", g, TensorKind::Parameter); } };
+    );
 
     fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
         if let Some(bn) = &self.bn {
@@ -312,18 +286,9 @@ impl Forward for WsQARepConv3x3 {
 }
 
 impl Fuse for WsQARepConv3x3 {
-    fn fuse_(&mut self) -> Result<()> {
-        if self.fused.is_some() {
-            return Ok(());
-        }
-        let (w, b) = rep_fusion::fold(self)?;
-        let cfg = Conv2dConfig::new(self.in_channels, self.out_channels, 3).stride(1).padding(1);
-        let fused = Conv2d::from_tensors(cfg, w, Some(b))?;
-        self.fused = Some(fused);
-        self.bn = None;
-        self.branches = None;
-        Ok(())
-    }
+    crate::short_fns!(
+        fn fuse_(&mut self) -> Result<()> => { if self.fused.is_some() { return Ok(()); } let (w, b) = rep_fusion::fold(self)?; let cfg = Conv2dConfig::new(self.in_channels, self.out_channels, 3).stride(1).padding(1); let fused = Conv2d::from_tensors(cfg, w, Some(b))?; self.fused = Some(fused); self.bn = None; self.branches = None; Ok(()) };
+    );
 }
 
 impl FoloBlock {
@@ -333,14 +298,9 @@ impl FoloBlock {
         pub(super) fn forward_upcat(&self, low: &Tensor, skip: &Tensor, detail: Option<&Tensor>) -> Result<Tensor> => self.finish(crate::model::blocks::project_neck(&self.cv1, low, skip, detail)?) => "Applies fused upsample-concat neck entry projection and finishes the block.";
     }
 
-    pub(super) fn build(c1: usize, c2: usize, m: usize, c_mid: usize, init: &mut LayerInit) -> Self {
-        assert!(m >= 1, "FoloBlock requires m >= 1");
-        let taps = if m <= 2 { 1 } else { 2 };
-        let cv1 = init.conv(c1, 2 * c_mid, 1, 1);
-        let reps = (0..m).map(|_| WsQARepConv3x3::build(c_mid, c_mid, init)).collect();
-        let cv2 = init.conv((2 + taps) * c_mid, c2, 1, 1);
-        FoloBlock { cv1, reps: ModuleList::with_prefix("rep", reps), cv2, c_mid }
-    }
+    crate::short_fns!(
+        pub(super) fn build(c1: usize, c2: usize, m: usize, c_mid: usize, init: &mut LayerInit) -> Self => { assert!(m >= 1, "FoloBlock requires m >= 1"); let taps = if m <= 2 { 1 } else { 2 }; let cv1 = init.conv(c1, 2 * c_mid, 1, 1); let reps = (0..m).map(|_| WsQARepConv3x3::build(c_mid, c_mid, init)).collect(); let cv2 = init.conv((2 + taps) * c_mid, c2, 1, 1); FoloBlock { cv1, reps: ModuleList::with_prefix("rep", reps), cv2, c_mid } };
+    );
 
     fn finish(&self, y: Tensor) -> Result<Tensor> {
         let m = self.reps.len();
@@ -390,12 +350,9 @@ impl HyperContext {
         }
     }
 
-    fn apply_pe(&self, av: &Tensor, y_ctx: Tensor) -> Result<Tensor> {
-        let Some(pe) = &self.pe else { return Ok(y_ctx) };
-        let v_sp = av.narrow(1, self.m_edges, self.c_g)?;
-        let pe_out = to_f32_if_needed(pe.forward(&cast_if_no_autocast(&v_sp, pe.conv.weight.dtype())?)?)?;
-        Ok(to_f32_if_needed(y_ctx)?.add(&pe_out)?)
-    }
+    crate::short_fns!(
+        fn apply_pe(&self, av: &Tensor, y_ctx: Tensor) -> Result<Tensor> => { let Some(pe) = &self.pe else { return Ok(y_ctx) }; let v_sp = av.narrow(1, self.m_edges, self.c_g)?; let pe_out = to_f32_if_needed(pe.forward(&cast_if_no_autocast(&v_sp, pe.conv.weight.dtype())?)?)?; Ok(to_f32_if_needed(y_ctx)?.add(&pe_out)?) };
+    );
 
     /// Run the hypergraph gather, hyperedge FFN, scene pooling, and broadcast from `av = av_proj(x)`
     /// (`[b, m_edges + c_g, h, w]`), returning `(y_ctx [b, c_g, h, w], g_scene [b, c_g])`.
@@ -682,14 +639,10 @@ impl Forward for HyperContext {
 }
 
 impl FullPadGate {
-    /// Build a zero-initialised `FullPadGate(c_g → c_tgt)`.
-    pub fn new(c_g: usize, c_tgt: usize, init_ctx: &mut Init) -> Result<Self> {
-        Self::build(c_g, c_tgt, &mut init_ctx.layers())
-    }
-
-    pub(super) fn build(c_g: usize, c_tgt: usize, init_ctx: &mut LayerInit) -> Result<Self> {
-        Ok(FullPadGate { proj: init_ctx.zero_linear(c_g, c_tgt)?, c_tgt })
-    }
+    crate::short_fns!(
+        pub fn new(c_g: usize, c_tgt: usize, init_ctx: &mut Init) -> Result<Self> => Self::build(c_g, c_tgt, &mut init_ctx.layers()) => "Build a zero-initialised `FullPadGate(c_g → c_tgt)`.";
+        pub(super) fn build(c_g: usize, c_tgt: usize, init_ctx: &mut LayerInit) -> Result<Self> => Ok(FullPadGate { proj: init_ctx.zero_linear(c_g, c_tgt)?, c_tgt });
+    );
 
     /// Compute `out[bi * c + ch] = 1.0 + tanh(proj(g_scene)[bi, ch])` directly on CPU `F32` slices with
     /// zero tensor allocations or Rayon dispatch overhead. Returns `Ok(true)` if computed, `Ok(false)` if
@@ -738,12 +691,9 @@ impl FullPadGate {
         Ok(true)
     }
 
-    /// Compute the `[B, C_tgt]` `F32` gate tensor `1 + tanh(proj(g_scene))`.
-    pub(crate) fn gate_tensor_f32(&self, g_scene: &Tensor) -> Result<Tensor> {
-        let raw_f32 =
-            to_f32_if_needed(self.proj.forward(&cast_if_no_autocast(g_scene, self.proj.weight.dtype())?)?)?;
-        Ok(raw_f32.tanh()?.add_scalar(1.0)?)
-    }
+    crate::short_fns!(
+        pub(crate) fn gate_tensor_f32(&self, g_scene: &Tensor) -> Result<Tensor> => { let raw_f32 = to_f32_if_needed(self.proj.forward(&cast_if_no_autocast(g_scene, self.proj.weight.dtype())?)?)?; Ok(raw_f32.tanh()?.add_scalar(1.0)?) } => "Compute the `[B, C_tgt]` `F32` gate tensor `1 + tanh(proj(g_scene))`.";
+    );
 
     /// Modulate `feat [B, C_tgt, H, W]` with `g_scene [B, C_g]`.
     ///

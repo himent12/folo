@@ -151,37 +151,12 @@ struct Usable {
 }
 
 impl Usable {
-    fn new(truth: Vec<f32>, size: [usize; 3], range: &DepthRange) -> Self {
-        let usable = |d: f32| DepthMap::is_valid(d) && range.contains(d);
-        let mask = truth.iter().map(|&d| f32::from(u8::from(usable(d)))).collect();
-        let log = truth.iter().map(|&d| if usable(d) { d.ln() } else { 0.0 }).collect();
-        Usable { size, mask, log }
-    }
-
-    /// Usable depths per image on every `step`-th row and column.
-    fn counts(&self, step: usize) -> Vec<usize> {
-        let [b, h, w] = self.size;
-        let image = |i: usize| &self.mask[i * h * w..(i + 1) * h * w];
-        let row = |r: &[f32]| r.iter().step_by(step).filter(|&&m| m > 0.0).count();
-        (0..b).map(|i| image(i).chunks_exact(w).step_by(step).map(row).sum()).collect()
-    }
-
-    fn images(&self) -> usize {
-        self.counts(1).iter().filter(|&&n| n > 0).count()
-    }
-
-    fn per_image(&self, values: Vec<f32>, device: Device) -> Result<Tensor> {
-        Ok(Tensor::from_vec(values, [self.size[0], 1, 1, 1])?.to_device(device)?)
-    }
-
-    /// `1 / counts(step)`, or 0 for an image without any.
-    fn weights(&self, step: usize, device: Device) -> Result<Tensor> {
-        let inverse = |n: usize| if n == 0 { 0.0 } else { 1.0 / n as f32 };
-        self.per_image(self.counts(step).into_iter().map(inverse).collect(), device)
-    }
-
-    /// 1 for an image with usable depths, else 0.
-    fn measured(&self, device: Device) -> Result<Tensor> {
-        self.per_image(self.counts(1).into_iter().map(|n| f32::from(u8::from(n > 0))).collect(), device)
-    }
+    crate::short_fns!(
+        fn new(truth: Vec<f32>, size: [usize; 3], range: &DepthRange) -> Self => { let usable = |d: f32| DepthMap::is_valid(d) && range.contains(d); let mask = truth.iter().map(|&d| f32::from(u8::from(usable(d)))).collect(); let log = truth.iter().map(|&d| if usable(d) { d.ln() } else { 0.0 }).collect(); Usable { size, mask, log } };
+        fn counts(&self, step: usize) -> Vec<usize> => { let [b, h, w] = self.size; let image = |i: usize| &self.mask[i * h * w..(i + 1) * h * w]; let row = |r: &[f32]| r.iter().step_by(step).filter(|&&m| m > 0.0).count(); (0..b).map(|i| image(i).chunks_exact(w).step_by(step).map(row).sum()).collect() } => "Usable depths per image on every `step`-th row and column.";
+        fn images(&self) -> usize => self.counts(1).iter().filter(|&&n| n > 0).count();
+        fn per_image(&self, values: Vec<f32>, device: Device) -> Result<Tensor> => Ok(Tensor::from_vec(values, [self.size[0], 1, 1, 1])?.to_device(device)?);
+        fn weights(&self, step: usize, device: Device) -> Result<Tensor> => { let inverse = |n: usize| if n == 0 { 0.0 } else { 1.0 / n as f32 }; self.per_image(self.counts(step).into_iter().map(inverse).collect(), device) } => "`1 / counts(step)`, or 0 for an image without any.";
+        fn measured(&self, device: Device) -> Result<Tensor> => self.per_image(self.counts(1).into_iter().map(|n| f32::from(u8::from(n > 0))).collect(), device) => "1 for an image with usable depths, else 0.";
+    );
 }

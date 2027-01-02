@@ -51,13 +51,9 @@ pub(super) fn synthetic_data(images: usize, classes: &[&str], seed: u64, val_fra
 
 pub(super) use crate::test_util::test_gpu as gpu_device_or_skip;
 
-pub(super) fn snap_bytes(m: &dyn Module, prefix: &str) -> Vec<(String, Vec<u8>)> {
-    m.named_tensors()
-        .into_iter()
-        .filter(|nt| nt.name.starts_with(prefix))
-        .map(|nt| (nt.name, nt.tensor.to_cpu_storage().unwrap().as_bytes().to_vec()))
-        .collect()
-}
+crate::short_fns!(
+    pub(super) fn snap_bytes(m: &dyn Module, prefix: &str) -> Vec<(String, Vec<u8>)> => m.named_tensors().into_iter().filter(|nt| nt.name.starts_with(prefix)).map(|nt| (nt.name, nt.tensor.to_cpu_storage().unwrap().as_bytes().to_vec())).collect();
+);
 
 pub(super) fn rewrite_checkpoint_meta(
     src: &Path,
@@ -81,23 +77,8 @@ pub(super) fn rewrite_checkpoint_meta(
     folo_nn::io::safetensors::write_file(dst, Some(&hdr), &tensors).unwrap();
 }
 
-pub(super) fn small_cfg(optimizer: OptimizerChoice) -> TrainConfig {
-    TrainConfig {
-        epochs: 2,
-        batch: 2,
-        nbs: 2,
-        imgsz: 64,
-        device: "cpu".into(),
-        optimizer,
-        lr0: 0.01,
-        warmup_epochs: 0.0,
-        workers: 0,
-        augment: folo_data::AugmentConfig::none(),
-        ..TrainConfig::default()
-    }
-}
-
 crate::short_fns!(
+    pub(super) fn small_cfg(optimizer: OptimizerChoice) -> TrainConfig => TrainConfig { epochs: 2, batch: 2, nbs: 2, imgsz: 64, device: "cpu".into(), optimizer, lr0: 0.01, warmup_epochs: 0.0, workers: 0, augment: folo_data::AugmentConfig::none(), ..TrainConfig::default() };
     pub(super) fn micro(epochs: u32, patience: u32, opts: TrainOptions) -> Trainer => micro_on("cpu", epochs, patience, opts) => "A trainer on 8 synthetic 64 px training images (2 batches of 4), on the CPU.";
     pub(in crate::train) fn new_tr(cfg: TrainConfig, data: TrainData) -> Trainer => Trainer::new(cfg, data, TrainOptions::default()).unwrap() => "Build a [`Trainer`] with default [`TrainOptions`].";
     pub(in crate::train) fn opts_dir(dir: &Path) -> TrainOptions => TrainOptions { run_dir: Some(dir.to_path_buf()), ..TrainOptions::default() } => "Build [`TrainOptions`] targeting `dir` with default settings.";
@@ -105,38 +86,10 @@ crate::short_fns!(
     pub(in crate::train) fn resume_plain(path: impl AsRef<Path>, data: TrainData, opts: TrainOptions) -> Result<Trainer> => Trainer::resume(path, data, opts, ResumeOverrides::default()) => "Resume a [`Trainer`] from `path` with default [`ResumeOverrides`].";
     pub(in crate::train) fn swarm_resume(path: impl AsRef<Path>, devices: Vec<Device>, data: TrainData, opts: TrainOptions) -> Result<LocalSwarmTrainer> => LocalSwarmTrainer::resume(path, devices, data, opts, ResumeOverrides::default()) => "Resume a [`LocalSwarmTrainer`] from `path` with default [`ResumeOverrides`].";
     pub(in crate::train) fn read_json(path: impl AsRef<Path>) -> serde_json::Value => serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap() => "Read and parse a JSON file at `path`.";
+    pub(super) fn micro_on(device: &str, epochs: u32, patience: u32, opts: TrainOptions) -> Trainer => { let cfg = TrainConfig { epochs, patience, batch: 4, nbs: 64, device: device.into(), lr0: 0.002, workers: 2, ..small_cfg(OptimizerChoice::Adamw) }; Trainer::new(cfg, synthetic_data(10, &["circle", "square"], 3, 0.2), opts).unwrap() };
+    pub(in crate::train) fn collect_events() -> (Arc<std::sync::Mutex<Vec<RunEvent>>>, EventSink) => { let events = Arc::new(std::sync::Mutex::new(Vec::new())); let sink = events.clone(); (events, Box::new(move |e: &RunEvent| sink.lock().unwrap().push(e.clone()))) } => "Build an event collector returning `(captured_events, event_sink)`.";
+    pub(in crate::train) fn sorted_names(dir: &Path) -> Vec<String> => { let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect(); names.sort(); names } => "Sorted filenames directly inside `dir`.";
 );
-
-pub(super) fn micro_on(device: &str, epochs: u32, patience: u32, opts: TrainOptions) -> Trainer {
-    let cfg = TrainConfig {
-        epochs,
-        patience,
-        batch: 4,
-        nbs: 64,
-        device: device.into(),
-        lr0: 0.002,
-        workers: 2,
-        ..small_cfg(OptimizerChoice::Adamw)
-    };
-    Trainer::new(cfg, synthetic_data(10, &["circle", "square"], 3, 0.2), opts).unwrap()
-}
-
-/// Build an event collector returning `(captured_events, event_sink)`.
-pub(in crate::train) fn collect_events() -> (Arc<std::sync::Mutex<Vec<RunEvent>>>, EventSink) {
-    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let sink = events.clone();
-    (events, Box::new(move |e: &RunEvent| sink.lock().unwrap().push(e.clone())))
-}
-
-/// Sorted filenames directly inside `dir`.
-pub(in crate::train) fn sorted_names(dir: &Path) -> Vec<String> {
-    let mut names: Vec<_> = std::fs::read_dir(dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    names.sort();
-    names
-}
 
 macro_rules! delegate_dataset {
     ($ty:ty, $inner:tt { $($body:item)* }) => {

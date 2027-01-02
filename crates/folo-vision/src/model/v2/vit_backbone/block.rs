@@ -36,27 +36,14 @@ crate::pub_structs! {
     }
 }
 
-/// `qkv` with the bias that no fused attention has taken yet, in `qkv`'s dtype. Like the fused split, it adds in `F32`
-/// and rounds once, so the bias gradient is an `F32` sum, and a device without `shader-f16` can add at all.
-fn add_qkv_bias(qkv: &Tensor, bias: Option<&Tensor>) -> folo_core::Result<Tensor> {
-    let Some(bias) = bias else { return Ok(qkv.clone()) };
-    folo_core::with_autocast(false, || {
-        let sum = to_f32(qkv.clone())?.add(&to_f32(bias.clone())?)?;
-        to_dtype_if_needed(sum, qkv.dtype())
-    })
-}
+crate::short_fns!(
+    fn add_qkv_bias(qkv: &Tensor, bias: Option<&Tensor>) -> folo_core::Result<Tensor> => { let Some(bias) = bias else { return Ok(qkv.clone()) }; folo_core::with_autocast(false, || { let sum = to_f32(qkv.clone())?.add(&to_f32(bias.clone())?)?; to_dtype_if_needed(sum, qkv.dtype()) }) } => "`qkv` with the bias that no fused attention has taken yet, in `qkv`'s dtype. Like the fused split, it adds in `F32`\nand rounds once, so the bias gradient is an `F32` sum, and a device without `shader-f16` can add at all.";
+);
 
 impl VitBlock {
-    /// Build a `VitBlock(dim, heads, mlp_ratio, window_size)` with `ls1`/`ls2` initialized to [`VIT_LAYERSCALE_INIT`].
-    pub fn new(
-        dim: usize,
-        heads: usize,
-        mlp_ratio: usize,
-        window_size: usize,
-        init_ctx: &mut Init,
-    ) -> Result<Self> {
-        Self::build(dim, heads, mlp_ratio, window_size, new_window_mask_cache(), &mut init_ctx.layers())
-    }
+    crate::short_fns!(
+        pub fn new(dim: usize, heads: usize, mlp_ratio: usize, window_size: usize, init_ctx: &mut Init,) -> Result<Self> => Self::build(dim, heads, mlp_ratio, window_size, new_window_mask_cache(), &mut init_ctx.layers()) => "Build a `VitBlock(dim, heads, mlp_ratio, window_size)` with `ls1`/`ls2` initialized to [`VIT_LAYERSCALE_INIT`].";
+    );
 
     pub(super) fn build(
         dim: usize,
@@ -185,17 +172,9 @@ impl VitBlock {
         to_dtype_if_needed(out, attn_dt)
     }
 
-    /// Forward pass on `F32` tokens `[B, num_reg + gh * gw, dim]`, returning `F32` tokens of the same shape.
-    pub fn forward_tokens(
-        &self,
-        x: &Tensor,
-        gh: usize,
-        gw: usize,
-        num_reg: usize,
-        attn_dt: DType,
-    ) -> Result<Tensor> {
-        self.forward_tokens_impl(x, gh, gw, num_reg, attn_dt, false)
-    }
+    crate::short_fns!(
+        pub fn forward_tokens(&self, x: &Tensor, gh: usize, gw: usize, num_reg: usize, attn_dt: DType,) -> Result<Tensor> => self.forward_tokens_impl(x, gh, gw, num_reg, attn_dt, false) => "Forward pass on `F32` tokens `[B, num_reg + gh * gw, dim]`, returning `F32` tokens of the same shape.";
+    );
 
     fn forward_tokens_impl(
         &self,
@@ -349,19 +328,10 @@ impl VitBlock {
 }
 
 impl Module for VitBlock {
-    fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
-        f("ls1", &self.ls1, TensorKind::Parameter);
-        f("ls2", &self.ls2, TensorKind::Parameter);
-    }
-
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("norm1", &self.norm1);
-        f("qkv", &self.qkv);
-        f("proj", &self.proj);
-        f("norm2", &self.norm2);
-        f("fc1", &self.fc1);
-        f("fc2", &self.fc2);
-    }
+    crate::short_fns!(
+        fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) => { f("ls1", &self.ls1, TensorKind::Parameter); f("ls2", &self.ls2, TensorKind::Parameter); };
+        fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) => { f("norm1", &self.norm1); f("qkv", &self.qkv); f("proj", &self.proj); f("norm2", &self.norm2); f("fc1", &self.fc1); f("fc2", &self.fc2); };
+    );
 }
 
 impl Fuse for VitBlock {

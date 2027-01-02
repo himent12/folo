@@ -38,12 +38,9 @@ impl Fuse for ConvBnAct {
 }
 
 impl<M: Fuse> Fuse for Option<M> {
-    fn fuse_(&mut self) -> Result<()> {
-        if let Some(m) = self {
-            m.fuse_()?;
-        }
-        Ok(())
-    }
+    crate::short_fns!(
+        fn fuse_(&mut self) -> Result<()> => { if let Some(m) = self { m.fuse_()?; } Ok(()) };
+    );
 }
 
 impl<M: Fuse> Fuse for Box<M> {
@@ -132,17 +129,10 @@ crate::pub_structs! {
 }
 
 impl Bottleneck {
-    /// `Bottleneck(c1→c2, k=(3,3), e)` with the shortcut on (it applies only when `c1 == c2`).
-    pub fn new(c1: usize, c2: usize, e: f64, init: &mut Init) -> Self {
-        Self::build(c1, c2, e, &mut init.layers())
-    }
-
-    fn build(c1: usize, c2: usize, e: f64, init: &mut LayerInit) -> Self {
-        let h = hidden(c2, e);
-        let cv1 = init.conv(c1, h, 3, 1);
-        let cv2 = init.conv(h, c2, 3, 1);
-        Bottleneck { cv1, cv2, residual: c1 == c2 }
-    }
+    crate::short_fns!(
+        pub fn new(c1: usize, c2: usize, e: f64, init: &mut Init) -> Self => Self::build(c1, c2, e, &mut init.layers()) => "`Bottleneck(c1→c2, k=(3,3), e)` with the shortcut on (it applies only when `c1 == c2`).";
+        fn build(c1: usize, c2: usize, e: f64, init: &mut LayerInit) -> Self => { let h = hidden(c2, e); let cv1 = init.conv(c1, h, 3, 1); let cv2 = init.conv(h, c2, 3, 1); Bottleneck { cv1, cv2, residual: c1 == c2 } };
+    );
 }
 
 impl_module_children!(Bottleneck => cv1, cv2);
@@ -156,30 +146,19 @@ impl Forward for Bottleneck {
 }
 
 impl C3k {
-    /// `C3k(c1→c2, n, e)`.
-    pub fn new(c1: usize, c2: usize, n: usize, e: f64, init: &mut Init) -> Self {
-        Self::build(c1, c2, n, e, &mut init.layers())
-    }
-
-    fn build(c1: usize, c2: usize, n: usize, e: f64, init: &mut LayerInit) -> Self {
-        let h = hidden(c2, e);
-        let cv1 = init.conv(c1, h, 1, 1);
-        let cv2 = init.conv(c1, h, 1, 1);
-        let cv3 = init.conv(2 * h, c2, 1, 1);
-        let blocks = (0..n).map(|_| Bottleneck::build(h, h, 1.0, init)).collect();
-        C3k { cv1, cv2, cv3, blocks: ModuleList::with_prefix("block", blocks) }
-    }
+    crate::short_fns!(
+        pub fn new(c1: usize, c2: usize, n: usize, e: f64, init: &mut Init) -> Self => Self::build(c1, c2, n, e, &mut init.layers()) => "`C3k(c1→c2, n, e)`.";
+        fn build(c1: usize, c2: usize, n: usize, e: f64, init: &mut LayerInit) -> Self => { let h = hidden(c2, e); let cv1 = init.conv(c1, h, 1, 1); let cv2 = init.conv(c1, h, 1, 1); let cv3 = init.conv(2 * h, c2, 1, 1); let blocks = (0..n).map(|_| Bottleneck::build(h, h, 1.0, init)).collect(); C3k { cv1, cv2, cv3, blocks: ModuleList::with_prefix("block", blocks) } };
+    );
 }
 
 impl_module_children!(C3k => cv1, cv2, cv3, (flat blocks));
 impl_fuse!(C3k => cv1, cv2, cv3, blocks);
 
 impl Forward for C3k {
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let a = self.blocks.forward(&self.cv1.forward(x)?)?;
-        let b = self.cv2.forward(x)?;
-        self.cv3.forward_cat(&[&a, &b])
-    }
+    crate::short_fns!(
+        fn forward(&self, x: &Tensor) -> Result<Tensor> => { let a = self.blocks.forward(&self.cv1.forward(x)?)?; let b = self.cv2.forward(x)?; self.cv3.forward_cat(&[&a, &b]) };
+    );
 }
 
 crate::pub_enums! {
@@ -752,26 +731,16 @@ impl_module_children!(Attention => qkv, proj, pe);
 impl_fuse!(Attention => qkv, proj, pe);
 
 impl Forward for Attention {
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let (b, _, h, w) = x.dims4()?;
-        let qkv = self.qkv.forward(x)?;
-        let pin = self.attend_and_pe(&qkv, b, h, w)?;
-        self.proj.forward(&pin)
-    }
+    crate::short_fns!(
+        fn forward(&self, x: &Tensor) -> Result<Tensor> => { let (b, _, h, w) = x.dims4()?; let qkv = self.qkv.forward(x)?; let pin = self.attend_and_pe(&qkv, b, h, w)?; self.proj.forward(&pin) };
+    );
 }
 
 impl PsaBlock {
-    /// `PSABlock(c)`.
-    pub fn new(c: usize, init: &mut Init) -> Result<Self> {
-        Self::build(c, &mut init.layers())
-    }
-
-    fn build(c: usize, init: &mut LayerInit) -> Result<Self> {
-        let attn = Attention::build(c, (c / 64).max(1), init)?;
-        let ffn1 = init.conv(c, 2 * c, 1, 1);
-        let ffn2 = init.conv_with(2 * c, c, 1, 1, 1, Activation::Identity);
-        Ok(PsaBlock { attn, ffn1, ffn2 })
-    }
+    crate::short_fns!(
+        pub fn new(c: usize, init: &mut Init) -> Result<Self> => Self::build(c, &mut init.layers()) => "`PSABlock(c)`.";
+        fn build(c: usize, init: &mut LayerInit) -> Result<Self> => { let attn = Attention::build(c, (c / 64).max(1), init)?; let ffn1 = init.conv(c, 2 * c, 1, 1); let ffn2 = init.conv_with(2 * c, c, 1, 1, 1, Activation::Identity); Ok(PsaBlock { attn, ffn1, ffn2 }) };
+    );
 }
 
 impl_module_children!(PsaBlock => attn, ffn1, ffn2);
@@ -796,22 +765,14 @@ pub(super) fn try_fused_conv_add(cba: &ConvBnAct, inp: &Tensor, residual: &Tenso
     Ok(None)
 }
 
-fn forward_conv_add(cba: &ConvBnAct, inp: &Tensor, residual: &Tensor) -> Result<Tensor> {
-    match try_fused_conv_add(cba, inp, residual)? {
-        Some(out) => Ok(out),
-        None => Ok(cba.forward(inp)?.add_into_unique(residual)?),
-    }
-}
+crate::short_fns!(
+    fn forward_conv_add(cba: &ConvBnAct, inp: &Tensor, residual: &Tensor) -> Result<Tensor> => match try_fused_conv_add(cba, inp, residual)? { Some(out) => Ok(out), None => Ok(cba.forward(inp)?.add_into_unique(residual)?), };
+);
 
 impl Forward for PsaBlock {
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let (b, _, h, w) = x.dims4()?;
-        let qkv = self.attn.qkv.forward(x)?;
-        let pin = self.attn.attend_and_pe(&qkv, b, h, w)?;
-        let x = forward_conv_add(&self.attn.proj, &pin, x)?;
-        let h = self.ffn1.forward(&x)?;
-        forward_conv_add(&self.ffn2, &h, &x)
-    }
+    crate::short_fns!(
+        fn forward(&self, x: &Tensor) -> Result<Tensor> => { let (b, _, h, w) = x.dims4()?; let qkv = self.attn.qkv.forward(x)?; let pin = self.attn.attend_and_pe(&qkv, b, h, w)?; let x = forward_conv_add(&self.attn.proj, &pin, x)?; let h = self.ffn1.forward(&x)?; forward_conv_add(&self.ffn2, &h, &x) };
+    );
 }
 
 impl C2Psa {
@@ -820,25 +781,18 @@ impl C2Psa {
         pub fn heads(&self) -> usize => self.blocks.items().first().map_or(0, |b| b.attn.heads) => "Heads of each attention block, `max(c1 / 2 / 64, 1)`.";
     }
 
-    pub(super) fn build(c1: usize, n: usize, init: &mut LayerInit) -> Result<Self> {
-        let c = c1 / 2;
-        let cv1 = init.conv(c1, 2 * c, 1, 1);
-        let cv2 = init.conv(2 * c, c1, 1, 1);
-        let blocks = (0..n).map(|_| PsaBlock::build(c, init)).collect::<Result<Vec<_>>>()?;
-        Ok(C2Psa { cv1, cv2, blocks: ModuleList::with_prefix("block", blocks), c })
-    }
+    crate::short_fns!(
+        pub(super) fn build(c1: usize, n: usize, init: &mut LayerInit) -> Result<Self> => { let c = c1 / 2; let cv1 = init.conv(c1, 2 * c, 1, 1); let cv2 = init.conv(2 * c, c1, 1, 1); let blocks = (0..n).map(|_| PsaBlock::build(c, init)).collect::<Result<Vec<_>>>()?; Ok(C2Psa { cv1, cv2, blocks: ModuleList::with_prefix("block", blocks), c }) };
+    );
 }
 
 impl_module_children!(C2Psa => cv1, cv2, (flat blocks));
 impl_fuse!(C2Psa => cv1, cv2, blocks);
 
 impl Forward for C2Psa {
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let y = self.cv1.forward(x)?;
-        let ab = y.split_sizes(&[self.c, self.c], 1)?;
-        let b = self.blocks.forward(&ab[1])?;
-        self.cv2.forward_cat(&[&ab[0], &b])
-    }
+    crate::short_fns!(
+        fn forward(&self, x: &Tensor) -> Result<Tensor> => { let y = self.cv1.forward(x)?; let ab = y.split_sizes(&[self.c, self.c], 1)?; let b = self.blocks.forward(&ab[1])?; self.cv2.forward_cat(&[&ab[0], &b]) };
+    );
 }
 
 #[cfg(test)]
@@ -846,13 +800,9 @@ mod tests {
     use super::*;
     use folo_core::rng::Rng;
 
-    fn assert_bits_eq(got: &Tensor, want: &Tensor, tag: &str) {
-        let (g, w) = (got.to_vec::<f32>().unwrap(), want.to_vec::<f32>().unwrap());
-        assert_eq!(g.len(), w.len(), "{tag}: len mismatch");
-        for (i, (&a, &b)) in g.iter().zip(&w).enumerate() {
-            assert_eq!(a.to_bits(), b.to_bits(), "{tag}[{i}]: {a:?} vs {b:?}");
-        }
-    }
+    crate::short_fns!(
+        fn assert_bits_eq(got: &Tensor, want: &Tensor, tag: &str) => { let (g, w) = (got.to_vec::<f32>().unwrap(), want.to_vec::<f32>().unwrap()); assert_eq!(g.len(), w.len(), "{tag}: len mismatch"); for (i, (&a, &b)) in g.iter().zip(&w).enumerate() { assert_eq!(a.to_bits(), b.to_bits(), "{tag}[{i}]: {a:?} vs {b:?}"); } };
+    );
 
     #[test]
     fn bottleneck_and_psa_inplace_residual_bit_exact_and_non_mutating() {

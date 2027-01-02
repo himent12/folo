@@ -90,12 +90,9 @@ pub(super) fn build_optimizer(
     })
 }
 
-pub(super) fn is_cls_head_param(name: &str) -> bool {
-    name.starts_with("head.cls.")
-        || name.starts_with("head.o2o.cls.")
-        || (name.starts_with("head.o2o.") && name.contains(".cls."))
-        || name.starts_with("aux_head.cls.")
-}
+crate::short_fns!(
+    pub(super) fn is_cls_head_param(name: &str) -> bool => name.starts_with("head.cls.") || name.starts_with("head.o2o.cls.") || (name.starts_with("head.o2o.") && name.contains(".cls.")) || name.starts_with("aux_head.cls.");
+);
 
 #[cfg(test)]
 mod tests {

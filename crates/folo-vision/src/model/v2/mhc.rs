@@ -64,38 +64,26 @@ pub fn sinkhorn_knopp_3x3(logits: &Tensor) -> Result<Tensor> {
 
 type CachedMixingMatrix = ((Device, DType, TensorId, u64), Tensor);
 
-/// Birkhoff doubly-stochastic multi-scale context mixer over `{P3, P4, P5}` head inputs.
-///
-/// Tensor names under `neck.mhc_mix.*`:
-/// `in_{p3,p4,p5}.{weight,bias}`, `mix_logits` (`[9]`), `out_{p3,p4,p5}.{weight,bias}`.
-pub struct BirkhoffNeckMix {
-    /// Per-level input projections `c_l → d_ctx` on globally pooled `{P3, P4, P5}` descriptors.
-    pub proj_in: [Linear; 3],
-    /// Unconstrained `3×3` Sinkhorn-Knopp logits stored flat as `[9]` (1-D so `StandardGroups`
-    /// keeps it out of weight decay and Muon orthogonalization), initialized to `4.0 · I_3`.
-    pub mix_logits: Tensor,
-    /// Zero-initialized per-level output FiLM projections `d_ctx → c_l` (`1 + tanh(out(z_mix))`).
-    pub proj_out: [Linear; 3],
-    /// Channel widths `[c_p3, c_p4, c_p5]`.
-    pub channels: [usize; 3],
-    /// Shared cross-scale context descriptor width `d_ctx`.
-    pub d_ctx: usize,
-    /// Inference-only cache of the `[3, 3]` F32 Sinkhorn matrix `H` keyed by `mix_logits` state
-    /// (skipped by `visit_tensors` so `.folo` serialization and module state stay unchanged).
-    h_cache: RwLock<Option<CachedMixingMatrix>>,
+crate::pub_structs! {
+    /// Birkhoff doubly-stochastic multi-scale context mixer over `{P3, P4, P5}` head inputs.
+    ///
+    /// Tensor names under `neck.mhc_mix.*`:
+    /// `in_{p3,p4,p5}.{weight,bias}`, `mix_logits` (`[9]`), `out_{p3,p4,p5}.{weight,bias}`.
+    pub struct BirkhoffNeckMix {
+        pub proj_in: [Linear; 3] => "Per-level input projections `c_l → d_ctx` on globally pooled `{P3, P4, P5}` descriptors.",
+        pub mix_logits: Tensor => "Unconstrained `3×3` Sinkhorn-Knopp logits stored flat as `[9]` (1-D so `StandardGroups`\nkeeps it out of weight decay and Muon orthogonalization), initialized to `4.0 · I_3`.",
+        pub proj_out: [Linear; 3] => "Zero-initialized per-level output FiLM projections `d_ctx → c_l` (`1 + tanh(out(z_mix))`).",
+        pub channels: [usize; 3] => "Channel widths `[c_p3, c_p4, c_p5]`.",
+        pub d_ctx: usize => "Shared cross-scale context descriptor width `d_ctx`.",
+        h_cache: RwLock<Option<CachedMixingMatrix>> => "Inference-only cache of the `[3, 3]` F32 Sinkhorn matrix `H` keyed by `mix_logits` state\n(skipped by `visit_tensors` so `.folo` serialization and module state stay unchanged).",
+    }
 }
 
 impl BirkhoffNeckMix {
-    /// Default compact descriptor width `d_ctx` for pyramid channels `[c_p3, c_p4, c_p5]`:
-    /// `(c_p3 / 4).clamp(16, 48)` (`16` on `folo2-n`, `32` on `s`, `48` on `m/l/x`).
-    pub fn default_d_ctx(channels: [usize; 3]) -> usize {
-        (channels[0] / 4).clamp(16, 48)
-    }
-
-    /// Build a step-0-identity `BirkhoffNeckMix` for `[c_p3, c_p4, c_p5]` with shared descriptor width `d_ctx`.
-    pub fn new(channels: [usize; 3], d_ctx: usize, init_ctx: &mut Init) -> Result<Self> {
-        Self::build(channels, d_ctx, &mut init_ctx.layers())
-    }
+    crate::short_fns!(
+        pub fn default_d_ctx(channels: [usize; 3]) -> usize => (channels[0] / 4).clamp(16, 48) => "Default compact descriptor width `d_ctx` for pyramid channels `[c_p3, c_p4, c_p5]`:\n`(c_p3 / 4).clamp(16, 48)` (`16` on `folo2-n`, `32` on `s`, `48` on `m/l/x`).";
+        pub fn new(channels: [usize; 3], d_ctx: usize, init_ctx: &mut Init) -> Result<Self> => Self::build(channels, d_ctx, &mut init_ctx.layers()) => "Build a step-0-identity `BirkhoffNeckMix` for `[c_p3, c_p4, c_p5]` with shared descriptor width `d_ctx`.";
+    );
 
     pub(super) fn build(channels: [usize; 3], d_ctx: usize, init_ctx: &mut LayerInit) -> Result<Self> {
         if d_ctx == 0 || channels.contains(&0) {
@@ -115,19 +103,9 @@ impl BirkhoffNeckMix {
         Ok(Self { proj_in, mix_logits, proj_out, channels, d_ctx, h_cache: RwLock::new(None) })
     }
 
-    /// Compute the active `[3, 3]` Birkhoff doubly-stochastic mixing matrix `H` in `F32`, returning an
-    /// independent tensor so caller mutations cannot poison internal inference caches.
-    pub fn mixing_matrix(&self) -> Result<Tensor> {
-        if is_grad_enabled() {
-            return sinkhorn_knopp_3x3(&self.mix_logits.reshape([3, 3])?);
-        }
-        let cached = self.cached_mixing_matrix()?;
-        with_no_grad(|| {
-            let copy = Tensor::zeros_with(cached.shape(), cached.dtype(), cached.device())?;
-            copy.copy_from(&cached)?;
-            Ok(copy)
-        })
-    }
+    crate::short_fns!(
+        pub fn mixing_matrix(&self) -> Result<Tensor> => { if is_grad_enabled() { return sinkhorn_knopp_3x3(&self.mix_logits.reshape([3, 3])?); } let cached = self.cached_mixing_matrix()?; with_no_grad(|| { let copy = Tensor::zeros_with(cached.shape(), cached.dtype(), cached.device())?; copy.copy_from(&cached)?; Ok(copy) }) } => "Compute the active `[3, 3]` Birkhoff doubly-stochastic mixing matrix `H` in `F32`, returning an\nindependent tensor so caller mutations cannot poison internal inference caches.";
+    );
 
     /// Return the internal cached `[3, 3]` `F32` Sinkhorn matrix `H` during inference (`!is_grad_enabled()`),
     /// keyed by `(device, dtype, tensor_id, storage_version)`. Kept crate-private so external callers cannot
@@ -393,15 +371,9 @@ impl BirkhoffNeckMix {
         Ok(outs.try_into().expect("3 mixed feature maps"))
     }
 
-    /// Mix `{P3, P4, P5}` scene descriptors through the `3×3` Birkhoff matrix and apply bounded
-    /// FiLM modulation `P_l' = P_l * (1 + tanh(proj_out[l]((H Z)_l)))`.
-    pub fn forward(&self, feats: [Tensor; 3]) -> Result<[Tensor; 3]> {
-        let (b, hws) = self.validate_feats(&feats)?;
-        if let Some(out) = self.forward_cpu_f32_fused(&feats, b, hws, None)? {
-            return Ok(out);
-        }
-        self.forward_generic_with_pad_gates(feats, b, [None, None, None])
-    }
+    crate::short_fns!(
+        pub fn forward(&self, feats: [Tensor; 3]) -> Result<[Tensor; 3]> => { let (b, hws) = self.validate_feats(&feats)?; if let Some(out) = self.forward_cpu_f32_fused(&feats, b, hws, None)? { return Ok(out); } self.forward_generic_with_pad_gates(feats, b, [None, None, None]) } => "Mix `{P3, P4, P5}` scene descriptors through the `3×3` Birkhoff matrix and apply bounded\nFiLM modulation `P_l' = P_l * (1 + tanh(proj_out[l]((H Z)_l)))`.";
+    );
 }
 
 /// Scale NCHW `feat` (`F32` or `F16`) by per-`(batch, channel)` `F32` `gate` (`[B, C]`), using the
@@ -422,27 +394,10 @@ pub(crate) fn scale_feature_with_f32_gate(feat: &Tensor, gate_bc: &Tensor) -> Re
     }
 }
 
-pub(crate) fn f32_spatial_means(feat: &Tensor, b: usize, c: usize, hw: usize) -> Result<Vec<f32>> {
-    let inv_hw = 1.0 / hw as f32;
-    let mut m = vec![0.0f32; b * c];
-    feat.with_f32_slice(|fs| {
-        for (idx, dst) in m.iter_mut().enumerate() {
-            *dst = sum_f32_slice(&fs[idx * hw..(idx + 1) * hw]) * inv_hw;
-        }
-    })?;
-    Ok(m)
-}
-
-pub(crate) fn scale_f32_tensor(feat: &Tensor, [b, c, h, w]: [usize; 4], gates: &[f32]) -> Result<Tensor> {
-    let hw = h * w;
-    let mut out = folo_core::cpu::take_buffer(b * c * hw);
-    feat.with_f32_slice(|fs| {
-        for (idx, dst) in out.chunks_exact_mut(hw).enumerate() {
-            scale_f32_plane(&fs[idx * hw..(idx + 1) * hw], gates[idx], dst);
-        }
-    })?;
-    Ok(Tensor::from_vec(out, [b, c, h, w])?)
-}
+crate::short_fns!(
+    pub(crate) fn f32_spatial_means(feat: &Tensor, b: usize, c: usize, hw: usize) -> Result<Vec<f32>> => { let inv_hw = 1.0 / hw as f32; let mut m = vec![0.0f32; b * c]; feat.with_f32_slice(|fs| { for (idx, dst) in m.iter_mut().enumerate() { *dst = sum_f32_slice(&fs[idx * hw..(idx + 1) * hw]) * inv_hw; } })?; Ok(m) };
+    pub(crate) fn scale_f32_tensor(feat: &Tensor, [b, c, h, w]: [usize; 4], gates: &[f32]) -> Result<Tensor> => { let hw = h * w; let mut out = folo_core::cpu::take_buffer(b * c * hw); feat.with_f32_slice(|fs| { for (idx, dst) in out.chunks_exact_mut(hw).enumerate() { scale_f32_plane(&fs[idx * hw..(idx + 1) * hw], gates[idx], dst); } })?; Ok(Tensor::from_vec(out, [b, c, h, w])?) };
+);
 
 #[inline]
 pub(crate) fn sum_f32_slice(src: &[f32]) -> f32 {
@@ -525,16 +480,10 @@ unsafe fn scale_f32_plane_avx2(src: &[f32], g: f32, dst: &mut [f32]) {
 }
 
 impl Module for BirkhoffNeckMix {
-    fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
-        f("mix_logits", &self.mix_logits, TensorKind::Parameter);
-    }
-
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        for l in 0..3 {
-            f(IN_NAMES[l], &self.proj_in[l]);
-            f(OUT_NAMES[l], &self.proj_out[l]);
-        }
-    }
+    crate::short_fns!(
+        fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) => { f("mix_logits", &self.mix_logits, TensorKind::Parameter); };
+        fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) => for l in 0..3 { f(IN_NAMES[l], &self.proj_in[l]); f(OUT_NAMES[l], &self.proj_out[l]); };
+    );
 }
 
 #[cfg(test)]
@@ -578,13 +527,9 @@ mod tests {
         max_col_err
     }
 
-    fn weighted_mean3(outs: &[Tensor; 3], weights: &[Tensor; 3]) -> folo_core::Result<Tensor> {
-        outs[0]
-            .mul(&weights[0])?
-            .mean_all()?
-            .add(&outs[1].mul(&weights[1])?.mean_all()?)?
-            .add(&outs[2].mul(&weights[2])?.mean_all()?)
-    }
+    crate::short_fns!(
+        fn weighted_mean3(outs: &[Tensor; 3], weights: &[Tensor; 3]) -> folo_core::Result<Tensor> => outs[0].mul(&weights[0])? .mean_all()? .add(&outs[1].mul(&weights[1])?.mean_all()?)? .add(&outs[2].mul(&weights[2])?.mean_all()?);
+    );
 
     #[test]
     fn birkhoff_doubly_stochastic_spectral_bound_and_step0_identity() {

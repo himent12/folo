@@ -38,15 +38,6 @@ pub(crate) use train::{
     train_config_recipe,
 };
 
-/// Sums `a[i] * b[i]` in eight lanes so the compiler can vectorise.
-#[inline(always)]
-pub(crate) fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
-    let ((a, a_rest), (b, b_rest)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
-    let mut lanes = [0.0f32; 8];
-    for (a, b) in a.iter().zip(b) {
-        for i in 0..8 {
-            lanes[i] += a[i] * b[i];
-        }
-    }
-    lanes.iter().sum::<f32>() + a_rest.iter().zip(b_rest).map(|(a, b)| a * b).sum::<f32>()
-}
+crate::short_fns!(
+    #[inline(always)] pub(crate) fn dot_f32(a: &[f32], b: &[f32]) -> f32 => { let ((a, a_rest), (b, b_rest)) = (a.as_chunks::<8>(), b.as_chunks::<8>()); let mut lanes = [0.0f32; 8]; for (a, b) in a.iter().zip(b) { for i in 0..8 { lanes[i] += a[i] * b[i]; } } lanes.iter().sum::<f32>() + a_rest.iter().zip(b_rest).map(|(a, b)| a * b).sum::<f32>() } => "Sums `a[i] * b[i]` in eight lanes so the compiler can vectorise.";
+);

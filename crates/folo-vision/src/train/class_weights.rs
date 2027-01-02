@@ -51,13 +51,9 @@ pub(super) fn resolve(
     Ok(Some((Tensor::from_slice(&weights, [weights.len()])?.to_device(device)?, line)))
 }
 
-/// `counts^-power`, scaled to a mean of 1 over the classes that have boxes. A class without boxes gets 1: it only has
-/// background to learn from, which no count says to weight more or less.
-fn inverse_frequency(counts: &[u64], power: f64) -> Vec<f32> {
-    let raw: Vec<Option<f64>> = counts.iter().map(|&n| (n > 0).then(|| (n as f64).powf(-power))).collect();
-    let mean = raw.iter().flatten().sum::<f64>() / raw.iter().flatten().count().max(1) as f64;
-    raw.iter().map(|w| w.map_or(1.0, |w| (w / mean) as f32)).collect()
-}
+crate::short_fns!(
+    fn inverse_frequency(counts: &[u64], power: f64) -> Vec<f32> => { let raw: Vec<Option<f64>> = counts.iter().map(|&n| (n > 0).then(|| (n as f64).powf(-power))).collect(); let mean = raw.iter().flatten().sum::<f64>() / raw.iter().flatten().count().max(1) as f64; raw.iter().map(|w| w.map_or(1.0, |w| (w / mean) as f32)).collect() } => "`counts^-power`, scaled to a mean of 1 over the classes that have boxes. A class without boxes gets 1: it only has\nbackground to learn from, which no count says to weight more or less.";
+);
 
 #[cfg(test)]
 mod tests {

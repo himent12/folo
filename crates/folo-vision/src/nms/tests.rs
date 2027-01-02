@@ -1,23 +1,12 @@
 use super::*;
 use crate::test_util::xyxy as b;
 
-fn det(bbox: Xyxy, score: f32, class: u32) -> Detection {
-    Detection { bbox, score, class }
-}
-
-fn lcg(state: &mut u64) -> f32 {
-    *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-    (*state >> 40) as f32 / (1u64 << 24) as f32
-}
-
-fn rand_box(s: &mut u64, span: f32, min_sz: f32, sz_span: f32) -> Xyxy {
-    let (x, y) = (lcg(s) * span, lcg(s) * span);
-    b(x, y, x + min_sz + lcg(s) * sz_span, y + min_sz + lcg(s) * sz_span)
-}
-
-fn rand_boxes(s: &mut u64, n: usize, span: f32, min_sz: f32, sz_span: f32) -> Vec<Xyxy> {
-    (0..n).map(|_| rand_box(s, span, min_sz, sz_span)).collect()
-}
+crate::short_fns!(
+    fn det(bbox: Xyxy, score: f32, class: u32) -> Detection => Detection { bbox, score, class };
+    fn lcg(state: &mut u64) -> f32 => { *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (*state >> 40) as f32 / (1u64 << 24) as f32 };
+    fn rand_box(s: &mut u64, span: f32, min_sz: f32, sz_span: f32) -> Xyxy => { let (x, y) = (lcg(s) * span, lcg(s) * span); b(x, y, x + min_sz + lcg(s) * sz_span, y + min_sz + lcg(s) * sz_span) };
+    fn rand_boxes(s: &mut u64, n: usize, span: f32, min_sz: f32, sz_span: f32) -> Vec<Xyxy> => (0..n).map(|_| rand_box(s, span, min_sz, sz_span)).collect();
+);
 
 #[test]
 fn basic_class_aware_sparse_ties_and_post_filters() {

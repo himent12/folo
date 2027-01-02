@@ -16,35 +16,12 @@ use crate::omni::eval::{box_iou_f32, clip_box, eval_map50, match_dets_sorted};
 use crate::omni::{OmniBenchError, Result};
 use crate::world::report::{Digest128, all_finite, clean_f64, digest_write, mean_opt_f64};
 
-#[inline]
-fn sq(x: f64) -> f64 {
-    x * x
-}
-
-#[inline]
-fn opt_point_dist(a: Option<[f64; 2]>, b: Option<[f64; 2]>) -> f64 {
-    match (a, b) {
-        (Some(pa), Some(pb)) => (sq(pa[0] - pb[0]) + sq(pa[1] - pb[1])).sqrt(),
-        (None, None) => 0.0,
-        _ => 1.0,
-    }
-}
-
-/// Consistent 3-D Euclidean embedding of an optional normalized 2-D centroid used by both ensemble
-/// spread and ensemble-mean RMSE so missing detections receive identical treatment in numerator and
-/// denominator (and an exact calibrated distribution always satisfies `E[spread^2] == E[skill^2]`).
-#[inline]
-fn embed_opt_centroid(c: Option<[f64; 2]>) -> [f64; 3] {
-    match c {
-        Some([x, y]) => [x, y, 0.0],
-        None => [0.5, 0.5, 1.0],
-    }
-}
-
-#[inline]
-fn dist_sq_3d(a: [f64; 3], b: [f64; 3]) -> f64 {
-    sq(a[0] - b[0]) + sq(a[1] - b[1]) + sq(a[2] - b[2])
-}
+crate::short_fns!(
+    #[inline] fn sq(x: f64) -> f64 => x * x;
+    #[inline] fn opt_point_dist(a: Option<[f64; 2]>, b: Option<[f64; 2]>) -> f64 => match (a, b) { (Some(pa), Some(pb)) => (sq(pa[0] - pb[0]) + sq(pa[1] - pb[1])).sqrt(), (None, None) => 0.0, _ => 1.0, };
+    #[inline] fn embed_opt_centroid(c: Option<[f64; 2]>) -> [f64; 3] => match c { Some([x, y]) => [x, y, 0.0], None => [0.5, 0.5, 1.0], } => "Consistent 3-D Euclidean embedding of an optional normalized 2-D centroid used by both ensemble\nspread and ensemble-mean RMSE so missing detections receive identical treatment in numerator and\ndenominator (and an exact calibrated distribution always satisfies `E[spread^2] == E[skill^2]`).";
+    #[inline] fn dist_sq_3d(a: [f64; 3], b: [f64; 3]) -> f64 => sq(a[0] - b[0]) + sq(a[1] - b[1]) + sq(a[2] - b[2]);
+);
 
 fn best_class0_centroid(clean_dets: &[Detection], resolution: [u32; 2]) -> Option<[f64; 2]> {
     let inv_w = 1.0 / (resolution[0].max(1) as f64);
@@ -67,14 +44,10 @@ fn best_class0_centroid(clean_dets: &[Detection], resolution: [u32; 2]) -> Optio
         .map(centroid)
 }
 
-fn gt_class0_centroid(boxes: &[FrameBox]) -> Option<[f64; 2]> {
-    boxes.iter().find(|b| b.class_id == 0).map(|b| [b.cx as f64, b.cy as f64])
-}
-
-fn check_len(got: usize, want: usize, what: impl std::fmt::Display) -> Result<()> {
-    crate::ensure!(got == want, OmniBenchError::Entry(format!("{what}: got {got}, expected {want}")));
-    Ok(())
-}
+crate::short_fns!(
+    fn gt_class0_centroid(boxes: &[FrameBox]) -> Option<[f64; 2]> => boxes.iter().find(|b| b.class_id == 0).map(|b| [b.cx as f64, b.cy as f64]);
+    fn check_len(got: usize, want: usize, what: impl std::fmt::Display) -> Result<()> => { crate::ensure!(got == want, OmniBenchError::Entry(format!("{what}: got {got}, expected {want}"))); Ok(()) };
+);
 
 fn validate_prediction(
     pred: &MultimodalPrediction,
@@ -118,12 +91,9 @@ fn validate_prediction(
     }
 }
 
-fn sanitize_dets(dets: &[Detection], resolution: [u32; 2]) -> Vec<Detection> {
-    dets.iter()
-        .filter(|d| (d.class as usize) < NUM_SCENARIO_CLASSES && d.score.is_finite())
-        .filter_map(|d| Some(Detection { bbox: clip_box(d.bbox, resolution)?, ..*d }))
-        .collect()
-}
+crate::short_fns!(
+    fn sanitize_dets(dets: &[Detection], resolution: [u32; 2]) -> Vec<Detection> => dets.iter().filter(|d| (d.class as usize) < NUM_SCENARIO_CLASSES && d.score.is_finite()).filter_map(|d| Some(Detection { bbox: clip_box(d.bbox, resolution)?, ..*d })).collect();
+);
 
 /// Deterministic class-aware IoU@0.50 branch match score `(mean_f1_at_50, mean_matched_iou)` across
 /// all horizon steps, used to pick the best box-matching candidate branch for `oracle_k_map50`.

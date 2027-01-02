@@ -127,16 +127,8 @@ impl OmniReadinessConfig {
         Ok(())
     }
 
-    /// Returns the trimmed lower-case canonical environment name if supported by [`ALL_ENV_NAMES`].
-    pub(crate) fn canonical_env_name(&self) -> Result<String> {
-        validate_env_in(&self.env_name, &ALL_ENV_NAMES, "omni readiness environment")
-            .map_err(OmniBenchError::Config)
-    }
-
-    /// Returns sorted occlusion gaps (`>= 1`).
-    pub(crate) fn sorted_occlusion_gaps(&self) -> Vec<u32> {
-        let mut gaps = self.occlusion_gaps.clone();
-        gaps.sort_unstable();
-        gaps
-    }
+    crate::short_fns!(
+        pub(crate) fn canonical_env_name(&self) -> Result<String> => validate_env_in(&self.env_name, &ALL_ENV_NAMES, "omni readiness environment").map_err(OmniBenchError::Config) => "Returns the trimmed lower-case canonical environment name if supported by [`ALL_ENV_NAMES`].";
+        pub(crate) fn sorted_occlusion_gaps(&self) -> Vec<u32> => { let mut gaps = self.occlusion_gaps.clone(); gaps.sort_unstable(); gaps } => "Returns sorted occlusion gaps (`>= 1`).";
+    );
 }

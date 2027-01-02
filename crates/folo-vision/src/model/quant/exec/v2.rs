@@ -136,14 +136,9 @@ fn space_to_depth2_c4(u: &QActU8<'_>, src_data: &[u32], out: &mut [u32]) {
     }
 }
 
-fn check_even_hw(h: usize, w: usize) -> Result<()> {
-    if h == 0 || w == 0 || !h.is_multiple_of(2) || !w.is_multiple_of(2) {
-        return Err(Error::Invalid(format!(
-            "int8 space_to_depth2: spatial dims ({h}, {w}) must be positive and even"
-        )));
-    }
-    Ok(())
-}
+crate::short_fns!(
+    fn check_even_hw(h: usize, w: usize) -> Result<()> => { if h == 0 || w == 0 || !h.is_multiple_of(2) || !w.is_multiple_of(2) { return Err(Error::Invalid(format!("int8 space_to_depth2: spatial dims ({h}, {w}) must be positive and even"))); } Ok(()) };
+);
 
 impl<'a> Int8<'a> {
     pub(super) fn stem_v2_impl(&mut self, name: &str, stem: &StemV2, x: &Tensor) -> Result<QAct<'a>> {
@@ -453,25 +448,10 @@ impl<'a> Int8<'a> {
     }
 }
 
-/// Backbone and SPD-PAN neck of a [`FoloV2Model`] on `x` with the int8 plan: the head's three inputs (`f32`).
-/// Call it on the CPU, inside folo-core's pool, under `no_grad`, on a fused eval-mode `f32` model.
-pub fn features_v2(model: &FoloV2Model, plan: &Int8Plan, x: &Tensor) -> Result<[Tensor; 3]> {
-    run_walk_with(plan, None, |exec| walk::features_v2(model, exec, x))
-}
-
-/// [`features_v2`] reading a pre-packed `[n, h, w]` `u32` `[R, G, B, 0]` canvas (from `Letterbox::apply_rgb0_u8`)
-/// straight into the direct `u8` stem (`SPD(2×2) + 1×1` or `3×3 s=2`) with zero `f32` image materialisation.
-pub fn features_v2_rgb0_u8(
-    model: &FoloV2Model,
-    plan: &Int8Plan,
-    rgb0: &[u32],
-    n: usize,
-    h: usize,
-    w: usize,
-) -> Result<[Tensor; 3]> {
-    let dummy = Tensor::zeros([0]);
-    run_walk_with(plan, Some((rgb0, [n, h, w])), |exec| walk::features_v2(model, exec, &dummy))
-}
+crate::short_fns!(
+    pub fn features_v2(model: &FoloV2Model, plan: &Int8Plan, x: &Tensor) -> Result<[Tensor; 3]> => run_walk_with(plan, None, |exec| walk::features_v2(model, exec, x)) => "Backbone and SPD-PAN neck of a [`FoloV2Model`] on `x` with the int8 plan: the head's three inputs (`f32`).\nCall it on the CPU, inside folo-core's pool, under `no_grad`, on a fused eval-mode `f32` model.";
+    pub fn features_v2_rgb0_u8(model: &FoloV2Model, plan: &Int8Plan, rgb0: &[u32], n: usize, h: usize, w: usize,) -> Result<[Tensor; 3]> => { let dummy = Tensor::zeros([0]); run_walk_with(plan, Some((rgb0, [n, h, w])), |exec| walk::features_v2(model, exec, &dummy)) } => "[`features_v2`] reading a pre-packed `[n, h, w]` `u32` `[R, G, B, 0]` canvas (from `Letterbox::apply_rgb0_u8`)\nstraight into the direct `u8` stem (`SPD(2×2) + 1×1` or `3×3 s=2`) with zero `f32` image materialisation.";
+);
 
 #[cfg(test)]
 mod tests {

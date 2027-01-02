@@ -30,21 +30,8 @@ crate::short_fns!(
     pub(super) fn weighted_triple(b: &Tensor, c: &Tensor, i: &Tensor, wb: &Tensor, wc: &Tensor, wi: &Tensor) -> folo_core::Result<Tensor> => b.mul(wb)?.mean_all()?.add(&c.mul(wc)?.mean_all()?)?.add(&i.mul(wi)?.mean_all()?);
     pub(super) fn param_count(m: &dyn Module) -> usize => m.parameters().iter().map(Tensor::numel).sum();
     pub(super) fn small_refiner(layers: usize, reg_max: usize, nc: usize, iou: bool, rng: &mut Rng) -> SparseQueryRefiner => { let sp = small_refiner_raw(layers, false, reg_max, nc, iou, rng); randomize_sparse(&sp, rng); sp };
+    #[track_caller] pub(super) fn assert_close_triple(got: (&Tensor, &Tensor, Option<&Tensor>), want: (&Tensor, &Tensor, Option<&Tensor>), tol: f32, tag: &str,) => { assert_tensors_close(got.0, want.0, tol, &format!("{tag} box")); assert_tensors_close(got.1, want.1, tol, &format!("{tag} cls")); if let (Some(gi), Some(wi)) = (got.2, want.2) { assert_tensors_close(gi, wi, tol, &format!("{tag} iou")); } };
 );
-
-#[track_caller]
-pub(super) fn assert_close_triple(
-    got: (&Tensor, &Tensor, Option<&Tensor>),
-    want: (&Tensor, &Tensor, Option<&Tensor>),
-    tol: f32,
-    tag: &str,
-) {
-    assert_tensors_close(got.0, want.0, tol, &format!("{tag} box"));
-    assert_tensors_close(got.1, want.1, tol, &format!("{tag} cls"));
-    if let (Some(gi), Some(wi)) = (got.2, want.2) {
-        assert_tensors_close(gi, wi, tol, &format!("{tag} iou"));
-    }
-}
 
 #[track_caller]
 pub(super) fn assert_grads_close(
@@ -83,19 +70,9 @@ pub(super) fn assert_module_grads_close(
     }
 }
 
-pub(super) fn fp_of_tc(
-    tc: &TrainConfig,
-    nc: usize,
-    n_train: usize,
-    mc: Option<ModelConfig>,
-) -> crate::train::MemoryFootprint {
-    let mut req =
-        crate::train::AutoBatchRequest::from_train_config(tc, nc, n_train, None, None, None).unwrap();
-    if let Some(mc) = mc {
-        req = req.with_model_config(mc);
-    }
-    crate::train::estimate_training_footprint(&req).unwrap()
-}
+crate::short_fns!(
+    pub(super) fn fp_of_tc(tc: &TrainConfig, nc: usize, n_train: usize, mc: Option<ModelConfig>,) -> crate::train::MemoryFootprint => { let mut req = crate::train::AutoBatchRequest::from_train_config(tc, nc, n_train, None, None, None).unwrap(); if let Some(mc) = mc { req = req.with_model_config(mc); } crate::train::estimate_training_footprint(&req).unwrap() };
+);
 
 pub(super) fn mk_layer_pair(
     d_q: usize,
@@ -139,19 +116,9 @@ pub(super) fn rand_xyxy(b: usize, n: usize, degenerate_stride: usize, rng: &mut 
     Tensor::from_vec(out, [b, n, 4]).unwrap()
 }
 
-pub(super) fn save_v2(
-    dir: &TestDir,
-    name: &str,
-    cfg: FoloV2Config,
-    classes: &[&str],
-    seed: u64,
-) -> std::path::PathBuf {
-    let mut m = FoloV2Model::with_rng(cfg, &mut Rng::seed(seed)).unwrap();
-    m.set_classes(classes.iter().map(|&s| s.into()).collect()).unwrap();
-    let path = dir.join(name);
-    m.save(&path).unwrap();
-    path
-}
+crate::short_fns!(
+    pub(super) fn save_v2(dir: &TestDir, name: &str, cfg: FoloV2Config, classes: &[&str], seed: u64,) -> std::path::PathBuf => { let mut m = FoloV2Model::with_rng(cfg, &mut Rng::seed(seed)).unwrap(); m.set_classes(classes.iter().map(|&s| s.into()).collect()).unwrap(); let path = dir.join(name); m.save(&path).unwrap(); path };
+);
 
 #[track_caller]
 pub(super) fn assert_head_eq(
@@ -175,25 +142,10 @@ pub(super) fn assert_head_eq(
     }
 }
 
-pub(super) fn randomize_sparse(sp: &SparseQueryRefiner, rng: &mut Rng) {
-    let _g = no_grad();
-    for blk in sp.layers.items() {
-        copy_uniform(&blk.gamma1, -0.25, 0.25, rng);
-        copy_uniform(&blk.gamma2, -0.25, 0.25, rng);
-    }
-    randomize_linear(&sp.delta_box, 0.08, 0.05, rng);
-    randomize_linear(&sp.delta_cls, 0.08, 0.05, rng);
-    if let Some(di) = &sp.delta_iou {
-        randomize_linear(di, 0.08, 0.05, rng);
-    }
-}
-
-pub(super) fn randomize_iter_gammas(sp: &SparseQueryRefiner, rng: &mut Rng) {
-    let _g = no_grad();
-    for g in sp.iter_gammas() {
-        copy_uniform(g, -0.25, 0.25, rng);
-    }
-}
+crate::short_fns!(
+    pub(super) fn randomize_sparse(sp: &SparseQueryRefiner, rng: &mut Rng) => { let _g = no_grad(); for blk in sp.layers.items() { copy_uniform(&blk.gamma1, -0.25, 0.25, rng); copy_uniform(&blk.gamma2, -0.25, 0.25, rng); } randomize_linear(&sp.delta_box, 0.08, 0.05, rng); randomize_linear(&sp.delta_cls, 0.08, 0.05, rng); if let Some(di) = &sp.delta_iou { randomize_linear(di, 0.08, 0.05, rng); } };
+    pub(super) fn randomize_iter_gammas(sp: &SparseQueryRefiner, rng: &mut Rng) => { let _g = no_grad(); for g in sp.iter_gammas() { copy_uniform(g, -0.25, 0.25, rng); } };
+);
 
 pub(super) fn small_refiner_raw(
     layers: usize,
@@ -246,16 +198,9 @@ pub(super) fn small_inputs(
     ([p3, p4, p5], box_raw, cls_raw, iou_raw)
 }
 
-pub(super) fn sample_targets_32() -> Vec<ImageTargets> {
-    vec![
-        ImageTargets {
-            boxes: vec![Xyxy::new(4.0, 4.0, 18.0, 20.0), Xyxy::new(12.0, 10.0, 29.0, 28.0)],
-            labels: vec![0, 2],
-            weights: None,
-        },
-        ImageTargets { boxes: vec![Xyxy::new(6.0, 8.0, 24.0, 26.0)], labels: vec![1], weights: None },
-    ]
-}
+crate::short_fns!(
+    pub(super) fn sample_targets_32() -> Vec<ImageTargets> => vec![ImageTargets { boxes: vec![Xyxy::new(4.0, 4.0, 18.0, 20.0), Xyxy::new(12.0, 10.0, 29.0, 28.0)], labels: vec![0, 2], weights: None, }, ImageTargets { boxes: vec![Xyxy::new(6.0, 8.0, 24.0, 26.0)], labels: vec![1], weights: None },];
+);
 
 pub(super) fn cdn_input<'a>(
     targets: &'a [ImageTargets],
@@ -275,55 +220,13 @@ pub(super) fn cdn_input<'a>(
     }
 }
 
-pub(super) fn cdn_ctx<'a>(
-    targets: &'a [ImageTargets],
-    groups: usize,
-    loss_cfg: &'a LossConfig,
-    iou_loss_gain: f32,
-    cdn_gain: f32,
-    seed: u64,
-    want_aux_layers: bool,
-) -> SparseTrainContext<'a> {
-    SparseTrainContext {
-        want_aux_layers,
-        cdn: Some(cdn_input(targets, groups, loss_cfg, iou_loss_gain, cdn_gain, seed)),
-    }
-}
-
-pub(super) fn sq_mean_loss(box_raw: &Tensor, cls_raw: &Tensor, iou_raw: Option<&Tensor>) -> Tensor {
-    let term = |t: &Tensor| t.to_dtype(DType::F32).unwrap().square().unwrap().mean_all().unwrap();
-    let l = term(box_raw).add(&term(cls_raw)).unwrap();
-    match iou_raw {
-        Some(i) => l.add(&term(i)).unwrap(),
-        None => l,
-    }
-}
-
-pub(super) fn tiny_train_data(n_train: usize, n_val: usize, seed: u64) -> TrainData {
-    let classes = ["circle", "square"];
-    TrainData {
-        train: tiny_synth_dataset(n_train, &classes, 64, seed),
-        val: tiny_synth_dataset(n_val, &classes, 64, seed + 1),
-        classes: classes.iter().map(|&s| s.into()).collect(),
-    }
-}
-
-pub(super) fn tiny_v2_train_cfg() -> TrainConfig {
-    let mut cfg = TrainConfig::for_arch("folo2-n");
-    (cfg.imgsz, cfg.batch, cfg.epochs, cfg.workers, cfg.device) = (64, 2, 1, 0, "cpu".into());
-    cfg.augment = folo_data::augment::AugmentConfig::none();
-    cfg
-}
-
-pub(super) fn assert_leaves_nonzero(grads: &Grads, leaves: &[(&str, &Tensor)], min_abs: f32, tag: &str) {
-    for &(name, t) in leaves {
-        let gv = f32v(grads.get(t).unwrap_or_else(|| panic!("{tag}: missing grad on {name}")));
-        assert!(
-            gv.iter().all(|v| v.is_finite()) && gv.iter().any(|v| v.abs() > min_abs),
-            "{tag}: zero or non-finite grad on {name}"
-        );
-    }
-}
+crate::short_fns!(
+    pub(super) fn cdn_ctx<'a>(targets: &'a [ImageTargets], groups: usize, loss_cfg: &'a LossConfig, iou_loss_gain: f32, cdn_gain: f32, seed: u64, want_aux_layers: bool,) -> SparseTrainContext<'a> => SparseTrainContext { want_aux_layers, cdn: Some(cdn_input(targets, groups, loss_cfg, iou_loss_gain, cdn_gain, seed)), };
+    pub(super) fn sq_mean_loss(box_raw: &Tensor, cls_raw: &Tensor, iou_raw: Option<&Tensor>) -> Tensor => { let term = |t: &Tensor| t.to_dtype(DType::F32).unwrap().square().unwrap().mean_all().unwrap(); let l = term(box_raw).add(&term(cls_raw)).unwrap(); match iou_raw { Some(i) => l.add(&term(i)).unwrap(), None => l, } };
+    pub(super) fn tiny_train_data(n_train: usize, n_val: usize, seed: u64) -> TrainData => { let classes = ["circle", "square"]; TrainData { train: tiny_synth_dataset(n_train, &classes, 64, seed), val: tiny_synth_dataset(n_val, &classes, 64, seed + 1), classes: classes.iter().map(|&s| s.into()).collect(), } };
+    pub(super) fn tiny_v2_train_cfg() -> TrainConfig => { let mut cfg = TrainConfig::for_arch("folo2-n"); (cfg.imgsz, cfg.batch, cfg.epochs, cfg.workers, cfg.device) = (64, 2, 1, 0, "cpu".into()); cfg.augment = folo_data::augment::AugmentConfig::none(); cfg };
+    pub(super) fn assert_leaves_nonzero(grads: &Grads, leaves: &[(&str, &Tensor)], min_abs: f32, tag: &str) => for &(name, t) in leaves { let gv = f32v(grads.get(t).unwrap_or_else(|| panic!("{tag}: missing grad on {name}"))); assert!(gv.iter().all(|v| v.is_finite()) && gv.iter().any(|v| v.abs() > min_abs), "{tag}: zero or non-finite grad on {name}"); };
+);
 
 pub(super) fn assert_plan_replays(m: &FoloV2Model, x: &Tensor, tag: &str) -> super::super::HeadOutputV2 {
     let (p0, p1, p2) = (m.forward(x).unwrap(), m.forward(x).unwrap(), m.forward(x).unwrap());

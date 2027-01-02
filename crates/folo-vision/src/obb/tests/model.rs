@@ -14,29 +14,12 @@ use crate::obb::*;
 use crate::task_head::tests::assert_task_file_meta;
 use crate::test_util::{assert_tensors_close, f32v, test_gpu};
 
-fn config(v2: bool, o2o: bool) -> ModelConfig {
-    let mut c = if v2 { ModelConfig::new_v2("n", 3) } else { ModelConfig::new("n", 3) }.unwrap();
-    if o2o {
-        c.head = "o2o".into();
-    }
-    c
-}
-
-fn images(n: usize) -> Tensor {
-    Tensor::rand_uniform([n, 3, 64, 64], 0.0, 1.0, &mut Rng::seed(9))
-}
-
-fn targets() -> Vec<Vec<ObbTarget>> {
-    let t = |class, b| ObbTarget { class, bbox: b };
-    vec![
-        vec![t(0, ObbBox::new(20., 30., 30., 12., 0.4)), t(2, ObbBox::new(45., 40., 16., 16., 0.1))],
-        vec![t(1, ObbBox::new(32., 32., 50., 24., 1.3))],
-    ]
-}
-
-fn outputs(o: &ObbOutput) -> [&Tensor; 3] {
-    [&o.main.box_raw, &o.main.cls_raw, &o.main.angle_raw]
-}
+crate::short_fns!(
+    fn config(v2: bool, o2o: bool) -> ModelConfig => { let mut c = if v2 { ModelConfig::new_v2("n", 3) } else { ModelConfig::new("n", 3) }.unwrap(); if o2o { c.head = "o2o".into(); } c };
+    fn images(n: usize) -> Tensor => Tensor::rand_uniform([n, 3, 64, 64], 0.0, 1.0, &mut Rng::seed(9));
+    fn targets() -> Vec<Vec<ObbTarget>> => { let t = |class, b| ObbTarget { class, bbox: b }; vec![vec![t(0, ObbBox::new(20., 30., 30., 12., 0.4)), t(2, ObbBox::new(45., 40., 16., 16., 0.1))], vec![t(1, ObbBox::new(32., 32., 50., 24., 1.3))],] };
+    fn outputs(o: &ObbOutput) -> [&Tensor; 3] => [&o.main.box_raw, &o.main.cls_raw, &o.main.angle_raw];
+);
 
 #[test]
 fn every_parameter_learns_from_one_step() {

@@ -135,6 +135,56 @@ macro_rules! bench_structs {
 }
 pub(crate) use bench_structs;
 
+/// Compact struct definitions preserving every struct and field doc comment, derive list, and attribute.
+macro_rules! pub_structs {
+    () => {};
+    ($(#[$meta:meta])* $svis:vis struct $name:ident { $($body:tt)* } $($rest:tt)*) => {
+        crate::pub_structs!(@fields [$(#[$meta])*] $svis $name [] [] $($body)*);
+        crate::pub_structs!($($rest)*);
+    };
+    ($(#[$meta:meta])* $svis:vis struct $name:ident < $($rest:tt)*) => {
+        crate::pub_structs!(@sgen [$(#[$meta])*] [$svis] [$name] [] $($rest)*);
+    };
+    (@sgen $m:tt [$sv:vis] [$n:ident] [$($g:tt)*] > { $($body:tt)* } $($rest:tt)*) => {
+        crate::pub_structs!(@fields $m $sv $n [<$($g)*>] [] $($body)*);
+        crate::pub_structs!($($rest)*);
+    };
+    (@sgen $m:tt $sv:tt $n:tt [$($g:tt)*] $t:tt $($rest:tt)*) => {
+        crate::pub_structs!(@sgen $m $sv $n [$($g)* $t] $($rest)*);
+    };
+    (@fields [$($meta:tt)*] $svis:vis $name:ident [$($g:tt)*] [$($out:tt)*]) => {
+        $($meta)*
+        $svis struct $name $($g)* { $($out)* }
+    };
+    (@fields $m:tt $sv:vis $n:ident $g:tt [$($o:tt)*] @opt $(#[$fm:meta])* $vis:vis $f:ident: $t:ty => $d:literal $(, $($r:tt)*)?) => {
+        crate::pub_structs!(@fields $m $sv $n $g [$($o)* #[doc = $d] #[serde(default, skip_serializing_if = "Option::is_none")] $(#[$fm])* $vis $f: $t,] $($($r)*)?);
+    };
+    (@fields $m:tt $sv:vis $n:ident $g:tt [$($o:tt)*] @skip($s:literal) $(#[$fm:meta])* $vis:vis $f:ident: $t:ty => $d:literal $(, $($r:tt)*)?) => {
+        crate::pub_structs!(@fields $m $sv $n $g [$($o)* #[doc = $d] #[serde(default, skip_serializing_if = $s)] $(#[$fm])* $vis $f: $t,] $($($r)*)?);
+    };
+    (@fields $m:tt $sv:vis $n:ident $g:tt [$($o:tt)*] @def $(#[$fm:meta])* $vis:vis $f:ident: $t:ty => $d:literal $(, $($r:tt)*)?) => {
+        crate::pub_structs!(@fields $m $sv $n $g [$($o)* #[doc = $d] #[serde(default)] $(#[$fm])* $vis $f: $t,] $($($r)*)?);
+    };
+    (@fields $m:tt $sv:vis $n:ident $g:tt [$($o:tt)*] $(#[$fm:meta])* $vis:vis $f:ident: $t:ty => $d:literal $(, $($r:tt)*)?) => {
+        crate::pub_structs!(@fields $m $sv $n $g [$($o)* #[doc = $d] $(#[$fm])* $vis $f: $t,] $($($r)*)?);
+    };
+    (@fields $m:tt $sv:vis $n:ident $g:tt [$($o:tt)*] $(#[$fm:meta])* $vis:vis $f:ident: $t:ty $(, $($r:tt)*)?) => {
+        crate::pub_structs!(@fields $m $sv $n $g [$($o)* $(#[$fm])* $vis $f: $t,] $($($r)*)?);
+    };
+}
+pub(crate) use pub_structs;
+
+/// Compact enum definitions preserving every enum and variant doc comment, derive list, and attribute.
+macro_rules! pub_enums {
+    ($($(#[$meta:meta])* $svis:vis enum $name:ident { $($(#[$vm:meta])* $v:ident $(($($t:ty),* $(,)?))? $(= $disc:expr)? => $d:literal),* $(,)? })*) => {$(
+        $(#[$meta])*
+        $svis enum $name {
+            $(#[doc = $d] $(#[$vm])* $v $(($($t),*))? $(= $disc)?,)*
+        }
+    )*};
+}
+pub(crate) use pub_enums;
+
 /// Declarative validation helper: runs each `$cond => $err` guard in order.
 macro_rules! check_all {
     ($err_ctor:path; $($cond:expr => $msg:expr;)*) => {

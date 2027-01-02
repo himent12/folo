@@ -174,20 +174,10 @@ pub fn iou_quality_loss(
     bce.mul(&weights)?.sum_all()?.mul_scalar((b as f32) * gain / tss)
 }
 
-#[inline]
-fn sigmoid_f32(x: f32) -> f32 {
-    if x >= 0.0 {
-        1.0 / (1.0 + (-x).exp())
-    } else {
-        let e = x.exp();
-        e / (1.0 + e)
-    }
-}
-
-#[inline(always)]
-fn clamp01(s: f32) -> f32 {
-    if s.is_nan() { f32::NAN } else { s.clamp(0.0, 1.0) }
-}
+crate::short_fns!(
+    #[inline] fn sigmoid_f32(x: f32) -> f32 => if x >= 0.0 { 1.0 / (1.0 + (-x).exp()) } else { let e = x.exp(); e / (1.0 + e) };
+    #[inline(always)] fn clamp01(s: f32) -> f32 => if s.is_nan() { f32::NAN } else { s.clamp(0.0, 1.0) };
+);
 
 /// Fuse a single class probability `p_cls` with a raw localization-quality logit `iou_logit` using
 /// the exact formula of [`fuse_cls_iou_scores`], returning `(fused_score, p_iou)`.
@@ -447,35 +437,10 @@ mod tests {
         m
     }
 
-    fn rank_pcfg(conf: f32, max_det: usize, iou_rank_blend: f32) -> crate::predict::PredictConfig {
-        crate::predict::PredictConfig {
-            imgsz: 64,
-            conf,
-            max_det,
-            iou_alpha: 0.0,
-            iou_rank_blend,
-            fusion: crate::fusion::BoxFusion::Sebf,
-            score: crate::fusion::ScoreRule::DflRank,
-            ..Default::default()
-        }
-    }
-
-    fn rank_vcfg(batch: usize, conf: f32, max_det: usize, iou_rank_blend: f32) -> crate::val::ValConfig {
-        crate::val::ValConfig {
-            nms: crate::nms::NmsConfig {
-                conf,
-                iou: 0.78,
-                max_det,
-                fusion: crate::fusion::BoxFusion::Sebf,
-                score: crate::fusion::ScoreRule::DflRank,
-                iou_rank_blend,
-                ..crate::nms::NmsConfig::val()
-            },
-            keep_detections: true,
-            iou_alpha: 0.0,
-            ..crate::val::ValConfig::new(64, batch)
-        }
-    }
+    crate::short_fns!(
+        fn rank_pcfg(conf: f32, max_det: usize, iou_rank_blend: f32) -> crate::predict::PredictConfig => crate::predict::PredictConfig { imgsz: 64, conf, max_det, iou_alpha: 0.0, iou_rank_blend, fusion: crate::fusion::BoxFusion::Sebf, score: crate::fusion::ScoreRule::DflRank, ..Default::default() };
+        fn rank_vcfg(batch: usize, conf: f32, max_det: usize, iou_rank_blend: f32) -> crate::val::ValConfig => crate::val::ValConfig { nms: crate::nms::NmsConfig { conf, iou: 0.78, max_det, fusion: crate::fusion::BoxFusion::Sebf, score: crate::fusion::ScoreRule::DflRank, iou_rank_blend, ..crate::nms::NmsConfig::val() }, keep_detections: true, iou_alpha: 0.0, ..crate::val::ValConfig::new(64, batch) };
+    );
 
     #[test]
     fn iou_alpha_zero_matches_stripped_iou_head_bit_for_bit_and_validates_bounds() {

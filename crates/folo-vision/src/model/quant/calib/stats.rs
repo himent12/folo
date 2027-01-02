@@ -45,32 +45,12 @@ crate::short_fns! {
 }
 
 impl Stats {
-    fn merge_range(&mut self, [lo, hi]: [f32; 2]) {
-        if !self.seen {
-            (self.min, self.max, self.seen) = (lo, hi, true);
-        }
-        self.min = canonical_zero(self.min.min(lo));
-        self.max = canonical_zero(self.max.max(hi));
-    }
-
-    fn binning(&self, bins: usize) -> Binning {
-        let span = (self.max as f64 - self.min as f64).max(1e-12);
-        Binning { lo: self.min as f64, width: span / bins as f64, last: bins as isize - 1 }
-    }
-
-    /// The histogram, allocated on first use.
-    fn hist_mut(&mut self, bins: usize) -> &mut [u64] {
-        if self.hist.is_empty() {
-            self.hist = vec![0; bins];
-        }
-        &mut self.hist
-    }
-
-    fn count(&mut self, counts: &[u64]) {
-        for (h, &n) in self.hist_mut(counts.len()).iter_mut().zip(counts) {
-            *h += n;
-        }
-    }
+    crate::short_fns!(
+        fn merge_range(&mut self, [lo, hi]: [f32; 2]) => { if !self.seen { (self.min, self.max, self.seen) = (lo, hi, true); } self.min = canonical_zero(self.min.min(lo)); self.max = canonical_zero(self.max.max(hi)); };
+        fn binning(&self, bins: usize) -> Binning => { let span = (self.max as f64 - self.min as f64).max(1e-12); Binning { lo: self.min as f64, width: span / bins as f64, last: bins as isize - 1 } };
+        fn hist_mut(&mut self, bins: usize) -> &mut [u64] => { if self.hist.is_empty() { self.hist = vec![0; bins]; } &mut self.hist } => "The histogram, allocated on first use.";
+        fn count(&mut self, counts: &[u64]) => for (h, &n) in self.hist_mut(counts.len()).iter_mut().zip(counts) { *h += n; };
+    );
 
     /// `[lo, hi]` by `method`.
     pub(super) fn range(&self, method: Method) -> [f32; 2] {
@@ -193,12 +173,9 @@ impl BoundaryStats {
 mod tests {
     use super::*;
 
-    fn stats(v: &[f32]) -> Stats {
-        let mut s = BoundaryStats::default();
-        s.record(v, [1, 1, v.len()], 0);
-        s.record(v, [1, 1, v.len()], 1);
-        s.tensor
-    }
+    crate::short_fns!(
+        fn stats(v: &[f32]) -> Stats => { let mut s = BoundaryStats::default(); s.record(v, [1, 1, v.len()], 0); s.record(v, [1, 1, v.len()], 1); s.tensor };
+    );
 
     #[test]
     fn ranges_have_their_known_answers() {
@@ -261,13 +238,9 @@ mod tests {
         }
     }
 
-    fn record_serial(s: &mut BoundaryStats, v: &[f32], [n, c, hw]: [usize; 3], pass: u8) {
-        add_serial(&mut s.tensor, v, pass, BINS);
-        s.channels.resize_with(c, Stats::default);
-        for (i, plane) in v.chunks_exact(hw.max(1)).enumerate().take(n * c) {
-            add_serial(&mut s.channels[i % c], plane, pass, CH_BINS);
-        }
-    }
+    crate::short_fns!(
+        fn record_serial(s: &mut BoundaryStats, v: &[f32], [n, c, hw]: [usize; 3], pass: u8) => { add_serial(&mut s.tensor, v, pass, BINS); s.channels.resize_with(c, Stats::default); for (i, plane) in v.chunks_exact(hw.max(1)).enumerate().take(n * c) { add_serial(&mut s.channels[i % c], plane, pass, CH_BINS); } };
+    );
 
     #[test]
     fn record_matches_the_serial_accumulation_on_any_thread_count() {

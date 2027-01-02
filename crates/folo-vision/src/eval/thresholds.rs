@@ -37,54 +37,22 @@ pub_structs! {
     }
 }
 
-fn check_conf(what: impl std::fmt::Display, v: f32) -> Result<()> {
-    if (0.0..=1.0).contains(&v) {
-        Ok(())
-    } else {
-        Err(Error::Config(format!("{what} must be finite and in 0..=1, got {v}")))
-    }
-}
+crate::short_fns!(
+    fn check_conf(what: impl std::fmt::Display, v: f32) -> Result<()> => if (0.0..=1.0).contains(&v) { Ok(()) } else { Err(Error::Config(format!("{what} must be finite and in 0..=1, got {v}"))) };
+);
 
 impl ThresholdCalibration {
-    /// Whether no classes with ground truth were calibrated.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.per_class.is_empty()
-    }
-
-    /// Build a `class_id -> best_conf` map for every calibrated class.
-    pub fn per_class_map(&self) -> BTreeMap<u32, f32> {
-        self.per_class.iter().map(|c| (c.class, c.best_conf)).collect()
-    }
-
-    /// Optimal threshold for `class`, falling back to [`OperatingPoint::best_conf`] when absent.
-    pub fn threshold_for(&self, class: u32) -> f32 {
-        self.per_class.iter().find(|c| c.class == class).map_or(self.global.best_conf, |c| c.best_conf)
-    }
-
-    /// Validate that global and per-class thresholds are finite, in `0.0..=1.0`, with unique class IDs.
-    pub fn validate(&self) -> Result<()> {
-        check_conf("calibrated global best_conf", self.global.best_conf)?;
-        let mut seen = BTreeSet::new();
-        for c in &self.per_class {
-            config_error_if!(
-                !seen.insert(c.class),
-                "calibrated per_class contains duplicate entry for class {}",
-                c.class
-            );
-            check_conf(format_args!("calibrated per-class best_conf for class {}", c.class), c.best_conf)?;
-        }
-        Ok(())
-    }
+    crate::short_fns!(
+        #[inline] pub fn is_empty(&self) -> bool => self.per_class.is_empty() => "Whether no classes with ground truth were calibrated.";
+        pub fn per_class_map(&self) -> BTreeMap<u32, f32> => self.per_class.iter().map(|c| (c.class, c.best_conf)).collect() => "Build a `class_id -> best_conf` map for every calibrated class.";
+        pub fn threshold_for(&self, class: u32) -> f32 => self.per_class.iter().find(|c| c.class == class).map_or(self.global.best_conf, |c| c.best_conf) => "Optimal threshold for `class`, falling back to [`OperatingPoint::best_conf`] when absent.";
+        pub fn validate(&self) -> Result<()> => { check_conf("calibrated global best_conf", self.global.best_conf)?; let mut seen = BTreeSet::new(); for c in &self.per_class { config_error_if!(!seen.insert(c.class), "calibrated per_class contains duplicate entry for class {}", c.class); check_conf(format_args!("calibrated per-class best_conf for class {}", c.class), c.best_conf)?; } Ok(()) } => "Validate that global and per-class thresholds are finite, in `0.0..=1.0`, with unique class IDs.";
+    );
 }
 
-/// Validate a per-class confidence threshold map: every threshold must be finite and in `0.0..=1.0`.
-pub fn validate_per_class_conf(map: &BTreeMap<u32, f32>) -> Result<()> {
-    for (&class, &conf) in map {
-        check_conf(format_args!("per_class_conf for class {class}"), conf)?;
-    }
-    Ok(())
-}
+crate::short_fns!(
+    pub fn validate_per_class_conf(map: &BTreeMap<u32, f32>) -> Result<()> => { for (&class, &conf) in map { check_conf(format_args!("per_class_conf for class {class}"), conf)?; } Ok(()) } => "Validate a per-class confidence threshold map: every threshold must be finite and in `0.0..=1.0`.";
+);
 
 #[cfg(test)]
 mod tests {

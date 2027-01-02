@@ -114,11 +114,9 @@ impl ClassifierBackbone {
 impl_module_children!(ClassifyHead => conv, linear);
 
 impl FoloClassifier {
-    /// Builds a classifier on the backbone of `config`, with `config.num_classes` classes, initialised from seed 0.
-    /// The detection settings of `config` (head, DFL, …) have no effect.
-    pub fn new(config: &ModelConfig) -> Result<Self> {
-        Self::with_rng(config, ClassifyHeadConfig::default(), &mut Rng::seed(0))
-    }
+    crate::short_fns!(
+        pub fn new(config: &ModelConfig) -> Result<Self> => Self::with_rng(config, ClassifyHeadConfig::default(), &mut Rng::seed(0)) => "Builds a classifier on the backbone of `config`, with `config.num_classes` classes, initialised from seed 0.\nThe detection settings of `config` (head, DFL, …) have no effect.";
+    );
 
     /// Builds a classifier with its own head settings and initial weights drawn from `rng`.
     pub fn with_rng(config: &ModelConfig, head: ClassifyHeadConfig, rng: &mut Rng) -> Result<Self> {
@@ -155,14 +153,9 @@ impl FoloClassifier {
         })
     }
 
-    /// An unfused `F32` model of the same shape on the CPU. Its weights do not matter.
-    pub(super) fn twin(&self) -> Result<Self> {
-        let detector = Detector::for_ema(&self.config)?;
-        let mut twin = Self::on_backbone_of(detector, &self.config, self.head_config, &mut Rng::seed(0))?;
-        twin.classes = self.classes.clone();
-        twin.imgsz = self.imgsz;
-        Ok(twin)
-    }
+    crate::short_fns!(
+        pub(super) fn twin(&self) -> Result<Self> => { let detector = Detector::for_ema(&self.config)?; let mut twin = Self::on_backbone_of(detector, &self.config, self.head_config, &mut Rng::seed(0))?; twin.classes = self.classes.clone(); twin.imgsz = self.imgsz; Ok(twin) } => "An unfused `F32` model of the same shape on the CPU. Its weights do not matter.";
+    );
 
     crate::short_fns! {
         pub fn config(&self) -> &ModelConfig => &self.config => "The config this model was built from.";
@@ -177,34 +170,11 @@ impl FoloClassifier {
         pub fn is_fused(&self) -> bool => self.fused => "Whether the BatchNorms are folded into the convolutions.";
     }
 
-    /// Changes the share of the embedding dropped in training.
-    pub fn set_dropout(&mut self, dropout: f32) -> Result<()> {
-        let head = ClassifyHeadConfig { dropout, ..self.head_config };
-        head.validate()?;
-        self.head_config = head;
-        Ok(())
-    }
-
-    /// Sets the class names, one per class.
-    pub fn set_classes(&mut self, classes: Vec<String>) -> Result<()> {
-        check_classes(&classes, self.num_classes())?;
-        self.classes = classes.into();
-        Ok(())
-    }
-
-    /// Folds every BatchNorm into its convolution, in place, and switches to evaluation mode.
-    pub fn fuse(&mut self) -> Result<()> {
-        self.eval();
-        if !self.fused {
-            match &mut self.backbone {
-                ClassifierBackbone::V1(b) => b.fuse_()?,
-                ClassifierBackbone::V2(b) => b.fuse_()?,
-            }
-            self.head.conv.fuse_()?;
-            self.fused = true;
-        }
-        Ok(())
-    }
+    crate::short_fns!(
+        pub fn set_dropout(&mut self, dropout: f32) -> Result<()> => { let head = ClassifyHeadConfig { dropout, ..self.head_config }; head.validate()?; self.head_config = head; Ok(()) } => "Changes the share of the embedding dropped in training.";
+        pub fn set_classes(&mut self, classes: Vec<String>) -> Result<()> => { check_classes(&classes, self.num_classes())?; self.classes = classes.into(); Ok(()) } => "Sets the class names, one per class.";
+        pub fn fuse(&mut self) -> Result<()> => { self.eval(); if !self.fused { match &mut self.backbone { ClassifierBackbone::V1(b) => b.fuse_()?, ClassifierBackbone::V2(b) => b.fuse_()?, } self.head.conv.fuse_()?; self.fused = true; } Ok(()) } => "Folds every BatchNorm into its convolution, in place, and switches to evaluation mode.";
+    );
 
     impl_task_io!("FoloClassifier", "classify", "a classifier");
 
@@ -224,11 +194,9 @@ impl FoloClassifier {
         Ok(y.mean([2, 3], false)?)
     }
 
-    /// The logits `[B, nc]` of images `[B, 3, H, W]` in `0..1`, with sides that are multiples of 32.
-    pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let y = self.embed(x)?;
-        self.head.linear.forward(&self.dropout(y)?)
-    }
+    crate::short_fns!(
+        pub fn forward(&self, x: &Tensor) -> Result<Tensor> => { let y = self.embed(x)?; self.head.linear.forward(&self.dropout(y)?) } => "The logits `[B, nc]` of images `[B, 3, H, W]` in `0..1`, with sides that are multiples of 32.";
+    );
 
     /// Drops random features in training and scales the rest up, so that evaluation needs no change.
     pub(super) fn dropout(&self, y: Tensor) -> Result<Tensor> {
@@ -245,30 +213,11 @@ impl FoloClassifier {
         Ok(y.mul(&mask)?)
     }
 
-    /// Classifies a batch of prepared images. Call [`Module::eval`] or [`FoloClassifier::fuse`] first.
-    pub fn classify(&self, x: &Tensor) -> Result<Vec<ClassificationResult>> {
-        let _g = no_grad();
-        let logits = self.forward(x)?;
-        let logits = if logits.dtype() == DType::F32 { logits } else { logits.to_dtype(DType::F32)? };
-        let probs = host_f32(&logits.softmax(1)?)?;
-        let rows = probs.chunks_exact(self.num_classes());
-        Ok(rows.map(|p| ClassificationResult::new(p.to_vec(), self.classes.clone())).collect())
-    }
-
-    /// Classifies one image of any size, from its central square at [`FoloClassifier::imgsz`].
-    pub fn predict(&self, image: &folo_data::Image) -> Result<ClassificationResult> {
-        let side = self.imgsz as usize;
-        let square = folo_data::dataset::classify::center_crop(image, self.imgsz);
-        let x = Tensor::from_vec(folo_data::dataset::image_to_chw(&square), [1, 3, side, side])?;
-        Ok(self.classify(&x.to_device(self.device())?)?.remove(0))
-    }
-
-    /// The metadata of a file with these weights (`folo.task = "classify"`), without metrics and a creation time.
-    pub fn metadata(&self) -> Result<FileMetadata> {
-        let (classes, imgsz) = (self.classes.to_vec(), self.imgsz);
-        let config = FORMAT.task_config(self.config.clone(), classes, imgsz, self.head_config);
-        FORMAT.metadata(&config, self.fused)
-    }
+    crate::short_fns!(
+        pub fn classify(&self, x: &Tensor) -> Result<Vec<ClassificationResult>> => { let _g = no_grad(); let logits = self.forward(x)?; let logits = if logits.dtype() == DType::F32 { logits } else { logits.to_dtype(DType::F32)? }; let probs = host_f32(&logits.softmax(1)?)?; let rows = probs.chunks_exact(self.num_classes()); Ok(rows.map(|p| ClassificationResult::new(p.to_vec(), self.classes.clone())).collect()) } => "Classifies a batch of prepared images. Call [`Module::eval`] or [`FoloClassifier::fuse`] first.";
+        pub fn predict(&self, image: &folo_data::Image) -> Result<ClassificationResult> => { let side = self.imgsz as usize; let square = folo_data::dataset::classify::center_crop(image, self.imgsz); let x = Tensor::from_vec(folo_data::dataset::image_to_chw(&square), [1, 3, side, side])?; Ok(self.classify(&x.to_device(self.device())?)?.remove(0)) } => "Classifies one image of any size, from its central square at [`FoloClassifier::imgsz`].";
+        pub fn metadata(&self) -> Result<FileMetadata> => { let (classes, imgsz) = (self.classes.to_vec(), self.imgsz); let config = FORMAT.task_config(self.config.clone(), classes, imgsz, self.head_config); FORMAT.metadata(&config, self.fused) } => "The metadata of a file with these weights (`folo.task = \"classify\"`), without metrics and a creation time.";
+    );
 
     /// Builds the model a classifier `.folo` file describes and loads its weights.
     pub fn from_file(file: &FoloFile, purpose: Purpose) -> Result<Self> {
@@ -312,14 +261,10 @@ impl FoloClassifier {
 }
 
 impl Module for FoloClassifier {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("backbone", self.backbone.as_module());
-        f("head", &self.head);
-    }
-
-    fn mode(&self) -> Option<&Mode> {
-        Some(&self.mode)
-    }
+    crate::short_fns!(
+        fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) => { f("backbone", self.backbone.as_module()); f("head", &self.head); };
+        fn mode(&self) -> Option<&Mode> => Some(&self.mode);
+    );
 }
 
 /// The tensors of a classifier that a file may overwrite.

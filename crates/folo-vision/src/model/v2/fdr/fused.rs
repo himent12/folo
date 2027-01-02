@@ -22,40 +22,38 @@ const SUMMARY: usize = 8;
 /// `(identity, version)` of every parameter a [`FusedWeights`] was built from.
 type WeightKey = (Device, DType, Vec<(TensorId, u64)>);
 
-/// Parameters of a step in the layouts the fused convolutions read. Built once per optimizer step and shared by
-/// all pyramid levels, both assignment branches and every loop.
-pub(super) struct FusedWeights {
-    key: WeightKey,
-    /// `[C, C + 8 + 4·C_e, 1, 1]`: `in_proj | edge_proj`.
-    w_in: Tensor,
-    b_in: Tensor,
-    /// Depthwise and FiLM table of each step.
-    tables: Vec<Tensor>,
-    backward: Mutex<BackwardWeights>,
-}
+crate::pub_structs! {
+    /// Parameters of a step in the layouts the fused convolutions read. Built once per optimizer step and shared by
+    /// all pyramid levels, both assignment branches and every loop.
+    pub(super) struct FusedWeights {
+        key: WeightKey,
+        w_in: Tensor => "`[C, C + 8 + 4·C_e, 1, 1]`: `in_proj | edge_proj`.",
+        b_in: Tensor,
+        tables: Vec<Tensor> => "Depthwise and FiLM table of each step.",
+        backward: Mutex<BackwardWeights>,
+    }
 
-/// Layouts only the backward needs, built when it first runs.
-#[derive(Default)]
-struct BackwardWeights {
-    /// The columns of `w_in` for `feat_box`, and the rest.
-    split: Option<(Tensor, Tensor)>,
-    /// Transposed output heads side by side, by which of box, class and IoU are present.
-    heads: [Option<Tensor>; 8],
-}
+    /// Layouts only the backward needs, built when it first runs.
+    #[derive(Default)]
+    struct BackwardWeights {
+        split: Option<(Tensor, Tensor)> => "The columns of `w_in` for `feat_box`, and the rest.",
+        heads: [Option<Tensor>; 8] => "Transposed output heads side by side, by which of box, class and IoU are present.",
+    }
 
-/// Logits entering or leaving one step.
-pub(super) struct StepLogits {
-    pub(super) boxes: Tensor,
-    pub(super) cls: Option<Tensor>,
-    pub(super) iou: Option<Tensor>,
-}
+    /// Logits entering or leaving one step.
+    pub(super) struct StepLogits {
+        pub(super) boxes: Tensor,
+        pub(super) cls: Option<Tensor>,
+        pub(super) iou: Option<Tensor>,
+    }
 
-/// Feature maps one pyramid level feeds to every step.
-#[derive(Clone, Copy)]
-pub(super) struct StepFeats<'a> {
-    pub(super) feat_box: &'a Tensor,
-    pub(super) edge: &'a Tensor,
-    pub(super) cls_ctx: Option<&'a Tensor>,
+    /// Feature maps one pyramid level feeds to every step.
+    #[derive(Clone, Copy)]
+    pub(super) struct StepFeats<'a> {
+        pub(super) feat_box: &'a Tensor,
+        pub(super) edge: &'a Tensor,
+        pub(super) cls_ctx: Option<&'a Tensor>,
+    }
 }
 
 fn as_dtype(t: &Tensor, dt: DType) -> folo_core::Result<Tensor> {
@@ -80,17 +78,9 @@ impl FusedWeights {
         Ok(w)
     }
 
-    /// `w_in` split into the `feat_box` columns and the summary and edge columns.
-    fn split(&self, c: usize) -> folo_core::Result<(Tensor, Tensor)> {
-        let mut cache = self.backward.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(s) = &cache.split {
-            return Ok(s.clone());
-        }
-        let rest = self.w_in.dims()[1] - c;
-        let s = (self.w_in.narrow(1, 0, c)?.contiguous()?, self.w_in.narrow(1, c, rest)?.contiguous()?);
-        cache.split = Some(s.clone());
-        Ok(s)
-    }
+    crate::short_fns!(
+        fn split(&self, c: usize) -> folo_core::Result<(Tensor, Tensor)> => { let mut cache = self.backward.lock().unwrap_or_else(|e| e.into_inner()); if let Some(s) = &cache.split { return Ok(s.clone()); } let rest = self.w_in.dims()[1] - c; let s = (self.w_in.narrow(1, 0, c)?.contiguous()?, self.w_in.narrow(1, c, rest)?.contiguous()?); cache.split = Some(s.clone()); Ok(s) } => "`w_in` split into the `feat_box` columns and the summary and edge columns.";
+    );
 }
 
 impl LoopedFdrHead {
@@ -377,17 +367,15 @@ impl LoopedFdrHead {
     }
 }
 
-/// Maps a recorded step keeps for its backward.
-struct StepTape {
-    w: Arc<FusedWeights>,
-    /// Summary and edge samples `[B, 8 + 4·C_e, H, W]`.
-    edges: Tensor,
-    /// Unrounded edge distances, kept when the edge features need a gradient.
-    dist: Option<Tensor>,
-    /// Sum of the input projections `[B, C, H, W]`.
-    pre: Tensor,
-    /// Hidden map the output heads read.
-    h: Tensor,
+crate::pub_structs! {
+    /// Maps a recorded step keeps for its backward.
+    struct StepTape {
+        w: Arc<FusedWeights>,
+        edges: Tensor => "Summary and edge samples `[B, 8 + 4·C_e, H, W]`.",
+        dist: Option<Tensor> => "Unrounded edge distances, kept when the edge features need a gradient.",
+        pre: Tensor => "Sum of the input projections `[B, C, H, W]`.",
+        h: Tensor => "Hidden map the output heads read.",
+    }
 }
 
 /// Operation inputs, addressed by position.
@@ -422,49 +410,14 @@ mod tests {
 
     const DIMS: [usize; 3] = [2, 18, 13];
 
-    fn gpu_fdr(need_f16: bool) -> Option<(Device, crate::test_util::PrivateGpu)> {
-        let (dev, ctx) = private_gpu_context()?;
-        (ctx.caps().max_storage_buffers >= 7 && (!need_f16 || ctx.caps().shader_f16)).then_some((dev, ctx))
-    }
-
-    fn with_separate<T>(sep: bool, f: impl FnOnce() -> T) -> T {
-        SEPARATE_OPS.set(sep);
-        let out = f();
-        SEPARATE_OPS.set(false);
-        out
-    }
-
-    fn run_all(
-        fdr: &LoopedFdrHead,
-        v: &[Tensor; 5],
-        cls: bool,
-        iou: bool,
-        aux: bool,
-    ) -> super::super::RefinedLogits {
-        let [fb, fc, bx, cx, ix] = v.clone();
-        fdr.refine_loop(&fb, Some(&fc), bx, cls.then_some(cx), iou.then_some(ix), aux).unwrap()
-    }
-
-    fn on_dt(t: &Tensor, dev: Device, dt: DType) -> Tensor {
-        t.to_device(dev).unwrap().to_dtype(dt).unwrap().detach()
-    }
-
-    fn head(dev: Device, cls_ctx: bool, iou: bool) -> LoopedFdrHead {
-        let mut rng = Rng::seed(2921);
-        let mut fdr =
-            LoopedFdrHead::new_with_options(16, 12, 16, 5, 2, iou, cls_ctx, true, &mut Init::new(&mut rng))
-                .unwrap();
-        randomize_fdr(&fdr, 0.2, 0.6, 0.25, &mut rng);
-        fdr.to_device(dev).unwrap();
-        fdr
-    }
-
-    fn values(spread: f32) -> [Tensor; 5] {
-        let mut rng = Rng::seed(2922);
-        let [b, h, w] = DIMS;
-        [(16, 1.0), (12, 1.0), (64, spread), (5, 1.0), (1, 1.0)]
-            .map(|(c, a)| Tensor::rand_uniform([b, c, h, w], -a, a, &mut rng))
-    }
+    crate::short_fns!(
+        fn gpu_fdr(need_f16: bool) -> Option<(Device, crate::test_util::PrivateGpu)> => { let (dev, ctx) = private_gpu_context()?; (ctx.caps().max_storage_buffers >= 7 && (!need_f16 || ctx.caps().shader_f16)).then_some((dev, ctx)) };
+        fn with_separate<T>(sep: bool, f: impl FnOnce() -> T) -> T => { SEPARATE_OPS.set(sep); let out = f(); SEPARATE_OPS.set(false); out };
+        fn run_all(fdr: &LoopedFdrHead, v: &[Tensor; 5], cls: bool, iou: bool, aux: bool,) -> super::super::RefinedLogits => { let [fb, fc, bx, cx, ix] = v.clone(); fdr.refine_loop(&fb, Some(&fc), bx, cls.then_some(cx), iou.then_some(ix), aux).unwrap() };
+        fn on_dt(t: &Tensor, dev: Device, dt: DType) -> Tensor => t.to_device(dev).unwrap().to_dtype(dt).unwrap().detach();
+        fn head(dev: Device, cls_ctx: bool, iou: bool) -> LoopedFdrHead => { let mut rng = Rng::seed(2921); let mut fdr = LoopedFdrHead::new_with_options(16, 12, 16, 5, 2, iou, cls_ctx, true, &mut Init::new(&mut rng)).unwrap(); randomize_fdr(&fdr, 0.2, 0.6, 0.25, &mut rng); fdr.to_device(dev).unwrap(); fdr };
+        fn values(spread: f32) -> [Tensor; 5] => { let mut rng = Rng::seed(2922); let [b, h, w] = DIMS; [(16, 1.0), (12, 1.0), (64, spread), (5, 1.0), (1, 1.0)].map(|(c, a)| Tensor::rand_uniform([b, c, h, w], -a, a, &mut rng)) };
+    );
 
     #[derive(Clone, Copy, Debug)]
     struct Mode {
@@ -499,15 +452,9 @@ mod tests {
         Pass { outs, grads: loss.unwrap().mul_scalar(scale).unwrap().backward().unwrap(), leaves, fdr }
     }
 
-    #[track_caller]
-    fn assert_near(got: &Tensor, want: &Tensor, scale: f32, tol: f32, tag: &str) {
-        let (g, w) = (f32v(got), f32v(want));
-        assert_eq!(g.len(), w.len(), "{tag}: length");
-        let peak = w.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(0.1);
-        for (i, (a, b)) in g.iter().zip(&w).enumerate() {
-            assert!((a / scale - b).abs() <= tol * peak, "{tag}[{i}]: {} vs {b} (peak {peak})", a / scale);
-        }
-    }
+    crate::short_fns!(
+        #[track_caller] fn assert_near(got: &Tensor, want: &Tensor, scale: f32, tol: f32, tag: &str) => { let (g, w) = (f32v(got), f32v(want)); assert_eq!(g.len(), w.len(), "{tag}: length"); let peak = w.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(0.1); for (i, (a, b)) in g.iter().zip(&w).enumerate() { assert!((a / scale - b).abs() <= tol * peak, "{tag}[{i}]: {} vs {b} (peak {peak})", a / scale); } };
+    );
 
     fn check(got: &Pass, want: &Pass, scale: f32, (tol, gtol): (f32, f32), tag: &str) {
         for (i, (g, w)) in got.outs.iter().zip(&want.outs).enumerate() {
@@ -525,13 +472,9 @@ mod tests {
         }
     }
 
-    fn errors(got: &Tensor, want: &Tensor, scale: f32) -> [f32; 2] {
-        let (g, w) = (f32v(got), f32v(want));
-        let peak = w.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(0.1);
-        let e: Vec<f32> = g.iter().zip(&w).map(|(a, b)| (a / scale - b).abs() / peak).collect();
-        let rms = (e.iter().map(|e| e * e).sum::<f32>() / e.len() as f32).sqrt();
-        [e.iter().fold(0.0, |m, &e| if e >= m { e } else { m }), rms]
-    }
+    crate::short_fns!(
+        fn errors(got: &Tensor, want: &Tensor, scale: f32) -> [f32; 2] => { let (g, w) = (f32v(got), f32v(want)); let peak = w.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(0.1); let e: Vec<f32> = g.iter().zip(&w).map(|(a, b)| (a / scale - b).abs() / peak).collect(); let rms = (e.iter().map(|e| e * e).sum::<f32>() / e.len() as f32).sqrt(); [e.iter().fold(0.0, |m, &e| if e >= m { e } else { m }), rms] };
+    );
 
     fn check_f16(got: &Pass, separate: &Pass, want: &Pass, scale: f32, tag: &str) {
         let near = |g: &Tensor, s: &Tensor, w: &Tensor, k: f32, floor: f32, name: &str| {

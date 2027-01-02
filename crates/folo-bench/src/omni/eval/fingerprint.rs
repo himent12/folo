@@ -7,13 +7,10 @@ use crate::omni::stress::OmniStressCondition;
 use crate::omni::{OmniBenchError, Result};
 use crate::world::report::{Digest128, digest_write, is_finite_all};
 
-fn stress_axes_finite(axes: &[OmniStressDetectionAxis]) -> bool {
-    axes.iter().all(|s| is_finite_all!(s.temporal_map50, s.temporal_map50_95, s.recall; s.stateless_map50, s.recovery_delta_map50))
-}
-
-fn forecast_axes_finite(axes: &[OmniForecastAxis]) -> bool {
-    axes.iter().all(|f| is_finite_all!(f.map50, f.map50_95, f.recall))
-}
+crate::short_fns!(
+    fn stress_axes_finite(axes: &[OmniStressDetectionAxis]) -> bool => axes.iter().all(|s| is_finite_all!(s.temporal_map50, s.temporal_map50_95, s.recall; s.stateless_map50, s.recovery_delta_map50));
+    fn forecast_axes_finite(axes: &[OmniForecastAxis]) -> bool => axes.iter().all(|f| is_finite_all!(f.map50, f.map50_95, f.recall));
+);
 
 pub(super) fn check_report_finite(r: &OmniEvalReport) -> Result<()> {
     let (d, w, sp) = (&r.detection, &r.world, &r.speed);
@@ -36,33 +33,11 @@ pub(super) fn check_report_finite(r: &OmniEvalReport) -> Result<()> {
     Ok(())
 }
 
-/// Writes the shared `OmniBenchConfig` header (`engine_version`, `env_name`, `resolution`,
-/// episode/context/horizon counts, and `active_horizons`) into `h`.
-pub(super) fn write_omni_cfg_prefix(
-    h: &mut Digest128,
-    engine_version: u32,
-    env_name: &str,
-    cfg: &OmniBenchConfig,
-    active_horizons: &[u32],
-) {
-    digest_write!(*h;
-        u32: engine_version, str: env_name, u32s: &cfg.resolution,
-        u64s: &[cfg.episodes as u64, cfg.context_len as u64, cfg.horizon as u64, active_horizons.len() as u64],
-        u32s: active_horizons
-    );
-}
-
-fn write_stress_axes(h: &mut Digest128, axes: &[OmniStressDetectionAxis]) {
-    h.write_list(axes, |h, s| {
-        digest_write!(*h; str: &s.condition, u8: s.severity, opt_f64: s.stateless_map50, f64s: &[s.temporal_map50, s.temporal_map50_95, s.recall], opt_f64: s.recovery_delta_map50);
-    });
-}
-
-fn write_forecast_axes(h: &mut Digest128, axes: &[OmniForecastAxis]) {
-    h.write_list(axes, |h, f| {
-        digest_write!(*h; u32: f.horizon, f64s: &[f.map50, f.map50_95, f.recall]);
-    });
-}
+crate::short_fns!(
+    pub(super) fn write_omni_cfg_prefix(h: &mut Digest128, engine_version: u32, env_name: &str, cfg: &OmniBenchConfig, active_horizons: &[u32],) => { digest_write!(*h; u32: engine_version, str: env_name, u32s: &cfg.resolution, u64s: &[cfg.episodes as u64, cfg.context_len as u64, cfg.horizon as u64, active_horizons.len() as u64], u32s: active_horizons); } => "Writes the shared `OmniBenchConfig` header (`engine_version`, `env_name`, `resolution`,\nepisode/context/horizon counts, and `active_horizons`) into `h`.";
+    fn write_stress_axes(h: &mut Digest128, axes: &[OmniStressDetectionAxis]) => { h.write_list(axes, |h, s| { digest_write!(*h; str: &s.condition, u8: s.severity, opt_f64: s.stateless_map50, f64s: &[s.temporal_map50, s.temporal_map50_95, s.recall], opt_f64: s.recovery_delta_map50); }); };
+    fn write_forecast_axes(h: &mut Digest128, axes: &[OmniForecastAxis]) => { h.write_list(axes, |h, f| { digest_write!(*h; u32: f.horizon, f64s: &[f.map50, f.map50_95, f.recall]); }); };
+);
 
 pub(super) fn compute_omni_fingerprint(
     cfg: &OmniBenchConfig,

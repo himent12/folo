@@ -28,51 +28,19 @@ fn amp_check(device: Device, activate: bool) -> Result<()> {
     Err(amp_not_supported(&why))
 }
 
-/// The `not_supported` error [`amp_support`] returns, naming `why`.
-pub fn amp_not_supported(why: &str) -> Error {
-    Error::NotSupported(format!(
-        "mixed-precision training (amp) needs a GPU with tensor cores (f16 cooperative matrices): {why}; train \
+crate::short_fns!(
+    pub fn amp_not_supported(why: &str) -> Error => Error::NotSupported(format!("mixed-precision training (amp) needs a GPU with tensor cores (f16 cooperative matrices): {why}; train \
          without amp (f32), or on such a GPU (`folo train --amp` asks for them; start `folo serve` or `folo mcp` with \
-         `--tensor-cores`)"
-    ))
-}
-
-fn place_on<M>(
-    mut model: M,
-    device: Device,
-    move_fn: impl FnOnce(&mut M, Device) -> folo_nn::Result<()>,
-) -> Result<M> {
-    can_place(device)?;
-    if !device.is_cpu() {
-        move_fn(&mut model, device)?;
-    }
-    Ok(model)
-}
-short_fns!(
+         `--tensor-cores`)")) => "The `not_supported` error [`amp_support`] returns, naming `why`.";
+    fn place_on<M>(mut model: M, device: Device, move_fn: impl FnOnce(&mut M, Device) -> folo_nn::Result<()>,) -> Result<M> => { can_place(device)?; if !device.is_cpu() { move_fn(&mut model, device)?; } Ok(model) };
     pub fn place_model(model: FoloModel, device: Device) -> Result<FoloModel> => place_on(model, device, FoloModel::to_device) => "Put a freshly built (CPU) [`FoloModel`] on `device`.";
     pub(super) fn place_detector(model: Detector, device: Device) -> Result<Detector> => place_on(model, device, Detector::to_device) => "Put a freshly built (CPU) [`Detector`] on `device`.";
     pub fn can_place(device: Device) -> Result<()> => if device.is_cpu() || folo_core::backend::backend(device).is_ok() { Ok(()) } else { Err(device_not_found(device)) } => "Whether [`place_model`] can put a model on `device`.";
     pub(crate) fn auto_device() -> Device => { let gpu = Device::Gpu(0); if folo_core::backend::backend(gpu).is_ok() && folo_gpu::auto_may_use(gpu) { gpu } else { Device::Cpu } } => "The device of `auto`: the registered `gpu:0`, else the CPU. A software adapter is no reason to leave the CPU unless `FOLO_GPU_ADAPTER` asks for it ([`folo_gpu::auto_may_use`]).";
     pub fn is_all_gpus_spec(spec: &str) -> bool => matches!(spec.trim().to_ascii_lowercase().as_str(), "gpu:all" | "cuda:all") => "Whether `spec` asks for all discovered local hardware GPUs (`gpu:all` / `cuda:all`).";
+    fn adapter_type_rank(device_type: &str) -> u32 => match device_type { "DiscreteGpu" => 4, "IntegratedGpu" => 3, "VirtualGpu" => 2, "Other" => 1, _ => 0, };
+    fn adapter_backend_rank(backend: &str) -> u32 => match backend { "Vulkan" | "Metal" | "BrowserWebGpu" => 3, "Dx12" => 2, _ => 1, };
 );
-
-fn adapter_type_rank(device_type: &str) -> u32 {
-    match device_type {
-        "DiscreteGpu" => 4,
-        "IntegratedGpu" => 3,
-        "VirtualGpu" => 2,
-        "Other" => 1,
-        _ => 0,
-    }
-}
-
-fn adapter_backend_rank(backend: &str) -> u32 {
-    match backend {
-        "Vulkan" | "Metal" | "BrowserWebGpu" => 3,
-        "Dx12" => 2,
-        _ => 1,
-    }
-}
 
 /// Filters enumerated wgpu adapters to physical (non-CPU) GPUs, keeping the highest-ranked
 /// backend for each distinct `(vendor, device, name, device_type)` card signature and ordering
@@ -159,28 +127,11 @@ pub fn select_all_hardware_adapters(
     selected.into_iter().enumerate().filter(|(_, a)| Some(adapter_type_rank(&a.device_type)) == top).collect()
 }
 
-/// Discovers the physical (non-CPU) local GPUs in `gpu:<n>` order, each on its best backend, via
-/// [`folo_gpu::GpuContext::enumerate`] and `FOLO_GPU_ADAPTER` ([`select_hardware_adapters`]).
-pub fn discover_hardware_adapters() -> Vec<folo_gpu::AdapterSummary> {
-    let opts = folo_gpu::GpuOptions::from_env();
-    select_hardware_adapters(&folo_gpu::GpuContext::enumerate(&opts), opts.adapter.as_deref())
-}
-
-/// Discovers the homogeneous top-tier local hardware GPUs targeted by `--device gpu:all`, with their
-/// `gpu:<n>` ordinals.
-pub fn discover_all_hardware_adapters() -> Vec<(usize, folo_gpu::AdapterSummary)> {
-    let opts = folo_gpu::GpuOptions::from_env();
-    select_all_hardware_adapters(&folo_gpu::GpuContext::enumerate(&opts), opts.adapter.as_deref())
-}
-
-fn check_gpu_limit(count: usize, spec: &str, verb: &str) -> Result<()> {
-    let max = folo_api::MAX_SWARM_SIZE as usize;
-    config_error_if!(
-        count > max,
-        "local multi-GPU swarm supports at most {max} GPUs, {verb} {count} for `{spec}`; select up to {max} explicitly (e.g. --device gpu:0,1,...)"
-    );
-    Ok(())
-}
+crate::short_fns!(
+    pub fn discover_hardware_adapters() -> Vec<folo_gpu::AdapterSummary> => { let opts = folo_gpu::GpuOptions::from_env(); select_hardware_adapters(&folo_gpu::GpuContext::enumerate(&opts), opts.adapter.as_deref()) } => "Discovers the physical (non-CPU) local GPUs in `gpu:<n>` order, each on its best backend, via\n[`folo_gpu::GpuContext::enumerate`] and `FOLO_GPU_ADAPTER` ([`select_hardware_adapters`]).";
+    pub fn discover_all_hardware_adapters() -> Vec<(usize, folo_gpu::AdapterSummary)> => { let opts = folo_gpu::GpuOptions::from_env(); select_all_hardware_adapters(&folo_gpu::GpuContext::enumerate(&opts), opts.adapter.as_deref()) } => "Discovers the homogeneous top-tier local hardware GPUs targeted by `--device gpu:all`, with their\n`gpu:<n>` ordinals.";
+    fn check_gpu_limit(count: usize, spec: &str, verb: &str) -> Result<()> => { let max = folo_api::MAX_SWARM_SIZE as usize; config_error_if!(count > max, "local multi-GPU swarm supports at most {max} GPUs, {verb} {count} for `{spec}`; select up to {max} explicitly (e.g. --device gpu:0,1,...)"); Ok(()) };
+);
 
 /// Parses a single- or multi-device training specification into an ordered list of [`Device`]s.
 ///
@@ -271,16 +222,9 @@ pub fn parse_device_list_for(spec: &str, discovered_gpus: usize) -> Result<Vec<D
     Ok(devices)
 }
 
-/// Parses `spec` with [`parse_device_list`] and verifies every selected GPU backend is registered.
-pub fn resolve_devices(spec: &str) -> Result<Vec<Device>> {
-    let devices = parse_device_list(spec)?;
-    for &dev in &devices {
-        if !dev.is_cpu() && folo_core::backend::backend(dev).is_err() {
-            return Err(device_not_found(dev));
-        }
-    }
-    Ok(devices)
-}
+crate::short_fns!(
+    pub fn resolve_devices(spec: &str) -> Result<Vec<Device>> => { let devices = parse_device_list(spec)?; for &dev in &devices { if !dev.is_cpu() && folo_core::backend::backend(dev).is_err() { return Err(device_not_found(dev)); } } Ok(devices) } => "Parses `spec` with [`parse_device_list`] and verifies every selected GPU backend is registered.";
+);
 
 /// Formats a non-empty device list back into canonical CLI form (`"cpu"`, `"gpu:0"`, `"gpu:0,1,2"`).
 pub fn format_device_list(devices: &[Device]) -> String {
@@ -300,34 +244,17 @@ pub fn format_device_list(devices: &[Device]) -> String {
         many => many.iter().map(ToString::to_string).collect::<Vec<_>>().join(","),
     }
 }
-pub(crate) fn device_not_found(device: Device) -> Error {
-    let have: Vec<String> = folo_core::backend::available_devices().iter().map(|d| d.to_string()).collect();
-    let why = if have.len() > 1 { "this machine has no such GPU" } else { "no usable GPU adapter was found" };
-    Error::DeviceNotFound(format!(
-        "device {device} is not available: {why}; FOLO can use {}",
-        have.join(", ")
-    ))
-}
-pub(super) fn device_lost(e: &Error) -> bool {
-    matches!(e, Error::Core(c) | Error::Nn(folo_nn::Error::Core(c)) if folo_gpu::is_device_lost(c))
-}
+crate::short_fns!(
+    pub(crate) fn device_not_found(device: Device) -> Error => { let have: Vec<String> = folo_core::backend::available_devices().iter().map(|d| d.to_string()).collect(); let why = if have.len() > 1 { "this machine has no such GPU" } else { "no usable GPU adapter was found" }; Error::DeviceNotFound(format!("device {device} is not available: {why}; FOLO can use {}", have.join(", "))) };
+    pub(super) fn device_lost(e: &Error) -> bool => matches!(e, Error::Core(c) | Error::Nn(folo_nn::Error::Core(c)) if folo_gpu::is_device_lost(c));
+);
 pub(super) const LOSS_CAUSE_CHARS: usize = 120;
 pub(super) const LOG_MESSAGE_CHARS: usize = 120;
 pub(super) const SEE_LOG: &str = " (the whole command to resume with is in the run's log)";
-/// How to continue a failed run from `last`, its newest checkpoint and that checkpoint's epoch.
-pub(super) fn resume_advice(last: Option<(&Path, u32)>) -> String {
-    match last {
-        Some((p, n)) => folo_api::json::cli_command(
-            &format!("resume from the state after epoch {n} with `folo train --resume {{checkpoint}}`"),
-            &[("checkpoint", p)],
-        ),
-        None => "no checkpoint was written yet: start the run again".into(),
-    }
-}
-pub(super) fn device_loss_message(e: &Error, last: Option<(&Path, u32)>) -> String {
-    let cause = folo_api::codes::cap(&e.to_string(), LOSS_CAUSE_CHARS);
-    format!("the GPU device was lost ({cause}); {}", resume_advice(last))
-}
+crate::short_fns!(
+    pub(super) fn resume_advice(last: Option<(&Path, u32)>) -> String => match last { Some((p, n)) => folo_api::json::cli_command(&format!("resume from the state after epoch {n} with `folo train --resume {{checkpoint}}`"), &[("checkpoint", p)],), None => "no checkpoint was written yet: start the run again".into(), } => "How to continue a failed run from `last`, its newest checkpoint and that checkpoint's epoch.";
+    pub(super) fn device_loss_message(e: &Error, last: Option<(&Path, u32)>) -> String => { let cause = folo_api::codes::cap(&e.to_string(), LOSS_CAUSE_CHARS); format!("the GPU device was lost ({cause}); {}", resume_advice(last)) };
+);
 pub(super) fn failure_report(e: &Error, lost: bool) -> (String, String) {
     let code = e.code();
     if !lost {

@@ -17,43 +17,20 @@ pub enum Stage2V2 {
 }
 
 impl Stage2V2 {
-    /// Forward pass through `backbone.stage2`.
-    pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        match self {
-            Stage2V2::Folo(fb) => fb.forward(x),
-            Stage2V2::RepList(list) => {
-                let mut y = x.clone();
-                for rep in list.iter() {
-                    y = rep.forward(&y)?;
-                }
-                Ok(y)
-            }
-        }
-    }
-
-    /// Borrow the underlying `WS-QARepConv3x3` list (regardless of spec).
-    pub fn reps(&self) -> &[WsQARepConv3x3] {
-        match self {
-            Stage2V2::Folo(fb) => fb.reps.items(),
-            Stage2V2::RepList(list) => list.items(),
-        }
-    }
+    crate::short_fns!(
+        pub fn forward(&self, x: &Tensor) -> Result<Tensor> => match self { Stage2V2::Folo(fb) => fb.forward(x), Stage2V2::RepList(list) => { let mut y = x.clone(); for rep in list.iter() { y = rep.forward(&y)?; } Ok(y) } } => "Forward pass through `backbone.stage2`.";
+        pub fn reps(&self) -> &[WsQARepConv3x3] => match self { Stage2V2::Folo(fb) => fb.reps.items(), Stage2V2::RepList(list) => list.items(), } => "Borrow the underlying `WS-QARepConv3x3` list (regardless of spec).";
+    );
 }
 
 impl Module for Stage2V2 {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        match self {
-            Stage2V2::Folo(fb) => fb.visit_children(f),
-            Stage2V2::RepList(list) => list.visit_children(f),
-        }
-    }
+    crate::short_fns!(
+        fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) => match self { Stage2V2::Folo(fb) => fb.visit_children(f), Stage2V2::RepList(list) => list.visit_children(f), };
+    );
 }
 
 impl Fuse for Stage2V2 {
-    fn fuse_(&mut self) -> Result<()> {
-        match self {
-            Stage2V2::Folo(fb) => fb.fuse_(),
-            Stage2V2::RepList(list) => list.fuse_(),
-        }
-    }
+    crate::short_fns!(
+        fn fuse_(&mut self) -> Result<()> => match self { Stage2V2::Folo(fb) => fb.fuse_(), Stage2V2::RepList(list) => list.fuse_(), };
+    );
 }

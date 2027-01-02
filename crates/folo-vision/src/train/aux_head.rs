@@ -55,11 +55,9 @@ pub_structs! {
 }
 
 impl AuxBranch {
-    fn new(c_in: usize, c_mid: usize, c_out: usize, init_ctx: &mut Init) -> Self {
-        let conv0 = init_ctx.conv(c_in, c_mid, 3, 1);
-        let out = Conv2d::new(Conv2dConfig::new(c_mid, c_out, 1), init_ctx.rng);
-        Self { conv0, out }
-    }
+    crate::short_fns!(
+        fn new(c_in: usize, c_mid: usize, c_out: usize, init_ctx: &mut Init) -> Self => { let conv0 = init_ctx.conv(c_in, c_mid, 3, 1); let out = Conv2d::new(Conv2dConfig::new(c_mid, c_out, 1), init_ctx.rng); Self { conv0, out } };
+    );
 }
 
 impl_module_children!(AuxBranch => conv0, out);
@@ -89,25 +87,10 @@ impl AuxBackboneHead {
         Ok(head)
     }
 
-    /// Construct an [`AuxBackboneHead`] matching `cfg`'s backbone `[P3, P4, P5]` channels and head widths.
-    pub fn new(cfg: &FoloV2Config, mal_bias_prior: bool, rng: &mut Rng) -> Result<Self> {
-        cfg.validate()?;
-        let s = ScalingV2::of(cfg);
-        let init_ctx = Init { rng, bn_eps: cfg.bn_eps, bn_momentum: cfg.bn_momentum };
-        Self::build_levels(
-            [s.ch(512), s.ch(512), s.ch(1024)],
-            (s.c_box, s.c_cls, cfg.reg_max, cfg.num_classes),
-            cfg.strides,
-            mal_bias_prior,
-            init_ctx,
-        )
-    }
-
-    /// Deterministically build an [`AuxBackboneHead`] from a run's `seed` without touching the main
-    /// model's RNG stream.
-    pub fn from_seed(cfg: &FoloV2Config, mal_bias_prior: bool, seed: u64) -> Result<Self> {
-        Self::new(cfg, mal_bias_prior, &mut Rng::seed(seed ^ AUX_HEAD_SEED_SALT))
-    }
+    crate::short_fns!(
+        pub fn new(cfg: &FoloV2Config, mal_bias_prior: bool, rng: &mut Rng) -> Result<Self> => { cfg.validate()?; let s = ScalingV2::of(cfg); let init_ctx = Init { rng, bn_eps: cfg.bn_eps, bn_momentum: cfg.bn_momentum }; Self::build_levels([s.ch(512), s.ch(512), s.ch(1024)], (s.c_box, s.c_cls, cfg.reg_max, cfg.num_classes), cfg.strides, mal_bias_prior, init_ctx,) } => "Construct an [`AuxBackboneHead`] matching `cfg`'s backbone `[P3, P4, P5]` channels and head widths.";
+        pub fn from_seed(cfg: &FoloV2Config, mal_bias_prior: bool, seed: u64) -> Result<Self> => Self::new(cfg, mal_bias_prior, &mut Rng::seed(seed ^ AUX_HEAD_SEED_SALT)) => "Deterministically build an [`AuxBackboneHead`] from a run's `seed` without touching the main\nmodel's RNG stream.";
+    );
 
     /// Deterministically build an [`AuxBackboneHead`] for either a FOLO v1 (`folo-*`) or FOLO v2 (`folo2-*`)
     /// [`ModelConfig`] from a run's `seed` without touching the main model's RNG stream.
@@ -182,34 +165,15 @@ impl AuxBackboneHead {
 }
 
 impl Module for AuxBackboneHead {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        const BOX_NAMES: [&str; 3] = ["aux_head.box.p3", "aux_head.box.p4", "aux_head.box.p5"];
-        const CLS_NAMES: [&str; 3] = ["aux_head.cls.p3", "aux_head.cls.p4", "aux_head.cls.p5"];
-        for (i, l) in self.levels.iter().enumerate() {
-            f(BOX_NAMES[i], &l.box_branch);
-            f(CLS_NAMES[i], &l.cls_branch);
-        }
-    }
+    crate::short_fns!(
+        fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) => { const BOX_NAMES: [&str; 3] = ["aux_head.box.p3", "aux_head.box.p4", "aux_head.box.p5"]; const CLS_NAMES: [&str; 3] = ["aux_head.cls.p3", "aux_head.cls.p4", "aux_head.cls.p5"]; for (i, l) in self.levels.iter().enumerate() { f(BOX_NAMES[i], &l.box_branch); f(CLS_NAMES[i], &l.cls_branch); } };
+    );
 }
 
-/// Encode the GPU detection loss for optional auxiliary backbone outputs without blocking.
-pub(super) fn encode_aux_device_loss(
-    aux_out: Option<(Tensor, Tensor)>,
-    anchors: &Anchors,
-    targets: &[ImageTargets],
-    loss_cfg: &LossConfig,
-    class_weights: Option<&Tensor>,
-) -> crate::error::Result<Option<folo_gpu::detect::DeviceLoss>> {
-    let Some((ab, ac)) = aux_out else { return Ok(None) };
-    let (dev, _asg) = encode_detection_loss_device(&ab, &ac, anchors, targets, loss_cfg, class_weights)?;
-    Ok(Some(dev))
-}
-
-/// Check finiteness of an unpacked auxiliary GPU `DeviceLoss::stats` buffer.
-pub(super) fn aux_device_stats_finite(stats: &[f32]) -> bool {
-    let (tv, items, _, _, ok) = decode_device_loss_values(stats);
-    ok && items.is_finite() && tv.is_finite()
-}
+crate::short_fns!(
+    pub(super) fn encode_aux_device_loss(aux_out: Option<(Tensor, Tensor)>, anchors: &Anchors, targets: &[ImageTargets], loss_cfg: &LossConfig, class_weights: Option<&Tensor>,) -> crate::error::Result<Option<folo_gpu::detect::DeviceLoss>> => { let Some((ab, ac)) = aux_out else { return Ok(None) }; let (dev, _asg) = encode_detection_loss_device(&ab, &ac, anchors, targets, loss_cfg, class_weights)?; Ok(Some(dev)) } => "Encode the GPU detection loss for optional auxiliary backbone outputs without blocking.";
+    pub(super) fn aux_device_stats_finite(stats: &[f32]) -> bool => { let (tv, items, _, _, ok) = decode_device_loss_values(stats); ok && items.is_finite() && tv.is_finite() } => "Check finiteness of an unpacked auxiliary GPU `DeviceLoss::stats` buffer.";
+);
 
 #[cfg(test)]
 mod tests {
@@ -220,16 +184,9 @@ mod tests {
     use folo_core::DType;
     use folo_nn::io::Namespace;
 
-    fn tiny_targets() -> Vec<ImageTargets> {
-        vec![
-            ImageTargets { boxes: vec![Xyxy::new(8.0, 8.0, 28.0, 28.0)], labels: vec![0], weights: None },
-            ImageTargets {
-                boxes: vec![Xyxy::new(20.0, 16.0, 52.0, 48.0), Xyxy::new(4.0, 32.0, 20.0, 56.0)],
-                labels: vec![1, 2],
-                weights: None,
-            },
-        ]
-    }
+    crate::short_fns!(
+        fn tiny_targets() -> Vec<ImageTargets> => vec![ImageTargets { boxes: vec![Xyxy::new(8.0, 8.0, 28.0, 28.0)], labels: vec![0], weights: None }, ImageTargets { boxes: vec![Xyxy::new(20.0, 16.0, 52.0, 48.0), Xyxy::new(4.0, 32.0, 20.0, 56.0)], labels: vec![1, 2], weights: None, },];
+    );
 
     fn assert_aux_only_grads(
         aux: &AuxBackboneHead,

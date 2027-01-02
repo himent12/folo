@@ -29,12 +29,9 @@ trait PlanHash {
 }
 
 impl PlanHash for Activation {
-    fn ph(&self, h: &mut FnvHasher) {
-        std::mem::discriminant(self).hash(h);
-        if let Activation::LeakyRelu(s) = *self {
-            s.to_bits().hash(h);
-        }
-    }
+    crate::short_fns!(
+        fn ph(&self, h: &mut FnvHasher) => { std::mem::discriminant(self).hash(h); if let Activation::LeakyRelu(s) = *self { s.to_bits().hash(h); } };
+    );
 }
 
 impl PlanHash for Conv2d {
@@ -45,11 +42,9 @@ impl PlanHash for Conv2d {
 }
 
 impl PlanHash for ConvBnAct {
-    fn ph(&self, h: &mut FnvHasher) {
-        self.act.ph(h);
-        self.bn.is_some().hash(h);
-        self.conv.ph(h);
-    }
+    crate::short_fns!(
+        fn ph(&self, h: &mut FnvHasher) => { self.act.ph(h); self.bn.is_some().hash(h); self.conv.ph(h); };
+    );
 }
 
 impl PlanHash for LayerNorm {
@@ -59,44 +54,27 @@ impl PlanHash for LayerNorm {
 }
 
 impl PlanHash for WsQARepConv3x3 {
-    fn ph(&self, h: &mut FnvHasher) {
-        self.act.ph(h);
-        (
-            self.in_channels,
-            self.out_channels,
-            self.bn.is_some(),
-            self.branches.is_some(),
-            self.fused.is_some(),
-        )
-            .hash(h);
-        self.fused.ph(h);
-    }
+    crate::short_fns!(
+        fn ph(&self, h: &mut FnvHasher) => { self.act.ph(h); (self.in_channels, self.out_channels, self.bn.is_some(), self.branches.is_some(), self.fused.is_some(),).hash(h); self.fused.ph(h); };
+    );
 }
 
 impl PlanHash for FoloBlock {
-    fn ph(&self, h: &mut FnvHasher) {
-        self.cv1.ph(h);
-        (self.c_mid, self.reps.len()).hash(h);
-        self.reps.iter().for_each(|r| r.ph(h));
-        self.cv2.ph(h);
-    }
+    crate::short_fns!(
+        fn ph(&self, h: &mut FnvHasher) => { self.cv1.ph(h); (self.c_mid, self.reps.len()).hash(h); self.reps.iter().for_each(|r| r.ph(h)); self.cv2.ph(h); };
+    );
 }
 
 impl PlanHash for ClsBranchV2 {
-    fn ph(&self, h: &mut FnvHasher) {
-        self.align.ph(h);
-        self.conv0.ph(h);
-        self.out.ph(h);
-    }
+    crate::short_fns!(
+        fn ph(&self, h: &mut FnvHasher) => { self.align.ph(h); self.conv0.ph(h); self.out.ph(h); };
+    );
 }
 
 impl<T: PlanHash> PlanHash for Option<T> {
-    fn ph(&self, h: &mut FnvHasher) {
-        self.is_some().hash(h);
-        if let Some(v) = self {
-            v.ph(h);
-        }
-    }
+    crate::short_fns!(
+        fn ph(&self, h: &mut FnvHasher) => { self.is_some().hash(h); if let Some(v) = self { v.ph(h); } };
+    );
 }
 
 impl<T: PlanHash> PlanHash for &T {
@@ -115,30 +93,15 @@ fn ph_all<T: PlanHash>(h: &mut FnvHasher, items: impl IntoIterator<Item = T>) {
 struct PlanTensors(Vec<Tensor>);
 
 impl Module for PlanTensors {
-    fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
-        for t in &self.0 {
-            f("", t, TensorKind::Buffer);
-        }
-    }
+    crate::short_fns!(
+        fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) => for t in &self.0 { f("", t, TensorKind::Buffer); };
+    );
 }
 
-/// Run a fused [`WsQARepConv3x3`] at `sites` on a GPU (`None` when the device has no site kernel for it).
-fn rep_conv_sites(rep: &WsQARepConv3x3, x: &Tensor, sites: &Tensor, to_map: bool) -> Result<Option<Tensor>> {
-    let conv = rep.fused.as_ref().ok_or_else(|| {
-        Error::Invalid("FoloV2Model GPU candidate-first prediction needs a fused model".into())
-    })?;
-    let p = conv.config().params();
-    Ok(x.conv2d_act_sites(&conv.weight, conv.bias.as_ref(), &p, rep.act.unary_op(), sites, to_map)?)
-}
-
-fn conv1x1_sites_add(
-    x: &Tensor,
-    c: &Conv2d,
-    add: Option<(&Tensor, bool)>,
-    sites: &Tensor,
-) -> Result<Option<Tensor>> {
-    Ok(folo_gpu::try_conv1x1_sites_add(x, &c.weight, c.bias.as_ref(), add, sites)?)
-}
+crate::short_fns!(
+    fn rep_conv_sites(rep: &WsQARepConv3x3, x: &Tensor, sites: &Tensor, to_map: bool) -> Result<Option<Tensor>> => { let conv = rep.fused.as_ref().ok_or_else(|| { Error::Invalid("FoloV2Model GPU candidate-first prediction needs a fused model".into()) })?; let p = conv.config().params(); Ok(x.conv2d_act_sites(&conv.weight, conv.bias.as_ref(), &p, rep.act.unary_op(), sites, to_map)?) } => "Run a fused [`WsQARepConv3x3`] at `sites` on a GPU (`None` when the device has no site kernel for it).";
+    fn conv1x1_sites_add(x: &Tensor, c: &Conv2d, add: Option<(&Tensor, bool)>, sites: &Tensor,) -> Result<Option<Tensor>> => Ok(folo_gpu::try_conv1x1_sites_add(x, &c.weight, c.bias.as_ref(), add, sites)?);
+);
 
 #[allow(clippy::too_many_arguments)]
 fn finish_sites_with_iou(
@@ -679,15 +642,9 @@ mod tests {
     use crate::nms::{Detection, NmsConfig};
     use crate::test_util::{assert_dets_close, det_bits, hardware_gpu, make_v2_test_model, run_lazy_v2};
 
-    fn make_fdr1_mhc_v2(mode: HeadMode, iou_head: bool, seed: u64) -> FoloV2Model {
-        let cfg = FoloV2Config::new("n", 5)
-            .unwrap()
-            .with_head(mode)
-            .with_iou_head(iou_head)
-            .with_fdr_loops(1)
-            .with_mhc_neck(true);
-        make_v2_test_model(cfg, seed, -1.0, None, true)
-    }
+    crate::short_fns!(
+        fn make_fdr1_mhc_v2(mode: HeadMode, iou_head: bool, seed: u64) -> FoloV2Model => { let cfg = FoloV2Config::new("n", 5).unwrap().with_head(mode).with_iou_head(iou_head).with_fdr_loops(1).with_mhc_neck(true); make_v2_test_model(cfg, seed, -1.0, None, true) };
+    );
 
     fn check_gpu_plan_parity(m: &FoloV2Model, x: &Tensor, nms: &NmsConfig, alpha: f32, tol: f32, tag: &str) {
         let _g = no_grad();

@@ -8,12 +8,9 @@ const GROUP_MIN_DETS: usize = 24;
 /// Class ids that grouping by class counts. An image with a larger one is sorted as a whole.
 const GROUP_MAX_CLASSES: usize = 1024;
 
-/// Order-reversing `u32` bijection for every non-NaN `f32`.
-#[inline]
-pub(crate) fn desc_f32_key(s: f32) -> u32 {
-    let b = s.to_bits();
-    !(b ^ (((b as i32) >> 31) as u32 | 0x8000_0000))
-}
+crate::short_fns!(
+    #[inline] pub(crate) fn desc_f32_key(s: f32) -> u32 => { let b = s.to_bits(); !(b ^ (((b as i32) >> 31) as u32 | 0x8000_0000)) } => "Order-reversing `u32` bijection for every non-NaN `f32`.";
+);
 
 /// Pack non-NaN detections as `((class << 32) | desc_score_key, idx)` and sort into `out` (reusing capacity).
 pub(crate) fn sort_dets_by_class_score(dets: &[Detection], out: &mut Vec<(u64, u32)>) {
@@ -53,20 +50,10 @@ pub(crate) fn sort_dets_by_class_score(dets: &[Detection], out: &mut Vec<(u64, u
     }
 }
 
-/// The records packed as `(desc_score_key << 32) | (tp << 16) | ig`, highest score first, ties in input order.
-fn by_descending_score(recs: &[DetRecord]) -> Vec<u64> {
-    let mut v: Vec<u64> = recs
-        .iter()
-        .map(|d| ((desc_f32_key(d.score) as u64) << 32) | ((d.tp as u64) << 16) | d.ig as u64)
-        .collect();
-    sort_by_int_key(&mut v, 32, |&x| x >> 32);
-    v
-}
-
-#[inline]
-pub(super) fn conf_grid(i: usize) -> f32 {
-    i as f32 / (NUM_CONF_POINTS - 1) as f32
-}
+crate::short_fns!(
+    fn by_descending_score(recs: &[DetRecord]) -> Vec<u64> => { let mut v: Vec<u64> = recs.iter().map(|d| ((desc_f32_key(d.score) as u64) << 32) | ((d.tp as u64) << 16) | d.ig as u64).collect(); sort_by_int_key(&mut v, 32, |&x| x >> 32); v } => "The records packed as `(desc_score_key << 32) | (tp << 16) | ig`, highest score first, ties in input order.";
+    #[inline] pub(super) fn conf_grid(i: usize) -> f32 => i as f32 / (NUM_CONF_POINTS - 1) as f32;
+);
 
 /// Shared zero-allocation 10-threshold 101-point COCO AP & final recall accumulation over sorted `(tp_bits, ig_bits)`.
 pub(crate) fn accumulate_ap(

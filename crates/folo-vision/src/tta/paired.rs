@@ -45,25 +45,10 @@ impl ViewSet {
         pub(crate) fn iter(self) -> impl Iterator<Item = (u32, Option<ViewPair>)> => std::iter::once(self.first).chain(self.second).flat_map(|p| [(p.base, None), (p.mirrored, Some(p))]) => "Iterates over each scheduled view side and optional pair metadata.";
     }
 
-    /// Measure demand for a higher-resolution observation from the first
-    /// two views. The fourth view must be the most detailed one.
-    pub(crate) fn adaptive_pyramid(sides: [u32; 4]) -> Result<Self> {
-        let views = Self::refined_pyramid(sides)?;
-        config_error_if!(
-            sides[..3].iter().any(|&s| s >= sides[3]),
-            "adaptive pyramid needs the fourth size to be the largest"
-        );
-        Ok(Self { policy: Policy::AdaptivePyramid, ..views })
-    }
-
-    pub(crate) fn adaptive_pair(sides: [u32; 4]) -> Result<Self> {
-        let views = Self::pyramid(sides)?;
-        config_error_if!(
-            !sides.windows(2).all(|s| s[0] < s[1]),
-            "adaptive pair needs four strictly increasing sizes"
-        );
-        Ok(Self { policy: Policy::AdaptivePair, ..views })
-    }
+    crate::short_fns!(
+        pub(crate) fn adaptive_pyramid(sides: [u32; 4]) -> Result<Self> => { let views = Self::refined_pyramid(sides)?; config_error_if!(sides[..3].iter().any(|&s| s >= sides[3]), "adaptive pyramid needs the fourth size to be the largest"); Ok(Self { policy: Policy::AdaptivePyramid, ..views }) } => "Measure demand for a higher-resolution observation from the first\ntwo views. The fourth view must be the most detailed one.";
+        pub(crate) fn adaptive_pair(sides: [u32; 4]) -> Result<Self> => { let views = Self::pyramid(sides)?; config_error_if!(!sides.windows(2).all(|s| s[0] < s[1]), "adaptive pair needs four strictly increasing sizes"); Ok(Self { policy: Policy::AdaptivePair, ..views }) };
+    );
 
     /// Zero-based slot of the optional final pass in the supplied schedule.
     pub(crate) fn select(self, candidates: impl Iterator<Item = Detection>, size: [u32; 2]) -> Option<usize> {
@@ -114,18 +99,9 @@ impl ViewSet {
         finish(out, nms)
     }
 
-    /// Symmetrically merge a `2 × K` view set by running `self.merge` in both mirror orientations and combining them.
-    pub(crate) fn merge_hflip<'a>(
-        self,
-        pick: impl Fn(usize, bool) -> Option<&'a [Detection]>,
-        size: [u32; 2],
-        view_nms: &NmsConfig,
-        final_nms: &NmsConfig,
-    ) -> Vec<Detection> {
-        let dets_a = self.merge(pick(0, false).expect("first view"), |k| pick(k, false), size, view_nms);
-        let dets_b = self.merge(pick(0, true).expect("first view"), |k| pick(k, true), size, view_nms);
-        merge_hflip(&dets_a, &dets_b, size, final_nms)
-    }
+    crate::short_fns!(
+        pub(crate) fn merge_hflip<'a>(self, pick: impl Fn(usize, bool) -> Option<&'a [Detection]>, size: [u32; 2], view_nms: &NmsConfig, final_nms: &NmsConfig,) -> Vec<Detection> => { let dets_a = self.merge(pick(0, false).expect("first view"), |k| pick(k, false), size, view_nms); let dets_b = self.merge(pick(0, true).expect("first view"), |k| pick(k, true), size, view_nms); merge_hflip(&dets_a, &dets_b, size, final_nms) } => "Symmetrically merge a `2 × K` view set by running `self.merge` in both mirror orientations and combining them.";
+    );
 }
 
 short_fns! {
@@ -158,28 +134,10 @@ fn detail_mass(detections: impl Iterator<Item = Detection>, size: [u32; 2], stop
     if confident && mass.is_finite() { mass } else { f64::INFINITY }
 }
 
-/// Flip a `[B, C, H, W]` canvas tensor horizontally along `dim = 3` (width).
-/// CPU `F32` reverses whole rows in place; GPU and other dtypes stay on device.
-pub(crate) fn reflect_tensor_h(x: Tensor) -> Result<Tensor> {
-    let width = x.dims()[3];
-    if x.device().is_cpu() && x.dtype() == folo_core::DType::F32 && x.is_contiguous() {
-        x.update_f32(|v| v.chunks_exact_mut(width).for_each(<[_]>::reverse))?;
-        return Ok(x);
-    }
-    let idx = Tensor::from_vec((0..width as u32).rev().collect::<Vec<_>>(), [width])?;
-    Ok(x.index_select(3, &idx.to_device(x.device())?)?)
-}
-
-/// Invert horizontal reflection on every batch image's canvas-space detections using each
-/// image's actual letterbox canvas width (`lb.out[0]`).
-pub(crate) fn reflect_detections_h(dets: &mut [Vec<Detection>], letterboxes: &[folo_data::Letterbox]) {
-    for (ds, lb) in dets.iter_mut().zip(letterboxes) {
-        let w = lb.out[0] as f32;
-        for d in ds {
-            d.bbox = reflect_box_h(d.bbox, w);
-        }
-    }
-}
+crate::short_fns!(
+    pub(crate) fn reflect_tensor_h(x: Tensor) -> Result<Tensor> => { let width = x.dims()[3]; if x.device().is_cpu() && x.dtype() == folo_core::DType::F32 && x.is_contiguous() { x.update_f32(|v| v.chunks_exact_mut(width).for_each(<[_]>::reverse))?; return Ok(x); } let idx = Tensor::from_vec((0..width as u32).rev().collect::<Vec<_>>(), [width])?; Ok(x.index_select(3, &idx.to_device(x.device())?)?) } => "Flip a `[B, C, H, W]` canvas tensor horizontally along `dim = 3` (width).\nCPU `F32` reverses whole rows in place; GPU and other dtypes stay on device.";
+    pub(crate) fn reflect_detections_h(dets: &mut [Vec<Detection>], letterboxes: &[folo_data::Letterbox]) => for (ds, lb) in dets.iter_mut().zip(letterboxes) { let w = lb.out[0] as f32; for d in ds { d.bbox = reflect_box_h(d.bbox, w); } } => "Invert horizontal reflection on every batch image's canvas-space detections using each\nimage's actual letterbox canvas width (`lb.out[0]`).";
+);
 
 /// Symmetrically merge original-view and unflipped horizontal-mirror detections in original
 /// pixels using equal-scale reciprocal matching (neutral preference: score-weighted box average,
@@ -254,60 +212,12 @@ fn links_all(a: &[Detection], b: &[Detection]) -> (Vec<Link>, Vec<Link>) {
 }
 
 impl ViewPair {
-    pub(crate) fn new(base: u32, mirrored: u32) -> Result<Self> {
-        for side in [base, mirrored] {
-            config_error_if!(
-                !(super::MIN_IMGSZ..=super::MAX_IMGSZ).contains(&side) || !side.is_multiple_of(32),
-                "image views need sizes that are multiples of 32 in 32..=8192, got {side}"
-            );
-        }
-        let (a, b) = (base as f32, mirrored as f32);
-        Ok(Self {
-            base,
-            mirrored,
-            pivot: 112. / (a * b).sqrt(),
-            separation: (6. * (b - a) / (b + a)).clamp(-1., 1.),
-        })
-    }
-
-    /// Reserve the matching window even with a small final limit. Let a
-    /// lower-scoring second view support an otherwise confident prediction.
-    pub(crate) fn view_nms(nms: &NmsConfig) -> NmsConfig {
-        let mut view = nms.clone();
-        if !view.multi_label {
-            view.conf = view.conf.min(0.10);
-            if let Some(map) = &mut view.per_class_conf {
-                for cutoff in map.values_mut() {
-                    *cutoff = cutoff.min(0.10);
-                }
-            }
-        }
-        view.max_det = nms.max_det.max(LIMIT);
-        view
-    }
-
-    /// Flip *after* letterboxing. With an odd padding difference, flipping the
-    /// original RGB and unflipping the canvas would introduce a one-pixel shift.
-    /// The input is the fresh, private canvas of this view. CPU F32 can
-    /// reverse whole rows in place. GPU and other dtypes stay on device.
-    pub(crate) fn reflect_input(self, x: Tensor) -> Result<Tensor> {
-        debug_assert_eq!(x.dims()[3], self.mirrored as usize);
-        reflect_tensor_h(x)
-    }
-
-    /// The two input lists have already undergone per-view NMS and score
-    /// calibration. They are sorted by decreasing score and clipped to the image.
-    pub(crate) fn merge(
-        self,
-        a: &[Detection],
-        b: &[Detection],
-        [width, height]: [u32; 2],
-        nms: &NmsConfig,
-    ) -> Vec<Detection> {
-        let scale = Scale { pivot: self.pivot * width.max(height) as f32, separation: self.separation };
-        let (left, right) = links(a, b);
-        merge_with_links(scale, a, b, &left, &right, nms)
-    }
+    crate::short_fns!(
+        pub(crate) fn new(base: u32, mirrored: u32) -> Result<Self> => { for side in [base, mirrored] { config_error_if!(!(super::MIN_IMGSZ..=super::MAX_IMGSZ).contains(&side) || !side.is_multiple_of(32), "image views need sizes that are multiples of 32 in 32..=8192, got {side}"); } let (a, b) = (base as f32, mirrored as f32); Ok(Self { base, mirrored, pivot: 112. / (a * b).sqrt(), separation: (6. * (b - a) / (b + a)).clamp(-1., 1.), }) };
+        pub(crate) fn view_nms(nms: &NmsConfig) -> NmsConfig => { let mut view = nms.clone(); if !view.multi_label { view.conf = view.conf.min(0.10); if let Some(map) = &mut view.per_class_conf { for cutoff in map.values_mut() { *cutoff = cutoff.min(0.10); } } } view.max_det = nms.max_det.max(LIMIT); view } => "Reserve the matching window even with a small final limit. Let a\nlower-scoring second view support an otherwise confident prediction.";
+        pub(crate) fn reflect_input(self, x: Tensor) -> Result<Tensor> => { debug_assert_eq!(x.dims()[3], self.mirrored as usize); reflect_tensor_h(x) } => "Flip *after* letterboxing. With an odd padding difference, flipping the\noriginal RGB and unflipping the canvas would introduce a one-pixel shift.\nThe input is the fresh, private canvas of this view. CPU F32 can\nreverse whole rows in place. GPU and other dtypes stay on device.";
+        pub(crate) fn merge(self, a: &[Detection], b: &[Detection], [width, height]: [u32; 2], nms: &NmsConfig,) -> Vec<Detection> => { let scale = Scale { pivot: self.pivot * width.max(height) as f32, separation: self.separation }; let (left, right) = links(a, b); merge_with_links(scale, a, b, &left, &right, nms) } => "The two input lists have already undergone per-view NMS and score\ncalibration. They are sorted by decreasing score and clipped to the image.";
+    );
 }
 
 fn finish(mut out: Vec<Detection>, nms: &NmsConfig) -> Vec<Detection> {
@@ -324,26 +234,10 @@ fn finish(mut out: Vec<Detection>, nms: &NmsConfig) -> Vec<Detection> {
     out
 }
 
-/// Views match boxes per class, so two of them can each keep another class for one object.
-/// Each view alone already went through class-agnostic NMS. Repeat its rule on the merged list.
-fn suppress_across_classes(sorted: Vec<Detection>, nms: &NmsConfig) -> Vec<Detection> {
-    let boxes: Vec<_> = sorted.iter().map(|d| d.bbox).collect();
-    let keep = if nms.nms_kind == NmsKind::Diou {
-        diou_nms_sorted(&boxes, nms.iou, nms.max_det)
-    } else {
-        nms_sorted(&boxes, nms.iou, nms.max_det)
-    };
-    keep.into_iter().map(|i| sorted[i]).collect()
-}
-
-pub(super) fn for_each_pair(a: &[Detection], b: &[Detection], mut visit: impl FnMut(usize, usize)) {
-    let (left, right) = links(a, b);
-    for i in 0..a.len().min(LIMIT) {
-        if let Some(j) = reciprocal(&left, &right, i) {
-            visit(i, j);
-        }
-    }
-}
+crate::short_fns!(
+    fn suppress_across_classes(sorted: Vec<Detection>, nms: &NmsConfig) -> Vec<Detection> => { let boxes: Vec<_> = sorted.iter().map(|d| d.bbox).collect(); let keep = if nms.nms_kind == NmsKind::Diou { diou_nms_sorted(&boxes, nms.iou, nms.max_det) } else { nms_sorted(&boxes, nms.iou, nms.max_det) }; keep.into_iter().map(|i| sorted[i]).collect() } => "Views match boxes per class, so two of them can each keep another class for one object.\nEach view alone already went through class-agnostic NMS. Repeat its rule on the merged list.";
+    pub(super) fn for_each_pair(a: &[Detection], b: &[Detection], mut visit: impl FnMut(usize, usize)) => { let (left, right) = links(a, b); for i in 0..a.len().min(LIMIT) { if let Some(j) = reciprocal(&left, &right, i) { visit(i, j); } } };
+);
 
 #[derive(Clone, Copy, Default)]
 struct Link {
@@ -353,11 +247,9 @@ struct Link {
 
 impl Link {
     // Strict comparison gives equal affinities to the earlier candidate.
-    fn offer(&mut self, index: usize, strength: f32) {
-        if strength > self.strength {
-            *self = Self { index, strength };
-        }
-    }
+    crate::short_fns!(
+        fn offer(&mut self, index: usize, strength: f32) => if strength > self.strength { *self = Self { index, strength }; };
+    );
 }
 
 fn reciprocal(a: &[Link], b: &[Link], i: usize) -> Option<usize> {
@@ -404,14 +296,10 @@ struct Scale {
 impl Scale {
     // Positive favors the mirrored view. Swapping resolutions reverses
     // the preference. Equal resolutions reduce to a neutral vote.
-    fn preference(&self, length: f32) -> f32 {
-        self.separation * (self.pivot - length) / (self.pivot + length)
-    }
-
-    fn single(&self, d: &Detection, side: f32) -> Detection {
-        let share = 0.5 * (1. + side * self.preference(d.bbox.area().sqrt()));
-        Detection { score: share * d.score, ..*d }
-    }
+    crate::short_fns!(
+        fn preference(&self, length: f32) -> f32 => self.separation * (self.pivot - length) / (self.pivot + length);
+        fn single(&self, d: &Detection, side: f32) -> Detection => { let share = 0.5 * (1. + side * self.preference(d.bbox.area().sqrt())); Detection { score: share * d.score, ..*d } };
+    );
 
     fn combine(&self, a: &Detection, b: &Detection) -> Detection {
         let (x, y) = (&a.bbox, &b.bbox);

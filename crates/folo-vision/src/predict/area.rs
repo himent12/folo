@@ -30,18 +30,9 @@ pub(crate) fn area_canvas(w: u32, h: u32, side: u32) -> [u32; 2] {
 }
 
 impl Predictor {
-    /// Run the detector once, spending up to `imgsz²` pixels on a canvas chosen for this
-    /// aspect ratio. Always trims whole strides of padding. Set `refine_edges` to use
-    /// the same RGB refinement as [`Self::predict_refined_edges`].
-    pub fn predict_fit_area(&self, img: &Image, refine_edges: bool) -> Result<Prediction> {
-        let target = area_canvas(img.width, img.height, self.cfg.imgsz);
-        let mut out = if self.cfg.tta_hflip {
-            self.run_chunks_hflip(&[img.into()], true, target, refine_edges)?
-        } else {
-            self.run_chunks(&[img], true, target, None, false, refine_edges)?
-        };
-        Ok(out.pop().expect("one prediction"))
-    }
+    crate::short_fns!(
+        pub fn predict_fit_area(&self, img: &Image, refine_edges: bool) -> Result<Prediction> => { let target = area_canvas(img.width, img.height, self.cfg.imgsz); let mut out = if self.cfg.tta_hflip { self.run_chunks_hflip(&[img.into()], true, target, refine_edges)? } else { self.run_chunks(&[img], true, target, None, false, refine_edges)? }; Ok(out.pop().expect("one prediction")) } => "Run the detector once, spending up to `imgsz²` pixels on a canvas chosen for this\naspect ratio. Always trims whole strides of padding. Set `refine_edges` to use\nthe same RGB refinement as [`Self::predict_refined_edges`].";
+    );
 
     /// Batch version of [`Self::predict_fit_area`]. Different requested targets in one
     /// batch fall back to the nominal square. Trim only if all cropped shapes agree.

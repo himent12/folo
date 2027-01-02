@@ -32,29 +32,11 @@ fn make_adapter_conv(c_in: usize, c_out: usize, rng: &mut Rng) -> Result<Conv2d>
     Ok(conv)
 }
 
-pub(super) fn forward_adapter_conv(conv: &Conv2d, x: &Tensor) -> Result<Tensor> {
-    if x.dtype() != conv.weight.dtype() && folo_core::autocast_dtype().is_none() {
-        conv.forward(&x.to_dtype(conv.weight.dtype())?)
-    } else {
-        conv.forward(x)
-    }
-}
-
-fn make_adapter_triple(c_in: [usize; 3], c_out: [usize; 3], rng: &mut Rng) -> Result<[Conv2d; 3]> {
-    Ok([
-        make_adapter_conv(c_in[0], c_out[0], rng)?,
-        make_adapter_conv(c_in[1], c_out[1], rng)?,
-        make_adapter_conv(c_in[2], c_out[2], rng)?,
-    ])
-}
-
-fn forward_triple(convs: &[Conv2d; 3], feats: &[Tensor; 3]) -> Result<[Tensor; 3]> {
-    Ok([
-        forward_adapter_conv(&convs[0], &feats[0])?,
-        forward_adapter_conv(&convs[1], &feats[1])?,
-        forward_adapter_conv(&convs[2], &feats[2])?,
-    ])
-}
+crate::short_fns!(
+    pub(super) fn forward_adapter_conv(conv: &Conv2d, x: &Tensor) -> Result<Tensor> => if x.dtype() != conv.weight.dtype() && folo_core::autocast_dtype().is_none() { conv.forward(&x.to_dtype(conv.weight.dtype())?) } else { conv.forward(x) };
+    fn make_adapter_triple(c_in: [usize; 3], c_out: [usize; 3], rng: &mut Rng) -> Result<[Conv2d; 3]> => Ok([make_adapter_conv(c_in[0], c_out[0], rng)?, make_adapter_conv(c_in[1], c_out[1], rng)?, make_adapter_conv(c_in[2], c_out[2], rng)?,]);
+    fn forward_triple(convs: &[Conv2d; 3], feats: &[Tensor; 3]) -> Result<[Tensor; 3]> => Ok([forward_adapter_conv(&convs[0], &feats[0])?, forward_adapter_conv(&convs[1], &feats[1])?, forward_adapter_conv(&convs[2], &feats[2])?,]);
+);
 
 crate::pub_structs! {
     /// Training-only `1×1` Conv2d channel projection adapters for CWD neck distillation, cross-scale
@@ -113,48 +95,12 @@ impl DistillAdapters {
         Ok(Self { cwd, cross_box, cross_cls, vfm_p5: make(p5)?, vfm_p4: make(p4)?, vfm_p3: make(p3)? })
     }
 
-    /// Build optional `(student_channels, bank_channels)` projections in `[P3, P4, P5]` order.
-    pub fn from_seed_with_vfm_pyramid(
-        cwd_channels: Option<([usize; 3], [usize; 3])>,
-        cross_kd_widths: Option<((usize, usize), (usize, usize))>,
-        vfm: [Option<(usize, usize)>; 3],
-        seed: u64,
-    ) -> Result<Option<Self>> {
-        let mut rng = Rng::seed(seed ^ ADAPTER_SEED_SALT);
-        let ad = Self::new_with_vfm_pyramid(cwd_channels, cross_kd_widths, vfm, &mut rng)?;
-        Ok((!ad.is_empty()).then_some(ad))
-    }
-
-    fn project_vfm(conv: &Option<Conv2d>, x: &Tensor, level: &str) -> Result<Tensor> {
-        let Some(conv) = conv else {
-            return Err(Error::Invalid(format!(
-                "DistillAdapters::project_vfm_{level}: VFM {} adapter is not enabled",
-                level.to_ascii_uppercase()
-            )));
-        };
-        forward_adapter_conv(conv, x)
-    }
-
-    /// Project student `[P3, P4, P5]` neck features into teacher neck channel widths for [`super::cwd_loss`].
-    pub fn project_pyramid(&self, feats: &[Tensor; 3]) -> Result<[Tensor; 3]> {
-        let convs = self.cwd.as_ref().ok_or_else(|| {
-            Error::Invalid("DistillAdapters::project_pyramid: CWD adapters are not enabled".into())
-        })?;
-        forward_triple(convs, feats)
-    }
-
-    /// Project student [`CrossKdFeatures`] into teacher `(c_box, c_cls)` widths for cross-scale CrossKD.
-    pub fn project_cross_features(&self, feats: &CrossKdFeatures) -> Result<CrossKdFeatures> {
-        let box_feats = self
-            .cross_box
-            .as_ref()
-            .map_or_else(|| Ok(feats.box_feats.clone()), |c| forward_triple(c, &feats.box_feats))?;
-        let cls_feats = self
-            .cross_cls
-            .as_ref()
-            .map_or_else(|| Ok(feats.cls_feats.clone()), |c| forward_triple(c, &feats.cls_feats))?;
-        Ok(CrossKdFeatures { box_feats, cls_feats })
-    }
+    crate::short_fns!(
+        pub fn from_seed_with_vfm_pyramid(cwd_channels: Option<([usize; 3], [usize; 3])>, cross_kd_widths: Option<((usize, usize), (usize, usize))>, vfm: [Option<(usize, usize)>; 3], seed: u64,) -> Result<Option<Self>> => { let mut rng = Rng::seed(seed ^ ADAPTER_SEED_SALT); let ad = Self::new_with_vfm_pyramid(cwd_channels, cross_kd_widths, vfm, &mut rng)?; Ok((!ad.is_empty()).then_some(ad)) } => "Build optional `(student_channels, bank_channels)` projections in `[P3, P4, P5]` order.";
+        fn project_vfm(conv: &Option<Conv2d>, x: &Tensor, level: &str) -> Result<Tensor> => { let Some(conv) = conv else { return Err(Error::Invalid(format!("DistillAdapters::project_vfm_{level}: VFM {} adapter is not enabled", level.to_ascii_uppercase()))); }; forward_adapter_conv(conv, x) };
+        pub fn project_pyramid(&self, feats: &[Tensor; 3]) -> Result<[Tensor; 3]> => { let convs = self.cwd.as_ref().ok_or_else(|| { Error::Invalid("DistillAdapters::project_pyramid: CWD adapters are not enabled".into()) })?; forward_triple(convs, feats) } => "Project student `[P3, P4, P5]` neck features into teacher neck channel widths for [`super::cwd_loss`].";
+        pub fn project_cross_features(&self, feats: &CrossKdFeatures) -> Result<CrossKdFeatures> => { let box_feats = self.cross_box.as_ref().map_or_else(|| Ok(feats.box_feats.clone()), |c| forward_triple(c, &feats.box_feats))?; let cls_feats = self.cross_cls.as_ref().map_or_else(|| Ok(feats.cls_feats.clone()), |c| forward_triple(c, &feats.cls_feats))?; Ok(CrossKdFeatures { box_feats, cls_feats }) } => "Project student [`CrossKdFeatures`] into teacher `(c_box, c_cls)` widths for cross-scale CrossKD.";
+    );
 }
 
 impl Module for DistillAdapters {

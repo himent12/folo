@@ -26,27 +26,10 @@ struct DepthConfig {
 }
 
 impl FoloDepthModel {
-    /// The architecture's name, for example `folo-n-depth`.
-    pub fn arch(&self) -> String {
-        format!("{}-{TASK}", self.detector().arch())
-    }
-
-    /// The `.folo` metadata of this model (`folo.task = "depth"`).
-    pub fn metadata(&self) -> Result<CustomMetadata> {
-        let base = self.detector().metadata()?;
-        let config = DepthConfig {
-            family: FAMILY.into(),
-            spec: SPEC,
-            arch: self.detector().arch(),
-            detector: base.config,
-            imgsz: self.imgsz(),
-            range: self.range(),
-        };
-        let mut meta =
-            CustomMetadata::new(TaskKind::Other(TASK.into()), FileKind::Weights, self.arch(), config)?;
-        (meta.fused, meta.dtype) = (self.is_fused(), base.dtype);
-        Ok(meta)
-    }
+    crate::short_fns!(
+        pub fn arch(&self) -> String => format!("{}-{TASK}", self.detector().arch()) => "The architecture's name, for example `folo-n-depth`.";
+        pub fn metadata(&self) -> Result<CustomMetadata> => { let base = self.detector().metadata()?; let config = DepthConfig { family: FAMILY.into(), spec: SPEC, arch: self.detector().arch(), detector: base.config, imgsz: self.imgsz(), range: self.range(), }; let mut meta = CustomMetadata::new(TaskKind::Other(TASK.into()), FileKind::Weights, self.arch(), config)?; (meta.fused, meta.dtype) = (self.is_fused(), base.dtype); Ok(meta) } => "The `.folo` metadata of this model (`folo.task = \"depth\"`).";
+    );
 
     /// Reads a model. Fused files can be loaded for inference only.
     pub fn from_file(file: &FoloFile, purpose: Purpose) -> Result<Self> {

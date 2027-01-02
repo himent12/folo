@@ -102,11 +102,9 @@ pub(crate) fn validate_ranking(
 }
 
 impl PredictConfig {
-    /// Builder attaching a runtime Box-Edges coefficient table ([`LoadedEdgeTable`]).
-    pub fn with_edge_table(mut self, edge_table: Arc<LoadedEdgeTable>) -> Self {
-        self.edge_table = Some(edge_table);
-        self
-    }
+    crate::short_fns!(
+        pub fn with_edge_table(mut self, edge_table: Arc<LoadedEdgeTable>) -> Self => { self.edge_table = Some(edge_table); self } => "Builder attaching a runtime Box-Edges coefficient table ([`LoadedEdgeTable`]).";
+    );
 
     pub(crate) fn validate(&self) -> Result<()> {
         config_error_if!(
@@ -135,29 +133,10 @@ impl PredictConfig {
         validate_nms_rules(self.nms_kind, self.score, self.fusion)
     }
 
-    pub(super) fn edge_options(&self) -> crate::edges::EdgeRefineOptions<'_> {
-        crate::edges::EdgeRefineOptions {
-            max_area_frac: self.edge_max_area_frac,
-            table: self.edge_table.as_deref(),
-        }
-    }
-
-    pub(super) fn nms(&self) -> NmsConfig {
-        NmsConfig {
-            conf: self.conf,
-            iou: self.iou,
-            max_det: self.max_det,
-            classes: self.classes.clone(),
-            agnostic: self.agnostic,
-            fusion: self.fusion,
-            fusion_iou: self.fusion_iou,
-            score: self.score,
-            nms_kind: self.nms_kind,
-            iou_rank_blend: self.iou_rank_blend,
-            rank_table: self.rank_table.clone(),
-            ..NmsConfig::default()
-        }
-    }
+    crate::short_fns!(
+        pub(super) fn edge_options(&self) -> crate::edges::EdgeRefineOptions<'_> => crate::edges::EdgeRefineOptions { max_area_frac: self.edge_max_area_frac, table: self.edge_table.as_deref(), };
+        pub(super) fn nms(&self) -> NmsConfig => NmsConfig { conf: self.conf, iou: self.iou, max_det: self.max_det, classes: self.classes.clone(), agnostic: self.agnostic, fusion: self.fusion, fusion_iou: self.fusion_iou, score: self.score, nms_kind: self.nms_kind, iou_rank_blend: self.iou_rank_blend, rank_table: self.rank_table.clone(), ..NmsConfig::default() };
+    );
 }
 
 pub_structs! {
@@ -181,38 +160,16 @@ pub_structs! {
 }
 
 impl Timing {
-    /// A timing from its three parts (`total_ms` is their sum).
-    pub fn new(pre: f64, inf: f64, post: f64) -> Self {
-        Timing { preprocess_ms: pre, inference_ms: inf, postprocess_ms: post, total_ms: pre + inf + post }
-    }
-
-    /// Convert to `docs/API.md`'s [`folo_api::Timing`].
-    pub fn to_api(self) -> folo_api::Timing {
-        folo_api::Timing {
-            preprocess_ms: self.preprocess_ms,
-            inference_ms: self.inference_ms,
-            postprocess_ms: self.postprocess_ms,
-            total_ms: self.total_ms,
-        }
-    }
+    crate::short_fns!(
+        pub fn new(pre: f64, inf: f64, post: f64) -> Self => Timing { preprocess_ms: pre, inference_ms: inf, postprocess_ms: post, total_ms: pre + inf + post } => "A timing from its three parts (`total_ms` is their sum).";
+        pub fn to_api(self) -> folo_api::Timing => folo_api::Timing { preprocess_ms: self.preprocess_ms, inference_ms: self.inference_ms, postprocess_ms: self.postprocess_ms, total_ms: self.total_ms, } => "Convert to `docs/API.md`'s [`folo_api::Timing`].";
+    );
 }
 
 impl Prediction {
-    /// The detections as `docs/API.md` `ScoredBox`es, naming each class from `classes`.
-    pub fn scored_boxes(&self, classes: &[String]) -> Vec<folo_api::ScoredBox> {
-        self.detections
-            .iter()
-            .map(|d| folo_api::ScoredBox {
-                class: d.class,
-                name: classes.get(d.class as usize).cloned().unwrap_or_else(|| format!("class{}", d.class)),
-                score: d.score,
-                x1: d.bbox.x1,
-                y1: d.bbox.y1,
-                x2: d.bbox.x2,
-                y2: d.bbox.y2,
-            })
-            .collect()
-    }
+    crate::short_fns!(
+        pub fn scored_boxes(&self, classes: &[String]) -> Vec<folo_api::ScoredBox> => self.detections.iter().map(|d| folo_api::ScoredBox { class: d.class, name: classes.get(d.class as usize).cloned().unwrap_or_else(|| format!("class{}", d.class)), score: d.score, x1: d.bbox.x1, y1: d.bbox.y1, x2: d.bbox.x2, y2: d.bbox.y2, }).collect() => "The detections as `docs/API.md` `ScoredBox`es, naming each class from `classes`.";
+    );
 }
 
 /// The numeric precision a [`super::Predictor`] runs in (`docs/API.md` `precision`).
@@ -227,21 +184,10 @@ pub enum Precision {
 }
 
 impl Precision {
-    /// `"f32"` or `"f16"`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Precision::F32 => "f32",
-            Precision::F16 => "f16",
-        }
-    }
-
-    /// The tensor dtype of the weights and activations.
-    pub fn dtype(self) -> DType {
-        match self {
-            Precision::F32 => DType::F32,
-            Precision::F16 => DType::F16,
-        }
-    }
+    crate::short_fns!(
+        pub fn as_str(self) -> &'static str => match self { Precision::F32 => "f32", Precision::F16 => "f16", } => "`\"f32\"` or `\"f16\"`.";
+        pub fn dtype(self) -> DType => match self { Precision::F32 => DType::F32, Precision::F16 => DType::F16, } => "The tensor dtype of the weights and activations.";
+    );
 }
 
 impl std::fmt::Display for Precision {
@@ -253,21 +199,11 @@ impl std::fmt::Display for Precision {
 impl std::str::FromStr for Precision {
     type Err = Error;
 
-    fn from_str(s: &str) -> Result<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "f32" | "fp32" | "float32" => Ok(Precision::F32),
-            "f16" | "fp16" | "half" | "float16" => Ok(Precision::F16),
-            other => Err(Error::Config(format!("precision must be f32 or f16, got `{other}`"))),
-        }
-    }
+    crate::short_fns!(
+        fn from_str(s: &str) -> Result<Self> => match s.trim().to_ascii_lowercase().as_str() { "f32" | "fp32" | "float32" => Ok(Precision::F32), "f16" | "fp16" | "half" | "float16" => Ok(Precision::F16), other => Err(Error::Config(format!("precision must be f32 or f16, got `{other}`"))), };
+    );
 }
 
-/// Why f16 inference cannot run on `device` (so it falls back to f32), or `None` when it can.
-pub fn f16_unavailable(device: Device) -> Option<String> {
-    if device.is_cpu() {
-        return Some("f16 inference needs a GPU; running in f32 on the CPU".into());
-    }
-    (!folo_core::backend::computes_f16(device)).then(|| {
-        format!("{device} has no f16 compute (the adapter lacks shader-f16, or FOLO_GPU_NO_F16 is set); running in f32")
-    })
-}
+crate::short_fns!(
+    pub fn f16_unavailable(device: Device) -> Option<String> => { if device.is_cpu() { return Some("f16 inference needs a GPU; running in f32 on the CPU".into()); } (!folo_core::backend::computes_f16(device)).then(|| { format!("{device} has no f16 compute (the adapter lacks shader-f16, or FOLO_GPU_NO_F16 is set); running in f32") }) } => "Why f16 inference cannot run on `device` (so it falls back to f32), or `None` when it can.";
+);

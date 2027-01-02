@@ -31,41 +31,29 @@ const STAGE_NAMES: [&str; 4] = ["cnx_stage0", "cnx_stage1", "cnx_stage2", "cnx_s
 const DOWN_NAMES: [&str; 3] = ["cnx_down1", "cnx_down2", "cnx_down3"];
 const LATERAL_NAMES: [&str; 4] = ["cnx_p2", "cnx_p3", "cnx_p4", "cnx_p5"];
 
-/// Hierarchical ConvNeXt backbone with one `1×1` lateral per pyramid level.
-///
-/// The stage outputs pass through the LayerNorm that the pretrained network already applies to them (the one of the
-/// next downsampler, or the final norm) before they reach the laterals.
-///
-/// Child names under `backbone.`: `cnx_stem`, `cnx_down1..3`, `cnx_stage0..3.block{j}`, `cnx_norm`, `cnx_p2..5`.
-pub struct ConvNeXtBackbone {
-    /// Active widths and depths.
-    pub spec: ConvNeXtSpec,
-    /// `Conv(in_channels → dims[0], 4×4, s = 4)` followed by LayerNorm.
-    pub stem: PatchConv,
-    /// LayerNorm followed by `Conv(dims[k] → dims[k + 1], 2×2, s = 2)`.
-    pub downs: [PatchConv; 3],
-    /// The blocks of the four stages.
-    pub stages: [ModuleList<ConvNeXtBlock>; 4],
-    /// Final `LayerNorm(dims[3], eps = 1e-6)` on the stride-32 features.
-    pub norm: LayerNorm,
-    /// `Conv(dims[k] → out_channels[k], 1×1)` for P2, P3, P4 and P5.
-    pub laterals: [ConvBnAct; 4],
-    /// Output pyramid channels `[c_p2, c_p3, c_p4, c_p5]`.
-    pub out_channels: [usize; 4],
-    grad_checkpoint: bool,
+crate::pub_structs! {
+    /// Hierarchical ConvNeXt backbone with one `1×1` lateral per pyramid level.
+    ///
+    /// The stage outputs pass through the LayerNorm that the pretrained network already applies to them (the one of the
+    /// next downsampler, or the final norm) before they reach the laterals.
+    ///
+    /// Child names under `backbone.`: `cnx_stem`, `cnx_down1..3`, `cnx_stage0..3.block{j}`, `cnx_norm`, `cnx_p2..5`.
+    pub struct ConvNeXtBackbone {
+        pub spec: ConvNeXtSpec => "Active widths and depths.",
+        pub stem: PatchConv => "`Conv(in_channels → dims[0], 4×4, s = 4)` followed by LayerNorm.",
+        pub downs: [PatchConv; 3] => "LayerNorm followed by `Conv(dims[k] → dims[k + 1], 2×2, s = 2)`.",
+        pub stages: [ModuleList<ConvNeXtBlock>; 4] => "The blocks of the four stages.",
+        pub norm: LayerNorm => "Final `LayerNorm(dims[3], eps = 1e-6)` on the stride-32 features.",
+        pub laterals: [ConvBnAct; 4] => "`Conv(dims[k] → out_channels[k], 1×1)` for P2, P3, P4 and P5.",
+        pub out_channels: [usize; 4] => "Output pyramid channels `[c_p2, c_p3, c_p4, c_p5]`.",
+        grad_checkpoint: bool,
+    }
 }
 
 impl ConvNeXtBackbone {
-    /// Build a backbone from `spec` for `in_channels` image channels and the pyramid widths
-    /// `[c_p2, c_p3, c_p4, c_p5]`.
-    pub fn new(
-        spec: ConvNeXtSpec,
-        in_channels: usize,
-        out_channels: [usize; 4],
-        init: &mut Init,
-    ) -> Result<Self> {
-        Self::build(spec, in_channels, out_channels, &mut init.layers())
-    }
+    crate::short_fns!(
+        pub fn new(spec: ConvNeXtSpec, in_channels: usize, out_channels: [usize; 4], init: &mut Init,) -> Result<Self> => Self::build(spec, in_channels, out_channels, &mut init.layers()) => "Build a backbone from `spec` for `in_channels` image channels and the pyramid widths\n`[c_p2, c_p3, c_p4, c_p5]`.";
+    );
 
     pub(super) fn build(
         spec: ConvNeXtSpec,
@@ -100,15 +88,10 @@ impl ConvNeXtBackbone {
         })
     }
 
-    /// Enable or disable per-block activation (gradient) checkpointing during training.
-    pub fn set_grad_checkpoint(&mut self, on: bool) {
-        self.grad_checkpoint = on;
-    }
-
-    /// Whether per-block gradient checkpointing is enabled for training forwards.
-    pub fn grad_checkpoint(&self) -> bool {
-        self.grad_checkpoint
-    }
+    crate::short_fns!(
+        pub fn set_grad_checkpoint(&mut self, on: bool) => { self.grad_checkpoint = on; } => "Enable or disable per-block activation (gradient) checkpointing during training.";
+        pub fn grad_checkpoint(&self) -> bool => self.grad_checkpoint => "Whether per-block gradient checkpointing is enabled for training forwards.";
+    );
 
     /// Forward pass returning `(P2, P3, P4, P5, g_scene)` like [`super::BackboneV2`].
     pub fn forward_pyramid(&self, x: &Tensor) -> Result<(Tensor, Tensor, Tensor, Tensor, Tensor)> {
@@ -161,13 +144,9 @@ impl ConvNeXtBackbone {
 impl Module for ConvNeXtBackbone {
     fn visit_tensors(&self, _: &mut dyn FnMut(&str, &Tensor, TensorKind)) {}
 
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("cnx_stem", &self.stem);
-        DOWN_NAMES.iter().zip(&self.downs).for_each(|(n, m)| f(n, m));
-        STAGE_NAMES.iter().zip(&self.stages).for_each(|(n, m)| f(n, m));
-        f("cnx_norm", &self.norm);
-        LATERAL_NAMES.iter().zip(&self.laterals).for_each(|(n, m)| f(n, m));
-    }
+    crate::short_fns!(
+        fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) => { f("cnx_stem", &self.stem); DOWN_NAMES.iter().zip(&self.downs).for_each(|(n, m)| f(n, m)); STAGE_NAMES.iter().zip(&self.stages).for_each(|(n, m)| f(n, m)); f("cnx_norm", &self.norm); LATERAL_NAMES.iter().zip(&self.laterals).for_each(|(n, m)| f(n, m)); };
+    );
 }
 
 impl Fuse for ConvNeXtBackbone {

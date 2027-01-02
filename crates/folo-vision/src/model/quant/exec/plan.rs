@@ -31,54 +31,31 @@ pub(crate) enum GridOwner<'a> {
 }
 
 impl GridOwner<'_> {
-    #[inline]
-    pub(super) fn as_ref(&self) -> &BoundaryGrids {
-        match self {
-            GridOwner::Borrowed(bg) => bg,
-            GridOwner::Owned(arc) => arc,
-        }
+    crate::short_fns!(
+        #[inline] pub(super) fn as_ref(&self) -> &BoundaryGrids => match self { GridOwner::Borrowed(bg) => bg, GridOwner::Owned(arc) => arc, };
+    );
+}
+
+crate::short_fns!(
+    fn collect_stamp(m: &dyn Module, out: &mut Vec<(TensorId, u64)>) => { crate::model::each_tensor(m, &mut |t| out.push((t.id(), t.storage_version()))); };
+    fn stamp_matches(m: &dyn Module, stamp: &[(TensorId, u64)]) -> bool => { let (mut idx, mut ok) = (0usize, true); crate::model::each_tensor(m, &mut |t| { if ok { ok = stamp.get(idx).is_some_and(|&(id, ver)| t.id() == id && t.storage_version() == ver); idx += 1; } }); ok && idx == stamp.len() };
+);
+
+crate::pub_structs! {
+    /// A calibrated model's int8 plan. A conv's packed weights are kept with its weight tensor
+    /// ([`folo_core::Tensor::derived_f32`]) under a key of everything else they are made from: a write to the
+    /// weights drops them, even one that overlaps a forward, and the next forward packs them again.
+    pub struct Int8Plan {
+        pub(super) cal: Calibration,
+        has_f32_convs: bool => "Whether `cal.f32_convs` is non-empty (lets `wants_f32` skip HashMap lookups when empty).",
+        boundaries: HashMap<String, usize, FnvBuildHasher> => "Unified FNV-1a boundary table: maps boundary name to its slot in `boundary_list`.",
+        boundary_list: Vec<(String, BoundaryEntry)> => "Flat immutable table of `(name, BoundaryEntry)` indexed by per-step cached slot indices for O(1) lookups\nwithout re-hashing boundary strings on every steady-state forward pass.",
+        uniform_grids: RwLock<HashMap<String, Arc<BoundaryGrids>, FnvBuildHasher>> => "Lazily expanded per-boundary uniform grids for `version: 1` per-tensor calibrations.",
+        scratch: Mutex<Vec<ScratchPool>> => "Warm reusable C4 activation buffer pools shared across forward calls (one checked out per active forward).",
+        stats: Mutex<ScratchStats> => "Cumulative scratch pool stats across all checked-in forwards (for diagnostics and tests).",
+        invalidated: AtomicBool => "Set when the owning model's weights change and no longer match `cal.weights`.",
+        weight_stamp: Option<RwLock<Vec<(TensorId, u64)>>> => "Snapshot of `(TensorId, storage_version)` for every tensor of the owning model when `cal.weights` is\nrecorded, letting `active_int8` detect arbitrary weight replacements (including direct `ModelFile::load`,\n`state()` writes, or trait `Module::to_dtype` round-trips) in O(tensors) atomic reads.",
     }
-}
-
-fn collect_stamp(m: &dyn Module, out: &mut Vec<(TensorId, u64)>) {
-    crate::model::each_tensor(m, &mut |t| out.push((t.id(), t.storage_version())));
-}
-
-fn stamp_matches(m: &dyn Module, stamp: &[(TensorId, u64)]) -> bool {
-    let (mut idx, mut ok) = (0usize, true);
-    crate::model::each_tensor(m, &mut |t| {
-        if ok {
-            ok = stamp.get(idx).is_some_and(|&(id, ver)| t.id() == id && t.storage_version() == ver);
-            idx += 1;
-        }
-    });
-    ok && idx == stamp.len()
-}
-
-/// A calibrated model's int8 plan. A conv's packed weights are kept with its weight tensor
-/// ([`folo_core::Tensor::derived_f32`]) under a key of everything else they are made from: a write to the
-/// weights drops them, even one that overlaps a forward, and the next forward packs them again.
-pub struct Int8Plan {
-    pub(super) cal: Calibration,
-    /// Whether `cal.f32_convs` is non-empty (lets `wants_f32` skip HashMap lookups when empty).
-    has_f32_convs: bool,
-    /// Unified FNV-1a boundary table: maps boundary name to its slot in `boundary_list`.
-    boundaries: HashMap<String, usize, FnvBuildHasher>,
-    /// Flat immutable table of `(name, BoundaryEntry)` indexed by per-step cached slot indices for O(1) lookups
-    /// without re-hashing boundary strings on every steady-state forward pass.
-    boundary_list: Vec<(String, BoundaryEntry)>,
-    /// Lazily expanded per-boundary uniform grids for `version: 1` per-tensor calibrations.
-    uniform_grids: RwLock<HashMap<String, Arc<BoundaryGrids>, FnvBuildHasher>>,
-    /// Warm reusable C4 activation buffer pools shared across forward calls (one checked out per active forward).
-    scratch: Mutex<Vec<ScratchPool>>,
-    /// Cumulative scratch pool stats across all checked-in forwards (for diagnostics and tests).
-    stats: Mutex<ScratchStats>,
-    /// Set when the owning model's weights change and no longer match `cal.weights`.
-    invalidated: AtomicBool,
-    /// Snapshot of `(TensorId, storage_version)` for every tensor of the owning model when `cal.weights` is
-    /// recorded, letting `active_int8` detect arbitrary weight replacements (including direct `ModelFile::load`,
-    /// `state()` writes, or trait `Module::to_dtype` round-trips) in O(tensors) atomic reads.
-    weight_stamp: Option<RwLock<Vec<(TensorId, u64)>>>,
 }
 
 impl Int8Plan {
@@ -92,16 +69,9 @@ impl Int8Plan {
         pub(super) fn checkout_scratch(&self) -> ScratchPool => self.scratch.lock().ok().and_then(|mut v| v.pop()).unwrap_or_default() => "Checks out a warm [`ScratchPool`] or creates a fresh one.";
     }
 
-    /// The plan of `cal`, recording `module`'s current tensor `(id, storage_version)` stamp when `cal.weights`
-    /// is set so out-of-band weight writes invalidate a mismatched plan automatically.
-    pub(crate) fn new_for_module(cal: Calibration, module: &dyn Module) -> Self {
-        let stamp = cal.weights.is_some().then(|| {
-            let mut v = Vec::new();
-            collect_stamp(module, &mut v);
-            RwLock::new(v)
-        });
-        Self::new_inner(cal, stamp)
-    }
+    crate::short_fns!(
+        pub(crate) fn new_for_module(cal: Calibration, module: &dyn Module) -> Self => { let stamp = cal.weights.is_some().then(|| { let mut v = Vec::new(); collect_stamp(module, &mut v); RwLock::new(v) }); Self::new_inner(cal, stamp) } => "The plan of `cal`, recording `module`'s current tensor `(id, storage_version)` stamp when `cal.weights`\nis set so out-of-band weight writes invalidate a mismatched plan automatically.";
+    );
 
     fn new_inner(cal: Calibration, weight_stamp: Option<RwLock<Vec<(TensorId, u64)>>>) -> Self {
         let cap = cal.ranges.len().max(cal.f32_convs.len()) + 4;

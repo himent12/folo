@@ -30,37 +30,11 @@ pub(super) const STAGE_BATCH_MAX_BYTES: u64 = FEED_STAGE_MAX_BYTES as u64 / 2;
 /// + `1` in consumer / async remap = `4`, matching `folo-gpu`'s `STAGING_KEEP = 4` without pool churn).
 const FEED_STAGE_MAX_DEPTH: usize = 2;
 
-/// The size class of `folo-gpu`'s staging buffer for `bytes` bytes, without the unused bytes at its end.
-fn staging_class(bytes: usize) -> u64 {
-    let aligned = (bytes as u64).checked_next_multiple_of(4).map_or(u64::MAX, |n| n.max(4));
-    folo_gpu::pool::size_class(aligned)
-}
-
-/// Which `targets` (sizes in bytes, `None` for an absent one) fit in `budget` beside a batch's `pixels`, taken in
-/// order. One that does not fit leaves its room to the next.
-pub(super) fn targets_within<const N: usize>(
-    pixels: usize,
-    targets: [Option<usize>; N],
-    budget: u64,
-) -> [bool; N] {
-    let mut left = budget.saturating_sub(staging_class(pixels));
-    targets.map(|t| {
-        let rest = t.and_then(|bytes| left.checked_sub(staging_class(bytes)));
-        left = rest.unwrap_or(left);
-        rest.is_some()
-    })
-}
-
-/// Computes a bounded staging channel depth in `0..=FEED_STAGE_MAX_DEPTH` from the per-batch byte size,
-/// accounting for `folo-gpu`'s pool size-class rounding and the 2 live buffers outside the channel
-/// (1 blocked producer + 1 consumer/remap). Returns `0` (rendezvous) for oversized batches.
-pub(crate) fn stage_depth_for_bytes(batch_bytes: usize) -> usize {
-    if batch_bytes == 0 {
-        return FEED_STAGE_MAX_DEPTH;
-    }
-    let total_slots = (FEED_STAGE_MAX_BYTES as u64 / staging_class(batch_bytes)) as usize;
-    total_slots.saturating_sub(2).min(FEED_STAGE_MAX_DEPTH)
-}
+crate::short_fns!(
+    fn staging_class(bytes: usize) -> u64 => { let aligned = (bytes as u64).checked_next_multiple_of(4).map_or(u64::MAX, |n| n.max(4)); folo_gpu::pool::size_class(aligned) } => "The size class of `folo-gpu`'s staging buffer for `bytes` bytes, without the unused bytes at its end.";
+    pub(super) fn targets_within<const N: usize>(pixels: usize, targets: [Option<usize>; N], budget: u64,) -> [bool; N] => { let mut left = budget.saturating_sub(staging_class(pixels)); targets.map(|t| { let rest = t.and_then(|bytes| left.checked_sub(staging_class(bytes))); left = rest.unwrap_or(left); rest.is_some() }) } => "Which `targets` (sizes in bytes, `None` for an absent one) fit in `budget` beside a batch's `pixels`, taken in\norder. One that does not fit leaves its room to the next.";
+    pub(crate) fn stage_depth_for_bytes(batch_bytes: usize) -> usize => { if batch_bytes == 0 { return FEED_STAGE_MAX_DEPTH; } let total_slots = (FEED_STAGE_MAX_BYTES as u64 / staging_class(batch_bytes)) as usize; total_slots.saturating_sub(2).min(FEED_STAGE_MAX_DEPTH) } => "Computes a bounded staging channel depth in `0..=FEED_STAGE_MAX_DEPTH` from the per-batch byte size,\naccounting for `folo-gpu`'s pool size-class rounding and the 2 live buffers outside the channel\n(1 blocked producer + 1 consumer/remap). Returns `0` (rendezvous) for oversized batches.";
+);
 
 /// One epoch's batches, staged ahead on a thread, each with what `prepare` returned for it. Dropping it stops the
 /// thread (and the loader).
@@ -123,18 +97,9 @@ impl<X: Send + 'static> Feeder<X> {
 impl<X> Iterator for Feeder<X> {
     type Item = Result<(Batch, Staged, X)>;
 
-    fn next(&mut self) -> Option<Self::Item> {
-        match self.rx.as_ref()?.recv() {
-            Ok(item) => Some(item),
-            Err(_) => {
-                self.rx = None;
-                match self.thread.take()?.join() {
-                    Ok(()) => None,
-                    Err(_) => Some(Err(Error::Failed("batch feeder thread panicked".into()))),
-                }
-            }
-        }
-    }
+    crate::short_fns!(
+        fn next(&mut self) -> Option<Self::Item> => match self.rx.as_ref()?.recv() { Ok(item) => Some(item), Err(_) => { self.rx = None; match self.thread.take()?.join() { Ok(()) => None, Err(_) => Some(Err(Error::Failed("batch feeder thread panicked".into()))), } } };
+    );
 }
 
 impl<X> Drop for Feeder<X> {
@@ -212,19 +177,9 @@ pub(crate) fn prepared_batches(
     })
 }
 
-/// Upload a batch (from a pre-staged GPU buffer if present, else via `batch_tensor`) as `dtype`.
-pub(crate) fn load_batch_tensor(
-    ctx: Option<&GpuContext>,
-    device: Device,
-    batch: &mut Batch,
-    staged: Option<Staged>,
-    dtype: DType,
-) -> Result<Tensor> {
-    match (ctx, staged) {
-        (Some(c), Some(st)) => staged_tensor_as(c, device, &st, batch.shape, dtype),
-        _ => crate::val::batch_tensor(batch, device, dtype),
-    }
-}
+crate::short_fns!(
+    pub(crate) fn load_batch_tensor(ctx: Option<&GpuContext>, device: Device, batch: &mut Batch, staged: Option<Staged>, dtype: DType,) -> Result<Tensor> => match (ctx, staged) { (Some(c), Some(st)) => staged_tensor_as(c, device, &st, batch.shape, dtype), _ => crate::val::batch_tensor(batch, device, dtype), } => "Upload a batch (from a pre-staged GPU buffer if present, else via `batch_tensor`) as `dtype`.";
+);
 
 #[cfg(test)]
 mod tests {
@@ -232,14 +187,10 @@ mod tests {
     use folo_data::synthetic::{SyntheticConfig, SyntheticDataset};
     use folo_data::{DataLoader, LoaderConfig, Split};
 
-    fn test_gpu_ctx() -> Option<GpuContext> {
-        let ctx = GpuContext::new().ok()?;
-        (ctx.summary().device_type != "Cpu" || std::env::var("FOLO_GPU_TEST_SOFTWARE").is_ok()).then_some(ctx)
-    }
-
-    fn padded(bytes: usize) -> u64 {
-        folo_gpu::context::staging_size(bytes as u64, u64::MAX)
-    }
+    crate::short_fns!(
+        fn test_gpu_ctx() -> Option<GpuContext> => { let ctx = GpuContext::new().ok()?; (ctx.summary().device_type != "Cpu" || std::env::var("FOLO_GPU_TEST_SOFTWARE").is_ok()).then_some(ctx) };
+        fn padded(bytes: usize) -> u64 => folo_gpu::context::staging_size(bytes as u64, u64::MAX);
+    );
 
     #[test]
     fn feeder_reports_a_lost_device() {

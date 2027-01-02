@@ -37,20 +37,16 @@ struct Cand {
 /// Per-side precisions ([`crate::decode::side_precision`]) by source index for [`BoxFusion::Dfl`] / [`BoxFusion::Sebf`].
 pub type Precisions<'a> = Option<&'a [[f32; 4]]>;
 
-/// Optional per-source DFL and anchor metadata passed to post-processing, indexed by source position.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct DflInputs<'a> {
-    /// Per-side DFL precisions ([`crate::decode::side_precision`]) for [`BoxFusion::Dfl`] / [`BoxFusion::Sebf`].
-    pub precision: Precisions<'a>,
-    /// Scale-free per-side DFL bin precisions ([`crate::decode::bin_precision`]) for [`ScoreRule::DflConsensus`].
-    pub bin_precision: Precisions<'a>,
-    /// Mean 4-side DFL Shannon entropy in nats ([`crate::decode::dfl_entropy`]).
-    pub entropy: Option<&'a [f32]>,
-    /// Anchor stride in input pixels for cross-scale consensus.
-    pub strides: Option<&'a [f32]>,
-    /// Optional raw localization-quality logits (`iou_raw`, pre-sigmoid) for post-rescoring
-    /// IoU logit calibration ([`NmsConfig::iou_rank_blend`]).
-    pub iou_logits: Option<&'a [f32]>,
+crate::pub_structs! {
+    /// Optional per-source DFL and anchor metadata passed to post-processing, indexed by source position.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct DflInputs<'a> {
+        pub precision: Precisions<'a> => "Per-side DFL precisions ([`crate::decode::side_precision`]) for [`BoxFusion::Dfl`] / [`BoxFusion::Sebf`].",
+        pub bin_precision: Precisions<'a> => "Scale-free per-side DFL bin precisions ([`crate::decode::bin_precision`]) for [`ScoreRule::DflConsensus`].",
+        pub entropy: Option<&'a [f32]> => "Mean 4-side DFL Shannon entropy in nats ([`crate::decode::dfl_entropy`]).",
+        pub strides: Option<&'a [f32]> => "Anchor stride in input pixels for cross-scale consensus.",
+        pub iou_logits: Option<&'a [f32]> => "Optional raw localization-quality logits (`iou_raw`, pre-sigmoid) for post-rescoring\nIoU logit calibration ([`NmsConfig::iou_rank_blend`]).",
+    }
 }
 
 impl DflInputs<'_> {
@@ -63,13 +59,9 @@ impl DflInputs<'_> {
     }
 }
 
-fn self_owners(len: usize, kept: &[usize]) -> Vec<u32> {
-    let mut own = vec![u32::MAX; len];
-    for (kp, &k) in kept.iter().enumerate() {
-        own[k] = kp as u32;
-    }
-    own
-}
+crate::short_fns!(
+    fn self_owners(len: usize, kept: &[usize]) -> Vec<u32> => { let mut own = vec![u32::MAX; len]; for (kp, &k) in kept.iter().enumerate() { own[k] = kp as u32; } own };
+);
 
 fn class_local_diou_owners(
     kept: &[usize],
@@ -329,25 +321,11 @@ fn finish(
     dets
 }
 
-pub(crate) fn class_allowed(cfg: &NmsConfig, c: u32) -> bool {
-    cfg.classes.as_ref().is_none_or(|cs| cs.contains(&c))
-}
-
-fn cand_allowed(cfg: &NmsConfig, score: f32, class: u32) -> bool {
-    cfg.score_passes(score, cfg.candidate_conf_for_class(class)) && class_allowed(cfg, class)
-}
-
-/// Apply confidence/class filter, candidate cap and batched NMS to a list of detections.
-pub fn nms_detections(dets: &[Detection], cfg: &NmsConfig) -> Vec<Detection> {
-    assert!(dets.len() <= u32::MAX as usize, "nms_detections: too many detections");
-    let cands = dets
-        .iter()
-        .enumerate()
-        .filter(|(_, d)| cand_allowed(cfg, d.score, d.class))
-        .map(|(i, d)| Cand { score: d.score, idx: i as u32, class: d.class })
-        .collect();
-    finish(cands, cfg, |i| dets[i as usize].bbox, DflInputs::default())
-}
+crate::short_fns!(
+    pub(crate) fn class_allowed(cfg: &NmsConfig, c: u32) -> bool => cfg.classes.as_ref().is_none_or(|cs| cs.contains(&c));
+    fn cand_allowed(cfg: &NmsConfig, score: f32, class: u32) -> bool => cfg.score_passes(score, cfg.candidate_conf_for_class(class)) && class_allowed(cfg, class);
+    pub fn nms_detections(dets: &[Detection], cfg: &NmsConfig) -> Vec<Detection> => { assert!(dets.len() <= u32::MAX as usize, "nms_detections: too many detections"); let cands = dets.iter().enumerate().filter(|(_, d)| cand_allowed(cfg, d.score, d.class)).map(|(i, d)| Cand { score: d.score, idx: i as u32, class: d.class }).collect(); finish(cands, cfg, |i| dets[i as usize].bbox, DflInputs::default()) } => "Apply confidence/class filter, candidate cap and batched NMS to a list of detections.";
+);
 
 macro_rules! dfl_wrappers {
     (
@@ -480,48 +458,12 @@ pub(crate) fn nms_sorted_pairs(
     finish(cands, cfg, bbox_of, dfl)
 }
 
-/// Highest score, ignoring NaN, and negative infinity without any. Lane-wise maxima, because a plain float reduction
-/// does not vectorise.
-#[inline]
-fn highest(scores: &[f32]) -> f32 {
-    let max = |a: f32, b: f32| if b > a { b } else { a };
-    let (groups, tail) = scores.as_chunks::<8>();
-    let mut lanes = [f32::NEG_INFINITY; 8];
-    for group in groups {
-        for (lane, &s) in lanes.iter_mut().zip(group) {
-            *lane = max(*lane, s);
-        }
-    }
-    lanes.iter().chain(tail).fold(f32::NEG_INFINITY, |m, &s| max(m, s))
-}
-
-/// Position of the first score equal to `value`, or the length without one.
-#[inline]
-fn first_equal(scores: &[f32], value: f32) -> usize {
-    let (groups, _) = scores.as_chunks::<16>();
-    let skip = groups.iter().take_while(|g| !g.iter().fold(false, |hit, &s| hit | (s == value))).count() * 16;
-    skip + scores[skip..].iter().take_while(|&&s| s != value).count()
-}
-
-/// The first class with the highest score of a row. `None` when no score reaches `floor`, as in nearly every row of a
-/// dense output, or when the row starts with NaN, which no later score replaces.
-#[inline]
-fn best_class(row: &[f32], floor: f32) -> Option<(usize, f32)> {
-    let best = highest(row);
-    (best >= floor && row.first().is_some_and(|s| !s.is_nan())).then(|| {
-        let c = first_equal(row, best);
-        (c, row[c])
-    })
-}
-
-/// Whether any score reaches `floor`. Nearly every row of a dense output holds no candidate, and this is all the
-/// extraction does for such a row. Each group is reduced without an early exit so that the loop vectorises.
-#[inline]
-fn any_reaches(scores: &[f32], floor: f32) -> bool {
-    let (groups, tail) = scores.as_chunks::<16>();
-    groups.iter().any(|g| g.iter().fold(false, |hit, &s| hit | (s >= floor)))
-        || tail.iter().any(|&s| s >= floor)
-}
+crate::short_fns!(
+    #[inline] fn highest(scores: &[f32]) -> f32 => { let max = |a: f32, b: f32| if b > a { b } else { a }; let (groups, tail) = scores.as_chunks::<8>(); let mut lanes = [f32::NEG_INFINITY; 8]; for group in groups { for (lane, &s) in lanes.iter_mut().zip(group) { *lane = max(*lane, s); } } lanes.iter().chain(tail).fold(f32::NEG_INFINITY, |m, &s| max(m, s)) } => "Highest score, ignoring NaN, and negative infinity without any. Lane-wise maxima, because a plain float reduction\ndoes not vectorise.";
+    #[inline] fn first_equal(scores: &[f32], value: f32) -> usize => { let (groups, _) = scores.as_chunks::<16>(); let skip = groups.iter().take_while(|g| !g.iter().fold(false, |hit, &s| hit | (s == value))).count() * 16; skip + scores[skip..].iter().take_while(|&&s| s != value).count() } => "Position of the first score equal to `value`, or the length without one.";
+    #[inline] fn best_class(row: &[f32], floor: f32) -> Option<(usize, f32)> => { let best = highest(row); (best >= floor && row.first().is_some_and(|s| !s.is_nan())).then(|| { let c = first_equal(row, best); (c, row[c]) }) } => "The first class with the highest score of a row. `None` when no score reaches `floor`, as in nearly every row of a\ndense output, or when the row starts with NaN, which no later score replaces.";
+    #[inline] fn any_reaches(scores: &[f32], floor: f32) -> bool => { let (groups, tail) = scores.as_chunks::<16>(); groups.iter().any(|g| g.iter().fold(false, |hit, &s| hit | (s >= floor))) || tail.iter().any(|&s| s >= floor) } => "Whether any score reaches `floor`. Nearly every row of a dense output holds no candidate, and this is all the\nextraction does for such a row. Each group is reduced without an early exit so that the loop vectorises.";
+);
 
 fn extract_candidates(
     data: &[f32],
@@ -585,17 +527,15 @@ fn extract_candidates(
     }
 }
 
-/// An anchor's best class above the confidence threshold, with its decoded box.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Candidate {
-    /// Anchor index.
-    pub anchor: u32,
-    /// Its best class (first maximum).
-    pub class: u32,
-    /// That class's score.
-    pub score: f32,
-    /// The decoded box, `xyxy`.
-    pub bbox: Xyxy,
+crate::pub_structs! {
+    /// An anchor's best class above the confidence threshold, with its decoded box.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct Candidate {
+        pub anchor: u32 => "Anchor index.",
+        pub class: u32 => "Its best class (first maximum).",
+        pub score: f32 => "That class's score.",
+        pub bbox: Xyxy => "The decoded box, `xyxy`.",
+    }
 }
 
 dfl_wrappers! {
@@ -634,20 +574,9 @@ dfl_wrappers! {
     tail(num_classes: usize, cfg: &NmsConfig, mode: HeadMode);
 }
 
-/// [`postprocess`] accepting all optional per-anchor [`DflInputs`] (`[A]`, unused by `o2o`).
-pub fn postprocess_with_inputs(
-    boxes: &[Xyxy],
-    scores: &[f32],
-    dfl: DflInputs<'_>,
-    num_classes: usize,
-    cfg: &NmsConfig,
-    mode: HeadMode,
-) -> Vec<Detection> {
-    match mode {
-        HeadMode::O2m => non_max_suppression_with_inputs(boxes, scores, dfl, num_classes, cfg),
-        HeadMode::O2o => topk_detections(boxes, scores, num_classes, cfg),
-    }
-}
+crate::short_fns!(
+    pub fn postprocess_with_inputs(boxes: &[Xyxy], scores: &[f32], dfl: DflInputs<'_>, num_classes: usize, cfg: &NmsConfig, mode: HeadMode,) -> Vec<Detection> => match mode { HeadMode::O2m => non_max_suppression_with_inputs(boxes, scores, dfl, num_classes, cfg), HeadMode::O2o => topk_detections(boxes, scores, num_classes, cfg), } => "[`postprocess`] accepting all optional per-anchor [`DflInputs`] (`[A]`, unused by `o2o`).";
+);
 
 #[cfg(test)]
 mod tests;

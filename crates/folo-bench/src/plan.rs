@@ -55,37 +55,12 @@ const fn axis_meta(axis: BenchAxis) -> (&'static str, &'static str) {
     }
 }
 
-/// The display name of an axis, e.g. `Self-labeling`.
-pub fn axis_name(axis: BenchAxis) -> &'static str {
-    axis_meta(axis).0
-}
-
-/// What an axis measures, in a sentence (docs/BENCH.md, *The score*).
-pub fn axis_description(axis: BenchAxis) -> &'static str {
-    axis_meta(axis).1
-}
-
-/// The plan of a benchmark that names none: every condition at severities 1, 3 and 5, weight 1.
-pub fn default_plan() -> BenchPlan {
-    BenchPlan {
-        conditions: Condition::ALL
-            .iter()
-            .map(|c| BenchPlanCondition {
-                condition: c.id().to_string(),
-                severities: DEFAULT_SEVERITIES.to_vec(),
-                weight: 1.0,
-                why: None,
-            })
-            .collect(),
-        rationale: None,
-        designed_by: None,
-    }
-}
-
-/// Trimmed text, `None` when empty.
-fn text(s: &Option<String>) -> Option<String> {
-    s.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
-}
+crate::short_fns!(
+    pub fn axis_name(axis: BenchAxis) -> &'static str => axis_meta(axis).0 => "The display name of an axis, e.g. `Self-labeling`.";
+    pub fn axis_description(axis: BenchAxis) -> &'static str => axis_meta(axis).1 => "What an axis measures, in a sentence (docs/BENCH.md, *The score*).";
+    pub fn default_plan() -> BenchPlan => BenchPlan { conditions: Condition::ALL.iter().map(|c| BenchPlanCondition { condition: c.id().to_string(), severities: DEFAULT_SEVERITIES.to_vec(), weight: 1.0, why: None, }).collect(), rationale: None, designed_by: None, } => "The plan of a benchmark that names none: every condition at severities 1, 3 and 5, weight 1.";
+    fn text(s: &Option<String>) -> Option<String> => s.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string) => "Trimmed text, `None` when empty.";
+);
 
 /// Checks a plan and returns it normalised (`why` and `rationale` trimmed, empty ones `None`; everything else as
 /// given). Valid when every condition is in the catalog and named at most once, its severities are 1 to 5
@@ -124,28 +99,19 @@ pub fn check_plan(plan: &BenchPlan) -> Result<BenchPlan, String> {
     Ok(BenchPlan { conditions, rationale: text(&plan.rationale), designed_by: plan.designed_by.clone() })
 }
 
-/// Every `(condition, severity)` a plan runs, in plan order (conditions as listed, severities as listed).
-/// Conditions not in the catalog are skipped; pass a plan that passed [`check_plan`].
-pub fn variants(plan: &BenchPlan) -> Vec<(Condition, u8)> {
-    plan.conditions
-        .iter()
-        .filter_map(|pc| Condition::parse(&pc.condition).map(|c| (c, pc)))
-        .flat_map(|(c, pc)| pc.severities.iter().map(move |&s| (c, s)))
-        .collect()
-}
+crate::short_fns!(
+    pub fn variants(plan: &BenchPlan) -> Vec<(Condition, u8)> => plan.conditions.iter().filter_map(|pc| Condition::parse(&pc.condition).map(|c| (c, pc))).flat_map(|(c, pc)| pc.severities.iter().map(move |&s| (c, s))).collect() => "Every `(condition, severity)` a plan runs, in plan order (conditions as listed, severities as listed).\nConditions not in the catalog are skipped; pass a plan that passed [`check_plan`].";
+);
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use folo_api::{BenchDesigner, LabelAgentId};
 
-    fn pc(condition: &str, severities: &[u8], weight: f32) -> BenchPlanCondition {
-        BenchPlanCondition { condition: condition.into(), severities: severities.to_vec(), weight, why: None }
-    }
-
-    fn plan(conditions: Vec<BenchPlanCondition>) -> BenchPlan {
-        BenchPlan { conditions, rationale: None, designed_by: None }
-    }
+    crate::short_fns!(
+        fn pc(condition: &str, severities: &[u8], weight: f32) -> BenchPlanCondition => BenchPlanCondition { condition: condition.into(), severities: severities.to_vec(), weight, why: None };
+        fn plan(conditions: Vec<BenchPlanCondition>) -> BenchPlan => BenchPlan { conditions, rationale: None, designed_by: None };
+    );
 
     #[test]
     fn default_plan_is_valid_and_runs_36_variants() {

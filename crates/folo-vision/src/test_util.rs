@@ -17,49 +17,13 @@ use crate::metrics::Truth;
 use crate::model::v2::{FoloV2Config, FoloV2Model};
 use crate::nms::{Detection, NmsConfig};
 
-/// Copy any CPU/GPU `F32`/`F16` tensor to a host `Vec<f32>`.
-pub(crate) fn f32v(t: &Tensor) -> Vec<f32> {
-    let t = if t.dtype() == DType::F32 { t.clone() } else { t.to_dtype(DType::F32).unwrap() };
-    let t = if t.device().is_cpu() { t } else { t.to_device(Device::Cpu).unwrap() };
-    t.to_vec::<f32>().unwrap()
-}
-
-/// Maximum absolute difference between two equal-length finite slices (panics on non-finite values).
-#[track_caller]
-pub(crate) fn max_abs_diff(x: &[f32], y: &[f32]) -> f32 {
-    assert_eq!(x.len(), y.len());
-    assert!(x.iter().chain(y).all(|v| v.is_finite()), "non-finite value");
-    x.iter().zip(y).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max)
-}
-
-/// Check equal lengths, finite values and the requested absolute tolerance.
-#[track_caller]
-pub(crate) fn assert_slice_close(got: &[f32], want: &[f32], tol: f32, tag: &str) {
-    assert_eq!(got.len(), want.len(), "{tag}: length mismatch {} != {}", got.len(), want.len());
-    for (i, (&a, &b)) in got.iter().zip(want).enumerate() {
-        assert!(a.is_finite() && b.is_finite() && (a - b).abs() < tol, "{tag}[{i}]: {a} vs {b} (tol={tol})");
-    }
-}
-
-/// Read both tensors as f32 and compare every element within tolerance.
-#[track_caller]
-pub(crate) fn assert_tensors_close(got: &Tensor, want: &Tensor, tol: f32, tag: &str) {
-    assert_eq!(got.dims(), want.dims(), "{tag}: shape mismatch");
-    assert_slice_close(&f32v(got), &f32v(want), tol, tag);
-}
-
-/// Require a finite gradient of sufficient magnitude for each parameter.
-#[track_caller]
-pub(crate) fn assert_all_params_finite_nonzero(m: &dyn Module, grads: &Grads, min_abs: f32) {
-    for (name, p) in m.named_parameters() {
-        let g = grads.get(&p).unwrap_or_else(|| panic!("missing grad for {name}"));
-        let vals = f32v(g);
-        assert!(
-            vals.iter().all(|v| v.is_finite()) && vals.iter().any(|v| v.abs() > min_abs),
-            "non-finite or zero grad on {name}"
-        );
-    }
-}
+crate::short_fns!(
+    pub(crate) fn f32v(t: &Tensor) -> Vec<f32> => { let t = if t.dtype() == DType::F32 { t.clone() } else { t.to_dtype(DType::F32).unwrap() }; let t = if t.device().is_cpu() { t } else { t.to_device(Device::Cpu).unwrap() }; t.to_vec::<f32>().unwrap() } => "Copy any CPU/GPU `F32`/`F16` tensor to a host `Vec<f32>`.";
+    #[track_caller] pub(crate) fn max_abs_diff(x: &[f32], y: &[f32]) -> f32 => { assert_eq!(x.len(), y.len()); assert!(x.iter().chain(y).all(|v| v.is_finite()), "non-finite value"); x.iter().zip(y).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max) } => "Maximum absolute difference between two equal-length finite slices (panics on non-finite values).";
+    #[track_caller] pub(crate) fn assert_slice_close(got: &[f32], want: &[f32], tol: f32, tag: &str) => { assert_eq!(got.len(), want.len(), "{tag}: length mismatch {} != {}", got.len(), want.len()); for (i, (&a, &b)) in got.iter().zip(want).enumerate() { assert!(a.is_finite() && b.is_finite() && (a - b).abs() < tol, "{tag}[{i}]: {a} vs {b} (tol={tol})"); } } => "Check equal lengths, finite values and the requested absolute tolerance.";
+    #[track_caller] pub(crate) fn assert_tensors_close(got: &Tensor, want: &Tensor, tol: f32, tag: &str) => { assert_eq!(got.dims(), want.dims(), "{tag}: shape mismatch"); assert_slice_close(&f32v(got), &f32v(want), tol, tag); } => "Read both tensors as f32 and compare every element within tolerance.";
+    #[track_caller] pub(crate) fn assert_all_params_finite_nonzero(m: &dyn Module, grads: &Grads, min_abs: f32) => for (name, p) in m.named_parameters() { let g = grads.get(&p).unwrap_or_else(|| panic!("missing grad for {name}")); let vals = f32v(g); assert!(vals.iter().all(|v| v.is_finite()) && vals.iter().any(|v| v.abs() > min_abs), "non-finite or zero grad on {name}"); } => "Require a finite gradient of sufficient magnitude for each parameter.";
+);
 
 /// Compare the autograd gradient of every parameter of `m` with central finite differences of `f`, which must run `m`.
 ///
@@ -128,42 +92,12 @@ crate::short_fns! {
     pub(crate) fn test_rank_table<const F: usize>(shift: f32) -> crate::fusion::RankTable<F> => crate::fusion::RankTable { center: [0.0; F], gain: [1.0; F], bias: [0.0; 12], output: [0.0; 12], linear: [0.0; F], shift, input: [[0.0; 12]; F] } => "Zero-weight unit-gain `RankTable<F>` with the given `shift`, for unit tests.";
 }
 
-/// Fill the linear weights and bias using their separate bounds.
-pub(crate) fn randomize_linear(lin: &Linear, w_bound: f32, b_bound: f32, rng: &mut Rng) {
-    copy_uniform(&lin.weight, -w_bound, w_bound, rng);
-    if let Some(b) = &lin.bias {
-        copy_uniform(b, -b_bound, b_bound, rng);
-    }
-}
-
-/// Copy matching named tensors between test modules.
-pub(crate) fn copy_matching_state(src: &dyn Module, dst: &dyn Module) {
-    let _g = no_grad();
-    let map: HashMap<String, Tensor> = src.named_tensors().into_iter().map(|t| (t.name, t.tensor)).collect();
-    for t in dst.named_tensors() {
-        if let Some(s) = map.get(&t.name) {
-            t.tensor.copy_from(s).unwrap();
-        }
-    }
-}
-
-/// Return `(Device, GpuContext)` when a non-CPU hardware GPU adapter is available.
-pub(crate) fn hardware_gpu() -> Option<(Device, folo_gpu::GpuContext)> {
-    let ctx = folo_gpu::GpuContext::shared().ok()?;
-    if ctx.summary().device_type == "Cpu" {
-        return None;
-    }
-    Some((folo_gpu::init().ok()?, ctx))
-}
-
-/// Use a software adapter for parity tests only when explicitly requested.
-pub(crate) fn test_gpu_context() -> Option<(Device, folo_gpu::GpuContext)> {
-    let ctx = folo_gpu::GpuContext::shared().ok()?;
-    if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
-        return None;
-    }
-    Some((folo_gpu::init().ok()?, ctx))
-}
+crate::short_fns!(
+    pub(crate) fn randomize_linear(lin: &Linear, w_bound: f32, b_bound: f32, rng: &mut Rng) => { copy_uniform(&lin.weight, -w_bound, w_bound, rng); if let Some(b) = &lin.bias { copy_uniform(b, -b_bound, b_bound, rng); } } => "Fill the linear weights and bias using their separate bounds.";
+    pub(crate) fn copy_matching_state(src: &dyn Module, dst: &dyn Module) => { let _g = no_grad(); let map: HashMap<String, Tensor> = src.named_tensors().into_iter().map(|t| (t.name, t.tensor)).collect(); for t in dst.named_tensors() { if let Some(s) = map.get(&t.name) { t.tensor.copy_from(s).unwrap(); } } } => "Copy matching named tensors between test modules.";
+    pub(crate) fn hardware_gpu() -> Option<(Device, folo_gpu::GpuContext)> => { let ctx = folo_gpu::GpuContext::shared().ok()?; if ctx.summary().device_type == "Cpu" { return None; } Some((folo_gpu::init().ok()?, ctx)) } => "Return `(Device, GpuContext)` when a non-CPU hardware GPU adapter is available.";
+    pub(crate) fn test_gpu_context() -> Option<(Device, folo_gpu::GpuContext)> => { let ctx = folo_gpu::GpuContext::shared().ok()?; if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() { return None; } Some((folo_gpu::init().ok()?, ctx)) } => "Use a software adapter for parity tests only when explicitly requested.";
+);
 
 /// The context behind [`private_gpu_context`], lent to one test until this drops, which also frees its cached
 /// buffers.
@@ -201,17 +135,9 @@ pub(crate) fn private_gpu_context() -> Option<(Device, PrivateGpu)> {
     Some((dev, PrivateGpu { ctx: ctx.clone()?, _turn: turn }))
 }
 
-/// Set the IoU prediction bias used by the v2 test heads.
-pub(crate) fn set_v2_iou_bias(m: &FoloV2Model, val: f32) {
-    let _g = no_grad();
-    for lv in &m.head.levels {
-        if let Some(iou_out) = &lv.box_branch.iou_out
-            && let Some(bias) = &iou_out.bias
-        {
-            bias.copy_from(&Tensor::from_vec(vec![val], [1]).unwrap()).unwrap();
-        }
-    }
-}
+crate::short_fns!(
+    pub(crate) fn set_v2_iou_bias(m: &FoloV2Model, val: f32) => { let _g = no_grad(); for lv in &m.head.levels { if let Some(iou_out) = &lv.box_branch.iou_out && let Some(bias) = &iou_out.bias { bias.copy_from(&Tensor::from_vec(vec![val], [1]).unwrap()).unwrap(); } } } => "Set the IoU prediction bias used by the v2 test heads.";
+);
 
 /// Check class identity, scores and coordinates within their separate tolerances.
 #[track_caller]
@@ -341,12 +267,9 @@ pub(crate) fn tiny_synth_dataset(images: usize, classes: &[&str], imgsz: u32, se
     )
 }
 
-/// Build a FIFO (breadth-first) Rayon pool for deadlock-regression unit tests.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn breadth_first_pool(threads: usize) -> rayon::ThreadPool {
-    #[allow(deprecated)]
-    rayon::ThreadPoolBuilder::new().num_threads(threads).breadth_first().build().unwrap()
-}
+crate::short_fns!(
+    #[cfg(not(target_arch = "wasm32"))] pub(crate) fn breadth_first_pool(threads: usize) -> rayon::ThreadPool => #[allow(deprecated)] rayon::ThreadPoolBuilder::new().num_threads(threads).breadth_first().build().unwrap() => "Build a FIFO (breadth-first) Rayon pool for deadlock-regression unit tests.";
+);
 
 #[cfg(test)]
 mod tests {

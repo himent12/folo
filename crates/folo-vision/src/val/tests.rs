@@ -4,17 +4,10 @@ use folo_data::Split;
 use folo_data::synthetic::{SyntheticConfig, SyntheticDataset};
 use folo_nn::io::ModelConfig;
 
-fn dataset_n(images: usize, seed: u64) -> Arc<dyn Dataset> {
-    tiny_synth_dataset(images, &["circle", "square"], 64, seed)
-}
-
-fn untrained(device: Device) -> (FoloModel, Arc<dyn Dataset>) {
-    let ds = dataset_n(10, 5);
-    let model = crate::train::place_model(FoloModel::new(ModelConfig::new("n", 2).unwrap()).unwrap(), device)
-        .unwrap();
-    model.eval();
-    (model, ds)
-}
+crate::short_fns!(
+    fn dataset_n(images: usize, seed: u64) -> Arc<dyn Dataset> => tiny_synth_dataset(images, &["circle", "square"], 64, seed);
+    fn untrained(device: Device) -> (FoloModel, Arc<dyn Dataset>) => { let ds = dataset_n(10, 5); let model = crate::train::place_model(FoloModel::new(ModelConfig::new("n", 2).unwrap()).unwrap(), device).unwrap(); model.eval(); (model, ds) };
+);
 
 fn check_against_serial(
     model: &FoloModel,
@@ -89,14 +82,9 @@ fn make_decoded(
     }
 }
 
-fn val_cfg(imgsz: u32, batch: usize, workers: usize, conf: f32, max_det: Option<usize>) -> ValConfig {
-    let mut cfg = ValConfig { samples: 0, keep_detections: true, workers, ..ValConfig::new(imgsz, batch) };
-    cfg.nms.conf = conf;
-    if let Some(m) = max_det {
-        cfg.nms.max_det = m;
-    }
-    cfg
-}
+crate::short_fns!(
+    fn val_cfg(imgsz: u32, batch: usize, workers: usize, conf: f32, max_det: Option<usize>) -> ValConfig => { let mut cfg = ValConfig { samples: 0, keep_detections: true, workers, ..ValConfig::new(imgsz, batch) }; cfg.nms.conf = conf; if let Some(m) = max_det { cfg.nms.max_det = m; } cfg };
+);
 
 #[test]
 fn refined_edges_reach_scoring_samples_and_kept_detections() {
@@ -454,34 +442,10 @@ fn serial_batches(
     }
 }
 
-fn serial_postprocess_batch(
-    out: &crate::model::v2::HeadOutputV2,
-    aux: &DflAux,
-    vc: &ValConfig,
-    nc: usize,
-    mode: HeadMode,
-) -> Vec<Vec<Detection>> {
-    out.decode_images(vc.iou_alpha)
-        .unwrap()
-        .into_iter()
-        .enumerate()
-        .map(|(i, (boxes, scores))| {
-            crate::nms::postprocess_with_inputs(&boxes, &scores, aux.inputs(i), nc, &vc.nms, mode)
-        })
-        .collect()
-}
-
-fn make_iou_pairs(
-    dec_ca: &Tensor,
-    iou_raw: &Tensor,
-    cfg: &ValConfig,
-    mode: HeadMode,
-    dev: Device,
-    cap: usize,
-) -> PairBatch {
-    let conf_guard = iou_pairs_conf_guard(&cfg.nms, cfg.iou_alpha, mode, dev).expect("uses pairs");
-    PairBatch::extract(dec_ca.clone(), conf_guard, cap, Some((iou_raw.clone(), cfg.iou_alpha))).unwrap()
-}
+crate::short_fns!(
+    fn serial_postprocess_batch(out: &crate::model::v2::HeadOutputV2, aux: &DflAux, vc: &ValConfig, nc: usize, mode: HeadMode,) -> Vec<Vec<Detection>> => out.decode_images(vc.iou_alpha).unwrap().into_iter().enumerate().map(|(i, (boxes, scores))| { crate::nms::postprocess_with_inputs(&boxes, &scores, aux.inputs(i), nc, &vc.nms, mode) }).collect();
+    fn make_iou_pairs(dec_ca: &Tensor, iou_raw: &Tensor, cfg: &ValConfig, mode: HeadMode, dev: Device, cap: usize,) -> PairBatch => { let conf_guard = iou_pairs_conf_guard(&cfg.nms, cfg.iou_alpha, mode, dev).expect("uses pairs"); PairBatch::extract(dec_ca.clone(), conf_guard, cap, Some((iou_raw.clone(), cfg.iou_alpha))).unwrap() };
+);
 
 #[test]
 fn v2_iou_head_gpu_validation_uses_pairs_and_matches_serial() {
@@ -539,12 +503,9 @@ fn pairs_overflow_device_iou_matches_serial_bit_exact() {
     });
 }
 
-fn serial_iou(dec: &[f32], iou: &[f32], cfg: &ValConfig) -> Vec<Detection> {
-    let mut imgs = crate::model::HeadOutput::split_decoded(dec, iou.len(), 2);
-    let (boxes, scores) = &mut imgs[0];
-    crate::model::v2::fuse_cls_iou_scores(scores, iou, 2, cfg.iou_alpha);
-    crate::nms::postprocess_with_inputs(boxes, scores, Default::default(), 2, &cfg.nms, HeadMode::O2m)
-}
+crate::short_fns!(
+    fn serial_iou(dec: &[f32], iou: &[f32], cfg: &ValConfig) -> Vec<Detection> => { let mut imgs = crate::model::HeadOutput::split_decoded(dec, iou.len(), 2); let (boxes, scores) = &mut imgs[0]; crate::model::v2::fuse_cls_iou_scores(scores, iou, 2, cfg.iou_alpha); crate::nms::postprocess_with_inputs(boxes, scores, Default::default(), 2, &cfg.nms, HeadMode::O2m) };
+);
 
 // One 64px image, no padding. Check which path served it as well as the kept detections.
 fn post_iou(
@@ -561,18 +522,9 @@ fn post_iou(
     assert_eq!(post.from_pairs, expected_pairs, "conf={}", cfg.nms.conf);
     post.kept.remove(0).1
 }
-fn make_iou_dec_buf(
-    a: usize,
-    nc: usize,
-    init_iou: f32,
-    mut box_of: impl FnMut(usize) -> [f32; 4],
-) -> (Vec<f32>, Vec<f32>) {
-    let (mut dec, iou) = (vec![0.0f32; a * (4 + nc)], vec![init_iou; a]);
-    for j in 0..a {
-        dec[j * (4 + nc)..j * (4 + nc) + 4].copy_from_slice(&box_of(j));
-    }
-    (dec, iou)
-}
+crate::short_fns!(
+    fn make_iou_dec_buf(a: usize, nc: usize, init_iou: f32, mut box_of: impl FnMut(usize) -> [f32; 4],) -> (Vec<f32>, Vec<f32>) => { let (mut dec, iou) = (vec![0.0f32; a * (4 + nc)], vec![init_iou; a]); for j in 0..a { dec[j * (4 + nc)..j * (4 + nc) + 4].copy_from_slice(&box_of(j)); } (dec, iou) };
+);
 
 #[test]
 fn iou_pairs_and_device_iou_agree_bit_exact_at_conf_boundary() {

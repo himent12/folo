@@ -68,57 +68,16 @@ crate::pub_structs! {
     }
 }
 
-fn range_to_param(name: &str, [lo, hi]: [f32; 2]) -> Result<QParam> {
-    let g = (lo.is_finite() && hi.is_finite() && lo <= hi).then(|| QParam::from_range(lo, hi));
-    match g {
-        Some(g) if g.scale.is_finite() && g.inv().is_finite() => Ok(g),
-        _ => Err(folo_nn::Error::Invalid(format!(
-            "int8 calibration range of `{name}` is [{lo}, {hi}]: re-run `folo quantize`"
-        ))),
-    }
-}
+crate::short_fns!(
+    fn range_to_param(name: &str, [lo, hi]: [f32; 2]) -> Result<QParam> => { let g = (lo.is_finite() && hi.is_finite() && lo <= hi).then(|| QParam::from_range(lo, hi)); match g { Some(g) if g.scale.is_finite() && g.inv().is_finite() => Ok(g), _ => Err(folo_nn::Error::Invalid(format!("int8 calibration range of `{name}` is [{lo}, {hi}]: re-run `folo quantize`"))), } };
+);
 
 impl Calibration {
-    /// Validates the calibration schema version (`1..=2`).
-    pub fn check_version(&self) -> Result<()> {
-        if (VERSION_V1..=VERSION_V2).contains(&self.version) {
-            Ok(())
-        } else {
-            Err(folo_nn::Error::Metadata(format!(
-                "unsupported `{}` calibration version {} (supported: {VERSION_V1}..={VERSION_V2})",
-                super::META_KEY,
-                self.version
-            )))
-        }
-    }
-
-    /// The per-tensor grid of boundary `name`: its range must be finite with `lo <= hi`, and its width too (so
-    /// the grid's step and its inverse are finite; a zero-width range gets a tiny step).
-    pub fn param(&self, name: &str) -> Result<QParam> {
-        self.check_version()?;
-        let r = self.ranges.get(name).copied().ok_or_else(|| {
-            folo_nn::Error::Invalid(format!(
-                "int8 calibration has no range for `{name}`: re-run `folo quantize`"
-            ))
-        })?;
-        range_to_param(name, r)
-    }
-
-    /// Per-channel grids of length `c` for boundary `name`. Falls back cleanly to `[self.param(name)?; c]` on
-    /// `version: 1` calibrations (or when `channel_ranges` has no entry for `name`).
-    pub fn channel_params(&self, name: &str, c: usize) -> Result<Vec<QParam>> {
-        let fallback = self.param(name)?;
-        let Some(crs) = self.channel_ranges.get(name) else {
-            return Ok(vec![fallback; c]);
-        };
-        if crs.len() != c {
-            return Err(folo_nn::Error::Invalid(format!(
-                "int8 calibration channel_ranges of `{name}` has {} channels, expected {c}",
-                crs.len()
-            )));
-        }
-        crs.iter().map(|&r| range_to_param(name, r)).collect()
-    }
+    crate::short_fns!(
+        pub fn check_version(&self) -> Result<()> => if (VERSION_V1..=VERSION_V2).contains(&self.version) { Ok(()) } else { Err(folo_nn::Error::Metadata(format!("unsupported `{}` calibration version {} (supported: {VERSION_V1}..={VERSION_V2})", super::META_KEY, self.version))) } => "Validates the calibration schema version (`1..=2`).";
+        pub fn param(&self, name: &str) -> Result<QParam> => { self.check_version()?; let r = self.ranges.get(name).copied().ok_or_else(|| { folo_nn::Error::Invalid(format!("int8 calibration has no range for `{name}`: re-run `folo quantize`")) })?; range_to_param(name, r) } => "The per-tensor grid of boundary `name`: its range must be finite with `lo <= hi`, and its width too (so\nthe grid's step and its inverse are finite; a zero-width range gets a tiny step).";
+        pub fn channel_params(&self, name: &str, c: usize) -> Result<Vec<QParam>> => { let fallback = self.param(name)?; let Some(crs) = self.channel_ranges.get(name) else { return Ok(vec![fallback; c]); }; if crs.len() != c { return Err(folo_nn::Error::Invalid(format!("int8 calibration channel_ranges of `{name}` has {} channels, expected {c}", crs.len()))); } crs.iter().map(|&r| range_to_param(name, r)).collect() } => "Per-channel grids of length `c` for boundary `name`. Falls back cleanly to `[self.param(name)?; c]` on\n`version: 1` calibrations (or when `channel_ranges` has no entry for `name`).";
+    );
 
     crate::short_fns! {
         pub fn is_f32(&self, name: &str) -> bool => self.f32_convs.iter().any(|c| c == name) => "Whether conv `name` keeps `f32` weights.";
@@ -129,36 +88,16 @@ impl Calibration {
         pub fn with_sensitivity_f32_detector(self, model: &Detector, policy: super::SensitivityPolicy) -> Result<Self> => match model { Detector::V1(m) => self.with_sensitivity_f32(m, policy), Detector::V2(m) => self.with_sensitivity_f32_v2(m, policy) } => "Selects and appends sensitivity-ranked `f32_convs` for any [`Detector`] (`folo-*` or `folo2-*`).";
     }
 
-    fn extend_unique_f32(&mut self, names: impl IntoIterator<Item = String>) {
-        for name in names {
-            if !self.is_f32(&name) {
-                self.f32_convs.push(name);
-            }
-        }
-    }
-
-    fn with_extra_f32(mut self, names: impl IntoIterator<Item = String>) -> Self {
-        self.extend_unique_f32(names);
-        self
-    }
+    crate::short_fns!(
+        fn extend_unique_f32(&mut self, names: impl IntoIterator<Item = String>) => for name in names { if !self.is_f32(&name) { self.f32_convs.push(name); } };
+        fn with_extra_f32(mut self, names: impl IntoIterator<Item = String>) -> Self => { self.extend_unique_f32(names); self };
+    );
 }
 
-/// Sensitivity + cost-model default `f32_convs`: the P5 neck tail (`neck.out5.*`), which both has the lowest
-/// weight SQNR in `folo-n`/`folo-s` (36.5–37.7 dB) and sits at 20×20 directly feeding the `f32` head (zero extra
-/// requantisation cost).
-pub fn default_sensitivity_f32_convs(model: &FoloModel) -> Vec<String> {
-    let mut out = Vec::new();
-    collect_c3k2_names("neck.out5", &model.neck.out5, &mut out);
-    out
-}
-
-/// Sensitivity + cost-model default `f32_convs` for [`FoloV2Model`]: the P5 neck tail (`neck.out5.*`).
-pub fn default_sensitivity_f32_convs_v2(model: &FoloV2Model) -> Vec<String> {
-    std::iter::once("neck.out5.cv1".into())
-        .chain((0..model.neck.out5.reps.len()).map(|j| format!("neck.out5.rep{j}")))
-        .chain(std::iter::once("neck.out5.cv2".into()))
-        .collect()
-}
+crate::short_fns!(
+    pub fn default_sensitivity_f32_convs(model: &FoloModel) -> Vec<String> => { let mut out = Vec::new(); collect_c3k2_names("neck.out5", &model.neck.out5, &mut out); out } => "Sensitivity + cost-model default `f32_convs`: the P5 neck tail (`neck.out5.*`), which both has the lowest\nweight SQNR in `folo-n`/`folo-s` (36.5–37.7 dB) and sits at 20×20 directly feeding the `f32` head (zero extra\nrequantisation cost).";
+    pub fn default_sensitivity_f32_convs_v2(model: &FoloV2Model) -> Vec<String> => std::iter::once("neck.out5.cv1".into()).chain((0..model.neck.out5.reps.len()).map(|j| format!("neck.out5.rep{j}"))).chain(std::iter::once("neck.out5.cv2".into())).collect() => "Sensitivity + cost-model default `f32_convs` for [`FoloV2Model`]: the P5 neck tail (`neck.out5.*`).";
+);
 
 fn collect_c3k2_names(prefix: &str, b: &C3k2, out: &mut Vec<String>) {
     out.push(format!("{prefix}.cv1"));
@@ -190,16 +129,9 @@ pub struct Calibrator {
     failed: bool,
 }
 
-fn validate_method(method: Method) -> Result<()> {
-    if let Method::Percentile { p } = method
-        && (!p.is_finite() || !(0.0..0.5).contains(&p))
-    {
-        return Err(folo_nn::Error::Invalid(format!(
-            "int8 calibration percentile p must be finite and in [0, 0.5), got {p}"
-        )));
-    }
-    Ok(())
-}
+crate::short_fns!(
+    fn validate_method(method: Method) -> Result<()> => { if let Method::Percentile { p } = method && (!p.is_finite() || !(0.0..0.5).contains(&p)) { return Err(folo_nn::Error::Invalid(format!("int8 calibration percentile p must be finite and in [0, 0.5), got {p}"))); } Ok(()) };
+);
 
 impl Calibrator {
     crate::short_fns! {
@@ -210,20 +142,9 @@ impl Calibrator {
         pub fn next_pass(&mut self) => { self.pass = 1; } => "Start the histogram pass.";
     }
 
-    fn observe_with(
-        &mut self,
-        x: &Tensor,
-        run: impl FnOnce(&mut Observe<'_>) -> Result<[Tensor; 3]> + Send,
-    ) -> Result<()> {
-        let _g = folo_core::no_grad();
-        let mut e = Observe { cal: self };
-        let r = folo_core::cpu::in_pool(|| run(&mut e));
-        match r {
-            Ok(_) => self.images[self.pass as usize] += x.dims()[0],
-            Err(_) => self.failed = true,
-        }
-        r.map(|_| ())
-    }
+    crate::short_fns!(
+        fn observe_with(&mut self, x: &Tensor, run: impl FnOnce(&mut Observe<'_>) -> Result<[Tensor; 3]> + Send,) -> Result<()> => { let _g = folo_core::no_grad(); let mut e = Observe { cal: self }; let r = folo_core::cpu::in_pool(|| run(&mut e)); match r { Ok(_) => self.images[self.pass as usize] += x.dims()[0], Err(_) => self.failed = true, } r.map(|_| ()) };
+    );
 
     /// The ranges by `method` (`version: 2`, with per-channel C4 ranges and `u8_stem: true`). Refused unless
     /// both passes observed the same images, at least one, and no observation failed.
@@ -259,19 +180,9 @@ impl Calibrator {
         })
     }
 
-    fn record(&mut self, name: &str, t: &Tensor) -> Result<()> {
-        let (n, c, h, w) = t.dims4()?;
-        let pass = self.pass;
-        t.with_f32_slice(|v| {
-            if let Some(bad) = first_non_finite(v) {
-                return Err(folo_nn::Error::Invalid(format!(
-                    "int8 calibration: non-finite activation ({bad}) at `{name}`"
-                )));
-            }
-            self.stats.entry(name.to_string()).or_default().record(v, [n, c, h * w], pass);
-            Ok(())
-        })?
-    }
+    crate::short_fns!(
+        fn record(&mut self, name: &str, t: &Tensor) -> Result<()> => { let (n, c, h, w) = t.dims4()?; let pass = self.pass; t.with_f32_slice(|v| { if let Some(bad) = first_non_finite(v) { return Err(folo_nn::Error::Invalid(format!("int8 calibration: non-finite activation ({bad}) at `{name}`"))); } self.stats.entry(name.to_string()).or_default().record(v, [n, c, h * w], pass); Ok(()) })? };
+    );
 }
 
 /// The `f32` model, recording each boundary.
@@ -279,14 +190,9 @@ struct Observe<'a> {
     cal: &'a mut Calibrator,
 }
 
-/// `act(conv(cat(parts))) (+ res)` in `f32`.
-pub(super) fn conv_f32(conv: &ConvBnAct, parts: &[&Tensor], res: Option<&Tensor>) -> Result<Tensor> {
-    let y = conv.forward_cat(parts)?;
-    Ok(match res {
-        Some(r) => r.add(&y)?,
-        None => y,
-    })
-}
+crate::short_fns!(
+    pub(super) fn conv_f32(conv: &ConvBnAct, parts: &[&Tensor], res: Option<&Tensor>) -> Result<Tensor> => { let y = conv.forward_cat(parts)?; Ok(match res { Some(r) => r.add(&y)?, None => y, }) } => "`act(conv(cat(parts))) (+ res)` in `f32`.";
+);
 
 impl Observe<'_> {
     fn record_ret(&mut self, name: &str, y: Tensor) -> Result<Tensor> {
@@ -357,12 +263,9 @@ fn build_sample_loader(
     Ok((loader, n))
 }
 
-fn loader_batches(loader: &folo_data::DataLoader) -> impl Iterator<Item = Result<Tensor>> + '_ {
-    loader.epoch(0).map(|b| {
-        let mut b = b.map_err(|e| folo_nn::Error::Invalid(format!("calibration images: {e}")))?;
-        Ok(Tensor::from_vec(std::mem::take(&mut b.images), b.shape)?)
-    })
-}
+crate::short_fns!(
+    fn loader_batches(loader: &folo_data::DataLoader) -> impl Iterator<Item = Result<Tensor>> + '_ => loader.epoch(0).map(|b| { let mut b = b.map_err(|e| folo_nn::Error::Invalid(format!("calibration images: {e}")))?; Ok(Tensor::from_vec(std::mem::take(&mut b.images), b.shape)?) });
+);
 
 macro_rules! calibrate_entry {
     ($(#[$d:meta])+ $cal:ident, $(#[$ds:meta])+ $sample:ident, $ty:ty, $obs:ident, $fp:ident, $sens:ident) => {

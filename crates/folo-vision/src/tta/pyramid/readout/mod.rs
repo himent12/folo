@@ -26,20 +26,9 @@ struct Readout<const N: usize> {
 }
 
 impl<const N: usize> Readout<N> {
-    fn apply(&self, input: [f32; N]) -> f32 {
-        let mut h = self.bias;
-        for (i, x) in input.into_iter().enumerate() {
-            let a = ((x - self.center[i]) * self.gain[i]).clamp(-4., 4.);
-            for (y, w) in h.iter_mut().zip(&self.projection[i]) {
-                *y += a * w;
-            }
-        }
-        let mut y = self.intercept;
-        for (z, w) in h.into_iter().zip(self.response) {
-            y += w * (z / (1. + (-z).exp()));
-        }
-        y
-    }
+    crate::short_fns!(
+        fn apply(&self, input: [f32; N]) -> f32 => { let mut h = self.bias; for (i, x) in input.into_iter().enumerate() { let a = ((x - self.center[i]) * self.gain[i]).clamp(-4., 4.); for (y, w) in h.iter_mut().zip(&self.projection[i]) { *y += a * w; } } let mut y = self.intercept; for (z, w) in h.into_iter().zip(self.response) { y += w * (z / (1. + (-z).exp())); } y };
+    );
 }
 
 #[derive(Clone, Copy)]
@@ -105,12 +94,6 @@ impl Scene {
     }
 }
 
-pub(super) fn refine(
-    out: &mut [Detection],
-    groups: &[(usize, Group)],
-    views: Observations<'_>,
-    sides: [u32; VIEWS],
-    size: [u32; 2],
-) {
-    Scene::new(out, groups, size, sides).refine(out, views);
-}
+crate::short_fns!(
+    pub(super) fn refine(out: &mut [Detection], groups: &[(usize, Group)], views: Observations<'_>, sides: [u32; VIEWS], size: [u32; 2],) => { Scene::new(out, groups, size, sides).refine(out, views); };
+);

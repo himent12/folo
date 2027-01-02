@@ -17,27 +17,10 @@ use std::sync::OnceLock;
 mod fused;
 pub(crate) use fused::fused_attn_o_bnhd;
 
-/// Run `f` with a stack-allocated `[T; N]` scratch buffer when `len <= N`, falling back to `vec![init; len]`.
-#[inline]
-pub(crate) fn with_stack_or_heap<T: Copy, const N: usize, R>(
-    len: usize,
-    init: T,
-    f: impl FnOnce(&mut [T]) -> R,
-) -> R {
-    if len <= N {
-        let mut stack = [init; N];
-        f(&mut stack[..len])
-    } else {
-        let mut heap = vec![init; len];
-        f(&mut heap)
-    }
-}
-
-/// True when `t` lives on CPU with `F32` dtype and exact shape `dims`.
-#[inline]
-pub(crate) fn is_cpu_f32(t: &Tensor, dims: &[usize]) -> bool {
-    t.device().is_cpu() && t.dtype() == DType::F32 && t.dims() == dims
-}
+crate::short_fns!(
+    #[inline] pub(crate) fn with_stack_or_heap<T: Copy, const N: usize, R>(len: usize, init: T, f: impl FnOnce(&mut [T]) -> R,) -> R => if len <= N { let mut stack = [init; N]; f(&mut stack[..len]) } else { let mut heap = vec![init; len]; f(&mut heap) } => "Run `f` with a stack-allocated `[T; N]` scratch buffer when `len <= N`, falling back to `vec![init; len]`.";
+    #[inline] pub(crate) fn is_cpu_f32(t: &Tensor, dims: &[usize]) -> bool => t.device().is_cpu() && t.dtype() == DType::F32 && t.dims() == dims => "True when `t` lives on CPU with `F32` dtype and exact shape `dims`.";
+);
 
 /// Alias-safe `f32` tensor slice borrow: snapshots to an owned `Vec<f32>` before any lock is taken only when the
 /// tensor aliases an earlier tensor in the same call, otherwise borrows zero-copy via `Tensor::with_f32_slice`.
@@ -47,50 +30,17 @@ pub(crate) enum BorrowedF32<'a> {
 }
 
 impl<'a> BorrowedF32<'a> {
-    pub(crate) fn prepare(t: &'a Tensor, prev: &[&Tensor]) -> folo_core::Result<Self> {
-        if prev.iter().any(|p| t.same_storage(p)) {
-            Ok(Self::Owned(t.to_vec::<f32>()?))
-        } else {
-            Ok(Self::Live(t))
-        }
-    }
-
-    pub(crate) fn prepare_opt(t: Option<&'a Tensor>, prev: &[&Tensor]) -> folo_core::Result<Option<Self>> {
-        t.map(|x| Self::prepare(x, prev)).transpose()
-    }
-
-    #[inline]
-    pub(crate) fn with_slice<R>(
-        &self,
-        f: impl FnOnce(&[f32]) -> folo_core::Result<R>,
-    ) -> folo_core::Result<R> {
-        match self {
-            Self::Live(t) => t.with_f32_slice(f)?,
-            Self::Owned(v) => f(v),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn with_opt_slice<R>(
-        this: Option<&Self>,
-        f: impl FnOnce(Option<&[f32]>) -> folo_core::Result<R>,
-    ) -> folo_core::Result<R> {
-        match this {
-            Some(b) => b.with_slice(|s| f(Some(s))),
-            None => f(None),
-        }
-    }
+    crate::short_fns!(
+        pub(crate) fn prepare(t: &'a Tensor, prev: &[&Tensor]) -> folo_core::Result<Self> => if prev.iter().any(|p| t.same_storage(p)) { Ok(Self::Owned(t.to_vec::<f32>()?)) } else { Ok(Self::Live(t)) };
+        pub(crate) fn prepare_opt(t: Option<&'a Tensor>, prev: &[&Tensor]) -> folo_core::Result<Option<Self>> => t.map(|x| Self::prepare(x, prev)).transpose();
+        #[inline] pub(crate) fn with_slice<R>(&self, f: impl FnOnce(&[f32]) -> folo_core::Result<R>,) -> folo_core::Result<R> => match self { Self::Live(t) => t.with_f32_slice(f)?, Self::Owned(v) => f(v), };
+        #[inline] pub(crate) fn with_opt_slice<R>(this: Option<&Self>, f: impl FnOnce(Option<&[f32]>) -> folo_core::Result<R>,) -> folo_core::Result<R> => match this { Some(b) => b.with_slice(|s| f(Some(s))), None => f(None), };
+    );
 }
 
-/// Runtime check for AVX2 + FMA on x86-64 (cached once).
-#[cfg(target_arch = "x86_64")]
-#[inline]
-pub(crate) fn has_avx2_fma() -> bool {
-    static DETECT: OnceLock<bool> = OnceLock::new();
-    *DETECT.get_or_init(|| {
-        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
-    })
-}
+crate::short_fns!(
+    #[cfg(target_arch = "x86_64")] #[inline] pub(crate) fn has_avx2_fma() -> bool => { static DETECT: OnceLock<bool> = OnceLock::new(); *DETECT.get_or_init(|| { std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") }) } => "Runtime check for AVX2 + FMA on x86-64 (cached once).";
+);
 
 /// Temporarily take a reusable `Vec<f32>` out of a thread-local [`RefCell`] so no `RefMut` is ever held
 /// across Rayon parallel dispatches (avoiding `BorrowMutError` if Rayon steals a concurrent forward onto the
@@ -212,20 +162,10 @@ pub(crate) unsafe fn hsum_avx2(v: __m256) -> f32 {
     _mm_cvtss_f32(s3)
 }
 
-#[inline(always)]
-pub(crate) fn nan_max(a: f32, b: f32) -> f32 {
-    if a.is_nan() || b.is_nan() { f32::NAN } else { a.max(b) }
-}
-
-fn softmax_row_non_finite(row: &mut [f32]) {
-    let m = row.iter().copied().fold(f32::NEG_INFINITY, nan_max);
-    let mut sum = 0.0f32;
-    for x in row.iter_mut() {
-        *x = (*x - m).exp();
-        sum += *x;
-    }
-    row.iter_mut().for_each(|x| *x /= sum);
-}
+crate::short_fns!(
+    #[inline(always)] pub(crate) fn nan_max(a: f32, b: f32) -> f32 => if a.is_nan() || b.is_nan() { f32::NAN } else { a.max(b) };
+    fn softmax_row_non_finite(row: &mut [f32]) => { let m = row.iter().copied().fold(f32::NEG_INFINITY, nan_max); let mut sum = 0.0f32; for x in row.iter_mut() { *x = (*x - m).exp(); sum += *x; } row.iter_mut().for_each(|x| *x /= sum); };
+);
 
 /// In-place scaled softmax over `row`: `row[i] = softmax(row[i] * scale)`.
 ///
@@ -299,38 +239,11 @@ pub(crate) unsafe fn exp_and_sum_avx2(row: &mut [f32], max: f32) -> f32 {
     }
 }
 
-#[inline]
-pub(crate) fn scale_and_max_scalar(row: &mut [f32], scale: f32) -> Option<f32> {
-    let (mut max, mut nf) = (f32::NEG_INFINITY, false);
-    for x in row.iter_mut() {
-        let v = *x * scale;
-        *x = v;
-        nf |= !v.is_finite();
-        if v > max {
-            max = v;
-        }
-    }
-    (!nf).then_some(max)
-}
-
-#[inline]
-pub(crate) fn exp_and_sum_scalar(row: &mut [f32], max: f32) -> f32 {
-    let mut sum = 0.0f32;
-    for x in row.iter_mut() {
-        let e = fast_exp_neg_scalar(*x - max);
-        *x = e;
-        sum += e;
-    }
-    sum
-}
-
-#[inline(always)]
-fn online_softmax_finish(first: bool, m_new: f32, blk_sum: f32, m_run: &mut f32, sum_run: &mut f32) -> f32 {
-    let alpha = if first { 0.0 } else { fast_exp_neg_scalar(*m_run - m_new) };
-    *m_run = m_new;
-    *sum_run = if first { blk_sum } else { (*sum_run).mul_add(alpha, blk_sum) };
-    alpha
-}
+crate::short_fns!(
+    #[inline] pub(crate) fn scale_and_max_scalar(row: &mut [f32], scale: f32) -> Option<f32> => { let (mut max, mut nf) = (f32::NEG_INFINITY, false); for x in row.iter_mut() { let v = *x * scale; *x = v; nf |= !v.is_finite(); if v > max { max = v; } } (!nf).then_some(max) };
+    #[inline] pub(crate) fn exp_and_sum_scalar(row: &mut [f32], max: f32) -> f32 => { let mut sum = 0.0f32; for x in row.iter_mut() { let e = fast_exp_neg_scalar(*x - max); *x = e; sum += e; } sum };
+    #[inline(always)] fn online_softmax_finish(first: bool, m_new: f32, blk_sum: f32, m_run: &mut f32, sum_run: &mut f32) -> f32 => { let alpha = if first { 0.0 } else { fast_exp_neg_scalar(*m_run - m_new) }; *m_run = m_new; *sum_run = if first { blk_sum } else { (*sum_run).mul_add(alpha, blk_sum) }; alpha };
+);
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
@@ -348,28 +261,10 @@ pub(crate) unsafe fn online_softmax_row_avx2(
     Some(online_softmax_finish(first, m_new, blk_sum, m_run, sum_run))
 }
 
-#[inline]
-pub(crate) fn online_softmax_row_scalar(
-    row: &mut [f32],
-    scale: f32,
-    first: bool,
-    m_run: &mut f32,
-    sum_run: &mut f32,
-) -> Option<f32> {
-    let m_blk = scale_and_max_scalar(row, scale)?;
-    let m_new = if first { m_blk } else { m_run.max(m_blk) };
-    let blk_sum = exp_and_sum_scalar(row, m_new);
-    Some(online_softmax_finish(first, m_new, blk_sum, m_run, sum_run))
-}
-
-pub(super) fn softmax_row_scaled_scalar(row: &mut [f32], scale: f32) {
-    let Some(max) = scale_and_max_scalar(row, scale) else {
-        softmax_row_non_finite(row);
-        return;
-    };
-    let inv = 1.0 / exp_and_sum_scalar(row, max);
-    row.iter_mut().for_each(|x| *x *= inv);
-}
+crate::short_fns!(
+    #[inline] pub(crate) fn online_softmax_row_scalar(row: &mut [f32], scale: f32, first: bool, m_run: &mut f32, sum_run: &mut f32,) -> Option<f32> => { let m_blk = scale_and_max_scalar(row, scale)?; let m_new = if first { m_blk } else { m_run.max(m_blk) }; let blk_sum = exp_and_sum_scalar(row, m_new); Some(online_softmax_finish(first, m_new, blk_sum, m_run, sum_run)) };
+    pub(super) fn softmax_row_scaled_scalar(row: &mut [f32], scale: f32) => { let Some(max) = scale_and_max_scalar(row, scale) else { softmax_row_non_finite(row); return; }; let inv = 1.0 / exp_and_sum_scalar(row, max); row.iter_mut().for_each(|x| *x *= inv); };
+);
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
@@ -393,13 +288,9 @@ pub(super) unsafe fn softmax_row_scaled_avx2(row: &mut [f32], scale: f32) {
     }
 }
 
-/// Out-of-place unit-scale row softmax: `dst[i] = softmax(src[i])` for `src.len() == dst.len()`.
-#[inline]
-pub(crate) fn softmax_row_copy(src: &[f32], dst: &mut [f32]) {
-    assert_eq!(src.len(), dst.len(), "softmax_row_copy: src/dst length mismatch");
-    dst.copy_from_slice(src);
-    softmax_row_scaled(dst, 1.0);
-}
+crate::short_fns!(
+    #[inline] pub(crate) fn softmax_row_copy(src: &[f32], dst: &mut [f32]) => { assert_eq!(src.len(), dst.len(), "softmax_row_copy: src/dst length mismatch"); dst.copy_from_slice(src); softmax_row_scaled(dst, 1.0); } => "Out-of-place unit-scale row softmax: `dst[i] = softmax(src[i])` for `src.len() == dst.len()`.";
+);
 
 /// Row-major column softmax over an `[m, n]` matrix: for each column `j in 0..n`,
 /// `dst[r * n + j] = softmax_r(src[r * n + j])`.
@@ -431,20 +322,9 @@ pub(crate) fn softmax_cols_row_major(
     softmax_cols_row_major_scalar(src, dst, m, n, mx, sum);
 }
 
-fn softmax_cols_non_finite(src: &[f32], dst: &mut [f32], m: usize, n: usize) {
-    for j in 0..n {
-        let mx = (0..m).fold(f32::NEG_INFINITY, |acc, r| nan_max(acc, src[r * n + j]));
-        let mut s = 0.0f32;
-        for r in 0..m {
-            let e = (src[r * n + j] - mx).exp();
-            dst[r * n + j] = e;
-            s += e;
-        }
-        for r in 0..m {
-            dst[r * n + j] /= s;
-        }
-    }
-}
+crate::short_fns!(
+    fn softmax_cols_non_finite(src: &[f32], dst: &mut [f32], m: usize, n: usize) => for j in 0..n { let mx = (0..m).fold(f32::NEG_INFINITY, |acc, r| nan_max(acc, src[r * n + j])); let mut s = 0.0f32; for r in 0..m { let e = (src[r * n + j] - mx).exp(); dst[r * n + j] = e; s += e; } for r in 0..m { dst[r * n + j] /= s; } };
+);
 
 fn softmax_cols_row_major_scalar(
     src: &[f32],
@@ -661,12 +541,9 @@ unsafe fn fullpad_gate_values_row_avx2(
     }
 }
 
-/// Byte-wise maximum of two C4 words (bit-exact with `folo_core::cpu::q8::max_pool`).
-#[inline(always)]
-fn max4(a: u32, b: u32) -> u32 {
-    let (a, b) = (a.to_le_bytes(), b.to_le_bytes());
-    u32::from_le_bytes([0, 1, 2, 3].map(|t| a[t].max(b[t])))
-}
+crate::short_fns!(
+    #[inline(always)] fn max4(a: u32, b: u32) -> u32 => { let (a, b) = (a.to_le_bytes(), b.to_le_bytes()); u32::from_le_bytes([0, 1, 2, 3].map(|t| a[t].max(b[t]))) } => "Byte-wise maximum of two C4 words (bit-exact with `folo_core::cpu::q8::max_pool`).";
+);
 
 /// Single C4 plane `k x k` max pool (stride 1, padding `k / 2`), bit-exact with `q8::max_pool`.
 pub(crate) fn max_pool_c4_plane(src: &[u32], h: usize, w: usize, r: usize, tmp: &mut [u32], dst: &mut [u32]) {

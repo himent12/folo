@@ -99,16 +99,9 @@ crate::pub_structs! {
 }
 
 impl VitStaBackbone {
-    /// Construct a `VitStaBackbone` from `spec`, `in_channels`, and target pyramid channels
-    /// `[c_p2, c_p3, c_p4, c_p5]`.
-    pub fn new(
-        spec: VitBackboneSpec,
-        in_channels: usize,
-        out_channels: [usize; 4],
-        init_ctx: &mut Init,
-    ) -> Result<Self> {
-        Self::build(spec, in_channels, out_channels, &mut init_ctx.layers())
-    }
+    crate::short_fns!(
+        pub fn new(spec: VitBackboneSpec, in_channels: usize, out_channels: [usize; 4], init_ctx: &mut Init,) -> Result<Self> => Self::build(spec, in_channels, out_channels, &mut init_ctx.layers()) => "Construct a `VitStaBackbone` from `spec`, `in_channels`, and target pyramid channels\n`[c_p2, c_p3, c_p4, c_p5]`.";
+    );
 
     pub(super) fn build(
         spec: VitBackboneSpec,
@@ -169,32 +162,13 @@ impl VitStaBackbone {
         })
     }
 
-    /// Add the Rich-STA refinement with zero residual scales, drawing its weights from `init`.
-    pub fn with_rich_sta(mut self, init: &mut Init) -> Self {
-        self.add_rich_sta(&mut init.layers());
-        self
-    }
-
-    pub(super) fn add_rich_sta(&mut self, i: &mut LayerInit) {
-        self.sta_rich = Some(Box::new(RichSta::build(self.spec.sta_channels, i)));
-    }
-
-    /// Enable or disable per-block activation (gradient) checkpointing during training.
-    pub fn set_grad_checkpoint(&mut self, on: bool) {
-        self.grad_checkpoint = on;
-    }
-
-    /// Whether per-block gradient checkpointing is enabled for training forwards.
-    pub fn grad_checkpoint(&self) -> bool {
-        self.grad_checkpoint
-    }
-
-    fn cached_interp_1d(&self, dev: Device, src_len: usize, dst_len: usize) -> Result<Tensor> {
-        lru_get_or_insert(&self.interp_cache, (dev, src_len, dst_len), INTERP_CACHE_CAPACITY, || {
-            Ok(Tensor::from_vec(build_bilinear_matrix_1d(src_len, dst_len), [dst_len, src_len])?
-                .to_device(dev)?)
-        })
-    }
+    crate::short_fns!(
+        pub fn with_rich_sta(mut self, init: &mut Init) -> Self => { self.add_rich_sta(&mut init.layers()); self } => "Add the Rich-STA refinement with zero residual scales, drawing its weights from `init`.";
+        pub(super) fn add_rich_sta(&mut self, i: &mut LayerInit) => { self.sta_rich = Some(Box::new(RichSta::build(self.spec.sta_channels, i))); };
+        pub fn set_grad_checkpoint(&mut self, on: bool) => { self.grad_checkpoint = on; } => "Enable or disable per-block activation (gradient) checkpointing during training.";
+        pub fn grad_checkpoint(&self) -> bool => self.grad_checkpoint => "Whether per-block gradient checkpointing is enabled for training forwards.";
+        fn cached_interp_1d(&self, dev: Device, src_len: usize, dst_len: usize) -> Result<Tensor> => lru_get_or_insert(&self.interp_cache, (dev, src_len, dst_len), INTERP_CACHE_CAPACITY, || { Ok(Tensor::from_vec(build_bilinear_matrix_1d(src_len, dst_len), [dst_len, src_len])? .to_device(dev)?) });
+    );
 
     /// Pre-populate and collect cached bilinear interpolation & padded window mask tensors for GPU
     /// [`folo_gpu::ForwardPlans`].
@@ -347,12 +321,9 @@ impl VitStaBackbone {
 }
 
 impl Module for VitStaBackbone {
-    fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
-        f("pos_embed", &self.pos_embed, TensorKind::Parameter);
-        if let Some(reg) = &self.register_tokens {
-            f("register_tokens", reg, TensorKind::Parameter);
-        }
-    }
+    crate::short_fns!(
+        fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) => { f("pos_embed", &self.pos_embed, TensorKind::Parameter); if let Some(reg) = &self.register_tokens { f("register_tokens", reg, TensorKind::Parameter); } };
+    );
 
     fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
         f("patch_embed", &self.patch_embed);

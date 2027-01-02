@@ -43,16 +43,8 @@ impl_default!(ObbNmsConfig {
 impl ObbNmsConfig {
     short_fns!(
         pub fn eval() -> Self => ObbNmsConfig { conf: 0.001, iou: 0.7, multi_label: true, ..Default::default() } => "Settings for measuring mAP, those of the detectors: almost every score is kept, only boxes with an IoU above 0.7 are suppressed, and an anchor may name several classes.";
+        pub fn validate(&self) -> Result<()> => { for (name, v) in [("conf", self.conf), ("iou", self.iou)] { config_error_if!(!(0.0..=1.0).contains(&v), "OBB NMS {name} must be in [0, 1], got {v}"); } config_error_if!(self.max_det == 0 || self.max_candidates == 0, "OBB NMS limits must be at least 1"); Ok(()) } => "Rejects thresholds outside `[0, 1]` and zero limits.";
     );
-
-    /// Rejects thresholds outside `[0, 1]` and zero limits.
-    pub fn validate(&self) -> Result<()> {
-        for (name, v) in [("conf", self.conf), ("iou", self.iou)] {
-            config_error_if!(!(0.0..=1.0).contains(&v), "OBB NMS {name} must be in [0, 1], got {v}");
-        }
-        config_error_if!(self.max_det == 0 || self.max_candidates == 0, "OBB NMS limits must be at least 1");
-        Ok(())
-    }
 }
 
 /// Rotated NMS: walks the detections of each class from the best score down and drops every box whose exact rotated IoU
@@ -87,18 +79,6 @@ pub fn obb_nms(dets: &[ObbDetection], cfg: &ObbNmsConfig) -> Vec<ObbDetection> {
     kept.into_iter().map(|i| dets[i as usize]).collect()
 }
 
-/// Greedy suppression of one group sorted by score. Boxes after the first `max_det` cannot reach the result.
-fn suppress_group(dets: &[ObbDetection], group: &[u32], cfg: &ObbNmsConfig) -> Vec<u32> {
-    let (mut kept, mut rects): (Vec<u32>, Vec<RotatedRect>) = Default::default();
-    for &i in group {
-        let r = RotatedRect::new(&dets[i as usize].bbox);
-        if !rects.iter().any(|k| k.iou_exceeds(&r, cfg.iou as f64)) {
-            kept.push(i);
-            rects.push(r);
-            if kept.len() == cfg.max_det {
-                break;
-            }
-        }
-    }
-    kept
-}
+crate::short_fns!(
+    fn suppress_group(dets: &[ObbDetection], group: &[u32], cfg: &ObbNmsConfig) -> Vec<u32> => { let (mut kept, mut rects): (Vec<u32>, Vec<RotatedRect>) = Default::default(); for &i in group { let r = RotatedRect::new(&dets[i as usize].bbox); if !rects.iter().any(|k| k.iou_exceeds(&r, cfg.iou as f64)) { kept.push(i); rects.push(r); if kept.len() == cfg.max_det { break; } } } kept } => "Greedy suppression of one group sorted by score. Boxes after the first `max_det` cannot reach the result.";
+);

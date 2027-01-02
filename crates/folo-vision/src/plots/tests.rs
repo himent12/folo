@@ -16,21 +16,16 @@ use crate::metrics::Evaluator;
 const BLACK: Rgb = [0; 3];
 const WHITE: Rgb = [255; 3];
 
-/// Positions of the pixels that differ from white, with their red value.
-fn drawn(img: &Image) -> Vec<(u32, u32, u8)> {
-    let at = |i: usize| (i as u32 % img.width, i as u32 / img.width);
-    let pixels = img.data.as_chunks::<3>().0.iter().enumerate().filter(|(_, p)| **p != WHITE);
-    pixels.map(|(i, p)| (at(i).0, at(i).1, p[0])).collect()
-}
-
-fn lines(size: u32, clip: Rect, points: &[(f32, f32)], stroke: Stroke) -> Image {
-    let mut c = Canvas::new(size, size, WHITE);
-    c.polylines(clip, &[points], stroke);
-    c.into_image()
-}
+crate::short_fns!(
+    fn drawn(img: &Image) -> Vec<(u32, u32, u8)> => { let at = |i: usize| (i as u32 % img.width, i as u32 / img.width); img.data.as_chunks::<3>().0.iter().enumerate().filter(|(_, p)| **p != WHITE).map(|(i, p)| (at(i).0, at(i).1, p[0])).collect() } => "Positions of the pixels that differ from white, with their red value.";
+    fn lines(size: u32, clip: Rect, points: &[(f32, f32)], stroke: Stroke) -> Image => { let mut c = Canvas::new(size, size, WHITE); c.polylines(clip, &[points], stroke); c.into_image() };
+    fn difference(a: &Image, b: &Image) -> u8 => a.data.iter().zip(&b.data).map(|(a, b)| a.abs_diff(*b)).max().unwrap() => "The largest difference between two images of the same size.";
+    fn epoch(epoch: u32, loss: f32, metric: f32) -> EpochRecord => { let train_loss = Loss { box_: loss, cls: loss, dfl: loss, total: loss }; EpochRecord { epoch, train_loss, precision: metric, recall: metric, map50: metric, map50_95: metric } };
+    fn box_at(class: u32, conf: Option<f32>, bbox: [f32; 4]) -> BoxOverlay => BoxOverlay { bbox: Xyxy::from_array(bbox), class, conf };
+);
 
 #[test]
-fn fonts_have_every_ascii_glyph() {
+fn fonts_text_fitting_and_orientation() {
     for font in [Font::Small, Font::Regular] {
         let glyphs: Vec<_> = (' '..='~').map(|c| font.glyph(c)).collect();
         for (i, (width, rows)) in glyphs.iter().enumerate() {
@@ -56,10 +51,7 @@ fn fonts_have_every_ascii_glyph() {
         );
         assert_eq!(font.glyph('犬'), font.glyph('\u{fffd}'));
     }
-}
 
-#[test]
-fn text_is_cut_to_fit() {
     let font = Font::Regular;
     assert_eq!(font.width("", true), 0);
     assert_eq!(font.fit("person", false, font.width("person", false)), "person");
@@ -70,10 +62,7 @@ fn text_is_cut_to_fit() {
     }
     // The cut falls between characters, not inside one.
     assert!(font.fit("ééééééééé", false, 30).starts_with("éé"));
-}
 
-#[test]
-fn upright_text_is_the_same_text_turned() {
     let style = TextStyle::new(Font::Regular, BLACK).bold();
     let (mut flat, mut up) = (Canvas::new(60, 60, WHITE), Canvas::new(60, 60, WHITE));
     let width = flat.text(10, 20, "Fg5", style);
@@ -139,17 +128,7 @@ fn lines_cover_their_width_and_nothing_else() {
         assert!(!drawn(&img).is_empty() && drawn(&img).iter().all(inside));
     }
     assert!(drawn(&lines(20, Rect::new(30, 30, 40, 40), &far, solid)).is_empty());
-}
 
-/// The largest difference between two images of the same size.
-fn difference(a: &Image, b: &Image) -> u8 {
-    a.data.iter().zip(&b.data).map(|(a, b)| a.abs_diff(*b)).max().unwrap()
-}
-
-#[test]
-fn far_ends_do_not_change_what_is_visible() {
-    let all = Rect::new(0, 0, 20, 20);
-    let solid = Stroke::solid(BLACK, 2.0);
     // Through the top left corner in several directions. Scaled by a power of two, the ends stay on the same line.
     for (dx, dy) in [(1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (1.0, -1.0), (1.0, 0.5), (-0.25, 1.0)] {
         let line = |size: f32| lines(20, all, &[(-dx * size, -dy * size), (dx * size, dy * size)], solid);
@@ -177,7 +156,7 @@ fn far_ends_do_not_change_what_is_visible() {
 }
 
 #[test]
-fn any_dash_pattern_ends() {
+fn dash_patterns_gaps_and_degenerate_geometry() {
     let all = Rect::new(0, 0, 32, 10);
     for (width, on, off) in [
         (0.005, 0.015, 0.005),
@@ -204,10 +183,7 @@ fn dashes_without_a_positive_length_are_a_solid_line() {
     for (on, off) in [(4.0, -10.0), (4.0, 0.0), (-4.0, 2.0), (0.0, 2.0), (4.0, f32::NAN), (f32::NAN, 4.0)] {
         assert_eq!(line(Stroke::dashed(BLACK, 1.0, on, off)), solid, "dashes {on} and {off}");
     }
-}
 
-#[test]
-fn nothing_is_drawn_without_a_size() {
     let mut c = Canvas::new(20, 20, WHITE);
     for v in [0.0, -1.0, f32::NAN, f32::INFINITY] {
         c.line(c.bounds(), (2.0, 2.0), (18.0, 9.0), Stroke::solid(BLACK, v));
@@ -220,10 +196,7 @@ fn nothing_is_drawn_without_a_size() {
     c.stroke_rect(Rect::new(2, 2, 9, 9), 0, BLACK, 1.0);
     c.stroke_rect(Rect::new(2, 2, 9, 9), -3, BLACK, 1.0);
     assert!(drawn(&c.into_image()).is_empty());
-}
 
-#[test]
-fn far_rectangles_and_texts_are_cut_off() {
     let (min, max) = (i32::MIN, i32::MAX);
     let columns = |r: Rect| {
         let mut c = Canvas::new(32, 10, WHITE);
@@ -248,20 +221,14 @@ fn far_rectangles_and_texts_are_cut_off() {
         }
     }
     assert!(drawn(&c.into_image()).is_empty());
-}
 
-#[test]
-fn a_missing_value_leaves_a_gap() {
     let points = [(2.0, 5.5), (8.0, 5.5), (f32::NAN, 5.5), (14.0, 5.5), (18.0, 5.5), (19.0, f32::INFINITY)];
     let img = lines(20, Rect::new(0, 0, 20, 20), &points, Stroke::solid(BLACK, 1.0));
     let row: Vec<bool> = (0..20).map(|x| img.pixel(x, 5)[0] < 128).collect();
     // The round ends reach half a pixel past the points.
     assert!(row[2..8].iter().chain(&row[14..18]).all(|on| *on), "{row:?}");
     assert!(!row[9..13].iter().any(|on| *on), "{row:?}");
-}
 
-#[test]
-fn dashes_continue_through_corners() {
     let dash = Stroke::dashed(BLACK, 2.0, 8.0, 4.0);
     let straight = lines(100, Rect::new(0, 0, 100, 100), &[(2.0, 50.0), (98.0, 50.0)], dash);
     let row: String = (2..98).map(|x| if straight.pixel(x, 49)[0] < 128 { '#' } else { '.' }).collect();
@@ -276,7 +243,7 @@ fn dashes_continue_through_corners() {
 }
 
 #[test]
-fn borders_blend_each_pixel_once() {
+fn borders_paste_heat_axes_and_numbers() {
     for (w, h) in [(1, 1), (2, 1), (2, 5), (3, 3), (4, 4), (9, 6)] {
         let mut c = Canvas::new(14, 14, WHITE);
         c.stroke_rect(Rect::new(2, 2, 2 + w, 2 + h), 2, BLACK, 0.5);
@@ -285,10 +252,7 @@ fn borders_blend_each_pixel_once() {
         let hole = (w - 4).max(0) * (h - 4).max(0);
         assert_eq!(drawn(&img).len() as i32, w * h - hole, "{w}x{h}");
     }
-}
 
-#[test]
-fn paste_clips_at_every_side() {
     let src = Image::new(4, 3, BLACK);
     for (x, y, pixels) in [
         (1, 1, 12),
@@ -304,10 +268,7 @@ fn paste_clips_at_every_side() {
         c.paste(x, y, &src);
         assert_eq!(drawn(&c.into_image()).len(), pixels, "at {x}, {y}");
     }
-}
 
-#[test]
-fn heat_gets_darker_and_text_stays_readable() {
     let shades: Vec<f32> = (0..=100).map(|i| luminance(heat(i as f32 / 100.0))).collect();
     assert!(shades.is_sorted_by(|a, b| a >= b) && shades[0] > 0.9 && shades[100] < 0.05);
     assert_eq!([heat(f32::NAN), heat(-1.0), heat(9.0)], [heat(0.0), heat(0.0), heat(1.0)]);
@@ -317,10 +278,7 @@ fn heat_gets_darker_and_text_stays_readable() {
         let contrast = (a.max(b) + 0.05) / (a.min(b) + 0.05);
         assert!(contrast >= 4.5, "text on {fill:?} has contrast {contrast}");
     }
-}
 
-#[test]
-fn axes_have_round_ticks() {
     let ticks = |a: Axis| a.ticks().map(|t| a.label(t)).collect::<Vec<_>>();
     assert_eq!(ticks(Axis::unit()), ["0.0", "0.2", "0.4", "0.6", "0.8", "1.0"]);
     assert_eq!(ticks(Axis::around(0.61, 1.87, 4)), ["0.5", "1.0", "1.5", "2.0"]);
@@ -346,10 +304,7 @@ fn axes_have_round_ticks() {
         );
         assert!(ticks(a).iter().all(|t| t.len() <= 8), "{:?}", ticks(a));
     }
-}
 
-#[test]
-fn numbers_are_short() {
     let counts = [0, 9_999, 10_000, 12_345, 999_999, 1_000_000, 1_260_000, 48_000_000, 3_000_000_000];
     assert_eq!(counts.map(short_count), ["0", "9999", "10k", "12k", "999k", "1M", "1.2M", "48M", "3G"]);
     assert_eq!([0, 999, 1_000, 1_234_567].map(grouped), ["0", "999", "1,000", "1,234,567"]);
@@ -357,11 +312,6 @@ fn numbers_are_short() {
         [0.0, 0.51234, 17.4, 250.0, 2e-5, 3e7].map(value),
         ["0.000", "0.512", "17.400", "250.0", "2.00e-5", "3.00e7"]
     );
-}
-
-fn epoch(epoch: u32, loss: f32, metric: f32) -> EpochRecord {
-    let train_loss = Loss { box_: loss, cls: loss, dfl: loss, total: loss };
-    EpochRecord { epoch, train_loss, precision: metric, recall: metric, map50: metric, map50_95: metric }
 }
 
 /// The middle of the ring in the panel at `(column, row)` of the training results.
@@ -380,7 +330,7 @@ fn ring_at(img: &Image, column: u32, row: u32) -> (u32, u32) {
 }
 
 #[test]
-fn the_best_epoch_is_marked() {
+fn training_results_mark_best_epoch_and_take_any_values() {
     // Lowest loss at epoch 3, highest metric at epoch 5.
     let run = [(1, 4.0, 0.1), (2, 3.0, 0.2), (3, 1.0, 0.3), (4, 2.0, 0.4), (5, 2.5, 0.6), (6, 2.6, 0.5)];
     let run: Vec<EpochRecord> = run.iter().map(|&(e, l, m)| epoch(e, l, m)).collect();
@@ -398,10 +348,7 @@ fn the_best_epoch_is_marked() {
     resumed.swap(0, 4);
     resumed.insert(0, epoch(3, 9.0, 0.9));
     assert_eq!(plot_training_results(&resumed), img);
-}
 
-#[test]
-fn training_results_take_any_values() {
     let odd = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX, f32::MIN, 1e-40, 0.0, -1.0, 7.0];
     let run: Vec<EpochRecord> = (0..).zip(odd).map(|(i, v)| epoch(u32::MAX - i, v, v)).collect();
     let blank = Image::new(4 * 420, 2 * 340, SURFACE);
@@ -425,12 +372,8 @@ fn training_results_take_any_values() {
     assert_ne!(losses, plot_training_results(&[epoch(1, f32::NAN, f32::NAN), epoch(2, f32::NAN, f32::NAN)]));
 }
 
-fn box_at(class: u32, conf: Option<f32>, bbox: [f32; 4]) -> BoxOverlay {
-    BoxOverlay { bbox: Xyxy::from_array(bbox), class, conf }
-}
-
 #[test]
-fn mosaics_place_boxes_on_their_image() {
+fn mosaics_labels_files_and_unnamed_classes() {
     let gray = [90; 3];
     let images = vec![Image::new(480, 240, gray), Image::new(480, 480, gray), Image::new(100, 50, gray)];
     // The first box starts at the middle of its image; the second reaches far outside.
@@ -451,10 +394,7 @@ fn mosaics_place_boxes_on_their_image() {
     // The third image is scaled up and has no boxes.
     let last: Vec<_> = (4..484).map(|x| img.pixel(x, 488 + 240)).collect();
     assert!(last.iter().all(|p| *p == gray));
-}
 
-#[test]
-fn boxes_off_the_image_leave_no_trace() {
     // At the size of its tile, enlarged, and shrunk by factors that `f32` cannot hold.
     for size in [480, 100, 533, 552, 640] {
         let (images, s) = ([Image::new(size, size, [90; 3])], size as f32);
@@ -471,10 +411,7 @@ fn boxes_off_the_image_leave_no_trace() {
             assert!(draw(seen) != none, "{size}: {seen:?}");
         }
     }
-}
 
-#[test]
-fn mosaics_take_any_batch() {
     let names: [&str; 0] = [];
     let image = Image::new(32, 32, [90; 3]);
     let odd = vec![
@@ -497,10 +434,7 @@ fn mosaics_take_any_batch() {
         }
     }
     assert_eq!(plot_batch_mosaic(&vec![image; 20], &[], &names, 16).width, 4 * 479 + 4);
-}
 
-#[test]
-fn labels_take_any_boxes() {
     let good = BBox::new(1, 0.5, 0.25, 0.2, 0.1);
     let bad = [
         BBox::new(0, f32::NAN, 0.5, 0.1, 0.1),
@@ -528,10 +462,7 @@ fn labels_take_any_boxes() {
     ] {
         assert!(drawn(&img).len() > 2000);
     }
-}
 
-#[test]
-fn files_are_replaced_whole() {
     let dir = TestDir::new("plots-write");
     let img = Image::new(16, 8, [200, 30, 30]);
     for name in ["a.png", "a.jpg", "b.JPEG"] {
@@ -550,10 +481,7 @@ fn files_are_replaced_whole() {
     std::fs::create_dir(dir.path().join("c.png")).unwrap();
     assert!(write_plot(&dir.path().join("c.png"), &img).is_err());
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4);
-}
 
-#[test]
-fn unnamed_classes_are_numbered() {
     let names = ["cat", " "];
     assert_eq!([0, 1, 2].map(|c| class_name(&names, c)), ["cat", "class 1", "class 2"]);
     // Names the fonts cannot show would all look the same.

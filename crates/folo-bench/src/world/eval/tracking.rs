@@ -26,22 +26,14 @@ pub(crate) struct EntityStepCounts {
 }
 
 impl EntityStepCounts {
-    pub(crate) fn add_assign(&mut self, other: Self) {
-        self.tp += other.tp;
-        self.fp += other.fp;
-        self.fn_count += other.fn_count;
-        self.centroid_err_sum += other.centroid_err_sum;
-    }
+    crate::short_fns!(
+        pub(crate) fn add_assign(&mut self, other: Self) => { self.tp += other.tp; self.fp += other.fp; self.fn_count += other.fn_count; self.centroid_err_sum += other.centroid_err_sum; };
+    );
 }
 
-pub(super) fn score_step_entities(
-    env_name: &str,
-    pred_frame: &Image,
-    gt: &StepOut,
-    color_tol: u8,
-) -> EntityStepCounts {
-    score_step_entities_impl(env_name, pred_frame, gt, color_tol, false)
-}
+crate::short_fns!(
+    pub(super) fn score_step_entities(env_name: &str, pred_frame: &Image, gt: &StepOut, color_tol: u8,) -> EntityStepCounts => score_step_entities_impl(env_name, pred_frame, gt, color_tol, false);
+);
 
 pub(crate) fn score_step_entities_impl(
     env_name: &str,
@@ -108,19 +100,10 @@ pub(crate) fn finalize_entity_tracking(counts: EntityStepCounts) -> EntityTracki
     }
 }
 
-/// Height in rows of Arena's top HUD header strip (`y < top_y`), matching `ArenaEnv::play_bounds()`.
-fn arena_hud_height(width: u32, height: u32) -> u32 {
-    let (w, h) = (width as f32, height as f32);
-    let margin = (w.min(h) * 0.04).max(3.0);
-    ((h * 0.09).max(margin + 4.0) as u32).min(height)
-}
-
-/// Crops away the top `top_y` HUD rows so HUD pixels never enter playfield colour probes at any tolerance.
-fn crop_top_rows(frame: &Image, top_y: u32) -> Image {
-    let top = top_y.min(frame.height);
-    let start = top as usize * frame.width as usize * 3;
-    Image { width: frame.width, height: frame.height - top, data: frame.data[start..].to_vec() }
-}
+crate::short_fns!(
+    fn arena_hud_height(width: u32, height: u32) -> u32 => { let (w, h) = (width as f32, height as f32); let margin = (w.min(h) * 0.04).max(3.0); ((h * 0.09).max(margin + 4.0) as u32).min(height) } => "Height in rows of Arena's top HUD header strip (`y < top_y`), matching `ArenaEnv::play_bounds()`.";
+    fn crop_top_rows(frame: &Image, top_y: u32) -> Image => { let top = top_y.min(frame.height); let start = top as usize * frame.width as usize * 3; Image { width: frame.width, height: frame.height - top, data: frame.data[start..].to_vec() } } => "Crops away the top `top_y` HUD rows so HUD pixels never enter playfield colour probes at any tolerance.";
+);
 
 /// Maps ground-truth entities to canonical environment colour probes for Axis 3 tracking.
 ///

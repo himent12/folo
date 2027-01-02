@@ -40,15 +40,10 @@ pub_structs! {
 }
 
 impl DepthMetrics {
-    fn from_array(v: [f64; 8]) -> Self {
-        let [abs_rel, sq_rel, rmse, rmse_log, silog, delta1, delta2, delta3] = v;
-        DepthMetrics { abs_rel, sq_rel, rmse, rmse_log, silog, delta1, delta2, delta3 }
-    }
-
-    fn to_array(self) -> [f64; 8] {
-        let DepthMetrics { abs_rel, sq_rel, rmse, rmse_log, silog, delta1, delta2, delta3 } = self;
-        [abs_rel, sq_rel, rmse, rmse_log, silog, delta1, delta2, delta3]
-    }
+    crate::short_fns!(
+        fn from_array(v: [f64; 8]) -> Self => { let [abs_rel, sq_rel, rmse, rmse_log, silog, delta1, delta2, delta3] = v; DepthMetrics { abs_rel, sq_rel, rmse, rmse_log, silog, delta1, delta2, delta3 } };
+        fn to_array(self) -> [f64; 8] => { let DepthMetrics { abs_rel, sq_rel, rmse, rmse_log, silog, delta1, delta2, delta3 } = self; [abs_rel, sq_rel, rmse, rmse_log, silog, delta1, delta2, delta3] };
+    );
 }
 
 /// Collects depth metrics image by image. Every image has the same weight, however many depths were measured in it.
@@ -62,23 +57,14 @@ pub struct DepthEvaluator {
     measured: [u64; 2],
 }
 
-/// The median, or the mean of the middle two of an even number of values.
-fn median(values: &mut [f32]) -> f64 {
-    let (half, odd) = (values.len() / 2, values.len() % 2 == 1);
-    let (below, &mut upper, _) = values.select_nth_unstable_by(half, f32::total_cmp);
-    if odd {
-        return f64::from(upper);
-    }
-    let lower = below.iter().copied().max_by(f32::total_cmp).expect("two or more values");
-    (f64::from(lower) + f64::from(upper)) / 2.0
-}
+crate::short_fns!(
+    fn median(values: &mut [f32]) -> f64 => { let (half, odd) = (values.len() / 2, values.len() % 2 == 1); let (below, &mut upper, _) = values.select_nth_unstable_by(half, f32::total_cmp); if odd { return f64::from(upper); } let lower = below.iter().copied().max_by(f32::total_cmp).expect("two or more values"); (f64::from(lower) + f64::from(upper)) / 2.0 } => "The median, or the mean of the middle two of an even number of values.";
+);
 
 impl DepthEvaluator {
-    /// An evaluator without images.
-    pub fn new(cfg: DepthEvalConfig) -> Result<Self> {
-        cfg.range.check()?;
-        Ok(DepthEvaluator { cfg, sums: [0.0; 8], images: 0, skipped: 0, measured: [0; 2] })
-    }
+    crate::short_fns!(
+        pub fn new(cfg: DepthEvalConfig) -> Result<Self> => { cfg.range.check()?; Ok(DepthEvaluator { cfg, sums: [0.0; 8], images: 0, skipped: 0, measured: [0; 2] }) } => "An evaluator without images.";
+    );
 
     /// Adds an image and returns its metrics, or `None` when none of its measured depths is usable. Both maps must have
     /// the same size.
@@ -137,17 +123,9 @@ impl DepthEvaluator {
         DepthMetrics { abs_rel, sq_rel, rmse, rmse_log, silog, delta1, delta2, delta3 }
     }
 
-    /// The means over the images so far.
-    pub fn compute(&self) -> DepthReport {
-        let n = self.images.max(1) as f64;
-        DepthReport {
-            metrics: DepthMetrics::from_array(self.sums.map(|s| s / n)),
-            images: self.images,
-            skipped: self.skipped,
-            in_range_share: self.measured[1] as f64 / self.measured[0].max(1) as f64,
-            unreadable: Vec::new(),
-        }
-    }
+    crate::short_fns!(
+        pub fn compute(&self) -> DepthReport => { let n = self.images.max(1) as f64; DepthReport { metrics: DepthMetrics::from_array(self.sums.map(|s| s / n)), images: self.images, skipped: self.skipped, in_range_share: self.measured[1] as f64 / self.measured[0].max(1) as f64, unreadable: Vec::new(), } } => "The means over the images so far.";
+    );
 }
 
 /// The depth of every pixel of the original images, given the depths `[B, 1, h, w]` that
@@ -178,21 +156,10 @@ pub fn depth_maps(depths: &Tensor, letterboxes: &[Letterbox]) -> Result<Vec<Dept
     maps.map(|(depths, lb)| unletterbox(depths, cells, lb, lb.orig)).collect()
 }
 
-/// Whether a map of `[width, height]` pixels takes at most `limit` bytes. Counts in `u64`, because `usize` has 32 bits in
-/// wasm: there, 4 bytes times the width can overflow although the height is 0.
-pub(super) fn map_fits([width, height]: [u32; 2], limit: u64) -> bool {
-    u64::from(width) * u64::from(height) <= limit / size_of::<f32>() as u64
-}
-
-/// An empty vector with room for `len` values. Running out of memory is an error: in the browser, it would otherwise end
-/// the module.
-fn with_room<T>(len: usize) -> Result<Vec<T>> {
-    let mut values = Vec::new();
-    values
-        .try_reserve_exact(len)
-        .map_err(|_| Error::Config(format!("depth_maps: cannot allocate {len} values")))?;
-    Ok(values)
-}
+crate::short_fns!(
+    pub(super) fn map_fits([width, height]: [u32; 2], limit: u64) -> bool => u64::from(width) * u64::from(height) <= limit / size_of::<f32>() as u64 => "Whether a map of `[width, height]` pixels takes at most `limit` bytes. Counts in `u64`, because `usize` has 32 bits in\nwasm: there, 4 bytes times the width can overflow although the height is 0.";
+    fn with_room<T>(len: usize) -> Result<Vec<T>> => { let mut values = Vec::new(); values.try_reserve_exact(len).map_err(|_| Error::Config(format!("depth_maps: cannot allocate {len} values")))?; Ok(values) } => "An empty vector with room for `len` values. Running out of memory is an error: in the browser, it would otherwise end\nthe module.";
+);
 
 /// Where one output row or column reads from: the first cell, the second one and its weight.
 type Tap = (usize, usize, f32);

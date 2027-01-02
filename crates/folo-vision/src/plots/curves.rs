@@ -260,13 +260,9 @@ struct Legend {
 impl Legend {
     const NAME: i32 = 40;
 
-    fn header(&mut self, c: &mut Canvas, name: &str, value: &str) {
-        let style = TextStyle::new(Font::Regular, INK_SOFT);
-        c.text(self.x.0 + Self::NAME, self.y, name, style);
-        c.text(self.x.1, self.y, value, style.align(Align::End));
-        c.fill_rect(Rect::new(self.x.0, self.y + 16, self.x.1, self.y + 17), AXIS);
-        self.y += 28;
-    }
+    crate::short_fns!(
+        fn header(&mut self, c: &mut Canvas, name: &str, value: &str) => { let style = TextStyle::new(Font::Regular, INK_SOFT); c.text(self.x.0 + Self::NAME, self.y, name, style); c.text(self.x.1, self.y, value, style.align(Align::End)); c.fill_rect(Rect::new(self.x.0, self.y + 16, self.x.1, self.y + 17), AXIS); self.y += 28; };
+    );
 
     fn row(&mut self, c: &mut Canvas, key: Option<Stroke>, name: &str, value: &str, strong: bool) {
         let (x0, x1) = self.x;

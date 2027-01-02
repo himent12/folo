@@ -109,24 +109,11 @@ pub(crate) fn copy_for_fusing(src: &dyn Module, dst: &dyn Module, ctx: &str) -> 
     copy_to_cpu_f32(&host, DOWNLOAD_CHUNK)
 }
 
-pub(crate) fn clone_active_int8(
-    dst: &dyn Module,
-    active: Option<&Arc<quant::Int8Plan>>,
-) -> Option<Arc<quant::Int8Plan>> {
-    active.map(|p| Arc::new(quant::Int8Plan::new_for_module(p.calibration().clone(), dst)))
-}
-
-/// Run `f` inside the CPU rayon pool when `dev` is CPU, or directly on GPU.
-pub(crate) fn run_in_pool_if_cpu<T: Send>(dev: Device, f: impl FnOnce() -> T + Send) -> T {
-    if dev.is_cpu() { folo_core::cpu::in_pool(f) } else { f() }
-}
-
-pub(crate) fn finalize_eval_clone(m: &dyn Module) {
-    m.eval();
-    for p in m.parameters() {
-        p.set_requires_grad(false);
-    }
-}
+crate::short_fns!(
+    pub(crate) fn clone_active_int8(dst: &dyn Module, active: Option<&Arc<quant::Int8Plan>>,) -> Option<Arc<quant::Int8Plan>> => active.map(|p| Arc::new(quant::Int8Plan::new_for_module(p.calibration().clone(), dst)));
+    pub(crate) fn run_in_pool_if_cpu<T: Send>(dev: Device, f: impl FnOnce() -> T + Send) -> T => if dev.is_cpu() { folo_core::cpu::in_pool(f) } else { f() } => "Run `f` inside the CPU rayon pool when `dev` is CPU, or directly on GPU.";
+    pub(crate) fn finalize_eval_clone(m: &dyn Module) => { m.eval(); for p in m.parameters() { p.set_requires_grad(false); } };
+);
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn validate_set_int8(
@@ -159,15 +146,9 @@ pub(crate) fn validate_set_int8(
     Ok(cal.map(|c| Arc::new(quant::Int8Plan::new_for_module(c, module))))
 }
 
-pub(crate) fn active_int8_plan<'a>(
-    module: &dyn Module,
-    dtype: DType,
-    int8: &'a Option<Arc<quant::Int8Plan>>,
-) -> Option<&'a Arc<quant::Int8Plan>> {
-    (dtype == DType::F32)
-        .then(|| int8.as_ref().filter(|p| p.check_module(module, || quant::fingerprint_module(module))))
-        .flatten()
-}
+crate::short_fns!(
+    pub(crate) fn active_int8_plan<'a>(module: &dyn Module, dtype: DType, int8: &'a Option<Arc<quant::Int8Plan>>,) -> Option<&'a Arc<quant::Int8Plan>> => (dtype == DType::F32).then(|| int8.as_ref().filter(|p| p.check_module(module, || quant::fingerprint_module(module)))).flatten();
+);
 
 #[inline]
 pub(crate) fn has_u8_stem(
@@ -454,15 +435,10 @@ mod tests {
     use super::*;
     use crate::model::v2::{FoloV2Config, FoloV2Model};
 
-    fn bits(m: &dyn Module) -> Vec<(String, Vec<u8>)> {
-        let host = |t: &NamedTensor| t.tensor.to_cpu_storage().unwrap().as_bytes().to_vec();
-        m.named_tensors().iter().map(|t| (t.name.clone(), host(t))).collect()
-    }
-
-    fn layers(channels: &[usize], seed: u64) -> ModuleList<Conv2d> {
-        let mut rng = Rng::seed(seed);
-        ModuleList::new(channels.iter().map(|&c| Conv2d::new(Conv2dConfig::new(c, 4, 1), &mut rng)).collect())
-    }
+    crate::short_fns!(
+        fn bits(m: &dyn Module) -> Vec<(String, Vec<u8>)> => { let host = |t: &NamedTensor| t.tensor.to_cpu_storage().unwrap().as_bytes().to_vec(); m.named_tensors().iter().map(|t| (t.name.clone(), host(t))).collect() };
+        fn layers(channels: &[usize], seed: u64) -> ModuleList<Conv2d> => { let mut rng = Rng::seed(seed); ModuleList::new(channels.iter().map(|&c| Conv2d::new(Conv2dConfig::new(c, 4, 1), &mut rng)).collect()) };
+    );
 
     #[test]
     fn tensors_reach_the_cpu_in_chunks_and_must_line_up() {

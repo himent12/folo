@@ -18,37 +18,13 @@ pub(crate) enum AutoSize {
 }
 
 impl AutoSize {
-    pub(crate) fn for_model(model: &Detector) -> Result<Self> {
-        Self::for_arch(model.family(), model.scale())
-    }
-
-    fn for_arch(family: &str, scale: &str) -> Result<Self> {
-        match (family, scale) {
-            ("folo", "n") => Ok(Self::Nano),
-            ("folo2", "s") => Ok(Self::Small),
-            ("folo2", "l") => Ok(Self::Large),
-            _ => Err(Error::Config(format!(
-                "auto-size supports folo-n, folo2-s (published as folo-s) and folo2-l, got {family}-{scale}"
-            ))),
-        }
-    }
-
-    fn sizes(self) -> [u32; 5] {
-        match self {
-            Self::Nano => [448, 544, 640, 800, 960],
-            Self::Small => [320, 384, 448, 512, 640],
-            Self::Large => [448, 544, 640, 736, 896],
-        }
-    }
-
-    pub(crate) fn max_size(self) -> u32 {
-        self.sizes()[4]
-    }
-
-    pub(crate) fn target(self, img: &Image) -> [u32; 2] {
-        let side = self.select(&hidden(&features(img)));
-        area_canvas(img.width, img.height, side)
-    }
+    crate::short_fns!(
+        pub(crate) fn for_model(model: &Detector) -> Result<Self> => Self::for_arch(model.family(), model.scale());
+        fn for_arch(family: &str, scale: &str) -> Result<Self> => match (family, scale) { ("folo", "n") => Ok(Self::Nano), ("folo2", "s") => Ok(Self::Small), ("folo2", "l") => Ok(Self::Large), _ => Err(Error::Config(format!("auto-size supports folo-n, folo2-s (published as folo-s) and folo2-l, got {family}-{scale}"))), };
+        fn sizes(self) -> [u32; 5] => match self { Self::Nano => [448, 544, 640, 800, 960], Self::Small => [320, 384, 448, 512, 640], Self::Large => [448, 544, 640, 736, 896], };
+        pub(crate) fn max_size(self) -> u32 => self.sizes()[4];
+        pub(crate) fn target(self, img: &Image) -> [u32; 2] => { let side = self.select(&hidden(&features(img))); area_canvas(img.width, img.height, side) };
+    );
 
     // The first nine rows estimate counts by object size. Nano additionally uses
     // class, presence and area estimates and the hidden features. Large uses
@@ -84,12 +60,9 @@ impl AutoSize {
 }
 
 impl Detector {
-    /// Largest nominal side for RGB sizing (960 for v1 Nano, 640 for v2 Small,
-    /// 896 for v2 Large), or an error for unsupported architectures. The canvas
-    /// area is bounded by the square of this side. Each edge can reach 1.5× the side.
-    pub fn max_auto_size(&self) -> Result<u32> {
-        Ok(AutoSize::for_model(self)?.max_size())
-    }
+    crate::short_fns!(
+        pub fn max_auto_size(&self) -> Result<u32> => Ok(AutoSize::for_model(self)?.max_size()) => "Largest nominal side for RGB sizing (960 for v1 Nano, 640 for v2 Small,\n896 for v2 Large), or an error for unsupported architectures. The canvas\narea is bounded by the square of this side. Each edge can reach 1.5× the side.";
+    );
 }
 
 impl Predictor {
@@ -120,19 +93,9 @@ impl Predictor {
 
 const H: usize = 48;
 
-fn hidden(x: &[f32; NF]) -> [f32; H] {
-    let mut h = B;
-    for (k, row) in W.as_chunks::<H>().0.iter().enumerate() {
-        let value = ((x[k] - MU[k]) * INV[k]).clamp(-4., 4.);
-        for (v, w) in h.iter_mut().zip(row) {
-            *v += w * value;
-        }
-    }
-    for v in &mut h {
-        *v *= 1. / (1. + (-*v).clamp(-40., 40.).exp());
-    }
-    h
-}
+crate::short_fns!(
+    fn hidden(x: &[f32; NF]) -> [f32; H] => { let mut h = B; for (k, row) in W.as_chunks::<H>().0.iter().enumerate() { let value = ((x[k] - MU[k]) * INV[k]).clamp(-4., 4.); for (v, w) in h.iter_mut().zip(row) { *v += w * value; } } for v in &mut h { *v *= 1. / (1. + (-*v).clamp(-40., 40.).exp()); } h };
+);
 
 // Deterministic descriptors from the decoded RGB image, before any detector run.
 // 36 regions, 64 probes per region, symmetric horizontal and vertical differences.

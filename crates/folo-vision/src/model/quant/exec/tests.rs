@@ -6,47 +6,13 @@ use crate::model::quant::cache::BoundaryGrids;
 use crate::model::quant::{Calibration, Method};
 use folo_core::rng::Rng;
 
-fn test_plan(
-    ranges: BTreeMap<String, [f32; 2]>,
-    channel_ranges: BTreeMap<String, Vec<[f32; 2]>>,
-) -> Int8Plan {
-    Int8Plan::new(Calibration {
-        version: VERSION_V2,
-        method: Method::MinMax,
-        images: 1,
-        ranges,
-        channel_ranges,
-        u8_stem: true,
-        f32_convs: Vec::new(),
-        weights: None,
-    })
-}
-
-fn empty_plan() -> (Int8Plan, Rc<RefCell<ScratchPool>>) {
-    (test_plan(BTreeMap::new(), BTreeMap::new()), Rc::new(RefCell::new(ScratchPool::default())))
-}
-
-fn test_exec<'a>(plan: &'a Int8Plan, pool: &Rc<RefCell<ScratchPool>>) -> Int8<'a> {
-    Int8 {
-        plan,
-        rgb0_input: None,
-        pool: Rc::clone(pool),
-        conv_step: Cell::new(0),
-        boundary_step: Cell::new(0),
-    }
-}
-
-fn fused_conv(rng: &mut Rng, ci: usize, co: usize, k: usize, s: usize) -> ConvBnAct {
-    let mut conv = Init::new(rng).conv(ci, co, k, s);
-    conv.fuse_().unwrap();
-    conv
-}
-
-fn test_act<'a>(pool: &Rc<RefCell<ScratchPool>>, c: usize) -> QActU8<'a> {
-    let bg = Arc::new(BoundaryGrids::new(vec![Grid::from_range(-1.0, 1.0); c]));
-    let buf = pool.borrow_mut().take_buf(1, c, 16);
-    QActU8::new(pool, buf, [1, c, 4, 4], GridOwner::Owned(bg))
-}
+crate::short_fns!(
+    fn test_plan(ranges: BTreeMap<String, [f32; 2]>, channel_ranges: BTreeMap<String, Vec<[f32; 2]>>,) -> Int8Plan => Int8Plan::new(Calibration { version: VERSION_V2, method: Method::MinMax, images: 1, ranges, channel_ranges, u8_stem: true, f32_convs: Vec::new(), weights: None, });
+    fn empty_plan() -> (Int8Plan, Rc<RefCell<ScratchPool>>) => (test_plan(BTreeMap::new(), BTreeMap::new()), Rc::new(RefCell::new(ScratchPool::default())));
+    fn test_exec<'a>(plan: &'a Int8Plan, pool: &Rc<RefCell<ScratchPool>>) -> Int8<'a> => Int8 { plan, rgb0_input: None, pool: Rc::clone(pool), conv_step: Cell::new(0), boundary_step: Cell::new(0), };
+    fn fused_conv(rng: &mut Rng, ci: usize, co: usize, k: usize, s: usize) -> ConvBnAct => { let mut conv = Init::new(rng).conv(ci, co, k, s); conv.fuse_().unwrap(); conv };
+    fn test_act<'a>(pool: &Rc<RefCell<ScratchPool>>, c: usize) -> QActU8<'a> => { let bg = Arc::new(BoundaryGrids::new(vec![Grid::from_range(-1.0, 1.0); c])); let buf = pool.borrow_mut().take_buf(1, c, 16); QActU8::new(pool, buf, [1, c, 4, 4], GridOwner::Owned(bg)) };
+);
 
 #[test]
 fn aliased_weight_and_bias_storage_does_not_deadlock() {

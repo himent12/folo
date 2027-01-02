@@ -92,16 +92,9 @@ pub_structs! {
 }
 
 impl From<&folo_api::Epoch> for EpochRecord {
-    fn from(e: &folo_api::Epoch) -> Self {
-        EpochRecord {
-            epoch: e.epoch,
-            train_loss: e.train_loss,
-            precision: e.val.precision,
-            recall: e.val.recall,
-            map50: e.val.map50,
-            map50_95: e.val.map50_95,
-        }
-    }
+    crate::short_fns!(
+        fn from(e: &folo_api::Epoch) -> Self => EpochRecord { epoch: e.epoch, train_loss: e.train_loss, precision: e.val.precision, recall: e.val.recall, map50: e.val.map50, map50_95: e.val.map50_95, };
+    );
 }
 
 /// Saves a plot, replacing `path` in one step so a reader never sees half a file. The extension picks the format:
@@ -174,14 +167,9 @@ pub(crate) fn prepare_eval_dir(dir: &Path) -> Result<()> {
     }
 }
 
-fn write_all(dir: &Path, plots: &[Named]) -> Result<Vec<PathBuf>> {
-    std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
-    let write = |(name, draw): &Named| {
-        let path = dir.join(name);
-        write_plot(&path, &draw()).map(|()| path)
-    };
-    plots.par_iter().map(write).collect()
-}
+crate::short_fns!(
+    fn write_all(dir: &Path, plots: &[Named]) -> Result<Vec<PathBuf>> => { std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?; let write = |(name, draw): &Named| { let path = dir.join(name); write_plot(&path, &draw()).map(|()| path) }; plots.par_iter().map(write).collect() };
+);
 
 /// The name of a class, or `class N` when it has none or one the fonts cannot show: two names in another script would
 /// look the same.

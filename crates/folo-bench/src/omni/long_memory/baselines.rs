@@ -34,18 +34,10 @@ impl LongMemoryEntry for StatelessMemoryBaseline {
     );
 }
 
-#[inline]
-fn center_dist2(a: &Xyxy, b: &Xyxy) -> f64 {
-    let ((ax, ay), (bx, by)) = (a.center(), b.center());
-    let (dx, dy) = (ax as f64 - bx as f64, ay as f64 - by as f64);
-    dx * dx + dy * dy
-}
-
-fn new_track(next_id: &mut u64, det: Detection) -> TrackedDetection {
-    let track_id = *next_id;
-    *next_id = next_id.saturating_add(1);
-    TrackedDetection { track_id, age: 1, hits: 1, class_id: det.class, score: det.score, bbox: det.bbox }
-}
+crate::short_fns!(
+    #[inline] fn center_dist2(a: &Xyxy, b: &Xyxy) -> f64 => { let ((ax, ay), (bx, by)) = (a.center(), b.center()); let (dx, dy) = (ax as f64 - bx as f64, ay as f64 - by as f64); dx * dx + dy * dy };
+    fn new_track(next_id: &mut u64, det: Detection) -> TrackedDetection => { let track_id = *next_id; *next_id = next_id.saturating_add(1); TrackedDetection { track_id, age: 1, hits: 1, class_id: det.class, score: det.score, bbox: det.bbox } };
+);
 
 #[derive(Clone, Debug)]
 struct Slot {
@@ -220,27 +212,9 @@ impl<E: OmniEntry> OmniEntryLongMemoryAdapter<E> {
         pub fn inner_mut(&mut self) -> &mut E => &mut self.entry => "Mutable reference to the inner [`OmniEntry`].";
         pub fn into_inner(self) -> E => self.entry => "Unwraps and returns the inner [`OmniEntry`].";
         fn detect_frame(&mut self, frame: &Image, use_temporal: bool) -> Result<Vec<Detection>> => if use_temporal { self.entry.step_observe(frame, None) } else { Ok(self.entry.detect_static(frame)?.0) };
+        pub fn with_track_config(entry: E, track_config: TrackConfig) -> Result<Self> => { let tracker = ByteTracker::new(track_config).map_err(|e| OmniBenchError::Config(format!("invalid TrackConfig: {e}")))?; Ok(Self { entry, tracker, temporal_ctx: None }) } => "Wraps `entry` using [`OmniEntry::detect_static`] and a validated custom [`TrackConfig`].";
+        pub fn with_temporal_context(entry: E, base_ctx: WorldRolloutContext, track_config: TrackConfig,) -> Result<Self> => { let mut this = Self::with_track_config(entry, track_config)?; this.temporal_ctx = Some(base_ctx); Ok(this) } => "Wraps a stateful temporal [`OmniEntry`]: clears stale action histories from `base_ctx`,\nupdates `env_config.resolution`, seeds `OmniEntry::reset` with the first warmup frame, and\nstreams each subsequent warmup frame through `OmniEntry::step_observe(frame, None)` exactly once.";
     );
-
-    /// Wraps `entry` using [`OmniEntry::detect_static`] and a validated custom [`TrackConfig`].
-    pub fn with_track_config(entry: E, track_config: TrackConfig) -> Result<Self> {
-        let tracker = ByteTracker::new(track_config)
-            .map_err(|e| OmniBenchError::Config(format!("invalid TrackConfig: {e}")))?;
-        Ok(Self { entry, tracker, temporal_ctx: None })
-    }
-
-    /// Wraps a stateful temporal [`OmniEntry`]: clears stale action histories from `base_ctx`,
-    /// updates `env_config.resolution`, seeds `OmniEntry::reset` with the first warmup frame, and
-    /// streams each subsequent warmup frame through `OmniEntry::step_observe(frame, None)` exactly once.
-    pub fn with_temporal_context(
-        entry: E,
-        base_ctx: WorldRolloutContext,
-        track_config: TrackConfig,
-    ) -> Result<Self> {
-        let mut this = Self::with_track_config(entry, track_config)?;
-        this.temporal_ctx = Some(base_ctx);
-        Ok(this)
-    }
 }
 
 impl<E: OmniEntry> LongMemoryEntry for OmniEntryLongMemoryAdapter<E> {

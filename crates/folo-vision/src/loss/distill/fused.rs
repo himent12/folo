@@ -33,12 +33,9 @@ fn run_fused(
     )
 }
 
-/// Whether [`distill_loss_fused`] runs for a class head `cls_raw: [B, nc, A]` with `reg_max` bins per side: on a
-/// folo-gpu device and at sizes the kernels take.
-pub fn fused_supported(cls_raw: &Tensor, reg_max: usize) -> bool {
-    let Ok((b, nc, a)) = cls_raw.dims3() else { return false };
-    folo_gpu::detect::supported(cls_raw.device()) && folo_gpu::distill::supports(b, nc, a, reg_max)
-}
+crate::short_fns!(
+    pub fn fused_supported(cls_raw: &Tensor, reg_max: usize) -> bool => { let Ok((b, nc, a)) = cls_raw.dims3() else { return false }; folo_gpu::detect::supported(cls_raw.device()) && folo_gpu::distill::supports(b, nc, a, reg_max) } => "Whether [`distill_loss_fused`] runs for a class head `cls_raw: [B, nc, A]` with `reg_max` bins per side: on a\nfolo-gpu device and at sizes the kernels take.";
+);
 
 /// The distillation term of docs/MODEL.md §8.9 for the student's raw one-to-many outputs `box_raw: [B, 4 · reg_max,
 /// A]` and `cls_raw: [B, nc, A]` (f32) and the teacher's raw outputs `teacher_box` and `teacher_cls` of the same

@@ -21,13 +21,9 @@ use folo_vision::predict::Precision;
 const ROW: usize = 32;
 type Rounds = Vec<f64>;
 
-fn timed(dev: Device, ctx: &GpuContext, forward: &Frozen, lead: usize, behind: impl FnOnce()) -> f64 {
-    let t = Instant::now();
-    (0..lead).for_each(|_| ctx.replay_frozen(forward));
-    behind();
-    synchronize(dev).expect("sync");
-    ms(t.elapsed())
-}
+crate::common::short_fns!(
+    fn timed(dev: Device, ctx: &GpuContext, forward: &Frozen, lead: usize, behind: impl FnOnce()) -> f64 => { let t = Instant::now(); (0..lead).for_each(|_| ctx.replay_frozen(forward)); behind(); synchronize(dev).expect("sync"); ms(t.elapsed()) };
+);
 
 fn alone(
     dev: Device,
@@ -173,12 +169,6 @@ fn profile(scale: &str, dev: Device, ctx: &GpuContext, prec: Precision, tc: bool
     }
 }
 
-fn main() {
-    let Some((dev, ctx)) = gpu_init("profile") else { return };
-    gpu_banner("folo-vision GPU profile", &ctx);
-    let (list, batches): (_, Vec<usize>) =
-        (env_flag("FOLO_BENCH_OPS"), env_parsed_list("FOLO_BENCH_BATCH", "1,16"));
-    for_gpu_configs(dev, &ctx, "n", "f32,f16tc", "\n", |scale, _, prec, on| {
-        batches.iter().for_each(|&b| profile(scale, dev, &ctx, prec, on, b, list));
-    });
-}
+crate::common::short_fns!(
+    fn main() => { let Some((dev, ctx)) = gpu_init("profile") else { return }; gpu_banner("folo-vision GPU profile", &ctx); let (list, batches): (_, Vec<usize>) = (env_flag("FOLO_BENCH_OPS"), env_parsed_list("FOLO_BENCH_BATCH", "1,16")); for_gpu_configs(dev, &ctx, "n", "f32,f16tc", "\n", |scale, _, prec, on| { batches.iter().for_each(|&b| profile(scale, dev, &ctx, prec, on, b, list)); }); };
+);

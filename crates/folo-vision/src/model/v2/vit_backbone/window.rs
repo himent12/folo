@@ -35,18 +35,9 @@ pub_structs! {
 }
 
 impl WindowPlan {
-    /// Resolve the window partition geometry for a `(gh, gw)` patch grid and target window size `ws`.
-    pub(super) fn resolve(gh: usize, gw: usize, ws: usize) -> Self {
-        if gh == 0 || gw == 0 {
-            return Self { wh: gh, ww: gw, pad_h: 0, pad_w: 0, ph: gh, pw: gw, nw_h: 0, nw_w: 0 };
-        }
-        let (wh, ww) = resolve_window_grid(gh, gw, ws);
-        let pad_h = (wh - gh % wh) % wh;
-        let pad_w = (ww - gw % ww) % ww;
-        let ph = gh + pad_h;
-        let pw = gw + pad_w;
-        Self { wh, ww, pad_h, pad_w, ph, pw, nw_h: ph / wh, nw_w: pw / ww }
-    }
+    crate::short_fns!(
+        pub(super) fn resolve(gh: usize, gw: usize, ws: usize) -> Self => { if gh == 0 || gw == 0 { return Self { wh: gh, ww: gw, pad_h: 0, pad_w: 0, ph: gh, pw: gw, nw_h: 0, nw_w: 0 }; } let (wh, ww) = resolve_window_grid(gh, gw, ws); let pad_h = (wh - gh % wh) % wh; let pad_w = (ww - gw % ww) % ww; let ph = gh + pad_h; let pw = gw + pad_w; Self { wh, ww, pad_h, pad_w, ph, pw, nw_h: ph / wh, nw_w: pw / ww } } => "Resolve the window partition geometry for a `(gh, gw)` patch grid and target window size `ws`.";
+    );
 
     short_fns! {
         pub(super) fn is_global(&self) -> bool => self.nw_h == 1 && self.nw_w == 1 => "True when the entire grid fits in one window (global self-attention).";
@@ -56,15 +47,9 @@ impl WindowPlan {
     }
 }
 
-/// Resolve `(wh, ww)` window dimensions for a `(gh, gw)` patch grid with target window size `ws`.
-///
-/// - Returns global attention `(gh, gw)` when `ws == 0` or `gh <= ws && gw <= ws`.
-/// - Otherwise returns `(ws.min(gh), ws.min(gw))`: exact zero-padding partitioning when
-///   `gh % wh == 0 && gw % ww == 0` (e.g. `480×480`, `640×640`, `800×800` at `ws = 10`), and
-///   ViTDet right/bottom padded windowed attention on all non-divisible square and rectangular grids.
-pub fn resolve_window_grid(gh: usize, gw: usize, ws: usize) -> (usize, usize) {
-    if ws == 0 || (gh <= ws && gw <= ws) { (gh, gw) } else { (ws.min(gh), ws.min(gw)) }
-}
+crate::short_fns!(
+    pub fn resolve_window_grid(gh: usize, gw: usize, ws: usize) -> (usize, usize) => if ws == 0 || (gh <= ws && gw <= ws) { (gh, gw) } else { (ws.min(gh), ws.min(gw)) } => "Resolve `(wh, ww)` window dimensions for a `(gh, gw)` patch grid with target window size `ws`.\n\n- Returns global attention `(gh, gw)` when `ws == 0` or `gh <= ws && gw <= ws`.\n- Otherwise returns `(ws.min(gh), ws.min(gw))`: exact zero-padding partitioning when\n  `gh % wh == 0 && gw % ww == 0` (e.g. `480×480`, `640×640`, `800×800` at `ws = 10`), and\n  ViTDet right/bottom padded windowed attention on all non-divisible square and rectangular grids.";
+);
 
 /// Build an additive `F32` key-padding mask `[1, nw_h * nw_w, 1, num_reg + wh * ww]` for ViTDet
 /// padded windowed attention (`0.0` on valid register and spatial keys, `-1e9` on padded spatial keys).

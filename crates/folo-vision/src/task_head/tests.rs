@@ -22,39 +22,10 @@ crate::short_fns!(
     pub(crate) fn statistics(m: &dyn Module) -> Vec<f32> => m.named_tensors().iter().filter(|t| t.name.contains("running_")).flat_map(|t| f32v(&t.tensor)).collect() => "The running statistics of a model's norms.";
     pub(crate) fn flat_params(m: &dyn Module) -> Vec<f32> => m.parameters().iter().flat_map(f32v).collect() => "Flattened parameter vector.";
     fn is_task_tensor(name: &str) -> bool => ["proto.", "coef.", "kpt."].iter().any(|p| name.starts_with(p));
+    pub(crate) fn overfit_task_config(epochs: usize, imgsz: u32, lr0: f64) -> TaskTrainConfig => TaskTrainConfig { epochs, batch: 4, nbs: 4, imgsz, adamw: true, lr0, lrf: 0.1, momentum: 0.9, warmup_epochs: 2.0, warmup_bias_lr: lr0, flip_lr: 0.0, ..Default::default() };
+    pub(crate) fn gpu_test_dtypes(ctx: &folo_gpu::GpuContext, f16_tol: f32) -> Vec<(DType, f32)> => { let mut types = vec![(DType::F32, 1e-3)]; if ctx.caps().shader_f16 { types.push((DType::F16, f16_tol)); } types };
+    #[track_caller] pub(crate) fn assert_named_tensors_eq(a: &dyn Module, b: &dyn Module) => for (a, b) in a.named_tensors().iter().zip(b.named_tensors()) { assert_eq!((&a.name, f32v(&a.tensor)), (&b.name, f32v(&b.tensor))); };
 );
-
-pub(crate) fn overfit_task_config(epochs: usize, imgsz: u32, lr0: f64) -> TaskTrainConfig {
-    TaskTrainConfig {
-        epochs,
-        batch: 4,
-        nbs: 4,
-        imgsz,
-        adamw: true,
-        lr0,
-        lrf: 0.1,
-        momentum: 0.9,
-        warmup_epochs: 2.0,
-        warmup_bias_lr: lr0,
-        flip_lr: 0.0,
-        ..Default::default()
-    }
-}
-
-pub(crate) fn gpu_test_dtypes(ctx: &folo_gpu::GpuContext, f16_tol: f32) -> Vec<(DType, f32)> {
-    let mut types = vec![(DType::F32, 1e-3)];
-    if ctx.caps().shader_f16 {
-        types.push((DType::F16, f16_tol));
-    }
-    types
-}
-
-#[track_caller]
-pub(crate) fn assert_named_tensors_eq(a: &dyn Module, b: &dyn Module) {
-    for (a, b) in a.named_tensors().iter().zip(b.named_tensors()) {
-        assert_eq!((&a.name, f32v(&a.tensor)), (&b.name, f32v(&b.tensor)));
-    }
-}
 
 #[track_caller]
 pub(crate) fn assert_grad_norms_close(
@@ -90,30 +61,10 @@ pub(crate) fn train_task<M: TaskModel>(
     (losses, trainer.into_model().unwrap())
 }
 
-/// Weights of a trained model's size: fresh ones leave the outputs of the last layers nearly equal.
-pub(crate) fn randomize(m: &dyn Module, seed: u64) {
-    let _g = no_grad();
-    let mut rng = Rng::seed(seed);
-    for t in m.named_tensors() {
-        let (lo, hi) = match t.name.as_str() {
-            n if n.ends_with("running_mean") => (-0.2, 0.2),
-            n if n.ends_with("running_var") => (0.5, 1.5),
-            n if n.ends_with("out.bias") => (-1.0, 1.0),
-            _ => continue,
-        };
-        copy_uniform(&t.tensor, lo, hi, &mut rng);
-    }
-}
-
-/// The largest difference of two outputs relative to the size of the values.
-#[track_caller]
-pub(crate) fn assert_same(got: &Tensor, want: &Tensor, tol: f32, what: &str) {
-    assert_eq!(got.dims(), want.dims(), "{what}");
-    let (got, want) = (f32v(got), f32v(want));
-    let scale = want.iter().fold(1.0f32, |m, v| m.max(v.abs()));
-    let off = got.iter().zip(&want).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
-    assert!(off <= tol * scale, "{what}: off by {off}, values up to {scale}");
-}
+crate::short_fns!(
+    pub(crate) fn randomize(m: &dyn Module, seed: u64) => { let _g = no_grad(); let mut rng = Rng::seed(seed); for t in m.named_tensors() { let (lo, hi) = match t.name.as_str() { n if n.ends_with("running_mean") => (-0.2, 0.2), n if n.ends_with("running_var") => (0.5, 1.5), n if n.ends_with("out.bias") => (-1.0, 1.0), _ => continue, }; copy_uniform(&t.tensor, lo, hi, &mut rng); } } => "Weights of a trained model's size: fresh ones leave the outputs of the last layers nearly equal.";
+    #[track_caller] pub(crate) fn assert_same(got: &Tensor, want: &Tensor, tol: f32, what: &str) => { assert_eq!(got.dims(), want.dims(), "{what}"); let (got, want) = (f32v(got), f32v(want)); let scale = want.iter().fold(1.0f32, |m, v| m.max(v.abs())); let off = got.iter().zip(&want).fold(0.0f32, |m, (a, b)| m.max((a - b).abs())); assert!(off <= tol * scale, "{what}: off by {off}, values up to {scale}"); } => "The largest difference of two outputs relative to the size of the values.";
+);
 
 /// The first `len` images of a dataset, of which image 1 cannot be read.
 pub(crate) struct Damaged<D>(pub D, pub usize);
@@ -128,15 +79,9 @@ impl<L: folo_data::dataset::task::TaskLabel, D: TaskDataset<L>> TaskDataset<L> f
     );
 }
 
-/// The first training batch of `data`.
-pub(crate) fn first_batch<L: folo_data::dataset::task::TaskLabel>(
-    data: &dyn TaskDataset<L>,
-    batch_size: usize,
-    imgsz: u32,
-) -> folo_data::dataset::task::TaskBatch<L> {
-    let cfg = TaskLoaderConfig { batch_size, imgsz, seed: 0, shuffle: false, flip_lr: 0.0 };
-    epoch_batches(data, &cfg, 0).unwrap().next().unwrap().unwrap()
-}
+crate::short_fns!(
+    pub(crate) fn first_batch<L: folo_data::dataset::task::TaskLabel>(data: &dyn TaskDataset<L>, batch_size: usize, imgsz: u32,) -> folo_data::dataset::task::TaskBatch<L> => { let cfg = TaskLoaderConfig { batch_size, imgsz, seed: 0, shuffle: false, flip_lr: 0.0 }; epoch_batches(data, &cfg, 0).unwrap().next().unwrap().unwrap() } => "The first training batch of `data`.";
+);
 
 /// The loss is finite, reaches every weight, and is the same on a GPU, gradients included.
 pub(crate) fn check_loss_and_gradients<M: TaskModel>(
@@ -191,11 +136,9 @@ pub(crate) fn check_loss_and_gradients<M: TaskModel>(
     assert_grad_norms_close(&got, &want, tol, 1e-6);
 }
 
-/// Euclidean EMA lag ratio `||avg - cur|| / ||start - cur||`.
-pub(crate) fn ema_lag_ratio(start: &[f32], average: &[f32], current: &[f32]) -> f32 {
-    let dist = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt();
-    dist(average, current) / dist(start, current)
-}
+crate::short_fns!(
+    pub(crate) fn ema_lag_ratio(start: &[f32], average: &[f32], current: &[f32]) -> f32 => { let dist = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt(); dist(average, current) / dist(start, current) } => "Euclidean EMA lag ratio `||avg - cur|| / ||start - cur||`.";
+);
 
 /// Checks common custom task `.folo` metadata keys (`task`, `family`, `spec`, `arch`, `imgsz`, `classes`).
 #[track_caller]

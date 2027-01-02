@@ -12,29 +12,26 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::copy_named_tensors;
 
-/// The `folo.config` object of a task model: what a detection file keeps in `folo.arch`, `folo.classes` and
-/// `folo.imgsz`, the config of the detector whose backbone it uses, and the task's own settings `E`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct TaskConfig<E> {
-    pub family: String,
-    pub spec: u32,
-    /// Architecture of the detector it is built on: `folo-n`, `folo2-s`, …
-    pub arch: String,
-    pub classes: Vec<String>,
-    pub imgsz: u32,
-    pub detector: ModelConfig,
-    #[serde(flatten)]
-    pub task: E,
-}
+crate::pub_structs! {
+    /// The `folo.config` object of a task model: what a detection file keeps in `folo.arch`, `folo.classes` and
+    /// `folo.imgsz`, the config of the detector whose backbone it uses, and the task's own settings `E`.
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    pub(crate) struct TaskConfig<E> {
+        pub family: String,
+        pub spec: u32,
+        pub arch: String => "Architecture of the detector it is built on: `folo-n`, `folo2-s`, …",
+        pub classes: Vec<String>,
+        pub imgsz: u32,
+        pub detector: ModelConfig,
+        #[serde(flatten)] pub task: E,
+    }
 
-/// The names that mark one task's files.
-pub(crate) struct TaskFormat {
-    /// `folo.task`.
-    pub task: &'static str,
-    /// `folo.config.family`.
-    pub family: &'static str,
-    /// `folo.config.spec`.
-    pub spec: u32,
+    /// The names that mark one task's files.
+    pub(crate) struct TaskFormat {
+        pub task: &'static str => "`folo.task`.",
+        pub family: &'static str => "`folo.config.family`.",
+        pub spec: u32 => "`folo.config.spec`.",
+    }
 }
 
 fn base_arch(detector: &ModelConfig) -> String {
@@ -42,29 +39,11 @@ fn base_arch(detector: &ModelConfig) -> String {
 }
 
 impl TaskFormat {
-    /// `folo.arch` of a model on the backbone of `detector`: `folo-n-obb`, …
-    pub fn arch(&self, detector: &ModelConfig) -> String {
-        format!("{}-{}", base_arch(detector), self.task)
-    }
-
-    pub fn task_config<E>(
-        &self,
-        detector: ModelConfig,
-        classes: Vec<String>,
-        imgsz: u32,
-        task: E,
-    ) -> TaskConfig<E> {
-        let (family, arch) = (self.family.into(), base_arch(&detector));
-        TaskConfig { family, spec: self.spec, arch, classes, imgsz, detector, task }
-    }
-
-    /// Metadata of a weights file.
-    pub fn metadata<E: Serialize>(&self, config: &TaskConfig<E>, fused: bool) -> Result<FileMetadata> {
-        let (kind, arch) = (TaskKind::Other(self.task.into()), self.arch(&config.detector));
-        let mut meta = CustomMetadata::new(kind, FileKind::Weights, arch, config)?;
-        meta.fused = fused;
-        Ok(FileMetadata::Custom(meta))
-    }
+    crate::short_fns!(
+        pub fn arch(&self, detector: &ModelConfig) -> String => format!("{}-{}", base_arch(detector), self.task) => "`folo.arch` of a model on the backbone of `detector`: `folo-n-obb`, …";
+        pub fn task_config<E>(&self, detector: ModelConfig, classes: Vec<String>, imgsz: u32, task: E,) -> TaskConfig<E> => { let (family, arch) = (self.family.into(), base_arch(&detector)); TaskConfig { family, spec: self.spec, arch, classes, imgsz, detector, task } };
+        pub fn metadata<E: Serialize>(&self, config: &TaskConfig<E>, fused: bool) -> Result<FileMetadata> => { let (kind, arch) = (TaskKind::Other(self.task.into()), self.arch(&config.detector)); let mut meta = CustomMetadata::new(kind, FileKind::Weights, arch, config)?; meta.fused = fused; Ok(FileMetadata::Custom(meta)) } => "Metadata of a weights file.";
+    );
 
     /// The config of `file`, after checking that the file belongs to this task and its numbers agree.
     pub fn config<E: DeserializeOwned>(&self, file: &FoloFile) -> Result<TaskConfig<E>> {
@@ -91,29 +70,10 @@ impl TaskFormat {
     }
 }
 
-pub(crate) fn check_classes(classes: &[String], n: usize) -> Result<()> {
-    if classes.len() != n {
-        return Err(Error::Invalid(format!("the model has {n} classes, got {} names", classes.len())));
-    }
-    Ok(())
-}
-
-/// Fuses `model` if `file` is fused, strictly loads weights, and switches to eval mode for inference.
-pub(crate) fn finalize_from_file<M: Module>(
-    file: &FoloFile,
-    purpose: Purpose,
-    mut model: M,
-    fuse: impl FnOnce(&mut M) -> Result<()>,
-) -> Result<M> {
-    if file.file_metadata().fused() {
-        fuse(&mut model)?;
-    }
-    file.load(&model, &LoadOptions::strict(purpose))?;
-    if purpose == Purpose::Inference {
-        model.eval();
-    }
-    Ok(model)
-}
+crate::short_fns!(
+    pub(crate) fn check_classes(classes: &[String], n: usize) -> Result<()> => { if classes.len() != n { return Err(Error::Invalid(format!("the model has {n} classes, got {} names", classes.len()))); } Ok(()) };
+    pub(crate) fn finalize_from_file<M: Module>(file: &FoloFile, purpose: Purpose, mut model: M, fuse: impl FnOnce(&mut M) -> Result<()>,) -> Result<M> => { if file.file_metadata().fused() { fuse(&mut model)?; } file.load(&model, &LoadOptions::strict(purpose))?; if purpose == Purpose::Inference { model.eval(); } Ok(model) } => "Fuses `model` if `file` is fused, strictly loads weights, and switches to eval mode for inference.";
+);
 
 /// Build a fused `F32` CPU copy of `model` and write it as an exported `.folo` file in `dtype`.
 #[allow(clippy::too_many_arguments)]

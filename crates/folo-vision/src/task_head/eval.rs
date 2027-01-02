@@ -46,14 +46,10 @@ pub(crate) struct Target {
 }
 
 impl Target {
-    /// An ordinary object.
-    pub fn object(class: u32) -> Self {
-        Target { class, ignore: false, crowd: false }
-    }
-
-    fn ignored(&self) -> bool {
-        self.ignore || self.crowd
-    }
+    crate::short_fns!(
+        pub fn object(class: u32) -> Self => Target { class, ignore: false, crowd: false } => "An ordinary object.";
+        fn ignored(&self) -> bool => self.ignore || self.crowd;
+    );
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -74,16 +70,9 @@ pub(crate) struct OverlapEvaluator {
 }
 
 impl OverlapEvaluator {
-    /// `max_dets` is COCO's `maxDets`: only so many detections per image and class count.
-    pub fn new(num_classes: usize, max_dets: usize) -> Self {
-        OverlapEvaluator {
-            max_dets,
-            thresholds: iou_thresholds(),
-            matches: vec![Vec::new(); num_classes],
-            truths: vec![0; num_classes],
-            num_images: 0,
-        }
-    }
+    crate::short_fns!(
+        pub fn new(num_classes: usize, max_dets: usize) -> Self => OverlapEvaluator { max_dets, thresholds: iou_thresholds(), matches: vec![Vec::new(); num_classes], truths: vec![0; num_classes], num_images: 0, } => "`max_dets` is COCO's `maxDets`: only so many detections per image and class count.";
+    );
 
     /// Adds one image. `overlap(d, t)` compares detection `d` with truth `t` and is called for pairs of one class
     /// only.

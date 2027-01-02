@@ -35,26 +35,10 @@ impl Predictor {
     }
 }
 
-/// Validate optional Box-Edges area-fraction gate (`(0.0, 1.0]`, finite).
-pub fn validate_edge_max_area_frac(frac: Option<f32>) -> Result<()> {
-    if let Some(v) = frac
-        && (!v.is_finite() || v <= 0.0 || v > 1.0)
-    {
-        return Err(crate::Error::Config(format!(
-            "edge_max_area_frac must be finite and in (0, 1], got {v}"
-        )));
-    }
-    Ok(())
-}
-
-#[inline]
-fn exceeds_max_area(bbox: Xyxy, bounds: [f32; 4], max_area_frac: Option<f32>) -> bool {
-    let Some(max_frac) = max_area_frac else {
-        return false;
-    };
-    let img_area = (bounds[2] - bounds[0]) * (bounds[3] - bounds[1]);
-    img_area > 0.0 && bbox.area() / img_area > max_frac
-}
+crate::short_fns!(
+    pub fn validate_edge_max_area_frac(frac: Option<f32>) -> Result<()> => { if let Some(v) = frac && (!v.is_finite() || v <= 0.0 || v > 1.0) { return Err(crate::Error::Config(format!("edge_max_area_frac must be finite and in (0, 1], got {v}"))); } Ok(()) } => "Validate optional Box-Edges area-fraction gate (`(0.0, 1.0]`, finite).";
+    #[inline] fn exceeds_max_area(bbox: Xyxy, bounds: [f32; 4], max_area_frac: Option<f32>) -> bool => { let Some(max_frac) = max_area_frac else { return false; }; let img_area = (bounds[2] - bounds[0]) * (bounds[3] - bounds[1]); img_area > 0.0 && bbox.area() / img_area > max_frac };
+);
 
 impl EdgeRefineOptions<'_> {
     pub(crate) fn validate(self, refine_edges: bool) -> Result<()> {
@@ -164,21 +148,10 @@ pub(super) fn refine_batch_rgb0(
     );
 }
 
-#[inline]
-fn clamp_eligible_box(d: &Detection, bounds: [f32; 4], max_area_frac: Option<f32>) -> Option<[f32; 4]> {
-    if !(FLOOR..=1.).contains(&d.score) || !good(d.bbox) {
-        return None;
-    }
-    let b = d.bbox.to_array();
-    let x = std::array::from_fn(|i| b[i].clamp(bounds[i % 2], bounds[i % 2 + 2]));
-    let clamped = Xyxy::from_array(x);
-    (good(clamped) && !exceeds_max_area(clamped, bounds, max_area_frac)).then_some(x)
-}
-
-#[cfg(test)]
-fn refine_image(img: &Image, lb: &Letterbox, dets: &mut [Detection]) {
-    refine_image_inner(img, lb, dets, false, None, EdgeParams::from_option(None));
-}
+crate::short_fns!(
+    #[inline] fn clamp_eligible_box(d: &Detection, bounds: [f32; 4], max_area_frac: Option<f32>) -> Option<[f32; 4]> => { if !(FLOOR..=1.).contains(&d.score) || !good(d.bbox) { return None; } let b = d.bbox.to_array(); let x = std::array::from_fn(|i| b[i].clamp(bounds[i % 2], bounds[i % 2 + 2])); let clamped = Xyxy::from_array(x); (good(clamped) && !exceeds_max_area(clamped, bounds, max_area_frac)).then_some(x) };
+    #[cfg(test)] fn refine_image(img: &Image, lb: &Letterbox, dets: &mut [Detection]) => { refine_image_inner(img, lb, dets, false, None, EdgeParams::from_option(None)); };
+);
 
 /// Collect the sorted unique resized-window row indices (`0..rh`) sampled by eligible detections in `dets[..LIMIT]`.
 fn collect_required_rows(
@@ -354,16 +327,9 @@ fn f32_norm_to_u8_f32(v: f32) -> f32 {
     f32::from((v * 255.0 + 0.5) as u8)
 }
 
-#[inline(always)]
-fn bilinear_planar(x: Tap, y: Tap, plane: usize, load: impl Fn(usize) -> f32) -> [f32; 3] {
-    let (u, v) = (x.fraction, y.fraction);
-    let (iu, iv) = (1. - u, 1. - v);
-    let (i00, i10, i01, i11) = (y.index + x.index, y.index + x.next, y.next + x.index, y.next + x.next);
-    std::array::from_fn(|k| {
-        let off = k * plane;
-        iv * (iu * load(off + i00) + u * load(off + i10)) + v * (iu * load(off + i01) + u * load(off + i11))
-    })
-}
+crate::short_fns!(
+    #[inline(always)] fn bilinear_planar(x: Tap, y: Tap, plane: usize, load: impl Fn(usize) -> f32) -> [f32; 3] => { let (u, v) = (x.fraction, y.fraction); let (iu, iv) = (1. - u, 1. - v); let (i00, i10, i01, i11) = (y.index + x.index, y.index + x.next, y.next + x.index, y.next + x.next); std::array::from_fn(|k| { let off = k * plane; iv * (iu * load(off + i00) + u * load(off + i10)) + v * (iu * load(off + i01) + u * load(off + i11)) }) };
+);
 
 #[inline(always)]
 fn bilinear_interleaved(x: Tap, y: Tap, origin: usize, data: &[u8]) -> [f32; 3] {
@@ -414,47 +380,13 @@ impl Pixels<'_> {
 }
 
 impl<'a> Canvas<'a> {
-    fn planar(pixels: &'a [u8], width: usize, meta: &ImageMeta) -> Self {
-        let [x, y] = meta.pad;
-        let [w, h] = std::array::from_fn(|i| (meta.orig_size[i] as f32 * meta.ratio[i]).round());
-        Self {
-            pixels: Pixels::PlanarU8 { data: pixels, plane: pixels.len() / 3 },
-            row: width,
-            bounds: [x, y, x + w, y + h],
-        }
-    }
-
-    fn planar_f32(pixels: &'a [f32], height: usize, width: usize, lb: &Letterbox) -> Self {
-        Self {
-            pixels: Pixels::PlanarF32 { data: pixels, plane: height * width },
-            row: width,
-            bounds: lb_bounds(lb),
-        }
-    }
-
-    fn rgb0(words: &'a [u32], width: usize, lb: &Letterbox) -> Self {
-        Self { pixels: Pixels::Rgb0U32 { data: words }, row: width, bounds: lb_bounds(lb) }
-    }
-
-    fn rgb(img: &'a Image, [x, y]: [f32; 2]) -> Self {
-        Self {
-            pixels: Pixels::RgbU8 {
-                data: &img.data,
-                origin: (y as usize * img.width as usize + x as usize) * 3,
-            },
-            row: img.width as usize * 3,
-            bounds: [x, y, x + img.width as f32, y + img.height as f32],
-        }
-    }
-
-    fn sparse_rgb(data: &'a [u8], row_map: &'a [u32], lb: &Letterbox) -> Self {
-        let [x, y] = lb.pad;
-        Self {
-            pixels: Pixels::SparseRgbU8 { data, row_map, pad_x: x as usize, pad_y: y as usize },
-            row: lb.resized[0] as usize * 3,
-            bounds: lb_bounds(lb),
-        }
-    }
+    crate::short_fns!(
+        fn planar(pixels: &'a [u8], width: usize, meta: &ImageMeta) -> Self => { let [x, y] = meta.pad; let [w, h] = std::array::from_fn(|i| (meta.orig_size[i] as f32 * meta.ratio[i]).round()); Self { pixels: Pixels::PlanarU8 { data: pixels, plane: pixels.len() / 3 }, row: width, bounds: [x, y, x + w, y + h], } };
+        fn planar_f32(pixels: &'a [f32], height: usize, width: usize, lb: &Letterbox) -> Self => Self { pixels: Pixels::PlanarF32 { data: pixels, plane: height * width }, row: width, bounds: lb_bounds(lb), };
+        fn rgb0(words: &'a [u32], width: usize, lb: &Letterbox) -> Self => Self { pixels: Pixels::Rgb0U32 { data: words }, row: width, bounds: lb_bounds(lb) };
+        fn rgb(img: &'a Image, [x, y]: [f32; 2]) -> Self => Self { pixels: Pixels::RgbU8 { data: &img.data, origin: (y as usize * img.width as usize + x as usize) * 3, }, row: img.width as usize * 3, bounds: [x, y, x + img.width as f32, y + img.height as f32], };
+        fn sparse_rgb(data: &'a [u8], row_map: &'a [u32], lb: &Letterbox) -> Self => { let [x, y] = lb.pad; Self { pixels: Pixels::SparseRgbU8 { data, row_map, pad_x: x as usize, pad_y: y as usize }, row: lb.resized[0] as usize * 3, bounds: lb_bounds(lb), } };
+    );
 
     fn taps<const N: usize>(&self, at: [f32; N], axis: usize) -> [Tap; N] {
         // Clamp to the real image, even in a padded canvas. At the
@@ -485,17 +417,10 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    #[cfg(test)]
-    fn tap(&self, at: f32, axis: usize) -> Tap {
-        let [tap] = self.taps([at], axis);
-        tap
-    }
-
-    #[cfg(test)]
-    #[inline(always)]
-    fn sample(&self, x: Tap, y: Tap) -> [f32; 3] {
-        self.pixels.sample_at(x, y)
-    }
+    crate::short_fns!(
+        #[cfg(test)] fn tap(&self, at: f32, axis: usize) -> Tap => { let [tap] = self.taps([at], axis); tap };
+        #[cfg(test)] #[inline(always)] fn sample(&self, x: Tap, y: Tap) -> [f32; 3] => self.pixels.sample_at(x, y);
+    );
 
     #[inline(always)]
     fn sample_row(&self, taps: &[Tap; STEPS + 1], along: Tap, axis: usize) -> [[f32; 3]; STEPS + 1] {
@@ -560,26 +485,24 @@ fn normal(width: f32) -> f32 {
     width.clamp(32., 200.)
 }
 
-/// Sample positions of one box: on each side, 21 taps across the edge on 16 parallel scans along it.
-struct Strips {
-    /// By side, ordered from inside to outside.
-    taps: [[Tap; STEPS + 1]; 4],
-    /// By axis of the edge normal. Opposite sides share their scans, each at the midpoint of a
-    /// different tangential interval.
-    along: [[Tap; ALONG]; 2],
-    /// By axis: contrast weight of each interval between neighboring taps.
-    dx: [[f32; STEPS]; 2],
-}
+crate::pub_structs! {
+    /// Sample positions of one box: on each side, 21 taps across the edge on 16 parallel scans along it.
+    struct Strips {
+        taps: [[Tap; STEPS + 1]; 4] => "By side, ordered from inside to outside.",
+        along: [[Tap; ALONG]; 2] => "By axis of the edge normal. Opposite sides share their scans, each at the midpoint of a\ndifferent tangential interval.",
+        dx: [[f32; STEPS]; 2] => "By axis: contrast weight of each interval between neighboring taps.",
+    }
 
-/// Per interval: contrast, relative contrast, its square, luminance slope, adjacent-scan agreement
-/// and peak-normalized contrast, each summed over the scans. The rest are totals over the strip.
-#[derive(Default)]
-struct StripStats {
-    steps: [[f32; STEPS]; 6],
-    raw: f32,
-    front: f32,
-    den: f32,
-    den2: f32,
+    /// Per interval: contrast, relative contrast, its square, luminance slope, adjacent-scan agreement
+    /// and peak-normalized contrast, each summed over the scans. The rest are totals over the strip.
+    #[derive(Default)]
+    struct StripStats {
+        steps: [[f32; STEPS]; 6],
+        raw: f32,
+        front: f32,
+        den: f32,
+        den2: f32,
+    }
 }
 
 impl Strips {
@@ -670,12 +593,9 @@ fn strip_stats(img: &Canvas<'_>, strips: &Strips) -> [StripStats; 4] {
     std::array::from_fn(|side| strip_stats_scalar(img, strips, side))
 }
 
-/// The 136 raw features of each side of `d`.
-fn features(img: &Canvas<'_>, d: &Detection, rank: usize) -> [[f32; COLS]; 4] {
-    let b = d.bbox.to_array();
-    let stats = strip_stats(img, &Strips::new(img, b));
-    std::array::from_fn(|side| side_features(img.bounds, d, side, rank, &stats[side]))
-}
+crate::short_fns!(
+    fn features(img: &Canvas<'_>, d: &Detection, rank: usize) -> [[f32; COLS]; 4] => { let b = d.bbox.to_array(); let stats = strip_stats(img, &Strips::new(img, b)); std::array::from_fn(|side| side_features(img.bounds, d, side, rank, &stats[side])) } => "The 136 raw features of each side of `d`.";
+);
 
 fn side_features(
     bound: [f32; 4],

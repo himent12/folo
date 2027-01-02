@@ -35,12 +35,9 @@ pub_structs! {
 impl_default!(SemSegLossConfig { ce_gain: 1.0, dice_gain: 1.0 });
 
 impl SemSegLossConfig {
-    pub(super) fn check(&self) -> Result<()> {
-        for (name, gain) in [("ce_gain", self.ce_gain), ("dice_gain", self.dice_gain)] {
-            config_error_if!(!(gain.is_finite() && gain >= 0.0), "{name} must be 0 or more, got {gain}");
-        }
-        Ok(())
-    }
+    crate::short_fns!(
+        pub(super) fn check(&self) -> Result<()> => { for (name, gain) in [("ce_gain", self.ce_gain), ("dice_gain", self.dice_gain)] { config_error_if!(!(gain.is_finite() && gain >= 0.0), "{name} must be 0 or more, got {gain}"); } Ok(()) };
+    );
 }
 
 impl SemSegLossItems {
@@ -60,41 +57,12 @@ struct Upsample {
 }
 
 impl Upsample {
-    fn new(factor: usize) -> Self {
-        let shift = if factor.is_multiple_of(2) { 0.5 } else { 0.0 };
-        let weights = (0..factor).map(|k| (k as f32 + shift) / factor as f32).collect();
-        Upsample { factor, lead: factor.div_ceil(2), weights }
-    }
-
-    short_fns!(
+    crate::short_fns!(
+        fn new(factor: usize) -> Self => { let shift = if factor.is_multiple_of(2) { 0.5 } else { 0.0 }; let weights = (0..factor).map(|k| (k as f32 + shift) / factor as f32).collect(); Upsample { factor, lead: factor.div_ceil(2), weights } };
         fn inputs(&self, cell: usize, n: usize) -> [usize; 2] => [cell.saturating_sub(1), cell.min(n - 1)] => "The two inputs of `cell` among `n`.";
+        #[inline(always)] fn row(&self, x: &[f32], out: &mut [f32]) => for (cell, out) in out.chunks_exact_mut(self.factor).enumerate() { let [a, b] = self.inputs(cell, x.len()).map(|i| x[i]); for (o, w) in out.iter_mut().zip(&self.weights) { *o = a + (b - a) * w; } } => "All cells of a row, those outside included.";
+        #[inline(always)] fn row_transposed(&self, y: &[f32], out: &mut [f32]) => for (cell, y) in y.chunks_exact(self.factor).enumerate() { let (mut all, mut to_b) = (0.0f32, 0.0f32); for (v, w) in y.iter().zip(&self.weights) { all += v; to_b += v * w; } let [a, b] = self.inputs(cell, out.len()); out[a] += all - to_b; out[b] += to_b; } => "Adds the transpose of [`Upsample::row`].";
     );
-
-    /// All cells of a row, those outside included.
-    #[inline(always)]
-    fn row(&self, x: &[f32], out: &mut [f32]) {
-        for (cell, out) in out.chunks_exact_mut(self.factor).enumerate() {
-            let [a, b] = self.inputs(cell, x.len()).map(|i| x[i]);
-            for (o, w) in out.iter_mut().zip(&self.weights) {
-                *o = a + (b - a) * w;
-            }
-        }
-    }
-
-    /// Adds the transpose of [`Upsample::row`].
-    #[inline(always)]
-    fn row_transposed(&self, y: &[f32], out: &mut [f32]) {
-        for (cell, y) in y.chunks_exact(self.factor).enumerate() {
-            let (mut all, mut to_b) = (0.0f32, 0.0f32);
-            for (v, w) in y.iter().zip(&self.weights) {
-                all += v;
-                to_b += v * w;
-            }
-            let [a, b] = self.inputs(cell, out.len());
-            out[a] += all - to_b;
-            out[b] += to_b;
-        }
-    }
 }
 
 /// Sums over the pixels with a class: what both terms and their gradients need.
@@ -110,70 +78,45 @@ struct Sums {
 impl Sums {
     short_fns!(fn new(classes: usize) -> Self => Sums { ce: 0.0, pixels: 0, classes: vec![[0.0; 3]; classes] };);
 
-    fn merge(mut self, other: Self) -> Self {
-        self.ce += other.ce;
-        self.pixels += other.pixels;
-        for (a, b) in self.classes.iter_mut().zip(other.classes) {
-            *a = std::array::from_fn(|i| a[i] + b[i]);
-        }
-        self
+    crate::short_fns!(
+        fn merge(mut self, other: Self) -> Self => { self.ce += other.ce; self.pixels += other.pixels; for (a, b) in self.classes.iter_mut().zip(other.classes) { *a = std::array::from_fn(|i| a[i] + b[i]); } self };
+    );
+}
+
+crate::pub_structs! {
+    /// The derivative of the loss for a pixel's class probabilities, apart from the pixel itself.
+    struct Slopes {
+        ce: f32 => "Of the cross-entropy, per pixel.",
+        dice: Vec<[f32; 2]> => "Of the Dice term for each class's probability, `[anywhere, more on its own pixels]`.",
     }
-}
 
-/// The derivative of the loss for a pixel's class probabilities, apart from the pixel itself.
-struct Slopes {
-    /// Of the cross-entropy, per pixel.
-    ce: f32,
-    /// Of the Dice term for each class's probability, `[anywhere, more on its own pixels]`.
-    dice: Vec<[f32; 2]>,
-}
+    /// Room for one row of the masks with all classes, reused from row to row.
+    struct Scratch {
+        wide: Vec<f32> => "`[2, classes, width]`: the rows of logits around a cell, upsampled to the width of the masks.",
+        grads: Vec<f32> => "The gradient of `wide`.",
+        values: Vec<f32> => "`[classes, width]` logits, then probabilities.",
+        truth: Vec<u8> => "The class of each pixel, with the pixels outside the mask ignored.",
+        valid: Vec<f32> => "1 where a pixel has a class, else 0.",
+        max: Vec<f32>,
+        gap: Vec<f32> => "How far the logit of a pixel's class is below the largest one. Not set for pixels without a class.",
+        scale: Vec<f32> => "One over the sum of `e^(logit - max)`.",
+        mean: Vec<f32>,
+    }
 
-/// Room for one row of the masks with all classes, reused from row to row.
-struct Scratch {
-    /// `[2, classes, width]`: the rows of logits around a cell, upsampled to the width of the masks.
-    wide: Vec<f32>,
-    /// The gradient of `wide`.
-    grads: Vec<f32>,
-    /// `[classes, width]` logits, then probabilities.
-    values: Vec<f32>,
-    /// The class of each pixel, with the pixels outside the mask ignored.
-    truth: Vec<u8>,
-    /// 1 where a pixel has a class, else 0.
-    valid: Vec<f32>,
-    max: Vec<f32>,
-    /// How far the logit of a pixel's class is below the largest one. Not set for pixels without a class.
-    gap: Vec<f32>,
-    /// One over the sum of `e^(logit - max)`.
-    scale: Vec<f32>,
-    mean: Vec<f32>,
-}
-
-/// One image's logits and masks.
-struct View<'a> {
-    logits: &'a [f32],
-    mask: &'a [u8],
-    /// Classes, height and width of the logits.
-    dims: [usize; 3],
-    ignore: u8,
-    up: &'a Upsample,
+    /// One image's logits and masks.
+    struct View<'a> {
+        logits: &'a [f32],
+        mask: &'a [u8],
+        dims: [usize; 3] => "Classes, height and width of the logits.",
+        ignore: u8,
+        up: &'a Upsample,
+    }
 }
 
 impl View<'_> {
-    fn scratch(&self) -> Scratch {
-        let [nc, _, w] = self.dims;
-        let row = (w + 1) * self.up.factor;
-        Scratch {
-            wide: vec![0.0; 2 * nc * row],
-            grads: vec![0.0; 2 * nc * row],
-            values: vec![0.0; nc * row],
-            truth: vec![self.ignore; row],
-            valid: vec![0.0; row],
-            max: vec![0.0; row],
-            gap: vec![0.0; row],
-            scale: vec![0.0; row],
-            mean: vec![0.0; row],
-        }
-    }
+    crate::short_fns!(
+        fn scratch(&self) -> Scratch => { let [nc, _, w] = self.dims; let row = (w + 1) * self.up.factor; Scratch { wide: vec![0.0; 2 * nc * row], grads: vec![0.0; 2 * nc * row], values: vec![0.0; nc * row], truth: vec![self.ignore; row], valid: vec![0.0; row], max: vec![0.0; row], gap: vec![0.0; row], scale: vec![0.0; row], mean: vec![0.0; row], } };
+    );
 
     /// Calls `f` for every mask row in a cell between two rows of logits, with the weight of the second one and the
     /// class probabilities in `scratch.values`. `scratch.gap` and `scratch.scale` belong to that row too. Rows without

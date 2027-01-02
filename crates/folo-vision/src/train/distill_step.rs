@@ -22,19 +22,11 @@ pub(super) struct KdReport {
 
 impl KdReport {
     const KEYS: [&'static str; 6] = ["cwd", "vfm", "vfm_p4", "vfm_p3", "vfm_rel", "iou"];
-    fn scalars(self) -> [Option<f32>; 6] {
-        [self.cwd, self.vfm, self.vfm_p4, self.vfm_p3, self.vfm_rel, self.iou]
-    }
-    pub(super) fn is_finite(self) -> bool {
-        self.detector.is_none_or(|(c, d)| c.is_finite() && d.is_finite())
-            && self.scalars().into_iter().all(|v| v.is_none_or(f32::is_finite))
-    }
-    pub(super) fn note(self) -> String {
-        let det = self.detector.into_iter().flat_map(|(c, d)| [format!("cls {c}"), format!("dfl {d}")]);
-        let rest =
-            Self::KEYS.into_iter().zip(self.scalars()).filter_map(|(k, v)| v.map(|v| format!("{k} {v}")));
-        format!(" (distillation {})", det.chain(rest).collect::<Vec<_>>().join(", "))
-    }
+    crate::short_fns!(
+        fn scalars(self) -> [Option<f32>; 6] => [self.cwd, self.vfm, self.vfm_p4, self.vfm_p3, self.vfm_rel, self.iou];
+        pub(super) fn is_finite(self) -> bool => self.detector.is_none_or(|(c, d)| c.is_finite() && d.is_finite()) && self.scalars().into_iter().all(|v| v.is_none_or(f32::is_finite));
+        pub(super) fn note(self) -> String => { let det = self.detector.into_iter().flat_map(|(c, d)| [format!("cls {c}"), format!("dfl {d}")]); let rest = Self::KEYS.into_iter().zip(self.scalars()).filter_map(|(k, v)| v.map(|v| format!("{k} {v}"))); format!(" (distillation {})", det.chain(rest).collect::<Vec<_>>().join(", ")) };
+    );
 }
 
 /// Device-resident detached VFM target/mask pairs for one training batch.

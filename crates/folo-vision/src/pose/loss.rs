@@ -30,17 +30,15 @@ pub_structs! {
 
 impl_default!(KeypointLossConfig { keypoint_gain: 12.0, visibility_gain: 1.0 });
 
-/// The keypoints one anchor should predict.
-#[derive(Clone, Copy, Debug)]
-pub struct KeypointTarget<'a> {
-    /// Centre of the anchor's cell in input pixels.
-    pub anchor: [f32; 2],
-    /// Stride of the anchor's level.
-    pub stride: f32,
-    /// Area of the object's box in square input pixels.
-    pub area: f32,
-    /// Each keypoint in input pixels, `None` when it is not labelled.
-    pub keypoints: &'a [Option<[f32; 2]>],
+crate::pub_structs! {
+    /// The keypoints one anchor should predict.
+    #[derive(Clone, Copy, Debug)]
+    pub struct KeypointTarget<'a> {
+        pub anchor: [f32; 2] => "Centre of the anchor's cell in input pixels.",
+        pub stride: f32 => "Stride of the anchor's level.",
+        pub area: f32 => "Area of the object's box in square input pixels.",
+        pub keypoints: &'a [Option<[f32; 2]>] => "Each keypoint in input pixels, `None` when it is not labelled.",
+    }
 }
 
 impl KeypointLossItems {

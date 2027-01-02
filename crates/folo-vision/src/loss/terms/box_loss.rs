@@ -15,14 +15,8 @@ crate::short_fns!(
     pub fn wiou_v3_loss(b1: &Tensor, b2: &Tensor, alpha: f32, delta: f32, iou_mean: f32) -> Result<Tensor> => Ok(wiou_v3_loss_and_mean(b1, b2, alpha, delta, iou_mean)?.0) => "Differentiable Wise-IoU v3 loss (Tong et al. 2023) between rows of `b1` and `b2` (`[N, 4]`, `xyxy`).";
     pub fn rpiou_loss(b1: &Tensor, b2: &Tensor, beta: f32, kappa: f32, delta0: f32) -> Result<Tensor> => algebraic_box_loss("rpiou_loss", b1, b2, beta, kappa, delta0, rpiou_box_f64) => "Differentiable Rational-Focal Edge-Decoupled IoU loss (`R-PIoU`) between rows of `b1` and `b2` (`[N, 4]`).";
     pub fn saeiou_loss(b1: &Tensor, b2: &Tensor, beta: f32, kappa: f32, delta0: f32) -> Result<Tensor> => algebraic_box_loss("saeiou_loss", b1, b2, beta, kappa, delta0, saeiou_box_f64) => "Differentiable Scale-normalized Algebraic Edge IoU loss (`S-AEIoU`) between rows of `b1` and `b2` (`[N, 4]`).";
+    fn atan(x: &Tensor) -> Result<Tensor> => { let v: Vec<f32> = x.to_vec::<f32>()?.into_iter().map(f32::atan).collect(); let out = Tensor::from_vec(v, x.shape())?.to_device(x.device())?; let xs = x.detach(); Tensor::custom_op("atan", &[x], out, move |g| Ok(vec![Some(g.div(&xs.square()?.add_scalar(1.0)?)?)])) };
 );
-
-fn atan(x: &Tensor) -> Result<Tensor> {
-    let v: Vec<f32> = x.to_vec::<f32>()?.into_iter().map(f32::atan).collect();
-    let out = Tensor::from_vec(v, x.shape())?.to_device(x.device())?;
-    let xs = x.detach();
-    Tensor::custom_op("atan", &[x], out, move |g| Ok(vec![Some(g.div(&xs.square()?.add_scalar(1.0)?)?)]))
-}
 
 fn check_f32_dev(t: &Tensor, dev: folo_core::Device, op: &'static str) -> Result<()> {
     if t.dtype() != DType::F32 {
@@ -48,13 +42,9 @@ pub(super) fn check_box_pair(b1: &Tensor, b2: &Tensor, op: &'static str) -> Resu
     Ok(n1)
 }
 
-fn nonfinite_box_poison(b1: &Tensor, b2: &Tensor) -> Result<Tensor> {
-    let mask = {
-        let _g = no_grad();
-        b1.mul_scalar(0.0)?.add(&b2.mul_scalar(0.0)?)?.sum(1, false)?.unsqueeze(1)?
-    };
-    b1.mul(&mask)?.add(&b2.mul(&mask)?)?.sum(1, false)
-}
+crate::short_fns!(
+    fn nonfinite_box_poison(b1: &Tensor, b2: &Tensor) -> Result<Tensor> => { let mask = { let _g = no_grad(); b1.mul_scalar(0.0)?.add(&b2.mul_scalar(0.0)?)?.sum(1, false)?.unsqueeze(1)? }; b1.mul(&mask)?.add(&b2.mul(&mask)?)?.sum(1, false) };
+);
 
 fn nwd_box_f64(a: [f64; 4], b: [f64; 4], c: f64) -> (f64, [f64; 4], f64) {
     if !a.iter().chain(&b).all(|v| v.is_finite()) || !c.is_finite() || c <= 0.0 {
@@ -157,14 +147,9 @@ fn ciou_parts(b1: &Tensor, b2: &Tensor, use_clamp: bool) -> Result<CiouParts> {
     Ok(CiouParts { a, b, iou, rho2_over_c2, alpha_v: v.mul(&alpha)?, poison })
 }
 
-/// Differentiable CIoU (`docs/MODEL.md` §7.2) between rows of `b1` and `b2` (`[N, 4]`, `xyxy`), as `[N]`.
-pub fn ciou(b1: &Tensor, b2: &Tensor) -> Result<Tensor> {
-    if check_box_pair(b1, b2, "ciou")? == 0 {
-        return Tensor::zeros_with([0], DType::F32, b1.device());
-    }
-    let p = ciou_parts(b1, b2, true)?;
-    p.iou.sub(&p.rho2_over_c2.add(&p.alpha_v)?)?.add(&p.poison)
-}
+crate::short_fns!(
+    pub fn ciou(b1: &Tensor, b2: &Tensor) -> Result<Tensor> => { if check_box_pair(b1, b2, "ciou")? == 0 { return Tensor::zeros_with([0], DType::F32, b1.device()); } let p = ciou_parts(b1, b2, true)?; p.iou.sub(&p.rho2_over_c2.add(&p.alpha_v)?)?.add(&p.poison) } => "Differentiable CIoU (`docs/MODEL.md` §7.2) between rows of `b1` and `b2` (`[N, 4]`, `xyxy`), as `[N]`.";
+);
 
 /// Differentiable Inner-CIoU loss (Zhang et al. 2023) between rows of `b1` and `b2` (`[N, 4]`, `xyxy`).
 pub fn inner_ciou_loss(b1: &Tensor, b2: &Tensor, ratio: f32) -> Result<Tensor> {

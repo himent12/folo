@@ -179,23 +179,10 @@ fn score_forecast_linear_nonlinear<E: OmniEntry + ?Sized>(
     })
 }
 
-fn env_supports_2d_entity_gt_ids(env_name: &str) -> bool {
-    !matches!(env_name, "fps3d" | "flight3d" | "racer3d")
-}
-
-fn sanitize_tracks(
-    tracks: &[TrackedDetection],
-    num_classes: usize,
-    resolution: [u32; 2],
-) -> Vec<TrackedDetection> {
-    let mut out: Vec<_> = tracks
-        .iter()
-        .filter(|t| (t.class_id as usize) < num_classes)
-        .filter_map(|tr| super::clamp_tracked(tr, resolution, 1.0))
-        .collect();
-    out.sort_unstable_by_key(|t| t.track_id);
-    out
-}
+crate::short_fns!(
+    fn env_supports_2d_entity_gt_ids(env_name: &str) -> bool => !matches!(env_name, "fps3d" | "flight3d" | "racer3d");
+    fn sanitize_tracks(tracks: &[TrackedDetection], num_classes: usize, resolution: [u32; 2],) -> Vec<TrackedDetection> => { let mut out: Vec<_> = tracks.iter().filter(|t| (t.class_id as usize) < num_classes).filter_map(|tr| super::clamp_tracked(tr, resolution, 1.0)).collect(); out.sort_unstable_by_key(|t| t.track_id); out };
+);
 
 fn score_sustained_occlusion_and_identity<E: OmniEntry + ?Sized>(
     entry: &mut E,

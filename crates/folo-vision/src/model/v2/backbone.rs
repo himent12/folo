@@ -59,58 +59,23 @@ impl V2Backbone {
         pub fn as_convnext_mut(&mut self) -> Option<&mut ConvNeXtBackbone> => if let Self::ConvNeXt(c) = self { Some(c) } else { None } => "Mutably borrow the ConvNeXt backbone if this model uses `convnext_backbone`.";
     }
 
-    /// Enable or disable per-block gradient checkpointing (no effect on the CNN backbone).
-    pub fn set_grad_checkpoint(&mut self, on: bool) {
-        match self {
-            Self::Cnn(_) => {}
-            Self::Vit(v) => v.set_grad_checkpoint(on),
-            Self::ConvNeXt(c) => c.set_grad_checkpoint(on),
-        }
-    }
-
-    /// Whether per-block gradient checkpointing is on (always `false` on the CNN backbone).
-    pub fn grad_checkpoint(&self) -> bool {
-        match self {
-            Self::Cnn(_) => false,
-            Self::Vit(v) => v.grad_checkpoint(),
-            Self::ConvNeXt(c) => c.grad_checkpoint(),
-        }
-    }
-
-    /// Representative first backbone weight tensor (used to query the model's active device and dtype).
-    pub fn first_weight(&self) -> &Tensor {
-        match self {
-            Self::Cnn(b) => &b.stem.conv.conv.weight,
-            Self::Vit(v) => &v.patch_embed.weight,
-            Self::ConvNeXt(c) => &c.stem.conv.weight,
-        }
-    }
-
-    fn as_module(&self) -> &dyn Module {
-        match self {
-            Self::Cnn(b) => b.as_ref(),
-            Self::Vit(v) => v.as_ref(),
-            Self::ConvNeXt(c) => c.as_ref(),
-        }
-    }
+    crate::short_fns!(
+        pub fn set_grad_checkpoint(&mut self, on: bool) => match self { Self::Cnn(_) => {} Self::Vit(v) => v.set_grad_checkpoint(on), Self::ConvNeXt(c) => c.set_grad_checkpoint(on), } => "Enable or disable per-block gradient checkpointing (no effect on the CNN backbone).";
+        pub fn grad_checkpoint(&self) -> bool => match self { Self::Cnn(_) => false, Self::Vit(v) => v.grad_checkpoint(), Self::ConvNeXt(c) => c.grad_checkpoint(), } => "Whether per-block gradient checkpointing is on (always `false` on the CNN backbone).";
+        pub fn first_weight(&self) -> &Tensor => match self { Self::Cnn(b) => &b.stem.conv.conv.weight, Self::Vit(v) => &v.patch_embed.weight, Self::ConvNeXt(c) => &c.stem.conv.weight, } => "Representative first backbone weight tensor (used to query the model's active device and dtype).";
+        fn as_module(&self) -> &dyn Module => match self { Self::Cnn(b) => b.as_ref(), Self::Vit(v) => v.as_ref(), Self::ConvNeXt(c) => c.as_ref(), };
+    );
 }
 
 impl Module for V2Backbone {
-    fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
-        self.as_module().visit_tensors(f);
-    }
-
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        self.as_module().visit_children(f);
-    }
+    crate::short_fns!(
+        fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) => { self.as_module().visit_tensors(f); };
+        fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) => { self.as_module().visit_children(f); };
+    );
 }
 
 impl Fuse for V2Backbone {
-    fn fuse_(&mut self) -> Result<()> {
-        match self {
-            Self::Cnn(b) => b.fuse_(),
-            Self::Vit(v) => v.fuse_(),
-            Self::ConvNeXt(c) => c.fuse_(),
-        }
-    }
+    crate::short_fns!(
+        fn fuse_(&mut self) -> Result<()> => match self { Self::Cnn(b) => b.fuse_(), Self::Vit(v) => v.fuse_(), Self::ConvNeXt(c) => c.fuse_(), };
+    );
 }

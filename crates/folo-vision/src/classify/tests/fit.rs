@@ -35,18 +35,9 @@ fn model() -> FoloClassifier {
     FoloClassifier::with_rng(&c, ClassifyHeadConfig { embed: 64, dropout: 0.0 }, &mut Rng::seed(0)).unwrap()
 }
 
-fn config(epochs: u32) -> ClassifyTrainConfig {
-    let fit = FitConfig {
-        epochs,
-        optimizer: OptimKind::AdamW,
-        lr0: 0.004,
-        lrf: 0.1,
-        weight_decay: 0.0,
-        nominal_batch: 6,
-        ..FitConfig::default()
-    };
-    ClassifyTrainConfig { fit, label_smoothing: 0.0 }
-}
+crate::short_fns!(
+    fn config(epochs: u32) -> ClassifyTrainConfig => { let fit = FitConfig { epochs, optimizer: OptimKind::AdamW, lr0: 0.004, lrf: 0.1, weight_decay: 0.0, nominal_batch: 6, ..FitConfig::default() }; ClassifyTrainConfig { fit, label_smoothing: 0.0 } };
+);
 
 #[test]
 fn a_small_model_overfits_shapes() {

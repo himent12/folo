@@ -65,18 +65,10 @@ impl ActionForecastAccum {
         }
     }
 
-    pub(super) fn check_consistent(&self) -> Result<()> {
-        self.cons
-            .check("inconsistent predicted_action: step_rollout_autonomous must emit Some(action) or None consistently")
-            .map_err(OmniBenchError::Entry)
-    }
-
-    fn finalize(&self) -> (Option<f64>, Option<f64>) {
-        let acc = (self.disc_total > 0).then(|| clean_f64(self.disc_correct as f64 / self.disc_total as f64));
-        let mae = (self.cont_elem_total > 0)
-            .then(|| clean_f64(self.cont_abs_err_sum / self.cont_elem_total as f64));
-        (acc, mae)
-    }
+    crate::short_fns!(
+        pub(super) fn check_consistent(&self) -> Result<()> => self.cons.check("inconsistent predicted_action: step_rollout_autonomous must emit Some(action) or None consistently").map_err(OmniBenchError::Entry);
+        fn finalize(&self) -> (Option<f64>, Option<f64>) => { let acc = (self.disc_total > 0).then(|| clean_f64(self.disc_correct as f64 / self.disc_total as f64)); let mae = (self.cont_elem_total > 0).then(|| clean_f64(self.cont_abs_err_sum / self.cont_elem_total as f64)); (acc, mae) };
+    );
 }
 
 pub(super) fn evaluate_autonomous_rollouts<E: OmniEntry + ?Sized>(

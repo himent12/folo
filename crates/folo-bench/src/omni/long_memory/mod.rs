@@ -64,18 +64,14 @@ const MAX_LONG_MEMORY_TARGET_HISTORY: u64 = 16_000_000;
 const IOU_MATCH_THRESHOLD: f64 = 0.50;
 const NUM_SHARED_CLASSES: usize = 1;
 
-/// Object motion dynamics regime evaluated by [`evaluate_long_memory`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LongMemoryRegime {
-    /// Objects remain stationary inside the fixed occluder footprint: visible during warmup,
-    /// completely hidden behind the static occluder/blackout for `D` frames, then revealed.
-    #[default]
-    StationaryHidden,
-    /// Objects move continuously at exact integer velocity (`±1 px/frame`) across warmup,
-    /// occlusion, and reappearance without entry or exit teleportation, bouncing deterministically
-    /// between visible curtain rails (`FixedCurtain`) or frame walls (`FullBlackout`).
-    MovingBehindOccluder,
+crate::pub_enums! {
+    /// Object motion dynamics regime evaluated by [`evaluate_long_memory`].
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum LongMemoryRegime {
+        #[default] StationaryHidden => "Objects remain stationary inside the fixed occluder footprint: visible during warmup,\ncompletely hidden behind the static occluder/blackout for `D` frames, then revealed.",
+        MovingBehindOccluder => "Objects move continuously at exact integer velocity (`±1 px/frame`) across warmup,\nocclusion, and reappearance without entry or exit teleportation, bouncing deterministically\nbetween visible curtain rails (`FixedCurtain`) or frame walls (`FullBlackout`).",
+    }
 }
 
 impl LongMemoryRegime {
@@ -189,11 +185,9 @@ impl LongMemoryConfig {
         Ok(())
     }
 
-    fn sorted_durations(&self) -> Vec<u32> {
-        let mut ds = self.durations.clone();
-        ds.sort_unstable();
-        ds
-    }
+    crate::short_fns!(
+        fn sorted_durations(&self) -> Vec<u32> => { let mut ds = self.durations.clone(); ds.sort_unstable(); ds };
+    );
 }
 
 /// Minimal stateful contestant trait evaluated by [`evaluate_long_memory`].
@@ -466,19 +460,9 @@ fn compute_fingerprint(r: &LongMemoryReport) -> String {
 mod unit_tests {
     use super::*;
 
-    fn mk_score(d: u32, reid: f64) -> LongMemoryHorizonScore {
-        LongMemoryHorizonScore {
-            duration_frames: d,
-            duration_secs: d as f64 / 30.0,
-            in_occlusion_recall_iou50: reid,
-            in_occlusion_map50: reid,
-            reappearance_reid_rate: reid,
-            reappearance_map50: 1.0,
-            mean_occlusion_center_err_norm: None,
-            occluded_target_samples: 10,
-            reappear_target_samples: 10,
-        }
-    }
+    crate::short_fns!(
+        fn mk_score(d: u32, reid: f64) -> LongMemoryHorizonScore => LongMemoryHorizonScore { duration_frames: d, duration_secs: d as f64 / 30.0, in_occlusion_recall_iou50: reid, in_occlusion_map50: reid, reappearance_reid_rate: reid, reappearance_map50: 1.0, mean_occlusion_center_err_norm: None, occluded_target_samples: 10, reappear_target_samples: 10, };
+    );
 
     #[test]
     fn half_life_returns_none_when_initial_horizon_below_half() {

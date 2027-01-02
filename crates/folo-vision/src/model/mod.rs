@@ -159,30 +159,12 @@ pub_structs! {
 }
 
 impl Scaling {
-    /// The scaling of a validated config.
-    pub fn of(config: &ModelConfig) -> Self {
-        Scaling {
-            depth: config.depth,
-            width: config.width,
-            max_channels: config.max_channels as usize,
-            force_c3k: matches!(config.scale.as_str(), "m" | "l" | "x"),
-        }
-    }
-
-    /// `ch(c) = ceil(min(c, M) · w / 8) · 8`.
-    pub fn ch(&self, c: usize) -> usize {
-        (c.min(self.max_channels) as f64 * self.width / 8.0).ceil() as usize * 8
-    }
-
-    /// `rep(n) = max(round(n · d), 1)` if `n > 1`, else `n`.
-    pub fn rep(&self, n: usize) -> usize {
-        if n > 1 { ((n as f64 * self.depth).round() as usize).max(1) } else { n }
-    }
-
-    /// The C3k2 `c3k` flag: the base flag, forced on for `m`, `l`, `x`.
-    pub fn c3k(&self, base: bool) -> bool {
-        base || self.force_c3k
-    }
+    crate::short_fns!(
+        pub fn of(config: &ModelConfig) -> Self => Scaling { depth: config.depth, width: config.width, max_channels: config.max_channels as usize, force_c3k: matches!(config.scale.as_str(), "m" | "l" | "x"), } => "The scaling of a validated config.";
+        pub fn ch(&self, c: usize) -> usize => (c.min(self.max_channels) as f64 * self.width / 8.0).ceil() as usize * 8 => "`ch(c) = ceil(min(c, M) · w / 8) · 8`.";
+        pub fn rep(&self, n: usize) -> usize => if n > 1 { ((n as f64 * self.depth).round() as usize).max(1) } else { n } => "`rep(n) = max(round(n · d), 1)` if `n > 1`, else `n`.";
+        pub fn c3k(&self, base: bool) -> bool => base || self.force_c3k => "The C3k2 `c3k` flag: the base flag, forced on for `m`, `l`, `x`.";
+    );
 }
 
 impl_module_children!(Backbone => stem, down2, stage2, down3, stage3, down4, stage4, down5, stage5, sppf, psa);
@@ -191,45 +173,37 @@ impl_module_children!(Neck => td4, out3, down3, out4, down4, out5);
 impl_fuse!(Neck => td4, out3, down3, out4, down4, out5);
 
 impl HeadOutput {
-    /// Images in the batch.
-    pub fn batch(&self) -> usize {
-        self.box_raw.dims()[0]
-    }
-
-    /// Anchors per image, `A`.
-    pub fn num_anchors(&self) -> usize {
-        self.anchors.len()
-    }
+    crate::short_fns!(
+        pub fn batch(&self) -> usize => self.box_raw.dims()[0] => "Images in the batch.";
+        pub fn num_anchors(&self) -> usize => self.anchors.len() => "Anchors per image, `A`.";
+    );
 }
 
 /// The callback of [`FoloModel::forward_traced`]: `(layer, output)`.
 type LayerTrace<'a> = dyn FnMut(usize, &Tensor) + 'a;
 
-/// A FOLO detector (docs/MODEL.md): `folo-<scale>` with `num_classes` classes.
-///
-/// Tensor names and their canonical order are MODEL.md §5's (`backbone.stem.conv.weight` first,
-/// `head.cls.p5.out.bias` last); initialisation draws every tensor in that order from one seeded stream (§2.9)
-/// and then writes the head bias priors (§6.5). The model starts in training mode; call `eval()` (from
-/// [`Module`]) for inference, or [`FoloModel::fuse`].
-pub struct FoloModel {
-    config: ModelConfig,
-    classes: Vec<String>,
-    imgsz: u32,
-    coco_fit: AtomicBool,
-    tables: std::sync::RwLock<crate::readout::EmbeddedTables>,
-    mode: Mode,
-    fused: bool,
-    head_mode: HeadMode,
-    /// Recorded GPU forwards of the fused model ([`FoloModel::set_forward_plans`]; off until turned on).
-    plans: folo_gpu::ForwardPlans,
-    /// The int8 plan of the backbone and neck on the CPU ([`FoloModel::set_int8`]; off until set).
-    int8: Option<Arc<quant::Int8Plan>>,
-    /// Layers 0–10.
-    pub backbone: Backbone,
-    /// Layers 11–22.
-    pub neck: Neck,
-    /// Layer 23.
-    pub head: Detect,
+crate::pub_structs! {
+    /// A FOLO detector (docs/MODEL.md): `folo-<scale>` with `num_classes` classes.
+    ///
+    /// Tensor names and their canonical order are MODEL.md §5's (`backbone.stem.conv.weight` first,
+    /// `head.cls.p5.out.bias` last); initialisation draws every tensor in that order from one seeded stream (§2.9)
+    /// and then writes the head bias priors (§6.5). The model starts in training mode; call `eval()` (from
+    /// [`Module`]) for inference, or [`FoloModel::fuse`].
+    pub struct FoloModel {
+        config: ModelConfig,
+        classes: Vec<String>,
+        imgsz: u32,
+        coco_fit: AtomicBool,
+        tables: std::sync::RwLock<crate::readout::EmbeddedTables>,
+        mode: Mode,
+        fused: bool,
+        head_mode: HeadMode,
+        plans: folo_gpu::ForwardPlans => "Recorded GPU forwards of the fused model ([`FoloModel::set_forward_plans`]; off until turned on).",
+        int8: Option<Arc<quant::Int8Plan>> => "The int8 plan of the backbone and neck on the CPU ([`FoloModel::set_int8`]; off until set).",
+        pub backbone: Backbone => "Layers 0–10.",
+        pub neck: Neck => "Layers 11–22.",
+        pub head: Detect => "Layer 23.",
+    }
 }
 
 impl FoloModel {
@@ -310,49 +284,11 @@ impl FoloModel {
         pub fn forward_traced(&self, x: &Tensor, trace: &mut dyn FnMut(usize, &Tensor)) -> Result<HeadOutput> => Ok(self.forward_impl_with_pyramid(x, Some(trace), self.head_mode)?.0) => "[`FoloModel::forward`], calling `trace(layer, output)` with the output of every layer 0–22 of MODEL.md §4 (see [`LAYER_NAMES`]) as it is computed.";
     }
 
-    /// Predict with the one-to-many branch and NMS (`O2m`, any model) or with the one-to-one branch and no NMS
-    /// (`O2o`, only a model that has it). Training is unaffected: a training-mode forward computes both.
-    pub fn set_head_mode(&mut self, mode: HeadMode) -> Result<()> {
-        if mode == HeadMode::O2o && !self.has_o2o() {
-            return Err(Error::Invalid(format!(
-                "{} has no one-to-one (NMS-free) head (folo.config head is `{}`); train with head o2o for one",
-                self.arch(),
-                self.config.head
-            )));
-        }
-        self.head_mode = mode;
-        Ok(())
-    }
-
-    /// Run the backbone and neck (layers 0–22) in int8 on the CPU with the ranges of `cal` (docs/MODEL.md §9.6),
-    /// or in `f32` again with `None`. Needs a fused `f32` model on the CPU; the head stays `f32`.
-    pub fn set_int8(&mut self, cal: Option<quant::Calibration>) -> Result<()> {
-        self.int8 = validate_set_int8(
-            self,
-            self.fused,
-            self.dtype(),
-            self.device(),
-            self.config.in_channels,
-            cal,
-            "FoloModel::fuse",
-            "the int8 calibration was measured on other weights: run `folo quantize` on these",
-            |c, x| quant::FakeQuant::new(c).features(self, x).map(|_| ()),
-        )?;
-        Ok(())
-    }
-
-    /// Run the detector forward pass once, returning [`V1TrainingTaps`] for training-only
-    /// [`crate::train::AuxBackboneHead`] supervision, CWD / VFM, and optional CrossKD.
-    pub fn forward_training_taps(&self, x: &Tensor, want_cross_kd: bool) -> Result<V1TrainingTaps> {
-        let (output, bb, neck_pyramid, cross_features) =
-            self.forward_training_taps_inner(x, true, want_cross_kd)?;
-        Ok(V1TrainingTaps {
-            output,
-            backbone_taps: bb.expect("backbone taps requested"),
-            neck_pyramid,
-            cross_features,
-        })
-    }
+    crate::short_fns!(
+        pub fn set_head_mode(&mut self, mode: HeadMode) -> Result<()> => { if mode == HeadMode::O2o && !self.has_o2o() { return Err(Error::Invalid(format!("{} has no one-to-one (NMS-free) head (folo.config head is `{}`); train with head o2o for one", self.arch(), self.config.head))); } self.head_mode = mode; Ok(()) } => "Predict with the one-to-many branch and NMS (`O2m`, any model) or with the one-to-one branch and no NMS\n(`O2o`, only a model that has it). Training is unaffected: a training-mode forward computes both.";
+        pub fn set_int8(&mut self, cal: Option<quant::Calibration>) -> Result<()> => { self.int8 = validate_set_int8(self, self.fused, self.dtype(), self.device(), self.config.in_channels, cal, "FoloModel::fuse", "the int8 calibration was measured on other weights: run `folo quantize` on these", |c, x| quant::FakeQuant::new(c).features(self, x).map(|_| ()),)?; Ok(()) } => "Run the backbone and neck (layers 0–22) in int8 on the CPU with the ranges of `cal` (docs/MODEL.md §9.6),\nor in `f32` again with `None`. Needs a fused `f32` model on the CPU; the head stays `f32`.";
+        pub fn forward_training_taps(&self, x: &Tensor, want_cross_kd: bool) -> Result<V1TrainingTaps> => { let (output, bb, neck_pyramid, cross_features) = self.forward_training_taps_inner(x, true, want_cross_kd)?; Ok(V1TrainingTaps { output, backbone_taps: bb.expect("backbone taps requested"), neck_pyramid, cross_features, }) } => "Run the detector forward pass once, returning [`V1TrainingTaps`] for training-only\n[`crate::train::AuxBackboneHead`] supervision, CWD / VFM, and optional CrossKD.";
+    );
 
     #[allow(clippy::type_complexity)]
     fn forward_training_taps_inner(
@@ -455,17 +391,9 @@ impl FoloModel {
         Ok((self.make_head_output(box_raw, cls_raw, resolved_mode, None, h, w), pyramid))
     }
 
-    fn forward_impl_with_pyramid(
-        &self,
-        x: &Tensor,
-        trace: Option<&mut LayerTrace<'_>>,
-        head_mode: HeadMode,
-    ) -> Result<(HeadOutput, [Tensor; 3])> {
-        let (h, w) = self.check_input(x)?;
-        let feats = self.features(x, trace)?;
-        let out = self.head_from_features([&feats[0], &feats[1], &feats[2]], h, w, head_mode)?;
-        Ok((out, feats))
-    }
+    crate::short_fns!(
+        fn forward_impl_with_pyramid(&self, x: &Tensor, trace: Option<&mut LayerTrace<'_>>, head_mode: HeadMode,) -> Result<(HeadOutput, [Tensor; 3])> => { let (h, w) = self.check_input(x)?; let feats = self.features(x, trace)?; let out = self.head_from_features([&feats[0], &feats[1], &feats[2]], h, w, head_mode)?; Ok((out, feats)) };
+    );
 
     fn head_from_features(
         &self,
@@ -578,56 +506,12 @@ impl_detector_common!(
     rgb0_features_fn: |s, plan, rgb0, b, h, w| crate::model::quant::exec::features_rgb0_u8(s, plan, rgb0, b, h, w)
 );
 
-/// Calls `f` with every tensor of `m` and its descendants, in canonical order, without allocating.
-pub(crate) fn each_tensor(m: &dyn Module, f: &mut dyn FnMut(&Tensor)) {
-    m.visit_tensors(&mut |_, t, _| f(t));
-    m.visit_children(&mut |_, c| each_tensor(c, f));
-}
-
-pub(crate) fn unpack_planned_head(
-    out: &mut Vec<Tensor>,
-    with_pyramid: bool,
-    with_iou: bool,
-) -> (Tensor, Tensor, Option<Tensor>, Option<[Tensor; 3]>) {
-    let iou = if with_iou { out.pop() } else { None };
-    let pyr = with_pyramid.then(|| {
-        let (p5, p4, p3) = (out.pop().unwrap(), out.pop().unwrap(), out.pop().unwrap());
-        [p3, p4, p5]
-    });
-    let (cls_raw, box_raw) = (out.pop().unwrap(), out.pop().unwrap());
-    (box_raw, cls_raw, iou, pyr)
-}
-
-pub(crate) fn check_model_hw(
-    label: &str,
-    in_ch: usize,
-    stride: usize,
-    b: usize,
-    h: usize,
-    w: usize,
-) -> Result<()> {
-    if b == 0 || h == 0 || w == 0 || !h.is_multiple_of(stride) || !w.is_multiple_of(stride) {
-        return Err(Error::Invalid(format!(
-            "{label}: input [{b}, {in_ch}, {h}, {w}] must be non-empty with H and W multiples of {stride}"
-        )));
-    }
-    Ok(())
-}
-
-pub(crate) fn check_model_input(
-    label: &str,
-    in_ch: usize,
-    stride: usize,
-    x: &Tensor,
-) -> Result<(usize, usize)> {
-    let bad = |why: &str| Error::Invalid(format!("{label}: input {:?} {why}", x.dims()));
-    let (b, c, h, w) = x.dims4().map_err(|_| bad("must be [B, C, H, W]"))?;
-    if c != in_ch {
-        return Err(bad(&format!("must have {in_ch} channels")));
-    }
-    check_model_hw(label, in_ch, stride, b, h, w)?;
-    Ok((h, w))
-}
+crate::short_fns!(
+    pub(crate) fn each_tensor(m: &dyn Module, f: &mut dyn FnMut(&Tensor)) => { m.visit_tensors(&mut |_, t, _| f(t)); m.visit_children(&mut |_, c| each_tensor(c, f)); } => "Calls `f` with every tensor of `m` and its descendants, in canonical order, without allocating.";
+    pub(crate) fn unpack_planned_head(out: &mut Vec<Tensor>, with_pyramid: bool, with_iou: bool,) -> (Tensor, Tensor, Option<Tensor>, Option<[Tensor; 3]>) => { let iou = if with_iou { out.pop() } else { None }; let pyr = with_pyramid.then(|| { let (p5, p4, p3) = (out.pop().unwrap(), out.pop().unwrap(), out.pop().unwrap()); [p3, p4, p5] }); let (cls_raw, box_raw) = (out.pop().unwrap(), out.pop().unwrap()); (box_raw, cls_raw, iou, pyr) };
+    pub(crate) fn check_model_hw(label: &str, in_ch: usize, stride: usize, b: usize, h: usize, w: usize,) -> Result<()> => { if b == 0 || h == 0 || w == 0 || !h.is_multiple_of(stride) || !w.is_multiple_of(stride) { return Err(Error::Invalid(format!("{label}: input [{b}, {in_ch}, {h}, {w}] must be non-empty with H and W multiples of {stride}"))); } Ok(()) };
+    pub(crate) fn check_model_input(label: &str, in_ch: usize, stride: usize, x: &Tensor,) -> Result<(usize, usize)> => { let bad = |why: &str| Error::Invalid(format!("{label}: input {:?} {why}", x.dims())); let (b, c, h, w) = x.dims4().map_err(|_| bad("must be [B, C, H, W]"))?; if c != in_ch { return Err(bad(&format!("must have {in_ch} channels"))); } check_model_hw(label, in_ch, stride, b, h, w)?; Ok((h, w)) };
+);
 
 #[cfg(test)]
 mod tests {

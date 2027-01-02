@@ -15,15 +15,9 @@ pub(super) struct Members {
 }
 
 impl Members {
-    pub(super) fn new(kept: &[usize], classes: &[u32], agnostic: bool, owners: &[u32]) -> Self {
-        let pairs = owners.iter().enumerate().filter_map(|(j, &owner)| {
-            let p = owner as usize;
-            (p < kept.len() && (agnostic || classes[j] == classes[kept[p]])).then_some((p, j))
-        });
-        let mut grouped = Self::group(kept.len(), pairs);
-        grouped.has_self = kept.iter().enumerate().all(|(kp, &k)| owners.get(k) == Some(&(kp as u32)));
-        grouped
-    }
+    crate::short_fns!(
+        pub(super) fn new(kept: &[usize], classes: &[u32], agnostic: bool, owners: &[u32]) -> Self => { let pairs = owners.iter().enumerate().filter_map(|(j, &owner)| { let p = owner as usize; (p < kept.len() && (agnostic || classes[j] == classes[kept[p]])).then_some((p, j)) }); let mut grouped = Self::group(kept.len(), pairs); grouped.has_self = kept.iter().enumerate().all(|(kp, &k)| owners.get(k) == Some(&(kp as u32))); grouped };
+    );
 
     // Stable counting sort. The same two passes invert owners and group
     // dense class IDs, so the common case needs no per-box binary search.
@@ -65,17 +59,9 @@ impl Members {
         }
     }
 
-    /// A custom owner array can omit the kept box. Merge it at its original position.
-    #[inline]
-    pub(super) fn of(&self, kp: usize, k: usize) -> impl Iterator<Item = usize> + '_ {
-        let group = &self.indices[self.offsets[kp]..self.offsets[kp + 1]];
-        let at = group.partition_point(|&j| j < k);
-        group[..at]
-            .iter()
-            .copied()
-            .chain(std::iter::once(k))
-            .chain(group[at + usize::from(group.get(at) == Some(&k))..].iter().copied())
-    }
+    crate::short_fns!(
+        #[inline] pub(super) fn of(&self, kp: usize, k: usize) -> impl Iterator<Item = usize> + '_ => { let group = &self.indices[self.offsets[kp]..self.offsets[kp + 1]]; let at = group.partition_point(|&j| j < k); group[..at].iter().copied().chain(std::iter::once(k)).chain(group[at + usize::from(group.get(at) == Some(&k))..].iter().copied()) } => "A custom owner array can omit the kept box. Merge it at its original position.";
+    );
 }
 
 const BINS: usize = 64;
@@ -148,13 +134,9 @@ impl Bands {
         [bin(x1 + dx, 0), bin(y1 + dy, 1), bin(x2 - dx, 0), bin(y2 - dy, 1)]
     }
 
-    #[inline]
-    pub(super) fn query(&self, b: Xyxy) -> impl Fn(usize) -> u64 + '_ {
-        let [x1, y1, x2, y2] = self.bounds(b);
-        let [a, b, c, d] = [x2, BINS + y2, 3 * BINS - 1 - x1, 4 * BINS - 1 - y1]
-            .map(|bin| &self.prefix[bin * self.words..][..self.words]);
-        move |w| a[w] & b[w] & c[w] & d[w]
-    }
+    crate::short_fns!(
+        #[inline] pub(super) fn query(&self, b: Xyxy) -> impl Fn(usize) -> u64 + '_ => { let [x1, y1, x2, y2] = self.bounds(b); let [a, b, c, d] = [x2, BINS + y2, 3 * BINS - 1 - x1, 4 * BINS - 1 - y1].map(|bin| &self.prefix[bin * self.words..][..self.words]); move |w| a[w] & b[w] & c[w] & d[w] };
+    );
 }
 
 /// Class buckets shared by owner assignment, voting and consensus.

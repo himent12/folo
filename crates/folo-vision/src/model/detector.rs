@@ -50,47 +50,10 @@ impl DetectorOutput {
         pub fn from_v1(head: HeadOutput) -> Self => Self { head, iou_raw: None, aux_box_raw: Vec::new() } => "Wrap a FOLO v1 [`HeadOutput`] (`iou_raw = None`, `aux_box_raw` empty).";
         pub fn from_v2(out: HeadOutputV2) -> Self => { let (iou_raw, aux_box_raw) = (out.iou_raw.clone(), out.aux_box_raw.clone()); Self { head: out.into_head_output(), iou_raw, aux_box_raw } } => "Wrap a FOLO v2 [`HeadOutputV2`], preserving `iou_raw` and `aux_box_raw`.";
         pub fn default_iou_alpha() -> f32 => DEFAULT_IOU_FUSION_ALPHA => "Default IoU-fusion exponent ([`DEFAULT_IOU_FUSION_ALPHA`]).";
+        pub fn decode_images(&self, iou_alpha: f32) -> Result<Vec<(Vec<Xyxy>, Vec<f32>)>> => { crate::model::predict::check_unit("DetectorOutput::decode_images", "iou_alpha", iou_alpha)?; if self.iou_raw.is_some() && iou_alpha > 0.0 { self.as_v2_output().decode_images(iou_alpha) } else { self.head.decode_images() } } => "Decode `(boxes, scores)` per image, fusing `iou_raw` with exponent `iou_alpha` when present.";
+        pub fn detections(&self, nms: &NmsConfig, iou_alpha: f32) -> Result<Vec<Vec<Detection>>> => { crate::model::predict::check_iou_detections("DetectorOutput::detections", nms, self.iou_raw.is_some(), iou_alpha,)?; if self.iou_raw.is_some() && (iou_alpha > 0.0 || nms.wants_iou_logits()) { self.as_v2_output().detections(nms, iou_alpha) } else { self.head.detections(nms) } } => "Decode and post-process detections per image, fusing `iou_raw` with exponent `iou_alpha` when present\nand forwarding `iou_raw` logits into post-rescoring calibration when `nms.iou_rank_blend > 0`.";
+        fn as_v2_output(&self) -> HeadOutputV2 => HeadOutputV2 { box_raw: self.head.box_raw.clone(), cls_raw: self.head.cls_raw.clone(), iou_raw: self.iou_raw.clone(), aux_box_raw: self.aux_box_raw.clone(), mode: self.head.mode, o2o: self.head.o2o.clone(), anchors: self.head.anchors.clone(), reg_max: self.head.reg_max, num_classes: self.head.num_classes, };
     );
-
-    /// Decode `(boxes, scores)` per image, fusing `iou_raw` with exponent `iou_alpha` when present.
-    pub fn decode_images(&self, iou_alpha: f32) -> Result<Vec<(Vec<Xyxy>, Vec<f32>)>> {
-        crate::model::predict::check_unit("DetectorOutput::decode_images", "iou_alpha", iou_alpha)?;
-        if self.iou_raw.is_some() && iou_alpha > 0.0 {
-            self.as_v2_output().decode_images(iou_alpha)
-        } else {
-            self.head.decode_images()
-        }
-    }
-
-    /// Decode and post-process detections per image, fusing `iou_raw` with exponent `iou_alpha` when present
-    /// and forwarding `iou_raw` logits into post-rescoring calibration when `nms.iou_rank_blend > 0`.
-    pub fn detections(&self, nms: &NmsConfig, iou_alpha: f32) -> Result<Vec<Vec<Detection>>> {
-        crate::model::predict::check_iou_detections(
-            "DetectorOutput::detections",
-            nms,
-            self.iou_raw.is_some(),
-            iou_alpha,
-        )?;
-        if self.iou_raw.is_some() && (iou_alpha > 0.0 || nms.wants_iou_logits()) {
-            self.as_v2_output().detections(nms, iou_alpha)
-        } else {
-            self.head.detections(nms)
-        }
-    }
-
-    fn as_v2_output(&self) -> HeadOutputV2 {
-        HeadOutputV2 {
-            box_raw: self.head.box_raw.clone(),
-            cls_raw: self.head.cls_raw.clone(),
-            iou_raw: self.iou_raw.clone(),
-            aux_box_raw: self.aux_box_raw.clone(),
-            mode: self.head.mode,
-            o2o: self.head.o2o.clone(),
-            anchors: self.head.anchors.clone(),
-            reg_max: self.head.reg_max,
-            num_classes: self.head.num_classes,
-        }
-    }
 }
 
 /// A FOLO detector: either v1 (`folo-n..x`) or v2-Iso (`folo2-n..x`).
@@ -144,17 +107,8 @@ macro_rules! load_det {
 }
 
 impl Detector {
-    /// Construct a `V1` or `V2` detector from a validated `.folo` [`ModelConfig`] and RNG.
-    pub fn from_model_config(mc: &ModelConfig, rng: &mut Rng) -> Result<Self> {
-        mc.validate()?;
-        if mc.is_v2() {
-            Ok(FoloV2Model::with_rng(FoloV2Config::from_model_config(mc)?, rng)?.into())
-        } else {
-            Ok(FoloModel::with_rng(mc.clone(), rng)?.into())
-        }
-    }
-
     crate::short_fns!(
+        pub fn from_model_config(mc: &ModelConfig, rng: &mut Rng) -> Result<Self> => { mc.validate()?; if mc.is_v2() { Ok(FoloV2Model::with_rng(FoloV2Config::from_model_config(mc)?, rng)?.into()) } else { Ok(FoloModel::with_rng(mc.clone(), rng)?.into()) } } => "Construct a `V1` or `V2` detector from a validated `.folo` [`ModelConfig`] and RNG.";
         pub fn new(mc: &ModelConfig) -> Result<Self> => Self::from_model_config(mc, &mut Rng::seed(0)) => "Construct a `V1` or `V2` detector from a validated `.folo` [`ModelConfig`] using seed `0`.";
         pub(crate) fn for_ema(mc: &ModelConfig) -> Result<Self> => Self::placeholder(mc, super::LayerInit::Ema(mc)) => "Unfused storage for a complete copy by `ModelEma`. Never use for a partial transfer.";
         pub fn from_file(file: &ModelFile, purpose: Purpose) -> Result<(Self, LoadReport)> => load_det!(file, |M| M::from_file(file, purpose).map(|(m, r)| (m.into(), r))) => "Load a `.folo` file (auto-dispatching `folo-*` vs `folo2-*` from `folo.config.family`).";
@@ -163,42 +117,10 @@ impl Detector {
         pub fn from_file_for_inference(file: &ModelFile, device: Device, dtype: DType) -> Result<Self> => load_det!(file, |M| Ok(M::from_file_for_inference(file, device, dtype)?.into())) => "Load a fused, eval-mode detector onto `device` at `dtype` (`F32` or `F16`).";
         pub fn from_file_int8(file: &ModelFile) -> Result<Self> => load_det!(file, |M| Ok(M::from_file_int8(file)?.into())) => "Load a fused CPU `F32` detector (`folo-*` or `folo2-*`) from `file` and attach its stored `folo.quant` int8 calibration plan.";
         pub fn open_int8(path: impl AsRef<Path>) -> Result<Self> => Self::from_file_int8(&ModelFile::open(path)?) => "Open a quantized `.folo` file (`folo-*` or `folo2-*`) for CPU int8 inference.";
+        pub(crate) fn for_task_file(file: &FoloFile, mc: &ModelConfig, purpose: Purpose, rng: &mut Rng,) -> Result<Self> => { let fused = file.file_metadata().fused(); match purpose { Purpose::Inference => Self::placeholder(mc, super::LayerInit::Load { config: mc, fused }), Purpose::Training => Self::from_model_config(mc, rng), } } => "The detector `mc` inside a task model that `file` will be loaded into. For inference it holds zeros instead of\nweights drawn from `rng`, so load every tensor that the task model keeps. When the file is fused, call\n[`Detector::fuse`] before the load: the layers are folded already, but not marked as such.";
+        fn placeholder(mc: &ModelConfig, mut init: super::LayerInit) -> Result<Self> => { mc.validate()?; if mc.is_v2() { Ok(FoloV2Model::build(FoloV2Config::from_model_config(mc)?, &mut init)?.into()) } else { Ok(FoloModel::build(mc.clone(), &mut init)?.into()) } };
+        pub(crate) fn for_strict_load(meta: &Metadata, purpose: Purpose) -> Result<Self> => { use crate::model::io::ModelIo; if meta.config.is_v2() { Ok(FoloV2Model::for_strict_load(meta, purpose)?.into()) } else { Ok(FoloModel::for_strict_load(meta, purpose)?.into()) } } => "Construct the exact target topology from `meta` for strict or controlled subset loading.";
     );
-
-    /// The detector `mc` inside a task model that `file` will be loaded into. For inference it holds zeros instead of
-    /// weights drawn from `rng`, so load every tensor that the task model keeps. When the file is fused, call
-    /// [`Detector::fuse`] before the load: the layers are folded already, but not marked as such.
-    pub(crate) fn for_task_file(
-        file: &FoloFile,
-        mc: &ModelConfig,
-        purpose: Purpose,
-        rng: &mut Rng,
-    ) -> Result<Self> {
-        let fused = file.file_metadata().fused();
-        match purpose {
-            Purpose::Inference => Self::placeholder(mc, super::LayerInit::Load { config: mc, fused }),
-            Purpose::Training => Self::from_model_config(mc, rng),
-        }
-    }
-
-    fn placeholder(mc: &ModelConfig, mut init: super::LayerInit) -> Result<Self> {
-        mc.validate()?;
-        if mc.is_v2() {
-            Ok(FoloV2Model::build(FoloV2Config::from_model_config(mc)?, &mut init)?.into())
-        } else {
-            Ok(FoloModel::build(mc.clone(), &mut init)?.into())
-        }
-    }
-
-    /// Construct the exact target topology from `meta` for strict or controlled subset loading.
-    pub(crate) fn for_strict_load(meta: &Metadata, purpose: Purpose) -> Result<Self> {
-        use crate::model::io::ModelIo;
-        if meta.config.is_v2() {
-            Ok(FoloV2Model::for_strict_load(meta, purpose)?.into())
-        } else {
-            Ok(FoloModel::for_strict_load(meta, purpose)?.into())
-        }
-    }
 
     crate::short_fns! {
         pub fn as_v1(&self) -> Option<&FoloModel> => match self { Detector::V1(m) => Some(m), Detector::V2(_) => None } => "Borrow the underlying FOLO v1 model, if this is `Detector::V1`.";
@@ -264,30 +186,10 @@ impl Detector {
         pub fn cross_kd_widths(&self) -> (usize, usize) => match self { Detector::V1(m) => m.head.cross_kd_widths(), Detector::V2(m) => (m.head.c_box, m.head.c_cls) } => "Channel widths `(c_box, c_cls)` of intermediate head features returned for CrossKD.";
     }
 
-    /// Run forward pass once, returning `(output, [P3, P4, P5], CrossKdFeatures)` for CrossKD.
-    pub fn forward_with_pyramid_and_cross_features(
-        &self,
-        x: &Tensor,
-    ) -> Result<(DetectorOutput, [Tensor; 3], CrossKdFeatures)> {
-        match_det!(self, |m| {
-            let (out, pyr, cross) = m.forward_with_pyramid_and_cross_features(x)?;
-            Ok((out.into_det_out(), pyr, cross))
-        })
-    }
-
-    /// Run forward pass once, returning [`DetectorTrainingTaps`] for auxiliary backbone supervision,
-    /// CWD / VFM distillation, and optional CrossKD.
-    pub fn forward_training_taps(&self, x: &Tensor, want_cross_kd: bool) -> Result<DetectorTrainingTaps> {
-        match_det!(self, |m| {
-            let taps = m.forward_training_taps(x, want_cross_kd)?;
-            Ok(DetectorTrainingTaps {
-                output: taps.output.into_det_out(),
-                backbone_taps: taps.backbone_taps,
-                neck_pyramid: taps.neck_pyramid,
-                cross_features: taps.cross_features,
-            })
-        })
-    }
+    crate::short_fns!(
+        pub fn forward_with_pyramid_and_cross_features(&self, x: &Tensor,) -> Result<(DetectorOutput, [Tensor; 3], CrossKdFeatures)> => match_det!(self, |m| { let (out, pyr, cross) = m.forward_with_pyramid_and_cross_features(x)?; Ok((out.into_det_out(), pyr, cross)) }) => "Run forward pass once, returning `(output, [P3, P4, P5], CrossKdFeatures)` for CrossKD.";
+        pub fn forward_training_taps(&self, x: &Tensor, want_cross_kd: bool) -> Result<DetectorTrainingTaps> => match_det!(self, |m| { let taps = m.forward_training_taps(x, want_cross_kd)?; Ok(DetectorTrainingTaps { output: taps.output.into_det_out(), backbone_taps: taps.backbone_taps, neck_pyramid: taps.neck_pyramid, cross_features: taps.cross_features, }) }) => "Run forward pass once, returning [`DetectorTrainingTaps`] for auxiliary backbone supervision,\nCWD / VFM distillation, and optional CrossKD.";
+    );
 
     /// Run one training forward pass with opt-in `SparseQueryRefiner` intermediate-layer auxiliary
     /// supervision and/or Contrastive Denoising Training (CDN).
@@ -317,22 +219,10 @@ impl Detector {
         }
     }
 
-    /// Run forward pass selecting `mode` in eval mode.
-    pub fn forward_head(&self, x: &Tensor, mode: HeadMode) -> Result<DetectorOutput> {
-        match_det!(self, |m| Ok(m.forward_head(x, mode)?.into_det_out()))
-    }
-
-    /// Run forward pass selecting `mode` in eval mode, also returning the `[P3, P4, P5]` neck features.
-    pub fn forward_head_with_pyramid(
-        &self,
-        x: &Tensor,
-        mode: HeadMode,
-    ) -> Result<(DetectorOutput, [Tensor; 3])> {
-        match_det!(self, |m| {
-            let (out, pyr) = m.forward_head_with_pyramid(x, mode)?;
-            Ok((out.into_det_out(), pyr))
-        })
-    }
+    crate::short_fns!(
+        pub fn forward_head(&self, x: &Tensor, mode: HeadMode) -> Result<DetectorOutput> => match_det!(self, |m| Ok(m.forward_head(x, mode)?.into_det_out())) => "Run forward pass selecting `mode` in eval mode.";
+        pub fn forward_head_with_pyramid(&self, x: &Tensor, mode: HeadMode,) -> Result<(DetectorOutput, [Tensor; 3])> => match_det!(self, |m| { let (out, pyr) = m.forward_head_with_pyramid(x, mode)?; Ok((out.into_det_out(), pyr)) }) => "Run forward pass selecting `mode` in eval mode, also returning the `[P3, P4, P5]` neck features.";
+    );
 }
 
 trait IntoDetectorOutput {
@@ -350,11 +240,8 @@ impl IntoDetectorOutput for HeadOutputV2 {
 }
 
 impl Module for Detector {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        match_det!(self, |m| m.visit_children(f))
-    }
-
-    fn mode(&self) -> Option<&Mode> {
-        match_det!(self, |m| m.mode())
-    }
+    crate::short_fns!(
+        fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) => match_det!(self, |m| m.visit_children(f));
+        fn mode(&self) -> Option<&Mode> => match_det!(self, |m| m.mode());
+    );
 }

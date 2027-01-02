@@ -140,37 +140,11 @@ pub(crate) fn batch_tensor(batch: &mut Batch, device: Device, dtype: DType) -> R
     Ok(t.to_dtype(dtype)?)
 }
 
-pub(crate) fn batch_truths(batch: &Batch) -> Vec<Vec<Truth>> {
-    let [n, _, h, w] = batch.shape;
-    let (fw, fh) = (w as f32, h as f32);
-    let mut out = vec![Vec::new(); n];
-    for &[bi, cls, cx, cy, bw, bh] in &batch.targets {
-        let (cx, cy, hw, hh) = (cx * fw, cy * fh, bw * fw * 0.5, bh * fh * 0.5);
-        out[bi as usize]
-            .push(Truth { bbox: Xyxy::new(cx - hw, cy - hh, cx + hw, cy + hh), class: cls as u32 });
-    }
-    out
-}
-
-pub(crate) fn clip_to_image_in_place(dets: &mut [Detection], meta: &folo_data::ImageMeta) {
-    let ([rx, ry], [px, py]) = (meta.ratio, meta.pad);
-    let (x2, y2) = (px + meta.orig_size[0] as f32 * rx, py + meta.orig_size[1] as f32 * ry);
-    for d in dets {
-        d.bbox = Xyxy::new(
-            d.bbox.x1.clamp(px, x2),
-            d.bbox.y1.clamp(py, y2),
-            d.bbox.x2.clamp(px, x2),
-            d.bbox.y2.clamp(py, y2),
-        );
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn clipped_to_image(dets: &[Detection], meta: &folo_data::ImageMeta) -> Vec<Detection> {
-    let mut out = dets.to_vec();
-    clip_to_image_in_place(&mut out, meta);
-    out
-}
+crate::short_fns!(
+    pub(crate) fn batch_truths(batch: &Batch) -> Vec<Vec<Truth>> => { let [n, _, h, w] = batch.shape; let (fw, fh) = (w as f32, h as f32); let mut out = vec![Vec::new(); n]; for &[bi, cls, cx, cy, bw, bh] in &batch.targets { let (cx, cy, hw, hh) = (cx * fw, cy * fh, bw * fw * 0.5, bh * fh * 0.5); out[bi as usize].push(Truth { bbox: Xyxy::new(cx - hw, cy - hh, cx + hw, cy + hh), class: cls as u32 }); } out };
+    pub(crate) fn clip_to_image_in_place(dets: &mut [Detection], meta: &folo_data::ImageMeta) => { let ([rx, ry], [px, py]) = (meta.ratio, meta.pad); let (x2, y2) = (px + meta.orig_size[0] as f32 * rx, py + meta.orig_size[1] as f32 * ry); for d in dets { d.bbox = Xyxy::new(d.bbox.x1.clamp(px, x2), d.bbox.y1.clamp(py, y2), d.bbox.x2.clamp(px, x2), d.bbox.y2.clamp(py, y2),); } };
+    #[cfg(test)] pub(crate) fn clipped_to_image(dets: &[Detection], meta: &folo_data::ImageMeta) -> Vec<Detection> => { let mut out = dets.to_vec(); clip_to_image_in_place(&mut out, meta); out };
+);
 
 enum ValModel<'a> {
     V1(&'a FoloModel),
@@ -184,12 +158,9 @@ macro_rules! delegate_val_model {
 }
 
 impl<'a> ValModel<'a> {
-    fn from_detector(d: &'a Detector) -> Self {
-        match d {
-            Detector::V1(m) => ValModel::V1(m),
-            Detector::V2(m) => ValModel::V2(m),
-        }
-    }
+    crate::short_fns!(
+        fn from_detector(d: &'a Detector) -> Self => match d { Detector::V1(m) => ValModel::V1(m), Detector::V2(m) => ValModel::V2(m), };
+    );
     delegate_val_model! {
         fn embedded_tables(&self) -> crate::readout::EmbeddedTables;
         fn is_training(&self) -> bool;
@@ -200,24 +171,11 @@ impl<'a> ValModel<'a> {
         fn device(&self) -> Device;
         fn dtype(&self) -> DType;
     }
-    fn head_name(&self) -> &str {
-        match self {
-            ValModel::V1(m) => m.config().head.as_str(),
-            ValModel::V2(m) => m.config().head.as_str(),
-        }
-    }
-    fn has_iou_head(&self) -> bool {
-        match self {
-            ValModel::V1(_) => false,
-            ValModel::V2(m) => m.config().iou_head,
-        }
-    }
-    fn forward_head(&self, x: &Tensor, mode: HeadMode) -> Result<DetectorOutput> {
-        Ok(match self {
-            ValModel::V1(m) => DetectorOutput::from_v1(m.forward_head(x, mode)?),
-            ValModel::V2(m) => DetectorOutput::from_v2(m.forward_head(x, mode)?),
-        })
-    }
+    crate::short_fns!(
+        fn head_name(&self) -> &str => match self { ValModel::V1(m) => m.config().head.as_str(), ValModel::V2(m) => m.config().head.as_str(), };
+        fn has_iou_head(&self) -> bool => match self { ValModel::V1(_) => false, ValModel::V2(m) => m.config().iou_head, };
+        fn forward_head(&self, x: &Tensor, mode: HeadMode) -> Result<DetectorOutput> => Ok(match self { ValModel::V1(m) => DetectorOutput::from_v1(m.forward_head(x, mode)?), ValModel::V2(m) => DetectorOutput::from_v2(m.forward_head(x, mode)?), });
+    );
 }
 
 short_fns!(
@@ -234,15 +192,8 @@ short_fns!(
     pub fn validate_fit_area_detector(model: &Detector, ds: Arc<dyn Dataset>, cfg: &ValConfig, refine_edges: bool) -> Result<ValResult> => { config_error_if!(cfg.imgsz > 8192, "fit-area requires imgsz at most 8192"); validate_views(ValModel::from_detector(model), ds, cfg, Views::Area { refine_edges }).map(|(r, _, _)| r) } => "Run [`crate::Predictor::predict_batch_fit_area`] geometry in a single pass. The loader uses [`Dataset::image_size`] to select a target before decoding. Unknown dimensions request the nominal square. Use batch one for independent targets.";
     fn validate_sides(model: &Detector, ds: Arc<dyn Dataset>, cfg: &ValConfig, sides: [u32; 4], views: ViewSet) -> Result<(ValResult, usize, [usize; 3])> => { let cfg = ValConfig { imgsz: sides[0], ..cfg.clone() }; validate_views(ValModel::from_detector(model), ds, &cfg, Views::Multi(views)) };
     #[cfg(test)] fn validate_counted(model: &FoloModel, ds: Arc<dyn Dataset>, cfg: &ValConfig) -> Result<(ValResult, usize)> => validate_counted_inner(ValModel::V1(model), ds, cfg);
+    fn validate_counted_inner(model: ValModel<'_>, ds: Arc<dyn Dataset>, cfg: &ValConfig,) -> Result<(ValResult, usize)> => validate_views(model, ds, cfg, Views::Single).map(|(r, pairs, _)| (r, pairs));
 );
-
-fn validate_counted_inner(
-    model: ValModel<'_>,
-    ds: Arc<dyn Dataset>,
-    cfg: &ValConfig,
-) -> Result<(ValResult, usize)> {
-    validate_views(model, ds, cfg, Views::Single).map(|(r, pairs, _)| (r, pairs))
-}
 
 fn validate_views(
     model: ValModel<'_>,
@@ -544,15 +495,10 @@ fn validate_views(
     Ok((finish(ev, samples, kept)?, from_pairs, used))
 }
 
-/// Validate config before reading any images (FOLO v1).
-pub fn check_config(model: &FoloModel, classes: usize, cfg: &ValConfig) -> Result<()> {
-    checked_config(&ValModel::V1(model), classes, cfg, false).map(drop)
-}
-
-/// [`check_config`] for a unified [`Detector`] (`folo-*` or `folo2-*`).
-pub fn check_config_detector(model: &Detector, classes: usize, cfg: &ValConfig) -> Result<()> {
-    checked_config(&ValModel::from_detector(model), classes, cfg, false).map(drop)
-}
+crate::short_fns!(
+    pub fn check_config(model: &FoloModel, classes: usize, cfg: &ValConfig) -> Result<()> => checked_config(&ValModel::V1(model), classes, cfg, false).map(drop) => "Validate config before reading any images (FOLO v1).";
+    pub fn check_config_detector(model: &Detector, classes: usize, cfg: &ValConfig) -> Result<()> => checked_config(&ValModel::from_detector(model), classes, cfg, false).map(drop) => "[`check_config`] for a unified [`Detector`] (`folo-*` or `folo2-*`).";
+);
 
 fn checked_config<'a>(
     model: &ValModel<'_>,

@@ -37,17 +37,9 @@ pub(super) enum Views<'a> {
 }
 
 impl Views<'_> {
-    /// Optional multi-view schedule, retained RGB pixels and stride trimming.
-    pub(super) fn settings(&self) -> (Option<ViewSet>, bool, bool) {
-        match *self {
-            Self::Single => (None, false, false),
-            Self::Edges => (None, true, false),
-            Self::Rect { refine_edges } | Self::Area { refine_edges } | Self::Auto { refine_edges, .. } => {
-                (None, refine_edges, true)
-            }
-            Self::Multi(v) => (Some(v), false, false),
-        }
-    }
+    crate::short_fns!(
+        pub(super) fn settings(&self) -> (Option<ViewSet>, bool, bool) => match *self { Self::Single => (None, false, false), Self::Edges => (None, true, false), Self::Rect { refine_edges } | Self::Area { refine_edges } | Self::Auto { refine_edges, .. } => { (None, refine_edges, true) } Self::Multi(v) => (Some(v), false, false), } => "Optional multi-view schedule, retained RGB pixels and stride trimming.";
+    );
 
     pub(super) fn loader(&self, ds: Arc<dyn Dataset>, cfg: LoaderConfig) -> folo_data::Result<DataLoader> {
         match *self {
@@ -63,10 +55,7 @@ impl Views<'_> {
         }
     }
 
-    pub(super) fn record(&mut self, batch: &Batch) {
-        if let Self::Auto { counts, .. } = self {
-            let [n, _, h, w] = batch.shape;
-            *counts.entry([w as u32, h as u32]).or_default() += n;
-        }
-    }
+    crate::short_fns!(
+        pub(super) fn record(&mut self, batch: &Batch) => if let Self::Auto { counts, .. } = self { let [n, _, h, w] = batch.shape; *counts.entry([w as u32, h as u32]).or_default() += n; };
+    );
 }

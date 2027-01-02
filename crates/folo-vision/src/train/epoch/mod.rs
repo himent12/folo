@@ -52,11 +52,9 @@ fn distill_scale(cfg: &DistillConfig, epoch: u32, epochs: u32, closing: u32) -> 
 
 struct RestoreGrad(Vec<(Tensor, bool)>);
 impl Drop for RestoreGrad {
-    fn drop(&mut self) {
-        for (p, prev) in &self.0 {
-            p.set_requires_grad(*prev);
-        }
-    }
+    crate::short_fns!(
+        fn drop(&mut self) => for (p, prev) in &self.0 { p.set_requires_grad(*prev); };
+    );
 }
 
 impl Trainer {
@@ -465,31 +463,16 @@ impl Trainer {
         Ok(Some(folo_api::Loss { box_: b, cls: c, dfl: d, total: b + c + d }))
     }
 
-    fn start_epoch(&self, e: u32) -> Result<feed::TrainSource> {
-        let iter = match &self.swarm {
-            Some(s) => self.loader.epoch_shard(e, s.rank(), s.size())?,
-            None => self.loader.epoch(e),
-        };
-        feed::train_source(iter, self.device, vfm_scales(self.epoch_distill(e).as_ref()))
-    }
     crate::short_fns!(
+        fn start_epoch(&self, e: u32) -> Result<feed::TrainSource> => { let iter = match &self.swarm { Some(s) => self.loader.epoch_shard(e, s.rank(), s.size())?, None => self.loader.epoch(e), }; feed::train_source(iter, self.device, vfm_scales(self.epoch_distill(e).as_ref())) };
         fn epoch_distill(&self, e: u32) -> Option<DistillConfig> => epoch_distill_cfg(self.cfg.distill.as_ref()?, e, self.cfg.epochs, self.mosaic_closing_epochs()) => "The distillation settings of epoch `e`, or `None` when it trains without any.";
         fn mosaic_closing_epochs(&self) -> u32 => if self.cfg.augment.mosaic > 0.0 { self.cfg.augment.close_mosaic_epochs(self.cfg.epochs) } else { 0 };
         pub(super) fn is_mosaic_closed(&self, e: u32) -> bool => { let closing = self.mosaic_closing_epochs(); closing > 0 && e >= self.cfg.epochs - closing };
         fn eta(&self, e: u32, k: usize, clock: &Clock) -> f64 => (eta_s(clock, self.nb, e, k, self.cfg.epochs, |ep| self.mosaic_phase(ep)) * 10.0).round() / 10.0;
         pub(super) fn epoch_seconds(&self, e: u32, clock: &Clock) -> f64 => self.nb as f64 * clock.without_first_epoch().per_batch(self.mosaic_phase(e)) + clock.val.unwrap_or(0.0) + clock.other.unwrap_or(0.0) => "About how long epoch `e` takes, with its validation and files.";
         fn mosaic_phase(&self, e: u32) -> usize => usize::from(!(self.cfg.augment.mosaic > 0.0 && self.cfg.augment.mosaic_active(e, self.cfg.epochs)));
+        fn epoch_loss_cfg(&self, e: u32) -> LossConfig => { let mut c = self.loss_cfg; if c.mal_gamma > 0.0 && self.cfg.transfer { let warm = self.cfg.warmup_epochs.ceil() as u32; if warm > 0 && e < warm { c.mal_gamma *= (e + 1) as f32 / warm as f32; } } c };
     );
-    fn epoch_loss_cfg(&self, e: u32) -> LossConfig {
-        let mut c = self.loss_cfg;
-        if c.mal_gamma > 0.0 && self.cfg.transfer {
-            let warm = self.cfg.warmup_epochs.ceil() as u32;
-            if warm > 0 && e < warm {
-                c.mal_gamma *= (e + 1) as f32 / warm as f32;
-            }
-        }
-        c
-    }
     fn apply_schedule(&mut self, e: u32) {
         self.sched.apply(self.opt.as_mut());
         let (c, t) = (self.sched.contract(), self.sched.step());
@@ -596,33 +579,11 @@ pub(super) struct Clock {
 }
 
 impl Clock {
-    pub(super) fn ended_epoch(&mut self, val: f64, other: f64) {
-        let lean = |old: Option<f64>, new: f64| Some(old.map_or(new, |o| (o + new) / 2.0));
-        (self.val, self.other) = (lean(self.val, val), lean(self.other, other));
-        self.first.get_or_insert((self.batches, self.wall, self.step));
-    }
-    /// The first epoch also compiles shaders. This leaves it out once there is another.
-    fn without_first_epoch(&self) -> Clock {
-        let mut later = *self;
-        if let Some((batches, wall, step)) = self.first.filter(|f| f.0 != self.batches) {
-            for phase in 0..2 {
-                later.batches[phase] -= batches[phase];
-                later.wall[phase] -= wall[phase];
-                later.step[phase] -= step[phase];
-            }
-        }
-        later
-    }
-    fn per_batch(&self, phase: usize) -> f64 {
-        let other = 1 - phase;
-        if self.batches[phase] > 0 {
-            self.wall[phase] / self.batches[phase] as f64
-        } else if self.batches[other] > 0 {
-            (if phase == 1 { self.step[other] } else { self.wall[other] }) / self.batches[other] as f64
-        } else {
-            0.0
-        }
-    }
+    crate::short_fns!(
+        pub(super) fn ended_epoch(&mut self, val: f64, other: f64) => { let lean = |old: Option<f64>, new: f64| Some(old.map_or(new, |o| (o + new) / 2.0)); (self.val, self.other) = (lean(self.val, val), lean(self.other, other)); self.first.get_or_insert((self.batches, self.wall, self.step)); };
+        fn without_first_epoch(&self) -> Clock => { let mut later = *self; if let Some((batches, wall, step)) = self.first.filter(|f| f.0 != self.batches) { for phase in 0..2 { later.batches[phase] -= batches[phase]; later.wall[phase] -= wall[phase]; later.step[phase] -= step[phase]; } } later } => "The first epoch also compiles shaders. This leaves it out once there is another.";
+        fn per_batch(&self, phase: usize) -> f64 => { let other = 1 - phase; if self.batches[phase] > 0 { self.wall[phase] / self.batches[phase] as f64 } else if self.batches[other] > 0 { (if phase == 1 { self.step[other] } else { self.wall[other] }) / self.batches[other] as f64 } else { 0.0 } };
+    );
 }
 
 // Only inspect labels already in memory. Custom datasets may supply scores later in get().
@@ -678,16 +639,6 @@ pub(super) fn log_soft_scores(
     }
 }
 
-pub(super) fn eta_s(
-    clock: &Clock,
-    nb: usize,
-    e: u32,
-    k: usize,
-    epochs: u32,
-    phase: impl Fn(u32) -> usize,
-) -> f64 {
-    let train = (nb - k - 1) as f64 * clock.per_batch(phase(e))
-        + (e + 1..epochs).map(|ep| nb as f64 * clock.per_batch(phase(ep))).sum::<f64>();
-    let per_val = clock.val.unwrap_or_else(|| 0.1 * clock.per_batch(phase(e)) * nb as f64);
-    train + (epochs - e) as f64 * (per_val + clock.other.unwrap_or(0.0))
-}
+crate::short_fns!(
+    pub(super) fn eta_s(clock: &Clock, nb: usize, e: u32, k: usize, epochs: u32, phase: impl Fn(u32) -> usize,) -> f64 => { let train = (nb - k - 1) as f64 * clock.per_batch(phase(e)) + (e + 1..epochs).map(|ep| nb as f64 * clock.per_batch(phase(ep))).sum::<f64>(); let per_val = clock.val.unwrap_or_else(|| 0.1 * clock.per_batch(phase(e)) * nb as f64); train + (epochs - e) as f64 * (per_val + clock.other.unwrap_or(0.0)) };
+);

@@ -24,26 +24,10 @@ const SIGMAS: [f32; 4] = [0.05, 0.1, 0.08, 0.2];
 /// Anchor point, stride, area and keypoints.
 type Object = ([f32; 2], f32, f32, [Option<[f32; 2]>; 4]);
 
-/// Objects with all, two and none of four keypoints labelled, on two strides.
-fn objects() -> [Object; 3] {
-    [
-        ([20.0, 28.0], 8.0, 900.0, [[18.0, 20.0], [26.0, 30.0], [12.0, 33.0], [40.0, 25.0]].map(Some)),
-        ([40.0, 24.0], 16.0, 2500.0, [None, Some([50.0, 31.5]), None, Some([36.0, 8.0])]),
-        ([60.0, 60.0], 8.0, 400.0, [None; 4]),
-    ]
-}
-
-fn targets(objects: &[Object]) -> Vec<KeypointTarget<'_>> {
-    objects
-        .iter()
-        .map(|(anchor, stride, area, keypoints)| KeypointTarget {
-            anchor: *anchor,
-            stride: *stride,
-            area: *area,
-            keypoints,
-        })
-        .collect()
-}
+crate::short_fns!(
+    fn objects() -> [Object; 3] => [([20.0, 28.0], 8.0, 900.0, [[18.0, 20.0], [26.0, 30.0], [12.0, 33.0], [40.0, 25.0]].map(Some)), ([40.0, 24.0], 16.0, 2500.0, [None, Some([50.0, 31.5]), None, Some([36.0, 8.0])]), ([60.0, 60.0], 8.0, 400.0, [None; 4]),] => "Objects with all, two and none of four keypoints labelled, on two strides.";
+    fn targets(objects: &[Object]) -> Vec<KeypointTarget<'_>> => objects.iter().map(|(anchor, stride, area, keypoints)| KeypointTarget { anchor: *anchor, stride: *stride, area: *area, keypoints, }).collect();
+);
 
 #[test]
 fn keypoint_loss_matches_yolo() {
@@ -128,12 +112,9 @@ fn keypoint_loss_edge_cases() {
     }
 }
 
-fn random_model(cfg: &folo_nn::io::ModelConfig, layout: KeypointLayout, seed: u64) -> FoloPoseModel {
-    let model = FoloPoseModel::new(cfg, layout, &mut Rng::seed(seed)).unwrap();
-    randomize(&model, seed + 1);
-    model.eval();
-    model
-}
+crate::short_fns!(
+    fn random_model(cfg: &folo_nn::io::ModelConfig, layout: KeypointLayout, seed: u64) -> FoloPoseModel => { let model = FoloPoseModel::new(cfg, layout, &mut Rng::seed(seed)).unwrap(); randomize(&model, seed + 1); model.eval(); model };
+);
 
 #[test]
 fn keypoints_are_decoded_from_their_anchor() {
@@ -209,26 +190,11 @@ fn files_give_back_a_v2_model_and_its_layout() {
     check_files(&configs(1)[1], KeypointLayout::new([4, 2], None).unwrap());
 }
 
-fn check_files(cfg: &ModelConfig, layout: KeypointLayout) {
-    task_file_roundtrip!(
-        dir: "vision-pose", task: TASK, model: random_model(cfg, layout, 6), ty: FoloPoseModel,
-        fwd: |m, x| m.forward(x).unwrap().kpt_raw,
-        check: |_file, m, back, fuse| {
-            assert_eq!((back.layout(), back.is_fused(), back.dtype()), (m.layout(), fuse, DType::F32));
-        },
-        wrong: |p| crate::segment::FoloSegmentModel::open(p).err().unwrap().to_string(),
-    );
-}
-
-fn data(images: usize, imgsz: u32) -> SyntheticPoseDataset {
-    let cfg = StickConfig { images, imgsz, max_figures: 1, val_fraction: 0.0, ..Default::default() };
-    SyntheticPoseDataset::new(cfg, Split::Train).unwrap()
-}
-
-fn check_training_loss(cfg: &ModelConfig) {
-    let model = FoloPoseModel::new(cfg, stick_layout(), &mut Rng::seed(8)).unwrap();
-    check_loss_and_gradients(model, &data(2, 64), &PoseLossConfig::default(), 0.02);
-}
+crate::short_fns!(
+    fn check_files(cfg: &ModelConfig, layout: KeypointLayout) => { task_file_roundtrip!(dir: "vision-pose", task: TASK, model: random_model(cfg, layout, 6), ty: FoloPoseModel, fwd: |m, x| m.forward(x).unwrap().kpt_raw, check: |_file, m, back, fuse| { assert_eq!((back.layout(), back.is_fused(), back.dtype()), (m.layout(), fuse, DType::F32)); }, wrong: |p| crate::segment::FoloSegmentModel::open(p).err().unwrap().to_string(),); };
+    fn data(images: usize, imgsz: u32) -> SyntheticPoseDataset => { let cfg = StickConfig { images, imgsz, max_figures: 1, val_fraction: 0.0, ..Default::default() }; SyntheticPoseDataset::new(cfg, Split::Train).unwrap() };
+    fn check_training_loss(cfg: &ModelConfig) => { let model = FoloPoseModel::new(cfg, stick_layout(), &mut Rng::seed(8)).unwrap(); check_loss_and_gradients(model, &data(2, 64), &PoseLossConfig::default(), 0.02); };
+);
 
 v1_v2_tests!(
     training_loss_reaches_every_v1_weight_on_cpu_and_gpu,
@@ -273,11 +239,9 @@ fn a_refused_batch_leaves_the_norms_as_they_were() {
     check_refused_batches(new, &data(1, 64), PoseLossConfig::default());
 }
 
-/// Trains on `data` and returns the mean loss of each epoch and the trained model.
-fn train(data: &SyntheticPoseDataset, epochs: usize, imgsz: u32) -> (Vec<TaskLossItems>, FoloPoseModel) {
-    let model = FoloPoseModel::new(&configs(1)[0], stick_layout(), &mut Rng::seed(12)).unwrap();
-    train_task(model, data, PoseLossConfig::default(), overfit_task_config(epochs, imgsz, 2e-3))
-}
+crate::short_fns!(
+    fn train(data: &SyntheticPoseDataset, epochs: usize, imgsz: u32) -> (Vec<TaskLossItems>, FoloPoseModel) => { let model = FoloPoseModel::new(&configs(1)[0], stick_layout(), &mut Rng::seed(12)).unwrap(); train_task(model, data, PoseLossConfig::default(), overfit_task_config(epochs, imgsz, 2e-3)) } => "Trains on `data` and returns the mean loss of each epoch and the trained model.";
+);
 
 #[test]
 fn training_lowers_the_keypoint_loss() {

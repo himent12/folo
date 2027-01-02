@@ -127,14 +127,9 @@ impl PredictOptions {
     }
 }
 
-/// Map a box from a horizontally flipped `img_w`-wide image back to original pixel coordinates.
-#[inline]
-pub fn unflip_xyxy_h(bbox: Xyxy, img_w: u32) -> Xyxy {
-    let fw = img_w as f32;
-    let x1 = if bbox.x2.is_finite() { (fw - bbox.x2).clamp(0.0, fw) } else { f32::NAN };
-    let x2 = if bbox.x1.is_finite() { (fw - bbox.x1).clamp(0.0, fw) } else { f32::NAN };
-    Xyxy::new(x1, bbox.y1, x2, bbox.y2)
-}
+crate::short_fns!(
+    #[inline] pub fn unflip_xyxy_h(bbox: Xyxy, img_w: u32) -> Xyxy => { let fw = img_w as f32; let x1 = if bbox.x2.is_finite() { (fw - bbox.x2).clamp(0.0, fw) } else { f32::NAN }; let x2 = if bbox.x1.is_finite() { (fw - bbox.x1).clamp(0.0, fw) } else { f32::NAN }; Xyxy::new(x1, bbox.y1, x2, bbox.y2) } => "Map a box from a horizontally flipped `img_w`-wide image back to original pixel coordinates.";
+);
 
 /// Merge detections gathered across augmented TTA views in original-image pixel coordinates.
 pub fn merge_tta_detections(
@@ -176,13 +171,9 @@ pub(crate) fn run_range_with_oom_fallback<T>(
     }
 }
 
-/// Execute `views`, recursively splitting in half on GPU OOM / buffer-limit errors.
-pub(crate) fn run_views_with_oom_fallback<T>(
-    views: &[&Image],
-    run_chunk: &mut impl FnMut(&[&Image]) -> Result<Vec<T>>,
-) -> Result<Vec<T>> {
-    run_range_with_oom_fallback(0..views.len(), &mut |r| run_chunk(&views[r]))
-}
+crate::short_fns!(
+    pub(crate) fn run_views_with_oom_fallback<T>(views: &[&Image], run_chunk: &mut impl FnMut(&[&Image]) -> Result<Vec<T>>,) -> Result<Vec<T>> => run_range_with_oom_fallback(0..views.len(), &mut |r| run_chunk(&views[r])) => "Execute `views`, recursively splitting in half on GPU OOM / buffer-limit errors.";
+);
 
 fn run_scale_with_resident_fallback<T, U>(
     uploaded: &mut Option<U>,
@@ -249,19 +240,9 @@ impl<'a> ScaledViews<'a> {
         Ok(out)
     }
 
-    /// Each input needs at most one more pass. Group images by scale, moving
-    /// their resident handles. On OOM discard future uploads as well, so the
-    /// host retry can reclaim the complete batch.
-    pub(crate) fn finish_selected(
-        self,
-        choices: &[Option<usize>],
-        views: paired::ViewSet,
-        nms: &NmsOverride,
-    ) -> Result<Vec<Option<Prediction>>> {
-        self.finish_selected_with(choices, views, |pass, size, mirror, clear| {
-            pass.run_releasing(false, [size; 2], nms, mirror, clear)
-        })
-    }
+    crate::short_fns!(
+        pub(crate) fn finish_selected(self, choices: &[Option<usize>], views: paired::ViewSet, nms: &NmsOverride,) -> Result<Vec<Option<Prediction>>> => self.finish_selected_with(choices, views, |pass, size, mirror, clear| { pass.run_releasing(false, [size; 2], nms, mirror, clear) }) => "Each input needs at most one more pass. Group images by scale, moving\ntheir resident handles. On OOM discard future uploads as well, so the\nhost retry can reclaim the complete batch.";
+    );
 
     /// Run both unflipped and horizontally mirrored passes for every image's selected extra slot.
     pub(crate) fn finish_selected_hflip(
@@ -321,11 +302,9 @@ impl<'a> ScaledViews<'a> {
 }
 
 impl Predictor {
-    fn release_gpu_mem(&self) {
-        if let Some(ctx) = folo_gpu::context_for(self.device()) {
-            let _ = ctx.release_memory();
-        }
-    }
+    crate::short_fns!(
+        fn release_gpu_mem(&self) => if let Some(ctx) = folo_gpu::context_for(self.device()) { let _ = ctx.release_memory(); };
+    );
 
     fn upload_tta_views_once(
         &self,
@@ -442,49 +421,12 @@ impl Predictor {
             .collect())
     }
 
-    /// Decode an image file and predict it with Test-Time Augmentation ([`Predictor::predict_tta`]).
-    pub fn predict_file_tta(&self, path: impl AsRef<Path>, tta_cfg: &TtaConfig) -> Result<Prediction> {
-        tta_cfg.resolve_imgszs(self.config().imgsz)?;
-        self.predict_file_with(path.as_ref(), |img| self.predict_tta(img, tta_cfg))
-    }
-
-    /// Predict one image using [`PredictOptions`] (TTA, SAHI tiling, or plain single-pass).
-    pub fn predict_with_options(&self, img: &Image, opts: &PredictOptions) -> Result<Prediction> {
-        opts.validate(self.config().imgsz)?;
-        match (&opts.tta, &opts.tile) {
-            (Some(t), _) => self.predict_tta(img, t),
-            (_, Some(t)) => self.predict_tiled(img, t),
-            _ => self.predict(img),
-        }
-    }
-
-    /// Predict a batch of images using [`PredictOptions`], in input order.
-    pub fn predict_batch_with_options(
-        &self,
-        imgs: &[Image],
-        opts: &PredictOptions,
-    ) -> Result<Vec<Prediction>> {
-        opts.validate(self.config().imgsz)?;
-        match (&opts.tta, &opts.tile) {
-            (Some(t), _) => self.predict_batch_tta(imgs, t),
-            (_, Some(t)) => self.predict_batch_tiled(imgs, t),
-            _ => self.predict_batch(imgs),
-        }
-    }
-
-    /// Decode an image file and predict it using [`PredictOptions`].
-    pub fn predict_file_with_options(
-        &self,
-        path: impl AsRef<Path>,
-        opts: &PredictOptions,
-    ) -> Result<Prediction> {
-        opts.validate(self.config().imgsz)?;
-        match (&opts.tta, &opts.tile) {
-            (Some(t), _) => self.predict_file_tta(path, t),
-            (_, Some(t)) => self.predict_file_tiled(path, t),
-            _ => self.predict_file(path),
-        }
-    }
+    crate::short_fns!(
+        pub fn predict_file_tta(&self, path: impl AsRef<Path>, tta_cfg: &TtaConfig) -> Result<Prediction> => { tta_cfg.resolve_imgszs(self.config().imgsz)?; self.predict_file_with(path.as_ref(), |img| self.predict_tta(img, tta_cfg)) } => "Decode an image file and predict it with Test-Time Augmentation ([`Predictor::predict_tta`]).";
+        pub fn predict_with_options(&self, img: &Image, opts: &PredictOptions) -> Result<Prediction> => { opts.validate(self.config().imgsz)?; match (&opts.tta, &opts.tile) { (Some(t), _) => self.predict_tta(img, t), (_, Some(t)) => self.predict_tiled(img, t), _ => self.predict(img), } } => "Predict one image using [`PredictOptions`] (TTA, SAHI tiling, or plain single-pass).";
+        pub fn predict_batch_with_options(&self, imgs: &[Image], opts: &PredictOptions,) -> Result<Vec<Prediction>> => { opts.validate(self.config().imgsz)?; match (&opts.tta, &opts.tile) { (Some(t), _) => self.predict_batch_tta(imgs, t), (_, Some(t)) => self.predict_batch_tiled(imgs, t), _ => self.predict_batch(imgs), } } => "Predict a batch of images using [`PredictOptions`], in input order.";
+        pub fn predict_file_with_options(&self, path: impl AsRef<Path>, opts: &PredictOptions,) -> Result<Prediction> => { opts.validate(self.config().imgsz)?; match (&opts.tta, &opts.tile) { (Some(t), _) => self.predict_file_tta(path, t), (_, Some(t)) => self.predict_file_tiled(path, t), _ => self.predict_file(path), } } => "Decode an image file and predict it using [`PredictOptions`].";
+    );
 }
 
 #[cfg(test)]

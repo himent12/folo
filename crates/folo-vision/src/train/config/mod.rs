@@ -532,20 +532,9 @@ impl TrainConfig {
         Ok(cfg)
     }
 
-    /// Effective `(backbone_lr_scale, backbone_layer_decay)` after applying the `auto` rule 7 defaults of ViT and ConvNeXt runs.
-    ///
-    /// Explicit user overrides (including explicit `1.0` when `backbone_lr_explicit` is set) are preserved verbatim.
-    pub fn resolved_backbone_lr(&self) -> (f64, f64) {
-        if self.uses_auto_vit()
-            && !self.backbone_lr_explicit
-            && self.backbone_lr_scale == 1.0
-            && self.backbone_layer_decay == 1.0
-        {
-            (AUTO_VIT_BACKBONE_LR_SCALE, AUTO_VIT_BACKBONE_LAYER_DECAY)
-        } else {
-            (self.backbone_lr_scale, self.backbone_layer_decay)
-        }
-    }
+    crate::short_fns!(
+        pub fn resolved_backbone_lr(&self) -> (f64, f64) => if self.uses_auto_vit() && !self.backbone_lr_explicit && self.backbone_lr_scale == 1.0 && self.backbone_layer_decay == 1.0 { (AUTO_VIT_BACKBONE_LR_SCALE, AUTO_VIT_BACKBONE_LAYER_DECAY) } else { (self.backbone_lr_scale, self.backbone_layer_decay) } => "Effective `(backbone_lr_scale, backbone_layer_decay)` after applying the `auto` rule 7 defaults of ViT and ConvNeXt runs.\n\nExplicit user overrides (including explicit `1.0` when `backbone_lr_explicit` is set) are preserved verbatim.";
+    );
 
     /// The optimizer this config trains with on `n_train` images of `num_classes` classes (§8.2 `auto`).
     pub fn resolve_optimizer(&self, n_train: usize, num_classes: usize) -> ResolvedOptim {
@@ -603,19 +592,9 @@ impl TrainConfig {
         resolved
     }
 
-    /// The warmup length `W` of docs/MODEL.md §8.4 in iterations (`0` for [`LrScheduleKind::OneCycle`],
-    /// which manages its own cosine rise via `pct_start` / `div_factor`).
-    pub fn warmup_iters(&self, steps_per_epoch: u64) -> u64 {
-        if self.effective_lr_schedule() == LrScheduleKind::OneCycle {
-            return 0;
-        }
-        folo_nn::warmup_iters_floor(
-            self.warmup_epochs,
-            self.epochs as u64,
-            steps_per_epoch,
-            self.warmup_floor,
-        )
-    }
+    crate::short_fns!(
+        pub fn warmup_iters(&self, steps_per_epoch: u64) -> u64 => { if self.effective_lr_schedule() == LrScheduleKind::OneCycle { return 0; } folo_nn::warmup_iters_floor(self.warmup_epochs, self.epochs as u64, steps_per_epoch, self.warmup_floor,) } => "The warmup length `W` of docs/MODEL.md §8.4 in iterations (`0` for [`LrScheduleKind::OneCycle`],\nwhich manages its own cosine rise via `pct_start` / `div_factor`).";
+    );
 
     /// Resolved `(decoupled_wd, cautious_wd, effective_wd)` for `resolved_kind`.
     pub(crate) fn resolved_wd_mode(&self, kind: OptimKind, acc: usize) -> (bool, bool, f64) {

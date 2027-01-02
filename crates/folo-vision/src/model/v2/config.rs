@@ -9,17 +9,11 @@ use crate::model::HeadMode;
 /// Focal classification bias prior `ln(0.01 / 0.99) = -4.59512`, coupled strictly to MAL-trained runs.
 pub const MAL_CLS_BIAS_PRIOR: f32 = -4.595_12;
 
-fn default_true() -> bool {
-    true
-}
-
-fn default_v2_spec() -> u32 {
-    FOLO2_SPEC
-}
-
-fn is_zero_usize(v: &usize) -> bool {
-    *v == 0
-}
+crate::short_fns!(
+    fn default_true() -> bool => true;
+    fn default_v2_spec() -> u32 => FOLO2_SPEC;
+    fn is_zero_usize(v: &usize) -> bool => *v == 0;
+);
 
 pub_structs! {
     /// Configuration of a [`super::FoloV2Model`].

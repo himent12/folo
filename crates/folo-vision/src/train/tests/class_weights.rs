@@ -5,19 +5,11 @@ use super::*;
 
 const CLASSES: [&str; 3] = ["circle", "square", "triangle"];
 
-fn cfg() -> TrainConfig {
-    small_cfg(OptimizerChoice::Adamw)
-}
-
-fn data() -> TrainData {
-    synthetic_data(10, &CLASSES, 5, 0.2)
-}
-
-fn trained(cfg: TrainConfig) -> Vec<(String, Vec<u8>)> {
-    let mut t = new_tr(cfg, data());
-    t.run().unwrap();
-    snap_bytes(t.detector(), "")
-}
+crate::short_fns!(
+    fn cfg() -> TrainConfig => small_cfg(OptimizerChoice::Adamw);
+    fn data() -> TrainData => synthetic_data(10, &CLASSES, 5, 0.2);
+    fn trained(cfg: TrainConfig) -> Vec<(String, Vec<u8>)> => { let mut t = new_tr(cfg, data()); t.run().unwrap(); snap_bytes(t.detector(), "") };
+);
 
 #[test]
 fn class_weights_affect_losses_resume_and_validate() {
@@ -67,13 +59,9 @@ fn class_weights_affect_losses_resume_and_validate() {
     assert_eq!((back.cls_weights, back.auto_cls_weights), (None, 0.0));
 }
 
-fn snap_cls_rows(t: &Trainer, c: usize) -> Vec<f32> {
-    let aux = t.aux_head.as_ref().unwrap().named_parameters();
-    (t.model.named_parameters().into_iter().chain(aux))
-        .filter(|(n, _)| super::super::optim::is_cls_head_param(n) && n.ends_with(".out.bias"))
-        .map(|(_, p)| p.to_vec::<f32>().unwrap()[c])
-        .collect()
-}
+crate::short_fns!(
+    fn snap_cls_rows(t: &Trainer, c: usize) -> Vec<f32> => { let aux = t.aux_head.as_ref().unwrap().named_parameters(); (t.model.named_parameters().into_iter().chain(aux)).filter(|(n, _)| super::super::optim::is_cls_head_param(n) && n.ends_with(".out.bias")).map(|(_, p)| p.to_vec::<f32>().unwrap()[c]).collect() };
+);
 
 #[test]
 fn a_gpu_step_takes_the_weights_too() {

@@ -77,30 +77,12 @@ pub(super) fn add_metadata(m: &mut BTreeMap<String, String>, model: &FoloV2Model
 }
 
 impl Graph {
-    fn space_to_depth_2x2(&mut self, name: &str, x: &str) -> String {
-        self.node("SpaceToDepth", name, &[x], &[("blocksize", AttrValue::Int(2))])
-    }
-
-    fn stem_v2(&mut self, p: &str, s: &StemV2, x: &str) -> Result<String> {
-        let inp = if s.spd { self.space_to_depth_2x2(&format!("{p}.spd"), x) } else { x.to_string() };
-        self.conv(&format!("{p}.conv"), &s.conv, &inp)
-    }
-
-    fn ws_qarep(&mut self, p: &str, c: &WsQARepConv3x3, x: &str) -> Result<String> {
-        let conv = c.fused.as_ref().filter(|_| c.bn.is_none() && c.branches.is_none()).ok_or_else(|| {
-            Error::Unsupported(format!(
-                "ONNX export: `{p}` is not fused (WsQARepConv3x3 still has branches or BatchNorm)"
-            ))
-        })?;
-        let y = self.conv2d(&format!("{p}.conv"), conv, x)?;
-        self.act(p, c.act, &y)
-    }
-
-    fn folo_block(&mut self, p: &str, blk: &FoloBlock, xs: &[&str]) -> Result<String> {
-        let inp = if xs.len() == 1 { xs[0].to_string() } else { self.concat(&format!("{p}.in_cat"), xs, 1) };
-        let y = self.conv(&format!("{p}.cv1"), &blk.cv1, &inp)?;
-        self.folo_after_projection(p, blk, &y)
-    }
+    crate::short_fns!(
+        fn space_to_depth_2x2(&mut self, name: &str, x: &str) -> String => self.node("SpaceToDepth", name, &[x], &[("blocksize", AttrValue::Int(2))]);
+        fn stem_v2(&mut self, p: &str, s: &StemV2, x: &str) -> Result<String> => { let inp = if s.spd { self.space_to_depth_2x2(&format!("{p}.spd"), x) } else { x.to_string() }; self.conv(&format!("{p}.conv"), &s.conv, &inp) };
+        fn ws_qarep(&mut self, p: &str, c: &WsQARepConv3x3, x: &str) -> Result<String> => { let conv = c.fused.as_ref().filter(|_| c.bn.is_none() && c.branches.is_none()).ok_or_else(|| { Error::Unsupported(format!("ONNX export: `{p}` is not fused (WsQARepConv3x3 still has branches or BatchNorm)")) })?; let y = self.conv2d(&format!("{p}.conv"), conv, x)?; self.act(p, c.act, &y) };
+        fn folo_block(&mut self, p: &str, blk: &FoloBlock, xs: &[&str]) -> Result<String> => { let inp = if xs.len() == 1 { xs[0].to_string() } else { self.concat(&format!("{p}.in_cat"), xs, 1) }; let y = self.conv(&format!("{p}.cv1"), &blk.cv1, &inp)?; self.folo_after_projection(p, blk, &y) };
+    );
 
     fn folo_after_projection(&mut self, p: &str, blk: &FoloBlock, y: &str) -> Result<String> {
         let (c_mid, m) = (blk.c_mid as i64, blk.reps.len());
@@ -321,14 +303,9 @@ impl Graph {
         }
     }
 
-    fn cls_branch_v2(&mut self, p: &str, cb: &ClsBranchV2, x: &str) -> Result<(String, String)> {
-        let h = match &cb.align {
-            Some(a) => self.conv(&format!("{p}.align"), a, x)?,
-            None => x.to_string(),
-        };
-        let feat = self.ws_qarep(&format!("{p}.conv0"), &cb.conv0, &h)?;
-        Ok((self.conv2d(&format!("{p}.out"), &cb.out, &feat)?, feat))
-    }
+    crate::short_fns!(
+        fn cls_branch_v2(&mut self, p: &str, cb: &ClsBranchV2, x: &str) -> Result<(String, String)> => { let h = match &cb.align { Some(a) => self.conv(&format!("{p}.align"), a, x)?, None => x.to_string(), }; let feat = self.ws_qarep(&format!("{p}.conv0"), &cb.conv0, &h)?; Ok((self.conv2d(&format!("{p}.out"), &cb.out, &feat)?, feat)) };
+    );
 
     fn peak_suppress(&mut self, p: &str, sup: &PeakSuppress, logits: &str, feat: &str) -> Result<String> {
         let g = self.conv2d(&format!("{p}.gate"), &sup.gate, feat)?;

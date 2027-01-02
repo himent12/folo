@@ -41,19 +41,9 @@ pub struct SemSegEvaluator {
 }
 
 impl SemSegEvaluator {
-    /// An empty evaluator for `classes` classes, at most `ignore_index`.
-    pub fn new(classes: usize, ignore_index: u8) -> Result<Self> {
-        config_error_if!(
-            classes == 0 || classes > usize::from(ignore_index),
-            "an evaluator needs between 1 and ignore_index ({ignore_index}) classes, got {classes}"
-        );
-        Ok(SemSegEvaluator {
-            classes,
-            ignore: ignore_index,
-            num_images: 0,
-            confusion: vec![0; classes * classes],
-        })
-    }
+    crate::short_fns!(
+        pub fn new(classes: usize, ignore_index: u8) -> Result<Self> => { config_error_if!(classes == 0 || classes > usize::from(ignore_index), "an evaluator needs between 1 and ignore_index ({ignore_index}) classes, got {classes}"); Ok(SemSegEvaluator { classes, ignore: ignore_index, num_images: 0, confusion: vec![0; classes * classes], }) } => "An empty evaluator for `classes` classes, at most `ignore_index`.";
+    );
 
     /// Adds the predicted and the true mask of an image. Fails, counting nothing, when their sizes differ or one of
     /// them has a value that is not a class. The true mask can also have the ignore index.

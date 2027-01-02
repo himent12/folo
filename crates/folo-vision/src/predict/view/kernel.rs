@@ -23,31 +23,12 @@ pub(super) struct Tap {
     weights: u32,
 }
 
-/// Taps that rise from left to right, for `channels` bytes per pixel.
-pub(super) fn taps(x0: &[u32], wx: &[u32], channels: usize) -> Vec<Tap> {
-    assert!(x0.last().is_none_or(|&x| x < 1 << 30), "source column overflow");
-    x0.iter()
-        .zip(wx)
-        .map(|(&x, &w)| Tap { at: x * channels as u32, weights: ((1 << BITS) - w) | (w << 16) })
-        .collect()
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-fn has_avx2() -> bool {
-    std::arch::is_x86_feature_detected!("avx2")
-}
-
-/// The word of a pixel whose red and blue bytes are swapped. The top byte is dropped.
-#[inline(always)]
-fn swapped(word: u32) -> u32 {
-    word.swap_bytes() >> 8
-}
-
-/// Exchanges red and blue.
-pub(super) fn swap_red_blue(words: &mut [u32]) {
-    words.iter_mut().for_each(|w| *w = swapped(*w));
-}
+crate::short_fns!(
+    pub(super) fn taps(x0: &[u32], wx: &[u32], channels: usize) -> Vec<Tap> => { assert!(x0.last().is_none_or(|&x| x < 1 << 30), "source column overflow"); x0.iter().zip(wx).map(|(&x, &w)| Tap { at: x * channels as u32, weights: ((1 << BITS) - w) | (w << 16) }).collect() } => "Taps that rise from left to right, for `channels` bytes per pixel.";
+    #[cfg(target_arch = "x86_64")] #[inline] fn has_avx2() -> bool => std::arch::is_x86_feature_detected!("avx2");
+    #[inline(always)] fn swapped(word: u32) -> u32 => word.swap_bytes() >> 8 => "The word of a pixel whose red and blue bytes are swapped. The top byte is dropped.";
+    pub(super) fn swap_red_blue(words: &mut [u32]) => { words.iter_mut().for_each(|w| *w = swapped(*w)); } => "Exchanges red and blue.";
+);
 
 /// Turns a row of borrowed pixels into words.
 pub(super) fn unpack(src: &[u8], layout: Layout, out: &mut [u32]) {
@@ -87,15 +68,9 @@ pub(super) fn pack_rgb(src: &[u8], layout: Layout, out: &mut [u8]) {
     pack_swapped_scalar(src, layout.channels(), out);
 }
 
-#[inline(always)]
-fn pack_swapped_scalar(src: &[u8], channels: usize, out: &mut [u8]) {
-    let out = out.as_chunks_mut::<3>().0.iter_mut();
-    if channels == 3 {
-        out.zip(src.as_chunks::<3>().0).for_each(|(o, &[b, g, r])| *o = [r, g, b]);
-    } else {
-        out.zip(src.as_chunks::<4>().0).for_each(|(o, &[b, g, r, _])| *o = [r, g, b]);
-    }
-}
+crate::short_fns!(
+    #[inline(always)] fn pack_swapped_scalar(src: &[u8], channels: usize, out: &mut [u8]) => { let out = out.as_chunks_mut::<3>().0.iter_mut(); if channels == 3 { out.zip(src.as_chunks::<3>().0).for_each(|(o, &[b, g, r])| *o = [r, g, b]); } else { out.zip(src.as_chunks::<4>().0).for_each(|(o, &[b, g, r, _])| *o = [r, g, b]); } };
+);
 
 /// Splits pixels into three planes of `v as f32 * scale`.
 pub(super) fn to_planes(words: &[u32], planes: [&mut [f32]; 3], scale: f32) {
@@ -107,13 +82,9 @@ pub(super) fn to_planes(words: &[u32], planes: [&mut [f32]; 3], scale: f32) {
     to_planes_scalar(words, planes, scale);
 }
 
-#[inline(always)]
-fn to_planes_scalar(words: &[u32], [r, g, b]: [&mut [f32]; 3], scale: f32) {
-    let channel = |w: u32, shift: u32| ((w >> shift) & 255) as i32 as f32 * scale;
-    for (((&w, r), g), b) in words.iter().zip(r).zip(g).zip(b) {
-        (*r, *g, *b) = (channel(w, 0), channel(w, 8), channel(w, 16));
-    }
-}
+crate::short_fns!(
+    #[inline(always)] fn to_planes_scalar(words: &[u32], [r, g, b]: [&mut [f32]; 3], scale: f32) => { let channel = |w: u32, shift: u32| ((w >> shift) & 255) as i32 as f32 * scale; for (((&w, r), g), b) in words.iter().zip(r).zip(g).zip(b) { (*r, *g, *b) = (channel(w, 0), channel(w, 8), channel(w, 16)); } };
+);
 
 /// Weights one source row along x.
 pub(super) fn resample(src: &[u8], layout: Layout, taps: &[Tap], out: &mut [Sums]) {
@@ -196,15 +167,10 @@ mod avx2 {
         done
     }
 
-    #[target_feature(enable = "avx2")]
-    pub(super) fn pack_swapped(src: &[u8], channels: usize, out: &mut [u8]) {
-        super::pack_swapped_scalar(src, channels, out);
-    }
-
-    #[target_feature(enable = "avx2")]
-    pub(super) fn to_planes(words: &[u32], planes: [&mut [f32]; 3], scale: f32) {
-        super::to_planes_scalar(words, planes, scale);
-    }
+    crate::short_fns!(
+        #[target_feature(enable = "avx2")] pub(super) fn pack_swapped(src: &[u8], channels: usize, out: &mut [u8]) => { super::pack_swapped_scalar(src, channels, out); };
+        #[target_feature(enable = "avx2")] pub(super) fn to_planes(words: &[u32], planes: [&mut [f32]; 3], scale: f32) => { super::to_planes_scalar(words, planes, scale); };
+    );
 
     /// Returns the pixels done: pairs whose 8-byte loads stay inside `src`.
     #[target_feature(enable = "avx2")]

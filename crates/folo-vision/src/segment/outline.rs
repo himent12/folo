@@ -65,18 +65,10 @@ mod tests {
     use folo_data::Rng;
     use folo_data::dataset::seg::rasterize_polygon;
 
-    fn filled(polygons: &[Vec<[f32; 2]>], w: usize, h: usize) -> Vec<bool> {
-        let parts: Vec<_> = polygons.iter().map(|p| rasterize_polygon(p, w, h)).collect();
-        (0..w * h).map(|i| parts.iter().filter(|m| m.get(i % w, i / w)).count() % 2 == 1).collect()
-    }
-
-    fn check(mask: &BitMask) -> Vec<Vec<[f32; 2]>> {
-        let (w, h) = (mask.width(), mask.height());
-        let polygons = mask_polygons(mask);
-        let want: Vec<bool> = (0..w * h).map(|i| mask.get(i % w, i / w)).collect();
-        assert_eq!(filled(&polygons, w, h), want, "{mask:?}");
-        polygons
-    }
+    crate::short_fns!(
+        fn filled(polygons: &[Vec<[f32; 2]>], w: usize, h: usize) -> Vec<bool> => { let parts: Vec<_> = polygons.iter().map(|p| rasterize_polygon(p, w, h)).collect(); (0..w * h).map(|i| parts.iter().filter(|m| m.get(i % w, i / w)).count() % 2 == 1).collect() };
+        fn check(mask: &BitMask) -> Vec<Vec<[f32; 2]>> => { let (w, h) = (mask.width(), mask.height()); let polygons = mask_polygons(mask); let want: Vec<bool> = (0..w * h).map(|i| mask.get(i % w, i / w)).collect(); assert_eq!(filled(&polygons, w, h), want, "{mask:?}"); polygons };
+    );
 
     #[test]
     fn outlines_give_back_the_mask() {

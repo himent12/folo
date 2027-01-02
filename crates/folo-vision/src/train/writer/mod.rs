@@ -48,14 +48,10 @@ struct WriterThread {
 }
 
 impl WriterThread {
-    fn finished(&self) -> bool {
-        self.handle.as_ref().is_none_or(JoinHandle::is_finished)
-    }
-    fn join(&mut self) -> Result<()> {
-        self.handle.take().map_or(Ok(()), |h| {
-            h.join().unwrap_or_else(|_| Err(Error::Failed("the checkpoint writer panicked".into())))
-        })
-    }
+    crate::short_fns!(
+        fn finished(&self) -> bool => self.handle.as_ref().is_none_or(JoinHandle::is_finished);
+        fn join(&mut self) -> Result<()> => self.handle.take().map_or(Ok(()), |h| { h.join().unwrap_or_else(|_| Err(Error::Failed("the checkpoint writer panicked".into()))) });
+    );
 }
 
 impl Drop for WriterThread {
@@ -283,18 +279,7 @@ impl Trainer {
         Ok(())
     }
 
-    pub(super) fn settle_write(&mut self) -> Result<()> {
-        let Some(mut p) = self.pending_write.take() else { return Ok(()) };
-        match p.thread.join() {
-            Ok(()) => {
-                self.last_saved = Some((p.last, p.epoch));
-                self.emitter.release(Some(p.event));
-                Ok(())
-            }
-            Err(e) => {
-                self.emitter.release_dropping();
-                Err(e)
-            }
-        }
-    }
+    crate::short_fns!(
+        pub(super) fn settle_write(&mut self) -> Result<()> => { let Some(mut p) = self.pending_write.take() else { return Ok(()) }; match p.thread.join() { Ok(()) => { self.last_saved = Some((p.last, p.epoch)); self.emitter.release(Some(p.event)); Ok(()) } Err(e) => { self.emitter.release_dropping(); Err(e) } } };
+    );
 }

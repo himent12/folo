@@ -68,27 +68,11 @@ const ANCHOR_CACHE_CAPACITY: usize = 16;
 type AnchorCacheKey = (Device, [(usize, usize); 3]);
 type AnchorCacheEntry = (AnchorCacheKey, Tensor);
 
-/// Scale-proportional hidden query dimension `d_q` (multiple of 16, divisible by 32):
-/// `64` (`n`), `96` (`s`), `128` (`m`), `192` (`l` / `x`).
-pub fn default_sparse_dim(scale: &str) -> usize {
-    match scale {
-        "n" => 64,
-        "s" => 96,
-        "m" => 128,
-        "l" | "x" => 192,
-        _ => 64,
-    }
-}
-
-/// Default attention head count for query hidden dimension `d_q`: `(d_q / 32).max(2)`.
-pub fn default_sparse_heads(d_q: usize) -> usize {
-    (d_q / 32).max(2)
-}
-
-fn conv_f32(conv: &Conv2d, x: &Tensor) -> Result<Tensor> {
-    let y = conv.forward(&cast_if_no_autocast(x, conv.weight.dtype())?)?;
-    Ok(to_f32(y)?)
-}
+crate::short_fns!(
+    pub fn default_sparse_dim(scale: &str) -> usize => match scale { "n" => 64, "s" => 96, "m" => 128, "l" | "x" => 192, _ => 64, } => "Scale-proportional hidden query dimension `d_q` (multiple of 16, divisible by 32):\n`64` (`n`), `96` (`s`), `128` (`m`), `192` (`l` / `x`).";
+    pub fn default_sparse_heads(d_q: usize) -> usize => (d_q / 32).max(2) => "Default attention head count for query hidden dimension `d_q`: `(d_q / 32).max(2)`.";
+    fn conv_f32(conv: &Conv2d, x: &Tensor) -> Result<Tensor> => { let y = conv.forward(&cast_if_no_autocast(x, conv.weight.dtype())?)?; Ok(to_f32(y)?) };
+);
 
 crate::pub_structs! {
     /// Top-K Sparse Multi-Scale Box-Edge + Geometry-Biased Cross-Object Query Refiner (`head.sparse.*`).
@@ -226,21 +210,11 @@ impl SparseQueryRefiner {
         })
     }
 
-    /// Set the signed DFL margin (`0..=4`) removed before box clamping, 9-point sampling, and pairwise IoU.
-    pub fn with_dfl_margin(mut self, dfl_margin: u32) -> Self {
-        self.dfl_margin = dfl_margin;
-        self
-    }
-
-    /// Whether iterative per-layer multi-scale box re-sampling (`sparse_refine_iter`) is enabled.
-    pub fn is_iterative(&self) -> bool {
-        self.iterative
-    }
-
-    /// Per-transition 1-D LayerScale gates (`iter_gamma0..iter_gamma{L-2}`, empty when `!is_iterative()`).
-    pub fn iter_gammas(&self) -> &[Tensor] {
-        &self.iter_gammas
-    }
+    crate::short_fns!(
+        pub fn with_dfl_margin(mut self, dfl_margin: u32) -> Self => { self.dfl_margin = dfl_margin; self } => "Set the signed DFL margin (`0..=4`) removed before box clamping, 9-point sampling, and pairwise IoU.";
+        pub fn is_iterative(&self) -> bool => self.iterative => "Whether iterative per-layer multi-scale box re-sampling (`sparse_refine_iter`) is enabled.";
+        pub fn iter_gammas(&self) -> &[Tensor] => &self.iter_gammas => "Per-transition 1-D LayerScale gates (`iter_gamma0..iter_gamma{L-2}`, empty when `!is_iterative()`).";
+    );
 
     /// Enable or disable iterative per-layer multi-scale box re-sampling (`sparse_refine_iter`).
     ///
@@ -272,39 +246,11 @@ impl SparseQueryRefiner {
         Ok(self)
     }
 
-    /// Return the cached `[1, 1, reg_max, 1]` DFL bin ramp on `dev` in `F32`.
-    pub(crate) fn bins_on(&self, dev: Device) -> Result<Tensor> {
-        let reg_max = self.reg_max;
-        cached_device_tensor(&self.bins_cache, dev, || {
-            let bins_data: Vec<f32> = (0..reg_max).map(|r| r as f32).collect();
-            Ok(Tensor::from_vec(bins_data, [1, 1, reg_max, 1])?)
-        })
-    }
-
-    /// Return the cached `[3, A]` anchor table `(ax_px, ay_px, stride_px)` on `dev` in `F32`.
-    pub(crate) fn cached_anchors(&self, dev: Device, level_hw: [(usize, usize); 3]) -> Result<Tensor> {
-        lru_get_or_insert(&self.anchor_cache, (dev, level_hw), ANCHOR_CACHE_CAPACITY, || {
-            let total: usize = level_hw.iter().map(|&(h, w)| h * w).sum();
-            let data = build_anchor_table(level_hw, self.strides);
-            Ok(Tensor::from_vec(data, [3, total])?.to_device(dev)?)
-        })
-    }
-
-    /// Refine dense head outputs `(box_raw, cls_raw, iou_raw)` using `[P3, P4, P5]` pyramid features
-    /// and input spatial size `(img_h, img_w)`, scattering top-K residual updates back into the dense
-    /// tensors via `scatter_add`.
-    pub fn refine(
-        &self,
-        feats: [&Tensor; 3],
-        box_raw: &Tensor,
-        cls_raw: &Tensor,
-        iou_raw: Option<&Tensor>,
-        img_h: usize,
-        img_w: usize,
-    ) -> Result<(Tensor, Tensor, Option<Tensor>)> {
-        let out = self.refine_with_train(feats, box_raw, cls_raw, iou_raw, img_h, img_w, None)?;
-        Ok((out.box_raw, out.cls_raw, out.iou_raw))
-    }
+    crate::short_fns!(
+        pub(crate) fn bins_on(&self, dev: Device) -> Result<Tensor> => { let reg_max = self.reg_max; cached_device_tensor(&self.bins_cache, dev, || { let bins_data: Vec<f32> = (0..reg_max).map(|r| r as f32).collect(); Ok(Tensor::from_vec(bins_data, [1, 1, reg_max, 1])?) }) } => "Return the cached `[1, 1, reg_max, 1]` DFL bin ramp on `dev` in `F32`.";
+        pub(crate) fn cached_anchors(&self, dev: Device, level_hw: [(usize, usize); 3]) -> Result<Tensor> => lru_get_or_insert(&self.anchor_cache, (dev, level_hw), ANCHOR_CACHE_CAPACITY, || { let total: usize = level_hw.iter().map(|&(h, w)| h * w).sum(); let data = build_anchor_table(level_hw, self.strides); Ok(Tensor::from_vec(data, [3, total])?.to_device(dev)?) }) => "Return the cached `[3, A]` anchor table `(ax_px, ay_px, stride_px)` on `dev` in `F32`.";
+        pub fn refine(&self, feats: [&Tensor; 3], box_raw: &Tensor, cls_raw: &Tensor, iou_raw: Option<&Tensor>, img_h: usize, img_w: usize,) -> Result<(Tensor, Tensor, Option<Tensor>)> => { let out = self.refine_with_train(feats, box_raw, cls_raw, iou_raw, img_h, img_w, None)?; Ok((out.box_raw, out.cls_raw, out.iou_raw)) } => "Refine dense head outputs `(box_raw, cls_raw, iou_raw)` using `[P3, P4, P5]` pyramid features\nand input spatial size `(img_h, img_w)`, scattering top-K residual updates back into the dense\ntensors via `scatter_add`.";
+    );
 
     /// [`SparseQueryRefiner::refine`] with optional training-only intermediate-layer auxiliary outputs
     /// (`x_1 .. x_{L-1}`) and Contrastive Denoising Training (CDN).
@@ -348,13 +294,9 @@ impl SparseQueryRefiner {
         Ok(Tensor::cat(&[&s3, &s4, &s5, &geom], 2)?)
     }
 
-    /// Inject refreshed projected query features `q_ref` through the zero-init LayerScale gate `iter_gamma{li}`.
-    pub(super) fn apply_iter_gamma(&self, li: usize, q: &Tensor, q_ref: &Tensor) -> Result<Tensor> {
-        Ok(folo_core::with_autocast(false, || -> folo_core::Result<Tensor> {
-            let gamma = to_f32(self.iter_gammas[li].clone())?.reshape([1, 1, self.d_q])?;
-            q.add(&q_ref.mul(&gamma)?)
-        })?)
-    }
+    crate::short_fns!(
+        pub(super) fn apply_iter_gamma(&self, li: usize, q: &Tensor, q_ref: &Tensor) -> Result<Tensor> => Ok(folo_core::with_autocast(false, || -> folo_core::Result<Tensor> { let gamma = to_f32(self.iter_gammas[li].clone())?.reshape([1, 1, self.d_q])?; q.add(&q_ref.mul(&gamma)?) })?) => "Inject refreshed projected query features `q_ref` through the zero-init LayerScale gate `iter_gamma{li}`.";
+    );
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn refine_with_train_inner(
@@ -568,25 +510,10 @@ impl SparseQueryRefiner {
 }
 
 impl Module for SparseQueryRefiner {
-    fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
-        for (i, gamma) in self.iter_gammas.iter().enumerate() {
-            f(&format!("iter_gamma{i}"), gamma, TensorKind::Parameter);
-        }
-    }
-
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("proj_p3", &self.proj_p3);
-        f("proj_p4", &self.proj_p4);
-        f("proj_p5", &self.proj_p5);
-        f("query_proj", &self.query_proj);
-        self.layers.visit_children(f);
-        f("out_norm", &self.out_norm);
-        f("delta_box", &self.delta_box);
-        f("delta_cls", &self.delta_cls);
-        if let Some(d_iou) = &self.delta_iou {
-            f("delta_iou", d_iou);
-        }
-    }
+    crate::short_fns!(
+        fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) => for (i, gamma) in self.iter_gammas.iter().enumerate() { f(&format!("iter_gamma{i}"), gamma, TensorKind::Parameter); };
+        fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) => { f("proj_p3", &self.proj_p3); f("proj_p4", &self.proj_p4); f("proj_p5", &self.proj_p5); f("query_proj", &self.query_proj); self.layers.visit_children(f); f("out_norm", &self.out_norm); f("delta_box", &self.delta_box); f("delta_cls", &self.delta_cls); if let Some(d_iou) = &self.delta_iou { f("delta_iou", d_iou); } };
+    );
 }
 
 impl Fuse for SparseQueryRefiner {
@@ -595,35 +522,21 @@ impl Fuse for SparseQueryRefiner {
     }
 }
 
-/// Combined training-mode forward result returned by [`super::FoloV2Model::forward_sparse_train`].
-pub struct SparseTrainingPassV2 {
-    /// Main head outputs (`o2m`, optional `o2o`, optional `iou_raw`, optional FDR/pre-sparse `aux_box_raw`).
-    pub output: super::HeadOutputV2,
-    /// Training-only `SparseQueryRefiner` intermediate layer outputs and optional CDN loss.
-    pub sparse: SparseTrainOutputs,
-    /// Optional `[P3_head, P4_head, P5_head]` neck pyramid (returned when `want_pyramid` is true).
-    pub neck_pyramid: Option<[Tensor; 3]>,
-    /// Optional `[P3, P4, P5]` backbone taps (returned when `want_backbone` is true).
-    pub backbone_taps: Option<[Tensor; 3]>,
-    /// Optional intermediate `LazyAlignHead` features for CrossKD (when `want_cross` is true).
-    pub cross_features: Option<super::CrossKdFeatures>,
+crate::pub_structs! {
+    /// Combined training-mode forward result returned by [`super::FoloV2Model::forward_sparse_train`].
+    pub struct SparseTrainingPassV2 {
+        pub output: super::HeadOutputV2 => "Main head outputs (`o2m`, optional `o2o`, optional `iou_raw`, optional FDR/pre-sparse `aux_box_raw`).",
+        pub sparse: SparseTrainOutputs => "Training-only `SparseQueryRefiner` intermediate layer outputs and optional CDN loss.",
+        pub neck_pyramid: Option<[Tensor; 3]> => "Optional `[P3_head, P4_head, P5_head]` neck pyramid (returned when `want_pyramid` is true).",
+        pub backbone_taps: Option<[Tensor; 3]> => "Optional `[P3, P4, P5]` backbone taps (returned when `want_backbone` is true).",
+        pub cross_features: Option<super::CrossKdFeatures> => "Optional intermediate `LazyAlignHead` features for CrossKD (when `want_cross` is true).",
+    }
 }
 
 impl super::FoloV2Model {
-    pub(super) fn apply_sparse_eval(
-        &self,
-        feats: [&Tensor; 3],
-        box_raw: Tensor,
-        cls_raw: Tensor,
-        iou_raw: Option<Tensor>,
-        h: usize,
-        w: usize,
-    ) -> Result<(Tensor, Tensor, Option<Tensor>)> {
-        let Some(sparse) = &self.head.sparse else {
-            return Ok((box_raw, cls_raw, iou_raw));
-        };
-        sparse.refine(feats, &box_raw, &cls_raw, iou_raw.as_ref(), h, w)
-    }
+    crate::short_fns!(
+        pub(super) fn apply_sparse_eval(&self, feats: [&Tensor; 3], box_raw: Tensor, cls_raw: Tensor, iou_raw: Option<Tensor>, h: usize, w: usize,) -> Result<(Tensor, Tensor, Option<Tensor>)> => { let Some(sparse) = &self.head.sparse else { return Ok((box_raw, cls_raw, iou_raw)); }; sparse.refine(feats, &box_raw, &cls_raw, iou_raw.as_ref(), h, w) };
+    );
 
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub(super) fn apply_sparse_train_with_ctx(

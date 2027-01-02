@@ -342,14 +342,9 @@ fn the_average_keeps_up_with_a_run_from_scratch() {
     check_average(new, &data(1, 64), SegLossConfig::default());
 }
 
-/// Trains on `data` and returns the mean loss of each epoch and the trained model.
-fn train(
-    data: &SyntheticSegDataset,
-    loss: SegLossConfig,
-    cfg: TaskTrainConfig,
-) -> (Vec<TaskLossItems>, FoloSegmentModel) {
-    train_task(FoloSegmentModel::new(&configs(2)[0], &mut Rng::seed(12)).unwrap(), data, loss, cfg)
-}
+crate::short_fns!(
+    fn train(data: &SyntheticSegDataset, loss: SegLossConfig, cfg: TaskTrainConfig,) -> (Vec<TaskLossItems>, FoloSegmentModel) => train_task(FoloSegmentModel::new(&configs(2)[0], &mut Rng::seed(12)).unwrap(), data, loss, cfg) => "Trains on `data` and returns the mean loss of each epoch and the trained model.";
+);
 
 #[test]
 fn training_lowers_the_mask_loss() {
@@ -422,11 +417,9 @@ struct Mask {
 }
 
 impl Mask {
-    fn pixels(&self, [w, h]: [usize; 2]) -> BitMask {
-        let values: Vec<f32> =
-            self.mask.iter().enumerate().flat_map(|(i, &n)| std::iter::repeat_n((i % 2) as f32, n)).collect();
-        BitMask::from_values(&values, w, h, 0.5)
-    }
+    crate::short_fns!(
+        fn pixels(&self, [w, h]: [usize; 2]) -> BitMask => { let values: Vec<f32> = self.mask.iter().enumerate().flat_map(|(i, &n)| std::iter::repeat_n((i % 2) as f32, n)).collect(); BitMask::from_values(&values, w, h, 0.5) };
+    );
 }
 
 /// `bench/parity/task_reference.py` made the masks and scored them with pycocotools.

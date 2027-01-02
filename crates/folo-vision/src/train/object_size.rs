@@ -14,11 +14,9 @@ const SMALL_PX: f64 = 5.0;
 /// A class with fewer boxes gets no note, because a few odd ones would decide.
 const MIN_BOXES: usize = 10;
 
-/// Width and height of image `i` in pixels after scaling. `None` if the dataset does not know its size.
-fn scaled_size(train: &dyn Dataset, i: usize, imgsz: u32) -> Option<[f64; 2]> {
-    let (w, h) = train.image_size(i).filter(|&(w, h)| w > 0 && h > 0)?;
-    Some(Letterbox::compute(w, h, imgsz, imgsz, &LetterboxOptions::default()).resized.map(f64::from))
-}
+crate::short_fns!(
+    fn scaled_size(train: &dyn Dataset, i: usize, imgsz: u32) -> Option<[f64; 2]> => { let (w, h) = train.image_size(i).filter(|&(w, h)| w > 0 && h > 0)?; Some(Letterbox::compute(w, h, imgsz, imgsz, &LetterboxOptions::default()).resized.map(f64::from)) } => "Width and height of image `i` in pixels after scaling. `None` if the dataset does not know its size.";
+);
 
 /// The mean area of the training boxes in cells of `stride` pixels, if it is at most one cell. Reads annotations only,
 /// without decoding images or changing the sampler.
@@ -39,17 +37,9 @@ pub(super) fn tiny_box_area(train: &dyn Dataset, imgsz: u32, stride: u32) -> Opt
     (count > 0 && sum <= count as f64).then_some(sum / count as f64)
 }
 
-/// The median of `values`, of which there is at least one. For an even number of them it is the mean of the two in the
-/// middle.
-fn median(values: &mut [f64]) -> f64 {
-    let n = values.len();
-    let (below, &mut upper, _) = values.select_nth_unstable_by(n / 2, f64::total_cmp);
-    if n.is_multiple_of(2) {
-        (below.iter().copied().fold(f64::NEG_INFINITY, f64::max) + upper) / 2.0
-    } else {
-        upper
-    }
-}
+crate::short_fns!(
+    fn median(values: &mut [f64]) -> f64 => { let n = values.len(); let (below, &mut upper, _) = values.select_nth_unstable_by(n / 2, f64::total_cmp); if n.is_multiple_of(2) { (below.iter().copied().fold(f64::NEG_INFINITY, f64::max) + upper) / 2.0 } else { upper } } => "The median of `values`, of which there is at least one. For an even number of them it is the mean of the two in the\nmiddle.";
+);
 
 /// The note about the class with the smallest objects, if the median size of its boxes is below [`SMALL_PX`]. Images of
 /// unknown size are left out, because a guess would show a wrong number.

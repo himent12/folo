@@ -15,17 +15,9 @@ use crate::fusion::{BoxFusion, ScoreRule};
 
 type Export = Result<(), Box<dyn std::error::Error>>;
 
-fn measurements(folder: &Path, images: &Path) -> Export {
-    let mut out = BufWriter::new(File::create(folder.join("measurements.f32"))?);
-    for name in fs::read_to_string(folder.join("names.txt"))?.lines() {
-        let image = read_image(&images.join(name))?;
-        for value in features(&image) {
-            out.write_all(&value.to_le_bytes())?;
-        }
-    }
-    out.flush()?;
-    Ok(())
-}
+crate::short_fns!(
+    fn measurements(folder: &Path, images: &Path) -> Export => { let mut out = BufWriter::new(File::create(folder.join("measurements.f32"))?); for name in fs::read_to_string(folder.join("names.txt"))?.lines() { let image = read_image(&images.join(name))?; for value in features(&image) { out.write_all(&value.to_le_bytes())?; } } out.flush()?; Ok(()) };
+);
 
 // Nano development scores used the dense CPU head, one image per forward,
 // with empty clipped boxes discarded before COCO matching.

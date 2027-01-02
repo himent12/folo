@@ -26,19 +26,8 @@ crate::pub_structs! {
 }
 
 impl Xyxy {
-    /// Convert an expanded DFL box to image coordinates before suppression.
-    /// Preserve the centre when a short prediction leaves less than half a pixel.
-    #[inline]
-    pub fn remove_dfl_margin(self, margin: u32) -> Self {
-        if margin == 0 {
-            return self;
-        }
-        let inset = |side: f32| ((side - 0.5) * 0.5).clamp(0.0, margin as f32);
-        let (dx, dy) = (inset(self.width()), inset(self.height()));
-        Self::new(self.x1 + dx, self.y1 + dy, self.x2 - dx, self.y2 - dy)
-    }
-
     crate::short_fns!(
+        #[inline] pub fn remove_dfl_margin(self, margin: u32) -> Self => { if margin == 0 { return self; } let inset = |side: f32| ((side - 0.5) * 0.5).clamp(0.0, margin as f32); let (dx, dy) = (inset(self.width()), inset(self.height())); Self::new(self.x1 + dx, self.y1 + dy, self.x2 - dx, self.y2 - dy) } => "Convert an expanded DFL box to image coordinates before suppression.\nPreserve the centre when a short prediction leaves less than half a pixel.";
         #[inline] pub const fn new(x1: f32, y1: f32, x2: f32, y2: f32) -> Self => Self { x1, y1, x2, y2 } => "A box from its corners.";
         #[inline] pub const fn from_array(a: [f32; 4]) -> Self => Self::new(a[0], a[1], a[2], a[3]) => "From a `[x1, y1, x2, y2]` array.";
         #[inline] pub const fn to_array(self) -> [f32; 4] => [self.x1, self.y1, self.x2, self.y2] => "As a `[x1, y1, x2, y2]` array.";
@@ -56,15 +45,9 @@ impl Xyxy {
         #[inline] pub(crate) fn collapsed_f64(&self) -> (f64, f64, f64, f64) => (self.x1 as f64, self.y1 as f64, self.x2.max(self.x1) as f64, self.y2.max(self.y1) as f64) => "Corner coordinates in `f64` with inverted extents collapsed.";
         #[inline] pub fn contains_point(&self, x: f32, y: f32, eps: f32) -> bool => (x - self.x1).min(y - self.y1).min(self.x2 - x).min(self.y2 - y) > eps => "Whether the point lies strictly inside the box by more than `eps` on every side.";
     }
-    /// Area of the intersection with `other` (zero when disjoint or non-finite).
-    #[inline]
-    pub fn intersection(&self, other: &Xyxy) -> f32 {
-        if !self.is_finite() || !other.is_finite() {
-            return 0.0;
-        }
-        (self.x2.min(other.x2) - self.x1.max(other.x1)).max(0.0)
-            * (self.y2.min(other.y2) - self.y1.max(other.y1)).max(0.0)
-    }
+    crate::short_fns!(
+        #[inline] pub fn intersection(&self, other: &Xyxy) -> f32 => { if !self.is_finite() || !other.is_finite() { return 0.0; } (self.x2.min(other.x2) - self.x1.max(other.x1)).max(0.0) * (self.y2.min(other.y2) - self.y1.max(other.y1)).max(0.0) } => "Area of the intersection with `other` (zero when disjoint or non-finite).";
+    );
 }
 
 impl Cxcywh {
@@ -117,16 +100,9 @@ pub(crate) fn iou_f64(a: &Xyxy, b: &Xyxy) -> f64 {
     if union > 0.0 { (inter / union).min(1.0) } else { 0.0 }
 }
 
-/// Plain IoU of two boxes. `0` when the union is empty or any coordinate is non-finite.
-#[inline]
-pub fn box_iou(a: &Xyxy, b: &Xyxy) -> f32 {
-    if !a.is_finite() || !b.is_finite() {
-        return 0.0;
-    }
-    let inter = a.intersection(b);
-    let union = a.area() + b.area() - inter;
-    if union > 0.0 { inter / union } else { 0.0 }
-}
+crate::short_fns!(
+    #[inline] pub fn box_iou(a: &Xyxy, b: &Xyxy) -> f32 => { if !a.is_finite() || !b.is_finite() { return 0.0; } let inter = a.intersection(b); let union = a.area() + b.area() - inter; if union > 0.0 { inter / union } else { 0.0 } } => "Plain IoU of two boxes. `0` when the union is empty or any coordinate is non-finite.";
+);
 
 /// Overlap measure `kind` between two boxes. Symmetric, finite, and safe on degenerate/extreme boxes.
 /// Inverted boxes collapse to zero extent at `(x1, y1)`; non-finite coordinates yield `0.0`.
@@ -224,12 +200,9 @@ pub fn iou_elementwise_into(a: &[Xyxy], b: &[Xyxy], kind: IouKind, out: &mut [f3
     }
 }
 
-/// Elementwise overlap of two equal-length slices.
-pub fn iou_elementwise(a: &[Xyxy], b: &[Xyxy], kind: IouKind) -> Vec<f32> {
-    let mut out = vec![0.0; a.len()];
-    iou_elementwise_into(a, b, kind, &mut out);
-    out
-}
+crate::short_fns!(
+    pub fn iou_elementwise(a: &[Xyxy], b: &[Xyxy], kind: IouKind) -> Vec<f32> => { let mut out = vec![0.0; a.len()]; iou_elementwise_into(a, b, kind, &mut out); out } => "Elementwise overlap of two equal-length slices.";
+);
 
 /// Pairwise overlap matrix, row-major `[a.len(), b.len()]`: `out[i * b.len() + j] = iou(a[i], b[j], kind)`.
 ///
@@ -256,12 +229,9 @@ pub fn iou_matrix_into(a: &[Xyxy], b: &[Xyxy], kind: IouKind, out: &mut [f32]) {
     }
 }
 
-/// Pairwise overlap matrix, row-major `[a.len(), b.len()]`.
-pub fn iou_matrix(a: &[Xyxy], b: &[Xyxy], kind: IouKind) -> Vec<f32> {
-    let mut out = vec![0.0; a.len() * b.len()];
-    iou_matrix_into(a, b, kind, &mut out);
-    out
-}
+crate::short_fns!(
+    pub fn iou_matrix(a: &[Xyxy], b: &[Xyxy], kind: IouKind) -> Vec<f32> => { let mut out = vec![0.0; a.len() * b.len()]; iou_matrix_into(a, b, kind, &mut out); out } => "Pairwise overlap matrix, row-major `[a.len(), b.len()]`.";
+);
 
 crate::pub_structs! {
     /// The resize + pad that maps an original image into a letterboxed network input (`original * gain + pad`).
@@ -307,12 +277,10 @@ mod tests {
     use super::*;
 
     const ALL_KINDS: [IouKind; 4] = [IouKind::Iou, IouKind::Giou, IouKind::Diou, IouKind::Ciou];
-    const fn bx(x1: f32, y1: f32, x2: f32, y2: f32) -> Xyxy {
-        Xyxy::new(x1, y1, x2, y2)
-    }
-    fn close(a: f32, b: f32, tol: f32) -> bool {
-        (a - b).abs() <= tol
-    }
+    crate::short_fns!(
+        const fn bx(x1: f32, y1: f32, x2: f32, y2: f32) -> Xyxy => Xyxy::new(x1, y1, x2, y2);
+        fn close(a: f32, b: f32, tol: f32) -> bool => (a - b).abs() <= tol;
+    );
 
     #[test]
     fn conversions_degenerate_and_letterbox() {

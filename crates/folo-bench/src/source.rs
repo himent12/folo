@@ -75,11 +75,9 @@ impl GeneratedSourceSpec {
         Ok(cfg)
     }
 
-    /// Human-readable source label persisted as a benchmark's `source_name`.
-    pub fn display_name(&self) -> String {
-        let aspect = if self.vary_aspect { ", varied aspect" } else { "" };
-        format!("generated ({}×{}px{aspect}, seed {})", self.images, self.imgsz, self.seed)
-    }
+    crate::short_fns!(
+        pub fn display_name(&self) -> String => { let aspect = if self.vary_aspect { ", varied aspect" } else { "" }; format!("generated ({}×{}px{aspect}, seed {})", self.images, self.imgsz, self.seed) } => "Human-readable source label persisted as a benchmark's `source_name`.";
+    );
 }
 
 /// Validated handle to a deterministic generated-image source that renders bounded chunks on demand so large
@@ -97,13 +95,9 @@ impl GeneratedSource {
         pub fn is_empty(&self) -> bool => self.cfg.images == 0 => "Whether the source has zero scenes (always `false` after validation).";
     }
 
-    /// Bounded parallel batch size chosen from image resolution (accounting for the `f32` raster canvas + RGB
-    /// output + encoded JPEG buffers, ~16 B/px) so peak memory stays modest even at `4096×4096`.
-    pub fn chunk_size(&self) -> usize {
-        let side = self.cfg.imgsz as usize;
-        let bytes_per_img = side.saturating_mul(side).saturating_mul(16).max(1);
-        ((64 * 1024 * 1024) / bytes_per_img).clamp(1, 32)
-    }
+    crate::short_fns!(
+        pub fn chunk_size(&self) -> usize => { let side = self.cfg.imgsz as usize; let bytes_per_img = side.saturating_mul(side).saturating_mul(16).max(1); ((64 * 1024 * 1024) / bytes_per_img).clamp(1, 32) } => "Bounded parallel batch size chosen from image resolution (accounting for the `f32` raster canvas + RGB\noutput + encoded JPEG buffers, ~16 B/px) so peak memory stays modest even at `4096×4096`.";
+    );
 
     /// Renders scenes in `range` deterministically in parallel, returning images in index order.
     pub fn render_range(&self, range: std::ops::Range<usize>) -> Result<Vec<GeneratedImage>, String> {
@@ -135,17 +129,9 @@ impl GeneratedSource {
     }
 }
 
-/// Generates every scene described by `spec` deterministically in parallel using `folo-data`'s procedural shapes
-/// generator. Returns `(class_names, images)` in index order (`0..spec.images`).
-///
-/// For large benchmarks, prefer [`GeneratedSource`] + [`GeneratedSource::render_range`] in bounded chunks so
-/// encoded frames can be written incrementally instead of buffered in RAM.
-pub fn generate_images(spec: &GeneratedSourceSpec) -> Result<(Vec<String>, Vec<GeneratedImage>), String> {
-    let src = GeneratedSource::new(spec)?;
-    let classes = src.classes().to_vec();
-    let images = src.render_range(0..src.len())?;
-    Ok((classes, images))
-}
+crate::short_fns!(
+    pub fn generate_images(spec: &GeneratedSourceSpec) -> Result<(Vec<String>, Vec<GeneratedImage>), String> => { let src = GeneratedSource::new(spec)?; let classes = src.classes().to_vec(); let images = src.render_range(0..src.len())?; Ok((classes, images)) } => "Generates every scene described by `spec` deterministically in parallel using `folo-data`'s procedural shapes\ngenerator. Returns `(class_names, images)` in index order (`0..spec.images`).\n\nFor large benchmarks, prefer [`GeneratedSource`] + [`GeneratedSource::render_range`] in bounded chunks so\nencoded frames can be written incrementally instead of buffered in RAM.";
+);
 
 #[cfg(test)]
 mod tests {

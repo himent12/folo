@@ -25,14 +25,9 @@ use crate::model::HeadMode;
 use crate::test_util::{assert_tensors_close, copy_matching_state, f32v, hardware_gpu};
 use crate::train::{ResumeOverrides, TrainOptions, Trainer};
 
-fn hash_bits(bits: &[u32]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &b in bits {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
-}
+crate::short_fns!(
+    fn hash_bits(bits: &[u32]) -> u64 => { let mut h = 0xcbf2_9ce4_8422_2325u64; for &b in bits { h ^= b as u64; h = h.wrapping_mul(0x0100_0000_01b3); } h };
+);
 
 fn ckpt_all_bytes(path: &Path) -> Vec<(String, Vec<u8>)> {
     let f = ModelFile::open(path).unwrap();

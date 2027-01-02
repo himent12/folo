@@ -11,16 +11,14 @@ use std::time::Instant;
 use super::Trainer;
 use super::epoch::Clock;
 
-pub(super) struct TimeLimit {
-    pub(super) secs: Option<f64>,
-    started: Instant,
-    /// Epochs completed before the start.
-    first_epoch: u32,
-    /// The limit has ended the run.
-    pub(super) reached: bool,
-    /// Seconds since the start, for tests.
-    #[cfg(test)]
-    pub(super) clock: Option<Box<dyn Fn() -> f64 + Send>>,
+crate::pub_structs! {
+    pub(super) struct TimeLimit {
+        pub(super) secs: Option<f64>,
+        started: Instant,
+        first_epoch: u32 => "Epochs completed before the start.",
+        pub(super) reached: bool => "The limit has ended the run.",
+        #[cfg(test)] pub(super) clock: Option<Box<dyn Fn() -> f64 + Send>> => "Seconds since the start, for tests.",
+    }
 }
 
 impl TimeLimit {
@@ -48,14 +46,9 @@ impl TimeLimit {
     }
 }
 
-/// `secs` for a log line.
-fn span(secs: f64) -> String {
-    match secs {
-        s if s < 120.0 => format!("{s:.1} s"),
-        s if s < 7200.0 => format!("{:.0} min", s / 60.0),
-        s => format!("{:.1} h", s / 3600.0),
-    }
-}
+crate::short_fns!(
+    fn span(secs: f64) -> String => match secs { s if s < 120.0 => format!("{s:.1} s"), s if s < 7200.0 => format!("{:.0} min", s / 60.0), s => format!("{:.1} h", s / 3600.0), } => "`secs` for a log line.";
+);
 
 impl Trainer {
     /// Whether the run has to stop inside the current epoch, which needs a `last.folo` of this run. The workers of a

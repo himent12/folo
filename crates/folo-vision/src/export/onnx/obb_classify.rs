@@ -19,15 +19,9 @@ use crate::obb::FoloObbModel;
 use crate::{Error, Result};
 
 impl FoloObbModel {
-    /// The ONNX graph of this fused model (opset 17, input `images: [B, 3, H, W]` in `0..1`).
-    ///
-    /// - Raw outputs: `box_raw [B, 4·reg_max, A]`, `cls_raw [B, nc, A]` and `angle_raw [B, 1, A]`.
-    /// - With [`OnnxOptions::decode`]: `detections [B, A, 5 + nc]`, each row `cx, cy, w, h, angle` in pixels and radians
-    ///   (in `[-π/4, 3π/4]`) and then the class scores, for rotated NMS outside the graph. A one-to-one head needs no
-    ///   NMS and gives `[B, K, 7]`: box, score and class of the `K` best.
-    pub fn to_onnx(&self, opts: &OnnxOptions) -> Result<OnnxExport> {
-        self.to_onnx_with_axes(opts, opts.dynamic_axes())
-    }
+    crate::short_fns!(
+        pub fn to_onnx(&self, opts: &OnnxOptions) -> Result<OnnxExport> => self.to_onnx_with_axes(opts, opts.dynamic_axes()) => "The ONNX graph of this fused model (opset 17, input `images: [B, 3, H, W]` in `0..1`).\n\n- Raw outputs: `box_raw [B, 4·reg_max, A]`, `cls_raw [B, nc, A]` and `angle_raw [B, 1, A]`.\n- With [`OnnxOptions::decode`]: `detections [B, A, 5 + nc]`, each row `cx, cy, w, h, angle` in pixels and radians\n  (in `[-π/4, 3π/4]`) and then the class scores, for rotated NMS outside the graph. A one-to-one head needs no\n  NMS and gives `[B, K, 7]`: box, score and class of the `K` best.";
+    );
 
     /// [`FoloObbModel::to_onnx`] with independent dynamic axes.
     pub fn to_onnx_with_axes(&self, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> {
@@ -106,11 +100,9 @@ impl FoloObbModel {
 }
 
 impl FoloClassifier {
-    /// The ONNX graph of this fused model (opset 17): `images: [B, 3, H, W]` in `0..1` to `logits: [B, nc]`. With
-    /// [`OnnxOptions::decode`] the output is `probs: [B, nc]`, their softmax.
-    pub fn to_onnx(&self, opts: &OnnxOptions) -> Result<OnnxExport> {
-        self.to_onnx_with_axes(opts, opts.dynamic_axes())
-    }
+    crate::short_fns!(
+        pub fn to_onnx(&self, opts: &OnnxOptions) -> Result<OnnxExport> => self.to_onnx_with_axes(opts, opts.dynamic_axes()) => "The ONNX graph of this fused model (opset 17): `images: [B, 3, H, W]` in `0..1` to `logits: [B, nc]`. With\n[`OnnxOptions::decode`] the output is `probs: [B, nc]`, their softmax.";
+    );
 
     /// [`FoloClassifier::to_onnx`] with independent dynamic axes.
     pub fn to_onnx_with_axes(&self, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> {
@@ -190,19 +182,17 @@ pub(super) enum MetaFilter {
     SemSeg,
 }
 
-/// A graph being built for a task model, with what every export writes around it.
-pub(super) struct TaskGraph<'a> {
-    /// Underlying ONNX graph builder.
-    pub(super) g: Graph,
-    opts: &'a OnnxOptions,
-    axes: DynamicAxes,
-    input: OnnxValue,
-    /// Cached model tensors when `new` already enumerated them for BN validation.
-    tensors: Option<Vec<NamedTensor>>,
-    /// Batch dimension of the graph input, moved out once via [`Self::take_batch`] to avoid an extra clone.
-    batch: Option<Dim>,
-    /// Element dtype (`Float` or `Float16`) of the graph tensors.
-    pub(super) elem: DataType,
+crate::pub_structs! {
+    /// A graph being built for a task model, with what every export writes around it.
+    pub(super) struct TaskGraph<'a> {
+        pub(super) g: Graph => "Underlying ONNX graph builder.",
+        opts: &'a OnnxOptions,
+        axes: DynamicAxes,
+        input: OnnxValue,
+        tensors: Option<Vec<NamedTensor>> => "Cached model tensors when `new` already enumerated them for BN validation.",
+        batch: Option<Dim> => "Batch dimension of the graph input, moved out once via [`Self::take_batch`] to avoid an extra clone.",
+        pub(super) elem: DataType => "Element dtype (`Float` or `Float16`) of the graph tensors.",
+    }
 }
 
 impl<'a> TaskGraph<'a> {

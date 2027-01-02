@@ -3,18 +3,9 @@ use crate::decode::{Anchors, make_anchors};
 use crate::loss::{ImageTargets, LossConfig, assign_batch};
 use folo_core::{Tensor, rng::Rng};
 
-fn run_diag(
-    nc: usize,
-    tal: TalConfig,
-    rm: usize,
-    tensors: (&Tensor, &Tensor, Option<&Tensor>),
-    anchors: &Anchors,
-    targets: &[ImageTargets],
-) -> AssignDiagReport {
-    let mut acc = AssignDiagAccumulator::new(nc, AssignDiagConfig { tal, reg_max: rm, ..Default::default() });
-    acc.add_batch(tensors.0, tensors.1, tensors.2, anchors, targets).unwrap();
-    acc.compute()
-}
+crate::short_fns!(
+    fn run_diag(nc: usize, tal: TalConfig, rm: usize, tensors: (&Tensor, &Tensor, Option<&Tensor>), anchors: &Anchors, targets: &[ImageTargets],) -> AssignDiagReport => { let mut acc = AssignDiagAccumulator::new(nc, AssignDiagConfig { tal, reg_max: rm, ..Default::default() }); acc.add_batch(tensors.0, tensors.1, tensors.2, anchors, targets).unwrap(); acc.compute() };
+);
 
 #[test]
 fn assignment_diagnostics_validate_exponents_before_nwd() {

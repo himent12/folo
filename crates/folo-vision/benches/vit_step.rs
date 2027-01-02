@@ -68,11 +68,6 @@ fn bench(dev: Device, ctx: &GpuContext, scale: &str, vit: &str, (batch, size): (
         .for_each(|(name, (n, t))| println!("  {t:>8.3} ms {:>5.1}%  {n:>4} x  {name}", 100.0 * t / total));
 }
 
-fn main() {
-    let Some((dev, ctx)) = gpu_init("vit_step") else { return };
-    gpu_banner("folo2 + DINOv2 training step", &ctx);
-    let shape = (env("FOLO_BENCH_BATCH", 8), env("FOLO_BENCH_SIZE", 640));
-    for vit in env_list("FOLO_BENCH_VIT", "dinov2_s_reg4,dinov2_b") {
-        bench(dev, &ctx, &env_str("FOLO_BENCH_SCALE", "l"), &vit, shape, env("FOLO_BENCH_STEPS", 8));
-    }
-}
+crate::common::short_fns!(
+    fn main() => { let Some((dev, ctx)) = gpu_init("vit_step") else { return }; gpu_banner("folo2 + DINOv2 training step", &ctx); let shape = (env("FOLO_BENCH_BATCH", 8), env("FOLO_BENCH_SIZE", 640)); for vit in env_list("FOLO_BENCH_VIT", "dinov2_s_reg4,dinov2_b") { bench(dev, &ctx, &env_str("FOLO_BENCH_SCALE", "l"), &vit, shape, env("FOLO_BENCH_STEPS", 8)); } };
+);

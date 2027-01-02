@@ -22,15 +22,7 @@ impl_model_io!(
 );
 
 impl FoloV2Model {
-    /// Export a fused `.folo` weights file at `dtype`: folds all `WS-QARepConv3x3` multi-branch kernels and
-    /// BatchNorms on a detached CPU `F32` clone (leaving `self` untouched), casts once to `dtype`, and writes
-    /// atomically.
-    pub fn export(&self, path: impl AsRef<Path>, dtype: FloatDType) -> Result<()> {
-        let fused = self.fused_cpu_f32_clone()?;
-        let mut meta = fused.metadata()?;
-        if dtype != FloatDType::F32 {
-            meta.extra.remove(quant::META_KEY);
-        }
-        export_module(path, &meta, &fused, dtype)
-    }
+    crate::short_fns!(
+        pub fn export(&self, path: impl AsRef<Path>, dtype: FloatDType) -> Result<()> => { let fused = self.fused_cpu_f32_clone()?; let mut meta = fused.metadata()?; if dtype != FloatDType::F32 { meta.extra.remove(quant::META_KEY); } export_module(path, &meta, &fused, dtype) } => "Export a fused `.folo` weights file at `dtype`: folds all `WS-QARepConv3x3` multi-branch kernels and\nBatchNorms on a detached CPU `F32` clone (leaving `self` untouched), casts once to `dtype`, and writes\natomically.";
+    );
 }

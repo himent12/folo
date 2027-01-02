@@ -8,20 +8,10 @@ use crate::model::v2::blocks::space_to_depth_2x2;
 use crate::model::v2::{FoloV2Model, ScalingV2, V2Backbone};
 use crate::model::{Detector, FoloModel};
 
-/// Channels and strides of [`pyramid`]'s feature maps.
-pub(crate) fn levels(det: &Detector) -> Vec<(usize, u32)> {
-    let p2 = det.as_v2().map(|m| (ScalingV2::of(m.config()).ch(128), 4));
-    p2.into_iter().chain(det.neck_channels().into_iter().zip(det.strides())).collect()
-}
-
-/// The feature maps of `[B, 3, H, W]` images, finest first: the backbone's P2 of a v2 detector, then the P3, P4 and
-/// P5 that the neck passes to the detection head.
-pub(crate) fn pyramid(det: &Detector, x: &Tensor) -> Result<Vec<Tensor>> {
-    match det {
-        Detector::V1(m) => pyramid_v1(m, x),
-        Detector::V2(m) => pyramid_v2(m, x),
-    }
-}
+crate::short_fns!(
+    pub(crate) fn levels(det: &Detector) -> Vec<(usize, u32)> => { let p2 = det.as_v2().map(|m| (ScalingV2::of(m.config()).ch(128), 4)); p2.into_iter().chain(det.neck_channels().into_iter().zip(det.strides())).collect() } => "Channels and strides of [`pyramid`]'s feature maps.";
+    pub(crate) fn pyramid(det: &Detector, x: &Tensor) -> Result<Vec<Tensor>> => match det { Detector::V1(m) => pyramid_v1(m, x), Detector::V2(m) => pyramid_v2(m, x), } => "The feature maps of `[B, 3, H, W]` images, finest first: the backbone's P2 of a v2 detector, then the P3, P4 and\nP5 that the neck passes to the detection head.";
+);
 
 fn pyramid_v1(m: &FoloModel, x: &Tensor) -> Result<Vec<Tensor>> {
     let (b, n) = (&m.backbone, &m.neck);

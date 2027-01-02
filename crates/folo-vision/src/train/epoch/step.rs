@@ -66,16 +66,9 @@ pub(super) struct StepOutcome {
     pub(super) grads: Option<Grads>,
 }
 
-/// Gradients of the (loss-scaled) `total`. Every step builds its own graph and walks it once, so the walk
-/// consumes it: each activation returns to the buffer pool as soon as its gradient is computed, and the gradients
-/// that follow reuse it. Callers drop the head outputs first, since a live tensor would keep its storage.
-pub(super) fn backward_with_scaler(total: Tensor, scaler: Option<&GradScaler>) -> folo_core::Result<Grads> {
-    let root = match scaler {
-        Some(sc) => total.mul_scalar(sc.scale() as f32)?,
-        None => total,
-    };
-    root.backward_consuming()
-}
+crate::short_fns!(
+    pub(super) fn backward_with_scaler(total: Tensor, scaler: Option<&GradScaler>) -> folo_core::Result<Grads> => { let root = match scaler { Some(sc) => total.mul_scalar(sc.scale() as f32)?, None => total, }; root.backward_consuming() } => "Gradients of the (loss-scaled) `total`. Every step builds its own graph and walks it once, so the walk\nconsumes it: each activation returns to the buffer pool as soon as its gradient is computed, and the gradients\nthat follow reuse it. Callers drop the head outputs first, since a live tensor would keep its storage.";
+);
 
 struct PipelinedFlags {
     has_o2o: bool,
@@ -188,40 +181,11 @@ fn unpack_pipelined_probes(
     Ok((items, kd, finite))
 }
 
-fn build_kd_report(
-    detector: Option<(f32, f32)>,
-    raw: [Option<f32>; 6],
-    batch_n: usize,
-    ok: bool,
-) -> Option<KdReport> {
-    if !ok || (detector.is_none() && raw.iter().all(Option::is_none)) {
-        return None;
-    }
-    let inv_n = 1.0 / batch_n.max(1) as f32;
-    let [cwd, vfm, vfm_p4, vfm_p3, vfm_rel, iou] = raw.map(|v| v.map(|x| x * inv_n));
-    Some(KdReport { detector, cwd, vfm, vfm_p4, vfm_p3, vfm_rel, iou })
-}
-
-fn eval_cwd_loss(
-    student_pyramid: Option<&[Tensor; 3]>,
-    teacher_pyramid: Option<&[Tensor; 3]>,
-    d: &crate::loss::DistillConfig,
-) -> Result<Option<Tensor>> {
-    match (student_pyramid, teacher_pyramid) {
-        (Some(sp), Some(tp)) if d.cwd_gain > 0.0 => {
-            Ok(Some(crate::loss::distill::cwd_loss(sp, tp, d.cwd_temperature, d.cwd_gain)?))
-        }
-        _ => Ok(None),
-    }
-}
-
-fn add_opt_loss(acc: &mut Option<Tensor>, term: Tensor) -> Result<()> {
-    *acc = Some(match acc.take() {
-        Some(prev) => prev.add(&term)?,
-        None => term,
-    });
-    Ok(())
-}
+crate::short_fns!(
+    fn build_kd_report(detector: Option<(f32, f32)>, raw: [Option<f32>; 6], batch_n: usize, ok: bool,) -> Option<KdReport> => { if !ok || (detector.is_none() && raw.iter().all(Option::is_none)) { return None; } let inv_n = 1.0 / batch_n.max(1) as f32; let [cwd, vfm, vfm_p4, vfm_p3, vfm_rel, iou] = raw.map(|v| v.map(|x| x * inv_n)); Some(KdReport { detector, cwd, vfm, vfm_p4, vfm_p3, vfm_rel, iou }) };
+    fn eval_cwd_loss(student_pyramid: Option<&[Tensor; 3]>, teacher_pyramid: Option<&[Tensor; 3]>, d: &crate::loss::DistillConfig,) -> Result<Option<Tensor>> => match (student_pyramid, teacher_pyramid) { (Some(sp), Some(tp)) if d.cwd_gain > 0.0 => { Ok(Some(crate::loss::distill::cwd_loss(sp, tp, d.cwd_temperature, d.cwd_gain)?)) } _ => Ok(None), };
+    fn add_opt_loss(acc: &mut Option<Tensor>, term: Tensor) -> Result<()> => { *acc = Some(match acc.take() { Some(prev) => prev.add(&term)?, None => term, }); Ok(()) };
+);
 
 #[derive(Clone, Copy)]
 enum AuxAsg<'a> {
@@ -230,12 +194,9 @@ enum AuxAsg<'a> {
 }
 
 impl<'a> AuxAsg<'a> {
-    fn of(asg: &'a TrainingAssignment) -> Self {
-        match asg {
-            TrainingAssignment::Device { assignment, stats } => Self::Device(assignment, stats),
-            TrainingAssignment::Host(h) => Self::Host(h),
-        }
-    }
+    crate::short_fns!(
+        fn of(asg: &'a TrainingAssignment) -> Self => match asg { TrainingAssignment::Device { assignment, stats } => Self::Device(assignment, stats), TrainingAssignment::Host(h) => Self::Host(h), };
+    );
 }
 
 fn eval_iou_quality(
@@ -296,17 +257,9 @@ impl StepInputs<'_> {
         Ok((iou, golsd))
     }
 
-    pub(super) fn standard_aux_loss(
-        &self,
-        asg: &TrainingAssignment,
-        iou_gain: f32,
-    ) -> Result<Option<Tensor>> {
-        let (mut iou, golsd) = self.eval_aux_losses(AuxAsg::of(asg), iou_gain)?;
-        if let Some(g) = golsd {
-            add_opt_loss(&mut iou, g)?;
-        }
-        Ok(iou)
-    }
+    crate::short_fns!(
+        pub(super) fn standard_aux_loss(&self, asg: &TrainingAssignment, iou_gain: f32,) -> Result<Option<Tensor>> => { let (mut iou, golsd) = self.eval_aux_losses(AuxAsg::of(asg), iou_gain)?; if let Some(g) = golsd { add_opt_loss(&mut iou, g)?; } Ok(iou) };
+    );
 }
 
 /// Encode the deferred `probes` and BatchNorm finiteness readbacks, then the backward pass of `total` (consuming

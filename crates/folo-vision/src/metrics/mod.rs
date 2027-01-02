@@ -39,20 +39,10 @@ thread_local! {
     static EVAL_SCRATCH: RefCell<EvalScratch> = RefCell::new(EvalScratch::default());
 }
 
-/// IoU thresholds matching `numpy.linspace(0.5, 0.95, 10)` bit for bit.
-pub fn iou_thresholds() -> [f64; NUM_IOU_THRESHOLDS] {
-    let step = (0.95f64 - 0.5) / 9.0;
-    let mut t = std::array::from_fn(|i| i as f64 * step + 0.5);
-    t[NUM_IOU_THRESHOLDS - 1] = 0.95;
-    t
-}
-
-/// Recall sample points matching `numpy.linspace(0, 1, 101)` bit for bit.
-pub fn recall_points() -> [f64; NUM_RECALL_POINTS] {
-    let mut r = std::array::from_fn(|i| i as f64 * 0.01);
-    r[NUM_RECALL_POINTS - 1] = 1.0;
-    r
-}
+crate::short_fns!(
+    pub fn iou_thresholds() -> [f64; NUM_IOU_THRESHOLDS] => { let step = (0.95f64 - 0.5) / 9.0; let mut t = std::array::from_fn(|i| i as f64 * step + 0.5); t[NUM_IOU_THRESHOLDS - 1] = 0.95; t } => "IoU thresholds matching `numpy.linspace(0.5, 0.95, 10)` bit for bit.";
+    pub fn recall_points() -> [f64; NUM_RECALL_POINTS] => { let mut r = std::array::from_fn(|i| i as f64 * 0.01); r[NUM_RECALL_POINTS - 1] = 1.0; r } => "Recall sample points matching `numpy.linspace(0, 1, 101)` bit for bit.";
+);
 
 pub_structs! {
     /// One ground-truth box (`{ "x1", "y1", "x2", "y2", "class" }`).
@@ -95,14 +85,9 @@ impl EvalConfig {
     );
 }
 
-#[inline]
-pub(crate) fn outside_coco_area(b: &Xyxy) -> bool {
-    if !b.is_finite() {
-        return true;
-    }
-    let a = (b.x2 as f64 - b.x1 as f64) * (b.y2 as f64 - b.y1 as f64);
-    !(0.0..=COCO_MAX_AREA).contains(&a)
-}
+crate::short_fns!(
+    #[inline] pub(crate) fn outside_coco_area(b: &Xyxy) -> bool => { if !b.is_finite() { return true; } let a = (b.x2 as f64 - b.x1 as f64) * (b.y2 as f64 - b.y1 as f64); !(0.0..=COCO_MAX_AREA).contains(&a) };
+);
 
 #[derive(Clone, Copy, Debug)]
 struct DetRecord {
@@ -417,11 +402,9 @@ impl Evaluator {
     }
 }
 
-#[inline]
-pub(crate) fn reset_vec<T: Clone>(v: &mut Vec<T>, n: usize, val: T) {
-    v.clear();
-    v.resize(n, val);
-}
+crate::short_fns!(
+    #[inline] pub(crate) fn reset_vec<T: Clone>(v: &mut Vec<T>, n: usize, val: T) => { v.clear(); v.resize(n, val); };
+);
 
 pub_structs! {
     /// Metrics for one class that has at least one ground truth.

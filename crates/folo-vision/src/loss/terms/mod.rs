@@ -28,19 +28,9 @@ use box_loss::{algebraic_box_from_logits, nwd_blend_loss_eps, wiou_v3_loss_and_m
 pub(crate) use cls::cls_loss_sum;
 use dfl::ot_dfl_tail;
 
-/// Sum of every element as a rank-0 tensor, in an order that does not depend on thread scheduling: long inputs are
-/// summed in rows of 4096 (each row serially), then the row sums the same way.
-pub(super) fn sum_fixed_order(x: &Tensor) -> Result<Tensor> {
-    const ROW: usize = 4096;
-    let n = x.numel();
-    let flat = x.flatten_all()?;
-    if n <= ROW {
-        return flat.sum_all();
-    }
-    let rows = n.div_ceil(ROW);
-    let padded = if rows * ROW > n { flat.pad(&[(0, rows * ROW - n)], 0.0)? } else { flat };
-    sum_fixed_order(&padded.reshape([rows, ROW])?.sum(1, false)?)
-}
+crate::short_fns!(
+    pub(super) fn sum_fixed_order(x: &Tensor) -> Result<Tensor> => { const ROW: usize = 4096; let n = x.numel(); let flat = x.flatten_all()?; if n <= ROW { return flat.sum_all(); } let rows = n.div_ceil(ROW); let padded = if rows * ROW > n { flat.pad(&[(0, rows * ROW - n)], 0.0)? } else { flat }; sum_fixed_order(&padded.reshape([rows, ROW])?.sum(1, false)?) } => "Sum of every element as a rank-0 tensor, in an order that does not depend on thread scheduling: long inputs are\nsummed in rows of 4096 (each row serially), then the row sums the same way.";
+);
 
 /// `x.flatten_all().index_select(0, idx)` for a CPU tensor, with a backward that scatters into a fresh zeroed
 /// buffer (lazily zeroed pages) instead of copying a dense zero tensor.
@@ -59,48 +49,11 @@ fn gather_flat_cpu(x: &Tensor, idx: Vec<usize>) -> Result<Tensor> {
     })
 }
 
-/// The differentiable terms of §7.4 for a fixed assignment (from [`assign_batch`] on the same outputs).
-///
-/// The assignment is a constant, so this is the function whose gradient training uses; [`detection_loss`] is
-/// `assign_batch` followed by this. Errors if the assignment does not match the outputs' shapes.
-///
-/// [`assign_batch`]: super::assign_batch
-/// [`detection_loss`]: super::detection_loss
-pub fn loss_with_assignment(
-    box_raw: &Tensor,
-    cls_raw: &Tensor,
-    anchors: &Anchors,
-    asg: &BatchAssignment,
-    cfg: &LossConfig,
-) -> Result<LossOutput> {
-    loss_with_assignment_in_run(box_raw, cls_raw, anchors, asg, cfg, RunTerms::default())
-}
-
-/// [`loss_with_assignment`] with the terms of a training run.
-pub(super) fn loss_with_assignment_in_run(
-    box_raw: &Tensor,
-    cls_raw: &Tensor,
-    anchors: &Anchors,
-    asg: &BatchAssignment,
-    cfg: &LossConfig,
-    run: RunTerms<'_>,
-) -> Result<LossOutput> {
-    loss_impl_in_run(box_raw, cls_raw, anchors, asg, cfg, box_raw.device().is_cpu(), run)
-}
-
-/// [`loss_with_assignment`] with the kernel choice explicit: `fused` uses the CPU custom ops, otherwise the
-/// device-generic composite of tensor ops. Both give the same values and gradients (the tests compare them).
-#[cfg(test)]
-pub(super) fn loss_impl(
-    box_raw: &Tensor,
-    cls_raw: &Tensor,
-    anchors: &Anchors,
-    asg: &BatchAssignment,
-    cfg: &LossConfig,
-    fused: bool,
-) -> Result<LossOutput> {
-    loss_impl_in_run(box_raw, cls_raw, anchors, asg, cfg, fused, RunTerms::default())
-}
+crate::short_fns!(
+    pub fn loss_with_assignment(box_raw: &Tensor, cls_raw: &Tensor, anchors: &Anchors, asg: &BatchAssignment, cfg: &LossConfig,) -> Result<LossOutput> => loss_with_assignment_in_run(box_raw, cls_raw, anchors, asg, cfg, RunTerms::default()) => "The differentiable terms of §7.4 for a fixed assignment (from [`assign_batch`] on the same outputs).\n\nThe assignment is a constant, so this is the function whose gradient training uses; [`detection_loss`] is\n`assign_batch` followed by this. Errors if the assignment does not match the outputs' shapes.\n\n[`assign_batch`]: super::assign_batch\n[`detection_loss`]: super::detection_loss";
+    pub(super) fn loss_with_assignment_in_run(box_raw: &Tensor, cls_raw: &Tensor, anchors: &Anchors, asg: &BatchAssignment, cfg: &LossConfig, run: RunTerms<'_>,) -> Result<LossOutput> => loss_impl_in_run(box_raw, cls_raw, anchors, asg, cfg, box_raw.device().is_cpu(), run) => "[`loss_with_assignment`] with the terms of a training run.";
+    #[cfg(test)] pub(super) fn loss_impl(box_raw: &Tensor, cls_raw: &Tensor, anchors: &Anchors, asg: &BatchAssignment, cfg: &LossConfig, fused: bool,) -> Result<LossOutput> => loss_impl_in_run(box_raw, cls_raw, anchors, asg, cfg, fused, RunTerms::default()) => "[`loss_with_assignment`] with the kernel choice explicit: `fused` uses the CPU custom ops, otherwise the\ndevice-generic composite of tensor ops. Both give the same values and gradients (the tests compare them).";
+);
 
 pub(super) fn loss_impl_in_run(
     box_raw: &Tensor,

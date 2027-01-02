@@ -98,19 +98,8 @@ impl OmniBenchConfig {
         .map_err(OmniBenchError::Config)
     }
 
-    /// Returns the trimmed lower-case canonical environment name if supported by [`ALL_ENV_NAMES`].
-    pub(crate) fn canonical_env_name(&self) -> Result<String> {
-        validate_env_in(&self.env_name, &ALL_ENV_NAMES, "omni benchmark environment")
-            .map_err(OmniBenchError::Config)
-    }
-
-    /// Returns sorted unique forecast horizons filtered to `1..=horizon`.
-    pub(crate) fn active_forecast_horizons(&self) -> Vec<u32> {
-        let max_h = u32::try_from(self.horizon).unwrap_or(u32::MAX);
-        let mut hs: Vec<u32> =
-            self.forecast_horizons.iter().copied().filter(|&h| h >= 1 && h <= max_h).collect();
-        hs.sort_unstable();
-        hs.dedup();
-        hs
-    }
+    crate::short_fns!(
+        pub(crate) fn canonical_env_name(&self) -> Result<String> => validate_env_in(&self.env_name, &ALL_ENV_NAMES, "omni benchmark environment").map_err(OmniBenchError::Config) => "Returns the trimmed lower-case canonical environment name if supported by [`ALL_ENV_NAMES`].";
+        pub(crate) fn active_forecast_horizons(&self) -> Vec<u32> => { let max_h = u32::try_from(self.horizon).unwrap_or(u32::MAX); let mut hs: Vec<u32> = self.forecast_horizons.iter().copied().filter(|&h| h >= 1 && h <= max_h).collect(); hs.sort_unstable(); hs.dedup(); hs } => "Returns sorted unique forecast horizons filtered to `1..=horizon`.";
+    );
 }

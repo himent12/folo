@@ -248,23 +248,10 @@ impl NameBuf {
         #[inline] pub(super) fn run_conv_field<E: Exec>(&mut self, e: &mut E, field: &str, conv: &ConvBnAct, parts: &[&E::A], res: Option<&E::A>, out_f32: bool) -> Result<E::A> => self.with_field(field, |nb| run_conv(e, &nb.0, conv, parts, res, out_f32)) => "Runs child `field` conv with optional `f32` output.";
         #[inline] pub(super) fn as_str(&self) -> &str => &self.0 => "Returns the current dotted path.";
     }
-    #[inline]
-    pub(super) fn with_field<R>(&mut self, field: &str, f: impl FnOnce(&mut Self) -> R) -> R {
-        let len = self.0.len();
-        self.0.push('.');
-        self.0.push_str(field);
-        let r = f(self);
-        self.0.truncate(len);
-        r
-    }
-    #[inline]
-    fn with_indexed<R>(&mut self, prefix: &str, idx: usize, f: impl FnOnce(&mut Self) -> R) -> R {
-        let len = self.0.len();
-        let _ = write!(self.0, "{prefix}{idx}");
-        let r = f(self);
-        self.0.truncate(len);
-        r
-    }
+    crate::short_fns!(
+        #[inline] pub(super) fn with_field<R>(&mut self, field: &str, f: impl FnOnce(&mut Self) -> R) -> R => { let len = self.0.len(); self.0.push('.'); self.0.push_str(field); let r = f(self); self.0.truncate(len); r };
+        #[inline] fn with_indexed<R>(&mut self, prefix: &str, idx: usize, f: impl FnOnce(&mut Self) -> R) -> R => { let len = self.0.len(); let _ = write!(self.0, "{prefix}{idx}"); let r = f(self); self.0.truncate(len); r };
+    );
 }
 
 /// Stack-backed container for `C3k2` inner-block outputs (`<= 8` blocks covers every standard FOLO scale
@@ -275,71 +262,20 @@ enum BlockOuts<A> {
 }
 
 impl<A> BlockOuts<A> {
-    fn with_capacity(cap: usize) -> Self {
-        if cap <= 8 {
-            BlockOuts::Inline { items: [const { None }; 8], len: 0 }
-        } else {
-            BlockOuts::Heap(Vec::with_capacity(cap))
-        }
-    }
-
-    fn push(&mut self, val: A) {
-        match self {
-            BlockOuts::Inline { items, len } => {
-                items[*len] = Some(val);
-                *len += 1;
-            }
-            BlockOuts::Heap(v) => v.push(val),
-        }
-    }
-
-    fn last(&self) -> Option<&A> {
-        match self {
-            BlockOuts::Inline { items, len } => (*len > 0).then(|| items[*len - 1].as_ref()).flatten(),
-            BlockOuts::Heap(v) => v.last(),
-        }
-    }
-
-    fn len(&self) -> usize {
-        match self {
-            BlockOuts::Inline { len, .. } => *len,
-            BlockOuts::Heap(v) => v.len(),
-        }
-    }
-
-    fn get(&self, idx: usize) -> &A {
-        match self {
-            BlockOuts::Inline { items, .. } => items[idx].as_ref().expect("inline block out"),
-            BlockOuts::Heap(v) => &v[idx],
-        }
-    }
+    crate::short_fns!(
+        fn with_capacity(cap: usize) -> Self => if cap <= 8 { BlockOuts::Inline { items: [const { None }; 8], len: 0 } } else { BlockOuts::Heap(Vec::with_capacity(cap)) };
+        fn push(&mut self, val: A) => match self { BlockOuts::Inline { items, len } => { items[*len] = Some(val); *len += 1; } BlockOuts::Heap(v) => v.push(val), };
+        fn last(&self) -> Option<&A> => match self { BlockOuts::Inline { items, len } => (*len > 0).then(|| items[*len - 1].as_ref()).flatten(), BlockOuts::Heap(v) => v.last(), };
+        fn len(&self) -> usize => match self { BlockOuts::Inline { len, .. } => *len, BlockOuts::Heap(v) => v.len(), };
+        fn get(&self, idx: usize) -> &A => match self { BlockOuts::Inline { items, .. } => items[idx].as_ref().expect("inline block out"), BlockOuts::Heap(v) => &v[idx], };
+    );
 }
 
-/// Dispatch `conv` or `conv_f32_out` depending on whether every consumer of its output runs in `f32`.
-#[inline]
-pub(super) fn run_conv<E: Exec>(
-    e: &mut E,
-    name: &str,
-    conv: &ConvBnAct,
-    parts: &[&E::A],
-    res: Option<&E::A>,
-    out_f32: bool,
-) -> Result<E::A> {
-    if out_f32 { e.conv_f32_out(name, conv, parts, res) } else { e.conv(name, conv, parts, res) }
-}
-
-/// Whether all entry consumers of `bt` (at current `nb` prefix) run in `f32`.
-fn bottleneck_entry_is_f32<E: Exec>(e: &E, nb: &mut NameBuf, bt: &Bottleneck) -> bool {
-    nb.wants_f32_field(e, "cv1", &bt.cv1) && (!bt.residual || nb.wants_f32_field(e, "cv2", &bt.cv2))
-}
-
-/// Whether all entry consumers of `blk` (at current `nb` prefix) run in `f32`.
-fn block_entry_is_f32<E: Exec>(e: &E, nb: &mut NameBuf, blk: &C3k2Block) -> bool {
-    match blk {
-        C3k2Block::Bottleneck(bt) => bottleneck_entry_is_f32(e, nb, bt),
-        C3k2Block::C3k(ck) => nb.wants_f32_field(e, "cv1", &ck.cv1) && nb.wants_f32_field(e, "cv2", &ck.cv2),
-    }
-}
+crate::short_fns!(
+    #[inline] pub(super) fn run_conv<E: Exec>(e: &mut E, name: &str, conv: &ConvBnAct, parts: &[&E::A], res: Option<&E::A>, out_f32: bool,) -> Result<E::A> => if out_f32 { e.conv_f32_out(name, conv, parts, res) } else { e.conv(name, conv, parts, res) } => "Dispatch `conv` or `conv_f32_out` depending on whether every consumer of its output runs in `f32`.";
+    fn bottleneck_entry_is_f32<E: Exec>(e: &E, nb: &mut NameBuf, bt: &Bottleneck) -> bool => nb.wants_f32_field(e, "cv1", &bt.cv1) && (!bt.residual || nb.wants_f32_field(e, "cv2", &bt.cv2)) => "Whether all entry consumers of `bt` (at current `nb` prefix) run in `f32`.";
+    fn block_entry_is_f32<E: Exec>(e: &E, nb: &mut NameBuf, blk: &C3k2Block) -> bool => match blk { C3k2Block::Bottleneck(bt) => bottleneck_entry_is_f32(e, nb, bt), C3k2Block::C3k(ck) => nb.wants_f32_field(e, "cv1", &ck.cv1) && nb.wants_f32_field(e, "cv2", &ck.cv2), } => "Whether all entry consumers of `blk` (at current `nb` prefix) run in `f32`.";
+);
 
 fn bottleneck<E: Exec>(e: &mut E, nb: &mut NameBuf, b: &Bottleneck, x: &E::A, out_f32: bool) -> Result<E::A> {
     let cv1_f32 = nb.wants_f32_field(e, "cv1", &b.cv1);
@@ -429,37 +365,13 @@ fn c3k2_with_cv2<E: Exec, R>(
     })
 }
 
-fn c3k2<E: Exec>(e: &mut E, nb: &mut NameBuf, b: &C3k2, xs: &[&E::A], out_f32: bool) -> Result<E::A> {
-    c3k2_with_cv2(e, nb, b, xs, |e, name, parts| run_conv(e, name, &b.cv2, parts, None, out_f32))
-}
-
-fn c3k2_f32<E: Exec>(e: &mut E, nb: &mut NameBuf, b: &C3k2, xs: &[&E::A]) -> Result<Tensor> {
-    c3k2_with_cv2(e, nb, b, xs, |e, name, parts| e.conv_out_f32(name, &b.cv2, parts))
-}
-
-pub(super) fn sppf<E: Exec>(e: &mut E, nb: &mut NameBuf, b: &Sppf, x: &E::A, out_f32: bool) -> Result<E::A> {
-    let cv2_f32 = nb.wants_f32_field(e, "cv2", &b.cv2);
-    let y0 = nb.run_conv_field(e, "cv1", &b.cv1, &[x], None, cv2_f32)?;
-    if !cv2_f32 {
-        e.ensure_u8(&y0)?;
-    }
-    let [y1, y2, y3] = e.sppf_pools(&y0, b.k)?;
-    nb.run_conv_field(e, "cv2", &b.cv2, &[&y0, &y1, &y2, &y3], None, out_f32)
-}
-
-fn attention<E: Exec>(e: &mut E, nb: &mut NameBuf, a: &Attention, x: &E::A, out_f32: bool) -> Result<E::A> {
-    let res_dims = e.dims(x);
-    let qkv = nb.with_field("qkv", |nb| e.conv_f32(nb.as_str(), &a.qkv, x))?;
-    let proj_f32 = nb.wants_f32_field(e, "proj", &a.proj);
-    let pin = nb.with_field("proj.in", |nb| e.attend_and_pe_q(a, &qkv, res_dims, nb.as_str(), proj_f32))?;
-    nb.run_conv_field(e, "proj", &a.proj, &[&pin], Some(x), out_f32)
-}
-
-fn psa_entry_is_f32<E: Exec>(e: &E, nb: &mut NameBuf, b: &PsaBlock) -> bool {
-    nb.with_field("attn", |nb| {
-        nb.wants_f32_field(e, "qkv", &b.attn.qkv) && nb.wants_f32_field(e, "proj", &b.attn.proj)
-    })
-}
+crate::short_fns!(
+    fn c3k2<E: Exec>(e: &mut E, nb: &mut NameBuf, b: &C3k2, xs: &[&E::A], out_f32: bool) -> Result<E::A> => c3k2_with_cv2(e, nb, b, xs, |e, name, parts| run_conv(e, name, &b.cv2, parts, None, out_f32));
+    fn c3k2_f32<E: Exec>(e: &mut E, nb: &mut NameBuf, b: &C3k2, xs: &[&E::A]) -> Result<Tensor> => c3k2_with_cv2(e, nb, b, xs, |e, name, parts| e.conv_out_f32(name, &b.cv2, parts));
+    pub(super) fn sppf<E: Exec>(e: &mut E, nb: &mut NameBuf, b: &Sppf, x: &E::A, out_f32: bool) -> Result<E::A> => { let cv2_f32 = nb.wants_f32_field(e, "cv2", &b.cv2); let y0 = nb.run_conv_field(e, "cv1", &b.cv1, &[x], None, cv2_f32)?; if !cv2_f32 { e.ensure_u8(&y0)?; } let [y1, y2, y3] = e.sppf_pools(&y0, b.k)?; nb.run_conv_field(e, "cv2", &b.cv2, &[&y0, &y1, &y2, &y3], None, out_f32) };
+    fn attention<E: Exec>(e: &mut E, nb: &mut NameBuf, a: &Attention, x: &E::A, out_f32: bool) -> Result<E::A> => { let res_dims = e.dims(x); let qkv = nb.with_field("qkv", |nb| e.conv_f32(nb.as_str(), &a.qkv, x))?; let proj_f32 = nb.wants_f32_field(e, "proj", &a.proj); let pin = nb.with_field("proj.in", |nb| e.attend_and_pe_q(a, &qkv, res_dims, nb.as_str(), proj_f32))?; nb.run_conv_field(e, "proj", &a.proj, &[&pin], Some(x), out_f32) };
+    fn psa_entry_is_f32<E: Exec>(e: &E, nb: &mut NameBuf, b: &PsaBlock) -> bool => nb.with_field("attn", |nb| { nb.wants_f32_field(e, "qkv", &b.attn.qkv) && nb.wants_f32_field(e, "proj", &b.attn.proj) });
+);
 
 fn psa_block<E: Exec>(e: &mut E, nb: &mut NameBuf, b: &PsaBlock, x: &E::A, out_f32: bool) -> Result<E::A> {
     let ffn1_f32 = nb.wants_f32_field(e, "ffn1", &b.ffn1);

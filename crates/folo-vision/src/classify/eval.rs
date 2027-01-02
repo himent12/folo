@@ -37,26 +37,11 @@ pub struct ClassifyEvaluator {
 }
 
 impl ClassifyEvaluator {
-    /// An evaluator for `num_classes` classes.
-    pub fn new(num_classes: usize) -> Self {
-        ClassifyEvaluator { confusion: BTreeMap::new(), top5: vec![0; num_classes] }
-    }
-
-    /// Adds one image from its class scores: logits or probabilities. Panics when the numbers of classes differ.
-    pub fn add_image(&mut self, scores: &[f32], label: u32) {
-        let (nc, truth) = (self.top5.len(), label as usize);
-        assert!(scores.len() == nc && truth < nc, "scores and label must fit {nc} classes");
-        let top = top_classes(scores, 5);
-        *self.confusion.entry((label, top[0])).or_default() += 1;
-        self.top5[truth] += top.contains(&label) as usize;
-    }
-
-    /// Adds everything `other` has seen. Panics when the numbers of classes differ.
-    pub fn merge(&mut self, other: &ClassifyEvaluator) {
-        assert_eq!(self.top5.len(), other.top5.len(), "evaluators for different numbers of classes");
-        other.confusion.iter().for_each(|(k, n)| *self.confusion.entry(*k).or_default() += n);
-        self.top5.iter_mut().zip(&other.top5).for_each(|(a, b)| *a += b);
-    }
+    crate::short_fns!(
+        pub fn new(num_classes: usize) -> Self => ClassifyEvaluator { confusion: BTreeMap::new(), top5: vec![0; num_classes] } => "An evaluator for `num_classes` classes.";
+        pub fn add_image(&mut self, scores: &[f32], label: u32) => { let (nc, truth) = (self.top5.len(), label as usize); assert!(scores.len() == nc && truth < nc, "scores and label must fit {nc} classes"); let top = top_classes(scores, 5); *self.confusion.entry((label, top[0])).or_default() += 1; self.top5[truth] += top.contains(&label) as usize; } => "Adds one image from its class scores: logits or probabilities. Panics when the numbers of classes differ.";
+        pub fn merge(&mut self, other: &ClassifyEvaluator) => { assert_eq!(self.top5.len(), other.top5.len(), "evaluators for different numbers of classes"); other.confusion.iter().for_each(|(k, n)| *self.confusion.entry(*k).or_default() += n); self.top5.iter_mut().zip(&other.top5).for_each(|(a, b)| *a += b); } => "Adds everything `other` has seen. Panics when the numbers of classes differ.";
+    );
 
     /// The metrics so far.
     pub fn compute(&self) -> ClassifyReport {

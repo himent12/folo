@@ -58,57 +58,11 @@ crate::short_fns!(
     fn fin_ep(ex: &LocalExchange, st: &AtomicBool, ep: u32) -> crate::Result<()> => ex.finish(&mut test_boundary(ep, None), st);
     fn device_lost_error() -> Error => Error::Core(folo_gpu::GpuError::DeviceLost("Unknown: driver reset".into()).into());
     fn out_of_memory_error() -> Error => Error::Core(folo_gpu::GpuError::OutOfMemory("a 512 MiB buffer".into()).into());
+    fn test_boundary(epoch: u32, scaler: Option<String>) -> Boundary => Boundary { epoch, early_stop: false, time_limit: false, step: 1, param_steps: BTreeMap::new(), scaler, nonfinite_streak: 0, };
+    fn two_ranks<A: Send, B: Send>(stop: &Arc<AtomicBool>, f0: impl FnOnce(Arc<LocalExchange>, Arc<AtomicBool>) -> A + Send, f1: impl FnOnce(Arc<LocalExchange>, Arc<AtomicBool>) -> B + Send,) -> (A, B) => { let (ex0, ex1) = pop2(); std::thread::scope(|s| { let (st0, st1) = (stop.clone(), stop.clone()); let (h0, h1) = (s.spawn(move || f0(ex0, st0)), s.spawn(move || f1(ex1, st1))); (h0.join().unwrap(), h1.join().unwrap()) }) };
+    #[track_caller] fn assert_both_err<A: std::fmt::Debug, B: std::fmt::Debug>((r0, r1): (crate::Result<A>, crate::Result<B>), needle: Option<(usize, &str)>, tag: &str,) => { assert!(r0.is_err() && r1.is_err(), "{tag}: {r0:?} / {r1:?}"); if let Some((rank, want)) = needle { let err = if rank == 0 { r0.unwrap_err() } else { r1.unwrap_err() }; assert!(err.to_string().contains(want), "{tag}: {err}"); } };
+    fn expected_weighted_mean(block: Block, inputs: &[Vec<f32>]) -> Vec<f32> => (0..inputs[0].len()).map(|j| { inputs.iter().enumerate().map(|(r, v)| f64::from(v[j]) * block.weight(r, inputs.len())).sum::<f64>() as f32 }).collect();
 );
-
-fn test_boundary(epoch: u32, scaler: Option<String>) -> Boundary {
-    Boundary {
-        epoch,
-        early_stop: false,
-        time_limit: false,
-        step: 1,
-        param_steps: BTreeMap::new(),
-        scaler,
-        nonfinite_streak: 0,
-    }
-}
-
-fn two_ranks<A: Send, B: Send>(
-    stop: &Arc<AtomicBool>,
-    f0: impl FnOnce(Arc<LocalExchange>, Arc<AtomicBool>) -> A + Send,
-    f1: impl FnOnce(Arc<LocalExchange>, Arc<AtomicBool>) -> B + Send,
-) -> (A, B) {
-    let (ex0, ex1) = pop2();
-    std::thread::scope(|s| {
-        let (st0, st1) = (stop.clone(), stop.clone());
-        let (h0, h1) = (s.spawn(move || f0(ex0, st0)), s.spawn(move || f1(ex1, st1)));
-        (h0.join().unwrap(), h1.join().unwrap())
-    })
-}
-
-#[track_caller]
-fn assert_both_err<A: std::fmt::Debug, B: std::fmt::Debug>(
-    (r0, r1): (crate::Result<A>, crate::Result<B>),
-    needle: Option<(usize, &str)>,
-    tag: &str,
-) {
-    assert!(r0.is_err() && r1.is_err(), "{tag}: {r0:?} / {r1:?}");
-    if let Some((rank, want)) = needle {
-        let err = if rank == 0 { r0.unwrap_err() } else { r1.unwrap_err() };
-        assert!(err.to_string().contains(want), "{tag}: {err}");
-    }
-}
-
-fn expected_weighted_mean(block: Block, inputs: &[Vec<f32>]) -> Vec<f32> {
-    (0..inputs[0].len())
-        .map(|j| {
-            inputs
-                .iter()
-                .enumerate()
-                .map(|(r, v)| f64::from(v[j]) * block.weight(r, inputs.len()))
-                .sum::<f64>() as f32
-        })
-        .collect()
-}
 
 #[test]
 fn local_exchange_exact_rank_ordered_weighted_mean_for_2_3_and_4_ranks() {

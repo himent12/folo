@@ -117,30 +117,10 @@ fn measure() -> Result<()> {
     Ok(())
 }
 
-fn compare(run: impl Fn(usize) -> Result<Tensor>) -> Result<[f64; 2]> {
-    let (mut timings, iters) = ([vec![], vec![]], common::env("FOLO_BENCH_ITERS", 101usize).max(1));
-    for r in 0..iters + 9 {
-        for i in [r % 2, 1 - r % 2] {
-            let t = Instant::now();
-            black_box(run(i)?);
-            if r >= 9 {
-                timings[i].push(t.elapsed().as_secs_f64() * 1e6);
-            }
-        }
-    }
-    Ok(timings.map(|mut ts| common::median(&mut ts)))
-}
-
-fn compare_downsampling(y: &Tensor, reference: &Tensor) -> Result<f32> {
-    assert_eq!(y.dims(), reference.dims());
-    let mut max_err = 0f32;
-    for (x, y) in y.to_vec::<f32>()?.into_iter().zip(reference.to_vec::<f32>()?) {
-        let err = (x - y).abs();
-        assert!(err < 3e-5 + 1e-5 * y.abs(), "transformed {x}, direct {y}, error {err}");
-        max_err = max_err.max(err);
-    }
-    Ok(max_err)
-}
+crate::common::short_fns!(
+    fn compare(run: impl Fn(usize) -> Result<Tensor>) -> Result<[f64; 2]> => { let (mut timings, iters) = ([vec![], vec![]], common::env("FOLO_BENCH_ITERS", 101usize).max(1)); for r in 0..iters + 9 { for i in [r % 2, 1 - r % 2] { let t = Instant::now(); black_box(run(i)?); if r >= 9 { timings[i].push(t.elapsed().as_secs_f64() * 1e6); } } } Ok(timings.map(|mut ts| common::median(&mut ts))) };
+    fn compare_downsampling(y: &Tensor, reference: &Tensor) -> Result<f32> => { assert_eq!(y.dims(), reference.dims()); let mut max_err = 0f32; for (x, y) in y.to_vec::<f32>()?.into_iter().zip(reference.to_vec::<f32>()?) { let err = (x - y).abs(); assert!(err < 3e-5 + 1e-5 * y.abs(), "transformed {x}, direct {y}, error {err}"); max_err = max_err.max(err); } Ok(max_err) };
+);
 
 fn check_trained() {
     use folo_vision::predict::{PredictConfig, Predictor, letterbox_on_host};

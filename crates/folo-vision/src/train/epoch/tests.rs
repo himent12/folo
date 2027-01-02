@@ -121,17 +121,10 @@ fn annealing_reaches_the_floor_at_closure_or_the_last_epoch() {
     }
 }
 
-fn wait_count(ctx: &folo_gpu::GpuContext) -> u64 {
-    let ws = ctx.work_stats();
-    ws.spin_waits + ws.blocked_waits
-}
-
-fn vfm_pair(batch: usize, side: usize, dev: folo_core::Device, rng: &mut Rng) -> (Tensor, Tensor) {
-    (
-        Tensor::randn([batch, 12, side, side], 0.0, 1.0, rng).to_device(dev).unwrap(),
-        Tensor::full_with([batch, 1, side, side], 1.0, DType::F32, dev).unwrap(),
-    )
-}
+crate::short_fns!(
+    fn wait_count(ctx: &folo_gpu::GpuContext) -> u64 => { let ws = ctx.work_stats(); ws.spin_waits + ws.blocked_waits };
+    fn vfm_pair(batch: usize, side: usize, dev: folo_core::Device, rng: &mut Rng) -> (Tensor, Tensor) => (Tensor::randn([batch, 12, side, side], 0.0, 1.0, rng).to_device(dev).unwrap(), Tensor::full_with([batch, 1, side, side], 1.0, DType::F32, dev).unwrap(),);
+);
 
 fn base_v2_train_cfg(
     arch: &str,
@@ -209,12 +202,9 @@ fn write_yolo_and_vfm_fixture(dir: &Path, imgsz: u32) -> (TrainData, String) {
     (data, vfm_dir.to_string_lossy().into_owned())
 }
 
-fn make_teacher(path: &Path, scale: &str, classes: Vec<String>, seed: u64) {
-    let cfg = FoloV2Config::new(scale, classes.len()).unwrap().with_iou_head(true).with_fdr_loops(1);
-    let mut m = FoloV2Model::with_rng(cfg, &mut Rng::seed(seed)).unwrap();
-    m.set_classes(classes).unwrap();
-    m.save(path).unwrap();
-}
+crate::short_fns!(
+    fn make_teacher(path: &Path, scale: &str, classes: Vec<String>, seed: u64) => { let cfg = FoloV2Config::new(scale, classes.len()).unwrap().with_iou_head(true).with_fdr_loops(1); let mut m = FoloV2Model::with_rng(cfg, &mut Rng::seed(seed)).unwrap(); m.set_classes(classes).unwrap(); m.save(path).unwrap(); };
+);
 
 fn full_v2_cfg(teacher_path: &Path, vfm_dir: &str, head: HeadMode, amp: bool) -> TrainConfig {
     let mut d = DistillConfig::new(teacher_path.to_string_lossy());
@@ -225,16 +215,9 @@ fn full_v2_cfg(teacher_path: &Path, vfm_dir: &str, head: HeadMode, amp: bool) ->
     base_v2_train_cfg("folo2-n", 2, 64, head, amp, 17, d)
 }
 
-fn sample_targets() -> Vec<ImageTargets> {
-    vec![
-        ImageTargets {
-            boxes: vec![Xyxy::new(6.0, 6.0, 34.0, 38.0), Xyxy::new(24.0, 20.0, 58.0, 56.0)],
-            labels: vec![0, 1],
-            weights: None,
-        },
-        ImageTargets { boxes: vec![Xyxy::new(10.0, 12.0, 48.0, 52.0)], labels: vec![1], weights: None },
-    ]
-}
+crate::short_fns!(
+    fn sample_targets() -> Vec<ImageTargets> => vec![ImageTargets { boxes: vec![Xyxy::new(6.0, 6.0, 34.0, 38.0), Xyxy::new(24.0, 20.0, 58.0, 56.0)], labels: vec![0, 1], weights: None, }, ImageTargets { boxes: vec![Xyxy::new(10.0, 12.0, 48.0, 52.0)], labels: vec![1], weights: None },];
+);
 
 fn all_trainable_params(t: &Trainer) -> Vec<(String, Tensor)> {
     let mut ps = t.model.named_parameters();

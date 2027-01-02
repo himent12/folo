@@ -15,12 +15,9 @@ pub(crate) struct Gaussian {
 }
 
 impl Gaussian {
-    /// The sides must be positive.
-    #[inline]
-    pub(super) fn new(at: [f64; 5]) -> Self {
-        let (s, c) = at[4].sin_cos();
-        Gaussian { at, turn: [s, c], var: [at[2] * at[2] / 12.0, at[3] * at[3] / 12.0] }
-    }
+    crate::short_fns!(
+        #[inline] pub(super) fn new(at: [f64; 5]) -> Self => { let (s, c) = at[4].sin_cos(); Gaussian { at, turn: [s, c], var: [at[2] * at[2] / 12.0, at[3] * at[3] / 12.0] } } => "The sides must be positive.";
+    );
 
     /// The limit for [`Gaussian::probiou_within`] that no pair with a ProbIoU of `least`, from 0 to 1, exceeds.
     pub(super) fn reach(least: f64) -> f64 {
@@ -64,31 +61,10 @@ pub(super) mod tests {
 
     const THRESHOLDS: [f64; 5] = [0.0, 0.1, 0.2, 0.5, 1.0];
 
-    /// Seeded values from 0 to 1.
-    pub(in crate::track) fn random() -> impl FnMut() -> f64 {
-        let mut seed = 0x517c_c1b7_2722_0a95u64;
-        move || {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            (seed >> 33) as f64 / (1u64 << 31) as f64
-        }
-    }
-
-    /// Checks that the limit drops nothing that reaches a threshold. Returns ProbIoU and how many thresholds drop it.
-    fn check(a: &Gaussian, b: &Gaussian) -> (f64, [usize; 5]) {
-        let exact = a.probiou_within(b, f64::INFINITY).unwrap();
-        assert!((0.0..=1.0).contains(&exact), "{exact}");
-        let dropped = THRESHOLDS.map(|least| match a.probiou_within(b, Gaussian::reach(least)) {
-            Some(got) => {
-                assert_eq!(got, exact);
-                0
-            }
-            None => {
-                assert!((exact as f32) < least as f32, "{exact} dropped at {least}: {a:?} {b:?}");
-                1
-            }
-        });
-        (exact, dropped)
-    }
+    crate::short_fns!(
+        pub(in crate::track) fn random() -> impl FnMut() -> f64 => { let mut seed = 0x517c_c1b7_2722_0a95u64; move || { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (seed >> 33) as f64 / (1u64 << 31) as f64 } } => "Seeded values from 0 to 1.";
+        fn check(a: &Gaussian, b: &Gaussian) -> (f64, [usize; 5]) => { let exact = a.probiou_within(b, f64::INFINITY).unwrap(); assert!((0.0..=1.0).contains(&exact), "{exact}"); let dropped = THRESHOLDS.map(|least| match a.probiou_within(b, Gaussian::reach(least)) { Some(got) => { assert_eq!(got, exact); 0 } None => { assert!((exact as f32) < least as f32, "{exact} dropped at {least}: {a:?} {b:?}"); 1 } }); (exact, dropped) } => "Checks that the limit drops nothing that reaches a threshold. Returns ProbIoU and how many thresholds drop it.";
+    );
 
     #[test]
     fn it_is_probiou_and_the_limit_only_drops_pairs_below_the_threshold() {

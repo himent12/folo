@@ -28,41 +28,17 @@ pub struct AnchorBranch {
 }
 
 impl AnchorBranch {
-    /// A branch over neck features of `channels` channels. The hidden width is `max(C_P3 / 4, outputs)`, as in
-    /// YOLO's mask and keypoint branches.
-    pub(crate) fn new(channels: [usize; 3], outputs: usize, init: &mut Init) -> Self {
-        let hidden = (channels[0] / 4).max(outputs);
-        let levels = channels.map(|c| AnchorLevel {
-            conv0: init.conv(c, hidden, 3, 1),
-            conv1: init.conv(hidden, hidden, 3, 1),
-            out: Conv2d::new(Conv2dConfig::new(hidden, outputs, 1), init.rng),
-        });
-        AnchorBranch { levels, outputs }
-    }
-
-    /// Numbers predicted per anchor.
-    pub fn outputs(&self) -> usize {
-        self.outputs
-    }
-
-    /// The outputs `[B, outputs, A]` for the neck features.
-    pub fn forward(&self, feats: &[Tensor; 3]) -> Result<Tensor> {
-        let flat = run_branches(branch_modes(feats), feats.len(), |i| {
-            let l = &self.levels[i];
-            let y = l.out.forward(&l.conv1.forward(&l.conv0.forward(&feats[i])?)?)?;
-            let [b, h, w] = [y.dims()[0], y.dims()[2], y.dims()[3]];
-            Ok(y.reshape([b, self.outputs, h * w])?)
-        })?;
-        Ok(Tensor::cat(&flat.iter().collect::<Vec<_>>(), 2)?)
-    }
+    crate::short_fns!(
+        pub(crate) fn new(channels: [usize; 3], outputs: usize, init: &mut Init) -> Self => { let hidden = (channels[0] / 4).max(outputs); let levels = channels.map(|c| AnchorLevel { conv0: init.conv(c, hidden, 3, 1), conv1: init.conv(hidden, hidden, 3, 1), out: Conv2d::new(Conv2dConfig::new(hidden, outputs, 1), init.rng), }); AnchorBranch { levels, outputs } } => "A branch over neck features of `channels` channels. The hidden width is `max(C_P3 / 4, outputs)`, as in\nYOLO's mask and keypoint branches.";
+        pub fn outputs(&self) -> usize => self.outputs => "Numbers predicted per anchor.";
+        pub fn forward(&self, feats: &[Tensor; 3]) -> Result<Tensor> => { let flat = run_branches(branch_modes(feats), feats.len(), |i| { let l = &self.levels[i]; let y = l.out.forward(&l.conv1.forward(&l.conv0.forward(&feats[i])?)?)?; let [b, h, w] = [y.dims()[0], y.dims()[2], y.dims()[3]]; Ok(y.reshape([b, self.outputs, h * w])?) })?; Ok(Tensor::cat(&flat.iter().collect::<Vec<_>>(), 2)?) } => "The outputs `[B, outputs, A]` for the neck features.";
+    );
 }
 
 impl Module for AnchorBranch {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        for (name, level) in LEVELS.iter().zip(&self.levels) {
-            f(name, level);
-        }
-    }
+    crate::short_fns!(
+        fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) => for (name, level) in LEVELS.iter().zip(&self.levels) { f(name, level); };
+    );
 }
 
 impl Fuse for AnchorBranch {

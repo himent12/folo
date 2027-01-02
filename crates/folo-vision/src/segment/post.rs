@@ -128,20 +128,9 @@ pub(super) fn mask_of(
     SegDetection { detection, mask, probs, polygons }
 }
 
-/// The objects in each image of a batch, best first. `letterboxes` tells how each image was fitted into the input.
-///
-/// A mask is the sigmoid of coefficients times prototypes. Every image pixel whose centre lies in the detected box
-/// takes the bilinear interpolation of that at its place in the prototypes, in one step from prototype to image
-/// resolution.
-pub fn postprocess(
-    out: &SegOutput,
-    letterboxes: &[Letterbox],
-    cfg: &SegPredictConfig,
-) -> Result<Vec<Vec<SegDetection>>> {
-    let mut found = Vec::with_capacity(letterboxes.len());
-    postprocess_each(out, letterboxes, cfg, |_, objects| found.push(objects))?;
-    Ok(found)
-}
+crate::short_fns!(
+    pub fn postprocess(out: &SegOutput, letterboxes: &[Letterbox], cfg: &SegPredictConfig,) -> Result<Vec<Vec<SegDetection>>> => { let mut found = Vec::with_capacity(letterboxes.len()); postprocess_each(out, letterboxes, cfg, |_, objects| found.push(objects))?; Ok(found) } => "The objects in each image of a batch, best first. `letterboxes` tells how each image was fitted into the input.\n\nA mask is the sigmoid of coefficients times prototypes. Every image pixel whose centre lies in the detected box\ntakes the bilinear interpolation of that at its place in the prototypes, in one step from prototype to image\nresolution.";
+);
 
 /// Gives `f` the objects of one image after the other, as in [`postprocess`]. Masks have the size of the image, so 300
 /// of them can take half a gigabyte. This way, those of one image are gone before the next one's are made.

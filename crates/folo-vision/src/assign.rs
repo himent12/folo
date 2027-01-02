@@ -46,20 +46,9 @@ short_fns! {
     #[inline] pub(crate) fn stal_min_matches(cfg: &TalConfig) -> usize => cfg.topk.min(cfg.topk2.map_or(2, |k2| k2.min(2))) => "Guaranteed minimum anchor matches per STAL-eligible small target (`2` for `o2m`, `1` for `o2o`).";
 }
 
-/// Whether `gt_px` qualifies for Small-Target-Aware Label Assignment (finite positive-area GT box
-/// with `stal_min_px > 0` and `sqrt(w * h) < stal_min_px`).
-#[inline]
-pub fn is_stal_small(gt_px: &Xyxy, stal_min_px: f32) -> bool {
-    if !(stal_min_px.is_finite() && stal_min_px > 0.0 && gt_px.is_finite()) {
-        return false;
-    }
-    let (w, h) = (gt_px.x2 - gt_px.x1, gt_px.y2 - gt_px.y1);
-    if !(w > 0.0 && h > 0.0) {
-        return false;
-    }
-    let area = w * h;
-    area.is_finite() && area > 0.0 && area.sqrt() < stal_min_px
-}
+crate::short_fns!(
+    #[inline] pub fn is_stal_small(gt_px: &Xyxy, stal_min_px: f32) -> bool => { if !(stal_min_px.is_finite() && stal_min_px > 0.0 && gt_px.is_finite()) { return false; } let (w, h) = (gt_px.x2 - gt_px.x1, gt_px.y2 - gt_px.y1); if !(w > 0.0 && h > 0.0) { return false; } let area = w * h; area.is_finite() && area > 0.0 && area.sqrt() < stal_min_px } => "Whether `gt_px` qualifies for Small-Target-Aware Label Assignment (finite positive-area GT box\nwith `stal_min_px > 0` and `sqrt(w * h) < stal_min_px`).";
+);
 
 impl TalConfig {
     short_fns! {
@@ -82,32 +71,14 @@ pub_structs! {
 }
 
 impl Assignment {
-    /// Dense classification target `[A, num_classes]`: `target_scores[a]` at `target_labels[a]`, 0 elsewhere.
-    pub fn dense_scores(&self, num_classes: usize) -> Vec<f32> {
-        let mut out = vec![0.0; self.fg_mask.len() * num_classes];
-        for (a, &fg) in self.fg_mask.iter().enumerate() {
-            if fg {
-                out[a * num_classes + self.target_labels[a] as usize] = self.target_scores[a];
-            }
-        }
-        out
-    }
+    crate::short_fns!(
+        pub fn dense_scores(&self, num_classes: usize) -> Vec<f32> => { let mut out = vec![0.0; self.fg_mask.len() * num_classes]; for (a, &fg) in self.fg_mask.iter().enumerate() { if fg { out[a * num_classes + self.target_labels[a] as usize] = self.target_scores[a]; } } out } => "Dense classification target `[A, num_classes]`: `target_scores[a]` at `target_labels[a]`, 0 elsewhere.";
+    );
 }
 
-/// Candidate-selection box (§7.3 step 1): widens any side shorter than `min_size` about the box centre.
-#[inline]
-pub fn candidate_box(b: &Xyxy, min_size: f32) -> Xyxy {
-    let widen = |lo: f32, hi: f32| {
-        if hi - lo < min_size {
-            let c = (lo + hi) * 0.5;
-            (c - min_size * 0.5, c + min_size * 0.5)
-        } else {
-            (lo, hi)
-        }
-    };
-    let ((x1, x2), (y1, y2)) = (widen(b.x1, b.x2), widen(b.y1, b.y2));
-    Xyxy::new(x1, y1, x2, y2)
-}
+crate::short_fns!(
+    #[inline] pub fn candidate_box(b: &Xyxy, min_size: f32) -> Xyxy => { let widen = |lo: f32, hi: f32| { if hi - lo < min_size { let c = (lo + hi) * 0.5; (c - min_size * 0.5, c + min_size * 0.5) } else { (lo, hi) } }; let ((x1, x2), (y1, y2)) = (widen(b.x1, b.x2), widen(b.y1, b.y2)); Xyxy::new(x1, y1, x2, y2) } => "Candidate-selection box (§7.3 step 1): widens any side shorter than `min_size` about the box centre.";
+);
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Pick {
@@ -134,17 +105,9 @@ pub(crate) enum PowOp {
 }
 
 impl PowOp {
-    #[inline]
-    pub(crate) fn from_exp(exp: f32) -> Self {
-        match exp {
-            0.5 => Self::Half,
-            6.0 => Self::Six,
-            1.0 => Self::One,
-            0.0 => Self::Zero,
-            _ if (2.0..=32.0).contains(&exp) && exp.fract() == 0.0 => Self::Int(exp as u32),
-            _ => Self::General(exp),
-        }
-    }
+    crate::short_fns!(
+        #[inline] pub(crate) fn from_exp(exp: f32) -> Self => match exp { 0.5 => Self::Half, 6.0 => Self::Six, 1.0 => Self::One, 0.0 => Self::Zero, _ if (2.0..=32.0).contains(&exp) && exp.fract() == 0.0 => Self::Int(exp as u32), _ => Self::General(exp), };
+    );
 
     #[inline]
     pub(crate) fn apply(self, x: f32) -> f32 {
@@ -212,32 +175,10 @@ pub(crate) fn candidate_metric_stal(
     (alpha.apply(score) * beta.apply(u), u)
 }
 
-fn top_k_ranked_anchors(mut ranked: Vec<(f32, u32)>, k: usize) -> Vec<u32> {
-    let cmp = |x: &(f32, u32), y: &(f32, u32)| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1));
-    if ranked.len() > k {
-        ranked.select_nth_unstable_by(k - 1, cmp);
-        ranked.truncate(k);
-    }
-    ranked.sort_unstable_by(cmp);
-    ranked.into_iter().map(|(_, a)| a).collect()
-}
-
-/// Up to `k` anchor indices closest to `gt`'s center by squared Euclidean distance (ties broken by index).
-pub(crate) fn nearest_anchors_to_center(gt: &Xyxy, anchor_points: &[[f32; 2]], k: usize) -> Vec<u32> {
-    if k == 0 || anchor_points.is_empty() {
-        return Vec::new();
-    }
-    let (cx, cy) = (0.5 * (gt.x1 + gt.x2), 0.5 * (gt.y1 + gt.y2));
-    let ranked = anchor_points
-        .iter()
-        .enumerate()
-        .map(|(a, p)| {
-            let (dx, dy) = (p[0] - cx, p[1] - cy);
-            (dx * dx + dy * dy, a as u32)
-        })
-        .collect();
-    top_k_ranked_anchors(ranked, k)
-}
+crate::short_fns!(
+    fn top_k_ranked_anchors(mut ranked: Vec<(f32, u32)>, k: usize) -> Vec<u32> => { let cmp = |x: &(f32, u32), y: &(f32, u32)| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)); if ranked.len() > k { ranked.select_nth_unstable_by(k - 1, cmp); ranked.truncate(k); } ranked.sort_unstable_by(cmp); ranked.into_iter().map(|(_, a)| a).collect() };
+    pub(crate) fn nearest_anchors_to_center(gt: &Xyxy, anchor_points: &[[f32; 2]], k: usize) -> Vec<u32> => { if k == 0 || anchor_points.is_empty() { return Vec::new(); } let (cx, cy) = (0.5 * (gt.x1 + gt.x2), 0.5 * (gt.y1 + gt.y2)); let ranked = anchor_points.iter().enumerate().map(|(a, p)| { let (dx, dy) = (p[0] - cx, p[1] - cy); (dx * dx + dy * dy, a as u32) }).collect(); top_k_ranked_anchors(ranked, k) } => "Up to `k` anchor indices closest to `gt`'s center by squared Euclidean distance (ties broken by index).";
+);
 
 /// O(1)-per-level nearest-anchor lookup on regular FPN grids matching [`nearest_anchors_to_center`].
 pub(crate) fn nearest_anchors_grid(gt: &Xyxy, grid: &[GridLevel], k: usize) -> Vec<u32> {
@@ -374,15 +315,9 @@ pub(crate) fn apply_stal_fallback(
     }
 }
 
-#[inline]
-pub(crate) fn keep_topk(cands: &mut Vec<Pick>, topk: usize) {
-    if topk == 0 {
-        cands.clear();
-    } else if cands.len() > topk {
-        cands.select_nth_unstable_by(topk - 1, |x, y| y.m.total_cmp(&x.m).then(x.anchor.cmp(&y.anchor)));
-        cands.truncate(topk);
-    }
-}
+crate::short_fns!(
+    #[inline] pub(crate) fn keep_topk(cands: &mut Vec<Pick>, topk: usize) => if topk == 0 { cands.clear(); } else if cands.len() > topk { cands.select_nth_unstable_by(topk - 1, |x, y| y.m.total_cmp(&x.m).then(x.anchor.cmp(&y.anchor))); cands.truncate(topk); };
+);
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GridLevel {
@@ -590,12 +525,9 @@ pub(crate) fn resolve_flat_picks(
         .collect()
 }
 
-/// Whether a soft-scored pseudo-box (`score`) falls below `pseudo_ignore_below` (`thresh`) and should be
-/// treated as an uncertain ignore region rather than a positive target or background negative.
-#[inline]
-pub fn is_pseudo_ignore(score: f32, thresh: f32) -> bool {
-    thresh > 0.0 && score < thresh
-}
+crate::short_fns!(
+    #[inline] pub fn is_pseudo_ignore(score: f32, thresh: f32) -> bool => thresh > 0.0 && score < thresh => "Whether a soft-scored pseudo-box (`score`) falls below `pseudo_ignore_below` (`thresh`) and should be\ntreated as an uncertain ignore region rather than a positive target or background negative.";
+);
 
 /// Per-GT supervision weight `score.clamp(0.0, 1.0)^gamma` for soft-weighted pseudo-label training.
 ///
@@ -620,21 +552,9 @@ pub fn pseudo_gt_weight(score: f32, gamma: f32) -> f32 {
     }
 }
 
-/// Run the task-aligned assigner for one image (all coordinates in input pixels).
-///
-/// # Panics
-/// On shape mismatches or a gt label `>= num_classes`.
-pub fn assign(
-    pd_scores: &[f32],
-    num_classes: usize,
-    pd_bboxes: &[Xyxy],
-    anchor_points: &[[f32; 2]],
-    gt_bboxes: &[Xyxy],
-    gt_labels: &[u32],
-    cfg: &TalConfig,
-) -> Assignment {
-    assign_weighted(pd_scores, num_classes, pd_bboxes, anchor_points, gt_bboxes, gt_labels, None, 0.0, cfg)
-}
+crate::short_fns!(
+    pub fn assign(pd_scores: &[f32], num_classes: usize, pd_bboxes: &[Xyxy], anchor_points: &[[f32; 2]], gt_bboxes: &[Xyxy], gt_labels: &[u32], cfg: &TalConfig,) -> Assignment => assign_weighted(pd_scores, num_classes, pd_bboxes, anchor_points, gt_bboxes, gt_labels, None, 0.0, cfg) => "Run the task-aligned assigner for one image (all coordinates in input pixels).\n\n# Panics\nOn shape mismatches or a gt label `>= num_classes`.";
+);
 
 /// Run the task-aligned assigner for one image with optional per-GT soft weights
 /// (`w_g = score_g.clamp(0.0, 1.0)^gamma`; `gamma <= 0.0` or `gt_weights.is_none()` executes the exact
@@ -754,38 +674,11 @@ pub fn assign_weighted(
     out
 }
 
-/// Box → `ltrb` distances from `anchor` clamped to `[0, reg_max - 1 - 0.01]` in stride units (MODEL.md §7.4).
-///
-/// # Panics
-/// If `reg_max < 2`.
-#[inline]
-pub fn bbox2dist_clamped(anchor: [f32; 2], b: &Xyxy, reg_max: usize) -> [f32; 4] {
-    assert!(reg_max >= 2, "bbox2dist_clamped: reg_max must be >= 2, got {reg_max}");
-    let hi = reg_max as f32 - 1.0 - 0.01;
-    crate::decode::bbox2dist(anchor, b).map(|d| d.clamp(0.0, hi))
-}
-
-/// DFL targets `[A, 4]` for an assignment in stride units (zeros for background).
-pub fn dfl_targets(assignment: &Assignment, anchors: &Anchors, reg_max: usize) -> Vec<[f32; 4]> {
-    assert_eq!(assignment.fg_mask.len(), anchors.len(), "dfl_targets: anchor count mismatch");
-    (0..anchors.len())
-        .map(|a| {
-            if !assignment.fg_mask[a] {
-                return [0.0; 4];
-            }
-            let inv = 1.0 / anchors.strides[a];
-            bbox2dist_clamped(anchors.points[a], &assignment.target_bboxes[a].scale(inv, inv), reg_max)
-        })
-        .collect()
-}
-
-/// Split a clamped DFL target `t` into `(left_bin, w_left, w_right)`.
-#[inline]
-pub fn dfl_bins(t: f32) -> (usize, f32, f32) {
-    let left = t.max(0.0).floor();
-    let wl = left + 1.0 - t;
-    (left as usize, wl, 1.0 - wl)
-}
+crate::short_fns!(
+    #[inline] pub fn bbox2dist_clamped(anchor: [f32; 2], b: &Xyxy, reg_max: usize) -> [f32; 4] => { assert!(reg_max >= 2, "bbox2dist_clamped: reg_max must be >= 2, got {reg_max}"); let hi = reg_max as f32 - 1.0 - 0.01; crate::decode::bbox2dist(anchor, b).map(|d| d.clamp(0.0, hi)) } => "Box → `ltrb` distances from `anchor` clamped to `[0, reg_max - 1 - 0.01]` in stride units (MODEL.md §7.4).\n\n# Panics\nIf `reg_max < 2`.";
+    pub fn dfl_targets(assignment: &Assignment, anchors: &Anchors, reg_max: usize) -> Vec<[f32; 4]> => { assert_eq!(assignment.fg_mask.len(), anchors.len(), "dfl_targets: anchor count mismatch"); (0..anchors.len()).map(|a| { if !assignment.fg_mask[a] { return [0.0; 4]; } let inv = 1.0 / anchors.strides[a]; bbox2dist_clamped(anchors.points[a], &assignment.target_bboxes[a].scale(inv, inv), reg_max) }).collect() } => "DFL targets `[A, 4]` for an assignment in stride units (zeros for background).";
+    #[inline] pub fn dfl_bins(t: f32) -> (usize, f32, f32) => { let left = t.max(0.0).floor(); let wl = left + 1.0 - t; (left as usize, wl, 1.0 - wl) } => "Split a clamped DFL target `t` into `(left_bin, w_left, w_right)`.";
+);
 
 #[cfg(test)]
 mod tests {

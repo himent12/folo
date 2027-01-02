@@ -27,68 +27,30 @@ const CRC_TABLE: [u32; 256] = {
     table
 };
 
-pub(super) fn crc32c(data: &[u8]) -> u32 {
-    !data.iter().fold(!0u32, |c, &b| (c >> 8) ^ CRC_TABLE[usize::from(c as u8 ^ b)])
-}
-
-/// TFRecord stores a rotated CRC with a constant added, because the CRC of data that contains CRCs is weak.
-pub(super) fn masked_crc32c(data: &[u8]) -> u32 {
-    crc32c(data).rotate_right(15).wrapping_add(0xa282_ead8)
-}
-
-fn record(data: &[u8]) -> Vec<u8> {
-    let len = (data.len() as u64).to_le_bytes();
-    let mut out = Vec::with_capacity(data.len() + 16);
-    out.extend(len);
-    out.extend(masked_crc32c(&len).to_le_bytes());
-    out.extend(data);
-    out.extend(masked_crc32c(data).to_le_bytes());
-    out
-}
+crate::short_fns!(
+    pub(super) fn crc32c(data: &[u8]) -> u32 => !data.iter().fold(!0u32, |c, &b| (c >> 8) ^ CRC_TABLE[usize::from(c as u8 ^ b)]);
+    pub(super) fn masked_crc32c(data: &[u8]) -> u32 => crc32c(data).rotate_right(15).wrapping_add(0xa282_ead8) => "TFRecord stores a rotated CRC with a constant added, because the CRC of data that contains CRCs is weak.";
+    fn record(data: &[u8]) -> Vec<u8> => { let len = (data.len() as u64).to_le_bytes(); let mut out = Vec::with_capacity(data.len() + 16); out.extend(len); out.extend(masked_crc32c(&len).to_le_bytes()); out.extend(data); out.extend(masked_crc32c(data).to_le_bytes()); out };
+);
 
 /// A protobuf message under construction.
 #[derive(Default)]
 struct Message(Vec<u8>);
 
 impl Message {
-    fn varint(&mut self, mut v: u64) {
-        while v >= 0x80 {
-            self.0.push(v as u8 | 0x80);
-            v >>= 7;
-        }
-        self.0.push(v as u8);
-    }
-    fn key(&mut self, field: u64, wire: u64) {
-        self.varint(field << 3 | wire);
-    }
-    fn int(mut self, field: u64, v: u64) -> Self {
-        self.key(field, 0);
-        self.varint(v);
-        self
-    }
-    fn double(mut self, field: u64, v: f64) -> Self {
-        self.key(field, 1);
-        self.0.extend(v.to_le_bytes());
-        self
-    }
-    fn bytes(mut self, field: u64, v: &[u8]) -> Self {
-        self.key(field, 2);
-        self.varint(v.len() as u64);
-        self.0.extend(v);
-        self
-    }
-    fn float(mut self, field: u64, v: f32) -> Self {
-        self.key(field, 5);
-        self.0.extend(v.to_le_bytes());
-        self
-    }
+    crate::short_fns!(
+        fn varint(&mut self, mut v: u64) => { while v >= 0x80 { self.0.push(v as u8 | 0x80); v >>= 7; } self.0.push(v as u8); };
+        fn key(&mut self, field: u64, wire: u64) => { self.varint(field << 3 | wire); };
+        fn int(mut self, field: u64, v: u64) -> Self => { self.key(field, 0); self.varint(v); self };
+        fn double(mut self, field: u64, v: f64) -> Self => { self.key(field, 1); self.0.extend(v.to_le_bytes()); self };
+        fn bytes(mut self, field: u64, v: &[u8]) -> Self => { self.key(field, 2); self.varint(v.len() as u64); self.0.extend(v); self };
+        fn float(mut self, field: u64, v: f32) -> Self => { self.key(field, 5); self.0.extend(v.to_le_bytes()); self };
+    );
 }
 
-/// `Event.wall_time`.
-fn event() -> Message {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
-    Message::default().double(1, now)
-}
+crate::short_fns!(
+    fn event() -> Message => { let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()); Message::default().double(1, now) } => "`Event.wall_time`.";
+);
 
 /// Writes every number of an epoch ([`EpochInfo::scalars`]) as a scalar with the epoch as its step. Look at them with
 /// `tensorboard --logdir <run directory>`.
@@ -148,24 +110,9 @@ impl TensorBoardTracker {
 }
 
 impl TrainTracker for TensorBoardTracker {
-    fn name(&self) -> &str {
-        "TensorBoard"
-    }
-
-    fn run_started(&mut self, run: &RunInfo) -> Result<()> {
-        (self.file, self.next) = (None, run.completed_epochs + 1);
-        self.open()
-    }
-
-    fn epoch_ended(&mut self, epoch: &EpochInfo<'_>) -> Result<()> {
-        self.open()?;
-        let mut summary = Message::default();
-        for (tag, v) in epoch.scalars() {
-            let value = Message::default().bytes(1, tag.as_bytes()).float(2, v as f32);
-            summary = summary.bytes(1, &value.0);
-        }
-        self.write(event().int(2, u64::from(epoch.epoch)).bytes(5, &summary.0))?;
-        self.next = epoch.epoch + 1;
-        Ok(())
-    }
+    crate::short_fns!(
+        fn name(&self) -> &str => "TensorBoard";
+        fn run_started(&mut self, run: &RunInfo) -> Result<()> => { (self.file, self.next) = (None, run.completed_epochs + 1); self.open() };
+        fn epoch_ended(&mut self, epoch: &EpochInfo<'_>) -> Result<()> => { self.open()?; let mut summary = Message::default(); for (tag, v) in epoch.scalars() { let value = Message::default().bytes(1, tag.as_bytes()).float(2, v as f32); summary = summary.bytes(1, &value.0); } self.write(event().int(2, u64::from(epoch.epoch)).bytes(5, &summary.0))?; self.next = epoch.epoch + 1; Ok(()) };
+    );
 }

@@ -7,17 +7,11 @@ use super::*;
 
 const CLASSES: [&str; 3] = ["circle", "square", "triangle"];
 
-fn strings(list: &[&str]) -> Vec<String> {
-    list.iter().map(|s| (*s).to_string()).collect()
-}
-
-fn cfg() -> TrainConfig {
-    small_cfg(OptimizerChoice::Adamw)
-}
-
-fn data() -> TrainData {
-    synthetic_data(15, &CLASSES, 5, 0.2)
-}
+crate::short_fns!(
+    fn strings(list: &[&str]) -> Vec<String> => list.iter().map(|s| (*s).to_string()).collect();
+    fn cfg() -> TrainConfig => small_cfg(OptimizerChoice::Adamw);
+    fn data() -> TrainData => synthetic_data(15, &CLASSES, 5, 0.2);
+);
 
 /// `data()` as separate samples: `map` changes the classes, `keep` chooses training images.
 fn by_hand(names: &[&str], map: impl Fn(u32) -> Option<u32>, keep: impl Fn(usize) -> bool) -> TrainData {
@@ -35,17 +29,10 @@ fn by_hand(names: &[&str], map: impl Fn(u32) -> Option<u32>, keep: impl Fn(usize
     TrainData { train: cut(&whole.train, &keep), val: cut(&whole.val, &|_| true), classes: strings(names) }
 }
 
-fn run(cfg: TrainConfig, data: TrainData) -> (Trainer, TrainSummary) {
-    let mut t = new_tr(cfg, data);
-    let s = t.run().unwrap();
-    (t, s)
-}
-
-#[track_caller]
-fn assert_same_run(a: &(Trainer, TrainSummary), b: &(Trainer, TrainSummary)) {
-    assert!(snap_bytes(a.0.detector(), "") == snap_bytes(b.0.detector(), ""));
-    assert_eq!((&a.0.data.classes, &a.0.best_metrics), (&b.0.data.classes, &b.0.best_metrics));
-}
+crate::short_fns!(
+    fn run(cfg: TrainConfig, data: TrainData) -> (Trainer, TrainSummary) => { let mut t = new_tr(cfg, data); let s = t.run().unwrap(); (t, s) };
+    #[track_caller] fn assert_same_run(a: &(Trainer, TrainSummary), b: &(Trainer, TrainSummary)) => { assert!(snap_bytes(a.0.detector(), "") == snap_bytes(b.0.detector(), "")); assert_eq!((&a.0.data.classes, &a.0.best_metrics), (&b.0.data.classes, &b.0.best_metrics)); };
+);
 
 #[test]
 fn views_match_hand_cut_datasets_and_reject_invalid() {

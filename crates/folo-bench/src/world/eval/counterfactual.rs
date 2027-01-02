@@ -146,20 +146,9 @@ pub(crate) fn run_cf_pair<E: ?Sized, F: ?Sized, A, T, Err>(
     }
 }
 
-fn rollout_entry_frames<E: WorldEntry + ?Sized>(
-    entry: &mut E,
-    action: &Action,
-    steps: usize,
-    resolution: [u32; 2],
-) -> Result<Vec<Image>> {
-    let mut out = Vec::with_capacity(steps);
-    for _ in 0..steps {
-        let pred = entry.step(action)?;
-        validate_prediction(&pred, resolution)?;
-        out.push(pred.frame);
-    }
-    Ok(out)
-}
+crate::short_fns!(
+    fn rollout_entry_frames<E: WorldEntry + ?Sized>(entry: &mut E, action: &Action, steps: usize, resolution: [u32; 2],) -> Result<Vec<Image>> => { let mut out = Vec::with_capacity(steps); for _ in 0..steps { let pred = entry.step(action)?; validate_prediction(&pred, resolution)?; out.push(pred.frame); } Ok(out) };
+);
 
 pub(crate) fn score_pixel_cf_frames(
     pred_1: &[&Image],

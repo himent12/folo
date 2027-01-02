@@ -56,64 +56,15 @@ fn rng_unit_f64(rng: &mut Rng) -> f64 {
 }
 
 impl AmbiguousScenario {
-    fn meta(&self) -> (&'static str, u64, &'static str, f64) {
-        match *self {
-            Self::IntersectionFork { p_left } => {
-                ("intersection_fork", 0xA1B2_0001, "IntersectionFork::p_left", p_left)
-            }
-            Self::OccludedEmergence { p_left } => {
-                ("occluded_emergence", 0xA1B2_0002, "OccludedEmergence::p_left", p_left)
-            }
-            Self::StochasticOpponent { turn_prob } => {
-                ("stochastic_opponent", 0xA1B2_0003, "StochasticOpponent::turn_prob", turn_prob)
-            }
-        }
-    }
-    /// Validate scenario probabilities.
-    pub fn validate(&self) -> Result<()> {
-        let (_, _, field, p) = self.meta();
-        validate_unit_prob(field, p).map_err(OmniBenchError::Config)
-    }
-    /// Canonical snake_case scenario identifier.
-    pub const fn name(&self) -> &'static str {
-        match self {
-            Self::IntersectionFork { .. } => "intersection_fork",
-            Self::OccludedEmergence { .. } => "occluded_emergence",
-            Self::StochasticOpponent { .. } => "stochastic_opponent",
-        }
-    }
-    /// Stable 64-bit domain tag for deterministic seed mixing.
-    pub(crate) fn domain_tag(&self) -> u64 {
-        self.meta().1
-    }
-
-    /// Exact ground-truth discrete mode probabilities summing to `1.0`.
-    pub fn true_mode_probs(&self) -> Vec<f64> {
-        match *self {
-            Self::IntersectionFork { p_left } | Self::OccludedEmergence { p_left } => {
-                vec![clean_f64(p_left), clean_f64(1.0 - p_left)]
-            }
-            Self::StochasticOpponent { turn_prob } => {
-                vec![clean_f64(1.0 - turn_prob), clean_f64(0.5 * turn_prob), clean_f64(0.5 * turn_prob)]
-            }
-        }
-    }
-
-    /// Generate the shared ambiguous prefix with default resolution `[64, 64]`, `context_len = 4`,
-    /// and `horizon = 6`.
-    pub fn prefix_context(&self, seed: u64) -> Result<AmbiguousPrefixContext> {
-        self.prefix_context_with(seed, DEFAULT_RES, DEFAULT_CONTEXT_LEN, DEFAULT_HORIZON)
-    }
-
-    fn validate_geometry(&self, resolution: [u32; 2], context_len: usize, horizon: usize) -> Result<()> {
-        self.validate()?;
-        validate_resolution(resolution).map_err(OmniBenchError::Config)?;
-        crate::ensure!(
-            context_len > 0 && horizon > 0,
-            OmniBenchError::Config("context_len and horizon must be >= 1".into())
-        );
-        Ok(())
-    }
+    crate::short_fns!(
+        fn meta(&self) -> (&'static str, u64, &'static str, f64) => match *self { Self::IntersectionFork { p_left } => { ("intersection_fork", 0xA1B2_0001, "IntersectionFork::p_left", p_left) } Self::OccludedEmergence { p_left } => { ("occluded_emergence", 0xA1B2_0002, "OccludedEmergence::p_left", p_left) } Self::StochasticOpponent { turn_prob } => { ("stochastic_opponent", 0xA1B2_0003, "StochasticOpponent::turn_prob", turn_prob) } };
+        pub fn validate(&self) -> Result<()> => { let (_, _, field, p) = self.meta(); validate_unit_prob(field, p).map_err(OmniBenchError::Config) } => "Validate scenario probabilities.";
+        pub const fn name(&self) -> &'static str => match self { Self::IntersectionFork { .. } => "intersection_fork", Self::OccludedEmergence { .. } => "occluded_emergence", Self::StochasticOpponent { .. } => "stochastic_opponent", } => "Canonical snake_case scenario identifier.";
+        pub(crate) fn domain_tag(&self) -> u64 => self.meta().1 => "Stable 64-bit domain tag for deterministic seed mixing.";
+        pub fn true_mode_probs(&self) -> Vec<f64> => match *self { Self::IntersectionFork { p_left } | Self::OccludedEmergence { p_left } => { vec![clean_f64(p_left), clean_f64(1.0 - p_left)] } Self::StochasticOpponent { turn_prob } => { vec![clean_f64(1.0 - turn_prob), clean_f64(0.5 * turn_prob), clean_f64(0.5 * turn_prob)] } } => "Exact ground-truth discrete mode probabilities summing to `1.0`.";
+        pub fn prefix_context(&self, seed: u64) -> Result<AmbiguousPrefixContext> => self.prefix_context_with(seed, DEFAULT_RES, DEFAULT_CONTEXT_LEN, DEFAULT_HORIZON) => "Generate the shared ambiguous prefix with default resolution `[64, 64]`, `context_len = 4`,\nand `horizon = 6`.";
+        fn validate_geometry(&self, resolution: [u32; 2], context_len: usize, horizon: usize) -> Result<()> => { self.validate()?; validate_resolution(resolution).map_err(OmniBenchError::Config)?; crate::ensure!(context_len > 0 && horizon > 0, OmniBenchError::Config("context_len and horizon must be >= 1".into())); Ok(()) };
+    );
 
     /// Generate the shared ambiguous prefix with explicit `resolution`, `context_len`, and `horizon`.
     pub fn prefix_context_with(
@@ -146,35 +97,10 @@ impl AmbiguousScenario {
         })
     }
 
-    /// Sample a stochastic ground-truth future realization using default `[64, 64]`, `context_len = 4`,
-    /// `horizon = 6`.
-    pub fn sample_ground_truth_future(
-        &self,
-        prefix_seed: u64,
-        realization_seed: u64,
-    ) -> Result<GroundTruthFuture> {
-        self.sample_ground_truth_future_with(
-            prefix_seed,
-            realization_seed,
-            DEFAULT_RES,
-            DEFAULT_CONTEXT_LEN,
-            DEFAULT_HORIZON,
-        )
-    }
-
-    /// Sample a stochastic ground-truth future realization with explicit geometry and horizon.
-    pub fn sample_ground_truth_future_with(
-        &self,
-        prefix_seed: u64,
-        realization_seed: u64,
-        resolution: [u32; 2],
-        context_len: usize,
-        horizon: usize,
-    ) -> Result<GroundTruthFuture> {
-        self.validate_geometry(resolution, context_len, horizon)?;
-        let mode_index = self.sample_mode_index(prefix_seed, realization_seed);
-        self.realize_mode_with(prefix_seed, mode_index, resolution, horizon)
-    }
+    crate::short_fns!(
+        pub fn sample_ground_truth_future(&self, prefix_seed: u64, realization_seed: u64,) -> Result<GroundTruthFuture> => self.sample_ground_truth_future_with(prefix_seed, realization_seed, DEFAULT_RES, DEFAULT_CONTEXT_LEN, DEFAULT_HORIZON,) => "Sample a stochastic ground-truth future realization using default `[64, 64]`, `context_len = 4`,\n`horizon = 6`.";
+        pub fn sample_ground_truth_future_with(&self, prefix_seed: u64, realization_seed: u64, resolution: [u32; 2], context_len: usize, horizon: usize,) -> Result<GroundTruthFuture> => { self.validate_geometry(resolution, context_len, horizon)?; let mode_index = self.sample_mode_index(prefix_seed, realization_seed); self.realize_mode_with(prefix_seed, mode_index, resolution, horizon) } => "Sample a stochastic ground-truth future realization with explicit geometry and horizon.";
+    );
 
     /// Deterministically generate the exact future frames and boxes for a specific `mode_index`.
     pub fn realize_mode_with(
@@ -236,34 +162,15 @@ impl AmbiguousScenario {
             .collect())
     }
 
-    /// Sample a box-only ground-truth realization without allocating RGB frames (used by scoring).
-    pub(crate) fn sample_ground_truth_boxes_with(
-        &self,
-        prefix_seed: u64,
-        realization_seed: u64,
-        horizon: usize,
-    ) -> Result<Vec<Vec<FrameBox>>> {
-        let mode_index = self.sample_mode_index(prefix_seed, realization_seed);
-        self.realize_mode_boxes_with(prefix_seed, mode_index, horizon)
-    }
+    crate::short_fns!(
+        pub(crate) fn sample_ground_truth_boxes_with(&self, prefix_seed: u64, realization_seed: u64, horizon: usize,) -> Result<Vec<Vec<FrameBox>>> => { let mode_index = self.sample_mode_index(prefix_seed, realization_seed); self.realize_mode_boxes_with(prefix_seed, mode_index, horizon) } => "Sample a box-only ground-truth realization without allocating RGB frames (used by scoring).";
+    );
 }
 
-fn prefix_jitter(scenario: AmbiguousScenario, prefix_seed: u64) -> [f64; 2] {
-    let mut rng = Rng::derive(&[prefix_seed, scenario.domain_tag(), 0x4A49_5454]);
-    let jx = (rng_unit_f64(&mut rng) - 0.5) * 0.06;
-    let jy = (rng_unit_f64(&mut rng) - 0.5) * 0.06;
-    [jx, jy]
-}
-
-fn make_box(class_id: u32, cx: f64, cy: f64, w: f64, h: f64) -> FrameBox {
-    FrameBox {
-        class_id,
-        cx: cx.clamp(0.06, 0.94) as f32,
-        cy: cy.clamp(0.06, 0.94) as f32,
-        w: w as f32,
-        h: h as f32,
-    }
-}
+crate::short_fns!(
+    fn prefix_jitter(scenario: AmbiguousScenario, prefix_seed: u64) -> [f64; 2] => { let mut rng = Rng::derive(&[prefix_seed, scenario.domain_tag(), 0x4A49_5454]); let jx = (rng_unit_f64(&mut rng) - 0.5) * 0.06; let jy = (rng_unit_f64(&mut rng) - 0.5) * 0.06; [jx, jy] };
+    fn make_box(class_id: u32, cx: f64, cy: f64, w: f64, h: f64) -> FrameBox => FrameBox { class_id, cx: cx.clamp(0.06, 0.94) as f32, cy: cy.clamp(0.06, 0.94) as f32, w: w as f32, h: h as f32, };
+);
 
 fn prefix_boxes(scenario: AmbiguousScenario, [jx, jy]: [f64; 2], frac: f64) -> Vec<FrameBox> {
     match scenario {

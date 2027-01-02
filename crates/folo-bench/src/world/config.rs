@@ -64,22 +64,11 @@ impl WorldBenchConfig {
         self.validate_common()
     }
 
-    /// Returns canonical (trimmed, lower-case) environment names in configured order.
-    pub(crate) fn canonical_envs(&self) -> Vec<String> {
-        self.envs.iter().map(|s| s.trim().to_ascii_lowercase()).collect()
-    }
-
-    /// Validates that a single environment name is supported and returns its canonical lower-case form.
-    pub(crate) fn validate_env_name(env_name: &str) -> Result<String> {
-        validate_env_in(env_name, &ENV_NAMES, "world environment").map_err(WorldBenchError::Config)
-    }
-
-    /// Validates all non-`envs` fields (used by [`crate::world::evaluate_world_entry`] when evaluating one env).
-    pub(crate) fn validate_for_single_env(&self, env_name: &str) -> Result<String> {
-        let canonical = Self::validate_env_name(env_name)?;
-        self.validate_common()?;
-        Ok(canonical)
-    }
+    crate::short_fns!(
+        pub(crate) fn canonical_envs(&self) -> Vec<String> => self.envs.iter().map(|s| s.trim().to_ascii_lowercase()).collect() => "Returns canonical (trimmed, lower-case) environment names in configured order.";
+        pub(crate) fn validate_env_name(env_name: &str) -> Result<String> => validate_env_in(env_name, &ENV_NAMES, "world environment").map_err(WorldBenchError::Config) => "Validates that a single environment name is supported and returns its canonical lower-case form.";
+        pub(crate) fn validate_for_single_env(&self, env_name: &str) -> Result<String> => { let canonical = Self::validate_env_name(env_name)?; self.validate_common()?; Ok(canonical) } => "Validates all non-`envs` fields (used by [`crate::world::evaluate_world_entry`] when evaluating one env).";
+    );
 
     fn validate_common(&self) -> Result<()> {
         validate_resolution(self.resolution).map_err(WorldBenchError::Config)?;
@@ -110,13 +99,10 @@ impl WorldBenchConfig {
     }
 }
 
-pub(crate) const fn is_false(b: &bool) -> bool {
-    !*b
-}
-
-pub(crate) fn rgb_frame_bytes(res: [u32; 2]) -> Option<u64> {
-    (res[0] as u64).checked_mul(res[1] as u64).and_then(|n| n.checked_mul(3))
-}
+crate::short_fns!(
+    pub(crate) const fn is_false(b: &bool) -> bool => !*b;
+    pub(crate) fn rgb_frame_bytes(res: [u32; 2]) -> Option<u64> => (res[0] as u64).checked_mul(res[1] as u64).and_then(|n| n.checked_mul(3));
+);
 
 pub(crate) fn check_frame_buf(frame: &Image) -> std::result::Result<(usize, usize, usize), String> {
     let (w, h) = (frame.width as usize, frame.height as usize);
@@ -131,18 +117,9 @@ pub(crate) fn check_frame_buf(frame: &Image) -> std::result::Result<(usize, usiz
     Ok((w, h, expected))
 }
 
-pub(crate) fn validate_env_in(
-    env_name: &str,
-    allowed: &[&str],
-    label: &str,
-) -> std::result::Result<String, String> {
-    let canonical = env_name.trim().to_ascii_lowercase();
-    crate::ensure!(
-        allowed.contains(&canonical.as_str()),
-        format!("unknown {label} {env_name:?}; available: {}", allowed.join(", ")),
-    );
-    Ok(canonical)
-}
+crate::short_fns!(
+    pub(crate) fn validate_env_in(env_name: &str, allowed: &[&str], label: &str,) -> std::result::Result<String, String> => { let canonical = env_name.trim().to_ascii_lowercase(); crate::ensure!(allowed.contains(&canonical.as_str()), format!("unknown {label} {env_name:?}; available: {}", allowed.join(", ")),); Ok(canonical) };
+);
 
 pub(crate) fn check_context_horizon_u32(
     context_len: usize,
@@ -158,27 +135,10 @@ pub(crate) fn check_context_horizon_u32(
     Ok(())
 }
 
-pub(crate) fn check_unique<T: Eq + Hash + Debug>(
-    items: &[T],
-    label: &str,
-    mut validate_item: impl FnMut(&T) -> std::result::Result<(), String>,
-) -> std::result::Result<(), String> {
-    let mut seen = HashSet::with_capacity(items.len());
-    for item in items {
-        validate_item(item)?;
-        crate::ensure!(seen.insert(item), format!("duplicate {label} {item:?}"));
-    }
-    Ok(())
-}
-
-#[inline]
-pub(crate) fn validate_unit_prob(name: &str, p: f64) -> std::result::Result<(), String> {
-    crate::ensure!(
-        p.is_finite() && (0.0..=1.0).contains(&p),
-        format!("{name} must be finite and in [0.0, 1.0], got {p}")
-    );
-    Ok(())
-}
+crate::short_fns!(
+    pub(crate) fn check_unique<T: Eq + Hash + Debug>(items: &[T], label: &str, mut validate_item: impl FnMut(&T) -> std::result::Result<(), String>,) -> std::result::Result<(), String> => { let mut seen = HashSet::with_capacity(items.len()); for item in items { validate_item(item)?; crate::ensure!(seen.insert(item), format!("duplicate {label} {item:?}")); } Ok(()) };
+    #[inline] pub(crate) fn validate_unit_prob(name: &str, p: f64) -> std::result::Result<(), String> => { crate::ensure!(p.is_finite() && (0.0..=1.0).contains(&p), format!("{name} must be finite and in [0.0, 1.0], got {p}")); Ok(()) };
+);
 
 pub(crate) fn validate_resolution(res: [u32; 2]) -> std::result::Result<(), String> {
     let [w, h] = res;
@@ -227,16 +187,9 @@ pub(crate) fn validate_frame_budget_counts(
     Ok(())
 }
 
-/// Returns `true` if every floating-point probability in `policy` is finite.
-pub(crate) fn policy_is_finite(policy: &PolicyKind) -> bool {
-    match policy {
-        PolicyKind::Random { sticky_prob } => sticky_prob.is_finite(),
-        PolicyKind::Expert | PolicyKind::Paired => true,
-        PolicyKind::Mixed { expert_prob, sticky_prob, edge_probe_prob } => {
-            expert_prob.is_finite() && sticky_prob.is_finite() && edge_probe_prob.is_finite()
-        }
-    }
-}
+crate::short_fns!(
+    pub(crate) fn policy_is_finite(policy: &PolicyKind) -> bool => match policy { PolicyKind::Random { sticky_prob } => sticky_prob.is_finite(), PolicyKind::Expert | PolicyKind::Paired => true, PolicyKind::Mixed { expert_prob, sticky_prob, edge_probe_prob } => { expert_prob.is_finite() && sticky_prob.is_finite() && edge_probe_prob.is_finite() } } => "Returns `true` if every floating-point probability in `policy` is finite.";
+);
 
 pub(crate) fn validate_policy(policy: &PolicyKind) -> std::result::Result<(), String> {
     let check = |name: &str, p: f32| validate_unit_prob(&format!("policy probability {name}"), p as f64);

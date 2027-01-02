@@ -44,33 +44,12 @@ struct Frame {
 }
 
 impl Frame {
-    fn new(w: u32, h: u32, channels: usize) -> Self {
-        let img = synth_image(w, h, 1);
-        let raw = if channels == 3 { img.data.clone() } else { rgb_to_rgba(&img) };
-        Frame { img, raw, channels }
-    }
-    fn copy_into(&self, out: &mut [u8]) {
-        if self.channels == 3 {
-            out.copy_from_slice(&self.raw)
-        } else {
-            folo_data::rgba_to_rgb(&self.raw, out)
-        }
-    }
-    fn copied(&self) -> Image {
-        let data = if self.channels == 3 {
-            self.raw.clone()
-        } else {
-            let mut data = vec![0; self.img.data.len()];
-            self.copy_into(&mut data);
-            data
-        };
-        Image { data, ..self.img }
-    }
-    fn view(&self) -> ImageView<'_> {
-        let (w, h) = (self.img.width, self.img.height);
-        if self.channels == 3 { ImageView::rgb(w, h, &self.raw) } else { ImageView::rgba(w, h, &self.raw) }
-            .expect("view")
-    }
+    crate::common::short_fns!(
+        fn new(w: u32, h: u32, channels: usize) -> Self => { let img = synth_image(w, h, 1); let raw = if channels == 3 { img.data.clone() } else { rgb_to_rgba(&img) }; Frame { img, raw, channels } };
+        fn copy_into(&self, out: &mut [u8]) => if self.channels == 3 { out.copy_from_slice(&self.raw) } else { folo_data::rgba_to_rgb(&self.raw, out) };
+        fn copied(&self) -> Image => { let data = if self.channels == 3 { self.raw.clone() } else { let mut data = vec![0; self.img.data.len()]; self.copy_into(&mut data); data }; Image { data, ..self.img } };
+        fn view(&self) -> ImageView<'_> => { let (w, h) = (self.img.width, self.img.height); if self.channels == 3 { ImageView::rgb(w, h, &self.raw) } else { ImageView::rgba(w, h, &self.raw) }.expect("view") };
+    );
 }
 
 fn run(p: &Predictor, frame: &Frame, batch: usize, iters: usize, e2e: bool) {

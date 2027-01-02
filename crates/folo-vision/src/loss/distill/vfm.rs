@@ -153,48 +153,9 @@ pub fn vfm_relation_loss(student: &Tensor, target: &Tensor, mask: &Tensor, gain:
     sum_fixed_order(&diff.square()?.mul(&pairs)?)?.div(&denom)?.mul_scalar(gain * b as f32)
 }
 
-fn vfm_projected_cosine_loss(
-    op: &str,
-    student_feat: &Tensor,
-    adapter: &Conv2d,
-    target: &Tensor,
-    mask: &Tensor,
-    gain: f32,
-) -> Result<Tensor> {
-    let pred = forward_adapter_conv(adapter, student_feat).map_err(|e| match e {
-        folo_nn::Error::Core(ce) => ce,
-        other => invalid(format!("{op}: adapter forward failed: {other}")),
-    })?;
-    vfm_cosine_loss(&pred, target, mask, gain)
-}
-
-/// Apply the training-only `1×1` P5 projection `adapter` to `student_p5` and evaluate [`vfm_cosine_loss`].
-pub fn vfm_p5_cosine_loss(
-    student_p5: &Tensor,
-    adapter: &Conv2d,
-    target: &Tensor,
-    mask: &Tensor,
-    gain: f32,
-) -> Result<Tensor> {
-    vfm_projected_cosine_loss("vfm_p5_cosine_loss", student_p5, adapter, target, mask, gain)
-}
-/// Apply the training-only `1×1` P4 projection `adapter` to `student_p4` and evaluate [`vfm_cosine_loss`].
-pub fn vfm_p4_cosine_loss(
-    student_p4: &Tensor,
-    adapter: &Conv2d,
-    target: &Tensor,
-    mask: &Tensor,
-    gain: f32,
-) -> Result<Tensor> {
-    vfm_projected_cosine_loss("vfm_p4_cosine_loss", student_p4, adapter, target, mask, gain)
-}
-/// Apply the training-only `1×1` P3 projection `adapter` to `student_p3` and evaluate [`vfm_cosine_loss`].
-pub fn vfm_p3_cosine_loss(
-    student_p3: &Tensor,
-    adapter: &Conv2d,
-    target: &Tensor,
-    mask: &Tensor,
-    gain: f32,
-) -> Result<Tensor> {
-    vfm_projected_cosine_loss("vfm_p3_cosine_loss", student_p3, adapter, target, mask, gain)
-}
+crate::short_fns!(
+    fn vfm_projected_cosine_loss(op: &str, student_feat: &Tensor, adapter: &Conv2d, target: &Tensor, mask: &Tensor, gain: f32,) -> Result<Tensor> => { let pred = forward_adapter_conv(adapter, student_feat).map_err(|e| match e { folo_nn::Error::Core(ce) => ce, other => invalid(format!("{op}: adapter forward failed: {other}")), })?; vfm_cosine_loss(&pred, target, mask, gain) };
+    pub fn vfm_p5_cosine_loss(student_p5: &Tensor, adapter: &Conv2d, target: &Tensor, mask: &Tensor, gain: f32,) -> Result<Tensor> => vfm_projected_cosine_loss("vfm_p5_cosine_loss", student_p5, adapter, target, mask, gain) => "Apply the training-only `1×1` P5 projection `adapter` to `student_p5` and evaluate [`vfm_cosine_loss`].";
+    pub fn vfm_p4_cosine_loss(student_p4: &Tensor, adapter: &Conv2d, target: &Tensor, mask: &Tensor, gain: f32,) -> Result<Tensor> => vfm_projected_cosine_loss("vfm_p4_cosine_loss", student_p4, adapter, target, mask, gain) => "Apply the training-only `1×1` P4 projection `adapter` to `student_p4` and evaluate [`vfm_cosine_loss`].";
+    pub fn vfm_p3_cosine_loss(student_p3: &Tensor, adapter: &Conv2d, target: &Tensor, mask: &Tensor, gain: f32,) -> Result<Tensor> => vfm_projected_cosine_loss("vfm_p3_cosine_loss", student_p3, adapter, target, mask, gain) => "Apply the training-only `1×1` P3 projection `adapter` to `student_p3` and evaluate [`vfm_cosine_loss`].";
+);

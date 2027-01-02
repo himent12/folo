@@ -53,60 +53,19 @@ pub(crate) struct ConvView<'a> {
 }
 
 impl<'a> ConvView<'a> {
-    #[inline]
-    pub(crate) fn from_cba(c: &'a ConvBnAct) -> Self {
-        ConvView { conv: &c.conv, fused: c.bn.is_none(), act: c.act }
-    }
-
-    #[inline]
-    pub(crate) fn from_rep(r: &'a WsQARepConv3x3) -> Option<Self> {
-        r.fused.as_ref().map(|conv| ConvView { conv, fused: true, act: r.act })
-    }
+    crate::short_fns!(
+        #[inline] pub(crate) fn from_cba(c: &'a ConvBnAct) -> Self => ConvView { conv: &c.conv, fused: c.bn.is_none(), act: c.act };
+        #[inline] pub(crate) fn from_rep(r: &'a WsQARepConv3x3) -> Option<Self> => r.fused.as_ref().map(|conv| ConvView { conv, fused: true, act: r.act });
+    );
 }
 
-fn base_conv_able(view: ConvView<'_>, o: usize, c: usize, k: usize) -> bool {
-    let cfg = view.conv.config();
-    view.fused
-        && cfg.groups == 1
-        && cfg.dilation == 1
-        && matches!(view.act, Activation::Silu | Activation::Identity)
-        && view.conv.weight.dims() == [o, c, k, k]
-        && view.conv.bias.as_ref().is_none_or(|b| b.dims() == [o])
-}
-
-/// Whether `view`'s own static structure (fused, dense, undilated, SiLU/identity, matching weight/bias dims,
-/// supported by `QConv`) allows int8 execution, independent of dynamic spatial/residual shapes.
-pub(crate) fn static_int8_able_view(view: ConvView<'_>) -> bool {
-    let cfg = view.conv.config();
-    let (o, c, k) = (cfg.out_channels, cfg.in_channels, cfg.kernel);
-    base_conv_able(view, o, c, k) && folo_core::cpu::q8::QConv::supports((o, c, k), cfg.stride, cfg.padding)
-}
-
-/// Whether `conv`'s own static structure allows int8 execution.
-pub(crate) fn static_int8_able(conv: &ConvBnAct) -> bool {
-    static_int8_able_view(ConvView::from_cba(conv))
-}
-
-/// Whether a [`WsQARepConv3x3`]'s static structure (fused + `QConv`-supported) allows int8 execution.
-pub(crate) fn static_int8_able_rep(rep: &WsQARepConv3x3) -> bool {
-    ConvView::from_rep(rep).is_some_and(static_int8_able_view)
-}
-
-/// The output size of `view` on an `[n, c, h, w]` input when it runs on the int8 kernel; `None` when it runs
-/// in `f32`.
-pub(crate) fn int8_able_view(
-    view: ConvView<'_>,
-    [n, c, h, w]: [usize; 4],
-    res: Option<[usize; 4]>,
-) -> Option<(usize, usize)> {
-    let cfg = view.conv.config();
-    if cfg.in_channels != c || !static_int8_able_view(view) {
-        return None;
-    }
-    let (o, k) = (cfg.out_channels, cfg.kernel);
-    folo_core::cpu::q8::conv_size(n, c, o, h, w, k, cfg.stride, cfg.padding)
-        .filter(|&(oh, ow)| res.is_none_or(|r| r == [n, o, oh, ow]))
-}
+crate::short_fns!(
+    fn base_conv_able(view: ConvView<'_>, o: usize, c: usize, k: usize) -> bool => { let cfg = view.conv.config(); view.fused && cfg.groups == 1 && cfg.dilation == 1 && matches!(view.act, Activation::Silu | Activation::Identity) && view.conv.weight.dims() == [o, c, k, k] && view.conv.bias.as_ref().is_none_or(|b| b.dims() == [o]) };
+    pub(crate) fn static_int8_able_view(view: ConvView<'_>) -> bool => { let cfg = view.conv.config(); let (o, c, k) = (cfg.out_channels, cfg.in_channels, cfg.kernel); base_conv_able(view, o, c, k) && folo_core::cpu::q8::QConv::supports((o, c, k), cfg.stride, cfg.padding) } => "Whether `view`'s own static structure (fused, dense, undilated, SiLU/identity, matching weight/bias dims,\nsupported by `QConv`) allows int8 execution, independent of dynamic spatial/residual shapes.";
+    pub(crate) fn static_int8_able(conv: &ConvBnAct) -> bool => static_int8_able_view(ConvView::from_cba(conv)) => "Whether `conv`'s own static structure allows int8 execution.";
+    pub(crate) fn static_int8_able_rep(rep: &WsQARepConv3x3) -> bool => ConvView::from_rep(rep).is_some_and(static_int8_able_view) => "Whether a [`WsQARepConv3x3`]'s static structure (fused + `QConv`-supported) allows int8 execution.";
+    pub(crate) fn int8_able_view(view: ConvView<'_>, [n, c, h, w]: [usize; 4], res: Option<[usize; 4]>,) -> Option<(usize, usize)> => { let cfg = view.conv.config(); if cfg.in_channels != c || !static_int8_able_view(view) { return None; } let (o, k) = (cfg.out_channels, cfg.kernel); folo_core::cpu::q8::conv_size(n, c, o, h, w, k, cfg.stride, cfg.padding).filter(|&(oh, ow)| res.is_none_or(|r| r == [n, o, oh, ow])) } => "The output size of `view` on an `[n, c, h, w]` input when it runs on the int8 kernel; `None` when it runs\nin `f32`.";
+);
 
 /// The output size of `conv` on an `[n, c, h, w]` input when it runs on the int8 kernel; `None` when it runs in
 /// `f32` (the int8 executor dequantises its inputs, and the fake-quant reference keeps its `f32` weights). A conv
@@ -135,36 +94,18 @@ pub(crate) fn stem_int8_able(conv: &ConvBnAct, [n, c, h, w]: [usize; 4]) -> Opti
     fits.then(|| folo_core::cpu::q8::out_size(h, w, k, cfg.stride, cfg.padding)).flatten()
 }
 
-/// The output size of a `folo2` `SPD(2×2) + Conv(12 → c0, 1×1)` stem when it runs directly on `u8` pixels
-/// packed into 12-channel C4 (`[R_tl, G_tl, B_tl, R_tr, ...]`, `scale = 1/255, zero = 0`) via `QConv`.
-pub(crate) fn spd_stem_int8_able(conv: &ConvBnAct, [n, c, h, w]: [usize; 4]) -> Option<(usize, usize)> {
-    if n == 0 || c != 3 || h == 0 || w == 0 || !h.is_multiple_of(2) || !w.is_multiple_of(2) {
-        return None;
-    }
-    int8_able(conv, [n, 12, h / 2, w / 2], None)
-}
+crate::short_fns!(
+    pub(crate) fn spd_stem_int8_able(conv: &ConvBnAct, [n, c, h, w]: [usize; 4]) -> Option<(usize, usize)> => { if n == 0 || c != 3 || h == 0 || w == 0 || !h.is_multiple_of(2) || !w.is_multiple_of(2) { return None; } int8_able(conv, [n, 12, h / 2, w / 2], None) } => "The output size of a `folo2` `SPD(2×2) + Conv(12 → c0, 1×1)` stem when it runs directly on `u8` pixels\npacked into 12-channel C4 (`[R_tl, G_tl, B_tl, R_tr, ...]`, `scale = 1/255, zero = 0`) via `QConv`.";
+);
 
 /// The `.folo` metadata key that holds a model's [`Calibration`] (JSON), written by `folo quantize`.
 pub const META_KEY: &str = "folo.quant";
 
 impl Calibration {
-    /// The calibration a file's metadata holds ([`META_KEY`]), if any. Rejects unsupported future schema
-    /// versions cleanly while remaining backward-compatible with `version: 1` checkpoints.
-    pub fn from_metadata(meta: &Metadata) -> Result<Option<Calibration>> {
-        let Some(s) = meta.extra.get(META_KEY) else { return Ok(None) };
-        let cal: Calibration = serde_json::from_str(s)
-            .map_err(|e| Error::Metadata(format!("`{META_KEY}` is not a calibration: {e}")))?;
-        cal.check_version()?;
-        Ok(Some(cal))
-    }
-
-    /// Store this calibration in `meta` ([`META_KEY`]).
-    pub fn store(&self, meta: &mut Metadata) -> Result<()> {
-        self.check_version()?;
-        let s = serde_json::to_string(self).map_err(|e| Error::Metadata(e.to_string()))?;
-        meta.extra.insert(META_KEY.to_string(), s);
-        Ok(())
-    }
+    crate::short_fns!(
+        pub fn from_metadata(meta: &Metadata) -> Result<Option<Calibration>> => { let Some(s) = meta.extra.get(META_KEY) else { return Ok(None) }; let cal: Calibration = serde_json::from_str(s).map_err(|e| Error::Metadata(format!("`{META_KEY}` is not a calibration: {e}")))?; cal.check_version()?; Ok(Some(cal)) } => "The calibration a file's metadata holds ([`META_KEY`]), if any. Rejects unsupported future schema\nversions cleanly while remaining backward-compatible with `version: 1` checkpoints.";
+        pub fn store(&self, meta: &mut Metadata) -> Result<()> => { self.check_version()?; let s = serde_json::to_string(self).map_err(|e| Error::Metadata(e.to_string()))?; meta.extra.insert(META_KEY.to_string(), s); Ok(()) } => "Store this calibration in `meta` ([`META_KEY`]).";
+    );
 }
 
 /// Fold `orig[oc, ch0..ch0 + pg.len(), :] * pg[ic].scale` and quantise per output channel (`s8`), returning
@@ -204,20 +145,8 @@ pub fn fingerprint_module(module: &dyn Module) -> Result<String> {
     Ok(format!("{:016x}", h.finish()))
 }
 
-/// A fingerprint of a FOLO v1 model's tensors (names, shapes, dtypes and bits; FNV-1a, 64 bits, hex): a
-/// calibration records the one of the weights it was measured on, and [`FoloModel::set_int8`] refuses other
-/// weights.
-pub fn fingerprint(model: &FoloModel) -> Result<String> {
-    fingerprint_module(model)
-}
-
-/// A fingerprint of a FOLO v2 model's tensors ([`FoloV2Model::set_int8`] verifies this against
-/// [`Calibration::weights`]).
-pub fn fingerprint_v2(model: &FoloV2Model) -> Result<String> {
-    fingerprint_module(model)
-}
-
-/// A fingerprint of a unified [`Detector`]'s tensors (`folo-*` or `folo2-*`).
-pub fn fingerprint_detector(model: &Detector) -> Result<String> {
-    fingerprint_module(model)
-}
+crate::short_fns!(
+    pub fn fingerprint(model: &FoloModel) -> Result<String> => fingerprint_module(model) => "A fingerprint of a FOLO v1 model's tensors (names, shapes, dtypes and bits; FNV-1a, 64 bits, hex): a\ncalibration records the one of the weights it was measured on, and [`FoloModel::set_int8`] refuses other\nweights.";
+    pub fn fingerprint_v2(model: &FoloV2Model) -> Result<String> => fingerprint_module(model) => "A fingerprint of a FOLO v2 model's tensors ([`FoloV2Model::set_int8`] verifies this against\n[`Calibration::weights`]).";
+    pub fn fingerprint_detector(model: &Detector) -> Result<String> => fingerprint_module(model) => "A fingerprint of a unified [`Detector`]'s tensors (`folo-*` or `folo2-*`).";
+);

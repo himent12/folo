@@ -91,12 +91,9 @@ impl ModelStats {
         self.scaled_residual(c8, h);
     }
 
-    /// `x + gamma ⊙ delta` on a `c × h × h` map: `gamma`, and `F32` operands and results with their gradients.
-    fn scaled_residual(&mut self, c: usize, h: usize) {
-        self.add_params(0, c as u64, c as u64, 0);
-        let f32_map = mul(mul3(c as u64, h as u64, h as u64), 4);
-        self.add_act(mul(f32_map, 4), mul(f32_map, 2), f32_map);
-    }
+    crate::short_fns!(
+        fn scaled_residual(&mut self, c: usize, h: usize) => { self.add_params(0, c as u64, c as u64, 0); let f32_map = mul(mul3(c as u64, h as u64, h as u64), 4); self.add_act(mul(f32_map, 4), mul(f32_map, 2), f32_map); } => "`x + gamma ⊙ delta` on a `c × h × h` map: `gamma`, and `F32` operands and results with their gradients.";
+    );
 
     pub(super) fn convnext_backbone(
         &mut self,
@@ -123,13 +120,9 @@ impl ModelStats {
         }
     }
 
-    /// LayerNorm parameters, and the `F32` tokens and the NCHW copy on either side of it.
-    fn layer_norm_tokens(&mut self, c: usize, h: usize) {
-        self.add_params(0, mul(c as u64, 2), c as u64, 0);
-        let elems = mul3(c as u64, h as u64, h as u64);
-        let f32_tok = mul(elems, 4);
-        self.add_act(add(mul(f32_tok, 3), mul(elems, self.elem())), mul(f32_tok, 2), f32_tok);
-    }
+    crate::short_fns!(
+        fn layer_norm_tokens(&mut self, c: usize, h: usize) => { self.add_params(0, mul(c as u64, 2), c as u64, 0); let elems = mul3(c as u64, h as u64, h as u64); let f32_tok = mul(elems, 4); self.add_act(add(mul(f32_tok, 3), mul(elems, self.elem())), mul(f32_tok, 2), f32_tok); } => "LayerNorm parameters, and the `F32` tokens and the NCHW copy on either side of it.";
+    );
 
     /// One ConvNeXt block. With checkpointing only the first block of a stage counts in `full`: it stands for the
     /// block that is recomputed at any one time, and the others keep their `F32` input.

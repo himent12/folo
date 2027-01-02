@@ -12,36 +12,13 @@ use super::super::tests::{
 use super::super::*;
 use crate::test_util::f32v;
 
-fn two_cls(n: usize, seed: u64, val: f32) -> TrainData {
-    synthetic_data(n, &["circle", "square"], seed, val)
-}
-
-fn each_bn(det: &crate::model::Detector, mut f: impl FnMut(&str, &BatchNorm2d)) {
-    det.for_each_module(&mut |name, m| {
-        if let Some(bn) = (m as &dyn std::any::Any).downcast_ref::<BatchNorm2d>() {
-            f(name, bn);
-        }
-    });
-}
-
-fn detector_param_bytes(det: &crate::model::Detector) -> Vec<(String, Vec<u8>)> {
-    det.named_parameters()
-        .into_iter()
-        .map(|(n, t)| (n, t.to_cpu_storage().unwrap().as_bytes().to_vec()))
-        .collect()
-}
-
-fn trainer_with_weights(cfg: TrainConfig, data: TrainData, ckpt: &std::path::Path) -> Trainer {
-    Trainer::new(cfg, data, TrainOptions { weights: Some(ckpt.to_path_buf()), ..Default::default() }).unwrap()
-}
-
-fn tiny_v2_cfg() -> TrainConfig {
-    let mut cfg = TrainConfig::for_arch("folo2-n");
-    (cfg.epochs, cfg.batch, cfg.nbs, cfg.imgsz, cfg.device, cfg.workers, cfg.warmup_epochs) =
-        (1, 2, 2, 64, "cpu".into(), 0, 0.0);
-    cfg.augment = folo_data::AugmentConfig::none();
-    cfg
-}
+crate::short_fns!(
+    fn two_cls(n: usize, seed: u64, val: f32) -> TrainData => synthetic_data(n, &["circle", "square"], seed, val);
+    fn each_bn(det: &crate::model::Detector, mut f: impl FnMut(&str, &BatchNorm2d)) => { det.for_each_module(&mut |name, m| { if let Some(bn) = (m as &dyn std::any::Any).downcast_ref::<BatchNorm2d>() { f(name, bn); } }); };
+    fn detector_param_bytes(det: &crate::model::Detector) -> Vec<(String, Vec<u8>)> => det.named_parameters().into_iter().map(|(n, t)| (n, t.to_cpu_storage().unwrap().as_bytes().to_vec())).collect();
+    fn trainer_with_weights(cfg: TrainConfig, data: TrainData, ckpt: &std::path::Path) -> Trainer => Trainer::new(cfg, data, TrainOptions { weights: Some(ckpt.to_path_buf()), ..Default::default() }).unwrap();
+    fn tiny_v2_cfg() -> TrainConfig => { let mut cfg = TrainConfig::for_arch("folo2-n"); (cfg.epochs, cfg.batch, cfg.nbs, cfg.imgsz, cfg.device, cfg.workers, cfg.warmup_epochs) = (1, 2, 2, 64, "cpu".into(), 0, 0.0); cfg.augment = folo_data::AugmentConfig::none(); cfg };
+);
 
 #[test]
 fn setup_errors_precede_partial_transfer_errors() {
@@ -597,35 +574,12 @@ fn ema_bn_recalibrate_updates_stats_preserves_weights_and_guards_nonfinite() {
 
 type EventBuf = Arc<std::sync::Mutex<Vec<folo_api::RunEvent>>>;
 
-fn bn_running_bytes(det: &crate::model::Detector, prefix: &str) -> Vec<(String, Vec<u8>)> {
-    snap_bytes(det, prefix)
-        .into_iter()
-        .filter(|(n, _)| n.ends_with(".running_mean") || n.ends_with(".running_var"))
-        .collect()
-}
-
-fn train_recalibrated(mut cfg: TrainConfig, data: TrainData) -> (Trainer, EventBuf) {
-    cfg.ema_bn_recalibrate_batches = 2;
-    let epochs = cfg.epochs;
-    let (events, sink) = collect_events();
-    let mut t = Trainer::new(cfg, data, TrainOptions { events: Some(sink), ..Default::default() }).unwrap();
-    assert_eq!(t.run().unwrap().epochs_completed, epochs);
-    (t, events)
-}
-
-fn compare_recalibration(cfg: TrainConfig, data: &TrainData) -> (Trainer, Trainer, EventBuf) {
-    let mut baseline = new_tr(cfg.clone(), data.clone());
-    assert_eq!(baseline.run().unwrap().epochs_completed, cfg.epochs);
-    let (recal, events) = train_recalibrated(cfg, data.clone());
-    assert_eq!(snap_bytes(recal.detector(), ""), snap_bytes(baseline.detector(), ""));
-    (baseline, recal, events)
-}
-
-fn closed_mosaic(epochs: u32, freeze: bool) -> TrainConfig {
-    let mut augment = folo_data::AugmentConfig::none();
-    (augment.mosaic, augment.close_mosaic) = (1.0, epochs / 2);
-    TrainConfig { epochs, bn_freeze_close_mosaic: freeze, augment, ..small_cfg(OptimizerChoice::Musgd) }
-}
+crate::short_fns!(
+    fn bn_running_bytes(det: &crate::model::Detector, prefix: &str) -> Vec<(String, Vec<u8>)> => snap_bytes(det, prefix).into_iter().filter(|(n, _)| n.ends_with(".running_mean") || n.ends_with(".running_var")).collect();
+    fn train_recalibrated(mut cfg: TrainConfig, data: TrainData) -> (Trainer, EventBuf) => { cfg.ema_bn_recalibrate_batches = 2; let epochs = cfg.epochs; let (events, sink) = collect_events(); let mut t = Trainer::new(cfg, data, TrainOptions { events: Some(sink), ..Default::default() }).unwrap(); assert_eq!(t.run().unwrap().epochs_completed, epochs); (t, events) };
+    fn compare_recalibration(cfg: TrainConfig, data: &TrainData) -> (Trainer, Trainer, EventBuf) => { let mut baseline = new_tr(cfg.clone(), data.clone()); assert_eq!(baseline.run().unwrap().epochs_completed, cfg.epochs); let (recal, events) = train_recalibrated(cfg, data.clone()); assert_eq!(snap_bytes(recal.detector(), ""), snap_bytes(baseline.detector(), "")); (baseline, recal, events) };
+    fn closed_mosaic(epochs: u32, freeze: bool) -> TrainConfig => { let mut augment = folo_data::AugmentConfig::none(); (augment.mosaic, augment.close_mosaic) = (1.0, epochs / 2); TrainConfig { epochs, bn_freeze_close_mosaic: freeze, augment, ..small_cfg(OptimizerChoice::Musgd) } };
+);
 
 #[track_caller]
 fn assert_info_log(events: &EventBuf, must_contain: &[&str], must_not_contain: Option<&str>) {
@@ -648,15 +602,9 @@ fn assert_info_log(events: &EventBuf, must_contain: &[&str], must_not_contain: O
     }
 }
 
-#[track_caller]
-fn assert_skipped(events: EventBuf, epochs: impl IntoIterator<Item = u32>) {
-    for ep in epochs {
-        let want = format!(
-            "epoch {ep}: skipped EMA BatchNorm recalibration because bn_freeze_close_mosaic froze BatchNorm running statistics"
-        );
-        assert_info_log(&events, &[&want], Some("recalibrated"));
-    }
-}
+crate::short_fns!(
+    #[track_caller] fn assert_skipped(events: EventBuf, epochs: impl IntoIterator<Item = u32>) => for ep in epochs { let want = format!("epoch {ep}: skipped EMA BatchNorm recalibration because bn_freeze_close_mosaic froze BatchNorm running statistics"); assert_info_log(&events, &[&want], Some("recalibrated")); };
+);
 
 #[test]
 fn ema_bn_recalibrate_interactions_with_freeze_flags() {

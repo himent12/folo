@@ -19,47 +19,11 @@ impl Predictor {
         pub fn predict_batch_adaptive_pyramid(&self, imgs: &[Image], sides: [u32; 4]) -> Result<(Vec<Prediction>, Vec<bool>)> => { let (images, extra) = self.predict_views(imgs, ViewSet::adaptive_pyramid(sides)?)?; Ok((images, extra.into_iter().map(|slot| slot.is_some()).collect())) } => "Return predictions and fourth-pass decisions, both in input order. Each decision depends only on the first two views of that image.";
         pub fn predict_adaptive_pair(&self, img: &Image, sides: [u32; 4]) -> Result<(Prediction, u32)> => { let (mut output, mut sizes) = self.predict_batch_adaptive_pair(std::slice::from_ref(img), sides)?; Ok((output.pop().expect("one image"), sizes.pop().expect("one size"))) } => "Evaluate the smallest square first and choose exactly one more scale per image. Supply four strictly increasing sides. Positions two and four are mirrored. Returns the chosen second side in pixels.";
         pub fn predict_batch_adaptive_pair(&self, imgs: &[Image], sides: [u32; 4]) -> Result<(Vec<Prediction>, Vec<u32>)> => { let (predictions, extra) = self.predict_views(imgs, ViewSet::adaptive_pair(sides)?)?; let chosen = extra.into_iter().map(|s| sides[s.expect("one follow-up view")]).collect(); Ok((predictions, chosen)) } => "Like [Self::predict_adaptive_pair] with predictions and chosen sizes in input order, including when different images use different scales.";
+        fn view_nms_override(&self) -> Result<(NmsConfig, NmsConfig, NmsOverride)> => { let final_nms = self.nms_config(None)?; let view_nms = ViewPair::view_nms(&final_nms); let ov = NmsOverride { conf: Some(ConfOverride { conf: view_nms.conf, conf_inclusive: view_nms.conf_inclusive, per_class_conf: view_nms.per_class_conf.clone(), }), max_det: Some(view_nms.max_det), }; Ok((final_nms, view_nms, ov)) };
+        fn set_shared_timing(preds: &mut [Prediction], timing: [f64; 3]) => { let t = Timing::new(timing[0], timing[1], timing[2]); preds.iter_mut().for_each(|p| p.timing = t); };
+        fn timed_pass(timing: &mut [f64; 3], inv_n: f64, run: impl FnOnce() -> Result<Vec<Prediction>>,) -> Result<Vec<Prediction>> => { let start = Instant::now(); let out = run()?; add_preds_timing(timing, &out, ms(start) * inv_n); Ok(out) };
+        fn timed_pair(timing: &mut [f64; 3], inv_n: f64, mut run: impl FnMut(bool) -> Result<Vec<Prediction>>,) -> Result<(Vec<Prediction>, Vec<Prediction>)> => { let orig = Self::timed_pass(timing, inv_n, || run(false))?; let flip = Self::timed_pass(timing, inv_n, || run(true))?; Ok((orig, flip)) };
     );
-
-    fn view_nms_override(&self) -> Result<(NmsConfig, NmsConfig, NmsOverride)> {
-        let final_nms = self.nms_config(None)?;
-        let view_nms = ViewPair::view_nms(&final_nms);
-        let ov = NmsOverride {
-            conf: Some(ConfOverride {
-                conf: view_nms.conf,
-                conf_inclusive: view_nms.conf_inclusive,
-                per_class_conf: view_nms.per_class_conf.clone(),
-            }),
-            max_det: Some(view_nms.max_det),
-        };
-        Ok((final_nms, view_nms, ov))
-    }
-
-    fn set_shared_timing(preds: &mut [Prediction], timing: [f64; 3]) {
-        let t = Timing::new(timing[0], timing[1], timing[2]);
-        preds.iter_mut().for_each(|p| p.timing = t);
-    }
-
-    fn timed_pass(
-        timing: &mut [f64; 3],
-        inv_n: f64,
-        run: impl FnOnce() -> Result<Vec<Prediction>>,
-    ) -> Result<Vec<Prediction>> {
-        let start = Instant::now();
-        let out = run()?;
-        add_preds_timing(timing, &out, ms(start) * inv_n);
-        Ok(out)
-    }
-
-    fn timed_pair(
-        timing: &mut [f64; 3],
-        inv_n: f64,
-        mut run: impl FnMut(bool) -> Result<Vec<Prediction>>,
-    ) -> Result<(Vec<Prediction>, Vec<Prediction>)> {
-        let orig = Self::timed_pass(timing, inv_n, || run(false))?;
-        let flip = Self::timed_pass(timing, inv_n, || run(true))?;
-        Ok((orig, flip))
-    }
 
     pub(super) fn run_chunks_hflip(
         &self,
@@ -241,17 +205,10 @@ mod tests {
     use super::*;
     use crate::model::ModelConfig;
 
-    fn synth_img((w, h): (u32, u32)) -> Image {
-        Image::from_raw(w, h, (0..w * h * 3).map(|i| (i * 37 + i / 7) as u8).collect()).unwrap()
-    }
-
-    fn test_pred(dev: folo_core::Device) -> Predictor {
-        let mut model =
-            FoloModel::new(ModelConfig::new("n", 2).unwrap()).unwrap().fused_eval_clone().unwrap();
-        model.to_device(dev).unwrap();
-        Predictor::new(model, PredictConfig { imgsz: 64, conf: 0., max_det: 128, ..Default::default() })
-            .unwrap()
-    }
+    crate::short_fns!(
+        fn synth_img((w, h): (u32, u32)) -> Image => Image::from_raw(w, h, (0..w * h * 3).map(|i| (i * 37 + i / 7) as u8).collect()).unwrap();
+        fn test_pred(dev: folo_core::Device) -> Predictor => { let mut model = FoloModel::new(ModelConfig::new("n", 2).unwrap()).unwrap().fused_eval_clone().unwrap(); model.to_device(dev).unwrap(); Predictor::new(model, PredictConfig { imgsz: 64, conf: 0., max_det: 128, ..Default::default() }).unwrap() };
+    );
 
     #[test]
     fn resident_pair_matches_separate_uploads_with_odd_padding() {

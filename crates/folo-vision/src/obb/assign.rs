@@ -19,20 +19,10 @@ struct Inside {
 }
 
 impl Inside {
-    /// `b` with every side widened to at least `min_side`, so small objects still contain anchors.
-    fn new(b: &ObbBox, min_side: f32) -> (Self, Xyxy) {
-        let wide = ObbBox { w: b.w.max(min_side), h: b.h.max(min_side), ..*b };
-        let (s, c) = (b.angle as f64).sin_cos();
-        let half = [0.5 * wide.w as f64, 0.5 * wide.h as f64];
-        (Inside { center: [b.cx as f64, b.cy as f64], dir: [c, s], half }, Xyxy::from_array(wide.aabb()))
-    }
-
-    #[inline]
-    fn contains(&self, [x, y]: [f32; 2], eps: f64) -> bool {
-        let (dx, dy) = (x as f64 - self.center[0], y as f64 - self.center[1]);
-        let [c, s] = self.dir;
-        self.half[0] - (dx * c + dy * s).abs() > eps && self.half[1] - (dy * c - dx * s).abs() > eps
-    }
+    crate::short_fns!(
+        fn new(b: &ObbBox, min_side: f32) -> (Self, Xyxy) => { let wide = ObbBox { w: b.w.max(min_side), h: b.h.max(min_side), ..*b }; let (s, c) = (b.angle as f64).sin_cos(); let half = [0.5 * wide.w as f64, 0.5 * wide.h as f64]; (Inside { center: [b.cx as f64, b.cy as f64], dir: [c, s], half }, Xyxy::from_array(wide.aabb())) } => "`b` with every side widened to at least `min_side`, so small objects still contain anchors.";
+        #[inline] fn contains(&self, [x, y]: [f32; 2], eps: f64) -> bool => { let (dx, dy) = (x as f64 - self.center[0], y as f64 - self.center[1]); let [c, s] = self.dir; self.half[0] - (dx * c + dy * s).abs() > eps && self.half[1] - (dy * c - dx * s).abs() > eps };
+    );
 }
 
 /// The positives of image `b`: the task-aligned assigner of the detection loss (docs/MODEL.md §7.3) with an

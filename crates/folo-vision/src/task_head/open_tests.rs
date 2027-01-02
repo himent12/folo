@@ -20,11 +20,9 @@ use crate::segment::FoloSegmentModel;
 use crate::semseg::FoloSemSegModel;
 use crate::test_util::f32v;
 
-/// Name, bits and gradient flag of every tensor.
-fn tensors(m: &dyn Module) -> Vec<(String, Vec<u32>, bool)> {
-    let bits = |t: &Tensor| f32v(t).into_iter().map(f32::to_bits).collect();
-    m.named_tensors().into_iter().map(|t| (t.name, bits(&t.tensor), t.tensor.requires_grad())).collect()
-}
+crate::short_fns!(
+    fn tensors(m: &dyn Module) -> Vec<(String, Vec<u32>, bool)> => { let bits = |t: &Tensor| f32v(t).into_iter().map(f32::to_bits).collect(); m.named_tensors().into_iter().map(|t| (t.name, bits(&t.tensor), t.tensor.requires_grad())).collect() } => "Name, bits and gradient flag of every tensor.";
+);
 
 /// Adds a little to every value, also to a bias of 0 and a scale of 1: a tensor that a load skips then differs.
 fn move_all(m: &dyn Module, seed: u64) {
@@ -99,70 +97,43 @@ impl<M: Module> Task<M> {
 }
 
 #[test]
-fn an_opened_segmentation_model_is_the_saved_one() {
-    let new = |c: &ModelConfig| FoloSegmentModel::new(c, &mut Rng::seed(6)).unwrap();
-    task!(FoloSegmentModel, new, |m, x| {
+fn an_opened_task_model_is_the_saved_one() {
+    let seg = |c: &ModelConfig| FoloSegmentModel::new(c, &mut Rng::seed(6)).unwrap();
+    task!(FoloSegmentModel, seg, |m, x| {
         let y = m.forward(x).unwrap();
         vec![y.detect.head.box_raw, y.detect.head.cls_raw, y.coef_raw, y.protos]
     })
     .check();
-}
-
-#[test]
-fn an_opened_pose_model_is_the_saved_one() {
-    let new = |c: &ModelConfig| FoloPoseModel::new(c, KeypointLayout::coco(), &mut Rng::seed(6)).unwrap();
-    task!(FoloPoseModel, new, |m, x| {
+    let pose = |c: &ModelConfig| FoloPoseModel::new(c, KeypointLayout::coco(), &mut Rng::seed(6)).unwrap();
+    task!(FoloPoseModel, pose, |m, x| {
         let y = m.forward(x).unwrap();
         vec![y.detect.head.box_raw, y.detect.head.cls_raw, y.kpt_raw]
     })
     .check();
-}
-
-#[test]
-fn an_opened_semantic_segmentation_model_is_the_saved_one() {
-    let new = |c: &ModelConfig| FoloSemSegModel::new(c, &mut Rng::seed(6)).unwrap();
-    task!(FoloSemSegModel, new, |m, x| vec![m.forward(x).unwrap()]).check();
-}
-
-fn depth(c: &ModelConfig) -> FoloDepthModel {
-    FoloDepthModel::new(c, DepthRange { min_depth: 0.5, max_depth: 12.0 }, &mut Rng::seed(6)).unwrap()
-}
-
-#[test]
-fn an_opened_depth_model_is_the_saved_one() {
+    let semseg = |c: &ModelConfig| FoloSemSegModel::new(c, &mut Rng::seed(6)).unwrap();
+    task!(FoloSemSegModel, semseg, |m, x| vec![m.forward(x).unwrap()]).check();
     task!(FoloDepthModel, depth, |m, x| vec![m.forward(x).unwrap()]).check();
-}
-
-#[test]
-fn an_opened_classifier_is_the_saved_one() {
-    let new = |c: &ModelConfig| FoloClassifier::new(c).unwrap();
-    task!(FoloClassifier, new, |m, x| vec![m.forward(x).unwrap()]).check();
-}
-
-#[test]
-fn an_opened_obb_model_is_the_saved_one() {
+    let cls = |c: &ModelConfig| FoloClassifier::new(c).unwrap();
+    task!(FoloClassifier, cls, |m, x| vec![m.forward(x).unwrap()]).check();
     // Oriented boxes do not support the IoU head of the shared v2 config.
-    let new = |c: &ModelConfig| {
+    let obb = |c: &ModelConfig| {
         let c = if c.is_v2() { ModelConfig::new_v2("n", 2).unwrap() } else { c.clone() };
         FoloObbModel::new(&c).unwrap()
     };
-    task!(FoloObbModel, new, |m, x| {
+    task!(FoloObbModel, obb, |m, x| {
         let y = m.forward(x).unwrap().main;
         vec![y.box_raw, y.cls_raw, y.angle_raw]
     })
     .check();
 }
 
-/// Whether the convolutions of the head are all zero.
-fn head_is_zero(det: &Detector) -> bool {
-    let mut weights = det.named_tensors();
-    weights.retain(|t| t.name.starts_with("head.") && t.name.ends_with("conv.weight"));
-    assert!(!weights.is_empty());
-    weights.iter().all(|t| f32v(&t.tensor).iter().all(|&v| v == 0.0))
-}
+crate::short_fns!(
+    fn depth(c: &ModelConfig) -> FoloDepthModel => FoloDepthModel::new(c, DepthRange { min_depth: 0.5, max_depth: 12.0 }, &mut Rng::seed(6)).unwrap();
+    fn head_is_zero(det: &Detector) -> bool => { let mut weights = det.named_tensors(); weights.retain(|t| t.name.starts_with("head.") && t.name.ends_with("conv.weight")); assert!(!weights.is_empty()); weights.iter().all(|t| f32v(&t.tensor).iter().all(|&v| v == 0.0)) } => "Whether the convolutions of the head are all zero.";
+);
 
 #[test]
-fn only_training_draws_the_weights_of_the_detector() {
+fn only_training_draws_the_weights_of_the_detector_and_refused_settings_draw_nothing() {
     let dir = TestDir::new("task-open-purpose");
     let path = dir.join("depth.folo");
     for cfg in configs(2) {
@@ -181,10 +152,6 @@ fn only_training_draws_the_weights_of_the_detector() {
             assert_eq!(head_is_zero(model.detector()), zero);
         }
     }
-}
-
-#[test]
-fn refused_settings_draw_nothing() {
     let (mut rng, start) = (Rng::seed(3), Rng::seed(3));
     let head = ClassifyHeadConfig { dropout: 1.0, ..Default::default() };
     for cfg in configs(2) {

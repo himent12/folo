@@ -57,17 +57,9 @@ struct Hit {
 }
 
 impl TieFreeDets {
-    fn new(sorted: &[PreDet]) -> Self {
-        let mut out = Self::default();
-        for d in sorted {
-            if d.tp == 0 {
-                out.misses.push(d.img);
-            } else {
-                out.hits.push(Hit { img: d.img, misses: out.misses.len() as u32, tp: d.tp });
-            }
-        }
-        out
-    }
+    crate::short_fns!(
+        fn new(sorted: &[PreDet]) -> Self => { let mut out = Self::default(); for d in sorted { if d.tp == 0 { out.misses.push(d.img); } else { out.hits.push(Hit { img: d.img, misses: out.misses.len() as u32, tp: d.tp }); } } out };
+    );
 }
 
 /// Per-class detection layout for bootstrap resampling.
@@ -109,16 +101,9 @@ fn single_score(sorted: &[PreDet], n: usize) -> ClassDets {
     ClassDets::SingleScore { images, hits }
 }
 
-/// Turn bucket lengths into their starting offsets and return the total number of entries.
-fn bucket_starts(counts: &mut [u32]) -> u32 {
-    let mut total = 0;
-    for count in counts {
-        let len = *count;
-        *count = total;
-        total += len;
-    }
-    total
-}
+crate::short_fns!(
+    fn bucket_starts(counts: &mut [u32]) -> u32 => { let mut total = 0; for count in counts { let len = *count; *count = total; total += len; } total } => "Turn bucket lengths into their starting offsets and return the total number of entries.";
+);
 
 /// A score's position in the descending list of distinct scores is fixed across all resamples.
 struct TiedDets {
@@ -137,19 +122,9 @@ struct Ranks {
 }
 
 impl Ranks {
-    /// The weight above each rank in every resample; returns the weight of all ranks.
-    fn starts(&self, mult: &[Lanes], out: &mut Vec<Lanes>) -> Lanes {
-        let (mut total, mut from) = ([0; LANES], 0);
-        out.clear();
-        for &end in &self.ends {
-            out.push(total);
-            for &img in &self.images[from..end as usize] {
-                add(&mut total, &mult[img as usize]);
-            }
-            from = end as usize;
-        }
-        total
-    }
+    crate::short_fns!(
+        fn starts(&self, mult: &[Lanes], out: &mut Vec<Lanes>) -> Lanes => { let (mut total, mut from) = ([0; LANES], 0); out.clear(); for &end in &self.ends { out.push(total); for &img in &self.images[from..end as usize] { add(&mut total, &mult[img as usize]); } from = end as usize; } total } => "The weight above each rank in every resample; returns the weight of all ranks.";
+    );
 }
 
 impl TiedDets {
@@ -310,47 +285,31 @@ fn precompute_image(p: &Prepared, thresholds: &[f64; NUM_IOU_THRESHOLDS], sc: &m
     ImagePre { gts, dets }
 }
 
-/// A hit of one resample, in descending score order.
-#[derive(Clone, Copy, Default)]
-struct Drawn {
-    tp: u16,
-    /// How often the resample drew it.
-    weight: u32,
-    /// The weight of every detection down to it, itself included.
-    seen: u32,
-}
+crate::pub_structs! {
+    /// A hit of one resample, in descending score order.
+    #[derive(Clone, Copy, Default)]
+    struct Drawn {
+        tp: u16,
+        weight: u32 => "How often the resample drew it.",
+        seen: u32 => "The weight of every detection down to it, itself included.",
+    }
 
-/// Reusable per-worker scratch for [`class_aps`].
-#[derive(Default)]
-struct ResampleScratch {
-    /// Per hit of a tie-free class, its weight and the weight down to it in every resample.
-    rows: Vec<(Lanes, Lanes)>,
-    drawn: Vec<Drawn>,
-    /// The next free position of every rank, among all detections and among the hits.
-    next: Vec<Lanes>,
-    next_hit: Vec<Lanes>,
-    reach: Vec<u8>,
-}
-
-#[inline]
-fn add(a: &mut Lanes, b: &Lanes) {
-    for (a, b) in a.iter_mut().zip(b) {
-        *a += b;
+    /// Reusable per-worker scratch for [`class_aps`].
+    #[derive(Default)]
+    struct ResampleScratch {
+        rows: Vec<(Lanes, Lanes)> => "Per hit of a tie-free class, its weight and the weight down to it in every resample.",
+        drawn: Vec<Drawn>,
+        next: Vec<Lanes> => "The next free position of every rank, among all detections and among the hits.",
+        next_hit: Vec<Lanes>,
+        reach: Vec<u8>,
     }
 }
 
-/// `weight` at every IoU threshold `tp` is right at, 0 at the others.
-#[inline]
-fn weights(tp: u16, weight: u32) -> [i32; NUM_IOU_THRESHOLDS] {
-    const BIT: [u32; NUM_IOU_THRESHOLDS] = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512];
-    std::array::from_fn(|t| if tp as u32 & BIT[t] != 0 { weight as i32 } else { 0 })
-}
-
-/// The larger of two precisions (never NaN), in the form that compiles to one vector instruction.
-#[inline]
-fn larger(a: f64, b: f64) -> f64 {
-    if a > b { a } else { b }
-}
+crate::short_fns!(
+    #[inline] fn add(a: &mut Lanes, b: &Lanes) => for (a, b) in a.iter_mut().zip(b) { *a += b; };
+    #[inline] fn weights(tp: u16, weight: u32) -> [i32; NUM_IOU_THRESHOLDS] => { const BIT: [u32; NUM_IOU_THRESHOLDS] = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]; std::array::from_fn(|t| if tp as u32 & BIT[t] != 0 { weight as i32 } else { 0 }) } => "`weight` at every IoU threshold `tp` is right at, 0 at the others.";
+    #[inline] fn larger(a: f64, b: f64) -> f64 => if a > b { a } else { b } => "The larger of two precisions (never NaN), in the form that compiles to one vector instruction.";
+);
 
 /// `AP@0.5:0.95` of one resample's hits, every IoU threshold at once.
 ///

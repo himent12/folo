@@ -153,34 +153,10 @@ struct Cluster {
 }
 
 impl Cluster {
-    fn new(first: &Weighted) -> Self {
-        let mut cluster = Self {
-            class: first.det.class,
-            bbox: first.det.bbox,
-            edges: [0.0; 4],
-            mass: 0.0,
-            weight: 0.0,
-            models: Vec::new(),
-            found_by: 0.0,
-        };
-        cluster.add(first);
-        cluster
-    }
-
-    fn add(&mut self, b: &Weighted) {
-        let mass = b.mass();
-        self.mass += mass;
-        self.weight += b.weight;
-        for (sum, edge) in self.edges.iter_mut().zip(b.det.bbox.to_array()) {
-            *sum += mass * f64::from(edge);
-        }
-        let [x1, y1, x2, y2] = self.edges.map(|sum| (sum / self.mass) as f32);
-        self.bbox = Xyxy::new(x1, y1, x2, y2);
-        if !self.models.contains(&b.model) {
-            self.models.push(b.model);
-            self.found_by += b.weight;
-        }
-    }
+    crate::short_fns!(
+        fn new(first: &Weighted) -> Self => { let mut cluster = Self { class: first.det.class, bbox: first.det.bbox, edges: [0.0; 4], mass: 0.0, weight: 0.0, models: Vec::new(), found_by: 0.0, }; cluster.add(first); cluster };
+        fn add(&mut self, b: &Weighted) => { let mass = b.mass(); self.mass += mass; self.weight += b.weight; for (sum, edge) in self.edges.iter_mut().zip(b.det.bbox.to_array()) { *sum += mass * f64::from(edge); } let [x1, y1, x2, y2] = self.edges.map(|sum| (sum / self.mass) as f32); self.bbox = Xyxy::new(x1, y1, x2, y2); if !self.models.contains(&b.model) { self.models.push(b.model); self.found_by += b.weight; } };
+    );
 }
 
 /// Weighted Boxes Fusion: from the heaviest box down, each joins the cluster whose average it overlaps most, or

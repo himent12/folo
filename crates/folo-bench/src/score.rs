@@ -149,17 +149,9 @@ struct Prepared {
     dets: Vec<Detection>,
 }
 
-/// The usable true boxes of a list, in input order.
-fn clean_truths(truths: &[BBox], num_classes: usize) -> Vec<Truth> {
-    if num_classes == 0 || truths.is_empty() {
-        return Vec::new();
-    }
-    truths
-        .iter()
-        .filter(|b| valid_box(b.x1, b.y1, b.x2, b.y2) && (b.class as usize) < num_classes)
-        .map(|b| Truth { bbox: Xyxy::new(b.x1, b.y1, b.x2, b.y2), class: b.class })
-        .collect()
-}
+crate::short_fns!(
+    fn clean_truths(truths: &[BBox], num_classes: usize) -> Vec<Truth> => { if num_classes == 0 || truths.is_empty() { return Vec::new(); } truths.iter().filter(|b| valid_box(b.x1, b.y1, b.x2, b.y2) && (b.class as usize) < num_classes).map(|b| Truth { bbox: Xyxy::new(b.x1, b.y1, b.x2, b.y2), class: b.class }).collect() } => "The usable true boxes of a list, in input order.";
+);
 
 fn prepare(s: &Sample, num_classes: usize, scored: bool) -> Prepared {
     if num_classes == 0 {
@@ -179,21 +171,9 @@ fn prepare(s: &Sample, num_classes: usize, scored: bool) -> Prepared {
     Prepared { truths: clean_truths(&s.truths, num_classes), dets }
 }
 
-/// IoU in f64 with precomputed areas, bit-exact with `folo_vision::metrics::iou_f64`.
-#[inline]
-pub(crate) fn iou_with_areas(a: &Xyxy, a_area: f64, b: &Xyxy, b_area: f64) -> f64 {
-    let w = (a.x2 as f64).min(b.x2 as f64) - (a.x1 as f64).max(b.x1 as f64);
-    if w <= 0.0 {
-        return 0.0;
-    }
-    let h = (a.y2 as f64).min(b.y2 as f64) - (a.y1 as f64).max(b.y1 as f64);
-    if h <= 0.0 {
-        return 0.0;
-    }
-    let inter = w * h;
-    let union = a_area + b_area - inter;
-    if union > 0.0 { inter / union } else { 0.0 }
-}
+crate::short_fns!(
+    #[inline] pub(crate) fn iou_with_areas(a: &Xyxy, a_area: f64, b: &Xyxy, b_area: f64) -> f64 => { let w = (a.x2 as f64).min(b.x2 as f64) - (a.x1 as f64).max(b.x1 as f64); if w <= 0.0 { return 0.0; } let h = (a.y2 as f64).min(b.y2 as f64) - (a.y1 as f64).max(b.y1 as f64); if h <= 0.0 { return 0.0; } let inter = w * h; let union = a_area + b_area - inter; if union > 0.0 { inter / union } else { 0.0 } } => "IoU in f64 with precomputed areas, bit-exact with `folo_vision::metrics::iou_f64`.";
+);
 
 /// Reusable scratch buffers for [`match_image_into`].
 #[derive(Default)]
@@ -272,18 +252,9 @@ fn match_sorted_into(
     matched
 }
 
-/// The matching of one image into `sc.out`: for each detection (input order) the IoU of the true box it matches,
-/// if any; returns how many true boxes were matched. Class-indexed so each detection only checks truths of its
-/// own class.
-fn match_image_into(dets: &[Detection], truths: &[Truth], sc: &mut MatchScratch) -> usize {
-    match_sorted_into(
-        dets,
-        truths,
-        sc,
-        |a, b| a.class.cmp(&b.class).then(b.score.total_cmp(&a.score)),
-        |a, b| a.class.cmp(&b.class),
-    )
-}
+crate::short_fns!(
+    fn match_image_into(dets: &[Detection], truths: &[Truth], sc: &mut MatchScratch) -> usize => match_sorted_into(dets, truths, sc, |a, b| a.class.cmp(&b.class).then(b.score.total_cmp(&a.score)), |a, b| a.class.cmp(&b.class),) => "The matching of one image into `sc.out`: for each detection (input order) the IoU of the true box it matches,\nif any; returns how many true boxes were matched. Class-indexed so each detection only checks truths of its\nown class.";
+);
 
 /// Permutation-invariant class-aware IoU >= 0.50 matching with full box-coordinate tie-breaking.
 pub(crate) fn match_image_canonical(dets: &[Detection], truths: &[Truth]) -> Vec<Option<f64>> {
@@ -311,20 +282,9 @@ struct Rec {
     iou: Option<f64>,
 }
 
-/// The AP report of the images, in their order (parallel by fixed chunks, merged in order).
-fn report<'a>(images: impl IndexedParallelIterator<Item = &'a Prepared>, num_classes: usize) -> EvalReport {
-    let parts: Vec<Evaluator> = images
-        .chunks(CHUNK)
-        .map(|chunk| {
-            let mut ev = Evaluator::new(num_classes);
-            chunk.into_iter().for_each(|p| ev.add_image(&p.dets, &p.truths));
-            ev
-        })
-        .collect();
-    let mut ev = Evaluator::new(num_classes);
-    parts.into_iter().for_each(|p| ev.merge(p));
-    ev.compute()
-}
+crate::short_fns!(
+    fn report<'a>(images: impl IndexedParallelIterator<Item = &'a Prepared>, num_classes: usize) -> EvalReport => { let parts: Vec<Evaluator> = images.chunks(CHUNK).map(|chunk| { let mut ev = Evaluator::new(num_classes); chunk.into_iter().for_each(|p| ev.add_image(&p.dets, &p.truths)); ev }).collect(); let mut ev = Evaluator::new(num_classes); parts.into_iter().for_each(|p| ev.merge(p)); ev.compute() } => "The AP report of the images, in their order (parallel by fixed chunks, merged in order).";
+);
 
 /// Parallel `CocoEval` by fixed chunks merged in order (deterministic for any thread count).
 fn coco_report(images: &[Prepared], num_classes: usize) -> CocoStats {
@@ -417,26 +377,10 @@ pub fn evaluate(samples: &[Sample], num_classes: usize, scored: bool, seed: u64)
     }
 }
 
-/// The `q` quantile of sorted values, interpolating linearly between neighbours (numpy's `linear`).
-fn percentile(sorted: &[f32], q: f64) -> f32 {
-    let pos = q * (sorted.len() - 1) as f64;
-    let (lo, f) = (pos.floor() as usize, pos - pos.floor());
-    let hi = (lo + 1).min(sorted.len() - 1);
-    (sorted[lo] as f64 + (sorted[hi] as f64 - sorted[lo] as f64) * f) as f32
-}
-
-/// O(1) bin lookup from an approximate `guess` against sorted `edges` (handles boundary rounding and NaN).
-#[inline]
-fn find_bin<T: PartialOrd>(val: T, guess: usize, edges: &[T; BINS]) -> usize {
-    let mut b = guess.min(BINS - 1);
-    while b + 1 < BINS && val >= edges[b + 1] {
-        b += 1;
-    }
-    while b > 0 && val < edges[b] {
-        b -= 1;
-    }
-    b
-}
+crate::short_fns!(
+    fn percentile(sorted: &[f32], q: f64) -> f32 => { let pos = q * (sorted.len() - 1) as f64; let (lo, f) = (pos.floor() as usize, pos - pos.floor()); let hi = (lo + 1).min(sorted.len() - 1); (sorted[lo] as f64 + (sorted[hi] as f64 - sorted[lo] as f64) * f) as f32 } => "The `q` quantile of sorted values, interpolating linearly between neighbours (numpy's `linear`).";
+    #[inline] fn find_bin<T: PartialOrd>(val: T, guess: usize, edges: &[T; BINS]) -> usize => { let mut b = guess.min(BINS - 1); while b + 1 < BINS && val >= edges[b + 1] { b += 1; } while b > 0 && val < edges[b] { b -= 1; } b } => "O(1) bin lookup from an approximate `guess` against sorted `edges` (handles boundary rounding and NaN).";
+);
 
 crate::short_fns! {
     #[inline] fn conf_bin(score: f32) -> usize => find_bin(score, (score * BINS as f32) as usize, &CONF_EDGES) => "The bin of a confidence: `k` for `k / 10 <= score < (k + 1) / 10` (edges as f32), 9 up to 1.";
@@ -478,31 +422,10 @@ fn calibration(recs: &[Rec]) -> Option<BenchCalibration> {
     Some(BenchCalibration { ece: ece as f32, detections: n, bins })
 }
 
-/// Mean IoU and histogram of the right detections with a confidence of at least `conf`.
-fn localization(recs: &[Rec], conf: f32) -> BenchLocalization {
-    let mut histogram = vec![0u64; BINS];
-    let (mut sum, mut n) = (0.0f64, 0u64);
-    for r in recs.iter().filter(|r| r.score >= conf) {
-        if let Some(v) = r.iou {
-            sum += v;
-            n += 1;
-            histogram[iou_bin(v)] += 1;
-        }
-    }
-    BenchLocalization { mean_iou: (n > 0).then_some((sum / n as f64) as f32), matches: n, histogram }
-}
-
-/// The highest grid index whose point is at most `score` (in `[0, 1]`).
-fn grid_index(score: f32) -> usize {
-    let mut i = ((score * (GRID - 1) as f32) as usize).min(GRID - 1);
-    while i + 1 < GRID && grid(i + 1) <= score {
-        i += 1;
-    }
-    while i > 0 && grid(i) > score {
-        i -= 1;
-    }
-    i
-}
+crate::short_fns!(
+    fn localization(recs: &[Rec], conf: f32) -> BenchLocalization => { let mut histogram = vec![0u64; BINS]; let (mut sum, mut n) = (0.0f64, 0u64); for r in recs.iter().filter(|r| r.score >= conf) { if let Some(v) = r.iou { sum += v; n += 1; histogram[iou_bin(v)] += 1; } } BenchLocalization { mean_iou: (n > 0).then_some((sum / n as f64) as f32), matches: n, histogram } } => "Mean IoU and histogram of the right detections with a confidence of at least `conf`.";
+    fn grid_index(score: f32) -> usize => { let mut i = ((score * (GRID - 1) as f32) as usize).min(GRID - 1); while i + 1 < GRID && grid(i + 1) <= score { i += 1; } while i > 0 && grid(i) > score { i -= 1; } i } => "The highest grid index whose point is at most `score` (in `[0, 1]`).";
+);
 
 /// Labels kept at one operating point.
 #[derive(Clone, Copy, Default)]
@@ -513,14 +436,9 @@ struct Kept {
 }
 
 impl Kept {
-    #[inline]
-    fn push(&mut self, iou: Option<f64>) {
-        self.labels += 1;
-        if let Some(v) = iou {
-            self.right += 1;
-            self.iou_sum += v;
-        }
-    }
+    crate::short_fns!(
+        #[inline] fn push(&mut self, iou: Option<f64>) => { self.labels += 1; if let Some(v) = iou { self.right += 1; self.iou_sum += v; } };
+    );
 
     crate::short_fns! {
         fn precise(&self) -> bool => self.labels >= MIN_LABELS && 10 * self.right >= 9 * self.labels => "Precision at least [`TARGET_PRECISION`] (exactly, in integers: `10 · right >= 9 · labels`) on at least [`MIN_LABELS`] labels.";
@@ -588,13 +506,9 @@ fn self_labeling(recs: &[Rec], truths: u64, images: u64, scored: bool) -> BenchS
 // Conditions and the total
 // ---------------------------------------------------------------------------------------------------------------
 
-/// mAP@0.5 and mAP@0.5:0.95 of a set of images (a variant's), as [`evaluate`] computes them for the unchanged
-/// ones. Zeros without images or truths.
-pub fn map(samples: &[Sample], num_classes: usize, scored: bool) -> Map {
-    let images = prepare_all(samples, num_classes, scored);
-    let rep = report(images.par_iter(), num_classes);
-    Map { map50: rep.map50, map50_95: rep.map50_95 }
-}
+crate::short_fns!(
+    pub fn map(samples: &[Sample], num_classes: usize, scored: bool) -> Map => { let images = prepare_all(samples, num_classes, scored); let rep = report(images.par_iter(), num_classes); Map { map50: rep.map50, map50_95: rep.map50_95 } } => "mAP@0.5 and mAP@0.5:0.95 of a set of images (a variant's), as [`evaluate`] computes them for the unchanged\nones. Zeros without images or truths.";
+);
 
 /// The robustness axis from the unchanged images' mAP@0.5:0.95 and the mAPs of the variants that ran
 /// (`(condition, severity, map)`, any order). A condition of the plan counts only when every one of its planned
@@ -707,14 +621,9 @@ pub fn outcome(sample: &Sample, num_classes: usize, scored: bool, confidence: f3
     }
 }
 
-/// The labels a contestant gives an image: its detections at or above `threshold` as boxes (cleaned: see the
-/// module docs), highest confidence first.
-pub fn labels(detections: &[BenchDetection], num_classes: usize, scored: bool, threshold: f32) -> Vec<BBox> {
-    sorted_detections_above(detections, num_classes, scored, threshold)
-        .into_iter()
-        .map(|d| BBox { class: d.class, x1: d.x1, y1: d.y1, x2: d.x2, y2: d.y2 })
-        .collect()
-}
+crate::short_fns!(
+    pub fn labels(detections: &[BenchDetection], num_classes: usize, scored: bool, threshold: f32) -> Vec<BBox> => sorted_detections_above(detections, num_classes, scored, threshold).into_iter().map(|d| BBox { class: d.class, x1: d.x1, y1: d.y1, x2: d.x2, y2: d.y2 }).collect() => "The labels a contestant gives an image: its detections at or above `threshold` as boxes (cleaned: see the\nmodule docs), highest confidence first.";
+);
 
 #[cfg(test)]
 mod tests;

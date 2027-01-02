@@ -61,21 +61,9 @@ pub(super) struct Post<'a> {
 }
 
 impl<'a> Post<'a> {
-    pub(super) fn new(ev: Evaluator, most: &'a AtomicUsize) -> Self {
-        Post {
-            ev,
-            edge_recycler: None,
-            samples: Vec::new(),
-            kept: Vec::new(),
-            index: 0,
-            most,
-            from_pairs: 0,
-            merge: PostMerge::None,
-            waiting: Vec::new(),
-            selected: Vec::new(),
-            used: [0; 3],
-        }
-    }
+    crate::short_fns!(
+        pub(super) fn new(ev: Evaluator, most: &'a AtomicUsize) -> Self => Post { ev, edge_recycler: None, samples: Vec::new(), kept: Vec::new(), index: 0, most, from_pairs: 0, merge: PostMerge::None, waiting: Vec::new(), selected: Vec::new(), used: [0; 3], };
+    );
 
     pub(super) fn add(&mut self, d: Decoded, ds: &dyn Dataset, cfg: &ValConfig) -> Result<()> {
         let Decoded { images, edge_pixels, aux, nc, mode, truths, meta, mirrored_width } = d;
@@ -255,15 +243,7 @@ impl<'a> Post<'a> {
         Ok(())
     }
 
-    pub(super) fn pairs_nms(
-        &mut self,
-        pairs: &PairBatch,
-        nms: &NmsConfig,
-        aux: DflAuxOutputs,
-    ) -> Result<Vec<Vec<Detection>>> {
-        pairs.finish(nms, aux, |counts, cap| {
-            self.most.fetch_max(counts.iter().copied().max().unwrap_or(0), Ordering::Relaxed);
-            self.from_pairs += counts.iter().filter(|&&n| n <= cap).count();
-        })
-    }
+    crate::short_fns!(
+        pub(super) fn pairs_nms(&mut self, pairs: &PairBatch, nms: &NmsConfig, aux: DflAuxOutputs,) -> Result<Vec<Vec<Detection>>> => pairs.finish(nms, aux, |counts, cap| { self.most.fetch_max(counts.iter().copied().max().unwrap_or(0), Ordering::Relaxed); self.from_pairs += counts.iter().filter(|&&n| n <= cap).count(); });
+    );
 }

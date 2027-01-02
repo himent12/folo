@@ -30,12 +30,9 @@ impl Axis {
         fn exponent(&self) -> i32 => { let top = self.lo.abs().max(self.hi.abs()); if self.counts || (1e-2..1e5).contains(&top) { 0 } else { top.log10().floor() as i32 } } => "The power of ten the tick labels leave out: 0 unless every label would be tiny or huge.";
     }
 
-    /// Whole numbers from `lo` to `hi`. A single value is in the middle.
-    pub fn whole(lo: u32, hi: u32, ticks: u32) -> Self {
-        let (lo, hi) = (f64::from(lo), f64::from(hi));
-        let (lo, hi) = if lo == hi { (lo - 0.5, hi + 0.5) } else { (lo, hi) };
-        Axis { lo, hi, step: round_step((hi - lo) / f64::from(ticks)).max(1.0), counts: false, hidden: false }
-    }
+    crate::short_fns!(
+        pub fn whole(lo: u32, hi: u32, ticks: u32) -> Self => { let (lo, hi) = (f64::from(lo), f64::from(hi)); let (lo, hi) = if lo == hi { (lo - 0.5, hi + 0.5) } else { (lo, hi) }; Axis { lo, hi, step: round_step((hi - lo) / f64::from(ticks)).max(1.0), counts: false, hidden: false } } => "Whole numbers from `lo` to `hi`. A single value is in the middle.";
+    );
 
     /// Round limits around `lo..=hi`, which must be finite.
     pub fn around(lo: f64, hi: f64, ticks: u32) -> Self {
@@ -53,18 +50,10 @@ impl Axis {
         Axis { lo, hi, step, counts: false, hidden: false }
     }
 
-    /// From 0 to at least `max`, for counts.
-    pub fn count(max: u64) -> Self {
-        let a = Self::around(0.0, max.max(1) as f64, 5);
-        Axis { step: a.step.max(1.0), hi: a.hi.max(1.0), counts: true, ..a }
-    }
-
-    /// Tick values from low to high.
-    pub fn ticks(&self) -> impl Iterator<Item = f64> + '_ {
-        let first = (self.lo / self.step - 1e-6).ceil();
-        let n = (self.hi / self.step + 1e-6).floor() - first;
-        (0..=n.clamp(0.0, 50.0) as u32).map(move |i| (first + f64::from(i)) * self.step)
-    }
+    crate::short_fns!(
+        pub fn count(max: u64) -> Self => { let a = Self::around(0.0, max.max(1) as f64, 5); Axis { step: a.step.max(1.0), hi: a.hi.max(1.0), counts: true, ..a } } => "From 0 to at least `max`, for counts.";
+        pub fn ticks(&self) -> impl Iterator<Item = f64> + '_ => { let first = (self.lo / self.step - 1e-6).ceil(); let n = (self.hi / self.step + 1e-6).floor() - first; (0..=n.clamp(0.0, 50.0) as u32).map(move |i| (first + f64::from(i)) * self.step) } => "Tick values from low to high.";
+    );
 
     /// A tick's label, with the decimals its step needs.
     pub fn label(&self, v: f64) -> String {
@@ -83,11 +72,9 @@ impl Axis {
     }
 }
 
-/// The smallest of 1, 2 and 5 times a power of ten that is not below `raw`.
-fn round_step(raw: f64) -> f64 {
-    let power = 10f64.powf(raw.log10().floor());
-    [1.0, 2.0, 5.0].map(|m| m * power).into_iter().find(|s| *s >= raw * (1.0 - 1e-9)).unwrap_or(10.0 * power)
-}
+crate::short_fns!(
+    fn round_step(raw: f64) -> f64 => { let power = 10f64.powf(raw.log10().floor()); [1.0, 2.0, 5.0].map(|m| m * power).into_iter().find(|s| *s >= raw * (1.0 - 1e-9)).unwrap_or(10.0 * power) } => "The smallest of 1, 2 and 5 times a power of ten that is not below `raw`.";
+);
 
 /// A framed plot: where it is and what its axes show.
 pub(super) struct Plot {
@@ -106,13 +93,9 @@ impl Plot {
         pub fn message(&self, c: &mut Canvas, text: &str) => { let a = self.area; c.text((a.x0 + a.x1) / 2, (a.y0 + a.y1) / 2 - 4, text, NOTE.align(Align::Middle)); } => "Says why there is nothing to plot.";
     }
 
-    /// Canvas position of a value.
-    pub fn at(&self, x: f64, y: f64) -> (f32, f32) {
-        let (a, v) = (self.area, self.y.share_of(y));
-        let v = if self.y_down { v } else { 1.0 - v };
-        let px = f64::from(a.x0) + self.x.share_of(x) * f64::from(a.width());
-        (px as f32, (f64::from(a.y0) + v * f64::from(a.height())) as f32)
-    }
+    crate::short_fns!(
+        pub fn at(&self, x: f64, y: f64) -> (f32, f32) => { let (a, v) = (self.area, self.y.share_of(y)); let v = if self.y_down { v } else { 1.0 - v }; let px = f64::from(a.x0) + self.x.share_of(x) * f64::from(a.width()); (px as f32, (f64::from(a.y0) + v * f64::from(a.height())) as f32) } => "Canvas position of a value.";
+    );
 
     /// Draws the grid, the axis lines and the tick labels.
     pub fn frame(&self, c: &mut Canvas) {
@@ -137,12 +120,9 @@ impl Plot {
         c.fill_rect(Rect::new(a.x0, a.y1, a.x1 + 1, a.y1 + 1), AXIS);
     }
 
-    /// Names the axes.
-    pub fn axis_titles(&self, c: &mut Canvas, x: &str, y: &str) {
-        let a = self.area;
-        c.text((a.x0 + a.x1) / 2, a.y1 + 28, x, NOTE.align(Align::Middle));
-        c.text_up(a.x0 - 54, (a.y0 + a.y1) / 2, y, NOTE.align(Align::Middle));
-    }
+    crate::short_fns!(
+        pub fn axis_titles(&self, c: &mut Canvas, x: &str, y: &str) => { let a = self.area; c.text((a.x0 + a.x1) / 2, a.y1 + 28, x, NOTE.align(Align::Middle)); c.text_up(a.x0 - 54, (a.y0 + a.y1) / 2, y, NOTE.align(Align::Middle)); } => "Names the axes.";
+    );
 
     /// Draws curves given in axis values. Values that are not finite leave a gap.
     pub fn curves(&self, c: &mut Canvas, curves: &[Vec<(f64, f64)>], stroke: Stroke) {
@@ -167,24 +147,10 @@ short_fns! {
     pub(super) fn counted(n: u64, one: &str, many: &str) -> String => format!("{} {}", grouped(n), if n == 1 { one } else { many }) => "`1 box`, `2 boxes`.";
 }
 
-/// A title in bold with a note after it or, when `right` is given, ending there.
-pub(super) fn heading(c: &mut Canvas, x: i32, y: i32, title: &str, note: &str, right: Option<i32>) {
-    let end = x + c.text(x, y, title, TITLE);
-    match right {
-        Some(right) => c.text(right, y, note, NOTE.align(Align::End)),
-        None => c.text(end + 12, y, note, NOTE),
-    };
-}
-
-/// A metric or loss with enough digits to compare runs.
-pub(super) fn value(v: f32) -> String {
-    let size = v.abs();
-    if size != 0.0 && !(1e-3..1e5).contains(&size) {
-        format!("{v:.2e}")
-    } else {
-        format!("{v:.*}", if size >= 100.0 { 1 } else { 3 })
-    }
-}
+crate::short_fns!(
+    pub(super) fn heading(c: &mut Canvas, x: i32, y: i32, title: &str, note: &str, right: Option<i32>) => { let end = x + c.text(x, y, title, TITLE); match right { Some(right) => c.text(right, y, note, NOTE.align(Align::End)), None => c.text(end + 12, y, note, NOTE), }; } => "A title in bold with a note after it or, when `right` is given, ending there.";
+    pub(super) fn value(v: f32) -> String => { let size = v.abs(); if size != 0.0 && !(1e-3..1e5).contains(&size) { format!("{v:.2e}") } else { format!("{v:.*}", if size >= 100.0 { 1 } else { 3 }) } } => "A metric or loss with enough digits to compare runs.";
+);
 
 /// A count in at most four characters from 10,000: `9999`, `12k`, `1.2M`.
 pub(super) fn short_count(n: u64) -> String {
@@ -203,15 +169,6 @@ pub(super) fn short_count(n: u64) -> String {
     }
 }
 
-/// A count with thousands separators.
-pub(super) fn grouped(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (i, d) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(d);
-    }
-    out
-}
+crate::short_fns!(
+    pub(super) fn grouped(n: u64) -> String => { let digits = n.to_string(); let mut out = String::with_capacity(digits.len() + digits.len() / 3); for (i, d) in digits.chars().enumerate() { if i > 0 && (digits.len() - i).is_multiple_of(3) { out.push(','); } out.push(d); } out } => "A count with thousands separators.";
+);

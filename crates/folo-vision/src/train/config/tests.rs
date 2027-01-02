@@ -1,12 +1,8 @@
 use super::*;
 
-fn without_keys(cfg: &TrainConfig, keys: &[&str]) -> TrainConfig {
-    let mut v = serde_json::to_value(cfg).unwrap();
-    for k in keys {
-        v.as_object_mut().unwrap().remove(*k);
-    }
-    serde_json::from_value(v).unwrap()
-}
+crate::short_fns!(
+    fn without_keys(cfg: &TrainConfig, keys: &[&str]) -> TrainConfig => { let mut v = serde_json::to_value(cfg).unwrap(); for k in keys { v.as_object_mut().unwrap().remove(*k); } serde_json::from_value(v).unwrap() };
+);
 
 #[test]
 fn auto_rule_versions_and_musgd_weights() {
@@ -394,23 +390,10 @@ fn multi_scale_interval_defaults_validation_and_backward_compat() {
 
 // A disabled setting must be omitted from the wire format and default to zero
 // when loading older checkpoints. Validate the typed field on both sides.
-fn zero_default<T: Default + PartialEq + std::fmt::Debug>(
-    key: &str,
-    field: impl Fn(&TrainConfig) -> T,
-) -> TrainConfig {
-    let cfg = TrainConfig::default();
-    assert_eq!(field(&cfg), T::default(), "{key}");
-    assert!(serde_json::to_value(&cfg).unwrap().get(key).is_none(), "{key} must be omitted");
-    let legacy = without_keys(&cfg, &[key]);
-    assert_eq!(field(&legacy), T::default(), "legacy {key}");
-    legacy.validate().unwrap();
-    cfg
-}
-
-fn round_trip(cfg: TrainConfig) -> TrainConfig {
-    cfg.validate().unwrap();
-    serde_json::from_value(serde_json::to_value(cfg).unwrap()).unwrap()
-}
+crate::short_fns!(
+    fn zero_default<T: Default + PartialEq + std::fmt::Debug>(key: &str, field: impl Fn(&TrainConfig) -> T,) -> TrainConfig => { let cfg = TrainConfig::default(); assert_eq!(field(&cfg), T::default(), "{key}"); assert!(serde_json::to_value(&cfg).unwrap().get(key).is_none(), "{key} must be omitted"); let legacy = without_keys(&cfg, &[key]); assert_eq!(field(&legacy), T::default(), "legacy {key}"); legacy.validate().unwrap(); cfg };
+    fn round_trip(cfg: TrainConfig) -> TrainConfig => { cfg.validate().unwrap(); serde_json::from_value(serde_json::to_value(cfg).unwrap()).unwrap() };
+);
 
 #[test]
 fn optional_training_knobs_defaults_omission_bounds_and_round_trip() {

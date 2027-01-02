@@ -25,8 +25,6 @@ pub_structs! {
 impl Rect {
     short_fns!(
         pub const fn new(x0: i32, y0: i32, x1: i32, y1: i32) -> Self => Rect { x0, y0, x1, y1 } => "A rectangle from its edges.";
-    );
-    short_fns!(
         pub fn width(&self) -> i32 => self.x1.saturating_sub(self.x0) => "Width in pixels, at most `i32::MAX`.";
         pub fn height(&self) -> i32 => self.y1.saturating_sub(self.y0) => "Height in pixels, at most `i32::MAX`.";
         fn overlap(&self, o: &Rect) -> Rect => Rect::new(self.x0.max(o.x0), self.y0.max(o.y0), self.x1.min(o.x1), self.y1.min(o.y1)) => "The part inside both rectangles. Its width or height is not positive when there is none.";
@@ -38,18 +36,8 @@ short_fns!(
     fn is_size(v: f32) -> bool => v > 0.0 && v.is_finite() => "Whether a line of this width or a circle of this radius shows anything.";
     fn wide(p: (f32, f32)) -> (f64, f64) => (p.0.into(), p.1.into()) => "Promote pixel coordinates to `f64`.";
     fn distance(a: (f64, f64), b: (f64, f64)) -> f64 => (b.0 - a.0).hypot(b.1 - a.1) => "Euclidean distance between two points.";
+    fn around<'a>(points: impl IntoIterator<Item = &'a (f32, f32)>, half: f32) -> Rect => { let (mut lo, mut hi) = ((f32::MAX, f32::MAX), (f32::MIN, f32::MIN)); for p in points { lo = (lo.0.min(p.0), lo.1.min(p.1)); hi = (hi.0.max(p.0), hi.1.max(p.1)); } let (near, far) = (|v: f32| (v - half - 1.0).floor() as i32, |v: f32| (v + half + 1.0).ceil() as i32); Rect::new(near(lo.0), near(lo.1), far(hi.0), far(hi.1)) } => "The pixels a line through `points` can touch, `half` wide to each side.";
 );
-
-/// The pixels a line through `points` can touch, `half` wide to each side.
-fn around<'a>(points: impl IntoIterator<Item = &'a (f32, f32)>, half: f32) -> Rect {
-    let (mut lo, mut hi) = ((f32::MAX, f32::MAX), (f32::MIN, f32::MIN));
-    for p in points {
-        lo = (lo.0.min(p.0), lo.1.min(p.1));
-        hi = (hi.0.max(p.0), hi.1.max(p.1));
-    }
-    let (near, far) = (|v: f32| (v - half - 1.0).floor() as i32, |v: f32| (v + half + 1.0).ceil() as i32);
-    Rect::new(near(lo.0), near(lo.1), far(hi.0), far(hi.1))
-}
 
 pub_structs! {
     /// How a line is drawn.
@@ -95,15 +83,8 @@ impl TextStyle {
         pub const fn new(font: Font, color: Rgb) -> Self => TextStyle { font, bold: false, color, align: Align::Start } => "Regular-weight text placed by its start.";
         pub const fn bold(self) -> Self => TextStyle { bold: true, ..self } => "The same style in bold.";
         pub const fn align(self, align: Align) -> Self => TextStyle { align, ..self } => "The same style with another alignment.";
+        fn offset(&self, text: &str) -> i32 => match self.align { Align::Start => 0, Align::Middle => self.font.width(text, self.bold) / 2, Align::End => self.font.width(text, self.bold), };
     );
-
-    fn offset(&self, text: &str) -> i32 {
-        match self.align {
-            Align::Start => 0,
-            Align::Middle => self.font.width(text, self.bold) / 2,
-            Align::End => self.font.width(text, self.bold),
-        }
-    }
 }
 
 /// An RGB image to draw on.
@@ -119,17 +100,8 @@ impl Canvas {
         pub fn into_image(self) -> Image => self.img => "The finished image.";
         pub fn bounds(&self) -> Rect => Rect::new(0, 0, self.img.width as i32, self.img.height as i32) => "The whole canvas as a rectangle.";
         pub fn fill_rect(&mut self, r: Rect, color: Rgb) => self.img.fill_rect(r.x0.into(), r.y0.into(), r.x1.into(), r.y1.into(), color) => "Fills a rectangle.";
+        pub fn blend_rect(&mut self, r: Rect, color: Rgb, alpha: f32) => { let (b, alpha) = (self.bounds(), (alpha.clamp(0.0, 1.0) * 255.0).round() as u8); for y in r.y0.max(0)..r.y1.min(b.y1) { for x in r.x0.max(0)..r.x1.min(b.x1) { self.blend(x, y, color, alpha); } } } => "Lays `color` over a rectangle with `alpha` in `0..=1`.";
     );
-
-    /// Lays `color` over a rectangle with `alpha` in `0..=1`.
-    pub fn blend_rect(&mut self, r: Rect, color: Rgb, alpha: f32) {
-        let (b, alpha) = (self.bounds(), (alpha.clamp(0.0, 1.0) * 255.0).round() as u8);
-        for y in r.y0.max(0)..r.y1.min(b.y1) {
-            for x in r.x0.max(0)..r.x1.min(b.x1) {
-                self.blend(x, y, color, alpha);
-            }
-        }
-    }
 
     /// Draws a border of `width` pixels inside a rectangle with `alpha` in `0..=1`. An empty rectangle has none.
     pub fn stroke_rect(&mut self, r: Rect, width: i32, color: Rgb, alpha: f32) {
@@ -226,17 +198,10 @@ impl Canvas {
         }
     }
 
-    /// Draws `text` with the top of its capitals at `y`. Returns its width.
-    pub fn text(&mut self, x: i32, y: i32, text: &str, style: TextStyle) -> i32 {
-        let x = x.saturating_sub(style.offset(text));
-        self.glyphs(text, style, |along, down| (x.saturating_add(along), y.saturating_add(down)))
-    }
-
-    /// Draws `text` turned a quarter left, so it reads upwards, with the top of its capitals at `x`. Returns its length.
-    pub fn text_up(&mut self, x: i32, y: i32, text: &str, style: TextStyle) -> i32 {
-        let y = y.saturating_add(style.offset(text) - 1);
-        self.glyphs(text, style, |along, down| (x.saturating_add(down), y.saturating_sub(along)))
-    }
+    crate::short_fns!(
+        pub fn text(&mut self, x: i32, y: i32, text: &str, style: TextStyle) -> i32 => { let x = x.saturating_sub(style.offset(text)); self.glyphs(text, style, |along, down| (x.saturating_add(along), y.saturating_add(down))) } => "Draws `text` with the top of its capitals at `y`. Returns its width.";
+        pub fn text_up(&mut self, x: i32, y: i32, text: &str, style: TextStyle) -> i32 => { let y = y.saturating_add(style.offset(text) - 1); self.glyphs(text, style, |along, down| (x.saturating_add(down), y.saturating_sub(along))) } => "Draws `text` turned a quarter left, so it reads upwards, with the top of its capitals at `x`. Returns its length.";
+    );
 
     /// Copies `src` with its top left corner at `(x, y)`.
     pub fn paste(&mut self, x: i32, y: i32, src: &Image) {
@@ -278,26 +243,10 @@ impl Canvas {
         (along - 1).max(0)
     }
 
-    /// Lays `color` over the pixels of a mask, with `strength` in `0..=1`.
-    fn composite(&mut self, mask: &Mask, color: Rgb, strength: f32) {
-        let r = mask.rect;
-        if r.width() <= 0 {
-            return;
-        }
-        for (row, y) in mask.coverage.chunks_exact(r.width() as usize).zip(r.y0..) {
-            for (&c, x) in row.iter().zip(r.x0..) {
-                if c != 0 {
-                    self.blend(x, y, color, (f32::from(c) * strength + 0.5) as u8);
-                }
-            }
-        }
-    }
-
-    /// `(x, y)` must be on the canvas.
-    fn blend(&mut self, x: i32, y: i32, color: Rgb, alpha: u8) {
-        let (x, y) = (x as u32, y as u32);
-        self.img.set_pixel(x, y, over(self.img.pixel(x, y), color, alpha));
-    }
+    crate::short_fns!(
+        fn composite(&mut self, mask: &Mask, color: Rgb, strength: f32) => { let r = mask.rect; if r.width() <= 0 { return; } for (row, y) in mask.coverage.chunks_exact(r.width() as usize).zip(r.y0..) { for (&c, x) in row.iter().zip(r.x0..) { if c != 0 { self.blend(x, y, color, (f32::from(c) * strength + 0.5) as u8); } } } } => "Lays `color` over the pixels of a mask, with `strength` in `0..=1`.";
+        fn blend(&mut self, x: i32, y: i32, color: Rgb, alpha: u8) => { let (x, y) = (x as u32, y as u32); self.img.set_pixel(x, y, over(self.img.pixel(x, y), color, alpha)); } => "`(x, y)` must be on the canvas.";
+    );
 }
 
 /// The part of a line that can reach a [`Mask`].
@@ -315,18 +264,10 @@ struct Mask {
 }
 
 impl Mask {
-    fn new(clip: Rect, canvas: Rect) -> Self {
-        let r = clip.overlap(&canvas);
-        let rect = Rect::new(r.x0, r.y0, r.x1.max(r.x0), r.y1.max(r.y0));
-        Mask { rect, coverage: vec![0; rect.width() as usize * rect.height() as usize] }
-    }
-
-    /// Adds a line with round ends, `half` pixels to each side of `a..b`.
-    fn segment(&mut self, a: (f32, f32), b: (f32, f32), half: f32) {
-        if let Some(v) = self.visible(a, b, half) {
-            self.stamp(v.from, v.to, half);
-        }
-    }
+    crate::short_fns!(
+        fn new(clip: Rect, canvas: Rect) -> Self => { let r = clip.overlap(&canvas); let rect = Rect::new(r.x0, r.y0, r.x1.max(r.x0), r.y1.max(r.y0)); Mask { rect, coverage: vec![0; rect.width() as usize * rect.height() as usize] } };
+        fn segment(&mut self, a: (f32, f32), b: (f32, f32), half: f32) => if let Some(v) = self.visible(a, b, half) { self.stamp(v.from, v.to, half); } => "Adds a line with round ends, `half` pixels to each side of `a..b`.";
+    );
 
     /// Cuts `a..b` to the part near the mask. A cut end is so far outside that its round end does not show.
     fn visible(&self, a: (f32, f32), b: (f32, f32), half: f32) -> Option<Visible> {
