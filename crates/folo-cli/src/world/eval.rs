@@ -8,7 +8,7 @@ use folo_bench::world::{
     WorldStepPrediction, evaluate_world_suite,
 };
 use folo_data::Split;
-use folo_data::world::{Action, ENV_NAMES, EnvConfig, WorldDataset, create_env};
+use folo_data::world::{Action, ENV_NAMES, EnvConfig, create_env};
 use folo_world::{
     FlowWorldModel, RolloutEngine, SampleConfig, WorldEvalConfig, WorldEvalResult, WorldEvaluator,
     WorldModel, WorldWeightsMeta,
@@ -25,8 +25,8 @@ use super::rollout::{
 };
 use super::{
     check_action_space_compat, check_non_neg_f32, device_label, invalid_config, load_vae_for_world_model,
-    load_world_model, open_world_dataset, probe_env_action_space, resolve_world_device, solver_name,
-    validate_bench_env_name, validate_env_name, world_error,
+    load_world_model, open_world_dataset, open_world_episode, probe_env_action_space, resolve_world_device,
+    solver_name, validate_bench_env_name, validate_env_name, world_error,
 };
 
 // ---- eval --------------------------------------------------------------------------------------------------------
@@ -154,16 +154,8 @@ fn run_eval<W: WorldModel>(
 ) -> Result<(&'static str, Option<String>, WorldEvalResult), CliError> {
     if let Some(ref data_path) = args.data {
         let loaded = open_world_dataset(data_path)?;
-        let split_arg = args.split.unwrap_or(SplitArg::Val);
-        let split: Split = split_arg.into();
-        let split_ds = loaded.split(split);
-        if split_ds.is_empty() {
-            return Err(rt_err(
-                "invalid_dataset",
-                format!("split `{split}` in {} has no episodes", json::path(data_path)),
-            )
-            .hint("pass `--split train` or generate a dataset with a non-empty validation split"));
-        }
+        let split: Split = args.split.unwrap_or(SplitArg::Val).into();
+        let (split_ds, _) = open_world_episode(&loaded, data_path, split, None)?;
         check_action_space_compat(meta, split_ds.action_space(), "dataset")?;
         let r = WorldEvaluator::evaluate_dataset(engine, split_ds, eval_cfg)
             .map_err(|e| world_error("world eval", e))?;

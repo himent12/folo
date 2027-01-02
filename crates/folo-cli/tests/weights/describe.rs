@@ -3,7 +3,7 @@
 use folo_api::json::path;
 use serde_json::{Value, json};
 
-use crate::common::{Cli, assert_match, folo_cmd, run_cmd, s, save_tiny_model, varr, vs};
+use crate::common::{Cli, assert_match, s, save_tiny_model, varr, vs};
 
 #[test]
 fn a_published_name_shows_its_downloaded_file() {
@@ -15,20 +15,14 @@ fn a_published_name_shows_its_downloaded_file() {
     save_tiny_model(&in_home, &["bird"], Some(96), 8);
     let t = t.env("FOLO_HOME", s(&home)).env("FOLO_WEIGHTS_DIR", s(&cache));
 
-    let lines = t.lines("describe folo-n");
-    assert_eq!(lines.len(), 1);
+    let rec = t.one("describe folo-n");
     let want = json!({"path": path(&cached), "task": "detect", "arch": "folo-n", "imgsz": 64, "classes": ["cat", "dog"]});
-    assert_match(&lines[0], want);
-    assert_eq!(lines[0], t.ok("describe @cache/folo-n.folo"));
+    assert_match(&rec, want);
+    assert_eq!(rec, t.ok("describe @cache/folo-n.folo"));
 
     // Without --json: the same object, pretty-printed.
-    let mut cmd = folo_cmd();
-    let (code, text, stderr) = run_cmd(cmd.args(["describe", "folo-n"]).env("FOLO_WEIGHTS_DIR", &cache));
-    assert_eq!(code, 0, "{stderr}");
-    assert_eq!(
-        (text.lines().count() > 5, serde_json::from_str::<Value>(&text).unwrap()),
-        (true, lines[0].clone())
-    );
+    let text = t.text("describe folo-n");
+    assert_eq!((text.lines().count() > 5, serde_json::from_str::<Value>(&text).unwrap()), (true, rec));
 
     // A broken download is reported like the same file given by path.
     std::fs::write(&cached, "not weights").unwrap();
@@ -77,9 +71,6 @@ fn commands_and_explicit_files_are_looked_up_as_before() {
     // A .folo path is never looked up in the cache, and a file called like the model wins over it.
     let missing = t.err(3, "model_not_found", "describe @elsewhere/folo-n.folo");
     assert_eq!(vs(&missing["message"]), format!("{} does not exist", path(t.join("elsewhere/folo-n.folo"))));
-    let mut cmd = folo_cmd();
-    cmd.args(["describe", "folo-n"]).env("FOLO_WEIGHTS_DIR", &cache).current_dir(&*t);
-    let (code, text, stderr) = run_cmd(&mut cmd);
-    assert_eq!(code, 0, "{stderr}");
+    let text = Cli::at(&*t).cwd(&*t).env("FOLO_WEIGHTS_DIR", s(&cache)).text("describe folo-n");
     assert_match(&serde_json::from_str(&text).unwrap(), json!({"path": "folo-n", "classes": ["local"]}));
 }

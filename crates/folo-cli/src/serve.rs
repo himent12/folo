@@ -300,32 +300,17 @@ mod tests {
 
     #[test]
     fn bind_failed_distinguishes_port_and_host_errors() {
+        let bf = |h, p, k| bind_failed(h, p, Error::new(k, "err"));
         let cases: &[(CliError, &[&str], &[&str])] = &[
-            (
-                bind_failed("127.0.0.1", 7878, Error::new(ErrorKind::AddrInUse, "in use")),
-                &["--port"],
-                &["--host"],
-            ),
-            (
-                bind_failed("203.0.113.1", 0, Error::new(ErrorKind::AddrNotAvailable, "not local")),
-                &["--host"],
-                &["--port"],
-            ),
+            (bf("127.0.0.1", 7878, ErrorKind::AddrInUse), &["--port"], &["--host"]),
+            (bf("203.0.113.1", 0, ErrorKind::AddrNotAvailable), &["--host"], &["--port"]),
             (
                 host_lookup_failed("no-such-host.invalid", 7878, Error::other("lookup")),
                 &["resolve --host"],
                 &["--port"],
             ),
-            (
-                bind_failed("127.0.0.1", 80, Error::new(ErrorKind::PermissionDenied, "denied")),
-                &["privileged port", ">= 1024"],
-                &[],
-            ),
-            (
-                bind_failed("127.0.0.1", 7878, Error::new(ErrorKind::PermissionDenied, "denied")),
-                &["exclusively bound"],
-                &[">= 1024"],
-            ),
+            (bf("127.0.0.1", 80, ErrorKind::PermissionDenied), &["privileged port", ">= 1024"], &[]),
+            (bf("127.0.0.1", 7878, ErrorKind::PermissionDenied), &["exclusively bound"], &[">= 1024"]),
             (
                 bind_failed("localhost", 7878, Error::other("too many open files")),
                 &["--host", "--port"],
@@ -342,36 +327,28 @@ mod tests {
     #[test]
     fn listen_urls_expose_loopback_for_wildcards_and_preserve_explicit_hosts() {
         let data = Path::new("data");
-        for (host, addr, tls, mock, want_url, want_bind, show_bind) in [
-            ("0.0.0.0", "0.0.0.0:7878", false, false, "http://127.0.0.1:7878", "0.0.0.0:7878", true),
-            ("::", "[::]:7878", false, true, "http://[::1]:7878", "[::]:7878", true),
-            ("0.0.0.0", "0.0.0.0:7878", true, false, "https://127.0.0.1:7878", "0.0.0.0:7878", true),
-            ("localhost", "[::1]:7878", true, false, "https://localhost:7878", "[::1]:7878", true),
-            ("127.0.0.1", "127.0.0.1:7878", false, false, "http://127.0.0.1:7878", "127.0.0.1:7878", false),
-            ("::1", "[::1]:7878", false, false, "http://[::1]:7878", "[::1]:7878", false),
-            (
-                "192.168.1.5",
-                "192.168.1.5:7878",
-                false,
-                false,
-                "http://192.168.1.5:7878",
-                "192.168.1.5:7878",
-                false,
-            ),
+        for (host, addr, tls, mock, want_url, show_bind) in [
+            ("0.0.0.0", "0.0.0.0:7878", false, false, "http://127.0.0.1:7878", true),
+            ("::", "[::]:7878", false, true, "http://[::1]:7878", true),
+            ("0.0.0.0", "0.0.0.0:7878", true, false, "https://127.0.0.1:7878", true),
+            ("localhost", "[::1]:7878", true, false, "https://localhost:7878", true),
+            ("127.0.0.1", "127.0.0.1:7878", false, false, "http://127.0.0.1:7878", false),
+            ("::1", "[::1]:7878", false, false, "http://[::1]:7878", false),
+            ("192.168.1.5", "192.168.1.5:7878", false, false, "http://192.168.1.5:7878", false),
         ] {
             let l = ListenUrls::from_bind(host, addr.parse().unwrap(), tls);
             assert_eq!(
                 (l.show_bind, l.url.as_str(), l.bind.as_str()),
-                (show_bind, want_url, want_bind),
+                (show_bind, want_url, addr),
                 "{host} {addr}"
             );
             let mode = if mock { "mock data" } else { "the real store" };
-            let tail = if show_bind { format!(" (bound to {want_bind})") } else { String::new() };
+            let tail = if show_bind { format!(" (bound to {addr})") } else { String::new() };
             assert_eq!(l.banner_line(mock), format!("FOLO {VERSION} serving {mode} on {want_url}{tail}"));
             let rec = l.listening_record(mock, None, true, data, tls);
             assert_eq!(
                 (&rec["url"], &rec["api"], &rec["bind"], &rec["tls"]),
-                (&json!(want_url), &json!(format!("{want_url}/api")), &json!(want_bind), &json!(tls))
+                (&json!(want_url), &json!(format!("{want_url}/api")), &json!(addr), &json!(tls))
             );
         }
 

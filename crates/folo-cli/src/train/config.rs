@@ -214,26 +214,25 @@ pub(super) fn apply_sets(cfg: TrainConfig, sets: &[String]) -> Result<TrainConfi
             serde_json::to_value(folo_vision::DistillConfig::default()).expect("distill serializes")
         });
     }
-    if let Some(distill) = v.get_mut("distill").and_then(serde_json::Value::as_object_mut) {
-        for (key, value) in [
-            ("teacher_weights", json!(null)),
-            ("bckd_gamma", json!(0.0)),
-            ("background_cls_scale", json!(1.0)),
-            ("gt_verify", json!(false)),
-            ("cross_kd_gain", json!(0.0)),
-            ("cwd_gain", json!(0.0)),
-            ("cwd_temperature", json!(folo_vision::loss::distill::DEFAULT_CWD_TEMPERATURE)),
-            ("vfm_dir", json!(null)),
-            ("vfm_gain", json!(0.0)),
-            ("vfm_p4_gain", json!(0.0)),
-            ("vfm_p3_gain", json!(0.0)),
-            ("vfm_rel_gain", json!(0.0)),
-            ("iou_gain", json!(0.0)),
-            ("close_scale", json!(1.0)),
-            ("anneal", json!("none")),
-        ] {
-            distill.entry(key).or_insert(value);
+    if let Some(distill) = v.get_mut("distill") {
+        seed_defaults(
+            distill,
+            json!({
+                "teacher_weights": null, "bckd_gamma": 0.0, "background_cls_scale": 1.0,
+                "gt_verify": false, "cross_kd_gain": 0.0, "cwd_gain": 0.0,
+                "cwd_temperature": folo_vision::loss::distill::DEFAULT_CWD_TEMPERATURE,
+            }),
+        );
+        if let Some(obj) = distill.as_object_mut() {
+            obj.entry("vfm_dir").or_insert(serde_json::Value::Null);
         }
+        seed_defaults(
+            distill,
+            json!({
+                "vfm_gain": 0.0, "vfm_p4_gain": 0.0, "vfm_p3_gain": 0.0,
+                "vfm_rel_gain": 0.0, "iou_gain": 0.0, "close_scale": 1.0, "anneal": "none",
+            }),
+        );
     }
     for s in sets {
         let Some((key, raw)) = s.split_once('=') else {
@@ -322,27 +321,36 @@ fn merge(slot: &mut serde_json::Value, value: serde_json::Value) -> Result<(), S
 mod tests {
     use super::*;
 
+    fn set(base: TrainConfig, sets: &[&str]) -> TrainConfig {
+        let sets: Vec<String> = sets.iter().map(ToString::to_string).collect();
+        apply_sets(base, &sets).unwrap()
+    }
+
+    fn set_err(base: TrainConfig, sets: &[&str]) -> CliError {
+        let sets: Vec<String> = sets.iter().map(ToString::to_string).collect();
+        apply_sets(base, &sets).unwrap_err()
+    }
+
     #[test]
     fn apply_sets_reaches_the_keys_of_lora_and_trackers() {
-        let set = |sets: &[&str]| {
-            let sets: Vec<String> = sets.iter().map(ToString::to_string).collect();
-            apply_sets(TrainConfig::for_arch("folo-n"), &sets).unwrap()
-        };
-        // The seeded values are the defaults.
-        let plain = set(&["momentum=0.9"]);
+        let n = || TrainConfig::for_arch("folo-n");
+        let plain = set(n(), &["momentum=0.9"]);
         assert_eq!(
             serde_json::to_value(&plain).unwrap(),
-            serde_json::to_value(TrainConfig { momentum: 0.9, ..TrainConfig::for_arch("folo-n") }).unwrap()
+            serde_json::to_value(TrainConfig { momentum: 0.9, ..n() }).unwrap()
         );
-        let cfg = set(&[
-            "lora_rank=8",
-            "lora_alpha=4",
-            "lora_target={\"custom_patterns\":[\"backbone*cv1\"]}",
-            "lora_train_bn=true",
-            "lora_save_adapter=false",
-            "trackers.csv=true",
-            "trackers.webhook=http://127.0.0.1:9000/folo",
-        ]);
+        let cfg = set(
+            n(),
+            &[
+                "lora_rank=8",
+                "lora_alpha=4",
+                r#"lora_target={"custom_patterns":["backbone*cv1"]}"#,
+                "lora_train_bn=true",
+                "lora_save_adapter=false",
+                "trackers.csv=true",
+                "trackers.webhook=http://127.0.0.1:9000/folo",
+            ],
+        );
         cfg.validate().unwrap();
         assert_eq!(
             (cfg.lora_rank, cfg.lora_alpha, cfg.lora_train_bn, cfg.lora_save_adapter),
@@ -357,152 +365,89 @@ mod tests {
             json!({ "csv": true, "tensorboard": false, "jsonl": false, "webhook": "http://127.0.0.1:9000/folo" })
         );
         assert_eq!(
-            serde_json::to_value(set(&["lora_target=all_conv1x1"]).lora_target).unwrap(),
+            serde_json::to_value(set(n(), &["lora_target=all_conv1x1"]).lora_target).unwrap(),
             "all_conv1x1"
         );
     }
 
     #[test]
-    fn apply_sets_supports_large_scale_jitter_and_decay() {
+    fn apply_sets_supports_lsj_musgd_multi_scale_and_v2_keys() {
+        // Large-scale jitter & decay keys.
         let base = TrainConfig::for_arch("folo-n");
-        let json = serde_json::to_value(&base).unwrap();
+        let j = serde_json::to_value(&base).unwrap();
         for key in ["scale_min", "scale_max", "decay_epochs"] {
-            assert!(json["augment"].get(key).is_none());
+            assert!(j["augment"].get(key).is_none());
         }
-        let cfg = apply_sets(
-            base,
-            &[
-                "augment.scale_min=0.25".into(),
-                "augment.scale_max=1.75".into(),
-                "augment.decay_epochs=6".into(),
-            ],
-        )
-        .unwrap();
-        cfg.validate().unwrap();
-        let a = cfg.augment;
-        assert_eq!((a.scale_min, a.scale_max, a.decay_epochs), (Some(0.25), Some(1.75), 6));
-        let bad = apply_sets(cfg, &["augment.scale_min=null".into()]).unwrap();
-        assert!(bad.validate().is_err());
+        let lsj = set(base, &["augment.scale_min=0.25", "augment.scale_max=1.75", "augment.decay_epochs=6"]);
+        lsj.validate().unwrap();
+        assert_eq!(
+            (lsj.augment.scale_min, lsj.augment.scale_max, lsj.augment.decay_epochs),
+            (Some(0.25), Some(1.75), 6)
+        );
+        assert!(set(lsj, &["augment.scale_min=null"]).validate().is_err());
+
+        // Multi-scale interval.
+        let ms = set(TrainConfig::for_arch("folo-n"), &["multi_scale=0.25", "multi_scale_interval=16"]);
+        assert_eq!((ms.multi_scale, ms.multi_scale_interval), (0.25, 16));
+        ms.validate().unwrap();
+        assert!(set(ms, &["multi_scale_interval=0"]).validate().is_err());
+
+        // MuSGD normuon & cautious keys.
+        let v2n = TrainConfig::for_arch("folo2-n");
+        let bj = serde_json::to_value(&v2n).unwrap();
+        assert!(bj["musgd"].get("normuon_beta2").is_none() && bj["musgd"].get("cautious").is_none());
+        let mu = set(v2n, &["musgd.normuon_beta2=0.95", "musgd.cautious=true"]);
+        assert_eq!((mu.musgd.normuon_beta2, mu.musgd.cautious), (Some(0.95), true));
+        let clr = set(mu, &["musgd.normuon_beta2=null", "musgd.cautious=false"]);
+        assert_eq!((clr.musgd.normuon_beta2, clr.musgd.cautious), (None, false));
+        let cj = serde_json::to_value(&clr).unwrap();
+        assert!(cj["musgd"].get("normuon_beta2").is_none() && cj["musgd"].get("cautious").is_none());
+
+        // V2 FDR, mHC, STAL, GoLSD, frontier, and ViT backbone keys.
+        let sets = [
+            "v2_fdr_loops=1",
+            "v2_mhc_neck=true",
+            "loss.tal.stal_min_px=16.0",
+            "loss.golsd_weight=0.5",
+            "loss.golsd_temp=2.5",
+        ];
+        let cfg = set(TrainConfig::for_arch("folo2-n"), &sets);
+        assert_eq!((cfg.v2_fdr_loops, cfg.v2_mhc_neck), (Some(1), Some(true)));
+        assert_eq!((cfg.loss.tal.stal_min_px, cfg.loss.golsd_weight, cfg.loss.golsd_temp), (16.0, 0.5, 2.5));
+        let fr_sets = [
+            "v2_wide_p5=true",
+            "v2_spatial_pe=true",
+            "v2_area_attn=true",
+            "v2_aifi_layers=2",
+            "v2_fdr_loops=1",
+            "v2_fdr_cls_ctx=true",
+            "v2_fdr_edge_sample=true",
+            "v2_sparse_refine_k=300",
+            "v2_sparse_refine_layers=2",
+            "v2_sparse_refine_iter=true",
+        ];
+        let fr = set(TrainConfig::for_arch("folo2-l"), &fr_sets);
+        assert_eq!((fr.v2_wide_p5, fr.v2_spatial_pe, fr.v2_area_attn), (Some(true), Some(true), Some(true)));
+        assert_eq!((fr.v2_aifi_layers, fr.v2_fdr_loops, fr.v2_fdr_cls_ctx), (Some(2), Some(1), Some(true)));
+        assert_eq!((fr.v2_fdr_edge_sample, fr.v2_sparse_refine_k), (Some(true), Some(300)));
+        assert_eq!((fr.v2_sparse_refine_layers, fr.v2_sparse_refine_iter), (Some(2), Some(true)));
+        let parsed = <crate::cli::FusionArg as clap::ValueEnum>::from_str("w2", true).unwrap();
+        assert_eq!(folo_vision::fusion::BoxFusion::from(parsed), folo_vision::fusion::BoxFusion::W2);
+        for name in ["dinov2_s", "dinov2_b", "dinov2_b_reg4", "dinov2_l_reg4"] {
+            let vit = set(TrainConfig::for_arch("folo2-l"), &[&format!("v2_vit_backbone={name}")]);
+            assert_eq!(vit.v2_vit_backbone.as_deref(), Some(name));
+            vit.validate().unwrap();
+            assert_eq!(set(vit, &["v2_vit_backbone=null"]).v2_vit_backbone, None);
+        }
     }
 
     #[test]
     fn apply_sets_keeps_distill_error_order() {
-        let error = |sets: &[&str]| {
-            let sets: Vec<_> = sets.iter().map(|s| s.to_string()).collect();
-            apply_sets(TrainConfig::for_arch("folo-n"), &sets).unwrap_err().message
-        };
+        let error = |sets: &[&str]| set_err(TrainConfig::for_arch("folo-n"), sets).message;
         let dir = "distill.vfm_dir=123";
         assert_eq!(error(&[dir, "distill.vfm_gain=bad"]), error(&[dir]));
         let keys = error(&[dir, "unknown=1"]);
         assert!(keys.contains("aux_head_gain, distill"), "{keys}");
-    }
-
-    #[test]
-    fn apply_sets_supports_v2_fdr_mhc_stal_and_golsd_keys() {
-        let base = TrainConfig::for_arch("folo2-n");
-        let cfg = apply_sets(
-            base,
-            &[
-                "v2_fdr_loops=1".into(),
-                "v2_mhc_neck=true".into(),
-                "loss.tal.stal_min_px=16.0".into(),
-                "loss.golsd_weight=0.5".into(),
-                "loss.golsd_temp=2.5".into(),
-            ],
-        )
-        .unwrap();
-        assert_eq!(cfg.v2_fdr_loops, Some(1));
-        assert_eq!(cfg.v2_mhc_neck, Some(true));
-        assert_eq!(cfg.loss.tal.stal_min_px, 16.0);
-        assert_eq!(cfg.loss.golsd_weight, 0.5);
-        assert_eq!(cfg.loss.golsd_temp, 2.5);
-
-        let frontier = apply_sets(
-            TrainConfig::for_arch("folo2-l"),
-            &[
-                "v2_wide_p5=true".into(),
-                "v2_spatial_pe=true".into(),
-                "v2_area_attn=true".into(),
-                "v2_aifi_layers=2".into(),
-                "v2_fdr_loops=1".into(),
-                "v2_fdr_cls_ctx=true".into(),
-                "v2_fdr_edge_sample=true".into(),
-                "v2_sparse_refine_k=300".into(),
-                "v2_sparse_refine_layers=2".into(),
-                "v2_sparse_refine_iter=true".into(),
-            ],
-        )
-        .unwrap();
-        assert_eq!(
-            (
-                frontier.v2_wide_p5,
-                frontier.v2_spatial_pe,
-                frontier.v2_area_attn,
-                frontier.v2_aifi_layers,
-                frontier.v2_fdr_loops,
-                frontier.v2_fdr_cls_ctx,
-                frontier.v2_fdr_edge_sample,
-                frontier.v2_sparse_refine_k,
-                frontier.v2_sparse_refine_layers,
-                frontier.v2_sparse_refine_iter,
-            ),
-            (
-                Some(true),
-                Some(true),
-                Some(true),
-                Some(2),
-                Some(1),
-                Some(true),
-                Some(true),
-                Some(300),
-                Some(2),
-                Some(true),
-            )
-        );
-
-        let parsed = <crate::cli::FusionArg as clap::ValueEnum>::from_str("w2", true).unwrap();
-        assert_eq!(folo_vision::fusion::BoxFusion::from(parsed), folo_vision::fusion::BoxFusion::W2);
-
-        for name in ["dinov2_s", "dinov2_b", "dinov2_b_reg4", "dinov2_l_reg4"] {
-            let vit =
-                apply_sets(TrainConfig::for_arch("folo2-l"), &[format!("v2_vit_backbone={name}")]).unwrap();
-            assert_eq!(vit.v2_vit_backbone.as_deref(), Some(name));
-            vit.validate().unwrap();
-            let vit_cleared = apply_sets(vit, &["v2_vit_backbone=null".into()]).unwrap();
-            assert_eq!(vit_cleared.v2_vit_backbone, None);
-        }
-    }
-
-    #[test]
-    fn apply_sets_supports_musgd_normuon_and_cautious_keys() {
-        let base = TrainConfig::for_arch("folo2-n");
-        let base_json = serde_json::to_value(&base).unwrap();
-        assert!(base_json["musgd"].get("normuon_beta2").is_none());
-        assert!(base_json["musgd"].get("cautious").is_none());
-
-        let cfg =
-            apply_sets(base, &["musgd.normuon_beta2=0.95".into(), "musgd.cautious=true".into()]).unwrap();
-        assert_eq!(cfg.musgd.normuon_beta2, Some(0.95));
-        assert!(cfg.musgd.cautious);
-
-        let cleared =
-            apply_sets(cfg, &["musgd.normuon_beta2=null".into(), "musgd.cautious=false".into()]).unwrap();
-        assert_eq!(cleared.musgd.normuon_beta2, None);
-        assert!(!cleared.musgd.cautious);
-        let cleared_json = serde_json::to_value(&cleared).unwrap();
-        assert!(cleared_json["musgd"].get("normuon_beta2").is_none());
-        assert!(cleared_json["musgd"].get("cautious").is_none());
-    }
-
-    #[test]
-    fn apply_sets_supports_multi_scale_interval() {
-        let base = TrainConfig::for_arch("folo-n");
-        let cfg = apply_sets(base, &["multi_scale=0.25".into(), "multi_scale_interval=16".into()]).unwrap();
-        assert_eq!((cfg.multi_scale, cfg.multi_scale_interval), (0.25, 16));
-        cfg.validate().unwrap();
-
-        let bad = apply_sets(cfg, &["multi_scale_interval=0".into()]).unwrap();
-        assert!(bad.validate().is_err());
     }
 
     fn check_skip_default_key(
@@ -520,7 +465,7 @@ mod tests {
         let mut cur = base;
         let mut first = None;
         for &val in valid {
-            cur = apply_sets(cur, &[format!("{key}={val}")]).unwrap();
+            cur = set(cur, &[&format!("{key}={val}")]);
             cur.validate().unwrap();
             if first.is_none() {
                 first = Some(cur.clone());
@@ -528,187 +473,116 @@ mod tests {
                 assert_eq!(saved(&cur), Some(serde_json::from_str(val).unwrap()), "{key}={val}");
             }
         }
-        let cleared = apply_sets(cur, &[format!("{key}={default_val}")]).unwrap();
+        let cleared = set(cur, &[&format!("{key}={default_val}")]);
         cleared.validate().unwrap();
         assert!(saved(&cleared).is_none(), "{key}={default_val} should omit key");
         for &bad in bad_validate {
-            let out = apply_sets(mk_base(), &[format!("{key}={bad}")]).unwrap();
+            let out = set(mk_base(), &[&format!("{key}={bad}")]);
             assert_eq!(out.validate().unwrap_err().code(), "invalid_config", "{key}={bad}");
         }
         for &bad in bad_parse {
-            let err = apply_sets(mk_base(), &[format!("{key}={bad}")]).unwrap_err();
-            assert_eq!(err.code, "invalid_config", "{key}={bad}");
+            assert_eq!(set_err(mk_base(), &[&format!("{key}={bad}")]).code, "invalid_config", "{key}={bad}");
         }
         (first.unwrap(), cleared)
     }
 
     #[test]
-    fn apply_sets_supports_save_every_steps() {
-        let (cfg, cleared) = check_skip_default_key(
-            || TrainConfig::for_arch("folo-n"),
-            "save_every_steps",
-            &["5"],
-            "0",
-            &[],
-            &["-1", "1.5", "nope", "null"],
-        );
-        assert_eq!((cfg.save_every_steps, cleared.save_every_steps), (5, 0));
-    }
+    fn apply_sets_supports_skip_default_keys() {
+        let v1_n = || TrainConfig::for_arch("folo-n");
+        let v2_n = || TrainConfig::for_arch("folo2-n");
+        let v2_l = || TrainConfig::for_arch("folo2-l");
+        let mk_sparse =
+            || TrainConfig { v2_sparse_refine_k: Some(300), v2_sparse_refine_layers: Some(2), ..v2_n() };
+        let with_teachers =
+            || TrainConfig { distill: Some(folo_vision::DistillConfig::new("t1.folo,t2.folo")), ..v2_n() };
+        const BAD_INT: &[&str] = &["-1", "1.5", "nope", "null"];
+        const BAD_FLT: &[&str] = &["NaN", "nope", "null"];
 
-    #[test]
-    fn apply_sets_supports_transfer_match_classes() {
-        let (enabled, disabled) = check_skip_default_key(
-            || TrainConfig::for_arch("folo2-n"),
-            "transfer_match_classes",
-            &["true"],
-            "false",
-            &[],
-            &[],
-        );
-        assert!(enabled.transfer_match_classes && !disabled.transfer_match_classes);
-    }
+        let (c, z) = check_skip_default_key(v1_n, "save_every_steps", &["5"], "0", &[], BAD_INT);
+        assert_eq!((c.save_every_steps, z.save_every_steps), (5, 0));
 
-    #[test]
-    fn apply_sets_supports_grad_checkpoint() {
-        let (enabled, disabled) = check_skip_default_key(
-            || TrainConfig::for_arch("folo2-l"),
-            "grad_checkpoint",
-            &["true"],
-            "false",
-            &[],
-            &["1", "nope", "null"],
-        );
-        assert!(enabled.grad_checkpoint && !disabled.grad_checkpoint);
-    }
+        let (c, z) = check_skip_default_key(v2_n, "transfer_match_classes", &["true"], "false", &[], &[]);
+        assert!(c.transfer_match_classes && !z.transfer_match_classes);
 
-    #[test]
-    fn apply_sets_supports_aux_head_gain() {
-        let (cfg, cleared) = check_skip_default_key(
-            || TrainConfig::for_arch("folo2-n"),
-            "aux_head_gain",
-            &["0.3"],
-            "0.0",
-            &[],
-            &[],
-        );
-        assert!((cfg.aux_head_gain - 0.3).abs() < 1e-6 && cleared.aux_head_gain == 0.0);
-        let v1_ok = apply_sets(TrainConfig::for_arch("folo-n"), &["aux_head_gain=0.3".into()]).unwrap();
+        let (c, z) =
+            check_skip_default_key(v2_l, "grad_checkpoint", &["true"], "false", &[], &["1", "nope", "null"]);
+        assert!(c.grad_checkpoint && !z.grad_checkpoint);
+
+        let (c, z) = check_skip_default_key(v2_n, "aux_head_gain", &["0.3"], "0.0", &[], &[]);
+        assert!((c.aux_head_gain - 0.3).abs() < 1e-6 && z.aux_head_gain == 0.0);
+        let v1_ok = set(v1_n(), &["aux_head_gain=0.3"]);
         assert!(v1_ok.validate().is_ok() && (v1_ok.aux_head_gain - 0.3).abs() < 1e-6);
-    }
 
-    #[test]
-    fn apply_sets_supports_sparse_aux_and_cdn_keys() {
-        let mk_sparse = || {
-            let mut tc = TrainConfig::for_arch("folo2-n");
-            tc.v2_sparse_refine_k = Some(300);
-            tc.v2_sparse_refine_layers = Some(2);
-            tc
-        };
-        let (aux, aux_clr) = check_skip_default_key(
+        let (c, z) = check_skip_default_key(
             mk_sparse,
             "sparse_aux_gain",
             &["0.5", "1.0"],
             "0.0",
             &["-0.1", "10.5"],
-            &["NaN", "nope", "null"],
+            BAD_FLT,
         );
-        assert!((aux.sparse_aux_gain - 0.5).abs() < 1e-6 && aux_clr.sparse_aux_gain == 0.0);
-
-        let (cdn, cdn_clr) = check_skip_default_key(
+        assert!((c.sparse_aux_gain - 0.5).abs() < 1e-6 && z.sparse_aux_gain == 0.0);
+        let (c, z) = check_skip_default_key(
             mk_sparse,
             "sparse_cdn_gain",
             &["0.75", "2.0"],
             "0.0",
             &["-0.1", "10.5"],
-            &["NaN", "nope", "null"],
+            BAD_FLT,
         );
-        assert!((cdn.sparse_cdn_gain - 0.75).abs() < 1e-6 && cdn_clr.sparse_cdn_gain == 0.0);
+        assert!((c.sparse_cdn_gain - 0.75).abs() < 1e-6 && z.sparse_cdn_gain == 0.0);
+        let (c, z) =
+            check_skip_default_key(mk_sparse, "sparse_cdn_groups", &["3", "8"], "5", &["0", "11"], BAD_INT);
+        assert_eq!((c.sparse_cdn_groups, z.sparse_cdn_groups), (3, 5));
 
-        let (grp, grp_clr) = check_skip_default_key(
-            mk_sparse,
-            "sparse_cdn_groups",
-            &["3", "8"],
-            "5",
-            &["0", "11"],
-            &["-1", "1.5", "nope", "null"],
-        );
-        assert_eq!((grp.sparse_cdn_groups, grp_clr.sparse_cdn_groups), (3, 5));
-    }
-
-    #[test]
-    fn apply_sets_supports_pseudo_weight_gamma() {
-        let (cfg, cleared) = check_skip_default_key(
-            || TrainConfig::for_arch("folo-n"),
+        let (c, z) = check_skip_default_key(
+            v1_n,
             "loss.pseudo_weight_gamma",
             &["1.0", "10.0"],
             "0.0",
             &["-0.1", "10.1"],
-            &["NaN", "nope", "null"],
+            BAD_FLT,
         );
-        assert_eq!((cfg.loss.pseudo_weight_gamma, cleared.loss.pseudo_weight_gamma), (1.0, 0.0));
-        assert_eq!(serde_json::to_value(&cfg).unwrap()["loss"]["pseudo_weight_gamma"], json!(1.0));
-    }
+        assert_eq!((c.loss.pseudo_weight_gamma, z.loss.pseudo_weight_gamma), (1.0, 0.0));
+        assert_eq!(serde_json::to_value(&c).unwrap()["loss"]["pseudo_weight_gamma"], json!(1.0));
 
-    #[test]
-    fn apply_sets_supports_pseudo_ignore_below() {
-        let (cfg, cleared) = check_skip_default_key(
-            || TrainConfig::for_arch("folo-n"),
+        let (c, z) = check_skip_default_key(
+            v1_n,
             "loss.pseudo_ignore_below",
             &["0.25", "0.75"],
             "0.0",
             &["-0.1", "1.0", "1.5"],
-            &["NaN", "nope", "null"],
+            BAD_FLT,
         );
-        assert_eq!((cfg.loss.pseudo_ignore_below, cleared.loss.pseudo_ignore_below), (0.25, 0.0));
-        assert_eq!(serde_json::to_value(&cfg).unwrap()["loss"]["pseudo_ignore_below"], json!(0.25));
-    }
+        assert_eq!((c.loss.pseudo_ignore_below, z.loss.pseudo_ignore_below), (0.25, 0.0));
+        assert_eq!(serde_json::to_value(&c).unwrap()["loss"]["pseudo_ignore_below"], json!(0.25));
 
-    #[test]
-    fn apply_sets_supports_keep_last_epochs() {
-        let (cfg, cleared) = check_skip_default_key(
-            || TrainConfig::for_arch("folo-n"),
-            "keep_last_epochs",
-            &["5", "100"],
-            "0",
-            &["101"],
-            &["-1", "1.5", "nope", "null"],
-        );
-        assert_eq!((cfg.keep_last_epochs, cleared.keep_last_epochs), (5, 0));
-    }
+        let (c, z) = check_skip_default_key(v1_n, "keep_last_epochs", &["5", "100"], "0", &["101"], BAD_INT);
+        assert_eq!((c.keep_last_epochs, z.keep_last_epochs), (5, 0));
 
-    #[test]
-    fn apply_sets_supports_repeat_factor_t() {
-        let (cfg, cleared) = check_skip_default_key(
-            || TrainConfig::for_arch("folo-n"),
+        let (c, z) = check_skip_default_key(
+            v1_n,
             "repeat_factor_t",
             &["0.005", "1.0"],
             "0.0",
             &["-0.1", "1.5"],
-            &["NaN", "nope", "null"],
+            BAD_FLT,
         );
-        assert!((cfg.repeat_factor_t - 0.005).abs() < 1e-7 && cleared.repeat_factor_t == 0.0);
-    }
+        assert!((c.repeat_factor_t - 0.005).abs() < 1e-7 && z.repeat_factor_t == 0.0);
 
-    #[test]
-    fn apply_sets_supports_distill_teacher_weights() {
-        let with_teachers = || TrainConfig {
-            distill: Some(folo_vision::DistillConfig::new("t1.folo,t2.folo")),
-            ..TrainConfig::for_arch("folo2-n")
-        };
-        let (cfg, cleared) = check_skip_default_key(
+        let bad_w = &["[]", "[0.0,1.0]", "[-0.5,1.0]"];
+        let bad_p = &["nope", "0.5", r#"[0.6,"bad"]"#];
+        let (c, z) = check_skip_default_key(
             with_teachers,
             "distill.teacher_weights",
             &["[0.6,0.4]"],
             "null",
-            &["[]", "[0.0,1.0]", "[-0.5,1.0]"],
-            &["nope", "0.5", r#"[0.6,"bad"]"#],
+            bad_w,
+            bad_p,
         );
-        assert_eq!(cfg.distill.as_ref().unwrap().teacher_weights.as_deref(), Some(&[0.6f32, 0.4][..]));
-        assert_eq!(cleared.distill.as_ref().unwrap().teacher_weights, None);
-        let no_distill =
-            apply_sets(TrainConfig::for_arch("folo2-n"), &["distill.teacher_weights=[0.6,0.4]".into()])
-                .unwrap_err();
-        assert_eq!(no_distill.code, "invalid_config");
+        assert_eq!(c.distill.as_ref().unwrap().teacher_weights.as_deref(), Some(&[0.6f32, 0.4][..]));
+        assert_eq!(z.distill.as_ref().unwrap().teacher_weights, None);
+        assert_eq!(set_err(v2_n(), &["distill.teacher_weights=[0.6,0.4]"]).code, "invalid_config");
     }
 
     #[test]
@@ -737,43 +611,22 @@ mod tests {
         let fr = build("folo train --data d --model folo2-l --recipe frontier").unwrap();
         fr.validate().unwrap();
         assert_eq!(
-            (
-                fr.v2_fdr_loops,
-                fr.v2_fdr_cls_ctx,
-                fr.v2_fdr_edge_sample,
-                fr.v2_mhc_neck,
-                fr.v2_iou_head,
-                fr.v2_fullpad,
-                fr.v2_sparse_refine_k,
-                fr.v2_sparse_refine_layers,
-            ),
-            (Some(2), Some(true), Some(true), Some(true), Some(true), Some(true), Some(300), Some(2))
+            (fr.v2_fdr_loops, fr.v2_fdr_cls_ctx, fr.v2_fdr_edge_sample),
+            (Some(2), Some(true), Some(true))
         );
+        assert_eq!((fr.v2_mhc_neck, fr.v2_iou_head, fr.v2_fullpad), (Some(true), Some(true), Some(true)));
+        assert_eq!((fr.v2_sparse_refine_k, fr.v2_sparse_refine_layers), (Some(300), Some(2)));
+        assert_eq!((fr.sparse_cdn_gain, fr.sparse_aux_gain, fr.loss.mal_gamma), (1.0, 0.5, 1.5));
+        assert_eq!((fr.loss.dfl_ot_weight, fr.loss.golsd_weight), (0.25, 0.5));
+        assert_eq!((fr.loss.tal.eps_free, fr.loss.tal.stal_min_px), (true, 16.0));
         assert_eq!(
-            (
-                fr.sparse_cdn_gain,
-                fr.sparse_aux_gain,
-                fr.loss.mal_gamma,
-                fr.loss.dfl_ot_weight,
-                fr.loss.golsd_weight,
-                fr.loss.tal.eps_free,
-                fr.loss.tal.stal_min_px,
-            ),
-            (1.0, 0.5, 1.5, 0.25, 0.5, true, 16.0)
+            (fr.augment.scale_min, fr.augment.scale_max, fr.augment.decay_epochs),
+            (Some(0.1), Some(2.0), 6)
         );
+        assert_eq!((fr.multi_scale, fr.multi_scale_interval, fr.keep_last_epochs), (0.25, 16, 5));
         assert_eq!(
-            (
-                fr.augment.scale_min,
-                fr.augment.scale_max,
-                fr.augment.decay_epochs,
-                fr.multi_scale,
-                fr.multi_scale_interval,
-                fr.keep_last_epochs,
-                fr.ema_mode,
-                fr.cos_lr,
-                fr.lr_schedule,
-            ),
-            (Some(0.1), Some(2.0), 6, 0.25, 16, 5, folo_nn::EmaMode::Power, true, LrScheduleKind::Cosine)
+            (fr.ema_mode, fr.cos_lr, fr.lr_schedule),
+            (folo_nn::EmaMode::Power, true, LrScheduleKind::Cosine)
         );
 
         // 3. Vit recipe selects scale-matched backbone, grad_checkpoint, and auto AdamW + LLRD.
@@ -794,34 +647,13 @@ mod tests {
         )
         .unwrap();
         ov.validate().unwrap();
+        assert_eq!((ov.optimizer, ov.lr0, ov.batch, ov.amp), (OptimizerChoice::Adamw, 0.0003, 8, true));
         assert_eq!(
-            (
-                ov.optimizer,
-                ov.lr0,
-                ov.batch,
-                ov.amp,
-                ov.effective_lr_schedule(),
-                ov.augment.mosaic,
-                ov.loss.mal_gamma,
-                ov.multi_scale,
-                ov.grad_checkpoint,
-                ov.ema_mode,
-                ov.resolved_backbone_lr(),
-            ),
-            (
-                OptimizerChoice::Adamw,
-                0.0003,
-                8,
-                true,
-                LrScheduleKind::Linear,
-                0.5,
-                2.0,
-                0.0,
-                false,
-                folo_nn::EmaMode::Legacy,
-                (0.2, 1.0),
-            )
+            (ov.effective_lr_schedule(), ov.augment.mosaic, ov.loss.mal_gamma),
+            (LrScheduleKind::Linear, 0.5, 2.0)
         );
+        assert_eq!((ov.multi_scale, ov.grad_checkpoint, ov.ema_mode), (0.0, false, folo_nn::EmaMode::Legacy));
+        assert_eq!(ov.resolved_backbone_lr(), (0.2, 1.0));
 
         // 5. Rejects v1 models on frontier/vit, and rejects `--recipe` with `--resume` or `--cloud`.
         for cmd in [
@@ -856,14 +688,11 @@ mod tests {
                     "{base_cmd} --set weight_decay={wd} --set backbone_lr_scale=1.0 --set backbone_layer_decay=1.0"
                 );
                 let parsed = build(&cmd).unwrap();
-                let round_tripped: TrainConfig =
-                    serde_json::from_value(serde_json::to_value(&parsed).unwrap()).unwrap();
-                let acc = round_tripped.accumulate();
-                let resolved_wd = round_tripped.resolved_train(20_000, 80).weight_decay;
-                let want_wd =
-                    folo_nn::optim::effective_weight_decay(wd, round_tripped.batch, acc, round_tripped.nbs);
+                let rt: TrainConfig = serde_json::from_value(serde_json::to_value(&parsed).unwrap()).unwrap();
+                let resolved_wd = rt.resolved_train(20_000, 80).weight_decay;
+                let want_wd = folo_nn::optim::effective_weight_decay(wd, rt.batch, rt.accumulate(), rt.nbs);
                 assert!((resolved_wd - want_wd).abs() < 1e-12, "{cmd}: got {resolved_wd}, want {want_wd}");
-                assert_eq!(round_tripped.resolved_backbone_lr(), (1.0, 1.0), "{cmd}");
+                assert_eq!(rt.resolved_backbone_lr(), (1.0, 1.0), "{cmd}");
             }
         }
 
@@ -874,13 +703,9 @@ mod tests {
             (scale_zero.augment.scale, scale_zero.augment.scale_min, scale_zero.augment.scale_max),
             (0.0, None, None)
         );
-        let scale_and_set = build(
-            "folo train --data d --model folo2-l --recipe frontier --scale 0 \
-             --set augment.scale_min=0.2 --set augment.scale_max=1.5",
-        )
-        .unwrap();
+        let scale_set = build("folo train --data d --model folo2-l --recipe frontier --scale 0 --set augment.scale_min=0.2 --set augment.scale_max=1.5").unwrap();
         assert_eq!(
-            (scale_and_set.augment.scale, scale_and_set.augment.scale_min, scale_and_set.augment.scale_max),
+            (scale_set.augment.scale, scale_set.augment.scale_min, scale_set.augment.scale_max),
             (0.0, Some(0.2), Some(1.5))
         );
         let lin = build("folo train --data d --model folo2-l --recipe frontier --set cos_lr=false").unwrap();
@@ -904,8 +729,7 @@ mod tests {
         src.vit_backbone = Some("vit_t".into());
         apply_weights_backbone(&mut xfer, crate::cli::RecipeArg::Vit, &src);
         assert_eq!(xfer.v2_vit_backbone.as_deref(), Some("vit_t"));
-        let overridden = apply_sets(xfer, &["v2_vit_backbone=dinov2_s".into()]).unwrap();
-        assert_eq!(overridden.v2_vit_backbone.as_deref(), Some("dinov2_s"));
+        assert_eq!(set(xfer, &["v2_vit_backbone=dinov2_s"]).v2_vit_backbone.as_deref(), Some("dinov2_s"));
 
         // 9. `--recipe convnext` resolves its own backbone, keeps the one of ConvNeXt weights, and ignores ViT weights.
         let mut cnx = build("folo train --data d --model folo2-l --recipe convnext").unwrap();
@@ -923,9 +747,11 @@ mod tests {
 
         let rich = build("folo train --data d --model folo2-s --recipe vit --set v2_sta_rich=false").unwrap();
         assert_eq!((vit_s.v2_sta_rich, rich.v2_sta_rich), (Some(true), Some(false)));
-        let both =
+        assert!(
             build("folo train --data d --model folo2-s --recipe vit --set v2_convnext_backbone=convnext_t")
-                .unwrap();
-        assert!(both.validate().is_err());
+                .unwrap()
+                .validate()
+                .is_err()
+        );
     }
 }

@@ -79,6 +79,34 @@ trait Task: 'static {
     -> folo_vision::Result<OnnxExport>;
 }
 
+/// Implements [`Task::Model`], [`Task::load`], [`Task::fuse`], and [`Task::to_onnx`] for a model type exposing
+/// `from_file`, `fuse`, and `to_onnx_with_axes`.
+macro_rules! task_model_methods {
+    ($model:ty) => {
+        type Model = $model;
+
+        fn load(
+            file: &folo_nn::io::FoloFile,
+            purpose: folo_nn::io::Purpose,
+        ) -> folo_vision::Result<Self::Model> {
+            <$model>::from_file(file, purpose).map_err(Into::into)
+        }
+
+        fn fuse(model: &mut Self::Model) -> folo_vision::Result<()> {
+            model.fuse().map_err(Into::into)
+        }
+
+        fn to_onnx(
+            model: &Self::Model,
+            opts: &folo_vision::export::onnx::OnnxOptions,
+            axes: folo_vision::export::onnx::DynamicAxes,
+        ) -> folo_vision::Result<folo_vision::export::onnx::OnnxExport> {
+            model.to_onnx_with_axes(opts, axes)
+        }
+    };
+}
+use task_model_methods;
+
 /// A [`Task`] that finds objects in an image, or ranks the classes of it.
 trait FindTask: Task {
     /// The key of what was found in the records of `predict`.

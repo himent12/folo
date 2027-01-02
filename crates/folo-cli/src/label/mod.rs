@@ -563,21 +563,19 @@ mod tests {
         assert!(hint.contains("id:0") && hint.contains("id:1") && hint.contains("name:0"), "{err:?}");
 
         let hash_named = names(&["circle", "#0"]);
-        assert_eq!(
-            (
-                resolve_class("#0", &hash_named).unwrap(),
-                resolve_class("name:#0", &hash_named).unwrap(),
-                resolve_class("id:0", &hash_named).unwrap()
-            ),
-            (1, 1, 0)
-        );
         let out_of_range = names(&["circle", "5"]);
-        assert_eq!(
-            (resolve_class("5", &out_of_range).unwrap(), resolve_class("1", &out_of_range).unwrap()),
-            (1, 1)
-        );
         let aligned = names(&["0", "1"]);
-        assert_eq!((resolve_class("0", &aligned).unwrap(), resolve_class("1", &aligned).unwrap()), (0, 1));
+        for (list, tok, want) in [
+            (&hash_named, "#0", 1),
+            (&hash_named, "name:#0", 1),
+            (&hash_named, "id:0", 0),
+            (&out_of_range, "5", 1),
+            (&out_of_range, "1", 1),
+            (&aligned, "0", 0),
+            (&aligned, "1", 1),
+        ] {
+            assert_eq!(resolve_class(tok, list).unwrap(), want, "{tok}");
+        }
 
         let sample = "lj_1 image 1 (p0.png)\nBoxes (n class-index x1,y1,x2,y2):\n1 0 2,2,20,20\n2 1 4,4,22,22\nClasses: 0 circle, 1 0";
         let cli_text = disambiguate_view_boxes(sample, &colliding);

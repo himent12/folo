@@ -9,9 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use folo_api::{
-    GenerateRlEnvsRequest, GenerateRlEnvsResponse, LabelAgent, LabelAgentList, RegisterRlBaseModel,
-    RlBaseModel, RlBaseModelList, RlEnv, RlEnvList, RlPolicy, RlPolicyList, RlRun, RlRunConfig, RlRunList,
-    RlRunStatus, json,
+    GenerateRlEnvsRequest, GenerateRlEnvsResponse, LabelAgentList, RegisterRlBaseModel, RlBaseModel,
+    RlBaseModelList, RlEnv, RlEnvList, RlPolicyList, RlRun, RlRunConfig, RlRunList, RlRunStatus, json,
 };
 use folo_client::{Client, encode};
 use folo_server::rl::RlEnvFilter;
@@ -33,25 +32,28 @@ const POLL_SERVER: Duration = Duration::from_millis(250);
 
 /// Dispatches `folo rl <subcommand>`.
 pub fn run(args: RlArgs, out: Out) -> Result<(), CliError> {
-    let conn = Conn { data_dir: args.data_dir, server: args.server, token: args.token, tls_ca: args.tls_ca };
+    let conn = (args.server, args.data_dir, args.token, args.tls_ca);
     match args.command {
         RlCommand::Agents => {
-            let agents = open(&conn, None)?.list_agents()?;
-            out.record(&LabelAgentList { agents: agents.clone() });
+            let agents = open(&conn, None)?
+                .call(|c| Ok(c.get::<LabelAgentList>("/rl/agents")?.agents), |s, rl| rl.list_agents(s))?;
             print::agents(&agents, out);
+            out.record(&LabelAgentList { agents });
         }
         RlCommand::BaseModels => {
-            let models = open(&conn, None)?.list_base_models()?;
-            out.record(&RlBaseModelList { models: models.clone() });
+            let models = open(&conn, None)?.call(
+                |c| Ok(c.get::<RlBaseModelList>("/rl/base-models")?.models),
+                |s, rl| rl.list_base_models(s),
+            )?;
             print::base_models(&models, out);
+            out.record(&RlBaseModelList { models });
         }
         RlCommand::Register(a) => {
             let backend = open(&conn, None)?;
             let remote = backend.is_remote();
             let path = normalize_path(&a.path, remote)?;
             let vae_path = a.vae.as_deref().map(|p| normalize_path(p, remote)).transpose()?;
-            let req = RegisterRlBaseModel { name: a.name, path, vae_path };
-            let model = backend.register_base_model(req)?;
+            let model = backend.register_base_model(RegisterRlBaseModel { name: a.name, path, vae_path })?;
             out.record(&model);
             print::registered(&model, out);
         }
@@ -61,16 +63,36 @@ pub fn run(args: RlArgs, out: Out) -> Result<(), CliError> {
                 base_model_id: a.base.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
                 difficulty: a.difficulty.map(Into::into),
             };
-            let envs = open(&conn, None)?.list_envs(&filter)?;
-            out.record(&RlEnvList { envs: envs.clone() });
+            let envs = open(&conn, None)?.call(
+                |c| {
+                    let params: Vec<_> = [
+                        filter.source.map(|s| ("source", s.as_str())),
+                        filter.base_model_id.as_deref().map(|b| ("base_model_id", b)),
+                        filter.difficulty.map(|d| ("difficulty", d.as_str())),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .map(|(k, v)| format!("{k}={}", encode(v)))
+                    .collect();
+                    let path = if params.is_empty() {
+                        "/rl/envs".into()
+                    } else {
+                        format!("/rl/envs?{}", params.join("&"))
+                    };
+                    Ok(c.get::<RlEnvList>(&path)?.envs)
+                },
+                |_, rl| rl.list_envs(&filter),
+            )?;
             print::envs(&envs, out);
+            out.record(&RlEnvList { envs });
         }
         RlCommand::Generate(a) => generate(&conn, a, out)?,
         RlCommand::Train(a) => train(&conn, a, out)?,
         RlCommand::Runs => {
-            let runs = open(&conn, None)?.list_runs()?;
-            out.record(&RlRunList { runs: runs.clone() });
+            let runs = open(&conn, None)?
+                .call(|c| Ok(c.get::<RlRunList>("/rl/runs")?.runs), |_, rl| rl.list_runs())?;
             print::runs(&runs, out);
+            out.record(&RlRunList { runs });
         }
         RlCommand::Stop(a) => {
             let run = open(&conn, None)?.stop_run(&a.id)?;
@@ -78,20 +100,16 @@ pub fn run(args: RlArgs, out: Out) -> Result<(), CliError> {
             out.human(format!("{}: {} ({})", run.id, run.status.as_str(), run.name));
         }
         RlCommand::Policies => {
-            let policies = open(&conn, None)?.list_policies()?;
-            out.record(&RlPolicyList { policies: policies.clone() });
+            let policies = open(&conn, None)?
+                .call(|c| Ok(c.get::<RlPolicyList>("/rl/policies")?.policies), |_, rl| rl.list_policies())?;
             print::policies(&policies, out);
+            out.record(&RlPolicyList { policies });
         }
     }
     Ok(())
 }
 
-struct Conn {
-    data_dir: Option<PathBuf>,
-    server: Option<String>,
-    token: Option<String>,
-    tls_ca: Option<PathBuf>,
-}
+type Conn = (Option<String>, Option<PathBuf>, Option<String>, Option<PathBuf>);
 
 enum RlBackend {
     Http { client: Client },
@@ -141,76 +159,25 @@ impl RlBackend {
         }
     }
 
-    fn list_agents(&self) -> Result<Vec<LabelAgent>, CliError> {
-        self.call(|c| Ok(c.get::<LabelAgentList>("/rl/agents")?.agents), |s, rl| rl.list_agents(s))
-    }
-
-    fn list_base_models(&self) -> Result<Vec<RlBaseModel>, CliError> {
-        self.call(|c| Ok(c.get::<RlBaseModelList>("/rl/base-models")?.models), |s, rl| rl.list_base_models(s))
-    }
-
     fn register_base_model(&self, req: RegisterRlBaseModel) -> Result<RlBaseModel, CliError> {
         self.call_with(req, |c, r| c.post("/rl/base-models", &r), |_, rl, r| rl.register_base_model(r))
-    }
-
-    fn list_envs(&self, filter: &RlEnvFilter) -> Result<Vec<RlEnv>, CliError> {
-        self.call(
-            |c| {
-                let params: Vec<_> = [
-                    filter.source.map(|s| ("source", s.as_str())),
-                    filter.base_model_id.as_deref().map(|b| ("base_model_id", b)),
-                    filter.difficulty.map(|d| ("difficulty", d.as_str())),
-                ]
-                .into_iter()
-                .flatten()
-                .map(|(k, v)| format!("{k}={}", encode(v)))
-                .collect();
-                let path = if params.is_empty() {
-                    "/rl/envs".into()
-                } else {
-                    format!("/rl/envs?{}", params.join("&"))
-                };
-                Ok(c.get::<RlEnvList>(&path)?.envs)
-            },
-            |_, rl| rl.list_envs(filter),
-        )
-    }
-
-    fn get_env(&self, id: &str) -> Result<RlEnv, CliError> {
-        self.call(|c| c.get(&format!("/rl/envs/{}", encode(id))), |_, rl| rl.get_env(id))
     }
 
     fn generate_envs(&self, req: GenerateRlEnvsRequest) -> Result<GenerateRlEnvsResponse, CliError> {
         self.call_with(req, |c, r| c.post("/rl/envs/generate", &r), |s, rl, r| rl.generate_envs(s, r))
     }
 
-    fn list_runs(&self) -> Result<Vec<RlRun>, CliError> {
-        self.call(|c| Ok(c.get::<RlRunList>("/rl/runs")?.runs), |_, rl| rl.list_runs())
-    }
-
-    fn create_run(&self, config: RlRunConfig) -> Result<RlRun, CliError> {
-        self.call_with(config, |c, r| c.post("/rl/runs", &r), |s, rl, r| rl.create_run(s, r))
-    }
-
-    fn get_run(&self, id: &str) -> Result<RlRun, CliError> {
-        self.call(|c| c.get(&format!("/rl/runs/{}", encode(id))), |_, rl| rl.get_run(id))
-    }
-
     fn stop_run(&self, id: &str) -> Result<RlRun, CliError> {
         self.call(|c| c.post_empty(&format!("/rl/runs/{}/stop", encode(id))), |_, rl| rl.stop_run(id))
-    }
-
-    fn list_policies(&self) -> Result<Vec<RlPolicy>, CliError> {
-        self.call(|c| Ok(c.get::<RlPolicyList>("/rl/policies")?.policies), |_, rl| rl.list_policies())
     }
 }
 
 fn open(conn: &Conn, device: Option<&str>) -> Result<RlBackend, CliError> {
     match resolve_store(
-        conn.server.as_deref(),
-        conn.data_dir.clone(),
-        conn.token.as_deref(),
-        conn.tls_ca.as_deref(),
+        conn.0.as_deref(),
+        conn.1.clone(),
+        conn.2.as_deref(),
+        conn.3.as_deref(),
         Some("see `folo rl --help`"),
     )? {
         ResolvedStore::Http { url, tls_ca, .. } => {
@@ -218,7 +185,7 @@ fn open(conn: &Conn, device: Option<&str>) -> Result<RlBackend, CliError> {
                 Some(ca) => Client::with_tls_ca(&url, CONNECT_TIMEOUT, REQUEST_TIMEOUT, ca),
                 None => Client::with_timeouts(&url, CONNECT_TIMEOUT, REQUEST_TIMEOUT),
             };
-            if let Some(tok) = conn.token.as_deref() {
+            if let Some(tok) = conn.2.as_deref() {
                 client = client.token(tok);
             }
             Ok(RlBackend::Http { client })
@@ -288,7 +255,11 @@ fn train(conn: &Conn, a: RlTrainArgs, out: Out) -> Result<(), CliError> {
 
     if let Some(agent) = a.agent {
         let action_space = match env_ids.first() {
-            Some(first_env_id) => Some(backend.get_env(first_env_id)?.action_space),
+            Some(id) => Some(
+                backend
+                    .call(|c| c.get::<RlEnv>(&format!("/rl/envs/{}", encode(id))), |_, rl| rl.get_env(id))?
+                    .action_space,
+            ),
             None => None,
         };
         let req = gen_envs_req(
@@ -342,7 +313,7 @@ fn train(conn: &Conn, a: RlTrainArgs, out: Out) -> Result<(), CliError> {
         );
     }
 
-    let run = backend.create_run(config)?;
+    let run = backend.call_with(config, |c, r| c.post("/rl/runs", &r), |s, rl, r| rl.create_run(s, r))?;
     if !want_wait {
         out.record(&run);
         print::run_started(&run, out);
@@ -367,7 +338,10 @@ fn train(conn: &Conn, a: RlTrainArgs, out: Out) -> Result<(), CliError> {
             asked_stop = true;
             let _ = backend.stop_run(&run.id);
         }
-        let current = backend.get_run(&run.id)?;
+        let current = backend.call(
+            |c| c.get::<RlRun>(&format!("/rl/runs/{}", encode(&run.id))),
+            |_, rl| rl.get_run(&run.id),
+        )?;
         if !printed_transfer && let Some(t) = &current.transfer {
             print::transfer(t, out);
             printed_transfer = true;
@@ -414,22 +388,20 @@ fn validate_train_args(a: &RlTrainArgs) -> Result<(), CliError> {
     if a.envs.iter().all(|s| s.trim().is_empty()) && a.agent.is_none() {
         return Err(usage("pass at least one --envs ID or pass --agent to generate environments first"));
     }
-    if let Some(n) = a.generate_envs
-        && !bounds::RL_ENV_COUNT.contains_u64(u64::from(n))
-    {
-        return Err(usage(format!("--generate-envs must be in 1..=12, got {n}")));
-    }
-    let checks: &[(&str, u64, bounds::NumericBounds, &str)] = &[
-        ("--iterations", u64::from(a.iterations), bounds::TRAIN_EPOCHS, "1..=10000"),
-        ("--episodes-per-env", u64::from(a.episodes_per_env), bounds::RL_EPISODES_PER_ENV, "1..=500"),
-        ("--dyna-rounds", u64::from(a.dyna_rounds), bounds::RL_DYNA_ROUNDS, "1..=100"),
-        ("--horizon", u64::from(a.horizon), bounds::RL_HORIZON, "1..=64"),
-        ("--batch-size", u64::from(a.batch_size), bounds::RL_BATCH_SIZE, "1..=512"),
-        ("--adapt-epochs", u64::from(a.adapt_epochs), bounds::RL_ADAPT_EPOCHS, "0..=100"),
+    let checks: &[(&str, Option<u64>, bounds::NumericBounds, &str)] = &[
+        ("--generate-envs", a.generate_envs.map(u64::from), bounds::RL_ENV_COUNT, "1..=12"),
+        ("--iterations", Some(u64::from(a.iterations)), bounds::TRAIN_EPOCHS, "1..=10000"),
+        ("--episodes-per-env", Some(u64::from(a.episodes_per_env)), bounds::RL_EPISODES_PER_ENV, "1..=500"),
+        ("--dyna-rounds", Some(u64::from(a.dyna_rounds)), bounds::RL_DYNA_ROUNDS, "1..=100"),
+        ("--horizon", Some(u64::from(a.horizon)), bounds::RL_HORIZON, "1..=64"),
+        ("--batch-size", Some(u64::from(a.batch_size)), bounds::RL_BATCH_SIZE, "1..=512"),
+        ("--adapt-epochs", Some(u64::from(a.adapt_epochs)), bounds::RL_ADAPT_EPOCHS, "0..=100"),
     ];
     for &(flag, val, b, range) in checks {
-        if !b.contains_u64(val) {
-            return Err(usage(format!("{flag} must be in {range}, got {val}")));
+        if let Some(v) = val
+            && !b.contains_u64(v)
+        {
+            return Err(usage(format!("{flag} must be in {range}, got {v}")));
         }
     }
     let gpu_ord = a.device.strip_prefix("gpu:").and_then(|n| n.parse::<u32>().ok());
@@ -478,23 +450,23 @@ mod tests {
 
     #[test]
     fn generate_and_train_validate_bounds_upfront_without_network_io() {
-        let parse = |args: &[&str]| {
+        let check = |args: &[&str], needle: &str| {
             let mut argv = vec!["folo", "rl"];
             argv.extend_from_slice(args);
             argv.extend_from_slice(&["--server", "http://127.0.0.1:9"]);
             let Command::Rl(cmd) = Cli::try_parse_from(argv).unwrap().command else { panic!() };
-            cmd
+            let err = run(cmd, Out { json: true }).unwrap_err();
+            assert_eq!((err.exit, err.code.as_str()), (ExitCode::Usage, "usage"), "{args:?}");
+            assert!(err.message.contains(needle), "{args:?}: {}", err.message);
         };
-        let out = Out { json: true };
         for bad in ["0", "13"] {
-            let err =
-                run(parse(&["generate", "--agent", "codex", "--base", "omni:om_1", "--count", bad]), out)
-                    .unwrap_err();
-            assert_eq!((err.exit, err.code.as_str()), (ExitCode::Usage, "usage"));
-            assert!(err.message.contains("--count"), "{}", err.message);
+            check(&["generate", "--agent", "codex", "--base", "omni:om_1", "--count", bad], "--count");
+            check(
+                &["train", "--base", "omni:om_1", "--agent", "codex", "--generate-envs", bad],
+                "--generate-envs",
+            );
         }
-        let err = run(parse(&["train", "--base", "omni:om_1"]), out).unwrap_err();
-        assert_eq!((err.exit, err.code.as_str()), (ExitCode::Usage, "usage"));
+        check(&["train", "--base", "omni:om_1"], "");
         for (flag, bad) in [
             ("--iterations", "0"),
             ("--episodes-per-env", "0"),
@@ -504,20 +476,7 @@ mod tests {
             ("--adapt-epochs", "101"),
             ("--device", "tpu:0"),
         ] {
-            let err =
-                run(parse(&["train", "--base", "omni:om_1", "--envs", "builtin:arena", flag, bad]), out)
-                    .unwrap_err();
-            assert_eq!((err.exit, err.code.as_str()), (ExitCode::Usage, "usage"), "{flag}={bad}");
-            assert!(err.message.contains(flag), "{}", err.message);
-        }
-        for bad in ["0", "13"] {
-            let err = run(
-                parse(&["train", "--base", "omni:om_1", "--agent", "codex", "--generate-envs", bad]),
-                out,
-            )
-            .unwrap_err();
-            assert_eq!((err.exit, err.code.as_str()), (ExitCode::Usage, "usage"));
-            assert!(err.message.contains("--generate-envs"), "{}", err.message);
+            check(&["train", "--base", "omni:om_1", "--envs", "builtin:arena", flag, bad], flag);
         }
     }
 }

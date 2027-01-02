@@ -5,7 +5,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use super::common::{Cli, assert_match, folo_cmd, read_json, run_cmd, varr, vs};
+use super::common::{Cli, assert_match, described_arg, read_json, varr, vs};
 use super::{first_file, tiny_run};
 
 fn write_thresholds(path: &Path, global_conf: f64, classes: &[(usize, f64)]) {
@@ -26,9 +26,7 @@ fn val_save_thresholds_and_predict_thresholds_round_trip() {
     let first_img = first_file(&tiny.images);
     let t = Cli::new("cli-s15-thresholds").cpu().with(&[&tiny.best, &tiny.data, &tiny.images, &first_img]);
 
-    let recs = t.lines("val --model {0} --data {1} --save-thresholds @calibrated/thresholds.json --imgsz 64");
-    assert_eq!(recs.len(), 1);
-    let rec = &recs[0];
+    let rec = t.one("val --model {0} --data {1} --save-thresholds @calibrated/thresholds.json --imgsz 64");
     let per_class = varr(&rec["thresholds"]["per_class"]);
     assert!(rec["thresholds"]["global"]["best_conf"].is_f64() && rec["thresholds"]["macro_f1"].is_f64());
     assert!(!per_class.is_empty() && vs(&rec["thresholds_saved"]).ends_with("thresholds.json"));
@@ -40,11 +38,8 @@ fn val_save_thresholds_and_predict_thresholds_round_trip() {
         json!({"global": rec["thresholds"]["global"], "per_class": rec["thresholds"]["per_class"], "macro_f1": rec["thresholds"]["macro_f1"]}),
     );
 
-    let a = t.args(
-        "val --model {0} --data {1} --imgsz 64 --device cpu --save-thresholds @calibrated/thresholds.json",
-    );
-    let (code, out, err) = run_cmd(folo_cmd().args(a));
-    assert!(code == 0 && out.contains("calibrated thresholds:"), "{err}\n{out}");
+    let out = t.text("val --model {0} --data {1} --imgsz 64 --save-thresholds @calibrated/thresholds.json");
+    assert!(out.contains("calibrated thresholds:"), "{out}");
 
     for spec in [
         "predict --model {0} --thresholds @calibrated/thresholds.json {3} --imgsz 64",
@@ -93,15 +88,10 @@ fn thresholds_cli_errors_and_describe_schema() {
     assert_eq!(std::fs::metadata(&tiny.best).unwrap().len(), weights_before);
     assert_eq!(t.run("predict --model {0} --conf 0.25 --thresholds @oob.json {2}").0, 2);
 
-    let val_d = t.ok("describe val");
-    assert_eq!(
-        varr(&val_d["args"]).iter().find(|a| a["long"] == "--save-thresholds").unwrap()["type"],
-        "path"
-    );
+    assert_eq!(described_arg(&t.ok("describe val"), "save_thresholds")["type"], "path");
     let pred_d = t.ok("describe predict");
-    let find = |f: &str| varr(&pred_d["args"]).iter().find(|a| a["long"] == f).unwrap();
-    let (thr, conf) = (find("--thresholds"), find("--conf"));
-    assert_eq!(thr["type"], "path");
-    assert!(varr(&thr["conflicts_with"]).iter().any(|v| v == "--conf"));
-    assert!(varr(&conf["conflicts_with"]).iter().any(|v| v == "--thresholds"));
+    let th = described_arg(&pred_d, "thresholds");
+    assert_eq!(th["type"], "path");
+    assert!(varr(&th["conflicts_with"]).iter().any(|v| v == "--conf"));
+    assert!(varr(&described_arg(&pred_d, "conf")["conflicts_with"]).iter().any(|v| v == "--thresholds"));
 }

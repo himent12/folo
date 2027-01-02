@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use super::common::write_synth_yolo;
 use super::harness::{
     ALL_TOOLS, Client, assert_match, s, save_tiny_model, spawn_cpu, spawn_old, spawn_weights_old, tmp_dir,
-    varr, vs, vstr, write_files,
+    varr, vmap_str, vs, vstr, vu, write_files,
 };
 
 fn wait_run(c: &mut Client, run_id: &str, secs: u64, done: impl Fn(&Value) -> bool) -> Value {
@@ -68,7 +68,7 @@ fn real_store_end_to_end() {
     let mid = vstr(&done["model_id"]);
 
     let models = c.chk0("list_models");
-    let ids = super::harness::vmap_str(&models["items"], "id");
+    let ids = vmap_str(&models["items"], "id");
     assert!(ids.contains(&mid.as_str()) && ids.contains(&format!("{mid}-last").as_str()));
 
     let mut other = tiny(1, "other-arch");
@@ -96,19 +96,13 @@ fn real_store_end_to_end() {
     c.read_err(&format!("{run_uri}/samples/9"));
 
     let x_f16 = c.chk("export", json!({"model_id": mid, "format": "folo-f16"}));
-    assert_eq!(std::fs::metadata(vs(&x_f16["path"])).unwrap().len(), super::harness::vu(&x_f16["bytes"]));
+    assert_eq!(std::fs::metadata(vs(&x_f16["path"])).unwrap().len(), vu(&x_f16["bytes"]));
     let x_onnx = c.chk("export", json!({"model_id": mid, "format": "onnx"}));
     let ox_p = vs(&x_onnx["path"]);
-    assert!(
-        ox_p.ends_with(".onnx")
-            && std::fs::metadata(ox_p).unwrap().len() == super::harness::vu(&x_onnx["bytes"])
-    );
+    assert!(ox_p.ends_with(".onnx") && std::fs::metadata(ox_p).unwrap().len() == vu(&x_onnx["bytes"]));
     let a = json!({"model_id": mid, "format": "onnx", "half": true, "decode": true, "dynamic": true});
     let h = c.chk("export", a);
-    assert!(
-        vs(&h["path"]).ends_with("-decoded-f16.onnx")
-            && super::harness::vu(&h["bytes"]) < super::harness::vu(&x_onnx["bytes"]) * 3 / 4
-    );
+    assert!(vs(&h["path"]).ends_with("-decoded-f16.onnx") && vu(&h["bytes"]) < vu(&x_onnx["bytes"]) * 3 / 4);
     c.tool_error("export", json!({"model_id": mid, "format": "folo-f16", "half": true}), "invalid_arguments");
 
     let long_id = vstr(&c.chk("train", tiny(200, "tiny-long"))["run_id"]);
@@ -236,11 +230,7 @@ fn s12_val_diagnostics_dynamic_export_and_dataset_curate() {
     let mid = vstr(&merged["dataset_id"]);
 
     let f = c.chk("filter_dataset", json!({"dataset_id": mid, "name": "s12_circles", "format": "coco", "include_classes": ["circle"], "drop_empty_images": true}));
-    assert!(
-        f["classes"] == json!(["circle"])
-            && f["dataset_id"].is_string()
-            && super::harness::vu(&f["kept_boxes"]) > 0
-    );
+    assert!(f["classes"] == json!(["circle"]) && f["dataset_id"].is_string() && vu(&f["kept_boxes"]) > 0);
     let t =
         c.chk("filter_dataset", json!({"dataset_id": mid, "name": "s12_typo", "exclude_classes": ["quda"]}));
     assert_eq!(t["unmatched_classes"], json!(["quda"]));

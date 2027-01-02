@@ -5,7 +5,10 @@ mod common;
 
 use std::path::Path;
 
-use common::{Cli, assert_match, assert_omits, events_of, varr, vf, vs, vu, write_files};
+use common::{
+    Cli, assert_annotated, assert_contains_all, assert_match, assert_omits, events_of, varr, vf, vs, vu,
+    write_files,
+};
 use folo_core::Tensor;
 use folo_core::rng::Rng;
 use folo_data::dataset::semseg::ClassMask;
@@ -94,13 +97,6 @@ fn files(t: &Cli) -> FoloSemSegModel {
     model
 }
 
-/// The records of a command, and what it says to people.
-fn both(t: &Cli, spec: &str) -> (Vec<Value>, String) {
-    let (code, lines, text) = t.run(spec);
-    assert_eq!(code, 0, "{spec}: {text}");
-    (lines, text)
-}
-
 fn mean(values: &[Option<f64>]) -> f64 {
     let values: Vec<_> = values.iter().flatten().collect();
     values.iter().copied().sum::<f64>() / values.len() as f64
@@ -140,11 +136,7 @@ fn the_scores_are_those_of_the_masks_that_predict_saves() {
             assert_eq!((vs(&one["name"]), vu(&one["pixels"])), (CLASSES[class], counts[class]));
             assert!((vf(&one["fraction"]) - counts[class] as f64 / (w * h) as f64).abs() < 1e-6, "{one}");
         }
-        let [source, copy] =
-            [&t.join("data/images/val").join(format!("{name}.png")), Path::new(vs(&image["saved"]))]
-                .map(|path| folo_data::read_image(path).unwrap());
-        assert_eq!((source.width, source.height), (copy.width, copy.height));
-        assert_ne!(source.data, copy.data, "the copy shows the classes");
+        assert_annotated(image);
     }
     let done = lines.last().unwrap();
     assert_match(done, json!({ "event": "done", "task": "semseg", "images": 3, "failed": 0 }));
@@ -161,7 +153,7 @@ fn the_scores_are_those_of_the_masks_that_predict_saves() {
     assert_eq!((of_truth[3], ious[3], ious[4]), (0, Some(0.0), None));
     assert!(predicted[3] > 0 && ious[0] > Some(0.0), "{confusion:?}");
 
-    let (lines, text) = both(&t, "val --model @semseg.folo --data @data --batch 2");
+    let (lines, text) = t.both("val --model @semseg.folo --data @data --batch 2");
     let val = &lines[0];
     let pixels: u64 = of_truth.iter().sum();
     assert_match(
@@ -193,15 +185,16 @@ fn the_scores_are_those_of_the_masks_that_predict_saves() {
             assert!(close, "{key}: {want:?} in {one}");
         }
     }
-    for needle in [
-        "(3 images) at 64px",
-        "pixel acc",
-        "mean IoU over 4 of 5 classes",
-        "mean accuracy over 3 (in the masks)",
-        "an IoU of 0: ghost",
-    ] {
-        assert!(text.contains(needle), "{needle}: {text}");
-    }
+    assert_contains_all(
+        &text,
+        &[
+            "(3 images) at 64px",
+            "pixel acc",
+            "mean IoU over 4 of 5 classes",
+            "mean accuracy over 3 (in the masks)",
+            "an IoU of 0: ghost",
+        ],
+    );
     let row = |name: &str| text.lines().find_map(|l| l.trim_start().strip_prefix(name)).unwrap_or_default();
     assert_eq!(row("never ").split_whitespace().collect::<Vec<_>>(), ["-", "-", "0.000"], "{text}");
     assert!(row("ghost ").trim_start().starts_with("0.000"), "{text}");
@@ -211,10 +204,10 @@ fn the_scores_are_those_of_the_masks_that_predict_saves() {
 fn masks_are_written_only_on_request_and_never_over_those_of_the_dataset() {
     let t = Cli::new("task-semseg-save").cpu();
     files(&t);
-    let predict = "predict --model @semseg.folo @data/images/val";
-    let (_, text) = both(&t, &format!("{predict} --max-frames 1 --save @out --save-maps"));
+    let pred = t.sub("predict --model @semseg.folo @data/images/val");
+    let (_, text) = pred.both("--max-frames 1 --save @out --save-maps");
     assert!(text.contains("masks in ") && text.contains("semseg ") && text.contains("% "), "{text}");
-    let lines = t.lines(&format!("{predict} --save @pictures"));
+    let lines = pred.lines("--save @pictures");
     assert_omits(&lines[0], &["mask"]);
     assert_omits(lines.last().unwrap(), &["masks_saved_to"]);
     assert!(!t.join("pictures/masks").exists());
@@ -222,14 +215,18 @@ fn masks_are_written_only_on_request_and_never_over_those_of_the_dataset() {
     let read =
         || PICTURES.map(|(name, _)| std::fs::read(t.join(format!("data/masks/val/{name}.png"))).unwrap());
     let before = read();
-    for flags in ["", " --save-maps"] {
-        let e = t.usage(&format!("{predict} --save @data/masks/val{flags}"));
-        assert!(vs(&e["message"]).contains("would overwrite the mask of"), "{e}");
-    }
+    pred.usage_msgs(&[
+        ("would overwrite the mask of", "--save @data/masks/val"),
+        ("would overwrite the mask of", "--save @data/masks/val --save-maps"),
+    ]);
     assert_eq!(read(), before);
     // A source folder with a `masks` folder of its own.
-    let e = t.usage("predict --model @semseg.folo @data --save @mixed --save-maps");
-    assert!(vs(&e["message"]).contains("--save-maps would mix masks with"), "{e}");
+    t.err_msg(
+        2,
+        "usage",
+        "--save-maps would mix masks with",
+        "predict --model @semseg.folo @data --save @mixed --save-maps",
+    );
 }
 
 #[test]
@@ -259,7 +256,7 @@ fn a_dataset_that_does_not_fit_is_refused() {
     for mask in ["val/a.png", "train/d.png"] {
         std::fs::remove_file(t.join("data/masks").join(mask)).unwrap();
     }
-    let (lines, text) = both(&t, val);
+    let (lines, text) = t.both(val);
     assert_match(&lines[0], json!({ "images": 2, "skipped_images": 1 }));
     assert!(text.contains("warning: 1 image(s) are left out") && text.contains("no mask for"), "{text}");
 }

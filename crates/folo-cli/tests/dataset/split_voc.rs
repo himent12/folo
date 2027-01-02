@@ -1,7 +1,7 @@
 //! Integration tests for `folo dataset split`, Pascal VOC support across dataset commands,
 //! and duplicate / train-val split-leakage reporting in `folo dataset check`.
 
-use crate::common::{Cli, assert_match, folo, s, try_file_symlink, varr, vu};
+use crate::common::{Cli, assert_match, try_file_symlink, varr, vu};
 use serde_json::json;
 
 #[test]
@@ -70,7 +70,7 @@ fn dataset_check_surfaces_duplicate_and_train_val_split_leakage() {
     assert!(varr(&chk["issues"]).iter().any(|i| i["kind"] == "duplicate_image"
         && i["message"].as_str().is_some_and(|m| m.starts_with("split leakage ("))));
 
-    let (code, out, _) = folo(&["dataset", "check", s(&ds)]);
+    let (code, out, _) = t.run_raw("dataset check @leaked");
     assert!(
         code == 1 && out.contains("cross-split duplicate leakage") && out.contains("remove duplicate copies")
     );

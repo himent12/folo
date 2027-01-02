@@ -4,12 +4,11 @@ use std::path::Path;
 
 use folo_api::{LogLevel, json};
 use folo_core::rng::Rng;
+use folo_data::Split;
 use folo_data::dataset::depth::{
     DepthBatch, DepthDataset, DepthFiles, DepthLoaderConfig, LoadedDepth, epoch_batches,
 };
-use folo_data::{AugmentConfig, Split};
 use folo_nn::Module;
-use folo_vision::TrainConfig;
 use folo_vision::depth::{
     DEPTH_STRIDE, DepthEvalConfig, DepthLossConfig, DepthRange, DepthTrainConfig, DepthTrainer,
     FoloDepthModel,
@@ -54,11 +53,10 @@ pub(super) fn train(args: &TrainArgs, out: Out) -> Result<(), CliError> {
         warnings.extend(normalized_maps(files, asked)?);
     }
     warnings.extend(far_depths(&data.train, settings.range));
-    let device = setup::device(args)?;
     let (weights, scratch) = (start.path().map(json::path), start.path().is_none());
     let (mut model, log) = build(start, &args.model, settings.range, settings.fit.seed)?;
-    model.to_device(device).map_err(|e| eng(e.into()))?;
-    let like = as_detector(&settings.fit, args.patience);
+    let device = setup::place_train(args, &mut model)?;
+    let like = setup::as_detector_cfg!(&settings.fit, args.patience);
     let short = setup::own_short_run_warnings("depth model", "wrong depths", &like, images[0], scratch);
     warnings.extend(short.map_err(eng)?);
 
@@ -137,7 +135,7 @@ impl Settings {
     fn checked(self, patience: u32, complete: bool) -> Result<Self, CliError> {
         let eng = |e| engine_error("train", e);
         // The detection trainer knows the range of each setting.
-        as_detector(&self.fit, patience).validate().map_err(eng)?;
+        setup::as_detector_cfg!(&self.fit, patience).validate().map_err(eng)?;
         let DepthRange { min_depth, max_depth } = self.range;
         if complete || !(min_depth.is_finite() && max_depth.is_finite()) {
             self.range.check().map_err(eng)?;
@@ -172,28 +170,6 @@ impl Settings {
         let wrong = |e: serde_json::Error| setup::bad_set(format!("--set: {e}"), EXAMPLE);
         let Own { loss, depth_scale, range } = serde_json::from_value(own).map_err(wrong)?;
         Ok(Settings { fit: serde_json::from_value(all.into()).map_err(wrong)?, loss, range, depth_scale })
-    }
-}
-
-/// The settings as those of a detector's run, for its checks and warnings.
-fn as_detector(cfg: &DepthTrainConfig, patience: u32) -> TrainConfig {
-    TrainConfig {
-        epochs: u32::try_from(cfg.epochs).unwrap_or(u32::MAX),
-        batch: cfg.batch,
-        nbs: cfg.nbs,
-        imgsz: cfg.imgsz,
-        lr0: cfg.lr0,
-        lrf: cfg.lrf,
-        momentum: cfg.momentum,
-        weight_decay: cfg.weight_decay,
-        warmup_epochs: cfg.warmup_epochs,
-        warmup_bias_lr: cfg.warmup_bias_lr,
-        warmup_momentum: cfg.warmup_momentum,
-        clip_grad_norm: cfg.clip_grad_norm,
-        patience,
-        seed: cfg.seed,
-        augment: AugmentConfig { fliplr: cfg.flip_lr, ..Default::default() },
-        ..Default::default()
     }
 }
 
@@ -321,16 +297,9 @@ impl Epochs for Training {
         let shown = ["AbsRel", "RMSE", "<1.25"];
         let all = val.columns.iter().copied().zip(val.overall.iter().copied());
         (val.columns, val.overall) = all.filter(|(name, _)| shown.contains(name)).unzip();
-        let unreadable = trainer.unreadable();
-        if unreadable.len() > *skipped {
-            *skipped = unreadable.len();
-            let (&index, reason) = unreadable.iter().next().expect("there are some");
-            let file = json::path(&data.train.entries()[index].image);
-            val.warnings.push(format!(
-                "{} training image(s) could not be read; the first: {file}: {reason}",
-                unreadable.len()
-            ));
-        }
+        val.warnings.extend(setup::training_unreadable(trainer.unreadable(), skipped, |i| {
+            json::path(&data.train.entries()[i].image)
+        }));
         Ok(Some(Epoch { loss: vec![("silog", silog), ("grad", grad)], total: silog + grad, val }))
     }
 

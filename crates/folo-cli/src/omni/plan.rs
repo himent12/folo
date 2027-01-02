@@ -356,19 +356,14 @@ pub(super) fn parse_objectives(specs: &[String]) -> Result<ParsedObjectives, Cli
                 weight: opt_w(&parts[1..], "weight", "expected `neural-reward[:weight]`")?,
             },
             "approach" => {
-                let [_, a, t, rest @ ..] = parts.as_slice() else {
-                    return Err(bad_objective(raw, "expected `approach:<actor>:<target>[:weight]`"));
-                };
-                let weight = opt_w(rest, "weight", "expected `approach:<actor>:<target>[:weight]`")?;
+                let exp = "expected `approach:<actor>:<target>[:weight]`";
+                let [_, a, t, rest @ ..] = parts.as_slice() else { return Err(bad_objective(raw, exp)) };
+                let weight = opt_w(rest, "weight", exp)?;
                 OmniPlanObjective::Approach { actor_class: (*a).into(), target_class: (*t).into(), weight }
             }
             "avoid" => {
-                let [_, a, h, rest @ ..] = parts.as_slice() else {
-                    return Err(bad_objective(
-                        raw,
-                        "expected `avoid:<actor>:<hazard>[:weight]` or `avoid:<actor>:<hazard>:<min_dist>:<penalty>`",
-                    ));
-                };
+                let exp = "expected `avoid:<actor>:<hazard>[:weight]` or `avoid:<actor>:<hazard>:<min_dist>:<penalty>`";
+                let [_, a, h, rest @ ..] = parts.as_slice() else { return Err(bad_objective(raw, exp)) };
                 let (min_dist_norm, penalty) = match rest {
                     [] => (0.25, 1.0),
                     [w] => (0.25, parse_finite_f32(w, raw, "weight")?),
@@ -379,12 +374,7 @@ pub(super) fn parse_objectives(specs: &[String]) -> Result<ParsedObjectives, Cli
                         }
                         (dist, parse_finite_f32(p, raw, "penalty")?)
                     }
-                    _ => {
-                        return Err(bad_objective(
-                            raw,
-                            "expected `avoid:<actor>:<hazard>[:weight]` or `avoid:<actor>:<hazard>:<min_dist>:<penalty>`",
-                        ));
-                    }
+                    _ => return Err(bad_objective(raw, exp)),
                 };
                 OmniPlanObjective::Avoid {
                     actor_class: (*a).into(),
@@ -394,31 +384,28 @@ pub(super) fn parse_objectives(specs: &[String]) -> Result<ParsedObjectives, Cli
                 }
             }
             "align-axis" | "align-x" | "align-y" => {
-                let (a, t, axis, rest, expected) = if kind == "align-axis" {
-                    let expected = "expected `align-axis:<actor>:<target>:<x|y>[:weight]`";
+                let (a, t, axis, rest, exp) = if kind == "align-axis" {
+                    let exp = "expected `align-axis:<actor>:<target>:<x|y>[:weight]`";
                     let [_, a, t, ax, rest @ ..] = parts.as_slice() else {
-                        return Err(bad_objective(raw, expected));
+                        return Err(bad_objective(raw, exp));
                     };
                     if rest.len() > 1 {
-                        return Err(bad_objective(raw, expected));
+                        return Err(bad_objective(raw, exp));
                     }
-                    (*a, *t, parse_axis(ax, raw)?, rest, expected)
+                    (*a, *t, parse_axis(ax, raw)?, rest, exp)
                 } else {
-                    let [_, a, t, rest @ ..] = parts.as_slice() else {
-                        return Err(bad_objective(raw, "expected `align-x:<actor>:<target>[:weight]`"));
-                    };
+                    let exp = "expected `align-x:<actor>:<target>[:weight]`";
+                    let [_, a, t, rest @ ..] = parts.as_slice() else { return Err(bad_objective(raw, exp)) };
                     let axis = if kind == "align-x" { OmniAxis::X } else { OmniAxis::Y };
-                    (*a, *t, axis, rest, "expected `align-x:<actor>:<target>[:weight]`")
+                    (*a, *t, axis, rest, exp)
                 };
-                let weight = opt_w(rest, "weight", expected)?;
+                let weight = opt_w(rest, "weight", exp)?;
                 OmniPlanObjective::AlignAxis { actor_class: a.into(), target_class: t.into(), axis, weight }
             }
             "keep-visible" => {
-                let [_, c, rest @ ..] = parts.as_slice() else {
-                    return Err(bad_objective(raw, "expected `keep-visible:<class>[:bonus]`"));
-                };
-                let bonus = opt_w(rest, "bonus", "expected `keep-visible:<class>[:bonus]`")?;
-                OmniPlanObjective::KeepVisible { class_name: (*c).into(), bonus }
+                let exp = "expected `keep-visible:<class>[:bonus]`";
+                let [_, c, rest @ ..] = parts.as_slice() else { return Err(bad_objective(raw, exp)) };
+                OmniPlanObjective::KeepVisible { class_name: (*c).into(), bonus: opt_w(rest, "bonus", exp)? }
             }
             "survive" => {
                 let weight = opt_w(&parts[1..], "weight", "expected `survive[:weight]`")?;
@@ -466,22 +453,23 @@ mod tests {
 
     #[test]
     fn parse_objectives_supports_all_cli_specs_and_rejects_bad_inputs() {
-        let parsed = parse_objectives(&[
-            "neural-reward:1.5".into(),
-            "approach:player:star:2.0".into(),
-            "avoid:player:obstacle:3.0".into(),
-            "align-axis:paddle:ball:y:1.25".into(),
-            "keep-visible:ball:0.5".into(),
-            "survive:4.0".into(),
-        ])
-        .unwrap();
+        let specs = [
+            "neural-reward:1.5",
+            "approach:player:star:2.0",
+            "avoid:player:obstacle:3.0",
+            "align-axis:paddle:ball:y:1.25",
+            "keep-visible:ball:0.5",
+            "survive:4.0",
+        ]
+        .map(String::from);
+        let parsed = parse_objectives(&specs).unwrap();
         assert_eq!((parsed.planner_objectives.len(), parsed.wire_specs.len()), (5, 6));
         assert!((parsed.extra_terminal_penalty - 4.0).abs() < 1e-6);
 
         let err = parse_objectives(&["align-axis:paddle:ball:z:1:extra".into()]).unwrap_err();
         assert!(err.message.contains("expected `align-axis:"), "{err:?}");
 
-        for bad in [
+        let bads = [
             "",
             "bogus:a:b",
             "approach:player",
@@ -489,7 +477,8 @@ mod tests {
             "reach-zone:player:0.2,0.2,0.8,0.8:1.5",
             "survive:-1.0",
             "neural-reward:nan",
-        ] {
+        ];
+        for bad in bads {
             assert_eq!(parse_objectives(&[bad.into()]).unwrap_err().code, "invalid_config", "{bad}");
         }
     }

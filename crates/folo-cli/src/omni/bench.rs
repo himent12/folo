@@ -399,60 +399,49 @@ fn print_single_report(
 
 fn print_comparison_table(out: Out, cmp: &TrackerComparisonReport) {
     let (o, b, d) = (&cmp.omni, &cmp.baseline, &cmp.delta);
+    let (of, bf) = (&o.forecast_split, &b.forecast_split);
     let opt = |v: Option<f64>| v.map_or_else(|| "   n/a".into(), |x| format!("{x:6.3}"));
     let opt_d = |v: Option<f64>| v.map_or_else(|| "   n/a".into(), |x| format!("{x:+6.3}"));
     let opt_u = |v: Option<u64>| v.map_or_else(|| "   n/a".into(), |x| format!("{x:8}"));
     let opt_i = |v: Option<i64>| v.map_or_else(|| "   n/a".into(), |x| format!("{x:+8}"));
     out.human(format!("  head-to-head     {} vs {}", o.entry_name, b.entry_name));
     out.human(format!("  {:<24} {:>8} {:>8} {:>8}", "metric", "omni", "baseline", "delta"));
-    for (label, ov, bv, dv) in [
-        ("clean mAP50", o.clean_map50, b.clean_map50, d.clean_map50),
-        (
-            "alt occlusion mAP50",
-            o.alternating_occlusion_map50,
-            b.alternating_occlusion_map50,
-            d.alternating_occlusion_map50,
-        ),
-        (
-            "sust occlusion mAP50",
-            o.sustained_occlusion_map50,
-            b.sustained_occlusion_map50,
-            d.sustained_occlusion_map50,
-        ),
-        (
-            "forecast linear mAP50",
-            o.forecast_split.linear_map50,
-            b.forecast_split.linear_map50,
-            d.linear_forecast_map50,
-        ),
-        (
-            "forecast nonlin mAP50",
-            o.forecast_split.nonlinear_map50,
-            b.forecast_split.nonlinear_map50,
-            d.nonlinear_forecast_map50,
-        ),
-    ] {
+    let row = |label: &str, ov: f64, bv: f64, dv: f64| {
         out.human(format!("  {label:<24} {ov:>8.3} {bv:>8.3} {dv:>+8.3}"));
-    }
+    };
+    row("clean mAP50", o.clean_map50, b.clean_map50, d.clean_map50);
+    row(
+        "alt occlusion mAP50",
+        o.alternating_occlusion_map50,
+        b.alternating_occlusion_map50,
+        d.alternating_occlusion_map50,
+    );
+    row(
+        "sust occlusion mAP50",
+        o.sustained_occlusion_map50,
+        b.sustained_occlusion_map50,
+        d.sustained_occlusion_map50,
+    );
+    row("forecast linear mAP50", of.linear_map50, bf.linear_map50, d.linear_forecast_map50);
+    row("forecast nonlin mAP50", of.nonlinear_map50, bf.nonlinear_map50, d.nonlinear_forecast_map50);
     let (ot, bt) = (o.tracking_identity.as_ref(), b.tracking_identity.as_ref());
-    for (label, ov, bv, dv) in [
-        ("object ACS", opt(o.object_acs_accuracy), opt(b.object_acs_accuracy), opt_d(d.object_acs_accuracy)),
-        ("track IDF1", opt(ot.map(|t| t.idf1)), opt(bt.map(|t| t.idf1)), opt_d(d.idf1)),
-        (
-            "track ID switches",
-            opt_u(ot.map(|t| t.id_switches)),
-            opt_u(bt.map(|t| t.id_switches)),
-            opt_i(d.id_switches),
-        ),
-        (
-            "post-occ re-ID",
-            opt(ot.and_then(|t| t.post_occlusion_reid)),
-            opt(bt.and_then(|t| t.post_occlusion_reid)),
-            opt_d(d.post_occlusion_reid),
-        ),
-    ] {
+    let srow = |label: &str, ov: String, bv: String, dv: String| {
         out.human(format!("  {label:<24} {ov:>8} {bv:>8} {dv:>8}"));
-    }
+    };
+    srow("object ACS", opt(o.object_acs_accuracy), opt(b.object_acs_accuracy), opt_d(d.object_acs_accuracy));
+    srow("track IDF1", opt(ot.map(|t| t.idf1)), opt(bt.map(|t| t.idf1)), opt_d(d.idf1));
+    srow(
+        "track ID switches",
+        opt_u(ot.map(|t| t.id_switches)),
+        opt_u(bt.map(|t| t.id_switches)),
+        opt_i(d.id_switches),
+    );
+    srow(
+        "post-occ re-ID",
+        opt(ot.and_then(|t| t.post_occlusion_reid)),
+        opt(bt.and_then(|t| t.post_occlusion_reid)),
+        opt_d(d.post_occlusion_reid),
+    );
 }
 
 /// Check the checkpoint against an environment and return its action space and class remapping.

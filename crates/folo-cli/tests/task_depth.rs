@@ -6,8 +6,8 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use common::{
-    Cli, assert_files, assert_match, assert_no_temp_files, assert_omits, events_of, read_json,
-    save_tiny_model, varr, vf, vs, vu,
+    Cli, assert_annotated, assert_contains_all, assert_files, assert_match, assert_no_temp_files,
+    assert_omits, events_of, read_json, save_tiny_model, vf, vmap_str, vs, vu,
 };
 use folo_core::Tensor;
 use folo_core::rng::Rng;
@@ -56,13 +56,6 @@ fn read(path: &Path, depth_scale: f32) -> DepthMap {
     read_depth(path, &DepthUnits { depth_scale, ..DepthUnits::default() }).unwrap()
 }
 
-/// The records of a command, and what it says to people.
-fn both(t: &Cli, spec: &str) -> (Vec<Value>, String) {
-    let (code, lines, text) = t.run(spec);
-    assert_eq!(code, 0, "{spec}: {text}");
-    (lines, text)
-}
-
 /// Mean relative error, root mean square error and share within a factor of 1.25 of one image, each with how far the
 /// rounding of a map to steps of `step` can move it.
 fn scores(predicted: &DepthMap, measured: &DepthMap, step: f64) -> [(f64, f64); 3] {
@@ -84,7 +77,7 @@ fn the_scores_are_those_of_the_maps_that_predict_saves() {
     files(&t);
     let truth = measured(&t);
 
-    let (lines, text) = both(&t, "val --model @depth.folo --data @data --batch 2");
+    let (lines, text) = t.both("val --model @depth.folo --data @data --batch 2");
     let val = &lines[0];
     assert_match(
         val,
@@ -93,12 +86,13 @@ fn the_scores_are_those_of_the_maps_that_predict_saves() {
                 "depth_scale": 1000.0, "median_scaling": false, "device": "cpu", "dtype": "f32" }),
     );
     assert_omits(val, &["boxes", "per_class", "map50"]);
-    for needle in ["(3 images) at 64px", "AbsRel", "<1.25^3", "100.0% of the measured", "1000 steps per unit"]
-    {
-        assert!(text.contains(needle), "{needle}: {text}");
-    }
+    assert_contains_all(
+        &text,
+        &["(3 images) at 64px", "AbsRel", "<1.25^3", "100.0% of the measured", "1000 steps per unit"],
+    );
 
-    let lines = t.lines("predict --model @depth.folo @data/images/val --batch 2 --save @out --save-maps");
+    let pred = t.sub("predict --model @depth.folo @data/images/val");
+    let lines = pred.lines("--batch 2 --save @out --save-maps");
     let images = events_of(&lines, "prediction");
     assert_eq!(images.len(), 3);
     let mut sums = [(0.0, 0.0); 3];
@@ -120,10 +114,7 @@ fn the_scores_are_those_of_the_maps_that_predict_saves() {
         for (key, want) in [("min", min), ("mean", mean), ("max", max)] {
             assert!((vf(&image["depth"][key]) - want).abs() < 6e-4, "{key}: {want} in {image}");
         }
-        let [source, copy] = [t.join("data/images/val").join(name), vs(&image["saved"]).into()]
-            .map(|p: PathBuf| folo_data::read_image(&p).unwrap());
-        assert_eq!((source.width, source.height), (copy.width, copy.height));
-        assert_ne!(source.data, copy.data, "the copy shows the depths");
+        assert_annotated(image);
         for (sum, (score, off)) in sums.iter_mut().zip(scores(&map, &read(truth, 1000.0), 0.0005)) {
             *sum = (sum.0 + score / 3.0, sum.1 + off / 3.0);
         }
@@ -139,17 +130,14 @@ fn the_scores_are_those_of_the_maps_that_predict_saves() {
     assert!(vs(&done["depths_saved_to"]).ends_with("depths"), "{done}");
 
     // Other steps per metre, and no maps.
-    let (lines, text) = both(
-        &t,
-        "predict --model @depth.folo @data/images/val --max-frames 1 --save @kitti --save-maps --depth-scale 256",
-    );
+    let (lines, text) = pred.both("--max-frames 1 --save @kitti --save-maps --depth-scale 256");
     assert!(text.contains("depth maps in ") && text.contains(", mean "), "{text}");
     assert_eq!(lines[1]["depth_scale"], 256.0);
     let name = truth[0].file_name().unwrap();
     let [fine, coarse] = [("out", 1000.0), ("kitti", 256.0)]
         .map(|(dir, scale)| read(&t.join(dir).join("depths").join(name), scale));
     assert!(fine.data.iter().zip(&coarse.data).all(|(a, b)| (a - b).abs() < 0.003));
-    let lines = t.lines("predict --model @depth.folo @data/images/val --save @pictures");
+    let lines = pred.lines("--save @pictures");
     assert_omits(&lines[0], &["depth_map"]);
     assert_omits(lines.last().unwrap(), &["depths_saved_to", "depth_scale"]);
     assert!(!t.join("pictures/depths").exists());
@@ -157,10 +145,13 @@ fn the_scores_are_those_of_the_maps_that_predict_saves() {
     // The pictures have the names of the measured maps, and must not replace them.
     let bytes = || measured(&t).iter().map(|p| (p.clone(), std::fs::read(p).unwrap())).collect::<Vec<_>>();
     let before = bytes();
-    for flags in ["", " --save-maps"] {
-        let e =
-            t.usage(&format!("predict --model @depth.folo @data/images/val --save @data/depths/val{flags}"));
-        assert!(vs(&e["message"]).contains("would overwrite the depth map of"), "{e}");
+    for flags in ["", "--save-maps"] {
+        pred.err_msg(
+            2,
+            "usage",
+            "would overwrite the depth map of",
+            &format!("--save @data/depths/val {flags}"),
+        );
         assert_eq!(bytes(), before, "{flags}");
     }
     // Nor the masks of the same images.
@@ -168,8 +159,7 @@ fn the_scores_are_those_of_the_maps_that_predict_saves() {
     std::fs::create_dir_all(mask.parent().unwrap()).unwrap();
     image::GrayImage::from_pixel(64, 48, image::Luma([1])).save(&mask).unwrap();
     let before = std::fs::read(&mask).unwrap();
-    let e = t.usage("predict --model @depth.folo @data/images/val --save @data/masks/val");
-    assert!(vs(&e["message"]).contains("would overwrite the mask of"), "{e}");
+    pred.err_msg(2, "usage", "would overwrite the mask of", "--save @data/masks/val");
     assert_eq!(std::fs::read(&mask).unwrap(), before);
 }
 
@@ -177,11 +167,11 @@ fn the_scores_are_those_of_the_maps_that_predict_saves() {
 fn a_dataset_says_how_its_maps_are_read_and_which_images_it_lacks() {
     let t = Cli::new("task-depth-data").cpu();
     files(&t);
-    let val = "val --model @depth.folo --data @data";
-    let plain = t.ok(val);
+    let val = t.sub("val --model @depth.folo --data @data");
+    let plain = val.ok("");
 
     // Four times the depths, and some of them too far for the model.
-    let (lines, text) = both(&t, &format!("{val} --depth-scale 250 --median-scaling"));
+    let (lines, text) = val.both("--depth-scale 250 --median-scaling");
     let scaled = &lines[0];
     assert_match(scaled, json!({ "depth_scale": 250.0, "median_scaling": true }));
     // A picture can have all of its depths too far away.
@@ -190,8 +180,7 @@ fn a_dataset_says_how_its_maps_are_read_and_which_images_it_lacks() {
     assert!(share > 0.0 && share < 1.0 && scaled["rmse"] != plain["rmse"], "{scaled}");
     assert!(text.contains("250 steps per unit") && text.contains("--median-scaling"), "{text}");
     // Nothing is left when millimetres are read as metres.
-    let e = t.err(1, "invalid_dataset", &format!("{val} --depth-scale 1"));
-    assert!(vs(&e["hint"]).contains("--depth-scale"), "{e}");
+    assert!(vs(&val.err(1, "invalid_dataset", "--depth-scale 1")["hint"]).contains("--depth-scale"));
 
     // An image without its map is left out, but not one of another split.
     let maps = measured(&t);
@@ -199,7 +188,7 @@ fn a_dataset_says_how_its_maps_are_read_and_which_images_it_lacks() {
     for entry in std::fs::read_dir(t.join("data/depths/train")).unwrap() {
         std::fs::remove_file(entry.unwrap().path()).unwrap();
     }
-    let (lines, text) = both(&t, val);
+    let (lines, text) = val.both("");
     assert_match(&lines[0], json!({ "images": 2, "skipped_images": 1 }));
     assert!(text.contains("warning: 1 image(s) are left out") && text.contains("has no depth map"), "{text}");
 
@@ -208,11 +197,10 @@ fn a_dataset_says_how_its_maps_are_read_and_which_images_it_lacks() {
         let gray = image::GrayImage::from_fn(64, 48, |x, _| image::Luma([if x < 16 { 51 } else { 204 }]));
         gray.save(map).unwrap();
     }
-    let (lines, text) = both(&t, val);
+    let (lines, text) = val.both("");
     assert_match(&lines[0], json!({ "images": 2, "depth_scale": null, "in_range_share": 0.75 }));
     assert!(text.contains("warning: 2 of 2 depth maps have 8 bits"), "{text}");
-    let e = t.usage(&format!("{val} --depth-scale 1000"));
-    assert!(vs(&e["message"]).contains("has 8 bits"), "{e}");
+    val.err_msg(2, "usage", "has 8 bits", "--depth-scale 1000");
 
     // An unreadable image is reported and the others go on.
     std::fs::write(t.join("data/images/val/broken.png"), "no image").unwrap();
@@ -230,22 +218,27 @@ fn a_depth_model_is_exported_and_runs_on() {
         events_of(&lines, "prediction").iter().map(|l| vf(&l["depth"]["mean"])).collect::<Vec<_>>()
     };
     let want = depths("depth.folo");
+    let exp = t.sub("export --model @depth.folo");
     for (format, file, off) in [("folo", "depth-fused.folo", 1e-4), ("folo-f16", "depth-f16.folo", 1e-2)] {
-        let made = t.ok(&format!("export --model @depth.folo --format {format}"));
-        assert_match(&made, json!({ "task": "depth", "format": format, "fused": true }));
+        assert_match(
+            &exp.ok(&format!("--format {format}")),
+            json!({ "task": "depth", "format": format, "fused": true }),
+        );
         let got = depths(file);
         assert!(want.iter().zip(&got).all(|(a, b)| (a - b).abs() < off), "{format}: {got:?} is not {want:?}");
     }
-    let onnx = t.ok("export --model @depth.folo --format onnx --dynamic-batch");
+    let onnx = exp.ok("--format onnx --dynamic-batch");
     assert_match(&onnx, json!({ "task": "depth", "imgsz": 64, "batch": "dynamic" }));
-    assert_eq!(varr(&onnx["outputs"]).iter().map(|o| vs(&o["name"])).collect::<Vec<_>>(), ["depth"]);
+    assert_eq!(vmap_str(&onnx["outputs"], "name"), ["depth"]);
     assert!(vu(&onnx["bytes"]) > 0, "{onnx}");
 
     // The shape of a camera, and a depth for every fourth pixel of each side.
-    let wide = t.ok("export --model @depth.folo --format onnx --output @wide.onnx --frame 1280x480");
+    let wide = exp.ok("--format onnx --output @wide.onnx --frame 1280x480");
     assert_match(&wide, json!({ "task": "depth", "imgsz": 64, "height": 32, "width": 64 }));
-    assert_eq!(wide["inputs"][0]["shape"], json!([1, 3, 32, 64]));
-    assert_eq!(wide["outputs"][0]["shape"], json!([1, 1, 8, 16]));
+    assert_eq!(
+        (&wide["inputs"][0]["shape"], &wide["outputs"][0]["shape"]),
+        (&json!([1, 3, 32, 64]), &json!([1, 1, 8, 16]))
+    );
 }
 
 /// The messages of the log lines of a run.
@@ -319,10 +312,8 @@ fn training_writes_the_model_that_it_measured() {
     // A depth model is trained further, here for other depths.
     let last = "@runs/last/weights/last.folo";
     let (_, text) =
-        both(&t, &format!("{TRAIN} --epochs 1 --name far --weights {last} --max-depth 40 --optimizer sgd"));
-    for needle in ["depths from 0.1 to 40 now, and 0.1 to 20 in", "AbsRel", "silog", "delta1"] {
-        assert!(text.contains(needle), "{needle}: {text}");
-    }
+        t.both(&format!("{TRAIN} --epochs 1 --name far --weights {last} --max-depth 40 --optimizer sgd"));
+    assert_contains_all(&text, &["depths from 0.1 to 40 now, and 0.1 to 20 in", "AbsRel", "silog", "delta1"]);
     let model = t.ok("describe @runs/far/weights/best.folo");
     assert_eq!((vf(&model["min_depth"]), vf(&model["max_depth"])), (0.1, 40.0));
 }
@@ -360,9 +351,8 @@ fn training_says_what_is_wrong_with_the_depths() {
     let lines = t.lines(&format!("{TRAIN} --epochs 1 --name near --max-depth 1 --set median_scaling=true"));
     let val = json!({ "depth_scale": null, "median_scaling": true });
     assert_match(&events_of(&lines, "epoch")[0]["val"], val);
-    let all = said(&lines).join("\n");
-    for needle in ["2 of 2 depth maps have 8 bits", "validating on the training split", "1 training image(s)"]
-    {
-        assert!(all.contains(needle), "{needle}: {all}");
-    }
+    assert_contains_all(
+        &said(&lines).join("\n"),
+        &["2 of 2 depth maps have 8 bits", "validating on the training split", "1 training image(s)"],
+    );
 }

@@ -3,10 +3,9 @@
 
 use std::path::Path;
 
-use folo_vision::model::v2::{FoloV2Config, FoloV2Model};
 use serde_json::json;
 
-use super::common::{assert_match, described_arg, events_of, varr, vs, vu};
+use super::common::{assert_match, described_arg, events_of, save_tiny_v2_model, varr, vs, vu};
 use super::{first_file, tiny_run};
 
 #[test]
@@ -70,27 +69,25 @@ fn val_diagnostics_emits_error_breakdown_and_worst_images() {
 #[test]
 fn export_independent_dynamic_axes_and_folo2_v2_onnx() {
     let t = tiny_run().cli("cli-export-s12");
-    let r = t.ok("export --model {0} --output @v1-dyn-batch.onnx --format onnx --imgsz 64 --dynamic-batch");
+    let ex = t.sub("export --model {0} --format onnx");
+    let r = ex.ok("--output @v1-dyn-batch.onnx --imgsz 64 --dynamic-batch");
     assert_match(&r, json!({"dynamic": true, "dynamic_batch": true, "dynamic_hw": false}));
     assert!(r["inputs"][0]["shape"] == json!(["batch", 3, 64, 64]) && t.join("v1-dyn-batch.onnx").is_file());
 
-    let r = t.ok("export --model {0} --output @v1-dyn-hw.onnx --format onnx --batch 2 --dynamic-hw");
+    let r = ex.ok("--output @v1-dyn-hw.onnx --batch 2 --dynamic-hw");
     assert_match(&r, json!({"dynamic": true, "dynamic_batch": false, "dynamic_hw": true, "batch": 2}));
     assert!(
         r["inputs"][0]["shape"] == json!([2, 3, "height", "width"]) && t.join("v1-dyn-hw.onnx").is_file()
     );
-
-    t.usage("export --model {0} --format onnx --batch 2 --dynamic-batch");
+    ex.usage("--batch 2 --dynamic-batch");
 
     // The shape of a camera: the longer side is --imgsz, and the other one is cut to a multiple of 32.
     for (name, flags, size, batch) in [
         ("wide", "--frame 1280x480", [32, 64], json!(1)),
         ("upright", "--frame 480x1280 --decode --dynamic-batch", [64, 32], json!("batch")),
     ] {
-        let spec = format!("export --model {{0}} --output @{name}.onnx --format onnx --imgsz 64 {flags}");
-        let (code, lines, text) = t.run(&spec);
+        let (lines, text) = ex.both(&format!("--output @{name}.onnx --imgsz 64 {flags}"));
         let r = lines.last().unwrap();
-        assert_eq!(code, 0, "{text}");
         assert_match(r, json!({"imgsz": 64, "height": size[0], "width": size[1], "dynamic_hw": false}));
         assert_eq!(r["inputs"][0]["shape"], json!([batch, 3, size[0], size[1]]));
         let places =
@@ -98,25 +95,18 @@ fn export_independent_dynamic_axes_and_folo2_v2_onnx() {
         assert!(varr(&r["outputs"][0]["shape"]).contains(&json!(places)), "{r}");
         assert!(text.contains(&format!("a canvas of {}x{} (width x height)", size[1], size[0])), "{text}");
     }
-    let open = t.ok("export --model {0} --output @open.onnx --format onnx --imgsz 64 --dynamic");
+    let open = ex.ok("--output @open.onnx --imgsz 64 --dynamic");
     assert!(open["height"].is_null() && open["width"].is_null() && open["imgsz"] == 64, "{open}");
-    for flags in [
-        "--format onnx --frame 1280x480 --dynamic",
-        "--format onnx --frame 1280x480 --dynamic-hw",
-        "--format onnx --frame 1280",
-        "--format onnx --frame 0x480",
-        "--format folo --frame 1280x480",
-    ] {
-        let e = t.usage(&format!("export --model {{0}} --output @no.onnx {flags}"));
-        assert!(vs(&e["message"]).contains("--frame"), "{e}");
-    }
+    t.sub("export --model {0} --output @no.onnx").usage_msgs(&[
+        ("--frame", "--format onnx --frame 1280x480 --dynamic"),
+        ("--frame", "--format onnx --frame 1280x480 --dynamic-hw"),
+        ("--frame", "--format onnx --frame 1280"),
+        ("--frame", "--format onnx --frame 0x480"),
+        ("--frame", "--format folo --frame 1280x480"),
+    ]);
     assert!(!t.join("no.onnx").exists());
 
-    let mut v2 = FoloV2Model::new(FoloV2Config::new("n", 2).unwrap()).unwrap();
-    v2.set_classes(vec!["circle".into(), "square".into()]).unwrap();
-    v2.set_imgsz(64);
-    v2.save(t.join("folo2-n.folo")).unwrap();
-
+    save_tiny_v2_model(&t.join("folo2-n.folo"), &["circle", "square"], 64, 1);
     let r =
         t.ok("export --model @folo2-n.folo --output @folo2-n.onnx --format onnx --imgsz 64 --dynamic-batch");
     assert_match(&r, json!({"arch": "folo2-n", "dynamic_batch": true, "dynamic_hw": false}));

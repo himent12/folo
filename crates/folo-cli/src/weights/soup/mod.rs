@@ -115,45 +115,40 @@ pub(super) fn precheck_detectors(
     mode_flag: &str,
 ) -> Result<Vec<u32>, CliError> {
     let mut stored_imgszs = Vec::with_capacity(resolved.len());
+    let bad = |msg: String, hint: String| rt_err("invalid_weights", msg).hint(hint);
     for path in resolved {
         let file = FoloFile::open(path).map_err(|e| soup_nn_err(e.in_file(path)))?;
         let p = json::path(path);
         if file.is_packed() {
-            return Err(rt_err(
-                "invalid_weights",
+            return Err(bad(
                 format!(
-                    "{p}: cannot average or evaluate LUT-packed weights; model soup requires \
-                         unpacked floating-point tensors"
+                    "{p}: cannot average or evaluate LUT-packed weights; model soup requires unpacked floating-point tensors"
                 ),
-            )
-            .hint("pass unpacked floating-point checkpoints or weights files"));
+                "pass unpacked floating-point checkpoints or weights files".into(),
+            ));
         }
         let meta = file.file_metadata();
         if meta.extra().contains_key("folo.quant") {
-            return Err(rt_err(
-                "invalid_weights",
+            return Err(bad(
                 format!(
-                    "{p}: cannot average or evaluate int8-quantized weights (`folo.quant` is \
-                         present); model soup requires unquantized floating-point checkpoints or weights"
+                    "{p}: cannot average or evaluate int8-quantized weights (`folo.quant` is present); model soup requires unquantized floating-point checkpoints or weights"
                 ),
-            )
-            .hint("pass unquantized floating-point checkpoints or weights files"));
+                "pass unquantized floating-point checkpoints or weights files".into(),
+            ));
         }
         let Some(det_meta) = meta.as_detect() else {
-            return Err(rt_err(
-                "invalid_weights",
+            return Err(bad(
                 format!("{mode_flag} only supports detection models, but {p} has task `{}`", meta.task()),
-            )
-            .hint(format!("omit {mode_flag} when souping non-detector models")));
+                format!("omit {mode_flag} when souping non-detector models"),
+            ));
         };
         if require_unfused && det_meta.fused {
-            return Err(rt_err(
-                "invalid_weights",
+            return Err(bad(
                 format!(
                     "cannot recalibrate BatchNorm on fused weights {p}: Conv+BN layers are already folded"
                 ),
-            )
-            .hint("pass unfused checkpoints or weights files, or omit --recalibrate-data"));
+                "pass unfused checkpoints or weights files, or omit --recalibrate-data".into(),
+            ));
         }
         stored_imgszs.push(det_meta.imgsz);
     }
@@ -298,6 +293,13 @@ pub(super) fn open_non_empty_split(
     Ok(part)
 }
 
+fn fused_recal_err(what: &str) -> CliError {
+    rt_err(
+        "invalid_weights",
+        format!("cannot recalibrate BatchNorm on {what}: Conv+BN layers are already folded"),
+    )
+}
+
 /// Combine the weighted checkpoints and return the detector, metadata and averaging summary.
 pub(super) fn soup_to_detector(
     weighted: &[(PathBuf, f32)],
@@ -314,18 +316,12 @@ pub(super) fn soup_to_detector(
     .map_err(soup_nn_err)?;
     let file = ModelFile::from_bytes(bytes).map_err(soup_nn_err)?;
     if require_unfused && file.metadata().fused {
-        return Err(rt_err(
-            "invalid_weights",
-            "cannot recalibrate BatchNorm on fused souped weights: Conv+BN layers are already folded",
-        ));
+        return Err(fused_recal_err("fused souped weights"));
     }
     let meta = file.metadata().clone();
     let (detector, _) = Detector::from_file(&file, Purpose::Inference).map_err(soup_nn_err)?;
     if require_unfused && detector.is_fused() {
-        return Err(rt_err(
-            "invalid_weights",
-            "cannot recalibrate BatchNorm on a fused detector: Conv+BN layers are already folded",
-        ));
+        return Err(fused_recal_err("a fused detector"));
     }
     Ok((detector, meta, summary))
 }
@@ -344,10 +340,7 @@ pub(super) fn recalibrate_on_device(
     return_to_cpu: bool,
 ) -> Result<BnRecalReport, CliError> {
     if detector.is_fused() {
-        return Err(rt_err(
-            "invalid_weights",
-            "cannot recalibrate BatchNorm on a fused detector: Conv+BN layers are already folded",
-        ));
+        return Err(fused_recal_err("a fused detector"));
     }
     if !device.is_cpu() {
         detector.to_device(device).map_err(|e| engine_error("weights soup", e.into()))?;
@@ -635,49 +628,32 @@ fn emit_done(
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
     use folo_nn::io::{FileKind, ModelConfig};
 
     use super::*;
+    use crate::cli::{Cli, Command, WeightsCommand};
     use crate::output::ExitCode;
 
-    fn base_recal_args() -> WeightsSoupArgs {
-        WeightsSoupArgs {
-            inputs: vec![PathBuf::from("missing_a.folo"), PathBuf::from("missing_b.folo")],
-            output: PathBuf::from("out.folo"),
-            weights: None,
-            no_ema: false,
-            fuse_bn: false,
-            recalibrate_data: Some(PathBuf::from("missing_dataset")),
-            greedy_data: None,
-            greedy_min_delta: None,
-            top_k: None,
-            half: false,
-            format: None,
-            recalibrate_batches: None,
-            batch: None,
-            imgsz: None,
-            device: Some("cpu".into()),
-            workers: Some(0),
-            seed: None,
-        }
-    }
-
-    fn base_greedy_args() -> WeightsSoupArgs {
-        WeightsSoupArgs {
-            recalibrate_data: None,
-            greedy_data: Some(PathBuf::from("missing_val_dataset")),
-            ..base_recal_args()
-        }
+    fn parse_soup(flag: &str, ds: &str) -> WeightsSoupArgs {
+        let line = format!(
+            "folo weights soup nonexistent_a.folo nonexistent_b.folo -o out.folo {flag} {ds} --device cpu --workers 0"
+        );
+        let Command::Weights(WeightsCommand::Soup(args)) =
+            Cli::try_parse_from(line.split_whitespace()).unwrap().command
+        else {
+            panic!("not weights soup")
+        };
+        *args
     }
 
     type SoupMutCase = (&'static str, &'static str, fn(&mut WeightsSoupArgs));
 
     #[track_caller]
-    fn check_upfront(base: fn() -> WeightsSoupArgs, cases: &[SoupMutCase]) {
+    fn check_upfront(flag: &str, ds: &str, cases: &[SoupMutCase]) {
         for &(want_code, needle, edit) in cases {
-            let mut args = base();
+            let mut args = parse_soup(flag, ds);
             edit(&mut args);
-            args.inputs = vec![PathBuf::from("nonexistent_a.folo"), PathBuf::from("nonexistent_b.folo")];
             let err = soup(args, Out { json: true }).unwrap_err();
             assert_eq!((err.exit, err.code.as_str()), (ExitCode::Usage, want_code), "{err:?}");
             assert!(err.message.contains(needle), "expected `{needle}` in `{}`", err.message);
@@ -687,7 +663,8 @@ mod tests {
     #[test]
     fn recalibration_validates_flags_upfront_before_opening_models_or_data() {
         check_upfront(
-            base_recal_args,
+            "--recalibrate-data",
+            "missing_dataset",
             &[
                 ("usage", "--recalibrate-data", |a| a.recalibrate_data = Some(PathBuf::new())),
                 ("usage", "--recalibrate-batches", |a| a.recalibrate_batches = Some(0)),
@@ -704,7 +681,8 @@ mod tests {
     #[test]
     fn greedy_validates_flags_upfront_before_opening_models_or_data() {
         check_upfront(
-            base_greedy_args,
+            "--greedy-data",
+            "missing_val_dataset",
             &[
                 ("usage", "--greedy-data", |a| a.greedy_data = Some(PathBuf::new())),
                 ("usage", "--weights", |a| a.weights = Some(vec![0.5, 0.5])),
@@ -755,19 +733,12 @@ mod tests {
         });
         update_soup_provenance(&mut meta, true, Some(&recal), Some(&greedy));
         let parsed: Value = serde_json::from_str(&meta.extra["folo.soup"]).unwrap();
-        for (k, want) in [
-            ("inputs", json!(["a.folo", "b.folo"])),
-            ("weights", json!([0.5, 0.5])),
-            ("sources", json!(["ema", "ema"])),
-            ("use_ema", json!(true)),
-            ("fuse_bn", json!(true)),
-            (
-                "bn_recalibrate",
-                json!({ "layers": 59, "batches": 4, "images": 32, "imgsz": 64, "batch": 8, "seed": 7 }),
-            ),
-            ("greedy", greedy),
-        ] {
-            assert_eq!(parsed[k], want, "{k}");
-        }
+        let want = json!({
+            "inputs": ["a.folo", "b.folo"], "weights": [0.5, 0.5], "sources": ["ema", "ema"],
+            "use_ema": true, "fuse_bn": true,
+            "bn_recalibrate": { "layers": 59, "batches": 4, "images": 32, "imgsz": 64, "batch": 8, "seed": 7 },
+            "greedy": greedy,
+        });
+        assert_eq!(parsed, want);
     }
 }

@@ -88,20 +88,19 @@ fn prepare_overview<'a>(
     keep_orig: bool,
 ) -> Result<(Cow<'a, Image>, Option<Cow<'a, Image>>), CliError> {
     let orig_size = [image.width, image.height];
-    if let Some(roi) = overview_roi {
-        let cropped = crop_overview_image(&image, roi)?;
-        let resized = if [cropped.width, cropped.height] == target_size {
-            Cow::Owned(cropped)
-        } else {
-            Cow::Owned(resize_frame(&cropped, target_size, Default::default()))
-        };
-        Ok((resized, keep_orig.then_some(image)))
-    } else if orig_size == target_size {
-        Ok((image, None))
-    } else {
-        let resized = Cow::Owned(resize_frame(&image, target_size, Default::default()));
-        Ok((resized, keep_orig.then_some(image)))
-    }
+    let resized = match overview_roi {
+        Some(roi) => {
+            let cropped = crop_overview_image(&image, roi)?;
+            Cow::Owned(if [cropped.width, cropped.height] == target_size {
+                cropped
+            } else {
+                resize_frame(&cropped, target_size, Default::default())
+            })
+        }
+        None if orig_size == target_size => return Ok((image, None)),
+        None => Cow::Owned(resize_frame(&image, target_size, Default::default())),
+    };
+    Ok((resized, keep_orig.then_some(image)))
 }
 
 fn detect_with_model<M: OmniModel>(
@@ -123,6 +122,39 @@ fn detect_with_model<M: OmniModel>(
         .transpose()?;
     let overview_roi = args.overview_roi.as_deref().map(parse_overview_roi).transpose()?;
     let mut adaptive = AdaptiveCropState::maybe_new(&args, &meta, device, iou_alpha)?;
+
+    let filter_proj = |dets: &[folo_vision::nms::Detection], orig_size| {
+        filter_and_project(dets, args.conf, args.max_det, target_size, overview_roi, orig_size)
+    };
+    let done_rec = |mode: &str,
+                    source: Option<&str>,
+                    frames: usize,
+                    total_dets: usize,
+                    mean_ms: f64,
+                    dets: &[ScoredBox],
+                    anticipated: &[OmniForecastStep],
+                    secs: f64,
+                    adaptive: Option<&AdaptiveCropState>| {
+        let mut rec = json!({
+            "event": "done", "mode": mode, "model": json::path(&args.model),
+            "vae": args.vae.as_deref().map(json::path), "latent_space": meta.model.latent_space,
+            "scale": meta.model.scale.as_str(), "device": device_label(device),
+            "predictive_fusion": args.predictive_fusion.is_on(), "emit_anticipated": !args.no_anticipate,
+            "emit_reward_done": !args.no_reward_done, "tensor_cores": args.tensor_cores, "frames": frames,
+            "total_detections": total_dets, "anticipate_horizon": anticipated.len(),
+            "mean_ms": mean_ms, "detections": dets, "anticipated": anticipated, "seconds": secs,
+        });
+        if let Some(src) = source {
+            rec["source"] = json!(src);
+        }
+        if let Some(ad) = adaptive {
+            let mean_crops = if frames == 0 { 0.0 } else { ad.total_crops() as f64 / frames as f64 };
+            rec["adaptive_crops_budget"] = json!(ad.budget());
+            rec["total_crops"] = json!(ad.total_crops());
+            rec["mean_crops_per_frame"] = json!(mean_crops);
+        }
+        rec
+    };
 
     let t0 = Instant::now();
     if let Some(ref img_path) = args.image
@@ -155,22 +187,8 @@ fn detect_with_model<M: OmniModel>(
         attach_adaptive_json(&mut frame_rec, crop_out.as_ref());
         out.record(&frame_rec);
 
-        let done_rec = build_detect_done_record(
-            &args,
-            &meta,
-            device,
-            "single",
-            None,
-            1,
-            boxes.len(),
-            0,
-            step_ms,
-            &boxes,
-            &[],
-            secs,
-            adaptive.as_ref(),
-        );
-        out.record(&done_rec);
+        let rec = done_rec("single", None, 1, boxes.len(), step_ms, &boxes, &[], secs, adaptive.as_ref());
+        out.record(&rec);
         let crop_note = adaptive.as_ref().map_or(String::new(), |ad| format!("  crops={}", ad.total_crops()));
         out.human(format!(
             "omni detect (single)  {}  {} box(es){crop_note}  {step_ms:.2} ms",
@@ -329,22 +347,8 @@ fn detect_with_model<M: OmniModel>(
                 .map_err(|e| omni_error("omni detect", e))?
         };
 
-        let full_orig = filter_and_project(
-            &step_out.detections,
-            args.conf,
-            args.max_det,
-            target_size,
-            overview_roi,
-            item.orig_size,
-        );
-        let ant_orig = filter_and_project(
-            &step_out.anticipated_detections,
-            args.conf,
-            args.max_det,
-            target_size,
-            overview_roi,
-            item.orig_size,
-        );
+        let full_orig = filter_proj(&step_out.detections, item.orig_size);
+        let ant_orig = filter_proj(&step_out.anticipated_detections, item.orig_size);
 
         let (boxes, crop_out) = if let Some(ref mut ad) = adaptive {
             let co = ad.run_frame(engine.model(), orig_frame, &full_orig)?;
@@ -433,14 +437,7 @@ fn detect_with_model<M: OmniModel>(
         }
         .map_err(|e| omni_error("omni detect", e))?;
         for step in forecast {
-            let step_orig = filter_and_project(
-                &step.detections,
-                args.conf,
-                args.max_det,
-                target_size,
-                overview_roi,
-                last_orig_size,
-            );
+            let step_orig = filter_proj(&step.detections, last_orig_size);
             let boxes = detections_to_scored_boxes(&step_orig, &class_names, last_orig_size, last_orig_size);
             let wire = OmniForecastStep {
                 horizon: step.horizon as u32,
@@ -450,12 +447,8 @@ fn detect_with_model<M: OmniModel>(
                 uncertainty: step.uncertainty.as_ref().map(|u| u.to_api_summary()),
             };
             let mut rec = json!({
-                "event": "anticipate",
-                "horizon": wire.horizon,
-                "image": [last_w, last_h],
-                "detections": wire.detections,
-                "reward": wire.reward,
-                "done_prob": wire.done_prob,
+                "event": "anticipate", "horizon": wire.horizon, "image": [last_w, last_h],
+                "detections": wire.detections, "reward": wire.reward, "done_prob": wire.done_prob,
             });
             if let Some(ref unc) = wire.uncertainty {
                 rec["uncertainty"] = json!(unc);
@@ -470,15 +463,11 @@ fn detect_with_model<M: OmniModel>(
 
     let mean_ms = total_ms / frames_processed.max(1) as f64;
     let secs = t0.elapsed().as_secs_f64();
-    let mut done_rec = build_detect_done_record(
-        &args,
-        &meta,
-        device,
+    let mut rec = done_rec(
         "temporal",
         Some(source_kind),
         frames_processed,
         total_detections,
-        anticipated_steps.len(),
         mean_ms,
         &last_detections,
         &anticipated_steps,
@@ -486,14 +475,14 @@ fn detect_with_model<M: OmniModel>(
         adaptive.as_ref(),
     );
     if args.track {
-        done_rec["tracked"] = json!(true);
-        done_rec["unique_tracks"] = json!(unique_tracks.len());
-        done_rec["tracks"] = json!(last_tracks);
+        rec["tracked"] = json!(true);
+        rec["unique_tracks"] = json!(unique_tracks.len());
+        rec["tracks"] = json!(last_tracks);
     }
     if args.temporal_confidence {
-        done_rec["temporal_confidence"] = json!(true);
+        rec["temporal_confidence"] = json!(true);
     }
-    emit(&done_rec)?;
+    emit(&rec)?;
     if !stream_json {
         let track_note =
             if args.track { format!(", {} unique track(s)", unique_tracks.len()) } else { String::new() };
@@ -507,43 +496,6 @@ fn detect_with_model<M: OmniModel>(
         ));
     }
     Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_detect_done_record(
-    args: &OmniDetectArgs,
-    meta: &OmniWeightsMeta,
-    device: Device,
-    mode: &str,
-    source: Option<&str>,
-    frames: usize,
-    total_detections: usize,
-    anticipate_horizon: usize,
-    mean_ms: f64,
-    detections: &[ScoredBox],
-    anticipated: &[OmniForecastStep],
-    seconds: f64,
-    adaptive: Option<&AdaptiveCropState>,
-) -> serde_json::Value {
-    let mut rec = json!({
-        "event": "done", "mode": mode, "model": json::path(&args.model),
-        "vae": args.vae.as_deref().map(json::path), "latent_space": meta.model.latent_space,
-        "scale": meta.model.scale.as_str(), "device": device_label(device),
-        "predictive_fusion": args.predictive_fusion.is_on(), "emit_anticipated": !args.no_anticipate,
-        "emit_reward_done": !args.no_reward_done, "tensor_cores": args.tensor_cores, "frames": frames,
-        "total_detections": total_detections, "anticipate_horizon": anticipate_horizon,
-        "mean_ms": mean_ms, "detections": detections, "anticipated": anticipated, "seconds": seconds,
-    });
-    if let Some(src) = source {
-        rec["source"] = json!(src);
-    }
-    if let Some(ad) = adaptive {
-        let mean_crops = if frames == 0 { 0.0 } else { ad.total_crops() as f64 / frames as f64 };
-        rec["adaptive_crops_budget"] = json!(ad.budget());
-        rec["total_crops"] = json!(ad.total_crops());
-        rec["mean_crops_per_frame"] = json!(mean_crops);
-    }
-    rec
 }
 
 fn tracks_to_json(

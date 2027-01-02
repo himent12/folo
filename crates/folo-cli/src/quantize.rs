@@ -165,11 +165,9 @@ pub fn quantize(args: QuantizeArgs, out: Out) -> Result<(), CliError> {
                 Some(s) => {
                     f32_mac_fraction += s.mac_fraction;
                     json!({
-                        "name": s.name,
-                        "mac_fraction": s.mac_fraction,
+                        "name": s.name, "mac_fraction": s.mac_fraction,
                         "folded_weight_sqnr_db": s.folded_weight_sqnr_db,
-                        "unfolded_weight_sqnr_db": s.unfolded_weight_sqnr_db,
-                        "explicit": explicit,
+                        "unfolded_weight_sqnr_db": s.unfolded_weight_sqnr_db, "explicit": explicit,
                     })
                 }
                 None => json!({ "name": name, "explicit": explicit }),
@@ -178,8 +176,7 @@ pub fn quantize(args: QuantizeArgs, out: Out) -> Result<(), CliError> {
         .collect();
     let sensitivity_policy = selective.sensitivity.map(|p| {
         json!({
-            "max_f32_mac_fraction": p.max_f32_mac_fraction,
-            "sqnr_threshold_db": p.sqnr_threshold_db,
+            "max_f32_mac_fraction": p.max_f32_mac_fraction, "sqnr_threshold_db": p.sqnr_threshold_db,
             "include_p5_head_out": p.include_p5_head_out,
             "pair_residual_bottlenecks": p.pair_residual_bottlenecks,
         })
@@ -483,32 +480,18 @@ fn open_cpu(file: &ModelFile) -> Result<Detector, CliError> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use clap::Parser;
 
-    use crate::cli::SplitArg;
+    use crate::cli::{Cli, Command};
 
     use super::*;
 
     fn base_args() -> QuantizeArgs {
-        QuantizeArgs {
-            model: PathBuf::from("nonexistent.folo"),
-            data: "nonexistent-dataset".into(),
-            split: SplitArg::Train,
-            images: 8,
-            seed: 0,
-            method: QuantMethodArg::Percentile,
-            tail: 1e-4,
-            f32_policy: F32PolicyArg::Auto,
-            max_f32_macs: None,
-            sqnr_threshold: None,
-            no_p5_head_out: false,
-            no_pair_bottlenecks: false,
-            f32_conv: Vec::new(),
-            imgsz: None,
-            batch: 4,
-            workers: None,
-            output: None,
-        }
+        let argv = "folo quantize --model nonexistent.folo --data nonexistent-dataset --images 8 --batch 4";
+        let Command::Quantize(args) = Cli::try_parse_from(argv.split_whitespace()).unwrap().command else {
+            unreachable!()
+        };
+        args
     }
 
     fn assert_usage(args: QuantizeArgs, json: bool, needle: &str) {
@@ -581,35 +564,24 @@ mod tests {
             meta.extra.insert(COCO_FIT_META_KEY.into(), "true".into());
         };
 
-        let save_model = |src: &std::path::Path, v2: bool| {
-            let mut rng = folo_core::rng::Rng::seed(13);
-            if v2 {
-                let mut m = folo_vision::FoloV2Model::with_rng(
-                    folo_vision::FoloV2Config::new("n", 80).unwrap(),
-                    &mut rng,
-                )
-                .unwrap();
+        macro_rules! save_coco_det {
+            ($model:ty, $cfg:ty, $src:expr) => {{
+                let mut rng = folo_core::rng::Rng::seed(13);
+                let mut m = <$model>::with_rng(<$cfg>::new("n", 80).unwrap(), &mut rng).unwrap();
                 m.set_classes(classes.clone()).unwrap();
                 m.set_imgsz(64);
                 m.eval();
                 m.fuse().unwrap();
-                m.save(src).unwrap();
-            } else {
-                let mut m = folo_vision::FoloModel::with_rng(
-                    folo_vision::ModelConfig::new("n", 80).unwrap(),
-                    &mut rng,
-                )
-                .unwrap();
-                m.set_classes(classes.clone()).unwrap();
-                m.set_imgsz(64);
-                m.eval();
-                m.fuse().unwrap();
-                m.save(src).unwrap();
-            }
-        };
+                m.save($src).unwrap();
+            }};
+        }
         for (tag, v2) in [("v1", false), ("v2", true)] {
             let src = dir.join(format!("{tag}-src.folo"));
-            save_model(&src, v2);
+            if v2 {
+                save_coco_det!(folo_vision::FoloV2Model, folo_vision::FoloV2Config, &src);
+            } else {
+                save_coco_det!(folo_vision::FoloModel, folo_vision::ModelConfig, &src);
+            }
             let file = ModelFile::open(&src).unwrap();
             assert_eq!(metadata_coco_fit(file.metadata()), None);
             let det = open_cpu(&file).unwrap();

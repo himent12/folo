@@ -4,16 +4,15 @@ use std::path::Path;
 
 use folo_api::json;
 use folo_core::rng::Rng;
-use folo_data::AugmentConfig;
 use folo_data::dataset::task::{
-    LoadedTask, TaskDataset, TaskFiles, TaskLabel, TaskLoaderConfig, Unreadable, epoch_batches,
+    LoadedTask, TaskDataset, TaskLabel, TaskLoaderConfig, Unreadable, epoch_batches,
 };
 use folo_nn::Module;
 use folo_nn::io::{CustomMetadata, ModelConfig, is_class_output};
 use folo_vision::segment::{ApReport, TaskModel, TaskTrainConfig, TaskTrainer};
 use folo_vision::train::f32_decimal;
 use folo_vision::val::val_metrics;
-use folo_vision::{Detector, EvalReport, TrainConfig};
+use folo_vision::{Detector, EvalReport};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -59,14 +58,16 @@ pub(super) fn train<T: HeadTask>(args: &TrainArgs, out: Out) -> Result<(), CliEr
     if data.train.is_empty() {
         return Err(setup::no_training_images(setup::YOLO_HINT));
     }
-    let device = setup::device(args)?;
     let weights = start.path().map(json::path);
     let from_scratch = weights.is_none();
     let (mut model, log) = build::<T>(start, &args.model, &data, cfg.seed)?;
-    model.to_device(device).map_err(|e| eng(e.into()))?;
+    let device = setup::place_train(args, &mut model)?;
 
-    let warnings =
-        setup::short_run_warnings(&as_detector(&cfg, args.patience), data.train.len(), from_scratch);
+    let warnings = setup::short_run_warnings(
+        &setup::as_detector_cfg!(&cfg, args.patience),
+        data.train.len(),
+        from_scratch,
+    );
     let plan = setup::About {
         task: T::NAME,
         arch: format!("{}-{}", model.detector().arch(), T::NAME),
@@ -114,7 +115,7 @@ fn settings<T: HeadTask>(args: &TrainArgs) -> Result<(TaskTrainConfig, Loss<T>),
     };
     let (cfg, loss) = apply_sets(cfg, Loss::<T>::default(), &args.set)?;
     // The detection trainer knows the range of each setting.
-    as_detector(&cfg, args.patience).validate().map_err(|e| engine_error("train", e))?;
+    setup::as_detector_cfg!(&cfg, args.patience).validate().map_err(|e| engine_error("train", e))?;
     Ok((cfg, loss))
 }
 
@@ -136,28 +137,6 @@ fn apply_sets<L: Serialize + DeserializeOwned>(
     let loss = all.as_object_mut().and_then(|o| o.remove("loss")).expect("set above");
     let wrong = |e: serde_json::Error| setup::bad_set(format!("--set: {e}"), EXAMPLE);
     Ok((serde_json::from_value(all).map_err(wrong)?, serde_json::from_value(loss).map_err(wrong)?))
-}
-
-/// The settings as those of a detector's run, for its checks and warnings.
-fn as_detector(cfg: &TaskTrainConfig, patience: u32) -> TrainConfig {
-    TrainConfig {
-        epochs: u32::try_from(cfg.epochs).unwrap_or(u32::MAX),
-        batch: cfg.batch,
-        nbs: cfg.nbs,
-        imgsz: cfg.imgsz,
-        lr0: cfg.lr0,
-        lrf: cfg.lrf,
-        momentum: cfg.momentum,
-        weight_decay: cfg.weight_decay,
-        warmup_epochs: cfg.warmup_epochs,
-        warmup_bias_lr: cfg.warmup_bias_lr,
-        warmup_momentum: cfg.warmup_momentum,
-        clip_grad_norm: cfg.clip_grad_norm,
-        patience,
-        seed: cfg.seed,
-        augment: AugmentConfig { fliplr: cfg.flip_lr, ..Default::default() },
-        ..Default::default()
-    }
 }
 
 /// The model for the classes and labels of `data`, on the CPU, with all weights of `start` that fit. Takes `start`, so
@@ -258,13 +237,9 @@ impl<T: HeadTask> Epochs for Training<T> {
         model.eval();
         let on = if self.data.val.is_empty() { train } else { &self.data.val };
         let mut val = T::measured(model.validate(on, imgsz, self.cfg.batch)?);
-        let unreadable = self.trainer.unreadable();
-        if unreadable.len() > self.skipped {
-            let n = unreadable.len();
-            let list = unreadable.iter().map(|(&index, reason)| Unreadable { index, reason: reason.clone() });
-            val.warnings.extend(unreadable_warning("training", train, list.collect()));
-            self.skipped = n;
-        }
+        val.warnings.extend(setup::training_unreadable(self.trainer.unreadable(), &mut self.skipped, |i| {
+            train.entries().get(i).map(|e| json::path(&e.image)).unwrap_or_default()
+        }));
         Ok(Some(Epoch { loss, total, val }))
     }
 
@@ -272,17 +247,6 @@ impl<T: HeadTask> Epochs for Training<T> {
         let model = self.trainer.model();
         save_weights(path, T::metadata(model)?.into(), metrics, model)
     }
-}
-
-fn unreadable_warning<L: TaskLabel>(
-    split: &str,
-    data: &TaskFiles<L>,
-    unreadable: Vec<Unreadable>,
-) -> Option<String> {
-    let first = unreadable.first()?;
-    let file = data.entries().get(first.index).map(|e| json::path(&e.image)).unwrap_or_default();
-    let n = unreadable.len();
-    Some(format!("{n} {split} image(s) could not be read; the first: {file}: {}", first.reason))
 }
 
 /// `folo val` of a model of `T`.

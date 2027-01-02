@@ -3,15 +3,13 @@
 mod common;
 
 use std::io::{Read, Write};
-use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use common::{
-    Cli, DEFAULT_TIMEOUT, Served, assert_contains_all, assert_match, assert_mcp_mode, described_arg, folo,
-    folo_cmd, folo_err, json_lines, mcp_folo_info, read_json, read_line_within, run_cmd, run_cmd_json, s,
-    serve_cmd, varr, vs, vu, wait_exit_within,
+    Cli, DEFAULT_TIMEOUT, Served, assert_contains_all, assert_match, assert_mcp_mode, described_arg,
+    folo_cmd, json_lines, mcp_folo_info, read_json, run_cmd_json, s, serve_cmd, varr, vs, vu,
 };
-use folo_test_support::{ChildGuard, TestDir};
+use folo_test_support::TestDir;
 use serde_json::{Value, json};
 
 fn serve_bg(args: &[&str], cwd: Option<&std::path::Path>, clear_token: bool) -> Served {
@@ -20,21 +18,23 @@ fn serve_bg(args: &[&str], cwd: Option<&std::path::Path>, clear_token: bool) -> 
 
 #[test]
 fn describe_json_is_one_object() {
-    let (code, lines, stderr) = run_cmd_json(folo_cmd().args(["describe", "--json"]));
-    assert_eq!((code, lines.len()), (0, 1), "{stderr}");
-    assert!(lines[0]["name"] == "folo" && varr(&lines[0]["commands"]).len() >= 10);
+    let t = Cli::bare();
+    let doc = t.one("describe");
+    assert!(doc["name"] == "folo" && varr(&doc["commands"]).len() >= 10);
 
-    let ((ch, sh, _), (cj, sj, _)) = (folo(&["describe", "train"]), folo(&["describe", "train", "--json"]));
-    assert!(ch == 0 && cj == 0 && sh.lines().count() > 10 && sj.lines().count() == 1);
+    let (sh, sj) = (t.text("describe train"), t.text("describe train --json"));
+    assert!(sh.lines().count() > 10 && sj.lines().count() == 1);
     let (vh, vj): (Value, Value) = (serde_json::from_str(&sh).unwrap(), serde_json::from_str(&sj).unwrap());
     assert_eq!(vh, vj);
-    let model = described_arg(&vj, "model");
-    assert_match(model, json!({"aliases": ["--arch"], "conflicts_with": ["--weights"]}));
-    let device_help = vs(&described_arg(&vj, "device")["help"]);
-    assert_contains_all(device_help, &["gpu:0,1", "gpu:all"]);
-    let grp =
-        json!([{"name": "input", "required": true, "exclusive": false, "args": ["--data", "--resume"]}]);
-    assert_eq!(vj["groups"], grp);
+    assert_match(
+        described_arg(&vj, "model"),
+        json!({"aliases": ["--arch"], "conflicts_with": ["--weights"]}),
+    );
+    assert_contains_all(vs(&described_arg(&vj, "device")["help"]), &["gpu:0,1", "gpu:all"]);
+    assert_eq!(
+        vj["groups"],
+        json!([{"name": "input", "required": true, "exclusive": false, "args": ["--data", "--resume"]}])
+    );
 }
 
 #[test]
@@ -144,9 +144,9 @@ fn train_multi_gpu_device_validation_and_missing_gpus() {
 
 #[test]
 fn doctor_json() {
-    let (code, stdout, stderr) = folo(&["doctor", "--json"]);
-    assert_eq!(code, 0, "{stderr}");
-    let v = &json_lines(&stdout)[0];
+    let t = Cli::bare();
+    let (lines, stderr) = t.both("doctor");
+    let v = &lines[0];
     assert!(vu(&v["cpu"]["threads"]) >= 1 && vu(&v["memory"]["total_bytes"]) > 0);
     assert!(["avx2", "avx_vnni", "neon", "int8_fast"].iter().all(|k| v["cpu"]["simd"][k].is_boolean()));
     for k in ["data_dir", "weights_dir", "cache_dir"] {
@@ -171,13 +171,13 @@ fn doctor_json() {
     }
     assert_contains_all(&stderr, &["amp ", "cpu", "simd", "data ", "weights ", "cache ", "gpu"]);
 
-    let (code, stdout, _) = folo(&["--version"]);
+    let stdout = t.text("--version");
     let line = stdout.trim();
     let rest = line.strip_prefix(&format!("folo {} (", env!("CARGO_PKG_VERSION"))).expect(line);
     let (sha, date) = rest.strip_suffix(')').and_then(|r| r.split_once(' ')).expect(line);
     let d: Vec<&str> = date.split('-').collect();
     let ok_sha = sha == "unknown" || (sha.len() == 12 && sha.chars().all(|c| c.is_ascii_hexdigit()));
-    assert!(code == 0 && ok_sha, "{line}");
+    assert!(ok_sha, "{line}");
     assert!(d.iter().map(|p| p.len()).eq([4, 2, 2]) && d.iter().all(|p| p.parse::<u32>().is_ok()), "{line}");
     assert_match(v, json!({"git_sha": sha, "build_date": date}));
 }
@@ -186,9 +186,7 @@ fn doctor_json() {
 #[test]
 fn auto_takes_a_software_adapter_only_on_request() {
     let doctor = |adapter: &str| {
-        let (code, mut lines, text) =
-            run_cmd_json(folo_cmd().args(["doctor", "--json"]).env("FOLO_GPU_ADAPTER", adapter));
-        assert_eq!(code, 0, "{text}");
+        let (mut lines, text) = Cli::bare().env("FOLO_GPU_ADAPTER", adapter).both("doctor");
         (lines.remove(0), text)
     };
     // A blank value asks for nothing.
@@ -225,23 +223,26 @@ fn doctor_reports_resolved_dirs_and_scalar_override() {
     let (home, data, weights) = (dir.join("home"), dir.join("data"), dir.join("weights"));
     use folo_api::json::path as jp;
 
-    let mut c = folo_cmd();
-    c.current_dir(&dir).args(["doctor", "--json"]).env("FOLO_GPU_BACKEND", "webgpu").env("FOLO_HOME", &home);
-    c.env("FOLO_DATA_DIR", &data).env("FOLO_WEIGHTS_DIR", &weights).env("FOLO_CACHE_DIR", "rel-cache");
-    let (code, lines, stderr) = run_cmd_json(c.env("FOLO_Q8_SCALAR", "1"));
-    assert!(code == 0 && stderr.contains("FOLO_Q8_SCALAR") && stderr.contains("FOLO_NO_CACHE"), "{stderr}");
+    let base = Cli::at(&*dir).cwd(&*dir).env("FOLO_GPU_BACKEND", "webgpu").env("FOLO_HOME", s(&home));
+    let (lines, stderr) = base
+        .sub("")
+        .env("FOLO_DATA_DIR", s(&data))
+        .env("FOLO_WEIGHTS_DIR", s(&weights))
+        .env("FOLO_CACHE_DIR", "rel-cache")
+        .env("FOLO_Q8_SCALAR", "1")
+        .both("doctor");
+    assert!(stderr.contains("FOLO_Q8_SCALAR") && stderr.contains("FOLO_NO_CACHE"), "{stderr}");
     assert_eq!(lines[0]["cpu"]["simd"]["int8_fast"], false);
     let want = json!({"data_dir": jp(&data), "weights_dir": jp(&weights), "cache_dir": jp(dir.join("rel-cache")), "cache_enabled": false});
     assert_match(&lines[0]["paths"], want);
 
-    let mut c = Command::new(env!("CARGO_BIN_EXE_folo"));
-    c.args(["doctor", "--json"]).env("FOLO_GPU_BACKEND", "webgpu").env("FOLO_HOME", &home);
-    c.env("FOLO_NO_CACHE", "0");
-    for k in ["FOLO_DATA_DIR", "FOLO_WEIGHTS_DIR", "FOLO_CACHE_DIR"] {
-        c.env_remove(k);
-    }
-    let (code, lines, stderr) = run_cmd_json(&mut c);
-    assert!(code == 0 && !stderr.contains("FOLO_NO_CACHE"), "{stderr}");
+    let (lines, stderr) = base
+        .clean()
+        .env("FOLO_NO_CACHE", "0")
+        .env_remove("FOLO_WEIGHTS_DIR")
+        .env_remove("FOLO_CACHE_DIR")
+        .both("doctor");
+    assert!(!stderr.contains("FOLO_NO_CACHE"), "{stderr}");
     let want = json!({"data_dir": jp(&home), "weights_dir": jp(home.join("weights")), "cache_dir": jp(home.join("cache")), "cache_enabled": true});
     assert_match(&lines[0]["paths"], want);
 }
@@ -251,8 +252,7 @@ fn doctor_reports_folo_wasm_in_the_web_dir() {
     let t = Cli::new("doctor-wasm").env("FOLO_GPU_BACKEND", "webgpu");
     std::fs::create_dir_all(t.join("folo-wasm")).unwrap();
     let report = || {
-        let (code, mut lines, stderr) = t.run("doctor --web-dir @.");
-        assert_eq!(code, 0, "{stderr}");
+        let (mut lines, stderr) = t.both("doctor --web-dir @.");
         (lines.remove(0), stderr)
     };
     let (v, stderr) = report();
@@ -275,9 +275,8 @@ fn usage_errors_hints_and_help() {
     let t = Cli::bare();
     assert!(vs(&t.usage("bench")["message"]).contains("run, status"));
     t.usage("no-such-command");
-    assert_eq!((folo(&["serve", "--port", "nope"]).0, folo(&["train"]).0), (2, 2));
-    let (code, stdout, _) = folo(&["--help"]);
-    assert!(code == 0 && stdout.contains("serve"));
+    assert_eq!((t.run_raw("serve --port nope").0, t.run_raw("train").0), (2, 2));
+    assert!(t.text("--help").contains("serve"));
 
     for spec in [
         "val --model none.folo --data none --fusion dfl --fusion-iou NaN",
@@ -300,24 +299,23 @@ fn usage_errors_hints_and_help() {
 
 #[test]
 fn missing_files_exit_3() {
-    for (args, code, run) in [
-        (&["train", "--data", "no/such/dataset", "--json"][..], "dataset_not_found"),
-        (&["val", "--model", "no/such.folo", "--data", "d", "--json"], "model_not_found"),
-        (&["predict", "--model", "no/such.folo", "a.jpg", "--json"], "model_not_found"),
-        (&["export", "--model", "no/such.folo", "--json"], "model_not_found"),
-        (&["train", "--resume", "no/such/last.folo", "--json"], "path_not_found"),
+    for (spec, code, run) in [
+        ("train --data no/such/dataset", "dataset_not_found"),
+        ("val --model no/such.folo --data d", "model_not_found"),
+        ("predict --model no/such.folo a.jpg", "model_not_found"),
+        ("export --model no/such.folo", "model_not_found"),
+        ("train --resume no/such/last.folo", "path_not_found"),
     ]
-    .map(|(a, c)| (a, c, std::thread::spawn(move || folo(a))))
+    .map(|(spec, c)| (spec, c, std::thread::spawn(move || Cli::bare().err(3, c, spec))))
     {
-        let (exit, stdout, stderr) = run.join().unwrap();
-        let got = json_lines(&stdout).last().unwrap()["error"]["code"].clone();
-        assert_eq!((exit, got), (3, json!(code)), "{args:?}: {stderr}");
+        let _ = (spec, code, run.join().unwrap());
     }
 }
 
 #[test]
 fn predict_save_overlapping_a_source_is_a_usage_error() {
     let dir = TestDir::new("cli-predict-save");
+    let t = Cli::at(dir.path()).cwd(dir.path());
     std::fs::create_dir_all(dir.join("photos/out")).unwrap();
     std::fs::create_dir_all(dir.join("photos/sub")).unwrap();
     std::fs::write(dir.join("photos/a.jpg"), b"x").unwrap();
@@ -340,47 +338,28 @@ fn predict_save_overlapping_a_source_is_a_usage_error() {
     if cfg!(windows) {
         refused.push(("photos", "PHOTOS/annotated"));
     }
-    let predict = |args: &[&str]| {
-        let (code, mut lines, _) = run_cmd_json(folo_cmd().current_dir(&dir).args(args));
-        (code, lines.pop().unwrap())
-    };
+    let p = t.sub("predict --model none.folo");
     for (src, save) in refused {
-        let (code, last) = predict(&["predict", "--json", "--model", "none.folo", src, "--save", save]);
-        assert!(
-            code == 2 && last["error"]["code"] == "usage" && vs(&last["error"]["message"]).contains("--save")
-        );
+        p.err_msg(2, "usage", "--save", &format!("{src} --save {save}"));
     }
     assert_eq!((ls("."), ls("photos")), before);
     for save in ["annotated", "photos-annotated", "photos/new/../../out"] {
-        let (code, last) = predict(&["predict", "--json", "--model", "none.folo", "photos", "--save", save]);
-        assert_eq!((code, last["error"]["code"].as_str()), (3, Some("model_not_found")));
+        p.err(3, "model_not_found", &format!("photos --save {save}"));
     }
-    let base = ["predict", "--json", "--model", "none.folo", "missing", "photos"];
-    let ((c1, v1), (c2, v2)) = (predict(&base), predict(&[&base[..], &["--save", "photos/out"]].concat()));
-    assert_eq!((c1, v1["error"]["code"].as_str()), (3, Some("model_not_found")));
-    assert_eq!((c2, v2["error"]["code"].as_str()), (3, Some("model_not_found")));
+    p.errs(&[
+        (3, "model_not_found", "missing photos"),
+        (3, "model_not_found", "missing photos --save photos/out"),
+    ]);
 }
 
 #[test]
 fn data_dir_that_is_a_file_is_a_usage_error() {
-    let dir = TestDir::new("cli-data-dir-file");
-    let file = dir.join("not-a-dir");
-    std::fs::write(&file, b"x").unwrap();
-    let file = s(&file);
-    let (code, stdout, stderr) = run_cmd(folo_cmd().args(["mcp", "--data-dir", file]).stdin(Stdio::null()));
+    let t = Cli::new("cli-data-dir-file").timeout(Duration::from_secs(10));
+    std::fs::write(t.join("not-a-dir"), b"x").unwrap();
+    let (code, stdout, stderr) = t.run_raw("mcp --data-dir @not-a-dir");
     assert!(code == 2 && stdout.is_empty() && stderr.contains("--data-dir"), "{stderr}");
-    for args in [
-        &["cloud", "instances", "--json", "--data-dir", file][..],
-        &["serve", "--json", "--port", "0", "--data-dir", file],
-    ] {
-        let mut c = folo_cmd();
-        c.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-        let mut child: ChildGuard = c.spawn().unwrap().into();
-        let line = read_line_within(child.stdout.take().unwrap(), Duration::from_secs(10));
-        let v: Value = serde_json::from_str(&line).unwrap();
-        let code = wait_exit_within(&mut child, Duration::from_secs(10)).and_then(|s| s.code());
-        assert!(v["error"]["code"] == "usage" && vs(&v["error"]["message"]).contains("--data-dir"));
-        assert_eq!(code, Some(2));
+    for spec in ["cloud instances --data-dir @not-a-dir", "serve --port 0 --data-dir @not-a-dir"] {
+        t.err_msg(2, "usage", "--data-dir", spec);
     }
 }
 
@@ -394,15 +373,11 @@ fn a_data_dir_has_one_owner_whatever_the_working_directory() {
     assert!(!reported_str.contains('\\') && reported.is_absolute());
     assert_eq!(std::fs::canonicalize(&reported).unwrap(), std::fs::canonicalize(&data).unwrap());
 
-    let mut c = folo_cmd();
-    c.args(["--json", "serve", "--port", "0", "--data-dir", s(&data)]).current_dir(&*b);
-    let (code, lines, _) = run_cmd_json(c.env("FOLO_GPU_BACKEND", "webgpu").stdin(Stdio::null()));
+    let in_b = Cli::at(&*a).cwd(&*b).env("FOLO_GPU_BACKEND", "webgpu");
+    let (code, lines, _) = in_b.run("serve --port 0 --data-dir @data");
     assert_eq!(code, 1);
     assert_match(&lines[0], json!({"event": "data_dir_in_use", "url": served.url}));
-
-    let mut mcp = folo_cmd();
-    mcp.args(["mcp", "--data-dir", s(&data)]).current_dir(&*b).env("FOLO_GPU_BACKEND", "webgpu");
-    assert_mcp_mode(&mcp_folo_info(mcp, DEFAULT_TIMEOUT), "proxy");
+    assert_mcp_mode(&mcp_folo_info(in_b.cmd("mcp --data-dir @data", false), DEFAULT_TIMEOUT), "proxy");
 }
 
 #[test]
@@ -417,22 +392,17 @@ fn mcp_auto_proxies_through_a_wildcard_serve_json_record() {
 
     let wild = json!({"url": format!("http://0.0.0.0:{port}"), "pid": 1});
     std::fs::write(dir.join("serve.json"), serde_json::to_vec(&wild).unwrap()).unwrap();
-    let mut c = folo_cmd();
-    c.args(["--json", "serve", "--port", "0", "--data-dir", s(&dir)]).env("FOLO_GPU_BACKEND", "webgpu");
-    c.env_remove("FOLO_TOKEN").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-    let mut second: ChildGuard = c.spawn().unwrap().into();
-    let first_line = read_line_within(second.stdout.take().unwrap(), DEFAULT_TIMEOUT);
-    assert_eq!(wait_exit_within(&mut second, DEFAULT_TIMEOUT).and_then(|s| s.code()), Some(1));
-    let got: Value = serde_json::from_str(&first_line).unwrap();
-    assert_match(&got, json!({"event": "data_dir_in_use", "url": format!("http://127.0.0.1:{port}")}));
-
-    let mut mcp = folo_cmd();
-    mcp.args(["mcp", "--data-dir", s(&dir)]).env("FOLO_GPU_BACKEND", "webgpu").env_remove("FOLO_TOKEN");
-    assert_mcp_mode(&mcp_folo_info(mcp, DEFAULT_TIMEOUT), "proxy");
+    let t =
+        Cli::at(&*dir).env("FOLO_GPU_BACKEND", "webgpu").env_remove("FOLO_TOKEN").timeout(DEFAULT_TIMEOUT);
+    let (code, lines, _) = t.run("serve --port 0 --data-dir @.");
+    assert_eq!(code, 1);
+    assert_match(&lines[0], json!({"event": "data_dir_in_use", "url": format!("http://127.0.0.1:{port}")}));
+    assert_mcp_mode(&mcp_folo_info(t.cmd("mcp --data-dir @.", false), DEFAULT_TIMEOUT), "proxy");
 }
 
 #[test]
 fn mcp_errors_stay_off_stdout_with_json() {
+    let t = Cli::bare();
     for (flags, want) in [
         ("mcp --json --server ftp://example.com", "--server"),
         ("mcp --json --extra", "--extra"),
@@ -442,7 +412,7 @@ fn mcp_errors_stay_off_stdout_with_json() {
         ("--json --json mcp", "--json"),
         ("--json=true mcp --json", "--json"),
     ] {
-        let (code, stdout, stderr) = run_cmd(folo_cmd().args(flags.split_whitespace()).stdin(Stdio::null()));
+        let (code, stdout, stderr) = t.run_raw(flags);
         assert!(code == 2 && stdout.is_empty() && stderr.contains(want), "{flags}: {stderr}");
     }
     #[cfg(windows)]
@@ -451,13 +421,15 @@ fn mcp_errors_stay_off_stdout_with_json() {
     );
     #[cfg(unix)]
     let flag = <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(b"--x\xFF".to_vec());
-    let out = folo_cmd().arg(flag).args(["mcp", "--json"]).stdin(Stdio::null()).output().unwrap();
+    let out = folo_cmd().arg(flag).args(["mcp", "--json"]).output().unwrap();
     assert!(out.status.code() == Some(2) && out.stdout.is_empty());
 
     for flags in
         ["--json serve --extra", "--json -- mcp", "predict mcp --json --bad", "mcpp --json", "--json"]
     {
-        folo_err(&flags.split_whitespace().collect::<Vec<_>>(), 2, "usage");
+        let (code, out, err) = t.run_raw(flags);
+        let last = json_lines(&out).pop().unwrap_or_default();
+        assert_eq!((code, last["error"]["code"].as_str()), (2, Some("usage")), "{flags}: {err}");
     }
 }
 
@@ -484,8 +456,8 @@ fn serve_refuses_foreign_hosts_on_loopback() {
     assert_eq!(status(addr), "200");
     assert_eq!((status("folo.tunnel.example"), status("evil.example")), ("200".into(), "403".into()));
     drop(served);
-    let (code, stdout, _) = folo(&["describe", "serve", "--json"]);
-    assert!(code == 0 && (stdout.contains("\"allow-host\"") || stdout.contains("--allow-host")));
+    let stdout = Cli::bare().text("describe serve --json");
+    assert!(stdout.contains("\"allow-host\"") || stdout.contains("--allow-host"));
 }
 
 #[test]
@@ -497,7 +469,10 @@ fn serve_bind_errors_distinguish_occupied_port_from_bad_host() {
     drop(busy);
     assert!(vs(&e1["hint"]).contains("--port") && !vs(&e1["hint"]).contains("--host"));
 
-    let e2 = folo_err(&["serve", "--mock", "--host", "bad host", "--port", "0", "--json"], 1, "bind_failed");
+    let (code, lines, stderr) =
+        run_cmd_json(t.cmd("serve --mock --port 0", true).args(["--host", "bad host"]));
+    let e2 = &lines.last().unwrap()["error"];
+    assert_eq!((code, e2["code"].as_str()), (1, Some("bind_failed")), "{stderr}");
     assert!(vs(&e2["hint"]).contains("resolve --host") && !vs(&e2["hint"]).contains("--port"));
 
     if std::net::TcpListener::bind("203.0.113.1:0").is_err() {
@@ -512,33 +487,27 @@ fn folo_server_env_fallback_and_precedence() {
     let served = serve_bg(&["--json", "--port", "0", "--data-dir", s(&dir)], None, true);
     let url = served.url.as_str();
 
-    for (args, key) in [(&["bench", "catalog", "--json"][..], "axes"), (&["label", "jobs", "--json"], "jobs")]
-    {
-        let mut c = folo_cmd();
-        c.args(args).env("FOLO_SERVER", url).env("FOLO_DATA_DIR", other.path()).env_remove("FOLO_TOKEN");
-        let (code, lines, stderr) = run_cmd_json(&mut c);
-        assert!(code == 0 && lines[0].get(key).is_some(), "{args:?}: {stderr}");
+    for (spec, key) in [("bench catalog", "axes"), ("label jobs", "jobs")] {
+        let c = Cli::bare().env("FOLO_SERVER", url).env("FOLO_DATA_DIR", s(&other)).env_remove("FOLO_TOKEN");
+        assert!(c.one(spec).get(key).is_some(), "{spec}");
     }
-    for args in
-        [&["bench", "catalog", "--server", url, "--json"][..], &["label", "jobs", "--server", url, "--json"]]
-    {
-        let mut c = folo_cmd();
-        c.args(args).env("FOLO_SERVER", "ftp://wrong.invalid").env_remove("FOLO_TOKEN");
-        assert_eq!(run_cmd(&mut c).0, 0);
+    for spec in [format!("bench catalog --server {url}"), format!("label jobs --server {url}")] {
+        Cli::bare().env("FOLO_SERVER", "ftp://wrong.invalid").env_remove("FOLO_TOKEN").one(&spec);
     }
 
     for (extra, env_val, want_mode) in [
-        (&[][..], Some(url), "proxy"),
-        (&["--server", url], Some("ftp://wrong.invalid"), "proxy"),
-        (&[], None, "embedded"),
+        ("", Some(url), "proxy"),
+        (&format!("--server {url}"), Some("ftp://wrong.invalid"), "proxy"),
+        ("", None, "embedded"),
     ] {
-        let mut mcp = folo_cmd();
-        mcp.arg("mcp").args(extra).env("FOLO_DATA_DIR", other.path()).env("FOLO_GPU_BACKEND", "webgpu");
-        mcp.env_remove("FOLO_TOKEN");
+        let mut c = Cli::bare()
+            .env("FOLO_DATA_DIR", s(&other))
+            .env("FOLO_GPU_BACKEND", "webgpu")
+            .env_remove("FOLO_TOKEN");
         if let Some(v) = env_val {
-            mcp.env("FOLO_SERVER", v);
+            c = c.env("FOLO_SERVER", v);
         }
-        assert_mcp_mode(&mcp_folo_info(mcp, DEFAULT_TIMEOUT), want_mode);
+        assert_mcp_mode(&mcp_folo_info(c.cmd(&format!("mcp {extra}"), false), DEFAULT_TIMEOUT), want_mode);
     }
 
     for (flags, env_val) in [
@@ -550,9 +519,7 @@ fn folo_server_env_fallback_and_precedence() {
         ("mcp", "ftp://bad.invalid"),
         ("mcp --mock", url),
     ] {
-        let mut c = folo_cmd();
-        c.args(flags.split_whitespace()).env("FOLO_SERVER", env_val).stdin(Stdio::null());
-        assert_eq!(run_cmd(&mut c).0, 2, "{flags}");
+        assert_eq!(Cli::bare().env("FOLO_SERVER", env_val).run_raw(flags).0, 2, "{flags}");
     }
 }
 
@@ -592,17 +559,17 @@ fn describe_and_help_expose_validated_numeric_bounds() {
         if cmd == "predict" {
             check("fusion_iou", &unit);
         }
-        let (code, stdout, _) = folo(&[cmd, "--help"]);
-        assert!(code == 0 && snippets.iter().all(|sn| stdout.contains(sn)), "{cmd} --help:\n{stdout}");
+        let stdout = t.text(&format!("{cmd} --help"));
+        assert!(snippets.iter().all(|sn| stdout.contains(sn)), "{cmd} --help:\n{stdout}");
     }
 }
 
 #[test]
 fn iou_alpha_iou_rank_blend_and_predict_batch_reject_invalid_values() {
     let t = Cli::new("cli-rank-table-args");
-    let (v, p) = ("val --model none.folo --data none", "predict --model none.folo a.jpg");
-    for base in [v, p] {
-        for (needle, flags) in [
+    let (v, p) = (t.sub("val --model none.folo --data none"), t.sub("predict --model none.folo a.jpg"));
+    for base in [&v, &p] {
+        base.bad_msgs(&[
             ("--iou-alpha", "--iou-alpha=-0.1"),
             ("--iou-alpha", "--iou-alpha 1.0"),
             ("--iou-alpha", "--iou-alpha NaN"),
@@ -611,29 +578,18 @@ fn iou_alpha_iou_rank_blend_and_predict_batch_reject_invalid_values() {
             ("--iou-alpha 0.0", "--iou-rank-blend 0.25"),
             ("--iou-alpha 0.0", "--iou-alpha 0.25 --iou-rank-blend 0.25"),
             ("--score dfl-rank", "--score none --rank-table table.json"),
-        ] {
-            t.err_msg(2, "invalid_config", needle, &format!("{base} {flags}"));
-        }
-        for flags in ["--edge-max-area-frac 0.25", "--edge-table edges.json"] {
-            t.err_msg(2, "usage", "--refine-edges", &format!("{base} {flags}"));
-        }
+        ]);
+        base.usage_msgs(&[
+            ("--refine-edges", "--edge-max-area-frac 0.25"),
+            ("--refine-edges", "--edge-table edges.json"),
+        ]);
     }
-    for (needle, base, flags) in [
-        ("--iou-alpha", v, "--iou-alpha 1.5"),
-        ("--iou-rank-blend", v, "--iou-rank-blend NaN"),
-        ("--batch", p, "--batch 0"),
-        ("--auto-size", p, "--auto-size --batch 2"),
-    ] {
-        t.err_msg(2, "invalid_config", needle, &format!("{base} {flags}"));
-    }
-    for (base, values) in [(v, &["0", "-0.1", "1.5", "NaN"][..]), (p, &["0", "-0.2", "1.1"])] {
+    v.bad_msgs(&[("--iou-alpha", "--iou-alpha 1.5"), ("--iou-rank-blend", "--iou-rank-blend NaN")]);
+    p.bad_msgs(&[("--batch", "--batch 0"), ("--auto-size", "--auto-size --batch 2")]);
+    for (base, values) in [(&v, &["0", "-0.1", "1.5", "NaN"][..]), (&p, &["0", "-0.2", "1.1"])] {
+        let re = base.sub("--refine-edges --edge-max-area-frac");
         for val in values {
-            t.err_msg(
-                2,
-                "invalid_config",
-                "--edge-max-area-frac",
-                &format!("{base} --refine-edges --edge-max-area-frac {val}"),
-            );
+            re.err_msg(2, "invalid_config", "--edge-max-area-frac", val);
         }
     }
     for cmd in ["describe val", "describe predict"] {
@@ -643,21 +599,21 @@ fn iou_alpha_iou_rank_blend_and_predict_batch_reject_invalid_values() {
     std::fs::write(t.join("bad.json"), r#"{"num_features": 26}"#).unwrap();
     std::fs::write(t.join("edges.json"), folo_vision::LoadedEdgeTable::builtin().to_json_string().unwrap())
         .unwrap();
-    for (exit, code, needle, base, flags) in [
-        (3, "path_not_found", "--rank-table", v, "--score dfl-rank --rank-table @absent.json"),
-        (2, "invalid_config", "--rank-table", p, "--score dfl-rank --rank-table @bad.json"),
-        (3, "path_not_found", "--edge-table", v, "--refine-edges --edge-table @absent.json"),
-        (2, "usage", "--edge-table", p, "--refine-edges --edge-table @."),
-        (2, "invalid_config", "--edge-table", p, "--refine-edges --edge-table @bad.json"),
-        (2, "usage", "--edge-table", v, "--refine-edges --edge-table @edges.json --save-json @edges.json"),
+    for (base, exit, code, needle, flags) in [
+        (&v, 3, "path_not_found", "--rank-table", "--score dfl-rank --rank-table @absent.json"),
+        (&p, 2, "invalid_config", "--rank-table", "--score dfl-rank --rank-table @bad.json"),
+        (&v, 3, "path_not_found", "--edge-table", "--refine-edges --edge-table @absent.json"),
+        (&p, 2, "usage", "--edge-table", "--refine-edges --edge-table @."),
+        (&p, 2, "invalid_config", "--edge-table", "--refine-edges --edge-table @bad.json"),
+        (&v, 2, "usage", "--edge-table", "--refine-edges --edge-table @edges.json --save-json @edges.json"),
         (
+            &v,
             2,
             "usage",
             "--edge-table",
-            v,
             "--refine-edges --edge-table @edges.json --save-thresholds @edges.json",
         ),
     ] {
-        t.err_msg(exit, code, needle, &format!("{base} {flags}"));
+        base.err_msg(exit, code, needle, flags);
     }
 }

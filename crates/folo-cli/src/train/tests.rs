@@ -37,6 +37,25 @@ pub(super) fn parse_train_cmd(cmd: &str) -> TrainArgs {
     parse_train(&cmd.split_whitespace().collect::<Vec<_>>())
 }
 
+fn parse_train_argv(argv: &[String]) -> TrainArgs {
+    parse_train(&argv.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+fn cfg_flags(flags: &str) -> Result<TrainConfig, crate::output::CliError> {
+    let args = parse_train_cmd(&format!("folo train --data d {flags}"));
+    config_of(&args, "n".into(), "d".into(), args.model.clone(), folo_vision::model::HeadMode::O2m)
+}
+
+fn check_resume(flags: &str, cfg: &TrainConfig) -> Result<(), crate::output::CliError> {
+    check_resume_flags(&parse_train_cmd(&format!("folo train --resume r/weights/last.folo {flags}")), cfg)
+}
+
+#[track_caller]
+fn assert_bad_cfg(err: crate::output::CliError, needle: &str) {
+    assert_eq!((err.exit, err.code.as_str()), (ExitCode::Usage, "invalid_config"), "{}", err.message);
+    assert!(err.message.contains(needle), "want `{needle}` in `{}`", err.message);
+}
+
 #[test]
 fn set_overrides_and_object_merging() {
     let def = TrainConfig::default;
@@ -48,7 +67,7 @@ fn set_overrides_and_object_merging() {
         (0.9, 13, 5.0, 1, json!("o2o"))
     );
     assert_eq!(apply(def(), &[]).unwrap(), def());
-    for bad in [
+    let bads = [
         "momentum",
         "nope=1",
         "loss.tal.nope=1",
@@ -58,7 +77,8 @@ fn set_overrides_and_object_merging() {
         r#"loss={"tal":{"topk":13,"nope":1}}"#,
         r#"augment={"degres":5}"#,
         r#"loss.tal={"top_k":13}"#,
-    ] {
+    ];
+    for bad in bads {
         assert_eq!(apply(def(), &[bad]).unwrap_err().code, "invalid_config", "{bad}");
     }
     let mut cfg = def();
@@ -68,45 +88,30 @@ fn set_overrides_and_object_merging() {
     let c = apply(def(), &[r#"loss={"cls_gain":1.0,"tal":{"topk":13}}"#]).unwrap();
     assert_eq!((c.loss.cls_gain, c.loss.tal.topk, c.loss.box_gain), (1.0, 13, 7.5));
 
-    for (key, flag) in [
+    let flag_only = [
         ("name=x", "--name"),
         ("dataset=D:/elsewhere", "--data"),
         ("data_format=coco", "--format"),
         ("arch=folo-s", "--model"),
         ("device=gpu:0", "--device"),
         (" amp =true", "--amp"),
-    ] {
-        let e = apply(def(), &[key]).unwrap_err();
-        assert_eq!((e.code.as_str(), e.exit), ("invalid_config", ExitCode::Usage), "{key}");
-        assert!(e.message.contains(flag), "{key}: {}", e.message);
+    ];
+    for (key, flag) in flag_only {
+        assert_bad_cfg(apply(def(), &[key]).unwrap_err(), flag);
     }
-    let e = apply(TrainConfig { amp: true, ..def() }, &["amp=false"]).unwrap_err();
-    assert_eq!((e.code.as_str(), e.exit), ("invalid_config", ExitCode::Usage));
-    assert!(e.message.contains("contradicts --amp"), "{}", e.message);
+    assert_bad_cfg(
+        apply(TrainConfig { amp: true, ..def() }, &["amp=false"]).unwrap_err(),
+        "contradicts --amp",
+    );
 }
 
 #[test]
 fn resume_flag_and_value_checks() {
-    let e = check_resume_flags(
-        &parse_train_cmd("folo train --resume r/weights/last.folo --weights other.folo"),
-        &TrainConfig::default(),
-    )
-    .unwrap_err();
-    assert_eq!((e.code.as_str(), e.exit), ("invalid_config", ExitCode::Usage));
-    assert!(e.message.contains("--weights"), "{}", e.message);
-
+    assert_bad_cfg(check_resume("--weights other.folo", &TrainConfig::default()).unwrap_err(), "--weights");
     for stored_auto in [false, true] {
         let stored = TrainConfig { auto_batch: stored_auto, ..TrainConfig::default() };
         for bad in ["NaN", "inf", "-inf", "0.99", "0.1"] {
-            let args = parse_train_cmd(&format!(
-                "folo train --resume r/weights/last.folo --auto-batch-target={bad}"
-            ));
-            let e = check_resume_flags(&args, &stored).unwrap_err();
-            assert_eq!(
-                (e.code.as_str(), e.exit),
-                ("invalid_config", ExitCode::Usage),
-                "auto={stored_auto} bad={bad}"
-            );
+            assert_bad_cfg(check_resume(&format!("--auto-batch-target={bad}"), &stored).unwrap_err(), "");
         }
     }
 
@@ -136,33 +141,30 @@ fn teacher_flag_and_distill_keys() {
     let d = apply(distilled(), &["distill.temperature=2", "distill.cls_gain=0.25"]).unwrap().distill.unwrap();
     assert_eq!((d.temperature, d.cls_gain, d.dfl_gain), (2.0, 0.25, 1.5));
 
-    let c = apply(
-        distilled(),
-        &[
-            "wd_eff=0.004",
-            "decoupled_wd=true",
-            "cautious_wd=true",
-            "gauge_norm=true",
-            "bn_freeze_close_mosaic=true",
-            "cls_lr_close_scale=0.333",
-            "loss.mal_gamma=1.5",
-            "loss.nwd_weight=0.5",
-            "loss.tal.nwd_weight=0.5",
-            "loss.tal.eps_free=true",
-            "distill.bckd_gamma=1.5",
-            "distill.background_cls_scale=0.375",
-            "distill.gt_verify=true",
-            "distill.cross_kd_gain=0.5",
-            "distill.cwd_gain=0.75",
-            "distill.cwd_temperature=3.0",
-            "distill.iou_gain=1.0",
-            "backbone_layer_decay=0.8",
-            "distill.anneal=cosine",
-            "distill.close_scale=0.25",
-            "distill.teacher_weights=[0.6,0.4]",
-        ],
-    )
-    .unwrap();
+    let sets = [
+        "wd_eff=0.004",
+        "decoupled_wd=true",
+        "cautious_wd=true",
+        "gauge_norm=true",
+        "bn_freeze_close_mosaic=true",
+        "cls_lr_close_scale=0.333",
+        "loss.mal_gamma=1.5",
+        "loss.nwd_weight=0.5",
+        "loss.tal.nwd_weight=0.5",
+        "loss.tal.eps_free=true",
+        "distill.bckd_gamma=1.5",
+        "distill.background_cls_scale=0.375",
+        "distill.gt_verify=true",
+        "distill.cross_kd_gain=0.5",
+        "distill.cwd_gain=0.75",
+        "distill.cwd_temperature=3.0",
+        "distill.iou_gain=1.0",
+        "backbone_layer_decay=0.8",
+        "distill.anneal=cosine",
+        "distill.close_scale=0.25",
+        "distill.teacher_weights=[0.6,0.4]",
+    ];
+    let c = apply(distilled(), &sets).unwrap();
     assert!(
         c.wd_eff == Some(0.004)
             && c.decoupled_wd
@@ -170,27 +172,20 @@ fn teacher_flag_and_distill_keys() {
             && c.gauge_norm
             && c.bn_freeze_close_mosaic
             && (c.cls_lr_close_scale - 0.333).abs() < 1e-9
+            && c.backbone_layer_decay == 0.8
     );
     let d = c.distill.unwrap();
-    assert_eq!(c.backbone_layer_decay, 0.8);
-    assert_eq!(d.anneal, folo_vision::DistillAnneal::Cosine);
-    assert_eq!(d.close_scale, 0.25);
-    assert_eq!(d.background_cls_scale, 0.375);
     assert_eq!(
-        (
-            c.loss.mal_gamma,
-            c.loss.nwd_weight,
-            c.loss.tal.nwd_weight,
-            c.loss.tal.eps_free,
-            d.bckd_gamma,
-            d.gt_verify,
-            d.cross_kd_gain,
-            d.cwd_gain,
-            d.cwd_temperature,
-            d.iou_gain,
-            d.teacher_weights.as_deref(),
-        ),
-        (1.5, 0.5, 0.5, true, 1.5, true, 0.5, 0.75, 3.0, 1.0, Some(&[0.6f32, 0.4][..]))
+        (d.anneal, d.close_scale, d.background_cls_scale, d.bckd_gamma, d.gt_verify, d.cross_kd_gain),
+        (folo_vision::DistillAnneal::Cosine, 0.25, 0.375, 1.5, true, 0.5)
+    );
+    assert_eq!(
+        (c.loss.mal_gamma, c.loss.nwd_weight, c.loss.tal.nwd_weight, c.loss.tal.eps_free),
+        (1.5, 0.5, 0.5, true)
+    );
+    assert_eq!(
+        (d.cwd_gain, d.cwd_temperature, d.iou_gain, d.teacher_weights.as_deref()),
+        (0.75, 3.0, 1.0, Some(&[0.6f32, 0.4][..]))
     );
     assert_eq!(apply(TrainConfig::default(), &["distill.cls_gain=1"]).unwrap_err().code, "invalid_config");
 
@@ -206,26 +201,18 @@ fn teacher_flag_and_distill_keys() {
     assert_eq!(super::resolve_teacher_setting(&comma_file).unwrap(), comma_file);
     assert_eq!(super::resolve_teacher_setting(&format!("{file},")).unwrap_err().code, "invalid_config");
 
-    let w = apply(
-        TrainConfig::default(),
-        &[
-            "musgd.ortho=polar3_cs9",
-            "ema_mode=power",
-            "loss.box_loss=saeiou",
-            "loss.dfl_crps_weight=0.25",
-            "loss.cls_loss=vfl",
-        ],
-    )
-    .unwrap();
+    let w_sets = [
+        "musgd.ortho=polar3_cs9",
+        "ema_mode=power",
+        "loss.box_loss=saeiou",
+        "loss.dfl_crps_weight=0.25",
+        "loss.cls_loss=vfl",
+    ];
+    let w = apply(TrainConfig::default(), &w_sets).unwrap();
+    assert_eq!((w.musgd.ortho, w.ema_mode), (folo_nn::optim::MuonOrtho::Polar3Cs9, folo_nn::EmaMode::Power));
     assert_eq!(
-        (w.musgd.ortho, w.ema_mode, w.loss.box_loss, w.loss.dfl_crps_weight, w.loss.cls_loss),
-        (
-            folo_nn::optim::MuonOrtho::Polar3Cs9,
-            folo_nn::EmaMode::Power,
-            BoxLossKind::Saeiou,
-            0.25,
-            ClsLossKind::Vfl
-        )
+        (w.loss.box_loss, w.loss.dfl_crps_weight, w.loss.cls_loss),
+        (BoxLossKind::Saeiou, 0.25, ClsLossKind::Vfl)
     );
     assert!(w.loss.validate_params().is_ok());
     assert_eq!(
@@ -234,11 +221,11 @@ fn teacher_flag_and_distill_keys() {
     );
 }
 
-fn resume_args(extra: &[&str]) -> TrainArgs {
-    parse_train(&[&["folo", "train", "--resume", "r/weights/last.folo"][..], extra].concat())
+fn resume_args(extra: &str) -> TrainArgs {
+    parse_train_cmd(&format!("folo train --resume r/weights/last.folo {extra}"))
 }
 
-fn res_distill(extra: &[&str], cfg: &TrainConfig) -> folo_vision::DistillConfig {
+fn res_distill(extra: &str, cfg: &TrainConfig) -> folo_vision::DistillConfig {
     resume_distill(&resume_args(extra), cfg).unwrap().unwrap()
 }
 
@@ -249,45 +236,37 @@ fn resume_overrides_the_teacher() {
     let file = folo_api::json::path(dir.join("t.folo"));
     let plain = TrainConfig::default();
     let mut tuned = folo_vision::DistillConfig::new("folo-s");
-    tuned.temperature = 3.0;
-    tuned.background_cls_scale = 0.25;
+    (tuned.temperature, tuned.background_cls_scale) = (3.0, 0.25);
     let distilled = TrainConfig { distill: Some(tuned), ..Default::default() };
 
-    assert_eq!(resume_distill(&resume_args(&[]), &distilled).unwrap(), None);
+    assert_eq!(resume_distill(&resume_args(""), &distilled).unwrap(), None);
     for (extra, names) in [
-        (&[][..], false),
-        (&["--vfm-dir", "d"], false),
-        (&["--set", "distill.teacher_weights=[1.0]", "--set", "distill.cls_gain=2"], false),
-        (&["--teacher", "folo-s"], true),
-        (&["--set", "distill.teacher=folo-s"], true),
+        ("", false),
+        ("--vfm-dir d", false),
+        ("--set distill.teacher_weights=[1.0] --set distill.cls_gain=2", false),
+        ("--teacher folo-s", true),
+        ("--set distill.teacher=folo-s", true),
     ] {
-        assert_eq!(names_teacher(&resume_args(extra)), names, "{extra:?}");
+        assert_eq!(names_teacher(&resume_args(extra)), names, "{extra}");
     }
-    let a = resume_args(&["--teacher", &file]);
+    let a = resume_args(&format!("--teacher {file}"));
     assert!(check_resume_flags(&a, &plain).is_ok());
     assert_eq!(resume_distill(&a, &plain).unwrap(), Some(folo_vision::DistillConfig::new(file.clone())));
-    let d = res_distill(&["--teacher", &file, "--set", "distill.cls_gain=0.25"], &distilled);
+    let d = res_distill(&format!("--teacher {file} --set distill.cls_gain=0.25"), &distilled);
     assert_eq!((d.teacher.as_str(), d.cls_gain, d.temperature), (file.as_str(), 0.25, 3.0));
-    let d = res_distill(&["--set", "distill.dfl_gain=0"], &distilled);
-    assert_eq!((d.teacher.as_str(), d.dfl_gain), ("folo-s", 0.0));
-    assert_eq!(d.background_cls_scale, 0.25);
-    let d = res_distill(&["--set", "distill.anneal=linear"], &distilled);
-    assert_eq!(d.anneal, folo_vision::DistillAnneal::Linear);
-    let d = res_distill(&["--set", "distill.background_cls_scale=0"], &distilled);
-    assert_eq!(d.background_cls_scale, 0.0);
+    let d = res_distill("--set distill.dfl_gain=0", &distilled);
+    assert_eq!((d.teacher.as_str(), d.dfl_gain, d.background_cls_scale), ("folo-s", 0.0, 0.25));
+    assert_eq!(
+        res_distill("--set distill.anneal=linear", &distilled).anneal,
+        folo_vision::DistillAnneal::Linear
+    );
+    assert_eq!(res_distill("--set distill.background_cls_scale=0", &distilled).background_cls_scale, 0.0);
     wr(dir.join("t2.folo"), b"y");
     let file2 = folo_api::json::path(dir.join("t2.folo"));
     let ens = res_distill(
-        &[
-            "--teacher",
-            &format!("{file},{file2}"),
-            "--set",
-            "distill.cwd_gain=0.5",
-            "--set",
-            "distill.iou_gain=1.0",
-            "--set",
-            "distill.teacher_weights=[0.6,0.4]",
-        ],
+        &format!(
+            "--teacher {file},{file2} --set distill.cwd_gain=0.5 --set distill.iou_gain=1.0 --set distill.teacher_weights=[0.6,0.4]"
+        ),
         &plain,
     );
     assert_eq!(
@@ -295,28 +274,21 @@ fn resume_overrides_the_teacher() {
         (format!("{file},{file2}").as_str(), 0.5, 1.0, Some(&[0.6f32, 0.4][..]))
     );
     let weighted_stored = TrainConfig { distill: Some(ens), ..Default::default() };
-    assert_eq!(
-        res_distill(&["--set", "distill.teacher_weights=null"], &weighted_stored).teacher_weights,
-        None
-    );
+    assert_eq!(res_distill("--set distill.teacher_weights=null", &weighted_stored).teacher_weights, None);
     let vfm_dir = dir.join("vfm_only");
     std::fs::create_dir_all(&vfm_dir).unwrap();
     let vfm_s = folo_api::json::path(&vfm_dir);
     for (extra, cfg, needle) in [
-        (&["--set", "distill.dfl_gain=1"][..], &plain, "--teacher"),
-        (&["--teacher", &file, "--set", "distill.temperature=0"], &plain, "distill.temperature"),
-        (&["--teacher", "no/such/teacher.folo"], &plain, ""),
-        (&["--set", "distill.background_cls_scale=1.01"], &distilled, "distill.background_cls_scale"),
-        (
-            &["--teacher", &format!("{file},{file2}"), "--set", "distill.teacher_weights=[1.0]"],
-            &plain,
-            "expected 2",
-        ),
-        (&["--teacher", &file], &weighted_stored, "expected 1"),
-        (&["--vfm-dir", &vfm_s, "--set", "distill.teacher_weights=[1.0]"], &plain, "distill.teacher_weights"),
+        ("--set distill.dfl_gain=1".into(), &plain, "--teacher"),
+        (format!("--teacher {file} --set distill.temperature=0"), &plain, "distill.temperature"),
+        ("--teacher no/such/teacher.folo".into(), &plain, ""),
+        ("--set distill.background_cls_scale=1.01".into(), &distilled, "distill.background_cls_scale"),
+        (format!("--teacher {file},{file2} --set distill.teacher_weights=[1.0]"), &plain, "expected 2"),
+        (format!("--teacher {file}"), &weighted_stored, "expected 1"),
+        (format!("--vfm-dir {vfm_s} --set distill.teacher_weights=[1.0]"), &plain, "distill.teacher_weights"),
     ] {
-        let msg = resume_distill(&resume_args(extra), cfg).unwrap_err().message;
-        assert!(msg.contains(needle), "{extra:?}: {msg}");
+        let msg = resume_distill(&resume_args(&extra), cfg).unwrap_err().message;
+        assert!(msg.contains(needle), "{extra}: {msg}");
     }
 }
 
@@ -330,10 +302,13 @@ fn vfm_flag_standalone_combined_and_resume_overrides() {
     wr(dir.join("t.folo"), b"x");
     let t_s = folo_api::json::path(dir.join("t.folo"));
 
-    let parsed = parse_train(&["folo", "train", "--data", "d", "--vfm-dir", &format!("{v1_s},{v2_s}")]);
-    assert_eq!(parsed.vfm_dir.as_deref(), Some(format!("{v1_s},{v2_s}").as_str()));
+    let v12 = format!("{v1_s},{v2_s}");
+    assert_eq!(
+        parse_train_cmd(&format!("folo train --data d --vfm-dir {v12}")).vfm_dir.as_deref(),
+        Some(v12.as_str())
+    );
     assert_eq!(super::resolve_vfm_dir_setting(&v1_s).unwrap(), v1_s);
-    assert_eq!(super::resolve_vfm_dir_setting(&format!("{v1_s}, {v2_s}")).unwrap(), format!("{v1_s},{v2_s}"));
+    assert_eq!(super::resolve_vfm_dir_setting(&format!("{v1_s}, {v2_s}")).unwrap(), v12);
     for bad in [format!("{v1_s},"), folo_api::json::path(dir.join("missing"))] {
         assert_eq!(super::resolve_vfm_dir_setting(&bad).unwrap_err().code, "invalid_config");
     }
@@ -355,41 +330,35 @@ fn vfm_flag_standalone_combined_and_resume_overrides() {
     let distill_cfg = |d| TrainConfig { distill: Some(d), ..Default::default() };
     let vfm_cfg = |dir: &str, p5, p4| distill_cfg(folo_vision::DistillConfig::new_vfm_dual(dir, p5, p4));
 
-    assert!(
-        resume_distill(
-            &resume_args(&["--vfm-dir", &v1_s, "--set", "distill.teacher=no/such/teacher.folo"]),
-            &plain
-        )
-        .is_err()
-    );
-    let d_set_t = res_distill(&["--vfm-dir", &v1_s, "--set", &format!("distill.teacher={t_s}")], &plain);
-    assert_eq!((d_set_t.teacher.as_str(), d_set_t.vfm_dir.as_deref()), (t_s.as_str(), Some(v1_s.as_str())));
-
-    let v12 = format!("{v1_s},{v2_s}");
-    let a_vfm = resume_args(&["--vfm-dir", &v12]);
-    assert!(check_resume_flags(&a_vfm, &plain).is_ok());
-    let d_vfm = resume_distill(&a_vfm, &plain).unwrap().unwrap();
-    assert!(!d_vfm.has_teacher() && d_vfm.has_vfm());
-    assert_eq!(
-        (d_vfm.vfm_dir.as_deref(), d_vfm.vfm_gain),
-        (Some(v12.as_str()), folo_vision::loss::DEFAULT_VFM_GAIN)
-    );
-
-    let d_both =
-        res_distill(&["--teacher", &t_s, "--vfm-dir", &v1_s, "--set", "distill.vfm_gain=0.5"], &plain);
-    assert!(d_both.has_teacher() && d_both.has_vfm());
-    assert_eq!(
-        (d_both.teacher.as_str(), d_both.vfm_dir.as_deref(), d_both.vfm_gain),
-        (t_s.as_str(), Some(v1_s.as_str()), 0.5)
-    );
-
-    let d_set =
-        res_distill(&["--set", &format!("distill.vfm_dir={v1_s}"), "--set", "distill.vfm_gain=1.25"], &plain);
-    assert!(!d_set.has_teacher() && d_set.has_vfm());
-    assert_eq!((d_set.vfm_dir.as_deref(), d_set.vfm_gain), (Some(v1_s.as_str()), 1.25));
+    for bad in [
+        format!("--vfm-dir {v1_s} --set distill.teacher=no/such/teacher.folo"),
+        format!("--teacher {t_s} --set distill.vfm_p4_gain=0.5"),
+    ] {
+        assert!(resume_distill(&resume_args(&bad), &plain).is_err(), "{bad}");
+    }
+    assert!(check_resume_flags(&resume_args(&format!("--vfm-dir {v12}")), &plain).is_ok());
+    let def_vfm = folo_vision::loss::DEFAULT_VFM_GAIN;
+    for (extra, want_t, want_dir, want_gain) in [
+        (format!("--vfm-dir {v1_s} --set distill.teacher={t_s}"), t_s.as_str(), v1_s.as_str(), def_vfm),
+        (format!("--vfm-dir {v12}"), "", v12.as_str(), def_vfm),
+        (
+            format!("--teacher {t_s} --vfm-dir {v1_s} --set distill.vfm_gain=0.5"),
+            t_s.as_str(),
+            v1_s.as_str(),
+            0.5,
+        ),
+        (format!("--set distill.vfm_dir={v1_s} --set distill.vfm_gain=1.25"), "", v1_s.as_str(), 1.25),
+    ] {
+        let d = res_distill(&extra, &plain);
+        assert_eq!((d.has_teacher(), d.has_vfm()), (!want_t.is_empty(), true), "{extra}");
+        assert_eq!(
+            (d.teacher.as_str(), d.vfm_dir.as_deref(), d.vfm_gain),
+            (want_t, Some(want_dir), want_gain)
+        );
+    }
 
     let fresh_dual = apply(
-        distill_cfg(folo_vision::DistillConfig::new_vfm(v1_s.clone(), folo_vision::loss::DEFAULT_VFM_GAIN)),
+        distill_cfg(folo_vision::DistillConfig::new_vfm(v1_s.clone(), def_vfm)),
         &["distill.vfm_p4_gain=0.5"],
     )
     .unwrap();
@@ -408,10 +377,6 @@ fn vfm_flag_standalone_combined_and_resume_overrides() {
             && fresh_p4.validate().is_ok()
     );
     assert_eq!((d_p4.vfm_gain, d_p4.vfm_p4_gain), (0.0, 0.5));
-    assert!(
-        resume_distill(&resume_args(&["--teacher", &t_s, "--set", "distill.vfm_p4_gain=0.5"]), &plain)
-            .is_err()
-    );
 
     for (key, want) in [("vfm_p3_gain", (0.5, 0.0)), ("vfm_rel_gain", (0.0, 0.5))] {
         let cfg = apply(
@@ -420,27 +385,26 @@ fn vfm_flag_standalone_combined_and_resume_overrides() {
         )
         .unwrap();
         assert!(cfg.validate().is_ok());
-        let d = res_distill(&["--vfm-dir", &v2_s], &cfg);
-        assert!(!d.has_vfm_p5() && d.has_vfm());
-        assert_eq!((d.vfm_p3_gain, d.vfm_rel_gain), want);
+        let d = res_distill(&format!("--vfm-dir {v2_s}"), &cfg);
+        assert!(!d.has_vfm_p5() && d.has_vfm() && (d.vfm_p3_gain, d.vfm_rel_gain) == want);
     }
 
     let vfm_stored = distill_cfg(folo_vision::DistillConfig::new_vfm(v1_s.clone(), 1.0));
     let (p4_stored, dual_stored) = (vfm_cfg(&v1_s, 0.0, 0.5), vfm_cfg(&v1_s, 1.0, 0.5));
     for (extra, cfg, want_dir, want_p5, want_p4) in [
-        (&["--set", "distill.vfm_gain=0.25"][..], &vfm_stored, v1_s.as_str(), 0.25, 0.0),
-        (&["--vfm-dir", &v1_s, "--set", "distill.vfm_p4_gain=0.5"], &plain, v1_s.as_str(), 1.0, 0.5),
+        ("--set distill.vfm_gain=0.25".into(), &vfm_stored, v1_s.as_str(), 0.25, 0.0),
+        (format!("--vfm-dir {v1_s} --set distill.vfm_p4_gain=0.5"), &plain, v1_s.as_str(), 1.0, 0.5),
         (
-            &["--vfm-dir", &v1_s, "--set", "distill.vfm_gain=0", "--set", "distill.vfm_p4_gain=0.5"],
+            format!("--vfm-dir {v1_s} --set distill.vfm_gain=0 --set distill.vfm_p4_gain=0.5"),
             &plain,
             v1_s.as_str(),
             0.0,
             0.5,
         ),
-        (&["--vfm-dir", &v2_s], &p4_stored, v2_s.as_str(), 0.0, 0.5),
-        (&["--set", "distill.vfm_p4_gain=0"], &dual_stored, v1_s.as_str(), 1.0, 0.0),
+        (format!("--vfm-dir {v2_s}"), &p4_stored, v2_s.as_str(), 0.0, 0.5),
+        ("--set distill.vfm_p4_gain=0".into(), &dual_stored, v1_s.as_str(), 1.0, 0.0),
     ] {
-        let d = res_distill(extra, cfg);
+        let d = res_distill(&extra, cfg);
         assert_eq!((d.vfm_dir.as_deref(), d.vfm_gain, d.vfm_p4_gain), (Some(want_dir), want_p5, want_p4));
     }
 }
@@ -483,8 +447,8 @@ fn to_cfg_args(args: TrainArgs) -> TrainConfig {
     .unwrap()
 }
 
-fn to_cfg(cmd: &str) -> TrainConfig {
-    to_cfg_args(parse_train_cmd(cmd))
+fn to_cfg(flags: &str) -> TrainConfig {
+    to_cfg_args(parse_train_cmd(&format!("folo train --data d {flags}")))
 }
 
 const STEP: &str = "{\"event\":\"step\",\"step\":1,\"loss\":0.5}\n";
@@ -620,16 +584,17 @@ fn copied_run_command_preserves_distillation_for_teacher_bank_and_both() {
         anneal: folo_vision::DistillAnneal::Cosine,
         ..DistillConfig::new(&path)
     };
+    let vfm_only = DistillConfig {
+        close_scale: 0.0,
+        anneal: folo_vision::DistillAnneal::Linear,
+        vfm_p3_gain: 0.25,
+        vfm_rel_gain: 0.75,
+        ..DistillConfig::new_vfm(&bank, 1.0)
+    };
     for expected in [
         DistillConfig::new(path),
         teacher.clone(),
-        DistillConfig {
-            close_scale: 0.0,
-            anneal: folo_vision::DistillAnneal::Linear,
-            vfm_p3_gain: 0.25,
-            vfm_rel_gain: 0.75,
-            ..DistillConfig::new_vfm(&bank, 1.0)
-        },
+        vfm_only,
         DistillConfig { vfm_dir: Some(bank.clone()), vfm_gain: 0.5, ..teacher },
     ] {
         wr(dir.join("config.json"), json!({"train":{"distill":expected}}).to_string());
@@ -637,7 +602,7 @@ fn copied_run_command_preserves_distillation_for_teacher_bank_and_both() {
             train_command(&api, "data", folo_api::DatasetFormat::Coco, None),
             recorded_distill(&dir),
         );
-        let args = parse_train(&cmd.argv.iter().map(String::as_str).collect::<Vec<_>>());
+        let args = parse_train_argv(&cmd.argv);
         let mut base = TrainConfig::default();
         super::apply_distill_cli_flags(&mut base, args.teacher.as_deref(), args.vfm_dir.as_deref()).unwrap();
         let actual = apply_sets(base, &args.set).unwrap().distill.unwrap();
@@ -685,8 +650,7 @@ fn server_cli_commands_train_the_servers_config() {
             folo_server::cli::train_command(&api, data, format, weights),
             arch_override,
         );
-        let argv: Vec<&str> = cmd.argv.iter().map(String::as_str).collect();
-        let args = parse_train(&argv);
+        let args = parse_train_argv(&cmd.argv);
         assert_eq!((args.data.as_deref(), args.weights.as_deref()), (Some(data), weights), "{}", cmd.cli);
         if let Some(name) = args.name.as_deref() {
             super::check_run_name(name).unwrap_or_else(|e| panic!("{}: {e:?}", cmd.cli));
@@ -714,21 +678,19 @@ fn folo2_cli_recipe_defaults_and_set_overrides() {
     use folo_nn::optim::MuonGeoMode;
     use folo_vision::loss::BoxLossKind;
 
-    let v2 = |extra: &str| to_cfg(&format!("folo train --data d --model folo2-n {extra}"));
+    let v2 = |extra: &str| to_cfg(&format!("--model folo2-n {extra}"));
+    let check_wd = |c: &TrainConfig, caut: bool, wd: f64| {
+        assert_eq!((c.decoupled_wd, c.cautious_wd), (caut, caut));
+        assert!((c.weight_decay - wd).abs() < 1e-12, "wd={}", c.weight_decay);
+    };
+    let cautious_wd = folo_vision::train::FOLO2_CAUTIOUS_WEIGHT_DECAY;
 
     let def = v2("");
     assert_eq!(
         (def.musgd.geo, def.loss.tal.eps_free, def.loss.box_loss, def.loss.box_gain),
         (MuonGeoMode::Geo, true, BoxLossKind::Rpiou, folo_vision::train::FOLO2_RPIOU_BOX_GAIN)
     );
-    assert!(
-        def.decoupled_wd
-            && def.cautious_wd
-            && def.weight_decay == folo_vision::train::FOLO2_CAUTIOUS_WEIGHT_DECAY
-    );
-
-    let adam = v2("--optimizer adamw");
-    assert!(!adam.cautious_wd && !adam.decoupled_wd && adam.weight_decay == 0.0005);
+    check_wd(&def, true, cautious_wd);
 
     let ov = v2(
         "--set loss.box_loss=ciou --set loss.box_gain=7.5 --set musgd.geo=legacy --set loss.tal.eps_free=false --set cautious_wd=false --set decoupled_wd=false --set weight_decay=0.0005",
@@ -737,20 +699,21 @@ fn folo2_cli_recipe_defaults_and_set_overrides() {
         (ov.musgd.geo, ov.loss.tal.eps_free, ov.loss.box_loss, ov.loss.box_gain),
         (MuonGeoMode::Legacy, false, BoxLossKind::Ciou, 7.5)
     );
-    assert!(!ov.decoupled_wd && !ov.cautious_wd && ov.weight_decay == 0.0005);
+    check_wd(&ov, false, 0.0005);
 
     let tiny = "--device cpu --epochs 1 --batch 2 --imgsz 64 --workers 1";
     let set_adam = v2(&format!("{tiny} --set optimizer=adamw"));
-    assert!(!set_adam.decoupled_wd && !set_adam.cautious_wd && set_adam.weight_decay == 0.0005);
-    let set_adam_wd = v2("--set optimizer=adamw --set weight_decay=0.001");
-    assert!(!set_adam_wd.decoupled_wd && !set_adam_wd.cautious_wd && set_adam_wd.weight_decay == 0.001);
+    let v1_set_adam = to_cfg("--model folo-n --imgsz 64 --batch 2 --epochs 1 --set optimizer=adamw");
+    for (cfg, caut, wd) in [
+        (&v2("--optimizer adamw"), false, 0.0005),
+        (&set_adam, false, 0.0005),
+        (&v2("--set optimizer=adamw --set weight_decay=0.001"), false, 0.001),
+        (&v2("--optimizer adamw --set optimizer=musgd"), true, cautious_wd),
+        (&v1_set_adam, false, 0.0005),
+    ] {
+        check_wd(cfg, caut, wd);
+    }
     assert!(v2("--set optimizer=adamw --set cautious_wd=true").cautious_wd);
-    let set_musgd = v2("--optimizer adamw --set optimizer=musgd");
-    assert!(
-        set_musgd.decoupled_wd
-            && set_musgd.cautious_wd
-            && set_musgd.weight_decay == folo_vision::train::FOLO2_CAUTIOUS_WEIGHT_DECAY
-    );
 
     let set_r3 = v2(&format!("{tiny} --set auto_rule=3"));
     let synth = folo_data::synthetic::SyntheticConfig {
@@ -761,19 +724,10 @@ fn folo2_cli_recipe_defaults_and_set_overrides() {
         val_fraction: 2.0 / 6.0,
         ..Default::default()
     };
-    let train_ds: std::sync::Arc<dyn folo_data::Dataset> = std::sync::Arc::new(
-        folo_data::synthetic::SyntheticDataset::new(synth.clone(), folo_data::Split::Train).unwrap(),
-    );
-    let val_ds: std::sync::Arc<dyn folo_data::Dataset> = std::sync::Arc::new(
-        folo_data::synthetic::SyntheticDataset::new(synth, folo_data::Split::Val).unwrap(),
-    );
-    let v1_set_adam =
-        to_cfg("folo train --data d --model folo-n --imgsz 64 --batch 2 --epochs 1 --set optimizer=adamw");
-    assert!(
-        !v1_set_adam.decoupled_wd
-            && !v1_set_adam.cautious_wd
-            && (v1_set_adam.weight_decay - 0.0005).abs() < 1e-12
-    );
+    let mk_ds = |sp| -> std::sync::Arc<dyn folo_data::Dataset> {
+        std::sync::Arc::new(folo_data::synthetic::SyntheticDataset::new(synth.clone(), sp).unwrap())
+    };
+    let (train_ds, val_ds) = (mk_ds(folo_data::Split::Train), mk_ds(folo_data::Split::Val));
     for cfg in [set_adam, set_r3, v1_set_adam] {
         let data = folo_vision::TrainData {
             train: train_ds.clone(),
@@ -783,7 +737,7 @@ fn folo2_cli_recipe_defaults_and_set_overrides() {
         let trainer = folo_vision::Trainer::new(cfg, data, folo_vision::TrainOptions::default()).unwrap();
         assert_eq!(trainer.optimizer().kind, folo_nn::optim::OptimKind::AdamW);
     }
-    let v1_set_musgd = to_cfg("folo train --data d --model folo-n --optimizer adamw --set optimizer=musgd");
+    let v1_set_musgd = to_cfg("--model folo-n --optimizer adamw --set optimizer=musgd");
     assert!(v1_set_musgd.decoupled_wd && v1_set_musgd.cautious_wd);
 
     let dir = TestDir::new("cli-v2-wd-eff");
@@ -796,8 +750,7 @@ fn folo2_cli_recipe_defaults_and_set_overrides() {
         Some("folo2-n"),
     );
     let cmd = folo_server::cli::with_recorded_v2_recipe(cmd, &api, Some("folo2-n"), &dir);
-    let argv: Vec<&str> = cmd.argv.iter().map(String::as_str).collect();
-    let replayed = to_cfg_args(parse_train(&argv));
+    let replayed = to_cfg_args(parse_train_argv(&cmd.argv));
     assert_eq!(replayed.wd_eff, Some(0.006), "{}", cmd.cli);
     assert!((replayed.effective_wd(replayed.accumulate()) - 0.006).abs() < 1e-12, "{}", cmd.cli);
 }
@@ -815,9 +768,8 @@ fn check_run_name_blocks_traversal_and_blank_names() {
         let mut api: folo_api::TrainConfig = serde_json::from_value(json!({ "dataset_id": "ds_1" })).unwrap();
         api.name = "baseline:aug2".into();
         let cmd = folo_server::cli::train_command(&api, "/tmp/data", folo_api::DatasetFormat::Auto, None);
-        let argv: Vec<&str> = cmd.argv.iter().map(String::as_str).collect();
         assert_eq!(
-            super::check_run_name(parse_train(&argv).name.as_deref().unwrap()).unwrap(),
+            super::check_run_name(parse_train_argv(&cmd.argv).name.as_deref().unwrap()).unwrap(),
             "baseline:aug2"
         );
     }
@@ -845,39 +797,32 @@ fn lr_schedule_flag_and_train_recipe_set_keys() {
         ("cosine_restarts", LrScheduleKind::CosineRestarts),
         ("cosine-restarts", LrScheduleKind::CosineRestarts),
     ] {
-        assert_eq!(
-            to_cfg(&format!("folo train --data d --lr-schedule {flag}")).effective_lr_schedule(),
-            want,
-            "{flag}"
-        );
+        assert_eq!(to_cfg(&format!("--lr-schedule {flag}")).effective_lr_schedule(), want, "{flag}");
     }
     assert!(
         Cli::try_parse_from(["folo", "train", "--data", "d", "--cos-lr", "--lr-schedule", "wsd"]).is_err()
     );
     let compact = to_cfg(
-        "folo train --data d --model folo-n --set compact_box=true --set cls_channels=80 \
-         --set augment.copy_paste=0.25 --set augment.copy_paste_min_weight=0.7",
+        "--model folo-n --set compact_box=true --set cls_channels=80 --set augment.copy_paste=0.25 --set augment.copy_paste_min_weight=0.7",
     );
-    assert_eq!(compact.compact_box, Some(true));
-    assert_eq!(compact.cls_channels, Some(80));
-    assert!((compact.augment.copy_paste - 0.25).abs() < 1e-6);
-    assert!((compact.augment.copy_paste_min_weight - 0.7).abs() < 1e-6);
+    assert_eq!((compact.compact_box, compact.cls_channels), (Some(true), Some(80)));
+    assert!(
+        (compact.augment.copy_paste - 0.25).abs() < 1e-6
+            && (compact.augment.copy_paste_min_weight - 0.7).abs() < 1e-6
+    );
     compact.validate().unwrap();
-    let aug_obj = to_cfg("folo train --data d --set augment={\"copy_paste_min_weight\":0.85}");
+    let aug_obj = to_cfg("--set augment={\"copy_paste_min_weight\":0.85}");
     assert!((aug_obj.augment.copy_paste_min_weight - 0.85).abs() < 1e-6);
     aug_obj.validate().unwrap();
-    let bad_cp_w = to_cfg("folo train --data d --set augment.copy_paste_min_weight=1.5");
-    assert!(bad_cp_w.validate().is_err());
-    let reset = to_cfg("folo train --data d --cos-lr --set lr_schedule=linear");
+    assert!(to_cfg("--set augment.copy_paste_min_weight=1.5").validate().is_err());
+    let reset = to_cfg("--cos-lr --set lr_schedule=linear");
     assert_eq!((reset.cos_lr, reset.effective_lr_schedule()), (false, LrScheduleKind::Linear));
 
     let c = to_cfg(
-        "folo train --data d --model folo2-n \
-             --set lr_schedule=wsd --set wsd_decay_fraction=0.25 --set wsd_tail=sqrt \
-             --set restarts_cycles=3 --set v2_plus=true --set v2_iou_head=true \
-             --set v2_spd_stem=false --set v2_fullpad=false --set iou_loss_gain=1.25 \
-             --set transfer_load_ema=true --set transfer_match_classes=true --set transfer_bias_lr_cap=0.01 \
-             --set ema_bn_recalibrate_batches=32",
+        "--model folo2-n --set lr_schedule=wsd --set wsd_decay_fraction=0.25 --set wsd_tail=sqrt \
+         --set restarts_cycles=3 --set v2_plus=true --set v2_iou_head=true --set v2_spd_stem=false \
+         --set v2_fullpad=false --set iou_loss_gain=1.25 --set transfer_load_ema=true \
+         --set transfer_match_classes=true --set transfer_bias_lr_cap=0.01 --set ema_bn_recalibrate_batches=32",
     );
     assert_eq!((c.lr_schedule, c.wsd_tail, c.restarts_cycles), (LrScheduleKind::Wsd, WsdTailKind::Sqrt, 3));
     assert!((c.wsd_decay_fraction - 0.25).abs() < 1e-6 && (c.iou_loss_gain - 1.25).abs() < 1e-6);
@@ -892,14 +837,8 @@ fn lr_schedule_flag_and_train_recipe_set_keys() {
     c.validate().unwrap();
 
     let stored_wsd = TrainConfig { lr_schedule: LrScheduleKind::Wsd, ..TrainConfig::default() };
-    let chk = |s: &str| {
-        check_resume_flags(
-            &parse_train_cmd(&format!("folo train --resume r/weights/last.folo --lr-schedule {s}")),
-            &stored_wsd,
-        )
-    };
-    assert!(chk("wsd").is_ok());
-    assert_eq!(chk("cosine").unwrap_err().code, "invalid_config");
+    assert!(check_resume("--lr-schedule wsd", &stored_wsd).is_ok());
+    assert_eq!(check_resume("--lr-schedule cosine", &stored_wsd).unwrap_err().code, "invalid_config");
 }
 
 #[test]
@@ -914,85 +853,62 @@ fn discard_if_empty_preserves_step_and_last_snapshots_only() {
         std::fs::create_dir_all(dir.join("weights")).unwrap();
         wr(dir.join(rel), data);
         super::discard_if_empty(&dir, Out { json: true });
-        assert_eq!(dir.join(rel).is_file(), kept, "{name}");
-        assert_eq!(dir.exists(), kept, "{name}");
+        assert_eq!((dir.join(rel).is_file(), dir.exists()), (kept, kept), "{name}");
     }
 }
 
 #[test]
-fn max_hours_limits_a_local_run_and_a_resume() {
-    let of = |cmd: &str| {
-        let args = parse_train_cmd(cmd);
-        config_of(&args, "n".into(), "d".into(), "folo-n".into(), folo_vision::model::HeadMode::O2m)
-    };
-    assert_eq!(of("folo train --data d").unwrap().max_time_secs, None);
-    assert_eq!(of("folo train --data d --max-hours 1.5").unwrap().max_time_secs, Some(5400.0));
+fn max_hours_dataset_views_rect_and_class_weights() {
+    // --max-hours limits both fresh and resumed local runs.
+    assert_eq!(
+        (cfg_flags("").unwrap().max_time_secs, cfg_flags("--max-hours 1.5").unwrap().max_time_secs),
+        (None, Some(5400.0))
+    );
     for bad in ["0", "-1", "NaN", "inf", "9000"] {
-        let e = of(&format!("folo train --data d --max-hours={bad}")).unwrap_err();
-        assert_eq!((e.exit, e.code.as_str()), (ExitCode::Usage, "invalid_config"), "{bad}");
+        assert_bad_cfg(cfg_flags(&format!("--max-hours={bad}")).unwrap_err(), "");
     }
     let resumed = parse_train_cmd("folo train --resume r/weights/last.folo --max-hours 2");
     check_resume_flags(&resumed, &TrainConfig { max_time_secs: Some(60.0), ..TrainConfig::default() })
         .unwrap();
     assert_eq!(super::config::max_time_secs(&resumed).unwrap(), Some(7200.0));
     assert_eq!(apply(TrainConfig::default(), &["max_time_secs=30"]).unwrap().max_time_secs, Some(30.0));
-}
 
-#[test]
-fn dataset_views_reach_the_config_and_stay_fixed_on_resume() {
-    let of = |cmd: &str| {
-        let args = parse_train_cmd(cmd);
-        config_of(&args, "n".into(), "d".into(), "folo-n".into(), folo_vision::model::HeadMode::O2m).unwrap()
-    };
-    let plain = of("folo train --data d");
+    // Dataset views (--classes, --single-cls, --fraction) reach config and stay fixed on resume.
+    let plain = cfg_flags("").unwrap();
     assert_eq!((plain.classes, plain.single_cls, plain.fraction), (None, false, 1.0));
-    let cfg = of("folo train --data d --classes person,2 --classes car --single-cls --fraction 0.1");
-    let classes = ["person", "2", "car"].map(String::from).to_vec();
-    assert_eq!((cfg.classes.clone(), cfg.single_cls, cfg.fraction), (Some(classes), true, 0.1));
+    let view_cfg = cfg_flags("--classes person,2 --classes car --single-cls --fraction 0.1").unwrap();
+    assert_eq!(
+        (view_cfg.classes.clone(), view_cfg.single_cls, view_cfg.fraction),
+        (Some(["person", "2", "car"].map(String::from).to_vec()), true, 0.1)
+    );
     let set = apply(TrainConfig::default(), &["classes=[\"a\"]", "single_cls=true", "fraction=0.5"]).unwrap();
     assert_eq!((set.classes, set.single_cls, set.fraction), (Some(vec!["a".into()]), true, 0.5));
-
-    let resume = |flags: &str| {
-        check_resume_flags(
-            &parse_train_cmd(&format!("folo train --resume r/weights/last.folo {flags}")),
-            &cfg,
-        )
-    };
-    resume("--classes person,2,car --single-cls --fraction 0.1").unwrap();
+    check_resume("--classes person,2,car --single-cls --fraction 0.1", &view_cfg).unwrap();
     for flags in ["--classes person", "--fraction 0.2"] {
-        assert_eq!(resume(flags).unwrap_err().code, "invalid_config", "{flags}");
+        assert_eq!(check_resume(flags, &view_cfg).unwrap_err().code, "invalid_config", "{flags}");
     }
-}
 
-#[test]
-fn rect_and_class_weights_reach_the_config_and_stay_fixed_on_resume() {
-    let of = |cmd: &str| {
-        let args = parse_train_cmd(cmd);
-        config_of(&args, "n".into(), "d".into(), "folo-n".into(), folo_vision::model::HeadMode::O2m).unwrap()
-    };
+    // --rect, --cls-weights, and --auto-cls-weights reach config and stay fixed on resume.
     let settings = |c: &TrainConfig| (c.rect_train, c.cls_weights.clone(), c.auto_cls_weights);
-    assert_eq!(settings(&of("folo train --data d")), (false, None, 0.0));
-    let cfg = of("folo train --data d --rect --cls-weights 1,0.1,2");
+    assert_eq!(settings(&cfg_flags("").unwrap()), (false, None, 0.0));
+    let cfg = cfg_flags("--rect --cls-weights 1,0.1,2").unwrap();
     assert_eq!(settings(&cfg), (true, Some(vec![1.0, 0.1, 2.0]), 0.0));
-    assert_eq!(of("folo train --data d --auto-cls-weights").auto_cls_weights, 1.0);
-    assert_eq!(of("folo train --data d --auto-cls-weights=0.5").auto_cls_weights, 0.5);
+    assert_eq!(
+        (
+            cfg_flags("--auto-cls-weights").unwrap().auto_cls_weights,
+            cfg_flags("--auto-cls-weights=0.5").unwrap().auto_cls_weights
+        ),
+        (1.0, 0.5)
+    );
     let set = ["rect_train=true", "cls_weights=[1,2]", "auto_cls_weights=0.25"];
     assert_eq!(settings(&apply(TrainConfig::default(), &set).unwrap()), (true, Some(vec![1.0, 2.0]), 0.25));
-
-    let resume = |flags: &str| {
-        check_resume_flags(
-            &parse_train_cmd(&format!("folo train --resume r/weights/last.folo {flags}")),
-            &cfg,
-        )
-    };
-    resume("--rect --cls-weights 1,0.1,2").unwrap();
+    check_resume("--rect --cls-weights 1,0.1,2", &cfg).unwrap();
     for flags in ["--cls-weights 1,0.1,3", "--auto-cls-weights"] {
-        assert_eq!(resume(flags).unwrap_err().code, "invalid_config", "{flags}");
+        assert_eq!(check_resume(flags, &cfg).unwrap_err().code, "invalid_config", "{flags}");
     }
     let auto = TrainConfig { auto_cls_weights: 0.5, ..TrainConfig::default() };
-    let resume = |power: &str| {
-        let cmd = format!("folo train --resume r/weights/last.folo --auto-cls-weights={power}");
-        check_resume_flags(&parse_train_cmd(&cmd), &auto)
-    };
-    assert!(resume("0.5").is_ok() && resume("0.50000001").is_err());
+    assert!(
+        check_resume("--auto-cls-weights=0.5", &auto).is_ok()
+            && check_resume("--auto-cls-weights=0.50000001", &auto).is_err()
+    );
 }

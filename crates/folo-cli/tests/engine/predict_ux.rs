@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use super::common::{
     Cli, DirLink, assert_described_args, assert_match, assert_no_temp_files, assert_omits, events_of,
-    folo_cmd, run_cmd_json, s, spawn_http_once, tiny_model, varr, vf, vs, vu,
+    http_response, run_cmd_json, s, spawn_http_once, tiny_model, varr, vf, vs, vu,
 };
 use super::infer::save_fixture;
 use super::video::FakeFfmpeg;
@@ -64,16 +64,17 @@ fn has_rivals(record: &Value) -> bool {
 #[test]
 fn classes_filter_every_output_and_report_unknown_names() {
     let t = fixture("cli-predict-classes");
-    let command = "predict --model @model.folo --conf 0 --multi-label";
-    let all = t.lines(&format!("{command} @in"));
+    let p = t.sub("predict --model @model.folo --conf 0 --multi-label");
+    let all = p.lines("@in");
     assert!((0..3).all(|id| class_ids(&all[0]).contains(&id)), "{}", all[0]);
     assert_omits(all.last().unwrap(), &["classes", "agnostic_nms", "labels_saved_to", "crops_saved_to"]);
     assert_omits(&all[0], &["labels", "crops"]);
 
     // One image, batches, views, tiles and tracking use the same filter.
     let track = format!("@in {}", TRACK_FLAGS.join(" "));
+    let filtered = p.sub("--classes 2,PERSON --classes 0");
     for rest in ["@in/a.png", "@in --batch 2", "@in --tta", "@in --tile 48", "@in --tta-hflip", &track] {
-        let lines = t.lines(&format!("{command} --classes 2,PERSON --classes 0 {rest}"));
+        let lines = filtered.lines(rest);
         for record in events_of(&lines, "prediction") {
             let ids = class_ids(record);
             assert!(!ids.is_empty() && ids.iter().all(|id| *id != 1), "{rest}: {ids:?}");
@@ -81,7 +82,7 @@ fn classes_filter_every_output_and_report_unknown_names() {
         assert_eq!(lines.last().unwrap()["classes"], json!([0, 2]), "{rest}");
     }
 
-    let lines = t.lines(&format!("{command} @in/a.png --classes 2 --save @out --save-txt --save-crop"));
+    let lines = p.lines("@in/a.png --classes 2 --save @out --save-txt --save-crop");
     let labels = std::fs::read_to_string(t.join("out/labels/a.txt")).unwrap();
     assert!(labels.lines().count() > 0 && labels.lines().all(|line| line.starts_with("2 ")), "{labels}");
     // The class `a/b` stays one folder.
@@ -94,7 +95,7 @@ fn classes_filter_every_output_and_report_unknown_names() {
     for (bad, needle) in
         [("dog", "`dog` is not a class"), ("0,3", "`3` is not a class"), ("0,,1", "empty entry")]
     {
-        let e = t.err_msg(2, "usage", needle, &format!("{command} @in --classes {bad}"));
+        let e = p.err_msg(2, "usage", needle, &format!("@in --classes {bad}"));
         assert!(bad == "0,,1" || vs(&e["hint"]).contains("1 traffic light"), "{e}");
     }
 }
@@ -102,9 +103,9 @@ fn classes_filter_every_output_and_report_unknown_names() {
 #[test]
 fn agnostic_nms_suppresses_boxes_across_classes() {
     let t = fixture("cli-predict-agnostic");
+    let p = t.sub("predict --model @model.folo @in/a.png --conf 0 --multi-label");
     for rest in ["", "--tta-hflip", "--tta", "--tile 48 --tile-merge iou"] {
-        let command = format!("predict --model @model.folo @in/a.png --conf 0 --multi-label {rest}");
-        let (kept, suppressed) = (t.lines(&command), t.lines(&format!("{command} --agnostic-nms")));
+        let (kept, suppressed) = (p.lines(rest), p.lines(&format!("{rest} --agnostic-nms")));
         assert!(has_rivals(&kept[0]), "{rest}");
         assert!(!varr(&suppressed[0]["boxes"]).is_empty() && !has_rivals(&suppressed[0]), "{rest}");
         assert_eq!(suppressed[1]["agnostic_nms"], true);
@@ -113,8 +114,8 @@ fn agnostic_nms_suppresses_boxes_across_classes() {
 
     let tiny = tiny_run().cli("cli-val-agnostic");
     tiny.ok("dataset convert {1} @coco --to coco");
-    let val = "val --model {0} --data @coco --workers 1 --coco --conf 0";
-    let (plain, agnostic) = (tiny.ok(val), tiny.ok(&format!("{val} --agnostic-nms")));
+    let v = tiny.sub("val --model {0} --data @coco --workers 1 --coco --conf 0");
+    let (plain, agnostic) = (v.ok(""), v.ok("--agnostic-nms"));
     assert_omits(&plain, &["agnostic_nms"]);
     assert_match(&agnostic, json!({"agnostic_nms": true, "images": 4}));
     let [fewer, all] = [&agnostic, &plain].map(|r| vu(&r["coco"]["detections"]));
@@ -172,6 +173,7 @@ fn labels_and_crops_match_the_records_of_an_image_folder() {
     }
 
     // A folder in the way of a crop stops the command before it replaces the label.
+    let p = t.sub("predict --model @model.folo");
     std::fs::write(t.join("one/labels/a.txt"), b"old").unwrap();
     let blocked = t.lines(&format!("{command} --save @other"))[0]["crops"][1].clone();
     let blocked = vs(&blocked).replace("/other/", "/one/");
@@ -182,15 +184,12 @@ fn labels_and_crops_match_the_records_of_an_image_folder() {
     assert_no_temp_files(&t.join("one/labels"));
 
     // An image without boxes still gets a label file, so it counts as labeled.
-    let lines = t.lines("predict --model @model.folo @in/a.png --conf 1 --save @none --save-txt --save-crop");
+    let lines = p.lines("@in/a.png --conf 1 --save @none --save-txt --save-crop");
     assert_eq!(std::fs::read(t.join("none/labels/a.txt")).unwrap(), b"");
     assert!(lines[0]["crops"] == json!([]) && !t.join("none/crops").exists());
-    for bad in ["--save-txt", "--save-crop", "--save-conf --save @x"] {
-        t.usage(&format!("predict --model @model.folo @in {bad}"));
-    }
-    let doc = Cli::bare().ok("describe predict");
+    p.sub("@in").usages(&["--save-txt", "--save-crop", "--save-conf --save @x"]);
     assert_described_args(
-        &doc,
+        &Cli::bare().ok("describe predict"),
         &[
             ("save_txt", json!({"requires": ["--save"]})),
             ("save_crop", json!({"requires": ["--save"]})),
@@ -215,11 +214,12 @@ fn pictures_never_replace_the_depth_map_or_the_mask_of_an_input() {
             t.err_msg(2, "usage", &text, &format!("predict --model @model.folo @set/images --save {save}"));
             assert_eq!(std::fs::read(&kept).unwrap(), before, "{save}");
         }
-        let mut cmd = folo_cmd();
-        cmd.current_dir(t.join("set/images")).args(["predict", "--json", "--device", "cpu", "x.png"]);
-        cmd.args(["--model", s(&t.join("model.folo")), "--save", &format!("../{folder}")]);
-        let (code, lines, human) = run_cmd_json(&mut cmd);
-        assert!(code == 2 && vs(&lines[0]["error"]["message"]).contains(&text), "{human}");
+        Cli::at(&*t).cpu().cwd(t.join("set/images")).err_msg(
+            2,
+            "usage",
+            &text,
+            &format!("predict x.png --model @model.folo --save ../{folder}"),
+        );
         assert_eq!(std::fs::read(&kept).unwrap(), before);
     }
 }
@@ -262,11 +262,10 @@ fn labels_never_replace_the_labels_of_the_inputs() {
     assert_eq!(std::fs::read(t.join("set/labels/x.txt")).unwrap(), b"0 0.5 0.5 1 1\n");
     // However the image is named: from inside its folder, and in another letter case where the disk ignores it.
     let from = |folder: &str, source: &str| {
-        let mut cmd = folo_cmd();
-        cmd.current_dir(t.join(folder)).args(["predict", "--json", "--device", "cpu", "--conf", "0", source]);
-        cmd.args(["--model", s(&t.join("model.folo")), "--save", s(&t.join("out")), "--save-txt"]);
-        let (code, lines, human) = run_cmd_json(&mut cmd);
-        assert_eq!((code, vs(&lines[0]["error"]["code"])), (2, "usage"), "{folder} {source}: {human}");
+        Cli::at(&*t)
+            .cpu()
+            .cwd(t.join(folder))
+            .usage(&format!("predict --conf 0 {source} --model @model.folo --save @out --save-txt"));
         assert_eq!(std::fs::read(t.join("set/labels/x.txt")).unwrap(), b"0 0.5 0.5 1 1\n");
     };
     from("set/images", "x.png");
@@ -282,24 +281,25 @@ fn labels_never_replace_the_labels_of_the_inputs() {
 #[test]
 fn globs_expand_in_name_order_and_must_match() {
     let t = fixture("cli-predict-glob");
+    let p = t.sub("predict --model @model.folo");
     for name in ["in/c10.png", "in/c2.png"] {
         std::fs::copy(t.join("in/a.png"), t.join(name)).unwrap();
     }
     std::fs::write(t.join("in/notes.txt"), b"no image").unwrap();
     let names = |spec: &str| {
-        let lines = t.lines(&format!("predict --model @model.folo {spec}"));
-        let files = events_of(&lines, "prediction").into_iter();
-        files.map(|p| vs(&p["file"]).split_once("/in/").unwrap().1.to_string()).collect::<Vec<_>>()
+        events_of(&p.lines(spec), "prediction")
+            .into_iter()
+            .map(|r| vs(&r["file"]).split_once("/in/").unwrap().1.to_string())
+            .collect::<Vec<_>>()
     };
     assert_eq!(names("@in/*.png"), ["a.png", "c10.png", "c2.png"]);
     assert_eq!(names("@in/c?.png @in/a.png"), ["c2.png", "a.png"]);
     assert_eq!(names("@in/**/*.png --max-frames 9"), ["a.png", "c10.png", "c2.png", "sub/b.png"]);
-    let missing = "predict --model @model.folo @in/*.jpg";
-    let e = t.err_msg(3, "path_not_found", "nothing matches the pattern", missing);
+    let e = p.err_msg(3, "path_not_found", "nothing matches the pattern", "@in/*.jpg");
     assert!(vs(&e["message"]).contains("in/*.jpg"), "{e}");
-    t.err_msg(3, "path_not_found", "no image or video file", "predict --model @model.folo @in/*.txt");
+    p.err_msg(3, "path_not_found", "no image or video file", "@in/*.txt");
     // Matching files are inputs, so `--save` must not go into their folder.
-    t.usage("predict --model @model.folo @in/*.png --save @in");
+    p.usage("@in/*.png --save @in");
 }
 
 #[test]
@@ -379,7 +379,7 @@ fn a_number_opens_the_webcam_through_ffmpeg() {
 #[test]
 fn cut_off_jpegs_are_predicted_with_a_warning() {
     let t = fixture("cli-predict-cut-off");
-    let command = "predict --model @model.folo --conf 0 --max-det 3";
+    let p = t.sub("predict --model @model.folo --conf 0 --max-det 3");
     let image = folo_data::read_image(&t.join("in/a.png")).unwrap();
     let jpeg = folo_data::encode(&image, folo_data::ImageFormat::Jpeg(95)).unwrap();
     let half = &jpeg[..jpeg.len() / 2];
@@ -397,8 +397,7 @@ fn cut_off_jpegs_are_predicted_with_a_warning() {
     let pixels = folo_data::read_image(&t.join("cut/d_half.jpg")).unwrap();
     folo_data::write_image(&pixels, &t.join("cut/f_pixels.png"), folo_data::ImageFormat::Png).unwrap();
 
-    let (code, lines, human) = t.run(&format!("{command} @cut --batch 2"));
-    assert_eq!(code, 0, "{human}");
+    let (lines, human) = p.both("@cut --batch 2");
     let records = events_of(&lines, "prediction");
     let marked: Vec<_> = records.iter().map(|r| r.get("truncated")).collect();
     let yes = json!(true);
@@ -408,51 +407,40 @@ fn cut_off_jpegs_are_predicted_with_a_warning() {
     assert_eq!(human.matches("ends too early").count(), 2, "{human}");
     assert!(human.contains("d_half.jpg ends too early") && human.contains(", 1 unreadable, 2 cut off; mean"));
 
-    let (_, lines, human) = t.run(&format!("{command} @in"));
+    let (lines, human) = p.both("@in");
     assert!(
         lines.iter().all(|line| line.get("truncated").is_none()) && !human.contains("cut off"),
         "{human}"
     );
 
     let (url, server) = spawn_http_once("/cam.jpg?token=tok9", http_response("200 OK", "image/jpeg", half));
-    let (code, lines, human) = t.run(&format!("{command} {url}"));
+    let (lines, human) = p.both(&url);
     server.join().unwrap();
-    assert_eq!(
-        (code, &lines[0]["truncated"], &lines[0]["boxes"]),
-        (0, &yes, &records[3]["boxes"]),
-        "{human}"
-    );
+    assert_eq!((&lines[0]["truncated"], &lines[0]["boxes"]), (&yes, &records[3]["boxes"]), "{human}");
     assert!(human.contains("/cam.jpg?token=*** ends too early"), "{human}");
-}
-
-fn http_response(status: &str, content_type: &str, body: &[u8]) -> Vec<u8> {
-    let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    [head.as_bytes(), body].concat()
 }
 
 #[test]
 fn image_urls_are_downloaded_like_files() {
     let t = fixture("cli-predict-url");
     let png = std::fs::read(t.join("in/a.png")).unwrap();
-    let command = "predict --model @model.folo --conf 0 --max-det 3";
-    let local = t.lines(&format!("{command} @in/a.png"));
+    let p = t.sub("predict --model @model.folo --conf 0 --max-det 3");
+    let local = p.lines("@in/a.png");
 
     // A URL and a file in one run. The token never appears, and the name in the URL cannot leave the folder.
     let (url, server) =
         spawn_http_once("/x/%2e%2e%2Fcam.png?token=tok9", http_response("200 OK", "image/png", &png));
-    let (code, lines, human) =
-        t.run(&format!("{command} {url} @in/a.png --save @out --save-txt --save-crop"));
+    let (lines, human) = p.both(&format!("{url} @in/a.png --save @out --save-txt --save-crop"));
     server.join().unwrap();
-    assert_eq!(code, 0, "{human}");
     assert!(vs(&lines[0]["file"]).ends_with("/x/%2e%2e%2Fcam.png?token=***"), "{}", lines[0]);
     assert!(!human.contains("tok9") && !lines.iter().any(|l| l.to_string().contains("tok9")), "{human}");
     assert_eq!((&lines[0]["boxes"], &lines[1]["boxes"]), (&local[0]["boxes"], &local[0]["boxes"]));
     assert!(vs(&lines[0]["saved"]).ends_with("out/.._cam.png"), "{}", lines[0]);
-    assert!(t.join("out/.._cam.png").is_file() && t.join("out/labels/.._cam.txt").is_file());
-    assert!(!t.join("cam.png").exists());
+    assert!(
+        t.join("out/.._cam.png").is_file()
+            && t.join("out/labels/.._cam.txt").is_file()
+            && !t.join("cam.png").exists()
+    );
 
     // Signed links and fragments stay out of every output too, and `--budget-ms` measures with the image itself.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -465,8 +453,7 @@ fn image_urls_are_downloaded_like_files() {
             stream.write_all(&response).unwrap();
         }
     });
-    let (code, lines, human) = t.run(&format!("{command} {url} --budget-ms 100000"));
-    assert_eq!(code, 0, "{human}");
+    let (lines, human) = p.both(&format!("{url} --budget-ms 100000"));
     server.join().unwrap();
     assert_eq!(lines[0]["profile"]["probe_source"], "image", "{}", lines[0]);
     assert!(vs(&lines[1]["file"]).ends_with("/s.png?X-Amz-Signature=***&w=***"), "{}", lines[1]);
@@ -474,11 +461,13 @@ fn image_urls_are_downloaded_like_files() {
 
     // A failed download does not stop the other images.
     let (url, server) = spawn_http_once("/gone.jpg", http_response("404 Not Found", "text/plain", b"no"));
-    let (code, lines, _) = t.run(&format!("{command} {url} @in/a.png"));
+    let lines = p.lines(&format!("{url} @in/a.png"));
     server.join().unwrap();
-    assert_eq!((code, vs(&lines[0]["error"]["code"])), (0, "stream_error"));
+    assert_eq!(vs(&lines[0]["error"]["code"]), "stream_error");
     assert_match(lines.last().unwrap(), json!({"images": 1, "failed": 1}));
 
+    let p = t.sub("predict --model @model.folo");
+    let small = p.sub("").env("FOLO_MJPEG_MAX_FRAME_BYTES", "200");
     for (response, code, needle) in [
         (http_response("404 Not Found", "image/png", b""), "stream_error", "HTTP 404"),
         (http_response("200 OK", "text/html", b"<html>"), "stream_error", "`text/html`"),
@@ -492,14 +481,12 @@ fn image_urls_are_downloaded_like_files() {
         ),
     ] {
         let (url, server) = spawn_http_once("/a.png?key=s3cret", response);
-        let small = Cli::bare().cpu().env("FOLO_MJPEG_MAX_FRAME_BYTES", "200").with(&[&t.join("model.folo")]);
-        let e = small.err_msg(1, code, needle, &format!("predict --model {{0}} {url}"));
+        let e = small.err_msg(1, code, needle, &url);
         server.join().unwrap();
         assert!(!e.to_string().contains("s3cret"), "{e}");
     }
     // A server that accepts and then stays silent is given up on.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let silent = format!("http://{}/a.png", listener.local_addr().unwrap());
-    let slow = Cli::bare().cpu().env("FOLO_STREAM_TIMEOUT_MS", "300").with(&[&t.join("model.folo")]);
-    slow.err(1, "stream_error", &format!("predict --model {{0}} {silent}"));
+    p.sub("").env("FOLO_STREAM_TIMEOUT_MS", "300").err(1, "stream_error", &silent);
 }
