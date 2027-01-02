@@ -13,7 +13,7 @@ use super::{GridOwner, Int8, Int8Plan, QAct, QActRepr, QActU8, run_walk_with};
 #[cfg(target_arch = "x86_64")]
 use crate::model::attn_simd;
 use crate::model::attn_simd::with_stack_or_heap;
-use crate::model::quant::cache::{BoundaryGrids, PartKeyRef};
+use crate::model::quant::cache::{BoundaryGrids, PartKeyRef, load_qconv_view};
 use crate::model::quant::walk::{self, Exec};
 use crate::model::quant::{ConvView, VERSION_V2, int8_able_view, spd_stem_int8_able};
 use crate::model::v2::mhc::{f32_spatial_means, scale_f32_tensor};
@@ -162,19 +162,18 @@ impl<'a> Int8<'a> {
             if cfg.kernel == 1 && cfg.stride == 1 && cfg.padding == 0 {
                 let view = ConvView::from_cba(conv);
                 let pixel_bg = BoundaryGrids::pixel_12();
-                let pk = [PartKeyRef {
-                    grids_arc: &pixel_bg.grids,
-                    grid_offset: 0,
-                    channels: 12,
-                    grids_hash: pixel_bg.hash,
-                    max_scale: pixel_bg.max_scale,
-                }];
-                let (step, uncached) = self.resolve_step_conv(
-                    view,
-                    &[(&pixel_bg.grids, 0, 12)],
-                    &pk,
-                    self.plan.cal.version >= VERSION_V2,
-                )?;
+                let allow_decouple = self.plan.cal.version >= VERSION_V2;
+                let (step, uncached) =
+                    self.resolve_step_conv(view, &[(&pixel_bg.grids, 0, 12)], allow_decouple, || {
+                        let pk = [PartKeyRef {
+                            grids_arc: &pixel_bg.grids,
+                            grid_offset: 0,
+                            channels: 12,
+                            grids_hash: pixel_bg.hash,
+                            max_scale: pixel_bg.max_scale,
+                        }];
+                        load_qconv_view(view, &pk, allow_decouple)
+                    })?;
                 return self.run_pooled_u8(n, o, oh * ow, bg, |data, grids| {
                     let pool = self.pool.borrow();
                     let qc: &q8::QConv = uncached.as_deref().unwrap_or_else(|| pool.conv_at(step));

@@ -489,6 +489,11 @@ pub fn assign_batch(
                             &cfg.tal,
                             None,
                         );
+                        let n = outcome.resolved.len();
+                        fg.anchor.reserve(n);
+                        fg.label.reserve(n);
+                        fg.score.reserve(n);
+                        fg.target.reserve(n);
                         for p in outcome.resolved {
                             fg.anchor.push(p.anchor);
                             fg.label.push(act_labels[p.gt]);
