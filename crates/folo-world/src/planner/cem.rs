@@ -47,15 +47,7 @@ impl DistWarmStart {
         }
     }
 
-    /// Extract the greedy mode / nominal action sequence from the stored distribution.
-    pub fn nominal_sequence(&self) -> Vec<Action> {
-        match self {
-            Self::Discrete { probs } => {
-                probs.iter().map(|p| Action::Discrete(argmax_prob(p) as u32)).collect()
-            }
-            Self::Continuous { means } => means.iter().map(|m| Action::Continuous(m.clone())).collect(),
-        }
-    }
+    crate::short_fns!(pub fn nominal_sequence(&self) -> Vec<Action> => { match self { Self::Discrete { probs } => { probs.iter().map(|p| Action::Discrete(argmax_prob(p) as u32)).collect() } Self::Continuous { means } => means.iter().map(|m| Action::Continuous(m.clone())).collect(), } } => "Extract the greedy mode / nominal action sequence from the stored distribution.";);
 }
 
 pub(crate) fn init_discrete_probs(
@@ -82,22 +74,7 @@ pub(crate) fn init_discrete_probs(
     }
 }
 
-pub(crate) fn init_continuous_means(
-    horizon: usize,
-    dim: usize,
-    low: &[f32],
-    high: &[f32],
-    warm_start: Option<&DistWarmStart>,
-) -> Vec<Vec<f32>> {
-    match warm_start {
-        Some(DistWarmStart::Continuous { means: prev })
-            if prev.len() == horizon && prev.iter().all(|m| m.len() == dim) =>
-        {
-            prev.iter().map(|m| (0..dim).map(|d| m[d].clamp(low[d], high[d])).collect()).collect()
-        }
-        _ => (0..horizon).map(|_| (0..dim).map(|d| midpoint_f32(low[d], high[d])).collect()).collect(),
-    }
-}
+crate::short_fns!(pub(crate) fn init_continuous_means( horizon: usize, dim: usize, low: &[f32], high: &[f32], warm_start: Option<&DistWarmStart>, ) -> Vec<Vec<f32>> => { match warm_start { Some(DistWarmStart::Continuous { means: prev }) if prev.len() == horizon && prev.iter().all(|m| m.len() == dim) => { prev.iter().map(|m| (0..dim).map(|d| m[d].clamp(low[d], high[d])).collect()).collect() } _ => (0..horizon).map(|_| (0..dim).map(|d| midpoint_f32(low[d], high[d])).collect()).collect(), } };);
 
 pub(crate) fn sample_discrete_sequences(
     probs: &[Vec<f32>],
@@ -177,11 +154,7 @@ pub enum DistState {
 }
 
 impl DistState {
-    /// Initialize a distribution for an already validated CEM or MPPI configuration.
-    pub fn from_prior(space: &ActionSpace, cfg: &PlannerConfig, prior: Option<&DistWarmStart>) -> Self {
-        let init = (cfg.kind == PlannerKind::Cem).then_some(cfg.init_std);
-        Self::new(space, cfg.horizon, init, prior)
-    }
+    crate::short_fns!(pub fn from_prior(space: &ActionSpace, cfg: &PlannerConfig, prior: Option<&DistWarmStart>) -> Self => { let init = (cfg.kind == PlannerKind::Cem).then_some(cfg.init_std); Self::new(space, cfg.horizon, init, prior) } => "Initialize a distribution for an already validated CEM or MPPI configuration.";);
 
     /// Refit using complete trajectories and finite scores in evaluation order.
     /// Return the first highest-scoring sample so auxiliary scores use the same branch.
@@ -226,44 +199,10 @@ impl DistState {
         }
     }
 
-    pub(crate) fn sample(
-        &self,
-        action_space: &ActionSpace,
-        num_samples: usize,
-        sigma_override: Option<f32>,
-        rng: &mut Rng,
-    ) -> Vec<Vec<Action>> {
-        match (self, action_space) {
-            (Self::Discrete { probs, .. }, _) => sample_discrete_sequences(probs, num_samples, rng),
-            (Self::Continuous { means, stds, .. }, ActionSpace::Continuous { low, high, .. }) => {
-                sample_continuous_sequences(
-                    means,
-                    |t, d| sigma_override.unwrap_or_else(|| stds[t][d]),
-                    low,
-                    high,
-                    num_samples,
-                    rng,
-                )
-            }
-            _ => unreachable!(),
-        }
-    }
-
-    pub(crate) fn nominal_sequence(&self) -> Vec<Action> {
-        match self {
-            Self::Discrete { probs, .. } => {
-                probs.iter().map(|p| Action::Discrete(argmax_prob(p) as u32)).collect()
-            }
-            Self::Continuous { means, .. } => means.iter().map(|m| Action::Continuous(m.clone())).collect(),
-        }
-    }
-
-    /// Keep the fitted prior between planning calls, discarding scratch storage.
-    pub fn into_warm_start(self) -> DistWarmStart {
-        match self {
-            Self::Discrete { probs, .. } => DistWarmStart::Discrete { probs },
-            Self::Continuous { means, .. } => DistWarmStart::Continuous { means },
-        }
+    crate::short_fns! {
+        pub(crate) fn sample( &self, action_space: &ActionSpace, num_samples: usize, sigma_override: Option<f32>, rng: &mut Rng, ) -> Vec<Vec<Action>> => { match (self, action_space) { (Self::Discrete { probs, .. }, _) => sample_discrete_sequences(probs, num_samples, rng), (Self::Continuous { means, stds, .. }, ActionSpace::Continuous { low, high, .. }) => { sample_continuous_sequences( means, |t, d| sigma_override.unwrap_or_else(|| stds[t][d]), low, high, num_samples, rng, ) } _ => unreachable!(), } };
+        pub(crate) fn nominal_sequence(&self) -> Vec<Action> => { match self { Self::Discrete { probs, .. } => { probs.iter().map(|p| Action::Discrete(argmax_prob(p) as u32)).collect() } Self::Continuous { means, .. } => means.iter().map(|m| Action::Continuous(m.clone())).collect(), } };
+        pub fn into_warm_start(self) -> DistWarmStart => { match self { Self::Discrete { probs, .. } => DistWarmStart::Discrete { probs }, Self::Continuous { means, .. } => DistWarmStart::Continuous { means }, } } => "Keep the fitted prior between planning calls, discarding scratch storage.";
     }
 
     // CEM accumulates a rounded f32 increment per elite. MPPI weights use f64.
@@ -380,37 +319,15 @@ folo_data::data_structs! {
     }
 }
 
-/// Shared CEM and MPPI optimization state. The driver owns the engine and any readbacks.
-pub struct SamplingSearch<'a> {
-    space: &'a ActionSpace,
-    cfg: &'a PlannerConfig,
-    state: DistState,
-    best: SamplingResult,
+crate::pub_structs! {
+    /// Shared CEM and MPPI optimization state. The driver owns the engine and any readbacks.
+    pub struct SamplingSearch<'a> { space: &'a ActionSpace, cfg: &'a PlannerConfig, state: DistState, best: SamplingResult, }
 }
 
 impl<'a> SamplingSearch<'a> {
-    /// Start a search with a validated CEM or MPPI configuration and optional shifted prior.
-    pub fn new(space: &'a ActionSpace, cfg: &'a PlannerConfig, prior: Option<&DistWarmStart>) -> Self {
-        Self {
-            space,
-            cfg,
-            state: DistState::from_prior(space, cfg, prior),
-            best: SamplingResult {
-                ret: f64::NEG_INFINITY,
-                surv: 1.0,
-                seq: Vec::new(),
-                imagined_steps: 0,
-                branches_evaluated: 0,
-            },
-        }
-    }
-
-    /// Sample the current distribution, always evaluating the mode first.
-    pub fn sample(&self, iter: usize, rng: &mut Rng) -> Vec<Vec<Action>> {
-        let cfg = self.cfg;
-        let sigma = (cfg.kind == PlannerKind::Mppi)
-            .then(|| (cfg.init_std * 0.7_f32.powi(iter as i32)).max(cfg.min_std));
-        self.state.sample(self.space, cfg.num_samples, sigma, rng)
+    crate::short_fns! {
+        pub fn new(space: &'a ActionSpace, cfg: &'a PlannerConfig, prior: Option<&DistWarmStart>) -> Self => { Self { space, cfg, state: DistState::from_prior(space, cfg, prior), best: SamplingResult { ret: f64::NEG_INFINITY, surv: 1.0, seq: Vec::new(), imagined_steps: 0, branches_evaluated: 0, }, } } => "Start a search with a validated CEM or MPPI configuration and optional shifted prior.";
+        pub fn sample(&self, iter: usize, rng: &mut Rng) -> Vec<Vec<Action>> => { let cfg = self.cfg; let sigma = (cfg.kind == PlannerKind::Mppi) .then(|| (cfg.init_std * 0.7_f32.powi(iter as i32)).max(cfg.min_std)); self.state.sample(self.space, cfg.num_samples, sigma, rng) } => "Sample the current distribution, always evaluating the mode first.";
     }
 
     /// Fit one evaluated batch. On the last MPPI round, return the nominal sequence
@@ -445,16 +362,9 @@ impl<'a> SamplingSearch<'a> {
         None
     }
 
-    /// Score the extra trajectory requested by the last call to `record`.
-    pub fn verify(&mut self, seq: Vec<Action>, ret: f64, surv: f64, imagined_steps: usize) {
-        self.best.imagined_steps = self.best.imagined_steps.saturating_add(imagined_steps);
-        self.best.branches_evaluated = self.best.branches_evaluated.saturating_add(1);
-        self.state.select_nominal(&mut self.best, seq, ret, surv);
-    }
-
-    /// Return the winner and the fitted prior for the next search.
-    pub fn finish(self) -> (SamplingResult, DistWarmStart) {
-        (self.best, self.state.into_warm_start())
+    crate::short_fns! {
+        pub fn verify(&mut self, seq: Vec<Action>, ret: f64, surv: f64, imagined_steps: usize) => { self.best.imagined_steps = self.best.imagined_steps.saturating_add(imagined_steps); self.best.branches_evaluated = self.best.branches_evaluated.saturating_add(1); self.state.select_nominal(&mut self.best, seq, ret, surv); } => "Score the extra trajectory requested by the last call to `record`.";
+        pub fn finish(self) -> (SamplingResult, DistWarmStart) => (self.best, self.state.into_warm_start()) => "Return the winner and the fitted prior for the next search.";
     }
 }
 
@@ -506,23 +416,9 @@ pub(super) fn plan_sampling<'a, W: WorldModel>(
     Ok((result, prior))
 }
 
-pub(crate) fn argmax_prob(probs: &[f32]) -> usize {
-    probs
-        .iter()
-        .enumerate()
-        .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &p)| if p > bv { (i, p) } else { (bi, bv) })
-        .0
-}
-
-pub(crate) fn normalize_probs(probs: &mut [f32]) {
-    let sum: f64 = probs.iter().map(|&p| f64::from(p.max(0.0))).sum();
-    if sum > 0.0 && sum.is_finite() {
-        for p in probs.iter_mut() {
-            *p = (f64::from(p.max(0.0)) / sum) as f32;
-        }
-    } else if !probs.is_empty() {
-        probs.fill(1.0 / probs.len() as f32);
-    }
+crate::short_fns! {
+    pub(crate) fn argmax_prob(probs: &[f32]) -> usize => probs .iter() .enumerate() .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &p)| if p > bv { (i, p) } else { (bi, bv) }) .0;
+    pub(crate) fn normalize_probs(probs: &mut [f32]) => { let sum: f64 = probs.iter().map(|&p| f64::from(p.max(0.0))).sum(); if sum > 0.0 && sum.is_finite() { for p in probs.iter_mut() { *p = (f64::from(p.max(0.0)) / sum) as f32; } } else if !probs.is_empty() { probs.fill(1.0 / probs.len() as f32); } };
 }
 
 #[cfg(test)]

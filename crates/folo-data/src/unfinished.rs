@@ -20,21 +20,9 @@ const NOTE: &str = "FOLO is writing this dataset, or was stopped while writing i
 pub struct Claim(PathBuf);
 
 impl Claim {
-    /// The claimed folder.
-    pub fn dir(&self) -> &Path {
-        &self.0
-    }
-
-    /// Marks the folder complete by removing the marker, retrying briefly on Windows sharing violations.
-    pub fn finish(self) -> Result<()> {
-        let marker = self.0.join(MARKER);
-        retry_windows_rm(10, 50, || std::fs::remove_file(&marker)).map_err(|e| {
-            let m = format!(
-                "the dataset is complete, but {} could not be removed ({e}): delete that file",
-                shown(&marker)
-            );
-            DataError::io(&marker, Error::new(e.kind(), m))
-        })
+    crate::short_fns! {
+        pub fn dir(&self) -> &Path => &self.0 => "The claimed folder.";
+        pub fn finish(self) -> Result<()> => { let marker = self.0.join(MARKER); retry_windows_rm(10, 50, || std::fs::remove_file(&marker)).map_err(|e| { let m = format!( "the dataset is complete, but {} could not be removed ({e}): delete that file", shown(&marker) ); DataError::io(&marker, Error::new(e.kind(), m)) }) } => "Marks the folder complete by removing the marker, retrying briefly on Windows sharing violations.";
     }
 }
 
@@ -67,9 +55,4 @@ pub fn claim(dir: &Path) -> Result<Claim> {
     }
 }
 
-pub(crate) fn check(dir: &Path) -> Result<()> {
-    match std::fs::symlink_metadata(dir.join(MARKER)) {
-        Ok(_) => Err(DataError::Unfinished(dir.to_path_buf())),
-        Err(_) => Ok(()),
-    }
-}
+crate::short_fns!(pub(crate) fn check(dir: &Path) -> Result<()> => { match std::fs::symlink_metadata(dir.join(MARKER)) { Ok(_) => Err(DataError::Unfinished(dir.to_path_buf())), Err(_) => Ok(()), } };);

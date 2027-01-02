@@ -6,29 +6,10 @@ use crate::world::types::{Action, ActionSpace, StepInfo};
 
 const CARDINAL_CANDS: [(u32, i32, i32); 4] = [(1, 0, -1), (2, 0, 1), (3, -1, 0), (4, 1, 0)];
 
-fn discrete_or_default(space: &ActionSpace, code: u32) -> Action {
-    match space {
-        ActionSpace::Discrete { .. } => Action::Discrete(code),
-        ActionSpace::Continuous { .. } => space.default_action(),
-    }
-}
-
-pub(super) fn pong_expert(space: &ActionSpace, info: &StepInfo) -> Action {
-    let (Some(paddle), Some(ball)) = (find_active(info, "paddle"), find_active(info, "ball")) else {
-        return space.default_action();
-    };
-    let target_y = if ball.vx < 0.0 {
-        let steps = ((ball.x - paddle.x).max(0.0) / (-ball.vx).max(0.5)).clamp(0.0, 5.0);
-        ball.y + ball.vy * (steps * 0.55)
-    } else {
-        ball.y
-    };
-    let diff = target_y - paddle.y;
-    paddle_1d_action(space, diff, paddle.radius.max(3.0), paddle.radius * 0.22)
-}
-
-pub(super) fn snake_expert(space: &ActionSpace, info: &StepInfo) -> Action {
-    snake_expert_with_hint(space, info, [None, None])
+crate::short_fns! {
+    fn discrete_or_default(space: &ActionSpace, code: u32) -> Action => { match space { ActionSpace::Discrete { .. } => Action::Discrete(code), ActionSpace::Continuous { .. } => space.default_action(), } };
+    pub(super) fn pong_expert(space: &ActionSpace, info: &StepInfo) -> Action => { let (Some(paddle), Some(ball)) = (find_active(info, "paddle"), find_active(info, "ball")) else { return space.default_action(); }; let target_y = if ball.vx < 0.0 { let steps = ((ball.x - paddle.x).max(0.0) / (-ball.vx).max(0.5)).clamp(0.0, 5.0); ball.y + ball.vy * (steps * 0.55) } else { ball.y }; let diff = target_y - paddle.y; paddle_1d_action(space, diff, paddle.radius.max(3.0), paddle.radius * 0.22) };
+    pub(super) fn snake_expert(space: &ActionSpace, info: &StepInfo) -> Action => snake_expert_with_hint(space, info, [None, None]);
 }
 
 pub(super) fn snake_expert_with_hint(space: &ActionSpace, info: &StepInfo, hint: [Option<f32>; 2]) -> Action {
@@ -155,24 +136,9 @@ pub(super) fn shooter_expert(space: &ActionSpace, info: &StepInfo) -> Action {
     discrete_or_default(space, code)
 }
 
-fn min_sorted_gap(vals: &mut [f32], init: f32) -> f32 {
-    vals.sort_by(f32::total_cmp);
-    vals.windows(2).map(|w| w[1] - w[0]).filter(|&d| d > 0.5).fold(init, f32::min)
-}
-
-fn exact_axis(
-    tagged: &[(i32, i32, f32, f32)],
-    pick: impl Fn(&(i32, i32, f32, f32)) -> (i32, f32),
-) -> Option<(f32, f32)> {
-    let lo = tagged.iter().map(&pick).min_by_key(|p| p.0)?;
-    let hi = tagged.iter().map(&pick).max_by_key(|p| p.0)?;
-    if hi.0 > lo.0 {
-        let c = (hi.1 - lo.1) / (hi.0 - lo.0) as f32;
-        if c > 0.5 {
-            return Some((lo.1 - (lo.0 as f32 + 0.5) * c, c));
-        }
-    }
-    None
+crate::short_fns! {
+    fn min_sorted_gap(vals: &mut [f32], init: f32) -> f32 => { vals.sort_by(f32::total_cmp); vals.windows(2).map(|w| w[1] - w[0]).filter(|&d| d > 0.5).fold(init, f32::min) };
+    fn exact_axis( tagged: &[(i32, i32, f32, f32)], pick: impl Fn(&(i32, i32, f32, f32)) -> (i32, f32), ) -> Option<(f32, f32)> => { let lo = tagged.iter().map(&pick).min_by_key(|p| p.0)?; let hi = tagged.iter().map(&pick).max_by_key(|p| p.0)?; if hi.0 > lo.0 { let c = (hi.1 - lo.1) / (hi.0 - lo.0) as f32; if c > 0.5 { return Some((lo.1 - (lo.0 as f32 + 0.5) * c, c)); } } None };
 }
 
 fn pacman_infer_grid(info: &StepInfo, player_r: f32) -> (f32, f32, f32, f32) {
@@ -230,12 +196,7 @@ fn pacman_infer_grid(info: &StepInfo, player_r: f32) -> (f32, f32, f32, f32) {
     (mx0, my0, cw, ch)
 }
 
-fn pacman_bfs_from(
-    starts: &[(i32, i32)],
-    blocked: Option<&[bool; PAC_COLS * PAC_ROWS]>,
-) -> [u8; PAC_COLS * PAC_ROWS] {
-    grid_bfs(PAC_COLS, starts, [(0, -1), (0, 1), (-1, 0), (1, 0)], is_maze_open, blocked)
-}
+crate::short_fns!(fn pacman_bfs_from( starts: &[(i32, i32)], blocked: Option<&[bool; PAC_COLS * PAC_ROWS]>, ) -> [u8; PAC_COLS * PAC_ROWS] => grid_bfs(PAC_COLS, starts, [(0, -1), (0, 1), (-1, 0), (1, 0)], is_maze_open, blocked););
 
 pub(super) fn pacman_expert(space: &ActionSpace, info: &StepInfo) -> Action {
     let Some(player) = find_active(info, "player") else { return space.default_action() };

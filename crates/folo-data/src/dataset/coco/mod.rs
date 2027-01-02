@@ -19,21 +19,9 @@ const NOT_A_SPLIT: &str = "approval arrival arrivals carnival carnivals contest 
     festivals greatest interval intervals latest medieval protest protests removal retrieval rival rivals \
     survival valley valleys value values valve valves";
 
-/// Guesses the split from a JSON file name, then its folder's.
-pub(crate) fn guess_split(path: &Path) -> Split {
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-    let parent = path.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()).unwrap_or("");
-    split_in_name(stem).or_else(|| split_in_name(parent)).unwrap_or(Split::Train)
-}
-
-fn split_in_name(name: &str) -> Option<Split> {
-    let name = name.to_ascii_lowercase();
-    let words = name
-        .split(|c: char| !c.is_alphabetic())
-        .filter(|w| !NOT_A_SPLIT.split_ascii_whitespace().any(|x| x == *w));
-    [(Split::Train, "train"), (Split::Val, "val"), (Split::Test, "test")]
-        .into_iter()
-        .find_map(|(split, part)| words.clone().any(|w| w.contains(part)).then_some(split))
+crate::short_fns! {
+    pub(crate) fn guess_split(path: &Path) -> Split => { let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(""); let parent = path.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()).unwrap_or(""); split_in_name(stem).or_else(|| split_in_name(parent)).unwrap_or(Split::Train) } => "Guesses the split from a JSON file name, then its folder's.";
+    fn split_in_name(name: &str) -> Option<Split> => { let name = name.to_ascii_lowercase(); let words = name .split(|c: char| !c.is_alphabetic()) .filter(|w| !NOT_A_SPLIT.split_ascii_whitespace().any(|x| x == *w)); [(Split::Train, "train"), (Split::Val, "val"), (Split::Test, "test")] .into_iter() .find_map(|(split, part)| words.clone().any(|w| w.contains(part)).then_some(split)) };
 }
 
 /// COCO annotation files under `dir`.
@@ -77,12 +65,8 @@ fn looks_like_coco(p: &Path) -> bool {
 const NO_CATEGORY: u64 = u64::MAX;
 type ImageRow = (IdKey, String, Option<(u32, u32)>);
 
-struct Parsed {
-    split: Split,
-    path: PathBuf,
-    images: Vec<ImageRow>,
-    anns: Vec<(IdKey, u64, ParsedBbox, Option<f32>)>,
-    has_scores: bool,
+crate::pub_structs! {
+    struct Parsed { split: Split, path: PathBuf, images: Vec<ImageRow>, anns: Vec<(IdKey, u64, ParsedBbox, Option<f32>)>, has_scores: bool, }
 }
 
 pub(crate) fn open_jsons(
@@ -147,30 +131,19 @@ pub(crate) fn open_jsons(
     ))
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Annotations {
-    pub issues: Vec<super::Issue>,
-    pub skipped_image_rows: usize,
-    pub classes: Vec<String>,
-    pub other_files: Vec<PathBuf>,
-    pub splits: Vec<SplitAnnotations>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct SplitAnnotations {
-    pub split: Split,
-    pub path: PathBuf,
-    pub files: Vec<String>,
-    pub images: Vec<ImageAnnotations>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ImageAnnotations {
-    pub row: usize,
-    pub declared: Option<(u32, u32)>,
-    pub boxes: Vec<(u32, [f32; 4])>,
-    pub weights: Option<Vec<f32>>,
-    pub broken: Option<String>,
+crate::pub_structs! {
+    #[derive(Clone, Debug, PartialEq)]
+    pub(crate) struct Annotations {
+        pub issues: Vec<super::Issue>, pub skipped_image_rows: usize, pub classes: Vec<String>, pub other_files: Vec<PathBuf>,
+        pub splits: Vec<SplitAnnotations>,
+    }
+    #[derive(Clone, Debug, PartialEq)]
+    pub(crate) struct SplitAnnotations { pub split: Split, pub path: PathBuf, pub files: Vec<String>, pub images: Vec<ImageAnnotations>, }
+    #[derive(Clone, Debug, PartialEq)]
+    pub(crate) struct ImageAnnotations {
+        pub row: usize, pub declared: Option<(u32, u32)>, pub boxes: Vec<(u32, [f32; 4])>, pub weights: Option<Vec<f32>>,
+        pub broken: Option<String>,
+    }
 }
 
 pub(crate) fn read_annotations(
@@ -429,32 +402,15 @@ crate::data_structs! {
 
 mod gt {
     use serde::Deserialize;
-    #[derive(Deserialize)]
-    pub struct File {
-        pub images: Vec<Image>,
-        #[serde(default)]
-        pub annotations: Vec<Ann>,
-        #[serde(default)]
-        pub categories: Vec<Cat>,
-    }
-    #[derive(Deserialize)]
-    pub struct Image {
-        pub id: u64,
-        pub file_name: String,
-    }
-    #[derive(Deserialize)]
-    pub struct Ann {
-        pub image_id: u64,
-        pub category_id: u64,
-        pub bbox: [f64; 4],
-        pub area: Option<f64>,
-        #[serde(default)]
-        pub iscrowd: super::parse::IsCrowd,
-    }
-    #[derive(Deserialize)]
-    pub struct Cat {
-        pub id: u64,
-        pub name: String,
+    crate::pub_structs! {
+        #[derive(Deserialize)]
+        pub struct File { pub images: Vec<Image>, @def pub annotations: Vec<Ann>, @def pub categories: Vec<Cat>, }
+        #[derive(Deserialize)]
+        pub struct Image { pub id: u64, pub file_name: String, }
+        #[derive(Deserialize)]
+        pub struct Ann { pub image_id: u64, pub category_id: u64, pub bbox: [f64; 4], pub area: Option<f64>, @def pub iscrowd: super::parse::IsCrowd, }
+        #[derive(Deserialize)]
+        pub struct Cat { pub id: u64, pub name: String, }
     }
 }
 
@@ -535,25 +491,9 @@ pub fn open_coco_ground_truth(path: impl AsRef<Path>, split: Split) -> Result<Co
     Ok(gt)
 }
 
-/// The COCO annotation files of the dataset at `path` with the split each one feeds.
-pub fn coco_annotation_files(path: impl AsRef<Path>) -> Result<Vec<(Split, PathBuf)>> {
-    match detect_coco(path.as_ref())? {
-        super::Source::Coco { jsons, .. } => Ok(jsons),
-        _ => bail_fmt!("{} is not a COCO dataset", crate::paths::shown(path.as_ref())),
-    }
-}
-
-fn detect_coco(path: &Path) -> Result<super::Source> {
-    super::detect(path, Format::Coco).map_err(|e| match &e {
-        DataError::Format(_) if super::detect(path, Format::Yolo).is_ok() => {
-            DataError::Format(format!("{} is a YOLO dataset, not a COCO one", crate::paths::shown(path)))
-        }
-        DataError::Format(_) if super::detect(path, Format::Voc).is_ok() => DataError::Format(format!(
-            "{} is a Pascal VOC dataset, not a COCO one",
-            crate::paths::shown(path)
-        )),
-        _ => e,
-    })
+crate::short_fns! {
+    pub fn coco_annotation_files(path: impl AsRef<Path>) -> Result<Vec<(Split, PathBuf)>> => { match detect_coco(path.as_ref())? { super::Source::Coco { jsons, .. } => Ok(jsons), _ => bail_fmt!("{} is not a COCO dataset", crate::paths::shown(path.as_ref())), } } => "The COCO annotation files of the dataset at `path` with the split each one feeds.";
+    fn detect_coco(path: &Path) -> Result<super::Source> => super::detect(path, Format::Coco).map_err(|e| match &e { DataError::Format(_) if super::detect(path, Format::Yolo).is_ok() => { DataError::Format(format!("{} is a YOLO dataset, not a COCO one", crate::paths::shown(path))) } DataError::Format(_) if super::detect(path, Format::Voc).is_ok() => DataError::Format(format!( "{} is a Pascal VOC dataset, not a COCO one", crate::paths::shown(path) )), _ => e, });
 }
 
 #[cfg(test)]

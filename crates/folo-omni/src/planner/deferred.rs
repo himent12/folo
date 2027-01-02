@@ -19,36 +19,23 @@ const MAX_QUEUED_STEPS: usize = 16;
 /// Candidate tables grow with the image. Cap their total size too.
 const MAX_QUEUED_BYTES: usize = 64 << 20;
 
-/// What a scorer reads from every imagined step.
-#[derive(Clone, Copy)]
-pub(crate) struct ScoreSpec<'a> {
-    rewards: bool,
-    detections: Option<(&'a NmsConfig, f32)>,
+crate::pub_structs! {
+    /// What a scorer reads from every imagined step.
+    #[derive(Clone, Copy)]
+    pub(crate) struct ScoreSpec<'a> { rewards: bool, detections: Option<(&'a NmsConfig, f32)>, }
 }
 
 impl<'a> ScoreSpec<'a> {
-    pub(crate) fn new(scorer: &ObjectAwareBranchScorer, nms: &'a NmsConfig, iou_alpha: f32) -> Self {
-        Self {
-            rewards: scorer.uses_neural_reward(),
-            detections: scorer.needs_detections().then_some((nms, iou_alpha)),
-        }
+    crate::short_fns!(pub(crate) fn new(scorer: &ObjectAwareBranchScorer, nms: &'a NmsConfig, iou_alpha: f32) -> Self => { Self { rewards: scorer.uses_neural_reward(), detections: scorer.needs_detections().then_some((nms, iou_alpha)), } };);
+}
+
+crate::pub_structs! {
+    /// Decoded outputs of one imagined step for its active branches.
+    pub(crate) struct StepScores {
+        pub rewards: Vec<f32>, pub done_probs: Vec<f64>, pub alive_probs: Vec<f64>,
+        pub detections: Option<(Vec<Vec<Detection>>, [usize; 2])> => "Boxes per branch with the pixel `[height, width]` they refer to.",
     }
-}
-
-/// Decoded outputs of one imagined step for its active branches.
-pub(crate) struct StepScores {
-    pub rewards: Vec<f32>,
-    pub done_probs: Vec<f64>,
-    pub alive_probs: Vec<f64>,
-    /// Boxes per branch with the pixel `[height, width]` they refer to.
-    pub detections: Option<(Vec<Vec<Detection>>, [usize; 2])>,
-}
-
-struct QueuedStep {
-    branches: usize,
-    reward: Option<Tensor>,
-    done: Option<Tensor>,
-    detections: Option<(PendingDetections, [usize; 2])>,
+    struct QueuedStep { branches: usize, reward: Option<Tensor>, done: Option<Tensor>, detections: Option<(PendingDetections, [usize; 2])>, }
 }
 
 impl QueuedStep {
@@ -104,13 +91,9 @@ impl QueuedStep {
         Ok(Self { branches, reward, done, detections })
     }
 
-    fn bytes(&self) -> usize {
-        self.detections.as_ref().map_or(0, |(d, _)| d.device_bytes())
-    }
-
-    fn tensors(&self) -> impl Iterator<Item = &Tensor> {
-        let boxes = self.detections.as_ref().and_then(|(d, _)| d.device_prefix());
-        self.reward.iter().chain(&self.done).chain(boxes)
+    crate::short_fns! {
+        fn bytes(&self) -> usize => self.detections.as_ref().map_or(0, |(d, _)| d.device_bytes());
+        fn tensors(&self) -> impl Iterator<Item = &Tensor> => { let boxes = self.detections.as_ref().and_then(|(d, _)| d.device_prefix()); self.reward.iter().chain(&self.done).chain(boxes) };
     }
 
     /// `host` yields the downloads of [`Self::tensors`] in order.
@@ -135,36 +118,16 @@ impl QueuedStep {
     }
 }
 
-/// Holds the outputs of imagined steps on the device until [`Self::drain`] downloads them together.
-///
-/// Drain a full queue before the next step, not after the last one. Outputs that only exist once the
-/// rollout ends then share the final download.
-pub(crate) struct ScoreQueue<'a> {
-    spec: ScoreSpec<'a>,
-    queued: Vec<QueuedStep>,
-    queued_bytes: usize,
+crate::pub_structs! {
+    #[doc = "Holds the outputs of imagined steps on the device until [`Self::drain`] downloads them together.\n\nDrain a full queue before the next step, not after the last one. Outputs that only exist once the\nrollout ends then share the final download."]
+    pub(crate) struct ScoreQueue<'a> { spec: ScoreSpec<'a>, queued: Vec<QueuedStep>, queued_bytes: usize, }
 }
 
 impl<'a> ScoreQueue<'a> {
-    pub(crate) fn new(spec: ScoreSpec<'a>) -> Self {
-        Self { spec, queued: Vec::new(), queued_bytes: 0 }
-    }
-
-    pub(crate) fn is_full(&self) -> bool {
-        self.queued.len() >= MAX_QUEUED_STEPS || self.queued_bytes >= MAX_QUEUED_BYTES
-    }
-
-    /// Queue the first `branches` lanes of `step`.
-    pub(crate) fn push<M: OmniModel>(
-        &mut self,
-        engine: &BatchedOmniRolloutEngine<M>,
-        step: &BatchedOmniStep,
-        branches: usize,
-    ) -> Result<()> {
-        let step = QueuedStep::new(engine, step, branches, self.spec)?;
-        self.queued_bytes = self.queued_bytes.saturating_add(step.bytes());
-        self.queued.push(step);
-        Ok(())
+    crate::short_fns! {
+        pub(crate) fn new(spec: ScoreSpec<'a>) -> Self => { Self { spec, queued: Vec::new(), queued_bytes: 0 } };
+        pub(crate) fn is_full(&self) -> bool => self.queued.len() >= MAX_QUEUED_STEPS || self.queued_bytes >= MAX_QUEUED_BYTES;
+        pub(crate) fn push<M: OmniModel>( &mut self, engine: &BatchedOmniRolloutEngine<M>, step: &BatchedOmniStep, branches: usize, ) -> Result<()> => { let step = QueuedStep::new(engine, step, branches, self.spec)?; self.queued_bytes = self.queued_bytes.saturating_add(step.bytes()); self.queued.push(step); Ok(()) } => "Queue the first `branches` lanes of `step`.";
     }
 
     /// Empty the queue with one wait. Returns the scores of its steps, each decoded when it is read, and
@@ -184,30 +147,7 @@ impl<'a> ScoreQueue<'a> {
     }
 }
 
-pub(crate) fn download_many_to_host(tensors: &[&Tensor]) -> Result<Vec<Tensor>> {
-    if tensors.is_empty() {
-        return Ok(Vec::new());
-    }
-    let dev = tensors[0].device();
-    if !dev.is_cpu()
-        && tensors.iter().all(|t| t.device() == dev)
-        && let Some(ctx) = folo_gpu::context_for(dev)
-    {
-        return Ok(folo_gpu::download_many(&ctx, tensors)?);
-    }
-    let mut out = Vec::with_capacity(tensors.len());
-    for t in tensors {
-        out.push(if t.device().is_cpu() { (*t).clone() } else { t.to_device(Device::Cpu)? });
-    }
-    Ok(out)
-}
-
-fn decode_done_alive_probs(vals: &[f32]) -> Result<(Vec<f64>, Vec<f64>)> {
-    let (mut dones, mut alives) = (Vec::with_capacity(vals.len() / 2), Vec::with_capacity(vals.len() / 2));
-    for &[l0, l1] in vals.as_chunks::<2>().0 {
-        let (pd, pa) = done_and_alive_probs_f64(l0, l1, "BatchedOmniStep")?;
-        dones.push(pd);
-        alives.push(pa);
-    }
-    Ok((dones, alives))
+crate::short_fns! {
+    pub(crate) fn download_many_to_host(tensors: &[&Tensor]) -> Result<Vec<Tensor>> => { if tensors.is_empty() { return Ok(Vec::new()); } let dev = tensors[0].device(); if !dev.is_cpu() && tensors.iter().all(|t| t.device() == dev) && let Some(ctx) = folo_gpu::context_for(dev) { return Ok(folo_gpu::download_many(&ctx, tensors)?); } let mut out = Vec::with_capacity(tensors.len()); for t in tensors { out.push(if t.device().is_cpu() { (*t).clone() } else { t.to_device(Device::Cpu)? }); } Ok(out) };
+    fn decode_done_alive_probs(vals: &[f32]) -> Result<(Vec<f64>, Vec<f64>)> => { let (mut dones, mut alives) = (Vec::with_capacity(vals.len() / 2), Vec::with_capacity(vals.len() / 2)); for &[l0, l1] in vals.as_chunks::<2>().0 { let (pd, pa) = done_and_alive_probs_f64(l0, l1, "BatchedOmniStep")?; dones.push(pd); alives.push(pa); } Ok((dones, alives)) };
 }

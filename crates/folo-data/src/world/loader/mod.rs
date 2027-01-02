@@ -80,33 +80,21 @@ crate::data_structs! {
 }
 
 impl SequenceBatch {
-    /// Number of sequences `B` in this batch.
-    pub fn len(&self) -> usize {
-        self.shape[0]
-    }
-
-    /// True if this batch has zero sequences.
-    pub fn is_empty(&self) -> bool {
-        self.shape[0] == 0
+    crate::short_fns! {
+        pub fn len(&self) -> usize => self.shape[0] => "Number of sequences `B` in this batch.";
+        pub fn is_empty(&self) -> bool => self.shape[0] == 0 => "True if this batch has zero sequences.";
     }
 }
 
-struct Shared {
-    ds: Arc<dyn WorldDataset>,
-    cfg: SequenceLoaderConfig,
-    ram: Option<WorldRamCache>,
-    episode_boxes: Option<Vec<Vec<Vec<FrameBox>>>>,
-    box_classes: Option<Vec<String>>,
-    all_windows: Vec<WindowSpec>,
-    ep_ranges: Vec<EpisodeWindowRange>,
-    continuous: bool,
-    action_dim: usize,
+crate::pub_structs! {
+    struct Shared {
+        ds: Arc<dyn WorldDataset>, cfg: SequenceLoaderConfig, ram: Option<WorldRamCache>, episode_boxes: Option<Vec<Vec<Vec<FrameBox>>>>,
+        box_classes: Option<Vec<String>>, all_windows: Vec<WindowSpec>, ep_ranges: Vec<EpisodeWindowRange>, continuous: bool, action_dim: usize,
+    }
 }
 
 impl Shared {
-    fn total_t(&self) -> usize {
-        self.cfg.context_len + self.cfg.rollout_len
-    }
+    crate::short_fns!(fn total_t(&self) -> usize => self.cfg.context_len + self.cfg.rollout_len;);
 }
 
 /// Deterministic multi-threaded temporal sequence loader.
@@ -165,18 +153,9 @@ impl SequenceLoader {
         ref dataset => shared.ds: Arc<dyn WorldDataset> = "Underlying dataset.";
     }
 
-    /// Total windows sampled in one epoch (before `drop_last`).
-    pub fn windows_per_epoch(&self) -> usize {
-        match self.shared.cfg.sampling {
-            WindowSampling::AllWindows => self.shared.all_windows.len(),
-            WindowSampling::UniformEpisodes => self.shared.ep_ranges.len(),
-        }
-    }
-
-    /// Number of batches yielded per epoch.
-    pub fn batches_per_epoch(&self) -> usize {
-        let (n, b) = (self.windows_per_epoch(), self.shared.cfg.batch_size);
-        if self.shared.cfg.drop_last { n / b } else { n.div_ceil(b) }
+    crate::short_fns! {
+        pub fn windows_per_epoch(&self) -> usize => { match self.shared.cfg.sampling { WindowSampling::AllWindows => self.shared.all_windows.len(), WindowSampling::UniformEpisodes => self.shared.ep_ranges.len(), } } => "Total windows sampled in one epoch (before `drop_last`).";
+        pub fn batches_per_epoch(&self) -> usize => { let (n, b) = (self.windows_per_epoch(), self.shared.cfg.batch_size); if self.shared.cfg.drop_last { n / b } else { n.div_ceil(b) } } => "Number of batches yielded per epoch.";
     }
 
     /// Starts `epoch` (0-based) and returns a deterministic iterator over [`SequenceBatch`]es.
@@ -242,13 +221,5 @@ impl Iterator for SequenceEpochIter {
 }
 
 impl Drop for SequenceEpochIter {
-    fn drop(&mut self) {
-        if let SeqInner::Threads { rx, gate, threads } = &mut self.inner {
-            gate.shutdown();
-            drop(rx.take());
-            for h in threads.drain(..) {
-                let _ = h.join();
-            }
-        }
-    }
+    crate::short_fns!(fn drop(&mut self) => { if let SeqInner::Threads { rx, gate, threads } = &mut self.inner { gate.shutdown(); drop(rx.take()); for h in threads.drain(..) { let _ = h.join(); } } };);
 }

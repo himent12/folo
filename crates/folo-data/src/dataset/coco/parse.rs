@@ -8,10 +8,9 @@ use std::borrow::Cow;
 use std::fmt;
 use std::marker::PhantomData;
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) enum IdKey {
-    Int(i64),
-    Str(String),
+crate::pub_enums! {
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    pub(super) enum IdKey { Int(i64), Str(String), }
 }
 
 fn parse_canonical_i64(s: &str) -> Option<i64> {
@@ -29,93 +28,36 @@ fn parse_canonical_i64(s: &str) -> Option<i64> {
 }
 
 impl IdKey {
-    #[inline]
-    pub(super) fn from_str_id(s: &str) -> Self {
-        parse_canonical_i64(s).map_or_else(|| IdKey::Str(s.to_string()), IdKey::Int)
-    }
-
-    #[inline]
-    fn from_string_id(s: String) -> Self {
-        parse_canonical_i64(&s).map_or(IdKey::Str(s), IdKey::Int)
-    }
-
-    #[inline]
-    pub(super) fn from_u64(n: u64) -> Self {
-        i64::try_from(n).map_or_else(|_| IdKey::Str(n.to_string()), IdKey::Int)
-    }
-
-    #[inline]
-    pub(super) fn from_f64(f: f64) -> Self {
-        if f.fract() == 0.0 && f.abs() < (1u64 << 53) as f64 {
-            IdKey::Int(f as i64)
-        } else {
-            IdKey::Str(Number::from_f64(f).map_or_else(|| f.to_string(), |n| n.to_string()))
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn from_value(v: &Value) -> Option<Self> {
-        match v {
-            Value::Number(n) => Some(
-                n.as_i64()
-                    .map(IdKey::Int)
-                    .or_else(|| n.as_u64().map(IdKey::from_u64))
-                    .or_else(|| n.as_f64().map(IdKey::from_f64))
-                    .unwrap_or_else(|| IdKey::Str(n.to_string())),
-            ),
-            Value::String(s) => Some(IdKey::from_str_id(s)),
-            _ => None,
-        }
+    crate::short_fns! {
+        #[inline] pub(super) fn from_str_id(s: &str) -> Self => parse_canonical_i64(s).map_or_else(|| IdKey::Str(s.to_string()), IdKey::Int);
+        #[inline] fn from_string_id(s: String) -> Self => parse_canonical_i64(&s).map_or(IdKey::Str(s), IdKey::Int);
+        #[inline] pub(super) fn from_u64(n: u64) -> Self => i64::try_from(n).map_or_else(|_| IdKey::Str(n.to_string()), IdKey::Int);
+        #[inline] pub(super) fn from_f64(f: f64) -> Self => { if f.fract() == 0.0 && f.abs() < (1u64 << 53) as f64 { IdKey::Int(f as i64) } else { IdKey::Str(Number::from_f64(f).map_or_else(|| f.to_string(), |n| n.to_string())) } };
+        #[cfg(test)] pub(super) fn from_value(v: &Value) -> Option<Self> => { match v { Value::Number(n) => Some( n.as_i64() .map(IdKey::Int) .or_else(|| n.as_u64().map(IdKey::from_u64)) .or_else(|| n.as_f64().map(IdKey::from_f64)) .unwrap_or_else(|| IdKey::Str(n.to_string())), ), Value::String(s) => Some(IdKey::from_str_id(s)), _ => None, } };
     }
 }
 
 impl fmt::Display for IdKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            IdKey::Int(n) => write!(f, "{n}"),
-            IdKey::Str(s) => f.write_str(s),
-        }
+    crate::short_fns!(fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result => { match self { IdKey::Int(n) => write!(f, "{n}"), IdKey::Str(s) => f.write_str(s), } };);
+}
+
+crate::short_fns!(#[inline] pub(super) fn whole_number_value(v: &Value) -> Option<u64> => v.as_u64().or_else(|| { let f = v.as_f64()?; (f.fract() == 0.0 && (0.0..(1u64 << 53) as f64).contains(&f)).then_some(f as u64) }););
+
+crate::pub_enums! {
+    #[derive(Clone, Debug, Default, PartialEq)]
+    pub(super) enum ParsedBbox { #[default] Missing, Valid([f64; 4]), Invalid(Value), }
+    #[derive(Debug, PartialEq)]
+    pub(super) enum ParsedImage { Valid { id: IdKey, file_name: String, declared: Option<(u32, u32)>, }, Bad(String), }
+    #[derive(Clone, Debug, Default, PartialEq)]
+    pub(super) enum ParsedScore { #[default] Missing, Valid(f64), Invalid(String), }
+}
+
+crate::pub_structs! {
+    #[derive(Debug, Default, PartialEq)]
+    pub(super) struct AnnFields {
+        pub(super) image_id: Option<IdKey>, pub(super) category_id: Option<u64>, pub(super) bbox: ParsedBbox, pub(super) iscrowd: bool,
+        pub(super) score: ParsedScore, pub(super) text: String,
     }
-}
-
-#[inline]
-pub(super) fn whole_number_value(v: &Value) -> Option<u64> {
-    v.as_u64().or_else(|| {
-        let f = v.as_f64()?;
-        (f.fract() == 0.0 && (0.0..(1u64 << 53) as f64).contains(&f)).then_some(f as u64)
-    })
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(super) enum ParsedBbox {
-    #[default]
-    Missing,
-    Valid([f64; 4]),
-    Invalid(Value),
-}
-
-#[derive(Debug, PartialEq)]
-pub(super) enum ParsedImage {
-    Valid { id: IdKey, file_name: String, declared: Option<(u32, u32)> },
-    Bad(String),
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(super) enum ParsedScore {
-    #[default]
-    Missing,
-    Valid(f64),
-    Invalid(String),
-}
-
-#[derive(Debug, Default, PartialEq)]
-pub(super) struct AnnFields {
-    pub(super) image_id: Option<IdKey>,
-    pub(super) category_id: Option<u64>,
-    pub(super) bbox: ParsedBbox,
-    pub(super) iscrowd: bool,
-    pub(super) score: ParsedScore,
-    pub(super) text: String,
 }
 
 #[derive(Debug, PartialEq)]
@@ -132,27 +74,11 @@ pub(super) struct Sections {
 pub(super) struct Key<'a>(#[serde(borrow)] pub(super) Cow<'a, str>);
 
 impl Sections {
-    pub(super) fn parse(bytes: &[u8]) -> serde_json::Result<Self> {
-        Self::parse_inner(bytes, true)
-    }
-    pub(super) fn parse_categories(bytes: &[u8]) -> serde_json::Result<Self> {
-        Self::parse_inner(bytes, false)
-    }
-
-    fn parse_inner(bytes: &[u8], read_full: bool) -> serde_json::Result<Self> {
-        let text = std::str::from_utf8(bytes).map_err(de::Error::custom)?;
-        match super::pieces::sections(text, read_full) {
-            Some(sections) => Ok(sections),
-            None => Self::parse_whole(text, read_full),
-        }
-    }
-
-    pub(super) fn parse_whole(text: &str, read_full: bool) -> serde_json::Result<Self> {
-        let mut de = serde_json::Deserializer::from_str(text);
-        match (TopSeed { read_full }).deserialize(&mut de).and_then(|out| de.end().map(|()| out)) {
-            Ok(out) => Ok(out),
-            Err(err) => parse_tolerant(text, read_full).or(Err(err)),
-        }
+    crate::short_fns! {
+        pub(super) fn parse(bytes: &[u8]) -> serde_json::Result<Self> => Self::parse_inner(bytes, true);
+        pub(super) fn parse_categories(bytes: &[u8]) -> serde_json::Result<Self> => Self::parse_inner(bytes, false);
+        fn parse_inner(bytes: &[u8], read_full: bool) -> serde_json::Result<Self> => { let text = std::str::from_utf8(bytes).map_err(de::Error::custom)?; match super::pieces::sections(text, read_full) { Some(sections) => Ok(sections), None => Self::parse_whole(text, read_full), } };
+        pub(super) fn parse_whole(text: &str, read_full: bool) -> serde_json::Result<Self> => { let mut de = serde_json::Deserializer::from_str(text); match (TopSeed { read_full }).deserialize(&mut de).and_then(|out| de.end().map(|()| out)) { Ok(out) => Ok(out), Err(err) => parse_tolerant(text, read_full).or(Err(err)), } };
     }
 
     #[cfg(test)]
@@ -254,20 +180,10 @@ fn parse_tolerant(text: &str, read_full: bool) -> serde_json::Result<Sections> {
     Ok(Sections { images, categories: raw.categories, annotations: vec![annotations] })
 }
 
-fn drain_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<(), A::Error> {
-    while seq.next_element::<IgnoredAny>()?.is_some() {}
-    Ok(())
-}
-fn drain_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<(), A::Error> {
-    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-    Ok(())
-}
-fn collect_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<Map<String, Value>, A::Error> {
-    let mut m = Map::new();
-    while let Some((k, v)) = map.next_entry::<String, Value>()? {
-        m.insert(k, v);
-    }
-    Ok(m)
+crate::short_fns! {
+    fn drain_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<(), A::Error> => { while seq.next_element::<IgnoredAny>()?.is_some() {} Ok(()) };
+    fn drain_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<(), A::Error> => { while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {} Ok(()) };
+    fn collect_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<Map<String, Value>, A::Error> => { let mut m = Map::new(); while let Some((k, v)) = map.next_entry::<String, Value>()? { m.insert(k, v); } Ok(m) };
 }
 
 macro_rules! ignore_visits {
@@ -347,11 +263,9 @@ any_deser!(IsArray, ignore(IsArray(false); map, bool, i64, u64, f64, str, unit);
     seq(seq) => { drain_seq(seq)?; Ok(IsArray(true)) }
 );
 
-#[derive(Default)]
-struct RawSections<'a> {
-    images: Option<Vec<&'a RawValue>>,
-    categories: Option<Value>,
-    annotations: Vec<&'a RawValue>,
+crate::pub_structs! {
+    #[derive(Default)]
+    struct RawSections<'a> { images: Option<Vec<&'a RawValue>>, categories: Option<Value>, annotations: Vec<&'a RawValue>, }
 }
 any_deser!(RawSections<'de>, ignore(RawSections::default(); seq, bool, i64, u64, f64, str, unit);
     map(map) => {
@@ -373,9 +287,7 @@ struct TopSeed {
 }
 impl<'de> DeserializeSeed<'de> for TopSeed {
     type Value = Sections;
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Sections, D::Error> {
-        d.deserialize_any(self)
-    }
+    crate::short_fns!(fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Sections, D::Error> => d.deserialize_any(self););
 }
 impl<'de> Visitor<'de> for TopSeed {
     type Value = Sections;
@@ -493,38 +405,18 @@ any_deser!(ParsedScore, ignore(ParsedScore::Missing;);
     map(m) => { drain_map(m)?; Ok(ParsedScore::Invalid("object".into())) }
 );
 
-enum BboxElem {
-    Int(i64),
-    Uint(u64),
-    Float(f64),
-    Other(Value),
+crate::pub_enums! {
+    enum BboxElem { Int(i64), Uint(u64), Float(f64), Other(Value), }
 }
 
 impl BboxElem {
-    #[inline]
-    fn as_f64(&self) -> Option<f64> {
-        match *self {
-            BboxElem::Int(n) => Some(n as f64),
-            BboxElem::Uint(n) => Some(n as f64),
-            BboxElem::Float(f) => Some(f),
-            BboxElem::Other(_) => None,
-        }
-    }
-
-    fn into_value(self) -> Value {
-        match self {
-            BboxElem::Int(n) => Value::Number(n.into()),
-            BboxElem::Uint(n) => Value::Number(n.into()),
-            BboxElem::Float(f) => f64_to_value(f),
-            BboxElem::Other(v) => v,
-        }
+    crate::short_fns! {
+        #[inline] fn as_f64(&self) -> Option<f64> => { match *self { BboxElem::Int(n) => Some(n as f64), BboxElem::Uint(n) => Some(n as f64), BboxElem::Float(f) => Some(f), BboxElem::Other(_) => None, } };
+        fn into_value(self) -> Value => { match self { BboxElem::Int(n) => Value::Number(n.into()), BboxElem::Uint(n) => Value::Number(n.into()), BboxElem::Float(f) => f64_to_value(f), BboxElem::Other(v) => v, } };
     }
 }
 
-#[inline]
-fn f64_to_value(f: f64) -> Value {
-    Number::from_f64(f).map_or(Value::Null, Value::Number)
-}
+crate::short_fns!(#[inline] fn f64_to_value(f: f64) -> Value => Number::from_f64(f).map_or(Value::Null, Value::Number););
 
 any_deser!(BboxElem, ignore(BboxElem::Other(Value::Null););
     i64(v) => BboxElem::Int(v);

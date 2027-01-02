@@ -74,37 +74,10 @@ impl OmniRlTrainConfig {
         }
     }
 
-    /// Short, matched rollouts with an imitation anchor for discrete policies. Pair with
-    /// [`super::OmniActorCriticConfig::ranked_for_model`] and a trained world model.
-    pub fn ranked() -> Self {
-        Self {
-            rank_actions: true,
-            batch_size: 48,
-            imagination_horizon: 2,
-            gamma: 0.95,
-            bc_weight: 0.1,
-            sample: SampleConfig::new(folo_world::OdeSolver::Euler, 1).with_deterministic_init(true),
-            ..Self::sota()
-        }
-    }
-
-    /// Match the ranked preset to the model. Use pairs and no imitation by default
-    /// for continuous controls, where logged actions can be exactly at the bounds.
-    pub fn ranked_for_model(model: &crate::OmniModelConfig) -> Self {
-        let mut cfg = Self::ranked();
-        if matches!(model.action, folo_world::WorldActionConfig::Continuous { .. }) {
-            cfg.bc_weight = 0.0;
-        }
-        cfg
-    }
-
-    pub(crate) fn action_group_size(&self, space: &folo_data::world::ActionSpace) -> usize {
-        use folo_data::world::ActionSpace;
-        match space {
-            _ if !self.rank_actions => 1,
-            ActionSpace::Continuous { .. } => 2,
-            ActionSpace::Discrete { names } => names.len().min(3),
-        }
+    crate::short_fns! {
+        pub fn ranked() -> Self => { Self { rank_actions: true, batch_size: 48, imagination_horizon: 2, gamma: 0.95, bc_weight: 0.1, sample: SampleConfig::new(folo_world::OdeSolver::Euler, 1).with_deterministic_init(true), ..Self::sota() } } => "Short, matched rollouts with an imitation anchor for discrete policies. Pair with\n[`super::OmniActorCriticConfig::ranked_for_model`] and a trained world model.";
+        pub fn ranked_for_model(model: &crate::OmniModelConfig) -> Self => { let mut cfg = Self::ranked(); if matches!(model.action, folo_world::WorldActionConfig::Continuous { .. }) { cfg.bc_weight = 0.0; } cfg } => "Match the ranked preset to the model. Use pairs and no imitation by default\nfor continuous controls, where logged actions can be exactly at the bounds.";
+        pub(crate) fn action_group_size(&self, space: &folo_data::world::ActionSpace) -> usize => { use folo_data::world::ActionSpace; match space { _ if !self.rank_actions => 1, ActionSpace::Continuous { .. } => 2, ActionSpace::Discrete { names } => names.len().min(3), } };
     }
 
     builder_setters! {
@@ -128,31 +101,11 @@ impl OmniRlTrainConfig {
         with_device(device: Device) => "Set execution device (`Device::Cpu` or GPU).";
     }
 
-    /// Set `(gamma, lambda)` for survival-weighted TD(λ) returns.
-    pub fn with_td_lambda(mut self, gamma: f32, lambda: f32) -> Self {
-        (self.gamma, self.lambda) = (gamma, lambda);
-        self
-    }
-
-    /// Set Actor and Critic AdamW learning rates.
-    pub fn with_lrs(mut self, actor_lr: f64, critic_lr: f64) -> Self {
-        (self.actor_lr, self.critic_lr) = (actor_lr, critic_lr);
-        self
-    }
-
-    /// Configure PPO multi-epoch reuse (`epochs >= 1`) and clip range (`clip_eps in [0.0, 1.0)`).
-    pub fn with_ppo(mut self, epochs: usize, clip_eps: f32) -> Self {
-        (self.ppo_epochs, self.ppo_clip_eps) = (epochs, clip_eps);
-        self
-    }
-
-    /// Enable periodic MPC-to-policy expert distillation with loss `weight`, cadence `every`, and
-    /// planner configuration `planner`.
-    pub fn with_mpc_distill(mut self, weight: f32, every: usize, planner: OmniPlannerConfig) -> Self {
-        self.mpc_distill_weight = weight;
-        self.mpc_distill_every = every;
-        self.mpc_distill_planner = Some(planner);
-        self
+    crate::short_fns! {
+        pub fn with_td_lambda(mut self, gamma: f32, lambda: f32) -> Self => { (self.gamma, self.lambda) = (gamma, lambda); self } => "Set `(gamma, lambda)` for survival-weighted TD(λ) returns.";
+        pub fn with_lrs(mut self, actor_lr: f64, critic_lr: f64) -> Self => { (self.actor_lr, self.critic_lr) = (actor_lr, critic_lr); self } => "Set Actor and Critic AdamW learning rates.";
+        pub fn with_ppo(mut self, epochs: usize, clip_eps: f32) -> Self => { (self.ppo_epochs, self.ppo_clip_eps) = (epochs, clip_eps); self } => "Configure PPO multi-epoch reuse (`epochs >= 1`) and clip range (`clip_eps in [0.0, 1.0)`).";
+        pub fn with_mpc_distill(mut self, weight: f32, every: usize, planner: OmniPlannerConfig) -> Self => { self.mpc_distill_weight = weight; self.mpc_distill_every = every; self.mpc_distill_planner = Some(planner); self } => "Enable periodic MPC-to-policy expert distillation with loss `weight`, cadence `every`, and\nplanner configuration `planner`.";
     }
 
     /// Validate all training hyperparameters.

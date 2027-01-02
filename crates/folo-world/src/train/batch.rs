@@ -11,15 +11,9 @@ use crate::config::{WorldActionConfig, WorldModelConfig};
 use crate::error::Result;
 use crate::model::{WorldModel, match_dtype};
 
-/// Build a 1D `U32` batch-row index tensor on `device`.
-pub(super) fn lane_indices_tensor(lanes: &[u32], device: Device) -> Result<Tensor> {
-    to_device_if_needed(Tensor::from_slice(lanes, [lanes.len()])?, device)
-}
-
-/// Gather batch rows `lanes` from `tensor` on `device`.
-pub(super) fn select_rows(tensor: &Tensor, lanes: &[u32], device: Device) -> Result<Tensor> {
-    let idx = lane_indices_tensor(lanes, device)?;
-    Ok(tensor.index_select(0, &idx)?)
+crate::short_fns! {
+    pub(super) fn lane_indices_tensor(lanes: &[u32], device: Device) -> Result<Tensor> => to_device_if_needed(Tensor::from_slice(lanes, [lanes.len()])?, device) => "Build a 1D `U32` batch-row index tensor on `device`.";
+    pub(super) fn select_rows(tensor: &Tensor, lanes: &[u32], device: Device) -> Result<Tensor> => { let idx = lane_indices_tensor(lanes, device)?; Ok(tensor.index_select(0, &idx)?) } => "Gather batch rows `lanes` from `tensor` on `device`.";
 }
 
 /// Detached 1-step `t = 0` Euler self-forcing prediction `x1_hat = z0 + v_theta(z0, ctx, 0, 0, act[, h])`,
@@ -96,37 +90,19 @@ pub(super) fn run_selected_self_forcing_step<W: WorldModel + ?Sized>(
     if all_selected { Ok(x_self) } else { merge_selected_lanes(gt_frame, x_self, selected_lanes, b, device) }
 }
 
-/// Merge `updates` (for batch rows `lanes`) into `base` (of batch size `b`) via a single
-/// `cat + index_select` without `0 * Inf/NaN` arithmetic.
-pub(super) fn merge_selected_lanes(
-    base: Tensor,
-    updates: Tensor,
-    lanes: &[u32],
-    b: usize,
-    device: Device,
-) -> Result<Tensor> {
-    let mut merge: Vec<u32> = (0..b as u32).collect();
-    for (pos, &lane) in lanes.iter().enumerate() {
-        merge[lane as usize] = (b + pos) as u32;
-    }
-    select_rows(&Tensor::cat(&[base, updates], 0)?, &merge, device)
-}
+crate::short_fns!(pub(super) fn merge_selected_lanes( base: Tensor, updates: Tensor, lanes: &[u32], b: usize, device: Device, ) -> Result<Tensor> => { let mut merge: Vec<u32> = (0..b as u32).collect(); for (pos, &lane) in lanes.iter().enumerate() { merge[lane as usize] = (b + pos) as u32; } select_rows(&Tensor::cat(&[base, updates], 0)?, &merge, device) } => "Merge `updates` (for batch rows `lanes`) into `base` (of batch size `b`) via a single\n`cat + index_select` without `0 * Inf/NaN` arithmetic.";);
 
 /// Unpacked `(x1, context, action, reward, done)` tensors for one training microbatch.
 pub(super) type UnpackedBatch = (Tensor, Tensor, Tensor, Option<Tensor>, Option<Tensor>);
 
-/// Preceding-step context/action inputs and per-sample eligibility masks for `K`-step Self-Forcing
-/// (`1 <= K <= context_len`).
-pub struct SelfForcingChain {
-    /// Initial context `[B, C_z * L, H, W]` at the start of the `K`-step chain (`K = actions.len()`).
-    pub init_ctx: Tensor,
-    /// Action history tensor `[B, L]` / `[B, L, dim + 1]` for each autoregressive step `0..K`.
-    pub actions: Vec<Tensor>,
-    /// Per-sample eligibility weights `[B]` for each step `0..K` (`1.0` = valid non-boundary step).
-    pub masks: Vec<Vec<f32>>,
-    /// Per-step lane indices (`0..B`) where transition `start_off + k + L - 1` ended an episode
-    /// (`dones != 0`), so the sliding context resets to `RepeatFirst(gt_frame)` for subsequent steps.
-    pub reset_lanes: Vec<Vec<u32>>,
+crate::pub_structs! {
+    #[doc = "Preceding-step context/action inputs and per-sample eligibility masks for `K`-step Self-Forcing\n(`1 <= K <= context_len`)."]
+    pub struct SelfForcingChain {
+        pub init_ctx: Tensor => "Initial context `[B, C_z * L, H, W]` at the start of the `K`-step chain (`K = actions.len()`).",
+        pub actions: Vec<Tensor> => "Action history tensor `[B, L]` / `[B, L, dim + 1]` for each autoregressive step `0..K`.",
+        pub masks: Vec<Vec<f32>> => "Per-sample eligibility weights `[B]` for each step `0..K` (`1.0` = valid non-boundary step).",
+        pub reset_lanes: Vec<Vec<u32>> => "Per-step lane indices (`0..B`) where transition `start_off + k + L - 1` ended an episode\n(`dones != 0`), so the sliding context resets to `RepeatFirst(gt_frame)` for subsequent steps.",
+    }
 }
 
 /// Unpack a single target transition `(x1, ctx, act, rew, done)` at `offset` from `batch`,
@@ -287,22 +263,15 @@ pub(super) fn apply_self_forcing<W: WorldModel + ?Sized>(
     Ok(cur_ctx)
 }
 
-/// Common tensor packing for a validated sequence batch, at any target offset.
-pub struct TrainingWindow<'a> {
-    batch: &'a SequenceBatch,
-    action: &'a WorldActionConfig,
-    len: usize,
-    device: Device,
+crate::pub_structs! {
+    /// Common tensor packing for a validated sequence batch, at any target offset.
+    pub struct TrainingWindow<'a> { batch: &'a SequenceBatch, action: &'a WorldActionConfig, len: usize, device: Device, }
 }
 
 impl<'a> TrainingWindow<'a> {
-    /// Borrow a batch after the trainer has checked its shape and frame storage.
-    pub fn new(batch: &'a SequenceBatch, action: &'a WorldActionConfig, len: usize, device: Device) -> Self {
-        Self { batch, action, len, device }
-    }
-
-    fn place(&self, t: Tensor) -> CoreResult<Tensor> {
-        if self.device.is_cpu() { Ok(t) } else { t.to_device(self.device) }
+    crate::short_fns! {
+        pub fn new(batch: &'a SequenceBatch, action: &'a WorldActionConfig, len: usize, device: Device) -> Self => { Self { batch, action, len, device } } => "Borrow a batch after the trainer has checked its shape and frame storage.";
+        fn place(&self, t: Tensor) -> CoreResult<Tensor> => { if self.device.is_cpu() { Ok(t) } else { t.to_device(self.device) } };
     }
 
     /// First context slot after the most recent episode boundary in each lane.
@@ -322,22 +291,9 @@ impl<'a> TrainingWindow<'a> {
         starts
     }
 
-    /// Append padded context frames to a caller-owned upload buffer.
-    pub fn append_contexts<T: Copy>(&self, frames: &[T], offset: usize, starts: &[usize], out: &mut Vec<T>) {
-        let [_, t, c, h, w] = self.batch.shape;
-        let frame = c * h * w;
-        for (bi, &start) in starts.iter().enumerate() {
-            let base = (bi * t + offset) * frame;
-            push_context_with(frames, base, start, frame, self.len * frame, |src| out.extend_from_slice(src));
-        }
-    }
-
-    /// Pack the initial context of a self-forcing chain from floating-point frames.
-    pub fn float_context(&self, offset: usize, starts: &[usize]) -> CoreResult<Tensor> {
-        let [b, _, c, h, w] = self.batch.shape;
-        let mut data = Vec::with_capacity(b * self.len * c * h * w);
-        self.append_contexts(&self.batch.frames, offset, starts, &mut data);
-        self.place(Tensor::from_vec(data, [b, c * self.len, h, w])?)
+    crate::short_fns! {
+        pub fn append_contexts<T: Copy>(&self, frames: &[T], offset: usize, starts: &[usize], out: &mut Vec<T>) => { let [_, t, c, h, w] = self.batch.shape; let frame = c * h * w; for (bi, &start) in starts.iter().enumerate() { let base = (bi * t + offset) * frame; push_context_with(frames, base, start, frame, self.len * frame, |src| out.extend_from_slice(src)); } } => "Append padded context frames to a caller-owned upload buffer.";
+        pub fn float_context(&self, offset: usize, starts: &[usize]) -> CoreResult<Tensor> => { let [b, _, c, h, w] = self.batch.shape; let mut data = Vec::with_capacity(b * self.len * c * h * w); self.append_contexts(&self.batch.frames, offset, starts, &mut data); self.place(Tensor::from_vec(data, [b, c * self.len, h, w])?) } => "Pack the initial context of a self-forcing chain from floating-point frames.";
     }
 
     /// Pack context and next-frame tensors with the trainer's frame conversion.
@@ -495,26 +451,7 @@ impl<'a> TrainingWindow<'a> {
     }
 }
 
-/// Repeat the first frame of the current episode for context slots before its start.
-fn push_context_with<T>(
-    frames: &[T],
-    base: usize,
-    ep_start: usize,
-    frame_elems: usize,
-    ctx_elems: usize,
-    mut push: impl FnMut(&[T]),
-) {
-    if ep_start == 0 {
-        push(&frames[base..base + ctx_elems]);
-    } else {
-        let first_off = base + ep_start * frame_elems;
-        let first_frame = &frames[first_off..first_off + frame_elems];
-        for _ in 0..ep_start {
-            push(first_frame);
-        }
-        push(&frames[first_off..base + ctx_elems]);
-    }
-}
+crate::short_fns!(fn push_context_with<T>( frames: &[T], base: usize, ep_start: usize, frame_elems: usize, ctx_elems: usize, mut push: impl FnMut(&[T]), ) => { if ep_start == 0 { push(&frames[base..base + ctx_elems]); } else { let first_off = base + ep_start * frame_elems; let first_frame = &frames[first_off..first_off + frame_elems]; for _ in 0..ep_start { push(first_frame); } push(&frames[first_off..base + ctx_elems]); } } => "Repeat the first frame of the current episode for context slots before its start.";);
 
 #[cfg(test)]
 mod tests {
@@ -527,9 +464,7 @@ mod tests {
     use folo_core::is_grad_enabled;
     use folo_nn::Module;
 
-    fn cfg_of(size: u32, l: usize, act: WorldActionConfig) -> WorldModelConfig {
-        WorldModelConfig::new(WorldScale::TinyTest, [size, size], l, act)
-    }
+    crate::short_fns!(fn cfg_of(size: u32, l: usize, act: WorldActionConfig) -> WorldModelConfig => WorldModelConfig::new(WorldScale::TinyTest, [size, size], l, act););
 
     #[test]
     fn unpack_batch_masks_padded_step_mask_and_two_step_sf_and_latent_unclamped() {

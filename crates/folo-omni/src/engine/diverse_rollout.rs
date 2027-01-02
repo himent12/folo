@@ -73,12 +73,7 @@ impl DiverseFutureConfig {
         with_decode_frames(decode_frames: bool) => "Toggle RGB frame decoding (`decode_frames`).";
     }
 
-    /// Validate that `num_futures` and `horizon` lie in `1..=64`.
-    pub fn validate(&self) -> Result<()> {
-        check_range_usize("DiverseFutureConfig", "num_futures", self.num_futures, 1, 64)?;
-        check_range_usize("DiverseFutureConfig", "horizon", self.horizon, 1, 64)?;
-        Ok(())
-    }
+    crate::short_fns!(pub fn validate(&self) -> Result<()> => { check_range_usize("DiverseFutureConfig", "num_futures", self.num_futures, 1, 64)?; check_range_usize("DiverseFutureConfig", "horizon", self.horizon, 1, 64)?; Ok(()) } => "Validate that `num_futures` and `horizon` lie in `1..=64`.";);
 }
 
 folo_data::data_structs! {
@@ -102,28 +97,10 @@ folo_data::data_structs! {
     }
 }
 
-#[inline]
-fn dot_f64(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(&x, &y)| x * y).sum()
-}
-
-#[inline]
-fn norm_f64(a: &[f64]) -> f64 {
-    a.iter().map(|&x| x * x).sum::<f64>().sqrt()
-}
-
-/// Apply two-pass Modified Gram-Schmidt (DGKS re-orthogonalization) to `v` against the first
-/// `count` orthonormal rows stored densely in `q_buf` (`row * d .. (row + 1) * d`).
-fn mgs_project_out(v: &mut [f64], q_buf: &[f64], count: usize, d: usize) {
-    for _pass in 0..2 {
-        for prev in 0..count {
-            let q = &q_buf[prev * d..(prev + 1) * d];
-            let dot = dot_f64(v, q);
-            for (vi, &qi) in v.iter_mut().zip(q) {
-                *vi -= dot * qi;
-            }
-        }
-    }
+crate::short_fns! {
+    #[inline] fn dot_f64(a: &[f64], b: &[f64]) -> f64 => a.iter().zip(b).map(|(&x, &y)| x * y).sum();
+    #[inline] fn norm_f64(a: &[f64]) -> f64 => a.iter().map(|&x| x * x).sum::<f64>().sqrt();
+    fn mgs_project_out(v: &mut [f64], q_buf: &[f64], count: usize, d: usize) => { for _pass in 0..2 { for prev in 0..count { let q = &q_buf[prev * d..(prev + 1) * d]; let dot = dot_f64(v, q); for (vi, &qi) in v.iter_mut().zip(q) { *vi -= dot * qi; } } } } => "Apply two-pass Modified Gram-Schmidt (DGKS re-orthogonalization) to `v` against the first\n`count` orthonormal rows stored densely in `q_buf` (`row * d .. (row + 1) * d`).";
 }
 
 /// Deterministic fallback finding the standard basis vector `e_idx` with the largest residual
@@ -150,18 +127,7 @@ fn fallback_orthogonal_unit(v: &mut [f64], q_buf: &[f64], count: usize, d: usize
     }
 }
 
-/// Draw a Gaussian vector of length `d` into `draw_f32` and promote it to `dst_f64`, returning its
-/// exact `f64` L2 norm.
-fn draw_gaussian_f64(draw_f32: &mut [f32], dst_f64: &mut [f64], rng: &mut Rng) -> f64 {
-    rng.fill_normal(draw_f32, 0.0, 1.0);
-    let mut sum_sq = 0.0f64;
-    for (dst, &src) in dst_f64.iter_mut().zip(draw_f32.iter()) {
-        let val = f64::from(src);
-        *dst = val;
-        sum_sq += val * val;
-    }
-    sum_sq.sqrt()
-}
+crate::short_fns!(fn draw_gaussian_f64(draw_f32: &mut [f32], dst_f64: &mut [f64], rng: &mut Rng) -> f64 => { rng.fill_normal(draw_f32, 0.0, 1.0); let mut sum_sq = 0.0f64; for (dst, &src) in dst_f64.iter_mut().zip(draw_f32.iter()) { let val = f64::from(src); *dst = val; sum_sq += val * val; } sum_sq.sqrt() } => "Draw a Gaussian vector of length `d` into `draw_f32` and promote it to `dst_f64`, returning its\nexact `f64` L2 norm.";);
 
 /// Generate `k` rows of length `d` using blockwise orthogonalized Gaussian sampling in `f32`,
 /// preserving each row's exact Gaussian L2 norm `||g_i||_2` so every row keeps exact marginal
@@ -695,20 +661,7 @@ mod tests {
         compute_mean_pairwise_l2, sample_diverse_noise,
     };
 
-    #[test]
-    fn config_defaults_and_serde_roundtrip() {
-        let cfg = DiverseFutureConfig::default();
-        assert_eq!(
-            (cfg.num_futures, cfg.horizon, cfg.strategy, cfg.seed, cfg.decode_frames),
-            (4, 1, DiverseNoiseStrategy::AntitheticOrthogonal, 0, false)
-        );
-        cfg.validate().unwrap();
-        let json = serde_json::to_string(&cfg).unwrap();
-        assert!(
-            json.contains("\"antithetic_orthogonal\"")
-                && serde_json::from_str::<DiverseFutureConfig>(&json).unwrap() == cfg
-        );
-    }
+    crate::short_fns!(#[test] fn config_defaults_and_serde_roundtrip() => { let cfg = DiverseFutureConfig::default(); assert_eq!( (cfg.num_futures, cfg.horizon, cfg.strategy, cfg.seed, cfg.decode_frames), (4, 1, DiverseNoiseStrategy::AntitheticOrthogonal, 0, false) ); cfg.validate().unwrap(); let json = serde_json::to_string(&cfg).unwrap(); assert!( json.contains("\"antithetic_orthogonal\"") && serde_json::from_str::<DiverseFutureConfig>(&json).unwrap() == cfg ); };);
 
     #[test]
     fn metric_helpers_handle_single_branch_nonfinite_overflow_and_geometry() {
@@ -731,20 +684,5 @@ mod tests {
         assert!((compute_box_centroid_dispersion(&[&d0[..], &d1[..]]) - 5.0).abs() < 1e-5);
     }
 
-    #[test]
-    fn sample_diverse_noise_rejects_zero_dims_and_non_float_dtype() {
-        let mut rng = Rng::seed(1);
-        for (k, c, h, w, dt) in [
-            (0, 3, 4, 4, DType::F32),
-            (2, 0, 4, 4, DType::F32),
-            (2, 3, 0, 4, DType::F32),
-            (2, 3, 4, 0, DType::F32),
-            (2, 3, 4, 4, DType::U32),
-        ] {
-            assert!(
-                sample_diverse_noise(k, c, h, w, DiverseNoiseStrategy::Orthogonal, &mut rng, Device::Cpu, dt)
-                    .is_err()
-            );
-        }
-    }
+    crate::short_fns!(#[test] fn sample_diverse_noise_rejects_zero_dims_and_non_float_dtype() => { let mut rng = Rng::seed(1); for (k, c, h, w, dt) in [ (0, 3, 4, 4, DType::F32), (2, 0, 4, 4, DType::F32), (2, 3, 0, 4, DType::F32), (2, 3, 4, 0, DType::F32), (2, 3, 4, 4, DType::U32), ] { assert!( sample_diverse_noise(k, c, h, w, DiverseNoiseStrategy::Orthogonal, &mut rng, Device::Cpu, dt) .is_err() ); } };);
 }

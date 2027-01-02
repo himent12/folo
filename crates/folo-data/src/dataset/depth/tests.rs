@@ -4,20 +4,10 @@ use super::*;
 use crate::test_util::{assert_err_contains, write_file, write_png};
 use folo_test_support::TestDir;
 
-fn map(width: u32, height: u32, f: impl Fn(u32, u32) -> f32) -> DepthMap {
-    let f = &f;
-    let data = (0..height).flat_map(|y| (0..width).map(move |x| f(x, y))).collect();
-    DepthMap::new(width, height, data).unwrap()
-}
-
-fn png_of(raw: &[u8], w: u32, h: u32, color: ExtendedColorType) -> Vec<u8> {
-    let mut out = Vec::new();
-    png::PngEncoder::new(&mut out).write_image(raw, w, h, color).unwrap();
-    out
-}
-
-fn small(images: usize) -> SyntheticDepthConfig {
-    SyntheticDepthConfig { images, width: 64, height: 48, seed: 3, ..Default::default() }
+crate::short_fns! {
+    fn map(width: u32, height: u32, f: impl Fn(u32, u32) -> f32) -> DepthMap => { let f = &f; let data = (0..height).flat_map(|y| (0..width).map(move |x| f(x, y))).collect(); DepthMap::new(width, height, data).unwrap() };
+    fn png_of(raw: &[u8], w: u32, h: u32, color: ExtendedColorType) -> Vec<u8> => { let mut out = Vec::new(); png::PngEncoder::new(&mut out).write_image(raw, w, h, color).unwrap(); out };
+    fn small(images: usize) -> SyntheticDepthConfig => { SyntheticDepthConfig { images, width: 64, height: 48, seed: 3, ..Default::default() } };
 }
 
 #[test]

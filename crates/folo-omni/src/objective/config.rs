@@ -6,16 +6,7 @@ use folo_world::FlowObjectiveConfig;
 
 use crate::error::{OmniError, Result, check_fields, check_nonneg_f32, ensure_omni};
 
-fn default_omni_loss_cfg() -> LossConfig {
-    let mut lc = LossConfig::default();
-    lc.tal.eps_free = true;
-    lc.tal.nwd_weight = 0.5;
-    lc.nwd_weight = 0.5;
-    lc.box_loss = BoxLossKind::Rpiou;
-    lc.box_gain = FOLO2_RPIOU_BOX_GAIN;
-    lc.dfl_ot_weight = DEFAULT_DFL_OT_WEIGHT;
-    lc
-}
+crate::short_fns!(fn default_omni_loss_cfg() -> LossConfig => { let mut lc = LossConfig::default(); lc.tal.eps_free = true; lc.tal.nwd_weight = 0.5; lc.nwd_weight = 0.5; lc.box_loss = BoxLossKind::Rpiou; lc.box_gain = FOLO2_RPIOU_BOX_GAIN; lc.dfl_ot_weight = DEFAULT_DFL_OT_WEIGHT; lc };);
 
 folo_data::data_structs! {
     /// Hyperparameters for [`super::OmniObjective`]: Rectified Flow world dynamics, Object-Aware spatial flow weighting, multi-scale Laplacian pyramid detail loss, Straight-Flow rectification, Vision → World soft gradient scaling, detection, JEPA future feature/detection, and temporal occlusion recovery.

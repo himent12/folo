@@ -36,14 +36,7 @@ const POSITION: [u8; 64] = {
 pub(super) struct Block(pub [i16; 64]);
 
 impl Block {
-    /// Puts a table's 64 zigzag bytes in block order.
-    pub(super) fn from_zigzag(steps: &[u8]) -> Self {
-        let mut out = Block([0; 64]);
-        for (&step, &at) in steps.iter().zip(&POSITION) {
-            out.0[usize::from(at)] = i16::from(step);
-        }
-        out
-    }
+    crate::short_fns!(pub(super) fn from_zigzag(steps: &[u8]) -> Self => { let mut out = Block([0; 64]); for (&step, &at) in steps.iter().zip(&POSITION) { out.0[usize::from(at)] = i16::from(step); } out } => "Puts a table's 64 zigzag bytes in block order.";);
 }
 
 /// What [`Bits::block`] read.
@@ -77,17 +70,7 @@ pub(super) struct Table {
 }
 
 impl Table {
-    pub(super) fn new() -> Self {
-        Table {
-            look: [0; 1 << LOOK],
-            code: [0; 1 << LOOK],
-            skip: [0; 1 << LOOK],
-            end: [0; 17],
-            offset: [0; 17],
-            symbols: [0; 256],
-            value_bits: 0,
-        }
-    }
+    crate::short_fns!(pub(super) fn new() -> Self => { Table { look: [0; 1 << LOOK], code: [0; 1 << LOOK], skip: [0; 1 << LOOK], end: [0; 17], offset: [0; 17], symbols: [0; 256], value_bits: 0, } };);
 
     /// Fills a new table from the 16 code counts and the symbols that follow them, which `Frame::parse` checked.
     pub(super) fn fill(&mut self, dht: &[u8], dc: bool) {
@@ -165,33 +148,15 @@ impl Table {
     }
 }
 
-#[inline(always)]
-fn entry(bits: u32, advance: u32, value: i32) -> u32 {
-    bits | advance << 8 | (value as u32) << 16
+crate::short_fns! {
+    #[inline(always)] fn entry(bits: u32, advance: u32, value: i32) -> u32 => bits | advance << 8 | (value as u32) << 16;
+    #[inline(always)] fn advance(symbol: u8, dc: bool) -> u32 => { match (symbol >> 4, symbol & 15) { _ if dc => 0, (0..=14, 0) => END, (run, _) => u32::from(run), } } => "Coefficients passed over before a symbol's own. Without a value an AC symbol is a run of 16 zeros (its last one\ncounts as the coefficient) or else ends the block.";
+    #[inline(always)] fn extend(v: i32, bits: u32) -> i32 => { if bits > 0 && v >> (bits - 1) == 0 { v + 1 - (1 << bits) } else { v } } => "The number that `bits` value bits `v` stand for: negative ones start with a 0.";
 }
 
-/// Coefficients passed over before a symbol's own. Without a value an AC symbol is a run of 16 zeros (its last one
-/// counts as the coefficient) or else ends the block.
-#[inline(always)]
-fn advance(symbol: u8, dc: bool) -> u32 {
-    match (symbol >> 4, symbol & 15) {
-        _ if dc => 0,
-        (0..=14, 0) => END,
-        (run, _) => u32::from(run),
-    }
-}
-
-/// The number that `bits` value bits `v` stand for: negative ones start with a 0.
-#[inline(always)]
-fn extend(v: i32, bits: u32) -> i32 {
-    if bits > 0 && v >> (bits - 1) == 0 { v + 1 - (1 << bits) } else { v }
-}
-
-/// Entropy-coded data without its stuffed zero bytes and markers.
-pub(super) struct Stream {
-    data: Vec<u8>,
-    /// End of each restart interval in `data`.
-    pub ends: Vec<usize>,
+crate::pub_structs! {
+    /// Entropy-coded data without its stuffed zero bytes and markers.
+    pub(super) struct Stream { data: Vec<u8>, pub ends: Vec<usize> => "End of each restart interval in `data`.", }
 }
 
 /// Readable bytes after the last interval, so that a refill never needs a shorter load.
@@ -227,19 +192,9 @@ impl Stream {
         Stream { data, ends }
     }
 
-    /// Steps over the `FF` at `from`, already copied to `to`: kept when stuffed, dropped with a restart marker.
-    #[inline(always)]
-    fn pass_ff(src: &[u8], from: usize, to: usize, ends: &mut Vec<usize>) -> (usize, usize) {
-        if src.get(from + 1).is_some_and(|&b| b != 0) {
-            ends.push(to);
-            (from + 2, to)
-        } else {
-            (from + 2, to + 1)
-        }
-    }
-
-    pub(super) fn recycle(self) {
-        crate::buffers::recycle(self.data);
+    crate::short_fns! {
+        #[inline(always)] fn pass_ff(src: &[u8], from: usize, to: usize, ends: &mut Vec<usize>) -> (usize, usize) => { if src.get(from + 1).is_some_and(|&b| b != 0) { ends.push(to); (from + 2, to) } else { (from + 2, to + 1) } } => "Steps over the `FF` at `from`, already copied to `to`: kept when stuffed, dropped with a restart marker.";
+        pub(super) fn recycle(self) => { crate::buffers::recycle(self.data); };
     }
 }
 
@@ -258,42 +213,17 @@ fn ff_mask(block: &[u8; 32]) -> u32 {
     }
 }
 
-/// Reads one restart interval of a [`Stream`], most significant bit first.
-///
-/// `buf` holds the next bits at its top, `held` of them certain. Reading past the interval yields other bits instead
-/// of failing; [`Bits::overrun`] tells, and the caller checks it before it uses what was read.
-pub(super) struct Bits<'a> {
-    data: &'a [u8],
-    at: usize,
-    end: usize,
-    buf: u64,
-    held: u32,
+crate::pub_structs! {
+    #[doc = "Reads one restart interval of a [`Stream`], most significant bit first.\n\n`buf` holds the next bits at its top, `held` of them certain. Reading past the interval yields other bits instead\nof failing; [`Bits::overrun`] tells, and the caller checks it before it uses what was read."]
+    pub(super) struct Bits<'a> { data: &'a [u8], at: usize, end: usize, buf: u64, held: u32, }
 }
 
 impl<'a> Bits<'a> {
-    /// The interval `[start, end)` of `stream`.
-    pub(super) fn new(stream: &'a Stream, start: usize, end: usize) -> Self {
-        Bits { data: &stream.data, at: start, end, buf: 0, held: 0 }
-    }
-
-    /// The rest of the interval that ends at byte `end` of `stream`, from its bit `bit` on.
-    pub(super) fn at_bit(stream: &'a Stream, bit: usize, end: usize) -> Self {
-        let mut bits = Bits::new(stream, bit / 8, end);
-        bits.refill();
-        bits.consume((bit % 8) as u32);
-        bits
-    }
-
-    /// Bits of the stream before the next one.
-    #[inline(always)]
-    pub(super) fn bit(&self) -> usize {
-        self.at * 8 - self.held as usize
-    }
-
-    /// Whether more bits were consumed than the interval holds.
-    #[inline(always)]
-    pub(super) fn overrun(&self) -> bool {
-        self.bit() > self.end * 8
+    crate::short_fns! {
+        pub(super) fn new(stream: &'a Stream, start: usize, end: usize) -> Self => { Bits { data: &stream.data, at: start, end, buf: 0, held: 0 } } => "The interval `[start, end)` of `stream`.";
+        pub(super) fn at_bit(stream: &'a Stream, bit: usize, end: usize) -> Self => { let mut bits = Bits::new(stream, bit / 8, end); bits.refill(); bits.consume((bit % 8) as u32); bits } => "The rest of the interval that ends at byte `end` of `stream`, from its bit `bit` on.";
+        #[inline(always)] pub(super) fn bit(&self) -> usize => self.at * 8 - self.held as usize => "Bits of the stream before the next one.";
+        #[inline(always)] pub(super) fn overrun(&self) -> bool => self.bit() > self.end * 8 => "Whether more bits were consumed than the interval holds.";
     }
 
     /// Fills `buf` up to at least 56 bits.
@@ -307,11 +237,7 @@ impl<'a> Bits<'a> {
         self.held |= 56;
     }
 
-    #[inline(always)]
-    fn consume(&mut self, bits: u32) {
-        self.buf <<= bits;
-        self.held -= bits;
-    }
+    crate::short_fns!(#[inline(always)] fn consume(&mut self, bits: u32) => { self.buf <<= bits; self.held -= bits; };);
 
     /// Reads the next symbol and returns its entry, or `None` when no code matches.
     #[inline(always)]
@@ -329,15 +255,7 @@ impl<'a> Bits<'a> {
         Some(e)
     }
 
-    /// Reads the DC difference that starts a block.
-    #[inline(always)]
-    fn dc(&mut self, table: &Table, pred: &mut i32) -> Option<()> {
-        self.refill();
-        let e = self.symbol(table, true)?;
-        *pred = pred.wrapping_add(e as i32 >> 16);
-        self.refill();
-        Some(())
-    }
+    crate::short_fns!(#[inline(always)] fn dc(&mut self, table: &Table, pred: &mut i32) -> Option<()> => { self.refill(); let e = self.symbol(table, true)?; *pred = pred.wrapping_add(e as i32 >> 16); self.refill(); Some(()) } => "Reads the DC difference that starts a block.";);
 
     /// Reads a block's AC values into the zeroed `out` and its DC value into `pred`, or `None` when the data is corrupt.
     #[inline(never)]

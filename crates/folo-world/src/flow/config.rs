@@ -4,26 +4,14 @@ use crate::error::{
     Result, check_finite_nonneg_f32, check_finite_pos_f32, check_half_open_f32, check_unit_f32,
 };
 
-const fn default_one() -> f32 {
-    1.0
-}
-const fn default_half() -> f32 {
-    0.5
-}
-const fn default_quarter() -> f32 {
-    0.25
-}
-fn is_zero_f32(v: &f32) -> bool {
-    *v == 0.0
-}
-fn is_default_quarter(v: &f32) -> bool {
-    *v == default_quarter()
-}
-const fn default_max_context_noise() -> f32 {
-    0.7
-}
-const fn default_cfg_drop_prob() -> f32 {
-    0.1
+crate::short_fns! {
+    const fn default_one() -> f32 => 1.0;
+    const fn default_half() -> f32 => 0.5;
+    const fn default_quarter() -> f32 => 0.25;
+    fn is_zero_f32(v: &f32) -> bool => *v == 0.0;
+    fn is_default_quarter(v: &f32) -> bool => *v == default_quarter();
+    const fn default_max_context_noise() -> f32 => 0.7;
+    const fn default_cfg_drop_prob() -> f32 => 0.1;
 }
 
 folo_data::data_structs! {
@@ -60,20 +48,9 @@ folo_data::data_structs! {
 }
 
 impl FlowObjectiveConfig {
-    /// Configure Rectified-Flow Self-Consistency / Shortcut distillation loss parameters.
-    pub fn with_shortcut_consistency(mut self, weight: f32, dt: f32, batch_fraction: f32) -> Self {
-        self.shortcut_consistency_weight = weight;
-        self.shortcut_dt = dt;
-        self.shortcut_batch_fraction = batch_fraction;
-        self
-    }
-
-    /// Configure Split-MeanFlow algebraic interval-splitting consistency loss parameters.
-    pub fn with_meanflow(mut self, weight: f32, batch_fraction: f32, split_ratio: f32) -> Self {
-        self.meanflow_weight = weight;
-        self.meanflow_batch_fraction = batch_fraction;
-        self.meanflow_split_ratio = split_ratio;
-        self
+    crate::short_fns! {
+        pub fn with_shortcut_consistency(mut self, weight: f32, dt: f32, batch_fraction: f32) -> Self => { self.shortcut_consistency_weight = weight; self.shortcut_dt = dt; self.shortcut_batch_fraction = batch_fraction; self } => "Configure Rectified-Flow Self-Consistency / Shortcut distillation loss parameters.";
+        pub fn with_meanflow(mut self, weight: f32, batch_fraction: f32, split_ratio: f32) -> Self => { self.meanflow_weight = weight; self.meanflow_batch_fraction = batch_fraction; self.meanflow_split_ratio = split_ratio; self } => "Configure Split-MeanFlow algebraic interval-splitting consistency loss parameters.";
     }
 
     /// Validate every probability, scale, and weight.

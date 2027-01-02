@@ -69,36 +69,16 @@ crate::data_structs! {
     }
 }
 
-#[derive(Clone, Copy)]
-struct MomentAcc {
-    count: u64,
-    min: f64,
-    max: f64,
-    sum: f64,
-    sq: f64,
+crate::pub_structs! {
+    #[derive(Clone, Copy)]
+    struct MomentAcc { count: u64, min: f64, max: f64, sum: f64, sq: f64, }
 }
 
 impl MomentAcc {
-    fn new() -> Self {
-        Self { count: 0, min: f64::INFINITY, max: f64::NEG_INFINITY, sum: 0.0, sq: 0.0 }
-    }
-
-    fn push(&mut self, v: f64) {
-        self.count += 1;
-        self.min = self.min.min(v);
-        self.max = self.max.max(v);
-        self.sum += v;
-        self.sq += v * v;
-    }
-
-    fn summary(&self) -> (f64, f64, f64, f64) {
-        if self.count == 0 {
-            (0.0, 0.0, 0.0, 0.0)
-        } else {
-            let mean = self.sum / self.count as f64;
-            let var = (self.sq / self.count as f64 - mean * mean).max(0.0);
-            (self.min, mean, var.sqrt(), self.max)
-        }
+    crate::short_fns! {
+        fn new() -> Self => { Self { count: 0, min: f64::INFINITY, max: f64::NEG_INFINITY, sum: 0.0, sq: 0.0 } };
+        fn push(&mut self, v: f64) => { self.count += 1; self.min = self.min.min(v); self.max = self.max.max(v); self.sum += v; self.sq += v * v; };
+        fn summary(&self) -> (f64, f64, f64, f64) => { if self.count == 0 { (0.0, 0.0, 0.0, 0.0) } else { let mean = self.sum / self.count as f64; let var = (self.sq / self.count as f64 - mean * mean).max(0.0); (self.min, mean, var.sqrt(), self.max) } };
     }
 }
 

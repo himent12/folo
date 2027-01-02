@@ -38,11 +38,9 @@ const LATENT_SCALE_MAX: f64 = 20.0;
 /// encoders where `1.0 / std(mu)` would be undefined).
 const LATENT_SCALE_MIN_STD: f64 = 1e-12;
 
-#[derive(Default)]
-struct LatentStats {
-    n: f64,
-    mean: f64,
-    m2: f64,
+crate::pub_structs! {
+    #[derive(Default)]
+    struct LatentStats { n: f64, mean: f64, m2: f64, }
 }
 
 impl LatentStats {
@@ -70,22 +68,10 @@ impl LatentStats {
         true
     }
 
-    fn estimate(&self) -> ScaleEstimate {
-        let std = if self.n > 0.0 { (self.m2 / self.n).sqrt() } else { 0.0 };
-        if !std.is_finite() || std <= LATENT_SCALE_MIN_STD {
-            return ScaleEstimate::Unchanged;
-        }
-        ScaleEstimate::Calibrated((1.0 / std).clamp(LATENT_SCALE_MIN, LATENT_SCALE_MAX) as f32)
-    }
+    crate::short_fns!(fn estimate(&self) -> ScaleEstimate => { let std = if self.n > 0.0 { (self.m2 / self.n).sqrt() } else { 0.0 }; if !std.is_finite() || std <= LATENT_SCALE_MIN_STD { return ScaleEstimate::Unchanged; } ScaleEstimate::Calibrated((1.0 / std).clamp(LATENT_SCALE_MIN, LATENT_SCALE_MAX) as f32) };);
 }
 
-#[test]
-fn calibration_merges_batch_moments_before_rounding_the_scale() {
-    let mut stats = LatentStats::default();
-    assert!(stats.add(&[-0.75, 0.4375]));
-    assert!(stats.add(&[1.986_653_1, 9.934_521e-8]));
-    assert_eq!(stats.estimate(), ScaleEstimate::Calibrated(1.0));
-}
+crate::short_fns!(#[test] fn calibration_merges_batch_moments_before_rounding_the_scale() => { let mut stats = LatentStats::default(); assert!(stats.add(&[-0.75, 0.4375])); assert!(stats.add(&[1.986_653_1, 9.934_521e-8])); assert_eq!(stats.estimate(), ScaleEstimate::Calibrated(1.0)); };);
 
 folo_data::data_structs! {
     /// Per-epoch progress summary emitted by [`WorldVaeTrainer`] when an event callback is registered.
@@ -112,33 +98,21 @@ folo_data::data_structs! {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum ScaleEstimate {
-    Calibrated(f32),
-    Unchanged,
-    Stopped,
+crate::pub_enums! {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum ScaleEstimate { Calibrated(f32), Unchanged, Stopped, }
 }
 
 type VaeEventCallback = Box<dyn FnMut(WorldVaeEpochEvent) + Send>;
 
-/// Deterministic WSD + EMA + AMP trainer for [`WorldVae`].
-pub struct WorldVaeTrainer {
-    cfg: WorldVaeTrainConfig,
-    meta: WorldVaeMeta,
-    model: WorldVae,
-    ema: Option<ModelEma<WorldVae>>,
-    optimizer: AdamW,
-    schedule: LrSchedule,
-    acc: GradAccumulator,
-    scaler: Option<GradScaler>,
-    train_ds: Arc<dyn WorldDataset>,
-    train_cache: Option<WorldRamCache>,
-    train_frames: Vec<(usize, usize)>,
-    val_ds: Option<Arc<dyn WorldDataset>>,
-    rng: Rng,
-    aug_rng: Rng,
-    stop: Option<Arc<AtomicBool>>,
-    on_event: Option<VaeEventCallback>,
+crate::pub_structs! {
+    /// Deterministic WSD + EMA + AMP trainer for [`WorldVae`].
+    pub struct WorldVaeTrainer {
+        cfg: WorldVaeTrainConfig, meta: WorldVaeMeta, model: WorldVae, ema: Option<ModelEma<WorldVae>>, optimizer: AdamW, schedule: LrSchedule,
+        acc: GradAccumulator, scaler: Option<GradScaler>, train_ds: Arc<dyn WorldDataset>, train_cache: Option<WorldRamCache>,
+        train_frames: Vec<(usize, usize)>, val_ds: Option<Arc<dyn WorldDataset>>, rng: Rng, aug_rng: Rng, stop: Option<Arc<AtomicBool>>,
+        on_event: Option<VaeEventCallback>,
+    }
 }
 
 impl WorldVaeTrainer {
@@ -204,16 +178,9 @@ impl WorldVaeTrainer {
         })
     }
 
-    /// Attach a cooperative cancellation flag checked before each batch and epoch.
-    pub fn with_stop_flag(mut self, stop: Arc<AtomicBool>) -> Self {
-        self.stop = Some(stop);
-        self
-    }
-
-    /// Register a callback invoked once after each completed epoch with its loss, PSNR, and duration.
-    pub fn with_event_callback(mut self, f: impl FnMut(WorldVaeEpochEvent) + Send + 'static) -> Self {
-        self.on_event = Some(Box::new(f));
-        self
+    crate::short_fns! {
+        pub fn with_stop_flag(mut self, stop: Arc<AtomicBool>) -> Self => { self.stop = Some(stop); self } => "Attach a cooperative cancellation flag checked before each batch and epoch.";
+        pub fn with_event_callback(mut self, f: impl FnMut(WorldVaeEpochEvent) + Send + 'static) -> Self => { self.on_event = Some(Box::new(f)); self } => "Register a callback invoked once after each completed epoch with its loss, PSNR, and duration.";
     }
 
     folo_data::pub_accessors! {
@@ -222,26 +189,9 @@ impl WorldVaeTrainer {
         ref meta => meta: WorldVaeMeta = "Borrow the trainer's current [`WorldVaeMeta`] (updated when [`Self::calibrate_latent_scale`] runs).";
     }
 
-    /// Consume the trainer and return the EMA model if enabled, otherwise the live model (in eval mode).
-    pub fn into_best_model(self) -> WorldVae {
-        let model = match self.ema {
-            Some(ema) => ema.module().clone_weights().expect("copy VAE EMA weights"),
-            None => self.model,
-        };
-        model.eval();
-        model
-    }
-
-    /// Save `.folo` weights from EMA (if enabled and requested) or the live model.
-    pub fn save_weights(
-        &self,
-        path: impl AsRef<Path>,
-        use_ema: bool,
-        metrics: Option<serde_json::Value>,
-    ) -> Result<()> {
-        let m = if use_ema { self.ema_model().unwrap_or(&self.model) } else { &self.model };
-        let meta = WorldVaeMeta::from_model(m)?;
-        save_world_vae(path, m, &meta, metrics)
+    crate::short_fns! {
+        pub fn into_best_model(self) -> WorldVae => { let model = match self.ema { Some(ema) => ema.module().clone_weights().expect("copy VAE EMA weights"), None => self.model, }; model.eval(); model } => "Consume the trainer and return the EMA model if enabled, otherwise the live model (in eval mode).";
+        pub fn save_weights( &self, path: impl AsRef<Path>, use_ema: bool, metrics: Option<serde_json::Value>, ) -> Result<()> => { let m = if use_ema { self.ema_model().unwrap_or(&self.model) } else { &self.model }; let meta = WorldVaeMeta::from_model(m)?; save_world_vae(path, m, &meta, metrics) } => "Save `.folo` weights from EMA (if enabled and requested) or the live model.";
     }
 
     fn estimate_live_and_ema_scales(&mut self, check_stop: bool) -> Result<(ScaleEstimate, ScaleEstimate)> {
@@ -287,16 +237,7 @@ impl WorldVaeTrainer {
         Ok(scale)
     }
 
-    fn load_train_chunk(&self, chunk_idx: &[usize]) -> Result<Tensor> {
-        let coords: Vec<(usize, usize)> = chunk_idx.iter().map(|&i| self.train_frames[i]).collect();
-        load_frame_batch(
-            self.train_ds.as_ref(),
-            self.train_cache.as_ref(),
-            &coords,
-            self.cfg.image_size,
-            self.cfg.device,
-        )
-    }
+    crate::short_fns!(fn load_train_chunk(&self, chunk_idx: &[usize]) -> Result<Tensor> => { let coords: Vec<(usize, usize)> = chunk_idx.iter().map(|&i| self.train_frames[i]).collect(); load_frame_batch( self.train_ds.as_ref(), self.train_cache.as_ref(), &coords, self.cfg.image_size, self.cfg.device, ) };);
 
     /// Estimate `(1.0 / global_std(mu)).clamp(0.05, 20.0)` over a deterministic shuffled sample of
     /// `self.train_frames` (capped to `cfg.calibrate_max_batches` when `> 0`) in `no_grad`, `F32`.
@@ -602,24 +543,12 @@ impl WorldVaeTrainer {
         Ok([total, mse, kl])
     }
 
-    fn is_stopped(&self) -> bool {
-        is_stop_requested(&self.stop)
-    }
+    crate::short_fns!(fn is_stopped(&self) -> bool => is_stop_requested(&self.stop););
 }
 
-fn with_latent_scale_metric(metrics: Option<serde_json::Value>, scale: f32) -> Option<serde_json::Value> {
-    metrics.map(|mut v| {
-        if let Some(obj) = v.as_object_mut() {
-            obj.insert("latent_scale".into(), serde_json::json!(scale));
-        }
-        v
-    })
-}
-
-fn collect_frame_indices(ds: &dyn WorldDataset) -> Result<Vec<(usize, usize)>> {
-    let coords: Vec<_> = (0..ds.len()).flat_map(|ep| (0..ds.episode_len(ep)).map(move |f| (ep, f))).collect();
-    invalid_if!(coords.is_empty(), "WorldVaeTrainer: dataset contains no frames");
-    Ok(coords)
+crate::short_fns! {
+    fn with_latent_scale_metric(metrics: Option<serde_json::Value>, scale: f32) -> Option<serde_json::Value> => metrics.map(|mut v| { if let Some(obj) = v.as_object_mut() { obj.insert("latent_scale".into(), serde_json::json!(scale)); } v });
+    fn collect_frame_indices(ds: &dyn WorldDataset) -> Result<Vec<(usize, usize)>> => { let coords: Vec<_> = (0..ds.len()).flat_map(|ep| (0..ds.episode_len(ep)).map(move |f| (ep, f))).collect(); invalid_if!(coords.is_empty(), "WorldVaeTrainer: dataset contains no frames"); Ok(coords) };
 }
 
 fn load_frame_batch(

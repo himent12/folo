@@ -14,45 +14,11 @@ use super::{OmniObjective, OmniObjectiveConfig};
 use crate::model::{FoloOmniModel, OmniPerceptionContext};
 use crate::test_util::{max_diff, perturb_zero_inits, tiny_disc_cfg};
 
-fn make_test_model(seed: u64, object_prior: bool, o2o_head: bool) -> FoloOmniModel {
-    let cfg = tiny_disc_cfg(3)
-        .with_object_prior(object_prior)
-        .with_predictive_fusion(true)
-        .with_reward_done(false)
-        .with_o2o_head(o2o_head);
-    let m = FoloOmniModel::new(cfg, &mut Rng::seed(seed)).unwrap();
-    perturb_zero_inits(&m, 0.25, o2o_head, &mut Rng::seed(seed ^ 0x1357));
-    m
-}
-
-fn make_box(class_id: u32, cx: f32, cy: f32) -> Vec<FrameBox> {
-    vec![FrameBox { class_id, cx, cy, w: 0.25, h: 0.25 }]
-}
-
-fn minimal_sf_cfg(det_loss_weight: f32) -> OmniObjectiveConfig {
-    OmniObjectiveConfig {
-        context_noise_prob: 0.0,
-        cfg_drop_prob: 0.0,
-        det_loss_weight,
-        future_feat_weight: 0.0,
-        future_det_weight: 0.0,
-        temporal_det_weight: 0.0,
-        flow_straightness_weight: 0.25,
-        ..OmniObjectiveConfig::default()
-    }
-}
-
-fn assert_grads_match(model: &FoloOmniModel, ga: &folo_core::Grads, gb: &folo_core::Grads, label: &str) {
-    for (name, p) in model.named_parameters() {
-        match (ga.get(&p), gb.get(&p)) {
-            (Some(a), Some(b)) => {
-                let d = max_diff(a, b);
-                assert!(d < 1e-5, "{label}: grad `{name}` drifted by {d}");
-            }
-            (None, None) => {}
-            _ => panic!("{label}: grad presence mismatch for `{name}`"),
-        }
-    }
+crate::short_fns! {
+    fn make_test_model(seed: u64, object_prior: bool, o2o_head: bool) -> FoloOmniModel => { let cfg = tiny_disc_cfg(3) .with_object_prior(object_prior) .with_predictive_fusion(true) .with_reward_done(false) .with_o2o_head(o2o_head); let m = FoloOmniModel::new(cfg, &mut Rng::seed(seed)).unwrap(); perturb_zero_inits(&m, 0.25, o2o_head, &mut Rng::seed(seed ^ 0x1357)); m };
+    fn make_box(class_id: u32, cx: f32, cy: f32) -> Vec<FrameBox> => vec![FrameBox { class_id, cx, cy, w: 0.25, h: 0.25 }];
+    fn minimal_sf_cfg(det_loss_weight: f32) -> OmniObjectiveConfig => { OmniObjectiveConfig { context_noise_prob: 0.0, cfg_drop_prob: 0.0, det_loss_weight, future_feat_weight: 0.0, future_det_weight: 0.0, temporal_det_weight: 0.0, flow_straightness_weight: 0.25, ..OmniObjectiveConfig::default() } };
+    fn assert_grads_match(model: &FoloOmniModel, ga: &folo_core::Grads, gb: &folo_core::Grads, label: &str) => { for (name, p) in model.named_parameters() { match (ga.get(&p), gb.get(&p)) { (Some(a), Some(b)) => { let d = max_diff(a, b); assert!(d < 1e-5, "{label}: grad `{name}` drifted by {d}"); } (None, None) => {} _ => panic!("{label}: grad presence mismatch for `{name}`"), } } };
 }
 
 #[test]

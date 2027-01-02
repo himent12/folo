@@ -57,17 +57,11 @@ crate::data_structs! {
     }
 }
 
-struct VfmBank {
-    dir: PathBuf,
-    meta: VfmMeta,
-    /// SHA-256 of the `meta.json` that `meta` was parsed from.
-    meta_sha256: [u8; 32],
-    #[cfg(any(unix, windows))]
-    file: File,
-    #[cfg(not(any(unix, windows)))]
-    file: std::sync::Mutex<File>,
-    #[cfg(test)]
-    reads: AtomicUsize,
+crate::pub_structs! {
+    struct VfmBank {
+        dir: PathBuf, meta: VfmMeta, meta_sha256: [u8; 32] => "SHA-256 of the `meta.json` that `meta` was parsed from.",
+        #[cfg(any(unix, windows))] file: File, #[cfg(not(any(unix, windows)))] file: std::sync::Mutex<File>, #[cfg(test)] reads: AtomicUsize,
+    }
 }
 
 impl VfmBank {
@@ -130,53 +124,11 @@ impl VfmBank {
         Ok(scale)
     }
 
-    /// SHA-256 of all records, read through the open handle.
-    fn features_sha256(&self) -> Result<[u8; 32]> {
-        let len = self.meta.count as u64 * self.meta.record_bytes as u64;
-        let (mut sha, mut buf, mut at) = (Sha256::new(), vec![0; 1 << 20], 0);
-        while at < len {
-            let part = &mut buf[..(len - at).min(1 << 20) as usize];
-            self.read_exact_at(part, at).map_err(|e| DataError::io(self.dir.join("features.bin"), e))?;
-            sha.update(&*part);
-            at += part.len() as u64;
-        }
-        Ok(sha.finalize().into())
-    }
-
-    #[cfg(unix)]
-    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
-        use std::os::unix::fs::FileExt;
-        self.file.read_exact_at(buf, offset)
-    }
-
-    #[cfg(windows)]
-    fn read_exact_at(&self, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
-        use std::os::windows::fs::FileExt;
-        while !buf.is_empty() {
-            match self.file.seek_read(buf, offset) {
-                Ok(0) => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "unexpected EOF reading VFM record",
-                    ));
-                }
-                Ok(n) => {
-                    buf = &mut buf[n..];
-                    offset += n as u64;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(())
-    }
-
-    #[cfg(not(any(unix, windows)))]
-    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
-        use std::io::{Read, Seek, SeekFrom};
-        let mut f = self.file.lock().unwrap_or_else(|p| p.into_inner());
-        f.seek(SeekFrom::Start(offset))?;
-        f.read_exact(buf)
+    crate::short_fns! {
+        fn features_sha256(&self) -> Result<[u8; 32]> => { let len = self.meta.count as u64 * self.meta.record_bytes as u64; let (mut sha, mut buf, mut at) = (Sha256::new(), vec![0; 1 << 20], 0); while at < len { let part = &mut buf[..(len - at).min(1 << 20) as usize]; self.read_exact_at(part, at).map_err(|e| DataError::io(self.dir.join("features.bin"), e))?; sha.update(&*part); at += part.len() as u64; } Ok(sha.finalize().into()) } => "SHA-256 of all records, read through the open handle.";
+        #[cfg(unix)] fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> => { use std::os::unix::fs::FileExt; self.file.read_exact_at(buf, offset) };
+        #[cfg(windows)] fn read_exact_at(&self, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> => { use std::os::windows::fs::FileExt; while !buf.is_empty() { match self.file.seek_read(buf, offset) { Ok(0) => { return Err(std::io::Error::new( std::io::ErrorKind::UnexpectedEof, "unexpected EOF reading VFM record", )); } Ok(n) => { buf = &mut buf[n..]; offset += n as u64; } Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue, Err(e) => return Err(e), } } Ok(()) };
+        #[cfg(not(any(unix, windows)))] fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> => { use std::io::{Read, Seek, SeekFrom}; let mut f = self.file.lock().unwrap_or_else(|p| p.into_inner()); f.seek(SeekFrom::Start(offset))?; f.read_exact(buf) };
     }
 }
 
@@ -214,41 +166,21 @@ fn validate_meta(meta: &VfmMeta, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Thread-safe random-access reader over one or more `.fvfm` v1 feature bank directories.
-pub struct VfmStore {
-    banks: Vec<VfmBank>,
-    grid_h: usize,
-    grid_w: usize,
-    channels: usize,
-    record_bytes: usize,
-    total_count: usize,
-    /// Normalized entry name -> `Some(loc)` when unique across all indexed entries, or `None` when ambiguous.
-    exact_map: HashMap<String, Option<VfmLoc>>,
-    /// Basename -> `Some(loc)` when unique across all indexed entries, or `None` when ambiguous.
-    basename_map: HashMap<String, Option<VfmLoc>>,
+crate::pub_structs! {
+    /// Thread-safe random-access reader over one or more `.fvfm` v1 feature bank directories.
+    pub struct VfmStore {
+        banks: Vec<VfmBank>, grid_h: usize, grid_w: usize, channels: usize, record_bytes: usize, total_count: usize,
+        exact_map: HashMap<String, Option<VfmLoc>> => "Normalized entry name -> `Some(loc)` when unique across all indexed entries, or `None` when ambiguous.",
+        basename_map: HashMap<String, Option<VfmLoc>> => "Basename -> `Some(loc)` when unique across all indexed entries, or `None` when ambiguous.",
+    }
 }
 
 impl std::fmt::Debug for VfmStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("VfmStore")
-            .field("dirs", &self.dirs())
-            .field("grid_h", &self.grid_h)
-            .field("grid_w", &self.grid_w)
-            .field("channels", &self.channels)
-            .field("total_count", &self.total_count)
-            .finish()
-    }
+    crate::short_fns!(fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result => f.debug_struct("VfmStore") .field("dirs", &self.dirs()) .field("grid_h", &self.grid_h) .field("grid_w", &self.grid_w) .field("channels", &self.channels) .field("total_count", &self.total_count) .finish(););
 }
 
 impl PartialEq for VfmStore {
-    fn eq(&self, other: &Self) -> bool {
-        self.grid_h == other.grid_h
-            && self.grid_w == other.grid_w
-            && self.channels == other.channels
-            && self.total_count == other.total_count
-            && self.banks.len() == other.banks.len()
-            && self.banks.iter().zip(&other.banks).all(|(a, b)| a.dir == b.dir)
-    }
+    crate::short_fns!(fn eq(&self, other: &Self) -> bool => self.grid_h == other.grid_h && self.grid_w == other.grid_w && self.channels == other.channels && self.total_count == other.total_count && self.banks.len() == other.banks.len() && self.banks.iter().zip(&other.banks).all(|(a, b)| a.dir == b.dir););
 }
 
 impl VfmStore {
@@ -289,15 +221,9 @@ impl VfmStore {
         }
     }
 
-    /// Open a single `.fvfm` directory.
-    pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
-        Self::open_dirs(&[dir.as_ref()])
-    }
-
-    /// Open one or more comma-separated `.fvfm` directories.
-    pub fn open_spec(spec: &str) -> Result<Self> {
-        let dirs = Self::parse_spec(spec)?;
-        Self::open_dirs(&dirs)
+    crate::short_fns! {
+        pub fn open(dir: impl AsRef<Path>) -> Result<Self> => Self::open_dirs(&[dir.as_ref()]) => "Open a single `.fvfm` directory.";
+        pub fn open_spec(spec: &str) -> Result<Self> => { let dirs = Self::parse_spec(spec)?; Self::open_dirs(&dirs) } => "Open one or more comma-separated `.fvfm` directories.";
     }
 
     /// Open and validate one or more `.fvfm` directories, requiring identical `(grid_h, grid_w, channels)`.
@@ -356,23 +282,10 @@ impl VfmStore {
         fn banks_meta(&self) -> Vec<&VfmMeta> => self.banks.iter().map(|b| &b.meta).collect() => "Parsed `meta.json` of each opened bank.";
     }
 
-    /// SHA-256 of `meta.json` and of `features.bin` of each bank in open order. They are those of the metadata that was
-    /// parsed and of the file that the records come from, also when other files are in their place by now. This reads
-    /// every `features.bin` completely.
-    pub fn sha256(&self) -> Result<Vec<[[u8; 32]; 2]>> {
-        self.banks.iter().map(|b| Ok([b.meta_sha256, b.features_sha256()?])).collect()
-    }
-
-    /// Look up an image path by exact normalized path, longest matching relative suffix, or unique basename.
-    pub fn lookup_path(&self, path: &Path) -> Option<VfmLoc> {
-        let norm = normalize_slashes(&path.to_string_lossy());
-        self.lookup_normalized(&norm)
-    }
-
-    /// Look up an image filename or relative path string.
-    pub fn lookup_name(&self, name: &str) -> Option<VfmLoc> {
-        let norm = normalize_slashes(name);
-        self.lookup_normalized(&norm)
+    crate::short_fns! {
+        pub fn sha256(&self) -> Result<Vec<[[u8; 32]; 2]>> => self.banks.iter().map(|b| Ok([b.meta_sha256, b.features_sha256()?])).collect() => "SHA-256 of `meta.json` and of `features.bin` of each bank in open order. They are those of the metadata that was\nparsed and of the file that the records come from, also when other files are in their place by now. This reads\nevery `features.bin` completely.";
+        pub fn lookup_path(&self, path: &Path) -> Option<VfmLoc> => { let norm = normalize_slashes(&path.to_string_lossy()); self.lookup_normalized(&norm) } => "Look up an image path by exact normalized path, longest matching relative suffix, or unique basename.";
+        pub fn lookup_name(&self, name: &str) -> Option<VfmLoc> => { let norm = normalize_slashes(name); self.lookup_normalized(&norm) } => "Look up an image filename or relative path string.";
     }
 
     fn lookup_normalized(&self, norm: &str) -> Option<VfmLoc> {
@@ -392,59 +305,17 @@ impl VfmStore {
         basename_of(norm).and_then(|fname| self.basename_map.get(fname).copied().flatten())
     }
 
-    /// Read one raw record (`[f32_le_scale | i8_hwc_payload]`) into `buf` (`buf.len() == self.record_bytes()`),
-    /// returning the validated `scale`.
-    pub fn read_record_raw(&self, loc: VfmLoc, buf: &mut [u8]) -> Result<f32> {
-        let bank = self
-            .banks
-            .get(loc.bank)
-            .ok_or(DataError::OutOfRange { index: loc.bank, len: self.banks.len() })?;
-        bank.read_record_raw(loc.slot, buf)
-    }
-
-    /// Read and dequantize one record into `[grid_h * grid_w * channels]` HWC `f32` values.
-    pub fn read_record_f32(&self, loc: VfmLoc) -> Result<Vec<f32>> {
-        let mut buf = vec![0u8; self.record_bytes];
-        let scale = self.read_record_raw(loc, &mut buf)?;
-        Ok(buf[4..].iter().map(|&b| (b as i8) as f32 * scale).collect())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn total_reads(&self) -> usize {
-        self.banks.iter().map(|b| b.reads.load(Ordering::Relaxed)).sum()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn reset_reads(&self) {
-        for b in &self.banks {
-            b.reads.store(0, Ordering::Relaxed);
-        }
+    crate::short_fns! {
+        pub fn read_record_raw(&self, loc: VfmLoc, buf: &mut [u8]) -> Result<f32> => { let bank = self .banks .get(loc.bank) .ok_or(DataError::OutOfRange { index: loc.bank, len: self.banks.len() })?; bank.read_record_raw(loc.slot, buf) } => "Read one raw record (`[f32_le_scale | i8_hwc_payload]`) into `buf` (`buf.len() == self.record_bytes()`),\nreturning the validated `scale`.";
+        pub fn read_record_f32(&self, loc: VfmLoc) -> Result<Vec<f32>> => { let mut buf = vec![0u8; self.record_bytes]; let scale = self.read_record_raw(loc, &mut buf)?; Ok(buf[4..].iter().map(|&b| (b as i8) as f32 * scale).collect()) } => "Read and dequantize one record into `[grid_h * grid_w * channels]` HWC `f32` values.";
+        #[cfg(test)] pub(crate) fn total_reads(&self) -> usize => self.banks.iter().map(|b| b.reads.load(Ordering::Relaxed)).sum();
+        #[cfg(test)] pub(crate) fn reset_reads(&self) => { for b in &self.banks { b.reads.store(0, Ordering::Relaxed); } };
     }
 }
 
-fn parse_dir_list<'a>(
-    items: impl IntoIterator<Item = &'a str>,
-    spec: &str,
-    kind: &str,
-) -> Result<Vec<PathBuf>> {
-    items
-        .into_iter()
-        .map(|item| {
-            let p = item.trim();
-            ensure_cfg!(!p.is_empty(), "vfm_dir `{spec}` contains an empty entry in its {kind}");
-            Ok(PathBuf::from(p))
-        })
-        .collect()
-}
-
-fn insert_unique_loc(map: &mut HashMap<String, Option<VfmLoc>>, key: String, loc: VfmLoc) {
-    map.entry(key)
-        .and_modify(|existing| {
-            if *existing != Some(loc) {
-                *existing = None;
-            }
-        })
-        .or_insert(Some(loc));
+crate::short_fns! {
+    fn parse_dir_list<'a>( items: impl IntoIterator<Item = &'a str>, spec: &str, kind: &str, ) -> Result<Vec<PathBuf>> => items .into_iter() .map(|item| { let p = item.trim(); ensure_cfg!(!p.is_empty(), "vfm_dir `{spec}` contains an empty entry in its {kind}"); Ok(PathBuf::from(p)) }) .collect();
+    fn insert_unique_loc(map: &mut HashMap<String, Option<VfmLoc>>, key: String, loc: VfmLoc) => { map.entry(key) .and_modify(|existing| { if *existing != Some(loc) { *existing = None; } }) .or_insert(Some(loc)); };
 }
 
 fn normalize_slashes(s: &str) -> String {

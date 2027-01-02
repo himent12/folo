@@ -18,57 +18,39 @@ enum InnerScorer<'a> {
 }
 
 impl<'a> InnerScorer<'a> {
-    fn as_ref(&self) -> &(dyn BranchScorer + 'a) {
-        match self {
-            Self::Owned(s) => s.as_ref(),
-            Self::Borrowed(s) => *s,
-        }
-    }
-
-    fn as_mut(&mut self) -> &mut (dyn BranchScorer + 'a) {
-        match self {
-            Self::Owned(s) => s.as_mut(),
-            Self::Borrowed(s) => *s,
-        }
+    crate::short_fns! {
+        fn as_ref(&self) -> &(dyn BranchScorer + 'a) => { match self { Self::Owned(s) => s.as_ref(), Self::Borrowed(s) => *s, } };
+        fn as_mut(&mut self) -> &mut (dyn BranchScorer + 'a) => { match self { Self::Owned(s) => s.as_mut(), Self::Borrowed(s) => *s, } };
     }
 }
 
-fn checked_terminal_steps(config: &PlannerConfig) -> Result<usize> {
-    config.horizon.checked_mul(config.action_repeat).ok_or_else(|| {
-        WorldError::Invalid(format!(
-            "ValueBootstrappedScorer: horizon ({}) * action_repeat ({}) overflows usize",
-            config.horizon, config.action_repeat
-        ))
-    })
-}
+crate::short_fns!(fn checked_terminal_steps(config: &PlannerConfig) -> Result<usize> => config.horizon.checked_mul(config.action_repeat).ok_or_else(|| { WorldError::Invalid(format!( "ValueBootstrappedScorer: horizon ({}) * action_repeat ({}) overflows usize", config.horizon, config.action_repeat )) }););
 
-/// `wasm32`-clean [`BranchScorer`] that bootstraps imagined rollout returns at the terminal
-/// horizon step (`ctx.rollout_step + 1 == terminal_horizon_steps`) using a [`WorldValueHead`].
-///
-/// On every non-final rollout step, passes through full-precision `f64` `(rewards, done_probs,
-/// alive_probs)` from the optional inner [`BranchScorer`] (or directly from the world model's
-/// reward/done heads when no inner scorer is attached). On the final rollout step `H - 1`, slices
-/// the trailing `value_head.config().in_channels` channels of the post-step rollout context (which
-/// is already clamped in pixel space and supports both single-frame `context_len == 1` and
-/// multi-frame stacked `context_len <= world_context_len` critics; falls back to
-/// `ctx.step.raw_latents` when invoked directly without post-step context), runs
-/// `value_head.predict_value` under [`folo_core::no_grad`], and accumulates the terminal
-/// contribution directly in `f64`:
-///
-/// - When `survival_weighting == true` (default in [`Self::new`], inherited from
-///   [`PlannerConfig::survival_weighting`] in [`Self::from_planner_config`]):
-///   `+ gamma^H * S_H * value_weight * V(s_H)`, where `S_H = prod_{t=0}^{H-1} (1 - d_t)` is the
-///   full cumulative survival probability at the horizon (even if the accumulator itself has
-///   `survival_weighting = false` while this scorer has `survival_weighting = true`).
-/// - When `survival_weighting == false`:
-///   `+ gamma^H * value_weight * V(s_H)` (matching unweighted step returns).
-pub struct ValueBootstrappedScorer<'a> {
-    value_head: &'a WorldValueHead,
-    inner: Option<InnerScorer<'a>>,
-    terminal_horizon_steps: usize,
-    discount: f32,
-    value_weight: f32,
-    survival_weighting: bool,
+crate::pub_structs! {
+    /// `wasm32`-clean [`BranchScorer`] that bootstraps imagined rollout returns at the terminal
+    /// horizon step (`ctx.rollout_step + 1 == terminal_horizon_steps`) using a [`WorldValueHead`].
+    ///
+    /// On every non-final rollout step, passes through full-precision `f64` `(rewards, done_probs,
+    /// alive_probs)` from the optional inner [`BranchScorer`] (or directly from the world model's
+    /// reward/done heads when no inner scorer is attached). On the final rollout step `H - 1`, slices
+    /// the trailing `value_head.config().in_channels` channels of the post-step rollout context (which
+    /// is already clamped in pixel space and supports both single-frame `context_len == 1` and
+    /// multi-frame stacked `context_len <= world_context_len` critics; falls back to
+    /// `ctx.step.raw_latents` when invoked directly without post-step context), runs
+    /// `value_head.predict_value` under [`folo_core::no_grad`], and accumulates the terminal
+    /// contribution directly in `f64`:
+    ///
+    /// - When `survival_weighting == true` (default in [`Self::new`], inherited from
+    ///   [`PlannerConfig::survival_weighting`] in [`Self::from_planner_config`]):
+    ///   `+ gamma^H * S_H * value_weight * V(s_H)`, where `S_H = prod_{t=0}^{H-1} (1 - d_t)` is the
+    ///   full cumulative survival probability at the horizon (even if the accumulator itself has
+    ///   `survival_weighting = false` while this scorer has `survival_weighting = true`).
+    /// - When `survival_weighting == false`:
+    ///   `+ gamma^H * value_weight * V(s_H)` (matching unweighted step returns).
+    pub struct ValueBootstrappedScorer<'a> {
+        value_head: &'a WorldValueHead, inner: Option<InnerScorer<'a>>, terminal_horizon_steps: usize, discount: f32, value_weight: f32,
+        survival_weighting: bool,
+    }
 }
 
 impl<'a> ValueBootstrappedScorer<'a> {
@@ -88,44 +70,13 @@ impl<'a> ValueBootstrappedScorer<'a> {
         })
     }
 
-    /// Construct a [`ValueBootstrappedScorer`] matching `config.horizon * config.action_repeat`,
-    /// `config.discount`, and `config.survival_weighting`.
-    pub fn from_planner_config(value_head: &'a WorldValueHead, config: &PlannerConfig) -> Result<Self> {
-        Ok(Self::new(value_head, checked_terminal_steps(config)?, config.discount)?
-            .with_survival_weighting(config.survival_weighting))
-    }
-
-    /// Attach an owned inner [`BranchScorer`] (or closure) producing per-step `(rewards, done_probs)`.
-    pub fn with_inner<S: BranchScorer + 'a>(mut self, scorer: S) -> Self {
-        self.inner = Some(InnerScorer::Owned(Box::new(scorer)));
-        self
-    }
-
-    /// Attach a mutably borrowed inner [`BranchScorer`] producing per-step `(rewards, done_probs)`.
-    pub fn with_inner_ref(mut self, scorer: &'a mut (dyn BranchScorer + 'a)) -> Self {
-        self.inner = Some(InnerScorer::Borrowed(scorer));
-        self
-    }
-
-    /// Set the scalar multiplier applied to the terminal value estimate `V(s_H)` (default `1.0`,
-    /// must be finite and `>= 0.0`).
-    pub fn with_value_weight(mut self, value_weight: f32) -> Result<Self> {
-        check_finite_nonneg_f32(value_weight, "ValueBootstrappedScorer: value_weight")?;
-        self.value_weight = value_weight;
-        Ok(self)
-    }
-
-    /// Control whether the terminal bootstrap term `gamma^H * value_weight * V(s_H)` is multiplied
-    /// by the full cumulative survival probability `S_H = prod_{t=0}^{H-1} (1 - d_t)` (`true`) or
-    /// applied unweighted (`false`).
-    pub fn with_survival_weighting(mut self, on: bool) -> Self {
-        self.survival_weighting = on;
-        self
-    }
-
-    /// Borrow the underlying [`WorldValueHead`].
-    pub fn value_head(&self) -> &'a WorldValueHead {
-        self.value_head
+    crate::short_fns! {
+        pub fn from_planner_config(value_head: &'a WorldValueHead, config: &PlannerConfig) -> Result<Self> => Ok(Self::new(value_head, checked_terminal_steps(config)?, config.discount)? .with_survival_weighting(config.survival_weighting)) => "Construct a [`ValueBootstrappedScorer`] matching `config.horizon * config.action_repeat`,\n`config.discount`, and `config.survival_weighting`.";
+        pub fn with_inner<S: BranchScorer + 'a>(mut self, scorer: S) -> Self => { self.inner = Some(InnerScorer::Owned(Box::new(scorer))); self } => "Attach an owned inner [`BranchScorer`] (or closure) producing per-step `(rewards, done_probs)`.";
+        pub fn with_inner_ref(mut self, scorer: &'a mut (dyn BranchScorer + 'a)) -> Self => { self.inner = Some(InnerScorer::Borrowed(scorer)); self } => "Attach a mutably borrowed inner [`BranchScorer`] producing per-step `(rewards, done_probs)`.";
+        pub fn with_value_weight(mut self, value_weight: f32) -> Result<Self> => { check_finite_nonneg_f32(value_weight, "ValueBootstrappedScorer: value_weight")?; self.value_weight = value_weight; Ok(self) } => "Set the scalar multiplier applied to the terminal value estimate `V(s_H)` (default `1.0`,\nmust be finite and `>= 0.0`).";
+        pub fn with_survival_weighting(mut self, on: bool) -> Self => { self.survival_weighting = on; self } => "Control whether the terminal bootstrap term `gamma^H * value_weight * V(s_H)` is multiplied\nby the full cumulative survival probability `S_H = prod_{t=0}^{H-1} (1 - d_t)` (`true`) or\napplied unweighted (`false`).";
+        pub fn value_head(&self) -> &'a WorldValueHead => self.value_head => "Borrow the underlying [`WorldValueHead`].";
     }
 
     crate::error::pub_accessors! {
@@ -135,11 +86,7 @@ impl<'a> ValueBootstrappedScorer<'a> {
         copy survival_weighting => survival_weighting: bool = "Whether the terminal bootstrap term is weighted by cumulative survival `S_H`.";
     }
 
-    fn should_bootstrap(&self, ctx: &BranchScoreContext<'_>) -> bool {
-        ctx.active_branches > 0
-            && ctx.rollout_step.saturating_add(1) == self.terminal_horizon_steps
-            && self.value_weight != 0.0
-    }
+    crate::short_fns!(fn should_bootstrap(&self, ctx: &BranchScoreContext<'_>) -> bool => ctx.active_branches > 0 && ctx.rollout_step.saturating_add(1) == self.terminal_horizon_steps && self.value_weight != 0.0;);
 
     fn select_value_input(
         &self,

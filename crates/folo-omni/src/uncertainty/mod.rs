@@ -115,10 +115,7 @@ folo_data::data_structs! {
 }
 
 impl FusionReliabilityPolicy {
-    /// Construct a policy with reliability gating enabled and standard defaults.
-    pub fn enabled_default() -> Self {
-        Self { enabled: true, ..Self::default() }
-    }
+    crate::short_fns!(pub fn enabled_default() -> Self => { Self { enabled: true, ..Self::default() } } => "Construct a policy with reliability gating enabled and standard defaults.";);
 
     builder_setters! {
         with_enabled(enabled: bool) => "Toggle `enabled`.";
@@ -128,16 +125,10 @@ impl FusionReliabilityPolicy {
         with_max_prior_age(max_prior_age: u64) => "Set `max_prior_age` (maximum frames before a cached reflex prior auto-abstains).";
     }
 
-    /// Validate all threshold invariants.
-    pub fn validate(&self) -> Result<()> {
-        check_fields!(self, "FusionReliabilityPolicy", pos: [max_surprise_rel], nonneg: [min_obs_energy_ratio]);
-        Ok(())
-    }
+    crate::short_fns!(pub fn validate(&self) -> Result<()> => { check_fields!(self, "FusionReliabilityPolicy", pos: [max_surprise_rel], nonneg: [min_obs_energy_ratio]); Ok(()) } => "Validate all threshold invariants.";);
 }
 
-const fn default_one() -> f32 {
-    1.0
-}
+crate::short_fns!(const fn default_one() -> f32 => 1.0;);
 
 folo_data::data_structs! {
     /// Post-hoc confidence, terminal-probability, horizon-decay, conformal, and OOD calibration
@@ -173,27 +164,10 @@ impl OmniCalibration {
         Ok(())
     }
 
-    /// Return `true` when every field equals its exact identity default.
-    pub fn is_identity(&self) -> bool {
-        *self == Self::default()
-    }
-
-    /// Horizon reliability factor `exp(-horizon_decay_lambda * (horizon - 1))` in `[0.0, 1.0]`.
-    pub fn horizon_reliability(&self, horizon: usize) -> f32 {
-        let dt = horizon.saturating_sub(1) as f32;
-        if self.horizon_decay_lambda == 0.0 {
-            1.0
-        } else {
-            (-self.horizon_decay_lambda * dt).exp().clamp(0.0, 1.0)
-        }
-    }
-
-    /// Apply `cls_temperature` scaling to a raw classification probability in `[0.0, 1.0]`.
-    pub fn calibrate_cls_prob(&self, raw_prob: f32) -> f32 {
-        if self.cls_temperature == 1.0 {
-            return raw_prob.clamp(0.0, 1.0);
-        }
-        calibration::scale_prob_temperature(raw_prob, self.cls_temperature)
+    crate::short_fns! {
+        pub fn is_identity(&self) -> bool => *self == Self::default() => "Return `true` when every field equals its exact identity default.";
+        pub fn horizon_reliability(&self, horizon: usize) -> f32 => { let dt = horizon.saturating_sub(1) as f32; if self.horizon_decay_lambda == 0.0 { 1.0 } else { (-self.horizon_decay_lambda * dt).exp().clamp(0.0, 1.0) } } => "Horizon reliability factor `exp(-horizon_decay_lambda * (horizon - 1))` in `[0.0, 1.0]`.";
+        pub fn calibrate_cls_prob(&self, raw_prob: f32) -> f32 => { if self.cls_temperature == 1.0 { return raw_prob.clamp(0.0, 1.0); } calibration::scale_prob_temperature(raw_prob, self.cls_temperature) } => "Apply `cls_temperature` scaling to a raw classification probability in `[0.0, 1.0]`.";
     }
 
     /// Apply `done_temperature` scaling directly to raw `[running, done]` logits in `f64`
@@ -208,11 +182,5 @@ impl OmniCalibration {
         Ok(calibration::sigmoid_f64(diff).clamp(0.0, 1.0) as f32)
     }
 
-    /// Apply `done_temperature` scaling to a raw termination probability in `[0.0, 1.0]`.
-    pub fn calibrate_done_prob(&self, raw_prob: f32) -> f32 {
-        if self.done_temperature == 1.0 {
-            return raw_prob.clamp(0.0, 1.0);
-        }
-        calibration::scale_prob_temperature(raw_prob, self.done_temperature)
-    }
+    crate::short_fns!(pub fn calibrate_done_prob(&self, raw_prob: f32) -> f32 => { if self.done_temperature == 1.0 { return raw_prob.clamp(0.0, 1.0); } calibration::scale_prob_temperature(raw_prob, self.done_temperature) } => "Apply `done_temperature` scaling to a raw termination probability in `[0.0, 1.0]`.";);
 }

@@ -44,13 +44,7 @@ const MAX_ADAPT_STEPS: usize = 32;
 /// Maximum validated batch size per [`adapt_group_norm_affine`] step.
 const MAX_ADAPT_BATCH_SIZE: usize = 32;
 
-fn acc_add(acc: &mut Option<Tensor>, term: Tensor) -> Result<()> {
-    *acc = Some(match acc.take() {
-        Some(prev) => prev.add(&term)?,
-        None => term,
-    });
-    Ok(())
-}
+crate::short_fns!(fn acc_add(acc: &mut Option<Tensor>, term: Tensor) -> Result<()> => { *acc = Some(match acc.take() { Some(prev) => prev.add(&term)?, None => term, }); Ok(()) };);
 
 folo_data::data_structs! {
     /// Configuration for GroupNorm-affine unsupervised test-time adaptation
@@ -127,40 +121,18 @@ fn collect_group_norm_affine_params(model: &FoloOmniModel, adapt_dynamics: bool)
     out
 }
 
-fn deep_clone_detached(t: &Tensor) -> Result<Tensor> {
-    let _ng = no_grad();
-    let dst = Tensor::zeros_like(t)?;
-    dst.copy_from(t)?;
-    Ok(dst)
-}
+crate::short_fns!(fn deep_clone_detached(t: &Tensor) -> Result<Tensor> => { let _ng = no_grad(); let dst = Tensor::zeros_like(t)?; dst.copy_from(t)?; Ok(dst) };);
 
-/// On-device snapshot of a [`FoloOmniModel`]'s targeted `GroupNorm` affine parameters (`weight`
-/// and `bias`), enabling zero-readback, `wasm32`-clean capture and bit-identical restoration.
-#[derive(Debug, Clone)]
-pub struct NormAffineSnapshot {
-    adapt_dynamics: bool,
-    entries: Vec<(String, Tensor)>,
+crate::pub_structs! {
+    #[doc = "On-device snapshot of a [`FoloOmniModel`]'s targeted `GroupNorm` affine parameters (`weight`\nand `bias`), enabling zero-readback, `wasm32`-clean capture and bit-identical restoration."]
+    #[derive(Debug, Clone)]
+    pub struct NormAffineSnapshot { adapt_dynamics: bool, entries: Vec<(String, Tensor)>, }
 }
 
 impl NormAffineSnapshot {
-    /// Capture detached deep copies of all targeted `GroupNorm` `.weight` and `.bias` parameters
-    /// on `model.device()` with zero host readback (`wasm32`-safe).
-    pub fn capture<M: OmniModel>(model: &M, adapt_dynamics: bool) -> Result<Self> {
-        let params = collect_group_norm_affine_params(model.omni_model(), adapt_dynamics);
-        let mut entries = Vec::with_capacity(params.len());
-        for (name, tensor) in params {
-            entries.push((name, deep_clone_detached(&tensor)?));
-        }
-        Ok(Self { adapt_dynamics, entries })
-    }
-
-    /// Transactionally validate names, shapes, devices, dtypes, and non-overlapping writability,
-    /// then restore every captured `GroupNorm` affine parameter bit-identically in place.
-    ///
-    /// Takes `&mut M` so callers cannot race restoration against concurrent inference or
-    /// adaptation on the same model.
-    pub fn restore<M: OmniModel>(&self, model: &mut M) -> Result<()> {
-        self.restore_omni(model.omni_model())
+    crate::short_fns! {
+        pub fn capture<M: OmniModel>(model: &M, adapt_dynamics: bool) -> Result<Self> => { let params = collect_group_norm_affine_params(model.omni_model(), adapt_dynamics); let mut entries = Vec::with_capacity(params.len()); for (name, tensor) in params { entries.push((name, deep_clone_detached(&tensor)?)); } Ok(Self { adapt_dynamics, entries }) } => "Capture detached deep copies of all targeted `GroupNorm` `.weight` and `.bias` parameters\non `model.device()` with zero host readback (`wasm32`-safe).";
+        pub fn restore<M: OmniModel>(&self, model: &mut M) -> Result<()> => self.restore_omni(model.omni_model()) => "Transactionally validate names, shapes, devices, dtypes, and non-overlapping writability,\nthen restore every captured `GroupNorm` affine parameter bit-identically in place.\n\nTakes `&mut M` so callers cannot race restoration against concurrent inference or\nadaptation on the same model.";
     }
 
     fn restore_omni(&self, omni: &FoloOmniModel) -> Result<()> {
@@ -213,14 +185,11 @@ folo_data::data_structs! {
     }
 }
 
-/// RAII transaction guard ensuring `GroupNorm` affine weights, all `requires_grad` flags, and
-/// original `train/eval` mode are restored atomically on any early error, non-finite value, or panic.
-struct AdaptTransaction<'a> {
-    omni: &'a FoloOmniModel,
-    snapshot: NormAffineSnapshot,
-    saved_grad: Vec<(Tensor, bool)>,
-    was_training: bool,
-    finalized: bool,
+crate::pub_structs! {
+    #[doc = "RAII transaction guard ensuring `GroupNorm` affine weights, all `requires_grad` flags, and\noriginal `train/eval` mode are restored atomically on any early error, non-finite value, or panic."]
+    struct AdaptTransaction<'a> {
+        omni: &'a FoloOmniModel, snapshot: NormAffineSnapshot, saved_grad: Vec<(Tensor, bool)>, was_training: bool, finalized: bool,
+    }
 }
 
 impl<'a> AdaptTransaction<'a> {
@@ -238,40 +207,18 @@ impl<'a> AdaptTransaction<'a> {
         Ok(Self { omni, snapshot, saved_grad, was_training, finalized: false })
     }
 
-    fn restore_flags_and_mode(&self) {
-        for (p, prev) in &self.saved_grad {
-            p.set_requires_grad(*prev);
-        }
-        self.omni.set_training(self.was_training);
-    }
-
-    fn commit(mut self) {
-        self.finalized = true;
-        self.restore_flags_and_mode();
-    }
-
-    fn rollback(mut self) -> Result<()> {
-        self.finalized = true;
-        let res = self.snapshot.restore_omni(self.omni);
-        self.restore_flags_and_mode();
-        res
+    crate::short_fns! {
+        fn restore_flags_and_mode(&self) => { for (p, prev) in &self.saved_grad { p.set_requires_grad(*prev); } self.omni.set_training(self.was_training); };
+        fn commit(mut self) => { self.finalized = true; self.restore_flags_and_mode(); };
+        fn rollback(mut self) -> Result<()> => { self.finalized = true; let res = self.snapshot.restore_omni(self.omni); self.restore_flags_and_mode(); res };
     }
 }
 
 impl Drop for AdaptTransaction<'_> {
-    fn drop(&mut self) {
-        if !self.finalized {
-            let _ = self.snapshot.restore_omni(self.omni);
-            self.restore_flags_and_mode();
-        }
-    }
+    crate::short_fns!(fn drop(&mut self) => { if !self.finalized { let _ = self.snapshot.restore_omni(self.omni); self.restore_flags_and_mode(); } };);
 }
 
-fn scalar_f32(t: &Tensor, caller: &str) -> Result<f32> {
-    let v = to_cpu_f32_vec(t)?;
-    ensure_omni!(v.len() == 1, "{caller}: expected scalar tensor, got len {}", v.len());
-    Ok(v[0])
-}
+crate::short_fns!(fn scalar_f32(t: &Tensor, caller: &str) -> Result<f32> => { let v = to_cpu_f32_vec(t)?; ensure_omni!(v.len() == 1, "{caller}: expected scalar tensor, got len {}", v.len()); Ok(v[0]) };);
 
 /// Encode all unlabeled RGB frames ONCE under `no_grad()` into model operating space (`[-1, 1]`
 /// RGB for pixel-space [`FoloOmniModel`], or `WorldVae` latents for [`crate::LatentOmniModel`]),
@@ -390,14 +337,7 @@ fn weighted_binary_entropy(cls_logits: &Tensor, min_conf_margin: f32) -> Result<
     Ok(num.div(&den.maximum_scalar(ENTROPY_PROB_EPS)?)?)
 }
 
-fn gather_batch(encoded_frames: &[Tensor], indices: &[usize]) -> Result<Tensor> {
-    if indices.len() == 1 {
-        Ok(encoded_frames[indices[0]].clone())
-    } else {
-        let refs: Vec<&Tensor> = indices.iter().map(|&i| &encoded_frames[i]).collect();
-        Ok(Tensor::cat(&refs, 0)?)
-    }
-}
+crate::short_fns!(fn gather_batch(encoded_frames: &[Tensor], indices: &[usize]) -> Result<Tensor> => { if indices.len() == 1 { Ok(encoded_frames[indices[0]].clone()) } else { let refs: Vec<&Tensor> = indices.iter().map(|&i| &encoded_frames[i]).collect(); Ok(Tensor::cat(&refs, 0)?) } };);
 
 fn gather_causal_context_batch(
     encoded_frames: &[Tensor],

@@ -44,10 +44,8 @@ pub fn label_path_for(image: &Path) -> PathBuf {
     out
 }
 
-pub(crate) struct LabelPaths {
-    root: PathBuf,
-    mirror: Option<PathBuf>,
-    beside: bool,
+crate::pub_structs! {
+    pub(crate) struct LabelPaths { root: PathBuf, mirror: Option<PathBuf>, beside: bool, }
 }
 
 impl LabelPaths {
@@ -65,17 +63,9 @@ impl LabelPaths {
         LabelPaths { root: crate::paths::normalize(&spelled), mirror, beside }
     }
 
-    pub(crate) fn of(&self, image: &Path) -> PathBuf {
-        let beside = self.beside
-            && crate::paths::normalize(&Path::new(".").join(image))
-                .strip_prefix(&self.root)
-                .is_ok_and(|below| !below.components().any(|c| c.as_os_str() == OsStr::new("images")));
-        if beside { image.with_extension("txt") } else { label_path_for(image) }
-    }
-
-    /// [`Self::of`] for a run of images, which are mostly in the same folder as the one before.
-    pub(crate) fn run(&self) -> LabelRun<'_> {
-        LabelRun { paths: self, image_dir: PathBuf::new(), label_dir: None }
+    crate::short_fns! {
+        pub(crate) fn of(&self, image: &Path) -> PathBuf => { let beside = self.beside && crate::paths::normalize(&Path::new(".").join(image)) .strip_prefix(&self.root) .is_ok_and(|below| !below.components().any(|c| c.as_os_str() == OsStr::new("images"))); if beside { image.with_extension("txt") } else { label_path_for(image) } };
+        pub(crate) fn run(&self) -> LabelRun<'_> => { LabelRun { paths: self, image_dir: PathBuf::new(), label_dir: None } } => "[`Self::of`] for a run of images, which are mostly in the same folder as the one before.";
     }
 }
 
@@ -111,44 +101,19 @@ impl LabelRun<'_> {
     }
 }
 
-pub(crate) fn find_yaml(dir: &Path) -> Option<PathBuf> {
-    ["data.yaml", "data.yml", "dataset.yaml", "dataset.yml"]
-        .into_iter()
-        .map(|n| dir.join(n))
-        .find(|p| p.is_file())
-        .or_else(|| {
-            files_with_ext(dir, &["yaml", "yml"]).into_iter().find(|p| {
-                crate::guard::check(p)
-                    .and_then(|_| std::fs::read_to_string(p))
-                    .ok()
-                    .and_then(|t| serde_yaml::from_str::<Value>(strip_bom(&t)).ok())
-                    .is_some_and(|v| v.get("train").is_some())
-            })
-        })
+crate::short_fns! {
+    pub(crate) fn find_yaml(dir: &Path) -> Option<PathBuf> => ["data.yaml", "data.yml", "dataset.yaml", "dataset.yml"] .into_iter() .map(|n| dir.join(n)) .find(|p| p.is_file()) .or_else(|| { files_with_ext(dir, &["yaml", "yml"]).into_iter().find(|p| { crate::guard::check(p) .and_then(|_| std::fs::read_to_string(p)) .ok() .and_then(|t| serde_yaml::from_str::<Value>(strip_bom(&t)).ok()) .is_some_and(|v| v.get("train").is_some()) }) });
+    pub(crate) fn looks_like_yolo_dir(dir: &Path) -> bool => (dir.join("images").is_dir() && dir.join("labels").is_dir()) || ["train", "valid", "val"].iter().any(|s| dir.join(s).join("images").is_dir());
 }
 
-pub(crate) fn looks_like_yolo_dir(dir: &Path) -> bool {
-    (dir.join("images").is_dir() && dir.join("labels").is_dir())
-        || ["train", "valid", "val"].iter().any(|s| dir.join(s).join("images").is_dir())
+crate::pub_structs! {
+    pub(crate) struct YoloScan {
+        pub root: PathBuf, pub names: Option<Vec<String>>, pub splits: BTreeMap<Split, Vec<PathBuf>>, pub report: LoadReport,
+        pub sources: Vec<PathBuf>, pub yaml: Value => "Parsed top-level YAML document (`Value::Null` for directory scans).",
+    }
 }
 
-pub(crate) struct YoloScan {
-    pub root: PathBuf,
-    pub names: Option<Vec<String>>,
-    pub splits: BTreeMap<Split, Vec<PathBuf>>,
-    pub report: LoadReport,
-    pub sources: Vec<PathBuf>,
-    /// Parsed top-level YAML document (`Value::Null` for directory scans).
-    pub yaml: Value,
-}
-
-pub(crate) fn scan_yaml(yaml: &Path) -> Result<YoloScan> {
-    let text = read_string_guarded(yaml)?;
-    let shown = crate::paths::shown(yaml);
-    let v: Value = serde_yaml::from_str(strip_bom(&text))
-        .map_err(|e| DataError::Format(format!("{shown}: invalid YAML: {e}")))?;
-    scan_yaml_value(yaml, v)
-}
+crate::short_fns!(pub(crate) fn scan_yaml(yaml: &Path) -> Result<YoloScan> => { let text = read_string_guarded(yaml)?; let shown = crate::paths::shown(yaml); let v: Value = serde_yaml::from_str(strip_bom(&text)) .map_err(|e| DataError::Format(format!("{shown}: invalid YAML: {e}")))?; scan_yaml_value(yaml, v) };);
 
 pub(crate) fn scan_yaml_value(yaml: &Path, v: Value) -> Result<YoloScan> {
     let shown = crate::paths::shown(yaml);
@@ -330,14 +295,7 @@ pub(crate) fn finish(scan: YoloScan, opts: &OpenOptions, wanted: &[Split]) -> Re
     Ok(LoadedDataset::from_split_map(Format::Yolo, root, classes, built, report, deps.into_iter().collect()))
 }
 
-fn scalar_string(v: &Value) -> Option<String> {
-    match v {
-        Value::String(s) => Some(s.clone()),
-        Value::Number(n) => Some(n.to_string()),
-        Value::Bool(b) => Some(b.to_string()),
-        _ => None,
-    }
-}
+crate::short_fns!(fn scalar_string(v: &Value) -> Option<String> => { match v { Value::String(s) => Some(s.clone()), Value::Number(n) => Some(n.to_string()), Value::Bool(b) => Some(b.to_string()), _ => None, } };);
 
 fn parse_names(v: &Value, yaml: &Path) -> Result<Option<Vec<String>>> {
     let shown = || crate::paths::shown(yaml);
@@ -374,28 +332,9 @@ fn parse_names(v: &Value, yaml: &Path) -> Result<Option<Vec<String>>> {
     }
 }
 
-fn resolve(root: &Path, yaml_dir: &Path, src: &str) -> Option<PathBuf> {
-    let p = Path::new(src);
-    if p.is_absolute() {
-        return p.exists().then(|| p.to_path_buf());
-    }
-    let stripped: PathBuf =
-        p.components().skip_while(|c| matches!(c, Component::ParentDir | Component::CurDir)).collect();
-    [root.join(p), yaml_dir.join(p), root.join(&stripped), yaml_dir.join(&stripped)]
-        .into_iter()
-        .find(|c| c.exists())
-}
-
-/// [`collect_images`] of each source, several at a time, with the problems found (nothing for `None`).
-fn collect_all(sources: Vec<Option<&Path>>, root: &Path) -> Vec<(Vec<PathBuf>, LoadReport)> {
-    let collect = |src: Option<&Path>| {
-        let (mut images, mut report) = (Vec::new(), LoadReport::default());
-        if let Some(src) = src {
-            collect_images(src, root, &mut images, &mut report);
-        }
-        (images, report)
-    };
-    sources.into_par_iter().map(collect).collect()
+crate::short_fns! {
+    fn resolve(root: &Path, yaml_dir: &Path, src: &str) -> Option<PathBuf> => { let p = Path::new(src); if p.is_absolute() { return p.exists().then(|| p.to_path_buf()); } let stripped: PathBuf = p.components().skip_while(|c| matches!(c, Component::ParentDir | Component::CurDir)).collect(); [root.join(p), yaml_dir.join(p), root.join(&stripped), yaml_dir.join(&stripped)] .into_iter() .find(|c| c.exists()) };
+    fn collect_all(sources: Vec<Option<&Path>>, root: &Path) -> Vec<(Vec<PathBuf>, LoadReport)> => { let collect = |src: Option<&Path>| { let (mut images, mut report) = (Vec::new(), LoadReport::default()); if let Some(src) = src { collect_images(src, root, &mut images, &mut report); } (images, report) }; sources.into_par_iter().map(collect).collect() } => "[`collect_images`] of each source, several at a time, with the problems found (nothing for `None`).";
 }
 
 fn collect_images(src: &Path, root: &Path, out: &mut Vec<PathBuf>, report: &mut LoadReport) {

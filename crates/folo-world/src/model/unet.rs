@@ -50,108 +50,44 @@ pub fn build_unet_down_levels(
         .collect()
 }
 
-/// Construct the `blocks_per_level` residual blocks for one UNet decoder level (`2*c -> c` then `c -> c`).
-#[doc(hidden)]
-pub fn build_unet_up_blocks(
-    c: usize,
-    blocks_per_level: usize,
-    cond_dim: usize,
-    groups: usize,
-    rng: &mut Rng,
-) -> Result<Vec<Arc<AdaGnResBlock>>> {
-    (0..blocks_per_level)
-        .map(|i| Ok(Arc::new(AdaGnResBlock::new(if i == 0 { 2 * c } else { c }, c, cond_dim, groups, rng)?)))
-        .collect()
-}
+crate::short_fns!(#[doc(hidden)] pub fn build_unet_up_blocks( c: usize, blocks_per_level: usize, cond_dim: usize, groups: usize, rng: &mut Rng, ) -> Result<Vec<Arc<AdaGnResBlock>>> => (0..blocks_per_level) .map(|i| Ok(Arc::new(AdaGnResBlock::new(if i == 0 { 2 * c } else { c }, c, cond_dim, groups, rng)?))) .collect() => "Construct the `blocks_per_level` residual blocks for one UNet decoder level (`2*c -> c` then `c -> c`).";);
 
 struct UpStage {
     conv: Conv2d,
 }
 
 impl UpStage {
-    fn new(in_ch: usize, out_ch: usize, rng: &mut Rng) -> Result<Self> {
-        let conv = Conv2d::try_new(Conv2dConfig::new(in_ch, out_ch, 3).padding(1), rng)?;
-        Ok(Self { conv })
-    }
-
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(y) = folo_core::cpu::try_project_up2x(x, &self.conv.weight, self.conv.bias.as_ref())? {
-            return Ok(y);
-        }
-        Ok(x.conv2d_up2x(&self.conv.weight, self.conv.bias.as_ref())?)
+    crate::short_fns! {
+        fn new(in_ch: usize, out_ch: usize, rng: &mut Rng) -> Result<Self> => { let conv = Conv2d::try_new(Conv2dConfig::new(in_ch, out_ch, 3).padding(1), rng)?; Ok(Self { conv }) };
+        fn forward(&self, x: &Tensor) -> Result<Tensor> => { #[cfg(not(target_arch = "wasm32"))] if let Some(y) = folo_core::cpu::try_project_up2x(x, &self.conv.weight, self.conv.bias.as_ref())? { return Ok(y); } Ok(x.conv2d_up2x(&self.conv.weight, self.conv.bias.as_ref())?) };
     }
 }
 
 folo_nn::impl_module_children!(UpStage => conv);
 
-struct UpLevel {
-    blocks: Vec<Arc<AdaGnResBlock>>,
-    upsample: Option<UpStage>,
+crate::pub_structs! {
+    struct UpLevel { blocks: Vec<Arc<AdaGnResBlock>>, upsample: Option<UpStage>, }
 }
 
 folo_nn::impl_module_children!(UpLevel => (each deref "b": blocks), (opt "up": upsample));
 
-fn run_res_block(
-    req: &mut VelocityRequest<'_>,
-    block: &Arc<AdaGnResBlock>,
-    x: Tensor,
-    cond: &Tensor,
-    ckpt: bool,
-) -> Result<Tensor> {
-    if ckpt && is_grad_enabled() {
-        let b = Arc::clone(block);
-        Ok(checkpoint_module(block.as_ref(), &[&x, cond], move |xs| {
-            b.forward(&xs[0], &xs[1]).map_err(world_to_nn_err)
-        })?)
-    } else {
-        block.forward_with_film_owned(x, || req.film(&block.film, cond))
-    }
+crate::short_fns! {
+    fn run_res_block( req: &mut VelocityRequest<'_>, block: &Arc<AdaGnResBlock>, x: Tensor, cond: &Tensor, ckpt: bool, ) -> Result<Tensor> => { if ckpt && is_grad_enabled() { let b = Arc::clone(block); Ok(checkpoint_module(block.as_ref(), &[&x, cond], move |xs| { b.forward(&xs[0], &xs[1]).map_err(world_to_nn_err) })?) } else { block.forward_with_film_owned(x, || req.film(&block.film, cond)) } };
+    fn run_attn_block( block: &Arc<BottleneckAttnBlock>, rope: &Arc<RoPE2d>, x: &Tensor, ckpt: bool, ) -> Result<Tensor> => { if ckpt && is_grad_enabled() { checkpoint_block_rope(block, rope, &[x], |b, r, xs| b.forward(&xs[0], r)) } else { block.forward(x, rope.as_ref()) } };
 }
 
-fn run_attn_block(
-    block: &Arc<BottleneckAttnBlock>,
-    rope: &Arc<RoPE2d>,
-    x: &Tensor,
-    ckpt: bool,
-) -> Result<Tensor> {
-    if ckpt && is_grad_enabled() {
-        checkpoint_block_rope(block, rope, &[x], |b, r, xs| b.forward(&xs[0], r))
-    } else {
-        block.forward(x, rope.as_ref())
+crate::pub_structs! {
+    #[doc = "4-level Rectified Flow UNet world model with AdaGN conditioning, 2-D RoPE bottleneck attention,\nand optional symlog reward & done heads.\n\nEvery parameter and precomputed table (`SinusoidalTimeEmbedding::freqs`, `RoPE2d::{cos_h, sin_h,\ncos_w, sin_w}`) is registered via [`folo_nn::Module`], so moving the model to GPU performs zero host uploads\nduring forward passes and compiles cleanly under [`folo_gpu::ForwardPlans::run_many`]."]
+    pub struct FlowWorldModel {
+        config: WorldModelConfig, format_spec: u32, in_conv: Conv2d, pub(super) cond_embed: CondEmbed, down_levels: Vec<UnetDownLevel>,
+        mid_res1: Arc<AdaGnResBlock>, spatial_memory: Option<BottleneckMemory>, rope2d: Arc<RoPE2d>, mid_attn: Vec<Arc<BottleneckAttnBlock>>,
+        mid_res2: Arc<AdaGnResBlock>, up_levels: Vec<UpLevel>, out_norm: GroupNorm, out_film: FiLM, out_conv: Conv2d,
+        reward_done_head: Option<RewardDoneHead>,
     }
-}
-
-/// 4-level Rectified Flow UNet world model with AdaGN conditioning, 2-D RoPE bottleneck attention,
-/// and optional symlog reward & done heads.
-///
-/// Every parameter and precomputed table (`SinusoidalTimeEmbedding::freqs`, `RoPE2d::{cos_h, sin_h,
-/// cos_w, sin_w}`) is registered via [`folo_nn::Module`], so moving the model to GPU performs zero host uploads
-/// during forward passes and compiles cleanly under [`folo_gpu::ForwardPlans::run_many`].
-pub struct FlowWorldModel {
-    config: WorldModelConfig,
-    format_spec: u32,
-    in_conv: Conv2d,
-    pub(super) cond_embed: CondEmbed,
-    down_levels: Vec<UnetDownLevel>,
-    mid_res1: Arc<AdaGnResBlock>,
-    spatial_memory: Option<BottleneckMemory>,
-    rope2d: Arc<RoPE2d>,
-    mid_attn: Vec<Arc<BottleneckAttnBlock>>,
-    mid_res2: Arc<AdaGnResBlock>,
-    up_levels: Vec<UpLevel>,
-    out_norm: GroupNorm,
-    out_film: FiLM,
-    out_conv: Conv2d,
-    reward_done_head: Option<RewardDoneHead>,
 }
 
 impl FlowWorldModel {
-    /// Construct and validate a new [`FlowWorldModel`] (current [`crate::WORLD_FORMAT_SPEC`]) initialised
-    /// deterministically from `rng`.
-    pub fn new(config: WorldModelConfig, rng: &mut Rng) -> Result<Self> {
-        Self::new_for_spec(config, crate::io::WORLD_FORMAT_SPEC, rng)
-    }
+    crate::short_fns!(pub fn new(config: WorldModelConfig, rng: &mut Rng) -> Result<Self> => Self::new_for_spec(config, crate::io::WORLD_FORMAT_SPEC, rng) => "Construct and validate a new [`FlowWorldModel`] (current [`crate::WORLD_FORMAT_SPEC`]) initialised\ndeterministically from `rng`.";);
 
     /// Construct and validate a [`FlowWorldModel`] matching `.folo` world format `format_spec` (`1`, `2`, or `3`).
     pub fn new_for_spec(config: WorldModelConfig, format_spec: u32, rng: &mut Rng) -> Result<Self> {
@@ -233,24 +169,10 @@ impl FlowWorldModel {
         })
     }
 
-    /// `.folo` world format spec revision this model instance was constructed for (`1`, `2`, or `3`).
-    pub const fn format_spec(&self) -> u32 {
-        self.format_spec
-    }
-
-    /// Enable or disable activation checkpointing for subsequent training forwards.
-    pub fn set_grad_checkpoint(&mut self, on: bool) {
-        self.config.grad_checkpoint = on;
-    }
-
-    /// Create a new independent [`FlowWorldModel`] with the same config, device, and dtype as `self`,
-    /// freshly initialised from `seed` (useful for EMA shadow allocation before copying tensors).
-    pub fn clone_structure(&self, seed: u64) -> Result<Self> {
-        clone_module_structure(
-            || Self::new_for_spec(self.config.clone(), self.format_spec, &mut Rng::seed(seed)),
-            self.weight_dtype(),
-            self.device(),
-        )
+    crate::short_fns! {
+        pub const fn format_spec(&self) -> u32 => self.format_spec => "`.folo` world format spec revision this model instance was constructed for (`1`, `2`, or `3`).";
+        pub fn set_grad_checkpoint(&mut self, on: bool) => { self.config.grad_checkpoint = on; } => "Enable or disable activation checkpointing for subsequent training forwards.";
+        pub fn clone_structure(&self, seed: u64) -> Result<Self> => clone_module_structure( || Self::new_for_spec(self.config.clone(), self.format_spec, &mut Rng::seed(seed)), self.weight_dtype(), self.device(), ) => "Create a new independent [`FlowWorldModel`] with the same config, device, and dtype as `self`,\nfreshly initialised from `seed` (useful for EMA shadow allocation before copying tensors).";
     }
 }
 

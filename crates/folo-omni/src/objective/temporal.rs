@@ -15,51 +15,13 @@ use crate::model::{
     PerceptionPyramid,
 };
 
-fn u32_idx_on(vals: &[u32], device: Device) -> Result<Tensor> {
-    let t = Tensor::from_slice(vals, [vals.len()])?;
-    Ok(if device.is_cpu() { t } else { t.to_device(device)? })
-}
-
-fn override_merge_idx(lanes: &[u32], batch: usize, device: Device) -> Result<Tensor> {
-    let mut merge: Vec<u32> = (0..batch as u32).collect();
-    for (pos, &lane) in lanes.iter().enumerate() {
-        merge[lane as usize] = (batch + pos) as u32;
-    }
-    u32_idx_on(&merge, device)
-}
-
-fn detach_fp(fp: FuturePyramid) -> FuturePyramid {
-    FuturePyramid { f3: fp.f3.detach(), f4: fp.f4.detach(), f5: fp.f5.detach() }
-}
-
-fn wrap_neck_view(pyr: NeckInputs, offset: usize, b: usize) -> Result<PerceptionPyramid> {
-    Ok(PerceptionPyramid {
-        s0: pyr.p5.clone(),
-        s1: pyr.p5.clone(),
-        s2: pyr.s2,
-        p3: pyr.p3,
-        p4: pyr.p4,
-        p5: pyr.p5,
-        scene_vec: pyr.scene_vec.narrow(0, offset, b)?,
-    })
-}
-
-fn merge_amp_safe(base: &Tensor, ov: &Tensor, m_idx: &Tensor, dev: Device) -> Result<Tensor> {
-    if dev.is_cpu()
-        && (base.dtype() == DType::F16 || ov.dtype() == DType::F16)
-        && (base.requires_grad() || ov.requires_grad())
-        && folo_core::is_grad_enabled()
-    {
-        Ok(Tensor::cat(&[match_dtype(base, DType::F32)?, match_dtype(ov, DType::F32)?], 0)?
-            .index_select(0, m_idx)?)
-    } else {
-        Ok(Tensor::cat(&[base.clone(), match_dtype(ov, base.dtype())?], 0)?.index_select(0, m_idx)?)
-    }
-}
-
-/// Detach every tensor in an [`OmniPerceptionContext`] for `no_grad` causal prior reuse.
-pub(super) fn detach_perception_ctx(ctx: &OmniPerceptionContext) -> OmniPerceptionContext {
-    ctx.try_map(|t| Ok(t.detach())).expect("detach is infallible")
+crate::short_fns! {
+    fn u32_idx_on(vals: &[u32], device: Device) -> Result<Tensor> => { let t = Tensor::from_slice(vals, [vals.len()])?; Ok(if device.is_cpu() { t } else { t.to_device(device)? }) };
+    fn override_merge_idx(lanes: &[u32], batch: usize, device: Device) -> Result<Tensor> => { let mut merge: Vec<u32> = (0..batch as u32).collect(); for (pos, &lane) in lanes.iter().enumerate() { merge[lane as usize] = (batch + pos) as u32; } u32_idx_on(&merge, device) };
+    fn detach_fp(fp: FuturePyramid) -> FuturePyramid => { FuturePyramid { f3: fp.f3.detach(), f4: fp.f4.detach(), f5: fp.f5.detach() } };
+    fn wrap_neck_view(pyr: NeckInputs, offset: usize, b: usize) -> Result<PerceptionPyramid> => Ok(PerceptionPyramid { s0: pyr.p5.clone(), s1: pyr.p5.clone(), s2: pyr.s2, p3: pyr.p3, p4: pyr.p4, p5: pyr.p5, scene_vec: pyr.scene_vec.narrow(0, offset, b)?, });
+    fn merge_amp_safe(base: &Tensor, ov: &Tensor, m_idx: &Tensor, dev: Device) -> Result<Tensor> => { if dev.is_cpu() && (base.dtype() == DType::F16 || ov.dtype() == DType::F16) && (base.requires_grad() || ov.requires_grad()) && folo_core::is_grad_enabled() { Ok(Tensor::cat(&[match_dtype(base, DType::F32)?, match_dtype(ov, DType::F32)?], 0)? .index_select(0, m_idx)?) } else { Ok(Tensor::cat(&[base.clone(), match_dtype(ov, base.dtype())?], 0)?.index_select(0, m_idx)?) } };
+    pub(super) fn detach_perception_ctx(ctx: &OmniPerceptionContext) -> OmniPerceptionContext => ctx.try_map(|t| Ok(t.detach())).expect("detach is infallible") => "Detach every tensor in an [`OmniPerceptionContext`] for `no_grad` causal prior reuse.";
 }
 
 /// Gather batch rows `idx` while keeping native `F16` on GPU (where `index_select_backward`
@@ -93,12 +55,11 @@ fn merge_perception_ctx(
     })
 }
 
-/// Output of [`extract_perception_and_optional_head`].
-pub(super) struct ExtractedPerception {
-    pub ctx: OmniPerceptionContext,
-    pub head: Option<HeadOutputV2>,
-    pub prev_n3_det: Option<Tensor>,
-    pub clean_n3: Option<Tensor>,
+crate::pub_structs! {
+    /// Output of [`extract_perception_and_optional_head`].
+    pub(super) struct ExtractedPerception {
+        pub ctx: OmniPerceptionContext, pub head: Option<HeadOutputV2>, pub prev_n3_det: Option<Tensor>, pub clean_n3: Option<Tensor>,
+    }
 }
 
 /// Extract [`OmniPerceptionContext`], optional current-frame [`HeadOutputV2`], and optional

@@ -10,48 +10,34 @@ use std::time::{Duration, SystemTime};
 /// A temporary file this old was left by a writer that was stopped: writing an entry takes well under a second.
 const ABANDONED: Duration = Duration::from_secs(3600);
 
-#[derive(Clone, Copy, Debug)]
-struct Slot {
-    len: u64,
-    /// Which file of this name it is: another number for each file that is written.
-    version: u64,
-    /// Read, written or [claimed](Index::claim) since the cache was opened.
-    used: bool,
-    /// Counted already, but its file is not there yet.
-    writing: bool,
+crate::pub_structs! {
+    #[derive(Clone, Copy, Debug)]
+    struct Slot {
+        len: u64, version: u64 => "Which file of this name it is: another number for each file that is written.",
+        used: bool => "Read, written or [claimed](Index::claim) since the cache was opened.",
+        writing: bool => "Counted already, but its file is not there yet.",
+    }
 }
 
-/// How writing an entry ended.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum End {
-    Written,
-    NoRoom,
-    Failed,
+crate::pub_enums! {
+    /// How writing an entry ended.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum End { Written, NoRoom, Failed, }
 }
 
-/// The entries of the folder, as far as this process knows, and the counters.
-#[derive(Debug, Default)]
-pub(super) struct Index {
-    slots: HashMap<u128, Slot>,
-    /// The entries that may be evicted, the oldest first. Some may be gone or used by now.
-    found: VecDeque<u128>,
-    versions: u64,
-    bytes: u64,
-    /// Bytes of the entries that are not in use.
-    idle: u64,
-    /// Bytes of the entries whose files are not there yet.
-    writing: u64,
-    hits: u64,
-    pub misses: u64,
-    stored: u64,
-    evicted: u64,
-    write_errors: u64,
-    no_room: u64,
+crate::pub_structs! {
+    /// The entries of the folder, as far as this process knows, and the counters.
+    #[derive(Debug, Default)]
+    pub(super) struct Index {
+        slots: HashMap<u128, Slot>,
+        found: VecDeque<u128> => "The entries that may be evicted, the oldest first. Some may be gone or used by now.", versions: u64,
+        bytes: u64, idle: u64 => "Bytes of the entries that are not in use.",
+        writing: u64 => "Bytes of the entries whose files are not there yet.", hits: u64, pub misses: u64, stored: u64, evicted: u64,
+        write_errors: u64, no_room: u64,
+    }
 }
 
-fn list(dir: &Path) -> Result<std::fs::ReadDir> {
-    crate::guard::check(dir).and_then(|()| std::fs::read_dir(dir))
-}
+crate::short_fns!(fn list(dir: &Path) -> Result<std::fs::ReadDir> => crate::guard::check(dir).and_then(|()| std::fs::read_dir(dir)););
 
 impl Index {
     /// Lists `dir`, and removes the temporary files of writers that were stopped, and entries above `max_age`.
@@ -84,39 +70,12 @@ impl Index {
         Ok(index)
     }
 
-    pub fn stats(&self) -> DiskCacheStats {
-        DiskCacheStats {
-            hits: self.hits,
-            misses: self.misses,
-            stored: self.stored,
-            evicted: self.evicted,
-            write_errors: self.write_errors,
-            no_room: self.no_room,
-            entries: self.slots.len() as u64,
-            bytes: self.bytes,
-        }
-    }
-
-    /// Whether entry `key` is there, as far as this process knows.
-    pub fn contains(&self, key: u128) -> bool {
-        self.slots.contains_key(&key)
-    }
-
-    /// Bytes of the entries on the drive, without those that are still to be written.
-    pub fn on_disk(&self) -> u64 {
-        self.bytes - self.writing
-    }
-
-    /// The caller is going to read entry `key`, if it is there, so it is not evicted.
-    pub fn claim(&mut self, key: u128) {
-        if let Some(&slot) = self.slots.get(&key) {
-            self.set(key, Some(Slot { used: true, ..slot }));
-        }
-    }
-
-    fn new_version(&mut self) -> u64 {
-        self.versions += 1;
-        self.versions
+    crate::short_fns! {
+        pub fn stats(&self) -> DiskCacheStats => { DiskCacheStats { hits: self.hits, misses: self.misses, stored: self.stored, evicted: self.evicted, write_errors: self.write_errors, no_room: self.no_room, entries: self.slots.len() as u64, bytes: self.bytes, } };
+        pub fn contains(&self, key: u128) -> bool => self.slots.contains_key(&key) => "Whether entry `key` is there, as far as this process knows.";
+        pub fn on_disk(&self) -> u64 => self.bytes - self.writing => "Bytes of the entries on the drive, without those that are still to be written.";
+        pub fn claim(&mut self, key: u128) => { if let Some(&slot) = self.slots.get(&key) { self.set(key, Some(Slot { used: true, ..slot })); } } => "The caller is going to read entry `key`, if it is there, so it is not evicted.";
+        fn new_version(&mut self) -> u64 => { self.versions += 1; self.versions };
     }
 
     /// Replaces or removes the slot of `key`, and keeps the sums.
@@ -139,19 +98,9 @@ impl Index {
         }
     }
 
-    /// Counts entry `key` and returns its version.
-    fn insert(&mut self, key: u128, len: u64, used: bool, writing: bool) -> u64 {
-        let version = self.new_version();
-        self.set(key, Some(Slot { len, version, used, writing }));
-        version
-    }
-
-    /// Entry `key` is about to be read, without the lock. From now on it is in use, so it is not evicted. Returns its
-    /// version, for [`Index::hit`] or [`Index::forget`]: by then another thread may have replaced or deleted the file.
-    pub fn look(&mut self, key: u128) -> Option<u64> {
-        let slot = *self.slots.get(&key)?;
-        self.set(key, Some(Slot { used: true, ..slot }));
-        Some(slot.version)
+    crate::short_fns! {
+        fn insert(&mut self, key: u128, len: u64, used: bool, writing: bool) -> u64 => { let version = self.new_version(); self.set(key, Some(Slot { len, version, used, writing })); version } => "Counts entry `key` and returns its version.";
+        pub fn look(&mut self, key: u128) -> Option<u64> => { let slot = *self.slots.get(&key)?; self.set(key, Some(Slot { used: true, ..slot })); Some(slot.version) } => "Entry `key` is about to be read, without the lock. From now on it is in use, so it is not evicted. Returns its\nversion, for [`Index::hit`] or [`Index::forget`]: by then another thread may have replaced or deleted the file.";
     }
 
     /// Entry `key`, of `len` bytes, was read. `seen` is what [`Index::look`] returned.
@@ -190,29 +139,10 @@ impl Index {
         gone
     }
 
-    /// Entry `key` could not be used: it is missing, out of date or damaged. `seen` is what [`Index::look`] returned:
-    /// an entry that was written since then stays, and so does one that is being written.
-    pub fn forget(&mut self, dir: &Path, key: u128, seen: Option<u64>) {
-        self.misses += 1;
-        if self.slots.get(&key).is_some_and(|slot| Some(slot.version) == seen && !slot.writing) {
-            self.delete(dir, key);
-        }
-    }
-
-    /// What the other entries may take, if `need` bytes fit within `max` once those that are not in use are gone.
-    fn rest(&self, need: u64, max: u64) -> Option<u64> {
-        max.checked_sub(need).filter(|&rest| self.bytes - self.idle <= rest)
-    }
-
-    /// Whether to make entry `key` of `need` bytes: it is not being written already, and would find room within `max`.
-    /// Counts it if there is no room.
-    pub fn wants(&mut self, key: u128, need: u64, max: Option<u64>) -> bool {
-        if self.slots.contains_key(&key) {
-            return false;
-        }
-        let fits = max.is_none_or(|max| self.rest(need, max).is_some());
-        self.no_room += u64::from(!fits);
-        fits
+    crate::short_fns! {
+        pub fn forget(&mut self, dir: &Path, key: u128, seen: Option<u64>) => { self.misses += 1; if self.slots.get(&key).is_some_and(|slot| Some(slot.version) == seen && !slot.writing) { self.delete(dir, key); } } => "Entry `key` could not be used: it is missing, out of date or damaged. `seen` is what [`Index::look`] returned:\nan entry that was written since then stays, and so does one that is being written.";
+        fn rest(&self, need: u64, max: u64) -> Option<u64> => max.checked_sub(need).filter(|&rest| self.bytes - self.idle <= rest) => "What the other entries may take, if `need` bytes fit within `max` once those that are not in use are gone.";
+        pub fn wants(&mut self, key: u128, need: u64, max: Option<u64>) -> bool => { if self.slots.contains_key(&key) { return false; } let fits = max.is_none_or(|max| self.rest(need, max).is_some()); self.no_room += u64::from(!fits); fits } => "Whether to make entry `key` of `need` bytes: it is not being written already, and would find room within `max`.\nCounts it if there is no room.";
     }
 
     /// Makes room for `need` bytes within `max`, by deleting entries that are not in use. If all of them are too few, it
@@ -300,30 +230,11 @@ mod tests {
     use super::*;
     use folo_test_support::TestDir;
 
-    /// Entries and bytes as counted, which must be what is in the folder.
-    #[track_caller]
-    fn counted(index: &Index, dir: &Path) -> (u64, u64) {
-        let on_disk = Index::scan(dir, SystemTime::now(), None).unwrap().stats();
-        let stats = index.stats();
-        assert_eq!((stats.entries, stats.bytes), (on_disk.entries, on_disk.bytes));
-        let idle = index.slots.values().filter(|slot| !slot.used).map(|slot| slot.len).sum::<u64>();
-        assert_eq!((index.idle, index.writing), (idle, 0));
-        (stats.entries, stats.bytes)
-    }
-
-    fn file(dir: &Path, key: u128, len: usize) {
-        std::fs::write(entry::path(dir, key), vec![0; len]).unwrap();
-    }
-
-    /// Stores an entry as one thread does, optionally within a byte limit.
-    fn store_limited(index: &mut Index, dir: &Path, key: u128, len: usize, max: Option<u64>) {
-        let reserved = index.reserve(dir, key, len as u64, max).unwrap();
-        file(dir, key, len);
-        index.finish(dir, key, reserved, End::Written);
-    }
-
-    fn store(index: &mut Index, dir: &Path, key: u128, len: usize) {
-        store_limited(index, dir, key, len, None);
+    crate::short_fns! {
+        #[track_caller] fn counted(index: &Index, dir: &Path) -> (u64, u64) => { let on_disk = Index::scan(dir, SystemTime::now(), None).unwrap().stats(); let stats = index.stats(); assert_eq!((stats.entries, stats.bytes), (on_disk.entries, on_disk.bytes)); let idle = index.slots.values().filter(|slot| !slot.used).map(|slot| slot.len).sum::<u64>(); assert_eq!((index.idle, index.writing), (idle, 0)); (stats.entries, stats.bytes) } => "Entries and bytes as counted, which must be what is in the folder.";
+        fn file(dir: &Path, key: u128, len: usize) => { std::fs::write(entry::path(dir, key), vec![0; len]).unwrap(); };
+        fn store_limited(index: &mut Index, dir: &Path, key: u128, len: usize, max: Option<u64>) => { let reserved = index.reserve(dir, key, len as u64, max).unwrap(); file(dir, key, len); index.finish(dir, key, reserved, End::Written); } => "Stores an entry as one thread does, optionally within a byte limit.";
+        fn store(index: &mut Index, dir: &Path, key: u128, len: usize) => { store_limited(index, dir, key, len, None); };
     }
 
     #[test]

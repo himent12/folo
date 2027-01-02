@@ -48,39 +48,15 @@ crate::data_structs! {
 }
 
 impl DepthUnits {
-    /// Fails when a value is not finite and positive.
-    pub fn check(&self) -> Result<()> {
-        for (name, v) in [("depth_scale", self.depth_scale), ("normalized_max", self.normalized_max)] {
-            ensure_cfg!(v.is_finite() && v > 0.0, "{name} must be finite and positive, got {v}");
-        }
-        Ok(())
-    }
+    crate::short_fns!(pub fn check(&self) -> Result<()> => { for (name, v) in [("depth_scale", self.depth_scale), ("normalized_max", self.normalized_max)] { ensure_cfg!(v.is_finite() && v > 0.0, "{name} must be finite and positive, got {v}"); } Ok(()) } => "Fails when a value is not finite and positive.";);
 }
 
 impl DepthMap {
-    /// Wraps depths given row by row.
-    pub fn new(width: u32, height: u32, data: Vec<f32>) -> Result<Self> {
-        if data.len() as u64 != u64::from(width) * u64::from(height) {
-            bail_cfg!("a {width}x{height} depth map needs {width} x {height} values, got {}", data.len());
-        }
-        Ok(DepthMap { width, height, data })
-    }
-
-    /// Whether a depth was measured: 0, negative and non-finite values were not.
-    pub fn is_valid(depth: f32) -> bool {
-        depth > 0.0 && depth.is_finite()
-    }
-
-    /// Number of pixels with a measured depth.
-    pub fn num_valid(&self) -> usize {
-        self.data.iter().filter(|&&d| Self::is_valid(d)).count()
-    }
-
-    /// Mirrors the map left to right.
-    pub fn flip_horizontal(&mut self) {
-        if self.width > 0 {
-            self.data.chunks_exact_mut(self.width as usize).for_each(<[f32]>::reverse);
-        }
+    crate::short_fns! {
+        pub fn new(width: u32, height: u32, data: Vec<f32>) -> Result<Self> => { if data.len() as u64 != u64::from(width) * u64::from(height) { bail_cfg!("a {width}x{height} depth map needs {width} x {height} values, got {}", data.len()); } Ok(DepthMap { width, height, data }) } => "Wraps depths given row by row.";
+        pub fn is_valid(depth: f32) -> bool => depth > 0.0 && depth.is_finite() => "Whether a depth was measured: 0, negative and non-finite values were not.";
+        pub fn num_valid(&self) -> usize => self.data.iter().filter(|&&d| Self::is_valid(d)).count() => "Number of pixels with a measured depth.";
+        pub fn flip_horizontal(&mut self) => { if self.width > 0 { self.data.chunks_exact_mut(self.width as usize).for_each(<[f32]>::reverse); } } => "Mirrors the map left to right.";
     }
 
     /// The map on a grid of `stride`-pixel cells over a letterboxed image: `out / stride` rows and columns.
@@ -139,15 +115,12 @@ impl DepthMap {
     }
 }
 
-/// The pixels of a depth map that one row or column of cells covers.
-struct Span {
-    /// The pixel at the centre.
-    nearest: usize,
-    /// The centre, in pixels of the depth map.
-    centre: f32,
-    /// The pixels whose centres are inside, `start..end`.
-    start: usize,
-    end: usize,
+crate::pub_structs! {
+    /// The pixels of a depth map that one row or column of cells covers.
+    struct Span {
+        nearest: usize => "The pixel at the centre.", centre: f32 => "The centre, in pixels of the depth map.",
+        start: usize => "The pixels whose centres are inside, `start..end`.", end: usize,
+    }
 }
 
 impl Span {
@@ -168,9 +141,7 @@ impl Span {
     }
 }
 
-fn png_error(path: &Path, e: impl ToString) -> DataError {
-    DataError::image(path, e.to_string().trim())
-}
+crate::short_fns!(fn png_error(path: &Path, e: impl ToString) -> DataError => DataError::image(path, e.to_string().trim()););
 
 /// A decoder of a PNG with one channel of 8 or 16 bits.
 fn depth_decoder<R: BufRead + Seek>(mut src: R, path: &Path) -> Result<png::PngDecoder<R>> {
@@ -190,10 +161,7 @@ fn depth_decoder<R: BufRead + Seek>(mut src: R, path: &Path) -> Result<png::PngD
     Err(png_error(path, m))
 }
 
-/// Decodes a grayscale PNG with 8 or 16 bits per pixel. The value 0 stays 0, not measured.
-pub fn decode_depth(bytes: &[u8], units: &DepthUnits) -> Result<DepthMap> {
-    decode_with_path(bytes, units, Path::new(""))
-}
+crate::short_fns!(pub fn decode_depth(bytes: &[u8], units: &DepthUnits) -> Result<DepthMap> => decode_with_path(bytes, units, Path::new("")) => "Decodes a grayscale PNG with 8 or 16 bits per pixel. The value 0 stays 0, not measured.";);
 
 fn decode_with_path(bytes: &[u8], units: &DepthUnits, path: &Path) -> Result<DepthMap> {
     units.check()?;
@@ -215,10 +183,7 @@ fn decode_with_path(bytes: &[u8], units: &DepthUnits, path: &Path) -> Result<Dep
     DepthMap::new(width, height, data)
 }
 
-/// Reads a depth PNG.
-pub fn read_depth(path: &Path, units: &DepthUnits) -> Result<DepthMap> {
-    crate::buffers::read_file_bytes(path, |bytes| decode_with_path(bytes, units, path))
-}
+crate::short_fns!(pub fn read_depth(path: &Path, units: &DepthUnits) -> Result<DepthMap> => crate::buffers::read_file_bytes(path, |bytes| decode_with_path(bytes, units, path)) => "Reads a depth PNG.";);
 
 /// Encodes a map as a 16-bit grayscale PNG with `depth_scale` steps per metre.
 ///
@@ -251,11 +216,7 @@ crate::data_structs! {
 }
 
 impl DepthSample {
-    /// Mirrors the image and its depth map.
-    pub fn flip_horizontal(&mut self) {
-        crate::augment::flip_lr_image(&mut self.image);
-        self.depth.flip_horizontal();
-    }
+    crate::short_fns!(pub fn flip_horizontal(&mut self) => { crate::augment::flip_lr_image(&mut self.image); self.depth.flip_horizontal(); } => "Mirrors the image and its depth map.";);
 }
 
 /// Fails unless both sizes have the same shape, up to one pixel of rounding.
@@ -307,30 +268,17 @@ crate::data_structs! {
 }
 
 impl DepthFiles {
-    /// The files, in order.
-    pub fn entries(&self) -> &[DepthEntry] {
-        &self.entries
-    }
+    crate::short_fns!(pub fn entries(&self) -> &[DepthEntry] => &self.entries => "The files, in order.";);
 }
 
 impl DepthDataset for DepthFiles {
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-    fn get(&self, index: usize) -> Result<DepthSample> {
-        let e = self.entries.get(index).ok_or(DataError::OutOfRange { index, len: self.entries.len() })?;
-        let (image, depth) = (read_image(&e.image)?, read_depth(&e.depth, &self.units)?);
-        check_sizes((image.width, image.height), (depth.width, depth.height))
-            .map_err(|m| DataError::image(&e.depth, m))?;
-        Ok(DepthSample { image, depth })
+    crate::short_fns! {
+        fn len(&self) -> usize => self.entries.len();
+        fn get(&self, index: usize) -> Result<DepthSample> => { let e = self.entries.get(index).ok_or(DataError::OutOfRange { index, len: self.entries.len() })?; let (image, depth) = (read_image(&e.image)?, read_depth(&e.depth, &self.units)?); check_sizes((image.width, image.height), (depth.width, depth.height)) .map_err(|m| DataError::image(&e.depth, m))?; Ok(DepthSample { image, depth }) };
     }
 }
 
-/// The depth map of an image: the last `images` folder of its path becomes `depths` and the extension `.png`
-/// (`ds/images/train/a.jpg` → `ds/depths/train/a.png`).
-pub fn depth_path_for(image: &Path) -> PathBuf {
-    yolo::sibling_path_for(image, Path::new("depths"), "png").unwrap_or_else(|| image.with_extension("png"))
-}
+crate::short_fns!(pub fn depth_path_for(image: &Path) -> PathBuf => yolo::sibling_path_for(image, Path::new("depths"), "png").unwrap_or_else(|| image.with_extension("png")) => "The depth map of an image: the last `images` folder of its path becomes `depths` and the extension `.png`\n(`ds/images/train/a.jpg` → `ds/depths/train/a.png`).";);
 
 /// Checks the headers of an image and its depth map, and returns whether the map has 8 bits.
 fn probe(image: &Path, depth: &Path) -> Result<bool, (IssueKind, PathBuf, String)> {
@@ -350,12 +298,7 @@ fn probe(image: &Path, depth: &Path) -> Result<bool, (IssueKind, PathBuf, String
     Ok(normalized)
 }
 
-/// Opens a folder with `images/{train,val,test}/` and `depths/{train,val,test}/` ([`depth_path_for`]).
-///
-/// It reads the header of every file. Images without a depth map of the same shape are left out and reported.
-pub fn open_depth(path: impl AsRef<Path>, units: &DepthUnits) -> Result<LoadedDepth> {
-    open_depth_splits(path, units, &Split::ALL)
-}
+crate::short_fns!(pub fn open_depth(path: impl AsRef<Path>, units: &DepthUnits) -> Result<LoadedDepth> => open_depth_splits(path, units, &Split::ALL) => "Opens a folder with `images/{train,val,test}/` and `depths/{train,val,test}/` ([`depth_path_for`]).\n\nIt reads the header of every file. Images without a depth map of the same shape are left out and reported.";);
 
 /// [`open_depth`] for some of the splits. The others stay empty, and the report does not count their images. Their folders
 /// are still listed, but none of their files is opened.
@@ -487,36 +430,18 @@ pub fn epoch_batches<'a>(
 }
 
 impl SyntheticDepthConfig {
-    /// Fails when a setting is out of range.
-    pub fn check(&self) -> Result<()> {
-        if !(16..=8192).contains(&self.width) || !(16..=8192).contains(&self.height) {
-            bail_cfg!(
-                "synthetic images must have 16 to 8192 pixels per side, got {}x{}",
-                self.width,
-                self.height
-            );
-        }
-        crate::synthetic::check_unit_fractions(&[
-            ("dropout", self.dropout),
-            ("val_fraction", self.val_fraction),
-        ])
-    }
-
-    fn split_range(&self, split: Split) -> std::ops::Range<usize> {
-        crate::synthetic::split_range(self.images, self.val_fraction, split)
+    crate::short_fns! {
+        pub fn check(&self) -> Result<()> => { if !(16..=8192).contains(&self.width) || !(16..=8192).contains(&self.height) { bail_cfg!( "synthetic images must have 16 to 8192 pixels per side, got {}x{}", self.width, self.height ); } crate::synthetic::check_unit_fractions(&[ ("dropout", self.dropout), ("val_fraction", self.val_fraction), ]) } => "Fails when a setting is out of range.";
+        fn split_range(&self, split: Split) -> std::ops::Range<usize> => crate::synthetic::split_range(self.images, self.val_fraction, split);
     }
 }
 
 type Vec3 = [f32; 3];
 
-fn dot(a: Vec3, b: Vec3) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
+crate::short_fns!(fn dot(a: Vec3, b: Vec3) -> f32 => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];);
 
-struct Sphere {
-    centre: Vec3,
-    radius: f32,
-    color: Vec3,
+crate::pub_structs! {
+    struct Sphere { centre: Vec3, radius: f32, color: Vec3, }
 }
 
 /// Direction to the light, of length 1.
@@ -524,14 +449,9 @@ const LIGHT: Vec3 = [-0.48, -0.64, -0.6];
 /// Colour that far surfaces fade to.
 const HAZE: Vec3 = [170.0, 185.0, 205.0];
 
-/// A room seen by a camera at the origin that looks along `z`, with `y` pointing down: a floor, a wall across the view,
-/// and spheres on the floor. Lengths are in metres.
-struct Scene {
-    floor_y: f32,
-    /// The wall is where `z + slope * x = distance`.
-    wall: [f32; 2],
-    colors: [Vec3; 2],
-    spheres: Vec<Sphere>,
+crate::pub_structs! {
+    #[doc = "A room seen by a camera at the origin that looks along `z`, with `y` pointing down: a floor, a wall across the view,\nand spheres on the floor. Lengths are in metres."]
+    struct Scene { floor_y: f32, wall: [f32; 2] => "The wall is where `z + slope * x = distance`.", colors: [Vec3; 2], spheres: Vec<Sphere>, }
 }
 
 impl Scene {
@@ -602,32 +522,20 @@ pub fn generate_depth(cfg: &SyntheticDepthConfig, index: usize) -> Result<DepthS
     Ok(DepthSample { image, depth: DepthMap { width: w, height: h, data } })
 }
 
-/// Rendered rooms with a floor, a wall and spheres, whose depth is known exactly. Images are drawn on
-/// [`DepthDataset::get`], with the same pixels and depths on every computer.
-#[derive(Clone, Debug)]
-pub struct SyntheticDepth {
-    cfg: SyntheticDepthConfig,
-    range: std::ops::Range<usize>,
+crate::pub_structs! {
+    #[doc = "Rendered rooms with a floor, a wall and spheres, whose depth is known exactly. Images are drawn on\n[`DepthDataset::get`], with the same pixels and depths on every computer."]
+    #[derive(Clone, Debug)]
+    pub struct SyntheticDepth { cfg: SyntheticDepthConfig, range: std::ops::Range<usize>, }
 }
 
 impl SyntheticDepth {
-    /// One split of the dataset.
-    pub fn new(cfg: SyntheticDepthConfig, split: Split) -> Result<Self> {
-        cfg.check()?;
-        let range = cfg.split_range(split);
-        Ok(SyntheticDepth { cfg, range })
-    }
+    crate::short_fns!(pub fn new(cfg: SyntheticDepthConfig, split: Split) -> Result<Self> => { cfg.check()?; let range = cfg.split_range(split); Ok(SyntheticDepth { cfg, range }) } => "One split of the dataset.";);
 }
 
 impl DepthDataset for SyntheticDepth {
-    fn len(&self) -> usize {
-        self.range.len()
-    }
-    fn get(&self, index: usize) -> Result<DepthSample> {
-        if index >= self.len() {
-            return Err(DataError::OutOfRange { index, len: self.len() });
-        }
-        generate_depth(&self.cfg, self.range.start + index)
+    crate::short_fns! {
+        fn len(&self) -> usize => self.range.len();
+        fn get(&self, index: usize) -> Result<DepthSample> => { if index >= self.len() { return Err(DataError::OutOfRange { index, len: self.len() }); } generate_depth(&self.cfg, self.range.start + index) };
     }
 }
 

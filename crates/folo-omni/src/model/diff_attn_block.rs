@@ -14,15 +14,12 @@ use super::fused_gpu::{can_fuse_qk_rmsnorm_rope2d, group_norm_film_act_infer, qk
 use super::ops::{match_dtype, safe_groups};
 use crate::error::{OmniError, Result, ensure_omni, omni_to_nn_err};
 
-/// Bottleneck 2-D spatial self-attention block using [`DiffMultiHeadAttention`] with QK-RMSNorm,
-/// 2-D RoPE over paired subspaces `(Q1, K1)` / `(Q2, K2)`, and per-head `RmsNorm` stabilisation.
-///
-/// Tensor names: `norm.{weight,bias}`, `attn.{lambda_q1,lambda_k1,lambda_q2,lambda_k2,qkv.*,q_norm.*,k_norm.*,subln.*,out_proj.*}`.
-pub struct DiffBottleneckAttnBlock {
-    /// Pre-attention GroupNorm.
-    pub norm: GroupNorm,
-    /// Differential multi-head self-attention (`qk_norm = true`).
-    pub attn: DiffMultiHeadAttention,
+crate::pub_structs! {
+    #[doc = "Bottleneck 2-D spatial self-attention block using [`DiffMultiHeadAttention`] with QK-RMSNorm,\n2-D RoPE over paired subspaces `(Q1, K1)` / `(Q2, K2)`, and per-head `RmsNorm` stabilisation.\n\nTensor names: `norm.{weight,bias}`, `attn.{lambda_q1,lambda_k1,lambda_q2,lambda_k2,qkv.*,q_norm.*,k_norm.*,subln.*,out_proj.*}`."]
+    pub struct DiffBottleneckAttnBlock {
+        pub norm: GroupNorm => "Pre-attention GroupNorm.",
+        pub attn: DiffMultiHeadAttention => "Differential multi-head self-attention (`qk_norm = true`).",
+    }
 }
 
 impl DiffBottleneckAttnBlock {
@@ -43,17 +40,9 @@ impl DiffBottleneckAttnBlock {
         Ok(Self { norm, attn })
     }
 
-    fn forward_residual(&self, x: &Tensor, run: impl FnOnce(&Tensor) -> Result<Tensor>) -> Result<Tensor> {
-        let out = {
-            let h = group_norm_film_act_infer(&self.norm, x, None, None, NormAct::None)?;
-            run(&h)?
-        };
-        Ok(match_dtype(x, out.dtype())?.add(&out)?)
-    }
-
-    /// Run `x + diff_attn(norm(x), rope2d)` on `[B, C, H, W]`.
-    pub fn forward(&self, x: &Tensor, rope2d: &RoPE2d) -> Result<Tensor> {
-        self.forward_residual(x, |h| self.forward_attn_2d(h, rope2d))
+    crate::short_fns! {
+        fn forward_residual(&self, x: &Tensor, run: impl FnOnce(&Tensor) -> Result<Tensor>) -> Result<Tensor> => { let out = { let h = group_norm_film_act_infer(&self.norm, x, None, None, NormAct::None)?; run(&h)? }; Ok(match_dtype(x, out.dtype())?.add(&out)?) };
+        pub fn forward(&self, x: &Tensor, rope2d: &RoPE2d) -> Result<Tensor> => self.forward_residual(x, |h| self.forward_attn_2d(h, rope2d)) => "Run `x + diff_attn(norm(x), rope2d)` on `[B, C, H, W]`.";
     }
 
     /// Run `x + diff_attn_windowed(norm(x), rope2d, window, shift)` on `[B, C, H, W]`.
@@ -78,30 +67,9 @@ impl DiffBottleneckAttnBlock {
         self.forward_residual(x, |h| self.forward_attn_2d_windowed(h, rope2d, window, shift))
     }
 
-    fn forward_attn_2d(&self, x: &Tensor, rope2d: &RoPE2d) -> Result<Tensor> {
-        let (b, c, h, w) = expect_dims!(x, dims4, "DiffBottleneckAttnBlock: expected NCHW")?;
-        let out = {
-            let tokens = x.reshape([b, c, h * w])?.transpose(1, 2)?;
-            self.forward_tokens(&tokens, rope2d, h, w, None)?
-        };
-        Ok(out.transpose(1, 2)?.contiguous()?.reshape([b, c, h, w])?)
-    }
-
-    fn forward_attn_2d_windowed(
-        &self,
-        x: &Tensor,
-        rope2d: &RoPE2d,
-        window: usize,
-        shift: usize,
-    ) -> Result<Tensor> {
-        let (b, c, h, w) = x.dims4()?;
-        ensure_omni!(
-            window > 0 && shift < window,
-            "DiffBottleneckAttnBlock: invalid window={window}, shift={shift}"
-        );
-        folo_nn::WindowAttention::Differential.map(x, [b, c, h, w], window, shift, |tokens, mask| {
-            self.forward_tokens(tokens, rope2d, window, window, mask)
-        })
+    crate::short_fns! {
+        fn forward_attn_2d(&self, x: &Tensor, rope2d: &RoPE2d) -> Result<Tensor> => { let (b, c, h, w) = expect_dims!(x, dims4, "DiffBottleneckAttnBlock: expected NCHW")?; let out = { let tokens = x.reshape([b, c, h * w])?.transpose(1, 2)?; self.forward_tokens(&tokens, rope2d, h, w, None)? }; Ok(out.transpose(1, 2)?.contiguous()?.reshape([b, c, h, w])?) };
+        fn forward_attn_2d_windowed( &self, x: &Tensor, rope2d: &RoPE2d, window: usize, shift: usize, ) -> Result<Tensor> => { let (b, c, h, w) = x.dims4()?; ensure_omni!( window > 0 && shift < window, "DiffBottleneckAttnBlock: invalid window={window}, shift={shift}" ); folo_nn::WindowAttention::Differential.map(x, [b, c, h, w], window, shift, |tokens, mask| { self.forward_tokens(tokens, rope2d, window, window, mask) }) };
     }
 
     /// Run `DiffMultiHeadAttention` on `[B, N, D]` (`N = gh * gw`), using fused
@@ -164,9 +132,8 @@ impl DiffBottleneckAttnBlock {
 
 folo_nn::impl_module_children!(DiffBottleneckAttnBlock => norm, attn);
 
-struct DiffAttnCheckpointPair {
-    block: Arc<DiffBottleneckAttnBlock>,
-    rope: Arc<RoPE2d>,
+crate::pub_structs! {
+    struct DiffAttnCheckpointPair { block: Arc<DiffBottleneckAttnBlock>, rope: Arc<RoPE2d>, }
 }
 
 folo_nn::impl_module_children!(DiffAttnCheckpointPair => (deref "block": block), (deref "rope": rope));

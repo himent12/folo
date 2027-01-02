@@ -65,27 +65,18 @@ macro_rules! for_loss_fields {
 }
 
 impl OmniLossValues {
-    pub(crate) fn vision_only(loss: &Tensor) -> Result<Self> {
-        let det = with_autocast(false, || loss.detach().to_device(Device::Cpu)?.item::<f32>())?;
-        Ok(Self { total: det, det, ..Self::default() })
-    }
+    crate::short_fns!(pub(crate) fn vision_only(loss: &Tensor) -> Result<Self> => { let det = with_autocast(false, || loss.detach().to_device(Device::Cpu)?.item::<f32>())?; Ok(Self { total: det, det, ..Self::default() }) };);
 
     pub(crate) fn as_array(&self) -> [f32; NUM_LOSS_SLOTS] {
         macro_rules! arr { ($($f:ident),+) => { [self.total, $(self.$f),+] }; }
         for_loss_fields!(arr)
     }
 
-    /// True if all scalar loss values are finite.
-    pub fn is_finite(&self) -> bool {
-        self.as_array().iter().all(|v| v.is_finite())
-    }
+    crate::short_fns!(pub fn is_finite(&self) -> bool => self.as_array().iter().all(|v| v.is_finite()) => "True if all scalar loss values are finite.";);
 }
 
 impl OmniLoss {
-    pub(super) fn vision_only(total: Tensor) -> Result<Self> {
-        let values = OmniLossValues::vision_only(&total)?;
-        Ok(Self::from_values(total, values, None))
-    }
+    crate::short_fns!(pub(super) fn vision_only(total: Tensor) -> Result<Self> => { let values = OmniLossValues::vision_only(&total)?; Ok(Self::from_values(total, values, None)) };);
 
     pub(super) fn from_values(
         total: Tensor,
@@ -110,10 +101,7 @@ impl OmniLoss {
         for_loss_fields!(vals)
     }
 
-    /// True if every reported loss component is finite.
-    pub fn is_finite(&self) -> bool {
-        self.values().is_finite()
-    }
+    crate::short_fns!(pub fn is_finite(&self) -> bool => self.values().is_finite() => "True if every reported loss component is finite.";);
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -123,23 +111,15 @@ pub(crate) struct StepPerceptionReuse {
     pub(crate) clean_lanes: Vec<bool>,
 }
 
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-#[derive(Debug, Clone)]
-pub(crate) struct OmniLossTensors {
-    pub(crate) total: Tensor,
-    pub(crate) known_finite: bool,
-    pub(crate) flow: Option<Tensor>,
-    pub(crate) perceptual: Option<Tensor>,
-    pub(crate) straightness: Option<Tensor>,
-    pub(crate) det: Option<Tensor>,
-    pub(crate) future_feat: Option<Tensor>,
-    pub(crate) future_det: Option<Tensor>,
-    pub(crate) temporal_det: Option<Tensor>,
-    pub(crate) shortcut: Option<Tensor>,
-    pub(crate) reward: Option<Tensor>,
-    pub(crate) done: Option<Tensor>,
-    pub(crate) action_prior: Option<Tensor>,
-    pub(crate) temporal_prior: Option<FuturePyramid>,
+crate::pub_structs! {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] #[derive(Debug, Clone)]
+    pub(crate) struct OmniLossTensors {
+        pub(crate) total: Tensor, pub(crate) known_finite: bool, pub(crate) flow: Option<Tensor>, pub(crate) perceptual: Option<Tensor>,
+        pub(crate) straightness: Option<Tensor>, pub(crate) det: Option<Tensor>, pub(crate) future_feat: Option<Tensor>,
+        pub(crate) future_det: Option<Tensor>, pub(crate) temporal_det: Option<Tensor>, pub(crate) shortcut: Option<Tensor>,
+        pub(crate) reward: Option<Tensor>, pub(crate) done: Option<Tensor>, pub(crate) action_prior: Option<Tensor>,
+        pub(crate) temporal_prior: Option<FuturePyramid>,
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -173,19 +153,7 @@ impl OmniLossTensors {
         Ok(())
     }
 
-    pub(crate) fn average(mut self, steps: usize) -> Result<Self> {
-        if steps > 1 {
-            let scale = 1.0f32 / steps as f32;
-            with_autocast(false, || -> Result<()> {
-                self.total = self.total.mul_scalar(scale)?;
-                for t in self.components().into_iter().flatten() {
-                    *t = t.mul_scalar(scale)?;
-                }
-                Ok(())
-            })?;
-        }
-        Ok(self)
-    }
+    crate::short_fns!(pub(crate) fn average(mut self, steps: usize) -> Result<Self> => { if steps > 1 { let scale = 1.0f32 / steps as f32; with_autocast(false, || -> Result<()> { self.total = self.total.mul_scalar(scale)?; for t in self.components().into_iter().flatten() { *t = t.mul_scalar(scale)?; } Ok(()) })?; } Ok(self) };);
 }
 
 impl OmniLossTensors {
@@ -194,43 +162,10 @@ impl OmniLossTensors {
         for_loss_fields!(refs)
     }
 
-    pub(crate) fn pack_12(&self, device: Device) -> Result<Tensor> {
-        with_autocast(false, || -> Result<Tensor> {
-            let mut slots = Vec::with_capacity(NUM_LOSS_SLOTS);
-            slots.push(self.total.detach().reshape([1])?);
-            for t in self.components_ref() {
-                slots.push(match t {
-                    Some(v) => v.detach().reshape([1])?,
-                    None => Tensor::zeros_with([1], DType::F32, device)?,
-                });
-            }
-            Ok(Tensor::cat(&slots, 0)?)
-        })
-    }
-
-    pub(crate) fn values_from_array(vals: &[f32; NUM_LOSS_SLOTS]) -> OmniLossValues {
-        OmniLossValues {
-            total: vals[0],
-            flow: vals[1],
-            perceptual: vals[2],
-            straightness: vals[3],
-            det: vals[4],
-            future_feat: vals[5],
-            future_det: vals[6],
-            temporal_det: vals[7],
-            shortcut: vals[8],
-            reward: vals[9],
-            done: vals[10],
-            action_prior: vals[11],
-        }
-    }
-
-    pub(crate) fn download_values(&self, device: Device) -> Result<OmniLossValues> {
-        check_wasm_gpu_readback(device, "OmniObjective::download_values")?;
-        let vals = with_autocast(false, || -> Result<Vec<f32>> {
-            Ok(self.pack_12(device)?.to_device(Device::Cpu)?.to_vec::<f32>()?)
-        })?;
-        Ok(Self::values_from_array(&vals.as_chunks::<NUM_LOSS_SLOTS>().0[0]))
+    crate::short_fns! {
+        pub(crate) fn pack_12(&self, device: Device) -> Result<Tensor> => with_autocast(false, || -> Result<Tensor> { let mut slots = Vec::with_capacity(NUM_LOSS_SLOTS); slots.push(self.total.detach().reshape([1])?); for t in self.components_ref() { slots.push(match t { Some(v) => v.detach().reshape([1])?, None => Tensor::zeros_with([1], DType::F32, device)?, }); } Ok(Tensor::cat(&slots, 0)?) });
+        pub(crate) fn values_from_array(vals: &[f32; NUM_LOSS_SLOTS]) -> OmniLossValues => { OmniLossValues { total: vals[0], flow: vals[1], perceptual: vals[2], straightness: vals[3], det: vals[4], future_feat: vals[5], future_det: vals[6], temporal_det: vals[7], shortcut: vals[8], reward: vals[9], done: vals[10], action_prior: vals[11], } };
+        pub(crate) fn download_values(&self, device: Device) -> Result<OmniLossValues> => { check_wasm_gpu_readback(device, "OmniObjective::download_values")?; let vals = with_autocast(false, || -> Result<Vec<f32>> { Ok(self.pack_12(device)?.to_device(Device::Cpu)?.to_vec::<f32>()?) })?; Ok(Self::values_from_array(&vals.as_chunks::<NUM_LOSS_SLOTS>().0[0])) };
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -246,8 +181,5 @@ impl OmniLossTensors {
         Ok(vals.as_chunks::<NUM_LOSS_SLOTS>().0.iter().map(Self::values_from_array).collect())
     }
 
-    pub(crate) fn into_omni_loss(self, device: Device) -> Result<OmniLoss> {
-        let v = self.download_values(device)?;
-        Ok(OmniLoss::from_values(self.total, v, self.temporal_prior))
-    }
+    crate::short_fns!(pub(crate) fn into_omni_loss(self, device: Device) -> Result<OmniLoss> => { let v = self.download_values(device)?; Ok(OmniLoss::from_values(self.total, v, self.temporal_prior)) };);
 }

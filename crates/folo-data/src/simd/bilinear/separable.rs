@@ -26,16 +26,13 @@ const OFFSETS: usize = 24;
 #[cfg(target_arch = "x86_64")]
 const LOAD: usize = 16;
 
-/// The source columns and weights of a row of output pixels.
-pub(crate) struct Columns {
-    taps: ScratchU32,
-    len: usize,
-    /// Source columns fall from left to right (a mirrored row).
-    #[cfg(target_arch = "x86_64")]
-    descending: bool,
-    /// Output pixels whose taps one 16-byte load covers: 4, 2 or 1.
-    #[cfg(target_arch = "x86_64")]
-    per_load: usize,
+crate::pub_structs! {
+    /// The source columns and weights of a row of output pixels.
+    pub(crate) struct Columns {
+        taps: ScratchU32, len: usize,
+        #[cfg(target_arch = "x86_64")] descending: bool => "Source columns fall from left to right (a mirrored row).",
+        #[cfg(target_arch = "x86_64")] per_load: usize => "Output pixels whose taps one 16-byte load covers: 4, 2 or 1.",
+    }
 }
 
 impl Columns {
@@ -115,30 +112,11 @@ impl Columns {
     #[cfg(not(target_arch = "x86_64"))]
     fn plan_shuffles(&mut self) {}
 
-    /// Blocks of eight output pixels, the last one padded.
-    #[inline]
-    pub(crate) fn blocks(&self) -> usize {
-        self.len.div_ceil(LANES)
-    }
-
-    /// `u32`s of a resampled row.
-    #[inline]
-    pub(crate) fn row_len(&self) -> usize {
-        self.blocks() * ROW
-    }
-
-    /// Byte offsets, from source column 0, of the leftmost and rightmost left tap of block `b`.
-    #[inline]
-    fn offsets(&self, b: usize) -> (usize, usize) {
-        let (first, last) = (self.taps[b * TAPS + OFFSETS], self.taps[b * TAPS + TAPS - 1]);
-        (first.min(last) as usize, first.max(last) as usize)
-    }
-
-    /// First and last source column that block `b` reads.
-    #[inline]
-    pub(crate) fn source(&self, b: usize) -> (i64, i64) {
-        let (lo, hi) = self.offsets(b);
-        ((lo / 3) as i64, (hi / 3) as i64 + 1)
+    crate::short_fns! {
+        #[inline] pub(crate) fn blocks(&self) -> usize => self.len.div_ceil(LANES) => "Blocks of eight output pixels, the last one padded.";
+        #[inline] pub(crate) fn row_len(&self) -> usize => self.blocks() * ROW => "`u32`s of a resampled row.";
+        #[inline] fn offsets(&self, b: usize) -> (usize, usize) => { let (first, last) = (self.taps[b * TAPS + OFFSETS], self.taps[b * TAPS + TAPS - 1]); (first.min(last) as usize, first.max(last) as usize) } => "Byte offsets, from source column 0, of the leftmost and rightmost left tap of block `b`.";
+        #[inline] pub(crate) fn source(&self, b: usize) -> (i64, i64) => { let (lo, hi) = self.offsets(b); ((lo / 3) as i64, (hi / 3) as i64 + 1) } => "First and last source column that block `b` reads.";
     }
 
     /// Interpolates `blocks` along x from the RGB bytes `src`, which start with source column `first`, into the
@@ -240,37 +218,21 @@ impl Columns {
         }
     }
 
-    #[inline]
-    fn block_taps(&self, blocks: Range<usize>) -> &[[u32; TAPS]] {
-        &self.taps.as_chunks().0[blocks]
-    }
-
-    /// Writes `blocks` of a row whose source is one flat colour.
-    #[inline]
-    pub(crate) fn fill(blocks: Range<usize>, rgb: [u8; 3], out: &mut [u32]) {
-        for block in &mut block_rows(out)[blocks] {
-            for (lanes, v) in block.as_chunks_mut::<LANES>().0.iter_mut().zip(rgb) {
-                *lanes = [(v as u32) << WBITS; LANES];
-            }
-        }
+    crate::short_fns! {
+        #[inline] fn block_taps(&self, blocks: Range<usize>) -> &[[u32; TAPS]] => &self.taps.as_chunks().0[blocks];
+        #[inline] pub(crate) fn fill(blocks: Range<usize>, rgb: [u8; 3], out: &mut [u32]) => { for block in &mut block_rows(out)[blocks] { for (lanes, v) in block.as_chunks_mut::<LANES>().0.iter_mut().zip(rgb) { *lanes = [(v as u32) << WBITS; LANES]; } } } => "Writes `blocks` of a row whose source is one flat colour.";
     }
 }
 
-#[inline]
-fn block_rows(row: &mut [u32]) -> &mut [[u32; ROW]] {
-    row.as_chunks_mut().0
-}
+crate::short_fns!(#[inline] fn block_rows(row: &mut [u32]) -> &mut [[u32; ROW]] => row.as_chunks_mut().0;);
 
-/// The two resampled rows that the current output row blends, kept while neighbouring output rows reuse them.
-pub(crate) struct RowPair {
-    rows: [ScratchU32; 2],
-    ys: [Option<i64>; 2],
+crate::pub_structs! {
+    /// The two resampled rows that the current output row blends, kept while neighbouring output rows reuse them.
+    pub(crate) struct RowPair { rows: [ScratchU32; 2], ys: [Option<i64>; 2], }
 }
 
 impl RowPair {
-    pub(crate) fn new() -> Self {
-        RowPair { rows: [ScratchU32::empty(), ScratchU32::empty()], ys: [None; 2] }
-    }
+    crate::short_fns!(pub(crate) fn new() -> Self => { RowPair { rows: [ScratchU32::empty(), ScratchU32::empty()], ys: [None; 2] } };);
 
     /// Resampled source rows `y0` and `y1` of `columns`, calling `make` for those not kept from the last call.
     #[inline]
@@ -295,20 +257,13 @@ impl RowPair {
     }
 }
 
-/// How `blend_to_planar_f32` maps bytes to floats.
-#[derive(Clone, Copy)]
-pub(crate) enum Scale {
-    /// `v as f32 * s`.
-    Mul(f32),
-    /// `v as f32 / 255.0`.
-    Div255,
+crate::pub_enums! {
+    /// How `blend_to_planar_f32` maps bytes to floats.
+    #[derive(Clone, Copy)]
+    pub(crate) enum Scale { Mul(f32) => "`v as f32 * s`.", Div255 => "`v as f32 / 255.0`.", }
 }
 
-#[inline]
-fn assert_rows(top: &[u32], bot: &[u32], wy: u32, w: usize) {
-    let blocks = w.div_ceil(LANES);
-    assert!(top.len() / ROW >= blocks && bot.len() / ROW >= blocks && wy <= WONE, "blend row bounds");
-}
+crate::short_fns!(#[inline] fn assert_rows(top: &[u32], bot: &[u32], wy: u32, w: usize) => { let blocks = w.div_ceil(LANES); assert!(top.len() / ROW >= blocks && bot.len() / ROW >= blocks && wy <= WONE, "blend row bounds"); };);
 
 /// Calls `write` with every pixel of the blend of `top` and `bot`.
 #[inline]

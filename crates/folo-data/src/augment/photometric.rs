@@ -19,32 +19,9 @@ pub const MIN_VISIBLE_AREA_RATIO: f32 = 0.2;
 /// division for every possible 9-pixel `u8` sum).
 const DIV9_MUL: u32 = 7282;
 
-#[inline]
-fn hsum_row(src: &[u8], dst: &mut [u32], w: usize) {
-    if w == 1 {
-        for c in 0..3 {
-            dst[c] = src[c] as u32 * 3;
-        }
-        return;
-    }
-    let last = (w - 1) * 3;
-    for c in 0..3 {
-        dst[c] = src[c] as u32 * 2 + src[3 + c] as u32;
-        dst[last + c] = src[last - 3 + c] as u32 + src[last + c] as u32 * 2;
-    }
-    let mid = (w - 2) * 3;
-    for (((o, &l), &c), &r) in
-        dst[3..3 + mid].iter_mut().zip(&src[..mid]).zip(&src[3..3 + mid]).zip(&src[6..6 + mid])
-    {
-        *o = l as u32 + c as u32 + r as u32;
-    }
-}
-
-#[inline]
-fn write_blurred_row(prev: &[u32], curr: &[u32], next: &[u32], dst: &mut [u8]) {
-    for (((o, &p), &c), &n) in dst.iter_mut().zip(prev).zip(curr).zip(next) {
-        *o = (((p + c + n + 4) * DIV9_MUL) >> 16) as u8;
-    }
+crate::short_fns! {
+    #[inline] fn hsum_row(src: &[u8], dst: &mut [u32], w: usize) => { if w == 1 { for c in 0..3 { dst[c] = src[c] as u32 * 3; } return; } let last = (w - 1) * 3; for c in 0..3 { dst[c] = src[c] as u32 * 2 + src[3 + c] as u32; dst[last + c] = src[last - 3 + c] as u32 + src[last + c] as u32 * 2; } let mid = (w - 2) * 3; for (((o, &l), &c), &r) in dst[3..3 + mid].iter_mut().zip(&src[..mid]).zip(&src[3..3 + mid]).zip(&src[6..6 + mid]) { *o = l as u32 + c as u32 + r as u32; } };
+    #[inline] fn write_blurred_row(prev: &[u32], curr: &[u32], next: &[u32], dst: &mut [u8]) => { for (((o, &p), &c), &n) in dst.iter_mut().zip(prev).zip(curr).zip(next) { *o = (((p + c + n + 4) * DIV9_MUL) >> 16) as u8; } };
 }
 
 /// Applies an in-place separable 3×3 box blur with clamped borders: each output byte is `((sum_9 + 4) / 9)`.
@@ -86,37 +63,19 @@ pub fn box_blur_3x3(img: &mut Image) {
     }
 }
 
-#[inline]
-pub(crate) fn grayscale_rgb_slice(buf: &mut [u8]) {
-    for px in buf.as_chunks_mut::<3>().0 {
-        let luma = ((77 * px[0] as u32 + 150 * px[1] as u32 + 29 * px[2] as u32 + 128) >> 8) as u8;
-        *px = [luma, luma, luma];
-    }
+crate::short_fns! {
+    #[inline] pub(crate) fn grayscale_rgb_slice(buf: &mut [u8]) => { for px in buf.as_chunks_mut::<3>().0 { let luma = ((77 * px[0] as u32 + 150 * px[1] as u32 + 29 * px[2] as u32 + 128) >> 8) as u8; *px = [luma, luma, luma]; } };
+    pub fn to_grayscale(img: &mut Image) => { let (stride, h) = (img.stride(), img.height as usize); if stride == 0 || h == 0 { return; } assert_image_data(img); for_bands(&mut img.data[..h * stride], stride, |_, band| grayscale_rgb_slice(band)); } => "Converts `img` in place to BT.601 integer luminance grayscale: `Y = (77*R + 150*G + 29*B + 128) >> 8`, replicated\nacross all three RGB channels.";
 }
 
-/// Converts `img` in place to BT.601 integer luminance grayscale: `Y = (77*R + 150*G + 29*B + 128) >> 8`, replicated
-/// across all three RGB channels.
-pub fn to_grayscale(img: &mut Image) {
-    let (stride, h) = (img.stride(), img.height as usize);
-    if stride == 0 || h == 0 {
-        return;
-    }
-    assert_image_data(img);
-    for_bands(&mut img.data[..h * stride], stride, |_, band| grayscale_rgb_slice(band));
-}
-
-/// Planned random-erasing cutout rectangles `[x0, y0, x1, y1]` (1–2 rectangles, zero heap allocations).
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ErasePlan {
-    rects: [[u32; 4]; 2],
-    len: usize,
+crate::pub_structs! {
+    /// Planned random-erasing cutout rectangles `[x0, y0, x1, y1]` (1–2 rectangles, zero heap allocations).
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct ErasePlan { rects: [[u32; 4]; 2], len: usize, }
 }
 
 impl ErasePlan {
-    #[inline]
-    pub(crate) fn rects(&self) -> &[[u32; 4]] {
-        &self.rects[..self.len]
-    }
+    crate::short_fns!(#[inline] pub(crate) fn rects(&self) -> &[[u32; 4]] => &self.rects[..self.len];);
 }
 
 /// Samples 1–2 mild cutout rectangles covering 2–10% of the `w x h` image area in total.
@@ -147,15 +106,9 @@ pub(crate) fn plan_erasing(w: u32, h: u32, rng: &mut Rng) -> ErasePlan {
     ErasePlan { rects, len: count }
 }
 
-#[inline]
-fn intersect_rect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
-    let (x1, y1) = (a[0].max(b[0]), a[1].max(b[1]));
-    [x1, y1, a[2].min(b[2]).max(x1), a[3].min(b[3]).max(y1)]
-}
-
-#[inline]
-fn rect_area(r: [f32; 4]) -> f32 {
-    (r[2] - r[0]).max(0.0) * (r[3] - r[1]).max(0.0)
+crate::short_fns! {
+    #[inline] fn intersect_rect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] => { let (x1, y1) = (a[0].max(b[0]), a[1].max(b[1])); [x1, y1, a[2].min(b[2]).max(x1), a[3].min(b[3]).max(y1)] };
+    #[inline] fn rect_area(r: [f32; 4]) -> f32 => (r[2] - r[0]).max(0.0) * (r[3] - r[1]).max(0.0);
 }
 
 /// Drops any box (and aligned weight) whose remaining visible area after masking `plan`'s cutout rectangles is `< 20%` of its area.
@@ -190,43 +143,11 @@ pub(crate) fn filter_erased_boxes(
     });
 }
 
-/// Exchanges the red and the blue channel (RGB to BGR and back) in place.
-pub fn swap_red_blue(img: &mut Image) {
-    assert_image_data(img);
-    let (stride, h) = (img.stride(), img.height as usize);
-    if stride > 0 && h > 0 {
-        crate::par::for_rows(&mut img.data[..h * stride], stride, |_, row| {
-            row.as_chunks_mut::<3>().0.iter_mut().for_each(|px| px.swap(0, 2));
-        });
-    }
-}
-
-/// Paints `plan`'s gray-114 cutout rectangles onto an interleaved `Image`.
-pub(crate) fn apply_erasing_image(img: &mut Image, plan: &ErasePlan) {
-    for &[x0, y0, x1, y1] in plan.rects() {
-        img.fill_rect(x0 as i64, y0 as i64, x1 as i64, y1 as i64, [PAD_VALUE; 3]);
-    }
-}
-
-/// Paints `plan`'s gray-114 cutout rectangles directly onto a planar destination buffer (`u8` or `f32 / 255.0`),
-/// bit-exact with [`apply_erasing_image`].
-pub(crate) fn apply_erasing_planar(dst: &mut PlanarDst<'_>, width: u32, plan: &ErasePlan) {
-    let w = width as usize;
-    for &[x0, y0, x1, y1] in plan.rects() {
-        let (lo, hi) = (x0 as usize, x1 as usize);
-        for y in y0 as usize..y1 as usize {
-            dst.row_slices(y, w).fill_range(lo, hi, [PAD_VALUE; 3]);
-        }
-    }
-}
-
-/// Applies mild random erasing / cutout: paints 1–2 small gray-114 rectangles covering 2–10% of the image area and
-/// drops any box whose remaining visible area falls below 20%.
-pub fn random_erasing(sample: &mut Sample, rng: &mut Rng) {
-    let (w, h) = (sample.image.width, sample.image.height);
-    let plan = plan_erasing(w, h, rng);
-    apply_erasing_image(&mut sample.image, &plan);
-    filter_erased_boxes(&mut sample.boxes, sample.weights.as_mut(), w, h, &plan);
+crate::short_fns! {
+    pub fn swap_red_blue(img: &mut Image) => { assert_image_data(img); let (stride, h) = (img.stride(), img.height as usize); if stride > 0 && h > 0 { crate::par::for_rows(&mut img.data[..h * stride], stride, |_, row| { row.as_chunks_mut::<3>().0.iter_mut().for_each(|px| px.swap(0, 2)); }); } } => "Exchanges the red and the blue channel (RGB to BGR and back) in place.";
+    pub(crate) fn apply_erasing_image(img: &mut Image, plan: &ErasePlan) => { for &[x0, y0, x1, y1] in plan.rects() { img.fill_rect(x0 as i64, y0 as i64, x1 as i64, y1 as i64, [PAD_VALUE; 3]); } } => "Paints `plan`'s gray-114 cutout rectangles onto an interleaved `Image`.";
+    pub(crate) fn apply_erasing_planar(dst: &mut PlanarDst<'_>, width: u32, plan: &ErasePlan) => { let w = width as usize; for &[x0, y0, x1, y1] in plan.rects() { let (lo, hi) = (x0 as usize, x1 as usize); for y in y0 as usize..y1 as usize { dst.row_slices(y, w).fill_range(lo, hi, [PAD_VALUE; 3]); } } } => "Paints `plan`'s gray-114 cutout rectangles directly onto a planar destination buffer (`u8` or `f32 / 255.0`),\nbit-exact with [`apply_erasing_image`].";
+    pub fn random_erasing(sample: &mut Sample, rng: &mut Rng) => { let (w, h) = (sample.image.width, sample.image.height); let plan = plan_erasing(w, h, rng); apply_erasing_image(&mut sample.image, &plan); filter_erased_boxes(&mut sample.boxes, sample.weights.as_mut(), w, h, &plan); } => "Applies mild random erasing / cutout: paints 1–2 small gray-114 rectangles covering 2–10% of the image area and\ndrops any box whose remaining visible area falls below 20%.";
 }
 
 #[cfg(test)]
@@ -276,14 +197,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn grayscale_formula_and_fixed_points() {
-        let mut img = Image { width: 3, height: 1, data: vec![255, 0, 0, 0, 255, 0, 123, 123, 123] };
-        to_grayscale(&mut img);
-        assert_eq!(img.pixel(0, 0), [((77 * 255 + 128) >> 8) as u8; 3]);
-        assert_eq!(img.pixel(1, 0), [((150 * 255 + 128) >> 8) as u8; 3]);
-        assert_eq!(img.pixel(2, 0), [123, 123, 123]);
-    }
+    crate::short_fns!(#[test] fn grayscale_formula_and_fixed_points() => { let mut img = Image { width: 3, height: 1, data: vec![255, 0, 0, 0, 255, 0, 123, 123, 123] }; to_grayscale(&mut img); assert_eq!(img.pixel(0, 0), [((77 * 255 + 128) >> 8) as u8; 3]); assert_eq!(img.pixel(1, 0), [((150 * 255 + 128) >> 8) as u8; 3]); assert_eq!(img.pixel(2, 0), [123, 123, 123]); };);
 
     #[test]
     fn erasing_drops_heavily_occluded_boxes_with_inclusion_exclusion() {

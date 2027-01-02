@@ -32,23 +32,9 @@ pub(crate) const U8_TO_ZERO_ONE_LUT: [f32; 256] = {
     t
 };
 
-/// Scatter interleaved RGB24 bytes into contiguous planar `[3, H, W]` `dst` via a 256-entry LUT.
-#[inline]
-pub(crate) fn pack_rgb_lut(rgb: &[u8], plane: usize, dst: &mut [f32], lut: &[f32; 256]) {
-    let (r, rest) = dst.split_at_mut(plane);
-    let (g, b) = rest.split_at_mut(plane);
-    for (idx, px) in rgb.as_chunks::<3>().0.iter().enumerate() {
-        r[idx] = lut[px[0] as usize];
-        g[idx] = lut[px[1] as usize];
-        b[idx] = lut[px[2] as usize];
-    }
-}
-
-/// Convert a flat planar `[-1.0, 1.0]` `F32` slice of `[B, 3, H, W]` frames into RGB [`Image`]s.
-pub(crate) fn neg_one_f32_slice_to_images(vals: &[f32], h: usize, w: usize) -> Vec<Image> {
-    vals.chunks_exact(3 * h * w)
-        .map(|chunk| folo_world::codec::decode_neg_one_plane(chunk, h, w, false).1)
-        .collect()
+crate::short_fns! {
+    #[inline] pub(crate) fn pack_rgb_lut(rgb: &[u8], plane: usize, dst: &mut [f32], lut: &[f32; 256]) => { let (r, rest) = dst.split_at_mut(plane); let (g, b) = rest.split_at_mut(plane); for (idx, px) in rgb.as_chunks::<3>().0.iter().enumerate() { r[idx] = lut[px[0] as usize]; g[idx] = lut[px[1] as usize]; b[idx] = lut[px[2] as usize]; } } => "Scatter interleaved RGB24 bytes into contiguous planar `[3, H, W]` `dst` via a 256-entry LUT.";
+    pub(crate) fn neg_one_f32_slice_to_images(vals: &[f32], h: usize, w: usize) -> Vec<Image> => vals.chunks_exact(3 * h * w) .map(|chunk| folo_world::codec::decode_neg_one_plane(chunk, h, w, false).1) .collect() => "Convert a flat planar `[-1.0, 1.0]` `F32` slice of `[B, 3, H, W]` frames into RGB [`Image`]s.";
 }
 
 /// Validate a `[B, 3, H, W]` `[-1.0, 1.0]` tensor, transfer to CPU `F32` once, and decode into RGB [`Image`]s.
@@ -81,11 +67,7 @@ pub(crate) fn validate_rgb24_dims_len(
     Ok(pixels)
 }
 
-/// Validate that `image` has positive `(width, height)` and exact `width * height * 3` RGB24
-/// payload length, returning `width * height` pixel count.
-pub(crate) fn validate_rgb24_image(image: &Image, caller: &str) -> Result<usize> {
-    validate_rgb24_dims_len(image.data.len(), image.width, image.height, caller)
-}
+crate::short_fns!(pub(crate) fn validate_rgb24_image(image: &Image, caller: &str) -> Result<usize> => validate_rgb24_dims_len(image.data.len(), image.width, image.height, caller) => "Validate that `image` has positive `(width, height)` and exact `width * height * 3` RGB24\npayload length, returning `width * height` pixel count.";);
 
 /// In-plan GPU [`crate::PredictiveFusionGate`] + reliability telemetry switch shared by
 /// [`super::OmniReflexRunner`] and [`super::TemporalDetectEngine`].
@@ -113,25 +95,9 @@ pub(crate) fn fuse_neck_in_plan(
     }
 }
 
-/// Guard synchronous GPU→CPU readbacks on `wasm32-unknown-unknown` WebGPU where blocking maps
-/// are unsupported by the browser runtime.
-#[inline]
-pub(crate) fn check_wasm_gpu_readback(device: Device, caller: &str) -> Result<()> {
-    #[cfg(target_arch = "wasm32")]
-    if !device.is_cpu() {
-        bail_omni!(
-            "{caller}: synchronous GPU readback is unsupported on wasm32 WebGPU; use async download helpers on device tensors instead"
-        );
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = (device, caller);
-    Ok(())
-}
-
-/// Ensure `t` is a detached, contiguous, zero-offset tensor whose backing storage length matches
-/// `t.numel()` exactly (avoiding GPU `ForwardPlans` replay misses or oversized storage retention).
-pub(crate) fn ensure_tight_dense(t: &Tensor) -> Result<Tensor> {
-    wbr::ensure_tight_dense(t).map_err(world_to_omni_err)
+crate::short_fns! {
+    #[inline] pub(crate) fn check_wasm_gpu_readback(device: Device, caller: &str) -> Result<()> => { #[cfg(target_arch = "wasm32")] if !device.is_cpu() { bail_omni!( "{caller}: synchronous GPU readback is unsupported on wasm32 WebGPU; use async download helpers on device tensors instead" ); } #[cfg(not(target_arch = "wasm32"))] let _ = (device, caller); Ok(()) } => "Guard synchronous GPU→CPU readbacks on `wasm32-unknown-unknown` WebGPU where blocking maps\nare unsupported by the browser runtime.";
+    pub(crate) fn ensure_tight_dense(t: &Tensor) -> Result<Tensor> => wbr::ensure_tight_dense(t).map_err(world_to_omni_err) => "Ensure `t` is a detached, contiguous, zero-offset tensor whose backing storage length matches\n`t.numel()` exactly (avoiding GPU `ForwardPlans` replay misses or oversized storage retention).";
 }
 
 macro_rules! fwd_wbr {
@@ -146,101 +112,49 @@ macro_rules! fwd_wbr {
     };
 }
 
-/// Provenance tag validating that a cached `prev_n3` tensor matches the originating engine
-/// instance, the exact `context` tensor identity & storage version, and the live perception
-/// (`encoder` + `neck`) parameter versions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PrevN3Tag {
-    pub(crate) engine_id: u64,
-    pub(crate) context_id: TensorId,
-    pub(crate) context_version: u64,
-    pub(crate) weights_sig: u64,
+crate::pub_structs! {
+    #[doc = "Provenance tag validating that a cached `prev_n3` tensor matches the originating engine\ninstance, the exact `context` tensor identity & storage version, and the live perception\n(`encoder` + `neck`) parameter versions."]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct PrevN3Tag {
+        pub(crate) engine_id: u64, pub(crate) context_id: TensorId, pub(crate) context_version: u64, pub(crate) weights_sig: u64,
+    }
 }
 
-/// Allocate a unique monotonic engine instance ID for `prev_n3` provenance tracking.
-pub(crate) fn next_engine_id() -> u64 {
-    static NEXT_ENGINE_ID: AtomicU64 = AtomicU64::new(1);
-    NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed)
-}
+crate::short_fns!(pub(crate) fn next_engine_id() -> u64 => { static NEXT_ENGINE_ID: AtomicU64 = AtomicU64::new(1); NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed) } => "Allocate a unique monotonic engine instance ID for `prev_n3` provenance tracking.";);
 
-pub(crate) struct Fnv1a64 {
-    state: u64,
-    prime: u64,
+crate::pub_structs! {
+    pub(crate) struct Fnv1a64 { state: u64, prime: u64, }
 }
 
 impl Fnv1a64 {
     const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME: u64 = 0x0000_0100_0000_01b3;
 
-    pub(crate) const fn new() -> Self {
-        Self { state: Self::OFFSET, prime: Self::PRIME }
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) const fn with_prime(prime: u64) -> Self {
-        Self { state: Self::OFFSET, prime }
-    }
-
-    #[inline]
-    pub(crate) fn bytes(bytes: &[u8]) -> u64 {
-        let mut h = Self::new();
-        h.write(bytes);
-        h.finish()
+    crate::short_fns! {
+        pub(crate) const fn new() -> Self => { Self { state: Self::OFFSET, prime: Self::PRIME } };
+        #[cfg(not(target_arch = "wasm32"))] pub(crate) const fn with_prime(prime: u64) -> Self => { Self { state: Self::OFFSET, prime } };
+        #[inline] pub(crate) fn bytes(bytes: &[u8]) -> u64 => { let mut h = Self::new(); h.write(bytes); h.finish() };
     }
 }
 
 impl Hasher for Fnv1a64 {
-    fn finish(&self) -> u64 {
-        self.state
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.state ^= u64::from(b);
-            self.state = self.state.wrapping_mul(self.prime);
-        }
+    crate::short_fns! {
+        fn finish(&self) -> u64 => self.state;
+        fn write(&mut self, bytes: &[u8]) => { for &b in bytes { self.state ^= u64::from(b); self.state = self.state.wrapping_mul(self.prime); } };
     }
 }
 
-#[inline]
-fn hash_tensor_ver(t: &Tensor, h: &mut Fnv1a64) {
-    t.id().hash(h);
-    t.storage_version().hash(h);
+crate::short_fns! {
+    #[inline] fn hash_tensor_ver(t: &Tensor, h: &mut Fnv1a64) => { t.id().hash(h); t.storage_version().hash(h); };
+    fn hash_modules(visit: impl FnOnce(&mut dyn FnMut(&dyn Module))) -> u64 => { let mut h = Fnv1a64::new(); visit(&mut |m| crate::model::each_module_tensor(m, &mut |t| hash_tensor_ver(t, &mut h))); h.finish() };
+    pub(crate) fn perception_weights_sig(omni: &FoloOmniModel) -> u64 => hash_modules(|f| { f(&omni.encoder); f(&omni.neck); }) => "Deterministic 64-bit signature of the perception `encoder` + `neck` tensor identities and\nstorage mutation versions, invalidating cached `prev_n3` whenever weights change.";
+    pub(crate) fn make_prev_n3_tag(engine_id: u64, context: &Tensor, omni: &FoloOmniModel) -> PrevN3Tag => { PrevN3Tag { engine_id, context_id: context.id(), context_version: context.storage_version(), weights_sig: perception_weights_sig(omni), } } => "Build a [`PrevN3Tag`] binding `prev_n3` to `(engine_id, context, omni.encoder + omni.neck)`.";
 }
 
-fn hash_modules(visit: impl FnOnce(&mut dyn FnMut(&dyn Module))) -> u64 {
-    let mut h = Fnv1a64::new();
-    visit(&mut |m| crate::model::each_module_tensor(m, &mut |t| hash_tensor_ver(t, &mut h)));
-    h.finish()
-}
-
-/// Deterministic 64-bit signature of the perception `encoder` + `neck` tensor identities and
-/// storage mutation versions, invalidating cached `prev_n3` whenever weights change.
-pub(crate) fn perception_weights_sig(omni: &FoloOmniModel) -> u64 {
-    hash_modules(|f| {
-        f(&omni.encoder);
-        f(&omni.neck);
-    })
-}
-
-/// Build a [`PrevN3Tag`] binding `prev_n3` to `(engine_id, context, omni.encoder + omni.neck)`.
-pub(crate) fn make_prev_n3_tag(engine_id: u64, context: &Tensor, omni: &FoloOmniModel) -> PrevN3Tag {
-    PrevN3Tag {
-        engine_id,
-        context_id: context.id(),
-        context_version: context.storage_version(),
-        weights_sig: perception_weights_sig(omni),
-    }
-}
-
-/// Provenance tag validating that a cached [`crate::model::PreparedObjectPrior`] matches the exact
-/// `context` tensor identity & storage version and the live `encoder` / `neck` / `detect_head` /
-/// `object_prior` parameter versions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PreparedPriorTag {
-    pub(crate) context_id: TensorId,
-    pub(crate) context_version: u64,
-    pub(crate) weights_sig: u64,
+crate::pub_structs! {
+    #[doc = "Provenance tag validating that a cached [`crate::model::PreparedObjectPrior`] matches the exact\n`context` tensor identity & storage version and the live `encoder` / `neck` / `detect_head` /\n`object_prior` parameter versions."]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct PreparedPriorTag { pub(crate) context_id: TensorId, pub(crate) context_version: u64, pub(crate) weights_sig: u64, }
 }
 
 fn visit_prior_modules(omni: &FoloOmniModel, include_world: bool, f: &mut dyn FnMut(&dyn Module)) {
@@ -264,54 +178,13 @@ fn visit_prior_modules(omni: &FoloOmniModel, include_world: bool, f: &mut dyn Fn
     }
 }
 
-/// Deterministic 64-bit signature of the weights that feed [`crate::model::PreparedObjectPrior`]
-/// (`encoder`, `neck`, `detect_head`, and `object_prior`).
-pub(crate) fn object_prior_weights_sig(omni: &FoloOmniModel) -> u64 {
-    hash_modules(|f| visit_prior_modules(omni, false, f))
-}
-
-/// Deterministic 64-bit signature of the weights that produce and interpret a [`FuturePyramid`]
-/// (`encoder`, `neck`, `detect_head`, optional `object_prior`, `future_adapter`, and `dynamics`),
-/// invalidating cached `last_future` and `prev_future_f3` whenever any relevant weight mutates.
-pub(crate) fn future_pyramid_weights_sig(omni: &FoloOmniModel) -> u64 {
-    hash_modules(|f| visit_prior_modules(omni, true, f))
-}
-
-/// Collect a flat tensor list in the exact same traversal order as [`future_pyramid_weights_sig`]
-/// so [`super::BatchedOmniRolloutEngine`] can cache `(storage_write_epoch, weights_sig)` in O(1)
-/// with zero module-tree traversal on hot rollout steps.
-pub(crate) fn collect_future_pyramid_weight_tensors(omni: &FoloOmniModel) -> Vec<Tensor> {
-    let mut out = Vec::new();
-    visit_prior_modules(omni, true, &mut |m| {
-        crate::model::each_module_tensor(m, &mut |t| out.push(t.clone()))
-    });
-    out
-}
-
-/// Compute the FNV-1a `(id, storage_version)` signature of a pre-collected tensor slice, matching
-/// [`future_pyramid_weights_sig`] bit-for-bit.
-pub(crate) fn hash_tensor_slice(tensors: &[Tensor]) -> u64 {
-    let mut h = Fnv1a64::new();
-    tensors.iter().for_each(|t| hash_tensor_ver(t, &mut h));
-    h.finish()
-}
-
-/// Build a [`PreparedPriorTag`] binding a cached `PreparedObjectPrior` to `(context, live weights)`.
-pub(crate) fn make_prepared_prior_tag(context: &Tensor, omni: &FoloOmniModel) -> PreparedPriorTag {
-    PreparedPriorTag {
-        context_id: context.id(),
-        context_version: context.storage_version(),
-        weights_sig: object_prior_weights_sig(omni),
-    }
-}
-
-fn perception_hw(omni: &FoloOmniModel, [h, w]: [usize; 2]) -> (usize, usize) {
-    if omni.config().pixel_perception {
-        let ds = omni.config().latent_downsample;
-        (h * ds, w * ds)
-    } else {
-        (h, w)
-    }
+crate::short_fns! {
+    pub(crate) fn object_prior_weights_sig(omni: &FoloOmniModel) -> u64 => hash_modules(|f| visit_prior_modules(omni, false, f)) => "Deterministic 64-bit signature of the weights that feed [`crate::model::PreparedObjectPrior`]\n(`encoder`, `neck`, `detect_head`, and `object_prior`).";
+    pub(crate) fn future_pyramid_weights_sig(omni: &FoloOmniModel) -> u64 => hash_modules(|f| visit_prior_modules(omni, true, f)) => "Deterministic 64-bit signature of the weights that produce and interpret a [`FuturePyramid`]\n(`encoder`, `neck`, `detect_head`, optional `object_prior`, `future_adapter`, and `dynamics`),\ninvalidating cached `last_future` and `prev_future_f3` whenever any relevant weight mutates.";
+    pub(crate) fn collect_future_pyramid_weight_tensors(omni: &FoloOmniModel) -> Vec<Tensor> => { let mut out = Vec::new(); visit_prior_modules(omni, true, &mut |m| { crate::model::each_module_tensor(m, &mut |t| out.push(t.clone())) }); out } => "Collect a flat tensor list in the exact same traversal order as [`future_pyramid_weights_sig`]\nso [`super::BatchedOmniRolloutEngine`] can cache `(storage_write_epoch, weights_sig)` in O(1)\nwith zero module-tree traversal on hot rollout steps.";
+    pub(crate) fn hash_tensor_slice(tensors: &[Tensor]) -> u64 => { let mut h = Fnv1a64::new(); tensors.iter().for_each(|t| hash_tensor_ver(t, &mut h)); h.finish() } => "Compute the FNV-1a `(id, storage_version)` signature of a pre-collected tensor slice, matching\n[`future_pyramid_weights_sig`] bit-for-bit.";
+    pub(crate) fn make_prepared_prior_tag(context: &Tensor, omni: &FoloOmniModel) -> PreparedPriorTag => { PreparedPriorTag { context_id: context.id(), context_version: context.storage_version(), weights_sig: object_prior_weights_sig(omni), } } => "Build a [`PreparedPriorTag`] binding a cached `PreparedObjectPrior` to `(context, live weights)`.";
+    fn perception_hw(omni: &FoloOmniModel, [h, w]: [usize; 2]) -> (usize, usize) => { if omni.config().pixel_perception { let ds = omni.config().latent_downsample; (h * ds, w * ds) } else { (h, w) } };
 }
 
 /// Validate an optional cached `prev_n3` tensor against model shape, device, dtype, and
@@ -340,17 +213,7 @@ pub(crate) fn validate_prev_n3(
     }
 }
 
-/// Convert a dynamics-space frame `[B, C_z, H_op, W_op]` into perception-space input (`[-1, 1]`
-/// RGB via `model.codec().decode_neg_one` when `pixel_perception == true`, else identity).
-pub(crate) fn frame_for_perception<M: OmniModel + ?Sized>(
-    model: &M,
-    frame_latent: &Tensor,
-) -> Result<Tensor> {
-    if !model.omni_model().config().pixel_perception {
-        return Ok(frame_latent.clone());
-    }
-    Ok(model.codec().decode_neg_one(frame_latent)?)
-}
+crate::short_fns!(pub(crate) fn frame_for_perception<M: OmniModel + ?Sized>( model: &M, frame_latent: &Tensor, ) -> Result<Tensor> => { if !model.omni_model().config().pixel_perception { return Ok(frame_latent.clone()); } Ok(model.codec().decode_neg_one(frame_latent)?) } => "Convert a dynamics-space frame `[B, C_z, H_op, W_op]` into perception-space input (`[-1, 1]`\nRGB via `model.codec().decode_neg_one` when `pixel_perception == true`, else identity).";);
 
 /// Extract [`OmniPerceptionContext`] from a dynamics-space `context` tensor (`[B, C_z * L, H_op, W_op]`),
 /// decoding tail latent frame(s) through `model.codec()` when `pixel_perception == true`.
@@ -435,12 +298,7 @@ fwd_wbr! {
     pub(crate) fn tile_batch => tile_batch(single: &Tensor, batch_size: usize) -> Tensor;
 }
 
-/// Numerically stable 2-class softmax termination probability `P(terminated)` in `[0.0, 1.0]`
-/// computed in `f64` from raw `[running, done]` logits without device readback.
-pub(crate) fn done_prob_from_logits(running: f32, done: f32) -> Result<f32> {
-    let (p_done, _) = folo_world::rollout::softmax_done_pair_f64(running, done).map_err(world_to_omni_err)?;
-    Ok((p_done as f32).clamp(0.0, 1.0))
-}
+crate::short_fns!(pub(crate) fn done_prob_from_logits(running: f32, done: f32) -> Result<f32> => { let (p_done, _) = folo_world::rollout::softmax_done_pair_f64(running, done).map_err(world_to_omni_err)?; Ok((p_done as f32).clamp(0.0, 1.0)) } => "Numerically stable 2-class softmax termination probability `P(terminated)` in `[0.0, 1.0]`\ncomputed in `f64` from raw `[running, done]` logits without device readback.";);
 
 /// Numerically stable `f64` pair `(P(terminated), P(running))` from finite `[running, done]` logits
 /// (preserving precision for tiny survival probabilities without `1.0 - (p_done as f32)` cancellation).
@@ -480,41 +338,10 @@ pub(crate) fn future_pyramid_pixel_hw(future: &FuturePyramid, omni: &FoloOmniMod
     ])
 }
 
-/// Recurrent spatial memory dtype for `model` running under `engine_dtype`:
-/// multi-timescale chrono-initialized memory (`memory_horizon_steps > 0`) carries its state in
-/// strict `F32` even during `F16` inference so small slow-lane gates never quantize to zero.
-#[inline]
-pub(crate) fn memory_dtype<M: OmniModel + ?Sized>(model: &M, engine_dtype: DType) -> DType {
-    if model.omni_model().config().memory_horizon_steps > 0 { DType::F32 } else { engine_dtype }
-}
-
-pub(crate) fn init_memory<M: OmniModel + ?Sized>(
-    model: &M,
-    batch_size: usize,
-    latent_hw: [usize; 2],
-    dtype: DType,
-    device: Device,
-    caller: &str,
-) -> Result<Option<Tensor>> {
-    wbr::init_memory_with_dtype(
-        model.memory_shape(batch_size, latent_hw),
-        batch_size,
-        latent_hw,
-        memory_dtype(model, dtype),
-        device,
-        caller,
-    )
-    .map_err(world_to_omni_err)
-}
-
-/// Pre-cache discrete action tensors `0..num_actions` plus the null token at index `num_actions`
-/// on `device` for zero host-to-device uploads per rollout step.
-pub(crate) fn build_discrete_action_cache(
-    cfg: &WorldActionConfig,
-    use_history: bool,
-    device: Device,
-) -> Result<Vec<Tensor>> {
-    wbr::build_discrete_action_cache(cfg, use_history, true, device).map_err(world_to_omni_err)
+crate::short_fns! {
+    #[inline] pub(crate) fn memory_dtype<M: OmniModel + ?Sized>(model: &M, engine_dtype: DType) -> DType => { if model.omni_model().config().memory_horizon_steps > 0 { DType::F32 } else { engine_dtype } } => "Recurrent spatial memory dtype for `model` running under `engine_dtype`:\nmulti-timescale chrono-initialized memory (`memory_horizon_steps > 0`) carries its state in\nstrict `F32` even during `F16` inference so small slow-lane gates never quantize to zero.";
+    pub(crate) fn init_memory<M: OmniModel + ?Sized>( model: &M, batch_size: usize, latent_hw: [usize; 2], dtype: DType, device: Device, caller: &str, ) -> Result<Option<Tensor>> => wbr::init_memory_with_dtype( model.memory_shape(batch_size, latent_hw), batch_size, latent_hw, memory_dtype(model, dtype), device, caller, ) .map_err(world_to_omni_err);
+    pub(crate) fn build_discrete_action_cache( cfg: &WorldActionConfig, use_history: bool, device: Device, ) -> Result<Vec<Tensor>> => wbr::build_discrete_action_cache(cfg, use_history, true, device).map_err(world_to_omni_err) => "Pre-cache discrete action tensors `0..num_actions` plus the null token at index `num_actions`\non `device` for zero host-to-device uploads per rollout step.";
 }
 
 fwd_wbr! {
@@ -532,26 +359,7 @@ fwd_wbr! {
     pub(crate) fn validate_action_history => validate_action_history(action_history: &Tensor, action_cfg: &WorldActionConfig, batch_size: usize, context_len: usize, device: Device, dtype: DType, caller: &str) -> ();
 }
 
-pub(crate) fn validate_memory<M: OmniModel + ?Sized>(
-    model: &M,
-    memory: &Option<Tensor>,
-    batch_size: usize,
-    latent_hw: [usize; 2],
-    device: Device,
-    dtype: DType,
-    caller: &str,
-) -> Result<()> {
-    wbr::validate_memory_with_dtype(
-        model.memory_shape(batch_size, latent_hw),
-        memory,
-        batch_size,
-        latent_hw,
-        device,
-        memory_dtype(model, dtype),
-        caller,
-    )
-    .map_err(world_to_omni_err)
-}
+crate::short_fns!(pub(crate) fn validate_memory<M: OmniModel + ?Sized>( model: &M, memory: &Option<Tensor>, batch_size: usize, latent_hw: [usize; 2], device: Device, dtype: DType, caller: &str, ) -> Result<()> => wbr::validate_memory_with_dtype( model.memory_shape(batch_size, latent_hw), memory, batch_size, latent_hw, device, memory_dtype(model, dtype), caller, ) .map_err(world_to_omni_err););
 
 pub(crate) fn validate_future_pyramid(
     omni: &FoloOmniModel,
@@ -664,10 +472,7 @@ thread_local! {
     static SINGLE_FRAME_NORMALIZE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
-pub(super) fn take_single_frame_normalize_calls() -> usize {
-    SINGLE_FRAME_NORMALIZE_CALLS.with(|c| c.replace(0))
-}
+crate::short_fns!(#[cfg(test)] pub(super) fn take_single_frame_normalize_calls() -> usize => SINGLE_FRAME_NORMALIZE_CALLS.with(|c| c.replace(0)););
 
 /// Validate and normalize a single frame.
 fn normalize_single_frame<M: OmniModel + ?Sized>(
@@ -690,18 +495,7 @@ fn normalize_single_frame<M: OmniModel + ?Sized>(
     with_autocast(false, || Ok(image_to_neg_one_tensor(frame, device, dtype)?))
 }
 
-/// Sample step noise with the rollout stream, independent of the action prior.
-pub(super) fn rollout_noise(
-    shape: [usize; 4],
-    deterministic: bool,
-    seed: u64,
-    counter: u64,
-    dtype: DType,
-    device: Device,
-) -> Result<Tensor> {
-    let [b, c_z, h, w] = shape;
-    wbr::sample_step_z0(b, c_z, h, w, seed, counter, deterministic, dtype, device).map_err(world_to_omni_err)
-}
+crate::short_fns!(pub(super) fn rollout_noise( shape: [usize; 4], deterministic: bool, seed: u64, counter: u64, dtype: DType, device: Device, ) -> Result<Tensor> => { let [b, c_z, h, w] = shape; wbr::sample_step_z0(b, c_z, h, w, seed, counter, deterministic, dtype, device).map_err(world_to_omni_err) } => "Sample step noise with the rollout stream, independent of the action prior.";);
 
 /// Only feed the past L-1 actions to the action prior. Each engine supplies its own RNG domain.
 #[allow(clippy::too_many_arguments)]

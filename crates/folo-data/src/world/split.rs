@@ -28,17 +28,7 @@ crate::data_structs! {
 }
 
 impl WorldSplitConfig {
-    /// Validates split ratios.
-    pub fn validate(&self) -> Result<()> {
-        crate::synthetic::check_unit_fractions(&[
-            ("train_ratio", self.train_ratio),
-            ("val_ratio", self.val_ratio),
-            ("test_ratio", self.test_ratio),
-        ])?;
-        let sum = self.train_ratio + self.val_ratio + self.test_ratio;
-        ensure_cfg!((sum - 1.0).abs() <= 1e-4, "split ratios must sum to 1.0, got {sum}");
-        Ok(())
-    }
+    crate::short_fns!(pub fn validate(&self) -> Result<()> => { crate::synthetic::check_unit_fractions(&[ ("train_ratio", self.train_ratio), ("val_ratio", self.val_ratio), ("test_ratio", self.test_ratio), ])?; let sum = self.train_ratio + self.val_ratio + self.test_ratio; ensure_cfg!((sum - 1.0).abs() <= 1e-4, "split ratios must sum to 1.0, got {sum}"); Ok(()) } => "Validates split ratios.";);
 }
 
 /// Deterministically partitions `0..num_episodes` into train / val / test without splitting any episode.

@@ -34,24 +34,15 @@ use super::features::{OmniRlFeatures, extract_rl_features_from_parts, object_rel
 use super::model::{OmniActorCritic, validate_action_space_compat};
 use super::returns::ReturnNormalizer;
 
-/// Native DreamerV3 / TD-MPC2 / PPO / Expected-Q Imagination Actor-Critic trainer over any frozen
-/// [`OmniModel`] (`FoloOmniModel` or `LatentOmniModel`).
-pub struct OmniRlTrainer<M: OmniModel> {
-    pub(super) cfg: OmniRlTrainConfig,
-    pub(super) rollout_engine: Option<BatchedOmniRolloutEngine<M>>,
-    pub(super) actor_critic: OmniActorCritic,
-    pub(super) action_space: ActionSpace,
-    pub(super) scorer: ObjectAwareBranchScorer,
-    pub(super) actor_opt: AdamW,
-    pub(super) critic_opt: AdamW,
-    pub(super) actor_acc: GradAccumulator,
-    pub(super) critic_acc: GradAccumulator,
-    pub(super) critic_scaler: Option<GradScaler>,
-    pub(super) episodes: Vec<CachedRlEpisode>,
-    pub(super) rng: Rng,
-    pub(super) iter_count: usize,
-    relation_prior: Option<relations::RelationPrior>,
-    relation_episodes: usize,
+crate::pub_structs! {
+    #[doc = "Native DreamerV3 / TD-MPC2 / PPO / Expected-Q Imagination Actor-Critic trainer over any frozen\n[`OmniModel`] (`FoloOmniModel` or `LatentOmniModel`)."]
+    pub struct OmniRlTrainer<M: OmniModel> {
+        pub(super) cfg: OmniRlTrainConfig, pub(super) rollout_engine: Option<BatchedOmniRolloutEngine<M>>,
+        pub(super) actor_critic: OmniActorCritic, pub(super) action_space: ActionSpace, pub(super) scorer: ObjectAwareBranchScorer,
+        pub(super) actor_opt: AdamW, pub(super) critic_opt: AdamW, pub(super) actor_acc: GradAccumulator,
+        pub(super) critic_acc: GradAccumulator, pub(super) critic_scaler: Option<GradScaler>, pub(super) episodes: Vec<CachedRlEpisode>,
+        pub(super) rng: Rng, pub(super) iter_count: usize, relation_prior: Option<relations::RelationPrior>, relation_episodes: usize,
+    }
 }
 
 impl<M: OmniModel> OmniRlTrainer<M> {
@@ -273,14 +264,9 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         })
     }
 
-    #[inline]
-    pub(super) fn engine(&self) -> &BatchedOmniRolloutEngine<M> {
-        self.rollout_engine.as_ref().expect("rollout_engine always present")
-    }
-
-    #[inline]
-    pub(super) fn engine_mut(&mut self) -> &mut BatchedOmniRolloutEngine<M> {
-        self.rollout_engine.as_mut().expect("rollout_engine always present")
+    crate::short_fns! {
+        #[inline] pub(super) fn engine(&self) -> &BatchedOmniRolloutEngine<M> => self.rollout_engine.as_ref().expect("rollout_engine always present");
+        #[inline] pub(super) fn engine_mut(&mut self) -> &mut BatchedOmniRolloutEngine<M> => self.rollout_engine.as_mut().expect("rollout_engine always present");
     }
 
     pub_accessors! {
@@ -291,27 +277,11 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         call num_episodes => episodes.len() -> usize = "Number of episodes currently in the trainer's replay pool.";
     }
 
-    /// Borrow the underlying frozen [`OmniModel`].
-    pub fn world_model(&self) -> &M {
-        self.engine().model()
-    }
-
-    /// Current per-episode TD-error priority weights used when `prioritized_replay_alpha > 0.0`.
-    pub fn episode_priorities(&self) -> Vec<f32> {
-        self.episodes.iter().map(|c| c.priority).collect()
-    }
-
-    /// Consume the trainer and return the trained eval-mode [`OmniActorCritic`].
-    pub fn into_actor_critic(self) -> OmniActorCritic {
-        self.actor_critic.eval();
-        self.actor_critic
-    }
-
-    /// Consume the trainer and return `(world_model, eval_actor_critic)`.
-    pub fn into_parts(mut self) -> (M, OmniActorCritic) {
-        self.actor_critic.eval();
-        let engine = self.rollout_engine.take().expect("rollout_engine always present");
-        (engine.into_model(), self.actor_critic)
+    crate::short_fns! {
+        pub fn world_model(&self) -> &M => self.engine().model() => "Borrow the underlying frozen [`OmniModel`].";
+        pub fn episode_priorities(&self) -> Vec<f32> => self.episodes.iter().map(|c| c.priority).collect() => "Current per-episode TD-error priority weights used when `prioritized_replay_alpha > 0.0`.";
+        pub fn into_actor_critic(self) -> OmniActorCritic => { self.actor_critic.eval(); self.actor_critic } => "Consume the trainer and return the trained eval-mode [`OmniActorCritic`].";
+        pub fn into_parts(mut self) -> (M, OmniActorCritic) => { self.actor_critic.eval(); let engine = self.rollout_engine.take().expect("rollout_engine always present"); (engine.into_model(), self.actor_critic) } => "Consume the trainer and return `(world_model, eval_actor_critic)`.";
     }
 
     fn refresh_relations(&mut self) -> Result<()> {
@@ -345,10 +315,7 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         prior.actor(cfg, self.cfg.device)
     }
 
-    /// Run `self.cfg.iterations` imagination Actor-Critic iterations and return [`OmniRlTrainReport`].
-    pub fn train(&mut self) -> Result<OmniRlTrainReport> {
-        self.train_iterations(self.cfg.iterations)
-    }
+    crate::short_fns!(pub fn train(&mut self) -> Result<OmniRlTrainReport> => self.train_iterations(self.cfg.iterations) => "Run `self.cfg.iterations` imagination Actor-Critic iterations and return [`OmniRlTrainReport`].";);
 
     /// Run `num_iterations` imagination Actor-Critic updates.
     pub fn train_iterations(&mut self, num_iterations: usize) -> Result<OmniRlTrainReport> {
@@ -679,53 +646,16 @@ impl<M: OmniModel> OmniRlTrainer<M> {
         })
     }
 
-    pub(super) fn pack_starting_batch(
-        &self,
-        episodes: &[&OmniRlEpisode],
-        coords: &[(usize, usize)],
-    ) -> Result<(Tensor, Tensor)> {
-        let engine = self.engine();
-        let mcfg = engine.omni_model().config();
-        let (dev, dt) = (self.cfg.device, engine.dtype());
-        Ok((
-            pack_context_tensors(episodes, coords, mcfg.context_len, dev, dt)?,
-            pack_action_history_tensors(episodes, coords, &mcfg.action, mcfg.context_len, dev, dt)?,
-        ))
+    crate::short_fns!(pub(super) fn pack_starting_batch( &self, episodes: &[&OmniRlEpisode], coords: &[(usize, usize)], ) -> Result<(Tensor, Tensor)> => { let engine = self.engine(); let mcfg = engine.omni_model().config(); let (dev, dt) = (self.cfg.device, engine.dtype()); Ok(( pack_context_tensors(episodes, coords, mcfg.context_len, dev, dt)?, pack_action_history_tensors(episodes, coords, &mcfg.action, mcfg.context_len, dev, dt)?, )) };);
+}
+
+crate::pub_structs! {
+    pub(super) struct IterMetrics {
+        pub critic_loss: f32, pub actor_loss: f32, pub entropy: f32, pub mean_root_return: f32, pub mean_critic_value: f32,
     }
 }
 
-pub(super) struct IterMetrics {
-    pub critic_loss: f32,
-    pub actor_loss: f32,
-    pub entropy: f32,
-    pub mean_root_return: f32,
-    pub mean_critic_value: f32,
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn build_rollout_state<M: OmniModel>(
-    model: &M,
-    context: Tensor,
-    action_history: Tensor,
-    dtype: folo_core::DType,
-    dev: Device,
-    step: u64,
-    seed: u64,
-    caller: &str,
-) -> Result<OmniRolloutState> {
-    let (_, _, h, w) = context.dims4()?;
-    Ok(OmniRolloutState {
-        context,
-        action_history,
-        memory: init_memory(model, 1, [h, w], dtype, dev, caller)?,
-        last_future: None,
-        prev_n3: None,
-        prev_n3_tag: None,
-        step,
-        seed,
-        philox_counter: 0,
-    })
-}
+crate::short_fns!(#[allow(clippy::too_many_arguments)] pub(super) fn build_rollout_state<M: OmniModel>( model: &M, context: Tensor, action_history: Tensor, dtype: folo_core::DType, dev: Device, step: u64, seed: u64, caller: &str, ) -> Result<OmniRolloutState> => { let (_, _, h, w) = context.dims4()?; Ok(OmniRolloutState { context, action_history, memory: init_memory(model, 1, [h, w], dtype, dev, caller)?, last_future: None, prev_n3: None, prev_n3_tag: None, step, seed, philox_counter: 0, }) };);
 
 fn validate_collected_action(action: &Action, action_space: &ActionSpace) -> Result<()> {
     match (action, action_space) {
@@ -785,7 +715,4 @@ fn eval_collect_frame(
     })
 }
 
-pub(super) fn to_dev_1d(vals: Vec<f32>, dev: Device) -> Result<Tensor> {
-    let n = vals.len();
-    move_to(Tensor::from_vec(vals, [n])?, dev)
-}
+crate::short_fns!(pub(super) fn to_dev_1d(vals: Vec<f32>, dev: Device) -> Result<Tensor> => { let n = vals.len(); move_to(Tensor::from_vec(vals, [n])?, dev) };);

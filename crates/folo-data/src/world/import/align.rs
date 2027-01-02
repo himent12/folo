@@ -66,9 +66,7 @@ pub(crate) fn align_row_dim_names(
     Ok(())
 }
 
-fn is_generic_single_action_col(name: &str) -> bool {
-    matches!(name.to_ascii_lowercase().as_str(), "action" | "act" | "actions" | "cmd" | "command" | "label")
-}
+crate::short_fns!(fn is_generic_single_action_col(name: &str) -> bool => matches!(name.to_ascii_lowercase().as_str(), "action" | "act" | "actions" | "cmd" | "command" | "label"););
 
 fn compute_episode_permutations(
     logs: &[&ParsedLog],

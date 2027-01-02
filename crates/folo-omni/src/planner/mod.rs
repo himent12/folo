@@ -40,12 +40,9 @@ use self::tree::{plan_beam, plan_exhaustive};
 
 pub use self::objectives::ObjectAwareBranchScorer;
 
-fn prior_mode_for_config(config: &OmniPlannerConfig) -> BatchedPriorMode {
-    if config.fast_future_prior { BatchedPriorMode::FuturePyramidReuse } else { BatchedPriorMode::FullEncode }
-}
-
-fn is_false(v: &bool) -> bool {
-    !*v
+crate::short_fns! {
+    fn prior_mode_for_config(config: &OmniPlannerConfig) -> BatchedPriorMode => { if config.fast_future_prior { BatchedPriorMode::FuturePyramidReuse } else { BatchedPriorMode::FullEncode } };
+    fn is_false(v: &bool) -> bool => !*v;
 }
 
 folo_data::data_structs! {
@@ -84,10 +81,7 @@ folo_data::data_structs! {
 }
 
 impl OmniPlannerConfig {
-    /// Construct an [`OmniPlannerConfig`] from an underlying [`PlannerConfig`] and `objectives`.
-    pub fn new(planner: PlannerConfig, objectives: Vec<OmniPlanObjective>) -> Self {
-        Self { planner, objectives, ..Self::default() }
-    }
+    crate::short_fns!(pub fn new(planner: PlannerConfig, objectives: Vec<OmniPlanObjective>) -> Self => { Self { planner, objectives, ..Self::default() } } => "Construct an [`OmniPlannerConfig`] from an underlying [`PlannerConfig`] and `objectives`.";);
 
     builder_setters! {
         with_nms(nms: NmsConfig) => "Replace the [`NmsConfig`] used for imagined detection decoding.";
@@ -131,22 +125,13 @@ impl OmniPlannerConfig {
     }
 }
 
-/// Object-Aware GPU Model Predictive Control planner over any [`OmniModel`] via
-/// [`BatchedOmniRolloutEngine`].
-///
-/// Supports zero-shot goal switching via [`Self::set_objectives`] (changing e.g. `Approach` to
-/// `Avoid` without touching model weights), automatic fast-path skipping of `decode_future_head`
-/// for pure `NeuralReward` objectives, and optional terminal [`WorldValueHead`] bootstrapping.
-pub struct OmniPlanner<M: OmniModel> {
-    engine: BatchedOmniRolloutEngine<M>,
-    action_space: ActionSpace,
-    config: OmniPlannerConfig,
-    scorer: ObjectAwareBranchScorer,
-    value_head: Option<WorldValueHead>,
-    actor_critic: Option<OmniActorCritic>,
-    warm_start: Option<OmniWarmStart>,
-    warm_start_pending_shift: bool,
-    plan_step: u64,
+crate::pub_structs! {
+    #[doc = "Object-Aware GPU Model Predictive Control planner over any [`OmniModel`] via\n[`BatchedOmniRolloutEngine`].\n\nSupports zero-shot goal switching via [`Self::set_objectives`] (changing e.g. `Approach` to\n`Avoid` without touching model weights), automatic fast-path skipping of `decode_future_head`\nfor pure `NeuralReward` objectives, and optional terminal [`WorldValueHead`] bootstrapping."]
+    pub struct OmniPlanner<M: OmniModel> {
+        engine: BatchedOmniRolloutEngine<M>, action_space: ActionSpace, config: OmniPlannerConfig, scorer: ObjectAwareBranchScorer,
+        value_head: Option<WorldValueHead>, actor_critic: Option<OmniActorCritic>, warm_start: Option<OmniWarmStart>,
+        warm_start_pending_shift: bool, plan_step: u64,
+    }
 }
 
 macro_rules! plan_pair {
@@ -169,10 +154,7 @@ macro_rules! plan_pair {
 }
 
 impl<M: OmniModel> OmniPlanner<M> {
-    /// Compute the recommended [`BatchedOmniRolloutEngine`] batch size for `(config, action_space)`.
-    pub fn recommended_batch_size(config: &PlannerConfig, action_space: &ActionSpace) -> Result<usize> {
-        config.recommended_batch_size(action_space).map_err(Into::into)
-    }
+    crate::short_fns!(pub fn recommended_batch_size(config: &PlannerConfig, action_space: &ActionSpace) -> Result<usize> => config.recommended_batch_size(action_space).map_err(Into::into) => "Compute the recommended [`BatchedOmniRolloutEngine`] batch size for `(config, action_space)`.";);
 
     /// Construct an [`OmniPlanner`] owning a freshly sized [`BatchedOmniRolloutEngine`].
     pub fn new(
@@ -217,19 +199,9 @@ impl<M: OmniModel> OmniPlanner<M> {
         })
     }
 
-    /// Attach an owned [`WorldValueHead`] for automatic terminal horizon bootstrapping.
-    pub fn with_value_head(mut self, head: WorldValueHead) -> Result<Self> {
-        self.set_value_head(Some(head))?;
-        Ok(self)
-    }
-
-    /// Attach or detach an owned [`WorldValueHead`].
-    pub fn set_value_head(&mut self, head: Option<WorldValueHead>) -> Result<()> {
-        if let Some(ref vh) = head {
-            validate_value_head(&self.engine, vh, &self.config)?;
-        }
-        self.value_head = head;
-        Ok(())
+    crate::short_fns! {
+        pub fn with_value_head(mut self, head: WorldValueHead) -> Result<Self> => { self.set_value_head(Some(head))?; Ok(self) } => "Attach an owned [`WorldValueHead`] for automatic terminal horizon bootstrapping.";
+        pub fn set_value_head(&mut self, head: Option<WorldValueHead>) -> Result<()> => { if let Some(ref vh) = head { validate_value_head(&self.engine, vh, &self.config)?; } self.value_head = head; Ok(()) } => "Attach or detach an owned [`WorldValueHead`].";
     }
 
     pub_accessors! {
@@ -242,30 +214,11 @@ impl<M: OmniModel> OmniPlanner<M> {
         ref action_space => action_space: ActionSpace = "Action space planned over.";
     }
 
-    /// Attach an owned [`OmniActorCritic`] for TD-MPC2 Policy-Guided MPC proposals, BeamSearch
-    /// prior guidance, and ensemble critic terminal bootstrapping.
-    pub fn with_actor_critic(mut self, actor_critic: OmniActorCritic) -> Result<Self> {
-        self.set_actor_critic(Some(actor_critic))?;
-        Ok(self)
-    }
-
-    /// Attach or detach an owned [`OmniActorCritic`].
-    pub fn set_actor_critic(&mut self, actor_critic: Option<OmniActorCritic>) -> Result<()> {
-        if let Some(ref ac) = actor_critic {
-            validate_actor_critic(&self.engine, ac, &self.config)?;
-        }
-        self.actor_critic = actor_critic;
-        Ok(())
-    }
-
-    /// Consume this planner and return the underlying [`BatchedOmniRolloutEngine`].
-    pub fn into_engine(self) -> BatchedOmniRolloutEngine<M> {
-        self.engine
-    }
-
-    /// Active list of [`OmniPlanObjective`]s.
-    pub fn objectives(&self) -> &[OmniPlanObjective] {
-        &self.config.objectives
+    crate::short_fns! {
+        pub fn with_actor_critic(mut self, actor_critic: OmniActorCritic) -> Result<Self> => { self.set_actor_critic(Some(actor_critic))?; Ok(self) } => "Attach an owned [`OmniActorCritic`] for TD-MPC2 Policy-Guided MPC proposals, BeamSearch\nprior guidance, and ensemble critic terminal bootstrapping.";
+        pub fn set_actor_critic(&mut self, actor_critic: Option<OmniActorCritic>) -> Result<()> => { if let Some(ref ac) = actor_critic { validate_actor_critic(&self.engine, ac, &self.config)?; } self.actor_critic = actor_critic; Ok(()) } => "Attach or detach an owned [`OmniActorCritic`].";
+        pub fn into_engine(self) -> BatchedOmniRolloutEngine<M> => self.engine => "Consume this planner and return the underlying [`BatchedOmniRolloutEngine`].";
+        pub fn objectives(&self) -> &[OmniPlanObjective] => &self.config.objectives => "Active list of [`OmniPlanObjective`]s.";
     }
 
     /// Switch planning objectives zero-shot without recreating the model or rollout engine,
@@ -305,25 +258,10 @@ impl<M: OmniModel> OmniPlanner<M> {
         Ok(())
     }
 
-    /// Clear cached receding-horizon warm-start state and reset the internal step counter.
-    pub fn reset_warm_start(&mut self) {
-        self.warm_start = None;
-        self.warm_start_pending_shift = false;
-        self.plan_step = 0;
-    }
-
-    /// Explicitly shift the cached warm-start plan forward by one macro-step (`step t <- step t+1`).
-    pub fn advance_warm_start(&mut self) {
-        if let Some(ref mut ws) = self.warm_start {
-            ws.shift(&self.action_space);
-        }
-        self.warm_start_pending_shift = false;
-        self.plan_step = self.plan_step.wrapping_add(1);
-    }
-
-    /// Inspect the current warm-start nominal action sequence, if any.
-    pub fn warm_start_sequence(&self) -> Option<Vec<Action>> {
-        self.warm_start.as_ref().map(OmniWarmStart::nominal_sequence)
+    crate::short_fns! {
+        pub fn reset_warm_start(&mut self) => { self.warm_start = None; self.warm_start_pending_shift = false; self.plan_step = 0; } => "Clear cached receding-horizon warm-start state and reset the internal step counter.";
+        pub fn advance_warm_start(&mut self) => { if let Some(ref mut ws) = self.warm_start { ws.shift(&self.action_space); } self.warm_start_pending_shift = false; self.plan_step = self.plan_step.wrapping_add(1); } => "Explicitly shift the cached warm-start plan forward by one macro-step (`step t <- step t+1`).";
+        pub fn warm_start_sequence(&self) -> Option<Vec<Action>> => self.warm_start.as_ref().map(OmniWarmStart::nominal_sequence) => "Inspect the current warm-start nominal action sequence, if any.";
     }
 
     plan_pair! {
@@ -385,13 +323,7 @@ impl<M: OmniModel> OmniPlanner<M> {
         pub fn plan_from_context_frames_with_actor_critic_report -> Result<OmniPlanReport> = |this: &mut Self, f, a, ac| this.plan_from_frames_inner(f, a, None, Some(ac));
     }
 
-    fn effective_plan_step(&self) -> u64 {
-        if self.config.planner.warm_start && self.warm_start_pending_shift {
-            self.plan_step.wrapping_add(1)
-        } else {
-            self.plan_step
-        }
-    }
+    crate::short_fns!(fn effective_plan_step(&self) -> u64 => { if self.config.planner.warm_start && self.warm_start_pending_shift { self.plan_step.wrapping_add(1) } else { self.plan_step } };);
 
     fn plan_transactional<F>(
         &mut self,
@@ -417,34 +349,9 @@ impl<M: OmniModel> OmniPlanner<M> {
         res
     }
 
-    fn plan_from_state_inner(
-        &mut self,
-        state: &OmniRolloutState,
-        override_vh: Option<&WorldValueHead>,
-        override_ac: Option<&OmniActorCritic>,
-    ) -> Result<OmniPlanReport> {
-        self.plan_transactional("OmniPlanner::plan_from_state", override_vh, override_ac, |eng, _| {
-            eng.reset_from_rollout_state(state)
-        })
-    }
-
-    fn plan_from_frames_inner(
-        &mut self,
-        frames: &[Image],
-        context_actions: &[Action],
-        override_vh: Option<&WorldValueHead>,
-        override_ac: Option<&OmniActorCritic>,
-    ) -> Result<OmniPlanReport> {
-        let seed = self.config.planner.seed;
-        self.plan_transactional(
-            "OmniPlanner::plan_from_context_frames",
-            override_vh,
-            override_ac,
-            |eng, step_idx| {
-                let rollout_seed = mix_seed(&[seed, step_idx, 0x504C_414E]);
-                eng.reset_broadcast(frames, context_actions, Some(rollout_seed))
-            },
-        )
+    crate::short_fns! {
+        fn plan_from_state_inner( &mut self, state: &OmniRolloutState, override_vh: Option<&WorldValueHead>, override_ac: Option<&OmniActorCritic>, ) -> Result<OmniPlanReport> => self.plan_transactional("OmniPlanner::plan_from_state", override_vh, override_ac, |eng, _| { eng.reset_from_rollout_state(state) });
+        fn plan_from_frames_inner( &mut self, frames: &[Image], context_actions: &[Action], override_vh: Option<&WorldValueHead>, override_ac: Option<&OmniActorCritic>, ) -> Result<OmniPlanReport> => { let seed = self.config.planner.seed; self.plan_transactional( "OmniPlanner::plan_from_context_frames", override_vh, override_ac, |eng, step_idx| { let rollout_seed = mix_seed(&[seed, step_idx, 0x504C_414E]); eng.reset_broadcast(frames, context_actions, Some(rollout_seed)) }, ) };
     }
 
     fn plan_from_batched_root(
@@ -510,14 +417,12 @@ impl<M: OmniModel> OmniPlanner<M> {
     }
 }
 
-pub(super) struct PlanCtx<'a, M: OmniModel> {
-    pub engine: &'a mut BatchedOmniRolloutEngine<M>,
-    pub root_state: &'a BatchedOmniState,
-    pub action_space: &'a ActionSpace,
-    pub config: &'a OmniPlannerConfig,
-    pub scorer: &'a ObjectAwareBranchScorer,
-    pub value_head: Option<&'a WorldValueHead>,
-    pub actor_critic: Option<&'a OmniActorCritic>,
+crate::pub_structs! {
+    pub(super) struct PlanCtx<'a, M: OmniModel> {
+        pub engine: &'a mut BatchedOmniRolloutEngine<M>, pub root_state: &'a BatchedOmniState, pub action_space: &'a ActionSpace,
+        pub config: &'a OmniPlannerConfig, pub scorer: &'a ObjectAwareBranchScorer, pub value_head: Option<&'a WorldValueHead>,
+        pub actor_critic: Option<&'a OmniActorCritic>,
+    }
 }
 
 fn dispatch_plan<M: OmniModel>(

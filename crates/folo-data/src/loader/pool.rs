@@ -13,27 +13,20 @@ const BATCH_POOL_CAP_U8: usize = 8;
 /// byte size of `u8`, so kept tighter to bound host RAM).
 const BATCH_POOL_CAP_F32: usize = 4;
 
-/// Bounded recycle pool for `DataLoader` batch pixel buffers (`Vec<u8>` and `Vec<f32>`), avoiding repeated
-/// multi-megabyte heap allocations and OS page zero-faults across batches and epochs.
-#[derive(Default)]
-pub(super) struct BatchBufPool {
-    u8s: Mutex<Vec<Vec<u8>>>,
-    f32s: Mutex<Vec<Vec<f32>>>,
-    /// Minimum allocation capacity reserved for variable-size multi-scale batches (`0` when fixed size).
-    reserve_cap: usize,
+crate::pub_structs! {
+    #[doc = "Bounded recycle pool for `DataLoader` batch pixel buffers (`Vec<u8>` and `Vec<f32>`), avoiding repeated\nmulti-megabyte heap allocations and OS page zero-faults across batches and epochs."]
+    #[derive(Default)]
+    pub(super) struct BatchBufPool {
+        u8s: Mutex<Vec<Vec<u8>>>, f32s: Mutex<Vec<Vec<f32>>>,
+        reserve_cap: usize => "Minimum allocation capacity reserved for variable-size multi-scale batches (`0` when fixed size).",
+    }
 }
 
 impl BatchBufPool {
-    pub(super) fn new(reserve_cap: usize) -> Self {
-        BatchBufPool { reserve_cap, ..BatchBufPool::default() }
-    }
-
-    pub(super) fn take_u8(&self, total_elems: usize) -> Vec<u8> {
-        Self::take_vec(&self.u8s, total_elems, self.reserve_cap)
-    }
-
-    pub(super) fn take_f32(&self, total_elems: usize) -> Vec<f32> {
-        Self::take_vec(&self.f32s, total_elems, self.reserve_cap)
+    crate::short_fns! {
+        pub(super) fn new(reserve_cap: usize) -> Self => { BatchBufPool { reserve_cap, ..BatchBufPool::default() } };
+        pub(super) fn take_u8(&self, total_elems: usize) -> Vec<u8> => Self::take_vec(&self.u8s, total_elems, self.reserve_cap);
+        pub(super) fn take_f32(&self, total_elems: usize) -> Vec<f32> => Self::take_vec(&self.f32s, total_elems, self.reserve_cap);
     }
 
     fn take_vec<T: Clone + Default>(
@@ -67,19 +60,7 @@ impl BatchBufPool {
         }
     }
 
-    fn put_vec<T>(mutex: &Mutex<Vec<Vec<T>>>, v: Vec<T>, cap_limit: usize) {
-        if v.capacity() == 0 {
-            return;
-        }
-        let mut pool = mutex.lock().unwrap_or_else(|p| p.into_inner());
-        if pool.len() < cap_limit {
-            pool.push(v);
-        } else if let Some((idx, smallest)) = pool.iter().enumerate().min_by_key(|(_, b)| b.capacity())
-            && smallest.capacity() < v.capacity()
-        {
-            pool[idx] = v;
-        }
-    }
+    crate::short_fns!(fn put_vec<T>(mutex: &Mutex<Vec<Vec<T>>>, v: Vec<T>, cap_limit: usize) => { if v.capacity() == 0 { return; } let mut pool = mutex.lock().unwrap_or_else(|p| p.into_inner()); if pool.len() < cap_limit { pool.push(v); } else if let Some((idx, smallest)) = pool.iter().enumerate().min_by_key(|(_, b)| b.capacity()) && smallest.capacity() < v.capacity() { pool[idx] = v; } };);
 
     pub(super) fn put_vecs(&self, f32s: Vec<f32>, u8s: Vec<u8>) {
         if !u8s.is_empty() {
@@ -91,57 +72,32 @@ impl BatchBufPool {
     }
 }
 
-/// Handle for returning consumed [`Batch`] image buffers (`images` / `images_u8`) back to a [`super::DataLoader`]'s
-/// bounded buffer pool so subsequent batches reuse their backing allocations without OS zero-faulting.
-#[derive(Clone)]
-pub struct BatchRecycler {
-    pool: Arc<BatchBufPool>,
+crate::pub_structs! {
+    #[doc = "Handle for returning consumed [`Batch`] image buffers (`images` / `images_u8`) back to a [`super::DataLoader`]'s\nbounded buffer pool so subsequent batches reuse their backing allocations without OS zero-faulting."]
+    #[derive(Clone)]
+    pub struct BatchRecycler { pool: Arc<BatchBufPool>, }
 }
 
 impl BatchRecycler {
-    pub(super) fn new(pool: Arc<BatchBufPool>) -> Self {
-        BatchRecycler { pool }
-    }
-
-    /// Returns a consumed `u8` batch image buffer to the loader's pool.
-    pub fn recycle_u8(&self, v: Vec<u8>) {
-        if !v.is_empty() {
-            BatchBufPool::put_vec(&self.pool.u8s, v, BATCH_POOL_CAP_U8);
-        }
-    }
-
-    /// Returns a consumed `f32` batch image buffer to the loader's pool.
-    pub fn recycle_f32(&self, v: Vec<f32>) {
-        if !v.is_empty() {
-            BatchBufPool::put_vec(&self.pool.f32s, v, BATCH_POOL_CAP_F32);
-        }
-    }
-
-    /// Releases `batch.images` and `batch.images_u8` into the loader's pool while keeping `shape`, `targets`,
-    /// and `meta`.
-    pub fn recycle_batch(&self, batch: &mut Batch) {
-        self.pool.put_vecs(std::mem::take(&mut batch.images), std::mem::take(&mut batch.images_u8));
+    crate::short_fns! {
+        pub(super) fn new(pool: Arc<BatchBufPool>) -> Self => { BatchRecycler { pool } };
+        pub fn recycle_u8(&self, v: Vec<u8>) => { if !v.is_empty() { BatchBufPool::put_vec(&self.pool.u8s, v, BATCH_POOL_CAP_U8); } } => "Returns a consumed `u8` batch image buffer to the loader's pool.";
+        pub fn recycle_f32(&self, v: Vec<f32>) => { if !v.is_empty() { BatchBufPool::put_vec(&self.pool.f32s, v, BATCH_POOL_CAP_F32); } } => "Returns a consumed `f32` batch image buffer to the loader's pool.";
+        pub fn recycle_batch(&self, batch: &mut Batch) => { self.pool.put_vecs(std::mem::take(&mut batch.images), std::mem::take(&mut batch.images_u8)); } => "Releases `batch.images` and `batch.images_u8` into the loader's pool while keeping `shape`, `targets`,\nand `meta`.";
     }
 }
 
-struct RawVecParts<T> {
-    ptr: *mut T,
-    len: usize,
-    cap: usize,
+crate::pub_structs! {
+    struct RawVecParts<T> { ptr: *mut T, len: usize, cap: usize, }
 }
 
 impl<T> Clone for RawVecParts<T> {
-    fn clone(&self) -> Self {
-        *self
-    }
+    crate::short_fns!(fn clone(&self) -> Self => *self;);
 }
 impl<T> Copy for RawVecParts<T> {}
 
 impl<T> RawVecParts<T> {
-    fn from_vec(v: Vec<T>) -> Self {
-        let mut v = ManuallyDrop::new(v);
-        Self { ptr: v.as_mut_ptr(), len: v.len(), cap: v.capacity() }
-    }
+    crate::short_fns!(fn from_vec(v: Vec<T>) -> Self => { let mut v = ManuallyDrop::new(v); Self { ptr: v.as_mut_ptr(), len: v.len(), cap: v.capacity() } };);
 
     /// SAFETY: `self` must come from a live `Vec<T>` and not be used or dropped again.
     unsafe fn into_vec(self) -> Vec<T> {
@@ -157,24 +113,15 @@ impl<T> RawVecParts<T> {
     }
 }
 
-/// Owning raw allocation for a batch's planar image buffer (`Vec<u8>` or `Vec<f32>`), split by raw pointer
-/// provenance so worker threads write strictly disjoint image slots with zero collator copy.
-enum RawBatchBuf {
-    U8(RawVecParts<u8>),
-    F32(RawVecParts<f32>),
+crate::pub_enums! {
+    #[doc = "Owning raw allocation for a batch's planar image buffer (`Vec<u8>` or `Vec<f32>`), split by raw pointer\nprovenance so worker threads write strictly disjoint image slots with zero collator copy."]
+    enum RawBatchBuf { U8(RawVecParts<u8>), F32(RawVecParts<f32>), }
 }
 
 impl RawBatchBuf {
-    fn new(total_elems: usize, u8_images: bool, pool: &BatchBufPool) -> Self {
-        if u8_images {
-            RawBatchBuf::U8(RawVecParts::from_vec(pool.take_u8(total_elems)))
-        } else {
-            RawBatchBuf::F32(RawVecParts::from_vec(pool.take_f32(total_elems)))
-        }
-    }
-
-    fn empty() -> Self {
-        RawBatchBuf::U8(RawVecParts { ptr: std::ptr::NonNull::dangling().as_ptr(), len: 0, cap: 0 })
+    crate::short_fns! {
+        fn new(total_elems: usize, u8_images: bool, pool: &BatchBufPool) -> Self => { if u8_images { RawBatchBuf::U8(RawVecParts::from_vec(pool.take_u8(total_elems))) } else { RawBatchBuf::F32(RawVecParts::from_vec(pool.take_f32(total_elems))) } };
+        fn empty() -> Self => RawBatchBuf::U8(RawVecParts { ptr: std::ptr::NonNull::dangling().as_ptr(), len: 0, cap: 0 });
     }
 
     fn into_vecs(self) -> (Vec<f32>, Vec<u8>) {
@@ -188,17 +135,11 @@ impl RawBatchBuf {
 }
 
 impl Drop for RawBatchBuf {
-    fn drop(&mut self) {
-        drop(std::mem::replace(self, Self::empty()).into_vecs());
-    }
+    crate::short_fns!(fn drop(&mut self) => { drop(std::mem::replace(self, Self::empty()).into_vecs()); };);
 }
 
-pub(super) struct BatchAlloc {
-    buf: RawBatchBuf,
-    pool: Arc<BatchBufPool>,
-    size: [u32; 2],
-    slot_elems: usize,
-    plane: usize,
+crate::pub_structs! {
+    pub(super) struct BatchAlloc { buf: RawBatchBuf, pool: Arc<BatchBufPool>, size: [u32; 2], slot_elems: usize, plane: usize, }
 }
 
 impl BatchAlloc {
@@ -216,21 +157,14 @@ impl BatchAlloc {
         BatchAlloc { buf, pool, size, slot_elems, plane }
     }
 
-    #[inline]
-    pub(super) fn size(&self) -> [u32; 2] {
-        self.size
-    }
-
-    pub(super) fn into_vecs(mut self) -> (Vec<f32>, Vec<u8>) {
-        std::mem::replace(&mut self.buf, RawBatchBuf::empty()).into_vecs()
+    crate::short_fns! {
+        #[inline] pub(super) fn size(&self) -> [u32; 2] => self.size;
+        pub(super) fn into_vecs(mut self) -> (Vec<f32>, Vec<u8>) => std::mem::replace(&mut self.buf, RawBatchBuf::empty()).into_vecs();
     }
 }
 
 impl Drop for BatchAlloc {
-    fn drop(&mut self) {
-        let (f32s, u8s) = std::mem::replace(&mut self.buf, RawBatchBuf::empty()).into_vecs();
-        self.pool.put_vecs(f32s, u8s);
-    }
+    crate::short_fns!(fn drop(&mut self) => { let (f32s, u8s) = std::mem::replace(&mut self.buf, RawBatchBuf::empty()).into_vecs(); self.pool.put_vecs(f32s, u8s); };);
 }
 
 // SAFETY: `BatchAlloc` never reallocates; every `Slot` receives a unique `slot_idx` from `Gate::claim`
@@ -239,24 +173,16 @@ impl Drop for BatchAlloc {
 unsafe impl Send for BatchAlloc {}
 unsafe impl Sync for BatchAlloc {}
 
-/// Exclusive write handle to one image's planar `[3, h, w]` slice inside a shared [`BatchAlloc`].
-pub(super) struct Slot {
-    alloc: Arc<BatchAlloc>,
-    slot_idx: usize,
+crate::pub_structs! {
+    /// Exclusive write handle to one image's planar `[3, h, w]` slice inside a shared [`BatchAlloc`].
+    pub(super) struct Slot { alloc: Arc<BatchAlloc>, slot_idx: usize, }
 }
 
 impl Slot {
-    pub(super) fn new(alloc: Arc<BatchAlloc>, slot_idx: usize) -> Self {
-        Slot { alloc, slot_idx }
-    }
-
-    #[inline]
-    pub(super) fn size(&self) -> [u32; 2] {
-        self.alloc.size
-    }
-
-    pub(super) fn into_alloc(self) -> Arc<BatchAlloc> {
-        self.alloc
+    crate::short_fns! {
+        pub(super) fn new(alloc: Arc<BatchAlloc>, slot_idx: usize) -> Self => { Slot { alloc, slot_idx } };
+        #[inline] pub(super) fn size(&self) -> [u32; 2] => self.alloc.size;
+        pub(super) fn into_alloc(self) -> Arc<BatchAlloc> => self.alloc;
     }
 
     pub(super) fn planar_dst(&mut self) -> PlanarDst<'_> {

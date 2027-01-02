@@ -144,23 +144,10 @@ folo_data::data_structs! {
 }
 
 impl ValueHeadTrainConfig {
-    /// Construct a [`ValueHeadTrainConfig`] for `model` and `image_size`.
-    pub fn new(model: WorldValueHeadConfig, image_size: [u32; 2]) -> Self {
-        Self { model, image_size, ..Self::default() }
-    }
-
-    /// Set `(gamma, lambda)` for TD(λ) return computation.
-    pub fn with_td_lambda(mut self, gamma: f32, lambda: f32) -> Self {
-        self.gamma = gamma;
-        self.lambda = lambda;
-        self
-    }
-
-    /// Set the peak learning rate and schedule kind.
-    pub fn with_lr(mut self, lr: f32, schedule: ValueHeadLrSchedule) -> Self {
-        self.lr = lr;
-        self.lr_schedule = schedule;
-        self
+    crate::short_fns! {
+        pub fn new(model: WorldValueHeadConfig, image_size: [u32; 2]) -> Self => { Self { model, image_size, ..Self::default() } } => "Construct a [`ValueHeadTrainConfig`] for `model` and `image_size`.";
+        pub fn with_td_lambda(mut self, gamma: f32, lambda: f32) -> Self => { self.gamma = gamma; self.lambda = lambda; self } => "Set `(gamma, lambda)` for TD(λ) return computation.";
+        pub fn with_lr(mut self, lr: f32, schedule: ValueHeadLrSchedule) -> Self => { self.lr = lr; self.lr_schedule = schedule; self } => "Set the peak learning rate and schedule kind.";
     }
 
     /// Validate all training hyperparameters.
@@ -247,32 +234,13 @@ impl ValueEpisode {
         check_all_finite_f32(&self.rewards, "ValueEpisode", "rewards")
     }
 
-    #[inline]
-    pub(super) fn frame_elems(&self) -> usize {
-        self.frame_shape[0] * self.frame_shape[1] * self.frame_shape[2]
-    }
-
-    #[inline]
-    pub(super) fn frame_slice(&self, frame_idx: usize) -> &[f32] {
-        let elems = self.frame_elems();
-        let off = frame_idx * elems;
-        &self.frames[off..off + elems]
+    crate::short_fns! {
+        #[inline] pub(super) fn frame_elems(&self) -> usize => self.frame_shape[0] * self.frame_shape[1] * self.frame_shape[2];
+        #[inline] pub(super) fn frame_slice(&self, frame_idx: usize) -> &[f32] => { let elems = self.frame_elems(); let off = frame_idx * elems; &self.frames[off..off + elems] };
     }
 }
 
-/// Read and validate episode rewards and done flags for value training.
-pub(super) fn extract_value_transitions(
-    id: &str,
-    num_frames: usize,
-    rewards: Option<Vec<f32>>,
-    dones: Option<Vec<DoneFlag>>,
-    kind: &str,
-) -> Result<(Vec<f32>, Vec<DoneFlag>)> {
-    let rewards = rewards
-        .ok_or_else(|| WorldError::Invalid(format!("ValueHeadTrainer: {kind} `{id}` is missing rewards")))?;
-    let dones = dones.unwrap_or_else(|| vec![DoneFlag::Running; num_frames.saturating_sub(1)]);
-    Ok((rewards, dones))
-}
+crate::short_fns!(pub(super) fn extract_value_transitions( id: &str, num_frames: usize, rewards: Option<Vec<f32>>, dones: Option<Vec<DoneFlag>>, kind: &str, ) -> Result<(Vec<f32>, Vec<DoneFlag>)> => { let rewards = rewards .ok_or_else(|| WorldError::Invalid(format!("ValueHeadTrainer: {kind} `{id}` is missing rewards")))?; let dones = dones.unwrap_or_else(|| vec![DoneFlag::Running; num_frames.saturating_sub(1)]); Ok((rewards, dones)) } => "Read and validate episode rewards and done flags for value training.";);
 
 folo_data::data_structs! {
     /// Metrics summary returned by [`ValueHeadTrainer::train`].

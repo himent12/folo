@@ -26,13 +26,9 @@ pub const OMNI_FAMILY: &str = "folo-omni";
 /// Current `folo.config.spec` schema revision for [`FoloOmniModel`] `.folo` containers.
 pub const OMNI_FORMAT_SPEC: u32 = 1;
 
-/// [`TaskKind`] tag for unified FOLO-Omni `.folo` files (`TaskKind::Other("omni")`).
-pub fn omni_task_kind() -> TaskKind {
-    TaskKind::Other(OMNI_TASK.to_string())
-}
-
-const fn default_denoise_steps() -> usize {
-    4
+crate::short_fns! {
+    pub fn omni_task_kind() -> TaskKind => TaskKind::Other(OMNI_TASK.to_string()) => "[`TaskKind`] tag for unified FOLO-Omni `.folo` files (`TaskKind::Other(\"omni\")`).";
+    const fn default_denoise_steps() -> usize => 4;
 }
 
 folo_data::data_structs! {
@@ -49,31 +45,9 @@ folo_data::data_structs! {
 }
 
 impl OmniWeightsMeta {
-    /// Construct validated weights metadata for `model` using [`OMNI_FORMAT_SPEC`].
-    pub fn new(
-        model: OmniModelConfig,
-        default_solver: OdeSolver,
-        default_denoise_steps: usize,
-        action_space: Option<ActionSpace>,
-    ) -> Result<Self> {
-        let meta = Self {
-            family: OMNI_FAMILY.to_string(),
-            spec: OMNI_FORMAT_SPEC,
-            model,
-            default_solver,
-            default_denoise_steps,
-            action_space,
-            calibration: None,
-        };
-        meta.validate()?;
-        Ok(meta)
-    }
-
-    /// Attach validated post-hoc [`OmniCalibration`] parameters to this weights metadata.
-    pub fn with_calibration(mut self, calibration: OmniCalibration) -> Result<Self> {
-        calibration.validate()?;
-        self.calibration = Some(calibration);
-        Ok(self)
+    crate::short_fns! {
+        pub fn new( model: OmniModelConfig, default_solver: OdeSolver, default_denoise_steps: usize, action_space: Option<ActionSpace>, ) -> Result<Self> => { let meta = Self { family: OMNI_FAMILY.to_string(), spec: OMNI_FORMAT_SPEC, model, default_solver, default_denoise_steps, action_space, calibration: None, }; meta.validate()?; Ok(meta) } => "Construct validated weights metadata for `model` using [`OMNI_FORMAT_SPEC`].";
+        pub fn with_calibration(mut self, calibration: OmniCalibration) -> Result<Self> => { calibration.validate()?; self.calibration = Some(calibration); Ok(self) } => "Attach validated post-hoc [`OmniCalibration`] parameters to this weights metadata.";
     }
 
     /// Validate family, spec version, model config, default sampling settings, and optional action space.
@@ -105,66 +79,15 @@ impl OmniWeightsMeta {
         Ok(())
     }
 
-    /// Build a validated `folo-nn` [`CustomMetadata`] header for `kind`.
-    pub fn to_custom_metadata(
-        &self,
-        kind: FileKind,
-        metrics: Option<serde_json::Value>,
-    ) -> Result<CustomMetadata> {
-        self.validate()?;
-        Ok(build_custom_metadata(omni_task_kind(), kind, self.model.scale.as_str(), self, metrics)?)
-    }
+    crate::short_fns!(pub fn to_custom_metadata( &self, kind: FileKind, metrics: Option<serde_json::Value>, ) -> Result<CustomMetadata> => { self.validate()?; Ok(build_custom_metadata(omni_task_kind(), kind, self.model.scale.as_str(), self, metrics)?) } => "Build a validated `folo-nn` [`CustomMetadata`] header for `kind`.";);
 }
 
-fn check_meta_matches_model(model: &FoloOmniModel, meta: &OmniWeightsMeta) -> Result<()> {
-    meta.validate()?;
-    ensure_omni!(
-        meta.model.same_architecture(model.config()),
-        "OmniWeightsMeta model config {:?} does not match actual model config {:?}",
-        meta.model,
-        model.config()
-    );
-    Ok(())
-}
-
-/// Serialise `model` and `meta` into an in-memory `.folo` (`folo.task = "omni"`) buffer (`wasm32`-safe).
-pub fn write_omni_weights_to_bytes(
-    model: &FoloOmniModel,
-    meta: &OmniWeightsMeta,
-    metrics: Option<serde_json::Value>,
-) -> Result<Vec<u8>> {
-    check_meta_matches_model(model, meta)?;
-    let fm = FileMetadata::from(meta.to_custom_metadata(FileKind::Weights, metrics)?);
-    Ok(write_module_to_bytes(&fm, model)?)
-}
-
-/// Parse an in-memory `.folo` (`folo.task = "omni"`) weights or checkpoint buffer into an eval-mode
-/// [`FoloOmniModel`] (`wasm32`-safe).
-pub fn load_omni_weights_from_bytes(bytes: Vec<u8>) -> Result<(FoloOmniModel, OmniWeightsMeta)> {
-    let file = FoloFile::from_bytes(bytes)?;
-    load_from_opened_file(&file)
-}
-
-pub(crate) fn parse_folo_meta<T: serde::de::DeserializeOwned>(
-    file: &FoloFile,
-    expected_task: &str,
-    label: &str,
-) -> Result<T> {
-    ensure_omni!(
-        file.task() == TaskKind::Other(expected_task.to_string()),
-        "expected {label} (folo.task = `{expected_task}`), found `{}`",
-        file.task()
-    );
-    let cm = file
-        .as_custom_metadata()
-        .ok_or_else(|| OmniError::Invalid(format!("{label} is missing CustomMetadata")))?;
-    Ok(cm.parse_config()?)
-}
-
-fn parse_meta_from_file(file: &FoloFile) -> Result<OmniWeightsMeta> {
-    let meta: OmniWeightsMeta = parse_folo_meta(file, OMNI_TASK, "omni .folo file")?;
-    meta.validate()?;
-    Ok(meta)
+crate::short_fns! {
+    fn check_meta_matches_model(model: &FoloOmniModel, meta: &OmniWeightsMeta) -> Result<()> => { meta.validate()?; ensure_omni!( meta.model.same_architecture(model.config()), "OmniWeightsMeta model config {:?} does not match actual model config {:?}", meta.model, model.config() ); Ok(()) };
+    pub fn write_omni_weights_to_bytes( model: &FoloOmniModel, meta: &OmniWeightsMeta, metrics: Option<serde_json::Value>, ) -> Result<Vec<u8>> => { check_meta_matches_model(model, meta)?; let fm = FileMetadata::from(meta.to_custom_metadata(FileKind::Weights, metrics)?); Ok(write_module_to_bytes(&fm, model)?) } => "Serialise `model` and `meta` into an in-memory `.folo` (`folo.task = \"omni\"`) buffer (`wasm32`-safe).";
+    pub fn load_omni_weights_from_bytes(bytes: Vec<u8>) -> Result<(FoloOmniModel, OmniWeightsMeta)> => { let file = FoloFile::from_bytes(bytes)?; load_from_opened_file(&file) } => "Parse an in-memory `.folo` (`folo.task = \"omni\"`) weights or checkpoint buffer into an eval-mode\n[`FoloOmniModel`] (`wasm32`-safe).";
+    pub(crate) fn parse_folo_meta<T: serde::de::DeserializeOwned>( file: &FoloFile, expected_task: &str, label: &str, ) -> Result<T> => { ensure_omni!( file.task() == TaskKind::Other(expected_task.to_string()), "expected {label} (folo.task = `{expected_task}`), found `{}`", file.task() ); let cm = file .as_custom_metadata() .ok_or_else(|| OmniError::Invalid(format!("{label} is missing CustomMetadata")))?; Ok(cm.parse_config()?) };
+    fn parse_meta_from_file(file: &FoloFile) -> Result<OmniWeightsMeta> => { let meta: OmniWeightsMeta = parse_folo_meta(file, OMNI_TASK, "omni .folo file")?; meta.validate()?; Ok(meta) };
 }
 
 fn validate_omni_sentinels<'a>(
@@ -239,21 +162,9 @@ fn validate_omni_sentinels<'a>(
     Ok(())
 }
 
-/// Validate that a parsed safetensors header contains the required FOLO-Omni sentinel tensors with
-/// shapes matching `meta.model` (header-only, zero tensor allocation).
-pub fn validate_omni_header_tensors(container: &Container, meta: &OmniWeightsMeta) -> Result<()> {
-    meta.validate()?;
-    validate_omni_sentinels(meta, |name| container.tensors.iter().find(|t| t.name == name))
-}
-
-fn load_from_opened_file(file: &FoloFile) -> Result<(FoloOmniModel, OmniWeightsMeta)> {
-    let meta = parse_meta_from_file(file)?;
-    validate_omni_sentinels(&meta, |name| file.info(name))?;
-
-    let model = FoloOmniModel::new(meta.model.clone(), &mut Rng::seed(0))?;
-    file.load_for_inference(&model)?;
-    model.eval();
-    Ok((model, meta))
+crate::short_fns! {
+    pub fn validate_omni_header_tensors(container: &Container, meta: &OmniWeightsMeta) -> Result<()> => { meta.validate()?; validate_omni_sentinels(meta, |name| container.tensors.iter().find(|t| t.name == name)) } => "Validate that a parsed safetensors header contains the required FOLO-Omni sentinel tensors with\nshapes matching `meta.model` (header-only, zero tensor allocation).";
+    fn load_from_opened_file(file: &FoloFile) -> Result<(FoloOmniModel, OmniWeightsMeta)> => { let meta = parse_meta_from_file(file)?; validate_omni_sentinels(&meta, |name| file.info(name))?; let model = FoloOmniModel::new(meta.model.clone(), &mut Rng::seed(0))?; file.load_for_inference(&model)?; model.eval(); Ok((model, meta)) };
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -266,15 +177,7 @@ mod native {
     use crate::error::Result;
     use crate::model::FoloOmniModel;
 
-    /// Save inference weights (`folo.kind = "weights"`, `folo.task = "omni"`) atomically to `path`.
-    pub fn save_omni_weights(
-        path: impl AsRef<Path>,
-        model: &FoloOmniModel,
-        meta: &OmniWeightsMeta,
-        metrics: Option<serde_json::Value>,
-    ) -> Result<()> {
-        save_omni_weights_with_extra(path, model, meta, metrics, &[])
-    }
+    crate::short_fns!(pub fn save_omni_weights( path: impl AsRef<Path>, model: &FoloOmniModel, meta: &OmniWeightsMeta, metrics: Option<serde_json::Value>, ) -> Result<()> => save_omni_weights_with_extra(path, model, meta, metrics, &[]) => "Save inference weights (`folo.kind = \"weights\"`, `folo.task = \"omni\"`) atomically to `path`.";);
 
     /// Save inference weights with optional extra `folo.*` metadata entries (e.g. latent VAE
     /// pairing metadata `folo.omni.vae_fingerprint` / `folo.omni.vae_latent_scale`).
@@ -294,12 +197,7 @@ mod native {
         Ok(())
     }
 
-    /// Open a `.folo` (`folo.task = "omni"`) weights or checkpoint file from disk into an eval-mode
-    /// [`FoloOmniModel`].
-    pub fn load_omni_weights(path: impl AsRef<Path>) -> Result<(FoloOmniModel, OmniWeightsMeta)> {
-        let (model, meta, _) = load_omni_weights_with_extra(path)?;
-        Ok((model, meta))
-    }
+    crate::short_fns!(pub fn load_omni_weights(path: impl AsRef<Path>) -> Result<(FoloOmniModel, OmniWeightsMeta)> => { let (model, meta, _) = load_omni_weights_with_extra(path)?; Ok((model, meta)) } => "Open a `.folo` (`folo.task = \"omni\"`) weights or checkpoint file from disk into an eval-mode\n[`FoloOmniModel`].";);
 
     /// Open a `.folo` (`folo.task = "omni"`) weights or checkpoint file once and return the loaded
     /// eval-mode [`FoloOmniModel`], parsed [`OmniWeightsMeta`], and raw custom `folo.*` metadata
@@ -313,11 +211,7 @@ mod native {
         Ok((model, meta, extra))
     }
 
-    /// Inspect only the [`OmniWeightsMeta`] of an omni `.folo` file without allocating weights.
-    pub fn inspect_omni_meta(path: impl AsRef<Path>) -> Result<OmniWeightsMeta> {
-        let file = FoloFile::open(path)?;
-        parse_meta_from_file(&file)
-    }
+    crate::short_fns!(pub fn inspect_omni_meta(path: impl AsRef<Path>) -> Result<OmniWeightsMeta> => { let file = FoloFile::open(path)?; parse_meta_from_file(&file) } => "Inspect only the [`OmniWeightsMeta`] of an omni `.folo` file without allocating weights.";);
 
     /// Export unfused `F16` inference weights (`folo.dtype = "F16"`, `folo.task = "omni"`) atomically to `path`.
     ///

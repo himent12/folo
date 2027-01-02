@@ -9,50 +9,19 @@ use super::{
     TemporalConfidenceFilter,
 };
 
-fn det_center(cx: f32, cy: f32, w: f32, h: f32, class: u32, score: f32) -> Detection {
-    Detection { bbox: Xyxy::new(cx - 0.5 * w, cy - 0.5 * h, cx + 0.5 * w, cy + 0.5 * h), score, class }
-}
-fn det_sq(cx: f32, cy: f32, s: f32, class: u32, score: f32) -> Detection {
-    det_center(cx, cy, s, s, class, score)
+crate::short_fns! {
+    fn det_center(cx: f32, cy: f32, w: f32, h: f32, class: u32, score: f32) -> Detection => { Detection { bbox: Xyxy::new(cx - 0.5 * w, cy - 0.5 * h, cx + 0.5 * w, cy + 0.5 * h), score, class } };
+    fn det_sq(cx: f32, cy: f32, s: f32, class: u32, score: f32) -> Detection => det_center(cx, cy, s, s, class, score);
 }
 type DetBits = (u32, u32, [u32; 4]);
-fn detection_bits(dets: &[Detection]) -> Vec<DetBits> {
-    dets.iter().map(|d| (d.class, d.score.to_bits(), d.bbox.to_array().map(f32::to_bits))).collect()
-}
-#[track_caller]
-fn rec_filter() -> TemporalConfidenceFilter {
-    TemporalConfidenceFilter::new(TemporalConfidenceConfig::recommended()).unwrap()
-}
-#[track_caller]
-fn filter_with(
-    f: impl FnOnce(TemporalConfidenceConfig) -> TemporalConfidenceConfig,
-) -> TemporalConfidenceFilter {
-    TemporalConfidenceFilter::new(f(TemporalConfidenceConfig::recommended())).unwrap()
-}
-#[track_caller]
-fn step(
-    f: &mut TemporalConfidenceFilter,
-    mut dets: Vec<Detection>,
-    wh: [u32; 2],
-) -> (Vec<Detection>, ConfidenceFilterStats) {
-    let stats = f.update(&mut dets, wh).unwrap();
-    (dets, stats)
-}
-#[track_caller]
-fn step_sq(
-    f: &mut TemporalConfidenceFilter,
-    items: &[(f32, f32, f32, u32, f32)],
-    wh: [u32; 2],
-) -> (Vec<Detection>, ConfidenceFilterStats) {
-    step(f, items.iter().map(|&(cx, cy, s, c, sc)| det_sq(cx, cy, s, c, sc)).collect(), wh)
-}
-#[track_caller]
-fn score_near_x(dets: &[Detection], cx: f32) -> f32 {
-    dets.iter().find(|d| (d.bbox.center().0 - cx).abs() < 1.0).unwrap().score
-}
-#[track_caller]
-fn assert_same_dets(a: &[Detection], b: &[Detection]) {
-    assert_eq!(detection_bits(a), detection_bits(b));
+crate::short_fns! {
+    fn detection_bits(dets: &[Detection]) -> Vec<DetBits> => dets.iter().map(|d| (d.class, d.score.to_bits(), d.bbox.to_array().map(f32::to_bits))).collect();
+    #[track_caller] fn rec_filter() -> TemporalConfidenceFilter => TemporalConfidenceFilter::new(TemporalConfidenceConfig::recommended()).unwrap();
+    #[track_caller] fn filter_with( f: impl FnOnce(TemporalConfidenceConfig) -> TemporalConfidenceConfig, ) -> TemporalConfidenceFilter => TemporalConfidenceFilter::new(f(TemporalConfidenceConfig::recommended())).unwrap();
+    #[track_caller] fn step( f: &mut TemporalConfidenceFilter, mut dets: Vec<Detection>, wh: [u32; 2], ) -> (Vec<Detection>, ConfidenceFilterStats) => { let stats = f.update(&mut dets, wh).unwrap(); (dets, stats) };
+    #[track_caller] fn step_sq( f: &mut TemporalConfidenceFilter, items: &[(f32, f32, f32, u32, f32)], wh: [u32; 2], ) -> (Vec<Detection>, ConfidenceFilterStats) => step(f, items.iter().map(|&(cx, cy, s, c, sc)| det_sq(cx, cy, s, c, sc)).collect(), wh);
+    #[track_caller] fn score_near_x(dets: &[Detection], cx: f32) -> f32 => dets.iter().find(|d| (d.bbox.center().0 - cx).abs() < 1.0).unwrap().score;
+    #[track_caller] fn assert_same_dets(a: &[Detection], b: &[Detection]) => { assert_eq!(detection_bits(a), detection_bits(b)); };
 }
 
 #[test]

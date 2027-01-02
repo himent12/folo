@@ -16,36 +16,18 @@ use std::ops::Range;
 /// Most source pixels between neighbouring destination pixels, a scale of 1/32.
 const MAX_STEP: u64 = 32;
 
-/// Source x of the first destination column's centre and the step per column, in 16.16 fixed point.
-#[inline]
-fn upright_columns(inv: &Affine) -> (i64, i64) {
-    let [a, _, c, ..] = inv.0;
-    (((a * 0.5 + c - 0.5) * FONE).round() as i64, (a * FONE).round() as i64)
+crate::short_fns! {
+    #[inline] fn upright_columns(inv: &Affine) -> (i64, i64) => { let [a, _, c, ..] = inv.0; (((a * 0.5 + c - 0.5) * FONE).round() as i64, (a * FONE).round() as i64) } => "Source x of the first destination column's centre and the step per column, in 16.16 fixed point.";
+    pub(super) fn rows_fit(inv: &Affine, width: usize) -> bool => { let [_, b, _, d, ..] = inv.0; let (fu0, du) = upright_columns(inv); b == 0.0 && (d * FONE).round() as i64 == 0 && du.unsigned_abs() <= MAX_STEP << FRAC && width <= 1 << 24 && i64::try_from(fu0 as i128 + du as i128 * (width.max(1) as i128 - 1)).is_ok() } => "Whether [`RowWarp`] can make this warp: no rotation or shear, neighbouring columns at most [`MAX_STEP`] source\npixels apart, and every position in range.";
 }
 
-/// Whether [`RowWarp`] can make this warp: no rotation or shear, neighbouring columns at most [`MAX_STEP`] source
-/// pixels apart, and every position in range.
-pub(super) fn rows_fit(inv: &Affine, width: usize) -> bool {
-    let [_, b, _, d, ..] = inv.0;
-    let (fu0, du) = upright_columns(inv);
-    b == 0.0
-        && (d * FONE).round() as i64 == 0
-        && du.unsigned_abs() <= MAX_STEP << FRAC
-        && width <= 1 << 24
-        && i64::try_from(fu0 as i128 + du as i128 * (width.max(1) as i128 - 1)).is_ok()
-}
-
-/// A warp without rotation or shear, with all that its rows share worked out.
-struct RowWarp<'p, 'a> {
-    plane: &'p Plane<'a>,
-    inv: Affine,
-    /// Destination columns that the plane reaches. The others are `fill`.
-    reach: Range<usize>,
-    /// The source columns of `reach`, counted from plane column `first`.
-    columns: Columns,
-    first: i64,
-    /// For each tile, the blocks of `columns` that read nothing but its pixels. None when tiles overlap.
-    inside: [Range<usize>; 4],
+crate::pub_structs! {
+    /// A warp without rotation or shear, with all that its rows share worked out.
+    struct RowWarp<'p, 'a> {
+        plane: &'p Plane<'a>, inv: Affine, reach: Range<usize> => "Destination columns that the plane reaches. The others are `fill`.",
+        columns: Columns => "The source columns of `reach`, counted from plane column `first`.", first: i64,
+        inside: [Range<usize>; 4] => "For each tile, the blocks of `columns` that read nothing but its pixels. None when tiles overlap.",
+    }
 }
 
 impl<'p, 'a> RowWarp<'p, 'a> {
@@ -142,18 +124,13 @@ impl<'p, 'a> RowWarp<'p, 'a> {
     }
 }
 
-/// A tile where it crosses one row of a [`RowWarp`], in the warp's source columns.
-struct TileRow<'a> {
-    /// The blocks that read nothing but this tile.
-    blocks: Range<usize>,
-    /// The columns `x0..x1` it covers.
-    x0: i64,
-    x1: i64,
-    /// The column where its image starts, `data` being the image from this row on.
-    image: i64,
-    data: &'a [u8],
-    /// How many bytes further the next row wanted lies.
-    ahead: isize,
+crate::pub_structs! {
+    /// A tile where it crosses one row of a [`RowWarp`], in the warp's source columns.
+    struct TileRow<'a> {
+        blocks: Range<usize> => "The blocks that read nothing but this tile.", x0: i64 => "The columns `x0..x1` it covers.", x1: i64,
+        image: i64 => "The column where its image starts, `data` being the image from this row on.", data: &'a [u8],
+        ahead: isize => "How many bytes further the next row wanted lies.",
+    }
 }
 
 pub(super) fn warp_rows(plane: &Plane, inv: &Affine, width: usize, out: &mut [u8]) {

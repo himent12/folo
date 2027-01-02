@@ -52,39 +52,19 @@ folo_data::data_structs! {
     }
 }
 
-/// Zero-weight-duplication, single-plan 60+ Hz reflex runner borrowing `&M` and `Option<&OmniActorCritic>`.
-///
-/// Holding no model copy of its own lets dual-rate callers share one GPU-resident [`FoloOmniModel`]
-/// across [`super::TemporalDetectEngine`] (System 2) and [`OmniReflexRunner`] (System 1) with zero
-/// extra weight VRAM.
-pub struct OmniReflexRunner {
-    pub(super) nms: NmsConfig,
-    pub(super) iou_alpha: f32,
-    pub(super) use_predictive_fusion: bool,
-    pub(super) actor_only: bool,
-    resize_policy: OmniResizePolicy,
-    pub(super) plans: ForwardPlans,
-    plans_enabled: AtomicBool,
-    pub(super) prev_n3: Option<Tensor>,
-    pub(super) cached_prior: Option<FuturePyramid>,
-    pub(super) cached_memory: Option<Tensor>,
-    zero_memory: Option<Tensor>,
-    pub(super) tracker: Option<OmniTracker>,
-    pub(super) reliability_policy: FusionReliabilityPolicy,
-    pub(super) surprise_tracker: SurpriseTracker,
-    pub(super) prior_age_frames: u64,
-    frame_index: u64,
-    cut_guard: StreamCutGuard,
-}
-
-pub(super) struct PreparedReflexInputs {
-    pub(super) pixel_hw: [usize; 2],
-    pub(super) h_percept: usize,
-    pub(super) w_percept: usize,
-    pub(super) stale_prior: bool,
-    pub(super) prior_in: Option<FuturePyramid>,
-    pub(super) mem_in: Option<Tensor>,
-    pub(super) prev_n3_in: Option<Tensor>,
+crate::pub_structs! {
+    #[doc = "Zero-weight-duplication, single-plan 60+ Hz reflex runner borrowing `&M` and `Option<&OmniActorCritic>`.\n\nHolding no model copy of its own lets dual-rate callers share one GPU-resident [`FoloOmniModel`]\nacross [`super::TemporalDetectEngine`] (System 2) and [`OmniReflexRunner`] (System 1) with zero\nextra weight VRAM."]
+    pub struct OmniReflexRunner {
+        pub(super) nms: NmsConfig, pub(super) iou_alpha: f32, pub(super) use_predictive_fusion: bool, pub(super) actor_only: bool,
+        resize_policy: OmniResizePolicy, pub(super) plans: ForwardPlans, plans_enabled: AtomicBool, pub(super) prev_n3: Option<Tensor>,
+        pub(super) cached_prior: Option<FuturePyramid>, pub(super) cached_memory: Option<Tensor>, zero_memory: Option<Tensor>,
+        pub(super) tracker: Option<OmniTracker>, pub(super) reliability_policy: FusionReliabilityPolicy,
+        pub(super) surprise_tracker: SurpriseTracker, pub(super) prior_age_frames: u64, frame_index: u64, cut_guard: StreamCutGuard,
+    }
+    pub(super) struct PreparedReflexInputs {
+        pub(super) pixel_hw: [usize; 2], pub(super) h_percept: usize, pub(super) w_percept: usize, pub(super) stale_prior: bool,
+        pub(super) prior_in: Option<FuturePyramid>, pub(super) mem_in: Option<Tensor>, pub(super) prev_n3_in: Option<Tensor>,
+    }
 }
 
 impl OmniReflexRunner {
@@ -114,13 +94,7 @@ impl OmniReflexRunner {
 
     super::stream_runner_common_methods!();
 
-    /// Supply anticipated detections from a System-2 pass to guide the attached [`OmniTracker`] on
-    /// the next [`Self::step`] (no-op when tracking is disabled).
-    pub fn set_anticipated_prior(&mut self, anticipated: Vec<Detection>) {
-        if let Some(ref mut trk) = self.tracker {
-            trk.set_anticipated_prior(anticipated);
-        }
-    }
+    crate::short_fns!(pub fn set_anticipated_prior(&mut self, anticipated: Vec<Detection>) => { if let Some(ref mut trk) = self.tracker { trk.set_anticipated_prior(anticipated); } } => "Supply anticipated detections from a System-2 pass to guide the attached [`OmniTracker`] on\nthe next [`Self::step`] (no-op when tracking is disabled).";);
 
     pub_accessors! {
         set set_actor_only => actor_only: bool = "Use just the actor on each frame. Discrete scores are log probabilities and continuous scores are tanh-transformed means. This skips all critics and returns no state value. Defaults to false, which preserves Q scores for Q policies and a value for V policies.";
@@ -132,51 +106,12 @@ impl OmniReflexRunner {
         #[inline] opt_ref prev_n3 => prev_n3: Tensor;
     }
 
-    /// Enable or disable cached GPU [`ForwardPlans`] execution (default `true`).
-    pub fn set_plans_enabled(&self, on: bool) {
-        self.plans_enabled.store(on, Ordering::Relaxed);
-        self.plans.set_enabled(on);
-    }
-
-    pub(super) fn clear_temporal_state(&mut self) {
-        self.prev_n3 = None;
-        self.cached_prior = None;
-        self.cached_memory = None;
-        self.prior_age_frames = 0;
-        self.surprise_tracker.reset();
-        if let Some(ref mut trk) = self.tracker {
-            trk.reset();
-        }
-    }
-
-    /// Clear temporal `prev_n3`, cached world prior/memory, tracker state, scene-cut history/counters,
-    /// and reset `frame_index` to `0`.
-    pub fn reset(&mut self) {
-        self.clear_temporal_state();
-        self.frame_index = 0;
-        self.cut_guard.reset();
-    }
-
-    /// Push refreshed System-2 [`FuturePyramid`] and recurrent spatial `memory` handles into the
-    /// reflex cache (zero-copy `Tensor` clones; validated lazily on the next [`Self::step`]).
-    pub fn set_world_prior(&mut self, future_pyramid: Option<FuturePyramid>, memory: Option<Tensor>) {
-        self.cached_prior = future_pyramid;
-        self.cached_memory = memory;
-        self.prior_age_frames = 0;
-    }
-
-    fn encode_reflex_frame<M: OmniModel>(
-        model: &M,
-        frame: &Image,
-        device: Device,
-        dtype: DType,
-        caller: &str,
-    ) -> Result<Tensor> {
-        if model.omni_model().config().pixel_perception {
-            Ok(folo_world::image_to_neg_one_tensor(frame, device, dtype)?)
-        } else {
-            encode_single_frame(model, frame, device, dtype, caller)
-        }
+    crate::short_fns! {
+        pub fn set_plans_enabled(&self, on: bool) => { self.plans_enabled.store(on, Ordering::Relaxed); self.plans.set_enabled(on); } => "Enable or disable cached GPU [`ForwardPlans`] execution (default `true`).";
+        pub(super) fn clear_temporal_state(&mut self) => { self.prev_n3 = None; self.cached_prior = None; self.cached_memory = None; self.prior_age_frames = 0; self.surprise_tracker.reset(); if let Some(ref mut trk) = self.tracker { trk.reset(); } };
+        pub fn reset(&mut self) => { self.clear_temporal_state(); self.frame_index = 0; self.cut_guard.reset(); } => "Clear temporal `prev_n3`, cached world prior/memory, tracker state, scene-cut history/counters,\nand reset `frame_index` to `0`.";
+        pub fn set_world_prior(&mut self, future_pyramid: Option<FuturePyramid>, memory: Option<Tensor>) => { self.cached_prior = future_pyramid; self.cached_memory = memory; self.prior_age_frames = 0; } => "Push refreshed System-2 [`FuturePyramid`] and recurrent spatial `memory` handles into the\nreflex cache (zero-copy `Tensor` clones; validated lazily on the next [`Self::step`]).";
+        fn encode_reflex_frame<M: OmniModel>( model: &M, frame: &Image, device: Device, dtype: DType, caller: &str, ) -> Result<Tensor> => { if model.omni_model().config().pixel_perception { Ok(folo_world::image_to_neg_one_tensor(frame, device, dtype)?) } else { encode_single_frame(model, frame, device, dtype, caller) } };
     }
 
     /// Seed `prev_n3` directly from `frame` using pure perception (`encoder -> neck`), e.g. after a
@@ -209,32 +144,10 @@ impl OmniReflexRunner {
         Ok(())
     }
 
-    /// Advance `frame_index` by 1 without executing reflex inference (used when a System-2 frame
-    /// already processed the current tick in dual-rate hybrid mode).
-    pub fn advance_external_frame(&mut self) {
-        self.frame_index = self.frame_index.wrapping_add(1);
-        if self.cached_prior.is_some() {
-            self.prior_age_frames = self.prior_age_frames.saturating_add(1);
-        }
-    }
-
-    #[inline]
-    pub(super) fn finish_frame_counters(&mut self) -> u64 {
-        if self.cached_prior.is_some() {
-            self.prior_age_frames = self.prior_age_frames.saturating_add(1);
-        }
-        let idx = self.frame_index;
-        self.frame_index = self.frame_index.wrapping_add(1);
-        idx
-    }
-
-    #[inline]
-    pub(super) fn is_prior_stale(&self, omni: &FoloOmniModel) -> bool {
-        self.reliability_policy.enabled
-            && self.use_predictive_fusion
-            && omni.predictive_gate.is_some()
-            && self.cached_prior.is_some()
-            && self.prior_age_frames > self.reliability_policy.max_prior_age
+    crate::short_fns! {
+        pub fn advance_external_frame(&mut self) => { self.frame_index = self.frame_index.wrapping_add(1); if self.cached_prior.is_some() { self.prior_age_frames = self.prior_age_frames.saturating_add(1); } } => "Advance `frame_index` by 1 without executing reflex inference (used when a System-2 frame\nalready processed the current tick in dual-rate hybrid mode).";
+        #[inline] pub(super) fn finish_frame_counters(&mut self) -> u64 => { if self.cached_prior.is_some() { self.prior_age_frames = self.prior_age_frames.saturating_add(1); } let idx = self.frame_index; self.frame_index = self.frame_index.wrapping_add(1); idx };
+        #[inline] pub(super) fn is_prior_stale(&self, omni: &FoloOmniModel) -> bool => self.reliability_policy.enabled && self.use_predictive_fusion && omni.predictive_gate.is_some() && self.cached_prior.is_some() && self.prior_age_frames > self.reliability_policy.max_prior_age;
     }
 
     /// Advance `frame_index` by 1 and update the attached [`OmniTracker`] (if any) using detections
@@ -375,26 +288,7 @@ impl OmniReflexRunner {
         Ok(Some(map_future_pyramid(p, |t| ensure_tight_dense(&match_dtype(t, dtype)?))?))
     }
 
-    pub(super) fn resolve_prev_n3_input(
-        &self,
-        omni: &FoloOmniModel,
-        device: Device,
-        dtype: DType,
-        h_op: usize,
-        w_op: usize,
-    ) -> Result<Option<Tensor>> {
-        if omni.config().context_len < 2 {
-            return Ok(None);
-        }
-        let Some(ref pn3) = self.prev_n3 else {
-            return Ok(None);
-        };
-        let exp = [1, omni.config().scale.spec().neck[0], h_op / 8, w_op / 8];
-        if pn3.device() != device || pn3.dims() != exp {
-            return Ok(None);
-        }
-        Ok(Some(ensure_tight_dense(&match_dtype(pn3, dtype)?)?))
-    }
+    crate::short_fns!(pub(super) fn resolve_prev_n3_input( &self, omni: &FoloOmniModel, device: Device, dtype: DType, h_op: usize, w_op: usize, ) -> Result<Option<Tensor>> => { if omni.config().context_len < 2 { return Ok(None); } let Some(ref pn3) = self.prev_n3 else { return Ok(None); }; let exp = [1, omni.config().scale.spec().neck[0], h_op / 8, w_op / 8]; if pn3.device() != device || pn3.dims() != exp { return Ok(None); } Ok(Some(ensure_tight_dense(&match_dtype(pn3, dtype)?)?)) };);
 
     pub(super) fn prepare_step_inputs(
         &mut self,

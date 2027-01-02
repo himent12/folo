@@ -3,11 +3,10 @@
 use super::{HUE_CIRCLE, HsvTables};
 use std::arch::x86_64::*;
 
-/// A gain table as one 16-bit multiply: `lut[i] == min(255, ((i * mul >> 8) + add) >> 7)`.
-#[derive(Clone, Copy)]
-pub(super) struct Gain {
-    mul: i16,
-    add: i16,
+crate::pub_structs! {
+    /// A gain table as one 16-bit multiply: `lut[i] == min(255, ((i * mul >> 8) + add) >> 7)`.
+    #[derive(Clone, Copy)]
+    pub(super) struct Gain { mul: i16, add: i16, }
 }
 
 impl Gain {
@@ -30,16 +29,7 @@ impl Gain {
         })
     }
 
-    /// Applies the gain to 16 values given as `x << 8`.
-    #[target_feature(enable = "avx2")]
-    #[inline]
-    fn apply(self, x256: __m256i) -> __m256i {
-        let y = _mm256_add_epi16(
-            _mm256_mulhi_epu16(x256, _mm256_set1_epi16(self.mul)),
-            _mm256_set1_epi16(self.add),
-        );
-        _mm256_min_epi16(_mm256_srli_epi16::<7>(y), _mm256_set1_epi16(255))
-    }
+    crate::short_fns!(#[target_feature(enable = "avx2")] #[inline] fn apply(self, x256: __m256i) -> __m256i => { let y = _mm256_add_epi16( _mm256_mulhi_epu16(x256, _mm256_set1_epi16(self.mul)), _mm256_set1_epi16(self.add), ); _mm256_min_epi16(_mm256_srli_epi16::<7>(y), _mm256_set1_epi16(255)) } => "Applies the gain to 16 values given as `x << 8`.";);
 }
 
 /// Looks 32 bytes up in a 256-entry table: any gain at all, for about half more time per pixel.
@@ -81,12 +71,7 @@ fn reciprocals(d: __m256i, m: __m256i) -> (__m256i, __m256i) {
     (_mm256_packus_epi32(d0, d1), _mm256_packus_epi32(m0, m1))
 }
 
-/// `a` where `mask` is set, else `b`.
-#[target_feature(enable = "avx2")]
-#[inline]
-fn select(mask: __m256i, a: __m256i, b: __m256i) -> __m256i {
-    _mm256_xor_si256(b, _mm256_and_si256(_mm256_xor_si256(a, b), mask))
-}
+crate::short_fns!(#[target_feature(enable = "avx2")] #[inline] fn select(mask: __m256i, a: __m256i, b: __m256i) -> __m256i => _mm256_xor_si256(b, _mm256_and_si256(_mm256_xor_si256(a, b), mask)) => "`a` where `mask` is set, else `b`.";);
 
 /// [`HsvTables::apply_pixel`] on 32 pixels, checked against it for all 2^24 colours. `gains` are the fitted
 /// saturation and value gains, or `None` to look both up.

@@ -2,12 +2,10 @@
 
 use crate::image::Image;
 
-/// Source positions `(U / W - 0.5, V / W - 0.5)` of a row's columns `0, 1, ..`, where `[U, V, W]` is
-/// `start + column * step`. The points of the row with a `W` that is not positive lie behind the viewer.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Curve {
-    pub start: [f64; 3],
-    pub step: [f64; 3],
+crate::pub_structs! {
+    #[doc = "Source positions `(U / W - 0.5, V / W - 0.5)` of a row's columns `0, 1, ..`, where `[U, V, W]` is\n`start + column * step`. The points of the row with a `W` that is not positive lie behind the viewer."]
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Curve { pub start: [f64; 3], pub step: [f64; 3], }
 }
 
 impl Curve {
@@ -24,14 +22,10 @@ impl Curve {
     }
 }
 
-/// The part of an image that a row may show: `img` pixel `(0, 0)` lies at position `at`, and only pixels whose top left
-/// tap is in `[lo, hi)` are sampled.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Window<'a> {
-    pub img: &'a Image,
-    pub at: [i64; 2],
-    pub lo: [i64; 2],
-    pub hi: [i64; 2],
+crate::pub_structs! {
+    #[doc = "The part of an image that a row may show: `img` pixel `(0, 0)` lies at position `at`, and only pixels whose top left\ntap is in `[lo, hi)` are sampled."]
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Window<'a> { pub img: &'a Image, pub at: [i64; 2], pub lo: [i64; 2], pub hi: [i64; 2], }
 }
 
 /// Samples `window` at columns `first`, `first + dir`, .. of `curve` into planar `u8`, eight at a time.

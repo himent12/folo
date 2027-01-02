@@ -32,12 +32,7 @@ pub(super) use crate::error::world_to_omni_err as loader_error;
 use crate::error::{Result, bail_omni, ensure_omni};
 use crate::model::{FoloOmniModel, LatentOmniModel, validate_latent_omni_vae_compat};
 
-/// Compute the exact 64-bit FNV-1a fingerprint covering a [`WorldVae`]'s configuration
-/// (including `latent_scale`, `downsample`, `latent_channels`, `base_channels`, `groups`) and all
-/// parameter values — byte-identical to [`folo_world::LatentEpisodeCache::vae_fingerprint`].
-pub fn vae_fingerprint(vae: &WorldVae) -> Result<u64> {
-    Ok(folo_world::train::vae_fingerprint(vae)?)
-}
+crate::short_fns!(pub fn vae_fingerprint(vae: &WorldVae) -> Result<u64> => Ok(folo_world::train::vae_fingerprint(vae)?) => "Compute the exact 64-bit FNV-1a fingerprint covering a [`WorldVae`]'s configuration\n(including `latent_scale`, `downsample`, `latent_channels`, `base_channels`, `groups`) and all\nparameter values — byte-identical to [`folo_world::LatentEpisodeCache::vae_fingerprint`].";);
 
 fn validate_latent_cache_compat(
     mcfg: &OmniModelConfig,
@@ -117,20 +112,7 @@ fn validate_latent_train_common(
     validate_world_actions(mcfg, cfg, train_space, val_ds)
 }
 
-fn validate_joint_boxes(
-    mode: OmniTrainMode,
-    sidecar: Option<WorldBoxSidecar>,
-    mcfg: &OmniModelConfig,
-    missing_msg: &str,
-) -> Result<Option<WorldBoxSidecar>> {
-    if mode != OmniTrainMode::Joint {
-        return Ok(None);
-    }
-    let Some(sidecar) = sidecar else { bail_omni!("{missing_msg}") };
-    sidecar.validate()?;
-    validate_dataset_classes("training world dataset", &sidecar.classes, mcfg)?;
-    Ok(Some(sidecar))
-}
+crate::short_fns!(fn validate_joint_boxes( mode: OmniTrainMode, sidecar: Option<WorldBoxSidecar>, mcfg: &OmniModelConfig, missing_msg: &str, ) -> Result<Option<WorldBoxSidecar>> => { if mode != OmniTrainMode::Joint { return Ok(None); } let Some(sidecar) = sidecar else { bail_omni!("{missing_msg}") }; sidecar.validate()?; validate_dataset_classes("training world dataset", &sidecar.classes, mcfg)?; Ok(Some(sidecar)) };);
 
 impl OmniTrainer {
     /// Construct a fresh latent-space [`OmniTrainer`] for `Joint` (with box sidecars) or
@@ -256,18 +238,7 @@ impl OmniTrainer {
         Self::finish_construct(model, Some(vae), cfg, Some(action_space), source, run_dir)
     }
 
-    /// Resume a saved latent-space `Joint` or `WorldSelfSupervised` checkpoint using the
-    /// [`OmniTrainConfig`] embedded inside the checkpoint.
-    pub fn resume_latent(
-        checkpoint_path: impl AsRef<Path>,
-        vae: WorldVae,
-        train_ds: Arc<dyn WorldDataset>,
-        val_ds: Option<Arc<dyn WorldDataset>>,
-        run_dir: Option<PathBuf>,
-    ) -> Result<Self> {
-        let (_meta, saved_cfg) = inspect_omni_checkpoint(&checkpoint_path)?;
-        Self::resume_latent_with_config(checkpoint_path, vae, saved_cfg, train_ds, val_ds, run_dir)
-    }
+    crate::short_fns!(pub fn resume_latent( checkpoint_path: impl AsRef<Path>, vae: WorldVae, train_ds: Arc<dyn WorldDataset>, val_ds: Option<Arc<dyn WorldDataset>>, run_dir: Option<PathBuf>, ) -> Result<Self> => { let (_meta, saved_cfg) = inspect_omni_checkpoint(&checkpoint_path)?; Self::resume_latent_with_config(checkpoint_path, vae, saved_cfg, train_ds, val_ds, run_dir) } => "Resume a saved latent-space `Joint` or `WorldSelfSupervised` checkpoint using the\n[`OmniTrainConfig`] embedded inside the checkpoint.";);
 
     /// Resume a saved latent-space `Joint` or `WorldSelfSupervised` checkpoint with an explicit
     /// [`OmniTrainConfig`] override.
@@ -306,16 +277,8 @@ impl OmniTrainer {
         LatentOmniModel::new(best_omni, vae)
     }
 
-    /// Borrow the pre-encoded [`LatentEpisodeCache`] when training in latent space.
-    pub fn latent_cache(&self) -> Option<&Arc<LatentEpisodeCache>> {
-        match &self.source {
-            TrainDataSource::World { loader: WorldLoader::Latent(loader), .. } => Some(loader.cache()),
-            _ => None,
-        }
-    }
-
-    /// Borrow the frozen [`WorldVae`] codec when training in latent space.
-    pub fn vae(&self) -> Option<&WorldVae> {
-        self.vae.as_ref()
+    crate::short_fns! {
+        pub fn latent_cache(&self) -> Option<&Arc<LatentEpisodeCache>> => { match &self.source { TrainDataSource::World { loader: WorldLoader::Latent(loader), .. } => Some(loader.cache()), _ => None, } } => "Borrow the pre-encoded [`LatentEpisodeCache`] when training in latent space.";
+        pub fn vae(&self) -> Option<&WorldVae> => self.vae.as_ref() => "Borrow the frozen [`WorldVae`] codec when training in latent space.";
     }
 }

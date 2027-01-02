@@ -65,11 +65,7 @@ folo_data::data_structs! {
 }
 
 impl MultiFutureConfig {
-    /// Create a [`MultiFutureConfig`] with `num_futures` parallel branches and stochastic 4-step
-    /// Euler defaults.
-    pub fn new(num_futures: usize) -> Self {
-        Self { num_futures, ..Self::default() }
-    }
+    crate::short_fns!(pub fn new(num_futures: usize) -> Self => { Self { num_futures, ..Self::default() } } => "Create a [`MultiFutureConfig`] with `num_futures` parallel branches and stochastic 4-step\nEuler defaults.";);
 
     builder_setters! {
         with_num_futures(num_futures: usize) => "Set the number of parallel future branches `K >= 1`.";
@@ -149,10 +145,8 @@ pub fn sample_initial_noise(
     })
 }
 
-struct StepScalarTelemetry {
-    rewards: Option<Vec<f32>>,
-    done_probs: Option<Vec<f32>>,
-    latent_spread: f64,
+crate::pub_structs! {
+    struct StepScalarTelemetry { rewards: Option<Vec<f32>>, done_probs: Option<Vec<f32>>, latent_spread: f64, }
 }
 
 fn decode_step_scalars_and_spread(
@@ -229,26 +223,19 @@ fn decode_step_scalars_and_spread(
     Ok(StepScalarTelemetry { rewards, done_probs, latent_spread })
 }
 
-/// First-class stochastic multimodal future forecaster over any [`OmniModel`] (`FoloOmniModel` or
-/// `LatentOmniModel`).
-///
-/// Wraps [`BatchedOmniRolloutEngine`] to roll out `K` stochastic futures in parallel (defaulting to
-/// antithetic `(z0, -z0)` pairing and committed `x_1` [`FutureDecodeSource::ResolvedFrame`]
-/// detection decoding), then deterministically clusters trajectories into [`OutcomeMode`]s and
-/// computes per-horizon [`HorizonConsensus`] uncertainty statistics.
-pub struct MultiFutureForecaster<M: OmniModel> {
-    engine: BatchedOmniRolloutEngine<M>,
-    cfg: MultiFutureConfig,
+crate::pub_structs! {
+    /// First-class stochastic multimodal future forecaster over any [`OmniModel`] (`FoloOmniModel` or
+    /// `LatentOmniModel`).
+    ///
+    /// Wraps [`BatchedOmniRolloutEngine`] to roll out `K` stochastic futures in parallel (defaulting to
+    /// antithetic `(z0, -z0)` pairing and committed `x_1` [`FutureDecodeSource::ResolvedFrame`]
+    /// detection decoding), then deterministically clusters trajectories into [`OutcomeMode`]s and
+    /// computes per-horizon [`HorizonConsensus`] uncertainty statistics.
+    pub struct MultiFutureForecaster<M: OmniModel> { engine: BatchedOmniRolloutEngine<M>, cfg: MultiFutureConfig, }
 }
 
 impl<M: OmniModel> MultiFutureForecaster<M> {
-    /// Validate `cfg` and construct a [`MultiFutureForecaster`] in eval mode.
-    pub fn new(model: M, cfg: MultiFutureConfig) -> Result<Self> {
-        cfg.validate()?;
-        let mut engine = BatchedOmniRolloutEngine::new(model, cfg.sample, cfg.num_futures, cfg.seed)?;
-        engine.set_noise_mode(BatchedNoiseMode::Independent);
-        Ok(Self { engine, cfg })
-    }
+    crate::short_fns!(pub fn new(model: M, cfg: MultiFutureConfig) -> Result<Self> => { cfg.validate()?; let mut engine = BatchedOmniRolloutEngine::new(model, cfg.sample, cfg.num_futures, cfg.seed)?; engine.set_noise_mode(BatchedNoiseMode::Independent); Ok(Self { engine, cfg }) } => "Validate `cfg` and construct a [`MultiFutureForecaster`] in eval mode.";);
 
     pub_accessors! {
         ref config => cfg: MultiFutureConfig = "Active multimodal forecasting configuration.";
@@ -284,54 +271,13 @@ impl<M: OmniModel> MultiFutureForecaster<M> {
         Ok(())
     }
 
-    /// Consume the forecaster and return the underlying [`OmniModel`].
-    pub fn into_model(self) -> M {
-        self.engine.into_model()
-    }
-
-    /// Enable or disable GPU [`folo_gpu::ForwardPlans`] caching.
-    pub fn set_plans_enabled(&self, on: bool) {
-        self.engine.set_plans_enabled(on);
-    }
-
-    /// Encode shared `frames` (oldest to newest) and chronological `context_actions` once and
-    /// broadcast across all `K` branches on device.
-    ///
-    /// When `seed` is `Some(s)`, the active forecast seed is set to `s`; when `None`, it resets
-    /// to `self.config().seed`.
-    pub fn reset_broadcast(
-        &mut self,
-        frames: &[Image],
-        context_actions: &[Action],
-        seed: Option<u64>,
-    ) -> Result<()> {
-        self.engine.reset_broadcast(frames, context_actions, Some(seed.unwrap_or(self.cfg.seed)))
-    }
-
-    /// Broadcast a single-stream [`OmniRolloutState`] across all `K` branches on device with zero
-    /// pixel re-encoding and zero mutation of `state`, inheriting `state.seed` and
-    /// `state.philox_counter`.
-    pub fn reset_from_rollout_state(&mut self, state: &OmniRolloutState) -> Result<()> {
-        self.engine.reset_from_rollout_state(state)
-    }
-
-    /// Reset from a single `[1, C_z * L, H_op, W_op]` context tensor by tiling across all `K` branches.
-    ///
-    /// When `seed` is `Some(s)`, the active forecast seed is set to `s`; when `None`, it resets
-    /// to `self.config().seed`.
-    pub fn reset_tensor_broadcast(&mut self, context: Tensor, seed: Option<u64>) -> Result<()> {
-        self.engine.reset_tensor_broadcast(context, Some(seed.unwrap_or(self.cfg.seed)))
-    }
-
-    /// Reset from `state` (without mutating `state`) and produce a multimodal [`MultiFutureForecast`]
-    /// over `actions`.
-    pub fn forecast_from_rollout_state(
-        &mut self,
-        state: &OmniRolloutState,
-        actions: &[Action],
-    ) -> Result<MultiFutureForecast> {
-        self.engine.reset_from_rollout_state(state)?;
-        self.forecast(actions)
+    crate::short_fns! {
+        pub fn into_model(self) -> M => self.engine.into_model() => "Consume the forecaster and return the underlying [`OmniModel`].";
+        pub fn set_plans_enabled(&self, on: bool) => { self.engine.set_plans_enabled(on); } => "Enable or disable GPU [`folo_gpu::ForwardPlans`] caching.";
+        pub fn reset_broadcast( &mut self, frames: &[Image], context_actions: &[Action], seed: Option<u64>, ) -> Result<()> => self.engine.reset_broadcast(frames, context_actions, Some(seed.unwrap_or(self.cfg.seed))) => "Encode shared `frames` (oldest to newest) and chronological `context_actions` once and\nbroadcast across all `K` branches on device.\n\nWhen `seed` is `Some(s)`, the active forecast seed is set to `s`; when `None`, it resets\nto `self.config().seed`.";
+        pub fn reset_from_rollout_state(&mut self, state: &OmniRolloutState) -> Result<()> => self.engine.reset_from_rollout_state(state) => "Broadcast a single-stream [`OmniRolloutState`] across all `K` branches on device with zero\npixel re-encoding and zero mutation of `state`, inheriting `state.seed` and\n`state.philox_counter`.";
+        pub fn reset_tensor_broadcast(&mut self, context: Tensor, seed: Option<u64>) -> Result<()> => self.engine.reset_tensor_broadcast(context, Some(seed.unwrap_or(self.cfg.seed))) => "Reset from a single `[1, C_z * L, H_op, W_op]` context tensor by tiling across all `K` branches.\n\nWhen `seed` is `Some(s)`, the active forecast seed is set to `s`; when `None`, it resets\nto `self.config().seed`.";
+        pub fn forecast_from_rollout_state( &mut self, state: &OmniRolloutState, actions: &[Action], ) -> Result<MultiFutureForecast> => { self.engine.reset_from_rollout_state(state)?; self.forecast(actions) } => "Reset from `state` (without mutating `state`) and produce a multimodal [`MultiFutureForecast`]\nover `actions`.";
     }
 
     /// Roll out `K` stochastic future trajectories over `actions` (`len == H`), decode per-branch

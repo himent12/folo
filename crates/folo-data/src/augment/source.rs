@@ -29,26 +29,15 @@ crate::data_structs! {
 }
 
 impl Fetched {
-    /// A sample as decoded.
-    pub fn decoded(index: usize, sample: Sample) -> Self {
-        let orig_size = [sample.image.width, sample.image.height];
-        Fetched { index, sample, orig_size }
-    }
+    crate::short_fns!(pub fn decoded(index: usize, sample: Sample) -> Self => { let orig_size = [sample.image.width, sample.image.height]; Fetched { index, sample, orig_size } } => "A sample as decoded.";);
 }
 
-/// Internal fetched sample: owned (pixel buffer recycled after use), a shared read-only RAM-cache entry, or a JPEG
-/// whose pixels are still encoded.
-pub(crate) enum FetchedSample {
-    Owned(Fetched),
-    Shared {
-        index: usize,
-        entry: RamEntry,
-    },
-    /// `sample.image` has the upright size and no pixels: read them through [`FetchedSample::pixels`].
-    Encoded {
-        sample: Fetched,
-        jpeg: Box<Deferred>,
-    },
+crate::pub_enums! {
+    #[doc = "Internal fetched sample: owned (pixel buffer recycled after use), a shared read-only RAM-cache entry, or a JPEG\nwhose pixels are still encoded."]
+    pub(crate) enum FetchedSample {
+        Owned(Fetched), Shared { index: usize, entry: RamEntry, },
+        Encoded { sample: Fetched, jpeg: Box<Deferred>, } => "`sample.image` has the upright size and no pixels: read them through [`FetchedSample::pixels`].",
+    }
 }
 
 /// Pixels of a [`FetchedSample`]: its own, or decoded for the occasion and recycled on drop.
@@ -59,26 +48,15 @@ pub(super) enum Pixels<'a> {
 
 impl std::ops::Deref for Pixels<'_> {
     type Target = Image;
-    fn deref(&self) -> &Image {
-        match self {
-            Pixels::Held(img) => img,
-            Pixels::Decoded(img) => img,
-        }
-    }
+    crate::short_fns!(fn deref(&self) -> &Image => { match self { Pixels::Held(img) => img, Pixels::Decoded(img) => img, } };);
 }
 
 impl Drop for Pixels<'_> {
-    fn drop(&mut self) {
-        if let Pixels::Decoded(img) = self {
-            buffers::recycle(std::mem::take(&mut img.data));
-        }
-    }
+    crate::short_fns!(fn drop(&mut self) => { if let Pixels::Decoded(img) = self { buffers::recycle(std::mem::take(&mut img.data)); } };);
 }
 
 impl FetchedSample {
-    pub(crate) fn decoded(index: usize, sample: Sample) -> Self {
-        FetchedSample::Owned(Fetched::decoded(index, sample))
-    }
+    crate::short_fns!(pub(crate) fn decoded(index: usize, sample: Sample) -> Self => FetchedSample::Owned(Fetched::decoded(index, sample)););
 
     /// Sample `index` of `ds`, equal to [`Dataset::get`] (also in failing), but with a JPEG's pixels left encoded
     /// when the dataset names its file. `notes` about the dataset's JPEGs make decoding them again cheaper.
@@ -108,39 +86,12 @@ impl FetchedSample {
         }
     }
 
-    /// The image, of which the caller reads only the pixels `[x0, y0, x1, y1)`.
-    pub(super) fn pixels(&self, region: [u32; 4]) -> Result<Pixels<'_>> {
-        match self {
-            FetchedSample::Encoded { jpeg, .. } => jpeg.pixels(region).map(Pixels::Decoded),
-            _ => Ok(Pixels::Held(&self.sample().image)),
-        }
-    }
-
-    /// The sample with every pixel in memory.
-    pub(crate) fn into_decoded(self) -> Result<Self> {
-        let FetchedSample::Encoded { mut sample, jpeg } = self else { return Ok(self) };
-        let image = jpeg.pixels([0, 0, sample.sample.image.width, sample.sample.image.height]);
-        jpeg.recycle();
-        sample.sample.image = image?;
-        Ok(FetchedSample::Owned(sample))
-    }
-
-    pub(super) fn index(&self) -> usize {
-        match self {
-            FetchedSample::Owned(f) | FetchedSample::Encoded { sample: f, .. } => f.index,
-            FetchedSample::Shared { index, .. } => *index,
-        }
-    }
-
-    pub(super) fn sample(&self) -> &Sample {
-        match self {
-            FetchedSample::Owned(f) | FetchedSample::Encoded { sample: f, .. } => &f.sample,
-            FetchedSample::Shared { entry, .. } => &entry.0,
-        }
-    }
-
-    pub(crate) fn image(&self) -> &Image {
-        &self.sample().image
+    crate::short_fns! {
+        pub(super) fn pixels(&self, region: [u32; 4]) -> Result<Pixels<'_>> => { match self { FetchedSample::Encoded { jpeg, .. } => jpeg.pixels(region).map(Pixels::Decoded), _ => Ok(Pixels::Held(&self.sample().image)), } } => "The image, of which the caller reads only the pixels `[x0, y0, x1, y1)`.";
+        pub(crate) fn into_decoded(self) -> Result<Self> => { let FetchedSample::Encoded { mut sample, jpeg } = self else { return Ok(self) }; let image = jpeg.pixels([0, 0, sample.sample.image.width, sample.sample.image.height]); jpeg.recycle(); sample.sample.image = image?; Ok(FetchedSample::Owned(sample)) } => "The sample with every pixel in memory.";
+        pub(super) fn index(&self) -> usize => { match self { FetchedSample::Owned(f) | FetchedSample::Encoded { sample: f, .. } => f.index, FetchedSample::Shared { index, .. } => *index, } };
+        pub(super) fn sample(&self) -> &Sample => { match self { FetchedSample::Owned(f) | FetchedSample::Encoded { sample: f, .. } => &f.sample, FetchedSample::Shared { entry, .. } => &entry.0, } };
+        pub(crate) fn image(&self) -> &Image => &self.sample().image;
     }
 
     pub(crate) fn letterbox_into(
@@ -167,12 +118,7 @@ impl FetchedSample {
         Ok(ProducedMeta { index, orig_size, letterbox, boxes, weights, vfm: vfm_out })
     }
 
-    pub(super) fn orig_size(&self) -> [u32; 2] {
-        match self {
-            FetchedSample::Owned(f) | FetchedSample::Encoded { sample: f, .. } => f.orig_size,
-            FetchedSample::Shared { entry, .. } => entry.1,
-        }
-    }
+    crate::short_fns!(pub(super) fn orig_size(&self) -> [u32; 2] => { match self { FetchedSample::Owned(f) | FetchedSample::Encoded { sample: f, .. } => f.orig_size, FetchedSample::Shared { entry, .. } => entry.1, } };);
 
     pub(crate) fn into_fit_rect(self, [out_w, out_h]: [u32; 2]) -> Result<Self> {
         let (w, h) = (self.sample().image.width, self.sample().image.height);
@@ -196,13 +142,7 @@ impl FetchedSample {
         Ok(FetchedSample::Owned(Fetched { index, sample: Sample { image, boxes, weights }, orig_size }))
     }
 
-    pub(super) fn recycle(self) {
-        match self {
-            FetchedSample::Owned(f) => buffers::recycle(f.sample.image.data),
-            FetchedSample::Encoded { jpeg, .. } => jpeg.recycle(),
-            FetchedSample::Shared { .. } => {}
-        }
-    }
+    crate::short_fns!(pub(super) fn recycle(self) => { match self { FetchedSample::Owned(f) => buffers::recycle(f.sample.image.data), FetchedSample::Encoded { jpeg, .. } => jpeg.recycle(), FetchedSample::Shared { .. } => {} } };);
 }
 
 pub(super) fn map_letterbox_boxes(
@@ -234,86 +174,31 @@ pub(super) fn map_letterbox_boxes(
     (src.boxes.iter().map(|b| lb.map_box(b)).collect(), lb)
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct PrimaryMeta {
-    pub index: usize,
-    pub orig_size: [u32; 2],
-    pub letterbox: Letterbox,
+crate::pub_structs! {
+    #[derive(Clone, Copy)]
+    pub(super) struct PrimaryMeta { pub index: usize, pub orig_size: [u32; 2], pub letterbox: Letterbox, }
 }
 
 impl PrimaryMeta {
-    pub(super) fn into_produced(
-        self,
-        boxes: Vec<BBox>,
-        weights: Option<Vec<f32>>,
-        vfm: Option<VfmSamples>,
-    ) -> ProducedMeta {
-        ProducedMeta {
-            index: self.index,
-            orig_size: self.orig_size,
-            letterbox: self.letterbox,
-            boxes,
-            weights,
-            vfm,
-        }
-    }
-
-    pub(super) fn into_transformed(self, sample: Sample) -> Transformed {
-        Transformed { index: self.index, sample, orig_size: self.orig_size, letterbox: self.letterbox }
+    crate::short_fns! {
+        pub(super) fn into_produced( self, boxes: Vec<BBox>, weights: Option<Vec<f32>>, vfm: Option<VfmSamples>, ) -> ProducedMeta => { ProducedMeta { index: self.index, orig_size: self.orig_size, letterbox: self.letterbox, boxes, weights, vfm, } };
+        pub(super) fn into_transformed(self, sample: Sample) -> Transformed => { Transformed { index: self.index, sample, orig_size: self.orig_size, letterbox: self.letterbox } };
     }
 }
 
-/// Metadata and transformed boxes of a sample written straight into a planar batch buffer.
-pub(crate) struct ProducedMeta {
-    pub index: usize,
-    pub orig_size: [u32; 2],
-    pub letterbox: Letterbox,
-    pub boxes: Vec<BBox>,
-    pub weights: Option<Vec<f32>>,
-    pub vfm: Option<VfmSamples>,
-}
-
-pub(super) fn warp_vfm_opt(
-    vfm: Option<&VfmContext<'_>>,
-    tiles: &[VfmTile],
-    m: &Projective,
-    size: [u32; 2],
-    flip_ud: bool,
-    flip_lr: bool,
-) -> Result<Option<VfmSamples>> {
-    vfm.map(|ctx| warp_vfm_from_tiles(ctx, tiles, m, size, flip_ud, flip_lr)).transpose()
-}
-
-pub(super) fn letterbox_vfm_tile(dataset_index: usize, lb: Letterbox) -> VfmTile {
-    let ([rw, rh], [left, top]) = (lb.resized, lb.pad.map(|v| v as i64));
-    VfmTile {
-        dataset_index,
-        dst: [left, top, left + rw as i64, top + rh as i64],
-        src: [0, 0],
-        img_size: [rw, rh],
+crate::pub_structs! {
+    /// Metadata and transformed boxes of a sample written straight into a planar batch buffer.
+    pub(crate) struct ProducedMeta {
+        pub index: usize, pub orig_size: [u32; 2], pub letterbox: Letterbox, pub boxes: Vec<BBox>, pub weights: Option<Vec<f32>>,
+        pub vfm: Option<VfmSamples>,
     }
 }
 
-pub(super) fn mosaic_vfm_tiles(plan: &MosaicPlan, parts: &[FetchedSample; 4]) -> ([VfmTile; 4], usize) {
-    let mut out = [VfmTile { dataset_index: 0, dst: [0; 4], src: [0; 2], img_size: [0; 2] }; 4];
-    let mut n = 0;
-    for spec in plan.tiles[..plan.tile_count].iter().flatten() {
-        out[n] = VfmTile {
-            dataset_index: parts[spec.part_idx as usize].index(),
-            dst: spec.dst,
-            src: spec.src,
-            img_size: spec.fitted_size,
-        };
-        n += 1;
-    }
-    (out, n)
-}
-
-#[inline]
-pub(super) fn intersect_dst(dst: [i64; 4], vp: Option<[i64; 4]>) -> Option<[i64; 4]> {
-    let [vx0, vy0, vx1, vy1] = vp?;
-    let (cx0, cy0, cx1, cy1) = (dst[0].max(vx0), dst[1].max(vy0), dst[2].min(vx1), dst[3].min(vy1));
-    (cx0 < cx1 && cy0 < cy1).then_some([cx0, cy0, cx1, cy1])
+crate::short_fns! {
+    pub(super) fn warp_vfm_opt( vfm: Option<&VfmContext<'_>>, tiles: &[VfmTile], m: &Projective, size: [u32; 2], flip_ud: bool, flip_lr: bool, ) -> Result<Option<VfmSamples>> => vfm.map(|ctx| warp_vfm_from_tiles(ctx, tiles, m, size, flip_ud, flip_lr)).transpose();
+    pub(super) fn letterbox_vfm_tile(dataset_index: usize, lb: Letterbox) -> VfmTile => { let ([rw, rh], [left, top]) = (lb.resized, lb.pad.map(|v| v as i64)); VfmTile { dataset_index, dst: [left, top, left + rw as i64, top + rh as i64], src: [0, 0], img_size: [rw, rh], } };
+    pub(super) fn mosaic_vfm_tiles(plan: &MosaicPlan, parts: &[FetchedSample; 4]) -> ([VfmTile; 4], usize) => { let mut out = [VfmTile { dataset_index: 0, dst: [0; 4], src: [0; 2], img_size: [0; 2] }; 4]; let mut n = 0; for spec in plan.tiles[..plan.tile_count].iter().flatten() { out[n] = VfmTile { dataset_index: parts[spec.part_idx as usize].index(), dst: spec.dst, src: spec.src, img_size: spec.fitted_size, }; n += 1; } (out, n) };
+    #[inline] pub(super) fn intersect_dst(dst: [i64; 4], vp: Option<[i64; 4]>) -> Option<[i64; 4]> => { let [vx0, vy0, vx1, vy1] = vp?; let (cx0, cy0, cx1, cy1) = (dst[0].max(vx0), dst[1].max(vy0), dst[2].min(vx1), dst[3].min(vy1)); (cx0 < cx1 && cy0 < cy1).then_some([cx0, cy0, cx1, cy1]) };
 }
 
 /// Part of an image on a plane: `(pixels, dst, src)` of a [`Tile`], where `None` stands for the image's own pixels.
@@ -346,14 +231,11 @@ pub(super) fn visible_tile(
     })
 }
 
-pub(super) struct LetterboxTile {
-    f: FetchedSample,
-    /// Pixels made for the plane, when `f`'s own do not serve.
-    part: Option<Image>,
-    dst_rect: [i64; 4],
-    pub boxes: Vec<BBox>,
-    pub weights: Option<Vec<f32>>,
-    pub meta: PrimaryMeta,
+crate::pub_structs! {
+    pub(super) struct LetterboxTile {
+        f: FetchedSample, part: Option<Image> => "Pixels made for the plane, when `f`'s own do not serve.", dst_rect: [i64; 4],
+        pub boxes: Vec<BBox>, pub weights: Option<Vec<f32>>, pub meta: PrimaryMeta,
+    }
 }
 
 impl LetterboxTile {
@@ -383,23 +265,9 @@ impl LetterboxTile {
         Ok(Plane { width: ow, height: oh, fill: [PAD_VALUE; 3], tiles })
     }
 
-    pub(super) fn vfm_tile(&self) -> VfmTile {
-        VfmTile {
-            dataset_index: self.meta.index,
-            dst: self.dst_rect,
-            src: [0, 0],
-            img_size: [
-                (self.dst_rect[2] - self.dst_rect[0]) as u32,
-                (self.dst_rect[3] - self.dst_rect[1]) as u32,
-            ],
-        }
-    }
-
-    pub(super) fn recycle(self) {
-        if let Some(part) = self.part {
-            buffers::recycle(part.data);
-        }
-        self.f.recycle();
+    crate::short_fns! {
+        pub(super) fn vfm_tile(&self) -> VfmTile => { VfmTile { dataset_index: self.meta.index, dst: self.dst_rect, src: [0, 0], img_size: [ (self.dst_rect[2] - self.dst_rect[0]) as u32, (self.dst_rect[3] - self.dst_rect[1]) as u32, ], } };
+        pub(super) fn recycle(self) => { if let Some(part) = self.part { buffers::recycle(part.data); } self.f.recycle(); };
     }
 }
 

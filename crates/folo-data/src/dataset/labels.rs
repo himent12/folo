@@ -3,14 +3,13 @@
 use crate::bbox::BBox;
 use std::collections::HashSet;
 
-#[derive(Debug, Default)]
-pub(crate) struct ParsedLabels {
-    pub boxes: Vec<BBox>,
-    pub warnings: Vec<String>,
-    /// Total non-empty lines parsed from the label file (including dropped degenerate/duplicate lines).
-    pub raw_lines: usize,
-    /// Zero-based indices (in `0..raw_lines`, strictly increasing) of lines dropped as degenerate or duplicate.
-    pub dropped_indices: Vec<usize>,
+crate::pub_structs! {
+    #[derive(Debug, Default)]
+    pub(crate) struct ParsedLabels {
+        pub boxes: Vec<BBox>, pub warnings: Vec<String>,
+        pub raw_lines: usize => "Total non-empty lines parsed from the label file (including dropped degenerate/duplicate lines).",
+        pub dropped_indices: Vec<usize> => "Zero-based indices (in `0..raw_lines`, strictly increasing) of lines dropped as degenerate or duplicate.",
+    }
 }
 
 /// Class ids at or above this are rejected.
@@ -23,27 +22,18 @@ pub(crate) const DEDUP_HASH_THRESHOLD: usize = 32;
 /// Exact hashable key for a finite [`BBox`] (`-0.0` canonicalised to `+0.0`).
 pub(crate) type BoxKey = (u32, u32, u32, u32, u32);
 
-#[inline]
-fn canon_f32(v: f32) -> u32 {
-    if v == 0.0 { 0 } else { v.to_bits() }
+crate::short_fns! {
+    #[inline] fn canon_f32(v: f32) -> u32 => { if v == 0.0 { 0 } else { v.to_bits() } };
+    #[inline] pub(crate) fn box_key(b: &BBox) -> BoxKey => (b.class, canon_f32(b.cx), canon_f32(b.cy), canon_f32(b.w), canon_f32(b.h)) => "Canonical hash key matching [`BBox`]'s `PartialEq` for finite boxes.";
 }
 
-/// Canonical hash key matching [`BBox`]'s `PartialEq` for finite boxes.
-#[inline]
-pub(crate) fn box_key(b: &BBox) -> BoxKey {
-    (b.class, canon_f32(b.cx), canon_f32(b.cy), canon_f32(b.w), canon_f32(b.h))
-}
-
-/// Linear-to-hash-set exact duplicate tracker shared by YOLO label parsing and class remapping.
-pub(crate) struct BoxDedup {
-    seen: Option<HashSet<BoxKey>>,
-    capacity: usize,
+crate::pub_structs! {
+    /// Linear-to-hash-set exact duplicate tracker shared by YOLO label parsing and class remapping.
+    pub(crate) struct BoxDedup { seen: Option<HashSet<BoxKey>>, capacity: usize, }
 }
 
 impl BoxDedup {
-    pub(crate) fn new(capacity: usize) -> Self {
-        Self { seen: None, capacity }
-    }
+    crate::short_fns!(pub(crate) fn new(capacity: usize) -> Self => { Self { seen: None, capacity } };);
 
     /// Returns `true` if `b` is already in `existing`; otherwise tracks `b` (promoting to a hash set once large).
     pub(crate) fn is_dup(&mut self, existing: &[BBox], b: &BBox) -> bool {
@@ -65,37 +55,18 @@ impl BoxDedup {
     }
 }
 
-/// Why a YOLO label line makes its file broken.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LineError {
-    Malformed,
-    ClassId,
-    OutOfRange,
+crate::pub_enums! {
+    /// Why a YOLO label line makes its file broken.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum LineError { Malformed, ClassId, OutOfRange, }
+    /// What one non-empty YOLO label line holds.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(crate) enum Line { Box { b: BBox, clipped: bool, }, Degenerate { clipped: bool, }, }
 }
 
-/// What one non-empty YOLO label line holds.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Line {
-    Box { b: BBox, clipped: bool },
-    Degenerate { clipped: bool },
-}
-
-#[inline]
-pub(crate) fn parse_finite(tok: &str) -> Result<f32, (LineError, String)> {
-    match tok.parse::<f32>() {
-        Ok(v) if v.is_finite() => Ok(v),
-        _ => Err((LineError::Malformed, format!("not a finite number: {tok:?}"))),
-    }
-}
-
-#[inline]
-pub(crate) fn check_class_range(class: u32, num_classes: Option<usize>) -> Result<u32, (LineError, String)> {
-    if let Some(nc) = num_classes
-        && class as usize >= nc
-    {
-        return Err((LineError::ClassId, format!("class id {class} out of range for {nc} classes")));
-    }
-    Ok(class)
+crate::short_fns! {
+    #[inline] pub(crate) fn parse_finite(tok: &str) -> Result<f32, (LineError, String)> => { match tok.parse::<f32>() { Ok(v) if v.is_finite() => Ok(v), _ => Err((LineError::Malformed, format!("not a finite number: {tok:?}"))), } };
+    #[inline] pub(crate) fn check_class_range(class: u32, num_classes: Option<usize>) -> Result<u32, (LineError, String)> => { if let Some(nc) = num_classes && class as usize >= nc { return Err((LineError::ClassId, format!("class id {class} out of range for {nc} classes"))); } Ok(class) };
 }
 
 #[cold]
@@ -193,18 +164,9 @@ pub(crate) fn parse_line(line: &str, num_classes: Option<usize>) -> Result<Line,
     finalize_box(class, [min_x, min_y, max_x, max_y], None)
 }
 
-/// `text` without a leading UTF-8 byte order mark.
-pub(crate) fn strip_bom(text: &str) -> &str {
-    text.strip_prefix('\u{feff}').unwrap_or(text)
-}
-
-/// Fast upper-bound estimate of non-empty lines in a YOLO label file.
-pub(crate) fn estimate_label_lines(text: &str) -> usize {
-    if text.is_empty() {
-        0
-    } else {
-        (text.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1).min(text.len() / 9 + 1)
-    }
+crate::short_fns! {
+    pub(crate) fn strip_bom(text: &str) -> &str => text.strip_prefix('\u{feff}').unwrap_or(text) => "`text` without a leading UTF-8 byte order mark.";
+    pub(crate) fn estimate_label_lines(text: &str) -> usize => { if text.is_empty() { 0 } else { (text.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1).min(text.len() / 9 + 1) } } => "Fast upper-bound estimate of non-empty lines in a YOLO label file.";
 }
 
 /// Parses YOLO label text (see [`parse_line`]). Returns `Err((line, message))` for a broken file.

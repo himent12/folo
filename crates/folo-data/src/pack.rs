@@ -16,24 +16,9 @@ const MIN_DIGITS: usize = 7;
 
 pub(crate) const TAR_END_LEN: u64 = END.len() as u64;
 
-#[inline]
-pub(crate) fn tar_entry_len(len: u64) -> u64 {
-    BLOCK + padded(len)
-}
-
-pub(crate) fn copy_exact_len<W: Write + ?Sized>(file: &Path, len: u64, out: &mut W) -> Result<()> {
-    let f = std::fs::File::open(file).map_err(|e| DataError::io(file, e))?;
-    let copied = std::io::copy(&mut f.take(len), out).map_err(|e| DataError::io(file, e))?;
-    if copied != len {
-        return Err(DataError::io(
-            file,
-            std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                format!("the file shrank from {len} to {copied} bytes while it was packed"),
-            ),
-        ));
-    }
-    Ok(())
+crate::short_fns! {
+    #[inline] pub(crate) fn tar_entry_len(len: u64) -> u64 => BLOCK + padded(len);
+    pub(crate) fn copy_exact_len<W: Write + ?Sized>(file: &Path, len: u64, out: &mut W) -> Result<()> => { let f = std::fs::File::open(file).map_err(|e| DataError::io(file, e))?; let copied = std::io::copy(&mut f.take(len), out).map_err(|e| DataError::io(file, e))?; if copied != len { return Err(DataError::io( file, std::io::Error::new( std::io::ErrorKind::UnexpectedEof, format!("the file shrank from {len} to {copied} bytes while it was packed"), ), )); } Ok(()) };
 }
 
 pub(crate) fn write_tar_entry<W: Write + ?Sized>(
@@ -58,10 +43,7 @@ pub(crate) fn write_tar_entry<W: Write + ?Sized>(
     Ok(tar_entry_len(len))
 }
 
-pub(crate) fn write_tar_end<W: Write + ?Sized>(out: &mut W, label: &str) -> Result<u64> {
-    out.write_all(&END).map_err(|e| DataError::io(label, e))?;
-    Ok(TAR_END_LEN)
-}
+crate::short_fns!(pub(crate) fn write_tar_end<W: Write + ?Sized>(out: &mut W, label: &str) -> Result<u64> => { out.write_all(&END).map_err(|e| DataError::io(label, e))?; Ok(TAR_END_LEN) };);
 
 enum Content<'a> {
     File(&'a Path, u64),
@@ -69,12 +51,7 @@ enum Content<'a> {
 }
 
 impl Content<'_> {
-    fn len(&self) -> u64 {
-        match self {
-            Content::File(_, len) => *len,
-            Content::Text(t) => t.len() as u64,
-        }
-    }
+    crate::short_fns!(fn len(&self) -> u64 => { match self { Content::File(_, len) => *len, Content::Text(t) => t.len() as u64, } };);
 }
 
 /// Streams `ds` as a deterministic ustar tar archive in canonical YOLO layout and returns bytes written.
@@ -90,18 +67,9 @@ pub fn pack<W: Write + ?Sized>(ds: &LoadedDataset, out: &mut W) -> Result<u64> {
     Ok(written + write_tar_end(out, "the end of the archive")?)
 }
 
-/// Exact length of [`pack`]'s stream for `ds`, computed from image file metadata.
-pub fn packed_len(ds: &LoadedDataset) -> Result<u64> {
-    let mut len = 0;
-    visit(ds, |_, content| {
-        len += tar_entry_len(content.len());
-        Ok(())
-    })?;
-    Ok(len + TAR_END_LEN)
-}
-
-fn padded(len: u64) -> u64 {
-    len.div_ceil(BLOCK) * BLOCK
+crate::short_fns! {
+    pub fn packed_len(ds: &LoadedDataset) -> Result<u64> => { let mut len = 0; visit(ds, |_, content| { len += tar_entry_len(content.len()); Ok(()) })?; Ok(len + TAR_END_LEN) } => "Exact length of [`pack`]'s stream for `ds`, computed from image file metadata.";
+    fn padded(len: u64) -> u64 => len.div_ceil(BLOCK) * BLOCK;
 }
 
 fn visit(ds: &LoadedDataset, mut f: impl FnMut(&str, Content) -> Result<()>) -> Result<()> {
@@ -135,32 +103,14 @@ fn visit(ds: &LoadedDataset, mut f: impl FnMut(&str, Content) -> Result<()>) -> 
     Ok(())
 }
 
-fn yaml(ds: &LoadedDataset) -> String {
-    let mut splits = String::new();
-    for split in Split::ALL.into_iter().filter(|&s| !ds.split(s).is_empty()) {
-        let _ = writeln!(splits, "{split}: images/{split}");
-    }
-    format_yolo_yaml("# packed by FOLO", &splits, &ds.classes)
-}
-
-fn write_label(out: &mut String, boxes: &[BBox]) {
-    for b in boxes {
-        let _ = writeln!(out, "{} {} {} {} {}", b.class, b.cx, b.cy, b.w, b.h);
-    }
+crate::short_fns! {
+    fn yaml(ds: &LoadedDataset) -> String => { let mut splits = String::new(); for split in Split::ALL.into_iter().filter(|&s| !ds.split(s).is_empty()) { let _ = writeln!(splits, "{split}: images/{split}"); } format_yolo_yaml("# packed by FOLO", &splits, &ds.classes) };
+    fn write_label(out: &mut String, boxes: &[BBox]) => { for b in boxes { let _ = writeln!(out, "{} {} {} {} {}", b.class, b.cx, b.cy, b.w, b.h); } };
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn labels_and_block_padding() {
-        let boxes = [BBox::new(0, 0.1, 1.0 / 3.0, 0.2, 2.0 / 7.0), BBox::new(4, 0.5, 0.5, 1.0, 1.0)];
-        let mut text = String::new();
-        write_label(&mut text, &boxes);
-        let parsed = crate::dataset::labels::parse_yolo(&text, Some(5)).unwrap();
-        assert_eq!(parsed.boxes, boxes);
-        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
-        assert_eq!((padded(0), padded(1), padded(512), padded(513)), (0, 512, 512, 1024));
-    }
+    crate::short_fns!(#[test] fn labels_and_block_padding() => { let boxes = [BBox::new(0, 0.1, 1.0 / 3.0, 0.2, 2.0 / 7.0), BBox::new(4, 0.5, 0.5, 1.0, 1.0)]; let mut text = String::new(); write_label(&mut text, &boxes); let parsed = crate::dataset::labels::parse_yolo(&text, Some(5)).unwrap(); assert_eq!(parsed.boxes, boxes); assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings); assert_eq!((padded(0), padded(1), padded(512), padded(513)), (0, 512, 512, 1024)); };);
 }

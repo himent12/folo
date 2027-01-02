@@ -35,21 +35,9 @@ const INTERIOR_EDGE_TOL_PX: f32 = 2.0;
 struct Timer(#[cfg(not(target_arch = "wasm32"))] std::time::Instant);
 
 impl Timer {
-    #[inline]
-    fn start() -> Self {
-        Self(
-            #[cfg(not(target_arch = "wasm32"))]
-            std::time::Instant::now(),
-        )
-    }
-    #[inline]
-    fn elapsed_ms(&self) -> f64 {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.0.elapsed().as_secs_f64() * 1000.0
-        }
-        #[cfg(target_arch = "wasm32")]
-        0.0
+    crate::short_fns! {
+        #[inline] fn start() -> Self => Self( #[cfg(not(target_arch = "wasm32"))] std::time::Instant::now(), );
+        #[inline] fn elapsed_ms(&self) -> f64 => { #[cfg(not(target_arch = "wasm32"))] { self.0.elapsed().as_secs_f64() * 1000.0 } #[cfg(target_arch = "wasm32")] 0.0 };
     }
 }
 
@@ -77,35 +65,16 @@ folo_data::data_structs! {
     }
 }
 
-/// Stateful batched runner for motion-guided adaptive high-resolution cropping over any [`OmniModel`].
-///
-/// Reuses a scratch buffer (`crop_scratch`) and [`AdaptiveCropProposer`]'s temporal
-/// buffers across frames, and supports an optional `class_remap` table when running a dedicated
-/// subset/reordered crop detector alongside a primary detector.
-#[derive(Clone, Debug)]
-pub struct AdaptiveCropRunner {
-    proposer: AdaptiveCropProposer,
-    crop_scratch: Image,
-    class_remap: Option<Vec<Option<u32>>>,
+crate::pub_structs! {
+    #[doc = "Stateful batched runner for motion-guided adaptive high-resolution cropping over any [`OmniModel`].\n\nReuses a scratch buffer (`crop_scratch`) and [`AdaptiveCropProposer`]'s temporal\nbuffers across frames, and supports an optional `class_remap` table when running a dedicated\nsubset/reordered crop detector alongside a primary detector."]
+    #[derive(Clone, Debug)]
+    pub struct AdaptiveCropRunner { proposer: AdaptiveCropProposer, crop_scratch: Image, class_remap: Option<Vec<Option<u32>>>, }
 }
 
 impl AdaptiveCropRunner {
-    /// Construct a new adaptive crop runner from a validated [`AdaptiveCropConfig`].
-    pub fn new(cfg: AdaptiveCropConfig) -> Result<Self> {
-        Ok(Self {
-            proposer: AdaptiveCropProposer::new(cfg)?,
-            crop_scratch: Image { width: 0, height: 0, data: Vec::new() },
-            class_remap: None,
-        })
-    }
-
-    /// Configure an optional crop-model → primary-model class index remap table.
-    ///
-    /// Entries mapping to `Some(primary_class)` rewrite `Detection::class` before filtering and
-    /// merging; entries mapping to `None` (or out-of-range crop class IDs) are dropped cleanly.
-    pub fn with_class_remap(mut self, remap: Vec<Option<u32>>) -> Self {
-        self.class_remap = Some(remap);
-        self
+    crate::short_fns! {
+        pub fn new(cfg: AdaptiveCropConfig) -> Result<Self> => Ok(Self { proposer: AdaptiveCropProposer::new(cfg)?, crop_scratch: Image { width: 0, height: 0, data: Vec::new() }, class_remap: None, }) => "Construct a new adaptive crop runner from a validated [`AdaptiveCropConfig`].";
+        pub fn with_class_remap(mut self, remap: Vec<Option<u32>>) -> Self => { self.class_remap = Some(remap); self } => "Configure an optional crop-model → primary-model class index remap table.\n\nEntries mapping to `Some(primary_class)` rewrite `Detection::class` before filtering and\nmerging; entries mapping to `None` (or out-of-range crop class IDs) are dropped cleanly.";
     }
 
     pub_accessors! {
@@ -118,10 +87,7 @@ impl AdaptiveCropRunner {
         ref proposer => proposer: AdaptiveCropProposer;
     }
 
-    /// Reset temporal proposer state while preserving scratch buffer capacities.
-    pub fn reset(&mut self) {
-        self.proposer.reset();
-    }
+    crate::short_fns!(pub fn reset(&mut self) => { self.proposer.reset(); } => "Reset temporal proposer state while preserving scratch buffer capacities.";);
 
     /// Propose bounded motion-guided crops for `frame`, evaluate `crop_model` on those crops in
     /// bounded chunks (`cfg.batch_crops`, with GPU OOM chunk halving), unmap detections to
@@ -264,16 +230,7 @@ pub fn merge_full_and_crop_detections(
     merge_full_and_crop_detections_inner(full_frame, crop_runs, frame_wh, cfg).0
 }
 
-#[cfg(test)]
-pub(crate) fn merge_full_and_crop_detections_with_origin(
-    full_frame: &[Detection],
-    crop_runs: &[(TileRect, &[Detection])],
-    frame_wh: [u32; 2],
-    cfg: &AdaptiveCropConfig,
-) -> (Vec<Detection>, Vec<bool>) {
-    let (dets, from_overview, _) = merge_full_and_crop_detections_inner(full_frame, crop_runs, frame_wh, cfg);
-    (dets, from_overview)
-}
+crate::short_fns!(#[cfg(test)] pub(crate) fn merge_full_and_crop_detections_with_origin( full_frame: &[Detection], crop_runs: &[(TileRect, &[Detection])], frame_wh: [u32; 2], cfg: &AdaptiveCropConfig, ) -> (Vec<Detection>, Vec<bool>) => { let (dets, from_overview, _) = merge_full_and_crop_detections_inner(full_frame, crop_runs, frame_wh, cfg); (dets, from_overview) };);
 
 fn merge_full_and_crop_detections_inner(
     full_frame: &[Detection],
@@ -477,35 +434,11 @@ fn fuse_cluster(
     Detection { bbox, score: best.score, class: best.class }
 }
 
-#[inline]
-fn clip_valid_box(b: Xyxy, fw: f32, fh: f32) -> Option<Xyxy> {
-    if !b.to_array().iter().all(|v| v.is_finite()) {
-        return None;
-    }
-    let c = b.clip(fw, fh);
-    (c.x2 > c.x1 && c.y2 > c.y1).then_some(c)
-}
-
-#[inline]
-fn sanitize_det(d: Detection, fw: f32, fh: f32) -> Option<Detection> {
-    d.score.is_finite().then(|| clip_valid_box(d.bbox, fw, fh))?.map(|bbox| Detection { bbox, ..d })
-}
-
-#[inline]
-fn box_area_f64(b: &Xyxy) -> f64 {
-    (f64::from(b.x2) - f64::from(b.x1)).max(0.0) * (f64::from(b.y2) - f64::from(b.y1)).max(0.0)
-}
-
-#[inline]
-fn box_ios(a: &Xyxy, b: &Xyxy) -> f32 {
-    let inter_w = (f64::from(a.x2.min(b.x2)) - f64::from(a.x1.max(b.x1))).max(0.0);
-    let inter_h = (f64::from(a.y2.min(b.y2)) - f64::from(a.y1.max(b.y1))).max(0.0);
-    let inter = inter_w * inter_h;
-    if inter <= 0.0 {
-        return 0.0;
-    }
-    let min_area = box_area_f64(a).min(box_area_f64(b));
-    if min_area <= 0.0 { 0.0 } else { (inter / min_area).min(1.0) as f32 }
+crate::short_fns! {
+    #[inline] fn clip_valid_box(b: Xyxy, fw: f32, fh: f32) -> Option<Xyxy> => { if !b.to_array().iter().all(|v| v.is_finite()) { return None; } let c = b.clip(fw, fh); (c.x2 > c.x1 && c.y2 > c.y1).then_some(c) };
+    #[inline] fn sanitize_det(d: Detection, fw: f32, fh: f32) -> Option<Detection> => d.score.is_finite().then(|| clip_valid_box(d.bbox, fw, fh))?.map(|bbox| Detection { bbox, ..d });
+    #[inline] fn box_area_f64(b: &Xyxy) -> f64 => (f64::from(b.x2) - f64::from(b.x1)).max(0.0) * (f64::from(b.y2) - f64::from(b.y1)).max(0.0);
+    #[inline] fn box_ios(a: &Xyxy, b: &Xyxy) -> f32 => { let inter_w = (f64::from(a.x2.min(b.x2)) - f64::from(a.x1.max(b.x1))).max(0.0); let inter_h = (f64::from(a.y2.min(b.y2)) - f64::from(a.y1.max(b.y1))).max(0.0); let inter = inter_w * inter_h; if inter <= 0.0 { return 0.0; } let min_area = box_area_f64(a).min(box_area_f64(b)); if min_area <= 0.0 { 0.0 } else { (inter / min_area).min(1.0) as f32 } };
 }
 
 /// Translate primary-space `crop_classes` through `class_remap` into crop-model class IDs and

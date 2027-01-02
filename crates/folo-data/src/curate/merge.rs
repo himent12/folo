@@ -48,12 +48,8 @@ crate::data_structs! {
     }
 }
 
-struct MergedInternal {
-    classes: Vec<String>,
-    splits: [Vec<(usize, ImageEntry)>; 3],
-    sources: Vec<PathBuf>,
-    root: PathBuf,
-    prefixes: Vec<String>,
+crate::pub_structs! {
+    struct MergedInternal { classes: Vec<String>, splits: [Vec<(usize, ImageEntry)>; 3], sources: Vec<PathBuf>, root: PathBuf, prefixes: Vec<String>, }
 }
 
 fn validate_merge_config(config: &MergeConfig, dataset_count: usize) -> Result<Vec<String>> {
@@ -156,16 +152,7 @@ pub(super) fn validate_yolo_boxes(entry: &ImageEntry, num_classes: usize) -> Res
     validate_entry_weights(entry)
 }
 
-pub(super) fn check_yolo_split_counts(
-    counts: [usize; 3],
-    empty_msg: &str,
-    test_only_msg: &str,
-) -> Result<()> {
-    let [train, val, test] = counts;
-    ensure_cfg!(train + val + test > 0, "{empty_msg}");
-    ensure_cfg!(train + val > 0, "{test_only_msg}");
-    Ok(())
-}
+crate::short_fns!(pub(super) fn check_yolo_split_counts( counts: [usize; 3], empty_msg: &str, test_only_msg: &str, ) -> Result<()> => { let [train, val, test] = counts; ensure_cfg!(train + val + test > 0, "{empty_msg}"); ensure_cfg!(train + val > 0, "{test_only_msg}"); Ok(()) };);
 
 /// Validates boxes, claims `out`, and writes a clean collision-safe YOLO dataset (`images/`, `labels/`, `data.yaml`).
 /// Returns `(split_counts, total_boxes, renamed_collisions)`.
@@ -187,19 +174,7 @@ pub(super) fn write_yolo_splits<T: YoloSplitItem>(
     })
 }
 
-/// Combines one or more opened [`LoadedDataset`]s in memory with unified classes and split handling.
-pub fn merge_datasets(datasets: &[&LoadedDataset], config: &MergeConfig) -> Result<LoadedDataset> {
-    let merged = merge_internal(datasets, config)?;
-    let splits = merged.splits.map(|items| items.into_iter().map(|(_, e)| e).collect());
-    Ok(LoadedDataset::from_split_vecs(
-        Format::Yolo,
-        merged.root,
-        merged.classes,
-        splits,
-        LoadReport::default(),
-        merged.sources,
-    ))
-}
+crate::short_fns!(pub fn merge_datasets(datasets: &[&LoadedDataset], config: &MergeConfig) -> Result<LoadedDataset> => { let merged = merge_internal(datasets, config)?; let splits = merged.splits.map(|items| items.into_iter().map(|(_, e)| e).collect()); Ok(LoadedDataset::from_split_vecs( Format::Yolo, merged.root, merged.classes, splits, LoadReport::default(), merged.sources, )) } => "Combines one or more opened [`LoadedDataset`]s in memory with unified classes and split handling.";);
 
 /// Combines one or more `datasets` according to `config` and writes a clean YOLO dataset to `out`.
 pub fn write_merged(datasets: &[&LoadedDataset], out: &Path, config: &MergeConfig) -> Result<MergeReport> {
@@ -220,13 +195,7 @@ pub fn write_merged(datasets: &[&LoadedDataset], out: &Path, config: &MergeConfi
     Ok(MergeReport { root: out.to_path_buf(), classes: merged.classes, splits, boxes, renamed_collisions })
 }
 
-/// Opens every input dataset path, merges them according to `config`, and writes a clean YOLO dataset to `out`.
-pub fn merge_paths(inputs: &[impl AsRef<Path>], out: &Path, config: &MergeConfig) -> Result<MergeReport> {
-    let _ = validate_merge_config(config, inputs.len())?;
-    let opened: Vec<LoadedDataset> = inputs.iter().map(open).collect::<Result<_>>()?;
-    let refs: Vec<&LoadedDataset> = opened.iter().collect();
-    write_merged(&refs, out, config)
-}
+crate::short_fns!(pub fn merge_paths(inputs: &[impl AsRef<Path>], out: &Path, config: &MergeConfig) -> Result<MergeReport> => { let _ = validate_merge_config(config, inputs.len())?; let opened: Vec<LoadedDataset> = inputs.iter().map(open).collect::<Result<_>>()?; let refs: Vec<&LoadedDataset> = opened.iter().collect(); write_merged(&refs, out, config) } => "Opens every input dataset path, merges them according to `config`, and writes a clean YOLO dataset to `out`.";);
 
 fn resolve_prefixes(count: usize, custom: &[String]) -> Result<Vec<String>> {
     if custom.is_empty() {
@@ -251,11 +220,7 @@ fn resolve_prefixes(count: usize, custom: &[String]) -> Result<Vec<String>> {
         .collect()
 }
 
-fn clean_stem(p: &Path) -> String {
-    let raw = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "image".into());
-    let trimmed = raw.trim_end_matches(['.', ' ']);
-    if trimmed.is_empty() { "image".to_string() } else { trimmed.to_string() }
-}
+crate::short_fns!(fn clean_stem(p: &Path) -> String => { let raw = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "image".into()); let trimmed = raw.trim_end_matches(['.', ' ']); if trimmed.is_empty() { "image".to_string() } else { trimmed.to_string() } };);
 
 pub(super) fn resolve_merge_filenames<T: YoloSplitItem>(
     items: &[T],

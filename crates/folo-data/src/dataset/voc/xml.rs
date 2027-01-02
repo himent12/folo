@@ -4,22 +4,16 @@ use std::borrow::Cow;
 
 const MAX_DEPTH: usize = 64;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Element<'a> {
-    pub name: &'a str,
-    pub text: Cow<'a, str>,
-    pub children: Vec<Element<'a>>,
+crate::pub_structs! {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct Element<'a> { pub name: &'a str, pub text: Cow<'a, str>, pub children: Vec<Element<'a>>, }
 }
 
 impl<'a> Element<'a> {
-    pub fn child(&self, name: &str) -> Option<&Element<'a>> {
-        self.children.iter().find(|c| c.name == name)
-    }
-    pub fn child_text(&self, name: &str) -> Option<&str> {
-        self.child(name).map(|c| c.text.trim())
-    }
-    pub fn children_named<'b>(&'b self, name: &'b str) -> impl Iterator<Item = &'b Element<'a>> {
-        self.children.iter().filter(move |c| c.name == name)
+    crate::short_fns! {
+        pub fn child(&self, name: &str) -> Option<&Element<'a>> => self.children.iter().find(|c| c.name == name);
+        pub fn child_text(&self, name: &str) -> Option<&str> => self.child(name).map(|c| c.text.trim());
+        pub fn children_named<'b>(&'b self, name: &'b str) -> impl Iterator<Item = &'b Element<'a>> => self.children.iter().filter(move |c| c.name == name);
     }
 }
 
@@ -41,21 +35,7 @@ pub(crate) fn parse_document(input: &str) -> Result<Element<'_>, String> {
     Ok(root)
 }
 
-/// Escapes `text` for safe inclusion as XML element text content.
-pub(crate) fn escape_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            c => out.push(c),
-        }
-    }
-    out
-}
+crate::short_fns!(pub(crate) fn escape_text(text: &str) -> String => { let mut out = String::with_capacity(text.len()); for ch in text.chars() { match ch { '&' => out.push_str("&amp;"), '<' => out.push_str("&lt;"), '>' => out.push_str("&gt;"), '"' => out.push_str("&quot;"), '\'' => out.push_str("&apos;"), c => out.push(c), } } out } => "Escapes `text` for safe inclusion as XML element text content.";);
 
 fn decode_char_ref(
     num: &str,
@@ -108,100 +88,27 @@ pub(crate) fn decode_entities(raw: &str, line_at: impl Fn(usize) -> usize) -> Re
     Ok(Cow::Owned(out))
 }
 
-/// Validates a Unicode scalar value against XML 1.0 `Char`.
-pub(crate) fn valid_xml_char(code: u32) -> Option<char> {
-    matches!(code, 0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF)
-        .then(|| char::from_u32(code))
-        .flatten()
-}
+crate::short_fns!(pub(crate) fn valid_xml_char(code: u32) -> Option<char> => matches!(code, 0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF) .then(|| char::from_u32(code)) .flatten() => "Validates a Unicode scalar value against XML 1.0 `Char`.";);
 
-struct Parser<'a> {
-    src: &'a str,
-    bytes: &'a [u8],
-    pos: usize,
+crate::pub_structs! {
+    struct Parser<'a> { src: &'a str, bytes: &'a [u8], pos: usize, }
 }
 
 impl<'a> Parser<'a> {
-    fn new(src: &'a str) -> Self {
-        Self { src, bytes: src.as_bytes(), pos: 0 }
-    }
-    fn is_eof(&self) -> bool {
-        self.pos >= self.bytes.len()
-    }
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-    fn rest(&self) -> &'a str {
-        &self.src[self.pos..]
-    }
-    fn starts_with(&self, s: &str) -> bool {
-        self.rest().starts_with(s)
-    }
-    fn err(&self, msg: impl std::fmt::Display) -> String {
-        format!("line {}: {msg}", self.line_at(self.pos))
-    }
-    /// The 1-based line of a byte position. Only messages need it, so lines are not counted while parsing.
-    fn line_at(&self, pos: usize) -> usize {
-        1 + self.bytes[..pos].iter().filter(|&&b| b == b'\n').count()
-    }
-
-    fn expect_byte<M: std::fmt::Display>(&mut self, want: u8, msg: impl FnOnce() -> M) -> Result<(), String> {
-        if self.peek() != Some(want) {
-            return Err(self.err(msg()));
-        }
-        self.pos += 1;
-        Ok(())
-    }
-
-    fn skip_ws(&mut self) {
-        while self.peek().is_some_and(|b| b.is_ascii_whitespace()) {
-            self.pos += 1;
-        }
-    }
-
-    fn skip_misc(&mut self, allow_doctype: bool) -> Result<(), String> {
-        loop {
-            self.skip_ws();
-            if self.starts_with("<?") {
-                self.skip_pi()?;
-            } else if self.starts_with("<!--") {
-                self.skip_comment()?;
-            } else if allow_doctype && self.starts_with("<!DOCTYPE") {
-                self.skip_doctype()?;
-            } else {
-                return Ok(());
-            }
-        }
-    }
-
-    /// Skips `prefix_len` bytes and takes the text up to `delim`. Also returns where the prefix started.
-    fn take_until(
-        &mut self,
-        prefix_len: usize,
-        delim: &str,
-        unclosed: &str,
-    ) -> Result<(&'a str, usize), String> {
-        let start = self.pos;
-        self.pos += prefix_len;
-        let Some(end) = self.rest().find(delim) else {
-            return Err(format!("line {}: {unclosed}", self.line_at(start)));
-        };
-        let chunk = &self.rest()[..end];
-        self.pos += end + delim.len();
-        Ok((chunk, start))
-    }
-
-    fn skip_pi(&mut self) -> Result<(), String> {
-        self.take_until(2, "?>", "unclosed processing instruction '<?'")?;
-        Ok(())
-    }
-
-    fn skip_comment(&mut self) -> Result<(), String> {
-        let (chunk, start) = self.take_until(4, "-->", "unclosed XML comment '<!--'")?;
-        if chunk.contains("--") {
-            return Err(format!("line {}: '--' is not permitted inside an XML comment", self.line_at(start)));
-        }
-        Ok(())
+    crate::short_fns! {
+        fn new(src: &'a str) -> Self => { Self { src, bytes: src.as_bytes(), pos: 0 } };
+        fn is_eof(&self) -> bool => self.pos >= self.bytes.len();
+        fn peek(&self) -> Option<u8> => self.bytes.get(self.pos).copied();
+        fn rest(&self) -> &'a str => &self.src[self.pos..];
+        fn starts_with(&self, s: &str) -> bool => self.rest().starts_with(s);
+        fn err(&self, msg: impl std::fmt::Display) -> String => format!("line {}: {msg}", self.line_at(self.pos));
+        fn line_at(&self, pos: usize) -> usize => 1 + self.bytes[..pos].iter().filter(|&&b| b == b'\n').count() => "The 1-based line of a byte position. Only messages need it, so lines are not counted while parsing.";
+        fn expect_byte<M: std::fmt::Display>(&mut self, want: u8, msg: impl FnOnce() -> M) -> Result<(), String> => { if self.peek() != Some(want) { return Err(self.err(msg())); } self.pos += 1; Ok(()) };
+        fn skip_ws(&mut self) => { while self.peek().is_some_and(|b| b.is_ascii_whitespace()) { self.pos += 1; } };
+        fn skip_misc(&mut self, allow_doctype: bool) -> Result<(), String> => { loop { self.skip_ws(); if self.starts_with("<?") { self.skip_pi()?; } else if self.starts_with("<!--") { self.skip_comment()?; } else if allow_doctype && self.starts_with("<!DOCTYPE") { self.skip_doctype()?; } else { return Ok(()); } } };
+        fn take_until( &mut self, prefix_len: usize, delim: &str, unclosed: &str, ) -> Result<(&'a str, usize), String> => { let start = self.pos; self.pos += prefix_len; let Some(end) = self.rest().find(delim) else { return Err(format!("line {}: {unclosed}", self.line_at(start))); }; let chunk = &self.rest()[..end]; self.pos += end + delim.len(); Ok((chunk, start)) } => "Skips `prefix_len` bytes and takes the text up to `delim`. Also returns where the prefix started.";
+        fn skip_pi(&mut self) -> Result<(), String> => { self.take_until(2, "?>", "unclosed processing instruction '<?'")?; Ok(()) };
+        fn skip_comment(&mut self) -> Result<(), String> => { let (chunk, start) = self.take_until(4, "-->", "unclosed XML comment '<!--'")?; if chunk.contains("--") { return Err(format!("line {}: '--' is not permitted inside an XML comment", self.line_at(start))); } Ok(()) };
     }
 
     fn skip_doctype(&mut self) -> Result<(), String> {
@@ -227,24 +134,7 @@ impl<'a> Parser<'a> {
         Err(format!("line {}: unclosed <!DOCTYPE declaration", self.line_at(start)))
     }
 
-    fn parse_name(&mut self) -> Result<&'a str, String> {
-        let start = self.pos;
-        let Some(first) = self.rest().chars().next() else {
-            return Err(self.err("unexpected end of XML while reading tag name"));
-        };
-        if !is_name_start(first) {
-            return Err(self.err(format!("invalid XML name starting with {first:?}")));
-        }
-        self.pos += first.len_utf8();
-        while let Some(ch) = self.rest().chars().next() {
-            if is_name_char(ch) {
-                self.pos += ch.len_utf8();
-            } else {
-                break;
-            }
-        }
-        Ok(&self.src[start..self.pos])
-    }
+    crate::short_fns!(fn parse_name(&mut self) -> Result<&'a str, String> => { let start = self.pos; let Some(first) = self.rest().chars().next() else { return Err(self.err("unexpected end of XML while reading tag name")); }; if !is_name_start(first) { return Err(self.err(format!("invalid XML name starting with {first:?}"))); } self.pos += first.len_utf8(); while let Some(ch) = self.rest().chars().next() { if is_name_char(ch) { self.pos += ch.len_utf8(); } else { break; } } Ok(&self.src[start..self.pos]) };);
 
     fn skip_attributes(&mut self) -> Result<(), String> {
         loop {
@@ -332,20 +222,10 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// `text += more`, borrowing for as long as there is one piece.
-fn push_text<'a>(text: &mut Cow<'a, str>, more: Cow<'a, str>) {
-    if text.is_empty() {
-        *text = more;
-    } else {
-        text.to_mut().push_str(&more);
-    }
-}
-
-fn is_name_start(c: char) -> bool {
-    c.is_alphabetic() || c == '_' || c == ':'
-}
-fn is_name_char(c: char) -> bool {
-    is_name_start(c) || c.is_ascii_digit() || matches!(c, '-' | '.')
+crate::short_fns! {
+    fn push_text<'a>(text: &mut Cow<'a, str>, more: Cow<'a, str>) => { if text.is_empty() { *text = more; } else { text.to_mut().push_str(&more); } } => "`text += more`, borrowing for as long as there is one piece.";
+    fn is_name_start(c: char) -> bool => c.is_alphabetic() || c == '_' || c == ':';
+    fn is_name_char(c: char) -> bool => is_name_start(c) || c.is_ascii_digit() || matches!(c, '-' | '.');
 }
 
 #[cfg(test)]

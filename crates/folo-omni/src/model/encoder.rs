@@ -16,17 +16,10 @@ use super::ops::{
 use crate::config::OmniModelConfig;
 use crate::error::{Result, ensure_omni};
 
-/// Compact feature pyramid containing only the levels consumed by [`super::neck::OmniNeck`]
-/// (`s2, p3, p4, p5`) plus `scene_vec`, dropping full-res `s0` and half-res `s1` immediately
-/// after `down1`/`down2` so GPU buffer pooling and `ForwardPlans` liveness aliasing can reuse
-/// the two largest intermediate buffers without keeping them live through the neck.
-#[derive(Debug, Clone)]
-pub(crate) struct NeckInputs {
-    pub s2: Tensor,
-    pub p3: Tensor,
-    pub p4: Tensor,
-    pub p5: Tensor,
-    pub scene_vec: Tensor,
+crate::pub_structs! {
+    #[doc = "Compact feature pyramid containing only the levels consumed by [`super::neck::OmniNeck`]\n(`s2, p3, p4, p5`) plus `scene_vec`, dropping full-res `s0` and half-res `s1` immediately\nafter `down1`/`down2` so GPU buffer pooling and `ForwardPlans` liveness aliasing can reuse\nthe two largest intermediate buffers without keeping them live through the neck."]
+    #[derive(Debug, Clone)]
+    pub(crate) struct NeckInputs { pub s2: Tensor, pub p3: Tensor, pub p4: Tensor, pub p5: Tensor, pub scene_vec: Tensor, }
 }
 
 folo_data::data_structs! {
@@ -52,24 +45,9 @@ folo_data::data_structs! {
 }
 
 impl OmniSppf {
-    /// Construct an [`OmniSppf`] block over `channels` channels.
-    pub fn new(channels: usize, groups: usize, rng: &mut Rng) -> Result<Self> {
-        let mid = (channels / 2).max(1);
-        let cv1 = ConvGnSilu::new(channels, mid, 1, 1, 0, groups, rng)?;
-        let pool = MaxPool2d::new(5, 1, 2);
-        let cv2 = ConvGnSilu::new(4 * mid, channels, 1, 1, 0, groups, rng)?;
-        Ok(Self { cv1, pool, cv2 })
-    }
-
-    /// Run `cv2(cat[y0, pool(y0), pool^2(y0), pool^3(y0)])`, reading the four pyramid branches in
-    /// place via [`Tensor::conv2d_act_cat`] on GPU while preserving bit-exact CPU `grad`/`no_grad`
-    /// parity via explicit concatenation.
-    pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let y0 = self.cv1.forward(x)?;
-        let y1 = self.pool.forward(&y0)?;
-        let y2 = self.pool.forward(&y1)?;
-        let y3 = self.pool.forward(&y2)?;
-        conv_gn_silu_cat(&self.cv2, &[&y0, &y1, &y2, &y3])
+    crate::short_fns! {
+        pub fn new(channels: usize, groups: usize, rng: &mut Rng) -> Result<Self> => { let mid = (channels / 2).max(1); let cv1 = ConvGnSilu::new(channels, mid, 1, 1, 0, groups, rng)?; let pool = MaxPool2d::new(5, 1, 2); let cv2 = ConvGnSilu::new(4 * mid, channels, 1, 1, 0, groups, rng)?; Ok(Self { cv1, pool, cv2 }) } => "Construct an [`OmniSppf`] block over `channels` channels.";
+        pub fn forward(&self, x: &Tensor) -> Result<Tensor> => { let y0 = self.cv1.forward(x)?; let y1 = self.pool.forward(&y0)?; let y2 = self.pool.forward(&y1)?; let y3 = self.pool.forward(&y2)?; conv_gn_silu_cat(&self.cv2, &[&y0, &y1, &y2, &y3]) } => "Run `cv2(cat[y0, pool(y0), pool^2(y0), pool^3(y0)])`, reading the four pyramid branches in\nplace via [`Tensor::conv2d_act_cat`] on GPU while preserving bit-exact CPU `grad`/`no_grad`\nparity via explicit concatenation.";
     }
 }
 
@@ -164,24 +142,9 @@ impl OmniPerceptionEncoder {
         })
     }
 
-    /// Enable or disable activation checkpointing across residual & attention blocks.
-    pub fn set_grad_checkpoint(&mut self, on: bool) {
-        self.grad_checkpoint = on;
-    }
-
-    fn validate_input(&self, x: &Tensor) -> Result<()> {
-        let (_, c, h, w) =
-            expect_dims!(x, dims4, "OmniPerceptionEncoder: expected [B, {}, H, W]", self.in_channels)?;
-        ensure_omni!(
-            c == self.in_channels,
-            "OmniPerceptionEncoder: expected {} input channels, got {c}",
-            self.in_channels
-        );
-        ensure_omni!(
-            h >= 32 && w >= 32 && h.is_multiple_of(32) && w.is_multiple_of(32),
-            "OmniPerceptionEncoder: spatial size {h}x{w} must be >= 32 and divisible by 32"
-        );
-        Ok(())
+    crate::short_fns! {
+        pub fn set_grad_checkpoint(&mut self, on: bool) => { self.grad_checkpoint = on; } => "Enable or disable activation checkpointing across residual & attention blocks.";
+        fn validate_input(&self, x: &Tensor) -> Result<()> => { let (_, c, h, w) = expect_dims!(x, dims4, "OmniPerceptionEncoder: expected [B, {}, H, W]", self.in_channels)?; ensure_omni!( c == self.in_channels, "OmniPerceptionEncoder: expected {} input channels, got {c}", self.in_channels ); ensure_omni!( h >= 32 && w >= 32 && h.is_multiple_of(32) && w.is_multiple_of(32), "OmniPerceptionEncoder: spatial size {h}x{w} must be >= 32 and divisible by 32" ); Ok(()) };
     }
 
     fn forward_from_s2(&self, s2: Tensor, need_scene_vec: bool) -> Result<NeckInputs> {
@@ -244,12 +207,7 @@ impl OmniPerceptionEncoder {
         })
     }
 
-    /// Encode `[B, C_in, H, W]` into [`NeckInputs`], dropping `s0` (`[B, c0, H, W]`) and `s1`
-    /// (`[B, c1, H/2, W/2]`) immediately after `down1`/`down2` so their GPU buffers return to
-    /// the pool before the remaining encoder stages and neck execute.
-    pub(crate) fn forward_neck_inputs(&self, x: &Tensor) -> Result<NeckInputs> {
-        self.forward_neck_inputs_opt(x, true)
-    }
+    crate::short_fns!(pub(crate) fn forward_neck_inputs(&self, x: &Tensor) -> Result<NeckInputs> => self.forward_neck_inputs_opt(x, true) => "Encode `[B, C_in, H, W]` into [`NeckInputs`], dropping `s0` (`[B, c0, H, W]`) and `s1`\n(`[B, c1, H/2, W/2]`) immediately after `down1`/`down2` so their GPU buffers return to\nthe pool before the remaining encoder stages and neck execute.";);
 
     /// Like [`Self::forward_neck_inputs`], skipping `scene_vec` (`GAP/GMP/cat`) when `need_scene_vec == false`.
     pub(crate) fn forward_neck_inputs_opt(&self, x: &Tensor, need_scene_vec: bool) -> Result<NeckInputs> {

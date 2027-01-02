@@ -67,24 +67,10 @@ enum TarContent<'a> {
 }
 
 impl TarContent<'_> {
-    fn len(&self) -> u64 {
-        match self {
-            TarContent::File(_, len) | TarContent::SidecarFile(_, len) => *len,
-            TarContent::Bytes(b) => b.len() as u64,
-        }
-    }
+    crate::short_fns!(fn len(&self) -> u64 => { match self { TarContent::File(_, len) | TarContent::SidecarFile(_, len) => *len, TarContent::Bytes(b) => b.len() as u64, } };);
 }
 
-fn push_file(
-    entries: &mut Vec<(String, std::path::PathBuf, u64, bool)>,
-    rel: String,
-    path: &Path,
-) -> Result<()> {
-    guard_io(path)?;
-    let len = std::fs::metadata(path).map_err(|e| DataError::io(path, e))?.len();
-    entries.push((rel, path.to_path_buf(), len, false));
-    Ok(())
-}
+crate::short_fns!(fn push_file( entries: &mut Vec<(String, std::path::PathBuf, u64, bool)>, rel: String, path: &Path, ) -> Result<()> => { guard_io(path)?; let len = std::fs::metadata(path).map_err(|e| DataError::io(path, e))?.len(); entries.push((rel, path.to_path_buf(), len, false)); Ok(()) };);
 
 fn visit_world(ds: &LoadedWorldDataset, mut f: impl FnMut(&str, TarContent<'_>) -> Result<()>) -> Result<()> {
     ensure_cfg!(!ds.has_no_episodes(), "nothing to pack: {} has no episodes", crate::paths::shown(&ds.root));
@@ -175,12 +161,4 @@ pub fn pack_world<W: Write + ?Sized>(ds: &LoadedWorldDataset, out: &mut W) -> Re
     Ok(written + write_tar_end(out, "end of world archive")?)
 }
 
-/// Returns the exact byte length of [`pack_world`]'s tar stream without reading shard/frame payloads.
-pub fn packed_world_len(ds: &LoadedWorldDataset) -> Result<u64> {
-    let mut len = 0u64;
-    visit_world(ds, |_, content| {
-        len += tar_entry_len(content.len());
-        Ok(())
-    })?;
-    Ok(len + TAR_END_LEN)
-}
+crate::short_fns!(pub fn packed_world_len(ds: &LoadedWorldDataset) -> Result<u64> => { let mut len = 0u64; visit_world(ds, |_, content| { len += tar_entry_len(content.len()); Ok(()) })?; Ok(len + TAR_END_LEN) } => "Returns the exact byte length of [`pack_world`]'s tar stream without reading shard/frame payloads.";);

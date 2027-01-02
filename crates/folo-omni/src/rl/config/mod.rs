@@ -91,16 +91,7 @@ folo_data::data_structs! {
 }
 
 impl OmniActorCriticConfig {
-    /// Number of unordered class pairs `0 <= i < j < min(num_classes, 12)` used in
-    /// [`OmniRlFeatureMode::GeoSpatial`] pairwise relational geometry.
-    pub const fn geospatial_pairwise_count(num_classes: usize) -> usize {
-        let k = if num_classes < MAX_GEOSPATIAL_PAIRWISE_CLASSES {
-            num_classes
-        } else {
-            MAX_GEOSPATIAL_PAIRWISE_CLASSES
-        };
-        if k < 2 { 0 } else { k * (k - 1) / 2 }
-    }
+    crate::short_fns!(pub const fn geospatial_pairwise_count(num_classes: usize) -> usize => { let k = if num_classes < MAX_GEOSPATIAL_PAIRWISE_CLASSES { num_classes } else { MAX_GEOSPATIAL_PAIRWISE_CLASSES }; if k < 2 { 0 } else { k * (k - 1) / 2 } } => "Number of unordered class pairs `0 <= i < j < min(num_classes, 12)` used in\n[`OmniRlFeatureMode::GeoSpatial`] pairwise relational geometry.";);
 
     /// Compute the exact legacy (`LegacyPool`) compact RL state feature dimension extracted from a
     /// [`crate::FoloOmniModel`] configured with `model_cfg`:
@@ -132,27 +123,10 @@ impl OmniActorCriticConfig {
         }
     }
 
-    /// Construct a default (`LegacyPool`) [`OmniActorCriticConfig`] whose `feature_dim` and `action`
-    /// match `model_cfg` exactly.
-    pub fn for_model(model_cfg: &OmniModelConfig) -> Self {
-        Self::for_model_mode(model_cfg, OmniRlFeatureMode::LegacyPool)
-    }
-
-    /// Construct an [`OmniActorCriticConfig`] matching `model_cfg` under an explicit
-    /// [`OmniRlFeatureMode`].
-    pub fn for_model_mode(model_cfg: &OmniModelConfig, mode: OmniRlFeatureMode) -> Self {
-        Self {
-            feature_dim: Self::feature_dim_for_model_mode(model_cfg, mode),
-            action: model_cfg.action.clone(),
-            feature_mode: mode,
-            ..Self::default()
-        }
-    }
-
-    /// Construct a [`OmniRlFeatureMode::GeoSpatial`] [`OmniActorCriticConfig`] whose `feature_dim`
-    /// and `action` match `model_cfg` exactly.
-    pub fn for_model_geospatial(model_cfg: &OmniModelConfig) -> Self {
-        Self::for_model_mode(model_cfg, OmniRlFeatureMode::GeoSpatial)
+    crate::short_fns! {
+        pub fn for_model(model_cfg: &OmniModelConfig) -> Self => Self::for_model_mode(model_cfg, OmniRlFeatureMode::LegacyPool) => "Construct a default (`LegacyPool`) [`OmniActorCriticConfig`] whose `feature_dim` and `action`\nmatch `model_cfg` exactly.";
+        pub fn for_model_mode(model_cfg: &OmniModelConfig, mode: OmniRlFeatureMode) -> Self => { Self { feature_dim: Self::feature_dim_for_model_mode(model_cfg, mode), action: model_cfg.action.clone(), feature_mode: mode, ..Self::default() } } => "Construct an [`OmniActorCriticConfig`] matching `model_cfg` under an explicit\n[`OmniRlFeatureMode`].";
+        pub fn for_model_geospatial(model_cfg: &OmniModelConfig) -> Self => Self::for_model_mode(model_cfg, OmniRlFeatureMode::GeoSpatial) => "Construct a [`OmniRlFeatureMode::GeoSpatial`] [`OmniActorCriticConfig`] whose `feature_dim`\nand `action` match `model_cfg` exactly.";
     }
 
     /// Construct the SOTA [`OmniActorCriticConfig`] preset for `model_cfg`:
@@ -176,17 +150,7 @@ impl OmniActorCriticConfig {
         }
     }
 
-    /// Compact controller for ranking first actions in object-centric scenes.
-    pub fn ranked_for_model(model_cfg: &OmniModelConfig) -> Self {
-        let feature_mode = OmniRlFeatureMode::ObjectRelations;
-        Self {
-            feature_dim: Self::feature_dim_for_model_mode(model_cfg, feature_mode),
-            feature_mode,
-            hidden_dim: 128,
-            simnorm_groups: 0,
-            ..Self::sota_for_model(model_cfg)
-        }
-    }
+    crate::short_fns!(pub fn ranked_for_model(model_cfg: &OmniModelConfig) -> Self => { let feature_mode = OmniRlFeatureMode::ObjectRelations; Self { feature_dim: Self::feature_dim_for_model_mode(model_cfg, feature_mode), feature_mode, hidden_dim: 128, simnorm_groups: 0, ..Self::sota_for_model(model_cfg) } } => "Compact controller for ranking first actions in object-centric scenes.";);
 
     builder_setters! {
         with_feature_dim(feature_dim: usize) => "Override the feature width directly (e.g. for standalone synthetic feature tests).";
@@ -201,12 +165,7 @@ impl OmniActorCriticConfig {
         with_q_critic(use_q_critic: bool) => "Enable or disable the discrete action-value distributional `Q(s, a)` critic ensemble.";
     }
 
-    /// Override the continuous policy `[log_std_min, log_std_max]` clamp bounds.
-    pub fn with_log_std_bounds(mut self, min: f32, max: f32) -> Self {
-        self.log_std_min = min;
-        self.log_std_max = max;
-        self
-    }
+    crate::short_fns!(pub fn with_log_std_bounds(mut self, min: f32, max: f32) -> Self => { self.log_std_min = min; self.log_std_max = max; self } => "Override the continuous policy `[log_std_min, log_std_max]` clamp bounds.";);
 
     /// Short canonical architecture identifier written to `folo.arch` in `.folo` files.
     pub fn arch_name(&self) -> String {

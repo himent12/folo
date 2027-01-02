@@ -24,88 +24,50 @@ use super::{BestWeights, OmniTrainer, TrainDataSource, WorldLoader};
 use crate::error::{Result, ensure_omni};
 use crate::objective::OmniLossValues;
 
-enum EpochBatches {
-    Pixel(SequenceEpochIter),
-    Latent(LatentEpochIter),
-    Vision(folo_data::EpochIter),
-}
-
-enum TrainingBatch {
-    World(SequenceBatch),
-    Vision(folo_data::Batch),
+crate::pub_enums! {
+    enum EpochBatches { Pixel(SequenceEpochIter), Latent(LatentEpochIter), Vision(folo_data::EpochIter), }
+    enum TrainingBatch { World(SequenceBatch), Vision(folo_data::Batch), }
 }
 
 impl Iterator for EpochBatches {
     type Item = Result<TrainingBatch>;
 
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Self::Pixel(it) => it.next().map(|r| Ok(TrainingBatch::World(r?))),
-            Self::Latent(it) => it.next().map(|r| r.map(TrainingBatch::World).map_err(loader_error)),
-            Self::Vision(it) => it.next().map(|r| Ok(TrainingBatch::Vision(r?))),
-        }
-    }
+    crate::short_fns!(fn next(&mut self) -> Option<Self::Item> => { match self { Self::Pixel(it) => it.next().map(|r| Ok(TrainingBatch::World(r?))), Self::Latent(it) => it.next().map(|r| r.map(TrainingBatch::World).map_err(loader_error)), Self::Vision(it) => it.next().map(|r| Ok(TrainingBatch::Vision(r?))), } };);
 }
 
-/// Outcome of executing a step-capped training budget via [`OmniTrainer::run_steps`].
-#[derive(Debug, Clone)]
-pub struct OmniStepBudgetOutcome {
-    /// Completed full epochs (`start_epoch` plus any full epochs finished during this call).
-    pub epochs_completed: u32,
-    /// Attempted optimizer step windows executed during this call (`<= max_steps`).
-    pub steps_taken: u64,
-    /// Number of attempted step windows skipped due to non-finite loss or gradient overflow.
-    pub steps_skipped: u64,
-    /// Cumulative applied optimizer steps completed across the trainer's lifetime (`step_count()`).
-    pub steps_completed: u64,
-    /// Sample-weighted loss values of the most recently completed optimizer step window.
-    pub final_train_loss: OmniLossValues,
-    /// `true` if `stop_flag` interrupted execution before `max_steps` was reached.
-    pub stopped: bool,
+crate::pub_structs! {
+    /// Outcome of executing a step-capped training budget via [`OmniTrainer::run_steps`].
+    #[derive(Debug, Clone)]
+    pub struct OmniStepBudgetOutcome {
+        pub epochs_completed: u32 => "Completed full epochs (`start_epoch` plus any full epochs finished during this call).",
+        pub steps_taken: u64 => "Attempted optimizer step windows executed during this call (`<= max_steps`).",
+        pub steps_skipped: u64 => "Number of attempted step windows skipped due to non-finite loss or gradient overflow.",
+        pub steps_completed: u64 => "Cumulative applied optimizer steps completed across the trainer's lifetime (`step_count()`).",
+        pub final_train_loss: OmniLossValues => "Sample-weighted loss values of the most recently completed optimizer step window.",
+        pub stopped: bool => "`true` if `stop_flag` interrupted execution before `max_steps` was reached.",
+    }
 }
 
 type StepCallback<'a> = dyn FnMut(u64, u64, bool, &OmniLossValues) + Send + 'a;
 
-#[derive(Default)]
-struct EpochBatchStats {
-    train_loss: OmniLossValues,
-    last_step_loss: OmniLossValues,
-    steps_taken: u64,
-    steps_skipped: u64,
-    finished_epoch: bool,
-    stopped: bool,
-}
-
-#[derive(Default)]
-struct WindowAccum {
-    losses: TrainingLosses,
-    epoch_samples: u64,
-    pending_window: Vec<(PendingMicrobatchLoss, usize)>,
-    window_samples: usize,
-    steps_taken: u64,
-    steps_skipped: u64,
-    last_step_loss: OmniLossValues,
-}
-
-struct BestMeta {
-    best: BestState,
-    from_val: bool,
-    val_psnr: Option<f32>,
-    val_det_loss: Option<f32>,
-    val_map50: Option<f32>,
-    step: Option<u64>,
-    hash: Option<String>,
+crate::pub_structs! {
+    #[derive(Default)]
+    struct EpochBatchStats {
+        train_loss: OmniLossValues, last_step_loss: OmniLossValues, steps_taken: u64, steps_skipped: u64, finished_epoch: bool, stopped: bool,
+    }
+    #[derive(Default)]
+    struct WindowAccum {
+        losses: TrainingLosses, epoch_samples: u64, pending_window: Vec<(PendingMicrobatchLoss, usize)>, window_samples: usize,
+        steps_taken: u64, steps_skipped: u64, last_step_loss: OmniLossValues,
+    }
+    struct BestMeta {
+        best: BestState, from_val: bool, val_psnr: Option<f32>, val_det_loss: Option<f32>, val_map50: Option<f32>, step: Option<u64>,
+        hash: Option<String>,
+    }
 }
 
 impl OmniTrainer {
-    pub(super) fn ensure_aux_reattached(&self) -> Result<()> {
-        ensure_omni!(
-            !(self.pending_aux_resume.as_ref().is_some_and(|s| s.used_aux_vision)
-                && self.aux_vision.is_none()),
-            "resumed checkpoint was co-trained with an auxiliary vision dataset; reattach it via OmniTrainer::with_aux_vision_dataset before running"
-        );
-        Ok(())
-    }
+    crate::short_fns!(pub(super) fn ensure_aux_reattached(&self) -> Result<()> => { ensure_omni!( !(self.pending_aux_resume.as_ref().is_some_and(|s| s.used_aux_vision) && self.aux_vision.is_none()), "resumed checkpoint was co-trained with an auxiliary vision dataset; reattach it via OmniTrainer::with_aux_vision_dataset before running" ); Ok(()) };);
 
     pub(super) fn ensure_teacher_attached(&self) -> Result<()> {
         ensure_omni!(
@@ -275,26 +237,9 @@ impl OmniTrainer {
         })
     }
 
-    fn snapshot_best_meta(&self) -> BestMeta {
-        BestMeta {
-            best: self.best,
-            from_val: self.best_from_val,
-            val_psnr: self.best_val_psnr,
-            val_det_loss: self.best_val_det_loss,
-            val_map50: self.best_val_map50,
-            step: self.best_step,
-            hash: self.best_hash.clone(),
-        }
-    }
-
-    fn apply_best_meta(&mut self, m: BestMeta) {
-        self.best = m.best;
-        self.best_from_val = m.from_val;
-        self.best_val_psnr = m.val_psnr;
-        self.best_val_det_loss = m.val_det_loss;
-        self.best_val_map50 = m.val_map50;
-        self.best_step = m.step;
-        self.best_hash = m.hash;
+    crate::short_fns! {
+        fn snapshot_best_meta(&self) -> BestMeta => { BestMeta { best: self.best, from_val: self.best_from_val, val_psnr: self.best_val_psnr, val_det_loss: self.best_val_det_loss, val_map50: self.best_val_map50, step: self.best_step, hash: self.best_hash.clone(), } };
+        fn apply_best_meta(&mut self, m: BestMeta) => { self.best = m.best; self.best_from_val = m.from_val; self.best_val_psnr = m.val_psnr; self.best_val_det_loss = m.val_det_loss; self.best_val_map50 = m.val_map50; self.best_step = m.step; self.best_hash = m.hash; };
     }
 
     /// Execute one full training epoch `epoch` (`0`-based), optional validation, and checkpoint writes.

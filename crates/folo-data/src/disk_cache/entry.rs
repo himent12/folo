@@ -33,10 +33,9 @@ const PIECE: usize = 256 << 10;
 const EXTENSION: &str = ".fimg";
 const TEMPORARY: &str = ".tmp";
 
-/// The part of the header that is known before the pixels are: an entry is up to date if it starts with these bytes.
-pub(super) struct Tag {
-    pub key: u128,
-    bytes: [u8; TAG],
+crate::pub_structs! {
+    /// The part of the header that is known before the pixels are: an entry is up to date if it starts with these bytes.
+    pub(super) struct Tag { pub key: u128, bytes: [u8; TAG], }
 }
 
 impl Tag {
@@ -51,48 +50,22 @@ impl Tag {
         hash.finish()
     }
 
-    pub fn new(source: &Path, stamp: Stamp, max_side: Option<u32>) -> Self {
-        let key = Self::key(source, max_side);
-        let mut bytes = [0; TAG];
-        bytes[..8].copy_from_slice(MAGIC);
-        bytes[8..12].copy_from_slice(&VERSION.to_le_bytes());
-        bytes[12..16].copy_from_slice(&max_side.unwrap_or(0).to_le_bytes());
-        bytes[16..24].copy_from_slice(&stamp.len.to_le_bytes());
-        bytes[24..32].copy_from_slice(&stamp.mtime.to_le_bytes());
-        bytes[32..].copy_from_slice(&key.to_le_bytes());
-        Tag { key, bytes }
+    crate::short_fns!(pub fn new(source: &Path, stamp: Stamp, max_side: Option<u32>) -> Self => { let key = Self::key(source, max_side); let mut bytes = [0; TAG]; bytes[..8].copy_from_slice(MAGIC); bytes[8..12].copy_from_slice(&VERSION.to_le_bytes()); bytes[12..16].copy_from_slice(&max_side.unwrap_or(0).to_le_bytes()); bytes[16..24].copy_from_slice(&stamp.len.to_le_bytes()); bytes[24..32].copy_from_slice(&stamp.mtime.to_le_bytes()); bytes[32..].copy_from_slice(&key.to_le_bytes()); Tag { key, bytes } };);
+}
+
+crate::short_fns! {
+    pub(super) fn path(dir: &Path, key: u128) -> PathBuf => dir.join(format!("{key:032x}{EXTENSION}")) => "The file of entry `key`.";
+    fn temporary_name(key: u128, process: u32, n: u64) -> String => format!(".{key:032x}{EXTENSION}.{process}-{n}{TEMPORARY}") => "The name of an entry while it is written: write `n` of a process.";
+    pub(super) fn temporary(dir: &Path, key: u128) -> PathBuf => { static SEQUENCE: AtomicU64 = AtomicU64::new(0); dir.join(temporary_name(key, std::process::id(), SEQUENCE.fetch_add(1, Ordering::Relaxed))) } => "A name in `dir` that no other write uses, for entry `key` while it is written.";
+    pub(super) fn file_len(image: &Image) -> u64 => (HEADER + image.data.len()) as u64 => "Bytes the entry of `image` takes.";
+}
+
+crate::pub_enums! {
+    /// What a file in the cache folder is, by its name.
+    #[derive(Debug, PartialEq)]
+    pub(super) enum Kind {
+        Entry(u128), Temporary => "An entry being written, or left by a writer that was stopped.", Other => "Not a file of the cache.",
     }
-}
-
-/// The file of entry `key`.
-pub(super) fn path(dir: &Path, key: u128) -> PathBuf {
-    dir.join(format!("{key:032x}{EXTENSION}"))
-}
-
-/// The name of an entry while it is written: write `n` of a process.
-fn temporary_name(key: u128, process: u32, n: u64) -> String {
-    format!(".{key:032x}{EXTENSION}.{process}-{n}{TEMPORARY}")
-}
-
-/// A name in `dir` that no other write uses, for entry `key` while it is written.
-pub(super) fn temporary(dir: &Path, key: u128) -> PathBuf {
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    dir.join(temporary_name(key, std::process::id(), SEQUENCE.fetch_add(1, Ordering::Relaxed)))
-}
-
-/// Bytes the entry of `image` takes.
-pub(super) fn file_len(image: &Image) -> u64 {
-    (HEADER + image.data.len()) as u64
-}
-
-/// What a file in the cache folder is, by its name.
-#[derive(Debug, PartialEq)]
-pub(super) enum Kind {
-    Entry(u128),
-    /// An entry being written, or left by a writer that was stopped.
-    Temporary,
-    /// Not a file of the cache.
-    Other,
 }
 
 pub(super) fn kind(name: &std::ffi::OsStr) -> Kind {

@@ -8,23 +8,15 @@ use crate::letterbox::PAD_VALUE;
 use crate::rng::Rng;
 use crate::warp::{Plane, PlaneTiles, Projective, Tile};
 
-/// Geometric placement of one donor tile on a `2*out_w x 2*out_h` mosaic plane.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct MosaicTileSpec {
-    pub part_idx: u8,
-    pub fitted_size: [u32; 2],
-    pub dst: [i64; 4],
-    pub src: [i64; 2],
-}
-
-/// Pixel-independent mosaic layout computed from donor fitted sizes and boxes before resizing pixels.
-pub(crate) struct MosaicPlan {
-    pub plane_size: [u32; 2],
-    pub tiles: [Option<MosaicTileSpec>; 4],
-    pub tile_count: usize,
-    pub boxes: Vec<BBox>,
-    pub weights: Option<Vec<f32>>,
-    pub orig_areas: Vec<f32>,
+crate::pub_structs! {
+    /// Geometric placement of one donor tile on a `2*out_w x 2*out_h` mosaic plane.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct MosaicTileSpec { pub part_idx: u8, pub fitted_size: [u32; 2], pub dst: [i64; 4], pub src: [i64; 2], }
+    /// Pixel-independent mosaic layout computed from donor fitted sizes and boxes before resizing pixels.
+    pub(crate) struct MosaicPlan {
+        pub plane_size: [u32; 2], pub tiles: [Option<MosaicTileSpec>; 4], pub tile_count: usize, pub boxes: Vec<BBox>,
+        pub weights: Option<Vec<f32>>, pub orig_areas: Vec<f32>,
+    }
 }
 
 /// Computes the exact mosaic tile geometry, boxes, weights, and pre-clip box areas from each donor's
@@ -140,32 +132,10 @@ pub fn mosaic4(parts: [&Sample; 4], s: u32, rng: &mut Rng) -> Sample {
     Sample { image: plane.render(), boxes, weights }
 }
 
-/// [`random_affine`](super::random_affine) of [`mosaic4`] into `s x s` (the training transform's mosaic), producing
-/// the same warped pixels bit for bit and drawing the same numbers from `rng`, without painting the `2s x 2s` canvas:
-/// the warp reads the four tiles where they lie on it, and box filtering uses each box's original pre-clip tile area.
-pub fn mosaic_affine(parts: [&Sample; 4], s: u32, cfg: &AugmentConfig, rng: &mut Rng) -> Sample {
-    mosaic_affine_rect(parts, [s, s], cfg, rng)
-}
-
-/// Rectangular generalisation of [`mosaic_affine`] into `out = [out_w, out_h]` from a `2*out_w x 2*out_h` plane.
-pub(crate) fn mosaic_affine_rect(
-    parts: [&Sample; 4],
-    out: [u32; 2],
-    cfg: &AugmentConfig,
-    rng: &mut Rng,
-) -> Sample {
-    let (plane, boxes, weights, orig_areas) = mosaic_plane_rect(parts, out, rng);
-    random_affine_plane(&plane, &boxes, weights.as_deref(), Some(&orig_areas), out[0], out[1], cfg, rng)
-}
-
-/// [`mosaic4`] as its canvas's tiles on a `2*out_w x 2*out_h` grey plane, its clamped boxes, optional soft weights, and pre-clip areas.
-pub(crate) fn mosaic_plane_rect<'a>(
-    parts: [&'a Sample; 4],
-    out: [u32; 2],
-    rng: &mut Rng,
-) -> (Plane<'a>, Vec<BBox>, Option<Vec<f32>>, Vec<f32>) {
-    let (plane, boxes, weights, orig_areas, _) = mosaic_plane_rect_parts(parts, out, rng);
-    (plane, boxes, weights, orig_areas)
+crate::short_fns! {
+    pub fn mosaic_affine(parts: [&Sample; 4], s: u32, cfg: &AugmentConfig, rng: &mut Rng) -> Sample => mosaic_affine_rect(parts, [s, s], cfg, rng) => "[`random_affine`](super::random_affine) of [`mosaic4`] into `s x s` (the training transform's mosaic), producing\nthe same warped pixels bit for bit and drawing the same numbers from `rng`, without painting the `2s x 2s` canvas:\nthe warp reads the four tiles where they lie on it, and box filtering uses each box's original pre-clip tile area.";
+    pub(crate) fn mosaic_affine_rect( parts: [&Sample; 4], out: [u32; 2], cfg: &AugmentConfig, rng: &mut Rng, ) -> Sample => { let (plane, boxes, weights, orig_areas) = mosaic_plane_rect(parts, out, rng); random_affine_plane(&plane, &boxes, weights.as_deref(), Some(&orig_areas), out[0], out[1], cfg, rng) } => "Rectangular generalisation of [`mosaic_affine`] into `out = [out_w, out_h]` from a `2*out_w x 2*out_h` plane.";
+    pub(crate) fn mosaic_plane_rect<'a>( parts: [&'a Sample; 4], out: [u32; 2], rng: &mut Rng, ) -> (Plane<'a>, Vec<BBox>, Option<Vec<f32>>, Vec<f32>) => { let (plane, boxes, weights, orig_areas, _) = mosaic_plane_rect_parts(parts, out, rng); (plane, boxes, weights, orig_areas) } => "[`mosaic4`] as its canvas's tiles on a `2*out_w x 2*out_h` grey plane, its clamped boxes, optional soft weights, and pre-clip areas.";
 }
 
 /// [`mosaic_plane_rect`] plus the `0..4` donor index corresponding to each tile pushed into `plane.tiles`.

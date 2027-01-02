@@ -58,16 +58,9 @@ crate::data_structs! {
 }
 
 impl ObbLabel {
-    /// The label of `b` in a `width x height` image.
-    pub fn from_box(class: u32, b: &ObbBox, width: u32, height: u32) -> Self {
-        let (w, h) = (f64::from(width), f64::from(height));
-        ObbLabel { class, corners: b.corners_f64().map(|[x, y]| [(x / w) as f32, (y / h) as f32]) }
-    }
-
-    /// The box in pixels of a `width x height` image, or `None` when the corners are nearly on one line there.
-    pub fn to_box(&self, width: u32, height: u32) -> Option<ObbBox> {
-        let (w, h) = (f64::from(width), f64::from(height));
-        ObbBox::from_corners_f64(&self.corners.map(|[x, y]| [f64::from(x) * w, f64::from(y) * h]))
+    crate::short_fns! {
+        pub fn from_box(class: u32, b: &ObbBox, width: u32, height: u32) -> Self => { let (w, h) = (f64::from(width), f64::from(height)); ObbLabel { class, corners: b.corners_f64().map(|[x, y]| [(x / w) as f32, (y / h) as f32]) } } => "The label of `b` in a `width x height` image.";
+        pub fn to_box(&self, width: u32, height: u32) -> Option<ObbBox> => { let (w, h) = (f64::from(width), f64::from(height)); ObbBox::from_corners_f64(&self.corners.map(|[x, y]| [f64::from(x) * w, f64::from(y) * h])) } => "The box in pixels of a `width x height` image, or `None` when the corners are nearly on one line there.";
     }
 }
 
@@ -139,18 +132,7 @@ pub fn parse_obb_labels(
     Ok((out, warnings.into_iter().filter(|w| w.0 > 0).map(|(n, what)| format!("{n} {what}")).collect()))
 }
 
-/// The label file text of `labels`, one line each. Reading it back gives the same corners bit for bit.
-pub fn format_obb_labels(labels: &[ObbLabel]) -> String {
-    let mut text = String::with_capacity(labels.len() * 90);
-    for l in labels {
-        let _ = write!(text, "{}", l.class);
-        for v in l.corners.iter().flatten() {
-            let _ = write!(text, " {v}");
-        }
-        text.push('\n');
-    }
-    text
-}
+crate::short_fns!(pub fn format_obb_labels(labels: &[ObbLabel]) -> String => { let mut text = String::with_capacity(labels.len() * 90); for l in labels { let _ = write!(text, "{}", l.class); for v in l.corners.iter().flatten() { let _ = write!(text, " {v}"); } text.push('\n'); } text } => "The label file text of `labels`, one line each. Reading it back gives the same corners bit for bit.";);
 
 /// Random access to images with rotated boxes.
 pub trait ObbSource: Send + Sync {
@@ -191,15 +173,10 @@ crate::data_structs! {
 }
 
 impl ObbSource for ObbDataset {
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-    fn get(&self, index: usize) -> Result<ObbSample> {
-        let e = self.entries.get(index).ok_or(DataError::OutOfRange { index, len: self.entries.len() })?;
-        Ok(ObbSample { image: read_image(&e.image)?, boxes: e.boxes.clone() })
-    }
-    fn class_names(&self) -> &[String] {
-        &self.classes
+    crate::short_fns! {
+        fn len(&self) -> usize => self.entries.len();
+        fn get(&self, index: usize) -> Result<ObbSample> => { let e = self.entries.get(index).ok_or(DataError::OutOfRange { index, len: self.entries.len() })?; Ok(ObbSample { image: read_image(&e.image)?, boxes: e.boxes.clone() }) };
+        fn class_names(&self) -> &[String] => &self.classes;
     }
 }
 

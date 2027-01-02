@@ -18,72 +18,24 @@ use super::scoring::{
 };
 use super::{OmniPlanReport, OmniPlannerConfig, PlanCtx};
 
-#[derive(Debug, Clone)]
-pub(crate) enum OmniWarmStart {
-    Beam { nominal: Vec<Action> },
-    Cem(DistWarmStart),
-    Mppi(DistWarmStart),
+crate::pub_enums! {
+    #[derive(Debug, Clone)]
+    pub(crate) enum OmniWarmStart { Beam { nominal: Vec<Action>, }, Cem(DistWarmStart), Mppi(DistWarmStart), }
 }
 
 impl OmniWarmStart {
-    pub(crate) fn shift(&mut self, action_space: &ActionSpace) {
-        match (self, action_space) {
-            (Self::Beam { nominal }, _) if !nominal.is_empty() => {
-                nominal.rotate_left(1);
-                if let Some(last) = nominal.last_mut() {
-                    *last = match action_space {
-                        ActionSpace::Discrete { .. } => Action::Discrete(0),
-                        ActionSpace::Continuous { dim, low, high, .. } => {
-                            Action::Continuous(midpoint_vec(*dim, low, high))
-                        }
-                    };
-                }
-            }
-            (Self::Cem(prior) | Self::Mppi(prior), _) => prior.shift(action_space),
-            _ => {}
-        }
-    }
-
-    pub(crate) fn nominal_sequence(&self) -> Vec<Action> {
-        match self {
-            Self::Beam { nominal } => nominal.clone(),
-            Self::Cem(prior) | Self::Mppi(prior) => prior.nominal_sequence(),
-        }
+    crate::short_fns! {
+        pub(crate) fn shift(&mut self, action_space: &ActionSpace) => { match (self, action_space) { (Self::Beam { nominal }, _) if !nominal.is_empty() => { nominal.rotate_left(1); if let Some(last) = nominal.last_mut() { *last = match action_space { ActionSpace::Discrete { .. } => Action::Discrete(0), ActionSpace::Continuous { dim, low, high, .. } => { Action::Continuous(midpoint_vec(*dim, low, high)) } }; } } (Self::Cem(prior) | Self::Mppi(prior), _) => prior.shift(action_space), _ => {} } };
+        pub(crate) fn nominal_sequence(&self) -> Vec<Action> => { match self { Self::Beam { nominal } => nominal.clone(), Self::Cem(prior) | Self::Mppi(prior) => prior.nominal_sequence(), } };
     }
 }
 
-#[inline]
-pub(crate) fn midpoint_f32(lo: f32, hi: f32) -> f32 {
-    (0.5 * (f64::from(lo) + f64::from(hi))) as f32
-}
-
-pub(crate) fn midpoint_vec(dim: usize, low: &[f32], high: &[f32]) -> Vec<f32> {
-    (0..dim).map(|d| midpoint_f32(low[d], high[d])).collect()
-}
-
-#[inline]
-pub(crate) fn cmp_desc_f64(a: f64, b: f64) -> Ordering {
-    b.partial_cmp(&a).unwrap_or(Ordering::Equal)
-}
-
-fn sample_categorical(probs: &[f32], rng: &mut Rng) -> usize {
-    let u = rng.uniform(0.0, 1.0) as f64;
-    let mut cdf = 0.0f64;
-    for (i, &p) in probs.iter().enumerate() {
-        cdf += f64::from(p.max(0.0));
-        if u < cdf {
-            return i;
-        }
-    }
-    probs.len().saturating_sub(1)
-}
-
-fn argmax_prob(probs: &[f32]) -> usize {
-    probs
-        .iter()
-        .enumerate()
-        .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &p)| if p > bv { (i, p) } else { (bi, bv) })
-        .0
+crate::short_fns! {
+    #[inline] pub(crate) fn midpoint_f32(lo: f32, hi: f32) -> f32 => (0.5 * (f64::from(lo) + f64::from(hi))) as f32;
+    pub(crate) fn midpoint_vec(dim: usize, low: &[f32], high: &[f32]) -> Vec<f32> => (0..dim).map(|d| midpoint_f32(low[d], high[d])).collect();
+    #[inline] pub(crate) fn cmp_desc_f64(a: f64, b: f64) -> Ordering => b.partial_cmp(&a).unwrap_or(Ordering::Equal);
+    fn sample_categorical(probs: &[f32], rng: &mut Rng) -> usize => { let u = rng.uniform(0.0, 1.0) as f64; let mut cdf = 0.0f64; for (i, &p) in probs.iter().enumerate() { cdf += f64::from(p.max(0.0)); if u < cdf { return i; } } probs.len().saturating_sub(1) };
+    fn argmax_prob(probs: &[f32]) -> usize => probs .iter() .enumerate() .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &p)| if p > bv { (i, p) } else { (bi, bv) }) .0;
 }
 
 fn policy_proposal_count(num_samples: usize, fraction: f32, iter: usize, has_policy: bool) -> usize {
@@ -105,16 +57,7 @@ fn policy_proposal_count(num_samples: usize, fraction: f32, iter: usize, has_pol
     }
 }
 
-fn sample_discrete_exp(probs: &[Vec<f32>], n_exp: usize, rng: &mut Rng) -> Vec<Vec<Action>> {
-    let mut seqs = Vec::with_capacity(n_exp);
-    if n_exp > 0 {
-        seqs.push(probs.iter().map(|p| Action::Discrete(argmax_prob(p) as u32)).collect());
-        for _ in 1..n_exp {
-            seqs.push(probs.iter().map(|p| Action::Discrete(sample_categorical(p, rng) as u32)).collect());
-        }
-    }
-    seqs
-}
+crate::short_fns!(fn sample_discrete_exp(probs: &[Vec<f32>], n_exp: usize, rng: &mut Rng) -> Vec<Vec<Action>> => { let mut seqs = Vec::with_capacity(n_exp); if n_exp > 0 { seqs.push(probs.iter().map(|p| Action::Discrete(argmax_prob(p) as u32)).collect()); for _ in 1..n_exp { seqs.push(probs.iter().map(|p| Action::Discrete(sample_categorical(p, rng) as u32)).collect()); } } seqs };);
 
 /// First 64 prime bases for low-discrepancy Halton radical-inverse sampling.
 const FIRST_PRIMES: [u32; 64] = [
@@ -140,33 +83,9 @@ fn is_prime_u32(n: u32) -> bool {
     true
 }
 
-fn halton_primes(count: usize) -> Vec<u32> {
-    let mut primes = Vec::with_capacity(count);
-    let pre = count.min(FIRST_PRIMES.len());
-    primes.extend_from_slice(&FIRST_PRIMES[..pre]);
-    let mut cand = FIRST_PRIMES[FIRST_PRIMES.len() - 1] + 2;
-    while primes.len() < count {
-        if is_prime_u32(cand) {
-            primes.push(cand);
-        }
-        cand += 2;
-    }
-    primes
-}
-
-/// Van der Corput radical inverse `phi_base(index)` in `[0, 1)` for 1-based `index` and prime `base`.
-#[inline]
-pub(crate) fn radical_inverse(mut index: usize, base: u32) -> f64 {
-    let b = base as usize;
-    let inv_b = 1.0 / (b as f64);
-    let mut factor = inv_b;
-    let mut result = 0.0f64;
-    while index > 0 {
-        result += (index % b) as f64 * factor;
-        index /= b;
-        factor *= inv_b;
-    }
-    result
+crate::short_fns! {
+    fn halton_primes(count: usize) -> Vec<u32> => { let mut primes = Vec::with_capacity(count); let pre = count.min(FIRST_PRIMES.len()); primes.extend_from_slice(&FIRST_PRIMES[..pre]); let mut cand = FIRST_PRIMES[FIRST_PRIMES.len() - 1] + 2; while primes.len() < count { if is_prime_u32(cand) { primes.push(cand); } cand += 2; } primes };
+    #[inline] pub(crate) fn radical_inverse(mut index: usize, base: u32) -> f64 => { let b = base as usize; let inv_b = 1.0 / (b as f64); let mut factor = inv_b; let mut result = 0.0f64; while index > 0 { result += (index % b) as f64 * factor; index /= b; factor *= inv_b; } result } => "Van der Corput radical inverse `phi_base(index)` in `[0, 1)` for 1-based `index` and prime `base`.";
 }
 
 /// Peter J. Acklam's rational minimax approximation to the inverse standard normal CDF `Phi^{-1}(p)`
@@ -273,36 +192,17 @@ fn sample_continuous_exp(
     seqs
 }
 
-#[derive(Default)]
-struct SamplingRun {
-    best_seq: Vec<Action>,
-    best_return: f64,
-    best_survival: f64,
-    best_critic_std: Option<f64>,
-    best_flow_return_std: Option<f64>,
-    last_sequences: Vec<Vec<Action>>,
-    last_returns: Vec<f64>,
-    last_survivals: Vec<f64>,
-    last_critic_stds: Option<Vec<f64>>,
-    last_flow_return_stds: Option<Vec<f64>>,
-    imagined_steps: usize,
-    branches_evaluated: usize,
+crate::pub_structs! {
+    #[derive(Default)]
+    struct SamplingRun {
+        best_seq: Vec<Action>, best_return: f64, best_survival: f64, best_critic_std: Option<f64>, best_flow_return_std: Option<f64>,
+        last_sequences: Vec<Vec<Action>>, last_returns: Vec<f64>, last_survivals: Vec<f64>, last_critic_stds: Option<Vec<f64>>,
+        last_flow_return_stds: Option<Vec<f64>>, imagined_steps: usize, branches_evaluated: usize,
+    }
 }
 
 impl SamplingRun {
-    fn into_report(self, label: &str, config: &OmniPlannerConfig) -> Result<OmniPlanReport> {
-        finalize_plan_report(
-            label,
-            self.best_seq,
-            self.best_return,
-            self.best_survival,
-            self.best_critic_std,
-            self.best_flow_return_std,
-            self.branches_evaluated,
-            self.imagined_steps,
-            config,
-        )
-    }
+    crate::short_fns!(fn into_report(self, label: &str, config: &OmniPlannerConfig) -> Result<OmniPlanReport> => finalize_plan_report( label, self.best_seq, self.best_return, self.best_survival, self.best_critic_std, self.best_flow_return_std, self.branches_evaluated, self.imagined_steps, config, ););
 }
 
 fn sample_trajectories<M: OmniModel>(
@@ -386,17 +286,7 @@ fn sample_trajectories<M: OmniModel>(
     Ok(run)
 }
 
-pub(crate) fn finalize_plan(
-    label: &str,
-    action_sequence: Vec<Action>,
-    ret: f64,
-    surv: f64,
-    branches_evaluated: usize,
-    imagined_steps: usize,
-) -> Result<PlanResult> {
-    finalize_plan_result(action_sequence, ret, surv, branches_evaluated, imagined_steps, label)
-        .map_err(world_to_omni_err)
-}
+crate::short_fns!(pub(crate) fn finalize_plan( label: &str, action_sequence: Vec<Action>, ret: f64, surv: f64, branches_evaluated: usize, imagined_steps: usize, ) -> Result<PlanResult> => finalize_plan_result(action_sequence, ret, surv, branches_evaluated, imagined_steps, label) .map_err(world_to_omni_err););
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn finalize_plan_report(

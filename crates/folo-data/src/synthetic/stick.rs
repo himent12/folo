@@ -88,36 +88,15 @@ impl StickConfig {
         Ok(())
     }
 
-    fn split_range(&self, split: Split) -> std::ops::Range<usize> {
-        super::split_range(self.images, self.val_fraction, split)
-    }
+    crate::short_fns!(fn split_range(&self, split: Split) -> std::ops::Range<usize> => super::split_range(self.images, self.val_fraction, split););
 }
 
-struct Figure {
-    prims: Vec<Prim>,
-    board: Option<Prim>,
-    colors: [[f32; 3]; 2],
-    label: PoseLabel,
+crate::pub_structs! {
+    struct Figure { prims: Vec<Prim>, board: Option<Prim>, colors: [[f32; 3]; 2], label: PoseLabel, }
+    struct Scene { background: Background, figures: Vec<Figure>, grain_seed: u64, }
 }
 
-struct Scene {
-    background: Background,
-    figures: Vec<Figure>,
-    grain_seed: u64,
-}
-
-/// A limb as a quadrilateral around the segment from `a` to `b`.
-fn limb(a: [f32; 2], b: [f32; 2], half: f32) -> Prim {
-    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-    let len = (dx * dx + dy * dy).sqrt().max(1e-3);
-    let (nx, ny) = (-dy / len * half, dx / len * half);
-    Prim::Poly(vec![
-        [a[0] + nx, a[1] + ny],
-        [b[0] + nx, b[1] + ny],
-        [b[0] - nx, b[1] - ny],
-        [a[0] - nx, a[1] - ny],
-    ])
-}
+crate::short_fns!(fn limb(a: [f32; 2], b: [f32; 2], half: f32) -> Prim => { let (dx, dy) = (b[0] - a[0], b[1] - a[1]); let len = (dx * dx + dy * dy).sqrt().max(1e-3); let (nx, ny) = (-dy / len * half, dx / len * half); Prim::Poly(vec![ [a[0] + nx, a[1] + ny], [b[0] + nx, b[1] + ny], [b[0] - nx, b[1] - ny], [a[0] - nx, a[1] - ny], ]) } => "A limb as a quadrilateral around the segment from `a` to `b`.";);
 
 /// Keypoints of a figure of height 1 around the origin, with y pointing down.
 fn pose(rng: &mut Rng) -> [[f32; 2]; 13] {
@@ -232,60 +211,25 @@ fn render(cfg: &StickConfig, scene: Scene) -> PoseSample {
     }
 }
 
-/// Image `index` (over train and val) of the dataset `cfg` describes.
-pub fn generate_pose(cfg: &StickConfig, index: usize) -> Result<PoseSample> {
-    cfg.check()?;
-    Ok(render(cfg, layout(cfg, index)))
-}
+crate::short_fns!(pub fn generate_pose(cfg: &StickConfig, index: usize) -> Result<PoseSample> => { cfg.check()?; Ok(render(cfg, layout(cfg, index))) } => "Image `index` (over train and val) of the dataset `cfg` describes.";);
 
-/// A synthetic pose split. Labels are in memory, images are drawn on demand.
-#[derive(Clone, Debug)]
-pub struct SyntheticPoseDataset {
-    cfg: StickConfig,
-    start: usize,
-    classes: Vec<String>,
-    layout: KeypointLayout,
-    labels: Vec<Vec<PoseLabel>>,
+crate::pub_structs! {
+    /// A synthetic pose split. Labels are in memory, images are drawn on demand.
+    #[derive(Clone, Debug)]
+    pub struct SyntheticPoseDataset { cfg: StickConfig, start: usize, classes: Vec<String>, layout: KeypointLayout, labels: Vec<Vec<PoseLabel>>, }
 }
 
 impl SyntheticPoseDataset {
-    /// The `split` part of the dataset `cfg` describes. Its only class is `person`.
-    pub fn new(cfg: StickConfig, split: Split) -> Result<Self> {
-        cfg.check()?;
-        let range = cfg.split_range(split);
-        let start = range.start;
-        let labels = range
-            .into_par_iter()
-            .map(|i| layout(&cfg, i).figures.into_iter().map(|f| f.label).collect())
-            .collect();
-        Ok(SyntheticPoseDataset {
-            cfg,
-            start,
-            classes: vec!["person".into()],
-            layout: stick_layout(),
-            labels,
-        })
-    }
+    crate::short_fns!(pub fn new(cfg: StickConfig, split: Split) -> Result<Self> => { cfg.check()?; let range = cfg.split_range(split); let start = range.start; let labels = range .into_par_iter() .map(|i| layout(&cfg, i).figures.into_iter().map(|f| f.label).collect()) .collect(); Ok(SyntheticPoseDataset { cfg, start, classes: vec!["person".into()], layout: stick_layout(), labels, }) } => "The `split` part of the dataset `cfg` describes. Its only class is `person`.";);
 }
 
 impl TaskDataset<PoseLabel> for SyntheticPoseDataset {
-    fn len(&self) -> usize {
-        self.labels.len()
-    }
-    fn get(&self, index: usize) -> Result<PoseSample> {
-        if index >= self.len() {
-            return Err(DataError::OutOfRange { index, len: self.len() });
-        }
-        generate_pose(&self.cfg, self.start + index)
-    }
-    fn labels(&self, index: usize) -> &[PoseLabel] {
-        &self.labels[index]
-    }
-    fn class_names(&self) -> &[String] {
-        &self.classes
-    }
-    fn layout(&self) -> &KeypointLayout {
-        &self.layout
+    crate::short_fns! {
+        fn len(&self) -> usize => self.labels.len();
+        fn get(&self, index: usize) -> Result<PoseSample> => { if index >= self.len() { return Err(DataError::OutOfRange { index, len: self.len() }); } generate_pose(&self.cfg, self.start + index) };
+        fn labels(&self, index: usize) -> &[PoseLabel] => &self.labels[index];
+        fn class_names(&self) -> &[String] => &self.classes;
+        fn layout(&self) -> &KeypointLayout => &self.layout;
     }
 }
 
@@ -306,22 +250,9 @@ mod tests {
     use crate::dataset::pose::open_pose;
     use folo_test_support::TestDir;
 
-    fn config() -> StickConfig {
-        StickConfig { images: 12, imgsz: 128, seed: 4, hidden_fraction: 0.5, ..StickConfig::default() }
-    }
-
-    #[test]
-    fn the_layout_swaps_every_left_and_right_pair() {
-        let layout = stick_layout();
-        layout.check().unwrap();
-        for (k, &m) in layout.flip_idx.as_ref().unwrap().iter().enumerate() {
-            let mirrored = match STICK_KEYPOINTS[k].split_once('_') {
-                Some(("left", part)) => format!("right_{part}"),
-                Some(("right", part)) => format!("left_{part}"),
-                _ => STICK_KEYPOINTS[k].to_string(),
-            };
-            assert_eq!(STICK_KEYPOINTS[m], mirrored);
-        }
+    crate::short_fns! {
+        fn config() -> StickConfig => { StickConfig { images: 12, imgsz: 128, seed: 4, hidden_fraction: 0.5, ..StickConfig::default() } };
+        #[test] fn the_layout_swaps_every_left_and_right_pair() => { let layout = stick_layout(); layout.check().unwrap(); for (k, &m) in layout.flip_idx.as_ref().unwrap().iter().enumerate() { let mirrored = match STICK_KEYPOINTS[k].split_once('_') { Some(("left", part)) => format!("right_{part}"), Some(("right", part)) => format!("left_{part}"), _ => STICK_KEYPOINTS[k].to_string(), }; assert_eq!(STICK_KEYPOINTS[m], mirrored); } };
     }
 
     #[test]

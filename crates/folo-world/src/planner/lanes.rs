@@ -13,34 +13,11 @@ use crate::batched_rollout::{BatchedNoiseMode, BatchedRolloutEngine};
 use crate::error::Result;
 use crate::model::WorldModel;
 
-/// Whether a search may step fewer lanes than the engine's batch size. Custom scorers see whole batches, and
-/// independent noise gives every lane its own state.
-pub(super) fn can_pack<W: WorldModel>(engine: &BatchedRolloutEngine<W>, has_scorer: bool) -> bool {
-    !has_scorer && engine.noise_mode() == BatchedNoiseMode::Shared && engine.model().supports_variable_batch()
-}
-
-/// Lanes to run for `used` states. A GPU records a plan per width and keeps its buffers, so use few widths there.
-/// The widths of all these plans add up to less than three times the batch size.
-pub(super) fn lane_width(used: usize, batch: usize, gpu: bool) -> usize {
-    if gpu { used.next_power_of_two().min(batch) } else { used }
-}
-
-fn in_order(lanes: &[usize]) -> bool {
-    lanes.iter().enumerate().all(|(i, &lane)| i == lane)
-}
-
-/// Move the states in lanes `parents` to the first lanes and repeat the first one up to the width to run.
-pub(super) fn pack_lanes<W: WorldModel>(
-    engine: &mut BatchedRolloutEngine<W>,
-    mut parents: Vec<usize>,
-) -> Result<()> {
-    let gpu = engine.state().context.device().is_gpu();
-    let width = lane_width(parents.len(), engine.batch_size(), gpu);
-    if width == engine.state().batch_size && in_order(&parents) {
-        return Ok(());
-    }
-    parents.resize(width, parents[0]);
-    engine.gather_lanes(&parents)
+crate::short_fns! {
+    pub(super) fn can_pack<W: WorldModel>(engine: &BatchedRolloutEngine<W>, has_scorer: bool) -> bool => !has_scorer && engine.noise_mode() == BatchedNoiseMode::Shared && engine.model().supports_variable_batch() => "Whether a search may step fewer lanes than the engine's batch size. Custom scorers see whole batches, and\nindependent noise gives every lane its own state.";
+    pub(super) fn lane_width(used: usize, batch: usize, gpu: bool) -> usize => { if gpu { used.next_power_of_two().min(batch) } else { used } } => "Lanes to run for `used` states. A GPU records a plan per width and keeps its buffers, so use few widths there.\nThe widths of all these plans add up to less than three times the batch size.";
+    fn in_order(lanes: &[usize]) -> bool => lanes.iter().enumerate().all(|(i, &lane)| i == lane);
+    pub(super) fn pack_lanes<W: WorldModel>( engine: &mut BatchedRolloutEngine<W>, mut parents: Vec<usize>, ) -> Result<()> => { let gpu = engine.state().context.device().is_gpu(); let width = lane_width(parents.len(), engine.batch_size(), gpu); if width == engine.state().batch_size && in_order(&parents) { return Ok(()); } parents.resize(width, parents[0]); engine.gather_lanes(&parents) } => "Move the states in lanes `parents` to the first lanes and repeat the first one up to the width to run.";
 }
 
 /// Give trajectories that agree up to and including step `h` one lane, and move the engine's states there.
@@ -75,33 +52,11 @@ pub(super) fn pack_step<W: WorldModel>(
     pack_lanes(engine, parents)
 }
 
-/// Return to the full width with trajectory `i` in lane `i` and the first one in all spare lanes.
-pub(super) fn unpack_lanes<W: WorldModel>(
-    engine: &mut BatchedRolloutEngine<W>,
-    mut lanes: Vec<usize>,
-) -> Result<()> {
-    let batch = engine.batch_size();
-    if engine.state().batch_size == batch && in_order(&lanes) {
-        return Ok(());
-    }
-    lanes.resize(batch, lanes[0]);
-    engine.gather_lanes(&lanes)
-}
+crate::short_fns!(pub(super) fn unpack_lanes<W: WorldModel>( engine: &mut BatchedRolloutEngine<W>, mut lanes: Vec<usize>, ) -> Result<()> => { let batch = engine.batch_size(); if engine.state().batch_size == batch && in_order(&lanes) { return Ok(()); } lanes.resize(batch, lanes[0]); engine.gather_lanes(&lanes) } => "Return to the full width with trajectory `i` in lane `i` and the first one in all spare lanes.";);
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn gpu_widths_hold_every_state_in_few_plans() {
-        for batch in 1..=100 {
-            let mut widths: Vec<_> = (1..=batch).map(|used| lane_width(used, batch, true)).collect();
-            for (used, &width) in (1..).zip(&widths) {
-                assert_eq!(lane_width(used, batch, false), used);
-                assert!((used..=batch).contains(&width) && width < 2 * used, "{used} of {batch}: {width}");
-            }
-            widths.dedup();
-            assert!(widths.iter().sum::<usize>() < 3 * batch, "{batch}: {widths:?}");
-        }
-    }
+    crate::short_fns!(#[test] fn gpu_widths_hold_every_state_in_few_plans() => { for batch in 1..=100 { let mut widths: Vec<_> = (1..=batch).map(|used| lane_width(used, batch, true)).collect(); for (used, &width) in (1..).zip(&widths) { assert_eq!(lane_width(used, batch, false), used); assert!((used..=batch).contains(&width) && width < 2 * used, "{used} of {batch}: {width}"); } widths.dedup(); assert!(widths.iter().sum::<usize>() < 3 * batch, "{batch}: {widths:?}"); } };);
 }

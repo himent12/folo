@@ -34,23 +34,16 @@ use rows::Rows;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// A JPEG file whose size is known and whose pixels are decoded when they are asked for.
-pub(crate) struct Deferred {
-    bytes: Vec<u8>,
-    frame: Frame,
-    path: PathBuf,
-    /// The notes of its dataset, and which image of that it is.
-    notes: Option<(Arc<RowStarts>, usize)>,
+crate::pub_structs! {
+    /// A JPEG file whose size is known and whose pixels are decoded when they are asked for.
+    pub(crate) struct Deferred {
+        bytes: Vec<u8>, frame: Frame, path: PathBuf,
+        notes: Option<(Arc<RowStarts>, usize)> => "The notes of its dataset, and which image of that it is.",
+    }
 }
 
 impl Deferred {
-    /// Takes the file `bytes` read from `path`, or gives them back when they must be decoded to know that they can be.
-    pub(crate) fn new(bytes: Vec<u8>, path: &Path) -> std::result::Result<Self, Vec<u8>> {
-        match Frame::parse(&bytes) {
-            Some(frame) => Ok(Deferred { bytes, frame, path: path.to_path_buf(), notes: None }),
-            None => Err(bytes),
-        }
-    }
+    crate::short_fns!(pub(crate) fn new(bytes: Vec<u8>, path: &Path) -> std::result::Result<Self, Vec<u8>> => { match Frame::parse(&bytes) { Some(frame) => Ok(Deferred { bytes, frame, path: path.to_path_buf(), notes: None }), None => Err(bytes), } } => "Takes the file `bytes` read from `path`, or gives them back when they must be decoded to know that they can be.";);
 
     /// Uses and extends what `notes` say about this file, image `index` of its dataset.
     pub(crate) fn with_notes(mut self, notes: &Arc<RowStarts>, index: usize) -> Self {
@@ -59,45 +52,17 @@ impl Deferred {
         self
     }
 
-    /// Upright `[width, height]`.
-    pub(crate) fn size(&self) -> [u32; 2] {
-        self.frame.upright_size()
-    }
-
-    /// The upright image, of which only the pixels `[x0, y0, x1, y1)` are specified.
-    pub(crate) fn pixels(&self, region: [u32; 4]) -> Result<Image> {
-        let decode = |rows: Option<&mut Rows>| self.frame.decode_region(&self.bytes, region, rows);
-        let done = match &self.notes {
-            _ if self.frame.orientation != 1 => None,
-            Some((notes, index)) => notes.decode(*index, &self.bytes, |rows| decode(Some(rows))),
-            None => decode(None),
-        };
-        done.map_or_else(|| decode_with_path(&self.bytes, &self.path), Ok)
-    }
-
-    /// Gives the file's buffer back to this thread.
-    pub(crate) fn recycle(self) {
-        crate::buffers::recycle_file(self.bytes);
+    crate::short_fns! {
+        pub(crate) fn size(&self) -> [u32; 2] => self.frame.upright_size() => "Upright `[width, height]`.";
+        pub(crate) fn pixels(&self, region: [u32; 4]) -> Result<Image> => { let decode = |rows: Option<&mut Rows>| self.frame.decode_region(&self.bytes, region, rows); let done = match &self.notes { _ if self.frame.orientation != 1 => None, Some((notes, index)) => notes.decode(*index, &self.bytes, |rows| decode(Some(rows))), None => decode(None), }; done.map_or_else(|| decode_with_path(&self.bytes, &self.path), Ok) } => "The upright image, of which only the pixels `[x0, y0, x1, y1)` are specified.";
+        pub(crate) fn recycle(self) => { crate::buffers::recycle_file(self.bytes); } => "Gives the file's buffer back to this thread.";
     }
 }
 
-/// Whether this CPU runs the crate's own decoder. On others, every [`Frame`] is left to `image`.
-pub(crate) fn supported() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        scan::supported()
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
-}
+crate::short_fns!(pub(crate) fn supported() -> bool => { #[cfg(target_arch = "x86_64")] { scan::supported() } #[cfg(not(target_arch = "x86_64"))] { false } } => "Whether this CPU runs the crate's own decoder. On others, every [`Frame`] is left to `image`.";);
 
 impl Frame {
-    /// Decodes the whole image as stored (before EXIF orientation), or `None` when `image` has to do it.
-    pub(crate) fn decode(&self, bytes: &[u8]) -> Option<Image> {
-        self.decode_region(bytes, [0, 0, self.width, self.height], None)
-    }
+    crate::short_fns!(pub(crate) fn decode(&self, bytes: &[u8]) -> Option<Image> => self.decode_region(bytes, [0, 0, self.width, self.height], None) => "Decodes the whole image as stored (before EXIF orientation), or `None` when `image` has to do it.";);
 
     /// Decodes the whole image as stored into `data`, its `width * height * 3` RGB bytes, on up to `threads` threads of
     /// rayon's pool. Every byte is written, whatever was in it. `None` when `image` has to decode this file; `data`

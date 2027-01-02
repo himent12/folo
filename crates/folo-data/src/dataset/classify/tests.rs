@@ -4,9 +4,7 @@ use crate::test_util::{assert_err_contains, write_png};
 use folo_test_support::TestDir;
 use std::sync::Arc;
 
-fn put(dir: &TestDir, path: &str) {
-    write_png(&dir.join(path), 12, 8, [7; 3]);
-}
+crate::short_fns!(fn put(dir: &TestDir, path: &str) => { write_png(&dir.join(path), 12, 8, [7; 3]); };);
 
 #[test]
 fn image_folder_classes_splits_and_synthetic_roundtrip() {

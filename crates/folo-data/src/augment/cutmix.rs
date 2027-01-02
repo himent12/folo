@@ -11,24 +11,10 @@ use crate::simd::assert_image_data;
 /// Rectangles drawn for one cut, to find one that hides little.
 const CANDIDATES: usize = 3;
 
-fn area([x0, y0, x1, y1]: [f32; 4]) -> f32 {
-    (x1 - x0).max(0.0) * (y1 - y0).max(0.0)
-}
-
-fn intersect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
-    [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]
-}
-
-/// A rectangle around a random point, of the image's shape and a uniformly random share of its area, less what lies
-/// outside the image.
-fn random_rect(w: u32, h: u32, rng: &mut Rng) -> [u32; 4] {
-    let side = rng.uniform(0.0, 1.0).sqrt();
-    let mut span = |n: u32| {
-        let (half, centre) = (side * n as f32 / 2.0, rng.uniform(0.0, n as f32));
-        [(centre - half).max(0.0).round() as u32, ((centre + half).round() as u32).min(n)]
-    };
-    let ([x0, x1], [y0, y1]) = (span(w), span(h));
-    [x0, y0, x1, y1]
+crate::short_fns! {
+    fn area([x0, y0, x1, y1]: [f32; 4]) -> f32 => (x1 - x0).max(0.0) * (y1 - y0).max(0.0);
+    fn intersect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] => [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])];
+    fn random_rect(w: u32, h: u32, rng: &mut Rng) -> [u32; 4] => { let side = rng.uniform(0.0, 1.0).sqrt(); let mut span = |n: u32| { let (half, centre) = (side * n as f32 / 2.0, rng.uniform(0.0, n as f32)); [(centre - half).max(0.0).round() as u32, ((centre + half).round() as u32).min(n)] }; let ([x0, x1], [y0, y1]) = (span(w), span(h)); [x0, y0, x1, y1] } => "A rectangle around a random point, of the image's shape and a uniformly random share of its area, less what lies\noutside the image.";
 }
 
 /// What is left to see of box `b` under `rect`: the smallest box around it and its area.

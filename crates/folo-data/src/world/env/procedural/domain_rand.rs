@@ -53,21 +53,13 @@ impl ProceduralDomainRandConfig {
     }
 }
 
-/// Realized per-episode randomized spec and optional lighting/white-balance LUT.
-#[derive(Clone)]
-pub(crate) struct EpisodeDomainRand {
-    pub(crate) spec: ProceduralEnvSpec,
-    pub(crate) lighting_lut: Option<[[u8; 256]; 3]>,
+crate::pub_structs! {
+    /// Realized per-episode randomized spec and optional lighting/white-balance LUT.
+    #[derive(Clone)]
+    pub(crate) struct EpisodeDomainRand { pub(crate) spec: ProceduralEnvSpec, pub(crate) lighting_lut: Option<[[u8; 256]; 3]>, }
 }
 
-#[inline]
-fn jitter_rgb(rgb: [u8; 3], amp: u8, rng: &mut SmRng) -> [u8; 3] {
-    if amp == 0 {
-        return rgb;
-    }
-    let (span, amp_i) = ((amp as usize) * 2 + 1, amp as i32);
-    rgb.map(|c| (c as i32 + rng.below(span) as i32 - amp_i).clamp(0, 255) as u8)
-}
+crate::short_fns!(#[inline] fn jitter_rgb(rgb: [u8; 3], amp: u8, rng: &mut SmRng) -> [u8; 3] => { if amp == 0 { return rgb; } let (span, amp_i) = ((amp as usize) * 2 + 1, amp as i32); rgb.map(|c| (c as i32 + rng.below(span) as i32 - amp_i).clamp(0, 255) as u8) };);
 
 /// Deterministically derives an [`EpisodeDomainRand`] for `seed` from `base` and `cfg`.
 pub(crate) fn sample_episode_rand(

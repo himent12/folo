@@ -19,18 +19,10 @@ const MIN_BYTES: usize = 4 * PIECE;
 /// Nested deeper than this, a value might exceed the nesting limit of a parse from the beginning, which starts lower.
 const MAX_NESTING: usize = 64;
 
-/// [`Sections`] of a large file; `None` when it is small, unusual or broken.
-pub(super) fn sections(text: &str, read_full: bool) -> Option<Sections> {
-    worthwhile(text).then(|| sections_in(text, read_full, PIECE)).flatten()
-}
-
-/// [`gt::File`] of a large file; `None` when it is small, unusual or broken.
-pub(super) fn ground_truth(text: &str) -> Option<gt::File> {
-    worthwhile(text).then(|| ground_truth_in(text, PIECE)).flatten()
-}
-
-fn worthwhile(text: &str) -> bool {
-    text.len() >= MIN_BYTES && !crate::par::is_serial() && rayon::current_num_threads() > 1
+crate::short_fns! {
+    pub(super) fn sections(text: &str, read_full: bool) -> Option<Sections> => worthwhile(text).then(|| sections_in(text, read_full, PIECE)).flatten() => "[`Sections`] of a large file; `None` when it is small, unusual or broken.";
+    pub(super) fn ground_truth(text: &str) -> Option<gt::File> => worthwhile(text).then(|| ground_truth_in(text, PIECE)).flatten() => "[`gt::File`] of a large file; `None` when it is small, unusual or broken.";
+    fn worthwhile(text: &str) -> bool => text.len() >= MIN_BYTES && !crate::par::is_serial() && rayon::current_num_threads() > 1;
 }
 
 fn sections_in(text: &str, read_full: bool, piece: usize) -> Option<Sections> {
@@ -94,53 +86,13 @@ fn ground_truth_in(text: &str, piece: usize) -> Option<gt::File> {
     })
 }
 
-/// Whether `slot` was already filled, and where the value ended.
-fn store<T>(slot: &mut Option<T>, (v, end): (T, usize)) -> (bool, usize) {
-    (slot.replace(v).is_some(), end)
-}
-
-fn is_deep(v: &Value, depth: usize) -> bool {
-    depth > MAX_NESTING
-        || match v {
-            Value::Array(a) => a.iter().any(|v| is_deep(v, depth + 1)),
-            Value::Object(o) => o.values().any(|v| is_deep(v, depth + 1)),
-            _ => false,
-        }
-}
-
-/// [`is_deep`] for the text of a valid value. A parsed one has lost what a repeated key replaced, which the whole parse
-/// reads all the same.
-fn is_deep_text(json: &str) -> bool {
-    let (mut depth, mut in_string, mut escaped) = (0usize, false, false);
-    json.bytes().any(|b| {
-        match b {
-            _ if escaped => escaped = false,
-            b'\\' => escaped = true,
-            b'"' => in_string = !in_string,
-            b'[' | b'{' if !in_string => depth += 1,
-            b']' | b'}' if !in_string => depth -= 1,
-            _ => {}
-        }
-        depth > MAX_NESTING
-    })
-}
-
-fn skip_ws(text: &str, mut at: usize) -> usize {
-    while matches!(text.as_bytes().get(at), Some(b' ' | b'\n' | b'\t' | b'\r')) {
-        at += 1;
-    }
-    at
-}
-
-/// The value that starts at `at`, and where it ends.
-fn value<'a, T: Deserialize<'a>>(text: &'a str, at: usize) -> Option<(T, usize)> {
-    let mut de = serde_json::Deserializer::from_str(text.get(at..)?);
-    let v = T::deserialize(&mut de).ok()?;
-    Some((v, at + de.into_iter::<IgnoredAny>().byte_offset()))
-}
-
-fn skip(text: &str, at: usize) -> Option<usize> {
-    value::<IgnoredAny>(text, at).map(|(_, end)| end)
+crate::short_fns! {
+    fn store<T>(slot: &mut Option<T>, (v, end): (T, usize)) -> (bool, usize) => (slot.replace(v).is_some(), end) => "Whether `slot` was already filled, and where the value ended.";
+    fn is_deep(v: &Value, depth: usize) -> bool => { depth > MAX_NESTING || match v { Value::Array(a) => a.iter().any(|v| is_deep(v, depth + 1)), Value::Object(o) => o.values().any(|v| is_deep(v, depth + 1)), _ => false, } };
+    fn is_deep_text(json: &str) -> bool => { let (mut depth, mut in_string, mut escaped) = (0usize, false, false); json.bytes().any(|b| { match b { _ if escaped => escaped = false, b'\\' => escaped = true, b'"' => in_string = !in_string, b'[' | b'{' if !in_string => depth += 1, b']' | b'}' if !in_string => depth -= 1, _ => {} } depth > MAX_NESTING }) } => "[`is_deep`] for the text of a valid value. A parsed one has lost what a repeated key replaced, which the whole parse\nreads all the same.";
+    fn skip_ws(text: &str, mut at: usize) -> usize => { while matches!(text.as_bytes().get(at), Some(b' ' | b'\n' | b'\t' | b'\r')) { at += 1; } at };
+    fn value<'a, T: Deserialize<'a>>(text: &'a str, at: usize) -> Option<(T, usize)> => { let mut de = serde_json::Deserializer::from_str(text.get(at..)?); let v = T::deserialize(&mut de).ok()?; Some((v, at + de.into_iter::<IgnoredAny>().byte_offset())) } => "The value that starts at `at`, and where it ends.";
+    fn skip(text: &str, at: usize) -> Option<usize> => value::<IgnoredAny>(text, at).map(|(_, end)| end);
 }
 
 /// Calls `member(key, start of value)`, which returns the value's end, for the members of the object `text` holds.
@@ -169,11 +121,8 @@ fn members(text: &str, mut member: impl FnMut(&str, usize) -> Option<usize>) -> 
     }
 }
 
-enum End {
-    /// At the limit, which is the start of an element.
-    Limit,
-    /// After the array's `]`.
-    Closed(usize),
+crate::pub_enums! {
+    enum End { Limit => "At the limit, which is the start of an element.", Closed(usize) => "After the array's `]`.", }
 }
 
 /// The elements of an array from the one that starts at `at` up to `limit`, or to the array's end.
@@ -245,13 +194,7 @@ fn array<'a, T: Deserialize<'a> + Send>(
     }
 }
 
-/// The object that starts at `at` up to and including its first `:`. Its neighbours usually start the same way.
-fn first_key(text: &str, at: usize) -> Option<&[u8]> {
-    let head = &text.as_bytes()[at..text.len().min(at + 256)];
-    let quote = skip_ws(text, at + 1) - at;
-    let colon = head.iter().position(|&b| b == b':')?;
-    (head[0] == b'{' && head.get(quote) == Some(&b'"')).then_some(&head[..=colon])
-}
+crate::short_fns!(fn first_key(text: &str, at: usize) -> Option<&[u8]> => { let head = &text.as_bytes()[at..text.len().min(at + 256)]; let quote = skip_ws(text, at + 1) - at; let colon = head.iter().position(|&b| b == b':')?; (head[0] == b'{' && head.get(quote) == Some(&b'"')).then_some(&head[..=colon]) } => "The object that starts at `at` up to and including its first `:`. Its neighbours usually start the same way.";);
 
 /// Where an element that starts with `first` follows another object, in the `window` bytes from `from`.
 fn cut(text: &str, from: usize, window: usize, first: &[u8]) -> Option<usize> {

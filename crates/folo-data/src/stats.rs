@@ -25,21 +25,10 @@ crate::data_structs! {
 }
 
 impl Histogram {
-    /// An empty histogram over `edges` (at least two).
-    pub fn new(edges: &[f64]) -> Self {
-        assert!(edges.len() >= 2, "a histogram needs at least two edges");
-        Histogram { edges: edges.to_vec(), counts: vec![0; edges.len() - 1] }
-    }
-
-    /// Counts one value.
-    pub fn add(&mut self, v: f64) {
-        let i = self.edges[1..self.counts.len()].partition_point(|&e| e <= v);
-        self.counts[i] += 1;
-    }
-
-    /// Total count.
-    pub fn total(&self) -> u64 {
-        self.counts.iter().sum()
+    crate::short_fns! {
+        pub fn new(edges: &[f64]) -> Self => { assert!(edges.len() >= 2, "a histogram needs at least two edges"); Histogram { edges: edges.to_vec(), counts: vec![0; edges.len() - 1] } } => "An empty histogram over `edges` (at least two).";
+        pub fn add(&mut self, v: f64) => { let i = self.edges[1..self.counts.len()].partition_point(|&e| e <= v); self.counts[i] += 1; } => "Counts one value.";
+        pub fn total(&self) -> u64 => self.counts.iter().sum() => "Total count.";
     }
 }
 

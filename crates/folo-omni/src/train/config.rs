@@ -17,9 +17,7 @@ use crate::error::{
 use crate::model::FoloOmniModel;
 use crate::objective::{OmniLossValues, OmniObjectiveConfig};
 
-const fn default_one_usize() -> usize {
-    1
-}
+crate::short_fns!(const fn default_one_usize() -> usize => 1;);
 
 folo_data::data_enums! {
     /// Criterion used to select `weights/best.folo` during [`super::OmniTrainer`] validation.
@@ -46,24 +44,9 @@ folo_data::data_enums! {
 }
 
 impl OmniBestMetric {
-    /// Balanced joint checkpoint selection (`psnr_weight = 1.0, map50_weight = 20.0`), valuing
-    /// `+0.05` `mAP@50` equally to `+1.0 dB` 1-step rollout PSNR.
-    pub const fn joint_balanced() -> Self {
-        Self::JointComposite { psnr_weight: 1.0, map50_weight: 20.0 }
-    }
-
-    /// Validate that composite weights are finite, non-negative, and not both zero.
-    pub fn validate(&self) -> Result<()> {
-        if let Self::JointComposite { psnr_weight, map50_weight } = *self {
-            for (n, v) in [("psnr_weight", psnr_weight), ("map50_weight", map50_weight)] {
-                check_nonneg_f32("OmniBestMetric::JointComposite", n, v)?;
-            }
-            ensure_omni!(
-                psnr_weight + map50_weight > 0.0,
-                "OmniBestMetric::JointComposite: psnr_weight + map50_weight must be > 0.0"
-            );
-        }
-        Ok(())
+    crate::short_fns! {
+        pub const fn joint_balanced() -> Self => { Self::JointComposite { psnr_weight: 1.0, map50_weight: 20.0 } } => "Balanced joint checkpoint selection (`psnr_weight = 1.0, map50_weight = 20.0`), valuing\n`+0.05` `mAP@50` equally to `+1.0 dB` 1-step rollout PSNR.";
+        pub fn validate(&self) -> Result<()> => { if let Self::JointComposite { psnr_weight, map50_weight } = *self { for (n, v) in [("psnr_weight", psnr_weight), ("map50_weight", map50_weight)] { check_nonneg_f32("OmniBestMetric::JointComposite", n, v)?; } ensure_omni!( psnr_weight + map50_weight > 0.0, "OmniBestMetric::JointComposite: psnr_weight + map50_weight must be > 0.0" ); } Ok(()) } => "Validate that composite weights are finite, non-negative, and not both zero.";
     }
 }
 
@@ -241,23 +224,9 @@ impl OmniTrainConfig {
         Ok(())
     }
 
-    /// Compute the discrete linear warmup step count for `steps_per_epoch`.
-    pub fn warmup_iters(&self, steps_per_epoch: u64) -> u64 {
-        let total = (self.epochs as u64).saturating_mul(steps_per_epoch.max(1));
-        let raw = ((self.warmup_epochs as f64) * (steps_per_epoch.max(1) as f64)).round() as u64;
-        raw.min(total)
-    }
-
-    /// Build the WSD [`LrSchedule`] for `steps_per_epoch` optimizer steps per epoch.
-    pub fn build_schedule(&self, steps_per_epoch: u64) -> Result<LrSchedule> {
-        Ok(folo_world::train::build_wsd_schedule(
-            self.epochs,
-            steps_per_epoch,
-            self.lr_min_ratio,
-            self.warmup_iters(steps_per_epoch),
-            self.wsd_decay_fraction,
-            self.wsd_tail,
-        )?)
+    crate::short_fns! {
+        pub fn warmup_iters(&self, steps_per_epoch: u64) -> u64 => { let total = (self.epochs as u64).saturating_mul(steps_per_epoch.max(1)); let raw = ((self.warmup_epochs as f64) * (steps_per_epoch.max(1) as f64)).round() as u64; raw.min(total) } => "Compute the discrete linear warmup step count for `steps_per_epoch`.";
+        pub fn build_schedule(&self, steps_per_epoch: u64) -> Result<LrSchedule> => Ok(folo_world::train::build_wsd_schedule( self.epochs, steps_per_epoch, self.lr_min_ratio, self.warmup_iters(steps_per_epoch), self.wsd_decay_fraction, self.wsd_tail, )?) => "Build the WSD [`LrSchedule`] for `steps_per_epoch` optimizer steps per epoch.";
     }
 
     /// Build the configured optimizer (`AdamW` or `MuSgd`) over [`StandardGroups::from_module`],
@@ -347,10 +316,7 @@ folo_data::data_structs! {
     }
 }
 
-/// True if `aug` enables any pixel-space or horizontal flip augmentation.
-pub(super) fn is_augment_active(aug: &SequenceAugmentConfig) -> bool {
-    aug.is_active()
-}
+crate::short_fns!(pub(super) fn is_augment_active(aug: &SequenceAugmentConfig) -> bool => aug.is_active() => "True if `aug` enables any pixel-space or horizontal flip augmentation.";);
 
 fn validate_augment_for_action(aug: &SequenceAugmentConfig, action: &WorldActionConfig) -> Result<()> {
     aug.validate_params().map_err(|e| crate::OmniError::Invalid(e.to_string()))?;
@@ -381,17 +347,7 @@ fn validate_augment_for_action(aug: &SequenceAugmentConfig, action: &WorldAction
     Ok(())
 }
 
-pub(super) fn validate_dataset_action_compat(
-    model_act: &WorldActionConfig,
-    ds_space: &ActionSpace,
-) -> Result<()> {
-    let ds_act = WorldActionConfig::from_action_space(ds_space)?;
-    ensure_omni!(
-        model_act == &ds_act,
-        "model action config {model_act:?} does not match dataset action space {ds_act:?}"
-    );
-    Ok(())
-}
+crate::short_fns!(pub(super) fn validate_dataset_action_compat( model_act: &WorldActionConfig, ds_space: &ActionSpace, ) -> Result<()> => { let ds_act = WorldActionConfig::from_action_space(ds_space)?; ensure_omni!( model_act == &ds_act, "model action config {model_act:?} does not match dataset action space {ds_act:?}" ); Ok(()) };);
 
 pub(super) fn validate_resume_config_compat(saved: &OmniTrainConfig, cur: &OmniTrainConfig) -> Result<()> {
     let opt_key = |c: &OmniTrainConfig| {

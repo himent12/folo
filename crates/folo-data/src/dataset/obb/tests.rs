@@ -9,29 +9,11 @@ use folo_test_support::TestDir;
 use std::f32::consts::{FRAC_PI_2, PI};
 use std::sync::Arc;
 
-fn random_box(rng: &mut Rng) -> ObbBox {
-    ObbBox::new(
-        rng.uniform(50.0, 400.0),
-        rng.uniform(50.0, 400.0),
-        rng.uniform(4.0, 120.0),
-        rng.uniform(4.0, 120.0),
-        rng.uniform(-7.0, 7.0),
-    )
-}
-
-fn corner_gap(a: &ObbBox, b: &ObbBox) -> f64 {
-    let (a, b) = (a.corners_f64(), b.corners_f64());
-    let near = |p: [f64; 2]| b.iter().map(|q| (p[0] - q[0]).hypot(p[1] - q[1])).fold(f64::MAX, f64::min);
-    a.into_iter().map(near).fold(0.0, f64::max)
-}
-
-#[track_caller]
-fn assert_same_rect(a: &ObbBox, b: &ObbBox, tol: f64) {
-    assert!(corner_gap(a, b) < tol && corner_gap(b, a) < tol, "{a:?} vs {b:?}: {}", corner_gap(a, b));
-}
-
-fn overlap(a: &ObbBox, b: &ObbBox) -> f64 {
-    quad_intersection_area(&a.corners_f64(), &b.corners_f64())
+crate::short_fns! {
+    fn random_box(rng: &mut Rng) -> ObbBox => ObbBox::new( rng.uniform(50.0, 400.0), rng.uniform(50.0, 400.0), rng.uniform(4.0, 120.0), rng.uniform(4.0, 120.0), rng.uniform(-7.0, 7.0), );
+    fn corner_gap(a: &ObbBox, b: &ObbBox) -> f64 => { let (a, b) = (a.corners_f64(), b.corners_f64()); let near = |p: [f64; 2]| b.iter().map(|q| (p[0] - q[0]).hypot(p[1] - q[1])).fold(f64::MAX, f64::min); a.into_iter().map(near).fold(0.0, f64::max) };
+    #[track_caller] fn assert_same_rect(a: &ObbBox, b: &ObbBox, tol: f64) => { assert!(corner_gap(a, b) < tol && corner_gap(b, a) < tol, "{a:?} vs {b:?}: {}", corner_gap(a, b)); };
+    fn overlap(a: &ObbBox, b: &ObbBox) -> f64 => quad_intersection_area(&a.corners_f64(), &b.corners_f64());
 }
 
 #[test]
@@ -262,27 +244,14 @@ fn labels_io_synthetic_and_validation() {
 
 struct WhiteBars(Vec<ObbSample>);
 impl ObbSource for WhiteBars {
-    fn len(&self) -> usize {
-        self.0.len()
-    }
-    fn get(&self, index: usize) -> Result<ObbSample> {
-        Ok(self.0[index].clone())
-    }
-    fn class_names(&self) -> &[String] {
-        &[]
+    crate::short_fns! {
+        fn len(&self) -> usize => self.0.len();
+        fn get(&self, index: usize) -> Result<ObbSample> => Ok(self.0[index].clone());
+        fn class_names(&self) -> &[String] => &[];
     }
 }
 
-fn bar_sample(w: u32, h: u32, bbox: ObbBox) -> ObbSample {
-    let (mut image, (s, c)) = (Image::new(w, h, [0; 3]), bbox.angle.sin_cos());
-    for (i, px) in image.data.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-        let (dx, dy) = ((i % w as usize) as f32 + 0.5 - bbox.cx, (i / w as usize) as f32 + 0.5 - bbox.cy);
-        if (dx * c + dy * s).abs() <= bbox.w * 0.5 && (dy * c - dx * s).abs() <= bbox.h * 0.5 {
-            px.fill(255);
-        }
-    }
-    ObbSample { image, boxes: vec![ObbTarget { class: 0, bbox: bbox.canonical() }] }
-}
+crate::short_fns!(fn bar_sample(w: u32, h: u32, bbox: ObbBox) -> ObbSample => { let (mut image, (s, c)) = (Image::new(w, h, [0; 3]), bbox.angle.sin_cos()); for (i, px) in image.data.as_chunks_mut::<3>().0.iter_mut().enumerate() { let (dx, dy) = ((i % w as usize) as f32 + 0.5 - bbox.cx, (i / w as usize) as f32 + 0.5 - bbox.cy); if (dx * c + dy * s).abs() <= bbox.w * 0.5 && (dy * c - dx * s).abs() <= bbox.h * 0.5 { px.fill(255); } } ObbSample { image, boxes: vec![ObbTarget { class: 0, bbox: bbox.canonical() }] } };);
 
 #[test]
 fn loader_augment_mosaic_clipping_epochs_and_validation() {

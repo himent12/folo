@@ -20,48 +20,28 @@ use super::lanes::{can_pack, pack_lanes, unpack_lanes};
 use super::scoring::{BranchScorer, RolloutScores, TrajectoryAccumulator, pad_actions_to_batch};
 use super::{PlanResult, PlannerConfig, midpoint_action, midpoint_f32};
 
-/// Persisted warm-start nominal action sequence for continuous beam search.
-#[doc(hidden)]
-#[derive(Debug, Clone)]
-pub struct BeamWarmStart {
-    /// Planned nominal action sequence shifted across receding-horizon steps.
-    pub nominal: Vec<Action>,
+crate::pub_structs! {
+    /// Persisted warm-start nominal action sequence for continuous beam search.
+    #[doc(hidden)] #[derive(Debug, Clone)]
+    pub struct BeamWarmStart { pub nominal: Vec<Action> => "Planned nominal action sequence shifted across receding-horizon steps.", }
 }
 
 impl BeamWarmStart {
-    /// Shift the nominal sequence left by one step and fill the tail with the midpoint action.
-    pub fn shift(&mut self, action_space: &ActionSpace) {
-        if self.nominal.is_empty() {
-            return;
-        }
-        self.nominal.rotate_left(1);
-        if let Some(last) = self.nominal.last_mut() {
-            *last = midpoint_action(action_space);
-        }
+    crate::short_fns!(pub fn shift(&mut self, action_space: &ActionSpace) => { if self.nominal.is_empty() { return; } self.nominal.rotate_left(1); if let Some(last) = self.nominal.last_mut() { *last = midpoint_action(action_space); } } => "Shift the nominal sequence left by one step and fill the tail with the midpoint action.";);
+}
+
+crate::pub_structs! {
+    /// Active beam entry parameterised by per-mode state (`usize` slot in-place, `RolloutState` chunked).
+    #[doc(hidden)] #[derive(Clone)]
+    pub struct Beam<S> {
+        pub extra: S => "Per-mode beam payload (slot index for in-place search, or saved rollout state when chunked).",
+        pub actions: Vec<Action> => "Action sequence taken along this beam so far.",
+        pub ret: f64 => "Cumulative discounted return of this beam.",
+        pub surv: f64 => "Cumulative survival probability `prod_t (1 - done_prob_t)` along this beam.",
     }
 }
 
-/// Active beam entry parameterised by per-mode state (`usize` slot in-place, `RolloutState` chunked).
-#[doc(hidden)]
-#[derive(Clone)]
-pub struct Beam<S> {
-    /// Per-mode beam payload (slot index for in-place search, or saved rollout state when chunked).
-    pub extra: S,
-    /// Action sequence taken along this beam so far.
-    pub actions: Vec<Action>,
-    /// Cumulative discounted return of this beam.
-    pub ret: f64,
-    /// Cumulative survival probability `prod_t (1 - done_prob_t)` along this beam.
-    pub surv: f64,
-}
-
-/// Number of child actions expanded per surviving beam at each horizon step.
-pub fn branch_factor(action_space: &ActionSpace, config: &PlannerConfig) -> usize {
-    match action_space {
-        ActionSpace::Discrete { names } => names.len(),
-        ActionSpace::Continuous { .. } => config.continuous_branch_factor,
-    }
-}
+crate::short_fns!(pub fn branch_factor(action_space: &ActionSpace, config: &PlannerConfig) -> usize => { match action_space { ActionSpace::Discrete { names } => names.len(), ActionSpace::Continuous { .. } => config.continuous_branch_factor, } } => "Number of child actions expanded per surviving beam at each horizon step.";);
 
 /// Run batched Beam Search over `config.horizon` macro-steps.
 ///
@@ -132,17 +112,9 @@ pub fn expand_for_beam(
     })
 }
 
-#[inline]
-fn cmp_candidate(ret_a: f64, idx_a: usize, ret_b: f64, idx_b: usize) -> Ordering {
-    cmp_desc_f64(ret_a, ret_b).then_with(|| idx_a.cmp(&idx_b))
-}
-
-/// Return indices `0..returns.len()` sorted by descending return with ascending-index tie-breaking.
-#[doc(hidden)]
-pub fn sorted_indices_desc(returns: &[f64]) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..returns.len()).collect();
-    order.sort_by(|&a, &b| cmp_candidate(returns[a], a, returns[b], b));
-    order
+crate::short_fns! {
+    #[inline] fn cmp_candidate(ret_a: f64, idx_a: usize, ret_b: f64, idx_b: usize) -> Ordering => cmp_desc_f64(ret_a, ret_b).then_with(|| idx_a.cmp(&idx_b));
+    #[doc(hidden)] pub fn sorted_indices_desc(returns: &[f64]) -> Vec<usize> => { let mut order: Vec<usize> = (0..returns.len()).collect(); order.sort_by(|&a, &b| cmp_candidate(returns[a], a, returns[b], b)); order } => "Return indices `0..returns.len()` sorted by descending return with ascending-index tie-breaking.";
 }
 
 /// Build gather indices (for `h > 0`) and expanded candidate buffers for one in-place beam step.
@@ -386,18 +358,7 @@ fn plan_beam_chunked<'a, W: WorldModel>(
     finalize_beam_result(&best.actions, best.ret, best.surv, branches_evaluated, imagined_steps)
 }
 
-fn finalize_beam_result(
-    actions: &[Action],
-    ret: f64,
-    surv: f64,
-    branches_evaluated: usize,
-    imagined_steps: usize,
-) -> Result<(PlanResult, BeamWarmStart)> {
-    let best_seq = actions.to_vec();
-    let result =
-        finalize_plan_result(best_seq.clone(), ret, surv, branches_evaluated, imagined_steps, "BeamSearch")?;
-    Ok((result, BeamWarmStart { nominal: best_seq }))
-}
+crate::short_fns!(fn finalize_beam_result( actions: &[Action], ret: f64, surv: f64, branches_evaluated: usize, imagined_steps: usize, ) -> Result<(PlanResult, BeamWarmStart)> => { let best_seq = actions.to_vec(); let result = finalize_plan_result(best_seq.clone(), ret, surv, branches_evaluated, imagined_steps, "BeamSearch")?; Ok((result, BeamWarmStart { nominal: best_seq })) };);
 
 /// Expand a validated beam parent in deterministic order. The caller supplies the
 /// perturbation so World keeps its f32 arithmetic and Omni uses f64 intermediates.
@@ -439,7 +400,4 @@ pub fn expand_beam_actions(
     }
 }
 
-#[inline]
-pub(crate) fn cmp_desc_f64(a: f64, b: f64) -> Ordering {
-    b.partial_cmp(&a).unwrap_or(Ordering::Equal)
-}
+crate::short_fns!(#[inline] pub(crate) fn cmp_desc_f64(a: f64, b: f64) -> Ordering => b.partial_cmp(&a).unwrap_or(Ordering::Equal););

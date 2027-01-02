@@ -268,121 +268,35 @@ macro_rules! define_shared_world_model {
     };
 }
 
-/// Scalar symmetric logarithm: `sign(x) * ln(1 + |x|)` (compresses multi-order reward magnitudes).
-#[inline]
-pub fn symlog_f32(x: f32) -> f32 {
-    if x == 0.0 { 0.0 } else { x.signum() * x.abs().ln_1p() }
+crate::short_fns! {
+    #[inline] pub fn symlog_f32(x: f32) -> f32 => { if x == 0.0 { 0.0 } else { x.signum() * x.abs().ln_1p() } } => "Scalar symmetric logarithm: `sign(x) * ln(1 + |x|)` (compresses multi-order reward magnitudes).";
+    #[inline] pub fn symexp_f32(y: f32) -> f32 => { if y == 0.0 { 0.0 } else { y.signum() * y.abs().exp_m1() } } => "Inverse of [`symlog_f32`]: `sign(y) * (exp(|y|) - 1)`.";
+    pub fn symlog(x: &Tensor) -> Result<Tensor> => { let abs_p1 = x.abs()?.add_scalar(1.0)?; Ok(x.sign()?.mul(&abs_p1.log()?)?) } => "Elementwise tensor symmetric logarithm: `sign(x) * ln(1 + |x|)`.";
+    pub fn symexp(y: &Tensor) -> Result<Tensor> => { let exp_m1 = y.abs()?.exp()?.sub_scalar(1.0)?; Ok(y.sign()?.mul(&exp_m1)?) } => "Elementwise inverse of [`symlog`]: `sign(y) * (exp(|y|) - 1)`.";
+    #[inline] pub(crate) fn match_dtype(t: &Tensor, target: DType) -> Result<Tensor> => { if t.dtype() == target { Ok(t.clone()) } else { Ok(t.to_dtype(target)?) } } => "Cast `t` to `target` dtype if it differs (no-op clone when already matching).";
+    #[inline] pub(crate) fn match_dtype_into(t: Tensor, target: DType) -> Result<Tensor> => { if t.dtype() == target { Ok(t) } else { Ok(t.to_dtype(target)?) } } => "Cast owned `t` to `target` dtype if it differs, moving `t` directly when matching so any\ntemporary input tensor drops immediately on cast.";
+    pub(crate) fn world_to_nn_err(e: WorldError) -> folo_nn::Error => { match e { WorldError::Core(c) => folo_nn::Error::Core(c), WorldError::Nn(n) => n, other => folo_nn::Error::Invalid(other.to_string()), } };
 }
 
-/// Inverse of [`symlog_f32`]: `sign(y) * (exp(|y|) - 1)`.
-#[inline]
-pub fn symexp_f32(y: f32) -> f32 {
-    if y == 0.0 { 0.0 } else { y.signum() * y.abs().exp_m1() }
-}
-
-/// Elementwise tensor symmetric logarithm: `sign(x) * ln(1 + |x|)`.
-pub fn symlog(x: &Tensor) -> Result<Tensor> {
-    let abs_p1 = x.abs()?.add_scalar(1.0)?;
-    Ok(x.sign()?.mul(&abs_p1.log()?)?)
-}
-
-/// Elementwise inverse of [`symlog`]: `sign(y) * (exp(|y|) - 1)`.
-pub fn symexp(y: &Tensor) -> Result<Tensor> {
-    let exp_m1 = y.abs()?.exp()?.sub_scalar(1.0)?;
-    Ok(y.sign()?.mul(&exp_m1)?)
-}
-
-/// Cast `t` to `target` dtype if it differs (no-op clone when already matching).
-#[inline]
-pub(crate) fn match_dtype(t: &Tensor, target: DType) -> Result<Tensor> {
-    if t.dtype() == target { Ok(t.clone()) } else { Ok(t.to_dtype(target)?) }
-}
-
-/// Cast owned `t` to `target` dtype if it differs, moving `t` directly when matching so any
-/// temporary input tensor drops immediately on cast.
-#[inline]
-pub(crate) fn match_dtype_into(t: Tensor, target: DType) -> Result<Tensor> {
-    if t.dtype() == target { Ok(t) } else { Ok(t.to_dtype(target)?) }
-}
-
-pub(crate) fn world_to_nn_err(e: WorldError) -> folo_nn::Error {
-    match e {
-        WorldError::Core(c) => folo_nn::Error::Core(c),
-        WorldError::Nn(n) => n,
-        other => folo_nn::Error::Invalid(other.to_string()),
-    }
-}
-
-/// Recurrent bottleneck memory cell selected by [`MemoryKind`] for [`FlowWorldModel`] and
-/// [`DiTWorldModel`].
-pub(crate) enum BottleneckMemory {
-    ConvGru(SpatialMemoryCell),
-    DeltaNet(DeltaMemoryCell),
+crate::pub_enums! {
+    #[doc = "Recurrent bottleneck memory cell selected by [`MemoryKind`] for [`FlowWorldModel`] and\n[`DiTWorldModel`]."]
+    pub(crate) enum BottleneckMemory { ConvGru(SpatialMemoryCell), DeltaNet(DeltaMemoryCell), }
 }
 
 impl BottleneckMemory {
-    pub(crate) fn new(
-        kind: MemoryKind,
-        in_channels: usize,
-        mem_channels: usize,
-        rng: &mut Rng,
-    ) -> Result<Self> {
-        match kind {
-            MemoryKind::ConvGru => Ok(Self::ConvGru(SpatialMemoryCell::new(in_channels, mem_channels, rng)?)),
-            MemoryKind::DeltaNet => Ok(Self::DeltaNet(DeltaMemoryCell::new(in_channels, mem_channels, rng)?)),
-        }
-    }
-
-    pub(crate) const fn state_shape(&self, batch: usize, h_b: usize, w_b: usize) -> [usize; 4] {
-        match self {
-            Self::ConvGru(cell) => [batch, cell.mem_channels(), h_b, w_b],
-            Self::DeltaNet(cell) => cell.state_shape(batch),
-        }
-    }
-
-    pub(crate) const fn init_dtype(&self, fallback: DType) -> DType {
-        match self {
-            Self::ConvGru(_) => fallback,
-            Self::DeltaNet(_) => DType::F32,
-        }
-    }
-
-    pub(crate) fn forward(&self, feat: &Tensor, h_prev: &Tensor) -> Result<(Tensor, Tensor)> {
-        match self {
-            Self::ConvGru(cell) => cell.forward(feat, h_prev),
-            Self::DeltaNet(cell) => cell.forward(feat, h_prev),
-        }
+    crate::short_fns! {
+        pub(crate) fn new( kind: MemoryKind, in_channels: usize, mem_channels: usize, rng: &mut Rng, ) -> Result<Self> => { match kind { MemoryKind::ConvGru => Ok(Self::ConvGru(SpatialMemoryCell::new(in_channels, mem_channels, rng)?)), MemoryKind::DeltaNet => Ok(Self::DeltaNet(DeltaMemoryCell::new(in_channels, mem_channels, rng)?)), } };
+        pub(crate) const fn state_shape(&self, batch: usize, h_b: usize, w_b: usize) -> [usize; 4] => { match self { Self::ConvGru(cell) => [batch, cell.mem_channels(), h_b, w_b], Self::DeltaNet(cell) => cell.state_shape(batch), } };
+        pub(crate) const fn init_dtype(&self, fallback: DType) -> DType => { match self { Self::ConvGru(_) => fallback, Self::DeltaNet(_) => DType::F32, } };
+        pub(crate) fn forward(&self, feat: &Tensor, h_prev: &Tensor) -> Result<(Tensor, Tensor)> => { match self { Self::ConvGru(cell) => cell.forward(feat, h_prev), Self::DeltaNet(cell) => cell.forward(feat, h_prev), } };
     }
 }
 
 impl Module for BottleneckMemory {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        match self {
-            Self::ConvGru(cell) => cell.visit_children(f),
-            Self::DeltaNet(cell) => cell.visit_children(f),
-        }
-    }
+    crate::short_fns!(fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) => { match self { Self::ConvGru(cell) => cell.visit_children(f), Self::DeltaNet(cell) => cell.visit_children(f), } };);
 }
 
-/// Validate/zero-init recurrent memory and run `req.memory_step(cell, feat, &h_in)`.
-pub(crate) fn step_bottleneck_memory(
-    cell: &BottleneckMemory,
-    req: &VelocityRequest<'_>,
-    feat: &Tensor,
-    memory: Option<&Tensor>,
-    batch: usize,
-    [h_b, w_b]: [usize; 2],
-    caller: &str,
-) -> Result<(Tensor, Tensor)> {
-    let h_in = prepare_spatial_memory_input(
-        memory,
-        cell.state_shape(batch, h_b, w_b),
-        cell.init_dtype(feat.dtype()),
-        feat.device(),
-        caller,
-    )?;
-    req.memory_step(cell, feat, &h_in)
-}
+crate::short_fns!(pub(crate) fn step_bottleneck_memory( cell: &BottleneckMemory, req: &VelocityRequest<'_>, feat: &Tensor, memory: Option<&Tensor>, batch: usize, [h_b, w_b]: [usize; 2], caller: &str, ) -> Result<(Tensor, Tensor)> => { let h_in = prepare_spatial_memory_input( memory, cell.state_shape(batch, h_b, w_b), cell.init_dtype(feat.dtype()), feat.device(), caller, )?; req.memory_step(cell, feat, &h_in) } => "Validate/zero-init recurrent memory and run `req.memory_step(cell, feat, &h_in)`.";);
 
 /// Validate or zero-initialize incoming recurrent spatial memory for a stateful backbone.
 pub(crate) fn prepare_spatial_memory_input(
@@ -450,18 +364,13 @@ pub(crate) fn validate_latent_vae_pair(
     Ok(((w as usize) / ds, (h as usize) / ds))
 }
 
-/// Helper module pairing an attention/transformer block with its shared [`RoPE2d`] tables for
-/// [`folo_nn::checkpoint_module`] so storage versions of both weights and RoPE buffers are tracked.
-pub(crate) struct BlockRopePair<B: Module> {
-    pub block: Arc<B>,
-    pub rope: Arc<RoPE2d>,
+crate::pub_structs! {
+    #[doc = "Helper module pairing an attention/transformer block with its shared [`RoPE2d`] tables for\n[`folo_nn::checkpoint_module`] so storage versions of both weights and RoPE buffers are tracked."]
+    pub(crate) struct BlockRopePair<B: Module> { pub block: Arc<B>, pub rope: Arc<RoPE2d>, }
 }
 
 impl<B: Module> Module for BlockRopePair<B> {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("block", self.block.as_ref());
-        f("rope", self.rope.as_ref());
-    }
+    crate::short_fns!(fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) => { f("block", self.block.as_ref()); f("rope", self.rope.as_ref()); };);
 }
 
 /// Execute `fwd` under [`checkpoint_module`] tracking both `block` and `rope` storage versions.
@@ -476,47 +385,11 @@ pub(crate) fn checkpoint_block_rope<B: Module + Send + Sync + 'static>(
     Ok(checkpoint_module(&pair, inputs, move |xs| fwd(b.as_ref(), r.as_ref(), xs).map_err(world_to_nn_err))?)
 }
 
-/// Shared residual memory readout fusion: `feat + fuse_out(out_norm(h_norm_in))`.
-pub(crate) fn residual_fuse_out(
-    out_norm: &GroupNorm,
-    fuse_out: &Conv2d,
-    h_norm_in: &Tensor,
-    feat: &Tensor,
-) -> Result<Tensor> {
-    let h_norm = out_norm.forward(h_norm_in)?;
-    let feat_c = match_dtype(feat, h_norm.dtype())?;
-    let fuse_p = fuse_out.config().params();
-    Ok(h_norm.conv2d_add(&fuse_out.weight, fuse_out.bias.as_ref(), &feat_c, &fuse_p)?)
-}
-
-/// Shared auxiliary head projection: `h = gelu(fc1(joined)) -> (reward_out(h), done_out(h))`.
-pub(crate) fn project_reward_done(
-    fc1: &Linear,
-    reward_out: &Linear,
-    done_out: &Linear,
-    joined: &Tensor,
-) -> Result<(Tensor, Tensor)> {
-    let h = fc1.forward(joined)?.gelu()?;
-    Ok((reward_out.forward(&h)?, done_out.forward(&h)?))
-}
-
-/// Construct a zero-initialised [`Linear`] (`in_dim -> out_dim`) with bias and `requires_grad`.
-pub(crate) fn zero_linear(in_dim: usize, out_dim: usize) -> Result<Linear> {
-    Ok(Linear::from_tensors(
-        Tensor::zeros([out_dim, in_dim]).requires_grad_(),
-        Some(Tensor::zeros([out_dim]).requires_grad_()),
-    )?)
-}
-
-/// Construct a zero-initialised [`Conv2d`] matching `cfg` with bias and `requires_grad`.
-#[doc(hidden)]
-pub fn zero_conv2d(cfg: Conv2dConfig) -> Result<Conv2d> {
-    let k = cfg.kernel;
-    Ok(Conv2d::from_tensors(
-        cfg,
-        Tensor::zeros([cfg.out_channels, cfg.in_channels, k, k]).requires_grad_(),
-        Some(Tensor::zeros([cfg.out_channels]).requires_grad_()),
-    )?)
+crate::short_fns! {
+    pub(crate) fn residual_fuse_out( out_norm: &GroupNorm, fuse_out: &Conv2d, h_norm_in: &Tensor, feat: &Tensor, ) -> Result<Tensor> => { let h_norm = out_norm.forward(h_norm_in)?; let feat_c = match_dtype(feat, h_norm.dtype())?; let fuse_p = fuse_out.config().params(); Ok(h_norm.conv2d_add(&fuse_out.weight, fuse_out.bias.as_ref(), &feat_c, &fuse_p)?) } => "Shared residual memory readout fusion: `feat + fuse_out(out_norm(h_norm_in))`.";
+    pub(crate) fn project_reward_done( fc1: &Linear, reward_out: &Linear, done_out: &Linear, joined: &Tensor, ) -> Result<(Tensor, Tensor)> => { let h = fc1.forward(joined)?.gelu()?; Ok((reward_out.forward(&h)?, done_out.forward(&h)?)) } => "Shared auxiliary head projection: `h = gelu(fc1(joined)) -> (reward_out(h), done_out(h))`.";
+    pub(crate) fn zero_linear(in_dim: usize, out_dim: usize) -> Result<Linear> => Ok(Linear::from_tensors( Tensor::zeros([out_dim, in_dim]).requires_grad_(), Some(Tensor::zeros([out_dim]).requires_grad_()), )?) => "Construct a zero-initialised [`Linear`] (`in_dim -> out_dim`) with bias and `requires_grad`.";
+    #[doc(hidden)] pub fn zero_conv2d(cfg: Conv2dConfig) -> Result<Conv2d> => { let k = cfg.kernel; Ok(Conv2d::from_tensors( cfg, Tensor::zeros([cfg.out_channels, cfg.in_channels, k, k]).requires_grad_(), Some(Tensor::zeros([cfg.out_channels]).requires_grad_()), )?) } => "Construct a zero-initialised [`Conv2d`] matching `cfg` with bias and `requires_grad`.";
 }
 
 /// Validate `x_t`, `context`, spatial divisibility, and stateless memory rejection shared by

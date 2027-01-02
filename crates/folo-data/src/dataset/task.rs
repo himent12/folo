@@ -32,25 +32,14 @@ pub trait TaskLabel: Clone + std::fmt::Debug + PartialEq + Send + Sync {
     fn write_line(&self, out: &mut String);
 }
 
-/// An image and the labels of its objects, normalised to the image.
-#[derive(Clone, Debug)]
-pub struct TaskSample<L> {
-    /// The picture.
-    pub image: Image,
-    /// One label per object.
-    pub labels: Vec<L>,
+crate::pub_structs! {
+    /// An image and the labels of its objects, normalised to the image.
+    #[derive(Clone, Debug)]
+    pub struct TaskSample<L> { pub image: Image => "The picture.", pub labels: Vec<L> => "One label per object.", }
 }
 
 impl<L: TaskLabel> TaskSample<L> {
-    /// Mirrors the image and its labels. Fails, leaving both as they are, when the layout cannot be mirrored.
-    pub fn flip_horizontal(&mut self, layout: &L::Layout) -> Result<()> {
-        ensure_cfg!(L::can_flip(layout), "these labels cannot be mirrored: the dataset has no flip_idx");
-        let mut labels = self.labels.clone();
-        labels.iter_mut().try_for_each(|l| l.flip_horizontal(layout))?;
-        crate::augment::flip_lr_image(&mut self.image);
-        self.labels = labels;
-        Ok(())
-    }
+    crate::short_fns!(pub fn flip_horizontal(&mut self, layout: &L::Layout) -> Result<()> => { ensure_cfg!(L::can_flip(layout), "these labels cannot be mirrored: the dataset has no flip_idx"); let mut labels = self.labels.clone(); labels.iter_mut().try_for_each(|l| l.flip_horizontal(layout))?; crate::augment::flip_lr_image(&mut self.image); self.labels = labels; Ok(()) } => "Mirrors the image and its labels. Fails, leaving both as they are, when the layout cannot be mirrored.";);
 }
 
 /// Random access to images with task labels.
@@ -71,70 +60,42 @@ pub trait TaskDataset<L: TaskLabel>: Send + Sync {
     fn layout(&self) -> &L::Layout;
 }
 
-/// One image file and its labels.
-#[derive(Clone, Debug, PartialEq)]
-pub struct TaskEntry<L> {
-    /// Image file.
-    pub image: PathBuf,
-    /// Label file, when the image has one. An image without one is a background image.
-    pub label: Option<PathBuf>,
-    /// `(width, height)` after EXIF orientation.
-    pub size: (u32, u32),
-    /// The labels, normalised to the image.
-    pub labels: Vec<L>,
-}
-
-/// One split of an on-disk dataset. Labels are in memory; images are decoded on [`TaskDataset::get`].
-#[derive(Clone, Debug)]
-pub struct TaskFiles<L: TaskLabel> {
-    classes: Vec<String>,
-    layout: L::Layout,
-    entries: Vec<TaskEntry<L>>,
+crate::pub_structs! {
+    /// One image file and its labels.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct TaskEntry<L> {
+        pub image: PathBuf => "Image file.",
+        pub label: Option<PathBuf> => "Label file, when the image has one. An image without one is a background image.",
+        pub size: (u32, u32) => "`(width, height)` after EXIF orientation.", pub labels: Vec<L> => "The labels, normalised to the image.",
+    }
+    /// One split of an on-disk dataset. Labels are in memory; images are decoded on [`TaskDataset::get`].
+    #[derive(Clone, Debug)]
+    pub struct TaskFiles<L: TaskLabel> { classes: Vec<String>, layout: L::Layout, entries: Vec<TaskEntry<L>>, }
 }
 
 impl<L: TaskLabel> TaskFiles<L> {
-    /// The images and their labels.
-    pub fn entries(&self) -> &[TaskEntry<L>] {
-        &self.entries
-    }
+    crate::short_fns!(pub fn entries(&self) -> &[TaskEntry<L>] => &self.entries => "The images and their labels.";);
 }
 
 impl<L: TaskLabel> TaskDataset<L> for TaskFiles<L> {
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-    fn get(&self, index: usize) -> Result<TaskSample<L>> {
-        let e = self.entries.get(index).ok_or(DataError::OutOfRange { index, len: self.entries.len() })?;
-        Ok(TaskSample { image: read_image(&e.image)?, labels: e.labels.clone() })
-    }
-    fn labels(&self, index: usize) -> &[L] {
-        &self.entries[index].labels
-    }
-    fn class_names(&self) -> &[String] {
-        &self.classes
-    }
-    fn layout(&self) -> &L::Layout {
-        &self.layout
+    crate::short_fns! {
+        fn len(&self) -> usize => self.entries.len();
+        fn get(&self, index: usize) -> Result<TaskSample<L>> => { let e = self.entries.get(index).ok_or(DataError::OutOfRange { index, len: self.entries.len() })?; Ok(TaskSample { image: read_image(&e.image)?, labels: e.labels.clone() }) };
+        fn labels(&self, index: usize) -> &[L] => &self.entries[index].labels;
+        fn class_names(&self) -> &[String] => &self.classes;
+        fn layout(&self) -> &L::Layout => &self.layout;
     }
 }
 
-/// An opened dataset: its splits, class names and the problems found while loading.
-#[derive(Clone, Debug)]
-pub struct LoadedTask<L: TaskLabel> {
-    /// Dataset root directory.
-    pub root: PathBuf,
-    /// Class names.
-    pub classes: Vec<String>,
-    /// What all labels share.
-    pub layout: L::Layout,
-    /// Training split.
-    pub train: TaskFiles<L>,
-    /// Validation split.
-    pub val: TaskFiles<L>,
-    /// Test split (often empty).
-    pub test: TaskFiles<L>,
-    /// Problems found. Images with a broken label file or that cannot be read are left out.
-    pub report: LoadReport,
+crate::pub_structs! {
+    /// An opened dataset: its splits, class names and the problems found while loading.
+    #[derive(Clone, Debug)]
+    pub struct LoadedTask<L: TaskLabel> {
+        pub root: PathBuf => "Dataset root directory.", pub classes: Vec<String> => "Class names.",
+        pub layout: L::Layout => "What all labels share.", pub train: TaskFiles<L> => "Training split.",
+        pub val: TaskFiles<L> => "Validation split.", pub test: TaskFiles<L> => "Test split (often empty).",
+        pub report: LoadReport => "Problems found. Images with a broken label file or that cannot be read are left out.",
+    }
 }
 
 /// What one label line holds.
@@ -151,33 +112,10 @@ pub(super) enum TaskLine<L> {
 pub(super) const COORD_TOLERANCE: f32 = 0.01;
 const ROUNDING_SLACK: f32 = 1e-5;
 
-pub(super) fn parse_number(token: &str) -> Result<f32, String> {
-    token
-        .parse()
-        .ok()
-        .filter(|v: &f32| v.is_finite())
-        .ok_or_else(|| format!("not a finite number: {token:?}"))
-}
-
-/// A normalised coordinate moved into `0..=1`, and whether that changed it by more than rounding.
-pub(super) fn parse_coord(token: &str) -> Result<(f32, bool), String> {
-    let v = parse_number(token)?;
-    if !(-COORD_TOLERANCE..=1.0 + COORD_TOLERANCE).contains(&v) {
-        return Err(format!("coordinate {v} is outside [0, 1]: labels must be normalised"));
-    }
-    Ok((v.clamp(0.0, 1.0), !(-ROUNDING_SLACK..=1.0 + ROUNDING_SLACK).contains(&v)))
-}
-
-pub(super) fn parse_class(token: &str, num_classes: Option<usize>) -> Result<u32, String> {
-    let c = parse_number(token)?;
-    if c < 0.0 || c.fract() != 0.0 {
-        return Err(format!("class id must be a non-negative integer, got {c}"));
-    }
-    let limit = num_classes.unwrap_or(MAX_CLASSES);
-    if c as usize >= limit {
-        return Err(format!("class id {c} out of range for {limit} classes"));
-    }
-    Ok(c as u32)
+crate::short_fns! {
+    pub(super) fn parse_number(token: &str) -> Result<f32, String> => token .parse() .ok() .filter(|v: &f32| v.is_finite()) .ok_or_else(|| format!("not a finite number: {token:?}"));
+    pub(super) fn parse_coord(token: &str) -> Result<(f32, bool), String> => { let v = parse_number(token)?; if !(-COORD_TOLERANCE..=1.0 + COORD_TOLERANCE).contains(&v) { return Err(format!("coordinate {v} is outside [0, 1]: labels must be normalised")); } Ok((v.clamp(0.0, 1.0), !(-ROUNDING_SLACK..=1.0 + ROUNDING_SLACK).contains(&v))) } => "A normalised coordinate moved into `0..=1`, and whether that changed it by more than rounding.";
+    pub(super) fn parse_class(token: &str, num_classes: Option<usize>) -> Result<u32, String> => { let c = parse_number(token)?; if c < 0.0 || c.fract() != 0.0 { return Err(format!("class id must be a non-negative integer, got {c}")); } let limit = num_classes.unwrap_or(MAX_CLASSES); if c as usize >= limit { return Err(format!("class id {c} out of range for {limit} classes")); } Ok(c as u32) };
 }
 
 type ParsedText<L> = (Vec<L>, Vec<String>);
@@ -258,32 +196,10 @@ pub(super) fn open_task<L: TaskLabel>(
 
 pub(super) type Problem = (IssueKind, PathBuf, String);
 
-/// Maps a normalised `[x, y]` coordinate through `lb` into normalised output coordinates.
-pub(super) fn map_norm_point(lb: &Letterbox, [x, y]: [f32; 2]) -> [f32; 2] {
-    [
-        (x * lb.orig[0] as f32 * lb.ratio[0] + lb.pad[0]) / lb.out[0] as f32,
-        (y * lb.orig[1] as f32 * lb.ratio[1] + lb.pad[1]) / lb.out[1] as f32,
-    ]
-}
-
-/// Records a skipped-image or warning problem on `report`, counting skipped broken-label images.
-pub(super) fn record_problem(report: &mut LoadReport, (kind, file, message): Problem) {
-    if kind == IssueKind::BrokenLabel {
-        report.record_skipped_label_image();
-    }
-    report.push(kind, file, message);
-}
-
-/// Partitions parallel probe results into kept entries and recorded problems.
-pub(super) fn collect_probed<T>(probed: Vec<Result<T, Problem>>, report: &mut LoadReport) -> Vec<T> {
-    let mut entries = Vec::with_capacity(probed.len());
-    for item in probed {
-        match item {
-            Ok(entry) => entries.push(entry),
-            Err(problem) => record_problem(report, problem),
-        }
-    }
-    entries
+crate::short_fns! {
+    pub(super) fn map_norm_point(lb: &Letterbox, [x, y]: [f32; 2]) -> [f32; 2] => [ (x * lb.orig[0] as f32 * lb.ratio[0] + lb.pad[0]) / lb.out[0] as f32, (y * lb.orig[1] as f32 * lb.ratio[1] + lb.pad[1]) / lb.out[1] as f32, ] => "Maps a normalised `[x, y]` coordinate through `lb` into normalised output coordinates.";
+    pub(super) fn record_problem(report: &mut LoadReport, (kind, file, message): Problem) => { if kind == IssueKind::BrokenLabel { report.record_skipped_label_image(); } report.push(kind, file, message); } => "Records a skipped-image or warning problem on `report`, counting skipped broken-label images.";
+    pub(super) fn collect_probed<T>(probed: Vec<Result<T, Problem>>, report: &mut LoadReport) -> Vec<T> => { let mut entries = Vec::with_capacity(probed.len()); for item in probed { match item { Ok(entry) => entries.push(entry), Err(problem) => record_problem(report, problem), } } entries } => "Partitions parallel probe results into kept entries and recorded problems.";
 }
 
 /// `(width, height)` of an image file, or why it is left out of the dataset.
@@ -365,19 +281,15 @@ crate::data_structs! {
     }
 }
 
-/// A batch ready for the network.
-#[derive(Clone, Debug)]
-pub struct TaskBatch<L> {
-    /// `[B, 3, imgsz, imgsz]` RGB values in `0..=1`.
-    pub images: Vec<f32>,
-    /// The shape of `images`.
-    pub shape: [usize; 4],
-    /// Per image, its labels normalised to the letterboxed input.
-    pub labels: Vec<Vec<L>>,
-    /// Per image, how it was fitted into the input. Maps predictions back to the original image.
-    pub letterboxes: Vec<Letterbox>,
-    /// Images that should be in this batch but could not be read. Others took their places.
-    pub unreadable: Vec<Unreadable>,
+crate::pub_structs! {
+    /// A batch ready for the network.
+    #[derive(Clone, Debug)]
+    pub struct TaskBatch<L> {
+        pub images: Vec<f32> => "`[B, 3, imgsz, imgsz]` RGB values in `0..=1`.", pub shape: [usize; 4] => "The shape of `images`.",
+        pub labels: Vec<Vec<L>> => "Per image, its labels normalised to the letterboxed input.",
+        pub letterboxes: Vec<Letterbox> => "Per image, how it was fitted into the input. Maps predictions back to the original image.",
+        pub unreadable: Vec<Unreadable> => "Images that should be in this batch but could not be read. Others took their places.",
+    }
 }
 
 /// The images of a batch as one planar buffer, its shape, what `place` made of each sample, and how each image was
@@ -412,15 +324,7 @@ pub(super) fn letterbox_all<S: Send, T: Send>(
     Ok((images, shape, rest, letterboxes))
 }
 
-/// Letterboxes samples into one square batch.
-pub fn collate<L: TaskLabel>(samples: Vec<TaskSample<L>>, imgsz: u32) -> Result<TaskBatch<L>> {
-    let place = |mut s: TaskSample<L>, lb: &Letterbox| {
-        s.labels.iter_mut().for_each(|l| l.letterbox(lb));
-        s.labels
-    };
-    let (images, shape, labels, letterboxes) = letterbox_all(samples, imgsz, |s| &s.image, place)?;
-    Ok(TaskBatch { images, shape, labels, letterboxes, unreadable: Vec::new() })
-}
+crate::short_fns!(pub fn collate<L: TaskLabel>(samples: Vec<TaskSample<L>>, imgsz: u32) -> Result<TaskBatch<L>> => { let place = |mut s: TaskSample<L>, lb: &Letterbox| { s.labels.iter_mut().for_each(|l| l.letterbox(lb)); s.labels }; let (images, shape, labels, letterboxes) = letterbox_all(samples, imgsz, |s| &s.image, place)?; Ok(TaskBatch { images, shape, labels, letterboxes, unreadable: Vec::new() }) } => "Letterboxes samples into one square batch.";);
 
 crate::data_structs! {
     /// How [`epoch_batches`] orders and changes the samples of an epoch.

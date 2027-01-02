@@ -113,40 +113,12 @@ impl OmniActorCritic {
         call weight_dtype => actor.weight_dtype() -> DType = "Floating weight dtype of this Actor-Critic (`F32` or `F16`).";
     }
 
-    /// Cached device-resident `[1, num_bins]` `F32` symlog two-hot bin centers (for GPU plan externals).
-    #[inline]
-    pub(crate) fn bins_f32(&self) -> &Tensor {
-        &self.bins_f32
-    }
-
-    /// Borrow the active live critic ensemble as `&dyn Module` (`q_critics` when `use_q_critic`,
-    /// otherwise `critics`).
-    pub fn active_critics_module(&self) -> &dyn Module {
-        match &self.q_critics {
-            Some(qc) => qc,
-            None => &self.critics,
-        }
-    }
-
-    /// Borrow the active slow-EMA target critic ensemble as `&dyn Module`.
-    pub fn active_target_critics_module(&self) -> &dyn Module {
-        match &self.target_q_critics {
-            Some(tqc) => tqc,
-            None => &self.target_critics,
-        }
-    }
-
-    /// Trainable parameters of the active live critic ensemble (`q_critics` or `critics`).
-    pub fn critic_parameters(&self) -> Vec<Tensor> {
-        self.active_critics_module().parameters()
-    }
-
-    /// Mark target critic parameters non-differentiable and eval mode (called after weight load).
-    pub(crate) fn freeze_target_critics(&self) {
-        freeze_module(&self.target_critics);
-        if let Some(ref tqc) = self.target_q_critics {
-            freeze_module(tqc);
-        }
+    crate::short_fns! {
+        #[inline] pub(crate) fn bins_f32(&self) -> &Tensor => &self.bins_f32 => "Cached device-resident `[1, num_bins]` `F32` symlog two-hot bin centers (for GPU plan externals).";
+        pub fn active_critics_module(&self) -> &dyn Module => { match &self.q_critics { Some(qc) => qc, None => &self.critics, } } => "Borrow the active live critic ensemble as `&dyn Module` (`q_critics` when `use_q_critic`,\notherwise `critics`).";
+        pub fn active_target_critics_module(&self) -> &dyn Module => { match &self.target_q_critics { Some(tqc) => tqc, None => &self.target_critics, } } => "Borrow the active slow-EMA target critic ensemble as `&dyn Module`.";
+        pub fn critic_parameters(&self) -> Vec<Tensor> => self.active_critics_module().parameters() => "Trainable parameters of the active live critic ensemble (`q_critics` or `critics`).";
+        pub(crate) fn freeze_target_critics(&self) => { freeze_module(&self.target_critics); if let Some(ref tqc) = self.target_q_critics { freeze_module(tqc); } } => "Mark target critic parameters non-differentiable and eval mode (called after weight load).";
     }
 
     /// Deep-copy structure, weights (actor, live critics, target critics), and `return_normalizer`
@@ -169,92 +141,18 @@ impl OmniActorCritic {
         Ok(copy)
     }
 
-    /// Extract `[B, feature_dim]` features from `ctx` using `self.config.feature_mode`.
-    pub fn extract_features_from_ctx(
-        &self,
-        ctx: &OmniPerceptionContext,
-        memory: Option<&Tensor>,
-    ) -> Result<OmniRlFeatures> {
-        extract_rl_features_from_ctx_mode(ctx, memory, self.config.feature_mode)
-    }
-
-    /// Extract `[1, feature_dim]` features from a single-stream [`OmniRolloutState`] using
-    /// `self.config.feature_mode`.
-    pub fn extract_features_from_state(
-        &self,
-        omni: &FoloOmniModel,
-        state: &OmniRolloutState,
-    ) -> Result<OmniRlFeatures> {
-        extract_rl_features_from_state_mode(omni, state, self.config.feature_mode)
-    }
-
-    /// Extract `[active_branches, feature_dim]` features from a [`BatchedOmniState`] using
-    /// `self.config.feature_mode`.
-    pub fn extract_features_from_batched_state(
-        &self,
-        omni: &FoloOmniModel,
-        state: &BatchedOmniState,
-        active_branches: Option<usize>,
-    ) -> Result<OmniRlFeatures> {
-        extract_rl_features_from_batched_state_mode(omni, state, active_branches, self.config.feature_mode)
-    }
-
-    /// Extract `[B, feature_dim]` zero-re-encode features from a [`FuturePyramid`] using
-    /// `self.config.feature_mode`.
-    pub fn extract_features_from_future(
-        &self,
-        omni: &FoloOmniModel,
-        future: &FuturePyramid,
-        prev_n3: Option<&Tensor>,
-        memory: Option<&Tensor>,
-    ) -> Result<OmniRlFeatures> {
-        extract_rl_features_from_future_mode(omni, future, prev_n3, memory, self.config.feature_mode)
-    }
-
-    /// Evaluate the live Actor on `[B, feature_dim]` state features.
-    pub fn forward_actor(&self, features: &Tensor) -> Result<OmniPolicyDist> {
-        self.actor.forward_dist(features)
-    }
-
-    /// Evaluate all live state-value distributional critics on `[B, feature_dim]`, returning
-    /// `num_critics` raw `[B, num_bins]` logit tensors (requires `use_q_critic == false`).
-    pub fn forward_critic_logits(&self, features: &Tensor) -> Result<Vec<Tensor>> {
-        self.critics.forward_logits(features, self.config.feature_dim)
-    }
-
-    /// Evaluate all slow-EMA target state-value critics on `[B, feature_dim]` under `no_grad`
-    /// (requires `use_q_critic == false`).
-    pub fn forward_target_critic_logits(&self, features: &Tensor) -> Result<Vec<Tensor>> {
-        let _ng = no_grad();
-        self.target_critics.forward_logits(features, self.config.feature_dim)
-    }
-
-    fn q_critics_for(&self, target: bool, op: &str) -> Result<&OmniQCriticEnsemble> {
-        let opt = if target { &self.target_q_critics } else { &self.q_critics };
-        opt.as_ref()
-            .ok_or_else(|| OmniError::Invalid(format!("OmniActorCritic::{op} requires use_q_critic = true")))
-    }
-
-    /// Evaluate all live action-value `Q(s, a)` critics on `[B, feature_dim]`, returning
-    /// `num_critics` `[B, num_actions, num_bins]` logit tensors (requires `use_q_critic == true`).
-    pub fn forward_q_critic_logits(&self, features: &Tensor) -> Result<Vec<Tensor>> {
-        self.q_critics_for(false, "forward_q_critic_logits")?
-            .forward_q_logits(features, self.config.feature_dim)
-    }
-
-    /// Evaluate all slow-EMA target `Q(s, a)` critics on `[B, feature_dim]` under `no_grad`,
-    /// returning `num_critics` `[B, num_actions, num_bins]` logit tensors (requires `use_q_critic == true`).
-    pub fn forward_target_q_critic_logits(&self, features: &Tensor) -> Result<Vec<Tensor>> {
-        let _ng = no_grad();
-        self.q_critics_for(true, "forward_target_q_critic_logits")?
-            .forward_q_logits(features, self.config.feature_dim)
-    }
-
-    /// Decode a single critic's `[B, num_bins]` logits into scalar values `[B]` in strict `F32`
-    /// using cached device-resident bin centers (zero host-to-device uploads).
-    pub fn decode_critic_logits(&self, logits: &Tensor) -> Result<Tensor> {
-        let bins = move_to(self.bins_f32.clone(), logits.device())?;
-        decode_twohot_with_bins(self.config.twohot, logits, &bins)
+    crate::short_fns! {
+        pub fn extract_features_from_ctx( &self, ctx: &OmniPerceptionContext, memory: Option<&Tensor>, ) -> Result<OmniRlFeatures> => extract_rl_features_from_ctx_mode(ctx, memory, self.config.feature_mode) => "Extract `[B, feature_dim]` features from `ctx` using `self.config.feature_mode`.";
+        pub fn extract_features_from_state( &self, omni: &FoloOmniModel, state: &OmniRolloutState, ) -> Result<OmniRlFeatures> => extract_rl_features_from_state_mode(omni, state, self.config.feature_mode) => "Extract `[1, feature_dim]` features from a single-stream [`OmniRolloutState`] using\n`self.config.feature_mode`.";
+        pub fn extract_features_from_batched_state( &self, omni: &FoloOmniModel, state: &BatchedOmniState, active_branches: Option<usize>, ) -> Result<OmniRlFeatures> => extract_rl_features_from_batched_state_mode(omni, state, active_branches, self.config.feature_mode) => "Extract `[active_branches, feature_dim]` features from a [`BatchedOmniState`] using\n`self.config.feature_mode`.";
+        pub fn extract_features_from_future( &self, omni: &FoloOmniModel, future: &FuturePyramid, prev_n3: Option<&Tensor>, memory: Option<&Tensor>, ) -> Result<OmniRlFeatures> => extract_rl_features_from_future_mode(omni, future, prev_n3, memory, self.config.feature_mode) => "Extract `[B, feature_dim]` zero-re-encode features from a [`FuturePyramid`] using\n`self.config.feature_mode`.";
+        pub fn forward_actor(&self, features: &Tensor) -> Result<OmniPolicyDist> => self.actor.forward_dist(features) => "Evaluate the live Actor on `[B, feature_dim]` state features.";
+        pub fn forward_critic_logits(&self, features: &Tensor) -> Result<Vec<Tensor>> => self.critics.forward_logits(features, self.config.feature_dim) => "Evaluate all live state-value distributional critics on `[B, feature_dim]`, returning\n`num_critics` raw `[B, num_bins]` logit tensors (requires `use_q_critic == false`).";
+        pub fn forward_target_critic_logits(&self, features: &Tensor) -> Result<Vec<Tensor>> => { let _ng = no_grad(); self.target_critics.forward_logits(features, self.config.feature_dim) } => "Evaluate all slow-EMA target state-value critics on `[B, feature_dim]` under `no_grad`\n(requires `use_q_critic == false`).";
+        fn q_critics_for(&self, target: bool, op: &str) -> Result<&OmniQCriticEnsemble> => { let opt = if target { &self.target_q_critics } else { &self.q_critics }; opt.as_ref() .ok_or_else(|| OmniError::Invalid(format!("OmniActorCritic::{op} requires use_q_critic = true"))) };
+        pub fn forward_q_critic_logits(&self, features: &Tensor) -> Result<Vec<Tensor>> => self.q_critics_for(false, "forward_q_critic_logits")? .forward_q_logits(features, self.config.feature_dim) => "Evaluate all live action-value `Q(s, a)` critics on `[B, feature_dim]`, returning\n`num_critics` `[B, num_actions, num_bins]` logit tensors (requires `use_q_critic == true`).";
+        pub fn forward_target_q_critic_logits(&self, features: &Tensor) -> Result<Vec<Tensor>> => { let _ng = no_grad(); self.q_critics_for(true, "forward_target_q_critic_logits")? .forward_q_logits(features, self.config.feature_dim) } => "Evaluate all slow-EMA target `Q(s, a)` critics on `[B, feature_dim]` under `no_grad`,\nreturning `num_critics` `[B, num_actions, num_bins]` logit tensors (requires `use_q_critic == true`).";
+        pub fn decode_critic_logits(&self, logits: &Tensor) -> Result<Tensor> => { let bins = move_to(self.bins_f32.clone(), logits.device())?; decode_twohot_with_bins(self.config.twohot, logits, &bins) } => "Decode a single critic's `[B, num_bins]` logits into scalar values `[B]` in strict `F32`\nusing cached device-resident bin centers (zero host-to-device uploads).";
     }
 
     /// Decode a single Q-critic's `[B, num_actions, num_bins]` logits into scalar Q-values
@@ -311,10 +209,7 @@ impl OmniActorCritic {
         })
     }
 
-    fn decode_and_agg_q(&self, logits_list: &[Tensor]) -> Result<Tensor> {
-        let qs = logits_list.iter().map(|l| self.decode_q_critic_logits(l)).collect::<Result<Vec<_>>>()?;
-        self.aggregate_values(&qs)
-    }
+    crate::short_fns!(fn decode_and_agg_q(&self, logits_list: &[Tensor]) -> Result<Tensor> => { let qs = logits_list.iter().map(|l| self.decode_q_critic_logits(l)).collect::<Result<Vec<_>>>()?; self.aggregate_values(&qs) };);
 
     fn predict_value_inner(&self, features: &Tensor, target: bool) -> Result<Tensor> {
         if self.config.use_q_critic {
@@ -337,19 +232,9 @@ impl OmniActorCritic {
         }
     }
 
-    /// Predict live ensemble aggregated discrete action values `Q_agg(s, a)` (`[B, A]` in `F32`,
-    /// requires `use_q_critic == true`).
-    pub fn predict_q_values(&self, features: &Tensor) -> Result<Tensor> {
-        let logits_list = self.forward_q_critic_logits(features)?;
-        self.decode_and_agg_q(&logits_list)
-    }
-
-    /// Predict slow-EMA target ensemble aggregated discrete action values `Q_target(s, a)`
-    /// (`[B, A]` in `F32`, under `no_grad`, requires `use_q_critic == true`).
-    pub fn predict_target_q_values(&self, features: &Tensor) -> Result<Tensor> {
-        let _ng = no_grad();
-        let logits_list = self.forward_target_q_critic_logits(features)?;
-        self.decode_and_agg_q(&logits_list)
+    crate::short_fns! {
+        pub fn predict_q_values(&self, features: &Tensor) -> Result<Tensor> => { let logits_list = self.forward_q_critic_logits(features)?; self.decode_and_agg_q(&logits_list) } => "Predict live ensemble aggregated discrete action values `Q_agg(s, a)` (`[B, A]` in `F32`,\nrequires `use_q_critic == true`).";
+        pub fn predict_target_q_values(&self, features: &Tensor) -> Result<Tensor> => { let _ng = no_grad(); let logits_list = self.forward_target_q_critic_logits(features)?; self.decode_and_agg_q(&logits_list) } => "Predict slow-EMA target ensemble aggregated discrete action values `Q_target(s, a)`\n(`[B, A]` in `F32`, under `no_grad`, requires `use_q_critic == true`).";
     }
 
     /// Predict live per-critic state value estimates `Vec<[B]>` in `F32` (for epistemic ensemble
@@ -374,31 +259,10 @@ impl OmniActorCritic {
         }
     }
 
-    /// Predict live ensemble aggregated state values `[B]` in `F32`:
-    /// - When `use_q_critic == false`: `agg_k(V_k(s))`.
-    /// - When `use_q_critic == true`: exact policy expectation `V(s) = sum_a pi(a|s) * Q_agg(s, a)`.
-    pub fn predict_value(&self, features: &Tensor) -> Result<Tensor> {
-        self.predict_value_inner(features, false)
-    }
-
-    /// Predict slow-EMA target ensemble aggregated state values `[B]` in `F32` under `no_grad`:
-    /// - When `use_q_critic == false`: `agg_k(V_target_k(s))`.
-    /// - When `use_q_critic == true`: `V_target(s) = sum_a pi(a|s) * Q_target_agg(s, a)`.
-    pub fn predict_target_value(&self, features: &Tensor) -> Result<Tensor> {
-        let _ng = no_grad();
-        self.predict_value_inner(features, true)
-    }
-
-    /// Compute two-hot cross-entropy loss in strict `F32` (AMP-safe) from `[B, num_bins]` logits
-    /// and `[B]` scalar targets, with optional per-sample survival weights `[B]` (zero host uploads).
-    pub fn twohot_loss_from_logits(
-        &self,
-        logits: &Tensor,
-        targets: &Tensor,
-        weights: Option<&Tensor>,
-    ) -> Result<Tensor> {
-        let idx_grid = move_to(self.idx_grid_f32.clone(), logits.device())?;
-        twohot_loss_with_indices(self.config.twohot, logits, targets, &idx_grid, weights)
+    crate::short_fns! {
+        pub fn predict_value(&self, features: &Tensor) -> Result<Tensor> => self.predict_value_inner(features, false) => "Predict live ensemble aggregated state values `[B]` in `F32`:\n- When `use_q_critic == false`: `agg_k(V_k(s))`.\n- When `use_q_critic == true`: exact policy expectation `V(s) = sum_a pi(a|s) * Q_agg(s, a)`.";
+        pub fn predict_target_value(&self, features: &Tensor) -> Result<Tensor> => { let _ng = no_grad(); self.predict_value_inner(features, true) } => "Predict slow-EMA target ensemble aggregated state values `[B]` in `F32` under `no_grad`:\n- When `use_q_critic == false`: `agg_k(V_target_k(s))`.\n- When `use_q_critic == true`: `V_target(s) = sum_a pi(a|s) * Q_target_agg(s, a)`.";
+        pub fn twohot_loss_from_logits( &self, logits: &Tensor, targets: &Tensor, weights: Option<&Tensor>, ) -> Result<Tensor> => { let idx_grid = move_to(self.idx_grid_f32.clone(), logits.device())?; twohot_loss_with_indices(self.config.twohot, logits, targets, &idx_grid, weights) } => "Compute two-hot cross-entropy loss in strict `F32` (AMP-safe) from `[B, num_bins]` logits\nand `[B]` scalar targets, with optional per-sample survival weights `[B]` (zero host uploads).";
     }
 
     /// Update slow-EMA target critics in place: `target <- (1 - tau) * target + tau * live`.
@@ -424,28 +288,9 @@ impl OmniActorCritic {
         })
     }
 
-    fn select_actions_from_feats(
-        &self,
-        feats: &Tensor,
-        action_space: &ActionSpace,
-        greedy: bool,
-        rng: &mut Rng,
-    ) -> Result<Vec<Action>> {
-        let dist = self.forward_actor(feats)?;
-        if greedy { dist.greedy_actions(action_space) } else { dist.sample_actions(action_space, rng) }
-    }
-
-    pub(crate) fn select_action_from_features(
-        &self,
-        feats: &Tensor,
-        action_space: &ActionSpace,
-        greedy: bool,
-        rng: &mut Rng,
-    ) -> Result<Action> {
-        validate_action_space_compat(&self.config.action, action_space, "OmniActorCritic::select_action")?;
-        let _ng = no_grad();
-        let mut actions = self.select_actions_from_feats(feats, action_space, greedy, rng)?;
-        actions.pop().ok_or_else(|| OmniError::Invalid("OmniActorCritic::select_action: empty batch".into()))
+    crate::short_fns! {
+        fn select_actions_from_feats( &self, feats: &Tensor, action_space: &ActionSpace, greedy: bool, rng: &mut Rng, ) -> Result<Vec<Action>> => { let dist = self.forward_actor(feats)?; if greedy { dist.greedy_actions(action_space) } else { dist.sample_actions(action_space, rng) } };
+        pub(crate) fn select_action_from_features( &self, feats: &Tensor, action_space: &ActionSpace, greedy: bool, rng: &mut Rng, ) -> Result<Action> => { validate_action_space_compat(&self.config.action, action_space, "OmniActorCritic::select_action")?; let _ng = no_grad(); let mut actions = self.select_actions_from_feats(feats, action_space, greedy, rng)?; actions.pop().ok_or_else(|| OmniError::Invalid("OmniActorCritic::select_action: empty batch".into())) };
     }
 
     /// Fast sub-millisecond reflex action selection directly from a single-stream
@@ -488,24 +333,9 @@ impl OmniActorCritic {
 }
 
 impl Module for OmniActorCritic {
-    fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("actor", &self.actor);
-        if let (Some(qc), Some(tqc)) = (&self.q_critics, &self.target_q_critics) {
-            f("q_critics", qc);
-            f("target_q_critics", tqc);
-        } else {
-            f("critics", &self.critics);
-            f("target_critics", &self.target_critics);
-        }
-    }
-
-    fn to_device(&mut self, device: Device) -> folo_nn::Result<()> {
-        for nt in self.named_tensors() {
-            nt.tensor.to_device_(device)?;
-        }
-        self.bins_f32.to_device_(device)?;
-        self.idx_grid_f32.to_device_(device)?;
-        Ok(())
+    crate::short_fns! {
+        fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) => { f("actor", &self.actor); if let (Some(qc), Some(tqc)) = (&self.q_critics, &self.target_q_critics) { f("q_critics", qc); f("target_q_critics", tqc); } else { f("critics", &self.critics); f("target_critics", &self.target_critics); } };
+        fn to_device(&mut self, device: Device) -> folo_nn::Result<()> => { for nt in self.named_tensors() { nt.tensor.to_device_(device)?; } self.bins_f32.to_device_(device)?; self.idx_grid_f32.to_device_(device)?; Ok(()) };
     }
 }
 
@@ -602,14 +432,7 @@ pub fn expected_q_actor_loss(
     })
 }
 
-fn weighted_mean(per_sample: &Tensor, weights: Option<&Tensor>) -> Result<Tensor> {
-    if let Some(w) = weights {
-        let w_f32 = match_dtype(&w.detach(), DType::F32)?;
-        Ok(per_sample.mul(&w_f32)?.mean_all()?)
-    } else {
-        Ok(per_sample.mean_all()?)
-    }
-}
+crate::short_fns!(fn weighted_mean(per_sample: &Tensor, weights: Option<&Tensor>) -> Result<Tensor> => { if let Some(w) = weights { let w_f32 = match_dtype(&w.detach(), DType::F32)?; Ok(per_sample.mul(&w_f32)?.mean_all()?) } else { Ok(per_sample.mean_all()?) } };);
 
 pub(crate) fn validate_action_space_compat(
     cfg_action: &WorldActionConfig,
@@ -652,41 +475,12 @@ pub(super) fn validate_feature_input(
     Ok(())
 }
 
-fn freeze_module(m: &dyn Module) {
-    m.eval();
-    for nt in m.named_tensors() {
-        nt.tensor.set_requires_grad(false);
-    }
-}
-
-fn copy_module_tensors(dst: &dyn Module, src: &dyn Module) -> Result<()> {
-    let _ng = no_grad();
-    for (d, s) in dst.named_tensors().iter().zip(src.named_tensors()) {
-        d.tensor.copy_from(&s.tensor)?;
-    }
-    Ok(())
-}
-
-fn copy_and_freeze_module(dst: &dyn Module, src: &dyn Module) -> Result<()> {
-    copy_module_tensors(dst, src)?;
-    freeze_module(dst);
-    Ok(())
-}
-
-fn upload_bin_row(twohot: SymlogTwoHot, vals: Vec<f32>, device: Device) -> Result<Tensor> {
-    twohot.validate()?;
-    move_to(Tensor::from_vec(vals, [1, twohot.num_bins])?, device)
-}
-
-fn validate_twohot_logits(twohot: SymlogTwoHot, logits: &Tensor, caller: &str) -> Result<(usize, usize)> {
-    twohot.validate()?;
-    let (b, k) = expect_dims!(logits, dims2, "{caller}: expected logits [B, {}]", twohot.num_bins)?;
-    ensure_omni!(
-        b > 0 && k == twohot.num_bins,
-        "{caller}: invalid logits shape [{b}, {k}] (expected [B>=1, {}])",
-        twohot.num_bins
-    );
-    Ok((b, k))
+crate::short_fns! {
+    fn freeze_module(m: &dyn Module) => { m.eval(); for nt in m.named_tensors() { nt.tensor.set_requires_grad(false); } };
+    fn copy_module_tensors(dst: &dyn Module, src: &dyn Module) -> Result<()> => { let _ng = no_grad(); for (d, s) in dst.named_tensors().iter().zip(src.named_tensors()) { d.tensor.copy_from(&s.tensor)?; } Ok(()) };
+    fn copy_and_freeze_module(dst: &dyn Module, src: &dyn Module) -> Result<()> => { copy_module_tensors(dst, src)?; freeze_module(dst); Ok(()) };
+    fn upload_bin_row(twohot: SymlogTwoHot, vals: Vec<f32>, device: Device) -> Result<Tensor> => { twohot.validate()?; move_to(Tensor::from_vec(vals, [1, twohot.num_bins])?, device) };
+    fn validate_twohot_logits(twohot: SymlogTwoHot, logits: &Tensor, caller: &str) -> Result<(usize, usize)> => { twohot.validate()?; let (b, k) = expect_dims!(logits, dims2, "{caller}: expected logits [B, {}]", twohot.num_bins)?; ensure_omni!( b > 0 && k == twohot.num_bins, "{caller}: invalid logits shape [{b}, {k}] (expected [B>=1, {}])", twohot.num_bins ); Ok((b, k)) };
 }
 
 fn decode_twohot_with_bins(twohot: SymlogTwoHot, logits: &Tensor, bins_f32: &Tensor) -> Result<Tensor> {

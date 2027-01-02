@@ -35,21 +35,17 @@ pub(super) const PILLAR_RGB: [u8; 3] = [235, 85, 45];
 pub(super) const ASTEROID_RGB: [u8; 3] = [245, 175, 50];
 pub(super) const BOLT_RGB: [u8; 3] = [215, 250, 65];
 
-#[derive(Clone)]
-pub(super) struct Ring {
-    pub(super) id: u32,
-    pub(super) x: f32,
-    pub(super) y: f32,
-    pub(super) z: f32,
-    pub(super) r: f32,
-    pub(super) passed: bool,
-    pub(super) prev_screen: Option<(f32, f32)>,
+crate::pub_structs! {
+    #[derive(Clone)]
+    pub(super) struct Ring {
+        pub(super) id: u32, pub(super) x: f32, pub(super) y: f32, pub(super) z: f32, pub(super) r: f32, pub(super) passed: bool,
+        pub(super) prev_screen: Option<(f32, f32)>,
+    }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum HazardKind {
-    Pillar,
-    Asteroid,
+crate::pub_enums! {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum HazardKind { Pillar, Asteroid, }
 }
 
 #[derive(Clone)]
@@ -65,37 +61,19 @@ pub(super) struct Hazard {
     pub(super) prev_screen: Option<(f32, f32)>,
 }
 
-#[derive(Clone)]
-pub(super) struct Bolt {
-    pub(super) id: u32,
-    pub(super) x: f32,
-    pub(super) y: f32,
-    pub(super) z: f32,
-    pub(super) vz: f32,
-    pub(super) prev_screen: Option<(f32, f32)>,
-}
-
-#[derive(Clone, Default)]
-pub(super) struct FlightState {
-    pub(super) shields: u32,
-    pub(super) ship_x: f32,
-    pub(super) ship_y: f32,
-    pub(super) ship_z: f32,
-    ship_vx: f32,
-    ship_vy: f32,
-    pub(super) roll: f32,
-    pub(super) pitch: f32,
-    fire_cd: u32,
-    pub(super) muzzle_flash: u8,
-    pub(super) ring_flash: u8,
-    pub(super) hit_flash: u8,
-    next_ring_z: f32,
-    next_hazard_z: f32,
-    next_entity_id: u32,
-    pub(super) rings: Vec<Ring>,
-    pub(super) hazards: Vec<Hazard>,
-    pub(super) bolts: Vec<Bolt>,
-    pub(super) stars: Vec<(f32, f32, u8)>,
+crate::pub_structs! {
+    #[derive(Clone)]
+    pub(super) struct Bolt {
+        pub(super) id: u32, pub(super) x: f32, pub(super) y: f32, pub(super) z: f32, pub(super) vz: f32,
+        pub(super) prev_screen: Option<(f32, f32)>,
+    }
+    #[derive(Clone, Default)]
+    pub(super) struct FlightState {
+        pub(super) shields: u32, pub(super) ship_x: f32, pub(super) ship_y: f32, pub(super) ship_z: f32, ship_vx: f32, ship_vy: f32,
+        pub(super) roll: f32, pub(super) pitch: f32, fire_cd: u32, pub(super) muzzle_flash: u8, pub(super) ring_flash: u8,
+        pub(super) hit_flash: u8, next_ring_z: f32, next_hazard_z: f32, next_entity_id: u32, pub(super) rings: Vec<Ring>,
+        pub(super) hazards: Vec<Hazard>, pub(super) bolts: Vec<Bolt>, pub(super) stars: Vec<(f32, f32, u8)>,
+    }
 }
 
 define_env!(
@@ -105,9 +83,7 @@ define_env!(
 );
 
 impl Flight3dEnv {
-    fn alloc_id(&mut self) -> u32 {
-        alloc_next_id(&mut self.s.next_entity_id, 10)
-    }
+    crate::short_fns!(fn alloc_id(&mut self) -> u32 => alloc_next_id(&mut self.s.next_entity_id, 10););
 
     fn spawn_ahead(&mut self) {
         while self.s.next_ring_z < self.s.ship_z + VIEW_DIST {

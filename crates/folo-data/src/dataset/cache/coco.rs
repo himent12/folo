@@ -45,21 +45,7 @@ pub(crate) fn load_or_read(
     Ok(a)
 }
 
-fn key(jsons: &[(Split, PathBuf)], wanted: &[Split]) -> Option<String> {
-    let mut k = String::from("wanted");
-    for s in Split::ALL {
-        k.push_str(if wanted.contains(&s) { " 1" } else { " 0" });
-    }
-    for (split, p) in jsons {
-        k.push('\n');
-        k.push_str(split.as_str());
-        k.push('\n');
-        k.push_str(p.to_str()?);
-        k.push('\n');
-        k.push_str(std::fs::canonicalize(p).ok()?.to_str()?);
-    }
-    Some(k)
-}
+crate::short_fns!(fn key(jsons: &[(Split, PathBuf)], wanted: &[Split]) -> Option<String> => { let mut k = String::from("wanted"); for s in Split::ALL { k.push_str(if wanted.contains(&s) { " 1" } else { " 0" }); } for (split, p) in jsons { k.push('\n'); k.push_str(split.as_str()); k.push('\n'); k.push_str(p.to_str()?); k.push('\n'); k.push_str(std::fs::canonicalize(p).ok()?.to_str()?); } Some(k) };);
 
 /// `None` when a path is not UTF-8 (such a dataset is not cached).
 pub(crate) fn encode(a: &Annotations, stamps: &[Stamp]) -> Option<Vec<u8>> {

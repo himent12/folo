@@ -36,16 +36,7 @@ pub fn combine_frame_boxes(
         .collect())
 }
 
-#[inline]
-fn axis_dist(pos: f32, lo: f32, hi: f32) -> f32 {
-    if pos < lo {
-        lo - pos
-    } else if pos > hi {
-        pos - hi
-    } else {
-        0.0
-    }
-}
+crate::short_fns!(#[inline] fn axis_dist(pos: f32, lo: f32, hi: f32) -> f32 => { if pos < lo { lo - pos } else if pos > hi { pos - hi } else { 0.0 } };);
 
 fn rasterize_sample_weights_roi(
     dst: &mut [f32],
@@ -119,11 +110,7 @@ fn rasterize_sample_weights_roi(
     dst.iter().map(|&v| f64::from(v)).sum()
 }
 
-fn dims4_pos(t: &Tensor, label: &str, caller: &str) -> Result<(usize, usize, usize, usize)> {
-    let (b, c, h, w) = expect_dims!(t, dims4, "{caller}: expected 4-D {label}")?;
-    ensure_omni!(b > 0 && c > 0 && h > 0 && w > 0, "{caller}: non-positive dimensions {:?}", t.dims());
-    Ok((b, c, h, w))
-}
+crate::short_fns!(fn dims4_pos(t: &Tensor, label: &str, caller: &str) -> Result<(usize, usize, usize, usize)> => { let (b, c, h, w) = expect_dims!(t, dims4, "{caller}: expected 4-D {label}")?; ensure_omni!(b > 0 && c > 0 && h > 0 && w > 0, "{caller}: non-positive dimensions {:?}", t.dims()); Ok((b, c, h, w)) };);
 
 /// Build a batch-mean-normalized `[B, 1, H, W]` `F32` spatial importance weight map from per-sample
 /// [`FrameBox`]es.
@@ -190,15 +177,7 @@ pub fn build_object_weight_map(
     Ok(if device.is_cpu() { t } else { t.to_device(device)? })
 }
 
-fn resize_nn_axis(t: Tensor, dim: usize, src: usize, dst: usize, device: Device) -> Result<Tensor> {
-    if src == dst {
-        return Ok(t);
-    }
-    let idx_vec: Vec<u32> = (0..dst).map(|i| ((i * src) / dst) as u32).collect();
-    let idx_cpu = Tensor::from_vec(idx_vec, [dst])?;
-    let idx = if device.is_cpu() { idx_cpu } else { idx_cpu.to_device(device)? };
-    Ok(t.index_select(dim, &idx)?)
-}
+crate::short_fns!(fn resize_nn_axis(t: Tensor, dim: usize, src: usize, dst: usize, device: Device) -> Result<Tensor> => { if src == dst { return Ok(t); } let idx_vec: Vec<u32> = (0..dst).map(|i| ((i * src) / dst) as u32).collect(); let idx_cpu = Tensor::from_vec(idx_vec, [dst])?; let idx = if device.is_cpu() { idx_cpu } else { idx_cpu.to_device(device)? }; Ok(t.index_select(dim, &idx)?) };);
 
 /// Build an on-device, detached, batch-mean-normalized `[B, 1, target_h, target_w]` `F32` spatial
 /// importance weight map from the detector's P3 class saliency map `s3_detached`.

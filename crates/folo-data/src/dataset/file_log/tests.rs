@@ -7,21 +7,9 @@ use crate::test_util::{set_mtime, write_file as write};
 use crate::{AugmentConfig, FileDataset};
 use folo_test_support::TestDir;
 
-/// A PNG with a byte behind its end, which no decoder looks at.
-fn png(path: &Path, shade: u8, behind: u8) {
-    let mut bytes =
-        crate::image::encode(&crate::Image::new(40, 30, [shade, 90, 30]), crate::ImageFormat::Png).unwrap();
-    bytes.push(behind);
-    write(path, bytes);
-}
-
-/// Changes the last byte of a file, which keeps its length and time.
-fn change_last_byte(path: &Path) {
-    let time = std::fs::metadata(path).unwrap().modified().unwrap();
-    let mut bytes = std::fs::read(path).unwrap();
-    *bytes.last_mut().unwrap() ^= 1;
-    std::fs::write(path, bytes).unwrap();
-    set_mtime(path, time);
+crate::short_fns! {
+    fn png(path: &Path, shade: u8, behind: u8) => { let mut bytes = crate::image::encode(&crate::Image::new(40, 30, [shade, 90, 30]), crate::ImageFormat::Png).unwrap(); bytes.push(behind); write(path, bytes); } => "A PNG with a byte behind its end, which no decoder looks at.";
+    fn change_last_byte(path: &Path) => { let time = std::fs::metadata(path).unwrap().modified().unwrap(); let mut bytes = std::fs::read(path).unwrap(); *bytes.last_mut().unwrap() ^= 1; std::fs::write(path, bytes).unwrap(); set_mtime(path, time); } => "Changes the last byte of a file, which keeps its length and time.";
 }
 
 fn yolo(root: &Path) {
@@ -68,27 +56,10 @@ fn voc(root: &Path) {
     write(&root.join("ImageSets/Main/val.txt"), "b\n");
 }
 
-fn recorded(root: &Path) -> LoadedDataset {
-    open_recorded(root, &OpenOptions::default(), &[Split::Train, Split::Val]).unwrap()
-}
-
-fn log_of(ds: &LoadedDataset) -> &Arc<FileLog> {
-    ds.train.file_log().unwrap()
-}
-
-/// The names of the files with a role, after a check of every digest against the file.
-fn names(ds: &LoadedDataset, role: FileRole) -> Vec<String> {
-    let log = log_of(ds);
-    let mut names = Vec::new();
-    for f in log.files() {
-        let digest: [u8; 32] = Sha256::digest(std::fs::read(&f.path).unwrap()).into();
-        assert_eq!((f.sha256, log.sha256(&f.path)), (digest, Some(digest)), "{}", f.path.display());
-        if f.role == role {
-            names.push(log.relative(&f.path).unwrap());
-        }
-    }
-    names.sort();
-    names
+crate::short_fns! {
+    fn recorded(root: &Path) -> LoadedDataset => open_recorded(root, &OpenOptions::default(), &[Split::Train, Split::Val]).unwrap();
+    fn log_of(ds: &LoadedDataset) -> &Arc<FileLog> => ds.train.file_log().unwrap();
+    fn names(ds: &LoadedDataset, role: FileRole) -> Vec<String> => { let log = log_of(ds); let mut names = Vec::new(); for f in log.files() { let digest: [u8; 32] = Sha256::digest(std::fs::read(&f.path).unwrap()).into(); assert_eq!((f.sha256, log.sha256(&f.path)), (digest, Some(digest)), "{}", f.path.display()); if f.role == role { names.push(log.relative(&f.path).unwrap()); } } names.sort(); names } => "The names of the files with a role, after a check of every digest against the file.";
 }
 
 #[test]
@@ -169,11 +140,7 @@ fn a_picture_that_is_left_out_is_named_with_its_reason() {
     assert_eq!(voc_left.len(), 2);
 }
 
-/// The first epoch of a loader over the training pictures: the error, if there is one.
-fn epoch(ds: &FileDataset, cache: CacheMode, augment: Option<AugmentConfig>) -> Result<()> {
-    let cfg = LoaderConfig { batch_size: 2, imgsz: 32, workers: 2, cache, augment, ..Default::default() };
-    DataLoader::new(Arc::new(ds.clone()), cfg).unwrap().epoch(0).try_for_each(|b| b.map(drop))
-}
+crate::short_fns!(fn epoch(ds: &FileDataset, cache: CacheMode, augment: Option<AugmentConfig>) -> Result<()> => { let cfg = LoaderConfig { batch_size: 2, imgsz: 32, workers: 2, cache, augment, ..Default::default() }; DataLoader::new(Arc::new(ds.clone()), cfg).unwrap().epoch(0).try_for_each(|b| b.map(drop)) } => "The first epoch of a loader over the training pictures: the error, if there is one.";);
 
 #[test]
 fn a_picture_with_other_content_is_refused_when_it_is_read() {

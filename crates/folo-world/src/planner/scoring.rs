@@ -111,63 +111,31 @@ impl<F> BranchScorer for F
 where
     F: FnMut(&BranchScoreContext<'_>) -> Result<(Vec<f32>, Vec<f32>)>,
 {
-    fn score_step(&mut self, ctx: &BranchScoreContext<'_>) -> Result<(Vec<f32>, Vec<f32>)> {
-        self(ctx)
-    }
+    crate::short_fns!(fn score_step(&mut self, ctx: &BranchScoreContext<'_>) -> Result<(Vec<f32>, Vec<f32>)> => self(ctx););
 }
 
-#[inline]
-pub(crate) fn slice_f32_to_f64(vals: &[f32]) -> Vec<f64> {
-    vals.iter().map(|&v| f64::from(v)).collect()
+crate::short_fns! {
+    #[inline] pub(crate) fn slice_f32_to_f64(vals: &[f32]) -> Vec<f64> => vals.iter().map(|&v| f64::from(v)).collect();
+    #[inline] pub(crate) fn dones_to_alive_f64(dones: &[f64]) -> Vec<f64> => dones.iter().map(|&d| (1.0 - d.clamp(0.0, 1.0)).clamp(0.0, 1.0)).collect();
+    #[inline] pub(crate) fn narrow_batch(t: &Tensor, batch: usize, active: usize) -> Result<Tensor> => Ok(if active == batch { t.clone() } else { t.narrow(0, 0, active)? });
+    #[inline] pub(crate) fn checked_f64_to_f32(val: f64, label: impl std::fmt::Display) -> Result<f32> => { let f = val as f32; invalid_if!(!f.is_finite(), "{label} ({val}) is non-finite in f32"); Ok(f) } => "Narrow a finite `f64` scalar to `f32`, returning [`WorldError::Invalid`] if the narrowed value\noverflows to `±inf` or is `NaN`.";
 }
 
-#[inline]
-pub(crate) fn dones_to_alive_f64(dones: &[f64]) -> Vec<f64> {
-    dones.iter().map(|&d| (1.0 - d.clamp(0.0, 1.0)).clamp(0.0, 1.0)).collect()
-}
-
-#[inline]
-pub(crate) fn narrow_batch(t: &Tensor, batch: usize, active: usize) -> Result<Tensor> {
-    Ok(if active == batch { t.clone() } else { t.narrow(0, 0, active)? })
-}
-
-/// Narrow a finite `f64` scalar to `f32`, returning [`WorldError::Invalid`] if the narrowed value
-/// overflows to `±inf` or is `NaN`.
-#[inline]
-pub(crate) fn checked_f64_to_f32(val: f64, label: impl std::fmt::Display) -> Result<f32> {
-    let f = val as f32;
-    invalid_if!(!f.is_finite(), "{label} ({val}) is non-finite in f32");
-    Ok(f)
-}
-
-/// Accumulates discounted, optionally survival-weighted returns across parallel candidate branches.
-///
-/// For each rollout transition `t` (`discount_pow = gamma^t`), each active branch `b` updates:
-/// - When `survival_weighting == true`:
-///   `return_b += gamma^t * (surv_b * reward_{b,t} - terminal_penalty * surv_b * done_prob_{b,t})`
-/// - When `survival_weighting == false`:
-///   `return_b += gamma^t * (reward_{b,t} - terminal_penalty * done_prob_{b,t})`
-/// - Always: `surv_b *= 1.0 - done_prob_{b,t}.clamp(0.0, 1.0)`
-#[derive(Debug, Clone)]
-pub struct TrajectoryAccumulator {
-    returns: Vec<f64>,
-    survivals: Vec<f64>,
-    discount: f64,
-    terminal_penalty: f64,
-    survival_weighting: bool,
+crate::pub_structs! {
+    /// Accumulates discounted, optionally survival-weighted returns across parallel candidate branches.
+    ///
+    /// For each rollout transition `t` (`discount_pow = gamma^t`), each active branch `b` updates:
+    /// - When `survival_weighting == true`:
+    ///   `return_b += gamma^t * (surv_b * reward_{b,t} - terminal_penalty * surv_b * done_prob_{b,t})`
+    /// - When `survival_weighting == false`:
+    ///   `return_b += gamma^t * (reward_{b,t} - terminal_penalty * done_prob_{b,t})`
+    /// - Always: `surv_b *= 1.0 - done_prob_{b,t}.clamp(0.0, 1.0)`
+    #[derive(Debug, Clone)]
+    pub struct TrajectoryAccumulator { returns: Vec<f64>, survivals: Vec<f64>, discount: f64, terminal_penalty: f64, survival_weighting: bool, }
 }
 
 impl TrajectoryAccumulator {
-    /// Create an accumulator for `count` branches starting at `return = 0.0` and `survival = 1.0`.
-    pub fn new(count: usize, discount: f32, terminal_penalty: f32, survival_weighting: bool) -> Self {
-        Self {
-            returns: vec![0.0; count],
-            survivals: vec![1.0; count],
-            discount: f64::from(discount),
-            terminal_penalty: f64::from(terminal_penalty),
-            survival_weighting,
-        }
-    }
+    crate::short_fns!(pub fn new(count: usize, discount: f32, terminal_penalty: f32, survival_weighting: bool) -> Self => { Self { returns: vec![0.0; count], survivals: vec![1.0; count], discount: f64::from(discount), terminal_penalty: f64::from(terminal_penalty), survival_weighting, } } => "Create an accumulator for `count` branches starting at `return = 0.0` and `survival = 1.0`.";);
 
     /// Create an accumulator initialised from existing `(returns, survivals)` (e.g. expanded beam
     /// children inheriting their parent beam's cumulative return and survival probability).
@@ -217,18 +185,7 @@ impl TrajectoryAccumulator {
         self.accumulate_f64_full(rollout_step, &rew_f64, &done_f64, &alive_f64, None, None)
     }
 
-    /// Accumulate one rollout step from `f32` rewards and full-precision `f64` `(done_probs, alive_probs)`.
-    #[doc(hidden)]
-    pub fn accumulate_f64_probs(
-        &mut self,
-        rollout_step: usize,
-        rewards: &[f32],
-        done_probs: &[f64],
-        alive_probs: &[f64],
-    ) -> Result<()> {
-        let rew_f64 = slice_f32_to_f64(rewards);
-        self.accumulate_f64_full(rollout_step, &rew_f64, done_probs, alive_probs, None, None)
-    }
+    crate::short_fns!(#[doc(hidden)] pub fn accumulate_f64_probs( &mut self, rollout_step: usize, rewards: &[f32], done_probs: &[f64], alive_probs: &[f64], ) -> Result<()> => { let rew_f64 = slice_f32_to_f64(rewards); self.accumulate_f64_full(rollout_step, &rew_f64, done_probs, alive_probs, None, None) } => "Accumulate one rollout step from `f32` rewards and full-precision `f64` `(done_probs, alive_probs)`.";);
 
     fn accumulate_f64_full(
         &mut self,
@@ -393,26 +350,10 @@ impl TrajectoryAccumulator {
         }
     }
 
-    /// Current cumulative returns in `f64`.
-    pub fn returns_f64(&self) -> &[f64] {
-        &self.returns
-    }
-
-    /// Current cumulative survival probabilities in `f64`.
-    pub fn survivals_f64(&self) -> &[f64] {
-        &self.survivals
-    }
-
-    /// Consume this accumulator and return full-precision `(returns, survivals)` in `f64`,
-    /// validating that every entry is finite.
-    pub(crate) fn finish_f64(self) -> Result<(Vec<f64>, Vec<f64>)> {
-        for (b, (&r, &s)) in self.returns.iter().zip(&self.survivals).enumerate() {
-            invalid_if!(
-                !r.is_finite() || !s.is_finite(),
-                "TrajectoryAccumulator::finish_f64: branch {b} return ({r}) or survival ({s}) is non-finite"
-            );
-        }
-        Ok((self.returns, self.survivals))
+    crate::short_fns! {
+        pub fn returns_f64(&self) -> &[f64] => &self.returns => "Current cumulative returns in `f64`.";
+        pub fn survivals_f64(&self) -> &[f64] => &self.survivals => "Current cumulative survival probabilities in `f64`.";
+        pub(crate) fn finish_f64(self) -> Result<(Vec<f64>, Vec<f64>)> => { for (b, (&r, &s)) in self.returns.iter().zip(&self.survivals).enumerate() { invalid_if!( !r.is_finite() || !s.is_finite(), "TrajectoryAccumulator::finish_f64: branch {b} return ({r}) or survival ({s}) is non-finite" ); } Ok((self.returns, self.survivals)) } => "Consume this accumulator and return full-precision `(returns, survivals)` in `f64`,\nvalidating that every entry is finite.";
     }
 
     /// Convert accumulated `(returns, survivals)` to `f32`, validating finiteness.
@@ -432,25 +373,11 @@ impl TrajectoryAccumulator {
     }
 }
 
-pub(crate) struct ExtractedStepScores {
-    pub rewards: Vec<f32>,
-    pub done_probs_f64: Vec<f64>,
-    pub alive_probs_f64: Vec<f64>,
+crate::pub_structs! {
+    pub(crate) struct ExtractedStepScores { pub rewards: Vec<f32>, pub done_probs_f64: Vec<f64>, pub alive_probs_f64: Vec<f64>, }
 }
 
-/// Decode raw symlog reward predictions into finite `f32` rewards.
-#[doc(hidden)]
-pub fn decode_symlog_rewards(vals: &[f32], op: &str) -> Result<Vec<f32>> {
-    vals.iter()
-        .enumerate()
-        .map(|(branch, &raw)| {
-            invalid_if!(!raw.is_finite(), "{op}: branch {branch} produced non-finite symlog reward ({raw})");
-            let dec = symexp_f32(raw);
-            invalid_if!(!dec.is_finite(), "{op}: branch {branch} symexp({raw}) overflowed f32");
-            Ok(dec)
-        })
-        .collect()
-}
+crate::short_fns!(#[doc(hidden)] pub fn decode_symlog_rewards(vals: &[f32], op: &str) -> Result<Vec<f32>> => vals.iter() .enumerate() .map(|(branch, &raw)| { invalid_if!(!raw.is_finite(), "{op}: branch {branch} produced non-finite symlog reward ({raw})"); let dec = symexp_f32(raw); invalid_if!(!dec.is_finite(), "{op}: branch {branch} symexp({raw}) overflowed f32"); Ok(dec) }) .collect() => "Decode raw symlog reward predictions into finite `f32` rewards.";);
 
 /// Decode `[N, 2]` done logits into full-precision `f64` `(P(done), P(alive))` vectors.
 #[doc(hidden)]
@@ -466,30 +393,10 @@ pub fn decode_done_logits_f64(vals: &[f32], op: &str) -> Result<(Vec<f64>, Vec<f
     Ok((dones, alives))
 }
 
-/// Derive a per-chunk root state with deterministic independent-noise seed mixing.
-#[doc(hidden)]
-pub fn chunk_root_state(
-    root_state: &BatchedRolloutState,
-    noise_mode: BatchedNoiseMode,
-    iter_tag: u64,
-    chunk_idx: usize,
-) -> BatchedRolloutState {
-    let mut chunk_root = root_state.clone();
-    if matches!(noise_mode, BatchedNoiseMode::Independent) && (chunk_idx > 0 || iter_tag > 0) {
-        chunk_root.seed = mix_seed(&[root_state.seed, iter_tag, chunk_idx as u64, 0x4D50_4349]);
-    }
-    chunk_root
-}
-
-/// Number of leading lanes that hold a trajectory.
-fn used_lanes(lanes: &[usize]) -> usize {
-    lanes.iter().max().map_or(0, |last| last + 1)
-}
-
-/// Repeat the `N` values of each lane for every trajectory in it.
-fn per_trajectory<const N: usize>(vals: &[f32], lanes: &[usize]) -> Vec<f32> {
-    let vals = vals.as_chunks::<N>().0;
-    lanes.iter().flat_map(|&lane| vals[lane]).collect()
+crate::short_fns! {
+    #[doc(hidden)] pub fn chunk_root_state( root_state: &BatchedRolloutState, noise_mode: BatchedNoiseMode, iter_tag: u64, chunk_idx: usize, ) -> BatchedRolloutState => { let mut chunk_root = root_state.clone(); if matches!(noise_mode, BatchedNoiseMode::Independent) && (chunk_idx > 0 || iter_tag > 0) { chunk_root.seed = mix_seed(&[root_state.seed, iter_tag, chunk_idx as u64, 0x4D50_4349]); } chunk_root } => "Derive a per-chunk root state with deterministic independent-noise seed mixing.";
+    fn used_lanes(lanes: &[usize]) -> usize => lanes.iter().max().map_or(0, |last| last + 1) => "Number of leading lanes that hold a trajectory.";
+    fn per_trajectory<const N: usize>(vals: &[f32], lanes: &[usize]) -> Vec<f32> => { let vals = vals.as_chunks::<N>().0; lanes.iter().flat_map(|&lane| vals[lane]).collect() } => "Repeat the `N` values of each lane for every trajectory in it.";
 }
 
 /// Extract per-branch model rewards and full-precision `f64` `(P(done), P(running))` probabilities
@@ -526,26 +433,21 @@ pub(crate) fn extract_step_scores(step: &BatchedRolloutStep, lanes: &[usize]) ->
     Ok(ExtractedStepScores { rewards, done_probs_f64, alive_probs_f64 })
 }
 
-/// Full-precision `f64` scored trajectory evaluation outputs.
-pub(crate) struct BatchEvalOutput {
-    pub returns: Vec<f64>,
-    pub survivals: Vec<f64>,
-    pub imagined_steps: usize,
+crate::pub_structs! {
+    /// Full-precision `f64` scored trajectory evaluation outputs.
+    pub(crate) struct BatchEvalOutput { pub returns: Vec<f64>, pub survivals: Vec<f64>, pub imagined_steps: usize, }
 }
 
 /// Bound retained GPU outputs independently of horizon and action repeat. Each entry
 /// holds only two heads (at most 3 * batch_size floats), never frames or memory.
 const SCORE_BATCH: usize = 16;
 
-/// Scores up to the next planning decision (one candidate chunk or one beam expansion).
-pub(super) struct RolloutScores<'a, 's> {
-    acc: TrajectoryAccumulator,
-    scorer: Option<&'a mut (dyn BranchScorer + 's)>,
-    gpu: Option<folo_gpu::GpuContext>,
-    pending: Vec<[Tensor; 2]>,
-    /// Lanes of the trajectories in each pending step.
-    lanes: Vec<Vec<usize>>,
-    first_step: usize,
+crate::pub_structs! {
+    /// Scores up to the next planning decision (one candidate chunk or one beam expansion).
+    pub(super) struct RolloutScores<'a, 's> {
+        acc: TrajectoryAccumulator, scorer: Option<&'a mut (dyn BranchScorer + 's)>, gpu: Option<folo_gpu::GpuContext>,
+        pending: Vec<[Tensor; 2]>, lanes: Vec<Vec<usize>> => "Lanes of the trajectories in each pending step.", first_step: usize,
+    }
 }
 
 impl<'a, 's> RolloutScores<'a, 's> {
@@ -568,27 +470,9 @@ impl<'a, 's> RolloutScores<'a, 's> {
         Self { acc, scorer, gpu, pending: Vec::new(), lanes: Vec::new(), first_step: 0 }
     }
 
-    fn flush(&mut self) -> Result<()> {
-        if self.pending.is_empty() {
-            return Ok(());
-        }
-        let gpu = self.gpu.as_ref().expect("queued GPU scores");
-        let refs: Vec<_> = self.pending.as_flattened().iter().collect();
-        let host = folo_gpu::download_many(gpu, &refs)?;
-        self.pending.clear();
-        let lanes = std::mem::take(&mut self.lanes);
-        self.accumulate_pairs(host.as_chunks::<2>().0, &lanes)
-    }
-
-    fn accumulate_pairs(&mut self, host: &[[Tensor; 2]], lanes: &[Vec<usize>]) -> Result<()> {
-        for (i, ([reward, done], lanes)) in host.iter().zip(lanes).enumerate() {
-            let rewards = reward
-                .with_f32_slice(|v| decode_symlog_rewards(&per_trajectory::<1>(v, lanes), "rewards"))??;
-            let (dones, alive) = done
-                .with_f32_slice(|v| decode_done_logits_f64(&per_trajectory::<2>(v, lanes), "done_probs"))??;
-            self.acc.accumulate_f64_probs(self.first_step + i, &rewards, &dones, &alive)?;
-        }
-        Ok(())
+    crate::short_fns! {
+        fn flush(&mut self) -> Result<()> => { if self.pending.is_empty() { return Ok(()); } let gpu = self.gpu.as_ref().expect("queued GPU scores"); let refs: Vec<_> = self.pending.as_flattened().iter().collect(); let host = folo_gpu::download_many(gpu, &refs)?; self.pending.clear(); let lanes = std::mem::take(&mut self.lanes); self.accumulate_pairs(host.as_chunks::<2>().0, &lanes) };
+        fn accumulate_pairs(&mut self, host: &[[Tensor; 2]], lanes: &[Vec<usize>]) -> Result<()> => { for (i, ([reward, done], lanes)) in host.iter().zip(lanes).enumerate() { let rewards = reward .with_f32_slice(|v| decode_symlog_rewards(&per_trajectory::<1>(v, lanes), "rewards"))??; let (dones, alive) = done .with_f32_slice(|v| decode_done_logits_f64(&per_trajectory::<2>(v, lanes), "done_probs"))??; self.acc.accumulate_f64_probs(self.first_step + i, &rewards, &dones, &alive)?; } Ok(()) };
     }
 
     /// Stage only standard head pairs. An unexpected schema takes the ordinary
@@ -667,20 +551,10 @@ impl<'a, 's> RolloutScores<'a, 's> {
         Ok(())
     }
 
-    pub(super) fn finish(mut self) -> Result<(Vec<f64>, Vec<f64>)> {
-        self.flush()?;
-        self.acc.finish_f64()
-    }
+    crate::short_fns!(pub(super) fn finish(mut self) -> Result<(Vec<f64>, Vec<f64>)> => { self.flush()?; self.acc.finish_f64() };);
 }
 
-/// Repeat the first action to fill unused slots in a nonempty partial batch.
-#[doc(hidden)]
-#[inline]
-pub fn pad_actions_to_batch(step_actions: &mut Vec<Action>, batch_size: usize) {
-    if !step_actions.is_empty() && step_actions.len() < batch_size {
-        step_actions.resize(batch_size, step_actions[0].clone());
-    }
-}
+crate::short_fns!(#[doc(hidden)] #[inline] pub fn pad_actions_to_batch(step_actions: &mut Vec<Action>, batch_size: usize) => { if !step_actions.is_empty() && step_actions.len() < batch_size { step_actions.resize(batch_size, step_actions[0].clone()); } } => "Repeat the first action to fill unused slots in a nonempty partial batch.";);
 
 /// Evaluate `sequences` (each of length `config.horizon`) in chunks of `engine.batch_size()`
 /// starting from `root_state`, using `step_batch_latents` (zero pixel/VAE decoding).
@@ -756,38 +630,19 @@ mod tests {
     crate::define_shared_world_model!(Shared);
 
     // Delegating the ODE sampler says nothing about storage in a single Euler forward.
-    struct ReusedReward {
-        inner: FlowWorldModel,
-        scratch: Tensor,
+    crate::pub_structs! {
+        struct ReusedReward { inner: FlowWorldModel, scratch: Tensor, }
     }
 
     impl Module for ReusedReward {
-        fn visit_children(&self, visit: &mut dyn FnMut(&str, &dyn Module)) {
-            visit("inner", &self.inner);
-        }
+        crate::short_fns!(fn visit_children(&self, visit: &mut dyn FnMut(&str, &dyn Module)) => { visit("inner", &self.inner); };);
     }
 
     impl WorldModel for ReusedReward {
-        fn config(&self) -> &WorldModelConfig {
-            self.inner.config()
-        }
-
-        fn native_sampler(&self) -> Option<NativeSampler<'_>> {
-            self.inner.native_sampler()
-        }
-
-        fn predict_velocity(
-            &self,
-            x: &Tensor,
-            context: &Tensor,
-            t: &Tensor,
-            tau: &Tensor,
-            action: &Tensor,
-        ) -> Result<VelocityOutput> {
-            let mut out = self.inner.predict_velocity(x, context, t, tau, action)?;
-            self.scratch.copy_from(out.reward.as_ref().unwrap())?;
-            out.reward = Some(self.scratch.clone());
-            Ok(out)
+        crate::short_fns! {
+            fn config(&self) -> &WorldModelConfig => self.inner.config();
+            fn native_sampler(&self) -> Option<NativeSampler<'_>> => self.inner.native_sampler();
+            fn predict_velocity( &self, x: &Tensor, context: &Tensor, t: &Tensor, tau: &Tensor, action: &Tensor, ) -> Result<VelocityOutput> => { let mut out = self.inner.predict_velocity(x, context, t, tau, action)?; self.scratch.copy_from(out.reward.as_ref().unwrap())?; out.reward = Some(self.scratch.clone()); Ok(out) };
         }
     }
 

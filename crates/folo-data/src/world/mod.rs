@@ -83,23 +83,8 @@ use std::path::Path;
 pub(crate) use crate::dataset::labels::strip_bom;
 pub(crate) use crate::error::{bail_cfg, bail_fmt, ensure_cfg, ensure_fmt};
 
-/// Guards `path` against the process-wide read confinement rule, mapping failures to [`DataError::Io`].
-#[inline]
-pub(crate) fn guard_io(path: &Path) -> Result<()> {
-    crate::guard::check(path).map_err(|e| DataError::io(path, e))
-}
-
-/// Checked RGB24 byte count `width * height * 3`, returning `None` on overflow.
-#[inline]
-pub(crate) fn checked_rgb_bytes(width: u32, height: u32) -> Option<usize> {
-    (width as usize).checked_mul(height as usize).and_then(|px| px.checked_mul(3))
-}
-
-/// Validates that `v` is finite and lies in `[lo, hi]`.
-#[inline]
-pub(crate) fn check_closed_f32(label: &str, v: f32, lo: f32, hi: f32) -> Result<()> {
-    if !v.is_finite() || v < lo || v > hi {
-        bail_cfg!("{label} must be finite in [{lo}, {hi}], got {v}");
-    }
-    Ok(())
+crate::short_fns! {
+    #[inline] pub(crate) fn guard_io(path: &Path) -> Result<()> => crate::guard::check(path).map_err(|e| DataError::io(path, e)) => "Guards `path` against the process-wide read confinement rule, mapping failures to [`DataError::Io`].";
+    #[inline] pub(crate) fn checked_rgb_bytes(width: u32, height: u32) -> Option<usize> => (width as usize).checked_mul(height as usize).and_then(|px| px.checked_mul(3)) => "Checked RGB24 byte count `width * height * 3`, returning `None` on overflow.";
+    #[inline] pub(crate) fn check_closed_f32(label: &str, v: f32, lo: f32, hi: f32) -> Result<()> => { if !v.is_finite() || v < lo || v > hi { bail_cfg!("{label} must be finite in [{lo}, {hi}], got {v}"); } Ok(()) } => "Validates that `v` is finite and lies in `[lo, hi]`.";
 }

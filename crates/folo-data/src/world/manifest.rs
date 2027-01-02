@@ -29,35 +29,14 @@ crate::data_enums! {
 }
 
 impl FrameCodec {
-    /// Wire code stored in the `.fep` shard header.
-    pub fn to_u32(self) -> u32 {
-        self as u32
-    }
-
-    /// Parses a wire code from a `.fep` shard header.
-    pub fn from_u32(v: u32) -> Option<Self> {
-        [FrameCodec::RawRgb24, FrameCodec::Png, FrameCodec::Jpeg].get(v as usize).copied()
-    }
-
-    /// Typical file extension for loose frame storage.
-    pub fn extension(self) -> &'static str {
-        ["rgb", "png", "jpg"][self as usize]
+    crate::short_fns! {
+        pub fn to_u32(self) -> u32 => self as u32 => "Wire code stored in the `.fep` shard header.";
+        pub fn from_u32(v: u32) -> Option<Self> => [FrameCodec::RawRgb24, FrameCodec::Png, FrameCodec::Jpeg].get(v as usize).copied() => "Parses a wire code from a `.fep` shard header.";
+        pub fn extension(self) -> &'static str => ["rgb", "png", "jpg"][self as usize] => "Typical file extension for loose frame storage.";
     }
 }
 
-fn deserialize_string_or_vec<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<String>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum OneOrMany {
-        One(String),
-        Many(Vec<String>),
-    }
-    match Option::<OneOrMany>::deserialize(d)? {
-        None => Ok(Vec::new()),
-        Some(OneOrMany::One(s)) => Ok(vec![s]),
-        Some(OneOrMany::Many(v)) => Ok(v),
-    }
-}
+crate::short_fns!(fn deserialize_string_or_vec<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<String>, D::Error> => { #[derive(Deserialize)] #[serde(untagged)] enum OneOrMany { One(String), Many(Vec<String>), } match Option::<OneOrMany>::deserialize(d)? { None => Ok(Vec::new()), Some(OneOrMany::One(s)) => Ok(vec![s]), Some(OneOrMany::Many(v)) => Ok(v), } };);
 
 crate::data_structs! {
     /// Relative shard paths (for [`WorldStorage::Packed`]) or episode directory paths (for [`WorldStorage::Frames`])
@@ -90,54 +69,19 @@ crate::data_structs! {
 }
 
 impl WorldSplits {
-    /// Paths configured for `split`.
-    pub fn paths(&self, split: Split) -> &[String] {
-        match split {
-            Split::Train => &self.train,
-            Split::Val => &self.val,
-            Split::Test => &self.test,
-        }
-    }
-
-    /// Mutable paths configured for `split`.
-    pub fn paths_mut(&mut self, split: Split) -> &mut Vec<String> {
-        match split {
-            Split::Train => &mut self.train,
-            Split::Val => &mut self.val,
-            Split::Test => &mut self.test,
-        }
-    }
-
-    /// True if all splits are empty.
-    pub fn is_empty(&self) -> bool {
-        self.train.is_empty() && self.val.is_empty() && self.test.is_empty()
+    crate::short_fns! {
+        pub fn paths(&self, split: Split) -> &[String] => { match split { Split::Train => &self.train, Split::Val => &self.val, Split::Test => &self.test, } } => "Paths configured for `split`.";
+        pub fn paths_mut(&mut self, split: Split) -> &mut Vec<String> => { match split { Split::Train => &mut self.train, Split::Val => &mut self.val, Split::Test => &mut self.test, } } => "Mutable paths configured for `split`.";
+        pub fn is_empty(&self) -> bool => self.train.is_empty() && self.val.is_empty() && self.test.is_empty() => "True if all splits are empty.";
     }
 }
 
 impl WorldManifest {
-    /// Parses a `world.yaml` string and validates every field.
-    pub fn from_yaml_str(text: &str) -> Result<Self> {
-        let manifest: Self = serde_yaml::from_str(strip_bom(text))
-            .map_err(|e| DataError::Format(format!("invalid world.yaml: {e}")))?;
-        manifest.validate()?;
-        Ok(manifest)
-    }
-
-    /// Serialises this manifest to YAML.
-    pub fn to_yaml_string(&self) -> Result<String> {
-        self.validate()?;
-        serde_yaml::to_string(self)
-            .map_err(|e| DataError::Format(format!("failed to serialise world.yaml: {e}")))
-    }
-
-    /// Reads and validates a `world.yaml` file (honouring [`crate::guard::check`]).
-    pub fn read_from(path: &Path) -> Result<Self> {
-        Self::from_yaml_str(&read_string_guarded(path)?)
-    }
-
-    /// Writes this manifest to `path`.
-    pub fn write_to(&self, path: &Path) -> Result<()> {
-        write_io(path, self.to_yaml_string()?)
+    crate::short_fns! {
+        pub fn from_yaml_str(text: &str) -> Result<Self> => { let manifest: Self = serde_yaml::from_str(strip_bom(text)) .map_err(|e| DataError::Format(format!("invalid world.yaml: {e}")))?; manifest.validate()?; Ok(manifest) } => "Parses a `world.yaml` string and validates every field.";
+        pub fn to_yaml_string(&self) -> Result<String> => { self.validate()?; serde_yaml::to_string(self) .map_err(|e| DataError::Format(format!("failed to serialise world.yaml: {e}"))) } => "Serialises this manifest to YAML.";
+        pub fn read_from(path: &Path) -> Result<Self> => Self::from_yaml_str(&read_string_guarded(path)?) => "Reads and validates a `world.yaml` file (honouring [`crate::guard::check`]).";
+        pub fn write_to(&self, path: &Path) -> Result<()> => write_io(path, self.to_yaml_string()?) => "Writes this manifest to `path`.";
     }
 
     /// Validates all manifest fields.
@@ -186,13 +130,4 @@ pub fn locate_world(path: &Path) -> Result<WorldLocation> {
     ))
 }
 
-/// Returns `true` if `path` looks like a world dataset (a `world.yaml`/`world.yml` file or a directory holding one).
-pub fn is_world_dataset(path: &Path) -> bool {
-    if path.is_file() {
-        return path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case("world.yaml") || n.eq_ignore_ascii_case("world.yml"));
-    }
-    path.is_dir() && (path.join(WORLD_MANIFEST_FILE).is_file() || path.join("world.yml").is_file())
-}
+crate::short_fns!(pub fn is_world_dataset(path: &Path) -> bool => { if path.is_file() { return path .file_name() .and_then(|s| s.to_str()) .is_some_and(|n| n.eq_ignore_ascii_case("world.yaml") || n.eq_ignore_ascii_case("world.yml")); } path.is_dir() && (path.join(WORLD_MANIFEST_FILE).is_file() || path.join("world.yml").is_file()) } => "Returns `true` if `path` looks like a world dataset (a `world.yaml`/`world.yml` file or a directory holding one).";);

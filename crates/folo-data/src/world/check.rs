@@ -40,18 +40,7 @@ crate::data_enums! {
 }
 
 impl WorldCheckKind {
-    /// Severity level of this issue category.
-    pub fn severity(self) -> Severity {
-        match self {
-            WorldCheckKind::DuplicateEpisodeId
-            | WorldCheckKind::CrossSplitLeakage
-            | WorldCheckKind::DegenerateActions
-            | WorldCheckKind::SceneCut
-            | WorldCheckKind::StepsAfterDone
-            | WorldCheckKind::Other => Severity::Warning,
-            _ => Severity::Error,
-        }
-    }
+    crate::short_fns!(pub fn severity(self) -> Severity => { match self { WorldCheckKind::DuplicateEpisodeId | WorldCheckKind::CrossSplitLeakage | WorldCheckKind::DegenerateActions | WorldCheckKind::SceneCut | WorldCheckKind::StepsAfterDone | WorldCheckKind::Other => Severity::Warning, _ => Severity::Error, } } => "Severity level of this issue category.";);
 }
 
 crate::data_structs! {
@@ -93,101 +82,39 @@ impl StepsAfterDone {
     pub const ADVICE: &str = "if these are separate games, import each one from its own folder or video; if done only \
                               means a lost life, nothing has to change";
 
-    /// Looks for a step with `done` whose next step is not done. A `done` that stays on until the end is fine.
-    pub fn find(episode_id: &str, dones: &[DoneFlag]) -> Option<Self> {
-        let mut steps = (1..dones.len()).filter(|&i| dones[i - 1].is_done() && !dones[i].is_done());
-        let step = steps.next()? - 1;
-        Some(StepsAfterDone { episode_id: episode_id.to_string(), step, times: 1 + steps.count() })
-    }
+    crate::short_fns!(pub fn find(episode_id: &str, dones: &[DoneFlag]) -> Option<Self> => { let mut steps = (1..dones.len()).filter(|&i| dones[i - 1].is_done() && !dones[i].is_done()); let step = steps.next()? - 1; Some(StepsAfterDone { episode_id: episode_id.to_string(), step, times: 1 + steps.count() }) } => "Looks for a step with `done` whose next step is not done. A `done` that stays on until the end is fine.";);
 }
 
 impl std::fmt::Display for StepsAfterDone {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let StepsAfterDone { episode_id, step, times } = self;
-        write!(f, "episode `{episode_id}` goes on after done at step {step}")?;
-        if *times > 1 { write!(f, " ({times} times in all)") } else { Ok(()) }
-    }
+    crate::short_fns!(fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result => { let StepsAfterDone { episode_id, step, times } = self; write!(f, "episode `{episode_id}` goes on after done at step {step}")?; if *times > 1 { write!(f, " ({times} times in all)") } else { Ok(()) } };);
 }
 
 impl WorldCheckIssue {
-    fn new(
-        kind: WorldCheckKind,
-        split: Option<Split>,
-        episode_id: Option<&str>,
-        file: &Path,
-        message: impl Into<String>,
-        fix: Option<&str>,
-    ) -> Self {
-        WorldCheckIssue {
-            kind,
-            severity: kind.severity(),
-            split,
-            episode_id: episode_id.map(str::to_string),
-            file: file.to_path_buf(),
-            message: message.into(),
-            fix: fix.map(str::to_string),
-        }
-    }
+    crate::short_fns!(fn new( kind: WorldCheckKind, split: Option<Split>, episode_id: Option<&str>, file: &Path, message: impl Into<String>, fix: Option<&str>, ) -> Self => { WorldCheckIssue { kind, severity: kind.severity(), split, episode_id: episode_id.map(str::to_string), file: file.to_path_buf(), message: message.into(), fix: fix.map(str::to_string), } };);
 }
 
 impl WorldCheckReport {
-    /// True if any [`Severity::Error`] issue was found.
-    pub fn has_errors(&self) -> bool {
-        self.issues.iter().any(|i| i.severity == Severity::Error)
-    }
-    /// Count of [`Severity::Error`] issues.
-    pub fn error_count(&self) -> usize {
-        self.issues.iter().filter(|i| i.severity == Severity::Error).count()
-    }
-    /// Count of [`Severity::Warning`] issues.
-    pub fn warning_count(&self) -> usize {
-        self.issues.iter().filter(|i| i.severity == Severity::Warning).count()
-    }
-    /// True if zero issues of any severity were reported.
-    pub fn is_clean(&self) -> bool {
-        self.issues.is_empty()
+    crate::short_fns! {
+        pub fn has_errors(&self) -> bool => self.issues.iter().any(|i| i.severity == Severity::Error) => "True if any [`Severity::Error`] issue was found.";
+        pub fn error_count(&self) -> usize => self.issues.iter().filter(|i| i.severity == Severity::Error).count() => "Count of [`Severity::Error`] issues.";
+        pub fn warning_count(&self) -> usize => self.issues.iter().filter(|i| i.severity == Severity::Warning).count() => "Count of [`Severity::Warning`] issues.";
+        pub fn is_clean(&self) -> bool => self.issues.is_empty() => "True if zero issues of any severity were reported.";
     }
 }
 
-struct CheckCtx<'a> {
-    manifest: &'a WorldManifest,
-    opts: &'a WorldCheckOptions,
-    cut_detector: Option<SceneCutDetector>,
-    report: WorldCheckReport,
-    id_splits: HashMap<String, Split>,
-    hash_splits: HashMap<u64, (Split, String)>,
-    split: Split,
-    seen_in_split: HashSet<String>,
-    discrete_seen: HashSet<u32>,
-    cont_min: Vec<f32>,
-    cont_max: Vec<f32>,
-    split_transitions: usize,
+crate::pub_structs! {
+    struct CheckCtx<'a> {
+        manifest: &'a WorldManifest, opts: &'a WorldCheckOptions, cut_detector: Option<SceneCutDetector>, report: WorldCheckReport,
+        id_splits: HashMap<String, Split>, hash_splits: HashMap<u64, (Split, String)>, split: Split, seen_in_split: HashSet<String>,
+        discrete_seen: HashSet<u32>, cont_min: Vec<f32>, cont_max: Vec<f32>, split_transitions: usize,
+    }
 }
 
 impl<'a> CheckCtx<'a> {
-    fn push(
-        &mut self,
-        kind: WorldCheckKind,
-        ep: Option<&str>,
-        file: &Path,
-        msg: impl Into<String>,
-        fix: Option<&str>,
-    ) {
-        self.report.issues.push(WorldCheckIssue::new(kind, Some(self.split), ep, file, msg, fix));
-    }
-
-    fn err(&mut self, kind: WorldCheckKind, ep: Option<&str>, file: &Path, msg: impl Into<String>) {
-        self.push(kind, ep, file, msg, None);
-    }
-
-    fn guard_ep(&mut self, ep: Option<&str>, path: &Path) -> bool {
-        match crate::guard::check(path) {
-            Ok(()) => true,
-            Err(e) => {
-                self.err(WorldCheckKind::CorruptEpisode, ep, path, e.to_string());
-                false
-            }
-        }
+    crate::short_fns! {
+        fn push( &mut self, kind: WorldCheckKind, ep: Option<&str>, file: &Path, msg: impl Into<String>, fix: Option<&str>, ) => { self.report.issues.push(WorldCheckIssue::new(kind, Some(self.split), ep, file, msg, fix)); };
+        fn err(&mut self, kind: WorldCheckKind, ep: Option<&str>, file: &Path, msg: impl Into<String>) => { self.push(kind, ep, file, msg, None); };
+        fn guard_ep(&mut self, ep: Option<&str>, path: &Path) -> bool => { match crate::guard::check(path) { Ok(()) => true, Err(e) => { self.err(WorldCheckKind::CorruptEpisode, ep, path, e.to_string()); false } } };
     }
 
     fn report_scene_cuts(&mut self, ep_id: &str, file: &Path, cut_frames: &[usize]) {
@@ -208,12 +135,7 @@ impl<'a> CheckCtx<'a> {
         );
     }
 
-    fn report_steps_after_done(&mut self, ep_id: &str, file: &Path, dones: Option<&[DoneFlag]>) {
-        if let Some(found) = StepsAfterDone::find(ep_id, dones.unwrap_or_default()) {
-            let (kind, fix) = (WorldCheckKind::StepsAfterDone, Some(StepsAfterDone::ADVICE));
-            self.push(kind, Some(ep_id), file, found.to_string(), fix);
-        }
-    }
+    crate::short_fns!(fn report_steps_after_done(&mut self, ep_id: &str, file: &Path, dones: Option<&[DoneFlag]>) => { if let Some(found) = StepsAfterDone::find(ep_id, dones.unwrap_or_default()) { let (kind, fix) = (WorldCheckKind::StepsAfterDone, Some(StepsAfterDone::ADVICE)); self.push(kind, Some(ep_id), file, found.to_string(), fix); } };);
 
     fn record_id_dupes(&mut self, ep_id: &str, file: &Path) {
         let s = self.split;

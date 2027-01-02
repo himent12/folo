@@ -24,12 +24,9 @@ crate::data_structs! {
     }
 }
 
-/// One split of the dataset a [`SyntheticClassifyConfig`] describes, drawn on demand. Image `i` has class
-/// `i % classes`.
-pub struct SyntheticClassify {
-    cfg: SyntheticClassifyConfig,
-    kinds: Vec<usize>,
-    split: Split,
+crate::pub_structs! {
+    #[doc = "One split of the dataset a [`SyntheticClassifyConfig`] describes, drawn on demand. Image `i` has class\n`i % classes`."]
+    pub struct SyntheticClassify { cfg: SyntheticClassifyConfig, kinds: Vec<usize>, split: Split, }
 }
 
 impl SyntheticClassify {
@@ -43,15 +40,11 @@ impl SyntheticClassify {
         Ok(SyntheticClassify { cfg, kinds, split })
     }
 
-    fn per_class(&self) -> usize {
-        [self.cfg.train_per_class, self.cfg.val_per_class, 0][self.split as usize]
-    }
+    crate::short_fns!(fn per_class(&self) -> usize => [self.cfg.train_per_class, self.cfg.val_per_class, 0][self.split as usize];);
 }
 
 impl ClassifySource for SyntheticClassify {
-    fn len(&self) -> usize {
-        self.per_class() * self.kinds.len()
-    }
+    crate::short_fns!(fn len(&self) -> usize => self.per_class() * self.kinds.len(););
 
     fn image(&self, index: usize) -> Result<Image> {
         if index >= self.len() {
@@ -66,12 +59,9 @@ impl ClassifySource for SyntheticClassify {
         Ok(render_shapes(self.cfg.imgsz, vec![prims], self.cfg.grain, &mut rng))
     }
 
-    fn label(&self, index: usize) -> u32 {
-        (index % self.kinds.len()) as u32
-    }
-
-    fn class_names(&self) -> &[String] {
-        &self.cfg.classes
+    crate::short_fns! {
+        fn label(&self, index: usize) -> u32 => (index % self.kinds.len()) as u32;
+        fn class_names(&self) -> &[String] => &self.cfg.classes;
     }
 }
 

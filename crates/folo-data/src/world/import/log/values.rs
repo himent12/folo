@@ -5,22 +5,9 @@ use crate::world::types::DoneFlag;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// Parses a `DoneFlag` from string tokens (`0/1/2`, booleans, or `"running"/"terminated"/"truncated"`).
-pub(crate) fn parse_done_str(raw: &str) -> Option<DoneFlag> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "0" | "false" | "f" | "no" | "running" | "" => Some(DoneFlag::Running),
-        "1" | "true" | "t" | "yes" | "terminated" | "done" => Some(DoneFlag::Terminated),
-        "2" | "truncated" | "timeout" | "time_limit" => Some(DoneFlag::Truncated),
-        _ => None,
-    }
-}
-
-pub(super) fn parse_bool_str(raw: &str) -> Option<bool> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "0" | "false" | "f" | "no" | "" => Some(false),
-        "1" | "true" | "t" | "yes" => Some(true),
-        _ => None,
-    }
+crate::short_fns! {
+    pub(crate) fn parse_done_str(raw: &str) -> Option<DoneFlag> => { match raw.trim().to_ascii_lowercase().as_str() { "0" | "false" | "f" | "no" | "running" | "" => Some(DoneFlag::Running), "1" | "true" | "t" | "yes" | "terminated" | "done" => Some(DoneFlag::Terminated), "2" | "truncated" | "timeout" | "time_limit" => Some(DoneFlag::Truncated), _ => None, } } => "Parses a `DoneFlag` from string tokens (`0/1/2`, booleans, or `\"running\"/\"terminated\"/\"truncated\"`).";
+    pub(super) fn parse_bool_str(raw: &str) -> Option<bool> => { match raw.trim().to_ascii_lowercase().as_str() { "0" | "false" | "f" | "no" | "" => Some(false), "1" | "true" | "t" | "yes" => Some(true), _ => None, } };
 }
 
 /// Parses a `DoneFlag` from a JSON value (`0/1/2`, boolean, or `"running"/"terminated"/"truncated"`).
@@ -45,32 +32,10 @@ pub(crate) fn parse_done_json(val: &Value) -> std::result::Result<DoneFlag, Stri
     }
 }
 
-pub(crate) fn parse_bool_json(val: &Value) -> std::result::Result<bool, String> {
-    match val {
-        Value::Bool(b) => Ok(*b),
-        Value::Number(n) => match n.as_i64() {
-            Some(0) => Ok(false),
-            Some(1) => Ok(true),
-            _ => Err(format!("expected boolean or 0/1, got {n}")),
-        },
-        Value::String(s) => parse_bool_str(s).ok_or_else(|| format!("expected boolean string, got {s:?}")),
-        Value::Null => Ok(false),
-        other => Err(format!("expected boolean, got {other}")),
-    }
-}
-
-pub(crate) fn parse_f32_json(val: &Value, field: &str) -> std::result::Result<f32, String> {
-    let v = parse_f64_json(val, field)? as f32;
-    if !v.is_finite() { Err(format!("{field} must be finite, got {v}")) } else { Ok(v) }
-}
-
-pub(crate) fn parse_f64_json(val: &Value, field: &str) -> std::result::Result<f64, String> {
-    let f = match val {
-        Value::Number(n) => n.as_f64().ok_or_else(|| format!("{field} is not a finite number"))?,
-        Value::String(s) => s.trim().parse::<f64>().map_err(|_| format!("invalid {field} {s:?}"))?,
-        other => return Err(format!("expected number for {field}, got {other}")),
-    };
-    if !f.is_finite() { Err(format!("{field} must be finite, got {f}")) } else { Ok(f) }
+crate::short_fns! {
+    pub(crate) fn parse_bool_json(val: &Value) -> std::result::Result<bool, String> => { match val { Value::Bool(b) => Ok(*b), Value::Number(n) => match n.as_i64() { Some(0) => Ok(false), Some(1) => Ok(true), _ => Err(format!("expected boolean or 0/1, got {n}")), }, Value::String(s) => parse_bool_str(s).ok_or_else(|| format!("expected boolean string, got {s:?}")), Value::Null => Ok(false), other => Err(format!("expected boolean, got {other}")), } };
+    pub(crate) fn parse_f32_json(val: &Value, field: &str) -> std::result::Result<f32, String> => { let v = parse_f64_json(val, field)? as f32; if !v.is_finite() { Err(format!("{field} must be finite, got {v}")) } else { Ok(v) } };
+    pub(crate) fn parse_f64_json(val: &Value, field: &str) -> std::result::Result<f64, String> => { let f = match val { Value::Number(n) => n.as_f64().ok_or_else(|| format!("{field} is not a finite number"))?, Value::String(s) => s.trim().parse::<f64>().map_err(|_| format!("invalid {field} {s:?}"))?, other => return Err(format!("expected number for {field}, got {other}")), }; if !f.is_finite() { Err(format!("{field} must be finite, got {f}")) } else { Ok(f) } };
 }
 
 pub(crate) fn parse_raw_action_json(

@@ -169,20 +169,7 @@ impl WorldTrainer {
         )
     }
 
-    /// Save inference weights (`folo.kind = "weights"`) from either EMA (if enabled and requested) or live.
-    pub fn save_weights(&self, path: impl AsRef<Path>, use_ema: bool) -> Result<()> {
-        let m = if use_ema { self.ema_model().unwrap_or(&self.model) } else { &self.model };
-        save_world_weights(path, m, &self.meta, None)
-    }
+    crate::short_fns!(pub fn save_weights(&self, path: impl AsRef<Path>, use_ema: bool) -> Result<()> => { let m = if use_ema { self.ema_model().unwrap_or(&self.model) } else { &self.model }; save_world_weights(path, m, &self.meta, None) } => "Save inference weights (`folo.kind = \"weights\"`) from either EMA (if enabled and requested) or live.";);
 }
 
-fn check_saved_action_space(saved: Option<&ActionSpace>, train_space: &ActionSpace) -> Result<()> {
-    if let Some(saved_space) = saved
-        && saved_space != train_space
-    {
-        return Err(WorldError::Invalid(format!(
-            "cannot resume: dataset action space {train_space:?} does not match checkpoint action space {saved_space:?}"
-        )));
-    }
-    Ok(())
-}
+crate::short_fns!(fn check_saved_action_space(saved: Option<&ActionSpace>, train_space: &ActionSpace) -> Result<()> => { if let Some(saved_space) = saved && saved_space != train_space { return Err(WorldError::Invalid(format!( "cannot resume: dataset action space {train_space:?} does not match checkpoint action space {saved_space:?}" ))); } Ok(()) };);

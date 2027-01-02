@@ -47,10 +47,7 @@ crate::data_structs! {
 }
 
 impl SyntheticConfig {
-    /// Fails with [`DataError::Config`] when the generator cannot use this config.
-    pub fn check(&self) -> Result<()> {
-        self.kinds().map(drop)
-    }
+    crate::short_fns!(pub fn check(&self) -> Result<()> => self.kinds().map(drop) => "Fails with [`DataError::Config`] when the generator cannot use this config.";);
 
     fn kinds(&self) -> Result<Vec<usize>> {
         ensure_cfg!(!self.classes.is_empty(), "synthetic dataset needs at least one class");
@@ -72,44 +69,17 @@ impl SyntheticConfig {
         Ok(kinds)
     }
 
-    /// The class names of the dataset: `names`, or the shape names when it is empty.
-    pub fn class_names(&self) -> &[String] {
-        if self.names.is_empty() { &self.classes } else { &self.names }
-    }
-
-    /// Number of training images; the rest are validation.
-    pub fn train_count(&self) -> usize {
-        train_count(self.images, self.val_fraction)
-    }
-
-    /// The global image indices of a split.
-    pub fn split_range(&self, split: Split) -> std::ops::Range<usize> {
-        split_range(self.images, self.val_fraction, split)
+    crate::short_fns! {
+        pub fn class_names(&self) -> &[String] => { if self.names.is_empty() { &self.classes } else { &self.names } } => "The class names of the dataset: `names`, or the shape names when it is empty.";
+        pub fn train_count(&self) -> usize => train_count(self.images, self.val_fraction) => "Number of training images; the rest are validation.";
+        pub fn split_range(&self, split: Split) -> std::ops::Range<usize> => split_range(self.images, self.val_fraction, split) => "The global image indices of a split.";
     }
 }
 
-/// Number of training items out of `images` when `val_fraction` is held out for validation.
-pub(crate) fn train_count(images: usize, val_fraction: f32) -> usize {
-    let val = (images as f64 * f64::from(val_fraction)).round() as usize;
-    images - val.min(images)
-}
-
-/// Global index range assigned to `split` (`Test` is always empty).
-pub(crate) fn split_range(images: usize, val_fraction: f32, split: Split) -> std::ops::Range<usize> {
-    let train = train_count(images, val_fraction);
-    match split {
-        Split::Train => 0..train,
-        Split::Val => train..images,
-        Split::Test => images..images,
-    }
-}
-
-/// Validates that every named `(field, value)` pair lies within `[0.0, 1.0]`.
-pub(crate) fn check_unit_fractions(fields: &[(&str, f32)]) -> Result<()> {
-    for &(name, f) in fields {
-        ensure_cfg!((0.0..=1.0).contains(&f), "{name} must be in [0, 1], got {f}");
-    }
-    Ok(())
+crate::short_fns! {
+    pub(crate) fn train_count(images: usize, val_fraction: f32) -> usize => { let val = (images as f64 * f64::from(val_fraction)).round() as usize; images - val.min(images) } => "Number of training items out of `images` when `val_fraction` is held out for validation.";
+    pub(crate) fn split_range(images: usize, val_fraction: f32, split: Split) -> std::ops::Range<usize> => { let train = train_count(images, val_fraction); match split { Split::Train => 0..train, Split::Val => train..images, Split::Test => images..images, } } => "Global index range assigned to `split` (`Test` is always empty).";
+    pub(crate) fn check_unit_fractions(fields: &[(&str, f32)]) -> Result<()> => { for &(name, f) in fields { ensure_cfg!((0.0..=1.0).contains(&f), "{name} must be in [0, 1], got {f}"); } Ok(()) } => "Validates that every named `(field, value)` pair lies within `[0.0, 1.0]`.";
 }
 
 /// Resolves user-supplied shape/class names case-insensitively against `known`, optionally rejecting duplicates.
@@ -130,14 +100,7 @@ pub(crate) fn resolve_shape_kinds(
     Ok(kinds)
 }
 
-pub(crate) fn check_names(names: &[impl AsRef<str>]) -> Result<()> {
-    for (i, n) in names.iter().enumerate() {
-        let n = n.as_ref();
-        ensure_cfg!(!n.trim().is_empty(), "class names must not be empty");
-        ensure_cfg!(!names[..i].iter().any(|m| m.as_ref() == n), "class {n:?} is listed twice");
-    }
-    Ok(())
-}
+crate::short_fns!(pub(crate) fn check_names(names: &[impl AsRef<str>]) -> Result<()> => { for (i, n) in names.iter().enumerate() { let n = n.as_ref(); ensure_cfg!(!n.trim().is_empty(), "class names must not be empty"); ensure_cfg!(!names[..i].iter().any(|m| m.as_ref() == n), "class {n:?} is listed twice"); } Ok(()) };);
 
 /// Shapes for arbitrary class names, for [`SyntheticConfig::classes`].
 pub fn shapes_for(names: &[impl AsRef<str>]) -> Result<Vec<String>> {
@@ -169,35 +132,14 @@ pub fn shapes_for(names: &[impl AsRef<str>]) -> Result<Vec<String>> {
         .collect())
 }
 
-struct Object {
-    class: u32,
-    prims: Vec<Prim>,
-    hue: f32,
-    sat: f32,
-    val: f32,
+crate::pub_structs! {
+    struct Object { class: u32, prims: Vec<Prim>, hue: f32, sat: f32, val: f32, }
+    struct Scene { width: u32, height: u32, background: Background, objects: Vec<Object>, boxes: Vec<BBox>, grain_seed: u64, }
 }
 
-struct Scene {
-    width: u32,
-    height: u32,
-    background: Background,
-    objects: Vec<Object>,
-    boxes: Vec<BBox>,
-    grain_seed: u64,
-}
-
-pub(crate) fn rotate_pts(pts: &[[f32; 2]], c: [f32; 2], r: f32, rot: f32) -> Vec<[f32; 2]> {
-    let (s, co) = math::sin_cos(rot);
-    pts.iter().map(|p| [c[0] + r * (p[0] * co - p[1] * s), c[1] + r * (p[0] * s + p[1] * co)]).collect()
-}
-
-fn regular(n: usize, phase: f32) -> Vec<[f32; 2]> {
-    (0..n)
-        .map(|i| {
-            let (s, c) = math::sin_cos(phase + TAU * i as f32 / n as f32);
-            [c, s]
-        })
-        .collect()
+crate::short_fns! {
+    pub(crate) fn rotate_pts(pts: &[[f32; 2]], c: [f32; 2], r: f32, rot: f32) -> Vec<[f32; 2]> => { let (s, co) = math::sin_cos(rot); pts.iter().map(|p| [c[0] + r * (p[0] * co - p[1] * s), c[1] + r * (p[0] * s + p[1] * co)]).collect() };
+    fn regular(n: usize, phase: f32) -> Vec<[f32; 2]> => (0..n) .map(|i| { let (s, c) = math::sin_cos(phase + TAU * i as f32 / n as f32); [c, s] }) .collect();
 }
 
 pub(crate) fn shape_prims(k: usize, c: [f32; 2], r: f32, rot: f32, rng: &mut Rng) -> Vec<Prim> {
@@ -376,70 +318,31 @@ pub(crate) fn render_shapes(size: u32, shapes: Vec<Vec<Prim>>, grain: f32, rng: 
         .image
 }
 
-fn render(scene: &Scene, grain: f32) -> Sample {
-    render_into(scene, grain, &mut Canvas::new(0, 0))
+crate::short_fns! {
+    fn render(scene: &Scene, grain: f32) -> Sample => render_into(scene, grain, &mut Canvas::new(0, 0));
+    pub fn generate(cfg: &SyntheticConfig, index: usize) -> Result<Sample> => Ok(render(&layout(cfg, &cfg.kinds()?, index), cfg.grain)) => "Generates image `index` (global index over train + val) of the dataset described by `cfg`.";
 }
 
-/// Generates image `index` (global index over train + val) of the dataset described by `cfg`.
-pub fn generate(cfg: &SyntheticConfig, index: usize) -> Result<Sample> {
-    Ok(render(&layout(cfg, &cfg.kinds()?, index), cfg.grain))
-}
-
-/// A synthetic split rendered on demand (labels are laid out up front, pixels on [`Dataset::get`]).
-pub struct SyntheticDataset {
-    cfg: SyntheticConfig,
-    kinds: Vec<usize>,
-    split: Split,
-    start: usize,
-    boxes: Vec<Vec<BBox>>,
-    sizes: Vec<(u32, u32)>,
+crate::pub_structs! {
+    /// A synthetic split rendered on demand (labels are laid out up front, pixels on [`Dataset::get`]).
+    pub struct SyntheticDataset { cfg: SyntheticConfig, kinds: Vec<usize>, split: Split, start: usize, boxes: Vec<Vec<BBox>>, sizes: Vec<(u32, u32)>, }
 }
 
 impl SyntheticDataset {
-    /// The `split` part of the dataset `cfg` describes (the same images [`write_yolo`] writes there).
-    pub fn new(cfg: SyntheticConfig, split: Split) -> Result<Self> {
-        let kinds = cfg.kinds()?;
-        let range = cfg.split_range(split);
-        let start = range.start;
-        let (boxes, sizes) = range
-            .into_par_iter()
-            .map(|i| {
-                let s = layout(&cfg, &kinds, i);
-                (s.boxes, (s.width, s.height))
-            })
-            .collect::<Vec<_>>()
-            .into_iter()
-            .unzip();
-        Ok(SyntheticDataset { cfg, kinds, split, start, boxes, sizes })
-    }
-
-    /// The configuration.
-    pub fn config(&self) -> &SyntheticConfig {
-        &self.cfg
+    crate::short_fns! {
+        pub fn new(cfg: SyntheticConfig, split: Split) -> Result<Self> => { let kinds = cfg.kinds()?; let range = cfg.split_range(split); let start = range.start; let (boxes, sizes) = range .into_par_iter() .map(|i| { let s = layout(&cfg, &kinds, i); (s.boxes, (s.width, s.height)) }) .collect::<Vec<_>>() .into_iter() .unzip(); Ok(SyntheticDataset { cfg, kinds, split, start, boxes, sizes }) } => "The `split` part of the dataset `cfg` describes (the same images [`write_yolo`] writes there).";
+        pub fn config(&self) -> &SyntheticConfig => &self.cfg => "The configuration.";
     }
 }
 
 impl Dataset for SyntheticDataset {
-    fn len(&self) -> usize {
-        self.boxes.len()
-    }
-    fn get(&self, index: usize) -> Result<Sample> {
-        if index >= self.len() {
-            return Err(DataError::OutOfRange { index, len: self.len() });
-        }
-        Ok(render(&layout(&self.cfg, &self.kinds, self.start + index), self.cfg.grain))
-    }
-    fn boxes(&self, index: usize) -> &[BBox] {
-        &self.boxes[index]
-    }
-    fn class_names(&self) -> &[String] {
-        self.cfg.class_names()
-    }
-    fn split(&self) -> Split {
-        self.split
-    }
-    fn image_size(&self, index: usize) -> Option<(u32, u32)> {
-        self.sizes.get(index).copied()
+    crate::short_fns! {
+        fn len(&self) -> usize => self.boxes.len();
+        fn get(&self, index: usize) -> Result<Sample> => { if index >= self.len() { return Err(DataError::OutOfRange { index, len: self.len() }); } Ok(render(&layout(&self.cfg, &self.kinds, self.start + index), self.cfg.grain)) };
+        fn boxes(&self, index: usize) -> &[BBox] => &self.boxes[index];
+        fn class_names(&self) -> &[String] => self.cfg.class_names();
+        fn split(&self) -> Split => self.split;
+        fn image_size(&self, index: usize) -> Option<(u32, u32)> => self.sizes.get(index).copied();
     }
 }
 
@@ -453,11 +356,7 @@ crate::data_structs! {
     }
 }
 
-/// Writes a deterministic YOLO-format synthetic shapes dataset to `dir`.
-pub fn write_yolo(cfg: &SyntheticConfig, dir: &Path, format: ImageFormat) -> Result<WrittenDataset> {
-    cfg.check()?;
-    write_yolo_with_progress(cfg, crate::unfinished::claim(dir)?, format, |_| {})
-}
+crate::short_fns!(pub fn write_yolo(cfg: &SyntheticConfig, dir: &Path, format: ImageFormat) -> Result<WrittenDataset> => { cfg.check()?; write_yolo_with_progress(cfg, crate::unfinished::claim(dir)?, format, |_| {}) } => "Writes a deterministic YOLO-format synthetic shapes dataset to `dir`.";);
 
 /// [`write_yolo`] into a folder the caller claimed, calling `progress(done)` after each image is written.
 pub fn write_yolo_with_progress(

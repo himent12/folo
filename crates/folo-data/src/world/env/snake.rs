@@ -25,12 +25,9 @@ const BODY_RGB: [u8; 3] = [20, 155, 85];
 const APPLE_RGB: [u8; 3] = [245, 55, 65];
 const HUD_BAR_RGB: [f32; 3] = [0.60, 0.78, 0.88];
 
-#[derive(Clone, Default)]
-struct SnakeState {
-    apples_eaten: u32,
-    segments: VecDeque<(i32, i32)>,
-    dir: (i32, i32),
-    apple: Option<(i32, i32)>,
+crate::pub_structs! {
+    #[derive(Clone, Default)]
+    struct SnakeState { apples_eaten: u32, segments: VecDeque<(i32, i32)>, dir: (i32, i32), apple: Option<(i32, i32)>, }
 }
 
 define_env!(
@@ -40,19 +37,7 @@ define_env!(
 );
 
 impl SnakeEnv {
-    fn board(&self) -> GridBoard {
-        let (w, h) = self.base.res_f32();
-        let border = (w.min(h) * 0.045).max(2.0);
-        let top = (h * 0.11).max(border + 4.0);
-        GridBoard::new(
-            border,
-            top,
-            (w - border).max(border + GRID_COLS as f32),
-            (h - border).max(top + GRID_ROWS as f32),
-            GRID_COLS as usize,
-            GRID_ROWS as usize,
-        )
-    }
+    crate::short_fns!(fn board(&self) -> GridBoard => { let (w, h) = self.base.res_f32(); let border = (w.min(h) * 0.045).max(2.0); let top = (h * 0.11).max(border + 4.0); GridBoard::new( border, top, (w - border).max(border + GRID_COLS as f32), (h - border).max(top + GRID_ROWS as f32), GRID_COLS as usize, GRID_ROWS as usize, ) };);
 
     fn build_bg_cache(&mut self) {
         let (w, h) = self.base.res_usize();
@@ -91,17 +76,7 @@ impl SnakeEnv {
         self.bg_cache = std::sync::Arc::new(Backdrop::new(c));
     }
 
-    fn spawn_apple(&mut self) -> Option<(i32, i32)> {
-        let mut free = Vec::with_capacity((GRID_COLS * GRID_ROWS) as usize);
-        for gy in 0..GRID_ROWS {
-            for gx in 0..GRID_COLS {
-                if !self.s.segments.contains(&(gx, gy)) {
-                    free.push((gx, gy));
-                }
-            }
-        }
-        (!free.is_empty()).then(|| free[self.base.rng.below(free.len())])
-    }
+    crate::short_fns!(fn spawn_apple(&mut self) -> Option<(i32, i32)> => { let mut free = Vec::with_capacity((GRID_COLS * GRID_ROWS) as usize); for gy in 0..GRID_ROWS { for gx in 0..GRID_COLS { if !self.s.segments.contains(&(gx, gy)) { free.push((gx, gy)); } } } (!free.is_empty()).then(|| free[self.base.rng.below(free.len())]) };);
 }
 
 impl Environment for SnakeEnv {

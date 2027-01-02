@@ -11,18 +11,9 @@ use std::arch::x86_64::*;
 /// most `5683 / 1024` times that sum.
 const MAX_COLUMN: i16 = 5900;
 
-/// `(a, b)` repeated, for `madd` on interleaved pairs.
-#[inline]
-#[target_feature(enable = "avx2")]
-fn pair(a: i16, b: i16) -> __m256i {
-    _mm256_set1_epi32(i32::from(a as u16) | i32::from(b) << 16)
-}
-
-/// Shuffle that interleaves the two halves of each 128-bit lane by 16-bit words.
-#[inline]
-#[target_feature(enable = "avx2")]
-fn interleave_halves() -> __m256i {
-    _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15))
+crate::short_fns! {
+    #[inline] #[target_feature(enable = "avx2")] fn pair(a: i16, b: i16) -> __m256i => _mm256_set1_epi32(i32::from(a as u16) | i32::from(b) << 16) => "`(a, b)` repeated, for `madd` on interleaved pairs.";
+    #[inline] #[target_feature(enable = "avx2")] fn interleave_halves() -> __m256i => _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15)) => "Shuffle that interleaves the two halves of each 128-bit lane by 16-bit words.";
 }
 
 /// One 1-D IDCT over eight columns, then a transpose. Input and output rows are paired `[0|4], [1|5], [2|6], [3|7]`.
@@ -158,14 +149,7 @@ pub(super) fn idct(
     }
 }
 
-/// A block whose only coefficient is the dequantised `dc`.
-#[inline]
-fn fill(dc: i32, out: &mut [u8], stride: usize) {
-    let v = (dc.wrapping_add(4 + 1024) >> 3).clamp(0, 255) as u8;
-    for y in 0..8 {
-        out[y * stride..y * stride + 8].fill(v);
-    }
-}
+crate::short_fns!(#[inline] fn fill(dc: i32, out: &mut [u8], stride: usize) => { let v = (dc.wrapping_add(4 + 1024) >> 3).clamp(0, 255) as u8; for y in 0..8 { out[y * stride..y * stride + 8].fill(v); } } => "A block whose only coefficient is the dequantised `dc`.";);
 
 /// The reference IDCT in wrapping 32-bit arithmetic, for blocks whose values do not fit [`idct`]'s 16-bit form.
 #[cold]
@@ -222,25 +206,10 @@ fn idct_wide(coefs: &Block, dc: i32, steps: &Block, len: usize, out: &mut [u8], 
     }
 }
 
-/// `(3 * near + far + 2) / 4`.
-#[inline]
-#[target_feature(enable = "avx2")]
-fn triangle(near: __m256i, far: __m256i) -> __m256i {
-    let (weights, two) = (_mm256_set1_epi16(0x0103), _mm256_set1_epi16(2));
-    let blend = |v: __m256i| _mm256_srli_epi16::<2>(_mm256_add_epi16(_mm256_maddubs_epi16(v, weights), two));
-    _mm256_packus_epi16(blend(_mm256_unpacklo_epi8(near, far)), blend(_mm256_unpackhi_epi8(near, far)))
-}
-
-#[inline]
-fn triangle_px(near: u8, far: u8) -> u8 {
-    ((3 * u16::from(near) + u16::from(far) + 2) >> 2) as u8
-}
-
-/// Starts of 32-wide steps covering `from..to`, the last one moved back to end at `to`. Needs `to - from >= 32`.
-#[inline(always)]
-fn steps32(from: usize, to: usize) -> impl Iterator<Item = usize> {
-    debug_assert!(to - from >= 32);
-    (from..to - 31).step_by(32).chain((!(to - from).is_multiple_of(32)).then_some(to - 32))
+crate::short_fns! {
+    #[inline] #[target_feature(enable = "avx2")] fn triangle(near: __m256i, far: __m256i) -> __m256i => { let (weights, two) = (_mm256_set1_epi16(0x0103), _mm256_set1_epi16(2)); let blend = |v: __m256i| _mm256_srli_epi16::<2>(_mm256_add_epi16(_mm256_maddubs_epi16(v, weights), two)); _mm256_packus_epi16(blend(_mm256_unpacklo_epi8(near, far)), blend(_mm256_unpackhi_epi8(near, far))) } => "`(3 * near + far + 2) / 4`.";
+    #[inline] fn triangle_px(near: u8, far: u8) -> u8 => ((3 * u16::from(near) + u16::from(far) + 2) >> 2) as u8;
+    #[inline(always)] fn steps32(from: usize, to: usize) -> impl Iterator<Item = usize> => { debug_assert!(to - from >= 32); (from..to - 31).step_by(32).chain((!(to - from).is_multiple_of(32)).then_some(to - 32)) } => "Starts of 32-wide steps covering `from..to`, the last one moved back to end at `to`. Needs `to - from >= 32`.";
 }
 
 /// The row between chroma row `near` and its neighbour `far`, closer to `near`.

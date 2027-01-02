@@ -9,56 +9,19 @@ use crate::synthetic::math;
 use crate::world::bail_cfg;
 use crate::world::types::EntityState;
 
-fn check_same_dims(a: &Image, b: &Image) -> Result<()> {
-    if a.width != b.width || a.height != b.height {
-        bail_cfg!("metric image size mismatch: {}x{} vs {}x{}", a.width, a.height, b.width, b.height);
-    }
-    let need = a.width as usize * a.height as usize * 3;
-    if a.data.len() != need || b.data.len() != need {
-        bail_cfg!("image buffer length does not match dimensions");
-    }
-    Ok(())
-}
-
-/// Mean Squared Error in `[0.0, 1.0]` over normalised `[0, 1]` RGB channels.
-pub fn mse(a: &Image, b: &Image) -> Result<f64> {
-    check_same_dims(a, b)?;
-    if a.data.is_empty() {
-        return Ok(0.0);
-    }
-    let sum_sq: u64 = a.data.iter().zip(&b.data).map(|(&x, &y)| (x.abs_diff(y) as u64).pow(2)).sum();
-    Ok(sum_sq as f64 / (a.data.len() as f64 * 65025.0))
-}
-
-/// Mean Absolute Error (L1) in `[0.0, 1.0]` over normalised `[0, 1]` RGB channels.
-pub fn l1(a: &Image, b: &Image) -> Result<f64> {
-    check_same_dims(a, b)?;
-    if a.data.is_empty() {
-        return Ok(0.0);
-    }
-    let sum_abs: u64 = a.data.iter().zip(&b.data).map(|(&x, &y)| x.abs_diff(y) as u64).sum();
-    Ok(sum_abs as f64 / (a.data.len() as f64 * 255.0))
-}
-
-/// Peak Signal-to-Noise Ratio in dB using IEEE-exact `synthetic::math::ln`.
-pub fn psnr(a: &Image, b: &Image) -> Result<f64> {
-    Ok(psnr_db(mse(a, b)?))
-}
-
-fn psnr_db(mse: f64) -> f64 {
-    if mse == 0.0 { f64::INFINITY } else { -10.0 * math::ln(mse) / std::f64::consts::LN_10 }
+crate::short_fns! {
+    fn check_same_dims(a: &Image, b: &Image) -> Result<()> => { if a.width != b.width || a.height != b.height { bail_cfg!("metric image size mismatch: {}x{} vs {}x{}", a.width, a.height, b.width, b.height); } let need = a.width as usize * a.height as usize * 3; if a.data.len() != need || b.data.len() != need { bail_cfg!("image buffer length does not match dimensions"); } Ok(()) };
+    pub fn mse(a: &Image, b: &Image) -> Result<f64> => { check_same_dims(a, b)?; if a.data.is_empty() { return Ok(0.0); } let sum_sq: u64 = a.data.iter().zip(&b.data).map(|(&x, &y)| (x.abs_diff(y) as u64).pow(2)).sum(); Ok(sum_sq as f64 / (a.data.len() as f64 * 65025.0)) } => "Mean Squared Error in `[0.0, 1.0]` over normalised `[0, 1]` RGB channels.";
+    pub fn l1(a: &Image, b: &Image) -> Result<f64> => { check_same_dims(a, b)?; if a.data.is_empty() { return Ok(0.0); } let sum_abs: u64 = a.data.iter().zip(&b.data).map(|(&x, &y)| x.abs_diff(y) as u64).sum(); Ok(sum_abs as f64 / (a.data.len() as f64 * 255.0)) } => "Mean Absolute Error (L1) in `[0.0, 1.0]` over normalised `[0, 1]` RGB channels.";
+    pub fn psnr(a: &Image, b: &Image) -> Result<f64> => Ok(psnr_db(mse(a, b)?)) => "Peak Signal-to-Noise Ratio in dB using IEEE-exact `synthetic::math::ln`.";
+    fn psnr_db(mse: f64) -> f64 => { if mse == 0.0 { f64::INFINITY } else { -10.0 * math::ln(mse) / std::f64::consts::LN_10 } };
 }
 
 /// Upper bound in dB for finite evaluation and benchmark reports.
 #[doc(hidden)]
 pub const MAX_PSNR_DB: f64 = 100.0;
 
-/// Convert the already computed normalised frame MSE to finite PSNR without another pixel pass.
-#[doc(hidden)]
-pub fn capped_psnr(mse: f64) -> f64 {
-    let raw = psnr_db(mse);
-    if raw.is_finite() { raw.clamp(0.0, MAX_PSNR_DB) } else { MAX_PSNR_DB }
-}
+crate::short_fns!(#[doc(hidden)] pub fn capped_psnr(mse: f64) -> f64 => { let raw = psnr_db(mse); if raw.is_finite() { raw.clamp(0.0, MAX_PSNR_DB) } else { MAX_PSNR_DB } } => "Convert the already computed normalised frame MSE to finite PSNR without another pixel pass.";);
 
 /// Windowed 7×7 Structural Similarity Index (`SSIM`) averaged across valid windows and all 3 RGB channels.
 pub fn ssim(a: &Image, b: &Image) -> Result<f64> {
@@ -115,10 +78,7 @@ pub fn ssim(a: &Image, b: &Image) -> Result<f64> {
     Ok(total_ssim / 3.0)
 }
 
-/// Mean absolute pixel delta in `[0.0, 1.0]` between consecutive frames (`prev` -> `next`).
-pub fn motion_delta_l1(prev: &Image, next: &Image) -> Result<f64> {
-    l1(prev, next)
-}
+crate::short_fns!(pub fn motion_delta_l1(prev: &Image, next: &Image) -> Result<f64> => l1(prev, next) => "Mean absolute pixel delta in `[0.0, 1.0]` between consecutive frames (`prev` -> `next`).";);
 
 /// Mean absolute difference in `[0.0, 2.0]` between predicted temporal delta `(pred_next - pred_prev)`
 /// and ground-truth temporal delta `(gt_next - gt_prev)`, normalised to `[0, 1]` channel units.
@@ -227,20 +187,7 @@ pub fn track_entities_by_color(frame: &Image, entities: &[EntityState], color_to
         .collect()
 }
 
-/// Mean centroid error in pixels across all visible tracked entities (`None` if none visible).
-pub fn mean_tracking_error(tracks: &[EntityTrack]) -> Option<f32> {
-    let (sum, n) = tracks
-        .iter()
-        .filter_map(|t| t.centroid_error_px)
-        .fold((0.0f64, 0usize), |(s, n), e| (s + e as f64, n + 1));
-    (n > 0).then_some((sum / n as f64) as f32)
-}
-
-/// Fraction of active tracked entities detected as visible (`1.0` if `tracks` is empty).
-pub fn visibility_recall(tracks: &[EntityTrack]) -> f32 {
-    if tracks.is_empty() {
-        1.0
-    } else {
-        tracks.iter().filter(|t| t.visible).count() as f32 / tracks.len() as f32
-    }
+crate::short_fns! {
+    pub fn mean_tracking_error(tracks: &[EntityTrack]) -> Option<f32> => { let (sum, n) = tracks .iter() .filter_map(|t| t.centroid_error_px) .fold((0.0f64, 0usize), |(s, n), e| (s + e as f64, n + 1)); (n > 0).then_some((sum / n as f64) as f32) } => "Mean centroid error in pixels across all visible tracked entities (`None` if none visible).";
+    pub fn visibility_recall(tracks: &[EntityTrack]) -> f32 => { if tracks.is_empty() { 1.0 } else { tracks.iter().filter(|t| t.visible).count() as f32 / tracks.len() as f32 } } => "Fraction of active tracked entities detected as visible (`1.0` if `tracks` is empty).";
 }

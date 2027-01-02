@@ -37,39 +37,16 @@ crate::data_structs! {
 }
 
 impl ObbLoaderConfig {
-    /// A validation config: in order, letterbox only, every image.
-    pub fn val(batch_size: usize, imgsz: u32) -> Self {
-        ObbLoaderConfig { batch_size, imgsz, shuffle: false, augment: None, ..Self::default() }
-    }
+    crate::short_fns!(pub fn val(batch_size: usize, imgsz: u32) -> Self => { ObbLoaderConfig { batch_size, imgsz, shuffle: false, augment: None, ..Self::default() } } => "A validation config: in order, letterbox only, every image.";);
 }
 
-/// Augmentation for overhead images, which have no "up": any rotation and both flips, on top of the YOLO defaults.
-pub fn aerial_augment() -> AugmentConfig {
-    AugmentConfig { degrees: 180.0, flipud: 0.5, ..AugmentConfig::default() }
-}
+crate::short_fns!(pub fn aerial_augment() -> AugmentConfig => { AugmentConfig { degrees: 180.0, flipud: 0.5, ..AugmentConfig::default() } } => "Augmentation for overhead images, which have no \"up\": any rotation and both flips, on top of the YOLO defaults.";);
 
 impl ObbSample {
-    /// Resizes and pads into `size x size`, keeping the aspect ratio.
-    pub fn letterbox(&self, size: u32) -> (ObbSample, Letterbox) {
-        let opts = LetterboxOptions::default();
-        let lb = Letterbox::compute(self.image.width, self.image.height, size, size, &opts);
-        let m = letterbox_affine(&lb);
-        let boxes = map_boxes(&self.boxes, |b| b.transform(&m));
-        (ObbSample { image: lb.apply(&self.image, opts.pad_value), boxes }, lb)
-    }
-
-    /// Mirrors left to right.
-    pub fn flip_lr(&mut self) {
-        let w = self.image.width as f32;
-        flip_lr_image(&mut self.image);
-        self.boxes.iter_mut().for_each(|t| t.bbox = t.bbox.flip_lr(w));
-    }
-
-    /// Mirrors top to bottom.
-    pub fn flip_ud(&mut self) {
-        let h = self.image.height as f32;
-        flip_ud_image(&mut self.image);
-        self.boxes.iter_mut().for_each(|t| t.bbox = t.bbox.flip_ud(h));
+    crate::short_fns! {
+        pub fn letterbox(&self, size: u32) -> (ObbSample, Letterbox) => { let opts = LetterboxOptions::default(); let lb = Letterbox::compute(self.image.width, self.image.height, size, size, &opts); let m = letterbox_affine(&lb); let boxes = map_boxes(&self.boxes, |b| b.transform(&m)); (ObbSample { image: lb.apply(&self.image, opts.pad_value), boxes }, lb) } => "Resizes and pads into `size x size`, keeping the aspect ratio.";
+        pub fn flip_lr(&mut self) => { let w = self.image.width as f32; flip_lr_image(&mut self.image); self.boxes.iter_mut().for_each(|t| t.bbox = t.bbox.flip_lr(w)); } => "Mirrors left to right.";
+        pub fn flip_ud(&mut self) => { let h = self.image.height as f32; flip_ud_image(&mut self.image); self.boxes.iter_mut().for_each(|t| t.bbox = t.bbox.flip_ud(h)); } => "Mirrors top to bottom.";
     }
 
     /// Warps the image and its boxes by `m` into `width x height`.
@@ -88,18 +65,10 @@ impl ObbSample {
     }
 }
 
-fn letterbox_affine(lb: &Letterbox) -> Affine {
-    Affine::scale(lb.ratio[0].into(), lb.ratio[1].into())
-        .then(&Affine::translate(lb.pad[0].into(), lb.pad[1].into()))
-}
-
-/// A box in letterboxed pixels, mapped back to the pixels of the original image. `None` for a degenerate box.
-pub fn unletterbox(b: &ObbBox, lb: &Letterbox) -> Option<ObbBox> {
-    b.transform(&letterbox_affine(lb).inverse()?)
-}
-
-fn map_boxes(boxes: &[ObbTarget], f: impl Fn(&ObbBox) -> Option<ObbBox>) -> Vec<ObbTarget> {
-    boxes.iter().filter_map(|t| Some(ObbTarget { class: t.class, bbox: f(&t.bbox)? })).collect()
+crate::short_fns! {
+    fn letterbox_affine(lb: &Letterbox) -> Affine => Affine::scale(lb.ratio[0].into(), lb.ratio[1].into()) .then(&Affine::translate(lb.pad[0].into(), lb.pad[1].into()));
+    pub fn unletterbox(b: &ObbBox, lb: &Letterbox) -> Option<ObbBox> => b.transform(&letterbox_affine(lb).inverse()?) => "A box in letterboxed pixels, mapped back to the pixels of the original image. `None` for a degenerate box.";
+    fn map_boxes(boxes: &[ObbTarget], f: impl Fn(&ObbBox) -> Option<ObbBox>) -> Vec<ObbTarget> => boxes.iter().filter_map(|t| Some(ObbTarget { class: t.class, bbox: f(&t.bbox)? })).collect();
 }
 
 /// Four letterboxed samples around a random centre of a `2 size x 2 size` canvas. Tiles are cut at the edge of the
@@ -130,10 +99,9 @@ fn mosaic(samples: [ObbSample; 4], size: u32, rng: &mut Rng) -> ObbSample {
     ObbSample { image, boxes }
 }
 
-/// Batches of an [`ObbSource`]. A batch depends only on the config, the epoch and its number, not on threads.
-pub struct ObbLoader {
-    source: Arc<dyn ObbSource>,
-    cfg: ObbLoaderConfig,
+crate::pub_structs! {
+    /// Batches of an [`ObbSource`]. A batch depends only on the config, the epoch and its number, not on threads.
+    pub struct ObbLoader { source: Arc<dyn ObbSource>, cfg: ObbLoaderConfig, }
 }
 
 impl ObbLoader {
@@ -159,9 +127,7 @@ impl ObbLoader {
         Ok(ObbLoader { source, cfg })
     }
 
-    fn fitted(&self, index: usize) -> Result<(ObbSample, Letterbox)> {
-        Ok(self.source.get(index)?.letterbox(self.cfg.imgsz))
-    }
+    crate::short_fns!(fn fitted(&self, index: usize) -> Result<(ObbSample, Letterbox)> => Ok(self.source.get(index)?.letterbox(self.cfg.imgsz)););
 
     fn sample(&self, epoch: u32, index: usize) -> Result<(ObbSample, Letterbox)> {
         let (fitted, lb) = self.fitted(index)?;
@@ -188,16 +154,7 @@ impl ObbLoader {
         Ok((s, lb))
     }
 
-    fn batch(&self, epoch: u32, indices: &[usize]) -> Result<ObbBatch> {
-        let size = self.cfg.imgsz;
-        let (images, labels) = render_batch(indices, size, |i| {
-            let (s, lb) = self.sample(epoch, i)?;
-            Ok((s.image, (s.boxes, lb)))
-        })?;
-        let (targets, letterboxes) = labels.into_iter().unzip();
-        let shape = [indices.len(), 3, size as usize, size as usize];
-        Ok(ObbBatch { images, shape, targets, indices: indices.to_vec(), letterboxes })
-    }
+    crate::short_fns!(fn batch(&self, epoch: u32, indices: &[usize]) -> Result<ObbBatch> => { let size = self.cfg.imgsz; let (images, labels) = render_batch(indices, size, |i| { let (s, lb) = self.sample(epoch, i)?; Ok((s.image, (s.boxes, lb))) })?; let (targets, letterboxes) = labels.into_iter().unzip(); let shape = [indices.len(), 3, size as usize, size as usize]; Ok(ObbBatch { images, shape, targets, indices: indices.to_vec(), letterboxes }) };);
 }
 
 impl_epoch_loader!(ObbLoader, ObbEpoch, ObbLoaderConfig, ObbSource, ObbBatch);

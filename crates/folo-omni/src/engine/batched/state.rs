@@ -17,10 +17,7 @@ use super::super::helpers::{
 use super::super::rollout::OmniRolloutState;
 use super::super::{decode_symlog_rewards, map_future_pyramid, to_cpu_f32_vec};
 
-#[inline]
-pub(super) fn tensor_sig(t: &Tensor) -> (TensorId, u64) {
-    (t.id(), t.storage_version())
-}
+crate::short_fns!(#[inline] pub(super) fn tensor_sig(t: &Tensor) -> (TensorId, u64) => (t.id(), t.storage_version()););
 
 folo_data::data_enums! {
     /// Vision → World perception prior strategy for multi-step imagination inside
@@ -31,81 +28,31 @@ folo_data::data_enums! {
     }
 }
 
-/// Tamper-proof provenance tag authenticating [`BatchedOmniState::last_future`] against the
-/// originating engine, unmodified `context`, all three [`FuturePyramid`] tensors (`f3`, `f4`,
-/// `f5`) by `(TensorId, storage_version)`, and live world/perception weights.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct FuturePyramidTag {
-    engine_id: u64,
-    context: (TensorId, u64),
-    f3: (TensorId, u64),
-    f4: (TensorId, u64),
-    f5: (TensorId, u64),
-    weights_sig: u64,
+crate::pub_structs! {
+    #[doc = "Tamper-proof provenance tag authenticating [`BatchedOmniState::last_future`] against the\noriginating engine, unmodified `context`, all three [`FuturePyramid`] tensors (`f3`, `f4`,\n`f5`) by `(TensorId, storage_version)`, and live world/perception weights."]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct FuturePyramidTag {
+        engine_id: u64, context: (TensorId, u64), f3: (TensorId, u64), f4: (TensorId, u64), f5: (TensorId, u64), weights_sig: u64,
+    }
 }
 
 impl FuturePyramidTag {
-    /// Mint a [`FuturePyramidTag`] binding `future` to `(engine_id, context)` with `weights_sig`.
-    #[inline]
-    pub(crate) fn new_with_sig(
-        engine_id: u64,
-        context: &Tensor,
-        future: &FuturePyramid,
-        weights_sig: u64,
-    ) -> Self {
-        Self {
-            engine_id,
-            context: tensor_sig(context),
-            f3: tensor_sig(&future.f3),
-            f4: tensor_sig(&future.f4),
-            f5: tensor_sig(&future.f5),
-            weights_sig,
-        }
-    }
-
-    /// Validate `self` against `(context, future, omni)` (for read-only planner extractors that do
-    /// not hold `engine_id`).
-    pub(crate) fn matches_tensors_and_weights(
-        &self,
-        context: &Tensor,
-        future: &FuturePyramid,
-        omni: &FoloOmniModel,
-    ) -> bool {
-        *self == Self::new_with_sig(self.engine_id, context, future, future_pyramid_weights_sig(omni))
+    crate::short_fns! {
+        #[inline] pub(crate) fn new_with_sig( engine_id: u64, context: &Tensor, future: &FuturePyramid, weights_sig: u64, ) -> Self => { Self { engine_id, context: tensor_sig(context), f3: tensor_sig(&future.f3), f4: tensor_sig(&future.f4), f5: tensor_sig(&future.f5), weights_sig, } } => "Mint a [`FuturePyramidTag`] binding `future` to `(engine_id, context)` with `weights_sig`.";
+        pub(crate) fn matches_tensors_and_weights( &self, context: &Tensor, future: &FuturePyramid, omni: &FoloOmniModel, ) -> bool => *self == Self::new_with_sig(self.engine_id, context, future, future_pyramid_weights_sig(omni)) => "Validate `self` against `(context, future, omni)` (for read-only planner extractors that do\nnot hold `engine_id`).";
     }
 }
 
-/// Tamper-proof provenance tag authenticating [`BatchedOmniState::prev_future_f3`] (approximate
-/// P3 neck feature carried across consecutive [`BatchedPriorMode::FuturePyramidReuse`] steps,
-/// strictly separated from exact encoder+neck [`BatchedOmniState::prev_n3`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PrevFutureF3Tag {
-    engine_id: u64,
-    context: (TensorId, u64),
-    f3: (TensorId, u64),
-    weights_sig: u64,
+crate::pub_structs! {
+    #[doc = "Tamper-proof provenance tag authenticating [`BatchedOmniState::prev_future_f3`] (approximate\nP3 neck feature carried across consecutive [`BatchedPriorMode::FuturePyramidReuse`] steps,\nstrictly separated from exact encoder+neck [`BatchedOmniState::prev_n3`])."]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct PrevFutureF3Tag { engine_id: u64, context: (TensorId, u64), f3: (TensorId, u64), weights_sig: u64, }
 }
 
 impl PrevFutureF3Tag {
-    /// Mint a [`PrevFutureF3Tag`] binding `prev_future_f3` to `(engine_id, context)` with `weights_sig`.
-    #[inline]
-    pub(crate) fn new_with_sig(
-        engine_id: u64,
-        context: &Tensor,
-        prev_future_f3: &Tensor,
-        weights_sig: u64,
-    ) -> Self {
-        Self { engine_id, context: tensor_sig(context), f3: tensor_sig(prev_future_f3), weights_sig }
-    }
-
-    /// Validate `self` against `(context, prev_future_f3, omni)` (for read-only planner extractors).
-    pub(crate) fn matches_tensors_and_weights(
-        &self,
-        context: &Tensor,
-        prev_future_f3: &Tensor,
-        omni: &FoloOmniModel,
-    ) -> bool {
-        *self == Self::new_with_sig(self.engine_id, context, prev_future_f3, future_pyramid_weights_sig(omni))
+    crate::short_fns! {
+        #[inline] pub(crate) fn new_with_sig( engine_id: u64, context: &Tensor, prev_future_f3: &Tensor, weights_sig: u64, ) -> Self => { Self { engine_id, context: tensor_sig(context), f3: tensor_sig(prev_future_f3), weights_sig } } => "Mint a [`PrevFutureF3Tag`] binding `prev_future_f3` to `(engine_id, context)` with `weights_sig`.";
+        pub(crate) fn matches_tensors_and_weights( &self, context: &Tensor, prev_future_f3: &Tensor, omni: &FoloOmniModel, ) -> bool => *self == Self::new_with_sig(self.engine_id, context, prev_future_f3, future_pyramid_weights_sig(omni)) => "Validate `self` against `(context, prev_future_f3, omni)` (for read-only planner extractors).";
     }
 }
 
@@ -175,20 +122,9 @@ impl BatchedOmniState {
         }
     }
 
-    pub(super) fn has_valid_last_future(&self, engine_id: u64, future_weights_sig: Option<u64>) -> bool {
-        matches!(
-            (&self.last_future, self.last_future_tag, future_weights_sig),
-            (Some(fp), Some(tag), Some(sig))
-                if tag == FuturePyramidTag::new_with_sig(engine_id, &self.context, fp, sig)
-        )
-    }
-
-    pub(super) fn has_valid_prev_future_f3(&self, engine_id: u64, future_weights_sig: Option<u64>) -> bool {
-        matches!(
-            (&self.prev_future_f3, self.prev_future_f3_tag, future_weights_sig),
-            (Some(pf3), Some(tag), Some(sig))
-                if tag == PrevFutureF3Tag::new_with_sig(engine_id, &self.context, pf3, sig)
-        )
+    crate::short_fns! {
+        pub(super) fn has_valid_last_future(&self, engine_id: u64, future_weights_sig: Option<u64>) -> bool => matches!( (&self.last_future, self.last_future_tag, future_weights_sig), (Some(fp), Some(tag), Some(sig)) if tag == FuturePyramidTag::new_with_sig(engine_id, &self.context, fp, sig) );
+        pub(super) fn has_valid_prev_future_f3(&self, engine_id: u64, future_weights_sig: Option<u64>) -> bool => matches!( (&self.prev_future_f3, self.prev_future_f3_tag, future_weights_sig), (Some(pf3), Some(tag), Some(sig)) if tag == PrevFutureF3Tag::new_with_sig(engine_id, &self.context, pf3, sig) );
     }
 
     /// Extract a single trajectory `branch` (`0..self.batch_size`) as a tight, zero-offset
@@ -223,10 +159,7 @@ impl BatchedOmniState {
 }
 
 impl BatchedOmniStep {
-    /// Number of parallel trajectories `B` in this step output.
-    pub fn batch_size(&self) -> usize {
-        self.raw_latents.dims().first().copied().unwrap_or(0)
-    }
+    crate::short_fns!(pub fn batch_size(&self) -> usize => self.raw_latents.dims().first().copied().unwrap_or(0) => "Number of parallel trajectories `B` in this step output.";);
 
     /// Download and invert symlog reward scalars for all `B` branches in a single CPU transfer.
     pub fn rewards(&self) -> Result<Option<Vec<f32>>> {
@@ -244,19 +177,7 @@ impl BatchedOmniStep {
         Ok(Some(decode_symlog_rewards(&vals, "BatchedOmniStep::rewards")?))
     }
 
-    /// Download 2-class done logits for all `B` branches in a single CPU transfer and compute
-    /// numerically stable `f64` `P(terminated)` in `[0.0, 1.0]`.
-    pub fn done_probs(&self) -> Result<Option<Vec<f32>>> {
-        let Some(vals) = self.download_done_logits("done_probs")? else {
-            return Ok(None);
-        };
-        vals.as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&[l0, l1]| Ok(done_and_alive_probs_f64(l0, l1, "BatchedOmniStep::done_probs")?.0 as f32))
-            .collect::<Result<Vec<_>>>()
-            .map(Some)
-    }
+    crate::short_fns!(pub fn done_probs(&self) -> Result<Option<Vec<f32>>> => { let Some(vals) = self.download_done_logits("done_probs")? else { return Ok(None); }; vals.as_chunks::<2>() .0 .iter() .map(|&[l0, l1]| Ok(done_and_alive_probs_f64(l0, l1, "BatchedOmniStep::done_probs")?.0 as f32)) .collect::<Result<Vec<_>>>() .map(Some) } => "Download 2-class done logits for all `B` branches in a single CPU transfer and compute\nnumerically stable `f64` `P(terminated)` in `[0.0, 1.0]`.";);
 
     /// Download 2-class done logits for all `B` branches and decode each into [`DoneFlag`].
     pub fn dones(&self) -> Result<Option<Vec<DoneFlag>>> {
@@ -278,58 +199,12 @@ impl BatchedOmniStep {
             .map(Some)
     }
 
-    /// Download and convert the decoded RGB frame for trajectory `branch` (`0..B`) into an [`Image`].
-    pub fn frame_image(&self, branch: usize) -> Result<Image> {
-        let frames = self.require_frames("frame_image", branch)?;
-        check_wasm_gpu_readback(frames.device(), "BatchedOmniStep::frame_image")?;
-        Ok(neg_one_tensor_to_image(&frames.narrow(0, branch, 1)?)?)
-    }
-
-    /// Download and convert the decoded RGB frame for `branch`, returning `Ok(None)` on non-finites.
-    pub fn frame_image_checked(&self, branch: usize) -> Result<Option<Image>> {
-        let frames = self.require_frames("frame_image_checked", branch)?;
-        check_wasm_gpu_readback(frames.device(), "BatchedOmniStep::frame_image_checked")?;
-        if !tensor_all_finite(&self.raw_latents.narrow(0, branch, 1)?)? {
-            return Ok(None);
-        }
-        Ok(neg_one_tensor_to_image_checked(&frames.narrow(0, branch, 1)?)?)
-    }
-
-    /// Download and convert all `B` decoded RGB frames in a single CPU transfer.
-    pub fn frame_images(&self) -> Result<Vec<Image>> {
-        let frames = self.require_frames_tensor("frame_images")?;
-        check_wasm_gpu_readback(frames.device(), "BatchedOmniStep::frame_images")?;
-        tensor_neg_one_batch_to_images(frames, "BatchedOmniStep::frame_images")
-    }
-
-    fn download_done_logits(&self, caller: &str) -> Result<Option<Vec<f32>>> {
-        let Some(ref t) = self.done_logits else {
-            return Ok(None);
-        };
-        check_wasm_gpu_readback(t.device(), &format!("BatchedOmniStep::{caller}"))?;
-        let b = self.batch_size();
-        ensure_omni!(
-            b > 0 && t.dims() == [b, 2],
-            "BatchedOmniStep::{caller}: expected done_logits shape [{b}, 2], got {:?}",
-            t.dims()
-        );
-        Ok(Some(to_cpu_f32_vec(t)?))
-    }
-
-    fn require_frames_tensor(&self, caller: &str) -> Result<&Tensor> {
-        let Some(ref frames) = self.frames else {
-            bail_omni!(
-                "BatchedOmniStep::{caller}: frames were not decoded (use step_batch or decode_latents)"
-            );
-        };
-        Ok(frames)
-    }
-
-    fn require_frames(&self, caller: &str, branch: usize) -> Result<&Tensor> {
-        let frames = self.require_frames_tensor(caller)?;
-        let (b, c, _, _) = expect_dims!(frames, dims4, "BatchedOmniStep::{caller}: expected [B, 3, H, W]")?;
-        ensure_omni!(c == 3, "BatchedOmniStep::{caller}: expected 3 channels, got {c}");
-        ensure_omni!(branch < b, "BatchedOmniStep::{caller}: branch {branch} out of range 0..{b}");
-        Ok(frames)
+    crate::short_fns! {
+        pub fn frame_image(&self, branch: usize) -> Result<Image> => { let frames = self.require_frames("frame_image", branch)?; check_wasm_gpu_readback(frames.device(), "BatchedOmniStep::frame_image")?; Ok(neg_one_tensor_to_image(&frames.narrow(0, branch, 1)?)?) } => "Download and convert the decoded RGB frame for trajectory `branch` (`0..B`) into an [`Image`].";
+        pub fn frame_image_checked(&self, branch: usize) -> Result<Option<Image>> => { let frames = self.require_frames("frame_image_checked", branch)?; check_wasm_gpu_readback(frames.device(), "BatchedOmniStep::frame_image_checked")?; if !tensor_all_finite(&self.raw_latents.narrow(0, branch, 1)?)? { return Ok(None); } Ok(neg_one_tensor_to_image_checked(&frames.narrow(0, branch, 1)?)?) } => "Download and convert the decoded RGB frame for `branch`, returning `Ok(None)` on non-finites.";
+        pub fn frame_images(&self) -> Result<Vec<Image>> => { let frames = self.require_frames_tensor("frame_images")?; check_wasm_gpu_readback(frames.device(), "BatchedOmniStep::frame_images")?; tensor_neg_one_batch_to_images(frames, "BatchedOmniStep::frame_images") } => "Download and convert all `B` decoded RGB frames in a single CPU transfer.";
+        fn download_done_logits(&self, caller: &str) -> Result<Option<Vec<f32>>> => { let Some(ref t) = self.done_logits else { return Ok(None); }; check_wasm_gpu_readback(t.device(), &format!("BatchedOmniStep::{caller}"))?; let b = self.batch_size(); ensure_omni!( b > 0 && t.dims() == [b, 2], "BatchedOmniStep::{caller}: expected done_logits shape [{b}, 2], got {:?}", t.dims() ); Ok(Some(to_cpu_f32_vec(t)?)) };
+        fn require_frames_tensor(&self, caller: &str) -> Result<&Tensor> => { let Some(ref frames) = self.frames else { bail_omni!( "BatchedOmniStep::{caller}: frames were not decoded (use step_batch or decode_latents)" ); }; Ok(frames) };
+        fn require_frames(&self, caller: &str, branch: usize) -> Result<&Tensor> => { let frames = self.require_frames_tensor(caller)?; let (b, c, _, _) = expect_dims!(frames, dims4, "BatchedOmniStep::{caller}: expected [B, 3, H, W]")?; ensure_omni!(c == 3, "BatchedOmniStep::{caller}: expected 3 channels, got {c}"); ensure_omni!(branch < b, "BatchedOmniStep::{caller}: branch {branch} out of range 0..{b}"); Ok(frames) };
     }
 }

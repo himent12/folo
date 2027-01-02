@@ -19,27 +19,12 @@ crate::data_enums! {
     }
 }
 
-#[derive(Clone, Debug)]
-struct VirtualEpisode {
-    domain_idx: usize,
-    local_ep: usize,
-    id: String,
+crate::pub_structs! {
+    #[derive(Clone, Debug)]
+    struct VirtualEpisode { domain_idx: usize, local_ep: usize, id: String, }
 }
 
-fn validate_matching_sidecar_classes(sidecars: &[WorldBoxSidecar]) -> Result<Vec<String>> {
-    sidecars[0].validate()?;
-    let classes = sidecars[0].classes.clone();
-    for (domain_idx, sc) in sidecars.iter().enumerate().skip(1) {
-        sc.validate()?;
-        ensure_cfg!(
-            sc.classes == classes,
-            "domain {domain_idx} box sidecar classes {:?} != domain 0 classes {:?}",
-            sc.classes,
-            classes
-        );
-    }
-    Ok(classes)
-}
+crate::short_fns!(fn validate_matching_sidecar_classes(sidecars: &[WorldBoxSidecar]) -> Result<Vec<String>> => { sidecars[0].validate()?; let classes = sidecars[0].classes.clone(); for (domain_idx, sc) in sidecars.iter().enumerate().skip(1) { sc.validate()?; ensure_cfg!( sc.classes == classes, "domain {domain_idx} box sidecar classes {:?} != domain 0 classes {:?}", sc.classes, classes ); } Ok(classes) };);
 
 /// Merges multiple [`WorldBoxSidecar`]s across domains with namespaced episode IDs (`"{domain_idx}:{ep_id}"`),
 /// validating that every sidecar is well-formed and shares identical ordered `classes`.
@@ -59,14 +44,12 @@ pub fn merge_box_sidecars(sidecars: &[WorldBoxSidecar]) -> Result<WorldBoxSideca
     Ok(WorldBoxSidecar { classes, episodes })
 }
 
-/// A [`WorldDataset`] that combines multiple domain datasets with namespaced episode IDs (`"{domain_idx}:{ep_id}"`)
-/// and optional deterministic per-domain balancing ([`DomainBalanceMode::EqualPerDomain`]).
-#[derive(Clone)]
-pub struct MultiWorldDataset {
-    sources: Vec<Arc<dyn WorldDataset>>,
-    mode: DomainBalanceMode,
-    entries: Vec<VirtualEpisode>,
-    boxes: Option<WorldBoxSidecar>,
+crate::pub_structs! {
+    #[doc = "A [`WorldDataset`] that combines multiple domain datasets with namespaced episode IDs (`\"{domain_idx}:{ep_id}\"`)\nand optional deterministic per-domain balancing ([`DomainBalanceMode::EqualPerDomain`])."]
+    #[derive(Clone)]
+    pub struct MultiWorldDataset {
+        sources: Vec<Arc<dyn WorldDataset>>, mode: DomainBalanceMode, entries: Vec<VirtualEpisode>, boxes: Option<WorldBoxSidecar>,
+    }
 }
 
 impl MultiWorldDataset {
@@ -144,24 +127,11 @@ impl MultiWorldDataset {
         Ok(Self { sources, mode, entries, boxes: None })
     }
 
-    /// Underlying source datasets in domain-index order.
-    pub fn sources(&self) -> &[Arc<dyn WorldDataset>] {
-        &self.sources
-    }
-
-    /// Number of merged source domains.
-    pub fn domain_count(&self) -> usize {
-        self.sources.len()
-    }
-
-    /// Configured domain balancing mode.
-    pub fn balance_mode(&self) -> DomainBalanceMode {
-        self.mode
-    }
-
-    /// Source domain index owning virtual episode `ep`.
-    pub fn episode_domain(&self, ep: usize) -> Option<usize> {
-        self.entries.get(ep).map(|e| e.domain_idx)
+    crate::short_fns! {
+        pub fn sources(&self) -> &[Arc<dyn WorldDataset>] => &self.sources => "Underlying source datasets in domain-index order.";
+        pub fn domain_count(&self) -> usize => self.sources.len() => "Number of merged source domains.";
+        pub fn balance_mode(&self) -> DomainBalanceMode => self.mode => "Configured domain balancing mode.";
+        pub fn episode_domain(&self, ep: usize) -> Option<usize> => self.entries.get(ep).map(|e| e.domain_idx) => "Source domain index owning virtual episode `ep`.";
     }
 
     /// Merges one [`WorldBoxSidecar`] per source domain into a unified sidecar whose keys match this
@@ -199,57 +169,23 @@ impl MultiWorldDataset {
         Ok(WorldBoxSidecar { classes, episodes })
     }
 
-    /// Attaches merged per-domain box sidecars so [`WorldDataset::load_boxes`] serves unified boxes even
-    /// when backing sources are in-memory datasets without on-disk sidecar files.
-    pub fn with_box_sidecars(mut self, sidecars: &[WorldBoxSidecar]) -> Result<Self> {
-        let merged = self.merge_box_sidecars(sidecars)?;
-        self.boxes = Some(merged);
-        Ok(self)
-    }
-
-    fn entry(&self, ep: usize) -> Result<&VirtualEpisode> {
-        self.entries.get(ep).ok_or(DataError::OutOfRange { index: ep, len: self.entries.len() })
+    crate::short_fns! {
+        pub fn with_box_sidecars(mut self, sidecars: &[WorldBoxSidecar]) -> Result<Self> => { let merged = self.merge_box_sidecars(sidecars)?; self.boxes = Some(merged); Ok(self) } => "Attaches merged per-domain box sidecars so [`WorldDataset::load_boxes`] serves unified boxes even\nwhen backing sources are in-memory datasets without on-disk sidecar files.";
+        fn entry(&self, ep: usize) -> Result<&VirtualEpisode> => self.entries.get(ep).ok_or(DataError::OutOfRange { index: ep, len: self.entries.len() });
     }
 }
 
 impl WorldDataset for MultiWorldDataset {
     impl_world_dataset_meta!(delegate | self | self.sources[0]);
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    fn episode_len(&self, ep: usize) -> usize {
-        let e = &self.entries[ep];
-        self.sources[e.domain_idx].episode_len(e.local_ep)
-    }
-
-    fn episode_id(&self, ep: usize) -> &str {
-        &self.entries[ep].id
-    }
-
-    fn episode_resolution(&self, ep: usize) -> [u32; 2] {
-        let e = &self.entries[ep];
-        self.sources[e.domain_idx].episode_resolution(e.local_ep)
-    }
-
-    fn get_frame(&self, ep: usize, frame: usize) -> Result<Image> {
-        let e = self.entry(ep)?;
-        self.sources[e.domain_idx].get_frame(e.local_ep, frame)
-    }
-
-    fn get_raw_rgb24(&self, ep: usize, frame: usize) -> Option<&[u8]> {
-        let e = self.entries.get(ep)?;
-        self.sources[e.domain_idx].get_raw_rgb24(e.local_ep, frame)
-    }
-
-    fn get_transitions(&self, ep: usize) -> Result<EpisodeTransitions> {
-        let e = self.entry(ep)?;
-        self.sources[e.domain_idx].get_transitions(e.local_ep)
-    }
-
-    fn get_meta_json(&self, ep: usize) -> Result<Option<String>> {
-        let e = self.entry(ep)?;
-        self.sources[e.domain_idx].get_meta_json(e.local_ep)
+    crate::short_fns! {
+        fn len(&self) -> usize => self.entries.len();
+        fn episode_len(&self, ep: usize) -> usize => { let e = &self.entries[ep]; self.sources[e.domain_idx].episode_len(e.local_ep) };
+        fn episode_id(&self, ep: usize) -> &str => &self.entries[ep].id;
+        fn episode_resolution(&self, ep: usize) -> [u32; 2] => { let e = &self.entries[ep]; self.sources[e.domain_idx].episode_resolution(e.local_ep) };
+        fn get_frame(&self, ep: usize, frame: usize) -> Result<Image> => { let e = self.entry(ep)?; self.sources[e.domain_idx].get_frame(e.local_ep, frame) };
+        fn get_raw_rgb24(&self, ep: usize, frame: usize) -> Option<&[u8]> => { let e = self.entries.get(ep)?; self.sources[e.domain_idx].get_raw_rgb24(e.local_ep, frame) };
+        fn get_transitions(&self, ep: usize) -> Result<EpisodeTransitions> => { let e = self.entry(ep)?; self.sources[e.domain_idx].get_transitions(e.local_ep) };
+        fn get_meta_json(&self, ep: usize) -> Result<Option<String>> => { let e = self.entry(ep)?; self.sources[e.domain_idx].get_meta_json(e.local_ep) };
     }
 
     fn load_boxes(&self) -> Result<Option<WorldBoxSidecar>> {

@@ -17,24 +17,17 @@ use crate::error::{Result, check_range_usize};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::error::{check_divisible_hw, check_pos_usize};
 
-/// Spatial 2× upsampling operator used by each decoder stage in [`super::WorldVae`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VaeUpsample {
-    /// 2× nearest-neighbour upsampling followed by a residual block (default; byte-compatible with
-    /// existing `spec = 1` `.folo` VAE files).
-    #[default]
-    Nearest,
-    /// Learned sub-pixel convolution (`Conv3x3(in_ch -> 4 * out_ch)` followed by `pixel_shuffle(2)`)
-    /// and a residual block (`out_ch -> out_ch`) for sharper fine edges without staircasing.
-    PixelShuffle,
+crate::pub_enums! {
+    /// Spatial 2× upsampling operator used by each decoder stage in [`super::WorldVae`].
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "snake_case")]
+    pub enum VaeUpsample {
+        #[default] Nearest => "2× nearest-neighbour upsampling followed by a residual block (default; byte-compatible with\nexisting `spec = 1` `.folo` VAE files).",
+        PixelShuffle => "Learned sub-pixel convolution (`Conv3x3(in_ch -> 4 * out_ch)` followed by `pixel_shuffle(2)`)\nand a residual block (`out_ch -> out_ch`) for sharper fine edges without staircasing.",
+    }
 }
 
 impl VaeUpsample {
-    /// Returns `true` when `self` is the legacy default [`VaeUpsample::Nearest`].
-    pub fn is_nearest(&self) -> bool {
-        matches!(self, Self::Nearest)
-    }
+    crate::short_fns!(pub fn is_nearest(&self) -> bool => matches!(self, Self::Nearest) => "Returns `true` when `self` is the legacy default [`VaeUpsample::Nearest`].";);
 }
 
 folo_data::data_structs! {
@@ -51,14 +44,9 @@ folo_data::data_structs! {
 }
 
 impl WorldVaeConfig {
-    /// Construct a [`WorldVaeConfig`] with the given `latent_channels` and spatial `downsample` (`4` or `8`).
-    pub fn new(latent_channels: usize, downsample: usize) -> Self {
-        Self { latent_channels, downsample, ..Self::default() }
-    }
-
-    /// Canonical informational `folo.arch` label (e.g. `"folo-world-vae-d8c8"`).
-    pub fn arch_name(&self) -> String {
-        format!("folo-world-vae-d{}c{}", self.downsample, self.latent_channels)
+    crate::short_fns! {
+        pub fn new(latent_channels: usize, downsample: usize) -> Self => { Self { latent_channels, downsample, ..Self::default() } } => "Construct a [`WorldVaeConfig`] with the given `latent_channels` and spatial `downsample` (`4` or `8`).";
+        pub fn arch_name(&self) -> String => format!("folo-world-vae-d{}c{}", self.downsample, self.latent_channels) => "Canonical informational `folo.arch` label (e.g. `\"folo-world-vae-d8c8\"`).";
     }
 
     /// Channel progression from full-resolution stem to latent bottleneck.
@@ -79,15 +67,7 @@ impl WorldVaeConfig {
         }
     }
 
-    /// True if `self` and `other` define identical network tensor shapes (ignoring `latent_scale`,
-    /// which is a scalar runtime rescaling).
-    pub fn same_architecture(&self, other: &Self) -> bool {
-        self.latent_channels == other.latent_channels
-            && self.downsample == other.downsample
-            && self.base_channels == other.base_channels
-            && self.groups == other.groups
-            && self.upsample == other.upsample
-    }
+    crate::short_fns!(pub fn same_architecture(&self, other: &Self) -> bool => self.latent_channels == other.latent_channels && self.downsample == other.downsample && self.base_channels == other.base_channels && self.groups == other.groups && self.upsample == other.upsample => "True if `self` and `other` define identical network tensor shapes (ignoring `latent_scale`,\nwhich is a scalar runtime rescaling).";);
 
     /// Validate every configuration invariant (including bounded, overflow-safe channel arithmetic
     /// and invertible `latent_scale`).
@@ -128,17 +108,9 @@ impl_with_setters!(WorldVaeConfig {
     with_upsample(upsample: VaeUpsample) => upsample: "Set the decoder 2× spatial upsampling strategy ([`VaeUpsample::Nearest`] or [`VaeUpsample::PixelShuffle`]).",
 });
 
-pub(super) fn validate_latent_scale(scale: f32, label: &str) -> Result<()> {
-    invalid_if!(
-        !scale.is_finite() || scale <= 0.0 || !(1.0f32 / scale).is_finite(),
-        "{label} must be finite, > 0.0, and invertible, got {scale}"
-    );
-    Ok(())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn default_legacy_kl_warmup_epochs() -> u32 {
-    0
+crate::short_fns! {
+    pub(super) fn validate_latent_scale(scale: f32, label: &str) -> Result<()> => { invalid_if!( !scale.is_finite() || scale <= 0.0 || !(1.0f32 / scale).is_finite(), "{label} must be finite, > 0.0, and invertible, got {scale}" ); Ok(()) };
+    #[cfg(not(target_arch = "wasm32"))] fn default_legacy_kl_warmup_epochs() -> u32 => 0;
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -80,69 +80,13 @@ impl BatchedRolloutState {
 }
 
 impl BatchedRolloutStep {
-    /// Number of parallel trajectories `B` in this step output.
-    pub fn batch_size(&self) -> usize {
-        self.raw_latents.dims().first().copied().unwrap_or(0)
-    }
-
-    /// Download and invert symlog reward scalars for all `B` branches in a single CPU transfer.
-    ///
-    /// Returns [`WorldError::Invalid`] if `reward_tensor` has an unexpected shape, contains any
-    /// non-finite prediction, or overflows `f32` under `symexp`.
-    pub fn rewards(&self) -> Result<Option<Vec<f32>>> {
-        self.download_raw_rewards("rewards")?
-            .map(|vals| decode_symlog_rewards(&vals, "BatchedRolloutStep::rewards"))
-            .transpose()
-    }
-
-    /// Download 2-class done logits for all `B` branches in a single CPU transfer and compute
-    /// numerically stable `P(terminated) = softmax(done_logits)[..., 1]`.
-    ///
-    /// Returns [`WorldError::Invalid`] if `done_logits` has an unexpected shape or contains any
-    /// non-finite (`NaN`/`±inf`) logit.
-    pub fn done_probs(&self) -> Result<Option<Vec<f32>>> {
-        self.map_done_pairs("done_probs", true, |l0, l1| Ok(softmax_done_pair_f64(l0, l1)?.0 as f32))
-    }
-
-    /// Download 2-class done logits for all `B` branches in a single CPU transfer and decode each
-    /// branch into a [`DoneFlag`] (`Terminated` iff `logit_terminated > logit_running`).
-    ///
-    /// Returns [`WorldError::Invalid`] if `done_logits` has an unexpected shape or contains any
-    /// non-finite (`NaN`/`±inf`) logit.
-    pub fn dones(&self) -> Result<Option<Vec<DoneFlag>>> {
-        self.map_done_pairs("dones", true, |l0, l1| {
-            Ok(if l1 > l0 { DoneFlag::Terminated } else { DoneFlag::Running })
-        })
-    }
-
-    fn map_done_pairs<T>(
-        &self,
-        caller: &str,
-        require_finite: bool,
-        mut f: impl FnMut(f32, f32) -> Result<T>,
-    ) -> Result<Option<Vec<T>>> {
-        let Some(vals) = self.download_done_logits(caller)? else {
-            return Ok(None);
-        };
-        let pairs = vals.as_chunks::<2>().0;
-        let mut out = Vec::with_capacity(pairs.len());
-        for (branch, &[l0, l1]) in pairs.iter().enumerate() {
-            if require_finite {
-                Self::check_done_pair(caller, branch, l0, l1)?;
-            }
-            out.push(f(l0, l1)?);
-        }
-        Ok(Some(out))
-    }
-
-    /// Download and convert the decoded RGB frame for trajectory `branch` (`0..B`) into an [`Image`].
-    ///
-    /// Returns [`WorldError::Invalid`] if `branch >= B` or if [`Self::frames`] is `None` (produced
-    /// by [`crate::BatchedRolloutEngine::step_batch_latents`]).
-    pub fn frame_image(&self, branch: usize) -> Result<Image> {
-        let frames = self.require_frames("frame_image", branch)?;
-        let single = frames.narrow(0, branch, 1)?;
-        neg_one_tensor_to_image(&single)
+    crate::short_fns! {
+        pub fn batch_size(&self) -> usize => self.raw_latents.dims().first().copied().unwrap_or(0) => "Number of parallel trajectories `B` in this step output.";
+        pub fn rewards(&self) -> Result<Option<Vec<f32>>> => self.download_raw_rewards("rewards")? .map(|vals| decode_symlog_rewards(&vals, "BatchedRolloutStep::rewards")) .transpose() => "Download and invert symlog reward scalars for all `B` branches in a single CPU transfer.\n\nReturns [`WorldError::Invalid`] if `reward_tensor` has an unexpected shape, contains any\nnon-finite prediction, or overflows `f32` under `symexp`.";
+        pub fn done_probs(&self) -> Result<Option<Vec<f32>>> => self.map_done_pairs("done_probs", true, |l0, l1| Ok(softmax_done_pair_f64(l0, l1)?.0 as f32)) => "Download 2-class done logits for all `B` branches in a single CPU transfer and compute\nnumerically stable `P(terminated) = softmax(done_logits)[..., 1]`.\n\nReturns [`WorldError::Invalid`] if `done_logits` has an unexpected shape or contains any\nnon-finite (`NaN`/`±inf`) logit.";
+        pub fn dones(&self) -> Result<Option<Vec<DoneFlag>>> => self.map_done_pairs("dones", true, |l0, l1| { Ok(if l1 > l0 { DoneFlag::Terminated } else { DoneFlag::Running }) }) => "Download 2-class done logits for all `B` branches in a single CPU transfer and decode each\nbranch into a [`DoneFlag`] (`Terminated` iff `logit_terminated > logit_running`).\n\nReturns [`WorldError::Invalid`] if `done_logits` has an unexpected shape or contains any\nnon-finite (`NaN`/`±inf`) logit.";
+        fn map_done_pairs<T>( &self, caller: &str, require_finite: bool, mut f: impl FnMut(f32, f32) -> Result<T>, ) -> Result<Option<Vec<T>>> => { let Some(vals) = self.download_done_logits(caller)? else { return Ok(None); }; let pairs = vals.as_chunks::<2>().0; let mut out = Vec::with_capacity(pairs.len()); for (branch, &[l0, l1]) in pairs.iter().enumerate() { if require_finite { Self::check_done_pair(caller, branch, l0, l1)?; } out.push(f(l0, l1)?); } Ok(Some(out)) };
+        pub fn frame_image(&self, branch: usize) -> Result<Image> => { let frames = self.require_frames("frame_image", branch)?; let single = frames.narrow(0, branch, 1)?; neg_one_tensor_to_image(&single) } => "Download and convert the decoded RGB frame for trajectory `branch` (`0..B`) into an [`Image`].\n\nReturns [`WorldError::Invalid`] if `branch >= B` or if [`Self::frames`] is `None` (produced\nby [`crate::BatchedRolloutEngine::step_batch_latents`]).";
     }
 
     /// Download and convert the decoded RGB frame for trajectory `branch` (`0..B`) into an [`Image`],
@@ -158,11 +102,7 @@ impl BatchedRolloutStep {
         neg_one_tensor_to_image_checked(&single)
     }
 
-    /// Download and convert all `B` decoded RGB frames in a single CPU transfer.
-    pub fn frame_images(&self) -> Result<Vec<Image>> {
-        let (b, h, w, vals) = self.download_frames_f32("frame_images")?;
-        Ok(decode_rgb_planes(&vals, b, h, w, None).into_iter().map(|(_, img)| img).collect())
-    }
+    crate::short_fns!(pub fn frame_images(&self) -> Result<Vec<Image>> => { let (b, h, w, vals) = self.download_frames_f32("frame_images")?; Ok(decode_rgb_planes(&vals, b, h, w, None).into_iter().map(|(_, img)| img).collect()) } => "Download and convert all `B` decoded RGB frames in a single CPU transfer.";);
 
     /// Download and convert all `B` decoded RGB frames in a single CPU transfer (plus one transfer
     /// for `raw_latents` to catch pre-clamp non-finites), returning `(all_finite, image)` per
@@ -188,107 +128,18 @@ impl BatchedRolloutStep {
         Ok(decode_rgb_planes(&frame_vals, b, h, w, Some(&raw_finite)))
     }
 
-    /// Download and invert symlog reward scalars for all `B` branches in a single CPU transfer,
-    /// preserving non-finite values so evaluators can invalidate `reward_mae` per active branch
-    /// (matching [`crate::RolloutStep::reward`]) instead of aborting on an inactive/diverged slot.
-    pub(crate) fn rewards_raw(&self) -> Result<Option<Vec<f32>>> {
-        let Some(vals) = self.download_raw_rewards("rewards_raw")? else {
-            return Ok(None);
-        };
-        Ok(Some(vals.into_iter().map(symexp_f32).collect()))
-    }
-
-    fn download_raw_rewards(&self, caller: &str) -> Result<Option<Vec<f32>>> {
-        self.checked_reward_tensor(caller)?.map(tensor_to_cpu_f32).transpose()
-    }
-
-    pub(crate) fn checked_reward_tensor(&self, caller: &str) -> Result<Option<&Tensor>> {
-        let Some(ref t) = self.reward_tensor else {
-            return Ok(None);
-        };
-        let b = self.batch_size();
-        invalid_if!(
-            b == 0 || (t.dims() != [b, 1] && t.dims() != [b]),
-            "BatchedRolloutStep::{caller}: expected reward_tensor shape [{b}, 1] or [{b}], got {:?}",
-            t.dims()
-        );
-        Ok(Some(t))
-    }
-
-    fn decoded_frames(&self, caller: &str) -> Result<&Tensor> {
-        self.frames.as_ref().ok_or_else(|| WorldError::Invalid(format!(
-            "BatchedRolloutStep::{caller}: frames were not decoded for this step (use step_batch or BatchedRolloutEngine::decode_latents)"
-        )))
-    }
-
-    fn download_frames_f32(&self, caller: &str) -> Result<(usize, usize, usize, Vec<f32>)> {
-        let frames = self.decoded_frames(caller)?;
-        let (b, c, h, w) =
-            expect_dims!(frames, dims4, "BatchedRolloutStep::{caller}: expected [B, 3, H, W]")?;
-        invalid_if!(
-            b == 0 || c != 3 || h == 0 || w == 0,
-            "BatchedRolloutStep::{caller}: shape [{b}, {c}, {h}, {w}] does not match [B>0, 3, H>0, W>0]"
-        );
-        Ok((b, h, w, tensor_to_cpu_f32(frames)?))
-    }
-
-    /// Download 2-class done logits for all `B` branches in a single CPU transfer and decode each
-    /// branch with evaluator semantics (`None` on indeterminate `NaN` / matching-sign infinities,
-    /// `Some(DoneFlag)` otherwise, matching [`crate::RolloutStep::done_checked`]).
-    pub(crate) fn dones_checked(&self) -> Result<Option<Vec<Option<DoneFlag>>>> {
-        self.map_done_pairs("dones_checked", false, |r, d| Ok(decode_done_flag_checked(r, d)))
-    }
-
-    #[inline]
-    pub(crate) fn check_done_pair(caller: &str, branch: usize, l0: f32, l1: f32) -> Result<()> {
-        invalid_if!(
-            !l0.is_finite() || !l1.is_finite(),
-            "BatchedRolloutStep::{caller}: branch {branch} contains non-finite logits ({l0}, {l1})"
-        );
-        Ok(())
-    }
-
-    fn download_done_logits(&self, caller: &str) -> Result<Option<Vec<f32>>> {
-        self.checked_done_logits(caller)?.map(tensor_to_cpu_f32).transpose()
-    }
-
-    pub(crate) fn checked_done_logits(&self, caller: &str) -> Result<Option<&Tensor>> {
-        let Some(ref t) = self.done_logits else {
-            return Ok(None);
-        };
-        let b = self.batch_size();
-        invalid_if!(
-            b == 0 || t.dims() != [b, 2],
-            "BatchedRolloutStep::{caller}: expected done_logits shape [{b}, 2], got {:?}",
-            t.dims()
-        );
-        Ok(Some(t))
-    }
-
-    fn require_frames(&self, caller: &str, branch: usize) -> Result<&Tensor> {
-        let frames = self.decoded_frames(caller)?;
-        let (b, c, _, _) =
-            expect_dims!(frames, dims4, "BatchedRolloutStep::{caller}: expected frames shape [B, 3, H, W]")?;
-        invalid_if!(c != 3, "BatchedRolloutStep::{caller}: expected 3 channels, got {c}");
-        invalid_if!(branch >= b, "BatchedRolloutStep::{caller}: branch {branch} out of range 0..{b}");
-        Ok(frames)
+    crate::short_fns! {
+        pub(crate) fn rewards_raw(&self) -> Result<Option<Vec<f32>>> => { let Some(vals) = self.download_raw_rewards("rewards_raw")? else { return Ok(None); }; Ok(Some(vals.into_iter().map(symexp_f32).collect())) } => "Download and invert symlog reward scalars for all `B` branches in a single CPU transfer,\npreserving non-finite values so evaluators can invalidate `reward_mae` per active branch\n(matching [`crate::RolloutStep::reward`]) instead of aborting on an inactive/diverged slot.";
+        fn download_raw_rewards(&self, caller: &str) -> Result<Option<Vec<f32>>> => self.checked_reward_tensor(caller)?.map(tensor_to_cpu_f32).transpose();
+        pub(crate) fn checked_reward_tensor(&self, caller: &str) -> Result<Option<&Tensor>> => { let Some(ref t) = self.reward_tensor else { return Ok(None); }; let b = self.batch_size(); invalid_if!( b == 0 || (t.dims() != [b, 1] && t.dims() != [b]), "BatchedRolloutStep::{caller}: expected reward_tensor shape [{b}, 1] or [{b}], got {:?}", t.dims() ); Ok(Some(t)) };
+        fn decoded_frames(&self, caller: &str) -> Result<&Tensor> => self.frames.as_ref().ok_or_else(|| WorldError::Invalid(format!( "BatchedRolloutStep::{caller}: frames were not decoded for this step (use step_batch or BatchedRolloutEngine::decode_latents)" )));
+        fn download_frames_f32(&self, caller: &str) -> Result<(usize, usize, usize, Vec<f32>)> => { let frames = self.decoded_frames(caller)?; let (b, c, h, w) = expect_dims!(frames, dims4, "BatchedRolloutStep::{caller}: expected [B, 3, H, W]")?; invalid_if!( b == 0 || c != 3 || h == 0 || w == 0, "BatchedRolloutStep::{caller}: shape [{b}, {c}, {h}, {w}] does not match [B>0, 3, H>0, W>0]" ); Ok((b, h, w, tensor_to_cpu_f32(frames)?)) };
+        pub(crate) fn dones_checked(&self) -> Result<Option<Vec<Option<DoneFlag>>>> => self.map_done_pairs("dones_checked", false, |r, d| Ok(decode_done_flag_checked(r, d))) => "Download 2-class done logits for all `B` branches in a single CPU transfer and decode each\nbranch with evaluator semantics (`None` on indeterminate `NaN` / matching-sign infinities,\n`Some(DoneFlag)` otherwise, matching [`crate::RolloutStep::done_checked`]).";
+        #[inline] pub(crate) fn check_done_pair(caller: &str, branch: usize, l0: f32, l1: f32) -> Result<()> => { invalid_if!( !l0.is_finite() || !l1.is_finite(), "BatchedRolloutStep::{caller}: branch {branch} contains non-finite logits ({l0}, {l1})" ); Ok(()) };
+        fn download_done_logits(&self, caller: &str) -> Result<Option<Vec<f32>>> => self.checked_done_logits(caller)?.map(tensor_to_cpu_f32).transpose();
+        pub(crate) fn checked_done_logits(&self, caller: &str) -> Result<Option<&Tensor>> => { let Some(ref t) = self.done_logits else { return Ok(None); }; let b = self.batch_size(); invalid_if!( b == 0 || t.dims() != [b, 2], "BatchedRolloutStep::{caller}: expected done_logits shape [{b}, 2], got {:?}", t.dims() ); Ok(Some(t)) };
+        fn require_frames(&self, caller: &str, branch: usize) -> Result<&Tensor> => { let frames = self.decoded_frames(caller)?; let (b, c, _, _) = expect_dims!(frames, dims4, "BatchedRolloutStep::{caller}: expected frames shape [B, 3, H, W]")?; invalid_if!(c != 3, "BatchedRolloutStep::{caller}: expected 3 channels, got {c}"); invalid_if!(branch >= b, "BatchedRolloutStep::{caller}: branch {branch} out of range 0..{b}"); Ok(frames) };
     }
 }
 
-fn decode_rgb_planes(
-    vals: &[f32],
-    b: usize,
-    h: usize,
-    w: usize,
-    raw_finite: Option<&[bool]>,
-) -> Vec<(bool, Image)> {
-    let stride = 3 * h * w;
-    let check_finite = raw_finite.is_some();
-    let mut out = Vec::with_capacity(b);
-    for (idx, chunk) in vals.chunks_exact(stride).enumerate() {
-        let (frame_finite, img) = decode_neg_one_plane(chunk, h, w, check_finite);
-        let finite = raw_finite.is_none_or(|rf| rf[idx] && frame_finite);
-        out.push((finite, img));
-    }
-    out
-}
+crate::short_fns!(fn decode_rgb_planes( vals: &[f32], b: usize, h: usize, w: usize, raw_finite: Option<&[bool]>, ) -> Vec<(bool, Image)> => { let stride = 3 * h * w; let check_finite = raw_finite.is_some(); let mut out = Vec::with_capacity(b); for (idx, chunk) in vals.chunks_exact(stride).enumerate() { let (frame_finite, img) = decode_neg_one_plane(chunk, h, w, check_finite); let finite = raw_finite.is_none_or(|rf| rf[idx] && frame_finite); out.push((finite, img)); } out };);

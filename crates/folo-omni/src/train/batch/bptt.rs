@@ -22,15 +22,12 @@ use crate::objective::{
 };
 use crate::train::teacher::{FrozenVisionTeacher, SlotLabels};
 
-/// Per-microbatch options for [`compute_omni_bptt_microbatch`].
-pub(in crate::train) struct OmniBpttOptions<'a> {
-    pub cfg: &'a crate::train::OmniTrainConfig,
-    pub has_rewards: bool,
-    pub has_dones: bool,
-    pub use_boxes: bool,
-    pub self_forcing_prob: f32,
-    pub o2m_w: f32,
-    pub det_loss_scale: f32,
+crate::pub_structs! {
+    /// Per-microbatch options for [`compute_omni_bptt_microbatch`].
+    pub(in crate::train) struct OmniBpttOptions<'a> {
+        pub cfg: &'a crate::train::OmniTrainConfig, pub has_rewards: bool, pub has_dones: bool, pub use_boxes: bool, pub self_forcing_prob: f32,
+        pub o2m_w: f32, pub det_loss_scale: f32,
+    }
 }
 
 /// Unpack a single step `step_offset` (`0..bptt_steps`) from `batch` with interior-boundary isolation.
@@ -80,11 +77,8 @@ fn unpack_bptt_step(
     })
 }
 
-struct PrevBpttStep {
-    ctx: Tensor,
-    act: Tensor,
-    h_in: Option<Tensor>,
-    perception_reuse: Option<StepPerceptionReuse>,
+crate::pub_structs! {
+    struct PrevBpttStep { ctx: Tensor, act: Tensor, h_in: Option<Tensor>, perception_reuse: Option<StepPerceptionReuse>, }
 }
 
 /// Unroll `opts.cfg.bptt_steps` consecutive steps over `batch`, threading `SpatialMemoryCell`'s
@@ -326,50 +320,11 @@ pub(in crate::train) fn compute_omni_bptt_microbatch(
     Ok((packed, pseudo_boxes_generated, self_forcing_replacements))
 }
 
-fn boundary_flags(batch: &SequenceBatch, act_step: usize) -> impl Iterator<Item = bool> + '_ {
-    let [b, t, ..] = batch.shape;
-    let steps = t - 1;
-    let has_mask = batch.step_mask.len() >= b * steps;
-    let has_dones = batch.dones.len() >= b * steps;
-    (0..b).map(move |bi| {
-        let idx = bi * steps + act_step;
-        (has_mask && batch.step_mask[idx] == 0) || (has_dones && batch.dones[idx] != 0)
-    })
-}
-
-fn collect_bptt_boundary_lanes(batch: &SequenceBatch, act_step: usize) -> Vec<u32> {
-    boundary_flags(batch, act_step).enumerate().filter_map(|(bi, reset)| reset.then_some(bi as u32)).collect()
-}
-
-fn select_bptt_sf_and_boundary_lanes(
-    batch: &SequenceBatch,
-    prev_act_step: usize,
-    self_forcing_prob: f32,
-    rng: &mut Rng,
-) -> (Vec<u32>, Vec<u32>) {
-    let mut selected = Vec::new();
-    let mut boundaries = Vec::new();
-    for (bi, reset) in boundary_flags(batch, prev_act_step).enumerate() {
-        if reset {
-            boundaries.push(bi as u32);
-        } else if self_forcing_prob >= 1.0 || rng.next_f32() < self_forcing_prob {
-            selected.push(bi as u32);
-        }
-    }
-    (selected, boundaries)
-}
-
-fn select_pctx_no_grad(
-    ctx: &OmniPerceptionContext,
-    lanes: &[u32],
-    batch: usize,
-    device: Device,
-) -> Result<OmniPerceptionContext> {
-    if lanes.len() == batch && lanes.iter().enumerate().all(|(i, &l)| l as usize == i) {
-        return Ok(ctx.clone());
-    }
-    let idx = u32_idx_on(lanes, device)?;
-    ctx.try_map(|t| Ok(t.index_select(0, &idx)?))
+crate::short_fns! {
+    fn boundary_flags(batch: &SequenceBatch, act_step: usize) -> impl Iterator<Item = bool> + '_ => { let [b, t, ..] = batch.shape; let steps = t - 1; let has_mask = batch.step_mask.len() >= b * steps; let has_dones = batch.dones.len() >= b * steps; (0..b).map(move |bi| { let idx = bi * steps + act_step; (has_mask && batch.step_mask[idx] == 0) || (has_dones && batch.dones[idx] != 0) }) };
+    fn collect_bptt_boundary_lanes(batch: &SequenceBatch, act_step: usize) -> Vec<u32> => boundary_flags(batch, act_step).enumerate().filter_map(|(bi, reset)| reset.then_some(bi as u32)).collect();
+    fn select_bptt_sf_and_boundary_lanes( batch: &SequenceBatch, prev_act_step: usize, self_forcing_prob: f32, rng: &mut Rng, ) -> (Vec<u32>, Vec<u32>) => { let mut selected = Vec::new(); let mut boundaries = Vec::new(); for (bi, reset) in boundary_flags(batch, prev_act_step).enumerate() { if reset { boundaries.push(bi as u32); } else if self_forcing_prob >= 1.0 || rng.next_f32() < self_forcing_prob { selected.push(bi as u32); } } (selected, boundaries) };
+    fn select_pctx_no_grad( ctx: &OmniPerceptionContext, lanes: &[u32], batch: usize, device: Device, ) -> Result<OmniPerceptionContext> => { if lanes.len() == batch && lanes.iter().enumerate().all(|(i, &l)| l as usize == i) { return Ok(ctx.clone()); } let idx = u32_idx_on(lanes, device)?; ctx.try_map(|t| Ok(t.index_select(0, &idx)?)) };
 }
 
 /// Resolve [`OmniPerceptionContext`] for `selected_lanes` inside `no_grad()`, reusing clean rows
@@ -565,36 +520,7 @@ mod tests {
     use folo_nn::Module;
     use folo_vision::model::HeadMode;
 
-    #[allow(clippy::too_many_arguments)]
-    fn run_sf(
-        m: &FoloOmniModel,
-        gt: &Tensor,
-        prev: &Tensor,
-        act: &Tensor,
-        sel: &[u32],
-        bnd: &[u32],
-        drop: f32,
-        seed: u64,
-    ) -> (Tensor, Tensor) {
-        let (out, _, used) = apply_bptt_self_forcing(
-            m,
-            gt,
-            prev,
-            act,
-            None,
-            None,
-            None,
-            sel,
-            bnd,
-            false,
-            drop,
-            1,
-            false,
-            &mut Rng::seed(seed),
-        )
-        .unwrap();
-        (out, used)
-    }
+    crate::short_fns!(#[allow(clippy::too_many_arguments)] fn run_sf( m: &FoloOmniModel, gt: &Tensor, prev: &Tensor, act: &Tensor, sel: &[u32], bnd: &[u32], drop: f32, seed: u64, ) -> (Tensor, Tensor) => { let (out, _, used) = apply_bptt_self_forcing( m, gt, prev, act, None, None, None, sel, bnd, false, drop, 1, false, &mut Rng::seed(seed), ) .unwrap(); (out, used) };);
 
     #[test]
     fn bptt_self_forcing_boundary_and_o2o_eval_perception_reuse() {

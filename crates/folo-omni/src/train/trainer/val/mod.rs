@@ -40,42 +40,27 @@ const VAL_DET_MAX_FRAMES_PER_EPISODE: usize = 8;
 /// Exact lookup table mapping `u8` RGB pixels `0..=255` to `[0.0, 1.0]` for [`WorldVae::encode`].
 pub(crate) use crate::engine::helpers::U8_TO_ZERO_ONE_LUT as U8_TO_ZERO_ONE;
 
-/// RAII guard temporarily placing a borrowed [`FoloOmniModel`] into `.eval()` mode and restoring
-/// `.train()` on drop (including early returns or errors), avoiding full GPU weight cloning on
-/// every validation epoch.
-pub(super) struct EvalModeGuard<'a> {
-    model: &'a FoloOmniModel,
-    was_training: bool,
+crate::pub_structs! {
+    #[doc = "RAII guard temporarily placing a borrowed [`FoloOmniModel`] into `.eval()` mode and restoring\n`.train()` on drop (including early returns or errors), avoiding full GPU weight cloning on\nevery validation epoch."]
+    pub(super) struct EvalModeGuard<'a> { model: &'a FoloOmniModel, was_training: bool, }
 }
 
 impl<'a> EvalModeGuard<'a> {
-    pub(super) fn enter(model: &'a FoloOmniModel) -> Self {
-        let was_training = model.is_training();
-        model.eval();
-        Self { model, was_training }
-    }
+    crate::short_fns!(pub(super) fn enter(model: &'a FoloOmniModel) -> Self => { let was_training = model.is_training(); model.eval(); Self { model, was_training } };);
 }
 
 impl Drop for EvalModeGuard<'_> {
-    fn drop(&mut self) {
-        if self.was_training {
-            self.model.train();
-        }
-    }
+    crate::short_fns!(fn drop(&mut self) => { if self.was_training { self.model.train(); } };);
 }
 
-/// Scalar metrics returned by one validation pass, together with applicability flags distinguishing
-/// "metric genuinely inapplicable" from "expected metric diverged to non-finite / `None`".
-#[derive(Debug, Clone, Copy, Default)]
-pub(super) struct ValMetrics {
-    pub val_psnr_1step: Option<f32>,
-    pub val_det_loss: Option<f32>,
-    pub val_map50: Option<f32>,
-    /// True when this validation pass attempted world-rollout PSNR evaluation.
-    pub expect_psnr: bool,
-    /// True when this validation pass attempted boxed detection (`val_det_loss` / `val_map50`)
-    /// evaluation (or aborted due to non-finite detection validation loss).
-    pub expect_det: bool,
+crate::pub_structs! {
+    #[doc = "Scalar metrics returned by one validation pass, together with applicability flags distinguishing\n\"metric genuinely inapplicable\" from \"expected metric diverged to non-finite / `None`\"."]
+    #[derive(Debug, Clone, Copy, Default)]
+    pub(super) struct ValMetrics {
+        pub val_psnr_1step: Option<f32>, pub val_det_loss: Option<f32>, pub val_map50: Option<f32>,
+        pub expect_psnr: bool => "True when this validation pass attempted world-rollout PSNR evaluation.",
+        pub expect_det: bool => "True when this validation pass attempted boxed detection (`val_det_loss` / `val_map50`)\nevaluation (or aborted due to non-finite detection validation loss).",
+    }
 }
 
 /// Compute `(fitness, from_val)` according to `best_metric` and `mode` (higher is better).
@@ -152,45 +137,17 @@ pub(crate) fn clip_detections_to_image(
         .collect()
 }
 
-/// Compute a safe validation chunk size that respects `WorldVae`'s GPU binding budget when
-/// encoding full-resolution RGB frames in latent mode.
-pub(crate) fn val_det_chunk_size(batch_size: usize, vae: Option<&WorldVae>, target_size: [u32; 2]) -> usize {
-    let base = batch_size.max(1);
-    match vae {
-        Some(v) => base.min(auto_latent_encode_batch(v, target_size)),
-        None => base,
-    }
-}
+crate::short_fns!(pub(crate) fn val_det_chunk_size(batch_size: usize, vae: Option<&WorldVae>, target_size: [u32; 2]) -> usize => { let base = batch_size.max(1); match vae { Some(v) => base.min(auto_latent_encode_batch(v, target_size)), None => base, } } => "Compute a safe validation chunk size that respects `WorldVae`'s GPU binding budget when\nencoding full-resolution RGB frames in latent mode.";);
 
-struct DetValAcc<'a> {
-    eval_model: &'a FoloOmniModel,
-    objective: &'a crate::objective::OmniObjective,
-    evaluator: Evaluator,
-    nms: NmsConfig,
-    sum_det: f64,
-    total_n: u64,
-    total_gt: usize,
-    pixel_w: u32,
-    pixel_h: u32,
-    iou_alpha: f32,
+crate::pub_structs! {
+    struct DetValAcc<'a> {
+        eval_model: &'a FoloOmniModel, objective: &'a crate::objective::OmniObjective, evaluator: Evaluator, nms: NmsConfig, sum_det: f64,
+        total_n: u64, total_gt: usize, pixel_w: u32, pixel_h: u32, iou_alpha: f32,
+    }
 }
 
 impl<'a> DetValAcc<'a> {
-    fn new(eval_model: &'a FoloOmniModel, objective: &'a crate::objective::OmniObjective) -> Self {
-        let mcfg = eval_model.config();
-        Self {
-            eval_model,
-            objective,
-            evaluator: Evaluator::new(mcfg.num_classes),
-            nms: NmsConfig::val(),
-            sum_det: 0.0,
-            total_n: 0,
-            total_gt: 0,
-            pixel_w: mcfg.image_size[0] as u32,
-            pixel_h: mcfg.image_size[1] as u32,
-            iou_alpha: if mcfg.iou_head { DEFAULT_IOU_FUSION_ALPHA } else { 0.0 },
-        }
-    }
+    crate::short_fns!(fn new(eval_model: &'a FoloOmniModel, objective: &'a crate::objective::OmniObjective) -> Self => { let mcfg = eval_model.config(); Self { eval_model, objective, evaluator: Evaluator::new(mcfg.num_classes), nms: NmsConfig::val(), sum_det: 0.0, total_n: 0, total_gt: 0, pixel_w: mcfg.image_size[0] as u32, pixel_h: mcfg.image_size[1] as u32, iou_alpha: if mcfg.iou_head { DEFAULT_IOU_FUSION_ALPHA } else { 0.0 }, } };);
 
     fn add_batch(
         &mut self,
@@ -222,52 +179,16 @@ impl<'a> DetValAcc<'a> {
         Ok(true)
     }
 
-    fn finish(self) -> (Option<f32>, Option<f32>, usize) {
-        let det_loss = (self.total_n > 0).then_some((self.sum_det / self.total_n as f64) as f32);
-        let map50 = (self.total_gt > 0).then(|| self.evaluator.compute().map50).filter(|v| v.is_finite());
-        (det_loss, map50, self.total_gt)
-    }
+    crate::short_fns!(fn finish(self) -> (Option<f32>, Option<f32>, usize) => { let det_loss = (self.total_n > 0).then_some((self.sum_det / self.total_n as f64) as f32); let map50 = (self.total_gt > 0).then(|| self.evaluator.compute().map50).filter(|v| v.is_finite()); (det_loss, map50, self.total_gt) };);
 }
 
-pub(crate) fn fit_frame(img: Image, target_size: [u32; 2]) -> Image {
-    if [img.width, img.height] == target_size {
-        img
-    } else {
-        resize_frame(&img, target_size, ResizeMode::default())
-    }
-}
-
-pub(crate) fn append_image_planar_lut(img: &Image, lut: &[f32; 256], out: &mut Vec<f32>) -> Result<()> {
-    let plane = (img.width as usize) * (img.height as usize);
-    ensure_omni!(
-        img.data.len() == plane * 3,
-        "validation image buffer length {} does not match {}x{}x3",
-        img.data.len(),
-        img.width,
-        img.height
-    );
-    let base = out.len();
-    out.resize(base + 3 * plane, 0.0);
-    crate::engine::helpers::pack_rgb_lut(&img.data, plane, &mut out[base..], lut);
-    Ok(())
+crate::short_fns! {
+    pub(crate) fn fit_frame(img: Image, target_size: [u32; 2]) -> Image => { if [img.width, img.height] == target_size { img } else { resize_frame(&img, target_size, ResizeMode::default()) } };
+    pub(crate) fn append_image_planar_lut(img: &Image, lut: &[f32; 256], out: &mut Vec<f32>) -> Result<()> => { let plane = (img.width as usize) * (img.height as usize); ensure_omni!( img.data.len() == plane * 3, "validation image buffer length {} does not match {}x{}x3", img.data.len(), img.width, img.height ); let base = out.len(); out.resize(base + 3 * plane, 0.0); crate::engine::helpers::pack_rgb_lut(&img.data, plane, &mut out[base..], lut); Ok(()) };
 }
 
 impl OmniTrainer {
-    fn eval_optional_world_det(
-        &self,
-        eval_model: &FoloOmniModel,
-        vae: Option<&WorldVae>,
-        vds: &dyn WorldDataset,
-        val_boxes: &Option<WorldBoxSidecar>,
-    ) -> Result<(Option<f32>, Option<f32>, bool)> {
-        if self.cfg.mode == OmniTrainMode::Joint
-            && let Some(sidecar) = val_boxes.as_ref()
-        {
-            self.eval_world_val_det_and_map50(eval_model, vae, vds, sidecar)
-        } else {
-            Ok((None, None, false))
-        }
-    }
+    crate::short_fns!(fn eval_optional_world_det( &self, eval_model: &FoloOmniModel, vae: Option<&WorldVae>, vds: &dyn WorldDataset, val_boxes: &Option<WorldBoxSidecar>, ) -> Result<(Option<f32>, Option<f32>, bool)> => { if self.cfg.mode == OmniTrainMode::Joint && let Some(sidecar) = val_boxes.as_ref() { self.eval_world_val_det_and_map50(eval_model, vae, vds, sidecar) } else { Ok((None, None, false)) } };);
 
     pub(super) fn run_validation(&self) -> Result<ValMetrics> {
         match &self.source {

@@ -64,10 +64,7 @@ folo_data::data_structs! {
 }
 
 impl TemporalConfidenceConfig {
-    /// Recommended opt-in configuration (`enabled: true` with tuned causal streaming defaults).
-    pub fn recommended() -> Self {
-        Self { enabled: true, ..Self::default() }
-    }
+    crate::short_fns!(pub fn recommended() -> Self => { Self { enabled: true, ..Self::default() } } => "Recommended opt-in configuration (`enabled: true` with tuned causal streaming defaults).";);
 
     builder_setters! {
         with_enabled(enabled: bool) => "Enable or disable causal temporal confidence accumulation.";
@@ -163,74 +160,31 @@ folo_data::data_structs! {
     }
 }
 
-#[derive(Clone, Debug)]
-struct TrackState {
-    track_id: u64,
-    class: u32,
-    pos: [f64; 2],
-    vel: [f64; 2],
-    log_odds: f64,
-    hits: u32,
-    gap: u32,
-    confirmed: bool,
-    has_moved: bool,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct AssocCandidate {
-    track_idx: usize,
-    det_idx: usize,
-    dist: f64,
-    d_pos: f64,
-    gate: f64,
-    cost: f64,
-    raw_score: f64,
-    track_id: u64,
-    bbox: [f32; 4],
-}
-
-/// Strictly causal Bayesian log-odds temporal confidence filter with kinematic association and
-/// area-gated stationary-distractor suppression.
-#[derive(Clone, Debug)]
-pub struct TemporalConfidenceFilter {
-    cfg: TemporalConfidenceConfig,
-    dims: Option<[u32; 2]>,
-    frames_seen: u64,
-    next_track_id: u64,
-    tracks: Vec<TrackState>,
-    history: VecDeque<Vec<(u32, f64, f64)>>,
+crate::pub_structs! {
+    #[derive(Clone, Debug)]
+    struct TrackState { track_id: u64, class: u32, pos: [f64; 2], vel: [f64; 2], log_odds: f64, hits: u32, gap: u32, confirmed: bool, has_moved: bool, }
+    #[derive(Clone, Copy, Debug)]
+    struct AssocCandidate {
+        track_idx: usize, det_idx: usize, dist: f64, d_pos: f64, gate: f64, cost: f64, raw_score: f64, track_id: u64, bbox: [f32; 4],
+    }
+    #[doc = "Strictly causal Bayesian log-odds temporal confidence filter with kinematic association and\narea-gated stationary-distractor suppression."]
+    #[derive(Clone, Debug)]
+    pub struct TemporalConfidenceFilter {
+        cfg: TemporalConfidenceConfig, dims: Option<[u32; 2]>, frames_seen: u64, next_track_id: u64, tracks: Vec<TrackState>,
+        history: VecDeque<Vec<(u32, f64, f64)>>,
+    }
 }
 
 use crate::uncertainty::calibration::sigmoid_f64;
 
-#[inline]
-fn logit_clamped(p: f64) -> f64 {
-    let clamped = p.clamp(LOGIT_EPS, 1.0 - LOGIT_EPS);
-    (clamped / (1.0 - clamped)).ln()
-}
-
-#[inline]
-fn predict_track_center(track: &TrackState, velocity_damping: f64) -> [f64; 2] {
-    let steps = track.gap.min((i32::MAX - 1) as u32) + 1;
-    let factor = if (velocity_damping - 1.0).abs() < 1e-12 {
-        f64::from(steps)
-    } else if velocity_damping <= 0.0 {
-        1.0
-    } else {
-        (1.0 - velocity_damping.powi(steps as i32)) / (1.0 - velocity_damping)
-    };
-    [track.pos[0] + track.vel[0] * factor, track.pos[1] + track.vel[1] * factor]
+crate::short_fns! {
+    #[inline] fn logit_clamped(p: f64) -> f64 => { let clamped = p.clamp(LOGIT_EPS, 1.0 - LOGIT_EPS); (clamped / (1.0 - clamped)).ln() };
+    #[inline] fn predict_track_center(track: &TrackState, velocity_damping: f64) -> [f64; 2] => { let steps = track.gap.min((i32::MAX - 1) as u32) + 1; let factor = if (velocity_damping - 1.0).abs() < 1e-12 { f64::from(steps) } else if velocity_damping <= 0.0 { 1.0 } else { (1.0 - velocity_damping.powi(steps as i32)) / (1.0 - velocity_damping) }; [track.pos[0] + track.vel[0] * factor, track.pos[1] + track.vel[1] * factor] };
 }
 
 use super::tta::cmp_detection_desc as cmp_detections_desc;
 
-#[inline]
-fn cmp_bbox_arr(a: [f32; 4], b: [f32; 4]) -> std::cmp::Ordering {
-    a[0].total_cmp(&b[0])
-        .then_with(|| a[1].total_cmp(&b[1]))
-        .then_with(|| a[2].total_cmp(&b[2]))
-        .then_with(|| a[3].total_cmp(&b[3]))
-}
+crate::short_fns!(#[inline] fn cmp_bbox_arr(a: [f32; 4], b: [f32; 4]) -> std::cmp::Ordering => a[0].total_cmp(&b[0]) .then_with(|| a[1].total_cmp(&b[1])) .then_with(|| a[2].total_cmp(&b[2])) .then_with(|| a[3].total_cmp(&b[3])););
 
 fn validate_update_inputs(detections: &[Detection], frame_wh: [u32; 2]) -> Result<()> {
     const CTX: &str = "TemporalConfidenceFilter::update";
@@ -257,23 +211,9 @@ fn validate_update_inputs(detections: &[Detection], frame_wh: [u32; 2]) -> Resul
 }
 
 impl TemporalConfidenceFilter {
-    /// Construct a validated [`TemporalConfidenceFilter`].
-    pub fn new(cfg: TemporalConfidenceConfig) -> Result<Self> {
-        cfg.validate()?;
-        Ok(Self {
-            cfg,
-            dims: None,
-            frames_seen: 0,
-            next_track_id: 1,
-            tracks: Vec::new(),
-            history: VecDeque::new(),
-        })
-    }
-
-    /// Borrow this filter's active configuration.
-    #[inline]
-    pub fn config(&self) -> &TemporalConfidenceConfig {
-        &self.cfg
+    crate::short_fns! {
+        pub fn new(cfg: TemporalConfidenceConfig) -> Result<Self> => { cfg.validate()?; Ok(Self { cfg, dims: None, frames_seen: 0, next_track_id: 1, tracks: Vec::new(), history: VecDeque::new(), }) } => "Construct a validated [`TemporalConfidenceFilter`].";
+        #[inline] pub fn config(&self) -> &TemporalConfidenceConfig => &self.cfg => "Borrow this filter's active configuration.";
     }
 
     /// Whether `det` on a `frame_wh = [width, height]` frame falls within this filter's
@@ -296,15 +236,7 @@ impl TemporalConfidenceFilter {
         })
     }
 
-    /// Reset all active tracks, stationary history, frame counters, and tracked resolution while
-    /// retaining allocated container capacities.
-    pub fn reset(&mut self) {
-        self.tracks.clear();
-        self.history.clear();
-        self.frames_seen = 0;
-        self.next_track_id = 1;
-        self.dims = None;
-    }
+    crate::short_fns!(pub fn reset(&mut self) => { self.tracks.clear(); self.history.clear(); self.frames_seen = 0; self.next_track_id = 1; self.dims = None; } => "Reset all active tracks, stationary history, frame counters, and tracked resolution while\nretaining allocated container capacities.";);
 
     /// Strictly causal 1-step-ahead predicted centers from current state `<= t` for all confirmed
     /// tracks that have demonstrated frame-to-frame motion (`d_pos > stationary_radius`), sorted
@@ -334,10 +266,7 @@ impl TemporalConfidenceFilter {
         out
     }
 
-    #[inline]
-    fn is_target_class(&self, class_id: u32) -> bool {
-        self.cfg.target_classes.as_ref().is_none_or(|cs| cs.contains(&class_id))
-    }
+    crate::short_fns!(#[inline] fn is_target_class(&self, class_id: u32) -> bool => self.cfg.target_classes.as_ref().is_none_or(|cs| cs.contains(&class_id)););
 
     fn count_stationary_repeats(
         &self,
@@ -394,17 +323,7 @@ impl TemporalConfidenceFilter {
         self.update_inner::<()>(detections, None, frame_wh)
     }
 
-    /// Like [`Self::update`], while permuting a parallel `tags` slice (same length as `detections`)
-    /// in exact lockstep with the post-update descending-score sort so callers preserve explicit
-    /// per-detection metadata (such as overview-vs-crop provenance) across reordering.
-    pub fn update_with_tags<T>(
-        &mut self,
-        detections: &mut [Detection],
-        tags: &mut [T],
-        frame_wh: [u32; 2],
-    ) -> Result<ConfidenceFilterStats> {
-        self.update_inner(detections, Some(tags), frame_wh)
-    }
+    crate::short_fns!(pub fn update_with_tags<T>( &mut self, detections: &mut [Detection], tags: &mut [T], frame_wh: [u32; 2], ) -> Result<ConfidenceFilterStats> => self.update_inner(detections, Some(tags), frame_wh) => "Like [`Self::update`], while permuting a parallel `tags` slice (same length as `detections`)\nin exact lockstep with the post-update descending-score sort so callers preserve explicit\nper-detection metadata (such as overview-vs-crop provenance) across reordering.";);
 
     fn update_inner<T>(
         &mut self,

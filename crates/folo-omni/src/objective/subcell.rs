@@ -9,23 +9,7 @@ use super::det_loss::HeadDetLoss;
 use super::loss_helpers::match_dtype;
 use crate::error::{Result, ensure_omni};
 
-/// Add only to the current image loss, preserving the fused loss's non-finite sentinel.
-pub(super) fn add(
-    loss: &mut HeadDetLoss,
-    head: &HeadOutputV2,
-    targets: &[ImageTargets],
-    weight: f32,
-) -> Result<()> {
-    if weight > 0. && loss.known_finite {
-        with_autocast(false, || -> Result<()> {
-            if let Some(extra) = location_loss(&head.cls_raw, &head.anchors.levels[0], targets)? {
-                loss.tensor = loss.tensor.add(&extra.mul_scalar(weight)?)?;
-            }
-            Ok(())
-        })?;
-    }
-    Ok(())
-}
+crate::short_fns!(pub(super) fn add( loss: &mut HeadDetLoss, head: &HeadOutputV2, targets: &[ImageTargets], weight: f32, ) -> Result<()> => { if weight > 0. && loss.known_finite { with_autocast(false, || -> Result<()> { if let Some(extra) = location_loss(&head.cls_raw, &head.anchors.levels[0], targets)? { loss.tensor = loss.tensor.add(&extra.mul_scalar(weight)?)?; } Ok(()) })?; } Ok(()) } => "Add only to the current image loss, preserving the fused loss's non-finite sentinel.";);
 
 // Condition on a class being present in one image. A large instance of the same
 // class makes the location ambiguous, so omit the whole row in that case.

@@ -33,19 +33,7 @@ fn tokenize_name(raw: &str) -> Vec<String> {
     tokens
 }
 
-fn flip_token(tok: &str) -> Option<&'static str> {
-    match tok {
-        "left" => Some("right"),
-        "right" => Some("left"),
-        "west" => Some("east"),
-        "east" => Some("west"),
-        "ccw" => Some("cw"),
-        "cw" => Some("ccw"),
-        "counterclockwise" => Some("clockwise"),
-        "clockwise" => Some("counterclockwise"),
-        _ => None,
-    }
-}
+crate::short_fns!(fn flip_token(tok: &str) -> Option<&'static str> => { match tok { "left" => Some("right"), "right" => Some("left"), "west" => Some("east"), "east" => Some("west"), "ccw" => Some("cw"), "cw" => Some("ccw"), "counterclockwise" => Some("clockwise"), "clockwise" => Some("counterclockwise"), _ => None, } };);
 
 fn mirror_tokens(tokens: &[String]) -> Option<String> {
     let mut changed = false;
@@ -66,15 +54,7 @@ fn mirror_tokens(tokens: &[String]) -> Option<String> {
     (joined != orig).then_some(joined)
 }
 
-fn mirror_compact(compact: &str) -> Option<String> {
-    let has_left = compact.contains("left");
-    let has_right = compact.contains("right");
-    match (has_left, has_right) {
-        (true, false) => Some(compact.replace("left", "right")),
-        (false, true) => Some(compact.replace("right", "left")),
-        _ => None,
-    }
-}
+crate::short_fns!(fn mirror_compact(compact: &str) -> Option<String> => { let has_left = compact.contains("left"); let has_right = compact.contains("right"); match (has_left, has_right) { (true, false) => Some(compact.replace("left", "right")), (false, true) => Some(compact.replace("right", "left")), _ => None, } };);
 
 const HORIZ_EXACT: &str = "steer steering steer_angle steering_angle dx vx ax fx x yaw yaw_rate \
     turn turn_rate pan pan_rate pan_vel paddle_vel paddle_x strafe lateral horiz horizontal roll \
@@ -83,16 +63,9 @@ const HORIZ_TOKEN: &str = "steer steering dx vx ax yaw turn pan strafe lateral h
 const MOTION_TOKEN: &str = "vel velocity acc accel pos position delta move force speed cmd axis \
     paddle linear lin target dir step offset shift trans translation";
 
-fn contains_word(list: &str, needle: &str) -> bool {
-    list.split_ascii_whitespace().any(|w| w == needle)
-}
-
-fn is_horizontal_continuous_dim(raw: &str) -> bool {
-    let tokens = tokenize_name(raw);
-    !tokens.is_empty()
-        && (contains_word(HORIZ_EXACT, &tokens.join("_"))
-            || tokens.iter().any(|t| contains_word(HORIZ_TOKEN, t))
-            || (tokens.iter().any(|t| t == "x") && tokens.iter().any(|t| contains_word(MOTION_TOKEN, t))))
+crate::short_fns! {
+    fn contains_word(list: &str, needle: &str) -> bool => list.split_ascii_whitespace().any(|w| w == needle);
+    fn is_horizontal_continuous_dim(raw: &str) -> bool => { let tokens = tokenize_name(raw); !tokens.is_empty() && (contains_word(HORIZ_EXACT, &tokens.join("_")) || tokens.iter().any(|t| contains_word(HORIZ_TOKEN, t)) || (tokens.iter().any(|t| t == "x") && tokens.iter().any(|t| contains_word(MOTION_TOKEN, t)))) };
 }
 
 /// Automatically infers a horizontal-flip [`FlipActionMap`] from discrete or continuous action names.

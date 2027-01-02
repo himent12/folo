@@ -244,9 +244,7 @@ impl ProceduralEnvSpec {
     }
 }
 
-fn normalize_action_name(name: &str) -> String {
-    name.trim().to_ascii_lowercase().replace(['-', ' '], "_")
-}
+crate::short_fns!(fn normalize_action_name(name: &str) -> String => name.trim().to_ascii_lowercase().replace(['-', ' '], "_"););
 
 fn derive_binding(name: &str, has_turn: bool) -> ProceduralActionBinding {
     use ProceduralActionBinding as B;
@@ -291,10 +289,7 @@ fn derive_binding(name: &str, has_turn: bool) -> ProceduralActionBinding {
     .unwrap_or(B::Noop)
 }
 
-fn check_pos_max(name: &str, v: f32, hi: f32) -> Result<()> {
-    ensure_cfg!(v.is_finite() && v > 0.0 && v <= hi, "{name} must be finite in (0, {hi}], got {v}");
-    Ok(())
-}
+crate::short_fns!(fn check_pos_max(name: &str, v: f32, hi: f32) -> Result<()> => { ensure_cfg!(v.is_finite() && v > 0.0 && v <= hi, "{name} must be finite in (0, {hi}], got {v}"); Ok(()) };);
 
 fn validate_binding(idx: usize, b: &ProceduralActionBinding) -> Result<()> {
     use ProceduralActionBinding as B;
@@ -312,45 +307,10 @@ fn validate_binding(idx: usize, b: &ProceduralActionBinding) -> Result<()> {
     }
 }
 
-fn validate_player(p: &ProceduralPlayerSpec) -> Result<()> {
-    ensure_cfg!(!p.class_name.trim().is_empty(), "player.class_name must be non-empty");
-    for (name, v, lo, hi) in [
-        ("player.radius", p.radius, 0.02, 0.20),
-        ("player.speed", p.speed, 0.005, 0.25),
-        ("player.start_pos[0]", p.start_pos[0], 0.05, 0.95),
-        ("player.start_pos[1]", p.start_pos[1], 0.05, 0.95),
-    ] {
-        check_closed_f32(name, v, lo, hi)?;
-    }
-    ensure_cfg!((1..=20).contains(&p.hp), "player.hp must be in 1..=20, got {}", p.hp);
-    Ok(())
-}
-
-fn validate_wall(idx: usize, w: &ProceduralWall) -> Result<()> {
-    const SLACK: f32 = 1e-4;
-    let finite = [w.x, w.y, w.w, w.h].into_iter().all(f32::is_finite);
-    ensure_cfg!(finite, "walls[{idx}] has non-finite coordinates");
-    ensure_cfg!(
-        (0.0..=1.0).contains(&w.x)
-            && (0.0..=1.0).contains(&w.y)
-            && w.w > 0.0
-            && w.h > 0.0
-            && w.x + w.w <= 1.0 + SLACK
-            && w.y + w.h <= 1.0 + SLACK,
-        "walls[{idx}] rect ({}, {}, {}, {}) must lie inside [0, 1] with positive size",
-        w.x,
-        w.y,
-        w.w,
-        w.h
-    );
-    Ok(())
-}
-
-fn validate_entity(idx: usize, e: &ProceduralEntitySpec) -> Result<()> {
-    ensure_cfg!(!e.class_name.trim().is_empty(), "entities[{idx}].class_name must be non-empty");
-    check_closed_f32(&format!("entities[{idx}].radius"), e.radius, 0.015, 0.20)?;
-    ensure_cfg!((1..=16).contains(&e.count), "entities[{idx}].count must be in 1..=16, got {}", e.count);
-    check_closed_f32(&format!("entities[{idx}].speed"), e.speed, 0.0, 0.20)
+crate::short_fns! {
+    fn validate_player(p: &ProceduralPlayerSpec) -> Result<()> => { ensure_cfg!(!p.class_name.trim().is_empty(), "player.class_name must be non-empty"); for (name, v, lo, hi) in [ ("player.radius", p.radius, 0.02, 0.20), ("player.speed", p.speed, 0.005, 0.25), ("player.start_pos[0]", p.start_pos[0], 0.05, 0.95), ("player.start_pos[1]", p.start_pos[1], 0.05, 0.95), ] { check_closed_f32(name, v, lo, hi)?; } ensure_cfg!((1..=20).contains(&p.hp), "player.hp must be in 1..=20, got {}", p.hp); Ok(()) };
+    fn validate_wall(idx: usize, w: &ProceduralWall) -> Result<()> => { const SLACK: f32 = 1e-4; let finite = [w.x, w.y, w.w, w.h].into_iter().all(f32::is_finite); ensure_cfg!(finite, "walls[{idx}] has non-finite coordinates"); ensure_cfg!( (0.0..=1.0).contains(&w.x) && (0.0..=1.0).contains(&w.y) && w.w > 0.0 && w.h > 0.0 && w.x + w.w <= 1.0 + SLACK && w.y + w.h <= 1.0 + SLACK, "walls[{idx}] rect ({}, {}, {}, {}) must lie inside [0, 1] with positive size", w.x, w.y, w.w, w.h ); Ok(()) };
+    fn validate_entity(idx: usize, e: &ProceduralEntitySpec) -> Result<()> => { ensure_cfg!(!e.class_name.trim().is_empty(), "entities[{idx}].class_name must be non-empty"); check_closed_f32(&format!("entities[{idx}].radius"), e.radius, 0.015, 0.20)?; ensure_cfg!((1..=16).contains(&e.count), "entities[{idx}].count must be in 1..=16, got {}", e.count); check_closed_f32(&format!("entities[{idx}].speed"), e.speed, 0.0, 0.20) };
 }
 
 fn validate_rules(r: &ProceduralRules) -> Result<()> {

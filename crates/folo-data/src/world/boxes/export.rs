@@ -47,21 +47,14 @@ impl ExportLock {
 }
 
 impl Drop for ExportLock {
-    fn drop(&mut self) {
-        let _ = retry_windows_rm(10, 20, || std::fs::remove_file(&self.path));
-    }
+    crate::short_fns!(fn drop(&mut self) => { let _ = retry_windows_rm(10, 20, || std::fs::remove_file(&self.path)); };);
 }
 
-struct ExistingYoloYaml {
-    classes: Vec<String>,
-    splits: [bool; 3],
+crate::pub_structs! {
+    struct ExistingYoloYaml { classes: Vec<String>, splits: [bool; 3], }
 }
 
-fn sanitize_filename_component(s: &str) -> String {
-    let out: String =
-        s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
-    if out.is_empty() { "ep".into() } else { out }
-}
+crate::short_fns!(fn sanitize_filename_component(s: &str) -> String => { let out: String = s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect(); if out.is_empty() { "ep".into() } else { out } };);
 
 fn parse_existing_yolo_yaml(yaml_path: &Path) -> Result<ExistingYoloYaml> {
     let shown = crate::paths::shown(yaml_path);
@@ -120,18 +113,9 @@ fn parse_yaml_class_names(v: &serde_yaml::Value, shown: &str) -> Result<Vec<Stri
     }
 }
 
-fn dir_is_empty_or_missing(dir: &Path) -> Result<bool> {
-    match std::fs::read_dir(dir) {
-        Ok(mut rd) => rd.next().transpose().map(|o| o.is_none()).map_err(|e| DataError::io(dir, e)),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(true),
-        Err(e) => Err(DataError::io(dir, e)),
-    }
-}
-
-fn dir_has_only_marker(dir: &Path) -> bool {
-    std::fs::read_dir(dir).is_ok_and(|mut rd| {
-        rd.all(|e| matches!(e, Ok(entry) if entry.file_name() == crate::unfinished::MARKER))
-    })
+crate::short_fns! {
+    fn dir_is_empty_or_missing(dir: &Path) -> Result<bool> => { match std::fs::read_dir(dir) { Ok(mut rd) => rd.next().transpose().map(|o| o.is_none()).map_err(|e| DataError::io(dir, e)), Err(e) if e.kind() == ErrorKind::NotFound => Ok(true), Err(e) => Err(DataError::io(dir, e)), } };
+    fn dir_has_only_marker(dir: &Path) -> bool => std::fs::read_dir(dir).is_ok_and(|mut rd| { rd.all(|e| matches!(e, Ok(entry) if entry.file_name() == crate::unfinished::MARKER)) });
 }
 
 /// Returns `true` when `dir` exists as a directory and contains at least one supported readable image file
@@ -171,36 +155,19 @@ fn check_parent_dir_inside(out_dir: &Path, canon_out: &Path, name: &str) -> Resu
     }
 }
 
-fn ensure_target_absent(target: &Path, split_str: &str, out_dir: &Path) -> Result<()> {
-    match std::fs::symlink_metadata(target) {
-        Ok(_) => bail_cfg!("YOLO split {split_str:?} already exists in {}", crate::paths::shown(out_dir)),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(DataError::io(target, e)),
-    }
-}
+crate::short_fns!(fn ensure_target_absent(target: &Path, split_str: &str, out_dir: &Path) -> Result<()> => { match std::fs::symlink_metadata(target) { Ok(_) => bail_cfg!("YOLO split {split_str:?} already exists in {}", crate::paths::shown(out_dir)), Err(e) if e.kind() == ErrorKind::NotFound => Ok(()), Err(e) => Err(DataError::io(target, e)), } };);
 
-#[derive(Default)]
-struct SplitStageGuard {
-    dirs: [Option<PathBuf>; 4],
-    remove_empty_parents: Vec<PathBuf>,
+crate::pub_structs! {
+    #[derive(Default)]
+    struct SplitStageGuard { dirs: [Option<PathBuf>; 4], remove_empty_parents: Vec<PathBuf>, }
 }
 
 impl SplitStageGuard {
-    fn disarm(&mut self) {
-        self.dirs = Default::default();
-        self.remove_empty_parents.clear();
-    }
+    crate::short_fns!(fn disarm(&mut self) => { self.dirs = Default::default(); self.remove_empty_parents.clear(); };);
 }
 
 impl Drop for SplitStageGuard {
-    fn drop(&mut self) {
-        for p in self.dirs.iter().flatten() {
-            let _ = std::fs::remove_dir_all(p);
-        }
-        for parent in &self.remove_empty_parents {
-            let _ = std::fs::remove_dir(parent);
-        }
-    }
+    crate::short_fns!(fn drop(&mut self) => { for p in self.dirs.iter().flatten() { let _ = std::fs::remove_dir_all(p); } for parent in &self.remove_empty_parents { let _ = std::fs::remove_dir(parent); } };);
 }
 
 fn dedup_frame_boxes_as_bboxes(boxes: &[FrameBox]) -> Vec<BBox> {

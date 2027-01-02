@@ -16,15 +16,10 @@ use crate::flow::FlowObjectiveConfig;
 use crate::model::FlowWorldModel;
 use crate::sampler::SampleConfig;
 
-/// Optimizer supported by [`super::WorldTrainer`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum WorldOptimizerChoice {
-    /// Decoupled AdamW (`betas = (0.9, 0.999)`).
-    #[default]
-    AdamW,
-    /// Hybrid Muon + SGD (`MuSgd`).
-    MuSgd,
+crate::pub_enums! {
+    /// Optimizer supported by [`super::WorldTrainer`].
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)] #[serde(rename_all = "lowercase")]
+    pub enum WorldOptimizerChoice { #[default] AdamW => "Decoupled AdamW (`betas = (0.9, 0.999)`).", MuSgd => "Hybrid Muon + SGD (`MuSgd`).", }
 }
 
 folo_data::data_structs! {
@@ -66,9 +61,7 @@ folo_data::data_structs! {
     }
 }
 
-const fn default_one_usize() -> usize {
-    1
-}
+crate::short_fns!(const fn default_one_usize() -> usize => 1;);
 
 impl WorldTrainConfig {
     /// Validate every training, model, objective, and sampling hyperparameter.
@@ -101,26 +94,9 @@ impl WorldTrainConfig {
         validate_augment_for_action(&self.augment, &self.model.action)
     }
 
-    /// Build the WSD [`LrSchedule`] with `warmup_bias_lr = 0.0` for `steps_per_epoch` optimizer steps/epoch.
-    pub fn build_schedule(&self, steps_per_epoch: u64) -> Result<LrSchedule> {
-        Ok(super::build_wsd_schedule(
-            self.epochs,
-            steps_per_epoch,
-            self.lrf,
-            self.warmup_iters,
-            self.wsd_decay_fraction,
-            self.wsd_tail,
-        )?)
-    }
-
-    /// Build the configured optimizer over [`StandardGroups::from_module`].
-    pub fn build_optimizer(&self, model: &FlowWorldModel) -> Result<Box<dyn Optimizer>> {
-        let groups = StandardGroups::from_module(model).into_groups(self.lr0, 0.9, self.weight_decay);
-        let opt: Box<dyn Optimizer> = match self.optimizer {
-            WorldOptimizerChoice::AdamW => Box::new(AdamW::new(groups)?),
-            WorldOptimizerChoice::MuSgd => Box::new(MuSgd::new(groups)?),
-        };
-        Ok(opt)
+    crate::short_fns! {
+        pub fn build_schedule(&self, steps_per_epoch: u64) -> Result<LrSchedule> => Ok(super::build_wsd_schedule( self.epochs, steps_per_epoch, self.lrf, self.warmup_iters, self.wsd_decay_fraction, self.wsd_tail, )?) => "Build the WSD [`LrSchedule`] with `warmup_bias_lr = 0.0` for `steps_per_epoch` optimizer steps/epoch.";
+        pub fn build_optimizer(&self, model: &FlowWorldModel) -> Result<Box<dyn Optimizer>> => { let groups = StandardGroups::from_module(model).into_groups(self.lr0, 0.9, self.weight_decay); let opt: Box<dyn Optimizer> = match self.optimizer { WorldOptimizerChoice::AdamW => Box::new(AdamW::new(groups)?), WorldOptimizerChoice::MuSgd => Box::new(MuSgd::new(groups)?), }; Ok(opt) } => "Build the configured optimizer over [`StandardGroups::from_module`].";
     }
 }
 
@@ -163,14 +139,7 @@ fn validate_augment_for_action(aug: &SequenceAugmentConfig, action: &WorldAction
     Ok(())
 }
 
-pub(super) fn validate_dataset_action_compat(
-    model_act: &WorldActionConfig,
-    ds_space: &ActionSpace,
-) -> Result<()> {
-    model_act.check_matches_space(ds_space, |got| {
-        format!("model action config {model_act:?} does not match dataset action space {got:?}")
-    })
-}
+crate::short_fns!(pub(super) fn validate_dataset_action_compat( model_act: &WorldActionConfig, ds_space: &ActionSpace, ) -> Result<()> => model_act.check_matches_space(ds_space, |got| { format!("model action config {model_act:?} does not match dataset action space {got:?}") }););
 
 pub(super) fn validate_resume_config_compat(s: &WorldTrainConfig, c: &WorldTrainConfig) -> Result<()> {
     let opt_key = |x: &WorldTrainConfig| {

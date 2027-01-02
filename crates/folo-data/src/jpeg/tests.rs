@@ -8,106 +8,41 @@ use crate::rng::Rng;
 const DC_TABLE: &[u8] =
     &[0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
 
-/// An AC table with every symbol a baseline scan can hold (runs 0-15 of 1 to 10 bits, end of block, 16 zeros), with
-/// codes from 2 to 16 bits.
-fn ac_table() -> Vec<u8> {
-    let mut symbols = vec![0x01u8, 0x00, 0x02, 0x11, 0x03, 0xF0, 0x12, 0x21, 0x31];
-    for bits in 1..=10u8 {
-        for run in 0..16u8 {
-            let s = run << 4 | bits;
-            if !symbols.contains(&s) {
-                symbols.push(s);
-            }
-        }
-    }
-    with_counts([0, 2, 1, 2, 2, 2, 2, 2, 2, 2, 2], &symbols)
+crate::short_fns! {
+    fn ac_table() -> Vec<u8> => { let mut symbols = vec![0x01u8, 0x00, 0x02, 0x11, 0x03, 0xF0, 0x12, 0x21, 0x31]; for bits in 1..=10u8 { for run in 0..16u8 { let s = run << 4 | bits; if !symbols.contains(&s) { symbols.push(s); } } } with_counts([0, 2, 1, 2, 2, 2, 2, 2, 2, 2, 2], &symbols) } => "An AC table with every symbol a baseline scan can hold (runs 0-15 of 1 to 10 bits, end of block, 16 zeros), with\ncodes from 2 to 16 bits.";
+    fn chroma_ac_table() -> Vec<u8> => { let mut symbols = ac_table()[16..].to_vec(); symbols[..9].reverse(); symbols[9..].rotate_left(40); with_counts([0, 1, 2, 3, 1, 2, 2, 2, 2, 2, 2], &symbols) } => "Another code for the same symbols, as encoders use for chroma.";
+    fn with_counts(counts: [u8; 11], symbols: &[u8]) -> Vec<u8> => { let used: usize = counts.iter().map(|&n| usize::from(n)).sum(); [&counts[..], &[0; 4], &[(symbols.len() - used) as u8], symbols].concat() } => "A table with `counts` codes of 1 to 11 bits, and 16 bits for the other symbols.";
+    fn codes(table: &[u8]) -> [(u32, u32); 256] => { let (mut out, mut code, mut at) = ([(0, 0); 256], 0u32, 16); for len in 1..=16u32 { for _ in 0..table[len as usize - 1] { out[usize::from(table[at])] = (code, len); (code, at) = (code + 1, at + 1); } code <<= 1; } out } => "Codes of a table by symbol, as `(code, bits)`.";
 }
 
-/// Another code for the same symbols, as encoders use for chroma.
-fn chroma_ac_table() -> Vec<u8> {
-    let mut symbols = ac_table()[16..].to_vec();
-    symbols[..9].reverse();
-    symbols[9..].rotate_left(40);
-    with_counts([0, 1, 2, 3, 1, 2, 2, 2, 2, 2, 2], &symbols)
-}
-
-/// A table with `counts` codes of 1 to 11 bits, and 16 bits for the other symbols.
-fn with_counts(counts: [u8; 11], symbols: &[u8]) -> Vec<u8> {
-    let used: usize = counts.iter().map(|&n| usize::from(n)).sum();
-    [&counts[..], &[0; 4], &[(symbols.len() - used) as u8], symbols].concat()
-}
-
-/// Codes of a table by symbol, as `(code, bits)`.
-fn codes(table: &[u8]) -> [(u32, u32); 256] {
-    let (mut out, mut code, mut at) = ([(0, 0); 256], 0u32, 16);
-    for len in 1..=16u32 {
-        for _ in 0..table[len as usize - 1] {
-            out[usize::from(table[at])] = (code, len);
-            (code, at) = (code + 1, at + 1);
-        }
-        code <<= 1;
-    }
-    out
-}
-
-#[derive(Default)]
-struct Writer {
-    out: Vec<u8>,
-    acc: u64,
-    n: u32,
+crate::pub_structs! {
+    #[derive(Default)]
+    struct Writer { out: Vec<u8>, acc: u64, n: u32, }
 }
 
 impl Writer {
-    fn put(&mut self, v: u32, bits: u32) {
-        self.acc = self.acc << bits | u64::from(v);
-        self.n += bits;
-        while self.n >= 8 {
-            self.n -= 8;
-            let byte = (self.acc >> self.n) as u8;
-            self.out.push(byte);
-            if byte == 0xFF {
-                self.out.push(0);
-            }
-        }
-    }
-
-    fn value(&mut self, (code, len): (u32, u32), v: i32, bits: u32) {
-        self.put(code, len);
-        self.put((if v < 0 { v + (1 << bits) - 1 } else { v }) as u32, bits);
-    }
-
-    fn align(&mut self) {
-        let pad = (8 - self.n % 8) % 8;
-        self.put((1 << pad) - 1, pad);
+    crate::short_fns! {
+        fn put(&mut self, v: u32, bits: u32) => { self.acc = self.acc << bits | u64::from(v); self.n += bits; while self.n >= 8 { self.n -= 8; let byte = (self.acc >> self.n) as u8; self.out.push(byte); if byte == 0xFF { self.out.push(0); } } };
+        fn value(&mut self, (code, len): (u32, u32), v: i32, bits: u32) => { self.put(code, len); self.put((if v < 0 { v + (1 << bits) - 1 } else { v }) as u32, bits); };
+        fn align(&mut self) => { let pad = (8 - self.n % 8) % 8; self.put((1 << pad) - 1, pad); };
     }
 }
 
-fn bits_of(v: i32) -> u32 {
-    32 - v.unsigned_abs().leading_zeros()
+crate::short_fns!(fn bits_of(v: i32) -> u32 => 32 - v.unsigned_abs().leading_zeros(););
+
+crate::pub_structs! {
+    /// How a test scan is made.
+    #[derive(Clone, Copy, Debug)]
+    struct Spec {
+        size: [u16; 2], luma: u8 => "Sampling byte of the luma component; 0 for a grey image.", restart: u16,
+        step: usize => "Largest quantisation step.", values: usize => "Mean number of AC values per block, and the bits of the largest.",
+        ac_bits: u32,
+    }
 }
 
-/// How a test scan is made.
-#[derive(Clone, Copy, Debug)]
-struct Spec {
-    size: [u16; 2],
-    /// Sampling byte of the luma component; 0 for a grey image.
-    luma: u8,
-    restart: u16,
-    /// Largest quantisation step.
-    step: usize,
-    /// Mean number of AC values per block, and the bits of the largest.
-    values: usize,
-    ac_bits: u32,
-}
-
-fn segment(out: &mut Vec<u8>, marker: u8, body: &[u8]) {
-    out.extend_from_slice(&[0xFF, marker]);
-    out.extend_from_slice(&(body.len() as u16 + 2).to_be_bytes());
-    out.extend_from_slice(body);
-}
-
-fn synth(spec: Spec, rng: &mut Rng) -> Vec<u8> {
-    synth_with(spec, rng, false)
+crate::short_fns! {
+    fn segment(out: &mut Vec<u8>, marker: u8, body: &[u8]) => { out.extend_from_slice(&[0xFF, marker]); out.extend_from_slice(&(body.len() as u16 + 2).to_be_bytes()); out.extend_from_slice(body); };
+    fn synth(spec: Spec, rng: &mut Rng) -> Vec<u8> => synth_with(spec, rng, false);
 }
 
 /// [`synth`], with codes of their own for chroma when `chroma_codes` is set.
@@ -179,12 +114,7 @@ fn synth_with(spec: Spec, rng: &mut Rng, chroma_codes: bool) -> Vec<u8> {
     out
 }
 
-fn reference(bytes: &[u8]) -> image::ImageResult<Image> {
-    image::load_from_memory(bytes).map(|d| {
-        let rgb = d.into_rgb8();
-        Image { width: rgb.width(), height: rgb.height(), data: rgb.into_raw() }
-    })
-}
+crate::short_fns!(fn reference(bytes: &[u8]) -> image::ImageResult<Image> => image::load_from_memory(bytes).map(|d| { let rgb = d.into_rgb8(); Image { width: rgb.width(), height: rgb.height(), data: rgb.into_raw() } }););
 
 /// Specs over every layout, from flat to extreme blocks.
 fn specs() -> impl Iterator<Item = Spec> {
@@ -222,26 +152,9 @@ fn every_layout_and_region_matches_image() {
     }
 }
 
-/// A region `[x0, y0, x1, y1)` inside `size`.
-fn any_region(rng: &mut Rng, size: [u32; 2]) -> [u32; 4] {
-    let mut side = |n: u32| {
-        let a = rng.below(n as usize) as u32;
-        (a, a + 1 + rng.below((n - a) as usize) as u32)
-    };
-    let ((x0, x1), (y0, y1)) = (side(size[0]), side(size[1]));
-    [x0, y0, x1, y1]
-}
-
-/// Checks the pixels `[x0, y0, x1, y1)` of `part` against those of `want`.
-#[track_caller]
-fn assert_region(part: &Image, want: &Image, [x0, y0, x1, y1]: [u32; 4], spec: &Spec) {
-    for y in y0..y1 {
-        let row = |img: &Image| {
-            let at = (y * want.width) as usize * 3;
-            img.data[at + x0 as usize * 3..at + x1 as usize * 3].to_vec()
-        };
-        assert_eq!(row(part), row(want), "{spec:?} region {x0},{y0},{x1},{y1} row {y}");
-    }
+crate::short_fns! {
+    fn any_region(rng: &mut Rng, size: [u32; 2]) -> [u32; 4] => { let mut side = |n: u32| { let a = rng.below(n as usize) as u32; (a, a + 1 + rng.below((n - a) as usize) as u32) }; let ((x0, x1), (y0, y1)) = (side(size[0]), side(size[1])); [x0, y0, x1, y1] } => "A region `[x0, y0, x1, y1)` inside `size`.";
+    #[track_caller] fn assert_region(part: &Image, want: &Image, [x0, y0, x1, y1]: [u32; 4], spec: &Spec) => { for y in y0..y1 { let row = |img: &Image| { let at = (y * want.width) as usize * 3; img.data[at + x0 as usize * 3..at + x1 as usize * 3].to_vec() }; assert_eq!(row(part), row(want), "{spec:?} region {x0},{y0},{x1},{y1} row {y}"); } } => "Checks the pixels `[x0, y0, x1, y1)` of `part` against those of `want`.";
 }
 
 /// A corner of a photo large enough that stepping over the rest uses the multi-symbol table, in every layout.
@@ -303,12 +216,7 @@ fn damaged_files_decode_as_image_does() {
 
 const SMALL_SPEC: Spec = Spec { size: [40, 24], luma: 0x22, restart: 0, step: 9, values: 5, ac_bits: 5 };
 
-fn insert_seg(clean: &[u8], marker: u8, body: &[u8]) -> Vec<u8> {
-    let mut bytes = clean[..2].to_vec();
-    segment(&mut bytes, marker, body);
-    bytes.extend_from_slice(&clean[2..]);
-    bytes
-}
+crate::short_fns!(fn insert_seg(clean: &[u8], marker: u8, body: &[u8]) -> Vec<u8> => { let mut bytes = clean[..2].to_vec(); segment(&mut bytes, marker, body); bytes.extend_from_slice(&clean[2..]); bytes };);
 
 #[test]
 fn unusual_headers_are_left_to_image() {
@@ -414,14 +322,7 @@ fn restart_markers_must_be_the_expected_ones() {
     }
 }
 
-/// Specs whose scans are long enough for several threads, in every layout.
-#[cfg(target_arch = "x86_64")]
-fn long_specs() -> impl Iterator<Item = Spec> {
-    [0x00u8, 0x11, 0x21, 0x22].into_iter().flat_map(|luma| {
-        [([203, 1317], 40, 9), ([240, 1280], 12, 6), ([345, 1291], 9, 5)]
-            .map(|(size, values, ac_bits)| Spec { size, luma, restart: 0, step: 20, values, ac_bits })
-    })
-}
+crate::short_fns!(#[cfg(target_arch = "x86_64")] fn long_specs() -> impl Iterator<Item = Spec> => [0x00u8, 0x11, 0x21, 0x22].into_iter().flat_map(|luma| { [([203, 1317], 40, 9), ([240, 1280], 12, 6), ([345, 1291], 9, 5)] .map(|(size, values, ac_bits)| Spec { size, luma, restart: 0, step: 20, values, ac_bits }) }) => "Specs whose scans are long enough for several threads, in every layout.";);
 
 /// Decodes on up to `threads` threads into memory full of `old`, and says how many bands that took.
 #[cfg(target_arch = "x86_64")]

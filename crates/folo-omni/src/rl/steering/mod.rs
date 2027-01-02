@@ -13,24 +13,14 @@ use turn::Steering;
 
 pub use turn::OmniSteeringState;
 
-/// A greedy continuous policy fitted by [`OmniSteeringPolicy::search`].
-///
-/// The policy either holds a steady command or corrects one control based
-/// on the heading of a visible object relative to another. Serialize it
-/// with serde and keep the same world, class order and action space.
-/// It is independent of the incumbent actor and carries no critic.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OmniSteeringPolicy {
-    classes: usize,
-    command: Vec<f32>,
-    steering: Option<Steering>,
+crate::pub_structs! {
+    #[doc = "A greedy continuous policy fitted by [`OmniSteeringPolicy::search`].\n\nThe policy either holds a steady command or corrects one control based\non the heading of a visible object relative to another. Serialize it\nwith serde and keep the same world, class order and action space.\nIt is independent of the incumbent actor and carries no critic."]
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct OmniSteeringPolicy { classes: usize, command: Vec<f32>, steering: Option<Steering>, }
 }
 
 impl OmniSteeringPolicy {
-    /// Whether this policy needs visual feedback on each step.
-    pub fn uses_feedback(&self) -> bool {
-        self.steering.is_some()
-    }
+    crate::short_fns!(pub fn uses_feedback(&self) -> bool => self.steering.is_some() => "Whether this policy needs visual feedback on each step.";);
 
     /// Act on one CPU row of [`ObjectRelations`](super::OmniRlFeatureMode::ObjectRelations).
     /// The row can be empty for a steady policy. Keep one state per stream
@@ -67,14 +57,4 @@ impl OmniSteeringPolicy {
     }
 }
 
-fn bounded_action(space: &ActionSpace, mut u: Vec<f32>) -> Result<Action> {
-    let ActionSpace::Continuous { low, high, .. } = space else {
-        bail_omni!("steering needs continuous controls")
-    };
-    for ((x, &lo), &hi) in u.iter_mut().zip(low).zip(high) {
-        ensure_omni!(x.is_finite(), "non-finite steering control");
-        let (l, h) = (f64::from(lo), f64::from(hi));
-        *x = ((0.5 * (l + h) + 0.5 * (h - l) * f64::from(*x)) as f32).clamp(lo, hi);
-    }
-    Ok(Action::Continuous(u))
-}
+crate::short_fns!(fn bounded_action(space: &ActionSpace, mut u: Vec<f32>) -> Result<Action> => { let ActionSpace::Continuous { low, high, .. } = space else { bail_omni!("steering needs continuous controls") }; for ((x, &lo), &hi) in u.iter_mut().zip(low).zip(high) { ensure_omni!(x.is_finite(), "non-finite steering control"); let (l, h) = (f64::from(lo), f64::from(hi)); *x = ((0.5 * (l + h) + 0.5 * (h - l) * f64::from(*x)) as f32).clamp(lo, hi); } Ok(Action::Continuous(u)) };);

@@ -5,22 +5,10 @@ use crate::test_util::{
     HookDataset, assert_err_contains, collect_batches, load_batches, mem_ds, pattern_img, solid_sample,
 };
 
-fn tiny_ds(n: usize) -> Arc<dyn Dataset> {
-    mem_ds((0..n).map(|k| solid_sample(32, 32, [(k * 17) as u8; 3], Vec::new())).collect(), &["obj"])
-}
-
-fn lcfg(
-    batch_size: usize,
-    imgsz: u32,
-    workers: usize,
-    seed: u64,
-    augment: Option<crate::augment::AugmentConfig>,
-) -> LoaderConfig {
-    LoaderConfig { batch_size, imgsz, workers, seed, augment, ..Default::default() }
-}
-
-fn plain_cfg(batch_size: usize, workers: usize, prefetch_batches: usize) -> LoaderConfig {
-    LoaderConfig { shuffle: false, prefetch_batches, ..lcfg(batch_size, 32, workers, 0, None) }
+crate::short_fns! {
+    fn tiny_ds(n: usize) -> Arc<dyn Dataset> => mem_ds((0..n).map(|k| solid_sample(32, 32, [(k * 17) as u8; 3], Vec::new())).collect(), &["obj"]);
+    fn lcfg( batch_size: usize, imgsz: u32, workers: usize, seed: u64, augment: Option<crate::augment::AugmentConfig>, ) -> LoaderConfig => { LoaderConfig { batch_size, imgsz, workers, seed, augment, ..Default::default() } };
+    fn plain_cfg(batch_size: usize, workers: usize, prefetch_batches: usize) -> LoaderConfig => { LoaderConfig { shuffle: false, prefetch_batches, ..lcfg(batch_size, 32, workers, 0, None) } };
 }
 
 #[test]
@@ -357,21 +345,7 @@ fn persistent_pool_lsj_multiscale_panic_and_concurrent_epochs_parity() {
     }
 }
 
-#[test]
-fn drop_loader_before_live_epoch_iter_never_self_joins() {
-    let ds = tiny_ds(32);
-    for iter in 0..32u32 {
-        let loader = DataLoader::new(ds.clone(), plain_cfg(4, if iter % 2 == 0 { 4 } else { 8 }, 1)).unwrap();
-        let mut epoch_it = loader.epoch(iter);
-        drop(loader);
-        if iter % 3 == 0 {
-            assert!(epoch_it.next().unwrap().is_ok());
-            drop(epoch_it);
-        } else {
-            assert_eq!(epoch_it.map(Result::unwrap).count(), 8);
-        }
-    }
-}
+crate::short_fns!(#[test] fn drop_loader_before_live_epoch_iter_never_self_joins() => { let ds = tiny_ds(32); for iter in 0..32u32 { let loader = DataLoader::new(ds.clone(), plain_cfg(4, if iter % 2 == 0 { 4 } else { 8 }, 1)).unwrap(); let mut epoch_it = loader.epoch(iter); drop(loader); if iter % 3 == 0 { assert!(epoch_it.next().unwrap().is_ok()); drop(epoch_it); } else { assert_eq!(epoch_it.map(Result::unwrap).count(), 8); } } };);
 
 #[test]
 fn unexpected_worker_unwind_shuts_down_gate_without_deadlock() {

@@ -41,46 +41,15 @@ folo_data::data_enums! {
 }
 
 impl OdeSolver {
-    /// Numeric tag suitable for [`folo_gpu::ForwardPlans`] keys.
-    pub const fn plan_tag(self) -> u64 {
-        match self {
-            Self::Euler => 0,
-            Self::Midpoint => 1,
-            Self::Heun => 2,
-            Self::UniPc2 => 3,
-        }
-    }
-
-    /// Convert from the wire [`WorldOdeSolver`] enum.
-    pub fn from_api(solver: WorldOdeSolver) -> Result<Self> {
-        match solver {
-            WorldOdeSolver::Euler => Ok(Self::Euler),
-            WorldOdeSolver::Midpoint => Ok(Self::Midpoint),
-            WorldOdeSolver::Heun => Ok(Self::Heun),
-            WorldOdeSolver::UniPc2 => Ok(Self::UniPc2),
-            WorldOdeSolver::Unknown => Err(WorldError::Invalid("unsupported WorldOdeSolver::Unknown".into())),
-        }
-    }
-
-    /// Convert to the wire [`WorldOdeSolver`] enum.
-    pub const fn to_api(self) -> WorldOdeSolver {
-        match self {
-            Self::Euler => WorldOdeSolver::Euler,
-            Self::Midpoint => WorldOdeSolver::Midpoint,
-            Self::Heun => WorldOdeSolver::Heun,
-            Self::UniPc2 => WorldOdeSolver::UniPc2,
-        }
+    crate::short_fns! {
+        pub const fn plan_tag(self) -> u64 => { match self { Self::Euler => 0, Self::Midpoint => 1, Self::Heun => 2, Self::UniPc2 => 3, } } => "Numeric tag suitable for [`folo_gpu::ForwardPlans`] keys.";
+        pub fn from_api(solver: WorldOdeSolver) -> Result<Self> => { match solver { WorldOdeSolver::Euler => Ok(Self::Euler), WorldOdeSolver::Midpoint => Ok(Self::Midpoint), WorldOdeSolver::Heun => Ok(Self::Heun), WorldOdeSolver::UniPc2 => Ok(Self::UniPc2), WorldOdeSolver::Unknown => Err(WorldError::Invalid("unsupported WorldOdeSolver::Unknown".into())), } } => "Convert from the wire [`WorldOdeSolver`] enum.";
+        pub const fn to_api(self) -> WorldOdeSolver => { match self { Self::Euler => WorldOdeSolver::Euler, Self::Midpoint => WorldOdeSolver::Midpoint, Self::Heun => WorldOdeSolver::Heun, Self::UniPc2 => WorldOdeSolver::UniPc2, } } => "Convert to the wire [`WorldOdeSolver`] enum.";
     }
 }
 
 impl TimeSchedule {
-    /// Validate schedule parameters (`Shifted(s)` requires finite `s > 0.0`).
-    pub fn validate(&self) -> Result<()> {
-        if let Self::Shifted(shift) = *self {
-            check_finite_pos_f32(shift, "TimeSchedule::Shifted shift")?;
-        }
-        Ok(())
-    }
+    crate::short_fns!(pub fn validate(&self) -> Result<()> => { if let Self::Shifted(shift) = *self { check_finite_pos_f32(shift, "TimeSchedule::Shifted shift")?; } Ok(()) } => "Validate schedule parameters (`Shifted(s)` requires finite `s > 0.0`).";);
 
     /// Evaluate the schedule at grid index `step` out of `num_steps` (`t_at(0, N) == 0.0`,
     /// `t_at(N, N) == 1.0`).
@@ -102,22 +71,10 @@ impl TimeSchedule {
         }
     }
 
-    /// Numeric `(tag, param_bits)` pair suitable for [`folo_gpu::ForwardPlans`] keys.
-    pub fn plan_key_parts(self) -> (u64, u64) {
-        match self {
-            Self::Uniform => (0, 0),
-            Self::Shifted(shift) => (1, u64::from(canonical_f32_bits(shift))),
-            Self::Cosine => (2, 0),
-        }
-    }
+    crate::short_fns!(pub fn plan_key_parts(self) -> (u64, u64) => { match self { Self::Uniform => (0, 0), Self::Shifted(shift) => (1, u64::from(canonical_f32_bits(shift))), Self::Cosine => (2, 0), } } => "Numeric `(tag, param_bits)` pair suitable for [`folo_gpu::ForwardPlans`] keys.";);
 }
 
-/// Canonical bit pattern for finite `f32` plan keys (normalizes `-0.0` to `+0.0`).
-#[doc(hidden)]
-#[inline]
-pub fn canonical_f32_bits(v: f32) -> u32 {
-    if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() }
-}
+crate::short_fns!(#[doc(hidden)] #[inline] pub fn canonical_f32_bits(v: f32) -> u32 => { if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() } } => "Canonical bit pattern for finite `f32` plan keys (normalizes `-0.0` to `+0.0`).";);
 
 /// Validate codec compatibility and `[B, C_z, H, W]` / `[B, C_z * L, H, W]` shapes for ODE sampling,
 /// returning batch size `B`.
@@ -171,14 +128,9 @@ folo_data::data_structs! {
 }
 
 impl SampleConfig {
-    /// Construct a [`SampleConfig`] with `solver` and `num_steps`.
-    pub fn new(solver: OdeSolver, num_steps: usize) -> Self {
-        Self { solver, num_steps, ..Self::default() }
-    }
-
-    /// Whether the state update includes a correction after the ODE solve.
-    pub fn uses_rgb_feedback(&self) -> bool {
-        self.color_feedback || self.motion_feedback
+    crate::short_fns! {
+        pub fn new(solver: OdeSolver, num_steps: usize) -> Self => { Self { solver, num_steps, ..Self::default() } } => "Construct a [`SampleConfig`] with `solver` and `num_steps`.";
+        pub fn uses_rgb_feedback(&self) -> bool => self.color_feedback || self.motion_feedback => "Whether the state update includes a correction after the ODE solve.";
     }
 
     /// Validate all fields.
@@ -195,11 +147,7 @@ impl SampleConfig {
         check_unit_f32(self.cfg_rescale, "SampleConfig::cfg_rescale")
     }
 
-    /// True if classifier-free guidance requires an unconditioned pass.
-    #[inline]
-    pub fn uses_cfg(&self) -> bool {
-        (self.cfg_scale - 1.0).abs() > 1e-6
-    }
+    crate::short_fns!(#[inline] pub fn uses_cfg(&self) -> bool => (self.cfg_scale - 1.0).abs() > 1e-6 => "True if classifier-free guidance requires an unconditioned pass.";);
 }
 
 impl_with_setters!(SampleConfig {
@@ -225,19 +173,7 @@ folo_data::data_structs! {
     }
 }
 
-/// Integrate the Rectified Flow ODE from `t = 0` to `t = 1` starting from caller-supplied device-resident
-/// Gaussian noise `z0` (`[B, C_z, H_z, W_z]`).
-///
-/// Delegates to [`sample_next_frame_from_noise_with_memory`] with `memory = None`.
-pub fn sample_next_frame_from_noise<W: WorldModel + ?Sized>(
-    model: &W,
-    context: &Tensor,
-    action: &Tensor,
-    z0: &Tensor,
-    cfg: &SampleConfig,
-) -> Result<SampleOutput> {
-    sample_next_frame_from_noise_with_memory(model, context, action, z0, None, cfg)
-}
+crate::short_fns!(pub fn sample_next_frame_from_noise<W: WorldModel + ?Sized>( model: &W, context: &Tensor, action: &Tensor, z0: &Tensor, cfg: &SampleConfig, ) -> Result<SampleOutput> => sample_next_frame_from_noise_with_memory(model, context, action, z0, None, cfg) => "Integrate the Rectified Flow ODE from `t = 0` to `t = 1` starting from caller-supplied device-resident\nGaussian noise `z0` (`[B, C_z, H_z, W_z]`).\n\nDelegates to [`sample_next_frame_from_noise_with_memory`] with `memory = None`.";);
 
 /// Integrate the Rectified Flow ODE from `t = 0` to `t = 1` starting from caller-supplied device-resident
 /// Gaussian noise `z0` (`[B, C_z, H_z, W_z]`) and optional incoming recurrent spatial memory `memory`
@@ -392,18 +328,9 @@ pub fn sample_next_frame_from_noise_with_memory<W: WorldModel + ?Sized>(
 
 // Keep batched projections within 16 rows, the smallest cooperative
 // matrix tile. Only the conditioning work changes batch width.
-fn batch_grid_fits(batch: usize, steps: usize, midpoint: bool, branches: usize) -> bool {
-    let stages = steps.saturating_mul(if midpoint { 2 } else { 1 });
-    batch > 1 && batch.saturating_mul(stages).saturating_mul(branches) <= 16
-}
-
-#[test]
-fn batched_grid_budget_counts_midpoints_and_guidance() {
-    assert!(batch_grid_fits(4, 4, false, 1));
-    assert!(batch_grid_fits(2, 2, true, 2));
-    assert!(!batch_grid_fits(2, 3, true, 2));
-    assert!(!batch_grid_fits(2, usize::MAX, true, 2));
-    assert!(!batch_grid_fits(1, 2, false, 1));
+crate::short_fns! {
+    fn batch_grid_fits(batch: usize, steps: usize, midpoint: bool, branches: usize) -> bool => { let stages = steps.saturating_mul(if midpoint { 2 } else { 1 }); batch > 1 && batch.saturating_mul(stages).saturating_mul(branches) <= 16 };
+    #[test] fn batched_grid_budget_counts_midpoints_and_guidance() => { assert!(batch_grid_fits(4, 4, false, 1)); assert!(batch_grid_fits(2, 2, true, 2)); assert!(!batch_grid_fits(2, 3, true, 2)); assert!(!batch_grid_fits(2, usize::MAX, true, 2)); assert!(!batch_grid_fits(1, 2, false, 1)); };
 }
 
 fn integrate(
@@ -485,17 +412,7 @@ fn integrate(
     Ok(OdeEndpoint { raw_frame: x, reward: last_reward, done_logits: last_done, memory: last_memory })
 }
 
-/// Sample the next frame using on-device Philox Gaussian noise (`Tensor::randn_on`, or `z0 = 0` when
-/// `cfg.deterministic_init` is `true`, leaving `rng` untouched) and [`sample_next_frame_from_noise`].
-pub fn sample_next_frame<W: WorldModel + ?Sized>(
-    model: &W,
-    context: &Tensor,
-    action: &Tensor,
-    cfg: &SampleConfig,
-    rng: &mut Rng,
-) -> Result<SampleOutput> {
-    sample_next_frame_with_memory(model, context, action, None, cfg, rng)
-}
+crate::short_fns!(pub fn sample_next_frame<W: WorldModel + ?Sized>( model: &W, context: &Tensor, action: &Tensor, cfg: &SampleConfig, rng: &mut Rng, ) -> Result<SampleOutput> => sample_next_frame_with_memory(model, context, action, None, cfg, rng) => "Sample the next frame using on-device Philox Gaussian noise (`Tensor::randn_on`, or `z0 = 0` when\n`cfg.deterministic_init` is `true`, leaving `rng` untouched) and [`sample_next_frame_from_noise`].";);
 
 /// Sample the next frame with optional incoming recurrent memory `memory` using on-device Philox
 /// Gaussian noise (`Tensor::randn_on`, or `z0 = 0` when `cfg.deterministic_init` is `true`, leaving

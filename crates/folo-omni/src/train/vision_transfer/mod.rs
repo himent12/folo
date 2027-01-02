@@ -37,88 +37,37 @@ use super::checkpoint::TransferReport;
 use crate::error::{OmniError, Result, bail_omni, ensure_omni};
 use crate::model::FoloOmniModel;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Subsystem {
-    Backbone,
-    Neck,
-    Head,
+crate::pub_enums! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub(super) enum Subsystem { Backbone, Neck, Head, }
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub(super) enum PyramidStage {
+        S1 => "Stride 1 (`encoder.stem_conv`, `encoder.stem_res`).", S2 => "Stride 2 (`backbone.stem`, `encoder.down1`, `encoder.stage1`).",
+        S4 => "Stride 4 (`backbone.down2/stage2`, `encoder.down2/stage2`).",
+        S8 => "Stride 8 (`backbone.down3/stage3`, `encoder.down3/stage3`, `neck.p2_proj`, `neck.out3*`).",
+        S16 => "Stride 16 (`backbone.down4/stage4`, `encoder.down4/stage4`, `neck.td4*`, `neck.down3`, `neck.out4*`).",
+        S32 => "Stride 32 (`backbone.down5/stage5/sppf`, `encoder.down5/stage5/sppf`, `neck.down4`, `neck.out5*`).",
+        Unknown => "Unclassified stage (never matched in Pass 2/3).",
+    }
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum ConvRole { Stem, Down, SppfCv1, SppfCv2, P2Proj, Spatial3x3, Pointwise1x1, Other, }
+    pub(super) enum SrcConvKind {
+        Conv { conv_w: String, conv_b: Option<String>, } => "Fused or bias-only `Conv2d` (`*.conv.weight` or `*.weight` + optional bias).",
+        ConvBn { conv_w: String, conv_b: Option<String>, bn_w: String, bn_b: String, bn_rm: String, bn_rv: String, } => "Unfused `ConvBnAct` (`*.conv.weight`, optional `*.conv.bias`, and `*.bn.{weight,bias,running_mean,running_var}`).",
+        WsQARepBn { w3x3: String, w1x3: String, w3x1: String, w1x1: String, gamma_id: Option<String>, bn_w: String, bn_b: String, bn_rm: String, bn_rv: String, } => "Unfused FOLO v2 `WsQARepConv3x3` (`w3x3 + w1x3 + w3x1 + w1x1 + optional gamma_id` + post-BN).",
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum PyramidStage {
-    /// Stride 1 (`encoder.stem_conv`, `encoder.stem_res`).
-    S1,
-    /// Stride 2 (`backbone.stem`, `encoder.down1`, `encoder.stage1`).
-    S2,
-    /// Stride 4 (`backbone.down2/stage2`, `encoder.down2/stage2`).
-    S4,
-    /// Stride 8 (`backbone.down3/stage3`, `encoder.down3/stage3`, `neck.p2_proj`, `neck.out3*`).
-    S8,
-    /// Stride 16 (`backbone.down4/stage4`, `encoder.down4/stage4`, `neck.td4*`, `neck.down3`, `neck.out4*`).
-    S16,
-    /// Stride 32 (`backbone.down5/stage5/sppf`, `encoder.down5/stage5/sppf`, `neck.down4`, `neck.out5*`).
-    S32,
-    /// Unclassified stage (never matched in Pass 2/3).
-    Unknown,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ConvRole {
-    Stem,
-    Down,
-    SppfCv1,
-    SppfCv2,
-    P2Proj,
-    Spatial3x3,
-    Pointwise1x1,
-    Other,
-}
-
-pub(super) enum SrcConvKind {
-    /// Fused or bias-only `Conv2d` (`*.conv.weight` or `*.weight` + optional bias).
-    Conv { conv_w: String, conv_b: Option<String> },
-    /// Unfused `ConvBnAct` (`*.conv.weight`, optional `*.conv.bias`, and `*.bn.{weight,bias,running_mean,running_var}`).
-    ConvBn {
-        conv_w: String,
-        conv_b: Option<String>,
-        bn_w: String,
-        bn_b: String,
-        bn_rm: String,
-        bn_rv: String,
-    },
-    /// Unfused FOLO v2 `WsQARepConv3x3` (`w3x3 + w1x3 + w3x1 + w1x1 + optional gamma_id` + post-BN).
-    WsQARepBn {
-        w3x3: String,
-        w1x3: String,
-        w3x1: String,
-        w1x1: String,
-        gamma_id: Option<String>,
-        bn_w: String,
-        bn_b: String,
-        bn_rm: String,
-        bn_rv: String,
-    },
-}
-
-pub(super) struct SrcConvMeta {
-    pub(super) subsystem: Subsystem,
-    pub(super) stage: PyramidStage,
-    pub(super) module_prefix: String,
-    pub(super) shape: [usize; 4],
-    pub(super) role: ConvRole,
-    pub(super) kind: SrcConvKind,
-}
-
-pub(super) struct DstConv {
-    pub(super) subsystem: Subsystem,
-    pub(super) stage: PyramidStage,
-    pub(super) block_prefix: String,
-    pub(super) weight_name: String,
-    pub(super) bias_name: Option<String>,
-    pub(super) shape: [usize; 4],
-    pub(super) role: ConvRole,
-    pub(super) weight_dtype: DType,
-    pub(super) bias_dtype: Option<DType>,
+crate::pub_structs! {
+    pub(super) struct SrcConvMeta {
+        pub(super) subsystem: Subsystem, pub(super) stage: PyramidStage, pub(super) module_prefix: String, pub(super) shape: [usize; 4],
+        pub(super) role: ConvRole, pub(super) kind: SrcConvKind,
+    }
+    pub(super) struct DstConv {
+        pub(super) subsystem: Subsystem, pub(super) stage: PyramidStage, pub(super) block_prefix: String, pub(super) weight_name: String,
+        pub(super) bias_name: Option<String>, pub(super) shape: [usize; 4], pub(super) role: ConvRole, pub(super) weight_dtype: DType,
+        pub(super) bias_dtype: Option<DType>,
+    }
 }
 
 /// Transfer shape-compatible `Conv2d` weights (and folded BN biases) from a standalone `folo-vision`
@@ -300,79 +249,19 @@ fn is_excluded_vision_prefix(prefix: &str) -> bool {
         || prefix.starts_with("neck.pad_")
 }
 
-pub(super) fn strip_unfused_vision_suffix(logical: &str) -> Option<&str> {
-    for suffix in [
-        ".w3x3",
-        ".w1x3",
-        ".w3x1",
-        ".w1x1",
-        ".gamma_id",
-        ".bn.weight",
-        ".bn.bias",
-        ".bn.running_mean",
-        ".bn.running_var",
-    ] {
-        if let Some(prefix) = logical.strip_suffix(suffix) {
-            return Some(prefix);
-        }
-    }
-    None
-}
-
-pub(super) fn parse_4d_shape(file: &FoloFile, key: &str) -> Option<[usize; 4]> {
-    let info = file.info(key)?;
-    if info.shape.len() == 4 {
-        Some([info.shape[0], info.shape[1], info.shape[2], info.shape[3]])
-    } else {
-        None
-    }
-}
-
-pub(super) fn verify_1d_shape(file: &FoloFile, key: &str, want: usize, what: &str) -> Result<()> {
-    verify_exact_shape(file, key, &[want], what)
-}
-
-pub(super) fn verify_exact_shape(file: &FoloFile, key: &str, want: &[usize], what: &str) -> Result<()> {
-    let info = file.info(key).ok_or_else(|| {
-        OmniError::Invalid(format!("transfer_from_world_or_vision: missing {what} tensor `{key}`"))
-    })?;
-    ensure_omni!(
-        info.shape.as_slice() == want,
-        "transfer_from_world_or_vision: {what} tensor `{key}` has shape {:?}, expected {want:?}",
-        info.shape
-    );
-    Ok(())
+crate::short_fns! {
+    pub(super) fn strip_unfused_vision_suffix(logical: &str) -> Option<&str> => { for suffix in [ ".w3x3", ".w1x3", ".w3x1", ".w1x1", ".gamma_id", ".bn.weight", ".bn.bias", ".bn.running_mean", ".bn.running_var", ] { if let Some(prefix) = logical.strip_suffix(suffix) { return Some(prefix); } } None };
+    pub(super) fn parse_4d_shape(file: &FoloFile, key: &str) -> Option<[usize; 4]> => { let info = file.info(key)?; if info.shape.len() == 4 { Some([info.shape[0], info.shape[1], info.shape[2], info.shape[3]]) } else { None } };
+    pub(super) fn verify_1d_shape(file: &FoloFile, key: &str, want: usize, what: &str) -> Result<()> => verify_exact_shape(file, key, &[want], what);
+    pub(super) fn verify_exact_shape(file: &FoloFile, key: &str, want: &[usize], what: &str) -> Result<()> => { let info = file.info(key).ok_or_else(|| { OmniError::Invalid(format!("transfer_from_world_or_vision: missing {what} tensor `{key}`")) })?; ensure_omni!( info.shape.as_slice() == want, "transfer_from_world_or_vision: {what} tensor `{key}` has shape {:?}, expected {want:?}", info.shape ); Ok(()) };
 }
 
 pub(super) const BN_SUFFIXES: [&str; 4] = ["bn.weight", "bn.bias", "bn.running_mean", "bn.running_var"];
 
-pub(super) fn verify_bn_1d(file: &FoloFile, keys: &[&str; 4], cout: usize) -> Result<()> {
-    for (key, what) in keys.iter().zip(BN_SUFFIXES) {
-        verify_1d_shape(file, key, cout, what)?;
-    }
-    Ok(())
-}
-
-pub(super) fn sorted_logicals(by_logical: &HashMap<String, String>) -> Vec<&String> {
-    let mut keys: Vec<&String> = by_logical.keys().collect();
-    keys.sort();
-    keys
-}
-
-pub(super) fn ensure_no_unfused_when_fused(
-    is_fused: Option<bool>,
-    logical: &str,
-    keep_prefix: impl FnOnce(&str) -> bool,
-) -> Result<()> {
-    if is_fused == Some(true)
-        && let Some(unfused_prefix) = strip_unfused_vision_suffix(logical)
-        && keep_prefix(unfused_prefix)
-    {
-        bail_omni!(
-            "transfer_from_world_or_vision: fused folo-vision file still contains unfused tensor `{logical}`"
-        );
-    }
-    Ok(())
+crate::short_fns! {
+    pub(super) fn verify_bn_1d(file: &FoloFile, keys: &[&str; 4], cout: usize) -> Result<()> => { for (key, what) in keys.iter().zip(BN_SUFFIXES) { verify_1d_shape(file, key, cout, what)?; } Ok(()) };
+    pub(super) fn sorted_logicals(by_logical: &HashMap<String, String>) -> Vec<&String> => { let mut keys: Vec<&String> = by_logical.keys().collect(); keys.sort(); keys };
+    pub(super) fn ensure_no_unfused_when_fused( is_fused: Option<bool>, logical: &str, keep_prefix: impl FnOnce(&str) -> bool, ) -> Result<()> => { if is_fused == Some(true) && let Some(unfused_prefix) = strip_unfused_vision_suffix(logical) && keep_prefix(unfused_prefix) { bail_omni!( "transfer_from_world_or_vision: fused folo-vision file still contains unfused tensor `{logical}`" ); } Ok(()) };
 }
 
 /// Resolve the destination bias target for a conv at `conv_prefix`:
@@ -507,13 +396,7 @@ pub(super) fn parse_ws_qarep_kind(
     ))
 }
 
-pub(super) fn shape_fallback_role(shape: [usize; 4]) -> ConvRole {
-    match (shape[2], shape[3]) {
-        (3, 3) => ConvRole::Spatial3x3,
-        (1, 1) => ConvRole::Pointwise1x1,
-        _ => ConvRole::Other,
-    }
-}
+crate::short_fns!(pub(super) fn shape_fallback_role(shape: [usize; 4]) -> ConvRole => { match (shape[2], shape[3]) { (3, 3) => ConvRole::Spatial3x3, (1, 1) => ConvRole::Pointwise1x1, _ => ConvRole::Other, } };);
 
 fn classify_stage(subsystem: Subsystem, seg: &str, is_src: bool) -> PyramidStage {
     match subsystem {
@@ -565,22 +448,9 @@ fn classify_role(subsystem: Subsystem, prefix: &str, shape: [usize; 4], is_src: 
     }
 }
 
-fn first_seg<'a>(prefix: &'a str, head: &str) -> &'a str {
-    prefix.strip_prefix(head).unwrap_or(prefix).split('.').next().unwrap_or("")
-}
-
-fn src_stage_order(subsystem: Subsystem, prefix: &str) -> u8 {
-    let pos = |list: &[&str], seg: &str| list.iter().position(|&s| s == seg).unwrap_or(list.len()) as u8;
-    match subsystem {
-        Subsystem::Backbone => pos(
-            &["stem", "down2", "stage2", "down3", "stage3", "down4", "stage4", "down5", "stage5", "sppf"],
-            first_seg(prefix, "backbone."),
-        ),
-        Subsystem::Neck => {
-            pos(&["td4", "p2_proj", "out3", "down3", "out4", "down4", "out5"], first_seg(prefix, "neck."))
-        }
-        Subsystem::Head => 0,
-    }
+crate::short_fns! {
+    fn first_seg<'a>(prefix: &'a str, head: &str) -> &'a str => prefix.strip_prefix(head).unwrap_or(prefix).split('.').next().unwrap_or("");
+    fn src_stage_order(subsystem: Subsystem, prefix: &str) -> u8 => { let pos = |list: &[&str], seg: &str| list.iter().position(|&s| s == seg).unwrap_or(list.len()) as u8; match subsystem { Subsystem::Backbone => pos( &["stem", "down2", "stage2", "down3", "stage3", "down4", "stage4", "down5", "stage5", "sppf"], first_seg(prefix, "backbone."), ), Subsystem::Neck => { pos(&["td4", "p2_proj", "out3", "down3", "out4", "down4", "out5"], first_seg(prefix, "neck.")) } Subsystem::Head => 0, } };
 }
 
 fn discover_source_convs(

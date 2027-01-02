@@ -9,12 +9,7 @@ use rayon::prelude::*;
 /// The grey FOLO (and YOLO) pads with.
 pub const PAD_VALUE: u8 = 114;
 
-#[inline]
-fn fill_3<T: Copy>(r: &mut [T], g: &mut [T], b: &mut [T], val: T) {
-    r.fill(val);
-    g.fill(val);
-    b.fill(val);
-}
+crate::short_fns!(#[inline] fn fill_3<T: Copy>(r: &mut [T], g: &mut [T], b: &mut [T], val: T) => { r.fill(val); g.fill(val); b.fill(val); };);
 
 crate::data_structs! {
     /// How [`letterbox`] fits an image into the target.
@@ -61,21 +56,9 @@ impl Letterbox {
         }
     }
 
-    /// The identity geometry for an image that is already `width x height`.
-    pub fn identity(width: u32, height: u32) -> Self {
-        Letterbox {
-            orig: [width, height],
-            resized: [width, height],
-            out: [width, height],
-            ratio: [1.0, 1.0],
-            pad: [0.0, 0.0],
-        }
-    }
-
-    /// Validates public [`Letterbox`] geometry fields and returns `(left, top, rw, rh)` inside `(ow, oh)`.
-    fn checked_window_for(&self, img: &Image) -> (usize, usize, usize, usize) {
-        assert_eq!([img.width, img.height], self.orig, "letterbox geometry computed for another size");
-        self.checked_window()
+    crate::short_fns! {
+        pub fn identity(width: u32, height: u32) -> Self => { Letterbox { orig: [width, height], resized: [width, height], out: [width, height], ratio: [1.0, 1.0], pad: [0.0, 0.0], } } => "The identity geometry for an image that is already `width x height`.";
+        fn checked_window_for(&self, img: &Image) -> (usize, usize, usize, usize) => { assert_eq!([img.width, img.height], self.orig, "letterbox geometry computed for another size"); self.checked_window() } => "Validates public [`Letterbox`] geometry fields and returns `(left, top, rw, rh)` inside `(ow, oh)`.";
     }
 
     /// `(left, top, width, height)` of the resized image. Panics when the public fields place it outside the output.
@@ -230,24 +213,7 @@ impl Letterbox {
         });
     }
 
-    /// [`Letterbox::apply`] straight into a [`PlanarDst`] (`u8` or `f32 / 255.0`), with no intermediate HWC image.
-    pub(crate) fn apply_planar_dst(&self, img: &Image, pad_value: u8, dst: &mut PlanarDst<'_>) {
-        match dst {
-            PlanarDst::U8 { r, g, b } => {
-                self.apply_planar_channels(img, pad_value, r, g, b, RowResizer::row_planar_u8);
-            }
-            PlanarDst::F32Div255 { r, g, b } => {
-                self.apply_planar_channels(
-                    img,
-                    pad_value as f32 / 255.0,
-                    r,
-                    g,
-                    b,
-                    RowResizer::row_planar_f32_div255,
-                );
-            }
-        }
-    }
+    crate::short_fns!(pub(crate) fn apply_planar_dst(&self, img: &Image, pad_value: u8, dst: &mut PlanarDst<'_>) => { match dst { PlanarDst::U8 { r, g, b } => { self.apply_planar_channels(img, pad_value, r, g, b, RowResizer::row_planar_u8); } PlanarDst::F32Div255 { r, g, b } => { self.apply_planar_channels( img, pad_value as f32 / 255.0, r, g, b, RowResizer::row_planar_f32_div255, ); } } } => "[`Letterbox::apply`] straight into a [`PlanarDst`] (`u8` or `f32 / 255.0`), with no intermediate HWC image.";);
 
     /// [`Letterbox::apply`] straight into packed `[out_h, out_w]` `u32` words `[R, G, B, 0]` (`u32::from_le_bytes([r,
     /// g, b, 0])`), with no intermediate image and 3× less write traffic than [`Letterbox::apply_planar_f32`] —
@@ -285,58 +251,18 @@ impl Letterbox {
         }
     }
 
-    /// Maps original pixel corners `[x1, y1, x2, y2]` to output pixels.
-    pub fn map_xyxy(&self, [x1, y1, x2, y2]: [f32; 4]) -> [f32; 4] {
-        let ([rx, ry], [px, py]) = (self.ratio, self.pad);
-        [x1 * rx + px, y1 * ry + py, x2 * rx + px, y2 * ry + py]
-    }
-
-    /// Maps output pixel corners (e.g. predictions) back to original pixels, clipped to the original image.
-    pub fn unmap_xyxy(&self, xyxy: [f32; 4]) -> [f32; 4] {
-        unmap_xyxy(self.orig, self.ratio, self.pad, xyxy)
-    }
-
-    /// Maps a normalised box of the original image to a normalised box of the output.
-    pub fn map_box(&self, b: &BBox) -> BBox {
-        let p = self.map_xyxy(b.pixel_xyxy(self.orig[0], self.orig[1]));
-        BBox::from_pixel_xyxy(b.class, p, self.out[0], self.out[1])
-    }
-
-    /// Maps a normalised box of the output back to a normalised box of the original image (clipped).
-    pub fn unmap_box(&self, b: &BBox) -> BBox {
-        let p = self.unmap_xyxy(b.pixel_xyxy(self.out[0], self.out[1]));
-        BBox::from_pixel_xyxy(b.class, p, self.orig[0], self.orig[1])
+    crate::short_fns! {
+        pub fn map_xyxy(&self, [x1, y1, x2, y2]: [f32; 4]) -> [f32; 4] => { let ([rx, ry], [px, py]) = (self.ratio, self.pad); [x1 * rx + px, y1 * ry + py, x2 * rx + px, y2 * ry + py] } => "Maps original pixel corners `[x1, y1, x2, y2]` to output pixels.";
+        pub fn unmap_xyxy(&self, xyxy: [f32; 4]) -> [f32; 4] => unmap_xyxy(self.orig, self.ratio, self.pad, xyxy) => "Maps output pixel corners (e.g. predictions) back to original pixels, clipped to the original image.";
+        pub fn map_box(&self, b: &BBox) -> BBox => { let p = self.map_xyxy(b.pixel_xyxy(self.orig[0], self.orig[1])); BBox::from_pixel_xyxy(b.class, p, self.out[0], self.out[1]) } => "Maps a normalised box of the original image to a normalised box of the output.";
+        pub fn unmap_box(&self, b: &BBox) -> BBox => { let p = self.unmap_xyxy(b.pixel_xyxy(self.out[0], self.out[1])); BBox::from_pixel_xyxy(b.class, p, self.orig[0], self.orig[1]) } => "Maps a normalised box of the output back to a normalised box of the original image (clipped).";
     }
 }
 
-/// Maps output pixel corners back to original pixels, clipped to `orig`.
-#[inline]
-pub(crate) fn unmap_xyxy(orig: [u32; 2], r: [f32; 2], p: [f32; 2], b: [f32; 4]) -> [f32; 4] {
-    let (w, h) = (orig[0] as f32, orig[1] as f32);
-    [
-        ((b[0] - p[0]) / r[0]).clamp(0.0, w),
-        ((b[1] - p[1]) / r[1]).clamp(0.0, h),
-        ((b[2] - p[0]) / r[0]).clamp(0.0, w),
-        ((b[3] - p[1]) / r[1]).clamp(0.0, h),
-    ]
-}
-
-/// Letterboxes an image into `target_w x target_h`.
-pub fn letterbox(img: &Image, target_w: u32, target_h: u32, opts: &LetterboxOptions) -> (Image, Letterbox) {
-    let lb = Letterbox::compute(img.width, img.height, target_w, target_h, opts);
-    (lb.apply(img, opts.pad_value), lb)
-}
-
-/// Letterboxes a sample, remapping its boxes.
-pub fn letterbox_sample(
-    s: &Sample,
-    target_w: u32,
-    target_h: u32,
-    opts: &LetterboxOptions,
-) -> (Sample, Letterbox) {
-    let (image, lb) = letterbox(&s.image, target_w, target_h, opts);
-    let boxes = s.boxes.iter().map(|b| lb.map_box(b)).collect();
-    (Sample { image, boxes, weights: s.weights.clone() }, lb)
+crate::short_fns! {
+    #[inline] pub(crate) fn unmap_xyxy(orig: [u32; 2], r: [f32; 2], p: [f32; 2], b: [f32; 4]) -> [f32; 4] => { let (w, h) = (orig[0] as f32, orig[1] as f32); [ ((b[0] - p[0]) / r[0]).clamp(0.0, w), ((b[1] - p[1]) / r[1]).clamp(0.0, h), ((b[2] - p[0]) / r[0]).clamp(0.0, w), ((b[3] - p[1]) / r[1]).clamp(0.0, h), ] } => "Maps output pixel corners back to original pixels, clipped to `orig`.";
+    pub fn letterbox(img: &Image, target_w: u32, target_h: u32, opts: &LetterboxOptions) -> (Image, Letterbox) => { let lb = Letterbox::compute(img.width, img.height, target_w, target_h, opts); (lb.apply(img, opts.pad_value), lb) } => "Letterboxes an image into `target_w x target_h`.";
+    pub fn letterbox_sample( s: &Sample, target_w: u32, target_h: u32, opts: &LetterboxOptions, ) -> (Sample, Letterbox) => { let (image, lb) = letterbox(&s.image, target_w, target_h, opts); let boxes = s.boxes.iter().map(|b| lb.map_box(b)).collect(); (Sample { image, boxes, weights: s.weights.clone() }, lb) } => "Letterboxes a sample, remapping its boxes.";
 }
 
 #[cfg(test)]
@@ -344,19 +270,9 @@ mod tests {
     use super::*;
     use crate::test_util::assert_f32_bits_eq;
 
-    fn pat(w: u32, h: u32) -> Image {
-        crate::test_util::pattern_img(w, h, |i| (i.wrapping_mul(2654435761) >> 7) as u8)
-    }
-
-    fn planar_reference(canvas: &Image, scale: f32) -> Vec<f32> {
-        let plane = canvas.data.len() / 3;
-        let mut v = vec![0f32; 3 * plane];
-        for (i, p) in canvas.data.as_chunks::<3>().0.iter().enumerate() {
-            for c in 0..3 {
-                v[c * plane + i] = p[c] as f32 * scale;
-            }
-        }
-        v
+    crate::short_fns! {
+        fn pat(w: u32, h: u32) -> Image => crate::test_util::pattern_img(w, h, |i| (i.wrapping_mul(2654435761) >> 7) as u8);
+        fn planar_reference(canvas: &Image, scale: f32) -> Vec<f32> => { let plane = canvas.data.len() / 3; let mut v = vec![0f32; 3 * plane]; for (i, p) in canvas.data.as_chunks::<3>().0.iter().enumerate() { for c in 0..3 { v[c * plane + i] = p[c] as f32 * scale; } } v };
     }
 
     #[test]
@@ -549,12 +465,5 @@ mod tests {
         }
     }
 
-    #[test]
-    #[should_panic(expected = "apply_selected_rows: row index out of resized height")]
-    fn apply_selected_rows_panics_on_out_of_bounds_row_even_with_zero_width() {
-        let img = pat(16, 16);
-        let lb =
-            Letterbox { orig: [16, 16], resized: [0, 8], out: [16, 16], ratio: [1.0, 0.5], pad: [0.0, 0.0] };
-        let _ = lb.apply_selected_rows(&img, &[8]);
-    }
+    crate::short_fns!(#[test] #[should_panic(expected = "apply_selected_rows: row index out of resized height")] fn apply_selected_rows_panics_on_out_of_bounds_row_even_with_zero_width() => { let img = pat(16, 16); let lb = Letterbox { orig: [16, 16], resized: [0, 8], out: [16, 16], ratio: [1.0, 0.5], pad: [0.0, 0.0] }; let _ = lb.apply_selected_rows(&img, &[8]); };);
 }

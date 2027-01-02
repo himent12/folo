@@ -19,62 +19,16 @@ pub(crate) enum PlanarDst<'a> {
     F32Div255 { r: &'a mut [f32], g: &'a mut [f32], b: &'a mut [f32] },
 }
 
-#[inline]
-pub(crate) fn split_planes<T>(buf: &mut [T], plane: usize) -> (&mut [T], &mut [T], &mut [T]) {
-    assert_eq!(buf.len(), plane.checked_mul(3).expect("plane size overflow"));
-    let (r, rest) = buf.split_at_mut(plane);
-    let (g, b) = rest.split_at_mut(plane);
-    (r, g, b)
-}
+crate::short_fns!(#[inline] pub(crate) fn split_planes<T>(buf: &mut [T], plane: usize) -> (&mut [T], &mut [T], &mut [T]) => { assert_eq!(buf.len(), plane.checked_mul(3).expect("plane size overflow")); let (r, rest) = buf.split_at_mut(plane); let (g, b) = rest.split_at_mut(plane); (r, g, b) };);
 
 impl<'a> PlanarDst<'a> {
-    #[inline]
-    pub(crate) fn from_u8(buf: &'a mut [u8], plane: usize) -> Self {
-        let (r, g, b) = split_planes(buf, plane);
-        PlanarDst::U8 { r, g, b }
-    }
-
-    #[inline]
-    pub(crate) fn from_f32_div255(buf: &'a mut [f32], plane: usize) -> Self {
-        let (r, g, b) = split_planes(buf, plane);
-        PlanarDst::F32Div255 { r, g, b }
-    }
-
-    /// The same planes, borrowed again.
-    pub(crate) fn reborrow(&mut self) -> PlanarDst<'_> {
-        match self {
-            PlanarDst::U8 { r, g, b } => PlanarDst::U8 { r, g, b },
-            PlanarDst::F32Div255 { r, g, b } => PlanarDst::F32Div255 { r, g, b },
-        }
-    }
-
-    /// The same planes with red and blue exchanged.
-    pub(crate) fn swapped(&mut self) -> PlanarDst<'_> {
-        match self {
-            PlanarDst::U8 { r, g, b } => PlanarDst::U8 { r: b, g, b: r },
-            PlanarDst::F32Div255 { r, g, b } => PlanarDst::F32Div255 { r: b, g, b: r },
-        }
-    }
-
-    #[inline]
-    pub(crate) fn row_slices(&mut self, y: usize, width: usize) -> PlanarRow<'_> {
-        let rng = y * width..(y + 1) * width;
-        match self {
-            PlanarDst::U8 { r, g, b } => {
-                PlanarRow::U8 { r: &mut r[rng.clone()], g: &mut g[rng.clone()], b: &mut b[rng] }
-            }
-            PlanarDst::F32Div255 { r, g, b } => {
-                PlanarRow::F32Div255 { r: &mut r[rng.clone()], g: &mut g[rng.clone()], b: &mut b[rng] }
-            }
-        }
-    }
-
-    #[inline]
-    pub(crate) fn rows(&self, width: usize) -> usize {
-        match self {
-            PlanarDst::U8 { r, .. } => r.len() / width,
-            PlanarDst::F32Div255 { r, .. } => r.len() / width,
-        }
+    crate::short_fns! {
+        #[inline] pub(crate) fn from_u8(buf: &'a mut [u8], plane: usize) -> Self => { let (r, g, b) = split_planes(buf, plane); PlanarDst::U8 { r, g, b } };
+        #[inline] pub(crate) fn from_f32_div255(buf: &'a mut [f32], plane: usize) -> Self => { let (r, g, b) = split_planes(buf, plane); PlanarDst::F32Div255 { r, g, b } };
+        pub(crate) fn reborrow(&mut self) -> PlanarDst<'_> => { match self { PlanarDst::U8 { r, g, b } => PlanarDst::U8 { r, g, b }, PlanarDst::F32Div255 { r, g, b } => PlanarDst::F32Div255 { r, g, b }, } } => "The same planes, borrowed again.";
+        pub(crate) fn swapped(&mut self) -> PlanarDst<'_> => { match self { PlanarDst::U8 { r, g, b } => PlanarDst::U8 { r: b, g, b: r }, PlanarDst::F32Div255 { r, g, b } => PlanarDst::F32Div255 { r: b, g, b: r }, } } => "The same planes with red and blue exchanged.";
+        #[inline] pub(crate) fn row_slices(&mut self, y: usize, width: usize) -> PlanarRow<'_> => { let rng = y * width..(y + 1) * width; match self { PlanarDst::U8 { r, g, b } => { PlanarRow::U8 { r: &mut r[rng.clone()], g: &mut g[rng.clone()], b: &mut b[rng] } } PlanarDst::F32Div255 { r, g, b } => { PlanarRow::F32Div255 { r: &mut r[rng.clone()], g: &mut g[rng.clone()], b: &mut b[rng] } } } };
+        #[inline] pub(crate) fn rows(&self, width: usize) -> usize => { match self { PlanarDst::U8 { r, .. } => r.len() / width, PlanarDst::F32Div255 { r, .. } => r.len() / width, } };
     }
 }
 
@@ -85,85 +39,17 @@ pub(crate) enum PlanarRow<'a> {
 }
 
 impl PlanarRow<'_> {
-    #[inline]
-    pub(crate) fn assert_len(&self, w: usize) {
-        match self {
-            PlanarRow::U8 { r, g, b } => assert!(r.len() == w && g.len() == w && b.len() == w),
-            PlanarRow::F32Div255 { r, g, b } => assert!(r.len() == w && g.len() == w && b.len() == w),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn slice_mut(&mut self, rng: std::ops::Range<usize>) -> PlanarRow<'_> {
-        match self {
-            PlanarRow::U8 { r, g, b } => {
-                PlanarRow::U8 { r: &mut r[rng.clone()], g: &mut g[rng.clone()], b: &mut b[rng] }
-            }
-            PlanarRow::F32Div255 { r, g, b } => {
-                PlanarRow::F32Div255 { r: &mut r[rng.clone()], g: &mut g[rng.clone()], b: &mut b[rng] }
-            }
-        }
-    }
-
-    /// Fills columns `[lo .. hi)` with one RGB colour (`u8` or `v as f32 / 255.0`).
-    #[inline]
-    pub(crate) fn fill_range(&mut self, lo: usize, hi: usize, rgb: [u8; 3]) {
-        if lo >= hi {
-            return;
-        }
-        match self {
-            PlanarRow::U8 { r, g, b } => {
-                r[lo..hi].fill(rgb[0]);
-                g[lo..hi].fill(rgb[1]);
-                b[lo..hi].fill(rgb[2]);
-            }
-            PlanarRow::F32Div255 { r, g, b } => {
-                r[lo..hi].fill(DIV255_LUT[rgb[0] as usize]);
-                g[lo..hi].fill(DIV255_LUT[rgb[1] as usize]);
-                b[lo..hi].fill(DIV255_LUT[rgb[2] as usize]);
-            }
-        }
+    crate::short_fns! {
+        #[inline] pub(crate) fn assert_len(&self, w: usize) => { match self { PlanarRow::U8 { r, g, b } => assert!(r.len() == w && g.len() == w && b.len() == w), PlanarRow::F32Div255 { r, g, b } => assert!(r.len() == w && g.len() == w && b.len() == w), } };
+        #[inline] pub(crate) fn slice_mut(&mut self, rng: std::ops::Range<usize>) -> PlanarRow<'_> => { match self { PlanarRow::U8 { r, g, b } => { PlanarRow::U8 { r: &mut r[rng.clone()], g: &mut g[rng.clone()], b: &mut b[rng] } } PlanarRow::F32Div255 { r, g, b } => { PlanarRow::F32Div255 { r: &mut r[rng.clone()], g: &mut g[rng.clone()], b: &mut b[rng] } } } };
+        #[inline] pub(crate) fn fill_range(&mut self, lo: usize, hi: usize, rgb: [u8; 3]) => { if lo >= hi { return; } match self { PlanarRow::U8 { r, g, b } => { r[lo..hi].fill(rgb[0]); g[lo..hi].fill(rgb[1]); b[lo..hi].fill(rgb[2]); } PlanarRow::F32Div255 { r, g, b } => { r[lo..hi].fill(DIV255_LUT[rgb[0] as usize]); g[lo..hi].fill(DIV255_LUT[rgb[1] as usize]); b[lo..hi].fill(DIV255_LUT[rgb[2] as usize]); } } } => "Fills columns `[lo .. hi)` with one RGB colour (`u8` or `v as f32 / 255.0`).";
     }
 }
 
-/// Bytes of a `width x height` RGB image.
-///
-/// # Panics
-/// If they overflow the address space.
-#[inline]
-pub(crate) fn rgb_len(width: usize, height: usize) -> usize {
-    width.checked_mul(height).and_then(|n| n.checked_mul(3)).expect("image dimensions overflow")
-}
-
-/// Verifies `img.data` holds at least `img.width * img.height * 3` bytes.
-#[inline]
-pub(crate) fn assert_image_data(img: &crate::image::Image) {
-    let need = rgb_len(img.width as usize, img.height as usize);
-    assert!(
-        img.data.len() >= need,
-        "image buffer has {} bytes, expected at least {}x{}x3 ({need})",
-        img.data.len(),
-        img.width,
-        img.height
-    );
-}
-
-fn par_band_chunks<T: Send>(
-    r: &mut [T],
-    g: &mut [T],
-    b: &mut [T],
-    width: usize,
-    bytes_per_px: usize,
-    f: impl Fn(usize, &mut [T], &mut [T], &mut [T]) + Sync,
-) {
-    use rayon::prelude::*;
-    let rows_per_band = (64 * 1024 / (bytes_per_px * width)).max(1);
-    let n = rows_per_band * width;
-    r.par_chunks_mut(n)
-        .zip(g.par_chunks_mut(n))
-        .zip(b.par_chunks_mut(n))
-        .enumerate()
-        .for_each(|(t, ((r, g), b))| f(t * rows_per_band, r, g, b));
+crate::short_fns! {
+    #[inline] pub(crate) fn rgb_len(width: usize, height: usize) -> usize => width.checked_mul(height).and_then(|n| n.checked_mul(3)).expect("image dimensions overflow") => "Bytes of a `width x height` RGB image.\n\n# Panics\nIf they overflow the address space.";
+    #[inline] pub(crate) fn assert_image_data(img: &crate::image::Image) => { let need = rgb_len(img.width as usize, img.height as usize); assert!( img.data.len() >= need, "image buffer has {} bytes, expected at least {}x{}x3 ({need})", img.data.len(), img.width, img.height ); } => "Verifies `img.data` holds at least `img.width * img.height * 3` bytes.";
+    fn par_band_chunks<T: Send>( r: &mut [T], g: &mut [T], b: &mut [T], width: usize, bytes_per_px: usize, f: impl Fn(usize, &mut [T], &mut [T], &mut [T]) + Sync, ) => { use rayon::prelude::*; let rows_per_band = (64 * 1024 / (bytes_per_px * width)).max(1); let n = rows_per_band * width; r.par_chunks_mut(n) .zip(g.par_chunks_mut(n)) .zip(b.par_chunks_mut(n)) .enumerate() .for_each(|(t, ((r, g), b))| f(t * rows_per_band, r, g, b)); };
 }
 
 /// Splits a [`PlanarDst`] into row bands (parallel with rayon when worthwhile and not in `par::serial`).
@@ -208,17 +94,9 @@ mod x86 {
     pub(crate) const INV255_HI: f32 = f32::from_bits(0x3b80_8080);
     pub(crate) const INV255_LO: f32 = (1.0f64 / (255.0f64 * 16_777_216.0f64)) as f32;
 
-    #[inline]
-    pub(crate) fn has_avx2() -> bool {
-        static AVX2: OnceLock<bool> = OnceLock::new();
-        *AVX2.get_or_init(|| std::is_x86_feature_detected!("avx2"))
-    }
-
-    #[inline]
-    pub(crate) fn has_avx2_fma() -> bool {
-        static AVX2_FMA: OnceLock<bool> = OnceLock::new();
-        *AVX2_FMA
-            .get_or_init(|| std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma"))
+    crate::short_fns! {
+        #[inline] pub(crate) fn has_avx2() -> bool => { static AVX2: OnceLock<bool> = OnceLock::new(); *AVX2.get_or_init(|| std::is_x86_feature_detected!("avx2")) };
+        #[inline] pub(crate) fn has_avx2_fma() -> bool => { static AVX2_FMA: OnceLock<bool> = OnceLock::new(); *AVX2_FMA .get_or_init(|| std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")) };
     }
 
     #[target_feature(enable = "avx2")]

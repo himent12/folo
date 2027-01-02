@@ -15,23 +15,9 @@ use crate::model::FoloOmniModel;
 use crate::train::trainer::{BestWeights, OmniTrainer, restore_model_from_cpu_snapshot, snapshot_model_cpu};
 
 impl OmniTrainer {
-    /// True if this trainer currently holds verified best-epoch weights matching `self.best.epoch > 0`.
-    pub fn has_best_weights(&self) -> bool {
-        self.best.epoch > 0 && !matches!(self.best_weights, BestWeights::None)
-    }
-
-    /// Path to `run_dir/weights/best.folo` iff verified best-epoch weights are materialized there.
-    pub fn materialized_best_path(&self) -> Option<&Path> {
-        let dir = self.run_dir.as_ref()?;
-        if self.best.epoch <= 0 {
-            return None;
-        }
-        match &self.best_weights {
-            BestWeights::DiskFile { path, is_staging: false } => {
-                same_existing_file(path, &dir.join("weights").join("best.folo")).then_some(path.as_path())
-            }
-            _ => None,
-        }
+    crate::short_fns! {
+        pub fn has_best_weights(&self) -> bool => self.best.epoch > 0 && !matches!(self.best_weights, BestWeights::None) => "True if this trainer currently holds verified best-epoch weights matching `self.best.epoch > 0`.";
+        pub fn materialized_best_path(&self) -> Option<&Path> => { let dir = self.run_dir.as_ref()?; if self.best.epoch <= 0 { return None; } match &self.best_weights { BestWeights::DiskFile { path, is_staging: false } => { same_existing_file(path, &dir.join("weights").join("best.folo")).then_some(path.as_path()) } _ => None, } } => "Path to `run_dir/weights/best.folo` iff verified best-epoch weights are materialized there.";
     }
 
     /// Atomically publish any deferred pre-resume best weights into `run_dir/weights/best.folo`.
@@ -210,102 +196,26 @@ impl OmniTrainer {
     }
 }
 
-struct Hasher128 {
-    h1: u64,
-    h2: u64,
-    len: u64,
+crate::pub_structs! {
+    struct Hasher128 { h1: u64, h2: u64, len: u64, }
 }
 
 impl Hasher128 {
-    fn new() -> Self {
-        Self { h1: 0xcbf2_9ce4_8422_2325, h2: 0x8422_2325_cbf2_9ce4, len: 0 }
-    }
-
-    fn mix(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.h1 = (self.h1 ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
-            self.h2 = (self.h2.rotate_left(7) ^ u64::from(b)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        }
-    }
-
-    fn update(&mut self, bytes: &[u8]) {
-        self.len = self.len.wrapping_add(bytes.len() as u64);
-        self.mix(bytes);
-    }
-
-    fn finish(mut self) -> String {
-        let len_bytes = self.len.to_le_bytes();
-        self.mix(&len_bytes);
-        format!("{:016x}{:016x}", self.h1, self.h2)
+    crate::short_fns! {
+        fn new() -> Self => { Self { h1: 0xcbf2_9ce4_8422_2325, h2: 0x8422_2325_cbf2_9ce4, len: 0 } };
+        fn mix(&mut self, bytes: &[u8]) => { for &b in bytes { self.h1 = (self.h1 ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3); self.h2 = (self.h2.rotate_left(7) ^ u64::from(b)).wrapping_mul(0x9e37_79b9_7f4a_7c15); } };
+        fn update(&mut self, bytes: &[u8]) => { self.len = self.len.wrapping_add(bytes.len() as u64); self.mix(bytes); };
+        fn finish(mut self) -> String => { let len_bytes = self.len.to_le_bytes(); self.mix(&len_bytes); format!("{:016x}{:016x}", self.h1, self.h2) };
     }
 }
 
-/// Compute a deterministic 128-bit hex content digest over `bytes`.
-pub(crate) fn hash_bytes_128(bytes: &[u8]) -> String {
-    let mut h = Hasher128::new();
-    h.update(bytes);
-    h.finish()
-}
-
-/// Compute a deterministic 128-bit hex content digest over `path` by streaming in 64 KiB chunks.
-pub(crate) fn hash_file_128(path: &Path) -> Result<String> {
-    use std::io::Read;
-    let mut f = std::fs::File::open(path)?;
-    let mut h = Hasher128::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
-    }
-    Ok(h.finish())
-}
-
-fn validate_best_candidate(
-    path: &Path,
-    expected_cfg: &OmniModelConfig,
-    expected_hash: Option<&str>,
-) -> Option<(FoloOmniModel, String)> {
-    if !path.is_file() {
-        return None;
-    }
-    let bytes = std::fs::read(path).ok()?;
-    let actual_hash = hash_bytes_128(&bytes);
-    if expected_hash.is_some_and(|want| actual_hash != want) {
-        return None;
-    }
-    let (model, meta) = load_omni_weights_from_bytes(bytes).ok()?;
-    meta.model.same_architecture(expected_cfg).then_some((model, actual_hash))
-}
-
-fn same_existing_file(a: &Path, b: &Path) -> bool {
-    std::fs::canonicalize(a).ok().zip(std::fs::canonicalize(b).ok()).is_some_and(|(ca, cb)| ca == cb)
-}
-
-fn normalize_dir(p: &Path) -> &Path {
-    if p.as_os_str().is_empty() { Path::new(".") } else { p }
-}
-
-fn same_dir_path(a: &Path, b: &Path) -> bool {
-    same_existing_file(normalize_dir(a), normalize_dir(b))
-}
-
-fn same_parent_dir(a: &Path, b: &Path) -> bool {
-    a.parent().zip(b.parent()).is_some_and(|(pa, pb)| same_dir_path(pa, pb))
-}
-
-fn atomic_copy_file(src: &Path, dst: &Path) -> Result<()> {
-    let parent = dst
-        .parent()
-        .ok_or_else(|| OmniError::Invalid(format!("destination path has no parent: {}", dst.display())))?;
-    std::fs::create_dir_all(parent)?;
-    let tmp = folo_nn::io::temp_path(parent)?;
-    let copy_res = std::fs::copy(src, &tmp).and_then(|_| folo_nn::io::rename_over(&tmp, dst));
-    if let Err(err) = copy_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err.into());
-    }
-    Ok(())
+crate::short_fns! {
+    pub(crate) fn hash_bytes_128(bytes: &[u8]) -> String => { let mut h = Hasher128::new(); h.update(bytes); h.finish() } => "Compute a deterministic 128-bit hex content digest over `bytes`.";
+    pub(crate) fn hash_file_128(path: &Path) -> Result<String> => { use std::io::Read; let mut f = std::fs::File::open(path)?; let mut h = Hasher128::new(); let mut buf = [0u8; 64 * 1024]; loop { let n = f.read(&mut buf)?; if n == 0 { break; } h.update(&buf[..n]); } Ok(h.finish()) } => "Compute a deterministic 128-bit hex content digest over `path` by streaming in 64 KiB chunks.";
+    fn validate_best_candidate( path: &Path, expected_cfg: &OmniModelConfig, expected_hash: Option<&str>, ) -> Option<(FoloOmniModel, String)> => { if !path.is_file() { return None; } let bytes = std::fs::read(path).ok()?; let actual_hash = hash_bytes_128(&bytes); if expected_hash.is_some_and(|want| actual_hash != want) { return None; } let (model, meta) = load_omni_weights_from_bytes(bytes).ok()?; meta.model.same_architecture(expected_cfg).then_some((model, actual_hash)) };
+    fn same_existing_file(a: &Path, b: &Path) -> bool => std::fs::canonicalize(a).ok().zip(std::fs::canonicalize(b).ok()).is_some_and(|(ca, cb)| ca == cb);
+    fn normalize_dir(p: &Path) -> &Path => { if p.as_os_str().is_empty() { Path::new(".") } else { p } };
+    fn same_dir_path(a: &Path, b: &Path) -> bool => same_existing_file(normalize_dir(a), normalize_dir(b));
+    fn same_parent_dir(a: &Path, b: &Path) -> bool => a.parent().zip(b.parent()).is_some_and(|(pa, pb)| same_dir_path(pa, pb));
+    fn atomic_copy_file(src: &Path, dst: &Path) -> Result<()> => { let parent = dst .parent() .ok_or_else(|| OmniError::Invalid(format!("destination path has no parent: {}", dst.display())))?; std::fs::create_dir_all(parent)?; let tmp = folo_nn::io::temp_path(parent)?; let copy_res = std::fs::copy(src, &tmp).and_then(|_| folo_nn::io::rename_over(&tmp, dst)); if let Err(err) = copy_res { let _ = std::fs::remove_file(&tmp); return Err(err.into()); } Ok(()) };
 }

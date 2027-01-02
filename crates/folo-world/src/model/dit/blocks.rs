@@ -65,13 +65,12 @@ impl SwiGluFfn {
 
 folo_nn::impl_module_children!(SwiGluFfn => w_gate_up, w_down);
 
-/// Self-attention backend inside [`DiTBlock`]: standard [`MultiHeadAttention`] (default) or
-/// opt-in [`DiffMultiHeadAttention`] (`DiTWorldConfig::diff_attn = true`).
-pub enum DiTAttention {
-    /// Standard QK-RMSNorm multi-head self-attention.
-    Standard(MultiHeadAttention),
-    /// Differential multi-head self-attention with paired Q/K subspaces and per-head `subln`.
-    Differential(DiffMultiHeadAttention),
+crate::pub_enums! {
+    #[doc = "Self-attention backend inside [`DiTBlock`]: standard [`MultiHeadAttention`] (default) or\nopt-in [`DiffMultiHeadAttention`] (`DiTWorldConfig::diff_attn = true`)."]
+    pub enum DiTAttention {
+        Standard(MultiHeadAttention) => "Standard QK-RMSNorm multi-head self-attention.",
+        Differential(DiffMultiHeadAttention) => "Differential multi-head self-attention with paired Q/K subspaces and per-head `subln`.",
+    }
 }
 
 impl DiTAttention {
@@ -97,26 +96,9 @@ impl DiTAttention {
         }
     }
 
-    fn forward_rope2d(&self, x: &Tensor, rope2d: &RoPE2d, grid_h: usize, grid_w: usize) -> Result<Tensor> {
-        match self {
-            Self::Standard(a) => fused_ops::mha_rope2d_tokens(a, x, rope2d, grid_h, grid_w),
-            Self::Differential(a) => fused_ops::diff_attn_rope2d_tokens(a, x, rope2d, grid_h, grid_w),
-        }
-    }
-
-    fn forward_rope2d_for_residual(
-        &self,
-        x: &Tensor,
-        rope2d: &RoPE2d,
-        grid_h: usize,
-        grid_w: usize,
-    ) -> Result<(Tensor, Option<&Tensor>)> {
-        match self {
-            Self::Standard(a) => fused_ops::mha_rope2d_tokens_for_residual(a, x, rope2d, grid_h, grid_w),
-            Self::Differential(a) => {
-                fused_ops::diff_attn_rope2d_tokens_for_residual(a, x, rope2d, grid_h, grid_w)
-            }
-        }
+    crate::short_fns! {
+        fn forward_rope2d(&self, x: &Tensor, rope2d: &RoPE2d, grid_h: usize, grid_w: usize) -> Result<Tensor> => { match self { Self::Standard(a) => fused_ops::mha_rope2d_tokens(a, x, rope2d, grid_h, grid_w), Self::Differential(a) => fused_ops::diff_attn_rope2d_tokens(a, x, rope2d, grid_h, grid_w), } };
+        fn forward_rope2d_for_residual( &self, x: &Tensor, rope2d: &RoPE2d, grid_h: usize, grid_w: usize, ) -> Result<(Tensor, Option<&Tensor>)> => { match self { Self::Standard(a) => fused_ops::mha_rope2d_tokens_for_residual(a, x, rope2d, grid_h, grid_w), Self::Differential(a) => { fused_ops::diff_attn_rope2d_tokens_for_residual(a, x, rope2d, grid_h, grid_w) } } };
     }
 }
 
@@ -160,18 +142,7 @@ fn new_dit_mhc(streams: usize, embed_dim: usize, rng: &mut Rng) -> Result<Manifo
 }
 
 impl DiTBlock {
-    /// Construct a standard single-stream [`DiTBlock`] with embedding width `embed_dim`,
-    /// conditioning width `cond_dim`, `num_heads` attention heads, and SwiGLU hidden width
-    /// `ffn_hidden_dim`.
-    pub fn new(
-        embed_dim: usize,
-        cond_dim: usize,
-        num_heads: usize,
-        ffn_hidden_dim: usize,
-        rng: &mut Rng,
-    ) -> Result<Self> {
-        Self::new_configured(embed_dim, cond_dim, num_heads, ffn_hidden_dim, false, 0, 0, rng)
-    }
+    crate::short_fns!(pub fn new( embed_dim: usize, cond_dim: usize, num_heads: usize, ffn_hidden_dim: usize, rng: &mut Rng, ) -> Result<Self> => Self::new_configured(embed_dim, cond_dim, num_heads, ffn_hidden_dim, false, 0, 0, rng) => "Construct a standard single-stream [`DiTBlock`] with embedding width `embed_dim`,\nconditioning width `cond_dim`, `num_heads` attention heads, and SwiGLU hidden width\n`ffn_hidden_dim`.";);
 
     /// Construct a [`DiTBlock`] with optional Differential Attention (`diff_attn`), optional
     /// multi-stream [`ManifoldHyperConnect`] (`mhc_streams = 0` or `2..=8`), and 0-based
@@ -232,48 +203,11 @@ impl DiTBlock {
         self.forward_projected(x, self.adaln.forward(cond)?, rope2d, grid_h, grid_w)
     }
 
-    /// Run one multi-stream mHC DiT block on `streams: [B, S, grid_h * grid_w, D]` conditioned on
-    /// `cond: [B, cond_dim]` with 2-D rotary embeddings `rope2d`.
-    pub fn forward_streams(
-        &self,
-        streams: &Tensor,
-        cond: &Tensor,
-        rope2d: &RoPE2d,
-        grid_h: usize,
-        grid_w: usize,
-    ) -> Result<Tensor> {
-        validate_batch_cond(streams, cond, 4, "DiTBlock::forward_streams")?;
-        self.forward_streams_projected(streams, self.adaln.forward(cond)?, rope2d, grid_h, grid_w)
-    }
-
-    fn attn_branch(
-        &self,
-        x: &Tensor,
-        m: &folo_nn::AdaLNZeroMod,
-        rope2d: &RoPE2d,
-        grid_h: usize,
-        grid_w: usize,
-    ) -> Result<Tensor> {
-        let mut h = self.norm1.forward_adaln(x, Some(&m.scale_msa), Some(&m.shift_msa))?;
-        h = self.attn.forward_rope2d(&h, rope2d, grid_h, grid_w)?;
-        Ok(AdaLNZero::gate(&h, &m.gate_msa)?)
-    }
-
-    fn ffn_branch(&self, x: &Tensor, m: &folo_nn::AdaLNZeroMod) -> Result<Tensor> {
-        let mut h = self.norm2.forward_adaln(x, Some(&m.scale_mlp), Some(&m.shift_mlp))?;
-        h = self.ffn.forward(&h)?;
-        Ok(AdaLNZero::gate(&h, &m.gate_mlp)?)
-    }
-
-    pub(super) fn forward_projected(
-        &self,
-        x: &Tensor,
-        m: folo_nn::AdaLNZeroMod,
-        rope2d: &RoPE2d,
-        grid_h: usize,
-        grid_w: usize,
-    ) -> Result<Tensor> {
-        self.forward_projected_owned(x.clone(), m, rope2d, grid_h, grid_w)
+    crate::short_fns! {
+        pub fn forward_streams( &self, streams: &Tensor, cond: &Tensor, rope2d: &RoPE2d, grid_h: usize, grid_w: usize, ) -> Result<Tensor> => { validate_batch_cond(streams, cond, 4, "DiTBlock::forward_streams")?; self.forward_streams_projected(streams, self.adaln.forward(cond)?, rope2d, grid_h, grid_w) } => "Run one multi-stream mHC DiT block on `streams: [B, S, grid_h * grid_w, D]` conditioned on\n`cond: [B, cond_dim]` with 2-D rotary embeddings `rope2d`.";
+        fn attn_branch( &self, x: &Tensor, m: &folo_nn::AdaLNZeroMod, rope2d: &RoPE2d, grid_h: usize, grid_w: usize, ) -> Result<Tensor> => { let mut h = self.norm1.forward_adaln(x, Some(&m.scale_msa), Some(&m.shift_msa))?; h = self.attn.forward_rope2d(&h, rope2d, grid_h, grid_w)?; Ok(AdaLNZero::gate(&h, &m.gate_msa)?) };
+        fn ffn_branch(&self, x: &Tensor, m: &folo_nn::AdaLNZeroMod) -> Result<Tensor> => { let mut h = self.norm2.forward_adaln(x, Some(&m.scale_mlp), Some(&m.shift_mlp))?; h = self.ffn.forward(&h)?; Ok(AdaLNZero::gate(&h, &m.gate_mlp)?) };
+        pub(super) fn forward_projected( &self, x: &Tensor, m: folo_nn::AdaLNZeroMod, rope2d: &RoPE2d, grid_h: usize, grid_w: usize, ) -> Result<Tensor> => self.forward_projected_owned(x.clone(), m, rope2d, grid_h, grid_w);
     }
 
     pub(super) fn forward_projected_owned(
@@ -355,16 +289,7 @@ impl DiTBlock {
         }
     }
 
-    pub(super) fn forward_streams_projected(
-        &self,
-        streams: &Tensor,
-        m: folo_nn::AdaLNZeroMod,
-        rope2d: &RoPE2d,
-        grid_h: usize,
-        grid_w: usize,
-    ) -> Result<Tensor> {
-        self.forward_streams_projected_owned(streams.clone(), m, rope2d, grid_h, grid_w)
-    }
+    crate::short_fns!(pub(super) fn forward_streams_projected( &self, streams: &Tensor, m: folo_nn::AdaLNZeroMod, rope2d: &RoPE2d, grid_h: usize, grid_w: usize, ) -> Result<Tensor> => self.forward_streams_projected_owned(streams.clone(), m, rope2d, grid_h, grid_w););
 
     pub(super) fn forward_streams_projected_owned(
         &self,
@@ -448,14 +373,7 @@ impl DiTRewardDoneHead {
     }
 }
 
-fn validate_batch_cond(x: &Tensor, cond: &Tensor, rank: usize, op: &str) -> Result<()> {
-    let (shape, kind) = if rank == 3 { ("[B, N, D]", "tokens") } else { ("[B, S, N, D]", "streams") };
-    invalid_if!(x.rank() != rank, "{op}: expected {shape} {kind}, got {:?}", x.dims());
-    let bx = x.dims()[0];
-    let (bc, _) = expect_dims!(cond, dims2, "{op}: expected [B, cond_dim] cond")?;
-    invalid_if!(bx != bc, "{op}: batch mismatch ({kind} {bx}, cond {bc})");
-    Ok(())
-}
+crate::short_fns!(fn validate_batch_cond(x: &Tensor, cond: &Tensor, rank: usize, op: &str) -> Result<()> => { let (shape, kind) = if rank == 3 { ("[B, N, D]", "tokens") } else { ("[B, S, N, D]", "streams") }; invalid_if!(x.rank() != rank, "{op}: expected {shape} {kind}, got {:?}", x.dims()); let bx = x.dims()[0]; let (bc, _) = expect_dims!(cond, dims2, "{op}: expected [B, cond_dim] cond")?; invalid_if!(bx != bc, "{op}: batch mismatch ({kind} {bx}, cond {bc})"); Ok(()) };);
 
 folo_nn::impl_module_children!(DiTRewardDoneHead => fc1, reward_out, done_out);
 

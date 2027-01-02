@@ -60,20 +60,14 @@ where
     build()
 }
 
-/// Compact, object- and memory-aware RL state feature vector `[B, feature_dim]`.
-#[derive(Debug, Clone)]
-pub struct OmniRlFeatures {
-    /// Batched state feature tensor `[B, feature_dim]`.
-    pub tensor: Tensor,
+crate::pub_structs! {
+    /// Compact, object- and memory-aware RL state feature vector `[B, feature_dim]`.
+    #[derive(Debug, Clone)]
+    pub struct OmniRlFeatures { pub tensor: Tensor => "Batched state feature tensor `[B, feature_dim]`.", }
 }
 
 impl OmniRlFeatures {
-    /// Wrap a validated 2-D `[B, feature_dim]` feature tensor.
-    pub fn new(tensor: Tensor) -> Result<Self> {
-        let (b, f) = expect_dims!(tensor, dims2, "OmniRlFeatures: expected [B, feature_dim]")?;
-        ensure_omni!(b > 0 && f > 0, "OmniRlFeatures: dims must be non-zero, got [{b}, {f}]");
-        Ok(Self { tensor })
-    }
+    crate::short_fns!(pub fn new(tensor: Tensor) -> Result<Self> => { let (b, f) = expect_dims!(tensor, dims2, "OmniRlFeatures: expected [B, feature_dim]")?; ensure_omni!(b > 0 && f > 0, "OmniRlFeatures: dims must be non-zero, got [{b}, {f}]"); Ok(Self { tensor }) } => "Wrap a validated 2-D `[B, feature_dim]` feature tensor.";);
 
     crate::error::pub_accessors! {
         #[inline] ref as_tensor => tensor: Tensor = "Borrow the underlying `[B, feature_dim]` tensor.";
@@ -251,10 +245,7 @@ fn geospatial_extension_parts(
     })
 }
 
-pub(super) fn object_relations(s3: &Tensor, dtype: DType) -> Result<OmniRlFeatures> {
-    let parts = geospatial_extension_parts(s3, dtype, None)?;
-    OmniRlFeatures::new(Tensor::cat(&parts, 1)?)
-}
+crate::short_fns!(pub(super) fn object_relations(s3: &Tensor, dtype: DType) -> Result<OmniRlFeatures> => { let parts = geospatial_extension_parts(s3, dtype, None)?; OmniRlFeatures::new(Tensor::cat(&parts, 1)?) };);
 
 fn pool_rl_features(
     n3: &Tensor,
@@ -289,42 +280,10 @@ fn pool_rl_features(
     OmniRlFeatures::new(Tensor::cat(&parts, 1)?)
 }
 
-pub(crate) fn geospatial_static_externals(
-    h3: usize,
-    w3: usize,
-    nc: usize,
-    device: Device,
-    mode: OmniRlFeatureMode,
-) -> Result<Vec<Tensor>> {
-    let mut out = vec![
-        cached_coord_grid_1d(w3, [1, 1, 1, w3], device)?,
-        cached_coord_grid_1d(h3, [1, 1, h3, 1], device)?,
-    ];
-    let k = nc.min(MAX_GEOSPATIAL_PAIRWISE_CLASSES);
-    if k >= 2 {
-        let (ti, tj) = cached_pairwise_indices(k, device, mode == OmniRlFeatureMode::ObjectRelations)?;
-        out.extend([ti, tj]);
-    }
-    Ok(out)
-}
-
-pub(crate) fn extract_rl_features_from_parts(
-    n3: &Tensor,
-    s3: &Tensor,
-    delta_n3: &Tensor,
-    n5: &Tensor,
-    memory: Option<&Tensor>,
-    mode: OmniRlFeatureMode,
-) -> Result<OmniRlFeatures> {
-    pool_rl_features(n3, s3, delta_n3, n5, memory, mode)
-}
-
-/// Extract compact `[B, feature_dim]` RL state features from [`OmniPerceptionContext`] (`LegacyPool`).
-pub fn extract_rl_features_from_ctx(
-    ctx: &OmniPerceptionContext,
-    memory: Option<&Tensor>,
-) -> Result<OmniRlFeatures> {
-    extract_rl_features_from_ctx_mode(ctx, memory, OmniRlFeatureMode::LegacyPool)
+crate::short_fns! {
+    pub(crate) fn geospatial_static_externals( h3: usize, w3: usize, nc: usize, device: Device, mode: OmniRlFeatureMode, ) -> Result<Vec<Tensor>> => { let mut out = vec![ cached_coord_grid_1d(w3, [1, 1, 1, w3], device)?, cached_coord_grid_1d(h3, [1, 1, h3, 1], device)?, ]; let k = nc.min(MAX_GEOSPATIAL_PAIRWISE_CLASSES); if k >= 2 { let (ti, tj) = cached_pairwise_indices(k, device, mode == OmniRlFeatureMode::ObjectRelations)?; out.extend([ti, tj]); } Ok(out) };
+    pub(crate) fn extract_rl_features_from_parts( n3: &Tensor, s3: &Tensor, delta_n3: &Tensor, n5: &Tensor, memory: Option<&Tensor>, mode: OmniRlFeatureMode, ) -> Result<OmniRlFeatures> => pool_rl_features(n3, s3, delta_n3, n5, memory, mode);
+    pub fn extract_rl_features_from_ctx( ctx: &OmniPerceptionContext, memory: Option<&Tensor>, ) -> Result<OmniRlFeatures> => extract_rl_features_from_ctx_mode(ctx, memory, OmniRlFeatureMode::LegacyPool) => "Extract compact `[B, feature_dim]` RL state features from [`OmniPerceptionContext`] (`LegacyPool`).";
 }
 
 /// A large object can be present only at a coarse level. Project its scores onto
@@ -371,9 +330,7 @@ pub(crate) fn policy_class_map(
     relation_map(&p3.sigmoid()?, &p4.sigmoid()?, &p5.sigmoid()?)
 }
 
-fn dims4_labeled(t: &Tensor, name: &str, caller: &str) -> Result<(usize, usize, usize, usize)> {
-    expect_dims!(t, dims4, "{caller}: {name} must be 4-D")
-}
+crate::short_fns!(fn dims4_labeled(t: &Tensor, name: &str, caller: &str) -> Result<(usize, usize, usize, usize)> => expect_dims!(t, dims4, "{caller}: {name} must be 4-D"););
 
 /// Extract compact `[B, feature_dim]` RL state features from [`OmniPerceptionContext`] under `mode`.
 pub fn extract_rl_features_from_ctx_mode(
@@ -535,13 +492,7 @@ fn extract_from_context_and_mem(
     pool_rl_features(&neck_last.n3, &s3, &delta_n3, &neck_last.n5, memory, mode)
 }
 
-/// Extract `[1, feature_dim]` legacy (`LegacyPool`) RL state features from [`OmniRolloutState`].
-pub fn extract_rl_features_from_state(
-    omni: &FoloOmniModel,
-    state: &OmniRolloutState,
-) -> Result<OmniRlFeatures> {
-    extract_rl_features_from_state_mode(omni, state, OmniRlFeatureMode::LegacyPool)
-}
+crate::short_fns!(pub fn extract_rl_features_from_state( omni: &FoloOmniModel, state: &OmniRolloutState, ) -> Result<OmniRlFeatures> => extract_rl_features_from_state_mode(omni, state, OmniRlFeatureMode::LegacyPool) => "Extract `[1, feature_dim]` legacy (`LegacyPool`) RL state features from [`OmniRolloutState`].";);
 
 /// Extract `[1, feature_dim]` RL state features from [`OmniRolloutState`] under `mode`.
 pub fn extract_rl_features_from_state_mode(
@@ -555,14 +506,7 @@ pub fn extract_rl_features_from_state_mode(
     extract_from_context_and_mem(omni, &state.context, valid_prev_n3, state.memory.as_ref(), mode)
 }
 
-/// Extract `[active_branches, feature_dim]` legacy (`LegacyPool`) RL state features from [`BatchedOmniState`].
-pub fn extract_rl_features_from_batched_state(
-    omni: &FoloOmniModel,
-    state: &BatchedOmniState,
-    active_branches: Option<usize>,
-) -> Result<OmniRlFeatures> {
-    extract_rl_features_from_batched_state_mode(omni, state, active_branches, OmniRlFeatureMode::LegacyPool)
-}
+crate::short_fns!(pub fn extract_rl_features_from_batched_state( omni: &FoloOmniModel, state: &BatchedOmniState, active_branches: Option<usize>, ) -> Result<OmniRlFeatures> => extract_rl_features_from_batched_state_mode(omni, state, active_branches, OmniRlFeatureMode::LegacyPool) => "Extract `[active_branches, feature_dim]` legacy (`LegacyPool`) RL state features from [`BatchedOmniState`].";);
 
 fn extract_batched_mapped(
     omni: &FoloOmniModel,
@@ -655,15 +599,7 @@ pub(crate) fn extract_rl_features_from_states(
     extract_from_context_and_mem(omni, &ctx_batch, prev_batch.as_ref(), mem_batch.as_ref(), mode)
 }
 
-/// Fast zero-re-encode legacy (`LegacyPool`) RL state feature extraction directly from [`FuturePyramid`].
-pub fn extract_rl_features_from_future(
-    omni: &FoloOmniModel,
-    future: &FuturePyramid,
-    prev_n3: Option<&Tensor>,
-    memory: Option<&Tensor>,
-) -> Result<OmniRlFeatures> {
-    extract_rl_features_from_future_mode(omni, future, prev_n3, memory, OmniRlFeatureMode::LegacyPool)
-}
+crate::short_fns!(pub fn extract_rl_features_from_future( omni: &FoloOmniModel, future: &FuturePyramid, prev_n3: Option<&Tensor>, memory: Option<&Tensor>, ) -> Result<OmniRlFeatures> => extract_rl_features_from_future_mode(omni, future, prev_n3, memory, OmniRlFeatureMode::LegacyPool) => "Fast zero-re-encode legacy (`LegacyPool`) RL state feature extraction directly from [`FuturePyramid`].";);
 
 /// Fast zero-re-encode RL state feature extraction directly from [`FuturePyramid`] under `mode`.
 pub fn extract_rl_features_from_future_mode(

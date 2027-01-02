@@ -50,10 +50,7 @@ crate::data_structs! {
 }
 
 impl DiskCacheNeed {
-    /// Whether all images fit. The images that do not are decoded every time.
-    pub fn fits(&self) -> bool {
-        self.limit.is_none_or(|limit| self.bytes <= limit)
-    }
+    crate::short_fns!(pub fn fits(&self) -> bool => self.limit.is_none_or(|limit| self.bytes <= limit) => "Whether all images fit. The images that do not are decoded every time.";);
 }
 
 enum Job {
@@ -68,34 +65,16 @@ type Key = (PathBuf, Option<u32>, u32);
 /// The caches of this process, for other loaders with the same key.
 static OPEN: Mutex<Vec<(Key, Weak<LoaderCache>)>> = Mutex::new(Vec::new());
 
-pub(crate) struct LoaderCache {
-    cache: Arc<DiskImageCache>,
-    /// The long side of the largest batch.
-    largest: u32,
-    /// Bytes that wait to be written.
-    queued: Arc<AtomicU64>,
-    /// `None` only while it is dropped.
-    writer: Option<(Sender<Job>, JoinHandle<()>)>,
-    /// The writer waits while a test holds it.
-    #[cfg(test)]
-    pause: Arc<Mutex<()>>,
-}
-
-/// Two containers can share a folder and a process ID. Retry a name collision, leaving the other probe alone.
-fn probe_writable(mut next: impl FnMut() -> PathBuf) -> std::io::Result<()> {
-    let mut retries = 16;
-    loop {
-        let path = next();
-        match std::fs::File::create_new(&path) {
-            Ok(file) => {
-                drop(file);
-                return std::fs::remove_file(path);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && retries > 0 => retries -= 1,
-            Err(e) => return Err(e),
-        }
+crate::pub_structs! {
+    pub(crate) struct LoaderCache {
+        cache: Arc<DiskImageCache>, largest: u32 => "The long side of the largest batch.",
+        queued: Arc<AtomicU64> => "Bytes that wait to be written.",
+        writer: Option<(Sender<Job>, JoinHandle<()>)> => "`None` only while it is dropped.",
+        #[cfg(test)] pause: Arc<Mutex<()>> => "The writer waits while a test holds it.",
     }
 }
+
+crate::short_fns!(fn probe_writable(mut next: impl FnMut() -> PathBuf) -> std::io::Result<()> => { let mut retries = 16; loop { let path = next(); match std::fs::File::create_new(&path) { Ok(file) => { drop(file); return std::fs::remove_file(path); } Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && retries > 0 => retries -= 1, Err(e) => return Err(e), } } } => "Two containers can share a folder and a process ID. Retry a name collision, leaving the other probe alone.";);
 
 impl LoaderCache {
     /// The cache of a loader of `ds` with `cfg`, whose batches have the size `output`, or up to `largest` with
@@ -170,9 +149,7 @@ impl LoaderCache {
         })
     }
 
-    pub fn cache(&self) -> &Arc<DiskImageCache> {
-        &self.cache
-    }
+    crate::short_fns!(pub fn cache(&self) -> &Arc<DiskImageCache> => &self.cache;);
 
     /// The file of image `index` and the length of its entry, if the cache keeps that image. An image of unknown size
     /// counts as a square of `max_side`, or as nothing without it.
@@ -192,13 +169,7 @@ impl LoaderCache {
         (pixels <= MAX_QUEUED).then_some((path, entry::HEADER as u64 + pixels))
     }
 
-    /// Keeps the entries of `ds` from making way for others: every epoch reads them.
-    fn claim(&self, ds: &dyn Dataset) {
-        let mut index = self.cache.index();
-        for (path, _) in (0..ds.len()).filter_map(|i| self.keeps(ds, i)) {
-            index.claim(Tag::key(path, self.cache.options.max_side));
-        }
-    }
+    crate::short_fns!(fn claim(&self, ds: &dyn Dataset) => { let mut index = self.cache.index(); for (path, _) in (0..ds.len()).filter_map(|i| self.keeps(ds, i)) { index.claim(Tag::key(path, self.cache.options.max_side)); } } => "Keeps the entries of `ds` from making way for others: every epoch reads them.";);
 
     /// How much of `ds` the cache holds, and whether the rest fits.
     pub fn need(&self, ds: &dyn Dataset) -> DiskCacheNeed {
@@ -246,9 +217,7 @@ impl LoaderCache {
         Ok(FetchedSample::Owned(Fetched { index, sample: Sample { image, boxes, weights }, orig_size }))
     }
 
-    fn queue_takes(&self, len: u64) -> bool {
-        self.queued.load(Relaxed) + len <= MAX_QUEUED + entry::HEADER as u64
-    }
+    crate::short_fns!(fn queue_takes(&self, len: u64) -> bool => self.queued.load(Relaxed) + len <= MAX_QUEUED + entry::HEADER as u64;);
 
     /// Hands a copy of `decoded` to the writer, unless the queue is full by now.
     fn store(&self, tag: Tag, decoded: &CachedImage) {
@@ -273,10 +242,7 @@ impl LoaderCache {
         }
     }
 
-    /// Returns whether the writer is there to take `job`. It ends early only if it panics.
-    fn send(&self, job: Job) -> bool {
-        self.writer.as_ref().is_some_and(|(tx, _)| tx.send(job).is_ok())
-    }
+    crate::short_fns!(fn send(&self, job: Job) -> bool => self.writer.as_ref().is_some_and(|(tx, _)| tx.send(job).is_ok()) => "Returns whether the writer is there to take `job`. It ends early only if it panics.";);
 
     /// Waits until the images that were loaded so far are written.
     pub fn flush(&self) {
@@ -289,13 +255,7 @@ impl LoaderCache {
 }
 
 impl Drop for LoaderCache {
-    /// Writes what still waits, so that the next run finds it.
-    fn drop(&mut self) {
-        if let Some((tx, thread)) = self.writer.take() {
-            drop(tx);
-            let _ = thread.join();
-        }
-    }
+    crate::short_fns!(fn drop(&mut self) => { if let Some((tx, thread)) = self.writer.take() { drop(tx); let _ = thread.join(); } } => "Writes what still waits, so that the next run finds it.";);
 }
 
 #[cfg(test)]
@@ -311,9 +271,7 @@ mod tests {
     const SHAPES: [[u32; 2]; 7] = [[210, 118], [96, 96], [60, 131], [64, 40], [300, 61], [31, 50], [96, 54]];
     const SIDE: u32 = 96;
 
-    fn is_png(i: usize) -> bool {
-        i.is_multiple_of(3)
-    }
+    crate::short_fns!(fn is_png(i: usize) -> bool => i.is_multiple_of(3););
 
     fn dataset(dir: &Path, images: usize) -> Arc<dyn Dataset> {
         let entry = |i: usize| {
@@ -339,61 +297,19 @@ mod tests {
         Arc::new(FileDataset::new(Split::Train, classes, (0..images).map(entry).collect()))
     }
 
-    fn cfg(cache_dir: &Path) -> LoaderConfig {
-        LoaderConfig {
-            batch_size: 4,
-            imgsz: SIDE,
-            workers: 3,
-            seed: 7,
-            u8_images: true,
-            cache: CacheMode::Disk,
-            cache_dir: Some(cache_dir.to_path_buf()),
-            ..Default::default()
-        }
-    }
+    crate::short_fns!(fn cfg(cache_dir: &Path) -> LoaderConfig => { LoaderConfig { batch_size: 4, imgsz: SIDE, workers: 3, seed: 7, u8_images: true, cache: CacheMode::Disk, cache_dir: Some(cache_dir.to_path_buf()), ..Default::default() } };);
 
     /// The most that [`drive`] holds, and the entry of an image of [`SIDE`] x [`SIDE`], such as 1, 8 and 15.
     const DRIVE: u64 = 1 << 20;
     const LEN: u64 = 80 + 3 * (SIDE * SIDE) as u64;
 
-    /// The free space of a small drive that holds only the folder of the cache.
-    fn drive(dir: &Path) -> Option<u64> {
-        let files = std::fs::read_dir(dir).ok()?;
-        DRIVE.checked_sub(files.filter_map(|f| Some(f.ok()?.metadata().ok()?.len())).sum())
-    }
-
-    /// The cache of `ds` in `dir/cache` on a [`drive`] of its own.
-    fn open(dir: &Path, ds: &dyn Dataset, options: DiskCacheOptions) -> LoaderCache {
-        let mut images = DiskImageCache::open(dir.join("cache"), options).unwrap();
-        images.space = drive;
-        let cache = LoaderCache::new(images, SIDE).unwrap();
-        cache.claim(ds);
-        cache
-    }
-
-    /// Options for the training size that leave `room` bytes for new entries in an empty folder.
-    fn room(room: u64) -> DiskCacheOptions {
-        DiskCacheOptions { max_side: Some(SIDE), min_free: Some(DRIVE - room), ..Default::default() }
-    }
-
-    /// Once everything is written.
-    fn stats(cache: &LoaderCache) -> DiskCacheStats {
-        cache.flush();
-        assert_eq!(cache.queued.load(Relaxed), 0);
-        cache.cache.stats()
-    }
-
-    /// Loads image `i`, which must be right, and says whether it was read or decoded as a whole.
-    fn load(cache: &LoaderCache, ds: &dyn Dataset, i: usize) -> bool {
-        let got = cache.fetch(ds, i, [SIDE; 2], None).unwrap();
-        let whole = matches!(got, FetchedSample::Owned(_));
-        let want = FetchedSample::load(ds, i, None).unwrap().into_fit_rect([SIDE; 2]).unwrap();
-        assert!(*got.into_fit_rect([SIDE; 2]).unwrap().image() == *want.image());
-        whole
-    }
-
-    fn pixels(sample: FetchedSample) -> Image {
-        sample.into_decoded().unwrap().image().clone()
+    crate::short_fns! {
+        fn drive(dir: &Path) -> Option<u64> => { let files = std::fs::read_dir(dir).ok()?; DRIVE.checked_sub(files.filter_map(|f| Some(f.ok()?.metadata().ok()?.len())).sum()) } => "The free space of a small drive that holds only the folder of the cache.";
+        fn open(dir: &Path, ds: &dyn Dataset, options: DiskCacheOptions) -> LoaderCache => { let mut images = DiskImageCache::open(dir.join("cache"), options).unwrap(); images.space = drive; let cache = LoaderCache::new(images, SIDE).unwrap(); cache.claim(ds); cache } => "The cache of `ds` in `dir/cache` on a [`drive`] of its own.";
+        fn room(room: u64) -> DiskCacheOptions => { DiskCacheOptions { max_side: Some(SIDE), min_free: Some(DRIVE - room), ..Default::default() } } => "Options for the training size that leave `room` bytes for new entries in an empty folder.";
+        fn stats(cache: &LoaderCache) -> DiskCacheStats => { cache.flush(); assert_eq!(cache.queued.load(Relaxed), 0); cache.cache.stats() } => "Once everything is written.";
+        fn load(cache: &LoaderCache, ds: &dyn Dataset, i: usize) -> bool => { let got = cache.fetch(ds, i, [SIDE; 2], None).unwrap(); let whole = matches!(got, FetchedSample::Owned(_)); let want = FetchedSample::load(ds, i, None).unwrap().into_fit_rect([SIDE; 2]).unwrap(); assert!(*got.into_fit_rect([SIDE; 2]).unwrap().image() == *want.image()); whole } => "Loads image `i`, which must be right, and says whether it was read or decoded as a whole.";
+        fn pixels(sample: FetchedSample) -> Image => sample.into_decoded().unwrap().image().clone();
     }
 
     /// Pixels, boxes, weights, original sizes and letterbox geometry, while the cache fills, once it is full, and in a
@@ -434,19 +350,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_fixed_rectangle_gives_the_same_batches() {
-        let dir = TestDir::new("disk-cache-rectangle");
-        let ds = dataset(&dir, 9);
-        for size in [[96, 64], [40, 104]] {
-            let run = |cache| {
-                let loader =
-                    DataLoader::new_rect(ds.clone(), LoaderConfig { cache, ..cfg(&dir) }, size).unwrap();
-                [0, 1].map(|e| epoch(&loader, e))
-            };
-            assert!(run(CacheMode::Disk) == run(CacheMode::None));
-        }
-    }
+    crate::short_fns!(#[test] fn a_fixed_rectangle_gives_the_same_batches() => { let dir = TestDir::new("disk-cache-rectangle"); let ds = dataset(&dir, 9); for size in [[96, 64], [40, 104]] { let run = |cache| { let loader = DataLoader::new_rect(ds.clone(), LoaderConfig { cache, ..cfg(&dir) }, size).unwrap(); [0, 1].map(|e| epoch(&loader, e)) }; assert!(run(CacheMode::Disk) == run(CacheMode::None)); } };);
 
     /// Only images above the training size are shrunk, and one that a batch needs at another size comes from its file.
     #[test]
@@ -628,23 +532,7 @@ mod tests {
         assert!(need.fits() && need.missing_bytes == 0 && need.images == 14, "{need:?}");
     }
 
-    #[test]
-    fn a_flush_waits_for_what_was_loaded_before() {
-        let dir = TestDir::new("disk-cache-flush");
-        let ds = &*dataset(&dir, 2);
-        let cache = open(&dir, ds, room(DRIVE));
-        let paused = cache.pause.lock().unwrap();
-        load(&cache, ds, 1);
-        assert_eq!(cache.cache.stats().stored, 0);
-        std::thread::scope(|scope| {
-            let flushed = scope.spawn(|| {
-                cache.flush();
-                cache.cache.stats().stored
-            });
-            drop(paused);
-            assert_eq!(flushed.join().unwrap(), 1);
-        });
-    }
+    crate::short_fns!(#[test] fn a_flush_waits_for_what_was_loaded_before() => { let dir = TestDir::new("disk-cache-flush"); let ds = &*dataset(&dir, 2); let cache = open(&dir, ds, room(DRIVE)); let paused = cache.pause.lock().unwrap(); load(&cache, ds, 1); assert_eq!(cache.cache.stats().stored, 0); std::thread::scope(|scope| { let flushed = scope.spawn(|| { cache.flush(); cache.cache.stats().stored }); drop(paused); assert_eq!(flushed.join().unwrap(), 1); }); };);
 
     #[test]
     fn loaders_with_the_same_images_share_one_cache() {
@@ -694,16 +582,7 @@ mod tests {
         assert_eq!(loader.disk_cache_need().unwrap().images, 0);
     }
 
-    #[test]
-    fn a_probe_collision_leaves_the_other_file_alone() {
-        let dir = TestDir::new("disk-cache-probe");
-        let (taken, free) = (dir.join("taken"), dir.join("free"));
-        std::fs::write(&taken, b"other").unwrap();
-        let mut paths = [taken.clone(), free.clone()].into_iter();
-        probe_writable(|| paths.next().unwrap()).unwrap();
-        assert_eq!(std::fs::read(taken).unwrap(), b"other");
-        assert!(!free.exists());
-    }
+    crate::short_fns!(#[test] fn a_probe_collision_leaves_the_other_file_alone() => { let dir = TestDir::new("disk-cache-probe"); let (taken, free) = (dir.join("taken"), dir.join("free")); std::fs::write(&taken, b"other").unwrap(); let mut paths = [taken.clone(), free.clone()].into_iter(); probe_writable(|| paths.next().unwrap()).unwrap(); assert_eq!(std::fs::read(taken).unwrap(), b"other"); assert!(!free.exists()); };);
 
     #[test]
     fn a_folder_that_cannot_be_used_is_an_error_at_the_start() {

@@ -17,10 +17,7 @@ const TANH_F32_SAT_U: f64 = 9.010_913_347_279_288;
 
 pub(in crate::rl) use crate::engine::to_cpu_f32_vec;
 
-#[inline]
-pub(crate) fn move_to(t: Tensor, dev: Device) -> Result<Tensor> {
-    Ok(if t.device() == dev { t } else { t.to_device(dev)? })
-}
+crate::short_fns!(#[inline] pub(crate) fn move_to(t: Tensor, dev: Device) -> Result<Tensor> => Ok(if t.device() == dev { t } else { t.to_device(dev)? }););
 
 pub(in crate::rl) fn unpack_actions(
     actions: &[Action],
@@ -59,51 +56,21 @@ pub(in crate::rl) fn unpack_actions(
     }
 }
 
-#[inline]
-fn squash_u_to_bound(u: f32, lo: f32, hi: f32) -> f32 {
-    let mid = 0.5 * (f64::from(lo) + f64::from(hi));
-    let half = 0.5 * (f64::from(hi) - f64::from(lo));
-    ((mid + half * f64::from(u.tanh())) as f32).clamp(lo, hi)
-}
+crate::short_fns!(#[inline] fn squash_u_to_bound(u: f32, lo: f32, hi: f32) -> f32 => { let mid = 0.5 * (f64::from(lo) + f64::from(hi)); let half = 0.5 * (f64::from(hi) - f64::from(lo)); ((mid + half * f64::from(u.tanh())) as f32).clamp(lo, hi) };);
 
-/// Differentiable Actor policy distribution emitted by [`super::OmniPolicyHead::forward_dist`].
-#[derive(Debug, Clone)]
-pub enum OmniPolicyDist {
-    /// Discrete unimix categorical policy (`probs = (1 - unimix) * softmax(logits) + unimix / A`).
-    Discrete {
-        /// Raw action logits `[B, A]` in `F32`.
-        logits: Tensor,
-        /// Uniform exploration mixture weight in `[0.0, 1.0)`.
-        unimix: f32,
-    },
-    /// Continuous tanh-squashed diagonal Gaussian policy mapped onto `ActionSpace::Continuous`.
-    Continuous {
-        /// Unsquashed Gaussian mean `[B, D]` in `F32`.
-        mean: Tensor,
-        /// Unclamped Gaussian log-std `[B, D]` in `F32`.
-        log_std: Tensor,
-        /// Lower clamp bound on `log_std`.
-        log_std_min: f32,
-        /// Upper clamp bound on `log_std`.
-        log_std_max: f32,
-    },
+crate::pub_enums! {
+    /// Differentiable Actor policy distribution emitted by [`super::OmniPolicyHead::forward_dist`].
+    #[derive(Debug, Clone)]
+    pub enum OmniPolicyDist {
+        Discrete { logits: Tensor => "Raw action logits `[B, A]` in `F32`.", unimix: f32 => "Uniform exploration mixture weight in `[0.0, 1.0)`.", } => "Discrete unimix categorical policy (`probs = (1 - unimix) * softmax(logits) + unimix / A`).",
+        Continuous { mean: Tensor => "Unsquashed Gaussian mean `[B, D]` in `F32`.", log_std: Tensor => "Unclamped Gaussian log-std `[B, D]` in `F32`.", log_std_min: f32 => "Lower clamp bound on `log_std`.", log_std_max: f32 => "Upper clamp bound on `log_std`.", } => "Continuous tanh-squashed diagonal Gaussian policy mapped onto `ActionSpace::Continuous`.",
+    }
 }
 
 impl OmniPolicyDist {
-    /// Batch size `B`.
-    pub fn batch_size(&self) -> usize {
-        match self {
-            Self::Discrete { logits, .. } => logits.dims()[0],
-            Self::Continuous { mean, .. } => mean.dims()[0],
-        }
-    }
-
-    /// Device holding the distribution tensors.
-    pub fn device(&self) -> Device {
-        match self {
-            Self::Discrete { logits, .. } => logits.device(),
-            Self::Continuous { mean, .. } => mean.device(),
-        }
+    crate::short_fns! {
+        pub fn batch_size(&self) -> usize => { match self { Self::Discrete { logits, .. } => logits.dims()[0], Self::Continuous { mean, .. } => mean.dims()[0], } } => "Batch size `B`.";
+        pub fn device(&self) -> Device => { match self { Self::Discrete { logits, .. } => logits.device(), Self::Continuous { mean, .. } => mean.device(), } } => "Device holding the distribution tensors.";
     }
 
     /// Discrete action probabilities `[B, A]` with DreamerV3 unimix floor applied.
@@ -122,22 +89,9 @@ impl OmniPolicyDist {
         })
     }
 
-    /// Discrete log-probabilities `[B, A]` matching [`Self::discrete_probs`] exactly.
-    pub fn discrete_log_probs(&self) -> Result<Tensor> {
-        let Self::Discrete { logits, unimix } = self else {
-            bail_omni!("OmniPolicyDist::discrete_log_probs called on Continuous distribution");
-        };
-        with_autocast(false, || -> Result<Tensor> {
-            if *unimix == 0.0 { Ok(logits.log_softmax(1)?) } else { Ok(self.discrete_probs()?.log()?) }
-        })
-    }
-
-    /// Clamped continuous `log_std [B, D]` in `F32`.
-    pub fn clamped_log_std(&self) -> Result<Tensor> {
-        let Self::Continuous { log_std, log_std_min, log_std_max, .. } = self else {
-            bail_omni!("OmniPolicyDist::clamped_log_std called on Discrete distribution");
-        };
-        with_autocast(false, || Ok(log_std.clamp(*log_std_min, *log_std_max)?))
+    crate::short_fns! {
+        pub fn discrete_log_probs(&self) -> Result<Tensor> => { let Self::Discrete { logits, unimix } = self else { bail_omni!("OmniPolicyDist::discrete_log_probs called on Continuous distribution"); }; with_autocast(false, || -> Result<Tensor> { if *unimix == 0.0 { Ok(logits.log_softmax(1)?) } else { Ok(self.discrete_probs()?.log()?) } }) } => "Discrete log-probabilities `[B, A]` matching [`Self::discrete_probs`] exactly.";
+        pub fn clamped_log_std(&self) -> Result<Tensor> => { let Self::Continuous { log_std, log_std_min, log_std_max, .. } = self else { bail_omni!("OmniPolicyDist::clamped_log_std called on Discrete distribution"); }; with_autocast(false, || Ok(log_std.clamp(*log_std_min, *log_std_max)?)) } => "Clamped continuous `log_std [B, D]` in `F32`.";
     }
 
     /// Exact differentiable log-probability `[B]` for discrete action indices (`[B]` or `[B, 1]`).
@@ -180,20 +134,7 @@ impl OmniPolicyDist {
         })
     }
 
-    fn log_prob_continuous_slice(
-        &self,
-        vals: &[f32],
-        b: usize,
-        action_space: &ActionSpace,
-        caller: &str,
-    ) -> Result<Tensor> {
-        let ActionSpace::Continuous { dim, low, high, .. } = action_space else {
-            bail_omni!("{caller} requires ActionSpace::Continuous");
-        };
-        let raw_u_vec = invert_continuous_actions_f64(vals, *dim, low, high, caller)?;
-        let raw_u = move_to(Tensor::from_vec(raw_u_vec, [b, *dim])?, self.device())?;
-        self.log_prob_continuous_raw(&raw_u, action_space)
-    }
+    crate::short_fns!(fn log_prob_continuous_slice( &self, vals: &[f32], b: usize, action_space: &ActionSpace, caller: &str, ) -> Result<Tensor> => { let ActionSpace::Continuous { dim, low, high, .. } = action_space else { bail_omni!("{caller} requires ActionSpace::Continuous"); }; let raw_u_vec = invert_continuous_actions_f64(vals, *dim, low, high, caller)?; let raw_u = move_to(Tensor::from_vec(raw_u_vec, [b, *dim])?, self.device())?; self.log_prob_continuous_raw(&raw_u, action_space) };);
 
     /// Exact differentiable squashed tanh-Gaussian log-probability `[B]` given bounded environment
     /// actions `actions [B, D]` in `[low, high]`.
@@ -302,15 +243,7 @@ impl OmniPolicyDist {
         }
     }
 
-    /// Deterministically sample one action per batch element using `rng`, also returning raw pre-tanh
-    /// samples `Some(raw_u [B, D])` for continuous policies.
-    pub fn sample_actions_with_raw(
-        &self,
-        action_space: &ActionSpace,
-        rng: &mut Rng,
-    ) -> Result<(Vec<Action>, Option<Tensor>)> {
-        self.sample_grouped(action_space, rng, 1, false)
-    }
+    crate::short_fns!(pub fn sample_actions_with_raw( &self, action_space: &ActionSpace, rng: &mut Rng, ) -> Result<(Vec<Action>, Option<Tensor>)> => self.sample_grouped(action_space, rng, 1, false) => "Deterministically sample one action per batch element using `rng`, also returning raw pre-tanh\nsamples `Some(raw_u [B, D])` for continuous policies.";);
 
     /// Siblings share a uniform quantile or standard normal draw. For continuous
     /// root pairs, reflect the second draw before applying the policy and tanh.
@@ -380,10 +313,7 @@ impl OmniPolicyDist {
         }
     }
 
-    /// Deterministically sample one action per batch element using `rng`.
-    pub fn sample_actions(&self, action_space: &ActionSpace, rng: &mut Rng) -> Result<Vec<Action>> {
-        Ok(self.sample_actions_with_raw(action_space, rng)?.0)
-    }
+    crate::short_fns!(pub fn sample_actions(&self, action_space: &ActionSpace, rng: &mut Rng) -> Result<Vec<Action>> => Ok(self.sample_actions_with_raw(action_space, rng)?.0) => "Deterministically sample one action per batch element using `rng`.";);
 
     pub(crate) fn repeat_interleave(&self, k: usize) -> Result<Self> {
         ensure_omni!(k > 0, "OmniPolicyDist::repeat_interleave: k must be >= 1");

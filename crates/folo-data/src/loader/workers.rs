@@ -21,48 +21,17 @@ use std::thread::JoinHandle;
 type SampleItem = (usize, Result<DoneSample>);
 type CollatorIo = (Receiver<SampleItem>, Sender<Result<Batch>>);
 
-struct EpochJob {
-    shared: Arc<Shared>,
-    transform: TrainTransform,
-    order: Arc<Vec<usize>>,
-    epoch: u32,
-    num_batches: usize,
-    offset: usize,
-    total: usize,
-    window: usize,
-    gate: Arc<Gate>,
-    worker_txs: Mutex<Vec<Sender<SampleItem>>>,
-    collator_io: Mutex<Option<CollatorIo>>,
-}
-
-struct PoolState {
-    generation: u64,
-    active_job: Option<Arc<EpochJob>>,
-    active_threads: usize,
-    shutdown: bool,
-    poisoned: bool,
-}
-
-struct PoolControl {
-    mu: Mutex<PoolState>,
-    work_cv: Condvar,
-    done_cv: Condvar,
+crate::pub_structs! {
+    struct EpochJob {
+        shared: Arc<Shared>, transform: TrainTransform, order: Arc<Vec<usize>>, epoch: u32, num_batches: usize, offset: usize, total: usize,
+        window: usize, gate: Arc<Gate>, worker_txs: Mutex<Vec<Sender<SampleItem>>>, collator_io: Mutex<Option<CollatorIo>>,
+    }
+    struct PoolState { generation: u64, active_job: Option<Arc<EpochJob>>, active_threads: usize, shutdown: bool, poisoned: bool, }
+    struct PoolControl { mu: Mutex<PoolState>, work_cv: Condvar, done_cv: Condvar, }
 }
 
 impl PoolControl {
-    fn new() -> Self {
-        PoolControl {
-            mu: Mutex::new(PoolState {
-                generation: 0,
-                active_job: None,
-                active_threads: 0,
-                shutdown: false,
-                poisoned: false,
-            }),
-            work_cv: Condvar::new(),
-            done_cv: Condvar::new(),
-        }
-    }
+    crate::short_fns!(fn new() -> Self => { PoolControl { mu: Mutex::new(PoolState { generation: 0, active_job: None, active_threads: 0, shutdown: false, poisoned: false, }), work_cv: Condvar::new(), done_cv: Condvar::new(), } };);
 
     /// Blocks until a new generation `> *seen_gen` arrives or shutdown is requested.
     fn wait_for_job(&self, seen_gen: &mut u64) -> Option<Arc<EpochJob>> {
@@ -79,56 +48,32 @@ impl PoolControl {
         }
     }
 
-    fn mark_thread_done(&self, panicking: bool) {
-        let mut st = self.mu.lock().unwrap_or_else(|p| p.into_inner());
-        if panicking {
-            st.poisoned = true;
-        }
-        st.active_threads = st.active_threads.saturating_sub(1);
-        if st.active_threads == 0 {
-            self.done_cv.notify_all();
-        }
-    }
+    crate::short_fns!(fn mark_thread_done(&self, panicking: bool) => { let mut st = self.mu.lock().unwrap_or_else(|p| p.into_inner()); if panicking { st.poisoned = true; } st.active_threads = st.active_threads.saturating_sub(1); if st.active_threads == 0 { self.done_cv.notify_all(); } };);
 }
 
-/// Owns a thread's `Arc<EpochJob>` for one epoch execution and guarantees:
-/// 1. On unexpected unwind, `job.gate.shutdown()` wakes any parked peer workers so the collator and
-///    consumer never deadlock.
-/// 2. `Arc<EpochJob>` (and thus its `Arc<Shared>`) is dropped strictly BEFORE `mark_thread_done`
-///    decrements `active_threads` (while `PoolState::active_job` and `EpochIter` still hold strong
-///    references), so a pool thread can never drop the final `Arc<Shared>` and self-join `WorkerPool`.
-struct JobGuard<'a> {
-    ctrl: &'a PoolControl,
-    job: Option<Arc<EpochJob>>,
+crate::pub_structs! {
+    /// Owns a thread's `Arc<EpochJob>` for one epoch execution and guarantees:
+    /// 1. On unexpected unwind, `job.gate.shutdown()` wakes any parked peer workers so the collator and
+    ///    consumer never deadlock.
+    /// 2. `Arc<EpochJob>` (and thus its `Arc<Shared>`) is dropped strictly BEFORE `mark_thread_done`
+    ///    decrements `active_threads` (while `PoolState::active_job` and `EpochIter` still hold strong
+    ///    references), so a pool thread can never drop the final `Arc<Shared>` and self-join `WorkerPool`.
+    struct JobGuard<'a> { ctrl: &'a PoolControl, job: Option<Arc<EpochJob>>, }
 }
 
 impl<'a> JobGuard<'a> {
-    fn new(ctrl: &'a PoolControl, job: Arc<EpochJob>) -> Self {
-        JobGuard { ctrl, job: Some(job) }
-    }
-
-    fn job(&self) -> &EpochJob {
-        self.job.as_ref().expect("EpochJob present while JobGuard is live")
+    crate::short_fns! {
+        fn new(ctrl: &'a PoolControl, job: Arc<EpochJob>) -> Self => { JobGuard { ctrl, job: Some(job) } };
+        fn job(&self) -> &EpochJob => self.job.as_ref().expect("EpochJob present while JobGuard is live");
     }
 }
 
 impl Drop for JobGuard<'_> {
-    fn drop(&mut self) {
-        let panicking = std::thread::panicking();
-        if let Some(job) = self.job.take() {
-            if panicking {
-                job.gate.shutdown();
-            }
-            drop(job);
-        }
-        self.ctrl.mark_thread_done(panicking);
-    }
+    crate::short_fns!(fn drop(&mut self) => { let panicking = std::thread::panicking(); if let Some(job) = self.job.take() { if panicking { job.gate.shutdown(); } drop(job); } self.ctrl.mark_thread_done(panicking); };);
 }
 
-pub(super) struct WorkerPool {
-    num_workers: usize,
-    ctrl: Arc<PoolControl>,
-    threads: Vec<JoinHandle<()>>,
+crate::pub_structs! {
+    pub(super) struct WorkerPool { num_workers: usize, ctrl: Arc<PoolControl>, threads: Vec<JoinHandle<()>>, }
 }
 
 impl WorkerPool {
@@ -232,9 +177,7 @@ impl WorkerPool {
         pool
     }
 
-    pub(super) fn is_healthy(&self) -> bool {
-        !self.ctrl.mu.lock().unwrap_or_else(|p| p.into_inner()).poisoned
-    }
+    crate::short_fns!(pub(super) fn is_healthy(&self) -> bool => !self.ctrl.mu.lock().unwrap_or_else(|p| p.into_inner()).poisoned;);
 
     /// Dispatches a new epoch onto the persistent worker + collator threads.
     #[allow(clippy::too_many_arguments)]
@@ -284,31 +227,9 @@ impl WorkerPool {
         (batch_rx, gate)
     }
 
-    /// Waits until all worker threads and the collator have exited the current epoch and parked.
-    pub(super) fn finish_epoch(&mut self, gate: &Gate) {
-        gate.shutdown();
-        let mut st = self.ctrl.mu.lock().unwrap_or_else(|p| p.into_inner());
-        while st.active_threads > 0 {
-            st = self.ctrl.done_cv.wait(st).unwrap_or_else(|p| p.into_inner());
-        }
-        st.active_job = None;
-        drop(st);
-        gate.clear_all();
-    }
+    crate::short_fns!(pub(super) fn finish_epoch(&mut self, gate: &Gate) => { gate.shutdown(); let mut st = self.ctrl.mu.lock().unwrap_or_else(|p| p.into_inner()); while st.active_threads > 0 { st = self.ctrl.done_cv.wait(st).unwrap_or_else(|p| p.into_inner()); } st.active_job = None; drop(st); gate.clear_all(); } => "Waits until all worker threads and the collator have exited the current epoch and parked.";);
 }
 
 impl Drop for WorkerPool {
-    fn drop(&mut self) {
-        {
-            let mut st = self.ctrl.mu.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(job) = &st.active_job {
-                job.gate.shutdown();
-            }
-            st.shutdown = true;
-        }
-        self.ctrl.work_cv.notify_all();
-        for t in self.threads.drain(..) {
-            let _ = t.join();
-        }
-    }
+    crate::short_fns!(fn drop(&mut self) => { { let mut st = self.ctrl.mu.lock().unwrap_or_else(|p| p.into_inner()); if let Some(job) = &st.active_job { job.gate.shutdown(); } st.shutdown = true; } self.ctrl.work_cv.notify_all(); for t in self.threads.drain(..) { let _ = t.join(); } };);
 }

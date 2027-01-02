@@ -10,42 +10,21 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-#[derive(Clone, Debug)]
-pub(crate) enum VocItem {
-    Xml(PathBuf),
-    StemOnly { exact_stem: PathBuf, stripped_stem: Option<PathBuf>, raw: String, split_file: PathBuf },
+crate::pub_enums! {
+    #[derive(Clone, Debug)]
+    pub(crate) enum VocItem { Xml(PathBuf), StemOnly { exact_stem: PathBuf, stripped_stem: Option<PathBuf>, raw: String, split_file: PathBuf, }, }
 }
 
-pub(crate) struct VocScan {
-    pub root: PathBuf,
-    pub splits: BTreeMap<Split, Vec<VocItem>>,
-    pub sources: BTreeSet<PathBuf>,
-    pub report: LoadReport,
+crate::pub_structs! {
+    pub(crate) struct VocScan { pub root: PathBuf, pub splits: BTreeMap<Split, Vec<VocItem>>, pub sources: BTreeSet<PathBuf>, pub report: LoadReport, }
 }
 
-fn first_guarded_dir(dir: &Path, names: &[&str]) -> Option<PathBuf> {
-    names.iter().map(|n| dir.join(n)).find(|p| guarded_is_dir(p))
-}
-
-fn find_annotations_dir(dir: &Path) -> Option<PathBuf> {
-    first_guarded_dir(dir, &["Annotations", "annotations"])
-}
-
-fn has_xml_files(dir: &Path) -> bool {
-    let Ok(rd) = crate::guard::check(dir).and_then(|_| std::fs::read_dir(dir)) else { return false };
-    rd.filter_map(|e| e.ok().map(|e| e.path()))
-        .any(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("xml")) && p.is_file())
-}
-
-fn has_voc_xml_files(dir: &Path) -> bool {
-    files_with_ext(dir, &["xml"]).into_iter().take(8).any(|p| looks_like_voc_xml(&p))
-}
-
-fn looks_like_voc_xml(p: &Path) -> bool {
-    use std::io::Read;
-    let Ok(f) = crate::guard::check(p).and_then(|_| std::fs::File::open(p)) else { return false };
-    let mut head = Vec::with_capacity(4096);
-    f.take(4096).read_to_end(&mut head).is_ok() && String::from_utf8_lossy(&head).contains("<annotation")
+crate::short_fns! {
+    fn first_guarded_dir(dir: &Path, names: &[&str]) -> Option<PathBuf> => names.iter().map(|n| dir.join(n)).find(|p| guarded_is_dir(p));
+    fn find_annotations_dir(dir: &Path) -> Option<PathBuf> => first_guarded_dir(dir, &["Annotations", "annotations"]);
+    fn has_xml_files(dir: &Path) -> bool => { let Ok(rd) = crate::guard::check(dir).and_then(|_| std::fs::read_dir(dir)) else { return false }; rd.filter_map(|e| e.ok().map(|e| e.path())) .any(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("xml")) && p.is_file()) };
+    fn has_voc_xml_files(dir: &Path) -> bool => files_with_ext(dir, &["xml"]).into_iter().take(8).any(|p| looks_like_voc_xml(&p));
+    fn looks_like_voc_xml(p: &Path) -> bool => { use std::io::Read; let Ok(f) = crate::guard::check(p).and_then(|_| std::fs::File::open(p)) else { return false }; let mut head = Vec::with_capacity(4096); f.take(4096).read_to_end(&mut head).is_ok() && String::from_utf8_lossy(&head).contains("<annotation") };
 }
 
 /// Whether `dir` looks like a Pascal VOC dataset directory without reading every annotation.
@@ -137,24 +116,9 @@ pub(crate) fn scan_voc(root: &Path, single_xml: Option<&Path>) -> VocScan {
     VocScan { root: root.to_path_buf(), splits, sources, report }
 }
 
-fn guess_split_from_parent(xml_path: &Path) -> Split {
-    let parent = crate::paths::parent_dir(xml_path);
-    let check_dir = if is_annotations_dir(parent, true) { crate::paths::parent_dir(parent) } else { parent };
-    match check_dir.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
-        "val" | "valid" | "validation" => Split::Val,
-        "test" => Split::Test,
-        _ => Split::Train,
-    }
-}
-
-fn build_xml_stem_index(dir: &Path) -> HashMap<String, PathBuf> {
-    let mut map = HashMap::new();
-    for p in files_with_ext(dir, &["xml"]) {
-        if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-            map.entry(stem.to_string()).or_insert(p);
-        }
-    }
-    map
+crate::short_fns! {
+    fn guess_split_from_parent(xml_path: &Path) -> Split => { let parent = crate::paths::parent_dir(xml_path); let check_dir = if is_annotations_dir(parent, true) { crate::paths::parent_dir(parent) } else { parent }; match check_dir.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase().as_str() { "val" | "valid" | "validation" => Split::Val, "test" => Split::Test, _ => Split::Train, } };
+    fn build_xml_stem_index(dir: &Path) -> HashMap<String, PathBuf> => { let mut map = HashMap::new(); for p in files_with_ext(dir, &["xml"]) { if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) { map.entry(stem.to_string()).or_insert(p); } } map };
 }
 
 fn read_imageset_file(
@@ -213,39 +177,19 @@ fn read_imageset_file(
     out
 }
 
-fn strip_trailing_voc_flag(line: &str) -> &str {
-    line.rsplit_once(char::is_whitespace)
-        .map(|(h, t)| (h.trim_end(), t.trim()))
-        .filter(|(h, t)| !h.is_empty() && matches!(*t, "-1" | "0" | "1"))
-        .map_or(line, |(h, _)| h)
+crate::short_fns! {
+    fn strip_trailing_voc_flag(line: &str) -> &str => line.rsplit_once(char::is_whitespace) .map(|(h, t)| (h.trim_end(), t.trim())) .filter(|(h, t)| !h.is_empty() && matches!(*t, "-1" | "0" | "1")) .map_or(line, |(h, _)| h);
+    fn strip_known_ext(token: &str) -> &str => { if let Some(ext) = Path::new(token).extension().and_then(|e| e.to_str()) { let lower = ext.to_ascii_lowercase(); if lower == "xml" || IMAGE_EXTENSIONS.contains(&lower.as_str()) { let cut = token.len().saturating_sub(ext.len() + 1); if cut > 0 && token.as_bytes().get(cut) == Some(&b'.') { return &token[..cut]; } } } token };
 }
 
-fn strip_known_ext(token: &str) -> &str {
-    if let Some(ext) = Path::new(token).extension().and_then(|e| e.to_str()) {
-        let lower = ext.to_ascii_lowercase();
-        if lower == "xml" || IMAGE_EXTENSIONS.contains(&lower.as_str()) {
-            let cut = token.len().saturating_sub(ext.len() + 1);
-            if cut > 0 && token.as_bytes().get(cut) == Some(&b'.') {
-                return &token[..cut];
-            }
-        }
+crate::pub_structs! {
+    /// Finds the images of one split's annotations.
+    pub(crate) struct ImageFinder<'a> {
+        root: &'a Path, folders: Folders, split_dirs: Vec<Folder>,
+        xml_dirs: Mutex<HashMap<PathBuf, FoldersByText>> => "Where to look for the images of the XML files in one folder with one `<folder>` text.",
     }
-    token
-}
-
-/// Finds the images of one split's annotations.
-pub(crate) struct ImageFinder<'a> {
-    root: &'a Path,
-    folders: Folders,
-    split_dirs: Vec<Folder>,
-    /// Where to look for the images of the XML files in one folder with one `<folder>` text.
-    xml_dirs: Mutex<HashMap<PathBuf, FoldersByText>>,
-}
-
-#[derive(Default)]
-struct FoldersByText {
-    without: Option<Arc<Vec<Folder>>>,
-    with: HashMap<String, Arc<Vec<Folder>>>,
+    #[derive(Default)]
+    struct FoldersByText { without: Option<Arc<Vec<Folder>>>, with: HashMap<String, Arc<Vec<Folder>>>, }
 }
 
 impl<'a> ImageFinder<'a> {
@@ -298,13 +242,7 @@ impl<'a> ImageFinder<'a> {
     }
 }
 
-fn push_unique(dirs: &mut Vec<Folder>, more: impl IntoIterator<Item = Folder>) {
-    for d in more {
-        if !dirs.iter().any(|have| have.path == d.path) {
-            dirs.push(d);
-        }
-    }
-}
+crate::short_fns!(fn push_unique(dirs: &mut Vec<Folder>, more: impl IntoIterator<Item = Folder>) => { for d in more { if !dirs.iter().any(|have| have.path == d.path) { dirs.push(d); } } };);
 
 fn safe_relative_subpath(raw: &str) -> Option<PathBuf> {
     let normalized = raw.replace('\\', "/");
@@ -395,16 +333,7 @@ impl ImageFinder<'_> {
     }
 }
 
-/// `stem.ext`, also for a stem that contains dots.
-fn with_suffix(stem: &Path, ext: &str) -> PathBuf {
-    let mut name = stem.as_os_str().to_os_string();
-    name.push(".");
-    name.push(ext);
-    name.into()
-}
-
-fn find_image_with_stem(dir: &Folder, stem: &Path) -> Option<PathBuf> {
-    IMAGE_EXTENSIONS.iter().find_map(|ext| {
-        dir.file(&with_suffix(stem, ext)).or_else(|| dir.file(&with_suffix(stem, &ext.to_ascii_uppercase())))
-    })
+crate::short_fns! {
+    fn with_suffix(stem: &Path, ext: &str) -> PathBuf => { let mut name = stem.as_os_str().to_os_string(); name.push("."); name.push(ext); name.into() } => "`stem.ext`, also for a stem that contains dots.";
+    fn find_image_with_stem(dir: &Folder, stem: &Path) -> Option<PathBuf> => IMAGE_EXTENSIONS.iter().find_map(|ext| { dir.file(&with_suffix(stem, ext)).or_else(|| dir.file(&with_suffix(stem, &ext.to_ascii_uppercase()))) });
 }

@@ -20,24 +20,12 @@ const BALL_RGB: [u8; 3] = [250, 235, 65];
 const HUD_PLAYER_PIP: [f32; 3] = [0.68, 0.82, 0.90];
 const HUD_AI_PIP: [f32; 3] = [0.84, 0.72, 0.88];
 
-#[derive(Clone, Default)]
-struct PongState {
-    ai_points: u32,
-    player_x: f32,
-    player_y: f32,
-    player_vy: f32,
-    ai_x: f32,
-    ai_y: f32,
-    ai_vy: f32,
-    paddle_hw: f32,
-    paddle_hh: f32,
-    ball_x: f32,
-    ball_y: f32,
-    ball_vx: f32,
-    ball_vy: f32,
-    ball_r: f32,
-    base_ball_speed: f32,
-    ball_speed: f32,
+crate::pub_structs! {
+    #[derive(Clone, Default)]
+    struct PongState {
+        ai_points: u32, player_x: f32, player_y: f32, player_vy: f32, ai_x: f32, ai_y: f32, ai_vy: f32, paddle_hw: f32, paddle_hh: f32,
+        ball_x: f32, ball_y: f32, ball_vx: f32, ball_vy: f32, ball_r: f32, base_ball_speed: f32, ball_speed: f32,
+    }
 }
 
 define_env!(
@@ -47,15 +35,9 @@ define_env!(
 );
 
 impl PongEnv {
-    fn wall_margin(&self) -> f32 {
-        (self.base.min_dim() * 0.035).max(2.0)
-    }
-
-    fn play_y_bounds(&self) -> (f32, f32) {
-        let h = self.base.cfg.resolution[1] as f32;
-        let m = self.wall_margin();
-        let top = (h * 0.11).max(m + 4.0);
-        (top, (h - m).max(top + 8.0))
+    crate::short_fns! {
+        fn wall_margin(&self) -> f32 => (self.base.min_dim() * 0.035).max(2.0);
+        fn play_y_bounds(&self) -> (f32, f32) => { let h = self.base.cfg.resolution[1] as f32; let m = self.wall_margin(); let top = (h * 0.11).max(m + 4.0); (top, (h - m).max(top + 8.0)) };
     }
 
     fn build_bg_cache(&mut self) {
@@ -86,17 +68,7 @@ impl PongEnv {
         self.bg_cache = std::sync::Arc::new(Backdrop::new(c));
     }
 
-    fn serve_ball(&mut self) {
-        let w = self.base.cfg.resolution[0] as f32;
-        let (top, bot) = self.play_y_bounds();
-        let s = &mut self.s;
-        s.ball_speed = s.base_ball_speed;
-        s.ball_x = w * 0.5;
-        s.ball_y = top + (bot - top) * (0.5 + self.base.rng.uniform(-0.18, 0.18));
-        let vy_frac = if self.base.rng.chance(0.5) { 1.0 } else { -1.0 } * self.base.rng.uniform(0.24, 0.58);
-        let vx_frac = -(1.0 - vy_frac * vy_frac).sqrt();
-        (s.ball_vx, s.ball_vy) = (vx_frac * s.ball_speed, vy_frac * s.ball_speed);
-    }
+    crate::short_fns!(fn serve_ball(&mut self) => { let w = self.base.cfg.resolution[0] as f32; let (top, bot) = self.play_y_bounds(); let s = &mut self.s; s.ball_speed = s.base_ball_speed; s.ball_x = w * 0.5; s.ball_y = top + (bot - top) * (0.5 + self.base.rng.uniform(-0.18, 0.18)); let vy_frac = if self.base.rng.chance(0.5) { 1.0 } else { -1.0 } * self.base.rng.uniform(0.24, 0.58); let vx_frac = -(1.0 - vy_frac * vy_frac).sqrt(); (s.ball_vx, s.ball_vy) = (vx_frac * s.ball_speed, vy_frac * s.ball_speed); };);
 }
 
 impl Environment for PongEnv {
@@ -276,16 +248,7 @@ impl Environment for PongEnv {
         canvas.to_image_clean()
     }
 
-    fn state_info(&self) -> StepInfo {
-        let s = &self.s;
-        let ball_vis =
-            s.ball_x + s.ball_r >= 0.0 && s.ball_x - s.ball_r <= self.base.cfg.resolution[0] as f32;
-        self.base.step_info(vec![
-            entity(0, "paddle", [s.player_x, s.player_y], [0.0, s.player_vy], s.paddle_hh, PLAYER_RGB, true),
-            entity(1, "opponent", [s.ai_x, s.ai_y], [0.0, s.ai_vy], s.paddle_hh, OPPONENT_RGB, true),
-            entity(2, "ball", [s.ball_x, s.ball_y], [s.ball_vx, s.ball_vy], s.ball_r, BALL_RGB, ball_vis),
-        ])
-    }
+    crate::short_fns!(fn state_info(&self) -> StepInfo => { let s = &self.s; let ball_vis = s.ball_x + s.ball_r >= 0.0 && s.ball_x - s.ball_r <= self.base.cfg.resolution[0] as f32; self.base.step_info(vec![ entity(0, "paddle", [s.player_x, s.player_y], [0.0, s.player_vy], s.paddle_hh, PLAYER_RGB, true), entity(1, "opponent", [s.ai_x, s.ai_y], [0.0, s.ai_vy], s.paddle_hh, OPPONENT_RGB, true), entity(2, "ball", [s.ball_x, s.ball_y], [s.ball_vx, s.ball_vy], s.ball_r, BALL_RGB, ball_vis), ]) };);
 
     fn render_boxes(&self) -> Vec<FrameBox> {
         let s = &self.s;

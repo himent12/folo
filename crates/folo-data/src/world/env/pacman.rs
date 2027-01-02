@@ -33,15 +33,7 @@ const MAZE_LAYOUT: [&str; MAZE_ROWS] = [
     "###########",
 ];
 
-/// Returns true if `(gx, gy)` is an open corridor tile in the canonical `pacman` maze.
-#[inline]
-pub(crate) fn is_maze_open(gx: i32, gy: i32) -> bool {
-    gx >= 0
-        && gy >= 0
-        && (gx as usize) < MAZE_COLS
-        && (gy as usize) < MAZE_ROWS
-        && MAZE_LAYOUT[gy as usize].as_bytes()[gx as usize] != b'#'
-}
+crate::short_fns!(#[inline] pub(crate) fn is_maze_open(gx: i32, gy: i32) -> bool => gx >= 0 && gy >= 0 && (gx as usize) < MAZE_COLS && (gy as usize) < MAZE_ROWS && MAZE_LAYOUT[gy as usize].as_bytes()[gx as usize] != b'#' => "Returns true if `(gx, gy)` is an open corridor tile in the canonical `pacman` maze.";);
 
 const PACMAN_RGB: [u8; 3] = [250, 225, 30];
 const GHOST_CHASER_RGB: [u8; 3] = [240, 55, 65];
@@ -52,47 +44,25 @@ const POWER_PELLET_RGB: [u8; 3] = [80, 245, 145];
 const HUD_BAR_RGB: [f32; 3] = [0.72, 0.78, 0.88];
 const FRIGHT_DURATION: u32 = 16;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum CellItem {
-    #[default]
-    Empty,
-    Pellet,
-    PowerPellet,
+crate::pub_enums! {
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    enum CellItem { #[default] Empty, Pellet, PowerPellet, }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum GhostRole { Chaser, Ambusher, }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum GhostRole {
-    Chaser,
-    Ambusher,
-}
-
-#[derive(Clone)]
-struct Ghost {
-    id: u32,
-    role: GhostRole,
-    x: i32,
-    y: i32,
-    home: (i32, i32),
-    dir: (i32, i32),
-    moved_dir: (i32, i32),
-    frightened: bool,
-    just_respawned: bool,
-    color: [u8; 3],
-}
-
-#[derive(Clone, Default)]
-struct PacmanState {
-    pellets_total: u32,
-    pellets_remaining: u32,
-    player_alive: bool,
-    walls: [[bool; MAZE_COLS]; MAZE_ROWS],
-    items: [[CellItem; MAZE_COLS]; MAZE_ROWS],
-    pac_x: i32,
-    pac_y: i32,
-    pac_dir: (i32, i32),
-    pac_moved_dir: (i32, i32),
-    fright_steps: u32,
-    ghosts: Vec<Ghost>,
+crate::pub_structs! {
+    #[derive(Clone)]
+    struct Ghost {
+        id: u32, role: GhostRole, x: i32, y: i32, home: (i32, i32), dir: (i32, i32), moved_dir: (i32, i32), frightened: bool,
+        just_respawned: bool, color: [u8; 3],
+    }
+    #[derive(Clone, Default)]
+    struct PacmanState {
+        pellets_total: u32, pellets_remaining: u32, player_alive: bool, walls: [[bool; MAZE_COLS]; MAZE_ROWS],
+        items: [[CellItem; MAZE_COLS]; MAZE_ROWS], pac_x: i32, pac_y: i32, pac_dir: (i32, i32), pac_moved_dir: (i32, i32), fright_steps: u32,
+        ghosts: Vec<Ghost>,
+    }
 }
 
 define_env!(
@@ -102,26 +72,9 @@ define_env!(
 );
 
 impl PacmanEnv {
-    fn board(&self) -> GridBoard {
-        let (w, h) = self.base.res_f32();
-        let pad = (w.min(h) * 0.02).max(1.0);
-        let top = (h * 0.10).max(pad + 4.0);
-        GridBoard::new(
-            pad,
-            top,
-            (w - pad).max(pad + MAZE_COLS as f32),
-            (h - pad).max(top + MAZE_ROWS as f32),
-            MAZE_COLS,
-            MAZE_ROWS,
-        )
-    }
-
-    fn is_open(&self, gx: i32, gy: i32) -> bool {
-        gx >= 0
-            && gy >= 0
-            && (gx as usize) < MAZE_COLS
-            && (gy as usize) < MAZE_ROWS
-            && !self.s.walls[gy as usize][gx as usize]
+    crate::short_fns! {
+        fn board(&self) -> GridBoard => { let (w, h) = self.base.res_f32(); let pad = (w.min(h) * 0.02).max(1.0); let top = (h * 0.10).max(pad + 4.0); GridBoard::new( pad, top, (w - pad).max(pad + MAZE_COLS as f32), (h - pad).max(top + MAZE_ROWS as f32), MAZE_COLS, MAZE_ROWS, ) };
+        fn is_open(&self, gx: i32, gy: i32) -> bool => gx >= 0 && gy >= 0 && (gx as usize) < MAZE_COLS && (gy as usize) < MAZE_ROWS && !self.s.walls[gy as usize][gx as usize];
     }
 
     fn build_bg_cache(&mut self) {

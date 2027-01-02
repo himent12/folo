@@ -155,29 +155,15 @@ impl AdaptiveCropConfig {
     }
 }
 
-/// Strictly causal, deterministic, zero-steady-state-allocation motion-guided crop proposer.
-#[derive(Clone, Debug)]
-pub struct AdaptiveCropProposer {
-    cfg: AdaptiveCropConfig,
-    dims: Option<(u32, u32)>,
-    stride: u32,
-    w_work: usize,
-    h_work: usize,
-    gw: usize,
-    gh: usize,
-    curr_luma: Vec<u8>,
-    prev_luma: Vec<u8>,
-    prev2_luma: Vec<u8>,
-    ema_bg: Vec<f32>,
-    ema_clean: Vec<f32>,
-    salience: Vec<f32>,
-    residual: Vec<f64>,
-    prefix: Vec<f64>,
-    sorted_tracks: Vec<CropTrackHint>,
-    sweep_grid: Vec<TileRect>,
-    sweep_cursor: usize,
-    frames_seen: u64,
-    proposals: Vec<AdaptiveCropProposal>,
+crate::pub_structs! {
+    /// Strictly causal, deterministic, zero-steady-state-allocation motion-guided crop proposer.
+    #[derive(Clone, Debug)]
+    pub struct AdaptiveCropProposer {
+        cfg: AdaptiveCropConfig, dims: Option<(u32, u32)>, stride: u32, w_work: usize, h_work: usize, gw: usize, gh: usize, curr_luma: Vec<u8>,
+        prev_luma: Vec<u8>, prev2_luma: Vec<u8>, ema_bg: Vec<f32>, ema_clean: Vec<f32>, salience: Vec<f32>, residual: Vec<f64>,
+        prefix: Vec<f64>, sorted_tracks: Vec<CropTrackHint>, sweep_grid: Vec<TileRect>, sweep_cursor: usize, frames_seen: u64,
+        proposals: Vec<AdaptiveCropProposal>,
+    }
 }
 
 impl AdaptiveCropProposer {
@@ -209,29 +195,10 @@ impl AdaptiveCropProposer {
         })
     }
 
-    /// Borrow the active [`AdaptiveCropConfig`].
-    #[inline]
-    pub fn config(&self) -> &AdaptiveCropConfig {
-        &self.cfg
-    }
-
-    /// Reset temporal state (`ema_bg`, `frames_seen`, `sweep_cursor`) while preserving scratch
-    /// buffer capacities for zero steady-state reallocations.
-    pub fn reset(&mut self) {
-        self.ema_bg.fill(0.0);
-        self.frames_seen = 0;
-        self.sweep_cursor = 0;
-        self.proposals.clear();
-    }
-
-    /// Propose up to [`AdaptiveCropConfig::max_crops`] bounded high-resolution crop windows from
-    /// an RGB [`Image`] and causal track hints (`<= t - 1`).
-    pub fn propose_image(
-        &mut self,
-        frame: &Image,
-        tracks: &[CropTrackHint],
-    ) -> Result<&[AdaptiveCropProposal]> {
-        self.propose_rgb24(&frame.data, frame.width, frame.height, tracks)
+    crate::short_fns! {
+        #[inline] pub fn config(&self) -> &AdaptiveCropConfig => &self.cfg => "Borrow the active [`AdaptiveCropConfig`].";
+        pub fn reset(&mut self) => { self.ema_bg.fill(0.0); self.frames_seen = 0; self.sweep_cursor = 0; self.proposals.clear(); } => "Reset temporal state (`ema_bg`, `frames_seen`, `sweep_cursor`) while preserving scratch\nbuffer capacities for zero steady-state reallocations.";
+        pub fn propose_image( &mut self, frame: &Image, tracks: &[CropTrackHint], ) -> Result<&[AdaptiveCropProposal]> => self.propose_rgb24(&frame.data, frame.width, frame.height, tracks) => "Propose up to [`AdaptiveCropConfig::max_crops`] bounded high-resolution crop windows from\nan RGB [`Image`] and causal track hints (`<= t - 1`).";
     }
 
     /// Propose up to [`AdaptiveCropConfig::max_crops`] bounded high-resolution crop windows from
@@ -369,13 +336,7 @@ impl AdaptiveCropProposer {
         }
     }
 
-    #[inline]
-    fn pixel_motion_floored(&self, idx: usize, three_frame: bool) -> u8 {
-        let c = self.curr_luma[idx];
-        let d1 = c.abs_diff(self.prev_luma[idx]);
-        let diff = if three_frame { d1.min(c.abs_diff(self.prev2_luma[idx])) } else { d1 };
-        diff.saturating_sub(self.cfg.noise_floor)
-    }
+    crate::short_fns!(#[inline] fn pixel_motion_floored(&self, idx: usize, three_frame: bool) -> u8 => { let c = self.curr_luma[idx]; let d1 = c.abs_diff(self.prev_luma[idx]); let diff = if three_frame { d1.min(c.abs_diff(self.prev2_luma[idx])) } else { d1 }; diff.saturating_sub(self.cfg.noise_floor) };);
 
     fn compute_motion_salience(&mut self) {
         let (w_work, h_work) = (self.w_work, self.h_work);
@@ -616,22 +577,9 @@ impl AdaptiveCropProposer {
     }
 }
 
-#[inline]
-fn centered_clamped_rect(cx: f64, cy: f64, cw: u32, ch: u32, width: u32, height: u32) -> TileRect {
-    let rx = (cx - 0.5 * (cw as f64)).round().clamp(0.0, (width - cw) as f64) as u32;
-    let ry = (cy - 0.5 * (ch as f64)).round().clamp(0.0, (height - ch) as f64) as u32;
-    TileRect { x: rx, y: ry, width: cw, height: ch }
-}
-
-fn validate_rgb24_and_tracks(rgb: &[u8], width: u32, height: u32, tracks: &[CropTrackHint]) -> Result<()> {
-    validate_rgb24_dims_len(rgb.len(), width, height, "AdaptiveCropProposer")?;
-    for (i, tr) in tracks.iter().enumerate() {
-        ensure_omni!(
-            tr.center_px[0].is_finite() && tr.center_px[1].is_finite() && tr.priority.is_finite(),
-            "AdaptiveCropProposer: track hint [{i}] contains non-finite coordinates or priority: {tr:?}"
-        );
-    }
-    Ok(())
+crate::short_fns! {
+    #[inline] fn centered_clamped_rect(cx: f64, cy: f64, cw: u32, ch: u32, width: u32, height: u32) -> TileRect => { let rx = (cx - 0.5 * (cw as f64)).round().clamp(0.0, (width - cw) as f64) as u32; let ry = (cy - 0.5 * (ch as f64)).round().clamp(0.0, (height - ch) as f64) as u32; TileRect { x: rx, y: ry, width: cw, height: ch } };
+    fn validate_rgb24_and_tracks(rgb: &[u8], width: u32, height: u32, tracks: &[CropTrackHint]) -> Result<()> => { validate_rgb24_dims_len(rgb.len(), width, height, "AdaptiveCropProposer")?; for (i, tr) in tracks.iter().enumerate() { ensure_omni!( tr.center_px[0].is_finite() && tr.center_px[1].is_finite() && tr.priority.is_finite(), "AdaptiveCropProposer: track hint [{i}] contains non-finite coordinates or priority: {tr:?}" ); } Ok(()) };
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -658,45 +606,10 @@ fn zero_crop_core_residual(
     }
 }
 
-#[inline]
-fn inset_cell_span(
-    c0: usize,
-    c1: usize,
-    limit: usize,
-    pad: usize,
-    at_lo_edge: bool,
-    at_hi_edge: bool,
-) -> (usize, usize) {
-    let lo = if at_lo_edge { 0 } else { c0.saturating_add(pad) };
-    let hi = if at_hi_edge { limit } else { c1.saturating_sub(pad) };
-    if lo < hi {
-        (lo.min(limit), hi.min(limit))
-    } else {
-        let mid = ((c0 + c1) / 2).min(limit.saturating_sub(1));
-        (mid, (mid + 1).min(limit))
-    }
-}
-
-#[inline]
-fn build_prefix_sum<T: Copy + Into<f64>>(src: &[T], gw: usize, gh: usize, prefix: &mut [f64]) {
-    let stride = gw + 1;
-    prefix[..stride].fill(0.0);
-    for y in 0..gh {
-        let p_prev = y * stride;
-        let p_row = p_prev + stride;
-        let s_row = y * gw;
-        prefix[p_row] = 0.0;
-        let mut row_acc = 0.0f64;
-        for x in 0..gw {
-            row_acc += src[s_row + x].into();
-            prefix[p_row + x + 1] = prefix[p_prev + x + 1] + row_acc;
-        }
-    }
-}
-
-#[inline]
-fn rect_sum(prefix: &[f64], stride: usize, x0: usize, y0: usize, x1: usize, y1: usize) -> f64 {
-    prefix[y1 * stride + x1] - prefix[y0 * stride + x1] - prefix[y1 * stride + x0] + prefix[y0 * stride + x0]
+crate::short_fns! {
+    #[inline] fn inset_cell_span( c0: usize, c1: usize, limit: usize, pad: usize, at_lo_edge: bool, at_hi_edge: bool, ) -> (usize, usize) => { let lo = if at_lo_edge { 0 } else { c0.saturating_add(pad) }; let hi = if at_hi_edge { limit } else { c1.saturating_sub(pad) }; if lo < hi { (lo.min(limit), hi.min(limit)) } else { let mid = ((c0 + c1) / 2).min(limit.saturating_sub(1)); (mid, (mid + 1).min(limit)) } };
+    #[inline] fn build_prefix_sum<T: Copy + Into<f64>>(src: &[T], gw: usize, gh: usize, prefix: &mut [f64]) => { let stride = gw + 1; prefix[..stride].fill(0.0); for y in 0..gh { let p_prev = y * stride; let p_row = p_prev + stride; let s_row = y * gw; prefix[p_row] = 0.0; let mut row_acc = 0.0f64; for x in 0..gw { row_acc += src[s_row + x].into(); prefix[p_row + x + 1] = prefix[p_prev + x + 1] + row_acc; } } };
+    #[inline] fn rect_sum(prefix: &[f64], stride: usize, x0: usize, y0: usize, x1: usize, y1: usize) -> f64 => prefix[y1 * stride + x1] - prefix[y0 * stride + x1] - prefix[y1 * stride + x0] + prefix[y0 * stride + x0];
 }
 
 #[inline]

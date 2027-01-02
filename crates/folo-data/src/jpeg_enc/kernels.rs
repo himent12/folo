@@ -16,18 +16,7 @@ pub(super) const ZIGZAG: [u8; 64] = [
     46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
-/// Where the transform leaves the coefficient at `position` of a block, counted within the block: rows 0 and 4, then
-/// rows 2 and 6 interleaved, 1 and 5, 3 and 7.
-const fn place(position: usize) -> usize {
-    let (row, column) = (position / 8, position % 8);
-    match row {
-        0 => column,
-        4 => 8 + column,
-        2 | 6 => 16 + 2 * column + row / 4,
-        1 | 5 => 32 + 2 * column + row / 4,
-        _ => 48 + 2 * column + row / 4,
-    }
-}
+crate::short_fns!(const fn place(position: usize) -> usize => { let (row, column) = (position / 8, position % 8); match row { 0 => column, 4 => 8 + column, 2 | 6 => 16 + 2 * column + row / 4, 1 | 5 => 32 + 2 * column + row / 4, _ => 48 + 2 * column + row / 4, } } => "Where the transform leaves the coefficient at `position` of a block, counted within the block: rows 0 and 4, then\nrows 2 and 6 interleaved, 1 and 5, 3 and 7.";);
 
 /// The index in [`Coefficients`] of each coefficient of the first block, in the order of the scan.
 pub(super) const SLOT: [u8; 64] = {
@@ -41,50 +30,28 @@ pub(super) const SLOT: [u8; 64] = {
     slot
 };
 
-/// Quantized coefficients of two blocks: eight of the first, eight of the second, and so on. See [`SLOT`].
-///
-/// `repr(C)` keeps the fields in order, so that both arrays of 256 bytes are aligned like the whole.
-#[derive(Clone, Copy)]
-#[repr(C, align(32))]
-pub(super) struct Coefficients {
-    pub magnitude: [u16; 128],
-    /// The value, less one if it is negative: its low bits are those a JPEG stores.
-    pub bits: [i16; 128],
-    /// Which coefficients of each block are not zero, in the order of the scan.
-    pub nonzero: [u64; 2],
+crate::pub_structs! {
+    #[doc = "Quantized coefficients of two blocks: eight of the first, eight of the second, and so on. See [`SLOT`].\n\n`repr(C)` keeps the fields in order, so that both arrays of 256 bytes are aligned like the whole."]
+    #[derive(Clone, Copy)] #[repr(C, align(32))]
+    pub(super) struct Coefficients {
+        pub magnitude: [u16; 128], pub bits: [i16; 128] => "The value, less one if it is negative: its low bits are those a JPEG stores.",
+        pub nonzero: [u64; 2] => "Which coefficients of each block are not zero, in the order of the scan.",
+    }
 }
 
 impl Coefficients {
     pub const ZERO: Self = Coefficients { magnitude: [0; 128], bits: [0; 128], nonzero: [0; 2] };
 
-    /// The DC value of a block.
-    #[inline(always)]
-    pub fn dc(&self, side: usize) -> i32 {
-        let bits = i32::from(self.bits[8 * side]);
-        bits - (bits >> 31)
-    }
+    crate::short_fns!(#[inline(always)] pub fn dc(&self, side: usize) -> i32 => { let bits = i32::from(self.bits[8 * side]); bits - (bits >> 31) } => "The DC value of a block.";);
 }
 
-/// Division by the 64 steps of a quantization table, rounded to the nearest with halves away from zero.
-///
-/// `image` divides the magnitude, at most 1024, in `f32`. `(magnitude + half) * scale * reciprocal >> 21` is the same
-/// quotient for every step from 1 to 255.
-///
-/// `repr(C)` keeps the fields in order, so that all three arrays of 256 bytes are aligned like the whole.
-#[derive(Clone, Copy)]
-#[repr(C, align(32))]
-pub(super) struct Quantizer {
-    /// Steps as [`Coefficients`] is laid out.
-    half: [u16; 128],
-    scale: [u16; 128],
-    reciprocal: [u16; 128],
+crate::pub_structs! {
+    #[doc = "Division by the 64 steps of a quantization table, rounded to the nearest with halves away from zero.\n\n`image` divides the magnitude, at most 1024, in `f32`. `(magnitude + half) * scale * reciprocal >> 21` is the same\nquotient for every step from 1 to 255.\n\n`repr(C)` keeps the fields in order, so that all three arrays of 256 bytes are aligned like the whole."]
+    #[derive(Clone, Copy)] #[repr(C, align(32))]
+    pub(super) struct Quantizer { half: [u16; 128] => "Steps as [`Coefficients`] is laid out.", scale: [u16; 128], reciprocal: [u16; 128], }
 }
 
-impl Default for Quantizer {
-    fn default() -> Self {
-        Quantizer { half: [0; 128], scale: [0; 128], reciprocal: [0; 128] }
-    }
-}
+crate::impl_default!(Quantizer => { Quantizer { half: [0; 128], scale: [0; 128], reciprocal: [0; 128] } };);
 
 impl Quantizer {
     /// `steps` in the order of the scan.
@@ -119,20 +86,9 @@ impl Quantizer {
     }
 }
 
-/// `(a, b)` repeated, for `madd` on interleaved pairs.
-#[inline]
-#[target_feature(enable = "avx2")]
-fn pair(a: i16, b: i16) -> __m256i {
-    _mm256_set1_epi32(i32::from(a as u16) | i32::from(b) << 16)
-}
-
-/// Two rows as 32-bit values of which bits `SHIFT..SHIFT + 16` count, to interleaved 16-bit values. `UP` is
-/// `16 - SHIFT`.
-#[inline]
-#[target_feature(enable = "avx2")]
-fn interleave<const SHIFT: i32, const UP: i32>(a: __m256i, b: __m256i) -> __m256i {
-    const { assert!(SHIFT + UP == 16) };
-    _mm256_blend_epi16::<0xAA>(_mm256_srli_epi32::<SHIFT>(a), _mm256_slli_epi32::<UP>(b))
+crate::short_fns! {
+    #[inline] #[target_feature(enable = "avx2")] fn pair(a: i16, b: i16) -> __m256i => _mm256_set1_epi32(i32::from(a as u16) | i32::from(b) << 16) => "`(a, b)` repeated, for `madd` on interleaved pairs.";
+    #[inline] #[target_feature(enable = "avx2")] fn interleave<const SHIFT: i32, const UP: i32>(a: __m256i, b: __m256i) -> __m256i => { const { assert!(SHIFT + UP == 16) }; _mm256_blend_epi16::<0xAA>(_mm256_srli_epi32::<SHIFT>(a), _mm256_slli_epi32::<UP>(b)) } => "Two rows as 32-bit values of which bits `SHIFT..SHIFT + 16` count, to interleaved 16-bit values. `UP` is\n`16 - SHIFT`.";
 }
 
 /// Eight rows of eight, interleaved in pairs: rows 0 and 4, 2 and 6, 1 and 5, 3 and 7, each as its first four columns

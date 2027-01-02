@@ -88,40 +88,20 @@ pub fn chunk_episode_ranges(
     Ok(ranges)
 }
 
-/// RAII cleanup guard for the temporary frame-extraction subfolder inside a claimed output directory.
-struct ScratchDirGuard {
-    path: PathBuf,
-    cleaned: bool,
+crate::pub_structs! {
+    /// RAII cleanup guard for the temporary frame-extraction subfolder inside a claimed output directory.
+    struct ScratchDirGuard { path: PathBuf, cleaned: bool, }
 }
 
 impl ScratchDirGuard {
-    fn create(path: PathBuf) -> Result<Self> {
-        mkdir(&path)?;
-        Ok(ScratchDirGuard { path, cleaned: false })
-    }
-
-    /// Removes the scratch directory, retrying briefly on Windows if another process transiently holds a handle.
-    fn finish(mut self) -> Result<()> {
-        match retry_windows_rm(10, 50, || std::fs::remove_dir_all(&self.path)) {
-            Ok(()) => {
-                self.cleaned = true;
-                Ok(())
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                self.cleaned = true;
-                Ok(())
-            }
-            Err(e) => Err(DataError::io(&self.path, e)),
-        }
+    crate::short_fns! {
+        fn create(path: PathBuf) -> Result<Self> => { mkdir(&path)?; Ok(ScratchDirGuard { path, cleaned: false }) };
+        fn finish(mut self) -> Result<()> => { match retry_windows_rm(10, 50, || std::fs::remove_dir_all(&self.path)) { Ok(()) => { self.cleaned = true; Ok(()) } Err(e) if e.kind() == ErrorKind::NotFound => { self.cleaned = true; Ok(()) } Err(e) => Err(DataError::io(&self.path, e)), } } => "Removes the scratch directory, retrying briefly on Windows if another process transiently holds a handle.";
     }
 }
 
 impl Drop for ScratchDirGuard {
-    fn drop(&mut self) {
-        if !self.cleaned {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
-    }
+    crate::short_fns!(fn drop(&mut self) => { if !self.cleaned { let _ = std::fs::remove_dir_all(&self.path); } };);
 }
 
 fn run_ffmpeg(
@@ -149,16 +129,7 @@ fn run_ffmpeg(
     Ok(())
 }
 
-fn probe_ffmpeg(ffmpeg_bin: &Path) -> Result<()> {
-    let mut cmd = Command::new(ffmpeg_bin);
-    cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-version"]);
-    run_ffmpeg(ffmpeg_bin, cmd, |st, suf| {
-        DataError::Config(format!(
-            "ffmpeg binary `{}` failed `-version` check with {st}{suf}",
-            ffmpeg_bin.display()
-        ))
-    })
-}
+crate::short_fns!(fn probe_ffmpeg(ffmpeg_bin: &Path) -> Result<()> => { let mut cmd = Command::new(ffmpeg_bin); cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-version"]); run_ffmpeg(ffmpeg_bin, cmd, |st, suf| { DataError::Config(format!( "ffmpeg binary `{}` failed `-version` check with {st}{suf}", ffmpeg_bin.display() )) }) };);
 
 fn run_ffmpeg_extract(ffmpeg_bin: &Path, video_path: &Path, scratch_dir: &Path, fps: f32) -> Result<()> {
     let norm_scratch = crate::paths::normalize(scratch_dir);

@@ -14,11 +14,8 @@ use crate::rl::{OmniActorCritic, OmniRlFeatureMode};
 use super::turn::Point;
 use super::{MAX_CLASSES, OmniSteeringPolicy, OmniSteeringState, bounded_action};
 
-pub(super) struct Trials<'a, M> {
-    pub model: &'a M,
-    pub env: &'a dyn Environment,
-    pub space: ActionSpace,
-    pub steps: usize,
+crate::pub_structs! {
+    pub(super) struct Trials<'a, M> { pub model: &'a M, pub env: &'a dyn Environment, pub space: ActionSpace, pub steps: usize, }
 }
 
 pub(super) enum Controllers<'a> {
@@ -46,18 +43,7 @@ impl<M: OmniModel> Trials<'_, M> {
         Ok(object_relations(&s3, neck.n3.dtype())?.tensor)
     }
 
-    fn start(&self, env: &mut dyn Environment, seed: u64, id: usize) -> StepOut {
-        let mut obs = env.reset(mix_seed(&[seed, 0x0A16_C105, id as u64]));
-        let mut rng = Rng::derive(&[seed, 0x0A16_AA01, id as u64]);
-        let mut warm = ScriptedPolicy::new(PolicyKind::Random { sticky_prob: 0.2 });
-        for _ in 1..self.model.config().context_len {
-            if obs.done.is_done() {
-                break;
-            }
-            obs = env.step(&warm.act(env.name(), &self.space, &obs.info, &mut rng));
-        }
-        obs
-    }
+    crate::short_fns!(fn start(&self, env: &mut dyn Environment, seed: u64, id: usize) -> StepOut => { let mut obs = env.reset(mix_seed(&[seed, 0x0A16_C105, id as u64])); let mut rng = Rng::derive(&[seed, 0x0A16_AA01, id as u64]); let mut warm = ScriptedPolicy::new(PolicyKind::Random { sticky_prob: 0.2 }); for _ in 1..self.model.config().context_len { if obs.done.is_done() { break; } obs = env.step(&warm.act(env.name(), &self.space, &obs.info, &mut rng)); } obs };);
 
     pub fn steady(
         &self,

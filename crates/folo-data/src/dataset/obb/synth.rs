@@ -35,10 +35,7 @@ crate::data_structs! {
 }
 
 impl SyntheticObbConfig {
-    /// Fails with [`DataError::Config`] when the generator cannot use this config.
-    pub fn check(&self) -> Result<()> {
-        self.kinds().map(drop)
-    }
+    crate::short_fns!(pub fn check(&self) -> Result<()> => self.kinds().map(drop) => "Fails with [`DataError::Config`] when the generator cannot use this config.";);
 
     fn kinds(&self) -> Result<Vec<usize>> {
         ensure_cfg!(!self.classes.is_empty(), "synthetic dataset needs at least one class");
@@ -59,10 +56,7 @@ impl SyntheticObbConfig {
         crate::synthetic::resolve_shape_kinds(&self.classes, &OBB_SHAPES, "rotated shape", false)
     }
 
-    /// Number of training images; the rest are validation.
-    pub fn train_count(&self) -> usize {
-        crate::synthetic::train_count(self.images, self.val_fraction)
-    }
+    crate::short_fns!(pub fn train_count(&self) -> usize => crate::synthetic::train_count(self.images, self.val_fraction) => "Number of training images; the rest are validation.";);
 }
 
 /// The outline of shape `kind` in `b`, from sines and cosines that are the same on every platform.
@@ -119,26 +113,17 @@ fn layout(cfg: &SyntheticObbConfig, classes: usize, index: usize) -> (Vec<ObbTar
     (boxes, rng)
 }
 
-/// One split of the dataset a [`SyntheticObbConfig`] describes, drawn on demand.
-pub struct SyntheticObb {
-    cfg: SyntheticObbConfig,
-    kinds: Vec<usize>,
-    range: std::ops::Range<usize>,
+crate::pub_structs! {
+    /// One split of the dataset a [`SyntheticObbConfig`] describes, drawn on demand.
+    pub struct SyntheticObb { cfg: SyntheticObbConfig, kinds: Vec<usize>, range: std::ops::Range<usize>, }
 }
 
 impl SyntheticObb {
-    /// The `split` part of the dataset. The test split is empty.
-    pub fn new(cfg: SyntheticObbConfig, split: Split) -> Result<Self> {
-        let kinds = cfg.kinds()?;
-        let range = crate::synthetic::split_range(cfg.images, cfg.val_fraction, split);
-        Ok(SyntheticObb { cfg, kinds, range })
-    }
+    crate::short_fns!(pub fn new(cfg: SyntheticObbConfig, split: Split) -> Result<Self> => { let kinds = cfg.kinds()?; let range = crate::synthetic::split_range(cfg.images, cfg.val_fraction, split); Ok(SyntheticObb { cfg, kinds, range }) } => "The `split` part of the dataset. The test split is empty.";);
 }
 
 impl ObbSource for SyntheticObb {
-    fn len(&self) -> usize {
-        self.range.len()
-    }
+    crate::short_fns!(fn len(&self) -> usize => self.range.len(););
 
     fn get(&self, index: usize) -> Result<ObbSample> {
         if index >= self.len() {
@@ -151,9 +136,7 @@ impl ObbSource for SyntheticObb {
         Ok(ObbSample { image, boxes })
     }
 
-    fn class_names(&self) -> &[String] {
-        &self.cfg.classes
-    }
+    crate::short_fns!(fn class_names(&self) -> &[String] => &self.cfg.classes;);
 }
 
 /// Writes the synthetic dataset to `dir` (which must be new or empty) in YOLO-OBB format, for

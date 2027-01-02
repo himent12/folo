@@ -93,19 +93,7 @@ pub(crate) fn encode_context_rgb<W: WorldModel>(
     })
 }
 
-/// Validate `context_actions.len() <= frames.len().saturating_sub(1)` for frame-based resets.
-pub(crate) fn validate_context_actions_len(
-    frames_len: usize,
-    actions_len: usize,
-    caller: impl std::fmt::Display,
-) -> Result<()> {
-    let max_actions = frames_len.saturating_sub(1);
-    invalid_if!(
-        actions_len > max_actions,
-        "{caller}: got {actions_len} context_actions for {frames_len} frames (at most {max_actions} transitions between consecutive frames)"
-    );
-    Ok(())
-}
+crate::short_fns!(pub(crate) fn validate_context_actions_len( frames_len: usize, actions_len: usize, caller: impl std::fmt::Display, ) -> Result<()> => { let max_actions = frames_len.saturating_sub(1); invalid_if!( actions_len > max_actions, "{caller}: got {actions_len} context_actions for {frames_len} frames (at most {max_actions} transitions between consecutive frames)" ); Ok(()) } => "Validate `context_actions.len() <= frames.len().saturating_sub(1)` for frame-based resets.";);
 
 /// Validate `(context, action_history, memory)` together, returning `(latent_h, latent_w)`.
 #[allow(clippy::too_many_arguments)]
@@ -227,34 +215,10 @@ pub(crate) fn select_state_rows(
     Ok((gather(context)?, gather(action_history)?, memory.map(gather).transpose()?))
 }
 
-/// Ensure `t` is a detached, contiguous, zero-offset tensor whose backing storage length matches
-/// `t.numel()` exactly (avoiding GPU `ForwardPlans` replay misses or `B×` VRAM retention when a
-/// tensor originates from a `narrow()` slice).
-#[doc(hidden)]
-pub fn ensure_tight_dense(t: &Tensor) -> Result<Tensor> {
-    let tight =
-        t.is_contiguous() && t.layout().offset() == 0 && t.with_view(|v| v.storage.len()) == t.numel();
-    if tight {
-        return Ok(t.detach());
-    }
-    dense_copy(t)
-}
-
-/// Copy `t` into dense storage of its own.
-fn dense_copy(t: &Tensor) -> Result<Tensor> {
-    let _ng = no_grad();
-    let dst = Tensor::zeros_like(t)?;
-    dst.copy_from(t)?;
-    Ok(dst)
-}
-
-/// Copy a memory state that is still read after other model calls. It is the model's own output tensor, and a
-/// custom model may write its next output into the same buffer.
-pub(crate) fn own_memory(memory: &mut Option<Tensor>) -> Result<()> {
-    if let Some(memory) = memory {
-        *memory = dense_copy(memory)?;
-    }
-    Ok(())
+crate::short_fns! {
+    #[doc(hidden)] pub fn ensure_tight_dense(t: &Tensor) -> Result<Tensor> => { let tight = t.is_contiguous() && t.layout().offset() == 0 && t.with_view(|v| v.storage.len()) == t.numel(); if tight { return Ok(t.detach()); } dense_copy(t) } => "Ensure `t` is a detached, contiguous, zero-offset tensor whose backing storage length matches\n`t.numel()` exactly (avoiding GPU `ForwardPlans` replay misses or `B×` VRAM retention when a\ntensor originates from a `narrow()` slice).";
+    fn dense_copy(t: &Tensor) -> Result<Tensor> => { let _ng = no_grad(); let dst = Tensor::zeros_like(t)?; dst.copy_from(t)?; Ok(dst) } => "Copy `t` into dense storage of its own.";
+    pub(crate) fn own_memory(memory: &mut Option<Tensor>) -> Result<()> => { if let Some(memory) = memory { *memory = dense_copy(memory)?; } Ok(()) } => "Copy a memory state that is still read after other model calls. It is the model's own output tensor, and a\ncustom model may write its next output into the same buffer.";
 }
 
 /// Validate that `dims` element count and byte size for `dtype` do not exceed `isize::MAX`
@@ -312,22 +276,7 @@ pub fn init_memory_with_dtype(
     Ok(Some(Tensor::zeros_with(shape, mem_dtype, device)?))
 }
 
-pub(crate) fn init_batched_memory<W: WorldModel>(
-    model: &W,
-    batch_size: usize,
-    latent_hw: [usize; 2],
-    dtype: DType,
-    device: Device,
-) -> Result<Option<Tensor>> {
-    init_memory_with_dtype(
-        model.memory_shape(batch_size, latent_hw),
-        batch_size,
-        latent_hw,
-        model.memory_dtype(dtype),
-        device,
-        "BatchedRolloutEngine memory",
-    )
-}
+crate::short_fns!(pub(crate) fn init_batched_memory<W: WorldModel>( model: &W, batch_size: usize, latent_hw: [usize; 2], dtype: DType, device: Device, ) -> Result<Option<Tensor>> => init_memory_with_dtype( model.memory_shape(batch_size, latent_hw), batch_size, latent_hw, model.memory_dtype(dtype), device, "BatchedRolloutEngine memory", ););
 
 /// Pre-cache discrete action tensors `0..num_actions` (plus optional null token at `num_actions`) on `device`.
 #[doc(hidden)]
@@ -377,17 +326,7 @@ pub fn empty_batched_action_history(
     })
 }
 
-/// Build a single-episode (`B = 1`) right-aligned action history tensor from chronological `context_actions`.
-#[doc(hidden)]
-pub fn build_single_action_history(
-    cfg: &WorldActionConfig,
-    context_len: usize,
-    context_actions: &[Action],
-    dtype: DType,
-    device: Device,
-) -> Result<Tensor> {
-    build_batched_action_history(cfg, context_len, &[context_actions], dtype, device)
-}
+crate::short_fns!(#[doc(hidden)] pub fn build_single_action_history( cfg: &WorldActionConfig, context_len: usize, context_actions: &[Action], dtype: DType, device: Device, ) -> Result<Tensor> => build_batched_action_history(cfg, context_len, &[context_actions], dtype, device) => "Build a single-episode (`B = 1`) right-aligned action history tensor from chronological `context_actions`.";);
 
 fn visit_action_tail(
     episode_actions: &[&[Action]],
@@ -479,16 +418,7 @@ pub fn null_action_batch_tensor(
     })
 }
 
-/// Build a single-item (`B = 1`) null action token on `(dtype, device)`.
-#[doc(hidden)]
-pub fn null_action_step_tensor(
-    cfg: &WorldActionConfig,
-    use_history: bool,
-    dtype: DType,
-    device: Device,
-) -> Result<Tensor> {
-    null_action_batch_tensor(cfg, 1, use_history, dtype, device)
-}
+crate::short_fns!(#[doc(hidden)] pub fn null_action_step_tensor( cfg: &WorldActionConfig, use_history: bool, dtype: DType, device: Device, ) -> Result<Tensor> => null_action_batch_tensor(cfg, 1, use_history, dtype, device) => "Build a single-item (`B = 1`) null action token on `(dtype, device)`.";);
 
 /// Validate a slice of actions against `action_cfg`.
 #[doc(hidden)]
@@ -520,25 +450,7 @@ pub fn validate_action_slice(action_cfg: &WorldActionConfig, actions: &[Action],
     Ok(())
 }
 
-/// Validate and pack a single (`B = 1`) step action on `(dtype, device)`.
-#[doc(hidden)]
-pub fn encode_single_action_tensor(
-    action_cfg: &WorldActionConfig,
-    action: &Action,
-    use_history: bool,
-    dtype: DType,
-    device: Device,
-) -> Result<Tensor> {
-    prepare_action_batch_tensor_for(
-        action_cfg,
-        std::slice::from_ref(action),
-        1,
-        use_history,
-        dtype,
-        device,
-        "encode_single_action_tensor",
-    )
-}
+crate::short_fns!(#[doc(hidden)] pub fn encode_single_action_tensor( action_cfg: &WorldActionConfig, action: &Action, use_history: bool, dtype: DType, device: Device, ) -> Result<Tensor> => prepare_action_batch_tensor_for( action_cfg, std::slice::from_ref(action), 1, use_history, dtype, device, "encode_single_action_tensor", ) => "Validate and pack a single (`B = 1`) step action on `(dtype, device)`.";);
 
 /// Validate and pack the actions for one step on the rollout device with an explicit caller label.
 #[doc(hidden)]
@@ -605,25 +517,7 @@ pub fn prepare_action_batch_tensor_for(
     }
 }
 
-/// Validate and pack the actions for one step on the rollout device.
-pub(crate) fn prepare_action_batch_tensor(
-    action_cfg: &WorldActionConfig,
-    actions: &[Action],
-    batch_size: usize,
-    use_history: bool,
-    dtype: DType,
-    device: Device,
-) -> Result<Tensor> {
-    prepare_action_batch_tensor_for(
-        action_cfg,
-        actions,
-        batch_size,
-        use_history,
-        dtype,
-        device,
-        "BatchedRolloutEngine::step_batch",
-    )
-}
+crate::short_fns!(pub(crate) fn prepare_action_batch_tensor( action_cfg: &WorldActionConfig, actions: &[Action], batch_size: usize, use_history: bool, dtype: DType, device: Device, ) -> Result<Tensor> => prepare_action_batch_tensor_for( action_cfg, actions, batch_size, use_history, dtype, device, "BatchedRolloutEngine::step_batch", ) => "Validate and pack the actions for one step on the rollout device.";);
 
 /// Validate an action-history tensor's shape, device, and dtype.
 #[doc(hidden)]
@@ -692,72 +586,27 @@ pub fn validate_memory_with_dtype(
     }
 }
 
-pub(crate) fn validate_memory<W: WorldModel>(
-    model: &W,
-    memory: &Option<Tensor>,
-    batch_size: usize,
-    latent_hw: [usize; 2],
-    device: Device,
-    dtype: DType,
-    caller: &str,
-) -> Result<()> {
-    validate_memory_with_dtype(
-        model.memory_shape(batch_size, latent_hw),
-        memory,
-        batch_size,
-        latent_hw,
-        device,
-        model.memory_dtype(dtype),
-        caller,
-    )
-}
+crate::short_fns!(pub(crate) fn validate_memory<W: WorldModel>( model: &W, memory: &Option<Tensor>, batch_size: usize, latent_hw: [usize; 2], device: Device, dtype: DType, caller: &str, ) -> Result<()> => validate_memory_with_dtype( model.memory_shape(batch_size, latent_hw), memory, batch_size, latent_hw, device, model.memory_dtype(dtype), caller, ););
 
 pub(crate) type PlanSlotKey = ([u64; 15], usize, usize, usize);
 
-pub(crate) struct PlannedStepOutput {
-    pub frames: Option<Tensor>,
-    pub raw_latents: Tensor,
-    pub next_context: Tensor,
-    pub next_action_history: Option<Tensor>,
-    pub next_memory: Option<Tensor>,
-    pub reward_tensor: Option<Tensor>,
-    pub done_logits: Option<Tensor>,
-}
-
-/// Manage cached ODE plans, model tensors and output slots shared by both rollout engines.
-pub(crate) struct RolloutPlanRunner {
-    plans: ForwardPlans,
-    slot_masks: HashMap<PlanSlotKey, u8>,
-    externals: Vec<Tensor>,
-    pub(crate) device: Device,
-    pub(crate) dtype: DType,
+crate::pub_structs! {
+    pub(crate) struct PlannedStepOutput {
+        pub frames: Option<Tensor>, pub raw_latents: Tensor, pub next_context: Tensor, pub next_action_history: Option<Tensor>,
+        pub next_memory: Option<Tensor>, pub reward_tensor: Option<Tensor>, pub done_logits: Option<Tensor>,
+    }
+    /// Manage cached ODE plans, model tensors and output slots shared by both rollout engines.
+    pub(crate) struct RolloutPlanRunner {
+        plans: ForwardPlans, slot_masks: HashMap<PlanSlotKey, u8>, externals: Vec<Tensor>, pub(crate) device: Device, pub(crate) dtype: DType,
+    }
 }
 
 impl RolloutPlanRunner {
-    /// Create an empty plan cache with the model tensors available to each replay.
-    pub(crate) fn new<W: WorldModel>(model: &W) -> Self {
-        Self {
-            plans: ForwardPlans::new(),
-            slot_masks: HashMap::new(),
-            externals: model.named_tensors().into_iter().map(|nt| nt.tensor).collect(),
-            device: model.device(),
-            dtype: model.weight_dtype(),
-        }
-    }
-
-    /// Enable or disable replay of captured forward plans.
-    pub(crate) fn set_plans_enabled(&self, on: bool) {
-        self.plans.set_enabled(on);
-    }
-
-    /// Count completed forward plan replays.
-    pub(crate) fn plan_replays(&self) -> u64 {
-        self.plans.replays()
-    }
-
-    /// Return the reason plan capture or replay was refused, if available.
-    pub(crate) fn plan_refusal(&self) -> Option<String> {
-        self.plans.refusal()
+    crate::short_fns! {
+        pub(crate) fn new<W: WorldModel>(model: &W) -> Self => { Self { plans: ForwardPlans::new(), slot_masks: HashMap::new(), externals: model.named_tensors().into_iter().map(|nt| nt.tensor).collect(), device: model.device(), dtype: model.weight_dtype(), } } => "Create an empty plan cache with the model tensors available to each replay.";
+        pub(crate) fn set_plans_enabled(&self, on: bool) => { self.plans.set_enabled(on); } => "Enable or disable replay of captured forward plans.";
+        pub(crate) fn plan_replays(&self) -> u64 => self.plans.replays() => "Count completed forward plan replays.";
+        pub(crate) fn plan_refusal(&self) -> Option<String> => self.plans.refusal() => "Return the reason plan capture or replay was refused, if available.";
     }
 
     /// Shared [`ForwardPlans::run_many`] ODE integration, output slot-mask verification, and state

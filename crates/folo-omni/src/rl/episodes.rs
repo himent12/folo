@@ -21,18 +21,9 @@ use super::model::OmniActorCritic;
 const PRIORITY_EPS: f32 = 1e-3;
 const PRIORITY_EMA_ALPHA: f32 = 0.5;
 
-fn upload_f32(buf: Vec<f32>, shape: impl Into<Shape>, dtype: DType, dev: Device) -> Result<Tensor> {
-    crate::engine::cast_dtype_device(Tensor::from_vec(buf, shape)?, dtype, dev)
-}
-
-#[inline]
-fn pack_rgb(rgb: &[u8], plane: usize, dst: &mut [f32], to_neg_one: bool) {
-    let lut = if to_neg_one {
-        &crate::engine::helpers::U8_TO_NEG_ONE_LUT
-    } else {
-        &crate::engine::helpers::U8_TO_ZERO_ONE_LUT
-    };
-    crate::engine::helpers::pack_rgb_lut(rgb, plane, dst, lut);
+crate::short_fns! {
+    fn upload_f32(buf: Vec<f32>, shape: impl Into<Shape>, dtype: DType, dev: Device) -> Result<Tensor> => crate::engine::cast_dtype_device(Tensor::from_vec(buf, shape)?, dtype, dev);
+    #[inline] fn pack_rgb(rgb: &[u8], plane: usize, dst: &mut [f32], to_neg_one: bool) => { let lut = if to_neg_one { &crate::engine::helpers::U8_TO_NEG_ONE_LUT } else { &crate::engine::helpers::U8_TO_ZERO_ONE_LUT }; crate::engine::helpers::pack_rgb_lut(rgb, plane, dst, lut); };
 }
 
 folo_data::data_structs! {
@@ -108,100 +99,27 @@ impl OmniRlEpisode {
         Ok(())
     }
 
-    pub(crate) fn validate_action_bounds(&self, action_space: &ActionSpace) -> Result<()> {
-        if let ActionSpace::Continuous { dim, low, high, .. } = action_space {
-            for t in 0..self.num_frames.saturating_sub(1) {
-                for d in 0..*dim {
-                    let v = self.actions_continuous[t * dim + d];
-                    ensure_omni!(
-                        v.is_finite() && v >= low[d] && v <= high[d],
-                        "OmniRlEpisode: transition {t} continuous action dim {d} value {v} is out of bounds [{}, {}]",
-                        low[d],
-                        high[d]
-                    );
-                }
-            }
-        }
-        Ok(())
-    }
-
-    #[inline]
-    pub(crate) fn frame_elems(&self) -> usize {
-        self.frame_shape[0] * self.frame_shape[1] * self.frame_shape[2]
-    }
-
-    #[inline]
-    pub(crate) fn frame_slice(&self, frame_idx: usize) -> &[f32] {
-        let elems = self.frame_elems();
-        &self.frames[frame_idx * elems..(frame_idx + 1) * elems]
+    crate::short_fns! {
+        pub(crate) fn validate_action_bounds(&self, action_space: &ActionSpace) -> Result<()> => { if let ActionSpace::Continuous { dim, low, high, .. } = action_space { for t in 0..self.num_frames.saturating_sub(1) { for d in 0..*dim { let v = self.actions_continuous[t * dim + d]; ensure_omni!( v.is_finite() && v >= low[d] && v <= high[d], "OmniRlEpisode: transition {t} continuous action dim {d} value {v} is out of bounds [{}, {}]", low[d], high[d] ); } } } Ok(()) };
+        #[inline] pub(crate) fn frame_elems(&self) -> usize => self.frame_shape[0] * self.frame_shape[1] * self.frame_shape[2];
+        #[inline] pub(crate) fn frame_slice(&self, frame_idx: usize) -> &[f32] => { let elems = self.frame_elems(); &self.frames[frame_idx * elems..(frame_idx + 1) * elems] };
     }
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct CachedRlEpisode {
-    pub episode: OmniRlEpisode,
-    pub features: Vec<f32>,
-    pub feature_dim: usize,
-    pub feature_mode: OmniRlFeatureMode,
-    pub scored_rewards: Option<Vec<f32>>,
-    pub priority: f32,
-    pub transition_priorities: Vec<f32>,
+crate::pub_structs! {
+    #[derive(Debug, Clone)]
+    pub(crate) struct CachedRlEpisode {
+        pub episode: OmniRlEpisode, pub features: Vec<f32>, pub feature_dim: usize, pub feature_mode: OmniRlFeatureMode,
+        pub scored_rewards: Option<Vec<f32>>, pub priority: f32, pub transition_priorities: Vec<f32>,
+    }
 }
 
 impl CachedRlEpisode {
-    pub(crate) fn new(
-        episode: OmniRlEpisode,
-        features: Vec<f32>,
-        feature_dim: usize,
-        feature_mode: OmniRlFeatureMode,
-        scored_rewards: Option<Vec<f32>>,
-        initial_priority: f32,
-    ) -> Self {
-        let p = initial_priority.max(1.0);
-        let t_len = episode.num_frames.saturating_sub(1);
-        Self {
-            episode,
-            features,
-            feature_dim,
-            feature_mode,
-            scored_rewards,
-            priority: p,
-            transition_priorities: vec![p; t_len],
-        }
-    }
-
-    #[inline]
-    pub(crate) fn feature_slice(&self, frame_idx: usize) -> &[f32] {
-        let off = frame_idx * self.feature_dim;
-        &self.features[off..off + self.feature_dim]
-    }
-
-    fn check_features_match(
-        &self,
-        ep_idx: usize,
-        mode: OmniRlFeatureMode,
-        dim: usize,
-        caller: &str,
-    ) -> Result<()> {
-        ensure_omni!(
-            self.feature_mode == mode && self.feature_dim == dim,
-            "{caller}: episode {ep_idx} cached features ({:?}, dim={}) != expected ({mode:?}, dim={dim})",
-            self.feature_mode,
-            self.feature_dim
-        );
-        Ok(())
-    }
-
-    #[inline]
-    pub(crate) fn update_priority(&mut self, t: usize, td_error_abs: f32) {
-        if !td_error_abs.is_finite() {
-            return;
-        }
-        let target = td_error_abs.abs() + PRIORITY_EPS;
-        self.priority = (1.0 - PRIORITY_EMA_ALPHA) * self.priority + PRIORITY_EMA_ALPHA * target;
-        if let Some(slot) = self.transition_priorities.get_mut(t) {
-            *slot = target;
-        }
+    crate::short_fns! {
+        pub(crate) fn new( episode: OmniRlEpisode, features: Vec<f32>, feature_dim: usize, feature_mode: OmniRlFeatureMode, scored_rewards: Option<Vec<f32>>, initial_priority: f32, ) -> Self => { let p = initial_priority.max(1.0); let t_len = episode.num_frames.saturating_sub(1); Self { episode, features, feature_dim, feature_mode, scored_rewards, priority: p, transition_priorities: vec![p; t_len], } };
+        #[inline] pub(crate) fn feature_slice(&self, frame_idx: usize) -> &[f32] => { let off = frame_idx * self.feature_dim; &self.features[off..off + self.feature_dim] };
+        fn check_features_match( &self, ep_idx: usize, mode: OmniRlFeatureMode, dim: usize, caller: &str, ) -> Result<()> => { ensure_omni!( self.feature_mode == mode && self.feature_dim == dim, "{caller}: episode {ep_idx} cached features ({:?}, dim={}) != expected ({mode:?}, dim={dim})", self.feature_mode, self.feature_dim ); Ok(()) };
+        #[inline] pub(crate) fn update_priority(&mut self, t: usize, td_error_abs: f32) => { if !td_error_abs.is_finite() { return; } let target = td_error_abs.abs() + PRIORITY_EPS; self.priority = (1.0 - PRIORITY_EMA_ALPHA) * self.priority + PRIORITY_EMA_ALPHA * target; if let Some(slot) = self.transition_priorities.get_mut(t) { *slot = target; } };
     }
 }
 
@@ -473,29 +391,9 @@ pub(crate) fn build_cached_episode(
     Ok(CachedRlEpisode::new(episode, features, feature_dim, feature_mode, rewards, init_priority))
 }
 
-pub(crate) fn checked_scores_to_f32(vals: &[f64]) -> Result<Vec<f32>> {
-    vals.iter()
-        .enumerate()
-        .map(|(i, &v)| {
-            let f = v as f32;
-            ensure_omni!(f.is_finite(), "build_cached_episode: scored transition[{i}] ({v}) overflowed f32");
-            Ok(f)
-        })
-        .collect()
-}
-
-pub(crate) fn sample_transition_coords(
-    episodes: &[CachedRlEpisode],
-    count: usize,
-    rng: &mut Rng,
-) -> Vec<(usize, usize)> {
-    (0..count)
-        .map(|_| {
-            let ep_idx = (rng.next_u64() as usize) % episodes.len();
-            let t = (rng.next_u64() as usize) % (episodes[ep_idx].episode.num_frames - 1);
-            (ep_idx, t)
-        })
-        .collect()
+crate::short_fns! {
+    pub(crate) fn checked_scores_to_f32(vals: &[f64]) -> Result<Vec<f32>> => vals.iter() .enumerate() .map(|(i, &v)| { let f = v as f32; ensure_omni!(f.is_finite(), "build_cached_episode: scored transition[{i}] ({v}) overflowed f32"); Ok(f) }) .collect();
+    pub(crate) fn sample_transition_coords( episodes: &[CachedRlEpisode], count: usize, rng: &mut Rng, ) -> Vec<(usize, usize)> => (0..count) .map(|_| { let ep_idx = (rng.next_u64() as usize) % episodes.len(); let t = (rng.next_u64() as usize) % (episodes[ep_idx].episode.num_frames - 1); (ep_idx, t) }) .collect();
 }
 
 pub(crate) fn sample_prioritized_transition_coords(
@@ -567,24 +465,20 @@ pub(crate) fn pack_cached_features_tensor(
     upload_f32(buf, [coords.len(), feature_dim], DType::F32, device)
 }
 
-pub(crate) struct OfflineCriticBatch {
-    pub feats: Tensor,
-    pub targets: Tensor,
-    pub discrete_actions: Option<Tensor>,
+crate::pub_structs! {
+    pub(crate) struct OfflineCriticBatch { pub feats: Tensor, pub targets: Tensor, pub discrete_actions: Option<Tensor>, }
 }
 
 /// Rows of a value trace per target critic pass.
 const TRACE_CHUNK: usize = 1024;
 
-/// Logged transitions drawn for the critic. Their bootstrap values are still on the device, so a caller can
-/// read them together with other results.
-pub(crate) struct OfflineCriticDraw {
-    coords: Vec<(usize, usize)>,
-    feats: Tensor,
-    discrete_actions: Option<Tensor>,
-    /// Target critic values. `V(s_{t+1})` per draw for one-step targets, else the rows of [`Self::traces`].
-    bootstrap: Vec<Tensor>,
-    traces: bool,
+crate::pub_structs! {
+    #[doc = "Logged transitions drawn for the critic. Their bootstrap values are still on the device, so a caller can\nread them together with other results."]
+    pub(crate) struct OfflineCriticDraw {
+        coords: Vec<(usize, usize)>, feats: Tensor, discrete_actions: Option<Tensor>,
+        bootstrap: Vec<Tensor> => "Target critic values. `V(s_{t+1})` per draw for one-step targets, else the rows of [`Self::traces`].",
+        traces: bool,
+    }
 }
 
 impl OfflineCriticDraw {
@@ -648,17 +542,9 @@ impl OfflineCriticDraw {
         Ok(Some(Self { coords, feats, discrete_actions, bootstrap, traces }))
     }
 
-    /// Draws grouped by episode and sorted by time. For a state-value trace, the earliest draw in each
-    /// episode needs every subsequent value. A later draw in that episode can reuse the same suffix.
-    fn traces(coords: &[(usize, usize)]) -> Vec<Vec<usize>> {
-        let mut order: Vec<_> = (0..coords.len()).collect();
-        order.sort_unstable_by_key(|&i| coords[i]);
-        order.chunk_by(|&i, &j| coords[i].0 == coords[j].0).map(<[usize]>::to_vec).collect()
-    }
-
-    /// Tensors [`Self::finish`] needs on the host, in order.
-    pub(crate) fn bootstrap(&self) -> &[Tensor] {
-        &self.bootstrap
+    crate::short_fns! {
+        fn traces(coords: &[(usize, usize)]) -> Vec<Vec<usize>> => { let mut order: Vec<_> = (0..coords.len()).collect(); order.sort_unstable_by_key(|&i| coords[i]); order.chunk_by(|&i, &j| coords[i].0 == coords[j].0).map(<[usize]>::to_vec).collect() } => "Draws grouped by episode and sorted by time. For a state-value trace, the earliest draw in each\nepisode needs every subsequent value. A later draw in that episode can reuse the same suffix.";
+        pub(crate) fn bootstrap(&self) -> &[Tensor] => &self.bootstrap => "Tensors [`Self::finish`] needs on the host, in order.";
     }
 
     /// Compute the targets from host copies of [`Self::bootstrap`].
@@ -802,31 +688,10 @@ pub(crate) fn pack_action_history_tensors(
     }
 }
 
-pub(crate) fn pack_collected_actions(
-    actions: &[Action],
-    action_cfg: &WorldActionConfig,
-) -> Result<(Vec<u32>, Vec<f32>)> {
-    unpack_actions(actions, action_cfg, "collect_env_episodes")
-}
-
-fn reset_clamped_start(ep: &OmniRlEpisode, t: usize, context_len: usize) -> usize {
-    let window_start = t.saturating_sub(context_len.saturating_sub(1));
-    let scan_end = if t + 1 == ep.num_frames { t.saturating_sub(1) } else { t };
-    (window_start..scan_end).rev().find(|&k| ep.dones[k] != DoneFlag::Running).map_or(window_start, |k| k + 1)
-}
-
-fn encode_rgb_chunk(
-    codec: &dyn SpatialCodec,
-    rgb_buf: Vec<f32>,
-    chunk_len: usize,
-    h: usize,
-    w: usize,
-    device: Device,
-) -> Result<Vec<f32>> {
-    let cpu_rgb = Tensor::from_vec(rgb_buf, [chunk_len, 3, h, w])?;
-    let inp = if codec.is_pixel_identity() { cpu_rgb } else { move_to(cpu_rgb, device)? };
-    let z = with_autocast(false, || codec.encode(&inp))?;
-    download_f32_vec(&z)
+crate::short_fns! {
+    pub(crate) fn pack_collected_actions( actions: &[Action], action_cfg: &WorldActionConfig, ) -> Result<(Vec<u32>, Vec<f32>)> => unpack_actions(actions, action_cfg, "collect_env_episodes");
+    fn reset_clamped_start(ep: &OmniRlEpisode, t: usize, context_len: usize) -> usize => { let window_start = t.saturating_sub(context_len.saturating_sub(1)); let scan_end = if t + 1 == ep.num_frames { t.saturating_sub(1) } else { t }; (window_start..scan_end).rev().find(|&k| ep.dones[k] != DoneFlag::Running).map_or(window_start, |k| k + 1) };
+    fn encode_rgb_chunk( codec: &dyn SpatialCodec, rgb_buf: Vec<f32>, chunk_len: usize, h: usize, w: usize, device: Device, ) -> Result<Vec<f32>> => { let cpu_rgb = Tensor::from_vec(rgb_buf, [chunk_len, 3, h, w])?; let inp = if codec.is_pixel_identity() { cpu_rgb } else { move_to(cpu_rgb, device)? }; let z = with_autocast(false, || codec.encode(&inp))?; download_f32_vec(&z) };
 }
 
 #[cfg(test)]

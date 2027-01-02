@@ -118,16 +118,7 @@ fn ensemble_mean_and_dispersion_4d(t: &Tensor, b: usize, k: usize) -> Result<(Te
     Ok((cast_dtype(mean_t, orig_dt)?, disp))
 }
 
-fn ensemble_mean_only_4d(t: &Tensor, b: usize, k: usize) -> Result<Tensor> {
-    let (bk, c, h, w) = t.dims4()?;
-    ensure_omni!(bk == b * k, "ensemble_mean_only_4d: expected batch {}, got {bk}", b * k);
-    if k == 1 {
-        return Ok(t.clone());
-    }
-    let orig_dt = t.dtype();
-    let mean_t = cast_dtype(t.clone(), DType::F32)?.reshape([b, k, c, h, w])?.mean(1, false)?;
-    cast_dtype(mean_t, orig_dt)
-}
+crate::short_fns!(fn ensemble_mean_only_4d(t: &Tensor, b: usize, k: usize) -> Result<Tensor> => { let (bk, c, h, w) = t.dims4()?; ensure_omni!(bk == b * k, "ensemble_mean_only_4d: expected batch {}, got {bk}", b * k); if k == 1 { return Ok(t.clone()); } let orig_dt = t.dtype(); let mean_t = cast_dtype(t.clone(), DType::F32)?.reshape([b, k, c, h, w])?.mean(1, false)?; cast_dtype(mean_t, orig_dt) };);
 
 /// Run `num_samples` (`K >= 1`) Rectified Flow trajectories in a single batched `[B * K, ...]`
 /// dynamics pass, extracting [`OmniPerceptionContext`] **ONCE** at batch size `B` and tiling

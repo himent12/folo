@@ -12,53 +12,14 @@ crate::data_structs! {
 }
 
 impl BBox {
-    /// Creates a box from normalised centre coordinates.
-    pub const fn new(class: u32, cx: f32, cy: f32, w: f32, h: f32) -> Self {
-        BBox { class, cx, cy, w, h }
-    }
-
-    /// Creates a box from normalised corners `x1, y1, x2, y2`.
-    pub fn from_xyxy(class: u32, [x1, y1, x2, y2]: [f32; 4]) -> Self {
-        BBox { class, cx: 0.5 * (x1 + x2), cy: 0.5 * (y1 + y2), w: x2 - x1, h: y2 - y1 }
-    }
-
-    /// Creates a box from pixel corners in an image of `width x height`.
-    /// Returns an empty box at the origin if `width == 0` or `height == 0`.
-    pub fn from_pixel_xyxy(class: u32, [x1, y1, x2, y2]: [f32; 4], width: u32, height: u32) -> Self {
-        if width == 0 || height == 0 {
-            return BBox::new(class, 0.0, 0.0, 0.0, 0.0);
-        }
-        let (iw, ih) = (1.0 / width as f32, 1.0 / height as f32);
-        BBox::from_xyxy(class, [x1 * iw, y1 * ih, x2 * iw, y2 * ih])
-    }
-
-    /// Normalised corners `[x1, y1, x2, y2]`.
-    pub fn xyxy(&self) -> [f32; 4] {
-        let (hw, hh) = (0.5 * self.w, 0.5 * self.h);
-        [self.cx - hw, self.cy - hh, self.cx + hw, self.cy + hh]
-    }
-
-    /// Pixel corners `[x1, y1, x2, y2]` in an image of `width x height`.
-    pub fn pixel_xyxy(&self, width: u32, height: u32) -> [f32; 4] {
-        let [x1, y1, x2, y2] = self.xyxy();
-        let (w, h) = (width as f32, height as f32);
-        [x1 * w, y1 * h, x2 * w, y2 * h]
-    }
-
-    /// Normalised area `w * h`.
-    pub fn area(&self) -> f32 {
-        self.w * self.h
-    }
-
-    /// The box clipped to the unit square (may become empty; never has negative width or height).
-    pub fn clipped(&self) -> BBox {
-        let [x1, y1, x2, y2] = self.xyxy();
-        let c = |v: f32| if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
-        let cx1 = c(x1);
-        let cy1 = c(y1);
-        let cx2 = c(x2).max(cx1);
-        let cy2 = c(y2).max(cy1);
-        BBox::from_xyxy(self.class, [cx1, cy1, cx2, cy2])
+    crate::short_fns! {
+        pub const fn new(class: u32, cx: f32, cy: f32, w: f32, h: f32) -> Self => { BBox { class, cx, cy, w, h } } => "Creates a box from normalised centre coordinates.";
+        pub fn from_xyxy(class: u32, [x1, y1, x2, y2]: [f32; 4]) -> Self => { BBox { class, cx: 0.5 * (x1 + x2), cy: 0.5 * (y1 + y2), w: x2 - x1, h: y2 - y1 } } => "Creates a box from normalised corners `x1, y1, x2, y2`.";
+        pub fn from_pixel_xyxy(class: u32, [x1, y1, x2, y2]: [f32; 4], width: u32, height: u32) -> Self => { if width == 0 || height == 0 { return BBox::new(class, 0.0, 0.0, 0.0, 0.0); } let (iw, ih) = (1.0 / width as f32, 1.0 / height as f32); BBox::from_xyxy(class, [x1 * iw, y1 * ih, x2 * iw, y2 * ih]) } => "Creates a box from pixel corners in an image of `width x height`.\nReturns an empty box at the origin if `width == 0` or `height == 0`.";
+        pub fn xyxy(&self) -> [f32; 4] => { let (hw, hh) = (0.5 * self.w, 0.5 * self.h); [self.cx - hw, self.cy - hh, self.cx + hw, self.cy + hh] } => "Normalised corners `[x1, y1, x2, y2]`.";
+        pub fn pixel_xyxy(&self, width: u32, height: u32) -> [f32; 4] => { let [x1, y1, x2, y2] = self.xyxy(); let (w, h) = (width as f32, height as f32); [x1 * w, y1 * h, x2 * w, y2 * h] } => "Pixel corners `[x1, y1, x2, y2]` in an image of `width x height`.";
+        pub fn area(&self) -> f32 => self.w * self.h => "Normalised area `w * h`.";
+        pub fn clipped(&self) -> BBox => { let [x1, y1, x2, y2] = self.xyxy(); let c = |v: f32| if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) }; let cx1 = c(x1); let cy1 = c(y1); let cx2 = c(x2).max(cx1); let cy2 = c(y2).max(cy1); BBox::from_xyxy(self.class, [cx1, cy1, cx2, cy2]) } => "The box clipped to the unit square (may become empty; never has negative width or height).";
     }
 
     /// Intersection over union with another box (class is ignored).

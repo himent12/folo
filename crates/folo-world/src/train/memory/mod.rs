@@ -15,21 +15,17 @@ use crate::flow::{FlowLossTensors, FlowObjective, apply_context_noise};
 use crate::model::WorldModel;
 use crate::train::batch::unpack_target_step;
 
-/// Per-microbatch options for [`compute_bptt_microbatch`].
-#[derive(Debug, Clone, Copy)]
-pub(super) struct BpttOptions {
-    /// Number of consecutive rollout steps unrolled (`>= 1`).
-    pub bptt_steps: usize,
-    /// Whether the batch carries reward supervision targets.
-    pub has_rewards: bool,
-    /// Whether the batch carries termination (`done`) supervision targets.
-    pub has_dones: bool,
-    /// Effective per-lane Self-Forcing probability (`0.0` disables Self-Forcing with zero extra forwards).
-    pub self_forcing_prob: f32,
-    /// Diffusion Forcing per-frame context noise standard deviation (`0.0` disables).
-    pub context_noise_std: f32,
-    /// Target compute device.
-    pub device: Device,
+crate::pub_structs! {
+    /// Per-microbatch options for [`compute_bptt_microbatch`].
+    #[derive(Debug, Clone, Copy)]
+    pub(super) struct BpttOptions {
+        pub bptt_steps: usize => "Number of consecutive rollout steps unrolled (`>= 1`).",
+        pub has_rewards: bool => "Whether the batch carries reward supervision targets.",
+        pub has_dones: bool => "Whether the batch carries termination (`done`) supervision targets.",
+        pub self_forcing_prob: f32 => "Effective per-lane Self-Forcing probability (`0.0` disables Self-Forcing with zero extra forwards).",
+        pub context_noise_std: f32 => "Diffusion Forcing per-frame context noise standard deviation (`0.0` disables).",
+        pub device: Device => "Target compute device.",
+    }
 }
 
 /// Unroll `opts.bptt_steps` consecutive steps over `batch`, threading `SpatialMemoryCell`'s recurrent
@@ -202,13 +198,7 @@ pub fn mask_boundary_lanes(
     Ok(h_cur.mul(&mask)?)
 }
 
-fn accum_tensor(slot: &mut Option<Tensor>, val: Tensor) -> Result<()> {
-    *slot = Some(match slot.take() {
-        Some(prev) => prev.add(&val)?,
-        None => val,
-    });
-    Ok(())
-}
+crate::short_fns!(fn accum_tensor(slot: &mut Option<Tensor>, val: Tensor) -> Result<()> => { *slot = Some(match slot.take() { Some(prev) => prev.add(&val)?, None => val, }); Ok(()) };);
 
 #[cfg(test)]
 mod tests {

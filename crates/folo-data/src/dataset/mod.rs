@@ -60,23 +60,15 @@ crate::data_enums! {
 impl Split {
     /// All splits in order.
     pub const ALL: [Split; 3] = [Split::Train, Split::Val, Split::Test];
-    /// Lower-case name (`train`, `val`, `test`).
-    pub fn as_str(self) -> &'static str {
-        ["train", "val", "test"][self as usize]
-    }
+    crate::short_fns!(pub fn as_str(self) -> &'static str => ["train", "val", "test"][self as usize] => "Lower-case name (`train`, `val`, `test`).";);
 }
 
 impl std::fmt::Display for Split {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
+    crate::short_fns!(fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result => f.write_str(self.as_str()););
 }
 
 impl Format {
-    /// Lower-case name (`auto`, `yolo`, `coco`, `voc`).
-    pub fn as_str(self) -> &'static str {
-        ["auto", "yolo", "coco", "voc"][self as usize]
-    }
+    crate::short_fns!(pub fn as_str(self) -> &'static str => ["auto", "yolo", "coco", "voc"][self as usize] => "Lower-case name (`auto`, `yolo`, `coco`, `voc`).";);
 }
 
 /// Random access to labelled images (labels in memory, images decoded on [`Dataset::get`]).
@@ -135,23 +127,16 @@ crate::data_structs! {
     }
 }
 
-/// A split of an on-disk dataset (YOLO, COCO, or Pascal VOC).
-#[derive(Clone, Debug)]
-pub struct FileDataset {
-    split: Split,
-    classes: Vec<String>,
-    entries: Vec<ImageEntry>,
-    log: Option<Arc<FileLog>>,
+crate::pub_structs! {
+    /// A split of an on-disk dataset (YOLO, COCO, or Pascal VOC).
+    #[derive(Clone, Debug)]
+    pub struct FileDataset { split: Split, classes: Vec<String>, entries: Vec<ImageEntry>, log: Option<Arc<FileLog>>, }
 }
 
 impl FileDataset {
-    /// Builds a dataset from entries.
-    pub fn new(split: Split, classes: Vec<String>, entries: Vec<ImageEntry>) -> Self {
-        FileDataset { split, classes, entries, log: None }
-    }
-    /// The images and their labels.
-    pub fn entries(&self) -> &[ImageEntry] {
-        &self.entries
+    crate::short_fns! {
+        pub fn new(split: Split, classes: Vec<String>, entries: Vec<ImageEntry>) -> Self => { FileDataset { split, classes, entries, log: None } } => "Builds a dataset from entries.";
+        pub fn entries(&self) -> &[ImageEntry] => &self.entries => "The images and their labels.";
     }
 }
 
@@ -177,29 +162,12 @@ macro_rules! impl_vec_dataset_core {
 
 impl Dataset for FileDataset {
     impl_vec_dataset_core!(entries);
-    fn get(&self, index: usize) -> Result<Sample> {
-        let e = self.entries.get(index).ok_or(DataError::OutOfRange { index, len: self.entries.len() })?;
-        let image = if self.log.is_some() {
-            let bytes = file_log::read_image_file(self, &e.image)?;
-            let image = decode_with_path(&bytes, &e.image);
-            crate::buffers::recycle_file(bytes);
-            image?
-        } else {
-            read_image(&e.image)?
-        };
-        Ok(Sample { image, boxes: e.boxes.clone(), weights: e.weights.clone() })
-    }
-    fn image_size(&self, index: usize) -> Option<(u32, u32)> {
-        self.entries.get(index).and_then(|e| e.size)
-    }
-    fn image_path(&self, index: usize) -> Option<&Path> {
-        self.entries.get(index).map(|e| e.image.as_path())
-    }
-    fn encoded_image(&self, index: usize) -> Option<&Path> {
-        self.image_path(index)
-    }
-    fn file_log(&self) -> Option<&Arc<FileLog>> {
-        self.log.as_ref()
+    crate::short_fns! {
+        fn get(&self, index: usize) -> Result<Sample> => { let e = self.entries.get(index).ok_or(DataError::OutOfRange { index, len: self.entries.len() })?; let image = if self.log.is_some() { let bytes = file_log::read_image_file(self, &e.image)?; let image = decode_with_path(&bytes, &e.image); crate::buffers::recycle_file(bytes); image? } else { read_image(&e.image)? }; Ok(Sample { image, boxes: e.boxes.clone(), weights: e.weights.clone() }) };
+        fn image_size(&self, index: usize) -> Option<(u32, u32)> => self.entries.get(index).and_then(|e| e.size);
+        fn image_path(&self, index: usize) -> Option<&Path> => self.entries.get(index).map(|e| e.image.as_path());
+        fn encoded_image(&self, index: usize) -> Option<&Path> => self.image_path(index);
+        fn file_log(&self) -> Option<&Arc<FileLog>> => self.log.as_ref();
     }
 }
 
@@ -214,11 +182,9 @@ crate::data_structs! {
 
 impl Dataset for InMemoryDataset {
     impl_vec_dataset_core!(samples);
-    fn get(&self, index: usize) -> Result<Sample> {
-        self.samples.get(index).cloned().ok_or(DataError::OutOfRange { index, len: self.samples.len() })
-    }
-    fn image_size(&self, index: usize) -> Option<(u32, u32)> {
-        self.samples.get(index).map(|s| (s.image.width, s.image.height))
+    crate::short_fns! {
+        fn get(&self, index: usize) -> Result<Sample> => self.samples.get(index).cloned().ok_or(DataError::OutOfRange { index, len: self.samples.len() });
+        fn image_size(&self, index: usize) -> Option<(u32, u32)> => self.samples.get(index).map(|s| (s.image.width, s.image.height));
     }
 }
 
@@ -249,12 +215,9 @@ crate::data_structs! {
 }
 
 impl LoadReport {
-    pub(crate) fn from_issues(issues: Vec<Issue>, skipped_label_images: usize) -> Self {
-        Self { issues, skipped_label_images }
-    }
-    /// Number of issues of `kind`.
-    pub fn count(&self, kind: IssueKind) -> usize {
-        self.issues.iter().filter(|i| i.kind == kind).count()
+    crate::short_fns! {
+        pub(crate) fn from_issues(issues: Vec<Issue>, skipped_label_images: usize) -> Self => { Self { issues, skipped_label_images } };
+        pub fn count(&self, kind: IssueKind) -> usize => self.issues.iter().filter(|i| i.kind == kind).count() => "Number of issues of `kind`.";
     }
     crate::pub_accessors! {
         fn broken_labels(&self) -> usize => self.count(IssueKind::BrokenLabel) => "Broken labels ([`IssueKind::BrokenLabel`] issues). Not a count of images.";
@@ -287,11 +250,9 @@ impl LoadReport {
         };
         Some(format!("{} image(s) are left out ({}){}", self.left_out(), counts.join(", "), example))
     }
-    pub(crate) fn push(&mut self, kind: IssueKind, path: impl Into<PathBuf>, message: impl Into<String>) {
-        self.issues.push(Issue { kind, path: path.into(), message: message.into() });
-    }
-    pub(crate) fn record_skipped_label_image(&mut self) {
-        self.skipped_label_images += 1;
+    crate::short_fns! {
+        pub(crate) fn push(&mut self, kind: IssueKind, path: impl Into<PathBuf>, message: impl Into<String>) => { self.issues.push(Issue { kind, path: path.into(), message: message.into() }); };
+        pub(crate) fn record_skipped_label_image(&mut self) => { self.skipped_label_images += 1; };
     }
 }
 
@@ -315,97 +276,24 @@ crate::data_structs! {
 }
 
 impl LoadedDataset {
-    pub(crate) fn from_split_vecs(
-        format: Format,
-        root: PathBuf,
-        classes: Vec<String>,
-        [train, val, test]: [Vec<ImageEntry>; 3],
-        report: LoadReport,
-        sources: Vec<PathBuf>,
-    ) -> Self {
-        LoadedDataset {
-            format,
-            root,
-            train: FileDataset::new(Split::Train, classes.clone(), train),
-            val: FileDataset::new(Split::Val, classes.clone(), val),
-            test: FileDataset::new(Split::Test, classes.clone(), test),
-            classes,
-            report,
-            sources,
-        }
-    }
-
-    pub(crate) fn from_split_map(
-        format: Format,
-        root: PathBuf,
-        classes: Vec<String>,
-        mut built: BTreeMap<Split, Vec<ImageEntry>>,
-        report: LoadReport,
-        sources: Vec<PathBuf>,
-    ) -> Self {
-        let vecs = Split::ALL.map(|s| built.remove(&s).unwrap_or_default());
-        Self::from_split_vecs(format, root, classes, vecs, report, sources)
-    }
-
-    /// One split.
-    pub fn split(&self, split: Split) -> &FileDataset {
-        match split {
-            Split::Train => &self.train,
-            Split::Val => &self.val,
-            Split::Test => &self.test,
-        }
-    }
-
-    /// Statistics over all splits, with `broken_labels` from the load report.
-    pub fn stats(&self) -> DatasetStats {
-        let boxes = Split::ALL.into_iter().flat_map(|s| {
-            let d = self.split(s);
-            (0..d.len()).map(move |i| d.boxes(i))
-        });
-        DatasetStats::compute(self.classes.len(), boxes, self.report.broken_labels() as u64)
-    }
-
-    /// Number of images per split, `[train, val, test]`.
-    pub fn split_sizes(&self) -> [usize; 3] {
-        [self.train.len(), self.val.len(), self.test.len()]
-    }
-    /// Audits this dataset for exact duplicates, cross-split leakage, unreadable files, and unused classes.
-    pub fn audit(&self) -> crate::audit::AuditReport {
-        crate::audit::audit_dataset(self)
-    }
-    /// Audits this dataset with custom [`crate::audit::AuditOptions`].
-    pub fn audit_with(&self, opts: &crate::audit::AuditOptions) -> crate::audit::AuditReport {
-        crate::audit::audit_dataset_with(self, opts)
-    }
-    /// Re-splits this dataset into deterministic multi-label stratified `train` / `val` / `test` splits.
-    pub fn split_stratified(&self, config: &crate::split::SplitConfig) -> Result<LoadedDataset> {
-        crate::split::split_dataset(self, config)
-    }
-    /// Remaps, unifies, or drops classes on this dataset.
-    pub fn remap_classes(&self, config: &crate::curate::RemapConfig) -> Result<LoadedDataset> {
-        crate::curate::remap_classes(self, config)
-    }
-    /// Filters this dataset into a subset by class, split, box area/size, or image dimensions.
-    pub fn filter(&self, config: &crate::curate::FilterConfig) -> Result<LoadedDataset> {
-        crate::curate::filter_dataset(self, config)
-    }
-    /// Deduplicates exact and/or perceptual (`dHash`) near-duplicate images in memory.
-    pub fn deduplicate(
-        &self,
-        opts: &crate::curate::DedupOptions,
-    ) -> Result<(LoadedDataset, crate::curate::DedupReport)> {
-        crate::curate::deduplicate_dataset(self, opts)
+    crate::short_fns! {
+        pub(crate) fn from_split_vecs( format: Format, root: PathBuf, classes: Vec<String>, [train, val, test]: [Vec<ImageEntry>; 3], report: LoadReport, sources: Vec<PathBuf>, ) -> Self => { LoadedDataset { format, root, train: FileDataset::new(Split::Train, classes.clone(), train), val: FileDataset::new(Split::Val, classes.clone(), val), test: FileDataset::new(Split::Test, classes.clone(), test), classes, report, sources, } };
+        pub(crate) fn from_split_map( format: Format, root: PathBuf, classes: Vec<String>, mut built: BTreeMap<Split, Vec<ImageEntry>>, report: LoadReport, sources: Vec<PathBuf>, ) -> Self => { let vecs = Split::ALL.map(|s| built.remove(&s).unwrap_or_default()); Self::from_split_vecs(format, root, classes, vecs, report, sources) };
+        pub fn split(&self, split: Split) -> &FileDataset => { match split { Split::Train => &self.train, Split::Val => &self.val, Split::Test => &self.test, } } => "One split.";
+        pub fn stats(&self) -> DatasetStats => { let boxes = Split::ALL.into_iter().flat_map(|s| { let d = self.split(s); (0..d.len()).map(move |i| d.boxes(i)) }); DatasetStats::compute(self.classes.len(), boxes, self.report.broken_labels() as u64) } => "Statistics over all splits, with `broken_labels` from the load report.";
+        pub fn split_sizes(&self) -> [usize; 3] => [self.train.len(), self.val.len(), self.test.len()] => "Number of images per split, `[train, val, test]`.";
+        pub fn audit(&self) -> crate::audit::AuditReport => crate::audit::audit_dataset(self) => "Audits this dataset for exact duplicates, cross-split leakage, unreadable files, and unused classes.";
+        pub fn audit_with(&self, opts: &crate::audit::AuditOptions) -> crate::audit::AuditReport => crate::audit::audit_dataset_with(self, opts) => "Audits this dataset with custom [`crate::audit::AuditOptions`].";
+        pub fn split_stratified(&self, config: &crate::split::SplitConfig) -> Result<LoadedDataset> => crate::split::split_dataset(self, config) => "Re-splits this dataset into deterministic multi-label stratified `train` / `val` / `test` splits.";
+        pub fn remap_classes(&self, config: &crate::curate::RemapConfig) -> Result<LoadedDataset> => crate::curate::remap_classes(self, config) => "Remaps, unifies, or drops classes on this dataset.";
+        pub fn filter(&self, config: &crate::curate::FilterConfig) -> Result<LoadedDataset> => crate::curate::filter_dataset(self, config) => "Filters this dataset into a subset by class, split, box area/size, or image dimensions.";
+        pub fn deduplicate( &self, opts: &crate::curate::DedupOptions, ) -> Result<(LoadedDataset, crate::curate::DedupReport)> => crate::curate::deduplicate_dataset(self, opts) => "Deduplicates exact and/or perceptual (`dHash`) near-duplicate images in memory.";
     }
 }
 
-/// Opens a dataset at `path`, detecting the format. See [`open_with`].
-pub fn open(path: impl AsRef<Path>) -> Result<LoadedDataset> {
-    open_with(path, &OpenOptions::default())
-}
-
-/// Opens a dataset (`data.yaml`, COCO `.json`, Pascal VOC `.xml`, or directory).
-pub fn open_with(path: impl AsRef<Path>, opts: &OpenOptions) -> Result<LoadedDataset> {
-    open_splits(path, opts, &Split::ALL)
+crate::short_fns! {
+    pub fn open(path: impl AsRef<Path>) -> Result<LoadedDataset> => open_with(path, &OpenOptions::default()) => "Opens a dataset at `path`, detecting the format. See [`open_with`].";
+    pub fn open_with(path: impl AsRef<Path>, opts: &OpenOptions) -> Result<LoadedDataset> => open_splits(path, opts, &Split::ALL) => "Opens a dataset (`data.yaml`, COCO `.json`, Pascal VOC `.xml`, or directory).";
 }
 
 /// [`open_with`] for some splits only: unrequested splits are left empty and their images/labels are not probed.
@@ -425,11 +313,7 @@ pub(crate) enum Source {
     Voc { root: PathBuf, single_xml: Option<PathBuf> },
 }
 
-fn check_unfinished_with_parent(file: &Path) -> Result<()> {
-    let dir = crate::paths::parent_dir(file);
-    crate::unfinished::check(dir)?;
-    crate::unfinished::check(&dir.join(".."))
-}
+crate::short_fns!(fn check_unfinished_with_parent(file: &Path) -> Result<()> => { let dir = crate::paths::parent_dir(file); crate::unfinished::check(dir)?; crate::unfinished::check(&dir.join("..")) };);
 
 pub(crate) fn detect(path: &Path, format: Format) -> Result<Source> {
     if !path.exists() {
@@ -464,17 +348,9 @@ pub(crate) fn detect(path: &Path, format: Format) -> Result<Source> {
     Ok(source)
 }
 
-pub(crate) fn is_annotations_dir(p: &Path, ignore_case: bool) -> bool {
-    if ignore_case {
-        p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("annotations"))
-    } else {
-        p.ends_with("annotations")
-    }
-}
-
-fn root_above_annotations(parent: &Path, ignore_case: bool) -> PathBuf {
-    (if is_annotations_dir(parent, ignore_case) { crate::paths::parent_dir(parent) } else { parent })
-        .to_path_buf()
+crate::short_fns! {
+    pub(crate) fn is_annotations_dir(p: &Path, ignore_case: bool) -> bool => { if ignore_case { p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("annotations")) } else { p.ends_with("annotations") } };
+    fn root_above_annotations(parent: &Path, ignore_case: bool) -> PathBuf => (if is_annotations_dir(parent, ignore_case) { crate::paths::parent_dir(parent) } else { parent }) .to_path_buf();
 }
 
 fn locate(path: &Path, format: Format) -> Result<Source> {
@@ -536,30 +412,17 @@ fn locate(path: &Path, format: Format) -> Result<Source> {
 /// Start of the [`DataError::Format`] message when no dataset is found at a path (see [`detect_format`]).
 pub const UNDETECTED: &str = "could not detect a dataset";
 
-/// The format of the dataset at `path` without reading it (`format` restricts the search; `Auto` tries all).
-pub fn detect_format(path: impl AsRef<Path>, format: Format) -> Result<Format> {
-    Ok(match detect(path.as_ref(), format)? {
-        Source::Yaml(_) | Source::YoloDir(_) => Format::Yolo,
-        Source::Coco { .. } => Format::Coco,
-        Source::Voc { .. } => Format::Voc,
-    })
+crate::short_fns!(pub fn detect_format(path: impl AsRef<Path>, format: Format) -> Result<Format> => Ok(match detect(path.as_ref(), format)? { Source::Yaml(_) | Source::YoloDir(_) => Format::Yolo, Source::Coco { .. } => Format::Coco, Source::Voc { .. } => Format::Voc, }) => "The format of the dataset at `path` without reading it (`format` restricts the search; `Auto` tries all).";);
+
+crate::pub_enums! {
+    pub(crate) enum LabelSource {
+        Yolo(PathBuf),
+        PixelBoxes { boxes: Vec<(u32, [f32; 4])>, weights: Option<Vec<f32>>, declared: Option<(u32, u32)>, broken: Option<(PathBuf, String)>, label: Option<PathBuf>, source_kind: &'static str, },
+    }
 }
 
-pub(crate) enum LabelSource {
-    Yolo(PathBuf),
-    PixelBoxes {
-        boxes: Vec<(u32, [f32; 4])>,
-        weights: Option<Vec<f32>>,
-        declared: Option<(u32, u32)>,
-        broken: Option<(PathBuf, String)>,
-        label: Option<PathBuf>,
-        source_kind: &'static str,
-    },
-}
-
-pub(crate) struct Candidate {
-    pub image: PathBuf,
-    pub labels: LabelSource,
+crate::pub_structs! {
+    pub(crate) struct Candidate { pub image: PathBuf, pub labels: LabelSource, }
 }
 
 pub(crate) fn build_entries(
@@ -628,18 +491,7 @@ fn probe_image(
 
 type ParsedYoloResult = std::result::Result<(Vec<BBox>, Option<Vec<f32>>, Vec<String>), String>;
 
-fn align_yolo_opt(
-    soft_scores: Option<(&Path, &soft_scores::SoftScoresSidecar)>,
-    image: &Path,
-    label: &Path,
-    raw_lines: usize,
-    dropped: impl ExactSizeIterator<Item = usize>,
-) -> Result<Option<Vec<f32>>> {
-    match soft_scores {
-        Some((root, sc)) => sc.align_yolo(image, root, label, raw_lines, dropped),
-        None => Ok(None),
-    }
-}
+crate::short_fns!(fn align_yolo_opt( soft_scores: Option<(&Path, &soft_scores::SoftScoresSidecar)>, image: &Path, label: &Path, raw_lines: usize, dropped: impl ExactSizeIterator<Item = usize>, ) -> Result<Option<Vec<f32>>> => { match soft_scores { Some((root, sc)) => sc.align_yolo(image, root, label, raw_lines, dropped), None => Ok(None), } };);
 
 fn parse_label(
     image: &Path,
@@ -819,28 +671,7 @@ fn check_candidate(
     })
 }
 
-pub(crate) fn default_names(n: usize) -> Vec<String> {
-    (0..n).map(|i| format!("class{i}")).collect()
-}
-pub(crate) fn read_classes_file(
-    p: &Path,
-    report: &mut LoadReport,
-    report_io_err: bool,
-) -> Option<Vec<String>> {
-    match file_log::read_text(p) {
-        Ok(text) => Some(
-            labels::strip_bom(&text)
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .map(String::from)
-                .collect(),
-        ),
-        Err(e) => {
-            if report_io_err || e.to_string().contains(crate::guard::DENIED) {
-                report.push(IssueKind::Other, p, format!("cannot read class names: {e}"));
-            }
-            None
-        }
-    }
+crate::short_fns! {
+    pub(crate) fn default_names(n: usize) -> Vec<String> => (0..n).map(|i| format!("class{i}")).collect();
+    pub(crate) fn read_classes_file( p: &Path, report: &mut LoadReport, report_io_err: bool, ) -> Option<Vec<String>> => { match file_log::read_text(p) { Ok(text) => Some( labels::strip_bom(&text) .lines() .map(str::trim) .filter(|l| !l.is_empty()) .map(String::from) .collect(), ), Err(e) => { if report_io_err || e.to_string().contains(crate::guard::DENIED) { report.push(IssueKind::Other, p, format!("cannot read class names: {e}")); } None } } };
 }

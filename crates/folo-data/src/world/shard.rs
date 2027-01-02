@@ -27,40 +27,14 @@ const FLAG_HAS_REWARDS: u32 = 1 << 0;
 const FLAG_HAS_DONES: u32 = 1 << 1;
 const FLAG_CONTINUOUS: u32 = 1 << 2;
 
-fn ferr(msg: impl Into<String>) -> DataError {
-    DataError::Format(msg.into())
-}
-
-fn cerr(msg: impl Into<String>) -> DataError {
-    DataError::Config(msg.into())
-}
-
-#[inline]
-fn align_up(v: usize, align: usize, cfg: bool) -> Result<usize> {
-    let mask = align - 1;
-    v.checked_add(mask).map(|x| x & !mask).ok_or_else(|| {
-        if cfg { cerr("episode header size overflow") } else { ferr("episode alignment overflow") }
-    })
-}
-
-#[inline]
-fn to_u32(v: usize, msg: &str) -> Result<u32> {
-    u32::try_from(v).map_err(|_| cerr(msg))
-}
-
-#[inline]
-fn to_usize(v: u64, msg: &str) -> Result<usize> {
-    usize::try_from(v).map_err(|_| ferr(msg))
-}
-
-#[inline]
-fn add_u(a: usize, b: usize, msg: &str) -> Result<usize> {
-    a.checked_add(b).ok_or_else(|| ferr(msg))
-}
-
-#[inline]
-fn mul_u(a: usize, b: usize, msg: &str) -> Result<usize> {
-    a.checked_mul(b).ok_or_else(|| ferr(msg))
+crate::short_fns! {
+    fn ferr(msg: impl Into<String>) -> DataError => DataError::Format(msg.into());
+    fn cerr(msg: impl Into<String>) -> DataError => DataError::Config(msg.into());
+    #[inline] fn align_up(v: usize, align: usize, cfg: bool) -> Result<usize> => { let mask = align - 1; v.checked_add(mask).map(|x| x & !mask).ok_or_else(|| { if cfg { cerr("episode header size overflow") } else { ferr("episode alignment overflow") } }) };
+    #[inline] fn to_u32(v: usize, msg: &str) -> Result<u32> => u32::try_from(v).map_err(|_| cerr(msg));
+    #[inline] fn to_usize(v: u64, msg: &str) -> Result<usize> => usize::try_from(v).map_err(|_| ferr(msg));
+    #[inline] fn add_u(a: usize, b: usize, msg: &str) -> Result<usize> => a.checked_add(b).ok_or_else(|| ferr(msg));
+    #[inline] fn mul_u(a: usize, b: usize, msg: &str) -> Result<usize> => a.checked_mul(b).ok_or_else(|| ferr(msg));
 }
 
 crate::data_structs! {
@@ -107,10 +81,7 @@ impl FepHeader {
         }
     }
 
-    /// Creates a header template from a [`crate::world::manifest::WorldManifest`] and target `codec`.
-    pub(crate) fn for_manifest(m: &crate::world::manifest::WorldManifest, codec: FrameCodec) -> Self {
-        Self::for_dataset(&m.action_space, codec, m.resolution, m.fps, m.has_rewards, m.has_dones)
-    }
+    crate::short_fns!(pub(crate) fn for_manifest(m: &crate::world::manifest::WorldManifest, codec: FrameCodec) -> Self => Self::for_dataset(&m.action_space, codec, m.resolution, m.fps, m.has_rewards, m.has_dones) => "Creates a header template from a [`crate::world::manifest::WorldManifest`] and target `codec`.";);
 
     /// Encodes the header into 64 little-endian bytes.
     pub fn to_bytes(&self) -> [u8; FEP_HEADER_SIZE] {
@@ -139,9 +110,7 @@ impl FepHeader {
         buf
     }
 
-    fn params_valid(&self) -> bool {
-        self.action_dim > 0 && self.width > 0 && self.height > 0 && self.fps.is_finite() && self.fps > 0.0
-    }
+    crate::short_fns!(fn params_valid(&self) -> bool => self.action_dim > 0 && self.width > 0 && self.height > 0 && self.fps.is_finite() && self.fps > 0.0;);
 
     /// Parses a 64-byte `.fep` header using alignment-safe `from_le_bytes`.
     pub fn from_bytes(buf: &[u8]) -> Result<Self> {
@@ -199,25 +168,9 @@ crate::data_structs! {
 }
 
 impl EpisodeIndexEntry {
-    fn to_bytes(self) -> [u8; FEP_INDEX_ENTRY_SIZE] {
-        let mut buf = [0u8; FEP_INDEX_ENTRY_SIZE];
-        buf[0..8].copy_from_slice(&self.offset.to_le_bytes());
-        buf[8..16].copy_from_slice(&self.length.to_le_bytes());
-        buf[16..20].copy_from_slice(&self.num_frames.to_le_bytes());
-        buf[20..24].copy_from_slice(&self.width.to_le_bytes());
-        buf[24..28].copy_from_slice(&self.height.to_le_bytes());
-        buf
-    }
-
-    /// Parses one 32-byte trailing [`EpisodeIndexEntry`] from little-endian bytes.
-    pub fn from_bytes(buf: &[u8]) -> Result<Self> {
-        Ok(EpisodeIndexEntry {
-            offset: read_u64(buf, 0)?,
-            length: read_u64(buf, 8)?,
-            num_frames: read_u32(buf, 16)?,
-            width: read_u32(buf, 20)?,
-            height: read_u32(buf, 24)?,
-        })
+    crate::short_fns! {
+        fn to_bytes(self) -> [u8; FEP_INDEX_ENTRY_SIZE] => { let mut buf = [0u8; FEP_INDEX_ENTRY_SIZE]; buf[0..8].copy_from_slice(&self.offset.to_le_bytes()); buf[8..16].copy_from_slice(&self.length.to_le_bytes()); buf[16..20].copy_from_slice(&self.num_frames.to_le_bytes()); buf[20..24].copy_from_slice(&self.width.to_le_bytes()); buf[24..28].copy_from_slice(&self.height.to_le_bytes()); buf };
+        pub fn from_bytes(buf: &[u8]) -> Result<Self> => Ok(EpisodeIndexEntry { offset: read_u64(buf, 0)?, length: read_u64(buf, 8)?, num_frames: read_u32(buf, 16)?, width: read_u32(buf, 20)?, height: read_u32(buf, 24)?, }) => "Parses one 32-byte trailing [`EpisodeIndexEntry`] from little-endian bytes.";
     }
 }
 
@@ -236,21 +189,9 @@ crate::data_structs! {
     }
 }
 
-/// Encodes an [`Image`] according to `codec` (using `jpeg_quality` for [`FrameCodec::Jpeg`]).
-pub fn encode_frame(img: &Image, codec: FrameCodec, jpeg_quality: u8) -> Result<Vec<u8>> {
-    match codec {
-        FrameCodec::RawRgb24 => Ok(img.data.clone()),
-        FrameCodec::Png => encode(img, ImageFormat::Png),
-        FrameCodec::Jpeg => encode(img, ImageFormat::Jpeg(jpeg_quality)),
-    }
-}
-
-/// [`encode_frame`] for an image that is no longer needed.
-pub(crate) fn encode_owned_frame(img: Image, codec: FrameCodec, jpeg_quality: u8) -> Result<Vec<u8>> {
-    match codec {
-        FrameCodec::RawRgb24 => Ok(img.data),
-        _ => encode_frame(&img, codec, jpeg_quality),
-    }
+crate::short_fns! {
+    pub fn encode_frame(img: &Image, codec: FrameCodec, jpeg_quality: u8) -> Result<Vec<u8>> => { match codec { FrameCodec::RawRgb24 => Ok(img.data.clone()), FrameCodec::Png => encode(img, ImageFormat::Png), FrameCodec::Jpeg => encode(img, ImageFormat::Jpeg(jpeg_quality)), } } => "Encodes an [`Image`] according to `codec` (using `jpeg_quality` for [`FrameCodec::Jpeg`]).";
+    pub(crate) fn encode_owned_frame(img: Image, codec: FrameCodec, jpeg_quality: u8) -> Result<Vec<u8>> => { match codec { FrameCodec::RawRgb24 => Ok(img.data), _ => encode_frame(&img, codec, jpeg_quality), } } => "[`encode_frame`] for an image that is no longer needed.";
 }
 
 /// `(0..n).map(f)`, a few in parallel at a time: frames are large, so few should follow one that fails. The error, if
@@ -274,17 +215,7 @@ pub(crate) fn try_map_frames<T: Send>(
 }
 
 // Check shard dimensions without allocating an Image for callers that can borrow the payload.
-pub(super) fn validate_raw_frame(bytes: &[u8], width: u32, height: u32) -> Result<(), String> {
-    let expected =
-        checked_rgb_bytes(width, height).ok_or_else(|| "raw frame dimensions overflow".to_string())?;
-    if bytes.len() != expected {
-        return Err(format!(
-            "raw rgb24 frame has {} bytes, expected {expected} ({width}x{height}x3)",
-            bytes.len()
-        ));
-    }
-    Ok(())
-}
+crate::short_fns!(pub(super) fn validate_raw_frame(bytes: &[u8], width: u32, height: u32) -> Result<(), String> => { let expected = checked_rgb_bytes(width, height).ok_or_else(|| "raw frame dimensions overflow".to_string())?; if bytes.len() != expected { return Err(format!( "raw rgb24 frame has {} bytes, expected {expected} ({width}x{height}x3)", bytes.len() )); } Ok(()) };);
 
 /// Decodes frame bytes according to `codec` and validates the declared codec signature and `(width, height)`.
 pub fn decode_frame_bytes(bytes: &[u8], codec: FrameCodec, width: u32, height: u32) -> Result<Image> {
@@ -307,22 +238,13 @@ pub fn decode_frame_bytes(bytes: &[u8], codec: FrameCodec, width: u32, height: u
     Ok(img)
 }
 
-/// Streaming writer for `.fep` v1 binary shards.
-pub struct FepWriter<W: Write + Seek> {
-    out: W,
-    header: FepHeader,
-    index: Vec<EpisodeIndexEntry>,
-    cursor: u64,
-    payload_hash: u64,
-    failed: bool,
+crate::pub_structs! {
+    /// Streaming writer for `.fep` v1 binary shards.
+    pub struct FepWriter<W: Write + Seek> { out: W, header: FepHeader, index: Vec<EpisodeIndexEntry>, cursor: u64, payload_hash: u64, failed: bool, }
 }
 
 impl FepWriter<BufWriter<std::fs::File>> {
-    /// Creates a new `.fep` file at `path`.
-    pub fn create(path: &Path, header: FepHeader) -> Result<Self> {
-        let file = std::fs::File::create(path).map_err(|e| DataError::io(path, e))?;
-        Self::new(BufWriter::new(file), header)
-    }
+    crate::short_fns!(pub fn create(path: &Path, header: FepHeader) -> Result<Self> => { let file = std::fs::File::create(path).map_err(|e| DataError::io(path, e))?; Self::new(BufWriter::new(file), header) } => "Creates a new `.fep` file at `path`.";);
 }
 
 impl<W: Write + Seek> FepWriter<W> {
@@ -346,34 +268,11 @@ impl<W: Write + Seek> FepWriter<W> {
         })
     }
 
-    /// Bytes written to the shard so far (excluding the trailing index table).
-    pub fn bytes_written(&self) -> u64 {
-        self.cursor
-    }
-
-    /// Number of episodes written so far.
-    pub fn episode_count(&self) -> usize {
-        self.index.len()
-    }
-
-    fn write_payload(&mut self, parts: &[&[u8]]) -> Result<()> {
-        let end = parts
-            .iter()
-            .try_fold(self.cursor, |at, p| at.checked_add(p.len() as u64))
-            .ok_or_else(|| cerr("fep shard size overflow"))?;
-        match write_hashed(&mut self.out, self.payload_hash, parts) {
-            Ok(hash) => (self.payload_hash, self.cursor) = (hash, end),
-            Err(e) => {
-                self.failed = true;
-                return Err(DataError::io("fep payload", e));
-            }
-        }
-        Ok(())
-    }
-
-    /// Appends one episode to the shard.
-    pub fn write_episode(&mut self, ep: &EpisodeWrite<'_>) -> Result<()> {
-        self.write_episode_frames(ep, ep.frames)
+    crate::short_fns! {
+        pub fn bytes_written(&self) -> u64 => self.cursor => "Bytes written to the shard so far (excluding the trailing index table).";
+        pub fn episode_count(&self) -> usize => self.index.len() => "Number of episodes written so far.";
+        fn write_payload(&mut self, parts: &[&[u8]]) -> Result<()> => { let end = parts .iter() .try_fold(self.cursor, |at, p| at.checked_add(p.len() as u64)) .ok_or_else(|| cerr("fep shard size overflow"))?; match write_hashed(&mut self.out, self.payload_hash, parts) { Ok(hash) => (self.payload_hash, self.cursor) = (hash, end), Err(e) => { self.failed = true; return Err(DataError::io("fep payload", e)); } } Ok(()) };
+        pub fn write_episode(&mut self, ep: &EpisodeWrite<'_>) -> Result<()> => self.write_episode_frames(ep, ep.frames) => "Appends one episode to the shard.";
     }
 
     /// [`Self::write_episode`] with `frames` instead of the episode's own.
@@ -498,27 +397,15 @@ impl<W: Write + Seek> FepWriter<W> {
     }
 }
 
-/// Parsed offsets inside one episode block of a [`FepShard`].
-#[derive(Clone, Debug)]
-pub struct ParsedEpisodeBlock<'a> {
-    /// Episode ID string.
-    pub id: &'a str,
-    /// Optional UTF-8 JSON metadata string (empty if omitted).
-    pub meta_json: &'a str,
-    /// Number of frames `N >= 2`.
-    pub num_frames: usize,
-    /// Frame width in pixels.
-    pub width: u32,
-    /// Frame height in pixels.
-    pub height: u32,
-    frame_offsets_pos: usize,
-    frame_lengths_pos: usize,
-    actions_pos: usize,
-    rewards_pos: Option<usize>,
-    dones_pos: Option<usize>,
-    frame_blob_pos: usize,
-    block: &'a [u8],
-    header: FepHeader,
+crate::pub_structs! {
+    /// Parsed offsets inside one episode block of a [`FepShard`].
+    #[derive(Clone, Debug)]
+    pub struct ParsedEpisodeBlock<'a> {
+        pub id: &'a str => "Episode ID string.", pub meta_json: &'a str => "Optional UTF-8 JSON metadata string (empty if omitted).",
+        pub num_frames: usize => "Number of frames `N >= 2`.", pub width: u32 => "Frame width in pixels.",
+        pub height: u32 => "Frame height in pixels.", frame_offsets_pos: usize, frame_lengths_pos: usize, actions_pos: usize,
+        rewards_pos: Option<usize>, dones_pos: Option<usize>, frame_blob_pos: usize, block: &'a [u8], header: FepHeader,
+    }
 }
 
 impl<'a> ParsedEpisodeBlock<'a> {
@@ -545,83 +432,33 @@ impl<'a> ParsedEpisodeBlock<'a> {
         Ok(&self.block[start..end])
     }
 
-    /// Reads discrete actions (`N - 1` values). Empty if the shard stores continuous actions.
-    pub fn discrete_actions(&self) -> Result<Vec<u32>> {
-        if self.header.continuous_actions {
-            Ok(Vec::new())
-        } else {
-            read_u32_vec(self.block, self.actions_pos, self.num_frames - 1)
-        }
-    }
-
-    /// Reads continuous actions (`(N - 1) * action_dim` floats). Empty if the shard stores discrete actions.
-    pub fn continuous_actions(&self) -> Result<Vec<f32>> {
-        if !self.header.continuous_actions {
-            return Ok(Vec::new());
-        }
-        read_f32_vec(self.block, self.actions_pos, (self.num_frames - 1) * self.header.action_dim as usize)
-    }
-
-    /// Reads rewards if stored in the shard.
-    pub fn rewards(&self) -> Result<Option<Vec<f32>>> {
-        self.rewards_pos.map(|pos| read_f32_vec(self.block, pos, self.num_frames - 1)).transpose()
-    }
-
-    /// Reads done flags if stored in the shard.
-    pub fn dones(&self) -> Result<Option<Vec<DoneFlag>>> {
-        let Some(pos) = self.dones_pos else { return Ok(None) };
-        let bytes = self
-            .block
-            .get(pos..pos + self.num_frames - 1)
-            .ok_or_else(|| DataError::Format("truncated episode dones".into()))?;
-        bytes
-            .iter()
-            .enumerate()
-            .map(|(i, &b)| {
-                DoneFlag::from_u8(b)
-                    .ok_or_else(|| DataError::Format(format!("invalid done flag byte {b} at transition {i}")))
-            })
-            .collect::<Result<Vec<_>>>()
-            .map(Some)
+    crate::short_fns! {
+        pub fn discrete_actions(&self) -> Result<Vec<u32>> => { if self.header.continuous_actions { Ok(Vec::new()) } else { read_u32_vec(self.block, self.actions_pos, self.num_frames - 1) } } => "Reads discrete actions (`N - 1` values). Empty if the shard stores continuous actions.";
+        pub fn continuous_actions(&self) -> Result<Vec<f32>> => { if !self.header.continuous_actions { return Ok(Vec::new()); } read_f32_vec(self.block, self.actions_pos, (self.num_frames - 1) * self.header.action_dim as usize) } => "Reads continuous actions (`(N - 1) * action_dim` floats). Empty if the shard stores discrete actions.";
+        pub fn rewards(&self) -> Result<Option<Vec<f32>>> => self.rewards_pos.map(|pos| read_f32_vec(self.block, pos, self.num_frames - 1)).transpose() => "Reads rewards if stored in the shard.";
+        pub fn dones(&self) -> Result<Option<Vec<DoneFlag>>> => { let Some(pos) = self.dones_pos else { return Ok(None) }; let bytes = self .block .get(pos..pos + self.num_frames - 1) .ok_or_else(|| DataError::Format("truncated episode dones".into()))?; bytes .iter() .enumerate() .map(|(i, &b)| { DoneFlag::from_u8(b) .ok_or_else(|| DataError::Format(format!("invalid done flag byte {b} at transition {i}"))) }) .collect::<Result<Vec<_>>>() .map(Some) } => "Reads done flags if stored in the shard.";
     }
 }
 
-/// A shard's bytes: read from a file, or shared with the caller.
-enum ShardBytes {
-    Read(Vec<u8>),
-    Shared(Arc<[u8]>),
+crate::pub_enums! {
+    /// A shard's bytes: read from a file, or shared with the caller.
+    enum ShardBytes { Read(Vec<u8>), Shared(Arc<[u8]>), }
 }
 
 impl std::ops::Deref for ShardBytes {
     type Target = [u8];
-    #[inline]
-    fn deref(&self) -> &[u8] {
-        match self {
-            ShardBytes::Read(b) => b,
-            ShardBytes::Shared(b) => b,
-        }
-    }
+    crate::short_fns!(#[inline] fn deref(&self) -> &[u8] => { match self { ShardBytes::Read(b) => b, ShardBytes::Shared(b) => b, } };);
 }
 
-/// An opened `.fep` v1 binary shard supporting O(1) random access to episodes and frames.
-pub struct FepShard {
-    bytes: ShardBytes,
-    header: FepHeader,
-    index: Vec<EpisodeIndexEntry>,
+crate::pub_structs! {
+    /// An opened `.fep` v1 binary shard supporting O(1) random access to episodes and frames.
+    pub struct FepShard { bytes: ShardBytes, header: FepHeader, index: Vec<EpisodeIndexEntry>, }
 }
 
 impl FepShard {
-    /// Opens a `.fep` shard from disk into owned memory, honouring [`crate::guard::check`].
-    ///
-    /// Note: digest verification is opt-in via [`Self::verify_digest`] (called automatically by
-    /// `check_world` when `verify_digests` is enabled).
-    pub fn open(path: &Path) -> Result<Self> {
-        Self::parse(ShardBytes::Read(read_guarded(path)?))
-    }
-
-    /// Opens a `.fep` shard from in-memory bytes.
-    pub fn from_bytes(bytes: Arc<[u8]>) -> Result<Self> {
-        Self::parse(ShardBytes::Shared(bytes))
+    crate::short_fns! {
+        pub fn open(path: &Path) -> Result<Self> => Self::parse(ShardBytes::Read(read_guarded(path)?)) => "Opens a `.fep` shard from disk into owned memory, honouring [`crate::guard::check`].\n\nNote: digest verification is opt-in via [`Self::verify_digest`] (called automatically by\n`check_world` when `verify_digests` is enabled).";
+        pub fn from_bytes(bytes: Arc<[u8]>) -> Result<Self> => Self::parse(ShardBytes::Shared(bytes)) => "Opens a `.fep` shard from in-memory bytes.";
     }
 
     fn parse(bytes: ShardBytes) -> Result<Self> {
@@ -678,20 +515,9 @@ impl FepShard {
         fn file_len(&self) -> u64 => self.bytes.len() as u64 => "Total shard size in bytes.";
     }
 
-    /// Trailing index entry for episode `ep`.
-    pub fn episode_index(&self, ep: usize) -> Result<EpisodeIndexEntry> {
-        self.index.get(ep).copied().ok_or(DataError::OutOfRange { index: ep, len: self.index.len() })
-    }
-
-    /// Verifies the 64-bit FNV-1a digest stored in the header against `[64..EOF]` (payload + trailing index).
-    pub fn verify_digest(&self) -> Result<()> {
-        let got = fnv1a_parts(FNV_OFFSET_BASIS, std::iter::once(&self.bytes[FEP_HEADER_SIZE..]));
-        ensure_fmt!(
-            got == self.header.payload_hash,
-            "corrupt .fep shard: payload FNV-1a digest mismatch (expected 0x{:016x}, got 0x{got:016x})",
-            self.header.payload_hash
-        );
-        Ok(())
+    crate::short_fns! {
+        pub fn episode_index(&self, ep: usize) -> Result<EpisodeIndexEntry> => self.index.get(ep).copied().ok_or(DataError::OutOfRange { index: ep, len: self.index.len() }) => "Trailing index entry for episode `ep`.";
+        pub fn verify_digest(&self) -> Result<()> => { let got = fnv1a_parts(FNV_OFFSET_BASIS, std::iter::once(&self.bytes[FEP_HEADER_SIZE..])); ensure_fmt!( got == self.header.payload_hash, "corrupt .fep shard: payload FNV-1a digest mismatch (expected 0x{:016x}, got 0x{got:016x})", self.header.payload_hash ); Ok(()) } => "Verifies the 64-bit FNV-1a digest stored in the header against `[64..EOF]` (payload + trailing index).";
     }
 
     /// Parses episode `ep`'s block header and section offsets in O(1) time.
@@ -773,26 +599,15 @@ impl FepShard {
         })
     }
 
-    /// Zero-copy byte slice of frame `frame_idx` in episode `ep`.
-    pub fn frame_bytes(&self, ep: usize, frame_idx: usize) -> Result<&[u8]> {
-        self.episode(ep)?.frame_bytes(frame_idx)
-    }
-
-    /// Decodes frame `frame_idx` in episode `ep` to an RGB [`Image`].
-    pub fn decode_frame(&self, ep: usize, frame_idx: usize) -> Result<Image> {
-        let block = self.episode(ep)?;
-        let raw = block.frame_bytes(frame_idx)?;
-        decode_frame_bytes(raw, self.header.codec, block.width, block.height)
+    crate::short_fns! {
+        pub fn frame_bytes(&self, ep: usize, frame_idx: usize) -> Result<&[u8]> => self.episode(ep)?.frame_bytes(frame_idx) => "Zero-copy byte slice of frame `frame_idx` in episode `ep`.";
+        pub fn decode_frame(&self, ep: usize, frame_idx: usize) -> Result<Image> => { let block = self.episode(ep)?; let raw = block.frame_bytes(frame_idx)?; decode_frame_bytes(raw, self.header.codec, block.width, block.height) } => "Decodes frame `frame_idx` in episode `ep` to an RGB [`Image`].";
     }
 }
 
-fn push_u32s(buf: &mut Vec<u8>, vals: impl IntoIterator<Item = u32>) {
-    vals.into_iter().for_each(|v| buf.extend_from_slice(&v.to_le_bytes()));
-}
-
-pub(crate) fn prepare_shards_dir(root: &Path) -> Result<()> {
-    let dir = root.join("shards");
-    std::fs::create_dir_all(&dir).map_err(|e| DataError::io(&dir, e))
+crate::short_fns! {
+    fn push_u32s(buf: &mut Vec<u8>, vals: impl IntoIterator<Item = u32>) => { vals.into_iter().for_each(|v| buf.extend_from_slice(&v.to_le_bytes())); };
+    pub(crate) fn prepare_shards_dir(root: &Path) -> Result<()> => { let dir = root.join("shards"); std::fs::create_dir_all(&dir).map_err(|e| DataError::io(&dir, e)) };
 }
 
 pub(crate) fn finalize_packed_manifest(
@@ -810,30 +625,12 @@ pub(crate) fn finalize_packed_manifest(
     Ok(manifest)
 }
 
-#[inline]
-fn read_le<const N: usize>(buf: &[u8], off: usize, kind: &str) -> Result<[u8; N]> {
-    let end = off.checked_add(N).ok_or_else(|| ferr(format!("{kind} offset overflow at {off}")))?;
-    let s =
-        buf.get(off..end).ok_or_else(|| ferr(format!("unexpected EOF reading {kind} at offset {off}")))?;
-    Ok(s.try_into().unwrap())
-}
-
-#[inline]
-fn read_u32(buf: &[u8], off: usize) -> Result<u32> {
-    Ok(u32::from_le_bytes(read_le(buf, off, "u32")?))
-}
-
-#[inline]
-fn read_u64(buf: &[u8], off: usize) -> Result<u64> {
-    Ok(u64::from_le_bytes(read_le(buf, off, "u64")?))
-}
-
-fn read_u32_vec(buf: &[u8], pos: usize, count: usize) -> Result<Vec<u32>> {
-    read_words(buf, pos, count, |v| v)
-}
-
-fn read_f32_vec(buf: &[u8], pos: usize, count: usize) -> Result<Vec<f32>> {
-    read_words(buf, pos, count, f32::from_bits)
+crate::short_fns! {
+    #[inline] fn read_le<const N: usize>(buf: &[u8], off: usize, kind: &str) -> Result<[u8; N]> => { let end = off.checked_add(N).ok_or_else(|| ferr(format!("{kind} offset overflow at {off}")))?; let s = buf.get(off..end).ok_or_else(|| ferr(format!("unexpected EOF reading {kind} at offset {off}")))?; Ok(s.try_into().unwrap()) };
+    #[inline] fn read_u32(buf: &[u8], off: usize) -> Result<u32> => Ok(u32::from_le_bytes(read_le(buf, off, "u32")?));
+    #[inline] fn read_u64(buf: &[u8], off: usize) -> Result<u64> => Ok(u64::from_le_bytes(read_le(buf, off, "u64")?));
+    fn read_u32_vec(buf: &[u8], pos: usize, count: usize) -> Result<Vec<u32>> => read_words(buf, pos, count, |v| v);
+    fn read_f32_vec(buf: &[u8], pos: usize, count: usize) -> Result<Vec<f32>> => read_words(buf, pos, count, f32::from_bits);
 }
 
 fn read_words<T>(buf: &[u8], pos: usize, count: usize, of: impl Fn(u32) -> T) -> Result<Vec<T>> {
@@ -845,40 +642,19 @@ fn read_words<T>(buf: &[u8], pos: usize, count: usize, of: impl Fn(u32) -> T) ->
     }
 }
 
-pub(crate) struct ShardRoller<'a> {
-    dir: &'a Path,
-    split_name: &'a str,
-    header: FepHeader,
-    max_bytes: u64,
-    writer: Option<FepWriter<BufWriter<std::fs::File>>>,
-    paths: Vec<String>,
+crate::pub_structs! {
+    pub(crate) struct ShardRoller<'a> {
+        dir: &'a Path, split_name: &'a str, header: FepHeader, max_bytes: u64, writer: Option<FepWriter<BufWriter<std::fs::File>>>,
+        paths: Vec<String>,
+    }
 }
 
 impl<'a> ShardRoller<'a> {
-    pub(crate) fn new(dir: &'a Path, split_name: &'a str, header: FepHeader, max_bytes: u64) -> Self {
-        Self { dir, split_name, header, max_bytes: max_bytes.max(1), writer: None, paths: Vec::new() }
-    }
-
-    fn roll_if_full(&mut self) -> Result<()> {
-        if self.writer.as_ref().is_some_and(|w| w.bytes_written() >= self.max_bytes && w.episode_count() > 0)
-        {
-            self.writer.take().expect("checked").finish()?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn write_episode(&mut self, ep: &EpisodeWrite<'_>) -> Result<()> {
-        self.write_episode_frames(ep, ep.frames)
-    }
-
-    fn write_episode_frames(&mut self, ep: &EpisodeWrite<'_>, frames: &[impl AsRef<[u8]>]) -> Result<()> {
-        self.roll_if_full()?;
-        if self.writer.is_none() {
-            let rel = format!("shards/{}-{:04}.fep", self.split_name, self.paths.len());
-            self.writer = Some(FepWriter::create(&self.dir.join(&rel), self.header)?);
-            self.paths.push(rel);
-        }
-        self.writer.as_mut().expect("opened").write_episode_frames(ep, frames)
+    crate::short_fns! {
+        pub(crate) fn new(dir: &'a Path, split_name: &'a str, header: FepHeader, max_bytes: u64) -> Self => { Self { dir, split_name, header, max_bytes: max_bytes.max(1), writer: None, paths: Vec::new() } };
+        fn roll_if_full(&mut self) -> Result<()> => { if self.writer.as_ref().is_some_and(|w| w.bytes_written() >= self.max_bytes && w.episode_count() > 0) { self.writer.take().expect("checked").finish()?; } Ok(()) };
+        pub(crate) fn write_episode(&mut self, ep: &EpisodeWrite<'_>) -> Result<()> => self.write_episode_frames(ep, ep.frames);
+        fn write_episode_frames(&mut self, ep: &EpisodeWrite<'_>, frames: &[impl AsRef<[u8]>]) -> Result<()> => { self.roll_if_full()?; if self.writer.is_none() { let rel = format!("shards/{}-{:04}.fep", self.split_name, self.paths.len()); self.writer = Some(FepWriter::create(&self.dir.join(&rel), self.header)?); self.paths.push(rel); } self.writer.as_mut().expect("opened").write_episode_frames(ep, frames) };
     }
 
     pub(crate) fn write_dataset_episode(
@@ -916,12 +692,7 @@ impl<'a> ShardRoller<'a> {
         self.write_episode_frames(&write, &frames)
     }
 
-    pub(crate) fn finish(mut self) -> Result<Vec<String>> {
-        if let Some(w) = self.writer.take() {
-            w.finish()?;
-        }
-        Ok(self.paths)
-    }
+    crate::short_fns!(pub(crate) fn finish(mut self) -> Result<Vec<String>> => { if let Some(w) = self.writer.take() { w.finish()?; } Ok(self.paths) };);
 }
 
 #[cfg(test)]

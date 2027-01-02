@@ -25,24 +25,11 @@ crate::data_structs! {
 }
 
 impl ObbBox {
-    /// Builds a box from its five numbers, as they are.
-    pub const fn new(cx: f32, cy: f32, w: f32, h: f32, angle: f32) -> Self {
-        ObbBox { cx, cy, w, h, angle }
-    }
-
-    /// `[cx, cy, w, h, angle]`.
-    pub const fn to_array(self) -> [f32; 5] {
-        [self.cx, self.cy, self.w, self.h, self.angle]
-    }
-
-    /// `w * h`.
-    pub fn area(&self) -> f32 {
-        self.w * self.h
-    }
-
-    /// Whether every number is finite and both sides are positive.
-    pub fn is_valid(&self) -> bool {
-        self.to_array().iter().all(|v| v.is_finite()) && self.w > 0.0 && self.h > 0.0
+    crate::short_fns! {
+        pub const fn new(cx: f32, cy: f32, w: f32, h: f32, angle: f32) -> Self => { ObbBox { cx, cy, w, h, angle } } => "Builds a box from its five numbers, as they are.";
+        pub const fn to_array(self) -> [f32; 5] => [self.cx, self.cy, self.w, self.h, self.angle] => "`[cx, cy, w, h, angle]`.";
+        pub fn area(&self) -> f32 => self.w * self.h => "`w * h`.";
+        pub fn is_valid(&self) -> bool => self.to_array().iter().all(|v| v.is_finite()) && self.w > 0.0 && self.h > 0.0 => "Whether every number is finite and both sides are positive.";
     }
 
     /// The same rectangle with `angle` in `[0, π/2)`, swapping `w` and `h` as needed (Ultralytics'
@@ -78,28 +65,10 @@ impl ObbBox {
         b
     }
 
-    /// The corners in drawing order: `+w+h`, `+w-h`, `-w-h`, `-w+h` from the centre (Ultralytics' `xywhr2xyxyxyxy`).
-    pub fn corners(&self) -> [[f32; 2]; 4] {
-        self.corners_f64().map(|p| p.map(|v| v as f32))
-    }
-
-    /// [`ObbBox::corners`] before rounding to `f32`.
-    pub fn corners_f64(&self) -> [[f64; 2]; 4] {
-        let [cx, cy, w, h, t] = self.to_array().map(f64::from);
-        let (s, c) = t.sin_cos();
-        let (ux, uy, vx, vy) = (0.5 * w * c, 0.5 * w * s, -0.5 * h * s, 0.5 * h * c);
-        [
-            [cx + ux + vx, cy + uy + vy],
-            [cx + ux - vx, cy + uy - vy],
-            [cx - ux - vx, cy - uy - vy],
-            [cx - ux + vx, cy - uy + vy],
-        ]
-    }
-
-    /// The smallest rotated box around four corners (OpenCV's `minAreaRect`), in [`canonical`](Self::canonical) form.
-    /// `None` when they are not finite or nearly on one line. The corners of a rectangle give that rectangle back.
-    pub fn from_corners(corners: &[[f32; 2]; 4]) -> Option<Self> {
-        Self::from_corners_f64(&corners.map(|p| p.map(f64::from)))
+    crate::short_fns! {
+        pub fn corners(&self) -> [[f32; 2]; 4] => self.corners_f64().map(|p| p.map(|v| v as f32)) => "The corners in drawing order: `+w+h`, `+w-h`, `-w-h`, `-w+h` from the centre (Ultralytics' `xywhr2xyxyxyxy`).";
+        pub fn corners_f64(&self) -> [[f64; 2]; 4] => { let [cx, cy, w, h, t] = self.to_array().map(f64::from); let (s, c) = t.sin_cos(); let (ux, uy, vx, vy) = (0.5 * w * c, 0.5 * w * s, -0.5 * h * s, 0.5 * h * c); [ [cx + ux + vx, cy + uy + vy], [cx + ux - vx, cy + uy - vy], [cx - ux - vx, cy - uy - vy], [cx - ux + vx, cy - uy + vy], ] } => "[`ObbBox::corners`] before rounding to `f32`.";
+        pub fn from_corners(corners: &[[f32; 2]; 4]) -> Option<Self> => Self::from_corners_f64(&corners.map(|p| p.map(f64::from))) => "The smallest rotated box around four corners (OpenCV's `minAreaRect`), in [`canonical`](Self::canonical) form.\n`None` when they are not finite or nearly on one line. The corners of a rectangle give that rectangle back.";
     }
 
     /// [`ObbBox::from_corners`] in `f64`.
@@ -140,72 +109,23 @@ impl ObbBox {
             .filter(ObbBox::is_valid)
     }
 
-    /// The axis-aligned box around this one, `[x1, y1, x2, y2]`.
-    pub fn aabb(&self) -> [f32; 4] {
-        let (s, c) = self.angle.sin_cos();
-        let (ex, ey) = (
-            0.5 * ((self.w * c).abs() + (self.h * s).abs()),
-            0.5 * ((self.w * s).abs() + (self.h * c).abs()),
-        );
-        [self.cx - ex, self.cy - ey, self.cx + ex, self.cy + ey]
-    }
-
-    /// Mirrored left to right in an image `width` pixels wide.
-    pub fn flip_lr(self, width: f32) -> Self {
-        ObbBox { cx: width - self.cx, angle: -self.angle, ..self }.canonical()
-    }
-
-    /// Mirrored top to bottom in an image `height` pixels high.
-    pub fn flip_ud(self, height: f32) -> Self {
-        ObbBox { cy: height - self.cy, angle: -self.angle, ..self }.canonical()
-    }
-
-    /// The smallest rotated box around this box's corners after `m`. Exact for shifts, rotations, mirroring and
-    /// uniform scaling; shear or unequal scaling turns the rectangle into a parallelogram, which it encloses.
-    pub fn transform(&self, m: &Affine) -> Option<Self> {
-        Self::from_corners_f64(&self.corners_f64().map(|[x, y]| {
-            let (x, y) = m.apply(x, y);
-            [x, y]
-        }))
-    }
-
-    /// The fraction of this box's area inside a `width x height` image.
-    pub fn visible_fraction(&self, width: f32, height: f32) -> f32 {
-        self.fraction_inside([&frame(width, height)])
-    }
-
-    /// The fraction of this box's area inside both the `width x height` output of a warp by `m` and the part of it
-    /// that shows the `source` image (width, height). The rest of the output is padding.
-    pub(super) fn visible_after_warp(&self, m: &Affine, source: [f32; 2], width: f32, height: f32) -> f32 {
-        let shown = frame(source[0], source[1]).map(|[x, y]| {
-            let (x, y) = m.apply(x, y);
-            [x, y]
-        });
-        self.fraction_inside([&frame(width, height), &shown])
-    }
-
-    fn fraction_inside<const N: usize>(&self, areas: [&Quad; N]) -> f32 {
-        let area = self.w as f64 * self.h as f64;
-        if area > 0.0 {
-            (clipped_area(&self.corners_f64(), areas) / area).clamp(0.0, 1.0) as f32
-        } else {
-            0.0
-        }
+    crate::short_fns! {
+        pub fn aabb(&self) -> [f32; 4] => { let (s, c) = self.angle.sin_cos(); let (ex, ey) = ( 0.5 * ((self.w * c).abs() + (self.h * s).abs()), 0.5 * ((self.w * s).abs() + (self.h * c).abs()), ); [self.cx - ex, self.cy - ey, self.cx + ex, self.cy + ey] } => "The axis-aligned box around this one, `[x1, y1, x2, y2]`.";
+        pub fn flip_lr(self, width: f32) -> Self => { ObbBox { cx: width - self.cx, angle: -self.angle, ..self }.canonical() } => "Mirrored left to right in an image `width` pixels wide.";
+        pub fn flip_ud(self, height: f32) -> Self => { ObbBox { cy: height - self.cy, angle: -self.angle, ..self }.canonical() } => "Mirrored top to bottom in an image `height` pixels high.";
+        pub fn transform(&self, m: &Affine) -> Option<Self> => Self::from_corners_f64(&self.corners_f64().map(|[x, y]| { let (x, y) = m.apply(x, y); [x, y] })) => "The smallest rotated box around this box's corners after `m`. Exact for shifts, rotations, mirroring and\nuniform scaling; shear or unequal scaling turns the rectangle into a parallelogram, which it encloses.";
+        pub fn visible_fraction(&self, width: f32, height: f32) -> f32 => self.fraction_inside([&frame(width, height)]) => "The fraction of this box's area inside a `width x height` image.";
+        pub(super) fn visible_after_warp(&self, m: &Affine, source: [f32; 2], width: f32, height: f32) -> f32 => { let shown = frame(source[0], source[1]).map(|[x, y]| { let (x, y) = m.apply(x, y); [x, y] }); self.fraction_inside([&frame(width, height), &shown]) } => "The fraction of this box's area inside both the `width x height` output of a warp by `m` and the part of it\nthat shows the `source` image (width, height). The rest of the output is padding.";
+        fn fraction_inside<const N: usize>(&self, areas: [&Quad; N]) -> f32 => { let area = self.w as f64 * self.h as f64; if area > 0.0 { (clipped_area(&self.corners_f64(), areas) / area).clamp(0.0, 1.0) as f32 } else { 0.0 } };
     }
 }
 
 /// Four corners in order around the shape.
 type Quad = [[f64; 2]; 4];
 
-fn frame(width: f32, height: f32) -> Quad {
-    let (w, h) = (width as f64, height as f64);
-    [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]]
-}
-
-/// Exact area of the intersection of two convex quadrilaterals (Sutherland–Hodgman clipping, then the shoelace
-/// formula). Either may run clockwise or counter-clockwise. 0 when one of them has no area. Allocates nothing.
-pub fn quad_intersection_area(a: &[[f64; 2]; 4], b: &[[f64; 2]; 4]) -> f64 {
-    clipped_area(a, [b])
+crate::short_fns! {
+    fn frame(width: f32, height: f32) -> Quad => { let (w, h) = (width as f64, height as f64); [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]] };
+    pub fn quad_intersection_area(a: &[[f64; 2]; 4], b: &[[f64; 2]; 4]) -> f64 => clipped_area(a, [b]) => "Exact area of the intersection of two convex quadrilaterals (Sutherland–Hodgman clipping, then the shoelace\nformula). Either may run clockwise or counter-clockwise. 0 when one of them has no area. Allocates nothing.";
 }
 
 /// The area of `a` inside each of `clips` (one or two), all convex.
@@ -256,13 +176,4 @@ fn clipped_area<const N: usize>(a: &Quad, clips: [&Quad; N]) -> f64 {
     shoelace(&poly[..n]).abs()
 }
 
-/// Signed area of a polygon.
-fn shoelace(p: &[[f64; 2]]) -> f64 {
-    let mut prev = p[p.len() - 1];
-    let mut twice = 0.0;
-    for &v in p {
-        twice += prev[0] * v[1] - v[0] * prev[1];
-        prev = v;
-    }
-    0.5 * twice
-}
+crate::short_fns!(fn shoelace(p: &[[f64; 2]]) -> f64 => { let mut prev = p[p.len() - 1]; let mut twice = 0.0; for &v in p { twice += prev[0] * v[1] - v[0] * prev[1]; prev = v; } 0.5 * twice } => "Signed area of a polygon.";);

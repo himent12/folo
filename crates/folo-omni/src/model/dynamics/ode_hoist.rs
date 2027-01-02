@@ -18,62 +18,36 @@ use crate::error::{Result, ensure_omni};
 /// Scale factor matching `folo_world::CondEmbed` (`TIME_SCALE = 1000.0`).
 const TIME_SCALE: f32 = 1000.0;
 
-/// Batch-lane execution mode for [`PreparedOdeCond`] and [`OmniDynamicsCore::forward_prepared`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OdePairMode {
-    /// Single trajectory (`eff_b = cond_batch`).
-    Single,
-    /// 2×-batched CFG (`[cond; uncond]`, `eff_b = 2 * cond_batch`); only lane `0..cond_batch`
-    /// feeds reward/done, memory, and bottleneck outputs.
-    Cfg,
-    /// 2-lane batched opposite-noise (`[z; -z]`, `cond_batch == 1`, `eff_b = 2`); both lanes share
-    /// the exact same conditioning, context, spatial prior, and incoming memory, and combine
-    /// reward/done, memory, and bottleneck features via [`trajectory_midpoint`].
-    Antithetic,
-}
-
-impl OdePairMode {
-    #[inline]
-    pub(crate) const fn is_paired(self) -> bool {
-        !matches!(self, Self::Single)
+crate::pub_enums! {
+    /// Batch-lane execution mode for [`PreparedOdeCond`] and [`OmniDynamicsCore::forward_prepared`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum OdePairMode {
+        Single => "Single trajectory (`eff_b = cond_batch`).",
+        Cfg => "2×-batched CFG (`[cond; uncond]`, `eff_b = 2 * cond_batch`); only lane `0..cond_batch`\nfeeds reward/done, memory, and bottleneck outputs.",
+        Antithetic => "2-lane batched opposite-noise (`[z; -z]`, `cond_batch == 1`, `eff_b = 2`); both lanes share\nthe exact same conditioning, context, spatial prior, and incoming memory, and combine\nreward/done, memory, and bottleneck features via [`trajectory_midpoint`].",
     }
 }
 
-/// Average lanes 0 and 1 of a `[2, ...]` paired opposite-noise tensor into `[1, ...]` using
-/// `folo_gpu::try_forecast_midpoint` on GPU (with exact overflow/subnormal-safe fallback on CPU).
-pub(crate) fn midpoint_two_lanes(t: &Tensor) -> Result<Tensor> {
-    Ok(trajectory_midpoint(&t.narrow(0, 0, 1)?, &t.narrow(0, 1, 1)?)?)
+impl OdePairMode {
+    crate::short_fns!(#[inline] pub(crate) const fn is_paired(self) -> bool => !matches!(self, Self::Single););
 }
 
-/// ODE-invariant conditioning, context projection, and `x1`-residual anchor state precomputed ONCE
-/// before the multi-step ODE loop in [`crate::engine::sampler`].
-pub(crate) struct PreparedOdeCond {
-    pub(crate) cond_batch: usize,
-    pub(crate) hw: [usize; 2],
-    pub(crate) pair_mode: OdePairMode,
-    pub(crate) hu: Tensor,
-    pub(crate) ha: Tensor,
-    pub(crate) prior_cond: Option<Tensor>,
-    pub(crate) prior_spatial: Option<Tensor>,
-    pub(crate) memory: Option<Tensor>,
-    pub(crate) grounding: Option<Tensor>,
-    pub(crate) hoisted_in_conv: Option<(Tensor, Tensor)>,
-    pub(crate) unhoisted_context: Option<Tensor>,
-    pub(crate) scaled_c_last: Tensor,
-    pub(crate) input_dtype: DType,
-    pub(crate) device: Device,
-}
+crate::short_fns!(pub(crate) fn midpoint_two_lanes(t: &Tensor) -> Result<Tensor> => Ok(trajectory_midpoint(&t.narrow(0, 0, 1)?, &t.narrow(0, 1, 1)?)?) => "Average lanes 0 and 1 of a `[2, ...]` paired opposite-noise tensor into `[1, ...]` using\n`folo_gpu::try_forecast_midpoint` on GPU (with exact overflow/subnormal-safe fallback on CPU).";);
 
-/// Output of a prepared or explicit CFG evaluation, supporting both non-CFG (`[B]`) and
-/// 2×-batched CFG (`[2 * B]`) passes while keeping `reward`, `done_logits`, `memory_out`, and
-/// bottleneck `(d3_cond, cond_eff_cond)` strictly at the leading conditioned batch `B`.
-pub(crate) struct PreparedOdeOutput {
-    pub(crate) velocity: Tensor,
-    pub(crate) reward: Option<Tensor>,
-    pub(crate) done_logits: Option<Tensor>,
-    pub(crate) memory_out: Option<Tensor>,
-    pub(crate) d3_cond: Option<Tensor>,
-    pub(crate) cond_eff_cond: Option<Tensor>,
+crate::pub_structs! {
+    #[doc = "ODE-invariant conditioning, context projection, and `x1`-residual anchor state precomputed ONCE\nbefore the multi-step ODE loop in [`crate::engine::sampler`]."]
+    pub(crate) struct PreparedOdeCond {
+        pub(crate) cond_batch: usize, pub(crate) hw: [usize; 2], pub(crate) pair_mode: OdePairMode, pub(crate) hu: Tensor,
+        pub(crate) ha: Tensor, pub(crate) prior_cond: Option<Tensor>, pub(crate) prior_spatial: Option<Tensor>,
+        pub(crate) memory: Option<Tensor>, pub(crate) grounding: Option<Tensor>, pub(crate) hoisted_in_conv: Option<(Tensor, Tensor)>,
+        pub(crate) unhoisted_context: Option<Tensor>, pub(crate) scaled_c_last: Tensor, pub(crate) input_dtype: DType,
+        pub(crate) device: Device,
+    }
+    #[doc = "Output of a prepared or explicit CFG evaluation, supporting both non-CFG (`[B]`) and\n2×-batched CFG (`[2 * B]`) passes while keeping `reward`, `done_logits`, `memory_out`, and\nbottleneck `(d3_cond, cond_eff_cond)` strictly at the leading conditioned batch `B`."]
+    pub(crate) struct PreparedOdeOutput {
+        pub(crate) velocity: Tensor, pub(crate) reward: Option<Tensor>, pub(crate) done_logits: Option<Tensor>,
+        pub(crate) memory_out: Option<Tensor>, pub(crate) d3_cond: Option<Tensor>, pub(crate) cond_eff_cond: Option<Tensor>,
+    }
 }
 
 /// Add a `[B, ...]` tensor `half` to either a matching `[B, ...]` tensor (`is_cfg == false`) or a
@@ -95,15 +69,7 @@ pub(super) fn add_broadcast_cfg(full: &Tensor, half: &Tensor, is_cfg: bool) -> R
     }
 }
 
-/// Copy the leading `batch` slice of a `2 * batch` tensor into a fresh tight buffer so GPU
-/// `ForwardPlans` sees a whole dense output buffer (`storage.len() == numel()`).
-pub(super) fn tight_leading_batch(t: &Tensor, batch: usize) -> Result<Tensor> {
-    let lead = t.narrow(0, 0, batch)?;
-    let _ng = no_grad();
-    let dst = Tensor::zeros_like(&lead)?;
-    dst.copy_from(&lead)?;
-    Ok(dst)
-}
+crate::short_fns!(pub(super) fn tight_leading_batch(t: &Tensor, batch: usize) -> Result<Tensor> => { let lead = t.narrow(0, 0, batch)?; let _ng = no_grad(); let dst = Tensor::zeros_like(&lead)?; dst.copy_from(&lead)?; Ok(dst) } => "Copy the leading `batch` slice of a `2 * batch` tensor into a fresh tight buffer so GPU\n`ForwardPlans` sees a whole dense output buffer (`storage.len() == numel()`).";);
 
 /// Build a `[1]` device-resident tensor holding `val * TIME_SCALE` matching `CondEmbed::forward`'s
 /// exact rounding for both `F32` (single op, zero multiply) and `F16` (preserving `f16(val) * 1000`

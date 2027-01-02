@@ -26,35 +26,25 @@ crate::data_structs! {
     }
 }
 
-/// Per-sample aligned VFM target(s): P5 (`stride 32`), plus optional P4 and P3.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct VfmSamples {
-    pub p5: VfmSample,
-    pub p4: Option<VfmSample>,
-    pub p3: Option<VfmSample>,
+crate::pub_structs! {
+    /// Per-sample aligned VFM target(s): P5 (`stride 32`), plus optional P4 and P3.
+    #[derive(Clone, Debug, PartialEq)]
+    pub(crate) struct VfmSamples { pub p5: VfmSample, pub p4: Option<VfmSample>, pub p3: Option<VfmSample>, }
 }
 
 impl VfmSamples {
-    fn levels_mut(&mut self) -> [(u32, Option<&mut VfmSample>); 3] {
-        [
-            (VFM_P5_STRIDE, Some(&mut self.p5)),
-            (VFM_P4_STRIDE, self.p4.as_mut()),
-            (VFM_P3_STRIDE, self.p3.as_mut()),
-        ]
-    }
+    crate::short_fns!(fn levels_mut(&mut self) -> [(u32, Option<&mut VfmSample>); 3] => [ (VFM_P5_STRIDE, Some(&mut self.p5)), (VFM_P4_STRIDE, self.p4.as_mut()), (VFM_P3_STRIDE, self.p3.as_mut()), ];);
 }
 
-/// One donor image tile placed on a pre-affine canvas (`LetterboxTile` or `mosaic_plane_rect`).
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct VfmTile {
-    /// Dataset index of this donor image.
-    pub dataset_index: usize,
-    /// Visible rectangle `[x1a, y1a, x2a, y2a]` on the plane.
-    pub dst: [i64; 4],
-    /// Top-left source pixel `[x1b, y1b]` in the fitted donor image corresponding to `(x1a, y1a)`.
-    pub src: [i64; 2],
-    /// Full `[width, height]` of the fitted donor image (represents normalized `[0, 1]^2`).
-    pub img_size: [u32; 2],
+crate::pub_structs! {
+    /// One donor image tile placed on a pre-affine canvas (`LetterboxTile` or `mosaic_plane_rect`).
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct VfmTile {
+        pub dataset_index: usize => "Dataset index of this donor image.",
+        pub dst: [i64; 4] => "Visible rectangle `[x1a, y1a, x2a, y2a]` on the plane.",
+        pub src: [i64; 2] => "Top-left source pixel `[x1b, y1b]` in the fitted donor image corresponding to `(x1a, y1a)`.",
+        pub img_size: [u32; 2] => "Full `[width, height]` of the fitted donor image (represents normalized `[0, 1]^2`).",
+    }
 }
 
 /// One object crop pasted by `copy_paste`.
@@ -66,13 +56,10 @@ pub(crate) struct PasteOp {
     pub dst: [u32; 4],
 }
 
-/// Store + dataset-index lookup passed into `TrainTransform` when VFM distillation is enabled.
-#[derive(Clone, Copy)]
-pub(crate) struct VfmContext<'a> {
-    pub store: &'a VfmStore,
-    pub lookup: &'a dyn Fn(usize) -> Option<VfmLoc>,
-    pub want_p4: bool,
-    pub want_p3: bool,
+crate::pub_structs! {
+    /// Store + dataset-index lookup passed into `TrainTransform` when VFM distillation is enabled.
+    #[derive(Clone, Copy)]
+    pub(crate) struct VfmContext<'a> { pub store: &'a VfmStore, pub lookup: &'a dyn Fn(usize) -> Option<VfmLoc>, pub want_p4: bool, pub want_p3: bool, }
 }
 
 thread_local! {
@@ -147,10 +134,7 @@ fn sample_bilinear_l2_hwc(
     }
 }
 
-fn empty_sample(channels: usize, gh: usize, gw: usize) -> VfmSample {
-    let hw = gh * gw;
-    VfmSample { target: vec![0.0f32; channels * hw], mask: vec![0.0f32; hw], channels, gh, gw }
-}
+crate::short_fns!(fn empty_sample(channels: usize, gh: usize, gw: usize) -> VfmSample => { let hw = gh * gw; VfmSample { target: vec![0.0f32; channels * hw], mask: vec![0.0f32; hw], channels, gh, gw } };);
 
 /// Map every cell center `((gx + 0.5) * stride, (gy + 0.5) * stride)` back through `inv` into its owning
 /// donor tile and normalized `(u, v) ∈ [0, 1]^2`. Applied independently at each enabled stride.
@@ -195,20 +179,7 @@ fn map_tiles_to_grid(
     hits
 }
 
-fn fill_cells(
-    q: &[u8],
-    scale: f32,
-    src_dims: [usize; 3],
-    cells: impl IntoIterator<Item = (usize, f64, f64)>,
-    tmp: &mut [f32],
-    out: &mut VfmSample,
-) {
-    let hw = out.gh * out.gw;
-    for (p, u, v) in cells {
-        sample_bilinear_l2_hwc(q, scale, src_dims, [u, v], tmp, &mut out.target, (hw, p));
-        out.mask[p] = 1.0;
-    }
-}
+crate::short_fns!(fn fill_cells( q: &[u8], scale: f32, src_dims: [usize; 3], cells: impl IntoIterator<Item = (usize, f64, f64)>, tmp: &mut [f32], out: &mut VfmSample, ) => { let hw = out.gh * out.gw; for (p, u, v) in cells { sample_bilinear_l2_hwc(q, scale, src_dims, [u, v], tmp, &mut out.target, (hw, p)); out.mask[p] = 1.0; } };);
 
 /// Bilinearly warp precomputed VFM features from `tiles` through `m` (and optional flips)
 /// onto each enabled grid in one pass over each donor record buffer.
@@ -301,15 +272,7 @@ fn map_copy_paste_to_grid(
     cell_uv
 }
 
-fn clear_cells(dst: &mut VfmSample, cells: &[(usize, f64, f64)]) {
-    let hw = dst.gh * dst.gw;
-    for &(p, _, _) in cells {
-        for ch in 0..dst.channels {
-            dst.target[ch * hw + p] = 0.0;
-        }
-        dst.mask[p] = 0.0;
-    }
-}
+crate::short_fns!(fn clear_cells(dst: &mut VfmSample, cells: &[(usize, f64, f64)]) => { let hw = dst.gh * dst.gw; for &(p, _, _) in cells { for ch in 0..dst.channels { dst.target[ch * hw + p] = 0.0; } dst.mask[p] = 0.0; } };);
 
 /// Update all cells overwritten by copy-paste crops, reading the donor record once.
 pub(crate) fn apply_copy_paste_vfm(
@@ -384,15 +347,7 @@ fn blend_mixup_sample(a: &mut VfmSample, b: &VfmSample, wa: u32) {
     });
 }
 
-/// Blend two aligned VFM pyramids under mixup (`lam = wa / 256.0`), L2-normalizing valid cells.
-pub(crate) fn blend_mixup_vfm(a: &mut VfmSamples, b: &VfmSamples, wa: u32) {
-    blend_mixup_sample(&mut a.p5, &b.p5, wa);
-    for (sa, sb) in [(&mut a.p4, &b.p4), (&mut a.p3, &b.p3)] {
-        if let (Some(sa), Some(sb)) = (sa, sb) {
-            blend_mixup_sample(sa, sb, wa);
-        }
-    }
-}
+crate::short_fns!(pub(crate) fn blend_mixup_vfm(a: &mut VfmSamples, b: &VfmSamples, wa: u32) => { blend_mixup_sample(&mut a.p5, &b.p5, wa); for (sa, sb) in [(&mut a.p4, &b.p4), (&mut a.p3, &b.p3)] { if let (Some(sa), Some(sb)) = (sa, sb) { blend_mixup_sample(sa, sb, wa); } } } => "Blend two aligned VFM pyramids under mixup (`lam = wa / 256.0`), L2-normalizing valid cells.";);
 
 /// Copies the cells of `src` whose centres lie in the pixel rectangle `[x0, y0, x1, y1)`.
 pub(crate) fn paste_vfm_rect(dst: &mut VfmSamples, src: &VfmSamples, [x0, y0, x1, y1]: [u32; 4]) {
@@ -428,20 +383,7 @@ fn flip_plane(plane: &mut [f32], gh: usize, gw: usize, flip_ud: bool, flip_lr: b
     }
 }
 
-/// Flip aligned VFM pyramids vertically and/or horizontally in place.
-pub(crate) fn flip_vfm_in_place(vfm: &mut VfmSamples, flip_ud: bool, flip_lr: bool) {
-    if !flip_ud && !flip_lr {
-        return;
-    }
-    for (_, level) in vfm.levels_mut() {
-        let Some(s) = level else { continue };
-        let (gh, gw, hw) = (s.gh, s.gw, s.gh * s.gw);
-        for plane in s.target.chunks_exact_mut(hw) {
-            flip_plane(plane, gh, gw, flip_ud, flip_lr);
-        }
-        flip_plane(&mut s.mask, gh, gw, flip_ud, flip_lr);
-    }
-}
+crate::short_fns!(pub(crate) fn flip_vfm_in_place(vfm: &mut VfmSamples, flip_ud: bool, flip_lr: bool) => { if !flip_ud && !flip_lr { return; } for (_, level) in vfm.levels_mut() { let Some(s) = level else { continue }; let (gh, gw, hw) = (s.gh, s.gw, s.gh * s.gw); for plane in s.target.chunks_exact_mut(hw) { flip_plane(plane, gh, gw, flip_ud, flip_lr); } flip_plane(&mut s.mask, gh, gw, flip_ud, flip_lr); } } => "Flip aligned VFM pyramids vertically and/or horizontally in place.";);
 
 /// Collated batch VFM buffers for one scale: `(target, mask, shape)`.
 pub(crate) type CollatedVfm = (Option<Vec<f32>>, Option<Vec<f32>>, Option<[usize; 4]>);
@@ -466,11 +408,4 @@ fn collate_scale(
     (Some(target), Some(mask), Some([n, c, gh, gw]))
 }
 
-/// Collate aligned maps at the batch's actual P5, P4 and P3 dimensions.
-pub(crate) fn collate_vfm(samples: &[Option<VfmSamples>]) -> [CollatedVfm; 3] {
-    [
-        collate_scale(samples, |s| Some(&s.p5)),
-        collate_scale(samples, |s| s.p4.as_ref()),
-        collate_scale(samples, |s| s.p3.as_ref()),
-    ]
-}
+crate::short_fns!(pub(crate) fn collate_vfm(samples: &[Option<VfmSamples>]) -> [CollatedVfm; 3] => [ collate_scale(samples, |s| Some(&s.p5)), collate_scale(samples, |s| s.p4.as_ref()), collate_scale(samples, |s| s.p3.as_ref()), ] => "Collate aligned maps at the batch's actual P5, P4 and P3 dimensions.";);

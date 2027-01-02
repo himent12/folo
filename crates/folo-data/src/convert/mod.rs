@@ -111,44 +111,24 @@ pub(crate) trait YoloSplitItem: Sync {
 }
 
 impl YoloSplitItem for ImageEntry {
-    fn source_index(&self) -> usize {
-        0
-    }
-    fn entry(&self) -> &ImageEntry {
-        self
+    crate::short_fns! {
+        fn source_index(&self) -> usize => 0;
+        fn entry(&self) -> &ImageEntry => self;
     }
 }
 
 impl YoloSplitItem for (usize, ImageEntry) {
-    fn source_index(&self) -> usize {
-        self.0
-    }
-    fn entry(&self) -> &ImageEntry {
-        &self.1
+    crate::short_fns! {
+        fn source_index(&self) -> usize => self.0;
+        fn entry(&self) -> &ImageEntry => &self.1;
     }
 }
 
-fn open_exclusive(path: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::OpenOptions::new().write(true).create_new(true).open(path)
-}
-
-fn copy_exclusive(from: &Path, to: &Path) -> Result<()> {
-    crate::guard::check(from).map_err(|e| DataError::io(from, e))?;
-    let src = std::fs::File::open(from).map_err(|e| DataError::io(from, e))?;
-    let mut dst = open_exclusive(to).map_err(|e| DataError::io(to, e))?;
-    let mut src = BufReader::with_capacity(COPY_BUFFER, src);
-    std::io::copy(&mut src, &mut dst).map_err(|e| DataError::io(to, e))?;
-    Ok(())
-}
-
-fn write_exclusive(to: &Path, content: &[u8]) -> Result<()> {
-    open_exclusive(to).and_then(|mut dst| dst.write_all(content)).map_err(|e| DataError::io(to, e))
-}
-
-/// Removes a file just created, closed first because Windows keeps open ones.
-fn discard(file: std::fs::File, path: &Path) {
-    drop(file);
-    let _ = std::fs::remove_file(path);
+crate::short_fns! {
+    fn open_exclusive(path: &Path) -> std::io::Result<std::fs::File> => std::fs::OpenOptions::new().write(true).create_new(true).open(path);
+    fn copy_exclusive(from: &Path, to: &Path) -> Result<()> => { crate::guard::check(from).map_err(|e| DataError::io(from, e))?; let src = std::fs::File::open(from).map_err(|e| DataError::io(from, e))?; let mut dst = open_exclusive(to).map_err(|e| DataError::io(to, e))?; let mut src = BufReader::with_capacity(COPY_BUFFER, src); std::io::copy(&mut src, &mut dst).map_err(|e| DataError::io(to, e))?; Ok(()) };
+    fn write_exclusive(to: &Path, content: &[u8]) -> Result<()> => open_exclusive(to).and_then(|mut dst| dst.write_all(content)).map_err(|e| DataError::io(to, e));
+    fn discard(file: std::fs::File, path: &Path) => { drop(file); let _ = std::fs::remove_file(path); } => "Removes a file just created, closed first because Windows keeps open ones.";
 }
 
 fn write_entry_resolving_os_aliases(
@@ -249,41 +229,12 @@ pub(crate) fn write_yolo_dataset<T: YoloSplitItem>(
     Ok((split_counts, boxes, renamed))
 }
 
-pub(crate) fn append_sidecar_row<P: AsRef<str>>(
-    out: &mut String,
-    weights: Option<&[f32]>,
-    image_path: impl FnOnce() -> P,
-) -> Result<()> {
-    if let Some(ws) = weights.filter(|w| !w.is_empty()) {
-        out.push_str(&format_sidecar_row(image_path().as_ref(), ws)?);
-        out.push('\n');
-    }
-    Ok(())
-}
-
-pub(crate) fn format_yolo_labels(boxes: &[BBox]) -> String {
-    let mut text = String::with_capacity(boxes.len() * 48);
-    for b in boxes {
-        let _ = writeln!(text, "{} {} {} {} {}", b.class, b.cx, b.cy, b.w, b.h);
-    }
-    text
-}
-
-pub(crate) fn format_yolo_yaml(header: &str, splits_yaml: &str, classes: &[String]) -> String {
-    let mut yaml = format!("{header}\n{splits_yaml}names:\n");
-    for (i, c) in classes.iter().enumerate() {
-        let _ = writeln!(yaml, "  {i}: {}", serde_json::to_string(c).expect("strings serialize"));
-    }
-    yaml
-}
-
-pub(crate) fn mkdir(p: &Path) -> Result<()> {
-    std::fs::create_dir_all(p).map_err(|e| DataError::io(p, e))
-}
-
-pub(super) fn copy(from: &Path, to: &Path) -> Result<()> {
-    crate::guard::check(from).map_err(|e| DataError::io(from, e))?;
-    std::fs::copy(from, to).map(|_| ()).map_err(|e| DataError::io(from, e))
+crate::short_fns! {
+    pub(crate) fn append_sidecar_row<P: AsRef<str>>( out: &mut String, weights: Option<&[f32]>, image_path: impl FnOnce() -> P, ) -> Result<()> => { if let Some(ws) = weights.filter(|w| !w.is_empty()) { out.push_str(&format_sidecar_row(image_path().as_ref(), ws)?); out.push('\n'); } Ok(()) };
+    pub(crate) fn format_yolo_labels(boxes: &[BBox]) -> String => { let mut text = String::with_capacity(boxes.len() * 48); for b in boxes { let _ = writeln!(text, "{} {} {} {} {}", b.class, b.cx, b.cy, b.w, b.h); } text };
+    pub(crate) fn format_yolo_yaml(header: &str, splits_yaml: &str, classes: &[String]) -> String => { let mut yaml = format!("{header}\n{splits_yaml}names:\n"); for (i, c) in classes.iter().enumerate() { let _ = writeln!(yaml, "  {i}: {}", serde_json::to_string(c).expect("strings serialize")); } yaml };
+    pub(crate) fn mkdir(p: &Path) -> Result<()> => std::fs::create_dir_all(p).map_err(|e| DataError::io(p, e));
+    pub(super) fn copy(from: &Path, to: &Path) -> Result<()> => { crate::guard::check(from).map_err(|e| DataError::io(from, e))?; std::fs::copy(from, to).map(|_| ()).map_err(|e| DataError::io(from, e)) };
 }
 
 pub(super) fn select_splits(ds: &LoadedDataset, requested: &[Split]) -> Result<Vec<Split>> {
@@ -371,20 +322,9 @@ pub(crate) fn validate_single_component(name: &str) -> Result<()> {
     }
 }
 
-pub(super) fn clean_ext(p: &Path) -> String {
-    let ext: String = image_extension(p).chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    if ext.is_empty() { "jpg".to_string() } else { ext }
-}
-
-/// Picks the next stem not yet in `taken` (case-insensitively).
-pub(crate) fn next_unique_stem(base: &str, taken: &mut HashSet<String>, n: &mut usize) -> String {
-    loop {
-        let stem = if *n == 0 { base.to_string() } else { format!("{base}_{}", *n) };
-        *n += 1;
-        if taken.insert(stem.to_lowercase()) {
-            return stem;
-        }
-    }
+crate::short_fns! {
+    pub(super) fn clean_ext(p: &Path) -> String => { let ext: String = image_extension(p).chars().filter(|c| c.is_ascii_alphanumeric()).collect(); if ext.is_empty() { "jpg".to_string() } else { ext } };
+    pub(crate) fn next_unique_stem(base: &str, taken: &mut HashSet<String>, n: &mut usize) -> String => { loop { let stem = if *n == 0 { base.to_string() } else { format!("{base}_{}", *n) }; *n += 1; if taken.insert(stem.to_lowercase()) { return stem; } } } => "Picks the next stem not yet in `taken` (case-insensitively).";
 }
 
 pub(super) type MaterializedImages = (Vec<(String, String)>, usize, usize);
@@ -475,33 +415,15 @@ pub(super) fn reserve_and_materialize_images(
     Ok((targets, linked, copy_jobs.len()))
 }
 
-/// What [`reserve_and_materialize_images`] did for an image.
-enum Reserved {
-    Linked,
-    /// Created an empty file to copy the image over: source, destination.
-    Copy(PathBuf, PathBuf),
-    Nothing,
+crate::pub_enums! {
+    /// What [`reserve_and_materialize_images`] did for an image.
+    enum Reserved { Linked, Copy(PathBuf, PathBuf) => "Created an empty file to copy the image over: source, destination.", Nothing, }
 }
 
-/// Creates `path` and fills it with `write`, unless it exists. Nothing is left of a file that could not be filled.
-fn create_with(path: &Path, write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> Result<bool> {
-    match open_exclusive(path) {
-        Ok(mut file) => match write(&mut file) {
-            Ok(()) => Ok(true),
-            Err(e) => {
-                discard(file, path);
-                Err(DataError::io(path, e))
-            }
-        },
-        Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(false),
-        Err(err) => Err(DataError::io(path, err)),
-    }
-}
+crate::short_fns!(fn create_with(path: &Path, write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> Result<bool> => { match open_exclusive(path) { Ok(mut file) => match write(&mut file) { Ok(()) => Ok(true), Err(e) => { discard(file, path); Err(DataError::io(path, e)) } }, Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(false), Err(err) => Err(DataError::io(path, err)), } } => "Creates `path` and fills it with `write`, unless it exists. Nothing is left of a file that could not be filled.";);
 
-enum LinkAttempt {
-    Linked,
-    CopyReserved,
-    AlreadyExists,
+crate::pub_enums! {
+    enum LinkAttempt { Linked, CopyReserved, AlreadyExists, }
 }
 
 fn reserve_image(link_src: Option<&Path>, dest: &Path) -> Result<LinkAttempt> {
@@ -520,21 +442,9 @@ fn reserve_image(link_src: Option<&Path>, dest: &Path) -> Result<LinkAttempt> {
     }
 }
 
-fn resolve_link_source(from: &Path) -> Result<PathBuf> {
-    crate::guard::check(from).map_err(|e| DataError::io(from, e))?;
-    let meta = std::fs::symlink_metadata(from).map_err(|e| DataError::io(from, e))?;
-    if meta.file_type().is_symlink() {
-        let target = std::fs::canonicalize(from).map_err(|e| DataError::io(from, e))?;
-        crate::guard::check(&target).map_err(|e| DataError::io(&target, e))?;
-        Ok(target)
-    } else {
-        Ok(from.to_path_buf())
-    }
-}
-
-fn should_fallback_from_link(e: &std::io::Error) -> bool {
-    matches!(e.kind(), ErrorKind::CrossesDevices | ErrorKind::Unsupported | ErrorKind::PermissionDenied)
-        || (cfg!(windows) && matches!(e.raw_os_error(), Some(1 | 17 | 50 | 1142)))
+crate::short_fns! {
+    fn resolve_link_source(from: &Path) -> Result<PathBuf> => { crate::guard::check(from).map_err(|e| DataError::io(from, e))?; let meta = std::fs::symlink_metadata(from).map_err(|e| DataError::io(from, e))?; if meta.file_type().is_symlink() { let target = std::fs::canonicalize(from).map_err(|e| DataError::io(from, e))?; crate::guard::check(&target).map_err(|e| DataError::io(&target, e))?; Ok(target) } else { Ok(from.to_path_buf()) } };
+    fn should_fallback_from_link(e: &std::io::Error) -> bool => matches!(e.kind(), ErrorKind::CrossesDevices | ErrorKind::Unsupported | ErrorKind::PermissionDenied) || (cfg!(windows) && matches!(e.raw_os_error(), Some(1 | 17 | 50 | 1142)));
 }
 
 /// Writes `path` atomically via a unique sibling temporary file and rename.
@@ -566,16 +476,9 @@ pub(crate) fn write_file_atomic(
     Ok(())
 }
 
-pub(crate) fn write_text_atomic(path: &Path, text: &str) -> Result<()> {
-    write_file_atomic(path, |w| w.write_all(text.as_bytes()).map_err(|e| DataError::io(path, e)))
-}
-
-pub(super) fn write_lines_atomic<'a>(path: &Path, lines: impl IntoIterator<Item = &'a str>) -> Result<()> {
-    let mut text = String::new();
-    for line in lines {
-        let _ = writeln!(text, "{line}");
-    }
-    write_text_atomic(path, &text)
+crate::short_fns! {
+    pub(crate) fn write_text_atomic(path: &Path, text: &str) -> Result<()> => write_file_atomic(path, |w| w.write_all(text.as_bytes()).map_err(|e| DataError::io(path, e)));
+    pub(super) fn write_lines_atomic<'a>(path: &Path, lines: impl IntoIterator<Item = &'a str>) -> Result<()> => { let mut text = String::new(); for line in lines { let _ = writeln!(text, "{line}"); } write_text_atomic(path, &text) };
 }
 
 /// The extension an image is written with: its own when readable, else inferred from file content.
@@ -597,28 +500,13 @@ pub(crate) fn image_extension(p: &Path) -> String {
     .to_string()
 }
 
-fn unique_names<'a>(paths: impl Iterator<Item = &'a Path>) -> Vec<(String, String)> {
-    let mut taken = HashSet::new();
-    paths
-        .map(|p| {
-            let stem =
-                p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "image".into());
-            (next_unique_stem(&stem, &mut taken, &mut 0), format!(".{}", image_extension(p)))
-        })
-        .collect()
-}
+crate::short_fns!(fn unique_names<'a>(paths: impl Iterator<Item = &'a Path>) -> Vec<(String, String)> => { let mut taken = HashSet::new(); paths .map(|p| { let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "image".into()); (next_unique_stem(&stem, &mut taken, &mut 0), format!(".{}", image_extension(p))) }) .collect() };);
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn names_are_unique_by_stem() {
-        let paths = [Path::new("x/a.jpg"), Path::new("y/a.png"), Path::new("z/A.jpg"), Path::new("a_1.jpg")];
-        let got: Vec<String> =
-            unique_names(paths.into_iter()).into_iter().map(|(s, e)| format!("{s}{e}")).collect();
-        assert_eq!(got, vec!["a.jpg", "a_1.png", "A_2.jpg", "a_1_1.jpg"]);
-    }
+    crate::short_fns!(#[test] fn names_are_unique_by_stem() => { let paths = [Path::new("x/a.jpg"), Path::new("y/a.png"), Path::new("z/A.jpg"), Path::new("a_1.jpg")]; let got: Vec<String> = unique_names(paths.into_iter()).into_iter().map(|(s, e)| format!("{s}{e}")).collect(); assert_eq!(got, vec!["a.jpg", "a_1.png", "A_2.jpg", "a_1_1.jpg"]); };);
 
     #[test]
     fn a_file_that_cannot_be_filled_is_removed() {
@@ -636,15 +524,5 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"whole");
     }
 
-    #[test]
-    fn text_writers_stop_after_the_first_error_in_order() {
-        let (n, tried) = (100_000, AtomicUsize::new(0));
-        let got = write_texts(n, |i| {
-            tried.fetch_add(1, Ordering::Relaxed);
-            if i == 40 || i % 1000 == 999 { Err(DataError::Config(format!("text {i}"))) } else { Ok(i) }
-        });
-        assert_eq!(got.unwrap_err().to_string(), DataError::Config("text 40".into()).to_string());
-        assert!(tried.into_inner() < n);
-        assert!(write_texts(n, Ok).unwrap().into_iter().eq(0..n));
-    }
+    crate::short_fns!(#[test] fn text_writers_stop_after_the_first_error_in_order() => { let (n, tried) = (100_000, AtomicUsize::new(0)); let got = write_texts(n, |i| { tried.fetch_add(1, Ordering::Relaxed); if i == 40 || i % 1000 == 999 { Err(DataError::Config(format!("text {i}"))) } else { Ok(i) } }); assert_eq!(got.unwrap_err().to_string(), DataError::Config("text 40".into()).to_string()); assert!(tried.into_inner() < n); assert!(write_texts(n, Ok).unwrap().into_iter().eq(0..n)); };);
 }

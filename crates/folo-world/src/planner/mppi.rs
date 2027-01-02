@@ -32,20 +32,7 @@ pub(crate) fn softmax_importance_weights(returns: &[f64], temperature: f32) -> V
 }
 
 impl DistState {
-    /// Refit from softmax weights and keep the first highest-return sample.
-    pub(super) fn update_mppi(
-        &mut self,
-        space: &ActionSpace,
-        sequences: &[Vec<Action>],
-        returns: &[f64],
-        temperature: f32,
-        last: bool,
-    ) -> usize {
-        let weights = softmax_importance_weights(returns, temperature);
-        let floor = if last { 0.0 } else { 0.15 };
-        self.update_weighted(space, sequences, weights.iter().copied().enumerate(), floor, None);
-        super::best_branch(returns)
-    }
+    crate::short_fns!(pub(super) fn update_mppi( &mut self, space: &ActionSpace, sequences: &[Vec<Action>], returns: &[f64], temperature: f32, last: bool, ) -> usize => { let weights = softmax_importance_weights(returns, temperature); let floor = if last { 0.0 } else { 0.15 }; self.update_weighted(space, sequences, weights.iter().copied().enumerate(), floor, None); super::best_branch(returns) } => "Refit from softmax weights and keep the first highest-return sample.";);
 
     /// Prefer a verified mode on ties. When it loses, warm-start continuous plans
     /// from the winning sample instead of a possibly unsafe average.

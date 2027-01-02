@@ -14,30 +14,10 @@ pub(crate) const PROJECTILE_MIN_RENDER_RADIUS: f32 = 1.2;
 pub(crate) const PLAYER_MIN_RENDER_RADIUS: f32 = 2.0;
 const RECT_HALF_SCALE: f32 = 0.92;
 
-#[inline]
-fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
-    let t = t.clamp(0.0, 1.0);
-    let inv = 1.0 - t;
-    [a[0] * inv + b[0] * t, a[1] * inv + b[1] * t, a[2] * inv + b[2] * t]
-}
-
-fn fill_vertical_gradient(canvas: &mut Canvas, top: [f32; 3], bot: [f32; 3]) {
-    let (w, h) = (canvas.w, canvas.h);
-    for (y, row) in canvas.px.chunks_exact_mut(w).enumerate() {
-        row.fill(lerp_rgb(top, bot, y as f32 / h.max(1) as f32));
-    }
-}
-
-fn fill_grid(canvas: &mut Canvas, step: usize, bg: [f32; 3], line: [f32; 3]) {
-    for (y, row) in canvas.px.chunks_exact_mut(canvas.w).enumerate() {
-        if y % step == 0 {
-            row.fill(line);
-        } else {
-            for (x, px) in row.iter_mut().enumerate() {
-                *px = if x % step == 0 { line } else { bg };
-            }
-        }
-    }
+crate::short_fns! {
+    #[inline] fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] => { let t = t.clamp(0.0, 1.0); let inv = 1.0 - t; [a[0] * inv + b[0] * t, a[1] * inv + b[1] * t, a[2] * inv + b[2] * t] };
+    fn fill_vertical_gradient(canvas: &mut Canvas, top: [f32; 3], bot: [f32; 3]) => { let (w, h) = (canvas.w, canvas.h); for (y, row) in canvas.px.chunks_exact_mut(w).enumerate() { row.fill(lerp_rgb(top, bot, y as f32 / h.max(1) as f32)); } };
+    fn fill_grid(canvas: &mut Canvas, step: usize, bg: [f32; 3], line: [f32; 3]) => { for (y, row) in canvas.px.chunks_exact_mut(canvas.w).enumerate() { if y % step == 0 { row.fill(line); } else { for (x, px) in row.iter_mut().enumerate() { *px = if x % step == 0 { line } else { bg }; } } } };
 }
 
 /// Builds the cached static background (backdrop pattern + static walls) for `spec`.
@@ -141,15 +121,7 @@ pub(crate) fn build_bg_cache(spec: &ProceduralEnvSpec) -> Canvas {
     canvas
 }
 
-fn draw_border_frame(canvas: &mut Canvas, color: [f32; 3]) {
-    let (w, h) = (canvas.w, canvas.h);
-    if w < 2 || h < 2 {
-        return;
-    }
-    for [x0, y0, x1, y1] in [[0, 0, w, 1], [0, h - 1, w, h], [0, 0, 1, h], [w - 1, 0, w, h]] {
-        fill_canvas_rect(canvas, x0, y0, x1, y1, color);
-    }
-}
+crate::short_fns!(fn draw_border_frame(canvas: &mut Canvas, color: [f32; 3]) => { let (w, h) = (canvas.w, canvas.h); if w < 2 || h < 2 { return; } for [x0, y0, x1, y1] in [[0, 0, w, 1], [0, h - 1, w, h], [0, 0, 1, h], [w - 1, 0, w, h]] { fill_canvas_rect(canvas, x0, y0, x1, y1, color); } };);
 
 /// Renders the live simulation state over `backdrop` (which applies the episode's lighting LUT, if it has one).
 pub(crate) fn render_frame(spec: &ProceduralEnvSpec, state: &SimState, backdrop: &Backdrop) -> Image {
@@ -209,19 +181,9 @@ pub(crate) fn render_frame(spec: &ProceduralEnvSpec, state: &SimState, backdrop:
     canvas.to_image_clean()
 }
 
-#[inline]
-fn local_pt(cx: f32, cy: f32, facing: [f32; 2], fwd: f32, lat: f32) -> [f32; 2] {
-    [cx + facing[0] * fwd - facing[1] * lat, cy + facing[1] * fwd + facing[0] * lat]
-}
-
-#[inline]
-fn local_rect(cx: f32, cy: f32, facing: [f32; 2], f0: f32, f1: f32, hw: f32) -> [[f32; 2]; 4] {
-    [
-        local_pt(cx, cy, facing, f1, hw),
-        local_pt(cx, cy, facing, f1, -hw),
-        local_pt(cx, cy, facing, f0, -hw),
-        local_pt(cx, cy, facing, f0, hw),
-    ]
+crate::short_fns! {
+    #[inline] fn local_pt(cx: f32, cy: f32, facing: [f32; 2], fwd: f32, lat: f32) -> [f32; 2] => [cx + facing[0] * fwd - facing[1] * lat, cy + facing[1] * fwd + facing[0] * lat];
+    #[inline] fn local_rect(cx: f32, cy: f32, facing: [f32; 2], f0: f32, f1: f32, hw: f32) -> [[f32; 2]; 4] => [ local_pt(cx, cy, facing, f1, hw), local_pt(cx, cy, facing, f1, -hw), local_pt(cx, cy, facing, f0, -hw), local_pt(cx, cy, facing, f0, hw), ];
 }
 
 enum ShapeLayer<'a> {

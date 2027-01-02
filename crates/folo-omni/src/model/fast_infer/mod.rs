@@ -32,73 +32,13 @@ const OMNI_ANCHORS_CACHE_CAP: usize = 16;
 const PLAN_HEAD_TAG: u64 = 0;
 const PLAN_CANDS_TAG: u64 = 1;
 
-#[inline]
-pub(crate) fn device_cache_key(dev: Device) -> u64 {
-    match dev {
-        Device::Cpu => 0,
-        Device::Gpu(id) => (id as u64) + 1,
-    }
-}
-
-#[inline]
-pub(crate) fn pack_strides_key(strides: &[u32]) -> (u64, u64) {
-    debug_assert!((1..=4).contains(&strides.len()));
-    let s = |i: usize| strides.get(i).copied().unwrap_or(0) as u64;
-    (s(0) | (s(1) << 32), s(2) | (s(3) << 32))
-}
-
-#[inline]
-fn plan_mode_flags(eval_o2o: bool, strides_len: usize) -> u64 {
-    u64::from(eval_o2o)
-        | (u64::from(crate::model::fused_omni_ops_enabled()) << 1)
-        | ((strides_len as u64) << 2)
-}
-
-#[inline]
-fn head_plan_key(
-    eval_o2o: bool,
-    has_iou: bool,
-    dtype: DType,
-    pixel_hw: [usize; 2],
-    strides: &[u32],
-) -> [u64; 8] {
-    let (s01, s23) = pack_strides_key(strides);
-    [
-        PLAN_HEAD_TAG,
-        plan_mode_flags(eval_o2o, strides.len()),
-        u64::from(has_iou),
-        u64::from(dtype == DType::F16),
-        pixel_hw[0] as u64,
-        pixel_hw[1] as u64,
-        s01,
-        s23,
-    ]
-}
-
-#[inline]
-fn cands_plan_key(spec: &GpuDetectSpec, dtype: DType, pixel_hw: [usize; 2]) -> [u64; 10] {
-    [
-        PLAN_CANDS_TAG,
-        plan_mode_flags(spec.eval_o2o, spec.strides.len()),
-        u64::from(spec.use_iou),
-        u64::from(dtype == DType::F16),
-        pixel_hw[0] as u64,
-        pixel_hw[1] as u64,
-        (spec.floor.to_bits() as u64) | ((spec.eff_iou_alpha.to_bits() as u64) << 32),
-        spec.strides_key.0,
-        spec.strides_key.1,
-        spec.num_classes as u64,
-    ]
-}
-
-fn pack_head_tensors(head: HeadOutputV2) -> Vec<Tensor> {
-    let mut out = Vec::with_capacity(if head.iou_raw.is_some() { 3 } else { 2 });
-    out.push(head.box_raw);
-    out.push(head.cls_raw);
-    if let Some(iou) = head.iou_raw {
-        out.push(iou);
-    }
-    out
+crate::short_fns! {
+    #[inline] pub(crate) fn device_cache_key(dev: Device) -> u64 => { match dev { Device::Cpu => 0, Device::Gpu(id) => (id as u64) + 1, } };
+    #[inline] pub(crate) fn pack_strides_key(strides: &[u32]) -> (u64, u64) => { debug_assert!((1..=4).contains(&strides.len())); let s = |i: usize| strides.get(i).copied().unwrap_or(0) as u64; (s(0) | (s(1) << 32), s(2) | (s(3) << 32)) };
+    #[inline] fn plan_mode_flags(eval_o2o: bool, strides_len: usize) -> u64 => u64::from(eval_o2o) | (u64::from(crate::model::fused_omni_ops_enabled()) << 1) | ((strides_len as u64) << 2);
+    #[inline] fn head_plan_key( eval_o2o: bool, has_iou: bool, dtype: DType, pixel_hw: [usize; 2], strides: &[u32], ) -> [u64; 8] => { let (s01, s23) = pack_strides_key(strides); [ PLAN_HEAD_TAG, plan_mode_flags(eval_o2o, strides.len()), u64::from(has_iou), u64::from(dtype == DType::F16), pixel_hw[0] as u64, pixel_hw[1] as u64, s01, s23, ] };
+    #[inline] fn cands_plan_key(spec: &GpuDetectSpec, dtype: DType, pixel_hw: [usize; 2]) -> [u64; 10] => [ PLAN_CANDS_TAG, plan_mode_flags(spec.eval_o2o, spec.strides.len()), u64::from(spec.use_iou), u64::from(dtype == DType::F16), pixel_hw[0] as u64, pixel_hw[1] as u64, (spec.floor.to_bits() as u64) | ((spec.eff_iou_alpha.to_bits() as u64) << 32), spec.strides_key.0, spec.strides_key.1, spec.num_classes as u64, ];
+    fn pack_head_tensors(head: HeadOutputV2) -> Vec<Tensor> => { let mut out = Vec::with_capacity(if head.iou_raw.is_some() { 3 } else { 2 }); out.push(head.box_raw); out.push(head.cls_raw); if let Some(iou) = head.iou_raw { out.push(iou); } out };
 }
 
 /// Validate `pixel_hw` and `strides` (`1..=4` levels, each `> 0`, divides `H` & `W`, checked anchor count arithmetic).
@@ -134,18 +74,11 @@ pub(crate) fn validated_total_anchors_for_hw(pixel_hw: [usize; 2], strides: &[u3
     Ok(total)
 }
 
-pub(crate) struct GpuDetectSpec {
-    pub strides: Vec<u32>,
-    pub reg_max: usize,
-    pub num_classes: usize,
-    pub num_anchors: usize,
-    pub eval_o2o: bool,
-    pub head_mode: HeadMode,
-    pub use_iou: bool,
-    pub eff_iou_alpha: f32,
-    pub floor: f32,
-    pub anchors: Tensor,
-    pub strides_key: (u64, u64),
+crate::pub_structs! {
+    pub(crate) struct GpuDetectSpec {
+        pub strides: Vec<u32>, pub reg_max: usize, pub num_classes: usize, pub num_anchors: usize, pub eval_o2o: bool, pub head_mode: HeadMode,
+        pub use_iou: bool, pub eff_iou_alpha: f32, pub floor: f32, pub anchors: Tensor, pub strides_key: (u64, u64),
+    }
 }
 
 impl GpuDetectSpec {
@@ -180,23 +113,9 @@ impl GpuDetectSpec {
         })
     }
 
-    #[inline]
-    pub(crate) fn conf_alpha_bits(&self) -> u64 {
-        (self.floor.to_bits() as u64)
-            | ((crate::engine::helpers::canonical_f32_bits(self.eff_iou_alpha) as u64) << 32)
-    }
-
-    pub(crate) fn extract_candidates(&self, head: &HeadOutputV2) -> Result<Option<Tensor>> {
-        gpu_detect_candidates_in_plan(
-            &head.box_raw,
-            &head.cls_raw,
-            head.iou_raw.as_ref(),
-            &self.anchors,
-            self.reg_max,
-            self.num_classes,
-            self.floor,
-            self.eff_iou_alpha,
-        )
+    crate::short_fns! {
+        #[inline] pub(crate) fn conf_alpha_bits(&self) -> u64 => (self.floor.to_bits() as u64) | ((crate::engine::helpers::canonical_f32_bits(self.eff_iou_alpha) as u64) << 32);
+        pub(crate) fn extract_candidates(&self, head: &HeadOutputV2) -> Result<Option<Tensor>> => gpu_detect_candidates_in_plan( &head.box_raw, &head.cls_raw, head.iou_raw.as_ref(), &self.anchors, self.reg_max, self.num_classes, self.floor, self.eff_iou_alpha, );
     }
 }
 
@@ -285,28 +204,17 @@ pub(crate) fn cached_omni_anchors_tensor(
     Ok((*ctx.cached_static_value(OMNI_ANCHORS_NS, &key, OMNI_ANCHORS_CACHE_CAP, build)?).clone())
 }
 
-pub(crate) struct PredictedPriorOutput {
-    pub future_pyramid: FuturePyramid,
-    pub memory_out: Option<Tensor>,
-    pub reward: Option<Tensor>,
-    pub done_logits: Option<Tensor>,
+crate::pub_structs! {
+    pub(crate) struct PredictedPriorOutput {
+        pub future_pyramid: FuturePyramid, pub memory_out: Option<Tensor>, pub reward: Option<Tensor>, pub done_logits: Option<Tensor>,
+    }
 }
 
 impl FoloOmniModel {
-    /// Reason the last `vision_plans` GPU recording was declined, if any.
-    pub fn vision_plan_refusal(&self) -> Option<String> {
-        self.vision_plans.refusal()
-    }
-
-    /// Reason the last `future_head_plans` GPU recording was declined, if any.
-    pub fn future_head_plan_refusal(&self) -> Option<String> {
-        self.future_head_plans.refusal()
-    }
-
-    #[inline]
-    pub(crate) fn can_reuse_future_pyramid_as_prior(&self) -> bool {
-        let spec = self.config.scale.spec();
-        spec.neck[2] == spec.encoder[5]
+    crate::short_fns! {
+        pub fn vision_plan_refusal(&self) -> Option<String> => self.vision_plans.refusal() => "Reason the last `vision_plans` GPU recording was declined, if any.";
+        pub fn future_head_plan_refusal(&self) -> Option<String> => self.future_head_plans.refusal() => "Reason the last `future_head_plans` GPU recording was declined, if any.";
+        #[inline] pub(crate) fn can_reuse_future_pyramid_as_prior(&self) -> bool => { let spec = self.config.scale.spec(); spec.neck[2] == spec.encoder[5] };
     }
 
     pub(crate) fn extract_perception_context_from_future(
@@ -355,13 +263,7 @@ impl FoloOmniModel {
         })
     }
 
-    pub(crate) fn prepare_object_prior(
-        &self,
-        ctx: &OmniPerceptionContext,
-        include_grounding: bool,
-    ) -> Result<Option<PreparedObjectPrior>> {
-        self.object_prior.as_ref().map(|inj| inj.prepare(ctx, include_grounding)).transpose()
-    }
+    crate::short_fns!(pub(crate) fn prepare_object_prior( &self, ctx: &OmniPerceptionContext, include_grounding: bool, ) -> Result<Option<PreparedObjectPrior>> => self.object_prior.as_ref().map(|inj| inj.prepare(ctx, include_grounding)).transpose(););
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn predict_velocity_omni_cfg_batched(
@@ -489,19 +391,7 @@ impl FoloOmniModel {
         })
     }
 
-    fn forward_u8_head_eval(
-        &self,
-        u8_img: &Tensor,
-        dev: Device,
-        pixel_hw: [usize; 2],
-    ) -> Result<HeadOutputV2> {
-        let pyr = {
-            let x = rgb8_u8_to_neg_one_gpu(u8_img, dev, self.weight_dtype())?;
-            self.encoder.forward_neck_inputs_opt(&x, false)?
-        };
-        let (neck, _) = self.neck.forward_into_inputs_opt(pyr, true)?;
-        Ok(self.detect_head.forward_with_cls_maps_mode(&neck, pixel_hw, true)?.0)
-    }
+    crate::short_fns!(fn forward_u8_head_eval( &self, u8_img: &Tensor, dev: Device, pixel_hw: [usize; 2], ) -> Result<HeadOutputV2> => { let pyr = { let x = rgb8_u8_to_neg_one_gpu(u8_img, dev, self.weight_dtype())?; self.encoder.forward_neck_inputs_opt(&x, false)? }; let (neck, _) = self.neck.forward_into_inputs_opt(pyr, true)?; Ok(self.detect_head.forward_with_cls_maps_mode(&neck, pixel_hw, true)?.0) };);
 
     pub(crate) fn forward_vision_eval_u8_planned(
         &self,
@@ -591,16 +481,7 @@ impl FoloOmniModel {
         cands.map(|c| Ok(c.download(nms)?.pop().unwrap_or_default())).transpose()
     }
 
-    pub(crate) fn decode_future_detections_planned(
-        &self,
-        future: &FuturePyramid,
-        input_hw: [usize; 2],
-        nms: &NmsConfig,
-        iou_alpha: f32,
-        plans_override: Option<&ForwardPlans>,
-    ) -> Result<Vec<Vec<Detection>>> {
-        self.defer_future_detections(future, input_hw, nms, iou_alpha, plans_override)?.finish(None, nms)
-    }
+    crate::short_fns!(pub(crate) fn decode_future_detections_planned( &self, future: &FuturePyramid, input_hw: [usize; 2], nms: &NmsConfig, iou_alpha: f32, plans_override: Option<&ForwardPlans>, ) -> Result<Vec<Vec<Detection>>> => self.defer_future_detections(future, input_hw, nms, iou_alpha, plans_override)?.finish(None, nms););
 
     /// Run the detection head on `future`. Leave sparse GPU candidates on the device so several steps can
     /// share one download. The CPU and dense decoders have no candidate table and finish here.
@@ -662,30 +543,9 @@ mod tests {
     use super::{rgb8_u8_to_neg_one_gpu, upload_rgb8_image_gpu};
     use crate::test_util::{private_gpu_with, to_cpu_f32};
 
-    fn make_rgb_image(w: u32, h: u32) -> Image {
-        let mut data: Vec<u8> =
-            (0..(w as usize * h as usize * 3)).map(|i| ((i * 53 + 7) % 256) as u8).collect();
-        for (i, &edge) in [0u8, 1, 127, 128, 254, 255].iter().enumerate() {
-            if i < data.len() {
-                data[i] = edge;
-            }
-        }
-        Image::from_raw(w, h, data).unwrap()
-    }
-
-    fn legacy_rgb8_to_neg_one(
-        ctx: &folo_gpu::GpuContext,
-        u8_img: &Tensor,
-        dev: Device,
-        h: usize,
-        w: usize,
-        dt: DType,
-    ) -> Tensor {
-        let x_02 = folo_gpu::rgb8_hwc_to_chw_norm_batch(ctx, dev, &[u8_img], h, w, 2.0 / 255.0, DType::F32)
-            .unwrap()
-            .unwrap();
-        let neg1 = x_02.sub_scalar(1.0).unwrap();
-        if dt == DType::F32 { neg1 } else { neg1.to_dtype(dt).unwrap() }
+    crate::short_fns! {
+        fn make_rgb_image(w: u32, h: u32) -> Image => { let mut data: Vec<u8> = (0..(w as usize * h as usize * 3)).map(|i| ((i * 53 + 7) % 256) as u8).collect(); for (i, &edge) in [0u8, 1, 127, 128, 254, 255].iter().enumerate() { if i < data.len() { data[i] = edge; } } Image::from_raw(w, h, data).unwrap() };
+        fn legacy_rgb8_to_neg_one( ctx: &folo_gpu::GpuContext, u8_img: &Tensor, dev: Device, h: usize, w: usize, dt: DType, ) -> Tensor => { let x_02 = folo_gpu::rgb8_hwc_to_chw_norm_batch(ctx, dev, &[u8_img], h, w, 2.0 / 255.0, DType::F32) .unwrap() .unwrap(); let neg1 = x_02.sub_scalar(1.0).unwrap(); if dt == DType::F32 { neg1 } else { neg1.to_dtype(dt).unwrap() } };
     }
 
     #[test]

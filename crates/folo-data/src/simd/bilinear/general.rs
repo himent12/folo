@@ -3,14 +3,10 @@
 use super::{WBITS, WONE, bilerp_px};
 use crate::image::Image;
 
-/// Source positions `(u + i * du, v + i * dv)` of pixels `i = 0, 1, ..`, in 16.16 fixed point. A position's whole part
-/// is the top left of the four pixels it blends.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Line {
-    pub u: i64,
-    pub v: i64,
-    pub du: i64,
-    pub dv: i64,
+crate::pub_structs! {
+    #[doc = "Source positions `(u + i * du, v + i * dv)` of pixels `i = 0, 1, ..`, in 16.16 fixed point. A position's whole part\nis the top left of the four pixels it blends."]
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Line { pub u: i64, pub v: i64, pub du: i64, pub dv: i64, }
 }
 
 /// Samples `img` along `line` into planar `u8`.

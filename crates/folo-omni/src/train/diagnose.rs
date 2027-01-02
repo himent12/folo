@@ -92,21 +92,14 @@ impl OmniDiagnoseConfig {
         Ok(())
     }
 
-    fn effective_iou_alpha(&self, model: &FoloOmniModel) -> f32 {
-        self.iou_alpha.unwrap_or(if model.config().iou_head { DEFAULT_IOU_FUSION_ALPHA } else { 0.0 })
-    }
+    crate::short_fns!(fn effective_iou_alpha(&self, model: &FoloOmniModel) -> f32 => self.iou_alpha.unwrap_or(if model.config().iou_head { DEFAULT_IOU_FUSION_ALPHA } else { 0.0 }););
 }
 
-struct DiagState {
-    tiny: TinyEvaluator,
-    o2m: AssignDiagAccumulator,
-    o2o: Option<AssignDiagAccumulator>,
-    iou_alpha: f32,
-    nms: NmsConfig,
-    active_mode: HeadMode,
-    infer_secs: f64,
-    images: u64,
-    dfl_margin: u32,
+crate::pub_structs! {
+    struct DiagState {
+        tiny: TinyEvaluator, o2m: AssignDiagAccumulator, o2o: Option<AssignDiagAccumulator>, iou_alpha: f32, nms: NmsConfig,
+        active_mode: HeadMode, infer_secs: f64, images: u64, dfl_margin: u32,
+    }
 }
 
 impl DiagState {
@@ -355,43 +348,19 @@ pub fn diagnose_omni_vision_dataset(
     Ok(state.finish(model, "vision", split))
 }
 
-/// Prefix view over a [`Dataset`] so `max_images` stops `DataLoader` from decoding or prefetching
-/// samples beyond the requested prefix.
-struct PrefixDataset {
-    inner: Arc<dyn Dataset>,
-    len: usize,
+crate::pub_structs! {
+    #[doc = "Prefix view over a [`Dataset`] so `max_images` stops `DataLoader` from decoding or prefetching\nsamples beyond the requested prefix."]
+    struct PrefixDataset { inner: Arc<dyn Dataset>, len: usize, }
 }
 
 impl Dataset for PrefixDataset {
-    fn len(&self) -> usize {
-        self.len
-    }
-
-    fn get(&self, index: usize) -> folo_data::Result<Sample> {
-        if index >= self.len {
-            return Err(folo_data::DataError::OutOfRange { index, len: self.len });
-        }
-        self.inner.get(index)
-    }
-
-    fn boxes(&self, index: usize) -> &[BBox] {
-        debug_assert!(index < self.len);
-        self.inner.boxes(index)
-    }
-
-    fn class_names(&self) -> &[String] {
-        self.inner.class_names()
-    }
-
-    fn split(&self) -> Split {
-        self.inner.split()
-    }
-
-    fn image_size(&self, index: usize) -> Option<(u32, u32)> {
-        (index < self.len).then(|| self.inner.image_size(index)).flatten()
-    }
-
-    fn image_path(&self, index: usize) -> Option<&Path> {
-        (index < self.len).then(|| self.inner.image_path(index)).flatten()
+    crate::short_fns! {
+        fn len(&self) -> usize => self.len;
+        fn get(&self, index: usize) -> folo_data::Result<Sample> => { if index >= self.len { return Err(folo_data::DataError::OutOfRange { index, len: self.len }); } self.inner.get(index) };
+        fn boxes(&self, index: usize) -> &[BBox] => { debug_assert!(index < self.len); self.inner.boxes(index) };
+        fn class_names(&self) -> &[String] => self.inner.class_names();
+        fn split(&self) -> Split => self.inner.split();
+        fn image_size(&self, index: usize) -> Option<(u32, u32)> => (index < self.len).then(|| self.inner.image_size(index)).flatten();
+        fn image_path(&self, index: usize) -> Option<&Path> => (index < self.len).then(|| self.inner.image_path(index)).flatten();
     }
 }

@@ -36,31 +36,9 @@ crate::data_enums! {
 }
 
 impl CheckKind {
-    /// The kind's snake_case name, as serialised.
-    pub fn as_str(self) -> &'static str {
-        [
-            "broken_label",
-            "class_overflow",
-            "out_of_range_box",
-            "clipped_box",
-            "zero_size_box",
-            "duplicate_label",
-            "corrupt_image",
-            "missing_image",
-            "duplicate_image",
-            "empty_image",
-            "other",
-        ][self as usize]
-    }
-
-    /// How serious this kind is.
-    pub fn severity(self) -> Severity {
-        use CheckKind::*;
-        match self {
-            BrokenLabel | ClassOverflow | OutOfRangeBox | CorruptImage | MissingImage => Severity::Error,
-            ClippedBox | ZeroSizeBox | DuplicateLabel | DuplicateImage | Other => Severity::Warning,
-            EmptyImage => Severity::Info,
-        }
+    crate::short_fns! {
+        pub fn as_str(self) -> &'static str => [ "broken_label", "class_overflow", "out_of_range_box", "clipped_box", "zero_size_box", "duplicate_label", "corrupt_image", "missing_image", "duplicate_image", "empty_image", "other", ][self as usize] => "The kind's snake_case name, as serialised.";
+        pub fn severity(self) -> Severity => { use CheckKind::*; match self { BrokenLabel | ClassOverflow | OutOfRangeBox | CorruptImage | MissingImage => Severity::Error, ClippedBox | ZeroSizeBox | DuplicateLabel | DuplicateImage | Other => Severity::Warning, EmptyImage => Severity::Info, } } => "How serious this kind is.";
     }
 }
 
@@ -89,71 +67,27 @@ crate::data_structs! {
 }
 
 impl CheckIssue {
-    fn new(
-        kind: CheckKind,
-        file: &Path,
-        line: Option<usize>,
-        message: impl Into<String>,
-        fix: Option<String>,
-    ) -> Self {
-        CheckIssue { kind, file: file.to_path_buf(), line, message: message.into(), fix }
-    }
-
-    fn with_fix(kind: CheckKind, file: &Path, message: impl Into<String>, fix: impl Into<String>) -> Self {
-        Self::new(kind, file, None, message, Some(fix.into()))
-    }
-
-    fn empty_image(file: &Path, message: &str) -> Self {
-        Self::new(CheckKind::EmptyImage, file, None, message, None)
-    }
-
-    /// The issue's severity.
-    pub fn severity(&self) -> Severity {
-        self.kind.severity()
+    crate::short_fns! {
+        fn new( kind: CheckKind, file: &Path, line: Option<usize>, message: impl Into<String>, fix: Option<String>, ) -> Self => { CheckIssue { kind, file: file.to_path_buf(), line, message: message.into(), fix } };
+        fn with_fix(kind: CheckKind, file: &Path, message: impl Into<String>, fix: impl Into<String>) -> Self => Self::new(kind, file, None, message, Some(fix.into()));
+        fn empty_image(file: &Path, message: &str) -> Self => Self::new(CheckKind::EmptyImage, file, None, message, None);
+        pub fn severity(&self) -> Severity => self.kind.severity() => "The issue's severity.";
     }
 }
 
 impl CheckReport {
-    /// Total images examined.
-    pub fn images(&self) -> usize {
-        self.splits.iter().sum()
-    }
-
-    /// Issues of a severity.
-    pub fn count(&self, severity: Severity) -> usize {
-        self.issues.iter().filter(|i| i.severity() == severity).count()
-    }
-
-    /// True when there are no errors and no warnings.
-    pub fn is_clean(&self) -> bool {
-        self.issues.iter().all(|i| i.severity() == Severity::Info)
-    }
-
-    /// Number of issues per kind, in kind order.
-    pub fn counts(&self) -> BTreeMap<CheckKind, usize> {
-        let mut m = BTreeMap::new();
-        for i in &self.issues {
-            *m.entry(i.kind).or_insert(0) += 1;
-        }
-        m
+    crate::short_fns! {
+        pub fn images(&self) -> usize => self.splits.iter().sum() => "Total images examined.";
+        pub fn count(&self, severity: Severity) -> usize => self.issues.iter().filter(|i| i.severity() == severity).count() => "Issues of a severity.";
+        pub fn is_clean(&self) -> bool => self.issues.iter().all(|i| i.severity() == Severity::Info) => "True when there are no errors and no warnings.";
+        pub fn counts(&self) -> BTreeMap<CheckKind, usize> => { let mut m = BTreeMap::new(); for i in &self.issues { *m.entry(i.kind).or_insert(0) += 1; } m } => "Number of issues per kind, in kind order.";
     }
 }
 
-/// Checks the dataset at `path` without modifying anything.
-pub fn check(path: impl AsRef<Path>, opts: &CheckOptions) -> Result<CheckReport> {
-    let path = path.as_ref();
-    match detect(path, opts.format)? {
-        Source::Yaml(yaml) => check_yolo(yolo::scan_yaml(&yaml)?, opts),
-        Source::YoloDir(root) => check_yolo(yolo::scan_dir(&root), opts),
-        Source::Coco { .. } => check_coco(path, opts),
-        Source::Voc { .. } => check_voc(path, opts),
-    }
-}
+crate::short_fns!(pub fn check(path: impl AsRef<Path>, opts: &CheckOptions) -> Result<CheckReport> => { let path = path.as_ref(); match detect(path, opts.format)? { Source::Yaml(yaml) => check_yolo(yolo::scan_yaml(&yaml)?, opts), Source::YoloDir(root) => check_yolo(yolo::scan_dir(&root), opts), Source::Coco { .. } => check_coco(path, opts), Source::Voc { .. } => check_voc(path, opts), } } => "Checks the dataset at `path` without modifying anything.";);
 
-struct ImageCheck {
-    issues: Vec<CheckIssue>,
-    hash: Option<(u128, u64)>,
-    size: Option<(u32, u32)>,
+crate::pub_structs! {
+    struct ImageCheck { issues: Vec<CheckIssue>, hash: Option<(u128, u64)>, size: Option<(u32, u32)>, }
 }
 
 fn check_yolo(scan: yolo::YoloScan, opts: &CheckOptions) -> Result<CheckReport> {
@@ -302,24 +236,7 @@ fn check_loaded_image<'a>(
     c
 }
 
-fn check_coco(path: &Path, opts: &CheckOptions) -> Result<CheckReport> {
-    check_loaded(path, Format::Coco, |images, _| {
-        images
-            .par_iter()
-            .map(|(_, e)| {
-                check_loaded_image(e, opts, |e, d, a, out| {
-                    out.push(CheckIssue::with_fix(
-                        CheckKind::Other,
-                        &e.image,
-                        format!("JSON says {}x{} but the image is {}x{}", d.0, d.1, a.0, a.1),
-                        format!("set width {} and height {} in the JSON", a.0, a.1),
-                    ));
-                    None
-                })
-            })
-            .collect()
-    })
-}
+crate::short_fns!(fn check_coco(path: &Path, opts: &CheckOptions) -> Result<CheckReport> => check_loaded(path, Format::Coco, |images, _| { images .par_iter() .map(|(_, e)| { check_loaded_image(e, opts, |e, d, a, out| { out.push(CheckIssue::with_fix( CheckKind::Other, &e.image, format!("JSON says {}x{} but the image is {}x{}", d.0, d.1, a.0, a.1), format!("set width {} and height {} in the JSON", a.0, a.1), )); None }) }) .collect() }););
 
 fn check_voc(path: &Path, opts: &CheckOptions) -> Result<CheckReport> {
     check_loaded(path, Format::Voc, |images, issues| {
@@ -577,14 +494,7 @@ mod tests {
     use super::*;
     use crate::audit::hash128;
 
-    #[test]
-    fn a_description_problem_says_what_to_edit() {
-        let i = crate::Issue { kind: IssueKind::Other, path: "data.yaml".into(), message: "x".into() };
-        assert_eq!(
-            from_load_issue(&i).fix.as_deref(),
-            Some("correct data.yaml or the COCO JSON to match the files")
-        );
-    }
+    crate::short_fns!(#[test] fn a_description_problem_says_what_to_edit() => { let i = crate::Issue { kind: IssueKind::Other, path: "data.yaml".into(), message: "x".into() }; assert_eq!( from_load_issue(&i).fix.as_deref(), Some("correct data.yaml or the COCO JSON to match the files") ); };);
 
     #[test]
     fn line_lint() {

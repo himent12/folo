@@ -12,17 +12,9 @@ use super::{
 };
 use crate::objective::OmniObjectiveConfig;
 
-fn gpu_caps_tuple(ctx: &folo_gpu::GpuContext) -> (u32, u32, u64) {
-    let c = ctx.caps();
-    (
-        c.max_workgroups_per_dim,
-        c.max_workgroup_storage,
-        c.max_buffer_size.min(c.max_storage_buffer_binding_size),
-    )
-}
-
-fn item_cpu(t: &Tensor) -> f32 {
-    t.to_device(Device::Cpu).unwrap().item::<f32>().unwrap()
+crate::short_fns! {
+    fn gpu_caps_tuple(ctx: &folo_gpu::GpuContext) -> (u32, u32, u64) => { let c = ctx.caps(); ( c.max_workgroups_per_dim, c.max_workgroup_storage, c.max_buffer_size.min(c.max_storage_buffer_binding_size), ) };
+    fn item_cpu(t: &Tensor) -> f32 => t.to_device(Device::Cpu).unwrap().item::<f32>().unwrap();
 }
 
 #[test]

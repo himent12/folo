@@ -15,19 +15,14 @@ use crate::WorldScale;
 use crate::error::Result;
 use crate::sampler::trajectory_midpoint;
 
-/// Fixed for one environment step, including both branches of classifier-free guidance.
-#[derive(Default)]
-pub(crate) struct SolveCache {
-    tau: Option<Tensor>,
-    action: [Option<Tensor>; 2],
-    residual: Option<Tensor>,
-    batch_schedule: Option<BatchSchedule>,
-    grid: Option<ConditionGrid>,
-}
-
-struct BatchSchedule {
-    times: Tensor,
-    null_action: Option<Tensor>,
+crate::pub_structs! {
+    /// Fixed for one environment step, including both branches of classifier-free guidance.
+    #[derive(Default)]
+    pub(crate) struct SolveCache {
+        tau: Option<Tensor>, action: [Option<Tensor>; 2], residual: Option<Tensor>, batch_schedule: Option<BatchSchedule>,
+        grid: Option<ConditionGrid>,
+    }
+    struct BatchSchedule { times: Tensor, null_action: Option<Tensor>, }
 }
 
 /// Rows are ordered by time, then CFG branch, then sample. A single
@@ -43,46 +38,17 @@ struct ConditionGrid {
 }
 
 impl ConditionGrid {
-    fn rows(&self, stage: usize, x: &Tensor) -> Result<Tensor> {
-        #[cfg(test)]
-        tests::GRID_ROWS.set(self.cond.dims()[0]);
-        Ok(x.narrow(0, stage * self.lanes, self.lanes)?)
-    }
-
-    fn film(&mut self, stage: usize, film: &FiLM) -> Result<(Tensor, Tensor)> {
-        let id = film.proj.weight.id();
-        if let Entry::Vacant(slot) = self.films.entry(id) {
-            slot.insert(film.project(&self.cond)?);
-        }
-        let (scale, shift) = &self.films[&id];
-        Ok((self.rows(stage, scale)?, self.rows(stage, shift)?))
-    }
-
-    fn norm(&mut self, stage: usize, norm: &AdaLNZero) -> Result<AdaLNZeroMod> {
-        let id = norm.proj.weight.id();
-        if let Entry::Vacant(slot) = self.norms.entry(id) {
-            slot.insert(norm.forward(&self.cond)?);
-        }
-        let m = &self.norms[&id];
-        let r = |x| self.rows(stage, x);
-        Ok(AdaLNZeroMod {
-            shift_msa: r(&m.shift_msa)?,
-            scale_msa: r(&m.scale_msa)?,
-            gate_msa: r(&m.gate_msa)?,
-            shift_mlp: r(&m.shift_mlp)?,
-            scale_mlp: r(&m.scale_mlp)?,
-            gate_mlp: r(&m.gate_mlp)?,
-        })
+    crate::short_fns! {
+        fn rows(&self, stage: usize, x: &Tensor) -> Result<Tensor> => { #[cfg(test)] tests::GRID_ROWS.set(self.cond.dims()[0]); Ok(x.narrow(0, stage * self.lanes, self.lanes)?) };
+        fn film(&mut self, stage: usize, film: &FiLM) -> Result<(Tensor, Tensor)> => { let id = film.proj.weight.id(); if let Entry::Vacant(slot) = self.films.entry(id) { slot.insert(film.project(&self.cond)?); } let (scale, shift) = &self.films[&id]; Ok((self.rows(stage, scale)?, self.rows(stage, shift)?)) };
+        fn norm(&mut self, stage: usize, norm: &AdaLNZero) -> Result<AdaLNZeroMod> => { let id = norm.proj.weight.id(); if let Entry::Vacant(slot) = self.norms.entry(id) { slot.insert(norm.forward(&self.cond)?); } let m = &self.norms[&id]; let r = |x| self.rows(stage, x); Ok(AdaLNZeroMod { shift_msa: r(&m.shift_msa)?, scale_msa: r(&m.scale_msa)?, gate_msa: r(&m.gate_msa)?, shift_mlp: r(&m.shift_mlp)?, scale_mlp: r(&m.scale_mlp)?, gate_mlp: r(&m.gate_mlp)?, }) };
     }
 }
 
-/// Shared only by the conditioned and null branches at the *same* (x, t).
-/// In particular, two Heun evaluations at the same t can have different x.
-#[derive(Default)]
-pub(crate) struct EvaluationCache {
-    time_noise: Option<Tensor>,
-    stem: Option<Tensor>,
-    denom: Option<Tensor>,
+crate::pub_structs! {
+    #[doc = "Shared only by the conditioned and null branches at the *same* (x, t).\nIn particular, two Heun evaluations at the same t can have different x."]
+    #[derive(Default)]
+    pub(crate) struct EvaluationCache { time_noise: Option<Tensor>, stem: Option<Tensor>, denom: Option<Tensor>, }
 }
 
 /// One fixed backbone borrowed for an entire solver invocation. Branches cannot
@@ -140,17 +106,7 @@ impl NativeSampler<'_> {
         Ok(())
     }
 
-    pub(crate) fn predict(&self, req: VelocityRequest<'_>) -> Result<VelocityOutput> {
-        #[cfg(test)]
-        let null = req.null;
-        let output = match self {
-            Self::Unet(model) => model.forward_velocity(req),
-            Self::Dit(model) => model.forward_velocity(req),
-        }?;
-        #[cfg(test)]
-        tests::record(null, &output);
-        Ok(output)
-    }
+    crate::short_fns!(pub(crate) fn predict(&self, req: VelocityRequest<'_>) -> Result<VelocityOutput> => { #[cfg(test)] let null = req.null; let output = match self { Self::Unet(model) => model.forward_velocity(req), Self::Dit(model) => model.forward_velocity(req), }?; #[cfg(test)] tests::record(null, &output); Ok(output) };);
 }
 
 impl ConditionGrid {
@@ -187,119 +143,36 @@ impl ConditionGrid {
     }
 }
 
-/// Internal inputs for one evaluation or one serial branch. The caller owns both caches.
-pub(crate) struct VelocityRequest<'a> {
-    /// Current noisy frame.
-    pub(crate) x_t: &'a Tensor,
-    /// Both noisy states in solver order for paired opposite starts. The
-    /// first lane in x_t keeps validation and conditioning at batch one.
-    pub(crate) joint: Option<&'a Tensor>,
-    /// Stacked context frames.
-    pub(crate) context: &'a Tensor,
-    /// Flow time.
-    pub(crate) t: &'a Tensor,
-    /// Context noise level.
-    pub(crate) tau: &'a Tensor,
-    /// Action or action history for this branch.
-    pub(crate) action: &'a Tensor,
-    /// Block of rows for this time and, with serial batched CFG, this branch.
-    pub(crate) stage: usize,
-    /// Incoming memory, fixed throughout the solve.
-    pub(crate) memory: Option<&'a Tensor>,
-    /// Whether to return reward and done predictions, if available.
-    pub(crate) need_heads: bool,
-    pub(crate) null: bool,
-    pub(crate) solve: Option<&'a mut SolveCache>,
-    pub(crate) pair: Option<&'a mut EvaluationCache>,
-}
-
-fn reuse(slot: Option<&mut Option<Tensor>>, compute: impl FnOnce() -> Result<Tensor>) -> Result<Tensor> {
-    match slot {
-        None => compute(),
-        Some(Some(value)) => Ok(value.clone()),
-        Some(slot) => Ok(slot.insert(compute()?).clone()),
+crate::pub_structs! {
+    /// Internal inputs for one evaluation or one serial branch. The caller owns both caches.
+    pub(crate) struct VelocityRequest<'a> {
+        pub(crate) x_t: &'a Tensor => "Current noisy frame.",
+        pub(crate) joint: Option<&'a Tensor> => "Both noisy states in solver order for paired opposite starts. The\nfirst lane in x_t keeps validation and conditioning at batch one.",
+        pub(crate) context: &'a Tensor => "Stacked context frames.", pub(crate) t: &'a Tensor => "Flow time.",
+        pub(crate) tau: &'a Tensor => "Context noise level.", pub(crate) action: &'a Tensor => "Action or action history for this branch.",
+        pub(crate) stage: usize => "Block of rows for this time and, with serial batched CFG, this branch.",
+        pub(crate) memory: Option<&'a Tensor> => "Incoming memory, fixed throughout the solve.",
+        pub(crate) need_heads: bool => "Whether to return reward and done predictions, if available.", pub(crate) null: bool,
+        pub(crate) solve: Option<&'a mut SolveCache>, pub(crate) pair: Option<&'a mut EvaluationCache>,
     }
 }
+
+crate::short_fns!(fn reuse(slot: Option<&mut Option<Tensor>>, compute: impl FnOnce() -> Result<Tensor>) -> Result<Tensor> => { match slot { None => compute(), Some(Some(value)) => Ok(value.clone()), Some(slot) => Ok(slot.insert(compute()?).clone()), } };);
 
 impl<'a> VelocityRequest<'a> {
     // Direct calls (including training) retain the complete autograd graph, without sharing.
-    pub(super) fn single(
-        x_t: &'a Tensor,
-        context: &'a Tensor,
-        t: &'a Tensor,
-        tau: &'a Tensor,
-        action: &'a Tensor,
-        memory: Option<&'a Tensor>,
-    ) -> Self {
-        Self {
-            x_t,
-            joint: None,
-            context,
-            t,
-            tau,
-            action,
-            stage: 0,
-            memory,
-            need_heads: true,
-            null: false,
-            solve: None,
-            pair: None,
-        }
-    }
-
-    pub(super) fn paired(&self) -> bool {
-        self.solve.as_ref().and_then(|s| s.grid.as_ref()).is_some_and(|g| g.paired)
+    crate::short_fns! {
+        pub(super) fn single( x_t: &'a Tensor, context: &'a Tensor, t: &'a Tensor, tau: &'a Tensor, action: &'a Tensor, memory: Option<&'a Tensor>, ) -> Self => { Self { x_t, joint: None, context, t, tau, action, stage: 0, memory, need_heads: true, null: false, solve: None, pair: None, } };
+        pub(super) fn paired(&self) -> bool => self.solve.as_ref().and_then(|s| s.grid.as_ref()).is_some_and(|g| g.paired);
     }
 
     // Run the small spatial cell at its original batch width to preserve
     // split-K reduction order. Both lanes read the *same* incoming memory.
-    pub(super) fn memory_step(
-        &self,
-        cell: &BottleneckMemory,
-        x: &Tensor,
-        h: &Tensor,
-    ) -> Result<(Tensor, Tensor)> {
-        if !self.paired() {
-            return cell.forward(x, h);
-        }
-        let (cond, memory) = cell.forward(&x.narrow(0, 0, 1)?, h)?;
-        let (second, next) = cell.forward(&x.narrow(0, 1, 1)?, h)?;
-        let memory = if self.joint.is_some() && self.need_heads {
-            trajectory_midpoint(&memory, &next)?
-        } else {
-            memory
-        };
-        Ok((Tensor::cat(&[cond, second], 0)?, memory))
-    }
-
-    /// Guidance only uses the conditioned heads. Opposite starts need
-    /// both predictions, each evaluated at its original batch width.
-    pub(super) fn heads(
-        &self,
-        predict: impl Fn(usize) -> Result<(Tensor, Tensor)>,
-    ) -> Result<(Option<Tensor>, Option<Tensor>)> {
-        let (r, d) = predict(0)?;
-        let (r, d) = if self.joint.is_some() {
-            let (rr, dd) = predict(1)?;
-            (trajectory_midpoint(&r, &rr)?, trajectory_midpoint(&d, &dd)?)
-        } else {
-            (r, d)
-        };
-        Ok((Some(r), Some(d)))
-    }
-
-    pub(super) fn film(&mut self, layer: &FiLM, cond: &Tensor) -> Result<(Tensor, Tensor)> {
-        match self.solve.as_mut().and_then(|s| s.grid.as_mut()) {
-            Some(g) => g.film(self.stage, layer),
-            None => Ok(layer.project(cond)?),
-        }
-    }
-
-    pub(super) fn norm(&mut self, layer: &AdaLNZero, cond: &Tensor) -> Result<AdaLNZeroMod> {
-        match self.solve.as_mut().and_then(|s| s.grid.as_mut()) {
-            Some(g) => g.norm(self.stage, layer),
-            None => Ok(layer.forward(cond)?),
-        }
+    crate::short_fns! {
+        pub(super) fn memory_step( &self, cell: &BottleneckMemory, x: &Tensor, h: &Tensor, ) -> Result<(Tensor, Tensor)> => { if !self.paired() { return cell.forward(x, h); } let (cond, memory) = cell.forward(&x.narrow(0, 0, 1)?, h)?; let (second, next) = cell.forward(&x.narrow(0, 1, 1)?, h)?; let memory = if self.joint.is_some() && self.need_heads { trajectory_midpoint(&memory, &next)? } else { memory }; Ok((Tensor::cat(&[cond, second], 0)?, memory)) };
+        pub(super) fn heads( &self, predict: impl Fn(usize) -> Result<(Tensor, Tensor)>, ) -> Result<(Option<Tensor>, Option<Tensor>)> => { let (r, d) = predict(0)?; let (r, d) = if self.joint.is_some() { let (rr, dd) = predict(1)?; (trajectory_midpoint(&r, &rr)?, trajectory_midpoint(&d, &dd)?) } else { (r, d) }; Ok((Some(r), Some(d))) } => "Guidance only uses the conditioned heads. Opposite starts need\nboth predictions, each evaluated at its original batch width.";
+        pub(super) fn film(&mut self, layer: &FiLM, cond: &Tensor) -> Result<(Tensor, Tensor)> => { match self.solve.as_mut().and_then(|s| s.grid.as_mut()) { Some(g) => g.film(self.stage, layer), None => Ok(layer.project(cond)?), } };
+        pub(super) fn norm(&mut self, layer: &AdaLNZero, cond: &Tensor) -> Result<AdaLNZeroMod> => { match self.solve.as_mut().and_then(|s| s.grid.as_mut()) { Some(g) => g.norm(self.stage, layer), None => Ok(layer.forward(cond)?), } };
     }
 
     pub(super) fn condition(&mut self, embed: &CondEmbed, batch: usize) -> Result<Tensor> {
@@ -395,13 +268,7 @@ mod tests {
     thread_local!(static CALLS: RefCell<Option<Calls>> = const { RefCell::new(None) });
     thread_local!(pub(super) static GRID_ROWS: Cell<usize> = const { Cell::new(0) });
 
-    pub(super) fn record(null: bool, out: &VelocityOutput) {
-        CALLS.with_borrow_mut(|calls| {
-            if let Some(calls) = calls {
-                calls.push((null, out.reward.is_some(), out.done_logits.is_some()));
-            }
-        });
-    }
+    crate::short_fns!(pub(super) fn record(null: bool, out: &VelocityOutput) => { CALLS.with_borrow_mut(|calls| { if let Some(calls) = calls { calls.push((null, out.reward.is_some(), out.done_logits.is_some())); } }); };);
 
     #[test]
     fn time_major_rows_keep_each_action_and_projection_distinct() -> Result<()> {

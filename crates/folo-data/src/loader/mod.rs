@@ -46,66 +46,29 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-pub(super) struct Shared {
-    ds: Arc<dyn Dataset>,
-    cfg: LoaderConfig,
-    /// Nominal output `[width, height]` in pixels (`[cfg.imgsz, cfg.imgsz]` for square loaders).
-    output_size: [u32; 2],
-    /// Maximum pixel count per batch image buffer (used for buffer reservation and staging budgets).
-    estimated_batch_bytes: usize,
-    canvases: Option<Canvases>,
-    /// With [`LoaderConfig::rect`].
-    rect: Option<Rect>,
-    failures: Mutex<BTreeMap<usize, String>>,
-    /// With [`CacheMode::Ram`].
-    ram: Option<Arc<RamCache>>,
-    /// With [`CacheMode::Disk`].
-    disk: Option<Arc<LoaderCache>>,
-    /// Where the rows of the JPEGs start, when they are decoded in every epoch and only in part.
-    notes: Option<Arc<RowStarts>>,
-    /// Reusable batch pixel buffers shared across batches and epochs of this loader.
-    batch_pool: Arc<BatchBufPool>,
-    /// Persistent worker + collator thread pool reused across epochs (checked out by `EpochIter`).
-    worker_pool: Mutex<Option<WorkerPool>>,
-    /// Pre-resolved `dataset_index -> Option<VfmLoc>` lookup table when `cfg.vfm` is `Some`.
-    vfm_slots: Option<Box<[Option<VfmLoc>]>>,
-    /// Precomputed Repeat-Factor Sampling schedule when `cfg.repeat_factor_t > 0.0`.
-    rfs: Option<RepeatFactorSampler>,
-    /// Test-only fault-injection position (`usize::MAX` = disabled), scoped strictly to this loader.
-    #[cfg(test)]
-    inject_worker_panic_pos: AtomicUsize,
+crate::pub_structs! {
+    pub(super) struct Shared {
+        ds: Arc<dyn Dataset>, cfg: LoaderConfig,
+        output_size: [u32; 2] => "Nominal output `[width, height]` in pixels (`[cfg.imgsz, cfg.imgsz]` for square loaders).",
+        estimated_batch_bytes: usize => "Maximum pixel count per batch image buffer (used for buffer reservation and staging budgets).",
+        canvases: Option<Canvases>, rect: Option<Rect> => "With [`LoaderConfig::rect`].", failures: Mutex<BTreeMap<usize, String>>,
+        ram: Option<Arc<RamCache>> => "With [`CacheMode::Ram`].", disk: Option<Arc<LoaderCache>> => "With [`CacheMode::Disk`].",
+        notes: Option<Arc<RowStarts>> => "Where the rows of the JPEGs start, when they are decoded in every epoch and only in part.",
+        batch_pool: Arc<BatchBufPool> => "Reusable batch pixel buffers shared across batches and epochs of this loader.",
+        worker_pool: Mutex<Option<WorkerPool>> => "Persistent worker + collator thread pool reused across epochs (checked out by `EpochIter`).",
+        vfm_slots: Option<Box<[Option<VfmLoc>]>> => "Pre-resolved `dataset_index -> Option<VfmLoc>` lookup table when `cfg.vfm` is `Some`.",
+        rfs: Option<RepeatFactorSampler> => "Precomputed Repeat-Factor Sampling schedule when `cfg.repeat_factor_t > 0.0`.",
+        #[cfg(test)] inject_worker_panic_pos: AtomicUsize => "Test-only fault-injection position (`usize::MAX` = disabled), scoped strictly to this loader.",
+    }
 }
 
 /// Maximum consecutive substitutes tried for an unreadable image.
 pub(crate) const MAX_SUBSTITUTES: usize = 64;
 
 impl Shared {
-    /// The `[width, height]` of batch `batch_idx`, which has these `images`.
-    fn batch_wh(&self, epoch: u32, batch_idx: usize, images: &[usize]) -> [u32; 2] {
-        if let Some(Canvases::ByIndex(sizes)) = &self.canvases {
-            let first = sizes[images[0]];
-            if images.iter().all(|&i| sizes[i] == first) {
-                return first;
-            }
-        }
-        let square = self.square_wh(epoch, batch_idx);
-        self.rect.as_ref().map_or(square, |rect| rect.batch_wh(images, square[0]))
-    }
-
-    fn square_wh(&self, epoch: u32, batch_idx: usize) -> [u32; 2] {
-        if self.cfg.multi_scale > 0.0 {
-            let s = multi_scale_imgsz_at(
-                self.output_size[0],
-                self.cfg.multi_scale,
-                self.cfg.multi_scale_interval,
-                self.cfg.seed,
-                epoch,
-                batch_idx,
-            );
-            [s, s]
-        } else {
-            self.output_size
-        }
+    crate::short_fns! {
+        fn batch_wh(&self, epoch: u32, batch_idx: usize, images: &[usize]) -> [u32; 2] => { if let Some(Canvases::ByIndex(sizes)) = &self.canvases { let first = sizes[images[0]]; if images.iter().all(|&i| sizes[i] == first) { return first; } } let square = self.square_wh(epoch, batch_idx); self.rect.as_ref().map_or(square, |rect| rect.batch_wh(images, square[0])) } => "The `[width, height]` of batch `batch_idx`, which has these `images`.";
+        fn square_wh(&self, epoch: u32, batch_idx: usize) -> [u32; 2] => { if self.cfg.multi_scale > 0.0 { let s = multi_scale_imgsz_at( self.output_size[0], self.cfg.multi_scale, self.cfg.multi_scale_interval, self.cfg.seed, epoch, batch_idx, ); [s, s] } else { self.output_size } };
     }
 
     /// Loads sample `i` for an output of `size`; if it cannot be read, records the failure and deterministically tries
@@ -178,32 +141,10 @@ pub struct DataLoader {
 }
 
 impl DataLoader {
-    /// Creates a loader. Fails on an empty dataset or invalid settings.
-    pub fn new(ds: Arc<dyn Dataset>, cfg: LoaderConfig) -> Result<Self> {
-        let imgsz = cfg.imgsz;
-        Self::new_inner(ds, cfg, [imgsz, imgsz], None, 0.0, None)
-    }
-
-    /// Like [`Self::new`], but exclude scores strictly below `ignore_below` from repeat-factor
-    /// sampling only. Reads [`Dataset::weights`] without decoding images. Unscored boxes count as
-    /// positives and all boxes and scores still reach the training pipeline.
-    pub fn new_with_rfs_ignore_below(
-        ds: Arc<dyn Dataset>,
-        cfg: LoaderConfig,
-        ignore_below: f32,
-    ) -> Result<Self> {
-        Self::new_with_rfs_and_ram(ds, cfg, ignore_below, None)
-    }
-
-    /// Like [`Self::new_with_rfs_ignore_below`], sharing an existing [`RamCache`] across loaders
-    /// (for example, ranks of a local multi-GPU swarm) without multiplying memory reservations.
-    pub fn new_with_shared_ram(
-        ds: Arc<dyn Dataset>,
-        cfg: LoaderConfig,
-        ignore_below: f32,
-        ram: Arc<RamCache>,
-    ) -> Result<Self> {
-        Self::new_with_rfs_and_ram(ds, cfg, ignore_below, Some(ram))
+    crate::short_fns! {
+        pub fn new(ds: Arc<dyn Dataset>, cfg: LoaderConfig) -> Result<Self> => { let imgsz = cfg.imgsz; Self::new_inner(ds, cfg, [imgsz, imgsz], None, 0.0, None) } => "Creates a loader. Fails on an empty dataset or invalid settings.";
+        pub fn new_with_rfs_ignore_below( ds: Arc<dyn Dataset>, cfg: LoaderConfig, ignore_below: f32, ) -> Result<Self> => Self::new_with_rfs_and_ram(ds, cfg, ignore_below, None) => "Like [`Self::new`], but exclude scores strictly below `ignore_below` from repeat-factor\nsampling only. Reads [`Dataset::weights`] without decoding images. Unscored boxes count as\npositives and all boxes and scores still reach the training pipeline.";
+        pub fn new_with_shared_ram( ds: Arc<dyn Dataset>, cfg: LoaderConfig, ignore_below: f32, ram: Arc<RamCache>, ) -> Result<Self> => Self::new_with_rfs_and_ram(ds, cfg, ignore_below, Some(ram)) => "Like [`Self::new_with_rfs_ignore_below`], sharing an existing [`RamCache`] across loaders\n(for example, ranks of a local multi-GPU swarm) without multiplying memory reservations.";
     }
 
     fn new_with_rfs_and_ram(
@@ -394,65 +335,14 @@ impl DataLoader {
         fn disk_cache_need(&self) -> Option<DiskCacheNeed> => self.shared.disk.as_ref().map(|disk| disk.need(&*self.shared.ds)) => "How much of the dataset the cache of [`CacheMode::Disk`] holds, and what the rest needs.";
     }
 
-    /// Waits until the cache of [`CacheMode::Disk`] has written the images that were loaded so far. Dropping the loader
-    /// does so too.
-    pub fn flush_disk_cache(&self) {
-        if let Some(disk) = &self.shared.disk {
-            disk.flush();
-        }
-    }
-
-    fn raw_epoch_len(&self) -> usize {
-        self.shared.rfs.as_ref().map_or(self.shared.ds.len(), RepeatFactorSampler::epoch_len)
-    }
-
-    /// Exact number of samples delivered per epoch (constant across all epochs).
-    ///
-    /// Equals `dataset().len()` when `repeat_factor_t == 0.0` (or the constant Repeat-Factor Sampling
-    /// epoch size when `repeat_factor_t > 0.0`), rounded down to a multiple of `batch_size` when
-    /// `drop_last` is enabled.
-    pub fn epoch_len(&self) -> usize {
-        let n = self.raw_epoch_len();
-        if self.shared.cfg.drop_last {
-            (n / self.shared.cfg.batch_size) * self.shared.cfg.batch_size
-        } else {
-            n
-        }
-    }
-
-    /// Batches per epoch.
-    pub fn batches_per_epoch(&self) -> usize {
-        let (n, b) = (self.raw_epoch_len(), self.shared.cfg.batch_size);
-        if self.shared.cfg.drop_last { n / b } else { n.div_ceil(b) }
-    }
-
-    /// Images that could not be read so far (each was replaced by the next readable one).
-    pub fn failures(&self) -> Vec<Issue> {
-        let f = self.shared.failures.lock().unwrap_or_else(|p| p.into_inner());
-        f.iter()
-            .map(|(&i, msg)| Issue {
-                kind: IssueKind::CorruptImage,
-                path: self
-                    .shared
-                    .ds
-                    .image_path(i)
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from(format!("#{i}"))),
-                message: msg.clone(),
-            })
-            .collect()
-    }
-
-    /// The sample order of `epoch`.
-    pub fn order(&self, epoch: u32) -> Vec<usize> {
-        self.group(self.shuffled(epoch), epoch)
-    }
-
-    fn group(&self, mut order: Vec<usize>, epoch: u32) -> Vec<usize> {
-        if let Some(rect) = &self.shared.rect {
-            rect.group(&mut order, &self.shared.cfg, epoch);
-        }
-        order
+    crate::short_fns! {
+        pub fn flush_disk_cache(&self) => { if let Some(disk) = &self.shared.disk { disk.flush(); } } => "Waits until the cache of [`CacheMode::Disk`] has written the images that were loaded so far. Dropping the loader\ndoes so too.";
+        fn raw_epoch_len(&self) -> usize => self.shared.rfs.as_ref().map_or(self.shared.ds.len(), RepeatFactorSampler::epoch_len);
+        pub fn epoch_len(&self) -> usize => { let n = self.raw_epoch_len(); if self.shared.cfg.drop_last { (n / self.shared.cfg.batch_size) * self.shared.cfg.batch_size } else { n } } => "Exact number of samples delivered per epoch (constant across all epochs).\n\nEquals `dataset().len()` when `repeat_factor_t == 0.0` (or the constant Repeat-Factor Sampling\nepoch size when `repeat_factor_t > 0.0`), rounded down to a multiple of `batch_size` when\n`drop_last` is enabled.";
+        pub fn batches_per_epoch(&self) -> usize => { let (n, b) = (self.raw_epoch_len(), self.shared.cfg.batch_size); if self.shared.cfg.drop_last { n / b } else { n.div_ceil(b) } } => "Batches per epoch.";
+        pub fn failures(&self) -> Vec<Issue> => { let f = self.shared.failures.lock().unwrap_or_else(|p| p.into_inner()); f.iter() .map(|(&i, msg)| Issue { kind: IssueKind::CorruptImage, path: self .shared .ds .image_path(i) .map(PathBuf::from) .unwrap_or_else(|| PathBuf::from(format!("#{i}"))), message: msg.clone(), }) .collect() } => "Images that could not be read so far (each was replaced by the next readable one).";
+        pub fn order(&self, epoch: u32) -> Vec<usize> => self.group(self.shuffled(epoch), epoch) => "The sample order of `epoch`.";
+        fn group(&self, mut order: Vec<usize>, epoch: u32) -> Vec<usize> => { if let Some(rect) = &self.shared.rect { rect.group(&mut order, &self.shared.cfg, epoch); } order };
     }
 
     /// The order before [`LoaderConfig::rect`] groups it.
@@ -470,19 +360,10 @@ impl DataLoader {
         order
     }
 
-    /// Returns a [`BatchRecycler`] that returns consumed batch image buffers to this loader's buffer pool.
-    pub fn recycler(&self) -> BatchRecycler {
-        BatchRecycler::new(self.shared.batch_pool.clone())
-    }
-
-    #[cfg(test)]
-    fn inject_worker_panic_at(&self, pos: usize) {
-        self.shared.inject_worker_panic_pos.store(pos, Ordering::Release);
-    }
-
-    /// Starts `epoch` (0-based) and returns an iterator over its batches.
-    pub fn epoch(&self, epoch: u32) -> EpochIter {
-        self.start(epoch, self.order(epoch), 0)
+    crate::short_fns! {
+        pub fn recycler(&self) -> BatchRecycler => BatchRecycler::new(self.shared.batch_pool.clone()) => "Returns a [`BatchRecycler`] that returns consumed batch image buffers to this loader's buffer pool.";
+        #[cfg(test)] fn inject_worker_panic_at(&self, pos: usize) => { self.shared.inject_worker_panic_pos.store(pos, Ordering::Release); };
+        pub fn epoch(&self, epoch: u32) -> EpochIter => self.start(epoch, self.order(epoch), 0) => "Starts `epoch` (0-based) and returns an iterator over its batches.";
     }
 
     /// One contiguous slice of the same shuffled epoch, preserving global augmentation positions.
@@ -542,25 +423,15 @@ impl DataLoader {
     }
 }
 
-pub(super) struct DoneSample {
-    meta: ProducedMeta,
-    slot: Slot,
+crate::pub_structs! {
+    pub(super) struct DoneSample { meta: ProducedMeta, slot: Slot, }
 }
 
-enum Inner {
-    Sync {
-        shared: Arc<Shared>,
-        transform: TrainTransform,
-        order: Arc<Vec<usize>>,
-        epoch: u32,
-        offset: usize,
-    },
-    Threads {
-        shared: Arc<Shared>,
-        rx: Option<Receiver<Result<Batch>>>,
-        gate: Arc<Gate>,
-        worker_pool: Option<WorkerPool>,
-    },
+crate::pub_enums! {
+    enum Inner {
+        Sync { shared: Arc<Shared>, transform: TrainTransform, order: Arc<Vec<usize>>, epoch: u32, offset: usize, },
+        Threads { shared: Arc<Shared>, rx: Option<Receiver<Result<Batch>>>, gate: Arc<Gate>, worker_pool: Option<WorkerPool>, },
+    }
 }
 
 /// Collates out-of-order `(pos, Result<T>)` worker outputs into ordered batches using an O(1) power-of-two ring buffer.
@@ -718,43 +589,20 @@ pub(super) fn finish_batch(items: &mut Vec<DoneSample>) -> Batch {
     assemble_batch(images, images_u8, [n, 3, h, w], targets, target_weights, meta, &vfm_samples)
 }
 
-/// Iterator over one epoch's batches. Dropping it cancels any remaining work and parks the loader's
-/// persistent worker pool until the next epoch (or joins it if another pool is already parked).
-pub struct EpochIter {
-    started: Instant,
-    images: usize,
-    batches: usize,
-    num_batches: usize,
-    estimated_batch_bytes: usize,
-    pool: Arc<BatchBufPool>,
-    inner: Inner,
+crate::pub_structs! {
+    #[doc = "Iterator over one epoch's batches. Dropping it cancels any remaining work and parks the loader's\npersistent worker pool until the next epoch (or joins it if another pool is already parked)."]
+    pub struct EpochIter {
+        started: Instant, images: usize, batches: usize, num_batches: usize, estimated_batch_bytes: usize, pool: Arc<BatchBufPool>,
+        inner: Inner,
+    }
 }
 
 impl EpochIter {
-    /// Returns a [`BatchRecycler`] that returns consumed batch image buffers to the producing loader's pool.
-    pub fn recycler(&self) -> BatchRecycler {
-        BatchRecycler::new(self.pool.clone())
-    }
-
-    /// Upper-bound pixel payload size in bytes for one full batch produced by this iterator (accounting
-    /// for `multi_scale` maximum resolution and `u8` vs `f32` element size).
-    pub fn estimated_batch_bytes(&self) -> usize {
-        self.estimated_batch_bytes
-    }
-    /// Images per second delivered so far.
-    pub fn throughput(&self) -> Throughput {
-        let seconds = self.started.elapsed().as_secs_f64();
-        Throughput {
-            images: self.images,
-            batches: self.batches,
-            seconds,
-            images_per_s: if seconds > 0.0 { self.images as f64 / seconds } else { 0.0 },
-        }
-    }
-
-    /// Batches in this epoch.
-    pub fn num_batches(&self) -> usize {
-        self.num_batches
+    crate::short_fns! {
+        pub fn recycler(&self) -> BatchRecycler => BatchRecycler::new(self.pool.clone()) => "Returns a [`BatchRecycler`] that returns consumed batch image buffers to the producing loader's pool.";
+        pub fn estimated_batch_bytes(&self) -> usize => self.estimated_batch_bytes => "Upper-bound pixel payload size in bytes for one full batch produced by this iterator (accounting\nfor `multi_scale` maximum resolution and `u8` vs `f32` element size).";
+        pub fn throughput(&self) -> Throughput => { let seconds = self.started.elapsed().as_secs_f64(); Throughput { images: self.images, batches: self.batches, seconds, images_per_s: if seconds > 0.0 { self.images as f64 / seconds } else { 0.0 }, } } => "Images per second delivered so far.";
+        pub fn num_batches(&self) -> usize => self.num_batches => "Batches in this epoch.";
     }
 }
 
@@ -830,10 +678,7 @@ impl Iterator for EpochIter {
         Some(batch)
     }
 
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let left = self.num_batches - self.batches;
-        (left, Some(left))
-    }
+    crate::short_fns!(fn size_hint(&self) -> (usize, Option<usize>) => { let left = self.num_batches - self.batches; (left, Some(left)) };);
 }
 
 impl Drop for EpochIter {

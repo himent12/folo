@@ -29,32 +29,15 @@ use crate::model::WorldModel;
 use crate::rollout::{RolloutEngine, RolloutState};
 use crate::sampler::SampleConfig;
 
-/// Reusable pool of [`BatchedRolloutCore`] instances keyed by batch size `B` so GPU
-/// [`folo_gpu::ForwardPlans::run_many`] command lists compile once per batch size and replay across
-/// chunks, counterfactual pairs, 1-step ACS probes, and terminal-aligned probes.
-pub(super) struct BatchedCorePool {
-    cores: HashMap<usize, BatchedRolloutCore>,
-    sample_cfg: SampleConfig,
-    plans_enabled: bool,
+crate::pub_structs! {
+    #[doc = "Reusable pool of [`BatchedRolloutCore`] instances keyed by batch size `B` so GPU\n[`folo_gpu::ForwardPlans::run_many`] command lists compile once per batch size and replay across\nchunks, counterfactual pairs, 1-step ACS probes, and terminal-aligned probes."]
+    pub(super) struct BatchedCorePool { cores: HashMap<usize, BatchedRolloutCore>, sample_cfg: SampleConfig, plans_enabled: bool, }
 }
 
 impl BatchedCorePool {
-    pub(super) fn new(sample_cfg: SampleConfig, plans_enabled: bool) -> Self {
-        Self { cores: HashMap::new(), sample_cfg, plans_enabled }
-    }
-
-    pub(super) fn get_or_create<W: WorldModel>(
-        &mut self,
-        model: &W,
-        batch_size: usize,
-        seed: u64,
-    ) -> Result<&mut BatchedRolloutCore> {
-        if !self.cores.contains_key(&batch_size) {
-            let core = BatchedRolloutCore::new(model, self.sample_cfg, batch_size, seed)?;
-            core.set_plans_enabled(self.plans_enabled);
-            self.cores.insert(batch_size, core);
-        }
-        Ok(self.cores.get_mut(&batch_size).expect("inserted above"))
+    crate::short_fns! {
+        pub(super) fn new(sample_cfg: SampleConfig, plans_enabled: bool) -> Self => { Self { cores: HashMap::new(), sample_cfg, plans_enabled } };
+        pub(super) fn get_or_create<W: WorldModel>( &mut self, model: &W, batch_size: usize, seed: u64, ) -> Result<&mut BatchedRolloutCore> => { if !self.cores.contains_key(&batch_size) { let core = BatchedRolloutCore::new(model, self.sample_cfg, batch_size, seed)?; core.set_plans_enabled(self.plans_enabled); self.cores.insert(batch_size, core); } Ok(self.cores.get_mut(&batch_size).expect("inserted above")) };
     }
 }
 
@@ -63,52 +46,27 @@ enum EvalRunner<'a, W: WorldModel> {
     Batched { model: &'a W, pool: &'a mut BatchedCorePool },
 }
 
-enum ChunkSnapshot {
-    Single(RolloutState),
-    Batched(BatchedRolloutState),
+crate::pub_enums! {
+    enum ChunkSnapshot { Single(RolloutState), Batched(BatchedRolloutState), }
 }
 
 // Keep a single stream inline. Larger batches can adopt the engine's existing vectors.
 type Batch<T> = smallvec::SmallVec<[T; 1]>;
 
-struct ChunkStepOut {
-    frames: Option<Batch<(bool, Image)>>,
-    rewards: Option<Batch<f32>>,
-    dones: Option<Batch<Option<DoneFlag>>>,
-    z0: Option<Tensor>,
-}
-
-#[derive(Clone, Copy)]
-struct StepOpts {
-    decode_frames: bool,
-    heads: (bool, bool),
-    keep_z0: bool,
-}
-
-#[derive(Clone, Copy)]
-struct ChunkMeta<'a> {
-    seeds: &'a [u64],
-    sample: &'a SampleConfig,
-    padded_b: usize,
+crate::pub_structs! {
+    struct ChunkStepOut {
+        frames: Option<Batch<(bool, Image)>>, rewards: Option<Batch<f32>>, dones: Option<Batch<Option<DoneFlag>>>, z0: Option<Tensor>,
+    }
+    #[derive(Clone, Copy)]
+    struct StepOpts { decode_frames: bool, heads: (bool, bool), keep_z0: bool, }
+    #[derive(Clone, Copy)]
+    struct ChunkMeta<'a> { seeds: &'a [u64], sample: &'a SampleConfig, padded_b: usize, }
 }
 
 impl<'a, W: WorldModel> EvalRunner<'a, W> {
-    fn new(
-        engine: &'a mut RolloutEngine<W>,
-        pool: Option<&'a mut BatchedCorePool>,
-        use_batched: bool,
-    ) -> Self {
-        match pool {
-            Some(p) if use_batched => Self::Batched { model: engine.model(), pool: p },
-            _ => Self::Single(engine),
-        }
-    }
-
-    fn model(&self) -> &W {
-        match self {
-            Self::Single(eng) => eng.model(),
-            Self::Batched { model, .. } => model,
-        }
+    crate::short_fns! {
+        fn new( engine: &'a mut RolloutEngine<W>, pool: Option<&'a mut BatchedCorePool>, use_batched: bool, ) -> Self => { match pool { Some(p) if use_batched => Self::Batched { model: engine.model(), pool: p }, _ => Self::Single(engine), } };
+        fn model(&self) -> &W => { match self { Self::Single(eng) => eng.model(), Self::Batched { model, .. } => model, } };
     }
 
     fn padded_len(&self, full: usize, active: usize) -> usize {
@@ -140,14 +98,7 @@ impl<'a, W: WorldModel> EvalRunner<'a, W> {
         Ok(seeds)
     }
 
-    fn fork_chunk(&mut self, padded_b: usize, seed0: u64) -> Result<ChunkSnapshot> {
-        match self {
-            Self::Single(eng) => Ok(ChunkSnapshot::Single(eng.fork_state())),
-            Self::Batched { model, pool } => {
-                Ok(ChunkSnapshot::Batched(pool.get_or_create(*model, padded_b, seed0)?.fork_state()))
-            }
-        }
-    }
+    crate::short_fns!(fn fork_chunk(&mut self, padded_b: usize, seed0: u64) -> Result<ChunkSnapshot> => { match self { Self::Single(eng) => Ok(ChunkSnapshot::Single(eng.fork_state())), Self::Batched { model, pool } => { Ok(ChunkSnapshot::Batched(pool.get_or_create(*model, padded_b, seed0)?.fork_state())) } } };);
 
     fn step_chunk(
         &mut self,
@@ -201,23 +152,15 @@ impl<'a, W: WorldModel> EvalRunner<'a, W> {
     }
 }
 
-/// Shared metric accumulators updated in deterministic episode order by [`evaluate_env_episodes`].
-pub(super) struct EnvBatchAccum<'a> {
-    pub acc: &'a mut HorizonAccum,
-    pub reward_acc: &'a mut RewardDoneAccum,
-    pub timer: &'a mut StepTimer,
-    pub ent_err_sum: &'a mut f64,
-    pub ent_err_n: &'a mut u64,
-    pub ent_vis_sum: &'a mut f64,
-    pub ent_vis_n: &'a mut u64,
-}
-
-fn default_valid_action(cfg: &WorldActionConfig) -> Action {
-    match *cfg {
-        WorldActionConfig::Discrete { .. } => Action::Discrete(0),
-        WorldActionConfig::Continuous { dim } => Action::Continuous(vec![0.0; dim]),
+crate::pub_structs! {
+    /// Shared metric accumulators updated in deterministic episode order by [`evaluate_env_episodes`].
+    pub(super) struct EnvBatchAccum<'a> {
+        pub acc: &'a mut HorizonAccum, pub reward_acc: &'a mut RewardDoneAccum, pub timer: &'a mut StepTimer, pub ent_err_sum: &'a mut f64,
+        pub ent_err_n: &'a mut u64, pub ent_vis_sum: &'a mut f64, pub ent_vis_n: &'a mut u64,
     }
 }
+
+crate::short_fns!(fn default_valid_action(cfg: &WorldActionConfig) -> Action => { match *cfg { WorldActionConfig::Discrete { .. } => Action::Discrete(0), WorldActionConfig::Continuous { dim } => Action::Continuous(vec![0.0; dim]), } };);
 
 impl EnvBatchAccum<'_> {
     #[allow(clippy::too_many_arguments)]
@@ -259,20 +202,7 @@ impl EnvBatchAccum<'_> {
     }
 }
 
-fn rollout_gt_counterfactual_pair(
-    env: &dyn Environment,
-    a1: &Action,
-    a2: &Action,
-    cf_h: usize,
-) -> (Vec<Image>, Vec<Image>) {
-    let (mut e1, mut e2) = (env.clone_box(), env.clone_box());
-    let (mut gt1, mut gt2) = (Vec::with_capacity(cf_h), Vec::with_capacity(cf_h));
-    for _ in 0..cf_h {
-        gt1.push(e1.step(a1).frame);
-        gt2.push(e2.step(a2).frame);
-    }
-    (gt1, gt2)
-}
+crate::short_fns!(fn rollout_gt_counterfactual_pair( env: &dyn Environment, a1: &Action, a2: &Action, cf_h: usize, ) -> (Vec<Image>, Vec<Image>) => { let (mut e1, mut e2) = (env.clone_box(), env.clone_box()); let (mut gt1, mut gt2) = (Vec::with_capacity(cf_h), Vec::with_capacity(cf_h)); for _ in 0..cf_h { gt1.push(e1.step(a1).frame); gt2.push(e2.step(a2).frame); } (gt1, gt2) };);
 
 fn score_counterfactual_pair(
     gt1: &[Image],
@@ -307,15 +237,11 @@ fn score_counterfactual_pair(
     Ok(())
 }
 
-struct EnvWarmup {
-    env: Box<dyn Environment>,
-    space: ActionSpace,
-    pol_rng: Rng,
-    policy: ScriptedPolicy,
-    cur_info: StepInfo,
-    ctx_frames: Vec<Image>,
-    ctx_actions: Vec<Action>,
-    prefix_terminated: bool,
+crate::pub_structs! {
+    struct EnvWarmup {
+        env: Box<dyn Environment>, space: ActionSpace, pol_rng: Rng, policy: ScriptedPolicy, cur_info: StepInfo, ctx_frames: Vec<Image>,
+        ctx_actions: Vec<Action>, prefix_terminated: bool,
+    }
 }
 
 fn warmup_env_prefix(
@@ -398,17 +324,7 @@ fn build_per_branch_z0<W: WorldModel>(
     if b == 1 { Ok(parts.pop().expect("non-empty")) } else { Ok(Tensor::cat(&parts, 0)?) }
 }
 
-fn gather_state_subset(state: &BatchedRolloutState, slots: &[usize]) -> Result<BatchedRolloutState> {
-    let (context, action_history, memory) = select_state_rows(
-        &state.context,
-        &state.action_history,
-        state.memory.as_ref(),
-        slots,
-        state.context.device(),
-        false,
-    )?;
-    Ok(BatchedRolloutState { context, action_history, memory, batch_size: slots.len(), ..*state })
-}
+crate::short_fns!(fn gather_state_subset(state: &BatchedRolloutState, slots: &[usize]) -> Result<BatchedRolloutState> => { let (context, action_history, memory) = select_state_rows( &state.context, &state.action_history, state.memory.as_ref(), slots, state.context.device(), false, )?; Ok(BatchedRolloutState { context, action_history, memory, batch_size: slots.len(), ..*state }) };);
 
 /// Evaluate `cfg.max_episodes` built-in environment rollouts using either single-stream
 /// [`RolloutEngine`] (`pool = None` or `max_episodes == 1`) or batched [`BatchedCorePool`].
@@ -602,14 +518,12 @@ pub(super) fn evaluate_env_counterfactuals<W: WorldModel>(
     Ok((acc, div))
 }
 
-/// Metrics shared across calls to [`evaluate_dataset_episodes`].
-pub(super) struct DatasetAccum {
-    pub acc: HorizonAccum,
-    pub reward_acc: RewardDoneAccum,
-    pub timer: StepTimer,
-    pub acs_div_sum: f64,
-    pub acs_acc_hits: u64,
-    pub acs_pairs: u64,
+crate::pub_structs! {
+    /// Metrics shared across calls to [`evaluate_dataset_episodes`].
+    pub(super) struct DatasetAccum {
+        pub acc: HorizonAccum, pub reward_acc: RewardDoneAccum, pub timer: StepTimer, pub acs_div_sum: f64, pub acs_acc_hits: u64,
+        pub acs_pairs: u64,
+    }
 }
 
 /// Evaluate `qualifying` held-out dataset episodes using either single-stream [`RolloutEngine`]

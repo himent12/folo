@@ -59,27 +59,9 @@ fn replay_matches_context_windows_across_resets_and_chunk_boundary() {
     assert!(scores.len() == 33 && scores.iter().enumerate().all(|(t, &v)| v == t as f32 + 0.5));
 }
 
-fn dummy_cached(num_frames: usize, fdim: usize, mode: OmniRlFeatureMode, rews: Vec<f32>) -> CachedRlEpisode {
-    let t_len = num_frames - 1;
-    let ep = OmniRlEpisode {
-        num_frames,
-        frame_shape: [1, 1, 1],
-        frames: vec![0.0; num_frames],
-        actions_discrete: vec![0; t_len],
-        actions_continuous: Vec::new(),
-        rewards: Some(rews.clone()),
-        dones: vec![DoneFlag::Running; t_len],
-    };
-    CachedRlEpisode::new(ep, vec![0.5; num_frames * fdim], fdim, mode, Some(rews), 1.0)
-}
-
-/// Give the first target critic a random output layer, so its values depend on the features.
-fn perturb_critics(ac: &OmniActorCritic) {
-    let tensors = ac.active_target_critics_module().named_tensors();
-    let w = &tensors.iter().find(|nt| nt.name == "0.out.weight").unwrap().tensor;
-    let mut rng = Rng::seed(7);
-    let vals = (0..w.numel()).map(|_| rng.uniform(-0.5, 0.5)).collect();
-    w.copy_from(&Tensor::from_vec(vals, w.dims()).unwrap()).unwrap();
+crate::short_fns! {
+    fn dummy_cached(num_frames: usize, fdim: usize, mode: OmniRlFeatureMode, rews: Vec<f32>) -> CachedRlEpisode => { let t_len = num_frames - 1; let ep = OmniRlEpisode { num_frames, frame_shape: [1, 1, 1], frames: vec![0.0; num_frames], actions_discrete: vec![0; t_len], actions_continuous: Vec::new(), rewards: Some(rews.clone()), dones: vec![DoneFlag::Running; t_len], }; CachedRlEpisode::new(ep, vec![0.5; num_frames * fdim], fdim, mode, Some(rews), 1.0) };
+    fn perturb_critics(ac: &OmniActorCritic) => { let tensors = ac.active_target_critics_module().named_tensors(); let w = &tensors.iter().find(|nt| nt.name == "0.out.weight").unwrap().tensor; let mut rng = Rng::seed(7); let vals = (0..w.numel()).map(|_| rng.uniform(-0.5, 0.5)).collect(); w.copy_from(&Tensor::from_vec(vals, w.dims()).unwrap()).unwrap(); } => "Give the first target critic a random output layer, so its values depend on the features.";
 }
 
 #[test]
@@ -228,26 +210,9 @@ fn pixel_identity_lut_matches_codec_encode_bit_for_bit() {
     }
 }
 
-fn arena_env() -> Box<dyn folo_data::world::Environment> {
-    let cfg = folo_data::world::EnvConfig {
-        resolution: [32, 32],
-        fps: 15.0,
-        max_steps: 10,
-        continuous: Some(false),
-    };
-    folo_data::world::create_env("arena", cfg).unwrap()
-}
-
-fn arena_seed_ep() -> OmniRlEpisode {
-    OmniRlEpisode {
-        num_frames: 2,
-        frame_shape: [3, 32, 32],
-        frames: vec![0.0; 2 * 3 * 32 * 32],
-        actions_discrete: vec![0],
-        actions_continuous: Vec::new(),
-        rewards: Some(vec![0.0]),
-        dones: vec![DoneFlag::Running],
-    }
+crate::short_fns! {
+    fn arena_env() -> Box<dyn folo_data::world::Environment> => { let cfg = folo_data::world::EnvConfig { resolution: [32, 32], fps: 15.0, max_steps: 10, continuous: Some(false), }; folo_data::world::create_env("arena", cfg).unwrap() };
+    fn arena_seed_ep() -> OmniRlEpisode => { OmniRlEpisode { num_frames: 2, frame_shape: [3, 32, 32], frames: vec![0.0; 2 * 3 * 32 * 32], actions_discrete: vec![0], actions_continuous: Vec::new(), rewards: Some(vec![0.0]), dones: vec![DoneFlag::Running], } };
 }
 
 fn arena_model_and_ac(
@@ -286,23 +251,7 @@ fn arena_model_and_ac(
     (model, ac)
 }
 
-fn rebuild_collected(
-    tr: &crate::rl::OmniRlTrainer<FoloOmniModel>,
-    idx: usize,
-) -> (&CachedRlEpisode, CachedRlEpisode) {
-    let collected = &tr.episodes[idx];
-    let rebuilt = build_cached_episode(
-        tr.world_model(),
-        collected.episode.clone(),
-        collected.feature_dim,
-        collected.feature_mode,
-        &tr.scorer,
-        &tr.cfg,
-        collected.priority,
-    )
-    .unwrap();
-    (collected, rebuilt)
-}
+crate::short_fns!(fn rebuild_collected( tr: &crate::rl::OmniRlTrainer<FoloOmniModel>, idx: usize, ) -> (&CachedRlEpisode, CachedRlEpisode) => { let collected = &tr.episodes[idx]; let rebuilt = build_cached_episode( tr.world_model(), collected.episode.clone(), collected.feature_dim, collected.feature_mode, &tr.scorer, &tr.cfg, collected.priority, ) .unwrap(); (collected, rebuilt) };);
 
 #[test]
 fn collect_env_episodes_cached_episode_matches_build_cached_episode_bit_for_bit() {

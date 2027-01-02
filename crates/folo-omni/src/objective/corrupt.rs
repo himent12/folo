@@ -10,79 +10,13 @@ use folo_data::world::FrameBox;
 use super::loss_helpers::{detach_f32, match_dtype, to_device_f32};
 use crate::error::{Result, check_prob_f32, ensure_omni};
 
-/// Deterministically corrupt a random subset of target frames `x1` (`[B, C, H, W]`).
-pub fn corrupt_target_frames(x1: &Tensor, prob: f32, rng: &mut Rng) -> Result<(Tensor, bool)> {
-    corrupt_target_frames_with_boxes(x1, None, prob, rng)
-}
-
-/// Deterministically corrupt a random subset of target frames `x1` in pixel space with optional GT boxes.
-pub fn corrupt_target_frames_with_boxes(
-    x1: &Tensor,
-    boxes: Option<&[Vec<FrameBox>]>,
-    prob: f32,
-    rng: &mut Rng,
-) -> Result<(Tensor, bool)> {
-    corrupt_target_frames_with_boxes_in_space(x1, boxes, prob, true, rng)
-}
-
-/// Deterministically corrupt a random subset of target frames `x1` in pixel or VAE latent space.
-pub fn corrupt_target_frames_with_boxes_in_space(
-    x1: &Tensor,
-    boxes: Option<&[Vec<FrameBox>]>,
-    prob: f32,
-    pixel_space: bool,
-    rng: &mut Rng,
-) -> Result<(Tensor, bool)> {
-    let (out, mask) = corrupt_target_frames_with_boxes_in_space_mask(x1, boxes, prob, pixel_space, rng)?;
-    Ok((out, mask.iter().any(|&c| c)))
-}
-
-pub(crate) fn corrupt_target_frames_with_boxes_in_space_mask(
-    x1: &Tensor,
-    boxes: Option<&[Vec<FrameBox>]>,
-    prob: f32,
-    pixel_space: bool,
-    rng: &mut Rng,
-) -> Result<(Tensor, Vec<bool>)> {
-    corrupt_target_frames_with_boxes_in_space_mask_opts(x1, boxes, prob, 0.0, pixel_space, rng)
-}
-
-/// Extended variant accepting opt-in `small_entity_knockout_prob` in `[0.0, 1.0]`.
-pub fn corrupt_target_frames_with_small_entity_knockout(
-    x1: &Tensor,
-    boxes: Option<&[Vec<FrameBox>]>,
-    prob: f32,
-    small_entity_knockout_prob: f32,
-    pixel_space: bool,
-    rng: &mut Rng,
-) -> Result<(Tensor, bool)> {
-    let (out, mask) = corrupt_target_frames_with_boxes_in_space_mask_opts(
-        x1,
-        boxes,
-        prob,
-        small_entity_knockout_prob,
-        pixel_space,
-        rng,
-    )?;
-    Ok((out, mask.iter().any(|&c| c)))
-}
-
-fn validate_corrupt_common(
-    x1: &Tensor,
-    boxes: Option<&[Vec<FrameBox>]>,
-    small_entity_knockout_prob: f32,
-    caller: &str,
-) -> Result<(usize, usize, usize)> {
-    let (b, _, h, w) = expect_dims!(x1, dims4, "corrupt_target_frames: expected 4-D [B, C, H, W]")?;
-    check_prob_f32(caller, "small_entity_knockout_prob", small_entity_knockout_prob)?;
-    if let Some(bs) = boxes {
-        ensure_omni!(
-            bs.len() == b,
-            "corrupt_target_frames_with_boxes: boxes len ({}) != batch size ({b})",
-            bs.len()
-        );
-    }
-    Ok((b, h, w))
+crate::short_fns! {
+    pub fn corrupt_target_frames(x1: &Tensor, prob: f32, rng: &mut Rng) -> Result<(Tensor, bool)> => corrupt_target_frames_with_boxes(x1, None, prob, rng) => "Deterministically corrupt a random subset of target frames `x1` (`[B, C, H, W]`).";
+    pub fn corrupt_target_frames_with_boxes( x1: &Tensor, boxes: Option<&[Vec<FrameBox>]>, prob: f32, rng: &mut Rng, ) -> Result<(Tensor, bool)> => corrupt_target_frames_with_boxes_in_space(x1, boxes, prob, true, rng) => "Deterministically corrupt a random subset of target frames `x1` in pixel space with optional GT boxes.";
+    pub fn corrupt_target_frames_with_boxes_in_space( x1: &Tensor, boxes: Option<&[Vec<FrameBox>]>, prob: f32, pixel_space: bool, rng: &mut Rng, ) -> Result<(Tensor, bool)> => { let (out, mask) = corrupt_target_frames_with_boxes_in_space_mask(x1, boxes, prob, pixel_space, rng)?; Ok((out, mask.iter().any(|&c| c))) } => "Deterministically corrupt a random subset of target frames `x1` in pixel or VAE latent space.";
+    pub(crate) fn corrupt_target_frames_with_boxes_in_space_mask( x1: &Tensor, boxes: Option<&[Vec<FrameBox>]>, prob: f32, pixel_space: bool, rng: &mut Rng, ) -> Result<(Tensor, Vec<bool>)> => corrupt_target_frames_with_boxes_in_space_mask_opts(x1, boxes, prob, 0.0, pixel_space, rng);
+    pub fn corrupt_target_frames_with_small_entity_knockout( x1: &Tensor, boxes: Option<&[Vec<FrameBox>]>, prob: f32, small_entity_knockout_prob: f32, pixel_space: bool, rng: &mut Rng, ) -> Result<(Tensor, bool)> => { let (out, mask) = corrupt_target_frames_with_boxes_in_space_mask_opts( x1, boxes, prob, small_entity_knockout_prob, pixel_space, rng, )?; Ok((out, mask.iter().any(|&c| c))) } => "Extended variant accepting opt-in `small_entity_knockout_prob` in `[0.0, 1.0]`.";
+    fn validate_corrupt_common( x1: &Tensor, boxes: Option<&[Vec<FrameBox>]>, small_entity_knockout_prob: f32, caller: &str, ) -> Result<(usize, usize, usize)> => { let (b, _, h, w) = expect_dims!(x1, dims4, "corrupt_target_frames: expected 4-D [B, C, H, W]")?; check_prob_f32(caller, "small_entity_knockout_prob", small_entity_knockout_prob)?; if let Some(bs) = boxes { ensure_omni!( bs.len() == b, "corrupt_target_frames_with_boxes: boxes len ({}) != batch size ({b})", bs.len() ); } Ok((b, h, w)) };
 }
 
 pub(crate) fn corrupt_target_frames_with_boxes_in_space_mask_opts(
@@ -125,34 +59,10 @@ pub(super) fn corrupt_frames_selected_in_space_mask_opts(
 type OcclusionRect = (usize, usize, usize, usize);
 type OcclusionPlan = (f32, Vec<OcclusionRect>);
 
-#[inline]
-fn box_to_padded_rect(fb: &FrameBox, wf: f32, hf: f32, pad: f32) -> Option<OcclusionRect> {
-    let x0 = (((fb.cx - fb.w * 0.5) * wf).floor() - pad).max(0.0) as usize;
-    let y0 = (((fb.cy - fb.h * 0.5) * hf).floor() - pad).max(0.0) as usize;
-    let x1_r = (((fb.cx + fb.w * 0.5) * wf).ceil() + pad).clamp(0.0, wf) as usize;
-    let y1_r = (((fb.cy + fb.h * 0.5) * hf).ceil() + pad).clamp(0.0, hf) as usize;
-    (x1_r > x0 && y1_r > y0).then_some((x0, y0, x1_r, y1_r))
-}
-
-#[inline]
-fn box_is_finite(fb: &FrameBox) -> bool {
-    fb.cx.is_finite() && fb.cy.is_finite() && fb.w.is_finite() && fb.h.is_finite()
-}
-
-#[inline]
-fn fill_rect_plane(
-    keep_mask: &mut [f32],
-    fill_buf: &mut [f32],
-    base: usize,
-    w: usize,
-    (x0, y0, x1_r, y1_r): OcclusionRect,
-    fill_val: f32,
-) {
-    for py in y0..y1_r {
-        let (start, end) = (base + py * w + x0, base + py * w + x1_r);
-        keep_mask[start..end].fill(0.0);
-        fill_buf[start..end].fill(fill_val);
-    }
+crate::short_fns! {
+    #[inline] fn box_to_padded_rect(fb: &FrameBox, wf: f32, hf: f32, pad: f32) -> Option<OcclusionRect> => { let x0 = (((fb.cx - fb.w * 0.5) * wf).floor() - pad).max(0.0) as usize; let y0 = (((fb.cy - fb.h * 0.5) * hf).floor() - pad).max(0.0) as usize; let x1_r = (((fb.cx + fb.w * 0.5) * wf).ceil() + pad).clamp(0.0, wf) as usize; let y1_r = (((fb.cy + fb.h * 0.5) * hf).ceil() + pad).clamp(0.0, hf) as usize; (x1_r > x0 && y1_r > y0).then_some((x0, y0, x1_r, y1_r)) };
+    #[inline] fn box_is_finite(fb: &FrameBox) -> bool => fb.cx.is_finite() && fb.cy.is_finite() && fb.w.is_finite() && fb.h.is_finite();
+    #[inline] fn fill_rect_plane( keep_mask: &mut [f32], fill_buf: &mut [f32], base: usize, w: usize, (x0, y0, x1_r, y1_r): OcclusionRect, fill_val: f32, ) => { for py in y0..y1_r { let (start, end) = (base + py * w + x0, base + py * w + x1_r); keep_mask[start..end].fill(0.0); fill_buf[start..end].fill(fill_val); } };
 }
 
 /// Convert a normalized [`FrameBox`] (`cx, cy, w, h in [0, 1]`) into a padded spatial grid

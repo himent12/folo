@@ -49,74 +49,33 @@ pub(super) enum BestWeights {
     DiskFile { path: PathBuf, is_staging: bool },
 }
 
-pub(super) enum WorldLoader {
-    Pixel(Box<SequenceLoader>),
-    Latent(Box<LatentSequenceLoader>),
+crate::pub_enums! {
+    pub(super) enum WorldLoader { Pixel(Box<SequenceLoader>), Latent(Box<LatentSequenceLoader>), }
 }
 
 impl WorldLoader {
-    fn batches_per_epoch(&self) -> usize {
-        match self {
-            Self::Pixel(l) => l.batches_per_epoch(),
-            Self::Latent(l) => l.batches_per_epoch(),
-        }
-    }
-
-    fn box_classes(&self) -> Option<&[String]> {
-        match self {
-            Self::Pixel(l) => l.box_classes(),
-            Self::Latent(l) => l.box_classes(),
-        }
+    crate::short_fns! {
+        fn batches_per_epoch(&self) -> usize => { match self { Self::Pixel(l) => l.batches_per_epoch(), Self::Latent(l) => l.batches_per_epoch(), } };
+        fn box_classes(&self) -> Option<&[String]> => { match self { Self::Pixel(l) => l.box_classes(), Self::Latent(l) => l.box_classes(), } };
     }
 }
 
-pub(super) enum TrainDataSource {
-    World {
-        loader: WorldLoader,
-        loader_prefix_offset: usize,
-        has_rewards: bool,
-        has_dones: bool,
-        val_ds: Option<Arc<dyn WorldDataset>>,
-        val_boxes: Option<WorldBoxSidecar>,
-    },
-    Vision {
-        loader: DataLoader,
-        val_loader: Option<DataLoader>,
-    },
+crate::pub_enums! {
+    pub(super) enum TrainDataSource {
+        World { loader: WorldLoader, loader_prefix_offset: usize, has_rewards: bool, has_dones: bool, val_ds: Option<Arc<dyn WorldDataset>>, val_boxes: Option<WorldBoxSidecar>, },
+        Vision { loader: DataLoader, val_loader: Option<DataLoader>, },
+    }
 }
 
 impl TrainDataSource {
-    pub(super) fn batches_per_epoch(&self) -> usize {
-        match self {
-            Self::World { loader, .. } => loader.batches_per_epoch(),
-            Self::Vision { loader, .. } => loader.batches_per_epoch(),
-        }
-    }
-
-    pub(super) fn world_box_classes(&self) -> Option<&[String]> {
-        match self {
-            Self::World { loader, .. } => loader.box_classes(),
-            Self::Vision { .. } => None,
-        }
-    }
-
-    pub(super) fn world_val_box_classes(&self) -> Option<&[String]> {
-        match self {
-            Self::World { val_boxes, .. } => val_boxes.as_ref().map(|v| v.classes.as_slice()),
-            Self::Vision { .. } => None,
-        }
+    crate::short_fns! {
+        pub(super) fn batches_per_epoch(&self) -> usize => { match self { Self::World { loader, .. } => loader.batches_per_epoch(), Self::Vision { loader, .. } => loader.batches_per_epoch(), } };
+        pub(super) fn world_box_classes(&self) -> Option<&[String]> => { match self { Self::World { loader, .. } => loader.box_classes(), Self::Vision { .. } => None, } };
+        pub(super) fn world_val_box_classes(&self) -> Option<&[String]> => { match self { Self::World { val_boxes, .. } => val_boxes.as_ref().map(|v| v.classes.as_slice()), Self::Vision { .. } => None, } };
     }
 }
 
-fn check_pixel_rgb_model(mcfg: &OmniModelConfig, caller: &str) -> Result<()> {
-    ensure_omni!(
-        !mcfg.latent_space && mcfg.latent_channels == 3,
-        "{caller} trains pixel-space RGB models only (got latent_space={}, latent_channels={})",
-        mcfg.latent_space,
-        mcfg.latent_channels
-    );
-    Ok(())
-}
+crate::short_fns!(fn check_pixel_rgb_model(mcfg: &OmniModelConfig, caller: &str) -> Result<()> => { ensure_omni!( !mcfg.latent_space && mcfg.latent_channels == 3, "{caller} trains pixel-space RGB models only (got latent_space={}, latent_channels={})", mcfg.latent_space, mcfg.latent_channels ); Ok(()) };);
 
 pub(super) fn validate_world_actions(
     mcfg: &OmniModelConfig,
@@ -168,12 +127,9 @@ pub(super) fn validate_val_boxes(
     Ok(Some(val_sidecar))
 }
 
-/// Both loaders must use the same Self-Forcing prefix and episode repeat counts.
-pub(super) struct WorldWindows {
-    pub prefix: usize,
-    pub context_len: usize,
-    pub terminal_oversample: usize,
-    pub rare_class_oversample: usize,
+crate::pub_structs! {
+    /// Both loaders must use the same Self-Forcing prefix and episode repeat counts.
+    pub(super) struct WorldWindows { pub prefix: usize, pub context_len: usize, pub terminal_oversample: usize, pub rare_class_oversample: usize, }
 }
 
 impl WorldWindows {
@@ -203,39 +159,21 @@ impl WorldWindows {
     }
 }
 
-/// Deterministic multi-task trainer for [`FoloOmniModel`] supporting pixel-space and latent-space
-/// `Joint`, `VisionOnly`, and `WorldSelfSupervised` training modes.
-pub struct OmniTrainer {
-    pub(super) cfg: OmniTrainConfig,
-    pub(super) meta: OmniWeightsMeta,
-    pub(super) model: FoloOmniModel,
-    pub(super) ema: Option<ModelEma<FoloOmniModel>>,
-    pub(super) vae: Option<WorldVae>,
-    pub(super) optimizer: Box<dyn Optimizer>,
-    pub(super) schedule: LrSchedule,
-    pub(super) acc: GradAccumulator,
-    pub(super) scaler: Option<GradScaler>,
-    pub(self) objective: OmniObjective,
-    pub(super) source: TrainDataSource,
-    pub(super) aux_vision: Option<AuxVisionState>,
-    pub(super) pending_aux_resume: Option<AuxVisionResumeState>,
-    pub(super) vision_teacher: Option<FrozenVisionTeacher>,
-    pub(super) pending_teacher_resume: bool,
-    pub(super) pending_teacher_fingerprint: Option<u64>,
-    pub(super) teacher_pseudo_boxes_generated: u64,
-    pub(super) self_forcing_replacements: u64,
-    pub(super) task_balance: TaskBalanceState,
-    pub(super) run_dir: Option<PathBuf>,
-    pub(super) rng: RngState,
-    pub(super) start_epoch: u32,
-    pub(super) best: BestState,
-    pub(super) best_from_val: bool,
-    pub(super) best_val_psnr: Option<f32>,
-    pub(super) best_val_det_loss: Option<f32>,
-    pub(super) best_val_map50: Option<f32>,
-    pub(super) best_step: Option<u64>,
-    pub(super) best_hash: Option<String>,
-    pub(super) best_weights: BestWeights,
+crate::pub_structs! {
+    #[doc = "Deterministic multi-task trainer for [`FoloOmniModel`] supporting pixel-space and latent-space\n`Joint`, `VisionOnly`, and `WorldSelfSupervised` training modes."]
+    pub struct OmniTrainer {
+        pub(super) cfg: OmniTrainConfig, pub(super) meta: OmniWeightsMeta, pub(super) model: FoloOmniModel,
+        pub(super) ema: Option<ModelEma<FoloOmniModel>>, pub(super) vae: Option<WorldVae>, pub(super) optimizer: Box<dyn Optimizer>,
+        pub(super) schedule: LrSchedule, pub(super) acc: GradAccumulator, pub(super) scaler: Option<GradScaler>,
+        pub(self) objective: OmniObjective, pub(super) source: TrainDataSource, pub(super) aux_vision: Option<AuxVisionState>,
+        pub(super) pending_aux_resume: Option<AuxVisionResumeState>, pub(super) vision_teacher: Option<FrozenVisionTeacher>,
+        pub(super) pending_teacher_resume: bool, pub(super) pending_teacher_fingerprint: Option<u64>,
+        pub(super) teacher_pseudo_boxes_generated: u64, pub(super) self_forcing_replacements: u64, pub(super) task_balance: TaskBalanceState,
+        pub(super) run_dir: Option<PathBuf>, pub(super) rng: RngState, pub(super) start_epoch: u32, pub(super) best: BestState,
+        pub(super) best_from_val: bool, pub(super) best_val_psnr: Option<f32>, pub(super) best_val_det_loss: Option<f32>,
+        pub(super) best_val_map50: Option<f32>, pub(super) best_step: Option<u64>, pub(super) best_hash: Option<String>,
+        pub(super) best_weights: BestWeights,
+    }
 }
 
 impl OmniTrainer {
@@ -373,27 +311,7 @@ impl OmniTrainer {
         )
     }
 
-    /// Attach an auxiliary static-image [`Dataset`] for interleaved Vision + World co-training.
-    pub fn with_aux_vision_dataset(
-        mut self,
-        ds: Arc<dyn Dataset>,
-        augment: Option<AugmentConfig>,
-    ) -> Result<Self> {
-        let mut state = AuxVisionState::new(
-            ds,
-            augment,
-            self.model.config(),
-            &self.cfg,
-            self.source.world_box_classes(),
-        )?;
-        if let Some(resume_state) = self.pending_aux_resume.take()
-            && resume_state.used_aux_vision
-        {
-            state.restore(resume_state)?;
-        }
-        self.aux_vision = Some(state);
-        Ok(self)
-    }
+    crate::short_fns!(pub fn with_aux_vision_dataset( mut self, ds: Arc<dyn Dataset>, augment: Option<AugmentConfig>, ) -> Result<Self> => { let mut state = AuxVisionState::new( ds, augment, self.model.config(), &self.cfg, self.source.world_box_classes(), )?; if let Some(resume_state) = self.pending_aux_resume.take() && resume_state.used_aux_vision { state.restore(resume_state)?; } self.aux_vision = Some(state); Ok(self) } => "Attach an auxiliary static-image [`Dataset`] for interleaved Vision + World co-training.";);
 
     /// Attach a strictly frozen [`FrozenVisionTeacher`] (`FoloV2Model`) for zero-manual-label
     /// pseudo-labeling during pixel-space `Joint` world training (supports both box-free and
@@ -466,9 +384,7 @@ impl OmniTrainer {
         Ok(self)
     }
 
-    pub(super) fn aux_vision_resume_state(&self) -> Option<AuxVisionResumeState> {
-        self.aux_vision.as_ref().map(AuxVisionState::resume_state).or(self.pending_aux_resume)
-    }
+    crate::short_fns!(pub(super) fn aux_vision_resume_state(&self) -> Option<AuxVisionResumeState> => self.aux_vision.as_ref().map(AuxVisionState::resume_state).or(self.pending_aux_resume););
 
     pub(super) fn finish_construct(
         mut model: FoloOmniModel,
@@ -559,8 +475,5 @@ impl OmniTrainer {
         fn task_balance_det_scale(&self) -> f32 => if self.cfg.adaptive_task_balance { self.task_balance.det_scale } else { 1.0 } => "Active adaptive detection loss weight multiplier (`1.0` when disabled; clamped to `[0.5, 2.5]`).";
     }
 
-    /// Consume the trainer and return the live training model.
-    pub fn into_model(self) -> FoloOmniModel {
-        self.model
-    }
+    crate::short_fns!(pub fn into_model(self) -> FoloOmniModel => self.model => "Consume the trainer and return the live training model.";);
 }

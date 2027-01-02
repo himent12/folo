@@ -23,14 +23,12 @@ use super::BatchedOmniRolloutEngine;
 use super::state::{BatchedOmniStep, BatchedPriorMode};
 use super::step::StepOverride;
 
-/// Single-use result of encoding an intermediate imagination state. Keep only
-/// the dynamics inputs and exact P3 across actor sampling, never the pyramid.
-pub(crate) struct ImaginationPrior {
-    pub(super) engine_id: u64,
-    pub(super) prior: Result<PreparedObjectPrior>,
-    pub(super) next_n3: Option<Tensor>,
-    pub(super) tag: PreparedPriorTag,
-    pub(super) prev: Option<(folo_core::TensorId, u64)>,
+crate::pub_structs! {
+    #[doc = "Single-use result of encoding an intermediate imagination state. Keep only\nthe dynamics inputs and exact P3 across actor sampling, never the pyramid."]
+    pub(crate) struct ImaginationPrior {
+        pub(super) engine_id: u64, pub(super) prior: Result<PreparedObjectPrior>, pub(super) next_n3: Option<Tensor>,
+        pub(super) tag: PreparedPriorTag, pub(super) prev: Option<(folo_core::TensorId, u64)>,
+    }
 }
 
 impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
@@ -178,15 +176,7 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
         OmniRlFeatures::new(outs.pop().ok_or_else(|| OmniError::Invalid("missing policy features".into()))?)
     }
 
-    pub(crate) fn step_imagination(
-        &mut self,
-        actions: &[Action],
-        cfg: &SampleConfig,
-        emit_future: bool,
-        prior: Option<ImaginationPrior>,
-    ) -> Result<BatchedOmniStep> {
-        self.step_batch_inner(actions, cfg, false, emit_future, prior.map(StepOverride::Perception))
-    }
+    crate::short_fns!(pub(crate) fn step_imagination( &mut self, actions: &[Action], cfg: &SampleConfig, emit_future: bool, prior: Option<ImaginationPrior>, ) -> Result<BatchedOmniStep> => self.step_batch_inner(actions, cfg, false, emit_future, prior.map(StepOverride::Perception)););
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -229,9 +219,7 @@ mod tests {
         BatchedOmniRolloutEngine::new(model, SampleConfig::new(OdeSolver::Euler, 1), batch, 13).unwrap()
     }
 
-    fn gpu_dtypes(ctx: &folo_gpu::GpuContext) -> impl Iterator<Item = DType> {
-        [DType::F32].into_iter().chain(ctx.caps().shader_f16.then_some(DType::F16))
-    }
+    crate::short_fns!(fn gpu_dtypes(ctx: &folo_gpu::GpuContext) -> impl Iterator<Item = DType> => [DType::F32].into_iter().chain(ctx.caps().shader_f16.then_some(DType::F16)););
 
     /// The CPU form is covered next to the dynamics step.
     #[test]

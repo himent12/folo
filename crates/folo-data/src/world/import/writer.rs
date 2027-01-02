@@ -49,16 +49,7 @@ pub(crate) fn validate_episode_ids(episodes: &[StagedEpisode]) -> Result<()> {
     Ok(())
 }
 
-/// Sanitizes an arbitrary string into a safe single-segment episode identifier.
-pub(crate) fn sanitize_episode_id(raw: &str, fallback_idx: usize) -> String {
-    let cleaned: String = raw
-        .trim()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
-        .collect();
-    let trimmed = cleaned.trim_matches('.');
-    if trimmed.is_empty() { format!("ep_{fallback_idx:06}") } else { trimmed.to_string() }
-}
+crate::short_fns!(pub(crate) fn sanitize_episode_id(raw: &str, fallback_idx: usize) -> String => { let cleaned: String = raw .trim() .chars() .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' }) .collect(); let trimmed = cleaned.trim_matches('.'); if trimmed.is_empty() { format!("ep_{fallback_idx:06}") } else { trimmed.to_string() } } => "Sanitizes an arbitrary string into a safe single-segment episode identifier.";);
 
 fn load_and_encode_episode_frames(
     ep: &StagedEpisode,

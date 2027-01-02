@@ -27,32 +27,17 @@ pub const RESIZE_WEIGHT_BITS: u32 = 11;
 const BITS: u32 = RESIZE_WEIGHT_BITS;
 const ONE: u32 = 1 << BITS;
 
-/// How one axis of a resize samples its (prefiltered) source.
-#[derive(Clone, Copy)]
-struct Axis {
-    scale: f64,
-    last: u32,
+crate::pub_structs! {
+    /// How one axis of a resize samples its (prefiltered) source.
+    #[derive(Clone, Copy)]
+    struct Axis { scale: f64, last: u32, }
 }
 
 impl Axis {
-    /// `dst` outputs over `src` inputs that cover `extent` real pixels: fewer than `src` after a box prefilter whose
-    /// last cell is partial.
-    #[inline]
-    fn new(dst: u32, src: u32, extent: f64) -> Self {
-        Axis { scale: extent / dst as f64, last: src - 1 }
-    }
-
-    /// The first source index of output `d` and the weight of the next one, which is 0 at the last index.
-    #[inline]
-    fn tap(self, d: usize) -> (u32, u32) {
-        let s = ((d as f64 + 0.5) * self.scale - 0.5).clamp(0.0, self.last as f64);
-        let i0 = s.floor() as u32;
-        (i0, (((s - i0 as f64) * ONE as f64).round() as u32).min(ONE))
-    }
-
-    #[inline]
-    fn next(self, i0: u32) -> u32 {
-        (i0 + 1).min(self.last)
+    crate::short_fns! {
+        #[inline] fn new(dst: u32, src: u32, extent: f64) -> Self => { Axis { scale: extent / dst as f64, last: src - 1 } } => "`dst` outputs over `src` inputs that cover `extent` real pixels: fewer than `src` after a box prefilter whose\nlast cell is partial.";
+        #[inline] fn tap(self, d: usize) -> (u32, u32) => { let s = ((d as f64 + 0.5) * self.scale - 0.5).clamp(0.0, self.last as f64); let i0 = s.floor() as u32; (i0, (((s - i0 as f64) * ONE as f64).round() as u32).min(ONE)) } => "The first source index of output `d` and the weight of the next one, which is 0 at the last index.";
+        #[inline] fn next(self, i0: u32) -> u32 => (i0 + 1).min(self.last);
     }
 }
 
@@ -79,15 +64,7 @@ crate::data_structs! {
     }
 }
 
-fn prefilter_grid(src_w: u32, src_h: u32, width: u32, height: u32) -> (u32, u32, u32, u32, f64, f64) {
-    let fx = (src_w / width).max(1);
-    let fy = (src_h / height).max(1);
-    if fx >= 2 || fy >= 2 {
-        (fx, fy, src_w.div_ceil(fx), src_h.div_ceil(fy), src_w as f64 / fx as f64, src_h as f64 / fy as f64)
-    } else {
-        (fx, fy, src_w, src_h, src_w as f64, src_h as f64)
-    }
-}
+crate::short_fns!(fn prefilter_grid(src_w: u32, src_h: u32, width: u32, height: u32) -> (u32, u32, u32, u32, f64, f64) => { let fx = (src_w / width).max(1); let fy = (src_h / height).max(1); if fx >= 2 || fy >= 2 { (fx, fy, src_w.div_ceil(fx), src_h.div_ceil(fy), src_w as f64 / fx as f64, src_h as f64 / fy as f64) } else { (fx, fy, src_w, src_h, src_w as f64, src_h as f64) } };);
 
 /// The [`ResizePlan`] of a `src_w x src_h` → `width x height` resize.
 ///
@@ -140,36 +117,26 @@ pub fn resize_into(src: &Image, dst: &mut [u8], dst_stride: usize, x_offset: usi
     });
 }
 
-/// The columns that every row of a bilinear resize shares, and where its rows lie.
-struct RowPlan {
-    columns: Columns,
-    rows: Axis,
+crate::pub_structs! {
+    /// The columns that every row of a bilinear resize shares, and where its rows lie.
+    struct RowPlan { columns: Columns, rows: Axis, }
 }
 
-enum RowOp {
-    Copy,
-    Box(BoxFilter),
-    Bilinear(RowPlan),
+crate::pub_enums! {
+    enum RowOp { Copy, Box(BoxFilter), Bilinear(RowPlan), }
 }
 
-/// Produces rows in any order. For exact integer scales the box filter is the whole resize, so only the
-/// requested rows need reducing. A bilinear plan may reuse prefiltered rows across outputs.
-pub(crate) struct RowResizer<'a> {
-    src: &'a Image,
-    /// Materialised only for bilinear sampling after a prefilter or the wide-sum fallback.
-    filtered: Option<Image>,
-    op: RowOp,
-    width: usize,
-}
-
-/// Reused across a band of rows.
-pub(crate) struct RowScratch {
-    /// Vertical box sums.
-    sums: ScratchU32,
-    /// Source rows resampled along x.
-    pair: RowPair,
-    /// Checked out only when converting a box-filtered row to planar or packed pixels.
-    rgb: ScratchU8,
+crate::pub_structs! {
+    #[doc = "Produces rows in any order. For exact integer scales the box filter is the whole resize, so only the\nrequested rows need reducing. A bilinear plan may reuse prefiltered rows across outputs."]
+    pub(crate) struct RowResizer<'a> {
+        src: &'a Image, filtered: Option<Image> => "Materialised only for bilinear sampling after a prefilter or the wide-sum fallback.",
+        op: RowOp, width: usize,
+    }
+    /// Reused across a band of rows.
+    pub(crate) struct RowScratch {
+        sums: ScratchU32 => "Vertical box sums.", pair: RowPair => "Source rows resampled along x.",
+        rgb: ScratchU8 => "Checked out only when converting a box-filtered row to planar or packed pixels.",
+    }
 }
 
 impl<'a> RowResizer<'a> {
@@ -200,36 +167,11 @@ impl<'a> RowResizer<'a> {
         RowResizer { src, filtered, op: RowOp::Bilinear(plan), width: width as usize }
     }
 
-    #[inline]
-    fn src_img(&self) -> &Image {
-        self.filtered.as_ref().unwrap_or(self.src)
-    }
-
-    #[inline]
-    fn src_row(&self, y: usize) -> &[u8] {
-        let stride = self.width * 3;
-        &self.src_img().data[y * stride..(y + 1) * stride]
-    }
-
-    /// Returns a non-bilinear row for format conversion.
-    #[inline]
-    fn rgb_row<'b>(&'b self, y: usize, scratch: &'b mut RowScratch) -> &'b [u8] {
-        if let RowOp::Box(filter) = self.op {
-            let row = scratch.rgb.ensure(self.width * 3);
-            filter.row(self.src, y, row, &mut scratch.sums);
-            row
-        } else {
-            self.src_row(y)
-        }
-    }
-
-    /// Checks out reusable vertical scratch for a band of rows.
-    pub(crate) fn band_scratch(&self) -> RowScratch {
-        let sums = match self.op {
-            RowOp::Box(_) => scratch_u32(self.src.stride()),
-            RowOp::Copy | RowOp::Bilinear(_) => ScratchU32::empty(),
-        };
-        RowScratch { sums, pair: RowPair::new(), rgb: ScratchU8::empty() }
+    crate::short_fns! {
+        #[inline] fn src_img(&self) -> &Image => self.filtered.as_ref().unwrap_or(self.src);
+        #[inline] fn src_row(&self, y: usize) -> &[u8] => { let stride = self.width * 3; &self.src_img().data[y * stride..(y + 1) * stride] };
+        #[inline] fn rgb_row<'b>(&'b self, y: usize, scratch: &'b mut RowScratch) -> &'b [u8] => { if let RowOp::Box(filter) = self.op { let row = scratch.rgb.ensure(self.width * 3); filter.row(self.src, y, row, &mut scratch.sums); row } else { self.src_row(y) } } => "Returns a non-bilinear row for format conversion.";
+        pub(crate) fn band_scratch(&self) -> RowScratch => { let sums = match self.op { RowOp::Box(_) => scratch_u32(self.src.stride()), RowOp::Copy | RowOp::Bilinear(_) => ScratchU32::empty(), }; RowScratch { sums, pair: RowPair::new(), rgb: ScratchU8::empty() } } => "Checks out reusable vertical scratch for a band of rows.";
     }
 
     /// The two source rows of destination row `y`, resampled along x, and the weight of the second.
@@ -263,34 +205,9 @@ impl<'a> RowResizer<'a> {
         blend_to_rgb(top, bot, wy, out);
     }
 
-    /// Writes destination row `y` straight into planar `u8` (`r`, `g`, `b` of length `width`).
-    #[inline]
-    pub(crate) fn row_planar_u8(
-        &self,
-        y: usize,
-        r: &mut [u8],
-        g: &mut [u8],
-        b: &mut [u8],
-        scratch: &mut RowScratch,
-    ) {
-        let RowOp::Bilinear(plan) = &self.op else {
-            rgb_to_planar_u8(self.rgb_row(y, scratch), r, g, b, false);
-            return;
-        };
-        let (top, bot, wy) = self.rows(y, plan, scratch);
-        blend_to_planar_u8(top, bot, wy, r, g, b);
-    }
-
-    /// Exact integer reductions need no intermediate row for either inference layout.
-    #[cfg(target_arch = "x86_64")]
-    #[inline]
-    fn inference_box(&self, y: usize, out: Output<'_>) -> bool {
-        let RowOp::Box(BoxFilter { fx, fy }) = self.op else { return false };
-        if fx != fy || !matches!(fx, 2 | 3) {
-            return false;
-        }
-        let band = self.src.stride() * fy;
-        try_reduce(&self.src.data[y * band..][..band], fx, out)
+    crate::short_fns! {
+        #[inline] pub(crate) fn row_planar_u8( &self, y: usize, r: &mut [u8], g: &mut [u8], b: &mut [u8], scratch: &mut RowScratch, ) => { let RowOp::Bilinear(plan) = &self.op else { rgb_to_planar_u8(self.rgb_row(y, scratch), r, g, b, false); return; }; let (top, bot, wy) = self.rows(y, plan, scratch); blend_to_planar_u8(top, bot, wy, r, g, b); } => "Writes destination row `y` straight into planar `u8` (`r`, `g`, `b` of length `width`).";
+        #[cfg(target_arch = "x86_64")] #[inline] fn inference_box(&self, y: usize, out: Output<'_>) -> bool => { let RowOp::Box(BoxFilter { fx, fy }) = self.op else { return false }; if fx != fy || !matches!(fx, 2 | 3) { return false; } let band = self.src.stride() * fy; try_reduce(&self.src.data[y * band..][..band], fx, out) } => "Exact integer reductions need no intermediate row for either inference layout.";
     }
 
     /// Writes destination row `y` straight into planar `f32` (`v as f32 * scale`).
@@ -316,56 +233,19 @@ impl<'a> RowResizer<'a> {
         blend_to_planar_f32(top, bot, wy, Scale::Mul(scale), r, g, b);
     }
 
-    /// Writes destination row `y` straight into planar `f32` (`v as f32 / 255.0`).
-    #[inline]
-    pub(crate) fn row_planar_f32_div255(
-        &self,
-        y: usize,
-        r: &mut [f32],
-        g: &mut [f32],
-        b: &mut [f32],
-        scratch: &mut RowScratch,
-    ) {
-        let RowOp::Bilinear(plan) = &self.op else {
-            rgb_to_planar_f32_div255(self.rgb_row(y, scratch), r, g, b, false);
-            return;
-        };
-        let (top, bot, wy) = self.rows(y, plan, scratch);
-        blend_to_planar_f32(top, bot, wy, Scale::Div255, r, g, b);
-    }
-
-    /// Writes destination row `y` straight into packed `[R, G, B, 0]` `u32` words.
-    #[inline]
-    pub(crate) fn row_rgb0_u32(&self, y: usize, dst: &mut [u32], scratch: &mut RowScratch) {
-        let RowOp::Bilinear(plan) = &self.op else {
-            #[cfg(target_arch = "x86_64")]
-            if self.inference_box(y, Output::Rgb0(dst)) {
-                return;
-            }
-            rgb_to_rgb0_u32(self.rgb_row(y, scratch), dst);
-            return;
-        };
-        let (top, bot, wy) = self.rows(y, plan, scratch);
-        blend_to_rgb0_u32(top, bot, wy, dst);
+    crate::short_fns! {
+        #[inline] pub(crate) fn row_planar_f32_div255( &self, y: usize, r: &mut [f32], g: &mut [f32], b: &mut [f32], scratch: &mut RowScratch, ) => { let RowOp::Bilinear(plan) = &self.op else { rgb_to_planar_f32_div255(self.rgb_row(y, scratch), r, g, b, false); return; }; let (top, bot, wy) = self.rows(y, plan, scratch); blend_to_planar_f32(top, bot, wy, Scale::Div255, r, g, b); } => "Writes destination row `y` straight into planar `f32` (`v as f32 / 255.0`).";
+        #[inline] pub(crate) fn row_rgb0_u32(&self, y: usize, dst: &mut [u32], scratch: &mut RowScratch) => { let RowOp::Bilinear(plan) = &self.op else { #[cfg(target_arch = "x86_64")] if self.inference_box(y, Output::Rgb0(dst)) { return; } rgb_to_rgb0_u32(self.rgb_row(y, scratch), dst); return; }; let (top, bot, wy) = self.rows(y, plan, scratch); blend_to_rgb0_u32(top, bot, wy, dst); } => "Writes destination row `y` straight into packed `[R, G, B, 0]` `u32` words.";
     }
 }
 
 impl Drop for RowResizer<'_> {
-    fn drop(&mut self) {
-        if let Some(img) = self.filtered.take() {
-            crate::buffers::recycle_box(img.data);
-        }
-    }
+    crate::short_fns!(fn drop(&mut self) => { if let Some(img) = self.filtered.take() { crate::buffers::recycle_box(img.data); } };);
 }
 
-/// Averages `fx x fy` blocks into a caller-returned buffer (`buffers::scratch`).
-fn box_downsample(src: &Image, fx: u32, fy: u32) -> Image {
-    box_downsample_alloc(src, fx, fy, crate::buffers::scratch)
-}
-
-/// Averages `fx x fy` blocks into a temporary buffer checked out via `buffers::scratch_box` (reused in TLS).
-fn box_downsample_pooled(src: &Image, fx: u32, fy: u32) -> Image {
-    box_downsample_alloc(src, fx, fy, crate::buffers::scratch_box)
+crate::short_fns! {
+    fn box_downsample(src: &Image, fx: u32, fy: u32) -> Image => box_downsample_alloc(src, fx, fy, crate::buffers::scratch) => "Averages `fx x fy` blocks into a caller-returned buffer (`buffers::scratch`).";
+    fn box_downsample_pooled(src: &Image, fx: u32, fy: u32) -> Image => box_downsample_alloc(src, fx, fy, crate::buffers::scratch_box) => "Averages `fx x fy` blocks into a temporary buffer checked out via `buffers::scratch_box` (reused in TLS).";
 }
 
 /// Averages `fx x fy` blocks. The last block in each direction may be partial; it averages what is there.
@@ -391,18 +271,14 @@ fn box_downsample_alloc(src: &Image, fx: u32, fy: u32, alloc: fn(usize) -> Vec<u
     Image { width: ow, height: oh, data: out }
 }
 
-/// A box filter whose block sums and rounding fit in `u32`.
-#[derive(Clone, Copy)]
-struct BoxFilter {
-    fx: usize,
-    fy: usize,
+crate::pub_structs! {
+    /// A box filter whose block sums and rounding fit in `u32`.
+    #[derive(Clone, Copy)]
+    struct BoxFilter { fx: usize, fy: usize, }
 }
 
 impl BoxFilter {
-    fn new(fx: u32, fy: u32) -> Option<Self> {
-        (fx as u64 * fy as u64 <= u32::MAX as u64 / 2 / 255)
-            .then_some(Self { fx: fx as usize, fy: fy as usize })
-    }
+    crate::short_fns!(fn new(fx: u32, fy: u32) -> Option<Self> => (fx as u64 * fy as u64 <= u32::MAX as u64 / 2 / 255) .then_some(Self { fx: fx as usize, fy: fy as usize }););
 
     fn row(self, src: &Image, oy: usize, row: &mut [u8], col: &mut [u32]) {
         let Self { fx, fy } = self;
@@ -464,28 +340,18 @@ fn reduce_boxes(body: &[u32], row: &mut [u8], fx: usize, ny: usize) {
     }
 }
 
-/// `(x + n / 2) / n` for the block sums of [`box_downsample`] (`x <= 255 n`), exactly, as
-/// `((x + n / 2) · m) >> 40` with `m = ceil(2^40 / n)`. With `q = x + n / 2 < 256 n`, the product over `2^40` is
-/// `q / n + q·e / 2^40` for some `0 <= e < 1`, and the error `q / 2^40 < 256 n / 2^40` stays below `1 / n` (the
-/// smallest gap from a non-integer `q / n` to the next integer) while `n <= 2^16`. Larger `n` divide.
-#[derive(Clone, Copy)]
-struct RoundDiv {
-    n: u32,
-    m: u64,
+crate::pub_structs! {
+    #[doc = "`(x + n / 2) / n` for the block sums of [`box_downsample`] (`x <= 255 n`), exactly, as\n`((x + n / 2) · m) >> 40` with `m = ceil(2^40 / n)`. With `q = x + n / 2 < 256 n`, the product over `2^40` is\n`q / n + q·e / 2^40` for some `0 <= e < 1`, and the error `q / 2^40 < 256 n / 2^40` stays below `1 / n` (the\nsmallest gap from a non-integer `q / n` to the next integer) while `n <= 2^16`. Larger `n` divide."]
+    #[derive(Clone, Copy)]
+    struct RoundDiv { n: u32, m: u64, }
 }
 
 impl RoundDiv {
     const SHIFT: u32 = 40;
 
-    fn new(n: u32) -> Self {
-        debug_assert!(n > 0);
-        RoundDiv { n, m: (1u64 << Self::SHIFT).div_ceil(n as u64) }
-    }
-
-    #[inline]
-    fn div(self, x: u32) -> u32 {
-        let q = x as u64 + (self.n / 2) as u64;
-        if self.n <= 1 << 16 { ((q * self.m) >> Self::SHIFT) as u32 } else { (q / self.n as u64) as u32 }
+    crate::short_fns! {
+        fn new(n: u32) -> Self => { debug_assert!(n > 0); RoundDiv { n, m: (1u64 << Self::SHIFT).div_ceil(n as u64) } };
+        #[inline] fn div(self, x: u32) -> u32 => { let q = x as u64 + (self.n / 2) as u64; if self.n <= 1 << 16 { ((q * self.m) >> Self::SHIFT) as u32 } else { (q / self.n as u64) as u32 } };
     }
 }
 
@@ -532,9 +398,7 @@ fn box_downsample_wide(src: &Image, fx: u32, fy: u32, alloc: fn(usize) -> Vec<u8
 mod tests {
     use super::*;
 
-    fn pattern(w: u32, h: u32, shift: u32) -> Image {
-        crate::test_util::pattern_img(w, h, |i| (i.wrapping_mul(2654435761) >> shift) as u8)
-    }
+    crate::short_fns!(fn pattern(w: u32, h: u32, shift: u32) -> Image => crate::test_util::pattern_img(w, h, |i| (i.wrapping_mul(2654435761) >> shift) as u8););
 
     #[test]
     fn resize_basics_upscale_downscale_and_parallel() {

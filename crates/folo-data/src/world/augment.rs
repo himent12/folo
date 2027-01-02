@@ -29,14 +29,7 @@ crate::data_enums! {
     }
 }
 
-/// Computes scaled size `[rw, rh]` and top-left crop origin `[ox, oy]` for [`ResizeMode::CenterCrop`].
-#[inline]
-pub(crate) fn center_crop_geom([ow, oh]: [u32; 2], [tw, th]: [u32; 2]) -> ([u32; 2], [u32; 2]) {
-    let scale = (tw as f64 / ow as f64).max(th as f64 / oh as f64);
-    let rw = ((ow as f64 * scale).round() as u32).max(tw);
-    let rh = ((oh as f64 * scale).round() as u32).max(th);
-    ([rw, rh], [(rw - tw) / 2, (rh - th) / 2])
-}
+crate::short_fns!(#[inline] pub(crate) fn center_crop_geom([ow, oh]: [u32; 2], [tw, th]: [u32; 2]) -> ([u32; 2], [u32; 2]) => { let scale = (tw as f64 / ow as f64).max(th as f64 / oh as f64); let rw = ((ow as f64 * scale).round() as u32).max(tw); let rh = ((oh as f64 * scale).round() as u32).max(th); ([rw, rh], [(rw - tw) / 2, (rh - th) / 2]) } => "Computes scaled size `[rw, rh]` and top-left crop origin `[ox, oy]` for [`ResizeMode::CenterCrop`].";);
 
 /// Resizes `img` to `[target_w, target_h]` according to `mode`.
 pub fn resize_frame(img: &Image, size: [u32; 2], mode: ResizeMode) -> Image {
@@ -85,39 +78,10 @@ crate::data_structs! {
 }
 
 impl SequenceAugmentConfig {
-    /// Non-destructive domain-generalization preset combining photometric, sensor, and mild crop/translate
-    /// augmentation without requiring an action-specific `flip_action_map`.
-    pub fn domain_generalization() -> Self {
-        Self {
-            hsv: [0.02, 0.25, 0.25],
-            flip_lr: 0.0,
-            flip_action_map: None,
-            brightness_contrast: [0.15, 0.20],
-            color_temp: 0.12,
-            gray_prob: 0.05,
-            blur_prob: 0.10,
-            noise_std: 0.02,
-            crop_scale: [0.85, 1.0],
-            translate_frac: 0.06,
-        }
-    }
-
-    /// True if any pixel-space (non-flip) augmentation is enabled.
-    pub fn has_pixel_augment(&self) -> bool {
-        self.hsv.iter().any(|&g| g > 0.0)
-            || self.brightness_contrast.iter().any(|&g| g > 0.0)
-            || self.color_temp > 0.0
-            || self.gray_prob > 0.0
-            || self.blur_prob > 0.0
-            || self.noise_std > 0.0
-            || self.crop_scale[0] < 1.0
-            || self.crop_scale[1] < 1.0
-            || self.translate_frac > 0.0
-    }
-
-    /// True if any augmentation (pixel-space or horizontal flip) is enabled.
-    pub fn is_active(&self) -> bool {
-        self.has_pixel_augment() || self.flip_lr > 0.0
+    crate::short_fns! {
+        pub fn domain_generalization() -> Self => { Self { hsv: [0.02, 0.25, 0.25], flip_lr: 0.0, flip_action_map: None, brightness_contrast: [0.15, 0.20], color_temp: 0.12, gray_prob: 0.05, blur_prob: 0.10, noise_std: 0.02, crop_scale: [0.85, 1.0], translate_frac: 0.06, } } => "Non-destructive domain-generalization preset combining photometric, sensor, and mild crop/translate\naugmentation without requiring an action-specific `flip_action_map`.";
+        pub fn has_pixel_augment(&self) -> bool => self.hsv.iter().any(|&g| g > 0.0) || self.brightness_contrast.iter().any(|&g| g > 0.0) || self.color_temp > 0.0 || self.gray_prob > 0.0 || self.blur_prob > 0.0 || self.noise_std > 0.0 || self.crop_scale[0] < 1.0 || self.crop_scale[1] < 1.0 || self.translate_frac > 0.0 => "True if any pixel-space (non-flip) augmentation is enabled.";
+        pub fn is_active(&self) -> bool => self.has_pixel_augment() || self.flip_lr > 0.0 => "True if any augmentation (pixel-space or horizontal flip) is enabled.";
     }
 
     /// Validates all scalar parameter ranges independent of an [`ActionSpace`].
@@ -187,12 +151,10 @@ impl SequenceAugmentConfig {
     }
 }
 
-/// Normalized window-consistent crop specification sampled once per window.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct CropSpec {
-    pub(crate) x0_frac: f32,
-    pub(crate) y0_frac: f32,
-    pub(crate) scale: f32,
+crate::pub_structs! {
+    /// Normalized window-consistent crop specification sampled once per window.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct CropSpec { pub(crate) x0_frac: f32, pub(crate) y0_frac: f32, pub(crate) scale: f32, }
 }
 
 /// Resolves a normalized [`CropSpec`] to exact integer pixel rect `[x0, y0, cw, ch]` and exact normalized
@@ -213,13 +175,7 @@ pub(crate) fn resolve_crop(crop: CropSpec, src_size: [u32; 2]) -> ([u32; 4], [f3
     ([x0, y0, cw, ch], norm)
 }
 
-/// Resolves a normalized translation `(tx_frac, ty_frac)` to integer pixel offsets `(dx_px, dy_px)`.
-#[inline]
-pub(crate) fn resolve_translate(tx_frac: f32, ty_frac: f32, target_size: [u32; 2]) -> (i32, i32) {
-    let dx = (tx_frac * target_size[0] as f32).round() as i32;
-    let dy = (ty_frac * target_size[1] as f32).round() as i32;
-    (dx, dy)
-}
+crate::short_fns!(#[inline] pub(crate) fn resolve_translate(tx_frac: f32, ty_frac: f32, target_size: [u32; 2]) -> (i32, i32) => { let dx = (tx_frac * target_size[0] as f32).round() as i32; let dy = (ty_frac * target_size[1] as f32).round() as i32; (dx, dy) } => "Resolves a normalized translation `(tx_frac, ty_frac)` to integer pixel offsets `(dx_px, dy_px)`.";);
 
 /// Crops an RGB24 buffer of `[ow, oh]` to pixel rect `[x0, y0, cw, ch]`.
 pub(crate) fn crop_rgb_slice(src: &[u8], src_size: [u32; 2], rect: [u32; 4]) -> Image {
@@ -286,38 +242,19 @@ pub(crate) fn translate_rgb_inplace(buf: &mut [u8], w: usize, h: usize, dx_px: i
     }
 }
 
-/// Applies a precomputed per-channel RGB `[u8; 256]` LUT in place to tightly packed RGB24 pixels.
-#[inline]
-pub(crate) fn apply_rgb_lut(buf: &mut [u8], lut: &[[u8; 256]; 3]) {
-    for px in buf.as_chunks_mut::<3>().0 {
-        px[0] = lut[0][px[0] as usize];
-        px[1] = lut[1][px[1] as usize];
-        px[2] = lut[2][px[2] as usize];
+crate::short_fns! {
+    #[inline] pub(crate) fn apply_rgb_lut(buf: &mut [u8], lut: &[[u8; 256]; 3]) => { for px in buf.as_chunks_mut::<3>().0 { px[0] = lut[0][px[0] as usize]; px[1] = lut[1][px[1] as usize]; px[2] = lut[2][px[2] as usize]; } } => "Applies a precomputed per-channel RGB `[u8; 256]` LUT in place to tightly packed RGB24 pixels.";
+    pub(crate) fn build_rgb_lut(gain: f32, bias: f32, wb_shift: f32) -> [[u8; 256]; 3] => [1.0 + wb_shift, 1.0, 1.0 - wb_shift].map(|s| { std::array::from_fn(|i| { (((i as f32 * (1.0 / 255.0) * gain + bias) * s) * 255.0).round().clamp(0.0, 255.0) as u8 }) }) => "Builds a precomputed per-channel RGB `[u8; 256]` LUT combining affine brightness/contrast (`gain`, `bias`)\nand colour temperature (`wb_shift`: `R*(1+d), G, B*(1-d)`).";
+}
+
+crate::pub_structs! {
+    /// Per-window sampled augmentation parameters applied identically across all `T` frames of the window.
+    #[derive(Default)]
+    pub(crate) struct WindowAugmentPlan {
+        pub(crate) hsv: Option<HsvTables>, pub(crate) flip_lr: bool, pub(crate) rgb_lut: Option<[[u8; 256]; 3]>, pub(crate) grayscale: bool,
+        pub(crate) blur: bool, pub(crate) noise_std: f32, pub(crate) noise_seed: u64, pub(crate) crop: Option<CropSpec>,
+        pub(crate) translate: Option<(f32, f32)>,
     }
-}
-
-/// Builds a precomputed per-channel RGB `[u8; 256]` LUT combining affine brightness/contrast (`gain`, `bias`)
-/// and colour temperature (`wb_shift`: `R*(1+d), G, B*(1-d)`).
-pub(crate) fn build_rgb_lut(gain: f32, bias: f32, wb_shift: f32) -> [[u8; 256]; 3] {
-    [1.0 + wb_shift, 1.0, 1.0 - wb_shift].map(|s| {
-        std::array::from_fn(|i| {
-            (((i as f32 * (1.0 / 255.0) * gain + bias) * s) * 255.0).round().clamp(0.0, 255.0) as u8
-        })
-    })
-}
-
-/// Per-window sampled augmentation parameters applied identically across all `T` frames of the window.
-#[derive(Default)]
-pub(crate) struct WindowAugmentPlan {
-    pub(crate) hsv: Option<HsvTables>,
-    pub(crate) flip_lr: bool,
-    pub(crate) rgb_lut: Option<[[u8; 256]; 3]>,
-    pub(crate) grayscale: bool,
-    pub(crate) blur: bool,
-    pub(crate) noise_std: f32,
-    pub(crate) noise_seed: u64,
-    pub(crate) crop: Option<CropSpec>,
-    pub(crate) translate: Option<(f32, f32)>,
 }
 
 impl WindowAugmentPlan {
@@ -365,16 +302,7 @@ impl WindowAugmentPlan {
         WindowAugmentPlan { hsv, flip_lr, rgb_lut, grayscale, blur, noise_std, noise_seed, crop, translate }
     }
 
-    /// True if any post-resize or pre-resize transform beyond HSV/flip requires an intermediate RGB buffer.
-    #[inline]
-    pub(crate) fn needs_rgb_buffer(&self) -> bool {
-        self.rgb_lut.is_some()
-            || self.grayscale
-            || self.blur
-            || self.noise_std > 0.0
-            || self.crop.is_some()
-            || self.translate.is_some()
-    }
+    crate::short_fns!(#[inline] pub(crate) fn needs_rgb_buffer(&self) -> bool => self.rgb_lut.is_some() || self.grayscale || self.blur || self.noise_std > 0.0 || self.crop.is_some() || self.translate.is_some() => "True if any post-resize or pre-resize transform beyond HSV/flip requires an intermediate RGB buffer.";);
 
     /// Applies the sampled post-resize RGB transforms (translate, HSV, brightness/contrast/color-temp LUT,
     /// BT.601 grayscale, 3×3 box blur, and deterministic Irwin-Hall sensor noise) in place to `buf`.
@@ -462,17 +390,7 @@ impl WindowAugmentPlan {
         Some(if self.flip_lr { cur.flip_horizontal() } else { cur })
     }
 
-    /// Maps a discrete action when `flip_lr` is active.
-    #[inline]
-    pub(crate) fn map_discrete(&self, action: u32, map: Option<&FlipActionMap>) -> u32 {
-        if !self.flip_lr {
-            return action;
-        }
-        match map {
-            Some(FlipActionMap::Discrete { perm }) => perm.get(action as usize).copied().unwrap_or(action),
-            _ => action,
-        }
-    }
+    crate::short_fns!(#[inline] pub(crate) fn map_discrete(&self, action: u32, map: Option<&FlipActionMap>) -> u32 => { if !self.flip_lr { return action; } match map { Some(FlipActionMap::Discrete { perm }) => perm.get(action as usize).copied().unwrap_or(action), _ => action, } } => "Maps a discrete action when `flip_lr` is active.";);
 
     /// Applies horizontal-flip sign negation in place to a continuous action slice when `flip_lr` is active.
     #[inline]

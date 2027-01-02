@@ -6,34 +6,19 @@ use super::search::Probe;
 
 pub(super) type Point = [f32; 2];
 
-fn add([x, y]: Point, [u, v]: Point) -> Point {
-    [x + u, y + v]
-}
-fn sub([x, y]: Point, [u, v]: Point) -> Point {
-    [x - u, y - v]
-}
-fn scale([x, y]: Point, k: f32) -> Point {
-    [x * k, y * k]
-}
-fn dot([x, y]: Point, [u, v]: Point) -> f32 {
-    x * u + y * v
-}
-fn cross([x, y]: Point, [u, v]: Point) -> f32 {
-    x * v - y * u
-}
-fn rotate([x, y]: Point, [c, s]: Point) -> Point {
-    [x * c - y * s, x * s + y * c]
+crate::short_fns! {
+    fn add([x, y]: Point, [u, v]: Point) -> Point => [x + u, y + v];
+    fn sub([x, y]: Point, [u, v]: Point) -> Point => [x - u, y - v];
+    fn scale([x, y]: Point, k: f32) -> Point => [x * k, y * k];
+    fn dot([x, y]: Point, [u, v]: Point) -> f32 => x * u + y * v;
+    fn cross([x, y]: Point, [u, v]: Point) -> f32 => x * v - y * u;
+    fn rotate([x, y]: Point, [c, s]: Point) -> Point => [x * c - y * s, x * s + y * c];
 }
 
-/// Per-episode memory for an [`OmniSteeringPolicy`](super::OmniSteeringPolicy).
-/// Use a fresh default state after every reset and for each independent stream.
-#[derive(Debug, Clone, Default)]
-pub struct OmniSteeringState {
-    mean: Option<Point>,
-    span: Point,
-    covariance: Point,
-    variance: f32,
-    turn: f32,
+crate::pub_structs! {
+    #[doc = "Per-episode memory for an [`OmniSteeringPolicy`](super::OmniSteeringPolicy).\nUse a fresh default state after every reset and for each independent stream."]
+    #[derive(Debug, Clone, Default)]
+    pub struct OmniSteeringState { mean: Option<Point>, span: Point, covariance: Point, variance: f32, turn: f32, }
 }
 
 impl OmniSteeringState {
@@ -60,13 +45,9 @@ impl OmniSteeringState {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-pub(super) struct Steering {
-    pub axis: usize,
-    pub source: usize,
-    pub target: usize,
-    pub rate: f32,
-    pub gain: f32,
+crate::pub_structs! {
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+    pub(super) struct Steering { pub axis: usize, pub source: usize, pub target: usize, pub rate: f32, pub gain: f32, }
 }
 
 impl Steering {

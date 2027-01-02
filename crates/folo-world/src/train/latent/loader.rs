@@ -12,10 +12,9 @@ use crate::error::{Result, WorldError};
 
 const MAX_ALL_WINDOWS: usize = 16_000_000;
 
-#[derive(Clone, Copy, Debug)]
-struct WindowSpec {
-    ep: usize,
-    c_last: usize,
+crate::pub_structs! {
+    #[derive(Clone, Copy, Debug)]
+    struct WindowSpec { ep: usize, c_last: usize, }
 }
 
 folo_data::data_structs! {
@@ -33,13 +32,12 @@ folo_data::data_structs! {
 
 type EpisodeBoxes = Vec<Vec<Vec<FrameBox>>>;
 
-/// Deterministic sequence batch loader slicing windows directly out of a [`LatentEpisodeCache`].
-pub struct LatentSequenceLoader {
-    episode_boxes: Option<Arc<EpisodeBoxes>>,
-    box_classes: Option<Vec<String>>,
-    cache: Arc<LatentEpisodeCache>,
-    all_windows: Vec<WindowSpec>,
-    params: LatentLoaderConfig,
+crate::pub_structs! {
+    /// Deterministic sequence batch loader slicing windows directly out of a [`LatentEpisodeCache`].
+    pub struct LatentSequenceLoader {
+        episode_boxes: Option<Arc<EpisodeBoxes>>, box_classes: Option<Vec<String>>, cache: Arc<LatentEpisodeCache>,
+        all_windows: Vec<WindowSpec>, params: LatentLoaderConfig,
+    }
 }
 
 /// Align each sidecar entry to one episode and check its frame count.
@@ -193,43 +191,21 @@ impl LatentSequenceLoader {
         fn batches_per_epoch(&self) -> usize => self.all_windows.len().div_ceil(self.params.batch_size) => "Number of batches including the final partial batch.";
     }
 
-    /// Shuffle and stream the windows for this epoch.
-    pub fn epoch(&self, epoch: u32) -> LatentEpochIter {
-        let mut specs = self.all_windows.clone();
-        folo_data::Rng::derive(&[self.params.seed, epoch as u64, u64::MAX]).shuffle(&mut specs);
-        LatentEpochIter {
-            episode_boxes: self.episode_boxes.clone(),
-            cache: Arc::clone(&self.cache),
-            specs,
-            params: self.params.clone(),
-            epoch,
-            cursor: 0,
-        }
-    }
+    crate::short_fns!(pub fn epoch(&self, epoch: u32) -> LatentEpochIter => { let mut specs = self.all_windows.clone(); folo_data::Rng::derive(&[self.params.seed, epoch as u64, u64::MAX]).shuffle(&mut specs); LatentEpochIter { episode_boxes: self.episode_boxes.clone(), cache: Arc::clone(&self.cache), specs, params: self.params.clone(), epoch, cursor: 0, } } => "Shuffle and stream the windows for this epoch.";);
 }
 
-/// Deterministic iterator yielding collated latent [`SequenceBatch`]es for one epoch.
-pub struct LatentEpochIter {
-    episode_boxes: Option<Arc<EpisodeBoxes>>,
-    cache: Arc<LatentEpisodeCache>,
-    specs: Vec<WindowSpec>,
-    params: LatentLoaderConfig,
-    epoch: u32,
-    cursor: usize,
+crate::pub_structs! {
+    /// Deterministic iterator yielding collated latent [`SequenceBatch`]es for one epoch.
+    pub struct LatentEpochIter {
+        episode_boxes: Option<Arc<EpisodeBoxes>>, cache: Arc<LatentEpisodeCache>, specs: Vec<WindowSpec>, params: LatentLoaderConfig,
+        epoch: u32, cursor: usize,
+    }
 }
 
 impl Iterator for LatentEpochIter {
     type Item = Result<SequenceBatch>;
 
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.cursor >= self.specs.len() {
-            return None;
-        }
-        let start = self.cursor;
-        let end = (start + self.params.batch_size).min(self.specs.len());
-        self.cursor = end;
-        Some(self.build_batch(start, &self.specs[start..end]))
-    }
+    crate::short_fns!(fn next(&mut self) -> Option<Self::Item> => { if self.cursor >= self.specs.len() { return None; } let start = self.cursor; let end = (start + self.params.batch_size).min(self.specs.len()); self.cursor = end; Some(self.build_batch(start, &self.specs[start..end])) };);
 }
 
 impl LatentEpochIter {

@@ -13,35 +13,11 @@ use super::fused_gpu::adagn_res_block_infer;
 use super::fused_gpu::{adagn_res_block_infer_owned, group_norm_film_act_infer, try_mha_2d_portable_fused};
 use crate::error::{OmniError, Result, omni_to_nn_err};
 
-/// Cast `t` to `target` dtype if it differs (zero-cost clone when matching).
-#[inline]
-pub(crate) fn match_dtype(t: &Tensor, target: DType) -> Result<Tensor> {
-    if t.dtype() == target { Ok(t.clone()) } else { Ok(t.to_dtype(target)?) }
-}
-
-/// Cast owned `t` to `target` dtype if it differs, moving `t` directly when matching so any
-/// temporary input tensor drops immediately on cast.
-#[inline]
-pub(crate) fn match_dtype_into(t: Tensor, target: DType) -> Result<Tensor> {
-    if t.dtype() == target { Ok(t) } else { Ok(t.to_dtype(target)?) }
-}
-
-/// Choose the largest valid GroupNorm group count `g <= groups.min(channels)` dividing `channels`.
-#[inline]
-pub(crate) fn safe_groups(groups: usize, channels: usize) -> usize {
-    let cap = groups.min(channels).max(1);
-    (1..=cap).rev().find(|&g| channels.is_multiple_of(g)).unwrap_or(1)
-}
-
-/// Global spatial max pooling over `[H, W]`, promoting F16 training activations to F32 so large
-/// tied-maximum regions never overflow the tie-count denominator in `max` backward under AMP.
-pub(crate) fn spatial_max_safe(x: &Tensor, target_dt: DType) -> Result<Tensor> {
-    let raw = if x.dtype() == DType::F16 && x.requires_grad() {
-        x.to_dtype(DType::F32)?.max([2, 3], false)?
-    } else {
-        x.max([2, 3], false)?
-    };
-    match_dtype(&raw, target_dt)
+crate::short_fns! {
+    #[inline] pub(crate) fn match_dtype(t: &Tensor, target: DType) -> Result<Tensor> => { if t.dtype() == target { Ok(t.clone()) } else { Ok(t.to_dtype(target)?) } } => "Cast `t` to `target` dtype if it differs (zero-cost clone when matching).";
+    #[inline] pub(crate) fn match_dtype_into(t: Tensor, target: DType) -> Result<Tensor> => { if t.dtype() == target { Ok(t) } else { Ok(t.to_dtype(target)?) } } => "Cast owned `t` to `target` dtype if it differs, moving `t` directly when matching so any\ntemporary input tensor drops immediately on cast.";
+    #[inline] pub(crate) fn safe_groups(groups: usize, channels: usize) -> usize => { let cap = groups.min(channels).max(1); (1..=cap).rev().find(|&g| channels.is_multiple_of(g)).unwrap_or(1) } => "Choose the largest valid GroupNorm group count `g <= groups.min(channels)` dividing `channels`.";
+    pub(crate) fn spatial_max_safe(x: &Tensor, target_dt: DType) -> Result<Tensor> => { let raw = if x.dtype() == DType::F16 && x.requires_grad() { x.to_dtype(DType::F32)?.max([2, 3], false)? } else { x.max([2, 3], false)? }; match_dtype(&raw, target_dt) } => "Global spatial max pooling over `[H, W]`, promoting F16 training activations to F32 so large\ntied-maximum regions never overflow the tie-count denominator in `max` backward under AMP.";
 }
 
 /// Nearest-neighbor upsample `x` (`[B, C, H, W]`) to match target spatial dims `[th, tw]`.
@@ -77,28 +53,9 @@ folo_data::data_structs! {
 }
 
 impl ConvGnSilu {
-    /// Construct `Conv2d(in_ch -> out_ch, k, stride, padding, bias=false) -> GroupNorm(groups) -> SiLU`.
-    pub fn new(
-        in_ch: usize,
-        out_ch: usize,
-        kernel: usize,
-        stride: usize,
-        padding: usize,
-        groups: usize,
-        rng: &mut Rng,
-    ) -> Result<Self> {
-        let conv = Conv2d::try_new(
-            Conv2dConfig::new(in_ch, out_ch, kernel).stride(stride).padding(padding).bias(false),
-            rng,
-        )?;
-        let norm = GroupNorm::new(safe_groups(groups, out_ch), out_ch)?;
-        Ok(Self { conv, norm })
-    }
-
-    /// Run `SiLU(GroupNorm(Conv2d(x)))`.
-    pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let h = self.conv.forward(x)?;
-        group_norm_film_act_infer(&self.norm, &h, None, None, NormAct::Silu)
+    crate::short_fns! {
+        pub fn new( in_ch: usize, out_ch: usize, kernel: usize, stride: usize, padding: usize, groups: usize, rng: &mut Rng, ) -> Result<Self> => { let conv = Conv2d::try_new( Conv2dConfig::new(in_ch, out_ch, kernel).stride(stride).padding(padding).bias(false), rng, )?; let norm = GroupNorm::new(safe_groups(groups, out_ch), out_ch)?; Ok(Self { conv, norm }) } => "Construct `Conv2d(in_ch -> out_ch, k, stride, padding, bias=false) -> GroupNorm(groups) -> SiLU`.";
+        pub fn forward(&self, x: &Tensor) -> Result<Tensor> => { let h = self.conv.forward(x)?; group_norm_film_act_infer(&self.norm, &h, None, None, NormAct::Silu) } => "Run `SiLU(GroupNorm(Conv2d(x)))`.";
     }
 }
 
@@ -169,11 +126,9 @@ impl GnResBlock {
 
 folo_nn::impl_module_children!(GnResBlock => norm1, conv1, norm2, conv2, (opt skip));
 
-/// Helper module pairing a [`BottleneckAttnBlock`] and its shared [`RoPE2d`] tables for
-/// [`checkpoint_module`] version tracking.
-struct AttnCheckpointPair {
-    block: Arc<BottleneckAttnBlock>,
-    rope: Arc<RoPE2d>,
+crate::pub_structs! {
+    #[doc = "Helper module pairing a [`BottleneckAttnBlock`] and its shared [`RoPE2d`] tables for\n[`checkpoint_module`] version tracking."]
+    struct AttnCheckpointPair { block: Arc<BottleneckAttnBlock>, rope: Arc<RoPE2d>, }
 }
 
 folo_nn::impl_module_children!(AttnCheckpointPair => (deref "block": block), (deref "rope": rope));
@@ -199,51 +154,11 @@ fn run_ckpt_or<M: folo_nn::Module + Send + Sync + 'static, X>(
     }
 }
 
-/// Run a [`GnResBlock`], optionally wrapping in [`checkpoint_module`] during training.
-pub(crate) fn run_gn_res_block(block: &Arc<GnResBlock>, x: &Tensor, ckpt: bool) -> Result<Tensor> {
-    run_ckpt_or(block, x, None, ckpt, |t| t, |b, xs| b.forward(&xs[0]), |t| block.forward(t))
-}
-
-/// Run a [`GnResBlock`] consuming `x`, releasing `x` immediately after its last use.
-pub(crate) fn run_gn_res_block_owned(block: &Arc<GnResBlock>, x: Tensor, ckpt: bool) -> Result<Tensor> {
-    run_ckpt_or(block, x, None, ckpt, |t| t, |b, xs| b.forward(&xs[0]), |t| block.forward_owned(t))
-}
-
-/// Run a [`folo_world::AdaGnResBlock`], optionally wrapping in [`checkpoint_module`] during training.
-#[cfg(test)]
-pub(crate) fn run_adagn_res_block(
-    block: &Arc<AdaGnResBlock>,
-    x: &Tensor,
-    cond: &Tensor,
-    ckpt: bool,
-) -> Result<Tensor> {
-    run_ckpt_or(
-        block,
-        x,
-        Some(cond),
-        ckpt,
-        |t| t,
-        |b, xs| b.forward(&xs[0], &xs[1]).map_err(OmniError::World),
-        |t| adagn_res_block_infer(block.as_ref(), t, cond),
-    )
-}
-
-/// Run a [`folo_world::AdaGnResBlock`] consuming `x`, releasing `x` immediately after its last use.
-pub(crate) fn run_adagn_res_block_owned(
-    block: &Arc<AdaGnResBlock>,
-    x: Tensor,
-    cond: &Tensor,
-    ckpt: bool,
-) -> Result<Tensor> {
-    run_ckpt_or(
-        block,
-        x,
-        Some(cond),
-        ckpt,
-        |t| t,
-        |b, xs| b.forward(&xs[0], &xs[1]).map_err(OmniError::World),
-        |t| adagn_res_block_infer_owned(block.as_ref(), t, cond),
-    )
+crate::short_fns! {
+    pub(crate) fn run_gn_res_block(block: &Arc<GnResBlock>, x: &Tensor, ckpt: bool) -> Result<Tensor> => run_ckpt_or(block, x, None, ckpt, |t| t, |b, xs| b.forward(&xs[0]), |t| block.forward(t)) => "Run a [`GnResBlock`], optionally wrapping in [`checkpoint_module`] during training.";
+    pub(crate) fn run_gn_res_block_owned(block: &Arc<GnResBlock>, x: Tensor, ckpt: bool) -> Result<Tensor> => run_ckpt_or(block, x, None, ckpt, |t| t, |b, xs| b.forward(&xs[0]), |t| block.forward_owned(t)) => "Run a [`GnResBlock`] consuming `x`, releasing `x` immediately after its last use.";
+    #[cfg(test)] pub(crate) fn run_adagn_res_block( block: &Arc<AdaGnResBlock>, x: &Tensor, cond: &Tensor, ckpt: bool, ) -> Result<Tensor> => run_ckpt_or( block, x, Some(cond), ckpt, |t| t, |b, xs| b.forward(&xs[0], &xs[1]).map_err(OmniError::World), |t| adagn_res_block_infer(block.as_ref(), t, cond), ) => "Run a [`folo_world::AdaGnResBlock`], optionally wrapping in [`checkpoint_module`] during training.";
+    pub(crate) fn run_adagn_res_block_owned( block: &Arc<AdaGnResBlock>, x: Tensor, cond: &Tensor, ckpt: bool, ) -> Result<Tensor> => run_ckpt_or( block, x, Some(cond), ckpt, |t| t, |b, xs| b.forward(&xs[0], &xs[1]).map_err(OmniError::World), |t| adagn_res_block_infer_owned(block.as_ref(), t, cond), ) => "Run a [`folo_world::AdaGnResBlock`] consuming `x`, releasing `x` immediately after its last use.";
 }
 
 /// Run a [`folo_world::BottleneckAttnBlock`] with optional windowed 2-D RoPE attention

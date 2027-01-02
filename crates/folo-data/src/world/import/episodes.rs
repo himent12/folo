@@ -57,27 +57,13 @@ fn resolve_rel_path(primary_base: &Path, root_dir: &Path, rel: &str) -> Result<P
     first_valid.ok_or_else(escape)
 }
 
-fn get_opt_array<'a>(
-    obj: &'a Map<String, Value>,
-    key: &str,
-    path: &Path,
-    line: usize,
-) -> Result<Option<&'a Vec<Value>>> {
-    match obj.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Array(arr)) => Ok(Some(arr)),
-        Some(_) => Err(lbl_err(path, line, format!("{key} must be a JSON array"))),
-    }
+crate::short_fns! {
+    fn get_opt_array<'a>( obj: &'a Map<String, Value>, key: &str, path: &Path, line: usize, ) -> Result<Option<&'a Vec<Value>>> => { match obj.get(key) { None | Some(Value::Null) => Ok(None), Some(Value::Array(arr)) => Ok(Some(arr)), Some(_) => Err(lbl_err(path, line, format!("{key} must be a JSON array"))), } };
+    fn first_str<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> => keys.iter().find_map(|&k| obj.get(k)).and_then(Value::as_str);
 }
 
-fn first_str<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
-    keys.iter().find_map(|&k| obj.get(k)).and_then(Value::as_str)
-}
-
-struct InlineSteps {
-    parsed: ParsedLog,
-    frames: Vec<Option<String>>,
-    next_frames: Vec<Option<String>>,
+crate::pub_structs! {
+    struct InlineSteps { parsed: ParsedLog, frames: Vec<Option<String>>, next_frames: Vec<Option<String>>, }
 }
 
 fn parse_inline_step_objects(
@@ -102,18 +88,7 @@ fn parse_inline_step_objects(
     Ok(InlineSteps { parsed: acc.into_parsed(), frames, next_frames })
 }
 
-fn build_aligned_episode(
-    id: String,
-    frames: Vec<PathBuf>,
-    parsed: ParsedLog,
-    meta_json: Option<String>,
-    cfg: &WorldImportConfig,
-    src_path: &Path,
-) -> Result<RawEpisode> {
-    let ctx = format!("{} (episode {id})", crate::paths::shown(src_path));
-    let log = align_records_to_frames(parsed, frames.len(), cfg, &ctx)?;
-    Ok(RawEpisode { id, frame_paths: frames, log, meta_json })
-}
+crate::short_fns!(fn build_aligned_episode( id: String, frames: Vec<PathBuf>, parsed: ParsedLog, meta_json: Option<String>, cfg: &WorldImportConfig, src_path: &Path, ) -> Result<RawEpisode> => { let ctx = format!("{} (episode {id})", crate::paths::shown(src_path)); let log = align_records_to_frames(parsed, frames.len(), cfg, &ctx)?; Ok(RawEpisode { id, frame_paths: frames, log, meta_json }) };);
 
 fn build_frame_linked_episode(
     id: String,

@@ -6,13 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, check_fields, check_prob_f32, ensure_omni};
 
-fn check_alive_prob(a: f32, h: usize, b: usize, caller: &str) -> Result<()> {
-    ensure_omni!(
-        a.is_finite() && (0.0..=1.0).contains(&a),
-        "{caller}: alive_probs[{h}][{b}] must be finite and in [0.0, 1.0], got {a}"
-    );
-    Ok(())
-}
+crate::short_fns!(fn check_alive_prob(a: f32, h: usize, b: usize, caller: &str) -> Result<()> => { ensure_omni!( a.is_finite() && (0.0..=1.0).contains(&a), "{caller}: alive_probs[{h}][{b}] must be finite and in [0.0, 1.0], got {a}" ); Ok(()) };);
 
 /// Compute exact DreamerV3 survival-weighted TD(λ) returns backward across `H` imagined steps
 /// for `B` parallel trajectories.
@@ -127,47 +121,23 @@ pub fn compute_survival_weights(alive_probs: &[Vec<f32>], gamma: f32) -> Result<
     Ok(weights)
 }
 
-/// DreamerV3 percentile EMA return normalizer (Hafner et al., 2023).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ReturnNormalizer {
-    /// EMA decay in `[0.0, 1.0)` (default `0.99`).
-    pub decay: f32,
-    /// Minimum denominator scale floor (`> 0.0`, default `1.0`).
-    pub floor: f32,
-    /// Lower quantile in `[0.0, 0.5)` (default `0.05`).
-    pub low_quantile: f32,
-    /// Upper quantile in `(0.5, 1.0]` (default `0.95`).
-    pub high_quantile: f32,
-    /// Running EMA of the lower return percentile.
-    pub ema_lo: f32,
-    /// Running EMA of the upper return percentile.
-    pub ema_hi: f32,
-    /// Whether at least one batch has initialized `(ema_lo, ema_hi)`.
-    pub initialized: bool,
-}
-
-impl Default for ReturnNormalizer {
-    fn default() -> Self {
-        Self {
-            decay: 0.99,
-            floor: 1.0,
-            low_quantile: 0.05,
-            high_quantile: 0.95,
-            ema_lo: 0.0,
-            ema_hi: 0.0,
-            initialized: false,
-        }
+crate::pub_structs! {
+    /// DreamerV3 percentile EMA return normalizer (Hafner et al., 2023).
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(default)]
+    pub struct ReturnNormalizer {
+        pub decay: f32 => "EMA decay in `[0.0, 1.0)` (default `0.99`).",
+        pub floor: f32 => "Minimum denominator scale floor (`> 0.0`, default `1.0`).",
+        pub low_quantile: f32 => "Lower quantile in `[0.0, 0.5)` (default `0.05`).",
+        pub high_quantile: f32 => "Upper quantile in `(0.5, 1.0]` (default `0.95`).",
+        pub ema_lo: f32 => "Running EMA of the lower return percentile.", pub ema_hi: f32 => "Running EMA of the upper return percentile.",
+        pub initialized: bool => "Whether at least one batch has initialized `(ema_lo, ema_hi)`.",
     }
 }
+
+crate::impl_default!(ReturnNormalizer => { Self { decay: 0.99, floor: 1.0, low_quantile: 0.05, high_quantile: 0.95, ema_lo: 0.0, ema_hi: 0.0, initialized: false, } };);
 
 impl ReturnNormalizer {
-    /// Construct a validated [`ReturnNormalizer`] with standard 5th/95th percentile tracking.
-    pub fn new(decay: f32, floor: f32) -> Result<Self> {
-        let norm = Self { decay, floor, ..Self::default() };
-        norm.validate()?;
-        Ok(norm)
-    }
+    crate::short_fns!(pub fn new(decay: f32, floor: f32) -> Result<Self> => { let norm = Self { decay, floor, ..Self::default() }; norm.validate()?; Ok(norm) } => "Construct a validated [`ReturnNormalizer`] with standard 5th/95th percentile tracking.";);
 
     /// Validate all normalizer parameters and state.
     pub fn validate(&self) -> Result<()> {
@@ -189,15 +159,7 @@ impl ReturnNormalizer {
         Ok(())
     }
 
-    /// Current return normalization scale `max(ema_hi - ema_lo, floor)`.
-    #[inline]
-    pub fn scale(&self) -> f32 {
-        if !self.initialized {
-            self.floor
-        } else {
-            ((f64::from(self.ema_hi) - f64::from(self.ema_lo)) as f32).max(self.floor)
-        }
-    }
+    crate::short_fns!(#[inline] pub fn scale(&self) -> f32 => { if !self.initialized { self.floor } else { ((f64::from(self.ema_hi) - f64::from(self.ema_lo)) as f32).max(self.floor) } } => "Current return normalization scale `max(ema_hi - ema_lo, floor)`.";);
 
     /// Update the percentile EMA statistics from `values` and return the updated [`Self::scale`].
     pub fn update(&mut self, values: &[f32]) -> Result<f32> {
@@ -259,14 +221,4 @@ impl ReturnNormalizer {
     }
 }
 
-fn linear_quantile(sorted: &[f64], q: f64) -> f64 {
-    let n = sorted.len();
-    if n == 1 {
-        return sorted[0];
-    }
-    let pos = q.clamp(0.0, 1.0) * ((n - 1) as f64);
-    let lo = pos.floor() as usize;
-    let hi = (lo + 1).min(n - 1);
-    let frac = pos - (lo as f64);
-    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
-}
+crate::short_fns!(fn linear_quantile(sorted: &[f64], q: f64) -> f64 => { let n = sorted.len(); if n == 1 { return sorted[0]; } let pos = q.clamp(0.0, 1.0) * ((n - 1) as f64); let lo = pos.floor() as usize; let hi = (lo + 1).min(n - 1); let frac = pos - (lo as f64); sorted[lo] * (1.0 - frac) + sorted[hi] * frac };);

@@ -25,19 +25,10 @@ crate::data_structs! {
 }
 
 impl SplitConfig {
-    /// Two-way `train` / `val` split (`test = 0.0`).
-    pub const fn train_val(train: f64, val: f64, seed: u64) -> Self {
-        Self { train, val, test: 0.0, seed }
-    }
-
-    /// Three-way `train` / `val` / `test` split.
-    pub const fn train_val_test(train: f64, val: f64, test: f64, seed: u64) -> Self {
-        Self { train, val, test, seed }
-    }
-
-    /// Ratios as `[train, val, test]`.
-    pub const fn ratios(&self) -> [f64; 3] {
-        [self.train, self.val, self.test]
+    crate::short_fns! {
+        pub const fn train_val(train: f64, val: f64, seed: u64) -> Self => { Self { train, val, test: 0.0, seed } } => "Two-way `train` / `val` split (`test = 0.0`).";
+        pub const fn train_val_test(train: f64, val: f64, test: f64, seed: u64) -> Self => { Self { train, val, test, seed } } => "Three-way `train` / `val` / `test` split.";
+        pub const fn ratios(&self) -> [f64; 3] => [self.train, self.val, self.test] => "Ratios as `[train, val, test]`.";
     }
 
     /// Validates that ratios are finite, non-negative, and sum to `1.0` within `1e-6`.
@@ -62,27 +53,13 @@ impl SplitConfig {
 }
 
 impl SplitIndices {
-    /// Counts `[train, val, test]`.
-    pub fn counts(&self) -> [usize; 3] {
-        [self.train.len(), self.val.len(), self.test.len()]
-    }
-
-    /// Indices for one split.
-    pub fn for_split(&self, split: Split) -> &[usize] {
-        match split {
-            Split::Train => &self.train,
-            Split::Val => &self.val,
-            Split::Test => &self.test,
-        }
+    crate::short_fns! {
+        pub fn counts(&self) -> [usize; 3] => [self.train.len(), self.val.len(), self.test.len()] => "Counts `[train, val, test]`.";
+        pub fn for_split(&self, split: Split) -> &[usize] => { match split { Split::Train => &self.train, Split::Val => &self.val, Split::Test => &self.test, } } => "Indices for one split.";
     }
 }
 
-/// Computes deterministic multi-label stratified split indices for any [`Dataset`].
-pub fn split_indices<D: Dataset + ?Sized>(dataset: &D, config: &SplitConfig) -> Result<SplitIndices> {
-    let labels: Vec<Vec<u32>> =
-        (0..dataset.len()).map(|i| dataset.boxes(i).iter().map(|b| b.class).collect()).collect();
-    stratified_indices(&labels, config)
-}
+crate::short_fns!(pub fn split_indices<D: Dataset + ?Sized>(dataset: &D, config: &SplitConfig) -> Result<SplitIndices> => { let labels: Vec<Vec<u32>> = (0..dataset.len()).map(|i| dataset.boxes(i).iter().map(|b| b.class).collect()).collect(); stratified_indices(&labels, config) } => "Computes deterministic multi-label stratified split indices for any [`Dataset`].";);
 
 /// Computes deterministic multi-label stratified split indices from per-sample class lists.
 pub fn stratified_indices(sample_classes: &[Vec<u32>], config: &SplitConfig) -> Result<SplitIndices> {
@@ -197,20 +174,7 @@ fn target_capacities(n: usize, ratios: &[f64; 3], active: &[usize]) -> [usize; 3
     cap
 }
 
-fn best_by_score(candidates: &[usize], score: impl Fn(usize) -> Option<f64>) -> ([usize; 3], usize) {
-    const EPS: f64 = 1e-9;
-    let (mut best, mut out, mut len) = (f64::NEG_INFINITY, [0usize; 3], 0usize);
-    for &s in candidates {
-        let Some(v) = score(s) else { continue };
-        if len == 0 || v > best + EPS {
-            (best, out[0], len) = (v, s, 1);
-        } else if (v - best).abs() <= EPS {
-            out[len] = s;
-            len += 1;
-        }
-    }
-    (out, len)
-}
+crate::short_fns!(fn best_by_score(candidates: &[usize], score: impl Fn(usize) -> Option<f64>) -> ([usize; 3], usize) => { const EPS: f64 = 1e-9; let (mut best, mut out, mut len) = (f64::NEG_INFINITY, [0usize; 3], 0usize); for &s in candidates { let Some(v) = score(s) else { continue }; if len == 0 || v > best + EPS { (best, out[0], len) = (v, s, 1); } else if (v - best).abs() <= EPS { out[len] = s; len += 1; } } (out, len) };);
 
 fn pick_split(
     label: usize,
@@ -235,9 +199,7 @@ fn pick_split(
     if tied_len == 1 { tied[0] } else { tied[rng.below(tied_len)] }
 }
 
-fn take_split(split: Split, classes: &[String], entries: &[ImageEntry], idxs: &[usize]) -> FileDataset {
-    FileDataset::new(split, classes.to_vec(), idxs.iter().map(|&i| entries[i].clone()).collect())
-}
+crate::short_fns!(fn take_split(split: Split, classes: &[String], entries: &[ImageEntry], idxs: &[usize]) -> FileDataset => FileDataset::new(split, classes.to_vec(), idxs.iter().map(|&i| entries[i].clone()).collect()););
 
 /// Re-splits a [`LoadedDataset`] across its existing splits into deterministic multi-label stratified splits.
 pub fn split_dataset(dataset: &LoadedDataset, config: &SplitConfig) -> Result<LoadedDataset> {
@@ -271,34 +233,13 @@ pub fn split_file_dataset(
     ))
 }
 
-/// Splits `dataset` via [`split_dataset`] and materialises the result on disk in format `to` via [`convert`].
-pub fn write_split(
-    dataset: &LoadedDataset,
-    out: &Path,
-    to: Format,
-    config: &SplitConfig,
-) -> Result<Converted> {
-    convert(&split_dataset(dataset, config)?, out, to)
-}
+crate::short_fns!(pub fn write_split( dataset: &LoadedDataset, out: &Path, to: Format, config: &SplitConfig, ) -> Result<Converted> => convert(&split_dataset(dataset, config)?, out, to) => "Splits `dataset` via [`split_dataset`] and materialises the result on disk in format `to` via [`convert`].";);
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn validates_ratios_and_empty_inputs() {
-        assert!(SplitConfig::train_val(0.8, 0.2, 0).validate().is_ok());
-        assert!(SplitConfig::train_val_test(0.7, 0.2, 0.1, 0).validate().is_ok());
-        for bad in [
-            SplitConfig::train_val(0.8, 0.3, 0),
-            SplitConfig::train_val(-0.1, 1.1, 0),
-            SplitConfig::train_val(f64::NAN, 1.0, 0),
-            SplitConfig::train_val(f64::INFINITY, 0.0, 0),
-        ] {
-            assert!(bad.validate().is_err());
-        }
-        assert!(stratified_indices(&[], &SplitConfig::default()).is_err());
-    }
+    crate::short_fns!(#[test] fn validates_ratios_and_empty_inputs() => { assert!(SplitConfig::train_val(0.8, 0.2, 0).validate().is_ok()); assert!(SplitConfig::train_val_test(0.7, 0.2, 0.1, 0).validate().is_ok()); for bad in [ SplitConfig::train_val(0.8, 0.3, 0), SplitConfig::train_val(-0.1, 1.1, 0), SplitConfig::train_val(f64::NAN, 1.0, 0), SplitConfig::train_val(f64::INFINITY, 0.0, 0), ] { assert!(bad.validate().is_err()); } assert!(stratified_indices(&[], &SplitConfig::default()).is_err()); };);
 
     #[test]
     fn preserves_rare_classes_ratios_and_edge_cases() {

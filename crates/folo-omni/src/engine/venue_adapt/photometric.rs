@@ -27,18 +27,9 @@ pub struct VenueColorProfile {
 }
 
 impl VenueColorProfile {
-    /// Neutral reference profile (`mean = [0.5; 3]`, `std = [0.25; 3]`).
-    pub fn neutral() -> Self {
-        Self { mean: [0.5; 3], std: [0.25; 3] }
-    }
-
-    /// Validate that all `mean` and `std` values are finite in `[0.0, 1.0]`.
-    pub fn validate(&self) -> Result<()> {
-        for c in 0..3 {
-            check_prob_f32("VenueColorProfile", &format!("mean[{c}]"), self.mean[c])?;
-            check_prob_f32("VenueColorProfile", &format!("std[{c}]"), self.std[c])?;
-        }
-        Ok(())
+    crate::short_fns! {
+        pub fn neutral() -> Self => { Self { mean: [0.5; 3], std: [0.25; 3] } } => "Neutral reference profile (`mean = [0.5; 3]`, `std = [0.25; 3]`).";
+        pub fn validate(&self) -> Result<()> => { for c in 0..3 { check_prob_f32("VenueColorProfile", &format!("mean[{c}]"), self.mean[c])?; check_prob_f32("VenueColorProfile", &format!("std[{c}]"), self.std[c])?; } Ok(()) } => "Validate that all `mean` and `std` values are finite in `[0.0, 1.0]`.";
     }
 
     /// Compute exact per-channel RGB `(mean, std)` in `f64` over one or more valid RGB frames.
@@ -93,28 +84,13 @@ impl VenueColorProfile {
         Ok((mean, std))
     }
 
-    /// Fit an exact per-channel RGB profile over one or more valid RGB [`Image`] frames.
-    ///
-    /// Uses exact integer 256-bin histogram accumulation followed by two-pass `f64` mean and
-    /// variance computation (zero catastrophic cancellation, pure IEEE arithmetic + `f64::sqrt`,
-    /// deterministic and `wasm32`-clean).
-    pub fn from_frames(frames: &[Image]) -> Result<Self> {
-        let (mean, std) = Self::from_frames_f64(frames)?;
-        Ok(Self { mean: mean.map(|v| v as f32), std: std.map(|v| v as f32) })
-    }
+    crate::short_fns!(pub fn from_frames(frames: &[Image]) -> Result<Self> => { let (mean, std) = Self::from_frames_f64(frames)?; Ok(Self { mean: mean.map(|v| v as f32), std: std.map(|v| v as f32) }) } => "Fit an exact per-channel RGB profile over one or more valid RGB [`Image`] frames.\n\nUses exact integer 256-bin histogram accumulation followed by two-pass `f64` mean and\nvariance computation (zero catastrophic cancellation, pure IEEE arithmetic + `f64::sqrt`,\ndeterministic and `wasm32`-clean).";);
 }
 
-/// Zero-backprop per-channel RGB photometric calibrator backed by a precomputed `3 × 256` `u8` LUT.
-///
-/// Maps unseen-venue frames smoothly toward a source-venue [`VenueColorProfile`] before inference
-/// without mutating model weights or synchronizing with the GPU.
-#[derive(Debug, Clone, PartialEq)]
-pub struct VenueColorCalibrator {
-    source: VenueColorProfile,
-    target: VenueColorProfile,
-    gain: [f32; 3],
-    bias: [f32; 3],
-    lut: [[u8; 256]; 3],
+crate::pub_structs! {
+    #[doc = "Zero-backprop per-channel RGB photometric calibrator backed by a precomputed `3 × 256` `u8` LUT.\n\nMaps unseen-venue frames smoothly toward a source-venue [`VenueColorProfile`] before inference\nwithout mutating model weights or synchronizing with the GPU."]
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct VenueColorCalibrator { source: VenueColorProfile, target: VenueColorProfile, gain: [f32; 3], bias: [f32; 3], lut: [[u8; 256]; 3], }
 }
 
 impl VenueColorCalibrator {
@@ -189,8 +165,5 @@ impl VenueColorCalibrator {
         Ok(Image { width: frame.width, height: frame.height, data })
     }
 
-    /// Apply the precomputed LUT to every RGB [`Image`] in `frames`.
-    pub fn apply_all(&self, frames: &[Image]) -> Result<Vec<Image>> {
-        frames.iter().map(|f| self.apply(f)).collect()
-    }
+    crate::short_fns!(pub fn apply_all(&self, frames: &[Image]) -> Result<Vec<Image>> => frames.iter().map(|f| self.apply(f)).collect() => "Apply the precomputed LUT to every RGB [`Image`] in `frames`.";);
 }

@@ -38,50 +38,15 @@ folo_data::data_structs! {
 }
 
 impl OmniTileConfig {
-    /// Create a tiled config with explicit tile dimensions (`tile_width x tile_height`) and
-    /// default overlap (`0.2`), full-image pass (`true`), batch size (`8`), and IoS merge.
-    pub fn new(tile_width: u32, tile_height: u32) -> Self {
-        Self { tile: TileConfig { tile_width, tile_height, ..TileConfig::default() }, pad_value: PAD_VALUE }
-    }
-
-    /// Create a tiled config whose tile dimensions match `model_cfg.image_size` (`[W, H]`) 1:1
-    /// so every interior tile runs at native resolution with zero downscaling loss.
-    pub fn for_model(model_cfg: &OmniModelConfig) -> Self {
-        let [w, h] = model_cfg.image_size;
-        Self::new(w.min(u32::MAX as usize) as u32, h.min(u32::MAX as usize) as u32)
-    }
-
-    /// Wrap an existing [`folo_vision::tile::TileConfig`] with the default letterbox padding value.
-    pub fn from_tile_config(tile: TileConfig) -> Self {
-        Self { tile, pad_value: PAD_VALUE }
-    }
-
-    /// Set tile crop dimensions (`width x height` in original-image pixels).
-    pub fn with_tile_size(mut self, width: u32, height: u32) -> Self {
-        (self.tile.tile_width, self.tile.tile_height) = (width, height);
-        self
-    }
-
-    /// Set horizontal and vertical overlap ratios in `[0.0, 1.0)`.
-    pub fn with_overlap(mut self, overlap_x: f32, overlap_y: f32) -> Self {
-        (self.tile.overlap_x, self.tile.overlap_y) = (overlap_x, overlap_y);
-        self
-    }
-
-    /// Set the letterbox padding grey level (default `114`).
-    pub fn with_pad_value(mut self, pad_value: u8) -> Self {
-        self.pad_value = pad_value;
-        self
-    }
-
-    /// Maximum number of tile/frame views evaluated per forward batch (`tile.tile_batch`).
-    pub const fn batch_tiles(&self) -> usize {
-        self.tile.tile_batch
-    }
-
-    /// Validate all slicing, batching, and merging parameters.
-    pub fn validate(&self) -> Result<()> {
-        Ok(self.tile.validate()?)
+    crate::short_fns! {
+        pub fn new(tile_width: u32, tile_height: u32) -> Self => { Self { tile: TileConfig { tile_width, tile_height, ..TileConfig::default() }, pad_value: PAD_VALUE } } => "Create a tiled config with explicit tile dimensions (`tile_width x tile_height`) and\ndefault overlap (`0.2`), full-image pass (`true`), batch size (`8`), and IoS merge.";
+        pub fn for_model(model_cfg: &OmniModelConfig) -> Self => { let [w, h] = model_cfg.image_size; Self::new(w.min(u32::MAX as usize) as u32, h.min(u32::MAX as usize) as u32) } => "Create a tiled config whose tile dimensions match `model_cfg.image_size` (`[W, H]`) 1:1\nso every interior tile runs at native resolution with zero downscaling loss.";
+        pub fn from_tile_config(tile: TileConfig) -> Self => { Self { tile, pad_value: PAD_VALUE } } => "Wrap an existing [`folo_vision::tile::TileConfig`] with the default letterbox padding value.";
+        pub fn with_tile_size(mut self, width: u32, height: u32) -> Self => { (self.tile.tile_width, self.tile.tile_height) = (width, height); self } => "Set tile crop dimensions (`width x height` in original-image pixels).";
+        pub fn with_overlap(mut self, overlap_x: f32, overlap_y: f32) -> Self => { (self.tile.overlap_x, self.tile.overlap_y) = (overlap_x, overlap_y); self } => "Set horizontal and vertical overlap ratios in `[0.0, 1.0)`.";
+        pub fn with_pad_value(mut self, pad_value: u8) -> Self => { self.pad_value = pad_value; self } => "Set the letterbox padding grey level (default `114`).";
+        pub const fn batch_tiles(&self) -> usize => self.tile.tile_batch => "Maximum number of tile/frame views evaluated per forward batch (`tile.tile_batch`).";
+        pub fn validate(&self) -> Result<()> => Ok(self.tile.validate()?) => "Validate all slicing, batching, and merging parameters.";
     }
 }
 
@@ -127,23 +92,16 @@ folo_data::data_structs! {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(super) struct ViewSpec {
-    pub(super) crop: Option<TileRect>,
-    pub(super) letterbox: Letterbox,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(super) struct VisionExecSpec {
-    pub(super) device: Device,
-    pub(super) dtype: DType,
+crate::pub_structs! {
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct ViewSpec { pub(super) crop: Option<TileRect>, pub(super) letterbox: Letterbox, }
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct VisionExecSpec { pub(super) device: Device, pub(super) dtype: DType, }
 }
 
 pub(super) use super::tta::cmp_detection_desc as cmp_det_desc;
 
-pub(super) fn validate_image_for(image: &Image, caller: &str) -> Result<()> {
-    helpers::validate_rgb24_image(image, caller).map(|_| ())
-}
+crate::short_fns!(pub(super) fn validate_image_for(image: &Image, caller: &str) -> Result<()> => helpers::validate_rgb24_image(image, caller).map(|_| ()););
 
 pub(super) fn validate_nms_and_alpha_for(nms: &NmsConfig, iou_alpha: f32, caller: &str) -> Result<()> {
     for (name, v) in [
@@ -264,14 +222,7 @@ fn pack_tile_direct_neg_one(image: &Image, rect: TileRect, dst: &mut [f32]) {
     }
 }
 
-/// Letterbox `src` into planar `[-1.0, 1.0]` `[3, out_h, out_w]`, matching `lb.apply` +
-/// `U8_TO_NEG_ONE_ONE` bit-for-bit without allocating an intermediate RGB image.
-fn pack_letterboxed_neg_one(src: &Image, lb: &Letterbox, pad_value: u8, dst: &mut [f32]) {
-    lb.apply_planar_f32(src, pad_value, 2.0 / 255.0, dst);
-    for v in dst.iter_mut() {
-        *v = (*v - 1.0).clamp(-1.0, 1.0);
-    }
-}
+crate::short_fns!(fn pack_letterboxed_neg_one(src: &Image, lb: &Letterbox, pad_value: u8, dst: &mut [f32]) => { lb.apply_planar_f32(src, pad_value, 2.0 / 255.0, dst); for v in dst.iter_mut() { *v = (*v - 1.0).clamp(-1.0, 1.0); } } => "Letterbox `src` into planar `[-1.0, 1.0]` `[3, out_h, out_w]`, matching `lb.apply` +\n`U8_TO_NEG_ONE_ONE` bit-for-bit without allocating an intermediate RGB image.";);
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn pack_view_chunk(
@@ -310,17 +261,9 @@ pub(super) fn pack_view_chunk(
     Ok(Tensor::from_vec(planar, [k, 3, th, tw])?)
 }
 
-#[inline]
-fn has_letterbox_padding(lb: &Letterbox) -> bool {
-    lb.pad[0] > 0.0 || lb.pad[1] > 0.0 || lb.resized != lb.out
-}
-
-/// Whether `b` is a valid box that reaches into the image of a letterboxed view, not only onto the padding around it.
-fn is_on_image(b: &Xyxy, lb: &Letterbox) -> bool {
-    let [x1, y1] = lb.pad;
-    let (x2, y2) = (x1 + lb.resized[0] as f32, y1 + lb.resized[1] as f32);
-    let valid = b.to_array().iter().all(|v| v.is_finite()) && b.x2 > b.x1 && b.y2 > b.y1;
-    valid && b.x2 > x1 && b.x1 < x2 && b.y2 > y1 && b.y1 < y2
+crate::short_fns! {
+    #[inline] fn has_letterbox_padding(lb: &Letterbox) -> bool => lb.pad[0] > 0.0 || lb.pad[1] > 0.0 || lb.resized != lb.out;
+    fn is_on_image(b: &Xyxy, lb: &Letterbox) -> bool => { let [x1, y1] = lb.pad; let (x2, y2) = (x1 + lb.resized[0] as f32, y1 + lb.resized[1] as f32); let valid = b.to_array().iter().all(|v| v.is_finite()) && b.x2 > b.x1 && b.y2 > b.y1; valid && b.x2 > x1 && b.x1 < x2 && b.y2 > y1 && b.y1 < y2 } => "Whether `b` is a valid box that reaches into the image of a letterboxed view, not only onto the padding around it.";
 }
 
 /// `head` without a score for the boxes that lie only on the padding of their view. This way they take no place of
@@ -390,16 +333,7 @@ fn is_gpu_oom_or_limit(err: &OmniError) -> bool {
     }
 }
 
-pub(super) fn release_gpu_pool(device: Device) {
-    #[cfg(not(target_arch = "wasm32"))]
-    if !device.is_cpu()
-        && let Some(ctx) = folo_gpu::context_for(device)
-    {
-        let _ = ctx.release_memory();
-    }
-    #[cfg(target_arch = "wasm32")]
-    let _ = device;
-}
+crate::short_fns!(pub(super) fn release_gpu_pool(device: Device) => { #[cfg(not(target_arch = "wasm32"))] if !device.is_cpu() && let Some(ctx) = folo_gpu::context_for(device) { let _ = ctx.release_memory(); } #[cfg(target_arch = "wasm32")] let _ = device; };);
 
 /// Execute view index `range`, recursively splitting in half on GPU OOM / buffer-limit failures.
 pub(super) fn run_range_with_oom_fallback<T>(
@@ -441,28 +375,9 @@ fn run_vision_batch<M: OmniModel + ?Sized>(
     Ok(without_padding(head, chunk, nms)?.detections(nms, iou_alpha)?)
 }
 
-pub(super) fn target_dims_u32(image_size: [usize; 2], caller: &str) -> Result<(u32, u32)> {
-    let [w, h] = image_size;
-    let tw = u32::try_from(w)
-        .map_err(|_| OmniError::Invalid(format!("{caller}: model width {w} exceeds u32::MAX")))?;
-    let th = u32::try_from(h)
-        .map_err(|_| OmniError::Invalid(format!("{caller}: model height {h} exceeds u32::MAX")))?;
-    Ok((tw, th))
-}
-
-#[inline]
-pub(super) fn view_letterbox(
-    w: u32,
-    h: u32,
-    target_w: u32,
-    target_h: u32,
-    opts: &LetterboxOptions,
-) -> Letterbox {
-    if w == target_w && h == target_h {
-        Letterbox::identity(target_w, target_h)
-    } else {
-        Letterbox::compute(w, h, target_w, target_h, opts)
-    }
+crate::short_fns! {
+    pub(super) fn target_dims_u32(image_size: [usize; 2], caller: &str) -> Result<(u32, u32)> => { let [w, h] = image_size; let tw = u32::try_from(w) .map_err(|_| OmniError::Invalid(format!("{caller}: model width {w} exceeds u32::MAX")))?; let th = u32::try_from(h) .map_err(|_| OmniError::Invalid(format!("{caller}: model height {h} exceeds u32::MAX")))?; Ok((tw, th)) };
+    #[inline] pub(super) fn view_letterbox( w: u32, h: u32, target_w: u32, target_h: u32, opts: &LetterboxOptions, ) -> Letterbox => { if w == target_w && h == target_h { Letterbox::identity(target_w, target_h) } else { Letterbox::compute(w, h, target_w, target_h, opts) } };
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -639,11 +554,7 @@ mod tests {
     use crate::FoloOmniModel;
     use crate::error::OmniError;
 
-    fn rect_img(w: u32, h: u32, rx1: i64, ry1: i64, rx2: i64, ry2: i64) -> Image {
-        let mut img = Image::new(w, h, [40, 50, 60]);
-        img.fill_rect(rx1, ry1, rx2, ry2, [200, 90, 30]);
-        img
-    }
+    crate::short_fns!(fn rect_img(w: u32, h: u32, rx1: i64, ry1: i64, rx2: i64, ry2: i64) -> Image => { let mut img = Image::new(w, h, [40, 50, 60]); img.fill_rect(rx1, ry1, rx2, ry2, [200, 90, 30]); img };);
 
     fn tiled_test_model(o2o: bool) -> FoloOmniModel {
         let model = FoloOmniModel::new(
@@ -750,30 +661,10 @@ mod tests {
         assert_eq!(detect(&img, &cfg), (want, true));
     }
 
-    /// A view of 64x64 pixels that shows a part of an image, with padding if its shape is another.
-    fn view([x, y, width, height]: [u32; 4]) -> ViewSpec {
-        let opts = LetterboxOptions { scale_up: true, stride: None, center: true, pad_value: PAD_VALUE };
-        let letterbox = view_letterbox(width, height, 64, 64, &opts);
-        ViewSpec { crop: Some(TileRect { x, y, width, height }), letterbox }
-    }
-
-    fn detect_views(
-        model: &FoloOmniModel,
-        img: &Image,
-        views: &[ViewSpec],
-        nms: &NmsConfig,
-        batch: usize,
-    ) -> Vec<Vec<Detection>> {
-        let exec = VisionExecSpec { device: model.device(), dtype: model.weight_dtype() };
-        let (size, crop) = ([64, 64], &mut Image::new(1, 1, [0; 3]));
-        let out = run_views_batched(model, img, views, exec, size, PAD_VALUE, batch, nms, 0.5, crop, "test");
-        out.unwrap().into_iter().map(|(_, dets)| dets).collect()
-    }
-
-    /// An image, and views of it with and without padding.
-    fn mixed_views() -> (Image, [ViewSpec; 5]) {
-        let parts = [[0, 0, 64, 64], [4, 0, 24, 64], [50, 20, 64, 64], [0, 10, 90, 30], [96, 32, 64, 64]];
-        (rect_img(160, 96, 8, 12, 60, 44), parts.map(view))
+    crate::short_fns! {
+        fn view([x, y, width, height]: [u32; 4]) -> ViewSpec => { let opts = LetterboxOptions { scale_up: true, stride: None, center: true, pad_value: PAD_VALUE }; let letterbox = view_letterbox(width, height, 64, 64, &opts); ViewSpec { crop: Some(TileRect { x, y, width, height }), letterbox } } => "A view of 64x64 pixels that shows a part of an image, with padding if its shape is another.";
+        fn detect_views( model: &FoloOmniModel, img: &Image, views: &[ViewSpec], nms: &NmsConfig, batch: usize, ) -> Vec<Vec<Detection>> => { let exec = VisionExecSpec { device: model.device(), dtype: model.weight_dtype() }; let (size, crop) = ([64, 64], &mut Image::new(1, 1, [0; 3])); let out = run_views_batched(model, img, views, exec, size, PAD_VALUE, batch, nms, 0.5, crop, "test"); out.unwrap().into_iter().map(|(_, dets)| dets).collect() };
+        fn mixed_views() -> (Image, [ViewSpec; 5]) => { let parts = [[0, 0, 64, 64], [4, 0, 24, 64], [50, 20, 64, 64], [0, 10, 90, 30], [96, 32, 64, 64]]; (rect_img(160, 96, 8, 12, 60, 44), parts.map(view)) } => "An image, and views of it with and without padding.";
     }
 
     /// Boxes on the padding of a view take no place of `max_det` and change no other box, whatever is in the batch.

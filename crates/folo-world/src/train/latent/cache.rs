@@ -24,56 +24,26 @@ folo_data::data_structs! {
 }
 
 impl CachedLatentEpisode {
-    /// Borrow the contiguous `[C_z, H_z, W_z]` latent slice for frame `frame_idx`.
-    #[inline]
-    pub fn frame_slice(&self, frame_idx: usize, frame_elems: usize) -> Option<&[f32]> {
-        slice_frame(&self.latents, frame_idx, self.num_frames, frame_elems)
-    }
-
-    /// Borrow the contiguous horizontally flipped `[C_z, H_z, W_z]` latent slice for frame `frame_idx`.
-    #[inline]
-    pub fn flipped_frame_slice(&self, frame_idx: usize, frame_elems: usize) -> Option<&[f32]> {
-        slice_frame(self.latents_flipped.as_deref()?, frame_idx, self.num_frames, frame_elems)
+    crate::short_fns! {
+        #[inline] pub fn frame_slice(&self, frame_idx: usize, frame_elems: usize) -> Option<&[f32]> => slice_frame(&self.latents, frame_idx, self.num_frames, frame_elems) => "Borrow the contiguous `[C_z, H_z, W_z]` latent slice for frame `frame_idx`.";
+        #[inline] pub fn flipped_frame_slice(&self, frame_idx: usize, frame_elems: usize) -> Option<&[f32]> => slice_frame(self.latents_flipped.as_deref()?, frame_idx, self.num_frames, frame_elems) => "Borrow the contiguous horizontally flipped `[C_z, H_z, W_z]` latent slice for frame `frame_idx`.";
     }
 }
 
-#[inline]
-fn slice_frame(buf: &[f32], frame_idx: usize, num_frames: usize, frame_elems: usize) -> Option<&[f32]> {
-    if frame_idx >= num_frames {
-        return None;
-    }
-    let off = frame_idx.checked_mul(frame_elems)?;
-    buf.get(off..off.checked_add(frame_elems)?)
-}
+crate::short_fns!(#[inline] fn slice_frame(buf: &[f32], frame_idx: usize, num_frames: usize, frame_elems: usize) -> Option<&[f32]> => { if frame_idx >= num_frames { return None; } let off = frame_idx.checked_mul(frame_elems)?; buf.get(off..off.checked_add(frame_elems)?) };);
 
-/// Pre-encoded latent episode cache storing every training episode encoded once through a frozen
-/// [`WorldVae`] in batched `no_grad` passes on `vae.device()`.
-#[derive(Debug, Clone)]
-pub struct LatentEpisodeCache {
-    pub(super) episodes: Vec<CachedLatentEpisode>,
-    pub(super) action_space: ActionSpace,
-    pub(super) has_rewards: bool,
-    pub(super) has_dones: bool,
-    image_size: [u32; 2],
-    pub(super) latent_channels: usize,
-    pub(super) latent_hw: [usize; 2],
-    downsample: usize,
-    latent_scale: f32,
-    vae_dtype: DType,
-    vae_fingerprint: u64,
+crate::pub_structs! {
+    #[doc = "Pre-encoded latent episode cache storing every training episode encoded once through a frozen\n[`WorldVae`] in batched `no_grad` passes on `vae.device()`."]
+    #[derive(Debug, Clone)]
+    pub struct LatentEpisodeCache {
+        pub(super) episodes: Vec<CachedLatentEpisode>, pub(super) action_space: ActionSpace, pub(super) has_rewards: bool,
+        pub(super) has_dones: bool, image_size: [u32; 2], pub(super) latent_channels: usize, pub(super) latent_hw: [usize; 2],
+        downsample: usize, latent_scale: f32, vae_dtype: DType, vae_fingerprint: u64,
+    }
 }
 
 impl LatentEpisodeCache {
-    /// Pre-encode every episode of `ds` at `image_size` (`[width, height]`) through frozen `vae`
-    /// using chunks of `encode_batch_size` frames on `vae.device()`.
-    pub fn build(
-        ds: &dyn WorldDataset,
-        vae: &WorldVae,
-        image_size: [u32; 2],
-        encode_batch_size: usize,
-    ) -> Result<Self> {
-        Self::build_with_flip(ds, vae, image_size, encode_batch_size, false)
-    }
+    crate::short_fns!(pub fn build( ds: &dyn WorldDataset, vae: &WorldVae, image_size: [u32; 2], encode_batch_size: usize, ) -> Result<Self> => Self::build_with_flip(ds, vae, image_size, encode_batch_size, false) => "Pre-encode every episode of `ds` at `image_size` (`[width, height]`) through frozen `vae`\nusing chunks of `encode_batch_size` frames on `vae.device()`.";);
 
     /// Pre-encode every episode of `ds` at `image_size` through frozen `vae`, optionally also
     /// pre-encoding horizontally flipped frames (`include_flipped = true`) so `augment.flip_lr > 0`
@@ -190,30 +160,10 @@ impl LatentEpisodeCache {
         fn memory_bytes(&self) -> usize => self.episodes.iter().map(|e| (e.latents.len() + e.latents_flipped.as_ref().map_or(0, Vec::len)) * size_of::<f32>()).sum() => "Total host memory (bytes) occupied by the stored `f32` latent buffers.";
     }
 
-    /// Borrow cached episode `ep`.
-    pub fn episode(&self, ep: usize) -> Option<&CachedLatentEpisode> {
-        self.episodes.get(ep)
-    }
-
-    /// Borrow the contiguous `[C_z, H_z, W_z]` latent slice for `(ep, frame)`.
-    pub fn frame_slice(&self, ep: usize, frame: usize) -> Option<&[f32]> {
-        self.episodes.get(ep)?.frame_slice(frame, self.frame_elems())
-    }
-
-    /// Borrow the contiguous horizontally flipped `[C_z, H_z, W_z]` latent slice for `(ep, frame)`.
-    pub fn flipped_frame_slice(&self, ep: usize, frame: usize) -> Option<&[f32]> {
-        self.episodes.get(ep)?.flipped_frame_slice(frame, self.frame_elems())
-    }
-
-    /// Materialise cached frame `(ep, frame)` as a `[1, C_z, H_z, W_z]` `F32` tensor on `device`.
-    pub fn frame_tensor(&self, ep: usize, frame: usize, device: Device) -> Result<Tensor> {
-        let slice = self.frame_slice(ep, frame).ok_or_else(|| {
-            WorldError::Invalid(format!(
-                "LatentEpisodeCache: frame ({ep}, {frame}) out of bounds (episodes={})",
-                self.episodes.len()
-            ))
-        })?;
-        let [hz, wz] = self.latent_hw;
-        to_device_if_needed(Tensor::from_slice(slice, [1, self.latent_channels, hz, wz])?, device)
+    crate::short_fns! {
+        pub fn episode(&self, ep: usize) -> Option<&CachedLatentEpisode> => self.episodes.get(ep) => "Borrow cached episode `ep`.";
+        pub fn frame_slice(&self, ep: usize, frame: usize) -> Option<&[f32]> => self.episodes.get(ep)?.frame_slice(frame, self.frame_elems()) => "Borrow the contiguous `[C_z, H_z, W_z]` latent slice for `(ep, frame)`.";
+        pub fn flipped_frame_slice(&self, ep: usize, frame: usize) -> Option<&[f32]> => self.episodes.get(ep)?.flipped_frame_slice(frame, self.frame_elems()) => "Borrow the contiguous horizontally flipped `[C_z, H_z, W_z]` latent slice for `(ep, frame)`.";
+        pub fn frame_tensor(&self, ep: usize, frame: usize, device: Device) -> Result<Tensor> => { let slice = self.frame_slice(ep, frame).ok_or_else(|| { WorldError::Invalid(format!( "LatentEpisodeCache: frame ({ep}, {frame}) out of bounds (episodes={})", self.episodes.len() )) })?; let [hz, wz] = self.latent_hw; to_device_if_needed(Tensor::from_slice(slice, [1, self.latent_channels, hz, wz])?, device) } => "Materialise cached frame `(ep, frame)` as a `[1, C_z, H_z, W_z]` `F32` tensor on `device`.";
     }
 }

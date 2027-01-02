@@ -83,27 +83,15 @@ crate::data_structs! {
 }
 
 impl ClassifyDataset {
-    /// Images per class.
-    pub fn class_counts(&self) -> Vec<usize> {
-        let mut counts = vec![0; self.classes.len()];
-        self.entries.iter().for_each(|e| counts[e.class as usize] += 1);
-        counts
-    }
+    crate::short_fns!(pub fn class_counts(&self) -> Vec<usize> => { let mut counts = vec![0; self.classes.len()]; self.entries.iter().for_each(|e| counts[e.class as usize] += 1); counts } => "Images per class.";);
 }
 
 impl ClassifySource for ClassifyDataset {
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-    fn image(&self, index: usize) -> Result<Image> {
-        let e = self.entries.get(index).ok_or(DataError::OutOfRange { index, len: self.entries.len() })?;
-        read_image(&e.image)
-    }
-    fn label(&self, index: usize) -> u32 {
-        self.entries[index].class
-    }
-    fn class_names(&self) -> &[String] {
-        &self.classes
+    crate::short_fns! {
+        fn len(&self) -> usize => self.entries.len();
+        fn image(&self, index: usize) -> Result<Image> => { let e = self.entries.get(index).ok_or(DataError::OutOfRange { index, len: self.entries.len() })?; read_image(&e.image) };
+        fn label(&self, index: usize) -> u32 => self.entries[index].class;
+        fn class_names(&self) -> &[String] => &self.classes;
     }
 }
 

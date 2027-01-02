@@ -19,29 +19,18 @@ pub(super) trait WarpRow: Sync {
     fn row(&self, y: usize, flip_lr: bool, planes: [&mut [u8]; 3]) -> Range<usize>;
 }
 
-/// An affine warp of any kind, with all that its rows share worked out.
-pub(super) struct LineWarp<'p, 'a> {
-    plane: &'p Plane<'a>,
-    inv: Affine,
-    width: usize,
-    /// Smallest rectangle `[x0, y0, x1, y1]` around the tiles.
-    bounds: [i64; 4],
-    /// Whether no tile covers another, so that each can be read on its own.
-    disjoint: bool,
+crate::pub_structs! {
+    /// An affine warp of any kind, with all that its rows share worked out.
+    pub(super) struct LineWarp<'p, 'a> {
+        plane: &'p Plane<'a>, inv: Affine, width: usize, bounds: [i64; 4] => "Smallest rectangle `[x0, y0, x1, y1]` around the tiles.",
+        disjoint: bool => "Whether no tile covers another, so that each can be read on its own.",
+    }
 }
 
 impl<'p, 'a> LineWarp<'p, 'a> {
-    pub(super) fn new(plane: &'p Plane<'a>, inv: &Affine, width: usize) -> Self {
-        LineWarp { plane, inv: *inv, width, bounds: plane.bounds(), disjoint: plane.disjoint() }
-    }
-
-    /// Samples pixels `cols` one by one, each tap from whichever tile covers it.
-    fn pixels(&self, line: Line, cols: Range<usize>, [r, g, b]: [&mut [u8]; 3]) {
-        let (mut fu, mut fv) = (step_fp(line.u, cols.start, line.du), step_fp(line.v, cols.start, line.dv));
-        for x in cols {
-            [r[x], g[x], b[x]] = self.plane.sample(fu, fv);
-            (fu, fv) = (fu.wrapping_add(line.du), fv.wrapping_add(line.dv));
-        }
+    crate::short_fns! {
+        pub(super) fn new(plane: &'p Plane<'a>, inv: &Affine, width: usize) -> Self => { LineWarp { plane, inv: *inv, width, bounds: plane.bounds(), disjoint: plane.disjoint() } };
+        fn pixels(&self, line: Line, cols: Range<usize>, [r, g, b]: [&mut [u8]; 3]) => { let (mut fu, mut fv) = (step_fp(line.u, cols.start, line.du), step_fp(line.v, cols.start, line.dv)); for x in cols { [r[x], g[x], b[x]] = self.plane.sample(fu, fv); (fu, fv) = (fu.wrapping_add(line.du), fv.wrapping_add(line.dv)); } } => "Samples pixels `cols` one by one, each tap from whichever tile covers it.";
     }
 }
 

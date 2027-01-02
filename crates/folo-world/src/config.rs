@@ -32,15 +32,7 @@ folo_data::data_enums! {
 }
 
 impl WorldScale {
-    /// Canonical architecture name (also used in `.folo` `folo.arch`).
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::TinyTest => "folo-world-tiny",
-            Self::Nano => "folo-world-n",
-            Self::Small => "folo-world-s",
-            Self::Medium => "folo-world-m",
-        }
-    }
+    crate::short_fns!(pub const fn as_str(self) -> &'static str => { match self { Self::TinyTest => "folo-world-tiny", Self::Nano => "folo-world-n", Self::Small => "folo-world-s", Self::Medium => "folo-world-m", } } => "Canonical architecture name (also used in `.folo` `folo.arch`).";);
 
     /// Parse a scale name (`"tiny"`, `"folo-world-tiny"`, `"n"`, `"folo-world-n"`, etc.).
     pub fn parse(s: &str) -> Result<Self> {
@@ -55,29 +47,10 @@ impl WorldScale {
         }
     }
 
-    /// Convert from the wire [`WorldArch`] enum.
-    pub fn from_arch(arch: WorldArch) -> Result<Self> {
-        match arch {
-            WorldArch::FoloWorldN => Ok(Self::Nano),
-            WorldArch::FoloWorldS => Ok(Self::Small),
-            WorldArch::FoloWorldM => Ok(Self::Medium),
-            WorldArch::Unknown => Err(WorldError::Invalid("unsupported WorldArch::Unknown".into())),
-        }
-    }
-
-    /// Convert to the wire [`WorldArch`] enum (`None` for [`WorldScale::TinyTest`]).
-    pub const fn to_arch(self) -> Option<WorldArch> {
-        match self {
-            Self::TinyTest => None,
-            Self::Nano => Some(WorldArch::FoloWorldN),
-            Self::Small => Some(WorldArch::FoloWorldS),
-            Self::Medium => Some(WorldArch::FoloWorldM),
-        }
-    }
-
-    /// Exact architectural hyperparameters for this scale (current [`crate::WORLD_FORMAT_SPEC`]).
-    pub const fn spec(self) -> WorldScaleSpec {
-        self.spec_for_format(crate::io::WORLD_FORMAT_SPEC)
+    crate::short_fns! {
+        pub fn from_arch(arch: WorldArch) -> Result<Self> => { match arch { WorldArch::FoloWorldN => Ok(Self::Nano), WorldArch::FoloWorldS => Ok(Self::Small), WorldArch::FoloWorldM => Ok(Self::Medium), WorldArch::Unknown => Err(WorldError::Invalid("unsupported WorldArch::Unknown".into())), } } => "Convert from the wire [`WorldArch`] enum.";
+        pub const fn to_arch(self) -> Option<WorldArch> => { match self { Self::TinyTest => None, Self::Nano => Some(WorldArch::FoloWorldN), Self::Small => Some(WorldArch::FoloWorldS), Self::Medium => Some(WorldArch::FoloWorldM), } } => "Convert to the wire [`WorldArch`] enum (`None` for [`WorldScale::TinyTest`]).";
+        pub const fn spec(self) -> WorldScaleSpec => self.spec_for_format(crate::io::WORLD_FORMAT_SPEC) => "Exact architectural hyperparameters for this scale (current [`crate::WORLD_FORMAT_SPEC`]).";
     }
 
     /// Exact architectural hyperparameters for this scale at a given `.folo` world format `spec`
@@ -130,32 +103,17 @@ impl WorldScale {
 
 impl_display_from_str!(WorldScale);
 
-/// Action conditioning interface of a world model.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum WorldActionConfig {
-    /// Discrete actions in `0..num_actions` (an extra null token at index `num_actions` supports CFG).
-    Discrete {
-        /// Number of valid discrete actions (`>= 1`).
-        num_actions: usize,
-    },
-    /// Continuous action vectors of fixed dimension `dim` (an extra trailing conditioning flag `1.0` real /
-    /// `0.0` null keeps genuine zero actions distinct from CFG dropout).
-    Continuous {
-        /// Continuous action dimension (`>= 1`).
-        dim: usize,
-    },
+crate::pub_enums! {
+    /// Action conditioning interface of a world model.
+    #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)] #[serde(tag = "kind", rename_all = "snake_case")]
+    pub enum WorldActionConfig {
+        Discrete { num_actions: usize => "Number of valid discrete actions (`>= 1`).", } => "Discrete actions in `0..num_actions` (an extra null token at index `num_actions` supports CFG).",
+        Continuous { dim: usize => "Continuous action dimension (`>= 1`).", } => "Continuous action vectors of fixed dimension `dim` (an extra trailing conditioning flag `1.0` real /\n`0.0` null keeps genuine zero actions distinct from CFG dropout).",
+    }
 }
 
 impl WorldActionConfig {
-    /// Build a [`WorldActionConfig`] from a `folo-data` [`ActionSpace`].
-    pub fn from_action_space(space: &ActionSpace) -> Result<Self> {
-        space.validate()?;
-        Ok(match space {
-            ActionSpace::Discrete { names } => Self::Discrete { num_actions: names.len() },
-            ActionSpace::Continuous { dim, .. } => Self::Continuous { dim: *dim },
-        })
-    }
+    crate::short_fns!(pub fn from_action_space(space: &ActionSpace) -> Result<Self> => { space.validate()?; Ok(match space { ActionSpace::Discrete { names } => Self::Discrete { num_actions: names.len() }, ActionSpace::Continuous { dim, .. } => Self::Continuous { dim: *dim }, }) } => "Build a [`WorldActionConfig`] from a `folo-data` [`ActionSpace`].";);
 
     /// Build a [`WorldActionConfig`] from a `folo-api` [`WorldActionSpace`].
     pub fn from_api_action_space(space: &WorldActionSpace) -> Result<Self> {
@@ -184,52 +142,19 @@ impl WorldActionConfig {
         }
     }
 
-    /// True if discrete actions are configured.
-    pub const fn is_discrete(&self) -> bool {
-        matches!(self, Self::Discrete { .. })
-    }
-
-    /// True if continuous actions are configured.
-    pub const fn is_continuous(&self) -> bool {
-        matches!(self, Self::Continuous { .. })
-    }
-
-    /// Number of discrete actions, or dimension of continuous action vectors.
-    pub const fn size(&self) -> usize {
-        match self {
-            Self::Discrete { num_actions } => *num_actions,
-            Self::Continuous { dim } => *dim,
-        }
-    }
-
-    /// Validate `space` and verify its action config matches `self`, formatting any mismatch lazily.
-    pub(crate) fn check_matches_space(
-        &self,
-        space: &ActionSpace,
-        msg: impl FnOnce(&Self) -> String,
-    ) -> Result<()> {
-        let got = Self::from_action_space(space)?;
-        invalid_if!(got != *self, "{}", msg(&got));
-        Ok(())
+    crate::short_fns! {
+        pub const fn is_discrete(&self) -> bool => matches!(self, Self::Discrete { .. }) => "True if discrete actions are configured.";
+        pub const fn is_continuous(&self) -> bool => matches!(self, Self::Continuous { .. }) => "True if continuous actions are configured.";
+        pub const fn size(&self) -> usize => { match self { Self::Discrete { num_actions } => *num_actions, Self::Continuous { dim } => *dim, } } => "Number of discrete actions, or dimension of continuous action vectors.";
+        pub(crate) fn check_matches_space( &self, space: &ActionSpace, msg: impl FnOnce(&Self) -> String, ) -> Result<()> => { let got = Self::from_action_space(space)?; invalid_if!(got != *self, "{}", msg(&got)); Ok(()) } => "Validate `space` and verify its action config matches `self`, formatting any mismatch lazily.";
     }
 }
 
-/// Default per-frame channel count (`3` RGB channels for pixel-space world models).
-const fn default_latent_channels() -> usize {
-    3
-}
-
-fn is_default_latent_channels(c: &usize) -> bool {
-    *c == 3
-}
-
-pub(crate) fn is_false(b: &bool) -> bool {
-    !*b
-}
-
-/// Omit zero-valued optional sizes from serialized model configurations.
-pub(crate) fn is_zero_usize(v: &usize) -> bool {
-    *v == 0
+crate::short_fns! {
+    const fn default_latent_channels() -> usize => 3 => "Default per-frame channel count (`3` RGB channels for pixel-space world models).";
+    fn is_default_latent_channels(c: &usize) -> bool => *c == 3;
+    pub(crate) fn is_false(b: &bool) -> bool => !*b;
+    pub(crate) fn is_zero_usize(v: &usize) -> bool => *v == 0 => "Omit zero-valued optional sizes from serialized model configurations.";
 }
 
 /// Upper bound on opt-in recurrent spatial memory width (`WorldModelConfig::memory_channels`).
@@ -238,23 +163,17 @@ pub(crate) fn is_zero_usize(v: &usize) -> bool {
 /// arithmetic or exhaust memory before weight validation.
 pub(crate) const MAX_MEMORY_CHANNELS: usize = 512;
 
-/// Recurrent bottleneck memory architecture when [`WorldModelConfig::memory_channels`] `> 0`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MemoryKind {
-    /// 2-D convolutional GRU ([`crate::SpatialMemoryCell`], default).
-    #[default]
-    ConvGru,
-    /// Matrix-valued Gated DeltaNet + Titans/MIRAS associative spatial memory
-    /// ([`crate::DeltaMemoryCell`]).
-    DeltaNet,
+crate::pub_enums! {
+    /// Recurrent bottleneck memory architecture when [`WorldModelConfig::memory_channels`] `> 0`.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)] #[serde(rename_all = "snake_case")]
+    pub enum MemoryKind {
+        #[default] ConvGru => "2-D convolutional GRU ([`crate::SpatialMemoryCell`], default).",
+        DeltaNet => "Matrix-valued Gated DeltaNet + Titans/MIRAS associative spatial memory\n([`crate::DeltaMemoryCell`]).",
+    }
 }
 
 impl MemoryKind {
-    /// True if `self` is the default [`Self::ConvGru`] mode (used to omit the field on serde).
-    pub const fn is_default(&self) -> bool {
-        matches!(self, Self::ConvGru)
-    }
+    crate::short_fns!(pub const fn is_default(&self) -> bool => matches!(self, Self::ConvGru) => "True if `self` is the default [`Self::ConvGru`] mode (used to omit the field on serde).";);
 }
 
 folo_data::data_structs! {
@@ -277,24 +196,9 @@ folo_data::data_structs! {
 }
 
 impl WorldModelConfig {
-    /// Construct a configuration for `scale`, `image_size`, `context_len`, and `action`.
-    pub fn new(
-        scale: WorldScale,
-        image_size: [u32; 2],
-        context_len: usize,
-        action: WorldActionConfig,
-    ) -> Self {
-        let min_grid = ((image_size[0].max(image_size[1]) as usize) / 8).max(8);
-        Self { scale, context_len, image_size, action, max_grid_hw: min_grid.max(32), ..Self::default() }
-    }
-
-    /// Configure this model to operate in a [`crate::SpatialCodec`] latent space with `latent_channels`
-    /// channels per frame (`sets latent_space = true` so rollout engines require a paired codec even when
-    /// `latent_channels == 3`).
-    pub fn with_latent_channels(mut self, latent_channels: usize) -> Self {
-        self.latent_channels = latent_channels;
-        self.latent_space = true;
-        self
+    crate::short_fns! {
+        pub fn new( scale: WorldScale, image_size: [u32; 2], context_len: usize, action: WorldActionConfig, ) -> Self => { let min_grid = ((image_size[0].max(image_size[1]) as usize) / 8).max(8); Self { scale, context_len, image_size, action, max_grid_hw: min_grid.max(32), ..Self::default() } } => "Construct a configuration for `scale`, `image_size`, `context_len`, and `action`.";
+        pub fn with_latent_channels(mut self, latent_channels: usize) -> Self => { self.latent_channels = latent_channels; self.latent_space = true; self } => "Configure this model to operate in a [`crate::SpatialCodec`] latent space with `latent_channels`\nchannels per frame (`sets latent_space = true` so rollout engines require a paired codec even when\n`latent_channels == 3`).";
     }
 
     /// True if `self` and `other` define identical architecture, tensors, and conditioning (ignoring the
@@ -371,14 +275,9 @@ impl WorldModelConfig {
         Ok(())
     }
 
-    /// Total input channels fed into the UNet stem (`latent_channels * (1 + context_len)`).
-    pub const fn in_channels(&self) -> usize {
-        self.latent_channels * (1 + self.context_len)
-    }
-
-    /// Context tensor channel count (`latent_channels * context_len`).
-    pub const fn context_channels(&self) -> usize {
-        self.latent_channels * self.context_len
+    crate::short_fns! {
+        pub const fn in_channels(&self) -> usize => self.latent_channels * (1 + self.context_len) => "Total input channels fed into the UNet stem (`latent_channels * (1 + context_len)`).";
+        pub const fn context_channels(&self) -> usize => self.latent_channels * self.context_len => "Context tensor channel count (`latent_channels * context_len`).";
     }
 }
 

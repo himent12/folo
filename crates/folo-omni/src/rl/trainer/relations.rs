@@ -15,35 +15,20 @@ mod interaction;
 use controls::Controls;
 use interaction::{ConditionalMotion, Evidence};
 
-#[derive(Clone, Default)]
-struct Moments {
-    mean: f64,
-    ss: f64,
+crate::pub_structs! {
+    #[derive(Clone, Default)]
+    struct Moments { mean: f64, ss: f64, }
 }
 
 impl Moments {
     // Welford's update. Return the residual against the previous mean for covariance.
-    fn add(&mut self, x: f64, n: f64) -> f64 {
-        let delta = x - self.mean;
-        self.mean += delta / n;
-        self.ss += delta * (x - self.mean);
-        delta
-    }
+    crate::short_fns!(fn add(&mut self, x: f64, n: f64) -> f64 => { let delta = x - self.mean; self.mean += delta / n; self.ss += delta * (x - self.mean); delta };);
 }
 
-#[derive(Clone, Default)]
-struct Axis {
-    distance: Moments,
-    cross: f64,
-    motion: Moments,
-}
-
-pub(super) struct RelationPrior {
-    start: usize,
-    weights: Tensor,
-    continuous: bool,
-    conditional: Option<ConditionalMotion>,
-    actions: Tensor,
+crate::pub_structs! {
+    #[derive(Clone, Default)]
+    struct Axis { distance: Moments, cross: f64, motion: Moments, }
+    pub(super) struct RelationPrior { start: usize, weights: Tensor, continuous: bool, conditional: Option<ConditionalMotion>, actions: Tensor, }
 }
 
 impl RelationPrior {
@@ -246,17 +231,10 @@ impl RelationPrior {
 
 // Each pair [z, -z] has softmax sign expectation tanh(z), exactly
 // the greedy command in normalized coordinates.
-fn paired(values: &Tensor) -> Result<Tensor> {
-    let (batch, dim) = values.dims2()?;
-    let x = values.reshape([batch * dim, 1])?;
-    Ok(Tensor::cat(&[&x, &x.neg()?], 1)?)
-}
+crate::short_fns!(fn paired(values: &Tensor) -> Result<Tensor> => { let (batch, dim) = values.dims2()?; let x = values.reshape([batch * dim, 1])?; Ok(Tensor::cat(&[&x, &x.neg()?], 1)?) };);
 
-pub(super) struct RelationTargets {
-    actions: Tensor,
-    labels: Tensor,
-    continuous: bool,
-    batch: usize,
+crate::pub_structs! {
+    pub(super) struct RelationTargets { actions: Tensor, labels: Tensor, continuous: bool, batch: usize, }
 }
 
 impl RelationTargets {
@@ -283,38 +261,10 @@ mod tests {
     use folo_data::world::DoneFlag;
     use folo_world::WorldActionConfig;
 
-    fn discrete(n: usize) -> ActionSpace {
-        ActionSpace::Discrete { names: (0..n).map(|i| i.to_string()).collect() }
-    }
-
-    fn policy_config(feature_dim: usize, num_actions: usize) -> OmniActorCriticConfig {
-        OmniActorCriticConfig {
-            feature_dim,
-            feature_mode: OmniRlFeatureMode::ObjectRelations,
-            action: WorldActionConfig::Discrete { num_actions },
-            ..Default::default()
-        }
-    }
-
-    fn make_ep(
-        num_frames: usize,
-        actions_discrete: Vec<u32>,
-        actions_continuous: Vec<f32>,
-        dones: Vec<DoneFlag>,
-        features: Vec<f32>,
-        fdim: usize,
-        scored: Option<Vec<f32>>,
-    ) -> CachedRlEpisode {
-        let ep = OmniRlEpisode {
-            num_frames,
-            frame_shape: [1; 3],
-            frames: vec![0.; num_frames],
-            actions_discrete,
-            actions_continuous,
-            rewards: None,
-            dones,
-        };
-        CachedRlEpisode::new(ep, features, fdim, OmniRlFeatureMode::ObjectRelations, scored, 1.)
+    crate::short_fns! {
+        fn discrete(n: usize) -> ActionSpace => { ActionSpace::Discrete { names: (0..n).map(|i| i.to_string()).collect() } };
+        fn policy_config(feature_dim: usize, num_actions: usize) -> OmniActorCriticConfig => { OmniActorCriticConfig { feature_dim, feature_mode: OmniRlFeatureMode::ObjectRelations, action: WorldActionConfig::Discrete { num_actions }, ..Default::default() } };
+        fn make_ep( num_frames: usize, actions_discrete: Vec<u32>, actions_continuous: Vec<f32>, dones: Vec<DoneFlag>, features: Vec<f32>, fdim: usize, scored: Option<Vec<f32>>, ) -> CachedRlEpisode => { let ep = OmniRlEpisode { num_frames, frame_shape: [1; 3], frames: vec![0.; num_frames], actions_discrete, actions_continuous, rewards: None, dones, }; CachedRlEpisode::new(ep, features, fdim, OmniRlFeatureMode::ObjectRelations, scored, 1.) };
     }
 
     #[test]

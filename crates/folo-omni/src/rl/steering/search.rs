@@ -12,42 +12,19 @@ use crate::error::{Result, ensure_omni};
 use crate::rl::model::validate_action_space_compat;
 use crate::rl::{OmniActorCritic, OmniActorCriticConfig, OmniRlFeatureMode};
 
-pub(super) struct Probe {
-    pub command: Vec<f32>,
-    pub paths: Vec<Vec<Point>>,
-    scores: Vec<f64>,
+crate::pub_structs! {
+    pub(super) struct Probe { pub command: Vec<f32>, pub paths: Vec<Vec<Point>>, scores: Vec<f64>, }
 }
 
-fn mean(x: &[f64]) -> f64 {
-    x.iter().sum::<f64>() / x.len() as f64
-}
+crate::short_fns!(fn mean(x: &[f64]) -> f64 => x.iter().sum::<f64>() / x.len() as f64;);
 
 // Require an improvement of more than two paired standard errors. This
 // is a selection heuristic on fresh starts, not a significance test.
-fn improves(scores: &[f64], base: &[f64]) -> bool {
-    let n = scores.len() as f64;
-    let d = mean(scores) - mean(base);
-    let ss = scores.iter().zip(base).map(|(a, b)| (a - b - d).powi(2)).sum::<f64>();
-    d > 2. * (ss / (n * (n - 1.))).sqrt()
-}
+crate::short_fns!(fn improves(scores: &[f64], base: &[f64]) -> bool => { let n = scores.len() as f64; let d = mean(scores) - mean(base); let ss = scores.iter().zip(base).map(|(a, b)| (a - b - d).powi(2)).sum::<f64>(); d > 2. * (ss / (n * (n - 1.))).sqrt() };);
 
 // The columns a, b, a+b, ..., a+4b over integers mod 5 cover every
 // combination of any two axes once, even for a six-dimensional control.
-fn commands(dim: usize) -> impl Iterator<Item = Vec<f32>> {
-    const LEVELS: [f32; 5] = [0., -0.5, 0.5, -0.999, 0.999];
-    (0..if dim == 1 { 5 } else { 25 }).map(move |i| {
-        let (a, b) = (i % 5, i / 5);
-        (0..dim)
-            .map(|axis| {
-                LEVELS[match axis {
-                    0 => a,
-                    1 => b,
-                    _ => (a + b * (axis - 1)) % 5,
-                }]
-            })
-            .collect()
-    })
-}
+crate::short_fns!(fn commands(dim: usize) -> impl Iterator<Item = Vec<f32>> => { const LEVELS: [f32; 5] = [0., -0.5, 0.5, -0.999, 0.999]; (0..if dim == 1 { 5 } else { 25 }).map(move |i| { let (a, b) = (i % 5, i / 5); (0..dim) .map(|axis| { LEVELS[match axis { 0 => a, 1 => b, _ => (a + b * (axis - 1)) % 5, }] }) .collect() }) };);
 
 fn probe<M: OmniModel>(trials: &Trials<'_, M>, seed: u64) -> Result<Vec<Probe>> {
     let dim = trials.space.size();

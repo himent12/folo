@@ -46,33 +46,17 @@ pub(super) fn contrasting_action(space: &ActionSpace, current: &Action) -> Optio
     }
 }
 
-pub(super) struct HorizonAccum {
-    counts: Vec<u64>,
-    non_finite: Vec<bool>,
-    psnr_sum: Vec<f64>,
-    ssim_sum: Vec<f64>,
-    mse_sum: Vec<f64>,
-    delta_l1_sum: Vec<f64>,
-    motion_err_sum: Vec<f64>,
-    cl_delta_sum: Vec<f64>,
+crate::pub_structs! {
+    pub(super) struct HorizonAccum {
+        counts: Vec<u64>, non_finite: Vec<bool>, psnr_sum: Vec<f64>, ssim_sum: Vec<f64>, mse_sum: Vec<f64>, delta_l1_sum: Vec<f64>,
+        motion_err_sum: Vec<f64>, cl_delta_sum: Vec<f64>,
+    }
 }
 
 impl HorizonAccum {
-    pub(super) fn new(horizon: usize) -> Self {
-        Self {
-            counts: vec![0; horizon],
-            non_finite: vec![false; horizon],
-            psnr_sum: vec![0.0; horizon],
-            ssim_sum: vec![0.0; horizon],
-            mse_sum: vec![0.0; horizon],
-            delta_l1_sum: vec![0.0; horizon],
-            motion_err_sum: vec![0.0; horizon],
-            cl_delta_sum: vec![0.0; horizon],
-        }
-    }
-
-    pub(super) fn mark_non_finite(&mut self, h: usize) {
-        self.non_finite[h] = true;
+    crate::short_fns! {
+        pub(super) fn new(horizon: usize) -> Self => { Self { counts: vec![0; horizon], non_finite: vec![false; horizon], psnr_sum: vec![0.0; horizon], ssim_sum: vec![0.0; horizon], mse_sum: vec![0.0; horizon], delta_l1_sum: vec![0.0; horizon], motion_err_sum: vec![0.0; horizon], cl_delta_sum: vec![0.0; horizon], } };
+        pub(super) fn mark_non_finite(&mut self, h: usize) => { self.non_finite[h] = true; };
     }
 
     pub(super) fn add_step(
@@ -101,13 +85,7 @@ impl HorizonAccum {
         Ok(())
     }
 
-    pub(super) fn mean_motion_delta_error(&self) -> f64 {
-        let total_n: u64 = self.counts.iter().sum();
-        if total_n == 0 {
-            return 0.0;
-        }
-        self.motion_err_sum.iter().sum::<f64>() / (total_n as f64)
-    }
+    crate::short_fns!(pub(super) fn mean_motion_delta_error(&self) -> f64 => { let total_n: u64 = self.counts.iter().sum(); if total_n == 0 { return 0.0; } self.motion_err_sum.iter().sum::<f64>() / (total_n as f64) };);
 
     pub(super) fn finish_report(
         &self,
@@ -152,16 +130,12 @@ impl HorizonAccum {
     }
 }
 
-#[derive(Default)]
-pub(super) struct RewardDoneAccum {
-    reward_n: u64,
-    reward_non_finite: bool,
-    reward_abs_sum: f64,
-    done_n: u64,
-    done_non_finite: bool,
-    done_tp: u64,
-    done_fp: u64,
-    done_fn: u64,
+crate::pub_structs! {
+    #[derive(Default)]
+    pub(super) struct RewardDoneAccum {
+        reward_n: u64, reward_non_finite: bool, reward_abs_sum: f64, done_n: u64, done_non_finite: bool, done_tp: u64, done_fp: u64,
+        done_fn: u64,
+    }
 }
 
 impl RewardDoneAccum {
@@ -201,20 +175,9 @@ impl RewardDoneAccum {
         }
     }
 
-    fn reward_mae(&self) -> Option<f32> {
-        if self.reward_non_finite || self.reward_n == 0 {
-            return None;
-        }
-        let mae = (self.reward_abs_sum / self.reward_n as f64) as f32;
-        mae.is_finite().then_some(mae)
-    }
-
-    fn done_f1(&self) -> Option<f32> {
-        if self.done_non_finite || self.done_n == 0 {
-            return None;
-        }
-        let denom = 2 * self.done_tp + self.done_fp + self.done_fn;
-        (denom > 0).then(|| (2 * self.done_tp) as f32 / (denom as f32))
+    crate::short_fns! {
+        fn reward_mae(&self) -> Option<f32> => { if self.reward_non_finite || self.reward_n == 0 { return None; } let mae = (self.reward_abs_sum / self.reward_n as f64) as f32; mae.is_finite().then_some(mae) };
+        fn done_f1(&self) -> Option<f32> => { if self.done_non_finite || self.done_n == 0 { return None; } let denom = 2 * self.done_tp + self.done_fp + self.done_fn; (denom > 0).then(|| (2 * self.done_tp) as f32 / (denom as f32)) };
     }
 }
 
@@ -223,46 +186,16 @@ type StepMark = std::time::Instant;
 #[cfg(target_arch = "wasm32")]
 pub(super) struct StepMark;
 
-pub(super) struct StepTimer {
-    total_ms: f64,
-    steps: u64,
+crate::pub_structs! {
+    pub(super) struct StepTimer { total_ms: f64, steps: u64, }
 }
 
 impl StepTimer {
-    pub(super) fn new() -> Self {
-        Self { total_ms: 0.0, steps: 0 }
-    }
-
-    pub(super) fn mark(&self) -> StepMark {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            std::time::Instant::now()
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            StepMark
-        }
-    }
-
-    pub(super) fn record(&mut self, start: StepMark) {
-        self.record_batch(start, 1);
-    }
-
-    pub(super) fn record_batch(&mut self, _start: StepMark, count: u64) {
-        if count > 0 {
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                self.total_ms += _start.elapsed().as_secs_f64() * 1000.0;
-            }
-            self.steps += count;
-        }
-    }
-
-    pub(super) fn summary(&self) -> (f64, f64) {
-        if self.steps == 0 || self.total_ms <= 0.0 {
-            return (0.0, 0.0);
-        }
-        let step_ms = self.total_ms / self.steps as f64;
-        (step_ms, 1000.0 / step_ms)
+    crate::short_fns! {
+        pub(super) fn new() -> Self => { Self { total_ms: 0.0, steps: 0 } };
+        pub(super) fn mark(&self) -> StepMark => { #[cfg(not(target_arch = "wasm32"))] { std::time::Instant::now() } #[cfg(target_arch = "wasm32")] { StepMark } };
+        pub(super) fn record(&mut self, start: StepMark) => { self.record_batch(start, 1); };
+        pub(super) fn record_batch(&mut self, _start: StepMark, count: u64) => { if count > 0 { #[cfg(not(target_arch = "wasm32"))] { self.total_ms += _start.elapsed().as_secs_f64() * 1000.0; } self.steps += count; } };
+        pub(super) fn summary(&self) -> (f64, f64) => { if self.steps == 0 || self.total_ms <= 0.0 { return (0.0, 0.0); } let step_ms = self.total_ms / self.steps as f64; (step_ms, 1000.0 / step_ms) };
     }
 }

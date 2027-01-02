@@ -71,50 +71,20 @@ pub enum DataError {
     },
 }
 
-fn image_message(path: &std::path::Path, message: &str) -> String {
-    if path.as_os_str().is_empty() {
-        format!("image error: {message}")
-    } else {
-        format!("image error at {}: {message}", crate::paths::shown(path))
-    }
-}
+crate::short_fns!(fn image_message(path: &std::path::Path, message: &str) -> String => { if path.as_os_str().is_empty() { format!("image error: {message}") } else { format!("image error at {}: {message}", crate::paths::shown(path)) } };);
 
 impl DataError {
-    pub(crate) fn io(path: impl Into<PathBuf>, source: std::io::Error) -> Self {
-        DataError::Io { path: path.into(), source }
-    }
-
-    pub(crate) fn image(path: impl Into<PathBuf>, message: impl ToString) -> Self {
-        DataError::Image { path: path.into(), message: message.to_string() }
+    crate::short_fns! {
+        pub(crate) fn io(path: impl Into<PathBuf>, source: std::io::Error) -> Self => { DataError::Io { path: path.into(), source } };
+        pub(crate) fn image(path: impl Into<PathBuf>, message: impl ToString) -> Self => { DataError::Image { path: path.into(), message: message.to_string() } };
     }
 }
 
-/// Guards `path` and reads its contents as raw bytes.
-pub(crate) fn read_guarded(path: &std::path::Path) -> Result<Vec<u8>> {
-    let bytes = crate::guard::check(path)
-        .and_then(|()| crate::read::read_whole(path))
-        .map_err(|e| DataError::io(path, e))?;
-    file_log::note(path, file_log::FileRole::Description, &bytes)?;
-    Ok(bytes)
-}
-
-/// Guards `path` and reads its contents as UTF-8 text.
-pub(crate) fn read_string_guarded(path: &std::path::Path) -> Result<String> {
-    let text = crate::guard::check(path)
-        .and_then(|()| std::fs::read_to_string(path))
-        .map_err(|e| DataError::io(path, e))?;
-    file_log::note(path, file_log::FileRole::Description, text.as_bytes())?;
-    Ok(text)
-}
-
-/// Canonicalizes `path`, mapping errors to [`DataError::Io`].
-pub(crate) fn canonicalize_io(path: &std::path::Path) -> Result<PathBuf> {
-    std::fs::canonicalize(path).map_err(|e| DataError::io(path, e))
-}
-
-/// Writes `bytes` to `path`, mapping errors to [`DataError::Io`].
-pub(crate) fn write_io(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> Result<()> {
-    std::fs::write(path, bytes).map_err(|e| DataError::io(path, e))
+crate::short_fns! {
+    pub(crate) fn read_guarded(path: &std::path::Path) -> Result<Vec<u8>> => { let bytes = crate::guard::check(path) .and_then(|()| crate::read::read_whole(path)) .map_err(|e| DataError::io(path, e))?; file_log::note(path, file_log::FileRole::Description, &bytes)?; Ok(bytes) } => "Guards `path` and reads its contents as raw bytes.";
+    pub(crate) fn read_string_guarded(path: &std::path::Path) -> Result<String> => { let text = crate::guard::check(path) .and_then(|()| std::fs::read_to_string(path)) .map_err(|e| DataError::io(path, e))?; file_log::note(path, file_log::FileRole::Description, text.as_bytes())?; Ok(text) } => "Guards `path` and reads its contents as UTF-8 text.";
+    pub(crate) fn canonicalize_io(path: &std::path::Path) -> Result<PathBuf> => std::fs::canonicalize(path).map_err(|e| DataError::io(path, e)) => "Canonicalizes `path`, mapping errors to [`DataError::Io`].";
+    pub(crate) fn write_io(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> Result<()> => std::fs::write(path, bytes).map_err(|e| DataError::io(path, e)) => "Writes `bytes` to `path`, mapping errors to [`DataError::Io`].";
 }
 
 /// Retries a filesystem removal briefly on transient Windows sharing / directory-busy violations.

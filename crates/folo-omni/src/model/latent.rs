@@ -59,14 +59,9 @@ pub(crate) fn validate_latent_omni_vae_compat(
     Ok(())
 }
 
-/// Latent-space unified Vision + World model pairing a latent-mode [`FoloOmniModel`]
-/// (`config.latent_space == true`) with an owned [`WorldVae`] [`SpatialCodec`].
-///
-/// Mirrors [`folo_world::LatentFlowWorldModel`]: registers both `omni` and `vae` as [`folo_nn::Module`]
-/// children and returns `&self.vae` from [`WorldModel::codec`].
-pub struct LatentOmniModel {
-    omni: FoloOmniModel,
-    vae: WorldVae,
+crate::pub_structs! {
+    #[doc = "Latent-space unified Vision + World model pairing a latent-mode [`FoloOmniModel`]\n(`config.latent_space == true`) with an owned [`WorldVae`] [`SpatialCodec`].\n\nMirrors [`folo_world::LatentFlowWorldModel`]: registers both `omni` and `vae` as [`folo_nn::Module`]\nchildren and returns `&self.vae` from [`WorldModel::codec`]."]
+    pub struct LatentOmniModel { omni: FoloOmniModel, vae: WorldVae, }
 }
 
 impl LatentOmniModel {
@@ -93,26 +88,10 @@ impl LatentOmniModel {
         ref vae => vae: WorldVae = "Borrow the underlying [`WorldVae`] spatial codec.";
     }
 
-    /// Consume `self` and return `(omni, vae)`.
-    pub fn into_parts(self) -> (FoloOmniModel, WorldVae) {
-        (self.omni, self.vae)
-    }
-
-    fn encode_rgb_neg1(&self, rgb_neg1_to_1: &Tensor) -> Result<Tensor> {
-        Ok(self.vae.encode_neg_one(rgb_neg1_to_1)?)
-    }
-
-    fn forward_vision_with_opt_prior(
-        &self,
-        rgb_neg1_to_1: &Tensor,
-        prior: Option<&FuturePyramid>,
-    ) -> Result<(HeadOutputV2, OmniNeckFeatures, [Tensor; 3])> {
-        if self.omni.config().pixel_perception {
-            self.omni.forward_vision_inner(rgb_neg1_to_1, prior, false)
-        } else {
-            let z = self.encode_rgb_neg1(rgb_neg1_to_1)?;
-            self.omni.forward_vision_inner(&z, prior, false)
-        }
+    crate::short_fns! {
+        pub fn into_parts(self) -> (FoloOmniModel, WorldVae) => (self.omni, self.vae) => "Consume `self` and return `(omni, vae)`.";
+        fn encode_rgb_neg1(&self, rgb_neg1_to_1: &Tensor) -> Result<Tensor> => Ok(self.vae.encode_neg_one(rgb_neg1_to_1)?);
+        fn forward_vision_with_opt_prior( &self, rgb_neg1_to_1: &Tensor, prior: Option<&FuturePyramid>, ) -> Result<(HeadOutputV2, OmniNeckFeatures, [Tensor; 3])> => { if self.omni.config().pixel_perception { self.omni.forward_vision_inner(rgb_neg1_to_1, prior, false) } else { let z = self.encode_rgb_neg1(rgb_neg1_to_1)?; self.omni.forward_vision_inner(&z, prior, false) } };
     }
 
     /// Run single-frame vision detection on RGB `[-1, 1]` pixels (`[B, 3, H, W]`):
@@ -126,15 +105,7 @@ impl LatentOmniModel {
         self.forward_vision_with_opt_prior(rgb_neg1_to_1, None)
     }
 
-    /// Like [`Self::forward_vision`], fusing a world-predicted [`FuturePyramid`] via
-    /// [`crate::PredictiveFusionGate`] when enabled.
-    pub fn forward_vision_with_prior(
-        &self,
-        rgb_neg1_to_1: &Tensor,
-        prior: &FuturePyramid,
-    ) -> Result<(HeadOutputV2, OmniNeckFeatures, [Tensor; 3])> {
-        self.forward_vision_with_opt_prior(rgb_neg1_to_1, Some(prior))
-    }
+    crate::short_fns!(pub fn forward_vision_with_prior( &self, rgb_neg1_to_1: &Tensor, prior: &FuturePyramid, ) -> Result<(HeadOutputV2, OmniNeckFeatures, [Tensor; 3])> => self.forward_vision_with_opt_prior(rgb_neg1_to_1, Some(prior)) => "Like [`Self::forward_vision`], fusing a world-predicted [`FuturePyramid`] via\n[`crate::PredictiveFusionGate`] when enabled.";);
 
     fn detect_image_inner(
         &self,
@@ -202,48 +173,18 @@ impl LatentOmniModel {
         self.detect_image_inner(image, Some(prior), nms, iou_alpha)
     }
 
-    /// Detect objects on an arbitrary-resolution RGB [`Image`] in VAE latent space using SAHI-style
-    /// tiled inference ([`crate::detect_image_tiled`]), preserving small objects in high-resolution
-    /// frames.
-    pub fn detect_image_tiled(
-        &self,
-        image: &Image,
-        nms: &NmsConfig,
-        iou_alpha: f32,
-        tile_cfg: &OmniTileConfig,
-    ) -> Result<OmniTiledOutput> {
-        crate::engine::tiled::detect_image_tiled(self, image, nms, iou_alpha, tile_cfg)
-    }
+    crate::short_fns!(pub fn detect_image_tiled( &self, image: &Image, nms: &NmsConfig, iou_alpha: f32, tile_cfg: &OmniTileConfig, ) -> Result<OmniTiledOutput> => crate::engine::tiled::detect_image_tiled(self, image, nms, iou_alpha, tile_cfg) => "Detect objects on an arbitrary-resolution RGB [`Image`] in VAE latent space using SAHI-style\ntiled inference ([`crate::detect_image_tiled`]), preserving small objects in high-resolution\nframes.";);
 }
 
 folo_nn::impl_module_children!(LatentOmniModel => omni, vae);
 
 impl WorldModel for LatentOmniModel {
-    fn config(&self) -> &WorldModelConfig {
-        self.omni.world_config()
-    }
-
-    fn codec(&self) -> &dyn SpatialCodec {
-        &self.vae
-    }
-
-    fn supports_action_history(&self) -> bool {
-        self.omni.supports_action_history()
-    }
-
-    fn memory_shape(&self, batch: usize, latent_hw: [usize; 2]) -> Option<[usize; 4]> {
-        self.omni.memory_shape(batch, latent_hw)
-    }
-
-    fn predict_velocity(
-        &self,
-        x_t: &Tensor,
-        context: &Tensor,
-        t: &Tensor,
-        tau: &Tensor,
-        action: &Tensor,
-    ) -> folo_world::Result<VelocityOutput> {
-        self.predict_velocity_with_memory(x_t, context, t, tau, action, None)
+    crate::short_fns! {
+        fn config(&self) -> &WorldModelConfig => self.omni.world_config();
+        fn codec(&self) -> &dyn SpatialCodec => &self.vae;
+        fn supports_action_history(&self) -> bool => self.omni.supports_action_history();
+        fn memory_shape(&self, batch: usize, latent_hw: [usize; 2]) -> Option<[usize; 4]> => self.omni.memory_shape(batch, latent_hw);
+        fn predict_velocity( &self, x_t: &Tensor, context: &Tensor, t: &Tensor, tau: &Tensor, action: &Tensor, ) -> folo_world::Result<VelocityOutput> => self.predict_velocity_with_memory(x_t, context, t, tau, action, None);
     }
 
     fn predict_velocity_with_memory(

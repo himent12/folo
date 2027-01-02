@@ -50,51 +50,13 @@ impl ActionSpace {
         Ok(())
     }
 
-    /// True if this action space is discrete.
-    pub fn is_discrete(&self) -> bool {
-        matches!(self, ActionSpace::Discrete { .. })
-    }
-
-    /// True if this action space is continuous.
-    pub fn is_continuous(&self) -> bool {
-        matches!(self, ActionSpace::Continuous { .. })
-    }
-
-    /// Number of discrete actions, or `dim` for a continuous space.
-    pub fn size(&self) -> usize {
-        match self {
-            ActionSpace::Discrete { names } => names.len(),
-            ActionSpace::Continuous { dim, .. } => *dim,
-        }
-    }
-
-    /// Action or dimension names.
-    pub fn names(&self) -> &[String] {
-        match self {
-            ActionSpace::Discrete { names } | ActionSpace::Continuous { names, .. } => names,
-        }
-    }
-
-    /// Returns true if `action` has the matching kind and lies within bounds (all finite).
-    pub fn contains(&self, action: &Action) -> bool {
-        match (self, action) {
-            (ActionSpace::Discrete { names }, Action::Discrete(a)) => (*a as usize) < names.len(),
-            (ActionSpace::Continuous { dim, low, high, .. }, Action::Continuous(vals)) => {
-                vals.len() == *dim
-                    && vals.iter().enumerate().all(|(i, &v)| v.is_finite() && v >= low[i] && v <= high[i])
-            }
-            _ => false,
-        }
-    }
-
-    /// Neutral / no-op default action (`0` for discrete, `0.0` clamped to `[low, high]` for continuous).
-    pub fn default_action(&self) -> Action {
-        match self {
-            ActionSpace::Discrete { .. } => Action::Discrete(0),
-            ActionSpace::Continuous { dim, low, high, .. } => {
-                Action::Continuous((0..*dim).map(|i| 0.0f32.clamp(low[i], high[i])).collect())
-            }
-        }
+    crate::short_fns! {
+        pub fn is_discrete(&self) -> bool => matches!(self, ActionSpace::Discrete { .. }) => "True if this action space is discrete.";
+        pub fn is_continuous(&self) -> bool => matches!(self, ActionSpace::Continuous { .. }) => "True if this action space is continuous.";
+        pub fn size(&self) -> usize => { match self { ActionSpace::Discrete { names } => names.len(), ActionSpace::Continuous { dim, .. } => *dim, } } => "Number of discrete actions, or `dim` for a continuous space.";
+        pub fn names(&self) -> &[String] => { match self { ActionSpace::Discrete { names } | ActionSpace::Continuous { names, .. } => names, } } => "Action or dimension names.";
+        pub fn contains(&self, action: &Action) -> bool => { match (self, action) { (ActionSpace::Discrete { names }, Action::Discrete(a)) => (*a as usize) < names.len(), (ActionSpace::Continuous { dim, low, high, .. }, Action::Continuous(vals)) => { vals.len() == *dim && vals.iter().enumerate().all(|(i, &v)| v.is_finite() && v >= low[i] && v <= high[i]) } _ => false, } } => "Returns true if `action` has the matching kind and lies within bounds (all finite).";
+        pub fn default_action(&self) -> Action => { match self { ActionSpace::Discrete { .. } => Action::Discrete(0), ActionSpace::Continuous { dim, low, high, .. } => { Action::Continuous((0..*dim).map(|i| 0.0f32.clamp(low[i], high[i])).collect()) } } } => "Neutral / no-op default action (`0` for discrete, `0.0` clamped to `[low, high]` for continuous).";
     }
 }
 
@@ -108,20 +70,9 @@ crate::data_enums! {
 }
 
 impl Action {
-    /// Returns the discrete action index if this is [`Action::Discrete`].
-    pub fn as_discrete(&self) -> Option<u32> {
-        match self {
-            Action::Discrete(a) => Some(*a),
-            Action::Continuous(_) => None,
-        }
-    }
-
-    /// Returns the continuous vector if this is [`Action::Continuous`].
-    pub fn as_continuous(&self) -> Option<&[f32]> {
-        match self {
-            Action::Continuous(v) => Some(v),
-            Action::Discrete(_) => None,
-        }
+    crate::short_fns! {
+        pub fn as_discrete(&self) -> Option<u32> => { match self { Action::Discrete(a) => Some(*a), Action::Continuous(_) => None, } } => "Returns the discrete action index if this is [`Action::Discrete`].";
+        pub fn as_continuous(&self) -> Option<&[f32]> => { match self { Action::Continuous(v) => Some(v), Action::Discrete(_) => None, } } => "Returns the continuous vector if this is [`Action::Continuous`].";
     }
 }
 
@@ -136,26 +87,15 @@ crate::data_enums! {
 }
 
 impl DoneFlag {
-    /// Converts a wire byte (`0`, `1`, `2`) into a [`DoneFlag`].
-    pub fn from_u8(v: u8) -> Option<Self> {
-        [Self::Running, Self::Terminated, Self::Truncated].get(v as usize).copied()
-    }
-
-    /// Wire byte representation (`0`, `1`, or `2`).
-    pub fn as_u8(self) -> u8 {
-        self as u8
-    }
-
-    /// True if the episode ended (terminated or truncated).
-    pub fn is_done(self) -> bool {
-        !matches!(self, Self::Running)
+    crate::short_fns! {
+        pub fn from_u8(v: u8) -> Option<Self> => [Self::Running, Self::Terminated, Self::Truncated].get(v as usize).copied() => "Converts a wire byte (`0`, `1`, `2`) into a [`DoneFlag`].";
+        pub fn as_u8(self) -> u8 => self as u8 => "Wire byte representation (`0`, `1`, or `2`).";
+        pub fn is_done(self) -> bool => !matches!(self, Self::Running) => "True if the episode ended (terminated or truncated).";
     }
 }
 
 impl Serialize for DoneFlag {
-    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        serializer.serialize_u8(self.as_u8())
-    }
+    crate::short_fns!(fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> => serializer.serialize_u8(self.as_u8()););
 }
 
 impl<'de> Deserialize<'de> for DoneFlag {

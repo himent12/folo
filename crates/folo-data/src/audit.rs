@@ -81,10 +81,7 @@ crate::data_structs! {
 }
 
 impl AuditOptions {
-    /// Enables 64-bit `dHash` perceptual near-duplicate detection with the given maximum Hamming distance.
-    pub const fn perceptual(max_hamming_distance: u32) -> Self {
-        Self { perceptual: true, max_hamming_distance }
-    }
+    crate::short_fns!(pub const fn perceptual(max_hamming_distance: u32) -> Self => { Self { perceptual: true, max_hamming_distance } } => "Enables 64-bit `dHash` perceptual near-duplicate detection with the given maximum Hamming distance.";);
 }
 
 impl AuditReport {
@@ -98,18 +95,10 @@ impl AuditReport {
         fn is_clean(&self) -> bool => self.duplicate_groups.is_empty() && self.near_duplicate_groups.is_empty() && self.unreadable.is_empty() => "True when no duplicates, near-duplicates, leakage, or unreadable images were found.";
     }
 
-    /// True if any exact or perceptual duplicate group includes both `train` and `val`.
-    pub fn has_train_val_leakage(&self) -> bool {
-        let has_tv = |s: &[Split]| s.contains(&Split::Train) && s.contains(&Split::Val);
-        self.split_leakage.iter().any(|l| has_tv(&l.splits))
-            || self.near_duplicate_leakage.iter().any(|l| has_tv(&l.splits))
-    }
+    crate::short_fns!(pub fn has_train_val_leakage(&self) -> bool => { let has_tv = |s: &[Split]| s.contains(&Split::Train) && s.contains(&Split::Val); self.split_leakage.iter().any(|l| has_tv(&l.splits)) || self.near_duplicate_leakage.iter().any(|l| has_tv(&l.splits)) } => "True if any exact or perceptual duplicate group includes both `train` and `val`.";);
 }
 
-#[inline]
-fn rgb_luma(px: &[u8; 3]) -> u64 {
-    77 * px[0] as u64 + 150 * px[1] as u64 + 29 * px[2] as u64
-}
+crate::short_fns!(#[inline] fn rgb_luma(px: &[u8; 3]) -> u64 => 77 * px[0] as u64 + 150 * px[1] as u64 + 29 * px[2] as u64;);
 
 /// Computes the 64-bit horizontal gradient difference hash (`dHash`) of an RGB [`Image`].
 ///
@@ -159,34 +148,18 @@ pub fn dhash_image(image: &Image) -> u64 {
     hash
 }
 
-/// Decodes encoded image bytes (honouring EXIF orientation) and returns its 64-bit `dHash`.
-pub fn dhash_bytes(bytes: &[u8]) -> Result<u64> {
-    Ok(dhash_image(&crate::par::serial(|| crate::image::decode(bytes))?))
+crate::short_fns! {
+    pub fn dhash_bytes(bytes: &[u8]) -> Result<u64> => Ok(dhash_image(&crate::par::serial(|| crate::image::decode(bytes))?)) => "Decodes encoded image bytes (honouring EXIF orientation) and returns its 64-bit `dHash`.";
+    pub fn dhash_file(path: &Path) -> Result<u64> => Ok(dhash_image(&crate::read_image(path)?)) => "Reads and decodes the image at `path` (honouring EXIF orientation and [`crate::guard`]) and returns its `dHash`.";
+    #[inline] pub const fn hamming_distance(a: u64, b: u64) -> u32 => (a ^ b).count_ones() => "Hamming distance (`0..=64`) between two 64-bit perceptual hashes.";
+    pub fn audit_dataset(dataset: &LoadedDataset) -> AuditReport => audit_dataset_with(dataset, &AuditOptions::default()) => "Audits an opened [`LoadedDataset`] for exact duplicate images, split leakage, unreadable files, and unused classes.";
 }
 
-/// Reads and decodes the image at `path` (honouring EXIF orientation and [`crate::guard`]) and returns its `dHash`.
-pub fn dhash_file(path: &Path) -> Result<u64> {
-    Ok(dhash_image(&crate::read_image(path)?))
-}
-
-/// Hamming distance (`0..=64`) between two 64-bit perceptual hashes.
-#[inline]
-pub const fn hamming_distance(a: u64, b: u64) -> u32 {
-    (a ^ b).count_ones()
-}
-
-/// Audits an opened [`LoadedDataset`] for exact duplicate images, split leakage, unreadable files, and unused classes.
-pub fn audit_dataset(dataset: &LoadedDataset) -> AuditReport {
-    audit_dataset_with(dataset, &AuditOptions::default())
-}
-
-pub(crate) struct ScannedOk {
-    pub(crate) split: Split,
-    pub(crate) index: usize,
-    pub(crate) path: PathBuf,
-    pub(crate) byte_key: (u128, u64),
-    pub(crate) dhash: Option<u64>,
-    pub(crate) size: Option<(u32, u32)>,
+crate::pub_structs! {
+    pub(crate) struct ScannedOk {
+        pub(crate) split: Split, pub(crate) index: usize, pub(crate) path: PathBuf, pub(crate) byte_key: (u128, u64),
+        pub(crate) dhash: Option<u64>, pub(crate) size: Option<(u32, u32)>,
+    }
 }
 
 /// Scans every image in `dataset` in parallel and partitions results into readable entries and unreadable errors.
@@ -324,31 +297,16 @@ pub fn audit_dataset_with(dataset: &LoadedDataset, opts: &AuditOptions) -> Audit
     }
 }
 
-fn distinct_splits_of(splits: impl Iterator<Item = Split>) -> Vec<Split> {
-    let mut present = [false; 3];
-    for s in splits {
-        present[s as usize] = true;
-    }
-    Split::ALL.into_iter().filter(|&s| present[s as usize]).collect()
-}
+crate::short_fns!(fn distinct_splits_of(splits: impl Iterator<Item = Split>) -> Vec<Split> => { let mut present = [false; 3]; for s in splits { present[s as usize] = true; } Split::ALL.into_iter().filter(|&s| present[s as usize]).collect() };);
 
-pub(crate) struct Dsu {
-    parent: Vec<usize>,
-    rank: Vec<u8>,
+crate::pub_structs! {
+    pub(crate) struct Dsu { parent: Vec<usize>, rank: Vec<u8>, }
 }
 
 impl Dsu {
-    pub(crate) fn new(n: usize) -> Self {
-        Self { parent: (0..n).collect(), rank: vec![0; n] }
-    }
-
-    pub(crate) fn find(&mut self, mut x: usize) -> usize {
-        while self.parent[x] != x {
-            let p = self.parent[x];
-            self.parent[x] = self.parent[p];
-            x = p;
-        }
-        x
+    crate::short_fns! {
+        pub(crate) fn new(n: usize) -> Self => { Self { parent: (0..n).collect(), rank: vec![0; n] } };
+        pub(crate) fn find(&mut self, mut x: usize) -> usize => { while self.parent[x] != x { let p = self.parent[x]; self.parent[x] = self.parent[p]; x = p; } x };
     }
 
     pub(crate) fn union(&mut self, a: usize, b: usize) {
@@ -410,16 +368,7 @@ pub(crate) fn connect_hashes(hashes: &[u64], threshold: u32, dsu: &mut Dsu) {
     }
 }
 
-fn row_max_hamming(ha: u64, rest: &[u64]) -> u32 {
-    let mut best = 0u32;
-    for &hb in rest {
-        best = best.max(hamming_distance(ha, hb));
-        if best == 64 {
-            break;
-        }
-    }
-    best
-}
+crate::short_fns!(fn row_max_hamming(ha: u64, rest: &[u64]) -> u32 => { let mut best = 0u32; for &hb in rest { best = best.max(hamming_distance(ha, hb)); if best == 64 { break; } } best };);
 
 /// Exact maximum pairwise Hamming distance across distinct 64-bit hashes.
 pub(crate) fn exact_max_hamming(hashes: &[u64]) -> u32 {
@@ -442,18 +391,7 @@ pub(crate) fn exact_max_hamming(hashes: &[u64]) -> u32 {
         .reduce(|| 0, u32::max)
 }
 
-pub(crate) fn intern<K: Eq + std::hash::Hash, V>(
-    map: &mut HashMap<K, usize>,
-    vec: &mut Vec<V>,
-    key: K,
-    init: impl FnOnce() -> V,
-) -> usize {
-    *map.entry(key).or_insert_with(|| {
-        let id = vec.len();
-        vec.push(init());
-        id
-    })
-}
+crate::short_fns!(pub(crate) fn intern<K: Eq + std::hash::Hash, V>( map: &mut HashMap<K, usize>, vec: &mut Vec<V>, key: K, init: impl FnOnce() -> V, ) -> usize => *map.entry(key).or_insert_with(|| { let id = vec.len(); vec.push(init()); id }););
 
 /// Interns `(member_id, dhash)` pairs into unique hash buckets and connects them via `Dsu` within `threshold`.
 pub(crate) fn cluster_dhashes<M>(
@@ -531,28 +469,18 @@ fn cluster_perceptual(
     (near_groups, near_leakage)
 }
 
-/// Streaming 128-bit content hasher (two 64-bit multiply-rotate lanes over 8-byte words).
-pub(crate) struct Hasher128 {
-    a: u64,
-    b: u64,
-    tail: [u8; 8],
-    tail_len: usize,
-    total_len: u64,
+crate::pub_structs! {
+    /// Streaming 128-bit content hasher (two 64-bit multiply-rotate lanes over 8-byte words).
+    pub(crate) struct Hasher128 { a: u64, b: u64, tail: [u8; 8], tail_len: usize, total_len: u64, }
 }
 
 impl Hasher128 {
     const K1: u64 = 0x9e37_79b9_7f4a_7c15;
     const K2: u64 = 0xc2b2_ae3d_27d4_eb4f;
 
-    pub(crate) fn new() -> Self {
-        Self { a: 0x243f_6a88_85a3_08d3, b: 0x1319_8a2e_0370_7344, tail: [0; 8], tail_len: 0, total_len: 0 }
-    }
-
-    #[inline]
-    fn mix_word(&mut self, w: [u8; 8]) {
-        let v = u64::from_le_bytes(w);
-        self.a = (self.a ^ v).wrapping_mul(Self::K1).rotate_left(29);
-        self.b = (self.b ^ v.rotate_left(32)).wrapping_mul(Self::K2).rotate_left(31);
+    crate::short_fns! {
+        pub(crate) fn new() -> Self => { Self { a: 0x243f_6a88_85a3_08d3, b: 0x1319_8a2e_0370_7344, tail: [0; 8], tail_len: 0, total_len: 0 } };
+        #[inline] fn mix_word(&mut self, w: [u8; 8]) => { let v = u64::from_le_bytes(w); self.a = (self.a ^ v).wrapping_mul(Self::K1).rotate_left(29); self.b = (self.b ^ v.rotate_left(32)).wrapping_mul(Self::K2).rotate_left(31); };
     }
 
     pub(crate) fn update(&mut self, mut bytes: &[u8]) {
@@ -580,57 +508,19 @@ impl Hasher128 {
         }
     }
 
-    pub(crate) fn finish(self) -> u128 {
-        let mut last = [0u8; 8];
-        last[..self.tail_len].copy_from_slice(&self.tail[..self.tail_len]);
-        let v = u64::from_le_bytes(last) ^ ((self.tail_len as u64) << 56);
-        let a = crate::splitmix64(&mut ((self.a ^ self.total_len) ^ v));
-        let b =
-            crate::splitmix64(&mut ((self.b ^ self.total_len.rotate_left(32)) ^ v.wrapping_mul(Self::K1)));
-        ((a as u128) << 64) | b as u128
-    }
+    crate::short_fns!(pub(crate) fn finish(self) -> u128 => { let mut last = [0u8; 8]; last[..self.tail_len].copy_from_slice(&self.tail[..self.tail_len]); let v = u64::from_le_bytes(last) ^ ((self.tail_len as u64) << 56); let a = crate::splitmix64(&mut ((self.a ^ self.total_len) ^ v)); let b = crate::splitmix64(&mut ((self.b ^ self.total_len.rotate_left(32)) ^ v.wrapping_mul(Self::K1))); ((a as u128) << 64) | b as u128 };);
 }
 
-pub(crate) fn hash128(bytes: &[u8]) -> u128 {
-    let mut h = Hasher128::new();
-    h.update(bytes);
-    h.finish()
-}
-
-fn hash128_file_with_buf(path: &Path, buf: &mut [u8]) -> std::io::Result<(u128, u64)> {
-    crate::guard::check(path)?;
-    let mut file = std::fs::File::open(path)?;
-    let (mut h, mut total) = (Hasher128::new(), 0u64);
-    loop {
-        match file.read(buf) {
-            Ok(0) => return Ok((h.finish(), total)),
-            Ok(n) => {
-                h.update(&buf[..n]);
-                total += n as u64;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
+crate::short_fns! {
+    pub(crate) fn hash128(bytes: &[u8]) -> u128 => { let mut h = Hasher128::new(); h.update(bytes); h.finish() };
+    fn hash128_file_with_buf(path: &Path, buf: &mut [u8]) -> std::io::Result<(u128, u64)> => { crate::guard::check(path)?; let mut file = std::fs::File::open(path)?; let (mut h, mut total) = (Hasher128::new(), 0u64); loop { match file.read(buf) { Ok(0) => return Ok((h.finish(), total)), Ok(n) => { h.update(&buf[..n]); total += n as u64; } Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {} Err(e) => return Err(e), } } };
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn streaming_hash_matches_one_shot_across_chunk_sizes() {
-        let data: Vec<u8> = (0..1027).map(|i| (i * 37 + 11) as u8).collect();
-        let expected = hash128(&data);
-        for chunk in [1, 3, 7, 8, 9, 13, 64, 511, 1027] {
-            let mut h = Hasher128::new();
-            data.chunks(chunk).for_each(|p| h.update(p));
-            assert_eq!(h.finish(), expected, "chunk size {chunk}");
-        }
-        assert_ne!(hash128(b"abc"), hash128(b"abd"));
-        assert_ne!(hash128(b""), hash128(b"\0"));
-        assert_ne!(hash128(&[0u8; 8]), hash128(&[0u8; 9]));
-    }
+    crate::short_fns!(#[test] fn streaming_hash_matches_one_shot_across_chunk_sizes() => { let data: Vec<u8> = (0..1027).map(|i| (i * 37 + 11) as u8).collect(); let expected = hash128(&data); for chunk in [1, 3, 7, 8, 9, 13, 64, 511, 1027] { let mut h = Hasher128::new(); data.chunks(chunk).for_each(|p| h.update(p)); assert_eq!(h.finish(), expected, "chunk size {chunk}"); } assert_ne!(hash128(b"abc"), hash128(b"abd")); assert_ne!(hash128(b""), hash128(b"\0")); assert_ne!(hash128(&[0u8; 8]), hash128(&[0u8; 9])); };);
 
     #[test]
     fn dhash_invariance_and_multi_index_matches_bruteforce() {
@@ -685,9 +575,5 @@ mod tests {
         assert_eq!(opts, AuditOptions::perceptual(DEFAULT_DHASH_THRESHOLD));
     }
 
-    #[test]
-    #[should_panic(expected = "image buffer")]
-    fn dhash_image_panics_on_truncated_buffer() {
-        let _ = dhash_image(&Image { width: 9, height: 8, data: Vec::new() });
-    }
+    crate::short_fns!(#[test] #[should_panic(expected = "image buffer")] fn dhash_image_panics_on_truncated_buffer() => { let _ = dhash_image(&Image { width: 9, height: 8, data: Vec::new() }); };);
 }

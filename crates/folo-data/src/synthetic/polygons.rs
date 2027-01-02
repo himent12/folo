@@ -17,13 +17,7 @@ use std::path::{Path, PathBuf};
 /// Vertices of a full circle. The outline stays within 0.3% of the radius.
 const CIRCLE_POINTS: usize = 48;
 
-/// `n + 1` points of a circle from angle `from` over `sweep` radians, both ends included.
-fn arc(c: [f32; 2], r: f32, from: f32, sweep: f32, n: usize) -> impl Iterator<Item = [f32; 2]> {
-    (0..=n).map(move |i| {
-        let (s, co) = math::sin_cos(from + sweep * i as f32 / n as f32);
-        [c[0] + r * co, c[1] + r * s]
-    })
-}
+crate::short_fns!(fn arc(c: [f32; 2], r: f32, from: f32, sweep: f32, n: usize) -> impl Iterator<Item = [f32; 2]> => (0..=n).map(move |i| { let (s, co) = math::sin_cos(from + sweep * i as f32 / n as f32); [c[0] + r * co, c[1] + r * s] }) => "`n + 1` points of a circle from angle `from` over `sweep` radians, both ends included.";);
 
 /// The outline of a shape in pixels. A ring is one polygon whose two circles are joined by a bridge.
 fn outline(prims: &[Prim]) -> Vec<[f32; 2]> {
@@ -60,83 +54,33 @@ fn angle(x: f32, y: f32) -> f32 {
     0.5 * (lo + hi)
 }
 
-fn labels(objects: &[Object], width: u32, height: u32) -> Vec<SegLabel> {
-    objects
-        .iter()
-        .map(|o| {
-            let points: Vec<_> =
-                outline(&o.prims).iter().map(|p| [p[0] / width as f32, p[1] / height as f32]).collect();
-            SegLabel { class: o.class, polygon: clip_polygon(&points) }
-        })
-        .collect()
+crate::short_fns! {
+    fn labels(objects: &[Object], width: u32, height: u32) -> Vec<SegLabel> => objects .iter() .map(|o| { let points: Vec<_> = outline(&o.prims).iter().map(|p| [p[0] / width as f32, p[1] / height as f32]).collect(); SegLabel { class: o.class, polygon: clip_polygon(&points) } }) .collect();
+    pub fn generate_seg(cfg: &SyntheticConfig, index: usize) -> Result<SegSample> => Ok(sample(cfg, &cfg.kinds()?, index)) => "Image `index` (over train and val) of the dataset `cfg` describes, with outlines.";
+    fn sample(cfg: &SyntheticConfig, kinds: &[usize], index: usize) -> SegSample => { let scene = layout(cfg, kinds, index); let labels = labels(&scene.objects, scene.width, scene.height); SegSample { image: render_into(&scene, cfg.grain, &mut Canvas::new(0, 0)).image, labels } };
 }
 
-/// Image `index` (over train and val) of the dataset `cfg` describes, with outlines.
-pub fn generate_seg(cfg: &SyntheticConfig, index: usize) -> Result<SegSample> {
-    Ok(sample(cfg, &cfg.kinds()?, index))
-}
-
-fn sample(cfg: &SyntheticConfig, kinds: &[usize], index: usize) -> SegSample {
-    let scene = layout(cfg, kinds, index);
-    let labels = labels(&scene.objects, scene.width, scene.height);
-    SegSample { image: render_into(&scene, cfg.grain, &mut Canvas::new(0, 0)).image, labels }
-}
-
-/// A synthetic segmentation split. Outlines are in memory, images are drawn on demand.
-#[derive(Clone, Debug)]
-pub struct SyntheticSegDataset {
-    cfg: SyntheticConfig,
-    kinds: Vec<usize>,
-    start: usize,
-    labels: Vec<Vec<SegLabel>>,
+crate::pub_structs! {
+    /// A synthetic segmentation split. Outlines are in memory, images are drawn on demand.
+    #[derive(Clone, Debug)]
+    pub struct SyntheticSegDataset { cfg: SyntheticConfig, kinds: Vec<usize>, start: usize, labels: Vec<Vec<SegLabel>>, }
 }
 
 impl SyntheticSegDataset {
-    /// The `split` part of the dataset `cfg` describes.
-    pub fn new(cfg: SyntheticConfig, split: Split) -> Result<Self> {
-        let kinds = cfg.kinds()?;
-        let range = cfg.split_range(split);
-        let start = range.start;
-        let labels = range
-            .into_par_iter()
-            .map(|i| {
-                let s = layout(&cfg, &kinds, i);
-                labels(&s.objects, s.width, s.height)
-            })
-            .collect();
-        Ok(SyntheticSegDataset { cfg, kinds, start, labels })
-    }
+    crate::short_fns!(pub fn new(cfg: SyntheticConfig, split: Split) -> Result<Self> => { let kinds = cfg.kinds()?; let range = cfg.split_range(split); let start = range.start; let labels = range .into_par_iter() .map(|i| { let s = layout(&cfg, &kinds, i); labels(&s.objects, s.width, s.height) }) .collect(); Ok(SyntheticSegDataset { cfg, kinds, start, labels }) } => "The `split` part of the dataset `cfg` describes.";);
 }
 
 impl TaskDataset<SegLabel> for SyntheticSegDataset {
-    fn len(&self) -> usize {
-        self.labels.len()
-    }
-    fn get(&self, index: usize) -> Result<SegSample> {
-        if index >= self.len() {
-            return Err(DataError::OutOfRange { index, len: self.len() });
-        }
-        Ok(sample(&self.cfg, &self.kinds, self.start + index))
-    }
-    fn labels(&self, index: usize) -> &[SegLabel] {
-        &self.labels[index]
-    }
-    fn class_names(&self) -> &[String] {
-        self.cfg.class_names()
-    }
-    fn layout(&self) -> &() {
-        &()
+    crate::short_fns! {
+        fn len(&self) -> usize => self.labels.len();
+        fn get(&self, index: usize) -> Result<SegSample> => { if index >= self.len() { return Err(DataError::OutOfRange { index, len: self.len() }); } Ok(sample(&self.cfg, &self.kinds, self.start + index)) };
+        fn labels(&self, index: usize) -> &[SegLabel] => &self.labels[index];
+        fn class_names(&self) -> &[String] => self.cfg.class_names();
+        fn layout(&self) -> &() => &();
     }
 }
 
-/// Writes the dataset in YOLO segmentation layout to the empty or new folder `dir` and returns its `data.yaml`.
-pub fn write_seg_yolo(cfg: &SyntheticConfig, dir: &Path, format: ImageFormat) -> Result<PathBuf> {
-    let kinds = cfg.kinds()?;
-    let header = format!("# FOLO synthetic segmentation dataset: {} images, seed {}", cfg.images, cfg.seed);
-    write_task(dir, [cfg.train_count(), cfg.images], format, cfg.class_names(), &header, "", |i| {
-        Ok(sample(cfg, &kinds, i))
-    })
-}
+crate::short_fns!(pub fn write_seg_yolo(cfg: &SyntheticConfig, dir: &Path, format: ImageFormat) -> Result<PathBuf> => { let kinds = cfg.kinds()?; let header = format!("# FOLO synthetic segmentation dataset: {} images, seed {}", cfg.images, cfg.seed); write_task(dir, [cfg.train_count(), cfg.images], format, cfg.class_names(), &header, "", |i| { Ok(sample(cfg, &kinds, i)) }) } => "Writes the dataset in YOLO segmentation layout to the empty or new folder `dir` and returns its `data.yaml`.";);
 
 #[cfg(test)]
 mod tests {
@@ -147,18 +91,7 @@ mod tests {
     use crate::rng::Rng;
     use folo_test_support::TestDir;
 
-    fn config() -> SyntheticConfig {
-        SyntheticConfig {
-            images: 10,
-            imgsz: 96,
-            seed: 5,
-            classes: SHAPES.map(String::from).to_vec(),
-            edge_fraction: 0.5,
-            empty_fraction: 0.0,
-            max_objects: 3,
-            ..SyntheticConfig::default()
-        }
-    }
+    crate::short_fns!(fn config() -> SyntheticConfig => { SyntheticConfig { images: 10, imgsz: 96, seed: 5, classes: SHAPES.map(String::from).to_vec(), edge_fraction: 0.5, empty_fraction: 0.0, max_objects: 3, ..SyntheticConfig::default() } };);
 
     #[test]
     fn outlines_cover_the_drawn_pixels_of_every_shape() {
