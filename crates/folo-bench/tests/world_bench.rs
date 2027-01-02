@@ -126,11 +126,15 @@ impl<R: FnMut(&WorldRolloutContext), S: FnMut(&mut WorldStepPrediction)> WorldEn
 }
 
 #[test]
-fn oracle_vs_copy_last_separation() {
+fn oracle_vs_copy_last_separation_determinism_and_golden() {
+    assert_eq!(WORLD_BENCH_ENGINE_VERSION, 1);
     let cfg = fast_suite_config();
-    let mut oracle = OracleEnvEntry::new();
-    let oracle_report = evaluate_world_suite(&cfg, &mut oracle).unwrap();
-    let copy_report = evaluate_world_suite(&cfg, &mut CopyLastEntry::new()).unwrap();
+    let run_oracle = || evaluate_world_suite(&cfg, &mut OracleEnvEntry::new()).unwrap();
+    let run_copy = || evaluate_world_suite(&cfg, &mut CopyLastEntry::new()).unwrap();
+    let (oracle_report, copy_report) = (in_pool(1, &run_oracle), in_pool(1, &run_copy));
+    let (oracle_json, copy_json) =
+        (serde_json::to_string(&oracle_report).unwrap(), serde_json::to_string(&copy_report).unwrap());
+    let (oracle_fp, copy_fp) = (oracle_report.fingerprint(), copy_report.fingerprint());
 
     assert_eq!(oracle_report.engine_version, WORLD_BENCH_ENGINE_VERSION);
     assert_eq!(oracle_report.config_fingerprint(), copy_report.config_fingerprint());
@@ -183,6 +187,26 @@ fn oracle_vs_copy_last_separation() {
     assert_eq!((cs.acs_divergence, cs.acs_accuracy), (0.0, Some(0.0)));
     assert!(cs.mean_centroid_err_px.unwrap() > os.mean_centroid_err_px.unwrap());
 
+    // Thread-count determinism and golden fingerprints / metric bits.
+    for threads in [1, 2, 3, 8] {
+        let (o, c) = (in_pool(threads, &run_oracle), in_pool(threads, &run_copy));
+        assert_eq!(
+            (o.fingerprint(), serde_json::to_string(&o).unwrap()),
+            (oracle_fp.clone(), oracle_json.clone())
+        );
+        assert_eq!(
+            (c.fingerprint(), serde_json::to_string(&c).unwrap()),
+            (copy_fp.clone(), copy_json.clone())
+        );
+    }
+    const RE_BLESS: &str = "world benchmark output changed: if intended, bump \
+                            folo_bench::world::WORLD_BENCH_ENGINE_VERSION and re-bless tests/world_bench.rs";
+    assert_eq!(oracle_fp, "ef96530847006a52fb84510c0c66784b", "{RE_BLESS}: oracle={oracle_fp:?}");
+    assert_eq!(copy_fp, "18524df8b1530b1ed9c10dcc133cfe4e", "{RE_BLESS}: copy={copy_fp:?}");
+    assert_eq!(cs.mean_psnr.to_bits(), 0x4034671abe7960bb, "{RE_BLESS}");
+    assert_eq!(cs.mean_ssim.to_bits(), 0x3feb6389f061363d, "{RE_BLESS}");
+    assert_eq!(cs.mean_centroid_err_px.unwrap().to_bits(), 0x4014f941d07e521d, "{RE_BLESS}");
+
     // Action-blind simulator: sharp physics, yet caught by Axis 2 (ACS = 0).
     let const_report = evaluate_world_suite(&cfg, &mut ConstantActionEntry::new()).unwrap();
     assert_eq!((const_report.summary.acs_divergence, const_report.summary.acs_accuracy), (0.0, Some(0.0)));
@@ -197,48 +221,8 @@ fn oracle_vs_copy_last_separation() {
         counterfactual_horizon: 4,
         ..cfg
     };
-    let env32 = evaluate_world_entry("arena", &cfg32, &mut oracle).unwrap();
+    let env32 = evaluate_world_entry("arena", &cfg32, &mut OracleEnvEntry::new()).unwrap();
     assert_eq!(env32.horizon.anchors.iter().map(|a| a.step).collect::<Vec<_>>(), HORIZON_ANCHORS);
-}
-
-#[test]
-fn determinism_and_golden_fingerprint() {
-    assert_eq!(WORLD_BENCH_ENGINE_VERSION, 1);
-    let cfg = fast_suite_config();
-    let run_oracle = || evaluate_world_suite(&cfg, &mut OracleEnvEntry::new()).unwrap();
-    let run_copy = || evaluate_world_suite(&cfg, &mut CopyLastEntry::new()).unwrap();
-
-    let (oracle_t1, copy_t1) = (in_pool(1, &run_oracle), in_pool(1, &run_copy));
-    let (oracle_json, copy_json) =
-        (serde_json::to_string(&oracle_t1).unwrap(), serde_json::to_string(&copy_t1).unwrap());
-    let (oracle_fp, copy_fp) = (oracle_t1.fingerprint(), copy_t1.fingerprint());
-
-    for threads in [1, 2, 3, 8] {
-        let (o, c) = (in_pool(threads, &run_oracle), in_pool(threads, &run_copy));
-        assert_eq!(
-            (o.fingerprint(), serde_json::to_string(&o).unwrap()),
-            (oracle_fp.clone(), oracle_json.clone())
-        );
-        assert_eq!(
-            (c.fingerprint(), serde_json::to_string(&c).unwrap()),
-            (copy_fp.clone(), copy_json.clone())
-        );
-    }
-
-    const RE_BLESS: &str = "world benchmark output changed: if intended, bump \
-                            folo_bench::world::WORLD_BENCH_ENGINE_VERSION and re-bless tests/world_bench.rs";
-    const GOLDEN_ORACLE_FP: &str = "ef96530847006a52fb84510c0c66784b";
-    const GOLDEN_COPY_FP: &str = "18524df8b1530b1ed9c10dcc133cfe4e";
-    const GOLDEN_COPY_PSNR_BITS: u64 = 0x4034671abe7960bb; // 20.402751831658616
-    const GOLDEN_COPY_SSIM_BITS: u64 = 0x3feb6389f061363d; // 0.8559007353703191
-    const GOLDEN_COPY_CENTROID_BITS: u64 = 0x4014f941d07e521d; // 5.24341512461663
-
-    assert_eq!(oracle_fp, GOLDEN_ORACLE_FP, "{RE_BLESS}: oracle={oracle_fp:?}");
-    assert_eq!(copy_fp, GOLDEN_COPY_FP, "{RE_BLESS}: copy={copy_fp:?}");
-    let centroid = copy_t1.summary.mean_centroid_err_px.unwrap();
-    assert_eq!(copy_t1.summary.mean_psnr.to_bits(), GOLDEN_COPY_PSNR_BITS, "{RE_BLESS}");
-    assert_eq!(copy_t1.summary.mean_ssim.to_bits(), GOLDEN_COPY_SSIM_BITS, "{RE_BLESS}");
-    assert_eq!(centroid.to_bits(), GOLDEN_COPY_CENTROID_BITS, "{RE_BLESS}");
 }
 
 #[test]

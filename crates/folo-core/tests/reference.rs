@@ -18,7 +18,6 @@ fn cp1(s: usize, pad: usize, groups: usize) -> Conv2dParams {
 fn pp(kernel: [usize; 2], stride: [usize; 2], padding: [usize; 2]) -> Pool2dParams {
     Pool2dParams { kernel, stride, padding }
 }
-
 fn assert_close(got: &[f32], want: &[f32], tol: f32, what: &str) {
     assert_eq!(got.len(), want.len(), "{what}: length");
     for (i, (g, w)) in got.iter().zip(want).enumerate() {
@@ -99,8 +98,10 @@ fn naive_conv_grads(x: &Tensor, w: &Tensor, r: &Tensor, p: &Conv2dParams) -> (Ve
 type ConvCase = (usize, usize, usize, [usize; 2], [usize; 2], Conv2dParams);
 
 fn check_conv_bwd((n, c, o, hw, k, prm): ConvCase, seed: u64, check_x: bool, tag: &str) -> Result<()> {
-    let x = randn(&[n, c, hw[0], hw[1]], seed).requires_grad_();
-    let w = randn(&[o, c / prm.groups, k[0], k[1]], seed + 100).requires_grad_();
+    let (x, w) = (
+        randn(&[n, c, hw[0], hw[1]], seed).requires_grad_(),
+        randn(&[o, c / prm.groups, k[0], k[1]], seed + 100).requires_grad_(),
+    );
     let y = x.conv2d_with(&w, None, &prm)?;
     let r = randn(y.dims(), seed + 200);
     let g = y.mul(&r)?.sum_all()?.backward()?;
@@ -113,22 +114,17 @@ fn check_conv_bwd((n, c, o, hw, k, prm): ConvCase, seed: u64, check_x: bool, tag
 }
 
 #[test]
-fn conv2d_matches_naive() -> Result<()> {
+fn conv2d_forward_and_backward_match_naive() -> Result<()> {
     #[rustfmt::skip]
-    let cases: [(ConvCase, bool); 11] = [
-        ((2, 3, 4, [9, 7], [3, 3], cp1(1, 1, 1)), true),
-        ((3, 4, 6, [8, 8], [3, 3], cp1(2, 1, 2)), false),
+    let fwd_cases: [(ConvCase, bool); 11] = [
+        ((2, 3, 4, [9, 7], [3, 3], cp1(1, 1, 1)), true),       ((3, 4, 6, [8, 8], [3, 3], cp1(2, 1, 2)), false),
         ((1, 3, 5, [10, 9], [3, 2], cp([1, 2], [2, 0], [2, 1], 1)), true),
-        ((2, 6, 6, [7, 7], [3, 3], cp1(1, 1, 6)), true),
-        ((2, 4, 8, [9, 9], [5, 5], cp1(2, 2, 4)), false),
-        ((2, 5, 7, [6, 6], [1, 1], cp1(1, 0, 1)), true),
-        ((1, 4, 4, [6, 6], [1, 1], cp1(2, 1, 1)), false),
-        ((1, 2, 3, [4, 4], [3, 3], cp1(1, 3, 1)), true),
-        ((2, 32, 48, [24, 24], [3, 3], cp1(1, 1, 1)), true),
-        ((4, 16, 16, [20, 20], [3, 3], cp1(2, 1, 1)), false),
-        ((1, 64, 32, [16, 16], [1, 1], cp1(1, 0, 1)), false),
+        ((2, 6, 6, [7, 7], [3, 3], cp1(1, 1, 6)), true),       ((2, 4, 8, [9, 9], [5, 5], cp1(2, 2, 4)), false),
+        ((2, 5, 7, [6, 6], [1, 1], cp1(1, 0, 1)), true),       ((1, 4, 4, [6, 6], [1, 1], cp1(2, 1, 1)), false),
+        ((1, 2, 3, [4, 4], [3, 3], cp1(1, 3, 1)), true),       ((2, 32, 48, [24, 24], [3, 3], cp1(1, 1, 1)), true),
+        ((4, 16, 16, [20, 20], [3, 3], cp1(2, 1, 1)), false),  ((1, 64, 32, [16, 16], [1, 1], cp1(1, 0, 1)), false),
     ];
-    for (i, ((n, c, o, hw, k, prm), bias)) in cases.into_iter().enumerate() {
+    for (i, ((n, c, o, hw, k, prm), bias)) in fwd_cases.into_iter().enumerate() {
         let (x, w) = (
             randn(&[n, c, hw[0], hw[1]], 100 + i as u64),
             randn(&[o, c / prm.groups, k[0], k[1]], 200 + i as u64),
@@ -141,14 +137,9 @@ fn conv2d_matches_naive() -> Result<()> {
             &format!("case {i}"),
         );
     }
-    Ok(())
-}
-
-#[test]
-fn conv2d_backward_matches_naive_over_geometries() -> Result<()> {
     check_conv_bwd((3, 24, 40, [18, 18], [3, 3], cp([2, 1], [1, 1], [1, 2], 2)), 400, true, "at scale")?;
     #[rustfmt::skip]
-    let cases: [ConvCase; 24] = [
+    let bwd_cases: [ConvCase; 24] = [
         (2, 3, 4, [9, 7], [3, 3], cp1(1, 1, 1)),     (2, 4, 6, [9, 8], [3, 3], cp1(2, 1, 2)),
         (1, 3, 5, [11, 10], [5, 5], cp1(3, 2, 1)),   (1, 3, 4, [10, 9], [3, 3], cp1(2, 0, 1)),
         (1, 2, 3, [9, 9], [4, 4], cp1(2, 1, 1)),     (1, 2, 3, [10, 11], [2, 2], cp1(3, 0, 1)),
@@ -164,19 +155,22 @@ fn conv2d_backward_matches_naive_over_geometries() -> Result<()> {
         (1, 3, 5, [9, 10], [3, 3], cp1(2, 2, 1)),    (1, 2, 3, [8, 8], [1, 1], cp1(3, 1, 1)),
         (2, 64, 64, [16, 16], [3, 3], cp1(2, 1, 1)),
     ];
-    for (i, c) in cases.into_iter().enumerate() {
+    for (i, c) in bwd_cases.into_iter().enumerate() {
         check_conv_bwd(c, 500 + i as u64, true, &format!("case {i}"))?;
     }
     Ok(())
 }
 
 #[test]
-fn pooling_and_upsample_match_naive() -> Result<()> {
+fn pooling_upsample_matmul_and_constructors_match_naive() -> Result<()> {
     let x = randn(&[2, 3, 9, 8], 500);
     let xv = f32s(&x);
-    #[rustfmt::skip]
-    let p_cases = [pp([2, 2], [2, 2], [0, 0]), pp([3, 3], [2, 2], [1, 1]), pp([5, 5], [1, 1], [2, 2]), pp([3, 2], [1, 2], [1, 0])];
-    for p in p_cases {
+    for p in [
+        pp([2, 2], [2, 2], [0, 0]),
+        pp([3, 3], [2, 2], [1, 1]),
+        pp([5, 5], [1, 1], [2, 2]),
+        pp([3, 2], [1, 2], [1, 0]),
+    ] {
         let ([oh, ow], mut mx, mut av) = (p.output_hw(9, 8).unwrap(), vec![], vec![]);
         for plane in 0..6 {
             for oy in 0..oh {
@@ -222,28 +216,24 @@ fn pooling_and_upsample_match_naive() -> Result<()> {
         "gap",
     );
     let u = x.upsample_nearest2d_hw([2, 3])?;
-    assert_eq!(u.dims(), &[2, 3, 18, 24]);
     assert!(
-        f32s(&u)
-            .iter()
-            .enumerate()
-            .all(|(i, &v)| v == xv[(i / 432) * 72 + ((i % 432) / 48) * 8 + ((i % 432) % 24) / 3])
+        u.dims() == [2, 3, 18, 24]
+            && f32s(&u)
+                .iter()
+                .enumerate()
+                .all(|(i, &v)| v == xv[(i / 432) * 72 + ((i % 432) / 48) * 8 + ((i % 432) % 24) / 3])
     );
     let big = randn(&[4, 32, 40, 40], 510);
     assert_eq!(f32s(&big.max_pool2d(5, 1, 2)?), f32s(&big.max_pool2d(3, 1, 1)?.max_pool2d(3, 1, 1)?));
-    Ok(())
-}
 
-#[test]
-fn matmul_and_constructors() -> Result<()> {
     let naive = |a: &[f32], b: &[f32], m: usize, k: usize, n: usize| -> Vec<f32> {
-        let mut out = Vec::with_capacity(m * n);
-        for i in 0..m {
-            for j in 0..n {
-                out.push((0..k).map(|p| a[i * k + p] as f64 * b[p * n + j] as f64).sum::<f64>() as f32);
-            }
-        }
-        out
+        (0..m)
+            .flat_map(|i| {
+                (0..n).map(move |j| {
+                    (0..k).map(|p| a[i * k + p] as f64 * b[p * n + j] as f64).sum::<f64>() as f32
+                })
+            })
+            .collect()
     };
     let (a, b) = (randn(&[2, 3, 5, 7], 600), randn(&[3, 7, 4], 601));
     let c = a.matmul(&b)?;
@@ -257,8 +247,8 @@ fn matmul_and_constructors() -> Result<()> {
             "batched",
         );
     }
-    let (x, w) = (randn(&[4, 6, 33], 602).transpose(0, 1)?, randn(&[33, 9], 603));
-    chk(&x.matmul(&w)?, &naive(&f32s(&x.contiguous()?), &f32s(&w), 24, 33, 9), 1e-5, "folded");
+    let (mx, mw) = (randn(&[4, 6, 33], 602).transpose(0, 1)?, randn(&[33, 9], 603));
+    chk(&mx.matmul(&mw)?, &naive(&f32s(&mx.contiguous()?), &f32s(&mw), 24, 33, 9), 1e-5, "folded");
     for (m, k, n, sa, sb, name) in
         [(70, 3000, 50, 604, 605, "k-split"), (300, 200, 500, 606, 607, "parallel")]
     {
@@ -297,7 +287,7 @@ fn matmul_and_constructors() -> Result<()> {
 }
 
 #[test]
-fn fused_conv_act_and_cat_match_composite() -> Result<()> {
+fn fused_conv_act_cat_and_edge_cases() -> Result<()> {
     let acts = [None, Some(UnaryOp::Silu), Some(UnaryOp::Relu), Some(UnaryOp::Sigmoid), Some(UnaryOp::Tanh)];
     #[rustfmt::skip]
     let cases = [
@@ -323,12 +313,11 @@ fn fused_conv_act_and_cat_match_composite() -> Result<()> {
             }
         }
     }
-    type CatCase<'a> = (usize, &'a [usize], usize, usize, usize, Conv2dParams);
     #[rustfmt::skip]
-    let cat_cases: [CatCase<'_>; 5] = [
-        (1, &[8, 8, 4], 16, 12, 1, cp1(1, 0, 1)), (2, &[16, 8], 24, 9, 3, cp1(1, 1, 1)),
-        (3, &[4, 4, 4, 4], 8, 10, 3, cp1(2, 1, 2)), (1, &[32, 32], 32, 20, 1, cp1(1, 0, 1)),
-        (2, &[6, 10], 16, 7, 3, cp1(1, 1, 16)),
+    let cat_cases = [
+        (1, &[8, 8, 4][..], 16, 12, 1, cp1(1, 0, 1)), (2, &[16, 8][..], 24, 9, 3, cp1(1, 1, 1)),
+        (3, &[4, 4, 4, 4][..], 8, 10, 3, cp1(2, 1, 2)), (1, &[32, 32][..], 32, 20, 1, cp1(1, 0, 1)),
+        (2, &[6, 10][..], 16, 7, 3, cp1(1, 1, 16)),
     ];
     for (i, &(n, cs, o, hw, k, prm)) in cat_cases.iter().enumerate() {
         let (_g, c): (_, usize) = (no_grad(), cs.iter().sum());
@@ -360,23 +349,33 @@ fn fused_conv_act_and_cat_match_composite() -> Result<()> {
         .mean_all()?
         .backward()?;
     assert_eq!((grads.get(&a).unwrap().dims(), grads.get(&bp).unwrap().dims()), (a.dims(), bp.dims()));
-    Ok(())
-}
 
-#[test]
-fn conv2d_edge_cases_recycled_nan_and_overflows() -> Result<()> {
-    let prm = cp1(1, 1, 1);
-    let (x, w) = (randn(&[1, 512, 4, 5], 1600), randn(&[1024, 512, 3, 3], 1601).mul_scalar(0.05)?);
-    chk(&x.conv2d_with(&w, None, &prm)?, &naive_conv(&x, &w, None, &prm), 1e-4, "large K");
-    let prm = cp([65536, 65536], [0, 0], [1, 1], 1);
-    let (x, w) = (randn(&[1, 2, 4, 4], 1700), randn(&[3, 2, 1, 1], 1701));
-    let y = x.conv2d_with(&w, None, &prm)?;
-    assert_eq!(y.dims(), [1, 3, 1, 1]);
-    chk(&y, &naive_conv(&x, &w, None, &prm), 1e-5, "huge stride");
-    let prm = cp([3, 5], [2, 1], [2, 3], 1);
-    let (x, w) = (randn(&[2, 3, 11, 13], 1702), randn(&[4, 3, 3, 2], 1703));
-    chk(&x.conv2d_with(&w, None, &prm)?, &naive_conv(&x, &w, None, &prm), 1e-4, "3x5 dilated");
-
+    // Edge cases, recycled NaN pool buffers, and overflow guards.
+    for (x, w, prm, tol, tag) in [
+        (
+            randn(&[1, 512, 4, 5], 1600),
+            randn(&[1024, 512, 3, 3], 1601).mul_scalar(0.05)?,
+            cp1(1, 1, 1),
+            1e-4,
+            "large K",
+        ),
+        (
+            randn(&[1, 2, 4, 4], 1700),
+            randn(&[3, 2, 1, 1], 1701),
+            cp([65536, 65536], [0, 0], [1, 1], 1),
+            1e-5,
+            "huge stride",
+        ),
+        (
+            randn(&[2, 3, 11, 13], 1702),
+            randn(&[4, 3, 3, 2], 1703),
+            cp([3, 5], [2, 1], [2, 3], 1),
+            1e-4,
+            "3x5 dilated",
+        ),
+    ] {
+        chk(&x.conv2d_with(&w, None, &prm)?, &naive_conv(&x, &w, None, &prm), tol, tag);
+    }
     #[rustfmt::skip]
     let nan_cases: [ConvCase; 6] = [
         (1, 32, 8, [11, 11], [3, 3], cp1(1, 1, 1)), (2, 24, 12, [13, 10], [5, 5], cp1(1, 2, 1)),
@@ -392,12 +391,10 @@ fn conv2d_edge_cases_recycled_nan_and_overflows() -> Result<()> {
         drop((0..2 * n * prm.groups + 4).map(|_| Tensor::full([len], f32::NAN)).collect::<Vec<_>>());
         check_conv_bwd(case, 1800 + i as u64, false, &format!("nan {i}"))?;
     }
-
     let (x, w, x2) = (Tensor::ones([1, 1, 1, 1]), Tensor::ones([1, 1, 1, 1]), Tensor::ones([1, 1, 2, 2]));
     for pad in [usize::MAX / 2 + 1, 1 << 33] {
-        assert!(x.conv2d(&w, None, 1, pad, 1, 1).is_err());
         let (_g, prm) = (no_grad(), cp([1, 1], [pad; 2], [1, 1], 1));
-        assert!(x.conv2d_act(&w, None, &prm, None).is_err());
+        assert!(x.conv2d(&w, None, 1, pad, 1, 1).is_err() && x.conv2d_act(&w, None, &prm, None).is_err());
         assert!(Tensor::conv2d_act_cat(&[&x, &x], &Tensor::ones([1, 2, 1, 1]), None, &prm, None).is_err());
     }
     assert!(x2.upsample_nearest2d(usize::MAX / 2 + 1).is_err() && x2.upsample_nearest2d(1 << 33).is_err());

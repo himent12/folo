@@ -60,14 +60,6 @@ pub(crate) fn save_classify(path: &Path, is_v2: bool) {
     model.save(path).unwrap();
 }
 
-/// A classifier with every value of some parameters replaced.
-fn save_damaged_classify(path: &Path, damage: &[(&str, f32)]) {
-    save_classify(path, false);
-    let model = FoloClassifier::open(path).unwrap();
-    damage_params(&model, damage);
-    model.save(path).unwrap();
-}
-
 pub(crate) fn save_obb(path: &Path, is_v2: bool, head: HeadMode) {
     let config = ModelConfig { head: head.as_str().into(), ..config(is_v2) };
     let mut model = obb::FoloObbModel::with_rng(&config, &mut Rng::seed(53)).unwrap();
@@ -198,23 +190,21 @@ fn classes_match_the_engine_in_every_pixel_format() {
         let result = classify_file(&model, &file, cr#"{"imgsz":96,"top_k":3}"#);
         assert_eq!(assert_classes(result.get(), &scores(img, 96), 3)["effective"]["imgsz"], 96);
     }
-}
 
-/// Softmax makes every probability NaN when one logit is NaN or infinite. That is not an answer.
-#[test]
-fn a_classifier_whose_scores_are_not_finite_gives_an_error() {
-    let dir = TestDir::new("ffi-classify-nan");
+    // Non-finite logits (NaN bias or overflowing finite weight product) must return Internal error.
     let (_pixels, view) = caller_frame(&synthetic_rgb_image(64, 64), FoloPixelFormat::Rgb24, 0);
-    // The weights of the second file are finite. Their products are not.
     let damages: [&[(&str, f32)]; 2] =
         [&[("head.linear.bias", f32::NAN)], &[("head.conv.bn.bias", 10.0), ("head.linear.weight", f32::MAX)]];
     for (i, damage) in damages.into_iter().enumerate() {
-        let weights = dir.join(format!("{i}.folo"));
-        save_damaged_classify(&weights, damage);
-        let model = open_classify(&weights, CPU);
+        let weights = dir.join(format!("nan-{i}.folo"));
+        save_classify(&weights, false);
+        let m = FoloClassifier::open(&weights).unwrap();
+        damage_params(&m, damage);
+        m.save(&weights).unwrap();
+        let m = open_classify(&weights, CPU);
         let mut out = ptr::dangling_mut();
-        let status = unsafe { folo_classify_predict_image(model.as_ptr(), &view, c"".as_ptr(), &mut out) };
-        assert_nonfinite_err(status, out.is_null(), "not finite numbers");
+        let st = unsafe { folo_classify_predict_image(m.as_ptr(), &view, c"".as_ptr(), &mut out) };
+        assert_nonfinite_err(st, out.is_null(), "not finite numbers");
     }
 }
 

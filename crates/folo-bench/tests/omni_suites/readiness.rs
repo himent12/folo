@@ -31,33 +31,28 @@ fn cap_of<'a>(sc: &'a OmniRealWorldScorecard, name: &str) -> &'a CapabilityScore
 }
 
 #[test]
-fn engine_versions_and_determinism_across_rayon_threads_and_detect_ms() {
+fn readiness_separation_determinism_and_detect_ms_invariance() {
     assert_eq!(OMNI_BENCH_ENGINE_VERSION, 1, "existing 6-axis omni engine version must stay untouched");
     assert_eq!(OMNI_READINESS_ENGINE_VERSION, 1);
 
     let cfg = fast_cfg("arena");
-    let r1 = assert_thread_deterministic(&[2, 4], &|| {
+    let tracker = assert_thread_deterministic(&[2, 4], &|| {
         evaluate_omni_readiness(&cfg, &mut DetectorKalmanTrackerEntry::new()).unwrap()
     });
     assert_eq!(
-        (r1.engine_version, r1.capabilities.len(), r1.fingerprint.len()),
+        (tracker.engine_version, tracker.capabilities.len(), tracker.fingerprint.len()),
         (OMNI_READINESS_ENGINE_VERSION, 8, 32)
     );
-    assert!(r1.is_finite());
-    assert_json_roundtrip(&r1);
+    assert!(tracker.is_finite());
+    assert_json_roundtrip(&tracker);
 
     // Wall-clock `detect_ms` must NOT alter the deterministic 128-bit fingerprint.
     let mut slow = WrapOmni::new(DetectorKalmanTrackerEntry::new()).without_fork().with_detect_ms(42.5);
     let r_slow = evaluate_omni_readiness(&cfg, &mut slow).unwrap();
-    assert_eq!((r_slow.fingerprint, r_slow.resolution_scaling[0].2), (r1.fingerprint, 42.5));
-    assert_ne!(r_slow.resolution_scaling[0].2, r1.resolution_scaling[0].2);
-}
+    assert_eq!((&r_slow.fingerprint, r_slow.resolution_scaling[0].2), (&tracker.fingerprint, 42.5));
+    assert_ne!(r_slow.resolution_scaling[0].2, tracker.resolution_scaling[0].2);
 
-#[test]
-fn tracker_beats_stateless_and_oracle_sets_upper_bound() {
-    let cfg = fast_cfg("arena");
     let oracle = evaluate_omni_readiness(&cfg, &mut OmniOracleEntry::new()).unwrap();
-    let tracker = evaluate_omni_readiness(&cfg, &mut DetectorKalmanTrackerEntry::new()).unwrap();
     let stateless = evaluate_omni_readiness(&cfg, &mut StatelessOracleVisionEntry::new()).unwrap();
     let copy = evaluate_omni_readiness(&cfg, &mut CopyLastOmniEntry::new()).unwrap();
 

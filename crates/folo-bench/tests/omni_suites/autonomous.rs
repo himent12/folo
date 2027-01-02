@@ -85,14 +85,16 @@ fn action_predicting_entry(
 }
 
 #[test]
-fn copy_last_autonomous_forecast_and_passive_stress() {
+fn copy_last_oracle_decline_determinism_and_flag_sensitivity() {
     let cfg = base_cfg("arena");
-    let report = evaluate_omni_entry(&cfg, &mut CopyLastOmniEntry::new()).unwrap();
-
+    let report = assert_thread_deterministic(&[4], &|| {
+        evaluate_omni_entry(&cfg, &mut CopyLastOmniEntry::new()).unwrap()
+    });
+    assert_eq!(report.fingerprint.len(), 32);
     assert_eq!(report.autonomous_forecast.iter().map(|f| f.horizon).collect::<Vec<_>>(), [1, 2, 4]);
     assert!(report.autonomous_forecast.iter().all(|f| (f.map50, f.map50_95, f.recall) == (0.0, 0.0, 0.0)));
 
-    let aw = report.autonomous_world.expect("copy-last must populate autonomous_world");
+    let aw = report.autonomous_world.as_ref().expect("copy-last must populate autonomous_world");
     assert!(aw.psnr_1.is_some() && aw.psnr_mean.is_some());
     assert_close_f64(aw.copy_last_delta_psnr.unwrap(), 0.0, 1e-9, "copy_last_delta_psnr");
     assert_eq!(
@@ -104,7 +106,6 @@ fn copy_last_autonomous_forecast_and_passive_stress() {
         ),
         (None, None, Some(0.0), Some(0.0))
     );
-
     assert_eq!(report.passive_stress_detection.len(), cfg.stress_conditions.len());
     for (p, a) in report.passive_stress_detection.iter().zip(&report.stress_detection) {
         assert_eq!(
@@ -119,7 +120,7 @@ fn copy_last_autonomous_forecast_and_passive_stress() {
         (&back.fingerprint, &back.autonomous_forecast, &back.passive_stress_detection),
         (&report.fingerprint, &report.autonomous_forecast, &report.passive_stress_detection)
     );
-    let back_aw = back.autonomous_world.expect("round-tripped autonomous_world");
+    let back_aw = back.autonomous_world.as_ref().expect("round-tripped autonomous_world");
     for (lbl, a, b) in [
         ("psnr_1", back_aw.psnr_1.unwrap(), aw.psnr_1.unwrap()),
         ("psnr_mean", back_aw.psnr_mean.unwrap(), aw.psnr_mean.unwrap()),
@@ -137,36 +138,27 @@ fn copy_last_autonomous_forecast_and_passive_stress() {
             x.oracle_gap_map50_mean,
         )
     };
-    assert_eq!(aw_opts(&back_aw), aw_opts(&aw));
-}
+    assert_eq!(aw_opts(back_aw), aw_opts(aw));
 
-#[test]
-fn oracle_declines_autonomous_rollout_and_cannot_masquerade() {
-    let cfg = base_cfg("arena");
-    for (label, report) in [
-        ("oracle", evaluate_omni_entry(&cfg, &mut OmniOracleEntry::new()).unwrap()),
+    // Simulator oracles decline Axis 3b/2b and omit additive JSON keys; oracle is thread-deterministic.
+    let oracle_rep = assert_thread_deterministic(&[4], &|| {
+        evaluate_omni_entry(&cfg, &mut OmniOracleEntry::new()).unwrap()
+    });
+    for (label, rep) in [
+        ("oracle", oracle_rep),
         ("stateless-oracle", evaluate_omni_entry(&cfg, &mut StatelessOracleVisionEntry::new()).unwrap()),
     ] {
-        assert!(report.autonomous_forecast.is_empty(), "{label}: must decline Axis 3b");
-        assert!(report.autonomous_world.is_none(), "{label}: must decline Axis 3b world");
-        assert!(report.passive_stress_detection.is_empty(), "{label}: simulator oracle must decline Axis 2b");
-
-        let val = serde_json::to_value(&report).unwrap();
-        let obj = val.as_object().unwrap();
+        assert!(
+            rep.autonomous_forecast.is_empty()
+                && rep.autonomous_world.is_none()
+                && rep.passive_stress_detection.is_empty(),
+            "{label}: must decline Axis 3b/2b"
+        );
+        let obj = serde_json::to_value(&rep).unwrap();
         for key in ["autonomous_forecast", "autonomous_world", "passive_stress_detection"] {
-            assert!(!obj.contains_key(key), "{label}: unexpected {key}");
+            assert!(obj.get(key).is_none(), "{label}: unexpected {key}");
         }
     }
-}
-
-#[test]
-fn autonomous_fingerprint_determinism_and_flag_sensitivity() {
-    let cfg = base_cfg("arena");
-    let r1 = assert_thread_deterministic(&[4], &|| {
-        evaluate_omni_entry(&cfg, &mut CopyLastOmniEntry::new()).unwrap()
-    });
-    assert_eq!(r1.fingerprint.len(), 32);
-    assert_thread_deterministic(&[4], &|| evaluate_omni_entry(&cfg, &mut OmniOracleEntry::new()).unwrap());
 
     // Each opt-in flag changes the fingerprint distinctly from default.
     let fp = |auto, passive| {
@@ -175,12 +167,14 @@ fn autonomous_fingerprint_determinism_and_flag_sensitivity() {
         evaluate_omni_entry(&c, &mut CopyLastOmniEntry::new()).unwrap().fingerprint
     };
     let (fp_default, fp_auto, fp_passive, fp_both) =
-        (fp(false, false), fp(true, false), fp(false, true), r1.fingerprint);
-    assert_ne!(fp_default, fp_auto);
-    assert_ne!(fp_default, fp_passive);
-    assert_ne!(fp_auto, fp_passive);
-    assert_ne!(fp_both, fp_auto);
-    assert_ne!(fp_both, fp_passive);
+        (fp(false, false), fp(true, false), fp(false, true), report.fingerprint);
+    assert!(
+        fp_default != fp_auto
+            && fp_default != fp_passive
+            && fp_auto != fp_passive
+            && fp_both != fp_auto
+            && fp_both != fp_passive
+    );
 }
 
 #[test]

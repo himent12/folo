@@ -10,22 +10,9 @@ const ODD_LENS: &[usize] = &[0, 1, 7, 15, 16, 17, 24, 31, 33, 1024, 65537];
 const EXTREMES: &[f32] =
     &[-100.0, -20.0, -1.0, -0.0, 0.0, 1.0, 20.0, 100.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
 
-fn assert_bits_or_nan(got: &[f32], want: &[f32], label: &str) {
-    assert_eq!(got.len(), want.len(), "{label}: length mismatch");
-    for (i, (&a, &b)) in got.iter().zip(want).enumerate() {
-        if b.is_nan() {
-            assert!(a.is_nan(), "{label}[{i}]: expected NaN, got {a}");
-        } else {
-            assert_eq!(a.to_bits(), b.to_bits(), "{label}[{i}]: {a} vs {b}");
-        }
-    }
-}
-
 #[cfg(not(target_arch = "wasm32"))]
-fn push_tensor_bits(out: &mut Vec<u32>, t: &Tensor) -> Result<()> {
-    for v in t.to_vec::<f32>()? {
-        out.push(if v.is_nan() { 0x7FC0_0000 } else { v.to_bits() });
-    }
+fn push_bits(out: &mut Vec<u32>, t: &Tensor) -> Result<()> {
+    out.extend(t.to_vec::<f32>()?.into_iter().map(|v| if v.is_nan() { 0x7FC0_0000 } else { v.to_bits() }));
     Ok(())
 }
 
@@ -35,10 +22,8 @@ fn build_fixture() -> Result<Vec<u32>> {
     {
         let _ng = no_grad();
         for &len in ODD_LENS {
-            let (mut a_data, mut b_data): (Vec<f32>, Vec<f32>) = (
-                (0..len).map(|_| rng.uniform(-6.0, 6.0)).collect(),
-                (0..len).map(|_| rng.uniform(-6.0, 6.0)).collect(),
-            );
+            let [mut a_data, mut b_data] =
+                [0, 1].map(|_| (0..len).map(|_| rng.uniform(-6.0, 6.0)).collect::<Vec<_>>());
             for (i, &v) in EXTREMES.iter().enumerate().take(len) {
                 (a_data[i], b_data[len - 1 - i]) = (v, v);
             }
@@ -62,14 +47,14 @@ fn build_fixture() -> Result<Vec<u32>> {
                 a.eq(&b)?,
                 a.ne(&b)?,
             ] {
-                push_tensor_bits(&mut out, &t)?;
+                push_bits(&mut out, &t)?;
             }
         }
         for (rows, cols, take) in [(16, 16, 12), (8, 40, 27)] {
             let [a, b] = [0, 1].map(|_| Tensor::randn([rows, cols], 0.0, 2.0, &mut rng).narrow(1, 0, take));
             let (a, b) = (a?, b?);
             for t in [a.relu()?, a.add(&b)?] {
-                push_tensor_bits(&mut out, &t)?;
+                push_bits(&mut out, &t)?;
             }
         }
         for (b, c, g, h, w) in [(1, 16, 4, 17, 19), (2, 32, 8, 16, 16), (1, 15, 5, 31, 41), (32, 32, 8, 2, 2)]
@@ -82,7 +67,7 @@ fn build_fixture() -> Result<Vec<u32>> {
             let (scale, shift) =
                 (Tensor::randn([b, c], 0.0, 0.25, &mut rng), Tensor::randn([b, c], 0.0, 0.25, &mut rng));
             for (sc, sh) in [(Some(&scale), Some(&shift)), (None, None)] {
-                push_tensor_bits(
+                push_bits(
                     &mut out,
                     &x.group_norm_film_act(g, Some(&gamma), Some(&beta), sc, sh, 1e-5, NormAct::Gelu)?,
                 )?;
@@ -94,14 +79,14 @@ fn build_fixture() -> Result<Vec<u32>> {
                 Tensor::randn([d], 1.0, 0.3, &mut rng),
                 Tensor::randn([d], 0.0, 0.3, &mut rng),
             );
-            push_tensor_bits(&mut out, &x.layer_norm(Some(&w), Some(&b), 1e-5)?)?;
-            push_tensor_bits(&mut out, &x.rms_norm(Some(&w), 1e-5)?)?;
+            push_bits(&mut out, &x.layer_norm(Some(&w), Some(&b), 1e-5)?)?;
+            push_bits(&mut out, &x.rms_norm(Some(&w), 1e-5)?)?;
         }
         let mut x24 = vec![0.0f32; 24];
         for idx in [0usize, 2, 16] {
             (x24[idx], x24[idx + 1]) = (2.0, -2.0);
         }
-        push_tensor_bits(
+        push_bits(
             &mut out,
             &Tensor::from_slice(&x24, [1, 24])?.layer_norm(
                 Some(&Tensor::from_slice(&[f32::MAX; 24], [24])?),
@@ -114,7 +99,7 @@ fn build_fixture() -> Result<Vec<u32>> {
             Tensor::randn([2, 1, 97], 0.0, 0.2, &mut rng),
             Tensor::randn([2, 1, 97], 0.0, 0.2, &mut rng),
         );
-        push_tensor_bits(&mut out, &x_ln.layer_norm_adaln(None, None, Some(&sc_ln), Some(&sh_ln), 1e-5)?)?;
+        push_bits(&mut out, &x_ln.layer_norm_adaln(None, None, Some(&sc_ln), Some(&sh_ln), 1e-5)?)?;
     }
     for len in [24usize, 31, 127] {
         let base: Vec<f32> = (0..len).map(|_| rng.uniform(-3.0, 3.0)).collect();
@@ -127,7 +112,7 @@ fn build_fixture() -> Result<Vec<u32>> {
             (&pos, Tensor::log),
         ] {
             let x = Tensor::from_slice(data, [len])?.requires_grad_();
-            push_tensor_bits(&mut out, f(&x)?.mul(&g)?.sum(0, false)?.backward()?.get(&x).expect("grad"))?;
+            push_bits(&mut out, f(&x)?.mul(&g)?.sum(0, false)?.backward()?.get(&x).expect("grad"))?;
         }
     }
     Ok(out)
@@ -143,7 +128,7 @@ fn avx512_activations_and_conditioned_norm_deterministic_across_threads() -> Res
         Tensor::randn([32], 0.0, 0.2, &mut rng),
     );
     let (s, t) = (Tensor::randn([2, 32], 0.0, 0.2, &mut rng), Tensor::randn([2, 32], 0.0, 0.2, &mut rng));
-    let run_all = || -> Result<Vec<Vec<f32>>> {
+    let run_all = || -> Result<Vec<Vec<u32>>> {
         let _ng = no_grad();
         [
             x.silu()?,
@@ -154,15 +139,18 @@ fn avx512_activations_and_conditioned_norm_deterministic_across_threads() -> Res
             img.group_norm_film_act(8, Some(&g), Some(&b), Some(&s), Some(&t), 1e-5, NormAct::Gelu)?,
         ]
         .into_iter()
-        .map(|v| v.to_vec::<f32>())
+        .map(|v| {
+            Ok(v.to_vec::<f32>()?
+                .into_iter()
+                .map(|f| if f.is_nan() { 0x7FC0_0000 } else { f.to_bits() })
+                .collect())
+        })
         .collect()
     };
     let in_pool = |n| rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap().install(run_all);
     let base = in_pool(1)?;
     for threads in [2, 4] {
-        for (idx, (gv, bv)) in in_pool(threads)?.iter().zip(&base).enumerate() {
-            assert_bits_or_nan(gv, bv, &format!("threads={threads} op={idx}"));
-        }
+        assert_eq!(in_pool(threads)?, base, "threads={threads}");
     }
     Ok(())
 }
@@ -201,8 +189,10 @@ fn avx512_matches_no_avx512_env_override() -> Result<()> {
         let out =
             cmd.args(["--exact", "avx512_matches_no_avx512_env_override", "--nocapture"]).output().unwrap();
         assert!(out.status.success(), "child ({disable}) failed: {}", String::from_utf8_lossy(&out.stderr));
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        stdout.lines().find_map(|l| l.find("FOLO_AVX512_DIGEST:").map(|i| l[i..].to_owned())).expect("digest")
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find_map(|l| l.find("FOLO_AVX512_DIGEST:").map(|i| l[i..].to_owned()))
+            .expect("digest")
     };
     assert_eq!(run_child(false), run_child(true), "AVX-512F vs FOLO_NO_AVX512=1 output mismatch!");
     Ok(())

@@ -507,12 +507,11 @@ fn check_extra_ckpt_roundtrip<L: Layer>(
 }
 
 #[test]
-fn distill_adapters_checkpoint_resume_and_export_exclusion() {
-    let mk = |seed: u64, with_ad: bool| {
-        ExtraRun::new(seed, with_ad.then(|| mk_adapter(seed)), OptimKind::AdamW, 0.9, false)
-    };
-    let (_, (map, tensors), file) = check_extra_ckpt_roundtrip(
-        mk,
+fn extra_namespaces_checkpoint_resume_and_guards() {
+    // 1. AdamW distill adapters: strict resume, export exclusion, weights rejection, toggle.
+    let mk_adam = |s, ad: bool| ExtraRun::new(s, ad.then(|| mk_adapter(s)), OptimKind::AdamW, 0.9, false);
+    let (_, (mut bad_w, tensors), file) = check_extra_ckpt_roundtrip(
+        mk_adam,
         "distill-adapter-ckpt.folo",
         false,
         &[
@@ -532,25 +531,18 @@ fn distill_adapters_checkpoint_resume_and_export_exclusion() {
             .iter()
             .any(|i| i.name.starts_with("distill_adapter."))
     );
-
-    let mut bad_w = map;
     bad_w.insert("folo.kind".into(), "weights".into());
     let adapter_only: Vec<_> = tensors
         .into_iter()
         .filter(|(n, _)| !n.starts_with("ema.") && !n.starts_with("optim.") && !n.starts_with("sched."))
         .collect();
     assert!(rewrite(&bad_w, &adapter_only).is_err());
+    mk_adam(88, false).assert_resume_toggle(&file);
 
-    mk(88, false).assert_resume_toggle(&file);
-}
-
-#[test]
-fn musgd_distill_adapters_checkpoint_resume_strict_and_change() {
-    let mk = |seed: u64, with_ad: bool, mom: f64| {
-        ExtraRun::new(seed, with_ad.then(|| mk_adapter(seed)), OptimKind::MuSgd, mom, true)
-    };
+    // 2. MuSGD + NorMuon distill adapters: strict resume, drop adapter, add adapter (mom & zero-mom).
+    let mk_mu = |s, ad: bool, mom| ExtraRun::new(s, ad.then(|| mk_adapter(s)), OptimKind::MuSgd, mom, true);
     let (_, _, f_ad) = check_extra_ckpt_roundtrip(
-        |s, a| mk(s + 10, a, 0.9),
+        |s, a| mk_mu(s + 10, a, 0.9),
         "musgd-distill-adapter-ckpt.folo",
         false,
         &[
@@ -563,29 +555,23 @@ fn musgd_distill_adapters_checkpoint_resume_strict_and_change() {
         "ema.distill_adapter.",
         "musgd distill adapter strict resume",
     );
-    let mut r_drop = mk(88, false, 0.9);
+    let mut r_drop = mk_mu(88, false, 0.9);
     r_drop.assert_resume_toggle(&f_ad);
     r_drop.step(1);
-
     for (tag, mom) in [("mom", 0.9), ("zero-mom", 0.0)] {
-        let mut rp = mk(33, false, mom);
+        let mut rp = mk_mu(33, false, mom);
         rp.step(2);
         let p = tmp(&format!("musgd-plain-{tag}.folo"));
         rp.save(&p, false);
-        let fp = ModelFile::open(&p).unwrap();
-        let mut ra = mk(99, true, mom);
-        ra.assert_resume_toggle(&fp);
+        let mut ra = mk_mu(99, true, mom);
+        ra.assert_resume_toggle(&ModelFile::open(&p).unwrap());
         ra.step(2);
     }
-}
 
-#[test]
-fn aux_head_namespace_checkpoint_resume_and_weights_rejection() {
-    let mk = |seed: u64, with_aux: bool| {
-        ExtraRun::new(seed, with_aux.then(|| mk_aux(seed)), OptimKind::MuSgd, 0.9, true)
-    };
+    // 3. aux_head namespace: strict resume, missing aux_head mismatch, and weights rejection.
+    let mk_a = |s, aux: bool| ExtraRun::new(s, aux.then(|| mk_aux(s)), OptimKind::MuSgd, 0.9, true);
     let (r1, _, _) = check_extra_ckpt_roundtrip(
-        |s, a| mk(s + 6, a),
+        |s, a| mk_a(s + 6, a),
         "aux-head-ckpt.folo",
         true,
         &[
@@ -598,20 +584,17 @@ fn aux_head_namespace_checkpoint_resume_and_weights_rejection() {
         "ema.aux_head.",
         "aux_head strict resume",
     );
-    let mut r2 = mk(99, true);
+    let mut r2 = mk_a(99, true);
     let clean_weights = tmp("clean-weights.folo");
     save_weights(&clean_weights, &meta(FileKind::Weights, 3), &r1.run.model).unwrap();
     assert_err_contains(
         r2.resume(&ModelFile::open(&clean_weights).unwrap(), true, false),
         "not a checkpoint",
     );
-
     let no_aux_ckpt = tmp("no-aux-ckpt.folo");
-    mk(31, false).save(&no_aux_ckpt, true);
-    let err_missing =
-        r2.resume(&ModelFile::open(&no_aux_ckpt).unwrap(), true, false).unwrap_err().to_string();
-    assert!(err_missing.contains("aux_head mismatch on resume") && err_missing.contains("missing"));
-
+    mk_a(31, false).save(&no_aux_ckpt, true);
+    let err_m = r2.resume(&ModelFile::open(&no_aux_ckpt).unwrap(), true, false).unwrap_err().to_string();
+    assert!(err_m.contains("aux_head mismatch on resume") && err_m.contains("missing"));
     let bad_weights = tmp("bad-aux-weights.folo");
     let aux = r1.extra.as_ref().unwrap();
     assert!(save_weights(&bad_weights, &meta(FileKind::Weights, 3), aux).is_err());

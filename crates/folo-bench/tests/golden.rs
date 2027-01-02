@@ -65,13 +65,15 @@ const JPEGS: [u64; 2] = [0x3d58ec8c7fc715a4, 0x3efdde2aef8dabec];
 const SCORE_BITS: u32 = 0x4240ace5; // 48.168842
 
 #[test]
-fn every_condition_has_its_golden_pixels() {
+fn golden_pixels_jpegs_and_score() {
     assert_eq!(ENGINE_VERSION, 1, "{RE_BLESS}");
-    let img = scene();
-    let got: Vec<u64> = Condition::ALL
+    let (img, bxs) = (scene(), boxes());
+    let fmt_hex = |v: &[u64]| v.iter().map(|h| format!("0x{h:016x}")).collect::<Vec<_>>().join(", ");
+
+    let got_px: Vec<u64> = Condition::ALL
         .iter()
         .map(|&c| {
-            let (out, moved) = conditions::apply(c, 3, &img, &boxes(), 7).unwrap();
+            let (out, moved) = conditions::apply(c, 3, &img, &bxs, 7).unwrap();
             let mut h = fnv(out.as_raw());
             for b in moved {
                 for v in [b.x1, b.y1, b.x2, b.y2] {
@@ -81,37 +83,21 @@ fn every_condition_has_its_golden_pixels() {
             h
         })
         .collect();
-    assert_eq!(
-        got,
-        PIXELS,
-        "{RE_BLESS}: [{}]",
-        got.iter().map(|h| format!("0x{h:016x}")).collect::<Vec<_>>().join(", ")
-    );
-}
+    assert_eq!(got_px, PIXELS, "{RE_BLESS}: [{}]", fmt_hex(&got_px));
 
-#[test]
-fn the_canonical_jpeg_is_golden() {
     let mut png = Vec::new();
     image::codecs::png::PngEncoder::new(&mut png)
-        .write_image(scene().as_raw(), 96, 64, image::ExtendedColorType::Rgb8)
+        .write_image(img.as_raw(), 96, 64, image::ExtendedColorType::Rgb8)
         .unwrap();
-    let got: Vec<u64> = [(Condition::Haze, 3), (Condition::Distance, 2)]
+    let got_jpg: Vec<u64> = [(Condition::Haze, 3), (Condition::Distance, 2)]
         .iter()
-        .map(|&(c, s)| fnv(&conditions::render(&png, c, s, &boxes(), 7).unwrap().jpeg))
+        .map(|&(c, s)| fnv(&conditions::render(&png, c, s, &bxs, 7).unwrap().jpeg))
         .collect();
-    assert_eq!(
-        got,
-        JPEGS,
-        "{RE_BLESS}: [{}]",
-        got.iter().map(|h| format!("0x{h:016x}")).collect::<Vec<_>>().join(", ")
-    );
-}
+    assert_eq!(got_jpg, JPEGS, "{RE_BLESS}: [{}]", fmt_hex(&got_jpg));
 
-/// Two images, two classes: right boxes at several IoUs and confidences, a wrong one, a miss.
-fn entry() -> Vec<Sample> {
     let t = |class, x1, y1, x2, y2| BBox { class, x1, y1, x2, y2 };
     let d = |class, score, x1, y1, x2, y2| BenchDetection { class, score, x1, y1, x2, y2 };
-    vec![
+    let samples = [
         Sample {
             truths: vec![
                 t(0, 0.0, 0.0, 10.0, 10.0),
@@ -128,12 +114,7 @@ fn entry() -> Vec<Sample> {
             truths: vec![t(1, 0.0, 0.0, 30.0, 30.0)],
             detections: vec![d(1, 0.66, 2.0, 0.0, 30.0, 27.0), d(0, 0.12, 0.0, 0.0, 30.0, 30.0)],
         },
-    ]
-}
-
-#[test]
-fn a_hand_built_entry_scores_its_golden_total() {
-    let e = score::evaluate(&entry(), 2, true, 11);
-    let total = score::score(&e, None, true).total;
+    ];
+    let total = score::score(&score::evaluate(&samples, 2, true, 11), None, true).total;
     assert_eq!(total.to_bits(), SCORE_BITS, "{RE_BLESS}: 0x{:08x} ({total})", total.to_bits());
 }

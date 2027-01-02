@@ -331,8 +331,8 @@ fn temporal_adapter_clears_stale_actions_and_ingests_each_warmup_frame_once() {
 }
 
 #[test]
-fn determinism_across_rayon_threads_and_json_roundtrip() {
-    let cfg = LongMemoryConfig {
+fn determinism_adapter_sanitization_and_config_validation() {
+    let det_cfg = LongMemoryConfig {
         durations: vec![150, 5, 30], // deliberately unsorted to verify canonical ascending output
         episodes: 3,
         regime: LongMemoryRegime::MovingBehindOccluder,
@@ -340,26 +340,21 @@ fn determinism_across_rayon_threads_and_json_roundtrip() {
         ..LongMemoryConfig::default()
     };
     let r1 = assert_thread_deterministic(&[2, 4], &|| {
-        evaluate_long_memory(&cfg, &mut ShortBufferMemoryBaseline::with_max_age(30)).unwrap()
+        evaluate_long_memory(&det_cfg, &mut ShortBufferMemoryBaseline::with_max_age(30)).unwrap()
     });
     assert_eq!(r1.horizons.iter().map(|h| h.duration_frames).collect::<Vec<_>>(), [5, 30, 150]);
     assert_eq!(r1.half_life_frames, Some(90.0));
     assert_json_roundtrip(&r1);
     assert_eq!(serde_json::from_str::<LongMemoryConfig>("{}").unwrap(), LongMemoryConfig::default());
-}
 
-#[test]
-fn adapter_and_duplicate_id_sanitization_plus_small_resolution_support() {
     let cfg =
         LongMemoryConfig { durations: vec![5, 30], episodes: 1, seed: 3, ..LongMemoryConfig::default() };
-
     let mut adapter = OmniEntryLongMemoryAdapter::new(CopyLastOmniEntry::new());
     let rep = evaluate_long_memory(&cfg, &mut adapter).unwrap();
     assert_eq!(rep.entry_name, "copy-last-omni");
     assert!(rep.horizons.iter().all(|h| {
         (h.in_occlusion_recall_iou50, h.reappearance_reid_rate, h.reappearance_map50) == (0.0, 0.0, 0.0)
     }));
-
     let bad_track = TrackConfig { min_hits: 0, ..TrackConfig::default() };
     assert_omni_config_err(
         OmniEntryLongMemoryAdapter::with_track_config(CopyLastOmniEntry::new(), bad_track),
@@ -399,10 +394,8 @@ fn adapter_and_duplicate_id_sanitization_plus_small_resolution_support() {
         assert!(h.reappearance_reid_rate <= (1.0 / 3.0) + 1e-9);
         assert!(h.in_occlusion_recall_iou50 <= (1.0 / 3.0) + 1e-9);
     }
-}
 
-#[test]
-fn config_validation_rejects_invalid_and_oversized_inputs() {
+    // Config validation rejects invalid and oversized inputs.
     let base = LongMemoryConfig::default();
     let mut entry = StatelessMemoryBaseline::new();
     bad_cfgs!(&base, |bad| evaluate_long_memory(bad, &mut entry), assert_omni_config_err;

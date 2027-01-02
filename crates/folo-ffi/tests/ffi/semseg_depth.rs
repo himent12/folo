@@ -137,112 +137,94 @@ pub(crate) fn assert_depths(result: &FoloDepthResult, want: &DepthMap) -> serde_
 }
 
 #[test]
-fn class_maps_match_the_engine_in_every_pixel_format() {
-    let dir = TestDir::new("ffi-semseg");
+fn semseg_and_depth_match_engine_in_every_pixel_format_and_reject_nonfinite() {
+    let dir = TestDir::new("ffi-semseg-depth");
+    let imgs = pictures();
+    let (file_img, file) = (&test_images()[0], dir.join("a.png"));
+    write_image(file_img, &file, ImageFormat::Png).unwrap();
+    let file_opts = cr#"{"imgsz":96,"detailed_timing":true}"#;
+
     for is_v2 in [false, true] {
-        let weights = dir.join(format!("semseg-{is_v2}.folo"));
-        save_semseg(&weights, is_v2);
-        let mut rust = FoloSemSegModel::open(&weights).unwrap();
-        rust.fuse().unwrap();
-        let predict = |img: &Image, size| rust.predict(slice::from_ref(img), size).unwrap().remove(0);
-        let model = open_semseg(&weights, CPU);
-        let info = take_json(output(|out| unsafe { folo_semseg_info_json(model.as_ptr(), out) }));
-        assert_fields!(info; "task" => "semseg", "family" => "folo-semseg", "arch" => rust.metadata().unwrap().arch, "device" => "cpu", "precision" => "f32", "imgsz" => IMGSZ, "in_channels" => 3, "num_classes" => 6, "classes" => GROUND, "ignore_index" => 255);
+        let sw = dir.join(format!("semseg-{is_v2}.folo"));
+        save_semseg(&sw, is_v2);
+        let mut r_seg = FoloSemSegModel::open(&sw).unwrap();
+        r_seg.fuse().unwrap();
+        let pred_seg = |img: &Image, sz| r_seg.predict(slice::from_ref(img), sz).unwrap().remove(0);
+        let m_seg = open_semseg(&sw, CPU);
+        let sinfo = take_json(output(|out| unsafe { folo_semseg_info_json(m_seg.as_ptr(), out) }));
+        assert_fields!(sinfo; "task" => "semseg", "family" => "folo-semseg", "arch" => r_seg.metadata().unwrap().arch, "device" => "cpu", "precision" => "f32", "imgsz" => IMGSZ, "in_channels" => 3, "num_classes" => 6, "classes" => GROUND, "ignore_index" => 255);
+
+        let dw = dir.join(format!("depth-{is_v2}.folo"));
+        save_depth(&dw, is_v2);
+        let mut r_dep = depth::FoloDepthModel::open(&dw).unwrap();
+        r_dep.fuse().unwrap();
+        let pred_dep = |img: &Image, sz| r_dep.predict(slice::from_ref(img), sz).unwrap().remove(0);
+        let m_dep = open_depth(&dw, CPU);
+        let dinfo = take_json(output(|out| unsafe { folo_depth_info_json(m_dep.as_ptr(), out) }));
+        assert_fields!(dinfo; "task" => "depth", "family" => "folo-depth", "arch" => r_dep.arch(), "device" => "cpu", "precision" => "f32", "imgsz" => IMGSZ, "in_channels" => 3, "num_classes" => 0, "classes" => serde_json::json!([]), "min_depth" => 0.25, "max_depth" => 40.0);
 
         let (mut most, mut order_matters) = (0, false);
-        for (i, img) in pictures().into_iter().enumerate() {
-            let want = predict(&img, IMGSZ);
-            order_matters |= predict(&swapped(&img), IMGSZ) != want;
+        for (i, img) in imgs.iter().enumerate() {
+            let (ws, wd) = (pred_seg(img, IMGSZ), pred_dep(img, IMGSZ));
+            let swp = swapped(img);
+            order_matters |= pred_seg(&swp, IMGSZ) != ws;
+            assert!(wd.data.iter().any(|d| *d != wd.data[0]) && pred_dep(&swp, IMGSZ) != wd);
             for (format, pad) in frame_kinds(i) {
-                let (_pixels, view) = caller_frame(&img, format, pad);
-                let result = segment(&model, &view, c"");
-                let json = assert_classes(result.get(), &want);
-                most = most.max(result.get().num_shares);
-                assert_fields!(json; "device" => "cpu", "precision" => "f32", "effective" => serde_json::json!({ "imgsz": IMGSZ, "rect": false }));
-                assert_fields!(json["image"]; "width" => img.width, "height" => img.height);
-                let t = result.get().timing;
-                assert!(t.inference_ms > 0.0 && t.total_ms >= t.inference_ms);
-                assert!((json["timing"]["total_ms"].as_f64().unwrap() - t.total_ms).abs() < 1e-3);
+                let (_pixels, view) = caller_frame(img, format, pad);
+                let sr = segment(&m_seg, &view, c"");
+                let sj = assert_classes(sr.get(), &ws);
+                most = most.max(sr.get().num_shares);
+                let st = sr.get().timing;
+                assert!(st.inference_ms > 0.0 && st.total_ms >= st.inference_ms);
+                assert!((sj["timing"]["total_ms"].as_f64().unwrap() - st.total_ms).abs() < 1e-3);
+                let dr = measure(&m_dep, &view, c"");
+                let dj = assert_depths(dr.get(), &wd);
+                let dt = dr.get().timing;
+                assert!(dt.inference_ms > 0.0 && dt.total_ms >= dt.inference_ms);
+                for json in [&sj, &dj] {
+                    assert_fields!(json; "device" => "cpu", "precision" => "f32", "effective" => serde_json::json!({ "imgsz": IMGSZ, "rect": false }));
+                    assert_fields!(json["image"]; "width" => img.width, "height" => img.height);
+                }
             }
         }
-        assert!(most > 2, "too few classes to compare their order: {most}");
-        assert!(order_matters, "a format that is read in the wrong order would pass too");
+        assert!(most > 2 && order_matters);
 
-        // A file at another input size.
-        let (img, file) = (&test_images()[0], dir.join("a.png"));
-        write_image(img, &file, ImageFormat::Png).unwrap();
-        let want = predict(img, 96);
-        assert!(want != predict(img, IMGSZ), "`imgsz` changes nothing");
-        let result = semseg_file(&model, &file, cr#"{"imgsz":96,"detailed_timing":true}"#);
-        assert_eq!(assert_classes(result.get(), &want)["effective"]["imgsz"], 96);
+        let want_s96 = pred_seg(file_img, 96);
+        assert!(want_s96 != pred_seg(file_img, IMGSZ), "`imgsz` changes nothing");
+        assert_eq!(
+            assert_classes(semseg_file(&m_seg, &file, file_opts).get(), &want_s96)["effective"]["imgsz"],
+            96
+        );
+        assert_eq!(
+            assert_depths(depth_file(&m_dep, &file, file_opts).get(), &pred_dep(file_img, 96))["effective"]["imgsz"],
+            96
+        );
     }
-}
 
-#[test]
-fn depths_match_the_engine_in_every_pixel_format() {
-    let dir = TestDir::new("ffi-depth");
-    for is_v2 in [false, true] {
-        let weights = dir.join(format!("depth-{is_v2}.folo"));
-        save_depth(&weights, is_v2);
-        let mut rust = depth::FoloDepthModel::open(&weights).unwrap();
-        rust.fuse().unwrap();
-        let predict = |img: &Image, size| rust.predict(slice::from_ref(img), size).unwrap().remove(0);
-        let model = open_depth(&weights, CPU);
-        let info = take_json(output(|out| unsafe { folo_depth_info_json(model.as_ptr(), out) }));
-        assert_fields!(info; "task" => "depth", "family" => "folo-depth", "arch" => rust.arch(), "device" => "cpu", "precision" => "f32", "imgsz" => IMGSZ, "in_channels" => 3, "num_classes" => 0, "classes" => serde_json::json!([]), "min_depth" => 0.25, "max_depth" => 40.0);
-
-        for (i, img) in pictures().into_iter().enumerate() {
-            let want = predict(&img, IMGSZ);
-            assert!(want.data.iter().any(|d| *d != want.data[0]), "the same depth everywhere");
-            assert!(predict(&swapped(&img), IMGSZ) != want);
-            for (format, pad) in frame_kinds(i) {
-                let (_pixels, view) = caller_frame(&img, format, pad);
-                let result = measure(&model, &view, c"");
-                let json = assert_depths(result.get(), &want);
-                assert_fields!(json; "device" => "cpu", "precision" => "f32", "effective" => serde_json::json!({ "imgsz": IMGSZ, "rect": false }));
-                assert_fields!(json["image"]; "width" => img.width, "height" => img.height);
-                let t = result.get().timing;
-                assert!(t.inference_ms > 0.0 && t.total_ms >= t.inference_ms);
-            }
-        }
-
-        // A file at another input size.
-        let (img, file) = (&test_images()[0], dir.join("a.png"));
-        write_image(img, &file, ImageFormat::Png).unwrap();
-        let result = depth_file(&model, &file, cr#"{"imgsz":96,"detailed_timing":true}"#);
-        assert_eq!(assert_depths(result.get(), &predict(img, 96))["effective"]["imgsz"], 96);
-    }
-}
-
-/// Without a check, a class map would be class 0 everywhere and a depth map NaN.
-#[test]
-fn a_model_whose_outputs_are_not_finite_gives_an_error() {
-    let dir = TestDir::new("ffi-semseg-depth-nan");
+    // Non-finite outputs (NaN bias or overflowing finite weight product) must return Internal error.
     let (_pixels, view) = caller_frame(&synthetic_rgb_image(64, 64), FoloPixelFormat::Rgb24, 0);
-    // The weights of the second file are finite. Their products are not.
     for (i, (name, value)) in
         [("decoder.out.bias", f32::NAN), ("decoder.out.weight", f32::MAX)].into_iter().enumerate()
     {
-        let weights = dir.join(format!("semseg-{i}.folo"));
-        save_semseg(&weights, false);
-        let model = FoloSemSegModel::open(&weights).unwrap();
-        damage_params(&model, &[(name, value)]);
-        model.save(&weights).unwrap();
-        let model = open_semseg(&weights, CPU);
+        let w = dir.join(format!("semseg-nan-{i}.folo"));
+        save_semseg(&w, false);
+        let m = FoloSemSegModel::open(&w).unwrap();
+        damage_params(&m, &[(name, value)]);
+        m.save(&w).unwrap();
+        let m = open_semseg(&w, CPU);
         let mut out = ptr::dangling_mut();
-        let status = unsafe { folo_semseg_predict_image(model.as_ptr(), &view, ptr::null(), &mut out) };
-        assert_nonfinite_err(status, out.is_null(), "scores of the model are not finite numbers");
+        let st = unsafe { folo_semseg_predict_image(m.as_ptr(), &view, ptr::null(), &mut out) };
+        assert_nonfinite_err(st, out.is_null(), "scores of the model are not finite numbers");
     }
-
-    let weights = dir.join("depth.folo");
-    save_depth(&weights, false);
-    let model = depth::FoloDepthModel::open(&weights).unwrap();
-    damage_params(&model, &[("depth.out.bias", f32::NAN)]);
-    model.save(&weights).unwrap();
-    let model = open_depth(&weights, CPU);
+    let w = dir.join("depth-nan.folo");
+    save_depth(&w, false);
+    let m = depth::FoloDepthModel::open(&w).unwrap();
+    damage_params(&m, &[("depth.out.bias", f32::NAN)]);
+    m.save(&w).unwrap();
+    let m = open_depth(&w, CPU);
     let mut out = ptr::dangling_mut();
-    let status = unsafe { folo_depth_predict_image(model.as_ptr(), &view, ptr::null(), &mut out) };
-    assert_nonfinite_err(status, out.is_null(), "depths of the model are not finite numbers");
+    let st = unsafe { folo_depth_predict_image(m.as_ptr(), &view, ptr::null(), &mut out) };
+    assert_nonfinite_err(st, out.is_null(), "depths of the model are not finite numbers");
 }
 
 #[test]

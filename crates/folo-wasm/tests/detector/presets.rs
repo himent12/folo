@@ -46,22 +46,9 @@ fn derive_f16_bytes(src_bytes: Vec<u8>, tag: &str, name: &str) -> Vec<u8> {
 
 cached_bytes!(coco_model_bytes, build_80_class_model_bytes("wasm-coco-preset", "coco-n.folo", true));
 cached_bytes!(
-    unmarked_coco_classes_model_bytes,
-    build_80_class_model_bytes("wasm-unmarked-80", "unmarked-80.folo", false)
-);
-cached_bytes!(
     coco_f16_derived_bytes,
     derive_f16_bytes(coco_model_bytes(), "wasm-coco-f16", "coco-n-f16.folo")
 );
-cached_bytes!(folo2_attn_bytes, {
-    let mut cfg = FoloV2Config::new("n", 3).unwrap();
-    cfg.area_attn = true;
-    cfg.aifi_layers = 1;
-    let mut m = FoloV2Model::with_rng(cfg, &mut Rng::seed(29)).unwrap();
-    m.set_classes(vec!["circle".into(), "square".into(), "triangle".into()]).unwrap();
-    fill_cls_biases(&m, 0.0);
-    save_to_bytes("wasm-v2-attn", "m2-attn.folo", |p| m.save(p).unwrap())
-});
 
 fn native_boxes(
     bytes: Vec<u8>,
@@ -192,13 +179,10 @@ fn coco_presets_overrides_legacy_compat_and_multiview_match_predictor() {
             )),
         )
     };
-    check_mv(tile_acc(40), tile_acc(1), "SAHI tiled inference");
+    let full_tile = tile_acc(40);
+    check_mv(full_tile.clone(), tile_acc(1), "SAHI tiled inference");
     for max_det in [1, 3] {
-        assert_eq!(
-            tile_acc(max_det).response.boxes,
-            tile_acc(40).response.boxes[..max_det],
-            "the best boxes"
-        );
+        assert_eq!(tile_acc(max_det).response.boxes, full_tile.response.boxes[..max_det], "the best boxes");
     }
     assert!(
         block_on(det.detect_tiled(&f.img, f.w, f.h, from_json(r#"{"refineEdges":true,"tileSize":112}"#)))
@@ -219,14 +203,9 @@ fn coco_presets_overrides_legacy_compat_and_multiview_match_predictor() {
             .unwrap_err()
             .contains("refine_edges")
     );
-}
 
-#[test]
-fn coco_fit_requires_explicit_metadata_and_survives_derived_f16_export() {
-    let f = TestFrame::new(160, 128);
-
-    // 1. Unmarked 80-class model with canonical COCO names must NOT resolve `coco_o2m` from class names alone.
-    let unmarked_bytes = unmarked_coco_classes_model_bytes();
+    // Unmarked 80-class model must NOT resolve `coco_o2m` from class names alone; derived F16 preserves `coco_fit`.
+    let unmarked_bytes = build_80_class_model_bytes("wasm-unmarked-80", "unmarked-80.folo", false);
     assert_eq!(metadata_coco_fit(ModelFile::from_bytes(unmarked_bytes.clone()).unwrap().metadata()), None);
     let unmarked = load_cpu(unmarked_bytes.clone(), 128);
     assert_eq!(unmarked.info().checkpoint_profile, "custom_o2m");
@@ -238,10 +217,13 @@ fn coco_fit_requires_explicit_metadata_and_survives_derived_f16_export() {
         &f.detect(&unmarked, DetectOptions::default().with_preset(InferencePreset::Accurate)),
         (Some(InferencePreset::Accurate), "custom_o2m", "sebf", "dfl-loop", 0.78, false),
     );
-    let u_f16 = derive_f16_bytes(unmarked_bytes, "wasm-unmarked-f16", "unmarked-80-f16.folo");
-    assert_eq!(load_cpu(u_f16, 128).info().checkpoint_profile, "custom_o2m");
+    assert_eq!(
+        load_cpu(derive_f16_bytes(unmarked_bytes, "wasm-unmarked-f16", "unmarked-80-f16.folo"), 128)
+            .info()
+            .checkpoint_profile,
+        "custom_o2m"
+    );
 
-    // 2. Derived F16 export of a COCO-fit checkpoint carries `folo.coco_fit = "true"` and resolves `coco_o2m`.
     let f16_bytes = coco_f16_derived_bytes();
     let f16_file = ModelFile::from_bytes(f16_bytes.clone()).unwrap();
     assert_eq!(
@@ -260,11 +242,8 @@ fn coco_fit_requires_explicit_metadata_and_survives_derived_f16_export() {
         f_acc.response.boxes,
         native_boxes(f16_bytes, false, Some(InferencePreset::Accurate), &PresetOverrides::default(), &f.rgb)
     );
-}
 
-#[test]
-fn custom_iou_head_and_o2o_checkpoint_tiers_and_head_override_match_predictor() {
-    let f = TestFrame::new(160, 128);
+    // Custom, IoU-head, and O2O checkpoint tiers + head override match native Predictor.
     let custom_bytes = model_bytes();
     let custom = load_cpu(custom_bytes.clone(), 128);
     assert_eq!(custom.info().checkpoint_profile, "custom_o2m");
@@ -411,7 +390,12 @@ fn gpu_presets_dfl_stats_edge_refine_and_profile_match_native() {
     let gpu_o2o = load_gpu(folo2_o2o_bytes(), 128);
     assert_eq!(eff(&f.detect(&gpu_o2o, DetectOptions::default())).head, "o2o");
 
-    let attn_bytes = folo2_attn_bytes();
+    let mut cfg = FoloV2Config::new("n", 3).unwrap();
+    (cfg.area_attn, cfg.aifi_layers) = (true, 1);
+    let mut m = FoloV2Model::with_rng(cfg, &mut Rng::seed(29)).unwrap();
+    m.set_classes(vec!["circle".into(), "square".into(), "triangle".into()]).unwrap();
+    fill_cls_biases(&m, 0.0);
+    let attn_bytes = save_to_bytes("wasm-v2-attn", "m2-attn.folo", |p| m.save(p).unwrap());
     let (gpu_attn, cpu_attn) = (load_gpu(attn_bytes.clone(), 128), load_cpu(attn_bytes, 128));
     let attn_opts: DetectOptions = from_json(r#"{"conf":0.3,"maxDet":40}"#);
     let (ga, ca) = (f.detect(&gpu_attn, attn_opts.clone()), f.detect(&cpu_attn, attn_opts));

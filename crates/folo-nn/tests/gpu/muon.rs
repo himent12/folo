@@ -481,6 +481,12 @@ fn musgd_fused_gpu_normuon_and_cautious_parity() {
         close_all(&gp, &cp, true, tag);
         if beta2.is_some() {
             assert_normuon_parity(&co, &go, tag);
+            if tag == "normuon_polar4_geo" {
+                go.to_device(Device::Cpu).unwrap();
+                assert!(go.normuon_buffer(0, 0).unwrap().device().is_cpu());
+                go.to_device(dev).unwrap();
+                assert_eq!(go.normuon_buffer(0, 0).unwrap().device(), dev);
+            }
         }
     }
 

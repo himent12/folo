@@ -33,6 +33,7 @@ mod lora;
 mod muon;
 mod optim;
 
+/// Assert every named tensor in `got` resides on `dev` and matches `want` within `atol + rtol * |want|`.
 #[track_caller]
 pub(crate) fn close_named(
     got: &[NamedTensor],
@@ -49,6 +50,7 @@ pub(crate) fn close_named(
     }
 }
 
+/// Assert every dispatched GPU kernel is present in the kernel registry.
 pub(crate) fn assert_all_kernels_registered() {
     assert_eq!(folo_gpu::GpuContext::shared().unwrap().kernels_without_registry(), Vec::<String>::new());
 }
@@ -696,7 +698,7 @@ fn check_amp_grads(got: &Grads, want: &Grads, leaves: &[&Tensor], f32_seed: Opti
 }
 
 #[test]
-fn autocast_linear_with_frozen_computed_and_native_f16_operands() {
+fn autocast_linear_matches_composite_and_operands() {
     let dev = gpu!();
     if !folo_core::backend::computes_f16(dev) {
         return;
@@ -709,7 +711,6 @@ fn autocast_linear_with_frozen_computed_and_native_f16_operands() {
         NativeF16,
     }
     for params in [Params::Leaves, Params::Computed, Params::NativeF16] {
-        // Which of input, weight and bias are frozen.
         for frozen in 0..7 {
             let dtype = if params == Params::NativeF16 { DType::F16 } else { DType::F32 };
             let [x, w, b] = [(0, vec![2, 5, 16]), (1, vec![12, 16]), (2, vec![12])].map(|(bit, dims)| {
@@ -724,7 +725,6 @@ fn autocast_linear_with_frozen_computed_and_native_f16_operands() {
                     if params == Params::Computed { t.mul_scalar(1.5).unwrap() } else { t.clone() }
                 };
                 let l = Linear::from_tensors(of(&w), Some(of(&b))).unwrap();
-                // The layer runs twice, so every gradient of a parameter is a sum.
                 f(&l, &x).add(&f(&l, &x.silu().unwrap())).unwrap()
             };
             let what = format!("{params:?}, frozen {frozen:03b}");
@@ -741,12 +741,9 @@ fn autocast_linear_with_frozen_computed_and_native_f16_operands() {
                 None,
                 &what,
             );
-
-            // One call on its own takes an F32 seed for its F16 output, whatever dtype its parameters have.
             let _amp = folo_core::autocast();
             let y = Linear::from_tensors(w.clone(), Some(b.clone())).unwrap().forward(&x).unwrap();
-            let narrow = y.backward_with(&seed16).unwrap();
-            let wide = y.backward_with(&seed).unwrap();
+            let (narrow, wide) = (y.backward_with(&seed16).unwrap(), y.backward_with(&seed).unwrap());
             check_amp_grads(&narrow, &narrow, &[&x, &w, &b], Some(&wide), &what);
         }
     }
@@ -760,16 +757,8 @@ fn autocast_linear_with_frozen_computed_and_native_f16_operands() {
         (f32s(grads.get(&x).unwrap()), f32s(grads.get(&l.weight).unwrap())),
         (vec![65536.0], vec![1.0])
     );
-    assert_all_kernels_registered();
-}
 
-#[test]
-fn autocast_linear_matches_the_composite_bit_for_bit() {
-    let dev = gpu!();
-    if !folo_core::backend::computes_f16(dev) {
-        return;
-    }
-    let mut rng = Rng::seed(735);
+    // 2D/3D, bias/no-bias, and F32/F16 input bit-for-bit composite parity.
     for (has_bias, dims) in [(true, vec![2, 9, 32]), (false, vec![2, 9, 32]), (true, vec![18, 32])] {
         let mut l = Linear::new(32, 24, has_bias, &mut rng);
         l.to_device(dev).unwrap();
@@ -787,7 +776,6 @@ fn autocast_linear_matches_the_composite_bit_for_bit() {
             let (y, got) = run(&linear, DType::F16);
             let (want_y, want) = run(&|x| amp_linear_composite(&l, x).unwrap(), DType::F16);
             assert_bits_eq(&y, &want_y, &what);
-            // The composite's last `reshape` turns down an F32 seed for its F16 output; the one node takes it.
             let (_, seeded_f32) = run(&linear, DType::F32);
             let leaves: Vec<&Tensor> =
                 [Some(&leaf), Some(&l.weight), l.bias.as_ref()].into_iter().flatten().collect();

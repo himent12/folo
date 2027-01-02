@@ -11,7 +11,8 @@ use crate::{
 };
 use folo_data::{Image, ImageFormat, write_image};
 use folo_ffi::{
-    FoloDetector, FoloImageView, FoloStatus, folo_detector_load, folo_detector_predict_batch_rgb,
+    FoloDetector, FoloImageView, FoloPixelFormat, FoloStatus, folo_detector_load,
+    folo_detector_predict_batch_rgb,
 };
 use folo_test_support::TestDir;
 use folo_vision::preset::{InferencePreset, PresetOverrides};
@@ -50,21 +51,7 @@ fn v1_and_v2_exact_parity_across_file_rgb_rgba_strided_and_batches() {
         }
 
         // Strided FoloImageView parity
-        let row_bytes = (img_a.width * 3) as usize;
-        let stride = row_bytes + 16;
-        let mut padded = vec![0xAAu8; stride * img_a.height as usize];
-        for y in 0..img_a.height as usize {
-            padded[y * stride..y * stride + row_bytes]
-                .copy_from_slice(&img_a.data[y * row_bytes..(y + 1) * row_bytes]);
-        }
-        let view = FoloImageView {
-            data: padded.as_ptr(),
-            data_len: padded.len(),
-            width: img_a.width,
-            height: img_a.height,
-            channels: 3,
-            stride_bytes: stride,
-        };
+        let (_padded, view) = caller_frame(&img_a, FoloPixelFormat::Rgb24, 16);
         let fast_opts = cstr(r#"{"preset":"fast","conf":0.01,"max_det":8,"rect":false}"#);
         let ref_sq = rust_ref_pred(
             &weights,
@@ -96,40 +83,83 @@ fn v1_and_v2_exact_parity_across_file_rgb_rgba_strided_and_batches() {
 }
 
 #[test]
-fn filename_batch_keeps_order_across_decode_groups_and_matches_serial_pixels() {
-    rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap().install(check_filename_batch_order);
-}
-
-fn check_filename_batch_order() {
-    let dir = TestDir::new("ffi-batch-files");
+fn filename_batch_keeps_order_and_overrides_and_profile_work() {
+    let dir = TestDir::new("ffi-batch-profile");
     let weights = dir.join("tiny.folo");
-    save_tiny_v1(&weights, vec!["object".into()], 64, false);
-    let det = load(&weights, cr#"{"device":"cpu"}"#);
-    let opts = cr#"{"preset":"fast","conf":0.01,"max_det":8,"rect":false}"#;
-    let paths: Vec<_> = (0..9)
-        .map(|i| {
-            let path = dir.join(format!("{i}.data"));
-            let format = if i % 2 == 0 { ImageFormat::Jpeg(90) } else { ImageFormat::Png };
-            write_image(&synthetic_rgb_image(64 + i, 72 - i), &path, format).unwrap();
-            path
-        })
-        .collect();
-    let imgs: Vec<_> = paths.iter().map(|p| folo_data::read_image(p).unwrap()).collect();
-    let ov = PresetOverrides { conf: Some(0.01), max_det: Some(8), rect: Some(false), ..Default::default() };
-    let expected = rust_predictor(&weights, InferencePreset::Fast, &ov, false).predict_batch(&imgs).unwrap();
-    let names: Vec<_> = paths.iter().map(|p| path_cstr(p)).collect();
-    let ptrs: Vec<_> = names.iter().map(|p| p.as_ptr()).collect();
-    let batch = predict_batch_files(det.as_ptr(), &ptrs, opts);
-    let b = batch.get();
-    assert_eq!(b.count, paths.len());
-    let items = unsafe { std::slice::from_raw_parts(b.items, b.count) };
-    let json = borrow_json(b.json);
-    for (i, item) in items.iter().enumerate() {
-        assert_eq!(assert_pred_matches_rust(item, &expected[i]), json["results"][i]);
-        let t = item.timing;
-        assert_eq!(t.total_ms, t.preprocess_ms + t.inference_ms + t.postprocess_ms);
-    }
-    assert_eq!(predict_batch_files(det.as_ptr(), &[], opts).get().count, 0);
+    save_tiny_v1(&weights, vec!["obj".into(), "other".into()], 64, false);
+
+    rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap().install(|| {
+        let det = load(&weights, cr#"{"device":"cpu"}"#);
+        let opts = cr#"{"preset":"fast","conf":0.01,"max_det":8,"rect":false}"#;
+        let paths: Vec<_> = (0..9)
+            .map(|i| {
+                let path = dir.join(format!("{i}.data"));
+                let fmt = if i % 2 == 0 { ImageFormat::Jpeg(90) } else { ImageFormat::Png };
+                write_image(&synthetic_rgb_image(64 + i, 72 - i), &path, fmt).unwrap();
+                path
+            })
+            .collect();
+        let imgs: Vec<_> = paths.iter().map(|p| folo_data::read_image(p).unwrap()).collect();
+        let ov =
+            PresetOverrides { conf: Some(0.01), max_det: Some(8), rect: Some(false), ..Default::default() };
+        let expected =
+            rust_predictor(&weights, InferencePreset::Fast, &ov, false).predict_batch(&imgs).unwrap();
+        let names: Vec<_> = paths.iter().map(|p| path_cstr(p)).collect();
+        let ptrs: Vec<_> = names.iter().map(|p| p.as_ptr()).collect();
+        let batch = predict_batch_files(det.as_ptr(), &ptrs, opts);
+        let b = batch.get();
+        assert_eq!(b.count, paths.len());
+        let items = unsafe { std::slice::from_raw_parts(b.items, b.count) };
+        let json = borrow_json(b.json);
+        for (i, item) in items.iter().enumerate() {
+            assert_eq!(assert_pred_matches_rust(item, &expected[i]), json["results"][i]);
+            let t = item.timing;
+            assert_eq!(t.total_ms, t.preprocess_ms + t.inference_ms + t.postprocess_ms);
+        }
+        assert_eq!(predict_batch_files(det.as_ptr(), &[], opts).get().count, 0);
+    });
+
+    // Per-call overrides do not leak, f16 falls back to f32 on CPU, int8 rejects uncalibrated weights, and profile reports presets.
+    let img = Image::new(64, 64, [110, 80, 50]);
+    let img_path = dir.join("probe.png");
+    write_image(&img, &img_path, ImageFormat::Png).unwrap();
+    let det = load(&weights, cr#"{"device":"cpu","precision":"f16"}"#);
+    let info = info_json(det.as_ptr());
+    assert!(info["precision"] == "f32" && info["precision_fallback"].as_str().is_some());
+    let custom_opts = cstr(
+        r#"{"preset":"fast","conf":0.99,"per_class_conf":{"0":0.99},"conf_inclusive":true,"rect":false}"#,
+    );
+    assert_eq!(
+        borrow_json(predict_rgb(det.as_ptr(), &img, Some(&custom_opts)).get().json)["effective"]["rect"],
+        false
+    );
+    let eff2 = borrow_json(predict_rgb(det.as_ptr(), &img, None).get().json)["effective"].clone();
+    assert!(
+        eff2["preset"] == "balanced"
+            && eff2["rect"] == true
+            && (eff2["conf"].as_f64().unwrap() - 0.25).abs() < 1e-6
+    );
+    let rep = profile_file_json(
+        det.as_ptr(),
+        None,
+        &cstr(r#"{"budget_ms":600000.0,"warmup":1,"repeats":2,"imgsz":64}"#),
+    );
+    assert_fields!(rep; "probe_source" => "synthetic", "meets_budget" => true);
+    assert_eq!(rep["presets"].as_array().unwrap().len(), 3);
+    assert!(matches!(rep["recommended"].as_str(), Some("fast" | "balanced" | "accurate")));
+    let prof_ov = cstr(r#"{"override_preset":"fast","warmup":0,"repeats":2,"imgsz":64}"#);
+    let p_c = path_cstr(&img_path);
+    let rep2 = profile_file_json(det.as_ptr(), Some(&p_c), &prof_ov);
+    assert_fields!(rep2; "probe_source" => "image", "selected" => "fast", "overridden" => true);
+    assert_eq!(profile_rgb_json(det.as_ptr(), Some(&img), &prof_ov)["probe_source"], "image");
+    assert_eq!(profile_rgb_json(det.as_ptr(), None, &prof_ov)["probe_source"], "synthetic");
+    let (w_c, int8_opts) = (path_cstr(&weights), cstr(r#"{"device":"cpu","precision":"int8"}"#));
+    let mut det_i8: *mut FoloDetector = ptr::null_mut();
+    assert_eq!(
+        unsafe { folo_detector_load(w_c.as_ptr(), int8_opts.as_ptr(), &mut det_i8) },
+        FoloStatus::InvalidWeights.code()
+    );
+    assert!(det_i8.is_null());
 }
 
 #[test]
@@ -202,59 +232,6 @@ fn borrowed_frames_match_owned_images_across_layouts_threads_and_rejected_batche
             });
         }
     });
-}
-
-#[test]
-fn per_call_overrides_do_not_leak_and_profile_reports_presets() {
-    let dir = TestDir::new("ffi-profile-and-no-leak");
-    let weights = dir.join("tiny.folo");
-    save_tiny_v1(&weights, vec!["obj".into(), "other".into()], 64, false);
-    let img = Image::new(64, 64, [110, 80, 50]);
-    let img_path = dir.join("probe.png");
-    write_image(&img, &img_path, ImageFormat::Png).unwrap();
-
-    let det = load(&weights, cr#"{"device":"cpu","precision":"f16"}"#);
-    let info = info_json(det.as_ptr());
-    assert!(info["precision"] == "f32" && info["precision_fallback"].as_str().is_some());
-
-    let custom_opts = cstr(
-        r#"{"preset":"fast","conf":0.99,"per_class_conf":{"0":0.99},"conf_inclusive":true,"rect":false}"#,
-    );
-    assert_eq!(
-        borrow_json(predict_rgb(det.as_ptr(), &img, Some(&custom_opts)).get().json)["effective"]["rect"],
-        false
-    );
-
-    let eff2 = borrow_json(predict_rgb(det.as_ptr(), &img, None).get().json)["effective"].clone();
-    assert!(
-        eff2["preset"] == "balanced"
-            && eff2["rect"] == true
-            && (eff2["conf"].as_f64().unwrap() - 0.25).abs() < 1e-6
-    );
-
-    let rep = profile_file_json(
-        det.as_ptr(),
-        None,
-        &cstr(r#"{"budget_ms":600000.0,"warmup":1,"repeats":2,"imgsz":64}"#),
-    );
-    assert_fields!(rep; "probe_source" => "synthetic", "meets_budget" => true);
-    assert_eq!(rep["presets"].as_array().unwrap().len(), 3);
-    assert!(matches!(rep["recommended"].as_str(), Some("fast" | "balanced" | "accurate")));
-
-    let prof_ov = cstr(r#"{"override_preset":"fast","warmup":0,"repeats":2,"imgsz":64}"#);
-    let p_c = path_cstr(&img_path);
-    let rep2 = profile_file_json(det.as_ptr(), Some(&p_c), &prof_ov);
-    assert_fields!(rep2; "probe_source" => "image", "selected" => "fast", "overridden" => true);
-    assert_eq!(profile_rgb_json(det.as_ptr(), Some(&img), &prof_ov)["probe_source"], "image");
-    assert_eq!(profile_rgb_json(det.as_ptr(), None, &prof_ov)["probe_source"], "synthetic");
-
-    let (w_c, int8_opts) = (path_cstr(&weights), cstr(r#"{"device":"cpu","precision":"int8"}"#));
-    let mut det_i8: *mut FoloDetector = ptr::null_mut();
-    assert_eq!(
-        unsafe { folo_detector_load(w_c.as_ptr(), int8_opts.as_ptr(), &mut det_i8) },
-        FoloStatus::InvalidWeights.code()
-    );
-    assert!(det_i8.is_null());
 }
 
 #[test]

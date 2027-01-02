@@ -105,44 +105,34 @@ fn every_row_of_the_table_gives_the_boxes_of_the_engine() {
             assert_eq!(missing, !plain && tier != "non_standard", "{notes}");
         }
     }
-}
 
-#[test]
-fn only_a_model_that_could_be_marked_is_told_how() {
-    let (boxes, scores) = scene(80);
-    let rows = rows(&boxes, &scores, 80);
-    let notes = |model: Value, options: Value| {
-        let found = choose(&rows, &model, &options);
-        crate::borrow_json(found.get().json)["effective"]["notes"].to_string()
+    // Only an unmarked COCO-class model is told about `--coco-fit`; explicit score override updates notes.
+    let (boxes80, scores80) = scene(80);
+    let rows80 = rows(&boxes80, &scores80, 80);
+    let notes = |m: Value, o: Value| {
+        crate::borrow_json(choose(&rows80, &m, &o).get().json)["effective"]["notes"].to_string()
     };
     assert!(notes(model(&coco(), json!({})), json!({})).contains("--coco-fit"));
     assert!(!notes(model(&names(80), json!({})), json!({})).contains("--coco-fit"));
     let marked = model(&coco(), json!({ "coco_fit": true }));
     assert!(notes(marked.clone(), json!({})).contains("dfl-loop"));
-    // A score that the caller chose does not get a reason that is not true.
-    let off = notes(marked, json!({ "score": "none" }));
+    let off = notes(marked.clone(), json!({ "score": "none" }));
     assert!(!off.contains("dfl-loop") && off.contains("0.70"), "{off}");
-}
 
-#[test]
-fn a_box_that_only_its_neighbours_lift_over_conf_is_found() {
-    let mut boxes = vec![Xyxy::new(0.0, 0.0, 8.0, 8.0); strides().len()];
-    let mut scores = vec![0.0; boxes.len() * 80];
+    // A box that only its neighbours lift over conf is found by balanced, skipped by fast, and gated by per_class_conf.
+    let mut nboxes = vec![Xyxy::new(0.0, 0.0, 8.0, 8.0); strides.len()];
+    let mut nscores = vec![0.0; nboxes.len() * 80];
     for i in 0..8 {
-        boxes[i] = Xyxy::new(20.0, 10.0, 60.0, 50.0);
-        scores[i * 80 + 2] = 0.2;
+        nboxes[i] = Xyxy::new(20.0, 10.0, 60.0, 50.0);
+        nscores[i * 80 + 2] = 0.2;
     }
-    let rows = rows(&boxes, &scores, 80);
-    let marked = model(&coco(), json!({ "coco_fit": true }));
-    assert_eq!(choose(&rows, &marked, &json!({ "preset": "fast" })).get().num_detections, 0);
-    let found = choose(&rows, &marked, &json!({}));
+    let nrows = rows(&nboxes, &nscores, 80);
+    assert_eq!(choose(&nrows, &marked, &json!({ "preset": "fast" })).get().num_detections, 0);
+    let found = choose(&nrows, &marked, &json!({}));
     assert_eq!(found.get().num_detections, 1);
     let best = unsafe { &*found.get().detections };
     assert!(best.class_id == 2 && best.score > 0.3 && best.score < 0.4, "{}", best.score);
-
-    // A threshold of its own for the class counts for the new score too.
-    let strict = json!({ "per_class_conf": { "2": 0.5 } });
-    assert_eq!(choose(&rows, &marked, &strict).get().num_detections, 0);
+    assert_eq!(choose(&nrows, &marked, &json!({ "per_class_conf": { "2": 0.5 } })).get().num_detections, 0);
 }
 
 #[test]
