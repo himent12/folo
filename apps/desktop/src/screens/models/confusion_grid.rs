@@ -91,46 +91,14 @@ pub(super) fn cm_column_slots(
     slots
 }
 
-/// Maps a window pointer position inside the cells canvas to the `(actual_row, pred_col)` matrix index.
-pub(super) fn cm_hit_test(
-    bounds: Bounds<Pixels>,
-    pos: Point<Pixels>,
-    row_page: Page,
-    col_page: Page,
-    missed_w: Option<Pixels>,
-    sf: f32,
-) -> Option<(usize, usize)> {
-    if !bounds.contains(&pos) {
-        return None;
-    }
-    let row_count = row_page.end() - row_page.start + 1;
-    let rel_y = f32::from(pos.y - bounds.top());
-    let row_idx = (0..row_count).find(|&i| {
-        let top = cm_row_top(i, row_count);
-        rel_y >= top && rel_y < top + ROW_H
-    })?;
-    let columns = col_page.end() - col_page.start + 1;
-    let slots =
-        cm_column_slots(f32::from(bounds.left()), f32::from(bounds.size.width), columns, missed_w, sf);
-    let px_x = f32::from(pos.x) * sf;
-    let col_idx = slots.iter().position(|s| px_x >= s.final_x && px_x < s.final_x + s.final_w)?;
-    let r = if row_idx + 1 == row_count { row_page.classes } else { row_page.start + row_idx };
-    let c = if col_idx + 1 == columns { col_page.classes } else { col_page.start + col_idx };
-    Some((r, c))
+crate::impl_fns! {
+    /// Maps a window pointer position inside the cells canvas to the `(actual_row, pred_col)` matrix index.
+    pub(super) fn cm_hit_test(bounds: Bounds<Pixels>, pos: Point<Pixels>, row_page: Page, col_page: Page, missed_w: Option<Pixels>, sf: f32,) -> Option<(usize, usize)> => { if !bounds.contains(&pos) { return None; } let row_count = row_page.end() - row_page.start + 1; let rel_y = f32::from(pos.y - bounds.top()); let row_idx = (0..row_count).find(|&i| { let top = cm_row_top(i, row_count); rel_y >= top && rel_y < top + ROW_H })?; let columns = col_page.end() - col_page.start + 1; let slots = cm_column_slots(f32::from(bounds.left()), f32::from(bounds.size.width), columns, missed_w, sf); let px_x = f32::from(pos.x) * sf; let col_idx = slots.iter().position(|s| px_x >= s.final_x && px_x < s.final_x + s.final_w)?; let r = if row_idx + 1 == row_count { row_page.classes } else { row_page.start + row_idx }; let c = if col_idx + 1 == columns { col_page.classes } else { col_page.start + col_idx }; Some((r, c)) };
 }
 
-/// Parameters for painting the visible page of confusion matrix cells.
-pub(super) struct GridPaint<'a> {
-    pub bounds: Bounds<Pixels>,
-    pub theme: &'a Theme,
-    pub ev: &'a ModelEval,
-    pub prepared: &'a PreparedEval,
-    pub row_page: Page,
-    pub col_page: Page,
-    pub missed_w: Option<Pixels>,
-    pub cell_px: Pixels,
-    pub norm: bool,
-    pub sel: Option<(usize, usize)>,
+crate::pub_structs! {
+    /// Parameters for painting the visible page of confusion matrix cells.
+    pub(super) struct GridPaint['a] { pub bounds: Bounds<Pixels>, pub theme: &'a Theme, pub ev: &'a ModelEval, pub prepared: &'a PreparedEval, pub row_page: Page, pub col_page: Page, pub missed_w: Option<Pixels>, pub cell_px: Pixels, pub norm: bool, pub sel: Option<(usize, usize)>, }
 }
 
 /// Paints every visible confusion matrix cell (background fill, centred value label, and border bands).

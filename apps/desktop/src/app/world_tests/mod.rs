@@ -107,22 +107,7 @@ impl Backend for WorldSpyBackend {
         fn system(&self) -> ApiResult<SystemResponse> => { let mut resp = self.inner.system()?; if let Some(caps) = resp.capabilities.as_mut() { caps.amp.available = self.amp_available.load(Ordering::SeqCst); } Ok(resp) };
         fn world_runs(&self) -> ApiResult<WorldRunList> => { self.runs_poll_count.fetch_add(1, Ordering::SeqCst); if self.fail_next_runs.swap(false, Ordering::SeqCst) { return Err(ApiError::new("internal", "Run list temporarily unavailable")); } let snapshot = self.runs_override.lock().unwrap().clone().map_or_else(|| self.inner.world_runs(), Ok); CallGate::pause_slot(&self.runs_gate); snapshot };
         fn world_create_run(&self, req: &WorldTrainConfig) -> ApiResult<WorldRun> => { self.created_runs.lock().unwrap().push(req.clone()); self.inner.world_create_run(req) };
-    }
-    fn world_run_metrics(&self, id: &str) -> ApiResult<WorldRunMetrics> {
-        self.metrics_poll_count.fetch_add(1, Ordering::SeqCst);
-        CallGate::pause_slot(&self.metrics_gate);
-        if let Some(ov) = self.metrics_override.lock().unwrap().take() {
-            return Ok(ov);
-        }
-        if self.fail_next_run_metrics_unreachable.swap(false, Ordering::SeqCst) {
-            return Err(ApiError::new("server_unreachable", "Could not reach folo serve"));
-        }
-        if self.fail_next_run_metrics.swap(false, Ordering::SeqCst) {
-            return Err(ApiError::new("internal", "Metrics temporarily unavailable"));
-        }
-        self.inner.world_run_metrics(id)
-    }
-    crate::impl_fns! {
+        fn world_run_metrics(&self, id: &str) -> ApiResult<WorldRunMetrics> => { self.metrics_poll_count.fetch_add(1, Ordering::SeqCst); CallGate::pause_slot(&self.metrics_gate); if let Some(ov) = self.metrics_override.lock().unwrap().take() { return Ok(ov); }; if self.fail_next_run_metrics_unreachable.swap(false, Ordering::SeqCst) { return Err(ApiError::new("server_unreachable", "Could not reach folo serve")); }; if self.fail_next_run_metrics.swap(false, Ordering::SeqCst) { return Err(ApiError::new("internal", "Metrics temporarily unavailable")); } self.inner.world_run_metrics(id) };
         fn world_models(&self) -> ApiResult<WorldModelList> => { self.models_poll_count.fetch_add(1, Ordering::SeqCst); if let Some(ov) = self.models_override.lock().unwrap().clone() { return Ok(ov); } self.inner.world_models() };
         fn world_create_session(&self, req: &CreateWorldSession) -> ApiResult<WorldSession> => { self.created_session_reqs.lock().unwrap().push(req.clone()); CallGate::pause_slot(&self.create_gate); if self.fail_next_create.swap(false, Ordering::SeqCst) { return Err(ApiError::new("session_limit", "Server session pool full")); } let sess = self.inner.world_create_session(req)?; self.created_sessions.lock().unwrap().push(sess.id.clone()); Ok(sess) };
         fn world_rollout_session(&self, id: &str, req: &WorldRolloutRequest) -> ApiResult<WorldRolloutResponse> => { CallGate::pause_slot(&self.rollout_gate); self.inner.world_rollout_session(id, req) };

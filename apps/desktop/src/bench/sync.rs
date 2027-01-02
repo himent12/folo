@@ -24,78 +24,11 @@ crate::impl_fns! {
     /// Inserts `l` first (newest first), or replaces its old version in place.
     pub fn upsert_loop(list: &mut Vec<BenchLoop>, l: BenchLoop) => upsert_active(list, l, |x| x.id.as_str(), |x| x.status.is_active(), |_| 0);
     fn ready_or_early<'a, T>(map: &'a mut HashMap<String, Load<Vec<T>>>, early: &'a mut HashMap<String, Vec<T>>, id: &str) -> &'a mut Vec<T> => map.get_mut(id).and_then(|l| l.ready_mut()).unwrap_or_else(|| early.entry(id.to_string()).or_default());
-}
-
-/// Installs a reloaded list over the one on screen, preserving newer stream updates/removals while
-/// letting final end-states win. Returns `(list, differs_in_order)`.
-#[allow(clippy::too_many_arguments)]
-pub fn merge_snapshot<T: Clone>(
-    current: Option<&[T]>,
-    fresh: Vec<T>,
-    since: u64,
-    touched: &HashMap<String, u64>,
-    removed: &HashMap<String, u64>,
-    id: impl Fn(&T) -> &str,
-    ended: impl Fn(&T) -> bool,
-    place: impl Fn(&mut Vec<T>, T),
-) -> (Vec<T>, bool) {
-    let newer = |i: &str| touched.get(i).is_some_and(|&s| s > since);
-    let gone = |i: &str| removed.get(i).is_some_and(|&s| s > since);
-    let (mut differs, mut out) = (false, Vec::with_capacity(fresh.len()));
-    for f in fresh {
-        if gone(id(&f)) {
-            continue;
-        }
-        match current.and_then(|c| c.iter().find(|x| id(x) == id(&f))) {
-            Some(c) if newer(id(&f)) && !(ended(&f) && !ended(c)) => {
-                differs |= ended(c) != ended(&f);
-                out.push(c.clone());
-            }
-            _ => out.push(f),
-        }
-    }
-    for c in current.into_iter().flatten() {
-        if newer(id(c)) && !gone(id(c)) && !out.iter().any(|o| id(o) == id(c)) {
-            differs |= ended(c);
-            place(&mut out, c.clone());
-        }
-    }
-    (out, differs)
-}
-
-crate::impl_fns! {
+    /// Installs a reloaded list over the one on screen, preserving newer stream updates/removals while
+    /// letting final end-states win. Returns `(list, differs_in_order)`.
+    #[allow(clippy::too_many_arguments)] pub fn merge_snapshot[T: Clone](current: Option<&[T]>, fresh: Vec<T>, since: u64, touched: &HashMap<String, u64>, removed: &HashMap<String, u64>, id: impl Fn(&T) -> &str, ended: impl Fn(&T) -> bool, place: impl Fn(&mut Vec<T>, T),) -> (Vec<T>, bool) => { let newer = |i: &str| touched.get(i).is_some_and(|&s| s > since); let gone = |i: &str| removed.get(i).is_some_and(|&s| s > since); let (mut differs, mut out) = (false, Vec::with_capacity(fresh.len())); for f in fresh { if gone(id(&f)) { continue; } match current.and_then(|c| c.iter().find(|x| id(x) == id(&f))) { Some(c) if newer(id(&f)) && !(ended(&f) && !ended(c)) => { differs |= ended(c) != ended(&f); out.push(c.clone()); } _ => out.push(f), } } for c in current.into_iter().flatten() { if newer(id(c)) && !gone(id(c)) && !out.iter().any(|o| id(o) == id(c)) { differs |= ended(c); place(&mut out, c.clone()); } } (out, differs) };
     fn upsert_active[T](list: &mut Vec<T>, item: T, id: impl Fn(&T) -> &str, active: impl Fn(&T) -> bool, insert_at: impl Fn(&[T]) -> usize,) => match list.iter_mut().find(|x| id(x) == id(&item)) { Some(old) if !active(old) && active(&item) => {} Some(old) => *old = item, None => list.insert(insert_at(list), item), };
-}
-
-#[allow(clippy::too_many_arguments)]
-fn apply_map_reload<T: Clone>(
-    map: &mut HashMap<String, Load<Vec<T>>>,
-    early: &mut HashMap<String, Vec<T>>,
-    bench: String,
-    result: ApiResult<Vec<T>>,
-    since: u64,
-    touched: &HashMap<String, u64>,
-    removed: &HashMap<String, u64>,
-    id: impl Fn(&T) -> &str,
-    ended: impl Fn(&T) -> bool,
-    place: impl Fn(&mut Vec<T>, T),
-) -> bool {
-    match result {
-        Ok(fresh) => {
-            let current =
-                map.get(&bench).and_then(|l| l.ready()).or_else(|| early.get(&bench)).map(Vec::as_slice);
-            let (list, differs) = merge_snapshot(current, fresh, since, touched, removed, id, ended, place);
-            early.remove(&bench);
-            map.insert(bench, Load::Ready(list));
-            differs
-        }
-        Err(e) => {
-            if map.get(&bench).is_none_or(|l| l.ready().is_none()) {
-                map.insert(bench, Load::Failed(e));
-            }
-            false
-        }
-    }
+    #[allow(clippy::too_many_arguments)] fn apply_map_reload[T: Clone](map: &mut HashMap<String, Load<Vec<T>>>, early: &mut HashMap<String, Vec<T>>, bench: String, result: ApiResult<Vec<T>>, since: u64, touched: &HashMap<String, u64>, removed: &HashMap<String, u64>, id: impl Fn(&T) -> &str, ended: impl Fn(&T) -> bool, place: impl Fn(&mut Vec<T>, T),) -> bool => match result { Ok(fresh) => { let current = map.get(&bench).and_then(|l| l.ready()).or_else(|| early.get(&bench)).map(Vec::as_slice); let (list, differs) = merge_snapshot(current, fresh, since, touched, removed, id, ended, place); early.remove(&bench); map.insert(bench, Load::Ready(list)); differs } Err(e) => { if map.get(&bench).is_none_or(|l| l.ready().is_none()) { map.insert(bench, Load::Failed(e)); } false } };
 }
 
 impl FoloApp {
@@ -235,37 +168,8 @@ impl FoloApp {
         pub fn ensure_bench_result(&mut self, bench: &str, entry: &str, cx: &mut Cx<'_>) => { let key = (bench.to_string(), entry.to_string()); if self.bench.results.get(&key).is_some_and(|l| !l.needs_fetch()) { return; } self.bench.results.insert(key.clone(), Load::Loading); let (b, e) = key.clone(); self.fetch( cx, move |api| api.bench_result(&b, &e), move |this, r, _| _ = this.bench.results.insert(key, r.into()), ); };
         /// Forgets everything benchmark (a new data source, or Retry).
         pub fn clear_bench(&mut self) => { let (tab, form_seq, entry_image_order) = (self.bench.tab, self.bench.form_seq, self.bench.entry_image_order); self.bench = BenchState { tab, form_seq, image_sort: entry_image_order.server_sort(), entry_image_order, ..BenchState::default() }; };
-    }
-
-    /// Resets page-scoped benchmark state when navigating between routes.
-    pub fn after_bench_navigate(&mut self) {
-        let open = route_bench(&self.route).map(str::to_string);
-        let b = &mut self.bench;
-        b.confirm_delete = None;
-        b.events.take_if(|(id, _)| Some(id.as_str()) != open.as_deref());
-        b.design.take_if(|f| open.as_deref() != Some(f.bench.as_str()));
-        b.external.take_if(|f| !matches!(&self.route, Route::Bench(id) if id == &f.bench));
-        b.selected_entry_image.take_if(|(bi, ei, _)| self.route != Route::BenchEntry(bi.clone(), ei.clone()));
-        b.entry_image_reveal = None;
-        b.entry_grid_min_h = None;
-        if open.is_none() {
-            b.sub_for = None;
-        }
-        if !matches!(self.route, Route::Bench(_)) {
-            b.new_loop = None;
-        }
-        if !matches!(self.route, Route::BenchCompare(_)) {
-            b.compare_all_classes = false;
-        }
-        match &self.route {
-            Route::Benches => b.list_stale = true,
-            Route::Bench(_) => b.tab = BenchTab::Leaderboard,
-            _ => {}
-        }
-        if open.is_none() || b.sort_bench != open {
-            b.leaderboard_sort = None;
-            b.sort_bench = open;
-        }
+        /// Resets page-scoped benchmark state when navigating between routes.
+        pub fn after_bench_navigate(&mut self) => { let open = route_bench(&self.route).map(str::to_string); let b = &mut self.bench; b.confirm_delete = None; b.events.take_if(|(id, _)| Some(id.as_str()) != open.as_deref()); b.design.take_if(|f| open.as_deref() != Some(f.bench.as_str())); b.external.take_if(|f| !matches!(&self.route, Route::Bench(id) if id == &f.bench)); b.selected_entry_image.take_if(|(bi, ei, _)| self.route != Route::BenchEntry(bi.clone(), ei.clone())); b.entry_image_reveal = None; b.entry_grid_min_h = None; if open.is_none() { b.sub_for = None; }; if !matches!(self.route, Route::Bench(_)) { b.new_loop = None; }; if !matches!(self.route, Route::BenchCompare(_)) { b.compare_all_classes = false; } match &self.route { Route::Benches => b.list_stale = true, Route::Bench(_) => b.tab = BenchTab::Leaderboard, _ => {} }; if open.is_none() || b.sort_bench != open { b.leaderboard_sort = None; b.sort_bench = open; } };
     }
 
     /// Called from the app's 100 ms pump: applies the open benchmark's events, keeps its stream open
@@ -358,63 +262,10 @@ impl FoloApp {
 
     crate::impl_fns! {
         fn subscribe_bench(&mut self, id: String, cx: &mut Cx<'_>) => { self.bench.subscribing = Some(id.clone()); self.bench.sub_for = Some(id.clone()); let a = id.clone(); self.fetch( cx, move |api| api.bench_events(&a), move |this, r, _| { this.bench.subscribing.take_if(|s| s == &id); if let Ok(sub) = r && route_bench(&this.route) == Some(id.as_str()) { this.bench.events = Some((id, sub)); } }, ); };
-    }
-
-    /// An entry's first page of images in the chosen order (again when the order changes).
-    pub fn ensure_entry_images(&mut self, bench: &str, entry: &str, cx: &mut Cx<'_>) {
-        let (key, sort) = ((bench.to_string(), entry.to_string()), self.bench.image_sort);
-        if self.bench.entry_images.get(&key).is_some_and(|x| x.sort == sort && !x.page.needs_fetch()) {
-            return;
-        }
-        self.bench.form_seq += 1;
-        let seq = self.bench.form_seq;
-        self.bench.entry_images.insert(
-            key.clone(),
-            EntryImages { sort, page: Load::Loading, more: false, more_error: None, seq },
-        );
-        let (b, e) = key.clone();
-        self.fetch(
-            cx,
-            move |api| api.bench_entry_images(&b, &e, sort.as_str(), 0, ENTRY_IMAGES_PAGE),
-            move |this, r, _| {
-                if let Some(x) = this.bench.entry_images.get_mut(&key).filter(|x| x.seq == seq) {
-                    x.page = r.into();
-                }
-            },
-        );
-    }
-
-    /// The next page of an entry's images, after the ones there are.
-    pub fn more_entry_images(&mut self, bench: &str, entry: &str, cx: &mut Cx<'_>) {
-        let key = (bench.to_string(), entry.to_string());
-        let Some(x) = self.bench.entry_images.get_mut(&key) else { return };
-        let Some(page) = x.page.ready() else { return };
-        let offset = page.images.len() as u32;
-        if x.more || u64::from(offset) >= page.total {
-            return;
-        }
-        x.more = true;
-        x.more_error = None;
-        let ((sort, seq), (b, e)) = ((x.sort, x.seq), key.clone());
-        self.fetch(
-            cx,
-            move |api| api.bench_entry_images(&b, &e, sort.as_str(), offset, ENTRY_IMAGES_PAGE),
-            move |this, r, _| {
-                let Some(x) = this.bench.entry_images.get_mut(&key).filter(|x| x.seq == seq) else { return };
-                x.more = false;
-                match (r, x.page.ready_mut()) {
-                    (Ok(next), Some(page)) if page.images.len() as u32 == offset => {
-                        page.images.extend(next.images);
-                        page.total = next.total;
-                    }
-                    (Err(e), _) => x.more_error = Some(e),
-                    _ => {}
-                }
-            },
-        );
-    }
-
-    crate::impl_fns! {
+        /// An entry's first page of images in the chosen order (again when the order changes).
+        pub fn ensure_entry_images(&mut self, bench: &str, entry: &str, cx: &mut Cx<'_>) => { let (key, sort) = ((bench.to_string(), entry.to_string()), self.bench.image_sort); if self.bench.entry_images.get(&key).is_some_and(|x| x.sort == sort && !x.page.needs_fetch()) { return; } self.bench.form_seq += 1; let seq = self.bench.form_seq; self.bench.entry_images.insert( key.clone(), EntryImages { sort, page: Load::Loading, more: false, more_error: None, seq }, ); let (b, e) = key.clone(); self.fetch( cx, move |api| api.bench_entry_images(&b, &e, sort.as_str(), 0, ENTRY_IMAGES_PAGE), move |this, r, _| { if let Some(x) = this.bench.entry_images.get_mut(&key).filter(|x| x.seq == seq) { x.page = r.into(); } }, ); };
+        /// The next page of an entry's images, after the ones there are.
+        pub fn more_entry_images(&mut self, bench: &str, entry: &str, cx: &mut Cx<'_>) => { let key = (bench.to_string(), entry.to_string()); let Some(x) = self.bench.entry_images.get_mut(&key) else { return }; let Some(page) = x.page.ready() else { return }; let offset = page.images.len() as u32; if x.more || u64::from(offset) >= page.total { return; } x.more = true; x.more_error = None; let ((sort, seq), (b, e)) = ((x.sort, x.seq), key.clone()); self.fetch( cx, move |api| api.bench_entry_images(&b, &e, sort.as_str(), offset, ENTRY_IMAGES_PAGE), move |this, r, _| { let Some(x) = this.bench.entry_images.get_mut(&key).filter(|x| x.seq == seq) else { return }; x.more = false; match (r, x.page.ready_mut()) { (Ok(next), Some(page)) if page.images.len() as u32 == offset => { page.images.extend(next.images); page.total = next.total; } (Err(e), _) => x.more_error = Some(e), _ => {} } }, ); };
         /// A benchmark's first image, the one the Plan tab shows under each condition.
         pub fn ensure_previews(&mut self, bench: &str, cx: &mut Cx<'_>) => { if self.bench.previews.get(bench).is_some_and(|l| !l.needs_fetch()) { return; } self.bench.previews.insert(bench.to_string(), Load::Loading); let (a, b) = (bench.to_string(), bench.to_string()); self.fetch( cx, move |api| api.bench_images(&a, 0, 1, None), move |this, r, _| _ = this.bench.previews.insert(b, r.into()), ); };
         /// A benchmark image thumbnail, decoded and cached with the app's other images; `None` until ready.

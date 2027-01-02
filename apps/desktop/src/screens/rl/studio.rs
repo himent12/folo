@@ -14,14 +14,7 @@ use super::{
 };
 
 impl FoloApp {
-    pub(super) fn rl_studio_tab(&mut self, t: &Theme, w: &mut Window, cx: &mut Cx<'_>) -> El {
-        let base_card = self.rl_base_model_card(t, w, cx);
-        let gen_card = self.rl_agent_generator_card(t, w, cx);
-        let envs_card = self.rl_envs_card(t, w, cx);
-        let train_card = self.rl_train_and_monitor_card(t, w, cx);
-
-        vstack(space::S_4).child(base_card).trio(gen_card, envs_card, train_card).any()
-    }
+    crate::impl_fns! { pub(super) fn rl_studio_tab(&mut self, t: &Theme, w: &mut Window, cx: &mut Cx<'_>) -> El => { let base_card = self.rl_base_model_card(t, w, cx); let gen_card = self.rl_agent_generator_card(t, w, cx); let envs_card = self.rl_envs_card(t, w, cx); let train_card = self.rl_train_and_monitor_card(t, w, cx); vstack(space::S_4).child(base_card).trio(gen_card, envs_card, train_card).any() }; }
 
     fn rl_base_model_card(&self, t: &Theme, window: &Window, cx: &mut Cx<'_>) -> El {
         let body: AnyElement = match &self.rl.base_models {

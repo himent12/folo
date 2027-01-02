@@ -2,18 +2,7 @@
 use crate::interactive::{AccessibleControl, ClickListener, ValueListener};
 use crate::*;
 
-pub(crate) struct Control {
-    pub(crate) id: u64,
-    pub(crate) focus: FocusId,
-    pub(crate) name: &'static str,
-    pub(crate) role: AccessibleRole,
-    pub(crate) bounds: Bounds<Pixels>,
-    pub(crate) click: Option<ClickListener>,
-    pub(crate) setter: Option<ValueListener>,
-    tab_index: isize,
-    tab_slot: usize,
-    hitbox: HitboxId,
-}
+crate::pub_structs! { pub(crate) struct Control { pub(crate) id: u64, pub(crate) focus: FocusId, pub(crate) name: &'static str, pub(crate) role: AccessibleRole, pub(crate) bounds: Bounds<Pixels>, pub(crate) click: Option<ClickListener>, pub(crate) setter: Option<ValueListener>, tab_index: isize, tab_slot: usize, hitbox: HitboxId, } }
 
 impl Control {
     crate::impl_fns! {
@@ -21,61 +10,14 @@ impl Control {
     }
 }
 
-#[derive(Clone)]
-pub(crate) enum Request {
-    Snapshot,
-    Focus(u64),
-    Activate(u64),
-    Expand(u64, bool),
-    SetValue(u64, AccessibleValue),
-}
+crate::pub_enums! { #[derive(Clone)] pub(crate) enum Request { Snapshot, Focus(u64), Activate(u64), Expand(u64, bool), SetValue(u64, AccessibleValue), } }
 
 impl Window {
-    /// Invalidate retained native control identities when the view reuses focus keys for
-    /// different data. The scope is local to this frame and never exported to clients.
-    pub fn set_accessibility_scope(&mut self, scope: u64) {
-        self.next_frame.control_scope = scope;
-    }
-
-    pub(crate) fn record_control(
-        &mut self,
-        hitbox: &Hitbox,
-        handle: &FocusHandle,
-        control: AccessibleControl,
-        clicks: &[ClickListener],
-    ) {
-        let AccessibleControl { name, role, setter } = control;
-        if !self.accessibility_requested()
-            || self.element_opacity <= 0.0
-            || name.is_empty()
-            || clicks.len() > 1
-        {
-            return;
-        }
-        let bounds = hitbox
-            .bounds
-            .intersect(&hitbox.content_mask.bounds)
-            .intersect(&Bounds::new(Default::default(), self.viewport_size));
-        if bounds.is_empty() {
-            return;
-        }
-        let frame = &mut self.next_frame;
-        let Some(stop) = frame.dispatch_tree.tab_stops.last() else { return };
-        if stop.focus_id != handle.id || !stop.tab_stop {
-            return;
-        }
-        frame.controls.push(Control {
-            id: 0,
-            focus: handle.id,
-            name,
-            role,
-            setter,
-            bounds,
-            click: clicks.first().cloned(),
-            tab_index: stop.tab_index,
-            tab_slot: frame.dispatch_tree.tab_stops.len() - 1,
-            hitbox: hitbox.id,
-        });
+    crate::impl_fns! {
+        /// Invalidate retained native control identities when the view reuses focus keys for
+        /// different data. The scope is local to this frame and never exported to clients.
+        pub fn set_accessibility_scope(&mut self, scope: u64) => { self.next_frame.control_scope = scope; };
+        pub(crate) fn record_control(&mut self, hitbox: &Hitbox, handle: &FocusHandle, control: AccessibleControl, clicks: &[ClickListener],) => { let AccessibleControl { name, role, setter } = control; if !self.accessibility_requested() || self.element_opacity <= 0.0 || name.is_empty() || clicks.len() > 1 { return; } let bounds = hitbox .bounds .intersect(&hitbox.content_mask.bounds) .intersect(&Bounds::new(Default::default(), self.viewport_size)); if bounds.is_empty() { return; } let frame = &mut self.next_frame; let Some(stop) = frame.dispatch_tree.tab_stops.last() else { return }; if stop.focus_id != handle.id || !stop.tab_stop { return; } frame.controls.push(Control { id: 0, focus: handle.id, name, role, setter, bounds, click: clicks.first().cloned(), tab_index: stop.tab_index, tab_slot: frame.dispatch_tree.tab_stops.len() - 1, hitbox: hitbox.id, }); };
     }
 
     pub(super) fn publish_controls(&mut self) {

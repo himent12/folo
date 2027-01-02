@@ -17,14 +17,10 @@ use crate::input::TextInput;
 pub use dialogs::closing_stops;
 pub use new_run_footer::estimate_arch;
 
-/// Guards overlays and the page underneath against taking the remaining presses of the click
-/// (double-/triple-click) that opened or closed an overlay, tracked via `MouseDownEvent::click_count`.
-#[derive(Default)]
-pub struct OverlayPresses {
-    top: Option<&'static str>,
-    pointer: Option<usize>,
-    opened_by: Option<usize>,
-    closed_by: Option<usize>,
+crate::pub_structs! {
+    /// Guards overlays and the page underneath against taking the remaining presses of the click
+    /// (double-/triple-click) that opened or closed an overlay, tracked via `MouseDownEvent::click_count`.
+    #[derive(Default)] pub struct OverlayPresses { top: Option<&'static str>, pointer: Option<usize>, opened_by: Option<usize>, closed_by: Option<usize>, }
 }
 
 impl OverlayPresses {
@@ -114,115 +110,11 @@ impl FoloApp {
         out
     }
 
-    /// Capture-phase tracker feeding `overlay_presses` for every mouse press/release in the window.
-    pub(crate) fn press_tracker(cx: &mut Cx<'_>) -> El {
-        let view = cx.entity().downgrade();
-        let track = move |click_count, down, cx: &mut App| {
-            let after = view.clone();
-            view.update(cx, |this: &mut Self, cx| {
-                this.overlay_presses.pointer(click_count, down);
-                let was_open = this.any_overlay();
-                cx.defer(move |cx| {
-                    let _ = after.update(cx, |this: &mut Self, _| {
-                        let open = this.any_overlay();
-                        this.overlay_presses.dispatched(click_count, was_open, open);
-                    });
-                });
-                cx.notify();
-                this.overlay_presses.page_admits(click_count)
-            })
-            .unwrap_or(true)
-        };
-        canvas(
-            |_, _, _| {},
-            move |_, _, window, _| {
-                let up = track.clone();
-                window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
-                    if phase == DispatchPhase::Capture
-                        && !track(ev.click_count, true, cx)
-                        && window.hit_test_window_control().is_none()
-                    {
-                        cx.stop_propagation();
-                    }
-                });
-                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
-                    if phase == DispatchPhase::Capture {
-                        up(ev.click_count, false, cx);
-                    }
-                });
-            },
-        )
-        .absolute()
-        .any()
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn danger_confirm(
-        &self,
-        t: &Theme,
-        id: &'static str,
-        title: impl Into<SharedString>,
-        body: impl IntoElement,
-        (cancel_key, cancel_label): (&str, &'static str),
-        (confirm_key, confirm_label, confirm_icon, confirm_disabled): (
-            &str,
-            &'static str,
-            Option<&'static str>,
-            Option<&'static str>,
-        ),
-        on_confirm: impl crate::screens::kit::AppFn,
-        on_close: Action,
-        w: &Window,
-        cx: &mut Cx<'_>,
-    ) -> El {
-        let cancel = self.button(cancel_key, cancel_label, Btn::Secondary, None, w, cx, on_close.clone());
-        let confirm = self.kit(w, cx).opt(
-            confirm_key,
-            confirm_label,
-            Btn::DangerCommit,
-            confirm_icon,
-            confirm_disabled,
-            on_confirm,
-        );
-        self.dialog_frame(
-            t,
-            id,
-            440.,
-            title,
-            None,
-            body,
-            dialog_ok_footer(t, cancel, confirm),
-            w,
-            cx,
-            on_close,
-        )
-    }
-
-    fn scrim(&self, t: &Theme, id: &'static str, window: &Window, cx: &mut Cx<'_>, on_click: Action) -> S {
-        fill_layer().id(id).pair(
-            div()
-                .id("fill")
-                .size_full()
-                .bg(t.bg_scrim)
-                .occlude()
-                .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                    if !this.overlay_presses.admits(ev.click_count) {
-                        return cx.stop_propagation();
-                    }
-                    if this.close_menus() {
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                }))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, w, cx| {
-                        on_click(this, w, cx);
-                        cx.notify();
-                    }),
-                ),
-            self.caption_controls(window, cx),
-        )
+    crate::impl_fns! {
+        /// Capture-phase tracker feeding `overlay_presses` for every mouse press/release in the window.
+        pub(crate) fn press_tracker(cx: &mut Cx<'_>) -> El => { let view = cx.entity().downgrade(); let track = move |click_count, down, cx: &mut App| { let after = view.clone(); view.update(cx, |this: &mut Self, cx| { this.overlay_presses.pointer(click_count, down); let was_open = this.any_overlay(); cx.defer(move |cx| { let _ = after.update(cx, |this: &mut Self, _| { let open = this.any_overlay(); this.overlay_presses.dispatched(click_count, was_open, open); }); }); cx.notify(); this.overlay_presses.page_admits(click_count) }) .unwrap_or(true) }; canvas( |_, _, _| {}, move |_, _, window, _| { let up = track.clone(); window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| { if phase == DispatchPhase::Capture && !track(ev.click_count, true, cx) && window.hit_test_window_control().is_none() { cx.stop_propagation(); } }); window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| { if phase == DispatchPhase::Capture { up(ev.click_count, false, cx); } }); }, ) .absolute() .any() };
+        #[allow(clippy::too_many_arguments)] pub(super) fn danger_confirm(&self, t: &Theme, id: &'static str, title: impl Into<SharedString>, body: impl IntoElement, (cancel_key, cancel_label): (&str, &'static str), (confirm_key, confirm_label, confirm_icon, confirm_disabled): ( &str, &'static str, Option<&'static str>, Option<&'static str>, ), on_confirm: impl crate::screens::kit::AppFn, on_close: Action, w: &Window, cx: &mut Cx<'_>,) -> El => { let cancel = self.button(cancel_key, cancel_label, Btn::Secondary, None, w, cx, on_close.clone()); let confirm = self.kit(w, cx).opt( confirm_key, confirm_label, Btn::DangerCommit, confirm_icon, confirm_disabled, on_confirm, ); self.dialog_frame( t, id, 440., title, None, body, dialog_ok_footer(t, cancel, confirm), w, cx, on_close, ) };
+        fn scrim(&self, t: &Theme, id: &'static str, window: &Window, cx: &mut Cx<'_>, on_click: Action) -> S => fill_layer().id(id).pair( div() .id("fill") .size_full() .bg(t.bg_scrim) .occlude() .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, _, cx| { if !this.overlay_presses.admits(ev.click_count) { return cx.stop_propagation(); }; if this.close_menus() { cx.stop_propagation(); cx.notify(); } })) .on_mouse_down( MouseButton::Left, cx.listener(move |this, _, w, cx| { on_click(this, w, cx); cx.notify(); }), ), self.caption_controls(window, cx), );
     }
 
     #[allow(clippy::too_many_arguments)]

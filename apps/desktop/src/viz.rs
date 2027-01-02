@@ -29,41 +29,13 @@ pub struct DrawBox => pub fn new(class: u32, x1: f32, y1: f32, x2: f32, y2: f32)
 }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Fit {
-    Cover,
-    Contain,
-}
+crate::pub_enums! { #[derive(Clone, Copy, PartialEq, Eq, Debug)] pub enum Fit { Cover, Contain, } }
 
 crate::impl_fns! {
     fn fit_scale(bw: f32, bh: f32, w: f32, h: f32, fit: Fit, zoom: f32) -> Option<f32> => { if ![bw, bh, w, h, zoom].into_iter().all(f32::is_finite) || w <= 0. || h <= 0. || zoom <= 0. { return None; } Some( match fit { Fit::Cover => (bw / w).max(bh / h), Fit::Contain => (bw / w).min(bh / h), } * zoom, ) };
-}
-
-/// Clamp pan so at least a 48 px strip of the image stays in view.
-pub fn clamp_pan(b: Bounds<Pixels>, w: f32, h: f32, fit: Fit, zoom: f32, pan: (f32, f32)) -> (f32, f32) {
-    let (bw, bh) = (f32::from(b.size.width), f32::from(b.size.height));
-    if bw <= 0. || bh <= 0. {
-        return (0., 0.);
-    }
-    let Some(s) = fit_scale(bw, bh, w, h, fit, zoom) else { return (0., 0.) };
-    let keep = |view: f32, drawn: f32| ((view + drawn) / 2. - 48.).max(0.);
-    let (px_, py_) = (if pan.0.is_finite() { pan.0 } else { 0. }, if pan.1.is_finite() { pan.1 } else { 0. });
-    (px_.clamp(-keep(bw, w * s), keep(bw, w * s)), py_.clamp(-keep(bh, h * s), keep(bh, h * s)))
-}
-
-pub fn image_rect(b: Bounds<Pixels>, w: f32, h: f32, fit: Fit, zoom: f32, pan: (f32, f32)) -> Bounds<Pixels> {
-    let (bw, bh) = (f32::from(b.size.width).max(0.), f32::from(b.size.height).max(0.));
-    let Some(s) = fit_scale(bw, bh, w, h, fit, zoom) else {
-        return Bounds::new(b.origin, size(px(0.), px(0.)));
-    };
-    let ((dw, dh), pan) = ((w * s, h * s), clamp_pan(b, w, h, fit, zoom, pan));
-    Bounds::new(
-        point(
-            px(f32::from(b.left()) + (bw - dw) / 2. + pan.0),
-            px(f32::from(b.top()) + (bh - dh) / 2. + pan.1),
-        ),
-        size(px(dw), px(dh)),
-    )
+    /// Clamp pan so at least a 48 px strip of the image stays in view.
+    pub fn clamp_pan(b: Bounds<Pixels>, w: f32, h: f32, fit: Fit, zoom: f32, pan: (f32, f32)) -> (f32, f32) => { let (bw, bh) = (f32::from(b.size.width), f32::from(b.size.height)); if bw <= 0. || bh <= 0. { return (0., 0.); } let Some(s) = fit_scale(bw, bh, w, h, fit, zoom) else { return (0., 0.) }; let keep = |view: f32, drawn: f32| ((view + drawn) / 2. - 48.).max(0.); let (px_, py_) = (if pan.0.is_finite() { pan.0 } else { 0. }, if pan.1.is_finite() { pan.1 } else { 0. }); (px_.clamp(-keep(bw, w * s), keep(bw, w * s)), py_.clamp(-keep(bh, h * s), keep(bh, h * s))) };
+    pub fn image_rect(b: Bounds<Pixels>, w: f32, h: f32, fit: Fit, zoom: f32, pan: (f32, f32)) -> Bounds<Pixels> => { let (bw, bh) = (f32::from(b.size.width).max(0.), f32::from(b.size.height).max(0.)); let Some(s) = fit_scale(bw, bh, w, h, fit, zoom) else { return Bounds::new(b.origin, size(px(0.), px(0.))); }; let ((dw, dh), pan) = ((w * s, h * s), clamp_pan(b, w, h, fit, zoom, pan)); Bounds::new( point( px(f32::from(b.left()) + (bw - dw) / 2. + pan.0), px(f32::from(b.top()) + (bh - dh) / 2. + pan.1), ), size(px(dw), px(dh)), ) };
 }
 
 static TNUM_FEATURES: LazyLock<folo_ui::FontFeatures> =
@@ -71,47 +43,10 @@ static TNUM_FEATURES: LazyLock<folo_ui::FontFeatures> =
 
 crate::impl_fns! {
     fn run(text: &str, weight: FontWeight, color: Hsla) -> TextRun => TextRun { len: text.len(), font: folo_ui::Font { weight, features: TNUM_FEATURES.clone(), ..folo_ui::font(SANS) }, color, background_color: None, underline: None, strikethrough: None, };
+    fn paint_box_outline(window: &mut Window, r: Bounds<Pixels>, b: &DrawBox, color: Hsla, halo: Hsla, accent: Hsla,) => { let a = if b.dim { 0.3 } else { 1.0 }; if b.highlight && !b.truth { window.paint_quad(fill(r, alpha(color, tokens::CLASS_FILL_OPACITY * 1.6))); } let (halo_a, stroke, ink, style) = if b.truth { (0.6 * a, 1., alpha(color, 0.9 * a), BorderStyle::Dashed) } else if b.highlight { (0.8 * a, 3., alpha(accent, a), BorderStyle::Solid) } else { (0.8 * a, 2., alpha(color, a), BorderStyle::Solid) }; window.paint_quad(quad( r.dilate(px(1.)), px(0.), transparent_black(), px(1.), alpha(halo, halo_a), BorderStyle::Solid, )); window.paint_quad(quad(r, px(0.), transparent_black(), Edges::all(px(stroke)), ink, style)); };
 }
 
-fn paint_box_outline(
-    window: &mut Window,
-    r: Bounds<Pixels>,
-    b: &DrawBox,
-    color: Hsla,
-    halo: Hsla,
-    accent: Hsla,
-) {
-    let a = if b.dim { 0.3 } else { 1.0 };
-    if b.highlight && !b.truth {
-        window.paint_quad(fill(r, alpha(color, tokens::CLASS_FILL_OPACITY * 1.6)));
-    }
-    let (halo_a, stroke, ink, style) = if b.truth {
-        (0.6 * a, 1., alpha(color, 0.9 * a), BorderStyle::Dashed)
-    } else if b.highlight {
-        (0.8 * a, 3., alpha(accent, a), BorderStyle::Solid)
-    } else {
-        (0.8 * a, 2., alpha(color, a), BorderStyle::Solid)
-    };
-    window.paint_quad(quad(
-        r.dilate(px(1.)),
-        px(0.),
-        transparent_black(),
-        px(1.),
-        alpha(halo, halo_a),
-        BorderStyle::Solid,
-    ));
-    window.paint_quad(quad(r, px(0.), transparent_black(), Edges::all(px(stroke)), ink, style));
-}
-
-struct ChipCtx<'a> {
-    t: &'a Theme,
-    bounds: Bounds<Pixels>,
-    clip: Bounds<Pixels>,
-    rects: &'a [Option<Bounds<Pixels>>],
-    strong: &'a [Bounds<Pixels>],
-    reveal: bool,
-    dense: bool,
-}
+crate::pub_structs! { struct ChipCtx['a] { t: &'a Theme, bounds: Bounds<Pixels>, clip: Bounds<Pixels>, rects: &'a [Option<Bounds<Pixels>>], strong: &'a [Bounds<Pixels>], reveal: bool, dense: bool, } }
 
 impl ChipCtx<'_> {
     fn place(
@@ -385,15 +320,7 @@ pub fn paint_image_with_boxes(
     });
 }
 
-struct Chip {
-    bounds: Bounds<Pixels>,
-    bg: Hsla,
-    name: folo_ui::ShapedLine,
-    score: folo_ui::ShapedLine,
-    gap: Pixels,
-    ty: Pixels,
-    lh: Pixels,
-}
+crate::pub_structs! { struct Chip { bounds: Bounds<Pixels>, bg: Hsla, name: folo_ui::ShapedLine, score: folo_ui::ShapedLine, gap: Pixels, ty: Pixels, lh: Pixels, } }
 
 impl Chip {
     crate::impl_fns! {
@@ -404,40 +331,7 @@ impl Chip {
 crate::impl_fns! {
     fn rgba(v: u32) -> Hsla => folo_ui::rgba(v).into();
     pub fn zoom_step(zoom: f32, pan: (f32, f32), f: f32) -> (f32, (f32, f32)) => { let z = (zoom * f).clamp(1.0, 12.0); if z <= 1.0 { return (1.0, (0., 0.)); } let k = z / zoom; (z, (pan.0 * k, pan.1 * k)) };
-}
-
-pub fn zoom_about(
-    bounds: Bounds<Pixels>,
-    (w, h): (f32, f32),
-    zoom: f32,
-    pan: (f32, f32),
-    cursor: Point<Pixels>,
-    new_zoom: f32,
-) -> (f32, f32) {
-    if !new_zoom.is_finite() || new_zoom <= 1.0 {
-        return (0., 0.);
-    }
-    let rect = image_rect(bounds, w, h, Fit::Contain, zoom, pan);
-    let (rw, rh) = (f32::from(rect.size.width), f32::from(rect.size.height));
-    if rw <= 0. || rh <= 0. {
-        return (0., 0.);
-    }
-    let (fx, fy) = (f32::from(cursor.x - rect.left()) / rw, f32::from(cursor.y - rect.top()) / rh);
-    let fresh = image_rect(bounds, w, h, Fit::Contain, new_zoom, (0., 0.));
-    clamp_pan(
-        bounds,
-        w,
-        h,
-        Fit::Contain,
-        new_zoom,
-        (
-            f32::from(cursor.x) - fx * f32::from(fresh.size.width) - f32::from(fresh.left()),
-            f32::from(cursor.y) - fy * f32::from(fresh.size.height) - f32::from(fresh.top()),
-        ),
-    )
-}
-
-crate::impl_fns! {
+    pub fn zoom_about(bounds: Bounds<Pixels>, (w, h): (f32, f32), zoom: f32, pan: (f32, f32), cursor: Point<Pixels>, new_zoom: f32,) -> (f32, f32) => { if !new_zoom.is_finite() || new_zoom <= 1.0 { return (0., 0.); } let rect = image_rect(bounds, w, h, Fit::Contain, zoom, pan); let (rw, rh) = (f32::from(rect.size.width), f32::from(rect.size.height)); if rw <= 0. || rh <= 0. { return (0., 0.); } let (fx, fy) = (f32::from(cursor.x - rect.left()) / rw, f32::from(cursor.y - rect.top()) / rh); let fresh = image_rect(bounds, w, h, Fit::Contain, new_zoom, (0., 0.)); clamp_pan( bounds, w, h, Fit::Contain, new_zoom, ( f32::from(cursor.x) - fx * f32::from(fresh.size.width) - f32::from(fresh.left()), f32::from(cursor.y) - fy * f32::from(fresh.size.height) - f32::from(fresh.top()), ), ) };
     pub fn to_image(bounds: Bounds<Pixels>, (w, h): (f32, f32), fit: Fit, zoom: f32, pan: (f32, f32), p: Point<Pixels>,) -> (f32, f32) => { let rect = image_rect(bounds, w, h, fit, zoom, pan); let (rw, rh) = (f32::from(rect.size.width), f32::from(rect.size.height)); if rw <= 0. || rh <= 0. { return (-1., -1.); } (f32::from(p.x - rect.left()) / rw * w, f32::from(p.y - rect.top()) / rh * h) };
     pub fn hit_box(boxes: &[DrawBox], x: f32, y: f32) -> Option<usize> => boxes .iter() .enumerate() .filter(|(_, b)| x >= b.x1 && x <= b.x2 && y >= b.y1 && y <= b.y2) .min_by(|a, b| { ((a.1.x2 - a.1.x1) * (a.1.y2 - a.1.y1)).total_cmp(&((b.1.x2 - b.1.x1) * (b.1.y2 - b.1.y1))) }) .map(|(i, _)| i);
 }

@@ -35,52 +35,8 @@ impl FoloApp {
         pub fn run_compare_add(&mut self, id: String, cx: &mut Cx<'_>) => { self.sync_compare_ids(); if !self.run_compare.ids.contains(&id) && self.run_compare.ids.len() < RUN_COMPARE_MAX { self.run_compare.ids.push(id); self.run_compare.seeded = true; cx.notify(); } };
         pub fn run_compare_remove(&mut self, id: &str, cx: &mut Cx<'_>) => { self.run_compare.ids.retain(|x| x != id); self.run_compare.seeded = true; if self.run_compare.pinned_run.as_deref() == Some(id) { self.run_compare.pinned_run = None; } cx.notify(); };
         pub fn run_compare_make_baseline(&mut self, id: &str, cx: &mut Cx<'_>) => if compare_make_baseline(&mut self.run_compare.ids, id) { cx.notify(); };
-    }
-
-    pub fn open_run_compare(&mut self, preferred: Option<&str>, window: &mut Window, cx: &mut Cx<'_>) {
-        let runs = self.store.runs.ready().cloned().unwrap_or_default();
-        let mut ids = reconcile_compare_runs(&self.run_compare.ids, &runs);
-        if let Some(pref) = preferred
-            && runs.iter().any(|r| r.id == pref)
-        {
-            ids.retain(|id| id != pref);
-            ids.insert(0, pref.into());
-            ids.truncate(RUN_COMPARE_MAX);
-        }
-        if ids.len() < 2 {
-            for id in default_compare_runs(&runs, preferred.or_else(|| ids.first().map(String::as_str))) {
-                if !ids.contains(&id) && ids.len() < RUN_COMPARE_MAX {
-                    ids.push(id);
-                }
-            }
-        }
-        (self.run_compare.ids, self.run_compare.seeded, self.run_compare.select_mode) = (ids, true, false);
-        (self.run_compare.pinned_run, self.run_compare.hover, self.run_compare.hover_on) = (None, None, None);
-        self.navigate(Route::RunCompare, window, cx);
-    }
-
-    pub fn toggle_run_compare_pin(&mut self, id: String, cx: &mut Cx<'_>) {
-        self.sync_compare_ids();
-        if let Some(pos) = self.run_compare.ids.iter().position(|x| x == &id) {
-            self.run_compare.ids.remove(pos);
-            if self.run_compare.pinned_run.as_deref() == Some(id.as_str()) {
-                self.run_compare.pinned_run = None;
-            }
-            cx.notify();
-            return;
-        }
-        if self.run_compare.ids.len() >= RUN_COMPARE_MAX {
-            self.toast_detail(
-                Tone::Info,
-                format!("Up to {RUN_COMPARE_MAX} runs can be compared at once"),
-                "Remove a selected run first to add another.",
-                cx,
-            );
-            return;
-        }
-        self.run_compare.ids.push(id);
-        self.run_compare.seeded = true;
-        cx.notify();
+        pub fn open_run_compare(&mut self, preferred: Option<&str>, window: &mut Window, cx: &mut Cx<'_>) => { let runs = self.store.runs.ready().cloned().unwrap_or_default(); let mut ids = reconcile_compare_runs(&self.run_compare.ids, &runs); if let Some(pref) = preferred && runs.iter().any(|r| r.id == pref) { ids.retain(|id| id != pref); ids.insert(0, pref.into()); ids.truncate(RUN_COMPARE_MAX); }; if ids.len() < 2 { for id in default_compare_runs(&runs, preferred.or_else(|| ids.first().map(String::as_str))) { if !ids.contains(&id) && ids.len() < RUN_COMPARE_MAX { ids.push(id); } } } (self.run_compare.ids, self.run_compare.seeded, self.run_compare.select_mode) = (ids, true, false); (self.run_compare.pinned_run, self.run_compare.hover, self.run_compare.hover_on) = (None, None, None); self.navigate(Route::RunCompare, window, cx); };
+        pub fn toggle_run_compare_pin(&mut self, id: String, cx: &mut Cx<'_>) => { self.sync_compare_ids(); if let Some(pos) = self.run_compare.ids.iter().position(|x| x == &id) { self.run_compare.ids.remove(pos); if self.run_compare.pinned_run.as_deref() == Some(id.as_str()) { self.run_compare.pinned_run = None; } cx.notify(); return; }; if self.run_compare.ids.len() >= RUN_COMPARE_MAX { self.toast_detail( Tone::Info, format!("Up to {RUN_COMPARE_MAX} runs can be compared at once"), "Remove a selected run first to add another.", cx, ); return; } self.run_compare.ids.push(id); self.run_compare.seeded = true; cx.notify(); };
     }
 
     pub fn run_compare_view(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> El {
@@ -273,36 +229,7 @@ impl FoloApp {
         bar.any()
     }
 
-    fn run_compare_metric_errors(
-        &self,
-        t: &Theme,
-        chosen: &[Run],
-        w: &Window,
-        cx: &mut Cx<'_>,
-    ) -> Option<AnyElement> {
-        let failed: Vec<(&Run, crate::api::ApiError)> = chosen
-            .iter()
-            .filter_map(|r| self.store.run_data.get(&r.id)?.error().map(|e| (r, e.clone())))
-            .collect();
-        if failed.is_empty() {
-            return None;
-        }
-        let mut ui = self.kit(w, cx);
-        let rows = failed.into_iter().map(|(r, err)| {
-            let rid = r.id.clone();
-            ui.danger_retry_row(
-                t,
-                &format!("run-cmp-mretry-{}", r.id),
-                format!("Could not load metrics for {}: {}", r.name, err.message),
-                move |this, _, cx| {
-                    this.store.run_data.remove(&rid);
-                    this.ensure_run_data(&rid, cx);
-                    cx.notify();
-                },
-            )
-        });
-        Some(danger_retry_panel(t, rows))
-    }
+    crate::impl_fns! { fn run_compare_metric_errors(&self, t: &Theme, chosen: &[Run], w: &Window, cx: &mut Cx<'_>,) -> Option<AnyElement> => { let failed: Vec<(&Run, crate::api::ApiError)> = chosen .iter() .filter_map(|r| self.store.run_data.get(&r.id)?.error().map(|e| (r, e.clone()))) .collect(); if failed.is_empty() { return None; } let mut ui = self.kit(w, cx); let rows = failed.into_iter().map(|(r, err)| { let rid = r.id.clone(); ui.danger_retry_row( t, &format!("run-cmp-mretry-{}", r.id), format!("Could not load metrics for {}: {}", r.name, err.message), move |this, _, cx| { this.store.run_data.remove(&rid); this.ensure_run_data(&rid, cx); cx.notify(); }, ) }); Some(danger_retry_panel(t, rows)) }; }
 
     fn run_compare_charts(&mut self, t: &Theme, chosen: &[Run], w: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = *t;

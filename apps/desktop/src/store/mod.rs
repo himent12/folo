@@ -20,14 +20,9 @@ pub use live::{Derived, LogHistory, RunData};
 /// Queued image fetch run off the UI thread.
 pub type ImageJob = Box<dyn FnOnce(&dyn Backend) -> ApiResult<ImageData> + Send>;
 
-/// Value fetched from the backend.
-#[derive(Clone, Debug, Default)]
-pub enum Load<T> {
-    #[default]
-    Idle,
-    Loading,
-    Ready(T),
-    Failed(ApiError),
+crate::pub_enums! {
+    /// Value fetched from the backend.
+    #[derive(Clone, Debug, Default)] pub enum Load[T] { #[default] Idle, Loading, Ready(T), Failed(ApiError), }
 }
 
 #[rustfmt::skip]
@@ -176,10 +171,7 @@ mod tests {
     use super::*;
     use crate::api::mock::MockBackend;
 
-    fn mock_store() -> (Arc<MockBackend>, Store) {
-        let api = Arc::new(MockBackend::new(4200, true));
-        (api.clone(), Store::new(api))
-    }
+    crate::impl_fns! { fn mock_store() -> (Arc<MockBackend>, Store) => { let api = Arc::new(MockBackend::new(4200, true)); (api.clone(), Store::new(api)) }; }
 
     #[test]
     fn reachability_paths_and_removed_dataset_names() {

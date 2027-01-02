@@ -15,12 +15,10 @@ use crate::screens::bench::box_iou;
 pub(crate) const CANDIDATES: u32 = 30_000;
 const DISPLAY_LIMIT: usize = 300;
 
-/// Apply class thresholds and the display cap after merging tiles or views.
-/// Only legacy servers need client-side overlap suppression.
-pub(crate) struct EnhancedFilter {
-    iou: f32,
-    global: f32,
-    classes: BTreeMap<u32, f32>,
+crate::pub_structs! {
+    /// Apply class thresholds and the display cap after merging tiles or views.
+    /// Only legacy servers need client-side overlap suppression.
+    pub(crate) struct EnhancedFilter { iou: f32, global: f32, classes: BTreeMap<u32, f32>, }
 }
 
 impl EnhancedFilter {
@@ -69,13 +67,7 @@ const SIZES: [u32; 4] = [320, 512, 640, 1024];
 const OVERLAPS: [f32; 4] = [0., 0.1, 0.2, 0.3];
 const SCALES: &[f32] = &[0.83, 1., 1.17];
 
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    #[default]
-    Standard,
-    Sahi,
-    Tta,
-}
+crate::pub_enums! { #[derive(Default, Clone, Copy, PartialEq, Eq)] enum Mode { #[default] Standard, Sahi, Tta, } }
 
 crate::struct_defaults! {
 /// Remember each mode's tuning when switching back to it. Only active settings go on the wire.
@@ -93,12 +85,9 @@ pub(crate) struct PlayInference {
 }
 }
 
-/// Public prediction metadata, independent of the device that produced the result.
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
-#[serde(tag = "mode", rename_all = "lowercase")]
-pub(crate) enum Enhancement {
-    Sahi { tile_size: u32, overlap: f32, full_image: bool },
-    Tta { hflip: bool, scales: &'static [f32] },
+crate::pub_enums! {
+    /// Public prediction metadata, independent of the device that produced the result.
+    #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)] #[serde(tag = "mode", rename_all = "lowercase")] pub(crate) enum Enhancement { Sahi { tile_size: u32, overlap: f32, full_image: bool }, Tta { hflip: bool, scales: &'static [f32] }, }
 }
 
 impl Enhancement {
@@ -124,34 +113,8 @@ impl FoloApp {
         /// A server at the same address may now be a demo. Wait for the new handshake
         /// before retrying an enhanced request, even if /system still advertises it.
         pub(crate) fn defer_enhanced_prediction(&mut self) -> bool => { let defer = self.play_target.is_none() && self.play_inference.active().is_some() && self.store.health.ready().is_none(); if defer { self.play_inference.resume_on_health = true; } defer };
-    }
-
-    /// A reconnect can point to a mock or older server. Discard results from the former method.
-    pub(crate) fn reconcile_play_capabilities(&mut self, cx: &mut Cx<'_>) {
-        if self.simulated_predictions() && self.play_target.take().is_some() {
-            self.play_inference.standard();
-            self.refresh_play_inference(cx);
-            return;
-        }
-        let mut changed = self.reconcile_play_preset();
-        if self.play_inference.active().is_some()
-            && (self.simulated_predictions()
-                || (self.play_target.is_none()
-                    && self.store.system.ready().is_some()
-                    && !self.store.supports_predict_options()))
-        {
-            self.play_inference.standard();
-            changed = true;
-        }
-        if changed {
-            self.refresh_play_inference(cx);
-        } else if self.play_inference.resume_on_health && self.store.health.ready().is_some() {
-            self.play_inference.resume_on_health = false;
-            self.run_stage_predict(cx);
-        }
-    }
-
-    crate::impl_fns! {
+        /// A reconnect can point to a mock or older server. Discard results from the former method.
+        pub(crate) fn reconcile_play_capabilities(&mut self, cx: &mut Cx<'_>) => { if self.simulated_predictions() && self.play_target.take().is_some() { self.play_inference.standard(); self.refresh_play_inference(cx); return; } let mut changed = self.reconcile_play_preset(); if self.play_inference.active().is_some() && (self.simulated_predictions() || (self.play_target.is_none() && self.store.system.ready().is_some() && !self.store.supports_predict_options())) { self.play_inference.standard(); changed = true; }; if changed { self.refresh_play_inference(cx); } else if self.play_inference.resume_on_health && self.store.health.ready().is_some() { self.play_inference.resume_on_health = false; self.run_stage_predict(cx); } };
         fn change_inference(&mut self, update: impl FnOnce(&mut PlayInference), cx: &mut Cx<'_>) => { let before = self.play_inference.active(); update(&mut self.play_inference); if self.play_inference_unavailable().is_some() { self.play_inference.standard(); }; if self.play_inference.active() != before { self.play_profile.clear(); self.refresh_play_inference(cx); } cx.notify(); };
     }
 

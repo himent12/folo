@@ -302,9 +302,7 @@ fn playground_batch_corrupt_basename_iou_hash_and_playtest_r13_compare_guards() 
 
 #[test]
 fn playground_batch_qa_filters_byclass_sync_and_per_class_thresholds() {
-    fn sc(cls: u32, name: &str, score: f32, x: f32) -> crate::api::ScoredBox {
-        mk_scored(cls, name, score, x, 10., x + 50., 60.)
-    }
+    crate::impl_fns! { fn sc(cls: u32, name: &str, score: f32, x: f32) -> crate::api::ScoredBox => mk_scored(cls, name, score, x, 10., x + 50., 60.); }
     let csv = |t: &FoloApp| {
         t.build_play_batch_summary_csv()
             .unwrap()

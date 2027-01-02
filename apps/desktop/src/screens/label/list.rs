@@ -225,9 +225,5 @@ impl FoloApp {
         self.page_frame(&t, header, body, cx)
     }
 
-    fn reset_label_list_filters(&mut self, cx: &mut Cx<'_>) {
-        self.label.list_filter = LabelJobFilter::All;
-        self.label_search.update(cx, |i, cx| i.set_text("", cx));
-        cx.notify();
-    }
+    crate::impl_fns! { fn reset_label_list_filters(&mut self, cx: &mut Cx<'_>) => { self.label.list_filter = LabelJobFilter::All; self.label_search.update(cx, |i, cx| i.set_text("", cx)); cx.notify(); }; }
 }

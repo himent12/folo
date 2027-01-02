@@ -47,66 +47,13 @@ crate::impl_fns! {
     pub(super) fn fmt_pct(v: f32) -> String => if v.is_finite() { format!("{:.1}%", v * 100.0) } else { "–".into() };
     pub(super) fn world_kpi_row(t: &Theme, items: &[(&str, String, &str)]) -> Div => hstack(space::S_6).children(items.iter().map(|(l, v, u)| flex_cell(stat_at(t, l, v.clone(), u, None, KPI_VALUE))));
     pub(super) fn world_arch_meta_badges(t: &Theme, memory_channels: u32, latent_space: bool) -> Vec<AnyElement> => { let mut out = Vec::new(); if memory_channels > 0 { out.push(badge(t, format!("Mem {memory_channels}ch"), Tone::Info).any()); }; if latent_space { out.push(badge(t, "Latent VAE", Tone::Accent).any()); } out };
-}
-
-pub(super) fn world_horizon_rows(t: &Theme, rollout: &[WorldHorizonMetric]) -> (Div, Vec<Div>) {
-    let w = space::S_16 * 1.5;
-    let head = dense_th_row(
-        t,
-        space::S_3,
-        &[
-            ("Horizon", w, false),
-            ("PSNR (dB)", w, true),
-            ("SSIM", w, true),
-            ("MSE", w, true),
-            ("Δ L1", w, true),
-        ],
-    );
-    let rows = rollout
-        .iter()
-        .map(|h| {
-            dense_table_row(t, space::S_3)
-                .pair(
-                    fixed_cell(w, sm_tnum(t.text_primary, format!("Step +{}", h.horizon))),
-                    tnum_cell(w, t.text_primary, fmt_opt_f32(h.psnr, 2)),
-                )
-                .trio(
-                    tnum_cell(w, t.text_secondary, format!("{:.3}", h.ssim)),
-                    tnum_cell(w, t.text_secondary, format!("{:.4}", h.mse)),
-                    tnum_cell(w, t.text_secondary, format!("{:.4}", h.delta_l1)),
-                )
-        })
-        .collect();
-    (head, rows)
+    pub(super) fn world_horizon_rows(t: &Theme, rollout: &[WorldHorizonMetric]) -> (Div, Vec<Div>) => { let w = space::S_16 * 1.5; let head = dense_th_row( t, space::S_3, &[ ("Horizon", w, false), ("PSNR (dB)", w, true), ("SSIM", w, true), ("MSE", w, true), ("Δ L1", w, true), ], ); let rows = rollout .iter() .map(|h| { dense_table_row(t, space::S_3) .pair( fixed_cell(w, sm_tnum(t.text_primary, format!("Step +{}", h.horizon))), tnum_cell(w, t.text_primary, fmt_opt_f32(h.psnr, 2)), ) .trio( tnum_cell(w, t.text_secondary, format!("{:.3}", h.ssim)), tnum_cell(w, t.text_secondary, format!("{:.4}", h.mse)), tnum_cell(w, t.text_secondary, format!("{:.4}", h.delta_l1)), ) }) .collect(); (head, rows) };
 }
 
 impl FoloApp {
-    /// Open the next useful setup form without discarding a draft from another tab.
-    fn world_setup_action(&self, window: &mut Window, cx: &mut Cx<'_>) -> El {
-        let ready = self.world.datasets.ready().map(|list| !list.datasets.is_empty());
-        let (label, key) = match ready {
-            Some(true) => ("New world run", "world-first-train"),
-            Some(false) => ("Generate dataset", "world-first-generate"),
-            None => ("View datasets", "world-first-datasets"),
-        };
-        self.kit(window, cx)
-            .pri(key, label, "icons/arrow-right.svg", move |this, w, cx| {
-                if ready == Some(true) {
-                    this.world_set_tab(WorldTab::Runs, cx);
-                    if this.world.new_run_form.is_none() {
-                        this.world_open_new_run_form(w, cx);
-                    }
-                } else {
-                    this.world_set_tab(WorldTab::Datasets, cx);
-                    if ready.is_some() && this.world.synth_form.is_none() {
-                        this.world_open_synth_form(w, cx);
-                    }
-                }
-            })
-            .any()
-    }
-
     crate::impl_fns! {
+        /// Open the next useful setup form without discarding a draft from another tab.
+        fn world_setup_action(&self, window: &mut Window, cx: &mut Cx<'_>) -> El => { let ready = self.world.datasets.ready().map(|list| !list.datasets.is_empty()); let (label, key) = match ready { Some(true) => ("New world run", "world-first-train"), Some(false) => ("Generate dataset", "world-first-generate"), None => ("View datasets", "world-first-datasets"), }; self.kit(window, cx) .pri(key, label, "icons/arrow-right.svg", move |this, w, cx| { if ready == Some(true) { this.world_set_tab(WorldTab::Runs, cx); if this.world.new_run_form.is_none() { this.world_open_new_run_form(w, cx); } } else { this.world_set_tab(WorldTab::Datasets, cx); if ready.is_some() && this.world.synth_form.is_none() { this.world_open_synth_form(w, cx); } } }) .any() };
         fn world_setup(&self, t: &Theme, window: &mut Window, cx: &mut Cx<'_>) -> El => { let help = if self.world.datasets.ready().is_some_and(|list| !list.datasets.is_empty()) { "Train on an episode dataset, then open the model here to try different actions." } else { "Generate episodes in Arena, Breakout or Drive, then train a model to predict what happens next." }; empty_panel( t, "icons/layers.svg", "No playable world models yet", help, Some(self.world_setup_action(window, cx)), ) };
     }
 

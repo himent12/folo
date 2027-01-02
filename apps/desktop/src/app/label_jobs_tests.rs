@@ -18,12 +18,9 @@ use crate::theme::Mode;
 
 pub(super) const JOB: &str = "lb_4f10";
 
-/// Open the same seeded job for keyboard review and pointer editing.
-pub(super) fn open_job(width: f32, height: f32, mode: Mode) -> (Arc<MockBackend>, AppHarness) {
-    let api = mock();
-    let mut h = AppHarness::open_api_keys(api.clone(), width, height, mode);
-    h.nav(Route::LabelJob(JOB.into()));
-    (api, h)
+crate::impl_fns! {
+    /// Open the same seeded job for keyboard review and pointer editing.
+    pub(super) fn open_job(width: f32, height: f32, mode: Mode) -> (Arc<MockBackend>, AppHarness) => { let api = mock(); let mut h = AppHarness::open_api_keys(api.clone(), width, height, mode); h.nav(Route::LabelJob(JOB.into())); (api, h) };
 }
 
 #[test]
@@ -588,11 +585,7 @@ fn activity_log_error_renders_retry_and_recovers_without_dropping_images() {
 
     use super::test_helpers::{api_err, delegate_backend_core, glyphs_in};
 
-    struct FlakyLabelLogsBackend {
-        inner: Arc<MockBackend>,
-        fail_logs: AtomicBool,
-        log_calls: AtomicUsize,
-    }
+    crate::pub_structs! { struct FlakyLabelLogsBackend { inner: Arc<MockBackend>, fail_logs: AtomicBool, log_calls: AtomicUsize, } }
     impl Backend for FlakyLabelLogsBackend {
         delegate_backend_core!(@health @system @export
             fn label_agents(&self) -> ApiResult<Vec<LabelAgent>>;
@@ -600,14 +593,7 @@ fn activity_log_error_renders_retry_and_recovers_without_dropping_images() {
             fn label_images(&self, id: &str, offset: u32, limit: u32) -> ApiResult<LabelImagePage>;
             fn label_image(&self, job_id: &str, image_id: &str, thumb: Option<u32>) -> ApiResult<ImageData>;
         );
-        fn label_logs(&self, id: &str) -> ApiResult<RunLogs> {
-            self.log_calls.fetch_add(1, Ordering::SeqCst);
-            if self.fail_logs.load(Ordering::SeqCst) {
-                Err(api_err("label_logs_unavailable", "Activity log timed out"))
-            } else {
-                self.inner.label_logs(id)
-            }
-        }
+        crate::impl_fns! { fn label_logs(&self, id: &str) -> ApiResult<RunLogs> => { self.log_calls.fetch_add(1, Ordering::SeqCst); if self.fail_logs.load(Ordering::SeqCst) { Err(api_err("label_logs_unavailable", "Activity log timed out")) } else { self.inner.label_logs(id) } }; }
     }
 
     for (w, ht, mode) in [(960., 620., Mode::Dark), (1440., 900., Mode::Light)] {

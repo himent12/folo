@@ -25,33 +25,9 @@ crate::impl_fns! {
     /// Filters `list` by optional format and case-insensitive substring query across name, path
     /// (normalizing `\` and `/`), format label, and id.
     pub fn filter_datasets['a](list: &'a [Dataset], format: Option<DatasetFormat>, query: &str,) -> Vec<&'a Dataset> => { let q = query.trim().to_lowercase(); let q_slash = q.contains('\\').then(|| q.replace('\\', "/")); list.iter() .filter(|d| format.is_none_or(|f| d.format == f)) .filter(|d| { q.is_empty() || contains_query(&d.name, &q) || contains_query(d.format.label(), &q) || contains_query(&d.id, &q) || path_contains_ci(&d.path, &q, q_slash.as_deref()) }) .collect() };
-}
-
-/// Sorts `list` by `sort` and `desc`. Missing/unscanned box counts always sort LAST in both
-/// ascending and descending order; ties break alphabetically by name, then id.
-pub fn sort_datasets(list: &mut [Dataset], sort: DatasetSort, desc: bool) {
-    let dir = |o: Ordering| if desc { o.reverse() } else { o };
-    let cmp_name = |a: &Dataset, b: &Dataset| {
-        a.name
-            .to_lowercase()
-            .cmp(&b.name.to_lowercase())
-            .then_with(|| a.name.cmp(&b.name))
-            .then_with(|| a.id.cmp(&b.id))
-    };
-    list.sort_by(|a, b| {
-        let primary = match sort {
-            DatasetSort::Name => return dir(cmp_name(a, b)),
-            DatasetSort::Images => dir(a.splits.total().cmp(&b.splits.total())),
-            DatasetSort::Boxes => crate::screens::kit::cmp_opt(
-                a.stats.as_ref().map(|s| s.boxes),
-                b.stats.as_ref().map(|s| s.boxes),
-                desc,
-                Ord::cmp,
-            ),
-            DatasetSort::Classes => dir(a.classes.len().cmp(&b.classes.len())),
-        };
-        primary.then_with(|| cmp_name(a, b))
-    });
+    /// Sorts `list` by `sort` and `desc`. Missing/unscanned box counts always sort LAST in both
+    /// ascending and descending order; ties break alphabetically by name, then id.
+    pub fn sort_datasets(list: &mut [Dataset], sort: DatasetSort, desc: bool) => { let dir = |o: Ordering| if desc { o.reverse() } else { o }; let cmp_name = |a: &Dataset, b: &Dataset| { a.name .to_lowercase() .cmp(&b.name.to_lowercase()) .then_with(|| a.name.cmp(&b.name)) .then_with(|| a.id.cmp(&b.id)) }; list.sort_by(|a, b| { let primary = match sort { DatasetSort::Name => return dir(cmp_name(a, b)), DatasetSort::Images => dir(a.splits.total().cmp(&b.splits.total())), DatasetSort::Boxes => crate::screens::kit::cmp_opt( a.stats.as_ref().map(|s| s.boxes), b.stats.as_ref().map(|s| s.boxes), desc, Ord::cmp, ), DatasetSort::Classes => dir(a.classes.len().cmp(&b.classes.len())), }; primary.then_with(|| cmp_name(a, b)) }); };
 }
 
 impl FoloApp {

@@ -64,16 +64,9 @@ fn validate_run_config(c: &WorldTrainConfig) -> ApiResult<()> {
     Ok(())
 }
 
-#[derive(Clone)]
-pub(super) struct MockWorldRun {
-    pub(super) run: WorldRun,
-    pub(super) metrics: WorldRunMetrics,
-}
-
-#[derive(Clone)]
-pub(super) struct MockWorldModel {
-    pub(super) model: WorldModel,
-    pub(super) env_name: String,
+crate::pub_structs! {
+    #[derive(Clone)] pub(super) struct MockWorldRun { pub(super) run: WorldRun, pub(super) metrics: WorldRunMetrics, }
+    #[derive(Clone)] pub(super) struct MockWorldModel { pub(super) model: WorldModel, pub(super) env_name: String, }
 }
 
 fn build_run_metrics(epochs_done: u32, spe: u64, base_psnr: f32) -> WorldRunMetrics {
@@ -115,13 +108,7 @@ fn build_run_metrics(epochs_done: u32, spe: u64, base_psnr: f32) -> WorldRunMetr
     WorldRunMetrics { steps, epochs }
 }
 
-struct MockWorldInner {
-    datasets: Vec<MockWorldDataset>,
-    runs: Vec<MockWorldRun>,
-    models: Vec<MockWorldModel>,
-    sessions: HashMap<String, MockWorldSession>,
-    seq: u64,
-}
+crate::pub_structs! { struct MockWorldInner { datasets: Vec<MockWorldDataset>, runs: Vec<MockWorldRun>, models: Vec<MockWorldModel>, sessions: HashMap<String, MockWorldSession>, seq: u64, } }
 
 macro_rules! world_finder {
     ($get:ident; $field:ident, $ty:ty, $($id:ident).+, $code:literal, $noun:literal) => {
@@ -343,40 +330,7 @@ impl MockWorlds {
         #[allow(dead_code)]
         pub(super) fn model(&self, id: &str) -> ApiResult<WorldModel> => Ok(self.inner.lock().unwrap().model(id)?.model.clone());
         fn load_episode(&self, id: &str, episode_id: &str) -> ApiResult<(MockWorldDataset, u64, EpisodeRollout)> => { let ds = self.find_dataset(id)?; let idx = ds .parse_episode_idx(episode_id) .ok_or_else(|| err("episode_not_found", format!("No episode '{episode_id}'")))?; let rollout = ds.rollout_episode(idx)?; Ok((ds, idx, rollout)) };
-    }
-
-    pub(super) fn create_synthetic_dataset(
-        &self,
-        req: &SyntheticWorldDataset,
-        now: i64,
-    ) -> ApiResult<WorldDataset> {
-        let env_id = canonical_env(&req.env)?;
-        let name = req.name.trim();
-        ensure!(!name.is_empty(), err("invalid_body", "Enter a dataset name"));
-        ensure!(
-            req.episodes > 0 && req.steps > 0 && req.resolution >= 32,
-            err("invalid_body", "Episodes, steps, and resolution must be valid")
-        );
-        let mut g = self.inner.lock().unwrap();
-        g.seq += 1;
-        let id = make_synth_id(name, g.seq);
-        let ds = MockWorldDataset::new(
-            id,
-            name.into(),
-            env_id,
-            req.episodes,
-            req.steps,
-            req.resolution,
-            req.val_fraction.clamp(0.0, 0.5),
-            req.seed,
-            time::format(now),
-        );
-        let out = WorldDataset { stats: Some(ds.stats.clone()), ..ds.meta.clone() };
-        g.datasets.push(ds);
-        Ok(out)
-    }
-
-    crate::impl_fns! {
+        pub(super) fn create_synthetic_dataset(&self, req: &SyntheticWorldDataset, now: i64,) -> ApiResult<WorldDataset> => { let env_id = canonical_env(&req.env)?; let name = req.name.trim(); ensure!(!name.is_empty(), err("invalid_body", "Enter a dataset name")); ensure!( req.episodes > 0 && req.steps > 0 && req.resolution >= 32, err("invalid_body", "Episodes, steps, and resolution must be valid") ); let mut g = self.inner.lock().unwrap(); g.seq += 1; let id = make_synth_id(name, g.seq); let ds = MockWorldDataset::new( id, name.into(), env_id, req.episodes, req.steps, req.resolution, req.val_fraction.clamp(0.0, 0.5), req.seed, time::format(now), ); let out = WorldDataset { stats: Some(ds.stats.clone()), ..ds.meta.clone() }; g.datasets.push(ds); Ok(out) };
         pub(super) fn delete_dataset(&self, id: &str) -> ApiResult<()> => { let mut g = self.inner.lock().unwrap(); let before = g.datasets.len(); g.datasets.retain(|d| d.meta.id != id); ensure!(g.datasets.len() != before, err("dataset_not_found", format!("No world dataset '{id}'"))); Ok(()) };
     }
 
@@ -414,25 +368,8 @@ impl MockWorlds {
         Ok(WorldEpisodePage { total, episodes })
     }
 
-    pub(super) fn episode(&self, id: &str, episode_id: &str) -> ApiResult<WorldEpisodeDetail> {
-        let (ds, idx, (frames, actions, rewards, dones)) = self.load_episode(id, episode_id)?;
-        let n = frames.len() as u32;
-        let frame_urls =
-            (0..n).map(|i| format!("/api/world/datasets/{id}/episodes/{episode_id}/frames/{i}")).collect();
-        Ok(WorldEpisodeDetail {
-            id: episode_id.into(),
-            dataset_id: id.into(),
-            split: ds.split_of(idx),
-            frames: n,
-            resolution: ds.meta.resolution,
-            actions,
-            rewards: Some(rewards),
-            dones: Some(dones),
-            frame_urls,
-        })
-    }
-
     crate::impl_fns! {
+        pub(super) fn episode(&self, id: &str, episode_id: &str) -> ApiResult<WorldEpisodeDetail> => { let (ds, idx, (frames, actions, rewards, dones)) = self.load_episode(id, episode_id)?; let n = frames.len() as u32; let frame_urls = (0..n).map(|i| format!("/api/world/datasets/{id}/episodes/{episode_id}/frames/{i}")).collect(); Ok(WorldEpisodeDetail { id: episode_id.into(), dataset_id: id.into(), split: ds.split_of(idx), frames: n, resolution: ds.meta.resolution, actions, rewards: Some(rewards), dones: Some(dones), frame_urls, }) };
         pub(super) fn episode_frame(&self, id: &str, episode_id: &str, frame: u32) -> ApiResult<ImageData> => { let (_, _, (frames, _, _, _)) = self.load_episode(id, episode_id)?; let img = frames .get(frame as usize) .ok_or_else(|| err("image_not_found", format!("Frame {frame} out of range")))?; Ok(ImageData::Encoded(encode_png(img)?)) };
     }
 
@@ -510,56 +447,10 @@ impl MockWorlds {
         Ok(run)
     }
 
-    pub(super) fn stop_run(&self, id: &str, now: i64) -> ApiResult<WorldRun> {
-        let mut g = self.inner.lock().unwrap();
-        let entry = g.run_mut(id)?;
-        ensure!(
-            entry.run.status.is_active(),
-            err("run_not_active", format!("World run '{id}' is not active"))
-        );
-        (entry.run.status, entry.run.eta_s, entry.run.finished) =
-            (RunStatus::Stopped, None, Some(time::format(now)));
-        if let Some(c) = entry.run.cloud.as_mut() {
-            (c.ended_in, c.phase) = (Some(c.phase), CloudPhase::Released);
-            (entry.run.has_checkpoint, entry.run.has_best) = (true, true);
-        }
-        Ok(entry.run.clone())
-    }
-
     crate::impl_fns! {
+        pub(super) fn stop_run(&self, id: &str, now: i64) -> ApiResult<WorldRun> => { let mut g = self.inner.lock().unwrap(); let entry = g.run_mut(id)?; ensure!( entry.run.status.is_active(), err("run_not_active", format!("World run '{id}' is not active")) ); (entry.run.status, entry.run.eta_s, entry.run.finished) = (RunStatus::Stopped, None, Some(time::format(now))); if let Some(c) = entry.run.cloud.as_mut() { (c.ended_in, c.phase) = (Some(c.phase), CloudPhase::Released); (entry.run.has_checkpoint, entry.run.has_best) = (true, true); } Ok(entry.run.clone()) };
         pub(super) fn delete_run(&self, id: &str) -> ApiResult<()> => { let mut g = self.inner.lock().unwrap(); let pos = g .runs .iter() .position(|r| r.run.id == id) .ok_or_else(|| err("run_not_found", format!("No world run '{id}'")))?; ensure!( !g.runs[pos].run.status.is_active(), err("run_active", format!("World run '{id}' is still active")) ); g.runs.remove(pos); Ok(()) };
-    }
-
-    pub(super) fn eval_model(&self, id: &str, req: &WorldEvalRequest) -> ApiResult<WorldEvalReport> {
-        let mut g = self.inner.lock().unwrap();
-        let entry = g.model_mut(id)?;
-        let solver_bonus = match req.solver.unwrap_or(entry.model.solver) {
-            WorldOdeSolver::Euler | WorldOdeSolver::Unknown => 0.0,
-            WorldOdeSolver::Midpoint => 0.35,
-            WorldOdeSolver::Heun => 0.50,
-            WorldOdeSolver::UniPc2 => 0.30,
-        };
-        let steps = req.denoise_steps.unwrap_or(entry.model.denoise_steps).clamp(1, 32);
-        let step_ms = 6.2 + steps as f64 * 1.45;
-        let base_psnr = match entry.env_name.as_str() {
-            "arena" => 28.4,
-            "breakout" => 27.1,
-            _ => 26.2,
-        } + solver_bonus;
-        let report = make_eval_report(
-            base_psnr,
-            (0.90 + solver_bonus * 0.02).min(0.97),
-            4.2 + solver_bonus,
-            (0.92 + solver_bonus * 0.02).min(0.98),
-            0.081,
-            req.rollout_horizon.unwrap_or(8).clamp(1, 16),
-            step_ms,
-        );
-        entry.model.eval = Some(report.clone());
-        Ok(report)
-    }
-
-    crate::impl_fns! {
+        pub(super) fn eval_model(&self, id: &str, req: &WorldEvalRequest) -> ApiResult<WorldEvalReport> => { let mut g = self.inner.lock().unwrap(); let entry = g.model_mut(id)?; let solver_bonus = match req.solver.unwrap_or(entry.model.solver) { WorldOdeSolver::Euler | WorldOdeSolver::Unknown => 0.0, WorldOdeSolver::Midpoint => 0.35, WorldOdeSolver::Heun => 0.50, WorldOdeSolver::UniPc2 => 0.30, }; let steps = req.denoise_steps.unwrap_or(entry.model.denoise_steps).clamp(1, 32); let step_ms = 6.2 + steps as f64 * 1.45; let base_psnr = match entry.env_name.as_str() { "arena" => 28.4, "breakout" => 27.1, _ => 26.2, } + solver_bonus; let report = make_eval_report( base_psnr, (0.90 + solver_bonus * 0.02).min(0.97), 4.2 + solver_bonus, (0.92 + solver_bonus * 0.02).min(0.98), 0.081, req.rollout_horizon.unwrap_or(8).clamp(1, 16), step_ms, ); entry.model.eval = Some(report.clone()); Ok(report) };
         pub(super) fn export_model(&self, id: &str, req: &WorldExportSpec) -> ApiResult<WorldExportResult> => { let g = self.inner.lock().unwrap(); let m = &g.model(id)?.model; let (ext, bytes) = match req.format { WorldExportFormat::FoloF16 => ("f16.folo", m.bytes / 2), WorldExportFormat::FoloF32 => ("f32.folo", m.bytes), WorldExportFormat::Onnx => ("onnx", m.bytes + 96_000), }; Ok(WorldExportResult { path: format!("D:/folo/world-models/{}.{ext}", m.name), bytes, format: req.format, }) };
     }
 }

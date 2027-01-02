@@ -20,18 +20,7 @@ use scoring::seed_data;
 pub(super) type BenchCtx<'a> = (&'a [DatasetFixture], &'a [Model]);
 type VariantCache = HashMap<(String, String, String, u8, u32), (u32, u32, Arc<Vec<u8>>)>;
 
-#[derive(Clone)]
-struct BenchImgSource {
-    id: String,
-    file: String,
-    width: u32,
-    height: u32,
-    boxes: Vec<BBox>,
-    seed: u64,
-    classes: u32,
-    max_objects: u32,
-    small: bool,
-}
+crate::pub_structs! { #[derive(Clone)] struct BenchImgSource { id: String, file: String, width: u32, height: u32, boxes: Vec<BBox>, seed: u64, classes: u32, max_objects: u32, small: bool, } }
 
 impl BenchImgSource {
     crate::impl_fns! {
@@ -40,14 +29,7 @@ impl BenchImgSource {
     }
 }
 
-#[derive(Clone, Copy)]
-struct EntrySkill {
-    map: f32,
-    fragility: f32,
-    ece: f32,
-    iou: f32,
-    self_recall: f32,
-}
+crate::pub_structs! { #[derive(Clone, Copy)] struct EntrySkill { map: f32, fragility: f32, ece: f32, iou: f32, self_recall: f32, } }
 
 impl EntrySkill {
     crate::impl_fns! {
@@ -56,43 +38,16 @@ impl EntrySkill {
     }
 }
 
-#[derive(Clone)]
-struct EntryFixture {
-    entry: BenchEntry,
-    skill: EntrySkill,
-    open_records: Option<Vec<BenchPrediction>>,
-    cached_result: Option<BenchResult>,
-    live: Option<(u64, f64)>,
-}
+crate::pub_structs! { #[derive(Clone)] struct EntryFixture { entry: BenchEntry, skill: EntrySkill, open_records: Option<Vec<BenchPrediction>>, cached_result: Option<BenchResult>, live: Option<(u64, f64)>, } }
 
 impl EntryFixture {
     crate::impl_fns! { fn new(entry: BenchEntry, skill: EntrySkill) -> Self => Self { entry, skill, open_records: None, cached_result: None, live: None }; }
 }
 
-struct BenchFixture {
-    bench: Bench,
-    images: Vec<BenchImgSource>,
-    entries: Vec<EntryFixture>,
-    loops: Vec<BenchLoop>,
-    loop_live: HashMap<String, f64>,
-}
-
-pub(super) struct MockBench {
-    pub enabled: bool,
-    frozen: bool,
-    started: Instant,
-    state: Mutex<Option<MockBenchData>>,
-    variant_cache: Mutex<VariantCache>,
-}
-
-struct MockBenchData {
-    seq: u64,
-    benches: Vec<BenchFixture>,
-    agents: Vec<LabelAgent>,
-    jobs: Vec<LabelJob>,
-    label_images: HashMap<String, Vec<label::MockLabelImage>>,
-    label_img_seq: HashMap<String, u64>,
-    label_logs: HashMap<String, Vec<LogLine>>,
+crate::pub_structs! {
+    struct BenchFixture { bench: Bench, images: Vec<BenchImgSource>, entries: Vec<EntryFixture>, loops: Vec<BenchLoop>, loop_live: HashMap<String, f64>, }
+    pub(super) struct MockBench { pub enabled: bool, frozen: bool, started: Instant, state: Mutex<Option<MockBenchData>>, variant_cache: Mutex<VariantCache>, }
+    struct MockBenchData { seq: u64, benches: Vec<BenchFixture>, agents: Vec<LabelAgent>, jobs: Vec<LabelJob>, label_images: HashMap<String, Vec<label::MockLabelImage>>, label_img_seq: HashMap<String, u64>, label_logs: HashMap<String, Vec<LogLine>>, }
 }
 
 crate::impl_fns! {
@@ -127,91 +82,11 @@ finders!(find_entry, find_entry_mut, find_entry_idx; EntryFixture, entry.id, "be
 finders!(find_loop, find_loop_mut; BenchLoop, id, "bench_loop_not_found", "loop");
 finders!(find_job, find_job_mut, find_job_idx; LabelJob, id, "label_job_not_found", "labeling job");
 
-fn new_entry(
-    id: String,
-    bench: &Bench,
-    name: String,
-    contestant: BenchContestant,
-    created: String,
-) -> BenchEntry {
-    BenchEntry {
-        id,
-        bench_id: bench.id.clone(),
-        name,
-        contestant,
-        status: BenchEntryStatus::Running,
-        created,
-        finished: None,
-        progress: BenchProgress { done: 0, total: 0, condition: None, severity: None },
-        images: bench.images,
-        conditions: true,
-        scored: true,
-        fingerprint: bench.fingerprint.clone(),
-        missing_classes: Vec::new(),
-        score: None,
-        map50_95: None,
-        ci95: None,
-        conditions_run: 0,
-        speed: None,
-        usage: None,
-        error: None,
-        hint: None,
-    }
-}
-
-fn sorted_entries(b: &BenchFixture) -> Vec<BenchEntry> {
-    let fp = &b.bench.fingerprint;
-    let tier = |e: &BenchEntry| -> u8 {
-        if e.status != BenchEntryStatus::Done {
-            3
-        } else if e.fingerprint != *fp {
-            2
-        } else if e.score.as_ref().is_some_and(|s| s.partial) {
-            1
-        } else {
-            0
-        }
-    };
-    let mut list: Vec<BenchEntry> = b.entries.iter().map(|e| e.entry.clone()).collect();
-    list.sort_by(|a, b| {
-        let (ta, tb) = (tier(a), tier(b));
-        ta.cmp(&tb).then_with(|| {
-            if ta < 3 {
-                let (sa, sb) =
-                    (a.score.as_ref().map_or(0.0, |s| s.total), b.score.as_ref().map_or(0.0, |s| s.total));
-                sb.total_cmp(&sa).then_with(|| a.created.cmp(&b.created)).then_with(|| a.id.cmp(&b.id))
-            } else {
-                b.created.cmp(&a.created).then_with(|| a.id.cmp(&b.id))
-            }
-        })
-    });
-    list
-}
-
 crate::impl_fns! {
+    fn new_entry(id: String, bench: &Bench, name: String, contestant: BenchContestant, created: String,) -> BenchEntry => BenchEntry { id, bench_id: bench.id.clone(), name, contestant, status: BenchEntryStatus::Running, created, finished: None, progress: BenchProgress { done: 0, total: 0, condition: None, severity: None }, images: bench.images, conditions: true, scored: true, fingerprint: bench.fingerprint.clone(), missing_classes: Vec::new(), score: None, map50_95: None, ci95: None, conditions_run: 0, speed: None, usage: None, error: None, hint: None, };
+    fn sorted_entries(b: &BenchFixture) -> Vec<BenchEntry> => { let fp = &b.bench.fingerprint; let tier = |e: &BenchEntry| -> u8 { if e.status != BenchEntryStatus::Done { 3 } else if e.fingerprint != *fp { 2 } else if e.score.as_ref().is_some_and(|s| s.partial) { 1 } else { 0 } }; let mut list: Vec<BenchEntry> = b.entries.iter().map(|e| e.entry.clone()).collect(); list.sort_by(|a, b| { let (ta, tb) = (tier(a), tier(b)); ta.cmp(&tb).then_with(|| { if ta < 3 { let (sa, sb) = (a.score.as_ref().map_or(0.0, |s| s.total), b.score.as_ref().map_or(0.0, |s| s.total)); sb.total_cmp(&sa).then_with(|| a.created.cmp(&b.created)).then_with(|| a.id.cmp(&b.id)) } else { b.created.cmp(&a.created).then_with(|| a.id.cmp(&b.id)) } }) }); list };
     fn snapshot_bench(b: &BenchFixture) -> Bench => { let best = sorted_entries(b) .iter() .find(|e| e.status == BenchEntryStatus::Done && e.fingerprint == b.bench.fingerprint) .and_then(|e| { let s = e.score.as_ref()?; Some(BenchBest { entry_id: e.id.clone(), name: e.name.clone(), score: s.total, partial: s.partial, }) }); let active = b.entries.iter().any(|e| e.entry.status.is_active()) || b.loops.iter().any(|l| l.status.is_active()); Bench { entries: b.entries.len() as u64, best, active, ..b.bench.clone() } };
-}
-
-fn fingerprint_of_source(
-    seed: u64,
-    classes: &[String],
-    images: usize,
-    source_tag: Option<&str>,
-    plan: &BenchPlan,
-) -> String {
-    let mut h1 = hash(&format!("v{}:{seed}:{images}:{}", folo_bench::ENGINE_VERSION, classes.join(",")));
-    if let Some(tag) = source_tag {
-        h1 = (h1 ^ hash(&format!("src:{tag}"))).rotate_left(7).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    }
-    for c in &plan.conditions {
-        h1 = (h1 ^ hash(&format!("{}:{:?}:{:.3}", c.condition, c.severities, c.weight)))
-            .rotate_left(13)
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    }
-    let h2 = hash(&format!("fp2:{h1:016x}:{}", plan.conditions.len()));
-    let h3 = hash(&format!("fp3:{h2:016x}:{seed}"));
-    let h4 = hash(&format!("fp4:{h3:016x}:{images}"));
-    format!("{h1:016x}{h2:016x}{h3:016x}{h4:016x}")
+    fn fingerprint_of_source(seed: u64, classes: &[String], images: usize, source_tag: Option<&str>, plan: &BenchPlan,) -> String => { let mut h1 = hash(&format!("v{}:{seed}:{images}:{}", folo_bench::ENGINE_VERSION, classes.join(","))); if let Some(tag) = source_tag { h1 = (h1 ^ hash(&format!("src:{tag}"))).rotate_left(7).wrapping_mul(0x9E37_79B9_7F4A_7C15); } for c in &plan.conditions { h1 = (h1 ^ hash(&format!("{}:{:?}:{:.3}", c.condition, c.severities, c.weight))) .rotate_left(13) .wrapping_mul(0x9E37_79B9_7F4A_7C15); } let h2 = hash(&format!("fp2:{h1:016x}:{}", plan.conditions.len())); let h3 = hash(&format!("fp3:{h2:016x}:{seed}")); let h4 = hash(&format!("fp4:{h3:016x}:{images}")); format!("{h1:016x}{h2:016x}{h3:016x}{h4:016x}") };
 }
 
 fn propose_plan(bench: &Bench, req: &DesignBench) -> BenchPlan {
@@ -332,38 +207,7 @@ fn resolve_source(
     }
 }
 
-fn make_bench_fixture(
-    (id, name, description, created): (String, String, String, String),
-    (source, source_name, classes, images): (BenchSource, String, Vec<String>, Vec<BenchImgSource>),
-    (plan, seed, source_tag): (BenchPlan, u64, Option<&str>),
-) -> BenchFixture {
-    let mut class_boxes = vec![0u64; classes.len()];
-    for b in images.iter().flat_map(|im| &im.boxes) {
-        if let Some(slot) = class_boxes.get_mut(b.class as usize) {
-            *slot += 1;
-        }
-    }
-    let fingerprint = fingerprint_of_source(seed, &classes, images.len(), source_tag, &plan);
-    let bench = Bench {
-        id,
-        name,
-        description,
-        classes,
-        created,
-        source,
-        source_name,
-        images: images.len() as u64,
-        boxes: class_boxes.iter().sum(),
-        class_boxes,
-        plan,
-        seed,
-        fingerprint,
-        entries: 0,
-        best: None,
-        active: false,
-    };
-    BenchFixture { bench, images, entries: Vec::new(), loops: Vec::new(), loop_live: HashMap::new() }
-}
+crate::impl_fns! { fn make_bench_fixture((id, name, description, created): (String, String, String, String), (source, source_name, classes, images): (BenchSource, String, Vec<String>, Vec<BenchImgSource>), (plan, seed, source_tag): (BenchPlan, u64, Option<&str>),) -> BenchFixture => { let mut class_boxes = vec![0u64; classes.len()]; for b in images.iter().flat_map(|im| &im.boxes) { if let Some(slot) = class_boxes.get_mut(b.class as usize) { *slot += 1; } } let fingerprint = fingerprint_of_source(seed, &classes, images.len(), source_tag, &plan); let bench = Bench { id, name, description, classes, created, source, source_name, images: images.len() as u64, boxes: class_boxes.iter().sum(), class_boxes, plan, seed, fingerprint, entries: 0, best: None, active: false, }; BenchFixture { bench, images, entries: Vec::new(), loops: Vec::new(), loop_live: HashMap::new() } }; }
 
 impl MockBench {
     crate::impl_fns! {
@@ -378,28 +222,7 @@ impl MockBench {
         pub fn get(&self, id: &str, ctx: BenchCtx<'_>) -> ApiResult<Bench> => self.with(ctx, |d, _, _| Ok(snapshot_bench(find_bench(&d.benches, id)?)));
         fn with[T](&self, ctx: BenchCtx<'_>, f: impl FnOnce(&mut MockBenchData, f64, i64) -> ApiResult<T>,) -> ApiResult<T> => { if !self.enabled { return Err(super::no_bench()); } let mut guard = self.state.lock().unwrap(); let data = guard.get_or_insert_with(|| seed_data(ctx.0, ctx.1)); let (dt, now) = (self.elapsed(), self.sim_now()); advance(data, dt, now); f(data, dt, now) };
         pub fn list(&self, ctx: BenchCtx<'_>) -> ApiResult<Vec<Bench>> => self.with(ctx, |d, _, _| { let mut out: Vec<Bench> = d.benches.iter().map(snapshot_bench).collect(); out.sort_by(|a, b| b.created.cmp(&a.created)); Ok(out) });
-    }
-
-    pub fn create(&self, req: &CreateBench, ctx: BenchCtx<'_>) -> ApiResult<Bench> {
-        let name = validate_bench_text(&req.name, &req.description)?;
-        let max_images = req.max_images.unwrap_or(500);
-        ensure!((1..=5000).contains(&max_images), bad("max_images must be between 1 and 5,000."));
-        let plan = resolve_bench_plan(&req.plan)?;
-        self.with(ctx, |d, _, now| {
-            let (source, sname, classes, pool) = resolve_source(&req.source, ctx.0, &d.jobs, Split::Val)?;
-            ensure!(!pool.is_empty(), err("invalid_dataset", "The chosen source has no images."));
-            let sampled = sample_source(&pool, req.seed, max_images as usize);
-            d.seq += 1;
-            let id = format!("bn_{:012x}", hash(&format!("bn-{}-{name}", d.seq)) & 0xFFFF_FFFF_FFFF);
-            let fx = make_bench_fixture(
-                (id, name.into(), req.description.trim().into(), time::format(now)),
-                (source, sname, classes, sampled),
-                (plan, req.seed, None),
-            );
-            let out = fx.bench.clone();
-            d.benches.insert(0, fx);
-            Ok(out)
-        })
+        pub fn create(&self, req: &CreateBench, ctx: BenchCtx<'_>) -> ApiResult<Bench> => { let name = validate_bench_text(&req.name, &req.description)?; let max_images = req.max_images.unwrap_or(500); ensure!((1..=5000).contains(&max_images), bad("max_images must be between 1 and 5,000.")); let plan = resolve_bench_plan(&req.plan)?; self.with(ctx, |d, _, now| { let (source, sname, classes, pool) = resolve_source(&req.source, ctx.0, &d.jobs, Split::Val)?; ensure!(!pool.is_empty(), err("invalid_dataset", "The chosen source has no images.")); let sampled = sample_source(&pool, req.seed, max_images as usize); d.seq += 1; let id = format!("bn_{:012x}", hash(&format!("bn-{}-{name}", d.seq)) & 0xFFFF_FFFF_FFFF); let fx = make_bench_fixture( (id, name.into(), req.description.trim().into(), time::format(now)), (source, sname, classes, sampled), (plan, req.seed, None), ); let out = fx.bench.clone(); d.benches.insert(0, fx); Ok(out) }) };
     }
 
     pub fn create_generated(&self, req: &CreateGeneratedBench, ctx: BenchCtx<'_>) -> ApiResult<Bench> {
@@ -488,37 +311,7 @@ impl MockBench {
     crate::impl_fns! {
         pub fn delete(&self, id: &str, ctx: BenchCtx<'_>) -> ApiResult<()> => self.with(ctx, |d, _, _| { ensure!( !snapshot_bench(find_bench(&d.benches, id)?).active, err("bench_active", "Stop running entries and loops before deleting this benchmark.") ); d.benches.retain(|x| x.bench.id != id); Ok(()) });
         pub fn design(&self, id: &str, req: &DesignBench, ctx: BenchCtx<'_>) -> ApiResult<BenchDesign> => self.with(ctx, |d, _, _| { let plan = propose_plan(&find_bench(&d.benches, id)?.bench, req); let usage = LabelUsage { calls: 1, input_tokens: 1_840, cached_input_tokens: 0, output_tokens: 420, cost_usd: (req.agent == LabelAgentId::Claude).then_some(0.0018), }; Ok(BenchDesign { plan, usage }) });
-    }
-
-    pub fn images(
-        &self,
-        id: &str,
-        offset: u32,
-        limit: u32,
-        condition: Option<(&str, u8)>,
-        ctx: BenchCtx<'_>,
-    ) -> ApiResult<BenchImagePage> {
-        let parsed = parse_cond_query(condition)?;
-        self.with(ctx, |d, _, _| {
-            let b = find_bench(&d.benches, id)?;
-            let lim = if limit == 0 { 100 } else { limit.min(1000) } as usize;
-            let images = b
-                .images
-                .iter()
-                .skip(offset as usize)
-                .take(lim)
-                .map(|im| {
-                    let boxes = match parsed {
-                        Some((Condition::Distance, sev)) => {
-                            distance_boxes(&im.boxes, im.width, im.height, sev)
-                        }
-                        _ => im.boxes.clone(),
-                    };
-                    im.to_bench_image(boxes)
-                })
-                .collect();
-            Ok(BenchImagePage { total: b.images.len() as u64, images })
-        })
+        pub fn images(&self, id: &str, offset: u32, limit: u32, condition: Option<(&str, u8)>, ctx: BenchCtx<'_>,) -> ApiResult<BenchImagePage> => { let parsed = parse_cond_query(condition)?; self.with(ctx, |d, _, _| { let b = find_bench(&d.benches, id)?; let lim = if limit == 0 { 100 } else { limit.min(1000) } as usize; let images = b .images .iter() .skip(offset as usize) .take(lim) .map(|im| { let boxes = match parsed { Some((Condition::Distance, sev)) => { distance_boxes(&im.boxes, im.width, im.height, sev) } _ => im.boxes.clone(), }; im.to_bench_image(boxes) }) .collect(); Ok(BenchImagePage { total: b.images.len() as u64, images }) }) };
     }
 
     pub fn image_pixels(

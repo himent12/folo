@@ -27,62 +27,13 @@ use crate::{
 
 static DEFAULT_TEXT_STYLE: LazyLock<TextStyle> = LazyLock::new(TextStyle::default);
 
-#[derive(Default)]
-pub(crate) struct TaffyLayoutEngine {
-    pub(crate) tree: LayoutTree,
-    pub(crate) absolute_layout_bounds: Vec<Option<Bounds<Pixels>>>,
-    pub(crate) computed_layouts: HashSet<LayoutId>,
-    pub(crate) child_buffer: Vec<NodeId>,
-}
+crate::pub_structs! { #[derive(Default)] pub(crate) struct TaffyLayoutEngine { pub(crate) tree: LayoutTree, pub(crate) absolute_layout_bounds: Vec<Option<Bounds<Pixels>>>, pub(crate) computed_layouts: HashSet<LayoutId>, pub(crate) child_buffer: Vec<NodeId>, } }
 
 impl TaffyLayoutEngine {
     crate::impl_fns! {
         pub(crate) fn clear(&mut self) => { self.tree.clear(); self.absolute_layout_bounds.clear(); self.computed_layouts.clear(); };
-    }
-
-    pub(crate) fn compute_layout(
-        &mut self,
-        id: LayoutId,
-        avail: crate::Size<AvailableSpace>,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        if !self.computed_layouts.insert(id) {
-            let mut stack = SmallVec::<[LayoutId; 64]>::from_elem(id, 1);
-            while let Some(id) = stack.pop() {
-                if let Some(slot) = self.absolute_layout_bounds.get_mut(usize::from(id.0)) {
-                    *slot = None;
-                }
-                stack.extend(self.tree.children(id.0).iter().copied().map(LayoutId));
-            }
-        }
-        let sf = window.scale_factor();
-        let scale = |sp: AvailableSpace| match sp {
-            AvailableSpace::Definite(px) => AvailableSpace::Definite(Pixels(px.0 * sf)),
-            other => other,
-        };
-        let taffy_space = Size { width: scale(avail.width).into(), height: scale(avail.height).into() };
-        self.tree.compute(id.0, taffy_space, window, cx);
-    }
-
-    pub(crate) fn layout_bounds(&mut self, id: LayoutId, sf: f32) -> Bounds<Pixels> {
-        let index = usize::from(id.0);
-        if let Some(bounds) = self.absolute_layout_bounds.get(index).copied().flatten() {
-            return bounds;
-        }
-        let layout = self.tree.final_layout(id.0);
-        let mut bounds = Bounds {
-            origin: point(Pixels(layout.location.x / sf), Pixels(layout.location.y / sf)),
-            size: size(Pixels(layout.size.width / sf), Pixels(layout.size.height / sf)),
-        };
-        if let Some(parent) = self.tree.parent(id.0) {
-            bounds.origin += self.layout_bounds(LayoutId(parent), sf).origin;
-        }
-        if index >= self.absolute_layout_bounds.len() {
-            self.absolute_layout_bounds.resize(index + 1, None);
-        }
-        self.absolute_layout_bounds[index] = Some(bounds);
-        bounds
+        pub(crate) fn compute_layout(&mut self, id: LayoutId, avail: crate::Size<AvailableSpace>, window: &mut Window, cx: &mut App,) => { if !self.computed_layouts.insert(id) { let mut stack = SmallVec::<[LayoutId; 64]>::from_elem(id, 1); while let Some(id) = stack.pop() { if let Some(slot) = self.absolute_layout_bounds.get_mut(usize::from(id.0)) { *slot = None; } stack.extend(self.tree.children(id.0).iter().copied().map(LayoutId)); } } let sf = window.scale_factor(); let scale = |sp: AvailableSpace| match sp { AvailableSpace::Definite(px) => AvailableSpace::Definite(Pixels(px.0 * sf)), other => other, }; let taffy_space = Size { width: scale(avail.width).into(), height: scale(avail.height).into() }; self.tree.compute(id.0, taffy_space, window, cx); };
+        pub(crate) fn layout_bounds(&mut self, id: LayoutId, sf: f32) -> Bounds<Pixels> => { let index = usize::from(id.0); if let Some(bounds) = self.absolute_layout_bounds.get(index).copied().flatten() { return bounds; } let layout = self.tree.final_layout(id.0); let mut bounds = Bounds { origin: point(Pixels(layout.location.x / sf), Pixels(layout.location.y / sf)), size: size(Pixels(layout.size.width / sf), Pixels(layout.size.height / sf)), }; if let Some(parent) = self.tree.parent(id.0) { bounds.origin += self.layout_bounds(LayoutId(parent), sf).origin; }; if index >= self.absolute_layout_bounds.len() { self.absolute_layout_bounds.resize(index + 1, None); } self.absolute_layout_bounds[index] = Some(bounds); bounds };
     }
 }
 
@@ -97,58 +48,15 @@ impl Window {
         /// Records prepaint bounds on a measured text layout node so inline text leaves carry only `LayoutId`.
         pub(crate) fn prepaint_text_node(&mut self, id: LayoutId, bounds: Bounds<Pixels>) => { let tm = self.layout_engine_mut().tree.text_measure_mut(id.0).expect("text layout node missing"); tm.cached.as_mut().unwrap_or_else(|| panic!("text {:?} was not measured", tm.text)).bounds = Some(bounds); };
         pub(crate) fn request_layout_ref(&mut self, style: &UiStyle, children: impl IntoIterator<Item = LayoutId>,) -> LayoutId => { let (rem, scale, fgen) = (self.rem_size(), self.scale_factor(), self.text_system.font_generation()); let layout_style = LayoutStyle::from_ui(style, rem, scale); let eng = self.layout_engine_mut(); eng.child_buffer.clear(); eng.child_buffer.extend(children.into_iter().map(|id| id.0)); LayoutId(eng.tree.add_plain(Some(layout_style), &eng.child_buffer, scale, fgen)) };
-    }
-
-    /// Adds a text leaf layout node with inline measurement storage and zero-replay cache reuse.
-    pub(crate) fn request_text_layout(
-        &mut self,
-        text: SharedString,
-        runs: Option<Vec<TextRun>>,
-        external_layout: Option<TextLayout>,
-    ) -> LayoutId {
-        let (rem, scale, fgen) = (self.rem_size(), self.scale_factor(), self.text_system.font_generation());
-        let text_style = self.text_style_stack.last().unwrap_or(&DEFAULT_TEXT_STYLE);
-        let font_size = text_style.font_size.to_pixels(rem);
-        let line_height = text_style.line_height.to_pixels(font_size.into(), rem);
-        let eng = self.layout_engine.as_mut().expect("the layout engine is out only during compute_layout");
-        LayoutId(eng.tree.add_text(
-            text,
-            runs,
-            font_size,
-            line_height,
-            text_style,
-            external_layout,
-            scale,
-            fgen,
-        ))
-    }
-
-    crate::impl_fns! {
+        /// Adds a text leaf layout node with inline measurement storage and zero-replay cache reuse.
+        pub(crate) fn request_text_layout(&mut self, text: SharedString, runs: Option<Vec<TextRun>>, external_layout: Option<TextLayout>,) -> LayoutId => { let (rem, scale, fgen) = (self.rem_size(), self.scale_factor(), self.text_system.font_generation()); let text_style = self.text_style_stack.last().unwrap_or(&DEFAULT_TEXT_STYLE); let font_size = text_style.font_size.to_pixels(rem); let line_height = text_style.line_height.to_pixels(font_size.into(), rem); let eng = self.layout_engine.as_mut().expect("the layout engine is out only during compute_layout"); LayoutId(eng.tree.add_text( text, runs, font_size, line_height, text_style, external_layout, scale, fgen, )) };
         /// Paints an inline plain text node using the bounds recorded during [`Self::prepaint_text_node`].
         pub(crate) fn paint_inline_text_node(&mut self, id: LayoutId, cx: &mut App) => { let (state, bounds) = { let tm = self.layout_engine_mut().tree.text_measure_mut(id.0).expect("text layout node missing"); let state = tm.cached.take().unwrap_or_else(|| panic!("text {:?} was not measured", tm.text)); let bounds = state.bounds.unwrap_or_else(|| panic!("text {:?} was not prepainted", tm.text)); (state, bounds) }; self.paint_and_restore_text(id, state, bounds, cx); };
         /// Paints a plain text layout node directly from `LayoutTree`'s inline cache (zero `Rc`/`RefCell`).
         pub(crate) fn paint_text_node(&mut self, id: LayoutId, bounds: Option<Bounds<Pixels>>, text: &str, cx: &mut App,) => { let bounds = bounds.unwrap_or_else(|| panic!("text {text:?} was not prepainted")); let state = self .layout_engine_mut() .tree .text_measure_mut(id.0) .and_then(|tm| tm.cached.take()) .unwrap_or_else(|| panic!("text {text:?} was not measured")); self.paint_and_restore_text(id, state, bounds, cx); };
         fn paint_and_restore_text(&mut self, id: LayoutId, state: crate::elements::text::TextLayoutInner, bounds: Bounds<Pixels>, cx: &mut App,) => { paint_text_lines(&state, bounds, self, cx); if let Some(tm) = self.layout_engine_mut().tree.text_measure_mut(id.0) { tm.cached = Some(state); } };
-    }
-
-    /// Adds a uniform-list leaf layout node with inline arithmetic measurement (zero closure boxes).
-    pub(crate) fn request_uniform_list_layout(
-        &mut self,
-        style: &UiStyle,
-        item_count: usize,
-        item_size: crate::Size<Pixels>,
-    ) -> LayoutId {
-        let (rem, scale, fgen) = (self.rem_size(), self.scale_factor(), self.text_system.font_generation());
-        let layout_style = LayoutStyle::from_ui(style, rem, scale);
-        let measure = UniformListMeasure {
-            item_count,
-            width_bits: item_size.width.0.to_bits(),
-            height_bits: item_size.height.0.to_bits(),
-        };
-        LayoutId(self.layout_engine_mut().tree.add_uniform_list(layout_style, measure, scale, fgen))
-    }
-
-    crate::impl_fns! {
+        /// Adds a uniform-list leaf layout node with inline arithmetic measurement (zero closure boxes).
+        pub(crate) fn request_uniform_list_layout(&mut self, style: &UiStyle, item_count: usize, item_size: crate::Size<Pixels>,) -> LayoutId => { let (rem, scale, fgen) = (self.rem_size(), self.scale_factor(), self.text_system.font_generation()); let layout_style = LayoutStyle::from_ui(style, rem, scale); let measure = UniformListMeasure { item_count, width_bits: item_size.width.0.to_bits(), height_bits: item_size.height.0.to_bits(), }; LayoutId(self.layout_engine_mut().tree.add_uniform_list(layout_style, measure, scale, fgen)) };
         fn add_custom_measured(&mut self, style: &UiStyle, custom: CustomMeasure) -> LayoutId => { let (rem, scale, fgen) = (self.rem_size(), self.scale_factor(), self.text_system.font_generation()); let layout_style = LayoutStyle::from_ui(style, rem, scale); LayoutId(self.layout_engine_mut().tree.add_custom(layout_style, custom, scale, fgen)) };
     }
 
@@ -166,27 +74,8 @@ impl Window {
         self.add_custom_measured(&style, CustomMeasure { measure: Box::new(measure), key: None, reset: None })
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn request_keyed_measured_layout(
-        &mut self,
-        style: impl std::borrow::Borrow<UiStyle>,
-        key: MeasureKey,
-        reset: impl Fn() + 'static,
-        measure: impl FnMut(
-            crate::Size<Option<Pixels>>,
-            crate::Size<AvailableSpace>,
-            &mut Window,
-            &mut App,
-        ) -> crate::Size<Pixels>
-        + 'static,
-    ) -> LayoutId {
-        self.add_custom_measured(
-            style.borrow(),
-            CustomMeasure { measure: Box::new(measure), key: Some(key), reset: Some(Box::new(reset)) },
-        )
-    }
-
     crate::impl_fns! {
+        #[cfg_attr(not(test), allow(dead_code))] pub(crate) fn request_keyed_measured_layout(&mut self, style: impl std::borrow::Borrow<UiStyle>, key: MeasureKey, reset: impl Fn() + 'static, measure: impl FnMut( crate::Size<Option<Pixels>>, crate::Size<AvailableSpace>, &mut Window, &mut App, ) -> crate::Size<Pixels> + 'static,) -> LayoutId => self.add_custom_measured( style.borrow(), CustomMeasure { measure: Box::new(measure), key: Some(key), reset: Some(Box::new(reset)) }, );
         /// Computes the layout under `layout_id` in `available_space`.
         pub fn compute_layout(&mut self, layout_id: LayoutId, available_space: crate::Size<AvailableSpace>, cx: &mut App) => { let mut engine = self.layout_engine.take().expect("compute_layout is not re-entrant"); engine.compute_layout(layout_id, available_space, self, cx); self.layout_engine = Some(engine); };
         /// A node's bounds in window coordinates (adds the current element offset).

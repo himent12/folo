@@ -14,12 +14,9 @@ use crate::theme::{Theme, radius, size as tsize, theme, ty};
 
 const QUICK_BUDGETS: [(&str, &str); 3] = [("16.7 ms", "16.7"), ("33.3 ms", "33.3"), ("100 ms", "100")];
 
-/// IoU request identity plus the checkpoint-specific threshold returned by the engine.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PlayIou {
-    slider: f32,
-    iou_override: bool,
-    effective: f32,
+crate::pub_structs! {
+    /// IoU request identity plus the checkpoint-specific threshold returned by the engine.
+    #[derive(Clone, Copy, Debug, PartialEq)] pub struct PlayIou { slider: f32, iou_override: bool, effective: f32, }
 }
 
 impl PlayIou {
@@ -30,15 +27,9 @@ impl PlayIou {
     }
 }
 
-/// Transient UI and request state for the Playground latency-budget auto-profiler.
-#[derive(Default)]
-pub struct PlayProfileState {
-    pub expanded: bool,
-    pub report: Load<InferenceProfileReport>,
-    pub input_error: Option<String>,
-    submitted_budget: Option<String>,
-    pub seq: u64,
-    pub line: Arc<AtomicU64>,
+crate::pub_structs! {
+    /// Transient UI and request state for the Playground latency-budget auto-profiler.
+    #[derive(Default)] pub struct PlayProfileState { pub expanded: bool, pub report: Load<InferenceProfileReport>, pub input_error: Option<String>, submitted_budget: Option<String>, pub seq: u64, pub line: Arc<AtomicU64>, }
 }
 
 impl PlayProfileState {
@@ -52,45 +43,9 @@ impl PlayProfileState {
     }
 }
 
-/// Compact human-readable summary of resolved [`EffectiveInference`] settings (matching Studio).
-pub fn format_effective_summary(eff: &EffectiveInference) -> String {
-    let mut parts: Vec<String> = Vec::with_capacity(6);
-    parts.push(eff.preset.as_ref().map_or("Custom", Label::label).to_string());
-    if !eff.checkpoint_profile.is_empty() {
-        let prof = match eff.checkpoint_profile.as_str() {
-            "coco_o2m" => "COCO o2m",
-            "custom_o2m" => "Custom o2m",
-            "iou_head" => "IoU-head",
-            "o2o" => "o2o",
-            "non_standard" => "Non-standard",
-            other => other,
-        };
-        parts.push(prof.to_string());
-    }
-    if eff.head == "o2o" {
-        parts.push("NMS-free top-k".into());
-    } else {
-        if eff.fusion != "none" {
-            parts.push(eff.fusion.to_ascii_uppercase());
-        }
-        if eff.score != "none" {
-            parts.push(eff.score.clone());
-        }
-        if eff.nms_kind != "standard" {
-            parts.push(match eff.nms_sigma {
-                Some(sigma) => format!("{} σ={sigma:.2}", eff.nms_kind),
-                None => eff.nms_kind.clone(),
-            });
-        }
-        if eff.refine_edges {
-            parts.push("edge refine".into());
-        }
-        parts.push(format!("IoU {:.2}", eff.iou));
-    }
-    parts.join(" · ")
-}
-
 crate::impl_fns! {
+    /// Compact human-readable summary of resolved [`EffectiveInference`] settings (matching Studio).
+    pub fn format_effective_summary(eff: &EffectiveInference) -> String => { let mut parts: Vec<String> = Vec::with_capacity(6); parts.push(eff.preset.as_ref().map_or("Custom", Label::label).to_string()); if !eff.checkpoint_profile.is_empty() { let prof = match eff.checkpoint_profile.as_str() { "coco_o2m" => "COCO o2m", "custom_o2m" => "Custom o2m", "iou_head" => "IoU-head", "o2o" => "o2o", "non_standard" => "Non-standard", other => other, }; parts.push(prof.to_string()); }; if eff.head == "o2o" { parts.push("NMS-free top-k".into()); } else { if eff.fusion != "none" { parts.push(eff.fusion.to_ascii_uppercase()); }; if eff.score != "none" { parts.push(eff.score.clone()); }; if eff.nms_kind != "standard" { parts.push(match eff.nms_sigma { Some(sigma) => format!("{} σ={sigma:.2}", eff.nms_kind), None => eff.nms_kind.clone(), }); }; if eff.refine_edges { parts.push("edge refine".into()); } parts.push(format!("IoU {:.2}", eff.iou)); } parts.join(" · ") };
     /// Parses an optional positive latency budget in milliseconds from user text input.
     pub fn parse_budget_ms(raw: &str) -> Result<Option<f64>, &'static str> => { let t = raw.trim(); if t.is_empty() { Ok(None) } else { t.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0).map(Some).ok_or("Latency budget must be a positive number in milliseconds.") } };
     fn preset_index(preset: InferencePreset) -> usize => match preset { InferencePreset::Fast => 0, InferencePreset::Balanced | InferencePreset::Unknown => 1, InferencePreset::Accurate => 2 };

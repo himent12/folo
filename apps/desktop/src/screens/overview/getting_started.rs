@@ -15,13 +15,7 @@ use crate::viz::{DrawBox, Fit};
 const SERVE: &str = "folo serve";
 
 const PHOTO: &[u8] = include_bytes!("../../../../../design/fasteners.webp");
-#[derive(serde::Deserialize)]
-struct Example {
-    width: u32,
-    height: u32,
-    classes: Vec<String>,
-    boxes: Vec<BBox>,
-}
+crate::pub_structs! { #[derive(serde::Deserialize)] struct Example { width: u32, height: u32, classes: Vec<String>, boxes: Vec<BBox>, } }
 static EXAMPLE: LazyLock<Example> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../../../../../design/fasteners.json"))
         .expect("checked example annotations")
@@ -193,29 +187,7 @@ impl FoloApp {
             .any()
     }
 
-    fn command_row(
-        &self,
-        key: &'static str,
-        command: &'static str,
-        help: &'static str,
-        w: &Window,
-        cx: &mut Cx<'_>,
-    ) -> folo_ui::Div {
-        let t = theme(cx);
-        let copy = self.kit(w, cx).ico(key, "icons/copy.svg", "Copy command", move |this, _, cx| {
-            this.copy_toast(command, Tone::Neutral, "Copied", Some(format!("`{command}`").into()), cx);
-        });
-        hstack(16.).pad_xy(16., 12.).pair(
-            hstack(8.)
-                .w_fix(388.)
-                .pl(px(12.))
-                .pr(px(4.))
-                .py(px(4.))
-                .surface_box(t.bg_inset, t.line_subtle, radius::MD)
-                .pair(sm(t.text_primary, command).mono().grow().ellipsis(), copy),
-            text(ty::BASE, t.text_secondary).grow().child(help),
-        )
-    }
+    crate::impl_fns! { fn command_row(&self, key: &'static str, command: &'static str, help: &'static str, w: &Window, cx: &mut Cx<'_>,) -> folo_ui::Div => { let t = theme(cx); let copy = self.kit(w, cx).ico(key, "icons/copy.svg", "Copy command", move |this, _, cx| { this.copy_toast(command, Tone::Neutral, "Copied", Some(format!("`{command}`").into()), cx); }); hstack(16.).pad_xy(16., 12.).pair( hstack(8.) .w_fix(388.) .pl(px(12.)) .pr(px(4.)) .py(px(4.)) .surface_box(t.bg_inset, t.line_subtle, radius::MD) .pair(sm(t.text_primary, command).mono().grow().ellipsis(), copy), text(ty::BASE, t.text_secondary).grow().child(help), ) }; }
 }
 
 #[cfg(test)]

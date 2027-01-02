@@ -255,32 +255,10 @@ crate::impl_fns! {
     pub(super) fn best_dataset_w(free: f32, ds_need: f32, name_need: f32) -> f32 => { let n = ds_need.ceil() + 1.; n.min((free - name_need.ceil()).max(DS_MIN.min(n))).floor() };
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct RecentCols {
-    pub name: f32,
-    pub meta: Option<f32>,
-    pub created: bool,
-}
+crate::pub_structs! { #[derive(Clone, Copy, Debug, PartialEq)] pub(super) struct RecentCols { pub name: f32, pub meta: Option<f32>, pub created: bool, } }
 
 impl RecentCols {
-    pub fn fit(list_w: f32) -> Self {
-        let mut need = NAME_MIN + STATUS_W + PROG_W + BEST_W + 4. * COL_GAP + ROW_EXTRA;
-        let created = list_w >= need + WHEN_W + COL_GAP;
-        if created {
-            need += WHEN_W + COL_GAP;
-        }
-        let meta = created && list_w >= need + META_W + COL_GAP;
-        if meta {
-            need += META_W + COL_GAP;
-        }
-        let spare = (list_w - need).max(0.);
-        if meta {
-            let [name, meta_w] = share_spare(spare, [(NAME_MIN, 2., 280.), (META_W, 1., 240.)]);
-            RecentCols { name, meta: Some(meta_w), created }
-        } else {
-            RecentCols { name: (NAME_MIN + spare).min(280.).floor(), meta: None, created }
-        }
-    }
+    crate::impl_fns! { pub fn fit(list_w: f32) -> Self => { let mut need = NAME_MIN + STATUS_W + PROG_W + BEST_W + 4. * COL_GAP + ROW_EXTRA; let created = list_w >= need + WHEN_W + COL_GAP; if created { need += WHEN_W + COL_GAP; } let meta = created && list_w >= need + META_W + COL_GAP; if meta { need += META_W + COL_GAP; } let spare = (list_w - need).max(0.); if meta { let [name, meta_w] = share_spare(spare, [(NAME_MIN, 2., 280.), (META_W, 1., 240.)]); RecentCols { name, meta: Some(meta_w), created } } else { RecentCols { name: (NAME_MIN + spare).min(280.).floor(), meta: None, created } } }; }
 }
 
 #[cfg(test)]

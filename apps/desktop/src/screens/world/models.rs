@@ -20,13 +20,7 @@ struct WorldModelCols {
 }
 
 impl WorldModelCols {
-    fn fit(content: f32) -> Self {
-        let wide = content >= 980.;
-        let (gap, ops_w) = (if wide { space::S_3 } else { space::S_2 }, 480.);
-        let w = if wide { [92., 64., 46., 60., 104.] } else { [84., 52., 46., 52., 104.] };
-        let show = fit_cols(content, 34., 148. + ops_w + gap, gap, w);
-        Self { gap, show, w, ops_w }
-    }
+    crate::impl_fns! { fn fit(content: f32) -> Self => { let wide = content >= 980.; let (gap, ops_w) = (if wide { space::S_3 } else { space::S_2 }, 480.); let w = if wide { [92., 64., 46., 60., 104.] } else { [84., 52., 46., 52., 104.] }; let show = fit_cols(content, 34., 148. + ops_w + gap, gap, w); Self { gap, show, w, ops_w } }; }
 }
 
 impl FoloApp {

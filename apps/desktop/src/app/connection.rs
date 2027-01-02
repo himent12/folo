@@ -35,25 +35,12 @@ pub(super) fn same_server(a: &str, b: &str) -> bool {
     base(a) == base(b) || (is_loopback(a) && is_loopback(b) && port(a) == port(b))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Reason {
-    Launch,
-    Typed,
-    Recover,
-}
+crate::pub_enums! { #[derive(Clone, Copy, PartialEq, Eq, Debug)] pub enum Reason { Launch, Typed, Recover, } }
 
-#[derive(Clone, Copy)]
-pub struct Connector {
-    pub probe: fn(&str) -> crate::api::http::Probe,
-    pub start: fn(std::time::Duration) -> Result<crate::api::http::Spawned, String>,
-    pub backend: fn(&str) -> Arc<dyn Backend>,
-}
+crate::pub_structs! { #[derive(Clone, Copy)] pub struct Connector { pub probe: fn(&str) -> crate::api::http::Probe, pub start: fn(std::time::Duration) -> Result<crate::api::http::Spawned, String>, pub backend: fn(&str) -> Arc<dyn Backend>, } }
 
 impl Default for Connector {
-    fn default() -> Self {
-        use crate::api::http::{HttpBackend, probe, spawn_server};
-        Self { probe, start: spawn_server, backend: |url| Arc::new(HttpBackend::new(url)) }
-    }
+    crate::impl_fns! { fn default() -> Self => { use crate::api::http::{HttpBackend, probe, spawn_server}; Self { probe, start: spawn_server, backend: |url| Arc::new(HttpBackend::new(url)) } }; }
 }
 
 /// Returns `raw` trimmed if it is a valid server address without embedded URL credentials.
@@ -428,25 +415,7 @@ impl FoloApp {
 
     crate::impl_fns! {
         pub fn connection_lost(&mut self, cx: &mut Cx<'_>) => { if self.server_mode != ServerMode::Local || !self.spawn_server || self.connecting.is_some() { return; } let Some(url) = self.local_url.clone() else { return }; if self.recover_wait > 0 { self.recover_wait -= 1; return; } self.autoconnect(url, true, Reason::Recover, cx); };
-    }
-
-    pub(super) fn note_data_dir(&mut self, dir: Option<&str>) {
-        let Some(dir) = dir else { return };
-        if self.local_url.is_some() {
-            match &self.local_dir {
-                None => self.local_dir = Some(dir.to_string()),
-                Some(ours) if !same_dir(ours, dir) => self.local_url = None,
-                Some(_) => {}
-            }
-        } else if self.server_mode == ServerMode::Local
-            && self.local_dir.as_deref().is_some_and(|ours| same_dir(ours, dir))
-            && self.connected_url.as_deref().is_some_and(crate::api::http::is_loopback)
-        {
-            self.local_url = self.connected_url.clone();
-        }
-    }
-
-    crate::impl_fns! {
+        pub(super) fn note_data_dir(&mut self, dir: Option<&str>) => { let Some(dir) = dir else { return }; if self.local_url.is_some() { match &self.local_dir { None => self.local_dir = Some(dir.to_string()), Some(ours) if !same_dir(ours, dir) => self.local_url = None, Some(_) => {} } } else if self.server_mode == ServerMode::Local && self.local_dir.as_deref().is_some_and(|ours| same_dir(ours, dir)) && self.connected_url.as_deref().is_some_and(crate::api::http::is_loopback) { self.local_url = self.connected_url.clone(); } };
         pub fn switch_source(&mut self, mode: ServerMode, cx: &mut Cx<'_>) => match mode { ServerMode::Mock => { self.connect_seq += 1; self.set_backend( Arc::new(crate::api::mock::MockBackend::new(4180, false)), ServerMode::Mock, cx, ); } ServerMode::Local => { let url = self.server_url.read(cx).text().to_string(); let spawn = self.spawn_server && crate::api::http::address_ok(&url) && crate::api::http::is_loopback(&url); self.autoconnect(url, spawn, Reason::Typed, cx); } };
     }
 }
@@ -462,9 +431,7 @@ mod tests {
     use crate::store::Load;
     use folo_ui::AppContext;
 
-    fn unreachable_err() -> ApiError {
-        ApiError::new("server_unreachable", "Could not reach folo serve")
-    }
+    crate::impl_fns! { fn unreachable_err() -> ApiError => ApiError::new("server_unreachable", "Could not reach folo serve"); }
     fn server_err() -> ApiError {
         ApiError { status: Some(500), code: "internal".into(), message: "Internal error".into(), hint: None }
     }

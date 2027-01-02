@@ -50,82 +50,14 @@ impl Window {
         pub fn with_global_id<R>(&mut self, element_id: ElementId, f: impl FnOnce(&GlobalElementId, &mut Self) -> R) -> R => with_stack!(self.element_id_stack, element_id, |w: &mut Self| { let global_id = w.intern_global_id(); f(&global_id, w) });
         /// Runs `f` with colours painted at `opacity` times the current element opacity.
         pub fn with_element_opacity[R](&mut self, opacity: Option<f32>, f: impl FnOnce(&mut Self) -> R) -> R => { let Some(opacity) = opacity else { return f(self) }; if !self.opacity_group_stack.is_empty() { return self.with_opacity_group(opacity, f).0; } let previous = self.element_opacity; self.element_opacity = previous * opacity; let result = f(self); self.element_opacity = previous; result };
-    }
-
-    /// Interns a `GlobalElementId` for the current `element_id_stack` across two frame generations.
-    pub(crate) fn intern_global_id(&mut self) -> GlobalElementId {
-        let path = self.element_id_stack.as_slice();
-        let hash = GlobalElementId::hash_path(path);
-        if !self.drawing {
-            return GlobalElementId::from_parts(path, hash);
-        }
-        if let Some(bucket) = self.next_frame.element_ids.get(&hash)
-            && let Some(existing) = bucket.iter().find(|id| id.path() == path)
-        {
-            return existing.clone();
-        }
-        if let Some(bucket) = self.rendered_frame.element_ids.get_mut(&hash)
-            && let Some(pos) = bucket.iter().position(|id| id.path() == path)
-        {
-            let existing = bucket.swap_remove(pos);
-            let reused = existing.clone();
-            self.next_frame.element_ids.entry(hash).or_default().push(existing);
-            return reused;
-        }
-        let created = GlobalElementId::from_parts(path, hash);
-        self.next_frame.element_ids.entry(hash).or_default().push(created.clone());
-        created
-    }
-
-    fn take_element_state<S: 'static>(
-        &mut self,
-        global_id: &GlobalElementId,
-    ) -> (Option<ElementStateSlot>, Option<S>) {
-        let lookup = ElementStateKeyRef { global_id, type_id: TypeId::of::<S>() };
-        let key_ref: &dyn AsElementStateKey = &lookup;
-        let Some((key, mut boxed)) = self
-            .next_frame
-            .element_states
-            .remove_entry(key_ref)
-            .or_else(|| self.rendered_frame.element_states.remove_entry(key_ref))
-        else {
-            return (None, None);
-        };
-        let state = boxed
-            .downcast_mut::<Option<S>>()
-            .expect("element state of the requested type")
-            .take()
-            .expect("re-entrant with_element_state for one element and type");
-        (Some((key, boxed)), Some(state))
-    }
-
-    crate::impl_fns! {
+        /// Interns a `GlobalElementId` for the current `element_id_stack` across two frame generations.
+        pub(crate) fn intern_global_id(&mut self) -> GlobalElementId => { let path = self.element_id_stack.as_slice(); let hash = GlobalElementId::hash_path(path); if !self.drawing { return GlobalElementId::from_parts(path, hash); }; if let Some(bucket) = self.next_frame.element_ids.get(&hash) && let Some(existing) = bucket.iter().find(|id| id.path() == path) { return existing.clone(); }; if let Some(bucket) = self.rendered_frame.element_ids.get_mut(&hash) && let Some(pos) = bucket.iter().position(|id| id.path() == path) { let existing = bucket.swap_remove(pos); let reused = existing.clone(); self.next_frame.element_ids.entry(hash).or_default().push(existing); return reused; } let created = GlobalElementId::from_parts(path, hash); self.next_frame.element_ids.entry(hash).or_default().push(created.clone()); created };
+        fn take_element_state[S: 'static](&mut self, global_id: &GlobalElementId,) -> (Option<ElementStateSlot>, Option<S>) => { let lookup = ElementStateKeyRef { global_id, type_id: TypeId::of::<S>() }; let key_ref: &dyn AsElementStateKey = &lookup; let Some((key, mut boxed)) = self .next_frame .element_states .remove_entry(key_ref) .or_else(|| self.rendered_frame.element_states.remove_entry(key_ref)) else { return (None, None); }; let state = boxed .downcast_mut::<Option<S>>() .expect("element state of the requested type") .take() .expect("re-entrant with_element_state for one element and type"); (Some((key, boxed)), Some(state)) };
         fn store_element_state[S: 'static](&mut self, global_id: &GlobalElementId, slot: Option<ElementStateSlot>, state: S,) => if let Some((key, mut boxed)) = slot { *boxed.downcast_mut::<Option<S>>().expect("checked above") = Some(state); self.next_frame.element_states.insert(key, boxed); } else { self.next_frame .element_states .insert(ElementStateKey(global_id.clone(), TypeId::of::<S>()), Box::new(Some(state))); };
         /// Runs `f` with the element's state of type `S` from the previous frame and keeps the returned state.
         pub fn with_element_state[S: 'static, R](&mut self, global_id: &GlobalElementId, f: impl FnOnce(Option<S>, &mut Self) -> (R, S),) -> R => { let (slot, state) = self.take_element_state::<S>(global_id); let (result, state) = f(state, self); self.store_element_state(global_id, slot, state); result };
-    }
-
-    /// Like `with_optional_element_state`, omitting boxing/storage when `is_empty(&state)` is true.
-    pub(crate) fn with_sparse_element_state<S: Default + 'static, R>(
-        &mut self,
-        global_id: Option<&GlobalElementId>,
-        is_empty: impl Fn(&S) -> bool,
-        f: impl FnOnce(Option<S>, &mut Self) -> (R, Option<S>),
-    ) -> R {
-        let Some(global_id) = global_id else {
-            return f(None, self).0;
-        };
-        let (slot, state) = self.take_element_state::<S>(global_id);
-        let (result, state) = f(Some(state.unwrap_or_default()), self);
-        if let Some(state) = state
-            && !is_empty(&state)
-        {
-            self.store_element_state(global_id, slot, state);
-        }
-        result
-    }
-
-    crate::impl_fns! {
+        /// Like `with_optional_element_state`, omitting boxing/storage when `is_empty(&state)` is true.
+        pub(crate) fn with_sparse_element_state[S: Default + 'static, R](&mut self, global_id: Option<&GlobalElementId>, is_empty: impl Fn(&S) -> bool, f: impl FnOnce(Option<S>, &mut Self) -> (R, Option<S>),) -> R => { let Some(global_id) = global_id else { return f(None, self).0; }; let (slot, state) = self.take_element_state::<S>(global_id); let (result, state) = f(Some(state.unwrap_or_default()), self); if let Some(state) = state && !is_empty(&state) { self.store_element_state(global_id, slot, state); } result };
         /// `with_element_state` for an element that may have no id.
         pub fn with_optional_element_state[S: 'static, R](&mut self, global_id: Option<&GlobalElementId>, f: impl FnOnce(Option<Option<S>>, &mut Self) -> (R, Option<S>),) -> R => match global_id { Some(global_id) => self.with_element_state(global_id, |state, window| { let (result, state) = f(Some(state), window); (result, state.expect("an element with an id returns its state")) }), None => f(None, self).0, };
     }
@@ -171,34 +103,8 @@ impl Window {
         pub fn set_focus_handle(&mut self, focus_handle: &FocusHandle, _cx: &App) => { if focus_handle.is_focused(self) { self.next_frame.focus = Some(focus_handle.id); } self.next_frame.dispatch_tree.set_focus_id(focus_handle.id); };
         pub(crate) fn insert_tab_stop(&mut self, focus_handle: &FocusHandle) => { let (tab_index, tab_stop) = focus_handle.tab_stop_config(); self.next_frame.dispatch_tree.insert_tab_stop(focus_handle.id, tab_index, tab_stop); };
         pub(crate) fn set_tooltip_for(&mut self, tooltip: AnyTooltip, source_hitbox: Option<HitboxId>,) -> TooltipId => { let id = TooltipId(self.next_tooltip_id); self.next_tooltip_id = self.next_tooltip_id.wrapping_add(1); self.next_frame.tooltip_requests.push(Some(TooltipRequest { id, tooltip, source_hitbox })); id };
-    }
-
-    /// Adds a mouse listener of event type `Event` for this frame, partitioned by event kind.
-    pub fn on_mouse_event<Event: MouseEvent>(
-        &mut self,
-        mut handler: impl FnMut(&Event, DispatchPhase, &mut Window, &mut App) + 'static,
-    ) {
-        let listener: AnyMouseListener =
-            Box::new(move |event: &dyn Any, phase, window: &mut Window, cx: &mut App| {
-                if let Some(event) = event.downcast_ref::<Event>() {
-                    handler(event, phase, window, cx)
-                }
-            });
-        let ty = TypeId::of::<Event>();
-        if ty == TypeId::of::<MouseDownEvent>() {
-            self.next_frame.mouse_down_listeners.push(MouseDownEntry::Boxed(listener));
-        } else if ty == TypeId::of::<MouseUpEvent>() {
-            self.next_frame.mouse_up_listeners.push(listener);
-        } else if ty == TypeId::of::<MouseMoveEvent>() {
-            self.next_frame.mouse_move_listeners.push(MouseMoveEntry::Boxed(listener));
-        } else if ty == TypeId::of::<ScrollWheelEvent>() {
-            self.next_frame.scroll_wheel_listeners.push(listener);
-        } else {
-            self.next_frame.other_mouse_listeners.push(listener);
-        }
-    }
-
-    crate::impl_fns! {
+        /// Adds a mouse listener of event type `Event` for this frame, partitioned by event kind.
+        pub fn on_mouse_event[Event: MouseEvent](&mut self, mut handler: impl FnMut(&Event, DispatchPhase, &mut Window, &mut App) + 'static,) => { let listener: AnyMouseListener = Box::new(move |event: &dyn Any, phase, window: &mut Window, cx: &mut App| { if let Some(event) = event.downcast_ref::<Event>() { handler(event, phase, window, cx) } }); let ty = TypeId::of::<Event>(); if ty == TypeId::of::<MouseDownEvent>() { self.next_frame.mouse_down_listeners.push(MouseDownEntry::Boxed(listener)); } else if ty == TypeId::of::<MouseUpEvent>() { self.next_frame.mouse_up_listeners.push(listener); } else if ty == TypeId::of::<MouseMoveEvent>() { self.next_frame.mouse_move_listeners.push(MouseMoveEntry::Boxed(listener)); } else if ty == TypeId::of::<ScrollWheelEvent>() { self.next_frame.scroll_wheel_listeners.push(listener); } else { self.next_frame.other_mouse_listeners.push(listener); } };
         /// Adds a key listener of event type `Event` to the current dispatch node.
         pub fn on_key_event[Event: KeyEvent](&mut self, listener: impl Fn(&Event, DispatchPhase, &mut Window, &mut App) + 'static,) => { self.next_frame.dispatch_tree.on_key_event(Rc::new( move |event: &dyn Any, phase, window: &mut Window, cx: &mut App| { if let Some(event) = event.downcast_ref::<Event>() { listener(event, phase, window, cx) } }, )); };
         /// Draws `element` after the main tree, at `absolute_offset`, above lower priorities.

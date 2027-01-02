@@ -56,21 +56,9 @@ impl FoloApp {
     }
 }
 
-/// Where a plan nobody designed comes from: the default plan, empty, or written by hand.
-pub fn plan_origin(plan: &BenchPlan, default_len: Option<usize>) -> Option<&'static str> {
-    if plan.conditions.is_empty() {
-        Some("No conditions: entries run the unchanged images only, and the score has no robustness axis.")
-    } else if !plan.conditions.iter().all(|c| c.weight == 1. && c.severities == [1, 3, 5]) {
-        Some("Written by hand.")
-    } else {
-        default_len.map(|n| {
-            if n == plan.conditions.len() {
-                "The default plan: every condition at severities 1, 3 and 5, each counting the same."
-            } else {
-                "Written by hand."
-            }
-        })
-    }
+crate::impl_fns! {
+    /// Where a plan nobody designed comes from: the default plan, empty, or written by hand.
+    pub fn plan_origin(plan: &BenchPlan, default_len: Option<usize>) -> Option<&'static str> => if plan.conditions.is_empty() { Some("No conditions: entries run the unchanged images only, and the score has no robustness axis.") } else if !plan.conditions.iter().all(|c| c.weight == 1. && c.severities == [1, 3, 5]) { Some("Written by hand.") } else { default_len.map(|n| { if n == plan.conditions.len() { "The default plan: every condition at severities 1, 3 and 5, each counting the same." } else { "Written by hand." } }) };
 }
 
 const SAME_WAY: &str = "Each condition changes every image the same way for every contestant.";
@@ -112,23 +100,9 @@ pub fn partial_reasons(e: &BenchEntry, b: &Bench) -> Vec<String> {
     out
 }
 
-/// What the images panel shows of a scored entry's detections, from the confidence its images were taken at.
-pub fn images_shown(page: &BenchEntryImagePage, a: &BenchAccuracy) -> String {
-    let (at, best) = (page.conf.unwrap_or(a.best_conf), best_f1_conf(a));
-    if best == Some(at) || best.is_some() && at > 0. {
-        format!(" at confidence {} and up", fmt_conf(at))
-    } else if at <= 0. {
-        if page.images.len() as u64 >= page.total && page.images.iter().all(|im| im.detections.is_empty()) {
-            ": it made none".into()
-        } else {
-            " at every confidence (there is no best-F1 confidence)".into()
-        }
-    } else {
-        format!(
-            " at confidence {} and up (an older FOLO graded it: running the benchmark again shows every one)",
-            fmt_conf(at)
-        )
-    }
+crate::impl_fns! {
+    /// What the images panel shows of a scored entry's detections, from the confidence its images were taken at.
+    pub fn images_shown(page: &BenchEntryImagePage, a: &BenchAccuracy) -> String => { let (at, best) = (page.conf.unwrap_or(a.best_conf), best_f1_conf(a)); if best == Some(at) || best.is_some() && at > 0. { format!(" at confidence {} and up", fmt_conf(at)) } else if at <= 0. { if page.images.len() as u64 >= page.total && page.images.iter().all(|im| im.detections.is_empty()) { ": it made none".into() } else { " at every confidence (there is no best-F1 confidence)".into() } } else { format!( " at confidence {} and up (an older FOLO graded it: running the benchmark again shows every one)", fmt_conf(at) ) } };
 }
 
 #[cfg(test)]
@@ -140,37 +114,7 @@ mod tests {
 
     crate::impl_fns! {
         fn accuracy(f1: f32, best_conf: f32) -> BenchAccuracy => BenchAccuracy { map50_95: 0., ci95: [0., 0.], map50: 0., map75: 0., precision: if f1 > 0. { 0.8 } else { 0. }, recall: if f1 > 0. { 0.5 } else { 0. }, f1, best_conf, map_small: Some(0.), map_medium: None, map_large: None, per_class: Vec::new(), };
-    }
-
-    fn page(conf: Option<f32>, images: usize, total: u64, dets: usize) -> BenchEntryImagePage {
-        let b = BBox { class: 0, x1: 10., y1: 10., x2: 20., y2: 20. };
-        BenchEntryImagePage {
-            total,
-            conf,
-            images: (0..images)
-                .map(|i| BenchEntryImage {
-                    image: BenchImage {
-                        id: i.to_string(),
-                        file: format!("{i}.jpg"),
-                        width: 64,
-                        height: 64,
-                        boxes: vec![b],
-                    },
-                    detections: (0..dets)
-                        .map(|k| BenchDetection {
-                            class: 0,
-                            score: 0.9 - k as f32 * 0.001,
-                            x1: 10.,
-                            y1: 10.,
-                            x2: 20.,
-                            y2: 20.,
-                        })
-                        .collect(),
-                    missed: u32::from(dets == 0),
-                    wrong: dets.saturating_sub(1) as u32,
-                })
-                .collect(),
-        }
+        fn page(conf: Option<f32>, images: usize, total: u64, dets: usize) -> BenchEntryImagePage => { let b = BBox { class: 0, x1: 10., y1: 10., x2: 20., y2: 20. }; BenchEntryImagePage { total, conf, images: (0..images) .map(|i| BenchEntryImage { image: BenchImage { id: i.to_string(), file: format!("{i}.jpg"), width: 64, height: 64, boxes: vec![b], }, detections: (0..dets) .map(|k| BenchDetection { class: 0, score: 0.9 - k as f32 * 0.001, x1: 10., y1: 10., x2: 20., y2: 20., }) .collect(), missed: u32::from(dets == 0), wrong: dets.saturating_sub(1) as u32, }) .collect(), } };
     }
 
     #[test]

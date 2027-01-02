@@ -15,16 +15,9 @@ impl<EmitterKey: 'static + Ord + Clone + fmt::Debug, Callback: 'static> Default
     crate::impl_fns! { fn default() -> Self => Self::new(); }
 }
 
-pub(crate) struct SubscriberSetState<EmitterKey, Callback> {
-    pub(crate) subscribers: BTreeMap<EmitterKey, Option<BTreeMap<usize, Subscriber<Callback>>>>,
-    pub(crate) dropped_subscribers: Vec<(EmitterKey, usize)>,
-    pub(crate) dispatching: Vec<EmitterKey>,
-    pub(crate) next_subscriber_id: usize,
-}
-
-pub(crate) struct Subscriber<Callback> {
-    pub(crate) active: Rc<std::cell::Cell<bool>>,
-    pub(crate) callback: Callback,
+crate::pub_structs! {
+    pub(crate) struct SubscriberSetState[EmitterKey, Callback] { pub(crate) subscribers: BTreeMap<EmitterKey, Option<BTreeMap<usize, Subscriber<Callback>>>>, pub(crate) dropped_subscribers: Vec<(EmitterKey, usize)>, pub(crate) dispatching: Vec<EmitterKey>, pub(crate) next_subscriber_id: usize, }
+    pub(crate) struct Subscriber[Callback] { pub(crate) active: Rc<std::cell::Cell<bool>>, pub(crate) callback: Callback, }
 }
 
 impl<EmitterKey, Callback> SubscriberSet<EmitterKey, Callback>
@@ -91,40 +84,10 @@ where
     }
 }
 
-struct Dispatch<'a, EmitterKey: Ord + Clone, Callback> {
-    set: &'a RefCell<SubscriberSetState<EmitterKey, Callback>>,
-    emitter: &'a EmitterKey,
-    subscribers: BTreeMap<usize, Subscriber<Callback>>,
-}
+crate::pub_structs! { struct Dispatch['a, EmitterKey: Ord + Clone, Callback] { set: &'a RefCell<SubscriberSetState<EmitterKey, Callback>>, emitter: &'a EmitterKey, subscribers: BTreeMap<usize, Subscriber<Callback>>, } }
 
 impl<EmitterKey: Ord + Clone, Callback> Drop for Dispatch<'_, EmitterKey, Callback> {
-    fn drop(&mut self) {
-        let mut subscribers = mem::take(&mut self.subscribers);
-        let emitter = self.emitter;
-        let Ok(mut lock) = self.set.try_borrow_mut() else { return };
-        if let Some(ix) = lock.dispatching.iter().rposition(|key| key == emitter) {
-            lock.dispatching.remove(ix);
-        }
-        if let Some(Some(new_subscribers)) = lock.subscribers.remove(emitter) {
-            subscribers.extend(new_subscribers);
-        }
-        let outer = lock.dispatching.contains(emitter);
-        let mut removed = Vec::new();
-        for (dropped_emitter, dropped_id) in mem::take(&mut lock.dropped_subscribers) {
-            if dropped_emitter != *emitter {
-                lock.dropped_subscribers.push((dropped_emitter, dropped_id));
-            } else if let Some(subscriber) = subscribers.remove(&dropped_id) {
-                removed.push(subscriber);
-            } else if outer {
-                lock.dropped_subscribers.push((dropped_emitter, dropped_id));
-            }
-        }
-        if !subscribers.is_empty() {
-            lock.subscribers.insert(emitter.clone(), Some(subscribers));
-        }
-        drop(lock);
-        drop(removed);
-    }
+    crate::impl_fns! { fn drop(&mut self) => { let mut subscribers = mem::take(&mut self.subscribers); let emitter = self.emitter; let Ok(mut lock) = self.set.try_borrow_mut() else { return }; if let Some(ix) = lock.dispatching.iter().rposition(|key| key == emitter) { lock.dispatching.remove(ix); }; if let Some(Some(new_subscribers)) = lock.subscribers.remove(emitter) { subscribers.extend(new_subscribers); } let outer = lock.dispatching.contains(emitter); let mut removed = Vec::new(); for (dropped_emitter, dropped_id) in mem::take(&mut lock.dropped_subscribers) { if dropped_emitter != *emitter { lock.dropped_subscribers.push((dropped_emitter, dropped_id)); } else if let Some(subscriber) = subscribers.remove(&dropped_id) { removed.push(subscriber); } else if outer { lock.dropped_subscribers.push((dropped_emitter, dropped_id)); } }; if !subscribers.is_empty() { lock.subscribers.insert(emitter.clone(), Some(subscribers)); } drop(lock); drop(removed); }; }
 }
 
 /// Keeps a callback registered; dropping it unregisters the callback.

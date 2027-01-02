@@ -468,9 +468,7 @@ fn large_dataset_scroll_anchor_and_list_detail_tickets() {
     let ih = |t: &FoloApp| f32::from(t.grid_scroll.0.borrow().last_item_height.unwrap());
     let gy = |t: &FoloApp| f32::from(-t.grid_scroll.0.borrow().base_handle.offset().y);
     let set_gy = |t: &FoloApp, y: f32| t.grid_scroll.0.borrow().base_handle.set_offset(point(px(0.), -px(y)));
-    fn row_img(t: &FoloApp, r: usize) -> &crate::api::ImageInfo {
-        &t.imgs(ID)[t.filtered_indices(ID)[r * t.grid_cols()]]
-    }
+    crate::impl_fns! { fn row_img(t: &FoloApp, r: usize) -> &crate::api::ImageInfo => &t.imgs(ID)[t.filtered_indices(ID)[r * t.grid_cols()]]; }
     let list_train = |t: &FoloApp, train: u64| {
         let mut l = t.ds_list().to_vec();
         l.iter_mut().find(|d| d.id == ID).unwrap().splits.train = train;
@@ -698,9 +696,7 @@ fn large_dataset_scroll_anchor_and_list_detail_tickets() {
 
 const RUN: &str = "run_a19f";
 
-fn cloud_phase(t: &FoloApp, phase: CloudPhase) -> RunEvent {
-    RunEvent::Cloud(Box::new(RunCloud { phase, ..t.run_of("run_c1d0").cloud.clone().unwrap() }))
-}
+crate::impl_fns! { fn cloud_phase(t: &FoloApp, phase: CloudPhase) -> RunEvent => RunEvent::Cloud(Box::new(RunCloud { phase, ..t.run_of("run_c1d0").cloud.clone().unwrap() })); }
 
 /// A cloud run loses its worker while its page is open. The mock's history is what the server then holds.
 #[test]

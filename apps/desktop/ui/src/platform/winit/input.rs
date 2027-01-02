@@ -14,20 +14,9 @@ pub(crate) const DOUBLE_CLICK_INTERVAL: Duration =
 pub(crate) const DOUBLE_CLICK_DISTANCE: f32 = 5.0;
 pub(crate) const SCROLL_LINES: f32 = if cfg!(target_os = "macos") { 1.0 } else { 3.0 };
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct KeyInput<'a> {
-    pub logical: &'a Key,
-    pub unmodified: &'a Key,
-    pub physical: PhysicalKey,
-    pub text: Option<&'a str>,
-}
+crate::pub_structs! { #[derive(Clone, Copy, Debug)] pub(crate) struct KeyInput['a] { pub logical: &'a Key, pub unmodified: &'a Key, pub physical: PhysicalKey, pub text: Option<&'a str>, } }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TextRules {
-    MacOs,
-    Windows,
-    Xkb,
-}
+crate::pub_enums! { #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub(crate) enum TextRules { MacOs, Windows, Xkb, } }
 
 impl TextRules {
     pub(crate) const CURRENT: Self = if cfg!(target_os = "macos") {
@@ -53,20 +42,7 @@ crate::impl_fns! {
     pub(crate) fn record_click(clicks: &mut ClickTracker, btn: MouseButton, pos: Point<Pixels>, now: Instant) -> usize => clicks.press(btn, pos.x.0, pos.y.0, now, DOUBLE_CLICK_INTERVAL, DOUBLE_CLICK_DISTANCE, DOUBLE_CLICK_DISTANCE);
     pub(crate) fn scroll_delta(delta: MouseScrollDelta, scale: f32) -> ScrollDelta => match delta { MouseScrollDelta::LineDelta(x, y) => ScrollDelta::Lines(point(x * SCROLL_LINES, y * SCROLL_LINES)), MouseScrollDelta::PixelDelta(p) => ScrollDelta::Pixels(point(px(p.x as f32 / scale), px(p.y as f32 / scale))) };
     pub(crate) fn touch_phase(phase: WinitPhase) -> TouchPhase => match phase { WinitPhase::Started => TouchPhase::Started, WinitPhase::Moved => TouchPhase::Moved, WinitPhase::Ended | WinitPhase::Cancelled => TouchPhase::Ended };
-}
-
-fn keystroke_for(rules: TextRules, input: KeyInput<'_>, mut modifiers: Modifiers) -> Keystroke {
-    let key = if rules == TextRules::MacOs && modifiers.alt { input.unmodified } else { input.logical };
-    let key = key_name(key, input.physical, modifiers.shift);
-    if modifiers.shift && key.chars().count() == 1 && key.to_lowercase() == key.to_uppercase() {
-        modifiers.shift = false;
-    }
-    let has_char = rules.has_key_char(&modifiers);
-    let key_char = input
-        .text
-        .filter(|t| has_char && t.chars().next().is_some_and(|c| c as u32 >= 32 && c as u32 != 127))
-        .map(str::to_owned);
-    Keystroke { modifiers, key, key_char }
+    fn keystroke_for(rules: TextRules, input: KeyInput<'_>, mut modifiers: Modifiers) -> Keystroke => { let key = if rules == TextRules::MacOs && modifiers.alt { input.unmodified } else { input.logical }; let key = key_name(key, input.physical, modifiers.shift); if modifiers.shift && key.chars().count() == 1 && key.to_lowercase() == key.to_uppercase() { modifiers.shift = false; } let has_char = rules.has_key_char(&modifiers); let key_char = input .text .filter(|t| has_char && t.chars().next().is_some_and(|c| c as u32 >= 32 && c as u32 != 127)) .map(str::to_owned); Keystroke { modifiers, key, key_char } };
 }
 
 fn key_name(key: &Key, physical: PhysicalKey, shift: bool) -> String {
@@ -123,32 +99,9 @@ fn ascii_at(physical: PhysicalKey, shift: bool) -> Option<&'static str> {
     res
 }
 
-pub(crate) fn cursor_icon(style: CursorStyle) -> Option<CursorIcon> {
-    use CursorStyle::*;
-    #[rustfmt::skip]
-    let icon = match style {
-        Arrow => CursorIcon::Default, IBeam => CursorIcon::Text, Crosshair => CursorIcon::Crosshair,
-        ClosedHand => CursorIcon::Grabbing, OpenHand => CursorIcon::Grab, PointingHand => CursorIcon::Pointer,
-        ResizeLeft => CursorIcon::WResize, ResizeRight => CursorIcon::EResize,
-        ResizeLeftRight => CursorIcon::EwResize, ResizeUp => CursorIcon::NResize,
-        ResizeDown => CursorIcon::SResize, ResizeUpDown => CursorIcon::NsResize,
-        ResizeUpLeftDownRight => CursorIcon::NwseResize, ResizeUpRightDownLeft => CursorIcon::NeswResize,
-        ResizeColumn => CursorIcon::ColResize, ResizeRow => CursorIcon::RowResize,
-        IBeamCursorForVerticalLayout => CursorIcon::VerticalText,
-        OperationNotAllowed => CursorIcon::NotAllowed, DragLink => CursorIcon::Alias,
-        DragCopy => CursorIcon::Copy, ContextualMenu => CursorIcon::ContextMenu,
-        None => return Option::None,
-    };
-    Some(icon)
-}
+crate::impl_fns! { pub(crate) fn cursor_icon(style: CursorStyle) -> Option<CursorIcon> => { use CursorStyle::*; #[rustfmt::skip] let icon = match style { Arrow => CursorIcon::Default, IBeam => CursorIcon::Text, Crosshair => CursorIcon::Crosshair, ClosedHand => CursorIcon::Grabbing, OpenHand => CursorIcon::Grab, PointingHand => CursorIcon::Pointer, ResizeLeft => CursorIcon::WResize, ResizeRight => CursorIcon::EResize, ResizeLeftRight => CursorIcon::EwResize, ResizeUp => CursorIcon::NResize, ResizeDown => CursorIcon::SResize, ResizeUpDown => CursorIcon::NsResize, ResizeUpLeftDownRight => CursorIcon::NwseResize, ResizeUpRightDownLeft => CursorIcon::NeswResize, ResizeColumn => CursorIcon::ColResize, ResizeRow => CursorIcon::RowResize, IBeamCursorForVerticalLayout => CursorIcon::VerticalText, OperationNotAllowed => CursorIcon::NotAllowed, DragLink => CursorIcon::Alias, DragCopy => CursorIcon::Copy, ContextualMenu => CursorIcon::ContextMenu, None => return Option::None, }; Some(icon) }; }
 
-#[derive(Debug, Default)]
-pub(crate) struct FileDropTracker {
-    hovered: SmallVec<[PathBuf; 2]>,
-    dropped: SmallVec<[PathBuf; 2]>,
-    active: bool,
-    cancelled: bool,
-}
+crate::pub_structs! { #[derive(Debug, Default)] pub(crate) struct FileDropTracker { hovered: SmallVec<[PathBuf; 2]>, dropped: SmallVec<[PathBuf; 2]>, active: bool, cancelled: bool, } }
 
 impl FileDropTracker {
     crate::impl_fns! {
@@ -187,14 +140,7 @@ impl FileDropTracker {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ChromeAction {
-    None,
-    Drag,
-    ToggleMaximize,
-    Minimize,
-    Close,
-}
+crate::pub_enums! { #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub(crate) enum ChromeAction { None, Drag, ToggleMaximize, Minimize, Close, } }
 
 #[derive(Debug, Default)]
 pub(crate) struct Chrome {
@@ -204,11 +150,7 @@ pub(crate) struct Chrome {
 impl Chrome {
     crate::impl_fns! {
         pub fn press(&mut self, area: Option<WindowControlArea>, handled: bool, clicks: usize) -> ChromeAction => { self.armed = None; if handled { return ChromeAction::None; } match area { Some(WindowControlArea::Drag) if clicks == 2 => ChromeAction::ToggleMaximize, Some(WindowControlArea::Drag) => ChromeAction::Drag, Some(btn) => { self.armed = Some(btn); ChromeAction::None } None => ChromeAction::None, } };
-    }
-
-    crate::impl_fns! { pub fn cancel(&mut self) => self.armed = None; }
-
-    crate::impl_fns! {
+        pub fn cancel(&mut self) => self.armed = None;
         pub fn release(&mut self, area: Option<WindowControlArea>, handled: bool) -> ChromeAction => { let armed = self.armed.take(); if handled || armed != area { return ChromeAction::None; } match armed { Some(WindowControlArea::Min) => ChromeAction::Minimize, Some(WindowControlArea::Max) => ChromeAction::ToggleMaximize, Some(WindowControlArea::Close) => ChromeAction::Close, _ => ChromeAction::None, } };
     }
 }

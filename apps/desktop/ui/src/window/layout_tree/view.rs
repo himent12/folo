@@ -14,73 +14,13 @@ use super::{
 };
 use crate::{App, AvailableSpace, Pixels, Window, elements::text::measure_text_node, size};
 
-pub(super) struct View<'a> {
-    pub(super) tree: &'a mut LayoutTree,
-    pub(super) window: &'a mut Window,
-    pub(super) cx: &'a mut App,
-    pub(super) scale_factor: f32,
-}
+crate::pub_structs! { pub(super) struct View['a] { pub(super) tree: &'a mut LayoutTree, pub(super) window: &'a mut Window, pub(super) cx: &'a mut App, pub(super) scale_factor: f32, } }
 
 impl View<'_> {
-    fn compute_fresh(&mut self, node: NodeId, inputs: LayoutInput) -> LayoutOutput {
-        self.tree.computed += 1;
-        let output = if inputs.run_mode == RunMode::PerformHiddenLayout {
-            compute_hidden_layout(self, node)
-        } else {
-            compute_cached_layout(self, node, inputs, |view, node, inputs| {
-                let ix = usize::from(node);
-                if inputs.run_mode == RunMode::ComputeSize {
-                    view.tree.nodes[ix].remeasured = true;
-                }
-                match (view.tree.style_of(ix).display, view.tree.nodes[ix].count > 0) {
-                    (Display::None, _) => compute_hidden_layout(view, node),
-                    (Display::Block, true) => compute_block_layout(view, node, inputs),
-                    (Display::Flex, true) => compute_flexbox_layout(view, node, inputs),
-                    (Display::Grid, true) => compute_grid_layout(view, node, inputs),
-                    (_, false) => view.compute_leaf(ix, inputs),
-                }
-            })
-        };
-        self.tree.nodes[usize::from(node)].record(inputs, output);
-        output
-    }
-
     crate::impl_fns! {
+        fn compute_fresh(&mut self, node: NodeId, inputs: LayoutInput) -> LayoutOutput => { self.tree.computed += 1; let output = if inputs.run_mode == RunMode::PerformHiddenLayout { compute_hidden_layout(self, node) } else { compute_cached_layout(self, node, inputs, |view, node, inputs| { let ix = usize::from(node); if inputs.run_mode == RunMode::ComputeSize { view.tree.nodes[ix].remeasured = true; } match (view.tree.style_of(ix).display, view.tree.nodes[ix].count > 0) { (Display::None, _) => compute_hidden_layout(view, node), (Display::Block, true) => compute_block_layout(view, node, inputs), (Display::Flex, true) => compute_flexbox_layout(view, node, inputs), (Display::Grid, true) => compute_grid_layout(view, node, inputs), (_, false) => view.compute_leaf(ix, inputs), } }) }; self.tree.nodes[usize::from(node)].record(inputs, output); output };
         fn compute_leaf(&mut self, ix: usize, inputs: LayoutInput) -> LayoutOutput => { let style = *self.tree.style_of(ix); let slot = self.tree.nodes[ix].measured; compute_leaf_layout( inputs, &style, |_, _| 0.0, |known, available| { if slot == MeasuredSlot::None { return Size::ZERO; } let node = &mut self.tree.nodes[ix]; node.invocations.push((known, available)); node.measured_now = true; self.run_measure(slot, known, available) }, ) };
-    }
-
-    fn run_measure(
-        &mut self,
-        slot: MeasuredSlot,
-        known: Size<Option<f32>>,
-        available: Size<TaffySpace>,
-    ) -> Size<f32> {
-        let scale_factor = self.scale_factor;
-        match slot {
-            MeasuredSlot::None => Size::ZERO,
-            MeasuredSlot::Text(idx) => {
-                let (known_px, avail_px) = unscale_measure_args(known, available, scale_factor);
-                let measured = measure_text_node(
-                    self.tree.text_measures[idx as usize].as_mut().expect("text measure slot"),
-                    known_px,
-                    avail_px,
-                    self.window,
-                    self.cx,
-                );
-                Size { width: measured.width.0 * scale_factor, height: measured.height.0 * scale_factor }
-            }
-            MeasuredSlot::UniformList(idx) => {
-                self.tree.uniform_lists[idx as usize].measure(known, available, scale_factor)
-            }
-            MeasuredSlot::Custom(idx) => measure(
-                &mut self.tree.custom_measures[idx as usize].measure,
-                known,
-                available,
-                scale_factor,
-                self.window,
-                self.cx,
-            ),
-        }
+        fn run_measure(&mut self, slot: MeasuredSlot, known: Size<Option<f32>>, available: Size<TaffySpace>,) -> Size<f32> => { let scale_factor = self.scale_factor; match slot { MeasuredSlot::None => Size::ZERO, MeasuredSlot::Text(idx) => { let (known_px, avail_px) = unscale_measure_args(known, available, scale_factor); let measured = measure_text_node( self.tree.text_measures[idx as usize].as_mut().expect("text measure slot"), known_px, avail_px, self.window, self.cx, ); Size { width: measured.width.0 * scale_factor, height: measured.height.0 * scale_factor } } MeasuredSlot::UniformList(idx) => { self.tree.uniform_lists[idx as usize].measure(known, available, scale_factor) } MeasuredSlot::Custom(idx) => measure( &mut self.tree.custom_measures[idx as usize].measure, known, available, scale_factor, self.window, self.cx, ), } };
     }
 
     fn reset_subtree(&mut self, ix: usize, unplaced: bool) {
@@ -191,24 +131,8 @@ impl View<'_> {
     }
 }
 
-#[inline]
-fn unscale_measure_args(
-    known: Size<Option<f32>>,
-    available: Size<TaffySpace>,
-    scale_factor: f32,
-) -> (crate::Size<Option<Pixels>>, crate::Size<AvailableSpace>) {
-    let known = crate::Size {
-        width: known.width.map(|e| Pixels(e / scale_factor)),
-        height: known.height.map(|e| Pixels(e / scale_factor)),
-    };
-    let unscale = |space: TaffySpace| match AvailableSpace::from(space) {
-        AvailableSpace::Definite(px) => AvailableSpace::Definite(Pixels(px.0 / scale_factor)),
-        other => other,
-    };
-    (known, size(unscale(available.width), unscale(available.height)))
-}
-
 crate::impl_fns! {
+    #[inline] fn unscale_measure_args(known: Size<Option<f32>>, available: Size<TaffySpace>, scale_factor: f32,) -> (crate::Size<Option<Pixels>>, crate::Size<AvailableSpace>) => { let known = crate::Size { width: known.width.map(|e| Pixels(e / scale_factor)), height: known.height.map(|e| Pixels(e / scale_factor)), }; let unscale = |space: TaffySpace| match AvailableSpace::from(space) { AvailableSpace::Definite(px) => AvailableSpace::Definite(Pixels(px.0 / scale_factor)), other => other, }; (known, size(unscale(available.width), unscale(available.height))) };
     fn measure(measure: &mut NodeMeasureFn, known: Size<Option<f32>>, available: Size<TaffySpace>, scale_factor: f32, window: &mut Window, cx: &mut App,) -> Size<f32> => { let (known, available) = unscale_measure_args(known, available, scale_factor); let measured = measure(known, available, window, cx); Size { width: measured.width.0 * scale_factor, height: measured.height.0 * scale_factor } };
 }
 

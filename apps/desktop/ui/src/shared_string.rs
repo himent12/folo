@@ -12,11 +12,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct SharedString(Repr);
 
-#[derive(Clone)]
-enum Repr {
-    Static(&'static str),
-    Owned(Arc<str>),
-}
+crate::pub_enums! { #[derive(Clone)] enum Repr { Static(&'static str), Owned(Arc<str>), } }
 
 impl SharedString {
     crate::impl_fns! {

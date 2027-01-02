@@ -12,9 +12,7 @@ use super::{col, grow, id_div, pad, panel_card_sub, readiness_tone, vpad, wrap_g
 use crate::api::{Bench, BenchAxis, BenchEntryStatus, BenchReadiness, BenchResult, Label, time};
 use crate::screens::{detail_header, loading_rows};
 
-fn kv_block<V: Str>(t: &Theme, rows: impl IntoIterator<Item = (SharedString, V)>) -> Div {
-    pad(16., 8.).children(rows.into_iter().map(|(k, v)| kv(t, k.as_ref(), sm_tnum(t.text_primary, v))))
-}
+crate::impl_fns! { fn kv_block[V: Str](t: &Theme, rows: impl IntoIterator<Item = (SharedString, V)>) -> Div => pad(16., 8.).children(rows.into_iter().map(|(k, v)| kv(t, k.as_ref(), sm_tnum(t.text_primary, v)))); }
 
 impl FoloApp {
     pub fn bench_entry_view(&mut self, bench: &str, entry: &str, w: &mut Window, cx: &mut Cx<'_>) -> El {

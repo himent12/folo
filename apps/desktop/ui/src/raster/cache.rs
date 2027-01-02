@@ -8,18 +8,9 @@ use std::{borrow::Borrow, collections::hash_map::Entry as MapEntry, hash::Hash, 
 
 const IDLE_SWEEP_INTERVAL: u64 = 64;
 
-struct Entry<V> {
-    value: V,
-    bytes: usize,
-    used: u64,
-}
-
-pub(crate) struct ByteCache<K, V> {
-    map: FxHashMap<K, Entry<V>>,
-    bytes: usize,
-    budget: usize,
-    max_idle: u64,
-    frame: u64,
+crate::pub_structs! {
+    struct Entry[V] { value: V, bytes: usize, used: u64, }
+    pub(crate) struct ByteCache[K, V] { map: FxHashMap<K, Entry<V>>, bytes: usize, budget: usize, max_idle: u64, frame: u64, }
 }
 
 impl<K: Hash + Eq + Clone, V: Clone> ByteCache<K, V> {
@@ -47,43 +38,7 @@ impl<K: Hash + Eq + Clone, V: Clone> ByteCache<K, V> {
     crate::impl_fns! {
         pub fn get_or_insert_with(&mut self, key: &K, make: impl FnOnce() -> (V, usize)) -> V => { if let Some(v) = self.get(key) { return v; } let (v, bytes) = make(); self.insert(key.clone(), v.clone(), bytes); v };
         pub fn get_or_try_insert_ref[E](&mut self, key: K, make: impl FnOnce(&K) -> std::result::Result<Option<(V, usize)>, E>,) -> std::result::Result<Option<&V>, E> => { let frame = self.frame; match self.map.entry(key) { MapEntry::Occupied(entry) => { let e = entry.into_mut(); e.used = frame; Ok(Some(&e.value)) } MapEntry::Vacant(entry) => { let Some((value, bytes)) = make(entry.key())? else { return Ok(None) }; self.bytes += bytes; Ok(Some(&entry.insert(Entry { value, bytes, used: frame }).value)) } } };
-    }
-
-    pub fn end_frame(&mut self) {
-        let frame = self.frame;
-        let over_budget = self.bytes > self.budget;
-        let sweep_idle = self.max_idle != u64::MAX
-            && !self.map.is_empty()
-            && frame > self.max_idle
-            && (over_budget
-                || self.max_idle < IDLE_SWEEP_INTERVAL
-                || (frame & (IDLE_SWEEP_INTERVAL - 1)) == 0);
-        if sweep_idle {
-            let max_idle = self.max_idle;
-            let mut freed = 0;
-            self.map.retain(|_, e| {
-                let keep = frame - e.used <= max_idle;
-                if !keep {
-                    freed += e.bytes;
-                }
-                keep
-            });
-            self.bytes -= freed;
-        }
-        if self.bytes > self.budget {
-            let mut old: Vec<(u64, K)> =
-                self.map.iter().filter(|(_, e)| e.used < frame).map(|(k, e)| (e.used, k.clone())).collect();
-            old.sort_unstable_by_key(|(used, _)| *used);
-            for (_, k) in old {
-                if self.bytes <= self.budget {
-                    break;
-                }
-                if let Some(e) = self.map.remove(&k) {
-                    self.bytes -= e.bytes;
-                }
-            }
-        }
-        self.frame += 1;
+        pub fn end_frame(&mut self) => { let frame = self.frame; let over_budget = self.bytes > self.budget; let sweep_idle = self.max_idle != u64::MAX && !self.map.is_empty() && frame > self.max_idle && (over_budget || self.max_idle < IDLE_SWEEP_INTERVAL || (frame & (IDLE_SWEEP_INTERVAL - 1)) == 0); if sweep_idle { let max_idle = self.max_idle; let mut freed = 0; self.map.retain(|_, e| { let keep = frame - e.used <= max_idle; if !keep { freed += e.bytes; } keep }); self.bytes -= freed; }; if self.bytes > self.budget { let mut old: Vec<(u64, K)> = self.map.iter().filter(|(_, e)| e.used < frame).map(|(k, e)| (e.used, k.clone())).collect(); old.sort_unstable_by_key(|(used, _)| *used); for (_, k) in old { if self.bytes <= self.budget { break; }; if let Some(e) = self.map.remove(&k) { self.bytes -= e.bytes; } } } self.frame += 1; };
     }
 }
 

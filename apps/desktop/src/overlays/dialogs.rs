@@ -13,57 +13,12 @@ crate::impl_fns! {
     /// Runs closing the window would stop on the app-owned server (local active runs only).
     pub fn closing_stops(runs: &[Run]) -> Vec<String> => runs.iter().filter(|r| r.cloud.is_none() && r.status.is_active()).map(|r| r.name.clone()).collect();
     fn kept_epoch(validated: Option<u32>, run: Option<&Run>) -> Option<u32> => match run.filter(|r| r.epoch > 0 && r.steps_per_epoch > 0 && r.step >= r.epoch as u64 * r.steps_per_epoch) { Some(r) if validated.is_none_or(|v| v < r.epoch) => Some(r.epoch), _ => validated };
-}
-
-fn what_stops(names: &[String]) -> String {
-    const SERVER: &str = "the folo serve FOLO Desktop started, which stops when it closes";
-    const KEPT: &str = "A stopped run keeps its last finished epoch, and you can resume it.";
-    match names {
-        [] => format!("FOLO Desktop couldn't check whether a run is training on {SERVER}. {KEPT}"),
-        [one] => format!("{one} is training or waiting to train on {SERVER}. {KEPT}"),
-        many => format!("{} runs are training or waiting to train on {SERVER}. {KEPT}", many.len()),
-    }
-}
-
-fn stop_text(finished: Option<Option<u32>>, never_started: bool, waiting: bool) -> String {
-    match finished {
-        _ if never_started => "It hasn't started, so nothing is lost: it leaves the queue and the runs list, and the runs behind it move up.".to_string(),
-        _ if waiting => "It stops waiting and keeps what it trained so far. You can resume it later.".to_string(),
-        Some(Some(e)) => format!("Stops after the current batch and keeps the epoch {e} checkpoint for export or resume. Progress after epoch {e} is lost."),
-        Some(None) => "Stops after the current batch. No epoch has finished yet: unless one finishes first, nothing is saved.".to_string(),
-        None => "Stops after the current batch and keeps the last finished epoch's checkpoint for export or resume. Progress after it is lost.".to_string(),
-    }
+    fn what_stops(names: &[String]) -> String => { const SERVER: &str = "the folo serve FOLO Desktop started, which stops when it closes"; const KEPT: &str = "A stopped run keeps its last finished epoch, and you can resume it."; match names { [] => format!("FOLO Desktop couldn't check whether a run is training on {SERVER}. {KEPT}"), [one] => format!("{one} is training or waiting to train on {SERVER}. {KEPT}"), many => format!("{} runs are training or waiting to train on {SERVER}. {KEPT}", many.len()), } };
+    fn stop_text(finished: Option<Option<u32>>, never_started: bool, waiting: bool) -> String => match finished { _ if never_started => "It hasn't started, so nothing is lost: it leaves the queue and the runs list, and the runs behind it move up.".to_string(), _ if waiting => "It stops waiting and keeps what it trained so far. You can resume it later.".to_string(), Some(Some(e)) => format!("Stops after the current batch and keeps the epoch {e} checkpoint for export or resume. Progress after epoch {e} is lost."), Some(None) => "Stops after the current batch. No epoch has finished yet: unless one finishes first, nothing is saved.".to_string(), None => "Stops after the current batch and keeps the last finished epoch's checkpoint for export or resume. Progress after it is lost.".to_string(), };
 }
 
 impl FoloApp {
-    pub(super) fn close_dialog(&mut self, names: &[String], window: &mut Window, cx: &mut Cx<'_>) -> El {
-        let t = theme(cx);
-        let mut body = dialog_body(None);
-        if !names.is_empty() || !self.world.rl.busy() {
-            body = body.child(dialog_para(&t, what_stops(names)));
-        }
-        if self.world.rl.busy() {
-            body = body.child(dialog_para(
-                &t,
-                "Closing Desktop stops the local RL experiment. Its progress and replay will be lost.",
-            ));
-        }
-        self.danger_confirm(
-            &t,
-            "close-dialog",
-            "Close FOLO Desktop?",
-            body,
-            ("close-cancel", "Keep open"),
-            ("close-confirm", "Stop and close", Some("icons/stop.svg"), None),
-            |this, w, cx| {
-                this.confirm_close = None;
-                this.close_now(w, cx);
-            },
-            act(|this, w, cx| this.keep_open(w, cx)),
-            window,
-            cx,
-        )
-    }
+    crate::impl_fns! { pub(super) fn close_dialog(&mut self, names: &[String], window: &mut Window, cx: &mut Cx<'_>) -> El => { let t = theme(cx); let mut body = dialog_body(None); if !names.is_empty() || !self.world.rl.busy() { body = body.child(dialog_para(&t, what_stops(names))); }; if self.world.rl.busy() { body = body.child(dialog_para( &t, "Closing Desktop stops the local RL experiment. Its progress and replay will be lost.", )); } self.danger_confirm( &t, "close-dialog", "Close FOLO Desktop?", body, ("close-cancel", "Keep open"), ("close-confirm", "Stop and close", Some("icons/stop.svg"), None), |this, w, cx| { this.confirm_close = None; this.close_now(w, cx); }, act(|this, w, cx| this.keep_open(w, cx)), window, cx, ) }; }
 
     pub(super) fn stop_dialog(&mut self, id: &str, window: &mut Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);
@@ -428,65 +383,9 @@ impl FoloApp {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn cloud_confirm_dialog(
-        &self,
-        t: &crate::theme::Theme,
-        id: &'static str,
-        title: impl Into<SharedString>,
-        para: impl IntoElement,
-        error: Option<crate::api::ApiError>,
-        cancel: (&str, &'static str),
-        confirm: (&str, &'static str, Option<&'static str>, Option<&'static str>),
-        on_confirm: impl crate::screens::kit::AppFn,
-        window: &Window,
-        cx: &mut Cx<'_>,
-    ) -> El {
-        let body = dialog_body(Some(12.)).child(para).child_some(error, |e| error_note(t, e.message, e.hint));
-        self.danger_confirm(
-            t,
-            id,
-            title,
-            body,
-            cancel,
-            confirm,
-            on_confirm,
-            act(|this, w, cx| this.close_confirm(w, cx)),
-            window,
-            cx,
-        )
-    }
-
-    pub(super) fn disconnect_dialog(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> El {
-        let t = theme(cx);
-        let Some(c) = self.cloud.disconnect.as_ref() else { return div().any() };
-        let (busy, error, conn) = (c.busy, c.error.clone(), self.connection(&c.id).cloned());
-        let name = conn.as_ref().map_or_else(|| c.id.clone(), |c| c.name.clone());
-        let secret = conn
-            .as_ref()
-            .and_then(|c| self.cloud.providers.ready()?.iter().find(|p| p.id == c.provider))
-            .and_then(|p| p.fields.iter().find(|f| f.secret))
-            .map_or_else(|| "credentials".to_string(), |f| crate::cloud::in_sentence(&f.label));
-        let para = text(ty::BASE, t.text_secondary)
-            .wrap()
-            .child(format!("FOLO forgets the {secret}. Runs and models stay."));
-        self.cloud_confirm_dialog(
-            &t,
-            "cloud-disconnect",
-            format!("Disconnect {name}?"),
-            para,
-            error,
-            ("cd-cancel", "Cancel"),
-            (
-                "cd-confirm",
-                if busy { "Disconnecting…" } else { "Disconnect" },
-                None,
-                busy.then_some("Asking the server…"),
-            ),
-            |this, _, cx| this.disconnect(cx),
-            window,
-            cx,
-        )
+    crate::impl_fns! {
+        #[allow(clippy::too_many_arguments)] fn cloud_confirm_dialog(&self, t: &crate::theme::Theme, id: &'static str, title: impl Into<SharedString>, para: impl IntoElement, error: Option<crate::api::ApiError>, cancel: (&str, &'static str), confirm: (&str, &'static str, Option<&'static str>, Option<&'static str>), on_confirm: impl crate::screens::kit::AppFn, window: &Window, cx: &mut Cx<'_>,) -> El => { let body = dialog_body(Some(12.)).child(para).child_some(error, |e| error_note(t, e.message, e.hint)); self.danger_confirm( t, id, title, body, cancel, confirm, on_confirm, act(|this, w, cx| this.close_confirm(w, cx)), window, cx, ) };
+        pub(super) fn disconnect_dialog(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> El => { let t = theme(cx); let Some(c) = self.cloud.disconnect.as_ref() else { return div().any() }; let (busy, error, conn) = (c.busy, c.error.clone(), self.connection(&c.id).cloned()); let name = conn.as_ref().map_or_else(|| c.id.clone(), |c| c.name.clone()); let secret = conn .as_ref() .and_then(|c| self.cloud.providers.ready()?.iter().find(|p| p.id == c.provider)) .and_then(|p| p.fields.iter().find(|f| f.secret)) .map_or_else(|| "credentials".to_string(), |f| crate::cloud::in_sentence(&f.label)); let para = text(ty::BASE, t.text_secondary) .wrap() .child(format!("FOLO forgets the {secret}. Runs and models stay.")); self.cloud_confirm_dialog( &t, "cloud-disconnect", format!("Disconnect {name}?"), para, error, ("cd-cancel", "Cancel"), ( "cd-confirm", if busy { "Disconnecting…" } else { "Disconnect" }, None, busy.then_some("Asking the server…"), ), |this, _, cx| this.disconnect(cx), window, cx, ) };
     }
 
     pub(super) fn terminate_dialog(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> El {

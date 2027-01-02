@@ -47,29 +47,6 @@ pub(crate) use impl_interactive_element;
 crate::impl_fns! {
     /// GPUI's `Style::paint`: the shadows and background, then `children`, then the border on top.
     pub(crate) fn paint_style(style: &Style, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App, children: impl FnOnce(&mut Window, &mut App),) => { let paint = window.style_paint(); style.paint_before_children(bounds, &paint, &mut window.next_frame.scene); children(window, cx); style.paint_after_children(bounds, &paint, &mut window.next_frame.scene); };
-}
-
-/// Union bounding-box size of `child_layout_ids`, optionally recording each child's bounds into `out`.
-pub(crate) fn children_bounds_size(
-    child_layout_ids: &[LayoutId],
-    window: &mut Window,
-    mut out: Option<&mut Vec<Bounds<Pixels>>>,
-) -> Size<Pixels> {
-    if let Some(vec) = out.as_deref_mut() {
-        vec.clear();
-    }
-    if child_layout_ids.is_empty() {
-        return Size::default();
-    }
-    let mut min = point(Pixels::MAX, Pixels::MAX);
-    let mut max = point(Pixels::MIN, Pixels::MIN);
-    for &id in child_layout_ids {
-        let b = window.layout_bounds(id);
-        min = min.min(&b.origin);
-        max = max.max(&b.bottom_right());
-        if let Some(vec) = out.as_deref_mut() {
-            vec.push(b);
-        }
-    }
-    (max - min).into()
+    /// Union bounding-box size of `child_layout_ids`, optionally recording each child's bounds into `out`.
+    pub(crate) fn children_bounds_size(child_layout_ids: &[LayoutId], window: &mut Window, mut out: Option<&mut Vec<Bounds<Pixels>>>,) -> Size<Pixels> => { if let Some(vec) = out.as_deref_mut() { vec.clear(); }; if child_layout_ids.is_empty() { return Size::default(); } let mut min = point(Pixels::MAX, Pixels::MAX); let mut max = point(Pixels::MIN, Pixels::MIN); for &id in child_layout_ids { let b = window.layout_bounds(id); min = min.min(&b.origin); max = max.max(&b.bottom_right()); if let Some(vec) = out.as_deref_mut() { vec.push(b); } } (max - min).into() };
 }

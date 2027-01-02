@@ -142,11 +142,9 @@ fn open_image_routing_drop_cancel_missing_model_and_staleness_guards() {
         write_png(f.path(), 8, 8, [0, 0, 0]);
         f
     };
-    fn name_of(t: &FoloApp) -> Option<&str> {
-        t.play_image.as_ref().map(|i| i.name.as_ref())
-    }
-    fn pred_m(t: &FoloApp) -> Option<&str> {
-        t.play_pred_for.as_ref().map(|(_, m)| m.as_str())
+    crate::impl_fns! {
+        fn name_of(t: &FoloApp) -> Option<&str> => t.play_image.as_ref().map(|i| i.name.as_ref());
+        fn pred_m(t: &FoloApp) -> Option<&str> => t.play_pred_for.as_ref().map(|(_, m)| m.as_str());
     }
     let snap = |t: &FoloApp| {
         (t.play_model.clone(), name_of(t).map(str::to_string), t.play_image_gen, t.play_pred_seq)

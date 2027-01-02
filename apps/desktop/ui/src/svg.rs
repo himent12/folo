@@ -20,11 +20,9 @@ pub struct RenderSvgParams {
     pub size: Size<DevicePixels>,
 }
 
-/// Borrowed view of [`RenderSvgParams`] used for zero-clone cache lookups.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct RenderSvgParamsRef<'a> {
-    pub path: &'a str,
-    pub size: Size<DevicePixels>,
+crate::pub_structs! {
+    /// Borrowed view of [`RenderSvgParams`] used for zero-clone cache lookups.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub(crate) struct RenderSvgParamsRef['a] { pub path: &'a str, pub size: Size<DevicePixels>, }
 }
 
 crate::impl_borrowed_key!(
@@ -49,12 +47,9 @@ pub enum SvgSize {
     ScaleFactor(f32),
 }
 
-/// Renders SVG assets to alpha masks.
-#[derive(Clone)]
-pub struct SvgRenderer {
-    asset_source: Arc<dyn AssetSource>,
-    usvg_options: Arc<usvg::Options<'static>>,
-    trees: Arc<Mutex<HashMap<SharedString, Arc<usvg::Tree>>>>,
+crate::pub_structs! {
+    /// Renders SVG assets to alpha masks.
+    #[derive(Clone)] pub struct SvgRenderer { asset_source: Arc<dyn AssetSource>, usvg_options: Arc<usvg::Options<'static>>, trees: Arc<Mutex<HashMap<SharedString, Arc<usvg::Tree>>>>, }
 }
 
 impl SvgRenderer {

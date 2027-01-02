@@ -2,10 +2,7 @@
 
 use crate::api::RlEvent;
 
-pub(super) fn is_final(ev: &RlEvent) -> bool {
-    matches!(ev, RlEvent::Done(_) | RlEvent::Failed(_) | RlEvent::Stopped)
-        || matches!(ev, RlEvent::Status(s) if !s.status.is_active())
-}
+crate::impl_fns! { pub(super) fn is_final(ev: &RlEvent) -> bool => matches!(ev, RlEvent::Done(_) | RlEvent::Failed(_) | RlEvent::Stopped) || matches!(ev, RlEvent::Status(s) if !s.status.is_active()); }
 
 #[cfg(test)]
 mod tests {

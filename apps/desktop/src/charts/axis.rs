@@ -1,11 +1,8 @@
 //! Axes and fitted domains: nice tick steps, linear/integer/log2 ticks, powers of ten, and 0–1 metric fitting.
 
-/// Fitted axis domain, visible tick values, and uniform decimal precision.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Fit {
-    pub domain: (f32, f32),
-    pub ticks: Vec<f32>,
-    pub decimals: usize,
+crate::pub_structs! {
+    /// Fitted axis domain, visible tick values, and uniform decimal precision.
+    #[derive(Clone, Debug, PartialEq)] pub struct Fit { pub domain: (f32, f32), pub ticks: Vec<f32>, pub decimals: usize, }
 }
 
 const MIN_GAP: f64 = 32.;
@@ -22,27 +19,7 @@ crate::impl_fns! {
     pub fn nice_step(range: f32, n: usize) -> f32 => { if range <= 0.0 || !range.is_finite() { return 1.0; } let raw = range / n.max(1) as f32; let mag = 10f32.powf(raw.log10().floor()); [1.0, 2.0, 2.5, 5.0].into_iter().find(|&c| raw / mag <= c).unwrap_or(10.0) * mag };
     fn step_range(start: f32, limit: f32, step: f32, cap: usize, inclusive: bool) -> Vec<f32> => { let (mut v, mut out) = (start, Vec::new()); while (if inclusive { v <= limit } else { v < limit }) && out.len() < cap { out.push(if inclusive && v.abs() < step * 1e-6 { 0.0 } else { v }); let next = v + step; if next <= v { break; } v = next; } out };
     pub fn ticks(lo: f32, hi: f32, n: usize) -> Vec<f32> => { if !lo.is_finite() || !hi.is_finite() || hi < lo { return Vec::new(); } let step = nice_step(hi - lo, n); step_range((lo / step).ceil() * step, hi + step * 1e-3, step, 20, true) };
-}
-
-pub fn even_ticks(lo: f32, hi: f32, max_n: usize) -> Vec<f32> {
-    let (max_n, range) = (max_n.max(1), hi - lo);
-    if lo.is_finite() && hi.is_finite() && range > 0.0 && range.is_finite() {
-        let mag = 10f32.powf((range / max_n as f32).log10().floor());
-        for k in [1.0, 10.0, 100.0] {
-            for m in [1.0, 2.0, 2.5, 5.0] {
-                let step = m * mag * k;
-                let n = range / step;
-                if n <= max_n as f32
-                    && n >= 2.0
-                    && (n - n.round()).abs() < 1e-3
-                    && (lo / step - (lo / step).round()).abs() < 1e-3
-                {
-                    return (0..=n.round() as usize).map(|i| lo + step * i as f32).collect();
-                }
-            }
-        }
-    }
-    ticks(lo, hi, max_n)
+    pub fn even_ticks(lo: f32, hi: f32, max_n: usize) -> Vec<f32> => { let (max_n, range) = (max_n.max(1), hi - lo); if lo.is_finite() && hi.is_finite() && range > 0.0 && range.is_finite() { let mag = 10f32.powf((range / max_n as f32).log10().floor()); for k in [1.0, 10.0, 100.0] { for m in [1.0, 2.0, 2.5, 5.0] { let step = m * mag * k; let n = range / step; if n <= max_n as f32 && n >= 2.0 && (n - n.round()).abs() < 1e-3 && (lo / step - (lo / step).round()).abs() < 1e-3 { return (0..=n.round() as usize).map(|i| lo + step * i as f32).collect(); } } } } ticks(lo, hi, max_n) };
 }
 
 pub fn int_ticks(lo: f32, hi: f32, max_n: usize) -> Vec<f32> {
@@ -106,56 +83,20 @@ crate::impl_fns! {
     /// Whether a 0–1 axis fitted to `max` is zoomed below [`UNIT_ZOOM_BELOW`].
     pub fn unit_zoomed(max: f32) -> bool => unit_top(max) < UNIT_ZOOM_BELOW - 1e-6;
     pub fn in_pow(x: f64, p: i32) -> String => { let v = x * 10f64.powi(-p); if !x.is_finite() || !v.is_finite() { return "–".into(); } let a = v.abs(); let digits = if a == 0. || a >= 0.1 { 2 } else { (1 - a.log10().floor() as i32).max(2) as usize }; format!("{v:.digits$}×10{}", superscript(p)) };
-}
-
-pub fn superscript(p: i32) -> String {
-    const DIGITS: [char; 10] = ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'];
-    p.to_string()
-        .chars()
-        .map(|c| if c == '-' { '⁻' } else { DIGITS[c.to_digit(10).unwrap_or(9) as usize] })
-        .collect()
-}
-
-crate::impl_fns! {
+    pub fn superscript(p: i32) -> String => { const DIGITS: [char; 10] = ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹']; p.to_string() .chars() .map(|c| if c == '-' { '⁻' } else { DIGITS[c.to_digit(10).unwrap_or(9) as usize] }) .collect() };
     pub fn format_tick(v: f32) -> String => { if !v.is_finite() { return "–".into(); } let a = v.abs(); if a == 0.0 { "0".into() } else if a >= 10_000.0 { format!("{:.0}k", v / 1000.0) } else if a >= 1000.0 { format!("{:.1}k", v / 1000.0) } else if a >= 10.0 { format!("{v:.0}") } else if a >= 1.0 { format!("{v:.1}") } else if a >= 0.01 { format!("{v:.2}") } else { format!("{v:.0e}") } };
     /// Decimal places needed to represent `step` cleanly.
     pub fn step_decimals(step: f64) -> usize => { if !step.is_finite() || step <= 0. { return 0; } let first = (-step.log10().floor()).max(0.) as usize; (first..=first + 8) .find(|&d| { let x = step * 10f64.powi(d as i32); (x - x.round()).abs() < 1e-6 * x.abs().max(1.) }) .unwrap_or(first + 8) };
     fn unit_top_f64(max: f32) -> f64 => { let max = max as f64; if !max.is_finite() || max <= 0. { return 1.; } let h = max * 1.05; let q = 10f64.powf(h.log10().floor()) / 5.; let top = ((h / q - 1e-9).ceil() * q).min(1.); let p = 10f64.powi(5 - top.log10().floor() as i32); (top * p).round() / p };
-}
-
-/// Fit a 0–1 metric axis to `max` and `plot_px`, keeping 3–5 round ticks thinned for short plots.
-pub fn unit_domain(max: f32, plot_px: f32) -> Fit {
-    let top = unit_top_f64(max);
-    let mut best: Option<(f64, usize)> = None;
-    for step in UNIT_STEPS {
-        let n = (top / step + 1e-9).floor() as usize + 1;
-        if (MIN_TICKS..=MAX_TICKS).contains(&n)
-            && best.is_none_or(|(s, k)| (n - 1) as f64 * step > (k - 1) as f64 * s + 1e-9)
-        {
-            best = Some((step, n));
-        }
-    }
-    let Some((step, n)) = best else {
-        return Fit { domain: (0., top as f32), ticks: vec![0., top as f32], decimals: step_decimals(top) };
-    };
-    let d = step_decimals(step);
-    let scale = 10f64.powi(d as i32);
-    let all: Vec<f32> = (0..n).map(|k| ((k as f64 * step * scale).round() / scale) as f32).collect();
-    let every = THIN.into_iter().find(|&k| k < n && plot_px as f64 * step * k as f64 / top >= MIN_GAP);
-    let ticks = match every {
-        Some(k) => all.iter().enumerate().filter(|(i, _)| i % k == 0).map(|(_, v)| *v).collect(),
-        None => vec![0., all[n - 1]],
-    };
-    Fit { domain: (0., top as f32), ticks, decimals: d }
+    /// Fit a 0–1 metric axis to `max` and `plot_px`, keeping 3–5 round ticks thinned for short plots.
+    pub fn unit_domain(max: f32, plot_px: f32) -> Fit => { let top = unit_top_f64(max); let mut best: Option<(f64, usize)> = None; for step in UNIT_STEPS { let n = (top / step + 1e-9).floor() as usize + 1; if (MIN_TICKS..=MAX_TICKS).contains(&n) && best.is_none_or(|(s, k)| (n - 1) as f64 * step > (k - 1) as f64 * s + 1e-9) { best = Some((step, n)); } } let Some((step, n)) = best else { return Fit { domain: (0., top as f32), ticks: vec![0., top as f32], decimals: step_decimals(top) }; }; let d = step_decimals(step); let scale = 10f64.powi(d as i32); let all: Vec<f32> = (0..n).map(|k| ((k as f64 * step * scale).round() / scale) as f32).collect(); let every = THIN.into_iter().find(|&k| k < n && plot_px as f64 * step * k as f64 / top >= MIN_GAP); let ticks = match every { Some(k) => all.iter().enumerate().filter(|(i, _)| i % k == 0).map(|(_, v)| *v).collect(), None => vec![0., all[n - 1]], }; Fit { domain: (0., top as f32), ticks, decimals: d } };
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn close(a: f32, b: f32) -> bool {
-        (a - b).abs() < 1e-5
-    }
+    crate::impl_fns! { fn close(a: f32, b: f32) -> bool => (a - b).abs() < 1e-5; }
 
     #[test]
     fn ticks_powers_and_non_finite_edges() {

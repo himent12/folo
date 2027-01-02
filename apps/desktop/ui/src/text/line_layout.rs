@@ -37,111 +37,28 @@ pub struct DecorationRun {
     pub strikethrough: Option<StrikethroughStyle>,
 }
 
-/// Tracks which UAX #29 extended grapheme cluster contains each byte index in a line, with a
-/// zero-overhead fast path for ASCII-only text and an O(log N) lookup table built lazily on any
-/// backward jump (e.g. RTL runs emitted in visual order).
-struct GraphemeCursor<'a> {
-    text: &'a str,
-    iter: Option<GraphemeIndices<'a>>,
-    cur_start: usize,
-    next_start: Option<usize>,
-    starts: Option<Vec<usize>>,
+crate::pub_structs! {
+    /// Tracks which UAX #29 extended grapheme cluster contains each byte index in a line, with a
+    /// zero-overhead fast path for ASCII-only text and an O(log N) lookup table built lazily on any
+    /// backward jump (e.g. RTL runs emitted in visual order).
+    struct GraphemeCursor['a] { text: &'a str, iter: Option<GraphemeIndices<'a>>, cur_start: usize, next_start: Option<usize>, starts: Option<Vec<usize>>, }
 }
 
 impl<'a> GraphemeCursor<'a> {
     crate::impl_fns! {
         fn new(text: &'a str) -> Self => { if text.is_ascii() { return Self { text, iter: None, cur_start: 0, next_start: None, starts: None }; } let mut iter = text.grapheme_indices(true); let cur_start = iter.next().map_or(0, |(i, _)| i); let next_start = iter.next().map(|(i, _)| i); Self { text, iter: Some(iter), cur_start, next_start, starts: None } };
-    }
-
-    fn cluster_start(&mut self, byte_ix: usize) -> usize {
-        if self.starts.is_none() && self.iter.is_some() && byte_ix < self.cur_start {
-            self.starts = Some(self.text.grapheme_indices(true).map(|(i, _)| i).collect());
-        }
-        if let Some(starts) = self.starts.as_deref() {
-            return starts
-                .get(starts.partition_point(|&s| s <= byte_ix).saturating_sub(1))
-                .copied()
-                .unwrap_or(0);
-        }
-        let Some(iter) = self.iter.as_mut() else {
-            let b = self.text.as_bytes();
-            return byte_ix
-                - usize::from(
-                    byte_ix > 0 && b.get(byte_ix) == Some(&b'\n') && b.get(byte_ix - 1) == Some(&b'\r'),
-                );
-        };
-        while let Some(next) = self.next_start
-            && next <= byte_ix
-        {
-            self.cur_start = next;
-            self.next_start = iter.next().map(|(i, _)| i);
-        }
-        self.cur_start
+        fn cluster_start(&mut self, byte_ix: usize) -> usize => { if self.starts.is_none() && self.iter.is_some() && byte_ix < self.cur_start { self.starts = Some(self.text.grapheme_indices(true).map(|(i, _)| i).collect()); }; if let Some(starts) = self.starts.as_deref() { return starts .get(starts.partition_point(|&s| s <= byte_ix).saturating_sub(1)) .copied() .unwrap_or(0); } let Some(iter) = self.iter.as_mut() else { let b = self.text.as_bytes(); return byte_ix - usize::from( byte_ix > 0 && b.get(byte_ix) == Some(&b'\n') && b.get(byte_ix - 1) == Some(&b'\r'), ); }; while let Some(next) = self.next_start && next <= byte_ix { self.cur_start = next; self.next_start = iter.next().map(|(i, _)| i); } self.cur_start };
     }
 }
 
-struct Cluster {
-    is_rtl: bool,
-    run_left: Pixels,
-    index: usize,
-    left_x: Pixels,
-    right_x: Pixels,
-}
+crate::pub_structs! { struct Cluster { is_rtl: bool, run_left: Pixels, index: usize, left_x: Pixels, right_x: Pixels, } }
 
 impl LineLayout {
-    fn run_is_rtl(&self, run_ix: usize) -> bool {
-        let Some(run) = self.runs.get(run_ix) else { return false };
-        let (Some(first), Some(last)) = (run.glyphs.first(), run.glyphs.last()) else { return false };
-        if first.index != last.index {
-            return first.index > last.index;
-        }
-        let prev_desc = self.runs[..run_ix]
-            .iter()
-            .rev()
-            .find_map(|r| r.glyphs.last().map(|g| g.index))
-            .is_some_and(|prev_ix| prev_ix > first.index);
-        let next_desc = self.runs[run_ix + 1..]
-            .iter()
-            .find_map(|r| r.glyphs.first().map(|g| g.index))
-            .is_some_and(|next_ix| next_ix < last.index);
-        prev_desc || next_desc
-    }
-
-    fn has_rtl_run(&self) -> bool {
-        (0..self.runs.len()).any(|i| self.run_is_rtl(i))
-    }
-
-    /// Walks visual clusters across all runs.
-    fn for_each_cluster<T>(&self, mut f: impl FnMut(Cluster) -> ControlFlow<T>) -> Option<T> {
-        for (run_ix, run) in self.runs.iter().enumerate() {
-            let Some(first) = run.glyphs.first() else {
-                continue;
-            };
-            let run_left = first.position.x;
-            let is_rtl = self.run_is_rtl(run_ix);
-            let run_right = self.runs[run_ix + 1..]
-                .iter()
-                .find_map(|r| r.glyphs.first().map(|g| g.position.x))
-                .unwrap_or(self.width);
-            let mut g_ix = 0;
-            while g_ix < run.glyphs.len() {
-                let index = run.glyphs[g_ix].index;
-                let left_x = run.glyphs[g_ix].position.x;
-                let mut end = g_ix + 1;
-                while end < run.glyphs.len() && run.glyphs[end].index == index {
-                    end += 1;
-                }
-                let right_x = run.glyphs.get(end).map_or(run_right, |g| g.position.x);
-                if let ControlFlow::Break(val) = f(Cluster { is_rtl, run_left, index, left_x, right_x }) {
-                    return Some(val);
-                }
-                g_ix = end;
-            }
-        }
-        None
-    }
-
     crate::impl_fns! {
+        fn run_is_rtl(&self, run_ix: usize) -> bool => { let Some(run) = self.runs.get(run_ix) else { return false }; let (Some(first), Some(last)) = (run.glyphs.first(), run.glyphs.last()) else { return false }; if first.index != last.index { return first.index > last.index; } let prev_desc = self.runs[..run_ix] .iter() .rev() .find_map(|r| r.glyphs.last().map(|g| g.index)) .is_some_and(|prev_ix| prev_ix > first.index); let next_desc = self.runs[run_ix + 1..] .iter() .find_map(|r| r.glyphs.first().map(|g| g.index)) .is_some_and(|next_ix| next_ix < last.index); prev_desc || next_desc };
+        fn has_rtl_run(&self) -> bool => (0..self.runs.len()).any(|i| self.run_is_rtl(i));
+        /// Walks visual clusters across all runs.
+        fn for_each_cluster[T](&self, mut f: impl FnMut(Cluster) -> ControlFlow<T>) -> Option<T> => { for (run_ix, run) in self.runs.iter().enumerate() { let Some(first) = run.glyphs.first() else { continue; }; let run_left = first.position.x; let is_rtl = self.run_is_rtl(run_ix); let run_right = self.runs[run_ix + 1..] .iter() .find_map(|r| r.glyphs.first().map(|g| g.position.x)) .unwrap_or(self.width); let mut g_ix = 0; while g_ix < run.glyphs.len() { let index = run.glyphs[g_ix].index; let left_x = run.glyphs[g_ix].position.x; let mut end = g_ix + 1; while end < run.glyphs.len() && run.glyphs[end].index == index { end += 1; } let right_x = run.glyphs.get(end).map_or(run_right, |g| g.position.x); if let ControlFlow::Break(val) = f(Cluster { is_rtl, run_left, index, left_x, right_x }) { return Some(val); } g_ix = end; } } None };
         /// The index of the character at `x` (`None` at or past the line's width).
         pub fn index_for_x(&self, x: Pixels) -> Option<usize> => { if x >= self.width { return None; } for run in self.runs.iter().rev() { for glyph in run.glyphs.iter().rev() { if glyph.position.x <= x { return Some(glyph.index); } } } Some(0) };
     }
@@ -229,33 +146,11 @@ impl LineLayout {
         spans
     }
 
-    /// The x position of the character at `index` (the line's logical end past the last glyph).
-    /// Handles visual-order RTL runs: for an RTL run, logical `index` maps to the visual right edge
-    /// of its cluster, and an index past the end of a trailing RTL run maps to its visual left edge.
-    pub fn x_for_index(&self, index: usize) -> Pixels {
-        let mut best: Option<(usize, Pixels)> = None;
-        let mut max_run: Option<(usize, bool, Pixels)> = None;
-        if let Some(exact) = self.for_each_cluster(|c| {
-            let edge_x = if c.is_rtl { c.right_x } else { c.left_x };
-            if c.index == index {
-                return ControlFlow::Break(edge_x);
-            }
-            if c.index > index && best.is_none_or(|(best_ix, _)| c.index < best_ix) {
-                best = Some((c.index, edge_x));
-            }
-            if max_run.is_none_or(|(prev, _, _)| c.index >= prev) {
-                max_run = Some((c.index, c.is_rtl, c.run_left));
-            }
-            ControlFlow::Continue(())
-        }) {
-            return exact;
-        }
-        best.map(|(_, x)| x)
-            .or_else(|| max_run.filter(|(_, rtl, _)| *rtl).map(|(_, _, x)| x))
-            .unwrap_or(self.width)
-    }
-
     crate::impl_fns! {
+        /// The x position of the character at `index` (the line's logical end past the last glyph).
+        /// Handles visual-order RTL runs: for an RTL run, logical `index` maps to the visual right edge
+        /// of its cluster, and an index past the end of a trailing RTL run maps to its visual left edge.
+        pub fn x_for_index(&self, index: usize) -> Pixels => { let mut best: Option<(usize, Pixels)> = None; let mut max_run: Option<(usize, bool, Pixels)> = None; if let Some(exact) = self.for_each_cluster(|c| { let edge_x = if c.is_rtl { c.right_x } else { c.left_x }; if c.index == index { return ControlFlow::Break(edge_x); }; if c.index > index && best.is_none_or(|(best_ix, _)| c.index < best_ix) { best = Some((c.index, edge_x)); }; if max_run.is_none_or(|(prev, _, _)| c.index >= prev) { max_run = Some((c.index, c.is_rtl, c.run_left)); } ControlFlow::Continue(()) }) { return exact; } best.map(|(_, x)| x) .or_else(|| max_run.filter(|(_, rtl, _)| *rtl).map(|(_, _, x)| x)) .unwrap_or(self.width) };
         /// The font of the glyph at `index`.
         /// Handles visual-order RTL runs by picking the glyph with the smallest `glyph.index >= index`.
         pub fn font_id_for_index(&self, index: usize) -> Option<FontId> => { let mut best: Option<(usize, FontId)> = None; for run in &self.runs { for glyph in &run.glyphs { if glyph.index == index { return Some(run.font_id); }; if glyph.index > index && best.is_none_or(|(best_ix, _)| glyph.index < best_ix) { best = Some((glyph.index, run.font_id)); } } } best.map(|(_, font_id)| font_id) };
@@ -379,52 +274,10 @@ impl WrappedLineLayout {
         font_size -> Pixels,
     }
 
-    fn index_for_position_impl(
-        &self,
-        position: Point<Pixels>,
-        line_height: Pixels,
-        closest: bool,
-    ) -> Result<usize, usize> {
-        let bound = |ix| {
-            self.wrap_boundaries.get(ix).map(|&b| {
-                let g = self.boundary_glyph(b);
-                (g.index, g.position.x)
-            })
-        };
-        let line_ix = (position.y / line_height) as usize;
-        let (start_ix, start_x) =
-            if line_ix > 0 { bound(line_ix - 1).ok_or(0usize)? } else { (0, Pixels::ZERO) };
-        let (end_ix, end_x) =
-            bound(line_ix).unwrap_or((self.unwrapped_layout.len, self.unwrapped_layout.width));
-        let x = position.x + start_x;
-        if x < start_x {
-            Err(start_ix)
-        } else if x >= end_x {
-            Err(end_ix)
-        } else if closest {
-            Ok(self.unwrapped_layout.closest_index_for_x(x))
-        } else {
-            Ok(self.unwrapped_layout.index_for_x(x).unwrap_or(end_ix))
-        }
-    }
-
-    /// The position of the byte `index` for `line_height` (relative to the layout's origin).
-    pub fn position_for_index(&self, index: usize, line_height: Pixels) -> Option<Point<Pixels>> {
-        let mut line_start_ix = 0;
-        let ends = self.wrap_boundaries.iter().map(|&b| self.boundary_glyph(b).index).chain([self.len()]);
-        for (ix, line_end_ix) in ends.enumerate() {
-            if index < line_start_ix {
-                break;
-            }
-            if index > line_end_ix {
-                line_start_ix = line_end_ix;
-                continue;
-            }
-            let x =
-                self.unwrapped_layout.x_for_index(index) - self.unwrapped_layout.x_for_index(line_start_ix);
-            return Some(point(x, ix as f32 * line_height));
-        }
-        None
+    crate::impl_fns! {
+        fn index_for_position_impl(&self, position: Point<Pixels>, line_height: Pixels, closest: bool,) -> Result<usize, usize> => { let bound = |ix| { self.wrap_boundaries.get(ix).map(|&b| { let g = self.boundary_glyph(b); (g.index, g.position.x) }) }; let line_ix = (position.y / line_height) as usize; let (start_ix, start_x) = if line_ix > 0 { bound(line_ix - 1).ok_or(0usize)? } else { (0, Pixels::ZERO) }; let (end_ix, end_x) = bound(line_ix).unwrap_or((self.unwrapped_layout.len, self.unwrapped_layout.width)); let x = position.x + start_x; if x < start_x { Err(start_ix) } else if x >= end_x { Err(end_ix) } else if closest { Ok(self.unwrapped_layout.closest_index_for_x(x)) } else { Ok(self.unwrapped_layout.index_for_x(x).unwrap_or(end_ix)) } };
+        /// The position of the byte `index` for `line_height` (relative to the layout's origin).
+        pub fn position_for_index(&self, index: usize, line_height: Pixels) -> Option<Point<Pixels>> => { let mut line_start_ix = 0; let ends = self.wrap_boundaries.iter().map(|&b| self.boundary_glyph(b).index).chain([self.len()]); for (ix, line_end_ix) in ends.enumerate() { if index < line_start_ix { break; }; if index > line_end_ix { line_start_ix = line_end_ix; continue; } let x = self.unwrapped_layout.x_for_index(index) - self.unwrapped_layout.x_for_index(line_start_ix); return Some(point(x, ix as f32 * line_height)); } None };
     }
 }
 

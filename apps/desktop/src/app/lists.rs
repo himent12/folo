@@ -9,31 +9,12 @@ use crate::store::*;
 use super::connection::drop_textures;
 use super::{Cx, FoloApp};
 
-#[derive(Debug, PartialEq)]
-enum ArchProbe {
-    Model(String),
-    RunCli(String),
+crate::pub_enums! {
+    #[derive(Debug, PartialEq)] enum ArchProbe { Model(String), RunCli(String), }
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)] pub enum List { Datasets, Models, Runs, }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum List {
-    Datasets,
-    Models,
-    Runs,
-}
-
-#[derive(Default)]
-pub struct ListTickets {
-    seq: u64,
-    installed: [u64; 3],
-    changed: [u64; 3],
-    model_reports: std::collections::HashMap<String, u64>,
-    arch_probes: std::collections::HashMap<(bool, String), u64>,
-    detail_installed: std::collections::HashMap<String, u64>,
-    detail_in_flight: std::collections::HashMap<String, u64>,
-    in_flight: [Vec<u64>; 3],
-    retrying: [u64; 3],
-}
+crate::pub_structs! { #[derive(Default)] pub struct ListTickets { seq: u64, installed: [u64; 3], changed: [u64; 3], model_reports: std::collections::HashMap<String, u64>, arch_probes: std::collections::HashMap<(bool, String), u64>, detail_installed: std::collections::HashMap<String, u64>, detail_in_flight: std::collections::HashMap<String, u64>, in_flight: [Vec<u64>; 3], retrying: [u64; 3], } }
 
 impl ListTickets {
     crate::impl_fns! {
@@ -179,22 +160,7 @@ impl FoloApp {
         }
     }
 
-    fn evict_model_arch(&mut self, id: &str, prev_run: Option<&str>, next_run: Option<&str>) {
-        self.store.model_archs.remove(id);
-        self.store.probed_model_archs.remove(id);
-        self.store.probing_model_archs.remove(id);
-        self.list_tickets.forget_arch_probe(false, id);
-        self.store.api.forget_model_arch(id, prev_run);
-        if next_run != prev_run {
-            self.store.api.forget_model_arch(id, next_run);
-        }
-        for rid in [prev_run, next_run].into_iter().flatten() {
-            self.store.run_archs.remove(rid);
-            self.store.probed_run_archs.remove(rid);
-            self.store.probing_run_archs.remove(rid);
-            self.list_tickets.forget_arch_probe(true, rid);
-        }
-    }
+    crate::impl_fns! { fn evict_model_arch(&mut self, id: &str, prev_run: Option<&str>, next_run: Option<&str>) => { self.store.model_archs.remove(id); self.store.probed_model_archs.remove(id); self.store.probing_model_archs.remove(id); self.list_tickets.forget_arch_probe(false, id); self.store.api.forget_model_arch(id, prev_run); if next_run != prev_run { self.store.api.forget_model_arch(id, next_run); } for rid in [prev_run, next_run].into_iter().flatten() { self.store.run_archs.remove(rid); self.store.probed_run_archs.remove(rid); self.store.probing_run_archs.remove(rid); self.list_tickets.forget_arch_probe(true, rid); } }; }
 
     fn install_models(&mut self, mut models: Vec<Model>, cx: &mut Cx<'_>) {
         models.sort_by(|a, b| b.created.cmp(&a.created));
@@ -266,63 +232,9 @@ impl FoloApp {
     crate::impl_fns! {
         fn can_probe_arch(&self) -> bool => !self.hold_loading && self.server_mode != super::ServerMode::Mock && self.store.supports_folo2();
         fn is_permanent_probe_error(err: &ApiError) -> bool => matches!(err.status, Some(400 | 404 | 405 | 410)) || matches!( err.code.as_str(), "not_found" | "model_not_found" | "run_not_found" | "invalid_config" | "bad_request" | "not_supported" | "method_not_allowed" | "gone" );
-    }
-
-    fn finish_arch_probe(
-        &mut self,
-        is_run: bool,
-        probe_gen: u64,
-        ticket: u64,
-        id: String,
-        r: ApiResult<Option<ModelArch>>,
-        cx: &mut Cx<'_>,
-    ) {
-        if self.store.arch_probe_gen != probe_gen || !self.list_tickets.finish_arch_probe(is_run, &id, ticket)
-        {
-            return;
-        }
-        let (probing, probed) = if is_run {
-            (&mut self.store.probing_run_archs, &mut self.store.probed_run_archs)
-        } else {
-            (&mut self.store.probing_model_archs, &mut self.store.probed_model_archs)
-        };
-        probing.remove(&id);
-        match r {
-            Ok(arch) => {
-                probed.insert(id.clone());
-                if let Some(a) = arch {
-                    if is_run { self.store.note_run_arch(&id, a) } else { self.store.note_model_arch(&id, a) }
-                }
-                self.sync_new_run_arch_after_probe(cx);
-            }
-            Err(e) => {
-                if Self::is_permanent_probe_error(&e) {
-                    probed.insert(id);
-                }
-                cx.notify();
-            }
-        }
-    }
-
-    crate::impl_fns! {
+        fn finish_arch_probe(&mut self, is_run: bool, probe_gen: u64, ticket: u64, id: String, r: ApiResult<Option<ModelArch>>, cx: &mut Cx<'_>,) => { if self.store.arch_probe_gen != probe_gen || !self.list_tickets.finish_arch_probe(is_run, &id, ticket) { return; } let (probing, probed) = if is_run { (&mut self.store.probing_run_archs, &mut self.store.probed_run_archs) } else { (&mut self.store.probing_model_archs, &mut self.store.probed_model_archs) }; probing.remove(&id); match r { Ok(arch) => { probed.insert(id.clone()); if let Some(a) = arch { if is_run { self.store.note_run_arch(&id, a) } else { self.store.note_model_arch(&id, a) } } self.sync_new_run_arch_after_probe(cx); } Err(e) => { if Self::is_permanent_probe_error(&e) { probed.insert(id); } cx.notify(); } } };
         fn needs_model_arch_probe(&self, id: &str) -> bool => { let t = id.trim(); !t.is_empty() && !t.contains(['/', '\\']) && !t.ends_with(".folo") && !self.store.model_archs.contains_key(id) && !self.store.probed_model_archs.contains(id) && !self.store.probing_model_archs.contains(id) };
-    }
-
-    pub(super) fn probe_model_arch(&mut self, id: &str, cx: &mut Cx<'_>) {
-        if !self.can_probe_arch() || !self.needs_model_arch_probe(id) {
-            return;
-        }
-        self.store.probing_model_archs.insert(id.to_string());
-        let ticket = self.list_tickets.start_arch_probe(false, id);
-        let (probe_gen, id, mid) = (self.store.arch_probe_gen, id.to_string(), id.to_string());
-        self.fetch(
-            cx,
-            move |api| api.model_arch(&mid).map(|o| o.as_deref().and_then(ModelArch::parse)),
-            move |this, r, cx| this.finish_arch_probe(false, probe_gen, ticket, id, r, cx),
-        );
-    }
-
-    crate::impl_fns! {
+        pub(super) fn probe_model_arch(&mut self, id: &str, cx: &mut Cx<'_>) => { if !self.can_probe_arch() || !self.needs_model_arch_probe(id) { return; } self.store.probing_model_archs.insert(id.to_string()); let ticket = self.list_tickets.start_arch_probe(false, id); let (probe_gen, id, mid) = (self.store.arch_probe_gen, id.to_string(), id.to_string()); self.fetch( cx, move |api| api.model_arch(&mid).map(|o| o.as_deref().and_then(ModelArch::parse)), move |this, r, cx| this.finish_arch_probe(false, probe_gen, ticket, id, r, cx), ); };
         pub(super) fn probe_missing_model_archs(&mut self, cx: &mut Cx<'_>) => { if !self.can_probe_arch() { return; } let ids: Vec<String> = self .store .models .ready() .into_iter() .flatten() .filter(|m| self.needs_model_arch_probe(&m.id)) .map(|m| m.id.clone()) .collect(); for id in ids { self.probe_model_arch(&id, cx); } };
         pub(super) fn probe_run_arch(&mut self, id: &str, cx: &mut Cx<'_>) => { if !self.can_probe_arch() || self.store.run_archs.contains_key(id) { return; } let Some(run) = self.store.run(id) else { return }; let mut probes = Vec::new(); self.collect_run_probes(run, &mut probes); self.start_run_probes(probes, cx); };
     }
@@ -344,80 +256,17 @@ impl FoloApp {
         self.start_run_probes(probes, cx);
     }
 
-    fn collect_run_probes(&self, run: &Run, probes: &mut Vec<ArchProbe>) {
-        if let Some(id) = &run.model_id {
-            if self.store.model_archs.contains_key(id) {
-                return;
-            }
-            if self.needs_model_arch_probe(id) {
-                probes.push(ArchProbe::Model(id.clone()));
-            }
-        }
-        if let Some(id) = &run.config.weights {
-            if self.needs_model_arch_probe(id) {
-                probes.push(ArchProbe::Model(id.clone()));
-            }
-        } else if self.store.supports_run_cli()
-            && !self.store.probed_run_archs.contains(&run.id)
-            && !self.store.probing_run_archs.contains(&run.id)
-        {
-            probes.push(ArchProbe::RunCli(run.id.clone()));
-        }
-    }
-
-    fn start_run_probes(&mut self, probes: Vec<ArchProbe>, cx: &mut Cx<'_>) {
-        for probe in probes {
-            let rid = match probe {
-                ArchProbe::Model(id) => {
-                    self.probe_model_arch(&id, cx);
-                    continue;
-                }
-                ArchProbe::RunCli(id) => id,
-            };
-            if !self.store.probing_run_archs.insert(rid.clone()) {
-                continue;
-            }
-            let ticket = self.list_tickets.start_arch_probe(true, &rid);
-            let (probe_gen, key) = (self.store.arch_probe_gen, rid.clone());
-            self.fetch(
-                cx,
-                move |api| api.run_cli(&rid).map(|c| ModelArch::from_cli_argv(&c.argv)),
-                move |this, r, cx| this.finish_arch_probe(true, probe_gen, ticket, key, r, cx),
-            );
-        }
-    }
-
     crate::impl_fns! {
+        fn collect_run_probes(&self, run: &Run, probes: &mut Vec<ArchProbe>) => { if let Some(id) = &run.model_id { if self.store.model_archs.contains_key(id) { return; }; if self.needs_model_arch_probe(id) { probes.push(ArchProbe::Model(id.clone())); } }; if let Some(id) = &run.config.weights { if self.needs_model_arch_probe(id) { probes.push(ArchProbe::Model(id.clone())); } } else if self.store.supports_run_cli() && !self.store.probed_run_archs.contains(&run.id) && !self.store.probing_run_archs.contains(&run.id) { probes.push(ArchProbe::RunCli(run.id.clone())); } };
+        fn start_run_probes(&mut self, probes: Vec<ArchProbe>, cx: &mut Cx<'_>) => for probe in probes { let rid = match probe { ArchProbe::Model(id) => { self.probe_model_arch(&id, cx); continue; } ArchProbe::RunCli(id) => id, }; if !self.store.probing_run_archs.insert(rid.clone()) { continue; } let ticket = self.list_tickets.start_arch_probe(true, &rid); let (probe_gen, key) = (self.store.arch_probe_gen, rid.clone()); self.fetch( cx, move |api| api.run_cli(&rid).map(|c| ModelArch::from_cli_argv(&c.argv)), move |this, r, cx| this.finish_arch_probe(true, probe_gen, ticket, key, r, cx), ); };
         fn install_runs(&mut self, mut runs: Vec<Run>, cx: &mut Cx<'_>) => { self.store.sync_known_archs(); let gone = gone_from(self.store.runs.ready(), &runs, |r| (&r.id, &r.name)); self.removed_elsewhere(List::Runs, gone, cx); for r in &runs { self.deleted.remove(&r.id); } runs.sort_by(|a, b| b.created.cmp(&a.created)); self.store.runs = Load::Ready(runs); self.store.sync_run_list(); self.probe_missing_run_archs(cx); self.subscribe_active(cx); self.settle_lost_streams(cx); };
         pub(super) fn reset_run_stream(&mut self, id: &str) => { self.subscriptions.remove(id); *self.sub_attempt.entry(id.to_string()).or_default() += 1; self.subscribing.remove(id); self.stream_lost.remove(id); self.provisioning.remove(id); self.history_retry.remove(id); };
         pub(super) fn purge_run_cache(&mut self, id: &str) => { self.reset_run_stream(id); self.store.run_data.remove(id); self.store.samples.remove(id); self.store.logs.remove(id); self.forget_history(id); };
         pub(super) fn clear_dataset_data_caches(&mut self, id: &str,) -> Vec<std::sync::Arc<folo_ui::RenderImage>> => { self.store.images.remove(id); self.images_more.remove(id); self.failed_pages.remove(id); self.store.previews.remove(id); self.store.issues.remove(id); self.issue_reads.remove(id); (*self.ds_filter_cache.borrow_mut(), *self.ds_split_counts.borrow_mut()) = (None, None); self.store.images_px.forget_dataset(id) };
         pub(super) fn purge_dataset_cache(&mut self, id: &str, cx: &mut Cx<'_>) => { self.ds_recheck.remove(id); self.ds_reads.remove(id); self.list_tickets.forget_detail(id); self.clear_scroll_anchor_for(id); if self.inspector.as_ref().is_some_and(|i| i.dataset == id) { self.take_inspector(cx); (self.inspector_return, self.restore_pending) = (None, true); } self.store.dataset.remove(id); let textures = self.clear_dataset_data_caches(id); drop_textures(textures, cx); };
-    }
-
-    /// Takes what left `list` on the server out of the app. A request under way may have read the list before that,
-    /// whichever was asked first, and would bring it back: its answer is dropped and the list is asked for again.
-    fn removed_elsewhere(&mut self, list: List, gone: Vec<(String, String)>, cx: &mut Cx<'_>) {
-        if !gone.is_empty() && self.list_tickets.pending(list) {
-            self.changed_here(list, cx);
-        }
-        for (id, name) in gone {
-            self.deleted.insert(id.clone(), name);
-            self.purge_run_cache(&id);
-            self.purge_dataset_cache(&id, cx);
-            self.store.evals.remove(&id);
-            self.model_eval_cache.clear();
-            self.store.calibrations.remove(&id);
-            if let Some((name, list)) = super::navigation::deleted_route(&self.deleted, &self.route) {
-                self.toast(
-                    crate::ui::Tone::Neutral,
-                    super::navigation::gone_title(&name, &self.route),
-                    None,
-                    cx,
-                );
-                self.route_pending = Some(list);
-            }
-        }
+        /// Takes what left `list` on the server out of the app. A request under way may have read the list before that,
+        /// whichever was asked first, and would bring it back: its answer is dropped and the list is asked for again.
+        fn removed_elsewhere(&mut self, list: List, gone: Vec<(String, String)>, cx: &mut Cx<'_>) => { if !gone.is_empty() && self.list_tickets.pending(list) { self.changed_here(list, cx); } for (id, name) in gone { self.deleted.insert(id.clone(), name); self.purge_run_cache(&id); self.purge_dataset_cache(&id, cx); self.store.evals.remove(&id); self.model_eval_cache.clear(); self.store.calibrations.remove(&id); if let Some((name, list)) = super::navigation::deleted_route(&self.deleted, &self.route) { self.toast( crate::ui::Tone::Neutral, super::navigation::gone_title(&name, &self.route), None, cx, ); self.route_pending = Some(list); } } };
     }
 }
 

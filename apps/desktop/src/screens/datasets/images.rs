@@ -13,15 +13,9 @@ use crate::theme::{radius, size as tsize, theme};
 const GAP: f32 = 8.;
 const TILE_SIZES: [f32; 3] = [120., 168., 240.];
 
-/// The focused tile's identity, filtered position, and the layout used to render it.
-pub(crate) struct GridFocus {
-    dataset: SharedString,
-    image_id: SharedString,
-    handle: FocusHandle,
-    index: usize,
-    cols: usize,
-    viewport: folo_ui::Size<Pixels>,
-    width: Pixels,
+crate::pub_structs! {
+    /// The focused tile's identity, filtered position, and the layout used to render it.
+    pub(crate) struct GridFocus { dataset: SharedString, image_id: SharedString, handle: FocusHandle, index: usize, cols: usize, viewport: folo_ui::Size<Pixels>, width: Pixels, }
 }
 
 impl FoloApp {
@@ -569,91 +563,21 @@ impl FoloApp {
         col().flex_1().min_h_0().child(toolbar).children(failed_banner).child(body).any()
     }
 
-    pub(crate) fn grid_cols(&self) -> usize {
-        (((f32::from(self.grid_width.get()) + GAP) / (self.ds_tile + GAP)).floor() as usize).max(1)
-    }
+    crate::impl_fns! { pub(crate) fn grid_cols(&self) -> usize => (((f32::from(self.grid_width.get()) + GAP) / (self.ds_tile + GAP)).floor() as usize).max(1); }
 }
 
 crate::impl_fns! {
     fn scroll_viewport(handle: &folo_ui::UniformListScrollHandle, row_h: f32, clamp: bool,) -> (Bounds<Pixels>, Pixels, Pixels) => { let s = handle.0.borrow(); let h = &s.base_handle; let y = if clamp { h.offset().y.clamp(-h.max_offset().height, px(0.)) } else { h.offset().y }; (h.bounds(), y, s.last_item_height.unwrap_or(px(row_h))) };
-}
-
-fn tile_overlay(meta: &ImageInfo, class_names: &[SharedString]) -> folo_ui::Div {
-    hstack(8.)
-        .absolute()
-        .bottom_0()
-        .left_0()
-        .right_0()
-        .h(px(28.))
-        .px(px(8.))
-        .justify_between()
-        .bg(folo_ui::linear_gradient(
-            180.,
-            folo_ui::linear_color_stop(folo_ui::hsla(0., 0., 0., 0.), 0.),
-            folo_ui::linear_color_stop(folo_ui::hsla(0., 0., 0., 0.7), 1.),
-        ))
-        .pair(
-            sm(folo_ui::white(), file_name(&meta.file).to_string()).mono().min_w_0().ellipsis(),
-            sm_tnum(folo_ui::hsla(0., 0., 1., 0.75), tile_caption(meta, class_names)).ellipsis(),
-        )
-}
-
-crate::impl_fns! {
+    fn tile_overlay(meta: &ImageInfo, class_names: &[SharedString]) -> folo_ui::Div => hstack(8.) .absolute() .bottom_0() .left_0() .right_0() .h(px(28.)) .px(px(8.)) .justify_between() .bg(folo_ui::linear_gradient( 180., folo_ui::linear_color_stop(folo_ui::hsla(0., 0., 0., 0.), 0.), folo_ui::linear_color_stop(folo_ui::hsla(0., 0., 0., 0.7), 1.), )) .pair( sm(folo_ui::white(), file_name(&meta.file).to_string()).mono().min_w_0().ellipsis(), sm_tnum(folo_ui::hsla(0., 0., 1., 0.75), tile_caption(meta, class_names)).ellipsis(), );
     fn tile_class_counts(meta: &ImageInfo) -> Vec<(u32, usize)> => { let mut counts: Vec<(u32, usize)> = Vec::new(); for b in &meta.boxes { match counts.iter_mut().find(|(c, _)| *c == b.class) { Some((_, k)) => *k += 1, None => counts.push((b.class, 1)), } } counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0))); counts };
-}
-
-fn format_tile_counts(meta: &ImageInfo, class_names: &[SharedString], cap: Option<usize>) -> String {
-    let counts = tile_class_counts(meta);
-    if counts.is_empty() {
-        return "no boxes".into();
-    }
-    let take = cap.unwrap_or(counts.len());
-    let mut parts: Vec<String> = counts
-        .iter()
-        .take(take)
-        .map(|&(c, k)| match class_names.get(c as usize) {
-            Some(name) => format!("{k} {name}"),
-            None => format!("{k} class {c}"),
-        })
-        .collect();
-    let rest: usize = counts.iter().skip(take).map(|(_, k)| k).sum();
-    if rest > 0 {
-        parts.push(format!("+{rest}"));
-    }
-    parts.join(" · ")
-}
-
-crate::impl_fns! {
+    fn format_tile_counts(meta: &ImageInfo, class_names: &[SharedString], cap: Option<usize>) -> String => { let counts = tile_class_counts(meta); if counts.is_empty() { return "no boxes".into(); } let take = cap.unwrap_or(counts.len()); let mut parts: Vec<String> = counts .iter() .take(take) .map(|&(c, k)| match class_names.get(c as usize) { Some(name) => format!("{k} {name}"), None => format!("{k} class {c}"), }) .collect(); let rest: usize = counts.iter().skip(take).map(|(_, k)| k).sum(); if rest > 0 { parts.push(format!("+{rest}")); } parts.join(" · ") };
     fn tile_caption(meta: &ImageInfo, class_names: &[SharedString]) -> String => format_tile_counts(meta, class_names, Some(2));
     fn tile_tip(meta: &ImageInfo, class_names: &[SharedString]) -> String => format!("{} · {}", file_name(&meta.file), format_tile_counts(meta, class_names, None));
     fn parse_hover_tile(value: &str) -> Option<(&str, usize, &str)> => { let (ds_id, rest) = value.split_once('\0')?; let (idx, img_id) = rest.split_once('\0')?; Some((ds_id, idx.parse().ok()?, img_id)) };
     fn is_hovered_tile(hover: Option<&str>, ds_id: &str, img_id: &str) -> bool => hover.and_then(parse_hover_tile).is_some_and(|(h_ds, _, h_id)| h_ds == ds_id && h_id == img_id);
     pub(crate) fn file_name(file: &str) -> &str => file.rsplit(['/', '\\']).find(|s| !s.is_empty()).unwrap_or(file);
     fn row_in_viewport(grid_bounds: Bounds<Pixels>, scroll_y: Pixels, row: usize, item_h: Pixels) -> bool => !grid_bounds.is_empty() && item_h > px(0.) && (((-scroll_y / item_h).floor().max(0.) as usize)..(((-scroll_y + grid_bounds.size.height) / item_h).ceil().max(0.) as usize)).contains(&row);
-}
-
-fn tile_contains_point(
-    grid_bounds: Bounds<Pixels>,
-    scroll_y: Pixels,
-    idx: usize,
-    cols: usize,
-    cell_w: f32,
-    item_h: Pixels,
-    pos: Point<Pixels>,
-) -> bool {
-    if cols == 0 || grid_bounds.is_empty() || item_h <= px(0.) || !grid_bounds.contains(&pos) {
-        return false;
-    }
-    let (r, c) = (idx / cols, idx % cols);
-    let tile_h = (item_h - px(GAP)).max(px(0.));
-    Bounds::new(
-        folo_ui::point(
-            grid_bounds.origin.x + px(c as f32 * (cell_w + GAP)),
-            grid_bounds.origin.y + scroll_y + item_h * r as f32,
-        ),
-        folo_ui::size(px(cell_w), tile_h),
-    )
-    .contains(&pos)
+    fn tile_contains_point(grid_bounds: Bounds<Pixels>, scroll_y: Pixels, idx: usize, cols: usize, cell_w: f32, item_h: Pixels, pos: Point<Pixels>,) -> bool => { if cols == 0 || grid_bounds.is_empty() || item_h <= px(0.) || !grid_bounds.contains(&pos) { return false; } let (r, c) = (idx / cols, idx % cols); let tile_h = (item_h - px(GAP)).max(px(0.)); Bounds::new( folo_ui::point( grid_bounds.origin.x + px(c as f32 * (cell_w + GAP)), grid_bounds.origin.y + scroll_y + item_h * r as f32, ), folo_ui::size(px(cell_w), tile_h), ) .contains(&pos) };
 }
 
 #[cfg(test)]

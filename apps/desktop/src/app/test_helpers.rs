@@ -205,65 +205,8 @@ fwd_fns! {
 crate::impl_fns! {
     pub(crate) fn assert_sprites_unclipped['a](sprites: impl IntoIterator<Item = &'a MonoSprite>, max_x: Option<f32>, ctx: &str,) => for s in sprites { let right = sp(s.bounds.right()); if let Some(w) = max_x { assert!(right <= w + 0.5, "{ctx}: escaped {w} px: {:?}", s.bounds); } assert!(right <= sp(s.clip.right()) + 1.0, "{ctx}: clipped {:?}/{:?}", s.bounds, s.clip); };
     fn load_fonts(cx: &mut folo_ui::App, fonts: bool) => if fonts { cx.text_system() .add_fonts(crate::FONTS.iter().map(|f| std::borrow::Cow::Borrowed(*f)).collect()) .unwrap(); };
-}
-
-pub(crate) fn wait_for_held(
-    app: &mut HeadlessApp,
-    win: WindowHandle<FoloApp>,
-    held: &Held,
-    draw: bool,
-    label: &str,
-) {
-    let deadline = Instant::now() + sec(10);
-    let (mut first, mut drew_idle) = (draw, false);
-    while !held.is_held() {
-        if draw && (first || app.wants_frame(win.into())) {
-            (first, drew_idle) = (false, false);
-            app.frame(win.into());
-            if held.is_held() {
-                return;
-            }
-        }
-        if app.pump_progress(Duration::from_millis(5)) {
-            drew_idle = false;
-            continue;
-        }
-        if held.is_held() {
-            return;
-        }
-        if app.dispatcher().is_idle() {
-            assert!(draw && !drew_idle, "held request '{label}' was never dispatched (dispatcher is idle)");
-            drew_idle = true;
-            app.frame(win.into());
-        } else {
-            assert!(Instant::now() < deadline, "timed out waiting for held request '{label}'");
-        }
-    }
-}
-
-pub(crate) fn open_view_ext<V: Render + 'static>(
-    w: f32,
-    h: f32,
-    scale_factor: f32,
-    text: folo_ui::TextBackend,
-    bind_input: bool,
-    fonts: bool,
-    build: impl FnOnce(&mut Window, &mut Context<V>) -> V,
-) -> (HeadlessApp, WindowHandle<V>) {
-    let sz = size(px(w), px(h));
-    let mut app = HeadlessApp::new(HeadlessOptions { size: sz, scale_factor, text });
-    let win = app.update(|cx| {
-        load_fonts(cx, fonts);
-        cx.set_global(Theme::new(Mode::Dark));
-        if bind_input {
-            crate::input::bind_keys(cx);
-        }
-        cx.open_window(win_opts(sz), |win, cx| cx.new(|cx| build(win, cx))).expect("open view window")
-    });
-    (app, win)
-}
-
-crate::impl_fns! {
+    pub(crate) fn wait_for_held(app: &mut HeadlessApp, win: WindowHandle<FoloApp>, held: &Held, draw: bool, label: &str,) => { let deadline = Instant::now() + sec(10); let (mut first, mut drew_idle) = (draw, false); while !held.is_held() { if draw && (first || app.wants_frame(win.into())) { (first, drew_idle) = (false, false); app.frame(win.into()); if held.is_held() { return; } }; if app.pump_progress(Duration::from_millis(5)) { drew_idle = false; continue; }; if held.is_held() { return; }; if app.dispatcher().is_idle() { assert!(draw && !drew_idle, "held request '{label}' was never dispatched (dispatcher is idle)"); drew_idle = true; app.frame(win.into()); } else { assert!(Instant::now() < deadline, "timed out waiting for held request '{label}'"); } } };
+    pub(crate) fn open_view_ext[V: Render + 'static](w: f32, h: f32, scale_factor: f32, text: folo_ui::TextBackend, bind_input: bool, fonts: bool, build: impl FnOnce(&mut Window, &mut Context<V>) -> V,) -> (HeadlessApp, WindowHandle<V>) => { let sz = size(px(w), px(h)); let mut app = HeadlessApp::new(HeadlessOptions { size: sz, scale_factor, text }); let win = app.update(|cx| { load_fonts(cx, fonts); cx.set_global(Theme::new(Mode::Dark)); if bind_input { crate::input::bind_keys(cx); } cx.open_window(win_opts(sz), |win, cx| cx.new(|cx| build(win, cx))).expect("open view window") }); (app, win) };
     pub(crate) fn open_view[V: Render + 'static](w: f32, h: f32, bind_input: bool, fonts: bool, build: impl FnOnce(&mut Window, &mut Context<V>) -> V,) -> (HeadlessApp, WindowHandle<V>) => open_view_ext(w, h, 1.0, folo_ui::TextBackend::default(), bind_input, fonts, build);
 }
 
@@ -592,37 +535,8 @@ impl AppHarness {
         fn settle_frames(&mut self, frames: usize) => for _ in 0..frames { self.frame(); self.app.run_until_idle(); };
     }
 
-    pub(super) fn sim(&mut self, ev: PlatformInput) {
-        self.app.simulate_input(self.window.into(), ev);
-        self.app.run_until_idle();
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn open_ext(
-        api: Arc<dyn Backend>,
-        w: f32,
-        h: f32,
-        s: f32,
-        mode: Mode,
-        keys: bool,
-        assets: bool,
-        fonts: bool,
-    ) -> Self {
-        let sz = size(px(w), px(h));
-        let opts = HeadlessOptions { size: sz, scale_factor: s, ..Default::default() };
-        let mut app =
-            if assets { HeadlessApp::new(opts).with_assets(crate::Assets) } else { HeadlessApp::new(opts) };
-        let window = app.update(|cx| {
-            load_fonts(cx, fonts);
-            cx.set_global(Theme::new(mode));
-            if keys {
-                super::bind_keys(cx);
-                crate::input::bind_keys(cx);
-            }
-            cx.open_window(win_opts(sz), |win, cx| cx.new(|cx| FoloApp::new(api, true, win, cx)))
-                .expect("open window")
-        });
-        let mut harness = Self { app, window };
-        harness.ensure_core();
-        harness
+    crate::impl_fns! {
+        pub(super) fn sim(&mut self, ev: PlatformInput) => { self.app.simulate_input(self.window.into(), ev); self.app.run_until_idle(); };
+        #[allow(clippy::too_many_arguments)] fn open_ext(api: Arc<dyn Backend>, w: f32, h: f32, s: f32, mode: Mode, keys: bool, assets: bool, fonts: bool,) -> Self => { let sz = size(px(w), px(h)); let opts = HeadlessOptions { size: sz, scale_factor: s, ..Default::default() }; let mut app = if assets { HeadlessApp::new(opts).with_assets(crate::Assets) } else { HeadlessApp::new(opts) }; let window = app.update(|cx| { load_fonts(cx, fonts); cx.set_global(Theme::new(mode)); if keys { super::bind_keys(cx); crate::input::bind_keys(cx); } cx.open_window(win_opts(sz), |win, cx| cx.new(|cx| FoloApp::new(api, true, win, cx))) .expect("open window") }); let mut harness = Self { app, window }; harness.ensure_core(); harness };
     }
 }

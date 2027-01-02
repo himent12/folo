@@ -42,19 +42,9 @@ pub(crate) struct WindowState {
     pub closed: bool,
 }
 
-pub(crate) struct WindowInner {
-    pub window: Rc<Window>,
-    pub state: RefCell<WindowState>,
-    pub callbacks: RefCell<WindowCallbacks>,
-    pub input_handler: RefCell<Option<Box<dyn PlatformInputHandler>>>,
-    surface: RefCell<Option<Surface>>,
-    pub offscreen: bool,
-    pub on_closed: Cell<Option<Box<dyn FnOnce()>>>,
-}
-
-struct Surface {
-    _context: softbuffer::Context<Rc<Window>>,
-    surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
+crate::pub_structs! {
+    pub(crate) struct WindowInner { pub window: Rc<Window>, pub state: RefCell<WindowState>, pub callbacks: RefCell<WindowCallbacks>, pub input_handler: RefCell<Option<Box<dyn PlatformInputHandler>>>, surface: RefCell<Option<Surface>>, pub offscreen: bool, pub on_closed: Cell<Option<Box<dyn FnOnce()>>>, }
+    struct Surface { _context: softbuffer::Context<Rc<Window>>, surface: softbuffer::Surface<Rc<Window>, Rc<Window>>, }
 }
 
 pub(crate) fn window_attributes(
@@ -112,32 +102,8 @@ crate::impl_fns! {
 }
 
 impl WindowInner {
-    pub fn new(window: Window, params: &WindowParams, offscreen: bool) -> Rc<Self> {
-        let window = Rc::new(window);
-        let scale_factor = window.scale_factor() as f32;
-        let inner = Rc::new(Self {
-            state: RefCell::new(WindowState {
-                scale_factor,
-                active: params.focus && !offscreen,
-                restore_bounds: params.bounds,
-                origin: params.bounds.origin,
-                frame_interval: Duration::from_micros(16_667),
-                full_present: true,
-                ..Default::default()
-            }),
-            window,
-            callbacks: RefCell::default(),
-            input_handler: RefCell::default(),
-            surface: RefCell::default(),
-            offscreen,
-            on_closed: Cell::default(),
-        });
-        inner.update_frame_interval();
-        inner.state.borrow_mut().origin = inner.outer_bounds().origin;
-        inner
-    }
-
     crate::impl_fns! {
+        pub fn new(window: Window, params: &WindowParams, offscreen: bool) -> Rc<Self> => { let window = Rc::new(window); let scale_factor = window.scale_factor() as f32; let inner = Rc::new(Self { state: RefCell::new(WindowState { scale_factor, active: params.focus && !offscreen, restore_bounds: params.bounds, origin: params.bounds.origin, frame_interval: Duration::from_micros(16_667), full_present: true, ..Default::default() }), window, callbacks: RefCell::default(), input_handler: RefCell::default(), surface: RefCell::default(), offscreen, on_closed: Cell::default(), }); inner.update_frame_interval(); inner.state.borrow_mut().origin = inner.outer_bounds().origin; inner };
         pub fn call_cb[C: ?Sized, R, F: FnOnce(&mut Box<C>) -> R](&self, slot: fn(&mut WindowCallbacks) -> &mut Option<Box<C>>, f: F) -> Option<R> => with_slot(&self.callbacks, slot, f);
         pub fn scale_factor(&self) -> f32 => self.state.borrow().scale_factor;
         pub fn content_size(&self) -> Size<Pixels> => { let (scale, inner) = (self.window.scale_factor() as f32, self.window.inner_size()); size(px(inner.width as f32 / scale), px(inner.height as f32 / scale)) };

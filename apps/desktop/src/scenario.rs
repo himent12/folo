@@ -11,14 +11,7 @@ use crate::theme::Mode;
 
 pub mod synth;
 
-pub struct Spec {
-    pub parts: Vec<String>,
-    pub mode: Option<Mode>,
-    pub live_step: u32,
-    pub fail: bool,
-    pub empty: bool,
-    pub cloud_runs: bool,
-}
+crate::pub_structs! { pub struct Spec { pub parts: Vec<String>, pub mode: Option<Mode>, pub live_step: u32, pub fail: bool, pub empty: bool, pub cloud_runs: bool, } }
 
 /// Every scenario `tools/shoot-all.ps1` captures, in review order.
 #[rustfmt::skip]
@@ -132,14 +125,10 @@ impl Spec {
             parts,
         }
     }
-    pub fn has(&self, p: &str) -> bool {
-        self.parts.iter().any(|x| x == p)
-    }
+    crate::impl_fns! { pub fn has(&self, p: &str) -> bool => self.parts.iter().any(|x| x == p); }
 }
 
-fn server_down() -> crate::api::ApiError {
-    crate::api::ApiError::new("server_unreachable", "Could not reach folo serve at 127.0.0.1:7878")
-}
+crate::impl_fns! { fn server_down() -> crate::api::ApiError => crate::api::ApiError::new("server_unreachable", "Could not reach folo serve at 127.0.0.1:7878"); }
 
 pub fn apply(app: &mut FoloApp, s: &Spec, window: &mut Window, cx: &mut Context<FoloApp>) {
     app.hold_loading = s.has("loading");
@@ -487,30 +476,8 @@ pub fn apply(app: &mut FoloApp, s: &Spec, window: &mut Window, cx: &mut Context<
 }
 
 // A large vocabulary with an off-diagonal error, a miss and false positives on every page.
-fn preload_many_classes(app: &mut FoloApp) {
-    let Route::Model(id) = &app.route else { return };
-    let (Ok(mut models), Ok(mut ev)) = (app.store.api.models(), app.store.api.model_eval(id)) else { return };
-    let Some(m) = models.iter_mut().find(|m| m.id == *id) else { return };
-    const N: usize = 80;
-    m.classes = (1..=N).map(|i| format!("Part {i:02}")).collect();
-    ev.per_class = ev.per_class.iter().cycle().take(N).cloned().collect();
-    ev.pr = ev.pr.iter().cycle().take(N).cloned().collect();
-    ev.confusion = vec![vec![0; N + 1]; N + 1];
-    for i in 0..N {
-        ev.per_class[i].class = i as u32;
-        ev.pr[i].class = i as u32;
-        ev.confusion[i][i] = 60 + (i % 15) as u32;
-        ev.confusion[i][(i + 2) % N] = 2 + (i % 7) as u32;
-        ev.confusion[i][N] = 5 + (i % 11) as u32;
-        ev.confusion[N][i] = 1 + (i % 5) as u32;
-    }
-    app.store.models = Load::Ready(models);
-    app.store.evals.insert(id.clone(), Load::Ready(std::sync::Arc::new(ev)));
-    app.cm_anchor = (72, 74);
-    app.cm_cell = Some(app.cm_anchor);
-}
-
 crate::impl_fns! {
+    fn preload_many_classes(app: &mut FoloApp) => { let Route::Model(id) = &app.route else { return }; let (Ok(mut models), Ok(mut ev)) = (app.store.api.models(), app.store.api.model_eval(id)) else { return }; let Some(m) = models.iter_mut().find(|m| m.id == *id) else { return }; const N: usize = 80; m.classes = (1..=N).map(|i| format!("Part {i:02}")).collect(); ev.per_class = ev.per_class.iter().cycle().take(N).cloned().collect(); ev.pr = ev.pr.iter().cycle().take(N).cloned().collect(); ev.confusion = vec![vec![0; N + 1]; N + 1]; for i in 0..N { ev.per_class[i].class = i as u32; ev.pr[i].class = i as u32; ev.confusion[i][i] = 60 + (i % 15) as u32; ev.confusion[i][(i + 2) % N] = 2 + (i % 7) as u32; ev.confusion[i][N] = 5 + (i % 11) as u32; ev.confusion[N][i] = 1 + (i % 5) as u32; } app.store.models = Load::Ready(models); app.store.evals.insert(id.clone(), Load::Ready(std::sync::Arc::new(ev))); app.cm_anchor = (72, 74); app.cm_cell = Some(app.cm_anchor); };
     fn preload_system(app: &mut FoloApp) => if let Ok(s) = app.store.api.system() { (app.store.features, app.store.capabilities, app.store.system) = (s.features, s.capabilities, Load::Ready(s.system)); };
 }
 
@@ -651,23 +618,8 @@ fn preload_world(app: &mut FoloApp, fail_last_frame: bool) {
         (envs.into(), datasets.into(), runs.into(), models.into());
 }
 
-fn preload_run_compare(app: &mut FoloApp) {
-    let api = app.store.api.clone();
-    let runs_res = api.runs();
-    if let Ok(runs) = &runs_res {
-        let ids = crate::screens::runs::compare_data::default_compare_runs(runs, None);
-        for id in &ids {
-            let spe = runs.iter().find(|r| &r.id == id).map_or(100, |r| r.steps_per_epoch);
-            app.store
-                .run_data
-                .insert(id.clone(), api.metrics(id).map(|m| crate::store::RunData::new(m, spe)).into());
-        }
-        (app.run_compare.ids, app.run_compare.seeded) = (ids, true);
-    }
-    (app.store.runs, app.store.models) = (runs_res.into(), api.models().into());
-}
-
 crate::impl_fns! {
+    fn preload_run_compare(app: &mut FoloApp) => { let api = app.store.api.clone(); let runs_res = api.runs(); if let Ok(runs) = &runs_res { let ids = crate::screens::runs::compare_data::default_compare_runs(runs, None); for id in &ids { let spe = runs.iter().find(|r| &r.id == id).map_or(100, |r| r.steps_per_epoch); app.store .run_data .insert(id.clone(), api.metrics(id).map(|m| crate::store::RunData::new(m, spe)).into()); } (app.run_compare.ids, app.run_compare.seeded) = (ids, true); } (app.store.runs, app.store.models) = (runs_res.into(), api.models().into()); };
     fn preload_cloud(app: &mut FoloApp) => { preload_system(app); let api = app.store.api.clone(); (app.store.runs, app.cloud.providers, app.cloud.connections, app.cloud.instances) = ( api.runs().into(), api.cloud_providers().into(), api.cloud_connections().into(), api.cloud_instances().into(), ); if let Route::Run(id) = &app.route { app.store.install_logs(id, api.logs(id)); } };
 }
 

@@ -41,58 +41,11 @@ impl StylePaint {
     }
 }
 
-/// Pushes a quad as GPUI's `Window::paint_quad` does (scaled, faded, clipped, culled if empty).
-#[allow(clippy::too_many_arguments)]
-pub fn paint_quad(
-    scene: &mut Scene,
-    cx: &StylePaint,
-    bounds: Bounds<Pixels>,
-    corner_radii: Corners<Pixels>,
-    background: Background,
-    border_widths: Edges<Pixels>,
-    border_color: Hsla,
-    border_style: BorderStyle,
-) {
-    let sf = cx.scale_factor;
-    let bounds = bounds.scale(sf);
-    let clip = cx.content_mask.scale(sf).bounds;
-    if bounds.intersect(&clip).is_empty() {
-        return;
-    }
-    scene.push_quad(Quad {
-        bounds,
-        clip,
-        background: background.opacity(cx.opacity),
-        border_color: border_color.opacity(cx.opacity),
-        corner_radii: corner_radii.scale(sf),
-        border_widths: border_widths.scale(sf),
-        border_style,
-    });
-}
-
-/// Pushes box shadows as GPUI's `Window::paint_shadows` does.
-pub fn paint_shadows(
-    scene: &mut Scene,
-    cx: &StylePaint,
-    bounds: Bounds<Pixels>,
-    corner_radii: Corners<Pixels>,
-    shadows: &[BoxShadow],
-) {
-    let sf = cx.scale_factor;
-    let clip = cx.content_mask.scale(sf).bounds;
-    for shadow in shadows {
-        let shadow_bounds = (bounds + shadow.offset).dilate(shadow.spread_radius).scale(sf);
-        if shadow_bounds.intersect(&clip).is_empty() {
-            continue;
-        }
-        scene.push_shadow(Shadow {
-            bounds: shadow_bounds,
-            clip,
-            corner_radii: corner_radii.scale(sf),
-            color: shadow.color.opacity(cx.opacity),
-            blur_radius: shadow.blur_radius.scale(sf),
-        });
-    }
+crate::impl_fns! {
+    /// Pushes a quad as GPUI's `Window::paint_quad` does (scaled, faded, clipped, culled if empty).
+    #[allow(clippy::too_many_arguments)] pub fn paint_quad(scene: &mut Scene, cx: &StylePaint, bounds: Bounds<Pixels>, corner_radii: Corners<Pixels>, background: Background, border_widths: Edges<Pixels>, border_color: Hsla, border_style: BorderStyle,) => { let sf = cx.scale_factor; let bounds = bounds.scale(sf); let clip = cx.content_mask.scale(sf).bounds; if bounds.intersect(&clip).is_empty() { return; } scene.push_quad(Quad { bounds, clip, background: background.opacity(cx.opacity), border_color: border_color.opacity(cx.opacity), corner_radii: corner_radii.scale(sf), border_widths: border_widths.scale(sf), border_style, }); };
+    /// Pushes box shadows as GPUI's `Window::paint_shadows` does.
+    pub fn paint_shadows(scene: &mut Scene, cx: &StylePaint, bounds: Bounds<Pixels>, corner_radii: Corners<Pixels>, shadows: &[BoxShadow],) => { let sf = cx.scale_factor; let clip = cx.content_mask.scale(sf).bounds; for shadow in shadows { let shadow_bounds = (bounds + shadow.offset).dilate(shadow.spread_radius).scale(sf); if shadow_bounds.intersect(&clip).is_empty() { continue; } scene.push_shadow(Shadow { bounds: shadow_bounds, clip, corner_radii: corner_radii.scale(sf), color: shadow.color.opacity(cx.opacity), blur_radius: shadow.blur_radius.scale(sf), }); } };
 }
 
 impl Style {
@@ -197,28 +150,9 @@ impl Style {
         }
     }
 
-    /// The content mask for this element's children (GPUI's `overflow_mask`).
-    pub fn overflow_mask(&self, bounds: Bounds<Pixels>, rem_size: Pixels) -> Option<ContentMask<Pixels>> {
-        let (x_vis, y_vis) = (self.overflow.x == Overflow::Visible, self.overflow.y == Overflow::Visible);
-        if x_vis && y_vis {
-            return None;
-        }
-        let (mut min, mut max) = (bounds.origin, bounds.bottom_right());
-        if self.border_color.is_some_and(|c| !c.is_transparent()) {
-            let b = self.border_widths.to_pixels(rem_size);
-            min += point(b.left, b.top);
-            max -= point(b.right, b.bottom);
-        }
-        let bounds = match (x_vis, y_vis) {
-            (true, false) => {
-                Bounds::from_corners(point(min.x, bounds.origin.y), point(max.x, bounds.bottom_right().y))
-            }
-            (false, true) => {
-                Bounds::from_corners(point(bounds.origin.x, min.y), point(bounds.bottom_right().x, max.y))
-            }
-            _ => Bounds::from_corners(min, max),
-        };
-        Some(ContentMask { bounds })
+    crate::impl_fns! {
+        /// The content mask for this element's children (GPUI's `overflow_mask`).
+        pub fn overflow_mask(&self, bounds: Bounds<Pixels>, rem_size: Pixels) -> Option<ContentMask<Pixels>> => { let (x_vis, y_vis) = (self.overflow.x == Overflow::Visible, self.overflow.y == Overflow::Visible); if x_vis && y_vis { return None; } let (mut min, mut max) = (bounds.origin, bounds.bottom_right()); if self.border_color.is_some_and(|c| !c.is_transparent()) { let b = self.border_widths.to_pixels(rem_size); min += point(b.left, b.top); max -= point(b.right, b.bottom); } let bounds = match (x_vis, y_vis) { (true, false) => { Bounds::from_corners(point(min.x, bounds.origin.y), point(max.x, bounds.bottom_right().y)) } (false, true) => { Bounds::from_corners(point(bounds.origin.x, min.y), point(bounds.bottom_right().x, max.y)) } _ => Bounds::from_corners(min, max), }; Some(ContentMask { bounds }) };
     }
 }
 

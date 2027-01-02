@@ -13,17 +13,7 @@ use crate::store::{Load, world_frame_image};
 
 pub(crate) const PAGE_SIZE: u64 = 40;
 
-#[derive(Default)]
-pub(crate) struct Inspector {
-    pub dataset: String,
-    pub offset: u64,
-    pub page: Load<WorldEpisodePage>,
-    pub selected: usize,
-    pub detail: Load<WorldEpisodeDetail>,
-    pub index: u32,
-    pub frame: Load<Arc<RenderImage>>,
-    sequence: u64,
-}
+crate::pub_structs! { #[derive(Default)] pub(crate) struct Inspector { pub dataset: String, pub offset: u64, pub page: Load<WorldEpisodePage>, pub selected: usize, pub detail: Load<WorldEpisodeDetail>, pub index: u32, pub frame: Load<Arc<RenderImage>>, sequence: u64, } }
 
 impl Inspector {
     crate::impl_fns! {
@@ -38,22 +28,7 @@ impl Inspector {
 impl FoloApp {
     crate::impl_fns! {
         pub(super) fn clear_world_episodes(&mut self, cx: &mut Cx<'_>) => self.world.inspector.reset(cx);
-    }
-
-    pub(crate) fn ensure_world_episodes(&mut self, dataset: &str, cx: &mut Cx<'_>) {
-        if !self.world_on() || self.hold_loading || self.world.tab != WorldTab::Datasets {
-            return;
-        }
-        let state = &self.world.inspector;
-        if state.dataset != dataset {
-            self.world_episode_page(0, cx);
-        } else if state.page.needs_fetch() {
-            self.world_episode_page(state.offset, cx);
-        } else if state.page.ready().is_some_and(|p| !p.episodes.is_empty()) && state.detail.needs_fetch() {
-            self.world_select_episode(state.selected, cx);
-        } else if state.detail.ready().is_some() && state.frame.needs_fetch() {
-            self.world_seek_frame(state.index, cx);
-        }
+        pub(crate) fn ensure_world_episodes(&mut self, dataset: &str, cx: &mut Cx<'_>) => { if !self.world_on() || self.hold_loading || self.world.tab != WorldTab::Datasets { return; } let state = &self.world.inspector; if state.dataset != dataset { self.world_episode_page(0, cx); } else if state.page.needs_fetch() { self.world_episode_page(state.offset, cx); } else if state.page.ready().is_some_and(|p| !p.episodes.is_empty()) && state.detail.needs_fetch() { self.world_select_episode(state.selected, cx); } else if state.detail.ready().is_some() && state.frame.needs_fetch() { self.world_seek_frame(state.index, cx); } };
     }
 
     pub(crate) fn world_episode_page(&mut self, offset: u64, cx: &mut Cx<'_>) {
@@ -86,72 +61,8 @@ impl FoloApp {
         cx.notify();
     }
 
-    pub(crate) fn world_select_episode(&mut self, index: usize, cx: &mut Cx<'_>) {
-        let state = &mut self.world.inspector;
-        let Some(ep) = state.page.ready().and_then(|p| p.episodes.get(index)) else { return };
-        let (dataset, id) = (state.dataset.clone(), ep.id.clone());
-        state.release(cx);
-        state.selected = index;
-        state.index = 0;
-        state.detail = Load::Loading;
-        state.sequence += 1;
-        let seq = state.sequence;
-        self.fetch_world(
-            cx,
-            move |api| {
-                let detail = api.world_episode(&dataset, &id)?;
-                if detail.dataset_id != dataset || detail.id != id || detail.frames == 0 {
-                    return Err(ApiError::new("bad_response", "The server returned an invalid episode."));
-                }
-                Ok(detail)
-            },
-            move |app, result, cx| {
-                if app.world.inspector.sequence != seq {
-                    return;
-                }
-                app.world.inspector.set_detail(result.into());
-                app.world_seek_frame(0, cx);
-            },
-        );
-        cx.notify();
-    }
-
-    pub(crate) fn world_seek_frame(&mut self, index: u32, cx: &mut Cx<'_>) {
-        let state = &mut self.world.inspector;
-        let Some(detail) = state.detail.ready() else { return };
-        let index = index.min(state.last());
-        if state.index == index && state.frame.ready().is_some() {
-            return;
-        }
-        state.index = index;
-        cx.notify();
-        if matches!(state.frame, Load::Loading) {
-            return;
-        }
-        let (dataset, id) = (detail.dataset_id.clone(), detail.id.clone());
-        state.release(cx);
-        state.frame = Load::Loading;
-        let seq = state.sequence;
-        self.fetch_world(
-            cx,
-            move |api| {
-                let raw = api.world_episode_frame(&dataset, &id, index)?;
-                world_frame_image(raw)
-                    .ok_or_else(|| ApiError::new("bad_response", "Could not decode the episode frame."))
-            },
-            move |app, result, cx| {
-                let state = &mut app.world.inspector;
-                if state.sequence != seq {
-                    return;
-                }
-                if index != state.index {
-                    state.frame = Load::Idle;
-                    let target = state.index;
-                    app.world_seek_frame(target, cx);
-                } else {
-                    state.frame = result.into();
-                }
-            },
-        );
+    crate::impl_fns! {
+        pub(crate) fn world_select_episode(&mut self, index: usize, cx: &mut Cx<'_>) => { let state = &mut self.world.inspector; let Some(ep) = state.page.ready().and_then(|p| p.episodes.get(index)) else { return }; let (dataset, id) = (state.dataset.clone(), ep.id.clone()); state.release(cx); state.selected = index; state.index = 0; state.detail = Load::Loading; state.sequence += 1; let seq = state.sequence; self.fetch_world( cx, move |api| { let detail = api.world_episode(&dataset, &id)?; if detail.dataset_id != dataset || detail.id != id || detail.frames == 0 { return Err(ApiError::new("bad_response", "The server returned an invalid episode.")); } Ok(detail) }, move |app, result, cx| { if app.world.inspector.sequence != seq { return; } app.world.inspector.set_detail(result.into()); app.world_seek_frame(0, cx); }, ); cx.notify(); };
+        pub(crate) fn world_seek_frame(&mut self, index: u32, cx: &mut Cx<'_>) => { let state = &mut self.world.inspector; let Some(detail) = state.detail.ready() else { return }; let index = index.min(state.last()); if state.index == index && state.frame.ready().is_some() { return; } state.index = index; cx.notify(); if matches!(state.frame, Load::Loading) { return; } let (dataset, id) = (detail.dataset_id.clone(), detail.id.clone()); state.release(cx); state.frame = Load::Loading; let seq = state.sequence; self.fetch_world( cx, move |api| { let raw = api.world_episode_frame(&dataset, &id, index)?; world_frame_image(raw) .ok_or_else(|| ApiError::new("bad_response", "Could not decode the episode frame.")) }, move |app, result, cx| { let state = &mut app.world.inspector; if state.sequence != seq { return; }; if index != state.index { state.frame = Load::Idle; let target = state.index; app.world_seek_frame(target, cx); } else { state.frame = result.into(); } }, ); };
     }
 }

@@ -10,35 +10,9 @@ use crate::cloud::PhaseState;
 /// Default automatic preemption retry budget in `folo-server` (`MAX_PREEMPTION_RETRIES = 3`, `docs/CLOUD.md`).
 pub const DEFAULT_MAX_PREEMPTION_RETRIES: u32 = 3;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum SpotRecoveryState {
-    Recovering,
-    Recovered,
-    RecoveryFailed,
-    Exhausted,
-    NoCheckpoint,
-    StoppedDuringRecovery,
-    Disabled,
-    Loading,
-    Unavailable,
-    Armed,
-    WaitingForCheckpoint,
-    NotUsed,
-    #[default]
-    Unsupported,
-}
+crate::pub_enums! { #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)] pub enum SpotRecoveryState { Recovering, Recovered, RecoveryFailed, Exhausted, NoCheckpoint, StoppedDuringRecovery, Disabled, Loading, Unavailable, Armed, WaitingForCheckpoint, NotUsed, #[default] Unsupported, } }
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct SpotRecoveryStatus {
-    pub state: SpotRecoveryState,
-    pub retries: u32,
-    pub max_retries: u32,
-    pub replaced_instances: u32,
-    pub resume_epoch: Option<u32>,
-    pub backoff_s: Option<f32>,
-    pub reason: Option<String>,
-    pub server_restarted_during_recovery: bool,
-}
+crate::pub_structs! { #[derive(Clone, Debug, Default, PartialEq)] pub struct SpotRecoveryStatus { pub state: SpotRecoveryState, pub retries: u32, pub max_retries: u32, pub replaced_instances: u32, pub resume_epoch: Option<u32>, pub backoff_s: Option<f32>, pub reason: Option<String>, pub server_restarted_during_recovery: bool, } }
 
 crate::impl_fns! {
     fn plural_s(n: u32) -> &'static str => if n == 1 { "" } else { "s" };
@@ -49,28 +23,7 @@ crate::impl_fns! {
 }
 
 impl SpotRecoveryStatus {
-    pub fn fact_value(&self) -> String {
-        use SpotRecoveryState as S;
-        let (u, m) = (self.retries.max(1), self.max_retries);
-        match self.state {
-            S::Recovering => self.resume_epoch.map_or_else(
-                || format!("Recovering · {u}/{m}"),
-                |ep| format!("Recovering · {u}/{m} (ep {ep})"),
-            ),
-            S::Recovered => format!("Recovered · {u}/{m} used"),
-            S::RecoveryFailed => format!("Recovery failed · {u}/{m}"),
-            S::Exhausted => format!("Exhausted · {}/{m}", self.retries.max(m)),
-            S::NoCheckpoint => "No checkpoint yet".into(),
-            S::StoppedDuringRecovery => format!("Stopped · {u}/{m}"),
-            S::Disabled => "Off".into(),
-            S::Loading => "Checking…".into(),
-            S::Unavailable => "Unavailable".into(),
-            S::Armed => format!("Armed · 0/{m} used"),
-            S::WaitingForCheckpoint => format!("Waiting for ckpt · 0/{m}"),
-            S::NotUsed => format!("0/{m} used"),
-            S::Unsupported => "Not applicable".into(),
-        }
-    }
+    crate::impl_fns! { pub fn fact_value(&self) -> String => { use SpotRecoveryState as S; let (u, m) = (self.retries.max(1), self.max_retries); match self.state { S::Recovering => self.resume_epoch.map_or_else( || format!("Recovering · {u}/{m}"), |ep| format!("Recovering · {u}/{m} (ep {ep})"), ), S::Recovered => format!("Recovered · {u}/{m} used"), S::RecoveryFailed => format!("Recovery failed · {u}/{m}"), S::Exhausted => format!("Exhausted · {}/{m}", self.retries.max(m)), S::NoCheckpoint => "No checkpoint yet".into(), S::StoppedDuringRecovery => format!("Stopped · {u}/{m}"), S::Disabled => "Off".into(), S::Loading => "Checking…".into(), S::Unavailable => "Unavailable".into(), S::Armed => format!("Armed · 0/{m} used"), S::WaitingForCheckpoint => format!("Waiting for ckpt · 0/{m}"), S::NotUsed => format!("0/{m} used"), S::Unsupported => "Not applicable".into(), } }; }
 
     pub fn fact_tooltip(&self) -> String {
         use SpotRecoveryState as S;
@@ -96,23 +49,7 @@ impl SpotRecoveryStatus {
         }
     }
 
-    pub fn header_badge(&self) -> Option<(&'static str, String, Tone)> {
-        use SpotRecoveryState as S;
-        let (u, m) = (self.retries.max(1), self.max_retries);
-        match self.state {
-            S::Recovering => Some(("icons/refresh-cw.svg", format!("Auto-resuming {u}/{m}"), Tone::Warning)),
-            S::Recovered => Some(("icons/refresh-cw.svg", "Spot recovered".into(), Tone::Info)),
-            S::RecoveryFailed => {
-                Some(("icons/triangle-alert.svg", format!("Spot recovery failed ({u}/{m})"), Tone::Danger))
-            }
-            S::Exhausted => Some((
-                "icons/triangle-alert.svg",
-                format!("Spot retries exhausted ({}/{m})", self.retries.max(m)),
-                Tone::Danger,
-            )),
-            _ => None,
-        }
-    }
+    crate::impl_fns! { pub fn header_badge(&self) -> Option<(&'static str, String, Tone)> => { use SpotRecoveryState as S; let (u, m) = (self.retries.max(1), self.max_retries); match self.state { S::Recovering => Some(("icons/refresh-cw.svg", format!("Auto-resuming {u}/{m}"), Tone::Warning)), S::Recovered => Some(("icons/refresh-cw.svg", "Spot recovered".into(), Tone::Info)), S::RecoveryFailed => { Some(("icons/triangle-alert.svg", format!("Spot recovery failed ({u}/{m})"), Tone::Danger)) } S::Exhausted => Some(( "icons/triangle-alert.svg", format!("Spot retries exhausted ({}/{m})", self.retries.max(m)), Tone::Danger, )), _ => None, } }; }
 
     pub fn banner(&self) -> Option<(&'static str, String, Tone)> {
         use SpotRecoveryState as S;
@@ -186,28 +123,10 @@ impl SpotRecoveryStatus {
         })
     }
 
-    pub fn failure_hint(&self) -> Option<String> {
-        match self.state {
-            SpotRecoveryState::RecoveryFailed => Some("Replacement instance provisioning or startup failed during automatic spot recovery. Synced weights stay on disk — click Resume to try again.".into()),
-            SpotRecoveryState::Exhausted => Some(format!("Automatic spot recovery exhausted its {}-retry budget. Synced weights stay on disk — click Resume to launch a fresh instance from the last checkpoint.", self.max_retries)),
-            SpotRecoveryState::NoCheckpoint => Some("The spot instance was lost without a resumable synced checkpoint. Use New run from this config to start again, or pick an on-demand offer.".into()),
-            _ => None,
-        }
-    }
+    crate::impl_fns! { pub fn failure_hint(&self) -> Option<String> => match self.state { SpotRecoveryState::RecoveryFailed => Some("Replacement instance provisioning or startup failed during automatic spot recovery. Synced weights stay on disk — click Resume to try again.".into()), SpotRecoveryState::Exhausted => Some(format!("Automatic spot recovery exhausted its {}-retry budget. Synced weights stay on disk — click Resume to launch a fresh instance from the last checkpoint.", self.max_retries)), SpotRecoveryState::NoCheckpoint => Some("The spot instance was lost without a resumable synced checkpoint. Use New run from this config to start again, or pick an on-demand offer.".into()), _ => None, }; }
 }
 
-#[derive(Default)]
-struct ParsedPreemptLog {
-    attempt: Option<u32>,
-    max_retries: Option<u32>,
-    resume_epoch: Option<u32>,
-    backoff_s: Option<f32>,
-    reason: Option<String>,
-    restarted_during_recovery: bool,
-    confirmed_resumed_after_preempt: bool,
-    stopped_during_recovery_log: bool,
-    manual_resume_t: Option<String>,
-}
+crate::pub_structs! { #[derive(Default)] struct ParsedPreemptLog { attempt: Option<u32>, max_retries: Option<u32>, resume_epoch: Option<u32>, backoff_s: Option<f32>, reason: Option<String>, restarted_during_recovery: bool, confirmed_resumed_after_preempt: bool, stopped_during_recovery_log: bool, manual_resume_t: Option<String>, } }
 
 const PREEMPT_SPLIT: &str = "); auto-resuming from synced checkpoint";
 
@@ -378,42 +297,7 @@ pub fn spot_recovery_status(
 }
 
 impl FoloApp {
-    pub(super) fn run_spot_recovery(&self, r: &Run, c: &RunCloud) -> SpotRecoveryStatus {
-        let provisions = self
-            .cloud
-            .providers
-            .ready()
-            .and_then(|ps| ps.iter().find(|p| p.id == c.provider))
-            .map_or(c.provider != "remote", |p| p.provisions);
-        let logs = self.store.logs.get(&r.id).and_then(|l| l.ready()).map(|h| h.lines.as_slice());
-        let supported = provisions && self.store.features.iter().any(|f| f == crate::cloud::SPOT_RESUME);
-        let detail = supported.then(|| self.cloud.preemption.ready().copied().flatten()).flatten();
-        let mut status = spot_recovery_status(
-            r,
-            c,
-            provisions,
-            logs,
-            self.cloud.instances.ready().map(Vec::as_slice),
-            detail,
-        );
-        if detail.is_none()
-            && matches!(
-                status.state,
-                SpotRecoveryState::Armed
-                    | SpotRecoveryState::WaitingForCheckpoint
-                    | SpotRecoveryState::NotUsed
-            )
-        {
-            status.state = if !supported {
-                SpotRecoveryState::Unsupported
-            } else if self.cloud.preemption.is_loading() {
-                SpotRecoveryState::Loading
-            } else {
-                SpotRecoveryState::Unavailable
-            };
-        }
-        status
-    }
+    crate::impl_fns! { pub(super) fn run_spot_recovery(&self, r: &Run, c: &RunCloud) -> SpotRecoveryStatus => { let provisions = self .cloud .providers .ready() .and_then(|ps| ps.iter().find(|p| p.id == c.provider)) .map_or(c.provider != "remote", |p| p.provisions); let logs = self.store.logs.get(&r.id).and_then(|l| l.ready()).map(|h| h.lines.as_slice()); let supported = provisions && self.store.features.iter().any(|f| f == crate::cloud::SPOT_RESUME); let detail = supported.then(|| self.cloud.preemption.ready().copied().flatten()).flatten(); let mut status = spot_recovery_status( r, c, provisions, logs, self.cloud.instances.ready().map(Vec::as_slice), detail, ); if detail.is_none() && matches!( status.state, SpotRecoveryState::Armed | SpotRecoveryState::WaitingForCheckpoint | SpotRecoveryState::NotUsed ) { status.state = if !supported { SpotRecoveryState::Unsupported } else if self.cloud.preemption.is_loading() { SpotRecoveryState::Loading } else { SpotRecoveryState::Unavailable }; } status }; }
 
     pub(super) fn cloud_run_panel(
         &self,

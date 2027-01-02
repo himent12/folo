@@ -153,15 +153,9 @@ impl LayoutStyle {
         );
     }
 
-    /// Precomputed style hash for [`Self::DEFAULT`].
-    #[inline]
-    pub(crate) fn default_style_hash() -> u64 {
-        static HASH: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
-            let mut h = FxHasher::default();
-            LayoutStyle::DEFAULT.hash_into(&mut h);
-            h.finish()
-        });
-        *HASH
+    crate::impl_fns! {
+        /// Precomputed style hash for [`Self::DEFAULT`].
+        #[inline] pub(crate) fn default_style_hash() -> u64 => { static HASH: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| { let mut h = FxHasher::default(); LayoutStyle::DEFAULT.hash_into(&mut h); h.finish() }); *HASH };
     }
 
     /// Precomputed [`FxHasher`] seeded with [`Self::DEFAULT`], matching `DEFAULT.hash_into(&mut h)`.

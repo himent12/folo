@@ -11,11 +11,9 @@ use crate::text::{fx_hash::FxHasher, runs_after_truncation};
 use crate::window::TextMeasure;
 use crate::*;
 
-/// Text with explicit runs (fonts, colours, underlines per byte range).
-pub struct StyledText {
-    pub(crate) text: SharedString,
-    pub(crate) runs: Option<Vec<TextRun>>,
-    pub(crate) layout: TextLayout,
+crate::pub_structs! {
+    /// Text with explicit runs (fonts, colours, underlines per byte range).
+    pub struct StyledText { pub(crate) text: SharedString, pub(crate) runs: Option<Vec<TextRun>>, pub(crate) layout: TextLayout, }
 }
 
 impl StyledText {
@@ -29,26 +27,16 @@ impl StyledText {
     }
 }
 
-/// Frame state kept for plain text elements (`&'static str`, `SharedString`) without heap indirection.
-#[derive(Clone, Copy)]
-pub struct PlainTextState {
-    layout_id: LayoutId,
-    bounds: Option<Bounds<Pixels>>,
+crate::pub_structs! {
+    /// Frame state kept for plain text elements (`&'static str`, `SharedString`) without heap indirection.
+    #[derive(Clone, Copy)] pub struct PlainTextState { layout_id: LayoutId, bounds: Option<Bounds<Pixels>>, }
 }
 
 /// The shaped, wrapped lines of a text element this frame, shared between its phases.
 #[derive(Clone, Default)]
 pub struct TextLayout(pub(crate) Rc<RefCell<Option<TextLayoutInner>>>);
 
-#[derive(Clone)]
-pub(crate) struct TextLayoutInner {
-    pub(crate) lines: SmallVec<[WrappedLine; 1]>,
-    pub(crate) line_height: Pixels,
-    pub(crate) wrap_width: Option<Pixels>,
-    pub(crate) truncate_width: Option<Pixels>,
-    pub(crate) size: Option<Size<Pixels>>,
-    pub(crate) bounds: Option<Bounds<Pixels>>,
-}
+crate::pub_structs! { #[derive(Clone)] pub(crate) struct TextLayoutInner { pub(crate) lines: SmallVec<[WrappedLine; 1]>, pub(crate) line_height: Pixels, pub(crate) wrap_width: Option<Pixels>, pub(crate) truncate_width: Option<Pixels>, pub(crate) size: Option<Size<Pixels>>, pub(crate) bounds: Option<Bounds<Pixels>>, } }
 
 impl TextLayout {
     crate::impl_fns! {
@@ -59,50 +47,11 @@ impl TextLayout {
         pub fn line_height(&self) -> Option<Pixels> => self.0.borrow().as_ref().map(|s| s.line_height);
         /// How many visual lines the text wrapped into (0 before it is measured).
         pub fn line_count(&self) -> usize => self.0.borrow().as_ref().map_or(0, |s| s.lines.iter().map(|l| l.wrap_boundaries().len() + 1).sum());
-    }
-
-    fn paint(&self, text: &str, window: &mut Window, cx: &mut App) {
-        let state = self.0.borrow();
-        let state = state.as_ref().unwrap_or_else(|| panic!("text {text:?} was not measured"));
-        let bounds = state.bounds.unwrap_or_else(|| panic!("text {text:?} was not prepainted"));
-        paint_text_lines(state, bounds, window, cx);
+        fn paint(&self, text: &str, window: &mut Window, cx: &mut App) => { let state = self.0.borrow(); let state = state.as_ref().unwrap_or_else(|| panic!("text {text:?} was not measured")); let bounds = state.bounds.unwrap_or_else(|| panic!("text {text:?} was not prepainted")); paint_text_lines(state, bounds, window, cx); };
     }
 }
 
-pub(crate) fn text_measure_hash(
-    text: &SharedString,
-    font_size: Pixels,
-    line_height: Pixels,
-    runs: Option<&[TextRun]>,
-    style: &TextStyle,
-) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = FxHasher::default();
-    text.as_str().hash(&mut h);
-    h.write_u32(font_size.0.to_bits());
-    h.write_u32(line_height.0.to_bits());
-    let style_font = style.font_key_ref();
-    match runs {
-        Some(runs) => {
-            for run in runs {
-                h.write_usize(run.len);
-                run.font.as_key_ref().hash(&mut h);
-            }
-        }
-        None => {
-            h.write_usize(text.len());
-            style_font.hash(&mut h);
-        }
-    }
-    style_font.hash(&mut h);
-    (style.white_space == WhiteSpace::Normal).hash(&mut h);
-    match &style.text_overflow {
-        Some(TextOverflow::Truncate(suffix)) => suffix.as_str().hash(&mut h),
-        None => h.write_u8(0),
-    }
-    style.line_clamp.hash(&mut h);
-    h.finish()
-}
+crate::impl_fns! { pub(crate) fn text_measure_hash(text: &SharedString, font_size: Pixels, line_height: Pixels, runs: Option<&[TextRun]>, style: &TextStyle,) -> u64 => { use std::hash::{Hash, Hasher}; let mut h = FxHasher::default(); text.as_str().hash(&mut h); h.write_u32(font_size.0.to_bits()); h.write_u32(line_height.0.to_bits()); let style_font = style.font_key_ref(); match runs { Some(runs) => { for run in runs { h.write_usize(run.len); run.font.as_key_ref().hash(&mut h); } } None => { h.write_usize(text.len()); style_font.hash(&mut h); } } style_font.hash(&mut h); (style.white_space == WhiteSpace::Normal).hash(&mut h); match &style.text_overflow { Some(TextOverflow::Truncate(suffix)) => suffix.as_str().hash(&mut h), None => h.write_u8(0), } style.line_clamp.hash(&mut h); h.finish() }; }
 
 pub(crate) fn measure_text_node(
     tm: &mut TextMeasure,
@@ -198,27 +147,7 @@ pub(crate) fn measure_text_node(
     size
 }
 
-pub(crate) fn paint_text_lines(
-    state: &TextLayoutInner,
-    bounds: Bounds<Pixels>,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let line_height = state.line_height;
-    let align = window.text_style_ref().map_or(TextAlign::default(), |s| s.text_align);
-    let mut origin = bounds.origin;
-    for line in &state.lines {
-        if line.decoration_runs().iter().any(|r| r.background_color.is_some())
-            && let Err(e) = line.paint_background(origin, line_height, align, Some(bounds), window, cx)
-        {
-            eprintln!("folo-ui: painting text background failed: {e:#}");
-        }
-        if let Err(e) = line.paint(origin, line_height, align, Some(bounds), window, cx) {
-            eprintln!("folo-ui: painting text failed: {e:#}");
-        }
-        origin.y += line.size(line_height).height;
-    }
-}
+crate::impl_fns! { pub(crate) fn paint_text_lines(state: &TextLayoutInner, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App,) => { let line_height = state.line_height; let align = window.text_style_ref().map_or(TextAlign::default(), |s| s.text_align); let mut origin = bounds.origin; for line in &state.lines { if line.decoration_runs().iter().any(|r| r.background_color.is_some()) && let Err(e) = line.paint_background(origin, line_height, align, Some(bounds), window, cx) { eprintln!("folo-ui: painting text background failed: {e:#}"); }; if let Err(e) = line.paint(origin, line_height, align, Some(bounds), window, cx) { eprintln!("folo-ui: painting text failed: {e:#}"); } origin.y += line.size(line_height).height; } }; }
 
 macro_rules! impl_plain_text {
     ($($ty:ty => |$this:ident| $to_shared:expr, $into_shared:expr);+ $(;)?) => {$(

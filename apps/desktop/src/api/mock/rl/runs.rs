@@ -290,26 +290,8 @@ impl MockRl {
         }
     }
 
-    pub(in crate::api::mock) fn stop_run(&self, id: &str, now: i64) -> ApiResult<RlRun> {
-        let mut g = self.inner.lock().unwrap();
-        let entry = g.run_entry_mut(id)?;
-        ensure!(
-            !entry.run.status.is_terminal(),
-            err("run_not_active", format!("RL run '{id}' is not active"))
-        );
-        entry.stop_flag.store(true, Ordering::Relaxed);
-        (entry.run.status, entry.run.phase, entry.run.phase_detail, entry.run.finished) = (
-            RlRunStatus::Stopped,
-            RlRunPhase::Stopped,
-            Some("Stopped on request".into()),
-            Some(time::format(now)),
-        );
-        entry.subscribers.retain(|tx| tx.send(RlEvent::Stopped).is_ok());
-        entry.subscribers.clear();
-        Ok(entry.run.clone())
-    }
-
     crate::impl_fns! {
+        pub(in crate::api::mock) fn stop_run(&self, id: &str, now: i64) -> ApiResult<RlRun> => { let mut g = self.inner.lock().unwrap(); let entry = g.run_entry_mut(id)?; ensure!( !entry.run.status.is_terminal(), err("run_not_active", format!("RL run '{id}' is not active")) ); entry.stop_flag.store(true, Ordering::Relaxed); (entry.run.status, entry.run.phase, entry.run.phase_detail, entry.run.finished) = ( RlRunStatus::Stopped, RlRunPhase::Stopped, Some("Stopped on request".into()), Some(time::format(now)), ); entry.subscribers.retain(|tx| tx.send(RlEvent::Stopped).is_ok()); entry.subscribers.clear(); Ok(entry.run.clone()) };
         pub(in crate::api::mock) fn delete_run(&self, id: &str) -> ApiResult<()> => { let mut g = self.inner.lock().unwrap(); let pos = g .runs .iter() .position(|r| r.run.id == id) .ok_or_else(|| err("run_not_found", format!("No RL run '{id}'")))?; ensure!( g.runs[pos].run.status.is_terminal(), err("run_active", format!("RL run '{id}' is still active")) ); g.runs.remove(pos); Ok(()) };
     }
 

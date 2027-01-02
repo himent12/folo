@@ -19,14 +19,7 @@ struct JobPtr(*const Job);
 // SAFETY: the pointee is `Sync`, and `Pool::run` keeps it alive until every worker finishes.
 unsafe impl Send for JobPtr {}
 
-#[derive(Default)]
-struct PoolState {
-    generation: u64,
-    job: Option<JobPtr>,
-    active: usize,
-    panic: Option<Box<dyn std::any::Any + Send>>,
-    shutdown: bool,
-}
+crate::pub_structs! { #[derive(Default)] struct PoolState { generation: u64, job: Option<JobPtr>, active: usize, panic: Option<Box<dyn std::any::Any + Send>>, shutdown: bool, } }
 
 crate::impl_fns! {
     fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> => m.lock().unwrap_or_else(|e| e.into_inner());
@@ -35,17 +28,10 @@ crate::impl_fns! {
     fn reset_zero(v: &mut Vec<u32>, n: usize) => { v.clear(); v.resize(n, 0); };
 }
 
-#[derive(Default)]
-struct Shared {
-    state: Mutex<PoolState>,
-    start: Condvar,
-    done: Condvar,
-}
-
-/// Fixed set of parked worker threads running one job at a time.
-pub(crate) struct Pool {
-    shared: Arc<Shared>,
-    workers: Vec<JoinHandle<()>>,
+crate::pub_structs! {
+    #[derive(Default)] struct Shared { state: Mutex<PoolState>, start: Condvar, done: Condvar, }
+    /// Fixed set of parked worker threads running one job at a time.
+    pub(crate) struct Pool { shared: Arc<Shared>, workers: Vec<JoinHandle<()>>, }
 }
 
 impl Pool {
@@ -158,20 +144,7 @@ unsafe fn scatter_items(list: *mut u32, base: usize, cursor: &mut [u32], items: 
     }
 }
 
-#[derive(Default)]
-pub(crate) struct Tiles {
-    pub cols: i32,
-    pub rows: i32,
-    width: i32,
-    height: i32,
-    hashes: Vec<Option<u64>>,
-    offsets: Vec<u32>,
-    cursor: Vec<u32>,
-    counts: Vec<u32>,
-    list: Vec<u32>,
-    start: Vec<u32>,
-    occluded: Vec<bool>,
-}
+crate::pub_structs! { #[derive(Default)] pub(crate) struct Tiles { pub cols: i32, pub rows: i32, width: i32, height: i32, hashes: Vec<Option<u64>>, offsets: Vec<u32>, cursor: Vec<u32>, counts: Vec<u32>, list: Vec<u32>, start: Vec<u32>, occluded: Vec<bool>, } }
 
 impl Tiles {
     crate::impl_fns! {
@@ -345,45 +318,8 @@ impl Tiles {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn diff_tile(
-    t: usize,
-    cols: i32,
-    width: i32,
-    height: i32,
-    offsets: &[u32],
-    list: &[u32],
-    items: &[Item],
-    salt: u64,
-    hash: &mut Option<u64>,
-    start: &mut u32,
-    occ: &mut bool,
-) -> bool {
-    let rect = tile_rect(t, cols, width, height);
-    let (b, e) = (offsets[t] as usize, offsets[t + 1] as usize);
-    let (mut s, mut covered) = (b, false);
-    for k in (b..e).rev() {
-        if items[list[k] as usize].opaque.contains(&rect) {
-            (s, covered) = (k, true);
-            break;
-        }
-    }
-    let mut h = mix(salt, covered as u64);
-    for &i in &list[s..e] {
-        h = mix(h, items[i as usize].sig);
-    }
-    let h = finish(h);
-    *start = s as u32;
-    *occ = covered;
-    let changed = *hash != Some(h);
-    if changed {
-        *hash = Some(h);
-    }
-    changed
-}
-
 crate::impl_fns! {
+    #[allow(clippy::too_many_arguments)] #[inline] fn diff_tile(t: usize, cols: i32, width: i32, height: i32, offsets: &[u32], list: &[u32], items: &[Item], salt: u64, hash: &mut Option<u64>, start: &mut u32, occ: &mut bool,) -> bool => { let rect = tile_rect(t, cols, width, height); let (b, e) = (offsets[t] as usize, offsets[t + 1] as usize); let (mut s, mut covered) = (b, false); for k in (b..e).rev() { if items[list[k] as usize].opaque.contains(&rect) { (s, covered) = (k, true); break; } } let mut h = mix(salt, covered as u64); for &i in &list[s..e] { h = mix(h, items[i as usize].sig); } let h = finish(h); *start = s as u32; *occ = covered; let changed = *hash != Some(h); if changed { *hash = Some(h); } changed };
     fn fitting_items(items: &[Item], limit: u64) -> usize => { let mut total = 0u64; for (i, it) in items.iter().enumerate() { let [x0, y0, x1, y1] = it.tiles.map(u64::from); total += x1.saturating_sub(x0) * y1.saturating_sub(y0); if total > limit { return i; } } items.len() };
 }
 
@@ -443,9 +379,7 @@ mod tests {
         let mut t = Tiles::default();
         t.resize(64 * 3, 64 * 2);
         let items = [item([0, 0, 3, 2]), item([0, 0, 0, 0]), item([0, 0, 3, 2]), item([0, 0, 3, 2])];
-        fn slice(t: &Tiles, k: usize) -> &[u32] {
-            &t.list[t.offsets[k] as usize..t.offsets[k + 1] as usize]
-        }
+        crate::impl_fns! { fn slice(t: &Tiles, k: usize) -> &[u32] => &t.list[t.offsets[k] as usize..t.offsets[k + 1] as usize]; }
         for parts in [1, 2, 4] {
             assert_eq!(t.bin_within(&items, parts, None, 15), 3);
             assert!(t.offsets[t.len()] == 12 && (0..t.len()).all(|k| slice(&t, k) == [0, 2]));

@@ -10,12 +10,7 @@ use crate::app::{Action, PaletteRow, PaletteTarget};
 
 use super::{fill_layer, overlay_panel};
 
-enum Target {
-    Command(Action),
-    Navigate(Route),
-    StopRun(String),
-    Theme(String),
-}
+crate::pub_enums! { enum Target { Command(Action), Navigate(Route), StopRun(String), Theme(String), } }
 
 impl Target {
     // Build navigation and entity callbacks only for the rows that made the result list.
@@ -25,14 +20,9 @@ impl Target {
     }
 }
 
-/// One selectable command or destination in the command palette.
-pub struct PaletteItem {
-    pub group: &'static str,
-    pub icon: &'static str,
-    pub title: String,
-    pub detail: String,
-    pub keys: &'static [&'static str],
-    target: Target,
+crate::pub_structs! {
+    /// One selectable command or destination in the command palette.
+    pub struct PaletteItem { pub group: &'static str, pub icon: &'static str, pub title: String, pub detail: String, pub keys: &'static [&'static str], target: Target, }
 }
 
 impl PaletteItem {
@@ -385,10 +375,7 @@ impl FoloApp {
         rank(query, items)
     }
 
-    fn filtered_palette(&self, shown: crate::theme::ThemeId) -> Vec<PaletteItem> {
-        let q = self.palette.as_ref().map_or("", |p| p.query.trim());
-        self.palette_items(shown, q)
-    }
+    crate::impl_fns! { fn filtered_palette(&self, shown: crate::theme::ThemeId) -> Vec<PaletteItem> => { let q = self.palette.as_ref().map_or("", |p| p.query.trim()); self.palette_items(shown, q) }; }
 
     pub(super) fn palette_view(&mut self, window: &mut Window, cx: &mut Cx<'_>) -> El {
         self.ensure_benches(cx);
@@ -612,9 +599,7 @@ mod tests {
     use crate::store::Load;
     use crate::theme::{Mode, ModePref};
 
-    fn item(group: &'static str, title: &str) -> PaletteItem {
-        PaletteItem::new(group, "", title, "", &[], Target::Command(act(|_, _, _| {})))
-    }
+    crate::impl_fns! { fn item(group: &'static str, title: &str) -> PaletteItem => PaletteItem::new(group, "", title, "", &[], Target::Command(act(|_, _, _| {}))); }
 
     #[test]
     fn fuzzy_rank_multibyte_cutoff_and_group_ordering() {
@@ -743,25 +728,7 @@ mod tests {
         h.check_eq(|t| t.route.clone(), Route::Bench(first_bench_id));
     }
 
-    fn open_same_name_runs(n: usize) -> (AppHarness, Vec<crate::api::Run>) {
-        let mut h = AppHarness::keys_on(960., 620., Mode::Dark, Route::Settings);
-        h.settle();
-        let orig = h.upd(|app| {
-            let mut runs = app.store.api.runs().unwrap();
-            runs.retain(|r| r.status != RunStatus::Running);
-            runs.truncate(n);
-            for run in &mut runs {
-                run.name = "evening-orchard".into();
-            }
-            let orig = runs.clone();
-            app.store.runs = Load::Ready(runs);
-            orig
-        });
-        h.press_settle("ctrl-k");
-        h.set_input(|app| app.pal().input.clone(), "evening-orchard");
-        h.settle();
-        (h, orig)
-    }
+    crate::impl_fns! { fn open_same_name_runs(n: usize) -> (AppHarness, Vec<crate::api::Run>) => { let mut h = AppHarness::keys_on(960., 620., Mode::Dark, Route::Settings); h.settle(); let orig = h.upd(|app| { let mut runs = app.store.api.runs().unwrap(); runs.retain(|r| r.status != RunStatus::Running); runs.truncate(n); for run in &mut runs { run.name = "evening-orchard".into(); } let orig = runs.clone(); app.store.runs = Load::Ready(runs); orig }); h.press_settle("ctrl-k"); h.set_input(|app| app.pal().input.clone(), "evening-orchard"); h.settle(); (h, orig) }; }
 
     #[test]
     fn palette_selection_tracking_reordering_clamping_and_browse_limit_search() {

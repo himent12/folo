@@ -24,45 +24,13 @@ pub const MAX_BOXES_PER_RECORD: usize = 1000;
 /// Maximum length of an external entry's leaderboard name.
 pub const BENCH_NAME_MAX: usize = 80;
 
-/// Summary of a validated external predictions file.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExternalSummary {
-    pub images: usize,
-    pub conditions: Vec<String>,
-    pub missing_conditions: Vec<String>,
-    pub boxes: usize,
-    pub has_scores: bool,
-    pub record_count: usize,
-    pub parts_count: usize,
-}
-
-/// Validated predictions ready to send to `/api/bench`.
-#[derive(Clone, Debug)]
-pub struct CheckedExternal {
-    pub predictions: Arc<Vec<BenchPrediction>>,
-    pub summary: ExternalSummary,
-    pub checked_scored: bool,
-}
-
-#[derive(Deserialize)]
-struct RawDetection {
-    class: i64,
-    #[serde(default)]
-    score: Option<f64>,
-    x1: f64,
-    y1: f64,
-    x2: f64,
-    y2: f64,
-}
-
-#[derive(Deserialize)]
-struct RawPrediction {
-    image: String,
-    #[serde(default)]
-    condition: Option<String>,
-    #[serde(default)]
-    severity: Option<i64>,
-    boxes: Vec<RawDetection>,
+crate::pub_structs! {
+    /// Summary of a validated external predictions file.
+    #[derive(Clone, Debug, PartialEq, Eq)] pub struct ExternalSummary { pub images: usize, pub conditions: Vec<String>, pub missing_conditions: Vec<String>, pub boxes: usize, pub has_scores: bool, pub record_count: usize, pub parts_count: usize, }
+    /// Validated predictions ready to send to `/api/bench`.
+    #[derive(Clone, Debug)] pub struct CheckedExternal { pub predictions: Arc<Vec<BenchPrediction>>, pub summary: ExternalSummary, pub checked_scored: bool, }
+    #[derive(Deserialize)] struct RawDetection { class: i64, #[serde(default)] score: Option<f64>, x1: f64, y1: f64, x2: f64, y2: f64, }
+    #[derive(Deserialize)] struct RawPrediction { image: String, #[serde(default)] condition: Option<String>, #[serde(default)] severity: Option<i64>, boxes: Vec<RawDetection>, }
 }
 
 #[derive(Deserialize)]
@@ -184,36 +152,7 @@ pub fn parts_of(
 crate::impl_fns! {
     /// Checks that every box score in `predictions` is finite and in `0.0..=1.0`.
     pub fn validate_box_scores(predictions: &[BenchPrediction]) -> Result<(), String> => { for (i, p) in predictions.iter().enumerate() { for (bi, b) in p.boxes.iter().enumerate() { if !b.score.is_finite() || !(0.0..=1.0).contains(&b.score) { bail!("Record {}, box {}: score {} must be between 0 and 1.", i + 1, bi + 1, b.score); } } } Ok(()) };
-}
-
-fn validate_record_condition(
-    idx: usize,
-    cond: Option<String>,
-    sev: Option<i64>,
-    planned: &HashMap<&str, &[u8]>,
-    catalog_ids: &[String],
-) -> Result<(Option<String>, Option<u8>), String> {
-    match (cond, sev) {
-        (None, None) => Ok((None, None)),
-        (None, Some(_)) => bail!("Record {idx}: \"severity\" without a \"condition\"."),
-        (Some(c), None) => bail!("Record {idx}: condition \"{c}\" needs a \"severity\"."),
-        (Some(c), Some(s)) => {
-            if !catalog_ids.is_empty() && !catalog_ids.iter().any(|x| x == &c) {
-                bail!("Record {idx}: unknown condition \"{c}\".");
-            }
-            let sevs = planned
-                .get(c.as_str())
-                .ok_or_else(|| format!("Record {idx}: \"{c}\" is not in this benchmark's plan."))?;
-            if !(1..=BENCH_SEVERITIES as i64).contains(&s) {
-                bail!("Record {idx}: \"severity\" must be a whole number from 1 to {BENCH_SEVERITIES}.");
-            }
-            let s_u8 = s as u8;
-            if !sevs.contains(&s_u8) {
-                bail!("Record {idx}: \"{c}\" runs at severities {sevs:?}, not {s_u8}.");
-            }
-            Ok((Some(c), Some(s_u8)))
-        }
-    }
+    fn validate_record_condition(idx: usize, cond: Option<String>, sev: Option<i64>, planned: &HashMap<&str, &[u8]>, catalog_ids: &[String],) -> Result<(Option<String>, Option<u8>), String> => match (cond, sev) { (None, None) => Ok((None, None)), (None, Some(_)) => bail!("Record {idx}: \"severity\" without a \"condition\"."), (Some(c), None) => bail!("Record {idx}: condition \"{c}\" needs a \"severity\"."), (Some(c), Some(s)) => { if !catalog_ids.is_empty() && !catalog_ids.iter().any(|x| x == &c) { bail!("Record {idx}: unknown condition \"{c}\"."); } let sevs = planned .get(c.as_str()) .ok_or_else(|| format!("Record {idx}: \"{c}\" is not in this benchmark's plan."))?; if !(1..=BENCH_SEVERITIES as i64).contains(&s) { bail!("Record {idx}: \"severity\" must be a whole number from 1 to {BENCH_SEVERITIES}."); } let s_u8 = s as u8; if !sevs.contains(&s_u8) { bail!("Record {idx}: \"{c}\" runs at severities {sevs:?}, not {s_u8}."); } Ok((Some(c), Some(s_u8))) } };
 }
 
 fn validate_record_boxes(
@@ -423,32 +362,8 @@ impl FoloApp {
     crate::impl_fns! {
         /// Opens the inline External Predictions import form on `bench_id`'s leaderboard.
         pub fn open_external_entry(&mut self, bench_id: &str, window: &mut Window, cx: &mut Cx<'_>) => { self.bench.form_seq += 1; let file_path = cx.new(|cx| TextInput::new("Path to predictions .json or .jsonl", cx)); let fh = file_path.read(cx).focus_handle(cx); self.bench.external = Some(ExternalEntryForm::new( bench_id.to_string(), self.bench.form_seq, file_path, cx.new(|cx| TextInput::new("e.g. yolo26n", cx)), )); window.focus(&fh); cx.notify(); };
-    }
-
-    /// Opens the native file picker for a predictions JSON/JSONL file.
-    pub fn pick_external_file(&mut self, window: &mut Window, cx: &mut Cx<'_>) {
-        let Some(seq) = self.bench.external.as_ref().map(|f| f.seq) else { return };
-        let handle = window.window_handle();
-        let rx = cx.prompt_for_paths(folo_ui::PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Choose predictions JSON file".into()),
-        });
-        cx.spawn(async move |this, cx| {
-            if let Some(p) = crate::app::picked_path(&this, rx.await, cx) {
-                let _ = handle.update(cx, |_, _, cx| {
-                    this.update(cx, |this, cx| {
-                        if let Some(f) = this.bench.external.as_ref().filter(|f| f.seq == seq) {
-                            let text = p.to_string_lossy().to_string();
-                            f.file_path.update(cx, |i, cx| i.set_text(&text, cx));
-                            this.load_external_file_path(p, cx);
-                        }
-                    })
-                });
-            }
-        })
-        .detach();
+        /// Opens the native file picker for a predictions JSON/JSONL file.
+        pub fn pick_external_file(&mut self, window: &mut Window, cx: &mut Cx<'_>) => { let Some(seq) = self.bench.external.as_ref().map(|f| f.seq) else { return }; let handle = window.window_handle(); let rx = cx.prompt_for_paths(folo_ui::PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Choose predictions JSON file".into()), }); cx.spawn(async move |this, cx| { if let Some(p) = crate::app::picked_path(&this, rx.await, cx) { let _ = handle.update(cx, |_, _, cx| { this.update(cx, |this, cx| { if let Some(f) = this.bench.external.as_ref().filter(|f| f.seq == seq) { let text = p.to_string_lossy().to_string(); f.file_path.update(cx, |i, cx| i.set_text(&text, cx)); this.load_external_file_path(p, cx); } }) }); } }) .detach(); };
     }
 
     /// Reads, parses, and validates the predictions file at `path` off the UI thread.
@@ -541,32 +456,8 @@ impl FoloApp {
     crate::impl_fns! {
         /// Reads the currently typed file path in the External Predictions form and validates it.
         pub fn check_typed_external_file(&mut self, cx: &mut Cx<'_>) => { let Some(path) = self.bench.external.as_ref().map(|f| f.file_path.read(cx).text().trim().to_string()) else { return; }; if path.is_empty() { if let Some(f) = self.bench.external.as_mut() { (f.checked_path, f.check) = (None, Some(Err("Choose or paste a path to a predictions JSON/JSONL file.".into()))); } return cx.notify(); } self.load_external_file_path(PathBuf::from(path), cx); };
-    }
-
-    /// Updates whether the external entry uses confidences, re-validating when enabling on a checked file.
-    pub fn set_external_scored(&mut self, scored: bool, cx: &mut Cx<'_>) {
-        let should_recheck = {
-            let Some(f) = self.bench.external.as_mut().filter(|f| !f.submitting) else { return };
-            let was_scored = std::mem::replace(&mut f.scored, scored);
-            (f.scored_edited, f.error) = (true, None);
-            let cur = f.file_path.read(cx).text().trim().to_string();
-            if scored
-                && !was_scored
-                && !cur.is_empty()
-                && f.checked_path.as_deref().map(str::trim) == Some(cur.as_str())
-            {
-                true
-            } else {
-                if scored
-                    && let Some(Ok(c)) = f.check.as_ref()
-                    && let Err(msg) = validate_box_scores(&c.predictions)
-                {
-                    f.error = Some(ApiError::new("invalid_body", msg));
-                }
-                false
-            }
-        };
-        if should_recheck { self.check_typed_external_file(cx) } else { cx.notify() }
+        /// Updates whether the external entry uses confidences, re-validating when enabling on a checked file.
+        pub fn set_external_scored(&mut self, scored: bool, cx: &mut Cx<'_>) => { let should_recheck = { let Some(f) = self.bench.external.as_mut().filter(|f| !f.submitting) else { return }; let was_scored = std::mem::replace(&mut f.scored, scored); (f.scored_edited, f.error) = (true, None); let cur = f.file_path.read(cx).text().trim().to_string(); if scored && !was_scored && !cur.is_empty() && f.checked_path.as_deref().map(str::trim) == Some(cur.as_str()) { true } else { if scored && let Some(Ok(c)) = f.check.as_ref() && let Err(msg) = validate_box_scores(&c.predictions) { f.error = Some(ApiError::new("invalid_body", msg)); } false } }; if should_recheck { self.check_typed_external_file(cx) } else { cx.notify() } };
     }
 
     /// Submits the validated External Predictions entry to `/api/bench`.
@@ -663,11 +554,7 @@ mod tests {
     use crate::api::mock::MockBackend;
     use crate::app::test_helpers::delegate_backend_core;
 
-    struct CancelDuringFinishBackend {
-        inner: MockBackend,
-        cancel: Arc<AtomicBool>,
-        delete_calls: Arc<AtomicUsize>,
-    }
+    crate::pub_structs! { struct CancelDuringFinishBackend { inner: MockBackend, cancel: Arc<AtomicBool>, delete_calls: Arc<AtomicUsize>, } }
 
     impl Backend for CancelDuringFinishBackend {
         delegate_backend_core!(@health @system @export);

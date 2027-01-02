@@ -11,10 +11,7 @@ use crate::app::{FoloApp, Route, Section};
 use crate::rl::RlTab;
 use crate::world::WorldTab;
 
-fn assert_envs(app: &FoloApp, want: &[&str]) {
-    let ids = &app.rl.selected_env_ids;
-    assert!(ids.len() == want.len() && want.iter().all(|w| ids.contains(*w)), "got {ids:?}, want {want:?}");
-}
+crate::impl_fns! { fn assert_envs(app: &FoloApp, want: &[&str]) => { let ids = &app.rl.selected_env_ids; assert!(ids.len() == want.len() && want.iter().all(|w| ids.contains(*w)), "got {ids:?}, want {want:?}"); }; }
 
 #[test]
 fn rl_studio_routes_handoffs_feature_gate_and_action_space_compatibility() {

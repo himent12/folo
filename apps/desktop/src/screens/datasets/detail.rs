@@ -12,15 +12,9 @@ use crate::app::DsTab;
 use crate::controls::Tab;
 use crate::screens::{detail_header, loading_rows, page_header};
 
-/// How a dataset's Images grid is ordered.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum ImageSort {
-    #[default]
-    Default,
-    NameAsc,
-    NameDesc,
-    MostBoxes,
-    FewestBoxes,
+crate::pub_enums! {
+    /// How a dataset's Images grid is ordered.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)] pub enum ImageSort { #[default] Default, NameAsc, NameDesc, MostBoxes, FewestBoxes, }
 }
 
 impl ImageSort {
@@ -42,18 +36,9 @@ crate::impl_fns! {
     fn cmp_str_ci(a: &str, b: &str) -> std::cmp::Ordering => if a.is_ascii() && b.is_ascii() { a.bytes() .map(|c| c.to_ascii_lowercase()) .cmp(b.bytes().map(|c| c.to_ascii_lowercase())) .then_with(|| a.cmp(b)) } else { a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)) };
 }
 
-/// Cache key and result for filtered and sorted dataset image indices.
-#[derive(Clone)]
-pub struct DatasetFilterCache {
-    dataset: String,
-    split: Option<Split>,
-    class: Option<u32>,
-    empty_only: bool,
-    query: String,
-    sort: ImageSort,
-    len: usize,
-    ptr: usize,
-    indices: Rc<Vec<usize>>,
+crate::pub_structs! {
+    /// Cache key and result for filtered and sorted dataset image indices.
+    #[derive(Clone)] pub struct DatasetFilterCache { dataset: String, split: Option<Split>, class: Option<u32>, empty_only: bool, query: String, sort: ImageSort, len: usize, ptr: usize, indices: Rc<Vec<usize>>, }
 }
 
 /// Filters and sorts indices into `all` by split, class, empty-only, normalized filename/path query,
@@ -97,42 +82,8 @@ pub fn filter_and_sort_images(
 }
 
 impl FoloApp {
-    fn dataset_problem_panel(
-        &mut self,
-        id: &str,
-        label: &'static str,
-        e: &crate::api::ApiError,
-        window: &mut Window,
-        cx: &mut Cx<'_>,
-    ) -> El {
-        let t = theme(cx);
-        let (again, target) = (id.to_string(), crate::app::DeleteTarget::Dataset(id.to_string()));
-        let mut ui = self.kit(window, cx);
-        let retry = ui.pri("ds-problem-retry", "Retry", "icons/refresh-cw.svg", move |this, _, _| {
-            this.ds_recheck.insert(again.clone());
-        });
-        let remove =
-            ui.sec("ds-problem-delete", "Remove from FOLO", "icons/trash-2.svg", move |this, w, cx| {
-                this.ask_delete(target.clone(), w, cx)
-            });
-        let all = ui.plain("ds-problem-all", "All datasets", |this, w, cx| {
-            this.navigate(crate::app::Route::Datasets, w, cx)
-        });
-        let hint = e
-            .hint
-            .as_deref()
-            .unwrap_or("Put the folder back (or fix it) and retry, or remove the dataset from FOLO.");
-        toned_empty_panel(
-            &t,
-            "icons/circle-alert.svg",
-            label,
-            &format!("{} {hint}", e.message),
-            Tone::Warning,
-            Some(row(8.).trio(all, remove, retry).any()),
-        )
-    }
-
     crate::impl_fns! {
+        fn dataset_problem_panel(&mut self, id: &str, label: &'static str, e: &crate::api::ApiError, window: &mut Window, cx: &mut Cx<'_>,) -> El => { let t = theme(cx); let (again, target) = (id.to_string(), crate::app::DeleteTarget::Dataset(id.to_string())); let mut ui = self.kit(window, cx); let retry = ui.pri("ds-problem-retry", "Retry", "icons/refresh-cw.svg", move |this, _, _| { this.ds_recheck.insert(again.clone()); }); let remove = ui.sec("ds-problem-delete", "Remove from FOLO", "icons/trash-2.svg", move |this, w, cx| { this.ask_delete(target.clone(), w, cx) }); let all = ui.plain("ds-problem-all", "All datasets", |this, w, cx| { this.navigate(crate::app::Route::Datasets, w, cx) }); let hint = e .hint .as_deref() .unwrap_or("Put the folder back (or fix it) and retry, or remove the dataset from FOLO."); toned_empty_panel( &t, "icons/circle-alert.svg", label, &format!("{} {hint}", e.message), Tone::Warning, Some(row(8.).trio(all, remove, retry).any()), ) };
         pub fn class_filter(&self, id: &str) -> Option<u32> => { let (of, class) = self.ds_class.as_ref()?; let ds = self.store.dataset.get(id).and_then(|l| l.ready()).or_else(|| self.store.dataset_summary(id))?; (of == id && (*class as usize) < ds.classes.len()).then_some(*class) };
         pub fn empty_only(&self, id: &str) -> bool => self.ds_empty_of.as_deref() == Some(id);
         pub fn img_query(&self, id: &str) -> &str => if self.ds_img_dataset.as_deref() == Some(id) { self.ds_img_query.as_str() } else { "" };
@@ -140,57 +91,8 @@ impl FoloApp {
         pub fn dataset_image_filters_active(&self, id: &str) -> bool => self.ds_split.is_some() || self.class_filter(id).is_some() || self.empty_only(id) || !self.img_query(id).trim().is_empty() || self.img_sort(id) != ImageSort::Default;
         pub fn filtered_image(&self, id: &str, n: usize) -> Option<&ImageInfo> => self.ready_images(id)?.get(*self.filtered_indices(id).get(n)?);
         pub fn reset_dataset_image_filters(&mut self, id: &str, cx: &mut Cx<'_>) => { self.ds_split = None; self.clear_class_for(id); self.clear_empty_for(id); if self.ds_img_dataset.as_deref() == Some(id) { self.ds_img_query.clear(); self.ds_img_search.update(cx, |i, cx| i.set_text("", cx)); self.ds_img_sort = ImageSort::Default; } self.reset_grid_scroll(); cx.notify(); };
-    }
-
-    pub fn filtered_indices(&self, id: &str) -> Rc<Vec<usize>> {
-        let Some(all) = self.ready_images(id) else { return Rc::new(Vec::new()) };
-        let (class, empty_only, query, sort, len, ptr) = (
-            self.class_filter(id),
-            self.empty_only(id),
-            self.img_query(id),
-            self.img_sort(id),
-            all.len(),
-            all.as_ptr() as usize,
-        );
-        if let Some(c) = self.ds_filter_cache.borrow().as_ref()
-            && (c.dataset.as_str(), c.split, c.class, c.empty_only, c.query.as_str(), c.sort, c.len, c.ptr)
-                == (id, self.ds_split, class, empty_only, query, sort, len, ptr)
-        {
-            return c.indices.clone();
-        }
-        let v = Rc::new(filter_and_sort_images(all, self.ds_split, class, empty_only, query, sort));
-        *self.ds_filter_cache.borrow_mut() = Some(DatasetFilterCache {
-            dataset: id.to_string(),
-            split: self.ds_split,
-            class,
-            empty_only,
-            query: query.to_string(),
-            sort,
-            len,
-            ptr,
-            indices: v.clone(),
-        });
-        v
-    }
-
-    pub fn split_class_counts(&self, id: &str, split: Split, classes: usize) -> Vec<u64> {
-        let Some(all) = self.ready_images(id) else { return vec![0; classes] };
-        let (len, ptr) = (all.len(), all.as_ptr() as usize);
-        if let Some((k, v)) = self.ds_split_counts.borrow().as_ref()
-            && (k.0.as_str(), k.1, k.2, k.3, k.4) == (id, split, len, ptr, classes)
-        {
-            return v.clone();
-        }
-        let mut v = vec![0u64; classes];
-        for m in all.iter().filter(|m| m.split == split) {
-            for b in &m.boxes {
-                if let Some(c) = v.get_mut(b.class as usize) {
-                    *c += 1;
-                }
-            }
-        }
-        *self.ds_split_counts.borrow_mut() = Some(((id.to_string(), split, len, ptr, classes), v.clone()));
-        v
+        pub fn filtered_indices(&self, id: &str) -> Rc<Vec<usize>> => { let Some(all) = self.ready_images(id) else { return Rc::new(Vec::new()) }; let (class, empty_only, query, sort, len, ptr) = ( self.class_filter(id), self.empty_only(id), self.img_query(id), self.img_sort(id), all.len(), all.as_ptr() as usize, ); if let Some(c) = self.ds_filter_cache.borrow().as_ref() && (c.dataset.as_str(), c.split, c.class, c.empty_only, c.query.as_str(), c.sort, c.len, c.ptr) == (id, self.ds_split, class, empty_only, query, sort, len, ptr) { return c.indices.clone(); } let v = Rc::new(filter_and_sort_images(all, self.ds_split, class, empty_only, query, sort)); *self.ds_filter_cache.borrow_mut() = Some(DatasetFilterCache { dataset: id.to_string(), split: self.ds_split, class, empty_only, query: query.to_string(), sort, len, ptr, indices: v.clone(), }); v };
+        pub fn split_class_counts(&self, id: &str, split: Split, classes: usize) -> Vec<u64> => { let Some(all) = self.ready_images(id) else { return vec![0; classes] }; let (len, ptr) = (all.len(), all.as_ptr() as usize); if let Some((k, v)) = self.ds_split_counts.borrow().as_ref() && (k.0.as_str(), k.1, k.2, k.3, k.4) == (id, split, len, ptr, classes) { return v.clone(); } let mut v = vec![0u64; classes]; for m in all.iter().filter(|m| m.split == split) { for b in &m.boxes { if let Some(c) = v.get_mut(b.class as usize) { *c += 1; } } } *self.ds_split_counts.borrow_mut() = Some(((id.to_string(), split, len, ptr, classes), v.clone())); v };
     }
 
     pub fn dataset(&mut self, id: &str, window: &mut Window, cx: &mut Cx<'_>) -> El {

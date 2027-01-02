@@ -22,27 +22,22 @@ pub enum TextBackend {
     Fixed,
 }
 
-/// How a headless app's windows look.
-#[derive(Clone, Copy, Debug)]
-pub struct HeadlessOptions {
-    /// Every window's size (logical px).
-    pub size: Size<Pixels>,
-    /// Device pixels per logical pixel.
-    pub scale_factor: f32,
-    /// The text backend.
-    pub text: TextBackend,
+crate::struct_defaults! {
+    /// How a headless app's windows look.
+    #[derive(Clone, Copy, Debug)]
+    pub struct HeadlessOptions {
+        /// Every window's size (logical px).
+        pub size: Size<Pixels> = crate::size(crate::px(1280.), crate::px(800.)),
+        /// Device pixels per logical pixel.
+        pub scale_factor: f32 = 1.0,
+        /// The text backend.
+        pub text: TextBackend,
+    }
 }
 
-impl Default for HeadlessOptions {
-    crate::impl_fns! { fn default() -> Self => Self { size: crate::size(crate::px(1280.), crate::px(800.)), scale_factor: 1.0, text: TextBackend::default() }; }
-}
-
-/// An app on the headless platform, driven by the test.
-pub struct HeadlessApp {
-    pub(crate) app: Rc<AppCell>,
-    pub(crate) platform: Rc<HeadlessPlatform>,
-    framebuffer: Framebuffer,
-    scene: Scene,
+crate::pub_structs! {
+    /// An app on the headless platform, driven by the test.
+    pub struct HeadlessApp { pub(crate) app: Rc<AppCell>, pub(crate) platform: Rc<HeadlessPlatform>, framebuffer: Framebuffer, scene: Scene, }
 }
 
 impl HeadlessApp {

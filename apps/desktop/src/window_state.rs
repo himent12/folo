@@ -27,42 +27,17 @@ pub struct State {
     pub sidebar_collapsed: Option<bool>,
 }
 
-/// Restored logical window bounds, presentation mode, and display UUID.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-pub struct Placement {
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
-    #[serde(default)]
-    pub mode: WindowMode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub display: Option<String>,
+crate::pub_structs! {
+    /// Restored logical window bounds, presentation mode, and display UUID.
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)] pub struct Placement { pub x: f32, pub y: f32, pub width: f32, pub height: f32, #[serde(default)] pub mode: WindowMode, #[serde(default, skip_serializing_if = "Option::is_none")] pub display: Option<String>, }
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum WindowMode {
-    #[default]
-    Windowed,
-    Maximized,
-    Fullscreen,
-}
+crate::pub_enums! { #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)] #[serde(rename_all = "lowercase")] pub enum WindowMode { #[default] Windowed, Maximized, Fullscreen, } }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Rect {
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
-}
+crate::pub_structs! { #[derive(Clone, Copy, Debug, PartialEq)] pub struct Rect { pub x: f32, pub y: f32, pub width: f32, pub height: f32, } }
 
 impl Rect {
-    fn intersection(&self, o: &Rect) -> Option<Rect> {
-        let (x0, y0) = (self.x.max(o.x), self.y.max(o.y));
-        let (x1, y1) = ((self.x + self.width).min(o.x + o.width), (self.y + self.height).min(o.y + o.height));
-        (x1 > x0 && y1 > y0).then_some(Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 })
-    }
+    crate::impl_fns! { fn intersection(&self, o: &Rect) -> Option<Rect> => { let (x0, y0) = (self.x.max(o.x), self.y.max(o.y)); let (x1, y1) = ((self.x + self.width).min(o.x + o.width), (self.y + self.height).min(o.y + o.height)); (x1 > x0 && y1 > y0).then_some(Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }) }; }
 }
 
 const GRAB_WIDTH: f32 = 96.;
@@ -80,9 +55,7 @@ crate::impl_fns! {
 /// Parse field-by-field so one unreadable or future field is dropped without losing the rest.
 fn parse(bytes: &[u8]) -> State {
     let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes) else { return State::default() };
-    fn field<T: serde::de::DeserializeOwned>(v: &serde_json::Value, key: &str) -> Option<T> {
-        v.get(key).cloned().and_then(|x| serde_json::from_value(x).ok())
-    }
+    crate::impl_fns! { fn field[T: serde::de::DeserializeOwned](v: &serde_json::Value, key: &str) -> Option<T> => v.get(key).cloned().and_then(|x| serde_json::from_value(x).ok()); }
     let window = v.get("window").and_then(|w| {
         Some(Placement {
             x: field(w, "x")?,
@@ -112,20 +85,9 @@ impl State {
     }
 }
 
-/// Write `state` atomically via a sibling temp file renamed over `path`.
-pub fn save(path: &Path, state: &State) -> io::Result<()> {
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir)?;
-    }
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".{}.tmp", std::process::id()));
-    let tmp = PathBuf::from(tmp);
-    let json = serde_json::to_vec_pretty(state).map_err(io::Error::other)?;
-    let written = std::fs::write(&tmp, json).and_then(|()| std::fs::rename(&tmp, path));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    written
+crate::impl_fns! {
+    /// Write `state` atomically via a sibling temp file renamed over `path`.
+    pub fn save(path: &Path, state: &State) -> io::Result<()> => { if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) { std::fs::create_dir_all(dir)?; } let mut tmp = path.as_os_str().to_owned(); tmp.push(format!(".{}.tmp", std::process::id())); let tmp = PathBuf::from(tmp); let json = serde_json::to_vec_pretty(state).map_err(io::Error::other)?; let written = std::fs::write(&tmp, json).and_then(|()| std::fs::rename(&tmp, path)); if written.is_err() { let _ = std::fs::remove_file(&tmp); } written };
 }
 
 /// Pick the display index and clamped bounds for a saved window (`displays[primary]` is primary).
@@ -176,9 +138,7 @@ mod tests {
         Rect { x: 0., y: 0., width: 2560., height: 1440. },
         Rect { x: 1280., y: 0., width: 1920., height: 1080. },
     ];
-    fn r(x: f32, y: f32, width: f32, height: f32) -> Rect {
-        Rect { x, y, width, height }
-    }
+    crate::impl_fns! { fn r(x: f32, y: f32, width: f32, height: f32) -> Rect => Rect { x, y, width, height }; }
 
     #[test]
     fn persistence_round_trips_tolerates_bad_fields_and_preserves_display() {

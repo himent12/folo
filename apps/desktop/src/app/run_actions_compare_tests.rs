@@ -192,23 +192,14 @@ fn demo_resume_disabled_clone_gpu1_aliases_and_remote_local_export_toasts() {
         Some("http://192.168.1.50:7878/api/models/mdl_1/weights?format=f16")
     );
 
-    struct ExportStub {
-        inner: MockBackend,
-        remote: bool,
-        path: String,
-        url: Option<String>,
-    }
+    crate::pub_structs! { struct ExportStub { inner: MockBackend, remote: bool, path: String, url: Option<String>, } }
     impl Backend for ExportStub {
         delegate_backend_core!(@health @system);
 
-        fn export_model(&self, _: &str, _: &str) -> ApiResult<ExportResult> {
-            Ok(ExportResult { path: self.path.clone(), bytes: 4096 })
-        }
-        fn is_remote(&self) -> bool {
-            self.remote
-        }
-        fn export_download_url(&self, _: &str, _: &str) -> Option<String> {
-            self.url.clone()
+        crate::impl_fns! {
+            fn export_model(&self, _: &str, _: &str) -> ApiResult<ExportResult> => Ok(ExportResult { path: self.path.clone(), bytes: 4096 });
+            fn is_remote(&self) -> bool => self.remote;
+            fn export_download_url(&self, _: &str, _: &str) -> Option<String> => self.url.clone();
         }
     }
     let dir = folo_test_support::TestDir::new("export-local");

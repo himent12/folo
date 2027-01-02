@@ -34,38 +34,10 @@ crate::impl_fns! {
     fn base_domain(data: [f32; 4], x_range: Option<(f32, f32)>) -> [f32; 4] => { let [mut x0, mut x1, mut y0, mut y1] = data; if !y0.is_finite() { (x0, x1, y0, y1) = (0.0, 1.0, 0.0, 1.0); }; if let Some((a, b)) = x_range.filter(|(a, b)| a.is_finite() && b.is_finite()) { (x0, x1) = (a, b); } [x0, x1, y0, y1] };
     pub(super) fn stroke_path(window: &mut Window, pts: &[Point<Pixels>], width: f32, color: Hsla, dash: &[f32]) => { if pts.len() < 2 { return; } let mut b = PathBuilder::stroke(px(width)); if !dash.is_empty() { let d: Vec<Pixels> = dash.iter().map(|v| px(*v)).collect(); b = b.dash_array(&d); } b.move_to(pts[0]); for p in &pts[1..] { b.line_to(*p); }; if let Ok(path) = b.build() { window.paint_path(path, color); } };
     pub(super) fn fill_area(window: &mut Window, pts: &[Point<Pixels>], bottom: Pixels, color: Hsla, top_opacity: f32,) => { let grad = linear_gradient( 180., linear_color_stop(alpha(color, top_opacity), 0.), linear_color_stop(alpha(color, 0.), 1.), ); window.paint_area(pts, bottom, grad); };
+    pub fn line_chart(t: &Theme, mut spec: LineChart) -> AnyElement => { let t = *t; hover_canvas( spec.id.clone(), spec.height, true, spec.on_hover.clone(), |b, pos| { let inside = b.contains(&pos) || (pos.y >= b.top() && pos.y <= b.bottom() + px(20.) && pos.x >= b.left() - px(4.) && pos.x <= b.right() + px(4.)); inside.then_some(((pos.x - b.left()) / b.size.width).clamp(0.0, 1.0)) }, move |bounds, cell, window, cx| { ease(&mut spec, window, cx.background_executor().now()); paint_line_chart(&t, &spec, bounds, cell, window, cx); }, ) };
 }
 
-pub fn line_chart(t: &Theme, mut spec: LineChart) -> AnyElement {
-    let t = *t;
-    hover_canvas(
-        spec.id.clone(),
-        spec.height,
-        true,
-        spec.on_hover.clone(),
-        |b, pos| {
-            let inside = b.contains(&pos)
-                || (pos.y >= b.top()
-                    && pos.y <= b.bottom() + px(20.)
-                    && pos.x >= b.left() - px(4.)
-                    && pos.x <= b.right() + px(4.));
-            inside.then_some(((pos.x - b.left()) / b.size.width).clamp(0.0, 1.0))
-        },
-        move |bounds, cell, window, cx| {
-            ease(&mut spec, window, cx.background_executor().now());
-            paint_line_chart(&t, &spec, bounds, cell, window, cx);
-        },
-    )
-}
-
-struct YAxis {
-    ly0: f32,
-    ly1: f32,
-    ystep: f32,
-    ypow: Option<i32>,
-    yticks: Vec<f32>,
-    ylabels: Vec<String>,
-}
+crate::pub_structs! { struct YAxis { ly0: f32, ly1: f32, ystep: f32, ypow: Option<i32>, yticks: Vec<f32>, ylabels: Vec<String>, } }
 
 fn resolve_y_axis(spec: &LineChart, mut y0: f32, mut y1: f32, height: f32) -> YAxis {
     let unit = spec.unit_max.map(|m| {
@@ -162,49 +134,14 @@ fn layout_markers<'a>(
     layout
 }
 
-struct PlotCtx<'a> {
-    t: &'a Theme,
-    spec: &'a LineChart,
-    bounds: Bounds<Pixels>,
-    plot: Bounds<Pixels>,
-    x0: f32,
-    x1: f32,
-    ly0: f32,
-    ly1: f32,
-    ystep: f32,
-    columns: usize,
-    has_data: bool,
-}
+crate::pub_structs! { struct PlotCtx['a] { t: &'a Theme, spec: &'a LineChart, bounds: Bounds<Pixels>, plot: Bounds<Pixels>, x0: f32, x1: f32, ly0: f32, ly1: f32, ystep: f32, columns: usize, has_data: bool, } }
 
 impl PlotCtx<'_> {
     crate::impl_fns! {
         fn sx(&self, x: f32) -> Pixels => self.plot.left() + self.plot.size.width * ((x - self.x0) / (self.x1 - self.x0));
         fn sy(&self, y: f32) -> Pixels => self.plot.bottom() - self.plot.size.height * (((if self.spec.log_y { y.max(1e-6).ln() } else { y }) - self.ly0) / (self.ly1 - self.ly0)).clamp(-0.05, 1.05);
         fn pt(&self, x: f32, y: f32) -> Point<Pixels> => point(self.sx(x), self.sy(y));
-    }
-
-    fn chip_bounds(&self, window: &mut Window, snap: f32) -> Option<(Bounds<Pixels>, String)> {
-        let (fs, chip_min, chip_max) = (
-            ty::SM.size,
-            (self.plot.left() - px(4.)).max(self.bounds.left()),
-            self.plot.right().min(self.bounds.right()),
-        );
-        let fitted = elide_text(
-            window,
-            &chip_label(self.spec, snap),
-            fs,
-            (chip_max - chip_min - px(10.)).max(px(0.)),
-        )?;
-        let w = text_width(window, &fitted, fs) + px(10.);
-        Some((
-            rect(
-                clamp_in(self.sx(snap) - w / 2., chip_min, chip_max - w),
-                self.plot.bottom() + px(3.),
-                w,
-                px(16.),
-            ),
-            fitted,
-        ))
+        fn chip_bounds(&self, window: &mut Window, snap: f32) -> Option<(Bounds<Pixels>, String)> => { let (fs, chip_min, chip_max) = ( ty::SM.size, (self.plot.left() - px(4.)).max(self.bounds.left()), self.plot.right().min(self.bounds.right()), ); let fitted = elide_text( window, &chip_label(self.spec, snap), fs, (chip_max - chip_min - px(10.)).max(px(0.)), )?; let w = text_width(window, &fitted, fs) + px(10.); Some(( rect( clamp_in(self.sx(snap) - w / 2., chip_min, chip_max - w), self.plot.bottom() + px(3.), w, px(16.), ), fitted, )) };
     }
 
     fn paint_hover(&self, window: &mut Window, cx: &mut App) {

@@ -10,18 +10,9 @@ use crate::store::RunData;
 /// Maximum number of runs compared side by side.
 pub const RUN_COMPARE_MAX: usize = 4;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum CompareMapMetric {
-    #[default]
-    Map50_95,
-    Map50,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum CompareXAxis {
-    #[default]
-    Epochs,
-    Progress,
+crate::pub_enums! {
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)] pub enum CompareMapMetric { #[default] Map50_95, Map50, }
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)] pub enum CompareXAxis { #[default] Epochs, Progress, }
 }
 
 crate::struct_defaults! {
@@ -50,42 +41,12 @@ impl RunCompareState {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HyperparamRow {
-    pub label: &'static str,
-    pub values: Vec<String>,
-    pub differs: bool,
-    pub off_base: Vec<bool>,
-}
-
-/// Picks up to `RUN_COMPARE_MAX` sensible default runs to compare, starting with `preferred` if
-/// provided. Prefers runs that have recorded epochs/metrics and share the baseline run's dataset.
-pub fn default_compare_runs(runs: &[Run], preferred: Option<&str>) -> Vec<String> {
-    let baseline = preferred
-        .and_then(|id| runs.iter().find(|r| r.id == id))
-        .or_else(|| {
-            runs.iter()
-                .find(|r| r.best.is_some() && matches!(r.status, RunStatus::Completed | RunStatus::Running))
-        })
-        .or_else(|| runs.iter().find(|r| r.epoch > 0 || r.best.is_some()))
-        .or_else(|| runs.first());
-    let Some(base) = baseline else { return Vec::new() };
-    let base_ds = base.config.dataset_id.as_str();
-    let mut rest: Vec<&Run> = runs.iter().filter(|r| r.id != base.id).collect();
-    let score =
-        |r: &Run| r.best.as_ref().map_or(-1.0f32, |x| if x.map50_95.is_finite() { x.map50_95 } else { -1.0 });
-    rest.sort_by(|a, b| {
-        (b.config.dataset_id == base_ds)
-            .cmp(&(a.config.dataset_id == base_ds))
-            .then((b.best.is_some() || b.epoch > 0).cmp(&(a.best.is_some() || a.epoch > 0)))
-            .then(score(b).total_cmp(&score(a)))
-    });
-    let mut out = vec![base.id.clone()];
-    out.extend(rest.into_iter().take(3.min(RUN_COMPARE_MAX) - 1).map(|r| r.id.clone()));
-    out
-}
+crate::pub_structs! { #[derive(Clone, Debug, PartialEq, Eq)] pub struct HyperparamRow { pub label: &'static str, pub values: Vec<String>, pub differs: bool, pub off_base: Vec<bool>, } }
 
 crate::impl_fns! {
+    /// Picks up to `RUN_COMPARE_MAX` sensible default runs to compare, starting with `preferred` if
+    /// provided. Prefers runs that have recorded epochs/metrics and share the baseline run's dataset.
+    pub fn default_compare_runs(runs: &[Run], preferred: Option<&str>) -> Vec<String> => { let baseline = preferred .and_then(|id| runs.iter().find(|r| r.id == id)) .or_else(|| { runs.iter() .find(|r| r.best.is_some() && matches!(r.status, RunStatus::Completed | RunStatus::Running)) }) .or_else(|| runs.iter().find(|r| r.epoch > 0 || r.best.is_some())) .or_else(|| runs.first()); let Some(base) = baseline else { return Vec::new() }; let base_ds = base.config.dataset_id.as_str(); let mut rest: Vec<&Run> = runs.iter().filter(|r| r.id != base.id).collect(); let score = |r: &Run| r.best.as_ref().map_or(-1.0f32, |x| if x.map50_95.is_finite() { x.map50_95 } else { -1.0 }); rest.sort_by(|a, b| { (b.config.dataset_id == base_ds) .cmp(&(a.config.dataset_id == base_ds)) .then((b.best.is_some() || b.epoch > 0).cmp(&(a.best.is_some() || a.epoch > 0))) .then(score(b).total_cmp(&score(a))) }); let mut out = vec![base.id.clone()]; out.extend(rest.into_iter().take(3.min(RUN_COMPARE_MAX) - 1).map(|r| r.id.clone())); out };
     /// Deduplicates `ids`, drops runs no longer present in `runs`, and enforces `RUN_COMPARE_MAX`.
     pub fn reconcile_compare_runs(ids: &[String], runs: &[Run]) -> Vec<String> => { let known: HashSet<&str> = runs.iter().map(|r| r.id.as_str()).collect(); let mut seen = HashSet::new(); ids.iter() .filter(|id| known.contains(id.as_str()) && seen.insert(id.as_str())) .take(RUN_COMPARE_MAX) .cloned() .collect() };
     /// True when all compared runs trained on the same dataset (or fewer than 2 runs are compared).
@@ -97,38 +58,9 @@ crate::impl_fns! {
     /// The finite points of a run's loss curve, kept like [`build_map_points`].
     pub fn build_loss_points(run: &Run, data: &RunData, part: usize, x_axis: CompareXAxis) -> Points => project_points(&data.derived().loss[part.min(3)], run.epochs, x_axis);
     pub fn shared_x_max(runs: &[Run], series: &[Points], x_axis: CompareXAxis) -> f32 => match x_axis { CompareXAxis::Progress => 100.0, CompareXAxis::Epochs => { let from_series = series.iter().map(|pts| extents(pts).x.1).fold(0.0f32, f32::max); let from_runs = runs.iter().map(|r| r.epoch.max(1) as f32).fold(0.0f32, f32::max); from_series.max(from_runs).max(1.0) } };
-}
-
-/// Marks which runs hold the highest `best.map50_95` within their dataset group (at 3-decimal
-/// display precision). A dataset with only one run in the comparison gets no winner badge.
-pub fn best_map_winners(runs: &[Run]) -> Vec<bool> {
-    let mut winners = vec![false; runs.len()];
-    let mut seen = HashSet::new();
-    for ds in runs.iter().map(|r| r.config.dataset_id.as_str()).filter(|ds| seen.insert(*ds)) {
-        let idxs: Vec<usize> =
-            runs.iter().enumerate().filter(|(_, r)| r.config.dataset_id == ds).map(|(i, _)| i).collect();
-        if idxs.len() < 2 {
-            continue;
-        }
-        let max_v = idxs
-            .iter()
-            .filter_map(|&i| runs[i].best.as_ref().map(|b| b.map50_95).filter(|v| v.is_finite()))
-            .fold(f32::NEG_INFINITY, f32::max);
-        if !max_v.is_finite() {
-            continue;
-        }
-        let max_key = format!("{max_v:.3}");
-        for i in idxs {
-            if runs[i]
-                .best
-                .as_ref()
-                .is_some_and(|b| b.map50_95.is_finite() && format!("{:.3}", b.map50_95) == max_key)
-            {
-                winners[i] = true;
-            }
-        }
-    }
-    winners
+    /// Marks which runs hold the highest `best.map50_95` within their dataset group (at 3-decimal
+    /// display precision). A dataset with only one run in the comparison gets no winner badge.
+    pub fn best_map_winners(runs: &[Run]) -> Vec<bool> => { let mut winners = vec![false; runs.len()]; let mut seen = HashSet::new(); for ds in runs.iter().map(|r| r.config.dataset_id.as_str()).filter(|ds| seen.insert(*ds)) { let idxs: Vec<usize> = runs.iter().enumerate().filter(|(_, r)| r.config.dataset_id == ds).map(|(i, _)| i).collect(); if idxs.len() < 2 { continue; } let max_v = idxs .iter() .filter_map(|&i| runs[i].best.as_ref().map(|b| b.map50_95).filter(|v| v.is_finite())) .fold(f32::NEG_INFINITY, f32::max); if !max_v.is_finite() { continue; } let max_key = format!("{max_v:.3}"); for i in idxs { if runs[i] .best .as_ref() .is_some_and(|b| b.map50_95.is_finite() && format!("{:.3}", b.map50_95) == max_key) { winners[i] = true; } } } winners };
 }
 
 /// Builds the full hyperparameter diff table rows across `runs`.

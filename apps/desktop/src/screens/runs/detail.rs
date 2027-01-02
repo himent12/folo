@@ -20,27 +20,7 @@ impl FoloApp {
         fn last_finished_epoch(&self, r: &Run) -> Option<u32> => Some(self.ready_run_data(&r.id)?.metrics().epochs.last().map_or(0, |e| e.epoch));
         /// The last epoch with completed validation metrics (0 until the first evaluation finishes).
         pub(crate) fn evaluated_epoch(&self, r: &Run) -> u32 => { if let Some(d) = self.ready_run_data(&r.id) { return d.metrics().epochs.last().map_or(0, |e| e.epoch); }; if r.epoch == 0 { return 0; } let from_samples = self.store.samples.get(&r.id).and_then(|l| l.ready()).map_or(0, |s| s.epoch); let fallback = if matches!(r.status, RunStatus::Completed | RunStatus::Stopped) { r.epoch } else if r.status.is_active() { r.epoch.saturating_sub(1) } else { 0 }; from_samples.max(fallback) };
-    }
-
-    fn resume_button(&self, r: &Run, window: &Window, cx: &mut Cx<'_>) -> El {
-        let rid = r.id.clone();
-        let again = !r.can_continue() || self.last_finished_epoch(r) == Some(0);
-        let label = match self.last_finished_epoch(r).map(|e| e + 1) {
-            _ if again => "Start again".into(),
-            Some(f) => format!("Resume from epoch {f}"),
-            None => "Resume".into(),
-        };
-        let ic = if again { "icons/refresh-cw.svg" } else { "icons/play.svg" };
-        let mut ui = self.kit(window, cx);
-        if self.store.health.ready().is_some_and(|h| h.mock) {
-            return ui.dis("run-resume", label, Btn::Secondary, ic, DEMO_NO_RESUME).any();
-        }
-        let why = if again {
-            "No epoch finished: starts over with the same config"
-        } else {
-            "Continues from the last saved checkpoint"
-        };
-        ui.sec_tip("run-resume", label, ic, why, move |this, _, cx| this.resume_run(rid.clone(), cx)).any()
+        fn resume_button(&self, r: &Run, window: &Window, cx: &mut Cx<'_>) -> El => { let rid = r.id.clone(); let again = !r.can_continue() || self.last_finished_epoch(r) == Some(0); let label = match self.last_finished_epoch(r).map(|e| e + 1) { _ if again => "Start again".into(), Some(f) => format!("Resume from epoch {f}"), None => "Resume".into(), }; let ic = if again { "icons/refresh-cw.svg" } else { "icons/play.svg" }; let mut ui = self.kit(window, cx); if self.store.health.ready().is_some_and(|h| h.mock) { return ui.dis("run-resume", label, Btn::Secondary, ic, DEMO_NO_RESUME).any(); } let why = if again { "No epoch finished: starts over with the same config" } else { "Continues from the last saved checkpoint" }; ui.sec_tip("run-resume", label, ic, why, move |this, _, cx| this.resume_run(rid.clone(), cx)).any() };
     }
 
     pub fn run_view(&mut self, id: &str, window: &mut Window, cx: &mut Cx<'_>) -> El {
@@ -554,29 +534,7 @@ impl FoloApp {
         panel(&t).col().children(rows).any()
     }
 
-    fn copy_run_cli(&mut self, id: String, cx: &mut Cx<'_>) {
-        let rid = id.clone();
-        self.fetch(
-            cx,
-            move |api| api.run_cli(&id),
-            move |this, r, cx| match r {
-                Ok(c) => {
-                    this.store.sync_known_archs();
-                    if let Some(arch) = crate::arch::ModelArch::from_cli_argv(&c.argv) {
-                        this.store.note_run_arch(&rid, arch);
-                    }
-                    this.copy_toast(
-                        c.cli,
-                        Tone::Neutral,
-                        "Copied the training command",
-                        Some("Paste it in a terminal on the server's machine.".into()),
-                        cx,
-                    );
-                }
-                Err(e) => this.toast_detail(Tone::Danger, "Couldn't get the command", e.message, cx),
-            },
-        );
-    }
+    crate::impl_fns! { fn copy_run_cli(&mut self, id: String, cx: &mut Cx<'_>) => { let rid = id.clone(); self.fetch( cx, move |api| api.run_cli(&id), move |this, r, cx| match r { Ok(c) => { this.store.sync_known_archs(); if let Some(arch) = crate::arch::ModelArch::from_cli_argv(&c.argv) { this.store.note_run_arch(&rid, arch); } this.copy_toast( c.cli, Tone::Neutral, "Copied the training command", Some("Paste it in a terminal on the server's machine.".into()), cx, ); } Err(e) => this.toast_detail(Tone::Danger, "Couldn't get the command", e.message, cx), }, ); }; }
 
     fn config_panel(&self, r: &Run, ds_name: &str, window: &Window, cx: &mut Cx<'_>) -> El {
         let t = theme(cx);

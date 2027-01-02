@@ -16,13 +16,11 @@ use crate::theme::{Mode, Theme};
 /// 10 %.
 pub const FLOOR: [f32; 3] = [0.01, 0.05, 0.1];
 
-/// Ink share mixed into the panel: one per floor step, then from `from` at 10 % evenly to `end` at
-/// 100 %. Light starts lower: on white a heavier first step turns a matrix of 1–4 % confusions into a
-/// grey chequerboard, while on dark the step must clear a near-black panel.
-struct Ramp {
-    steps: [f32; 3],
-    from: f32,
-    end: f32,
+crate::pub_structs! {
+    /// Ink share mixed into the panel: one per floor step, then from `from` at 10 % evenly to `end` at
+    /// 100 %. Light starts lower: on white a heavier first step turns a matrix of 1–4 % confusions into a
+    /// grey chequerboard, while on dark the step must clear a near-black panel.
+    struct Ramp { steps: [f32; 3], from: f32, end: f32, }
 }
 
 const DARK: Ramp = Ramp { steps: [0.2, 0.3, 0.4], from: 0.48, end: 0.94 };
@@ -33,14 +31,10 @@ crate::impl_fns! {
     pub fn ramp_share(v: f32, mode: Mode) -> f32 => { if v.is_nan() || v <= 0. { return 0.; } let r = if mode == Mode::Dark { &DARK } else { &LIGHT }; if v < FLOOR[0] { r.steps[0] } else if v < FLOOR[1] { r.steps[1] } else if v < FLOOR[2] { r.steps[2] } else { r.from + (v.min(1.) - FLOOR[2]) / (1. - FLOOR[2]) * (r.end - r.from) } };
 }
 
-/// Precomputed oklab endpoints for [`cell_fill`] so painting a matrix grid converts
-/// `t.text_primary` and `t.bg_panel` once per frame instead of once per cell.
-#[derive(Clone, Copy)]
-pub(super) struct CellRamp {
-    mode: Mode,
-    bg_panel: Hsla,
-    ink_ok: [f32; 3],
-    bg_ok: [f32; 3],
+crate::pub_structs! {
+    /// Precomputed oklab endpoints for [`cell_fill`] so painting a matrix grid converts
+    /// `t.text_primary` and `t.bg_panel` once per frame instead of once per cell.
+    #[derive(Clone, Copy)] pub(super) struct CellRamp { mode: Mode, bg_panel: Hsla, ink_ok: [f32; 3], bg_ok: [f32; 3], }
 }
 
 impl CellRamp {
@@ -83,11 +77,9 @@ crate::impl_fns! {
     fn from_oklab([l, a, b]: [f32; 3]) -> Rgba => { let l_ = (l + 0.396_337_78 * a + 0.215_803_76 * b).powi(3); let m_ = (l - 0.105_561_346 * a - 0.063_854_17 * b).powi(3); let s_ = (l - 0.089_484_18 * a - 1.291_485_5 * b).powi(3); Rgba { r: gamma(4.076_741_7 * l_ - 3.307_711_6 * m_ + 0.230_969_94 * s_), g: gamma(-1.268_438 * l_ + 2.609_757_4 * m_ - 0.341_319_38 * s_), b: gamma(-0.004_196_086_3 * l_ - 0.703_418_6 * m_ + 1.707_614_7 * s_), a: 1., } };
 }
 
-/// What a ranked line is: a true class taken for another, or missed (its objects matched nothing).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    Confused,
-    Missed,
+crate::pub_enums! {
+    /// What a ranked line is: a true class taken for another, or missed (its objects matched nothing).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum Kind { Confused, Missed, }
 }
 
 /// One line of the Most confused / Most missed lists.
@@ -114,34 +106,11 @@ pub const RANK_MAX: usize = 5;
 crate::impl_fns! {
     /// Explanation shown in the confusion rail when no class qualifies for the ranked lists.
     pub(super) fn empty_rank_summary(conf: &[Vec<u32>]) -> &'static str => { if rank_confusions(conf, 1, 1).is_empty() { return "No confusions and no misses: every object was found as its own class."; } let k = conf.len().saturating_sub(1); if conf.iter().take(k).any(|r| r.iter().sum::<u32>() >= MIN_ROW) { "No class with 20 or more objects had errors; classes with fewer than 20 objects are shown in the matrix." } else { "Classes need at least 20 objects to rank here; see the matrix for per-class errors." } };
-}
-
-/// The strongest confusions and misses of an (n+1)×(n+1) matrix (last row and column: no object /
-/// missed), largest share of the true class first (ties: more objects first). Rows with fewer than
-/// `min_row` objects are skipped, so one stray box can't top the list; the false-positive row is not
-/// a true class and is left out.
-pub fn rank_confusions(conf: &[Vec<u32>], limit: usize, min_row: u32) -> Vec<Entry> {
-    let k = conf.len().saturating_sub(1);
-    let mut out = Vec::new();
-    for (r, row) in conf.iter().enumerate().take(k) {
-        let total: u32 = row.iter().sum();
-        if total < min_row {
-            continue;
-        }
-        for (c, &count) in row.iter().enumerate().take(k + 1) {
-            if c == r || count == 0 {
-                continue;
-            }
-            let kind = if c == k { Kind::Missed } else { Kind::Confused };
-            out.push(Entry { kind, r, c, count, total, v: count as f32 / total as f32 });
-        }
-    }
-    out.sort_by(|a, b| b.v.total_cmp(&a.v).then(b.count.cmp(&a.count)));
-    out.truncate(limit);
-    out
-}
-
-crate::impl_fns! {
+    /// The strongest confusions and misses of an (n+1)×(n+1) matrix (last row and column: no object /
+    /// missed), largest share of the true class first (ties: more objects first). Rows with fewer than
+    /// `min_row` objects are skipped, so one stray box can't top the list; the false-positive row is not
+    /// a true class and is left out.
+    pub fn rank_confusions(conf: &[Vec<u32>], limit: usize, min_row: u32) -> Vec<Entry> => { let k = conf.len().saturating_sub(1); let mut out = Vec::new(); for (r, row) in conf.iter().enumerate().take(k) { let total: u32 = row.iter().sum(); if total < min_row { continue; } for (c, &count) in row.iter().enumerate().take(k + 1) { if c == r || count == 0 { continue; } let kind = if c == k { Kind::Missed } else { Kind::Confused }; out.push(Entry { kind, r, c, count, total, v: count as f32 / total as f32 }); } } out.sort_by(|a, b| b.v.total_cmp(&a.v).then(b.count.cmp(&a.count))); out.truncate(limit); out };
     /// The share of every true object the model missed (the Missed column over all class rows); None
     /// without objects.
     pub fn missed_overall(conf: &[Vec<u32>]) -> Option<f32> => { let k = conf.len().checked_sub(1)?; let (mut total, mut miss) = (0u64, 0u64); for row in conf.iter().take(k) { total += row.iter().map(|&v| v as u64).sum::<u64>(); miss += row.get(k).copied().unwrap_or(0) as u64; } (total > 0).then_some(miss as f32 / total as f32) };
@@ -151,10 +120,7 @@ crate::impl_fns! {
 mod tests {
     use super::*;
 
-    fn contrast(a: Hsla, b: Hsla) -> f32 {
-        let (x, y) = (luminance(a), luminance(b));
-        (x.max(y) + 0.05) / (x.min(y) + 0.05)
-    }
+    crate::impl_fns! { fn contrast(a: Hsla, b: Hsla) -> f32 => { let (x, y) = (luminance(a), luminance(b)); (x.max(y) + 0.05) / (x.min(y) + 0.05) }; }
 
     #[test]
     fn confusion_ramp_contrast_oklab_and_ranking() {

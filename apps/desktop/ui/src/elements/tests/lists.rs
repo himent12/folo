@@ -287,9 +287,7 @@ fn div_scroll_handle_nested_chaining_empty_padded_negative_bounds_and_tooltip_su
     // Tooltip stays suppressed while mouse button held or file drag active.
     struct TipView;
     impl Render for TipView {
-        fn render(&mut self, _: &mut crate::Window, _: &mut crate::Context<Self>) -> impl IntoElement {
-            box_div(40., 16.).bg(rgb(0xabcdef))
-        }
+        crate::impl_fns! { fn render(&mut self, _: &mut crate::Window, _: &mut crate::Context<Self>) -> impl IntoElement => box_div(40., 16.).bg(rgb(0xabcdef)); }
     }
     let built = Rc::new(Cell::new(0usize));
     let b2 = built.clone();

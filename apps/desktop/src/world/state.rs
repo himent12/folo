@@ -33,15 +33,9 @@ crate::impl_fns! {
     pub fn is_world_vae(m: &WorldModel) -> bool => m.imgsz == 0;
 }
 
-/// Active sub-tab of the World Models screen.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum WorldTab {
-    #[default]
-    Playground,
-    Datasets,
-    Runs,
-    Models,
-    Rl,
+crate::pub_enums! {
+    /// Active sub-tab of the World Models screen.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)] pub enum WorldTab { #[default] Playground, Datasets, Runs, Models, Rl, }
 }
 
 impl WorldTab {
@@ -106,29 +100,14 @@ pub struct WorldNewRunForm => pub(super) fn new(
 }
 }
 
-/// One decoded counterfactual branch in the Playground comparison view.
-#[derive(Clone)]
-pub struct WorldBranchPreview {
-    pub label: String,
-    pub frames: Vec<WorldStepFrame>,
-    pub decoded: Option<Arc<RenderImage>>,
-    pub cumulative_reward: Option<f32>,
-    pub any_done: bool,
-}
-
-/// Non-mutating counterfactual rollout results branched from the current session state.
-#[derive(Clone)]
-pub struct WorldRolloutView {
-    pub start_step: u64,
-    pub latency_ms: f64,
-    pub branches: Vec<WorldBranchPreview>,
-}
-
-/// A decoded session image and the step it actually shows. The simulation can
-/// advance even when downloading the next image fails.
-pub struct SessionFrame {
-    pub step: u64,
-    pub image: Arc<RenderImage>,
+crate::pub_structs! {
+    /// One decoded counterfactual branch in the Playground comparison view.
+    #[derive(Clone)] pub struct WorldBranchPreview { pub label: String, pub frames: Vec<WorldStepFrame>, pub decoded: Option<Arc<RenderImage>>, pub cumulative_reward: Option<f32>, pub any_done: bool, }
+    /// Non-mutating counterfactual rollout results branched from the current session state.
+    #[derive(Clone)] pub struct WorldRolloutView { pub start_step: u64, pub latency_ms: f64, pub branches: Vec<WorldBranchPreview>, }
+    /// A decoded session image and the step it actually shows. The simulation can
+    /// advance even when downloading the next image fails.
+    pub struct SessionFrame { pub step: u64, pub image: Arc<RenderImage>, }
 }
 
 crate::struct_defaults! {

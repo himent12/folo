@@ -11,13 +11,9 @@ use super::{Load, Store};
 /// Maximum log lines retained in memory per run before older head lines are dropped.
 pub const LOG_BUFFER_CAP: usize = 2000;
 
-/// Loaded log lines plus omitted earlier count (`dropped`) and snapshot overlap state.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct LogHistory {
-    pub lines: Vec<LogLine>,
-    pub dropped: u64,
-    snapshot_cutoff: Option<String>,
-    snapshot_overlap: HashMap<(String, String), usize>,
+crate::pub_structs! {
+    /// Loaded log lines plus omitted earlier count (`dropped`) and snapshot overlap state.
+    #[derive(Clone, Debug, Default, PartialEq)] pub struct LogHistory { pub lines: Vec<LogLine>, pub dropped: u64, snapshot_cutoff: Option<String>, snapshot_overlap: HashMap<(String, String), usize>, }
 }
 
 impl LogHistory {
@@ -28,30 +24,14 @@ impl LogHistory {
     }
 }
 
-/// Chart-ready series derived from a run's metric history (x = fractional epochs / epoch index).
-#[derive(Clone, Default)]
-pub struct Derived {
-    pub loss: [Points; 4],
-    pub lr: Points,
-    pub ips: Points,
-    pub map50: Points,
-    pub map50_95: Points,
-    pub precision: Points,
-    pub recall: Points,
-    pub lr_max: f32,
-    pub ips_max: f32,
-    pub loss_max: [f32; 4],
-    pub loss_min: [f32; 4],
-}
-
-/// Full metric history of a run, extended live by SSE events.
-///
-/// The records and the epoch length are private: the chart series take in only what was appended, so a change to an
-/// older record has to reset them.
-pub struct RunData {
-    metrics: RunMetrics,
-    spe: u64,
-    history: RefCell<History>,
+crate::pub_structs! {
+    /// Chart-ready series derived from a run's metric history (x = fractional epochs / epoch index).
+    #[derive(Clone, Default)] pub struct Derived { pub loss: [Points; 4], pub lr: Points, pub ips: Points, pub map50: Points, pub map50_95: Points, pub precision: Points, pub recall: Points, pub lr_max: f32, pub ips_max: f32, pub loss_max: [f32; 4], pub loss_min: [f32; 4], }
+    /// Full metric history of a run, extended live by SSE events.
+    ///
+    /// The records and the epoch length are private: the chart series take in only what was appended, so a change to an
+    /// older record has to reset them.
+    pub struct RunData { metrics: RunMetrics, spe: u64, history: RefCell<History>, }
 }
 
 crate::struct_defaults! {
@@ -157,85 +137,13 @@ impl Store {
             if spe > 0 { run.steps_per_epoch = spe; }
             if epochs > 0 { run.epochs = epochs; }
         };
-    }
-
-    /// Install a run's metric history, merging live events buffered while loading.
-    pub fn install_run_data(&mut self, run_id: &str, data: ApiResult<RunData>) {
-        let mut load: Load<RunData> = data.into();
-        if let Load::Ready(d) = &mut load {
-            let known = self.lengths.get(run_id).map_or(0, |l| l.0);
-            d.set_spe(if known > 0 { known } else { self.run(run_id).map_or(0, |r| r.steps_per_epoch) });
-            for ev in self.pending.get(run_id).into_iter().flatten() {
-                match ev {
-                    RunEvent::Step(s) => d.push_step(*s),
-                    RunEvent::Epoch(e) => d.push_epoch(e.clone()),
-                    _ => {}
-                }
-            }
-        }
-        self.run_data.insert(run_id.to_string(), load);
-        self.prune_pending(run_id);
-    }
-
-    /// Install a run's log history, reconciling overlapping buffered SSE lines.
-    pub fn install_logs(&mut self, run_id: &str, logs: ApiResult<RunLogs>) {
-        let mut load: Load<LogHistory> = logs
-            .map(|l| {
-                let dropped = l.total.saturating_sub(l.lines.len() as u64);
-                let snapshot_cutoff = l.lines.iter().map(|x| x.t.as_str()).max().map(str::to_string);
-                let mut snapshot_overlap = HashMap::new();
-                for x in &l.lines {
-                    *snapshot_overlap.entry((x.t.clone(), x.message.clone())).or_insert(0) += 1;
-                }
-                LogHistory { lines: l.lines, dropped, snapshot_cutoff, snapshot_overlap }
-            })
-            .into();
-        if let Load::Ready(hist) = &mut load {
-            for ev in self.pending.get(run_id).into_iter().flatten() {
-                if let RunEvent::Log(l) = ev
-                    && !hist.consume_overlap(l)
-                {
-                    hist.lines.push(l.clone());
-                }
-            }
-            hist.lines.sort_by(|a, b| a.t.cmp(&b.t));
-            hist.trim_to_cap();
-            if hist.snapshot_overlap.is_empty() {
-                hist.snapshot_cutoff = None;
-            }
-        }
-        self.logs.insert(run_id.to_string(), load);
-        self.log_rev += 1;
-        self.prune_pending(run_id);
-    }
-
-    crate::impl_fns! {
+        /// Install a run's metric history, merging live events buffered while loading.
+        pub fn install_run_data(&mut self, run_id: &str, data: ApiResult<RunData>) => { let mut load: Load<RunData> = data.into(); if let Load::Ready(d) = &mut load { let known = self.lengths.get(run_id).map_or(0, |l| l.0); d.set_spe(if known > 0 { known } else { self.run(run_id).map_or(0, |r| r.steps_per_epoch) }); for ev in self.pending.get(run_id).into_iter().flatten() { match ev { RunEvent::Step(s) => d.push_step(*s), RunEvent::Epoch(e) => d.push_epoch(e.clone()), _ => {} } } } self.run_data.insert(run_id.to_string(), load); self.prune_pending(run_id); };
+        /// Install a run's log history, reconciling overlapping buffered SSE lines.
+        pub fn install_logs(&mut self, run_id: &str, logs: ApiResult<RunLogs>) => { let mut load: Load<LogHistory> = logs .map(|l| { let dropped = l.total.saturating_sub(l.lines.len() as u64); let snapshot_cutoff = l.lines.iter().map(|x| x.t.as_str()).max().map(str::to_string); let mut snapshot_overlap = HashMap::new(); for x in &l.lines { *snapshot_overlap.entry((x.t.clone(), x.message.clone())).or_insert(0) += 1; } LogHistory { lines: l.lines, dropped, snapshot_cutoff, snapshot_overlap } }) .into(); if let Load::Ready(hist) = &mut load { for ev in self.pending.get(run_id).into_iter().flatten() { if let RunEvent::Log(l) = ev && !hist.consume_overlap(l) { hist.lines.push(l.clone()); } } hist.lines.sort_by(|a, b| a.t.cmp(&b.t)); hist.trim_to_cap(); if hist.snapshot_overlap.is_empty() { hist.snapshot_cutoff = None; } } self.logs.insert(run_id.to_string(), load); self.log_rev += 1; self.prune_pending(run_id); };
         /// Re-apply streamed lengths after a run list refresh.
         pub fn sync_run_list(&mut self) => { let Some(runs) = self.runs.ready_mut() else { return }; for run in runs { let length = self.lengths.get(&run.id).copied().unwrap_or_default(); Self::apply_length(run, length); if let Some(Load::Ready(data)) = self.run_data.get_mut(&run.id) { data.set_spe(run.steps_per_epoch); } } };
-    }
-
-    fn invalidate_samples(&mut self, run_id: &str, finished: bool) {
-        if !finished {
-            self.samples_refresh_error.remove(run_id);
-        }
-        match self.samples.get_mut(run_id) {
-            Some(s @ Load::Failed(_)) => {
-                *s = Load::Idle;
-                self.samples_stale.remove(run_id);
-                self.samples_refresh_error.remove(run_id);
-            }
-            Some(Load::Loading) => {
-                self.samples_stale.insert(run_id.to_string());
-            }
-            Some(Load::Ready(_))
-                if !finished
-                    || self.samples_refresh_error.remove(run_id).is_some()
-                    || self.samples_refreshing.contains(run_id) =>
-            {
-                self.samples_stale.insert(run_id.to_string());
-            }
-            _ => {}
-        }
+        fn invalidate_samples(&mut self, run_id: &str, finished: bool) => { if !finished { self.samples_refresh_error.remove(run_id); } match self.samples.get_mut(run_id) { Some(s @ Load::Failed(_)) => { *s = Load::Idle; self.samples_stale.remove(run_id); self.samples_refresh_error.remove(run_id); } Some(Load::Loading) => { self.samples_stale.insert(run_id.to_string()); } Some(Load::Ready(_)) if !finished || self.samples_refresh_error.remove(run_id).is_some() || self.samples_refreshing.contains(run_id) => { self.samples_stale.insert(run_id.to_string()); } _ => {} } };
     }
 
     /// Apply one live SSE event to the run list, metric history, logs, and sample freshness state.
@@ -388,33 +296,9 @@ mod tests {
         assert_eq!((d.ips.len(), d.ips_max, d.lr_max, d.loss_max), (2, 145.0, 0.01, [1.2, 0.8, 0.5, 2.5]));
     }
 
-    /// The series as they were built before they could take single steps: from the whole history at once.
-    fn whole(d: &RunData) -> Derived {
-        let (spe, steps, epochs) = (d.spe as f32, &d.metrics.steps, &d.metrics.epochs);
-        let pts = |f: fn(&Step) -> f32| -> Points {
-            steps.iter().map(|s| (s.step as f32 / spe, f(s))).collect::<Vec<_>>().into()
-        };
-        let epts = |f: fn(&Epoch) -> f32| -> Points {
-            epochs.iter().map(|e| (e.epoch as f32, f(e))).collect::<Vec<_>>().into()
-        };
-        let finite = |f: fn(&Step) -> f32| steps.iter().map(f).filter(|v| v.is_finite());
-        let ips = steps.iter().map(|s| (s.step as f32 / spe, s.imgs_per_s)).filter(|p| p.1.is_finite());
-        Derived {
-            loss: LOSSES.map(pts),
-            lr: pts(|s| s.lr),
-            ips: ips.collect::<Vec<_>>().into(),
-            map50: epts(|e| e.val.map50),
-            map50_95: epts(|e| e.val.map50_95),
-            precision: epts(|e| e.val.precision),
-            recall: epts(|e| e.val.recall),
-            lr_max: finite(|s| s.lr).fold(0f32, f32::max),
-            ips_max: finite(|s| s.imgs_per_s).fold(0f32, f32::max),
-            loss_max: LOSSES.map(|f| finite(f).fold(0f32, f32::max)),
-            loss_min: LOSSES.map(|f| finite(f).filter(|v| *v > 0.).fold(f32::INFINITY, f32::min)),
-        }
-    }
-
     crate::impl_fns! {
+        /// The series as they were built before they could take single steps: from the whole history at once.
+        fn whole(d: &RunData) -> Derived => { let (spe, steps, epochs) = (d.spe as f32, &d.metrics.steps, &d.metrics.epochs); let pts = |f: fn(&Step) -> f32| -> Points { steps.iter().map(|s| (s.step as f32 / spe, f(s))).collect::<Vec<_>>().into() }; let epts = |f: fn(&Epoch) -> f32| -> Points { epochs.iter().map(|e| (e.epoch as f32, f(e))).collect::<Vec<_>>().into() }; let finite = |f: fn(&Step) -> f32| steps.iter().map(f).filter(|v| v.is_finite()); let ips = steps.iter().map(|s| (s.step as f32 / spe, s.imgs_per_s)).filter(|p| p.1.is_finite()); Derived { loss: LOSSES.map(pts), lr: pts(|s| s.lr), ips: ips.collect::<Vec<_>>().into(), map50: epts(|e| e.val.map50), map50_95: epts(|e| e.val.map50_95), precision: epts(|e| e.val.precision), recall: epts(|e| e.val.recall), lr_max: finite(|s| s.lr).fold(0f32, f32::max), ips_max: finite(|s| s.imgs_per_s).fold(0f32, f32::max), loss_max: LOSSES.map(|f| finite(f).fold(0f32, f32::max)), loss_min: LOSSES.map(|f| finite(f).filter(|v| *v > 0.).fold(f32::INFINITY, f32::min)), } };
         /// Everything in `d`, with floats as bits so that broken values compare too.
         fn bits(d: &Derived) -> (Vec<Vec<(u32, u32)>>, Vec<u32>) => { let series = d.loss.iter().chain([&d.lr, &d.ips, &d.map50, &d.map50_95, &d.precision, &d.recall]); let limits = d.loss_max.iter().chain(&d.loss_min).chain([&d.lr_max, &d.ips_max]); ( series.map(|p| p.iter().map(|p| (p.0.to_bits(), p.1.to_bits())).collect()).collect(), limits.map(|v| v.to_bits()).collect(), ) };
     }

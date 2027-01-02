@@ -269,52 +269,10 @@ impl FoloApp {
             .any()
     }
 
-    fn system_footer(&mut self, cx: &mut Cx<'_>) -> Option<AnyElement> {
-        let t = theme(cx);
-        let s = self.store.system.ready()?.clone();
-        let meter = |glyph, label: SharedString, value: String, frac: f32, color: Hsla| {
-            hstack(8.).flex_none().child(icon(glyph, 14., t.text_tertiary)).trio(
-                sm(t.text_secondary, label).nw(),
-                div().w(px(48.)).child(progress(&t, frac, color, 4.)),
-                sm_tnum(t.text_primary, value).nw(),
-            )
-        };
-        let mut row = div()
-            .min_h(px(40.))
-            .pad_xy(16., 8.)
-            .row()
-            .flex_wrap()
-            .gap_x(px(24.))
-            .justify_between()
-            .gap_y(px(6.))
-            .rule_t(&t);
-        if let Some(g) = s.gpus.first() {
-            row = row.child(match g.util {
-                Some(u) => {
-                    let (l, v, f, c) = gpu_meter_data(&t, g, u);
-                    meter("icons/microchip.svg", l, v, f, c).any()
-                }
-                None => sm(t.text_tertiary, gpu_label(g)).nw().any(),
-            });
-        }
-        let (mem, mem_text) = mem_meter_data(&s);
-        row = row.pair(
-            meter(
-                "icons/cpu.svg",
-                format!("CPU · {} threads", s.cpu.threads).into(),
-                format!("{:.0}%", s.cpu.util * 100.),
-                s.cpu.util,
-                t.text_tertiary,
-            ),
-            meter("icons/layers.svg", "Memory".into(), mem_text, mem, t.text_tertiary),
-        );
-        Some(row.any())
-    }
+    crate::impl_fns! { fn system_footer(&mut self, cx: &mut Cx<'_>) -> Option<AnyElement> => { let t = theme(cx); let s = self.store.system.ready()?.clone(); let meter = |glyph, label: SharedString, value: String, frac: f32, color: Hsla| { hstack(8.).flex_none().child(icon(glyph, 14., t.text_tertiary)).trio( sm(t.text_secondary, label).nw(), div().w(px(48.)).child(progress(&t, frac, color, 4.)), sm_tnum(t.text_primary, value).nw(), ) }; let mut row = div() .min_h(px(40.)) .pad_xy(16., 8.) .row() .flex_wrap() .gap_x(px(24.)) .justify_between() .gap_y(px(6.)) .rule_t(&t); if let Some(g) = s.gpus.first() { row = row.child(match g.util { Some(u) => { let (l, v, f, c) = gpu_meter_data(&t, g, u); meter("icons/microchip.svg", l, v, f, c).any() } None => sm(t.text_tertiary, gpu_label(g)).nw().any(), }); } let (mem, mem_text) = mem_meter_data(&s); row = row.pair( meter( "icons/cpu.svg", format!("CPU · {} threads", s.cpu.threads).into(), format!("{:.0}%", s.cpu.util * 100.), s.cpu.util, t.text_tertiary, ), meter("icons/layers.svg", "Memory".into(), mem_text, mem, t.text_tertiary), ); Some(row.any()) }; }
 }
 
-fn latest_score(v: Option<f32>) -> String {
-    v.map_or("–".into(), fmt_score)
-}
+crate::impl_fns! { fn latest_score(v: Option<f32>) -> String => v.map_or("–".into(), fmt_score); }
 
 #[cfg(test)]
 mod tests {

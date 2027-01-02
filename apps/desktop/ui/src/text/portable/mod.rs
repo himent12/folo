@@ -70,16 +70,9 @@ impl PlatformTextSystem for CosmicTextSystem {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct FontKey {
-    family: SharedString,
-    features: FontFeatures,
-}
-
-struct LoadedFont {
-    font: Arc<cosmic_text::Font>,
-    features: CosmicFontFeatures,
-    is_known_emoji_font: bool,
+crate::pub_structs! {
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)] struct FontKey { family: SharedString, features: FontFeatures, }
+    struct LoadedFont { font: Arc<cosmic_text::Font>, features: CosmicFontFeatures, is_known_emoji_font: bool, }
 }
 
 crate::struct_defaults! {
@@ -105,34 +98,7 @@ impl State {
         fn layout_one(&mut self, shaped: &ShapeLine, font_size: Pixels) -> Option<LayoutLine> => { let mut lines = Vec::with_capacity(1); shaped.layout_to_buffer(&mut self.scratch, font_size.0, None, Wrap::None, None, &mut lines, None); lines.into_iter().next() };
         fn add_fonts(&mut self, fonts: Vec<Cow<'static, [u8]>>) => { let db = self.font_system.db_mut(); for bytes in fonts { db.load_font_source(fontdb::Source::Binary(Arc::new(bytes))); } self.font_ids_by_family.clear(); };
         fn all_font_names(&self) -> Vec<String> => { let mut names: Vec<String> = self .font_system .db() .faces() .filter_map(|face| face.families.first().map(|f| f.0.clone())) .collect(); names.sort(); names.dedup(); names };
-    }
-
-    fn font_id(&mut self, font: &Font) -> Result<FontId> {
-        let key = FontKey { family: font.family.clone(), features: font.features.clone() };
-        let candidates = match self.font_ids_by_family.get(&key) {
-            Some(ids) => ids.clone(),
-            None => {
-                let mut ids = self.load_family(&font.family, &font.features)?;
-                if ids.is_empty() && !self.system_fonts_loaded {
-                    self.load_system_fonts();
-                    ids = self.load_family(&font.family, &font.features)?;
-                }
-                self.font_ids_by_family.insert(key, ids.clone());
-                ids
-            }
-        };
-        let properties: SmallVec<[FaceProperties; 4]> = candidates
-            .iter()
-            .map(|&id| {
-                self.font_system.db().face(self.loaded_fonts[id.0].font.id()).map(face_properties).unwrap_or(
-                    FaceProperties { weight: FontWeight::NORMAL, style: FontStyle::Normal, stretch: 100. },
-                )
-            })
-            .collect();
-        let query = FaceProperties { weight: font.weight, style: font.style, stretch: 100. };
-        let index = find_best_match(&properties, &query)
-            .context("requested font family contains no font matching the other parameters")?;
-        Ok(candidates[index])
+        fn font_id(&mut self, font: &Font) -> Result<FontId> => { let key = FontKey { family: font.family.clone(), features: font.features.clone() }; let candidates = match self.font_ids_by_family.get(&key) { Some(ids) => ids.clone(), None => { let mut ids = self.load_family(&font.family, &font.features)?; if ids.is_empty() && !self.system_fonts_loaded { self.load_system_fonts(); ids = self.load_family(&font.family, &font.features)?; } self.font_ids_by_family.insert(key, ids.clone()); ids } }; let properties: SmallVec<[FaceProperties; 4]> = candidates .iter() .map(|&id| { self.font_system.db().face(self.loaded_fonts[id.0].font.id()).map(face_properties).unwrap_or( FaceProperties { weight: FontWeight::NORMAL, style: FontStyle::Normal, stretch: 100. }, ) }) .collect(); let query = FaceProperties { weight: font.weight, style: font.style, stretch: 100. }; let index = find_best_match(&properties, &query) .context("requested font family contains no font matching the other parameters")?; Ok(candidates[index]) };
     }
 
     fn load_family(&mut self, name: &str, features: &FontFeatures) -> Result<SmallVec<[FontId; 4]>> {
@@ -210,83 +176,13 @@ impl State {
         }
     }
 
-    fn shape(&mut self, text: &str, font_size: Pixels, font_runs: &[FontRun]) -> Option<LayoutLine> {
-        let attrs = self.attrs_list(font_runs, 0);
-        let shaped = ShapeLine::new(&mut self.font_system, text, &attrs, Shaping::Advanced, 4);
-        let has_para_sep =
-            text.chars().any(|c| matches!(c, '\r' | '\u{001C}'..='\u{001E}' | '\u{0085}' | '\u{2029}'));
-        if !shaped.rtl || has_para_sep {
-            return self.layout_one(&shaped, font_size);
-        }
-        let lrm_len = '\u{200E}'.len_utf8();
-        let mut prefixed = String::with_capacity(lrm_len + text.len());
-        prefixed.push('\u{200E}');
-        prefixed.push_str(text);
-        let ltr_attrs = self.attrs_list(font_runs, lrm_len);
-        let shaped = ShapeLine::new(&mut self.font_system, &prefixed, &ltr_attrs, Shaping::Advanced, 4);
-        let mut line = self.layout_one(&shaped, font_size)?;
-        let mut dropped_w = 0.0f32;
-        line.glyphs.retain_mut(|g| {
-            if g.end <= lrm_len {
-                dropped_w += g.w;
-                false
-            } else {
-                g.start = g.start.saturating_sub(lrm_len);
-                g.end -= lrm_len;
-                g.x = (g.x - dropped_w).max(0.0);
-                true
-            }
-        });
-        line.w = (line.w - dropped_w).max(0.0);
-        Some(line)
-    }
-
-    fn attrs_list(&self, font_runs: &[FontRun], leading_prefix_len: usize) -> AttrsList {
-        let mut attrs_list = AttrsList::new(&Attrs::new());
-        let mut offset = 0;
-        for (i, run) in font_runs.iter().enumerate() {
-            let loaded = &self.loaded_fonts[run.font_id.0];
-            let face =
-                self.font_system.db().face(loaded.font.id()).expect("a loaded face is in the database");
-            let len = if i == 0 { run.len + leading_prefix_len } else { run.len };
-            attrs_list.add_span(
-                offset..(offset + len),
-                &Attrs::new()
-                    .metadata(run.font_id.0)
-                    .family(Family::Name(&face.families.first().expect("a face has a family").0))
-                    .stretch(face.stretch)
-                    .style(face.style)
-                    .weight(face.weight)
-                    .font_features(loaded.features.clone()),
-            );
-            offset += len;
-        }
-        attrs_list
-    }
-
     crate::impl_fns! {
+        fn shape(&mut self, text: &str, font_size: Pixels, font_runs: &[FontRun]) -> Option<LayoutLine> => { let attrs = self.attrs_list(font_runs, 0); let shaped = ShapeLine::new(&mut self.font_system, text, &attrs, Shaping::Advanced, 4); let has_para_sep = text.chars().any(|c| matches!(c, '\r' | '\u{001C}'..='\u{001E}' | '\u{0085}' | '\u{2029}')); if !shaped.rtl || has_para_sep { return self.layout_one(&shaped, font_size); } let lrm_len = '\u{200E}'.len_utf8(); let mut prefixed = String::with_capacity(lrm_len + text.len()); prefixed.push('\u{200E}'); prefixed.push_str(text); let ltr_attrs = self.attrs_list(font_runs, lrm_len); let shaped = ShapeLine::new(&mut self.font_system, &prefixed, &ltr_attrs, Shaping::Advanced, 4); let mut line = self.layout_one(&shaped, font_size)?; let mut dropped_w = 0.0f32; line.glyphs.retain_mut(|g| { if g.end <= lrm_len { dropped_w += g.w; false } else { g.start = g.start.saturating_sub(lrm_len); g.end -= lrm_len; g.x = (g.x - dropped_w).max(0.0); true } }); line.w = (line.w - dropped_w).max(0.0); Some(line) };
+        fn attrs_list(&self, font_runs: &[FontRun], leading_prefix_len: usize) -> AttrsList => { let mut attrs_list = AttrsList::new(&Attrs::new()); let mut offset = 0; for (i, run) in font_runs.iter().enumerate() { let loaded = &self.loaded_fonts[run.font_id.0]; let face = self.font_system.db().face(loaded.font.id()).expect("a loaded face is in the database"); let len = if i == 0 { run.len + leading_prefix_len } else { run.len }; attrs_list.add_span( offset..(offset + len), &Attrs::new() .metadata(run.font_id.0) .family(Family::Name(&face.families.first().expect("a face has a family").0)) .stretch(face.stretch) .style(face.style) .weight(face.weight) .font_features(loaded.features.clone()), ); offset += len; } attrs_list };
         fn cache_key(&self, params: &RenderGlyphParams) -> (CacheKey, i32) => { let font = &self.loaded_fonts[params.font_id.0].font; let shift_x = params.subpixel_variant.x as f32 / SUBPIXEL_VARIANTS_X as f32 / params.scale_factor; let shift_y = params.subpixel_variant.y as f32 / self.subpixel_variants_y.max(1) as f32; let (key, _, y) = CacheKey::new( font.id(), params.glyph_id.0 as u16, (params.font_size * params.scale_factor).into(), (shift_x, -shift_y), CacheKeyFlags::empty(), ); (key, -y) };
         fn image(&mut self, params: &RenderGlyphParams) -> Result<&SwashImage> => { let key = self.cache_key(params).0; if self.images.len() >= IMAGE_CACHE_ENTRIES && !self.images.contains_key(&key) { self.images.clear(); } let img = self .images .entry(key) .or_insert_with(|| self.swash.get_image_uncached(&mut self.font_system, key)); img.as_ref().with_context(|| format!("no image for {params:?}")) };
         fn raster_bounds(&mut self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> => { let dy = self.cache_key(params).1; let p = self.image(params)?.placement; Ok(Bounds { origin: point(DevicePixels(p.left), DevicePixels(dy - p.top)), size: size(DevicePixels(p.width as i32), DevicePixels(p.height as i32)), }) };
-    }
-
-    fn rasterize_glyph(
-        &mut self,
-        params: &RenderGlyphParams,
-        bounds: Bounds<DevicePixels>,
-    ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
-        if bounds.size.width.0 <= 0 || bounds.size.height.0 <= 0 {
-            bail!("glyph bounds are empty");
-        }
-        let img = self.image(params)?;
-        let pixels = img.placement.width as usize * img.placement.height as usize;
-        let data = match (img.content, params.is_emoji) {
-            (SwashContent::Color, true) => rgba_to_bgra_premultiplied(&img.data),
-            (SwashContent::Color, false) => img.data.as_chunks::<4>().0.iter().map(|p| p[3]).collect(),
-            (_, true) => img.data.iter().take(pixels).flat_map(|&a| [a, a, a, a]).collect(),
-            (_, false) => img.data.clone(),
-        };
-        Ok((bounds.size, data))
+        fn rasterize_glyph(&mut self, params: &RenderGlyphParams, bounds: Bounds<DevicePixels>,) -> Result<(Size<DevicePixels>, Vec<u8>)> => { if bounds.size.width.0 <= 0 || bounds.size.height.0 <= 0 { bail!("glyph bounds are empty"); } let img = self.image(params)?; let pixels = img.placement.width as usize * img.placement.height as usize; let data = match (img.content, params.is_emoji) { (SwashContent::Color, true) => rgba_to_bgra_premultiplied(&img.data), (SwashContent::Color, false) => img.data.as_chunks::<4>().0.iter().map(|p| p[3]).collect(), (_, true) => img.data.iter().take(pixels).flat_map(|&a| [a, a, a, a]).collect(), (_, false) => img.data.clone(), }; Ok((bounds.size, data)) };
     }
 }
 
@@ -297,32 +193,9 @@ crate::impl_fns! {
     fn rgba_to_bgra_premultiplied(rgba: &[u8]) -> Vec<u8> => { let pixels = rgba.as_chunks::<4>().0; let straight = pixels.iter().any(|p| p[0] > p[3] || p[1] > p[3] || p[2] > p[3]); let mut out = Vec::with_capacity(rgba.len()); for &[r, g, b, a] in pixels { let mul = |c: u8| if straight { ((c as u32 * a as u32 + 127) / 255) as u8 } else { c }; out.extend_from_slice(&[mul(b), mul(g), mul(r), a]); } out };
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct FaceProperties {
-    weight: FontWeight,
-    style: FontStyle,
-    stretch: f32,
-}
+crate::pub_structs! { #[derive(Clone, Copy, Debug, PartialEq)] struct FaceProperties { weight: FontWeight, style: FontStyle, stretch: f32, } }
 
-fn face_properties(face: &fontdb::FaceInfo) -> FaceProperties {
-    let style = match face.style {
-        fontdb::Style::Normal => FontStyle::Normal,
-        fontdb::Style::Italic => FontStyle::Italic,
-        fontdb::Style::Oblique => FontStyle::Oblique,
-    };
-    let stretch = match face.stretch {
-        fontdb::Stretch::UltraCondensed => 50.,
-        fontdb::Stretch::ExtraCondensed => 62.5,
-        fontdb::Stretch::Condensed => 75.,
-        fontdb::Stretch::SemiCondensed => 87.5,
-        fontdb::Stretch::Normal => 100.,
-        fontdb::Stretch::SemiExpanded => 112.5,
-        fontdb::Stretch::Expanded => 125.,
-        fontdb::Stretch::ExtraExpanded => 150.,
-        fontdb::Stretch::UltraExpanded => 200.,
-    };
-    FaceProperties { weight: FontWeight(face.weight.0.into()), style, stretch }
-}
+crate::impl_fns! { fn face_properties(face: &fontdb::FaceInfo) -> FaceProperties => { let style = match face.style { fontdb::Style::Normal => FontStyle::Normal, fontdb::Style::Italic => FontStyle::Italic, fontdb::Style::Oblique => FontStyle::Oblique, }; let stretch = match face.stretch { fontdb::Stretch::UltraCondensed => 50., fontdb::Stretch::ExtraCondensed => 62.5, fontdb::Stretch::Condensed => 75., fontdb::Stretch::SemiCondensed => 87.5, fontdb::Stretch::Normal => 100., fontdb::Stretch::SemiExpanded => 112.5, fontdb::Stretch::Expanded => 125., fontdb::Stretch::ExtraExpanded => 150., fontdb::Stretch::UltraExpanded => 200., }; FaceProperties { weight: FontWeight(face.weight.0.into()), style, stretch } }; }
 
 /// CSS Fonts level 3 §5.2 face matching (stretch -> style -> weight).
 fn find_best_match(candidates: &[FaceProperties], query: &FaceProperties) -> Option<usize> {
@@ -375,9 +248,7 @@ fn find_best_match(candidates: &[FaceProperties], query: &FaceProperties) -> Opt
 mod tests {
     use super::*;
 
-    fn face(weight: f32, style: FontStyle, stretch: f32) -> FaceProperties {
-        FaceProperties { weight: FontWeight(weight), style, stretch }
-    }
+    crate::impl_fns! { fn face(weight: f32, style: FontStyle, stretch: f32) -> FaceProperties => FaceProperties { weight: FontWeight(weight), style, stretch }; }
 
     #[test]
     fn css_matching_gamma_and_bgra_conversion() {

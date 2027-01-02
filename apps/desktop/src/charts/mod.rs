@@ -62,13 +62,7 @@ impl Series {
     }
 }
 
-#[derive(Clone)]
-pub struct Marker {
-    pub x: f32,
-    pub label: SharedString,
-    pub color: Hsla,
-    pub lane: Option<usize>,
-}
+crate::pub_structs! { #[derive(Clone)] pub struct Marker { pub x: f32, pub label: SharedString, pub color: Hsla, pub lane: Option<usize>, } }
 
 crate::struct_defaults! {
 pub struct LineChart => fn defaults(id: SharedString, series: Vec<Series>) {
@@ -104,9 +98,7 @@ pub struct LineChart => fn defaults(id: SharedString, series: Vec<Series>) {
 }
 
 impl LineChart {
-    pub fn new(id: impl Into<SharedString>, series: Vec<Series>) -> Self {
-        Self::defaults(id.into(), series)
-    }
+    crate::impl_fns! { pub fn new(id: impl Into<SharedString>, series: Vec<Series>) -> Self => Self::defaults(id.into(), series); }
 }
 
 crate::impl_fns! {
@@ -121,69 +113,9 @@ crate::impl_fns! {
     pub(super) fn paint_rounded(window: &mut Window, b: Bounds<Pixels>, r: f32, color: Hsla) => window.paint_quad(fill(b, color).corner_radii(px(r)));
     pub fn sparkline(t: &Theme, values: Arc<Vec<f32>>, color: Hsla, height: f32, live: bool) -> AnyElement => sparkline_in(t, values, color, height, live, None);
     pub(super) fn paint_text_aligned(w: &mut Window, cx: &mut App, text: &str, origin: Point<Pixels>, color: Hsla, sz: f32, align_right: bool,) -> Pixels => { let line = shape(w, text, sz, tnum_sans(), color); let o = if align_right { point(origin.x - line.width, origin.y) } else { origin }; let _ = line.paint(o, px(sz + 4.), w, cx); line.width };
-}
-
-/// Fit `text` inside `max_w` (trimming with `"…"` if needed), or `None` if nothing fits.
-pub(super) fn elide_text(window: &mut Window, text: &str, size_px: f32, max_w: Pixels) -> Option<String> {
-    if max_w <= px(0.) || text.is_empty() {
-        return None;
-    }
-    if text_width(window, text, size_px) <= max_w {
-        return Some(text.to_string());
-    }
-    if text_width(window, "…", size_px) > max_w {
-        return None;
-    }
-    let boundaries: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
-    let (mut lo, mut hi) = (0usize, boundaries.len());
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        let end = boundaries.get(mid).copied().unwrap_or(text.len());
-        if text_width(window, &format!("{}…", text[..end].trim_end()), size_px) <= max_w {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    let prefix = (lo > 0).then(|| text[..boundaries.get(lo).copied().unwrap_or(text.len())].trim_end())?;
-    (!prefix.is_empty()).then(|| format!("{prefix}…"))
-}
-
-pub(super) fn hover_canvas(
-    id: SharedString,
-    height: f32,
-    flex_none: bool,
-    on_hover: Option<HoverFn>,
-    hit: impl Fn(Bounds<Pixels>, Point<Pixels>) -> Option<f32> + 'static,
-    paint: impl FnOnce(Bounds<Pixels>, &Cell<Option<Bounds<Pixels>>>, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let cell: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
-    let (paint_cell, leave) = (cell.clone(), on_hover.clone());
-    div()
-        .id(folo_ui::ElementId::Name(id))
-        .w_full()
-        .h(px(height))
-        .when(flex_none, Styled::flex_none)
-        .when_some(on_hover, |d, f| {
-            let cell = cell.clone();
-            d.on_mouse_move(move |ev: &MouseMoveEvent, window, cx| {
-                if let Some(b) = cell.get()
-                    && b.size.width > px(0.)
-                    && b.size.height > px(0.)
-                {
-                    f(hit(b, ev.position), window, cx);
-                }
-            })
-        })
-        .when_some(leave, |d, f| {
-            d.on_hover(move |h, w, cx| {
-                if !h {
-                    f(None, w, cx)
-                }
-            })
-        })
-        .child(canvas(|_, _, _| (), move |b, _, w, cx| paint(b, &paint_cell, w, cx)).size_full())
-        .into_any_element()
+    /// Fit `text` inside `max_w` (trimming with `"…"` if needed), or `None` if nothing fits.
+    pub(super) fn elide_text(window: &mut Window, text: &str, size_px: f32, max_w: Pixels) -> Option<String> => { if max_w <= px(0.) || text.is_empty() { return None; }; if text_width(window, text, size_px) <= max_w { return Some(text.to_string()); }; if text_width(window, "…", size_px) > max_w { return None; } let boundaries: Vec<usize> = text.char_indices().map(|(i, _)| i).collect(); let (mut lo, mut hi) = (0usize, boundaries.len()); while lo < hi { let mid = lo + (hi - lo).div_ceil(2); let end = boundaries.get(mid).copied().unwrap_or(text.len()); if text_width(window, &format!("{}…", text[..end].trim_end()), size_px) <= max_w { lo = mid; } else { hi = mid - 1; } } let prefix = (lo > 0).then(|| text[..boundaries.get(lo).copied().unwrap_or(text.len())].trim_end())?; (!prefix.is_empty()).then(|| format!("{prefix}…")) };
+    pub(super) fn hover_canvas(id: SharedString, height: f32, flex_none: bool, on_hover: Option<HoverFn>, hit: impl Fn(Bounds<Pixels>, Point<Pixels>) -> Option<f32> + 'static, paint: impl FnOnce(Bounds<Pixels>, &Cell<Option<Bounds<Pixels>>>, &mut Window, &mut App) + 'static,) -> AnyElement => { let cell: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None)); let (paint_cell, leave) = (cell.clone(), on_hover.clone()); div() .id(folo_ui::ElementId::Name(id)) .w_full() .h(px(height)) .when(flex_none, Styled::flex_none) .when_some(on_hover, |d, f| { let cell = cell.clone(); d.on_mouse_move(move |ev: &MouseMoveEvent, window, cx| { if let Some(b) = cell.get() && b.size.width > px(0.) && b.size.height > px(0.) { f(hit(b, ev.position), window, cx); } }) }) .when_some(leave, |d, f| { d.on_hover(move |h, w, cx| { if !h { f(None, w, cx) } }) }) .child(canvas(|_, _, _| (), move |b, _, w, cx| paint(b, &paint_cell, w, cx)).size_full()) .into_any_element() };
 }
 
 /// Sparkline over an optional fixed value range `(lo, hi)`.

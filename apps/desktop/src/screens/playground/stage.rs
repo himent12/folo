@@ -16,69 +16,18 @@ use crate::viz::{DrawBox, Fit, hit_box, paint_image_with_boxes, to_image};
 /// Active Playground pointer drag anchor: `(origin_pointer, origin_pan)`.
 pub(super) type PlayDrag = (folo_ui::Point<Pixels>, (f32, f32));
 
-pub(super) struct CanvasPaneArgs {
-    pub id: &'static str,
-    pub is_b: bool,
-    pub image: Arc<RenderImage>,
-    pub dims: (f32, f32),
-    pub boxes: Vec<DrawBox>,
-    pub show_labels: bool,
-    pub dim: bool,
-    pub pad_px: f32,
-    pub zoom: f32,
-    pub pan: (f32, f32),
-    pub bounds_cell: Rc<Cell<Option<Bounds<Pixels>>>>,
-    pub hint: &'static str,
-    pub overlay: Option<AnyElement>,
-}
+crate::pub_structs! { pub(super) struct CanvasPaneArgs { pub id: &'static str, pub is_b: bool, pub image: Arc<RenderImage>, pub dims: (f32, f32), pub boxes: Vec<DrawBox>, pub show_labels: bool, pub dim: bool, pub pad_px: f32, pub zoom: f32, pub pan: (f32, f32), pub bounds_cell: Rc<Cell<Option<Bounds<Pixels>>>>, pub hint: &'static str, pub overlay: Option<AnyElement>, } }
 
-/// Applies a held-drag pointer move to Playground pan, clamps to the canvas bounds, and rebases
-/// any clamped axis so reversing direction past a pan limit moves immediately without a dead zone.
-pub(super) fn clamp_and_rebase_drag(
-    (from, pan0): PlayDrag,
-    pos: folo_ui::Point<Pixels>,
-    bounds: Option<Bounds<Pixels>>,
-    dims: (f32, f32),
-    zoom: f32,
-) -> ((f32, f32), PlayDrag) {
-    let raw = (pan0.0 + f32::from(pos.x - from.x), pan0.1 + f32::from(pos.y - from.y));
-    let next = bounds.map_or(raw, |b| crate::viz::clamp_pan(b, dims.0, dims.1, Fit::Contain, zoom, raw));
-    let (cx, cy) = ((next.0 - raw.0).abs() > 1e-4, (next.1 - raw.1).abs() > 1e-4);
-    let next_from = folo_ui::point(if cx { pos.x } else { from.x }, if cy { pos.y } else { from.y });
-    let next_pan0 = (if cx { next.0 } else { pan0.0 }, if cy { next.1 } else { pan0.1 });
-    (next, (next_from, next_pan0))
+crate::impl_fns! {
+    /// Applies a held-drag pointer move to Playground pan, clamps to the canvas bounds, and rebases
+    /// any clamped axis so reversing direction past a pan limit moves immediately without a dead zone.
+    pub(super) fn clamp_and_rebase_drag((from, pan0): PlayDrag, pos: folo_ui::Point<Pixels>, bounds: Option<Bounds<Pixels>>, dims: (f32, f32), zoom: f32,) -> ((f32, f32), PlayDrag) => { let raw = (pan0.0 + f32::from(pos.x - from.x), pan0.1 + f32::from(pos.y - from.y)); let next = bounds.map_or(raw, |b| crate::viz::clamp_pan(b, dims.0, dims.1, Fit::Contain, zoom, raw)); let (cx, cy) = ((next.0 - raw.0).abs() > 1e-4, (next.1 - raw.1).abs() > 1e-4); let next_from = folo_ui::point(if cx { pos.x } else { from.x }, if cy { pos.y } else { from.y }); let next_pan0 = (if cx { next.0 } else { pan0.0 }, if cy { next.1 } else { pan0.1 }); (next, (next_from, next_pan0)) };
 }
 
 impl FoloApp {
-    /// Shared zoom controls toolbar (`help`, `zoom-out`, `Fit / %`, `zoom-in`).
-    pub(super) fn play_zoom_bar(
-        &self,
-        help_tip: &'static str,
-        zoom: f32,
-        w: &mut Window,
-        cx: &mut Cx<'_>,
-    ) -> Div {
-        if zoom <= 1.0 && self.fh("play-fit", cx).is_focused(w) {
-            w.focus(&self.fh("play-zoom-in", cx));
-        }
-        let help = self.help_icon("play-view-help", help_tip, w, cx);
-        let readout = self.zoom_readout(
-            "play-fit",
-            zoom,
-            w,
-            cx,
-            act(|this, _, cx| {
-                (this.play_zoom, this.play_pan, this.play_drag) = (1.0, (0., 0.), None);
-                cx.notify();
-            }),
-        );
-        let mut u = self.kit(w, cx);
-        let out = u.ico("play-zoom-out", "icons/zoom-out.svg", "Zoom out (−)", |a, _, cx| {
-            a.play_zoom_by(1.0 / 1.4, cx)
-        });
-        let zin =
-            u.ico("play-zoom-in", "icons/zoom-in.svg", "Zoom in (+)", |a, _, cx| a.play_zoom_by(1.4, cx));
-        row(2.).child(div().pr(px(4.)).child(help)).trio(out, readout, zin)
+    crate::impl_fns! {
+        /// Shared zoom controls toolbar (`help`, `zoom-out`, `Fit / %`, `zoom-in`).
+        pub(super) fn play_zoom_bar(&self, help_tip: &'static str, zoom: f32, w: &mut Window, cx: &mut Cx<'_>,) -> Div => { if zoom <= 1.0 && self.fh("play-fit", cx).is_focused(w) { w.focus(&self.fh("play-zoom-in", cx)); } let help = self.help_icon("play-view-help", help_tip, w, cx); let readout = self.zoom_readout( "play-fit", zoom, w, cx, act(|this, _, cx| { (this.play_zoom, this.play_pan, this.play_drag) = (1.0, (0., 0.), None); cx.notify(); }), ); let mut u = self.kit(w, cx); let out = u.ico("play-zoom-out", "icons/zoom-out.svg", "Zoom out (−)", |a, _, cx| { a.play_zoom_by(1.0 / 1.4, cx) }); let zin = u.ico("play-zoom-in", "icons/zoom-in.svg", "Zoom in (+)", |a, _, cx| a.play_zoom_by(1.4, cx)); row(2.).child(div().pr(px(4.)).child(help)).trio(out, readout, zin) };
     }
 
     /// Shared interactive canvas pane with wheel zoom, drag pan, detection hit-testing, focus ring,

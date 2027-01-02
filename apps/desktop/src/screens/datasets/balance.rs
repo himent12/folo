@@ -11,34 +11,11 @@ use crate::app::DsTab;
 const SKEW_WARN: f64 = 5.0;
 const SKEW_SEVERE: f64 = 20.0;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum BalanceSeverity {
-    SingleOrEmpty,
-    Balanced,
-    Skewed,
-    Severe,
-}
+crate::pub_enums! { #[derive(Clone, Copy, PartialEq, Eq, Debug)] pub enum BalanceSeverity { SingleOrEmpty, Balanced, Skewed, Severe, } }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct ClassCountSummary {
-    pub index: u32,
-    pub name: String,
-    pub count: u64,
-    pub share: f64,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct ClassBalanceSummary {
-    pub total_images: u64,
-    pub total_boxes: u64,
-    pub empty_images: u64,
-    pub empty_share: f64,
-    pub dominant: Option<ClassCountSummary>,
-    pub rarest_present: Option<ClassCountSummary>,
-    pub zero_classes: Vec<(u32, String)>,
-    pub underrepresented_count: usize,
-    pub imbalance_ratio: Option<f64>,
-    pub severity: BalanceSeverity,
+crate::pub_structs! {
+    #[derive(Clone, Debug, PartialEq)] pub struct ClassCountSummary { pub index: u32, pub name: String, pub count: u64, pub share: f64, }
+    #[derive(Clone, Debug, PartialEq)] pub struct ClassBalanceSummary { pub total_images: u64, pub total_boxes: u64, pub empty_images: u64, pub empty_share: f64, pub dominant: Option<ClassCountSummary>, pub rarest_present: Option<ClassCountSummary>, pub zero_classes: Vec<(u32, String)>, pub underrepresented_count: usize, pub imbalance_ratio: Option<f64>, pub severity: BalanceSeverity, }
 }
 
 impl ClassBalanceSummary {
@@ -121,14 +98,7 @@ impl FoloApp {
         /// Jumps straight to the Images tab filtered to empty (unlabeled) images on dataset `ds_id`.
         pub fn jump_dataset_empty(&mut self, ds_id: String, window: &mut Window, cx: &mut Cx<'_>) => { self.clear_hidden_gallery_filters(&ds_id, cx); self.clear_class_for(&ds_id); self.ds_empty_of = Some(ds_id); self.focus_images_tab("ds-empty-chip", window, cx); };
         fn on_unfiltered_images(&self, ds_id: &str) -> bool => self.ds_tab == DsTab::Images && self.ds_split.is_none() && self.img_query(ds_id).trim().is_empty();
-    }
-
-    fn clear_hidden_gallery_filters(&mut self, ds_id: &str, cx: &mut Cx<'_>) {
-        self.ds_split = None;
-        if self.ds_img_dataset.as_deref() == Some(ds_id) && !self.ds_img_query.is_empty() {
-            self.ds_img_query.clear();
-            self.ds_img_search.update(cx, |i, cx| i.set_text("", cx));
-        }
+        fn clear_hidden_gallery_filters(&mut self, ds_id: &str, cx: &mut Cx<'_>) => { self.ds_split = None; if self.ds_img_dataset.as_deref() == Some(ds_id) && !self.ds_img_query.is_empty() { self.ds_img_query.clear(); self.ds_img_search.update(cx, |i, cx| i.set_text("", cx)); } };
     }
 
     /// Compact inline quality & balance indicators placed on the right side of the Dataset Detail tab bar.

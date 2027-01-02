@@ -20,31 +20,13 @@ crate::impl_fns! {
     pub fn is_supported_image_ext(path: &Path) -> bool => path.extension().and_then(|e| e.to_str()).is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png" | "bmp" | "webp"));
     /// Fast 64-bit FNV-1a fingerprint of raw file bytes so in-place file replacements invalidate caches.
     pub fn bytes_fingerprint(bytes: &[u8]) -> u64 => bytes.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3));
+    /// Scans `dir` (top-level regular files) for supported images sorted deterministically by filename.
+    pub fn scan_image_folder(dir: &Path) -> ApiResult<(Vec<PathBuf>, usize)> => { let entries = std::fs::read_dir(dir) .map_err(|e| ApiError::new("read_failed", format!("Could not read folder: {e}")))?; let mut found: Vec<(String, PathBuf)> = entries .flatten() .filter_map(|e| { let path = e.path(); (path.is_file() && is_supported_image_ext(&path)) .then(|| (e.file_name().to_string_lossy().to_ascii_lowercase(), path)) }) .collect(); found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1))); let truncated = found.len().saturating_sub(MAX_BATCH_FILES); found.truncate(MAX_BATCH_FILES); Ok((found.into_iter().map(|(_, p)| p).collect(), truncated)) };
 }
 
-/// Scans `dir` (top-level regular files) for supported images sorted deterministically by filename.
-pub fn scan_image_folder(dir: &Path) -> ApiResult<(Vec<PathBuf>, usize)> {
-    let entries = std::fs::read_dir(dir)
-        .map_err(|e| ApiError::new("read_failed", format!("Could not read folder: {e}")))?;
-    let mut found: Vec<(String, PathBuf)> = entries
-        .flatten()
-        .filter_map(|e| {
-            let path = e.path();
-            (path.is_file() && is_supported_image_ext(&path))
-                .then(|| (e.file_name().to_string_lossy().to_ascii_lowercase(), path))
-        })
-        .collect();
-    found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    let truncated = found.len().saturating_sub(MAX_BATCH_FILES);
-    found.truncate(MAX_BATCH_FILES);
-    Ok((found.into_iter().map(|(_, p)| p).collect(), truncated))
-}
-
-/// Where a Playground batch item's pixels come from.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PlayBatchSource {
-    File(PathBuf),
-    Dataset { dataset_id: String, image_id: String },
+crate::pub_enums! {
+    /// Where a Playground batch item's pixels come from.
+    #[derive(Clone, Debug, PartialEq, Eq)] pub enum PlayBatchSource { File(PathBuf), Dataset { dataset_id: String, image_id: String }, }
 }
 
 /// Active QA filter on the Playground batch filmstrip and Batch Summary CSV export.
@@ -91,21 +73,14 @@ impl BatchItemResult {
     }
 }
 
-/// Lifecycle state of one item in the Playground batch filmstrip.
-#[derive(Clone, Debug)]
-pub enum BatchItemStatus {
-    Pending,
-    Running,
-    Done(Box<BatchItemResult>),
-    Failed(String),
+crate::pub_enums! {
+    /// Lifecycle state of one item in the Playground batch filmstrip.
+    #[derive(Clone, Debug)] pub enum BatchItemStatus { Pending, Running, Done(Box<BatchItemResult>), Failed(String), }
 }
 
-/// One image queued in Playground batch mode.
-#[derive(Clone, Debug)]
-pub struct PlayBatchItem {
-    pub name: SharedString,
-    pub source: PlayBatchSource,
-    pub status: BatchItemStatus,
+crate::pub_structs! {
+    /// One image queued in Playground batch mode.
+    #[derive(Clone, Debug)] pub struct PlayBatchItem { pub name: SharedString, pub source: PlayBatchSource, pub status: BatchItemStatus, }
 }
 
 /// Counts and matching image indices for one rendering of the filmstrip.
@@ -144,45 +119,9 @@ pub struct PlayBatchState {
     pub line: Arc<AtomicU64>,
 }
 
-/// Builds display/export names for local file paths, extending ancestor directory components until unique.
-pub fn disambiguate_file_labels(paths: &[PathBuf]) -> Vec<SharedString> {
-    let parts: Vec<Vec<String>> = paths
-        .iter()
-        .map(|p| {
-            p.components()
-                .filter_map(|c| match c {
-                    std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
-                    _ => None,
-                })
-                .collect()
-        })
-        .collect();
-    let mut depths = vec![1usize; paths.len()];
-    let label_at = |i: usize, d: usize| {
-        let c = &parts[i];
-        if c.is_empty() {
-            paths[i].to_string_lossy().into_owned()
-        } else {
-            c[c.len() - d.min(c.len())..].join("/")
-        }
-    };
-    loop {
-        let mut counts: std::collections::HashMap<String, Vec<usize>> = Default::default();
-        for (i, &d) in depths.iter().enumerate() {
-            counts.entry(label_at(i, d)).or_default().push(i);
-        }
-        let mut expanded = false;
-        for &i in counts.values().filter(|v| v.len() > 1).flatten() {
-            if depths[i] < parts[i].len() {
-                depths[i] += 1;
-                expanded = true;
-            }
-        }
-        if !expanded {
-            break;
-        }
-    }
-    (0..paths.len()).map(|i| label_at(i, depths[i]).into()).collect()
+crate::impl_fns! {
+    /// Builds display/export names for local file paths, extending ancestor directory components until unique.
+    pub fn disambiguate_file_labels(paths: &[PathBuf]) -> Vec<SharedString> => { let parts: Vec<Vec<String>> = paths .iter() .map(|p| { p.components() .filter_map(|c| match c { std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()), _ => None, }) .collect() }) .collect(); let mut depths = vec![1usize; paths.len()]; let label_at = |i: usize, d: usize| { let c = &parts[i]; if c.is_empty() { paths[i].to_string_lossy().into_owned() } else { c[c.len() - d.min(c.len())..].join("/") } }; loop { let mut counts: std::collections::HashMap<String, Vec<usize>> = Default::default(); for (i, &d) in depths.iter().enumerate() { counts.entry(label_at(i, d)).or_default().push(i); } let mut expanded = false; for &i in counts.values().filter(|v| v.len() > 1).flatten() { if depths[i] < parts[i].len() { depths[i] += 1; expanded = true; } }; if !expanded { break; } } (0..paths.len()).map(|i| label_at(i, depths[i]).into()).collect() };
 }
 
 impl PlayBatchState {
@@ -202,22 +141,8 @@ impl PlayBatchState {
         pub fn invalidate_for_thresholds(&mut self, conf: f32, per_class: &BTreeMap<u32, f32>) => self.reset_where(|s| matches!(s, BatchItemStatus::Done(res) if !thresholds_match(&res.per_class_conf, res.floor, conf, per_class)));
         /// Unified effective class filter for batch matching, filmstrip counts, and Summary CSV.
         pub fn effective_class(&self, play_class: Option<u32>) -> Option<u32> => match self.qa_filter { BatchQaFilter::ByClass(cid) => Some(cid), _ => play_class };
-    }
-
-    /// Computes the next item index in `filtered` when stepping by `delta` (`-1` or `+1`).
-    pub fn next_filtered_index(&self, filtered: &[usize], delta: i32) -> Option<usize> {
-        if filtered.is_empty() {
-            return None;
-        }
-        if let Some(pos) = filtered.iter().position(|&i| i == self.active) {
-            return (filtered.len() > 1)
-                .then(|| filtered[((pos as i32 + delta).rem_euclid(filtered.len() as i32)) as usize]);
-        }
-        if delta >= 0 {
-            filtered.iter().copied().find(|&i| i > self.active).or_else(|| filtered.first().copied())
-        } else {
-            filtered.iter().copied().rev().find(|&i| i < self.active).or_else(|| filtered.last().copied())
-        }
+        /// Computes the next item index in `filtered` when stepping by `delta` (`-1` or `+1`).
+        pub fn next_filtered_index(&self, filtered: &[usize], delta: i32) -> Option<usize> => { if filtered.is_empty() { return None; }; if let Some(pos) = filtered.iter().position(|&i| i == self.active) { return (filtered.len() > 1) .then(|| filtered[((pos as i32 + delta).rem_euclid(filtered.len() as i32)) as usize]); }; if delta >= 0 { filtered.iter().copied().find(|&i| i > self.active).or_else(|| filtered.first().copied()) } else { filtered.iter().copied().rev().find(|&i| i < self.active).or_else(|| filtered.last().copied()) } };
     }
 }
 
@@ -230,16 +155,9 @@ crate::impl_fns! {
     pub(crate) fn batch_action_labels(compare_on: bool, all_fresh: bool) -> (&'static str, &'static str, &'static str) => if compare_on { (if all_fresh { "Re-run all (A)" } else { "Run all (A)" }, "Batch JSON (A)", "Batch CSV (A)") } else { (if all_fresh { "Re-run all" } else { "Run all" }, "Batch JSON", "Batch CSV") };
 }
 
-/// Current Model A settings and results, borrowed together for a render, action or export.
-pub(crate) struct BatchView<'a> {
-    pub batch: &'a PlayBatchState,
-    pub model_id: Option<&'a str>,
-    pub iou: super::PlayIou,
-    pub target: Option<crate::local::Target>,
-    pub conf: f32,
-    pub per_class: &'a BTreeMap<u32, f32>,
-    pub class: Option<u32>,
-    pub e2e: bool,
+crate::pub_structs! {
+    /// Current Model A settings and results, borrowed together for a render, action or export.
+    pub(crate) struct BatchView['a] { pub batch: &'a PlayBatchState, pub model_id: Option<&'a str>, pub iou: super::PlayIou, pub target: Option<crate::local::Target>, pub conf: f32, pub per_class: &'a BTreeMap<u32, f32>, pub class: Option<u32>, pub e2e: bool, }
 }
 
 impl<'a> BatchView<'a> {

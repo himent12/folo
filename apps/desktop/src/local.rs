@@ -23,12 +23,9 @@ pub mod arch {
     /// Feature flag advertised on `/api/system` when `folo2-*` training & inference are supported.
     pub const FEATURE_FOLO2_ARCH: &str = "folo2_arch";
 
-    /// Model architecture family: FOLO v1 (`folo-*`) or FOLO v2-Iso (`folo2-*`).
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-    pub enum ArchFamily {
-        #[default]
-        Folo,
-        Folo2,
+    crate::pub_enums! {
+        /// Model architecture family: FOLO v1 (`folo-*`) or FOLO v2-Iso (`folo2-*`).
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)] pub enum ArchFamily { #[default] Folo, Folo2, }
     }
 
     impl ArchFamily {
@@ -39,11 +36,9 @@ pub mod arch {
         }
     }
 
-    /// Full architecture identity (`folo-n..x` or `folo2-n..x`).
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-    pub struct ModelArch {
-        pub family: ArchFamily,
-        pub scale: Arch,
+    crate::pub_structs! {
+        /// Full architecture identity (`folo-n..x` or `folo2-n..x`).
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)] pub struct ModelArch { pub family: ArchFamily, pub scale: Arch, }
     }
 
     /// `(name, suffix, fused_params, gflops_640, act_mib_640)` per family and scale.
@@ -140,22 +135,14 @@ pub mod arch {
     }
 }
 
-/// Where a local prediction runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Target {
-    Gpu,
-    Cpu,
+crate::pub_enums! {
+    /// Where a local prediction runs.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum Target { Gpu, Cpu, }
 }
 
 const KEEP: usize = 2;
 
-struct Loaded {
-    server: String,
-    model_id: String,
-    target: Target,
-    etag: String,
-    predictor: Arc<Mutex<Predictor>>,
-}
+crate::pub_structs! { struct Loaded { server: String, model_id: String, target: Target, etag: String, predictor: Arc<Mutex<Predictor>>, } }
 
 static CACHE: Mutex<Vec<Loaded>> = Mutex::new(Vec::new());
 static LOAD: Mutex<()> = Mutex::new(());
@@ -164,11 +151,7 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Generation(u64);
 
-#[derive(Clone, Debug)]
-pub struct Ticket {
-    line: Arc<AtomicU64>,
-    n: u64,
-}
+crate::pub_structs! { #[derive(Clone, Debug)] pub struct Ticket { line: Arc<AtomicU64>, n: u64, } }
 
 impl Ticket {
     crate::impl_fns! {
@@ -182,20 +165,8 @@ crate::impl_fns! {
     pub fn generation() -> Generation => Generation(GENERATION.load(Ordering::SeqCst));
     fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> => m.lock().unwrap_or_else(|e| e.into_inner());
     fn invalidate_cache() => { GENERATION.fetch_add(1, Ordering::SeqCst); lock(&CACHE).clear(); };
-}
-
-/// Shared local GPU device and adapter name (initializes `folo-gpu` once; call off UI thread).
-pub fn gpu() -> Result<(Device, String), String> {
-    static GPU: OnceLock<Result<(Device, String), String>> = OnceLock::new();
-    GPU.get_or_init(|| {
-        let device = folo_gpu::init().map_err(|e| e.to_string())?;
-        let ctx = folo_gpu::GpuContext::shared().map_err(|e| e.to_string())?;
-        Ok((device, ctx.summary().name.clone()))
-    })
-    .clone()
-}
-
-crate::impl_fns! {
+    /// Shared local GPU device and adapter name (initializes `folo-gpu` once; call off UI thread).
+    pub fn gpu() -> Result<(Device, String), String> => { static GPU: OnceLock<Result<(Device, String), String>> = OnceLock::new(); GPU.get_or_init(|| { let device = folo_gpu::init().map_err(|e| e.to_string())?; let ctx = folo_gpu::GpuContext::shared().map_err(|e| e.to_string())?; Ok((device, ctx.summary().name.clone())) }) .clone() };
     fn engine_error(e: impl Into<folo_vision::Error>) -> ApiError => { let e = e.into(); match e.code() { "gpu_out_of_memory" => ApiError::new("gpu_out_of_memory", e.summary()) .with_hint("Run it on the Local CPU, or on the server."), code @ ("invalid_weights" | "invalid_config") => ApiError::new(code, e.summary()), _ => ApiError::new("local_inference_failed", e.summary()), } };
     fn device(target: Target) -> ApiResult<(Device, String)> => match target { Target::Cpu => Ok((Device::Cpu, "CPU".into())), Target::Gpu => gpu().map(|(d, name)| (d, crate::ui::short_gpu(&name))).map_err(|e| { ApiError::new("no_gpu", format!("No GPU for local inference: {e}")) .with_hint("Choose Local CPU, or run on the server.") }), };
 }
@@ -258,34 +229,9 @@ pub fn forget_all() {
     invalidate_cache();
 }
 
-/// Run a prediction locally (`device` reported as `"local:<name>"`).
-pub fn predict(
-    api: &dyn Backend,
-    req: &PredictRequest,
-    target: Target,
-    generation: Generation,
-    ticket: &Ticket,
-) -> ApiResult<PredictResponse> {
-    ticket.check()?;
-    let (_, name) = device(target)?;
-    let encoded;
-    let bytes: &[u8] = match &req.input {
-        PredictInput::File { bytes, .. } => bytes,
-        PredictInput::Dataset { dataset_id, image_id } => match api.image(dataset_id, image_id, None)? {
-            ImageData::Encoded(b) => {
-                encoded = b;
-                &encoded
-            }
-            ImageData::Rgba { .. } => {
-                return Err(ApiError::new("not_supported", "Local inference needs an encoded image"));
-            }
-        },
-    };
-    let pred = predictor_with(&api.describe(), &req.model_id, target, generation, |etag| {
-        ticket.check()?;
-        api.model_weights(&req.model_id, etag)
-    })?;
-    run(&pred, bytes, req, &name, ticket)
+crate::impl_fns! {
+    /// Run a prediction locally (`device` reported as `"local:<name>"`).
+    pub fn predict(api: &dyn Backend, req: &PredictRequest, target: Target, generation: Generation, ticket: &Ticket,) -> ApiResult<PredictResponse> => { ticket.check()?; let (_, name) = device(target)?; let encoded; let bytes: &[u8] = match &req.input { PredictInput::File { bytes, .. } => bytes, PredictInput::Dataset { dataset_id, image_id } => match api.image(dataset_id, image_id, None)? { ImageData::Encoded(b) => { encoded = b; &encoded } ImageData::Rgba { .. } => { return Err(ApiError::new("not_supported", "Local inference needs an encoded image")); } }, }; let pred = predictor_with(&api.describe(), &req.model_id, target, generation, |etag| { ticket.check()?; api.model_weights(&req.model_id, etag) })?; run(&pred, bytes, req, &name, ticket) };
 }
 
 /// Profile `fast`, `balanced`, and `accurate` presets locally on GPU or CPU (`device` reported as `"local:<name>"`).
@@ -423,22 +369,8 @@ mod tests {
 
     pub(super) static SERIAL: Mutex<()> = Mutex::new(());
 
-    fn weights() -> Vec<u8> {
-        static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
-        BYTES
-            .get_or_init(|| {
-                let mut m =
-                    folo_vision::FoloModel::new(folo_vision::ModelConfig::new("n", 2).unwrap()).unwrap();
-                m.set_classes(vec!["circle".into(), "square".into()]).unwrap();
-                m.set_imgsz(64);
-                let path = folo_test_support::TestFile::new("desktop-local", "m.folo");
-                m.export(&path, folo_nn::io::FloatDType::F16).unwrap();
-                std::fs::read(&path).unwrap()
-            })
-            .clone()
-    }
-
     crate::impl_fns! {
+        fn weights() -> Vec<u8> => { static BYTES: OnceLock<Vec<u8>> = OnceLock::new(); BYTES .get_or_init(|| { let mut m = folo_vision::FoloModel::new(folo_vision::ModelConfig::new("n", 2).unwrap()).unwrap(); m.set_classes(vec!["circle".into(), "square".into()]).unwrap(); m.set_imgsz(64); let path = folo_test_support::TestFile::new("desktop-local", "m.folo"); m.export(&path, folo_nn::io::FloatDType::F16).unwrap(); std::fs::read(&path).unwrap() }) .clone() };
         fn png(w: u32, h: u32) -> Vec<u8> => { let img = image::RgbImage::from_fn(w, h, |x, y| image::Rgb([(x * 4) as u8, (y * 4) as u8, 128])); let mut out = std::io::Cursor::new(Vec::new()); img.write_to(&mut out, image::ImageFormat::Png).unwrap(); out.into_inner() };
         fn test_req_input(model_id: &str, input: PredictInput) -> PredictRequest => PredictRequest { model_id: model_id.into(), input, preset: Some(crate::api::InferencePreset::Balanced), conf: 0.05, iou: 0.7, iou_override: false, max_det: 300, per_class_conf: None, conf_inclusive: false, options: Default::default(), };
         fn test_req(model_id: &str, bytes: Vec<u8>) -> PredictRequest => test_req_input(model_id, PredictInput::File { name: "x.png".into(), bytes: Arc::new(bytes) });

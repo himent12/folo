@@ -35,17 +35,10 @@ impl FocusId {
     pub(crate) fn contains(&self, other: FocusId, w: &Window) -> bool { w.rendered_frame.dispatch_tree.focus_contains(*self, other) }
 }
 
-pub(crate) struct FocusRef {
-    pub(crate) ref_count: AtomicUsize,
-    pub(crate) tab_stop: bool,
-    pub(crate) tab_index: isize,
-}
-
-/// Every live focus handle (owned by the app, shared with each handle).
-#[derive(Default)]
-pub struct FocusMap {
-    pub(crate) handles: RwLock<HashMap<FocusId, FocusRef>>,
-    pub(crate) next_id: AtomicU64,
+crate::pub_structs! {
+    pub(crate) struct FocusRef { pub(crate) ref_count: AtomicUsize, pub(crate) tab_stop: bool, pub(crate) tab_index: isize, }
+    /// Every live focus handle (owned by the app, shared with each handle).
+    #[derive(Default)] pub struct FocusMap { pub(crate) handles: RwLock<HashMap<FocusId, FocusRef>>, pub(crate) next_id: AtomicU64, }
 }
 
 /// A focusable handle: track with `.track_focus(&handle)`, focus with `window.focus(&handle)`.
@@ -100,11 +93,9 @@ impl fmt::Debug for FocusHandle {
     crate::impl_fns! { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result => f.debug_struct("FocusHandle").field("id", &self.id).finish(); }
 }
 
-/// A focus handle that does not keep its id alive.
-#[derive(Clone)]
-pub struct WeakFocusHandle {
-    pub(crate) id: FocusId,
-    pub(crate) handles: Weak<FocusMap>,
+crate::pub_structs! {
+    /// A focus handle that does not keep its id alive.
+    #[derive(Clone)] pub struct WeakFocusHandle { pub(crate) id: FocusId, pub(crate) handles: Weak<FocusMap>, }
 }
 
 impl WeakFocusHandle {
@@ -128,42 +119,19 @@ pub(crate) struct DispatchNodeId(pub(crate) usize);
 pub(crate) type KeyListener = Rc<dyn Fn(&dyn std::any::Any, DispatchPhase, &mut Window, &mut App)>;
 pub(crate) type ActionListener = Rc<dyn Fn(&dyn std::any::Any, DispatchPhase, &mut Window, &mut App)>;
 
-#[derive(Clone)]
-pub(crate) struct DispatchActionListener {
-    pub(crate) action_type: TypeId,
-    pub(crate) listener: ActionListener,
-}
-
-#[derive(Default)]
-pub(crate) struct DispatchNode {
-    pub(crate) key_listeners: Vec<KeyListener>,
-    pub(crate) action_listeners: Vec<DispatchActionListener>,
-    pub(crate) context: Option<KeyContext>,
-    pub(crate) focus_id: Option<FocusId>,
-    pub(crate) parent: Option<DispatchNodeId>,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct TabStop {
-    pub(crate) focus_id: FocusId,
-    pub(crate) tab_index: isize,
-    pub(crate) tab_stop: bool,
+crate::pub_structs! {
+    #[derive(Clone)] pub(crate) struct DispatchActionListener { pub(crate) action_type: TypeId, pub(crate) listener: ActionListener, }
+    #[derive(Default)] pub(crate) struct DispatchNode { pub(crate) key_listeners: Vec<KeyListener>, pub(crate) action_listeners: Vec<DispatchActionListener>, pub(crate) context: Option<KeyContext>, pub(crate) focus_id: Option<FocusId>, pub(crate) parent: Option<DispatchNodeId>, }
+    #[derive(Clone, Copy, Debug)] pub(crate) struct TabStop { pub(crate) focus_id: FocusId, pub(crate) tab_index: isize, pub(crate) tab_stop: bool, }
 }
 
 pub(crate) struct KeyMatch {
     pub(crate) bindings: SmallVec<[Box<dyn Action>; 1]>,
 }
 
-/// The key dispatch tree: nodes, contexts, listeners, focus ids, and Tab stops.
-#[derive(Default)]
-pub struct DispatchTree {
-    pub(crate) nodes: Vec<DispatchNode>,
-    pub(crate) node_stack: Vec<DispatchNodeId>,
-    pub(crate) context_stack: Vec<KeyContext>,
-    pub(crate) focusable_node_ids: HashMap<FocusId, DispatchNodeId>,
-    pub(crate) tab_stops: Vec<TabStop>,
-    pub(crate) tab_stop_last_index: HashMap<FocusId, usize>,
-    pub(crate) keymap: Option<Rc<RefCell<Keymap>>>,
+crate::pub_structs! {
+    /// The key dispatch tree: nodes, contexts, listeners, focus ids, and Tab stops.
+    #[derive(Default)] pub struct DispatchTree { pub(crate) nodes: Vec<DispatchNode>, pub(crate) node_stack: Vec<DispatchNodeId>, pub(crate) context_stack: Vec<KeyContext>, pub(crate) focusable_node_ids: HashMap<FocusId, DispatchNodeId>, pub(crate) tab_stops: Vec<TabStop>, pub(crate) tab_stop_last_index: HashMap<FocusId, usize>, pub(crate) keymap: Option<Rc<RefCell<Keymap>>>, }
 }
 
 impl DispatchTree {
@@ -183,54 +151,12 @@ impl DispatchTree {
         pub(crate) fn root_node_id(&self) -> Option<DispatchNodeId> => (!self.nodes.is_empty()).then_some(DispatchNodeId(0));
         pub(crate) fn push_node(&mut self) -> DispatchNodeId => { let parent = self.node_stack.last().copied(); let node_id = DispatchNodeId(self.nodes.len()); self.nodes.push(DispatchNode { parent, ..Default::default() }); self.node_stack.push(node_id); node_id };
         pub(crate) fn pop_node(&mut self) => if let Some(node_id) = self.node_stack.pop() && self.nodes[node_id.0].context.is_some() { self.context_stack.pop(); };
-    }
-
-    pub(crate) fn set_active_node(&mut self, node_id: DispatchNodeId) {
-        let parent = self.nodes[node_id.0].parent;
-        while self.node_stack.last().copied() != parent && !self.node_stack.is_empty() {
-            self.pop_node();
-        }
-        if self.node_stack.last().copied() == parent {
-            self.node_stack.push(node_id);
-            if let Some(context) = self.nodes[node_id.0].context.clone() {
-                self.context_stack.push(context);
-            }
-        } else {
-            let mut current = Some(node_id);
-            while let Some(id) = current {
-                let node = &self.nodes[id.0];
-                if let Some(context) = node.context.clone() {
-                    self.context_stack.push(context);
-                }
-                self.node_stack.push(id);
-                current = node.parent;
-            }
-            self.context_stack.reverse();
-            self.node_stack.reverse();
-        }
-    }
-
-    crate::impl_fns! {
+        pub(crate) fn set_active_node(&mut self, node_id: DispatchNodeId) => { let parent = self.nodes[node_id.0].parent; while self.node_stack.last().copied() != parent && !self.node_stack.is_empty() { self.pop_node(); }; if self.node_stack.last().copied() == parent { self.node_stack.push(node_id); if let Some(context) = self.nodes[node_id.0].context.clone() { self.context_stack.push(context); } } else { let mut current = Some(node_id); while let Some(id) = current { let node = &self.nodes[id.0]; if let Some(context) = node.context.clone() { self.context_stack.push(context); } self.node_stack.push(id); current = node.parent; } self.context_stack.reverse(); self.node_stack.reverse(); } };
         pub(crate) fn focus_contains(&self, parent: FocusId, child: FocusId) -> bool => { if parent == child { return true; } let Some(parent_node) = self.focusable_node_ids.get(&parent).copied() else { return false }; let mut current = self.focusable_node_ids.get(&child).copied(); while let Some(node_id) = current { if node_id == parent_node { return true; } current = self.nodes[node_id.0].parent; } false };
         pub(crate) fn dispatch_path(&self, node: DispatchNodeId) -> SmallVec<[DispatchNodeId; 32]> => { let mut path = SmallVec::new(); let mut current = Some(node); while let Some(id) = current { path.push(id); current = self.nodes.get(id.0).and_then(|n| n.parent); } path.reverse(); path };
         pub(crate) fn bindings_for_input(&self, keystroke: &Keystroke, dispatch_path: &[DispatchNodeId],) -> KeyMatch => { let bindings = self.keymap.as_ref().map_or_else(SmallVec::new, |keymap| { let contexts = self.context_path(dispatch_path); keymap .borrow() .bindings_for_input(std::slice::from_ref(keystroke), &contexts) .into_iter() .map(|b| b.action().boxed_clone()) .collect() }); KeyMatch { bindings } };
-    }
-
-    /// The tab stop after (or before, with `reverse`) `focused`, wrapping by `(tab_index, paint_order)`.
-    pub(crate) fn next_tab_stop(&self, focused: Option<FocusId>, reverse: bool) -> Option<FocusId> {
-        let key = |ix: usize| (self.tab_stops[ix].tab_index, ix);
-        let anchor = focused.and_then(|id| self.tab_stop_last_index.get(&id).copied());
-        let pick = |after_anchor: bool| {
-            let iter = (0..self.tab_stops.len()).filter(|&ix| {
-                let stop = &self.tab_stops[ix];
-                stop.tab_stop
-                    && self.tab_stop_last_index.get(&stop.focus_id) == Some(&ix)
-                    && (!after_anchor
-                        || anchor.is_some_and(|a| if reverse { key(ix) < key(a) } else { key(ix) > key(a) }))
-            });
-            if reverse { iter.max_by_key(|&ix| key(ix)) } else { iter.min_by_key(|&ix| key(ix)) }
-        };
-        anchor.and_then(|_| pick(true)).or_else(|| pick(false)).map(|ix| self.tab_stops[ix].focus_id)
+        /// The tab stop after (or before, with `reverse`) `focused`, wrapping by `(tab_index, paint_order)`.
+        pub(crate) fn next_tab_stop(&self, focused: Option<FocusId>, reverse: bool) -> Option<FocusId> => { let key = |ix: usize| (self.tab_stops[ix].tab_index, ix); let anchor = focused.and_then(|id| self.tab_stop_last_index.get(&id).copied()); let pick = |after_anchor: bool| { let iter = (0..self.tab_stops.len()).filter(|&ix| { let stop = &self.tab_stops[ix]; stop.tab_stop && self.tab_stop_last_index.get(&stop.focus_id) == Some(&ix) && (!after_anchor || anchor.is_some_and(|a| if reverse { key(ix) < key(a) } else { key(ix) > key(a) })) }); if reverse { iter.max_by_key(|&ix| key(ix)) } else { iter.min_by_key(|&ix| key(ix)) } }; anchor.and_then(|_| pick(true)).or_else(|| pick(false)).map(|ix| self.tab_stops[ix].focus_id) };
     }
 }
 

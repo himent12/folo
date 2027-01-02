@@ -29,18 +29,10 @@ impl fmt::Debug for ConnectedStream {
 }
 
 impl ureq::unversioned::transport::ShutdownHandle for ConnectedStream {
-    fn shutdown(&self) {
-        let _ = self.stream.shutdown(std::net::Shutdown::Both);
-    }
+    crate::impl_fns! { fn shutdown(&self) => { let _ = self.stream.shutdown(std::net::Shutdown::Both); }; }
 }
 
-#[derive(Debug)]
-#[cfg_attr(not(windows), allow(dead_code))]
-pub enum Found {
-    Nothing,
-    Listener(Option<ConnectedStream>),
-    Unsure,
-}
+crate::pub_enums! { #[derive(Debug)] #[cfg_attr(not(windows), allow(dead_code))] pub enum Found { Nothing, Listener(Option<ConnectedStream>), Unsure, } }
 
 impl Found {
     crate::impl_fns! {
@@ -52,34 +44,12 @@ impl Found {
     }
 }
 
-crate::impl_fns! { pub fn check(url: &str) -> Found => check_within(url, DEADLINE); }
-
-fn check_within(url: &str, limit: Duration) -> Found {
-    if !cfg!(windows) {
-        return Found::Unsure;
-    }
-    let deadline = Instant::now() + limit;
-    let Ok(uri) = url.parse::<ureq::http::Uri>() else { return Found::Unsure };
-    let Some(host) = uri.host() else { return Found::Unsure };
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("https") { 443 } else { 80 });
-    if !host.eq_ignore_ascii_case("localhost") && host.parse::<std::net::IpAddr>().is_err() {
-        return Found::Unsure;
-    }
-    let Ok(addrs) = (host, port).to_socket_addrs() else { return Found::Unsure };
-    let addrs: Vec<SocketAddr> = addrs.collect();
-    if addrs.is_empty() || !addrs.iter().all(|a| a.ip().is_loopback()) {
-        return Found::Unsure;
-    }
-    connect_all(&addrs, deadline, &Instant::now)
+crate::impl_fns! {
+    pub fn check(url: &str) -> Found => check_within(url, DEADLINE);
+    fn check_within(url: &str, limit: Duration) -> Found => { if !cfg!(windows) { return Found::Unsure; } let deadline = Instant::now() + limit; let Ok(uri) = url.parse::<ureq::http::Uri>() else { return Found::Unsure }; let Some(host) = uri.host() else { return Found::Unsure }; let host = host.trim_start_matches('[').trim_end_matches(']'); let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("https") { 443 } else { 80 }); if !host.eq_ignore_ascii_case("localhost") && host.parse::<std::net::IpAddr>().is_err() { return Found::Unsure; } let Ok(addrs) = (host, port).to_socket_addrs() else { return Found::Unsure }; let addrs: Vec<SocketAddr> = addrs.collect(); if addrs.is_empty() || !addrs.iter().all(|a| a.ip().is_loopback()) { return Found::Unsure; } connect_all(&addrs, deadline, &Instant::now) };
 }
 
-#[cfg(windows)]
-enum AddrState {
-    Pending(win::Socket),
-    Connected(win::Socket),
-    Refused,
-}
+crate::pub_enums! { #[cfg(windows)] enum AddrState { Pending(win::Socket), Connected(win::Socket), Refused, } }
 
 #[cfg(windows)]
 fn connect_all(addrs: &[SocketAddr], deadline: Instant, now: &dyn Fn() -> Instant) -> Found {
@@ -233,43 +203,15 @@ mod win {
         }
     }
 
-    pub struct Addr {
-        v4: SOCKADDR_IN,
-        v6: SOCKADDR_IN6,
-        pub family: u16,
-    }
+    crate::pub_structs! { pub struct Addr { v4: SOCKADDR_IN, v6: SOCKADDR_IN6, pub family: u16, } }
     impl Addr {
-        pub fn new(addr: &SocketAddr) -> Addr {
-            let mut a = Addr { v4: SOCKADDR_IN::default(), v6: SOCKADDR_IN6::default(), family: 0 };
-            match addr {
-                SocketAddr::V4(v4) => {
-                    (a.family, a.v4.sin_family, a.v4.sin_port) = (AF_INET, AF_INET, v4.port().to_be());
-                    a.v4.sin_addr.S_un.S_addr = u32::from_ne_bytes(v4.ip().octets());
-                }
-                SocketAddr::V6(v6) => {
-                    (a.family, a.v6.sin6_family, a.v6.sin6_port, a.v6.sin6_flowinfo) =
-                        (AF_INET6, AF_INET6, v6.port().to_be(), v6.flowinfo());
-                    a.v6.sin6_addr.u.Byte = v6.ip().octets();
-                    a.v6.Anonymous.sin6_scope_id = v6.scope_id();
-                }
-            }
-            a
-        }
-        pub fn raw(&self) -> (*const SOCKADDR, i32) {
-            if self.family == AF_INET {
-                ((&self.v4 as *const SOCKADDR_IN).cast(), size_of::<SOCKADDR_IN>() as i32)
-            } else {
-                ((&self.v6 as *const SOCKADDR_IN6).cast(), size_of::<SOCKADDR_IN6>() as i32)
-            }
+        crate::impl_fns! {
+            pub fn new(addr: &SocketAddr) -> Addr => { let mut a = Addr { v4: SOCKADDR_IN::default(), v6: SOCKADDR_IN6::default(), family: 0 }; match addr { SocketAddr::V4(v4) => { (a.family, a.v4.sin_family, a.v4.sin_port) = (AF_INET, AF_INET, v4.port().to_be()); a.v4.sin_addr.S_un.S_addr = u32::from_ne_bytes(v4.ip().octets()); } SocketAddr::V6(v6) => { (a.family, a.v6.sin6_family, a.v6.sin6_port, a.v6.sin6_flowinfo) = (AF_INET6, AF_INET6, v6.port().to_be(), v6.flowinfo()); a.v6.sin6_addr.u.Byte = v6.ip().octets(); a.v6.Anonymous.sin6_scope_id = v6.scope_id(); } } a };
+            pub fn raw(&self) -> (*const SOCKADDR, i32) => if self.family == AF_INET { ((&self.v4 as *const SOCKADDR_IN).cast(), size_of::<SOCKADDR_IN>() as i32) } else { ((&self.v6 as *const SOCKADDR_IN6).cast(), size_of::<SOCKADDR_IN6>() as i32) };
         }
     }
 
-    pub enum Started {
-        Pending(Socket),
-        Refused,
-        Connected(Socket),
-        Other,
-    }
+    crate::pub_enums! { pub enum Started { Pending(Socket), Refused, Connected(Socket), Other, } }
 
     #[cfg(test)]
     thread_local! { static CONNECTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
@@ -335,11 +277,7 @@ pub(super) mod ports {
         unsafe { std::net::TcpListener::from_raw_socket(socket.into_raw() as u64) }
     }
 
-    pub struct ClosedPort {
-        _socket: win::Socket,
-        _wsa: win::Wsa,
-        pub port: u16,
-    }
+    crate::pub_structs! { pub struct ClosedPort { _socket: win::Socket, _wsa: win::Wsa, pub port: u16, } }
 
     pub fn closed_port(addr: SocketAddr) -> Option<ClosedPort> {
         use windows_sys::Win32::Networking::WinSock::{SOCKADDR_STORAGE, SOCKET_ERROR, bind, getsockname};

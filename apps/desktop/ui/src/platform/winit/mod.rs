@@ -44,11 +44,9 @@ crate::impl_fns! {
     pub fn offscreen_requested() -> bool => std::env::var_os("FOLO_UI_OFFSCREEN").is_some_and(|v| v == "1");
 }
 
-/// The winit dispatcher. Main-thread runnables run when the loop calls `drain_main`.
-pub struct WinitDispatcher {
-    main: MainTaskQueue,
-    waker: Box<dyn Fn() -> bool + Send + Sync>,
-    core: DispatcherCore,
+crate::pub_structs! {
+    /// The winit dispatcher. Main-thread runnables run when the loop calls `drain_main`.
+    pub struct WinitDispatcher { main: MainTaskQueue, waker: Box<dyn Fn() -> bool + Send + Sync>, core: DispatcherCore, }
 }
 
 impl WinitDispatcher {
@@ -68,11 +66,9 @@ impl PlatformDispatcher for WinitDispatcher {
     crate::impl_fns! { fn dispatch_on_main_thread(&self, runnable: Runnable) => self.main.push(runnable, || (self.waker)()); }
 }
 
-/// A monitor, as the app sees it.
-pub struct WinitDisplay {
-    id: DisplayId,
-    uuid: Uuid,
-    bounds: Bounds<Pixels>,
+crate::pub_structs! {
+    /// A monitor, as the app sees it.
+    pub struct WinitDisplay { id: DisplayId, uuid: Uuid, bounds: Bounds<Pixels>, }
 }
 
 impl WinitDisplay {
@@ -94,11 +90,7 @@ impl fmt::Debug for WinitDisplay {
     crate::impl_fns! { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result => f.debug_struct("WinitDisplay").field("id", &self.id).field("bounds", &self.bounds).finish(); }
 }
 
-#[derive(Default)]
-struct Clipboard {
-    clipboard: Option<arboard::Clipboard>,
-    reported: bool,
-}
+crate::pub_structs! { #[derive(Default)] struct Clipboard { clipboard: Option<arboard::Clipboard>, reported: bool, } }
 
 impl Clipboard {
     crate::impl_fns! {
@@ -176,16 +168,7 @@ impl Launcher for Launch {
     }
 }
 
-struct Shared {
-    active_loop: Cell<*const ActiveEventLoop>,
-    pending_loop: RefCell<Option<EventLoop<UserEvent>>>,
-    windows: RefCell<HashMap<WindowId, Weak<window::WindowInner>>>,
-    dispatcher: Arc<WinitDispatcher>,
-    cursor: Cell<CursorStyle>,
-    clipboard: RefCell<Clipboard>,
-    offscreen: bool,
-    quit: Cell<bool>,
-}
+crate::pub_structs! { struct Shared { active_loop: Cell<*const ActiveEventLoop>, pending_loop: RefCell<Option<EventLoop<UserEvent>>>, windows: RefCell<HashMap<WindowId, Weak<window::WindowInner>>>, dispatcher: Arc<WinitDispatcher>, cursor: Cell<CursorStyle>, clipboard: RefCell<Clipboard>, offscreen: bool, quit: Cell<bool>, } }
 
 struct LoopGuard<'a>(&'a Shared, *const ActiveEventLoop);
 impl Drop for LoopGuard<'_> {
@@ -205,41 +188,15 @@ impl Shared {
     }
 }
 
-/// The winit platform (see the module docs).
-pub struct WinitPlatform {
-    shared: Rc<Shared>,
-    text_system: Arc<dyn PlatformTextSystem>,
-    services: Services,
+crate::pub_structs! {
+    /// The winit platform (see the module docs).
+    pub struct WinitPlatform { shared: Rc<Shared>, text_system: Arc<dyn PlatformTextSystem>, services: Services, }
 }
 
 impl WinitPlatform {
-    /// Creates the event loop on this thread (which becomes the main thread) and the dispatcher.
-    pub fn new(text_system: Arc<dyn PlatformTextSystem>) -> Result<Self> {
-        mark_process_start();
-        let event_loop =
-            EventLoop::<UserEvent>::with_user_event().build().context("creating the winit event loop")?;
-        let proxy = Mutex::new(event_loop.create_proxy());
-        let dispatcher = Arc::new(WinitDispatcher::new(Box::new(move || {
-            proxy.lock().send_event(UserEvent::Wake).is_ok()
-        })));
-        let offscreen = offscreen_requested();
-        Ok(Self {
-            shared: Rc::new(Shared {
-                active_loop: Cell::new(std::ptr::null()),
-                pending_loop: RefCell::new(Some(event_loop)),
-                windows: RefCell::default(),
-                dispatcher,
-                cursor: Cell::new(CursorStyle::Arrow),
-                clipboard: RefCell::default(),
-                offscreen,
-                quit: Cell::default(),
-            }),
-            text_system,
-            services: Services::new(offscreen, Box::new(Launch)),
-        })
-    }
-
     crate::impl_fns! {
+        /// Creates the event loop on this thread (which becomes the main thread) and the dispatcher.
+        pub fn new(text_system: Arc<dyn PlatformTextSystem>) -> Result<Self> => { mark_process_start(); let event_loop = EventLoop::<UserEvent>::with_user_event().build().context("creating the winit event loop")?; let proxy = Mutex::new(event_loop.create_proxy()); let dispatcher = Arc::new(WinitDispatcher::new(Box::new(move || { proxy.lock().send_event(UserEvent::Wake).is_ok() }))); let offscreen = offscreen_requested(); Ok(Self { shared: Rc::new(Shared { active_loop: Cell::new(std::ptr::null()), pending_loop: RefCell::new(Some(event_loop)), windows: RefCell::default(), dispatcher, cursor: Cell::new(CursorStyle::Arrow), clipboard: RefCell::default(), offscreen, quit: Cell::default(), }), text_system, services: Services::new(offscreen, Box::new(Launch)), }) };
         /// The concrete dispatcher (for `drain_main` in tests and tools).
         pub fn winit_dispatcher(&self) -> Arc<WinitDispatcher> => self.shared.dispatcher.clone();
     }

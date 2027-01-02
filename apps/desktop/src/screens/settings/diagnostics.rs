@@ -27,14 +27,7 @@ crate::impl_fns! {
     fn version(raw: &str) -> Option<String> => { let mut parts = raw.split('.'); let mut number = || { let part = parts.next()?; if part.len() > 5 || !part.bytes().all(|c| c.is_ascii_digit()) { return None; } part.parse::<u16>().ok() }; let (major, minor, patch) = (number()?, number()?, number()?); parts.next().is_none().then(|| format!("v{major}.{minor}.{patch}")) };
 }
 
-struct Snapshot {
-    server: String,
-    latency: String,
-    hardware: String,
-    tools: Vec<&'static str>,
-    tools_pending: Option<&'static str>,
-    environment: String,
-}
+crate::pub_structs! { struct Snapshot { server: String, latency: String, hardware: String, tools: Vec<&'static str>, tools_pending: Option<&'static str>, environment: String, } }
 
 impl Snapshot {
     crate::impl_fns! {

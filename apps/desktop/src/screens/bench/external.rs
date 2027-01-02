@@ -68,9 +68,7 @@ impl FoloApp {
             busy.then_some("Checking predictions file"),
             |this, _, cx| this.check_typed_external_file(cx),
         );
-        fn alert(ic: &'static str, c: Hsla, msg: impl Into<SharedString>) -> El {
-            div().top_row(6.).pair(icon(ic, 14., c), sm(c, msg).wrap()).any()
-        }
+        crate::impl_fns! { fn alert(ic: &'static str, c: Hsla, msg: impl Into<SharedString>) -> El => div().top_row(6.).pair(icon(ic, 14., c), sm(c, msg).wrap()).any(); }
         let status_el: AnyElement = if reading {
             sm(t.text_secondary, "Reading and validating predictions against this benchmark…").any()
         } else if path_changed {

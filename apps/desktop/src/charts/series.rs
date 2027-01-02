@@ -59,12 +59,7 @@ crate::impl_fns! {
     pub fn nearest(points: &[(f32, f32)], x: f32) -> Option<usize> => { if points.is_empty() || !x.is_finite() { return None; } let i = points.partition_point(|p| p.0 < x); let idx = if i == 0 { 0 } else if i >= points.len() { points.len() - 1 } else if (points[i].0 - x).abs() < (x - points[i - 1].0).abs() { i } else { i - 1 }; if finite_pt(&points[idx]) { Some(idx) } else { nearest_linear(points, x, None) } };
 }
 
-struct Ease {
-    key: (u64, Vec<SharedString>),
-    from: Vec<Option<Points>>,
-    to: Vec<Shown>,
-    start: Option<Instant>,
-}
+crate::pub_structs! { struct Ease { key: (u64, Vec<SharedString>), from: Vec<Option<Points>>, to: Vec<Shown>, start: Option<Instant>, } }
 
 /// A series as the chart last drew it.
 enum Shown {

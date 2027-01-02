@@ -22,13 +22,9 @@ crate::impl_fns! {
 
 // ── Pixel geometry & coverage spans ─────────────────────────────────────────────────────────────────
 
-/// A rectangle of whole device pixels, `x0..x1` by `y0..y1` (exclusive ends).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) struct IRect {
-    pub x0: i32,
-    pub y0: i32,
-    pub x1: i32,
-    pub y1: i32,
+crate::pub_structs! {
+    /// A rectangle of whole device pixels, `x0..x1` by `y0..y1` (exclusive ends).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)] pub(crate) struct IRect { pub x0: i32, pub y0: i32, pub x1: i32, pub y1: i32, }
 }
 
 impl IRect {
@@ -65,13 +61,9 @@ crate::impl_fns! {
 
 // ── Scene primitive resolution ──────────────────────────────────────────────────────────────────────
 
-/// One primitive resolved for tile binning.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Item {
-    pub rect: IRect,
-    pub opaque: IRect,
-    pub sig: u64,
-    pub tiles: [u16; 4],
+crate::pub_structs! {
+    /// One primitive resolved for tile binning.
+    #[derive(Clone, Copy, Debug, Default)] pub(crate) struct Item { pub rect: IRect, pub opaque: IRect, pub sig: u64, pub tiles: [u16; 4], }
 }
 
 crate::impl_fns! {

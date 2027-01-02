@@ -200,18 +200,7 @@ fn text_style_stack_and_deferred_prepaint_inheritance() {
             assert_eq!(win.text_style(), r);
         });
 
-        fn nest(win: &mut Window, depth: usize) {
-            if depth == 0 {
-                assert_eq!((win.text_style().font_size, win.text_style().color), (px(24.).into(), color(9)));
-                return;
-            }
-            let r = TextStyleRefinement {
-                color: (depth == 1).then_some(color(9)),
-                font_size: (depth == 10).then_some(px(24.).into()),
-                ..Default::default()
-            };
-            win.with_text_style_ref(Some(&r), |win| nest(win, depth - 1));
-        }
+        crate::impl_fns! { fn nest(win: &mut Window, depth: usize) => { if depth == 0 { assert_eq!((win.text_style().font_size, win.text_style().color), (px(24.).into(), color(9))); return; } let r = TextStyleRefinement { color: (depth == 1).then_some(color(9)), font_size: (depth == 10).then_some(px(24.).into()), ..Default::default() }; win.with_text_style_ref(Some(&r), |win| nest(win, depth - 1)); }; }
         nest(win, 10);
         assert!(win.text_style_ref().is_none() && win.text_style() == def);
     });

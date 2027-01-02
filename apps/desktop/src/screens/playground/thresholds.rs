@@ -59,146 +59,35 @@ crate::impl_fns! {
     /// True when a cached prediction fetched with `(cached_floor, cached_per_class)` can safely serve
     /// `(current_conf, current_per_class)` without risking `max_det` truncation mismatches.
     pub fn thresholds_match(cached_pc: &BTreeMap<u32, f32>, cached_floor: f32, cur_conf: f32, cur_pc: &BTreeMap<u32, f32>,) -> bool => if cached_pc.is_empty() && cur_pc.is_empty() { cur_conf >= cached_floor - 1e-6 } else { (cur_conf - cached_floor).abs() <= 1e-6 && cached_pc.len() == cur_pc.len() && cached_pc .iter() .zip(cur_pc.iter()) .all(|((ka, va), (kb, vb))| ka == kb && (va - vb).abs() <= 1e-6) };
+    /// Remaps per-class confidence overrides from one model's class list onto another by class name.
+    pub fn map_per_class_to_classes(per_class: &BTreeMap<u32, f32>, from: &[String], to: &[String],) -> BTreeMap<u32, f32> => { if per_class.is_empty() || from.is_empty() || to.is_empty() { return BTreeMap::new(); }; if from == to { return per_class .iter() .filter(|&(&id, &v)| (id as usize) < to.len() && valid_unit(v)) .map(|(&id, &v)| (id, round_conf(v))) .collect(); } let mut to_by_name: BTreeMap<&str, u32> = BTreeMap::new(); for (idx, name) in to.iter().enumerate() { to_by_name.entry(name.as_str()).or_insert(idx as u32); } per_class .iter() .filter_map(|(&id, &v)| { Some((*to_by_name.get(valid_unit(v).then(|| from.get(id as usize))??.as_str())?, round_conf(v))) }) .collect() };
 }
 
-/// Remaps per-class confidence overrides from one model's class list onto another by class name.
-pub fn map_per_class_to_classes(
-    per_class: &BTreeMap<u32, f32>,
-    from: &[String],
-    to: &[String],
-) -> BTreeMap<u32, f32> {
-    if per_class.is_empty() || from.is_empty() || to.is_empty() {
-        return BTreeMap::new();
-    }
-    if from == to {
-        return per_class
-            .iter()
-            .filter(|&(&id, &v)| (id as usize) < to.len() && valid_unit(v))
-            .map(|(&id, &v)| (id, round_conf(v)))
-            .collect();
-    }
-    let mut to_by_name: BTreeMap<&str, u32> = BTreeMap::new();
-    for (idx, name) in to.iter().enumerate() {
-        to_by_name.entry(name.as_str()).or_insert(idx as u32);
-    }
-    per_class
-        .iter()
-        .filter_map(|(&id, &v)| {
-            Some((*to_by_name.get(valid_unit(v).then(|| from.get(id as usize))??.as_str())?, round_conf(v)))
-        })
-        .collect()
-}
-
-#[derive(serde::Serialize)]
-struct ClassRow<'a> {
-    class: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    name: Option<&'a str>,
-    best_conf: f32,
-    best_f1: f32,
-    precision: f32,
-    recall: f32,
-    truths: u64,
-    preds: u64,
-}
+crate::pub_structs! { #[derive(serde::Serialize)] struct ClassRow['a] { class: u32, #[serde(skip_serializing_if = "Option::is_none")] name: Option<&'a str>, best_conf: f32, best_f1: f32, precision: f32, recall: f32, truths: u64, preds: u64, } }
 
 crate::impl_fns! {
     #[allow(clippy::too_many_arguments)]
     fn class_row['a](class: u32, classes: &'a [String], best_conf: f32, best_f1: f32, precision: f32, recall: f32, truths: u64, preds: u64,) -> ClassRow<'a> => ClassRow { class, name: classes.get(class as usize).map(String::as_str), best_conf, best_f1, precision, recall, truths, preds, };
-}
-
-fn serialize_thresholds(
-    global: OperatingPoint,
-    macro_f1: f32,
-    per_class: Vec<ClassRow<'_>>,
-) -> anyhow::Result<String> {
-    #[derive(serde::Serialize)]
-    struct Export<'a> {
-        schema: &'static str,
-        default_conf: f32,
-        global: OperatingPoint,
-        macro_f1: f32,
-        per_class: Vec<ClassRow<'a>>,
-    }
-    Ok(serde_json::to_string_pretty(&Export {
-        schema: "folo.thresholds.v1",
-        default_conf: global.best_conf,
-        global,
-        macro_f1,
-        per_class,
-    })?)
-}
-
-/// Exports the active global and per-class thresholds as pretty-printed JSON compatible with
-/// `folo_vision::ThresholdCalibration` and Studio (`folo.thresholds.v1`).
-pub fn export_thresholds_json(
-    global_conf: f32,
-    per_class: &BTreeMap<u32, f32>,
-    classes: &[String],
-) -> anyhow::Result<String> {
-    let g = round_conf(global_conf);
-    let mk = |c: u32, v: f32| class_row(c, classes, round_conf(v), 0., 0., 0., 0, 0);
-    let entries = if !per_class.is_empty() {
-        per_class.iter().filter(|(_, v)| valid_unit(**v)).map(|(&c, &v)| mk(c, v)).collect()
-    } else if !classes.is_empty() {
-        (0..classes.len() as u32).map(|c| mk(c, g)).collect()
-    } else {
-        anyhow::bail!(
-            "Select a model before exporting thresholds JSON (or pass --conf {} on CLI).",
-            fmt_threshold(g)
-        );
-    };
-    serialize_thresholds(OperatingPoint { best_conf: g, ..Default::default() }, 0.0, entries)
-}
-
-crate::impl_fns! {
+    fn serialize_thresholds(global: OperatingPoint, macro_f1: f32, per_class: Vec<ClassRow<'_>>,) -> anyhow::Result<String> => { crate::pub_structs! { #[derive(serde::Serialize)] struct Export['a] { schema: &'static str, default_conf: f32, global: OperatingPoint, macro_f1: f32, per_class: Vec<ClassRow<'a>>, } } Ok(serde_json::to_string_pretty(&Export { schema: "folo.thresholds.v1", default_conf: global.best_conf, global, macro_f1, per_class, })?) };
+    /// Exports the active global and per-class thresholds as pretty-printed JSON compatible with
+    /// `folo_vision::ThresholdCalibration` and Studio (`folo.thresholds.v1`).
+    pub fn export_thresholds_json(global_conf: f32, per_class: &BTreeMap<u32, f32>, classes: &[String],) -> anyhow::Result<String> => { let g = round_conf(global_conf); let mk = |c: u32, v: f32| class_row(c, classes, round_conf(v), 0., 0., 0., 0, 0); let entries = if !per_class.is_empty() { per_class.iter().filter(|(_, v)| valid_unit(**v)).map(|(&c, &v)| mk(c, v)).collect() } else if !classes.is_empty() { (0..classes.len() as u32).map(|c| mk(c, g)).collect() } else { anyhow::bail!( "Select a model before exporting thresholds JSON (or pass --conf {} on CLI).", fmt_threshold(g) ); }; serialize_thresholds(OperatingPoint { best_conf: g, ..Default::default() }, 0.0, entries) };
     /// Exports measured global and per-class thresholds with human-readable class names.
     pub fn export_calibration_json(cal: &ThresholdCalibration, classes: &[String]) -> anyhow::Result<String> => { let entries = calibrated_classes(cal) .map(|c| { class_row(c.class, classes, c.best_conf, c.best_f1, c.precision, c.recall, c.truths, c.preds) }) .collect(); serialize_thresholds(cal.global, cal.macro_f1, entries) };
 }
 
-/// Parsed result from [`parse_thresholds_json`].
-#[derive(Clone, Debug, PartialEq)]
-pub struct ParsedThresholds {
-    pub global_conf: Option<f32>,
-    pub per_class: BTreeMap<u32, f32>,
-    pub warnings: Vec<String>,
+crate::pub_structs! {
+    /// Parsed result from [`parse_thresholds_json`].
+    #[derive(Clone, Debug, PartialEq)] pub struct ParsedThresholds { pub global_conf: Option<f32>, pub per_class: BTreeMap<u32, f32>, pub warnings: Vec<String>, }
 }
 
 crate::impl_fns! {
     fn looks_numeric(s: &str) -> bool => { let rest = s.trim().strip_prefix(['+', '-']).unwrap_or(s.trim()); let mut parts = rest.split('.'); let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()); parts.next().is_some_and(digits) && match (parts.next(), parts.next()) { (None, _) => true, (Some(f), None) => digits(f), _ => false, } };
 }
 
-enum ClassLookup {
-    Id(u32),
-    Unknown(String),
-    Ambiguous(String),
-}
+crate::pub_enums! { enum ClassLookup { Id(u32), Unknown(String), Ambiguous(String), } }
 
-fn resolve_class_key(raw: &str, classes: &[String]) -> ClassLookup {
-    if is_canonical_uint(raw)
-        && let Ok(id) = raw.parse::<u32>()
-    {
-        return ClassLookup::Id(id);
-    }
-    if let Some(idx) = classes.iter().position(|c| c == raw) {
-        return ClassLookup::Id(idx as u32);
-    }
-    let needle = raw.trim().to_ascii_lowercase();
-    if !needle.is_empty() {
-        let matches: Vec<u32> = classes
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| n.trim().to_ascii_lowercase() == needle)
-            .map(|(i, _)| i as u32)
-            .collect();
-        match matches.as_slice() {
-            [only] => return ClassLookup::Id(*only),
-            [_, _, ..] => return ClassLookup::Ambiguous(raw.into()),
-            [] => {}
-        }
-    }
-    ClassLookup::Unknown(raw.into())
-}
+crate::impl_fns! { fn resolve_class_key(raw: &str, classes: &[String]) -> ClassLookup => { if is_canonical_uint(raw) && let Ok(id) = raw.parse::<u32>() { return ClassLookup::Id(id); }; if let Some(idx) = classes.iter().position(|c| c == raw) { return ClassLookup::Id(idx as u32); } let needle = raw.trim().to_ascii_lowercase(); if !needle.is_empty() { let matches: Vec<u32> = classes .iter() .enumerate() .filter(|(_, n)| n.trim().to_ascii_lowercase() == needle) .map(|(i, _)| i as u32) .collect(); match matches.as_slice() { [only] => return ClassLookup::Id(*only), [_, _, ..] => return ClassLookup::Ambiguous(raw.into()), [] => {} } } ClassLookup::Unknown(raw.into()) }; }
 
 /// Parses threshold JSON in any supported FOLO schema (`ThresholdCalibration`, `folo.thresholds.v1`,
 /// `folo val --json`, or flat `{ "class": conf }` map).
@@ -426,61 +315,13 @@ fn parse_class_map(
 crate::impl_fns! {
     /// Converts a `ThresholdCalibration` into `(global_conf, per_class_map)` filtered to `classes`.
     pub fn calibration_to_overrides(cal: &ThresholdCalibration, classes: &[String],) -> (Option<f32>, BTreeMap<u32, f32>) => { if cal.is_empty() { return (None, BTreeMap::new()); } let global = valid_unit(cal.global.best_conf).then(|| round_conf(cal.global.best_conf)); let map = calibrated_classes(cal) .filter(|c| classes.is_empty() || (c.class as usize) < classes.len()) .map(|c| (c.class, round_conf(c.best_conf))) .collect(); (global, map) };
-}
-
-fn thresh_step_btn(
-    u: &mut crate::screens::kit::ScreenUi<'_, '_, '_, '_>,
-    t: &Theme,
-    cid: u32,
-    name: &str,
-    delta: f32,
-    off: bool,
-) -> El {
-    let (tag, glyph, tip_s) = if delta < 0.0 {
-        ("dec", "−", format!("Lower {name} threshold (−0.05)"))
-    } else {
-        (
-            "inc",
-            "+",
-            if off {
-                "Already at maximum threshold (1.00)".into()
-            } else {
-                format!("Raise {name} threshold (+0.05)")
-            },
-        )
-    };
-    let key = format!("play-cls-thr-{tag}-{cid}");
-    let b = surface(t.bg_raised, if off { t.line_subtle } else { t.line_control }, radius::SM)
-        .id(key.clone())
-        .size(px(20.))
-        .center()
-        .tip(tip_s);
-    if off {
-        return b.opacity(0.45).cursor_not_allowed().child(xs(t.text_tertiary, glyph)).any();
-    }
-    u.bind_sm(hover_bg(t, b).child(xs(t.text_primary, glyph)), &key, move |a, _, cx| {
-        let cur = effective_conf(a.play_conf, &a.play_thresholds.per_class, cid);
-        a.set_play_class_conf(cid, round_conf((cur + delta).clamp(0.0, 1.0)), cx);
-    })
-    .any()
+    fn thresh_step_btn(u: &mut crate::screens::kit::ScreenUi<'_, '_, '_, '_>, t: &Theme, cid: u32, name: &str, delta: f32, off: bool,) -> El => { let (tag, glyph, tip_s) = if delta < 0.0 { ("dec", "−", format!("Lower {name} threshold (−0.05)")) } else { ( "inc", "+", if off { "Already at maximum threshold (1.00)".into() } else { format!("Raise {name} threshold (+0.05)") }, ) }; let key = format!("play-cls-thr-{tag}-{cid}"); let b = surface(t.bg_raised, if off { t.line_subtle } else { t.line_control }, radius::SM) .id(key.clone()) .size(px(20.)) .center() .tip(tip_s); if off { return b.opacity(0.45).cursor_not_allowed().child(xs(t.text_tertiary, glyph)).any(); } u.bind_sm(hover_bg(t, b).child(xs(t.text_primary, glyph)), &key, move |a, _, cx| { let cur = effective_conf(a.play_conf, &a.play_thresholds.per_class, cid); a.set_play_class_conf(cid, round_conf((cur + delta).clamp(0.0, 1.0)), cx); }) .any() };
 }
 
 impl FoloApp {
-    /// Compact inline toggle placed on the left of the row below the Confidence slider.
-    pub(super) fn play_per_class_toggle(&mut self, t: &Theme, w: &mut Window, cx: &mut Cx<'_>) -> El {
-        let (ov, expanded) = (self.play_thresholds.override_count(), self.play_thresholds.expanded);
-        let el = hover_bg(t, row(4.).id("play-per-class-toggle").h(px(22.)).ml(px(-4.)).px(px(4.)))
-            .tip("Adjust per-class confidence thresholds or import/export calibrated JSON")
-            .pair(
-                icon(chevron_icon(expanded), 12., t.text_tertiary),
-                sm(if ov > 0 || expanded { t.text_primary } else { t.text_secondary }, "Per-class").med(),
-            )
-            .children((ov > 0).then(|| badge(t, ov.to_string(), Tone::Accent)));
-        self.kit(w, cx)
-            .bind_sm(el, "play-per-class-toggle", |a, _, _| {
-                a.play_thresholds.expanded = !a.play_thresholds.expanded
-            })
-            .any()
+    crate::impl_fns! {
+        /// Compact inline toggle placed on the left of the row below the Confidence slider.
+        pub(super) fn play_per_class_toggle(&mut self, t: &Theme, w: &mut Window, cx: &mut Cx<'_>) -> El => { let (ov, expanded) = (self.play_thresholds.override_count(), self.play_thresholds.expanded); let el = hover_bg(t, row(4.).id("play-per-class-toggle").h(px(22.)).ml(px(-4.)).px(px(4.))) .tip("Adjust per-class confidence thresholds or import/export calibrated JSON") .pair( icon(chevron_icon(expanded), 12., t.text_tertiary), sm(if ov > 0 || expanded { t.text_primary } else { t.text_secondary }, "Per-class").med(), ) .children((ov > 0).then(|| badge(t, ov.to_string(), Tone::Accent))); self.kit(w, cx) .bind_sm(el, "play-per-class-toggle", |a, _, _| { a.play_thresholds.expanded = !a.play_thresholds.expanded }) .any() };
     }
 
     /// Expanded per-class threshold drawer (actions, JSON import/export, class list).

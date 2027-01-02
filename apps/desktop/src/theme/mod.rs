@@ -32,11 +32,9 @@ crate::impl_fns! {
     pub fn over(base: Hsla, top: Hsla) -> Hsla => { let (b, t): (Rgba, Rgba) = (base.into(), top.into()); let a = t.a + b.a * (1.0 - t.a); if a <= 0.0 { return base; } let ch = |tc: f32, bc: f32| (tc * t.a + bc * b.a * (1.0 - t.a)) / a; Rgba { r: ch(t.r, b.r), g: ch(t.g, b.g), b: ch(t.b, b.b), a }.into() };
 }
 
-/// A resolved mode: what the app shows now (`ModePref` holds the user's choice, including System).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Mode {
-    Dark,
-    Light,
+crate::pub_enums! {
+    /// A resolved mode: what the app shows now (`ModePref` holds the user's choice, including System).
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)] pub enum Mode { Dark, Light, }
 }
 
 impl Mode {
@@ -48,11 +46,9 @@ impl Mode {
     }
 }
 
-/// Inline ASCII theme id (1–40 chars of `a-z`, `0-9`, `-`), keeping [`Theme`] `Copy`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct ThemeId {
-    len: u8,
-    bytes: [u8; ThemeId::MAX],
+crate::pub_structs! {
+    /// Inline ASCII theme id (1–40 chars of `a-z`, `0-9`, `-`), keeping [`Theme`] `Copy`.
+    #[derive(Clone, Copy, PartialEq, Eq)] pub struct ThemeId { len: u8, bytes: [u8; ThemeId::MAX], }
 }
 
 impl ThemeId {
@@ -61,37 +57,27 @@ impl ThemeId {
     crate::impl_fns! {
         /// Returns `None` unless `id` is 1–40 of `a-z`, `0-9`, `-`, starting with a letter or digit.
         pub fn new(id: &str) -> Option<Self> => { let ok = !id.is_empty() && id.len() <= Self::MAX && !id.starts_with('-') && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'); ok.then(|| { let mut bytes = [0; Self::MAX]; bytes[..id.len()].copy_from_slice(id.as_bytes()); Self { len: id.len() as u8, bytes } }) };
+        pub fn as_str(&self) -> &str => std::str::from_utf8(&self.bytes[..self.len as usize]).unwrap_or_default();
     }
-
-    crate::impl_fns! { pub fn as_str(&self) -> &str => std::str::from_utf8(&self.bytes[..self.len as usize]).unwrap_or_default(); }
 }
 
 impl std::fmt::Debug for ThemeId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:?}", self.as_str())
-    }
+    crate::impl_fns! { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result => write!(f, "{:?}", self.as_str()); }
 }
 
-/// The active theme: resolved mode, theme id, and colour palette.
-#[derive(Clone, Copy, Debug)]
-pub struct Theme {
-    pub mode: Mode,
-    pub id: ThemeId,
-    pub c: Colors,
+crate::pub_structs! {
+    /// The active theme: resolved mode, theme id, and colour palette.
+    #[derive(Clone, Copy, Debug)] pub struct Theme { pub mode: Mode, pub id: ThemeId, pub c: Colors, }
 }
 
 impl std::ops::Deref for Theme {
     type Target = Colors;
-    fn deref(&self) -> &Colors {
-        &self.c
-    }
+    crate::impl_fns! { fn deref(&self) -> &Colors => &self.c; }
 }
 
-/// Where a class colour sits: on a photo, or on a panel of the app's own chrome.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Surface {
-    Photo,
-    Panel,
+crate::pub_enums! {
+    /// Where a class colour sits: on a photo, or on a panel of the app's own chrome.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum Surface { Photo, Panel, }
 }
 
 impl Theme {
@@ -136,12 +122,9 @@ crate::impl_fns! {
 
 impl Global for Theme {}
 
-/// User mode preference: Dark, Light, or System (follows OS appearance live).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ModePref {
-    Dark,
-    Light,
-    System,
+crate::pub_enums! {
+    /// User mode preference: Dark, Light, or System (follows OS appearance live).
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)] pub enum ModePref { Dark, Light, System, }
 }
 
 impl ModePref {
@@ -202,25 +185,15 @@ impl ThemeEntry {
     crate::impl_fns! { pub fn theme(&self) -> Theme => Theme { mode: self.mode, id: ThemeId::new(&self.id).expect("theme ids are valid"), c: self.colors }; }
 }
 
-/// A custom theme file that failed to load or validate.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Failed {
-    pub file: String,
-    pub error: String,
-}
-
-/// Built-in themes in tokens.json order followed by custom themes sorted by name.
-#[derive(Clone, Debug)]
-pub struct Catalog {
-    entries: Vec<ThemeEntry>,
-    pub folder: Option<PathBuf>,
-    pub failed: Vec<Failed>,
+crate::pub_structs! {
+    /// A custom theme file that failed to load or validate.
+    #[derive(Clone, Debug, PartialEq, Eq)] pub struct Failed { pub file: String, pub error: String, }
+    /// Built-in themes in tokens.json order followed by custom themes sorted by name.
+    #[derive(Clone, Debug)] pub struct Catalog { entries: Vec<ThemeEntry>, pub folder: Option<PathBuf>, pub failed: Vec<Failed>, }
 }
 
 impl Default for Catalog {
-    fn default() -> Self {
-        Self::builtin()
-    }
+    crate::impl_fns! { fn default() -> Self => Self::builtin(); }
 }
 
 crate::impl_fns! {
@@ -258,37 +231,9 @@ impl Catalog {
         c
     }
 
-    /// Load built-ins plus every valid `*.json` in `folder` (in filename order).
-    pub fn load(folder: &Path) -> Self {
-        let (mut themes, mut failed) = (Vec::new(), Vec::new());
-        match std::fs::read_dir(folder) {
-            Ok(dir) => {
-                let mut files: Vec<PathBuf> = dir
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|p| p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("json")))
-                    .collect();
-                files.sort();
-                for p in files {
-                    let file = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    match read_theme(&p) {
-                        Ok(t) => themes.push((file, t)),
-                        Err(error) => failed.push(Failed { file, error }),
-                    }
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                failed.push(Failed { file: String::new(), error: format!("couldn't read the folder: {e}") })
-            }
-        }
-        let mut c = Self::with_files(themes);
-        c.folder = Some(folder.to_path_buf());
-        c.failed = failed;
-        c
-    }
-
     crate::impl_fns! {
+        /// Load built-ins plus every valid `*.json` in `folder` (in filename order).
+        pub fn load(folder: &Path) -> Self => { let (mut themes, mut failed) = (Vec::new(), Vec::new()); match std::fs::read_dir(folder) { Ok(dir) => { let mut files: Vec<PathBuf> = dir .flatten() .map(|e| e.path()) .filter(|p| p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("json"))) .collect(); files.sort(); for p in files { let file = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(); match read_theme(&p) { Ok(t) => themes.push((file, t)), Err(error) => failed.push(Failed { file, error }), } } } Err(e) if e.kind() == std::io::ErrorKind::NotFound => {} Err(e) => { failed.push(Failed { file: String::new(), error: format!("couldn't read the folder: {e}") }) } } let mut c = Self::with_files(themes); c.folder = Some(folder.to_path_buf()); c.failed = failed; c };
         #[cfg(test)] pub fn with_custom(custom: Vec<custom::CustomTheme>) -> Self => Self::with_files(custom.into_iter().map(|t| (String::new(), t)).collect());
         pub fn entries(&self) -> &[ThemeEntry] => &self.entries;
         pub fn of_mode(&self, mode: Mode) -> impl Iterator<Item = &ThemeEntry> => self.entries.iter().filter(move |e| e.mode == mode);

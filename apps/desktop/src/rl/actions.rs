@@ -14,28 +14,10 @@ crate::impl_fns! {
     fn upsert_run(runs: &mut Vec<RlRun>, run: RlRun) => upsert_by_id(runs, run, |r| r.id.as_str(), true);
     /// True only when `device: auto` explicitly resolves to a non-CPU device that supports AMP.
     pub(crate) fn auto_amp_supported(capabilities: Option<&Capabilities>) -> bool => capabilities.is_some_and(|c| { let dev = c.device.trim(); !dev.is_empty() && !dev.eq_ignore_ascii_case("cpu") && c.amp.available });
-}
-
-/// Merges fetched `incoming` metrics into `existing` (deduplicated and sorted by `iteration`),
-/// filling in missed iterations without discarding newer live SSE events received while the fetch
-/// was in flight.
-fn merge_rl_metrics(existing: &mut Option<RlRunMetrics>, incoming: RlRunMetrics) {
-    match existing {
-        Some(cur) if cur.run_id == incoming.run_id => {
-            let prev_max = cur.iterations.iter().map(|i| i.iteration).max().unwrap_or(0);
-            let inc_max = incoming.iterations.iter().map(|i| i.iteration).max().unwrap_or(0);
-            for it in incoming.iterations {
-                if cur.iterations.iter().all(|prev| prev.iteration != it.iteration) {
-                    let pos = cur.iterations.partition_point(|prev| prev.iteration < it.iteration);
-                    cur.iterations.insert(pos, it);
-                }
-            }
-            if !incoming.env_scores.is_empty() && (cur.env_scores.is_empty() || inc_max >= prev_max) {
-                cur.env_scores = incoming.env_scores;
-            }
-        }
-        _ => *existing = Some(incoming),
-    }
+    /// Merges fetched `incoming` metrics into `existing` (deduplicated and sorted by `iteration`),
+    /// filling in missed iterations without discarding newer live SSE events received while the fetch
+    /// was in flight.
+    fn merge_rl_metrics(existing: &mut Option<RlRunMetrics>, incoming: RlRunMetrics) => match existing { Some(cur) if cur.run_id == incoming.run_id => { let prev_max = cur.iterations.iter().map(|i| i.iteration).max().unwrap_or(0); let inc_max = incoming.iterations.iter().map(|i| i.iteration).max().unwrap_or(0); for it in incoming.iterations { if cur.iterations.iter().all(|prev| prev.iteration != it.iteration) { let pos = cur.iterations.partition_point(|prev| prev.iteration < it.iteration); cur.iterations.insert(pos, it); } }; if !incoming.env_scores.is_empty() && (cur.env_scores.is_empty() || inc_max >= prev_max) { cur.env_scores = incoming.env_scores; } } _ => *existing = Some(incoming), };
 }
 
 impl FoloApp {
@@ -55,28 +37,7 @@ impl FoloApp {
         pub(crate) fn sync_default_rl_agent(&mut self, agents: &[LabelAgent]) => if let Some(first) = crate::screens::kit::pick_default_agent(agents, Some(self.rl.agent_id)) { (self.rl.agent_id, self.rl.model_idx, self.rl.effort, self.rl.fast) = (first.id, 0, first.default_effort, false); };
         fn fetch_rl[T: Send + 'static](&mut self, cx: &mut Context<Self>, req: impl FnOnce(&dyn Backend) -> ApiResult<T> + Send + 'static, done: impl FnOnce(&mut Self, ApiResult<T>, &mut Context<Self>) + 'static,) => { self.fetch_epoch(|a| a.rl.epoch, cx, req, done); };
         fn rl_fetch_if_needed[T: Send + 'static](&mut self, slot: fn(&mut Self) -> &mut Load<T>, req: fn(&dyn Backend) -> ApiResult<T>, done: impl FnOnce(&mut Self, ApiResult<T>, &mut Context<Self>) + 'static, cx: &mut Context<Self>,) => { self.fetch_slot_epoch(|a| a.rl.epoch, slot, req, done, cx); };
-    }
-
-    fn rl_busy_op<T: Send + 'static>(
-        &mut self,
-        id: String,
-        set: fn(&mut RlState) -> &mut std::collections::HashSet<String>,
-        err_title: &'static str,
-        call: impl FnOnce(&dyn Backend) -> ApiResult<T> + Send + 'static,
-        on_ok: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
-        cx: &mut Context<Self>,
-    ) {
-        if self.hold_loading || !set(&mut self.rl).insert(id.clone()) {
-            return;
-        }
-        cx.notify();
-        self.fetch_rl(cx, call, move |this, r, cx| {
-            set(&mut this.rl).remove(&id);
-            match r {
-                Ok(v) => on_ok(this, v, cx),
-                Err(e) => this.toast_detail(Tone::Danger, err_title, e.message, cx),
-            }
-        });
+        fn rl_busy_op[T: Send + 'static](&mut self, id: String, set: fn(&mut RlState) -> &mut std::collections::HashSet<String>, err_title: &'static str, call: impl FnOnce(&dyn Backend) -> ApiResult<T> + Send + 'static, on_ok: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static, cx: &mut Context<Self>,) => { if self.hold_loading || !set(&mut self.rl).insert(id.clone()) { return; } cx.notify(); self.fetch_rl(cx, call, move |this, r, cx| { set(&mut this.rl).remove(&id); match r { Ok(v) => on_ok(this, v, cx), Err(e) => this.toast_detail(Tone::Danger, err_title, e.message, cx), } }); };
     }
 
     /// Loads RL agents, base models, environments, runs, and policies once `rl` is advertised.
@@ -174,42 +135,7 @@ impl FoloApp {
         );
     }
 
-    pub fn rl_ensure_env_preview(&mut self, env_id: String, cx: &mut Cx<'_>) {
-        if self.hold_loading
-            || self.rl.preview_images.contains_key(&env_id)
-            || !self.rl.preview_loading.insert(env_id.clone())
-        {
-            return;
-        }
-        let id = env_id.clone();
-        self.fetch_rl(
-            cx,
-            move |api| {
-                let bytes = api.rl_env_preview(&id, 42)?;
-                let img = world_frame_image(ImageData::Encoded(bytes.clone()));
-                Ok((bytes, img))
-            },
-            move |this, r, cx| {
-                this.rl.preview_loading.remove(&env_id);
-                match r {
-                    Ok((bytes, Some(img))) => {
-                        this.rl.preview_failed.remove(&env_id);
-                        this.rl.previews.insert(env_id.clone(), bytes);
-                        if let Some(old) = this.rl.preview_images.insert(env_id, img) {
-                            cx.drop_image(old, None);
-                        }
-                    }
-                    Ok((bytes, None)) => {
-                        this.rl.previews.insert(env_id.clone(), bytes);
-                        this.rl.preview_failed.insert(env_id);
-                    }
-                    Err(_) => {
-                        this.rl.preview_failed.insert(env_id);
-                    }
-                }
-            },
-        );
-    }
+    crate::impl_fns! { pub fn rl_ensure_env_preview(&mut self, env_id: String, cx: &mut Cx<'_>) => { if self.hold_loading || self.rl.preview_images.contains_key(&env_id) || !self.rl.preview_loading.insert(env_id.clone()) { return; } let id = env_id.clone(); self.fetch_rl( cx, move |api| { let bytes = api.rl_env_preview(&id, 42)?; let img = world_frame_image(ImageData::Encoded(bytes.clone())); Ok((bytes, img)) }, move |this, r, cx| { this.rl.preview_loading.remove(&env_id); match r { Ok((bytes, Some(img))) => { this.rl.preview_failed.remove(&env_id); this.rl.previews.insert(env_id.clone(), bytes); if let Some(old) = this.rl.preview_images.insert(env_id, img) { cx.drop_image(old, None); } } Ok((bytes, None)) => { this.rl.previews.insert(env_id.clone(), bytes); this.rl.preview_failed.insert(env_id); } Err(_) => { this.rl.preview_failed.insert(env_id); } } }, ); }; }
 
     /// Invokes the selected coding agent (`Claude Code`, `Codex`, or `Antigravity`) to generate RL envs.
     pub fn rl_generate_envs(&mut self, cx: &mut Cx<'_>) {
@@ -302,27 +228,7 @@ impl FoloApp {
         );
     }
 
-    pub fn rl_delete_env(&mut self, env_id: String, cx: &mut Cx<'_>) {
-        let req_id = env_id.clone();
-        self.rl_busy_op(
-            env_id.clone(),
-            |s| &mut s.busy_envs,
-            "Could not delete environment",
-            move |api| api.delete_rl_env(&req_id),
-            move |this, (), cx| {
-                if let Some(list) = this.rl.envs.ready_mut() {
-                    list.retain(|e| e.id != env_id);
-                }
-                this.rl.selected_env_ids.remove(&env_id);
-                this.rl.previews.remove(&env_id);
-                if let Some(img) = this.rl.preview_images.remove(&env_id) {
-                    cx.drop_image(img, None);
-                }
-                this.toast(Tone::Neutral, "Deleted RL environment", None, cx);
-            },
-            cx,
-        );
-    }
+    crate::impl_fns! { pub fn rl_delete_env(&mut self, env_id: String, cx: &mut Cx<'_>) => { let req_id = env_id.clone(); self.rl_busy_op( env_id.clone(), |s| &mut s.busy_envs, "Could not delete environment", move |api| api.delete_rl_env(&req_id), move |this, (), cx| { if let Some(list) = this.rl.envs.ready_mut() { list.retain(|e| e.id != env_id); } this.rl.selected_env_ids.remove(&env_id); this.rl.previews.remove(&env_id); if let Some(img) = this.rl.preview_images.remove(&env_id) { cx.drop_image(img, None); } this.toast(Tone::Neutral, "Deleted RL environment", None, cx); }, cx, ); }; }
 
     /// Launches a multi-environment RL training run from the current Studio configuration.
     pub fn rl_start_run(&mut self, cx: &mut Cx<'_>) {
@@ -406,98 +312,11 @@ impl FoloApp {
         pub fn rl_select_run(&mut self, run_id: String, cx: &mut Cx<'_>) => { self.rl.active_run_id = Some(run_id.clone()); self.rl.active_metrics = None; self.rl.events = None; self.rl.subscribing = None; self.rl_fetch_run_metrics(run_id.clone(), cx); let is_active = self .rl .runs .ready() .and_then(|l| l.iter().find(|r| r.id == run_id)) .is_some_and(|r| !r.status.is_terminal()); if is_active { self.rl_subscribe_run(run_id, cx); } cx.notify(); };
         pub fn rl_fetch_run_metrics(&mut self, run_id: String, cx: &mut Cx<'_>) => { if self.hold_loading { return; } let id = run_id.clone(); self.fetch_rl( cx, move |api| api.rl_run_metrics(&id), move |this, r, _| { if this.rl.active_run_id.as_deref() == Some(run_id.as_str()) && let Ok(metrics) = r { merge_rl_metrics(&mut this.rl.active_metrics, metrics); } }, ); };
         pub fn rl_stop_run(&mut self, run_id: String, cx: &mut Cx<'_>) => { let req_id = run_id.clone(); self.rl_busy_op( run_id, |s| &mut s.busy_runs, "Could not stop RL run", move |api| api.stop_rl_run(&req_id), |this, run, cx| { let name = run.name.clone(); if let Some(list) = this.rl.runs.ready_mut() { upsert_run(list, run); } this.toast(Tone::Neutral, format!("Stopped {name}"), None, cx); }, cx, ); };
-    }
-
-    pub fn rl_delete_run(&mut self, run_id: String, cx: &mut Cx<'_>) {
-        let req_id = run_id.clone();
-        self.rl_busy_op(
-            run_id.clone(),
-            |s| &mut s.busy_runs,
-            "Could not delete RL run",
-            move |api| api.delete_rl_run(&req_id),
-            move |this, (), cx| {
-                if let Some(list) = this.rl.runs.ready_mut() {
-                    list.retain(|r| r.id != run_id);
-                }
-                if this.rl.active_run_id.as_deref() == Some(run_id.as_str()) {
-                    this.rl.active_run_id =
-                        this.rl.runs.ready().and_then(|l| l.first()).map(|r| r.id.clone());
-                    (this.rl.active_metrics, this.rl.events) = (None, None);
-                }
-                this.toast(Tone::Neutral, "Deleted RL run", None, cx);
-            },
-            cx,
-        );
-    }
-
-    crate::impl_fns! {
+        pub fn rl_delete_run(&mut self, run_id: String, cx: &mut Cx<'_>) => { let req_id = run_id.clone(); self.rl_busy_op( run_id.clone(), |s| &mut s.busy_runs, "Could not delete RL run", move |api| api.delete_rl_run(&req_id), move |this, (), cx| { if let Some(list) = this.rl.runs.ready_mut() { list.retain(|r| r.id != run_id); }; if this.rl.active_run_id.as_deref() == Some(run_id.as_str()) { this.rl.active_run_id = this.rl.runs.ready().and_then(|l| l.first()).map(|r| r.id.clone()); (this.rl.active_metrics, this.rl.events) = (None, None); } this.toast(Tone::Neutral, "Deleted RL run", None, cx); }, cx, ); };
         pub fn rl_delete_policy(&mut self, policy_id: String, cx: &mut Cx<'_>) => { let req_id = policy_id.clone(); self.rl_busy_op( policy_id.clone(), |s| &mut s.busy_policies, "Could not delete RL policy", move |api| api.delete_rl_policy(&req_id), move |this, (), cx| { if let Some(list) = this.rl.policies.ready_mut() { list.retain(|p| p.id != policy_id); } this.rl_refresh_base_models(cx); this.toast(Tone::Neutral, "Deleted RL policy", None, cx); }, cx, ); };
         fn rl_refresh_slot[T: Send + 'static](&mut self, slot: fn(&mut RlState) -> &mut Load<T>, req: fn(&dyn Backend) -> ApiResult<T>, cx: &mut Context<Self>,) => { self.fetch_rl(cx, req, move |this, r, _| { if let Ok(list) = r { *slot(&mut this.rl) = Load::Ready(list); } }); };
-    }
-
-    fn rl_refresh_runs(&mut self, cx: &mut Cx<'_>) {
-        self.fetch_rl(
-            cx,
-            |api| api.rl_runs(),
-            |this, r, cx| {
-                if let Ok(mut list) = r {
-                    let mut newly_terminal = false;
-                    if let Some(prev) = this.rl.runs.ready() {
-                        for next in &mut list {
-                            let Some(old) = prev.iter().find(|p| p.id == next.id) else {
-                                continue;
-                            };
-                            if old.status.is_terminal() && !next.status.is_terminal() {
-                                *next = old.clone();
-                            } else if next.status.is_terminal() && !old.status.is_terminal() {
-                                newly_terminal = true;
-                            } else if !next.status.is_terminal() && old.iteration > next.iteration {
-                                next.iteration = old.iteration;
-                                if old.mean_return.is_some() {
-                                    next.mean_return = old.mean_return;
-                                }
-                                next.best_return = match (old.best_return, next.best_return) {
-                                    (Some(a), Some(b)) => Some(a.max(b)),
-                                    (a, b) => a.or(b),
-                                };
-                                if !old.env_scores.is_empty() {
-                                    next.env_scores = old.env_scores.clone();
-                                }
-                            }
-                        }
-                    }
-                    this.rl.runs = Load::Ready(list);
-                    if newly_terminal {
-                        this.rl_refresh_policies(cx);
-                        this.rl_refresh_base_models(cx);
-                    }
-                }
-            },
-        );
-    }
-
-    fn rl_subscribe_run(&mut self, run_id: String, cx: &mut Cx<'_>) {
-        if self.frozen || self.hold_loading || self.rl.subscribing.as_deref() == Some(run_id.as_str()) {
-            return;
-        }
-        self.rl.subscribing = Some(run_id.clone());
-        let id = run_id.clone();
-        self.fetch_rl(
-            cx,
-            move |api| api.rl_run_events(&id),
-            move |this, r, cx| {
-                if this.rl.subscribing.as_deref() == Some(run_id.as_str()) {
-                    this.rl.subscribing = None;
-                }
-                if let Ok(sub) = r
-                    && this.rl.active_run_id.as_deref() == Some(run_id.as_str())
-                {
-                    this.rl.events = Some((run_id.clone(), sub));
-                    this.rl_refresh_runs(cx);
-                    this.rl_fetch_run_metrics(run_id, cx);
-                }
-            },
-        );
+        fn rl_refresh_runs(&mut self, cx: &mut Cx<'_>) => { self.fetch_rl( cx, |api| api.rl_runs(), |this, r, cx| { if let Ok(mut list) = r { let mut newly_terminal = false; if let Some(prev) = this.rl.runs.ready() { for next in &mut list { let Some(old) = prev.iter().find(|p| p.id == next.id) else { continue; }; if old.status.is_terminal() && !next.status.is_terminal() { *next = old.clone(); } else if next.status.is_terminal() && !old.status.is_terminal() { newly_terminal = true; } else if !next.status.is_terminal() && old.iteration > next.iteration { next.iteration = old.iteration; if old.mean_return.is_some() { next.mean_return = old.mean_return; } next.best_return = match (old.best_return, next.best_return) { (Some(a), Some(b)) => Some(a.max(b)), (a, b) => a.or(b), }; if !old.env_scores.is_empty() { next.env_scores = old.env_scores.clone(); } } } } this.rl.runs = Load::Ready(list); if newly_terminal { this.rl_refresh_policies(cx); this.rl_refresh_base_models(cx); } } }, ); };
+        fn rl_subscribe_run(&mut self, run_id: String, cx: &mut Cx<'_>) => { if self.frozen || self.hold_loading || self.rl.subscribing.as_deref() == Some(run_id.as_str()) { return; } self.rl.subscribing = Some(run_id.clone()); let id = run_id.clone(); self.fetch_rl( cx, move |api| api.rl_run_events(&id), move |this, r, cx| { if this.rl.subscribing.as_deref() == Some(run_id.as_str()) { this.rl.subscribing = None; }; if let Ok(sub) = r && this.rl.active_run_id.as_deref() == Some(run_id.as_str()) { this.rl.events = Some((run_id.clone(), sub)); this.rl_refresh_runs(cx); this.rl_fetch_run_metrics(run_id, cx); } }, ); };
     }
 
     /// Called from the app's 100 ms pump: drains live RL SSE events and refreshes completed runs/policies.

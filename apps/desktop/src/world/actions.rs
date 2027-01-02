@@ -25,16 +25,13 @@ crate::impl_fns! {
     fn infer_env_for_model(model: &WorldModel) -> &'static str => infer_env_name(&model.name, matches!(model.action_space, WorldActionSpace::Continuous { .. }));
 }
 
-/// RAII adoption guard for a newly created server session.
-///
-/// If the session is never adopted into `WorldState` (because `epoch`, `session_seq`, or
-/// `backend_gen` changed, or the app closed before the UI callback ran), `Drop` fires a
-/// best-effort `world_delete_session` on the exact backend that created it.
-struct CreatedWorldSession {
-    session: Option<WorldSession>,
-    api: Arc<dyn Backend>,
-    frame: ApiResult<Arc<RenderImage>>,
-    bg: BackgroundExecutor,
+crate::pub_structs! {
+    /// RAII adoption guard for a newly created server session.
+    ///
+    /// If the session is never adopted into `WorldState` (because `epoch`, `session_seq`, or
+    /// `backend_gen` changed, or the app closed before the UI callback ran), `Drop` fires a
+    /// best-effort `world_delete_session` on the exact backend that created it.
+    struct CreatedWorldSession { session: Option<WorldSession>, api: Arc<dyn Backend>, frame: ApiResult<Arc<RenderImage>>, bg: BackgroundExecutor, }
 }
 
 impl CreatedWorldSession {
@@ -112,26 +109,7 @@ impl FoloApp {
         pub fn poll_world_active_runs(&mut self, cx: &mut Cx<'_>) => if self.world.has_active_run() { self.refresh_world_runs(cx); };
         pub fn world_open_model_in_playground(&mut self, model_id: String, cx: &mut Cx<'_>) => { self.world_select_model(model_id, cx); self.world.tab = WorldTab::Playground; self.world_start_session(cx); };
         fn world_begin_session_op(&mut self, clear_rollout: bool) -> (u64, u64) => { self.world.session_seq += 1; self.world.rollout_seq += 1; self.world.session_busy = true; self.world.session_error = None; self.world.rollout_busy = false; if clear_rollout { self.world.rollout_error = None; } (self.world.epoch, self.world.session_seq) };
-    }
-
-    fn world_apply_default_model(&mut self, list: &WorldModelList) {
-        if self.world.selected_model_id.is_none()
-            && let Some(first) = list.models.iter().find(|m| !is_world_vae(m))
-        {
-            self.world.selected_model_id = Some(first.id.clone());
-            if self.world.active_run_source.is_none() {
-                self.world.selected_env = infer_env_for_model(first).into();
-                self.world.solver = sanitize_solver(first.solver);
-                self.world.denoise_steps = snap_denoise_steps(first.denoise_steps);
-                self.world.reset_continuous_for(&first.action_space);
-            }
-            if self.world.selected_model_detail_id.is_none() {
-                self.world.selected_model_detail_id = Some(first.id.clone());
-            }
-        }
-    }
-
-    crate::impl_fns! {
+        fn world_apply_default_model(&mut self, list: &WorldModelList) => if self.world.selected_model_id.is_none() && let Some(first) = list.models.iter().find(|m| !is_world_vae(m)) { self.world.selected_model_id = Some(first.id.clone()); if self.world.active_run_source.is_none() { self.world.selected_env = infer_env_for_model(first).into(); self.world.solver = sanitize_solver(first.solver); self.world.denoise_steps = snap_denoise_steps(first.denoise_steps); self.world.reset_continuous_for(&first.action_space); }; if self.world.selected_model_detail_id.is_none() { self.world.selected_model_detail_id = Some(first.id.clone()); } };
         pub(super) fn fetch_world[T: Send + 'static](&mut self, cx: &mut Cx<'_>, call: impl FnOnce(&dyn Backend) -> ApiResult<T> + Send + 'static, on_done: impl FnOnce(&mut Self, ApiResult<T>, &mut Cx<'_>) + 'static,) => { self.fetch_epoch(|a| a.world.epoch, cx, call, on_done); };
         fn world_fetch_if_needed[T: Send + 'static](&mut self, slot: fn(&mut Self) -> &mut Load<T>, call: fn(&dyn Backend) -> ApiResult<T>, on_done: impl FnOnce(&mut Self, ApiResult<T>, &mut Cx<'_>) + 'static, cx: &mut Cx<'_>,) => { self.fetch_slot_epoch(|a| a.world.epoch, slot, call, on_done, cx); };
         /// Closes any active Playground session on its originating backend, drops GPU textures, and
@@ -176,57 +154,9 @@ impl FoloApp {
         }
     }
 
-    /// Loads envs, datasets, runs, and models once the server advertises `world_models`.
-    pub fn ensure_world(&mut self, cx: &mut Cx<'_>) {
-        if !self.world_on() || self.hold_loading {
-            return;
-        }
-        if self.cloud_on() {
-            self.ensure_cloud(cx);
-        }
-        self.world_fetch_if_needed(
-            |a| &mut a.world.envs,
-            Backend::world_envs,
-            |t, r, _| t.world.envs = r.into(),
-            cx,
-        );
-        self.world_fetch_if_needed(
-            |a| &mut a.world.datasets,
-            Backend::world_datasets,
-            |t, r, cx| {
-                if let Ok(l) = &r
-                    && t.world.selected_dataset_id.is_none()
-                {
-                    t.world.selected_dataset_id = l.datasets.first().map(|d| d.id.clone());
-                }
-                t.world.datasets = r.into();
-                if let Some(id) = t.world.selected_dataset_id.clone() {
-                    t.ensure_world_episodes(&id, cx);
-                }
-            },
-            cx,
-        );
-        if self.world.runs.needs_fetch() {
-            self.refresh_world_runs(cx);
-        } else if let Some(id) = self.world.selected_run_id.clone()
-            && self.world.runs.ready().is_some_and(|list| list.runs.iter().any(|r| r.id == id))
-        {
-            self.ensure_world_run_metrics(&id, cx);
-        }
-        self.world_fetch_if_needed(
-            |a| &mut a.world.models,
-            Backend::world_models,
-            |t, r, _| {
-                if let Ok(list) = &r {
-                    t.world_apply_default_model(list);
-                }
-                t.world.models = r.into();
-            },
-            cx,
-        );
-    }
-
     crate::impl_fns! {
+        /// Loads envs, datasets, runs, and models once the server advertises `world_models`.
+        pub fn ensure_world(&mut self, cx: &mut Cx<'_>) => { if !self.world_on() || self.hold_loading { return; }; if self.cloud_on() { self.ensure_cloud(cx); } self.world_fetch_if_needed( |a| &mut a.world.envs, Backend::world_envs, |t, r, _| t.world.envs = r.into(), cx, ); self.world_fetch_if_needed( |a| &mut a.world.datasets, Backend::world_datasets, |t, r, cx| { if let Ok(l) = &r && t.world.selected_dataset_id.is_none() { t.world.selected_dataset_id = l.datasets.first().map(|d| d.id.clone()); } t.world.datasets = r.into(); if let Some(id) = t.world.selected_dataset_id.clone() { t.ensure_world_episodes(&id, cx); } }, cx, ); if self.world.runs.needs_fetch() { self.refresh_world_runs(cx); } else if let Some(id) = self.world.selected_run_id.clone() && self.world.runs.ready().is_some_and(|list| list.runs.iter().any(|r| r.id == id)) { self.ensure_world_run_metrics(&id, cx); } self.world_fetch_if_needed( |a| &mut a.world.models, Backend::world_models, |t, r, _| { if let Ok(list) = &r { t.world_apply_default_model(list); } t.world.models = r.into(); }, cx, ); };
         /// Called from the app's 100 ms pump: polls active world training runs every 2 s and stops
         /// automatically once no runs remain active.
         pub fn world_pump(&mut self, tick: u64, cx: &mut Cx<'_>) -> bool => { if !self.world_on() || self.hold_loading { return false; }; if tick.is_multiple_of(20) && self.world.has_active_run() { self.poll_world_active_runs(cx); } self.rl_tick(tick, cx) };
@@ -331,28 +261,7 @@ impl FoloApp {
         /// Refreshes `world.models` in place so newly trained checkpoints appear in Models & Playground.
         pub(super) fn refresh_world_models(&mut self, cx: &mut Cx<'_>) => { if !self.world_on() || self.hold_loading || self.world.models_polling { return; } self.world.models_polling = true; self.fetch_world(cx, Backend::world_models, |this, r, _| { this.world.models_polling = false; if let Ok(list) = r { this.world_apply_default_model(&list); this.world.models = Load::Ready(list); } }); };
         pub fn world_set_tab(&mut self, tab: WorldTab, cx: &mut Cx<'_>) => { self.world.rl.playing = false; self.world.tab = tab; match tab { WorldTab::Datasets => { if let Some(id) = self.world.selected_dataset_id.clone() { self.ensure_world_episodes(&id, cx); } } WorldTab::Runs => { if let Some(id) = self.world.selected_run_id.clone() { self.ensure_world_run_metrics(&id, cx); } } WorldTab::Playground | WorldTab::Models | WorldTab::Rl => {} } cx.notify(); };
-    }
-
-    pub fn world_select_model(&mut self, model_id: String, cx: &mut Cx<'_>) {
-        let was_run_source = self.world.active_run_source.take().is_some();
-        let prev_id =
-            self.world.active_model().map(|m| m.id.clone()).or_else(|| self.world.selected_model_id.clone());
-        let switched = was_run_source
-            || prev_id.as_deref() != Some(model_id.as_str())
-            || self.world.session.as_ref().is_some_and(|s| s.model_id != model_id);
-        if switched {
-            self.world_invalidate_session(cx);
-        }
-        self.world.selected_model_id = Some(model_id.clone());
-        if let Some(m) =
-            self.world.models.ready().and_then(|l| l.models.iter().find(|m| m.id == model_id)).cloned()
-        {
-            self.world.selected_env = infer_env_for_model(&m).into();
-            self.world.solver = sanitize_solver(m.solver);
-            self.world.denoise_steps = snap_denoise_steps(m.denoise_steps);
-            self.world.reset_continuous_for(&m.action_space);
-        }
-        cx.notify();
+        pub fn world_select_model(&mut self, model_id: String, cx: &mut Cx<'_>) => { let was_run_source = self.world.active_run_source.take().is_some(); let prev_id = self.world.active_model().map(|m| m.id.clone()).or_else(|| self.world.selected_model_id.clone()); let switched = was_run_source || prev_id.as_deref() != Some(model_id.as_str()) || self.world.session.as_ref().is_some_and(|s| s.model_id != model_id); if switched { self.world_invalidate_session(cx); } self.world.selected_model_id = Some(model_id.clone()); if let Some(m) = self.world.models.ready().and_then(|l| l.models.iter().find(|m| m.id == model_id)).cloned() { self.world.selected_env = infer_env_for_model(&m).into(); self.world.solver = sanitize_solver(m.solver); self.world.denoise_steps = snap_denoise_steps(m.denoise_steps); self.world.reset_continuous_for(&m.action_space); } cx.notify(); };
     }
 
     /// Opens a running or completed world training run's checkpoint (`best` or `last`) directly in
@@ -477,31 +386,9 @@ impl FoloApp {
         }
     }
 
-    /// Fetch an already committed step again without stepping, resetting or changing the rollout.
-    pub(crate) fn world_retry_frame(&mut self, cx: &mut Cx<'_>) {
-        if self.hold_loading || self.world.session_busy || self.world.rollout_busy {
-            return;
-        }
-        let Some(session) = &self.world.session else { return };
-        if self.world.session_frame.as_ref().is_some_and(|f| f.step == session.step)
-            || session.frame.url.as_deref().and_then(frame_key_from_url).is_none()
-        {
-            return;
-        }
-        let (id, step, frame) = (session.id.clone(), session.step, session.frame.clone());
-        self.world.session_seq += 1;
-        let seq = self.world.session_seq;
-        self.world.session_busy = true;
-        cx.notify();
-        self.fetch_world(
-            cx,
-            move |api| decode_session_frame(api, &id, &frame),
-            move |this, r, cx| {
-                this.finish_world_session_op(seq, r, cx, Some, |this, img, cx| {
-                    this.apply_world_frame(step, Ok(img), cx);
-                });
-            },
-        );
+    crate::impl_fns! {
+        /// Fetch an already committed step again without stepping, resetting or changing the rollout.
+        pub(crate) fn world_retry_frame(&mut self, cx: &mut Cx<'_>) => { if self.hold_loading || self.world.session_busy || self.world.rollout_busy { return; } let Some(session) = &self.world.session else { return }; if self.world.session_frame.as_ref().is_some_and(|f| f.step == session.step) || session.frame.url.as_deref().and_then(frame_key_from_url).is_none() { return; } let (id, step, frame) = (session.id.clone(), session.step, session.frame.clone()); self.world.session_seq += 1; let seq = self.world.session_seq; self.world.session_busy = true; cx.notify(); self.fetch_world( cx, move |api| decode_session_frame(api, &id, &frame), move |this, r, cx| { this.finish_world_session_op(seq, r, cx, Some, |this, img, cx| { this.apply_world_frame(step, Ok(img), cx); }); }, ); };
     }
 
     /// Steps the active interactive World session with `action`.

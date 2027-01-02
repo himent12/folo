@@ -128,13 +128,9 @@ pub fn check_server_export_support(
     ServerExportSupport::Supported(opts)
 }
 
-/// Generated command and metadata ready for display, copy, and optional server export.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BuiltCliCommand {
-    pub command: String,
-    pub quote_note: Option<String>,
-    pub hint: Option<String>,
-    pub server_export: Option<ModelExportOptions>,
+crate::pub_structs! {
+    /// Generated command and metadata ready for display, copy, and optional server export.
+    #[derive(Clone, Debug, PartialEq, Eq)] pub struct BuiltCliCommand { pub command: String, pub quote_note: Option<String>, pub hint: Option<String>, pub server_export: Option<ModelExportOptions>, }
 }
 
 crate::impl_fns! {
@@ -194,24 +190,7 @@ pub(super) fn derive_quant_output_path(
 
 crate::impl_fns! {
     fn resolved_model_path(m: &Model, quantized: bool, state: &ModelCliState, suffix: &str,) -> Option<(String, bool)> => { if let Some(path) = m.path.as_deref().filter(|p| !p.trim().is_empty()) { let p = if quantized { derive_quant_output_path(path, state.quant_method, state.quant_f32_policy, state.quant_f32_macs) } else { path.to_string() }; return Some((p, true)); } (m.source == Some(ModelSource::Published)) .then(|| (if quantized { format!("{}-{suffix}.folo", m.id) } else { m.id.clone() }, false)) };
-}
-
-fn resolve_model_path_arg(
-    m: &Model,
-    quantized: bool,
-    state: &ModelCliState,
-    placeholder: &str,
-    notes: &mut Vec<String>,
-) -> String {
-    let suffix = format_int8_suffix(state.quant_method, state.quant_f32_policy, state.quant_f32_macs);
-    match resolved_model_path(m, quantized, state, &suffix) {
-        Some((cand, true)) => quote_or_note(&cand, placeholder, notes),
-        Some((cand, false)) => folo_api::json::quote_path(&cand).unwrap_or_else(|| {
-            if quantized { format!("<model-{suffix}.folo>") } else { "<model.folo>".into() }
-        }),
-        None if quantized => format!("<model-{suffix}.folo>"),
-        None => "<model.folo>".into(),
-    }
+    fn resolve_model_path_arg(m: &Model, quantized: bool, state: &ModelCliState, placeholder: &str, notes: &mut Vec<String>,) -> String => { let suffix = format_int8_suffix(state.quant_method, state.quant_f32_policy, state.quant_f32_macs); match resolved_model_path(m, quantized, state, &suffix) { Some((cand, true)) => quote_or_note(&cand, placeholder, notes), Some((cand, false)) => folo_api::json::quote_path(&cand).unwrap_or_else(|| { if quantized { format!("<model-{suffix}.folo>") } else { "<model.folo>".into() } }), None if quantized => format!("<model-{suffix}.folo>"), None => "<model.folo>".into(), } };
 }
 
 fn push_thresholds_arg(

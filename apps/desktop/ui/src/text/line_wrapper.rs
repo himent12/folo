@@ -207,29 +207,9 @@ impl LineWrapper {
         (text, false)
     }
 
-    /// Truncates only the text string, returning `(text, was_truncated)` without touching runs.
-    pub(crate) fn truncate_line_text(
-        &mut self,
-        line: SharedString,
-        truncate_width: Pixels,
-        truncation_suffix: &str,
-    ) -> (SharedString, bool) {
-        let mut width = px(0.);
-        let suffix_width = self.text_width(truncation_suffix);
-        let mut truncate_ix = 0;
-        for (ix, grapheme) in line.grapheme_indices(true) {
-            if width + suffix_width < truncate_width {
-                truncate_ix = ix;
-            }
-            width += self.width_for_grapheme(grapheme);
-            if width.floor() > truncate_width {
-                return (with_suffix(&line, truncate_ix, truncation_suffix), true);
-            }
-        }
-        (line, false)
-    }
-
     crate::impl_fns! {
+        /// Truncates only the text string, returning `(text, was_truncated)` without touching runs.
+        pub(crate) fn truncate_line_text(&mut self, line: SharedString, truncate_width: Pixels, truncation_suffix: &str,) -> (SharedString, bool) => { let mut width = px(0.); let suffix_width = self.text_width(truncation_suffix); let mut truncate_ix = 0; for (ix, grapheme) in line.grapheme_indices(true) { if width + suffix_width < truncate_width { truncate_ix = ix; } width += self.width_for_grapheme(grapheme); if width.floor() > truncate_width { return (with_suffix(&line, truncate_ix, truncation_suffix), true); } } (line, false) };
         /// Whether `c` is part of a word that should not be broken: ASCII alphanumerics, Latin-1
         /// Supplement, Latin Extended-A and -B, Cyrillic, `-_.'$%@#^~,=:` and `⋯`.
         pub fn is_word_char(c: char) -> bool => c.is_ascii_alphanumeric() || matches!( c, '\u{00C0}'..='\u{00FF}' | '\u{0100}'..='\u{024F}' | '\u{0400}'..='\u{04FF}' | '-' | '_' | '.' | '\'' | '$' | '%' | '@' | '#' | '^' | '~' | ',' | '=' | ':' | '⋯' );
@@ -242,28 +222,9 @@ impl LineWrapper {
 
 crate::impl_fns! {
     fn with_suffix(text: &str, cut: usize, suffix: &str) -> SharedString => { let mut out = String::with_capacity(cut + suffix.len()); out.push_str(&text[..cut]); out.push_str(suffix); SharedString::from(out) };
-}
-
-/// Fresh runs for the truncated `result` (`runs` cut where the suffix starts, the run there extended by
-/// the suffix and the rest dropped), GPUI's `update_runs_after_truncation` on a copy.
-pub(crate) fn runs_after_truncation(result: &str, ellipsis: &str, runs: &[TextRun]) -> Vec<TextRun> {
-    let mut runs = runs.to_vec();
-    let mut truncate_at = result.len().saturating_sub(ellipsis.len());
-    let mut extended = false;
-    for (run_index, run) in runs.iter_mut().enumerate() {
-        if run.len <= truncate_at {
-            truncate_at -= run.len;
-        } else {
-            run.len = truncate_at + ellipsis.len();
-            runs.truncate(run_index + 1);
-            extended = true;
-            break;
-        }
-    }
-    if !extended && let Some(last) = runs.last_mut() {
-        last.len += truncate_at + ellipsis.len();
-    }
-    runs
+    /// Fresh runs for the truncated `result` (`runs` cut where the suffix starts, the run there extended by
+    /// the suffix and the rest dropped), GPUI's `update_runs_after_truncation` on a copy.
+    pub(crate) fn runs_after_truncation(result: &str, ellipsis: &str, runs: &[TextRun]) -> Vec<TextRun> => { let mut runs = runs.to_vec(); let mut truncate_at = result.len().saturating_sub(ellipsis.len()); let mut extended = false; for (run_index, run) in runs.iter_mut().enumerate() { if run.len <= truncate_at { truncate_at -= run.len; } else { run.len = truncate_at + ellipsis.len(); runs.truncate(run_index + 1); extended = true; break; } }; if !extended && let Some(last) = runs.last_mut() { last.len += truncate_at + ellipsis.len(); } runs };
 }
 
 /// A fragment of a line that can be wrapped.

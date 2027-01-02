@@ -199,14 +199,9 @@ crate::impl_fns! {
 
 // ---- Start from weights selection ----
 
-/// One Start from option: weights id (`None` = from scratch), label, secondary detail, and arch.
-#[derive(Clone, Debug, PartialEq)]
-pub struct StartChoice {
-    pub id: Option<String>,
-    pub label: String,
-    pub detail: Option<String>,
-    pub arch: Option<usize>,
-    pub family: Option<ArchFamily>,
+crate::pub_structs! {
+    /// One Start from option: weights id (`None` = from scratch), label, secondary detail, and arch.
+    #[derive(Clone, Debug, PartialEq)] pub struct StartChoice { pub id: Option<String>, pub label: String, pub detail: Option<String>, pub arch: Option<usize>, pub family: Option<ArchFamily>, }
 }
 
 crate::impl_fns! {

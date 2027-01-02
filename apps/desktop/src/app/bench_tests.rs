@@ -191,9 +191,7 @@ fn external_predictions_parse_validate_upload_and_inline_form_guards() {
     let write_p = |p: &std::path::Path, recs| {
         std::fs::write(p, serde_json::to_string(&BenchPredictions { predictions: recs }).unwrap()).unwrap();
     };
-    fn ext(t: &FoloApp) -> &ExternalEntryForm {
-        t.bench.external.as_ref().unwrap()
-    }
+    crate::impl_fns! { fn ext(t: &FoloApp) -> &ExternalEntryForm => t.bench.external.as_ref().unwrap(); }
     let check_path = |h: &mut AppHarness, p: &std::path::Path| {
         let s = p.to_string_lossy().to_string();
         h.act_settle(move |t, cx| {
@@ -361,9 +359,7 @@ fn external_predictions_parse_validate_upload_and_inline_form_guards() {
 
 #[test]
 fn benchmark_entry_images_error_analysis_and_system_unreachable_recovery() {
-    fn eimgs<'a>(t: &'a FoloApp, k: &(String, String)) -> &'a [BenchEntryImage] {
-        &t.bench.entry_images[k].page.ready().unwrap().images
-    }
+    crate::impl_fns! { fn eimgs['a](t: &'a FoloApp, k: &(String, String)) -> &'a [BenchEntryImage] => &t.bench.entry_images[k].page.ready().unwrap().images; }
     let mut h = AppHarness::open_keys(1680., 1050., Mode::Dark);
     let bid = "bn_5e12";
     let eid = h.open_done_bench_entry(bid);
@@ -469,24 +465,9 @@ fn benchmark_entry_images_error_analysis_and_system_unreachable_recovery() {
     impl Backend for ToggleSystemBackend {
         delegate_backend_core!(@export @bench);
 
-        fn health(&self) -> ApiResult<Health> {
-            match self.mode.load(Ordering::Relaxed) {
-                SYS_UNREACH => Err(api_err("server_unreachable", "Could not reach folo serve")),
-                SYS_NOT_FOLO => Err(api_err("not_folo", "That address isn't folo serve")),
-                _ => self.inner.health(),
-            }
-        }
-        fn system(&self) -> ApiResult<SystemResponse> {
-            match self.mode.load(Ordering::Relaxed) {
-                SYS_UNREACH => Err(api_err("server_unreachable", "Could not reach folo serve")),
-                SYS_UNAUTH => Err(api_err("unauthorized", "Server requires an API token")),
-                SYS_NOT_FOLO => Err(api_err("bad_response", "Unexpected response")),
-                SYS_NO_BENCH => self.inner.system().map(|mut r| {
-                    r.features.retain(|f| f != FEATURE_VISION_BENCH);
-                    r
-                }),
-                _ => self.inner.system(),
-            }
+        crate::impl_fns! {
+            fn health(&self) -> ApiResult<Health> => match self.mode.load(Ordering::Relaxed) { SYS_UNREACH => Err(api_err("server_unreachable", "Could not reach folo serve")), SYS_NOT_FOLO => Err(api_err("not_folo", "That address isn't folo serve")), _ => self.inner.health(), };
+            fn system(&self) -> ApiResult<SystemResponse> => match self.mode.load(Ordering::Relaxed) { SYS_UNREACH => Err(api_err("server_unreachable", "Could not reach folo serve")), SYS_UNAUTH => Err(api_err("unauthorized", "Server requires an API token")), SYS_NOT_FOLO => Err(api_err("bad_response", "Unexpected response")), SYS_NO_BENCH => self.inner.system().map(|mut r| { r.features.retain(|f| f != FEATURE_VISION_BENCH); r }), _ => self.inner.system(), };
         }
     }
 

@@ -23,13 +23,9 @@ crate::impl_fns! {
     fn wordmark(t: &Theme, h: f32) -> impl IntoElement => brand_mark(t, "icons/logo-wordmark.svg", "icons/logo-wordmark-accent.svg", h * 207. / 93., h);
 }
 
-/// Sidebar and palette destinations, in keyboard shortcut order.
-pub(crate) struct NavEntry {
-    pub(crate) label: &'static str,
-    pub(crate) icon: &'static str,
-    pub(crate) route: Route,
-    pub(crate) keys: &'static [&'static str],
-    shortcut: &'static str,
+crate::pub_structs! {
+    /// Sidebar and palette destinations, in keyboard shortcut order.
+    pub(crate) struct NavEntry { pub(crate) label: &'static str, pub(crate) icon: &'static str, pub(crate) route: Route, pub(crate) keys: &'static [&'static str], shortcut: &'static str, }
 }
 
 macro_rules! destination {
@@ -545,33 +541,8 @@ impl FoloApp {
             .children(captions)
     }
 
-    fn caption_button(
-        &self,
-        id: &'static str,
-        area: WindowControlArea,
-        fullscreen: bool,
-        cx: &mut Cx<'_>,
-    ) -> folo_ui::Stateful<folo_ui::Div> {
-        div()
-            .id(id)
-            .w(px(crate::theme::layout::DESKTOP_CAPTION_BUTTON))
-            .h_full()
-            .window_control_area(area)
-            .occlude()
-            .capture_any_mouse_down(self.leave_kb(cx))
-            .when(fullscreen, |d| match area {
-                WindowControlArea::Min => d.on_click(|_, w, _| w.minimize_window()),
-                WindowControlArea::Max => d.on_click(|_, w, _| w.toggle_fullscreen()),
-                WindowControlArea::Close => d.on_click(cx.listener(|this, _, w, cx| {
-                    if this.should_close(w, cx) {
-                        w.remove_window();
-                    }
-                })),
-                WindowControlArea::Drag => d,
-            })
-    }
-
     crate::impl_fns! {
+        fn caption_button(&self, id: &'static str, area: WindowControlArea, fullscreen: bool, cx: &mut Cx<'_>,) -> folo_ui::Stateful<folo_ui::Div> => div() .id(id) .w(px(crate::theme::layout::DESKTOP_CAPTION_BUTTON)) .h_full() .window_control_area(area) .occlude() .capture_any_mouse_down(self.leave_kb(cx)) .when(fullscreen, |d| match area { WindowControlArea::Min => d.on_click(|_, w, _| w.minimize_window()), WindowControlArea::Max => d.on_click(|_, w, _| w.toggle_fullscreen()), WindowControlArea::Close => d.on_click(cx.listener(|this, _, w, cx| { if this.should_close(w, cx) { w.remove_window(); } })), WindowControlArea::Drag => d, });
         /// Bare window caption drag band and buttons placed over overlay scrims so window chrome stays usable.
         pub fn caption_controls(&self, w: &Window, cx: &mut Cx<'_>) -> folo_ui::Stateful<folo_ui::Div> => { let fullscreen = w.is_fullscreen(); titlebar_row() .id("caption-controls") .absolute() .top_0() .left_0() .right_0() .child(self.drag_strip("caption-drag", cx).flex_1().h_full()) .children( [ ("caption-min", WindowControlArea::Min), ("caption-max", WindowControlArea::Max), ("caption-close", WindowControlArea::Close), ] .map(|(id, area)| self.caption_button(id, area, fullscreen, cx)), ) };
     }
@@ -613,11 +584,7 @@ crate::impl_fns! {
     fn brand_mark(t: &Theme, path: &'static str, accent: &'static str, w: f32, h: f32) -> impl IntoElement => { let layer = |p, color| folo_ui::svg().path(p).w(px(w)).h(px(h)).text_color(color); div() .relative() .w(px(w)) .h(px(h)) .flex_none() .pair(layer(path, t.text_primary), layer(accent, t.accent_line).absolute().top_0().left_0()) };
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct RunsBadge {
-    training: usize,
-    queued: usize,
-}
+crate::pub_structs! { #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] struct RunsBadge { training: usize, queued: usize, } }
 
 impl RunsBadge {
     crate::impl_fns! {

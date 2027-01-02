@@ -24,21 +24,11 @@ pub const FEATURE_THRESHOLD_CALIBRATION: &str = "threshold_calibration";
 /// Synthetic `dataset_id` persisted for generated benchmarks.
 pub const GENERATED_BENCH_SOURCE_ID: &str = "generated";
 
-/// Recovery limits are included only on the run detail response, outside the shared Run type.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
-pub struct RunPreemption {
-    pub max_retries: u32,
-    pub retries: u32,
-    pub recovering: bool,
-}
-
-/// A failed call, shaped like the API's error body.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ApiError {
-    pub code: String,
-    pub message: String,
-    pub hint: Option<String>,
-    pub status: Option<u16>,
+crate::pub_structs! {
+    /// Recovery limits are included only on the run detail response, outside the shared Run type.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)] pub struct RunPreemption { pub max_retries: u32, pub retries: u32, pub recovering: bool, }
+    /// A failed call, shaped like the API's error body.
+    #[derive(Clone, Debug, PartialEq)] pub struct ApiError { pub code: String, pub message: String, pub hint: Option<String>, pub status: Option<u16>, }
 }
 
 impl ApiError {
@@ -51,9 +41,7 @@ impl ApiError {
 }
 
 impl std::fmt::Display for ApiError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} ({})", self.message, self.code)
-    }
+    crate::impl_fns! { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result => write!(f, "{} ({})", self.message, self.code); }
 }
 
 pub type ApiResult<T> = Result<T, ApiError>;
@@ -64,19 +52,9 @@ pub enum ImageData {
     Rgba { width: u32, height: u32, pixels: Vec<u8> },
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ImageQuery {
-    pub split: Option<Split>,
-    pub offset: u32,
-    pub limit: u32,
-    pub class: Option<u32>,
-}
+crate::pub_structs! { #[derive(Clone, Debug, Default, PartialEq)] pub struct ImageQuery { pub split: Option<Split>, pub offset: u32, pub limit: u32, pub class: Option<u32>, } }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum PredictInput {
-    Dataset { dataset_id: String, image_id: String },
-    File { name: String, bytes: Arc<Vec<u8>> },
-}
+crate::pub_enums! { #[derive(Clone, Debug, PartialEq)] pub enum PredictInput { Dataset { dataset_id: String, image_id: String }, File { name: String, bytes: Arc<Vec<u8>> }, } }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PredictRequest {
@@ -95,26 +73,11 @@ pub struct PredictRequest {
     pub conf_inclusive: bool,
 }
 
-/// Deterministic generated-image source payload for `POST /api/bench/benchmarks`.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
-pub struct GeneratedBenchSource {
-    pub kind: &'static str,
-    pub images: u32,
-    pub classes: Vec<String>,
-    pub imgsz: u32,
-    pub seed: u64,
-    pub vary_aspect: bool,
-}
-
-/// Request body for creating a generated-scene benchmark.
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
-pub struct CreateGeneratedBench {
-    pub name: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub description: String,
-    pub source: GeneratedBenchSource,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub plan: Option<BenchPlan>,
+crate::pub_structs! {
+    /// Deterministic generated-image source payload for `POST /api/bench/benchmarks`.
+    #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)] pub struct GeneratedBenchSource { pub kind: &'static str, pub images: u32, pub classes: Vec<String>, pub imgsz: u32, pub seed: u64, pub vary_aspect: bool, }
+    /// Request body for creating a generated-scene benchmark.
+    #[derive(Clone, Debug, PartialEq, serde::Serialize)] pub struct CreateGeneratedBench { pub name: String, #[serde(skip_serializing_if = "String::is_empty")] pub description: String, pub source: GeneratedBenchSource, #[serde(skip_serializing_if = "Option::is_none")] pub plan: Option<BenchPlan>, }
 }
 
 crate::struct_defaults! {
@@ -218,16 +181,11 @@ crate::impl_fns! {
     fn no_rl() -> ApiError => ApiError::new("not_supported", "This server does not support reinforcement learning").with_hint("Upgrade folo serve, or switch to the built-in demo in Settings.");
 }
 
-/// A `.folo` file and its ETag.
-pub struct Weights {
-    pub bytes: Vec<u8>,
-    pub etag: String,
-}
-
-/// Live event stream; dropping it signals the producer thread to stop.
-pub struct EventStream<E> {
-    rx: Receiver<E>,
-    cancel: Arc<AtomicBool>,
+crate::pub_structs! {
+    /// A `.folo` file and its ETag.
+    pub struct Weights { pub bytes: Vec<u8>, pub etag: String, }
+    /// Live event stream; dropping it signals the producer thread to stop.
+    pub struct EventStream[E] { rx: Receiver<E>, cancel: Arc<AtomicBool>, }
 }
 
 pub type Subscription = EventStream<RunEvent>;
@@ -236,23 +194,16 @@ pub type LabelSubscription = EventStream<LabelEvent>;
 pub type RlSubscription = EventStream<RlEvent>;
 
 impl<E> EventStream<E> {
-    pub fn new(rx: Receiver<E>) -> (Self, Arc<AtomicBool>) {
-        let cancel = Arc::new(AtomicBool::new(false));
-        (Self { rx, cancel: cancel.clone() }, cancel)
-    }
+    crate::impl_fns! { pub fn new(rx: Receiver<E>) -> (Self, Arc<AtomicBool>) => { let cancel = Arc::new(AtomicBool::new(false)); (Self { rx, cancel: cancel.clone() }, cancel) }; }
 }
 
 impl<E> std::ops::Deref for EventStream<E> {
     type Target = Receiver<E>;
-    fn deref(&self) -> &Receiver<E> {
-        &self.rx
-    }
+    crate::impl_fns! { fn deref(&self) -> &Receiver<E> => &self.rx; }
 }
 
 impl<E> Drop for EventStream<E> {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
-    }
+    crate::impl_fns! { fn drop(&mut self) => { self.cancel.store(true, Ordering::Relaxed); }; }
 }
 
 /// Wire types for `docs/API.md` re-exported from `folo-api`, plus small client-side helpers.
@@ -306,9 +257,7 @@ pub mod types {
     }
 
     impl Label for Split {
-        fn label(&self) -> &'static str {
-            self.as_str()
-        }
+        crate::impl_fns! { fn label(&self) -> &'static str => self.as_str(); }
     }
 
     macro_rules! impl_label {

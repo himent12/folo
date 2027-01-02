@@ -22,37 +22,15 @@ crate::impl_fns! {
     pub fn hash(s: &str) -> u64 => s.bytes().fold(0xCBF2_9CE4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01B3));
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Kind {
-    Circle,
-    Square,
-    Triangle,
-    Star,
-    Hexagon,
-}
+crate::pub_enums! { #[derive(Clone, Copy, Debug, PartialEq)] pub enum Kind { Circle, Square, Triangle, Star, Hexagon, } }
 
 impl Kind {
     crate::impl_fns! { pub fn for_class(class: u32) -> Kind => [Kind::Circle, Kind::Square, Kind::Triangle, Kind::Star, Kind::Hexagon][(class % 5) as usize]; }
 }
 
-#[derive(Clone, Debug)]
-pub struct Shape {
-    pub class: u32,
-    pub kind: Kind,
-    pub cx: f32,
-    pub cy: f32,
-    pub r: f32,
-    pub rot: f32,
-    pub color: [f32; 3],
-}
-
-#[derive(Clone, Debug)]
-pub struct Scene {
-    pub seed: u64,
-    pub bg_a: [f32; 3],
-    pub bg_b: [f32; 3],
-    pub grain: f32,
-    pub shapes: Vec<Shape>,
+crate::pub_structs! {
+    #[derive(Clone, Debug)] pub struct Shape { pub class: u32, pub kind: Kind, pub cx: f32, pub cy: f32, pub r: f32, pub rot: f32, pub color: [f32; 3], }
+    #[derive(Clone, Debug)] pub struct Scene { pub seed: u64, pub bg_a: [f32; 3], pub bg_b: [f32; 3], pub grain: f32, pub shapes: Vec<Shape>, }
 }
 
 crate::impl_fns! {
@@ -60,31 +38,8 @@ crate::impl_fns! {
 }
 
 impl Scene {
-    pub fn generate(seed: u64, classes: u32, max_objects: u32, small: bool) -> Scene {
-        let mut rng = Rng::new(seed);
-        let hue = rng.f32();
-        let bg_a = hsv(hue, rng.range(0.15, 0.45), rng.range(0.18, 0.42));
-        let bg_b = hsv(hue + rng.range(-0.08, 0.08), rng.range(0.1, 0.4), rng.range(0.30, 0.62));
-        let n = if rng.f32() < 0.03 { 0 } else { 1 + rng.below(max_objects) };
-        let shapes = (0..n)
-            .map(|_| {
-                let class = rng.below(classes);
-                let r = if small { rng.range(0.03, 0.13) } else { rng.range(0.05, 0.2) };
-                Shape {
-                    class,
-                    kind: Kind::for_class(class),
-                    cx: rng.range(r * 0.6, 1.0 - r * 0.6),
-                    cy: rng.range(r * 0.6, 1.0 - r * 0.6),
-                    r,
-                    rot: rng.range(0.0, std::f32::consts::TAU),
-                    color: hsv(rng.f32(), rng.range(0.45, 0.9), rng.range(0.65, 0.98)),
-                }
-            })
-            .collect();
-        Scene { seed, bg_a, bg_b, grain: rng.range(0.02, 0.07), shapes }
-    }
-
     crate::impl_fns! {
+        pub fn generate(seed: u64, classes: u32, max_objects: u32, small: bool) -> Scene => { let mut rng = Rng::new(seed); let hue = rng.f32(); let bg_a = hsv(hue, rng.range(0.15, 0.45), rng.range(0.18, 0.42)); let bg_b = hsv(hue + rng.range(-0.08, 0.08), rng.range(0.1, 0.4), rng.range(0.30, 0.62)); let n = if rng.f32() < 0.03 { 0 } else { 1 + rng.below(max_objects) }; let shapes = (0..n) .map(|_| { let class = rng.below(classes); let r = if small { rng.range(0.03, 0.13) } else { rng.range(0.05, 0.2) }; Shape { class, kind: Kind::for_class(class), cx: rng.range(r * 0.6, 1.0 - r * 0.6), cy: rng.range(r * 0.6, 1.0 - r * 0.6), r, rot: rng.range(0.0, std::f32::consts::TAU), color: hsv(rng.f32(), rng.range(0.45, 0.9), rng.range(0.65, 0.98)), } }) .collect(); Scene { seed, bg_a, bg_b, grain: rng.range(0.02, 0.07), shapes } };
         pub fn boxes(&self, w: u32, h: u32) -> Vec<BBox> => { let s = w.min(h) as f32; self.shapes .iter() .map(|sh| { let (ex, ey) = extent_of(sh.kind, &outline(sh)); let (cx, cy) = (sh.cx * w as f32, sh.cy * h as f32); BBox { class: sh.class, x1: (cx - ex * sh.r * s).max(0.0).round(), y1: (cy - ey * sh.r * s).max(0.0).round(), x2: (cx + ex * sh.r * s).min(w as f32).round(), y2: (cy + ey * sh.r * s).min(h as f32).round(), } }) .collect() };
     }
 
@@ -161,27 +116,7 @@ impl Scene {
 
 crate::impl_fns! {
     fn extent_of(kind: Kind, pts: &[(f32, f32)]) -> (f32, f32) => match kind { Kind::Circle => (1.0, 1.0), _ => (pts.iter().fold(0f32, |m, p| m.max(p.0.abs())), pts.iter().fold(0f32, |m, p| m.max(p.1.abs()))) };
-}
-
-fn outline(sh: &Shape) -> Vec<(f32, f32)> {
-    let poly = |n: usize, radius: &dyn Fn(usize) -> f32, phase: f32| -> Vec<(f32, f32)> {
-        (0..n)
-            .map(|i| {
-                let (a, rr) = (sh.rot + phase + i as f32 * std::f32::consts::TAU / n as f32, radius(i));
-                (a.cos() * rr, a.sin() * rr)
-            })
-            .collect()
-    };
-    match sh.kind {
-        Kind::Circle => Vec::new(),
-        Kind::Square => poly(4, &|_| 1.0, std::f32::consts::FRAC_PI_4),
-        Kind::Triangle => poly(3, &|_| 1.0, -std::f32::consts::FRAC_PI_2),
-        Kind::Star => poly(10, &|i| if i % 2 == 0 { 1.0 } else { 0.45 }, -std::f32::consts::FRAC_PI_2),
-        Kind::Hexagon => poly(6, &|_| 1.0, 0.0),
-    }
-}
-
-crate::impl_fns! {
+    fn outline(sh: &Shape) -> Vec<(f32, f32)> => { let poly = |n: usize, radius: &dyn Fn(usize) -> f32, phase: f32| -> Vec<(f32, f32)> { (0..n) .map(|i| { let (a, rr) = (sh.rot + phase + i as f32 * std::f32::consts::TAU / n as f32, radius(i)); (a.cos() * rr, a.sin() * rr) }) .collect() }; match sh.kind { Kind::Circle => Vec::new(), Kind::Square => poly(4, &|_| 1.0, std::f32::consts::FRAC_PI_4), Kind::Triangle => poly(3, &|_| 1.0, -std::f32::consts::FRAC_PI_2), Kind::Star => poly(10, &|i| if i % 2 == 0 { 1.0 } else { 0.45 }, -std::f32::consts::FRAC_PI_2), Kind::Hexagon => poly(6, &|_| 1.0, 0.0), } };
     fn inside(kind: Kind, pts: &[(f32, f32)], x: f32, y: f32) -> bool => match kind { Kind::Circle => x * x + y * y <= 1.0, _ => { let (mut odd, mut j) = (false, pts.len() - 1); for i in 0..pts.len() { let ((xi, yi), (xj, yj)) = (pts[i], pts[j]); if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi { odd = !odd; } j = i; } odd } };
 }
 

@@ -27,37 +27,8 @@ folo_ui::impl_fns! {
     pub fn glyph_params(font_id: FontId, glyph_id: GlyphId, size: f32, scale: f32, x: u8) -> RenderGlyphParams => RenderGlyphParams { font_id, glyph_id, font_size: px(size), subpixel_variant: Point { x, y: 0 }, scale_factor: scale, is_emoji: false };
     /// Returns every shaped glyph across all runs of `line` in run order.
     pub fn all_glyphs(line: &LineLayout) -> Vec<&folo_ui::ShapedGlyph> => line.runs.iter().flat_map(|r| r.glyphs.iter()).collect();
-}
-
-pub fn assert_covers(text: &str, line: &LineLayout) {
-    let indices: Vec<usize> = all_glyphs(line).into_iter().map(|g| g.index).collect();
-    assert!(
-        !indices.is_empty() && indices[0] == 0 && indices.windows(2).all(|w| w[0] <= w[1]),
-        "{text:?}: {indices:?}"
-    );
-    assert!(indices.iter().all(|&i| i < text.len() && text.is_char_boundary(i)), "{text:?}: bad boundary");
-    assert!(
-        line.len == text.len()
-            && line.width > px(0.)
-            && *indices.last().unwrap() <= text.char_indices().last().unwrap().0
-    );
-    let distinct: std::collections::BTreeSet<usize> = indices.into_iter().collect();
-    assert!(distinct.len() * 2 >= text.chars().count(), "{text:?}: too few clusters");
-}
-
-pub fn assert_tnum_equal_advances(ts: &dyn PlatformTextSystem, weight: f32) {
-    let tnum_id = ts.font_id(&tnum(geist(weight))).unwrap();
-    let plain_id = ts.font_id(&geist(weight)).unwrap();
-    assert_ne!(plain_id, tnum_id);
-    let line = layout_id(ts, tnum_id, "0123456789", 13.);
-    let xs: Vec<f32> =
-        line.runs[0].glyphs.iter().map(|g| f32::from(g.position.x)).chain([f32::from(line.width)]).collect();
-    let adv: Vec<f32> = xs.windows(2).map(|w| w[1] - w[0]).collect();
-    assert!(adv.len() == 10 && adv.iter().all(|a| (a - adv[0]).abs() < 1e-3), "{adv:?}");
-    assert_ne!(layout_id(ts, plain_id, "1", 13.).width, layout_id(ts, plain_id, "0", 13.).width);
-}
-
-folo_ui::impl_fns! {
+    pub fn assert_covers(text: &str, line: &LineLayout) => { let indices: Vec<usize> = all_glyphs(line).into_iter().map(|g| g.index).collect(); assert!( !indices.is_empty() && indices[0] == 0 && indices.windows(2).all(|w| w[0] <= w[1]), "{text:?}: {indices:?}" ); assert!(indices.iter().all(|&i| i < text.len() && text.is_char_boundary(i)), "{text:?}: bad boundary"); assert!( line.len == text.len() && line.width > px(0.) && *indices.last().unwrap() <= text.char_indices().last().unwrap().0 ); let distinct: std::collections::BTreeSet<usize> = indices.into_iter().collect(); assert!(distinct.len() * 2 >= text.chars().count(), "{text:?}: too few clusters"); };
+    pub fn assert_tnum_equal_advances(ts: &dyn PlatformTextSystem, weight: f32) => { let tnum_id = ts.font_id(&tnum(geist(weight))).unwrap(); let plain_id = ts.font_id(&geist(weight)).unwrap(); assert_ne!(plain_id, tnum_id); let line = layout_id(ts, tnum_id, "0123456789", 13.); let xs: Vec<f32> = line.runs[0].glyphs.iter().map(|g| f32::from(g.position.x)).chain([f32::from(line.width)]).collect(); let adv: Vec<f32> = xs.windows(2).map(|w| w[1] - w[0]).collect(); assert!(adv.len() == 10 && adv.iter().all(|a| (a - adv[0]).abs() < 1e-3), "{adv:?}"); assert_ne!(layout_id(ts, plain_id, "1", 13.).width, layout_id(ts, plain_id, "0", 13.).width); };
     pub fn assert_subpixel_variants_differ(ts: &dyn PlatformTextSystem, font_id: FontId) => { let glyph = ts.glyph_for_char(font_id, 'l').unwrap(); let masks: Vec<(Bounds<DevicePixels>, Vec<u8>)> = (0..SUBPIXEL_VARIANTS_X) .map(|v| { let p = glyph_params(font_id, glyph, 13., 1.0, v); let b = ts.glyph_raster_bounds(&p).unwrap(); (b, ts.rasterize_glyph(&p, b).unwrap().1) }) .collect(); for i in 0..masks.len() { for j in i + 1..masks.len() { assert_ne!(masks[i], masks[j], "variants {i} and {j} match"); } } };
 }
 

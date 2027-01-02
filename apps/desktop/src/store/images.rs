@@ -9,24 +9,11 @@ use image::{DynamicImage, GenericImageView};
 
 use crate::api::*;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum ImgKind {
-    Thumb,
-    Full,
-}
+crate::pub_enums! { #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)] pub enum ImgKind { Thumb, Full, } }
 
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub struct ImgKey {
-    pub dataset: String,
-    pub image: String,
-    pub kind: ImgKind,
-}
+crate::pub_structs! { #[derive(Clone, PartialEq, Eq, Hash, Debug)] pub struct ImgKey { pub dataset: String, pub image: String, pub kind: ImgKind, } }
 
-pub enum ImgSlot {
-    Loading,
-    Ready(Arc<RenderImage>),
-    Failed,
-}
+crate::pub_enums! { pub enum ImgSlot { Loading, Ready(Arc<RenderImage>), Failed, } }
 
 /// Bounded LIFO image fetch queue: runs up to [`LoadQueue::MAX_IN_FLIGHT`] newest requests first.
 pub struct LoadQueue<T> {
@@ -76,11 +63,7 @@ pub struct ImageCache {
 }
 }
 
-#[derive(Clone, Copy, Default)]
-struct Failure {
-    count: u32,
-    token: u64,
-}
+crate::pub_structs! { #[derive(Clone, Copy, Default)] struct Failure { count: u32, token: u64, } }
 
 crate::impl_fns! {
     fn image_bytes(img: &RenderImage) -> usize => img.as_bytes(0).map_or(0, <[u8]>::len);

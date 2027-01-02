@@ -21,29 +21,9 @@ pub fn estimate(arch: usize, epochs: f32, batch: u32, imgsz: u32, images: u32) -
     estimate_arch(ma, epochs, batch, imgsz, images)
 }
 
-/// Rough training cost of any canonical architecture (`folo-*` or `folo2-*`): (seconds, VRAM GiB).
-pub fn estimate_arch(
-    arch: crate::arch::ModelArch,
-    epochs: f32,
-    batch: u32,
-    imgsz: u32,
-    images: u32,
-) -> (f64, f32) {
-    const GFLOPS_V1: [f32; 5] = [6.6, 21.5, 48.0, 104.0, 165.0];
-    const ACT_MB_V1: [f32; 5] = [45., 80., 140., 210., 300.];
-    let idx = crate::app::ARCHS.iter().position(|a| *a == arch.scale).unwrap_or(1);
-    let (gf, act_mb) = if arch.is_v2() {
-        let v1 = crate::arch::ModelArch::v1(arch.scale);
-        (
-            GFLOPS_V1[idx] * (arch.gflops_640() / v1.gflops_640()) as f32,
-            ACT_MB_V1[idx] * (arch.act_mib_640() / v1.act_mib_640()) as f32,
-        )
-    } else {
-        (GFLOPS_V1[idx], ACT_MB_V1[idx])
-    };
-    let scale = (imgsz as f32 / 640.).powi(2);
-    let ips = 12_900. / (gf * scale);
-    (epochs as f64 * images as f64 / ips as f64 * 1.08, 0.8 + batch as f32 * scale * act_mb / 1024.)
+crate::impl_fns! {
+    /// Rough training cost of any canonical architecture (`folo-*` or `folo2-*`): (seconds, VRAM GiB).
+    pub fn estimate_arch(arch: crate::arch::ModelArch, epochs: f32, batch: u32, imgsz: u32, images: u32,) -> (f64, f32) => { const GFLOPS_V1: [f32; 5] = [6.6, 21.5, 48.0, 104.0, 165.0]; const ACT_MB_V1: [f32; 5] = [45., 80., 140., 210., 300.]; let idx = crate::app::ARCHS.iter().position(|a| *a == arch.scale).unwrap_or(1); let (gf, act_mb) = if arch.is_v2() { let v1 = crate::arch::ModelArch::v1(arch.scale); ( GFLOPS_V1[idx] * (arch.gflops_640() / v1.gflops_640()) as f32, ACT_MB_V1[idx] * (arch.act_mib_640() / v1.act_mib_640()) as f32, ) } else { (GFLOPS_V1[idx], ACT_MB_V1[idx]) }; let scale = (imgsz as f32 / 640.).powi(2); let ips = 12_900. / (gf * scale); (epochs as f64 * images as f64 / ips as f64 * 1.08, 0.8 + batch as f32 * scale * act_mb / 1024.) };
 }
 
 impl FoloApp {
@@ -253,41 +233,7 @@ impl FoloApp {
             .any()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn nr_preset_seg(
-        &mut self,
-        key: &'static str,
-        presets: &'static [u32],
-        val: u32,
-        custom: Option<u32>,
-        w: &mut Window,
-        cx: &mut Cx<'_>,
-        fields: fn(&mut crate::app::NewRunForm) -> (&mut usize, &mut Option<u32>),
-    ) -> El {
-        let mut vals = presets.to_vec();
-        if let Some(cv) = custom
-            && !vals.contains(&cv)
-        {
-            vals.push(cv);
-            vals.sort_unstable();
-        }
-        let sel = vals.iter().position(|&v| v == val).unwrap_or(0);
-        let labels: Vec<String> = vals.iter().map(u32::to_string).collect();
-        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-        self.kit(w, cx)
-            .seg_fill(key, &refs, sel, &[], move |this, i, _| {
-                if let Some(f) = this.new_run.as_mut()
-                    && let Some(&v) = vals.get(i)
-                {
-                    let (idx_slot, custom_slot) = fields(f);
-                    match presets.iter().position(|&p| p == v) {
-                        Some(pi) => (*idx_slot, *custom_slot) = (pi, None),
-                        None => *custom_slot = Some(v),
-                    }
-                }
-            })
-            .any()
-    }
+    crate::impl_fns! { #[allow(clippy::too_many_arguments)] pub(super) fn nr_preset_seg(&mut self, key: &'static str, presets: &'static [u32], val: u32, custom: Option<u32>, w: &mut Window, cx: &mut Cx<'_>, fields: fn(&mut crate::app::NewRunForm) -> (&mut usize, &mut Option<u32>),) -> El => { let mut vals = presets.to_vec(); if let Some(cv) = custom && !vals.contains(&cv) { vals.push(cv); vals.sort_unstable(); } let sel = vals.iter().position(|&v| v == val).unwrap_or(0); let labels: Vec<String> = vals.iter().map(u32::to_string).collect(); let refs: Vec<&str> = labels.iter().map(String::as_str).collect(); self.kit(w, cx) .seg_fill(key, &refs, sel, &[], move |this, i, _| { if let Some(f) = this.new_run.as_mut() && let Some(&v) = vals.get(i) { let (idx_slot, custom_slot) = fields(f); match presets.iter().position(|&p| p == v) { Some(pi) => (*idx_slot, *custom_slot) = (pi, None), None => *custom_slot = Some(v), } } }) .any() }; }
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn frame_new_run(

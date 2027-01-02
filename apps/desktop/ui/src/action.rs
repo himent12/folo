@@ -15,9 +15,7 @@ pub trait Action: Any + Send {
 }
 
 impl std::fmt::Debug for dyn Action {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.name())
-    }
+    crate::impl_fns! { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result => f.write_str(self.name()); }
 }
 
 /// Declares unit-struct actions: `actions!(editor, [Copy, Paste])` makes `pub struct Copy;` named

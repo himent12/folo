@@ -36,31 +36,18 @@ impl Points {
 
 impl Deref for Points {
     type Target = [Point];
-    fn deref(&self) -> &[Point] {
-        &self.data
-    }
+    crate::impl_fns! { fn deref(&self) -> &[Point] => &self.data; }
 }
 impl From<Arc<Vec<Point>>> for Points {
-    fn from(data: Arc<Vec<Point>>) -> Self {
-        Self { data, source: None }
-    }
+    crate::impl_fns! { fn from(data: Arc<Vec<Point>>) -> Self => Self { data, source: None }; }
 }
 impl From<Vec<Point>> for Points {
-    fn from(data: Vec<Point>) -> Self {
-        Arc::new(data).into()
-    }
+    crate::impl_fns! { fn from(data: Vec<Point>) -> Self => Arc::new(data).into(); }
 }
 
-/// The one writer of a series that only grows. It is not `Clone`, so each snapshot is the start of every later one.
-pub struct GrowingPoints {
-    data: Arc<Vec<Point>>,
-    source: Arc<()>,
-}
-
-impl Default for GrowingPoints {
-    fn default() -> Self {
-        Self { data: Arc::default(), source: Arc::new(()) }
-    }
+crate::struct_defaults! {
+    /// The one writer of a series that only grows. It is not `Clone`, so each snapshot is the start of every later one.
+    pub struct GrowingPoints { data: Arc<Vec<Point>>, source: Arc<()> = Arc::new(()), }
 }
 
 impl GrowingPoints {
@@ -95,11 +82,7 @@ struct Entry {
     out: Option<Points>,
 }
 
-#[derive(Default)]
-struct Memo {
-    calls: u64,
-    entries: HashMap<(usize, [u32; 4]), Entry>,
-}
+crate::pub_structs! { #[derive(Default)] struct Memo { calls: u64, entries: HashMap<(usize, [u32; 4]), Entry>, } }
 
 const MEMO_MAX: usize = 256;
 
@@ -191,10 +174,7 @@ struct Ema {
 }
 
 impl Ema {
-    fn new(w: f32) -> Self {
-        let w = if w.is_finite() { w.clamp(0.0, 0.999_999) } else { 0.0 };
-        Self { w, last: 0., k: 0, settled: false, out: GrowingPoints::default() }
-    }
+    crate::impl_fns! { fn new(w: f32) -> Self => { let w = if w.is_finite() { w.clamp(0.0, 0.999_999) } else { 0.0 }; Self { w, last: 0., k: 0, settled: false, out: GrowingPoints::default() } }; }
 }
 
 impl Fold for Ema {
@@ -215,9 +195,7 @@ impl Fold for Ema {
         (self.last, self.k, self.settled) = (last, k, settled);
     }
 
-    fn points(&self) -> Points {
-        self.out.snapshot()
-    }
+    crate::impl_fns! { fn points(&self) -> Points => self.out.snapshot(); }
 }
 
 struct Bounds(Extents);
@@ -263,45 +241,8 @@ impl Envelope {
 }
 
 impl Fold for Envelope {
-    fn extend(&mut self, new: &[Point]) {
-        self.taken += new.len();
-        if self.taken <= self.whole {
-            self.all.extend(new.iter().copied().filter(finite_pt));
-        } else {
-            self.all = Vec::new();
-        }
-        if self.whole == usize::MAX {
-            return;
-        }
-        let (mut end, mut range, mut last) = (self.column_end(self.column), self.range, self.last);
-        for p in new {
-            while p.0.is_finite() && p.0 > end {
-                if let Some(r) = range.take() {
-                    push_range(&mut self.done, r);
-                }
-                self.column += 1;
-                end = self.column_end(self.column);
-            }
-            if !finite_pt(p) {
-                continue;
-            }
-            last = Some(*p);
-            match &mut range {
-                Some((lo, hi)) => {
-                    if p.1 < lo.1 {
-                        *lo = *p;
-                    }
-                    if p.1 > hi.1 {
-                        *hi = *p;
-                    }
-                }
-                None => range = Some((*p, *p)),
-            }
-        }
-        (self.range, self.last) = (range, last);
-    }
-
     crate::impl_fns! {
+        fn extend(&mut self, new: &[Point]) => { self.taken += new.len(); if self.taken <= self.whole { self.all.extend(new.iter().copied().filter(finite_pt)); } else { self.all = Vec::new(); }; if self.whole == usize::MAX { return; } let (mut end, mut range, mut last) = (self.column_end(self.column), self.range, self.last); for p in new { while p.0.is_finite() && p.0 > end { if let Some(r) = range.take() { push_range(&mut self.done, r); } self.column += 1; end = self.column_end(self.column); }; if !finite_pt(p) { continue; } last = Some(*p); match &mut range { Some((lo, hi)) => { if p.1 < lo.1 { *lo = *p; }; if p.1 > hi.1 { *hi = *p; } } None => range = Some((*p, *p)), } } (self.range, self.last) = (range, last); };
         fn points(&self) -> Points => { if self.taken <= self.whole { return self.all.clone().into(); } let mut out = Vec::with_capacity(self.done.len() + 3); out.extend_from_slice(&self.done); if let Some(r) = self.range { push_range(&mut out, r); }; if let Some(last) = self.last && out.last() != Some(&last) { out.push(last); } out.into() };
     }
 }
@@ -313,49 +254,9 @@ mod tests {
     crate::impl_fns! {
         /// The smoothing as it was written before it could take more points.
         fn whole_ema(points: &[Point], w: f32) -> Vec<Point> => { let w = if w.is_finite() { w.clamp(0.0, 0.999_999) } else { 0.0 }; let (mut last, mut k, mut out) = (0.0, 0i32, Vec::new()); for &(x, y) in points.iter().filter(|p| finite_pt(p)) { k += 1; last = last * w + (1.0 - w) * y; let debias = 1.0 - w.powi(k); out.push((x, if debias > 0.0 { last / debias } else { y })); } out };
-    }
-
-    /// The envelope as it was written before it could take more points.
-    fn whole_envelope(points: &[Point], x0: f32, x1: f32, columns: usize) -> Vec<Point> {
-        if columns == 0 || !x0.is_finite() || !x1.is_finite() || x1 <= x0 || points.len() <= columns * 2 {
-            return points.iter().copied().filter(finite_pt).collect();
-        }
-        let (mut out, span, mut i) = (Vec::new(), x1 - x0, 0);
-        for c in 0..columns {
-            let end = x0 + span * (c + 1) as f32 / columns as f32;
-            let (mut seen, mut lo, mut hi) = (false, (0.0, f32::INFINITY), (0.0, f32::NEG_INFINITY));
-            while i < points.len() && (!points[i].0.is_finite() || points[i].0 <= end || c == columns - 1) {
-                let p = points[i];
-                i += 1;
-                if !finite_pt(&p) {
-                    continue;
-                }
-                seen = true;
-                if p.1 < lo.1 {
-                    lo = p;
-                }
-                if p.1 > hi.1 {
-                    hi = p;
-                }
-            }
-            if seen {
-                let (first, second) = if lo.0 <= hi.0 { (lo, hi) } else { (hi, lo) };
-                out.push(first);
-                if second != first {
-                    out.push(second);
-                }
-            }
-        }
-        if let Some(last) = points.iter().rev().copied().find(finite_pt)
-            && out.last() != Some(&last)
-        {
-            out.push(last);
-        }
-        out
-    }
-
-    fn bits(points: &[Point]) -> Vec<(u32, u32)> {
-        points.iter().map(|p| (p.0.to_bits(), p.1.to_bits())).collect()
+        /// The envelope as it was written before it could take more points.
+        fn whole_envelope(points: &[Point], x0: f32, x1: f32, columns: usize) -> Vec<Point> => { if columns == 0 || !x0.is_finite() || !x1.is_finite() || x1 <= x0 || points.len() <= columns * 2 { return points.iter().copied().filter(finite_pt).collect(); } let (mut out, span, mut i) = (Vec::new(), x1 - x0, 0); for c in 0..columns { let end = x0 + span * (c + 1) as f32 / columns as f32; let (mut seen, mut lo, mut hi) = (false, (0.0, f32::INFINITY), (0.0, f32::NEG_INFINITY)); while i < points.len() && (!points[i].0.is_finite() || points[i].0 <= end || c == columns - 1) { let p = points[i]; i += 1; if !finite_pt(&p) { continue; } seen = true; if p.1 < lo.1 { lo = p; }; if p.1 > hi.1 { hi = p; } }; if seen { let (first, second) = if lo.0 <= hi.0 { (lo, hi) } else { (hi, lo) }; out.push(first); if second != first { out.push(second); } } }; if let Some(last) = points.iter().rev().copied().find(finite_pt) && out.last() != Some(&last) { out.push(last); } out };
+        fn bits(points: &[Point]) -> Vec<(u32, u32)> => points.iter().map(|p| (p.0.to_bits(), p.1.to_bits())).collect();
     }
 
     struct Rng(u64);

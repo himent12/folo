@@ -22,26 +22,7 @@ pub fn contains_query(text: &str, lower: &str) -> bool {
 
 crate::impl_fns! {
     pub fn queue_text(position: Option<u32>) -> String => match position { Some(1) => "Next to start".into(), Some(n) => { let s = match (n % 10, n % 100) { (1, x) if x != 11 => "st", (2, x) if x != 12 => "nd", (3, x) if x != 13 => "rd", _ => "th", }; format!("{n}{s} in queue") } None => "Waiting to start".into(), };
-}
-
-pub fn queue_wait_text(position: Option<u32>, ahead: Option<(&str, Option<f64>)>) -> String {
-    let left = |eta: Option<f64>| {
-        eta.map_or("time left not known".into(), |s| format!("{} left", crate::api::time::duration(s)))
-    };
-    match (position.filter(|p| *p > 1), ahead) {
-        (Some(p), Some((name, eta))) => {
-            format!("Starts after {name} ({}) and {}.", left(eta), plural(p as usize - 1, "queued run"))
-        }
-        (Some(p), None) => format!("Starts after {}.", plural(p as usize - 1, "queued run")),
-        (None, Some((name, Some(eta)))) => {
-            format!("Starts when {name} finishes, in about {}.", crate::api::time::duration(eta))
-        }
-        (None, Some((name, None))) => format!("Starts when {name} finishes."),
-        (None, None) => "Starts as soon as the device is free.".into(),
-    }
-}
-
-crate::impl_fns! {
+    pub fn queue_wait_text(position: Option<u32>, ahead: Option<(&str, Option<f64>)>) -> String => { let left = |eta: Option<f64>| { eta.map_or("time left not known".into(), |s| format!("{} left", crate::api::time::duration(s))) }; match (position.filter(|p| *p > 1), ahead) { (Some(p), Some((name, eta))) => { format!("Starts after {name} ({}) and {}.", left(eta), plural(p as usize - 1, "queued run")) } (Some(p), None) => format!("Starts after {}.", plural(p as usize - 1, "queued run")), (None, Some((name, Some(eta)))) => { format!("Starts when {name} finishes, in about {}.", crate::api::time::duration(eta)) } (None, Some((name, None))) => format!("Starts when {name} finishes."), (None, None) => "Starts as soon as the device is free.".into(), } };
     pub fn share_spare[const N: usize](spare: f32, cols: [(f32, f32, f32); N]) -> [f32; N] => { let w: f32 = cols.iter().map(|c| c.1).sum(); let share = if w > 0. { spare.max(0.) / w } else { 0. }; cols.map(|(b, wt, cap)| (b + share * wt).min(cap.max(b)).floor()) };
     pub fn gpu_label(g: &GpuInfo) -> String => if g.memory_bytes > 0 { let (vram, unit) = bytes(g.memory_bytes); format!("{} · {vram} {unit} VRAM", short_gpu(&g.name)) } else { short_gpu(&g.name) };
     pub fn fmt_lr(v: f64) -> String => { let v = format!("{v:.6e}").parse::<f64>().unwrap_or(v); if v != 0. && v.abs() < 0.01 { crate::charts::in_pow(v, v.abs().log10().floor() as i32) } else { format!("{v:.6}").trim_end_matches('0').trim_end_matches('.').into() } };
@@ -92,38 +73,7 @@ crate::impl_fns! {
     pub fn int(n: u64) -> String => { let s = n.to_string(); let mut out = String::with_capacity(s.len() + s.len() / 3); for (i, ch) in s.chars().enumerate() { if i > 0 && (s.len() - i).is_multiple_of(3) { out.push(','); } out.push(ch); } out };
     pub fn may_overflow(s: &str, size: f32, width: f32) -> bool => { let em: f32 = s .chars() .map(|c| match c { 'W' | 'M' | 'm' | 'w' => 0.9, c if c.is_uppercase() => 0.7, 'i' | 'l' | 'j' | 'I' | '.' | ',' | ':' | ';' | '\'' | '|' | '!' => 0.3, c if c.is_ascii() => 0.58, _ => 1.0, }) .sum(); em * size > width };
     fn scale_units(n: u64, table: &[(f64, usize, &'static str)], base: &'static str) -> (String, &'static str) => { let f = n as f64; for &(div, prec, unit) in table { if f >= div { return (format!("{:.prec$}", f / div), unit); } } (n.to_string(), base) };
-}
-
-pub fn sci(size: TypeStep, color: Hsla, s: String) -> Div {
-    const SUP: &str = "⁻⁰¹²³⁴⁵⁶⁷⁸⁹";
-    let plain = |s| text(size, color).tnum().whitespace_nowrap().child(s);
-    let Some(head_end) = ["×10", "× 10"].iter().find_map(|p| s.find(p).map(|at| at + p.len())) else {
-        return plain(s);
-    };
-    let exp_len: usize = s[head_end..].chars().take_while(|c| SUP.contains(*c)).map(char::len_utf8).sum();
-    if exp_len == 0 {
-        return plain(s);
-    }
-    let exp: String = s[head_end..head_end + exp_len]
-        .chars()
-        .map(|c| match c {
-            '⁻' => '−',
-            c => char::from_digit(SUP.chars().skip(1).position(|d| d == c).unwrap_or(0) as u32, 10)
-                .unwrap_or('0'),
-        })
-        .collect();
-    div()
-        .flex()
-        .items_start()
-        .whitespace_nowrap()
-        .child(text(size, color).tnum().child(s[..head_end].to_string()))
-        .child(text(ty::XS, color).line_height(px(ty::XS.size)).tnum().child(exp))
-        .when(head_end + exp_len < s.len(), |d| {
-            d.child(text(size, color).tnum().child(s[head_end + exp_len..].to_string()))
-        })
-}
-
-crate::impl_fns! {
+    pub fn sci(size: TypeStep, color: Hsla, s: String) -> Div => { const SUP: &str = "⁻⁰¹²³⁴⁵⁶⁷⁸⁹"; let plain = |s| text(size, color).tnum().whitespace_nowrap().child(s); let Some(head_end) = ["×10", "× 10"].iter().find_map(|p| s.find(p).map(|at| at + p.len())) else { return plain(s); }; let exp_len: usize = s[head_end..].chars().take_while(|c| SUP.contains(*c)).map(char::len_utf8).sum(); if exp_len == 0 { return plain(s); } let exp: String = s[head_end..head_end + exp_len] .chars() .map(|c| match c { '⁻' => '−', c => char::from_digit(SUP.chars().skip(1).position(|d| d == c).unwrap_or(0) as u32, 10) .unwrap_or('0'), }) .collect(); div() .flex() .items_start() .whitespace_nowrap() .child(text(size, color).tnum().child(s[..head_end].to_string())) .child(text(ty::XS, color).line_height(px(ty::XS.size)).tnum().child(exp)) .when(head_end + exp_len < s.len(), |d| { d.child(text(size, color).tnum().child(s[head_end + exp_len..].to_string())) }) };
     /// Escapes Markdown syntax characters and collapses newlines so arbitrary run, model, dataset or class
     /// names render literally in GitHub-Flavored Markdown prose and tables.
     pub fn escape_md_cell(s: &str) -> String => { let mut out = String::with_capacity(s.len()); for ch in s.chars() { match ch { '\r' | '\n' => out.push(' '), '\\' | '|' | '[' | ']' | '(' | ')' | '`' | '*' | '_' | '<' | '>' | '~' | '!' => { out.push('\\'); out.push(ch); } _ => out.push(ch), } } out };

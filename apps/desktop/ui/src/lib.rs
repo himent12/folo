@@ -63,6 +63,48 @@ macro_rules! impl_fns {
     };
 }
 
+/// Defines one or more structs compactly while preserving all docs, attributes, and visibility.
+#[macro_export]
+#[doc(hidden)]
+macro_rules! pub_structs {
+    () => {};
+    ($(#[$m:meta])* $vis:vis struct $name:ident { $($body:tt)* } $($rest:tt)*) => {
+        $(#[$m])* $vis struct $name { $($body)* }
+        $crate::pub_structs!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis struct $name:ident [ $($gen:tt)* ] { $($body:tt)* } $($rest:tt)*) => {
+        $(#[$m])* $vis struct $name < $($gen)* > { $($body)* }
+        $crate::pub_structs!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis struct $name:ident ( $($body:tt)* ); $($rest:tt)*) => {
+        $(#[$m])* $vis struct $name ( $($body)* );
+        $crate::pub_structs!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis struct $name:ident [ $($gen:tt)* ] ( $($body:tt)* ); $($rest:tt)*) => {
+        $(#[$m])* $vis struct $name < $($gen)* > ( $($body)* );
+        $crate::pub_structs!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis struct $name:ident; $($rest:tt)*) => {
+        $(#[$m])* $vis struct $name;
+        $crate::pub_structs!($($rest)*);
+    };
+}
+
+/// Defines one or more enums compactly while preserving all docs, attributes, and visibility.
+#[macro_export]
+#[doc(hidden)]
+macro_rules! pub_enums {
+    () => {};
+    ($(#[$m:meta])* $vis:vis enum $name:ident { $($body:tt)* } $($rest:tt)*) => {
+        $(#[$m])* $vis enum $name { $($body)* }
+        $crate::pub_enums!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis enum $name:ident [ $($gen:tt)* ] { $($body:tt)* } $($rest:tt)*) => {
+        $(#[$m])* $vis enum $name < $($gen)* > { $($body)* }
+        $crate::pub_enums!($($rest)*);
+    };
+}
+
 mod action;
 mod app;
 mod assets;

@@ -9,15 +9,11 @@ use crate::ui::{fmt_price, offer_line, offer_summary, short_gpu};
 use super::prelude::*;
 use super::{AppFn, IdxFn, Opt, tip, tip0};
 
-fn on_index(f: impl IdxFn) -> crate::controls::OnSelect {
-    Rc::new(move |app, i, _, cx| f(app, i, cx))
-}
+crate::impl_fns! { fn on_index(f: impl IdxFn) -> crate::controls::OnSelect => Rc::new(move |app, i, _, cx| f(app, i, cx)); }
 
-/// Bind a screen's controls to the same app, window and rendering context.
-pub struct ScreenUi<'a, 'w, 'c, 'b> {
-    pub app: &'a FoloApp,
-    pub w: &'w Window,
-    pub cx: &'c mut Cx<'b>,
+crate::pub_structs! {
+    /// Bind a screen's controls to the same app, window and rendering context.
+    pub struct ScreenUi['a, 'w, 'c, 'b] { pub app: &'a FoloApp, pub w: &'w Window, pub cx: &'c mut Cx<'b>, }
 }
 
 impl ScreenUi<'_, '_, '_, '_> {
@@ -115,42 +111,8 @@ impl ScreenUi<'_, '_, '_, '_> {
         pub fn danger_retry_row(&mut self, t: &Theme, key: &str, msg: impl Str, f: impl AppFn) -> Div => { let retry = self.retry(key, f); hstack(12.).justify_between().pair(hstack(8.).min_w_0().pair(icon("icons/circle-alert.svg", 14., t.danger_text), sm_wrap(t.danger_text, msg)), retry) };
         /// Column role header for comparison tables: "Baseline" for slot 0, else a "Make baseline" button.
         pub fn baseline_role<F: AppFn>(&mut self, t: &Theme, is_base: bool, make: impl FnOnce() -> (String, F)) -> El => if is_base { div().h(px(crate::theme::size::CONTROL_MD)).row().child(sm(t.accent_text, "Baseline")).any() } else { let (key, f) = make(); self.plain(&key, "Make baseline", f).any() };
-    }
-    /// Sortable column header: click or Enter/Space sorts descending first, then flips.
-    #[allow(clippy::too_many_arguments)]
-    pub fn sort_th(
-        &mut self,
-        current: Option<(&'static str, bool)>,
-        field: fn(&mut FoloApp) -> &mut Option<(&'static str, bool)>,
-        prefix: &str,
-        key: &'static str,
-        label: &'static str,
-        w: f32,
-        right: bool,
-    ) -> El {
-        let t = theme(self.cx);
-        let on = current.filter(|s| s.0 == key);
-        let mark = || match on {
-            Some((_, desc)) => icon(chevron_up_down(!desc), 12., t.text_primary),
-            None => icon("icons/chevrons-up-down.svg", 12., t.text_disabled),
-        };
-        let id = format!("{prefix}-{key}");
-        let el = super::hover_bg(&t, row(2.).id(id.clone()))
-            .w_fix(w)
-            .h(px(24.))
-            .when(right, |d| d.justify_end())
-            .tip(format!("Sort by {label}"))
-            .child_if(right, mark)
-            .child(sm(if on.is_some() { t.text_primary } else { t.text_secondary }, label).med().nw())
-            .child_if(!right, mark);
-        self.bind_sm(el, &id, move |this, _, _| {
-            let sort = field(this);
-            *sort = match *sort {
-                Some((k, desc)) if k == key => Some((key, !desc)),
-                _ => Some((key, true)),
-            };
-        })
-        .any()
+        /// Sortable column header: click or Enter/Space sorts descending first, then flips.
+        #[allow(clippy::too_many_arguments)] pub fn sort_th(&mut self, current: Option<(&'static str, bool)>, field: fn(&mut FoloApp) -> &mut Option<(&'static str, bool)>, prefix: &str, key: &'static str, label: &'static str, w: f32, right: bool,) -> El => { let t = theme(self.cx); let on = current.filter(|s| s.0 == key); let mark = || match on { Some((_, desc)) => icon(chevron_up_down(!desc), 12., t.text_primary), None => icon("icons/chevrons-up-down.svg", 12., t.text_disabled), }; let id = format!("{prefix}-{key}"); let el = super::hover_bg(&t, row(2.).id(id.clone())) .w_fix(w) .h(px(24.)) .when(right, |d| d.justify_end()) .tip(format!("Sort by {label}")) .child_if(right, mark) .child(sm(if on.is_some() { t.text_primary } else { t.text_secondary }, label).med().nw()) .child_if(!right, mark); self.bind_sm(el, &id, move |this, _, _| { let sort = field(this); *sort = match *sort { Some((k, desc)) if k == key => Some((key, !desc)), _ => Some((key, true)), }; }) .any() };
     }
 
     /// Cloud "Run on" selector shared by the New Run dialog and World New Run form.
@@ -271,29 +233,7 @@ impl FoloApp {
         ))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn detail_missing_page(
-        &self,
-        t: &Theme,
-        title: &'static str,
-        err: Option<&ApiError>,
-        loading: bool,
-        retry_key: &str,
-        skel: (&str, usize),
-        not_found: &str,
-        w: &Window,
-        cx: &mut Cx<'_>,
-    ) -> AnyElement {
-        let header = super::super::page_header(t, title, "", vec![]);
-        let body = if let Some(e) = err {
-            self.error_panel(e, retry_key, w, cx)
-        } else if loading {
-            loading_panel(t, skel.0, skel.1)
-        } else {
-            empty_panel(t, "icons/circle-alert.svg", not_found, "It may have been deleted.", None)
-        };
-        self.page_frame(t, header, body, cx)
-    }
+    crate::impl_fns! { #[allow(clippy::too_many_arguments)] pub(crate) fn detail_missing_page(&self, t: &Theme, title: &'static str, err: Option<&ApiError>, loading: bool, retry_key: &str, skel: (&str, usize), not_found: &str, w: &Window, cx: &mut Cx<'_>,) -> AnyElement => { let header = super::super::page_header(t, title, "", vec![]); let body = if let Some(e) = err { self.error_panel(e, retry_key, w, cx) } else if loading { loading_panel(t, skel.0, skel.1) } else { empty_panel(t, "icons/circle-alert.svg", not_found, "It may have been deleted.", None) }; self.page_frame(t, header, body, cx) }; }
 
     pub(crate) fn unsupported_frame(
         &self,

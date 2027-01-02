@@ -18,24 +18,7 @@ folo_ui::impl_fns! {
     fn dmg_area(dmg: &[Bounds<DevicePixels>]) -> i32 => dmg.iter().map(|b| b.size.width.0 * b.size.height.0).sum();
     fn qscene(qs: impl IntoIterator<Item = Quad>) -> Scene => scene_of(qs.into_iter().map(Primitive::Quad));
     fn check_id(a: &Scene, b: &Scene) -> Result<(), String> => incremental_check(a, b, GlyphBlend::IDENTITY, GlyphBlend::IDENTITY);
-}
-
-fn incremental_check(a: &Scene, b: &Scene, ba: GlyphBlend, bb: GlyphBlend) -> Result<(), String> {
-    let (mut r, mut fb) = (Renderer::with_threads(1), Framebuffer::new(DW, DH));
-    r.render(a, ba, &mut fb);
-    r.render(b, bb, &mut fb);
-    let want = fresh_render(b, DW, DH, 1, bb);
-    assert_eq!(fb.pixels.len(), want.pixels.len());
-    match fb.pixels.iter().zip(&want.pixels).position(|(g, w)| g != w) {
-        None => Ok(()),
-        Some(i) => Err(format!(
-            "({}, {}): {:#08x} != {:#08x}",
-            i as u32 % DW,
-            i as u32 / DW,
-            fb.pixels[i],
-            want.pixels[i]
-        )),
-    }
+    fn incremental_check(a: &Scene, b: &Scene, ba: GlyphBlend, bb: GlyphBlend) -> Result<(), String> => { let (mut r, mut fb) = (Renderer::with_threads(1), Framebuffer::new(DW, DH)); r.render(a, ba, &mut fb); r.render(b, bb, &mut fb); let want = fresh_render(b, DW, DH, 1, bb); assert_eq!(fb.pixels.len(), want.pixels.len()); match fb.pixels.iter().zip(&want.pixels).position(|(g, w)| g != w) { None => Ok(()), Some(i) => Err(format!( "({}, {}): {:#08x} != {:#08x}", i as u32 % DW, i as u32 / DW, fb.pixels[i], want.pixels[i] )), } };
 }
 
 #[test]

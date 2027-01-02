@@ -25,33 +25,8 @@ crate::impl_fns! {
     fn write_files(dir: &Path, sub: &str, files: &[(&str, &str)]) -> std::path::PathBuf => { let f = dir.join(sub); std::fs::create_dir_all(&f).unwrap(); for (name, body) in files { std::fs::write(f.join(name), body).unwrap(); } f };
 }
 
-struct GlyphStats {
-    counts: [(usize, usize); 2],
-    danger: Vec<(f32, f32)>,
-    sec: Vec<(f32, f32)>,
-}
-fn glyph_stats(app: &mut HeadlessApp, window: AnyWindowHandle) -> GlyphStats {
-    app.frame(window);
-    app.run_until_idle();
-    app.frame(window);
-    let th = app.update(|cx| theme(cx));
-    let (mut counts, mut danger, mut sec) = ([(0, 0); 2], Vec::new(), Vec::new());
-    for g in glyphs_in(app.scene(window), |_| true) {
-        let pt = (sp(g.bounds.origin.x), sp(g.bounds.origin.y));
-        let ink = if g.color == th.danger_text {
-            danger.push(pt);
-            0
-        } else if g.color == th.text_secondary {
-            sec.push(pt);
-            1
-        } else {
-            continue;
-        };
-        counts[ink].0 += usize::from(g.bounds.is_contained_within(&g.clip));
-        counts[ink].1 += 1;
-    }
-    GlyphStats { counts, danger, sec }
-}
+crate::pub_structs! { struct GlyphStats { counts: [(usize, usize); 2], danger: Vec<(f32, f32)>, sec: Vec<(f32, f32)>, } }
+crate::impl_fns! { fn glyph_stats(app: &mut HeadlessApp, window: AnyWindowHandle) -> GlyphStats => { app.frame(window); app.run_until_idle(); app.frame(window); let th = app.update(|cx| theme(cx)); let (mut counts, mut danger, mut sec) = ([(0, 0); 2], Vec::new(), Vec::new()); for g in glyphs_in(app.scene(window), |_| true) { let pt = (sp(g.bounds.origin.x), sp(g.bounds.origin.y)); let ink = if g.color == th.danger_text { danger.push(pt); 0 } else if g.color == th.text_secondary { sec.push(pt); 1 } else { continue; }; counts[ink].0 += usize::from(g.bounds.is_contained_within(&g.clip)); counts[ink].1 += 1; } GlyphStats { counts, danger, sec } }; }
 
 struct Reference(Vec<(String, String)>);
 impl Render for Reference {

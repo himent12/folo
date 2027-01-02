@@ -532,9 +532,7 @@ fn text_input_selection_pointer_ime_sanitization_double_click_and_rtl_highlight(
 
     struct RtlInputView(Entity<crate::input::TextInput>);
     impl folo_ui::Render for RtlInputView {
-        fn render(&mut self, _: &mut folo_ui::Window, cx: &mut folo_ui::Context<Self>) -> impl IntoElement {
-            div().size_full().bg(theme(cx).bg_panel).p(px(8.)).child(self.0.clone())
-        }
+        crate::impl_fns! { fn render(&mut self, _: &mut folo_ui::Window, cx: &mut folo_ui::Context<Self>) -> impl IntoElement => div().size_full().bg(theme(cx).bg_panel).p(px(8.)).child(self.0.clone()); }
     }
     let (mut app, win) = open_view(240., 60., true, false, |_, cx| {
         RtlInputView(cx.new(|cx| crate::input::TextInput::new("", cx)))

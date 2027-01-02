@@ -25,9 +25,7 @@ type Log = Rc<RefCell<Vec<String>>>;
 
 pub(crate) struct TestView(RenderFn);
 impl Render for TestView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        (self.0)(window, cx)
-    }
+    crate::impl_fns! { fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement => (self.0)(window, cx); }
 }
 
 pub(crate) struct Win {

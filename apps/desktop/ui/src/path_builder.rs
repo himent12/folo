@@ -127,19 +127,9 @@ crate::impl_fns! {
     pub(crate) fn tessellate_outline(outline: &[Point<Pixels>], scale_factor: f32) -> Tessellation => { let mut b = PathBuilder::fill(); b.add_polygon(outline, true); let Ok(path) = b.build_uncached() else { return Tessellation::default() }; Tessellation { triangles: path.triangles.iter().map(|p| p.scale(scale_factor)).collect(), bounds: (!path.triangles.is_empty()).then_some(path.bounds.scale(scale_factor)), } };
 }
 
-#[derive(Clone, Copy, Debug)]
-enum Segment {
-    Line(Point<Pixels>),
-    Quadratic { ctrl: Point<Pixels>, to: Point<Pixels> },
-    Cubic { ctrl1: Point<Pixels>, ctrl2: Point<Pixels>, to: Point<Pixels> },
-}
+crate::pub_enums! { #[derive(Clone, Copy, Debug)] enum Segment { Line(Point<Pixels>), Quadratic { ctrl: Point<Pixels>, to: Point<Pixels> }, Cubic { ctrl1: Point<Pixels>, ctrl2: Point<Pixels>, to: Point<Pixels> }, } }
 
-#[derive(Clone, Debug)]
-struct SubPath {
-    start: Point<Pixels>,
-    segments: Vec<Segment>,
-    closed: bool,
-}
+crate::pub_structs! { #[derive(Clone, Debug)] struct SubPath { start: Point<Pixels>, segments: Vec<Segment>, closed: bool, } }
 
 /// Affine transform `x' = a x + c y + e`, `y' = b x + d y + f` (lyon's `Transform` layout).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -276,53 +266,13 @@ impl PathBuilder {
         debug_assert_eq!(k.len(), len);
     }
 
-    /// [`PathBuilder::build`] without the cache: always tessellates.
-    pub(crate) fn build_uncached(&self) -> anyhow::Result<BuiltPath<Pixels>> {
-        let mut b = lyon::path::Path::svg_builder();
-        let lp = |p: Point<Pixels>| lyon::math::point(p.x.into(), p.y.into());
-        for s in &self.subpaths {
-            b.move_to(lp(s.start));
-            for &seg in &s.segments {
-                let _ = match seg {
-                    Segment::Line(to) => b.line_to(lp(to)),
-                    Segment::Quadratic { ctrl, to } => b.quadratic_bezier_to(lp(ctrl), lp(to)),
-                    Segment::Cubic { ctrl1, ctrl2, to } => b.cubic_bezier_to(lp(ctrl1), lp(ctrl2), lp(to)),
-                };
-            }
-            if s.closed {
-                b.close();
-            }
-        }
-        let path = match self.transform {
-            Some(Affine([a, b2, c, d, e, f])) => {
-                b.build().transformed(&lyon::math::Transform::new(a, b2, c, d, e, f))
-            }
-            None => b.build(),
-        };
-        match self.style {
-            PathStyle::Stroke(options) => tessellate_stroke(self.dash_array.as_deref(), &path, &options),
-            PathStyle::Fill(options) => tessellate_fill(&path, &options),
-        }
+    crate::impl_fns! {
+        /// [`PathBuilder::build`] without the cache: always tessellates.
+        pub(crate) fn build_uncached(&self) -> anyhow::Result<BuiltPath<Pixels>> => { let mut b = lyon::path::Path::svg_builder(); let lp = |p: Point<Pixels>| lyon::math::point(p.x.into(), p.y.into()); for s in &self.subpaths { b.move_to(lp(s.start)); for &seg in &s.segments { let _ = match seg { Segment::Line(to) => b.line_to(lp(to)), Segment::Quadratic { ctrl, to } => b.quadratic_bezier_to(lp(ctrl), lp(to)), Segment::Cubic { ctrl1, ctrl2, to } => b.cubic_bezier_to(lp(ctrl1), lp(ctrl2), lp(to)), }; }; if s.closed { b.close(); } } let path = match self.transform { Some(Affine([a, b2, c, d, e, f])) => { b.build().transformed(&lyon::math::Transform::new(a, b2, c, d, e, f)) } None => b.build(), }; match self.style { PathStyle::Stroke(options) => tessellate_stroke(self.dash_array.as_deref(), &path, &options), PathStyle::Fill(options) => tessellate_fill(&path, &options), } };
     }
 }
 
-fn tessellate_fill(path: &lyon::path::Path, options: &FillOptions) -> anyhow::Result<BuiltPath<Pixels>> {
-    use lyon::tessellation as lt;
-    let rule = match options.fill_rule {
-        FillRule::NonZero => lt::FillRule::NonZero,
-        FillRule::EvenOdd => lt::FillRule::EvenOdd,
-    };
-    let opts = lt::FillOptions::default().with_fill_rule(rule).with_tolerance(options.tolerance);
-    let mut buf: lt::VertexBuffers<lyon::math::Point, u16> = lt::VertexBuffers::new();
-    lt::FillTessellator::new()
-        .tessellate_path(
-            path,
-            &opts,
-            &mut lt::BuffersBuilder::new(&mut buf, |v: lt::FillVertex| v.position()),
-        )
-        .map_err(|e| anyhow::anyhow!("fill tessellation: {e:?}"))?;
-    Ok(built_path(buf))
-}
+crate::impl_fns! { fn tessellate_fill(path: &lyon::path::Path, options: &FillOptions) -> anyhow::Result<BuiltPath<Pixels>> => { use lyon::tessellation as lt; let rule = match options.fill_rule { FillRule::NonZero => lt::FillRule::NonZero, FillRule::EvenOdd => lt::FillRule::EvenOdd, }; let opts = lt::FillOptions::default().with_fill_rule(rule).with_tolerance(options.tolerance); let mut buf: lt::VertexBuffers<lyon::math::Point, u16> = lt::VertexBuffers::new(); lt::FillTessellator::new() .tessellate_path( path, &opts, &mut lt::BuffersBuilder::new(&mut buf, |v: lt::FillVertex| v.position()), ) .map_err(|e| anyhow::anyhow!("fill tessellation: {e:?}"))?; Ok(built_path(buf)) }; }
 
 fn tessellate_stroke(
     dash_array: Option<&[Pixels]>,
@@ -388,23 +338,7 @@ fn tessellate_stroke(
     Ok(built_path(buf))
 }
 
-fn built_path(buf: lyon::tessellation::VertexBuffers<lyon::math::Point, u16>) -> BuiltPath<Pixels> {
-    let Some(first) = buf.vertices.first() else {
-        return BuiltPath { triangles: Arc::from([]), bounds: Bounds::default(), cache_hash: None };
-    };
-    let (mut min, mut max) = ((first.x, first.y), (first.x, first.y));
-    let mut triangles = Vec::with_capacity(buf.indices.len());
-    for tri in buf.indices.as_chunks::<3>().0 {
-        for &v in tri {
-            let p = buf.vertices[v as usize];
-            min = (min.0.min(p.x), min.1.min(p.y));
-            max = (max.0.max(p.x), max.1.max(p.y));
-            triangles.push(point(px(p.x), px(p.y)));
-        }
-    }
-    let bounds = Bounds::from_corners(point(px(min.0), px(min.1)), point(px(max.0), px(max.1)));
-    BuiltPath { triangles: Arc::from(triangles), bounds, cache_hash: None }
-}
+crate::impl_fns! { fn built_path(buf: lyon::tessellation::VertexBuffers<lyon::math::Point, u16>) -> BuiltPath<Pixels> => { let Some(first) = buf.vertices.first() else { return BuiltPath { triangles: Arc::from([]), bounds: Bounds::default(), cache_hash: None }; }; let (mut min, mut max) = ((first.x, first.y), (first.x, first.y)); let mut triangles = Vec::with_capacity(buf.indices.len()); for tri in buf.indices.as_chunks::<3>().0 { for &v in tri { let p = buf.vertices[v as usize]; min = (min.0.min(p.x), min.1.min(p.y)); max = (max.0.max(p.x), max.1.max(p.y)); triangles.push(point(px(p.x), px(p.y))); } } let bounds = Bounds::from_corners(point(px(min.0), px(min.1)), point(px(max.0), px(max.1))); BuiltPath { triangles: Arc::from(triangles), bounds, cache_hash: None } }; }
 
 #[cfg(test)]
 mod tests {
@@ -416,49 +350,8 @@ mod tests {
     crate::impl_fns! {
         fn curve_of(curve: &[(f32, f32)]) -> Vec<Point<Pixels>> => curve.iter().map(|&(x, y)| point(px(x), px(y))).collect();
         fn path_in(scene: &Scene) -> Option<&scene::Path> => scene.primitives.iter().find_map(|p| if let Primitive::Path(p) = p { Some(p) } else { None });
-    }
-
-    /// A backdrop, and on it the area under `curve` or the same outline as a filled path.
-    fn scene(
-        area: bool,
-        backdrop: u32,
-        curve: &[Point<Pixels>],
-        bottom: f32,
-        scale: f32,
-        angle: f32,
-    ) -> Scene {
-        let window = Bounds::from_corners(point(px(0.), px(0.)), point(px(330.), px(240.)));
-        let cx = StylePaint {
-            rem_size: px(16.),
-            scale_factor: scale,
-            opacity: 0.9,
-            content_mask: ContentMask { bounds: window },
-        };
-        let mut scene = Scene::new();
-        let clear = crate::transparent_black();
-        crate::paint_quad(
-            &mut scene,
-            &cx,
-            window,
-            Corners::default(),
-            crate::rgb(backdrop).into(),
-            Edges::default(),
-            clear,
-            BorderStyle::default(),
-        );
-        let color =
-            linear_gradient(angle, linear_color_stop(crate::red(), 0.), linear_color_stop(crate::blue(), 1.));
-        if area {
-            paint_area(&mut scene, &cx, curve, px(bottom), color);
-        } else if let [first, .., last] = curve {
-            let mut b = PathBuilder::fill();
-            b.move_to(point(first.x, px(bottom)));
-            curve.iter().for_each(|&p| b.line_to(p));
-            b.line_to(point(last.x, px(bottom)));
-            b.close();
-            paint_path(&mut scene, &cx, &b.build().unwrap(), color);
-        }
-        scene
+        /// A backdrop, and on it the area under `curve` or the same outline as a filled path.
+        fn scene(area: bool, backdrop: u32, curve: &[Point<Pixels>], bottom: f32, scale: f32, angle: f32,) -> Scene => { let window = Bounds::from_corners(point(px(0.), px(0.)), point(px(330.), px(240.))); let cx = StylePaint { rem_size: px(16.), scale_factor: scale, opacity: 0.9, content_mask: ContentMask { bounds: window }, }; let mut scene = Scene::new(); let clear = crate::transparent_black(); crate::paint_quad( &mut scene, &cx, window, Corners::default(), crate::rgb(backdrop).into(), Edges::default(), clear, BorderStyle::default(), ); let color = linear_gradient(angle, linear_color_stop(crate::red(), 0.), linear_color_stop(crate::blue(), 1.)); if area { paint_area(&mut scene, &cx, curve, px(bottom), color); } else if let [first, .., last] = curve { let mut b = PathBuilder::fill(); b.move_to(point(first.x, px(bottom))); curve.iter().for_each(|&p| b.line_to(p)); b.line_to(point(last.x, px(bottom))); b.close(); paint_path(&mut scene, &cx, &b.build().unwrap(), color); } scene };
     }
 
     /// Curves of every shape a chart draws, and the ones that lyon does not tessellate up to the outermost points.

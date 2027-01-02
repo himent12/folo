@@ -5,16 +5,7 @@ use crate::screens::kit::prelude::*;
 use crate::api::{BenchEntryStatus, BenchLoopStatus, CloudInstanceStatus, Label, LabelJobStatus};
 use crate::bench::{BenchTab, Reload};
 
-struct Work {
-    key: String,
-    kind: &'static str,
-    name: String,
-    detail: String,
-    alert: bool,
-    route: Route,
-    loops: bool,
-    instance: Option<String>,
-}
+crate::pub_structs! { struct Work { key: String, kind: &'static str, name: String, detail: String, alert: bool, route: Route, loops: bool, instance: Option<String>, } }
 
 impl Work {
     crate::impl_fns! {

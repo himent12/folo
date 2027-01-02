@@ -32,12 +32,7 @@ cli_enum! {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum FilterClassMode {
-    #[default]
-    Include,
-    Exclude,
-}
+crate::pub_enums! { #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)] pub enum FilterClassMode { #[default] Include, Exclude, } }
 
 pub const SPLIT_VAL_PRESETS: [&str; 3] = ["0.1", "0.2", "0.3"];
 pub const SPLIT_TEST_PRESETS: [&str; 3] = ["0.0", "0.1", "0.2"];
@@ -83,46 +78,10 @@ impl DatasetCliState {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BuiltDatasetCli {
-    pub command: String,
-    pub hint: String,
-    pub quote_note: Option<String>,
-    pub copy_blocked: Option<&'static str>,
-}
-
-fn derive_output_dir(path: &str, suffix: &str) -> Option<String> {
-    let trimmed = path.trim().trim_end_matches(['/', '\\']);
-    if trimmed.is_empty() {
-        return None;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    let is_manifest = [".yaml", ".yml", ".json", ".xml"].iter().any(|e| lower.ends_with(e));
-    let mut base = if is_manifest {
-        trimmed
-            .rsplit_once(['/', '\\'])
-            .map(|(parent, _)| parent.trim_end_matches(['/', '\\']))
-            .filter(|p| !p.is_empty())?
-    } else {
-        trimmed
-    };
-    if (lower.ends_with(".json") || lower.ends_with(".xml"))
-        && let Some((parent, tail)) = base.rsplit_once(['/', '\\'])
-        && tail.eq_ignore_ascii_case("annotations")
-    {
-        let parent = parent.trim_end_matches(['/', '\\']);
-        if parent.is_empty() {
-            return None;
-        }
-        base = parent;
-    }
-    if base.len() == 2 && base.as_bytes()[0].is_ascii_alphabetic() && base.as_bytes()[1] == b':' {
-        return None;
-    }
-    Some(format!("{base}-{suffix}"))
-}
+crate::pub_structs! { #[derive(Clone, Debug, PartialEq, Eq)] pub struct BuiltDatasetCli { pub command: String, pub hint: String, pub quote_note: Option<String>, pub copy_blocked: Option<&'static str>, } }
 
 crate::impl_fns! {
+    fn derive_output_dir(path: &str, suffix: &str) -> Option<String> => { let trimmed = path.trim().trim_end_matches(['/', '\\']); if trimmed.is_empty() { return None; } let lower = trimmed.to_ascii_lowercase(); let is_manifest = [".yaml", ".yml", ".json", ".xml"].iter().any(|e| lower.ends_with(e)); let mut base = if is_manifest { trimmed .rsplit_once(['/', '\\']) .map(|(parent, _)| parent.trim_end_matches(['/', '\\'])) .filter(|p| !p.is_empty())? } else { trimmed }; if (lower.ends_with(".json") || lower.ends_with(".xml")) && let Some((parent, tail)) = base.rsplit_once(['/', '\\']) && tail.eq_ignore_ascii_case("annotations") { let parent = parent.trim_end_matches(['/', '\\']); if parent.is_empty() { return None; } base = parent; }; if base.len() == 2 && base.as_bytes()[0].is_ascii_alphabetic() && base.as_bytes()[1] == b':' { return None; } Some(format!("{base}-{suffix}")) };
     fn quote_or_placeholder(raw: &str, ph: &str, notes: &mut Vec<String>) -> (String, bool) => { if raw.trim().is_empty() { notes.push(format!("Replace {ph} with the dataset path.")); return (ph.into(), true); } folo_api::json::quote_path(raw).map_or_else( || { notes.push(format!("Replace {ph} with this value, quoted for your shell: {raw}")); (ph.into(), true) }, |q| (q, false), ) };
 }
 

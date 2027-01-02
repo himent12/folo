@@ -10,14 +10,7 @@ use crate::{
 use anyhow::Result;
 use std::sync::Arc;
 
-#[derive(Default)]
-struct Recorder {
-    glyphs: Vec<(f32, f32, char, Hsla)>,
-    emojis: Vec<(f32, f32)>,
-    underlines: Vec<(f32, f32, f32)>,
-    strikes: Vec<(f32, f32, f32)>,
-    bgs: Vec<(Bounds<Pixels>, Hsla)>,
-}
+crate::pub_structs! { #[derive(Default)] struct Recorder { glyphs: Vec<(f32, f32, char, Hsla)>, emojis: Vec<(f32, f32)>, underlines: Vec<(f32, f32, f32)>, strikes: Vec<(f32, f32, f32)>, bgs: Vec<(Bounds<Pixels>, Hsla)>, } }
 
 #[rustfmt::skip]
 impl GlyphPainter for Recorder {

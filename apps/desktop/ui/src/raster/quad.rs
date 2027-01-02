@@ -16,16 +16,7 @@ const EPS: f32 = 1e-2;
 
 // ── Quad fragment shader ────────────────────────────────────────────────────────────────────────────
 
-#[derive(Clone, Debug)]
-pub(crate) struct QuadShader {
-    pub origin: [f32; 2],
-    pub size: [f32; 2],
-    pub radii: [f32; 4],
-    pub widths: [f32; 4],
-    pub border: [f32; 4],
-    pub paint: Paint,
-    pub dashed: bool,
-}
+crate::pub_structs! { #[derive(Clone, Debug)] pub(crate) struct QuadShader { pub origin: [f32; 2], pub size: [f32; 2], pub radii: [f32; 4], pub widths: [f32; 4], pub border: [f32; 4], pub paint: Paint, pub dashed: bool, } }
 
 crate::impl_fns! {
     #[inline] fn corner_index(c2p: [f32; 2]) -> usize => match (c2p[0] < 0., c2p[1] < 0.) { (true, true) => 0, (false, true) => 1, (false, false) => 2, (true, false) => 3 };
@@ -157,36 +148,9 @@ impl QuadShader {
 
 // ── Span-band decomposition ─────────────────────────────────────────────────────────────────────────
 
-pub(crate) enum QuadMode {
-    Bands,
-    GradientBands(GradientSpan),
-    GradientFill(GradientSpan),
-    PerPixel,
-}
+crate::pub_enums! { pub(crate) enum QuadMode { Bands, GradientBands(GradientSpan), GradientFill(GradientSpan), PerPixel, } }
 
-pub(crate) struct QuadPrep {
-    pub sh: QuadShader,
-    pub mode: QuadMode,
-    fx0: i32,
-    fx1: i32,
-    bx0: i32,
-    bx1: i32,
-    split_x: i32,
-    fy0: i32,
-    fy1: i32,
-    by0: i32,
-    by1: i32,
-    split_y: i32,
-    bg: Src,
-    blended_src: Src,
-    half: [f32; 2],
-    blended: [f32; 4],
-    unrounded: bool,
-    unbordered: bool,
-    no_border_blend: bool,
-    inside2: [f32; 4],
-    outside2: [f32; 4],
-}
+crate::pub_structs! { pub(crate) struct QuadPrep { pub sh: QuadShader, pub mode: QuadMode, fx0: i32, fx1: i32, bx0: i32, bx1: i32, split_x: i32, fy0: i32, fy1: i32, by0: i32, by1: i32, split_y: i32, bg: Src, blended_src: Src, half: [f32; 2], blended: [f32; 4], unrounded: bool, unbordered: bool, no_border_blend: bool, inside2: [f32; 4], outside2: [f32; 4], } }
 
 crate::impl_fns! {
     #[inline] fn band_inset(r: f32, w: f32) -> f32 => r.max(reduced_w(w) + AA).max(AA);
@@ -502,59 +466,15 @@ impl QuadPrep {
         }
     }
 
-    #[inline]
-    fn draw_cap_row(&self, t: &mut Target, r: IRect, y: i32, a: i32, b: i32, kl: usize, kr: usize) {
-        let row = t.row(y, r.x0, r.x1);
-        self.draw_corner(row, r.x0, r.x0, a, y, kl, true);
-        self.draw_corner(row, r.x0, b, r.x1, y, kr, false);
-        if a < b {
-            let (ia, ib) = ((a - r.x0) as usize, (b - r.x0) as usize);
-            if y >= self.by0 && y < self.by1 {
-                fill_span(&mut row[ia..ib], &self.bg);
-            } else {
-                let m = self.split_x.clamp(a, b);
-                let im = (m - r.x0) as usize;
-                let c0 = if a < m { self.eval_bands_px(self.fx0, y) } else { Src::NOOP };
-                let c1 = if m < b { self.eval_bands_px(self.fx1 - 1, y) } else { Src::NOOP };
-                if a < m && m < b && c0 == c1 {
-                    fill_span(&mut row[ia..ib], &c0);
-                } else {
-                    fill_span(&mut row[ia..im], &c0);
-                    fill_span(&mut row[im..ib], &c1);
-                }
-            }
-        }
-    }
-
     crate::impl_fns! {
+        #[inline] fn draw_cap_row(&self, t: &mut Target, r: IRect, y: i32, a: i32, b: i32, kl: usize, kr: usize) => { let row = t.row(y, r.x0, r.x1); self.draw_corner(row, r.x0, r.x0, a, y, kl, true); self.draw_corner(row, r.x0, b, r.x1, y, kr, false); if a < b { let (ia, ib) = ((a - r.x0) as usize, (b - r.x0) as usize); if y >= self.by0 && y < self.by1 { fill_span(&mut row[ia..ib], &self.bg); } else { let m = self.split_x.clamp(a, b); let im = (m - r.x0) as usize; let c0 = if a < m { self.eval_bands_px(self.fx0, y) } else { Src::NOOP }; let c1 = if m < b { self.eval_bands_px(self.fx1 - 1, y) } else { Src::NOOP }; if a < m && m < b && c0 == c1 { fill_span(&mut row[ia..ib], &c0); } else { fill_span(&mut row[ia..im], &c0); fill_span(&mut row[im..ib], &c1); } } } };
         fn draw_gradient_bands(&self, t: &mut Target, r: IRect, g: &GradientSpan) => { let (a, b) = self.free_cols(&r); for y in r.y0..r.y1 { let row = t.row(y, r.x0, r.x1); if y >= self.fy0 && y < self.fy1 { for x in (r.x0..a).chain(b..r.x1) { let p = &mut row[(x - r.x0) as usize]; *p = self.eval(x, y).over(*p); } g.draw(&mut row[(a - r.x0) as usize..(b - r.x0) as usize], a, y); } else { for (x, p) in (r.x0..r.x1).zip(row.iter_mut()) { *p = self.eval(x, y).over(*p); } } } };
     }
 }
 
-/// Conservative opaque interior rectangle of `q` inside `rect` for tile occlusion.
-pub(crate) fn opaque_core(q: &Quad, rect: IRect) -> IRect {
-    let bg = &q.background;
-    if bg.tag != BackgroundTag::Solid || bg.solid.a.is_nan() || bg.solid.a < 1. {
-        return IRect::EMPTY;
-    }
-    if is_plain_quad(q) {
-        return rect;
-    }
-    if q.border_style == BorderStyle::Dashed {
-        return IRect::EMPTY;
-    }
-    let (r, w, o, s) = (&q.corner_radii, &q.border_widths, q.bounds.origin, q.bounds.size);
-    let [in_l, in_r, in_t, in_b] = quad_insets(
-        [r.top_left.0, r.top_right.0, r.bottom_right.0, r.bottom_left.0],
-        [w.top.0, w.right.0, w.bottom.0, w.left.0],
-    );
-    IRect::new(
-        (o.x.0 + in_l + 1.).ceil() as i32,
-        (o.y.0 + in_t + 1.).ceil() as i32,
-        (o.x.0 + s.width.0 - in_r - 1.).floor() as i32,
-        (o.y.0 + s.height.0 - in_b - 1.).floor() as i32,
-    )
-    .intersect(&rect)
+crate::impl_fns! {
+    /// Conservative opaque interior rectangle of `q` inside `rect` for tile occlusion.
+    pub(crate) fn opaque_core(q: &Quad, rect: IRect) -> IRect => { let bg = &q.background; if bg.tag != BackgroundTag::Solid || bg.solid.a.is_nan() || bg.solid.a < 1. { return IRect::EMPTY; }; if is_plain_quad(q) { return rect; }; if q.border_style == BorderStyle::Dashed { return IRect::EMPTY; } let (r, w, o, s) = (&q.corner_radii, &q.border_widths, q.bounds.origin, q.bounds.size); let [in_l, in_r, in_t, in_b] = quad_insets( [r.top_left.0, r.top_right.0, r.bottom_right.0, r.bottom_left.0], [w.top.0, w.right.0, w.bottom.0, w.left.0], ); IRect::new( (o.x.0 + in_l + 1.).ceil() as i32, (o.y.0 + in_t + 1.).ceil() as i32, (o.x.0 + s.width.0 - in_r - 1.).floor() as i32, (o.y.0 + s.height.0 - in_b - 1.).floor() as i32, ) .intersect(&rect) };
 }
 
 #[cfg(test)]
@@ -569,41 +489,9 @@ mod tests {
 
     use folo_test_support::FixtureRng as Rng;
 
-    crate::impl_fns! { fn px(v: f32) -> ScaledPixels => ScaledPixels(v); }
-
-    fn random_quad(rng: &mut Rng, gradient: bool) -> Quad {
-        let r =
-            |rng: &mut Rng| px(if rng.one_in(3) { 0. } else { rng.pick(&[1.5, 3., 4.5, 6., 9., 12., 30.]) });
-        let bw = |rng: &mut Rng| px(if rng.one_in(2) { 0. } else { rng.pick(&[1., 1.5, 2., 3., 0.75]) });
-        let col = |rng: &mut Rng| -> Hsla {
-            hsla(rng.range(0., 1.), rng.range(0., 1.), rng.range(0., 1.), rng.pick(&[1., 0.5, 0.9, 0.2]))
-        };
-        let background: Background = if gradient {
-            linear_gradient(
-                rng.range(0., 360.),
-                linear_color_stop(col(rng), 0.),
-                linear_color_stop(col(rng), 1.),
-            )
-        } else {
-            col(rng).into()
-        };
-        Quad {
-            bounds: Bounds::new(
-                point(px(rng.pick(&[3., 3.5, 4.25, 2.75])), px(rng.pick(&[2., 2.5, 3.1, 4.6]))),
-                size(px(rng.range(4., 90.)), px(rng.range(4., 70.))),
-            ),
-            clip: Bounds::new(point(px(0.), px(0.)), size(px(200.), px(200.))),
-            background,
-            border_color: col(rng),
-            corner_radii: Corners {
-                top_left: r(rng),
-                top_right: r(rng),
-                bottom_right: r(rng),
-                bottom_left: r(rng),
-            },
-            border_widths: Edges { top: bw(rng), right: bw(rng), bottom: bw(rng), left: bw(rng) },
-            border_style: BorderStyle::Solid,
-        }
+    crate::impl_fns! {
+        fn px(v: f32) -> ScaledPixels => ScaledPixels(v);
+        fn random_quad(rng: &mut Rng, gradient: bool) -> Quad => { let r = |rng: &mut Rng| px(if rng.one_in(3) { 0. } else { rng.pick(&[1.5, 3., 4.5, 6., 9., 12., 30.]) }); let bw = |rng: &mut Rng| px(if rng.one_in(2) { 0. } else { rng.pick(&[1., 1.5, 2., 3., 0.75]) }); let col = |rng: &mut Rng| -> Hsla { hsla(rng.range(0., 1.), rng.range(0., 1.), rng.range(0., 1.), rng.pick(&[1., 0.5, 0.9, 0.2])) }; let background: Background = if gradient { linear_gradient( rng.range(0., 360.), linear_color_stop(col(rng), 0.), linear_color_stop(col(rng), 1.), ) } else { col(rng).into() }; Quad { bounds: Bounds::new( point(px(rng.pick(&[3., 3.5, 4.25, 2.75])), px(rng.pick(&[2., 2.5, 3.1, 4.6]))), size(px(rng.range(4., 90.)), px(rng.range(4., 70.))), ), clip: Bounds::new(point(px(0.), px(0.)), size(px(200.), px(200.))), background, border_color: col(rng), corner_radii: Corners { top_left: r(rng), top_right: r(rng), bottom_right: r(rng), bottom_left: r(rng), }, border_widths: Edges { top: bw(rng), right: bw(rng), bottom: bw(rng), left: bw(rng) }, border_style: BorderStyle::Solid, } };
     }
 
     fn render_quad(q: &Quad, bg: u32, tile: Option<i32>) -> Vec<u32> {

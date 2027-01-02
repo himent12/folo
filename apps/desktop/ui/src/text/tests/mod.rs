@@ -22,45 +22,9 @@ crate::impl_fns! {
 
 pub(super) type MockGlyph = (u32, f32, usize, bool);
 
-pub(super) fn mock_layout(
-    width: f32,
-    ascent: f32,
-    descent: f32,
-    len: usize,
-    spec: &[(usize, &[MockGlyph])],
-) -> LineLayout {
-    LineLayout {
-        font_size: px(16.),
-        width: px(width),
-        ascent: px(ascent),
-        descent: px(descent),
-        len,
-        runs: spec
-            .iter()
-            .map(|&(fid, gs)| ShapedRun {
-                font_id: FontId(fid),
-                glyphs: gs
-                    .iter()
-                    .map(|&(id, x, index, is_emoji)| ShapedGlyph {
-                        id: GlyphId(id),
-                        position: point(px(x), px(0.)),
-                        index,
-                        is_emoji,
-                    })
-                    .collect(),
-            })
-            .collect(),
-    }
-}
+crate::impl_fns! { pub(super) fn mock_layout(width: f32, ascent: f32, descent: f32, len: usize, spec: &[(usize, &[MockGlyph])],) -> LineLayout => LineLayout { font_size: px(16.), width: px(width), ascent: px(ascent), descent: px(descent), len, runs: spec .iter() .map(|&(fid, gs)| ShapedRun { font_id: FontId(fid), glyphs: gs .iter() .map(|&(id, x, index, is_emoji)| ShapedGlyph { id: GlyphId(id), position: point(px(x), px(0.)), index, is_emoji, }) .collect(), }) .collect(), }; }
 
-#[derive(Default)]
-pub(super) struct MockPlatform {
-    inner: FixedTextSystem,
-    layout_calls: AtomicUsize,
-    metrics_calls: AtomicUsize,
-    widen_on_add: bool,
-    widened: AtomicBool,
-}
+crate::pub_structs! { #[derive(Default)] pub(super) struct MockPlatform { inner: FixedTextSystem, layout_calls: AtomicUsize, metrics_calls: AtomicUsize, widen_on_add: bool, widened: AtomicBool, } }
 
 impl MockPlatform {
     crate::impl_fns! {

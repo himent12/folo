@@ -31,34 +31,9 @@ pub(super) const SUMMARY_METRICS: [SummaryMetric; 5] = [
     ),
 ];
 
-/// Picks up to 2 sensible default models to compare. Only detectors have evaluations.
-pub fn default_compare_models(store: &Store, models: &[Model], seed: Option<&str>) -> Vec<String> {
-    let detectors = || models.iter().filter(|m| is_detector(m));
-    let score = |m: &Model| m.metrics.as_ref().map_or(-1.0_f32, |x| x.map50_95);
-    if let Some(first) = seed.and_then(|sid| detectors().find(|m| m.id == sid)) {
-        let first_set = eval_set(store, first).key;
-        let mut peers: Vec<&Model> = detectors().filter(|m| m.id != first.id).collect();
-        peers.sort_by(|a, b| {
-            (eval_set(store, b).key == first_set)
-                .cmp(&(eval_set(store, a).key == first_set))
-                .then(score(b).total_cmp(&score(a)))
-        });
-        let mut out = vec![first.id.clone()];
-        if let Some(second) = peers.first() {
-            out.push(second.id.clone());
-        }
-        return out;
-    }
-    let groups = group_models(store, detectors(), Some(("map", true)));
-    if let Some(g) = groups.iter().find(|g| g.set.ranked && g.rows.len() >= 2) {
-        return g.rows.iter().take(2).map(|m| m.id.clone()).collect();
-    }
-    let mut ranked: Vec<&Model> = detectors().collect();
-    ranked.sort_by(|a, b| score(b).total_cmp(&score(a)));
-    ranked.into_iter().take(2).map(|m| m.id.clone()).collect()
-}
-
 crate::impl_fns! {
+    /// Picks up to 2 sensible default models to compare. Only detectors have evaluations.
+    pub fn default_compare_models(store: &Store, models: &[Model], seed: Option<&str>) -> Vec<String> => { let detectors = || models.iter().filter(|m| is_detector(m)); let score = |m: &Model| m.metrics.as_ref().map_or(-1.0_f32, |x| x.map50_95); if let Some(first) = seed.and_then(|sid| detectors().find(|m| m.id == sid)) { let first_set = eval_set(store, first).key; let mut peers: Vec<&Model> = detectors().filter(|m| m.id != first.id).collect(); peers.sort_by(|a, b| { (eval_set(store, b).key == first_set) .cmp(&(eval_set(store, a).key == first_set)) .then(score(b).total_cmp(&score(a))) }); let mut out = vec![first.id.clone()]; if let Some(second) = peers.first() { out.push(second.id.clone()); } return out; } let groups = group_models(store, detectors(), Some(("map", true))); if let Some(g) = groups.iter().find(|g| g.set.ranked && g.rows.len() >= 2) { return g.rows.iter().take(2).map(|m| m.id.clone()).collect(); } let mut ranked: Vec<&Model> = detectors().collect(); ranked.sort_by(|a, b| score(b).total_cmp(&score(a))); ranked.into_iter().take(2).map(|m| m.id.clone()).collect() };
     /// Drops ids that are duplicate or not a listed detector, caps at [`MODEL_COMPARE_MAX`], and backfills up to 2 models.
     pub fn reconcile_compare_models(ids: &mut Vec<String>, store: &Store, models: &[Model]) => { let mut seen = std::collections::HashSet::new(); ids.retain(|id| models.iter().any(|m| m.id == *id && is_detector(m)) && seen.insert(id.clone())); ids.truncate(MODEL_COMPARE_MAX); if ids.len() < 2 { let seed = ids.first().map(String::as_str); for candidate in default_compare_models(store, models, seed) { if ids.len() >= 2 { break; }; if !ids.contains(&candidate) { ids.push(candidate); } } } };
     /// Whether all compared models share the same ranked evaluation dataset and split, preferring each
@@ -77,26 +52,7 @@ crate::impl_fns! {
     /// Builds a GitHub-Flavored Markdown comparison report (summary metrics table + per-class AP50-95
     /// and AP50 delta tables vs baseline slot 0).
     pub(super) fn build_model_compare_markdown(models: &[&Model], archs: &[ModelArch], comparison: &Comparison) -> String => build_compare_report(true, models, archs, comparison);
-}
-
-fn fmt_metric_cells(vals: &[Option<f32>], d: usize, md: bool, comparable: Option<&[bool]>) -> Vec<String> {
-    let missing = if md { "—" } else { "" };
-    let base = vals.first().copied().flatten().filter(|x| x.is_finite());
-    let mut out = Vec::with_capacity(vals.len() * 2);
-    for (i, &v) in vals.iter().enumerate() {
-        let v = v.filter(|x| x.is_finite());
-        out.push(v.map_or_else(|| missing.into(), |x| if md { format!("{x:.d$}") } else { x.to_string() }));
-        if i > 0 {
-            out.push(v.zip(base).filter(|_| comparable.is_none_or(|valid| valid[i])).map_or_else(
-                || missing.into(),
-                |(a, b)| if md { fmt_signed(a - b, d) } else { (a - b).to_string() },
-            ));
-        }
-    }
-    out
-}
-
-crate::impl_fns! {
+    fn fmt_metric_cells(vals: &[Option<f32>], d: usize, md: bool, comparable: Option<&[bool]>) -> Vec<String> => { let missing = if md { "—" } else { "" }; let base = vals.first().copied().flatten().filter(|x| x.is_finite()); let mut out = Vec::with_capacity(vals.len() * 2); for (i, &v) in vals.iter().enumerate() { let v = v.filter(|x| x.is_finite()); out.push(v.map_or_else(|| missing.into(), |x| if md { format!("{x:.d$}") } else { x.to_string() })); if i > 0 { out.push(v.zip(base).filter(|_| comparable.is_none_or(|valid| valid[i])).map_or_else( || missing.into(), |(a, b)| if md { fmt_signed(a - b, d) } else { (a - b).to_string() }, )); } } out };
     fn interleave_blank(vals: impl IntoIterator<Item = String>, gap: &str) -> Vec<String> => { let mut out = Vec::new(); for (i, v) in vals.into_iter().enumerate() { out.push(v); if i > 0 { out.push(gap.into()); } } out };
     fn compare_header(lead: &[&str], models: &[&Model], delta_sfx: &str) -> Vec<String> => { let mut hdr: Vec<String> = lead.iter().map(|&s| s.into()).collect(); for (i, m) in models.iter().enumerate() { if i == 0 { hdr.push(format!("{} (baseline)", m.name)); } else { hdr.push(m.name.clone()); hdr.push(format!("{} {delta_sfx}", m.name)); } } hdr };
     /// Suggested filename for a model comparison export (`<m0>-vs-<m1>-compare.<ext>`).

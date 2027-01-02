@@ -29,10 +29,7 @@ impl ServerProcess {
 }
 
 impl Drop for ServerProcess {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
+    crate::impl_fns! { fn drop(&mut self) => { let _ = self.child.kill(); let _ = self.child.wait(); }; }
 }
 
 crate::impl_fns! {
@@ -62,12 +59,7 @@ pub fn is_loopback(url: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Probe {
-    Folo,
-    Answered,
-    Nothing,
-}
+crate::pub_enums! { #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum Probe { Folo, Answered, Nothing, } }
 
 crate::impl_fns! {
     pub fn probe(url: &str) -> Probe => probe_through(url, ureq::Proxy::try_from_env());
@@ -117,32 +109,10 @@ struct PreconnectedConnector(Mutex<Option<ConnectedStream>>);
 
 impl Connector<()> for PreconnectedConnector {
     type Out = PreconnectedTransport;
-    fn connect(&self, details: &ConnectionDetails, _: Option<()>) -> Result<Option<Self::Out>, ureq::Error> {
-        let Some(conn) = self.0.lock().unwrap().take() else { return Ok(None) };
-        if details.config.no_delay() {
-            let _ = conn.stream().set_nodelay(true);
-        }
-        let transport = PreconnectedTransport {
-            stream: Arc::new(conn),
-            buffers: LazyBuffers::new(
-                details.config.input_buffer_size(),
-                details.config.output_buffer_size(),
-            ),
-            timeout_read: None,
-            timeout_write: None,
-        };
-        (details.register_shutdown)(Arc::downgrade(&transport.stream) as Weak<dyn ShutdownHandle>)?;
-        Ok(Some(transport))
-    }
+    crate::impl_fns! { fn connect(&self, details: &ConnectionDetails, _: Option<()>) -> Result<Option<Self::Out>, ureq::Error> => { let Some(conn) = self.0.lock().unwrap().take() else { return Ok(None) }; if details.config.no_delay() { let _ = conn.stream().set_nodelay(true); } let transport = PreconnectedTransport { stream: Arc::new(conn), buffers: LazyBuffers::new( details.config.input_buffer_size(), details.config.output_buffer_size(), ), timeout_read: None, timeout_write: None, }; (details.register_shutdown)(Arc::downgrade(&transport.stream) as Weak<dyn ShutdownHandle>)?; Ok(Some(transport)) }; }
 }
 
-#[derive(Debug)]
-struct PreconnectedTransport {
-    stream: Arc<ConnectedStream>,
-    buffers: LazyBuffers,
-    timeout_read: Option<Duration>,
-    timeout_write: Option<Duration>,
-}
+crate::pub_structs! { #[derive(Debug)] struct PreconnectedTransport { stream: Arc<ConnectedStream>, buffers: LazyBuffers, timeout_read: Option<Duration>, timeout_write: Option<Duration>, } }
 
 impl PreconnectedTransport {
     crate::impl_fns! {
@@ -154,42 +124,8 @@ impl Transport for PreconnectedTransport {
     crate::impl_fns! {
         fn buffers(&mut self) -> &mut dyn Buffers => &mut self.buffers;
         fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> => { let timeout = timeout.for_write(); Self::prepare_timeout( self.stream.stream(), &mut self.timeout_write, timeout, TcpStream::set_write_timeout, )?; match self.stream.stream().write_all(&self.buffers.output()[..amount]) { Ok(()) => Ok(()), Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => { Err(ureq::Error::Timeout(timeout.reason)) } Err(e) => Err(e.into()), } };
-    }
-
-    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
-        let timeout = timeout.for_read();
-        let limit = Self::prepare_timeout(
-            self.stream.stream(),
-            &mut self.timeout_read,
-            timeout,
-            TcpStream::set_read_timeout,
-        )?;
-        let (started, buf) = (Instant::now(), self.buffers.input_append_buf());
-        let amount = loop {
-            match self.stream.stream().read(buf) {
-                Ok(n) => break n,
-                Err(e) if e.kind() == ErrorKind::Interrupted => {
-                    if let Some(total) = limit {
-                        let left = total.saturating_sub(started.elapsed());
-                        if left.is_zero() {
-                            return Err(ureq::Error::Timeout(timeout.reason));
-                        }
-                        self.stream.stream().set_read_timeout(Some(left))?;
-                        self.timeout_read = Some(left);
-                    }
-                }
-                Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
-                    return Err(ureq::Error::Timeout(timeout.reason));
-                }
-                Err(e) => return Err(e.into()),
-            }
-        };
-        self.buffers.input_appended(amount);
-        Ok(amount > 0)
-    }
-
-    fn is_open(&mut self) -> bool {
-        false
+        fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> => { let timeout = timeout.for_read(); let limit = Self::prepare_timeout( self.stream.stream(), &mut self.timeout_read, timeout, TcpStream::set_read_timeout, )?; let (started, buf) = (Instant::now(), self.buffers.input_append_buf()); let amount = loop { match self.stream.stream().read(buf) { Ok(n) => break n, Err(e) if e.kind() == ErrorKind::Interrupted => { if let Some(total) = limit { let left = total.saturating_sub(started.elapsed()); if left.is_zero() { return Err(ureq::Error::Timeout(timeout.reason)); } self.stream.stream().set_read_timeout(Some(left))?; self.timeout_read = Some(left); } } Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => { return Err(ureq::Error::Timeout(timeout.reason)); } Err(e) => return Err(e.into()), } }; self.buffers.input_appended(amount); Ok(amount > 0) };
+        fn is_open(&mut self) -> bool => false;
     }
 }
 
@@ -223,18 +159,10 @@ fn bind_to_app(child: &Child) {
 #[cfg(not(windows))]
 fn bind_to_app(_child: &Child) {}
 
-pub enum Spawned {
-    Started(ServerProcess),
-    Running(String),
-}
-enum Startup {
-    Listening(String),
-    InUse(Option<String>, Option<String>),
-    Failed(String),
-}
-enum Attempt {
-    Started(ServerProcess),
-    InUse(Option<String>, Option<String>),
+crate::pub_enums! {
+    pub enum Spawned { Started(ServerProcess), Running(String), }
+    enum Startup { Listening(String), InUse(Option<String>, Option<String>), Failed(String), }
+    enum Attempt { Started(ServerProcess), InUse(Option<String>, Option<String>), }
 }
 
 fn startup_record(line: &str) -> Option<Startup> {
@@ -268,23 +196,7 @@ pub fn spawn_server(timeout: Duration) -> Result<Spawned, String> {
     }
 }
 
-fn serves(url: &str, dir: &str, budget: Duration) -> bool {
-    if budget.is_zero() {
-        return false;
-    }
-    let same = |a: &str, b: &str| match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => a == b,
-    };
-    agent(Some(budget.min(Duration::from_secs(5))))
-        .get(&format!("{}/api/system", url.trim_end_matches('/')))
-        .call()
-        .ok()
-        .filter(|r| r.status().is_success())
-        .and_then(|mut r| json::<SystemResponse>(r.body_mut(), BODY_LIMIT).ok())
-        .and_then(|s| s.data_dir)
-        .is_some_and(|d| same(&d, dir))
-}
+crate::impl_fns! { fn serves(url: &str, dir: &str, budget: Duration) -> bool => { if budget.is_zero() { return false; } let same = |a: &str, b: &str| match (std::fs::canonicalize(a), std::fs::canonicalize(b)) { (Ok(a), Ok(b)) => a == b, _ => a == b, }; agent(Some(budget.min(Duration::from_secs(5)))) .get(&format!("{}/api/system", url.trim_end_matches('/'))) .call() .ok() .filter(|r| r.status().is_success()) .and_then(|mut r| json::<SystemResponse>(r.body_mut(), BODY_LIMIT).ok()) .and_then(|s| s.data_dir) .is_some_and(|d| same(&d, dir)) }; }
 
 fn serve_command(bin: &Path) -> Command {
     let mut cmd = Command::new(bin);
@@ -303,36 +215,7 @@ fn serve_command(bin: &Path) -> Command {
 
 crate::impl_fns! {
     fn start_failed(bin: &Path, e: &std::io::Error) -> String => { let not_a_program = if cfg!(windows) { [193, 216].as_slice() } else { [8].as_slice() }; if e.raw_os_error().is_some_and(|c| not_a_program.contains(&c)) { return format!( "{} isn't a program this PC can run: FOLO_BIN should name FOLO's folo{}", bin.display(), if cfg!(windows) { ".exe" } else { "" } ); } format!("could not start {}: {e}", bin.display()) };
-}
-
-fn spawn_server_bin(bin: &Path, timeout: Duration) -> Result<Attempt, String> {
-    let mut child = serve_command(bin).spawn().map_err(|e| start_failed(bin, &e))?;
-    let stdout = child.stdout.take().ok_or("no stdout")?;
-    let (tx, rx) = channel();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if let Some(rec) = startup_record(&line)
-                && tx.send(rec).is_err()
-            {
-                break;
-            }
-        }
-    });
-    bind_to_app(&child);
-    let outcome = rx.recv_timeout(timeout);
-    if !matches!(outcome, Ok(Startup::Listening(_))) {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    match outcome {
-        Ok(Startup::Listening(url)) => Ok(Attempt::Started(ServerProcess { child, url })),
-        Ok(Startup::InUse(url, dir)) => Ok(Attempt::InUse(url, dir)),
-        Ok(Startup::Failed(message)) => Err(message),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err("folo serve did not start in time".into()),
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            Err(format!("{} stopped before it was listening (is it FOLO's folo?)", bin.display()))
-        }
-    }
+    fn spawn_server_bin(bin: &Path, timeout: Duration) -> Result<Attempt, String> => { let mut child = serve_command(bin).spawn().map_err(|e| start_failed(bin, &e))?; let stdout = child.stdout.take().ok_or("no stdout")?; let (tx, rx) = channel(); std::thread::spawn(move || { for line in BufReader::new(stdout).lines().map_while(Result::ok) { if let Some(rec) = startup_record(&line) && tx.send(rec).is_err() { break; } } }); bind_to_app(&child); let outcome = rx.recv_timeout(timeout); if !matches!(outcome, Ok(Startup::Listening(_))) { let _ = child.kill(); let _ = child.wait(); } match outcome { Ok(Startup::Listening(url)) => Ok(Attempt::Started(ServerProcess { child, url })), Ok(Startup::InUse(url, dir)) => Ok(Attempt::InUse(url, dir)), Ok(Startup::Failed(message)) => Err(message), Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err("folo serve did not start in time".into()), Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => { Err(format!("{} stopped before it was listening (is it FOLO's folo?)", bin.display())) } } };
 }
 
 #[cfg(test)]

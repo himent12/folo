@@ -30,12 +30,7 @@ impl Drop for Tracked {
     crate::impl_fns! { fn drop(&mut self) => self.0.set(self.0.get() + 1); }
 }
 
-#[derive(Default)]
-struct Counter {
-    count: usize,
-    log: Vec<String>,
-    subs: Vec<Subscription>,
-}
+crate::pub_structs! { #[derive(Default)] struct Counter { count: usize, log: Vec<String>, subs: Vec<Subscription>, } }
 struct Bumped(usize);
 impl EventEmitter<Bumped> for Counter {}
 struct Theme(u32);

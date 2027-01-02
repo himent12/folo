@@ -293,121 +293,14 @@ impl FoloApp {
             .any()
     }
 
-    pub(crate) fn copy_log(&mut self, id: &str, cx: &mut Cx<'_>) {
-        let query = self.log_search.read(cx).text().to_string();
-        let filtered = self.log_filter != LogFilter::All || !query.trim().is_empty();
-        if let Some(Load::Ready(hist)) = self.store.logs.get(id) {
-            self.log_cache.ensure(id, self.store.log_rev, &hist.lines, self.log_filter, &query);
-        } else {
-            return;
-        }
-        let Some(hist) = self.store.logs.get(id).and_then(|l| l.ready()) else { return };
-        let indices = self.log_cache.indices();
-        if indices.is_empty() {
-            return;
-        }
-        let shown: Vec<&LogLine> = indices.iter().map(|&i| &hist.lines[i]).collect();
-        let label = if filtered {
-            counted(shown.len() as u64, "matching log line", "matching log lines")
-        } else {
-            counted(shown.len() as u64, "log line", "log lines")
-        };
-        self.copy_toast(format_log_lines(&shown), Tone::Neutral, format!("Copied {label}"), None, cx);
-    }
+    crate::impl_fns! { pub(crate) fn copy_log(&mut self, id: &str, cx: &mut Cx<'_>) => { let query = self.log_search.read(cx).text().to_string(); let filtered = self.log_filter != LogFilter::All || !query.trim().is_empty(); if let Some(Load::Ready(hist)) = self.store.logs.get(id) { self.log_cache.ensure(id, self.store.log_rev, &hist.lines, self.log_filter, &query); } else { return; } let Some(hist) = self.store.logs.get(id).and_then(|l| l.ready()) else { return }; let indices = self.log_cache.indices(); if indices.is_empty() { return; } let shown: Vec<&LogLine> = indices.iter().map(|&i| &hist.lines[i]).collect(); let label = if filtered { counted(shown.len() as u64, "matching log line", "matching log lines") } else { counted(shown.len() as u64, "log line", "log lines") }; self.copy_toast(format_log_lines(&shown), Tone::Neutral, format!("Copied {label}"), None, cx); }; }
 }
 
 crate::impl_fns! {
     pub(crate) fn format_log_lines(lines: &[&LogLine]) -> String => lines .iter() .map(|l| { format!( "{} {} {}\n", time::parse(&l.t).map(time::local_clock).unwrap_or_default(), level_tag(l.level), l.message ) }) .collect();
-}
-
-pub(crate) fn filter_log_indices(lines: &[LogLine], filter: LogFilter, query: &str) -> Vec<usize> {
-    let q = query.trim().to_lowercase();
-    let q_slash = q.contains('\\').then(|| q.replace('\\', "/"));
-    let q_norm = q_slash.as_deref().unwrap_or(&q);
-    lines
-        .iter()
-        .enumerate()
-        .filter_map(|(i, l)| {
-            if !shows(filter, l.level) {
-                return None;
-            }
-            if q.is_empty() || level_matches_query(l.level, &q) {
-                return Some(i);
-            }
-            let lower = l.message.to_lowercase();
-            (lower.contains(&q)
-                || (q_slash.is_some() && lower.contains(q_norm))
-                || (lower.contains('\\') && lower.replace('\\', "/").contains(q_norm)))
-            .then_some(i)
-        })
-        .collect()
-}
-
-pub(crate) fn empty_log_message(
-    total_lines: usize,
-    dropped: u64,
-    active: bool,
-    filter: LogFilter,
-    query: &str,
-) -> &'static str {
-    if total_lines == 0 {
-        return if active { "No log entries yet." } else { "No log entries in this run." };
-    }
-    if !query.trim().is_empty() {
-        return match filter {
-            LogFilter::All => "No log lines match your search.",
-            LogFilter::Warn => "No warnings or errors match your search.",
-            LogFilter::Error => "No errors match your search.",
-        };
-    }
-    match (filter, dropped > 0) {
-        (LogFilter::Error, true) => "No errors in the loaded log lines.",
-        (LogFilter::Error, false) => "No errors in this run's log.",
-        (LogFilter::Warn, true) => "No warnings or errors in the loaded log lines.",
-        (LogFilter::Warn, false) => "No warnings or errors in this run's log.",
-        (LogFilter::All, _) => "No log entries yet.",
-    }
-}
-
-pub(crate) fn truncation_notice(
-    buf_len: usize,
-    dropped: u64,
-    matched: usize,
-    displayed: usize,
-    filtered: bool,
-) -> Option<String> {
-    let hidden = matched.saturating_sub(displayed) as u64;
-    if filtered {
-        let drop_note = if dropped > 0 {
-            format!(" ({} earlier omitted from history)", int(dropped))
-        } else {
-            String::new()
-        };
-        if hidden > 0 {
-            Some(format!(
-                "Showing the latest {} of {} matching lines{drop_note}.",
-                int(displayed as u64),
-                int(matched as u64)
-            ))
-        } else if dropped > 0 {
-            Some(format!("Filtered over the latest {} lines{drop_note}.", int(buf_len as u64)))
-        } else {
-            None
-        }
-    } else {
-        let omitted = dropped.saturating_add(hidden);
-        (omitted > 0).then(|| {
-            format!(
-                "Showing the latest {} of {} lines ({} earlier omitted).",
-                int(displayed as u64),
-                int(dropped.saturating_add(buf_len as u64)),
-                int(omitted)
-            )
-        })
-    }
-}
-
-crate::impl_fns! {
+    pub(crate) fn filter_log_indices(lines: &[LogLine], filter: LogFilter, query: &str) -> Vec<usize> => { let q = query.trim().to_lowercase(); let q_slash = q.contains('\\').then(|| q.replace('\\', "/")); let q_norm = q_slash.as_deref().unwrap_or(&q); lines .iter() .enumerate() .filter_map(|(i, l)| { if !shows(filter, l.level) { return None; }; if q.is_empty() || level_matches_query(l.level, &q) { return Some(i); } let lower = l.message.to_lowercase(); (lower.contains(&q) || (q_slash.is_some() && lower.contains(q_norm)) || (lower.contains('\\') && lower.replace('\\', "/").contains(q_norm))) .then_some(i) }) .collect() };
+    pub(crate) fn empty_log_message(total_lines: usize, dropped: u64, active: bool, filter: LogFilter, query: &str,) -> &'static str => { if total_lines == 0 { return if active { "No log entries yet." } else { "No log entries in this run." }; }; if !query.trim().is_empty() { return match filter { LogFilter::All => "No log lines match your search.", LogFilter::Warn => "No warnings or errors match your search.", LogFilter::Error => "No errors match your search.", }; } match (filter, dropped > 0) { (LogFilter::Error, true) => "No errors in the loaded log lines.", (LogFilter::Error, false) => "No errors in this run's log.", (LogFilter::Warn, true) => "No warnings or errors in the loaded log lines.", (LogFilter::Warn, false) => "No warnings or errors in this run's log.", (LogFilter::All, _) => "No log entries yet.", } };
+    pub(crate) fn truncation_notice(buf_len: usize, dropped: u64, matched: usize, displayed: usize, filtered: bool,) -> Option<String> => { let hidden = matched.saturating_sub(displayed) as u64; if filtered { let drop_note = if dropped > 0 { format!(" ({} earlier omitted from history)", int(dropped)) } else { String::new() }; if hidden > 0 { Some(format!( "Showing the latest {} of {} matching lines{drop_note}.", int(displayed as u64), int(matched as u64) )) } else if dropped > 0 { Some(format!("Filtered over the latest {} lines{drop_note}.", int(buf_len as u64))) } else { None } } else { let omitted = dropped.saturating_add(hidden); (omitted > 0).then(|| { format!( "Showing the latest {} of {} lines ({} earlier omitted).", int(displayed as u64), int(dropped.saturating_add(buf_len as u64)), int(omitted) ) }) } };
     fn slash_paths(s: &str) -> String => { if !s.contains('\\') { return s.into(); } let drive = |w: &str| { let b = w.trim_start_matches(['"', '\'', '(']).as_bytes(); b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/') }; s.split_inclusive(' ').map(|w| if drive(w) { w.replace('\\', "/") } else { w.into() }).collect() };
     fn level_counts(lines: &[LogLine]) -> (usize, usize) => { let (mut warns, mut errors) = (0usize, 0usize); for l in lines { match l.level { LogLevel::Warn => warns += 1, LogLevel::Error => errors += 1, LogLevel::Debug | LogLevel::Info => {} } } (warns, errors) };
 }

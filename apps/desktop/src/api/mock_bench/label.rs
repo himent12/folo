@@ -13,12 +13,7 @@ use crate::synth::{Scene, hash};
 
 use super::{BenchCtx, MockBench, MockBenchData, bad, err, find_job, find_job_idx, find_job_mut};
 
-#[derive(Clone)]
-pub(super) struct MockLabelImage {
-    pub image: LabelImage,
-    pub seed: u64,
-    pub classes: u32,
-}
+crate::pub_structs! { #[derive(Clone)] pub(super) struct MockLabelImage { pub image: LabelImage, pub seed: u64, pub classes: u32, } }
 
 impl MockLabelImage {
     crate::impl_fns! { pub fn scene(&self) -> Scene => Scene::generate(self.seed, self.classes.max(1), 8, false); }
@@ -66,66 +61,10 @@ pub(super) fn seed_job_images(
     (out, counts, logs)
 }
 
-fn validate_job(name: &str, classes: &[String]) -> ApiResult<(String, Vec<String>)> {
-    let t = name.trim();
-    ensure!(!t.is_empty(), bad("Job name is required."));
-    ensure!(
-        t.chars().count() <= 100 && !t.contains(['\n', '\r']),
-        bad("Job name must be one line of at most 100 characters.")
-    );
-    ensure!((1..=80).contains(&classes.len()), bad("Provide between 1 and 80 classes."));
-    let mut seen = HashSet::new();
-    let cls: Vec<String> = classes
-        .iter()
-        .map(|raw| {
-            let c = raw.trim();
-            ensure!(
-                !c.is_empty() && c.chars().count() <= 64 && !c.contains([',', ':', '\n', '\r']),
-                bad(format!("Invalid class name `{c}`."))
-            );
-            ensure!(seen.insert(c.to_lowercase()), bad(format!("Duplicate class `{c}`.")));
-            Ok(c.into())
-        })
-        .collect::<ApiResult<_>>()?;
-    Ok((t.into(), cls))
-}
+crate::impl_fns! { fn validate_job(name: &str, classes: &[String]) -> ApiResult<(String, Vec<String>)> => { let t = name.trim(); ensure!(!t.is_empty(), bad("Job name is required.")); ensure!( t.chars().count() <= 100 && !t.contains(['\n', '\r']), bad("Job name must be one line of at most 100 characters.") ); ensure!((1..=80).contains(&classes.len()), bad("Provide between 1 and 80 classes.")); let mut seen = HashSet::new(); let cls: Vec<String> = classes .iter() .map(|raw| { let c = raw.trim(); ensure!( !c.is_empty() && c.chars().count() <= 64 && !c.contains([',', ':', '\n', '\r']), bad(format!("Invalid class name `{c}`.")) ); ensure!(seen.insert(c.to_lowercase()), bad(format!("Duplicate class `{c}`."))); Ok(c.into()) }) .collect::<ApiResult<_>>()?; Ok((t.into(), cls)) }; }
 
 impl MockBench {
-    pub fn create_label_job(&self, req: &CreateLabelJob, ctx: BenchCtx<'_>) -> ApiResult<LabelJob> {
-        let (name, classes) = validate_job(&req.name, &req.classes)?;
-        ensure!(
-            req.instructions.chars().count() <= 4000,
-            bad("Instructions must be at most 4000 characters.")
-        );
-        ensure!(
-            !req.path.as_deref().is_some_and(|p| p.trim().is_empty()),
-            bad("Folder path cannot be blank.")
-        );
-        self.with(ctx, |d, _, now| {
-            d.seq += 1;
-            let id = format!("lb_{:04x}", (hash(&name) ^ d.seq) & 0xFFFF);
-            let (imgs, counts, logs) =
-                seed_job_images(&id, classes.len(), 0, if req.path.is_some() { 12 } else { 0 }, 0);
-            let job = LabelJob {
-                id: id.clone(),
-                name,
-                classes,
-                instructions: req.instructions.trim().into(),
-                created: time::format(now),
-                status: LabelJobStatus::Idle,
-                counts,
-                run: None,
-                usage: LabelUsage::default(),
-                dataset_id: None,
-                last_export: None,
-            };
-            d.label_img_seq.insert(id.clone(), imgs.len() as u64);
-            d.label_images.insert(id.clone(), imgs);
-            d.label_logs.insert(id, logs);
-            d.jobs.insert(0, job.clone());
-            Ok(job)
-        })
-    }
+    crate::impl_fns! { pub fn create_label_job(&self, req: &CreateLabelJob, ctx: BenchCtx<'_>) -> ApiResult<LabelJob> => { let (name, classes) = validate_job(&req.name, &req.classes)?; ensure!( req.instructions.chars().count() <= 4000, bad("Instructions must be at most 4000 characters.") ); ensure!( !req.path.as_deref().is_some_and(|p| p.trim().is_empty()), bad("Folder path cannot be blank.") ); self.with(ctx, |d, _, now| { d.seq += 1; let id = format!("lb_{:04x}", (hash(&name) ^ d.seq) & 0xFFFF); let (imgs, counts, logs) = seed_job_images(&id, classes.len(), 0, if req.path.is_some() { 12 } else { 0 }, 0); let job = LabelJob { id: id.clone(), name, classes, instructions: req.instructions.trim().into(), created: time::format(now), status: LabelJobStatus::Idle, counts, run: None, usage: LabelUsage::default(), dataset_id: None, last_export: None, }; d.label_img_seq.insert(id.clone(), imgs.len() as u64); d.label_images.insert(id.clone(), imgs); d.label_logs.insert(id, logs); d.jobs.insert(0, job.clone()); Ok(job) }) }; }
 
     pub fn update_label_job(&self, id: &str, req: &UpdateLabelJob, ctx: BenchCtx<'_>) -> ApiResult<LabelJob> {
         self.with(ctx, |d, _, _| {
@@ -160,41 +99,7 @@ impl MockBench {
 
     crate::impl_fns! {
         pub fn delete_label_job(&self, id: &str, ctx: BenchCtx<'_>) -> ApiResult<()> => self.with(ctx, |d, _, _| { let idx = find_job_idx(&d.jobs, id)?; ensure!( !d.jobs[idx].status.is_active(), err("label_job_active", "Stop the active agent run first.") ); d.jobs.remove(idx); d.label_images.remove(id); d.label_img_seq.remove(id); d.label_logs.remove(id); Ok(()) });
-    }
-
-    pub fn import_label_images(
-        &self,
-        id: &str,
-        req: &ImportLabelImages,
-        ctx: BenchCtx<'_>,
-    ) -> ApiResult<LabelImagesAdded> {
-        let path = req.path.trim().trim_matches('"').trim_matches('\'');
-        ensure!(!path.is_empty(), bad("Folder path is required."));
-        self.with(ctx, |d, _, now| {
-            let classes = find_job(&d.jobs, id)?.classes.len().max(1) as u32;
-            let imgs = d.label_images.entry(id.into()).or_default();
-            let seq = d.label_img_seq.entry(id.into()).or_insert_with(|| imgs.len() as u64);
-            let added: Vec<LabelImage> = (0..8u64)
-                .map(|_| {
-                    *seq += 1;
-                    let n = *seq;
-                    let im = new_label_image(format!("li_{n:04}"), format!("import_{n:04}.jpg"));
-                    imgs.push(MockLabelImage {
-                        image: im.clone(),
-                        seed: hash(&format!("{id}:{path}:{n}")),
-                        classes,
-                    });
-                    im
-                })
-                .collect();
-            sync_counts(d, id);
-            let job = find_job(&d.jobs, id)?.clone();
-            push_log(&mut d.label_logs, id, now, format!("added {} images from {path}", added.len()));
-            Ok(LabelImagesAdded { added, skipped: Vec::new(), job })
-        })
-    }
-
-    crate::impl_fns! {
+        pub fn import_label_images(&self, id: &str, req: &ImportLabelImages, ctx: BenchCtx<'_>,) -> ApiResult<LabelImagesAdded> => { let path = req.path.trim().trim_matches('"').trim_matches('\''); ensure!(!path.is_empty(), bad("Folder path is required.")); self.with(ctx, |d, _, now| { let classes = find_job(&d.jobs, id)?.classes.len().max(1) as u32; let imgs = d.label_images.entry(id.into()).or_default(); let seq = d.label_img_seq.entry(id.into()).or_insert_with(|| imgs.len() as u64); let added: Vec<LabelImage> = (0..8u64) .map(|_| { *seq += 1; let n = *seq; let im = new_label_image(format!("li_{n:04}"), format!("import_{n:04}.jpg")); imgs.push(MockLabelImage { image: im.clone(), seed: hash(&format!("{id}:{path}:{n}")), classes, }); im }) .collect(); sync_counts(d, id); let job = find_job(&d.jobs, id)?.clone(); push_log(&mut d.label_logs, id, now, format!("added {} images from {path}", added.len())); Ok(LabelImagesAdded { added, skipped: Vec::new(), job }) }) };
         pub fn label_images(&self, id: &str, offset: u32, limit: u32, ctx: BenchCtx<'_>,) -> ApiResult<LabelImagePage> => self.with(ctx, |d, _, _| { let _ = find_job(&d.jobs, id)?; let imgs = d.label_images.get(id).map(Vec::as_slice).unwrap_or(&[]); let lim = if limit == 0 { 100 } else { limit.min(1000) } as usize; let images = imgs.iter().skip(offset as usize).take(lim).map(|m| m.image.clone()).collect(); Ok(LabelImagePage { total: imgs.len() as u64, images }) });
         pub fn label_image_pixels(&self, job_id: &str, image_id: &str, thumb: Option<u32>, ctx: BenchCtx<'_>,) -> ApiResult<ImageData> => { let src = self.with(ctx, |d, _, _| { let _ = find_job(&d.jobs, job_id)?; d.label_images .get(job_id) .and_then(|imgs| imgs.iter().find(|m| m.image.id == image_id)) .cloned() .ok_or_else(|| no_image(image_id)) })?; let (w, h, _) = thumb_size(src.image.width, src.image.height, thumb); Ok(ImageData::Rgba { width: w, height: h, pixels: src.scene().render(w, h) }) };
     }
@@ -420,18 +325,4 @@ impl MockBench {
     }
 }
 
-pub(super) fn seed_default_label_data(
-    jobs: &mut [LabelJob],
-) -> (HashMap<String, Vec<MockLabelImage>>, HashMap<String, Vec<LogLine>>) {
-    let (mut images_map, mut logs_map) = (HashMap::new(), HashMap::new());
-    for job in jobs.iter_mut() {
-        let labeled = job.counts.labeled;
-        let pending = job.counts.pending.saturating_sub(2);
-        let (imgs, counts, logs) =
-            seed_job_images(&job.id, job.classes.len(), labeled, pending, job.counts.pending - pending);
-        job.counts = counts;
-        images_map.insert(job.id.clone(), imgs);
-        logs_map.insert(job.id.clone(), logs);
-    }
-    (images_map, logs_map)
-}
+crate::impl_fns! { pub(super) fn seed_default_label_data(jobs: &mut [LabelJob],) -> (HashMap<String, Vec<MockLabelImage>>, HashMap<String, Vec<LogLine>>) => { let (mut images_map, mut logs_map) = (HashMap::new(), HashMap::new()); for job in jobs.iter_mut() { let labeled = job.counts.labeled; let pending = job.counts.pending.saturating_sub(2); let (imgs, counts, logs) = seed_job_images(&job.id, job.classes.len(), labeled, pending, job.counts.pending - pending); job.counts = counts; images_map.insert(job.id.clone(), imgs); logs_map.insert(job.id.clone(), logs); } (images_map, logs_map) }; }
