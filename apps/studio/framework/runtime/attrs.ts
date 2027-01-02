@@ -18,6 +18,7 @@ function setters(el: Element): Set<string> {
   return set;
 }
 
+/** Sets an attribute as Svelte does: `null`/`undefined` remove it; a non-string with a DOM setter is a property. */
 export function setAttribute(el: Element, name: string, value: unknown): void {
   if (value == null) { if (isXlink(name)) el.removeAttributeNS(XLINK_NS, name.slice(6)); else el.removeAttribute(name); }
   else if (typeof value !== 'string' && setters(el).has(name)) (el as any)[name] = value;
@@ -35,7 +36,9 @@ export const prop = (el: Element, name: string, fn: () => unknown) => renderEffe
   const v = fn(); if (v !== prev) { if (name === 'value') setValue(el, v); else if (name === 'checked') setChecked(el, v); else (el as any)[name] = v; } return v;
 }, UNSET);
 
+/** `class` values as Svelte 5 takes them: strings, numbers, arrays, and clsx-style objects. */
 export type ClassValue = string | number | bigint | boolean | null | undefined | ClassValue[] | Record<string, unknown>;
+/** Joins class values (clsx). */
 export function clsx(value: ClassValue): string {
   if (typeof value !== 'object' || value === null) return value == null || typeof value === 'boolean' ? '' : String(value);
   let out = '';
@@ -45,6 +48,7 @@ export function clsx(value: ClassValue): string {
 }
 
 const WS = ' \t\n\r\f\u00a0\u000b\ufeff';
+/** Svelte's `to_class`: base value + scope class + directive additions/removals. */
 export function toClass(value: unknown, scope: string | undefined, directives?: Record<string, unknown>): string | null {
   let c = value == null ? '' : '' + value;
   if (scope) c = c ? `${c} ${scope}` : scope;
@@ -73,6 +77,7 @@ function classUpdater(el: Element, scope: string | undefined) {
 export const className = (el: Element, fn: () => unknown, scope?: string, dirs?: () => Record<string, unknown>) => { const apply = classUpdater(el, scope); renderEffect(() => apply(fn(), dirs?.())); };
 export const toggleClass = (el: Element, name: string, fn: () => unknown) => renderEffect<unknown>((prev) => { const on = !!fn(); if (on !== prev) el.classList.toggle(name, on); return on; }, UNSET);
 
+/** `style` as a string (`cssText`) or an object of properties (`{ color: 'red', '--x': '2px' }`). */
 export type StyleValue = string | null | undefined | false | Record<string, string | number | null | undefined | false>;
 type Styles = Record<string, unknown>;
 type StyleCached = HTMLElement & { $$style?: unknown };
@@ -116,6 +121,7 @@ function updateStyles(el: HTMLElement, prev?: Styles, next?: Styles, prevImp?: S
   if (nextImp) for (const k in nextImp) if (hasStyleValue(nextImp[k]) && (!hasStyleValue(prevImp?.[k]) || prevImp![k] !== nextImp[k])) s.setProperty(k, String(nextImp[k]), 'important');
   if (!hasImp) dropPrev();
 }
+/** Svelte's `set_style`: writes `cssText` on first apply or base change, `setProperty` for directive updates. */
 export function setStyle(el: Element, value: unknown, prev: Styles | undefined, next: Styles | undefined, prevImportant?: Styles, nextImportant?: Styles): void {
   const e = el as StyleCached;
   if (!('$$style' in e) || e.$$style !== value) { const text = toStyle(value, next, nextImportant); if (text == null) el.removeAttribute('style'); else e.style.cssText = text; e.$$style = value; return; }
@@ -144,6 +150,7 @@ function normalizePropKey(el: Element, key: string): string {
 }
 const clearDelegated = (el: Element, type: string, handler: unknown) => { if (handler !== undefined && (el as unknown as Record<string, unknown>)['$$' + type] === handler) setDelegated(el, type, undefined); };
 
+/** Internal: reactively applies `{...props}` to `el`, preserving scope class and `class:`/`style:` directives. */
 export function spread(el: Element, props: object | (() => object), scope?: string, dirs?: () => Record<string, unknown> | undefined, styleDirs?: () => Record<string, unknown>, styleImportant?: () => Record<string, unknown>): void {
   const applyClass = classUpdater(el, scope), applyStyle = styleUpdater(el);
   let hasClass = false, hadDirs = false, prev: Record<string, unknown> = {};
@@ -189,9 +196,12 @@ export function spread(el: Element, props: object | (() => object), scope?: stri
   });
 }
 
+/** Something `bind:` can read and write: a signal, a `bindable` prop, or `field(obj, key)`. */
 export interface Bindable<T> { get(): T; set(v: T): void }
+/** A ref: a callback or a signal-like object set to the element (and cleared to `undefined` on teardown). */
 export type Ref<T> = ((el: T) => void) | { set(v: T | undefined): void; peek?(): unknown } | null | undefined;
 export function ref<T>(el: T, r: Ref<T>): void { if (typeof r === 'function') r(el); else if (r != null) { r.set(el); onCleanup(() => { if (r.peek === undefined || r.peek() === el) r.set(undefined); }); } }
+/** A Svelte action: `(node, param) => { update?(param), destroy?() }`. */
 export type Action<E extends Element = HTMLElement, P = undefined> = (node: E, param: P) => void | ActionReturn<P>;
 export interface ActionReturn<P = undefined> { update?: (param: P) => void; destroy?: () => void }
 // eslint-disable-next-line no-self-compare

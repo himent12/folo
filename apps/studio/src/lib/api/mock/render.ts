@@ -14,6 +14,7 @@ const fillStops = (ctx: Ctx2D, g: CanvasGradient, stops: [number, string][], x: 
 const shadow = (ctx: Ctx2D, color: string, blur: number, ox = 0, oy = 0) => { ctx.shadowColor = color; ctx.shadowBlur = blur; ctx.shadowOffsetX = ox; ctx.shadowOffsetY = oy; };
 const vignette = (ctx: Ctx2D, W: number, H: number, k: number) => fillStops(ctx, ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.35, W / 2, H / 2, Math.max(W, H) * 0.75), [[0, 'rgba(0,0,0,0)'], [1, `rgba(0,0,0,${k})`]], 0, 0, W, H);
 
+/** Renders a mock dataset image to a JPEG blob; `maxSide` downsizes (thumbnails). */
 export async function renderImage(spec: MockDatasetSpec, img: DatasetImage, index: number, maxSide?: number): Promise<Blob> {
   const scale = maxSide ? Math.min(1, maxSide / Math.max(img.width, img.height)) : 1;
   const { canvas, ctx } = makeCanvas(Math.max(1, Math.round(img.width * scale)), Math.max(1, Math.round(img.height * scale)));

@@ -6,6 +6,7 @@ import { applyById, LiveBase } from './live';
 import type { Bench, BenchEntry, BenchLoop } from './types';
 
 export { applyById };
+/** Coalescing delay (ms) before resyncing lists after a `bench` event or stream open/drop. */
 export const RESYNC_MS = 150;
 const byCreatedDesc = (a: BenchLoop, b: BenchLoop) => b.created.localeCompare(a.created) || b.id.localeCompare(a.id);
 

@@ -2,11 +2,16 @@
 import { signal } from 'fw';
 import type { AccessAnswer } from './handshake';
 
+/** What a request or stream reports about server reachability. */
 export interface Reachability { ok(): void; failed(): void; }
+/** Health probe of the server in use: resolves on any HTTP answer, rejects only when nothing answered. */
 export type Probe = (signal: AbortSignal, answered: () => void) => Promise<unknown>;
+/** Hook for requests/streams to report 401/403 refusals against the check generation active at send time. */
 export interface AccessWatch { readonly checks: number; refused(seen: number): void; }
+/** Token check bound to the server in use (`accessCheck`). */
 export type Check = (signal: AbortSignal) => Promise<AccessAnswer>;
 
+/** Backoff delays (ms) between probes while offline, refused, or connecting. */
 export const PROBE_DELAYS = [2000, 3000, 5000], PROBE_TIMEOUT = 2500;
 /** Returns the probe backoff delay (ms) for 0-based `attempt`. */
 export const probeDelay = (attempt: number) => PROBE_DELAYS[Math.min(attempt, PROBE_DELAYS.length - 1)]!;

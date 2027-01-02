@@ -43,6 +43,7 @@ const isImageReviewed = (im: LabelImage): boolean => Boolean(im.reviewed && im.s
 const PREVIEW_DEBOUNCE_MS = 160;
 const TERMINAL_STATUS = new Set<Run['status']>(['completed', 'failed', 'stopped']);
 
+/** Creates the reactive controller owning all 4 steps of `#/datasets/label/video` with strict resource and epoch isolation. */
 export function createVideoActiveLearningState() {
   let alive = true, workflowGen = 0, scanGen = 0, clipSeq = 0, clipResetSeq = 0, uploadSeq = 0;
   let runLaunchSeq = 0, stopSeq = 0, exportSeq = 0, lastJobKey = '', lastPreviewStaticKey = '';

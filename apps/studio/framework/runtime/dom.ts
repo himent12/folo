@@ -3,6 +3,7 @@ import { createRoot, dropSourcesThrough, getOwner, isReader, memo, reader, rende
 import { delegateRoot } from './events';
 
 const UNSET = {};
+/** Internal: a lazily-parsed cloner for a hoisted static HTML/SVG template. */
 export function template(html: string, svg?: 1): () => Node {
   let node: Node | undefined;
   return () => {
@@ -43,6 +44,7 @@ function removeNode(node: Node, owned?: Set<Node>): void {
 }
 
 type Current = unknown;
+/** Internal: renders `value` into `parent` before `marker` (`null`: end, `undefined`: sole content). */
 export function insert(parent: Node, value: unknown, marker?: Node | null, initial?: Current): void {
   if (marker !== undefined && initial === undefined) initial = [];
   if (typeof value !== 'function') return void insertExpression(parent, value, initial, marker);
@@ -215,6 +217,7 @@ function lis(arr: Int32Array): number[] {
   return out;
 }
 
+/** Renders `code()` at the end of `container` with delegated events (port of Svelte's `mount`) and returns an unmount function. */
 export function render(code: () => JSX.Element, container: Element | DocumentFragment): () => void {
   const undo = delegateRoot(container), start = container.appendChild(document.createTextNode('')), end = container.appendChild(document.createTextNode(''));
   const removeNodes = () => { for (let n: Node | null = start; n !== null; ) { const next: Node | null = n === end ? null : n.nextSibling; clearLeaves(n); n.parentNode?.removeChild(n); n = next; } };

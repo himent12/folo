@@ -15,6 +15,7 @@ export const VIDEO_PROVENANCE_FEATURE = 'label_provenance';
 export const VIDEO_SPLITS_FEATURE = 'label_video_splits';
 export const VIDEO_RANDOM_HOLDOUT_GUARD_FEATURE = 'label_random_holdout_guard';
 export const RESERVED_TEST_WARN_RE = /^\d+ reserved untouched test frame(?:\(s\)|s)? (?:is|are) still unreviewed\b/;
+/** Non-empty sentinel value for "None / placeholder" `<Select>` options so HTML `<option>` never falls back to label text. */
 export const NONE_OPTION = '__none__';
 
 export type VideoFeatureState = 'confirmed' | 'unsupported' | 'pending';
@@ -56,10 +57,12 @@ export function consumePendingVideoHandoff(): PendingVideoHandoff | null {
 export const clearPendingVideoHandoff = () => { pendingHandoff = null; };
 
 const featureList = (system: SystemInfo | undefined, hubFeatures: readonly string[] | null) => (system ? (system.features ?? []) : hubFeatures);
+/** Returns true iff the server positively advertises `feature`. */
 export const hasVideoFeature = (system: SystemInfo | undefined, hubFeatures: readonly string[] | null, feature: string): boolean => {
   const list = featureList(system, hubFeatures);
   return Array.isArray(list) && list.includes(feature);
 };
+/** Positively confirms `label_provenance` and `label_video_splits` (`'pending'` while unknown, `'unsupported'` if absent). */
 export function videoFeatureState(system: SystemInfo | undefined, hubFeatures: readonly string[] | null): VideoFeatureState {
   const list = featureList(system, hubFeatures);
   return list === null ? 'pending' : list.includes(VIDEO_PROVENANCE_FEATURE) && list.includes(VIDEO_SPLITS_FEATURE) ? 'confirmed' : 'unsupported';
@@ -92,22 +95,26 @@ export const SPLIT_ROLE_LABEL: Record<EvalSplitRole | 'mixed', string> = {
 };
 
 const pad2 = (n: number) => String(n).padStart(2, '0');
+/** Formats milliseconds as `mm:ss.s` (or `h:mm:ss.s` when >= 1 hour). */
 export function formatTimestampMs(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) return '00:00.0';
   const tenths = Math.round(ms / 100), totalSec = Math.floor(tenths / 10);
   const h = Math.floor(totalSec / 3600), m = Math.floor((totalSec % 3600) / 60), s = `${pad2(totalSec % 60)}.${tenths % 10}`;
   return h > 0 ? `${h}:${pad2(m)}:${s}` : `${pad2(m)}:${s}`;
 }
+/** Formats clip duration milliseconds concisely as `m:ss` or `h:mm:ss`. */
 export function formatClipDuration(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) return '0:00';
   const totalSec = Math.round(ms / 1000), h = Math.floor(totalSec / 3600), m = Math.floor((totalSec % 3600) / 60), s = pad2(totalSec % 60);
   return h > 0 ? `${h}:${pad2(m)}:${s}` : `${m}:${s}`;
 }
+/** Formats a signed metric delta in percentage points (`+4.2 pp`, `-1.5 pp`). */
 export function formatSignedPp(delta: number | null | undefined): string {
   if (delta == null || !Number.isFinite(delta)) return '—';
   const pp = delta * 100, fixed = Math.abs(pp) < 0.05 ? '0.0' : pp.toFixed(1);
   return pp > 0.049 ? `+${fixed} pp` : `${fixed} pp`;
 }
+/** Derives a clean default job or dataset name from the first clip name. */
 export const suggestVideoJobName = (clipName: string | undefined): string =>
   `${(clipName ?? 'video').replace(/\.[^.]+$/, '').replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48) || 'video'}-review`;
 
@@ -177,6 +184,7 @@ export const classesMatchExactOrder = (a: readonly string[], b: readonly string[
 export const formatClassListPreview = (classes: readonly string[], max = 6): string =>
   classes.length > max ? `[${classes.slice(0, max).join(', ')}, +${classes.length - max} more]` : `[${classes.join(', ')}]`;
 
+/** Creates 3 independent synthetic fixed-camera court clips (auto split into train / val / untouched test). */
 export function createDemoThreeClips(): SyntheticVideoSource[] {
   const player = (id: number, x0: number, y0: number, vx: number, vy: number, dropRangesMs?: [number, number][]) =>
     ({ id, class: 0, name: 'player', x0, y0, vx, vy, width: 28, height: 48, ...(dropRangesMs ? { dropRangesMs } : {}) });
@@ -186,5 +194,6 @@ export function createDemoThreeClips(): SyntheticVideoSource[] {
     createSyntheticVideoSource({ clip: 'court-demo-test.mp4', durationMs: 10_000, fps: 6, subjects: [player(20, 130, 180, 30, 2)] }),
   ];
 }
+/** Creates a 30-minute repeated-loop synthetic stress source for verifying bounded sampling and dedup. */
 export const createDemoLoopedStressClip = (): SyntheticVideoSource =>
   createLoopedStressSource({ clip: 'court-loop-30min-demo.webm', loopDurationMs: 30_000, totalDurationMs: 1_800_000, fps: 6 });

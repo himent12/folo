@@ -5,6 +5,7 @@ import { describeEffectiveMismatch, effectiveSettingsMatch } from './effective';
 import type { SelectionReason } from './signals';
 
 export { describeEffectiveMismatch, effectiveSettingsMatch };
+/** Default maximum hard-frame review queue size. */
 export const DEFAULT_REVIEW_BUDGET = 50;
 
 export interface CandidateFrame {
@@ -12,7 +13,9 @@ export interface CandidateFrame {
   lumaGrid?: Uint8Array; contentKey?: string; boxes: ScoredBox[]; reasons: SelectionReason[]; detail: string;
   uncertaintyScore: number; disappearanceScore: number; disagreementScore: number; priorityScore: number; splitHint: Split; representative?: boolean;
 }
+/** Near-duplicate thresholds (defaults: `minDhashDistance = 6`, `useLocalLumaCheck = true`, `lumaCellDiffThresh = 10`, `lumaMaxDiffCells = 6`). */
 export interface NearDuplicateOptions { minDhashDistance?: number; useLocalLumaCheck?: boolean; lumaCellDiffThresh?: number; lumaMaxDiffCells?: number; }
+/** Review selection options (defaults: `budget = 50`, `valBudgetFraction = 0.2` clamped to `0..=0.5`, `minTemporalGapMs = 0`, `guardGapSec = 15`, `diversifyReasons = true`). */
 export interface ReviewSelectionOptions extends NearDuplicateOptions { budget?: number; valBudgetFraction?: number; minTemporalGapMs?: number; guardGapSec?: number; diversifyReasons?: boolean; }
 export interface ReviewSelectionResult { selected: CandidateFrame[]; representativeTest: CandidateFrame[]; droppedDuplicates: number; droppedGuardGap: number; reasonCounts: Record<SelectionReason, number>; warnings: string[]; }
 interface EvalMetrics { map50: number; map50_95: number; precision: number; recall: number; }

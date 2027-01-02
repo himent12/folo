@@ -5,6 +5,7 @@ import { badBody, r3 } from './util';
 
 export interface SplitCandidateImage { id: string; file: string; status: LabelImageStatus; reviewed?: boolean; provenance?: LabelImageProvenance | null; contentKey: string; dhash: bigint | null; lumaGrid: Uint8Array | null; }
 export interface PlannedMockSplit<T extends SplitCandidateImage> { train: T[]; val: T[]; test: T[]; unmatchedValClips: string[]; unmatchedTestClips: string[]; unreviewedReservedTest: string[]; discardedReservedTest: string[]; summary: LabelSplitSummary; }
+/** File sample used in both split preview warnings and dataset export errors. */
 export const holdoutSample = (files: readonly string[]): string => files.slice(0, 3).join(', ') + (files.length > 3 ? ` (+${files.length - 3} more)` : '');
 
 const cmpAscii = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
@@ -125,6 +126,7 @@ function minCrossSplit<T>(train: readonly T[], val: readonly T[], test: readonly
   return best;
 }
 
+/** Evaluates a labeling job's images under `LabelDatasetRequest` rules without mutating job state. */
 export function planMockLabelSplit<T extends SplitCandidateImage>(images: readonly T[], body: LabelDatasetRequest): PlannedMockSplit<T> {
   const valFraction = body.val_fraction ?? 0.2, strategy: LabelSplitStrategy = body.split_strategy ?? 'random';
   if (!Number.isFinite(valFraction) || valFraction < 0 || valFraction > 0.5) throw badBody('field `val_fraction`: between 0 and 0.5');

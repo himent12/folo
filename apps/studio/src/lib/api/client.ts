@@ -34,9 +34,11 @@ export const LABEL_EVENTS: readonly (keyof LabelEventMap)[] = ['job', 'image', '
 export const BENCH_EVENTS: readonly (keyof BenchEventMap)[] = ['bench', 'entry', 'loop', 'removed'];
 export const WORLD_EVENTS: readonly (keyof WorldEventMap)[] = ['status', 'step', 'epoch', 'sample', 'log', 'cloud'];
 export const RL_EVENTS: readonly (keyof RlEventMap)[] = ['status', 'phase', 'iteration', 'env_eval', 'done', 'failed', 'stopped'];
+/** Silence timeout (ms) before an unresponsive stream is aborted and reopened (3 × 15 s keep-alive). */
 export const STREAM_SILENCE_MS = 45_000;
 
 export interface Backoff { delay(attempt: number): number; }
+/** Default exponential backoff: 1 s, 2 s, 4 s, 8 s, capped at 15 s. */
 export const defaultBackoff: Backoff = { delay: (attempt) => Math.min(15_000, 1000 * 2 ** attempt) };
 export interface StreamWatch { reach?: Reachability; access?: AccessWatch; onRecover?: (fn: () => void) => () => void; }
 

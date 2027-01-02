@@ -17,6 +17,7 @@ const DEFAULT_BATCH: Record<LabelAgentId, number> = { claude: 4, codex: 8, antig
 const QUALITY: Record<string, number> = { sonnet: 0.86, haiku: 0.74, opus: 0.92, 'gemini-4-neon': 0.91, 'gemini-4-hydrogen': 0.88, 'gemini-4-carbon': 0.84, 'gemini-4-argon': 0.8, 'gemini-3.8-flash': 0.78 };
 const inRange = (v: number | null | undefined, max: number) => v == null || (Number.isInteger(v) && v >= 1 && v <= max);
 
+/** Validates agent id, model syntax, availability, and effort resolution across labeling and benchmarks. */
 export function resolveAvailableAgent(agents: readonly LabelAgent[], agentId: string, rawModel: string | null | undefined, explicitEffort: LabelEffort | null | undefined, beforeAvail?: (model: string | null) => void, beforeModel?: () => void): { agent: LabelAgentId; model: string | null; effort: LabelEffort } {
   if (agentId !== 'claude' && agentId !== 'codex' && agentId !== 'antigravity') throw new ApiError(422, 'invalid_body', `field \`agent\`: unknown variant \`${String(agentId)}\`, expected \`claude\`, \`codex\` or \`antigravity\``);
   beforeModel?.();

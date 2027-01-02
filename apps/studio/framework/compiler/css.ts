@@ -126,4 +126,5 @@ class Scoper {
     }
   }
 }
+/** Scopes a component's CSS (`css\`\``) with `hash` as Svelte 5 would. */
 export function scopeCss(css: string, hash: string): string { const root = postcss.parse(css); new Scoper(hash).run(root); return root.toString(); }

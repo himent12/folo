@@ -381,6 +381,7 @@ function apply(s: MagicString, start: number, end: number, chunks: Chunk[]): voi
   for (const ch of chunks) { if (typeof ch === 'string') { buf += ch; continue; } if (ch.s < pos) throw new CompileError('internal: out-of-order chunk'); flush(ch.s); pos = ch.e; }
   flush(end);
 }
+/** Compiles the JSX and `css` tags of a `.tsx` module. */
 export function transformJsx(code: string, id: string, options: JsxOptions = {}): JsxResult {
   const runtime = options.runtime ?? 'fw/internal', parsed = parseSync(id, code, { sourceType: 'module', lang: 'tsx' } as any);
   if (parsed.errors.length) throw new CompileError(`${id}: ${(parsed.errors[0] as any).message}`);

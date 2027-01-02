@@ -14,6 +14,7 @@ export interface FoloTrackOptions extends Partial<FoloTrackConfig> { classes?: s
 export interface FoloTrackInputBox { class: number; name?: string; score: number; x1: number; y1: number; x2: number; y2: number }
 export interface FoloTrackedBox extends Omit<FoloTrackInputBox, 'name'> { track_id: number; age: number; hits: number; state: 'tracked'; name: string }
 export interface FoloTrackerInfo { frameId: number; activeTracks: number; lostTracks: number; config: FoloTrackConfig }
+/** Packages from before `skipFrames` lack it. */
 export interface Tracker { update(boxes: readonly FoloTrackInputBox[]): FoloTrackedBox[]; skipFrames?(frames: number): void; reset(): void; config(): FoloTrackConfig; info(): FoloTrackerInfo; free(): void }
 export interface FoloTrackerConstructor { new (options?: FoloTrackOptions): Tracker; prototype?: Partial<Pick<Tracker, 'skipFrames'>> }
 export interface Detector {

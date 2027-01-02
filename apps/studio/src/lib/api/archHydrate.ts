@@ -5,6 +5,7 @@ import { abortError, raceAbort, runPool } from './share';
 import { archFromCli, isFolo2Arch, supportsFolo2 } from '$lib/arch';
 
 const MAX_ARCH_HYDRATE = 24, ARCH_HYDRATE_CONCURRENCY = 6, ARCH_PROBE_TIMEOUT_MS = 2500;
+/** Maximum time list/detail hydration waits for in-flight arch probes before returning best-known archs. */
 export const ARCH_HYDRATE_DEADLINE_MS = 1500;
 const isTerminalProbeError = (err: unknown) => err instanceof ApiError && ((err.status >= 400 && err.status < 500) || err.status === 501);
 

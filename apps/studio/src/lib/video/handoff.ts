@@ -11,9 +11,11 @@ export interface UploadFrameOptions extends UploadModelInfo { fileName?: string;
 export interface PreparedFrameUpload { file: File; meta: UploadImageMeta; }
 export interface UploadVideoSelectionOptions extends UploadModelInfo { existingJobId?: string; jobName?: string; classes?: readonly string[]; instructions?: string; selectedFrames: readonly SelectedVideoFrame[]; representativeFrames?: readonly SelectedVideoFrame[]; allowSkippedTest?: boolean; onProgress?: (p: UploadProgress) => void; signal?: AbortSignal; }
 export interface UploadVideoSelectionResult { job: LabelJob; added: LabelImagesAdded; uploadedFiles: string[]; skippedTestFrames: SkippedImage[]; testUploadConflict: string | null; warnings: string[]; }
+/** Thrown when reserved `test` holdout frames are skipped during ingest (e.g. byte collision with an existing job image). */
 export class ReservedTestUploadConflictError extends Error {
   constructor(message: string, readonly skippedTestFrames: readonly SkippedImage[], readonly added: LabelImagesAdded, readonly job: LabelJob) { super(message); this.name = 'ReservedTestUploadConflictError'; }
 }
+/** Thrown when `reviewed_only` export is attempted while reserved `test` holdout frames remain unreviewed in the job. */
 export class UnreviewedTestHoldoutError extends Error {
   constructor(message: string, readonly unreviewedTestImages: readonly LabelImage[], readonly jobId: string) { super(message); this.name = 'UnreviewedTestHoldoutError'; }
 }
@@ -29,9 +31,11 @@ const TERMINAL_RUN_STATUSES = new Set<Run['status']>(['completed', 'failed', 'st
 const isSelectedFrame = (v: SelectedVideoFrame | CandidateFrame): v is SelectedVideoFrame => 'candidate' in v && 'blob' in v;
 const checkAbort = (s: AbortSignal | undefined, msg: string) => { if (s?.aborted) throw new DOMException(msg, 'AbortError'); };
 
+/** Formats the conflict explanation shown when reserved test frames are skipped during upload. */
 export function reservedTestConflictMessage(skipped: readonly SkippedImage[], prefix = 'Reserved test holdout conflict'): string {
   return `${prefix}: ${skipped.length} reserved test ${skipped.length === 1 ? 'frame was' : 'frames were'} skipped on ingest (${skipped.map((s) => `${s.file} (${s.reason})`).join('; ')}). Existing labels were not modified; use a separate job or remove duplicate non-test frames before exporting.`;
 }
+/** Streams pages of a labeling job's images to `onPage`, returning `false` if `shouldContinue` becomes false. */
 export async function forEachLabelImagePage(api: Pick<Api, 'labelImages'>, jobId: string, onPage: (images: readonly LabelImage[]) => void, opts: { query?: Omit<LabelImagesQuery, 'offset' | 'limit'>; signal?: AbortSignal; shouldContinue?: () => boolean } = {}): Promise<boolean> {
   for (let offset = 0; ;) {
     const page = await api.labelImages(jobId, { ...opts.query, offset, limit: 1000 }, opts.signal);
@@ -41,6 +45,7 @@ export async function forEachLabelImagePage(api: Pick<Api, 'labelImages'>, jobId
   }
   return true;
 }
+/** Maps a selected video frame (or `CandidateFrame` + `blob`) into a `File` + PR #1236 `UploadImageMeta` pair. */
 export function toUploadMeta(frame: SelectedVideoFrame | CandidateFrame, opts?: UploadFrameOptions): PreparedFrameUpload {
   const candidate = isSelectedFrame(frame) ? frame.candidate : frame, blob = opts?.blob ?? (isSelectedFrame(frame) ? frame.blob : undefined);
   if (!blob) throw new Error(`toUploadMeta requires a Blob for frame "${candidate.id}".`);
@@ -75,11 +80,13 @@ function planFrameUploads(selectedFrames: readonly SelectedVideoFrame[], represe
   for (const f of selectedFrames) if (f.candidate.splitHint !== 'test') push(f, false);
   return ordered;
 }
+/** Recovers the unsent tail in upload order and surfaces skipped holdouts from acknowledged chunks. */
 export function partitionIncompleteUpload(selectedFrames: readonly SelectedVideoFrame[], representativeFrames: readonly SelectedVideoFrame[], unsent: number, skipped: readonly SkippedImage[]) {
   const ordered = planFrameUploads(selectedFrames, representativeFrames), splitAt = ordered.length - Math.max(0, Math.min(ordered.length, Math.floor(unsent)));
   const sentReservedNames = new Set(ordered.slice(0, splitAt).filter((x) => x.isReservedTest).map((x) => x.fileName)), tail = ordered.slice(splitAt);
   return { remainingRepresentativeFrames: tail.filter((x) => x.isReservedTest).map((x) => x.frame), remainingSelectedFrames: tail.filter((x) => !x.isReservedTest).map((x) => x.frame), skippedTestFrames: skipped.filter((s) => sentReservedNames.has(s.file)) };
 }
+/** Creates (or appends to) a labeling job, uploading reserved `test` holdout frames first so SHA-256 dedup cannot evict them. */
 export async function uploadVideoSelectionToJob(api: Pick<Api, 'createLabelJob' | 'addLabelImages'>, opts: UploadVideoSelectionOptions): Promise<UploadVideoSelectionResult> {
   checkAbort(opts.signal, 'Upload aborted.');
   let jobId = opts.existingJobId?.trim();
@@ -106,6 +113,7 @@ export async function uploadVideoSelectionToJob(api: Pick<Api, 'createLabelJob' 
   }
   return { job: added.job, added, uploadedFiles: files.map((f) => f.name), skippedTestFrames, testUploadConflict, warnings };
 }
+/** Builds a `LabelDatasetRequest` with safe temporal-block anti-leakage defaults. */
 export function buildVideoDatasetRequest(opts?: VideoDatasetRequestOptions): LabelDatasetRequest {
   const splitStrategy = opts?.splitStrategy ?? 'temporal_blocks';
   return {
@@ -118,6 +126,7 @@ export function buildVideoDatasetRequest(opts?: VideoDatasetRequestOptions): Lab
     ...(opts?.refuseDiscardingTestHoldout ? { refuse_discarding_test_holdout: true } : {}),
   };
 }
+/** Previews a labeling job split, guards unreviewed reserved `test` frames & empty train sets, and exports the reviewed dataset. */
 export async function exportReviewedVideoDataset(api: Pick<Api, 'previewLabelDataset' | 'createLabelDataset' | 'labelImages'>, jobId: string, req: LabelDatasetRequest = buildVideoDatasetRequest(), signal?: AbortSignal): Promise<ExportReviewedDatasetResult> {
   if (req.reviewed_only && (req.split_strategy ?? 'random') === 'temporal_blocks') {
     const testClips = new Set((req.test_clips ?? []).map((s) => s.trim()).filter(Boolean)), valClips = new Set((req.val_clips ?? []).map((s) => s.trim()).filter(Boolean)), unreviewedTest: LabelImage[] = [];
@@ -137,6 +146,7 @@ export async function exportReviewedVideoDataset(api: Pick<Api, 'previewLabelDat
   checkAbort(signal, 'Export aborted.');
   return { preview, dataset: await api.createLabelDataset(jobId, req, signal) };
 }
+/** Builds a safe fine-tuning `TrainConfig` starting from a base model checkpoint (does NOT start training). */
 export function buildFineTuneTrainConfig(opts: FineTuneConfigOptions): TrainConfig {
   return {
     name: opts.name.trim(), dataset_id: opts.datasetId, arch: opts.baseModel.arch, epochs: Math.max(1, Math.floor(opts.epochs ?? 20)), batch: Math.max(1, Math.floor(opts.batch ?? 16)),
@@ -145,9 +155,11 @@ export function buildFineTuneTrainConfig(opts: FineTuneConfigOptions): TrainConf
     ...(opts.amp !== undefined ? { amp: opts.amp } : {}), ...(opts.head !== undefined ? { head: opts.head } : {}), ...(opts.compute !== undefined ? { compute: opts.compute } : {}),
   };
 }
+/** Launches a prepared fine-tuning run ONLY after explicit user confirmation (`confirmed === true`). */
 export const startConfirmedFineTune = (api: Pick<Api, 'createRun'>, config: TrainConfig, confirmed: boolean, opts?: CreateRunOptions): Promise<Run> =>
   confirmed === true ? api.createRun(config, opts) : Promise.reject(new Error('Fine-tuning requires explicit confirmation (`confirmed === true`) before launching a training run.'));
 
+/** Waits for a training run to reach a terminal state via SSE events + poll check, cleaning up on completion or abort. */
 export async function waitForTrainingRun(api: Pick<Api, 'run' | 'runEvents'>, runId: string, opts?: WaitForRunOptions): Promise<Run> {
   const signal = opts?.signal, abortedErr = () => new DOMException('Waiting for training run was aborted.', 'AbortError');
   if (signal?.aborted) throw abortedErr();
@@ -180,6 +192,7 @@ const toEvalSnapshot = (model: Model, dataset: Dataset, report: ValReport, split
   perClass: report.val.per_class.map((c) => ({ class: c.class, name: dataset.classes[c.class] ?? model.classes[c.class] ?? `class ${c.class}`, map50: c.map50, map50_95: c.map50_95, precision: c.precision, recall: c.recall })),
   ...(datasetRevision !== undefined ? { datasetRevision } : {}), ...(report.effective !== undefined ? { effective: report.effective } : {}), presetOrResolutionNote,
 });
+/** Evaluates before/after models on the same split with pinned `imgsz`/`conf`/`iou` and verifies identical `dataset_revision`. */
 export async function evaluateBeforeAfterModels(api: Pick<Api, 'dataset' | 'model' | 'valModel'>, opts: EvaluateBeforeAfterOptions): Promise<EvaluateBeforeAfterResult> {
   if (typeof api.valModel !== 'function') throw new Error('This API client does not support `/api/val` (`valModel`).');
   const [dataset, beforeModel, afterModel] = await Promise.all([api.dataset(opts.datasetId, opts.signal), api.model(opts.beforeModelId, opts.signal), api.model(opts.afterModelId, opts.signal)]);

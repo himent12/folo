@@ -2,11 +2,13 @@
 import { image, type MockDatasetSpec } from './datasets';
 import { renderImage } from './render';
 
+/** A deterministic image in a demo dataset, rendered at a bounded size. */
 export interface Thumbnail { spec: MockDatasetSpec; index: number; thumb: number }
 interface Job { request: Thumbnail; wanted: () => boolean; onDrop?: () => void; resolve: (r: Blob) => void; reject: (e: unknown) => void }
 const paint = ({ spec, index, thumb }: Thumbnail) => renderImage(spec, image(spec, index), index, thumb);
 const start = () => new Worker(new URL('./thumbnailWorker.ts', import.meta.url), { type: 'module' });
 
+/** Keep demo thumbnail painting off the UI thread and skip tiles that have scrolled away. */
 export class ThumbnailPool {
   #queue: Job[] = []; #idle: Worker[] = []; #busy = 0; #timer?: ReturnType<typeof setTimeout>; #disabled = false;
   constructor(

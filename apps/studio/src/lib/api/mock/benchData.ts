@@ -15,6 +15,7 @@ import type { ImgSource, MockLabeling } from './label';
 import { hash, rng } from './rng';
 import { agentCallUsage, clamp, DAY, hex, HOUR, matchDetections, mean, MIN, predictBoxes, r2, r4, SEC, seededOrder } from './util';
 
+/** [msPerPass, msPerImage, params] per architecture. */
 export const ARCH_BENCH: Record<string, [number, number, number]> = {
   'folo-n': [3, 2.35, 2_630_000], 'folo-s': [4.2, 4.1, 9_100_000], 'folo-m': [6.5, 7.8, 20_100_000], 'folo-l': [9, 11.9, 25_400_000], 'folo-x': [13, 18.6, 57_000_000],
   'folo2-n': [2.6, 1.95, 1_980_992], 'folo2-s': [3.6, 3.5, 7_179_024], 'folo2-m': [5.6, 6.6, 18_159_872], 'folo2-l': [8.4, 11.0, 25_059_616], 'folo2-x': [11.0, 15.8, 47_235_760],

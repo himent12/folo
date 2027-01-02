@@ -6,18 +6,21 @@ import { gChord, hasOpenPopover } from '$lib/shell/shortcuts';
 import { createRectCache, localPointer, type RectCache } from './rectCache';
 
 type PinAction = { kind: 'set'; px: number } | { kind: 'clear' } | { kind: 'none' };
+/** Value-equality comparators shared by chart computeds so unchanged polls never move scales. */
 export const samePair = (a: readonly number[], b: readonly number[]) => a[0] === b[0] && a[1] === b[1];
 export const sameNums = (a: readonly number[], b: readonly number[]) => a.length === b.length && a.every((v, i) => v === b[i]);
 export const sameMargin = (a: { top: number; right: number; bottom: number; left: number }, b: { top: number; right: number; bottom: number; left: number }) =>
   a.top === b.top && a.right === b.right && a.bottom === b.bottom && a.left === b.left;
 
 const hasEscapeBlocker = () => !!document.querySelector('dialog[open], [aria-expanded="true"][aria-haspopup], [role="menu"], #folo-tooltip[data-show]') || hasOpenPopover();
+/** Whether an Escape keydown should dismiss a chart's active readout/pin instead of deferring to an overlay or input. */
 export function canDismissChartOnEscape(e: KeyboardEvent, global = false): boolean {
   if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return false;
   return !(global && isTyping(e)) && !gChord.peek() && !hasEscapeBlocker();
 }
 
 export const SCRUB_SLOP = 6, TAP_HIT = 24;
+/** One touch gesture on the plot, from pointerdown to pointerup or pointercancel. */
 export class TouchGesture {
   private scrubbing = false;
   constructor(private readonly x0: number, private readonly y0: number, private readonly pinnedPx: number | null) {}
@@ -34,6 +37,7 @@ interface PlotPointerOptions {
   onPin: (px: number) => boolean; onMove: (px: number, py: number) => void; onLeave: () => void;
   onClick?: (e: PointerEvent) => void; onTouchUp?: (px: number, py: number, isPinned: boolean) => void; onBeforePointer?: () => void;
 }
+/** Shared pointer/touch-pin controller for SVG charts (LineChart, XYChart, Histogram). */
 export function usePlotPointer(o: PlotPointerOptions): {
   pinned: Signal<boolean>; svgEl: Signal<SVGSVGElement | undefined>; rectCache: RectCache;
   handlers: { onpointerenter: () => void; onpointerdown: (e: PointerEvent) => void; onpointerup: (e: PointerEvent) => void; onpointercancel: () => void; onpointermove: (e: PointerEvent) => void; onpointerleave: (e: PointerEvent) => void };
@@ -63,6 +67,7 @@ export function usePlotPointer(o: PlotPointerOptions): {
   };
 }
 
+/** Shared keyboard navigation (ArrowLeft/Right, Home/End, Escape) returning the next index, 'clear', or null. */
 export function stepCursorKey(e: KeyboardEvent, o: { count: number; current: number | null; first?: number; shiftStep: number; active: boolean }): number | 'clear' | null {
   if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) return null;
   if (e.key === 'Escape') return !o.active || !canDismissChartOnEscape(e) ? null : (e.preventDefault(), 'clear');
@@ -77,10 +82,13 @@ export function stepCursorKey(e: KeyboardEvent, o: { count: number; current: num
 
 export const KEY_HINT = '← → to inspect', TAP_HINT = 'Tap to pin a value';
 const TAP_HINT_KEY = 'folo.chart-tap-hint';
+/** True the first time `key` is claimed in this session; false afterwards or when storage is unavailable. */
 export function claimOnce(key: string, store: () => Storage = () => sessionStorage): boolean {
   try { const s = store(); if (s.getItem(key)) return false; s.setItem(key, '1'); return true; } catch { return false; }
 }
+/** The hint to show when not actively reading a value, or null. */
 export const chartHint = (o: { reading: boolean; keyFocus: boolean; tap: boolean }): string | null => o.reading ? null : o.keyFocus ? KEY_HINT : o.tap ? TAP_HINT : null;
+/** Shared reactive keyboard/touch hint state for interactive SVG charts (LineChart, XYChart). */
 export function useReadingHint(svgEl: Signal<SVGSVGElement | undefined>, enabled: () => boolean, reading: () => boolean) {
   const keyFocus = signal(false), keyless = new MediaQuery(`${media.phone}, (hover: none) and (pointer: coarse)`, false);
   const tapHint = signal(typeof matchMedia !== 'undefined' && matchMedia('(pointer: coarse)').matches && claimOnce(TAP_HINT_KEY));

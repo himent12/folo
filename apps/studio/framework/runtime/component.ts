@@ -1,18 +1,23 @@
 // Components and live props helpers (`mergeProps`, `splitProps`, `defaults`, `bindable`, `field`, `propMemo`, `propJsx`).
 import { computed, memo, onCleanup, propOwners, propScope, runComponent, runWithOwner, signal, untrack, type Owner, type Reader, type Signal } from './core';
 
+/** A component: called once with its props; returns what it renders. */
 export type Component<P = Record<string, never>> = (props: P) => JSX.Element;
+/** The props type of a component. */
 export type ComponentProps<C> = C extends (props: infer P) => unknown ? P : never;
+/** Internal: calls a component untracked, in an owner of its own (its context scope). */
 export const createComponent = runComponent;
 
 type AnyProps = Record<PropertyKey, unknown>;
 type Source = AnyProps | (() => AnyProps | null | undefined) | null | undefined | false;
+/** Internal marker on reactive props proxies (`mergeProps`, `splitProps`, `defaults`). */
 export const PROXY = Symbol('fw.props');
 const DEEP = Symbol.for('fw.deep'), MEMOS = Symbol('fw.memos'), JSX_MEMOS = Symbol('fw.jsxMemos');
 const hasOwn = Object.prototype.hasOwnProperty, isInternal = (k: PropertyKey) => k === MEMOS || k === JSX_MEMOS;
 const descriptor = (obj: object, key: PropertyKey) => Reflect.getOwnPropertyDescriptor(obj, key);
 const ownPublicKeys = (o: AnyProps) => Reflect.ownKeys(o).filter((k) => !isInternal(k));
 const resolve = (s: Source) => (typeof s === 'function' ? s() : s);
+/** Internal: whether `o` is a reactive proxy (`mergeProps`, `splitProps`, `defaults`, `deep`, or custom prototype). */
 export function isProxy(o: AnyProps): boolean { if (o[PROXY] || o[DEEP]) return true; const proto = Object.getPrototypeOf(o); return proto !== Object.prototype && proto !== null; }
 const setDataProp = (target: AnyProps, key: PropertyKey, value: unknown, define = false) => {
   if (!define && key !== '__proto__') target[key as string] = value;
@@ -45,6 +50,7 @@ function propsProxy(h: { get: (p: AnyProps, k: PropertyKey) => unknown; set: (k:
 
 type Merged<T extends unknown[]> = T extends [infer A, ...infer R] ? Omit<NonFunction<A>, keyof Merged<R>> & Merged<R> : unknown;
 type NonFunction<A> = A extends () => infer O ? NonNullable<O> : NonNullable<A>;
+/** Merges props objects keeping getters/setters live; later sources win. */
 export function mergeProps<T extends Source[]>(...sources: T): Merged<T> {
   if (!sources.some((s) => typeof s === 'function' || (s && (s as AnyProps)[PROXY]))) {
     const out: AnyProps = {};
@@ -60,8 +66,11 @@ export function mergeProps<T extends Source[]>(...sources: T): Merged<T> {
   }) as Merged<T>;
 }
 
+/** Splits props into live objects with listed keys and one with the rest (port of `let { a, ...rest } = $props()`). */
 export function splitProps<T extends object, K extends readonly (keyof T)[]>(props: T, keys: K): [Pick<T, K[number]>, Omit<T, K[number]>];
+/** Splits props into live objects with listed keys and one with the rest (port of `let { a, ...rest } = $props()`). */
 export function splitProps<T extends object, K1 extends readonly (keyof T)[], K2 extends readonly (keyof T)[]>(props: T, keys1: K1, keys2: K2): [Pick<T, K1[number]>, Pick<T, K2[number]>, Omit<T, K1[number] | K2[number]>];
+/** Splits props into live objects with listed keys and one with the rest (port of `let { a, ...rest } = $props()`). */
 export function splitProps(props: AnyProps, ...lists: readonly PropertyKey[][]): AnyProps[] {
   const excluded = new Set<PropertyKey>(lists.length === 1 ? lists[0] : lists.flat()), proxy = isProxy(props);
   const parts = lists.map((keys) => { const part: AnyProps = {}; for (const k of keys) if (proxy) Object.defineProperty(part, k, live(props, k)); else copyProp(part, props, k); return part; });
@@ -74,6 +83,7 @@ export function splitProps(props: AnyProps, ...lists: readonly PropertyKey[][]):
 }
 
 type WithDefaults<T, D> = Omit<T, keyof D> & { [K in keyof D & keyof T]-?: Exclude<T[K], undefined> };
+/** Props with fallbacks while `undefined` or omitted (port of `let { x = 1 } = $props()`). */
 export function defaults<T extends object, const D extends Partial<T>>(props: T, fallbacks: D): WithDefaults<T, D> {
   const p = props as AnyProps, d = fallbacks as AnyProps;
   if (!isProxy(p) && !isProxy(d)) {
@@ -95,8 +105,11 @@ export function defaults<T extends object, const D extends Partial<T>>(props: T,
   }) as WithDefaults<T, D>;
 }
 
+/** A `$bindable` prop as a signal: forwards writes when bound, holds local writes until parent changes otherwise. */
 export function bindable<T extends object, K extends keyof T>(props: T, key: K, fallback?: Exclude<T[K], undefined>): Signal<Exclude<T[K], undefined>>;
+/** A `$bindable` prop as a signal: forwards writes when bound, holds local writes until parent changes otherwise. */
 export function bindable<T extends object, K extends keyof T>(props: T, key: K): Signal<T[K]>;
+/** A `$bindable` prop as a signal: forwards writes when bound, holds local writes until parent changes otherwise. */
 export function bindable(props: AnyProps, key: string, fallback?: unknown): Signal<unknown> {
   if (descriptor(props, key)?.set) return makeSignalView(() => { const v = props[key]; return v === undefined ? fallback : v; }, (v) => { props[key] = v; });
   const parent = computed(() => ({ v: props[key] })), local = signal<{ v: unknown; over: { v: unknown } } | null>(null, { equals: false });
@@ -108,6 +121,7 @@ function propStore<T>(holder: object, sym: symbol): Record<string, T | undefined
   if (map === undefined) Object.defineProperty(holder, sym, { value: (map = Object.create(null) as Record<string, T | undefined>) });
   return map;
 }
+/** Internal: memoizes a non-trivial component prop expression (`$.derived`). */
 export const propMemo = (holder: object, key: string, fn: () => unknown): unknown => (propStore<ReturnType<typeof computed>>(holder, MEMOS)[key] ??= computed(fn)).get();
 
 interface SiteRec { run: number; occ: number; list: (Reader<unknown> | undefined)[] }
@@ -124,6 +138,7 @@ const clearSlot = (rec: SiteRec, idx: number, r: Reader<unknown>) => { if (rec.l
 const mountSiteMemo = (rec: SiteRec, idx: number, targetOwner: Owner | null, fn: () => unknown): unknown =>
   withoutPropOwner(mountOwned(targetOwner, () => { const r = memo(fn, { raw: true }); rec.list[idx] = r; if (targetOwner !== null) onCleanup(() => clearSlot(rec, idx, r)); return r; }));
 
+/** Internal: lazily memoizes a component prop that directly evaluates JSX, claiming cond checks and preserving distinct sites. */
 export function propJsx(holder: object, key: string, fn: () => unknown): unknown {
   const slot = (propStore<JsxSlot>(holder, JSX_MEMOS)[key] ??= { cond: new Map(), bySite: new WeakMap() });
   const [target, site, runId, computedKey] = propScope();
@@ -152,9 +167,13 @@ export function propJsx(holder: object, key: string, fn: () => unknown): unknown
   return mountSiteMemo(rec, idx, target, fn);
 }
 
+/** Internal: a memoized spread source (`{...attrs()}` on a component), read lazily. */
 export const derive = (fn: () => unknown): (() => unknown) => { const c = computed(fn); return () => c.get(); };
+/** Internal: a `bind:name={sig}` on a component, as a getter/setter pair for `mergeProps`. */
 export const bound = (name: string, sig: { get(): unknown; set(v: unknown): void }): AnyProps =>
   Object.defineProperty({}, name, { configurable: true, enumerable: true, get: () => sig.get(), set: (v) => sig.set(v) });
+/** A `{get, set}` view of `obj[key]` (for `bind:value={field(form, 'name')}`). */
 export const field = <T extends object, K extends keyof T>(obj: T, key: K): Signal<T[K]> => makeSignalView(() => obj[key], (v) => { obj[key] = v; });
 let uid = 1;
+/** A unique id per call (port of `$props.id()`: `c1`, `c2`, ...). */
 export const createUniqueId = (): string => `c${uid++}`;

@@ -105,6 +105,7 @@ export function DownloadPolicy(props: { id: string; name?: string }) {
     : <Button {...download} variant="secondary" title={hub.mode === 'mock' ? 'Binary policy download requires a live server.' : 'Download trained policy.folo'}>Download policy.folo</Button>;
 }
 
+/** Keep one submission in flight per form. A retired generation can still populate the gallery. */
 export function formRequest() {
   const busy = signal(false), error = signal<unknown>(null);
   async function submit<T>(request: () => Promise<T>, success: (result: T) => void, current = () => true) {
@@ -125,6 +126,7 @@ export const SubmitAction = (props: { icon: IconType; reason: string | null; bus
   </div>
 );
 
+/** Filter the current card list without discarding a selection outside the active filter. */
 export function cardList<T, Filter extends string>(source: Resource<T[]>, group: (item: T) => string) {
   const filter = signal<Filter | 'all'>('all');
   const items = computed(() => source.data ?? []);

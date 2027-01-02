@@ -7,13 +7,17 @@ export interface PlaceOptions { gap?: number; lead?: number; clear?: number }
 export const LABEL_GAP = 12, LABEL_H = 16, END_LABELS_MIN = 560, CLEAR = 6, GUTTER_SLOT = 16, KEY_W = 18, MORE_ID = '…more', MAX_REACH = 64;
 const [H, BESIDE, COL, CELL, NEAR, SPOTS, TRIES] = [LABEL_H, 8, 16, 2, 96, 6000, 400];
 
+/** Number of gutter-column label slots that fit inside `px` vertical pixels. */
 export const columnCapacity = (px: number) => (px < LABEL_H ? 0 : Math.floor((px - LABEL_H) / GUTTER_SLOT + 1e-9) + 1);
+/** Approximate 12 px label width (px) when canvas measurement is unavailable. */
 export const labelWidth = (text: string) => text.length * 6.8 + 4;
+/** Leader segment from outside the end marker (`r` px) to the label's nearest edge, or null if beside/detached. */
 export function leaderOf(p: Placed, r = 5): { x1: number; y1: number; x2: number; y2: number } | null {
   if (p.detached) return null;
   const nx = Math.min(Math.max(p.ax, p.x - 3), p.x + p.w + 3), ny = Math.min(Math.max(p.ay, p.y - H / 2 - 2), p.y + H / 2 + 2), d = Math.hypot(nx - p.ax, ny - p.ay);
   return d <= BESIDE ? null : { x1: p.ax + ((nx - p.ax) / d) * r, y1: p.ay + ((ny - p.ay) / d) * r, x2: nx, y2: ny };
 }
+/** Whether a placed label needs a leader line to its end marker. */
 export const needsLeader = (p: Placed) => leaderOf(p) !== null;
 
 interface Box { x0: number; y0: number; x1: number; y1: number }
@@ -238,10 +242,12 @@ function resolveFont(weight: 'semibold' | 'regular'): string {
   }
   return fontByWeight[weight]!;
 }
+/** Resets shared canvas, font, and width caches (tests). */
 export function resetTextMeasurerCache() {
   if (fontsBound && typeof document !== 'undefined') document.fonts?.removeEventListener?.('loadingdone', clearWidths);
   fontsBound = false; sharedCtx = cachedTheme = fontByWeight.semibold = fontByWeight.regular = undefined; widthsByFont.clear();
 }
+/** Measures 12 px label widths as drawn (`semibold` includes the 4 px halo; `regular` is for legends). */
 export function textMeasurer(weight: 'semibold' | 'regular' = 'semibold'): (t: string) => number {
   return (t: string): number => {
     const ctx = getCtx(); if (!ctx) return labelWidth(t);

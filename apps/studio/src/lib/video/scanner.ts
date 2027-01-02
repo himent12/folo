@@ -33,8 +33,10 @@ export interface ScanVideoResult {
 const DEFAULT_SEEK_TIMEOUT_MS = 8_000, DEFAULT_METADATA_TIMEOUT_MS = 10_000, DEFAULT_MAX_CACHED_JPEGS = 64;
 let nextWasmTagSeq = 0;
 const abortError = () => new DOMException('Video scan aborted.', 'AbortError');
+/** Recognize cancellation from either DOM media events or the detector API. */
 export const isAbortError = (err: unknown) => (err instanceof DOMException && err.name === 'AbortError') || (err instanceof Error && err.name === 'AbortError');
 
+/** Disambiguates duplicate video clip names while preserving extensions. */
 export function uniqueClipName(raw: string, used: Set<string>): string {
   const base = raw.trim() || 'video.mp4';
   if (!used.has(base)) return used.add(base), base;
@@ -43,13 +45,16 @@ export function uniqueClipName(raw: string, used: Set<string>): string {
 }
 const sanitizeStem = (name: string) => name.replace(/\.[^.]+$/, '').replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '') || 'clip';
 export const frameFileName = (clip: string, timestampMs: number, frameIndex: number, ext = 'jpg'): string => `${sanitizeStem(clip)}-t${Math.max(0, Math.round(timestampMs))}ms-f${Math.max(0, Math.round(frameIndex))}.${ext}`;
+/** Match the frame name to its actual encoding, including the headless BMP fallback. */
 export const encodedFrameName = (candidate: CandidateFrame, blob: Blob): string => frameFileName(candidate.clip, candidate.timestampMs, candidate.frameIndex, blob.type === 'image/bmp' ? 'bmp' : blob.type === 'image/png' ? 'png' : 'jpg');
 
+/** Deterministic 64-bit content digest over RGBA pixels (two independent 32-bit FNV-1a lanes). */
 export function computeFrameContentKey(rgba: Uint8ClampedArray | Uint8Array, width: number, height: number): string {
   let h1 = 0x811c9dc5 ^ (width & 0xffff) ^ ((height & 0xffff) << 16), h2 = 0x050c5d1f ^ (height & 0xffff) ^ ((width & 0xffff) << 16);
   for (let i = 0; i < rgba.length; i++) { const v = rgba[i]!; h1 = Math.imul(h1 ^ v, 0x01000193); h2 = Math.imul(h2 ^ ((v + i) & 0xff), 0x85ebca6b); }
   return `rgba:${width}x${height}:${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
 }
+/** Pure-TS uncompressed 24-bit BMP encoder (`image/bmp`) used when 2D canvas JPEG encoding is unavailable (e.g. Node). */
 export function encodeRgbaToBmp24(rgba: Uint8ClampedArray | Uint8Array, width: number, height: number): Blob {
   const rowStride = Math.ceil((width * 3) / 4) * 4, pixelBytes = rowStride * height, totalBytes = 54 + pixelBytes;
   const buf = new Uint8Array(totalBytes), view = new DataView(buf.buffer);
@@ -60,6 +65,7 @@ export function encodeRgbaToBmp24(rgba: Uint8ClampedArray | Uint8Array, width: n
 }
 const framePixels = ({ rgba, width, height }: DecodedVideoFrame): ImageData => typeof ImageData !== 'undefined' ? new ImageData(new Uint8ClampedArray(rgba), width, height) : ({ data: rgba, width, height } as ImageData);
 
+/** Encodes a `DecodedVideoFrame` to JPEG via canvas when available, falling back to 24-bit BMP in headless runtimes. */
 export async function encodeFrameToJpeg(frame: DecodedVideoFrame, quality = 0.9): Promise<Blob> {
   if (frame.blob) return frame.blob;
   const { width, height, rgba } = frame;
@@ -75,6 +81,7 @@ export async function encodeFrameToJpeg(frame: DecodedVideoFrame, quality = 0.9)
   return encodeRgbaToBmp24(rgba, width, height);
 }
 
+/** Creates a browser `HTMLVideoElement` + reusable 2D canvas `VideoFrameSource` with seek abort/timeout and URL cleanup. */
 export async function createHtmlVideoFrameSource(file: File | Blob, clipName?: string, opts?: HtmlVideoSourceOptions): Promise<VideoFrameSource> {
   if (opts?.signal?.aborted) throw abortError();
   if (typeof document === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') throw new Error('createHtmlVideoFrameSource requires a browser DOM environment.');
@@ -151,8 +158,10 @@ function encodedDetector(meta: { modelId?: string; modelName?: string; encodeFra
     },
   };
 }
+/** Adapts server `POST /api/predict` as a `FrameDetector`. */
 export const createServerFrameDetector = (api: Pick<Api, 'predict'>, modelId: string, opts?: ServerFrameDetectorOptions): FrameDetector =>
   encodedDetector({ modelId, ...opts }, (file, signal) => api.predict({ kind: 'file', file }, { model_id: modelId, conf: opts?.conf, iou: opts?.iou, max_det: opts?.maxDet }, signal));
+/** Adapts either a loaded `folo-wasm` `Detector` or `BrowserEngine` as a `FrameDetector`. */
 export function createWasmFrameDetector(opts: WasmFrameDetectorOptions): FrameDetector {
   if ('detector' in opts) {
     const det = opts.detector;
@@ -183,6 +192,7 @@ function lowestCacheEntry(cache: Map<string, CachedBlobEntry>, allowRep: boolean
   return key !== null ? { key, score } : null;
 }
 
+/** Scans `VideoFrameSource`s with bounded burst sampling, active-learning signals, optional ByteTrack, bounded JPEG cache, and top-K ranking. */
 export async function scanVideoClips(opts: ScanVideoOptions): Promise<ScanVideoResult> {
   const startedAt = Date.now(), signal = opts.signal, encode = opts.encodeFrame ?? ((f: DecodedVideoFrame) => encodeFrameToJpeg(f, opts.jpegQuality ?? 0.9));
   const maxCachedJpegs = Math.max(0, Math.floor(opts.maxCachedJpegs ?? DEFAULT_MAX_CACHED_JPEGS));

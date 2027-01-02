@@ -13,9 +13,11 @@ const splitUnit = (value: number | string): [number, string] => { const m = type
 
 export interface FadeParams { delay?: number; duration?: number; easing?: EasingFunction }
 export interface FlyParams extends FadeParams { x?: number | string; y?: number | string; opacity?: number }
+/** Fades opacity from 0 (port of svelte/transition `fade`). */
 export function fade(node: Element, { delay = 0, duration = 400, easing = linear }: FadeParams = {}): TransitionConfig {
   const o = +getComputedStyle(node).opacity; return { delay, duration, easing, css: (t) => `opacity: ${t * o}` };
 }
+/** Slides from an offset while fading (port of svelte/transition `fly`). */
 export function fly(node: Element, { delay = 0, duration = 400, easing = cubicOut, x = 0, y = 0, opacity = 0 }: FlyParams = {}): TransitionConfig {
   const style = getComputedStyle(node), targetOpacity = +style.opacity, transform = style.transform === 'none' ? '' : style.transform;
   const od = targetOpacity * (1 - opacity), [xv, xu] = splitUnit(x), [yv, yu] = splitUnit(y);
@@ -26,10 +28,12 @@ interface Manager { out?: (done: () => void) => (() => void) | void }
 export type BranchTransitions = Manager[] | null;
 const savedActive: boolean[] = [], savedManagers: BranchTransitions[] = [], savedIntro: boolean[] = [];
 let branchDepth = 0, branchActive = false, branchManagers: BranchTransitions = null, intro = false;
+/** Internal: starts a zero-allocation transition-tracking scope for a control-flow branch. */
 export function enterBranch(introOk: boolean, track = true): void {
   savedActive[branchDepth] = branchActive; savedManagers[branchDepth] = branchManagers; savedIntro[branchDepth] = intro;
   branchDepth++; branchActive = track; branchManagers = null; intro = introOk;
 }
+/** Internal: ends the current branch scope and returns registered transitions (or `null`). */
 export function exitBranch(): BranchTransitions {
   const t = branchManagers; branchDepth--;
   branchActive = savedActive[branchDepth]!; branchManagers = savedManagers[branchDepth]!; savedManagers[branchDepth] = null; intro = savedIntro[branchDepth]!;
@@ -41,6 +45,7 @@ function collect(value: unknown, out: Node[], inRun = false): void {
   else if (Array.isArray(value)) for (const v of value) collect(v, out, inRun);
   else if (isReader(value) && (inRun || (value as { $$run?: 1 }).$$run === 1)) collect(untrack(value), out, true);
 }
+/** Internal: holds `value`'s top nodes in the DOM until all outro transitions in `list` finish. */
 export function leaveBranch(list: BranchTransitions, value: unknown): boolean {
   const outs = list?.filter((m) => m.out) ?? []; if (!outs.length) return false;
   const nodes: Node[] = []; collect(value, nodes); if (!nodes.length) return false;
@@ -86,6 +91,7 @@ function animate(el: Element, options: TransitionConfig, counterpart: Animation 
 }
 
 const IN = 1, OUT = 2;
+/** Internal: `transition:fn` (3), `in:fn` (1), or `out:fn` (2) on `el`. */
 export function transition<P>(el: Element, fn: TransitionFn<P>, params: (() => P) | undefined, flags: number): void {
   const direction = flags === (IN | OUT) ? 'both' : flags & IN ? 'in' : 'out', html = el as HTMLElement, inert = html.inert;
   let options: TransitionConfig | undefined, introAnim: Animation | undefined, outroAnim: Animation | undefined;
@@ -142,6 +148,7 @@ function interpolator<T>(a: T, b: T): (t: number) => T {
   return type === 'number' ? (((t: number) => (a as number) + t * ((b as number) - (a as number))) as (t: number) => T) : () => b;
 }
 
+/** A value that eases toward its target (port of svelte/motion `Tween`). */
 export class Tween<T> {
   #current: Signal<T>; #target: Signal<T>; #defaults: TweenOptions<T>; #task: TaskHandle | null = null;
   constructor(value: T, options: TweenOptions<T> = {}) { this.#current = signal(value); this.#target = signal(value); this.#defaults = options; onCleanup(() => this.#abort()); }

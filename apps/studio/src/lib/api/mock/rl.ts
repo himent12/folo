@@ -18,6 +18,7 @@ const ARCHETYPES = [
 ] as const;
 const escXml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
+/** Renders a deterministic SVG data-URL preview for an RL environment at `(seed, step)`. */
 export function renderEnvPreviewDataUrl(env: Pick<RlEnv, 'id' | 'name' | 'difficulty' | 'classes' | 'resolution'>, seed = 0, step = 0): string {
   const r = rng(hash(`${env.id}:${seed}:${step}`)), [w, h] = [240, 150], classes = env.classes.length ? env.classes.slice(0, 4) : ['actor', 'target', 'hazard'];
   const bg = env.difficulty === 'adversarial' ? '#18111a' : env.difficulty === 'hard' ? '#131722' : '#0f161c', grid: string[] = [];
