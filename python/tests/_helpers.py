@@ -157,9 +157,38 @@ def bgra_to_rgba(pixels: Union[bytes, bytearray]) -> bytes:
 
 
 def assert_raises_all(tc: unittest.TestCase, exc: Type[BaseException], calls: Iterable[Callable[[], Any]]) -> None:
+    """Asserts that every zero-argument callable in ``calls`` raises ``exc``."""
     for fn in calls:
         with tc.assertRaises(exc):
             fn()
+
+
+class OlderCdll:
+    """Proxies a native library while hiding one symbol to simulate an older ``folo-ffi`` build."""
+
+    def __init__(self, library: Any, missing: str) -> None:
+        self._library, self._missing = library, missing
+        if hasattr(library, "_handle"): self._handle = library._handle
+
+    def __getattr__(self, name: str) -> Any:
+        if name == self._missing: raise AttributeError(name)
+        return getattr(self._library, name)
+
+
+def assert_task_unsupported(tc: unittest.TestCase, tasks: Sequence[str], *, frame: Any = None, track_video: bool = False, val_train_export: bool = False) -> None:
+    """Asserts that detector-only methods raise ``FoloInvalidConfigError`` naming each task."""
+    import folo
+
+    for task in tasks:
+        m = task_folo(tc, task)
+        calls: List[Tuple[Callable[[], Any], str]] = [(lambda: m("clip.mp4"), "videos are for detection models"), (m.profile, r"profile\(\)"), (lambda: m.benchmark("d"), r"benchmark\(\)")]
+        if frame is not None: calls.insert(0, (lambda: m.track(frame), r"track\(\) follows boxes"))
+        if track_video: calls.append((lambda: m.track("rtsp://camera", stream=True), "videos"))
+        if val_train_export:
+            calls += [(lambda: m.val("d"), r"val\(\) is for detection, instance segmentation and pose models"),
+                      (lambda: m.train("d"), r"train\(\) is for detection, instance segmentation and pose models"), (m.export, "")]
+        for call, error in calls:
+            with tc.subTest(task, error=error), tc.assertRaisesRegex(folo.FoloInvalidConfigError, f"{error}.*`{task}` model"): call()
 
 
 def assert_boxes_match_json(

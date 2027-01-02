@@ -13,7 +13,7 @@ export interface LinkContext { src: string; slug: string; pages: Map<string, Pag
 export const isExternalUrl = (u: string) => /^[a-z][a-z0-9+.-]*:/i.test(u) || u.startsWith('//');
 export const encodePath = (path: string) => path.split('/').map(encodeURIComponent).join('/');
 const relFrom = (src: string, repoPath: string) => posix.relative(posix.dirname(src), repoPath) || posix.basename(repoPath);
-const lineOf = (tok: Token | undefined) => (tok?.map ? `:${tok.map[0] + 1}` : '');
+export const lineOf = (tok: Token | undefined) => (tok?.map ? `:${tok.map[0] + 1}` : '');
 const decode = (s: string) => { try { return decodeURIComponent(s); } catch { return null; } };
 const ghUrl = (kind: 'file' | 'dir', repoPath: string, tail: string) => `${kind === 'dir' ? TREE_URL : BLOB_URL}/${encodePath(repoPath)}${tail}`;
 
@@ -38,7 +38,7 @@ export function repoPathKind(path: string): 'file' | 'dir' | null {
   try { return statSync(dir).isDirectory() ? 'dir' : 'file'; } catch { return null; }
 }
 
-function splitRef(ref: string): { path: string; tail: string; hash: string } {
+export function splitRef(ref: string): { path: string; tail: string; hash: string } {
   const hashAt = ref.indexOf('#'), hash = hashAt < 0 ? '' : ref.slice(hashAt + 1), before = hashAt < 0 ? ref : ref.slice(0, hashAt);
   const queryAt = before.indexOf('?'), path = queryAt < 0 ? before : before.slice(0, queryAt), query = queryAt < 0 ? '' : before.slice(queryAt);
   return { path, tail: `${query}${hash ? `#${hash}` : ''}`, hash };

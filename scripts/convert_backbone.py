@@ -53,29 +53,14 @@ BACKBONES = (*CONVNEXT_SPECS, *vit.VIT_SPECS)
 # Licences that allow redistribution of the converted weights.
 ALLOWED_LICENSES = {"apache-2.0": "Apache-2.0", "mit": "MIT"}
 
+def _wb(mapping: dict[str, str]) -> dict[str, str]:
+    """Expand module-name pairs to ``.weight`` and ``.bias`` leaf mappings."""
+    return {f"{k}.{s}": f"{v}.{s}" for k, v in mapping.items() for s in ("weight", "bias")}
+
+
 # FOLO leaf name -> source name, inside one block.
-_HF_BLOCK = {
-    "dwconv.weight": "dwconv.weight",
-    "dwconv.bias": "dwconv.bias",
-    "norm.weight": "layernorm.weight",
-    "norm.bias": "layernorm.bias",
-    "pwconv1.weight": "pwconv1.weight",
-    "pwconv1.bias": "pwconv1.bias",
-    "pwconv2.weight": "pwconv2.weight",
-    "pwconv2.bias": "pwconv2.bias",
-    "gamma": "layer_scale_parameter",
-}
-_TIMM_BLOCK = {
-    "dwconv.weight": "conv_dw.weight",
-    "dwconv.bias": "conv_dw.bias",
-    "norm.weight": "norm.weight",
-    "norm.bias": "norm.bias",
-    "pwconv1.weight": "mlp.fc1.weight",
-    "pwconv1.bias": "mlp.fc1.bias",
-    "pwconv2.weight": "mlp.fc2.weight",
-    "pwconv2.bias": "mlp.fc2.bias",
-    "gamma": "gamma",
-}
+_HF_BLOCK = {**_wb({"dwconv": "dwconv", "norm": "layernorm", "pwconv1": "pwconv1", "pwconv2": "pwconv2"}), "gamma": "layer_scale_parameter"}
+_TIMM_BLOCK = {**_wb({"dwconv": "conv_dw", "norm": "norm", "pwconv1": "mlp.fc1", "pwconv2": "mlp.fc2"}), "gamma": "gamma"}
 
 
 def expected_shapes(dims: tuple[int, ...], depths: tuple[int, ...]) -> dict[str, tuple[int, ...]]:

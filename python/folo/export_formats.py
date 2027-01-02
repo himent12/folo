@@ -180,10 +180,8 @@ class _Request:
         self.task = metadata.get("folo.task", "detect")
         if self.task not in ("detect", "segment", "pose"):
             raise _invalid_config(f"export() is for detection, instance segmentation and pose models, and {weights} is a `{self.task}` model")
-        _require_bool(half, name="half")
-        _require_bool(int8, name="int8")
-        _require_bool(dynamic, name="dynamic")
-        _require_bool(dynamic_batch, name="dynamic_batch")
+        for name, value in (("half", half), ("int8", int8), ("dynamic", dynamic), ("dynamic_batch", dynamic_batch)):
+            _require_bool(value, name=name)
         given = {name: value for name, value in options.items() if value is not None}
         self.onnx = {name: given.pop(name) for name in tuple(given) if name in _ONNX_OPTIONS}
         if unknown := sorted(set(given) - set(spec.options)):
