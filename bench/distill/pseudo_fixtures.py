@@ -107,6 +107,55 @@ class TeacherCase(TempDirCase):
         self.summary = json.loads(output.getvalue())
         return json.loads(self.out.read_text(encoding="utf-8"))
 
+    def make_rgb_dedup_fixture(self):
+        """Build shared holdout/source PNG+JPEG+EXIF fixtures for `--dedup rgb` tests."""
+        from types import SimpleNamespace
+        from PIL import Image, ImageOps
+        val_root, dev_root = self.root / "val_imgs", self.root / "dev_imgs"
+        val_root.mkdir(); dev_root.mkdir()
+        val_names = [im["file_name"] for im in json.loads(self.val.read_text())["images"]]
+        dev_names = [im["file_name"] for im in json.loads(self.dev.read_text())["images"]]
+        exif6 = Image.Exif(); exif6[274] = 6
+
+        # Val holdout 0: 10x16 black (swapped-dimension negative target for 16x10 black source).
+        Image.new("RGB", (10, 16), (0, 0, 0)).save(val_root / val_names[0], format="PNG")
+        # Val holdout 1: lossless 16x10 asymmetric PNG for 1-px-diff & non-JPEG EXIF tests.
+        upright_png_img = Image.new("RGB", (16, 10), (40, 80, 120))
+        upright_png_img.putpixel((0, 0), (250, 10, 20)); upright_png_img.putpixel((15, 0), (10, 240, 30))
+        val_upright_png = val_root / val_names[1]; upright_png_img.save(val_upright_png, format="PNG")
+        # Val holdout 2: untagged 16x10 JPEG for Direction A (untagged holdout -> EXIF-retagged source).
+        retag_base = Image.new("RGB", (16, 10), (20, 40, 60))
+        retag_base.putpixel((0, 0), (255, 0, 0)); retag_base.putpixel((15, 9), (0, 255, 0))
+        val_untagged = val_root / val_names[2]; retag_base.save(val_untagged, format="JPEG", quality=95)
+
+        # Clean negative cases: 16x10 black (swapped dims) and non-JPEG PNG with EXIF=6.
+        Image.new("RGB", (16, 10), (0, 0, 0)).save(self.source, format="PNG")
+        non_jpeg_exif = self.root / "patch1/non_jpeg_exif.png"
+        upright_png_img.transpose(Image.Transpose.ROTATE_90).save(non_jpeg_exif, format="PNG", exif=exif6)
+
+        # Re-encoded JPEG source vs PNG dev holdout (different bytes, identical decoded RGB pixels).
+        reenc_src = self.root / "patch1/reenc.jpg"; retag_base.copy().save(reenc_src, format="JPEG", quality=90)
+        with Image.open(reenc_src) as decoded: decoded.convert("RGB").save(dev_root / dev_names[0], format="PNG")
+        # Dev holdout 1: EXIF Orientation=6 JPEG (stored 10x16 -> oriented 16x10).
+        exif_hold = Image.new("RGB", (16, 10), (70, 90, 110))
+        exif_hold.putpixel((0, 0), (250, 10, 20)); exif_hold.putpixel((15, 0), (10, 240, 30))
+        dev_exif = dev_root / dev_names[1]
+        exif_hold.transpose(Image.Transpose.ROTATE_90).save(dev_exif, format="JPEG", quality=95, exif=exif6)
+
+        # Direction A (retag EXIF=6), Direction B (strip EXIF), upright equivalence (EXIF JPEG -> PNG).
+        retag_src = self.root / "patch1/retag_exif6.jpg"; retag_src.write_bytes(_with_jpeg_exif(val_untagged.read_bytes(), 6))
+        stripped_src = self.root / "patch1/stripped_exif.jpg"; stripped_src.write_bytes(_with_jpeg_exif(dev_exif.read_bytes(), None))
+        upright_src = self.root / "patch1/upright_from_exif.png"
+        with Image.open(dev_exif) as opened: ImageOps.exif_transpose(opened).convert("RGB").save(upright_src, format="PNG")
+
+        return SimpleNamespace(
+            val_root=val_root, dev_root=dev_root, val_names=val_names, dev_names=dev_names, exif6=exif6,
+            upright_png_img=upright_png_img, val_upright_png=val_upright_png, val_untagged=val_untagged,
+            reenc_src=reenc_src, dev_exif=dev_exif, retag_src=retag_src, stripped_src=stripped_src,
+            upright_src=upright_src, non_jpeg_exif=non_jpeg_exif,
+            rgb_flags=("--dedup", "rgb", "--val-root", val_root, "--dev-root", dev_root),
+        )
+
 
 class DatasetCase(TempDirCase):
     prefix = "folo-pseudo-"

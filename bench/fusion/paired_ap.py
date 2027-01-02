@@ -14,7 +14,7 @@ from pycocotools.cocoeval import COCOeval
 FUSION_DIR = Path(__file__).resolve().parent
 sys.path[:0] = [str(FUSION_DIR), str(FUSION_DIR.parent)]
 import coco  # noqa: E402
-from _common import is_strict_int, load_coco_quiet, to_finite_float  # noqa: E402
+from _common import is_strict_int, load_coco_quiet, load_coco_res_quiet, to_finite_float  # noqa: E402
 
 REC_THRS = np.linspace(0, 1, 101)
 
@@ -114,11 +114,7 @@ def _score(gt, path, positions):
             raise ValueError(f"{label} contains a caption, expected bbox results")
 
     with contextlib.redirect_stdout(io.StringIO()):
-        # loadRes inspects the first detection, so construct the empty index directly.
-        dt = gt.loadRes(rows) if rows else load_coco_quiet({
-            "images": gt.dataset["images"], "categories": gt.dataset["categories"], "annotations": [],
-        })
-        ev = COCOeval(gt, dt, "bbox")
+        ev = COCOeval(gt, load_coco_res_quiet(gt, rows), "bbox")
         ev.evaluate()
         ev.accumulate()
         ev.summarize()

@@ -11,7 +11,7 @@ from pycocotools.cocoeval import COCOeval
 
 _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path: sys.path.insert(0, _HERE)
-from _common import add_args, load_coco_quiet  # noqa: E402
+from _common import add_args, load_coco_quiet, load_coco_res_quiet  # noqa: E402
 
 METRICS = ("ap", "ap50", "player_ap", "ball_ap", "player_ap50", "ball_ap50")
 METHODS = ("raw", "age", "fixed", "filter")
@@ -100,10 +100,8 @@ def score(frames, w, conf, methods=METHODS):
         for m in methods: rows[m].extend(dict(image_id=i, **d) for d in predictions(m, j, raw, adjusted, w, h, conf))
 
     def metric(dt):
-        ds = {"images": images, "annotations": labels, "categories": cats, "info": {}}
-        gt = load_coco_quiet(ds)
-        pred = gt.loadRes(dt) if dt else load_coco_quiet({**ds, "annotations": []})
-        ev = COCOeval(gt, pred, "bbox")
+        gt = load_coco_quiet({"images": images, "annotations": labels, "categories": cats, "info": {}})
+        ev = COCOeval(gt, load_coco_res_quiet(gt, dt), "bbox")
         ev.params.areaRng, ev.params.areaRngLbl, ev.params.maxDets = [[0, 1e10]], ["all"], [100]
         ev.evaluate(); ev.accumulate()
         p = ev.eval["precision"][:, :, :, 0, 0]
