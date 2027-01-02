@@ -5,7 +5,8 @@ use crate::kernels::conv::{self, Conv2dDesc};
 use crate::kernels::coop::{self, CoopConfig};
 use crate::tests::coop::{assert_within, bound};
 use crate::tests::{
-    ConvSpec, Rng, close, empty, f16_round, sg_guard, sq, trace_names, upload_pod, upload_tensor, win, zeros,
+    ConvSpec, Rng, assert_registered, close, empty, f16_round, sg_guard, sq, trace_names, upload_pod,
+    upload_tensor, win, zeros,
 };
 use crate::{DType, GpuContext as Ctx};
 
@@ -124,48 +125,31 @@ fn coop_conv_gradients() {
     let (ctx, _g) = coop!();
     let (s1, s2, p1) = (sq(3, 1, 1), sq(3, 2, 1), sq(1, 1, 0));
     let (dil, rect) = (win((3, 3), (1, 1), (2, 2), (2, 2)), win((1, 3), (2, 1), (0, 1), (1, 1)));
+    #[rustfmt::skip]
     let cases = [
-        (2, 16, 20, 20, 32, 1, s1),
-        (2, 16, 13, 17, 32, 1, s2),
-        (1, 3, 33, 31, 16, 1, s2),
-        (2, 24, 7, 9, 40, 1, p1),
-        (3, 20, 11, 10, 70, 1, s1),
-        (1, 130, 6, 6, 33, 1, p1),
-        (1, 8, 12, 9, 24, 1, dil),
-        (2, 5, 7, 8, 12, 1, rect),
-        (2, 6, 9, 9, 4, 1, sq(1, 2, 0)),
-        (2, 16, 10, 10, 32, 2, s1),
-        (2, 32, 10, 10, 32, 32, s1),
-        (4, 16, 40, 40, 128, 1, s1),
-        (2, 16, 11, 9, 24, 2, s2),
-        (2, 12, 13, 12, 20, 1, sq(3, 2, 0)),
-        (1, 8, 14, 13, 12, 1, sq(2, 3, 1)),
-        (2, 8, 12, 15, 16, 1, sq(4, 2, 1)),
-        (2, 160, 34, 34, 136, 1, s2),
-        (2, 8, 17, 19, 12, 1, sq(1, 4, 0)),
-        (1, 8, 23, 21, 12, 1, sq(3, 5, 1)),
-        (1, 2, 4, 4, 3, 1, sq(1, 65536, 0)),
+        (2, 16, 20, 20, 32, 1, s1), (2, 16, 13, 17, 32, 1, s2), (1, 3, 33, 31, 16, 1, s2),
+        (2, 24, 7, 9, 40, 1, p1), (3, 20, 11, 10, 70, 1, s1), (1, 130, 6, 6, 33, 1, p1),
+        (1, 8, 12, 9, 24, 1, dil), (2, 5, 7, 8, 12, 1, rect), (2, 6, 9, 9, 4, 1, sq(1, 2, 0)),
+        (2, 16, 10, 10, 32, 2, s1), (2, 32, 10, 10, 32, 32, s1), (4, 16, 40, 40, 128, 1, s1),
+        (2, 16, 11, 9, 24, 2, s2), (2, 12, 13, 12, 20, 1, sq(3, 2, 0)), (1, 8, 14, 13, 12, 1, sq(2, 3, 1)),
+        (2, 8, 12, 15, 16, 1, sq(4, 2, 1)), (2, 160, 34, 34, 136, 1, s2), (2, 8, 17, 19, 12, 1, sq(1, 4, 0)),
+        (1, 8, 23, 21, 12, 1, sq(3, 5, 1)), (1, 2, 4, 4, 3, 1, sq(1, 65536, 0)),
     ];
     run_cases(&ctx, &cases, 100);
     ctx.set_tensor_cores(true);
 }
 
 #[test]
-fn coop_conv_weight_gradient_stem_split_k() {
+fn coop_conv_weight_gradient_split_k() {
     let (ctx, _g) = coop!();
     let rs = conv_grads(&ctx, &cd((4, 3, 160, 160, 16, 1, sq(3, 2, 1))), 200, true);
-    let ok = |(i, r): (usize, &conv::WgradRoute)| matches!(r, Some((tc, (16, 32), s)) if *tc == (i < 2) && *s >= 40);
-    assert!(rs.iter().enumerate().all(ok));
-    ctx.set_tensor_cores(true);
-}
-
-#[test]
-fn coop_conv_weight_gradient_long_split_k() {
-    let (ctx, _g) = coop!();
+    assert!(
+        rs.iter()
+            .enumerate()
+            .all(|(i, r)| matches!(r, Some((tc, (16, 32), s)) if *tc == (i < 2) && *s >= 40))
+    );
     let rs = conv_grads(&ctx, &cd((6, 4, 160, 160, 8, 1, sq(3, 1, 1))), 201, true);
-    let ok =
-        |(i, r): (usize, &conv::WgradRoute)| matches!(r, Some((tc, _, s)) if *tc == (i < 2) && *s >= 200);
-    assert!(rs.iter().enumerate().all(ok));
+    assert!(rs.iter().enumerate().all(|(i, r)| matches!(r, Some((tc, _, s)) if *tc == (i < 2) && *s >= 200)));
     ctx.set_tensor_cores(true);
 }
 
@@ -211,28 +195,15 @@ fn coop_conv_backward_tap_mask_and_c32x32() {
 fn coop_conv_subpixel_stride2_input_grad() {
     let (ctx, _g) = coop!();
     let s2 = |ph, pw| win((3, 3), (2, 2), (ph, pw), (1, 1));
+    #[rustfmt::skip]
     let rows = [
-        [2, 16, 16, 16, 32, 1, 1, 1],
-        [2, 16, 20, 20, 32, 1, 1, 1],
-        [2, 32, 16, 16, 64, 1, 1, 1],
-        [1, 64, 20, 20, 64, 1, 1, 1],
-        [2, 16, 15, 16, 32, 1, 1, 1],
-        [2, 8, 13, 17, 16, 1, 1, 1],
-        [1, 16, 16, 17, 24, 1, 1, 1],
-        [2, 4, 1, 1, 8, 1, 1, 1],
-        [2, 4, 2, 2, 8, 1, 1, 1],
-        [2, 4, 3, 3, 8, 1, 0, 0],
-        [2, 16, 16, 16, 16, 1, 0, 0],
-        [2, 16, 15, 17, 16, 1, 0, 0],
-        [2, 16, 16, 16, 16, 1, 2, 2],
-        [2, 12, 13, 15, 16, 1, 2, 2],
-        [1, 8, 12, 12, 12, 1, 3, 3],
-        [2, 16, 15, 16, 24, 1, 0, 1],
-        [2, 12, 16, 13, 20, 1, 2, 1],
-        [2, 16, 16, 20, 32, 2, 1, 1],
-        [2, 24, 15, 13, 36, 4, 0, 1],
-        [1, 256, 8, 8, 256, 1, 1, 1],
-        [1, 32, 80, 80, 64, 1, 1, 1],
+        [2, 16, 16, 16, 32, 1, 1, 1], [2, 16, 20, 20, 32, 1, 1, 1], [2, 32, 16, 16, 64, 1, 1, 1],
+        [1, 64, 20, 20, 64, 1, 1, 1], [2, 16, 15, 16, 32, 1, 1, 1], [2, 8, 13, 17, 16, 1, 1, 1],
+        [1, 16, 16, 17, 24, 1, 1, 1], [2, 4, 1, 1, 8, 1, 1, 1], [2, 4, 2, 2, 8, 1, 1, 1],
+        [2, 4, 3, 3, 8, 1, 0, 0], [2, 16, 16, 16, 16, 1, 0, 0], [2, 16, 15, 17, 16, 1, 0, 0],
+        [2, 16, 16, 16, 16, 1, 2, 2], [2, 12, 13, 15, 16, 1, 2, 2], [1, 8, 12, 12, 12, 1, 3, 3],
+        [2, 16, 15, 16, 24, 1, 0, 1], [2, 12, 16, 13, 20, 1, 2, 1], [2, 16, 16, 20, 32, 2, 1, 1],
+        [2, 24, 15, 13, 36, 4, 0, 1], [1, 256, 8, 8, 256, 1, 1, 1], [1, 32, 80, 80, 64, 1, 1, 1],
         [1, 32, 64, 128, 64, 1, 1, 1],
     ];
     let cases: Vec<_> =
@@ -243,32 +214,22 @@ fn coop_conv_subpixel_stride2_input_grad() {
     let (gg, gw, dx) = zero_bwd(&ctx, &d);
     let ns =
         trace_names(&ctx, || conv::conv2d_backward_input(&ctx, &d, gg.raw(), gw.raw(), dx.raw()).unwrap());
-    assert!(ns == ["conv2d_subpixel_pack", "coop_gemm"] && ctx.kernels_without_registry().is_empty());
+    assert_eq!(ns, ["conv2d_subpixel_pack", "coop_gemm"]);
+    assert_registered(&ctx);
 }
 
 #[test]
 fn coop_conv_pointwise_split_k_weight_grad() {
     let (ctx, _g) = coop!();
     let p1 = sq(1, 1, 0);
+    #[rustfmt::skip]
     let rows = [
-        [1, 32, 16, 16, 32, 1],
-        [1, 64, 40, 40, 64, 1],
-        [4, 16, 20, 20, 16, 1],
-        [4, 48, 20, 20, 16, 1],
-        [4, 16, 20, 20, 32, 1],
-        [4, 32, 20, 20, 32, 1],
-        [4, 32, 20, 20, 64, 1],
-        [4, 64, 20, 20, 32, 1],
-        [4, 96, 20, 20, 32, 1],
-        [4, 48, 40, 40, 64, 1],
-        [4, 64, 16, 16, 128, 1],
-        [4, 96, 16, 16, 128, 1],
-        [4, 128, 20, 20, 128, 1],
-        [2, 256, 8, 8, 256, 1],
-        [5, 64, 16, 16, 128, 1],
-        [4, 32, 32, 32, 64, 2],
-        [3, 24, 13, 11, 40, 4],
-        [4, 5, 16, 16, 7, 1],
+        [1, 32, 16, 16, 32, 1], [1, 64, 40, 40, 64, 1], [4, 16, 20, 20, 16, 1],
+        [4, 48, 20, 20, 16, 1], [4, 16, 20, 20, 32, 1], [4, 32, 20, 20, 32, 1],
+        [4, 32, 20, 20, 64, 1], [4, 64, 20, 20, 32, 1], [4, 96, 20, 20, 32, 1],
+        [4, 48, 40, 40, 64, 1], [4, 64, 16, 16, 128, 1], [4, 96, 16, 16, 128, 1],
+        [4, 128, 20, 20, 128, 1], [2, 256, 8, 8, 256, 1], [5, 64, 16, 16, 128, 1],
+        [4, 32, 32, 32, 64, 2], [3, 24, 13, 11, 40, 4], [4, 5, 16, 16, 7, 1],
     ];
     let mut cases: Vec<_> = rows.into_iter().map(|[n, ci, h, w, co, g]| (n, ci, h, w, co, g, p1)).collect();
     cases.extend([(3, 64, 16, 16, 64, 1, sq(3, 1, 1)), (4, 3, 32, 32, 32, 1, sq(3, 2, 1))]);
@@ -285,25 +246,17 @@ fn coop_conv_pointwise_split_k_weight_grad() {
     ctx.set_tensor_cores(true);
     let ((gg, _, gx), dw) = (zero_bwd(&ctx, &d), empty(&ctx, 64 * 48, DType::F32));
     let run = || conv::conv2d_backward_weight_as(&ctx, &d, gx.raw(), gg.raw(), dw.raw(), DType::F32).unwrap();
-    assert!(
-        trace_names(&ctx, run) == ["coop_gemm", "conv2d_wgrad_reduce"]
-            && ctx.kernels_without_registry().is_empty()
-    );
+    assert_eq!(trace_names(&ctx, run), ["coop_gemm", "conv2d_wgrad_reduce"]);
+    assert_registered(&ctx);
 }
 
 #[test]
 fn wgrad_reduce_flat_subgroup_and_portable_match_cpu() {
     let ((ctx, _g), mut rng) = (coop!(), Rng::new(711));
+    #[rustfmt::skip]
     let cases = [
-        (2051, 5, true),
-        (4099, 7, true),
-        (2051, 3, true),
-        (1, 2, false),
-        (7, 5, false),
-        (8, 31, false),
-        (19, 32, false),
-        (64, 33, false),
-        (513, 67, false),
+        (2051, 5, true), (4099, 7, true), (2051, 3, true), (1, 2, false),
+        (7, 5, false), (8, 31, false), (19, 32, false), (64, 33, false), (513, 67, false),
     ];
     for (wn4, splits, flat) in cases {
         let (wn, p) = (wn4 * 4, rng.vec(splits * wn4 * 4, -2.0, 2.0));

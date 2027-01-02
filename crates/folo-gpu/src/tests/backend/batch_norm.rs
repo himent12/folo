@@ -4,7 +4,9 @@
 use folo_core::backend::{Backend, UnaryOp, View};
 use folo_core::{DType, Layout, Shape, Tensor, no_grad};
 
-use super::fixtures::{FreshCtx, assert_registered, dev, f16_round, force_no_subgroups, randn};
+use super::fixtures::{
+    FreshCtx, assert_registered, dev, f16_dtypes, f16_round, f32_v, for_portable, force_no_subgroups, randn,
+};
 use crate::kernels::norm::TEST_BAND_BYTES;
 use crate::tests::amp::{assert_bn_close, cpu_bn_f64, run_bn, tols};
 use crate::tests::{alloc_private_dev, on_dev};
@@ -223,8 +225,7 @@ fn batch_norm_bands_match_the_reference() {
     let Some((ctx, dev)) = alloc_private_dev() else { return };
     let (_ng, eps) = (no_grad(), 1e-3f64);
     let f = FreshCtx { backend: crate::GpuBackend::new(ctx.clone(), dev), ctx, dev };
-    let dtypes: &[DType] =
-        if folo_core::backend::computes_f16(dev) { &[DType::F32, DType::F16] } else { &[DType::F32] };
+    let dtypes = f16_dtypes(dev);
     // `(shape, channels before and after the slice, activation, channels per forward / backward band in f32)`.
     // The forward of the 64-channel case stays on the streaming tier; the last band of most cases is short.
     let cases = [
@@ -286,11 +287,9 @@ fn batch_norm_bands_match_the_reference() {
     let stats = |x: Tensor| {
         let (w, b) = (on_dev(Tensor::ones([c]), dev), on_dev(Tensor::zeros([c]), dev));
         let o = x.batch_norm_act_train(&w, &b, eps, None, None).unwrap().unwrap();
-        let v = |t: &Tensor| t.to_dtype(DType::F32).unwrap().to_vec::<f32>().unwrap();
-        (v(&o.mean), v(&o.invstd), v(&o.y))
+        (f32_v(&o.mean), f32_v(&o.invstd), f32_v(&o.y))
     };
-    for portable in [false, true] {
-        let _portable = force_no_subgroups(portable);
+    for_portable(|portable| {
         let far: Vec<f32> =
             (0..c * hw).map(|i| if i % hw < hw / 2 { 10_000_000.0 } else { 10_000_002.0 }).collect();
         let (mean, inv, y) = stats(on_dev(Tensor::from_vec(far, [1, c, 1, hw]).unwrap(), dev));
@@ -318,7 +317,7 @@ fn batch_norm_bands_match_the_reference() {
                 assert_eq!(nan, [false, true, false], "{dt:?} portable={portable} {what}");
             }
         }
-    }
+    });
     f.assert_registered();
 }
 
@@ -327,28 +326,22 @@ fn batch_norm_bands_match_the_reference() {
 #[test]
 fn batch_norm_bands_share_an_anchor() {
     let Some((_ctx, dev)) = alloc_private_dev() else { return };
-    let (_ng, eps) = (no_grad(), 1e-3f64);
-    let (c, h, w) = (64usize, 256usize, 512usize);
-    // 32 channels per band give 32 parts of 1,024 `vec4` units, as `[1, 128, 256, 512]` gets without the override.
+    let (_ng, eps, c, h, w) = (no_grad(), 1e-3f64, 64usize, 256usize, 512usize);
     let _bands = SmallCache::new(32 * h * w * 2 * 4);
     let step = |i: usize| [0.0f32, 2.0, 0.0, 2.0, 0.0, 0.0, 2.0, 2.0][i / 1024 % 8];
     let x: Vec<f32> = (0..c * h * w).map(|i| 1e7 + step(i)).collect();
     let x = on_dev(Tensor::from_vec(x, [1, c, h, w]).unwrap(), dev);
     let (wt, b) = (on_dev(Tensor::ones([c]), dev), on_dev(Tensor::zeros([c]), dev));
     let want = (1.0f32 + 1e-3).sqrt().recip();
-    for portable in [false, true] {
-        let _portable = force_no_subgroups(portable);
+    for_portable(|portable| {
         let o = x.batch_norm_act_train(&wt, &b, eps, None, None).unwrap().unwrap();
-        let v = |t: &Tensor| t.to_vec::<f32>().unwrap();
-        assert_eq!(v(&o.mean), vec![10_000_001.0; c], "portable={portable}");
-        assert!(
-            v(&o.invstd).iter().all(|i| (i - want).abs() < 1e-5),
-            "portable={portable} {:?}",
-            v(&o.invstd)
-        );
-        let bad = v(&o.y).into_iter().enumerate().find(|&(i, y)| (y - (step(i) - 1.0) * want).abs() > 1e-5);
+        assert_eq!(f32_v(&o.mean), vec![10_000_001.0; c], "portable={portable}");
+        let inv = f32_v(&o.invstd);
+        assert!(inv.iter().all(|i| (i - want).abs() < 1e-5), "portable={portable} {inv:?}");
+        let bad =
+            f32_v(&o.y).into_iter().enumerate().find(|&(i, y)| (y - (step(i) - 1.0) * want).abs() > 1e-5);
         assert_eq!(bad, None, "portable={portable}");
-    }
+    });
 }
 
 /// Without running statistics their two writable bindings still need a buffer each: WebGPU rejects a dispatch that

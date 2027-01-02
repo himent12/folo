@@ -37,45 +37,52 @@ fn c1<F: Fn(&Tensor) -> Result<Tensor>>(dev: Device, x: &Tensor, tol: (f32, f32)
 }
 
 #[test]
-fn backend_reports_f16_compute() {
+fn f16_capabilities_guards_conversion_and_gradients() {
+    let cpu16 = Tensor::ones([4]).to_dtype(DType::F16).unwrap();
+    assert!(matches!(cpu16.exp(), Err(Error::DTypeMismatch { .. })));
+    assert!(matches!(cpu16.add(&cpu16), Err(Error::DTypeMismatch { .. })) && f32_v(&cpu16) == [1.0; 4]);
+
     let dev = dev!();
     assert_eq!(folo_core::backend::computes_f16(dev), crate::context_for(dev).unwrap().caps().shader_f16);
     assert!(!folo_core::backend::computes_f16(Device::Cpu));
-}
 
-#[test]
-fn cpu_refuses_f16_compute() {
-    let x = Tensor::ones([4]).to_dtype(DType::F16).unwrap();
-    assert!(matches!(x.exp(), Err(Error::DTypeMismatch { .. })));
-    assert!(matches!(x.add(&x), Err(Error::DTypeMismatch { .. })) && f32_v(&x) == [1.0; 4]);
-}
-
-#[test]
-fn unary_ops() {
     let dev = dev16!();
-    let ops = [
-        U::Silu,
-        U::Gelu,
-        U::Sigmoid,
-        U::Exp,
-        U::Relu,
-        U::Tanh,
-        U::MulScalar(0.37),
-        U::AddScalar(-1.5),
-        U::Neg,
-    ];
+    let a = on_dev(Tensor::ones([4]), dev);
+    let h = a.to_dtype(DType::F16).unwrap();
+    assert!(matches!(a.add(&h), Err(Error::DTypeMismatch { .. })));
+    assert!(matches!(h.matmul(&a.reshape([4, 1]).unwrap()), Err(Error::DTypeMismatch { .. })));
+
+    let x = on_dev(randn(&[3, 5], 19), dev);
+    let (view, id) = (x.narrow(1, 1, 3).unwrap(), x.id());
+    x.to_dtype_(DType::F16).unwrap();
+    assert_eq!((x.id(), x.dtype(), view.dtype()), (id, DType::F16, DType::F16));
+    let want = q_tensor(&randn(&[3, 5], 19)).narrow(1, 1, 3).unwrap();
+    assert_close_t(&view.to_dtype(DType::F32).unwrap(), &want, 0.0, 0.0, "to_dtype_");
+    assert!(randn(&[2], 20).requires_grad_().mul_scalar(2.0).unwrap().to_dtype_(DType::F16).is_err());
+
+    let xg = on16(randn(&[1, 2, 6, 6], 21), dev).requires_grad_();
+    let wg = on16(randn(&[3, 2, 3, 3], 22), dev).requires_grad_();
+    let g = xg.conv2d(&wg, None, 1, 1, 1, 1).unwrap().sum_all().unwrap().backward().unwrap();
+    assert_eq!((g.get(&xg).unwrap().dtype(), g.get(&wg).unwrap().dtype()), (DType::F16, DType::F16));
+    let gp = xg.avg_pool2d(2, 2, 0).unwrap().sum_all().unwrap().backward().unwrap();
+    assert_eq!(gp.get(&xg).unwrap().dtype(), DType::F16);
+    let err = xg.adaptive_avg_pool2d([3, 3]).unwrap().sum_all().unwrap().backward().unwrap_err();
+    assert!(matches!(err, Error::UnsupportedDType { dtype: DType::F16, .. }), "{err}");
+}
+
+#[test]
+fn f16_elementwise_reductions_softmax_and_matmul() {
+    let dev = dev16!();
+    #[rustfmt::skip]
+    let uops = [U::Silu, U::Gelu, U::Sigmoid, U::Exp, U::Relu, U::Tanh, U::MulScalar(0.37), U::AddScalar(-1.5), U::Neg];
     for shape in [&[8usize, 64][..], &[3, 37], &[5, 7, 9]] {
         let x = randn(shape, 1);
-        ops.into_iter().for_each(|op| c1(dev, &x, (1e-4, 1e-3), |t| t.unary(op)));
+        uops.into_iter().for_each(|op| c1(dev, &x, (1e-4, 1e-3), |t| t.unary(op)));
         c1(dev, &x, (1e-4, 1e-3), |t| t.transpose(0, 1)?.silu());
     }
-}
 
-#[test]
-fn binary_ops_broadcast_and_compare() {
-    let dev = dev16!();
     let ins = [randn(&[2, 6, 5, 7], 2), randn(&[1, 6, 1, 1], 3), randn(&[2, 6, 5, 7], 4)];
-    let cases: [OpN; 6] = [
+    let bin_cases: [OpN; 6] = [
         (1e-4, 1e-3, |t| t[0].add(&t[2])),
         (1e-4, 1e-3, |t| t[0].mul(&t[1])),
         (1e-4, 1e-3, |t| t[0].transpose(2, 3)?.sub(&t[2].transpose(2, 3)?)),
@@ -83,7 +90,7 @@ fn binary_ops_broadcast_and_compare() {
         (1e-4, 1e-3, |t| t[0].gt(&t[2])?.to_dtype(DType::F32)?.where_cond(&t[0], &t[2])),
         (1e-4, 1e-3, |t| t[0].gt_scalar(0.25)?.mul(&t[0])),
     ];
-    cases.into_iter().for_each(|(a, r, f)| c16(dev, &ins, (a, r), f));
+    bin_cases.into_iter().for_each(|(a, r, f)| c16(dev, &ins, (a, r), f));
     let ins4 =
         [randn(&[2, 5, 8, 8], 40), randn(&[2, 5, 8, 8], 41), randn(&[1, 5, 1, 1], 42), randn(&[1], 43)];
     let vec4: [OpN1; 4] = [
@@ -93,21 +100,9 @@ fn binary_ops_broadcast_and_compare() {
         |t| t[0].gt_scalar(0.0)?.to_dtype(DType::F32)?.where_cond(&t[2], &t[1]),
     ];
     vec4.into_iter().for_each(|f| c16(dev, &ins4, (1e-4, 1e-3), f));
-}
 
-#[test]
-fn mixed_dtypes_are_refused() {
-    let dev = dev16!();
-    let a = on_dev(Tensor::ones([4]), dev);
-    let h = a.to_dtype(DType::F16).unwrap();
-    assert!(matches!(a.add(&h), Err(Error::DTypeMismatch { .. })));
-    assert!(matches!(h.matmul(&a.reshape([4, 1]).unwrap()), Err(Error::DTypeMismatch { .. })));
-}
-
-#[test]
-fn reductions_accumulate_in_f32() {
-    let (dev, x) = (dev16!(), randn(&[3, 50, 41], 5));
-    let cases: [Op1; 6] = [
+    let xr = randn(&[3, 50, 41], 5);
+    let red_cases: [Op1; 6] = [
         (1e-3, 2e-3, |t| t.sum(2, false)),
         (1e-3, 2e-3, |t| t.sum(1, true)),
         (0.0, 1e-3, |t| t.max(1, false)),
@@ -115,30 +110,23 @@ fn reductions_accumulate_in_f32() {
         (1e-3, 2e-3, |t| t.mean([0, 2], false)),
         (0.0, 0.0, |t| t.argmax(2, false)),
     ];
-    cases.into_iter().for_each(|(a, r, f)| c1(dev, &x, (a, r), f));
+    red_cases.into_iter().for_each(|(a, r, f)| c1(dev, &xr, (a, r), f));
     c1(dev, &Tensor::ones([2, 20000]), (0.0, 1e-3), |t| t.sum(1, false));
     let vals = [40000.0f32, 40000., 40000., 40000., -40000., -40000., -40000., -40000.];
     c1(dev, &Tensor::from_slice(&vals, [2, 2, 2]).unwrap(), (0.0, 0.0), |t| t.sum([0, 2], false));
     let many = Tensor::ones([100_000]);
     c1(dev, &many, (0.0, 1e-3), |t| t.mean_all());
     c1(dev, &many, (0.0, 1e-3), |t| t.add_scalar(0.0)?.var(0, false, false));
-}
 
-#[test]
-fn softmax_rows_and_columns() {
-    let dev = dev16!();
-    let x = randn(&[4, 3, 33], 6).mul_scalar(4.0).unwrap();
+    let xs = randn(&[4, 3, 33], 6).mul_scalar(4.0).unwrap();
     let long_row = randn(&[2, 1057], 16).mul_scalar(4.0).unwrap();
     let tall_col = randn(&[2, 48, 17], 17).mul_scalar(4.0).unwrap();
-    for (t, dim) in [(&x, -1), (&x, 1), (&long_row, -1), (&tall_col, 1)] {
+    for (t, dim) in [(&xs, -1), (&xs, 1), (&long_row, -1), (&tall_col, 1)] {
         c1(dev, t, (1e-4, 1e-3), |x| x.softmax(dim));
         c1(dev, t, (2e-3, 1e-3), |x| x.log_softmax(dim));
     }
-}
 
-#[test]
-fn attention_shaped_matmul() {
-    let (dev, kd, hd) = (dev16!(), 16, 32);
+    let (kd, hd) = (16, 32);
     c1(dev, &randn(&[2, 2, 2 * kd + hd, 100], 7), (2e-3, 2e-3), |t| {
         let (q, k, v) = (t.narrow(2, 0, kd)?, t.narrow(2, kd, kd)?, t.narrow(2, 2 * kd, hd)?);
         let attn = q.transpose(2, 3)?.matmul(&k)?.mul_scalar((kd as f32).powf(-0.5))?.softmax(-1)?;
@@ -148,7 +136,7 @@ fn attention_shaped_matmul() {
 }
 
 #[test]
-fn convolutions_with_fused_epilogues() {
+fn f16_convolutions_pooling_upsample_and_concat() {
     let (dev, x) = (dev16!(), randn(&[2, 16, 19, 23], 10));
     let cfgs = [(24, 3, 1, 1, 1), (32, 3, 2, 1, 1), (8, 1, 1, 1, 0), (16, 3, 1, 16, 1), (32, 3, 1, 16, 1)];
     for (o, k, s, g, p) in cfgs {
@@ -162,11 +150,8 @@ fn convolutions_with_fused_epilogues() {
     c16(dev, &ins, (3e-3, 2e-3), |t| {
         Tensor::conv2d_act_cat(&[&t[0], &t[1]], &t[2], None, &dp, Some(U::Silu))
     });
-}
 
-#[test]
-fn pooling_upsample_and_concat() {
-    let (dev, x) = (dev16!(), randn(&[2, 5, 13, 11], 16));
+    let xp = randn(&[2, 5, 13, 11], 16);
     let cases: [Op1; 5] = [
         (0.0, 0.0, |t| t.max_pool2d(5, 1, 2)),
         (0.0, 0.0, |t| t.max_pool2d(2, 2, 0)),
@@ -174,9 +159,9 @@ fn pooling_upsample_and_concat() {
         (1e-4, 1e-3, |t| t.adaptive_avg_pool2d([3, 2])),
         (0.0, 0.0, |t| t.upsample_nearest2d(2)),
     ];
-    cases.into_iter().for_each(|(a, r, f)| c1(dev, &x, (a, r), f));
-    c16(dev, &[x.clone(), randn(&[2, 3, 13, 11], 17)], (0.0, 0.0), |t| Tensor::cat(&[&t[0], &t[1]], 1));
-    c16(dev, &[x, randn(&[2, 5, 13, 3], 18)], (0.0, 0.0), |t| Tensor::cat(&[&t[0], &t[1]], 3));
+    cases.into_iter().for_each(|(a, r, f)| c1(dev, &xp, (a, r), f));
+    c16(dev, &[xp.clone(), randn(&[2, 3, 13, 11], 17)], (0.0, 0.0), |t| Tensor::cat(&[&t[0], &t[1]], 1));
+    c16(dev, &[xp, randn(&[2, 5, 13, 3], 18)], (0.0, 0.0), |t| Tensor::cat(&[&t[0], &t[1]], 3));
 }
 
 #[test]
@@ -196,31 +181,6 @@ fn word_aligned_concat_and_slices() {
         assert_eq!(bytes(&Tensor::cat(&[&ga, &gb], 1).unwrap()), bytes(&Tensor::cat(&[&a, &b], 1).unwrap()));
         views.into_iter().for_each(|f| assert_eq!(bytes(&f(&ga)), bytes(&f(&a))));
     }
-}
-
-#[test]
-fn model_conversion_in_place() {
-    let dev = dev16!();
-    let x = on_dev(randn(&[3, 5], 19), dev);
-    let (view, id) = (x.narrow(1, 1, 3).unwrap(), x.id());
-    x.to_dtype_(DType::F16).unwrap();
-    assert_eq!((x.id(), x.dtype(), view.dtype()), (id, DType::F16, DType::F16));
-    let want = q_tensor(&randn(&[3, 5], 19)).narrow(1, 1, 3).unwrap();
-    assert_close_t(&view.to_dtype(DType::F32).unwrap(), &want, 0.0, 0.0, "to_dtype_");
-    assert!(randn(&[2], 20).requires_grad_().mul_scalar(2.0).unwrap().to_dtype_(DType::F16).is_err());
-}
-
-#[test]
-fn gradients_in_f16() {
-    let dev = dev16!();
-    let x = on16(randn(&[1, 2, 6, 6], 21), dev).requires_grad_();
-    let w = on16(randn(&[3, 2, 3, 3], 22), dev).requires_grad_();
-    let g = x.conv2d(&w, None, 1, 1, 1, 1).unwrap().sum_all().unwrap().backward().unwrap();
-    assert_eq!((g.get(&x).unwrap().dtype(), g.get(&w).unwrap().dtype()), (DType::F16, DType::F16));
-    let gp = x.avg_pool2d(2, 2, 0).unwrap().sum_all().unwrap().backward().unwrap();
-    assert_eq!(gp.get(&x).unwrap().dtype(), DType::F16);
-    let err = x.adaptive_avg_pool2d([3, 3]).unwrap().sum_all().unwrap().backward().unwrap_err();
-    assert!(matches!(err, Error::UnsupportedDType { dtype: DType::F16, .. }), "{err}");
 }
 
 #[test]

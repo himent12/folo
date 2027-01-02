@@ -1,8 +1,9 @@
 //! Vision pre-processing and packed `u8` upload/normalize kernel tests against CPU references.
 
 use super::{
-    Rng, alloc_private_dev, alloc_private_no_f16_dev, close, f16_dtypes, f32_v, gpu, on_dev, private_gpu,
-    read_dtype, read_pod, register_private_dev, trace_names, trace_with, upload_dtype, upload_pod,
+    Rng, alloc_private_dev, alloc_private_no_f16_dev, assert_registered, close, f16_dtypes, f32_v, gpu,
+    on_dev, private_gpu, read_dtype, read_pod, register_private_dev, trace_names, trace_with, upload_dtype,
+    upload_pod,
 };
 use crate::kernels::strided::{self, Elem};
 use crate::kernels::vision::{
@@ -30,23 +31,27 @@ fn assert_vision_parity(got: &[f32], want: &[f32], dt: DType) {
 }
 
 #[track_caller]
-fn check_sent(
+fn check_sent_with(
     ctx: &Ctx,
     (o, n, p): (usize, usize, usize),
     (s, dt): (f32, DType),
-    w: &[f32],
     f: impl FnOnce(&Buf),
+    check: impl FnOnce(&[f32]),
 ) {
     let (tot, sv) = (o + n + p, round_dt(s, dt));
     let out = upload_dtype(ctx, &vec![sv; tot], dt);
     f(out.raw());
     let got = read_dtype(ctx, out.raw(), tot, dt);
-    if n == 0 {
-        assert!(got[o..o + n].is_empty() && w.is_empty());
-    } else {
-        assert_vision_parity(&got[o..o + n], w, dt);
+    if n > 0 {
+        check(&got[o..o + n]);
     }
     assert!(got[..o].iter().all(|&v| v == sv) && got[o + n..].iter().all(|&v| v == sv));
+}
+
+#[track_caller]
+fn check_sent(ctx: &Ctx, bounds: (usize, usize, usize), cfg: (f32, DType), w: &[f32], f: impl FnOnce(&Buf)) {
+    assert_eq!(bounds.1, w.len());
+    check_sent_with(ctx, bounds, cfg, f, |sl| assert_vision_parity(sl, w, cfg.1));
 }
 
 fn cpu_scale(bytes: &[u8], scale: f32, dt: DType) -> Vec<f32> {
@@ -99,16 +104,10 @@ fn assert_affine_parity(
     }
 }
 
+#[rustfmt::skip]
 const RGB8_CASES: [(usize, usize, usize, usize, usize); 9] = [
-    (1, 4, 4, 0, 0),
-    (3, 8, 6, 4, 8),
-    (2, 16, 17, 0, 0),
-    (1, 1, 1, 0, 0),
-    (2, 5, 7, 0, 0),
-    (2, 3, 5, 1, 3),
-    (2, 4, 4, 2, 0),
-    (2, 4, 4, 3, 1),
-    (0, 4, 4, 0, 0),
+    (1, 4, 4, 0, 0), (3, 8, 6, 4, 8), (2, 16, 17, 0, 0), (1, 1, 1, 0, 0), (2, 5, 7, 0, 0),
+    (2, 3, 5, 1, 3), (2, 4, 4, 2, 0), (2, 4, 4, 3, 1), (0, 4, 4, 0, 0),
 ];
 
 fn make_packed_rgb8_batch(
@@ -200,17 +199,10 @@ fn u8_to_float_scale_parity_and_slack_safety() {
     let (ctx, scale) = (gpu!(), 1.0 / 255.0);
     let src: Vec<u8> = (0..320usize).map(|i| (i % 256) as u8).collect();
     let sb = ctx.upload(&src).unwrap();
+    #[rustfmt::skip]
     let cases = [
-        (256, 0, 0),
-        (256, 4, 4),
-        (0, 0, 0),
-        (1, 0, 0),
-        (3, 4, 0),
-        (5, 0, 1),
-        (257, 4, 3),
-        (13, 1, 0),
-        (17, 2, 2),
-        (259, 3, 5),
+        (256, 0, 0), (256, 4, 4), (0, 0, 0), (1, 0, 0), (3, 4, 0),
+        (5, 0, 1), (257, 4, 3), (13, 1, 0), (17, 2, 2), (259, 3, 5),
     ];
     for &dt in f16_dtypes(&ctx) {
         for (n, so, oo) in cases {
@@ -229,7 +221,7 @@ fn u8_to_float_scale_parity_and_slack_safety() {
     let (ts, td, ok) = (ctx.alloc(4).unwrap(), ctx.alloc(4).unwrap(), ctx.alloc(4096).unwrap());
     assert!(u8_to_float_scale(&ctx, ts.raw(), td.raw(), 128, 0, 0, scale, DType::F32).is_err());
     assert!(u8_to_float_scale(&ctx, ts.raw(), ok.raw(), 512, 0, 0, scale, DType::F32).is_err());
-    assert!(ctx.kernels_without_registry().is_empty());
+    assert_registered(&ctx);
 }
 
 #[test]
@@ -257,7 +249,7 @@ fn rgb8_hwc_to_chw_norm_parity_and_slack_safety() {
         }
     }
     assert!(upload_rgb8_hwc_to_chw_norm(&ctx, &[0u8; 5], 1, 2, 2, scale, DType::F32).is_err());
-    assert!(ctx.kernels_without_registry().is_empty());
+    assert_registered(&ctx);
 }
 
 #[test]
@@ -273,15 +265,14 @@ fn letterbox_prefilter_specialized_and_plain_parity() {
     }
     let (st, so) = (ctx.alloc(256).unwrap(), ctx.alloc(256).unwrap());
     let base = lb_desc([[2, 2], [2, 2], [0, 0]], [[2, 2], [1, 1], [0, 0]]);
-    let bads = [
+    for bad in [
         LetterboxDesc { src_offset: (u32::MAX - 7) as usize, ..base },
         LetterboxDesc { taps: (u32::MAX - 4) as usize, ..base },
         LetterboxDesc { out_offset: (u32::MAX - 4) as usize, ..base },
-    ];
-    bads.iter().for_each(|bad| {
-        assert!(letterbox_rgb8(&ctx, sb.raw(), st.raw(), so.raw(), bad, DType::F32).is_err())
-    });
-    assert!(ctx.kernels_without_registry().is_empty());
+    ] {
+        assert!(letterbox_rgb8(&ctx, sb.raw(), st.raw(), so.raw(), &bad, DType::F32).is_err());
+    }
+    assert_registered(&ctx);
 }
 
 #[test]
@@ -318,7 +309,7 @@ fn letterbox_two_pass_prefilter_vec4_f16_offsets_and_dispatch_paths() {
             });
         }
     }
-    assert!(ctx.kernels_without_registry().is_empty());
+    assert_registered(&ctx);
 }
 
 #[test]
@@ -340,7 +331,7 @@ fn strided_cast_u8_to_float_vec4_and_odd_exact() {
             }
         }
     }
-    assert!(ctx.kernels_without_registry().is_empty());
+    assert_registered(&ctx);
 }
 
 #[test]
@@ -430,7 +421,6 @@ fn rgb8_hwc_to_chw_affine_parity_vec4_scalar_and_slack_safety() {
     let (ctx, mut rng) = (gpu!(), Rng::new(0xaff1_0e25_5001));
     let params = [(2.0 / 255.0, -1.0), (1.0 / 255.0, 0.0), (1.0 / 128.0, 0.25)];
     for &dt in f16_dtypes(&ctx) {
-        let sv = round_dt(-13.75, dt);
         for &(scale, bias) in &params {
             for (b, h, w, so, oo) in RGB8_CASES {
                 let total = b * h * w * 3;
@@ -438,25 +428,18 @@ fn rgb8_hwc_to_chw_affine_parity_vec4_scalar_and_slack_safety() {
                 for (k, &edge) in [0u8, 1, 127, 128, 254, 255].iter().enumerate().take(total) {
                     src[so + k] = edge;
                 }
-                let (sb, tot) = (ctx.upload(&src).unwrap(), oo + total + 6);
-                let out = upload_dtype(&ctx, &vec![sv; tot], dt);
-                rgb8_hwc_to_chw_affine(&ctx, sb.raw(), out.raw(), b, h, w, so, oo, scale, bias, dt).unwrap();
-                let got = read_dtype(&ctx, out.raw(), tot, dt);
-                if total > 0 {
-                    assert_affine_parity(
-                        &got[oo..oo + total],
-                        &src[so..so + total],
-                        (b, h, w),
-                        scale,
-                        bias,
-                        dt,
-                    );
-                }
-                assert!(got[..oo].iter().all(|&v| v == sv) && got[oo + total..].iter().all(|&v| v == sv));
+                let sb = ctx.upload(&src).unwrap();
+                check_sent_with(
+                    &ctx,
+                    (oo, total, 6),
+                    (-13.75, dt),
+                    |o| rgb8_hwc_to_chw_affine(&ctx, sb.raw(), o, b, h, w, so, oo, scale, bias, dt).unwrap(),
+                    |sl| assert_affine_parity(sl, &src[so..so + total], (b, h, w), scale, bias, dt),
+                );
             }
         }
     }
-    assert!(ctx.kernels_without_registry().is_empty());
+    assert_registered(&ctx);
 }
 
 #[test]
@@ -509,5 +492,5 @@ fn rgb8_hwc_to_chw_affine_batch_single_dispatch_and_parity() {
                 .is_some()
         );
     }
-    assert!(ctx.kernels_without_registry().is_empty());
+    assert_registered(&ctx);
 }

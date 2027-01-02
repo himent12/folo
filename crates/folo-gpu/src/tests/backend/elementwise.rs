@@ -9,41 +9,13 @@ use crate::tests::on_dev;
 #[test]
 fn unary_ops_and_gradients() {
     let dev = dev!();
+    #[rustfmt::skip]
     let ops = [
-        U::Neg,
-        U::Abs,
-        U::Exp,
-        U::Log,
-        U::Sqrt,
-        U::Rsqrt,
-        U::Recip,
-        U::Square,
-        U::Sin,
-        U::Cos,
-        U::Tanh,
-        U::Sigmoid,
-        U::Silu,
-        U::Gelu,
-        U::Relu,
-        U::LeakyRelu(0.1),
-        U::Hardswish,
-        U::Softplus,
-        U::Clamp(-0.5, 0.7),
-        U::PowScalar(2.0),
-        U::PowScalar(0.5),
-        U::PowScalar(3.0),
-        U::PowScalar(-1.5),
-        U::AddScalar(0.5),
-        U::MulScalar(-2.0),
-        U::RSubScalar(1.0),
-        U::RDivScalar(2.0),
-        U::DivScalar(4.0),
-        U::MaxScalar(0.1),
-        U::MinScalar(-0.1),
-        U::Floor,
-        U::Ceil,
-        U::Round,
-        U::Sign,
+        U::Neg, U::Abs, U::Exp, U::Log, U::Sqrt, U::Rsqrt, U::Recip, U::Square, U::Sin, U::Cos, U::Tanh,
+        U::Sigmoid, U::Silu, U::Gelu, U::Relu, U::LeakyRelu(0.1), U::Hardswish, U::Softplus,
+        U::Clamp(-0.5, 0.7), U::PowScalar(2.0), U::PowScalar(0.5), U::PowScalar(3.0), U::PowScalar(-1.5),
+        U::AddScalar(0.5), U::MulScalar(-2.0), U::RSubScalar(1.0), U::RDivScalar(2.0), U::DivScalar(4.0),
+        U::MaxScalar(0.1), U::MinScalar(-0.1), U::Floor, U::Ceil, U::Round, U::Sign,
     ];
     for (shape, seed) in [([7usize, 9], 1u64), ([4, 16], 2)] {
         let (x, pos) = (uniform(&shape, -4.0, 4.0, seed), uniform(&shape, 0.1, 4.0, seed + 10));

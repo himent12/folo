@@ -93,30 +93,40 @@ fn record_trimmed(
 }
 
 #[test]
-fn a_pure_call_replays_and_its_results_are_its_own() {
-    let ((_ctx, _g), fx, plans) =
-        ((gpu!(), no_grad()), PlanFix::new(crate::init().unwrap()), ForwardPlans::new());
+fn pure_nested_and_panicking_calls_replay_and_recover() {
+    let (_ctx, _g, d) = (gpu!(), no_grad(), crate::init().unwrap());
+    let (fx, plans, inner, outer) =
+        (PlanFix::new(d), ForwardPlans::new(), ForwardPlans::new(), ForwardPlans::new());
+    let neg_x = fx.x.mul_scalar(-1.0).unwrap();
+
     let held: Vec<_> = (0..5).map(|_| fx.run(&plans, &[0], &fx.x).unwrap()).collect();
     assert!(plans.replays() == 3 && held.iter().all(|o| vals(o) == fx.want));
-    let out = fx.run(&plans, &[0], &fx.x.mul_scalar(-1.0).unwrap()).unwrap();
+    let out = fx.run(&plans, &[0], &neg_x).unwrap();
     assert_eq!((plans.replays(), vals(&out)), (4, vec![2.5, 0.0, 0.0, 0.0]));
     assert!(held.iter().all(|o| vals(o) == fx.want));
-}
 
-#[test]
-fn a_call_inside_a_recording_runs_as_part_of_it() {
-    let ((_ctx, _g), fx, inner, outer) =
-        ((gpu!(), no_grad()), PlanFix::new(crate::init().unwrap()), ForwardPlans::new(), ForwardPlans::new());
     (0..3).for_each(|_| _ = fx.run(&inner, &[0], &fx.x).unwrap());
     assert_eq!(inner.replays(), 1);
     let twice =
         |x: &Tensor| -> Result<Vec<Tensor>> { Ok(vec![fx.run(&inner, &[0], x)?[0].mul_scalar(2.0)?]) };
     let want2: Vec<f32> = fx.want.iter().map(|v| v * 2.0).collect();
     (0..4).for_each(|_| assert_eq!(vals(&outer.run(&[0], &fx.x, &|f| fx.list(f), twice).unwrap()), want2));
-    let neg_x = fx.x.mul_scalar(-1.0).unwrap();
     assert_eq!(outer.replays(), 2);
     assert_eq!(vals(&outer.run(&[0], &neg_x, &|f| fx.list(f), twice).unwrap()), [5.0, 0.0, 0.0, 0.0]);
     assert_eq!(outer.replays(), 3);
+
+    let p_rec = ForwardPlans::new();
+    fx.run(&p_rec, &[0], &fx.x).unwrap();
+    let boom = |x: &Tensor| -> Result<Vec<Tensor>> {
+        let _ = x.mul(&fx.w)?;
+        panic!("recorded")
+    };
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        p_rec.run(&[0], &fx.x, &|f| fx.list(f), boom)
+    }));
+    assert!(r.is_err() && !crate::context_for(d).unwrap().recording());
+    (0..3).for_each(|_| assert_eq!(vals(&fx.run(&p_rec, &[0], &fx.x).unwrap()), fx.want));
+    assert_eq!(p_rec.replays(), 1);
 }
 
 #[test]
@@ -148,23 +158,6 @@ fn uploads_and_unlisted_tensors_make_a_call_unplannable() {
         check(&both, &fx.want, None, &|x| fx.call(x))
     };
     assert_eq!(plans.refusal(), None);
-}
-
-#[test]
-fn a_panic_while_recording_leaves_the_owner_usable() {
-    let (_ctx, _g, d) = (gpu!(), no_grad(), crate::init().unwrap());
-    let (fx, plans) = (PlanFix::new(d), ForwardPlans::new());
-    fx.run(&plans, &[0], &fx.x).unwrap();
-    let boom = |x: &Tensor| -> Result<Vec<Tensor>> {
-        let _ = x.mul(&fx.w)?;
-        panic!("recorded")
-    };
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        plans.run(&[0], &fx.x, &|f| fx.list(f), boom)
-    }));
-    assert!(r.is_err() && !crate::context_for(d).unwrap().recording());
-    (0..3).for_each(|_| assert_eq!(vals(&fx.run(&plans, &[0], &fx.x).unwrap()), fx.want));
-    assert_eq!(plans.replays(), 1);
 }
 
 #[test]
@@ -748,11 +741,32 @@ fn independent_steps_side_by_side_keep_every_step_and_bit() {
     }
 }
 
-/// A level counts on buffers that are unused in its pass, so each replay opens its own.
+/// A short plan in a loop still starts the GPU promptly, and side-by-side replays in one batch open their own passes.
 #[test]
-fn side_by_side_replays_of_one_batch_start_their_own_pass() {
+fn short_plans_and_side_by_side_replays_in_one_batch() {
     let Some((ctx, d)) = alloc_private_dev() else { return };
     let _g = no_grad();
+    let x_short = dev_gen(d, 64, |i| i as f32);
+    let call_short = |x: &Tensor| -> Result<Vec<Tensor>> {
+        (0..4).try_fold(x.add_scalar(1.0)?, |acc, _| acc.add_scalar(1.0)).map(|t| vec![t])
+    };
+    let submissions = [false, true].map(|on| {
+        ctx.set_plan_levels(on);
+        let plans = ForwardPlans::new();
+        let run = || plans.run(&[0], &x_short, &|_| {}, call_short).unwrap();
+        (0..2).for_each(|_| drop(run()));
+        ctx.sync().unwrap();
+        let before = ctx.work_stats().submissions;
+        let mut last = run();
+        for _ in 1..200 {
+            last = run();
+        }
+        let subs = ctx.work_stats().submissions - before;
+        assert_eq!((vals(&last)[1], plans.replays()), (6.0, 200), "levels {on}");
+        subs
+    });
+    assert!(submissions[1] * 4 >= submissions[0] * 3 && submissions[0] > 10, "{submissions:?}");
+
     ctx.set_flush_interval(1000);
     let x = dev_gen(d, 4096, |i| i as f32 * 0.01);
     let call = |x: &Tensor| -> Result<Vec<Tensor>> { Ok(vec![x.sigmoid()?]) };
@@ -765,40 +779,12 @@ fn side_by_side_replays_of_one_batch_start_their_own_pass() {
         let (before, batches) = (ctx.pipeline_sets(), ctx.work_stats().submissions);
         let held = [run(), run()];
         assert_eq!(
-            (ctx.pipeline_sets() - before, ctx.work_stats().submissions - batches),
-            (sets, 0),
+            (ctx.pipeline_sets() - before, ctx.work_stats().submissions - batches, plans.replays()),
+            (sets, 0, 2),
             "levels {on}"
         );
         assert_eq!(bits(&held[0]), bits(&held[1]));
-        assert_eq!(plans.replays(), 2);
     }
-}
-
-/// A plan shorter than a batch never submits by itself. Replayed in a loop, it still starts the GPU as often as before.
-#[test]
-fn short_plans_in_a_loop_do_not_pile_up_in_one_batch() {
-    let Some((ctx, d)) = alloc_private_dev() else { return };
-    let _g = no_grad();
-    let x = dev_gen(d, 64, |i| i as f32);
-    let call = |x: &Tensor| -> Result<Vec<Tensor>> {
-        (0..4).try_fold(x.add_scalar(1.0)?, |acc, _| acc.add_scalar(1.0)).map(|t| vec![t])
-    };
-    let submissions = [false, true].map(|on| {
-        ctx.set_plan_levels(on);
-        let plans = ForwardPlans::new();
-        let run = || plans.run(&[0], &x, &|_| {}, call).unwrap();
-        (0..2).for_each(|_| drop(run()));
-        ctx.sync().unwrap();
-        let before = ctx.work_stats().submissions;
-        let mut last = run();
-        for _ in 1..200 {
-            last = run();
-        }
-        let submissions = ctx.work_stats().submissions - before;
-        assert_eq!((vals(&last)[1], plans.replays()), (6.0, 200), "levels {on}");
-        submissions
-    });
-    assert!(submissions[1] * 4 >= submissions[0] * 3 && submissions[0] > 10, "{submissions:?}");
 }
 
 /// Plans of several sizes, called in turns without a wait and fed with each other's results, give the bits of the eager

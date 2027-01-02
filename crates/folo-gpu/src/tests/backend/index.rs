@@ -5,7 +5,7 @@ use folo_core::{DType, Tensor};
 use super::fixtures::{FreshCtx, assert_same, check, check_one, dev, randn};
 use crate::GpuContext;
 use crate::kernels::strided::{self, Indices};
-use crate::tests::{Rng, gpu, on_dev, read_pod, upload_pod};
+use crate::tests::{Rng, assert_bits_eq, gpu, on_dev, read_pod, upload_pod};
 
 #[test]
 fn index_ops() {
@@ -229,11 +229,7 @@ fn check_source_order(
         } else {
             strided::index_add(ctx, out.raw(), (outer, d, inner), ix, src.raw()).unwrap();
         }
-        let got = read_pod::<f32>(ctx, out.raw(), want.len());
-        let same = |(g, w): &(&f32, &f32)| g.to_bits() == w.to_bits() || (g.is_nan() && w.is_nan());
-        let changed = got.iter().zip(&want).filter(|p| !same(p)).count();
-        let n = want.len();
-        assert_eq!(changed, 0, "of {n}: {outer} {d} {inner} {l}, scatter {scatter}, i64 {i64}");
+        assert_bits_eq(&read_pod::<f32>(ctx, out.raw(), want.len()), &want);
     }
 }
 

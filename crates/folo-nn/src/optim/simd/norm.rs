@@ -1,8 +1,8 @@
 //! 1-pass overflow-safe online-rescaled norm accumulators, scaling, and AMP unscale/finiteness CPU kernels.
 
-use super::avx2_dispatch;
+use super::avx2_select;
 #[cfg(target_arch = "x86_64")]
-use super::avx2_unroll32;
+use super::{avx2_loop8, avx2_unroll32};
 
 /// Overflow- and underflow-safe representation of a sum of squares `Σ xᵢ² = scale² · ssq` with
 /// `scale >= 0` and `ssq >= 0` (Hammarling / LAPACK `lassq` online rescaling).
@@ -98,15 +98,13 @@ pub(crate) fn scale_slice_f64(buf: &mut [f32], scale: f64) {
 
 /// In-place `buf[i] *= factor`.
 pub(crate) fn scale_slice(buf: &mut [f32], factor: f32) {
-    avx2_dispatch!(scale_avx2::<false>(buf, factor, 1.0));
-    scale_scalar::<false>(buf, factor, 1.0);
+    avx2_select!(scale_avx2::<false>(buf, factor, 1.0), scale_scalar::<false>(buf, factor, 1.0));
 }
 
 /// In-place 1-pass two-factor scaling `buf[i] = (buf[i] * f1) * f2`, used when a single `f32` clip factor
 /// would be subnormal or underflow to zero on extreme finite gradients (e.g. near `f32::MAX`).
 pub(crate) fn scale2_slice(buf: &mut [f32], f1: f32, f2: f32) {
-    avx2_dispatch!(scale_avx2::<true>(buf, f1, f2));
-    scale_scalar::<true>(buf, f1, f2);
+    avx2_select!(scale_avx2::<true>(buf, f1, f2), scale_scalar::<true>(buf, f1, f2));
 }
 
 #[inline]
@@ -141,17 +139,19 @@ unsafe fn scale_avx2<const TWO: bool>(buf: &mut [f32], f1: f32, f2: f32) {
 
 /// Read-only 1-pass finiteness check over an `f32` slice (avoids write traffic when `inv_scale == 1.0`).
 pub(crate) fn check_finite_slice(src: &[f32]) -> bool {
-    avx2_dispatch!(scan_finite_avx2::<false>(src.as_ptr().cast_mut(), src.len(), 1.0));
+    let (p, n) = (src.as_ptr().cast_mut(), src.len());
     // SAFETY: `UNSCALE = false` only reads `src`.
-    unsafe { scan_finite_scalar::<false>(src.as_ptr().cast_mut(), src.len(), 1.0) }
+    avx2_select!(scan_finite_avx2::<false>(p, n, 1.0), unsafe { scan_finite_scalar::<false>(p, n, 1.0) })
 }
 
 /// Fused in-place AMP unscale + finiteness check: multiplies every element of `buf` by `inv_scale` and
 /// returns `true` iff every resulting value is finite.
 pub(crate) fn unscale_check_slice(buf: &mut [f32], inv_scale: f32) -> bool {
-    avx2_dispatch!(scan_finite_avx2::<true>(buf.as_mut_ptr(), buf.len(), inv_scale));
-    // SAFETY: `buf` is uniquely borrowed for `buf.len()` elements.
-    unsafe { scan_finite_scalar::<true>(buf.as_mut_ptr(), buf.len(), inv_scale) }
+    let (p, n) = (buf.as_mut_ptr(), buf.len());
+    // SAFETY: `buf` is uniquely borrowed for `n` elements.
+    avx2_select!(scan_finite_avx2::<true>(p, n, inv_scale), unsafe {
+        scan_finite_scalar::<true>(p, n, inv_scale)
+    })
 }
 
 #[inline]
@@ -208,39 +208,40 @@ unsafe fn scan_finite_avx2<const UNSCALE: bool>(ptr: *mut f32, n: usize, inv_sca
         i += 32;
     }
     let mut bad = _mm256_or_si256(bad0, bad1);
-    while i + 8 <= n {
-        // SAFETY: `i + 8 <= n`; same pointer preconditions as above.
-        unsafe {
-            bad = _mm256_or_si256(bad, check8!(i));
-        }
-        i += 8;
-    }
+    avx2_loop8!(i, n, {
+        bad = _mm256_or_si256(bad, check8!(i));
+    });
     let vec_finite = _mm256_testz_si256(bad, bad) != 0;
     // SAFETY: `ptr.add(i)` is valid for `n - i` reads (and writes when `UNSCALE`).
-    let tail_finite = unsafe { scan_finite_scalar::<UNSCALE>(ptr.add(i), n - i, inv_scale) };
-    vec_finite & tail_finite
+    vec_finite & unsafe { scan_finite_scalar::<UNSCALE>(ptr.add(i), n - i, inv_scale) }
 }
 
 /// Read-only 1-pass finiteness check + `f64` sum of squares over an `f32` slice (avoids write traffic when
 /// `inv_scale == 1.0`).
 pub(crate) fn check_sum_sq_f64_slice(src: &[f32]) -> (bool, f64) {
-    avx2_dispatch!(scan_sum_sq_f64_avx2::<false, true>(src.as_ptr().cast_mut(), src.len(), 1.0));
+    let (p, n) = (src.as_ptr().cast_mut(), src.len());
     // SAFETY: `UNSCALE = false` only reads `src`.
-    unsafe { scan_sum_sq_f64_scalar::<false, true>(src.as_ptr().cast_mut(), src.len(), 1.0) }
+    avx2_select!(scan_sum_sq_f64_avx2::<false, true>(p, n, 1.0), unsafe {
+        scan_sum_sq_f64_scalar::<false, true>(p, n, 1.0)
+    })
 }
 
 /// Fused in-place AMP unscale + finiteness check + `f64` sum-of-squares over one gradient buffer.
 pub(crate) fn unscale_check_sum_sq_slice(buf: &mut [f32], inv_scale: f32) -> (bool, f64) {
-    avx2_dispatch!(scan_sum_sq_f64_avx2::<true, true>(buf.as_mut_ptr(), buf.len(), inv_scale));
-    // SAFETY: `buf` is uniquely borrowed for `buf.len()` elements.
-    unsafe { scan_sum_sq_f64_scalar::<true, true>(buf.as_mut_ptr(), buf.len(), inv_scale) }
+    let (p, n) = (buf.as_mut_ptr(), buf.len());
+    // SAFETY: `buf` is uniquely borrowed for `n` elements.
+    avx2_select!(scan_sum_sq_f64_avx2::<true, true>(p, n, inv_scale), unsafe {
+        scan_sum_sq_f64_scalar::<true, true>(p, n, inv_scale)
+    })
 }
 
 /// Sum of squares `Σ (v as f64)²` over an `f32` slice, vectorized in `f64` with AVX2.
 pub(crate) fn sum_sq_f64_slice(src: &[f32]) -> f64 {
-    avx2_dispatch!(scan_sum_sq_f64_avx2::<false, false>(src.as_ptr().cast_mut(), src.len(), 1.0).1);
+    let (p, n) = (src.as_ptr().cast_mut(), src.len());
     // SAFETY: `UNSCALE = false` only reads `src`.
-    unsafe { scan_sum_sq_f64_scalar::<false, false>(src.as_ptr().cast_mut(), src.len(), 1.0).1 }
+    avx2_select!(scan_sum_sq_f64_avx2::<false, false>(p, n, 1.0).1, unsafe {
+        scan_sum_sq_f64_scalar::<false, false>(p, n, 1.0).1
+    })
 }
 
 #[inline]
@@ -312,11 +313,7 @@ unsafe fn scan_sum_sq_f64_avx2<const UNSCALE: bool, const CHECK_FINITE: bool>(
         }
         i += 16;
     }
-    while i + 8 <= n {
-        // SAFETY: `i + 8 <= n`; same pointer preconditions as above.
-        unsafe { accum8!(i, acc0, acc1) };
-        i += 8;
-    }
+    avx2_loop8!(i, n, { accum8!(i, acc0, acc1) });
 
     let sum_v = _mm256_add_pd(_mm256_add_pd(acc0, acc1), _mm256_add_pd(acc2, acc3));
     let mut lanes = [0.0f64; 4];

@@ -13,15 +13,11 @@ use crate::tests::{alloc_private_dev, trace_with};
 #[test]
 fn layer_norm_adaln_matches_cpu_all_paths() {
     let dev = dev!();
+    #[rustfmt::skip]
     let cases: &[(&[usize], &str)] = &[
-        (&[2, 16, 32], "vec4 cached"),
-        (&[2, 12, 19], "scalar cached"),
-        (&[1, 2, 4128], "vec4 uncached"),
-        (&[1, 2, 1029], "scalar uncached"),
-        (&[2, 320, 64], "split-k vec4"),
-        (&[2, 270, 17], "split-k scalar"),
-        (&[4, 32], "rank2 vec4"),
-        (&[2, 4, 4, 24], "rank4 vec4"),
+        (&[2, 16, 32], "vec4 cached"), (&[2, 12, 19], "scalar cached"), (&[1, 2, 4128], "vec4 uncached"),
+        (&[1, 2, 1029], "scalar uncached"), (&[2, 320, 64], "split-k vec4"),
+        (&[2, 270, 17], "split-k scalar"), (&[4, 32], "rank2 vec4"), (&[2, 4, 4, 24], "rank4 vec4"),
     ];
     for (idx, &(shape, label)) in cases.iter().enumerate() {
         let (b, d, s) = (shape[0], *shape.last().unwrap(), 5000 + idx as u64 * 5);
@@ -132,14 +128,13 @@ fn adaln_and_swiglu_selective_grads_f16_traces_and_plans() {
         randn_s(&[2, 16], 5405, 0.3),
     ];
     let go = randn(&[2, 12, 16], 5406);
-    for need in [
-        [false, true, false, true, false],
-        [false, false, true, false, true],
-        [true, false, false, true, false],
-        [true, false, false, false, true],
-        [true, true, true, false, false],
-        [true, false, false, false, false],
-    ] {
+    #[rustfmt::skip]
+    let masks = [
+        [false, true, false, true, false], [false, false, true, false, true],
+        [true, false, false, true, false], [true, false, false, false, true],
+        [true, true, true, false, false], [true, false, false, false, false],
+    ];
+    for need in masks {
         check_selective_grads(dev, &ins, &need, &go, 3e-4, 4e-4, &format!("adaln sel {need:?}"), |v| {
             v[0].layer_norm_adaln(Some(&v[1]), Some(&v[2]), Some(&v[3]), Some(&v[4]), 1e-5)
         });

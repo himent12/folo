@@ -79,12 +79,10 @@ fn group_norm_film_act_selective_grads_f16_edge_cases_and_plans() {
         randn_s(&[2, 8], 4305, 0.3),
     ];
     let go = randn(&[2, 8, 4, 4], 4306);
+    #[rustfmt::skip]
     let masks = [
-        [false, true, false, true, false],
-        [false, false, true, false, true],
-        [true, false, false, true, true],
-        [true, true, true, false, false],
-        [true, false, false, false, false],
+        [false, true, false, true, false], [false, false, true, false, true],
+        [true, false, false, true, true], [true, true, true, false, false], [true, false, false, false, false],
     ];
     for need in masks {
         check_selective_grads(dev, &ins, &need, &go, 3e-4, 4e-4, &format!("gn_film sel {need:?}"), |v| {
@@ -505,16 +503,12 @@ fn adagn_act_streaming_zero_input_large_gamma_stays_finite() {
     // 5. Cross-channel mixed lanes (normal, `3e38`, `+Inf`, `NaN`) spanning every `vec4` boundary.
     let (c_cc, hw_cc) = (8usize, 1025usize);
     let mut x_cc = vec![0.0f32; c_cc * hw_cc];
-    for (u, sgn) in [
-        (256, 1.0),
-        (512, -1.0),
-        (768, 1.0),
-        (1024, -1.0),
-        (1025, 1.0),
-        (1281, -1.0),
-        (1537, 1.0),
-        (1793, -1.0),
-    ] {
+    #[rustfmt::skip]
+    let pairs = [
+        (256, 1.0), (512, -1.0), (768, 1.0), (1024, -1.0),
+        (1025, 1.0), (1281, -1.0), (1537, 1.0), (1793, -1.0),
+    ];
+    for (u, sgn) in pairs {
         (x_cc[u * 4], x_cc[u * 4 + 1]) = (4.0 * sgn, -4.0 * sgn);
     }
     let rstd_cc =

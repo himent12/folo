@@ -1,6 +1,6 @@
 //! The fused Muon step's groups and declines (`kernels::muon`): split groups match one-group bit for bit.
 
-use super::{Rng, gpu, tensor};
+use super::{Rng, assert_registered, gpu, tensor};
 use crate::GpuContext as Ctx;
 use crate::kernels::muon::{MAX_STEPS, MuonMatrix, MuonSettings, muon_step_within};
 
@@ -96,38 +96,36 @@ fn assert_groups_match(ctx: &Ctx, s: &MuonSettings, tag: &str) {
     }
 }
 
-#[test]
-fn muon_polar_groups_match_one_group() {
-    let coeffs = [
-        (4.216_272_4, -12.289_586, 9.009_986),
-        (4.152_54, -11.770_327, 8.558_353),
-        (3.887_979, -9.771_957, 6.839_154_7),
-        (3.287_126, -5.261_409, 3.046_717_4),
-    ];
-    assert_groups_match(&gpu!(), &mk_settings(4, false, &coeffs, &[]), "polar");
-}
+const POLAR_COEFFS: [C3; 4] = [
+    (4.216_272_4, -12.289_586, 9.009_986),
+    (4.152_54, -11.770_327, 8.558_353),
+    (3.887_979, -9.771_957, 6.839_154_7),
+    (3.287_126, -5.261_409, 3.046_717_4),
+];
 
 #[test]
-fn muon_cs9_groups_match_one_group() {
+fn muon_groups_match_one_group() {
     let ctx = gpu!();
-    let coeffs = [
+    let cs9 = [
         (-1.149_836, 0.234_306_05, -0.042_710_006, 0.069_763_21, 135.661_48),
         (-1.158_462, 0.242_525_31, -0.298_174_05, 0.491_120_82, 113.502_03),
         (-1.261_140_8, 0.343_998, -1.070_805_2, 1.935_225_4, 29.709_389),
     ];
-    assert_groups_match(&ctx, &mk_settings(3, true, &[], &coeffs), "cs9");
-    assert!(ctx.kernels_without_registry().is_empty());
+    assert_groups_match(&ctx, &mk_settings(4, false, &POLAR_COEFFS, &[]), "polar");
+    assert_groups_match(&ctx, &mk_settings(3, true, &[], &cs9), "cs9");
+    let uni = MuonSettings::uniform(0.9, true, (3.4445, -4.775, 2.0315), 5, 1e-7, 0.5);
+    assert_groups_match(&ctx, &uni, "uniform");
+    for (max_bytes, bindings, what) in [(1 << 30, 4, "four bindings"), (LARGEST - 4, 8, "past binding size")]
+    {
+        let (ran, before, after) = run_with(&ctx, max_bytes, bindings, &uni);
+        assert!(!ran && before == after, "{what}");
+    }
+    assert_registered(&ctx);
 }
 
 #[test]
 fn muon_normuon_and_cautious_groups_match_one_group_and_min_bindings() {
     let ctx = gpu!();
-    let coeffs = [
-        (4.216_272_4, -12.289_586, 9.009_986),
-        (4.152_54, -11.770_327, 8.558_353),
-        (3.887_979, -9.771_957, 6.839_154_7),
-        (3.287_126, -5.261_409, 3.046_717_4),
-    ];
     let max_b = ctx.caps().max_storage_buffers as usize;
     for (tag, beta2, cautious, per_lr) in [
         ("normuon", Some(0.95), false, false),
@@ -135,9 +133,8 @@ fn muon_normuon_and_cautious_groups_match_one_group_and_min_bindings() {
         ("normuon+cautious", Some(0.95), true, true),
         ("per_lr_legacy", None, false, true),
     ] {
-        let mut s = mk_settings(4, false, &coeffs, &[]);
-        s.normuon_beta2 = beta2;
-        s.cautious = cautious;
+        let mut s = mk_settings(4, false, &POLAR_COEFFS, &[]);
+        (s.normuon_beta2, s.cautious) = (beta2, cautious);
         let (ran_w, before_p, whole_p, before_v, whole_v) =
             run_with_ext(&ctx, 1 << 30, max_b, &s, true, per_lr);
         assert!(ran_w && before_p.iter().zip(&whole_p).all(|(b, w)| b != w), "{tag} whole");
@@ -157,22 +154,5 @@ fn muon_normuon_and_cautious_groups_match_one_group_and_min_bindings() {
         let (ran_d, bp, ap, bv, av) = run_with_ext(&ctx, 1 << 30, 4, &s, true, per_lr);
         assert!(!ran_d && bp == ap && bv == av, "{tag} declined at 4 bindings");
     }
-    assert!(ctx.kernels_without_registry().is_empty());
-}
-
-#[test]
-fn muon_groups_match_one_group() {
-    let s = MuonSettings::uniform(0.9, true, (3.4445, -4.775, 2.0315), 5, 1e-7, 0.5);
-    assert_groups_match(&gpu!(), &s, "uniform");
-}
-
-#[test]
-fn muon_declines_without_writing() {
-    let ctx = gpu!();
-    let s = MuonSettings::uniform(0.9, true, (3.4445, -4.775, 2.0315), 5, 1e-7, 0.5);
-    for (max_bytes, bindings, what) in [(1 << 30, 4, "four bindings"), (LARGEST - 4, 8, "past binding size")]
-    {
-        let (ran, before, after) = run_with(&ctx, max_bytes, bindings, &s);
-        assert!(!ran && before == after, "{what}");
-    }
+    assert_registered(&ctx);
 }

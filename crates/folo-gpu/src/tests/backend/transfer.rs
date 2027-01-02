@@ -7,22 +7,10 @@ use crate::tests::{read_pod, upload_pod};
 
 const ALL_DTYPES: [DType; 5] = [DType::F32, DType::F16, DType::U8, DType::U32, DType::I64];
 
+#[rustfmt::skip]
 const F16_ROUND_EDGES: &[f32] = &[
-    1.0 + 1.0 / 2048.0,
-    1.0 + 3.0 / 2048.0,
-    2049.0,
-    2051.0,
-    65504.0,
-    65519.0,
-    65520.0,
-    6.0e-8,
-    2.9802322e-8,
-    2.9802326e-8,
-    5.9604645e-8 * 1.5,
-    6.1035156e-5,
-    6.1e-5,
-    1e-10,
-    -3.0e-5,
+    1.0 + 1.0 / 2048.0, 1.0 + 3.0 / 2048.0, 2049.0, 2051.0, 65504.0, 65519.0, 65520.0, 6.0e-8,
+    2.9802322e-8, 2.9802326e-8, 5.9604645e-8 * 1.5, 6.1035156e-5, 6.1e-5, 1e-10, -3.0e-5,
 ];
 
 fn sign_mirror_i64(mut v: Vec<i64>) -> Vec<i64> {
@@ -128,28 +116,10 @@ fn strided_copies_all_dtypes() {
 #[test]
 fn casts_all_pairs() {
     let dev = dev!();
+    #[rustfmt::skip]
     let vals = [
-        0.0f32,
-        -0.0,
-        1.0,
-        -1.0,
-        1.7,
-        -1.7,
-        255.4,
-        256.0,
-        300.0,
-        -300.0,
-        65504.0,
-        70000.0,
-        3e9,
-        5e9,
-        -3e9,
-        1e19,
-        -1e19,
-        f32::INFINITY,
-        f32::NEG_INFINITY,
-        f32::NAN,
-        0.25,
+        0.0f32, -0.0, 1.0, -1.0, 1.7, -1.7, 255.4, 256.0, 300.0, -300.0, 65504.0, 70000.0, 3e9, 5e9,
+        -3e9, 1e19, -1e19, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 0.25,
     ];
     let f = Tensor::from_slice(&vals, [vals.len()]).unwrap();
     let ints = Tensor::from_slice(
@@ -180,24 +150,16 @@ fn casts_all_pairs() {
 #[test]
 fn casts_round_like_the_cpu() {
     let dev = dev!();
-    let ints = sign_mirror_i64(vec![
-        (1 << 62) + (1 << 38) + 1024,
-        (1 << 24) + 1,
-        (1 << 24) + 3,
-        (1 << 25) + 2,
-        2049,
-        2051,
-        4097,
-        65519,
-        65520,
-        65535,
-        (1i64 << 53) + 1,
-        (1 << 54) + 3,
-        i64::MAX,
-        i64::MAX - 1,
-        4294967295,
-        16777217 * 3,
+    let mut ints: Vec<i64> = (54..63).map(|k| (1i64 << k) + (1 << (k - 24)) + 1).collect();
+    #[rustfmt::skip]
+    ints.extend([
+        (1 << 62) + (1 << 38) - 1, (1 << 62) + (1 << 38), (1 << 62) + (1 << 38) + 1024,
+        (1 << 62) + (3 << 38), (1 << 24) - 1, 1 << 24, (1 << 24) + 1, (1 << 24) + 3, (1 << 25) + 2,
+        0, 1, 7, 2049, 2051, 4097, 65519, 65520, 65535, 1 << 53, (1i64 << 53) + 1, (1 << 54) + 3,
+        i64::MAX, i64::MAX - 1, 4294967295, 16777217 * 3,
+        i64::MIN + (1 << 39) + 1, i64::MIN + (1 << 39) - 1,
     ]);
+    let ints = sign_mirror_i64(ints);
     let i = Tensor::from_slice(&ints, [ints.len()]).unwrap();
     let u = Tensor::from_slice(&ints.iter().map(|&v| v as u32).collect::<Vec<_>>(), [ints.len()]).unwrap();
     let mut fl = F16_ROUND_EDGES.to_vec();
@@ -207,38 +169,6 @@ fn casts_round_like_the_cpu() {
         [(&i, DType::F32), (&i, DType::F16), (&u, DType::F32), (&u, DType::F16), (&f, DType::F16)]
     {
         check_same(dev, src, &format!("{} -> {to}", src.dtype()), |t| t.to_dtype(to).unwrap());
-    }
-}
-
-#[test]
-fn casts_i64_to_float_round_once() {
-    let dev = dev!();
-    let mut ints: Vec<i64> = (54..63).map(|k| (1i64 << k) + (1 << (k - 24)) + 1).collect();
-    ints.extend([
-        (1 << 62) + (1 << 38) - 1,
-        (1 << 62) + (1 << 38),
-        (1 << 62) + (3 << 38),
-        i64::MAX,
-        i64::MAX - 1,
-        0,
-        1,
-        7,
-        2049,
-        65519,
-        65520,
-        (1 << 24) - 1,
-        1 << 24,
-        (1 << 24) + 1,
-        (1 << 24) + 3,
-        1 << 53,
-        (1 << 53) + 1,
-        i64::MIN + (1 << 39) + 1,
-        i64::MIN + (1 << 39) - 1,
-    ]);
-    let ints = sign_mirror_i64(ints);
-    let i = Tensor::from_slice(&ints, [ints.len()]).unwrap();
-    for to in [DType::F32, DType::F16] {
-        check_same(dev, &i, &format!("i64 -> {to}"), |t| t.to_dtype(to).unwrap());
     }
 }
 
@@ -270,14 +200,9 @@ fn download_async_matches_to_vec() {
     assert_eq!(gi.to_vec::<i64>().unwrap(), vec![-3, 0, 7, i64::MAX]);
     let e = Tensor::zeros([0, 4]).to_device(dev).unwrap();
     assert_eq!(pollster::block_on(crate::download_async(&ctx, &e)).unwrap().dims(), [0, 4]);
-}
-
-#[test]
-fn download_async_copies_cpu_tensors() {
-    let Ok(ctx) = crate::GpuContext::shared() else { return };
-    let (x, _g) = (Tensor::from_vec(vec![1f32, 2.0, 3.0], [3]).unwrap(), no_grad());
-    let got = pollster::block_on(crate::download_async(&ctx, &x)).unwrap();
-    x.fill_assign(9.0).unwrap();
+    let (cx, _g) = (Tensor::from_vec(vec![1f32, 2.0, 3.0], [3]).unwrap(), no_grad());
+    let got = pollster::block_on(crate::download_async(&ctx, &cx)).unwrap();
+    cx.fill_assign(9.0).unwrap();
     assert_eq!(got.to_vec::<f32>().unwrap(), vec![1.0, 2.0, 3.0], "an independent copy");
 }
 
@@ -369,20 +294,10 @@ fn strided_fast_vec4_tiled_transpose_and_f16_cast() {
         t.narrow(1, 2, 34).unwrap().narrow(2, 3, 35).unwrap().transpose(1, 2).unwrap().contiguous().unwrap()
     });
 
+    #[rustfmt::skip]
     let mut fl: Vec<f32> = vec![
-        0.0,
-        -0.0,
-        1.0,
-        -1.0,
-        -65504.0,
-        -65520.0,
-        70000.0,
-        -70000.0,
-        f32::INFINITY,
-        f32::NEG_INFINITY,
-        f32::NAN,
-        f32::from_bits(0x7fc0_2000),
-        f32::from_bits(0xffc0_4000),
+        0.0, -0.0, 1.0, -1.0, -65504.0, -65520.0, 70000.0, -70000.0, f32::INFINITY,
+        f32::NEG_INFINITY, f32::NAN, f32::from_bits(0x7fc0_2000), f32::from_bits(0xffc0_4000),
     ];
     fl.extend_from_slice(F16_ROUND_EDGES);
     fl.extend((0..64).map(|k| f32::from_bits(0x3880_0000 + k * 0x1001)));

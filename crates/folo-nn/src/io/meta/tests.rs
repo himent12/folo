@@ -11,18 +11,10 @@ fn config_v1_v2_and_metadata_rules() {
     let v2_leg = |s, nc| ModelConfig::new_v2_spec(s, nc, FOLO2_SPEC_LEGACY).unwrap();
     let c = ModelConfig::new("n", 80).unwrap();
     let s = rt(&c);
+    #[rustfmt::skip]
     let v2_omit = [
-        "wide_p5",
-        "spatial_pe",
-        "area_attn",
-        "aifi_layers",
-        "fdr_cls_ctx",
-        "fdr_edge_sample",
-        "vit_backbone",
-        "convnext_backbone",
-        "sta_rich",
-        "sparse_refine_k",
-        "sparse_refine_layers",
+        "wide_p5", "spatial_pe", "area_attn", "aifi_layers", "fdr_cls_ctx", "fdr_edge_sample",
+        "vit_backbone", "convnext_backbone", "sta_rich", "sparse_refine_k", "sparse_refine_layers",
         "sparse_refine_iter",
     ];
     for k in ["iou_head", "spd_stem", "fullpad"].into_iter().chain(v2_omit) {
@@ -37,26 +29,17 @@ fn config_v1_v2_and_metadata_rules() {
         f(&mut m);
         m.validate().unwrap_err().to_string()
     };
-    for f in [
-        (|m: &mut ModelConfig| m.width = 0.5) as fn(&mut ModelConfig),
-        |m| m.iou_head = Some(true),
-        |m| m.fdr_loops = Some(1),
-        |m| m.mhc_neck = Some(true),
-        |m| m.wide_p5 = Some(true),
-        |m| m.spatial_pe = Some(true),
-        |m| m.area_attn = Some(true),
-        |m| m.aifi_layers = Some(1),
-        |m| m.fdr_cls_ctx = Some(true),
-        |m| m.fdr_edge_sample = Some(true),
-        |m| m.vit_backbone = Some("dinov2_s".into()),
-        |m| m.convnext_backbone = Some("convnext_t".into()),
-        |m| m.sta_rich = Some(true),
-        |m| m.sparse_refine_k = Some(300),
-        |m| m.sparse_refine_layers = Some(2),
+    #[rustfmt::skip]
+    let bad_v1: [fn(&mut ModelConfig); 16] = [
+        |m| m.width = 0.5, |m| m.iou_head = Some(true), |m| m.fdr_loops = Some(1),
+        |m| m.mhc_neck = Some(true), |m| m.wide_p5 = Some(true), |m| m.spatial_pe = Some(true),
+        |m| m.area_attn = Some(true), |m| m.aifi_layers = Some(1), |m| m.fdr_cls_ctx = Some(true),
+        |m| m.fdr_edge_sample = Some(true), |m| m.vit_backbone = Some("dinov2_s".into()),
+        |m| m.convnext_backbone = Some("convnext_t".into()), |m| m.sta_rich = Some(true),
+        |m| m.sparse_refine_k = Some(300), |m| m.sparse_refine_layers = Some(2),
         |m| m.sparse_refine_iter = Some(true),
-    ] {
-        let _ = mut_err(&c, f);
-    }
+    ];
+    bad_v1.into_iter().for_each(|f| _ = mut_err(&c, f));
     assert!(serde_json::from_str::<ModelConfig>(&s.replace("\"family\"", "\"x\":1,\"family\"")).is_err());
     assert!(Metadata::new(FileKind::Weights, c, vec!["a".into()], 640).is_err());
 
@@ -110,41 +93,19 @@ fn config_v1_v2_and_metadata_rules() {
     let rich = ModelConfig { vit_backbone: Some("vit_t".into()), sta_rich: Some(true), ..v2("s", 80) };
     rich.validate().unwrap();
     assert!(rt(&rich).contains("\"sta_rich\":true"));
-    for (base, f, why) in [
-        (
-            &v2l,
-            (|m: &mut ModelConfig| m.convnext_backbone = Some("convnext_xl".into())) as fn(&mut ModelConfig),
-            "unknown convnext_backbone",
-        ),
-        (
-            &v2l,
-            |m| {
-                m.convnext_backbone = Some("convnext_t".into());
-                m.vit_backbone = Some("vit_t".into());
-            },
-            "cannot be combined",
-        ),
+    type BadBb<'a> = (&'a ModelConfig, fn(&mut ModelConfig), &'static str);
+    #[rustfmt::skip]
+    let bad_bb: [BadBb<'_>; 8] = [
+        (&v2l, |m| m.convnext_backbone = Some("convnext_xl".into()), "unknown convnext_backbone"),
+        (&v2l, |m| { m.convnext_backbone = Some("convnext_t".into()); m.vit_backbone = Some("vit_t".into()); }, "cannot be combined"),
         (&v2l_leg, |m| m.convnext_backbone = Some("convnext_t".into()), "requires spec"),
-        (
-            &v2l,
-            |m| {
-                m.convnext_backbone = Some("convnext_t".into());
-                m.area_attn = Some(true);
-            },
-            "CNN backbone extensions",
-        ),
+        (&v2l, |m| { m.convnext_backbone = Some("convnext_t".into()); m.area_attn = Some(true); }, "CNN backbone extensions"),
         (&v2l, |m| m.sta_rich = Some(true), "sta_rich requires vit_backbone"),
         (&v2l, |m| m.vit_backbone = Some("vit_huge".into()), ""),
         (&v2l_leg, |m| m.vit_backbone = Some("dinov2_s".into()), ""),
-        (
-            &v2l,
-            |m| {
-                m.vit_backbone = Some("dinov2_s".into());
-                m.aifi_layers = Some(1);
-            },
-            "",
-        ),
-    ] {
+        (&v2l, |m| { m.vit_backbone = Some("dinov2_s".into()); m.aifi_layers = Some(1); }, ""),
+    ];
+    for (base, f, why) in bad_bb {
         let err = mut_err(base, f);
         assert!(err.contains(why), "{err}");
     }
@@ -166,37 +127,19 @@ fn config_v1_v2_and_metadata_rules() {
         v2w.validate().unwrap();
         rt(&v2w);
     }
-    for f in [
-        (|m: &mut ModelConfig| m.fdr_edge_sample = Some(true)) as fn(&mut ModelConfig),
-        |m| {
-            m.fdr_loops = Some(0);
-            m.fdr_edge_sample = Some(true);
-        },
-        |m| m.aifi_layers = Some(5),
-        |m| m.sparse_refine_k = Some(15),
-        |m| m.sparse_refine_k = Some(513),
-        |m| {
-            m.sparse_refine_k = Some(32);
-            m.sparse_refine_layers = Some(5);
-        },
+    #[rustfmt::skip]
+    let bad_v2: [fn(&mut ModelConfig); 11] = [
+        |m| m.fdr_edge_sample = Some(true),
+        |m| { m.fdr_loops = Some(0); m.fdr_edge_sample = Some(true); },
+        |m| m.aifi_layers = Some(5), |m| m.sparse_refine_k = Some(15), |m| m.sparse_refine_k = Some(513),
+        |m| { m.sparse_refine_k = Some(32); m.sparse_refine_layers = Some(5); },
         |m| m.sparse_refine_layers = Some(1),
-        |m| {
-            m.sparse_refine_k = Some(0);
-            m.sparse_refine_layers = Some(2);
-        },
+        |m| { m.sparse_refine_k = Some(0); m.sparse_refine_layers = Some(2); },
         |m| m.sparse_refine_iter = Some(true),
-        |m| {
-            m.sparse_refine_k = Some(32);
-            m.sparse_refine_iter = Some(true);
-        },
-        |m| {
-            m.sparse_refine_k = Some(32);
-            m.sparse_refine_layers = Some(1);
-            m.sparse_refine_iter = Some(true);
-        },
-    ] {
-        let _ = mut_err(&v2n, f);
-    }
+        |m| { m.sparse_refine_k = Some(32); m.sparse_refine_iter = Some(true); },
+        |m| { m.sparse_refine_k = Some(32); m.sparse_refine_layers = Some(1); m.sparse_refine_iter = Some(true); },
+    ];
+    bad_v2.into_iter().for_each(|f| _ = mut_err(&v2n, f));
     assert!(ModelConfig { fdr_edge_sample: Some(false), ..v2n.clone() }.validate().is_ok());
     assert!(ModelConfig { sparse_refine_iter: Some(false), ..v2n }.validate().is_ok());
     assert!(ModelConfig { wide_p5: Some(true), ..v2_leg("n", 4) }.validate().is_err());
@@ -307,19 +250,12 @@ fn an_unknown_setting_names_it_and_compares_the_versions() {
         assert!(text.contains(want), "{file} read by {own}: {text}");
     }
     // No promise for a version that is damaged itself.
-    for file in [
-        "0.3.0+",
-        "0.3.0-",
-        "0.3.0-+a",
-        "0.3.0+a+b",
-        "0.3.0-rc..1",
-        "0.3.0-rc.01",
-        "0.3.0-rc_1",
-        "0.03.0",
-        "0.3.0.",
-        "+0.3.0",
-        "",
-    ] {
+    #[rustfmt::skip]
+    let damaged = [
+        "0.3.0+", "0.3.0-", "0.3.0-+a", "0.3.0+a+b", "0.3.0-rc..1", "0.3.0-rc.01", "0.3.0-rc_1",
+        "0.03.0", "0.3.0.", "+0.3.0", "",
+    ];
+    for file in damaged {
         let text = unknown_setting("x", Some(file), "0.2.0-dev");
         assert!(text.contains("probably comes from a newer build"), "{file:?}: {text}");
     }

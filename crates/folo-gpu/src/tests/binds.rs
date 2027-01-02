@@ -64,7 +64,7 @@ fn reused_bind_groups_read_their_own_parameters() {
 }
 
 #[test]
-fn dropped_buffers_leave_the_bind_cache() {
+fn bind_cache_lifetime_eviction_and_toggle() {
     let ctx = try_private_gpu!();
     let k = ctx.kernel(&ADD_PARAM, Spec::new()).unwrap();
     let (keep, gone) = (zeros(&ctx, 64, DType::F32), zeros(&ctx, 64, DType::F32));
@@ -81,12 +81,34 @@ fn dropped_buffers_leave_the_bind_cache() {
     assert_eq!((ctx.bind_cache_len(), ctx.bind_index_size()), (0, (0, 0)));
     d1(&ctx, &k, keep.raw(), 64, 1.0, 1);
     assert_eq!(keep.to_vec().unwrap(), [4.0; 64]);
-}
+    drop(keep);
 
-#[test]
-fn sync_drops_the_entries_of_evicted_buffers() {
-    let ctx = try_private_gpu!();
-    let k = ctx.kernel(&ADD_PARAM, Spec::new()).unwrap();
+    // Only pool buffers (and dummy) are cached.
+    ctx.release_memory().unwrap();
+    let (raw, before) = (raw_buf(ctx.wgpu_device(), 256, wgpu::BufferUsages::STORAGE), bgs(&ctx));
+    (0..5).for_each(|_| d1(&ctx, &k, &raw, 0, 1.0, 1));
+    assert_eq!((bgs(&ctx) - before, ctx.bind_cache_len()), (5, 0));
+    (0..5).for_each(|_| d1(&ctx, &k, ctx.dummy(), 0, 1.0, 1));
+    assert_eq!((bgs(&ctx) - before, ctx.bind_cache_len()), (7, 1));
+    ctx.sync().unwrap();
+
+    // Switching the bind cache off and back on.
+    ctx.release_memory().unwrap();
+    let a = zeros(&ctx, 64, DType::F32);
+    let run = |n| {
+        let before = bgs(&ctx);
+        (0..n).for_each(|_| d1(&ctx, &k, a.raw(), 64, 1.0, 1));
+        bgs(&ctx) - before
+    };
+    assert_eq!(run(5), 2);
+    ctx.set_bind_cache(false);
+    assert_eq!((ctx.bind_cache_len(), run(5), ctx.bind_cache_len()), (0, 5, 0));
+    ctx.set_bind_cache(true);
+    assert_eq!((run(5), a.to_vec().unwrap()), (2, vec![15.0; 64]));
+    drop(a);
+
+    // Sync drops entries of evicted buffers.
+    ctx.release_memory().unwrap();
     ctx.set_pool_cap(0);
     let a = ctx.alloc(256).unwrap();
     (0..2).for_each(|_| d1(&ctx, &k, a.raw(), 0, 1.0, 1));
@@ -98,18 +120,6 @@ fn sync_drops_the_entries_of_evicted_buffers() {
     assert_eq!(ctx.bind_cache_len(), 1);
     ctx.sync().unwrap();
     assert_eq!((ctx.bind_cache_len(), ctx.bind_index_size()), (0, (0, 0)));
-}
-
-#[test]
-fn only_pool_buffers_are_cached() {
-    let ctx = try_private_gpu!();
-    let k = ctx.kernel(&ADD_PARAM, Spec::new()).unwrap();
-    let (raw, before) = (raw_buf(ctx.wgpu_device(), 256, wgpu::BufferUsages::STORAGE), bgs(&ctx));
-    (0..5).for_each(|_| d1(&ctx, &k, &raw, 0, 1.0, 1));
-    assert_eq!((bgs(&ctx) - before, ctx.bind_cache_len()), (5, 0));
-    (0..5).for_each(|_| d1(&ctx, &k, ctx.dummy(), 0, 1.0, 1));
-    assert_eq!((bgs(&ctx) - before, ctx.bind_cache_len()), (7, 1));
-    ctx.sync().unwrap();
 }
 
 #[test]
@@ -179,38 +189,17 @@ fn bind_cache_is_bounded() {
     assert!(cache.len() < before && cache.index_size().1 <= 3 * cache.len());
     assert!(holds(&cache, stays_old).is_none() && !get(&mut cache, un));
     assert!([newest, probed].into_iter().all(|i| holds(&cache, i).is_none() && get(&mut cache, i)));
-}
-
-#[test]
-fn the_reverse_index_stays_bounded() {
-    let ctx = gpu!();
-    let (dev, k, u, bs) = env(&ctx, &THREE, 2);
+    // Reverse index stays bounded across 1000 create/retire cycles.
     let (mut cache, mut made) = (BindCache::default(), false);
     for _ in 0..1000 {
         let s = raw_buf(dev, 256, wgpu::BufferUsages::STORAGE);
         for _ in 0..2 {
-            cache.get(dev, &k.layout, &u, &[&bs[0], &s, &bs[1]], |_, _| true, &mut made);
+            cache.get(dev, &k.layout, &uniform, &[&bufs[0], &s, &bufs[1]], |_, _| true, &mut made);
         }
         assert_eq!((cache.len(), cache.index_size()), (1, (3, 3)));
         cache.retire(&FxSet::from_iter([crate::context::buffer_id(&s)]));
         assert_eq!((cache.len(), cache.index_size()), (0, (0, 0)));
     }
-}
-
-#[test]
-fn the_bind_cache_can_be_switched_off() {
-    let ctx = try_private_gpu!();
-    let (k, a) = (ctx.kernel(&ADD_PARAM, Spec::new()).unwrap(), zeros(&ctx, 64, DType::F32));
-    let run = |n| {
-        let before = bgs(&ctx);
-        (0..n).for_each(|_| d1(&ctx, &k, a.raw(), 64, 1.0, 1));
-        bgs(&ctx) - before
-    };
-    assert_eq!(run(5), 2);
-    ctx.set_bind_cache(false);
-    assert_eq!((ctx.bind_cache_len(), run(5), ctx.bind_cache_len()), (0, 5, 0));
-    ctx.set_bind_cache(true);
-    assert_eq!((run(5), a.to_vec().unwrap()), (2, vec![15.0; 64]));
 }
 
 #[test]

@@ -12,18 +12,12 @@ use super::fixtures::{
 #[test]
 fn layer_norm_and_rms_norm_match_cpu() {
     let dev = dev!();
+    #[rustfmt::skip]
     let shapes: &[(&[usize], &str)] = &[
-        (&[3, 1], "d=1"),
-        (&[4, 3], "d=3 scalar"),
-        (&[3, 4], "d=4 vec4"),
-        (&[5, 17], "d=17 scalar"),
-        (&[2, 3, 19], "3d scalar"),
-        (&[2, 4, 8, 16], "4d vec4"),
-        (&[3, 768], "d=768 cached"),
-        (&[2, 1025], "d=1025 uncached"),
-        (&[2, 4100], "d=4100 uncached"),
-        (&[300, 64], "outer=300 split-k vec4"),
-        (&[300, 17], "outer=300 split-k scalar"),
+        (&[3, 1], "d=1"), (&[4, 3], "d=3 scalar"), (&[3, 4], "d=4 vec4"), (&[5, 17], "d=17 scalar"),
+        (&[2, 3, 19], "3d scalar"), (&[2, 4, 8, 16], "4d vec4"), (&[3, 768], "d=768 cached"),
+        (&[2, 1025], "d=1025 uncached"), (&[2, 4100], "d=4100 uncached"),
+        (&[300, 64], "outer=300 split-k vec4"), (&[300, 17], "outer=300 split-k scalar"),
     ];
     for (idx, &(shape, label)) in shapes.iter().enumerate() {
         let (d, s) = (*shape.last().unwrap(), 300 + idx as u64 * 3);
@@ -131,16 +125,11 @@ fn layer_norm_and_rms_norm_edge_cases() {
 #[test]
 fn softmax_backward_fused_paths_match_cpu() {
     let dev = dev!();
+    #[rustfmt::skip]
     let cases: &[(&[usize], isize, &str)] = &[
-        (&[3, 1], 1, "row d=1"),
-        (&[4, 3], 1, "row scalar"),
-        (&[4, 16], 1, "row vec4"),
-        (&[2, 768], 1, "row d=768"),
-        (&[2, 1025], 1, "row uncached"),
-        (&[2, 4100], 1, "row vec4 uncached"),
-        (&[2, 16, 48], 1, "col vec4"),
-        (&[2, 16, 17], 1, "col scalar"),
-        (&[2, 64, 12], 1, "col d=64"),
+        (&[3, 1], 1, "row d=1"), (&[4, 3], 1, "row scalar"), (&[4, 16], 1, "row vec4"),
+        (&[2, 768], 1, "row d=768"), (&[2, 1025], 1, "row uncached"), (&[2, 4100], 1, "row vec4 uncached"),
+        (&[2, 16, 48], 1, "col vec4"), (&[2, 16, 17], 1, "col scalar"), (&[2, 64, 12], 1, "col d=64"),
         (&[2, 5, 7], 0, "col dim0"),
     ];
     for (i, &(shape, dim, label)) in cases.iter().enumerate() {

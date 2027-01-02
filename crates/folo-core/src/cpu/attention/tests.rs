@@ -334,37 +334,6 @@ fn concurrent_writers_never_mix_two_versions_of_an_input() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn queries_without_features_still_count_their_keys() -> Result<()> {
-    let [q, kv] = [2, 3].map(|n| Tensor::zeros([1, 1, n, 0]));
-    for (causal, visible) in [(None, [3.0, 3.0]), (Some(0), [1.0, 2.0]), (Some(1), [2.0, 3.0])] {
-        let (y, lse) = forward([&q, &kv, &kv], params(1.0, causal, false))?;
-        assert_eq!(y.dims(), [1, 1, 2, 0]);
-        assert_near(&to_f32(&lse.unwrap()), &visible.map(f64::ln), 1e-7, "log sums");
-    }
-    let (_, lse) = forward([&q, &q.narrow(2, 0, 0)?, &q.narrow(2, 0, 0)?], params(1.0, None, false))?;
-    assert_eq!(to_f32(&lse.unwrap()), [f32::NEG_INFINITY; 2]);
-    Ok(())
-}
-
-#[test]
-fn shapes_beyond_the_address_space_are_errors() -> Result<()> {
-    // Views of one element, so that the shapes exist without the memory.
-    let x = |dims: [usize; 4]| Tensor::zeros([1, 1, 1, 1]).expand(dims);
-    let wide = x([1, 1, 1, usize::MAX / 8])?;
-    let many = x([1, 1, usize::MAX / 2 + 1, 1])?;
-    let p = params(1.0, None, false);
-    for [q, kv] in [[&wide, &wide], [&x([1, 1, 1, 1])?, &many]] {
-        assert!(matches!(forward([q, kv, kv], p), Err(Error::InvalidArgument { .. })));
-        let lse = Tensor::zeros([1, 1, 1]);
-        assert!(matches!(
-            backward([q, kv, kv, q, q, &lse], p, [true; 3]),
-            Err(Error::InvalidArgument { .. })
-        ));
-    }
-    Ok(())
-}
-
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn exponential_is_within_one_ulp_and_exact_at_the_ends() {

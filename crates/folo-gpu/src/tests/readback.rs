@@ -5,16 +5,11 @@ use std::sync::{Arc, Barrier, mpsc};
 use folo_core::{DType, Device, Tensor, no_grad};
 
 use super::backend::dev;
-use super::{on_dev, private_gpu, raw_buf, tensor};
+use super::{assert_lost, on_dev, private_gpu, raw_buf, tensor};
 use crate::{GpuContext, GpuError, UnaryOp};
 
 fn f32s(b: &[u8]) -> &[f32] {
     bytemuck::cast_slice(b)
-}
-
-#[track_caller]
-fn assert_lost<T>(r: crate::Result<T>) {
-    assert!(matches!(r, Err(GpuError::DeviceLost(_))));
 }
 
 fn on_done(ctx: &GpuContext) -> mpsc::Receiver<()> {
@@ -146,35 +141,31 @@ fn destroy_device_drives_submitted_callbacks() {
 }
 
 #[test]
-fn destroy_device_waits_for_poll_callbacks() {
-    check_poll_callback(false);
-}
-
-#[test]
-fn destroy_device_inside_raw_poll_does_not_reenter_wgpu() {
-    check_poll_callback(true);
-}
-
-fn check_poll_callback(raw_poll: bool) {
-    let ctx = private_gpu!();
-    ctx.sync().unwrap();
-    let other = ctx.clone();
-    let (done, check) = mpsc::channel();
-    ctx.queue().on_submitted_work_done(move || {
-        let lock = Arc::new(std::sync::Mutex::new(()));
-        let _held = lock.lock().unwrap();
-        let probe = lock.clone();
-        other.queue().on_submitted_work_done(move || {
-            let _ = done.send(probe.try_lock().is_ok());
+fn destroy_device_waits_for_poll_and_raw_poll_callbacks() {
+    for raw_poll in [false, true] {
+        let ctx = private_gpu!();
+        ctx.sync().unwrap();
+        let other = ctx.clone();
+        let (done, check) = mpsc::channel();
+        ctx.queue().on_submitted_work_done(move || {
+            let lock = Arc::new(std::sync::Mutex::new(()));
+            let _held = lock.lock().unwrap();
+            let probe = lock.clone();
+            other.queue().on_submitted_work_done(move || {
+                let _ = done.send(probe.try_lock().is_ok());
+            });
+            other.destroy_device();
         });
-        other.destroy_device();
-    });
-    if raw_poll {
-        let _ = ctx.wgpu_device().poll(wgpu::PollType::wait_indefinitely());
-        assert!(ctx.lost_reason().is_some() && check.try_recv().is_err(), "destruction started another poll");
+        if raw_poll {
+            let _ = ctx.wgpu_device().poll(wgpu::PollType::wait_indefinitely());
+            assert!(
+                ctx.lost_reason().is_some() && check.try_recv().is_err(),
+                "destruction started another poll"
+            );
+        }
+        assert_lost(ctx.sync());
+        assert_eq!(check.try_recv(), Ok(true), "teardown re-entered a running callback");
     }
-    assert_lost(ctx.sync());
-    assert_eq!(check.try_recv(), Ok(true), "teardown re-entered a running callback");
 }
 
 #[test]

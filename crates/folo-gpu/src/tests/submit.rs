@@ -5,9 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
 use std::time::Duration;
 
-use super::try_private_gpu;
+use super::{assert_lost, try_private_gpu};
 use crate::pipeline::{Access, Kernel, KernelDef, Params, Source, Spec};
-use crate::{GpuBuffer, GpuContext, GpuError};
+use crate::{GpuBuffer, GpuContext};
 
 /// `X[0] = X[0] * 3 + p` in wrapping u32 arithmetic: any two steps swapped give another result.
 static STEP: KernelDef = KernelDef {
@@ -309,7 +309,7 @@ fn destroying_the_device_drops_queued_batches() {
     (0..5).for_each(|i| r.step(i));
     r.ctx.destroy_device();
     drop(held);
-    assert!(matches!(r.ctx.sync(), Err(GpuError::DeviceLost(_))));
+    assert_lost(r.ctx.sync());
     assert_eq!(r.ctx.queued_submits(), 0);
     let before = r.ctx.work_stats().submissions;
     r.step(1);
@@ -325,7 +325,7 @@ fn run_until_lost(r: &Rig, callback: impl FnOnce() + Send + 'static) {
         r.step(1);
         assert!(start.elapsed() < WAIT, "the callback never ran");
     }
-    assert!(matches!(r.ctx.sync(), Err(GpuError::DeviceLost(_))));
+    assert_lost(r.ctx.sync());
 }
 
 #[test]
