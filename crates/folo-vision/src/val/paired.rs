@@ -283,23 +283,12 @@ mod tests {
         for bytes in [true, false] {
             let pixels: Vec<u8> = (0..30).collect();
             let mut batch = Batch {
-                shape: [5, 3, 1, 2],
                 images: if bytes { vec![] } else { pixels.iter().copied().map(f32::from).collect() },
                 images_u8: if bytes { pixels } else { vec![] },
                 meta: (0..5)
                     .map(|index| ImageMeta { index, orig_size: [2, 1], ratio: [1.; 2], pad: [0.; 2] })
                     .collect(),
-                targets: vec![],
-                target_weights: None,
-                vfm_target: None,
-                vfm_mask: None,
-                vfm_shape: None,
-                vfm_p4_target: None,
-                vfm_p4_mask: None,
-                vfm_p4_shape: None,
-                vfm_p3_target: None,
-                vfm_p3_mask: None,
-                vfm_p3_shape: None,
+                ..crate::val::empty_batch([5, 3, 1, 2])
             };
             select_pixels(&mut batch, &[false, true, true, false, true]).unwrap();
             assert_eq!(batch.shape, [3, 3, 1, 2]);

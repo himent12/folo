@@ -79,48 +79,53 @@ fn teacher_supports_cross_kd_and_cross_forward_grad_flow() {
     let err = load_cpu(&v1_t_cfg, &student_det).err().unwrap().to_string();
     assert!(err.contains("requires a FOLO v2 teacher"), "{err}");
 
+    let assert_no_teacher_grads = |t: &Teacher, g: &folo_core::Grads| {
+        for p in t.models.iter().flat_map(|m| m.parameters()) {
+            assert!(g.get(&p).is_none(), "teacher parameters must never accumulate grads");
+        }
+    };
+    let check_adapted =
+        |t_cfg: &DistillConfig,
+         s_det: &Detector,
+         s_widths: (usize, usize),
+         rng: &mut Rng,
+         fwd: &mut dyn FnMut(
+            &mut Rng,
+        )
+            -> (Tensor, crate::decode::Anchors, crate::model::v2::head::CrossKdFeatures)| {
+            let (t, logs) = load_cpu(t_cfg, s_det).unwrap();
+            assert!(logs.iter().any(|(_, m)| m.contains("cross_kd_gain 0.5 (1x1 adapted)")));
+            let adapters =
+                DistillAdapters::new(None, Some((s_widths, t.primary_v2_head_widths().unwrap())), rng)
+                    .unwrap();
+            let (x, anchors, cross) = fwd(rng);
+            let cross_out = t.cross_forward(&adapters.project_cross_features(&cross).unwrap()).unwrap();
+            let loss = t.batch(&x).unwrap().cross_loss(&cross_out, &anchors, 4.0, t_cfg, None).unwrap();
+            assert!(loss.is_finite() && (loss.cls > 0.0 || loss.dfl > 0.0));
+            let grads = loss.total.backward().unwrap();
+            for p in adapters.parameters() {
+                assert!(grads.get(&p).is_some(), "CrossKD adapter param must receive gradients");
+            }
+            assert_no_teacher_grads(&t, &grads);
+            grads
+        };
+
     // FOLO v1 student (compact_box=true) supports adapted CrossKD from a FOLO v2 teacher.
     let mut compact_mc = folo_nn::io::ModelConfig::new("n", 3).unwrap();
     compact_mc.compact_box = true;
     let v1_compact = FoloModel::with_rng(compact_mc, &mut rng).unwrap();
     assert_eq!(v1_compact.head.cross_kd_widths(), (24, 64));
     let v1_compact_det = Detector::from(v1_compact);
-    let (v1_teacher, v1_logs) = load_cpu(&cfg, &v1_compact_det).unwrap();
-    assert!(v1_logs.iter().any(|(_, m)| m.contains("cross_kd_gain 0.5 (1x1 adapted)")));
-    let v1_adapters = DistillAdapters::new(
-        None,
-        Some((v1_compact_det.cross_kd_widths(), v1_teacher.primary_v2_head_widths().unwrap())),
-        &mut rng,
-    )
-    .unwrap();
-    let x_v1 = Tensor::rand_uniform([2, 3, 64, 64], 0.0, 1.0, &mut rng);
-    let (v1_out, _, v1_cross) = v1_compact_det.forward_with_pyramid_and_cross_features(&x_v1).unwrap();
-    let v1_cross_out =
-        v1_teacher.cross_forward(&v1_adapters.project_cross_features(&v1_cross).unwrap()).unwrap();
-    let v1_loss = v1_teacher
-        .batch(&x_v1)
-        .unwrap()
-        .cross_loss(&v1_cross_out, &v1_out.head.anchors, 4.0, &cfg, None)
-        .unwrap();
-    assert!(v1_loss.is_finite() && (v1_loss.cls > 0.0 || v1_loss.dfl > 0.0));
-    let v1_grads = v1_loss.total.backward().unwrap();
+    let v1_grads =
+        check_adapted(&cfg, &v1_compact_det, v1_compact_det.cross_kd_widths(), &mut rng, &mut |r| {
+            let x = Tensor::rand_uniform([2, 3, 64, 64], 0.0, 1.0, r);
+            let (out, _, cross) = v1_compact_det.forward_with_pyramid_and_cross_features(&x).unwrap();
+            (x, out.head.anchors, cross)
+        });
     let v1_ref = v1_compact_det.as_v1().unwrap();
     assert!(v1_grads.get(&v1_ref.backbone.stem.conv.weight).is_some());
     assert!(v1_grads.get(&v1_ref.head.levels[0].box_branch.conv0.conv.weight).is_some());
     assert!(v1_grads.get(&v1_ref.head.levels[0].cls_branch.pw0.conv.weight).is_some());
-    for p in v1_adapters.parameters() {
-        assert!(v1_grads.get(&p).is_some(), "v1 CrossKD adapter param must receive gradients");
-    }
-    for p in v1_teacher.models.iter().flat_map(|m| m.parameters()) {
-        assert!(v1_grads.get(&p).is_none(), "teacher parameters must never accumulate grads");
-    }
-
-    let assert_no_teacher_grads = |t: &Teacher, g: &folo_core::Grads| {
-        assert!(g.get(student_v2.backbone.first_weight()).is_some());
-        for p in t.models.iter().flat_map(|m| m.parameters()) {
-            assert!(g.get(&p).is_none(), "teacher parameters must never accumulate grads");
-        }
-    };
 
     // Zero-adapter fast path (`folo2-s` -> `folo2-n`, both c_box=32, c_cls=64).
     let x = Tensor::rand_uniform([2, 3, 64, 64], 0.0, 1.0, &mut rng);
@@ -131,7 +136,9 @@ fn teacher_supports_cross_kd_and_cross_forward_grad_flow() {
         .cross_loss(&teacher.cross_forward(&cross_feats).unwrap(), &out.anchors, 4.0, &cfg, None)
         .unwrap();
     assert!(loss.is_finite() && (loss.cls > 0.0 || loss.dfl > 0.0));
-    assert_no_teacher_grads(&teacher, &loss.total.backward().unwrap());
+    let g0 = loss.total.backward().unwrap();
+    assert!(g0.get(student_v2.backbone.first_weight()).is_some());
+    assert_no_teacher_grads(&teacher, &g0);
 
     // Cross-scale adapted CrossKD (`folo2-l` c_box=64, c_cls=128 -> `folo2-n` c_box=32, c_cls=64).
     let mut teacher_l = v2(&mut rng, "l", false);
@@ -140,24 +147,17 @@ fn teacher_supports_cross_kd_and_cross_forward_grad_flow() {
     teacher_l.save(&tl_path).unwrap();
     let mut l_cfg = DistillConfig::new(tl_path.to_string_lossy().as_ref());
     l_cfg.cross_kd_gain = 0.5;
-    let (l_teacher, l_logs) = load_cpu(&l_cfg, &student_det).unwrap();
-    assert!(l_logs.iter().any(|(_, m)| m.contains("cross_kd_gain 0.5 (1x1 adapted)")));
-    let adapters = DistillAdapters::new(
-        None,
-        Some(((student_v2.head.c_box, student_v2.head.c_cls), l_teacher.primary_v2_head_widths().unwrap())),
+    let l_grads = check_adapted(
+        &l_cfg,
+        &student_det,
+        (student_v2.head.c_box, student_v2.head.c_cls),
         &mut rng,
-    )
-    .unwrap();
-    let (l_out, s_cross) = student_v2.forward_with_cross_features(&x).unwrap();
-    let l_cross_out = l_teacher.cross_forward(&adapters.project_cross_features(&s_cross).unwrap()).unwrap();
-    let l_loss =
-        l_teacher.batch(&x).unwrap().cross_loss(&l_cross_out, &l_out.anchors, 4.0, &l_cfg, None).unwrap();
-    assert!(l_loss.is_finite() && (l_loss.cls > 0.0 || l_loss.dfl > 0.0));
-    let l_grads = l_loss.total.backward().unwrap();
-    assert_no_teacher_grads(&l_teacher, &l_grads);
-    for p in adapters.parameters() {
-        assert!(l_grads.get(&p).is_some(), "CrossKD adapter param must receive gradients");
-    }
+        &mut |_| {
+            let (out, cross) = student_v2.forward_with_cross_features(&x).unwrap();
+            (x.clone(), out.anchors, cross)
+        },
+    );
+    assert!(l_grads.get(student_v2.backbone.first_weight()).is_some());
 }
 
 #[test]

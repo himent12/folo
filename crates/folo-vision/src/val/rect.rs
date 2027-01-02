@@ -68,23 +68,7 @@ mod tests {
     use folo_data::{Image, Letterbox, LetterboxOptions};
 
     fn input(sizes: &[[u32; 2]], [tw, th]: [u32; 2], rect: bool, bytes: bool) -> Batch {
-        let mut batch = Batch {
-            images: Vec::new(),
-            images_u8: Vec::new(),
-            shape: [sizes.len(), 3, 96, 96],
-            targets: Vec::new(),
-            target_weights: None,
-            meta: Vec::new(),
-            vfm_target: None,
-            vfm_mask: None,
-            vfm_shape: None,
-            vfm_p4_target: None,
-            vfm_p4_mask: None,
-            vfm_p4_shape: None,
-            vfm_p3_target: None,
-            vfm_p3_mask: None,
-            vfm_p3_shape: None,
-        };
+        let mut batch = crate::val::empty_batch([sizes.len(), 3, 96, 96]);
         let opts = LetterboxOptions { stride: rect.then_some(32), ..Default::default() };
         for (index, &[w, h]) in sizes.iter().enumerate() {
             let mut image = Image::new(w, h, [0; 3]);

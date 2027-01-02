@@ -135,3 +135,48 @@ pub(crate) fn export_fused<M: Module>(
     fuse(&mut copy)?;
     export_module_any(path, &metadata(&copy)?, &copy, dtype, false)
 }
+
+/// Shared device/dtype moves and `.folo` save/export/open methods for [`crate::classify::FoloClassifier`]
+/// and [`crate::obb::FoloObbModel`].
+macro_rules! impl_task_io {
+    ($ty:literal, $task:literal, $label:literal) => {
+        /// Moves the weights to `device`, in place.
+        pub fn to_device(&mut self, device: folo_core::Device) -> folo_nn::Result<()> {
+            folo_nn::Module::to_device(self, device)
+        }
+
+        /// Converts the weights to `F32` or `F16`, in place.
+        pub fn to_dtype(&mut self, dtype: folo_core::DType) -> folo_nn::Result<()> {
+            folo_nn::Module::to_dtype(self, dtype)
+        }
+
+        #[doc = concat!("Writes the current weights to a `.folo` file with `folo.task = \"", $task, "\"`.")]
+        pub fn save(&self, path: impl AsRef<std::path::Path>) -> folo_nn::Result<()> {
+            folo_nn::io::save_weights_any(path, &self.metadata()?, self)
+        }
+
+        /// Writes a fused copy of the weights in `dtype`, for inference. The model does not change.
+        pub fn export(
+            &self,
+            path: impl AsRef<std::path::Path>,
+            dtype: folo_nn::io::FloatDType,
+        ) -> folo_nn::Result<()> {
+            crate::tasks::io::export_fused(
+                self,
+                self.is_fused(),
+                concat!($ty, "::export"),
+                Self::twin,
+                Self::fuse,
+                Self::metadata,
+                path,
+                dtype,
+            )
+        }
+
+        #[doc = concat!("Opens ", $label, " `.folo` file for inference.")]
+        pub fn open(path: impl AsRef<std::path::Path>) -> folo_nn::Result<Self> {
+            Self::from_file(&folo_nn::io::FoloFile::open(path)?, folo_nn::io::Purpose::Inference)
+        }
+    };
+}
+pub(crate) use impl_task_io;

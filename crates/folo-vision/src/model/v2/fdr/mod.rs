@@ -315,17 +315,7 @@ impl LoopedFdrHead {
     }
 
     pub(crate) fn bins_on(&self, dev: Device) -> Result<Tensor> {
-        {
-            let guard = self.bins_cache.read().expect("bins_cache lock");
-            if guard.device() == dev {
-                return Ok(guard.clone());
-            }
-        }
-        let _g = no_grad();
-        let fresh = normalized_bins(self.reg_max)?.to_device(dev)?;
-        let mut guard = self.bins_cache.write().expect("bins_cache lock");
-        *guard = fresh.clone();
-        Ok(fresh)
+        super::token_ops::cached_device_tensor(&self.bins_cache, dev)
     }
 
     /// Return cached `Some((w_eff, b_eff))` folding `steps[k]` (`1 + tanh(step_gamma)` scale + `bias` shift)
@@ -670,24 +660,59 @@ pub(super) fn randomize_fdr(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test_util::{
-        assert_all_params_finite_nonzero, assert_tensors_close, copy_uniform, f32v, hardware_gpu,
-    };
+pub(super) fn check_fdr_grad_and_backward(
+    fdr_edge_sample: bool,
+    hw: usize,
+    seed: u64,
+    grad_seed: u64,
+    delta_hi: f32,
+    gamma_hi: f32,
+) {
+    use crate::test_util::assert_all_params_finite_nonzero;
     use folo_core::rng::Rng;
     use folo_core::testing::{GradCheck, grad_check_with};
 
-    fn weighted_mean3(
-        bx: &Tensor,
-        cx: &Tensor,
-        ix: &Tensor,
-        wb: &Tensor,
-        wc: &Tensor,
-        wi: &Tensor,
-    ) -> folo_core::Result<Tensor> {
-        bx.mul(wb)?.mean_all()?.add(&cx.mul(wc)?.mean_all()?)?.add(&ix.mul(wi)?.mean_all()?)
-    }
+    let mut rng = Rng::seed(seed);
+    let fdr =
+        LoopedFdrHead::new_with_options(4, 6, 4, 3, 2, true, true, fdr_edge_sample, &mut Init::new(&mut rng))
+            .unwrap();
+    randomize_fdr(&fdr, delta_hi, gamma_hi, 0.2, &mut rng);
+    let [feat, feat_cls, bx0, cx0, ix0] = [(4, 0.8), (6, 0.8), (16, 1.2), (3, 1.0), (1, 0.8)]
+        .map(|(c, lim)| Tensor::rand_uniform([1, c, hw, hw], -lim, lim, &mut rng));
+    let [wb, wc, wi] = [16, 3, 1].map(|c| Tensor::randn([1, c, hw, hw], 0.0, 0.3, &mut rng));
+    let wloss = |bx: &Tensor, cx: &Tensor, ix: &Tensor| {
+        bx.mul(&wb)?.mean_all()?.add(&cx.mul(&wc)?.mean_all()?)?.add(&ix.mul(&wi)?.mean_all()?)
+    };
+    let opts = GradCheck { eps: 5e-3, atol: 3e-3, rtol: 2e-2, max_checks: 32, seed: grad_seed };
+    grad_check_with(
+        |v| {
+            let (bx, cx, ix, _) = fdr
+                .refine_level_with_cls_feat(
+                    &v[0],
+                    Some(&v[4]),
+                    v[1].clone(),
+                    v[2].clone(),
+                    Some(v[3].clone()),
+                    false,
+                )
+                .map_err(|e| folo_core::Error::Autograd(e.to_string()))?;
+            wloss(&bx, &cx, &ix.unwrap())
+        },
+        &[feat.clone(), bx0.clone(), cx0.clone(), ix0.clone(), feat_cls.clone()],
+        &opts,
+    )
+    .unwrap();
+    let (bx, cx, ix, aux) =
+        fdr.refine_level_with_cls_feat(&feat, Some(&feat_cls), bx0, cx0, Some(ix0), true).unwrap();
+    assert_eq!(aux.len(), 2);
+    assert_all_params_finite_nonzero(&fdr, &wloss(&bx, &cx, &ix.unwrap()).unwrap().backward().unwrap(), 1e-7);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::{assert_tensors_close, copy_uniform, f32v, hardware_gpu};
+    use folo_core::rng::Rng;
 
     #[test]
     fn looped_fdr_zero_init_identity_and_param_budget() {
@@ -700,11 +725,8 @@ mod tests {
             LoopedFdrHead::new_with_cls_ctx(32, 64, 16, 80, 1, true, true, &mut Init::new(&mut rng)).unwrap();
         assert_eq!(fdr_ctx.num_parameters(), 6_481 + 64 * 32);
 
-        let feat = Tensor::rand_uniform([2, 32, 4, 4], -1.0, 1.0, &mut rng);
-        let feat_cls = Tensor::rand_uniform([2, 64, 4, 4], -1.0, 1.0, &mut rng);
-        let bx0 = Tensor::rand_uniform([2, 64, 4, 4], -2.0, 2.0, &mut rng);
-        let cx0 = Tensor::rand_uniform([2, 80, 4, 4], -2.0, 2.0, &mut rng);
-        let ix0 = Tensor::rand_uniform([2, 1, 4, 4], -1.0, 1.0, &mut rng);
+        let [feat, feat_cls, bx0, cx0, ix0] = [(32, 1.0), (64, 1.0), (64, 2.0), (80, 2.0), (1, 1.0)]
+            .map(|(c, lim)| Tensor::rand_uniform([2, c, 4, 4], -lim, lim, &mut rng));
         let (bx0_v, cx0_v, ix0_v) = (f32v(&bx0), f32v(&cx0), f32v(&ix0));
 
         let (bx1, cx1, ix1, aux) =
@@ -722,46 +744,7 @@ mod tests {
 
     #[test]
     fn looped_fdr_finite_difference_grad_check() {
-        let mut rng = Rng::seed(29);
-        let fdr =
-            LoopedFdrHead::new_with_cls_ctx(4, 6, 4, 3, 2, true, true, &mut Init::new(&mut rng)).unwrap();
-        randomize_fdr(&fdr, 0.35, 0.4, 0.2, &mut rng);
-
-        let feat = Tensor::rand_uniform([1, 4, 3, 3], -0.8, 0.8, &mut rng);
-        let feat_cls = Tensor::rand_uniform([1, 6, 3, 3], -0.8, 0.8, &mut rng);
-        let bx0 = Tensor::rand_uniform([1, 16, 3, 3], -1.2, 1.2, &mut rng);
-        let cx0 = Tensor::rand_uniform([1, 3, 3, 3], -1.0, 1.0, &mut rng);
-        let ix0 = Tensor::rand_uniform([1, 1, 3, 3], -0.8, 0.8, &mut rng);
-        let (wb, wc, wi) = (
-            Tensor::randn([1, 16, 3, 3], 0.0, 0.3, &mut rng),
-            Tensor::randn([1, 3, 3, 3], 0.0, 0.3, &mut rng),
-            Tensor::randn([1, 1, 3, 3], 0.0, 0.3, &mut rng),
-        );
-        let opts = GradCheck { eps: 5e-3, atol: 3e-3, rtol: 2e-2, max_checks: 32, seed: 31 };
-        grad_check_with(
-            |v| {
-                let (bx, cx, ix, _) = fdr
-                    .refine_level_with_cls_feat(
-                        &v[0],
-                        Some(&v[4]),
-                        v[1].clone(),
-                        v[2].clone(),
-                        Some(v[3].clone()),
-                        false,
-                    )
-                    .map_err(|e| folo_core::Error::Autograd(e.to_string()))?;
-                weighted_mean3(&bx, &cx, &ix.unwrap(), &wb, &wc, &wi)
-            },
-            &[feat.clone(), bx0.clone(), cx0.clone(), ix0.clone(), feat_cls.clone()],
-            &opts,
-        )
-        .unwrap();
-
-        let (bx, cx, ix, aux) =
-            fdr.refine_level_with_cls_feat(&feat, Some(&feat_cls), bx0, cx0, Some(ix0), true).unwrap();
-        assert_eq!(aux.len(), 2);
-        let loss = weighted_mean3(&bx, &cx, &ix.unwrap(), &wb, &wc, &wi).unwrap();
-        assert_all_params_finite_nonzero(&fdr, &loss.backward().unwrap(), 1e-7);
+        check_fdr_grad_and_backward(false, 3, 29, 31, 0.35, 0.4);
     }
 
     #[test]
@@ -793,10 +776,8 @@ mod tests {
 
         let mut fdr = LoopedFdrHead::new(16, 16, 5, 2, true, &mut Init::new(&mut rng)).unwrap();
         randomize_fdr(&fdr, 0.25, 0.5, 0.2, &mut rng);
-        let feat = Tensor::rand_uniform([2, 16, 4, 5], -1.0, 1.0, &mut rng);
-        let bx0 = Tensor::rand_uniform([2, 64, 4, 5], -2.0, 2.0, &mut rng);
-        let cx0 = Tensor::rand_uniform([2, 5, 4, 5], -1.0, 1.0, &mut rng);
-        let ix0 = Tensor::rand_uniform([2, 1, 4, 5], -1.0, 1.0, &mut rng);
+        let [feat, bx0, cx0, ix0] = [(16, 1.0), (64, 2.0), (5, 1.0), (1, 1.0)]
+            .map(|(c, lim)| Tensor::rand_uniform([2, c, 4, 5], -lim, lim, &mut rng));
         let (bx_ref, cx_ref, ix_ref, _) =
             fdr.refine_level(&feat, bx0.clone(), cx0.clone(), Some(ix0.clone()), false).unwrap();
         let refine_inf = |fdr: &LoopedFdrHead, f: &Tensor, b: &Tensor, c: &Tensor, i: &Tensor| {

@@ -149,34 +149,23 @@ struct DropSpec {
 
 impl DropSpec {
     fn allows(&self, name: &str) -> bool {
-        if self.drop_all_sparse && name.starts_with("head.sparse.") {
-            return true;
-        }
-        if let Some(from) = self.drop_sparse_layers_from
-            && let Some(rest) = name.strip_prefix("head.sparse.")
-            && let Some(idx) = parse_indexed_prefix(rest, "layer")
-            && idx >= from
-        {
-            return true;
-        }
-        if let Some(from) = self.drop_sparse_iter_gammas_from
-            && let Some(digits) = name.strip_prefix("head.sparse.iter_gamma")
-            && let Some(idx) = parse_ascii_uint(digits)
-            && idx >= from
-        {
-            return true;
-        }
-        if self.drop_all_fdr && name.starts_with("head.fdr.") {
-            return true;
-        }
-        if let Some(from) = self.drop_fdr_steps_from
-            && let Some(rest) = name.strip_prefix("head.fdr.")
-            && let Some(idx) = parse_indexed_prefix(rest, "step")
-            && idx >= from
-        {
-            return true;
-        }
-        self.drop_o2o && name.starts_with("head.o2o.")
+        let indexed_from = |group: &str, prefix: &str, from: Option<usize>| {
+            from.is_some_and(|f| {
+                name.strip_prefix(group)
+                    .and_then(|rest| parse_indexed_prefix(rest, prefix))
+                    .is_some_and(|idx| idx >= f)
+            })
+        };
+        (self.drop_all_sparse && name.starts_with("head.sparse."))
+            || indexed_from("head.sparse.", "layer", self.drop_sparse_layers_from)
+            || self.drop_sparse_iter_gammas_from.is_some_and(|f| {
+                name.strip_prefix("head.sparse.iter_gamma")
+                    .and_then(parse_ascii_uint)
+                    .is_some_and(|idx| idx >= f)
+            })
+            || (self.drop_all_fdr && name.starts_with("head.fdr."))
+            || indexed_from("head.fdr.", "step", self.drop_fdr_steps_from)
+            || (self.drop_o2o && name.starts_with("head.o2o."))
     }
 }
 
@@ -239,8 +228,16 @@ fn plan_condense(file: &ModelFile, opts: &CondenseOptions) -> Result<CondensePla
     let mut structural_changed = false;
     let mut drops = DropSpec::default();
 
-    let src_k = src_cfg.sparse_refine_k.unwrap_or(0) as usize;
-    let src_layers = src_cfg.sparse_refine_layers.unwrap_or(0) as usize;
+    let mut record_step = |name: &str, src: usize, dst: usize| {
+        if dst < src {
+            structural_changed = true;
+            operations.push(format!("{name}:{src}->{dst}"));
+        } else {
+            operations.push(format!("{name}:{dst}"));
+        }
+    };
+    let (src_k, src_layers) =
+        (src_cfg.sparse_refine_k.unwrap_or(0) as usize, src_cfg.sparse_refine_layers.unwrap_or(0) as usize);
 
     if let Some(k) = opts.sparse_k {
         config_error_if!(
@@ -253,21 +250,13 @@ fn plan_condense(file: &ModelFile, opts: &CondenseOptions) -> Result<CondensePla
             "cannot increase sparse_k from {src_k} to {k} (must be 0 or in {SPARSE_REFINE_MIN_K}..={src_k})"
         );
         if k == 0 {
-            target_cfg.sparse_refine_k = None;
-            target_cfg.sparse_refine_layers = None;
-            target_cfg.sparse_refine_iter = None;
+            (target_cfg.sparse_refine_k, target_cfg.sparse_refine_layers, target_cfg.sparse_refine_iter) =
+                (None, None, None);
             drops.drop_all_sparse = true;
-            structural_changed = true;
-            operations.push(format!("sparse_k:{src_k}->0"));
         } else {
             target_cfg.sparse_refine_k = Some(k as u32);
-            if k < src_k {
-                structural_changed = true;
-                operations.push(format!("sparse_k:{src_k}->{k}"));
-            } else {
-                operations.push(format!("sparse_k:{k}"));
-            }
         }
+        record_step("sparse_k", src_k, k);
     }
 
     if let Some(l) = opts.sparse_layers {
@@ -287,17 +276,12 @@ fn plan_condense(file: &ModelFile, opts: &CondenseOptions) -> Result<CondensePla
                 let src_sparse_iter = src_cfg.sparse_refine_iter.unwrap_or(false);
                 if l < 2 {
                     target_cfg.sparse_refine_iter = None;
-                    if src_sparse_iter {
-                        drops.drop_sparse_iter_gammas_from = Some(0);
-                    }
-                } else if src_sparse_iter {
-                    drops.drop_sparse_iter_gammas_from = Some(l - 1);
                 }
-                structural_changed = true;
-                operations.push(format!("sparse_layers:{src_layers}->{l}"));
-            } else {
-                operations.push(format!("sparse_layers:{l}"));
+                if src_sparse_iter {
+                    drops.drop_sparse_iter_gammas_from = Some(l.saturating_sub(1));
+                }
             }
+            record_step("sparse_layers", src_layers, l);
         }
     }
 
@@ -313,22 +297,15 @@ fn plan_condense(file: &ModelFile, opts: &CondenseOptions) -> Result<CondensePla
             "cannot increase fdr_loops from {src_fdr} to {loops} (must be in 0..={src_fdr})"
         );
         if loops == 0 {
-            target_cfg.fdr_loops = None;
-            target_cfg.fdr_cls_ctx = None;
-            target_cfg.fdr_edge_sample = None;
+            (target_cfg.fdr_loops, target_cfg.fdr_cls_ctx, target_cfg.fdr_edge_sample) = (None, None, None);
             drops.drop_all_fdr = true;
-            structural_changed = true;
-            operations.push(format!("fdr_loops:{src_fdr}->0"));
         } else {
             target_cfg.fdr_loops = Some(loops as u32);
             if loops < src_fdr {
                 drops.drop_fdr_steps_from = Some(loops);
-                structural_changed = true;
-                operations.push(format!("fdr_loops:{src_fdr}->{loops}"));
-            } else {
-                operations.push(format!("fdr_loops:{loops}"));
             }
         }
+        record_step("fdr_loops", src_fdr, loops);
     }
 
     if opts.drop_o2o {
@@ -532,11 +509,18 @@ impl Drop for TempCleanup {
     }
 }
 
-fn write_bytes_atomic(dst: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = dst.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
+fn ensure_parent_dir(dst: &Path) -> Result<&Path> {
+    match dst.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(parent) => {
+            std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
+            Ok(parent)
+        }
+        None => Ok(Path::new(".")),
     }
-    let dir = dst.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+}
+
+fn write_bytes_atomic(dst: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = ensure_parent_dir(dst)?;
     let dst_name = dst.file_name().map(|n| n.to_string_lossy().to_lowercase());
     let (tmp_path, file) = loop {
         let n = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
@@ -576,9 +560,7 @@ pub fn condense_file(src: &Path, dst: &Path, opts: &CondenseOptions) -> Result<C
     drop(file);
 
     // Re-check after parent creation in case `dst` uses `missing/../src.folo`.
-    if let Some(parent) = dst.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
-    }
+    ensure_parent_dir(dst)?;
     config_error_if!(paths_alias(src, dst), "destination path must differ from the source weights path");
 
     write_bytes_atomic(dst, &bytes)?;

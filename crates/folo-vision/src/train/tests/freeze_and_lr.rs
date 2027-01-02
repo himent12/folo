@@ -5,8 +5,8 @@ use folo_test_support::TestDir;
 
 use super::super::*;
 use super::{
-    assert_bit_exact_resume, gpu_device_or_skip, rewrite_checkpoint_meta, small_cfg, snap_bytes,
-    synthetic_data,
+    assert_bit_exact_resume, gpu_device_or_skip, opts_dir, resume_plain, rewrite_checkpoint_meta, small_cfg,
+    snap_bytes, synthetic_data,
 };
 
 #[test]
@@ -14,12 +14,7 @@ fn freeze_backbone_epochs_freezes_unfreezes_and_resumes() {
     let data = synthetic_data(6, &["circle", "square"], 7, 0.34);
     let cfg = TrainConfig { epochs: 1, freeze_backbone_epochs: 1, ..small_cfg(OptimizerChoice::Musgd) };
     let dir = TestDir::new("train-freeze-bb");
-    let mut t = Trainer::new(
-        cfg.clone(),
-        data.clone(),
-        TrainOptions { run_dir: Some(dir.to_path_buf()), ..TrainOptions::default() },
-    )
-    .unwrap();
+    let mut t = Trainer::new(cfg.clone(), data.clone(), opts_dir(&dir)).unwrap();
     let (bb_before, head_before) = (snap_bytes(t.model(), "backbone."), snap_bytes(t.model(), "head."));
     t.model().backbone.stem.conv.weight.set_requires_grad(false);
     assert_eq!(t.run().unwrap().epochs_completed, 1);
@@ -193,9 +188,7 @@ fn adamw_freeze_backbone_checkpoint_and_legacy_resume() {
     let (dir, make_data) =
         (TestDir::new("adamw-freeze-resume"), || synthetic_data(4, &["circle", "square"], 13, 0.5));
     let cfg = TrainConfig { freeze_backbone_epochs: 1, ..small_cfg(OptimizerChoice::Adamw) };
-    let mut t =
-        Trainer::new(cfg, make_data(), TrainOptions { run_dir: Some(dir.join("run")), ..Default::default() })
-            .unwrap();
+    let mut t = Trainer::new(cfg, make_data(), opts_dir(&dir.join("run"))).unwrap();
     t.train_epoch(0, &mut super::super::epoch::Clock::default()).unwrap();
     t.epoch = 1;
     let (ckpt, legacy_ckpt) = (dir.join("epoch1.folo"), dir.join("legacy-epoch1.folo"));
@@ -217,8 +210,6 @@ fn adamw_freeze_backbone_checkpoint_and_legacy_resume() {
         optim_v.as_object_mut().unwrap().remove("param_steps");
         hdr.insert("folo.optim".into(), optim_v.to_string());
     });
-    let t_res =
-        Trainer::resume(&legacy_ckpt, make_data(), TrainOptions::default(), ResumeOverrides::default())
-            .unwrap();
+    let t_res = resume_plain(&legacy_ckpt, make_data(), TrainOptions::default()).unwrap();
     check_frozen(&t_res.opt.contract());
 }

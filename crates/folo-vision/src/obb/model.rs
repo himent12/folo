@@ -1,22 +1,19 @@
 //! [`FoloObbModel`]: a FOLO detector with an angle branch.
 
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor, is_grad_enabled, no_grad};
+use folo_core::{Device, Tensor, is_grad_enabled, no_grad};
 use folo_data::dataset::obb::unletterbox;
 use folo_data::{Letterbox, LetterboxOptions};
-use folo_nn::io::{
-    FileMetadata, FloatDType, FoloFile, LoadReport, ModelConfig, ModelFile, Purpose, save_weights_any,
-};
+use folo_nn::io::{FileMetadata, FoloFile, LoadReport, ModelConfig, ModelFile, Purpose};
 use folo_nn::{Error, Mode, Module, Result};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
 
 use super::head::{AngleHead, ObbBranch, ObbOutput};
 use super::{ObbDetection, ObbNmsConfig};
 use crate::model::blocks::{Fuse, Init};
 use crate::model::{Detector, HeadMode};
 use crate::predict::InputSize;
-use crate::tasks::io::{TaskFormat, check_classes, export_fused, finalize_from_file};
+use crate::tasks::io::{TaskFormat, check_classes, finalize_from_file, impl_task_io};
 
 /// How OBB files are marked: `folo.task = "obb"`.
 pub(crate) const FORMAT: TaskFormat = TaskFormat { task: "obb", family: "folo-obb", spec: 1 };
@@ -152,15 +149,7 @@ impl FoloObbModel {
         Ok(())
     }
 
-    /// Moves the weights to `device`, in place.
-    pub fn to_device(&mut self, device: Device) -> Result<()> {
-        Module::to_device(self, device)
-    }
-
-    /// Converts the weights to `F32` or `F16`, in place.
-    pub fn to_dtype(&mut self, dtype: DType) -> Result<()> {
-        Module::to_dtype(self, dtype)
-    }
+    impl_task_io!("FoloObbModel", "obb", "an OBB");
 
     /// The angle branch that goes with box and class outputs of `mode`.
     pub(crate) fn angle_head(&self, mode: HeadMode) -> &AngleHead {
@@ -247,25 +236,6 @@ impl FoloObbModel {
         FORMAT.metadata(&config, self.is_fused())
     }
 
-    /// Writes the current weights to a `.folo` file with `folo.task = "obb"`.
-    pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
-        save_weights_any(path, &self.metadata()?, self)
-    }
-
-    /// Writes a fused copy of the weights in `dtype`, for inference. The model does not change.
-    pub fn export(&self, path: impl AsRef<Path>, dtype: FloatDType) -> Result<()> {
-        export_fused(
-            self,
-            self.is_fused(),
-            "FoloObbModel::export",
-            Self::twin,
-            Self::fuse,
-            Self::metadata,
-            path,
-            dtype,
-        )
-    }
-
     /// An unfused `F32` model of the same shape on the CPU. Its weights do not matter.
     pub(super) fn twin(&self) -> Result<Self> {
         let config = self.config()?;
@@ -287,11 +257,6 @@ impl FoloObbModel {
         model.set_classes(config.classes)?;
         model.set_imgsz(config.imgsz);
         finalize_from_file(file, purpose, model, Self::fuse)
-    }
-
-    /// Opens an OBB `.folo` file for inference.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::from_file(&FoloFile::open(path)?, Purpose::Inference)
     }
 
     /// Initialises the detector part from a detection checkpoint: every tensor that matches is copied, and the class

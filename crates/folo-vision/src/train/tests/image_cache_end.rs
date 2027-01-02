@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use folo_api::RunStatus;
 use folo_data::disk_cache::{DISK_CACHE_SPARE, free_space};
-use folo_data::{BBox, CacheMode, LoaderConfig, Sample, Split};
+use folo_data::{CacheMode, LoaderConfig, Sample};
 use folo_test_support::TestDir;
 
 use super::*;
@@ -54,21 +54,12 @@ struct Gated {
     gate: Arc<Gate>,
 }
 
-impl Dataset for Gated {
+delegate_dataset!(Gated, images {
     fn len(&self) -> usize {
         2
     }
     fn get(&self, index: usize) -> folo_data::Result<Sample> {
         self.images.get(index)
-    }
-    fn boxes(&self, index: usize) -> &[BBox] {
-        self.images.boxes(index)
-    }
-    fn class_names(&self) -> &[String] {
-        self.images.class_names()
-    }
-    fn split(&self) -> Split {
-        self.images.split()
     }
     fn image_size(&self, index: usize) -> Option<(u32, u32)> {
         self.images.image_size(index)
@@ -77,7 +68,7 @@ impl Dataset for Gated {
         self.gate.pass();
         self.images.encoded_image(index)
     }
-}
+});
 
 fn data(dir: &Path, gate: &Arc<Gate>) -> TrainData {
     let data = super::image_cache::data(dir);

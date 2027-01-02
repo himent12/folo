@@ -102,12 +102,7 @@ fn a_local_swarm_trains_and_resumes_on_the_view() {
     let part = TrainConfig { single_cls: true, fraction: 0.7, ..cfg() };
     let devices = || vec![Device::Cpu, Device::Cpu];
     let dir = TestDir::new("view-swarm");
-    let opts = |after_epoch| TrainOptions {
-        run_dir: Some(dir.to_path_buf()),
-        cache: CacheMode::Ram,
-        after_epoch,
-        ..TrainOptions::default()
-    };
+    let opts = |after_epoch| TrainOptions { cache: CacheMode::Ram, after_epoch, ..opts_dir(&dir) };
     let mut whole =
         LocalSwarmTrainer::new(part.clone(), devices(), data(), TrainOptions { run_dir: None, ..opts(None) })
             .unwrap();
@@ -115,9 +110,7 @@ fn a_local_swarm_trains_and_resumes_on_the_view() {
     let mut first =
         LocalSwarmTrainer::new(part, devices(), data(), opts(Some(Box::new(StopAfter(1))))).unwrap();
     assert_eq!(first.run().unwrap().epochs_completed, 1);
-    let last = dir.join("weights/last.folo");
-    let mut rest =
-        LocalSwarmTrainer::resume(last, devices(), data(), opts(None), ResumeOverrides::default()).unwrap();
+    let mut rest = swarm_resume(dir.join("weights/last.folo"), devices(), data(), opts(None)).unwrap();
     rest.run().unwrap();
     for t in rest.trainers.iter().chain(&whole.trainers) {
         assert_eq!((t.data.train.len(), &t.data.classes[..]), (8, &strings(&["object"])[..]));

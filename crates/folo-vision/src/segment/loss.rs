@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::boxes::Xyxy;
 use crate::error::Result;
 use crate::loss::zero_connected;
-use crate::task_head::host_f32;
+use crate::task_head::{dot_f32, host_f32};
 
 /// Added to both sides of the Dice fraction, so that an empty overlap still has a gradient.
 const DICE_SMOOTH: f32 = 1.0;
@@ -123,7 +123,7 @@ fn mask_terms(
             *dc = 0.0;
             for (y, row) in (y0..y1).zip(values.chunks_exact(cw)) {
                 let range = row_of(i, y);
-                *dc += dot(row, &protos[range.clone()]);
+                *dc += dot_f32(row, &protos[range.clone()]);
                 for (dp, g) in d_proto[range].iter_mut().zip(row) {
                     *dp += g * c;
                 }
@@ -131,18 +131,6 @@ fn mask_terms(
         }
     }
     [bce / area as f64, 1.0 - top / bottom]
-}
-
-/// Sums in eight lanes, which the compiler can vectorise.
-fn dot(a: &[f32], b: &[f32]) -> f32 {
-    let ((a, a_rest), (b, b_rest)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
-    let mut lanes = [0.0f32; 8];
-    for (a, b) in a.iter().zip(b) {
-        for i in 0..8 {
-            lanes[i] += a[i] * b[i];
-        }
-    }
-    lanes.iter().sum::<f32>() + a_rest.iter().zip(b_rest).map(|(a, b)| a * b).sum::<f32>()
 }
 
 /// The mean mask loss of `targets`, each with its row of `coefs` `[P, M]`, given the prototypes `[B, M, H, W]`.

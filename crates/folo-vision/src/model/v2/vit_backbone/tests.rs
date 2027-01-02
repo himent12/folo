@@ -5,9 +5,9 @@ use folo_nn::Module;
 
 use super::*;
 use crate::model::blocks::Fuse;
-use crate::test_util::{f32v, max_abs_diff};
+use crate::test_util::{assert_all_params_finite_nonzero, assert_tensors_close, f32v, max_abs_diff};
 
-fn tiny_spec(num_register_tokens: usize) -> VitBackboneSpec {
+pub(super) fn tiny_spec(num_register_tokens: usize) -> VitBackboneSpec {
     VitBackboneSpec {
         name: "custom",
         dim: 16,
@@ -68,25 +68,27 @@ fn tiny_vit_ema_copies_embeddings_and_running_stats() {
 
 #[test]
 fn resolve_window_grid_and_bilinear_matrix_properties() {
-    // Divisible exact fast-path grids.
-    assert_eq!(resolve_window_grid(40, 40, 10), (10, 10));
-    assert_eq!(resolve_window_grid(30, 30, 10), (10, 10));
-    assert_eq!(resolve_window_grid(50, 50, 10), (10, 10));
-    assert_eq!(resolve_window_grid(4, 4, 2), (2, 2));
-    // Non-divisible square & rectangular grids keep constant ws×ws (clamped to axis when axis < ws).
-    assert_eq!(resolve_window_grid(32, 32, 10), (10, 10));
-    assert_eq!(resolve_window_grid(36, 36, 10), (10, 10));
-    assert_eq!(resolve_window_grid(46, 46, 10), (10, 10));
-    assert_eq!(resolve_window_grid(48, 48, 10), (10, 10));
-    assert_eq!(resolve_window_grid(24, 40, 10), (10, 10));
-    assert_eq!(resolve_window_grid(26, 40, 10), (10, 10));
-    assert_eq!(resolve_window_grid(7, 7, 4), (4, 4));
-    assert_eq!(resolve_window_grid(7, 11, 4), (4, 4));
-    assert_eq!(resolve_window_grid(4, 12, 10), (4, 10));
-    assert_eq!(resolve_window_grid(12, 4, 10), (10, 4));
-    // Global attention when ws == 0 or grid fits inside one window.
-    assert_eq!(resolve_window_grid(8, 10, 10), (8, 10));
-    assert_eq!(resolve_window_grid(40, 40, 0), (40, 40));
+    // Divisible fast paths, non-divisible/rectangular grids (clamped when axis < ws), and global attention.
+    for (gh, gw, ws, want) in [
+        (40, 40, 10, (10, 10)),
+        (30, 30, 10, (10, 10)),
+        (50, 50, 10, (10, 10)),
+        (4, 4, 2, (2, 2)),
+        (32, 32, 10, (10, 10)),
+        (36, 36, 10, (10, 10)),
+        (46, 46, 10, (10, 10)),
+        (48, 48, 10, (10, 10)),
+        (24, 40, 10, (10, 10)),
+        (26, 40, 10, (10, 10)),
+        (7, 7, 4, (4, 4)),
+        (7, 11, 4, (4, 4)),
+        (4, 12, 10, (4, 10)),
+        (12, 4, 10, (10, 4)),
+        (8, 10, 10, (8, 10)),
+        (40, 40, 0, (40, 40)),
+    ] {
+        assert_eq!(resolve_window_grid(gh, gw, ws), want, "({gh}, {gw}, {ws})");
+    }
 
     // 1-D bilinear matrix rows always sum to 1 and preserve constant/identity vectors.
     for (src, dst) in [(4, 4), (4, 6), (6, 4), (1, 5), (40, 30), (40, 24)] {
@@ -158,48 +160,31 @@ fn tiny_vit_sta_multiscale_fuse_and_finite_diff_grad_check() {
         // Every ViT & STA parameter receives a finite non-zero gradient (including pos_embed,
         // register_tokens, ls1, ls2, final norm, and all STA stages/projections).
         let grads = loss_fn(&bb, &x.clone().requires_grad_()).unwrap().backward().unwrap();
-        for (name, p) in bb.named_parameters() {
-            let g = grads.get(&p).unwrap_or_else(|| panic!("missing grad for `{name}` (reg={num_reg})"));
-            let gv = f32v(g);
-            assert!(gv.iter().all(|v| v.is_finite()), "non-finite grad for `{name}`");
-            assert!(gv.iter().any(|v| v.abs() > 0.0), "zero grad for `{name}` (reg={num_reg})");
-        }
+        assert_all_params_finite_nonzero(&bb, &grads, 0.0);
 
         // Per-block gradient checkpointing matches uncheckpointed forward + all gradients.
         bb.set_grad_checkpoint(true);
         assert!(bb.grad_checkpoint());
-        let x_ckpt = x.clone().requires_grad_();
-        let grads_ckpt = loss_fn(&bb, &x_ckpt).unwrap().backward().unwrap();
+        let grads_ckpt = loss_fn(&bb, &x.clone().requires_grad_()).unwrap().backward().unwrap();
         for (name, p) in bb.named_parameters() {
-            let g_ref = f32v(grads.get(&p).unwrap());
-            let g_ck = f32v(grads_ckpt.get(&p).unwrap_or_else(|| panic!("ckpt grad missing for `{name}`")));
-            let d = max_abs_diff(&g_ref, &g_ck);
-            assert!(d < 1e-5, "tiny ckpt grad diff for `{name}` (reg={num_reg}): {d}");
+            let g_ck = grads_ckpt.get(&p).unwrap_or_else(|| panic!("ckpt grad missing for `{name}`"));
+            assert_tensors_close(g_ck, grads.get(&p).unwrap(), 1e-5, &format!("ckpt `{name}` reg={num_reg}"));
         }
         bb.set_grad_checkpoint(false);
         assert!(!bb.grad_checkpoint());
 
         // Fuse parity check.
-        let before = {
+        let forward_outs = |model: &VitStaBackbone| {
             let _g = no_grad();
-            let (p2, p3, p4, p5, gs) = bb.forward_pyramid(&x).unwrap();
-            (f32v(&p2), f32v(&p3), f32v(&p4), f32v(&p5), f32v(&gs))
+            let (p2, p3, p4, p5, gs) = model.forward_pyramid(&x).unwrap();
+            [p2, p3, p4, p5, gs]
         };
+        let before = forward_outs(&bb);
         bb.fuse_().unwrap();
-        let after = {
-            let _g = no_grad();
-            let (p2, p3, p4, p5, gs) = bb.forward_pyramid(&x).unwrap();
-            (f32v(&p2), f32v(&p3), f32v(&p4), f32v(&p5), f32v(&gs))
-        };
-        for (tag, a, b) in [
-            ("p2", &before.0, &after.0),
-            ("p3", &before.1, &after.1),
-            ("p4", &before.2, &after.2),
-            ("p5", &before.3, &after.3),
-            ("gs", &before.4, &after.4),
-        ] {
-            let d = max_abs_diff(a, b);
-            assert!(d < 1e-4, "fuse parity {tag} (reg={num_reg}): diff={d}");
+        for (tag, (a, b)) in
+            ["p2", "p3", "p4", "p5", "gs"].into_iter().zip(before.iter().zip(&forward_outs(&bb)))
+        {
+            assert_tensors_close(a, b, 1e-4, &format!("fuse parity {tag} (reg={num_reg})"));
         }
 
         // Validate patch_size == 16, zero grid rejection in forward_tokens, and unique extra_plan_tensors.
@@ -349,19 +334,18 @@ fn padded_window_mask_invariants_exact_reference_and_grad_check() {
             let y_ref = reference_unpadded_window_block(&blk, &x_ref, gh, gw, num_reg);
             let g_ref = y_ref.mul(&w_loss).unwrap().mean_all().unwrap().backward().unwrap();
 
-            let yp = f32v(&y_pad);
-            assert!(yp.iter().all(|v| v.is_finite()), "non-finite padded output ({gh}x{gw}, reg={num_reg})");
-            let dy = max_abs_diff(&yp, &f32v(&y_ref));
-            assert!(dy < 1e-5, "padded vs reference forward diff ({gh}x{gw}, reg={num_reg}): {dy}");
-
-            let dx_d = max_abs_diff(&f32v(g_pad.get(&x_pad).unwrap()), &f32v(g_ref.get(&x_ref).unwrap()));
-            assert!(dx_d < 1e-5, "padded vs reference dx diff ({gh}x{gw}, reg={num_reg}): {dx_d}");
+            let tag = format!("padded vs ref ({gh}x{gw}, reg={num_reg})");
+            assert_tensors_close(&y_pad, &y_ref, 1e-5, &format!("{tag} fwd"));
+            assert_tensors_close(
+                g_pad.get(&x_pad).unwrap(),
+                g_ref.get(&x_ref).unwrap(),
+                1e-5,
+                &format!("{tag} dx"),
+            );
             for (name, p) in blk.named_parameters() {
-                let gp = f32v(g_pad.get(&p).unwrap_or_else(|| panic!("missing padded grad `{name}`")));
-                let gr = f32v(g_ref.get(&p).unwrap_or_else(|| panic!("missing ref grad `{name}`")));
-                assert!(gp.iter().all(|v| v.is_finite()), "non-finite grad `{name}`");
-                let d = max_abs_diff(&gp, &gr);
-                assert!(d < 1e-5, "padded vs reference grad `{name}` ({gh}x{gw}, reg={num_reg}): {d}");
+                let gp = g_pad.get(&p).unwrap_or_else(|| panic!("missing padded grad `{name}`"));
+                let gr = g_ref.get(&p).unwrap_or_else(|| panic!("missing ref grad `{name}`"));
+                assert_tensors_close(gp, gr, 1e-5, &format!("{tag} `{name}`"));
             }
 
             // Finite-difference gradient check on B=1 through padded windowed VitBlock.

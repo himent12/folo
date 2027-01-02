@@ -299,37 +299,54 @@ fn assert_has_log(msgs: &[String], needles: &[&str]) {
     assert!(msgs.iter().any(|l| needles.iter().all(|n| l.contains(n))), "missing {needles:?} in {msgs:?}");
 }
 
+fn tiny_shapes(seed: u64) -> TrainData {
+    synth_train_data(&shapes_cfg(2, 1, 64, seed, &["circle", "square"]))
+}
+
+fn b2(base: TrainConfig) -> TrainConfig {
+    TrainConfig { batch: 2, nbs: 2, workers: 0, ..base }
+}
+
+fn check_cwd_cross_kd_resume(
+    dir: &TestDir,
+    cfg: TrainConfig,
+    seed: u64,
+    tag: &str,
+    log_needles: &[&str],
+) -> std::path::PathBuf {
+    let (dir_a, dir_b) = (dir.join("a"), dir.join("b"));
+    let (msgs_a, msgs_b) = check_adapter_resume(cfg, &tiny_shapes(seed), &dir_a, &dir_b, tag, |ad| {
+        assert!(ad.has_cwd() && ad.has_cross_kd())
+    });
+    assert_has_log(&msgs_a, log_needles);
+    assert_has_log(&msgs_a, &["epoch 1: distillation cls", "cwd "]);
+    assert_has_log(&msgs_b, &["epoch 2: distillation cls", "cwd "]);
+    let ckpt = dir_a.join("weights/last.folo");
+    let names = adapter_names(&ckpt);
+    for prefix in ["distill_adapter.cwd.", "distill_adapter.cross_box.", "distill_adapter.cross_cls."] {
+        assert!(names.iter().any(|n| n.starts_with(prefix)), "missing {prefix}");
+    }
+    ckpt
+}
+
 #[test]
 fn folo2_cwd_and_cross_scale_cross_kd_resume_and_zero_export_cost() {
     let dir = TestDir::new("distill-cwd-cross");
     let teacher_l = fused_teacher(&dir, "l", 101, false);
-    let tiny_data = synth_train_data(&shapes_cfg(2, 1, 64, 13, &["circle", "square"]));
     let distill = DistillConfig {
         cwd_gain: 0.75,
         cwd_temperature: 3.5,
         cross_kd_gain: 0.5,
         ..DistillConfig::new(&teacher_l)
     };
-    let cfg = TrainConfig { batch: 2, nbs: 2, workers: 0, distill: Some(distill), ..micro_v2(2) };
-
-    let (dir_a, dir_b) = (dir.join("a"), dir.join("b"));
-    let (msgs_a, msgs_b) = check_adapter_resume(
+    let cfg = TrainConfig { distill: Some(distill), ..b2(micro_v2(2)) };
+    let ckpt = check_cwd_cross_kd_resume(
+        &dir,
         cfg,
-        &tiny_data,
-        &dir_a,
-        &dir_b,
+        13,
         "folo2-l -> folo2-n CWD + cross-scale CrossKD",
-        |ad| assert!(ad.has_cwd() && ad.has_cross_kd()),
+        &["cwd_gain 0.75 (T=3.5)", "cross_kd_gain 0.5 (1x1 adapted)"],
     );
-    assert_has_log(&msgs_a, &["cwd_gain 0.75 (T=3.5)", "cross_kd_gain 0.5 (1x1 adapted)"]);
-    assert_has_log(&msgs_a, &["epoch 1: distillation cls", "cwd "]);
-    assert_has_log(&msgs_b, &["epoch 2: distillation cls", "cwd "]);
-
-    let ckpt = dir_a.join("weights/last.folo");
-    let names = adapter_names(&ckpt);
-    for prefix in ["distill_adapter.cwd.", "distill_adapter.cross_box.", "distill_adapter.cross_cls."] {
-        assert!(names.iter().any(|n| n.starts_with(prefix)), "missing {prefix}");
-    }
     check_exports(&ckpt, true, 99);
 }
 
@@ -337,7 +354,6 @@ fn folo2_cwd_and_cross_scale_cross_kd_resume_and_zero_export_cost() {
 fn cosine_annealing_resumes_at_the_current_epoch_without_mosaic() {
     let dir = TestDir::new("distill-cosine-resume");
     let teacher = teacher_file(&dir, 2, 123);
-    let tiny = synth_train_data(&shapes_cfg(2, 1, 64, 17, &["circle", "square"]));
     let mut cfg = crate::common::cpu_tiny_train_cfg(3);
     cfg.augment.mosaic = 0.0;
     cfg.backbone_layer_decay = 0.75;
@@ -348,7 +364,7 @@ fn cosine_annealing_resumes_at_the_current_epoch_without_mosaic() {
     });
     let (full, resumed) = run_and_assert_resume_bit_exact(
         cfg,
-        &tiny,
+        &tiny_shapes(17),
         &dir.join("full"),
         &dir.join("resumed"),
         "cosine distillation",
@@ -360,15 +376,17 @@ fn cosine_annealing_resumes_at_the_current_epoch_without_mosaic() {
     }
     let file = ModelFile::open(dir.join("resumed/weights/last.folo")).unwrap();
     let stored = &file.checkpoint().unwrap().train["distill"];
-    assert_eq!(stored["anneal"], "cosine");
-    assert_eq!(stored["cls_gain"], 0.5);
+    assert_eq!(
+        (&stored["anneal"], &stored["cls_gain"]),
+        (&serde_json::json!("cosine"), &serde_json::json!(0.5))
+    );
 }
 
 #[test]
 fn fractional_close_scale_matches_explicit_gains_for_the_same_updates() {
     let dir = TestDir::new("distill-fractional-close");
     let teacher = teacher_file(&dir, 2, 123);
-    let tiny = synth_train_data(&shapes_cfg(2, 1, 64, 17, &["circle", "square"]));
+    let tiny = tiny_shapes(17);
     let run = |scale, cls_gain, dfl_gain| {
         let mut cfg = crate::common::cpu_tiny_train_cfg(1);
         cfg.augment.mosaic = 1.0;
@@ -390,11 +408,7 @@ fn fractional_close_scale_matches_explicit_gains_for_the_same_updates() {
 fn close_scale_zero_stops_distillation_at_the_same_epoch_after_resume() {
     let dir = TestDir::new("distill-close-scale");
     let teacher = fused_teacher(&dir, "n", 117, false);
-    let tiny = synth_train_data(&shapes_cfg(2, 1, 64, 17, &["circle", "square"]));
-    let mut cfg = micro(2);
-    cfg.batch = 2;
-    cfg.nbs = 2;
-    cfg.workers = 0;
+    let mut cfg = b2(micro(2));
     cfg.augment.mosaic = 1.0;
     cfg.augment.close_mosaic = 1;
     cfg.distill = Some(DistillConfig {
@@ -406,7 +420,7 @@ fn close_scale_zero_stops_distillation_at_the_same_epoch_after_resume() {
     });
     let (full, resumed) = check_adapter_resume(
         cfg,
-        &tiny,
+        &tiny_shapes(17),
         &dir.join("full"),
         &dir.join("resumed"),
         "close mosaic without teacher",
@@ -418,50 +432,30 @@ fn close_scale_zero_stops_distillation_at_the_same_epoch_after_resume() {
     }
     let file = ModelFile::open(dir.join("resumed/weights/last.folo")).unwrap();
     let stored = &file.checkpoint().unwrap().train["distill"];
-    assert_eq!(stored["close_scale"], 0.0);
-    assert_eq!(stored["background_cls_scale"], 0.25);
-    assert_eq!(stored["cls_gain"], 0.5);
-    assert_eq!(stored["cwd_gain"], 0.5);
+    for (k, v) in [("close_scale", 0.0), ("background_cls_scale", 0.25), ("cls_gain", 0.5), ("cwd_gain", 0.5)]
+    {
+        assert_eq!(stored[k], v, "{k}");
+    }
 }
 
 #[test]
 fn folo_v1_compact_student_cross_kd_from_v2_teacher_resume_and_zero_export_cost() {
     let dir = TestDir::new("distill-v1-cross-kd");
     let teacher_s = fused_teacher(&dir, "s", 109, false);
-    let tiny_data = synth_train_data(&shapes_cfg(2, 1, 64, 17, &["circle", "square"]));
-    let mut distill = DistillConfig::new(&teacher_s);
-    distill.cwd_gain = 0.5;
-    distill.cross_kd_gain = 0.5;
+    let distill = DistillConfig { cwd_gain: 0.5, cross_kd_gain: 0.5, ..DistillConfig::new(&teacher_s) };
     let cfg = TrainConfig {
         arch: "folo-n".into(),
         compact_box: Some(true),
-        batch: 2,
-        nbs: 2,
-        workers: 0,
         distill: Some(distill),
-        ..micro(2)
+        ..b2(micro(2))
     };
-
-    let (dir_a, dir_b) = (dir.join("a"), dir.join("b"));
-    let (msgs_a, msgs_b) = check_adapter_resume(
+    let ckpt = check_cwd_cross_kd_resume(
+        &dir,
         cfg,
-        &tiny_data,
-        &dir_a,
-        &dir_b,
+        17,
         "folo2-s -> folo-n compact CWD + CrossKD",
-        |ad| assert!(ad.has_cwd() && ad.has_cross_kd()),
+        &["cwd_gain 0.5", "cross_kd_gain 0.5 (1x1 adapted)"],
     );
-    assert!(
-        msgs_a.iter().any(|l| l.contains("cwd_gain 0.5") && l.contains("cross_kd_gain 0.5 (1x1 adapted)"))
-    );
-    assert!(msgs_a.iter().any(|l| l.starts_with("epoch 1: distillation cls") && l.contains("cwd ")));
-    assert!(msgs_b.iter().any(|l| l.starts_with("epoch 2: distillation cls") && l.contains("cwd ")));
-
-    let ckpt = dir_a.join("weights/last.folo");
-    let names = adapter_names(&ckpt);
-    for prefix in ["distill_adapter.cwd.", "distill_adapter.cross_box.", "distill_adapter.cross_cls."] {
-        assert!(names.iter().any(|n| n.starts_with(prefix)), "missing {prefix}");
-    }
     let exported = dir.join("v1_compact_exported.folo");
     folo_nn::io::FoloFile::open(&ckpt)
         .unwrap()
@@ -473,16 +467,8 @@ fn folo_v1_compact_student_cross_kd_from_v2_teacher_resume_and_zero_export_cost(
     let ref_model = folo_vision::FoloModel::new(ref_mc).unwrap();
     let loaded = folo_vision::model::Detector::open(&exported).unwrap();
     assert_eq!(folo_nn::Module::num_parameters(&loaded), folo_nn::Module::num_parameters(&ref_model));
-    assert!(
-        loaded
-            .forward(&folo_core::Tensor::rand_uniform(
-                [1, 3, 64, 64],
-                0.0,
-                1.0,
-                &mut folo_core::rng::Rng::seed(107)
-            ))
-            .is_ok()
-    );
+    let x = folo_core::Tensor::rand_uniform([1, 3, 64, 64], 0.0, 1.0, &mut folo_core::rng::Rng::seed(107));
+    assert!(loaded.forward(&x).is_ok());
 }
 
 #[test]
@@ -541,7 +527,7 @@ fn folo2_vfm_standalone_and_combined_kd_resume_and_zero_export_cost() {
     let dir = TestDir::new("distill-vfm");
     let (disk_data, files) = vfm_data(&dir, 31);
     let vfm_spec = vfm_bank(&dir, 12, &files);
-    let base_b2 = |epochs| TrainConfig { batch: 2, nbs: 2, workers: 0, ..micro_v2(epochs) };
+    let base_b2 = |epochs| b2(micro_v2(epochs));
     let vfm_cfg = TrainConfig {
         workers: 2,
         distill: Some(DistillConfig::new_vfm(vfm_spec.clone(), 1.0)),
@@ -698,12 +684,9 @@ fn dual_scale_vfm_p4_p5_v1_and_v2_resume_adapter_lifecycle_and_zero_export_cost(
                 assert!(ad.has_vfm_p5() && ad.has_vfm_p4() && !ad.has_cwd() && !ad.has_cross_kd(), "{tag}");
             },
         );
-        assert!(msgs_a.iter().any(|l| l.contains("vfm_gain 1, vfm_p4_gain 0.5")), "{tag}: {msgs_a:?}");
-        assert!(
-            msgs_a.iter().any(|l| l.starts_with("epoch 1: distillation vfm ") && l.contains(" vfm_p4 ")),
-            "{tag}: {msgs_a:?}"
-        );
-        assert!(msgs_b.iter().any(|l| l.starts_with("epoch 2: distillation vfm ") && l.contains(" vfm_p4 ")));
+        assert_has_log(&msgs_a, &["vfm_gain 1, vfm_p4_gain 0.5"]);
+        assert_has_log(&msgs_a, &["epoch 1: distillation vfm ", " vfm_p4 "]);
+        assert_has_log(&msgs_b, &["epoch 2: distillation vfm ", " vfm_p4 "]);
 
         // Verify checkpoint namespaces, `step.folo` weights, and fused/unfused exports from `best.folo`.
         let best = dir_a.join("weights/best.folo");
@@ -715,15 +698,11 @@ fn dual_scale_vfm_p4_p5_v1_and_v2_resume_adapter_lifecycle_and_zero_export_cost(
         check_exports(&best, is_v2, 77);
 
         // Standalone P4-only (`vfm_gain == 0.0, vfm_p4_gain == 0.75`, no teacher).
+        let plain_cfg = b2(TrainConfig { epochs: 1, ..base_cfg });
         let p4_only_cfg = TrainConfig {
-            batch: 2,
-            nbs: 2,
-            workers: 0,
-            epochs: 1,
             distill: Some(DistillConfig::new_vfm_dual(spec_c8.clone(), 0.0, 0.75)),
-            ..base_cfg.clone()
+            ..plain_cfg.clone()
         };
-        let plain_cfg = TrainConfig { batch: 2, nbs: 2, workers: 0, epochs: 1, ..base_cfg };
         let mut t_plain = Trainer::new(plain_cfg, disk_data.clone(), TrainOptions::default()).unwrap();
         t_plain.run().unwrap();
         let (opts_p4, log_p4) = train_opts(None);
@@ -741,13 +720,7 @@ fn dual_scale_vfm_p4_p5_v1_and_v2_resume_adapter_lifecycle_and_zero_export_cost(
 
     // 2. Resume adapter lifecycle: add `vfm_p4` to P5-only, replace with new C_vfm=12, then drop `vfm_p4`.
     let lc_dir = dir.join("vfm-p4-lifecycle");
-    let cfg = TrainConfig {
-        batch: 2,
-        nbs: 2,
-        workers: 0,
-        distill: Some(DistillConfig::new_vfm(spec_c8.clone(), 1.0)),
-        ..micro_v2(4)
-    };
+    let cfg = TrainConfig { distill: Some(DistillConfig::new_vfm(spec_c8.clone(), 1.0)), ..b2(micro_v2(4)) };
     let p5_bits = |t: &Trainer| module_bits(t.distill_adapters().unwrap().vfm_p5.as_ref().unwrap());
     let p5_after_ep1 = p5_bits(&stop_at_one(&lc_dir, cfg, disk_data.clone()));
 

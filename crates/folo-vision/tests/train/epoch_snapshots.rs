@@ -10,9 +10,8 @@ use folo_vision::model::Detector;
 use folo_vision::train::{OptimizerChoice, ResumeOverrides, recalibrate_bn_stats};
 use folo_vision::{TrainConfig, TrainData, TrainOptions, Trainer};
 
-use super::common::{
-    StopAfter, ckpt_tensors, epochs_of, gpu_dev, gpu_lock, shapes_cfg, synth_train_data, train_opts,
-};
+use super::common::{ckpt_tensors, epochs_of, gpu_dev, gpu_lock, shapes_cfg, synth_train_data, train_opts};
+use super::{opts_stop, resume};
 
 fn tiny_data() -> TrainData {
     synth_train_data(&shapes_cfg(1, 1, 64, 7, &["circle", "square"]))
@@ -160,22 +159,18 @@ fn keep_last_epochs_v2_aux_head_prunes_soups_resumes_and_matches_zero_baseline()
     }
 
     // 6. --resume preserves keep_last_epochs and continues pruning seamlessly across restarts.
-    let first_opts =
-        TrainOptions { after_epoch: Some(Box::new(StopAfter(2))), ..train_opts(Some(&dir_res)).0 };
     assert_eq!(
-        Trainer::new(tiny_v2_cfg(4, 2), data.clone(), first_opts).unwrap().run().unwrap().epochs_completed,
+        Trainer::new(tiny_v2_cfg(4, 2), data.clone(), opts_stop(&dir_res, 2))
+            .unwrap()
+            .run()
+            .unwrap()
+            .epochs_completed,
         2
     );
     let weights_res = dir_res.join("weights");
     assert_eq!(epoch_snapshot_files(&weights_res), ["epoch_001.folo", "epoch_002.folo"]);
 
-    let mut resumed = Trainer::resume(
-        weights_res.join("last.folo"),
-        data,
-        train_opts(Some(&dir_res)).0,
-        ResumeOverrides::default(),
-    )
-    .unwrap();
+    let mut resumed = resume(weights_res.join("last.folo"), data, train_opts(Some(&dir_res)).0);
     assert_eq!(resumed.config().backbone_layer_decay, 0.75);
     assert_eq!(tr_on.param_groups().len(), resumed.param_groups().len());
     for (saved, loaded) in tr_on.param_groups().iter().zip(resumed.param_groups()) {

@@ -2,14 +2,11 @@
 
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
-use folo_nn::io::{
-    FileMetadata, FloatDType, FoloFile, LoadOptions, LoadReport, ModelConfig, Purpose, save_weights_any,
-};
+use folo_nn::io::{FileMetadata, FoloFile, LoadOptions, LoadReport, ModelConfig, Purpose};
 use folo_nn::{
     ConvBnAct, Error, Forward, Linear, Mode, Module, NamedTensor, Result, TensorKind, impl_module_children,
 };
 use serde::{Deserialize, Serialize};
-use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use super::ClassificationResult;
@@ -17,7 +14,7 @@ use crate::model::blocks::{Fuse, Init};
 use crate::model::v2::V2Backbone;
 use crate::model::{Backbone, Detector};
 use crate::tasks::host_f32;
-use crate::tasks::io::{TaskFormat, check_classes, export_fused, finalize_from_file};
+use crate::tasks::io::{TaskFormat, check_classes, finalize_from_file, impl_task_io};
 
 /// How classifier files are marked: `folo.task = "classify"`.
 pub(crate) const FORMAT: TaskFormat = TaskFormat { task: "classify", family: "folo-classify", spec: 1 };
@@ -267,15 +264,7 @@ impl FoloClassifier {
         Ok(())
     }
 
-    /// Moves the weights to `device`, in place.
-    pub fn to_device(&mut self, device: Device) -> Result<()> {
-        Module::to_device(self, device)
-    }
-
-    /// Converts the weights to `F32` or `F16`, in place.
-    pub fn to_dtype(&mut self, dtype: DType) -> Result<()> {
-        Module::to_dtype(self, dtype)
-    }
+    impl_task_io!("FoloClassifier", "classify", "a classifier");
 
     /// The image embedding `[B, embed]` that the last layer classifies: useful for search and clustering.
     pub fn embed(&self, x: &Tensor) -> Result<Tensor> {
@@ -339,25 +328,6 @@ impl FoloClassifier {
         FORMAT.metadata(&config, self.fused)
     }
 
-    /// Writes the current weights to a `.folo` file with `folo.task = "classify"`.
-    pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
-        save_weights_any(path, &self.metadata()?, self)
-    }
-
-    /// Writes a fused copy of the weights in `dtype`, for inference. The model does not change.
-    pub fn export(&self, path: impl AsRef<Path>, dtype: FloatDType) -> Result<()> {
-        export_fused(
-            self,
-            self.fused,
-            "FoloClassifier::export",
-            Self::twin,
-            Self::fuse,
-            Self::metadata,
-            path,
-            dtype,
-        )
-    }
-
     /// Builds the model a classifier `.folo` file describes and loads its weights.
     pub fn from_file(file: &FoloFile, purpose: Purpose) -> Result<Self> {
         let config = FORMAT.config::<ClassifyHeadConfig>(file)?;
@@ -368,11 +338,6 @@ impl FoloClassifier {
         model.set_classes(config.classes)?;
         model.set_imgsz(config.imgsz);
         finalize_from_file(file, purpose, model, Self::fuse)
-    }
-
-    /// Opens a classifier `.folo` file for inference.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::from_file(&FoloFile::open(path)?, Purpose::Inference)
     }
 
     /// Initialises this model from another one's file: the backbone from a detector or OBB model, and the head too from

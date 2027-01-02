@@ -395,17 +395,30 @@ impl<'a> StepFixture<'a> {
     }
 }
 
+fn private_gpu(slot: usize, tc: bool) -> Option<(folo_core::Device, folo_gpu::GpuContext, ReleaseGuard)> {
+    let ctx = if tc {
+        let o = folo_gpu::GpuOptions { tensor_cores: Some(true), ..folo_gpu::GpuOptions::from_env() };
+        folo_gpu::GpuContext::with_options(&o).ok()?
+    } else {
+        folo_gpu::GpuContext::new().ok()?
+    };
+    if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
+        return None;
+    }
+    let dev = folo_core::Device::Gpu(slot);
+    folo_gpu::register(ctx.clone(), dev).unwrap();
+    Some((dev, ctx.clone(), ReleaseGuard(ctx)))
+}
+
+fn buffer_vecs(m: &crate::model::Detector) -> Vec<Vec<f32>> {
+    m.named_buffers().into_iter().map(|(_, b)| b.to_vec::<f32>().unwrap()).collect()
+}
+
 /// The feeder stages the targets of exactly the scales the losses read, those above the staging budget stay on the
 /// host, and either way the device gets the loader's bits.
 #[test]
 fn gpu_epoch_source_stages_the_vfm_targets_its_losses_read() {
-    let Ok(ctx) = folo_gpu::GpuContext::new() else { return };
-    if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
-        return;
-    }
-    let dev = folo_core::Device::Gpu(26);
-    folo_gpu::register(ctx.clone(), dev).unwrap();
-    let _release_guard = ReleaseGuard(ctx.clone());
+    let Some((dev, ctx, _release_guard)) = private_gpu(26, false) else { return };
     assert_eq!(vfm_scales(None), [false; 3]);
     let dir = TestDir::new("epoch-source-vfm");
     let (data, bank) = write_yolo_and_vfm_fixture(dir.path(), 64);
@@ -461,14 +474,7 @@ fn gpu_epoch_source_stages_the_vfm_targets_its_losses_read() {
 fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back_nonfinite() {
     // Wait counts cover a whole context. Keep unrelated tests' downloads out of this measurement
     // and request tensor cores independently of whoever initialized the shared context first.
-    let options = folo_gpu::GpuOptions { tensor_cores: Some(true), ..folo_gpu::GpuOptions::from_env() };
-    let Ok(ctx) = folo_gpu::GpuContext::with_options(&options) else { return };
-    if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
-        return;
-    }
-    let dev = folo_core::Device::Gpu(21);
-    folo_gpu::register(ctx.clone(), dev).unwrap();
-    let _release_guard = ReleaseGuard(ctx.clone());
+    let Some((dev, ctx, _release_guard)) = private_gpu(21, true) else { return };
     let dir = TestDir::new("pipelined-v2-parity");
     let (data, vfm_dir) = write_yolo_and_vfm_fixture(dir.path(), 64);
     let teacher_path = dir.join("teacher.folo");
@@ -610,14 +616,11 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
     cfg.device = dev.to_string();
     let trainer = Trainer::new(cfg.clone(), data.clone(), TrainOptions::default()).unwrap();
     let batch = StepBatch { x: &x_f32, targets: &targets, p5: &vfm_p5, p4: &vfm_p4, p3: Some(&vfm_p3) };
-    let buffers = || {
-        trainer.model.named_buffers().into_iter().map(|(_, b)| b.to_vec::<f32>().unwrap()).collect::<Vec<_>>()
-    };
     for (poison, pipelined) in
         [("iou", true), ("iou", false), ("golsd", true), ("golsd", false), ("vfm", true), ("o2m", true)]
     {
         let fixture = StepFixture::new(&trainer, &ctx, false);
-        let before = buffers();
+        let before = buffer_vecs(&trainer.model);
         let (step, ()) = fixture.run(&batch, pipelined, Some(poison), || {});
         assert!(
             !step.finite && step.grads.is_none(),
@@ -626,7 +629,7 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
         fixture.snapshot.restore().unwrap();
         assert_eq!(
             before,
-            buffers(),
+            buffer_vecs(&trainer.model),
             "poison={poison} pipelined={pipelined}: BN running stats must roll back cleanly"
         );
     }
@@ -640,14 +643,7 @@ fn gpu_pipelined_step_matches_standard_across_full_v2_vfm_distill_and_rolls_back
 
 #[test]
 fn gpu_pipelined_step_matches_standard_for_sparse_aux_and_cdn_with_rollback() {
-    let options = folo_gpu::GpuOptions { tensor_cores: Some(true), ..folo_gpu::GpuOptions::from_env() };
-    let Ok(ctx) = folo_gpu::GpuContext::with_options(&options) else { return };
-    if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
-        return;
-    }
-    let dev = folo_core::Device::Gpu(22);
-    folo_gpu::register(ctx.clone(), dev).unwrap();
-    let _release_guard = ReleaseGuard(ctx.clone());
+    let Some((dev, ctx, _release_guard)) = private_gpu(22, true) else { return };
     let dir = TestDir::new("pipelined-sparse-cdn-parity");
     let (data, _) = write_yolo_and_vfm_fixture(dir.path(), 64);
     let targets = sample_targets();
@@ -762,17 +758,14 @@ fn gpu_pipelined_step_matches_standard_for_sparse_aux_and_cdn_with_rollback() {
     }
 
     // Poisoning sparse_aux or sparse_cdn must mark non-finite, drop grads, and restore BN stats.
-    let before: Vec<_> =
-        trainer.model.named_buffers().into_iter().map(|(_, b)| b.to_vec::<f32>().unwrap()).collect();
+    let before = buffer_vecs(&trainer.model);
     for (poison, pipelined) in
         [("sparse_aux", true), ("sparse_aux", false), ("sparse_cdn", true), ("sparse_cdn", false)]
     {
         let (step, _) = run_one(pipelined, Some(poison));
         assert!(!step.finite && step.grads.is_none(), "poison={poison} pipe={pipelined}");
         snapshot.restore().unwrap();
-        let after: Vec<_> =
-            trainer.model.named_buffers().into_iter().map(|(_, b)| b.to_vec::<f32>().unwrap()).collect();
-        assert_eq!(before, after, "BN rollback poison={poison} pipe={pipelined}");
+        assert_eq!(before, buffer_vecs(&trainer.model), "BN rollback poison={poison} pipe={pipelined}");
     }
 }
 

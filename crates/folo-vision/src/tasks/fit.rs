@@ -167,6 +167,64 @@ impl<M: Module> Fitter<M> {
     }
 }
 
+/// Checks that a model and dataset agree on class count.
+pub(crate) fn check_class_count(ours: usize, theirs: usize) -> Result<()> {
+    if ours != theirs {
+        return Err(crate::error::Error::Dataset(format!(
+            "the model has {ours} classes and the dataset {theirs}"
+        )));
+    }
+    Ok(())
+}
+
+/// Shared [`Fitter`] delegate methods (`model`, `end_epoch`, `with_averaged`, `fit`, `into_model`) for
+/// [`crate::classify::ClassifyTrainer`] and [`crate::obb::ObbTrainer`].
+macro_rules! fitter_accessors {
+    ($trainer:literal, $model:ty, $loader:ty, $report:ident) => {
+        /// The model being trained.
+        pub fn model(&self) -> &$model {
+            self.fitter.model()
+        }
+
+        #[doc = concat!(
+            "Ends an epoch of [`", $trainer, "::train_step`]s: learns from the batches that still wait for more, and counts the epoch. [`",
+            $trainer, "::train_epoch`] and [`", $trainer, "::fit`] do this themselves."
+        )]
+        pub fn end_epoch(&mut self) -> Result<()> {
+            self.fitter.end_epoch()
+        }
+
+        #[doc = concat!(
+            "Runs `f` on the model that [`", $trainer, "::into_model`] would give now, in evaluation mode: the averaged weights, or the trained ones without averaging. To save or test it during a run."
+        )]
+        pub fn with_averaged<R>(&self, f: impl FnOnce(&$model) -> Result<R>) -> Result<R> {
+            self.fitter.evaluate(f)
+        }
+
+        /// Trains the remaining epochs, validating after each when `val` is given, and calls `on_epoch` with the results.
+        pub fn fit(
+            &mut self,
+            train: &$loader,
+            val: Option<&$loader>,
+            mut on_epoch: impl FnMut(&$report),
+        ) -> Result<()> {
+            while self.fitter.epoch() < self.fitter.cfg.epochs {
+                let epoch = self.fitter.epoch();
+                let loss = self.train_epoch(train)?;
+                let val = val.map(|v| self.validate(v)).transpose()?;
+                on_epoch(&$report { epoch, loss, val });
+            }
+            Ok(())
+        }
+
+        /// The trained model in evaluation mode, with the averaged weights when averaging was on.
+        pub fn into_model(self) -> Result<$model> {
+            self.fitter.into_model()
+        }
+    };
+}
+pub(crate) use fitter_accessors;
+
 #[cfg(test)]
 mod tests {
     use folo_core::rng::Rng;

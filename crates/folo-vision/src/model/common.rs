@@ -116,6 +116,11 @@ pub(crate) fn clone_active_int8(
     active.map(|p| Arc::new(quant::Int8Plan::new_for_module(p.calibration().clone(), dst)))
 }
 
+/// Run `f` inside the CPU rayon pool when `dev` is CPU, or directly on GPU.
+pub(crate) fn run_in_pool_if_cpu<T: Send>(dev: Device, f: impl FnOnce() -> T + Send) -> T {
+    if dev.is_cpu() { folo_core::cpu::in_pool(f) } else { f() }
+}
+
 pub(crate) fn finalize_eval_clone(m: &dyn Module) {
     m.eval();
     for p in m.parameters() {
@@ -206,19 +211,45 @@ macro_rules! impl_detector_common {
     (
         $ty:ty,
         cfg: $cfg:ty,
+        scaling: $scaling:ty,
         out: $out:ty,
         prefix: $prefix:literal,
         stem_name: $stem_name:literal,
         fwd_label: $fwd_label:literal,
+        clone_ctx: $clone_ctx:literal,
         candidate_requirements: ($predict:literal, $packed:literal),
         weight: |$s:ident| $weight:expr,
         features_fn: |$fs:ident, $fx:ident| $features:expr,
         rgb0_features_fn: |$rs:ident, $rp:ident, $rr:ident, $rb:ident, $rh:ident, $rw:ident| $rgb0_features:expr
     ) => {
         impl $ty {
+            /// Build the model of `config`, initialised from seed `0`. Class names default to `class0`, `class1`, …,
+            /// and the training image size to `640`.
+            pub fn new(config: $cfg) -> folo_nn::Result<Self> {
+                Self::with_rng(config, &mut folo_core::rng::Rng::seed(0))
+            }
+            /// Build the model of `config`, drawing the initial weights from `rng` in canonical order.
+            pub fn with_rng(config: $cfg, rng: &mut folo_core::rng::Rng) -> folo_nn::Result<Self> {
+                let init = crate::model::blocks::Init {
+                    rng,
+                    bn_eps: config.bn_eps,
+                    bn_momentum: config.bn_momentum,
+                };
+                Self::build(config, &mut crate::model::init::LayerInit::Seeded(init))
+            }
             /// The model config (`folo.config`).
             pub fn config(&self) -> &$cfg {
                 &self.config
+            }
+            /// Channel widths `[C_P3, C_P4, C_P5]` of the three neck feature maps entering the detection head.
+            pub fn neck_channels(&self) -> [usize; 3] {
+                let s = <$scaling>::of(&self.config);
+                [s.ch(256), s.ch(512), s.ch(1024)]
+            }
+            /// Channel widths `[C_P3, C_P4, C_P5]` of the three backbone feature maps entering the neck.
+            pub fn backbone_channels(&self) -> [usize; 3] {
+                let s = <$scaling>::of(&self.config);
+                [s.ch(512), s.ch(512), s.ch(1024)]
             }
             /// Architecture identifier (`folo.arch`, e.g. `"folo-n"` or `"folo2-n"`).
             pub fn arch(&self) -> String {
@@ -286,6 +317,46 @@ macro_rules! impl_detector_common {
                 crate::model::blocks::Fuse::fuse_(&mut self.head)?;
                 self.fused = true;
                 Ok(())
+            }
+            /// Return an independent, detached, eval-mode clone with every BatchNorm (and v2 `WS-QARepConv3x3`)
+            /// pre-folded on the same device and dtype, leaving `self` untouched.
+            pub fn fused_eval_clone(&self) -> folo_nn::Result<Self> {
+                self.clone_fused_eval(false, $clone_ctx)
+            }
+            pub(super) fn clone_fused_eval(&self, to_cpu_f32: bool, ctx: &str) -> folo_nn::Result<Self> {
+                let mut clone = Self::new(self.config.clone())?;
+                clone.classes = self.classes.clone();
+                clone.imgsz = self.imgsz;
+                clone.set_coco_fit(self.coco_fit());
+                *clone.tables.get_mut().unwrap() = self.embedded_tables();
+                clone.head_mode = self.head_mode;
+                clone.head.o2o_detach = self.head.o2o_detach;
+                if self.fused {
+                    clone.fuse()?;
+                }
+                let (dev, dtype) = (self.device(), self.dtype());
+                if to_cpu_f32 {
+                    crate::model::copy_named_tensors(self, &clone, ctx, true)?;
+                    clone.fuse()?;
+                } else if self.fused {
+                    clone.to_dtype(dtype)?;
+                    clone.to_device(dev)?;
+                    crate::model::copy_named_tensors(self, &clone, ctx, false)?;
+                } else {
+                    if dev.is_cpu() {
+                        clone.to_dtype(dtype)?;
+                        crate::model::copy_named_tensors(self, &clone, ctx, false)?;
+                        clone.to_dtype(folo_core::DType::F32)?;
+                    } else {
+                        crate::model::copy_for_fusing(self, &clone, ctx)?;
+                    }
+                    clone.fuse()?;
+                    clone.to_dtype(dtype)?;
+                    clone.to_device(dev)?;
+                }
+                clone.int8 = crate::model::clone_active_int8(&clone, self.active_int8());
+                crate::model::finalize_eval_clone(&clone);
+                Ok(clone)
             }
             /// Device holding the model weights.
             pub fn device(&self) -> folo_core::Device {
@@ -375,6 +446,27 @@ macro_rules! impl_detector_common {
                     &self.int8,
                     $stem_name,
                 )
+            }
+            /// The head strides, `[8, 16, 32]`.
+            pub fn strides(&self) -> [u32; 3] {
+                [self.config.strides[0], self.config.strides[1], self.config.strides[2]]
+            }
+            /// Forward pass reading a pre-packed `[b, h, w]` `u32` `[R, G, B, 0]` canvas straight into the
+            /// direct `u8` int8 stem using an already-validated [`crate::model::quant::Int8Plan`].
+            pub(crate) fn forward_rgb0_u8_with_plan(
+                &self,
+                plan: &crate::model::quant::Int8Plan,
+                rgb0: &[u32],
+                b: usize,
+                h: usize,
+                w: usize,
+            ) -> folo_nn::Result<$out> {
+                self.check_hw(b, h, w)?;
+                folo_core::cpu::in_pool(|| {
+                    let ($rs, $rp, $rr, $rb, $rh, $rw) = (self, plan, rgb0, b, h, w);
+                    let feats = $rgb0_features?;
+                    self.head_from_features([&feats[0], &feats[1], &feats[2]], h, w, self.head_mode)
+                })
             }
             /// [`Self::forward`], also returning the three neck feature maps `[P3, P4, P5]` entering the head.
             pub fn forward_with_pyramid(

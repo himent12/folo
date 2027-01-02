@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::f32::consts::PI;
 
 use folo_nn::Module;
-use folo_nn::io::{FileMetadata, ModelConfig};
+use folo_nn::io::FileMetadata;
 
 use super::graph::Graph;
 use super::proto::{DataType, Dim};
@@ -31,8 +31,10 @@ impl FoloObbModel {
 
     /// [`FoloObbModel::to_onnx`] with independent dynamic axes.
     pub fn to_onnx_with_axes(&self, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> {
-        let mut task = TaskGraph::new(self, self.is_fused(), &self.config()?, opts, axes)?;
-        let (g, cfg, mode) = (&mut task.g, self.config()?, self.head_mode());
+        let cfg = self.config()?;
+        let max_stride = *cfg.strides.iter().max().expect("three strides");
+        let mut task = TaskGraph::new(self, self.is_fused(), max_stride, cfg.in_channels, opts, axes)?;
+        let (g, mode) = (&mut task.g, self.head_mode());
         let (feats, head) = match &self.detector {
             Detector::V1(m) => {
                 let feats = g.body(m, INPUT, false)?;
@@ -61,7 +63,7 @@ impl FoloObbModel {
         let anchors =
             (!axes.hw).then(|| crate::decode::make_anchors(opts.height, opts.width, &cfg.strides, 0.5));
         let a = anchors.as_ref().map_or(Dim::Param("anchors".into()), |a| Dim::Value(a.len()));
-        let (b, elem) = (task.batch.clone(), task.elem);
+        let (b, elem) = (task.dims.0.clone(), task.elem);
         let outputs = if opts.decode {
             let dist = g.distances(reg_max, &head.boxes);
             let (points, strides) = g.anchors(&cfg.strides, anchors.as_ref(), &feats);
@@ -106,7 +108,7 @@ impl FoloObbModel {
             (true, false) => "decoded",
             (true, true) => "end2end",
         };
-        task.finish(self, self.metadata()?, self.classes(), outputs, kind, unused, extra)
+        task.finish(self, self.metadata()?, Some(self.classes()), outputs, kind, unused, extra)
     }
 }
 
@@ -119,7 +121,9 @@ impl FoloClassifier {
 
     /// [`FoloClassifier::to_onnx`] with independent dynamic axes.
     pub fn to_onnx_with_axes(&self, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> {
-        let mut task = TaskGraph::new(self, self.is_fused(), self.config(), opts, axes)?;
+        let cfg = self.config();
+        let max_stride = *cfg.strides.iter().max().expect("three strides");
+        let mut task = TaskGraph::new(self, self.is_fused(), max_stride, cfg.in_channels, opts, axes)?;
         let g = &mut task.g;
         let p5 = match &self.backbone {
             ClassifierBackbone::V1(b) => {
@@ -140,9 +144,9 @@ impl FoloClassifier {
         } else {
             g.op("Identity", name, &[&y]);
         }
-        let shape = vec![task.batch.clone(), Dim::Value(self.num_classes())];
+        let shape = vec![task.dims.0.clone(), Dim::Value(self.num_classes())];
         let outputs = vec![onnx_val(name, DataType::Float, shape)];
-        task.finish(self, self.metadata()?, self.classes(), outputs, kind, |_| false, Vec::new())
+        task.finish(self, self.metadata()?, Some(self.classes()), outputs, kind, |_| false, Vec::new())
     }
 }
 
@@ -175,40 +179,45 @@ impl Graph {
 }
 
 /// A graph being built for a task model, with what every export writes around it.
-struct TaskGraph<'a> {
-    g: Graph,
+pub(super) struct TaskGraph<'a> {
+    pub(super) g: Graph,
     opts: &'a OnnxOptions,
     axes: DynamicAxes,
     input: OnnxValue,
-    batch: Dim,
-    elem: DataType,
+    pub(super) dims: (Dim, Dim, Dim),
+    pub(super) elem: DataType,
 }
 
 impl<'a> TaskGraph<'a> {
-    fn new(
+    pub(super) fn new(
         model: &dyn Module,
         fused: bool,
-        cfg: &ModelConfig,
+        max_stride: u32,
+        in_channels: usize,
         opts: &'a OnnxOptions,
         axes: DynamicAxes,
     ) -> Result<Self> {
         if !fused || model.named_tensors().iter().any(|t| t.name.contains(".bn.")) {
             return Err(Error::Unsupported("ONNX export needs a fused model: call fuse first".into()));
         }
-        opts.validate(*cfg.strides.iter().max().expect("three strides"))?;
+        opts.validate(max_stride)?;
         let elem = if opts.half { DataType::Float16 } else { DataType::Float };
-        let (batch, h, w) = axes.input_dims(opts);
-        let input = onnx_val(INPUT, elem, vec![batch.clone(), Dim::Value(cfg.in_channels), h, w]);
-        Ok(TaskGraph { g: Graph::new(elem), opts, axes, input, batch, elem })
+        let dims = axes.input_dims(opts);
+        let input = onnx_val(
+            INPUT,
+            elem,
+            vec![dims.0.clone(), Dim::Value(in_channels), dims.1.clone(), dims.2.clone()],
+        );
+        Ok(TaskGraph { g: Graph::new(elem), opts, axes, input, dims, elem })
     }
 
     /// Checks that every tensor of the model is in the graph or `unused`, and adds the metadata.
     #[allow(clippy::too_many_arguments)]
-    fn finish(
+    pub(super) fn finish(
         self,
         model: &dyn Module,
-        meta: FileMetadata,
-        classes: &[String],
+        mut meta: FileMetadata,
+        classes: Option<&[String]>,
         outputs: Vec<OnnxValue>,
         kind: &str,
         unused: impl Fn(&str) -> bool,
@@ -217,8 +226,15 @@ impl<'a> TaskGraph<'a> {
         let (opts, axes) = (self.opts, self.axes);
         check_mapped(&self.g, model.named_tensors(), unused)?;
         let mut m: BTreeMap<String, String> = opts.metadata.clone();
+        let owned = ["folo.classes", "folo.imgsz", "folo.onnx.", "folo.v2."];
+        m.retain(|k, _| !owned.iter().any(|o| k.starts_with(o)));
+        if let FileMetadata::Custom(c) = &mut meta {
+            c.dtype = if opts.half { folo_nn::io::FloatDType::F16 } else { folo_nn::io::FloatDType::F32 };
+        }
         m.extend(meta.to_map());
-        add_class_names(&mut m, classes);
+        if let Some(classes) = classes {
+            add_class_names(&mut m, classes);
+        }
         m.insert("folo.dtype".into(), if opts.half { "F16" } else { "F32" }.into());
         add_common_onnx_props(&mut m, opts, axes, kind, &outputs);
         m.extend(extra.into_iter().map(|(k, v)| (k.to_string(), v)));

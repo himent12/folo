@@ -373,11 +373,7 @@ mod tests {
 
     #[test]
     fn uploads_on_either_side_of_the_limit_hold_the_bytes_of_their_images() {
-        let Ok(dev) = folo_gpu::init() else { return };
-        let Some(ctx) = folo_gpu::context_for(dev) else { return };
-        if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
-            return;
-        }
+        let Some((dev, _)) = crate::test_util::test_gpu_context() else { return };
         let make = |w: u32, h: u32| {
             let data = (0..w * h * 3).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
             Image::from_raw(w, h, data).unwrap()
@@ -402,11 +398,7 @@ mod tests {
 
     #[test]
     fn mirrored_sampling_matches_a_finished_canvas_in_both_cache_orders() {
-        let Ok(dev) = folo_gpu::init() else { return };
-        let Some(ctx) = folo_gpu::context_for(dev) else { return };
-        if ctx.summary().device_type == "Cpu" && std::env::var("FOLO_GPU_TEST_SOFTWARE").is_err() {
-            return;
-        }
+        let Some((dev, ctx)) = crate::test_util::test_gpu_context() else { return };
         let _guard = no_grad();
         let make = |w, h| {
             let data = (0..w * h * 3).map(|i| (i * 89 + i / 23) as u8).collect();

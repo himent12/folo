@@ -8,8 +8,8 @@ use folo_api::{Epoch, LogLevel, Loss, StatusEvent, ValMetrics};
 use folo_test_support::TestDir;
 use serde_json::{Value, json};
 
-use super::super::tests::{StopAfter, micro};
-use super::super::{ResumeOverrides, TrainOptions};
+use super::super::TrainOptions;
+use super::super::tests::{micro, opts_dir, opts_stop, resume_plain};
 use super::webhook::Address;
 use super::*;
 use crate::error::Error;
@@ -606,10 +606,6 @@ fn a_tracker_that_panics_is_dropped() {
     assert_eq!(calls.lock().unwrap().len(), 2, "the others go on");
 }
 
-fn options(dir: &Path) -> TrainOptions {
-    TrainOptions { run_dir: Some(dir.to_path_buf()), ..TrainOptions::default() }
-}
-
 fn files(dir: &Path) -> Vec<String> {
     let mut names: Vec<_> =
         std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
@@ -621,7 +617,7 @@ fn files(dir: &Path) -> Vec<String> {
 fn a_run_writes_what_its_config_asks_for() {
     let dir = TestDir::new("tracker-run");
     let (plain, tracked) = (dir.join("plain"), dir.join("tracked"));
-    let mut t = micro(3, 100, options(&plain));
+    let mut t = micro(3, 100, opts_dir(&plain));
     assert!(t.emitter.trackers.is_none());
     t.run().unwrap();
     let without = super::super::tests::snap_bytes(t.model(), "");
@@ -635,8 +631,7 @@ fn a_run_writes_what_its_config_asks_for() {
     let sink = logs.clone();
     let opts = TrainOptions {
         events: Some(Box::new(move |e| sink.lock().unwrap().push(e.clone()))),
-        after_epoch: Some(Box::new(StopAfter(2))),
-        ..options(&tracked)
+        ..opts_stop(&tracked, 2)
     };
     let mut t = Trainer::new(cfg, data(), opts).unwrap();
     t.add_tracker(Box::new(Flaky { bad: vec![1], calls: calls.clone() }));
@@ -647,8 +642,7 @@ fn a_run_writes_what_its_config_asks_for() {
     drop(t);
 
     // The resumed run reads its trackers from the checkpoint and ends with the same weights as one without trackers.
-    let last = tracked.join("weights/last.folo");
-    let mut t = Trainer::resume(&last, data(), options(&tracked), ResumeOverrides::default()).unwrap();
+    let mut t = resume_plain(tracked.join("weights/last.folo"), data(), opts_dir(&tracked)).unwrap();
     let summary = t.run().unwrap();
     assert_eq!(super::super::tests::snap_bytes(t.model(), ""), without);
 

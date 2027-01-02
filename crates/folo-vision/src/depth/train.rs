@@ -4,15 +4,16 @@ use std::collections::BTreeMap;
 
 use folo_core::Tensor;
 use folo_data::dataset::depth::{DepthBatch, DepthDataset, DepthLoaderConfig, epoch_batches};
-use folo_nn::optim::{OptimKind, accumulate_steps};
-use folo_nn::{DecayKind, Module};
+use folo_nn::Module;
 use serde::{Deserialize, Serialize};
 
 use super::eval::{DepthEvalConfig, DepthReport};
 use super::loss::{DepthLoss, DepthLossConfig, DepthLossItems, depth_loss};
 use super::model::{DEPTH_STRIDE, FoloDepthModel};
 use crate::error::{Error, Result};
-use crate::task_head::{BatchLoss, Recipe, Stepper, check_train_len, stepper_accessors};
+use crate::task_head::{
+    BatchLoss, Recipe, Stepper, check_train_grid, check_train_len, stepper_accessors, train_config_recipe,
+};
 
 /// Training settings. The defaults are for AdamW, as usual for dense prediction.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -83,15 +84,7 @@ impl Default for DepthTrainConfig {
 
 impl DepthTrainConfig {
     fn check(&self, stride: u32) -> Result<()> {
-        config_error_if!(
-            self.epochs == 0 || self.batch == 0 || self.nbs == 0,
-            "epochs, batch and nbs must be positive"
-        );
-        config_error_if!(
-            self.imgsz == 0 || !self.imgsz.is_multiple_of(stride),
-            "imgsz {} must be a positive multiple of {stride}",
-            self.imgsz
-        );
+        check_train_grid(self.epochs, self.batch, self.nbs, self.imgsz, stride)?;
         config_error_if!(
             !(self.clip_grad_norm.is_finite() && self.clip_grad_norm >= 0.0),
             "clip_grad_norm must be finite and 0 or more, got {}",
@@ -106,22 +99,7 @@ impl DepthTrainConfig {
     }
 
     fn recipe(&self, num_images: usize) -> Recipe {
-        Recipe {
-            optimizer: if self.adamw { OptimKind::AdamW } else { OptimKind::Sgd },
-            lr0: self.lr0,
-            lrf: self.lrf,
-            decay: DecayKind::Linear,
-            momentum: self.momentum,
-            weight_decay: self.weight_decay,
-            epochs: self.epochs as u64,
-            batches: num_images.div_ceil(self.batch),
-            accumulate: accumulate_steps(self.nbs, self.batch),
-            warmup_epochs: self.warmup_epochs,
-            warmup_bias_lr: self.warmup_bias_lr,
-            warmup_momentum: self.warmup_momentum,
-            clip_grad_norm: self.clip_grad_norm,
-            ema: self.ema,
-        }
+        train_config_recipe!(self, num_images, true)
     }
 }
 

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::loss::zero_connected;
-use crate::task_head::host_f32;
+use crate::task_head::{dot_f32, host_f32};
 
 /// Cells between two rows of logits that one task handles.
 const BAND: usize = 8;
@@ -246,7 +246,7 @@ impl View<'_> {
             self.rows(cell, scratch, |_, s| {
                 let row = s.truth.len();
                 for (class, p) in out.classes.iter_mut().zip(s.values.chunks_exact(row)) {
-                    class[0] += f64::from(dot(p, &s.valid));
+                    class[0] += f64::from(dot_f32(p, &s.valid));
                 }
                 for (x, &t) in s.truth.iter().enumerate().filter(|(_, t)| **t != self.ignore) {
                     let p = s.values[usize::from(t) * row + x];
@@ -360,19 +360,6 @@ fn exp_negative(x: f32) -> f32 {
     }
     // Times 2^n: n goes into the exponent, and the bits above it are shifted out.
     f32::from_bits((p * r * r + r + 1.0).to_bits().wrapping_add(shifted.to_bits() << 23))
-}
-
-/// Sums in eight lanes, which the compiler can vectorise.
-#[inline(always)]
-fn dot(a: &[f32], b: &[f32]) -> f32 {
-    let ((a, a_rest), (b, b_rest)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
-    let mut lanes = [0.0f32; 8];
-    for (a, b) in a.iter().zip(b) {
-        for i in 0..8 {
-            lanes[i] += a[i] * b[i];
-        }
-    }
-    lanes.iter().sum::<f32>() + a_rest.iter().zip(b_rest).map(|(a, b)| a * b).sum::<f32>()
 }
 
 /// The loss of logits `[B, C, h, w]` against masks `[B, H, W]` whose sides are a whole multiple of the logits'. Masks

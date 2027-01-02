@@ -2,28 +2,12 @@ use folo_core::rng::Rng;
 use folo_core::testing::{GradCheck, grad_check_with};
 use folo_core::{Tensor, no_grad};
 
-use super::super::{VitBackboneSpec, VitStaBackbone};
+use super::super::VitStaBackbone;
+use super::super::tests::tiny_spec;
 use super::*;
 use crate::test_util::{assert_param_grads_match_finite_differences, assert_tensors_close, f32v};
 
 const OUT: [usize; 4] = [8, 16, 16, 16];
-
-fn tiny_spec() -> VitBackboneSpec {
-    VitBackboneSpec {
-        name: "custom",
-        dim: 16,
-        depth: 2,
-        heads: 2,
-        mlp_ratio: 2,
-        window_size: 2,
-        global_layers: [1, 0, 0, 0],
-        num_global_layers: 1,
-        base_grid: 2,
-        tap_layers: [0, 0, 1],
-        sta_channels: [4, 8, 8],
-        ..VitBackboneSpec::VIT_T
-    }
-}
 
 fn set_gammas(m: &dyn Module, v: f32) {
     let gammas: Vec<_> = m.named_parameters().into_iter().filter(|(n, _)| n.ends_with("gamma")).collect();
@@ -64,7 +48,7 @@ fn rich_block_gradients_match_finite_differences_for_the_inputs_and_every_parame
 
 #[test]
 fn rich_sta_starts_as_the_plain_backbone_and_folds_its_scales_when_fused() {
-    let (spec, x) = (tiny_spec(), Tensor::randn([1, 3, 64, 96], 0.0, 0.5, &mut Rng::seed(4)));
+    let (spec, x) = (tiny_spec(0), Tensor::randn([1, 3, 64, 96], 0.0, 0.5, &mut Rng::seed(4)));
     let mut rng = Rng::seed(21);
     let plain = VitStaBackbone::new(spec, 3, OUT, &mut Init::new(&mut rng)).unwrap();
     let mut rich = VitStaBackbone::new(spec, 3, OUT, &mut Init::new(&mut Rng::seed(21)))

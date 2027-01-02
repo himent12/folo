@@ -24,10 +24,6 @@ fn data() -> TrainData {
     synthetic_data(10, &["circle", "square"], 3, 0.2)
 }
 
-fn opts(dir: &Path) -> TrainOptions {
-    TrainOptions { run_dir: Some(dir.to_path_buf()), ..TrainOptions::default() }
-}
-
 fn files(dir: &Path) -> Vec<String> {
     let mut names: Vec<_> =
         std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
@@ -52,12 +48,11 @@ fn results(epochs: &[folo_api::Epoch]) -> Image {
 fn a_run_draws_its_plots_and_a_resumed_run_continues_them() {
     let (dir, plain) = (TestDir::new("train-plots"), TestDir::new("train-no-plots"));
     let mut off =
-        Trainer::new(TrainConfig { plots: false, epochs: 1, ..cfg() }, data(), opts(&plain)).unwrap();
+        Trainer::new(TrainConfig { plots: false, epochs: 1, ..cfg() }, data(), opts_dir(&plain)).unwrap();
     off.run().unwrap();
     assert_eq!(files(&plain), ["config.json", "metrics.jsonl", "samples", "weights"]);
 
-    let stop = TrainOptions { after_epoch: Some(Box::new(StopAfter(2))), ..opts(&dir) };
-    let mut t = Trainer::new(cfg(), data(), stop).unwrap();
+    let mut t = Trainer::new(cfg(), data(), opts_stop(&dir, 2)).unwrap();
     let mut epochs = t.run().unwrap().epochs;
     let mut want = [&files(&plain)[..], &EVAL_FILES.map(String::from)].concat();
     want.extend([plots::LABELS_FILE, plots::RESULTS_FILE, TRAIN_BATCH_FILE].map(String::from));
@@ -94,7 +89,7 @@ fn a_run_draws_its_plots_and_a_resumed_run_continues_them() {
         std::fs::write(dir.join(name), name).unwrap();
     }
     let last = dir.join("weights/last.folo");
-    let mut t = Trainer::resume(&last, data(), opts(&dir), ResumeOverrides::default()).unwrap();
+    let mut t = resume_plain(&last, data(), opts_dir(&dir)).unwrap();
     epochs.extend(t.run().unwrap().epochs);
     assert_eq!(epochs.iter().map(|e| e.epoch).collect::<Vec<_>>(), [1, 2, 3]);
     assert!(read(plots::RESULTS_FILE) == results(&epochs));
@@ -120,7 +115,7 @@ fn plots_that_cannot_be_written_do_not_stop_a_run() {
             log.lock().unwrap().push(l.message.clone());
         }
     });
-    let mut t = Trainer::new(cfg(), data(), TrainOptions { events: Some(sink), ..opts(&dir) }).unwrap();
+    let mut t = Trainer::new(cfg(), data(), TrainOptions { events: Some(sink), ..opts_dir(&dir) }).unwrap();
     let summary = t.run().unwrap();
     assert!(summary.epochs.len() == 3 && summary.best_weights.is_some());
     let warnings = warnings.lock().unwrap();

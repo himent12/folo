@@ -129,6 +129,27 @@ fn save_stamped_v2(
     save_stamped_model(dir, name, &named_v2(classes, HeadMode::O2m, seed).into(), offset)
 }
 
+fn named_v1(head: &str, classes: &[String], cls_channels: Option<usize>, seed: u64) -> FoloModel {
+    let config = ModelConfig { cls_channels, ..v1_head_cfg("n", classes.len(), head) };
+    let mut m = FoloModel::with_rng(config, &mut CoreRng::seed(seed)).unwrap();
+    m.set_classes(classes.to_vec()).unwrap();
+    m
+}
+
+fn v2_o2m_fallback(name: &str) -> String {
+    match name.strip_prefix("head.o2o.").and_then(|rest| rest.split_once(".cls.")) {
+        Some((lv, tail)) => format!("head.cls.{lv}.{tail}"),
+        None => name.to_string(),
+    }
+}
+
+fn assert_v1_rows_transferred(got: &State, fresh: &State, src: &State, pairs: &[(usize, usize)]) {
+    for (name, val) in got.iter().filter(|(n, _)| is_class_output(n)) {
+        let from = src.get(name).unwrap_or_else(|| &src[&name.replace("head.o2o.cls.", "head.cls.")]);
+        assert_rows_transferred(name, val, &fresh[name], from, pairs);
+    }
+}
+
 fn save_stamped_v1(
     dir: &TestDir,
     name: &str,
@@ -137,10 +158,7 @@ fn save_stamped_v1(
     seed: u64,
     offset: f32,
 ) -> (State, ModelFile) {
-    let mut src =
-        FoloModel::with_rng(v1_head_cfg("n", classes.len(), head), &mut CoreRng::seed(seed)).unwrap();
-    src.set_classes(classes.to_vec()).unwrap();
-    save_stamped_model(dir, name, &src.into(), offset)
+    save_stamped_model(dir, name, &named_v1(head, classes, None, seed).into(), offset)
 }
 
 /// A checkpoint with the live weights of `live` and the weights of `ema`.
@@ -220,12 +238,8 @@ fn v2_semantic_class_transfer_o2m_o2o_fdr_and_ema() {
                         assert_eq!(got_val, &fresh[name], "{name} must keep fresh init from o2m ckpt");
                         continue;
                     }
-                    let src_name = if src_map.contains_key(name) {
-                        name.clone()
-                    } else {
-                        let (lv, tail) = name.strip_prefix("head.o2o.").unwrap().split_once(".cls.").unwrap();
-                        format!("head.cls.{lv}.{tail}")
-                    };
+                    let src_name =
+                        if src_map.contains_key(name) { name.clone() } else { v2_o2m_fallback(name) };
                     assert_rows_transferred(name, got_val, &fresh[name], &src_map[&src_name], &pairs);
                 }
                 for lv in ["p3", "p4", "p5"] {
@@ -309,22 +323,12 @@ fn same_nc_permuted_and_identical_class_lists_and_v1_transfer() {
         let (src_v1_snap, v1_file) =
             save_stamped_v1(&dir, &format!("v1_{src_head}.folo"), src_head, &v1_src_classes, 41, 11.0);
 
-        let mut dst_v1: Detector =
-            FoloModel::with_rng(v1_head_cfg("n", 4, "o2o"), &mut CoreRng::seed(42)).unwrap().into();
-        dst_v1.set_classes(v1_dst_classes.clone()).unwrap();
+        let dst_v1: Detector = named_v1("o2o", &v1_dst_classes, None, 42).into();
         let fresh_v1 = state_f32(&dst_v1);
         let (_, cr_v1) = dst_v1.transfer_from_with_options(&v1_file, false, true).unwrap();
         let sources_sliced = if src_head == "o2o" { 12 } else { 6 };
         assert_eq!(cr_v1, Some(ClassTransferReport { sources_sliced, ..report(3, 4, 12) }));
-        let got_v1 = state_f32(&dst_v1);
-        for (name, val) in got_v1.iter().filter(|(n, _)| is_class_output(n)) {
-            let src_name = if src_v1_snap.contains_key(name) {
-                name.clone()
-            } else {
-                format!("head.cls.{}", name.strip_prefix("head.o2o.cls.").unwrap())
-            };
-            assert_rows_transferred(name, val, &fresh_v1[name], &src_v1_snap[&src_name], &v1_pairs);
-        }
+        assert_v1_rows_transferred(&state_f32(&dst_v1), &fresh_v1, &src_v1_snap, &v1_pairs);
     }
 }
 
@@ -340,17 +344,11 @@ fn v1_class_outputs_transfer_only_with_the_class_branch_width_of_the_file() {
         (&reordered, &[(0, 3), (2, 0), (3, 1)]),
         (&src_classes, &[(0, 0), (1, 1), (2, 2), (3, 3)]),
     ];
-    let model = |head: &str, classes: &[String], cls_channels: Option<usize>, seed| {
-        let config = ModelConfig { cls_channels, ..v1_head_cfg("n", classes.len(), head) };
-        let mut m = FoloModel::with_rng(config, &mut CoreRng::seed(seed)).unwrap();
-        m.set_classes(classes.to_vec()).unwrap();
-        m
-    };
     for (src_head, dst_head) in [("o2m", "o2m"), ("o2m", "o2o"), ("o2o", "o2o")] {
-        let src = model(src_head, &src_classes, Some(72), 41);
+        let src = named_v1(src_head, &src_classes, Some(72), 41);
         stamp_class_outputs(&src, 11.0);
         let ema =
-            ModelEma::with_params(model(src_head, &src_classes, Some(72), 43), &src, 0.99, 100.0).unwrap();
+            ModelEma::with_params(named_v1(src_head, &src_classes, Some(72), 43), &src, 0.99, 100.0).unwrap();
         stamp_class_outputs(ema.module(), 50_000.0);
         let path = dir.join(format!("{src_head}-{dst_head}.folo"));
         let file = save_live_and_ema(&path, &src.metadata().unwrap(), &src, &ema);
@@ -363,7 +361,7 @@ fn v1_class_outputs_transfer_only_with_the_class_branch_width_of_the_file() {
             let case = format!("{src_head} -> {dst_head}, ema {load_ema}, {classes:?}");
             let n = classes.len();
 
-            let dst = model(dst_head, classes, None, 42);
+            let dst = named_v1(dst_head, classes, None, 42);
             let fresh = state_f32(&dst);
             let (load, done) = dst.transfer_from_with_options(&file, *load_ema, true).unwrap();
             let none = ClassTransferReport { tensors_incompatible: outputs, ..report(pairs.len(), n, 0) };
@@ -380,17 +378,13 @@ fn v1_class_outputs_transfer_only_with_the_class_branch_width_of_the_file() {
             assert_eq!(alone.filter(|s| s.name.ends_with(".out.bias")).count(), biases, "{case}");
             assert!(load.skipped.is_sorted_by_key(|s| &s.name), "{case}");
 
-            let dst = model(dst_head, classes, Some(72), 42);
+            let dst = named_v1(dst_head, classes, Some(72), 42);
             let fresh = state_f32(&dst);
             let (_, done) = dst.transfer_from_with_options(&file, *load_ema, true).unwrap();
             let (copied, sources) = if *classes == src_classes { (0, 0) } else { (outputs, file_outputs) };
             let want = ClassTransferReport { sources_sliced: sources, ..report(pairs.len(), n, copied) };
             assert_eq!(done, Some(want), "{case}");
-            for (name, val) in state_f32(&dst).iter().filter(|(n, _)| is_class_output(n)) {
-                let from = name.replace("head.o2o.cls.", "head.cls.");
-                let from = source.get(name).unwrap_or_else(|| &source[&from]);
-                assert_rows_transferred(name, val, &fresh[name], from, pairs);
-            }
+            assert_v1_rows_transferred(&state_f32(&dst), &fresh, source, pairs);
         }
     }
 }
@@ -402,9 +396,7 @@ fn a_v2_o2o_head_takes_the_class_outputs_of_a_v1_o2m_head() {
     let dir = TestDir::new("v1-to-v2-class-transfer");
     let (src_classes, other) = (s(&["cat", "dog"]), s(&["dog", "new"]));
     for (width, fits) in [(64, true), (80, false)] {
-        let config = ModelConfig { cls_channels: Some(width), ..v1_head_cfg("n", 2, "o2o") };
-        let mut src = FoloModel::with_rng(config, &mut CoreRng::seed(51)).unwrap();
-        src.set_classes(src_classes.clone()).unwrap();
+        let src = named_v1("o2o", &src_classes, Some(width), 51);
         let (source, file) = save_stamped_model(&dir, &format!("v1-{width}.folo"), &src.into(), 7.0);
         for (classes, pairs) in [(&src_classes, &[(0, 0), (1, 1)][..]), (&other, &[(0, 1)])] {
             let case = format!("width {width}, {classes:?}");
@@ -421,10 +413,7 @@ fn a_v2_o2o_head_takes_the_class_outputs_of_a_v1_o2m_head() {
             assert_eq!(done, Some(want), "{case}");
             let got = state_f32(&dst);
             for (name, val) in got.iter().filter(|(n, _)| n.contains(".out.") && is_class_output(n)) {
-                let from = match name.strip_prefix("head.o2o.").and_then(|rest| rest.split_once(".cls.")) {
-                    Some((level, tail)) => format!("head.cls.{level}.{tail}"),
-                    None => name.clone(),
-                };
+                let from = v2_o2m_fallback(name);
                 if fits {
                     assert_rows_transferred(name, val, &fresh[name], &source[&from], pairs);
                 } else {
@@ -450,8 +439,7 @@ fn a_class_bias_stays_fresh_when_the_file_has_no_weight_for_it() {
     for (classes, matched, reason) in
         [(src_classes, 2, SkipReason::BiasWithoutWeight), (s(&["dog", "new"]), 1, SkipReason::ClassMismatch)]
     {
-        let mut dst = FoloModel::with_rng(v1_head_cfg("n", 2, "o2m"), &mut CoreRng::seed(61)).unwrap();
-        dst.set_classes(classes).unwrap();
+        let dst = named_v1("o2m", &classes, None, 61);
         let fresh = state_f32(&dst);
         let (load, done) = dst.transfer_from_with_options(&file, false, true).unwrap();
         assert_eq!(done, Some(ClassTransferReport { tensors_incompatible: 1, ..report(matched, 2, 0) }));
@@ -473,13 +461,13 @@ fn partial_file(whole: &ModelFile, tensors: &[(String, Tensor)]) -> ModelFile {
 
 /// V1 or V2 Nano with both heads, and the names of a class output of its O2M and its O2O head.
 fn two_heads(v2: bool, classes: &[String], seed: u64) -> (Detector, [&'static str; 2]) {
-    let mut m: Detector = if v2 {
-        v2_model(v2_cfg("n", classes.len()).with_head(HeadMode::O2o), Some(seed)).into()
+    let m: Detector = if v2 {
+        let mut m = v2_model(v2_cfg("n", classes.len()).with_head(HeadMode::O2o), Some(seed));
+        m.set_classes(classes.to_vec()).unwrap();
+        m.into()
     } else {
-        let config = v1_head_cfg("n", classes.len(), "o2o");
-        FoloModel::with_rng(config, &mut CoreRng::seed(seed)).unwrap().into()
+        named_v1("o2o", classes, None, seed).into()
     };
-    m.set_classes(classes.to_vec()).unwrap();
     (m, ["head.cls.p3.out", if v2 { "head.o2o.p3.cls.out" } else { "head.o2o.cls.p3.out" }])
 }
 

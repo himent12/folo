@@ -12,10 +12,39 @@ use folo_vision::model::v2::{
     VitBackboneSpec, VitStaBackbone,
 };
 
-use crate::common::gpu::{close_scale, close_tensor, f32s, with_locked_gpu};
+use crate::common::gpu::{close_scale, close_tensor, f32s, trace_ops, with_locked_gpu};
 
 mod padded_window;
 mod qkv_bias;
+
+#[allow(clippy::too_many_arguments)]
+fn test_vit_spec(
+    name: &'static str,
+    dim: usize,
+    depth: usize,
+    heads: usize,
+    base_grid: usize,
+    window_size: usize,
+    global_layers: [usize; 4],
+    num_global_layers: usize,
+    tap_layers: [usize; 3],
+) -> VitBackboneSpec {
+    VitBackboneSpec {
+        name,
+        dim,
+        depth,
+        heads,
+        mlp_ratio: 2,
+        patch_size: 16,
+        base_grid,
+        window_size,
+        global_layers,
+        num_global_layers,
+        tap_layers,
+        sta_channels: [16, 32, 32],
+        num_register_tokens: 4,
+    }
+}
 
 fn fill_non_zero_bias(m: &dyn Module, seed: u64) {
     let mut rng = Rng::seed(seed);
@@ -43,12 +72,6 @@ fn copy_module_state(dst: &dyn Module, src: &dyn Module) {
             d.copy_from(&s).unwrap();
         }
     });
-}
-
-fn trace_ops<T>(ctx: &GpuContext, f: impl FnOnce() -> T) -> (T, Vec<&'static str>) {
-    ctx.trace_begin();
-    let out = f();
-    (out, ctx.trace_end().into_iter().map(|o| o.name).collect())
 }
 
 #[track_caller]
@@ -192,6 +215,47 @@ fn check_v2_vit_plan_replays(
     ops
 }
 
+const VIT_CKPT_FWD_OPS: &[&str] =
+    &["vit_qkv_split_bias", "vit_win_unpart_fwd", "bias_act_fwd", "gated_res_add"];
+const VIT_CKPT_BWD_OPS: &[&str] =
+    &["vit_qkv_pack_bias_bwd", "vit_win_unpart_bwd", "bias_act_bwd", "gated_res_bwd"];
+const SPARSE_FWD_OPS: &[&str] = &["vit_qkv_split", "softmax_bias_mask_fwd", "bias_act_fwd", "gated_res_add"];
+
+fn amp_modes(has_f16: bool) -> &'static [(bool, &'static str)] {
+    if has_f16 { &[(false, "F32"), (true, "AMP")] } else { &[(false, "F32")] }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[track_caller]
+fn check_eval_block_parity<M: Module + Forward>(
+    ctx: &GpuContext,
+    dev: Device,
+    dtypes: &[DType],
+    src: &M,
+    mk: impl Fn() -> M,
+    x: &Tensor,
+    req: &[&str],
+    tag: &str,
+) {
+    src.eval();
+    let want = src.forward(x).unwrap();
+    for &dt in dtypes {
+        let mut blk = mk();
+        copy_module_state(&blk, src);
+        blk.eval();
+        blk.to_device(dev).unwrap();
+        if dt == DType::F16 {
+            blk.to_dtype(DType::F16).unwrap();
+        }
+        let xg = x.to_device(dev).unwrap().to_dtype(dt).unwrap();
+        let (got, ops) = trace_ops(ctx, || blk.forward(&xg).unwrap());
+        assert_eq!(got.dtype(), dt);
+        assert_has_ops(&ops, req, &format!("{tag} {dt}"));
+        let tol = if dt == DType::F16 { 2e-2 } else { 1e-3 };
+        close_tensor(&got.to_dtype(DType::F32).unwrap(), &want, tol, tol, &format!("{tag} {dt}"));
+    }
+}
+
 #[test]
 fn v2_area_attn_aifi_and_vit_fused_residuals_match_cpu_and_trace() {
     with_locked_gpu(|dev, ctx| {
@@ -201,57 +265,36 @@ fn v2_area_attn_aifi_and_vit_fused_residuals_match_cpu_and_trace() {
         let dtypes: &[DType] = if has_f16 { &[DType::F32, DType::F16] } else { &[DType::F32] };
         let mut rng = Rng::seed(9201);
 
-        let eval_gpu = |blk: &mut dyn Module, src: &dyn Module, dt: DType| {
-            copy_module_state(blk, src);
-            blk.eval();
-            blk.to_device(dev).unwrap();
-            if dt == DType::F16 {
-                blk.to_dtype(DType::F16).unwrap();
-            }
-        };
-
         // 1. AreaAttentionBlock: GPU F32 & F16 parity vs CPU + `gated_res_add` trace.
         let area_cpu = AreaAttentionBlock::new(32, 2, 4, &mut Init::new(&mut rng)).unwrap();
         fill_non_zero_bias(&area_cpu, 9202);
-        area_cpu.eval();
         let x_area = Tensor::randn([2, 32, 8, 8], 0.0, 0.5, &mut rng);
-        let want_area = area_cpu.forward(&x_area).unwrap();
-
-        for &dt in dtypes {
-            let mut blk = AreaAttentionBlock::new(32, 2, 4, &mut Init::new(&mut Rng::seed(9201))).unwrap();
-            eval_gpu(&mut blk, &area_cpu, dt);
-            let xg = x_area.to_device(dev).unwrap().to_dtype(dt).unwrap();
-            let (got, ops) = trace_ops(&ctx, || blk.forward(&xg).unwrap());
-            assert_eq!(got.dtype(), dt);
-            assert_has_ops(&ops, &["gated_res_add"], &format!("AreaAttentionBlock {dt}"));
-            let tol = if dt == DType::F16 { 2e-2 } else { 1e-3 };
-            close_tensor(
-                &got.to_dtype(DType::F32).unwrap(),
-                &want_area,
-                tol,
-                tol,
-                &format!("area_attn {dt}"),
-            );
-        }
+        check_eval_block_parity(
+            &ctx,
+            dev,
+            dtypes,
+            &area_cpu,
+            || AreaAttentionBlock::new(32, 2, 4, &mut Init::new(&mut Rng::seed(9201))).unwrap(),
+            &x_area,
+            &["gated_res_add"],
+            "AreaAttentionBlock",
+        );
 
         // 2. AifiBlock: GPU F32 & F16 parity vs CPU + `norm_res_fwd` & `gated_res_add` traces.
         let aifi_cpu = AifiBlock::new(32, 2, &mut Init::new(&mut rng)).unwrap();
         fill_non_zero_bias(&aifi_cpu, 9203);
-        aifi_cpu.eval();
         let x_aifi = Tensor::randn([2, 32, 4, 4], 0.0, 0.5, &mut rng);
-        let want_aifi = aifi_cpu.forward(&x_aifi).unwrap();
-
-        for &dt in dtypes {
-            let mut blk = AifiBlock::new(32, 2, &mut Init::new(&mut Rng::seed(9201))).unwrap();
-            eval_gpu(&mut blk, &aifi_cpu, dt);
-            let xg = x_aifi.to_device(dev).unwrap().to_dtype(dt).unwrap();
-            let (got, ops) = trace_ops(&ctx, || blk.forward(&xg).unwrap());
-            assert_eq!(got.dtype(), dt);
-            let req: &[&str] = if has_8 { &["norm_res_fwd", "gated_res_add"] } else { &["gated_res_add"] };
-            assert_has_ops(&ops, req, &format!("AifiBlock {dt}"));
-            let tol = if dt == DType::F16 { 2e-2 } else { 1e-3 };
-            close_tensor(&got.to_dtype(DType::F32).unwrap(), &want_aifi, tol, tol, &format!("aifi {dt}"));
-        }
+        let aifi_req: &[&str] = if has_8 { &["norm_res_fwd", "gated_res_add"] } else { &["gated_res_add"] };
+        check_eval_block_parity(
+            &ctx,
+            dev,
+            dtypes,
+            &aifi_cpu,
+            || AifiBlock::new(32, 2, &mut Init::new(&mut Rng::seed(9201))).unwrap(),
+            &x_aifi,
+            aifi_req,
+            "AifiBlock",
+        );
 
         // 3. VitBlock: GPU F32 & F16 attention parity vs CPU + `norm_res_fwd` & `gated_res_add` traces.
         let vit_cpu = VitBlock::new(64, 4, 2, 0, &mut Init::new(&mut rng)).unwrap();
@@ -262,7 +305,12 @@ fn v2_area_attn_aifi_and_vit_fused_residuals_match_cpu_and_trace() {
 
         for &dt in dtypes {
             let mut blk = VitBlock::new(64, 4, 2, 0, &mut Init::new(&mut Rng::seed(9201))).unwrap();
-            eval_gpu(&mut blk, &vit_cpu, dt);
+            copy_module_state(&blk, &vit_cpu);
+            blk.eval();
+            blk.to_device(dev).unwrap();
+            if dt == DType::F16 {
+                blk.to_dtype(DType::F16).unwrap();
+            }
             let xg = x_vit.to_device(dev).unwrap();
             let (got, ops) = trace_ops(&ctx, || blk.forward_tokens(&xg, 4, 4, 0, dt).unwrap());
             assert_eq!(got.dtype(), DType::F32);
@@ -380,26 +428,10 @@ fn v2_vit_train_fusion_parity_amp_ckpt_and_traces() {
         // 2. VitStaBackbone with `num_register_tokens = 4` + windowed & global layers under F16 AMP
         //    + GradScaler + `grad_checkpoint = true` vs `grad_checkpoint = false`: parity AND fused traces
         //    on BOTH forward (`with_no_grad`) and backward recomputation (`with_grad`)!
-        let spec = VitBackboneSpec {
-            name: "test_reg4",
-            dim: 64,
-            depth: 4,
-            heads: 4,
-            mlp_ratio: 2,
-            patch_size: 16,
-            base_grid: 4,
-            window_size: 4,
-            global_layers: [1, 3, 3, 3],
-            num_global_layers: 2,
-            tap_layers: [1, 2, 3],
-            sta_channels: [16, 32, 32],
-            num_register_tokens: 4,
-        };
+        let spec = test_vit_spec("test_reg4", 64, 4, 4, 4, 4, [1, 3, 3, 3], 2, [1, 2, 3]);
         let x_img =
             Tensor::rand_uniform([2, 3, 128, 128], 0.0, 1.0, &mut Rng::seed(9312)).to_device(dev).unwrap();
-        let modes: &[(bool, &str)] =
-            if has_f16 { &[(false, "F32"), (true, "AMP")] } else { &[(false, "F32")] };
-        for &(use_amp, mlbl) in modes {
+        for &(use_amp, mlbl) in amp_modes(has_f16) {
             let (scale, tols) = if use_amp { (1024.0, (2e-2, 5e-2)) } else { (1.0, (2e-4, 5e-4)) };
             let (ck_fwd_ops, ck_bwd_ops) = check_vit_sta_ckpt(
                 &ctx,
@@ -413,22 +445,9 @@ fn v2_vit_train_fusion_parity_amp_ckpt_and_traces() {
                 &format!("vit_sta ckpt {mlbl}"),
             );
             // Checkpointed forward runs under `no_grad`; backward recomputes under `with_grad`.
-            assert_has_ops(
-                &ck_fwd_ops,
-                &["vit_qkv_split_bias", "vit_win_unpart_fwd", "bias_act_fwd", "gated_res_add"],
-                mlbl,
-            );
-            assert_has_ops(
-                &ck_bwd_ops,
-                &[
-                    "vit_qkv_split_bias",
-                    "vit_qkv_pack_bias_bwd",
-                    "vit_win_unpart_bwd",
-                    "bias_act_bwd",
-                    "gated_res_bwd",
-                ],
-                mlbl,
-            );
+            assert_has_ops(&ck_fwd_ops, VIT_CKPT_FWD_OPS, mlbl);
+            assert_has_ops(&ck_bwd_ops, VIT_CKPT_BWD_OPS, mlbl);
+            assert_has_ops(&ck_bwd_ops, &["vit_qkv_split_bias"], mlbl);
             if has_9 {
                 assert_has_ops(&ck_fwd_ops, &["norm_res_fwd"], mlbl);
                 assert_has_ops(&ck_bwd_ops, &["norm_res_train_fwd", "norm_res_bwd_dx"], mlbl);
@@ -463,16 +482,13 @@ fn v2_vit_amp_scaled_grad_and_8buf_checkpoint_regressions() {
                 // `fc1.bias[0..2] = 4.0` so `gelu'(z) ≈ 1.0` and `go[0,0,0] = 32768` yields
                 // `d_fc1_out[0,0,0..2] ≈ 32768` (finite F16) and `d_n2[0,0,0] ≈ 65536` (> F16 max).
                 let mut w1 = vec![0.0f32; 128 * 64];
-                w1[0] = 1.0;
-                w1[64] = 1.0;
+                (w1[0], w1[64]) = (1.0, 1.0);
                 blk.fc1.weight.copy_from(&Tensor::from_vec(w1, [128, 64]).unwrap()).unwrap();
                 let mut b1 = vec![0.0f32; 128];
-                b1[0] = 4.0;
-                b1[1] = 4.0;
+                (b1[0], b1[1]) = (4.0, 4.0);
                 blk.fc1.bias.as_ref().unwrap().copy_from(&Tensor::from_vec(b1, [128]).unwrap()).unwrap();
                 let mut w2 = vec![0.0f32; 64 * 128];
-                w2[0] = 1.0;
-                w2[1] = 1.0;
+                (w2[0], w2[1]) = (1.0, 1.0);
                 blk.fc2.weight.copy_from(&Tensor::from_vec(w2, [64, 128]).unwrap()).unwrap();
                 blk.ls2.copy_from(&Tensor::full([64], 1.0)).unwrap();
                 blk.ls1.copy_from(&Tensor::full([64], 0.05)).unwrap();
@@ -542,12 +558,11 @@ fn v2_vit_amp_scaled_grad_and_8buf_checkpoint_regressions() {
             fill_non_zero_bias(&blk_mix, 9403);
             blk_mix.to_device(dev).unwrap();
             folo_core::with_no_grad(|| {
-                blk_mix.fc1.weight = blk_mix.fc1.weight.to_dtype(DType::F16).unwrap().requires_grad_();
-                blk_mix.fc1.bias =
-                    Some(blk_mix.fc1.bias.as_ref().unwrap().to_dtype(DType::F16).unwrap().requires_grad_());
-                blk_mix.fc2.weight = blk_mix.fc2.weight.to_dtype(DType::F16).unwrap().requires_grad_();
-                blk_mix.fc2.bias =
-                    Some(blk_mix.fc2.bias.as_ref().unwrap().to_dtype(DType::F16).unwrap().requires_grad_());
+                for lin in [&mut blk_mix.fc1, &mut blk_mix.fc2] {
+                    lin.weight = lin.weight.to_dtype(DType::F16).unwrap().requires_grad_();
+                    lin.bias =
+                        Some(lin.bias.as_ref().unwrap().to_dtype(DType::F16).unwrap().requires_grad_());
+                }
             });
             let xm = x_base.detach().requires_grad_();
             let ym = with_autocast(false, || blk_mix.forward_tokens(&xm, 4, 4, 0, DType::F32).unwrap());
@@ -565,26 +580,10 @@ fn v2_vit_amp_scaled_grad_and_8buf_checkpoint_regressions() {
         let _cap = StorageCapGuard(folo_gpu::set_storage_slots_cap(Some(8)));
         assert_eq!(folo_gpu::effective_storage_slots(dev), Some(8));
 
-        let spec = VitBackboneSpec {
-            name: "test_8buf",
-            dim: 64,
-            depth: 2,
-            heads: 4,
-            mlp_ratio: 2,
-            patch_size: 16,
-            base_grid: 4,
-            window_size: 4,
-            global_layers: [1, 1, 1, 1],
-            num_global_layers: 1,
-            tap_layers: [0, 1, 1],
-            sta_channels: [16, 32, 32],
-            num_register_tokens: 4,
-        };
+        let spec = test_vit_spec("test_8buf", 64, 2, 4, 4, 4, [1, 1, 1, 1], 1, [0, 1, 1]);
         let x_img =
             Tensor::rand_uniform([1, 3, 128, 128], 0.0, 1.0, &mut Rng::seed(9412)).to_device(dev).unwrap();
-        let modes: &[(bool, &str)] =
-            if has_f16 { &[(false, "F32"), (true, "AMP")] } else { &[(false, "F32")] };
-        for &(use_amp, mlbl) in modes {
+        for &(use_amp, mlbl) in amp_modes(has_f16) {
             let tol = if use_amp { 2e-2 } else { 5e-4 };
             let (fwd_ops, bwd_ops) = check_vit_sta_ckpt(
                 &ctx,
@@ -604,16 +603,8 @@ fn v2_vit_amp_scaled_grad_and_8buf_checkpoint_regressions() {
                     "8-buf {mlbl} ckpt {pass} must decompose norm_res: {ops:?}"
                 );
             }
-            assert_has_ops(
-                &fwd_ops,
-                &["vit_qkv_split_bias", "vit_win_unpart_fwd", "bias_act_fwd", "gated_res_add"],
-                mlbl,
-            );
-            assert_has_ops(
-                &bwd_ops,
-                &["vit_qkv_pack_bias_bwd", "vit_win_unpart_bwd", "bias_act_bwd", "gated_res_bwd"],
-                mlbl,
-            );
+            assert_has_ops(&fwd_ops, VIT_CKPT_FWD_OPS, mlbl);
+            assert_has_ops(&bwd_ops, VIT_CKPT_BWD_OPS, mlbl);
         }
         assert!(ctx.kernels_without_registry().is_empty(), "{:?}", ctx.kernels_without_registry());
     });
@@ -638,16 +629,9 @@ fn v2_sparse_refine_layer_fused_ops_amp_and_8buf_fallback() {
 
         let x_c = Tensor::randn([b, n, d_q], 0.0, 0.4, &mut rng);
         let geo_c = Tensor::randn([b, n, n, 5], 0.0, 0.4, &mut rng);
-        let mut mk_v = vec![CDN_ATTN_MASK_VALUE; b * n * n];
-        for bi in 0..b {
-            for i in 0..n {
-                for j in 0..n {
-                    if (i / 6) == (j / 6) {
-                        mk_v[(bi * n + i) * n + j] = 0.0;
-                    }
-                }
-            }
-        }
+        let mk_v: Vec<f32> = (0..b * n * n)
+            .map(|k| if ((k / n) % n) / 6 == (k % n) / 6 { 0.0 } else { CDN_ATTN_MASK_VALUE })
+            .collect();
         let mask_c = Tensor::from_vec(mk_v, [b, 1, n, n]).unwrap();
         let go_c = Tensor::randn([b, n, d_q], 0.0, 0.3, &mut rng);
 
@@ -659,14 +643,12 @@ fn v2_sparse_refine_layer_fused_ops_amp_and_8buf_fallback() {
             (xc, gc_in, yc, g)
         };
 
-        let modes: &[(bool, &str)] =
-            if has_f16 { &[(false, "F32"), (true, "AMP")] } else { &[(false, "F32")] };
         for &with_mask in &[false, true] {
             let (xc, gc_in, yc, gc) = run_cpu(with_mask);
             let mask_g = with_mask.then(|| mask_c.to_device(dev).unwrap());
             let go_g = go_c.to_device(dev).unwrap();
 
-            for &(use_amp, mlbl) in modes {
+            for &(use_amp, mlbl) in amp_modes(has_f16) {
                 let blk_gpu = clone_to_gpu();
                 let xg = x_c.to_device(dev).unwrap().detach().requires_grad_();
                 let gg_in = geo_c.to_device(dev).unwrap().detach().requires_grad_();
@@ -680,11 +662,7 @@ fn v2_sparse_refine_layer_fused_ops_amp_and_8buf_fallback() {
                 let (gg, bwd_ops) = trace_ops(&ctx, || yg.backward_with(&go_g).unwrap());
 
                 let tag = format!("sparse_layer {mlbl} mask={with_mask}");
-                assert_has_ops(
-                    &fwd_ops,
-                    &["vit_qkv_split", "softmax_bias_mask_fwd", "bias_act_fwd", "gated_res_add"],
-                    &tag,
-                );
+                assert_has_ops(&fwd_ops, SPARSE_FWD_OPS, &tag);
                 assert_has_ops(&bwd_ops, &["bias_act_bwd", "gated_res_bwd", "vit_qkv_pack_bwd"], &tag);
                 if has_9 {
                     assert_has_ops(&fwd_ops, &["norm_res_train_fwd"], &tag);
@@ -716,11 +694,7 @@ fn v2_sparse_refine_layer_fused_ops_amp_and_8buf_fallback() {
         let (y8, fwd8) = trace_ops(&ctx, || blk_8.forward_with_geo_and_mask(&x8, &geo8, None).unwrap());
         let (g8, bwd8) = trace_ops(&ctx, || y8.backward_with(&go_c.to_device(dev).unwrap()).unwrap());
         assert!(!fwd8.contains(&"norm_res_train_fwd"), "8-buf must not dispatch norm_res_train_fwd");
-        assert_has_ops(
-            &fwd8,
-            &["vit_qkv_split", "softmax_bias_mask_fwd", "bias_act_fwd", "gated_res_add"],
-            "8-buf fwd",
-        );
+        assert_has_ops(&fwd8, SPARSE_FWD_OPS, "8-buf fwd");
         assert_has_ops(&bwd8, &["bias_act_bwd", "gated_res_bwd"], "8-buf bwd");
         close_tensor(&y8, &yc, 1e-3, 1e-3, "8-buf sparse fwd");
         close_tensor(g8.get(&x8).unwrap(), gc.get(&xc).unwrap(), 3e-3, 3e-3, "8-buf sparse dx");

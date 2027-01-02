@@ -6,22 +6,21 @@ use folo_vision::export::onnx::{DynamicAxes, OnnxOptions};
 use folo_vision::model::Detector;
 use serde_json::json;
 
-use crate::onnx::{dump, push_case, python_or_skip, randomize_and_copy, run_onnx_check, small_convnext_v2};
+use crate::onnx::{
+    calibrated, dump, push_case, python_or_skip, rand_images, run_onnx_check, small_convnext_v2,
+};
 use crate::*;
-
-fn images(dims: [usize; 4], seed: u64) -> Tensor {
-    Tensor::rand_uniform(dims, 0.0, 1.0, &mut CoreRng::seed(seed))
-}
 
 /// A fused model with varied weights and batch statistics that fit them.
 fn depth(cfg: &ModelConfig, seed: u64) -> FoloDepthModel {
     let range = DepthRange { min_depth: 0.5, max_depth: 12.0 };
-    let new = |c: &ModelConfig| FoloDepthModel::new(c, range, &mut CoreRng::seed(0)).unwrap();
-    let (cal, mut m) = (new(&ModelConfig { bn_momentum: 0.999, ..cfg.clone() }), new(cfg));
-    let warmup = || drop(cal.forward(&images([4, 3, 128, 128], seed + 500)).unwrap());
-    randomize_and_copy(&cal, &m, seed, false, warmup);
-    m.fuse().unwrap();
-    m
+    calibrated(
+        cfg,
+        seed,
+        |c| FoloDepthModel::new(c, range, &mut CoreRng::seed(0)).unwrap(),
+        |m, x| drop(m.forward(x).unwrap()),
+        |m| m.fuse().unwrap(),
+    )
 }
 
 #[test]
@@ -30,8 +29,8 @@ fn depth_graphs_match_folo_in_onnxruntime() {
     let (dir, mut cases) = (TestDir::new("vision-onnx-depth"), Vec::new());
     let full = OnnxOptions::new(64);
     let half = OnnxOptions { half: true, ..full.clone() };
-    let one = [images([1, 3, 64, 64], 3)];
-    let any = [images([1, 3, 64, 96], 4), images([3, 3, 96, 32], 5)];
+    let one = [rand_images([1, 3, 64, 64], 3)];
+    let any = [rand_images([1, 3, 64, 96], 4), rand_images([3, 3, 96, 32], 5)];
     let _g = no_grad();
     let v2 = v2_cfg("n", 1).with_mhc_neck(true).to_model_config().unwrap();
     for (version, cfg) in [ModelConfig::new("n", 1).unwrap(), v2].iter().enumerate() {
@@ -65,7 +64,7 @@ fn convnext_depth_trains_and_matches_folo_in_onnxruntime() {
     randomize_bn_params(&m, 113, (0.4, 0.5), (-0.1, 0.1));
 
     // The decoder reads P2 to P5, so every weight learns.
-    let pred = m.forward(&images([2, 3, 64, 64], 114)).unwrap();
+    let pred = m.forward(&rand_images([2, 3, 64, 64], 114)).unwrap();
     let truth = Tensor::rand_uniform([2, 1, 16, 16], 1.0, 9.0, &mut CoreRng::seed(115));
     let grads = depth_loss(&pred, &truth, &range, &Default::default()).unwrap().total.backward().unwrap();
     for (name, p) in m.named_parameters() {
@@ -79,8 +78,8 @@ fn convnext_depth_trains_and_matches_folo_in_onnxruntime() {
     let (dir, mut cases) = (TestDir::new("vision-onnx-convnext-depth"), Vec::new());
     let full = OnnxOptions::new(64);
     let half = OnnxOptions { half: true, ..full.clone() };
-    let any = [images([1, 3, 64, 96], 116), images([3, 3, 96, 32], 117)];
-    let one = [images([1, 3, 64, 64], 118)];
+    let any = [rand_images([1, 3, 64, 96], 116), rand_images([3, 3, 96, 32], 117)];
+    let one = [rand_images([1, 3, 64, 64], 118)];
     let _g = no_grad();
     for (name, opts, axes, xs) in [
         ("cnx-depth-dynamic", &full, DynamicAxes::ALL, &any[..]),

@@ -226,30 +226,24 @@ fn stal_assigns_4px_and_8px_boxes_when_standard_tal_misses_them() {
     let pd_bboxes: Vec<Xyxy> =
         pts.iter().map(|&[px, py]| Xyxy::new(px - 2., py - 2., px + 2., py + 2.)).collect();
 
+    let run = |pds: &[Xyxy], gts: &[Xyxy], labels: &[u32], tal: TalConfig| {
+        assign(&pd_scores, nc, pds, &pts, gts, labels, &tal)
+    };
     let (tiny_4px, tiny_8px) = (Xyxy::new(30., 30., 34., 34.), Xyxy::new(92., 92., 100., 100.));
     let (gts, labels) = ([tiny_4px, tiny_8px], [0u32, 1]);
-    let std_asg = assign(
-        &pd_scores,
-        nc,
+    let std_asg = run(
         &pd_bboxes,
-        &pts,
         &gts,
         &labels,
-        &TalConfig { min_box_size: 0.0, stal_min_px: 0.0, ..TalConfig::default() },
+        TalConfig { min_box_size: 0.0, stal_min_px: 0.0, ..Default::default() },
     );
     assert_eq!((count_gt(&std_asg, 0, true), count_gt(&std_asg, 1, true)), (0, 0));
-    assert_eq!(
-        count_gt(&assign(&pd_scores, nc, &pd_bboxes, &pts, &gts, &labels, &TalConfig::default()), 0, true),
-        0
-    );
-    let stal_asg = assign(
-        &pd_scores,
-        nc,
+    assert_eq!(count_gt(&run(&pd_bboxes, &gts, &labels, TalConfig::default()), 0, true), 0);
+    let stal_asg = run(
         &pd_bboxes,
-        &pts,
         &gts,
         &labels,
-        &TalConfig { min_box_size: 0.0, stal_min_px: 16.0, ..TalConfig::default() },
+        TalConfig { min_box_size: 0.0, stal_min_px: 16.0, ..Default::default() },
     );
     assert!(count_gt(&stal_asg, 0, true) >= 2 && count_gt(&stal_asg, 1, true) >= 2);
 
@@ -258,23 +252,9 @@ fn stal_assigns_4px_and_8px_boxes_when_standard_tal_misses_them() {
     let pd_large: Vec<Xyxy> =
         pts.iter().map(|&[px, py]| Xyxy::new(px - 28., py - 28., px + 28., py + 28.)).collect();
     let (occ_gts, occ_labels) = ([large_box, inner_4px], [0u32, 2]);
-    assert_eq!(
-        count_gt(
-            &assign(&pd_scores, nc, &pd_large, &pts, &occ_gts, &occ_labels, &TalConfig::default()),
-            1,
-            true
-        ),
-        0
-    );
-    let stal_occ = assign(
-        &pd_scores,
-        nc,
-        &pd_large,
-        &pts,
-        &occ_gts,
-        &occ_labels,
-        &TalConfig { stal_min_px: 16.0, ..TalConfig::default() },
-    );
+    assert_eq!(count_gt(&run(&pd_large, &occ_gts, &occ_labels, TalConfig::default()), 1, true), 0);
+    let stal_occ =
+        run(&pd_large, &occ_gts, &occ_labels, TalConfig { stal_min_px: 16.0, ..Default::default() });
     assert!(count_gt(&stal_occ, 1, true) >= 1 && count_gt(&stal_occ, 0, true) >= 1);
 
     // Case 3: Grid-indexed `assign_batch` matches brute-force `assign` bit-for-bit under STAL

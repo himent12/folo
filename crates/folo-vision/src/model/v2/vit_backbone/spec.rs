@@ -58,21 +58,8 @@ impl VitBackboneSpec {
 
     /// DINOv2-Base (`dim=768, depth=12, heads=12, patch=16, window=10`, no registers,
     /// `facebook/dinov2-base`, Apache-2.0).
-    pub const DINOV2_B: Self = Self {
-        name: "dinov2_b",
-        dim: 768,
-        depth: 12,
-        heads: 12,
-        mlp_ratio: 4,
-        patch_size: 16,
-        window_size: 10,
-        global_layers: [2, 5, 8, 11],
-        num_global_layers: 4,
-        num_register_tokens: 0,
-        base_grid: 40,
-        tap_layers: [5, 8, 11],
-        sta_channels: [64, 128, 256],
-    };
+    pub const DINOV2_B: Self =
+        Self { name: "dinov2_b", dim: 768, heads: 12, sta_channels: [64, 128, 256], ..Self::DINOV2_S };
 
     /// DINOv2-Base with 4 register tokens (`facebook/dinov2-with-registers-base`, Apache-2.0).
     pub const DINOV2_B_REG4: Self = Self { name: "dinov2_b_reg4", num_register_tokens: 4, ..Self::DINOV2_B };
@@ -85,33 +72,14 @@ impl VitBackboneSpec {
         dim: 1024,
         depth: 24,
         heads: 16,
-        mlp_ratio: 4,
-        patch_size: 16,
-        window_size: 10,
         global_layers: [5, 11, 17, 23],
-        num_global_layers: 4,
-        num_register_tokens: 4,
-        base_grid: 40,
         tap_layers: [11, 17, 23],
-        sta_channels: [64, 128, 256],
+        ..Self::DINOV2_B_REG4
     };
 
     /// Compact ViT-Tiny (`dim=192, depth=12, heads=3, patch=16, window=10`) for `folo2-s`.
-    pub const VIT_T: Self = Self {
-        name: "vit_t",
-        dim: 192,
-        depth: 12,
-        heads: 3,
-        mlp_ratio: 4,
-        patch_size: 16,
-        window_size: 10,
-        global_layers: [2, 5, 8, 11],
-        num_global_layers: 4,
-        num_register_tokens: 0,
-        base_grid: 40,
-        tap_layers: [5, 8, 11],
-        sta_channels: [32, 64, 128],
-    };
+    pub const VIT_T: Self =
+        Self { name: "vit_t", dim: 192, heads: 3, sta_channels: [32, 64, 128], ..Self::DINOV2_S };
 
     /// Look up a built-in ViT backbone specification by config name.
     pub fn from_name(name: &str) -> Option<Self> {

@@ -569,24 +569,18 @@ fn train_recipes_expand_validate_and_reject_v1_frontier_or_vit() {
                 f.v2_fdr_edge_sample,
                 f.v2_mhc_neck,
                 f.v2_iou_head,
-                f.v2_fullpad,
+                f.v2_fullpad
+            ),
+            (Some(2), Some(true), Some(true), Some(true), Some(true), Some(true))
+        );
+        assert_eq!(
+            (
                 f.v2_sparse_refine_k,
                 f.v2_sparse_refine_layers,
                 f.v2_vit_backbone.as_deref(),
-                f.grad_checkpoint,
+                f.grad_checkpoint
             ),
-            (
-                Some(2),
-                Some(true),
-                Some(true),
-                Some(true),
-                Some(true),
-                Some(true),
-                Some(300),
-                Some(2),
-                None,
-                false,
-            )
+            (Some(300), Some(2), None, false)
         );
         assert_eq!(
             (
@@ -596,7 +590,7 @@ fn train_recipes_expand_validate_and_reject_v1_frontier_or_vit() {
                 f.loss.dfl_ot_weight,
                 f.loss.golsd_weight,
                 f.loss.tal.eps_free,
-                f.loss.tal.stal_min_px,
+                f.loss.tal.stal_min_px
             ),
             (1.0, 0.5, 1.5, 0.25, 0.5, true, 16.0)
         );
@@ -610,7 +604,7 @@ fn train_recipes_expand_validate_and_reject_v1_frontier_or_vit() {
                 f.keep_last_epochs,
                 f.ema_mode,
                 f.cos_lr,
-                f.lr_schedule,
+                f.lr_schedule
             ),
             (Some(0.1), Some(2.0), 6, 0.25, 16, 5, folo_nn::EmaMode::Power, true, LrScheduleKind::Cosine)
         );

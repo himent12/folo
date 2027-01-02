@@ -1,6 +1,6 @@
 //! A new run from a damaged checkpoint, or with one as its teacher.
 
-use folo_data::{BBox, CacheMode, Sample, Split};
+use folo_data::{CacheMode, Sample};
 use folo_nn::io::{ModelConfig, ModelFile};
 use folo_test_support::TestDir;
 
@@ -85,26 +85,17 @@ fn a_run_starts_only_from_whole_weights() {
 /// Training images that nobody may look at.
 struct Untouched(Arc<dyn Dataset>);
 
-impl Dataset for Untouched {
+delegate_dataset!(Untouched, 0 {
     fn len(&self) -> usize {
         self.0.len()
     }
     fn get(&self, _: usize) -> folo_data::Result<Sample> {
         unreachable!("an image is read before the weights")
     }
-    fn boxes(&self, index: usize) -> &[BBox] {
-        self.0.boxes(index)
-    }
-    fn class_names(&self) -> &[String] {
-        self.0.class_names()
-    }
-    fn split(&self) -> Split {
-        self.0.split()
-    }
     fn image_size(&self, _: usize) -> Option<(u32, u32)> {
         unreachable!("an image is measured before the weights are read")
     }
-}
+});
 
 /// The RAM cache asks for the size of every image when it is made.
 #[test]

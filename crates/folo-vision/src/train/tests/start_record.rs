@@ -49,11 +49,7 @@ impl Home {
 
     /// Options of a run that stops after `epoch`.
     fn until(&self, epoch: u32) -> TrainOptions {
-        TrainOptions {
-            run_dir: Some(self.run.clone()),
-            after_epoch: Some(Box::new(StopAfter(epoch))),
-            ..TrainOptions::default()
-        }
+        opts_stop(&self.run, epoch)
     }
 
     fn start(&self, cfg: TrainConfig) -> Result<Trainer> {
@@ -61,8 +57,7 @@ impl Home {
     }
 
     fn resume(&self) -> Result<Trainer> {
-        let last = self.run.join("weights/last.folo");
-        Trainer::resume(last, self.data(), self.until(2), ResumeOverrides::default())
+        resume_plain(self.run.join("weights/last.folo"), self.data(), self.until(2))
     }
 
     fn file(&self, name: &str) -> PathBuf {
@@ -70,7 +65,7 @@ impl Home {
     }
 
     fn record(&self) -> Value {
-        serde_json::from_slice(&std::fs::read(self.file("record.json")).unwrap()).unwrap()
+        read_json(self.file("record.json"))
     }
 
     /// Cached features in `somebody/features` with one record for each of `files`, which differ by `value`.
@@ -241,9 +236,7 @@ fn the_setting_changes_neither_the_training_nor_the_files_of_other_runs() {
     assert!(run(true, CacheMode::Ram) == on && home.file("record.json").is_file());
     assert!(run(false, CacheMode::None) == on);
     assert!(!home.run.join(START_RECORD_DIR).exists());
-    let config: Value =
-        serde_json::from_slice(&std::fs::read(home.run.join("config.json")).unwrap()).unwrap();
-    assert!(config.get("start_record").is_none());
+    assert!(read_json(home.run.join("config.json")).get("start_record").is_none());
     for f in weights(&home.run) {
         assert!(!header(&f).values().any(|v| v.contains("start_record")) && entry(&f).is_none());
     }
@@ -324,7 +317,7 @@ fn a_resume_stops_when_the_data_or_the_record_is_another() {
     let (last, edited) = (home.run.join("weights/last.folo"), home.dir.join("edited.folo"));
     let resumed = |mutate: fn(&mut BTreeMap<String, String>)| {
         rewrite_checkpoint_meta(&last, &edited, |_, h| mutate(h));
-        Trainer::resume(&edited, home.data(), home.until(2), ResumeOverrides::default()).unwrap()
+        resume_plain(&edited, home.data(), home.until(2)).unwrap()
     };
     let mut t = resumed(|h| drop(h.remove(Metadata::START_RECORD)));
     assert!(error(t.keep_start_record()).contains("cannot be made after the start"));
@@ -363,15 +356,7 @@ fn a_record_that_cannot_be_written_stops_the_run_before_its_first_step() {
     LocalSwarmTrainer::new(cfg(), devices(), home.data(), home.until(1)).unwrap().run().unwrap();
     let digest = sha_of(&home.file("record.json"));
     let last = home.run.join("weights/last.folo");
-    let resume = |epoch| {
-        LocalSwarmTrainer::resume(
-            &last,
-            devices(),
-            home.data(),
-            home.until(epoch),
-            ResumeOverrides::default(),
-        )
-    };
+    let resume = |epoch| swarm_resume(&last, devices(), home.data(), home.until(epoch));
     resume(2).unwrap().run().unwrap();
     assert_eq!((entry(&last), sha_of(&home.file("record.json"))), (Some(digest.clone()), digest));
     let _ = change(&home.picture("train"));
@@ -544,8 +529,7 @@ fn the_record_has_the_features_that_are_open_and_which_picture_got_which() {
     t.run().unwrap();
     assert_eq!(recorded(&home), first);
     let last = home.run.join("weights/last.folo");
-    let t =
-        LocalSwarmTrainer::resume(last, devices(), home.data(), home.until(2), ResumeOverrides::default());
+    let t = swarm_resume(last, devices(), home.data(), home.until(2));
     assert!(one_bank(&t.unwrap()));
 }
 

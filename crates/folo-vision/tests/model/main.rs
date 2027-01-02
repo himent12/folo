@@ -88,6 +88,69 @@ pub(crate) fn v2_loss(o: &folo_vision::model::v2::HeadOutputV2, cast_f32: bool) 
     pyr_mean_sq(&[&o.box_raw, &o.cls_raw], cast_f32)
 }
 
+pub(crate) fn auto_batch_req(
+    cfg: &folo_vision::TrainConfig,
+    nc: usize,
+    n: usize,
+) -> folo_vision::train::AutoBatchRequest {
+    folo_vision::train::AutoBatchRequest::from_train_config(cfg, nc, n, None, None, None).unwrap()
+}
+
+pub(crate) fn bb_pyr_grads(
+    bb: &folo_vision::model::v2::VitStaBackbone,
+    x: &Tensor,
+    amp: bool,
+    scale: f32,
+) -> ([Tensor; 5], folo_core::Grads) {
+    let (p2, p3, p4, p5, gs) =
+        if amp { folo_core::with_autocast(true, || bb.forward_pyramid(x)) } else { bb.forward_pyramid(x) }
+            .unwrap();
+    let loss = pyr_mean_sq(&[&p2, &p3, &p4, &p5, &gs], amp);
+    let loss = if scale == 1.0 { loss } else { loss.mul_scalar(scale).unwrap() };
+    ([p2, p3, p4, p5, gs], loss.backward().unwrap())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[track_caller]
+pub(crate) fn check_v2_ckpt_parity(
+    m_ref: &FoloV2Model,
+    m_ckpt: &FoloV2Model,
+    x_base: &Tensor,
+    amp: bool,
+    fwd_tol: f32,
+    dx_tol: Option<f32>,
+    grad_tol: f32,
+    backbone_only: bool,
+    tag: &str,
+) {
+    let scale = if amp { folo_nn::GradScaler::new().scale() as f32 } else { 1.0 };
+    let (xr, xc) = (x_base.detach().requires_grad_(), x_base.detach().requires_grad_());
+    let fwd = |m: &FoloV2Model, x: &Tensor| {
+        if amp { folo_core::with_autocast(true, || m.forward(x)) } else { m.forward(x) }.unwrap()
+    };
+    let (or, oc) = (fwd(m_ref, &xr), fwd(m_ckpt, &xc));
+    assert!(max_abs_diff(&f32_host(&or.box_raw), &f32_host(&oc.box_raw)) < fwd_tol, "{tag} box_raw diff");
+    assert!(max_abs_diff(&f32_host(&or.cls_raw), &f32_host(&oc.cls_raw)) < fwd_tol, "{tag} cls_raw diff");
+    let bwd = |o: &folo_vision::model::v2::HeadOutputV2| {
+        let l = v2_loss(o, amp);
+        if scale == 1.0 { l } else { l.mul_scalar(scale).unwrap() }.backward().unwrap()
+    };
+    let (gr, gc) = (bwd(&or), bwd(&oc));
+    if let Some(tol) = dx_tol {
+        let read = |t: &Tensor| {
+            let v = f32_host(t);
+            if scale == 1.0 { v } else { v.into_iter().map(|x| x / scale).collect() }
+        };
+        let d = max_abs_diff(&read(gr.get(&xr).unwrap()), &read(gc.get(&xc).unwrap()));
+        assert!(d < tol, "{tag} dx grad diff={d}");
+    }
+    if backbone_only {
+        assert_grad_parity(&m_ref.backbone, &m_ckpt.backbone, &gr, &gc, scale, grad_tol, true, tag);
+    } else {
+        assert_grad_parity(m_ref, m_ckpt, &gr, &gc, scale, grad_tol, true, tag);
+    }
+}
+
 #[track_caller]
 pub(crate) fn check_f16_plans(
     m_ref: &FoloV2Model,

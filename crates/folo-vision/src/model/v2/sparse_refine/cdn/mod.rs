@@ -369,6 +369,30 @@ fn reshape_topk_boxes(b: &TopkBoxes, shape: [usize; 2]) -> Result<TopkBoxes> {
     })
 }
 
+fn fill_dn_group_rows(
+    dst: &mut [f32],
+    row_stride: usize,
+    base: usize,
+    off: usize,
+    max_gt: usize,
+    n_gt: usize,
+) {
+    let s = 2 * max_gt;
+    let is_active = |slot: usize| (slot % max_gt) < n_gt;
+    for si in 0..s {
+        let row = base + (off + si) * row_stride;
+        if is_active(si) {
+            for sj in 0..s {
+                if is_active(sj) {
+                    dst[row + off + sj] = 0.0;
+                }
+            }
+        } else {
+            dst[row + off + si] = 0.0;
+        }
+    }
+}
+
 /// Build the full joint `[B, 1, K + N_dn, K + N_dn]` block-diagonal additive attention mask
 /// (`0.0` allowed, [`CDN_ATTN_MASK_VALUE`] blocked):
 /// - Matching queries `0..K` attend ONLY to `0..K` (never to DN queries).
@@ -382,34 +406,16 @@ pub(super) fn build_cdn_block_mask(
     gt_counts: &[usize],
     dev: Device,
 ) -> Result<Tensor> {
-    let b = gt_counts.len();
-    let s = 2 * max_gt;
-    let n_dn = g_eff * s;
-    let t = k_match + n_dn;
+    let (b, s) = (gt_counts.len(), 2 * max_gt);
+    let t = k_match + g_eff * s;
     let mut data = vec![CDN_ATTN_MASK_VALUE; b * t * t];
     for (bi, &n_gt) in gt_counts.iter().enumerate() {
         let base = bi * t * t;
         for i in 0..k_match {
-            let row = base + i * t;
-            for j in 0..k_match {
-                data[row + j] = 0.0;
-            }
+            data[base + i * t..base + i * t + k_match].fill(0.0);
         }
-        let is_active = |slot: usize| (slot % max_gt) < n_gt;
         for g in 0..g_eff {
-            let off = k_match + g * s;
-            for si in 0..s {
-                let row = base + (off + si) * t;
-                if is_active(si) {
-                    for sj in 0..s {
-                        if is_active(sj) {
-                            data[row + off + sj] = 0.0;
-                        }
-                    }
-                } else {
-                    data[row + off + si] = 0.0;
-                }
-            }
+            fill_dn_group_rows(&mut data, t, base, k_match + g * s, max_gt, n_gt);
         }
     }
     Ok(Tensor::from_vec(data, [b, 1, t, t])?.to_device(dev)?)
@@ -420,21 +426,8 @@ fn fill_dn_group_mask(dst: &mut [f32], g_eff: usize, max_gt: usize, gt_counts: &
     let s = 2 * max_gt;
     dst.fill(CDN_ATTN_MASK_VALUE);
     for (bi, &n_gt) in gt_counts.iter().enumerate() {
-        let is_active = |slot: usize| (slot % max_gt) < n_gt;
         for g in 0..g_eff {
-            let base = (bi * g_eff + g) * s * s;
-            for si in 0..s {
-                let row = base + si * s;
-                if is_active(si) {
-                    for sj in 0..s {
-                        if is_active(sj) {
-                            dst[row + sj] = 0.0;
-                        }
-                    }
-                } else {
-                    dst[row + si] = 0.0;
-                }
-            }
+            fill_dn_group_rows(dst, s, (bi * g_eff + g) * s * s, 0, max_gt, n_gt);
         }
     }
 }
@@ -602,12 +595,8 @@ pub(super) fn prepare_dn_batch_within(
                 sp.reg_max,
                 sp.dfl_margin,
             )? {
-            (
-                pd_boxes.narrow(1, 0, 1)?.squeeze(1)?,
-                pd_boxes.narrow(1, 1, 1)?.squeeze(1)?,
-                pd_boxes.narrow(1, 2, 1)?.squeeze(1)?,
-                pd_boxes.narrow(1, 3, 1)?.squeeze(1)?,
-            )
+            let col = |i| pd_boxes.narrow(1, i, 1)?.squeeze(1);
+            (col(0)?, col(1)?, col(2)?, col(3)?)
         } else {
             let bins_1d = bins.reshape([1, 1, sp.reg_max])?;
             decode_dn_boxes_raw(

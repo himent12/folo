@@ -897,6 +897,7 @@ mod tests {
 
     #[test]
     fn ios_iou_vote_and_sebf_tiled_merging() {
+        let merge = |dets, side, cfg: &TileConfig| merge_tiled_detections(dets, side, side, cfg).unwrap();
         let (full, frag) = (det(100., 100., 300., 200., 0.9, 0), det(100., 100., 180., 200., 0.8, 0));
         let cfg = TileConfig {
             merge_metric: TileMergeMetric::Ios,
@@ -904,17 +905,10 @@ mod tests {
             merge_fusion: BoxFusion::Vote,
             ..Default::default()
         };
-        let merged = merge_tiled_detections(vec![frag, full], 500, 500, &cfg).unwrap();
+        let merged = merge(vec![frag, full], 500, &cfg);
         assert!(merged.len() == 1 && merged[0].bbox == full.bbox);
         assert_eq!(
-            merge_tiled_detections(
-                vec![frag, full],
-                500,
-                500,
-                &TileConfig { merge_metric: TileMergeMetric::Iou, ..cfg }
-            )
-            .unwrap()
-            .len(),
+            merge(vec![frag, full], 500, &TileConfig { merge_metric: TileMergeMetric::Iou, ..cfg }).len(),
             2
         );
 
@@ -925,19 +919,11 @@ mod tests {
         );
         for fusion in [BoxFusion::Vote, BoxFusion::Sebf] {
             let c = TileConfig { merge_fusion: fusion, merge_threshold: 0.5, ..Default::default() };
-            let (a, b) = (
-                merge_tiled_detections(vec![d0, d1, other], 200, 200, &c).unwrap(),
-                merge_tiled_detections(vec![other, d1, d0], 200, 200, &c).unwrap(),
-            );
+            let (a, b) = (merge(vec![d0, d1, other], 200, &c), merge(vec![other, d1, d0], 200, &c));
             assert!(a == b && a.len() == 2 && a[0].bbox.x1 > 50. && a[0].bbox.x1 < 54.);
         }
-        let ag = merge_tiled_detections(
-            vec![d0, other],
-            200,
-            200,
-            &TileConfig { class_agnostic: true, merge_fusion: BoxFusion::None, ..Default::default() },
-        )
-        .unwrap();
+        let ag_cfg = TileConfig { class_agnostic: true, merge_fusion: BoxFusion::None, ..Default::default() };
+        let ag = merge(vec![d0, other], 200, &ag_cfg);
         assert!(ag.len() == 1 && ag[0].class == 1);
 
         let dets = vec![
@@ -948,18 +934,13 @@ mod tests {
             det(100., 12., 140., 52., 0.65, 1),
             det(104., 14., 144., 54., 0.60, 1),
         ];
-        let sebf = merge_tiled_detections(
-            dets,
-            200,
-            200,
-            &TileConfig {
-                merge_metric: TileMergeMetric::Iou,
-                merge_threshold: 0.5,
-                merge_fusion: BoxFusion::Sebf,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let sebf_cfg = TileConfig {
+            merge_metric: TileMergeMetric::Iou,
+            merge_threshold: 0.5,
+            merge_fusion: BoxFusion::Sebf,
+            ..Default::default()
+        };
+        let sebf = merge(dets, 200, &sebf_cfg);
         let strict = |v: f32, lo: f32, hi: f32| v > lo && v < hi;
         assert!(
             sebf.len() == 3

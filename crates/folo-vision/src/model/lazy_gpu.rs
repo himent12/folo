@@ -447,15 +447,7 @@ impl FoloModel {
                 .ok_or_else(|| folo_nn::Error::Invalid(format!("{} has no one-to-one head", self.arch())))?,
             HeadMode::O2m => self.head.forward(feats)?,
         };
-        let out = HeadOutput {
-            box_raw,
-            cls_raw,
-            mode,
-            o2o: None,
-            anchors: self.anchors(h, w),
-            reg_max: self.head.reg_max,
-            num_classes: self.head.num_classes,
-        };
+        let out = self.make_head_output(box_raw, cls_raw, mode, None, h, w);
         dense_candidates_from_head(out, x.device(), nms, false)
     }
 

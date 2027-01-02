@@ -51,11 +51,10 @@ pub mod v2;
 pub use class_transfer::ClassTransferReport;
 pub(crate) use common::{
     active_int8_plan, clone_active_int8, copy_for_fusing, copy_named_tensors, finalize_eval_clone,
-    has_u8_stem, impl_detector_common, u8_stem_plan, validate_set_int8,
+    has_u8_stem, impl_detector_common, run_in_pool_if_cpu, u8_stem_plan, validate_set_int8,
 };
 pub use detector::{Detector, DetectorOutput};
 
-use folo_core::rng::Rng;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -63,7 +62,7 @@ use folo_core::Tensor;
 use folo_nn::{ConvBnAct, Error, Forward, Mode, Module, Result};
 
 use crate::decode::Anchors;
-use blocks::{C2Psa, C3k2, Init, Sppf, impl_fuse, impl_module_children};
+use blocks::{C2Psa, C3k2, Sppf, impl_fuse, impl_module_children};
 use head::Detect;
 pub use head::HeadMode;
 use init::LayerInit;
@@ -269,18 +268,6 @@ pub struct FoloModel {
 }
 
 impl FoloModel {
-    /// Build the model of `config`, initialised from seed 0. Class names default to `class0`, `class1`, …,
-    /// and the training image size to 640.
-    pub fn new(config: ModelConfig) -> Result<Self> {
-        Self::with_rng(config, &mut Rng::seed(0))
-    }
-
-    /// Build the model of `config`, drawing the initial weights from `rng` in canonical order.
-    pub fn with_rng(config: ModelConfig, rng: &mut Rng) -> Result<Self> {
-        let init = Init { rng, bn_eps: config.bn_eps, bn_momentum: config.bn_momentum };
-        Self::build(config, &mut LayerInit::Seeded(init))
-    }
-
     fn build(config: ModelConfig, i: &mut LayerInit) -> Result<Self> {
         config.validate()?;
         if config.is_v2() {
@@ -349,17 +336,6 @@ impl FoloModel {
         })
     }
 
-    /// The head strides, `[8, 16, 32]`.
-    pub fn strides(&self) -> [u32; 3] {
-        [self.config.strides[0], self.config.strides[1], self.config.strides[2]]
-    }
-
-    /// Channel widths `[C_P3, C_P4, C_P5]` of the three neck feature maps entering the detection head.
-    pub fn neck_channels(&self) -> [usize; 3] {
-        let s = Scaling::of(&self.config);
-        [s.ch(256), s.ch(512), s.ch(1024)]
-    }
-
     /// Whether the model has the one-to-one (NMS-free) branch (`head = "o2o"`, MODEL.md §6.6).
     pub fn has_o2o(&self) -> bool {
         self.head.o2o.is_some()
@@ -377,35 +353,6 @@ impl FoloModel {
         }
         self.head_mode = mode;
         Ok(())
-    }
-
-    /// Return an independent eval-mode clone of `self` with every `ConvBnAct` BatchNorm pre-folded into its
-    /// convolution (MODEL.md §9.1), leaving `self` untouched.
-    pub fn fused_eval_clone(&self) -> Result<Self> {
-        let mut clone = Self::new(self.config.clone())?;
-        clone.set_classes(self.classes.clone())?;
-        clone.set_imgsz(self.imgsz);
-        clone.set_coco_fit(self.coco_fit());
-        *clone.tables.get_mut().unwrap() = self.embedded_tables();
-        clone.set_head_mode(self.head_mode)?;
-        if self.fused {
-            clone.fuse()?;
-        }
-        let (dev, dtype) = (self.device(), self.dtype());
-        if self.fused || dev.is_cpu() {
-            clone.to_dtype(dtype)?;
-            clone.to_device(dev)?;
-            copy_named_tensors(self, &clone, "fused_eval_clone", false)?;
-            clone.fuse()?;
-        } else {
-            copy_for_fusing(self, &clone, "fused_eval_clone")?;
-            clone.fuse()?;
-            clone.to_dtype(dtype)?;
-            clone.to_device(dev)?;
-        }
-        clone.int8 = clone_active_int8(&clone, self.active_int8());
-        finalize_eval_clone(&clone);
-        Ok(clone)
     }
 
     /// Run the backbone and neck (layers 0–22) in int8 on the CPU with the ranges of `cal` (docs/MODEL.md §9.6),
@@ -439,12 +386,6 @@ impl FoloModel {
     pub fn forward_head_with_pyramid(&self, x: &Tensor, mode: HeadMode) -> Result<(HeadOutput, [Tensor; 3])> {
         let (out, pyr) = self.forward_head_inner(x, Some(mode), true)?;
         Ok((out, pyr.expect("pyramid requested")))
-    }
-
-    /// Backbone `[P3, P4, P5]` tap channel widths (`[stage3, stage4, psa]`).
-    pub fn backbone_channels(&self) -> [usize; 3] {
-        let s = Scaling::of(&self.config);
-        [s.ch(512), s.ch(512), s.ch(1024)]
     }
 
     /// Run the detector forward pass once, returning `(output, [P3, P4, P5], CrossKdFeatures)` for CrossKD
@@ -493,24 +434,13 @@ impl FoloModel {
                     } else {
                         (HeadMode::O2m, b_raw, c_raw, None)
                     };
-                    (
-                        HeadOutput {
-                            box_raw,
-                            cls_raw,
-                            mode,
-                            o2o,
-                            anchors: self.anchors(h, w),
-                            reg_max: self.head.reg_max,
-                            num_classes: self.head.num_classes,
-                        },
-                        Some(cross),
-                    )
+                    (self.make_head_output(box_raw, cls_raw, mode, o2o, h, w), Some(cross))
                 } else {
                     (self.head_from_features(feats, h, w, self.head_mode)?, None)
                 };
                 Ok((out, bb_taps, pyramid, cross))
             };
-        if x.device().is_cpu() { folo_core::cpu::in_pool(run) } else { run() }
+        run_in_pool_if_cpu(x.device(), run)
     }
 
     fn forward_head_inner(
@@ -534,22 +464,23 @@ impl FoloModel {
             let (out, pyr) = self.forward_impl_with_pyramid(x, None, mode)?;
             Ok((out, with_pyramid.then_some(pyr)))
         };
-        if x.device().is_cpu() { folo_core::cpu::in_pool(run) } else { run() }
+        run_in_pool_if_cpu(x.device(), run)
     }
 
-    fn make_head_output(
+    pub(super) fn make_head_output(
         &self,
         box_raw: Tensor,
         cls_raw: Tensor,
-        o2o: bool,
+        mode: HeadMode,
+        o2o: Option<(Tensor, Tensor)>,
         h: usize,
         w: usize,
     ) -> HeadOutput {
         HeadOutput {
             box_raw,
             cls_raw,
-            mode: if o2o { HeadMode::O2o } else { HeadMode::O2m },
-            o2o: None,
+            mode,
+            o2o,
             anchors: self.anchors(h, w),
             reg_max: self.head.reg_max,
             num_classes: self.head.num_classes,
@@ -576,28 +507,14 @@ impl FoloModel {
             })
         })?;
         let (box_raw, cls_raw, _, pyramid) = unpack_planned_head(&mut out, with_pyramid, false);
-        Ok((self.make_head_output(box_raw, cls_raw, o2o, h, w), pyramid))
+        let resolved_mode = if o2o { HeadMode::O2o } else { HeadMode::O2m };
+        Ok((self.make_head_output(box_raw, cls_raw, resolved_mode, None, h, w), pyramid))
     }
 
     /// [`FoloModel::forward`], calling `trace(layer, output)` with the output of every layer 0–22 of
     /// MODEL.md §4 (see [`LAYER_NAMES`]) as it is computed.
     pub fn forward_traced(&self, x: &Tensor, trace: &mut dyn FnMut(usize, &Tensor)) -> Result<HeadOutput> {
         Ok(self.forward_impl_with_pyramid(x, Some(trace), self.head_mode)?.0)
-    }
-
-    /// Forward pass reading a pre-packed `[b, h, w]` `u32` `[R, G, B, 0]` canvas straight into the direct `u8`
-    /// int8 stem using an already-validated [`quant::Int8Plan`].
-    pub(crate) fn forward_rgb0_u8_with_plan(
-        &self,
-        plan: &quant::Int8Plan,
-        rgb0: &[u32],
-        b: usize,
-        h: usize,
-        w: usize,
-    ) -> Result<HeadOutput> {
-        self.check_hw(b, h, w)?;
-        let feats = quant::exec::features_rgb0_u8(self, plan, rgb0, b, h, w)?;
-        self.head_from_features([&feats[0], &feats[1], &feats[2]], h, w, self.head_mode)
     }
 
     fn forward_impl_with_pyramid(
@@ -628,15 +545,7 @@ impl FoloModel {
         } else {
             (HeadMode::O2m, self.head.forward(feats)?, None)
         };
-        Ok(HeadOutput {
-            box_raw,
-            cls_raw,
-            mode,
-            o2o,
-            anchors: self.anchors(h, w),
-            reg_max: self.head.reg_max,
-            num_classes: self.head.num_classes,
-        })
+        Ok(self.make_head_output(box_raw, cls_raw, mode, o2o, h, w))
     }
 
     /// Layers 0–22 of a checked input: the head's inputs (P3, P4, P5 features, layers 16, 19 and 22).
@@ -718,10 +627,12 @@ impl FoloModel {
 impl_detector_common!(
     FoloModel,
     cfg: ModelConfig,
+    scaling: Scaling,
     out: HeadOutput,
     prefix: "folo",
     stem_name: "backbone.stem",
     fwd_label: "FoloModel::forward",
+    clone_ctx: "fused_eval_clone",
     candidate_requirements: ("model in eval mode (F32 on the CPU)", "model in eval mode (F32 on the CPU)"),
     weight: |s| &s.backbone.stem.conv.weight,
     features_fn: |s, x| s.features(x, None),
@@ -781,6 +692,9 @@ pub(crate) fn check_model_input(
 
 #[cfg(test)]
 mod tests {
+    use folo_core::rng::Rng;
+
+    use super::blocks::Init;
     use super::*;
 
     #[test]

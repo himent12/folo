@@ -6,6 +6,8 @@ use std::sync::{Arc, RwLock};
 use folo_core::{Device, Tensor};
 use folo_nn::Result;
 
+use super::super::token_ops::lru_get_or_insert;
+
 /// Bounded LRU cache capacity for per-shape padded window attention masks (exceeds `folo_gpu::MAX_PLANS = 32`
 /// so cycling active `ForwardPlans` padded shapes never evicts live plan masks).
 pub(super) const WINDOW_MASK_CACHE_CAPACITY: usize = 64;
@@ -116,14 +118,6 @@ pub(super) fn new_window_mask_cache() -> WindowMaskCache {
     Arc::new(RwLock::new(Vec::new()))
 }
 
-pub(super) fn promote_lru<K: PartialEq>(cache: &mut Vec<(K, Tensor)>, key: &K) -> Option<Tensor> {
-    let pos = cache.iter().rposition(|(k, _)| k == key)?;
-    let entry = cache.remove(pos);
-    let existing = entry.1.clone();
-    cache.push(entry);
-    Some(existing)
-}
-
 /// Return the cached `[1, num_win, 1, num_reg + wh * ww]` `F32` additive key-padding mask on `dev`.
 pub(super) fn cached_window_mask(
     cache_lock: &WindowMaskCache,
@@ -133,32 +127,10 @@ pub(super) fn cached_window_mask(
     ws: usize,
     num_reg: usize,
 ) -> Result<Tensor> {
-    let key = (dev, gh, gw, ws, num_reg);
-    let hit = {
-        let cache = cache_lock.read().expect("window_mask_cache poisoned");
-        cache.iter().rposition(|(k, _)| *k == key).map(|pos| (cache[pos].1.clone(), pos + 1 == cache.len()))
-    };
-    if let Some((mask, is_mru)) = hit {
-        return Ok(if is_mru {
-            mask
-        } else {
-            promote_lru(&mut cache_lock.write().expect("window_mask_cache poisoned"), &key).unwrap_or(mask)
-        });
-    }
-    let wp = WindowPlan::resolve(gh, gw, ws);
-    let mask_data = build_window_attn_mask(gh, gw, wp.wh, wp.ww, num_reg);
-    let seq_w = num_reg + wp.win_tokens();
-    let mask = {
-        let _g = folo_core::no_grad();
-        Tensor::from_vec(mask_data, [1, wp.num_windows(), 1, seq_w])?.to_device(dev)?
-    };
-    let mut cache = cache_lock.write().expect("window_mask_cache poisoned");
-    if let Some(existing) = promote_lru(&mut cache, &key) {
-        return Ok(existing);
-    }
-    if cache.len() >= WINDOW_MASK_CACHE_CAPACITY {
-        cache.remove(0);
-    }
-    cache.push((key, mask.clone()));
-    Ok(mask)
+    lru_get_or_insert(cache_lock, (dev, gh, gw, ws, num_reg), WINDOW_MASK_CACHE_CAPACITY, || {
+        let wp = WindowPlan::resolve(gh, gw, ws);
+        let mask_data = build_window_attn_mask(gh, gw, wp.wh, wp.ww, num_reg);
+        let seq_w = num_reg + wp.win_tokens();
+        Ok(Tensor::from_vec(mask_data, [1, wp.num_windows(), 1, seq_w])?.to_device(dev)?)
+    })
 }
