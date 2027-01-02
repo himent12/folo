@@ -384,7 +384,7 @@ impl<'a> VelocityRequest<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::{assert_close, tiny_cfg};
+    use crate::test_util::{assert_close_abs_lt, tiny_cfg};
     use crate::{OdeSolver, SampleConfig, sample_next_frame_from_noise};
     use folo_core::{no_grad, rng::Rng};
     use std::cell::{Cell, RefCell};
@@ -436,7 +436,7 @@ mod tests {
                     for layer in &layers {
                         let ((scale, shift), (s, b)) = (grid.film(stage, layer)?, layer.project(&cond)?);
                         for (rows, expected) in [(scale, s), (shift, b)] {
-                            assert_close(&rows.narrow(0, lane, 1)?, &expected, 1e-5, "grid film");
+                            assert_close_abs_lt(&rows.narrow(0, lane, 1)?, &expected, 1e-5, "grid film");
                         }
                     }
                 }
@@ -488,7 +488,12 @@ mod tests {
                 (req.solve, req.stage, req.null) = (Some(&mut cache), 2 * stage + branch, branch == 1);
                 let got = req.condition(&model.cond_embed, 2)?;
                 assert!(!req.paired());
-                assert_close(&got, &model.cond_embed.forward(&t, &tau, action, 2)?, 1e-5, "batched grid");
+                assert_close_abs_lt(
+                    &got,
+                    &model.cond_embed.forward(&t, &tau, action, 2)?,
+                    1e-5,
+                    "batched grid",
+                );
             }
         }
         assert_eq!(cache.grid.unwrap().cond.dims()[0], 12);

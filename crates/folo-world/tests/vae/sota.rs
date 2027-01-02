@@ -101,7 +101,7 @@ fn check_ssim_flat_and_nan(dev: Device, label: &str) {
         assert_abs_lt(l.ssim_loss, ref_flat_ssim_loss(&vals[..25], &t220_v[..25]), ltol, label);
         let grad = f32s(l.total.backward().unwrap().get(&r).unwrap());
         assert!(grad[0].abs() > 1e-5, "{label}: tiny grad {}", grad[0]);
-        assert_finite_diff_1d(&vals, &grad, 5e-4, 2e-5, 5e-3, 1, label, |v| eval_s(v, &t220));
+        assert_finite_diff_1d_vs_fd(&vals, &grad, 5e-4, 2e-5, 5e-3, 1, label, |v| eval_s(v, &t220));
     }
 
     for bad_val in [f32::NAN, f32::INFINITY] {

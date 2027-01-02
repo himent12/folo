@@ -189,18 +189,31 @@ pub(crate) mod test_util {
     }
 
     pub(crate) fn bits(t: &Tensor) -> Vec<u32> {
-        tensor_to_cpu_f32(t).unwrap().into_iter().map(f32::to_bits).collect()
+        t.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect()
     }
 
     #[track_caller]
-    pub(crate) fn assert_close(got: &Tensor, want: &Tensor, tol: f32, label: &str) {
+    pub(crate) fn assert_close(got: &Tensor, want: &Tensor, atol: f32, rtol: f32, label: &str) {
         assert_eq!(got.dims(), want.dims(), "{label}: shape mismatch");
         for (i, (a, b)) in
             tensor_to_cpu_f32(got).unwrap().into_iter().zip(tensor_to_cpu_f32(want).unwrap()).enumerate()
         {
             assert!(
-                a.is_finite() && b.is_finite() && (a - b).abs() <= tol + tol * b.abs(),
-                "{label}[{i}]: {a} vs {b} (tol={tol})"
+                a.is_finite() && b.is_finite() && (a - b).abs() <= atol + rtol * b.abs(),
+                "{label}[{i}]: {a} vs {b} (atol={atol}, rtol={rtol})"
+            );
+        }
+    }
+
+    #[track_caller]
+    pub(crate) fn assert_close_abs_lt(got: &Tensor, want: &Tensor, atol: f32, label: &str) {
+        assert_eq!(got.dims(), want.dims(), "{label}: shape mismatch");
+        for (i, (a, b)) in
+            tensor_to_cpu_f32(got).unwrap().into_iter().zip(tensor_to_cpu_f32(want).unwrap()).enumerate()
+        {
+            assert!(
+                a.is_finite() && b.is_finite() && (a - b).abs() < atol,
+                "{label}[{i}]: {a} vs {b} (atol={atol})"
             );
         }
     }

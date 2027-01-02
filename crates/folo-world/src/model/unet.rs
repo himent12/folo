@@ -454,10 +454,10 @@ mod tests {
             let yo = blk.forward_owned(xo.clone(), &co)?;
             let go = yo.mul(&w)?.mean_all()?.backward()?;
             assert_eq!(bits(&yb), bits(&yo), "grad forward mismatch for {in_ch}->{out_ch}");
-            assert_close(go.get(&xo).unwrap(), gb.get(&xb).unwrap(), 1e-6, "dx");
-            assert_close(go.get(&co).unwrap(), gb.get(&cb).unwrap(), 1e-6, "dcond");
+            assert_close(go.get(&xo).unwrap(), gb.get(&xb).unwrap(), 1e-6, 0.0, "dx");
+            assert_close(go.get(&co).unwrap(), gb.get(&cb).unwrap(), 1e-6, 0.0, "dcond");
             for (name, p) in blk.named_parameters() {
-                assert_close(go.get(&p).unwrap(), gb.get(&p).unwrap(), 1e-6, &name);
+                assert_close(go.get(&p).unwrap(), gb.get(&p).unwrap(), 1e-6, 0.0, &name);
             }
         }
         Ok(())

@@ -147,13 +147,14 @@ pub fn assert_param_grads_close(
 
 #[track_caller]
 #[allow(clippy::too_many_arguments)]
-pub fn assert_finite_diff_1d(
+fn assert_finite_diff_1d_inner(
     base: &[f32],
     analytic: &[f32],
     eps: f32,
     atol: f32,
     rtol: f32,
     max_checks: usize,
+    symmetric_scale: bool,
     label: &str,
     mut eval_fn: impl FnMut(Vec<f32>) -> f32,
 ) {
@@ -163,11 +164,42 @@ pub fn assert_finite_diff_1d(
         let (mut p, mut m) = (base.to_vec(), base.to_vec());
         (p[idx], m[idx]) = (p[idx] + eps, m[idx] - eps);
         let (fd, a) = ((eval_fn(p) - eval_fn(m)) / (2.0 * eps), analytic[idx]);
+        let scale = if symmetric_scale { fd.abs().max(a.abs()) } else { fd.abs() };
         assert!(
-            a.is_finite() && fd.is_finite() && (a - fd).abs() <= atol + rtol * fd.abs().max(a.abs()),
+            a.is_finite() && fd.is_finite() && (a - fd).abs() <= atol + rtol * scale,
             "{label}[{idx}]: analytic={a} vs fd={fd}"
         );
     }
+}
+
+#[track_caller]
+#[allow(clippy::too_many_arguments)]
+pub fn assert_finite_diff_1d(
+    base: &[f32],
+    analytic: &[f32],
+    eps: f32,
+    atol: f32,
+    rtol: f32,
+    max_checks: usize,
+    label: &str,
+    eval_fn: impl FnMut(Vec<f32>) -> f32,
+) {
+    assert_finite_diff_1d_inner(base, analytic, eps, atol, rtol, max_checks, true, label, eval_fn);
+}
+
+#[track_caller]
+#[allow(clippy::too_many_arguments)]
+pub fn assert_finite_diff_1d_vs_fd(
+    base: &[f32],
+    analytic: &[f32],
+    eps: f32,
+    atol: f32,
+    rtol: f32,
+    max_checks: usize,
+    label: &str,
+    eval_fn: impl FnMut(Vec<f32>) -> f32,
+) {
+    assert_finite_diff_1d_inner(base, analytic, eps, atol, rtol, max_checks, false, label, eval_fn);
 }
 
 #[track_caller]
@@ -182,6 +214,7 @@ pub fn assert_finite_diff_param(
     mut eval_fn: impl FnMut() -> f32,
 ) {
     let orig = f32s(param);
+    assert_eq!(orig.len(), analytic.len(), "{label}: length mismatch");
     for &idx in indices {
         let mut at = |delta: f32| {
             let mut v = orig.clone();
@@ -224,12 +257,13 @@ pub fn assert_batched_vs_singles<W: WorldModel>(
 ) {
     for (t, acts) in schedule.iter().enumerate() {
         let bs = batched.step_batch(acts).unwrap();
+        let brew = check_heads.then(|| bs.rewards().unwrap().unwrap());
         for (bi, (eng, act)) in singles.iter_mut().zip(acts.iter()).enumerate() {
             let ss = eng.step(act).unwrap();
             let tag = format!("{label} t={t} b={bi}");
             assert_close(&bs.frames.as_ref().unwrap().narrow(0, bi, 1).unwrap(), &ss.frame, tol, tol, &tag);
             assert_close(&bs.raw_latents.narrow(0, bi, 1).unwrap(), &ss.raw_latent, tol, tol, &tag);
-            if check_heads {
+            if let Some(ref brew) = brew {
                 assert_close(
                     &bs.reward_tensor.as_ref().unwrap().narrow(0, bi, 1).unwrap(),
                     ss.reward_tensor.as_ref().unwrap(),
@@ -237,6 +271,7 @@ pub fn assert_batched_vs_singles<W: WorldModel>(
                     tol,
                     &format!("{tag} rew"),
                 );
+                assert_abs_lt(brew[bi], ss.reward().unwrap().unwrap(), tol, &format!("{tag} rew_decoded"));
                 assert_close(
                     &bs.done_logits.as_ref().unwrap().narrow(0, bi, 1).unwrap(),
                     ss.done_logits.as_ref().unwrap(),

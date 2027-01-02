@@ -10,7 +10,7 @@ use folo_world::vae::VaeUpsample;
 use folo_world::{PIXEL_IDENTITY_CODEC, Result, SpatialCodec, WorldVae, WorldVaeConfig};
 
 use super::common::{
-    assert_close, assert_finite_diff_1d, assert_finite_diff_param, f32s, gpu, gpu_dtypes, prep_gpu,
+    assert_close, assert_finite_diff_1d_vs_fd, assert_finite_diff_param, f32s, gpu, gpu_dtypes, prep_gpu,
     private_gpu_ctx, rand_rgb, tiny_vae_cfg,
 };
 
@@ -149,7 +149,7 @@ fn world_vae_commuted_nearest_and_pixel_shuffle_grad_check() {
             let grads = score(&z).backward().unwrap();
             let eps = 2e-3f32;
             let z_orig = f32s(&z);
-            assert_finite_diff_1d(
+            assert_finite_diff_1d_vs_fd(
                 &z_orig,
                 &f32s(grads.get(&z).expect("latent grad")),
                 eps,

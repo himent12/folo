@@ -21,6 +21,8 @@ impl Drop for FusedGuard {
     }
 }
 
+/// Compare fused vs unfused GPU outputs; callers must hold [`FusedGuard`] because fused ops
+/// remain enabled (`Some(true)`) on return.
 #[track_caller]
 pub fn assert_fused_vs_unfused(force_mha: bool, tol: f32, label: &str, mut eval_fn: impl FnMut() -> Tensor) {
     let _ng = no_grad();
