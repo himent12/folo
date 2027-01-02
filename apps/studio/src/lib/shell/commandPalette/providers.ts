@@ -24,8 +24,20 @@ import { statusWord } from '$lib/ui/StatusBadge';
 import { mainNav, settingsNav } from '../nav';
 import type { PageCommand } from '../pageCommands';
 import { sidebar } from '../sidebarState';
-import { themeCommands } from '../themeCommands';
 import type { Item } from './scoring';
+
+/** Command palette "Theme: <name>" commands for built-in and custom themes across dark and light modes. */
+export function themeCommands(): Item[] {
+  const active = prefs.activeTheme.id;
+  return (['dark', 'light'] as const).flatMap((mode) =>
+    prefs.themesFor(mode).map((t) => ({
+      id: `theme-${t.id}`, group: 'Actions', label: `Theme: ${t.name}`,
+      match: [t.name, `${t.name} theme`, `${mode} theme`],
+      hint: [mode === 'dark' ? 'Dark' : 'Light', ...(t.custom ? ['custom'] : []), ...(t.id === active ? ['in use'] : [])],
+      scoped: true, icon: SunMoon, run: () => void prefs.useTheme(t.id),
+    })),
+  );
+}
 
 const ACTIVE: RunStatus[] = ['running', 'stopping', 'queued'];
 const SETTINGS_SECTIONS: [id: string, label: string, match: string[]][] = [

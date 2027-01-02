@@ -15,7 +15,7 @@ import Logs, { logPieces } from './Logs';
 import {
   buildCheckpointCli, buildLatestPerClass, buildRunMetricsCsvRows, buildRunMetricsJson,
   downloadRunMetricsCsv, downloadRunMetricsJson, downloadRunPerClassCsv,
-} from './runExport';
+} from './runModel';
 import {
   click, findControl, makeDataset, makeLog, makeModel, makeRun, mockDownloads, mountRunView,
   openRoute, q, qa, resetSubcase, setupHub, stubClipboard, teardownRoute, textOf, typeIn, until,

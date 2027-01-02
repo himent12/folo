@@ -2,7 +2,7 @@
 import Check from '$icons/check';
 import Copy from '$icons/copy';
 import RefreshCw from '$icons/refresh-cw';
-import { computed, css, flush, For, onCleanup, signal } from 'fw';
+import { computed, css, For, onCleanup, signal } from 'fw';
 import { hub } from '$lib/api/index';
 import type { SystemInfo } from '$lib/api/types';
 import { prefs } from '$lib/prefs';
@@ -16,20 +16,18 @@ import {
   resolveDeviceLabel, safePingError, sanitizeServerUrl, serverSummary, type DiagnosticsSnapshot,
 } from './capabilities';
 import { Row } from './ConnectionPanel';
-import { isHubConnecting, watchHubReset } from '../routeUi';
+import { isHubConnecting, useAnnounce, useTimedFlag, watchHubReset } from '../routeUi';
 
 interface ManualPing { seq: number; epoch: number; ms: number | null; error: string | null; errorSafe: string | null; system?: SystemInfo; }
 const errorMessage = (e: unknown): string => (e instanceof Error && e.message.trim() ? e.message.trim() : 'Request failed');
 
 /** Settings › Diagnostics panel showing live latency, hardware, features, and sanitized copy-report. */
 export default function DiagnosticsPanel(props: { system?: SystemInfo; systemError?: unknown; initialPingMs: number | null; initialPingSeq: number; studioVersion: string }) {
-  const pinging = signal(false), copied = signal(false), announcement = signal('');
+  const pinging = signal(false), { flag: copied, trigger: markCopied, isAlive } = useTimedFlag(2000), { liveNote: announcement, announce } = useAnnounce();
   const manual = signal<ManualPing | null>(null), lastKnown = signal<{ epoch: number; system: SystemInfo } | null>(null);
-  let unmounted = false, pingToken = 0, pingCtrl: AbortController | null = null, copyTimer: ReturnType<typeof setTimeout> | undefined;
-
+  let pingToken = 0, pingCtrl: AbortController | null = null;
   const abortManualPing = () => { pingToken++; pingCtrl?.abort(); pingCtrl = null; pinging.set(false); };
-  const announce = (msg: string) => { if (announcement.peek() === msg) { announcement.set(''); flush(); } announcement.set(msg); };
-  onCleanup(() => { unmounted = true; abortManualPing(); clearTimeout(copyTimer); });
+  onCleanup(abortManualPing);
   watchHubReset(() => { abortManualPing(); manual.set(null); lastKnown.set(null); });
 
   const activeManual = computed(() => { if (isHubConnecting()) return null; const m = manual.get(); return m && m.epoch === hub.epoch && m.seq === props.initialPingSeq ? m : null; });
@@ -73,7 +71,7 @@ export default function DiagnosticsPanel(props: { system?: SystemInfo; systemErr
     if (isHubConnecting()) return;
     pingCtrl?.abort();
     const ctrl = (pingCtrl = new AbortController()), token = ++pingToken, ep = hub.epoch, api = hub.api;
-    const stale = () => unmounted || token !== pingToken || ctrl.signal.aborted || hub.epoch !== ep || isHubConnecting();
+    const stale = () => !isAlive() || token !== pingToken || ctrl.signal.aborted || hub.epoch !== ep || isHubConnecting();
     pinging.set(true);
     const t0 = performance.now();
     try {
@@ -89,19 +87,17 @@ export default function DiagnosticsPanel(props: { system?: SystemInfo; systemErr
       const safe = safePingError(e), prevSystem = manual.peek()?.epoch === ep ? manual.peek()?.system : undefined;
       manual.set({ seq: props.initialPingSeq, epoch: ep, ms: null, error: errorMessage(e), errorSafe: safe, system: prevSystem });
       announce(`Server ping failed: ${safe}`);
-    } finally { if (!unmounted && token === pingToken) pinging.set(false); }
+    } finally { if (isAlive() && token === pingToken) pinging.set(false); }
   }
 
   async function copyReport() {
     try {
       if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
       await navigator.clipboard.writeText(formatDiagnosticsReport(snapshot()));
-      if (unmounted) return;
-      copied.set(true); announce('Diagnostics copied to clipboard');
-      clearTimeout(copyTimer);
-      copyTimer = setTimeout(() => { if (!unmounted) { copied.set(false); announcement.set(''); } }, 2000);
+      if (!isAlive()) return;
+      markCopied(); announce('Diagnostics copied to clipboard');
     } catch (e) {
-      if (unmounted) return;
+      if (!isAlive()) return;
       copied.set(false); announce('Could not copy diagnostics'); toast.error(e, 'Could not copy diagnostics');
     }
   }

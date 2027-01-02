@@ -1,5 +1,4 @@
-// Live labeling job view (`LiveLabelJob`): subscribes to SSE before paging images/logs, merges concurrent events,
-// handles bulk reloads and optimistic edits, and frame-batches SSE bursts.
+// Live labeling job view (`LiveLabelJob`): subscribes to SSE before paging images/logs, merges concurrent events, and frame-batches SSE bursts.
 import { batch, signal, untrack } from 'fw';
 import { LABEL_FEATURE } from '../label';
 import { AppendLog } from './appendLog';
@@ -7,9 +6,7 @@ import { hub } from './index';
 import { applyById, createFrameBatcher, LiveBase, LOG_TRIM_BATCH, MAX_LOGS, mergeLogs } from './live';
 import type { LabelImage, LabelJob, LogLine } from './types';
 
-const PAGE = 1000;
-const LOAD_ATTEMPTS = 3;
-
+const PAGE = 1000, LOAD_ATTEMPTS = 3;
 /** Replaces `img` in place by id, or appends it at the end. */
 export const upsertImage = (images: readonly LabelImage[], img: LabelImage): LabelImage[] => applyById(images, [[img.id, img]]);
 /** Applies keyed image updates/removals (`null`) in one pass, keeping order. */
@@ -19,33 +16,19 @@ export const isActive = (job: LabelJob | undefined) => !!job && job.status !== '
 
 /** Reactive live view of an agent labeling job backed by SSE + paginated image/log loads. */
 export class LiveLabelJob extends LiveBase {
-  #job = signal<LabelJob | undefined>(undefined);
-  #images = signal<LabelImage[]>([]);
-  #version = signal(0);
-
-  get job(): LabelJob | undefined { return this.#job.get(); }
-  get images(): LabelImage[] { return this.#images.get(); }
-  get version(): number { return this.#version.get(); }
-
+  #job = signal<LabelJob | undefined>(undefined); #images = signal<LabelImage[]>([]); #version = signal(0);
+  get job(): LabelJob | undefined { return this.#job.get(); } get images(): LabelImage[] { return this.#images.get(); } get version(): number { return this.#version.get(); }
   readonly logsLog = new AppendLog<LogLine>();
   get logs(): LogLine[] { return this.logsLog.items; }
 
   #inflight = new Set<{ sent: number; changes: Map<string, LabelImage | null> }>();
-  #imageSeq = 0;
-  #heard = new Map<string, number>();
-  #loaded = 0;
-  #removals = 0;
-  #imageIndex = new Map<string, number>();
-  #pendingImages = new Map<string, LabelImage | null>();
-  #logsDirty = false;
+  #imageSeq = 0; #loaded = 0; #removals = 0; #logsDirty = false;
+  #heard = new Map<string, number>(); #imageIndex = new Map<string, number>(); #pendingImages = new Map<string, LabelImage | null>();
   #frame = createFrameBatcher(() => this.#flush());
 
   #resetState(loading: boolean, error?: unknown) {
     this.viewSeq++; this.#heard.clear(); this.#loaded = ++this.#imageSeq; this.#cancelFrame();
-    untrack(() => {
-      this.#job.set(undefined); this.#setImages([]); this.logsLog.replace([]);
-      this.resetCommon(loading, error); this.#version.set((v) => v + 1);
-    });
+    untrack(() => { this.#job.set(undefined); this.#setImages([]); this.logsLog.replace([]); this.resetCommon(loading, error); this.#version.set((v) => v + 1); });
   }
 
   constructor(id: () => string | null) {
@@ -132,7 +115,6 @@ export class LiveLabelJob extends LiveBase {
       if (this.#loaded <= since) this.#setImages(applyById(this.images, changes));
     });
   }
-
   drop(id: string) {
     batch(() => {
       if (this.#pendingImages.size) this.#flushImages();
@@ -140,13 +122,7 @@ export class LiveLabelJob extends LiveBase {
       if (this.#imageIndex.has(id)) this.#setImages(this.images.filter((x) => x.id !== id));
     });
   }
-
-  #setImages(v: LabelImage[]) {
-    this.#pendingImages.clear(); this.#imageIndex.clear();
-    for (let i = 0; i < v.length; i++) this.#imageIndex.set(v[i]!.id, i);
-    this.#images.set(v);
-  }
-
+  #setImages(v: LabelImage[]) { this.#pendingImages.clear(); this.#imageIndex.clear(); for (let i = 0; i < v.length; i++) this.#imageIndex.set(v[i]!.id, i); this.#images.set(v); }
   #flushImages() {
     const pending = this.#pendingImages;
     if (!pending.size) return;
@@ -162,7 +138,6 @@ export class LiveLabelJob extends LiveBase {
     pending.clear();
     if (next) this.#images.set(next);
   }
-
   #cancelFrame() { this.#frame.cancel(); this.#pendingImages.clear(); this.#logsDirty = false; }
   #flush() { batch(() => { this.#flushImages(); if (this.#logsDirty) { this.#logsDirty = false; this.#version.set((v) => v + 1); } }); }
 }

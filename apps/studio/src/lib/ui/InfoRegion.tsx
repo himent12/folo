@@ -1,6 +1,16 @@
-/** In-place phone disclosure region for chart `InfoButton` definitions (`./infoSlot`). */
-import { computed, css } from 'fw';
-import type { InfoSlot } from './infoSlot';
+/** In-place phone disclosure region and context slot for chart `InfoButton` definitions. */
+import { computed, css, getContext, setContext, signal } from 'fw';
+
+const INFO_SLOT_KEY = Symbol('info-slot');
+export interface InfoSlotContent { owner: object; text?: string; children?: () => JSX.Element; }
+export class InfoSlot {
+  #content = signal<InfoSlotContent | null>(null);
+  get content(): InfoSlotContent | null { return this.#content.get(); }
+  set content(v: InfoSlotContent | null) { this.#content.set(v); }
+  constructor(readonly id: string) {}
+}
+export function provideInfoSlot(id: string): InfoSlot { const slot = new InfoSlot(id); setContext(INFO_SLOT_KEY, slot); return slot; }
+export const infoSlot = (): InfoSlot | undefined => getContext<InfoSlot | undefined>(INFO_SLOT_KEY);
 
 export interface InfoRegionProps { slot: InfoSlot; }
 

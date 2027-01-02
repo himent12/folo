@@ -6,28 +6,23 @@ import type {
   CreateBench, CreateDataset, CreateLabelJob, CreateRlEnvRequest, CreateRunOptions, CreateSyntheticDataset, CreateWorldRun,
   CreateWorldSession, Dataset, DatasetImages, DatasetImagesQuery, DatasetIssues, DatasetIssuesQuery, DesignBench,
   ExportFormat, ExportResult, GenerateRlEnvsRequest, GenerateRlEnvsResponse, Health, InferenceProfileReport, InferenceProfileRequest,
-  LabelAgent, LabelDatasetRequest,
-  LabelEventMap, LabelImage, LabelImagePage, LabelImagesAdded, LabelImagesQuery, LabelJob, LabelSplitSummary, LogLine, Model, ModelEval,
-  OnnxSwitches, PredictInput, PredictOptions, Prediction, QueueRequest, RegisterRlBaseModel, RegisterWorldDataset,
-  RlBaseModel, RlEnv, RlEnvsQuery, RlEventMap, RlPolicy, RlRun, RlRunConfig, RlRunMetrics, Run, RunEstimate, RunEventMap,
-  RunLogs, RunMetrics, RunSamples, StartBenchEntry, StartBenchLoop, StartLabeling, SyntheticWorldDataset, SystemInfo,
-  ThroughputTable, TrainConfig, UpdateBench, UpdateLabelJob, UploadImageMeta, ValReport, ValRequest, WorldDataset, WorldEnvInfo,
-  WorldEpisodeDetail, WorldEpisodePage, WorldEpisodesQuery, WorldEvalReport, WorldEvalRequest, WorldEventMap,
-  WorldExportResult, WorldExportSpec, WorldModel, WorldResetRequest, WorldRlConfig, WorldRlExperiment, WorldRolloutRequest, WorldRolloutResponse, WorldRun,
-  WorldRunMetrics, WorldRunSamples, WorldSession, WorldStepRequest, WorldStepResponse,
+  LabelAgent, LabelDatasetRequest, LabelEventMap, LabelImage, LabelImagePage, LabelImagesAdded, LabelImagesQuery, LabelJob,
+  LabelSplitSummary, LogLine, Model, ModelEval, OnnxSwitches, PredictInput, PredictOptions, Prediction, QueueRequest,
+  RegisterRlBaseModel, RegisterWorldDataset, RlBaseModel, RlEnv, RlEnvsQuery, RlEventMap, RlPolicy, RlRun, RlRunConfig,
+  RlRunMetrics, Run, RunEstimate, RunEventMap, RunLogs, RunMetrics, RunSamples, StartBenchEntry, StartBenchLoop, StartLabeling,
+  SyntheticWorldDataset, SystemInfo, ThroughputTable, TrainConfig, UpdateBench, UpdateLabelJob, UploadImageMeta, ValReport,
+  ValRequest, WorldDataset, WorldEnvInfo, WorldEpisodeDetail, WorldEpisodePage, WorldEpisodesQuery, WorldEvalReport,
+  WorldEvalRequest, WorldEventMap, WorldExportResult, WorldExportSpec, WorldModel, WorldResetRequest, WorldRlConfig,
+  WorldRlExperiment, WorldRolloutRequest, WorldRolloutResponse, WorldRun, WorldRunMetrics, WorldRunSamples, WorldSession,
+  WorldStepRequest, WorldStepResponse,
 } from './types';
 import { isArch } from '$lib/arch';
 import { ArchHydrator } from './archHydrate';
 import type { AccessWatch, Reachability } from './reach';
 import { resolveUploadMeta, sliceChunkMeta, uploadInChunks, type UploadProgress } from './upload';
 
-// ---------- SSE stream client ----------
-
 /** Event handlers keyed by SSE `event:` name, plus `reconnect` and `connection` lifecycle callbacks. */
-export type EventHandlers<M> = { [K in keyof M]?: (data: M[K]) => void } & {
-  reconnect?: () => void;
-  connection?: (state: 'open' | 'reconnecting') => void;
-};
+export type EventHandlers<M> = { [K in keyof M]?: (data: M[K]) => void } & { reconnect?: () => void; connection?: (state: 'open' | 'reconnecting') => void };
 export type RunEventHandlers = EventHandlers<RunEventMap>;
 export type LabelEventHandlers = EventHandlers<LabelEventMap>;
 export type BenchEventHandlers = EventHandlers<BenchEventMap>;
@@ -39,11 +34,9 @@ export const LABEL_EVENTS: readonly (keyof LabelEventMap)[] = ['job', 'image', '
 export const BENCH_EVENTS: readonly (keyof BenchEventMap)[] = ['bench', 'entry', 'loop', 'removed'];
 export const WORLD_EVENTS: readonly (keyof WorldEventMap)[] = ['status', 'step', 'epoch', 'sample', 'log', 'cloud'];
 export const RL_EVENTS: readonly (keyof RlEventMap)[] = ['status', 'phase', 'iteration', 'env_eval', 'done', 'failed', 'stopped'];
-/** Silence timeout (ms) before an unresponsive stream is aborted and reopened (3 × 15 s keep-alive). */
 export const STREAM_SILENCE_MS = 45_000;
 
 export interface Backoff { delay(attempt: number): number; }
-/** Default exponential backoff: 1 s, 2 s, 4 s, 8 s, capped at 15 s. */
 export const defaultBackoff: Backoff = { delay: (attempt) => Math.min(15_000, 1000 * 2 ** attempt) };
 export interface StreamWatch { reach?: Reachability; access?: AccessWatch; onRecover?: (fn: () => void) => () => void; }
 
@@ -124,14 +117,12 @@ export function openEventStream<M>(
         if (done) { const tail = decoder.decode(); if (tail) feed(tail); break; }
         heard = Date.now(); feed(decoder.decode(value, { stream: true }));
       }
-    } catch { /* Aborted or broken stream: `ctrl === my` below decides whether to reconnect. */ }
+    } catch {}
     if (ctrl === my) drop();
   };
   void connect();
   return () => { closed = true; clearTimers(); for (const off of offs) off?.(); const old = ctrl; ctrl = null; old?.abort(); };
 }
-
-// ---------- API errors, interface & helpers ----------
 
 /** Typed HTTP/network error from the Studio API client (`request` is `METHOD /api/path` without query when known). */
 export class ApiError extends Error {
@@ -139,16 +130,13 @@ export class ApiError extends Error {
 }
 
 export type WeightsFormat = 'f16' | 'stored';
-// Keep method parameter variance even for endpoints implemented as arrow fields.
-// The base URL and stream hooks belong only to the HTTP transport.
 type Endpoint = Exclude<keyof HttpApi, 'base' | keyof StreamWatch | 'mock'>;
 type ApiMethods = { [K in Endpoint]: { method(...args: Parameters<HttpApi[K]>): ReturnType<HttpApi[K]> }['method'] };
 type OptionalEndpoints = 'profileModel' | 'valModel';
 /** Shared API implemented by the HTTP client and Studio's in-browser mock. */
 export interface Api extends Omit<ApiMethods, OptionalEndpoints>, Partial<Pick<ApiMethods, OptionalEndpoints>> { readonly mock: boolean; }
 
-const enc = encodeURIComponent;
-const sanitizeFile = (name: string) => name.replace(/[^A-Za-z0-9._-]/g, '_');
+const enc = encodeURIComponent, sanitizeFile = (name: string) => name.replace(/[^A-Za-z0-9._-]/g, '_');
 const isAbort = (e: unknown) => e instanceof DOMException && e.name === 'AbortError';
 const NET_HINT = 'Is folo serve running? Check the server URL in Settings.';
 const PREDICT_SCALAR_KEYS = ['preset', 'conf', 'iou', 'max_det', 'rect', 'fusion', 'fusion_iou', 'score', 'nms_kind', 'iou_alpha', 'refine_edges'] as const;
@@ -171,42 +159,25 @@ export function qs(params: Record<string, string | number | boolean | undefined 
 export class HttpApi {
   readonly mock = false;
   #archs = new ArchHydrator(this);
-
-  constructor(
-    readonly base: string = '',
-    readonly reach?: Reachability,
-    readonly access?: AccessWatch,
-    readonly onRecover?: (fn: () => void) => () => void,
-  ) {}
+  constructor(readonly base: string = '', readonly reach?: Reachability, readonly access?: AccessWatch, readonly onRecover?: (fn: () => void) => () => void) {}
 
   #answered(res: Response, seen: number): void { if (res.status === 401 || res.status === 403) this.access?.refused(seen); }
-
   #stream<M>(path: string, events: readonly (keyof M & string)[], handlers: EventHandlers<M>): () => void {
     const watch = this.reach || this.access || this.onRecover ? { reach: this.reach, access: this.access, onRecover: this.onRecover } : undefined;
     return openEventStream(`${this.base}/api${path}`, events, handlers, undefined, undefined, watch);
   }
-
-  #netErr(e: unknown, request?: string): never {
-    if (isAbort(e)) throw e;
-    this.reach?.failed();
-    throw new ApiError(0, 'network', 'Cannot reach the FOLO server.', NET_HINT, request);
-  }
-
+  #netErr(e: unknown, request?: string): never { if (isAbort(e)) throw e; this.reach?.failed(); throw new ApiError(0, 'network', 'Cannot reach the FOLO server.', NET_HINT, request); }
   async #fetchRaw(path: string, init?: RequestInit, request?: string): Promise<Response> {
     const seen = this.access?.checks ?? 0;
     let res: Response;
     try { res = await fetch(`${this.base}/api${path}`, init); } catch (e) { this.#netErr(e, request); }
-    this.reach?.ok();
-    this.#answered(res, seen);
-    return res;
+    this.reach?.ok(); this.#answered(res, seen); return res;
   }
-
   async #req<T>(method: string, path: string, body?: unknown, signal?: AbortSignal, onResponse?: (res: Response) => void): Promise<T> {
     const init: RequestInit = { method, signal, headers: { accept: 'application/json' } };
     if (body instanceof FormData) init.body = body;
     else if (body !== undefined) { init.body = JSON.stringify(body); init.headers = { ...init.headers, 'content-type': 'application/json' }; }
-    const request = `${method} /api${path.split('?')[0]}`;
-    const res = await this.#fetchRaw(path, init, request);
+    const request = `${method} /api${path.split('?')[0]}`, res = await this.#fetchRaw(path, init, request);
     if (res.status === 204) return undefined as T;
     const text = await res.text();
     let json: unknown;
@@ -219,22 +190,17 @@ export class HttpApi {
     onResponse?.(res);
     return json as T;
   }
-
   #get = <T>(path: string, signal?: AbortSignal, onResponse?: (res: Response) => void) => this.#req<T>('GET', path, undefined, signal, onResponse);
   #post = <T>(path: string, body?: unknown, signal?: AbortSignal) => this.#req<T>('POST', path, body, signal);
   #put = <T>(path: string, body?: unknown) => this.#req<T>('PUT', path, body);
   #del = <T = void>(path: string) => this.#req<T>('DELETE', path);
   #list = async <T>(path: string, key: string, signal?: AbortSignal): Promise<T[]> => (await this.#envelope<Record<string, T[]>>(path, key, false, signal))[key]!;
-
   async #envelope<T extends object>(path: string, key: string, paged: boolean, signal?: AbortSignal): Promise<T> {
     const json = await this.#get<Record<string, unknown> | undefined>(path, signal);
-    const ok = json !== null && typeof json === 'object' && !Array.isArray(json) && Array.isArray(json[key]) && (!paged || typeof json.total === 'number');
-    if (!ok) {
+    if (!json || typeof json !== 'object' || Array.isArray(json) || !Array.isArray(json[key]) || (paged && typeof json.total !== 'number'))
       throw new ApiError(200, 'bad_response', `The server sent an answer of an unexpected shape (${paged ? `no page of ${key}` : `no list of ${key}`}).`, 'Is the server a FOLO server of the same version as Studio?', `GET /api${path.split('?')[0]}`);
-    }
     return json as T;
   }
-
   async #fetchBinary<T>(path: string, what: string, read: (res: Response) => Promise<T>, signal?: AbortSignal, request?: string): Promise<T> {
     const res = await this.#fetchRaw(path, { signal }, request);
     if (!res.ok) {
@@ -245,10 +211,8 @@ export class HttpApi {
   }
   #weightsFile = (id: string, query: string, fallback: string, what: string, signal?: AbortSignal) =>
     this.#fetchBinary(`/models/${enc(id)}/weights${query}`, what, async (r) => new File([await r.blob()], attachmentName(r.headers.get('content-disposition')) ?? fallback, { type: 'application/octet-stream' }), signal);
-
   #p = (prefix: string, id: string, tail = '') => `${prefix}/${enc(id)}${tail}`;
 
-  // ---------- System & datasets ----------
   async health(signal?: AbortSignal) { const h = await this.#get<Health>('/health', signal); this.#archs.noteCapabilities(h); return h; }
   async system(signal?: AbortSignal) { const sys = await this.#get<SystemInfo>('/system', signal); this.#archs.noteCapabilities(sys); return sys; }
   throughput = (signal?: AbortSignal) => this.#get<ThroughputTable>('/system/throughput', signal);
@@ -260,11 +224,9 @@ export class HttpApi {
   createSyntheticDataset = (body: CreateSyntheticDataset) => this.#post<Dataset>('/datasets/synthetic', body);
   datasetImages = (id: string, q: DatasetImagesQuery, signal?: AbortSignal) => this.#envelope<DatasetImages>(`${this.#p('/datasets', id, '/images')}${qs({ split: q.split, offset: q.offset, limit: q.limit, class: q.class })}`, 'images', true, signal);
   datasetIssues = (id: string, q: DatasetIssuesQuery, signal?: AbortSignal) => this.#get<DatasetIssues>(`${this.#p('/datasets', id, '/issues')}${qs({ kind: q.kind, severity: q.severity, offset: q.offset, limit: q.limit })}`, signal);
-  // The mock may have to render a thumbnail. The HTTP transport only constructs a URL.
   imageUrl = async (datasetId: string, imageId: string, thumb?: number, _signal?: AbortSignal) => `${this.base}/api${this.#p('/datasets', datasetId, `/images/${enc(imageId)}`)}${qs({ thumb })}`;
   deleteDataset = (id: string, opts: { files?: boolean } = {}) => this.#del(this.#p('/datasets', id, opts.files ? '?files=true' : ''));
 
-  // ---------- Models ----------
   async models(signal?: AbortSignal) { return this.#archs.hydrateModels(await this.#list<Model>('/models', 'models', signal), signal); }
   async model(id: string, signal?: AbortSignal): Promise<Model> {
     let headerArch: string | null = null;
@@ -285,18 +247,15 @@ export class HttpApi {
     const seen = this.access?.checks ?? 0;
     try {
       const res = await fetch(`${this.base}/api${this.#p('/models', id, `/weights${format === 'stored' ? '' : '?format=f16'}`)}`, { method: 'HEAD', signal });
-      this.reach?.ok(); this.#answered(res, seen);
-      return res.ok ? res.headers.get('etag') : null;
+      this.reach?.ok(); this.#answered(res, seen); return res.ok ? res.headers.get('etag') : null;
     } catch { return null; }
   }
 
-  // ---------- Runs & inference ----------
   async runs(signal?: AbortSignal) { return this.#archs.hydrateRuns(await this.#list<Run>('/runs', 'runs', signal), signal); }
   async run(id: string, signal?: AbortSignal) { return this.#archs.hydrateRun(await this.#get<Run>(this.#p('/runs', id), signal), signal); }
   async createRun(config: TrainConfig, opts?: CreateRunOptions) {
     const run = await this.#post<Run>('/runs', opts?.max_preempt_retries !== undefined ? { ...config, max_preempt_retries: opts.max_preempt_retries } : config);
-    this.#archs.recordRun(run.id, config.arch);
-    return this.#archs.promoteRun(run);
+    this.#archs.recordRun(run.id, config.arch); return this.#archs.promoteRun(run);
   }
   estimateRun = (config: TrainConfig, signal?: AbortSignal) => this.#post<RunEstimate>('/runs/estimate', config, signal);
   async stopRun(id: string) { return this.#archs.promoteRun(await this.#post<Run>(this.#p('/runs', id, '/stop'))); }
@@ -311,8 +270,7 @@ export class HttpApi {
 
   predict(input: PredictInput, opts: PredictOptions, signal?: AbortSignal) {
     if (input.kind === 'file') {
-      const fd = new FormData();
-      fd.set('image', input.file); fd.set('model_id', opts.model_id);
+      const fd = new FormData(); fd.set('image', input.file); fd.set('model_id', opts.model_id);
       for (const k of PREDICT_SCALAR_KEYS) if (opts[k] !== undefined) fd.set(k, String(opts[k]));
       for (const k of PREDICT_JSON_KEYS) if (opts[k] !== undefined) fd.set(k, JSON.stringify(opts[k]));
       return this.#post<Prediction>('/predict', fd, signal);
@@ -322,7 +280,6 @@ export class HttpApi {
     return this.#post<Prediction>('/predict', body, signal);
   }
 
-  // ---------- Cloud compute ----------
   cloudProviders = (signal?: AbortSignal) => this.#list<CloudProvider>('/cloud/providers', 'providers', signal);
   cloudConnections = (signal?: AbortSignal) => this.#list<CloudConnection>('/cloud/connections', 'connections', signal);
   connectCloud = (body: ConnectCloud) => this.#post<CloudConnection>('/cloud/connections', body);
@@ -332,7 +289,6 @@ export class HttpApi {
   cloudInstances = (signal?: AbortSignal) => this.#list<CloudInstance>('/cloud/instances', 'instances', signal);
   terminateCloudInstance = (id: string) => this.#del<CloudInstance>(this.#p('/cloud/instances', id));
 
-  // ---------- Agent labeling ----------
   #lbl = (id: string, tail = '') => this.#p('/label/jobs', id, tail);
   labelAgents = (signal?: AbortSignal) => this.#list<LabelAgent>('/label/agents', 'agents', signal);
   labelJobs = (signal?: AbortSignal) => this.#list<LabelJob>('/label/jobs', 'jobs', signal);
@@ -344,10 +300,8 @@ export class HttpApi {
   async addLabelImages(jobId: string, files: File[], onprogress?: (p: UploadProgress) => void, meta?: readonly UploadImageMeta[], signal?: AbortSignal): Promise<LabelImagesAdded> {
     const resolved = resolveUploadMeta(files, meta);
     const send = (chunk: File[], offset: number) => {
-      const fd = new FormData();
-      for (const f of chunk) fd.append('image', f, f.name);
-      const chunkMeta = sliceChunkMeta(chunk, offset, resolved);
-      if (chunkMeta) fd.append('meta', JSON.stringify(chunkMeta));
+      const fd = new FormData(); for (const f of chunk) fd.append('image', f, f.name);
+      const chunkMeta = sliceChunkMeta(chunk, offset, resolved); if (chunkMeta) fd.append('meta', JSON.stringify(chunkMeta));
       return this.#post<LabelImagesAdded>(this.#lbl(jobId, '/images'), fd, signal);
     };
     return (await uploadInChunks(files, send, onprogress, resolved, undefined, signal)) ?? { added: [], skipped: [], job: await this.labelJob(jobId, signal) };
@@ -364,7 +318,6 @@ export class HttpApi {
   createLabelDataset = (jobId: string, body: LabelDatasetRequest, signal?: AbortSignal) => this.#post<Dataset>(this.#lbl(jobId, '/dataset'), body, signal);
   labelImageUrl = async (jobId: string, imageId: string, thumb?: number) => `${this.base}/api${this.#lbl(jobId, `/images/${enc(imageId)}`)}${qs({ thumb })}`;
 
-  // ---------- Vision benchmarks ----------
   #bn = (id: string, tail = '') => this.#p('/bench/benchmarks', id, tail);
   benchCatalog = (signal?: AbortSignal) => this.#get<BenchCatalog>('/bench/catalog', signal);
   benches = (signal?: AbortSignal) => this.#list<Bench>('/bench/benchmarks', 'benchmarks', signal);
@@ -391,7 +344,6 @@ export class HttpApi {
   deleteBenchLoop = (id: string, loopId: string) => this.#del(this.#bn(id, `/loops/${enc(loopId)}`));
   benchEvents = (id: string, handlers: BenchEventHandlers) => this.#stream(this.#bn(id, '/events'), BENCH_EVENTS, handlers);
 
-  // ---------- World models ----------
   worldEnvs = (signal?: AbortSignal) => this.#list<WorldEnvInfo>('/world/envs', 'envs', signal);
   startWorldRl = (config: WorldRlConfig, requestId: string) => this.#post<WorldRlExperiment>(`/world/rl/experiments?request_id=${encodeURIComponent(requestId)}`, config);
   worldRl = (id: string, signal?: AbortSignal) => this.#get<WorldRlExperiment>(this.#p('/world/rl/experiments', id), signal);
@@ -426,12 +378,10 @@ export class HttpApi {
   rolloutWorldSession = (id: string, body: WorldRolloutRequest) => this.#post<WorldRolloutResponse>(this.#p('/world/sessions', id, '/rollout'), body);
   deleteWorldSession = (id: string) => this.#del(this.#p('/world/sessions', id));
 
-  // ---------- Reinforcement learning ----------
   rlAgents = (signal?: AbortSignal) => this.#list<LabelAgent>('/rl/agents', 'agents', signal);
   rlBaseModels = (signal?: AbortSignal) => this.#list<RlBaseModel>('/rl/base-models', 'models', signal);
   registerRlBaseModel = (req: RegisterRlBaseModel) => this.#post<RlBaseModel>('/rl/base-models', req);
-  rlEnvs = (params?: RlEnvsQuery, signal?: AbortSignal) =>
-    this.#list<RlEnv>(`/rl/envs${qs({ source: params?.source, base_model_id: params?.base_model_id, difficulty: params?.difficulty })}`, 'envs', signal);
+  rlEnvs = (params?: RlEnvsQuery, signal?: AbortSignal) => this.#list<RlEnv>(`/rl/envs${qs({ source: params?.source, base_model_id: params?.base_model_id, difficulty: params?.difficulty })}`, 'envs', signal);
   createRlEnv = (req: CreateRlEnvRequest) => this.#post<RlEnv>('/rl/envs', req);
   generateRlEnvs = (req: GenerateRlEnvsRequest) => this.#post<GenerateRlEnvsResponse>('/rl/envs/generate', req);
   rlEnv = (id: string, signal?: AbortSignal) => this.#get<RlEnv>(this.#p('/rl/envs', id), signal);

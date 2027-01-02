@@ -1,4 +1,4 @@
-/** Labeling job image toolbar, upload status banner, drop target, virtualized tile grid, and `LabelTile`. */
+/** Labeling job image toolbar, upload controller/banner (`Uploads`, `UploadStatus`), drop target, virtualized tile grid, and `LabelTile`. */
 import Check from '$icons/check';
 import CircleAlert from '$icons/circle-alert';
 import FolderOpen from '$icons/folder-open';
@@ -7,28 +7,120 @@ import ImagePlus from '$icons/image-plus';
 import Pencil from '$icons/pencil';
 import Scan from '$icons/scan';
 import Upload from '$icons/upload';
-import { computed, createRoot, css, effect, getOwner, Key, MediaQuery, onCleanup, signal, untrack, type Signal } from 'fw';
-import type { Box, LabelImage, Split } from '$lib/api/types';
+import X from '$icons/x';
+import { computed, createRoot, createUniqueId, css, effect, getOwner, Index, Key, MediaQuery, onCleanup, signal, untrack, type Signal } from 'fw';
+import { hub } from '$lib/api/index';
+import type { LiveLabelJob } from '$lib/api/liveLabel';
+import type { Box, LabelImage, LabelImagesAdded, SkippedImage, Split } from '$lib/api/types';
+import { UploadIncomplete, type UploadProgress } from '$lib/api/upload';
 import DatasetImage from '$lib/detect/DatasetImage';
 import { count, num } from '$lib/format';
 import { TOUCH_ONLY } from '$lib/shell/shortcuts';
 import Button from '$lib/ui/Button';
 import EmptyState from '$lib/ui/EmptyState';
+import ErrorState from '$lib/ui/ErrorState';
 import { gridView } from '$lib/ui/gridView';
 import { rafResize } from '$lib/ui/internal';
+import Meta from '$lib/ui/Meta';
 import Panel from '$lib/ui/Panel';
+import Progress from '$lib/ui/Progress';
 import Segmented from '$lib/ui/Segmented';
 import Select from '$lib/ui/Select';
+import Spinner from '$lib/ui/Spinner';
 import TileGrid, { dominantAspect, type Density } from '$lib/ui/TileGrid';
 import ToggleButton from '$lib/ui/ToggleButton';
 import Viewfinder from '$lib/ui/Viewfinder';
 import { DisplayMenu } from '../dataset/ToolbarControls';
-import { distinctClips, extraReasons, formatTimestampMs, hasVideoProvenance, ProvenanceBadge, reasonLabel, splitHintLabel, STANDARD_REASONS } from './Provenance';
-import UploadStatus, { type Uploads } from './UploadStatus';
-import { isEmptyModelProposal } from './words';
 import { usePhone } from '../routeUi';
+import { distinctClips, extraReasons, formatTimestampMs, hasVideoProvenance, ProvenanceBadge, reasonLabel, splitHintLabel, STANDARD_REASONS } from './Provenance';
+import { isEmptyModelProposal } from './words';
 
 export type Show = 'all' | 'pending' | 'review' | 'reviewed' | 'failed';
+const PLURAL: Record<string, string> = { 'the job already has this file': 'the job already has them' };
+
+export function whyNothingAdded(skipped: readonly SkippedImage[]): string {
+  const [first] = skipped;
+  if (!first) return 'The folder has no images to add.';
+  if (skipped.length === 1) return `${first.reason.charAt(0).toUpperCase() + first.reason.slice(1)}.`;
+  const reasons = new Map<string, number>();
+  for (const s of skipped) reasons.set(s.reason, (reasons.get(s.reason) ?? 0) + 1);
+  return `${[...reasons].map(([r, n]) => `${count(n, 'file')}: ${n > 1 ? (PLURAL[r] ?? r) : r}`).join('; ')}.`;
+}
+
+export class Uploads {
+  #progress = signal<UploadProgress | null>(null);
+  #result = signal<LabelImagesAdded | null>(null);
+  #error = signal<unknown>(undefined);
+  constructor(readonly jobId: () => string, readonly live: LiveLabelJob) {}
+  get progress() { return this.#progress.get(); }
+  set progress(v: UploadProgress | null) { this.#progress.set(v); }
+  get result() { return this.#result.get(); }
+  set result(v: LabelImagesAdded | null) { this.#result.set(v); }
+  get error() { return this.#error.get(); }
+  set error(v: unknown) { this.#error.set(v); }
+
+  async files(files: File[]) {
+    if (!files.length || this.#progress.peek()) return;
+    this.error = undefined; this.result = null; this.progress = { sent: 0, total: files.length };
+    try { await this.#apply(() => hub.api.addLabelImages(this.jobId(), files, (p) => (this.progress = p))); }
+    catch (e) { this.error = e; } finally { this.progress = null; }
+  }
+  async folder(path: string): Promise<LabelImagesAdded | null> {
+    this.error = undefined; this.result = null;
+    await this.#apply(() => hub.api.importLabelImages(this.jobId(), path));
+    const answer = this.#result.peek();
+    if (answer && !answer.added.length) this.result = null;
+    return answer;
+  }
+  dismiss() { this.result = null; this.error = undefined; }
+  async #apply(call: () => Promise<LabelImagesAdded>) {
+    const mark = this.live.mark();
+    let answer: LabelImagesAdded | undefined, incomplete: UploadIncomplete | undefined;
+    await this.live.act(async () => {
+      try { answer = await call(); } catch (e) { if (!(e instanceof UploadIncomplete)) throw e; incomplete = e; answer = e.added; }
+      return answer.job;
+    });
+    if (!answer) return;
+    this.live.put(answer.added, mark); this.result = answer;
+    if (incomplete) throw incomplete;
+  }
+}
+
+export function UploadStatus(props: { uploads: Uploads }) {
+  const uid = createUniqueId(), open = signal(false);
+  const result = computed(() => props.uploads.result);
+  const incomplete = computed(() => (props.uploads.error instanceof UploadIncomplete ? props.uploads.error : null));
+  effect(() => { void result.get(); open.set(false); });
+  const dismiss = () => <Button size="sm" onclick={() => props.uploads.dismiss()}>Dismiss</Button>;
+  return (
+    <>
+      {props.uploads.progress ? (
+        <div class="status" role="status">
+          <p class="line num"><Spinner size={12} /> Uploading {num(props.uploads.progress!.sent)} of {num(props.uploads.progress!.total)}…</p>
+          <Progress value={props.uploads.progress!.total ? props.uploads.progress!.sent / props.uploads.progress!.total : 0} tone="accent" label={`${props.uploads.progress!.sent} of ${props.uploads.progress!.total} files uploaded`} />
+        </div>
+      ) : props.uploads.error && !incomplete.get() ? (
+        <ErrorState error={props.uploads.error} title="Could not upload the images" compact actions={dismiss} />
+      ) : result.get() ? (
+        <>
+          <div class="status" role="status">
+            <div class="head">
+              <p class="line num"><Meta><span>{num(result.get()!.added.length)} added</span>{result.get()!.skipped.length ? <span>{num(result.get()!.skipped.length)} skipped</span> : null}</Meta></p>
+              {result.get()!.skipped.length ? <button type="button" class="more" aria-expanded={open.get()} aria-controls={`${uid}-skipped`} onclick={() => open.set(!open.get())}>{open.get() ? 'Hide skipped' : 'Show skipped'}</button> : null}
+              {!incomplete.get() ? <span class="close"><Button variant="ghost" size="sm" icon={X} aria-label="Dismiss" onclick={() => props.uploads.dismiss()} /></span> : null}
+            </div>
+            {result.get()!.skipped.length ? (
+              <ul class="skipped scroll-shade" id={`${uid}-skipped`} hidden={!open.get()}>
+                <Index each={result.get()!.skipped}>{(s) => <li><span class="mono f">{s().file}</span><span class="r">{s().reason}</span></li>}</Index>
+              </ul>
+            ) : null}
+          </div>
+          {incomplete.get() ? <ErrorState error={incomplete.get()!.cause} title={`${num(incomplete.get()!.unsent)} ${incomplete.get()!.unsent === 1 ? 'file was' : 'files were'} not sent`} compact actions={dismiss} /> : null}
+        </>
+      ) : null}
+    </>
+  );
+}
 
 export const inFilter = (img: LabelImage, show: Show) =>
   show === 'all' || (show === 'pending' ? img.status === 'pending' || img.status === 'labeling' : show === 'review' || show === 'reviewed' ? img.status === 'labeled' && !!img.reviewed === (show === 'reviewed') : img.status === show);
@@ -77,7 +169,6 @@ export default function ImagesArea(props: {
 }) {
   const touchOnly = new MediaQuery(TOUCH_ONLY, false), phoneQuery = usePhone();
   const phone = computed(() => phoneQuery.current), touch = computed(() => touchOnly.current || phone.get());
-  // A side-by-side agent panel leaves less room than the viewport suggests.
   const width = signal(0), measure = (node: HTMLElement) => rafResize(node, () => width.set(node.clientWidth));
   const hasProvenance = computed(() => props.filter?.hasProvenance ?? hasVideoProvenance(props.images));
   const totalImages = computed(() => props.filter?.total ?? props.images.length), hasImages = computed(() => totalImages.get() > 0);
@@ -101,10 +192,7 @@ export default function ImagesArea(props: {
   const filterKey = () => JSON.stringify([props.show, classId(), clipFilter(), reasonFilter(), splitFilter()]);
   const classOptions = computed(() => [{ value: '', label: 'All classes' }, ...props.classes.map((label, i) => ({ value: String(i), label }))]);
   const clipOptions = computed(() => [{ value: '', label: 'All clips' }, ...clipsList.get().map((c) => ({ value: c, label: c }))]);
-  const reasonOptions = computed(() => [
-    { value: '', label: 'All reasons' },
-    ...[...STANDARD_REASONS, ...(props.filter?.customReasons ?? extraReasons(props.images))].map((r) => ({ value: r, label: reasonLabel(r) })),
-  ]);
+  const reasonOptions = computed(() => [{ value: '', label: 'All reasons' }, ...[...STANDARD_REASONS, ...(props.filter?.customReasons ?? extraReasons(props.images))].map((r) => ({ value: r, label: reasonLabel(r) }))]);
   const filterPickers = () => (
     <>
       <FilterPicker show={!!props.onclass && hasImages.get() && props.classes.length > 0} cls="class-pick" label="Filter images by class" options={classOptions.get()} value={String(classId() ?? '')} onChange={props.onclass} />
@@ -133,8 +221,7 @@ export default function ImagesArea(props: {
   const ondrop = (e: DragEvent) => { if (!hasFiles(e)) return; e.preventDefault(); depth = 0; dragging.set(false); void props.uploads.files([...(e.dataTransfer?.files ?? [])]); };
 
   const label = (i: number) => {
-    const img = shown.get()[i];
-    if (!img) return 'Image';
+    const img = shown.get()[i]; if (!img) return 'Image';
     const labeled = img.status === 'labeled', prov = img.provenance;
     const emptyState = isEmptyModelProposal(img) ? '0 boxes · confirm empty' : labeled && !img.boxes.length ? 'No objects' : '';
     const splitText = prov?.split_hint ? splitHintLabel(prov.split_hint) : '';
@@ -174,10 +261,7 @@ export default function ImagesArea(props: {
     if (cls === null && clp === null && rsn === null && spl === null) return emptyFilterDescription(props.show, counts.get());
     if (clp === null && rsn === null && spl === null)
       return props.show === 'all' ? `No images have a “${props.classes[cls!]}” box.` : `No images with a “${props.classes[cls!]}” box match this status.`;
-    const criteria = [
-      cls !== null && `class “${props.classes[cls]}”`, clp !== null && `clip “${clp}”`,
-      rsn !== null && `reason “${reasonLabel(rsn)}”`, spl !== null && `split “${splitHintLabel(spl)}”`, props.show !== 'all' && 'this status',
-    ].filter(Boolean);
+    const criteria = [cls !== null && `class “${props.classes[cls]}”`, clp !== null && `clip “${clp}”`, rsn !== null && `reason “${reasonLabel(rsn)}”`, spl !== null && `split “${splitHintLabel(spl)}”`, props.show !== 'all' && 'this status'].filter(Boolean);
     return `No images match ${criteria.join(' and ')}.`;
   };
 
@@ -192,8 +276,7 @@ export default function ImagesArea(props: {
             </div>
             {split.get() ? <span class="summary">{count(shown.get().length, 'image')}</span> : null}
             {display()}
-            {split.get() ? <Button size="sm" icon={ImagePlus} onclick={() => props.onadd('upload')}>Add images</Button>
-              : <Button size="sm" icon={ImagePlus} aria-label="Add images" onclick={() => props.onadd('upload')} />}
+            {split.get() ? <Button size="sm" icon={ImagePlus} onclick={() => props.onadd('upload')}>Add images</Button> : <Button size="sm" icon={ImagePlus} aria-label="Add images" onclick={() => props.onadd('upload')} />}
           </>
         ) : (
           <>
@@ -216,24 +299,15 @@ export default function ImagesArea(props: {
 
       {!hasImages.get() ? (
         <div class="zone" class:dragging={dragging.get()}>
-          <Viewfinder
-            dragging={dragging.get()} title={touch.get() ? 'Choose images to label' : dragging.get() ? 'Release to add them' : 'Drop images to label'}
+          <Viewfinder dragging={dragging.get()} title={touch.get() ? 'Choose images to label' : dragging.get() ? 'Release to add them' : 'Drop images to label'}
             description={() => <>{touch.get() ? 'JPEG, PNG, BMP or WebP, from your photos or files.' : 'JPEG, PNG, BMP or WebP, as many as you like. They stay in this job until you make a dataset.'}</>}
-            actions={() => (
-              <>
-                <Button variant="primary" icon={Upload} onclick={props.onbrowse}>{touch.get() ? 'Choose images' : 'Browse files'}</Button>
-                <Button icon={FolderOpen} onclick={() => props.onadd('folder')}>Add a folder on the server</Button>
-              </>
-            )}
-          />
+            actions={() => (<><Button variant="primary" icon={Upload} onclick={props.onbrowse}>{touch.get() ? 'Choose images' : 'Browse files'}</Button><Button icon={FolderOpen} onclick={() => props.onadd('folder')}>Add a folder on the server</Button></>)} />
         </div>
       ) : shown.get().length === 0 ? (
         <Panel><EmptyState icon={ImageOff} title="No images here" description={emptyFiltered()} actions={() => <Button onclick={() => (props.onclear ? props.onclear() : props.onshow('all'))}>Show all</Button>} /></Panel>
       ) : (
         <div class="grid-wrap">
-          <Key when={filterKey()}>
-            <TileGrid total={shown.get().length} density={gridView.density} aspect={aspect.get()} label={label} onopen={(i) => { const img = shown.peek()[i]; if (img) props.onopen(img.id); }} toolbar=".lj-toolbar" tile={tile} />
-          </Key>
+          <Key when={filterKey()}><TileGrid total={shown.get().length} density={gridView.density} aspect={aspect.get()} label={label} onopen={(i) => { const img = shown.peek()[i]; if (img) props.onopen(img.id); }} toolbar=".lj-toolbar" tile={tile} /></Key>
           {dragging.get() && !touch.get() ? <div class="over"><Viewfinder dragging title="Release to add them" description={() => <>They join the job as images to label.</>} /></div> : null}
         </div>
       )}
@@ -243,6 +317,17 @@ export default function ImagesArea(props: {
 
 css`
   .area { display: grid; gap: var(--space-3); align-content: start; min-width: 0; }
+  .status { display: grid; gap: var(--space-2); padding: var(--space-2) var(--space-3); border: 1px solid var(--line-panel); border-radius: var(--radius-lg); background: var(--bg-panel); }
+  .head { display: flex; align-items: center; gap: var(--space-3); }
+  .line { display: flex; align-items: center; gap: var(--space-2); font-size: var(--type-sm-size); color: var(--text-secondary); }
+  .close { margin-left: auto; }
+  .more { font-size: var(--type-sm-size); color: var(--text-primary); text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 3px; }
+  .skipped { display: grid; gap: var(--space-1); max-height: 160px; overflow-y: auto; font-size: var(--type-sm-size); }
+  .skipped[hidden] { display: none; }
+  .skipped li { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: var(--space-3); }
+  .f { overflow-wrap: anywhere; }
+  .r { color: var(--text-secondary); }
+  @media (pointer: coarse) { .more { min-height: 44px; } }
   .lj-toolbar { position: sticky; top: var(--size-topbar); z-index: calc(var(--z-sticky) - 1); display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2) var(--space-3); margin: calc(var(--space-2) * -1) 0 0; padding: var(--space-2) 0; background: color-mix(in srgb, var(--bg-app) 92%, transparent); backdrop-filter: blur(8px); }
   .lj-toolbar.compact { flex-wrap: nowrap; gap: var(--space-2); }
   .filters { display: flex; flex: 1; min-width: 0; gap: var(--space-2); }

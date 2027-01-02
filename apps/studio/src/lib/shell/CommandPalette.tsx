@@ -9,7 +9,7 @@ import { hasCloud } from '$lib/cloud';
 import { isCompositionKey } from '$lib/keys';
 import { LABEL_FEATURE } from '$lib/label';
 import { router } from '$lib/router';
-import { backdropClose } from '$lib/ui/backdrop';
+import { backdropClose } from '$lib/ui/Dialog';
 import { rememberFocus } from '$lib/ui/focus';
 import Ident from '$lib/ui/Ident';
 import Kbd from '$lib/ui/Kbd';

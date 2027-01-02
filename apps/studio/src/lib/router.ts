@@ -14,32 +14,28 @@ const table: [RouteName, RegExp, string[]][] = [
   ['overview', /^\/$/, []], ['datasets', /^\/datasets$/, []], ['label-jobs', /^\/datasets\/label$/, []],
   ['label-video', /^\/datasets\/label\/video$/, []], ['label-job', /^\/datasets\/label\/([^/]+)$/, ['id']], ['dataset', /^\/datasets\/([^/]+)$/, ['id']],
   ['runs', /^\/runs$/, []], ['run-new', /^\/runs\/new$/, []], ['run-compare', /^\/runs\/compare$/, []],
-  ['run', /^\/runs\/([^/]+)$/, ['id']], ['models', /^\/models$/, []], ['model-compare', /^\/models\/compare$/, []],
-  ['model', /^\/models\/([^/]+)$/, ['id']],
+  ['run', /^\/runs\/([^/]+)$/, ['id']], ['models', /^\/models$/, []], ['model-compare', /^\/models\/compare$/, []], ['model', /^\/models\/([^/]+)$/, ['id']],
   ['benchmarks', /^\/benchmarks$/, []], ['bench-compare', /^\/benchmarks\/([^/]+)\/compare$/, ['id']],
   ['bench-entry', /^\/benchmarks\/([^/]+)\/entries\/([^/]+)$/, ['id', 'entryId']],
-  ['bench-loop', /^\/benchmarks\/([^/]+)\/loops\/([^/]+)$/, ['id', 'loopId']],
-  ['benchmark', /^\/benchmarks\/([^/]+)$/, ['id']],
+  ['bench-loop', /^\/benchmarks\/([^/]+)\/loops\/([^/]+)$/, ['id', 'loopId']], ['benchmark', /^\/benchmarks\/([^/]+)$/, ['id']],
   ['playground', /^\/playground$/, []], ['world', /^\/world$/, []], ['rl', /^\/rl$/, []], ['settings', /^\/settings$/, []],
 ];
-
 const SECTION: Partial<Record<RouteName, string>> = {
-  dataset: 'datasets', 'label-video': 'label-jobs', 'label-job': 'label-jobs',
-  run: 'runs', 'run-new': 'runs', 'run-compare': 'runs', model: 'models', 'model-compare': 'models',
-  benchmark: 'benchmarks', 'bench-entry': 'benchmarks', 'bench-compare': 'benchmarks', 'bench-loop': 'benchmarks',
+  dataset: 'datasets', 'label-video': 'label-jobs', 'label-job': 'label-jobs', run: 'runs', 'run-new': 'runs', 'run-compare': 'runs',
+  model: 'models', 'model-compare': 'models', benchmark: 'benchmarks', 'bench-entry': 'benchmarks', 'bench-compare': 'benchmarks', 'bench-loop': 'benchmarks',
 };
+const PAGE_KEYS = new Set(['mock', 'scenario']), TRAVERSAL_MS = 1000;
+const hashOf = (r: Route) => `#${r.path}${String(r.query) ? `?${r.query}` : ''}`;
+const posOf = (state: unknown): number | null => { const pos = (state as { pos?: unknown } | null)?.pos; return typeof pos === 'number' ? pos : null; };
 
 export function parse(hash: string): Route {
-  const raw = hash.replace(/^#/, '') || '/', qIdx = raw.indexOf('?');
-  const pathPart = qIdx < 0 ? raw : raw.slice(0, qIdx) || '/';
-  const path = pathPart === '/' ? '/' : pathPart.replace(/\/+$/, '') || '/';
-  const query = new URLSearchParams(qIdx < 0 ? '' : raw.slice(qIdx + 1));
+  const raw = hash.replace(/^#/, '') || '/', qIdx = raw.indexOf('?'), pathPart = qIdx < 0 ? raw : raw.slice(0, qIdx) || '/';
+  const path = pathPart === '/' ? '/' : pathPart.replace(/\/+$/, '') || '/', query = new URLSearchParams(qIdx < 0 ? '' : raw.slice(qIdx + 1));
   for (const [name, re, keys] of table) {
     const m = re.exec(path);
     if (!m) continue;
     const params: Record<string, string> = {};
-    try { keys.forEach((k, i) => (params[k] = decodeURIComponent(m[i + 1] ?? ''))); }
-    catch { return { name: 'not-found', params: {}, query, path }; }
+    try { keys.forEach((k, i) => (params[k] = decodeURIComponent(m[i + 1] ?? ''))); } catch { return { name: 'not-found', params: {}, query, path }; }
     return { name, params, query, path };
   }
   return { name: 'not-found', params: {}, query, path };
@@ -47,15 +43,13 @@ export function parse(hash: string): Route {
 
 export const section = (name: RouteName): string => (Object.hasOwn(SECTION, name) ? SECTION[name]! : name);
 
-const PAGE_KEYS = new Set(['mock', 'scenario']);
 export function hashUrl(loc: { pathname: string; search: string; hash: string }, base = '/'): string | null {
   if (!loc.pathname.startsWith(base)) return null;
   const rest = loc.pathname.slice(base.length).replace(/^\/+|\/+$/g, '');
   if (!rest || rest === 'index.html') return null;
   if (loc.hash && loc.hash !== '#') return `${base}${loc.search}${loc.hash}`;
-  const page = new URLSearchParams(), route = new URLSearchParams();
+  const page = new URLSearchParams(), route = new URLSearchParams(), q = (p: URLSearchParams) => (String(p) ? `?${p}` : '');
   for (const [k, v] of new URLSearchParams(loc.search)) (PAGE_KEYS.has(k) ? page : route).append(k, v);
-  const q = (p: URLSearchParams) => (String(p) ? `?${p}` : '');
   return `${base}${q(page)}#/${rest}${q(route)}`;
 }
 
@@ -63,10 +57,6 @@ if (typeof location !== 'undefined' && typeof history !== 'undefined') {
   const to = hashUrl(location, import.meta.env?.BASE_URL?.startsWith('/') ? import.meta.env.BASE_URL : '/');
   if (to) history.replaceState(history.state, '', to);
 }
-
-const TRAVERSAL_MS = 1000;
-const hashOf = (r: Route) => `#${r.path}${String(r.query) ? `?${r.query}` : ''}`;
-const posOf = (state: unknown): number | null => { const pos = (state as { pos?: unknown } | null)?.pos; return typeof pos === 'number' ? pos : null; };
 
 class Router {
   #location = signal<Route>(parse(typeof location === 'undefined' ? '' : location.hash));
@@ -83,10 +73,7 @@ class Router {
   get location(): Route { return this.#location.get(); }
   get entry(): number { return this.#pos; }
 
-  holdWhile(hold: (to: Route) => boolean): () => void {
-    this.#hold.set(() => hold);
-    return () => { if (this.#hold.peek() === hold) this.#hold.set(null); };
-  }
+  holdWhile(hold: (to: Route) => boolean): () => void { this.#hold.set(() => hold); return () => { if (this.#hold.peek() === hold) this.#hold.set(null); }; }
   onEntry(fn: (e: EntryChange) => void): () => void { this.#entryListeners.add(fn); return () => this.#entryListeners.delete(fn); }
   guard(guard: NavigationGuard): () => void { this.#guards.add(guard); return () => this.#guards.delete(guard); }
 
@@ -94,8 +81,7 @@ class Router {
     if (typeof window === 'undefined') return;
     this.#pos = posOf(history.state) ?? 0;
     this.#stamp(this.#pos);
-    window.addEventListener('popstate', () => this.#moved());
-    window.addEventListener('hashchange', () => this.#moved());
+    for (const ev of ['popstate', 'hashchange'] as const) window.addEventListener(ev, () => this.#moved());
   }
 
   go(path: string, opts: { replace?: boolean } = {}) {
@@ -107,6 +93,8 @@ class Router {
 
   #entered(from: number, to: number, traverse: boolean) { for (const fn of this.#entryListeners) fn({ from, to, traverse }); }
   #settled(step: () => void) { if (this.#travelling) this.#travelling.then.push(step); else step(); }
+  #stamp(pos: number) { history.replaceState({ ...(history.state as object | null), pos }, ''); }
+  #arrived() { if (this.#travelling) clearTimeout(this.#travelling.timer); this.#travelling = null; }
 
   #allowed(to: Route, proceed: () => void): boolean {
     const guards = [...this.#guards];
@@ -133,15 +121,12 @@ class Router {
     }
   }
 
-  #stamp(pos: number) { history.replaceState({ ...(history.state as object | null), pos }, ''); }
-
   #moved() {
     const hash = location.hash, known = posOf(history.state), travel = this.#travelling;
     if (travel) {
       if (known !== travel.pos) return;
       this.#arrived();
-      const was = this.#pos;
-      this.#pos = travel.pos;
+      const was = this.#pos; this.#pos = travel.pos;
       if (travel.on) (this.#entered(was, travel.pos, true), (this.route = parse(hash)));
       travel.then.forEach((step) => this.#settled(step));
       return;
@@ -150,10 +135,7 @@ class Router {
     if (pos === this.#pos && hashOf(next) === hashOf(this.#location.peek())) return;
     const from = this.#pos;
     let syncing = true, proceeded = false, ok = false;
-    const proceed = () => {
-      if (syncing) { proceeded = true; return; }
-      this.#settled(() => (known === null ? this.#navigate(hash) : this.#travel(pos, true)));
-    };
+    const proceed = () => { if (syncing) { proceeded = true; return; } this.#settled(() => (known === null ? this.#navigate(hash) : this.#travel(pos, true))); };
     try { ok = this.#allowed(next, proceed); } finally { syncing = false; }
     if (ok || proceeded) {
       if (known === null) this.#stamp(pos);
@@ -180,8 +162,6 @@ class Router {
     this.#travelling = { pos, on, timer, then };
     history.go(pos - this.#pos);
   }
-
-  #arrived() { if (this.#travelling) clearTimeout(this.#travelling.timer); this.#travelling = null; }
 }
 
 export const router = new Router();

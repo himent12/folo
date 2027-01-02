@@ -26,3 +26,16 @@ export function rampFlip({ color, mode }: Pick<BuiltinTheme, 'color' | 'mode'>):
   }
   return (lo + hi) / 2;
 }
+
+/** Row-share thresholds for the stepped confusion-matrix floor (<1%, 1–5%, 5–10%) before the linear ramp from 10%. */
+export const FLOOR = [0.01, 0.05, 0.1] as const;
+const RAMP = { dark: { steps: [0.2, 0.3, 0.4], from: 0.48, end: 0.94 }, light: { steps: [0.12, 0.2, 0.28], from: 0.36, end: 0.94 } } as const;
+/** Ink share mixed into the panel for row share `v`; 0 for empty cells. */
+export function rampShare(v: number, theme: 'dark' | 'light'): number {
+  if (!(v > 0)) return 0;
+  const r = RAMP[theme];
+  for (let i = 0; i < 3; i++) if (v < FLOOR[i]!) return r.steps[i]!;
+  return r.from + ((Math.min(1, v) - FLOOR[2]) / (1 - FLOOR[2])) * (r.end - r.from);
+}
+/** Whole percentage text for a row share ("<1" below 0.5%, "" for 0; callers append "%"). */
+export const sharePct = (v: number): string => (!(v > 0) ? '' : v < 0.005 ? '<1' : String(Math.max(1, Math.round(v * 100))));

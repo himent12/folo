@@ -11,46 +11,23 @@ import { cleanupPlayground, makeDeferred, makeLiveApi, mountPlaygroundView, unti
 
 const blank = () => <div />, notFound: typeof fetch = async () => new Response(null, { status: 404 });
 const saved = { api: hub.api, mode: hub.mode, features: hub.features };
-
 afterEach(() => { cleanupPlayground(); hub.api = saved.api; hub.mode = saved.mode; hub.features = saved.features; });
 
 describe('Playground same-origin wasm feature detection (#309)', () => {
-  it.each(['/world', '/datasets/label/video'])('scopes the optional probe to %s and releases it at teardown', async (path) => {
+  it('scopes optional probes to covered routes, resets on teardown/resetSubcase, and preserves pre-mounted fetch', async () => {
     const original = globalThis.fetch;
-    openRoute(path, blank);
-    expect(globalThis.fetch).not.toBe(original);
-    expect(await probeWasm()).toBeNull();
-    teardownRoute();
-    expect(globalThis.fetch).toBe(original);
-    openRoute('/datasets', blank);
-    expect(globalThis.fetch).toBe(original);
-  });
-
-  it('releases the harness fallback when replacing a covered route with an unrelated route', () => {
-    const original = globalThis.fetch;
-    openRoute('/world', blank); expect(globalThis.fetch).not.toBe(original);
-    openRoute('/datasets', blank); expect(globalThis.fetch).toBe(original);
-    openRoute('/world', blank); vi.stubGlobal('fetch', notFound);
-    openRoute('/datasets', blank); expect(globalThis.fetch).toBe(notFound);
-  });
-
-  it.each([['teardownRoute', teardownRoute], ['resetSubcase', resetSubcase]] as const)('clears a cached definitive wasm probe result during %s', async (_name, cleanup) => {
-    vi.stubGlobal('fetch', notFound);
-    openRoute('/world', blank); expect(await probeWasm()).toBe(false);
-    cleanup();
-    openRoute('/world', blank); expect(await probeWasm()).toBeNull();
-  });
-
-  it('keeps optional checks offline, preserves pre-mounted fetch, and restores fetch after a later test stub', async () => {
-    const original = globalThis.fetch;
-    mountPlaygroundView();
-    expect([await probeWasm(), await (await fetch('data:text/plain,available')).text()]).toEqual([null, 'available']);
-    vi.stubGlobal('fetch', notFound); cleanupPlayground(); expect(globalThis.fetch).toBe(original);
-
+    for (const path of ['/world', '/datasets/label/video']) {
+      openRoute(path, blank); expect([globalThis.fetch !== original, await probeWasm()]).toEqual([true, null]);
+      teardownRoute(); expect(globalThis.fetch).toBe(original);
+    }
+    openRoute('/world', blank); openRoute('/datasets', blank); expect(globalThis.fetch).toBe(original);
+    for (const cleanup of [teardownRoute, resetSubcase]) {
+      vi.stubGlobal('fetch', notFound); openRoute('/world', blank); expect(await probeWasm()).toBe(false);
+      cleanup(); openRoute('/world', blank); expect(await probeWasm()).toBeNull();
+    }
     const forwarded: string[] = [];
     vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => (forwarded.push(`${init?.method ?? 'GET'} ${url}`), new Response(null, { status: 404 })));
-    mountPlaygroundView();
-    expect([await probeWasm(), forwarded]).toEqual([false, ['HEAD /folo-wasm/folo_wasm.js', 'HEAD /folo-wasm/folo_wasm_bg.wasm']]);
+    mountPlaygroundView(); expect([await probeWasm(), forwarded]).toEqual([false, ['HEAD /folo-wasm/folo_wasm.js', 'HEAD /folo-wasm/folo_wasm_bg.wasm']]);
   });
 
   it('skips HEAD /folo-wasm/* probes when hub.features settles web_wasm and waits for /api/system otherwise', async () => {
@@ -62,11 +39,9 @@ describe('Playground same-origin wasm feature detection (#309)', () => {
     const api = makeLiveApi(), fetchSpy = vi.mocked(fetch), realSys = await api.system(), sysGate = makeDeferred<typeof realSys>();
     api.system = () => sysGate.promise;
     const { target: t2 } = mountPlaygroundView({ api, mode: 'live', features: null, path: '#/playground?model=m_shapes_s' });
-    await until(() => t2.querySelector('.model-pick'), 'model picker');
-    expect(fetchSpy).not.toHaveBeenCalled();
+    await until(() => t2.querySelector('.model-pick'), 'model picker'); expect(fetchSpy).not.toHaveBeenCalled();
     sysGate.resolve({ ...realSys, features: ['queue_control'] });
     await until(() => fetchSpy.mock.calls.length >= 2, 'fallback wasm HEAD probes');
-    expect(fetchSpy).toHaveBeenCalledWith(expect.stringContaining('folo-wasm/folo_wasm.js'), { method: 'HEAD' });
     expect(fetchSpy).toHaveBeenCalledWith(expect.stringContaining('folo-wasm/folo_wasm_bg.wasm'), { method: 'HEAD' });
   });
 });

@@ -29,11 +29,10 @@ import BatchFilmstrip from './playground/BatchFilmstrip';
 import CompareStage, { CompareSummaryPanel } from './playground/CompareStage';
 import { usePlaygroundExport } from './playground/export';
 import ImagePanel, { DatasetPicker } from './playground/ImagePanel';
-import InferenceOptions, { useInferenceOptions } from './playground/InferenceOptions';
+import InferenceOptions, { useInferenceOptions, usePresetProfiler } from './playground/InferenceOptions';
 import { PLAYGROUND_ACCEPT, useMediaSession, VIDEO_ACCEPT } from './playground/media';
 import MediaBar, { LiveMediaCanvas } from './playground/MediaBar';
 import { hasPerClassConf, mapPerClassConfToClasses, normalizePerClassConf, type PerClassConfMap } from './playground/perClassConf';
-import PerClassThresholds from './playground/PerClassThresholds';
 import {
   areDefaultThresholds, classCounts, detectionIndex, holdNoticeFocus, predictionJson, sampleImages,
   smallerModelOf, sourceDims, sourceFullName, sourceShortName, useLocalWeights, useModelCatalog,
@@ -41,16 +40,14 @@ import {
   visibleRows, whereLabel,
 } from './playground/playgroundState';
 import { DEFAULTS, filterIouFor, playgroundEffective, useSinglePredict, type Det, type RunOn } from './playground/predict';
-import { usePresetProfiler } from './playground/PresetProfile';
-import Rail, { DisplayToggles, ModelPickers, MoreBody, PhoneDetails, RailThresholds, SecondarySliders, SidePanels } from './playground/Rail';
-import ResultsPanel, { ClassList } from './playground/ResultsPanel';
+import Rail, { DisplayToggles, ModelPickers, MoreBody, PerClassThresholds, PhoneDetails, RailThresholds, SecondarySliders, SidePanels } from './playground/Rail';
+import ResultsPanel, { ClassList, PlaygroundTiming } from './playground/ResultsPanel';
 import { keepSession, playgroundPath } from './playground/session';
-import { PlaygroundTiming } from './playground/TimingBar';
 import { useBatchSession } from './playground/useBatchSession';
 import { createCompareController, formatCompareTimingMeta, formatSignedDelta } from './playground/useCompare';
 import { useTracking, type TrackingController } from './playground/tracking';
 import { labelUnavailable } from './label/Dialogs';
-import { setPendingVideoHandoff } from './video/handoffStore';
+import { setPendingVideoHandoff } from './video/helpers';
 import { videoFeatureState } from './video/helpers';
 import { usePhone } from './routeUi';
 

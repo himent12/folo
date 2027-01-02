@@ -6,8 +6,7 @@
 
 import { overviewScenes, runCompareScenes, runNewScenes, runScenes } from './scenes/training.mjs';
 import { benchScenes, datasetScenes, labelScenes, modelScenes } from './scenes/catalog.mjs';
-import { playgroundScenes, settingsScenes, shellScenes, stateScenes } from './scenes/app.mjs';
-import { worldScenes } from './scenes/world.mjs';
+import { playgroundScenes, settingsScenes, shellScenes, stateScenes, worldScenes } from './scenes/app.mjs';
 
 /** @type {Scene[]} */
 export const scenes = [...overviewScenes, ...datasetScenes, ...runScenes, ...runNewScenes, ...runCompareScenes, ...modelScenes, ...playgroundScenes, ...worldScenes, ...settingsScenes, ...labelScenes, ...benchScenes, ...shellScenes, ...stateScenes];

@@ -29,8 +29,7 @@ import Spinner from '$lib/ui/Spinner';
 import { tooltip } from '$lib/ui/tooltip';
 import { copyWithToast } from '../routeUi';
 import { accumulationText } from '../run/runModel';
-import { nameHint, runName, type FormErrors, type Jump } from './draft';
-import { aheadLine, roughBytes, type ReviewRow } from './estimate';
+import { aheadLine, nameHint, roughBytes, runName, type FormErrors, type Jump, type ReviewRow } from './draft';
 import { START_KEYS, type RunNewState } from './state';
 
 interface WhyLineProps { id: string; cls?: string; why: { text: string; key: Jump; more?: number } | null; jump: (key: Jump) => void; }

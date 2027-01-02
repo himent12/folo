@@ -22,14 +22,12 @@ import {
   saveRouteState, sel, setViewportWidth, stubClipboard, submitForm, teardownRoute, textOf, typeIn, until,
 } from '../routeTestHarness.testing';
 import {
-  canonicalDevice, clipName, DEFAULT_AUGMENT, DRAFT_DEBOUNCE_MS, DRAFT_KEY, errorCount, FIELD, firstError, formErrors,
-  isDraft, jumpTarget, missingDevice, nameHint, nameLength, noValNote, parseInitialQuery, parseQueryInt, readDraft,
-  runName, saveDraft, uniqueName, useDraftPersistence, type Draft, type FormErrors, type Jump,
+  aheadLine, aheadOf, AMP_SPEEDUP, archesForFamily, autoCloseMosaic, canonicalDevice, clipName, DEFAULT_AUGMENT,
+  defaultImgsz, DRAFT_DEBOUNCE_MS, DRAFT_KEY, errorCount, estimate, estimateKey, FIELD, firstError, formErrors, isDraft,
+  jumpTarget, missingDevice, nameHint, nameLength, noValNote, parseInitialQuery, parseQueryInt, readDraft, reviewRows,
+  runName, saveDraft, shortRun, startedToast, startHintOf, uniqueName, useDraftPersistence, warmup, warmupIters,
+  withServerCliName, type Draft, type FormErrors, type Jump,
 } from './draft';
-import {
-  aheadLine, aheadOf, AMP_SPEEDUP, archesForFamily, autoCloseMosaic, defaultImgsz, estimate, estimateKey, reviewRows,
-  shortRun, startedToast, startHintOf, warmup, warmupIters, withServerCliName,
-} from './estimate';
 import ModelSection, { DatasetSection } from './ModelSection';
 import { runNewState, CloudPick } from './state';
 import { CliCommand, EstimateFigures, WhyLine } from './SummaryRail';
@@ -249,19 +247,28 @@ describe('New run form bindings, validation, and Summary sheet', () => {
     expect([sel('select#dataset-pick', t2).value, (await start(a2, t2)).dataset_id]).toEqual([back.value, back.value]);
     resetSubcase();
 
-    setViewportWidth(390); const { api: a3, target: t3 } = await open();
-    expect(checked(t3, 'arch-pick')).toBe('S');
+    setViewportWidth(390); const { api: a3, target: t3 } = await open(), compare = q<HTMLDetailsElement>('details.a-compare', t3)!;
+    expect([checked(t3, 'arch-pick'), compare.open]).toEqual(['S', false]);
     pressKey(q('#arch-pick', t3)!, 'ArrowRight');
     expect([checked(t3, 'arch-pick'), inp('input[name="arch"]:checked', t3).value]).toEqual(['M', 'folo-m']);
-    pressKey(q('#arch-pick', t3)!, 'Home');
+    compare.open = true; compare.dispatchEvent(new Event('toggle')); flush(); expect([q('#arch-pick', t3), q('.a-sel', t3)]).toEqual([null, null]);
+    click(qa<HTMLInputElement>('input[name="arch"]', compare)[0]!); compare.open = false; compare.dispatchEvent(new Event('toggle')); flush();
     expect([checked(t3, 'arch-pick'), rowVal(t3, 'Model'), (await start(a3, t3)).arch]).toEqual(['N', 'folo-n', 'folo-n']);
   });
 
   it('auto-derives uniform dataset imgsz, keeps manual imgsz across dataset switch, and sends Advanced settings + lr0/seed validation', async () => {
     const api = new MockApi('normal', 0), real = api.datasetImages.bind(api);
-    vi.spyOn(api, 'datasetImages').mockImplementation(async (id, qArgs) => { const r = await real(id, qArgs); return { ...r, images: r.images.map((i) => ({ ...i, width: 320, height: 320 })) }; });
+    vi.spyOn(api, 'datasetImages').mockImplementation(async (id, qArgs) => {
+      if (id !== 'ds_shapes') throw new Error('listing failed');
+      const r = await real(id, qArgs); return { ...r, images: r.images.map((i) => ({ ...i, width: 320, height: 320 })) };
+    });
     const { target } = await open('?dataset=ds_shapes', api, 'none');
     await until(() => checked(target, 'imgsz') === '320', 'the dataset’s own size');
+    expect(q('#imgsz', target)!.closest('.field')!.textContent).toContain('images are all 320 px');
+    click(inp('input[name="dataset"]:not([value="ds_shapes"])', target));
+    await until(() => checked(target, 'imgsz') === '640', 'back to 640');
+    click(inp('input[name="dataset"][value="ds_shapes"]', target));
+    await until(() => checked(target, 'imgsz') === '320', '320 again');
     pressKey(q('#batch', target)!, 'ArrowLeft');
     expect([checked(target, 'batch'), rowVal(target, 'Batch')]).toEqual(['8', '8']);
     click(qa<HTMLElement>('#imgsz [role="radio"]', target).find((b) => textOf(b) === '480')!);

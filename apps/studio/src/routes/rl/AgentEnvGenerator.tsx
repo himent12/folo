@@ -21,8 +21,7 @@ import { AgentChoice } from '../label/agentChoice';
 import AgentFields from '../label/AgentFields';
 import { modelLabel, usageFacts } from '../label/words';
 import Callout from '../run/Callout';
-import { SubmitAction, formRequest } from './Controls';
-import { quickPromptsFor, type DifficultySpread } from './state';
+import { quickPromptsFor, SubmitAction, formRequest, type DifficultySpread } from './Controls';
 
 const COUNT_PRESETS = ['2', '4', '6', '8'].map((value) => ({ value, label: value }));
 const SPREAD_OPTIONS: { value: DifficultySpread; label: string }[] = [

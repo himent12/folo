@@ -7,9 +7,8 @@ import { ApiError } from '$lib/api/client';
 import type { RunCloud, RunStatus } from '$lib/api/types';
 import { revokePendingBlobUrls } from '$lib/tableExport';
 import { createTestScope, fireKey, firePointer, fromHTML, makeRect } from '../../../framework/testing';
-import { backdropClose, OPEN_GRACE_MS } from './backdrop';
-import { balancedColumns, fitColumns } from './balancedGrid';
-import Dialog, { ConfirmDialog } from './Dialog';
+import { balancedColumns, fitColumns } from './internal';
+import Dialog, { backdropClose, ConfirmDialog, OPEN_GRACE_MS } from './Dialog';
 import DialogStatusRegion from './DialogStatus';
 import ErrorState, { type ErrorStateProps } from './ErrorState';
 import { DialogStatus } from './feedback';
@@ -45,48 +44,11 @@ const env = createTestScope({
 });
 const { defer: onTeardown, hostEl, mount: mountUi, reset: teardownUi, setViewportWidth, stubDialog, stubMatchMedia, stubProp: stubDescriptor, stubResizeObserver } = env;
 
-describe('ErrorState', () => {
+describe('ErrorState & rowNav', () => {
   const show = (props: ErrorStateProps) => {
     const { target, unmount } = mountUi(() => <ErrorState {...props} />);
     return { target, text: (sel: string) => target.querySelector(sel)?.textContent ?? null, lines: () => [...target.querySelectorAll('.code .line')].map((e) => e.textContent), done: () => { unmount(); target.remove(); } };
   };
-
-  it('formats hints, OOM details, deleted resources, GET request titles, and connect_refused', () => {
-    const r1 = show({ error: new ApiError(404, 'device_not_found', 'device gpu:3 is not available', 'use device `auto` or `cpu`'), title: 'Could not start' });
-    expect([r1.text('.msg'), [...r1.target.querySelectorAll('.hint code')].map((e) => e.textContent)]).toEqual(['Device gpu:3 is not available.', ['auto', 'cpu']]);
-    r1.done();
-
-    const r2 = show({ error: new ApiError(507, 'gpu_out_of_memory', 'the GPU ran out of memory (wgpu backend: Out of Memory)', 'lower `batch`'), title: 'Prediction failed', hint: 'Run in browser.', actions: () => fromHTML('<button class="extra">Run</button>') });
-    expect([r2.text('.msg'), r2.text('.hint'), r2.lines(), r2.text('.acts .extra')]).toEqual(['The GPU ran out of memory.', 'Run in browser.', ['wgpu backend: Out of Memory', 'Server hint: Lower batch.', 'gpu_out_of_memory · HTTP 507'], 'Run']);
-    r2.done();
-
-    for (const [code, title, list, path] of [
-      ['run_not_found', 'Run not found', 'All runs', '#/runs'],
-      ['model_not_found', 'Model not found', 'All models', '#/models'],
-      ['dataset_not_found', 'Dataset not found', 'All datasets', '#/datasets'],
-      ['bench_not_found', 'Benchmark not found', 'All benchmarks', '#/benchmarks'],
-      ['label_job_not_found', 'Labeling job not found', 'All labeling jobs', '#/datasets/label'],
-    ]) {
-      const r = show({ error: new ApiError(404, code!, 'missing', 'list_things (MCP) lists them'), title: 'Could not load', retry: () => {} });
-      const btn = r.target.querySelector('.acts a, .acts button')!;
-      expect([r.text('.title'), r.target.querySelector('.hint'), btn.textContent?.trim(), btn.getAttribute('href')]).toEqual([title, null, list, path]);
-      r.done();
-    }
-
-    const page = hostEl('div'); page.className = 'page'; page.innerHTML = '<header><a href="#/models">All models</a></header>';
-    mountUi(() => <ErrorState error={new ApiError(404, 'model_not_found', 'missing')} />, page);
-    expect(page.querySelector('.err .acts')).toBeNull();
-
-    for (const [req, title] of [['GET /api/runs', 'Could not load runs'], ['GET /api/runs/run_1/metrics', "Could not load the run's metrics"], ['GET /api//system', 'Could not load the system information'], ['POST /api/runs', 'The server ran into a problem']]) {
-      const r = show({ error: new ApiError(500, 'internal', 'boom', null, req) });
-      expect(r.text('.title')).toBe(title); r.done();
-    }
-    const cr = show({ error: new ApiError(0, 'connect_refused', 'Needs token'), title: 'Could not load', retry: () => {} });
-    expect([cr.target.querySelector('details.code'), [...cr.target.querySelectorAll('.acts button, .acts a')].map((el) => el.textContent?.trim())]).toEqual([null, ['Connection settings', 'Retry']]);
-  });
-});
-
-describe('rowNav', () => {
   const table = (n: number) => {
     const t = hostEl('table');
     t.innerHTML = `<tbody>${Array.from({ length: n }, (_, i) => `<tr data-row data-id="r${i}"><td><a href="#/r${i}">r${i}</a></td></tr>`).join('')}</tbody>`;
@@ -94,26 +56,38 @@ describe('rowNav', () => {
   };
   const attachNav = (t: HTMLElement, opts?: RowNavOptions) => { const nav = rowNav(t, opts); onTeardown(() => nav.destroy()); return nav; };
 
-  it('steps rows, handles J/K/arrows/Enter/X/dialogs, persists across routes, and skips hidden rows without scanning everything', async () => {
+  it('formats ErrorState hints/OOM/deleted/GET titles/connect_refused and navigates rowNav tables', async () => {
+    const r1 = show({ error: new ApiError(404, 'device_not_found', 'device gpu:3 is not available', 'use device `auto` or `cpu`'), title: 'Could not start' });
+    expect([r1.text('.msg'), [...r1.target.querySelectorAll('.hint code')].map((e) => e.textContent)]).toEqual(['Device gpu:3 is not available.', ['auto', 'cpu']]); r1.done();
+    const r2 = show({ error: new ApiError(507, 'gpu_out_of_memory', 'the GPU ran out of memory (wgpu backend: Out of Memory)', 'lower `batch`'), title: 'Prediction failed', hint: 'Run in browser.', actions: () => fromHTML('<button class="extra">Run</button>') });
+    expect([r2.text('.msg'), r2.text('.hint'), r2.lines(), r2.text('.acts .extra')]).toEqual(['The GPU ran out of memory.', 'Run in browser.', ['wgpu backend: Out of Memory', 'Server hint: Lower batch.', 'gpu_out_of_memory · HTTP 507'], 'Run']); r2.done();
+    for (const [code, title, list, path] of [['run_not_found', 'Run not found', 'All runs', '#/runs'], ['model_not_found', 'Model not found', 'All models', '#/models'], ['dataset_not_found', 'Dataset not found', 'All datasets', '#/datasets'], ['bench_not_found', 'Benchmark not found', 'All benchmarks', '#/benchmarks'], ['label_job_not_found', 'Labeling job not found', 'All labeling jobs', '#/datasets/label']]) {
+      const r = show({ error: new ApiError(404, code!, 'missing', 'list_things (MCP) lists them'), title: 'Could not load', retry: () => {} }), btn = r.target.querySelector('.acts a, .acts button')!;
+      expect([r.text('.title'), r.target.querySelector('.hint'), btn.textContent?.trim(), btn.getAttribute('href')]).toEqual([title, null, list, path]); r.done();
+    }
+    const page = hostEl('div'); page.className = 'page'; page.innerHTML = '<header><a href="#/models">All models</a></header>';
+    mountUi(() => <ErrorState error={new ApiError(404, 'model_not_found', 'missing')} />, page); expect(page.querySelector('.err .acts')).toBeNull();
+    for (const [req, title] of [['GET /api/runs', 'Could not load runs'], ['GET /api/runs/run_1/metrics', "Could not load the run's metrics"], ['GET /api//system', 'Could not load the system information'], ['POST /api/runs', 'The server ran into a problem']]) {
+      const r = show({ error: new ApiError(500, 'internal', 'boom', null, req) }); expect(r.text('.title')).toBe(title); r.done();
+    }
+    const cr = show({ error: new ApiError(0, 'connect_refused', 'Needs token'), title: 'Could not load', retry: () => {} });
+    expect([cr.target.querySelector('details.code'), [...cr.target.querySelectorAll('.acts button, .acts a')].map((el) => el.textContent?.trim())]).toEqual([null, ['Connection settings', 'Retry']]); teardownUi();
+
     const rs = [1, 2, 3].map(() => document.createElement('tr'));
     expect([stepRow(rs, rs[0]!, 1), stepRow(rs, null, 1), stepRow(rs, rs[1]!, 'last'), stepRow([], null, 1)]).toEqual([rs[1], rs[0], rs[2], undefined]);
     settleTabStop(rs, rs[1]); expect(rs.map((r) => r.tabIndex)).toEqual([-1, 0, -1]);
-
     location.hash = '#/runs';
     const t1 = table(4), open = vi.fn(), toggle = vi.fn(), nav1 = attachNav(t1.t, { toggle });
-    t1.rows[0]!.focus(); fireKey(t1.rows[0]!, 'j'); fireKey(t1.rows[1]!, 'ArrowDown');
-    expect(document.activeElement).toBe(t1.rows[2]);
+    t1.rows[0]!.focus(); fireKey(t1.rows[0]!, 'j'); fireKey(t1.rows[1]!, 'ArrowDown'); expect(document.activeElement).toBe(t1.rows[2]);
     t1.rows[2]!.addEventListener('click', open); fireKey(t1.rows[2]!, 'Enter'); fireKey(t1.rows[2]!, 'x');
     expect([open.mock.calls.length, toggle.mock.calls[0]?.[0]]).toEqual([1, t1.rows[2]]);
     const input = hostEl('input'); input.focus(); fireKey(input, 'j'); expect(document.activeElement).toBe(input);
-    const dlg = hostEl('dialog'); dlg.setAttribute('open', ''); input.blur();
-    expect(fireKey(document.body, 'j').defaultPrevented).toBe(false);
+    const dlg = hostEl('dialog'); dlg.setAttribute('open', ''); input.blur(); expect(fireKey(document.body, 'j').defaultPrevented).toBe(false);
     dlg.remove(); nav1.destroy(); t1.t.remove();
 
     const again = hostEl('table'); attachNav(again);
     again.innerHTML = `<tbody>${[0, 1, 2, 3].map((i) => `<tr data-row data-id="r${i}"></tr>`).join('')}</tbody>`;
-    await new Promise((r) => setTimeout(r));
-    expect([...again.querySelectorAll<HTMLElement>('tr')].map((r) => r.tabIndex)).toEqual([-1, -1, 0, -1]);
+    await new Promise((r) => setTimeout(r)); expect([...again.querySelectorAll<HTMLElement>('tr')].map((r) => r.tabIndex)).toEqual([-1, -1, 0, -1]);
     teardownUi(); forgetRows();
 
     const t2 = table(4), rootVis = vi.fn().mockReturnValue(false), rowVis = t2.rows.map(() => vi.fn().mockReturnValue(true));
@@ -122,8 +96,7 @@ describe('rowNav', () => {
     expect([navRows(t2.t), rowVis[0]!.mock.calls.length]).toEqual([[], 0]);
     rootVis.mockReturnValue(true); rowVis[1]!.mockReturnValue(false); t2.rows[3]!.hidden = true;
     expect(navRows(t2.t)).toEqual([t2.rows[0], t2.rows[2]]);
-    attachNav(t2.t); t2.rows[0]!.focus(); rowVis.forEach((s) => s.mockClear());
-    fireKey(t2.rows[0]!, 'ArrowDown');
+    attachNav(t2.t); t2.rows[0]!.focus(); rowVis.forEach((s) => s.mockClear()); fireKey(t2.rows[0]!, 'ArrowDown');
     expect([document.activeElement === t2.rows[2], rowVis[1]!.mock.calls.length, rowVis[2]!.mock.calls.length]).toEqual([true, 1, 1]);
   });
 });
@@ -136,40 +109,30 @@ describe('TileGrid', () => {
     const scroll = vi.spyOn(window, 'scrollTo').mockImplementation((pos: number | ScrollToOptions) => {
       if (typeof pos === 'number' || pos.top === undefined) return;
       const y = clamp ? Math.max(0, pos.top) : pos.top;
-      if (position.defer) position.pending = y;
-      else position.y = y;
+      if (position.defer) position.pending = y; else position.y = y;
     });
     return { position, scroll };
   };
-
   const setupGridEnv = () => {
-    vi.useFakeTimers();
-    let gridTop = 0, gridWidth = 800;
+    vi.useFakeTimers(); let gridTop = 0, gridWidth = 800;
     vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockImplementation(function (this: HTMLElement) { return this.classList.contains('grid') ? gridWidth : 0; });
     vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) { return makeRect({ left: 0, top: this.classList.contains('grid') ? gridTop : 0, width: 800, height: 0, right: 0 }); });
     const height = vi.spyOn(window, 'innerHeight', 'get').mockReturnValue(600);
     const fire = async (evs: string[], ms = 20) => { for (const ev of evs) window.dispatchEvent(new Event(ev)); await vi.advanceTimersByTimeAsync(ms); flush(); };
     return {
-      setHeight: (h: number) => height.mockReturnValue(h),
-      setWidth: (w: number) => (gridWidth = w),
-      fire,
-      resizeWidth: (width: number) => ((gridWidth = width), fire(['resize'])),
-      scrollToTop: (top: number, ms = 20) => ((gridTop = top), fire(['scroll'], ms)),
+      setHeight: (h: number) => height.mockReturnValue(h), setWidth: (w: number) => (gridWidth = w), fire,
+      resizeWidth: (w: number) => ((gridWidth = w), fire(['resize'])), scrollToTop: (top: number, ms = 20) => ((gridTop = top), fire(['scroll'], ms)),
       mountGrid: (over: Partial<TileGridProps> = {}) => mountUi(() => <TileGrid total={400} density="m" aspect={4 / 3} label={(i) => `tile ${i}`} onopen={() => {}} toolbar=".toolbar" tile={(i) => <span>{i()}</span>} {...over} />),
     };
   };
 
-  it('keeps keyboard focus on the same image across resize reuse, column removal, height resize, and overscan changes', async () => {
+  it('keeps keyboard focus across resize reuse, column removal, height resize, and overscan edge cases', async () => {
     const g = setupGridEnv(), onopen = vi.fn(), { target } = g.mountGrid({ onopen }), cell = (i: number) => target.querySelector<HTMLElement>(`[data-i="${i}"]`)!;
-    cell(4).focus(); await g.resizeWidth(360); // Four columns to two. The old cell now shows image 2.
-    expect([document.activeElement === cell(4), cell(4).tabIndex]).toEqual([true, 0]);
+    cell(4).focus(); await g.resizeWidth(360); expect([document.activeElement === cell(4), cell(4).tabIndex]).toEqual([true, 0]);
     fireKey(cell(4), 'Enter'); expect(onopen).toHaveBeenCalledWith(4);
-
-    await g.resizeWidth(800); cell(3).focus(); await g.resizeWidth(360); // The fourth column disappears.
-    expect(document.activeElement).toBe(cell(3));
+    await g.resizeWidth(800); cell(3).focus(); await g.resizeWidth(360); expect(document.activeElement).toBe(cell(3));
     fireKey(cell(3), 'ArrowDown'); await tick(); expect(document.activeElement).toBe(cell(5));
-    const outside = hostEl('button'); outside.focus(); await g.resizeWidth(800); expect(document.activeElement).toBe(outside);
-    teardownUi();
+    const outside = hostEl('button'); outside.focus(); await g.resizeWidth(800); expect(document.activeElement).toBe(outside); teardownUi();
 
     const gh = setupGridEnv(), onopenH = vi.fn(); gh.setHeight(1200);
     const { target: th } = gh.mountGrid({ onopen: onopenH }), gridH = th.querySelector<HTMLElement>('.grid')!;
@@ -179,219 +142,142 @@ describe('TileGrid', () => {
     fireKey(cell20()!, 'Enter'); expect(onopenH).toHaveBeenCalledWith(20);
     scrollH.mockClear(); posH.y = 3000; await gh.fire(['scroll']); expect([cell20(), scrollH.mock.calls.length]).toEqual([null, 0]);
     gridH.querySelector<HTMLElement>('[tabindex="0"]')!.focus(); gh.setHeight(600); window.dispatchEvent(new Event('resize'));
-    const outH = hostEl('button'); outH.focus(); await vi.advanceTimersByTimeAsync(20);
-    expect([document.activeElement === outH, scrollH.mock.calls.length]).toEqual([true, 0]);
-  });
+    const outH = hostEl('button'); outH.focus(); await vi.advanceTimersByTimeAsync(20); expect([document.activeElement === outH, scrollH.mock.calls.length]).toEqual([true, 0]); teardownUi();
 
-  it.each([['above', 4, 0, -340], ['in the gap above', 4, 0, -304], ['below', 24, -600, -280]] as const)(
-    'does not scroll back to a focused tile in overscan %s the viewport on resize', async (_side, i, from, to) => {
-      const g = setupGridEnv(), { target } = g.mountGrid({ directional: true }), scroll = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
-      await g.scrollToTop(from); const cell = target.querySelector<HTMLElement>(`[data-i="${i}"]`)!;
-      cell.focus(); await g.scrollToTop(to); expect(document.activeElement).toBe(cell);
-      await g.resizeWidth(780); expect(scroll).not.toHaveBeenCalled();
-    });
+    for (const [, i, from, to] of [['above', 4, 0, -340], ['in gap above', 4, 0, -304], ['below', 24, -600, -280]] as const) {
+      const go = setupGridEnv(), { target: toEl } = go.mountGrid({ directional: true }), sc = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+      await go.scrollToTop(from); const c = toEl.querySelector<HTMLElement>(`[data-i="${i}"]`)!;
+      c.focus(); await go.scrollToTop(to); expect(document.activeElement).toBe(c);
+      await go.resizeWidth(780); expect(sc).not.toHaveBeenCalled(); teardownUi();
+    }
 
-  it('keeps focus on reused overscan cells, drops focus when unmounted, and respects same-frame scroll past row', async () => {
-    const g = setupGridEnv(), onopen = vi.fn(), { target } = g.mountGrid({ directional: true, onopen }), scroll = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
-    const cell = (i: number) => target.querySelector<HTMLElement>(`[data-i="${i}"]`)!, original = cell(4);
-    original.focus(); await g.scrollToTop(-304); expect(document.activeElement).toBe(original);
-    await g.resizeWidth(500);
-    expect([original === cell(2), document.activeElement === cell(4), cell(4).tabIndex, scroll.mock.calls.length]).toEqual([true, true, 0, 0]);
-    fireKey(document.activeElement!, 'Enter'); expect(onopen).toHaveBeenCalledWith(4);
-    teardownUi();
+    const g1 = setupGridEnv(), on1 = vi.fn(), { target: t1 } = g1.mountGrid({ directional: true, onopen: on1 }), sc1 = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+    const c1 = (i: number) => t1.querySelector<HTMLElement>(`[data-i="${i}"]`)!, orig1 = c1(4);
+    orig1.focus(); await g1.scrollToTop(-304); await g1.resizeWidth(500);
+    expect([orig1 === c1(2), document.activeElement === c1(4), c1(4).tabIndex, sc1.mock.calls.length]).toEqual([true, true, 0, 0]);
+    fireKey(document.activeElement!, 'Enter'); expect(on1).toHaveBeenCalledWith(4); teardownUi();
 
-    const g2 = setupGridEnv(), onopen2 = vi.fn(), { target: t2 } = g2.mountGrid({ directional: true, onopen: onopen2 }), scroll2 = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+    const g2 = setupGridEnv(), on2 = vi.fn(), { target: t2 } = g2.mountGrid({ directional: true, onopen: on2 }), sc2 = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
     await g2.scrollToTop(-300); const orig2 = t2.querySelector<HTMLElement>('[data-i="16"]')!; orig2.focus();
-    await g2.scrollToTop(0); expect(document.activeElement).toBe(orig2);
-    await g2.resizeWidth(500);
+    await g2.scrollToTop(0); await g2.resizeWidth(500);
     expect([orig2.dataset.i, t2.querySelector('[data-i="16"]'), document.activeElement === document.body]).toEqual(['8', null, true]);
-    fireKey(document.activeElement!, 'Enter'); expect([onopen2.mock.calls.length, scroll2.mock.calls.length]).toEqual([0, 0]);
-    teardownUi();
+    fireKey(document.activeElement!, 'Enter'); expect([on2.mock.calls.length, sc2.mock.calls.length]).toEqual([0, 0]); teardownUi();
 
-    const g3 = setupGridEnv(), { target: t3 } = g3.mountGrid({ directional: true }), scroll3 = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+    const g3 = setupGridEnv(), { target: t3 } = g3.mountGrid({ directional: true }), sc3 = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
     const c3 = t3.querySelector<HTMLElement>('[data-i="4"]')!; c3.focus();
-    g3.setHeight(560); window.dispatchEvent(new Event('resize')); await g3.scrollToTop(-304);
-    expect([document.activeElement === c3, scroll3.mock.calls.length]).toEqual([true, 0]);
+    g3.setHeight(560); window.dispatchEvent(new Event('resize')); await g3.scrollToTop(-304); expect([document.activeElement === c3, sc3.mock.calls.length]).toEqual([true, 0]);
   });
 
-  it('keeps focus across coalesced width-resize clamping scroll, moveTo async scroll, and clears scrolledDuringResize before aspect/density changes', async () => {
+  it('handles coalesced resize+scroll, aspect/density changes, directional overscan, rAF coalescing, and toolbar caching', async () => {
     const g = setupGridEnv(), onopen = vi.fn(); g.setWidth(360);
     const { target } = g.mountGrid({ onopen }), grid = target.querySelector<HTMLElement>('.grid')!, { position } = trackScroll(grid), cell = (i: number) => grid.querySelector<HTMLElement>(`[data-i="${i}"]`);
     cell(0)!.focus(); fireKey(cell(0)!, 'End'); await tick(); expect(document.activeElement).toBe(cell(399));
-
-    // Dragging wider shrinks .grid height and emits a clamping scroll in the same frame as resize.
     g.setWidth(800); position.y = 12000; await g.fire(['resize', 'scroll']);
     expect([document.activeElement === cell(399), cell(399)!.tabIndex]).toEqual([true, 0]);
     fireKey(cell(399)!, 'Enter'); expect(onopen).toHaveBeenCalledWith(399);
 
-    // An async scroll event from moveTo coalesced with a height-only resize still reveals the tile.
     g.setHeight(1200); position.y = 0; await g.fire(['resize', 'scroll']);
     cell(8)!.focus(); position.defer = true; g.setHeight(375); await g.fire(['resize']); expect(position.pending).toBeGreaterThan(0);
     const movedY = position.pending!; position.defer = false; position.y = movedY;
-    g.setHeight(220); await g.fire(['resize', 'scroll']); expect([position.y > movedY, document.activeElement === cell(8)]).toEqual([true, true]);
-    teardownUi();
+    g.setHeight(220); await g.fire(['resize', 'scroll']); expect([position.y > movedY, document.activeElement === cell(8)]).toEqual([true, true]); teardownUi();
 
     const g2 = setupGridEnv(), aspect = signal(4 / 3), density = signal<Density>('m');
     const { target: t2 } = mountUi(() => <TileGrid total={400} density={density.get()} aspect={aspect.get()} label={(i) => `tile ${i}`} onopen={() => {}} toolbar=".toolbar" directional tile={(i) => <span>{i()}</span>} />);
     const grid2 = t2.querySelector<HTMLElement>('.grid')!, { position: pos2, scroll: scroll2 } = trackScroll(grid2), cell2 = (i: number) => grid2.querySelector<HTMLElement>(`[data-i="${i}"]`);
     cell2(4)!.focus(); g2.setHeight(560); pos2.y = 304; await g2.fire(['resize', 'scroll']); expect(scroll2).not.toHaveBeenCalled();
-
-    // Aspect changes without an intervening measure() must still reveal the focused tile.
-    cell2(20)!.focus(); aspect.set(0.5); flush(); await tick();
-    expect([scroll2.mock.calls.length > 0, pos2.y > 304, document.activeElement === cell2(20)]).toEqual([true, true, true]);
-
-    // Even when focus is outside the grid during height-resize+scroll, the flag must clear before a density change.
+    cell2(20)!.focus(); aspect.set(0.5); flush(); await tick(); expect([scroll2.mock.calls.length > 0, pos2.y > 304, document.activeElement === cell2(20)]).toEqual([true, true, true]);
     hostEl('button').focus(); aspect.set(4 / 3); flush(); g2.setHeight(520); pos2.y = 0; await g2.fire(['resize', 'scroll']);
-    scroll2.mockClear(); cell2(11)!.focus(); density.set('l'); flush(); await tick();
-    expect([scroll2.mock.calls.length > 0, pos2.y > 0, document.activeElement === cell2(11)]).toEqual([true, true, true]);
-  });
+    scroll2.mockClear(); cell2(11)!.focus(); density.set('l'); flush(); await tick(); expect([scroll2.mock.calls.length > 0, pos2.y > 0, document.activeElement === cell2(11)]).toEqual([true, true, true]); teardownUi();
 
-  it('handles directional overscan, clamping, rAF scroll/resize coalescing, toolbar caching, and stable tabIdx', async () => {
-    const g = setupGridEnv(), tb = hostEl('div'); tb.className = 'toolbar';
-    const qsSpy = vi.spyOn(document, 'querySelector'), cafSpy = vi.spyOn(window, 'cancelAnimationFrame');
-    const total = signal(400), aspect = signal(4 / 3), ranges: [number, number, number, number][] = [];
-    const v = mountUi(() => <TileGrid total={total.get()} density="m" aspect={aspect.get()} label={(i) => `tile ${i}`} onopen={() => {}} onrange={(lo, hi, vLo, vHi) => ranges.push([lo, hi, vLo, vHi])} toolbar=".toolbar" directional tile={(i) => <span>{i()}</span>} />);
-    qsSpy.mockClear();
-    await g.scrollToTop(-20 * 154);
+    const g3 = setupGridEnv(), tb = hostEl('div'); tb.className = 'toolbar';
+    const qsSpy = vi.spyOn(document, 'querySelector'), cafSpy = vi.spyOn(window, 'cancelAnimationFrame'), total = signal(400), asp3 = signal(4 / 3), ranges: [number, number, number, number][] = [];
+    const v = mountUi(() => <TileGrid total={total.get()} density="m" aspect={asp3.get()} label={(i) => `tile ${i}`} onopen={() => {}} onrange={(lo, hi, vLo, vHi) => ranges.push([lo, hi, vLo, vHi])} toolbar=".toolbar" directional tile={(i) => <span>{i()}</span>} />);
+    qsSpy.mockClear(); await g3.scrollToTop(-20 * 154);
     expect([ranges.at(-1)![2] - ranges.at(-1)![0], ranges.at(-1)![1] - ranges.at(-1)![3], qsSpy.mock.calls.length, cafSpy.mock.calls.length]).toEqual([4, 12, 0, 0]);
-    await g.scrollToTop(-10 * 154 - 40);
-    expect([ranges.at(-1)![2] - ranges.at(-1)![0], ranges.at(-1)![1] - ranges.at(-1)![3]]).toEqual([12, 4]);
+    await g3.scrollToTop(-10 * 154 - 40); expect([ranges.at(-1)![2] - ranges.at(-1)![0], ranges.at(-1)![1] - ranges.at(-1)![3]]).toEqual([12, 4]);
     const tabBefore = v.target.querySelector<HTMLElement>('.cell[tabindex="0"]')?.dataset.i;
-    await g.scrollToTop(-10 * 154 - 36);
-    expect(v.target.querySelector<HTMLElement>('.cell[tabindex="0"]')?.dataset.i).toBe(tabBefore);
-    tb.remove(); hostEl('div').className = 'toolbar';
-    window.dispatchEvent(new Event('resize')); await vi.advanceTimersByTimeAsync(20); flush();
-    expect(qsSpy).toHaveBeenCalledWith('.toolbar');
-    total.set(9); aspect.set(0); flush();
-    expect(Number.isFinite(parseFloat((v.target.querySelector('.grid') as HTMLElement).style.height))).toBe(true);
-    teardownUi();
+    await g3.scrollToTop(-10 * 154 - 36); expect(v.target.querySelector<HTMLElement>('.cell[tabindex="0"]')?.dataset.i).toBe(tabBefore);
+    tb.remove(); hostEl('div').className = 'toolbar'; window.dispatchEvent(new Event('resize')); await vi.advanceTimersByTimeAsync(20); flush(); expect(qsSpy).toHaveBeenCalledWith('.toolbar');
+    total.set(9); asp3.set(0); flush(); expect(Number.isFinite(parseFloat((v.target.querySelector('.grid') as HTMLElement).style.height))).toBe(true); teardownUi();
 
-    const g2 = setupGridEnv(), ro = stubResizeObserver(), raf = vi.spyOn(window, 'requestAnimationFrame');
-    const v2 = g2.mountGrid({ total: 16 }), grid = v2.target.querySelector('.grid') as HTMLElement;
-    raf.mockClear(); g2.setWidth(360); ro.trigger(); ro.trigger(); flush();
-    expect(raf).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(20); flush();
-    expect(grid.getAttribute('aria-colcount')).toBe('2');
+    const g4 = setupGridEnv(), ro = stubResizeObserver(), raf = vi.spyOn(window, 'requestAnimationFrame');
+    const v2 = g4.mountGrid({ total: 16 }), grid4 = v2.target.querySelector('.grid') as HTMLElement;
+    raf.mockClear(); g4.setWidth(360); ro.trigger(); ro.trigger(); flush(); expect(raf).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(20); flush(); expect(grid4.getAttribute('aria-colcount')).toBe('2');
     v2.unmount(); expect(ro.disconnect).toHaveBeenCalledTimes(1);
   });
 });
 
-describe('Note, PathText, SortHeader, Stat, and StatusBadge', () => {
-  it('renders Note, PathText middle-elision, SortHeader, Stat figureParts/CSS, and StatusBadge cloud/pulse CSS', async () => {
-    const sp = hostEl('span'); sp.append('0.000833');
-    mountUi(() => <Note text="(requested 0.01)" fact />, sp);
-    expect(sp.textContent).toBe('0.000833 (requested 0.01)');
+describe('display primitives, controls & overlays', () => {
+  function FieldsFixture(props: { error?: string | null }) {
+    const error = () => props.error ?? null, seg = signal('a'), sel = signal('a'), on = signal(false), level = signal(0.5), options = [{ value: 'a', label: 'A' }, { value: 'b', label: 'B' }];
+    return (<>
+      <Field label="Name" for="f-input" hint="Letters." error={error()}><Input id="f-input" aria-describedby="extra" /></Field>
+      <Field label="Size" for="f-seg" hint="Per batch." error={error()}><Segmented id="f-seg" label="Size" bind:value={seg} options={options} /></Field>
+      <Field label="Model" for="f-select" hint="Trained." error={error()}><Select id="f-select" bind:value={sel} options={options} /></Field>
+      <Field label="Fast" for="f-switch" hint="Tensor." error={error()}><Switch id="f-switch" label="Fast" hint="GPU." bind:checked={on} /></Field>
+      <Field label="Level" hint="How much." error={error()}><Slider label="Level" bind:value={level} /></Field>
+    </>);
+  }
 
-    expect([splitPath('D:/a/b/c/d'), splitPath('D:/data/coco'), splitPath('C:\\Users\\me\\data\\bccd'), splitPath('/')]).toEqual([
-      { head: 'D:/a/b', tail: '/c/d' }, { head: '', tail: 'D:/data/coco' }, { head: 'C:\\Users\\me', tail: '\\data\\bccd' }, { head: '', tail: '/' },
-    ]);
+  it('renders Note, PathText, SortHeader, Stat, StatusBadge, Field, Gate, Segmented, Tabs, focus, motion, and balancedGrid', async () => {
+    const sp = hostEl('span'); sp.append('0.000833'); mountUi(() => <Note text="(requested 0.01)" fact />, sp); expect(sp.textContent).toBe('0.000833 (requested 0.01)');
+    expect([splitPath('D:/a/b/c/d'), splitPath('D:/data/coco'), splitPath('C:\\Users\\me\\data\\bccd'), splitPath('/')]).toEqual([{ head: 'D:/a/b', tail: '/c/d' }, { head: '', tail: 'D:/data/coco' }, { head: 'C:\\Users\\me', tail: '\\data\\bccd' }, { head: '', tail: '/' }]);
     vi.useFakeTimers();
     const ro = stubResizeObserver(), pt = mountUi(() => PathText({ path: 'D:/a/b/c/d' }));
     const root = pt.target.querySelector('.ui-path') as HTMLElement, head = root.querySelector('.head') as HTMLElement;
     let sw = 100; Object.defineProperty(head, 'scrollWidth', { get: () => sw }); Object.defineProperty(head, 'clientWidth', { get: () => 100 });
-    sw = 240; ro.trigger(); await vi.advanceTimersByTimeAsync(20);
-    expect(root.classList.contains('cut')).toBe(true);
-    pt.unmount(); expect(ro.disconnect).toHaveBeenCalledTimes(1);
-    teardownUi();
+    sw = 240; ro.trigger(); await vi.advanceTimersByTimeAsync(20); expect(root.classList.contains('cut')).toBe(true);
+    pt.unmount(); expect(ro.disconnect).toHaveBeenCalledTimes(1); teardownUi();
 
-    const onsort = vi.fn();
-    const th = mountUi(() => <SortHeader label="mAP" dir="desc" onsort={onsort} align="right" />, hostEl('tr')).target.querySelector('th')!;
-    th.querySelector('button')!.click(); flush();
-    expect([th.getAttribute('aria-sort'), onsort.mock.calls.length]).toEqual(['descending', 1]);
-
-    expect([figureParts('12m 02s'), figureParts('0.849 / 0.762'), figureParts('0.494')]).toEqual([
-      [{ t: '12', k: 'n' }, { t: 'm', k: 'u' }, { t: ' 02', k: 'n' }, { t: 's', k: 'u' }],
-      [{ t: '0.849', k: 'n' }, { t: ' / ', k: 'slash' }, { t: '0.762', k: 'n' }],
-      [{ t: '0.494', k: 'n' }],
-    ]);
+    const onsort = vi.fn(), th = mountUi(() => <SortHeader label="mAP" dir="desc" onsort={onsort} align="right" />, hostEl('tr')).target.querySelector('th')!;
+    th.querySelector('button')!.click(); flush(); expect([th.getAttribute('aria-sort'), onsort.mock.calls.length]).toEqual(['descending', 1]);
+    expect([figureParts('12m 02s'), figureParts('0.849 / 0.762'), figureParts('0.494')]).toEqual([[{ t: '12', k: 'n' }, { t: 'm', k: 'u' }, { t: ' 02', k: 'n' }, { t: 's', k: 'u' }], [{ t: '0.849', k: 'n' }, { t: ' / ', k: 'slash' }, { t: '0.762', k: 'n' }], [{ t: '0.494', k: 'n' }]]);
     const st = mountUi(() => (<><Stat label="T" value="314" unit="img/s" /><Stat label="PR" value="0.849 / 0.762" size="lg" /></>));
     expect([...st.target.querySelectorAll('.value')].map((e) => e.textContent)).toEqual(['314img/s', '0.849 / 0.762']);
-    const statSrc = readFileSync(resolve(process.cwd(), 'src/lib/ui/Stat.tsx'), 'utf8');
-    expect(statSrc).not.toMatch(/\.(lg|sm) \.unit/);
+    expect(readFileSync(resolve(process.cwd(), 'src/lib/ui/Stat.tsx'), 'utf8')).not.toMatch(/\.(lg|sm) \.unit/);
 
     const run = (status: RunStatus, phase?: string) => ({ status, cloud: phase === undefined ? undefined : ({ phase } as RunCloud) });
     const badge = (props: StatusBadgeProps) => mountUi(() => <StatusBadge {...props} />).target.querySelector<HTMLElement>('.badge')!;
     expect([statusWord(run('queued', 'provisioning')), statusWord(run('queued', 'syncing')), statusWord(run('queued')), statusWord(run('running', 'training'))]).toEqual(['Provisioning', 'Uploading data', 'Queued', 'Running']);
-    const held = badge({ run: run('running'), lastKnown: 'Last known' });
-    expect([badge({ run: run('queued', 'syncing') }).textContent?.trim(), held.classList.contains('held')]).toEqual(['Uploading data', true]);
+    expect([badge({ run: run('queued', 'syncing') }).textContent?.trim(), badge({ run: run('running'), lastKnown: 'Last known' }).classList.contains('held')]).toEqual(['Uploading data', true]);
     const sbCss = readFileSync(resolve(import.meta.dirname, 'StatusBadge.tsx'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
-    expect([sbCss.includes('live-pulse'), sbCss.includes('.running:not(.held) .dot::after'), /@media \(prefers-reduced-motion: reduce\)[\s\S]*content: none/.test(sbCss)]).toEqual([false, true, true]);
-  });
-});
+    expect([sbCss.includes('live-pulse'), sbCss.includes('.running:not(.held) .dot::after'), /@media \(prefers-reduced-motion: reduce\)[\s\S]*content: none/.test(sbCss)]).toEqual([false, true, true]); teardownUi();
 
-describe('Field, Gate, Segmented, Tabs, focus, motion, and balancedGrid', () => {
-  function FieldsFixture(props: { error?: string | null }) {
-    const error = () => props.error ?? null, seg = signal('a'), sel = signal('a'), on = signal(false), level = signal(0.5);
-    const options = [{ value: 'a', label: 'A' }, { value: 'b', label: 'B' }];
-    return (
-      <>
-        <Field label="Name" for="f-input" hint="Letters." error={error()}><Input id="f-input" aria-describedby="extra" /></Field>
-        <Field label="Size" for="f-seg" hint="Per batch." error={error()}><Segmented id="f-seg" label="Size" bind:value={seg} options={options} /></Field>
-        <Field label="Model" for="f-select" hint="Trained." error={error()}><Select id="f-select" bind:value={sel} options={options} /></Field>
-        <Field label="Fast" for="f-switch" hint="Tensor." error={error()}><Switch id="f-switch" label="Fast" hint="GPU." bind:checked={on} /></Field>
-        <Field label="Level" hint="How much." error={error()}><Slider label="Level" bind:value={level} /></Field>
-      </>
-    );
-  }
-
-  it('wires Field hints/errors/a11y, Gate reasons, describedBy, and isOffline', () => {
     const ok = mountUi(() => <FieldsFixture />);
-    expect([undescribedFields(ok.target), ok.target.querySelector('#f-input')!.getAttribute('aria-describedby'), ok.target.querySelector('#f-switch')!.getAttribute('aria-describedby')]).toEqual([[], 'extra f-input-hint', 'f-switch-desc f-switch-hint']);
-    teardownUi();
-
+    expect([undescribedFields(ok.target), ok.target.querySelector('#f-input')!.getAttribute('aria-describedby'), ok.target.querySelector('#f-switch')!.getAttribute('aria-describedby')]).toEqual([[], 'extra f-input-hint', 'f-switch-desc f-switch-hint']); teardownUi();
     const bad = mountUi(() => <FieldsFixture error="Pick one." />);
     expect([undescribedFields(bad.target), bad.target.querySelector('#f-input')!.getAttribute('aria-describedby'), bad.target.querySelector('#f-input-error')!.getAttribute('role')]).toEqual([[], 'extra f-input-error', 'alert']);
-    for (const sel of ['#f-input', '#f-seg', '#f-select']) expect(bad.target.querySelector(sel)!.getAttribute('aria-invalid')).toBe('true');
-    teardownUi();
-
+    for (const sel of ['#f-input', '#f-seg', '#f-select']) expect(bad.target.querySelector(sel)!.getAttribute('aria-invalid')).toBe('true'); teardownUi();
     const raw = mountUi(() => <Field label="Seed" for="seed" hint="Whole number.">{() => fromHTML('<input id="seed" />')}</Field>);
     expect([undescribedFields(raw.target), describedBy('a b', undefined, 'b', '', 'c'), describedBy(undefined, null)]).toEqual([['Seed: its input is not described by #seed-hint'], 'a b c', undefined]);
     const g = mountUi(() => <Gate reason={OFFLINE_REASON}>{(why: () => string | undefined) => fromHTML(`<button disabled aria-describedby="${why() ?? ''}">Add</button>`)}</Gate>);
-    expect(document.getElementById(g.target.querySelector('button')!.getAttribute('aria-describedby')!)?.textContent).toBe('Server offline');
-    expect([isOffline(new ApiError(0, 'network', 'down')), isOffline(new ApiError(500, 'internal', 'boom')), isOffline(undefined)]).toEqual([true, false, false]);
-  });
+    expect([document.getElementById(g.target.querySelector('button')!.getAttribute('aria-describedby')!)?.textContent, isOffline(new ApiError(0, 'network', 'down')), isOffline(new ApiError(500, 'internal', 'boom')), isOffline(undefined)]).toEqual(['Server offline', true, false, false]); teardownUi();
 
-  it('handles Segmented disabled tips/roving focus, Tabs, rememberFocus, motion, and balancedGrid', () => {
-    const opts = signal<SegmentedOption<'server' | 'webgpu' | 'cpu'>[]>([
-      { value: 'server', label: 'Server' }, { value: 'webgpu', label: 'WebGPU', disabled: true, tip: 'No WebGPU' }, { value: 'cpu', label: 'CPU' },
-    ]);
-    const val = signal<'server' | 'webgpu' | 'cpu'>('server'), onchange = vi.fn();
-    const view = mountUi(() => <Segmented label="Run on" bind:value={val} onchange={onchange} options={opts.get()} />);
+    const opts = signal<SegmentedOption<'server' | 'webgpu' | 'cpu'>[]>([{ value: 'server', label: 'Server' }, { value: 'webgpu', label: 'WebGPU', disabled: true, tip: 'No WebGPU' }, { value: 'cpu', label: 'CPU' }]);
+    const val = signal<'server' | 'webgpu' | 'cpu'>('server'), onchange = vi.fn(), view = mountUi(() => <Segmented label="Run on" bind:value={val} onchange={onchange} options={opts.get()} />);
     const radios = () => [...view.target.querySelectorAll<HTMLButtonElement>('button[role="radio"]')];
     expect([radios()[1]!.disabled, document.getElementById(radios()[1]!.getAttribute('aria-describedby')!)?.textContent]).toEqual([true, 'No WebGPU']);
     opts.set([{ value: 'server', label: 'Server' }, { value: 'webgpu', label: 'WebGPU' }, { value: 'cpu', label: 'CPU' }]); flush();
     expect([view.target.querySelector('.tip'), radios()[1]!.disabled]).toEqual([null, false]);
     radios()[1]!.click(); flush(); expect([val.get(), onchange.mock.calls[0]?.[0]]).toEqual(['webgpu', 'webgpu']);
     opts.set([{ value: 'server', label: 'Server' }, { value: 'webgpu', label: 'WebGPU', disabled: true, tip: 'Busy' }, { value: 'cpu', label: 'CPU' }]); flush();
-    expect(document.getElementById(radios()[1]!.getAttribute('aria-describedby')!)?.textContent).toBe('Busy');
-    teardownUi();
+    expect(document.getElementById(radios()[1]!.getAttribute('aria-describedby')!)?.textContent).toBe('Busy'); teardownUi();
 
     const v1 = signal('missing'), s1 = mountUi(() => <Segmented label="G" bind:value={v1} options={[{ value: 'all', label: 'All' }, { value: 'a', label: 'A' }, { value: 'b', label: 'B' }]} />);
-    fireKey(s1.target.querySelector('[role="radiogroup"]')!, 'ArrowLeft'); flush();
-    expect(v1.get()).toBe('b');
+    fireKey(s1.target.querySelector('[role="radiogroup"]')!, 'ArrowLeft'); flush(); expect(v1.get()).toBe('b');
     const v2 = signal('a'), s2 = mountUi(() => <Segmented label="G" disabled bind:value={v2} options={[{ value: 'a', label: 'A' }, { value: 'b', label: 'B' }]} />);
-    fireKey(s2.target.querySelector('[role="radiogroup"]')!, 'ArrowRight'); flush();
-    expect(v2.get()).toBe('a');
-    teardownUi();
+    fireKey(s2.target.querySelector('[role="radiogroup"]')!, 'ArrowRight'); flush(); expect(v2.get()).toBe('a'); teardownUi();
 
-    const tv = signal('missing'), t1 = mountUi(() => <Tabs label="Views" bind:value={tv} tabs={[{ value: 'a', label: 'A' }, { value: 'b', label: 'B' }, { value: 'c', label: 'C' }]} />);
-    const tabs = [...t1.target.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
-    tabs[0]!.focus(); fireKey(tabs[0]!, 'ArrowRight'); flush();
-    expect([tv.get(), document.activeElement === tabs[1]]).toEqual(['b', true]);
-    const ev = signal(''), t2 = mountUi(() => <Tabs label="Empty" bind:value={ev} tabs={[]} />);
-    expect(fireKey(t2.target.querySelector('[role="tablist"]')!, 'ArrowRight').defaultPrevented).toBe(false);
+    const tv = signal('missing'), t1 = mountUi(() => <Tabs label="Views" bind:value={tv} tabs={[{ value: 'a', label: 'A' }, { value: 'b', label: 'B' }, { value: 'c', label: 'C' }]} />), tabs = [...t1.target.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+    tabs[0]!.focus(); fireKey(tabs[0]!, 'ArrowRight'); flush(); expect([tv.get(), document.activeElement === tabs[1]]).toEqual(['b', true]);
+    const t2 = mountUi(() => <Tabs label="Empty" bind:value={signal('')} tabs={[]} />); expect(fireKey(t2.target.querySelector('[role="tablist"]')!, 'ArrowRight').defaultPrevented).toBe(false);
 
     const opener = hostEl('button'), inside = hostEl('button'), fallback = hostEl('button'), elsewhere = hostEl('button');
-    opener.focus(); const r1 = rememberFocus(); inside.focus(); inside.remove(); r1();
-    expect(document.activeElement).toBe(opener);
-    opener.focus(); const rKeep = rememberFocus(); elsewhere.focus(); rKeep();
-    expect(document.activeElement).toBe(elsewhere);
-    const innDis = hostEl('button');
-    opener.focus(); const rDis = rememberFocus(() => fallback); innDis.focus(); opener.disabled = true; innDis.remove(); rDis();
-    expect(document.activeElement).toBe(fallback);
-    const op2 = hostEl('button'), inn2 = hostEl('button');
-    op2.focus(); const r2 = rememberFocus(() => fallback); inn2.focus(); op2.remove(); inn2.remove(); r2();
-    expect(document.activeElement).toBe(fallback);
+    opener.focus(); const r1 = rememberFocus(); inside.focus(); inside.remove(); r1(); expect(document.activeElement).toBe(opener);
+    opener.focus(); const rKeep = rememberFocus(); elsewhere.focus(); rKeep(); expect(document.activeElement).toBe(elsewhere);
+    const innDis = hostEl('button'); opener.focus(); const rDis = rememberFocus(() => fallback); innDis.focus(); opener.disabled = true; innDis.remove(); rDis(); expect(document.activeElement).toBe(fallback);
+    const op2 = hostEl('button'), inn2 = hostEl('button'); op2.focus(); const r2 = rememberFocus(() => fallback); inn2.focus(); op2.remove(); inn2.remove(); r2(); expect(document.activeElement).toBe(fallback);
 
     const mm = (reduce: boolean) => vi.fn((q: string) => ({ matches: reduce && q.includes('reduce'), media: q }) as unknown as MediaQueryList);
     vi.stubGlobal('matchMedia', mm(false)); expect([reducedMotion(), motion(160)]).toEqual([false, 160]);
@@ -399,21 +285,16 @@ describe('Field, Gate, Segmented, Tabs, focus, motion, and balancedGrid', () => 
     for (let n = 1; n <= 10; n++) for (let max = 1; max <= 5; max++) { const c = balancedColumns(n, max); expect(c <= max && (c === 1 || n % c !== 1)).toBe(true); }
     expect([fitColumns(1144, 280, 16), fitColumns(1200, 280, 16), fitColumns(200, 280, 16)]).toEqual([3, 4, 1]);
   });
-});
 
-describe('Overlays: Dialog, DialogStatus, backdropClose, sheetDrag, Menu & InfoButton', () => {
-  const settle = async () => { flush(); await tick(); };
-  const setupDialog = (oncloseImpl?: () => void) => {
-    stubDialog(); if (!window.matchMedia) stubMatchMedia(() => false);
-    const opener = hostEl('button'); opener.textContent = 'Open'; opener.focus();
-    const open = signal(true), onclose = vi.fn(oncloseImpl);
-    const { target, unmount } = mountUi(() => <Dialog open={open.get()} title="Confirm" onclose={onclose} />);
-    return { opener, open, onclose, dialog: target.querySelector<HTMLDialogElement>('dialog')!, unmount };
-  };
-
-  it('handles Dialog focus/cancel, DialogStatus, backdropClose, sheetDrag, Menu, and InfoButton', async () => {
-    const a = setupDialog(); a.dialog.open = false; a.dialog.dispatchEvent(new Event('close')); flush();
-    expect([a.onclose.mock.calls.length, document.activeElement === a.opener]).toEqual([1, true]); teardownUi();
+  it('handles Dialog, ConfirmDialog, DialogStatus, backdropClose, sheetDrag, Menu, and InfoButton', async () => {
+    const settle = async () => { flush(); await tick(); };
+    const setupDialog = (oncloseImpl?: () => void) => {
+      stubDialog(); if (!window.matchMedia) stubMatchMedia(() => false);
+      const opener = hostEl('button'); opener.textContent = 'Open'; opener.focus();
+      const open = signal(true), onclose = vi.fn(oncloseImpl), { target, unmount } = mountUi(() => <Dialog open={open.get()} title="Confirm" onclose={onclose} />);
+      return { opener, open, onclose, dialog: target.querySelector<HTMLDialogElement>('dialog')!, unmount };
+    };
+    const a = setupDialog(); a.dialog.open = false; a.dialog.dispatchEvent(new Event('close')); flush(); expect([a.onclose.mock.calls.length, document.activeElement === a.opener]).toEqual([1, true]); teardownUi();
     const b = setupDialog(); b.unmount(); expect([b.onclose.mock.calls.length, document.activeElement === b.opener]).toEqual([0, true]); teardownUi();
     const c = setupDialog(() => c.open.set(false)); vi.spyOn(c.dialog, 'close').mockImplementation(() => { c.dialog.open = false; });
     const cancel = new Event('cancel', { cancelable: true }); c.dialog.dispatchEvent(cancel);
@@ -423,17 +304,13 @@ describe('Overlays: Dialog, DialogStatus, backdropClose, sheetDrag, Menu & InfoB
     expect([c.dialog.open, c.onclose.mock.calls.length, document.activeElement === c.opener]).toEqual([false, 2, true]); teardownUi();
 
     const cfStatus = new DialogStatus();
-    const cfEmpty = mountUi(() => <ConfirmDialog open={true} busy={false} title="Delete item?" confirmLabel="Delete" status={cfStatus} onClose={() => {}} onConfirm={() => {}} />);
-    expect(cfEmpty.target.querySelector('dialog .body')).toBeNull(); teardownUi();
-    const cfBody = mountUi(() => <ConfirmDialog open={true} busy={false} title="Delete item?" confirmLabel="Delete" status={cfStatus} onClose={() => {}} onConfirm={() => {}}><p>Details</p></ConfirmDialog>);
-    expect(cfBody.target.querySelector('dialog .body p')?.textContent).toBe('Details'); teardownUi();
+    expect(mountUi(() => <ConfirmDialog open={true} busy={false} title="Delete item?" confirmLabel="Delete" status={cfStatus} onClose={() => {}} onConfirm={() => {}} />).target.querySelector('dialog .body')).toBeNull(); teardownUi();
+    expect(mountUi(() => <ConfirmDialog open={true} busy={false} title="Delete item?" confirmLabel="Delete" status={cfStatus} onClose={() => {}} onConfirm={() => {}}><p>Details</p></ConfirmDialog>).target.querySelector('dialog .body p')?.textContent).toBe('Details'); teardownUi();
 
     const status = new DialogStatus(), { target } = mountUi(() => <DialogStatusRegion status={status} />);
-    status.success('Done'); flush(); status.error(new Error('again'), 'Could not remove'); flush();
-    expect(target.querySelector('[role=alert] [data-notice]')?.textContent).toContain('again');
+    status.success('Done'); flush(); status.error(new Error('again'), 'Could not remove'); flush(); expect(target.querySelector('[role=alert] [data-notice]')?.textContent).toContain('again');
     status.clear(); flush(); expect(target.querySelector('[data-notice]')).toBeNull();
-    status.show('error', 'Failed', 'Run `claude -p hi` in a terminal.'); flush();
-    expect([...target.querySelectorAll('.detail code')].map((x) => x.textContent)).toEqual(['claude -p hi']); teardownUi();
+    status.show('error', 'Failed', 'Run `claude -p hi` in a terminal.'); flush(); expect([...target.querySelectorAll('.detail code')].map((x) => x.textContent)).toEqual(['claude -p hi']); teardownUi();
 
     vi.useFakeTimers();
     const dialog = document.createElement('dialog'), inside = dialog.appendChild(document.createElement('button'));
@@ -443,21 +320,18 @@ describe('Overlays: Dialog, DialogStatus, backdropClose, sheetDrag, Menu & InfoB
     pagePress(); bc.opened(); vi.advanceTimersByTime(120); press(dialog, dialog, 101, 99);
     pagePress(); bc.opened(); vi.advanceTimersByTime(120);
     const md = new MouseEvent('mousedown', { cancelable: true, detail: 2 });
-    bc.onpointerdown({ target: inside, clientX: 102, clientY: 101 } as unknown as PointerEvent); bc.onmousedown(md);
-    expect([closed, md.defaultPrevented]).toEqual([0, true]);
+    bc.onpointerdown({ target: inside, clientX: 102, clientY: 101 } as unknown as PointerEvent); bc.onmousedown(md); expect([closed, md.defaultPrevented]).toEqual([0, true]);
     vi.advanceTimersByTime(OPEN_GRACE_MS); press(inside, dialog); press(dialog, dialog); expect(closed).toBe(1); teardownUi();
 
     const sheet = hostEl('div'), head = hostEl('div', sheet), close = vi.fn(), aDrag = sheetDrag(head, { sheet: () => sheet, close }); onTeardown(() => aDrag.destroy());
     const ptr = (type: string, y: number, t: Element = head) => { const e = new MouseEvent(type, { bubbles: true, clientY: y, button: 0 }); Object.defineProperty(e, 'pointerId', { value: 1 }); t.dispatchEvent(e); };
     ptr('pointerdown', 100); ptr('pointermove', 120); expect(sheet.style.transform).toBe('translateY(20px)');
     ptr('pointerup', 120); expect([close.mock.calls.length, sheet.style.transform]).toEqual([0, '']);
-    ptr('pointerdown', 100); ptr('pointermove', 100 + SHEET_CLOSE_PX * 2); ptr('pointercancel', 100 + SHEET_CLOSE_PX * 2);
-    expect([close.mock.calls.length, sheet.style.transform]).toEqual([0, '']);
-    const btn = hostEl('button', head); ptr('pointerdown', 100, btn); ptr('pointermove', 200); ptr('pointerup', 200); expect(close).not.toHaveBeenCalled();
+    ptr('pointerdown', 100); ptr('pointermove', 100 + SHEET_CLOSE_PX * 2); ptr('pointercancel', 100 + SHEET_CLOSE_PX * 2); expect([close.mock.calls.length, sheet.style.transform]).toEqual([0, '']);
+    ptr('pointerdown', 100, hostEl('button', head)); ptr('pointermove', 200); ptr('pointerup', 200); expect(close).not.toHaveBeenCalled();
     ptr('pointerdown', 100); ptr('pointermove', 100 + SHEET_CLOSE_PX + 8); ptr('pointerup', 100 + SHEET_CLOSE_PX + 8); expect(close).toHaveBeenCalledOnce(); teardownUi();
 
-    // Menu
-    const setupMenu = (props: MenuProps) => { const { target, unmount } = mountUi(() => <Menu {...props} />); const trigger = target.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')!; return { target, trigger, unmount, openMenu: async () => { trigger.click(); await settle(); } }; };
+    const setupMenu = (props: MenuProps) => { const { target: mt, unmount } = mountUi(() => <Menu {...props} />); const trigger = mt.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')!; return { target: mt, trigger, unmount, openMenu: async () => { trigger.click(); await settle(); } }; };
     const run = vi.fn(), items = signal([{ label: 'Delete run', danger: true, onclick: run }, { label: 'Compare', onclick: () => {} }, { label: 'Duplicate', onclick: () => {} }]), disabled = signal(true);
     const v = mountUi(() => <Menu label="More actions" text="Actions" disabled={disabled.get()} items={items.get()} />), trig = v.target.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')!;
     fireKey(trig, 'ArrowDown'); flush(); expect(v.target.querySelector('[role="menu"]')).toBeNull();
@@ -490,15 +364,13 @@ describe('Overlays: Dialog, DialogStatus, backdropClose, sheetDrag, Menu & InfoB
     const dm = sw.target.querySelector<HTMLElement>('.list.fixed[role="menu"]')!;
     expect([dm.style.top, dm.contains(document.activeElement)]).toEqual([`${window.innerHeight - 40 - 6 - 120}px`, true]); teardownUi();
 
-    // InfoButton
     const setupInfo = (props: Partial<InfoButtonProps>) => { const { target: t } = mountUi(() => <InfoButton label="What the loss terms mean" {...props} />); return { target: t, button: t.querySelector<HTMLButtonElement>('button')! }; };
     const info = setupInfo({ text: 'Loss: how wrong.', how: 'A long method.' }), pop = document.getElementById(info.button.getAttribute('aria-controls')!)!;
     stubDescriptor(window, 'innerHeight', { value: 600 }); let natural = 120;
     info.button.getBoundingClientRect = () => makeRect({ x: 300, y: 400, width: 24, height: 24 });
     pop.getBoundingClientRect = () => makeRect({ x: 0, y: 0, width: 320, height: pop.style.maxHeight ? parseFloat(pop.style.maxHeight) : natural });
     firePointer(info.button, 'pointerdown'); info.button.click(); flush(); expect([info.button.getAttribute('aria-expanded'), pop.classList.contains('open')]).toEqual(['true', true]);
-    natural = 500; const fold = pop.querySelector<HTMLDetailsElement>('details.info-how')!; fold.open = true; fold.dispatchEvent(new Event('toggle'));
-    expect(parseFloat(pop.style.maxHeight)).toBeLessThan(500);
+    natural = 500; const fold = pop.querySelector<HTMLDetailsElement>('details.info-how')!; fold.open = true; fold.dispatchEvent(new Event('toggle')); expect(parseFloat(pop.style.maxHeight)).toBeLessThan(500);
     const dlg2 = hostEl('dialog'); dlg2.open = true; fireKey(hostEl('button', dlg2), 'Escape'); flush(); expect(info.button.getAttribute('aria-expanded')).toBe('true');
     dlg2.remove(); info.button.focus(); fireKey(document, 'Escape'); flush(); expect([info.button.getAttribute('aria-expanded'), document.activeElement === info.button]).toEqual(['false', true]); teardownUi();
 

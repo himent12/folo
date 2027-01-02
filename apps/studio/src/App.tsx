@@ -1,5 +1,6 @@
 // The shell (sidebar, top bar, tab bar, palette, shortcuts, toasts, run watch) and the current route's screen.
 // Screens load lazily as their own chunks (./routes.ts) while holding the previous screen and route until ready.
+import Crosshair from '$icons/crosshair';
 import { computed, createRoot, css, Dynamic, effect, flush, getOwner, Key, onCleanup, onMount, signal, tick, untrack, type Component, type Signal } from 'fw';
 import { hub } from '$lib/api/index';
 import { isChunkEvalError } from '$lib/chunkError';
@@ -7,7 +8,11 @@ import { applyTheme } from '$lib/design/applyTheme';
 import { retryFailedStyles } from '$lib/failedStyles';
 import { isCompositionKey } from '$lib/keys';
 import { prefs } from '$lib/prefs';
-import { router, type Route } from '$lib/router';
+import { href, router, type Route } from '$lib/router';
+import { setCrumbs } from '$lib/shell/crumbs';
+import Page from '$lib/shell/Page';
+import Button from '$lib/ui/Button';
+import EmptyState from '$lib/ui/EmptyState';
 import type { CommandPaletteProps } from '$lib/shell/CommandPalette';
 import ConnectionStatus from '$lib/shell/ConnectionStatus';
 import { installEntryMemory } from '$lib/shell/entryMemory';
@@ -22,8 +27,16 @@ import Topbar from '$lib/shell/Topbar';
 import Toaster from '$lib/ui/Toaster';
 import { errorDetail, toast } from '$lib/ui/toast';
 import { screens as appScreens, type Screens } from './routes';
-import NotFound from './routes/NotFound';
 import ScreenError, { DemoError, ScreenCrash } from './ScreenError';
+
+function NotFound() {
+  effect(() => setCrumbs({ label: 'Not found' }));
+  return (
+    <Page title="Not found">
+      <EmptyState icon={Crosshair} title="Nothing in frame" description={`There is no page at ${router.route.path}. It may have moved, or the link is wrong.`} actions={() => <Button href={href('/')}>Go to Overview</Button>} />
+    </Page>
+  );
+}
 
 type Screen = { path: string | null; comp: Component<Record<string, never>> | null };
 type CommandPaletteModule = { default: Component<CommandPaletteProps> };

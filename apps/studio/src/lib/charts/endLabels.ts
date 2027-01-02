@@ -4,50 +4,33 @@ export interface EndPoint { id: string; label: string; x: number; y: number; cur
 export interface Placed { id: string; label: string; x: number; y: number; ax: number; ay: number; w: number; detached?: boolean; more?: string[] }
 export interface PlaceOptions { gap?: number; lead?: number; clear?: number }
 
-export const LABEL_GAP = 12, LABEL_H = 16, END_LABELS_MIN = 560, CLEAR = 6;
-export const GUTTER_SLOT = 16, KEY_W = 18, MORE_ID = '…more', MAX_REACH = 64;
+export const LABEL_GAP = 12, LABEL_H = 16, END_LABELS_MIN = 560, CLEAR = 6, GUTTER_SLOT = 16, KEY_W = 18, MORE_ID = '…more', MAX_REACH = 64;
 const [H, BESIDE, COL, CELL, NEAR, SPOTS, TRIES] = [LABEL_H, 8, 16, 2, 96, 6000, 400];
 
-/** Number of gutter-column label slots that fit inside `px` vertical pixels. */
 export const columnCapacity = (px: number) => (px < LABEL_H ? 0 : Math.floor((px - LABEL_H) / GUTTER_SLOT + 1e-9) + 1);
-/** Approximate 12 px label width (px) when canvas measurement is unavailable. */
 export const labelWidth = (text: string) => text.length * 6.8 + 4;
-
-/** Leader segment from outside the end marker (`r` px) to the label's nearest edge, or null if beside/detached. */
 export function leaderOf(p: Placed, r = 5): { x1: number; y1: number; x2: number; y2: number } | null {
   if (p.detached) return null;
-  const nx = Math.min(Math.max(p.ax, p.x - 3), p.x + p.w + 3);
-  const ny = Math.min(Math.max(p.ay, p.y - H / 2 - 2), p.y + H / 2 + 2);
-  const d = Math.hypot(nx - p.ax, ny - p.ay);
+  const nx = Math.min(Math.max(p.ax, p.x - 3), p.x + p.w + 3), ny = Math.min(Math.max(p.ay, p.y - H / 2 - 2), p.y + H / 2 + 2), d = Math.hypot(nx - p.ax, ny - p.ay);
   return d <= BESIDE ? null : { x1: p.ax + ((nx - p.ax) / d) * r, y1: p.ay + ((ny - p.ay) / d) * r, x2: nx, y2: ny };
 }
-
-/** Whether a placed label needs a leader line to its end marker. */
 export const needsLeader = (p: Placed) => leaderOf(p) !== null;
 
 interface Box { x0: number; y0: number; x1: number; y1: number }
-// A move starts a new subpath within the same series, with no segment from the previous point.
 type Pt = { x: number; y: number; move?: boolean };
 const makeBox = (x0: number, cy: number, w: number): Box => ({ x0, y0: cy - H / 2, x1: x0 + w, y1: cy + H / 2 });
 const expand = (b: Box, m: number): Box => ({ x0: b.x0 - m, y0: b.y0 - m, x1: b.x1 + m, y1: b.y1 + m });
 const overlaps = (a: Box, b: Box) => a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
 
 function segmentHits(a: Pt, b: Pt, r: Box): boolean {
-  const dx = b.x - a.x, dy = b.y - a.y;
-  let t0 = 0, t1 = 1;
+  const dx = b.x - a.x, dy = b.y - a.y; let t0 = 0, t1 = 1;
   for (let s = 0; s < 4; s++) {
-    const p = s === 0 ? -dx : s === 1 ? dx : s === 2 ? -dy : dy;
-    const q = s === 0 ? a.x - r.x0 : s === 1 ? r.x1 - a.x : s === 2 ? a.y - r.y0 : r.y1 - a.y;
+    const p = s === 0 ? -dx : s === 1 ? dx : s === 2 ? -dy : dy, q = s === 0 ? a.x - r.x0 : s === 1 ? r.x1 - a.x : s === 2 ? a.y - r.y0 : r.y1 - a.y;
     if (p === 0) { if (q < 0) return false; }
-    else {
-      const t = q / p;
-      if (p < 0) t0 = Math.max(t0, t); else t1 = Math.min(t1, t);
-      if (t0 > t1) return false;
-    }
+    else { const t = q / p; if (p < 0) t0 = Math.max(t0, t); else t1 = Math.min(t1, t); if (t0 > t1) return false; }
   }
   return true;
 }
-
 function segmentsCross(a: Pt, b: Pt, c: Pt, d: Pt): boolean {
   const o = (p: Pt, q: Pt, r: Pt) => Math.sign((q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x));
   return o(a, b, c) !== o(a, b, d) && o(c, d, a) !== o(c, d, b);
@@ -57,7 +40,6 @@ class Obstacles {
   private readonly n: number; private readonly segs: (number[] | undefined)[][];
   private readonly lo: Float64Array[]; private readonly hi: Float64Array[];
   private sat?: { x0: number; y0: number; w: number; h: number; sum: Uint32Array };
-
   constructor(private readonly curves: readonly (readonly Pt[])[], private readonly x0: number, x1: number) {
     this.n = Math.max(1, Math.ceil((x1 - x0) / COL) + 1);
     this.segs = curves.map(() => []); this.lo = curves.map(() => new Float64Array(this.n).fill(Infinity)); this.hi = curves.map(() => new Float64Array(this.n).fill(-Infinity));
@@ -76,7 +58,6 @@ class Obstacles {
       }
     });
   }
-
   private col = (x: number): number => Math.min(this.n - 1, Math.max(0, Math.floor((x - this.x0) / COL)));
   surelyHit(g: Box, area: Box): boolean {
     const t = (this.sat ??= this.table(area)), cx0 = Math.max(0, Math.ceil((g.x0 + 1e-6 - t.x0) / CELL)), cy0 = Math.max(0, Math.ceil((g.y0 + 1e-6 - t.y0) / CELL)), cx1 = Math.min(t.w, Math.floor((g.x1 - 1e-6 - t.x0) / CELL)), cy1 = Math.min(t.h, Math.floor((g.y1 - 1e-6 - t.y0) / CELL));
@@ -107,14 +88,11 @@ class Obstacles {
 }
 
 /** Places direct end labels in priority rounds (near ends, gutter column, or bounded obstacle search). */
-export function placeEndLabels(
-  ends: readonly EndPoint[], curves: readonly (readonly Pt[])[], bounds: Box, pad = 2, gutter?: number, opts: PlaceOptions = {},
-): Placed[] {
+export function placeEndLabels(ends: readonly EndPoint[], curves: readonly (readonly Pt[])[], bounds: Box, pad = 2, gutter?: number, opts: PlaceOptions = {}): Placed[] {
   const gap = Math.max(opts.gap ?? LABEL_GAP, LABEL_GAP), clear = Math.max(opts.clear ?? CLEAR, pad);
   const taken: Box[] = [], spots = new Map<number, Box>(), placed = new Map<number, Placed>();
   let moreEntry: Placed | undefined;
   const obstacles = new Obstacles(curves, bounds.x0 - clear - COL, bounds.x1 + clear + COL), area = expand(bounds, pad);
-
   const inBounds = (b: Box) => b.x0 >= bounds.x0 && b.x1 <= bounds.x1 && b.y0 >= bounds.y0 && b.y1 <= bounds.y1;
   const ownOf = (e: EndPoint) => {
     if (e.curve !== undefined) return e.curve;
@@ -123,8 +101,7 @@ export function placeEndLabels(
   };
   const fits = (b: Box, e: EndPoint, overOwn = false) => {
     if (!inBounds(b) || taken.some((t) => overlaps(t, expand(b, gap)))) return false;
-    const own = ownOf(e);
-    const lead = leaderOf({ id: e.id, label: e.label, x: b.x0, y: (b.y0 + b.y1) / 2, ax: e.x, ay: e.y, w: b.x1 - b.x0 });
+    const own = ownOf(e), lead = leaderOf({ id: e.id, label: e.label, x: b.x0, y: (b.y0 + b.y1) / 2, ax: e.x, ay: e.y, w: b.x1 - b.x0 });
     if (lead && gutter !== undefined && b.x0 < gutter) return false;
     for (let k = 0; k < curves.length; k++) {
       if (k === own && overOwn) continue;
@@ -140,29 +117,20 @@ export function placeEndLabels(
   };
   const toColumn = (e: EndPoint) => gutter !== undefined && e.x >= gutter - 1;
   const take = (i: number, spot: Box, detached = false) => {
-    const e = ends[i]!;
-    taken.push(spot);
-    spots.set(i, spot);
+    const e = ends[i]!; taken.push(spot); spots.set(i, spot);
     const p: Placed = { id: e.id, label: e.label, x: spot.x0, y: (spot.y0 + spot.y1) / 2, ax: e.x, ay: e.y, w: spot.x1 - spot.x0 };
     placed.set(i, detached ? { ...p, detached } : p);
   };
-  const run = (round: (e: EndPoint, w: number) => Box | undefined) =>
-    ends.forEach((e, i) => { if (!placed.has(i)) { const spot = round(e, e.w ?? labelWidth(e.label)); if (spot) take(i, spot); } });
+  const run = (round: (e: EndPoint, w: number) => Box | undefined) => ends.forEach((e, i) => { if (!placed.has(i)) { const spot = round(e, e.w ?? labelWidth(e.label)); if (spot) take(i, spot); } });
 
   for (let k = 0; k < (gutter === undefined ? 5 : 1); k++) run((e, w) => (toColumn(e) ? undefined : ring(e, w, k).find((b) => fits(b, e))));
   run((e, w) => (ownOf(e) === undefined || toColumn(e) ? undefined : ring(e, w, 0).find((b) => fits(b, e, true))));
-
-  if (gutter !== undefined) {
-    stack(gutter);
-    const out = ends.flatMap((_, i) => placed.get(i) ?? []);
-    return moreEntry ? [...out, moreEntry] : out;
-  }
+  if (gutter !== undefined) { stack(gutter); const out = ends.flatMap((_, i) => placed.get(i) ?? []); return moreEntry ? [...out, moreEntry] : out; }
 
   run((e, w) => {
     const x0 = Math.max(bounds.x0, Math.min(bounds.x1 - w, e.x + 6));
     if (x0 - e.x > MAX_REACH) return undefined;
-    for (let d = 0; d <= Math.min(MAX_REACH, bounds.y1 - bounds.y0); d += 2)
-      for (const y of d ? [e.y - d, e.y + d] : [e.y]) { const b = makeBox(x0, y, w); if (fits(b, e)) return b; }
+    for (let d = 0; d <= Math.min(MAX_REACH, bounds.y1 - bounds.y0); d += 2) for (const y of d ? [e.y - d, e.y + d] : [e.y]) { const b = makeBox(x0, y, w); if (fits(b, e)) return b; }
     return undefined;
   });
   run(lastResort);
@@ -174,26 +142,19 @@ export function placeEndLabels(
     for (let k = 0; k < curves.length; k++) if (obstacles.hitsBox(k, expand(b, k === own ? pad : clear))) return false;
     return true;
   }
-
   function lastResort(e: EndPoint, w: number): Box | undefined {
-    const own = ownOf(e);
-    let best: { b: Box; crossed: number } | undefined, tries = 0, left = SPOTS;
+    const own = ownOf(e); let best: { b: Box; crossed: number } | undefined, tries = 0, left = SPOTS;
     for (const [step, near] of [[4, true], [8, false]] as const) {
-      const cols = Math.max(0, Math.floor((bounds.x1 - w - bounds.x0) / step) + 1);
-      const rows = Math.max(0, Math.floor((bounds.y1 - bounds.y0 - H) / step) + 1);
-      const c0 = near ? Math.max(0, Math.ceil((e.x - w - NEAR - bounds.x0) / step)) : 0;
-      const c1 = near ? Math.min(cols, Math.floor((e.x + NEAR - bounds.x0) / step) + 1) : cols;
-      const at = new Uint32Array(Math.max(0, rows * (c1 - c0))), dist = new Uint32Array(at.length);
-      let n = 0, far = 0;
+      const cols = Math.max(0, Math.floor((bounds.x1 - w - bounds.x0) / step) + 1), rows = Math.max(0, Math.floor((bounds.y1 - bounds.y0 - H) / step) + 1);
+      const c0 = near ? Math.max(0, Math.ceil((e.x - w - NEAR - bounds.x0) / step)) : 0, c1 = near ? Math.min(cols, Math.floor((e.x + NEAR - bounds.x0) / step) + 1) : cols;
+      const at = new Uint32Array(Math.max(0, rows * (c1 - c0))), dist = new Uint32Array(at.length); let n = 0, far = 0;
       for (let r = 0; r < rows; r++) {
         const cy = bounds.y0 + H / 2 + r * step, dy = Math.max(cy - H / 2 - e.y, 0, e.y - cy - H / 2);
         if (near && dy > NEAR) continue;
         for (let c = c0; c < c1; c++) {
           const x0 = bounds.x0 + c * step, d = Math.hypot(Math.max(x0 - e.x, 0, e.x - x0 - w), dy);
           if (d <= NEAR !== near) continue;
-          at[n] = r * cols + c;
-          dist[n] = Math.round(d * 16);
-          far = Math.max(far, dist[n++]!);
+          at[n] = r * cols + c; dist[n] = Math.round(d * 16); far = Math.max(far, dist[n++]!);
         }
       }
       const starts = new Uint32Array(far + 2), order = new Uint32Array(n);
@@ -204,19 +165,14 @@ export function placeEndLabels(
         if (left-- <= 0) return best?.b;
         const x0 = bounds.x0 + (k % cols) * step, cy = bounds.y0 + H / 2 + Math.floor(k / cols) * step, b = makeBox(x0, cy, w);
         if (!clearOf(b, e)) continue;
-        const lead = leaderOf({ id: e.id, label: e.label, x: b.x0, y: cy, ax: e.x, ay: e.y, w });
-        let crossed = 0;
-        if (lead) {
-          const a = { x: lead.x1, y: lead.y1 }, z = { x: lead.x2, y: lead.y2 };
-          for (let j = 0; j < curves.length; j++) if (j !== own && obstacles.crosses(j, a, z)) crossed++;
-        }
+        const lead = leaderOf({ id: e.id, label: e.label, x: b.x0, y: cy, ax: e.x, ay: e.y, w }); let crossed = 0;
+        if (lead) { const a = { x: lead.x1, y: lead.y1 }, z = { x: lead.x2, y: lead.y2 }; for (let j = 0; j < curves.length; j++) if (j !== own && obstacles.crosses(j, a, z)) crossed++; }
         if (!best || crossed < best.crossed) best = { b, crossed };
         if (best.crossed === 0 || ++tries >= TRIES) return best.b;
       }
     }
     return best?.b;
   }
-
   function stack(x: number) {
     const members = new Set(ends.map((_, i) => i).filter((i) => !placed.has(i)));
     if (!members.size) return;
@@ -245,14 +201,10 @@ export function placeEndLabels(
       const x0 = Math.max(x, Math.min(x + (lead ? (opts.lead ?? 6) : 6), bounds.x1 - Math.max(...[...ys.keys()].map(width))));
       const boxes = new Map<number, Box>([...ys].map(([i, y]) => [i, makeBox(x0, y, width(i))]));
       const clash = [...placed.keys()].filter((i) => [...boxes.values()].some((c) => overlaps(expand(spots.get(i)!, gap), c)));
-      if (clash.length) {
-        for (const i of clash) (taken.splice(taken.indexOf(spots.get(i)!), 1), spots.delete(i), placed.delete(i), members.add(i));
-        continue;
-      }
+      if (clash.length) { for (const i of clash) (taken.splice(taken.indexOf(spots.get(i)!), 1), spots.delete(i), placed.delete(i), members.add(i)); continue; }
       for (const [i, b] of boxes) {
         if (i >= 0) { take(i, b, !edge(i)); continue; }
-        const y = (b.y0 + b.y1) / 2;
-        taken.push(b);
+        const y = (b.y0 + b.y1) / 2; taken.push(b);
         moreEntry = { id: MORE_ID, label: `+${folded.length} more`, x: b.x0, y, ax: b.x0, ay: y, w: b.x1 - b.x0, detached: true, more: folded.map((k) => ends[k]!.id) };
       }
       return;
@@ -273,58 +225,34 @@ export function memoPlaceEndLabels(): typeof placeEndLabels {
   return (...args) => (last && same(last.args, args) ? last.out : (last = { args, out: placeEndLabels(...args) }).out);
 }
 
-const MAX_CACHE = 512;
+const MAX_CACHE = 512, fontByWeight: Partial<Record<'semibold' | 'regular', string>> = {}, widthsByFont = new Map<string, Map<string, number>>();
 let sharedCtx: CanvasRenderingContext2D | null | undefined, cachedTheme: string | undefined, fontsBound = false;
-const fontByWeight: Partial<Record<'semibold' | 'regular', string>> = {}, widthsByFont = new Map<string, Map<string, number>>();
 const clearWidths = () => widthsByFont.clear();
-
-function getCtx(): CanvasRenderingContext2D | null {
-  if (sharedCtx === undefined) try { sharedCtx = document.createElement('canvas').getContext('2d'); } catch { sharedCtx = null; }
-  return sharedCtx;
-}
-
+function getCtx(): CanvasRenderingContext2D | null { if (sharedCtx === undefined) try { sharedCtx = document.createElement('canvas').getContext('2d'); } catch { sharedCtx = null; } return sharedCtx; }
 function resolveFont(weight: 'semibold' | 'regular'): string {
   const root = document.documentElement, theme = `${root.dataset.theme ?? ''}|${root.dataset.themeId ?? ''}|${root.style.cssText}`;
   if (theme !== cachedTheme) (cachedTheme = theme, (fontByWeight.semibold = fontByWeight.regular = undefined));
   if (!fontByWeight[weight]) {
-    const cs = getComputedStyle(root);
-    const wt = weight === 'regular' ? cs.getPropertyValue('--weight-regular').trim() || 400 : cs.getPropertyValue('--weight-semibold').trim() || 600;
+    const cs = getComputedStyle(root), wt = weight === 'regular' ? cs.getPropertyValue('--weight-regular').trim() || 400 : cs.getPropertyValue('--weight-semibold').trim() || 600;
     fontByWeight[weight] = `${wt} ${cs.getPropertyValue('--type-sm-size').trim()} ${cs.getPropertyValue('--font-sans')}`;
   }
   return fontByWeight[weight]!;
 }
-
-/** Resets shared canvas, font, and width caches (tests). */
 export function resetTextMeasurerCache() {
   if (fontsBound && typeof document !== 'undefined') document.fonts?.removeEventListener?.('loadingdone', clearWidths);
-  fontsBound = false;
-  sharedCtx = cachedTheme = fontByWeight.semibold = fontByWeight.regular = undefined;
-  widthsByFont.clear();
+  fontsBound = false; sharedCtx = cachedTheme = fontByWeight.semibold = fontByWeight.regular = undefined; widthsByFont.clear();
 }
-
-/** Measures 12 px label widths as drawn (`semibold` includes the 4 px halo; `regular` is for legends). */
 export function textMeasurer(weight: 'semibold' | 'regular' = 'semibold'): (t: string) => number {
   return (t: string): number => {
-    const ctx = getCtx();
-    if (!ctx) return labelWidth(t);
-    if (!fontsBound && typeof document !== 'undefined') {
-      fontsBound = true;
-      document.fonts?.addEventListener?.('loadingdone', clearWidths);
-      void document.fonts?.ready?.then(clearWidths, () => {});
-    }
-    let font: string;
-    try { font = resolveFont(weight); } catch { return labelWidth(t); }
-    const key = `${weight}|${font}`;
-    let cache = widthsByFont.get(key);
-    if (!cache) widthsByFont.set(key, (cache = new Map()));
-    const hit = cache.get(t);
-    if (hit !== undefined) return hit;
+    const ctx = getCtx(); if (!ctx) return labelWidth(t);
+    if (!fontsBound && typeof document !== 'undefined') { fontsBound = true; document.fonts?.addEventListener?.('loadingdone', clearWidths); void document.fonts?.ready?.then(clearWidths, () => {}); }
+    let font: string; try { font = resolveFont(weight); } catch { return labelWidth(t); }
+    const key = `${weight}|${font}`; let cache = widthsByFont.get(key); if (!cache) widthsByFont.set(key, (cache = new Map()));
+    const hit = cache.get(t); if (hit !== undefined) return hit;
     if (ctx.font !== font) ctx.font = font;
-    const w = ctx.measureText(t).width;
-    if (!w) return labelWidth(t);
+    const w = ctx.measureText(t).width; if (!w) return labelWidth(t);
     const measured = Math.ceil(w) + (weight === 'regular' ? 0 : 4);
     if (cache.size >= MAX_CACHE) cache.clear();
-    cache.set(t, measured);
-    return measured;
+    cache.set(t, measured); return measured;
   };
 }

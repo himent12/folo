@@ -25,8 +25,7 @@ import Select from '$lib/ui/Select';
 import Slider from '$lib/ui/Slider';
 import Switch from '$lib/ui/Switch';
 import { optimizerLabel } from '../run/runModel';
-import { DEFAULT_AUGMENT, IMGSZ_OPTIONS } from './draft';
-import { AMP_SPEEDUP } from './estimate';
+import { AMP_SPEEDUP, DEFAULT_AUGMENT, IMGSZ_OPTIONS } from './draft';
 import { LOCAL, type RunNewState } from './state';
 
 const BATCHES = ['8', '16', '32', '64'], OPTIMIZERS = ['auto', 'sgd', 'adamw', 'musgd'] as const;

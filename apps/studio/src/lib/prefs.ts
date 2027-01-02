@@ -15,10 +15,7 @@ interface Prefs {
 
 const KEY = 'folo.prefs';
 export const THEMES_KEY = 'folo.themes';
-const defaults: Prefs = {
-  theme: 'dark', darkTheme: 'dark', lightTheme: 'light', serverUrl: '', units: 'binary',
-  sidebarCollapsed: false, labelAgent: null, lossSmoothing: '0.98', lossScale: 'log',
-};
+const defaults: Prefs = { theme: 'dark', darkTheme: 'dark', lightTheme: 'light', serverUrl: '', units: 'binary', sidebarCollapsed: false, labelAgent: null, lossSmoothing: '0.98', lossScale: 'log' };
 const SYNC_KEYS = ['theme', 'darkTheme', 'lightTheme', 'units', 'sidebarCollapsed', 'labelAgent', 'lossSmoothing', 'lossScale'] as const;
 const isThemeId = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= 80;
 const oneOf = <T>(...vals: readonly T[]) => (v: unknown): v is T => vals.includes(v as T);
@@ -57,10 +54,7 @@ type ThemesChange = { put: CustomThemeFile[] } | { remove: string };
 function applyChange(themes: readonly CustomThemeFile[], change: ThemesChange): CustomThemeFile[] {
   if ('remove' in change) return themes.filter((t) => t.id !== change.remove);
   const out = [...themes];
-  for (const t of change.put) {
-    const at = out.findIndex((x) => x.id === t.id);
-    if (at >= 0) out[at] = t; else out.push(t);
-  }
+  for (const t of change.put) { const at = out.findIndex((x) => x.id === t.id); if (at >= 0) out[at] = t; else out.push(t); }
   return out;
 }
 
@@ -78,8 +72,7 @@ export class PrefsStore {
   #active = computed<Theme>(() => this.slotTheme(this.#resolved.get()));
 
   constructor() {
-    const p = stored() ?? { ...defaults };
-    this.#rest = p;
+    const p = (this.#rest = stored() ?? { ...defaults });
     this.#p = Object.fromEntries((Object.keys(defaults) as (keyof Prefs)[]).map((k) => [k, signal(p[k])])) as { [K in keyof Prefs]: Signal<Prefs[K]> };
     this.#customThemes.set(this.#current());
     if (typeof window === 'undefined') return;
@@ -100,14 +93,14 @@ export class PrefsStore {
   get activeTheme(): Theme { return this.#active.get(); }
   get darkTheme() { return this.#p.darkTheme.get(); }
   get lightTheme() { return this.#p.lightTheme.get(); }
+  get themesUnsaved(): boolean { return this.#themesUnsaved.get(); }
+  get customThemes(): readonly CustomThemeFile[] { return this.#customThemes.get(); }
+  get installedThemes(): readonly Theme[] { return this.#catalog.get().custom; }
+  themesFor(mode: Mode): readonly Theme[] { return this.#catalog.get()[mode]; }
   slotTheme(mode: Mode): Theme {
     const { byId } = this.#catalog.get(), t = byId.get(this.#p[mode === 'dark' ? 'darkTheme' : 'lightTheme'].get());
     return t && t.mode === mode ? t : byId.get(defaultThemeId(mode))!;
   }
-  themesFor(mode: Mode): readonly Theme[] { return this.#catalog.get()[mode]; }
-  get themesUnsaved(): boolean { return this.#themesUnsaved.get(); }
-  get customThemes(): readonly CustomThemeFile[] { return this.#customThemes.get(); }
-  get installedThemes(): readonly Theme[] { return this.#catalog.get().custom; }
 
   useTheme(id: string): boolean {
     const t = this.#catalog.peek().byId.get(id);
@@ -117,29 +110,26 @@ export class PrefsStore {
     if (mode !== 'system' && mode !== t.mode) this.theme = t.mode;
     return true;
   }
-
-  installThemes(files: readonly ParsedFile[]): ImportResult[] {
-    const { accepted, results } = importThemes(this.#current(), files);
-    if (accepted.length) this.#changeThemes({ put: accepted });
-    return results;
-  }
+  installThemes(files: readonly ParsedFile[]): ImportResult[] { const { accepted, results } = importThemes(this.#current(), files); if (accepted.length) this.#changeThemes({ put: accepted }); return results; }
   removeTheme(id: string) { this.#changeThemes({ remove: id }); }
+  cycleTheme() { this.theme = this.theme === 'dark' ? 'light' : this.theme === 'light' ? 'system' : 'dark'; }
 
-  #current(): CustomThemeFile[] {
-    const cur = storedThemes();
-    if (cur) this.#themesKnown = cur;
-    return this.#themesPending.reduce(applyChange, this.#themesKnown);
-  }
+  #current(): CustomThemeFile[] { const cur = storedThemes(); if (cur) this.#themesKnown = cur; return this.#themesPending.reduce(applyChange, this.#themesKnown); }
   #changeThemes(change: ThemesChange) {
     this.#themesPending.push(change);
     const themes = this.#current();
     this.#customThemes.set(themes);
-    try {
-      localStorage.setItem(THEMES_KEY, JSON.stringify(themes));
-      this.#themesKnown = themes; this.#themesPending = []; this.#themesUnsaved.set(false);
-    } catch { this.#themesUnsaved.set(true); }
+    try { localStorage.setItem(THEMES_KEY, JSON.stringify(themes)); this.#themesKnown = themes; this.#themesPending = []; this.#themesUnsaved.set(false); }
+    catch { this.#themesUnsaved.set(true); }
   }
   #set<K extends keyof Prefs>(key: K, v: Prefs[K]) { this.#p[key].set(v); this.#save(key); }
+  #save<K extends keyof Prefs>(key: K) {
+    this.#dirty.add(key);
+    const out = { ...(stored() ?? this.#rest) } as Record<keyof Prefs, unknown>;
+    for (const k of this.#dirty) out[k] = this.#p[k].peek();
+    this.#rest = out as Prefs;
+    try { localStorage.setItem(KEY, JSON.stringify(out)); localStorage.setItem('folo.theme', this.#rest.theme); this.#dirty.clear(); } catch { /* storage unavailable */ }
+  }
 
   get theme() { return this.#p.theme.get(); }
   set theme(v: ThemePref) { this.#set('theme', v); }
@@ -155,20 +145,6 @@ export class PrefsStore {
   set lossSmoothing(v: LossSmoothingPref) { this.#set('lossSmoothing', v); }
   get lossScale() { return this.#p.lossScale.get(); }
   set lossScale(v: LossScalePref) { this.#set('lossScale', v); }
-
-  cycleTheme() { this.theme = this.theme === 'dark' ? 'light' : this.theme === 'light' ? 'system' : 'dark'; }
-
-  #save<K extends keyof Prefs>(key: K) {
-    this.#dirty.add(key);
-    const out = { ...(stored() ?? this.#rest) } as Record<keyof Prefs, unknown>;
-    for (const k of this.#dirty) out[k] = this.#p[k].peek();
-    this.#rest = out as Prefs;
-    try {
-      localStorage.setItem(KEY, JSON.stringify(out));
-      localStorage.setItem('folo.theme', this.#rest.theme);
-      this.#dirty.clear();
-    } catch { /* storage unavailable */ }
-  }
 }
 
 export const prefs = new PrefsStore();

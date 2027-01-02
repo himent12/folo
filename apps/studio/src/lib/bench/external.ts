@@ -15,8 +15,7 @@ export interface ExternalSender {
 export interface SendProgress { sent: number; total: number; entry: BenchEntry | null }
 export interface ExternalPartSource {
   total: number; partsCount: number;
-  getPredictions: (signal?: AbortSignal) => Promise<BenchPrediction[]>;
-  getPart: (index: number, signal?: AbortSignal) => Promise<BenchPrediction[]>;
+  getPredictions: (signal?: AbortSignal) => Promise<BenchPrediction[]>; getPart: (index: number, signal?: AbortSignal) => Promise<BenchPrediction[]>;
 }
 export type SendExternalInput =
   | { name: string; scored: boolean; predictions: BenchPrediction[]; plan: BenchPlan }
@@ -30,9 +29,7 @@ export class ExternalSendError extends Error {
 }
 
 export const predictionKey = (image: string, condition: string | null | undefined, severity: number | null | undefined) => `${image}|${condition ?? ''}|${severity ?? ''}`;
-const num = (n: number) => n.toLocaleString('en-US');
-const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
-const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+const num = (n: number) => n.toLocaleString('en-US'), isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v), isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
 const f32 = (v: unknown) => { if (typeof v !== 'number') return `${JSON.stringify(v)}`; const f = Math.fround(v); return Object.is(f, -0) ? '-0' : String(f); };
 const getOr = <K, V>(m: Map<K, V>, k: K, init: () => V): V => { let v = m.get(k); if (v === undefined) m.set(k, (v = init())); return v; };
 
@@ -42,11 +39,8 @@ export const boxesKey = (boxes: unknown, scored = true): string =>
 
 export function parsePredictions(text: string): { records: unknown[] } | { error: string } {
   let json: unknown;
-  try { json = JSON.parse(text); }
-  catch (e) { return { error: `The file is not JSON: ${e instanceof Error ? e.message.replace(/^JSON\.parse: /, '') : 'it does not parse'}.` }; }
-  if (Array.isArray(json)) return { records: json };
-  if (isObj(json) && Array.isArray(json.predictions)) return { records: json.predictions };
-  return { error: 'Expected an object with a "predictions" array, or an array of records.' };
+  try { json = JSON.parse(text); } catch (e) { return { error: `The file is not JSON: ${e instanceof Error ? e.message.replace(/^JSON\.parse: /, '') : 'it does not parse'}.` }; }
+  return Array.isArray(json) ? { records: json } : isObj(json) && Array.isArray(json.predictions) ? { records: json.predictions } : { error: 'Expected an object with a "predictions" array, or an array of records.' };
 }
 
 export function parseAndCheckPredictions(text: string, ctx: PredictionContext): PredictionCheck {
@@ -55,13 +49,11 @@ export function parseAndCheckPredictions(text: string, ctx: PredictionContext): 
 }
 
 export function checkPredictions(records: readonly unknown[], ctx: PredictionContext, o: { part?: boolean; seen?: Set<string> } = {}): PredictionCheck {
-  const name = (id: string) => (ctx.names && Object.hasOwn(ctx.names, id) ? ctx.names[id]! : id), fail = (error: string): PredictionCheck => ({ ok: false, error });
-  const at = (i: number, msg: string) => fail(`Record ${i + 1}: ${msg}`);
+  const name = (id: string) => (ctx.names && Object.hasOwn(ctx.names, id) ? ctx.names[id]! : id), fail = (error: string): PredictionCheck => ({ ok: false, error }), at = (i: number, msg: string) => fail(`Record ${i + 1}: ${msg}`);
   if (!records.length && !o.part) return fail('The file has no records.');
   const known = ctx.imageIds ? new Set(ctx.imageIds) : null, planned = new Map(ctx.plan.conditions.map((c) => [c.condition, c.severities]));
   const seen = o.seen ?? new Set<string>(), here = new Map<string, string>(), under = new Map<string, Map<number, Set<string>>>(), clean = new Set<string>(), out: BenchPrediction[] = [];
   let boxes = 0, scores = false;
-
   for (let i = 0; i < records.length; i++) {
     const r = records[i];
     if (!isObj(r)) return at(i, 'is not an object.');
@@ -92,26 +84,19 @@ export function checkPredictions(records: readonly unknown[], ctx: PredictionCon
       if (![b.x1, b.y1, b.x2, b.y2].every((v) => isNum(v) && Number.isFinite(Math.fround(v)))) return at(i, `box ${k + 1}: "x1", "y1", "x2" and "y2" must be numbers (pixels).`);
       if (Math.fround(b.x2 as number) < Math.fround(b.x1 as number) || Math.fround(b.y2 as number) < Math.fround(b.y1 as number))
         return at(i, `box ${k + 1}: "x2" or "y2" is less than "x1" or "y1". A box is its corners in pixels, top-left (x1, y1) and bottom-right (x2, y2), not x, y, width, height.`);
-      if (b.score !== undefined) {
-        if (!isNum(b.score) || b.score < 0 || b.score > 1) return at(i, `box ${k + 1}: "score" must be between 0 and 1.`);
-        scores = true;
-      }
+      if (b.score !== undefined) { if (!isNum(b.score) || b.score < 0 || b.score > 1) return at(i, `box ${k + 1}: "score" must be between 0 and 1.`); scores = true; }
     }
     boxes += r.boxes.length;
-    if (cond === null) clean.add(r.image);
-    else getOr(getOr(under, cond, () => new Map()), sev as number, () => new Set()).add(r.image);
+    if (cond === null) clean.add(r.image); else getOr(getOr(under, cond, () => new Map()), sev as number, () => new Set()).add(r.image);
     out.push(r as unknown as BenchPrediction);
   }
   if (o.part) return { ok: true, predictions: out, summary: { images: clean.size, conditions: [...under.keys()], missing: [], boxes, scores } };
-
   const images = ctx.imageIds ?? [...clean], missingClean = images.filter((id) => !clean.has(id));
-  if (missingClean.length)
-    return fail(`Image "${missingClean[0]}" has no record without a condition${missingClean.length > 1 ? ` (and ${missingClean.length - 1} more)` : ''}: every unchanged image must be answered, with empty "boxes" when nothing was found.`);
-  for (const [cond, bySev] of under)
-    for (const s of planned.get(cond)!) {
-      const gap = images.find((id) => !bySev.get(s)?.has(id));
-      if (gap !== undefined) return fail(`${name(cond)} is answered in part: image "${gap}" at severity ${s} is missing. A condition is answered for every image at every planned severity, or left out.`);
-    }
+  if (missingClean.length) return fail(`Image "${missingClean[0]}" has no record without a condition${missingClean.length > 1 ? ` (and ${missingClean.length - 1} more)` : ''}: every unchanged image must be answered, with empty "boxes" when nothing was found.`);
+  for (const [cond, bySev] of under) for (const s of planned.get(cond)!) {
+    const gap = images.find((id) => !bySev.get(s)?.has(id));
+    if (gap !== undefined) return fail(`${name(cond)} is answered in part: image "${gap}" at severity ${s} is missing. A condition is answered for every image at every planned severity, or left out.`);
+  }
   const plannedIds = ctx.plan.conditions.map((c) => c.condition);
   return { ok: true, predictions: out, summary: { images: images.length, conditions: plannedIds.filter((c) => under.has(c)), missing: plannedIds.filter((c) => !under.has(c)), boxes, scores } };
 }
@@ -120,18 +105,12 @@ export const recordBytes = (p: BenchPrediction) => 48 + p.image.length + (p.cond
 export const estimateBytes = (ps: readonly BenchPrediction[]) => ps.reduce((n, p) => n + recordBytes(p), 32);
 
 export function partsOf(predictions: readonly BenchPrediction[], plan: BenchPlan, maxBytes = PART_BYTES): BenchPrediction[][] {
-  const order = new Map<string, number>([['|', 0]]);
+  const order = new Map<string, number>([['|', 0]]), passes = new Map<string, BenchPrediction[]>(), out: BenchPrediction[][] = [];
   for (const c of plan.conditions) for (const s of c.severities) order.set(`${c.condition}|${s}`, order.size);
-  const passes = new Map<string, BenchPrediction[]>();
   for (const p of predictions) getOr(passes, `${p.condition ?? ''}|${p.condition ? (p.severity ?? '') : ''}`, () => []).push(p);
-  const out: BenchPrediction[][] = [];
   for (const k of [...passes.keys()].sort((a, b) => (order.get(a) ?? order.size) - (order.get(b) ?? order.size) || a.localeCompare(b))) {
     let part: BenchPrediction[] = [], size = 32;
-    for (const p of passes.get(k)!) {
-      const b = recordBytes(p);
-      if (part.length && size + b > maxBytes) (out.push(part), (part = []), (size = 32));
-      part.push(p); size += b;
-    }
+    for (const p of passes.get(k)!) { const b = recordBytes(p); if (part.length && size + b > maxBytes) (out.push(part), (part = []), (size = 32)); part.push(p); size += b; }
     if (part.length) out.push(part);
   }
   return out;
@@ -139,7 +118,6 @@ export function partsOf(predictions: readonly BenchPrediction[], plan: BenchPlan
 
 export const partitionPredictions = (predictions: BenchPrediction[], plan: BenchPlan, maxBytes = PART_BYTES) =>
   estimateBytes(predictions) > maxBytes ? { small: null, parts: partsOf(predictions, plan, maxBytes) } : { small: predictions, parts: null };
-
 export const abortError = (signal: AbortSignal): Error => (signal.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError'));
 const stopReason = (signal: AbortSignal): unknown => signal.reason ?? new DOMException('Stopped', 'AbortError');
 const retryable = (e: unknown) => !(e instanceof ApiError) || e.status === 0 || e.status >= 500;
@@ -154,9 +132,7 @@ export function raceAbort<T>(p: Promise<T>, signal?: AbortSignal, onAbortReason:
   });
 }
 
-export async function sendExternal(
-  api: ExternalSender, o: SendExternalInput, progress: (p: SendProgress) => void = () => {}, signal?: AbortSignal, maxBytes = PART_BYTES,
-): Promise<BenchEntry> {
+export async function sendExternal(api: ExternalSender, o: SendExternalInput, progress: (p: SendProgress) => void = () => {}, signal?: AbortSignal, maxBytes = PART_BYTES): Promise<BenchEntry> {
   const race = <T>(p: Promise<T>) => raceAbort(p, signal, stopReason);
   const source: ExternalPartSource = 'source' in o ? o.source : (() => {
     const { parts } = partitionPredictions(o.predictions, o.plan, maxBytes);
@@ -164,8 +140,7 @@ export async function sendExternal(
   })();
   const { total } = source;
   if (source.partsCount === 0) {
-    const predictions = await race(source.getPredictions(signal));
-    const entry = await api.start({ name: o.name, contestant: { kind: 'external', scored: o.scored, predictions } });
+    const entry = await api.start({ name: o.name, contestant: { kind: 'external', scored: o.scored, predictions: await race(source.getPredictions(signal)) } });
     if (signal?.aborted) {
       let left: string | null = null;
       try { await api.remove(entry.id); } catch { left = `an entry “${o.name}” is still on the leaderboard: delete it there.`; }
@@ -173,23 +148,14 @@ export async function sendExternal(
     }
     return (progress({ sent: total, total, entry }), entry);
   }
-
   let entry = await api.start({ name: o.name, contestant: { kind: 'external', scored: o.scored, open: true, predictions: [] } }), sent = 0;
   progress({ sent, total, entry });
-  const once = async <T>(call: () => Promise<T>): Promise<T> => {
-    try { return await race(call()); }
-    catch (e) { if (signal?.aborted || !retryable(e)) throw e; return await race(call()); }
-  };
+  const once = async <T>(call: () => Promise<T>): Promise<T> => { try { return await race(call()); } catch (e) { if (signal?.aborted || !retryable(e)) throw e; return await race(call()); } };
   try {
-    for (let i = 0; i < source.partsCount; i++) {
-      const part = await race(source.getPart(i, signal));
-      entry = await once(() => api.send(entry.id, part));
-      progress({ sent: (sent += part.length), total, entry });
-    }
+    for (let i = 0; i < source.partsCount; i++) { const part = await race(source.getPart(i, signal)); entry = await once(() => api.send(entry.id, part)); progress({ sent: (sent += part.length), total, entry }); }
     let tries = 0;
     return await once(async () => {
-      try { return await api.finish(entry.id); }
-      catch (err) {
+      try { return await api.finish(entry.id); } catch (err) {
         if (tries++ === 0 || !(err instanceof ApiError && err.code === 'bench_entry_not_open')) throw err;
         const now = await api.get(entry.id);
         if (now.status !== 'done') throw err;
@@ -199,10 +165,8 @@ export async function sendExternal(
   } catch (e) {
     const name = `an unfinished entry “${o.name}”`;
     let left: string | null = null;
-    try {
-      await api.stop(entry.id);
-      try { await api.remove(entry.id); } catch { left = `${name} (stopped) is still on the leaderboard: delete it there.`; }
-    } catch { left = `${name} is still on the leaderboard: stop and delete it there.`; }
+    try { await api.stop(entry.id); try { await api.remove(entry.id); } catch { left = `${name} (stopped) is still on the leaderboard: delete it there.`; } }
+    catch { left = `${name} is still on the leaderboard: stop and delete it there.`; }
     throw new ExternalSendError(e, left);
   }
 }

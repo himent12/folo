@@ -36,8 +36,7 @@ describe('mock datasets, runs, queue, throughput, cloud & world models', () => {
     for (const s of specs) {
       for (let i = 0; i < 40; i++) for (const b of image(s, i).boxes) expect(b.x1 >= 0 && b.y1 >= 0 && b.x2 <= s.width && b.y2 <= s.height && b.x2 > b.x1 && b.class < s.classes.length).toBe(true);
       const st = stats(s), list = issues(s);
-      expect([st.class_counts.reduce((a, b) => a + b, 0), st.boxes_per_image_hist.counts.reduce((a, b) => a + b, 0), list.filter((i) => i.severity === 'error').length, list.filter((i) => i.kind === 'empty_image').length])
-        .toEqual([st.boxes, total(s), st.broken_labels, st.empty_images]);
+      expect([st.class_counts.reduce((a, b) => a + b, 0), st.boxes_per_image_hist.counts.reduce((a, b) => a + b, 0), list.filter((i) => i.severity === 'error').length, list.filter((i) => i.kind === 'empty_image').length]).toEqual([st.boxes, total(s), st.broken_labels, st.empty_images]);
     }
     const classes = ['bolt', 'nut', 'washer', 'screw', 'spring', 'rivet', 'pin', 'bearing'], metrics = { map50: 0.78, map50_95: 0.6, precision: 0.82, recall: 0.74 };
     const ev = synthEvaluation({ seed: 'm_test', classes, metrics });
@@ -53,8 +52,7 @@ describe('mock datasets, runs, queue, throughput, cloud & world models', () => {
     expect((await api.stopRun('run_7d1e')).status).toBe('stopping'); vi.advanceTimersByTime(2000); expect((await api.run('run_7d1e')).status).toBe('stopped');
 
     const api2 = mk(); await idle(api2);
-    const body = { name: 'n', classes: ['a'], imgsz: 320, seed: 0 };
-    for (const [images, status] of [[10.5, 422], [0, 400], [100_001, 400]] as const) await expect(api2.createSyntheticDataset({ ...body, images })).rejects.toMatchObject({ status, code: 'invalid_body' });
+    for (const [images, status] of [[10.5, 422], [0, 400], [100_001, 400]] as const) await expect(api2.createSyntheticDataset({ name: 'n', classes: ['a'], imgsz: 320, seed: 0, images })).rejects.toMatchObject({ status, code: 'invalid_body' });
     const ds = await api2.createSyntheticDataset({ name: 'tiny', images: 20, classes: ['a', 'b'], imgsz: 320, seed: 0 }), cfg = (await api2.run('run_31aa')).config;
     const rTiny = await api2.createRun({ ...cfg, name: 'tiny-n', dataset_id: ds.id, epochs: 2 }), evs: string[] = [];
     const offT = api2.runEvents(rTiny.id, { epoch: (e) => evs.push(`epoch ${e.epoch}`), status: (s) => evs.push(s.status) });
@@ -93,8 +91,7 @@ describe('mock datasets, runs, queue, throughput, cloud & world models', () => {
     await expect(mk('tensor-cores-off').createRun(ampCfg)).rejects.toMatchObject({ status: 501, code: 'not_supported' });
     const restarted = mk('amp-refused'); await expect(restarted.createRun(ampCfg)).rejects.toMatchObject({ status: 501, code: 'not_supported' });
     expect((await restarted.system()).capabilities?.amp.available).toBe(false);
-    const t = await a2.throughput(), e = await a2.estimateRun({ ...baseCfg, name: 'e', dataset_id: 'ds_shapes', arch: 'folo-n', epochs: 50, batch: 16, imgsz: 640, amp: false });
-    const cpu = await a2.estimateRun({ ...baseCfg, device: 'cpu' });
+    const t = await a2.throughput(), e = await a2.estimateRun({ ...baseCfg, name: 'e', dataset_id: 'ds_shapes', arch: 'folo-n', epochs: 50, batch: 16, imgsz: 640, amp: false }), cpu = await a2.estimateRun({ ...baseCfg, device: 'cpu' });
     expect([t.training[0]!.source, e.source, e.confidence, e.basis.exact, cpu.source, cpu.confidence, cpu.est_peak_vram_bytes]).toEqual(['measured', 'measured', 'high', true, 'reference', 'low', null]);
     expect((await a2.benchmark({})).training).toMatchObject({ arch: 'folo-n', imgsz: 320, source: 'measured', probes: 1 });
     const old = mk('no-throughput');
@@ -197,10 +194,8 @@ describe('mock datasets, runs, queue, throughput, cloud & world models', () => {
       await expect(api.createWorldSession(b)).rejects.toMatchObject({ status: 400, code: 'invalid_body' });
   });
 
-  it('reconciles vision benchmarks, conditions, CRUD, design agents, entries, external predictions, and self-improvement loops', async () => {
+  it('reconciles vision benchmark scores, conditions, CRUD, and design agents', async () => {
     vi.setSystemTime(Date.parse('2026-11-09T12:00:00Z'));
-    const toPreds = (images: BenchImage[], score = 0.9, cond?: string, sev?: number) => images.map((i) => ({ image: i.id, ...(cond ? { condition: cond, severity: sev } : {}), boxes: i.boxes.map((b) => ({ ...b, score })) }));
-    const stepUntil = async (done: () => Promise<boolean>, maxSteps = 200) => { for (let t = 0; t < maxSteps && !(await done()); t++) await vi.advanceTimersByTimeAsync(1000); };
     const expectConsistent = (r: BenchResult, benchImages: number, planConditions: number) => {
       const a = r.accuracy, s = r.entry.score!, op = labelOperatingPoint(r.self_labeling.curve);
       expect(a.map50_95).toBeCloseTo(a.per_class.reduce((acc, c) => acc + c.map50_95, 0) / a.per_class.length, 3);
@@ -249,6 +244,12 @@ describe('mock datasets, runs, queue, throughput, cloud & world models', () => {
     await expect(api.updateBench('bn_3c90', { plan })).rejects.toMatchObject({ status: 409, code: 'bench_frozen' });
     await expect(api.deleteBench('bn_3c90')).rejects.toMatchObject({ status: 409, code: 'bench_active' });
     await api.deleteBench('bn_9f03'); await expect(api.bench('bn_9f03')).rejects.toMatchObject({ status: 404 });
+  });
+
+  it('runs benchmark entries, external prediction uploads, and self-improvement loops', async () => {
+    vi.setSystemTime(Date.parse('2026-11-09T12:00:00Z'));
+    const toPreds = (images: BenchImage[], score = 0.9, cond?: string, sev?: number) => images.map((i) => ({ image: i.id, ...(cond ? { condition: cond, severity: sev } : {}), boxes: i.boxes.map((b) => ({ ...b, score })) }));
+    const stepUntil = async (done: () => Promise<boolean>, maxSteps = 200) => { for (let t = 0; t < maxSteps && !(await done()); t++) await vi.advanceTimersByTimeAsync(1000); };
 
     const eApi = mk();
     const me = await eApi.startBenchEntry('bn_3c90', { contestant: { kind: 'model', model_id: 'm_fast_n' }, max_images: 40 });
@@ -296,12 +297,11 @@ describe('mock datasets, runs, queue, throughput, cloud & world models', () => {
     expect(rankEntries([mkE('a', 'running', null, '2026-01-02'), mkE('b', 'done', 50, '2026-01-01'), mkE('c', 'done', 70, '2026-01-01'), mkE('d', 'failed', null, '2026-01-03')]).map((x) => x.id)).toEqual(['c', 'b', 'd', 'a']);
   });
 
-  it('seeds labeling jobs, streams batches, stops, validates edits/revisions, exports datasets, imports, and deduplicates uploads', async () => {
+  it('seeds labeling jobs, streams batches, validates edits/revisions/exports/dedup, and plans temporal label splits', async () => {
     vi.setSystemTime(Date.parse('2026-11-09T12:00:00Z'));
-    const balanced = (j: LabelJob) => j.counts.pending + j.counts.labeled + j.counts.failed === j.counts.images;
     const api = mk(), jobs = await api.labelJobs();
     expect(jobs.map((j) => j.name)).toEqual(['warehouse-bins', 'shapes-sorting', 'fasteners-review', 'parts-bench']);
-    for (const j of jobs) expect(balanced(j)).toBe(true);
+    for (const j of jobs) expect(j.counts.pending + j.counts.labeled + j.counts.failed).toBe(j.counts.images);
     await expect(mk('no-labeling').labelJobs()).rejects.toMatchObject({ status: 501, code: 'not_implemented' });
 
     const seen: { [K in keyof LabelEventMap]?: LabelEventMap[K][] } = {};
@@ -320,13 +320,10 @@ describe('mock datasets, runs, queue, throughput, cloud & world models', () => {
       await expect(mk().startLabeling('lb_7c21', { agent: 'claude', ...body })).rejects.toMatchObject({ status: 400, code: 'invalid_body' });
     expect((await mk('all-agents').startLabeling('lb_7c21', { agent: 'antigravity', model: 'gemini-4-neon-xhigh' })).run).toMatchObject({ effort: 'high' });
 
-    const ed = mk(), img = (await ed.labelImages('lb_7c21', { limit: 1 })).images[0]!;
-    const original = await ed.labelJob('lb_7c21');
+    const ed = mk(), img = (await ed.labelImages('lb_7c21', { limit: 1 })).images[0]!, original = await ed.labelJob('lb_7c21');
     await ed.updateLabelJob(original.id, { instructions: 'updated', expect: { instructions: original.instructions } });
-    await expect(ed.updateLabelJob(original.id, { name: 'stale', instructions: 'old', expect: { instructions: original.instructions } }))
-      .rejects.toMatchObject({ status: 409, code: 'label_job_changed' });
-    expect(await ed.updateLabelJob(original.id, { name: 'fresh', expect: { name: original.name } }))
-      .toMatchObject({ name: 'fresh', instructions: 'updated' });
+    await expect(ed.updateLabelJob(original.id, { name: 'stale', instructions: 'old', expect: { instructions: original.instructions } })).rejects.toMatchObject({ status: 409, code: 'label_job_changed' });
+    expect(await ed.updateLabelJob(original.id, { name: 'fresh', expect: { name: original.name } })).toMatchObject({ name: 'fresh', instructions: 'updated' });
     expect(await ed.updateLabelImage('lb_7c21', img.id, [{ class: 1, x1: -20, y1: 10, x2: 50, y2: img.height + 40 }])).toMatchObject({ status: 'labeled', source: 'manual', boxes: [{ class: 1, x1: 0, y1: 10, x2: 50, y2: img.height }] });
     const target = (await ed.labelImages('lb_51d0', { limit: 23 })).images[22]!, rev = boxRevision(target.boxes);
     await ed.updateLabelImage('lb_51d0', target.id, [], rev);
@@ -339,57 +336,27 @@ describe('mock datasets, runs, queue, throughput, cloud & world models', () => {
     expect([(await ed.importLabelImages(job.id, 'D:/data/fasteners-mini')).added.length, (await ed.importLabelImages(job.id, 'D:/data/fasteners-mini')).skipped.length]).toEqual([24, 24]);
 
     vi.stubGlobal('createImageBitmap', async () => ({ width: 64, height: 48, close() {} }));
-    const file = (name: string, bytes: string) => new File([bytes], name, { type: 'image/jpeg' });
-    const up = await ed.createLabelJob({ name: 'up', classes: ['a'] });
+    const file = (name: string, bytes: string) => new File([bytes], name, { type: 'image/jpeg' }), up = await ed.createLabelJob({ name: 'up', classes: ['a'] });
     expectTypeOf<Api['addLabelImages']>().returns.toEqualTypeOf<Promise<LabelImagesAdded>>();
     await ed.addLabelImages(up.id, [file('a.jpg', 'AAAA')]);
     const again = await ed.addLabelImages(up.id, [file('copy.jpg', 'AAAA'), file('b.jpg', 'BBBB')]);
     expect([again.added.map((i) => i.file), again.skipped.length]).toEqual([['b.jpg'], 1]);
-  });
-});
 
-describe('mock temporal label splits', () => {
-  const temporal = { split_strategy: 'temporal_blocks' } as const;
-  const frame = (id: string, provenance: SplitCandidateImage['provenance']): SplitCandidateImage => ({
-    id, file: id, status: 'labeled', reviewed: true, provenance, contentKey: id, dhash: null, lumaGrid: null,
-  });
-
-  it('applies explicit validation overrides to both reviewed and unreviewed test hints', () => {
-    const reserved = frame('v', { clip: 'a', split_hint: 'test' });
-    const unreviewed = { ...frame('u', reserved.provenance), reviewed: false };
-    const plan = planMockLabelSplit([frame('t', { clip: 'b' }), reserved, unreviewed], {
-      ...temporal, reviewed_only: true, val_clips: [' a ', 'a'],
-    });
-    expect(plan.val).toEqual([reserved]);
-    expect(plan.test).toEqual([]);
-    expect(plan.unreviewedReservedTest).toEqual([]);
-    expect(plan.summary.warnings).toEqual(["Clip 'a' had split_hint 'test' overridden to 'val' by val_clips."]);
+    // Temporal label splits
+    const temporal = { split_strategy: 'temporal_blocks' } as const;
+    const frame = (id: string, provenance: SplitCandidateImage['provenance']): SplitCandidateImage => ({ id, file: id, status: 'labeled', reviewed: true, provenance, contentKey: id, dhash: null, lumaGrid: null });
+    const reserved = frame('v', { clip: 'a', split_hint: 'test' }), unreviewed = { ...frame('u', reserved.provenance), reviewed: false };
+    const p1 = planMockLabelSplit([frame('t', { clip: 'b' }), reserved, unreviewed], { ...temporal, reviewed_only: true, val_clips: [' a ', 'a'] });
+    expect([p1.val, p1.test, p1.unreviewedReservedTest, p1.summary.warnings]).toEqual([[reserved], [], [], ["Clip 'a' had split_hint 'test' overridden to 'val' by val_clips."]]);
     expect(() => planMockLabelSplit([], { ...temporal, val_clips: [' a '], test_clips: ['a'] })).toThrow(/both val_clips and test_clips/);
-  });
 
-  it('protects the last training frame from overlapping validation, even without a timestamp', () => {
     const val = frame('v', { clip: 'a', timestamp_ms: 1000, split_hint: 'val' });
     for (const timestamp_ms of [500, null]) {
-      const train = frame('t', { clip: 'a', timestamp_ms });
-      const plan = planMockLabelSplit([train, val], { ...temporal, guard_gap_s: 1 });
-      expect(plan.train).toEqual([train]);
-      expect(plan.val).toEqual([]);
-      expect(plan.summary.excluded_guard_gap).toBe(1);
+      const train = frame('t', { clip: 'a', timestamp_ms }), p = planMockLabelSplit([train, val], { ...temporal, guard_gap_s: 1 });
+      expect([p.train, p.val, p.summary.excluded_guard_gap]).toEqual([[train], [], 1]);
     }
-  });
-
-  it('breaks identical temporal and filename ties in input order', () => {
-    const frames = ['z', 'a'].map((id) => ({ ...frame(id, { clip: 'a', timestamp_ms: 0, frame_index: 1 }), file: 'same' }));
-    const plan = planMockLabelSplit(frames, { ...temporal, val_fraction: 0.5 });
-    expect(plan.val.map((im) => im.id)).toEqual(['a']);
-  });
-
-  it('retains the full holdout but samples three names when no frame is eligible', () => {
-    const files = ['d', 'b', 'a', 'c', 'e'];
-    const frames = files.map((id) => ({ ...frame(id, { clip: 'a', split_hint: 'test' }), reviewed: false }));
-    const plan = planMockLabelSplit(frames, { ...temporal, reviewed_only: true });
-    expect(plan.unreviewedReservedTest).toEqual(files);
-    expect(plan.summary).toMatchObject({ eligible_images: 0, excluded_unreviewed: 5, train_images: 0, val_images: 0, test_images: 0 });
-    expect(plan.summary.warnings).toEqual([expect.stringContaining('(d, b, a (+2 more))'), expect.stringContaining('All 5 labeled')]);
+    expect(planMockLabelSplit(['z', 'a'].map((id) => ({ ...frame(id, { clip: 'a', timestamp_ms: 0, frame_index: 1 }), file: 'same' })), { ...temporal, val_fraction: 0.5 }).val.map((im) => im.id)).toEqual(['a']);
+    const files = ['d', 'b', 'a', 'c', 'e'], pEmpty = planMockLabelSplit(files.map((id) => ({ ...frame(id, { clip: 'a', split_hint: 'test' }), reviewed: false })), { ...temporal, reviewed_only: true });
+    expect([pEmpty.unreviewedReservedTest, pEmpty.summary, pEmpty.summary.warnings]).toEqual([files, expect.objectContaining({ eligible_images: 0, excluded_unreviewed: 5, train_images: 0, val_images: 0, test_images: 0 }), [expect.stringContaining('(d, b, a (+2 more))'), expect.stringContaining('All 5 labeled')]]);
   });
 });

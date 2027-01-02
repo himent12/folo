@@ -13,7 +13,7 @@ import { FROM_SCRATCH } from '$lib/lineage';
 import { scoreText } from '$lib/scoreSummary';
 import { latencyMs, latencyRange, measuredLatency } from '$lib/throughput';
 import Badge from '$lib/ui/Badge';
-import { balanced } from '$lib/ui/balancedGrid';
+import { balanced } from '$lib/ui/internal';
 import Field from '$lib/ui/Field.tsx';
 import Ident from '$lib/ui/Ident';
 import InfoButton from '$lib/ui/InfoButton';
@@ -23,8 +23,7 @@ import Segmented from '$lib/ui/Segmented';
 import Select from '$lib/ui/Select';
 import Skeleton from '$lib/ui/Skeleton';
 import { PROBLEM_LABEL, type ListedDataset } from '../datasets/problem';
-import { noValNote, type FormErrors } from './draft';
-import { arches, archesForFamily } from './estimate';
+import { arches, archesForFamily, noValNote, type FormErrors } from './draft';
 import type { RunNewState } from './state';
 import { usePhone } from '../routeUi';
 

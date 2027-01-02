@@ -98,7 +98,7 @@ export class Screens {
   }
 }
 
-const files = import.meta.glob<ScreenModule>(['./routes/*.tsx', '!./routes/*.test.tsx', '!./routes/*.testing.tsx', '!./routes/NotFound.tsx']);
+const files = import.meta.glob<ScreenModule>(['./routes/*.tsx', '!./routes/*.test.tsx', '!./routes/*.testing.tsx']);
 
 /** The app's screens; each load retries previously failed stylesheets without blocking the chunk. */
 export const screens = new Screens((name) => {

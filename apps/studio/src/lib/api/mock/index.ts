@@ -1,6 +1,4 @@
 // In-browser mock of the Studio API (`?mock=1`): training runs, agent labeling, vision benchmarks, and inference.
-// Extends `./server` (scenarios, throughput, shared state, system, datasets, models, cloud compute).
-
 import { ApiError, type Api, type BenchEventHandlers, type LabelEventHandlers, type RlEventHandlers, type RunEventHandlers, type WeightsFormat, type WorldEventHandlers } from '../client';
 import type {
   BenchEntryImagesQuery, BenchImageOptions, BenchImagesQuery, BenchPrediction, Box, CliCommand, CloudConnection,
@@ -25,81 +23,49 @@ import { image, imageIndex, specs, toDataset, total, type MockDatasetSpec } from
 import { mockAgents } from './label';
 import { hash, rng } from './rng';
 import { badBody, badConfig, byCreatedDesc, checkInt, conflict, EventHub, hex, imageSize, inventBoxes, iso, mustFind, notImpl, predictBoxes, r2, round, shortId, sleep, sliceLogs, withDuplicates, type Scored } from './util';
-import {
-  archInfo, cloudFinish, cloudOf, DEVICE, epochAt, epochLog, history, loopStart, optimizerSteps, progressAt,
-  startLogs, stepAt, toRun, trainEnd, withResolved, type RunProfile,
-} from './runs';
+import { archInfo, cloudFinish, cloudOf, DEVICE, epochAt, epochLog, history, loopStart, optimizerSteps, progressAt, startLogs, stepAt, toRun, trainEnd, withResolved, type RunProfile } from './runs';
 import { mockEffectiveInference, MockServer, STALE_AFTER } from './server';
 
 export type { Scenario } from './server';
 export { capabilities } from './server';
 
-const AMP_HINT =
-  'set `amp: false` to train in f32, or restart this server with tensor cores (`folo serve --tensor-cores`, or ' +
-  "FOLO_GPU_TENSOR_CORES=1) on a GPU that has them; GET /api/system's `capabilities.amp` says when amp is available";
+const AMP_HINT = 'set `amp: false` to train in f32, or restart this server with tensor cores (`folo serve --tensor-cores`, or FOLO_GPU_TENSOR_CORES=1) on a GPU that has them; GET /api/system\'s `capabilities.amp` says when amp is available';
 
 export class MockApi extends MockServer implements Api {
-  #hub = new EventHub<RunEventHandlers>();
-  #notes = new Map<string, LogLine[]>();
-  #benchSeeded = false;
-  #warm = new Set<string>();
-
-  // ---------- training run helpers ----------
+  #hub = new EventHub<RunEventHandlers>(); #notes = new Map<string, LogLine[]>(); #benchSeeded = false; #warm = new Set<string>();
 
   #toRun(p: RunProfile, now: number): Run {
     const i = this.state.queue.indexOf(p.id);
     p.datasetName ??= this.state.datasets.find((d) => d.id === p.config.dataset_id)?.name;
     return {
-      ...toRun(p, now),
-      queue_position: i < 0 ? null : i + 1,
+      ...toRun(p, now), queue_position: i < 0 ? null : i + 1,
       ...(p.datasetName ? { dataset: { name: p.datasetName, classes: p.classNames } } : {}),
       ...(p.cloud && this.state.cloudOn ? { cloud_preemption: { retries: 0, max_retries: p.maxPreemptRetries ?? DEFAULT_MAX_PREEMPT_RETRIES, recovering: false } } : {}),
     };
   }
-
-  #note(id: string, message: string) {
-    const line: LogLine = { t: iso(Date.now()), level: 'info', message };
-    this.#notes.set(id, [...(this.#notes.get(id) ?? []), line]);
-    this.#hub.emit(id, (h) => h.log?.(line));
-  }
-
+  #note(id: string, message: string) { const line: LogLine = { t: iso(Date.now()), level: 'info', message }; this.#notes.set(id, [...(this.#notes.get(id) ?? []), line]); this.#hub.emit(id, (h) => h.log?.(line)); }
   #profile = (id: string): RunProfile => mustFind(this.state.runs, (r) => r.id === id, 'run_not_found', `No run with id ${id}.`);
   #withWeights = (c: TrainConfig): TrainConfig => (c.weights ? { ...c, arch: this.findModel(c.weights).arch } : c);
-
   #refuseAmp(c: TrainConfig) {
     if (!c.amp) return;
     const caps = this.capabilities();
     if (c.device !== 'cpu' && caps.amp.available) return;
-    const reason = c.device === 'cpu'
-      ? 'mixed-precision training (amp) needs a GPU with tensor cores (f16 cooperative matrices): the run is on the CPU; train without amp (f32), or on such a GPU'
-      : (caps.amp.reason ?? 'mixed-precision training (amp) is not available on this server');
-    throw new ApiError(501, 'not_supported', reason, AMP_HINT);
+    throw new ApiError(501, 'not_supported', c.device === 'cpu' ? 'mixed-precision training (amp) needs a GPU with tensor cores (f16 cooperative matrices): the run is on the CPU; train without amp (f32), or on such a GPU' : (caps.amp.reason ?? 'mixed-precision training (amp) is not available on this server'), AMP_HINT);
   }
-
   #checkGpu(device: string) {
     const gpu = /^gpu:(\d+)$/.exec(device), gpus = gpu ? this.gpus() : null;
     if (gpu && !gpus!.some((g) => g.ordinal === Number(gpu[1])))
       throw new ApiError(404, 'device_not_found', `device ${device} is not available: this machine has no such GPU; FOLO can use ${['cpu', ...gpus!.map((g) => `gpu:${g.ordinal}`)].join(', ')}`, `this machine has ${gpus!.map((g) => `gpu:${g.ordinal} (${g.name}, ${g.backend})`).join(', ')}, cpu; use device \`auto\` (the GPU when there is one) or \`cpu\``);
   }
-
   #cli(c: TrainConfig): CliCommand {
-    const ds = this.spec(c.dataset_id);
-    const m = c.weights ? this.allModels().find((x) => x.id === c.weights) : undefined;
+    const ds = this.spec(c.dataset_id), m = c.weights ? this.allModels().find((x) => x.id === c.weights) : undefined;
     const cmd = trainCommand(c, ds.path, m && m.source !== 'published' ? { ...m, path: `D:/folo/models/${m.name}.folo` } : m);
     return { cli: cmd.line, argv: ['folo', ...cmd.argv] };
   }
-
   #makeProfile(c: TrainConfig, ds: MockDatasetSpec, id: string, now: number, extra: Partial<RunProfile> & { startedAt: number | null; device: string }): RunProfile {
     const sizeIdx = Math.max(0, archScaleRank(c.arch));
-    return withResolved({
-      id, name: c.name, config: c, classes: ds.classes.length, classNames: [...ds.classes],
-      classEase: ds.classes.map((_, i) => 0.85 + 0.3 * rng(hash(id) + i)()),
-      stepsPerEpoch: optimizerSteps(ds.splits.train, c.batch), epochSeconds: 600 / Math.max(1, c.epochs),
-      mapMax: 0.55 + sizeIdx * 0.04, tau: Math.max(4, c.epochs / 7), imgsPerS: [520, 320, 170, 130, 70][sizeIdx] ?? 200,
-      createdAt: now, modelId: `m_${id.slice(4)}`, ...extra,
-    }, ds.splits.train);
+    return withResolved({ id, name: c.name, config: c, classes: ds.classes.length, classNames: [...ds.classes], classEase: ds.classes.map((_, i) => 0.85 + 0.3 * rng(hash(id) + i)()), stepsPerEpoch: optimizerSteps(ds.splits.train, c.batch), epochSeconds: 600 / Math.max(1, c.epochs), mapMax: 0.55 + sizeIdx * 0.04, tau: Math.max(4, c.epochs / 7), imgsPerS: [520, 320, 170, 130, 70][sizeIdx] ?? 200, createdAt: now, modelId: `m_${id.slice(4)}`, ...extra }, ds.splits.train);
   }
-
   #cloudTarget(want: { connection_id: string; offer_id: string; max_hours?: number | null; swarm_size?: number | null }, device: string, refuse = true, kind = 'run'): { conn: CloudConnection; offer: CloudOffer; hours: number } {
     const conn = this.cloudConnection(want.connection_id), width = want.swarm_size ?? 1;
     if (!validSwarmSize(width) || (width > 1 && conn.provider !== 'colab')) throw badConfig('Choose between 1 and 8 GPUs on Google Colab, or one on other providers.');
@@ -111,45 +77,27 @@ export class MockApi extends MockServer implements Api {
     if (refuse && offer.availability === 'none') throw conflict('cloud_refused', `${conn.name} has no ${offer.gpu} (${offer.detail ?? offer.id}) available right now`, 'Pick another GPU, or try again later.');
     return { conn, offer, hours };
   }
-
   #compute(c: TrainConfig, refuse = true) {
     if (!c.compute || !this.state.cloudOn) return null;
     if (isFolo2Arch(c.arch)) throw badConfig('folo2 architectures are not supported for cloud runs yet (train locally, or use folo-n..folo-x for cloud compute)');
     return this.#cloudTarget(c.compute, c.device, refuse);
   }
-
   #createCloudRun(c: TrainConfig, ds: MockDatasetSpec, cloud: { conn: CloudConnection; offer: CloudOffer; hours: number }, maxPreemptRetries?: number): Run {
     const now = Date.now(), id = shortId('run', c.name + now + this.state.nextId++), nonce = hex(hash(`${id}:nonce`));
     const provisions = PROVIDERS.find((x) => x.id === cloud.conn.provider)?.provisions ?? false;
-    const timeline: CloudTimeline = {
-      connectionId: cloud.conn.id, provider: cloud.conn.provider, offer: cloud.offer, maxHours: cloud.hours,
-      instanceId: provisions ? `ci_${nonce}` : null, instanceName: `folo-${id}-${nonce}`, providerRef: (hash(`${id}:pod`) >>> 0).toString(36).padStart(7, '0'),
-      launchedAt: now, provisionMs: provisions ? 2000 : 0, bootMs: 2000, syncMs: 2000, uploadBytes: total(ds) * 90_000, weightsBytes: archInfo[c.arch].params * 32,
-    };
-    const p = this.#makeProfile({ ...c, compute: { ...c.compute!, max_hours: cloud.hours } }, ds, id, now, {
-      startedAt: trainAt(timeline), device: `NVIDIA GeForce ${cloud.offer.gpu} (vulkan)`, cloud: timeline,
-      ...(maxPreemptRetries !== undefined ? { maxPreemptRetries } : {}),
-    });
+    const timeline: CloudTimeline = { connectionId: cloud.conn.id, provider: cloud.conn.provider, offer: cloud.offer, maxHours: cloud.hours, instanceId: provisions ? `ci_${nonce}` : null, instanceName: `folo-${id}-${nonce}`, providerRef: (hash(`${id}:pod`) >>> 0).toString(36).padStart(7, '0'), launchedAt: now, provisionMs: provisions ? 2000 : 0, bootMs: 2000, syncMs: 2000, uploadBytes: total(ds) * 90_000, weightsBytes: archInfo[c.arch].params * 32 };
+    const p = this.#makeProfile({ ...c, compute: { ...c.compute!, max_hours: cloud.hours } }, ds, id, now, { startedAt: trainAt(timeline), device: `NVIDIA GeForce ${cloud.offer.gpu} (vulkan)`, cloud: timeline, ...(maxPreemptRetries !== undefined ? { maxPreemptRetries } : {}) });
     this.state.runs.unshift(p); this.state.created.add(p.id);
     return this.#toRun(p, now);
   }
 
-  // ---------- runs ----------
-
   runs(): Promise<Run[]> { return this.call(() => { const now = Date.now(); return this.state.runs.map((p) => this.#toRun(p, now)).sort(byCreatedDesc); }); }
   run(id: string): Promise<Run> { return this.call(() => this.#toRun(this.#profile(id), Date.now())); }
-  runCli(id: string): Promise<CliCommand> {
-    return this.call(() => {
-      if (this.scenario === 'no-throughput') throw this.noRoute(`GET /api/runs/${id}/cli`);
-      return this.#cli(this.#profile(id).config);
-    }, 80);
-  }
-
+  runCli(id: string): Promise<CliCommand> { return this.call(() => { if (this.scenario === 'no-throughput') throw this.noRoute(`GET /api/runs/${id}/cli`); return this.#cli(this.#profile(id).config); }, 80); }
   createRun(body: TrainConfig, opts?: CreateRunOptions): Promise<Run> {
     return this.call(() => {
-      const ds = this.spec(body.dataset_id);
+      const ds = this.spec(body.dataset_id), maxPreemptRetries = opts?.max_preempt_retries;
       if ([...body.name].length > 64) throw badConfig('name: must be at most 64 characters');
-      const maxPreemptRetries = opts?.max_preempt_retries;
       if (maxPreemptRetries !== undefined) {
         if (!body.compute) throw badConfig('max_preempt_retries is only valid for cloud runs (set `compute` alongside it)');
         checkInt(maxPreemptRetries, 0, MAX_PREEMPT_RETRIES, `max_preempt_retries must be in 0..=${MAX_PREEMPT_RETRIES}, got ${maxPreemptRetries}`, badConfig);
@@ -158,8 +106,7 @@ export class MockApi extends MockServer implements Api {
       if (cloud) return this.#createCloudRun(c, ds, cloud, maxPreemptRetries);
       if (this.scenario === 'gpu-unplugged' && c.device === 'gpu:1') this.state.unplugged = true;
       this.#checkGpu(c.device);
-      if (c.head !== undefined && c.head !== 'o2m' && c.head !== 'o2o')
-        throw badBody(`field \`head\`: unknown variant \`${String(c.head)}\`, expected \`o2m\` or \`o2o\``);
+      if (c.head !== undefined && c.head !== 'o2m' && c.head !== 'o2o') throw badBody(`field \`head\`: unknown variant \`${String(c.head)}\`, expected \`o2m\` or \`o2o\``);
       if (c.amp && this.scenario === 'amp-refused') this.state.ampRefused = true;
       this.#refuseAmp(c);
       const now = Date.now(), id = shortId('run', c.name + now + this.state.nextId++);
@@ -168,32 +115,24 @@ export class MockApi extends MockServer implements Api {
       return this.#toRun(p, now);
     }, 300);
   }
-
   estimateRun(body: TrainConfig): Promise<RunEstimate> {
     return this.call(() => {
       if (this.scenario === 'no-throughput') throw this.noRoute('POST /api/runs/estimate');
-      const ds = this.spec(body.dataset_id);
-      this.#checkGpu(body.device);
-      const c = this.#withWeights(body);
-      if (!c.compute) this.#refuseAmp(c);
-      const cloud = this.#compute(c, false);
-      const est = { ...this.state.throughput.estimate(c, ds.splits.train, ds.splits.val, cloud?.offer.gpu), cli: this.#cli(c).cli };
-      const price = cloud?.offer.price_per_hour;
+      const ds = this.spec(body.dataset_id); this.#checkGpu(body.device);
+      const c = this.#withWeights(body); if (!c.compute) this.#refuseAmp(c);
+      const cloud = this.#compute(c, false), est = { ...this.state.throughput.estimate(c, ds.splits.train, ds.splits.val, cloud?.offer.gpu), cli: this.#cli(c).cli }, price = cloud?.offer.price_per_hour;
       if (!cloud || price == null) return est;
       const usd = (s: number) => r2(price * (s / 3600));
       return { ...est, cost: { price_per_hour: price, est_usd: usd(est.est_total_s), est_usd_low: usd(est.est_total_s_low), est_usd_high: usd(est.est_total_s_high), max_usd: r2(price * cloud.hours) } };
     }, 120);
   }
-
   resumeRun(id: string): Promise<Run> { return this.call(() => { this.#profile(id); throw notImpl('Resuming runs needs a real server.', 'Start folo serve without --mock to resume from checkpoints.'); }, 200); }
-
   stopRun(id: string): Promise<Run> {
     return this.call(() => {
       const p = this.#profile(id), now = Date.now(), { done, status } = progressAt(p, now);
       if (status !== 'running' && status !== 'queued') throw conflict('run_not_running', `Run ${p.name} is ${status}; only queued or running runs can be stopped.`);
       if (p.cloud) {
-        p.cloud.endAt = Math.min(now, trainEnd(p));
-        const end = cloudFinish({ ...p, cloud: p.cloud });
+        p.cloud.endAt = Math.min(now, trainEnd(p)); const end = cloudFinish({ ...p, cloud: p.cloud });
         if (status === 'queued') { p.startedAt = null; p.neverStarted = true; }
         p.terminal = { status: 'stopped', atEpoch: done, at: end, stoppingUntil: end };
         return this.#toRun(p, now);
@@ -205,62 +144,41 @@ export class MockApi extends MockServer implements Api {
       return this.#toRun(p, now);
     });
   }
-
   deleteRun(id: string): Promise<void> {
     return this.call(() => {
       const p = this.#profile(id), status = progressAt(p, Date.now()).status;
-      if (!(status === 'queued' && !p.cloud) && ['queued', 'running', 'stopping'].includes(status))
-        throw conflict('run_active', `Run ${p.name} is ${status}.`, 'Stop it first.');
-      this.state.queue = this.state.queue.filter((x) => x !== id);
-      this.state.runs = this.state.runs.filter((r) => r.id !== id);
+      if (!(status === 'queued' && !p.cloud) && ['queued', 'running', 'stopping'].includes(status)) throw conflict('run_active', `Run ${p.name} is ${status}.`, 'Stop it first.');
+      this.state.queue = this.state.queue.filter((x) => x !== id); this.state.runs = this.state.runs.filter((r) => r.id !== id);
     });
   }
-
   moveRun(id: string, req: QueueRequest): Promise<Run> {
     return this.call(() => {
       const p = this.#profile(id), action = 'action' in req, position = 'position' in req;
-      if (action === position || (position && !(Number.isInteger(req.position) && req.position >= 1)))
-        throw badBody('give exactly one of `action` and `position` (a place from 1)');
+      if (action === position || (position && !(Number.isInteger(req.position) && req.position >= 1))) throw badBody('give exactly one of `action` and `position` (a place from 1)');
       const now = Date.now(), from = this.state.queue.indexOf(id), order = applyQueueMove(this.state.queue, id, req);
-      if (!order) {
-        const status = progressAt(p, now).status;
-        throw conflict('run_not_queued', `run '${id}' ${status === 'queued' ? 'is starting' : `is ${status}`}, not waiting in the queue`, 'only runs waiting in the queue (with a queue_position) can be moved');
-      }
+      if (!order) { const status = progressAt(p, now).status; throw conflict('run_not_queued', `run '${id}' ${status === 'queued' ? 'is starting' : `is ${status}`}, not waiting in the queue`, 'only runs waiting in the queue (with a queue_position) can be moved'); }
       this.state.queue = order;
-      const start = action && req.action === 'start';
-      if (start) this.schedule(now);
+      const start = action && req.action === 'start'; if (start) this.schedule(now);
       const to = this.state.queue.indexOf(id), place = `${to + 1} of ${this.state.queue.length}`;
-      this.#note(id, start ? (to < 0 ? 'start requested: starting now' : `start requested: moved to the front (${place}); it starts when the active run ends`)
-        : from === to ? `queue position unchanged (${place})` : `moved in the queue to position ${place}`);
+      this.#note(id, start ? (to < 0 ? 'start requested: starting now' : `start requested: moved to the front (${place}); it starts when the active run ends`) : from === to ? `queue position unchanged (${place})` : `moved in the queue to position ${place}`);
       return this.#toRun(p, now);
     }, 160);
   }
-
   runMetrics(id: string, _signal?: AbortSignal, every = 4): Promise<RunMetrics> {
-    return this.call(() => {
-      const p = this.#profile(id), now = Date.now();
-      return history(p.loop && p.startedAt !== null ? { ...p, startedAt: loopStart(p, now), loop: false } : p, now, every);
-    }, 220);
+    return this.call(() => { const p = this.#profile(id), now = Date.now(); return history(p.loop && p.startedAt !== null ? { ...p, startedAt: loopStart(p, now), loop: false } : p, now, every); }, 220);
   }
-
   runSamples(id: string, epoch?: number): Promise<RunSamples> {
     return this.call(() => {
       const p = this.#profile(id), done = Math.floor(progressAt(p, Date.now()).done), e = Math.max(0, Math.min(done - 1, (epoch ?? done) - 1));
       const ds = this.state.datasets.find((d) => d.id === p.config.dataset_id) ?? specs.find((d) => d.id === p.config.dataset_id) ?? this.spec(p.config.dataset_id);
-      const quality = done > 0 ? epochAt(p, e).val.map50_95 : 0, fromTrain = ds.splits.val === 0;
-      const pool = fromTrain ? ds.splits.train : ds.splits.val, first = fromTrain ? 0 : ds.splits.train, n = Math.min(16, pool);
+      const quality = done > 0 ? epochAt(p, e).val.map50_95 : 0, fromTrain = ds.splits.val === 0, pool = fromTrain ? ds.splits.train : ds.splits.val, first = fromTrain ? 0 : ds.splits.train, n = Math.min(16, pool);
       const samples: Sample[] = Array.from({ length: n }, (_, i) => {
         const img = image(ds, first + Math.floor((i * pool) / n));
-        return {
-          image_id: img.id, dataset_id: ds.id, width: img.width, height: img.height, truth: img.boxes,
-          pred: predictBoxes(img.boxes, img.width, img.height, quality, hash(p.id) + i * 977 + e * 13, ds.classes.length)
-            .filter((b) => b.score >= 0.25).map((b) => ({ ...b, name: ds.classes[b.class] ?? `class ${b.class}` })),
-        };
+        return { image_id: img.id, dataset_id: ds.id, width: img.width, height: img.height, truth: img.boxes, pred: predictBoxes(img.boxes, img.width, img.height, quality, hash(p.id) + i * 977 + e * 13, ds.classes.length).filter((b) => b.score >= 0.25).map((b) => ({ ...b, name: ds.classes[b.class] ?? `class ${b.class}` })) };
       });
       return { epoch: e + 1, samples };
     }, 260);
   }
-
   runLogs(id: string, limit = 500): Promise<RunLogs> {
     return this.call(() => {
       const p = this.#profile(id), notes = this.#notes.get(id) ?? [], now = Date.now(), ds = specs.find((s) => s.id === p.config.dataset_id);
@@ -272,60 +190,30 @@ export class MockApi extends MockServer implements Api {
       return { lines: sliceLogs([...cloud, ...lines, ...notes].sort((a, b) => a.t.localeCompare(b.t)), limit) };
     }, 120);
   }
-
-  /** Shared SSE poll-loop setup for runs, labeling, and benchmark streams. */
   #pollStream(enabled: boolean, intervalMs: number, onConn: ((s: 'open' | 'reconnecting') => void) | undefined, subscribe: () => () => void, initial: () => void, tick: (now: number) => void): () => void {
-    if (this.scenario === 'loading' || this.scenario === 'error' || !enabled) {
-      if (this.scenario === 'error') setTimeout(() => onConn?.('reconnecting'), 500);
-      return () => {};
-    }
-    const unsub = subscribe();
-    const t0 = setTimeout(() => { onConn?.('open'); try { initial(); } catch { /* Deleted meanwhile. */ } }, 30);
+    if (this.scenario === 'loading' || this.scenario === 'error' || !enabled) { if (this.scenario === 'error') setTimeout(() => onConn?.('reconnecting'), 500); return () => {}; }
+    const unsub = subscribe(), t0 = setTimeout(() => { onConn?.('open'); try { initial(); } catch {} }, 30);
     let dropped = false;
-    const timer = setInterval(() => {
-      if (this.scenario === 'stale' && Date.now() - this.state.t0 > STALE_AFTER) {
-        if (!dropped) onConn?.('reconnecting');
-        dropped = true;
-        return;
-      }
-      tick(Date.now());
-    }, intervalMs);
+    const timer = setInterval(() => { if (this.scenario === 'stale' && Date.now() - this.state.t0 > STALE_AFTER) { if (!dropped) onConn?.('reconnecting'); dropped = true; return; } tick(Date.now()); }, intervalMs);
     return () => { clearTimeout(t0); clearInterval(timer); unsub(); };
   }
-
   runEvents(id: string, h: RunEventHandlers): () => void {
     const p = this.state.runs.find((r) => r.id === id);
     if (!p && this.scenario !== 'loading' && this.scenario !== 'error') return () => {};
-    const ds = p ? specs.find((s) => s.id === p.config.dataset_id) : undefined;
-    const place = () => { const i = this.state.queue.indexOf(id); return i < 0 ? null : { position: i + 1, waiting: this.state.queue.length }; };
-    const cloudKey = (c: RunCloud) => JSON.stringify([c.phase, c.instance_id, c.deadline, c.synced]);
-    const now0 = Date.now();
+    const ds = p ? specs.find((s) => s.id === p.config.dataset_id) : undefined, place = () => { const i = this.state.queue.indexOf(id); return i < 0 ? null : { position: i + 1, waiting: this.state.queue.length }; };
+    const cloudKey = (c: RunCloud) => JSON.stringify([c.phase, c.instance_id, c.deadline, c.synced]), now0 = Date.now();
     let last = p ? progressAt(p, now0) : { done: 0, status: 'queued' as const };
-    let [lastPlace, lastStart, lastStep, lastEpoch, lastCloud, cloudSent] = [
-      JSON.stringify(place()), p ? loopStart(p, now0) : 0, p ? Math.floor(last.done * p.stepsPerEpoch) : 0,
-      Math.floor(last.done), p?.cloud ? cloudOf({ ...p, cloud: p.cloud }, now0) : null, now0,
-    ];
+    let [lastPlace, lastStart, lastStep, lastEpoch, lastCloud, cloudSent] = [JSON.stringify(place()), p ? loopStart(p, now0) : 0, p ? Math.floor(last.done * p.stepsPerEpoch) : 0, Math.floor(last.done), p?.cloud ? cloudOf({ ...p, cloud: p.cloud }, now0) : null, now0];
     return this.#pollStream(!!p, 100, (s) => h.connection?.(s), () => this.#hub.subscribe(id, h), () => h.status?.({ status: last.status, error: p!.terminal?.error ?? null }), (now) => {
       this.schedule(now);
-      const q = place(), qk = JSON.stringify(q);
-      if (qk !== lastPlace) { lastPlace = qk; if (q) h.queue?.(q); }
+      const q = place(), qk = JSON.stringify(q); if (qk !== lastPlace) { lastPlace = qk; if (q) h.queue?.(q); }
       const cur = progressAt(p!, now), start = loopStart(p!, now);
-      if (p!.loop && p!.startedAt !== null && start !== lastStart) {
-        [lastStart, lastStep, lastEpoch] = [start, -1, 0];
-        h.status?.({ status: 'running', error: null });
-        for (const l of startLogs(p!, start, ds?.name ?? p!.config.dataset_id, ds?.splits.train ?? 0)) h.log?.(l);
-        h.reconnect?.();
-      }
+      if (p!.loop && p!.startedAt !== null && start !== lastStart) { [lastStart, lastStep, lastEpoch] = [start, -1, 0]; h.status?.({ status: 'running', error: null }); for (const l of startLogs(p!, start, ds?.name ?? p!.config.dataset_id, ds?.splits.train ?? 0)) h.log?.(l); h.reconnect?.(); }
       if (cur.status === 'running') { const step = Math.floor(cur.done * p!.stepsPerEpoch); if (step !== lastStep) { lastStep = step; h.step?.(stepAt(p!, step)); } }
-      if (cur.status !== 'queued') {
-        const ep = Math.floor(cur.done);
-        while (lastEpoch < ep) { const e = epochAt(p!, lastEpoch++); h.epoch?.(e); for (const l of epochLog(p!, e, start)) h.log?.(l); }
-      }
+      if (cur.status !== 'queued') { const ep = Math.floor(cur.done); while (lastEpoch < ep) { const e = epochAt(p!, lastEpoch++); h.epoch?.(e); for (const l of epochLog(p!, e, start)) h.log?.(l); } }
       if (p!.cloud && lastCloud) {
         const c = cloudOf({ ...p!, cloud: p!.cloud }, now);
-        const moved = c.progress?.done_bytes !== lastCloud.progress?.done_bytes && now - cloudSent >= 1000;
-        const billed = c.cost_usd !== lastCloud.cost_usd && now - cloudSent >= 60_000;
-        if (cloudKey(c) !== cloudKey(lastCloud) || moved || billed) { lastCloud = c; cloudSent = now; h.cloud?.(c); }
+        if (cloudKey(c) !== cloudKey(lastCloud) || (c.progress?.done_bytes !== lastCloud.progress?.done_bytes && now - cloudSent >= 1000) || (c.cost_usd !== lastCloud.cost_usd && now - cloudSent >= 60_000)) { lastCloud = c; cloudSent = now; h.cloud?.(c); }
       }
       if (cur.status !== last.status) h.status?.({ status: cur.status, error: p!.terminal?.error ?? null, ...(p!.terminal?.errorCode ? { error_code: p!.terminal.errorCode } : {}) });
       if (cur.status === 'stopped' && last.status !== 'stopped') h.log?.({ t: iso(now), level: 'warn', message: `stopped by user at epoch ${Math.floor(cur.done) + 1}; last checkpoint kept` });
@@ -333,31 +221,24 @@ export class MockApi extends MockServer implements Api {
     });
   }
 
-  // ---------- agent labeling ----------
-  #abortable<T>(signal: AbortSignal | undefined, msg: string, run: () => Promise<T>): Promise<T> {
-    return signal?.aborted ? Promise.reject(new DOMException(msg, 'AbortError')) : run();
-  }
+  #abortable = <T>(signal: AbortSignal | undefined, msg: string, run: () => Promise<T>): Promise<T> => (signal?.aborted ? Promise.reject(new DOMException(msg, 'AbortError')) : run());
   #lbl = <T>(path: string, fn: (l: typeof this.state.label, now: number) => T | Promise<T>, latency?: number): Promise<T> =>
     this.featureCall(this.labeling(), path, 'Agent labeling needs a real server.', 'Start folo serve without --mock to label images.', () => fn(this.state.label, Date.now()), latency);
-
-  labelAgents() { return this.#lbl('GET /api/label/agents', () => mockAgents(this.scenario === 'all-agents'), 80); }
-  labelJobs() { return this.#lbl('GET /api/label/jobs', (l, t) => l.jobs(t)); }
-  labelJob(id: string) { return this.#lbl(`GET /api/label/jobs/${id}`, (l, t) => l.job(id, t)); }
-  createLabelJob(body: CreateLabelJob, signal?: AbortSignal) {
-    return this.#abortable(signal, 'Request aborted.', () => this.#lbl('POST /api/label/jobs', (l, t) => { if (signal?.aborted) throw new DOMException('Request aborted.', 'AbortError'); return l.create(body, t); }, 300));
-  }
-  updateLabelJob(id: string, body: UpdateLabelJob) { return this.#lbl(`PUT /api/label/jobs/${id}`, (l, t) => l.update(id, body, t)); }
-  deleteLabelJob(id: string) { return this.#lbl(`DELETE /api/label/jobs/${id}`, (l, t) => l.delete(id, t)); }
-  labelImages(jobId: string, q: LabelImagesQuery = {}) { return this.#lbl(`GET /api/label/jobs/${jobId}/images`, (l, t) => l.images(jobId, q, t), 90); }
-  importLabelImages(jobId: string, path: string) { return this.#lbl(`POST /api/label/jobs/${jobId}/images`, (l, t) => l.importPath(jobId, path, t), 500); }
-  updateLabelImage(jobId: string, imageId: string, boxes: Box[], expect?: string) { return this.#lbl(`PUT /api/label/jobs/${jobId}/images/${imageId}`, (l, t) => l.updateImage(jobId, imageId, boxes, t, expect)); }
-  reviewLabelImage(jobId: string, imageId: string, reviewed: boolean, expect?: string) { return this.#lbl(`PUT /api/label/jobs/${jobId}/images/${imageId}`, (l, t) => l.reviewImage(jobId, imageId, reviewed, t, expect)); }
-  deleteLabelImage(jobId: string, imageId: string) { return this.#lbl(`DELETE /api/label/jobs/${jobId}/images/${imageId}`, (l, t) => l.deleteImage(jobId, imageId, t)); }
-  startLabeling(jobId: string, body: StartLabeling) { return this.#lbl(`POST /api/label/jobs/${jobId}/start`, (l, t) => l.start(jobId, body, t), 200); }
-  stopLabeling(jobId: string) { return this.#lbl(`POST /api/label/jobs/${jobId}/stop`, (l, t) => l.stop(jobId, t)); }
-  labelLogs(jobId: string, limit = 500) { return this.#lbl(`GET /api/label/jobs/${jobId}/logs`, (l, t) => l.logs(jobId, limit, t), 120); }
-  async labelImageUrl(jobId: string, imageId: string, thumb?: number) { return this.state.label.imageUrl(jobId, imageId, thumb); }
-
+  labelAgents = () => this.#lbl('GET /api/label/agents', () => mockAgents(this.scenario === 'all-agents'), 80);
+  labelJobs = () => this.#lbl('GET /api/label/jobs', (l, t) => l.jobs(t));
+  labelJob = (id: string) => this.#lbl(`GET /api/label/jobs/${id}`, (l, t) => l.job(id, t));
+  createLabelJob = (body: CreateLabelJob, signal?: AbortSignal) => this.#abortable(signal, 'Request aborted.', () => this.#lbl('POST /api/label/jobs', (l, t) => { if (signal?.aborted) throw new DOMException('Request aborted.', 'AbortError'); return l.create(body, t); }, 300));
+  updateLabelJob = (id: string, body: UpdateLabelJob) => this.#lbl(`PUT /api/label/jobs/${id}`, (l, t) => l.update(id, body, t));
+  deleteLabelJob = (id: string) => this.#lbl(`DELETE /api/label/jobs/${id}`, (l, t) => l.delete(id, t));
+  labelImages = (jobId: string, q: LabelImagesQuery = {}) => this.#lbl(`GET /api/label/jobs/${jobId}/images`, (l, t) => l.images(jobId, q, t), 90);
+  importLabelImages = (jobId: string, path: string) => this.#lbl(`POST /api/label/jobs/${jobId}/images`, (l, t) => l.importPath(jobId, path, t), 500);
+  updateLabelImage = (jobId: string, imageId: string, boxes: Box[], expect?: string) => this.#lbl(`PUT /api/label/jobs/${jobId}/images/${imageId}`, (l, t) => l.updateImage(jobId, imageId, boxes, t, expect));
+  reviewLabelImage = (jobId: string, imageId: string, reviewed: boolean, expect?: string) => this.#lbl(`PUT /api/label/jobs/${jobId}/images/${imageId}`, (l, t) => l.reviewImage(jobId, imageId, reviewed, t, expect));
+  deleteLabelImage = (jobId: string, imageId: string) => this.#lbl(`DELETE /api/label/jobs/${jobId}/images/${imageId}`, (l, t) => l.deleteImage(jobId, imageId, t));
+  startLabeling = (jobId: string, body: StartLabeling) => this.#lbl(`POST /api/label/jobs/${jobId}/start`, (l, t) => l.start(jobId, body, t), 200);
+  stopLabeling = (jobId: string) => this.#lbl(`POST /api/label/jobs/${jobId}/stop`, (l, t) => l.stop(jobId, t));
+  labelLogs = (jobId: string, limit = 500) => this.#lbl(`GET /api/label/jobs/${jobId}/logs`, (l, t) => l.logs(jobId, limit, t), 120);
+  labelImageUrl = async (jobId: string, imageId: string, thumb?: number) => this.state.label.imageUrl(jobId, imageId, thumb);
   addLabelImages(jobId: string, files: File[], onprogress?: (p: UploadProgress) => void, meta?: readonly UploadImageMeta[], signal?: AbortSignal) {
     return this.#abortable(signal, 'Upload aborted.', () => this.#lbl(`POST /api/label/jobs/${jobId}/images`, async (l) => {
       const resolved = resolveUploadMeta(files, meta, badBody);
@@ -371,172 +252,122 @@ export class MockApi extends MockServer implements Api {
       return (await uploadInChunks(files, send, onprogress, resolved, { makeError: badBody }, signal)) ?? { added: [], skipped: [], job: l.job(jobId, Date.now()) };
     }));
   }
+  previewLabelDataset = (jobId: string, body: LabelDatasetRequest, signal?: AbortSignal) => this.#abortable(signal, 'Request aborted.', () => this.#lbl(`POST /api/label/jobs/${jobId}/dataset/preview`, (l, t) => l.previewDataset(jobId, body, t), 120));
+  createLabelDataset = (jobId: string, body: LabelDatasetRequest, signal?: AbortSignal) => this.#abortable(signal, 'Request aborted.', () => this.#lbl(`POST /api/label/jobs/${jobId}/dataset`, (l, t) => {
+    if (signal?.aborted) throw new DOMException('Request aborted.', 'AbortError');
+    const spec = l.dataset(jobId, body, this.state.datasets.map((d) => d.name), t);
+    this.state.datasets.unshift(spec); l.announce(jobId, t);
+    return toDataset(spec, this.state.t0, true);
+  }, 700));
+  labelEvents = (jobId: string, h: LabelEventHandlers): (() => void) => this.#pollStream(this.labeling(), 250, (s) => h.connection?.(s), () => this.state.label.subscribe(jobId, h), () => h.job?.(this.state.label.job(jobId, Date.now())), (now) => this.state.label.tick(jobId, now));
 
-  previewLabelDataset(jobId: string, body: LabelDatasetRequest, signal?: AbortSignal) {
-    return this.#abortable(signal, 'Request aborted.', () => this.#lbl(`POST /api/label/jobs/${jobId}/dataset/preview`, (l, t) => l.previewDataset(jobId, body, t), 120));
-  }
-
-  createLabelDataset(jobId: string, body: LabelDatasetRequest, signal?: AbortSignal) {
-    return this.#abortable(signal, 'Request aborted.', () => this.#lbl(`POST /api/label/jobs/${jobId}/dataset`, (l, t) => {
-      if (signal?.aborted) throw new DOMException('Request aborted.', 'AbortError');
-      const spec = l.dataset(jobId, body, this.state.datasets.map((d) => d.name), t);
-      this.state.datasets.unshift(spec);
-      l.announce(jobId, t);
-      return toDataset(spec, this.state.t0, true);
-    }, 700));
-  }
-
-  labelEvents(jobId: string, h: LabelEventHandlers): () => void {
-    return this.#pollStream(this.labeling(), 250, (s) => h.connection?.(s), () => this.state.label.subscribe(jobId, h), () => h.job?.(this.state.label.job(jobId, Date.now())), (now) => this.state.label.tick(jobId, now));
-  }
-
-  // ---------- vision benchmarks ----------
   #benchState(): MockBench {
-    if (!this.#benchSeeded) {
-      this.#benchSeeded = true;
-      if (this.scenario !== 'empty') seedBenches(this.state.bench, this.state.t0, { loopAtGen0: this.scenario === 'bench-loop-gen0', failedOnly: this.scenario === 'bench-failed-only' });
-    }
+    if (!this.#benchSeeded) { this.#benchSeeded = true; if (this.scenario !== 'empty') seedBenches(this.state.bench, this.state.t0, { loopAtGen0: this.scenario === 'bench-loop-gen0', failedOnly: this.scenario === 'bench-failed-only' }); }
     return this.state.bench;
   }
   #bn = <T>(path: string, fn: (b: MockBench, now: number) => T | Promise<T>, latency?: number): Promise<T> =>
     this.featureCall(this.benching(), path, 'Vision benchmarks need a real server.', 'Start folo serve without --mock to make benchmarks.', () => fn(this.#benchState(), Date.now()), latency);
+  benchCatalog = () => this.#bn('GET /api/bench/catalog', (b) => b.catalog(), 60);
+  benches = () => this.#bn('GET /api/bench/benchmarks', (b, t) => b.list(t));
+  bench = (id: string) => this.#bn(`GET /api/bench/benchmarks/${id}`, (b, t) => b.get(id, t));
+  createBench = (body: CreateBench) => this.#bn('POST /api/bench/benchmarks', (b, t) => b.create(body, t), 600);
+  updateBench = (id: string, body: UpdateBench) => this.#bn(`PUT /api/bench/benchmarks/${id}`, (b, t) => b.update(id, body, t));
+  deleteBench = (id: string) => this.#bn(`DELETE /api/bench/benchmarks/${id}`, (b, t) => b.delete(id, t));
+  benchImages = (id: string, q: BenchImagesQuery = {}) => this.#bn(`GET /api/bench/benchmarks/${id}/images`, (b, t) => b.images(id, q, t), 90);
+  benchImageUrl = async (id: string, imageId: string, opts: BenchImageOptions = {}) => this.#benchState().imageUrl(id, imageId, opts);
+  benchEntries = (id: string) => this.#bn(`GET /api/bench/benchmarks/${id}/entries`, (b, t) => b.entries(id, t));
+  startBenchEntry = (id: string, body: StartBenchEntry) => this.#bn(`POST /api/bench/benchmarks/${id}/entries`, (b, t) => b.start(id, body, t), body.contestant.kind === 'external' ? 900 : 250);
+  benchEntry = (id: string, entryId: string) => this.#bn(`GET /api/bench/benchmarks/${id}/entries/${entryId}`, (b, t) => b.entry(id, entryId, t));
+  benchResult = (id: string, entryId: string) => this.#bn(`GET /api/bench/benchmarks/${id}/entries/${entryId}/result`, (b, t) => b.result(id, entryId, t), 160);
+  benchEntryImages = (id: string, entryId: string, q: BenchEntryImagesQuery = {}) => this.#bn(`GET /api/bench/benchmarks/${id}/entries/${entryId}/images`, (b, t) => b.entryImages(id, entryId, q, t), 160);
+  stopBenchEntry = (id: string, entryId: string) => this.#bn(`POST /api/bench/benchmarks/${id}/entries/${entryId}/stop`, (b, t) => b.stopEntry(id, entryId, t));
+  sendBenchPredictions = (id: string, entryId: string, predictions: BenchPrediction[]) => this.#bn(`POST /api/bench/benchmarks/${id}/entries/${entryId}/predictions`, (b, t) => b.sendPredictions(id, entryId, predictions, t), 300);
+  finishBenchEntry = (id: string, entryId: string) => this.#bn(`POST /api/bench/benchmarks/${id}/entries/${entryId}/finish`, (b, t) => b.finishEntry(id, entryId, t), 600);
+  deleteBenchEntry = (id: string, entryId: string) => this.#bn(`DELETE /api/bench/benchmarks/${id}/entries/${entryId}`, (b, t) => b.deleteEntry(id, entryId, t));
+  benchLoops = (id: string) => this.#bn(`GET /api/bench/benchmarks/${id}/loops`, (b, t) => b.loops(id, t));
+  startBenchLoop = (id: string, body: StartBenchLoop) => this.#bn(`POST /api/bench/benchmarks/${id}/loops`, (b, t) => b.startLoop(id, body, t), 300);
+  benchLoop = (id: string, loopId: string) => this.#bn(`GET /api/bench/benchmarks/${id}/loops/${loopId}`, (b, t) => b.loop(id, loopId, t));
+  stopBenchLoop = (id: string, loopId: string) => this.#bn(`POST /api/bench/benchmarks/${id}/loops/${loopId}/stop`, (b, t) => b.stopLoop(id, loopId, t));
+  deleteBenchLoop = (id: string, loopId: string) => this.#bn(`DELETE /api/bench/benchmarks/${id}/loops/${loopId}`, (b, t) => b.deleteLoop(id, loopId, t));
+  designBench = (id: string, body: DesignBench) => this.#bn(`POST /api/bench/benchmarks/${id}/design`, async (b, t) => { b.design(id, body, t); if (this.latency > 0) await sleep(this.scenario === 'bench-agent-fails' ? 2200 : 3800); return b.design(id, body, Date.now()); }, 80);
+  benchEvents = (id: string, h: BenchEventHandlers): (() => void) => this.#pollStream(this.benching() && this.scenario !== 'no-throughput', 250, (s) => h.connection?.(s), () => this.#benchState().subscribe(id, h), () => h.bench?.(this.#benchState().get(id, Date.now())), (now) => this.#benchState().tick(id, now));
 
-  benchCatalog() { return this.#bn('GET /api/bench/catalog', (b) => b.catalog(), 60); }
-  benches() { return this.#bn('GET /api/bench/benchmarks', (b, t) => b.list(t)); }
-  bench(id: string) { return this.#bn(`GET /api/bench/benchmarks/${id}`, (b, t) => b.get(id, t)); }
-  createBench(body: CreateBench) { return this.#bn('POST /api/bench/benchmarks', (b, t) => b.create(body, t), 600); }
-  updateBench(id: string, body: UpdateBench) { return this.#bn(`PUT /api/bench/benchmarks/${id}`, (b, t) => b.update(id, body, t)); }
-  deleteBench(id: string) { return this.#bn(`DELETE /api/bench/benchmarks/${id}`, (b, t) => b.delete(id, t)); }
-  benchImages(id: string, q: BenchImagesQuery = {}) { return this.#bn(`GET /api/bench/benchmarks/${id}/images`, (b, t) => b.images(id, q, t), 90); }
-  async benchImageUrl(id: string, imageId: string, opts: BenchImageOptions = {}) { return this.#benchState().imageUrl(id, imageId, opts); }
-  benchEntries(id: string) { return this.#bn(`GET /api/bench/benchmarks/${id}/entries`, (b, t) => b.entries(id, t)); }
-  startBenchEntry(id: string, body: StartBenchEntry) { return this.#bn(`POST /api/bench/benchmarks/${id}/entries`, (b, t) => b.start(id, body, t), body.contestant.kind === 'external' ? 900 : 250); }
-  benchEntry(id: string, entryId: string) { return this.#bn(`GET /api/bench/benchmarks/${id}/entries/${entryId}`, (b, t) => b.entry(id, entryId, t)); }
-  benchResult(id: string, entryId: string) { return this.#bn(`GET /api/bench/benchmarks/${id}/entries/${entryId}/result`, (b, t) => b.result(id, entryId, t), 160); }
-  benchEntryImages(id: string, entryId: string, q: BenchEntryImagesQuery = {}) { return this.#bn(`GET /api/bench/benchmarks/${id}/entries/${entryId}/images`, (b, t) => b.entryImages(id, entryId, q, t), 160); }
-  stopBenchEntry(id: string, entryId: string) { return this.#bn(`POST /api/bench/benchmarks/${id}/entries/${entryId}/stop`, (b, t) => b.stopEntry(id, entryId, t)); }
-  sendBenchPredictions(id: string, entryId: string, predictions: BenchPrediction[]) { return this.#bn(`POST /api/bench/benchmarks/${id}/entries/${entryId}/predictions`, (b, t) => b.sendPredictions(id, entryId, predictions, t), 300); }
-  finishBenchEntry(id: string, entryId: string) { return this.#bn(`POST /api/bench/benchmarks/${id}/entries/${entryId}/finish`, (b, t) => b.finishEntry(id, entryId, t), 600); }
-  deleteBenchEntry(id: string, entryId: string) { return this.#bn(`DELETE /api/bench/benchmarks/${id}/entries/${entryId}`, (b, t) => b.deleteEntry(id, entryId, t)); }
-  benchLoops(id: string) { return this.#bn(`GET /api/bench/benchmarks/${id}/loops`, (b, t) => b.loops(id, t)); }
-  startBenchLoop(id: string, body: StartBenchLoop) { return this.#bn(`POST /api/bench/benchmarks/${id}/loops`, (b, t) => b.startLoop(id, body, t), 300); }
-  benchLoop(id: string, loopId: string) { return this.#bn(`GET /api/bench/benchmarks/${id}/loops/${loopId}`, (b, t) => b.loop(id, loopId, t)); }
-  stopBenchLoop(id: string, loopId: string) { return this.#bn(`POST /api/bench/benchmarks/${id}/loops/${loopId}/stop`, (b, t) => b.stopLoop(id, loopId, t)); }
-  deleteBenchLoop(id: string, loopId: string) { return this.#bn(`DELETE /api/bench/benchmarks/${id}/loops/${loopId}`, (b, t) => b.deleteLoop(id, loopId, t)); }
-  designBench(id: string, body: DesignBench) {
-    return this.#bn(`POST /api/bench/benchmarks/${id}/design`, async (b, t) => {
-      b.design(id, body, t);
-      if (this.latency > 0) await sleep(this.scenario === 'bench-agent-fails' ? 2200 : 3800);
-      return b.design(id, body, Date.now());
-    }, 80);
-  }
-  benchEvents(id: string, h: BenchEventHandlers): () => void {
-    return this.#pollStream(this.benching() && this.scenario !== 'no-throughput', 250, (s) => h.connection?.(s), () => this.#benchState().subscribe(id, h), () => h.bench?.(this.#benchState().get(id, Date.now())), (now) => this.#benchState().tick(id, now));
-  }
-
-  // ---------- world models ----------
   #w = <T>(path: string, fn: (w: typeof this.state.world, now: number) => T, latency?: number): Promise<T> =>
     this.featureCall(this.worldOn(), path, 'World models are not enabled on this server.', 'Upgrade folo serve to a build with world_models support.', () => fn(this.state.world, Date.now()), latency);
-
-  worldEnvs() { return this.#w('GET /api/world/envs', (w) => w.envs(), 50); }
-  async startWorldRl(): Promise<never> { throw new ApiError(501, 'not_implemented', 'Demo mode cannot train a policy.'); }
-  worldRl() { return this.startWorldRl(); }
-  cancelWorldRl() { return this.startWorldRl(); }
-  worldDatasets() { return this.#w('GET /api/world/datasets', (w) => w.datasets()); }
-  worldDataset(id: string) { return this.#w(`GET /api/world/datasets/${id}`, (w) => w.dataset(id)); }
-  registerWorldDataset(body: RegisterWorldDataset) { return this.#w('POST /api/world/datasets', (w) => w.registerDataset(body), 240); }
-  createSyntheticWorldDataset(body: SyntheticWorldDataset) { return this.#w('POST /api/world/datasets/synthetic', (w) => w.createSyntheticDataset(body), 350); }
-  deleteWorldDataset(id: string) { return this.#w(`DELETE /api/world/datasets/${id}`, (w) => w.deleteDataset(id)); }
-  worldDatasetEpisodes(id: string, q: WorldEpisodesQuery = {}) { return this.#w(`GET /api/world/datasets/${id}/episodes`, (w) => w.datasetEpisodes(id, q), 70); }
-  worldEpisode(datasetId: string, episodeId: string) { return this.#w(`GET /api/world/datasets/${datasetId}/episodes/${episodeId}`, (w) => w.episode(datasetId, episodeId), 70); }
-  async worldFrameUrl(url: string) { return this.state.world.frameUrl(url); }
-  worldRuns() { return this.#w('GET /api/world/runs', (w, t) => w.runs(t)); }
-  worldRun(id: string) { return this.#w(`GET /api/world/runs/${id}`, (w, t) => w.run(id, t)); }
+  worldEnvs = () => this.#w('GET /api/world/envs', (w) => w.envs(), 50);
+  startWorldRl = async (): Promise<never> => { throw new ApiError(501, 'not_implemented', 'Demo mode cannot train a policy.'); };
+  worldRl = () => this.startWorldRl();
+  cancelWorldRl = () => this.startWorldRl();
+  worldDatasets = () => this.#w('GET /api/world/datasets', (w) => w.datasets());
+  worldDataset = (id: string) => this.#w(`GET /api/world/datasets/${id}`, (w) => w.dataset(id));
+  registerWorldDataset = (body: RegisterWorldDataset) => this.#w('POST /api/world/datasets', (w) => w.registerDataset(body), 240);
+  createSyntheticWorldDataset = (body: SyntheticWorldDataset) => this.#w('POST /api/world/datasets/synthetic', (w) => w.createSyntheticDataset(body), 350);
+  deleteWorldDataset = (id: string) => this.#w(`DELETE /api/world/datasets/${id}`, (w) => w.deleteDataset(id));
+  worldDatasetEpisodes = (id: string, q: WorldEpisodesQuery = {}) => this.#w(`GET /api/world/datasets/${id}/episodes`, (w) => w.datasetEpisodes(id, q), 70);
+  worldEpisode = (datasetId: string, episodeId: string) => this.#w(`GET /api/world/datasets/${datasetId}/episodes/${episodeId}`, (w) => w.episode(datasetId, episodeId), 70);
+  worldFrameUrl = async (url: string) => this.state.world.frameUrl(url);
+  worldRuns = () => this.#w('GET /api/world/runs', (w, t) => w.runs(t));
+  worldRun = (id: string) => this.#w(`GET /api/world/runs/${id}`, (w, t) => w.run(id, t));
   createWorldRun(body: CreateWorldRun) {
     return this.#w('POST /api/world/runs', (w, now) => {
       let cloud: RunCloud | null = null;
       if (body.compute && this.state.cloudOn) {
         const { conn, offer, hours } = this.#cloudTarget(body.compute, body.device?.trim() || 'auto', true, 'world run');
         const provisions = PROVIDERS.find((x) => x.id === conn.provider)?.provisions ?? false;
-        cloud = {
-          connection_id: conn.id, provider: conn.provider, offer: structuredClone(offer),
-          instance_id: provisions ? shortId('ci', `${conn.id}:${offer.id}:${now}`) : null, phase: 'training', progress: null,
-          max_hours: hours, deadline: iso(now + hours * 3_600_000), cost_usd: offer.price_per_hour === null ? null : 0, synced: iso(now),
-        };
+        cloud = { connection_id: conn.id, provider: conn.provider, offer: structuredClone(offer), instance_id: provisions ? shortId('ci', `${conn.id}:${offer.id}:${now}`) : null, phase: 'training', progress: null, max_hours: hours, deadline: iso(now + hours * 3_600_000), cost_usd: offer.price_per_hour === null ? null : 0, synced: iso(now) };
       }
       return w.createRun(body, now, cloud);
     }, 260);
   }
-  stopWorldRun(id: string) { return this.#w(`POST /api/world/runs/${id}/stop`, (w, t) => w.stopRun(id, t)); }
-  deleteWorldRun(id: string) { return this.#w(`DELETE /api/world/runs/${id}`, (w, t) => w.deleteRun(id, t)); }
-  worldRunMetrics(id: string) { return this.#w(`GET /api/world/runs/${id}/metrics`, (w, t) => w.runMetrics(id, t), 120); }
-  worldRunSamples(id: string) { return this.#w(`GET /api/world/runs/${id}/samples`, (w, t) => w.runSamples(id, t), 120); }
-  worldRunEvents(id: string, h: WorldEventHandlers): () => void {
-    return this.#pollStream(
-      this.worldOn() && this.scenario !== 'no-throughput', 300, (s) => h.connection?.(s), () => this.state.world.subscribeRun(id, h),
-      () => { const r = this.state.world.run(id, Date.now()); h.status?.({ status: r.status, error: r.error, steps_per_epoch: r.steps_per_epoch, epochs: r.epochs }); },
-      (now) => this.state.world.tickRun(id, now),
-    );
-  }
-  worldModels() { return this.#w('GET /api/world/models', (w, t) => w.models(t)); }
-  worldModel(id: string) { return this.#w(`GET /api/world/models/${id}`, (w, t) => w.model(id, t)); }
-  evalWorldModel(id: string, body: WorldEvalRequest = {}) { return this.#w(`POST /api/world/models/${id}/eval`, (w) => w.evalModel(id, body), 260); }
-  exportWorldModel(id: string, body: WorldExportSpec) { return this.#w(`POST /api/world/models/${id}/export`, (w) => w.exportModel(id, body), 300); }
-  worldModelWeights(id: string): Promise<ArrayBuffer> { return Promise.reject(notImpl(`Demo world model ${id} has no binary weights file.`, 'Connect to a live folo serve instance to run world models in the browser.')); }
-  worldModelWeightsUrl(id: string) { return `/api/world/models/${encodeURIComponent(id)}/weights`; }
-  deleteWorldModel(id: string) { return this.#w(`DELETE /api/world/models/${id}`, (w, t) => w.deleteModel(id, t)); }
-  createWorldSession(body: CreateWorldSession) { return this.#w('POST /api/world/sessions', (w, t) => w.createSession(body, t), 120); }
-  worldSession(id: string) { return this.#w(`GET /api/world/sessions/${id}`, (w) => w.session(id)); }
-  stepWorldSession(id: string, body: WorldStepRequest) { return this.#w(`POST /api/world/sessions/${id}/step`, (w) => w.stepSession(id, body), 35); }
-  resetWorldSession(id: string, body: WorldResetRequest = {}) { return this.#w(`POST /api/world/sessions/${id}/reset`, (w) => w.resetSession(id, body), 80); }
-  rolloutWorldSession(id: string, body: WorldRolloutRequest) { return this.#w(`POST /api/world/sessions/${id}/rollout`, (w) => w.rolloutSession(id, body), 120); }
-  deleteWorldSession(id: string) { return this.#w(`DELETE /api/world/sessions/${id}`, (w) => w.deleteSession(id)); }
+  stopWorldRun = (id: string) => this.#w(`POST /api/world/runs/${id}/stop`, (w, t) => w.stopRun(id, t));
+  deleteWorldRun = (id: string) => this.#w(`DELETE /api/world/runs/${id}`, (w, t) => w.deleteRun(id, t));
+  worldRunMetrics = (id: string) => this.#w(`GET /api/world/runs/${id}/metrics`, (w, t) => w.runMetrics(id, t), 120);
+  worldRunSamples = (id: string) => this.#w(`GET /api/world/runs/${id}/samples`, (w, t) => w.runSamples(id, t), 120);
+  worldRunEvents = (id: string, h: WorldEventHandlers): (() => void) => this.#pollStream(this.worldOn() && this.scenario !== 'no-throughput', 300, (s) => h.connection?.(s), () => this.state.world.subscribeRun(id, h), () => { const r = this.state.world.run(id, Date.now()); h.status?.({ status: r.status, error: r.error, steps_per_epoch: r.steps_per_epoch, epochs: r.epochs }); }, (now) => this.state.world.tickRun(id, now));
+  worldModels = () => this.#w('GET /api/world/models', (w, t) => w.models(t));
+  worldModel = (id: string) => this.#w(`GET /api/world/models/${id}`, (w, t) => w.model(id, t));
+  evalWorldModel = (id: string, body: WorldEvalRequest = {}) => this.#w(`POST /api/world/models/${id}/eval`, (w) => w.evalModel(id, body), 260);
+  exportWorldModel = (id: string, body: WorldExportSpec) => this.#w(`POST /api/world/models/${id}/export`, (w) => w.exportModel(id, body), 300);
+  worldModelWeights = (id: string): Promise<ArrayBuffer> => Promise.reject(notImpl(`Demo world model ${id} has no binary weights file.`, 'Connect to a live folo serve instance to run world models in the browser.'));
+  worldModelWeightsUrl = (id: string) => `/api/world/models/${encodeURIComponent(id)}/weights`;
+  deleteWorldModel = (id: string) => this.#w(`DELETE /api/world/models/${id}`, (w, t) => w.deleteModel(id, t));
+  createWorldSession = (body: CreateWorldSession) => this.#w('POST /api/world/sessions', (w, t) => w.createSession(body, t), 120);
+  worldSession = (id: string) => this.#w(`GET /api/world/sessions/${id}`, (w) => w.session(id));
+  stepWorldSession = (id: string, body: WorldStepRequest) => this.#w(`POST /api/world/sessions/${id}/step`, (w) => w.stepSession(id, body), 35);
+  resetWorldSession = (id: string, body: WorldResetRequest = {}) => this.#w(`POST /api/world/sessions/${id}/reset`, (w) => w.resetSession(id, body), 80);
+  rolloutWorldSession = (id: string, body: WorldRolloutRequest) => this.#w(`POST /api/world/sessions/${id}/rollout`, (w) => w.rolloutSession(id, body), 120);
+  deleteWorldSession = (id: string) => this.#w(`DELETE /api/world/sessions/${id}`, (w) => w.deleteSession(id));
 
-  // ---------- reinforcement learning ----------
   #rl = <T>(path: string, fn: (rl: typeof this.state.rl, now: number) => T, latency?: number): Promise<T> =>
     this.featureCall(this.rlOn(), path, 'Reinforcement learning is not enabled on this server.', 'Upgrade folo serve to a build with `rl` support.', () => fn(this.state.rl, Date.now()), latency);
+  rlAgents = () => this.#rl('GET /api/rl/agents', () => mockAgents(true), 60);
+  rlBaseModels = () => this.#rl('GET /api/rl/base-models', (rl) => rl.baseModels(), 80);
+  registerRlBaseModel = (req: RegisterRlBaseModel) => this.#rl('POST /api/rl/base-models', (rl, t) => rl.registerBaseModel(req, t), 160);
+  rlEnvs = (params?: RlEnvsQuery) => this.#rl('GET /api/rl/envs', (rl) => rl.envs(params), 80);
+  createRlEnv = (req: CreateRlEnvRequest) => this.#rl('POST /api/rl/envs', (rl, t) => rl.createEnv(req, t), 180);
+  generateRlEnvs = (req: GenerateRlEnvsRequest) => this.#rl('POST /api/rl/envs/generate', (rl, t) => rl.generateEnvs(req, t), 450);
+  rlEnv = (id: string) => this.#rl(`GET /api/rl/envs/${id}`, (rl) => rl.env(id), 60);
+  deleteRlEnv = (id: string) => this.#rl(`DELETE /api/rl/envs/${id}`, (rl) => rl.deleteEnv(id));
+  rlEnvPreviewUrl = (id: string, seed?: number, step?: number) => this.state.rl.previewUrl(id, seed, step);
+  rlRuns = () => this.#rl('GET /api/rl/runs', (rl, t) => rl.runs(t), 80);
+  createRlRun = (cfg: RlRunConfig) => this.#rl('POST /api/rl/runs', (rl, t) => rl.createRun(cfg, t), 200);
+  rlRun = (id: string) => this.#rl(`GET /api/rl/runs/${id}`, (rl, t) => rl.run(id, t), 60);
+  stopRlRun = (id: string) => this.#rl(`POST /api/rl/runs/${id}/stop`, (rl, t) => rl.stopRun(id, t), 120);
+  deleteRlRun = (id: string) => this.#rl(`DELETE /api/rl/runs/${id}`, (rl, t) => rl.deleteRun(id, t));
+  rlRunMetrics = (id: string) => this.#rl(`GET /api/rl/runs/${id}/metrics`, (rl, t) => rl.runMetrics(id, t), 80);
+  rlRunEvents = (id: string, h: RlEventHandlers): (() => void) => this.#pollStream(this.rlOn() && this.scenario !== 'no-throughput', this.latency === 0 ? 25 : 150, (s) => h.connection?.(s), () => this.state.rl.subscribeRun(id, h), () => { const r = this.state.rl.run(id, Date.now()); h.phase?.({ phase: r.phase, detail: r.phase_detail ?? null, transfer: r.transfer ?? null }); }, (now) => this.state.rl.tickRun(id, now));
+  rlPolicies = () => this.#rl('GET /api/rl/policies', (rl) => rl.policies(), 80);
+  deleteRlPolicy = (id: string) => this.#rl(`DELETE /api/rl/policies/${id}`, (rl) => rl.deletePolicy(id));
+  rlPolicyWeightsUrl = (id: string) => `/api/rl/policies/${encodeURIComponent(id)}/weights`;
 
-  rlAgents() { return this.#rl('GET /api/rl/agents', () => mockAgents(true), 60); }
-  rlBaseModels() { return this.#rl('GET /api/rl/base-models', (rl) => rl.baseModels(), 80); }
-  registerRlBaseModel(req: RegisterRlBaseModel) { return this.#rl('POST /api/rl/base-models', (rl, t) => rl.registerBaseModel(req, t), 160); }
-  rlEnvs(params?: RlEnvsQuery) { return this.#rl('GET /api/rl/envs', (rl) => rl.envs(params), 80); }
-  createRlEnv(req: CreateRlEnvRequest) { return this.#rl('POST /api/rl/envs', (rl, t) => rl.createEnv(req, t), 180); }
-  generateRlEnvs(req: GenerateRlEnvsRequest) { return this.#rl('POST /api/rl/envs/generate', (rl, t) => rl.generateEnvs(req, t), 450); }
-  rlEnv(id: string) { return this.#rl(`GET /api/rl/envs/${id}`, (rl) => rl.env(id), 60); }
-  deleteRlEnv(id: string) { return this.#rl(`DELETE /api/rl/envs/${id}`, (rl) => rl.deleteEnv(id)); }
-  rlEnvPreviewUrl(id: string, seed?: number, step?: number) { return this.state.rl.previewUrl(id, seed, step); }
-  rlRuns() { return this.#rl('GET /api/rl/runs', (rl, t) => rl.runs(t), 80); }
-  createRlRun(cfg: RlRunConfig) { return this.#rl('POST /api/rl/runs', (rl, t) => rl.createRun(cfg, t), 200); }
-  rlRun(id: string) { return this.#rl(`GET /api/rl/runs/${id}`, (rl, t) => rl.run(id, t), 60); }
-  stopRlRun(id: string) { return this.#rl(`POST /api/rl/runs/${id}/stop`, (rl, t) => rl.stopRun(id, t), 120); }
-  deleteRlRun(id: string) { return this.#rl(`DELETE /api/rl/runs/${id}`, (rl, t) => rl.deleteRun(id, t)); }
-  rlRunMetrics(id: string) { return this.#rl(`GET /api/rl/runs/${id}/metrics`, (rl, t) => rl.runMetrics(id, t), 80); }
-  rlRunEvents(id: string, h: RlEventHandlers): () => void {
-    const interval = this.latency === 0 ? 25 : 150;
-    return this.#pollStream(
-      this.rlOn() && this.scenario !== 'no-throughput', interval, (s) => h.connection?.(s), () => this.state.rl.subscribeRun(id, h),
-      () => {
-        const r = this.state.rl.run(id, Date.now());
-        h.phase?.({ phase: r.phase, detail: r.phase_detail ?? null, transfer: r.transfer ?? null });
-      },
-      (now) => this.state.rl.tickRun(id, now),
-    );
-  }
-  rlPolicies() { return this.#rl('GET /api/rl/policies', (rl) => rl.policies(), 80); }
-  deleteRlPolicy(id: string) { return this.#rl(`DELETE /api/rl/policies/${id}`, (rl) => rl.deletePolicy(id)); }
-  rlPolicyWeightsUrl(id: string) { return `/api/rl/policies/${encodeURIComponent(id)}/weights`; }
-
-  // ---------- inference ----------
-  modelWeightsTag(_id: string, _signal?: AbortSignal, _format?: WeightsFormat): Promise<string | null> { return Promise.resolve(null); }
-  modelWeights(id: string, _signal?: AbortSignal, _format?: WeightsFormat): Promise<ArrayBuffer> { return Promise.reject(notImpl(`Demo model ${id} has no weights file.`)); }
-  predict(input: PredictInput, opts: PredictOptions): Promise<Prediction> { return this.#predict(input, opts, true); }
-  predictInPage(input: PredictInput, opts: PredictOptions): Promise<Prediction> { return this.#predict(input, opts, false); }
-
+  modelWeightsTag = (_id: string, _signal?: AbortSignal, _format?: WeightsFormat): Promise<string | null> => Promise.resolve(null);
+  modelWeights = (id: string, _signal?: AbortSignal, _format?: WeightsFormat): Promise<ArrayBuffer> => Promise.reject(notImpl(`Demo model ${id} has no weights file.`));
+  predict = (input: PredictInput, opts: PredictOptions): Promise<Prediction> => this.#predict(input, opts, true);
+  predictInPage = (input: PredictInput, opts: PredictOptions): Promise<Prediction> => this.#predict(input, opts, false);
   profileModel(id: string, body: InferenceProfileRequest = {}): Promise<InferenceProfileReport> {
     return this.call(() => {
       if (this.scenario === 'no-throughput') throw this.noRoute(`POST /api/models/${id}/profile`);
-      const budget = body.budget_ms ?? null;
-      const checkImgsz = (v: number, label = 'must be') => { if (!Number.isInteger(v) || v < 32 || v > 2048 || v % 32 !== 0) throw badBody(`field \`imgsz\`: ${label} a multiple of 32 in 32..=2048, got ${v}`); };
+      const budget = body.budget_ms ?? null, checkImgsz = (v: number, label = 'must be') => { if (!Number.isInteger(v) || v < 32 || v > 2048 || v % 32 !== 0) throw badBody(`field \`imgsz\`: ${label} a multiple of 32 in 32..=2048, got ${v}`); };
       if (budget !== null && (!Number.isFinite(budget) || budget <= 0)) throw badBody('field `budget_ms`: must be finite and > 0');
       if (body.override_preset != null && !['fast', 'balanced', 'accurate'].includes(body.override_preset)) throw badBody('field `override_preset`: expected fast, balanced, or accurate');
       if (body.task != null && !['predict', 'val'].includes(body.task)) throw badBody('field `task`: expected predict or val');
@@ -545,58 +376,37 @@ export class MockApi extends MockServer implements Api {
       if (body.max_det !== undefined) checkInt(body.max_det, 1, 3000, `field \`max_det\`: must be in 1..=3000, got ${body.max_det}`);
       if (body.warmup !== undefined) checkInt(body.warmup, 0, 20, `field \`warmup\`: must be at most 20, got ${body.warmup}`);
       if (body.repeats !== undefined) checkInt(body.repeats, 1, 100, `field \`repeats\`: must be in 1..=100, got ${body.repeats}`);
-      if ((body.dataset_id !== undefined) !== (body.image_id !== undefined) || (body.dataset_id !== undefined && (!body.dataset_id.trim() || !body.image_id!.trim())))
-        throw badBody('field `dataset_id`: dataset_id and image_id must both be non-empty when profiling on a dataset image');
+      if ((body.dataset_id !== undefined) !== (body.image_id !== undefined) || (body.dataset_id !== undefined && (!body.dataset_id.trim() || !body.image_id!.trim()))) throw badBody('field `dataset_id`: dataset_id and image_id must both be non-empty when profiling on a dataset image');
       const task = body.task ?? 'predict', model = body.imgsz === undefined ? this.findModel(id) : undefined, imgsz = body.imgsz ?? model!.imgsz;
       checkImgsz(imgsz, 'effective imgsz must be');
       const warmup = body.warmup ?? 5, repeats = body.repeats ?? 20;
-      if (imgsz * imgsz * (warmup + repeats) > 640 * 640 * 256)
-        throw badBody(`field \`repeats\`: combined profiling workload (${imgsz}x${imgsz} x ${warmup + repeats} passes) exceeds the server limit`);
+      if (imgsz * imgsz * (warmup + repeats) > 640 * 640 * 256) throw badBody(`field \`repeats\`: combined profiling workload (${imgsz}x${imgsz} x ${warmup + repeats} passes) exceeds the server limit`);
       const m = model ?? this.findModel(id), now = Date.now();
-      if (this.state.runs.some((p) => this.state.created.has(p.id) && !p.cloud && ['queued', 'running', 'stopping'].includes(progressAt(p, now).status)))
-        throw conflict('run_active', 'a training run is queued or running; profiling now would measure both slower', 'wait until it finishes (or stop it), then profile again');
+      if (this.state.runs.some((p) => this.state.created.has(p.id) && !p.cloud && ['queued', 'running', 'stopping'].includes(progressAt(p, now).status))) throw conflict('run_active', 'a training run is queued or running; profiling now would measure both slower', 'wait until it finishes (or stop it), then profile again');
       let width = 640, height = 480, probeSource = 'synthetic';
       if (body.dataset_id && body.image_id) { const img = image(this.spec(body.dataset_id), imageIndex(body.image_id)); [width, height, probeSource] = [img.width, img.height, 'image']; }
       const scale = (imgsz / 640) ** 2, baseInf = archInfo[m.arch].ms * scale, pre = round(0.62 * Math.sqrt(scale), 2);
       const presets: PresetProfileEntry[] = (['fast', 'balanced', 'accurate'] as const).map((preset) => {
         const eff = mockEffectiveInference(m, task, { preset, imgsz, conf: body.conf, max_det: body.max_det, rect: body.rect });
-        const postBase = eff.fusion === 'none' ? 0.16 : eff.refine_edges ? 0.92 : eff.score === 'none' ? 0.34 : 0.46;
-        const med = round(pre + baseInf + postBase, 2);
-        return {
-          preset, effective: eff, median_ms: med, p90_ms: round(med * 1.07, 2), p95_ms: round(med * 1.1, 2),
-          min_ms: round(med * 0.95, 2), max_ms: round(med * 1.14, 2), preprocess_ms: pre, inference_ms: round(baseInf, 2),
-          postprocess_ms: round(postBase, 2), mean_detections: 4, meets_budget: budget === null ? null : med <= budget,
-        };
+        const postBase = eff.fusion === 'none' ? 0.16 : eff.refine_edges ? 0.92 : eff.score === 'none' ? 0.34 : 0.46, med = round(pre + baseInf + postBase, 2);
+        return { preset, effective: eff, median_ms: med, p90_ms: round(med * 1.07, 2), p95_ms: round(med * 1.1, 2), min_ms: round(med * 0.95, 2), max_ms: round(med * 1.14, 2), preprocess_ms: pre, inference_ms: round(baseInf, 2), postprocess_ms: round(postBase, 2), mean_detections: 4, meets_budget: budget === null ? null : med <= budget };
       });
-      let { recommended, meets_budget: meetsBudget, reason } = selectProfilePreset(presets, budget, {
-        recommended: 'balanced', meets_budget: null,
-        reason: `balanced is the checkpoint-aware default (${presets.map((e) => `${e.preset} ${e.median_ms.toFixed(2)} ms`).join(', ')}); pass budget_ms to auto-select for a latency target`,
-      });
+      let { recommended, meets_budget: meetsBudget, reason } = selectProfilePreset(presets, budget, { recommended: 'balanced', meets_budget: null, reason: `balanced is the checkpoint-aware default (${presets.map((e) => `${e.preset} ${e.median_ms.toFixed(2)} ms`).join(', ')}); pass budget_ms to auto-select for a latency target` });
       const selected = body.override_preset ?? recommended, overridden = body.override_preset != null;
       if (overridden) reason += selected === recommended ? ` (explicit override matches recommendation: ${selected})` : ` (overridden to ${selected} by explicit selection)`;
-      return {
-        model_id: m.id, arch: m.arch, device: 'gpu:0', precision: m.precision ?? 'f32', task,
-        probe_size: { width, height }, probe_source: probeSource, warmup, repeats,
-        budget_ms: budget, presets, recommended, selected, overridden, meets_budget: meetsBudget, reason,
-      };
+      return { model_id: m.id, arch: m.arch, device: 'gpu:0', precision: m.precision ?? 'f32', task, probe_size: { width, height }, probe_source: probeSource, warmup, repeats, budget_ms: budget, presets, recommended, selected, overridden, meets_budget: meetsBudget, reason };
     }, 180);
   }
-
   async #predict(input: PredictInput, opts: PredictOptions, server: boolean): Promise<Prediction> {
     const m = mustFind(await this.models(), (x) => x.id === opts.model_id, 'model_not_found', `No model with id ${opts.model_id}.`);
-    if (server && this.scenario === 'oom' && m.arch !== 'folo-n')
-      throw new ApiError(507, 'gpu_out_of_memory', 'the GPU ran out of memory (wgpu backend: Out of Memory)', 'lower `batch` or `imgsz`, or use a smaller `arch` (folo-n, folo-s)');
+    if (server && this.scenario === 'oom' && m.arch !== 'folo-n') throw new ApiError(507, 'gpu_out_of_memory', 'the GPU ran out of memory (wgpu backend: Out of Memory)', 'lower `batch` or `imgsz`, or use a smaller `arch` (folo-n, folo-s)');
     let width: number, height: number, boxes: Scored[];
     const quality = (m.metrics?.map50_95 ?? 0.5) + 0.12;
     if (input.kind === 'dataset') {
-      const s = this.spec(input.dataset_id), img = image(s, imageIndex(input.image_id));
-      ({ width, height } = img);
+      const s = this.spec(input.dataset_id), img = image(s, imageIndex(input.image_id)); ({ width, height } = img);
       const toModel = s.classes.map((n, i) => { const j = m.classes.indexOf(n); return j >= 0 ? j : hash(`${n}:${i}`) % Math.max(1, m.classes.length); });
       boxes = predictBoxes(img.boxes.map((b) => ({ ...b, class: toModel[b.class] ?? 0 })), width, height, quality, hash(input.image_id + m.id), m.classes.length);
-    } else {
-      ({ width, height } = await imageSize(input.file));
-      boxes = inventBoxes(width, height, hash(`${input.file.size}:${width}x${height}`), m.classes.length);
-    }
+    } else { ({ width, height } = await imageSize(input.file)); boxes = inventBoxes(width, height, hash(`${input.file.size}:${width}x${height}`), m.classes.length); }
     if ((opts.iou ?? 0.7) > 0.8) boxes = withDuplicates(boxes, width, height, hash(m.id) ^ (width * 31 + height));
     const r = rng(hash(m.id) + width + height), scale = (m.imgsz / 640) ** 2, cold = server && !this.#warm.has(m.id);
     if (server) this.#warm.add(m.id);
@@ -605,10 +415,6 @@ export class MockApi extends MockServer implements Api {
     const effective = mockEffectiveInference(m, 'predict', { ...opts, max_det: finalMaxDet, multi_view: opts.tile ? 'sahi' : opts.tta ? 'tta' : null });
     const post = 0.12 + (effective.refine_edges ? 0.72 : effective.fusion === 'sebf' ? 0.24 : 0) + boxes.length * 0.004 + r() * 0.05;
     const out: PredictBox[] = boxes.filter((b) => b.score >= (opts.conf ?? 0.25)).slice(0, finalMaxDet).map((b) => ({ ...b, name: m.classes[b.class] ?? `class ${b.class}` }));
-    return {
-      model_id: m.id, image: { width, height }, boxes: out,
-      timing: { preprocess_ms: round(pre, 2), inference_ms: round(inference, 2), postprocess_ms: round(post, 2), total_ms: round(pre + inference + post, 2) },
-      device: 'gpu:0', ...(cold ? { cold: true } : {}), ...(this.scenario === 'no-throughput' ? {} : { effective }),
-    };
+    return { model_id: m.id, image: { width, height }, boxes: out, timing: { preprocess_ms: round(pre, 2), inference_ms: round(inference, 2), postprocess_ms: round(post, 2), total_ms: round(pre + inference + post, 2) }, device: 'gpu:0', ...(cold ? { cold: true } : {}), ...(this.scenario === 'no-throughput' ? {} : { effective }) };
   }
 }

@@ -1,7 +1,7 @@
 // mAP50-95 per epoch sparkline for one training run.
 import { computed, effect, signal } from 'fw';
 import { hub } from '$lib/api/index';
-import { mapHistory } from '$lib/api/metricsCache';
+import { mapHistory } from '$lib/api/runs';
 import type { Run } from '$lib/api/types';
 import Sparkline from './Sparkline';
 

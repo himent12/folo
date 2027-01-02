@@ -16,7 +16,7 @@ import { rank } from '$lib/shell/commandPalette/scoring';
 import { installEntryMemory, restoringScroll } from '$lib/shell/entryMemory';
 import { focusRoute } from '$lib/shell/routeFocus';
 import { watched } from '$lib/shell/runList';
-import { themeCommands } from '$lib/shell/themeCommands';
+import { themeCommands } from '$lib/shell/commandPalette/providers';
 import { tabHistory } from '$lib/tabHistory.testing';
 import { undescribedFields } from '$lib/ui/fieldA11y';
 import { toast } from '$lib/ui/toast';

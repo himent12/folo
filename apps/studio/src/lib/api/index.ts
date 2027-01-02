@@ -27,11 +27,9 @@ const params = typeof location === 'undefined' ? new URLSearchParams() : new URL
 const forcedMock = params.get('mock') === '1', scenario = (params.get('scenario') ?? 'normal') as Scenario;
 type MockModule = typeof import('./mock');
 let mockModule: MockModule | null = null, mockLoad: Promise<MockModule> | null = null;
-
 function loadMock(): Promise<MockModule> {
   if (!mockLoad) {
     void retryFailedStyles();
-    // Keep `import()` standalone so the bundler's preload helper cannot prevent clearing `mockLoad` on failure.
     const load = import('./mock');
     mockLoad = load.then((m) => (mockModule = m), (e: unknown) => { mockLoad = null; throw e; });
   }
@@ -42,11 +40,7 @@ if (forcedMock && typeof window !== 'undefined') void loadMock().catch(() => {})
 function placeholder(): Api {
   const http = new HttpApi(prefs.serverUrl);
   return new Proxy(http, {
-    get: (t, p) => {
-      if (p === 'mock') return true;
-      const v = Reflect.get(t, p, t);
-      return typeof v === 'function' ? (v as (...a: unknown[]) => unknown).bind(t) : v;
-    },
+    get: (t, p) => { if (p === 'mock') return true; const v = Reflect.get(t, p, t); return typeof v === 'function' ? (v as (...a: unknown[]) => unknown).bind(t) : v; },
   }) as Api;
 }
 
@@ -79,20 +73,15 @@ class Hub {
   get serverUrl() { return prefs.serverUrl || (typeof location === 'undefined' ? '' : location.origin); }
   get server() { return forcedMock || this.mode === 'mock' ? 'mock' : this.serverUrl; }
 
-  #clearTransient(): void {
-    this.#asks++; this.#unreachable.set(false); this.#refused.set(null); this.#demoError.set(null); this.#demoSlow.set(false);
-    this.#reach.reset(null); this.#access.reset(null);
-  }
+  #clearTransient(): void { this.#asks++; this.#unreachable.set(false); this.#refused.set(null); this.#demoError.set(null); this.#demoSlow.set(false); this.#reach.reset(null); this.#access.reset(null); }
   /** Cancels any active handshake, probes, and feature learning, and clears transient failure state. */
-  disconnect(): void { this.#attempt++; this.#ctrl?.abort(); this.#ctrl = null; this.#target = null; this.#clearTransient(); }
+  disconnect(): void { this.#attempt++; this.#ctrl?.abort(); this.#ctrl = this.#target = null; this.#clearTransient(); }
 
   /** Connects to the configured server (or `?mock=1`), retrying in the background while unreachable. */
   async connect(): Promise<void> {
-    const attempt = ++this.#attempt;
-    this.#ctrl?.abort();
+    const attempt = ++this.#attempt; this.#ctrl?.abort();
     const ctrl = (this.#ctrl = new AbortController()), target = forcedMock ? 'mock' : this.serverUrl;
-    const prevApi = unshare(this.#api.peek());
-    const prevLive = prevApi instanceof HttpApi ? prevApi.base || (typeof location === 'undefined' ? '' : location.origin) : 'mock';
+    const prevApi = unshare(this.#api.peek()), prevLive = prevApi instanceof HttpApi ? prevApi.base || (typeof location === 'undefined' ? '' : location.origin) : 'mock';
     const prevTarget = this.#target ?? (this.#mode.peek() === 'connecting' ? null : prevLive);
     this.#target = target; this.mode = 'connecting';
     if (prevTarget !== null && prevTarget !== target) this.epoch++;
@@ -100,16 +89,11 @@ class Hub {
     if (forcedMock) return void (await new Promise<void>((settled) => void this.#useMock('forced', attempt, ctrl.signal, settled)));
     const reach: Reachability = { ok: () => void (attempt === this.#attempt && this.#reach.ok()), failed: () => void (attempt === this.#attempt && this.#reach.failed()) };
     const recover = new Set<() => void>(), onRecover = (fn: () => void) => (recover.add(fn), () => void recover.delete(fn));
-    const fireRecover = () => { if (attempt === this.#attempt) for (const fn of [...recover]) fn(); };
-    await new Promise<void>((settled) => void this.#reachServer(new HttpApi(prefs.serverUrl, reach, this.#access, onRecover), attempt, ctrl.signal, fireRecover, settled));
+    await new Promise<void>((settled) => void this.#reachServer(new HttpApi(prefs.serverUrl, reach, this.#access, onRecover), attempt, ctrl.signal, () => { if (attempt === this.#attempt) for (const fn of [...recover]) fn(); }, settled));
   }
 
   async #reachServer(http: HttpApi, attempt: number, abort: AbortSignal, fireRecover: () => void, settled: () => void): Promise<void> {
-    const unreachable = (refused?: string | null) => {
-      if (attempt !== this.#attempt) return;
-      if (refused !== undefined) this.#refused.set(refused);
-      this.#unreachable.set(true); settled();
-    };
+    const unreachable = (refused?: string | null) => { if (attempt !== this.#attempt) return; if (refused !== undefined) this.#refused.set(refused); this.#unreachable.set(true); settled(); };
     try {
       for (let i = 0; ; i++) {
         const slow = setTimeout(() => unreachable(), SLOW_CONNECT);
@@ -154,8 +138,7 @@ class Hub {
         slow = setTimeout(() => { if (attempt === this.#attempt) { this.#demoSlow.set(true); settled(); } }, SLOW_CONNECT);
         try { m = await loadMock(); }
         catch (e) {
-          clearSlow();
-          if (attempt !== this.#attempt) return;
+          clearSlow(); if (attempt !== this.#attempt) return;
           this.#demoSlow.set(false);
           if (isChunkEvalError(e)) { this.#unreachable.set(false); this.#demoError.set(e == null ? new Error('Built-in demo module failed to evaluate') : e); return void settled(); }
           this.#unreachable.set(true); settled();

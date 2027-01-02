@@ -21,7 +21,7 @@ import BaseModelSection from './rl/BaseModelSection';
 import EnvGallery from './rl/EnvGallery';
 import PoliciesTab, { RlRunsTab } from './rl/PoliciesTab';
 import RunPanel from './rl/RunPanel';
-import { isRlTerminal, type RlTab } from './rl/state';
+import { isRlTerminal, type RlTab } from './rl/Controls';
 
 const VALID_TABS: readonly RlTab[] = ['studio', 'runs', 'policies'];
 const parseTab = (raw: string | null): RlTab => readEnum(raw, VALID_TABS, 'studio');

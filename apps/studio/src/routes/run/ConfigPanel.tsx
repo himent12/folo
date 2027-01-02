@@ -27,8 +27,7 @@ import { copyWithToast, usePhone } from '../routeUi';
 import Callout from './Callout';
 import { tooltip } from '$lib/ui/tooltip';
 import type { IconType } from '$lib/ui/types';
-import { buildLatestPerClass, COPIED_NOT_EXACT, NOT_EXACT, type CheckpointCliBundle, type CheckpointCliMode } from './runExport';
-import { batchSetting, closeMosaicSetting, effectiveBatchSetting, headSetting, lrSetting, optimizerSetting, precisionSetting, resolvedRows, type Setting } from './runModel';
+import { batchSetting, buildLatestPerClass, closeMosaicSetting, COPIED_NOT_EXACT, effectiveBatchSetting, headSetting, lrSetting, NOT_EXACT, optimizerSetting, precisionSetting, resolvedRows, type CheckpointCliBundle, type CheckpointCliMode, type Setting } from './runModel';
 
 /** `text` with each flag such as `--weights` kept on one line: a browser may break it after either hyphen. */
 const wholeFlags = (text: string) => text.split(/(?<=^|\s)(--[a-z-]+)/).map((part, i) => (i % 2 ? <span class="nowrap">{part}</span> : part));

@@ -15,7 +15,7 @@ import { parse, router } from '$lib/router';
 import { pendingBlobRevokeCount, revokePendingBlobUrls } from '$lib/tableExport';
 import { toast } from '$lib/ui/toast';
 import ModelPage, { MODEL_SECTIONS, sectionShown } from '../Model';
-import { DEFAULT_STATE, emptyFilterSummary, leftForModel, readState, returnQuery, writeState } from '../models/state';
+import { DEFAULT_STATE, emptyFilterSummary, leftForModel, readState, returnQuery, writeState } from '../Models';
 import Versus, { versusCsv, versusMarkdown } from '../models/Versus';
 import Playground from '../Playground';
 import { parseThresholdsJson } from '../playground/perClassConf';
@@ -25,7 +25,7 @@ import {
   readSource, resetSubcase, setupHub, setViewportWidth, stubClipboard, stubDialogEnv, stubMatchMedia, teardownRoute, textOf, tickFake, unmountViews, until,
 } from '../routeTestHarness.testing';
 import { CheckpointCli } from '../run/ConfigPanel';
-import { buildCheckpointCli } from '../run/runExport';
+import { buildCheckpointCli } from '../run/runModel';
 import ExportDialog from './ExportDialog';
 import {
   buildExportCli, buildModelOperatingPoint, buildPredictCli, buildQuantizeCli, buildValCli, cmIndex,
@@ -333,7 +333,7 @@ describe('Model pure helpers, PrCurves, and calibrated thresholds handoff', () =
     click(await until(() => q<HTMLButtonElement>('button.pc-toggle', pgBig), 'per-class toggle')); click(q<HTMLButtonElement>('[data-per-class-import-btn]', pgBig)!);
     const ta = q<HTMLTextAreaElement>('textarea.pc-textarea', pgBig)!; ta.value = JSON.stringify(bigMap); ta.dispatchEvent(new Event('input', { bubbles: true })); flushSync();
     click(q<HTMLButtonElement>('[data-per-class-apply]', pgBig)!); await until(() => Object.keys(session.get()?.perClassConf ?? {}).length === 160, '160 overrides applied');
-    await new Promise((r) => setTimeout(r, 360)); flushSync(); expect(router.route.query.has('pcc')).toBe(false);
+    await until(() => !router.route.query.has('pcc'), 'pcc cleared from url');
     unmountViews(); const { target: pgBack } = mountView(() => <Playground />);
     await until(() => q('[data-per-class-badge]', pgBack)?.textContent?.trim() === '160 overrides', '160 overrides restored'); expect(Object.keys(session.get()?.perClassConf ?? {})).toHaveLength(160);
   });
