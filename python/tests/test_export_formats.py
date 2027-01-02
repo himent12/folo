@@ -37,15 +37,13 @@ def posix(text: str) -> str:
 
 class _Case(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = _helpers.make_temp_dir("export")
-        self.addCleanup(_helpers.remove_temp_dir, self.tmp)
+        self.tmp = _helpers.temp_dir(self, "export")
         self.model = folo.Folo(_helpers.write_folo_header(self.tmp / "m.folo"), device="cpu")
         self.bin = self.tmp / "bin"
         self.bin.mkdir()
         # Only what a test installs is found, whatever this machine has.
         for patch in (mock.patch.dict(os.environ, {"PATH": str(self.bin)}), mock.patch("folo._converters._has_module", sys.modules.__contains__)):
-            patch.start()
-            self.addCleanup(patch.stop)
+            _helpers.start_patch(self, patch)
 
     def refused(self, why: str, *args: Any, **options: Any) -> None:
         with self.subTest(why), self.assertRaisesRegex(folo.FoloInvalidConfigError, why): self.model.export(*args, dry_run=True, **options)
@@ -132,27 +130,23 @@ class TestPlans(_Case):
                 folo.export(self.tmp / "m.folo", "onnx", self.tmp / "no.onnx", imgsz=imgsz)  # type: ignore[arg-type]
 
     def test_options_that_do_not_fit_are_refused(self) -> None:
-        self.refused("unknown export format 'pt'; supported: .*engine", "pt")
-        self.refused("half and int8", "onnx", half=True, int8=True)
-        self.refused("int8 is not available for onnx .*folo, mnn, rknn", "onnx", int8=True)
-        self.refused("pass data=", "folo", int8=True)
-        self.refused("`data` only applies with int8", "folo", data="d.yaml")
-        self.refused("leave half out", "rknn", half=True)
-        self.refused("fixed sizes", "coreml", dynamic=True)
-        self.refused("fixed height and width", "tensorrt", dynamic_hw=True)
-        self.refused("batch fixes", "onnx", dynamic=True, batch=4)
-        self.refused("`batch` does not apply to folo", "folo", batch=2)
-        self.refused("`conf` does not apply to onnx, which takes no options of its own", "onnx", conf=0.5)
-        self.refused("leave decode out", "deepstream", decode=False)
-        self.refused("decode step wrongly", "ncnn", decode=True)
-        self.refused("one image at a time", "ncnn", batch=2)
-        self.refused("mean the same for triton", "triton", batch=4, max_batch_size=8)
-        self.refused("half must be", "onnx", half=1)
+        for why, fmt, opts in (
+            ("unknown export format 'pt'; supported: .*engine", "pt", {}), ("half and int8", "onnx", {"half": True, "int8": True}),
+            ("int8 is not available for onnx .*folo, mnn, rknn", "onnx", {"int8": True}), ("pass data=", "folo", {"int8": True}),
+            ("`data` only applies with int8", "folo", {"data": "d.yaml"}), ("leave half out", "rknn", {"half": True}),
+            ("fixed sizes", "coreml", {"dynamic": True}), ("fixed height and width", "tensorrt", {"dynamic_hw": True}),
+            ("batch fixes", "onnx", {"dynamic": True, "batch": 4}), ("`batch` does not apply to folo", "folo", {"batch": 2}),
+            ("`conf` does not apply to onnx, which takes no options of its own", "onnx", {"conf": 0.5}),
+            ("leave decode out", "deepstream", {"decode": False}), ("decode step wrongly", "ncnn", {"decode": True}),
+            ("one image at a time", "ncnn", {"batch": 2}), ("mean the same for triton", "triton", {"batch": 4, "max_batch_size": 8}),
+            ("half must be", "onnx", {"half": 1}), ("images must be", "folo", {"int8": True, "data": "d.yaml", "images": False}),
+            ("split must be", "folo", {"int8": True, "data": "d.yaml", "split": False}), ("a version of at least 1", "triton", {"version": True}),
+            ("would replace the weights", "folo", {"output": self.tmp / "m.folo"}), ("is a folder, but onnx", "onnx", {"output": self.tmp}),
+            ("is a file, but triton", "triton", {"output": self.tmp / "m.folo"}),
+        ):
+            self.refused(why, fmt, **opts)
         for value in (0, -1, True, 2.0): self.refused("batch must be", "onnx", batch=value)
         for value in (0, 100, 16, 8224, True): self.refused("imgsz must be", "onnx", imgsz=value)
-        self.refused("images must be", "folo", int8=True, data="d.yaml", images=False)
-        self.refused("split must be", "folo", int8=True, data="d.yaml", split=False)
-        self.refused("a version of at least 1", "triton", version=True)
         # A package is replaced as a whole, so a folder must be nothing but one.
         for name, files in (("mine", ["notes.txt"]), ("app", ["Manifest.json", "notes.txt"]), ("web", ["Manifest.json", "Data/a.js"])):
             for file in files:
@@ -179,9 +173,6 @@ class TestPlans(_Case):
                 (folder / file).write_text("mine")
             (folder / "Manifest.json").write_text(json.dumps(manifest))
             with self.subTest(manifest=manifest, files=files): self.refused("not a Core ML package", "coreml", output=folder)
-        self.refused("would replace the weights", "folo", output=self.tmp / "m.folo")
-        self.refused("is a folder, but onnx", "onnx", output=self.tmp)
-        self.refused("is a file, but triton", "triton", output=self.tmp / "m.folo")
         (self.tmp / "bad.folo").write_bytes(b"not weights")
         with self.assertRaises(folo.FoloInvalidWeightsError): folo.Folo(self.tmp / "bad.folo").export("onnx", dry_run=True)
 
@@ -202,17 +193,13 @@ class TestConverters(_Case):
 
     def setUp(self) -> None:
         super().setUp()
-        patch = mock.patch.object(export_formats, "export_native", fake_onnx)
-        patch.start()
-        self.addCleanup(patch.stop)
+        _helpers.start_patch(self, mock.patch.object(export_formats, "export_native", fake_onnx))
 
     def tearDown(self) -> None:
         self.assertEqual(list(self.tmp.glob("**/.folo-*")), [], "a temporary folder was left behind")
 
     def modules(self, **modules: Any) -> None:
-        patch = mock.patch.dict(sys.modules, {name.replace("__", "."): module for name, module in modules.items()})
-        patch.start()
-        self.addCleanup(patch.stop)
+        _helpers.start_patch(self, mock.patch.dict(sys.modules, {name.replace("__", "."): module for name, module in modules.items()}))
 
     def no_room_for(self, target: Path) -> Any:
         """Moving a new file or folder to ``target`` fails. Everything else moves."""
@@ -565,7 +552,7 @@ nms-iou-threshold=0.7
 
     def test_the_deepstream_parser_reads_both_layouts(self) -> None:
         if (compiler := shutil.which("g++")) is None: self.skipTest("g++ not installed")
-        tmp = _helpers.make_temp_dir("parser"); self.addCleanup(_helpers.remove_temp_dir, tmp)
+        tmp = _helpers.temp_dir(self, "parser")
         # The parts of NVIDIA's header that the parser uses, with the same names, types and order.
         (tmp / "nvdsinfer_custom_impl.h").write_text('''
 #include <vector>
@@ -607,8 +594,7 @@ class TestRealExports(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         if (run := _helpers.synthetic_run()) is None: raise unittest.SkipTest("no built folo program")
-        cls.tmp = _helpers.make_temp_dir("real-export")
-        cls.addClassCleanup(_helpers.remove_temp_dir, cls.tmp)
+        cls.tmp = _helpers.class_temp_dir(cls, "real-export")
         cls.model = folo.Folo(run.model, device="cpu", imgsz=64)
         cls.addClassCleanup(cls.model.close)
         cls.classes = list(cls.model.names.values())
@@ -633,15 +619,11 @@ class TestRealExports(unittest.TestCase):
         with folo.Folo(fused.path, device="cpu") as again: self.assertEqual(list(again.names.values()), self.classes)
 
     def test_the_plan_names_the_tensors_that_the_export_has(self) -> None:
-        frames: Any = ({"frame": (1280, 480)}, {"frame": (480, 1280), "decode": False})
-        for options in ({}, {"dynamic": True}, {"decode": False, "batch": 2}, {"half": True}, *frames):
-            with self.subTest(**options):
-                request = export_formats._Request(self.model.weights, "onnx", None, **{
-                    "half": False, "int8": False, "dynamic": False, "dynamic_batch": False, "imgsz": 64, "batch": None,
-                    "options": {k: v for k, v in options.items() if k == "decode"}, **{k: v for k, v in options.items() if k != "decode"}})
-                real = _serving.tensor_specs(self.model.export("onnx", self.tmp / "plan.onnx", **options).raw_json)
-                shapes = lambda specs: [[(t.name, t.dtype, [d if isinstance(d, int) else None for d in t.shape]) for t in side] for side in specs]
-                self.assertEqual(shapes(request.expected_specs()), shapes(real))
+        _helpers.assert_plan_matches_export(
+            self, self.model, self.tmp / "plan.onnx",
+            ({}, {"dynamic": True}, {"decode": False, "batch": 2}, {"half": True}, {"frame": (1280, 480)}, {"frame": (480, 1280), "decode": False}),
+            imgsz=64,
+        )
 
     def test_triton_repository(self) -> None:
         result = self.model.export("triton", self.tmp / "repo", name="shapes")

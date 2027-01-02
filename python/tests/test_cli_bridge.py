@@ -85,8 +85,7 @@ needs_signals = unittest.skipIf(sys.platform == "win32", "a batch file does not 
 
 class TestCliBridge(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = _helpers.make_temp_dir("cli")
-        self.addCleanup(_helpers.remove_temp_dir, self.tmp)
+        self.tmp = _helpers.temp_dir(self, "cli")
         self.addCleanup(_cli._switches.cache_clear)
         self.weights = _helpers.write_folo_header(self.tmp / "model.folo")
         self.cli = _helpers.write_program(self.tmp / "folo", _STUB)
@@ -433,8 +432,7 @@ class TestStopping(unittest.TestCase):
     """The same on every system, as a plain Python script needs no shebang line."""
 
     def test_a_command_is_asked_once_and_may_finish(self) -> None:
-        tmp = _helpers.make_temp_dir("stop")
-        self.addCleanup(_helpers.remove_temp_dir, tmp)
+        tmp = _helpers.temp_dir(self, "stop")
         script = tmp / "program.py"
         script.write_text(
             "import json, pathlib, signal, time\n"

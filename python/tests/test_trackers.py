@@ -172,13 +172,8 @@ class TestWhichDetectionATrackHas(unittest.TestCase):
 
     def test_folo_offers_only_boxes_over_conf(self) -> None:
         found = with_points((10, 10, 50, 50, 0.3), (60, 60, 90, 90, 0.9), (61, 100, 91, 130, 0.8))
-        model = object.__new__(folo.PoseEstimator)
-        folder = _helpers.make_temp_dir("tracker-over"); self.addCleanup(_helpers.remove_temp_dir, folder)
-        with mock.patch.object(folo.PoseEstimator, "predict", return_value=found), mock.patch.object(folo.PoseEstimator, "classes", ("a",)), \
-                mock.patch.object(folo.PoseEstimator, "info", folo.DetectorInfo.from_dict({"task": "pose", "classes": ["a"]})), \
-                mock.patch.object(folo.PoseEstimator, "close"), folo.Folo(_helpers.write_folo_header(folder / "m.folo", task="pose")) as whole:
-            whole._detector = model
-            result: Any = whole.track((bytes(200 * 200 * 3), 200, 200), conf=0.5)
+        whole, _ = _helpers.scripted_task(self, folo.PoseEstimator, "pose", found, ("a",))
+        result: Any = whole.track((bytes(200 * 200 * 3), 200, 200), conf=0.5)
         self.assertEqual([rows[0][0] for rows in result.keypoints.data], [1.0, 2.0])
 
 
@@ -226,7 +221,7 @@ class TestFrames(unittest.TestCase):
         self.assertNotEqual(follow((0, 1, 0), mixed_up=True), want)
 
     def test_files_are_read_with_pillow(self) -> None:
-        folder = _helpers.make_temp_dir("tracker-files"); self.addCleanup(_helpers.remove_temp_dir, folder)
+        folder = _helpers.temp_dir(self, "tracker-files")
         frames, paths = [wall(left) for left in self.LEFTS], [folder / f"{i}.png" for i in range(len(self.LEFTS))]
         for frame, path in zip(frames, paths): _helpers.write_rgb_png(path, frame, WIDTH, HEIGHT)
         # A tracker without a use for pixels does not even open the file.
@@ -331,7 +326,7 @@ class TestFoloTrackers(unittest.TestCase):
             with self.assertRaisesRegex(FoloInvalidConfigError, f"decode the frames and pass them instead for {kind}"): track_flags(_tracker_settings(kind), None)
 
     def test_the_tracker_gets_the_frame_when_it_has_a_use_for_it(self) -> None:
-        folder = _helpers.make_temp_dir("tracker-model"); self.addCleanup(_helpers.remove_temp_dir, folder)
+        folder = _helpers.temp_dir(self, "tracker-model")
         _helpers.write_rgb_png(folder / "a.png", bytes(8 * 6 * 3), 8, 6)
         frame = (bytes(8 * 6 * 3), 8, 6)
         effective = folo.EffectiveInference.from_dict({"score": "none"})

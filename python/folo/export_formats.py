@@ -21,7 +21,7 @@ from . import _converters as drivers
 from ._canvas import Size, check_frame, check_side, graph_size
 from ._cli import build_flags, find_cli, run_cli
 from ._converters import ExportStep, Job, Tool
-from ._ffi import PathLike, _is_strict_int, _require_bool
+from ._ffi import PathLike, _require_bool, _require_int
 from ._serving import TensorSpec, tensor_specs
 from ._weights import class_names, engine_card, read_metadata, weights_dir
 from .detector import export as export_native
@@ -180,8 +180,10 @@ class _Request:
         self.task = metadata.get("folo.task", "detect")
         if self.task not in ("detect", "segment", "pose"):
             raise _invalid_config(f"export() is for detection, instance segmentation and pose models, and {weights} is a `{self.task}` model")
-        for name, value in (("half", half), ("int8", int8), ("dynamic", dynamic), ("dynamic_batch", dynamic_batch)):
-            _require_bool(value, name=name)
+        _require_bool(half, name="half")
+        _require_bool(int8, name="int8")
+        _require_bool(dynamic, name="dynamic")
+        _require_bool(dynamic_batch, name="dynamic_batch")
         given = {name: value for name, value in options.items() if value is not None}
         self.onnx = {name: given.pop(name) for name in tuple(given) if name in _ONNX_OPTIONS}
         if unknown := sorted(set(given) - set(spec.options)):
@@ -197,8 +199,8 @@ class _Request:
         self._check_precision(half, int8)
         self.half, self.int8 = half, int8
         for name, count in (("batch", batch), ("images", given.get("images"))):
-            if count is not None and (not _is_strict_int(count) or count < 1):
-                raise _invalid_config(f"{name} must be an integer of at least 1, got {count!r}")
+            if count is not None:
+                _require_int(count, name)
         if not isinstance(given.get("split", ""), str):
             raise _invalid_config(f"split must be the name of a dataset split, got {given['split']!r}")
 

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-import array, atexit, json, math, os, random, shutil, struct, subprocess, sys, tempfile, unittest, zlib
+import array, atexit, copy, ctypes, json, math, os, random, shutil, struct, subprocess, sys, tempfile, unittest, zlib
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple, Type, Union
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PYTHON_DIR = REPO_ROOT / "python"
@@ -21,6 +22,47 @@ def make_temp_dir(prefix: str) -> Path:
 
 def remove_temp_dir(path: Optional[Path]) -> None:
     if path is not None and path.exists(): shutil.rmtree(path, ignore_errors=True)
+
+
+def temp_dir(tc: unittest.TestCase, prefix: str) -> Path:
+    tmp = make_temp_dir(prefix)
+    tc.addCleanup(remove_temp_dir, tmp)
+    return tmp
+
+
+def class_temp_dir(cls: Any, prefix: str) -> Path:
+    tmp = make_temp_dir(prefix)
+    cls.addClassCleanup(remove_temp_dir, tmp)
+    return tmp
+
+
+def start_patch(tc: unittest.TestCase, patcher: Any) -> Any:
+    started = patcher.start()
+    tc.addCleanup(patcher.stop)
+    return started
+
+
+TIMING: Dict[str, float] = {"preprocess_ms": 1.0, "inference_ms": 2.0, "postprocess_ms": 0.5, "total_ms": 3.5}
+
+
+def c_timing() -> Any:
+    from folo._ffi import CFoloTiming
+
+    return CFoloTiming(1.0, 2.0, 0.5, 3.5)
+
+
+def json_bytes(value: Any) -> bytes:
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode()
+
+
+def report_bytes(width: int, height: int, effective: Dict[str, Any], **fields: Any) -> bytes:
+    return json_bytes({"image": {"width": width, "height": height}, **fields, "timing": TIMING, "device": "cpu", "precision": "f32", "effective": effective})
+
+
+def with_fields(obj: Any, **fields: Any) -> Any:
+    other = copy.copy(obj)
+    other.__dict__.update(fields)
+    return other
 
 
 def synthetic_rgb_bytes(width: int, height: int) -> bytes:
@@ -316,16 +358,78 @@ def same_picture(folder: Path, rgb: bytes, width: int, height: int) -> List[Tupl
     return found
 
 
-def write_folo_header(path: Path, classes: Sequence[str] = ("cat", "dog"), imgsz: int = 64, task: Optional[str] = None, arch: Optional[str] = None) -> Path:
+def write_folo_header(
+    path: Path, classes: Sequence[str] = ("cat", "dog"), imgsz: int = 64, task: Optional[str] = None, arch: Optional[str] = None,
+    *, config: Optional[Dict[str, Any]] = None, metadata: Optional[Dict[str, str]] = None,
+) -> Path:
     """Writes a ``.folo`` file with metadata and no tensors: enough for whatever only plans or passes the file on."""
-    metadata = {"folo.format": "1", "folo.classes": json.dumps(list(classes)), "folo.imgsz": str(imgsz)}
-    if task is not None:  # Other tasks keep these in their config.
-        metadata = {"folo.format": "1", "folo.task": task, "folo.config": json.dumps({"classes": list(classes), "imgsz": imgsz})}
-    if arch is not None:
-        metadata["folo.arch"] = arch
+    if metadata is None:
+        if task is not None:  # Other tasks keep these in their config.
+            cfg = {"classes": list(classes), "imgsz": imgsz, **(config or {})}
+            metadata = {"folo.format": "1", "folo.task": task, "folo.config": json.dumps(cfg)}
+        else:
+            metadata = {"folo.format": "1", "folo.classes": json.dumps(list(classes)), "folo.imgsz": str(imgsz)}
+            if config is not None: metadata["folo.config"] = json.dumps(config)
+        if arch is not None: metadata["folo.arch"] = arch
     header = json.dumps({"__metadata__": metadata}).encode()
     path.write_bytes(struct.pack("<Q", len(header)) + header)
     return path
+
+
+def task_folo(tc: unittest.TestCase, task: str) -> Any:
+    """Creates a ``folo.Folo`` pointing at a header-only ``.folo`` file for ``task``, closed on cleanup."""
+    import folo
+
+    tmp = temp_dir(tc, "task-model")
+    model = folo.Folo(write_folo_header(tmp / "m.folo", task=task), device="cpu")
+    tc.addCleanup(model.close)
+    return model
+
+
+def scripted_task(tc: unittest.TestCase, kind: Any, task: str, result: Any, classes: Sequence[str]) -> Tuple[Any, mock.Mock]:
+    """A ``Folo`` whose task model is not loaded, and the mock that answers for its ``predict``."""
+    import folo
+
+    network = object.__new__(kind)
+    folo._ffi._NativeHandle.__init__(network, None, kind.__name__, lambda handle: None)  # type: ignore[arg-type,attr-defined]
+    network._handle, network._info = ctypes.c_void_p(1), folo.DetectorInfo.from_dict({"task": task, "classes": list(classes)})
+    model = task_folo(tc, task)
+    model._detector = network
+    return model, start_patch(tc, mock.patch.object(kind, "predict", return_value=result))
+
+
+def assert_plan_matches_export(
+    tc: unittest.TestCase, model: Any, out: Path, options_list: Iterable[Dict[str, Any]], *, imgsz: Optional[int] = None,
+) -> None:
+    """Asserts ``_Request.expected_specs()`` matches the actual exported ONNX tensor specs for every option set."""
+    from folo import _serving, export_formats
+
+    shapes = lambda specs: [[(t.name, t.dtype, [d if isinstance(d, int) else None for d in t.shape]) for t in side] for side in specs]
+    for options in options_list:
+        with tc.subTest(model.weights, **options):
+            settings: Dict[str, Any] = {"half": False, "int8": False, "dynamic": False, "dynamic_batch": False, "imgsz": imgsz, "batch": None, **options}
+            decode = {"decode": settings.pop("decode")} if "decode" in settings else {}
+            request = export_formats._Request(model.weights, "onnx", None, options=decode, **settings)
+            record = model.export("onnx", out, **options).raw_json
+            tc.assertEqual(shapes(request.expected_specs()), shapes(_serving.tensor_specs(record)))
+
+
+class RealTaskTestBase(unittest.TestCase):
+    """Shared setup for real task-model tests built on the tiny synthetic detector."""
+
+    WIDTH, HEIGHT = 96, 64
+
+    def setUp(self) -> None:
+        if (models := task_models()) is None: self.skipTest("no built folo program")
+        self.models, self.detector = models, synthetic_run().model  # type: ignore[union-attr]
+        self.rgb = synthetic_rgb_bytes(self.WIDTH, self.HEIGHT)
+        self.frame = (self.rgb, self.WIDTH, self.HEIGHT)
+        self.tmp = temp_dir(self, "task-image")
+        self.sources = same_picture(self.tmp, self.rgb, self.WIDTH, self.HEIGHT)
+
+    def check_sources(self, model: Any, want: Any, extract: Callable[[Any], Any], **options: Any) -> None:
+        for name, source, bgr in self.sources:
+            with self.subTest(name): self.assertEqual(extract(model(source, bgr=bgr, **options)), want)
 
 
 def write_program(path: Path, body: str) -> Path:

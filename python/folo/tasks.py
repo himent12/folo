@@ -13,10 +13,10 @@ from ._decode import (
 )
 from ._ffi import (
     CFoloClassifyResult, CFoloDepthResult, CFoloObbResult, CFoloPoseResult, CFoloSegmentResult, CFoloSemsegResult, PathLike,
-    _is_strict_int, _options, _require_bool, encode_cstr, encode_options_json, get_lib,
+    _decode_fspath, _is_strict_int, _options, _require_bool, encode_cstr, encode_options_json, get_lib,
 )
 from ._images import FileImageSource, normalize_source
-from .detector import LoadedModel, _build_predict_options, _enabled_flags, _fspath_str
+from .detector import LoadedModel, _build_predict_options, _enabled_flags
 from .errors import _invalid_config
 from .maps import Owner, own
 from .types import ClassifyResult, DepthResult, ObbResult, PoseResult, SegmentResult, SemsegResult
@@ -32,7 +32,7 @@ def inspect_task(weights: PathLike, *, lib: Optional[PathLike] = None) -> str:
     and :class:`folo.DepthEstimator` ``"depth"``. A file can hold other tasks, which these do not run.
     """
     native, out = get_lib(lib), ctypes.c_void_p()
-    native.check(native.folo_model_inspect_task(encode_cstr(_fspath_str(weights, name="weights"), name="weights"), ctypes.byref(out)))
+    native.check(native.folo_model_inspect_task(encode_cstr(_decode_fspath(weights, name="weights"), name="weights"), ctypes.byref(out)))
     return native.take_text(out)
 
 

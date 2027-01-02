@@ -7,9 +7,7 @@ from itertools import accumulate
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..errors import _invalid_config
-from ..results import Results
-from ..types import PredictionResult
-from ._common import Classes, Solution, Source, choice, count, number
+from ._common import Classes, Solution, Source, choice, count, frame_size, number
 
 # Colours from cold to hot, evenly spaced. Between them the colour changes steadily.
 _COLORS: Dict[str, Tuple[str, ...]] = {
@@ -88,12 +86,7 @@ class Heatmap(Solution):
 
     def update(self, result: Source) -> None:
         """Adds the objects of the next frame."""
-        boxes = self._select(result, tracked=False)
-        size: Optional[Tuple[int, int]] = None
-        if isinstance(result, Results):
-            size = result.orig_shape[1], result.orig_shape[0]
-        elif isinstance(result, PredictionResult):
-            size = result.width, result.height
+        boxes, size = self._select(result, tracked=False), frame_size(result)
         if self._size is None:
             if size is None:
                 raise _invalid_config("a list of boxes does not say how large the frames are: pass size=(width, height) to Heatmap")

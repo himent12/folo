@@ -23,8 +23,7 @@ class TestSyntheticEndToEnd(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls._tmp_dir = _helpers.make_temp_dir("e2e-synth")
-        cls.addClassCleanup(_helpers.remove_temp_dir, cls._tmp_dir)
+        cls._tmp_dir = _helpers.class_temp_dir(cls, "e2e-synth")
         cls._img_a_rgb, cls._img_b_rgb = _helpers.synthetic_rgb_bytes(96, 64), _helpers.synthetic_rgb_bytes(64, 96)
         cls._img_a_path, cls._img_b_path = cls._tmp_dir / "a.png", cls._tmp_dir / "b.png"
         _helpers.write_rgb_png(cls._img_a_path, cls._img_a_rgb, 96, 64)

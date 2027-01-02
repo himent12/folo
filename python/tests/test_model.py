@@ -56,11 +56,9 @@ class _ForeignArray:
 
 class TestFolo(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = _helpers.make_temp_dir("model")
-        self.addCleanup(_helpers.remove_temp_dir, self.tmp)
+        self.tmp = _helpers.temp_dir(self, "model")
         for patch in (mock.patch("folo.model.Detector", _Detector), mock.patch("folo.model.inspect_task", return_value="detect")):
-            patch.start()
-            self.addCleanup(patch.stop)
+            _helpers.start_patch(self, patch)
         self.model = folo.Folo(_helpers.write_folo_header(self.tmp / "m.folo"), device="cpu")
         self.addCleanup(self.model.close)
 
@@ -306,7 +304,7 @@ class TestFoloOnARealModel(unittest.TestCase):
 
     def test_a_video_gives_the_tracks_of_its_frames(self) -> None:
         if shutil.which("ffmpeg") is None: self.skipTest("ffmpeg not installed")
-        tmp = _helpers.make_temp_dir("video"); self.addCleanup(_helpers.remove_temp_dir, tmp)
+        tmp = _helpers.temp_dir(self, "video")
         frames = [(_helpers.synthetic_rgb_bytes(64, 48), 64, 48)] * 3
         # Lossless RGB, so that both sides see the same pixels.
         subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "64x48", "-r", "5", "-i", "-",

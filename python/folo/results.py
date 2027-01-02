@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Mapping, 
 
 from ._decode import DETECTION
 from ._ffi import PathLike
-from .errors import FoloError, FoloMissingToolError
+from .errors import FoloError, _require_extra
 from .maps import ClassMap, DepthMap
 from .tracker import _pack_detection
 from .types import (
@@ -24,14 +24,6 @@ from .types import (
 
 Point = Tuple[float, float]
 Row = Tuple[float, ...]
-
-
-def _numpy(what: str) -> Any:
-    try:
-        import numpy
-    except ImportError as exc:
-        raise FoloMissingToolError(f"{what} needs NumPy: pip install numpy") from exc
-    return numpy
 
 
 class Boxes(Sequence[DetectionBox]):
@@ -117,7 +109,7 @@ class Boxes(Sequence[DetectionBox]):
     def numpy(self) -> Any:
         """:attr:`data` as an ``(N, 6)`` or ``(N, 7)`` ``float32`` array. Needs NumPy."""
         rows = self.data
-        return _numpy("Boxes.numpy()").asarray(rows, dtype="float32").reshape(len(rows), 7 if self.is_track else 6)
+        return _require_extra("numpy", "NumPy", "Boxes.numpy()").asarray(rows, dtype="float32").reshape(len(rows), 7 if self.is_track else 6)
 
 
 @dataclass(frozen=True)
@@ -153,7 +145,7 @@ class Probs:
 
     def numpy(self) -> Any:
         """:attr:`data` as a ``float32`` array with one value per class. Needs NumPy."""
-        return _numpy("Probs.numpy()").asarray(self.data, dtype="float32")
+        return _require_extra("numpy", "NumPy", "Probs.numpy()").asarray(self.data, dtype="float32")
 
 
 @dataclass(frozen=True)
@@ -222,7 +214,7 @@ class ObbBoxes:
 
     def numpy(self) -> Any:
         """:attr:`data` as an ``(N, 7)`` or ``(N, 8)`` ``float32`` array. Needs NumPy."""
-        return _numpy("ObbBoxes.numpy()").asarray(self.data, dtype="float32").reshape(len(self), 7 if self.id is None else 8)
+        return _require_extra("numpy", "NumPy", "ObbBoxes.numpy()").asarray(self.data, dtype="float32").reshape(len(self), 7 if self.id is None else 8)
 
 
 @dataclass(frozen=True, repr=False, eq=False)
@@ -295,7 +287,7 @@ class Masks:
         """
         if not self.data and len(self):
             raise ValueError("these masks have outlines only, not pixels")
-        full = _numpy("Masks.numpy()").zeros((len(self), *self.orig_shape), dtype=bool)
+        full = _require_extra("numpy", "NumPy", "Masks.numpy()").zeros((len(self), *self.orig_shape), dtype=bool)
         for image, mask in zip(full, self.data):
             image[mask.y : mask.y + mask.height, mask.x : mask.x + mask.width] = mask.numpy()
         return full
@@ -351,7 +343,7 @@ class Keypoints:
         rows, columns = self.data, 2 if self.conf is None else 3
         count = self.__dict__.get("_per_object", max(map(len, rows), default=0))
         none = [(math.nan,) * columns] * count
-        return _numpy("Keypoints.numpy()").asarray([row or none for row in rows], dtype="float32").reshape(len(rows), count, columns)
+        return _require_extra("numpy", "NumPy", "Keypoints.numpy()").asarray([row or none for row in rows], dtype="float32").reshape(len(rows), count, columns)
 
 
 def _detections_of(tracks: TrackResult, found: Sequence[DetectionBox]) -> List[Optional[int]]:
@@ -725,10 +717,7 @@ class Results:
         most likely classes and have the first three columns only. For semantic segmentation and depth the columns are the keys
         of :meth:`summary`.
         """
-        try:
-            import pandas
-        except ImportError as exc:
-            raise FoloMissingToolError("Results.to_df() needs pandas: pip install pandas") from exc
+        pandas = _require_extra("pandas", "pandas", "Results.to_df()")
         columns = ["name", "class", "confidence"]
         if self.class_map is not None or self.depth is not None:
             columns = ["name", "class", "pixels", "fraction"] if self.depth is None else list(_DEPTHS)

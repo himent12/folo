@@ -71,8 +71,7 @@ class TestRealPublishedModels(unittest.TestCase):
 
     def test_real_export_preserves_coco_fit_and_200_call_soak(self) -> None:
         assets = self._require_assets()
-        img_path, tmp = assets / "coco_139_rgb.png", _helpers.make_temp_dir("real-export-soak")
-        self.addCleanup(_helpers.remove_temp_dir, tmp)
+        img_path, tmp = assets / "coco_139_rgb.png", _helpers.temp_dir(self, "real-export-soak")
         for model_name in ("folo-n", "folo-s"):
             dst = tmp / f"{model_name}-f16.folo"
             self.assertTrue(folo.export(assets / f"{model_name}.folo", "folo-f16", dst).coco_fit)
