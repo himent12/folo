@@ -287,7 +287,7 @@ mod tests {
             r#"API Error: 500 {"type":"error","error":{"type":"api_error","message":"Internal server error"}}"#,
             "API Error: Connection error.",
             "API Error: terminated",
-            "API Error: connect ETIMEDOUT 160.79.104.10:443",
+            "API Error: connect ETIMEDOUT 203.0.113.10:443",
             "API Error: connect ECONNREFUSED 127.0.0.1:443",
             "Opus is experiencing high load, please use /model to switch to Sonnet",
             "exceeded retry limit, last status: 503 Service Unavailable",
@@ -311,7 +311,7 @@ mod tests {
             assert!(is_transient(&format!("{RE} {s}"), None), "{s}");
         }
         for n in [
-            "You've hit your session limit · resets 3pm (Europe/Berlin)",
+            "You've hit your session limit · resets 3pm (UTC)",
             "5-hour limit reached ∙ resets 3am",
             "Claude AI usage limit reached|1763481600",
             "You've hit your usage limit. Upgrade to Pro, or try again at 3:04 PM.",
@@ -382,7 +382,7 @@ mod tests {
         assert!(!is_transient("429 Too Many Requests. Try again in 30 s, 45 s.", None));
 
         for (m, w) in [
-            ("Session limit · resets 3pm (Europe/Berlin)", Some("resets 3pm (Europe/Berlin)")),
+            ("Session limit · resets 3pm (UTC)", Some("resets 3pm (UTC)")),
             ("5-hour limit reached ∙ resets 3am ∙ /upgrade", Some("resets 3am")),
             ("Usage limit. Upgrade to Pro, or try again at 3:04 PM.", Some("try again at 3:04 PM")),
             ("Usage limit. Try again in 2 hours 5 minutes. Thanks", Some("try again in 2 hours 5 minutes")),
@@ -410,7 +410,7 @@ mod tests {
             |w| fmt("the provider's rate limit was reached", w, " with fewer calls in flight (`parallel`)");
         let un = "the account's usage limit was reached: start again once it resets, or use another agent";
         for (m, w) in [
-            ("Session limit · resets 3pm (Europe/Berlin)", ut("resets 3pm (Europe/Berlin)")),
+            ("Session limit · resets 3pm (UTC)", ut("resets 3pm (UTC)")),
             ("Rate limit reached for gpt-6.2-sol. Please try again in 1.5s.", pr("try again in 1.5s")),
             ("You've hit your usage limit. Try again later.", un.into()),
             ("Weekly usage limit. Retry-After:30 | 1763481600", ut("resets at 2025-11-18T16:00:00Z")),

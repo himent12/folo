@@ -1,5 +1,5 @@
 //! Times opening a dataset (`folo_data::open_with`), for the scan cache's numbers (docs/DATA.md, Scan cache).
-//! `SCAN_CACHE=D:/scan-cache cargo run -p folo-data --release --example open_time -- D:/folo-data/coco [noverify]`
+//! `SCAN_CACHE=<cache-dir> cargo run -p folo-data --release --example open_time -- <coco-dir> [noverify]`
 
 use std::process::ExitCode;
 

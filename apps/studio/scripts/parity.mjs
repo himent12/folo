@@ -75,9 +75,9 @@ if (isMain(import.meta.url)) {
   let dirA = '', dirB = '', outDir = '';
   if (run) {
     outDir = resolve(opt(args, '--out') ?? defaultOut(root, 'parity'));
-    dirA = self ? resolve(outDir, 'app-a') : resolve(opt(args, '--baseline') ?? 'D:/folo-build/ui-fast-runtime/baseline');
+    dirA = self ? resolve(outDir, 'app-a') : resolve(opt(args, '--baseline') ?? defaultOut(root, 'baseline'));
     dirB = resolve(outDir, 'app');
-    if (!self && !existsSync(dirA)) (console.error(`no baseline shoot in ${dirA}: pass --baseline <dir> (a folder of shoot.mjs --exact shots), or --self`), process.exit(2));
+    if (!self && !existsSync(dirA)) (console.error(`no baseline shoot in ${dirA}: create one with \`node scripts/shoot.mjs --exact --prod --out ${dirA}\`, pass --baseline <dir>, or pass --self`), process.exit(2));
   } else {
     if (positional.length !== 2) (console.error('usage: node scripts/parity.mjs <dirA> <dirB> [--out <dir>] [--only a,b]\n       node scripts/parity.mjs --run [--only a,b] [--out <dir>] [--dev] [--baseline <dir>] [--jobs N] [--retries 1] [--self]'), process.exit(2));
     dirA = resolve(positional[0]); dirB = resolve(positional[1]); outDir = resolve(opt(args, '--out') ?? dirname(dirB));

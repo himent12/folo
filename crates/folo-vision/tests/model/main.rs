@@ -278,8 +278,7 @@ pub(crate) fn onnx_python() -> Option<std::path::PathBuf> {
     if let Some(p) = std::env::var_os("FOLO_ONNX_PYTHON") {
         return Some(p.into());
     }
-    let venv = std::env::var_os("FOLO_ONNX_VENV")
-        .map_or_else(|| std::path::PathBuf::from("D:/folo-venvs/onnx"), std::path::PathBuf::from);
+    let venv = std::path::PathBuf::from(std::env::var_os("FOLO_ONNX_VENV")?);
     ["Scripts/python.exe", "bin/python"].iter().map(|p| venv.join(p)).find(|p| p.is_file())
 }
 

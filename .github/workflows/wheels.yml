@@ -18,7 +18,6 @@ permissions:
 concurrency:
   group: wheels-${{ github.ref }}
   cancel-in-progress: true
-# Runners: see ci.yml.
 jobs:
   packager:
     strategy:
@@ -26,11 +25,11 @@ jobs:
       matrix:
         include:
           - os: linux
-            runs-on: ${{ (!github.event.pull_request.head.repo.fork && vars.RUNS_ON_LINUX) || '"ubuntu-latest"' }}
+            runs-on: ubuntu-latest
           - os: windows
-            runs-on: ${{ (!github.event.pull_request.head.repo.fork && vars.RUNS_ON_WINDOWS) || '"windows-latest"' }}
+            runs-on: windows-latest
     name: packager (${{ matrix.os }})
-    runs-on: ${{ fromJSON(matrix.runs-on) }}
+    runs-on: ${{ matrix.runs-on }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4

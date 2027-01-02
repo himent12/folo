@@ -407,8 +407,8 @@ layer polls runs instead. The tools, resources and prompts are in [MCP.md](MCP.m
 `cargo bench -p folo-server --bench serving` starts servers on loopback ports and times whole requests from a plain
 socket client. Name sections to run only those: `-- sse predict json images recheck
 logs metrics thumbs label upload`. Medians of five runs, each
-alternated with the revision before the change (Windows 11, 28 hardware threads, built with `--profile fast`, on a PC
-that other builds were using too, so read the ratios rather than the milliseconds):
+alternated with the revision before the change (Windows 11, 28 hardware threads, built with `--profile fast`, under
+background CPU load, so read the ratios rather than the milliseconds):
 
 | Request | Before | After |
 |---|---:|---:|
@@ -417,7 +417,7 @@ that other builds were using too, so read the ratios rather than the millisecond
 | run metrics, gzip (888 KB of JSON) | 26.8 ms, 112 KB | 12.0 ms, 116 KB |
 | page of 1,000 images, gzip (340 KB of JSON) | 14.3 ms, 50.7 KB | 6.9 ms, 53.4 KB |
 
-Long histories and busy servers, medians of four alternated pairs (same PC, again shared with other builds):
+Long histories and busy servers, medians of four alternated pairs (same reference machine, under background CPU load):
 
 | Request | Before | After |
 |---|---:|---:|
@@ -432,7 +432,7 @@ Long histories and busy servers, medians of four alternated pairs (same PC, agai
 | dataset upload, 8,001 files in 411.7 MB, all parts (one of the four pairs was slower) | 3.8 s | 3.1 s |
 
 `POST /api/predict` with an uploaded JPEG and a warm `folo-n` (`-- predict`), median / p95. Medians of alternated rounds
-on the same PC, which was compiling other things too, 3 to 12 rounds for each image. With the model on the CPU, single
+on the reference machine under background CPU load, 3 to 12 rounds for each image. With the model on the CPU, single
 rounds with four clients differ a lot:
 
 | Model on | Image | Clients | Before | After |

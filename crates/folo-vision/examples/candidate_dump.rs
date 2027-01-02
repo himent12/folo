@@ -1,4 +1,4 @@
-//! The pre-NMS candidate dump of hill-climb 3's `fusion` lane (docs/notes/hill/r3-fusion.md): runs a model over
+//! Pre-NMS candidate dump for post-processing and fusion analysis (docs/notes/hill/r3-fusion.md): runs a model over
 //! the images of a COCO split with validation's preprocessing and decode (CPU or GPU) and writes,
 //! for every anchor with any class score `> conf`, its decoded box (network-input and original-image pixels) and its
 //! `4 · reg_max` DFL logits, plus every `(anchor, class, score)` pair with score `> conf`. `bench/fusion/` rebuilds
@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! cargo run --release -p folo-vision --example candidate_dump -- \
-//!     --model <weights.folo> --data D:/folo-data/coco --split val --out <dir> \
+//!     --model <weights.folo> --data <coco-dir> --split val --out <dir> \
 //!     [--list <file of image file names>] [--half] [--batch 32] [--imgsz 640] [--conf 0.001] \
 //!     [--iou-alpha 0.0] [--device gpu:0] [--features] [--aug <seed>] [--input] [--stem]
 //! ```
@@ -22,14 +22,14 @@
 //!   logits (f32).
 //! - `pairs.bin`: per pair 3 words: the anchor's position in the image's anchor list (u32), class (u32), score
 //!   (f32); in `(anchor, class)` order.
-//! - `feats.bin` (with `--features`, lane `refine`, docs/notes/hill/r3-refine.md): per image the head's three
+//! - `feats.bin` (with `--features`, for refinement analysis, docs/notes/hill/r3-refine.md): per image the head's three
 //!   inputs (MODEL.md §4 rows 16, 19, 22: P3, P4, P5) as f16, `[C, H, W]` each, one level after the other.
 //! - `input.bin` (with `--input`): per image the network input as u8 `[3, H, W]` (`R G B`, after `--aug`'s
 //!   flip and zoom): what the refiner's high-resolution probes read.
 //! - `stem.bin` (with `--stem`, to check a re-implementation): per image layers 0 and 1 (the stem convs) as f32
 //!   `[C, H, W]`, one after the other.
 //!
-//! `--aug <seed>` (lane `refine`'s training views): before the forward, each letterboxed image is flipped
+//! `--aug <seed>` (augmented training views for refinement): before the forward, each letterboxed image is flipped
 //! horizontally with probability 1/2 and zoomed about the input's centre by `z` drawn uniformly from 0.75..1.25
 //! (bilinear, gray 114 outside), both drawn from `(seed, dataset index)`. `images.jsonl` then also has `flip`,
 //! `zoom` and `targets` (the loader's boxes after the same transform, `[class, x1, y1, x2, y2]` in network

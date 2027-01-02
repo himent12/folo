@@ -23,11 +23,10 @@ docs/BENCHMARKS.md, for example [The trainer (row 10)](../../docs/BENCHMARKS.md#
 - The `folo` binaries to compare, built with `cargo build --release -p folo-cli`.
 - A GPU: the shell scripts pass `--device gpu:0`, and so do the protocols the Python scripts are used with.
 
-**These scripts are written for the maintainers' Windows machine.** The shell scripts hard-code
-`--data D:/folo-bench/data` (`warm_start.sh` also defaults `IMG` to `D:/folo-bench/data/images/val` and `WEIGHTS` to
-`D:/folo-weights/folo-n-coco.folo`), and `warm_start.sh` reads the machine's load through `powershell`. `ab.py`'s CPU
-accounting uses the Win32 API and leaves those columns empty elsewhere. The Python scripts take the dataset and the
-binaries as arguments.
+The shell scripts default `DATA` to `runs-bench/data` (`warm_start.sh` also defaults `IMG` to `$DATA/images/val` and
+`WEIGHTS` to `weights/folo-n-coco.folo`); override them via environment variables as needed. `warm_start.sh` reads the
+host CPU load through `powershell` on Windows, and `ab.py`'s CPU accounting uses the Win32 API and leaves those columns
+empty elsewhere. The Python scripts take the dataset and the binaries as arguments.
 
 ## Run it
 

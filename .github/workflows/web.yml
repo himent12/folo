@@ -10,18 +10,15 @@ on:
       - tools/charts/leaderboard*.mjs
       - tools/charts/leaderboard.d.mts
       - tools/charts/export.mjs
-      - tools/ci-retry.sh
-      - tools/ci-retry-test.sh
       - .github/workflows/web.yml
   push:
     branches: [main]
 concurrency:
   group: web-${{ github.ref }}
   cancel-in-progress: true
-# Runners: see ci.yml. RUNS_ON_LINUX holds a JSON runs-on value; unset falls back to GitHub-hosted Linux.
 jobs:
   check:
-    runs-on: ${{ fromJSON((!github.event.pull_request.head.repo.fork && vars.RUNS_ON_LINUX) || '"ubuntu-latest"') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
       run:
@@ -34,23 +31,10 @@ jobs:
           cache: npm
           cache-dependency-path: apps/studio/package-lock.json
       - run: npm ci
-      # Node on the self-hosted Linux runners (WSL on the unstable host, docs/CI.md) now and then dies of SIGTRAP or
-      # SIGILL ("# Fatal error in , line 0 / unreachable code", exit 133 / 132). tools/ci-retry.sh retries such a
-      # step once there, only on a crash signal: a type error or a failing test is never retried, whatever its
-      # output prints (tools/ci-retry-test.sh holds the cases and runs first).
-      - name: ci-retry cases
-        shell: bash
-        run: bash ../../tools/ci-retry-test.sh
       - name: check
-        shell: bash
-        env:
-          ATTEMPTS: ${{ runner.environment == 'self-hosted' && '2' || '1' }}
-        run: bash ../../tools/ci-retry.sh npm run check
+        run: npm run check
       - name: test
-        shell: bash
-        env:
-          ATTEMPTS: ${{ runner.environment == 'self-hosted' && '2' || '1' }}
-        run: bash ../../tools/ci-retry.sh npm test
+        run: npm test
       - name: Check standalone leaderboard exports
         run: node --test ../../tools/charts/leaderboard.test.mjs
   qa:
@@ -62,7 +46,7 @@ jobs:
       matrix:
         shard: [1, 2, 3]
     name: qa (${{ matrix.shard }}/3)
-    runs-on: ${{ fromJSON((!github.event.pull_request.head.repo.fork && vars.RUNS_ON_LINUX) || '"ubuntu-latest"') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
       run:
@@ -76,8 +60,8 @@ jobs:
           cache-dependency-path: apps/studio/package-lock.json
       - run: npm ci
       # The QA uses the runner's Chrome (ubuntu-latest has one); without one, Playwright's
-      # headless Chromium, downloaded once per playwright-core version (cached on GitHub-hosted runners, kept in
-      # ~/.cache/ms-playwright on self-hosted ones), with its system libraries where sudo needs no password.
+      # headless Chromium is downloaded once per playwright-core version (cached in ~/.cache/ms-playwright),
+      # with its system libraries where sudo needs no password.
       - name: browser for the QA
         id: browser
         shell: bash
@@ -86,7 +70,7 @@ jobs:
           echo "chrome=false" >> "$GITHUB_OUTPUT"
           echo "playwright=$(node -p "require('playwright-core/package.json').version")" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v4
-        if: steps.browser.outputs.chrome == 'false' && runner.environment == 'github-hosted'
+        if: steps.browser.outputs.chrome == 'false'
         with:
           path: ~/.cache/ms-playwright
           key: playwright-shell-${{ runner.os }}-${{ steps.browser.outputs.playwright }}
@@ -100,5 +84,4 @@ jobs:
         shell: bash
         env:
           FOLO_QA_SHARD: ${{ matrix.shard }}/3
-          ATTEMPTS: ${{ runner.environment == 'self-hosted' && '2' || '1' }}
-        run: bash ../../tools/ci-retry.sh npm run qa
+        run: npm run qa

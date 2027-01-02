@@ -1,6 +1,6 @@
 // Shared helpers for apps/studio/scripts/: builds, Vite/FOLO servers, Playwright launch/contexts, CLI args, page watchers, stats.
 import { spawn } from 'node:child_process';
-import { existsSync, realpathSync } from 'node:fs';
+import { realpathSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -8,8 +8,8 @@ import { fileURLToPath } from 'node:url';
 export const rootFrom = (/** @type {string} */ metaUrl) => resolve(dirname(fileURLToPath(metaUrl)), '..');
 /** Short UTC timestamp (`YYYY-MM-DD-HH-MM`) for output directory names. */
 export const timeStamp = () => new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
-/** Default scratch/report output directory under `D:/folo-build/ui-fast-runtime/` (when `D:/` exists) or `apps/studio/shots/`. */
-export const defaultOut = (/** @type {string} */ root, /** @type {string} */ sub) => resolve(existsSync('D:/') ? `D:/folo-build/ui-fast-runtime/${sub}` : resolve(root, 'shots', sub));
+/** Default scratch/report output directory (`FOLO_STUDIO_OUT/<sub>` when set, else `apps/studio/shots/<sub>`). */
+export const defaultOut = (/** @type {string} */ root, /** @type {string} */ sub) => resolve(process.env.FOLO_STUDIO_OUT ? resolve(process.env.FOLO_STUDIO_OUT, sub) : resolve(root, 'shots', sub));
 /** Whole elapsed seconds since `started` (`Date.now()`). */
 export const elapsed = (/** @type {number} */ started) => Math.round((Date.now() - started) / 1000);
 /** Throws an Error with `msg` when `ok` is falsy. */

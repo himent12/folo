@@ -3,18 +3,18 @@
 Hill-climb 3 (2026-11-13) shipped new algorithms rather than kernel tuning: lanes lazy (candidate-first prediction,
 #254, #255), fusion (box fusion after NMS and the validation clip, #253, #256, #257), plan (recorded forward plans,
 #258, and same-canvas batches, #259) and refine (a learned box refiner, a negative result, #260). Each lane measured
-under the others' load and, in the evening, beside a game on the GPU. This notebook measures the merged `main`
+under concurrent background and desktop GPU workloads. This notebook measures the merged `main`
 against `main` before the round (e5a6ccf0) with the two binaries alternated run by run, names the log behind every
 cell, and lists where a number differs from a lane's own. The results are folded into docs/BENCHMARKS.md ("FOLO
 targets", "Hill-climb 3 (2026-11-13)", "Summary", "Accuracy", "Next optimisations").
 
 ## What was measured
 
-- **New** (`new`): `main` at ffa0f8cb (#258, the last code PR of the round). #261 (lane weights: `folo-n-coco-v3`
+- **New** (`new`): `main` at ffa0f8cb (#258, the last code PR of the round). #261 (`folo-n-coco-v3`
   registered, release `weights-v4`) merged during the measurements as 8ea21bab; it changes the weights registry and
   docs only, so the speed binaries stay ffa0f8cb's. The accuracy of `folo-n-coco-v3` was measured with a `folo`
   built at 8ea21bab (`main-folo`), since ffa0f8cb's `folo weights pull` does not know the name.
-- **Baseline** (`base`): e5a6ccf0, built from a private worktree (`D:/folo-wt/hill3-foldin-base`) with `main`'s
+- **Baseline** (`base`): e5a6ccf0, built from a clean checkout with `main`'s
   bench files applied uncommitted, none of the library code:
   - `crates/folo-vision/benches/gpu.rs` (the 1280×720 and mixed `predict_batch` rows) without its one line
     `model.set_forward_plans(true)` (e5a6ccf0 has no plans);
@@ -31,18 +31,17 @@ targets", "Hill-climb 3 (2026-11-13)", "Summary", "Accuracy", "Next optimisation
 - Weights: the published `folo-n-coco` and `folo-s-coco` for every trained-weight speed row
   (`~/.folo/weights/folo-{n,s}-coco.folo`); the first 16 val2017 images by name. Accuracy: every published COCO
   checkpoint (`folo-n-coco`, `folo-n-coco-v2`, `folo-s-coco`, `folo-n-coco-v3`).
-- Machine: as docs/BENCHMARKS.md, Machine. In use the whole evening: a browser, music, a game client
-  (RobloxPlayerBeta) open for at least part of it, the T3 / Codex apps, lane weights' build and `folo val` passes,
-  and the Windows CI runners (a `gpu_amp` test ran on the GPU during one training-step run).
+- Machine: as docs/BENCHMARKS.md, Machine. Concurrent background and desktop/GPU workloads (desktop applications,
+  local builds, `folo val` passes, and CI `gpu_amp` test runs) were active during parts of the session.
 
 ## Method
 
 - **Builds.** `bin/build.sh` per tree: `cargo build --release -p folo-cli` and `cargo bench --no-run -p
-  folo-vision --bench gpu --bench cpu_e2e --bench gpu_trained --bench train_step`, `CARGO_TARGET_DIR`
-  `D:/folo-build/hill3-foldin` (`new`) and `D:/folo-build/hill3-foldin-base` (`base`), the binaries copied to
-  `D:/folo-data/runs-hill3/foldin/bin/{base,new}-<bench>.exe` (`{base,new}-commit.txt` hold the commit and the
+  folo-vision --bench gpu --bench cpu_e2e --bench gpu_trained --bench train_step`, built into separate target
+  directories for `new` and `base`, with the binaries copied to
+  `<runs-dir>/hill3/foldin/bin/{base,new}-<bench>.exe` (`{base,new}-commit.txt` hold the commit and the
   tree's uncommitted files). The `gpu_trained` binaries of the first pass are kept in `bin/v1/`. Every path below
-  is relative to `D:/folo-data/runs-hill3/foldin/`.
+  is relative to `<runs-dir>/hill3/foldin/`.
 - **Runs.** `bin/ab.py <dir> <rounds> --env ... -- label=exe|args[|env]` (hill-climb 2's fold-in runner, two
   additions): alternates the binaries run by run, the order reversed every other round, at High priority. Before
   each run it waits (at most 5 minutes) until no other process uses more than 5% of a GPU engine **and** the machine
@@ -51,9 +50,9 @@ targets", "Hill-climb 3 (2026-11-13)", "Summary", "Accuracy", "Next optimisation
   samples the other processes' GPU load every ~3 s; after it, the other processes' GPU load once more and the cores
   other processes used during the run (system busy time minus the run's own, over the wall time). The first line of
   every run's log (`logs/<section>/<label>-r<round>.txt`) is that `# load:` record: other GPU before / during /
-  after, `cpu before` (the last 2 s sample) and `other cores`. GPU sections: `bin/gpu-runs.sh <section>` under
-  `bash D:/folo-build/hill/lock.sh acquire gpu foldin`, one hold per section, each under 25 minutes; CPU sections:
-  `bin/cpu-runs.sh <scale>` under the `cpu` lock. `nvidia-smi` at the start and end of each hold:
+  after, `cpu before` (the last 2 s sample) and `other cores`. GPU sections: `bin/gpu-runs.sh <section>` in
+  serialized windows of under 25 minutes per section; CPU sections: `bin/cpu-runs.sh <scale>` serialized on the CPU.
+  `nvidia-smi` at the start and end of each window:
   `logs/<section>-{start,end}.txt`.
 - **Quiet.** A run is quiet when the other processes' GPU load stayed at or under 10% while it ran (at or under 5%
   before and after) and the other processes used at most 3.5 cores (GPU sections) or 3 cores (CPU sections) during
@@ -69,7 +68,7 @@ targets", "Hill-climb 3 (2026-11-13)", "Summary", "Accuracy", "Next optimisation
 
 `FOLO_GPU_TENSOR_CORES=1 FOLO_BENCH_SECTIONS=forward,predict`, three labels alternated: `base`, `new` and `nop`
 (the new binary with `FOLO_GPU_NO_PLAN=1`: forward plans off, the rest of the round on), 5 rounds, 22:01–22:23
-(`logs/infer/`). Load: 0–8% other GPU during every run (a browser and the window manager), 0–3% after; other cores
+(`logs/infer/`). Load: 0–8% other GPU during every run (desktop compositor and background workloads), 0–3% after; other cores
 1.3–2.4, except `nop` round 1 (8.0) and `new` round 2 (6.4), dropped (`logs/infer-summary.txt`: `--skip
 nop-r1,new-r2`; `base` keeps all 5 rounds, the others 4).
 
@@ -112,13 +111,13 @@ nop-r1,new-r2`; `base` keeps all 5 rounds, the others 4).
 
 ## GPU prediction with trained weights (rows 5 and 6, the record)
 
-`FOLO_BENCH_WEIGHTS=~/.folo/weights/folo-{scale}-coco.folo FOLO_BENCH_IMAGES=D:/folo-data/coco/val2017
+`FOLO_BENCH_WEIGHTS=~/.folo/weights/folo-{scale}-coco.folo FOLO_BENCH_IMAGES=<coco-dir>/val2017
 FOLO_BENCH_PRECISION=f32,f16tc FOLO_GPU_TENSOR_CORES=1`, the `gpu_trained` bench (the public `Predictor`, conf 0.25):
 **b1** each of the 16 images on its own rect canvas (mostly 640×480), **b1 one** the first image only, **b1 640**
 each image resized to 640×640, **b16** `predict_batch` of the 16 (padded square 640), **b16 hd** the 16 resized to
 1280×720. Two passes, 5 rounds each: `trained/` (22:23–22:34, before **b1 640** existed) and `trained2/`
-(22:36–22:50). Quiet pairs: `trained` rounds 4 and 5 (rounds 1–3 had a run at 4.1–6.4 other cores or a browser at
-12% of the GPU) and `trained2` rounds 2–5 (round 1: 4.7 and 6.0 other cores), pooled as `logs/trained-pooled/`
+(22:36–22:50). Quiet pairs: `trained` rounds 4 and 5 (rounds 1–3 had a run at 4.1–6.4 other cores or a background
+desktop process at 12% of the GPU) and `trained2` rounds 2–5 (round 1: 4.7 and 6.0 other cores), pooled as `logs/trained-pooled/`
 (`SOURCES.txt` maps them; summary `logs/trained-pooled-summary.txt`): 6 pairs, 4 for **b1 640**. Load of those
 runs: 0–5% other GPU, 1.3–3.3 other cores.
 
@@ -197,12 +196,12 @@ Lane plan's unresolved +5.4% on the folo-n f32 step (52.5 → 55.3 ms beside ano
 
 `cpu_e2e`, 28 rayon threads, `bin/cpu-runs.sh <scale>`: `FOLO_BENCH_ITERS` 60 / 40 / 20 (folo-n / s / m),
 `FOLO_BENCH_BATCH=16`, and for folo-n and folo-s `FOLO_BENCH_WEIGHTS=~/.folo/weights/folo-{n,s}-coco.folo
-FOLO_BENCH_IMAGES=D:/folo-data/coco/val2017` (the trained rows). Runs, all under the `cpu` lock:
+FOLO_BENCH_IMAGES=<coco-dir>/val2017` (the trained rows). Runs, all serialized on the CPU:
 
 | dir | what | rounds | time (log files written) | other cores (other GPU) |
 |---|---|---|---|---|
-| `cpu-n/` | whole bench, folo-n | 6 (round 1 at `--wait-cpu 2`, 2–6 at 5) | runs ending 23:20–23:32 | 3.7–7.4 (the game at 26–33% of the GPU from round 3) |
-| `cpu-s/` | whole bench, folo-s | 5 | 23:34–23:58 | 4.6–6.0, one 3.4 (the game until about 23:50) |
+| `cpu-n/` | whole bench, folo-n | 6 (round 1 at `--wait-cpu 2`, 2–6 at 5) | runs ending 23:20–23:32 | 3.7–7.4 (concurrent desktop GPU workload at 26–33% from round 3) |
+| `cpu-s/` | whole bench, folo-s | 5 | 23:34–23:58 | 4.6–6.0, one 3.4 (concurrent desktop GPU workload until about 23:50) |
 | `cpu-m/` | whole bench, folo-m (untrained only) | 3 | 00:03–00:10 | 3.8–4.4 |
 | `cpu-rect-s/` | trained rows alone (`FOLO_BENCH_BATCH=0 FOLO_BENCH_UNTRAINED=0`, 60 calls), folo-s | 4 | 00:11–00:19 | 2.8–8.7 (runs of 4 s: a coarse estimate) |
 | `cpu-rect-n/` | the same, folo-n | 3 | 00:20–00:26 | 1.3–4.6 |
@@ -244,7 +243,7 @@ and 26.92–29.20 with it (`cpu-s-late/new-r3`, `cpu-bisect-s/new-r1`, `-r2`, `c
   (with its `predict_batch` rows) before the trained model's 1280×720 row in one process. folo-n's whole bench does
   not show it.
 - **Bisect** (`cpu-bisect-s/`: e5a6ccf0, f04dce45, ffa0f8cb; `cpu-bisect2-s/`: f04dce45, 25666428, ffa0f8cb; 3 rounds
-  each, 1.7–4.9 other cores; `bin/f04-cpu_e2e.exe` and `bin/r259-cpu_e2e.exe` built from `D:/folo-wt/hill3-foldin-f04`
+  each, 1.7–4.9 other cores; `bin/f04-cpu_e2e.exe` and `bin/r259-cpu_e2e.exe` built
   at each commit with `main`'s `cpu_e2e.rs`, `bin/{f04,r259}-commit.txt`): the trained 1280×720 row reads 22.45 /
   21.29 / 27.29 ms and 21.45 / **29.13** / 26.92 ms. It arrives with #259, whose only library change is
   `predict.rs`'s rect batch: in the whole bench the untrained model's `predict_batch` of 1280×720 frames now runs at
@@ -254,7 +253,7 @@ and 26.92–29.20 with it (`cpu-s-late/new-r3`, `cpu-bisect-s/new-r1`, `-r2`, `c
 
 ## Accuracy: the fusion flags on the published weights
 
-`folo val --model <weights> --data D:/folo-data/coco --coco --device gpu:0 --json` with and without `--fusion dfl
+`folo val --model <weights> --data <coco-dir> --coco --device gpu:0 --json` with and without `--fusion dfl
 --iou 0.65 --max-det 1000` (`bin/acc.sh` with ffa0f8cb's `folo`; `bin/acc-v3.sh` with 8ea21bab's for v3), one run each
 (deterministic), `logs/acc/<weights>-{default,bstar}.json` and `logs/acc/summary.txt`:
 
@@ -303,7 +302,7 @@ Each lane's own number, then this notebook's (the cells above):
 | lazy: CPU row 8, folo-n 640² trained | 17.49 → 15.02 ms, −14%, at 32–55% load | 13.58 → 13.57 (rows alone), 15.65 → 15.36 (whole bench) | **does not reproduce** (a tie) |
 | lazy: CPU folo-n 1280×720 trained / batch of 16 | −8% / −12% | −5% / −14% | agrees |
 | lazy: CPU folo-s | unreadable under load | −5% at 640×640 and 1280×720 (rows alone); +24–29% on 1280×720 in the whole bench (#259, below) | |
-| counsel: CPU row 8 | −9 to −12% (estimate) | a tie on trained weights | not reached |
+| initial design estimate: CPU row 8 | −9 to −12% (estimate) | a tie on trained weights | not reached |
 | fusion: AP with the flags, every published checkpoint | r3-fusion.md Headline | the same to four digits | **reproduces** |
 | #261: `folo-n-coco-v3` | 0.339555 / 0.487367; 0.343357 with the flags | 0.3395551 / 0.4873670; 0.3433569 | **reproduces** |
 
@@ -349,7 +348,7 @@ Nothing else measured is slower than e5a6ccf0.
   model or context is the first thing to rule out. Reproduce: the `trained` section of `bin/gpu-runs.sh` in a loop.
 - **folo-n f32 `predict_batch` of 16 × 1280×720 frames on trained weights reads 10.0 or 11–21 ms run by run on
   `main`** in the evening passes (above), steady at 10.2 ms in the third pass. Reproduce: `FOLO_BENCH_WEIGHTS=<weights dir>/folo-{scale}-coco.folo
-  FOLO_BENCH_IMAGES=D:/folo-data/coco/val2017 FOLO_BENCH_SCALES=n FOLO_BENCH_PRECISION=f32 FOLO_GPU_TENSOR_CORES=1
+  FOLO_BENCH_IMAGES=<coco-dir>/val2017 FOLO_BENCH_SCALES=n FOLO_BENCH_PRECISION=f32 FOLO_GPU_TENSOR_CORES=1
   cargo bench -p folo-vision --bench gpu_trained`, several runs, the `b16 hd` row. The random-weight bench and f16
   on tensor cores do not show it.
 - **folo-n f32 `predict_batch` of mixed shapes: a 35–39 ms mode on both builds** (random weights, the `gpu` bench's
@@ -361,7 +360,7 @@ Nothing else measured is slower than e5a6ccf0.
 
 - **folo-s on the CPU: single 1280×720 frames +24–29% after another model's rect `predict_batch` in the same
   process**, since #259. Reproduce: `FOLO_BENCH_SCALE=s FOLO_BENCH_ITERS=40 FOLO_BENCH_BATCH=16
-  FOLO_BENCH_WEIGHTS=<weights dir>/folo-s-coco.folo FOLO_BENCH_IMAGES=D:/folo-data/coco/val2017 cargo bench -p
+  FOLO_BENCH_WEIGHTS=<weights dir>/folo-s-coco.folo FOLO_BENCH_IMAGES=<coco-dir>/val2017 cargo bench -p
   folo-vision --bench cpu_e2e`, the `trained 1280x720 (rect 640x384)` row (about 27–29 ms on `main`, 21–22 ms on
   f04dce45); with `FOLO_BENCH_BATCH=0` or `FOLO_BENCH_UNTRAINED=0` it reads about 21 ms. A server holding several
   models (the LRU of predictors) can meet the same order. Not diagnosed.
@@ -370,7 +369,7 @@ Nothing else measured is slower than e5a6ccf0.
 
 ## Logs
 
-Every cell's log, under `D:/folo-data/runs-hill3/foldin/`:
+Every cell's log, under `<runs-dir>/hill3/foldin/`:
 
 | cells | logs |
 |---|---|

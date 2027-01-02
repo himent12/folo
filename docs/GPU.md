@@ -325,7 +325,7 @@ only then blocks in the driver. Readbacks wait only for their own `wgpu::Submiss
 submission_index, timeout: None }`) and stop spinning as soon as their map callback fires (taking a zero-poll fast
 path if already mapped), so collecting an earlier deferred readback never stalls on newer queued GPU work. `ctx.work_stats()` counts the waits that ended while polling (`spin_waits`) and
 those that blocked (`blocked_waits`: no spin, or the GPU was still busy when it ran out). A blocked thread is woken
-some time after the GPU finishes, and in 46–76% of the synchronised batch-1 forwards on our test machine (an RTX
+some time after the GPU finishes, and in 46–76% of the synchronised batch-1 forwards on the reference machine (an RTX
 4080 SUPER and an i7-14700KF) the thread woke on another logical processor than the one it waited on (often an
 E-core), with cold caches for the next call's encoding; polling cut that to 3–27%. In nine interleaved in-process runs, polling made folo-n b1 synchronised calls
 4–14% (f32) and 4–17% (f16 on tensor cores) faster at the median, and their p99 lower in all but one; a wait
@@ -450,7 +450,7 @@ or inline stats are unavailable). An image with more
 candidates than slots is answered by the dense head on features computed again, unplanned. Measured on the
 published weights at 640×640, plans on against off in one process, a quiet GPU: folo-n b1 candidate-first calls
 1.12 → 1.05 ms in f32 and 0.97 → 0.88 ms on tensor cores, folo-s about 2% (a tie); docs/notes/hill/r3-plan.md. On
-the test machine a plan halves the host's encode time of a synchronised folo-n batch-1 forward (0.42 → 0.21 ms in
+the reference machine a plan halves the host's encode time of a synchronised folo-n batch-1 forward (0.42 → 0.21 ms in
 f32, 0.45 → 0.23 ms on tensor cores), which shortens the call by 3–6% in runs that started at a low CPU load (the GPU
 was not idle in them; the likely reading is that the call is then GPU-bound) and by 20–35% when other work loads
 the CPU; batch-16 calls are not planned (docs/notes/hill/r3-plan.md).
@@ -511,7 +511,7 @@ and dropping the context or calling `save_pipeline_caches()` (`folo` does when a
 a cache that would be written larger than 256 MB is not written (the previous file stays), temporary files of
 that cache file older than an hour (a killed writer's) are deleted when a context opens the cache, and no error of
 the cache ever fails a run. `GpuContext::pipeline_cache_loaded()` says whether a context started from a valid
-file. Effect on our test machine: docs/notes/hill/r2-trainer.md.
+file. Effect on the reference machine: docs/notes/hill/r2-trainer.md.
 
 **Parallel precompile.** Neither cache removes the compile from the first step: the step still meets its ~200
 kernels one at a time and compiles each (WGSL parsing in naga, about 1 s in all, which no cache stores, plus the

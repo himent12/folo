@@ -255,7 +255,7 @@ fn main() {
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut a = Args {
-        coco: PathBuf::from("D:/folo-data/coco"),
+        coco: PathBuf::from("datasets/coco"),
         agent: LabelAgentId::Claude,
         model: None,
         effort: None,

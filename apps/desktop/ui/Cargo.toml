@@ -13,8 +13,8 @@ name = "folo_ui"
 path = "src/lib.rs"
 
 # `portable-text` (cosmic-text) and `winit` (winit + softbuffer + arboard + rfd) are always on off Windows: there
-# the same crates are plain target dependencies below. On Windows they are opt-in (tests, the winit backend on the
-# dev machine). Code gates on `#[cfg(any(not(windows), feature = "..."))]`.
+# the same crates are plain target dependencies below. On Windows they are opt-in (tests and local winit
+# checks). Code gates on `#[cfg(any(not(windows), feature = "..."))]`.
 [features]
 default = []
 portable-text = ["dep:cosmic-text"]

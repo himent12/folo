@@ -10,7 +10,7 @@ export function folderPath(raw: string): string {
 }
 
 export const folderPathError = (path: string): string | null =>
-  !path || /^([A-Za-z]:[\\/]|[\\/])/.test(path) ? null : 'Give the full path, such as D:/photos: a relative one would be read from wherever folo serve was started.';
+  !path || /^([A-Za-z]:[\\/]|[\\/])/.test(path) ? null : 'Give the full path, such as /data/photos or C:/data/photos: a relative one would be read from wherever folo serve was started.';
 
 export function classNameError(name: string): string | null {
   const n = name.trim();

@@ -40,8 +40,7 @@ and writes nothing:
 `onnx_check.py MANIFEST.json` (the manifest format is in the script's docstring). It needs a Python with `onnx`,
 `onnxruntime` and `numpy`:
 
-- the test takes it from `FOLO_ONNX_PYTHON`, else from the venv at `FOLO_ONNX_VENV` (default `D:/folo-venvs/onnx`, the
-  maintainers' machine);
+- the test takes it from `FOLO_ONNX_PYTHON`, else from the venv at `FOLO_ONNX_VENV`;
 - without one it prints why and passes, unless `FOLO_ONNX_REQUIRED` is set (to anything but `0` or empty);
 - CI's `rust (linux, engine)` (`crates/folo-vision/tests/model/onnx.rs`) and `rust (linux, apps)`
   (`crates/folo-cli/tests/onnx.rs`) jobs in `.github/workflows/ci.yml` install pinned versions on Python 3.12 (step

@@ -84,7 +84,7 @@ to grade models on your own images.
 | doc | what it answers |
 |---|---|
 | [CONTRIBUTING](../CONTRIBUTING.md) | How do I build FOLO, and what must a pull request pass? |
-| [AGENTS](../AGENTS.md) | What rules every contributor follows, how the agentic subagent team is organized, and what is the repo layout? |
+| [AGENTS](../AGENTS.md) | What rules every contributor follows, and what is the repo layout? |
 | [CI](CI.md) | What does each CI workflow run, on which runners, and how are the tests kept fast? |
 | [RELEASE](RELEASE.md) | How is a release cut: versioning, the tag to draft release workflow, the install scripts? |
 | [ROADMAP](ROADMAP.md) | What is done, in progress and next? |
@@ -92,7 +92,7 @@ to grade models on your own images.
 
 ## The engineering notebooks
 
-[notes/](notes/README.md) holds the maintainers' agent process, active technical notes, and the optimisation notebooks
+[notes/](notes/README.md) holds active technical notes and the optimisation notebooks
 behind the benchmark numbers, negative results included. They are not needed to use FOLO.
 
 ## A reading order for a new contributor

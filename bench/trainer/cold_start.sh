@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Cold starts of one row-10 epoch (folo-n, batch 16, 640 px), alternated per round; run under the GPU lock.
-# Usage: BASE=... NEW=... OUT=D:/... [ROUNDS=3] bench/trainer/cold_start.sh "" | "--amp"
+# Cold starts of one row-10 epoch (folo-n, batch 16, 640 px), alternated per round.
+# Usage: BASE=... NEW=... OUT=<dir> [DATA=runs-bench/data] [ROUNDS=3] bench/trainer/cold_start.sh "" | "--amp"
 set -u
 SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)" || exit 1
 source "$SCRIPT_DIR/_common.sh" || exit 1

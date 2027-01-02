@@ -3,7 +3,7 @@
 //! A sample allocates a few image-sized buffers (decoded images, resized images, the warped output) and drops them
 //! a few milliseconds later. A fresh buffer of a megabyte or more is fresh memory from the system on Windows, and
 //! its first writes fault every page in; with 8 to 16 loader threads doing that at once the faults serialise in
-//! the kernel (measured on our test machine: 0.5-1 ms for a 1.2 MB buffer at 8-16 threads against 0.05-0.1 ms for
+//! the kernel (measured on Windows reference hardware: 0.5-1 ms for a 1.2 MB buffer at 8-16 threads against 0.05-0.1 ms for
 //! the same buffer reused; docs/notes/hill/r6-loader.md). Inside [`pooled`] (the loader's workers and collator),
 //! [`zeroed`] and [`scratch`] take a buffer from a process-wide pool and [`recycle`] gives one back; elsewhere they
 //! are a plain allocation and a drop. The pool holds at most [`MAX_BYTES`] and is emptied when the last pooled

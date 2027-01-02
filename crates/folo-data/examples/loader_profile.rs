@@ -1,7 +1,7 @@
 //! Splits a training sample's time and allocations into the stages of the training transform, single-threaded, on
 //! a real dataset (docs/notes/hill/r6-loader.md).
 //!
-//! `SCAN_CACHE=D:/scan-cache cargo run -p folo-data --release --example loader_profile -- D:/folo-data/coco [N] [IMGSZ]`
+//! `SCAN_CACHE=<cache-dir> cargo run -p folo-data --release --example loader_profile -- <coco-dir> [N] [IMGSZ]`
 
 use folo_data::augment::{flip_lr, flip_ud, mosaic_affine, random_hsv, resize_long_side};
 use folo_data::{AugmentConfig, Dataset, Rng, Sample, Split, decode};

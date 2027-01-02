@@ -19,7 +19,6 @@ on:
       - crates/folo-vision/**
       - Cargo.toml
       - .cargo/**
-      - tools/ci-retry.sh
       - tools/test-tmp.sh
       - .github/workflows/desktop.yml
   push:
@@ -29,14 +28,13 @@ concurrency:
   cancel-in-progress: true
 env:
   CARGO_TERM_COLOR: always
-# Runners: see ci.yml. RUNS_ON_WINDOWS / RUNS_ON_LINUX hold a JSON runs-on value; unset falls back to GitHub-hosted.
 # The workspace has two members (the app and ui/): `--workspace` selects both, since a bare `cargo test` in a
 # workspace whose root is a package builds only that package.
 jobs:
   desktop:
     name: desktop (windows)
     # Where it ships: the Win32 backend and DirectWrite text are built and tested here.
-    runs-on: ${{ fromJSON((!github.event.pull_request.head.repo.fork && vars.RUNS_ON_WINDOWS) || '"windows-latest"') }}
+    runs-on: windows-latest
     timeout-minutes: 30
     defaults:
       run:
@@ -46,66 +44,44 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      # Self-hosted runners keep a persistent target dir outside the checkout (checkout cleans ignored files).
-      - name: persistent target dir (self-hosted)
-        if: runner.environment == 'self-hosted'
-        shell: powershell
-        run: Add-Content -Path $env:GITHUB_ENV -Value "CARGO_TARGET_DIR=D:\gha\folo-desktop-target-$env:RUNNER_NAME"
       - uses: Swatinem/rust-cache@v2
-        if: runner.environment == 'github-hosted'
         with:
           workspaces: apps/desktop
       - name: fmt
         shell: bash
-        env:
-          ATTEMPTS: ${{ runner.environment == 'self-hosted' && '2' || '1' }}
-        run: bash ../../tools/ci-retry.sh cargo fmt --all -- --check
+        run: cargo fmt --all -- --check
       # The first command that resolves dependencies. `--locked` fails on an outdated apps/desktop/Cargo.lock, which
       # cargo would otherwise update here unseen (the release build is locked too). To fix it, run
       # `cargo check --workspace` in apps/desktop and commit the file.
       - name: clippy
         shell: bash
-        env:
-          ATTEMPTS: ${{ runner.environment == 'self-hosted' && '2' || '1' }}
-        run: bash ../../tools/ci-retry.sh cargo clippy --locked --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       # folo-ui's portable text backend (cosmic-text, what the deterministic text tests use) and the winit backend,
       # which on Windows are opt-in features.
       - name: clippy (folo-ui, portable-text + winit)
         shell: bash
-        env:
-          ATTEMPTS: ${{ runner.environment == 'self-hosted' && '2' || '1' }}
-        run: >-
-          bash ../../tools/ci-retry.sh
-          cargo clippy -p folo-ui --all-targets --features portable-text,winit,test-support -- -D warnings
+        run: cargo clippy -p folo-ui --all-targets --features portable-text,winit,test-support -- -D warnings
       # No separate `cargo build`: clippy type-checks every target and the tests compile and link the same code.
       # tools/test-tmp.sh points FOLO_TEST_TMP and the temp dir at a fresh folder and fails the step if the tests
       # left a `folo-*` entry there (docs/CI.md, Test temp dirs).
       - name: test
         shell: bash
-        env:
-          ATTEMPTS: ${{ runner.environment == 'self-hosted' && '2' || '1' }}
-        run: bash ../../tools/ci-retry.sh bash ../../tools/test-tmp.sh cargo test --workspace
+        run: bash ../../tools/test-tmp.sh cargo test --workspace
       - name: test (folo-ui, portable-text + winit)
         shell: bash
-        env:
-          ATTEMPTS: ${{ runner.environment == 'self-hosted' && '2' || '1' }}
-        run: >-
-          bash ../../tools/ci-retry.sh bash ../../tools/test-tmp.sh
-          cargo test -p folo-ui --features portable-text,winit,test-support
+        run: bash ../../tools/test-tmp.sh cargo test -p folo-ui --features portable-text,winit,test-support
       # The workspace's temp-dir hygiene test (docs/CI.md, Test temp dirs) also scans apps/desktop/src and
       # apps/desktop/ui, and ci.yml does not run for a change to the app alone.
       - name: temp-dir hygiene
         shell: bash
-        env:
-          ATTEMPTS: ${{ runner.environment == 'self-hosted' && '2' || '1' }}
-        run: bash ../../tools/ci-retry.sh cargo test --manifest-path ../../Cargo.toml -p folo-test-support --test hygiene
+        run: cargo test --manifest-path ../../Cargo.toml -p folo-test-support --test hygiene
 
   linux:
     name: desktop (linux)
     # The winit + softbuffer backend and cosmic-text are plain dependencies here, and every test is headless (no
     # display). No system package is needed to build: wayland and Xlib are loaded at run time (their `dlopen`
     # features), and the C crypto code (aws-lc-sys / ring) needs only the C compiler the runner has.
-    runs-on: ${{ fromJSON((!github.event.pull_request.head.repo.fork && vars.RUNS_ON_LINUX) || '"ubuntu-latest"') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     defaults:
       run:
@@ -116,20 +92,7 @@ jobs:
         with:
           components: clippy
           targets: aarch64-apple-darwin, x86_64-apple-darwin
-      # As in ci.yml: a persistent target dir on a self-hosted runner, emptied when the runner has under 20 GB free.
-      - name: persistent target dir (self-hosted)
-        if: runner.environment == 'self-hosted'
-        shell: bash
-        run: |
-          target="$HOME/gha/folo-desktop-target"
-          free="$(df --output=avail -BG "$HOME" | tail -1 | tr -dc 0-9)"
-          if [ -d "$target" ] && [ "${free:-0}" -lt 20 ]; then
-            echo "::warning::${free} GB free on $(hostname): removing $target ($(du -sh "$target" | cut -f1))"
-            rm -rf "$target"
-          fi
-          echo "CARGO_TARGET_DIR=$target" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
-        if: runner.environment == 'github-hosted'
         with:
           workspaces: apps/desktop
       # `--locked`: as in the Windows job.

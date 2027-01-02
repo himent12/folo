@@ -38,7 +38,7 @@ pub(super) fn required() -> bool {
 pub(super) fn python_or_skip() -> Option<std::path::PathBuf> {
     let py = onnx_python();
     if py.is_none() {
-        let why = "no ONNX Python (set FOLO_ONNX_PYTHON or create the venv at D:/folo-venvs/onnx)";
+        let why = "no ONNX Python (set FOLO_ONNX_PYTHON or FOLO_ONNX_VENV)";
         assert!(!required(), "FOLO_ONNX_REQUIRED is set but there is {why}");
         eprintln!("skipped: {why}");
     }

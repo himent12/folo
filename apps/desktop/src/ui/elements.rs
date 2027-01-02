@@ -298,8 +298,8 @@ mod tests {
     fn path_wrapping_and_status_kinds() {
         let lines = |p: &str| path_lines(p, 24., |s| s.chars().count() as f32);
         assert_eq!(
-            lines(r"D:\folo-ux\data2-v-desktop-e2e\datasets\shapes"),
-            [r"D:\folo-ux\", r"data2-v-desktop-e2e\", r"datasets\shapes"]
+            lines(r"C:\folo\workspace-storage\datasets\shapes"),
+            [r"C:\folo\", r"workspace-storage\", r"datasets\shapes"]
         );
         assert_eq!(lines("/srv/folo/datasets/x"), ["/srv/folo/datasets/x"]);
         assert_eq!(

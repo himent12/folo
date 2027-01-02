@@ -230,7 +230,7 @@ one.
 
 
 #### Stress round of Studio and Desktop
-Sixteen agents used one area each of Studio, FOLO Desktop and the server as a hard user would and fixed what broke,
+End-to-end stress testing across Studio, FOLO Desktop and the server fixed issues across every area,
 with regression tests.
 - **Desktop and the server it talks to**: Desktop opened before `folo serve` catches up once it answers on every
   screen; a run's event stream that goes silent ends instead of freezing the run page; a `FOLO_TOKEN` in the
@@ -291,7 +291,7 @@ fixes.
   prints it.
 
 #### Studio on fw
-- FOLO Studio no longer runs on Svelte: it runs on **fw**, our own UI framework (`web/framework/`): JSX compiled at
+- FOLO Studio no longer runs on Svelte: it runs on **fw**, our own UI framework (`apps/studio/framework/`): JSX compiled at
   build time into cloned DOM templates with one fine-grained binding per dynamic part, on a push-pull signal graph,
   with Svelte 5's semantics where Studio relied on them (scoped CSS with Svelte's exact selector rewriting, event
   delegation, `bind:`, transitions, effect and creation order). Every screen and state looks exactly as before: all
@@ -305,7 +305,7 @@ fixes.
 - Tooling: `npm run check` is `tsc` (strict) instead of svelte-check, plus the token, contrast, icon and spacing
   checks; `scripts/parity.mjs` compares a shoot of the app with a stored one, and `scripts/perf.mjs --ref <git ref>`
   measures the app against another version's build. The lucide icons Studio draws are vendored
-  (`web/framework/icons/lucide.json`); Svelte, svelte-check and @lucide/svelte are no longer dependencies.
+  (`apps/studio/framework/icons/lucide.json`); Svelte, svelte-check and @lucide/svelte are no longer dependencies.
 
 #### Pretrained weights
 - The weights releases `weights-v1` (`folo-n-coco`) and `weights-v2` (`folo-n-coco-v2`) are published.
@@ -618,7 +618,7 @@ A map for newcomers to the code, and two moves that make the code match it.
   and `llms.txt` (#71); a static docs site generated from the Markdown with search and link checking (#122).
 - Three dogfooding reports and their fixes (#59, #93, #134).
 - Release builds for Windows and Linux with the embedded Studio, install scripts, checksums and a draft-release
-  workflow on self-hosted runners (#22, #78, #104).
+  workflow (#22, #78, #104).
 
 ### Known issues
 - No macOS build yet: `install.sh` stops on macOS. Build from source there.

@@ -20,10 +20,9 @@ name: release
 #   macosx_11_0_arm64.
 # Each CLI archive holds one folder `folo-<target>/` with the binary, README.md and the licenses.
 #
-# Runners: as in ci.yml, the repo variables RUNS_ON_LINUX / RUNS_ON_WINDOWS (a JSON runs-on value) select FOLO's
-# self-hosted runners, falling back to GitHub-hosted ones when unset. macOS has no self-hosted runner: it always uses
-# GitHub-hosted macos-latest, and FOLO_RELEASE_MACOS=false skips it (docs/RELEASE.md, Runners). The arm64 Linux wheel
-# always uses GitHub-hosted ubuntu-24.04-arm.
+# Runners: GitHub-hosted runners (`ubuntu-latest`, `ubuntu-22.04`, `windows-latest`, `macos-latest`, and
+# `ubuntu-24.04-arm`). Repository variables `FOLO_RELEASE_MACOS=false` and `FOLO_RELEASE_LINUX_ARM64=false` can skip
+# the optional macOS and arm64 Linux builds (docs/RELEASE.md, Runners).
 
 on:
   push:
@@ -78,7 +77,7 @@ env:
 
 jobs:
   plan:
-    runs-on: ${{ fromJSON((!github.event.pull_request.head.repo.fork && vars.RUNS_ON_LINUX) || '"ubuntu-latest"') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
       version: ${{ steps.plan.outputs.version }}
@@ -94,16 +93,10 @@ jobs:
           # The tag being released (push) or rehearsed (workflow_dispatch's `tag`, may be empty).
           TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
           DRAFT: ${{ github.event_name == 'workflow_dispatch' && inputs.draft }}
-          # Tag builds and dispatches (unless `macos` is off) include macOS; PRs never do. The repository variable
-          # FOLO_RELEASE_MACOS=false skips it everywhere, e.g. while GitHub-hosted runners are unavailable.
-          # The arm64 Linux wheel has only GitHub-hosted runners too, and the release waits for it while it is queued:
-          # FOLO_RELEASE_LINUX_ARM64=false skips it.
+          # Tag builds and dispatches (unless `macos` is off) include macOS; PRs never do. The repository variables
+          # FOLO_RELEASE_MACOS=false and FOLO_RELEASE_LINUX_ARM64=false skip the optional macOS and arm64 Linux builds.
           LINUX_ARM64: ${{ vars.FOLO_RELEASE_LINUX_ARM64 != 'false' }}
           MACOS: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.macos) && vars.FOLO_RELEASE_MACOS != 'false' }}
-          # JSON runs-on values for the matrix (empty: GitHub-hosted, see the fallbacks below; always empty for a
-          # pull request from a fork, as in ci.yml).
-          RUNS_ON_LINUX: ${{ !github.event.pull_request.head.repo.fork && vars.RUNS_ON_LINUX || '' }}
-          RUNS_ON_WINDOWS: ${{ !github.event.pull_request.head.repo.fork && vars.RUNS_ON_WINDOWS || '' }}
         run: |
           set -euo pipefail
           # The single source of truth: [workspace.package] version in the root Cargo.toml.
@@ -123,25 +116,19 @@ jobs:
             exit 1
           fi
           case "$version" in *-*) prerelease=true ;; *) prerelease=false ;; esac
-          # Each entry's runs-on is a JSON string for fromJSON, like ci.yml's. The hosted Linux fallback is
-          # ubuntu-22.04 (glibc 2.35) so the binary runs on older distributions; the cli job checks that floor on
-          # every runner, since the self-hosted ones are Ubuntu 24.04.
-          # macOS is optional: a failed macOS build does not block the release (continue-on-error).
-          linux=${RUNS_ON_LINUX:-'"ubuntu-22.04"'}
-          windows=${RUNS_ON_WINDOWS:-'"windows-latest"'}
-          for v in "$linux" "$windows"; do
-            jq -e . >/dev/null <<<"$v" || { echo "::error::runs-on variable is not JSON: $v"; exit 1; }
-          done
-          include=$(jq -cn --arg linux "$linux" --arg windows "$windows" '[
-            {target: "x86_64-pc-windows-msvc", "runs-on": $windows, exe: ".exe", optional: false},
-            {target: "x86_64-unknown-linux-gnu", "runs-on": $linux, exe: "", optional: false}]')
+          # The Linux runner is ubuntu-22.04 (glibc 2.35) so the binary runs on older distributions; the cli job also
+          # builds in an Ubuntu 22.04 container and checks that floor.
+          # macOS and arm64 Linux are optional: a failure does not block the release (continue-on-error).
+          include=$(jq -cn '[
+            {target: "x86_64-pc-windows-msvc", "runs-on": "windows-latest", exe: ".exe", optional: false},
+            {target: "x86_64-unknown-linux-gnu", "runs-on": "ubuntu-22.04", exe: "", optional: false}]')
           if [ "$MACOS" = true ]; then
-            include=$(jq -c '. + [{target: "aarch64-apple-darwin", "runs-on": "\"macos-latest\"", exe: "", optional: true}]' <<<"$include")
+            include=$(jq -c '. + [{target: "aarch64-apple-darwin", "runs-on": "macos-latest", exe: "", optional: true}]' <<<"$include")
           fi
-          # The wheels: the same targets on the same runners, plus Linux on arm64 (hosted only, so optional too).
+          # The wheels: the same targets on the same runners, plus Linux on arm64 (optional).
           wheels=$include
           if [ "$LINUX_ARM64" = true ]; then
-            wheels=$(jq -c '. + [{target: "aarch64-unknown-linux-gnu", "runs-on": "\"ubuntu-24.04-arm\"", optional: true}]' <<<"$wheels")
+            wheels=$(jq -c '. + [{target: "aarch64-unknown-linux-gnu", "runs-on": "ubuntu-24.04-arm", optional: true}]' <<<"$wheels")
           fi
           wheels=$(jq -c '{"x86_64-pc-windows-msvc": "win_amd64", "x86_64-unknown-linux-gnu": "manylinux_2_28_x86_64",
             "aarch64-unknown-linux-gnu": "manylinux_2_28_aarch64", "aarch64-apple-darwin": "macosx_11_0_arm64"} as $tags
@@ -153,12 +140,12 @@ jobs:
             echo "wheels=$(jq -c '{include: .}' <<<"$wheels")"
             echo "tag=$TAG"
           } >> "$GITHUB_OUTPUT"
-          echo "FOLO $version ($EVENT, tag: ${TAG:-none}, draft: $DRAFT, macOS: $MACOS, Linux: $linux, Windows: $windows)" >> "$GITHUB_STEP_SUMMARY"
+          echo "FOLO $version ($EVENT, tag: ${TAG:-none}, draft: $DRAFT, macOS: $MACOS, arm64 Linux: $LINUX_ARM64)" >> "$GITHUB_STEP_SUMMARY"
 
   # FOLO Studio with folo-wasm (docs/WASM.md) in it, so the embedded Playground can run models in the browser:
   # scripts/build-wasm.sh writes apps/studio/public/folo-wasm/ (SIMD128, wasm-opt -O3) and `vite build` copies it to dist/.
   web:
-    runs-on: ${{ fromJSON((!github.event.pull_request.head.repo.fork && vars.RUNS_ON_LINUX) || '"ubuntu-latest"') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
       # Pinned: binaryen's wasm-opt, verified against the release's published checksum.
@@ -175,7 +162,7 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       # Both tools are installed per job (wasm-bindgen pinned to Cargo.lock and checksummed by install-action,
-      # wasm-opt pinned and checksummed below), so self-hosted runners need nothing preinstalled.
+      # wasm-opt pinned and checksummed below) so builds are reproducible across runners.
       - name: wasm-bindgen CLI matching Cargo.lock
         run: echo "WASM_BINDGEN_VERSION=$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p;}' Cargo.lock)" >> "$GITHUB_ENV"
       - uses: taiki-e/install-action@v2
@@ -257,7 +244,7 @@ jobs:
   cli:
     name: cli (${{ matrix.target }})
     needs: [plan, web]
-    runs-on: ${{ fromJSON(matrix.runs-on) }}
+    runs-on: ${{ matrix.runs-on }}
     timeout-minutes: 90
     continue-on-error: ${{ matrix.optional }}
     strategy:
@@ -278,8 +265,7 @@ jobs:
         with:
           name: web-dist
           path: apps/studio/dist
-      # A fresh target dir (see the web job) and a throwaway FOLO_HOME, so the smoke test never reads the runner
-      # account's own ~/.folo (the self-hosted Windows runner is the developer account, docs/CI.md).
+      # A fresh target dir (see the web job) and a throwaway FOLO_HOME, so the smoke test runs in a clean environment.
       - name: fresh target and data dirs
         run: |
           tmp=$RUNNER_TEMP
@@ -289,16 +275,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      # The self-hosted Windows host occasionally crashes rustc: tools/ci-retry.sh retries once on a crash only.
       # On Windows with the C runtime linked in: VCRUNTIME140.dll is not part of Windows, and folo.exe would not start
       # without it.
       - name: build
         if: runner.os != 'Linux'
         env:
-          ATTEMPTS: ${{ runner.environment == 'self-hosted' && runner.os == 'Windows' && '2' || '1' }}
           RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
-        run: bash tools/ci-retry.sh cargo build --release --locked -p folo-cli --features embed-web --target "$TARGET"
-      # Linux links inside Ubuntu 22.04 (gcc, glibc 2.35) whatever the runner's distribution (self-hosted: 24.04),
+        run: cargo build --release --locked -p folo-cli --features embed-web --target "$TARGET"
+      # Linux links inside Ubuntu 22.04 (gcc, glibc 2.35) whatever the runner's distribution,
       # with this job's Rust toolchain mounted read-only. Linked against a newer glibc, std's weak pidfd_* imports
       # pick up a GLIBC_2.39 version that makes the loader warn on every start on older systems. apt runs as root,
       # cargo as the runner's user, so every file in the workspace and target dir stays the runner's.
@@ -381,7 +365,7 @@ jobs:
           cp crates/folo-bench/NOTICE.md "pkg/$name/NOTICE-IJG.md"
           if [ "$RUNNER_OS" = Windows ]; then
             archive="$name.zip"
-            # Windows' own bsdtar writes the zip (7-Zip is not on the self-hosted runner).
+            # Windows' built-in bsdtar writes the zip archive without external tools.
             (cd pkg && "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -a -c -f "../dist/$archive" "$name")
           else
             archive="$name.tar.gz"
@@ -420,7 +404,7 @@ jobs:
   wheel:
     name: wheel (${{ matrix.platform }})
     needs: [plan, web]
-    runs-on: ${{ fromJSON(matrix.runs-on) }}
+    runs-on: ${{ matrix.runs-on }}
     timeout-minutes: 90
     continue-on-error: ${{ matrix.optional }}
     strategy:
@@ -465,10 +449,9 @@ jobs:
       - name: build
         if: runner.os != 'Linux'
         env:
-          ATTEMPTS: ${{ runner.environment == 'self-hosted' && runner.os == 'Windows' && '2' || '1' }}
           RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
         run: >-
-          bash tools/ci-retry.sh cargo build --release --locked -p folo-ffi -p folo-cli --features folo-cli/embed-web
+          cargo build --release --locked -p folo-ffi -p folo-cli --features folo-cli/embed-web
           --target "$TARGET"
       # As in the cli job, but linked against glibc 2.28, which manylinux_2_28 promises. Debug info would be most of
       # the wheel's size (it is a separate file on Windows and macOS).
@@ -523,10 +506,10 @@ jobs:
 
   # The Dockerfile (docs/DOCKER.md) builds and its image works. Nothing is pushed to a registry.
   docker:
-    runs-on: ${{ fromJSON((!github.event.pull_request.head.repo.fork && vars.RUNS_ON_LINUX) || '"ubuntu-latest"') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
-      # The image, container and volume of this run alone: self-hosted runners may share one Docker daemon.
+      # Unique image, container and volume name for this run.
       NAME: folo-ci-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v4
@@ -569,7 +552,7 @@ jobs:
     env:
       FOLO_GIT_SHA: ${{ github.sha }}
       FOLO_RELEASE_TAG: ${{ (github.event_name == 'push' || inputs.draft) && needs.plan.outputs.tag || '' }}
-    runs-on: ${{ fromJSON((!github.event.pull_request.head.repo.fork && vars.RUNS_ON_WINDOWS) || '"windows-latest"') }}
+    runs-on: windows-latest
     timeout-minutes: 90
     defaults:
       run:
@@ -599,9 +582,8 @@ jobs:
       - name: build
         if: steps.desktop.outputs.present == 'true'
         env:
-          ATTEMPTS: ${{ runner.environment == 'self-hosted' && '2' || '1' }}
           RUSTFLAGS: -C target-feature=+crt-static
-        run: bash tools/ci-retry.sh cargo build --profile dist --locked --manifest-path apps/desktop/Cargo.toml
+        run: cargo build --profile dist --locked --manifest-path apps/desktop/Cargo.toml
       # The cli job's check.
       - uses: actions/setup-python@v5
         if: steps.desktop.outputs.present == 'true'
@@ -647,7 +629,7 @@ jobs:
     needs: [plan, cli, desktop, wheel]
     # Runs even when `desktop` or a wheel failed; needs every required CLI build (optional legs use continue-on-error).
     if: ${{ !cancelled() && needs.cli.result == 'success' }}
-    runs-on: ${{ fromJSON((!github.event.pull_request.head.repo.fork && vars.RUNS_ON_LINUX) || '"ubuntu-latest"') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     # One writer per release at a time, whatever the ref: a tag push and dispatches from different branches for the
     # same tag would otherwise edit, upload and prune the same draft at once and mix assets of different commits.
@@ -657,8 +639,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      # Only the install scripts are checked out (into src/), so on a self-hosted runner the workspace still holds
-      # whatever an earlier job left in it: start from an empty dist/ so only this run's assets are checked and released.
+      # Start from an empty dist/ so only this run's assets are checked and released.
       - name: empty dist
         run: rm -rf dist
       - uses: actions/checkout@v4
@@ -808,11 +789,11 @@ jobs:
       matrix:
         include:
           - os: linux
-            runs-on: ${{ (!github.event.pull_request.head.repo.fork && vars.RUNS_ON_LINUX) || '"ubuntu-22.04"' }}
+            runs-on: ubuntu-22.04
           - os: windows
-            runs-on: ${{ (!github.event.pull_request.head.repo.fork && vars.RUNS_ON_WINDOWS) || '"windows-latest"' }}
+            runs-on: windows-latest
     name: install-test (${{ matrix.os }})
-    runs-on: ${{ fromJSON(matrix.runs-on) }}
+    runs-on: ${{ matrix.runs-on }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4

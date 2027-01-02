@@ -22,5 +22,5 @@ repository to keep the core [`folo`](https://github.com/himent12/folo) repositor
 ```sh
 git clone https://github.com/himent12/folo-examples.git
 cd folo-examples
-cargo build --release --bin omni-poe2
+cargo build --release --bin omni-dashcam
 ```

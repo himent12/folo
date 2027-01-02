@@ -150,8 +150,10 @@ fn folder_path(raw: &str) -> Result<Option<PathBuf>> {
         return Ok(None);
     }
     if !Path::new(p).is_absolute() {
-        return Err(invalid(format!("path must be a full path: {p} is relative"))
-            .hint("give the full path of a folder (or an image file) on the machine the server runs on, such as D:/photos"));
+        let example = if cfg!(windows) { "C:/data/photos" } else { "/data/photos" };
+        return Err(invalid(format!("path must be a full path: {p} is relative")).hint(format!(
+            "give the full path of a folder (or an image file) on the machine the server runs on, such as {example}"
+        )));
     }
     Ok(Some(absolute(Path::new(p))))
 }

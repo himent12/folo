@@ -1,18 +1,17 @@
 # Engineering notes
 
-The working record of how FOLO was built: process and lab notebooks, kept as they were written.
+The working record of how FOLO was built: engineering and lab notebooks, kept as they were written.
 They are not user documentation (that is one folder up, starting at [QUICKSTART](../QUICKSTART.md)), and nothing here
 is needed to use FOLO. They are published because the numbers in [BENCHMARKS](../BENCHMARKS.md) and the choices in
 [MODEL](../MODEL.md) cite them, negative results included.
 
-Read them as notebooks. Paths such as `D:/folo-data` and `D:/folo-build` are folders on the maintainers' machine (the
-one under [BENCHMARKS, Machine](../BENCHMARKS.md#machine)), `#N` is a pull request of this repository, short
-hexadecimal names are its commits, and a "lane" is one agent's area of work in an optimisation round. A notebook
-states what was true on its date; where a later one disagrees, the later one and BENCHMARKS are current.
+Read them as notebooks. Benchmark machine specifications are listed under [BENCHMARKS, Machine](../BENCHMARKS.md#machine),
+`#N` is a pull request of this repository, short hexadecimal names are its commits, and a "lane" is one area of work in
+an optimisation round. A notebook states what was true on its date; where a later one disagrees, the later one and
+BENCHMARKS are current.
 
 | file | what it is |
 |---|---|
-| [PROCESS](PROCESS.md) | How the maintainers assign work, review PRs and test apps in T3 Code |
 | [Tiny-object diagnostics](tiny-object-diagnostics.md) | Root-cause baseline diagnostics for TeamTrack small-object detection (#1131): anchor ceilings, conflict stealing, `tss` imbalance, and pre-NMS scores via `folo omni diagnose` |
 | [AVX-512F activations and norm](avx512-ops.md) | Pure 16-wide AVX-512F elementwise activations, binary ops, and fused conditioned GroupNorm-FiLM-GELU / LayerNorm kernels with Intel SDE `-skx` parity and instruction-mix checks |
 | [NorMuon & Cautious MuSGD](normuon.md) | Neuron-wise second-moment normalisation (`NorMuon`) and cautious sign-agreement update masking for `MuSgd`, with convergence A/B and step timings |
@@ -30,11 +29,10 @@ states what was true on its date; where a later one disagrees, the later one and
 | [Single-pass sizing](auto-size.md) | Choosing one detector input size per image from RGB features and measuring accuracy against compute |
 | [Compact Nano](compact-nano.md) | Trimming the Nano box head to 2.36M fused parameters while keeping 16 DFL bins per edge |
 | [Learned RGB feedback](motion-feedback.md) | Mixing eight local motion and edge corrections between forecast steps in World and Omni |
-| [BOAT](BOAT.md) | The CPU sandboxes those agents may offload work to |
 
 ## Optimisation notebooks
 
-Six rounds ("hill-climbs") in which agents each took one area, measured against the build before, and wrote
+Six rounds ("hill-climbs") in which each optimisation lane took one area, measured against the build before, and wrote
 down their method, commands, A/B tables and what did not work. BENCHMARKS has the merged results
 ([Hill-climb](../BENCHMARKS.md#hill-climb-2026-11-09), [Hill-climb 2](../BENCHMARKS.md#hill-climb-2-2026-11-12),
 [Hill-climb 3](../BENCHMARKS.md#hill-climb-3-2026-11-13), [Hill-climb 4](../BENCHMARKS.md#hill-climb-4-2026-11-15-accuracy),
@@ -72,8 +70,3 @@ Wave 6 (2026-11-20):
 - [Fine-tuning defaults on small datasets: the EMA of short runs, the benchmark's selection, starting
   weights](hill/r6-finetune.md) (no default changed)
 - [A consensus score at decode: the gate on folo-n v5 and folo-s, shipped as an opt-in](hill/r6-consensus.md)
-
-## Design review rubrics
-
-The two apps were refined in rounds of screenshots and independent design reviews against fixed rubrics. Those rubrics
-live with the apps: [Studio](../../apps/studio/notes/REVIEW_RUBRIC.md) and [Desktop](../../apps/desktop/notes/REVIEW_RUBRIC.md).

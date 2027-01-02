@@ -1,6 +1,6 @@
 //! FOLO Studio's "CLI command" (New run) parses with the real `folo` command tree: every command in
 //! `apps/studio/src/lib/trainCli.fixtures.json` (written by the web tests from representative run settings) goes through
-//! clap's `Cli::try_parse_from`, and the parsed `train` arguments hold the run's values (DOGFOOD-3 S1: a fine-tune
+//! clap's `Cli::try_parse_from`, and the parsed `train` arguments hold the run's values (for example, a fine-tune
 //! must not pass `--model` with `--weights`). Studio shows the command for PowerShell, so it is split by PowerShell's
 //! rules.
 

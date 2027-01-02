@@ -49,7 +49,7 @@
       "train": 512,
       "val": 64,
       "classes": 3,
-      "path": "D:\\folo-bench\\data"
+      "path": "<work-dir>/data"
     },
     "quick": false,
     "cpu_threads": [
@@ -107,7 +107,7 @@
           "train": 512,
           "val": 64,
           "classes": 3,
-          "path": "D:\\folo-bench\\data"
+          "path": "<work-dir>/data"
         },
         "quick": false,
         "cpu_threads": [
@@ -167,7 +167,7 @@
           "train": 512,
           "val": 64,
           "classes": 3,
-          "path": "D:\\folo-bench\\data"
+          "path": "<work-dir>/data"
         },
         "quick": false,
         "cpu_threads": [
@@ -227,7 +227,7 @@
           "train": 512,
           "val": 64,
           "classes": 3,
-          "path": "D:\\folo-bench\\data"
+          "path": "<work-dir>/data"
         },
         "quick": false,
         "cpu_threads": [
@@ -287,7 +287,7 @@
           "train": 512,
           "val": 64,
           "classes": 3,
-          "path": "D:\\folo-bench\\data"
+          "path": "<work-dir>/data"
         },
         "quick": false,
         "cpu_threads": [
@@ -347,7 +347,7 @@
           "train": 512,
           "val": 64,
           "classes": 3,
-          "path": "D:\\folo-bench\\data"
+          "path": "<work-dir>/data"
         },
         "quick": false,
         "cpu_threads": [
@@ -407,7 +407,7 @@
           "train": 512,
           "val": 64,
           "classes": 3,
-          "path": "D:\\folo-bench\\data"
+          "path": "<work-dir>/data"
         },
         "quick": false,
         "cpu_threads": [

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# First-epoch A/B on the row-10 set: main ($BASE), $NEW with cold/warm pipeline cache; run under the GPU lock.
-# Usage: BASE=... NEW=... [ROUNDS=3] bench/trainer/first_epoch.sh "" | "--amp"
+# First-epoch A/B on the row-10 set: main ($BASE), $NEW with cold/warm pipeline cache.
+# Usage: BASE=... NEW=... [DATA=runs-bench/data] [ROUNDS=3] bench/trainer/first_epoch.sh "" | "--amp"
 SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)" || exit 1
 source "$SCRIPT_DIR/_common.sh" || exit 1
 BASE=${BASE:?path of the main folo.exe}

@@ -6,12 +6,12 @@ reference, on the round-1 COCO proxy and on the fine-tuning benchmark (folo-n be
 
 ## Protocol
 
-**Proxy P1** exactly as round 1 (learn.md, Protocol): `D:/folo-data/runs-hill/learn/mini320` (20,000 train2017 /
+**Proxy P1** exactly as round 1 (learn.md, Protocol): `<data-dir>/mini320` (20,000 train2017 /
 2,000 val2017 images at a 320 px long side, all 80 classes), folo-n from scratch, 320 px, 20 epochs, real batch 64,
 close-mosaic 5, AMP, `--patience 1000`; score: pycocotools-exact COCO AP of `best.folo` on the 2,000 proxy val
 images (`folo val --coco`). 313 optimizer steps per epoch, 6,260 in all.
 
-**Fine-tune** as the benchmark (bench/finetune/README.md, Protocol) on this PC's GPU instead of RunPod: folo-n from
+**Fine-tune** as the benchmark (bench/finetune/README.md, Protocol) on the local reference workstation GPU instead of RunPod: folo-n from
 `folo-n-coco-v2`, 640 px, batch 16, 100 epochs, f32, everything else at its default; `folo val --save-json` of
 `best.folo` (FOLO's best val mAP50-95 epoch) on the evaluation split (BCCD: test; the others: val) at conf 0.001,
 IoU 0.7, scored by `bench/finetune/scorer.py` (pycocotools). The main binary reproduces the published A40 result of
@@ -20,14 +20,13 @@ BCCD seed 0 exactly (0.6062), so the published main and yolo26n rows (docs/BENCH
 **Shapes gate**: docs/MODEL.md §10.6 on the GPU (folo-n, 320 px, 30 epochs, batch 16, seed 0; pass: mAP50 ≥ 0.90,
 mAP50-95 ≥ 0.75).
 
-Wrappers in `D:/folo-data/runs-hill2/learn/bin`: `p1.sh` (proxy), `p1o.sh` (proxy with `--head o2o`, both branches
-scored), `ft.sh` (fine-tune + scorer), `shapes.sh`, `runner.sh` (a queue file run under the shared GPU lock, several
-runs per hold of at most 28 minutes), `ap.py` / `ftap.py` (tables). Binaries: `folo-main.exe` = `main` 647b981f;
+Wrappers in `<runs-dir>/hill2/learn/bin`: `p1.sh` (proxy), `p1o.sh` (proxy with `--head o2o`, both branches
+scored), `ft.sh` (fine-tune + scorer), `shapes.sh`, `runner.sh` (a queue file executing serialized GPU windows of
+at most 28 minutes), `ap.py` / `ftap.py` (tables). Binaries: `folo-main.exe` = `main` 647b981f;
 `folo-r2a.exe` adds the opt-in keys `warmup_floor` and `musgd.*`; `folo-r2b.exe` adds `o2o_attached_epochs`;
 `folo-r4.exe` is `auto` rule 4 with the floor default 0 (momentum 0.9 in its rule; the `r5` rows pass momentum
-0.937 explicitly, which is what the shipped rule resolves to). Every run is one GPU hold of the lock
-(`D:/folo-build/hill/lock.sh`), with the GPU otherwise shared by five lanes' short tests; wall times are
-not speed measurements.
+0.937 explicitly, which is what the shipped rule resolves to). Every run used a serialized GPU window on the shared
+workstation; wall times are not speed measurements.
 
 ## Runs
 
@@ -92,7 +91,7 @@ not shipped as a default (it stays opt-in).
 | run | seeds | settings | test AP per seed | mean | AP50 mean |
 |---|---|---|---|---:|---:|
 | main (published, A40) | 0 1 2 | `auto` → AdamW lr0 0.001429, warmup 100 steps (25 of 100 epochs) | 0.6062 0.6074 0.6061 | 0.607 | 0.883 |
-| ft-main | 0 | the same, this PC | 0.6062 | | 0.892 |
+| ft-main | 0 | the same, local GPU | 0.6062 | | 0.892 |
 | ft-nbs16 | 0 | `nbs=16` (no accumulation: 13 steps per epoch, warmup 100 steps = 8 epochs) | 0.6069 | | 0.898 |
 | ft-wf0 | 0 1 2 | `warmup_floor=0` (warmup 12 steps = 3 epochs, as Ultralytics 8.4) | 0.6143 0.6211 0.6225 | 0.619 | 0.897 |
 | ft-wf0lr2 | 0 1 | floor 0, AdamW lr0 0.002 (round 1's AdamW floor 0.002) | 0.6049 0.6151 | 0.610 | 0.889 |
@@ -111,7 +110,7 @@ scratch on the proxy and cost the fine-tune, so rule 5 uses 0.5 / 0.5 only from 
 
 ### Fine-tune on the other three sets (rule 4's settings: MuSGD lr0 0.01, momentum 0.937, warmup_bias_lr 0.1, floor 0)
 
-| dataset | main (published, seeds 0 1 2) | rule 4 (this PC, seeds 0 1 2) | mean main → rule 4 | yolo26n (published) |
+| dataset | main (published, seeds 0 1 2) | rule 4 (local GPU, seeds 0 1 2) | mean main → rule 4 | yolo26n (published) |
 |---|---|---|---|---:|
 | medical-pills (val) | 0.8011 0.8049 0.8067 | 0.8080 0.8089 0.8052 | 0.8042 → **0.8074** | 0.8027 |
 | signature (val) | 0.9921 0.9874 0.9881 | 0.9873 0.9909 0.9874 | 0.9892 → 0.9885 | 0.9818 |
@@ -135,7 +134,7 @@ No run had a non-finite batch.
 
 ## Commands
 
-Every run is one line of `D:/folo-data/runs-hill2/learn/bin/queue.txt`, run by `runner.sh` as
+Every run is one line of `<runs-dir>/hill2/learn/bin/queue.txt`, run by `runner.sh` as
 `bash <wrapper> <binary> <name> <seed> [flags]` (wrappers above; `logs/<name>.log` has the output, `logs/runner.out`
 the order). Flags per row:
 
@@ -224,7 +223,7 @@ so these are other rounding trajectories of the same recipe.
 - `loss.cls_gain` by class count (80-class proxy +4.5%, 3- and 4-class sets not): full COCO under rule 5.
 - The Studio and Desktop offline estimates (`apps/studio/src/routes/runnew/estimate.ts`, `apps/studio/src/lib/api/mock/runs.ts`,
   `apps/studio/src/routes/run/resolved.ts`, `apps/desktop/src/api/mock/training.rs`) still mirror rule 3 and the 100-step
-  floor; other lanes own them.
+  floor; tracked separately.
 - Full-scale COCO under rule 5 (the folo-s run used rule 3: momentum 0.9, bias warmup 0, weights 0.2 / 1.0).
 - EMA for short fine-tunes (item 4): with 400 optimizer steps the EMA decay `0.9999 · (1 − e^{−t/2000})` ends at
   0.18, so BCCD's validated weights are nearly the live model; a shorter `tau` needs a config key (none today).

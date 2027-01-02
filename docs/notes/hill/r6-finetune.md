@@ -15,14 +15,14 @@ like-for-like gap).
 
 ## Protocol
 
-**Benchmark runs** as bench/finetune/README.md's protocol, on this PC instead of RunPod: folo-n from
+**Benchmark runs** as bench/finetune/README.md's protocol, on the local reference workstation instead of RunPod: folo-n from
 `folo-n-coco-v5` (`weights-v6`, sha256 `4287860…`; the start docs/QUICKSTART.md and examples/coco recommend), 640 px,
 batch 16, 100 epochs, f32 (a user's default run: `amp` is opt-in), every other key at its default (`optimizer:
-auto` → MuSGD, `auto` rule 5), one RTX 4080 SUPER on Vulkan shared with five other lanes, binary `main` 71284767.
+auto` → MuSGD, `auto` rule 5), one RTX 4080 SUPER on Vulkan shared with concurrent workloads, binary `main` 71284767.
 `folo val --save-json` of `best.folo` (the epoch with the best val mAP50-95) on the evaluation split (BCCD: test;
 the other three: val) at conf 0.001, IoU 0.7, scored by `bench/finetune/scorer.py` (pycocotools). Loader workers 6
-or 10 (they never change the batches). Five runs died of a failed allocation (the PC's memory was shared
-with two CI VMs and other lanes' builds) and were run again from scratch; no number comes from a partial run.
+or 10 (they never change the batches). Five runs died of a failed allocation (host memory was shared
+with local VMs and background builds) and were run again from scratch; no number comes from a partial run.
 Three seeds per side, every comparison paired by seed.
 
 **Selection splits.** Choices were made on a split carved from each train split, never on the reported one: a
@@ -38,15 +38,15 @@ file-name prefix with a training image (no two files are identical), so slices o
 a possibility; without scan ids or a near-duplicate audit it is not shown. It is the weakest of the four selection
 splits.
 
-Scripts and logs (not in the repo): `D:/folo-wave6/lanes/finetune/` — `bin/ft.sh` (one run + scorer), `bin/runner.sh`
-(a queue under the GPU lock, holds of at most 28 minutes), `bin/lastscore.sh` (scores `last.folo`), `bin/table.py`,
+Scripts and logs (not in the repo): `<work-dir>/wave6/finetune/` — `bin/ft.sh` (one run + scorer), `bin/runner.sh`
+(a queue executing serialized GPU windows of at most 28 minutes), `bin/lastscore.sh` (scores `last.folo`), `bin/table.py`,
 `bin/curve.py`, `bin/level.py`, `bin/make_holdout.py`; `runs/<name>/` (each run's folder with `metrics.jsonl`,
 `score.json`), `logs/`. The experiment knobs below were a local build of `main` plus two environment variables
-(`D:/folo-wt/wave6-finetune-x`, branch `x/finetune-exp`, never pushed).
+(local branch `x/finetune-exp`, never pushed).
 
 ## Baseline: today's `main` and v5 against the published column
 
-| dataset | published folo-n (v2 weights, `ee846c88`, A40) | `main` 71284767 + v5, this PC: seeds 0 / 1 / 2 | mean | moved |
+| dataset | published folo-n (v2 weights, `ee846c88`, A40) | `main` 71284767 + v5, local GPU: seeds 0 / 1 / 2 | mean | moved |
 |---|---:|---|---:|---:|
 | BCCD (test) | 0.607 | 0.6166 / 0.6363 / 0.6205 | 0.6245 | +0.018 |
 | brain-tumor (val) | 0.452 | 0.4287 / 0.4295 / 0.4072 | 0.4218 | −0.030 |
@@ -218,7 +218,7 @@ starting weights matter more than the recipe on the one set where size could sho
 ## Lane finetune2: the EMA rule on a protocol that does not select on what it scores
 
 Lane `finetune2` of wave 6 (2026-11-20), continuing the sections above. Scripts and logs (not in the repo):
-`D:/folo-wave6/lanes/finetune2/` — `bin/p2score.sh` (P2's scoring), `bin/g2.py` (the table and the gate),
+`<work-dir>/wave6/finetune2/` — `bin/p2score.sh` (P2's scoring), `bin/g2.py` (the table and the gate),
 `bin/ft.sh` and `bin/runner.sh` (copies of the first lane's, scoring `last.folo` too), `bin/bitcheck.py`;
 `runs/p2-<run>/` (`score-best.json`, `score-last.json`), `logs/p2score.out`, `logs/g2.out`.
 

@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Warm-start A/B of several binaries, alternated run by run; run under the GPU lock.
-# Usage: OUT=D:/... [ROUNDS=3] [AMP=--amp] bench/trainer/warm_start.sh train|predict name=path/folo.exe ...
+# Warm-start A/B of several binaries, alternated run by run.
+# Usage: OUT=<dir> [DATA=runs-bench/data] [ROUNDS=3] [AMP=--amp] bench/trainer/warm_start.sh train|predict name=path/folo.exe ...
 set -u
 SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)" || exit 1
 source "$SCRIPT_DIR/_common.sh" || exit 1
 mode=$1; shift
 OUT=${OUT:?folder for caches and runs}
-IMG=${IMG:-D:/folo-bench/data/images/val}
-WEIGHTS=${WEIGHTS:-D:/folo-weights/folo-n-coco.folo}
+IMG=${IMG:-$DATA/images/val}
+WEIGHTS=${WEIGHTS:-weights/folo-n-coco.folo}
 mkdir -p "$OUT"
 img=$(ls "$IMG" | head -1)
 runs=0

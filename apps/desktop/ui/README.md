@@ -78,8 +78,8 @@ point are not painted.
 
 ## Build, test, bench
 
-From `apps/desktop` (the crate is a member of that workspace). `CARGO_TARGET_DIR` and `FOLO_TEST_TMP` move the
-build output and the tests' temporary files to another disk when the system one is short of space (`AGENTS.md`).
+From `apps/desktop` (the crate is a member of that workspace). Set `CARGO_TARGET_DIR` and `FOLO_TEST_TMP` if you
+want build output and test scratch files on another volume.
 
 ```
 cargo build -p folo-ui

@@ -8,6 +8,7 @@ Bug reports, measurements on other hardware and pull requests are all welcome. T
 
 - `crates/`: the Rust engine (folo-core, folo-gpu, folo-nn, folo-data, folo-vision, folo-world, folo-omni) and the
   services and the `folo` binary on top of it (folo-server, folo-mcp, folo-cli and their helpers), one cargo workspace.
+- `python/`: the Python SDK over `folo-ffi`.
 - `apps/studio/`: FOLO Studio, the web app. `apps/desktop/`: FOLO Desktop and its UI framework, a second cargo workspace.
 - `docs/`: the documentation. `examples/`, `bench/`: worked runs and the benchmark harnesses.
 - `tools/`, `scripts/`, `site/`, `design/`: CI helpers, the build and install scripts, the docs site, the shared
@@ -105,11 +106,9 @@ it focused; a large feature can be a stack of pull requests. Every pull request 
 
 ## Using AI tools
 
-Most of FOLO is built by a team of specialized coding agents (orchestration, implementation, app play-testing and
-review, and writing), and contributions made with AI tools are welcome on the same terms as any other: you have read
-the change, it passes the checks above, and the pull request says how it was tested. [AGENTS.md](AGENTS.md) holds
-the rules and subagent role breakdown; point your agent at it (and see [docs/notes/PROCESS.md](docs/notes/PROCESS.md)
-for the maintainers' T3 Code subagent loop).
+Contributions made with AI tools are welcome on the same terms as any other: you have read the change, it passes the
+checks above, and the pull request says how it was tested. [AGENTS.md](AGENTS.md) holds the repository rules for coding
+agents; point your agent at it.
 
 ## Licence
 

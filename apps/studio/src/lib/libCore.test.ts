@@ -175,9 +175,9 @@ describe('oom, throughput & trainCli', () => {
 
     const FIXTURE = new URL('./trainCli.fixtures.json', import.meta.url), withPath = model({ path: 'D:/folo/data/models/fasteners-n-best.folo' });
     const cases: { name: string; config: TrainConfig; data: string; model?: Model }[] = [
-      { name: 'from scratch', config: baseCfg, data: 'D:/folo-dogfood3/fasteners' },
-      { name: 'fine-tune from a path', config: ft(), data: 'D:/folo-dogfood3/fasteners', model: withPath },
-      { name: 'fine-tune, mixed precision, end to end', config: ft({ amp: true, head: 'o2o', device: 'gpu:0' }), data: 'D:/folo-dogfood3/fasteners', model: withPath },
+      { name: 'from scratch', config: baseCfg, data: 'C:/data/fasteners' },
+      { name: 'fine-tune from a path', config: ft(), data: 'C:/data/fasteners', model: withPath },
+      { name: 'fine-tune, mixed precision, end to end', config: ft({ amp: true, head: 'o2o', device: 'gpu:0' }), data: 'C:/data/fasteners', model: withPath },
       { name: 'mixed precision', config: { ...baseCfg, amp: true }, data: 'D:/fasteners' },
       { name: 'end to end', config: { ...baseCfg, head: 'o2o' }, data: 'D:/fasteners' },
       { name: 'device auto', config: { ...baseCfg, device: 'auto' }, data: 'D:/fasteners' },
@@ -192,7 +192,7 @@ describe('oom, throughput & trainCli', () => {
       { name: 'an apostrophe in the dataset path and the name', config: { ...baseCfg, name: "Bob's fasteners" }, data: "D:/O'Brien/data" },
       { name: 'a name that starts with a dash', config: { ...baseCfg, name: '--amp' }, data: 'D:/fasteners' },
       { name: 'an apostrophe in the weights path', config: ft(), data: 'D:/fasteners', model: model({ path: "C:/Users/O'Brien/FOLO models/fasteners-n-best.folo" }) },
-      { name: 'fine-tune from published weights', config: ft({ weights: 'folo-n' }), data: 'D:/folo-dogfood3/fasteners', model: model({ id: 'folo-n', name: 'folo-n', source: 'published' }) },
+      { name: 'fine-tune from published weights', config: ft({ weights: 'folo-n' }), data: 'C:/data/fasteners', model: model({ id: 'folo-n', name: 'folo-n', source: 'published' }) },
     ];
     const fixture = cases.map(({ name, config, data, model: mod }) => {
       const c = trainCommand(config, data, mod);

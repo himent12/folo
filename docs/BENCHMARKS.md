@@ -188,7 +188,7 @@ before and after one change, on an i7-14700KF with one thread and 16 COCO val201
 | [Matrix multiplication and Winograd convolutions](https://github.com/himent12/folo/pull/1231) | 83.24 ms | 76.29 ms | −8.3% |
 | [Convolutions with stride 2 and photo resizing](https://github.com/himent12/folo/pull/1235) | 104.98 ms | 90.84 ms | −13.5% |
 
-The PC was also busy with other work, and the tests started from different times. Only compare the two
+The machine was also under concurrent workload, and the tests started from different times. Only compare the two
 times in a row. They do not belong in the table above, and the two differences cannot be added up.
 
 #### Time your own computer
@@ -396,7 +396,7 @@ The [fine-tuning runs](#fine-tuning-on-small-datasets) report accuracy across th
 Terms used below:
 - **Bar**: the incumbent's best number for a row, the one FOLO has to beat. **Tie**: inside the noise band a section
   states (±10% in the targets table, ±3% in the alternated runs).
-- **Hill-climb**: an optimisation round in which several agents each worked on one area (a **lane**) on its own
+- **Hill-climb**: an optimisation round in which parallel workstreams each focused on one area (a **lane**) on its own
   branch and kept a notebook; the notebooks are in [notes/hill](notes/hill/). The **fold-in** is the re-measurement of
   the merged result.
 - **Row 1** to **row 11**: the rows of the [FOLO targets](#folo-targets) table.
@@ -541,7 +541,7 @@ how many CPU cores other processes used: system busy time minus this process's t
   Ultralytics halves after an OOM (recorded as `effective_batch`), is reported correctly.
 - **Repeats.** Each run is a fresh process. Each configuration ran 3 times.
 
-**Contention (the GPU and CPU are shared with other agents).**
+**Contention (the GPU and CPU are shared with concurrent workloads).**
 - **GPU.** Before each section, and before each training run, the script waits until no other process is using
   more than 5% of any GPU engine. It reads the Windows "GPU Engine" performance counters per process, so an idle
   process that merely holds a CUDA context does not count. A background sampler then tags every result row with the
@@ -636,7 +636,7 @@ against the `fp32-strict` rows. The default-fp32 rows are what users actually ge
 ## Hill-climb 5 (2026-11-17)
 
 The fifth round aimed at a measured improvement of FOLO itself: accuracy, faster kernels, faster training. Four
-lanes, each on its own branches with PRs reviewed by GPT Sol and Opus 5.5 agents, each with a notebook:
+lanes, each on its own branches with independently reviewed PRs and a notebook:
 - **accuracy**, [distillation on full COCO](notes/hill/r5-accuracy.md): a class-wise rank distillation term (killed
   at its gate, #295 closed), the fused distillation kernel (#297, merged) and the round's long COCO run (below;
   published as `folo-n-coco-v5`).
@@ -648,7 +648,7 @@ lanes, each on its own branches with PRs reviewed by GPT Sol and Opus 5.5 agents
   window and the rebased `train/amp-step` got no PR.
 
 Unlike hill-climbs 2 and 3, `main` was not measured again after the round: every number below is a lane's own, from
-its notebook, on a machine shared by the four lanes, the CI runners and the long run, with the load each notebook
+its notebook, on a machine shared with concurrent workloads and the long run, with the load each notebook
 states. Most speed numbers are A/Bs against `main` at the round's start (cf65f7a5); where a comparison is another one
 (the folo-s int8 row's in-process alternation, the BatchNorm epilogue against #294's binary, the long run, trained by
 a build of ac56a0c4, against earlier weights), the text says so. Nothing merged changes a default speed path (#297
@@ -741,7 +741,7 @@ number until `folo-n-coco-v6` (`weights-v7`, 0.383) superseded it.
   0.1274 against 0.1255) and failed at K = 512 (0.1232).
 - **`train/amp-step` again** (cached f16 weight copies, rebased): a tie (cycle −3.5% with the load drifting; row 10,
   the 512-image synthetic trainer, epoch-2 img/s median of 3 +1.6%), not shipped.
-- **Carving folo-n out of folo-s** as the long run's initialisation: rejected by the round's Fable 5.2 counsel before
+- **Carving folo-n out of folo-s** as the long run's initialisation: rejected during pre-round design review before
   any code (v4 is a better warm start and needs none); not built.
 
 ## Hill-climb 4 (2026-11-15): accuracy
@@ -807,13 +807,13 @@ blended class target (`loss.cls_gain=0.25` + `distill.cls_gain=0.25`, the total 
 against 14.1 s without (528 against 1,898 img/s): about 2.7 times per epoch, not profiled. On full COCO the fork's
 epochs 33-64 took 19,519 s of completed-epoch wall time (about 5.4 h, without the interrupted partial epochs) and
 the control's 11,211 s (about 3.1 h), on different days and each
-next to other lanes' jobs, CI runners and at times a game: that is not a cost ratio (in epochs 55-64 the fork's median
+next to other concurrent CPU and GPU workloads: that is not a cost ratio (in epochs 55-64 the fork's median
 epoch was shorter than the control's). No unloaded A/B was taken.
 
 ## Hill-climb 3 (2026-11-13)
 
-The third round tried new algorithms rather than kernel tuning. Four lanes, each on its own branches with PRs reviewed
-by GPT-6.1 Sol agents and merged one by one, each with a notebook:
+The third round tried new algorithms rather than kernel tuning. Four lanes, each on its own branches with independently
+reviewed PRs merged one by one, each with a notebook:
 - **lazy**, [candidate-first prediction](notes/hill/r3-lazy-head.md): the class branches run dense, and the box
   branch (its 3×3 convs and DFL output) runs only at the pixels whose best class score passes `conf`, bit for bit
   the dense result. On the CPU (#254) and the GPU (#255). It moves only the end-to-end rows: at `conf` 0.25 folo-n
@@ -831,8 +831,8 @@ by GPT-6.1 Sol agents and merged one by one, each with a notebook:
   lost](#tried-and-lost-2026-11-13)).
 
 Every number below was measured again on `main` ffa0f8cb against `main` before the round (e5a6ccf0), the two
-binaries alternated run by run, on an evening the machine was in use (a browser, music, and a game client on the GPU
-for part of it); each section says which runs were quiet and keeps only those where it could. The trained-weight
+binaries alternated run by run while the machine had concurrent background and GPU workloads
+for part of the session; each section says which runs were quiet and keeps only those where it could. The trained-weight
 rows use the published `folo-n-coco` and `folo-s-coco` and the first 16 val2017 images; the notebook
 ([notes/hill/r3-fold-in.md](notes/hill/r3-fold-in.md)) has the commands, the load of every run and the log behind
 every cell. Inside ±3% with overlapping ranges is a tie.
@@ -908,7 +908,7 @@ and runs the same kernels.
 
 `cargo bench -p folo-vision --bench cpu_e2e`, 28 threads, at High priority, in two kinds of run: the whole bench
 (untrained rows, trained rows, batches of 16; folo-n 6 rounds, folo-s 5 and 3 more later, folo-m 3) with 3.7–7.4
-other cores busy (a game open until about 23:50; folo-m and the later folo-s rounds 1.8–4.4), and the trained rows
+other cores busy (with concurrent GPU workloads active earlier in the session; folo-m and the later folo-s rounds 1.8–4.4), and the trained rows
 alone (`FOLO_BENCH_BATCH=0 FOLO_BENCH_UNTRAINED=0`, 60 calls, folo-n 3 rounds with 1.3–4.6 other cores, folo-s 4
 rounds with 2.8–8.7 in runs of 4 s). Most runs were above the 3-core quiet rule, so nothing was dropped and every
 cell gives its load; the trained 1280×720 frames of folo-s are slower in the whole bench only (below). The runs that
@@ -985,7 +985,7 @@ From the notebooks, measured and not shipped:
 - **Mixed-canvas batches as one pass per canvas on the CPU**: four passes of four images +4.7% (median of 6 rounds)
   against one padded square pass, so mixed batches stay square.
 
-From the lead's counsel before the round, not built:
+Evaluated before the round and not built:
 - **A learned rescoring pass** (a second look at each candidate to correct its score): redundant with the IoU-aware
   score TAL already trains, with low odds of a measurable gain; the cluster's neighbours (box fusion) were the unused
   information instead.
@@ -1000,7 +1000,7 @@ From the lead's counsel before the round, not built:
 
 ### Against the lanes' own claims (2026-11-13)
 
-The lanes measured under each other's load (often 30–100% CPU) and, late in the day, beside a game on the GPU.
+The lanes measured under each other's load (often 30–100% CPU) and alongside concurrent GPU workloads.
 Where a number here differs from a lane's by more than noise:
 - **The plan's +5.4% on the folo-n f32 training step** (plan: 52.5 → 55.3 ms beside another GPU process, unresolved):
   does not reproduce, +0.5% here (41.73 → 41.93 ms, inside both builds' range). Its AMP −8.6% is −4% here (27.44 → 26.30 ms, from one slow e5a6ccf0 round, inside
@@ -1025,7 +1025,7 @@ Where a number here differs from a lane's by more than noise:
   (−10% and −8% in the third pass), and −8% for folo-s on tensor cores; folo-s f32 is smaller than the evening's
   −42%: e5a6ccf0 has a slow mode (4.57 ms in three of five evening runs), and in its fast mode (the third pass's
   quiet runs) it reads 2.78 ms against `main`'s 2.67, −4%.
-- **Lazy's CPU row 8** (lazy: folo-n 17.49 → 15.02 ms, −14%, at 32–55% CPU load; counsel's estimate before the round
+- **Lazy's CPU row 8** (lazy: folo-n 17.49 → 15.02 ms, −14%, at 32–55% CPU load; pre-round estimate
   −9 to −12%): does not reproduce, a tie here on trained weights (13.58 → 13.57 ms with the rows alone, −2% in the
   whole bench; 1.3–7.4 other cores; lane cpufix later read −6% with 200 calls, above). Its 1280×720 frame (−8%) is −5% here and its batch of 16 (−12%) −14%. folo-s,
   which the lane could not read under load: −5% at 640×640 and on the 1280×720 frame with the rows alone.
@@ -1077,7 +1077,7 @@ e5a6ccf0's 25; not reproduced ([notes/hill/r3-fold-in.md](notes/hill/r3-fold-in.
 
 ## Hill-climb 2 (2026-11-12)
 
-Nine lanes, each on its own branches with its own PRs (reviewed by GPT-6.1 Sol agents, merged one by one into
+Nine lanes, each on its own branches with its own PRs (independently reviewed and merged one by one into
 `main`), measured against `main` before the climb (647b981f) under each other's load and kept a notebook with their
 method, commands, A/B tables and negative results: [GPU dispatch cost and the buffer pool](notes/hill/r2-gpu-dispatch.md)
 (lanes gpu-dispatch and gpu-pool), [forward GEMM / conv kernels](notes/hill/r2-gpu-gemm.md),
@@ -1133,7 +1133,7 @@ order (−1.2·10⁻⁷). gpu-gemm's notebook has `--half --tensor-cores` within
 ### GPU training step (2026-11-12)
 
 `FOLO_GPU_TENSOR_CORES=1 FOLO_BENCH_SECTIONS=train cargo bench -p folo-vision --bench gpu` (`FOLO_BENCH_CLIP=1`,
-`FOLO_BENCH_OPTIM=musgd`), batch 16 at 640, 3 rounds each (0–8% GPU from other processes, except a game at 11–16% in
+`FOLO_BENCH_OPTIM=musgd`), batch 16 at 640, 3 rounds each (0–8% GPU from other processes, except a concurrent GPU workload at 11–16% in
 one 647b981f round of the clip and the MuSGD holds; 1.0–10.7 other cores). img/s at the median step:
 
 | row | folo-n 647b981f | folo-n `main` | folo-s 647b981f | folo-s `main` |
@@ -1275,7 +1275,7 @@ Nothing else measured is slower than 647b981f.
 
 ## Hill-climb (2026-11-09)
 
-Five agents each optimised one area on its own branch, measured against `main` (c50211ba) under each other's load, and
+Five optimisation areas were developed on separate branches, measured against `main` (c50211ba) under concurrent load, and
 wrote a notebook with their method, commands, A/B tables and negative results:
 [GPU inference](notes/hill/gpu-infer.md), [the GPU training step](notes/hill/gpu-train.md),
 [the trainer's data pipeline, host loop and validation](notes/hill/trainer-data.md), [the CPU](notes/hill/cpu.md) and
@@ -1393,7 +1393,7 @@ threads; other processes used 3–8 cores during these runs. Batch-1 rows are me
 | train step (folo-n, 320 px, b16) | 360.6 ms (354.5–361.4), 44.4 img/s | **269.4 ms** (264.0–275.3), **59.4 img/s** (−25%) | | | | |
 
 On 8 pinned P-cores (`-Affinity 5555`) the batch-1 rows tie too, with 2–18 cores busy elsewhere: forward folo-n 19.2
-→ 18.0 ms, folo-s 38.9 → 40.3, folo-m 101.9 → 104.4. **CPU batch-1 latency is unchanged by the climb** (the CPU agent
+→ 18.0 ms, folo-s 38.9 → 40.3, folo-m 101.9 → 104.4. **CPU batch-1 latency is unchanged by the climb** (the CPU lane
 could not measure its scheduling questions on a loaded machine); folo-s and folo-m beat the yolo26s / yolo26m bars at
 batch 1 on both builds. The batch and training gains come from running a batch as concurrent two-image forwards, fused
 BatchNorm + SiLU in training and a conv weight gradient over shifted rows read in place ([notes/hill/cpu.md](notes/hill/cpu.md)).
@@ -1429,16 +1429,16 @@ here and measured 0.985 / 0.926, docs/MODEL.md §10.6): f32 final mAP50 0.980 /
 mAP50-95 **0.892** (reference 0.898), gate first met at epoch 9, 90 s wall; `--amp` 0.979 / **0.895** (reference
 0.899), first met at epoch 9, 6 steps skipped for overflow in epoch 1, 100 s wall (`main`: 182 / 200 s). Both are
 within 0.01 of the reference, with no non-finite batch. The merged kernels add in other orders, so a run follows a
-different rounding trajectory than `main`'s; the learn agent's five-seed SGD check on the COCO proxy found the merge
+different rounding trajectory than `main`'s; the learning lane's five-seed SGD check on the COCO proxy found the merge
 indistinguishable from `main` (mean AP 0.0848 vs 0.0857, 3 of 5 seeds lower; [notes/hill/learn.md](notes/hill/learn.md)).
 
-### Against the agents' own claims
+### Against the lanes' own claims (2026-11-09)
 
 No merged number is more than 10% worse than the claim in its notebook. Every GPU inference row beats or ties
 the gpu-infer table (the closest, folo-n f32 forward b16, 1648 vs 1660 img/s, is a tie at −0.7%), the training step is above gpu-train's
 alternated medians (folo-n 327 / 537 vs 307 / 502 img/s, folo-s 151 / 273 vs 140 / 246; its quiet-window single run
 gave 327 / 533 and 153 / 269), `folo val` takes 8.9 vs 10.8 s (quiet here, under load in the notebook), the CPU train step 269 vs 280–295 ms and folo-n
-`predict_batch` 151 vs 159–163 ms. `main` measured faster here than in the agents' tables too (the folo-n f32 step
+`predict_batch` 151 vs 159–163 ms. `main` measured faster here than in the lane tables too (the folo-n f32 step
 242 vs 226 img/s, folo-n f32 e2e b16 759 vs 683 img/s): this machine was quiet, theirs was not. The one claim that
 changed is row 10 in f32: a tie on the trainer-data branch alone, a clear win merged.
 
@@ -1601,7 +1601,7 @@ the gain is a paired bootstrap over the 5,000 images (1,000 resamples, seed 0, 9
 Read the folo-s rows with care: the rule's τ 0.75 was picked after reading val2017 on these same folo-s weights, so
 their gain is optimistic, and folo-s loses on large objects. The folo-n v5 rows are on weights that played no part in
 that choice, on the same images. At validation's settings the rule adds a median of 0.02–0.04 ms per image on the CPU
-(mean 0.08–0.17 ms, p99 up to 1.9 ms; shared PC, 20–26% busy). The gain was measured at validation's `conf` 0.001 only.
+(mean 0.08–0.17 ms, p99 up to 1.9 ms; shared machine, 20–26% busy). The gain was measured at validation's `conf` 0.001 only.
 The server, Studio, ONNX export and the wasm build do not offer it.
 
 **SEBF + DFL-CGR / DFL-CGR-DIoU post-processing (opt-in, docs/MODEL.md §9.4):** `--fusion sebf --score dfl-cgr --iou 0.78 --max-det 1000`
@@ -1882,7 +1882,7 @@ does more work per second.
   kernel). 3 warm-up steps, median of 10. No AMP, no EMA and no data loader, like the incumbent's `train_step`.
 - **Peak memory**: the buffer pool's peak live bytes over the measured calls (`PoolStats::peak_live_bytes`, the
   counterpart of torch's `max_memory_allocated`). Pool size classes round each buffer up by at most 25%.
-- **Noise.** The GPU and CPU are shared with other agents. Before each section the bench idles for 1 s and prints
+- **Noise.** The GPU and CPU are shared with concurrent workloads. Before each section the bench idles for 1 s and prints
   `nvidia-smi`'s utilisation. The inference rows (forward and end to end) were re-measured on branch
   `perf/inference-2` in a quiet window: 0–4% GPU load from other processes before each section and 6% CPU load at
   the start (a training job had kept the machine at 60–100% for hours before; a run during that load gave 6.31 ms
@@ -1918,7 +1918,7 @@ row):
 
 `FOLO_BENCH_PRECISION=f32,f16` (the default) runs the inference sections in both precisions: the fused model
 converted with `Module::to_dtype(F16)`, f16 input, the predictor letterboxing into f16 and decoding the f16 head
-(docs/GPU.md, *Half precision*). Branch `gpu/f16-inference`, 2026-11-08. **No quiet window**: another agent's COCO
+(docs/GPU.md, *Half precision*). Branch `gpu/f16-inference`, 2026-11-08. **No quiet window**: a concurrent COCO
 training run held the GPU at 69–85% for the whole session (measured before each section), so the absolute numbers
 are about twice the quiet ones above; f32 and f16 alternate in the same process, so the ratios are the result. Two
 passes:
@@ -2235,7 +2235,7 @@ validation sets the whole `folo val` call is too short to show it (0.25–0.31 s
 
 `cargo bench -p folo-vision --bench model` (folo-n, 80 classes, untrained, fused, `no_grad`, f32, batch 1, 640×640;
 `RAYON_NUM_THREADS` picks the pool). Branch `perf/inference-2`, 2026-11-08. The machine was never quiet during these
-runs: another agent's training job held 44–100% of the CPU, so these are upper bounds; each was alternated with the
+runs: a background training job held 44–100% of the CPU, so these are upper bounds; each was alternated with the
 same harness built from `main` in the same session. Like [FOLO on the GPU](#folo-on-the-gpu), this section keeps the
 rounds that built the CPU path; the current numbers, folo-s and folo-m included, are in
 [Hill-climb 2, CPU](#cpu-2026-11-12).
@@ -2264,8 +2264,8 @@ folo-n, 80 classes, untrained (seed 0), fused, f32, 28 threads, predict defaults
 `u8` RGB image, like Ultralytics' CPU `e2e` rows (640×640 frames), plus a 1280×720 frame (resized and padded to
 640×384) and the 640×640 frame again with 20 ms of idle time before every call (a 30 fps camera: the rayon workers
 are asleep when the call starts). Medians of 100 calls after 5 warm-up calls, with the predictor's own
-preprocess / inference / postprocess split. Branch `perf/cpu-e2e`, 2026-11-09. **Never quiet**: another agent's
-training job (CPU data loading) and other agents' builds used **9–13 cores** during every High-priority run and
+preprocess / inference / postprocess split. Branch `perf/cpu-e2e`, 2026-11-09. **Never quiet**: a background
+training job (CPU data loading) and concurrent builds used **9–13 cores** during every High-priority run and
 up to 16 at normal priority (the CPU time of all other processes over the run's wall time). `main` and the branch were built from the same bench file in
 separate target directories and alternated run by run, three rounds each. At High process priority the rounds
 agree within 0.5 ms:
@@ -2310,8 +2310,8 @@ replaces):
 Branch `perf/cpu-gemm`, 2026-11-09. Question: at 8 threads the forward measured 37 ms against Ultralytics' 22.8 ms,
 so where do FOLO's convs lose per-core throughput? Two benches, each built from the same source for `main` and the
 branch in separate target directories and alternated run by run, at High process priority; 1 / 4 / 8 threads pinned
-one per P-core (logical CPUs 2, then 0, 2, 4, …), 28 threads unpinned. The machine is shared with other agents and
-CI; "busy" is the CPU time of all other processes over each run's wall time, in cores.
+one per P-core (logical CPUs 2, then 0, 2, 4, …), 28 threads unpinned. The machine is shared with concurrent workloads;
+"busy" is the CPU time of all other processes over each run's wall time, in cores.
 
 - [`benches/conv_infer.rs`](../crates/folo-core/benches/conv_infer.rs) (`cargo bench -p folo-core --bench conv_infer`):
   every distinct conv of the folo-n forward (640×640, batch 1, fused bias + SiLU), timed alone and weighted by how

@@ -17,9 +17,10 @@ Distillation and pseudo-labeling scripts under `bench/distill/`:
 - **Legacy teacher-swap diagnostics** (`swap.py`, `nvs.py`): two CPU-only measurements that motivated the dense
   distillation of hill-climb 4 ([docs/notes/hill/r4-distill.md](../../docs/notes/hill/r4-distill.md)). Both read
   hill-climb 3's candidate dumps of val2017 (`cargo run -p folo-vision --example candidate_dump`, see
-  [`../fusion/`](../fusion/)): the landed folo-n (`D:/folo-data/runs-hill3/fusion/dumps/land-val`, = folo-n-coco-v3)
-  and folo-s-coco (`D:/folo-data/runs-hill3/fusion/dumps/s-val`), both at 640 px. The paths are constants at the top of
-  each script; they import `coco.py`, `dump.py` and `post.py` from `../fusion/`. Packages: numpy, pycocotools.
+  [`../fusion/`](../fusion/)): a `folo-n` dump (`<folo-n-val-dump>`, e.g. `runs-bench/dumps/folo-n-val`)
+  and a `folo-s` dump (`<folo-s-val-dump>`, e.g. `runs-bench/dumps/folo-s-val`), both at 640 px. Pass paths as positional
+  arguments or via environment variables (`FOLO_STUDENT_DUMP`/`FOLO_TEACHER_DUMP` or `FOLO_N_DUMP`/`FOLO_S_DUMP`, plus
+  `FOLO_COCO_VAL_GT`); they import `coco.py`, `dump.py` and `post.py` from `../fusion/`. Packages: numpy, pycocotools.
 
 | script | what it measures | output |
 |---|---|---|
@@ -288,7 +289,4 @@ python bench/distill/make_pseudo_dataset.py \
 Run tests with `python -m unittest discover -s bench/distill -p "test_*.py" -v` (covers `pseudo_label.py`, `wbf_ensemble.py`, `wbf_jsonl.py`, `make_pseudo_dataset.py`, `extract_vfm_dinov2.py`, and `convert_dinov2_backbone.py`, no GPU or `torch` required). Install Pillow to include decoded RGB checks.
 The COCO and JSONL tests use [pseudo_fixtures.py](pseudo_fixtures.py) to run the same three teachers' predictions through fusion and both dataset exporters.
 
-Run from the repository root, e.g. `python bench/distill/swap.py > swap.log` with numpy and pycocotools importable.
-The logs behind the notebook's numbers are `D:/folo-build/hill4/counsel-a-swap.log` and
-`D:/folo-build/hill4/counsel-b/nvs.log` (the counsel reports of hill-climb 4, run with the scripts' original paths,
-which pointed at the same `fusion/` modules in the counsels' worktrees of origin/main 1436ad68).
+Run from the repository root, e.g. `python bench/distill/swap.py <student-dump> <teacher-dump> <val-gt.json> > swap.log` with numpy and pycocotools importable.

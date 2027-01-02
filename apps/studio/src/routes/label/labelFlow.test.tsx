@@ -230,7 +230,7 @@ describe('Labeling dialogs (JobDialog, AddImagesDialog, DatasetDialog)', () => {
     await until(() => document.querySelector('dialog[open] .nothing')?.textContent === `Nothing was added${reason.replace('no', 'No')}.`, 'nothing banner');
 
     const third = folderTab(); typeInput(third.input, "'photos'"); third.submit();
-    expect([third.folder.mock.calls.length, document.querySelector('dialog[open] .field.invalid')?.textContent]).toEqual([0, expect.stringMatching(/Give the full path, such as D:\/photos/)]);
+    expect([third.folder.mock.calls.length, document.querySelector('dialog[open] .field.invalid')?.textContent]).toEqual([0, expect.stringMatching(/Give the full path, such as \/data\/photos/)]);
     typeInput(third.input, '/srv/photos'); expect(document.querySelector('dialog[open] .field.invalid')).toBeNull();
   });
 

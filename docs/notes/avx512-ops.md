@@ -74,9 +74,9 @@ Measured on the initial PR revision (`94673cc06`) with `RAYON_NUM_THREADS=1` on 
 | Total SIMD ops (`AVX512F_512 + AVX2 + AVX`) | 3,747,309 | 6,399,176 | 1.71× fewer vector ops |
 | `*total` dynamic instructions (incl. RNG/harness) | 38,603,687 | 43,154,971 | 1.12× fewer total ops |
 
-### 2. Colab Xeon Host Baseline (`folo-build-2316` & `folo-onnx-2316`)
+### 2. Colab Xeon Host Baseline (2-vCPU Intel Xeon CPU Runtime)
 
-Both live Colab CPU sessions (`folo-onnx-2316` and `folo-build-2316`) currently run on 2-vCPU Intel Xeon @
+The Google Colab CPU runtimes used for verification run on 2-vCPU Intel Xeon @
 2.20 GHz (Broadwell, AVX2+FMA, `hw_avx512f=false`), so both sessions exercise the AVX2 fallback path.
 The table below records fallback baseline latencies on this branch (not a paired comparison against
 `origin/main`). To run a live wall-clock AVX-512F A/B on an AVX-512F Xeon or Zen 4/5 host:
@@ -86,7 +86,7 @@ cargo bench -p folo-core --bench avx512_ops
 FOLO_NO_AVX512=1 cargo bench -p folo-core --bench avx512_ops
 ```
 
-Baseline median latency on `folo-build-2316` (2-vCPU Xeon 2.20 GHz, `RAYON_NUM_THREADS=2`, AVX2 fallback,
+Baseline median latency on the 2-vCPU Colab Intel Xeon CPU runtime (2.20 GHz, `RAYON_NUM_THREADS=2`, AVX2 fallback,
 5 alternated paired trials):
 
 | Benchmark | Elements | Median Latency (`us`) |

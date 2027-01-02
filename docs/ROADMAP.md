@@ -9,7 +9,7 @@ are the order the project was built in; what is open is marked `[ ]` or `[~]`, m
 
 ## M0 — scaffold
 - [x] Cargo workspace, crate skeletons, AGENTS.md, ARCHITECTURE.md, API.md, CI
-- [x] specs: .folo format (#1), MCP (#2), detector + training recipe (#4); CI on self-hosted runners (#17, #23)
+- [x] specs: .folo format (#1), MCP (#2), detector + training recipe (#4); CI workflows (#17, #23)
 
 ## M1 — foundations
 - [x] core: tensor, views, dtypes, CPU kernels (GEMM ~1 TFLOPS), autograd, grad checks, custom ops (#11); deterministic reductions, faster conv, fused conv epilogue (#39)
@@ -69,7 +69,7 @@ are the order the project was built in; what is open is marked `[ ]` or `[~]`, m
   (`--set tiny_box_prior=true` on a new run from scratch, [MODEL.md](MODEL.md) §6.5)
 - [x] server runs real training + inference (#42); `folo mcp` (#36) driving real training (#49); agent cookbook
 - [x] in-browser inference (wasm + WebGPU, ~14 ms folo-n @640 in Chrome) (#51), in Studio's Playground (#57, #70), shipped in release builds (#78)
-- [x] release pipeline: tagged binaries with embedded Studio, install scripts (#22); self-hosted runners (#104); v0.1.0 CHANGELOG, draft-by-dispatch, wasm and install-script assets (#145). GitHub's "latest" release has to be a FOLO version for `releases/latest/download/...` and the install scripts to find binaries, so weights releases are created with `--latest=false` (docs/RELEASE.md, Weights releases)
+- [x] release pipeline: tagged binaries with embedded Studio, install scripts (#22); release workflows (#104); v0.1.0 CHANGELOG, draft-by-dispatch, wasm and install-script assets (#145). GitHub's "latest" release has to be a FOLO version for `releases/latest/download/...` and the install scripts to find binaries, so weights releases are created with `--latest=false` (docs/RELEASE.md, Weights releases)
 - [x] COCO long schedule (historical, superseded by `models-v2`): folo-n 300-epoch run paused at epoch 62 (`weights-v2`, #144); superseded by the `models-v2` Super-KD campaign (#1221)
 - [x] dogfooding: reports 1 (#59 → #69) and 2 (#93 → #99)
 - [x] ONNX export with onnxruntime parity in CI (#87)

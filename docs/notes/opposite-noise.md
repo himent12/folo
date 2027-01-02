@@ -139,7 +139,7 @@ The paired path is `82913ee65`. These were pre-merge builds with RGB
 correction off. The [checkpoint table](#checkpoint-identity) gives
 the hashes. Each run uses simulator seed 2316 and sampler seed 32.
 The actions cycle through the discrete choices. Midpoint uses a context
-noise level of 0.12. The machine was shared with compilation on separate
+noise level of 0.12. Timings were measured alongside background compilation on separate
 CPU cores.
 
 | Game | Storage | Solver | Sequential ms | Together ms | Speedup | Traced operations |

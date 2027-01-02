@@ -142,7 +142,7 @@ python bench/baselines/render_tables.py bench/baselines/results-rtx4080s.json --
 python -m unittest discover -s bench/baselines -p "test_*.py"
 ```
 
-- `--work-dir` defaults to `D:/folo-bench` (the maintainers' machine): pass your own. Ultralytics' config dir,
+- `--work-dir` defaults to `runs-bench/ultralytics`. Ultralytics' config dir,
   downloads and runs, and the synthetic dataset (`<work dir>/data-<train>-<val>-seed0`, 512 train and 64 val images by
   default) go there; the script writes nothing outside `--work-dir` and `--out`.
 - `--out` defaults to `bench/baselines/results.json`. Re-running some sections merges them into an existing file;

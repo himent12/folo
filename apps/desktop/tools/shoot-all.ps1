@@ -4,8 +4,8 @@
 # capture-all.ps1 so tools\parity.py can compare the trees.
 # Layout: <Dir>\<width>x<height>\<scenario>.png (the scenario name exactly, '+' kept).
 # Usage: tools\shoot-all.ps1 -Dir shots\round1 [-Exe path] [-Scale 1.5] [-Parallel 8] [-Only overview,run-live]
-# -Exe defaults to $CARGO_TARGET_DIR\release\folo-desktop.exe, else the debug build. -Scale is 1.5 by default,
-# the dev PC's display (the 1280 x 800 PNG is 1920 x 1200). -Only renders those scenarios (at the extra sizes
+# -Exe defaults to $CARGO_TARGET_DIR\release\folo-desktop.exe, else the debug build. -Scale is 1.5 by default
+# (150% DPI scaling; the 1280 x 800 PNG is 1920 x 1200). -Only renders those scenarios (at the extra sizes
 # too where they are in those sets). Exits 1 if any shot failed (each failure is printed with its stderr).
 param(
     [Parameter(Mandatory = $true)][string]$Dir,

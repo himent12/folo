@@ -25,8 +25,7 @@ fn python() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("FOLO_ONNX_PYTHON") {
         return Some(p.into());
     }
-    let venv =
-        std::env::var_os("FOLO_ONNX_VENV").map_or_else(|| PathBuf::from("D:/folo-venvs/onnx"), PathBuf::from);
+    let venv = PathBuf::from(std::env::var_os("FOLO_ONNX_VENV")?);
     ["Scripts/python.exe", "bin/python"].iter().map(|p| venv.join(p)).find(|p| p.is_file())
 }
 
@@ -208,7 +207,7 @@ fn check(py: &Path, dir: &Path, part: &str, cases: Vec<Value>, exports: JoinAll<
 #[test]
 fn onnx_matches_folo_in_onnxruntime() {
     let Some(py) = python() else {
-        let why = "no ONNX Python (set FOLO_ONNX_PYTHON or create the venv at D:/folo-venvs/onnx)";
+        let why = "no ONNX Python (set FOLO_ONNX_PYTHON or FOLO_ONNX_VENV)";
         assert!(!required(), "FOLO_ONNX_REQUIRED is set but there is {why}");
         eprintln!("skipped: {why}");
         return;

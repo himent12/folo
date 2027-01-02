@@ -1,5 +1,5 @@
 //! Flags that take several values parse in every form their help documents, and single-value flags take exactly
-//! one (DOGFOOD-3: `--hsv 0,0.5,0.3`, the documented form, was rejected).
+//! one (regression: `--hsv 0,0.5,0.3`, the documented form, was previously rejected).
 
 mod common;
 

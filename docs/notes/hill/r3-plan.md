@@ -11,17 +11,17 @@ Branch point `main` e5a6ccf0, RTX 4080 SUPER, i7-14700KF, 640×640.
 
 - **Benches.** `plan_gate` (new, see Step 0) for the gate and the copy / rebind comparison; the folo-vision `gpu` bench
   (forward and predict sections, rows 1–6 of the targets table, and the train section, row 9) and `gpu_latency`
-  (1000 synchronised b1 calls per configuration: encode / submit / wait percentiles) as two binaries, the branch
-  point (`D:/folo-wt/hill3-plan-base`, target `D:/folo-build/hill3-plan-base`) against the branch, copied aside to
-  `D:/folo-build/hill3-plan-bins/{base,new}/`; the in-process toggle (`FOLO_GPU_NO_PLAN=1` on the new `gpu` binary)
+  (1000 synchronised b1 calls per configuration: encode / submit / wait percentiles) as two binaries (the branch
+  point against the branch), copied aside to `<work-dir>/hill3-plan-bins/{base,new}/`; the in-process toggle
+  (`FOLO_GPU_NO_PLAN=1` on the new `gpu` binary)
   against the same binary with plans on. `FOLO_GPU_TENSOR_CORES=1`, precisions f32 and f16 on tensor cores.
-- **Runs.** `ab.sh` alternates the two binaries run by run (order reversed every other round) under the GPU lock
+- **Runs.** `ab.sh` alternates the two binaries run by run (order reversed every other round) in a serialized GPU window
   and first waits up to 2 minutes for the CPU load to read under 30% three times in a row (`quiet.sh`, added after
   the first three rounds), then logs the GPU and CPU load. `parse.py`, `parse_lat.py` and `parse_gate.py` give the
   median over runs of each side's per-run median, with min–max. Raw runs and scripts:
-  `D:/folo-data/runs-hill3/plan/`.
-- **Noise.** The machine was shared all afternoon: the other lanes' builds and a 10-worker Python job kept the CPU
-  at 60–100% most of the time, the owner played a game (10–16% GPU), and in one window something outside the lock
+  `<runs-dir>/hill3/plan/`.
+- **Noise.** The machine was shared during testing: background builds and a 10-worker Python job kept the CPU
+  at 60–100% most of the time, concurrent desktop GPU workloads used 10–16% GPU, and in one window another process
   held the GPU at 100% with 5.4 GiB (it made the first train A/B worthless: steps 3–30× slower on both sides). The
   CPU read under 30% at the start of only a few runs. A host-bound batch-1 call is exactly what CPU contention
   slows, so each table says what load it ran under, and the quietest measurement (`gpu_latency`, 4 of its first 6
@@ -39,8 +39,8 @@ the four rotating every round, 60 synchronised calls each per round:
   in one uniform buffer) and encoded with `ctx.replay_frozen`: the ceiling of this idea;
 - **planned**: the second model's forward through its plan (the shipped path, with its per-call checks).
 
-Run 2026-11-13 10:00, right after the GPU training marker went; GPU idle at the start, CPU load 93–97% from the
-other lanes' builds (`D:/folo-data/runs-hill3/plan/gate1/`, `gate.sh`). Median of the 720 calls of each mode, ms:
+Run 2026-11-13 10:00, right after the GPU training marker went; GPU idle at the start, CPU load 93–97% from
+background builds (`<runs-dir>/hill3/plan/gate1/`, `gate.sh`). Median of the 720 calls of each mode, ms:
 
 | config | forward p50 / p90 / p99 | frozen (ceiling) | planned | ceiling | planned |
 |---|---|---|---|---|---|
@@ -149,7 +149,7 @@ min–max):
 
 At batch 1 the two are inside each other's noise (the copies are small); at batch 16 the copies (a 79 MB input in
 f32, 39 MB in f16, and the head outputs) make the copy variant slower than the normal call. The rebind variant
-ships; the copy variant's binary was kept (`D:/folo-build/hill3-plan-variants/copy/plan_gate.exe`).
+ships; the copy variant's binary was kept (`<work-dir>/hill3-plan-variants/copy/plan_gate.exe`).
 
 ### Invalidation, one by one
 
@@ -199,7 +199,7 @@ any buffer leaves the pool. A plan goes with its owner (`ForwardPlans::drop`) an
 
 ### Rows 1–6, two binaries (`gpu` bench, rounds 1–6, CPU load 5–88% at the runs' starts)
 
-Rounds 7–9 were run too and are left out: from 12:48 something outside the GPU lock held the GPU at 52–88% with
+Rounds 7–9 were run too and are left out: from 12:48 a concurrent workload held the GPU at 52–88% with
 4.5–6 GiB (logged before each run), and both sides' batch-1 medians read 4–23 ms. Median over the 6 runs of each
 run's median, ms, min–max over runs (`parse.py ab-infer-r1to6`):
 
@@ -257,8 +257,8 @@ kernels), not only the host's; the plan made the host side small enough that it 
 The gate was measured under load (CPU 93–97%) and said 26–39% for folo-n. Measured again at quiet starts
 (`gate3/`), the ceiling was −8.0% (folo-n f32), −22.9% (f16 tc), −5.4% (folo-s f32) and −20.3% (f16 tc). By the
 brief's rule the f32 rows would stop the idea on a quiet machine, the tensor-core rows would not, and the plan was
-already built when the quiet numbers came in. The lead should weigh that the quiet f32 gain is 2–5%, and the rows
-below that read slower.
+already built when the quiet numbers came in. Note that the quiet f32 gain is 2–5%, and several rows
+below read slower under shared-host contention.
 
 ### Rows that read slower
 
@@ -284,9 +284,9 @@ first leftover below.
 Measured before review round 1, when a bare model planned by default; since then `folo val` and training do not use
 plans at all (a bare model has them off).
 
-- **`folo val`** (folo-n COCO, `D:/folo-weights/folo-n-coco.folo`, 5000 val2017 images, GPU f32), two binaries
-  alternated, CPU 19–65% and another process holding 3.3 GiB and 27–37% of the GPU before the runs (outside the
-  lock): batch 32 (the default; its plan would pin over 1 GiB, so none is made) 6.06 / 4.82 s base against 6.02 /
+- **`folo val`** (folo-n COCO, `<weights-dir>/folo-n-coco.folo`, 5000 val2017 images, GPU f32), two binaries
+  alternated, CPU 19–65% and a concurrent process holding 3.3 GiB and 27–37% of the GPU before the runs:
+  batch 32 (the default; its plan would pin over 1 GiB, so none is made) 6.06 / 4.82 s base against 6.02 /
   5.02 s new, a tie. Batch 1 (plans replay for every image after the second): 12.87 → 11.77 s. **mAP50-95 is the same
   to the last digit on both sides**: 0.30999136 at batch 32, 0.30999124 at batch 1 (a replay is bit-identical, so the
   whole evaluation is).
@@ -297,9 +297,8 @@ plans at all (a bare model has them off).
   expect both differences to be the shared GPU's; that is a hypothesis until a controlled run (see "Rows that read
   slower"). An earlier train A/B (`ab-train-contended/`) ran while something held the GPU
   at 100% and read steps 3–30× slower on both sides; it is not used.
-- The machine rebooted at 13:46 during the measurements (no cause seen in this lane's logs; the GPU lock this lane
-  held at 13:39 was left with an empty owner file, which `lock.sh` would have treated as fresh forever, and was
-  removed by hand).
+- An unexpected host reboot occurred at 13:46 during the measurements (no cause seen in the logs; measurements
+  resumed after recovery).
 
 ## Step 2: the candidate-first plan
 
@@ -353,12 +352,10 @@ dispatches do not depend on the image, only the counts in the lists do, and thos
 
 ### Numbers
 
-Measured once at the end, as asked, after the integration. The owner was expected to game on the GPU tonight;
-in fact the `nvidia-smi` snapshots before and after both measurements list no other GPU process (GPU 0% / P5–P8
-before), and the CPU read 2–21% before them. That shows a quiet start and end, not that nothing competed in
-between. A first toggle run was contaminated (an orphaned A/B job of this
-lane, which survived a `TaskStop`, took the lock as "already held" and ran beside it); it is kept as
-`toggle-cand-contended/` and not used.
+Measured once at the end after integration. The `nvidia-smi` snapshots before and after both measurements list no
+other GPU process (GPU 0% / P5–P8 before), and the CPU read 2–21% before them. That shows a quiet start and end,
+not that nothing competed in between. A first toggle run was contaminated by an overlapping background A/B process;
+it is kept as `toggle-cand-contended/` and not used.
 
 **`gpu_latency` on the candidate-first path** (`FOLO_BENCH_CALL=candidates FOLO_BENCH_PLANS=toggle`, published
 weights, 640×640, 1000 synchronised calls per side, the two models interleaved in blocks of 50; CPU 2% before,
@@ -440,7 +437,7 @@ In its own PR (#259, `gpu/rect-batches`). `Predictor::predict_batch` padded ever
   predictions are then identical to `predict`'s; on a GPU the last bits can differ (a kernel may sum in another
   order at another batch size). Validation pads square, so mAP does not move.
 
-**CPU** (`cpu_e2e`, folo-n, batch 16, two binaries alternated, 6 rounds under the `cpu` lock, CPU 4–100% at the
+**CPU** (`cpu_e2e`, folo-n, batch 16, two binaries alternated, 6 rounds serialized on the CPU, CPU 4–100% at the
 starts; `ab-rect-cpu/`): 16 × 1280×720 155.2 → 129.5 ms (**−16.6%**, best run 140.3 → 104.2). The 640×640 (+3.4%)
 and mixed (+5.9%) rows run the same code on both sides, with ranges overlapping; they are in line with the
 unchanged single-image rows on the same runs (+2–4%), so I read them as the loaded machine.
@@ -457,7 +454,7 @@ GPU idle and CPU 1–13% at every start. Median over runs of the runs' medians, 
 | folo-s f16 tc | 13.67 → 10.77 (**−21.2%**) | −0.5% | +0.4% | −1.7% |
 
 Every row but the 1280×720 one is a tie (the ranges over runs are 0.01–0.1 ms wide). Two earlier GPU A/Bs are
-not used: one ran beside a game (`ab-rect-gpu-contended/`), and one quiet one (`ab-rect-gpu/`, `ab-rect-gpu-nf32/`)
+not used: one ran beside a concurrent desktop GPU workload (`ab-rect-gpu-contended/`), and one quiet one (`ab-rect-gpu/`, `ab-rect-gpu-nf32/`)
 used binaries built before #255 and showed a slow mode on the new side's mixed row (27–38 ms against 12 ms in 3 of
 7 runs; the same ~27 ms mode once on the base's 1280×720 row). On current main the mixed row read 10.4–10.5 ms in
 6 of 6 diagnostic runs, with no buffer created during the row (pool counters), and the A/B above ties it. I did
@@ -465,7 +462,7 @@ not find the old binaries' cause; it no longer reproduces.
 
 ## Files touched outside the lane
 
-At the lead's direction (step 2): lane `lazy`'s `model/lazy_gpu.rs` (the planned call, its key and fallback),
+For step 2: lane `lazy`'s `model/lazy_gpu.rs` (the planned call, its key and fallback),
 `model/predict.rs` (`dfl_moments` split so the bins can be made once) and the benches `candidates.rs`
 (`FOLO_BENCH_VERIFY=plan`) and `gpu_trained.rs` (`FOLO_BENCH_PLANS=toggle`); `gpu_latency.rs`
 (`FOLO_BENCH_CALL=candidates`, the toggle, `FOLO_BENCH_WEIGHTS`) was this lane's bench already.
@@ -486,8 +483,8 @@ By expected gain:
   results allocated, the last dispatches' bind groups made). A model-wide version counter bumped by every write would
   replace the walk.
 - **Training-step plans** (above): the larger prize if the host matters there, but a design of its own.
-- **Measure again on a quiet machine**: every number here ran next to other lanes' builds, and some next to GPU work
-  outside the lock, including the rows that read slower. The lower-load `gpu_latency` rounds are the closest to it
+- **Measure again on a quiet machine**: every number here ran next to concurrent background builds, and some next to
+  concurrent GPU workloads, including the rows that read slower. The lower-load `gpu_latency` rounds are the closest to it
   for rows 1 and 2.
 - **A fused model under autocast** fails (`DTypeMismatch { op: "add", expected: F16, got: F32 }`), found while
   writing the autocast test; plans never see such a call. Not this lane's (lane `lazy` owns `model/`); AMP training

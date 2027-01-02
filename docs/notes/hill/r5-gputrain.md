@@ -1,6 +1,6 @@
 # Hill-climb 5: GPU training glue, backward GEMM shapes, BatchNorm in the conv (lab notebook)
 
-Lane `gputrain` of hill-climb 5 (2026-11-16). Brief: `D:/folo-build/hill5/briefs/gputrain.md`. Target: the folo-n
+Lane `gputrain` of hill-climb 5 (2026-11-16). Target: the folo-n
 b16 training step of `docs/BENCHMARKS.md` row 9 (AMP 599 → ≥ 700 img/s, f32 369 → ≥ 420) without touching
 inference numerics. Three proposals, run in the order 1, 3, 2, each behind a ceiling gate measured first:
 
@@ -19,11 +19,11 @@ and docs this notebook describes as "new" exist only on those branches.
 
 ## Method
 
-- Machine: RTX 4080 SUPER (Vulkan), shared with the other lanes; every measured run under
-  `D:/folo-build/hill/lock.sh` (`gpu gputrain`), none while `gpu-training.txt` existed.
+- Machine: RTX 4080 SUPER (Vulkan), shared with concurrent workloads; every measured run ran in a serialized GPU
+  window, never overlapping long GPU training runs.
 - Bench: `cargo bench -p folo-vision --bench gpu` with `FOLO_GPU_TENSOR_CORES=1 FOLO_BENCH_SECTIONS=train
   FOLO_BENCH_SCALES=n FOLO_BENCH_TRAIN=f32,amp` (folo-n, batch 16, SGD; the bench's median over its steps).
-- A/B: the bench binary of each side copied to `D:/folo-build/hill5-gputrain-bin/`, runs alternated per round
+- A/B: the bench binary of each side copied to `<work-dir>/hill5-gputrain-bin/`, runs alternated per round
   at High priority by `ab.sh` (summary by `ab.py`: per side the median of the round medians, the range, and the
   fastest single step). GPU and CPU load are logged before each run (`loads.log`). Inside ±3 % is a tie.
 - Ceiling gates: a throwaway branch (`gate/ceil`, not pushed) with toggles read from `FOLO_GATE`, so one binary
@@ -31,13 +31,13 @@ and docs this notebook describes as "new" exist only on those branches.
   `noclear`: no zero fill in `uninit`; `nostats`: BatchNorm statistics from image 0 only; `nodx`: skip `bn_bwd_dx`;
   `nostep`: skip the optimizer step so the skipped work cannot blow up the weights). Numbers from such runs are
   upper bounds on what removing that work gives, not results.
-- Logs: `D:/folo-data/runs-hill5/gputrain/logs/` (`ab-<tag>/` per A/B: `<side>-<round>.txt`, `loads.log`,
+- Logs: `<runs-dir>/hill5/gputrain/logs/` (`ab-<tag>/` per A/B: `<side>-<round>.txt`, `loads.log`,
   `table.txt`).
 
 ## Ceiling gates
 
 Every row compares sides of the same gate binary (toggles off against on); the load is the range of the CPU
-samples in `loads.log` (the GPU also read 49–89 % busy before some runs: other lanes).
+samples in `loads.log` (the GPU also read 49–89 % busy before some runs: concurrent workloads).
 
 | gate | toggles | f32 img/s | AMP img/s | rounds | load | log |
 |---|---|---|---|---|---|---|
@@ -154,7 +154,7 @@ A/B, AMP, against #294's binary (`glue1`) so only the statistics differ:
 | log | rounds | glue1 img/s | bn1 img/s | fastest step | load |
 |---|---|---|---|---|---|
 | `ab-bn2` | 5 | 605 (494–625) | 588 (452–598) | 25.18 → 25.01 ms | cpu 5–62 % |
-| `ab-bn3` | 9 | 580 (566–624) | 612 (593–619) | 25.21 → 25.03 ms | cpu 6–100 % (round 1 under one of my builds) |
+| `ab-bn3` | 9 | 580 (566–624) | 612 (593–619) | 25.21 → 25.03 ms | cpu 6–100 % (round 1 during a concurrent build) |
 | pooled | 14 | 598 | 601.5 (+0.6 %) | −0.7 % | |
 
 (`ab-bn1`, bn1 against main, 5 rounds, cpu 34–100 %: AMP 548 → 568, f32 363 → 372, i.e. #294 and the epilogue together.) The

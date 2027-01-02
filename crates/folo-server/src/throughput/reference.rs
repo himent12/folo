@@ -1,4 +1,4 @@
-//! Reference throughput figures from docs/BENCHMARKS.md on the dev machine.
+//! Reference throughput figures from docs/BENCHMARKS.md on the reference hardware (RTX 4080 SUPER / i7-14700KF).
 
 use folo_api::{Arch, InferPrecision, InferThroughput, Rate, ThroughputSource, TrainThroughput};
 

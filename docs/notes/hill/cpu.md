@@ -1,17 +1,17 @@
 # Hill-climb: FOLO on the CPU (branch `hill/cpu`, 2026-11-09)
 
-Goal: faster CPU inference and training on the dev machine (i7-14700KF, 8 P + 12 E cores, 28 threads, AVX2 +
+Goal: faster CPU inference and training on the reference workstation (i7-14700KF, 8 P + 12 E cores, 28 threads, AVX2 +
 FMA). Baseline: `main` at c50211ba.
 
 ## Method
 
-- Two builds of the same bench sources, `main` in `D:/folo-wt/hill-cpu-base` (target `D:/folo-build/hill-cpu-base`)
-  and this branch, copied to `D:/folo-build/hill-cpu-bin/<label>-<bench>.exe`.
+- Two builds of the same bench sources (`main` and this branch), copied side by side to
+  `<work-dir>/cpu-bin/<label>-<bench>.exe`.
 - `tools/bench-ab.ps1 -Runs "base=...;new=..." -Rounds 3 -Threads N [-Affinity 5555] -Env "K=V;..."` alternates
   the binaries run by run at High priority and prints, per run, the cores the rest of the machine used
   ("busy").
-- Timing runs held the shared CPU lock (`D:/folo-build/hill/lock.sh`). The machine was never quiet: other
-  agents' builds and a training run's loaders kept **5 to 26 cores** busy. 8-thread rows pinned to the P-cores
+- Timing runs were serialized on the shared host. The machine was never quiet: background builds and a training
+  run's loaders kept **5 to 26 cores** busy. 8-thread rows pinned to the P-cores
   were often starved (the 8 pinned threads got 1.4–6 cores), so the claims below use 28-thread rows, where
   rounds agree within a few percent. 1-thread per-core numbers come from `-Affinity 4`.
 - Profiling: samply records nothing on this machine, so a temporary op timer (a guard on every CPU backend

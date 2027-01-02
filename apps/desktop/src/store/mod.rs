@@ -272,14 +272,14 @@ mod tests {
         store.note_reachability(Some(&crate::api::http::needs_token()));
         assert!(matches!(&store.health, Load::Failed(e) if e.code == "unauthorized") && !store.unreachable());
 
-        let dir = Some("D:/folo-ux/data2-v-desktop-e2e");
+        let dir = Some("C:/folo/workspace");
         for (path, root, want) in [
-            ("D:\\folo-ux\\data2-v-desktop-e2e\\datasets\\Été 🎉 shapes", dir, true),
-            ("d:/FOLO-UX/data2-v-desktop-e2e/datasets/shapes/", dir, true),
-            ("D:/folo-data/finetune/BCCD", dir, false),
-            ("D:/folo-ux/data2-v-desktop-e2e/datasets", dir, false),
-            ("D:/folo-ux/data2-v-desktop-e2e-old/datasets/x", dir, false),
-            ("D:/folo-ux/data2-v-desktop-e2e/datasets/x", None, false),
+            ("C:\\folo\\workspace\\datasets\\Été 🎉 shapes", dir, true),
+            ("c:/FOLO/workspace/datasets/shapes/", dir, true),
+            ("C:/datasets/bccd", dir, false),
+            ("C:/folo/workspace/datasets", dir, false),
+            ("C:/folo/workspace-old/datasets/x", dir, false),
+            ("C:/folo/workspace/datasets/x", None, false),
             ("/Srv/data/datasets/x", Some("/srv/data"), false),
         ] {
             assert_eq!(written_by_server(path, root), want, "{path}");

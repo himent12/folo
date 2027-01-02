@@ -1,11 +1,11 @@
 [
   {
     "name": "from scratch",
-    "command": "folo train --data D:/folo-dogfood3/fasteners --model folo-s --epochs 100 --batch 16 --imgsz 640 --name fasteners-s",
+    "command": "folo train --data C:/data/fasteners --model folo-s --epochs 100 --batch 16 --imgsz 640 --name fasteners-s",
     "argv": [
       "train",
       "--data",
-      "D:/folo-dogfood3/fasteners",
+      "C:/data/fasteners",
       "--model",
       "folo-s",
       "--epochs",
@@ -18,7 +18,7 @@
       "fasteners-s"
     ],
     "expect": {
-      "data": "D:/folo-dogfood3/fasteners",
+      "data": "C:/data/fasteners",
       "model": "folo-s",
       "weights": null,
       "epochs": 100,
@@ -46,11 +46,11 @@
   },
   {
     "name": "fine-tune from a path",
-    "command": "folo train --data D:/folo-dogfood3/fasteners --weights D:/folo/data/models/fasteners-n-best.folo --epochs 15 --batch 16 --imgsz 640 --head o2m --name fasteners-n-2",
+    "command": "folo train --data C:/data/fasteners --weights D:/folo/data/models/fasteners-n-best.folo --epochs 15 --batch 16 --imgsz 640 --head o2m --name fasteners-n-2",
     "argv": [
       "train",
       "--data",
-      "D:/folo-dogfood3/fasteners",
+      "C:/data/fasteners",
       "--weights",
       "D:/folo/data/models/fasteners-n-best.folo",
       "--epochs",
@@ -65,7 +65,7 @@
       "fasteners-n-2"
     ],
     "expect": {
-      "data": "D:/folo-dogfood3/fasteners",
+      "data": "C:/data/fasteners",
       "model": null,
       "weights": "D:/folo/data/models/fasteners-n-best.folo",
       "epochs": 15,
@@ -93,11 +93,11 @@
   },
   {
     "name": "fine-tune, mixed precision, end to end",
-    "command": "folo train --data D:/folo-dogfood3/fasteners --weights D:/folo/data/models/fasteners-n-best.folo --epochs 15 --batch 16 --imgsz 640 --device gpu:0 --amp --head o2o --name fasteners-n-2",
+    "command": "folo train --data C:/data/fasteners --weights D:/folo/data/models/fasteners-n-best.folo --epochs 15 --batch 16 --imgsz 640 --device gpu:0 --amp --head o2o --name fasteners-n-2",
     "argv": [
       "train",
       "--data",
-      "D:/folo-dogfood3/fasteners",
+      "C:/data/fasteners",
       "--weights",
       "D:/folo/data/models/fasteners-n-best.folo",
       "--epochs",
@@ -115,7 +115,7 @@
       "fasteners-n-2"
     ],
     "expect": {
-      "data": "D:/folo-dogfood3/fasteners",
+      "data": "C:/data/fasteners",
       "model": null,
       "weights": "D:/folo/data/models/fasteners-n-best.folo",
       "epochs": 15,
@@ -809,11 +809,11 @@
   },
   {
     "name": "fine-tune from published weights",
-    "command": "folo train --data D:/folo-dogfood3/fasteners --weights folo-n --epochs 15 --batch 16 --imgsz 640 --head o2m --name fasteners-n-2",
+    "command": "folo train --data C:/data/fasteners --weights folo-n --epochs 15 --batch 16 --imgsz 640 --head o2m --name fasteners-n-2",
     "argv": [
       "train",
       "--data",
-      "D:/folo-dogfood3/fasteners",
+      "C:/data/fasteners",
       "--weights",
       "folo-n",
       "--epochs",
@@ -828,7 +828,7 @@
       "fasteners-n-2"
     ],
     "expect": {
-      "data": "D:/folo-dogfood3/fasteners",
+      "data": "C:/data/fasteners",
       "model": null,
       "weights": "folo-n",
       "epochs": 15,

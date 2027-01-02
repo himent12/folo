@@ -1,5 +1,6 @@
 """Box/score swap between folo-s (teacher) and folo-n v3 (student) on val2017 dumps."""
 
+import os
 import sys
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
@@ -12,8 +13,9 @@ import coco  # noqa: E402
 from dump import Dump  # noqa: E402
 from post import postprocess  # noqa: E402
 
-S, T = "D:/folo-data/runs-hill3/fusion/dumps/land-val", "D:/folo-data/runs-hill3/fusion/dumps/s-val"
-GT = "D:/folo-data/coco/annotations/instances_val2017.json"
+S = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("FOLO_STUDENT_DUMP", "runs-bench/dumps/folo-n-val")
+T = sys.argv[2] if len(sys.argv) > 2 else os.environ.get("FOLO_TEACHER_DUMP", "runs-bench/dumps/folo-s-val")
+GT = sys.argv[3] if len(sys.argv) > 3 else os.environ.get("FOLO_COCO_VAL_GT", "datasets/coco/annotations/instances_val2017.json")
 CFG, KEYS = {}, ("s", "t", "sT", "sH", "tS")
 _s = _t = None
 
