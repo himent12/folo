@@ -6,14 +6,7 @@ differ only by what the other runtime computes. This module needs NumPy, and a r
 
 from __future__ import annotations
 
-import contextlib
-import json
-import os
-import re
-import sys
-import threading
-import time
-import warnings
+import contextlib, json, os, re, sys, threading, time, warnings
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple, Union
 
@@ -51,9 +44,7 @@ _OUTPUTS = ("detections", "box_raw", "cls_raw", "iou_raw")
 
 class Card(NamedTuple):
     """What an exported file says about its model."""
-
-    names: Tuple[str, ...] = ()
-    arch: str = ""
+    names: Tuple[str, ...] = (); arch: str = ""
     #: 0 when the file does not say.
     imgsz: int = 0
     #: ``raw``, ``decoded`` (boxes and scores of every place) or ``end2end`` (final boxes). Empty when the file does not say.
@@ -61,41 +52,25 @@ class Card(NamedTuple):
     #: ``o2m`` or ``o2o``, the head that the graph was exported with. Empty when the file does not say.
     head: str = ""
     #: What raw outputs are decoded with, or None when the file does not say.
-    strides: Optional[Tuple[int, ...]] = None
-    margin: Optional[int] = None
+    strides: Optional[Tuple[int, ...]] = None; margin: Optional[int] = None
     #: The names of the outputs in the file, and the tensors of FOLO's ONNX export that they are.
-    tensors: Mapping[str, str] = {}
-    quality_alpha: float = 0.0
-    fit: Fit = Fit()
-    metadata: Mapping[str, Any] = {}
+    tensors: Mapping[str, str] = {}; quality_alpha: float = 0.0; fit: Fit = Fit(); metadata: Mapping[str, Any] = {}
 
 
 class Session(NamedTuple):
     """A loaded model of one runtime."""
-
-    runtime: str
-    device: str
+    runtime: str; device: str
     #: ``(batch, channels, height, width)``, with None for a size that is open.
-    shape: Tuple[Optional[int], ...]
-    dtype: Any
-    card: Card
-    run: Any
-    close: Any
+    shape: Tuple[Optional[int], ...]; dtype: Any; card: Card; run: Any; close: Any
 
 
-def _bad_model(path: Path, why: str) -> FoloError:
-    return _status_error(FoloStatus.INVALID_WEIGHTS, f"{path} {why}")
-
-
-def _closed() -> FoloError:
-    return _status_error(FoloStatus.INVALID_HANDLE, "the exported model has been closed")
+def _bad_model(path: Path, why: str) -> FoloError: return _status_error(FoloStatus.INVALID_WEIGHTS, f"{path} {why}")
+def _closed() -> FoloError: return _status_error(FoloStatus.INVALID_HANDLE, "the exported model has been closed")
 
 
 def _runtime(module: str, install: str, what: str) -> Any:
-    try:
-        return load_package(module)
-    except ImportError as exc:
-        raise FoloMissingToolError(f"running {what} needs {install.split()[-1]}: {install} ({exc})", code="missing_tool") from exc
+    try: return load_package(module)
+    except ImportError as exc: raise FoloMissingToolError(f"running {what} needs {install.split()[-1]}: {install} ({exc})", code="missing_tool") from exc
 
 
 def _gpu_number(device: str) -> Optional[int]:
@@ -110,8 +85,7 @@ def _names_of(raw: Any) -> Tuple[str, ...]:
     if isinstance(raw, Mapping):
         by_id = {int(k): str(v) for k, v in raw.items()}
         return tuple(by_id.get(i, str(i)) for i in range(max(by_id, default=-1) + 1))
-    if isinstance(raw, (str, bytes)):
-        raise ValueError(f"expected a list of class names, got {raw!r}")
+    if isinstance(raw, (str, bytes)): raise ValueError(f"expected a list of class names, got {raw!r}")
     return tuple(map(str, raw))
 
 
@@ -126,13 +100,10 @@ def _whole(values: Any, what: str, least: int = 1) -> Tuple[int, ...]:
 
 def _card(names: Any, arch: Any, sizes: Any, head: str, raw: bool, strides: Any, margin: Any, **more: Any) -> Card:
     """A card whose values fit together. Raises ``ValueError`` or ``TypeError`` for others."""
-    if head not in ("", "o2m", "o2o"):
-        raise ValueError(f"the head is {head!r}")
+    if head not in ("", "o2m", "o2o"): raise ValueError(f"the head is {head!r}")
     # Early exports with open sizes wrote 1 for them.
-    if (imgsz := max(_whole(sizes, "the input size"))) < STRIDE:
-        imgsz = 0
-    if imgsz % STRIDE or imgsz > MAX_SIDE:
-        raise ValueError(f"the input size is {imgsz}")
+    if (imgsz := max(_whole(sizes, "the input size"))) < STRIDE: imgsz = 0
+    if imgsz % STRIDE or imgsz > MAX_SIDE: raise ValueError(f"the input size is {imgsz}")
     return Card(
         _names_of(names), str(arch), imgsz, "raw" if raw else "end2end" if head == "o2o" else "decoded", head,
         _whole(strides, "strides") if strides is not None else None,
@@ -147,21 +118,15 @@ def _file_card(path: Path) -> Card:
         if (task := data.get("task", "detect")) != "detect":
             raise _status_error(FoloStatus.NOT_SUPPORTED, f"{path} describes a {task} model: only detection models run here")
         tensors = {str(output["name"]): str(output["tensor"]) for output in data["outputs"]}
-        final = _require_bool(data["end_to_end"], name="end_to_end")
-        size = data.get("imgsz")
-        fit = Fit()
+        final, size, fit = _require_bool(data["end_to_end"], name="end_to_end"), data.get("imgsz"), Fit()
         if "reg_max" in data:  # Earlier exports did not write it.
-            fit = Fit(
-                _whole([data["reg_max"]], "reg_max", 0)[0], _require_bool(data["coco_fit"], name="coco_fit"),
-                _require_bool(data["iou_head"], name="iou_head"),
-            )
+            fit = Fit(_whole([data["reg_max"]], "reg_max", 0)[0], _require_bool(data["coco_fit"], name="coco_fit"), _require_bool(data["iou_head"], name="iou_head"))
         return _card(
             data["names"], data.get("arch", ""), [size] if size is not None else data["shape"][2:],
             "o2o" if final else str(data.get("head", "")), "box_raw" in tensors.values(), data.get("strides"), data.get("dfl_margin"),
             tensors=tensors, fit=fit, metadata=data,
         )
-    except FoloNotSupportedError:
-        raise
+    except FoloNotSupportedError: raise
     except (ValueError, LookupError, TypeError, AttributeError, FoloError) as exc:
         raise _bad_model(path, f"is not the model card of a FOLO export: {exc!r}") from exc
 
@@ -190,16 +155,14 @@ def _onnx_card(path: Path, metadata: Mapping[str, str]) -> Card:
 
 
 def _only_input(path: Path, inputs: Sequence[Any]) -> Any:
-    if len(inputs) != 1:
-        raise _bad_model(path, f"has {len(inputs)} inputs, not one image")
+    if len(inputs) != 1: raise _bad_model(path, f"has {len(inputs)} inputs, not one image")
     return inputs[0]
 
 
 def _allowed_cpus() -> Set[int]:
     """The processors that this process may use. Only Linux can say that it is not all of them, and a sandbox can forbid to ask."""
     if sys.platform == "linux":
-        with contextlib.suppress(OSError):
-            return os.sched_getaffinity(0)
+        with contextlib.suppress(OSError): return os.sched_getaffinity(0)
     return set(range(os.cpu_count() or 1))
 
 
@@ -212,12 +175,10 @@ def _quota(listing: Path = Path("/proc/self/cgroup"), mount: Path = Path("/sys/f
         group = next(line[3:] for line in os.fsdecode(listing.read_bytes()).split("\n") if line.startswith("0::"))
         folder = mount / group.lstrip("/")
         for folder in (folder, *folder.parents) if (folder / "cgroup.controllers").exists() else ():
-            if folder != mount and mount not in folder.parents:
-                break
+            if folder != mount and mount not in folder.parents: break
             with contextlib.suppress(OSError, ValueError):  # Without a limit the file says "max".
                 limit, period = map(int, (folder / "cpu.max").read_bytes().split()[:2])
-                if limit >= 0 and period > 0:
-                    found.append(limit // period)
+                if limit >= 0 and period > 0: found.append(limit // period)
     return min(found, default=None)
 
 
@@ -259,8 +220,7 @@ def _open_onnx(path: Path, device: str) -> Session:
     options = ort.SessionOptions()
     options.log_severity_level = 3
     # Also for a GPU: without the vendor's libraries the session falls back to the processor.
-    if threads := _thread_limit(None):
-        options.intra_op_num_threads = threads
+    if threads := _thread_limit(None): options.intra_op_num_threads = threads
     session = ort.InferenceSession(str(path), options, providers=[*providers, "CPUExecutionProvider"])
     # Without the vendor's libraries it falls back to the processor and only logs that.
     on_gpu = session.get_providers()[0] != "CPUExecutionProvider"
@@ -268,13 +228,10 @@ def _open_onnx(path: Path, device: str) -> Session:
         raise _no_device(device, f"ONNX Runtime could not start {able[0]}: check the driver and its libraries")
     card = _onnx_card(path, session.get_modelmeta().custom_metadata_map)
     image, names = _only_input(path, session.get_inputs()), [output.name for output in session.get_outputs()]
-
-    def run(batch: Any) -> Dict[str, Any]:
-        return dict(zip(names, session.run(None, {image.name: batch})))
-
     shape = tuple(size if isinstance(size, int) else None for size in image.shape)
     dtype = np.float16 if image.type == "tensor(float16)" else np.float32
-    return Session("onnxruntime", f"gpu:{number or 0}" if on_gpu else "cpu", shape, dtype, card, run, lambda: None)
+    return Session("onnxruntime", f"gpu:{number or 0}" if on_gpu else "cpu", shape, dtype, card,
+                   lambda batch: dict(zip(names, session.run(None, {image.name: batch}))), lambda: None)
 
 
 # --- OpenVINO -------------------------------------------------------------------------------------------------------
@@ -282,18 +239,17 @@ def _open_onnx(path: Path, device: str) -> Session:
 def _network(folder: Path) -> Path:
     """The network in a folder, which may hold other files too."""
     found = sorted(folder.glob("*.xml"))
-    if (own := folder / "model.xml") in found or len(found) == 1:  # The name that `Folo.export` gives it.
-        return own if own in found else found[0]
+    if (own := folder / "model.xml") in found or len(found) == 1: return own if own in found else found[0]
     raise _invalid_config(f"{folder} has several networks: pass one of {', '.join(path.name for path in found)}")
 
 
 def _openvino_fit(graph: Any) -> Fit:
     """From the metadata of the ONNX file that the network was converted from, for folders whose card is from an earlier export."""
-    found = {}
-    for name in ("folo.config", "folo.onnx.reg_max", "folo.onnx.iou_head", "folo.coco_fit"):
-        if graph.has_rt_info(["framework", name]):
-            found[name] = str(graph.get_rt_info(["framework", name]).value)
-    return Fit.read(found)
+    return Fit.read({
+        name: str(graph.get_rt_info(["framework", name]).value)
+        for name in ("folo.config", "folo.onnx.reg_max", "folo.onnx.iou_head", "folo.coco_fit")
+        if graph.has_rt_info(["framework", name])
+    })
 
 
 def _open_openvino(path: Path, device: str) -> Session:
@@ -304,19 +260,15 @@ def _open_openvino(path: Path, device: str) -> Session:
         raise _bad_model(folder, "has no metadata.json: export it again with Folo.export('openvino')")
     card, number, core = _file_card(about), _gpu_number(device), ov.Core()
     gpus = [name for name in core.available_devices if name.split(".")[0] == "GPU"]
-    if number is not None and number >= len(gpus):
-        raise _no_device(device, f"OpenVINO found {len(gpus)} GPUs")
+    if number is not None and number >= len(gpus): raise _no_device(device, f"OpenVINO found {len(gpus)} GPUs")
     on_gpu = bool(gpus) and device.strip().lower() != "cpu"
     # A processor with bfloat16 would use it, which moves scores.
     config: Dict[str, Any] = {"PERFORMANCE_HINT": "LATENCY", **({} if on_gpu else {"INFERENCE_PRECISION_HINT": "f32"})}
-    if not on_gpu and (threads := _thread_limit(_allowed_cpus())):
-        config["INFERENCE_NUM_THREADS"] = threads
+    if not on_gpu and (threads := _thread_limit(_allowed_cpus())): config["INFERENCE_NUM_THREADS"] = threads
     graph = core.read_model(str(network))
-    if card.fit.reg_max is None:
-        card = card._replace(fit=_openvino_fit(graph))
+    if card.fit.reg_max is None: card = card._replace(fit=_openvino_fit(graph))
     compiled = core.compile_model(graph, gpus[number or 0] if on_gpu else "CPU", config)
-    image = _only_input(network, compiled.inputs)
-    names = [output.get_any_name() for output in compiled.outputs]
+    image, names = _only_input(network, compiled.inputs), [output.get_any_name() for output in compiled.outputs]
     request, lock = compiled.create_infer_request(), threading.Lock()
 
     def run(batch: Any) -> Dict[str, Any]:
@@ -325,8 +277,7 @@ def _open_openvino(path: Path, device: str) -> Session:
             return {name: request.get_output_tensor(i).data.copy() for i, name in enumerate(names)}
 
     shape = tuple(None if size.is_dynamic else size.get_length() for size in image.get_partial_shape())
-    dtype = np.dtype(image.get_element_type().to_dtype()).type
-    return Session("openvino", f"gpu:{number or 0}" if on_gpu else "cpu", shape, dtype, card, run, lambda: None)
+    return Session("openvino", f"gpu:{number or 0}" if on_gpu else "cpu", shape, np.dtype(image.get_element_type().to_dtype()).type, card, run, lambda: None)
 
 
 # --- TensorRT -------------------------------------------------------------------------------------------------------
@@ -338,31 +289,26 @@ def _open_tensorrt(path: Path, device: str) -> Session:
     trt = _runtime("polygraphy.backend.trt", "pip install polygraphy", "a TensorRT engine")
     if _gpu_number(device) not in (None, 0) or device.strip().lower() == "cpu":
         raise _no_device(device, "a TensorRT engine runs on the first GPU: pick another one with CUDA_VISIBLE_DEVICES")
-    about = engine_card(path)
-    card = _file_card(about) if about.is_file() else Card()
+    card = _file_card(about) if (about := engine_card(path)).is_file() else Card()
     runner = trt.TrtRunner(trt.EngineFromBytes(common.BytesFromPath(str(path))))
     runner.activate()
     lock, active = threading.Lock(), [True]
 
     def run(batch: Any) -> Dict[str, Any]:
         with lock:  # The outputs are only valid until the next call.
-            if not active:
-                raise _closed()
+            if not active: raise _closed()
             return {key: np.array(value) for key, value in runner.infer({name: batch}).items()}
 
     def close() -> None:
         with lock:  # Another thread may be using the engine.
-            if active:
-                active.clear()
-                runner.deactivate()
+            if active: active.clear(); runner.deactivate()
 
     try:
         name, (kind, sizes) = _only_input(path, list(runner.get_input_metadata(use_numpy_dtypes=False).items()))
         shape = tuple(size if isinstance(size, int) and size > 0 else None for size in sizes)
         return Session("tensorrt", "gpu:0", shape, np.dtype(kind.numpy()).type, card, run, close)
     except BaseException:
-        close()
-        raise
+        close(); raise
 
 
 def _no_device(device: str, why: str) -> FoloDeviceNotFoundError:
@@ -437,34 +383,24 @@ class ExportedDetector:
         self.path, self._lib = Path(path), lib
         if (kind := exported_format(self.path)) is None:
             raise _bad_model(self.path, "is not an ONNX file, an OpenVINO folder or a TensorRT engine")
-        if not self.path.exists():
-            raise FoloIoError(f"{self.path} does not exist", status=FoloStatus.IO, code="io_error")
+        if not self.path.exists(): raise FoloIoError(f"{self.path} does not exist", status=FoloStatus.IO, code="io_error")
         self.format = kind
         title, opener = _OPENERS[kind]
-        try:
-            self._session: Optional[Session] = opener(self.path, device)
-        except (FoloError, MemoryError):
-            raise
-        except Exception as exc:  # The errors of the runtimes share no base class.
-            raise _bad_model(self.path, f"cannot be opened by {title}: {exc}") from exc
-        try:
-            self._setup(self._session, imgsz, names)
-        except BaseException:
-            self.close()
-            raise
+        try: self._session: Optional[Session] = opener(self.path, device)
+        except (FoloError, MemoryError): raise
+        except Exception as exc: raise _bad_model(self.path, f"cannot be opened by {title}: {exc}") from exc
+        try: self._setup(self._session, imgsz, names)
+        except BaseException: self.close(); raise
 
     def _setup(self, session: Session, imgsz: Optional[int], names: Optional[Names]) -> None:
         card, shape = session.card, session.shape
         if len(shape) != 4 or shape[1] != 3 or (shape[2] is None) != (shape[3] is None):
             raise _bad_model(self.path, f"has an input of shape {shape}, not (batch, 3, height, width)")
-        self._batch = shape[0]
-        self._fixed = (shape[3], shape[2]) if shape[2] is not None and shape[3] is not None else None
+        self._batch, self._fixed = shape[0], (shape[3], shape[2]) if shape[2] is not None and shape[3] is not None else None
         self._imgsz, self._strides = card.imgsz or 640, card.strides or (8, 16, 32)
         self._imgsz = self._side(imgsz) if imgsz is not None else max(self._fixed) if self._fixed else self._imgsz
-        try:
-            given = _names_of(names) if names is not None else ()
-        except (TypeError, ValueError) as exc:
-            raise _invalid_config(f"names must be a list, or a mapping by class id: {exc}") from exc
+        try: given = _names_of(names) if names is not None else ()
+        except (TypeError, ValueError) as exc: raise _invalid_config(f"names must be a list, or a mapping by class id: {exc}") from exc
         if given and card.names and len(given) != len(card.names):
             raise _invalid_config(f"names has {len(given)} entries, but {self.path} has {len(card.names)} classes")
         # One small run says what the outputs are, and warms the runtime up.
@@ -472,38 +408,30 @@ class ExportedDetector:
         outputs = self._run(session, np.zeros((self._batch or 1, 3, height, width), session.dtype))
         self._kind, count = self._layout(outputs, card, len(given or card.names), _places(height, width))
         self._classes = given or card.names or tuple(map(str, range(count)))
-        if not self._classes:
-            raise _invalid_config(f"{self.path} does not hold its class names: pass names=")
+        if not self._classes: raise _invalid_config(f"{self.path} does not hold its class names: pass names=")
         if self._kind != "end2end" and len(self._classes) != count:
             raise _invalid_config(f"{self.path} has {count} classes, but {len(self._classes)} names")
         self._check(outputs, height, width)
         self._head = card.head or ("o2o" if self._kind == "end2end" else "o2m")
-        # An engine with an older card shows its IoU head only by this output. All exports with one use the same weight,
-        # and only the metadata of a decoded ONNX graph names it.
+        # An engine with an older card shows its IoU head only by this output. All exports with one use the same weight.
         self._fit = fit = card.fit._replace(iou_head=card.fit.iou_head or "iou_raw" in outputs or card.quality_alpha > 0)
         self._iou_alpha = card.quality_alpha or (IOU_ALPHA if fit.iou_head else 0.0)
-        precision = "f16" if session.dtype is np.float16 else "f32"
-        # Names that the caller gives, such as translated ones, do not change what the model was trained on.
-        self._trained_on = card.names or self._classes
-        profile = fit.profile(self._head, self._trained_on, self._strides)
+        precision, self._trained_on = "f16" if session.dtype is np.float16 else "f32", card.names or self._classes
         self._info = DetectorInfo(
             arch=card.arch, family=card.arch.split("-")[0], scale=card.arch.split("-")[-1] if "-" in card.arch else "",
             task="detect", device=session.device, adapter=None, precision=precision, precision_fallback=None,
             tensor_cores=False, tensor_cores_status=None, imgsz=self._imgsz, model_imgsz=card.imgsz or self._imgsz,
-            in_channels=3, num_classes=len(self._classes), classes=self._classes,
-            head_mode=self._head, has_o2o=self._head == "o2o", has_iou_head=fit.iou_head,
-            coco_fit=fit.coco_fit, checkpoint_profile=profile,
+            in_channels=3, num_classes=len(self._classes), classes=self._classes, head_mode=self._head,
+            has_o2o=self._head == "o2o", has_iou_head=fit.iou_head, coco_fit=fit.coco_fit,
+            checkpoint_profile=fit.profile(self._head, self._trained_on, self._strides),
             is_int8=False, raw_json={"runtime": session.runtime, "format": self.format, **card.metadata},
         )
 
     def _run(self, session: Session, batch: Any) -> Dict[str, Any]:
         """The outputs of the graph, under the names that they have in FOLO's ONNX export."""
-        try:
-            outputs = session.run(batch)
-        except (FoloError, MemoryError):
-            raise
-        except Exception as exc:
-            raise _status_error(FoloStatus.INTERNAL, f"{session.runtime} could not run {self.path}: {exc}") from exc
+        try: outputs = session.run(batch)
+        except (FoloError, MemoryError): raise
+        except Exception as exc: raise _status_error(FoloStatus.INTERNAL, f"{session.runtime} could not run {self.path}: {exc}") from exc
         named = {session.card.tensors.get(name, name): value for name, value in outputs.items()}
         for name in _OUTPUTS:
             if name in named and (named[name].ndim != 3 or len(named[name]) != len(batch)):
@@ -526,10 +454,8 @@ class ExportedDetector:
 
     def _guess(self, rows: Any, names: int, places: int) -> str:
         """Tells final boxes (corners, score and class id) from the scores of two classes, for an engine without a card."""
-        if rows.shape[2] != 6:
-            return "decoded"
-        if rows.shape[1] != places or names not in (0, 2):
-            return "end2end"
+        if rows.shape[2] != 6: return "decoded"
+        if rows.shape[1] != places or names not in (0, 2): return "end2end"
         if (rows[..., 5] % 1 == 0).all():
             raise _bad_model(
                 self.path, "has six columns, which can be final boxes or the scores of two classes: build it with Folo.export('tensorrt'), "
@@ -579,19 +505,13 @@ class ExportedDetector:
     def close(self) -> None:
         """Frees the model. Safe to call twice."""
         session, self._session = self._session, None
-        if session is not None:
-            session.close()
+        if session is not None: session.close()
 
-    def __enter__(self) -> ExportedDetector:
-        self._open()
-        return self
-
-    def __exit__(self, *exc: Any) -> None:
-        self.close()
+    def __enter__(self) -> ExportedDetector: self._open(); return self
+    def __exit__(self, *exc: Any) -> None: self.close()
 
     def _open(self) -> Session:
-        if (session := self._session) is None:
-            raise _closed()
+        if (session := self._session) is None: raise _closed()
         return session
 
     # --- Prediction -------------------------------------------------------------------------------------------------
@@ -728,28 +648,22 @@ class ExportedDetector:
         if preset not in (None, "fast", "balanced", "accurate"):
             raise _invalid_config(f"unknown preset {preset!r}: an exported model takes fast or balanced")
         for name, value in native.items():
-            if name not in _NATIVE_ONLY:
-                raise _invalid_config(f"`{name}` is not an option of an exported model")
+            if name not in _NATIVE_ONLY: raise _invalid_config(f"`{name}` is not an option of an exported model")
             if value is not None and value not in _NATIVE_ONLY[name]:
                 raise _invalid_config(f"`{name}` needs FOLO's own runtime: an exported graph does not have the outputs it uses")
-        if preset == "accurate":
-            raise _invalid_config("the accurate preset needs FOLO's own runtime: an exported model takes fast or balanced")
+        if preset == "accurate": raise _invalid_config("the accurate preset needs FOLO's own runtime: an exported model takes fast or balanced")
         if head is not None and head != self._head:
             raise _invalid_config(f"{self.path} was exported with the {self._head} head: export it again with head={head!r}")
 
     def _balanced(self, preset: Optional[str], **options: Any) -> Tuple[Optional[Balanced], Tuple[str, ...]]:
         """What chooses the boxes for ``balanced``, or None where the rules of ``fast`` do, and what to tell the caller."""
-        if preset != "balanced" or self._head == "o2o":  # A one-to-one head has one box for each object already.
-            return None, ()
+        if preset != "balanced" or self._head == "o2o": return None, ()  # A one-to-one head has one box per object already.
         fit = self._fit
         if fit.reg_max is None:
             return None, ("balanced runs as fast: the file does not say how the model predicts boxes, so export it again with Folo.export()",)
-        if fit.reg_max < 2:
-            return None, ("balanced runs as fast: this model predicts each side of a box as one number (reg_max below 2)",)
-        if preset is DEFAULT_PRESET:
-            return None, ('an exported model runs as fast by default: pass preset="balanced" to refine its boxes',)
-        try:
-            lib = get_lib(self._lib)
+        if fit.reg_max < 2: return None, ("balanced runs as fast: this model predicts each side of a box as one number (reg_max below 2)",)
+        if preset is DEFAULT_PRESET: return None, ('an exported model runs as fast by default: pass preset="balanced" to refine its boxes',)
+        try: lib = get_lib(self._lib)
         except (FoloLibraryNotFoundError, FoloAbiMismatchError) as exc:
             return None, (f"balanced ran as fast, because it needs FOLO's library: {exc}",)
         if lib.folo_postprocess is None:
@@ -771,10 +685,8 @@ class ExportedDetector:
         return self._fixed is None and rect is not False
 
     def _thresholds(self, conf: float, per_class: Optional[Mapping[Union[int, str], float]]) -> Any:
-        if per_class is None:
-            return conf
-        if not isinstance(per_class, Mapping):
-            raise _invalid_config(f"per_class_conf must be a mapping, got {type(per_class).__name__}")
+        if per_class is None: return conf
+        if not isinstance(per_class, Mapping): raise _invalid_config(f"per_class_conf must be a mapping, got {type(per_class).__name__}")
         limits = np.full(len(self._classes), conf, np.float32)
         for key, value in per_class.items():
             if not (_is_strict_int(key) or isinstance(key, str) and key.isdecimal()) or not 0 <= int(key) < len(limits):

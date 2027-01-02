@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import ctypes
-import os
+import ctypes, os
 from functools import lru_cache
 from itertools import groupby
 from typing import Any, Callable, ClassVar, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union, cast
@@ -19,6 +18,7 @@ from ._images import FileImageSource, MemoryImageSource, NormalizedSource, norma
 from .errors import _invalid_config
 from .types import DetectorInfo, DevicesReport, ExportResult, PredictionResult, ProfileReport
 
+
 def _enabled_flags(**flags: bool) -> Dict[str, bool]:
     return {name: True for name, value in flags.items() if _require_bool(value, name=name)}
 
@@ -28,8 +28,7 @@ def _encode_predict_options(
     conf_inclusive: bool, detailed_timing: bool, **raw_opts: Any,
 ) -> Optional[bytes]:
     opts = _options(**raw_opts)
-    if isinstance(opts.get("nms_kind"), Mapping):
-        opts["nms_kind"] = dict(opts["nms_kind"])
+    if isinstance(opts.get("nms_kind"), Mapping): opts["nms_kind"] = dict(opts["nms_kind"])
     if per_class_conf is not None:
         if not isinstance(per_class_conf, Mapping):
             raise _invalid_config(f"per_class_conf must be a mapping, got {type(per_class_conf).__name__}")
@@ -37,8 +36,7 @@ def _encode_predict_options(
         for k, v in per_class_conf.items():
             if not (_is_strict_int(k) or isinstance(k, str)):
                 raise _invalid_config(f"per_class_conf key must be an int or str class ID, got {type(k).__name__}")
-            key_str = str(k)
-            if key_str in norm_pcc:
+            if (key_str := str(k)) in norm_pcc:
                 raise _invalid_config(f"duplicate per_class_conf key for class ID {key_str!r}")
             norm_pcc[key_str] = v
         opts["per_class_conf"] = norm_pcc
@@ -76,11 +74,9 @@ class LoadedModel(_NativeHandle):
         try:
             self._info = DetectorInfo.from_dict(native._call_json(self._function(native, "info_json"), self._require_handle_unlocked()))
         except BaseException:
-            self.close()
-            raise
+            self.close(); raise
 
-    def _function(self, lib: Any, name: str) -> Callable[..., Any]:
-        return getattr(lib, f"folo_{self._symbols}_{name}")
+    def _function(self, lib: Any, name: str) -> Callable[..., Any]: return getattr(lib, f"folo_{self._symbols}_{name}")
 
     @property
     def info(self) -> DetectorInfo:
@@ -120,32 +116,26 @@ class Detector(LoadedModel):
         ``bgr=True`` says that a frame in memory has blue first, as OpenCV's do. It is read where it is, like an RGB one.
         """
         opts_bytes = _build_predict_options(
-            preset=preset, conf=conf, iou=iou, imgsz=imgsz, max_det=max_det, rect=rect,
-            head=head, fusion=fusion, fusion_iou=fusion_iou, score=score, nms_kind=nms_kind,
-            nms_sigma=nms_sigma, iou_alpha=iou_alpha, iou_rank_blend=iou_rank_blend,
-            refine_edges=refine_edges, multi_label=multi_label,
+            preset=preset, conf=conf, iou=iou, imgsz=imgsz, max_det=max_det, rect=rect, head=head, fusion=fusion,
+            fusion_iou=fusion_iou, score=score, nms_kind=nms_kind, nms_sigma=nms_sigma, iou_alpha=iou_alpha,
+            iou_rank_blend=iou_rank_blend, refine_edges=refine_edges, multi_label=multi_label,
             per_class_conf=per_class_conf, conf_inclusive=conf_inclusive, detailed_timing=detailed_timing,
         )
         _require_bool(bgr, name="bgr")
         normalized = normalize_source(source, bgr=bgr)
         with self._lock:
-            handle, classes = self._require_handle_unlocked(), self._info.classes
-            pred_ptr = ctypes.POINTER(CFoloPrediction)()
+            handle, classes, pred_ptr = self._require_handle_unlocked(), self._info.classes, ctypes.POINTER(CFoloPrediction)()
             if isinstance(normalized, FileImageSource):
-                rc = self._lib.folo_detector_predict_file(
-                    handle, encode_cstr(normalized.path, name="source"), opts_bytes, ctypes.byref(pred_ptr),
-                )
+                rc = self._lib.folo_detector_predict_file(handle, encode_cstr(normalized.path, name="source"), opts_bytes, ctypes.byref(pred_ptr))
             elif normalized.stride_bytes == 0 and not normalized.bgr:
                 fn = self._lib.folo_detector_predict_rgb if normalized.channels == 3 else self._lib.folo_detector_predict_rgba
                 rc = fn(handle, normalized.ptr, normalized.data_len, normalized.width, normalized.height, opts_bytes, ctypes.byref(pred_ptr))
             else:
                 view = normalized.to_c_view()
                 rc = self._lib.folo_detector_predict_image(handle, ctypes.byref(view), opts_bytes, ctypes.byref(pred_ptr))
-            try:
-                return decode_prediction(PREDICTION.unpack_from(self._lib._checked_result(rc, pred_ptr, "prediction")), classes)
+            try: return decode_prediction(PREDICTION.unpack_from(self._lib._checked_result(rc, pred_ptr, "prediction")), classes)
             finally:
-                if pred_ptr:
-                    self._lib.folo_prediction_free(pred_ptr)
+                if pred_ptr: self._lib.folo_prediction_free(pred_ptr)
 
     def _run_batch_unlocked(
         self, handle: ctypes.c_void_p, items: Sequence[NormalizedSource], opts_bytes: Optional[bytes],
@@ -162,12 +152,10 @@ class Detector(LoadedModel):
         batch_ptr = ctypes.POINTER(CFoloBatchPrediction)()
         rc = predict(handle, inputs, count, opts_bytes, ctypes.byref(batch_ptr))
         try:
-            batch = self._lib._checked_result(rc, batch_ptr, "batch prediction")
-            classes = self._info.classes
+            batch, classes = self._lib._checked_result(rc, batch_ptr, "batch prediction"), self._info.classes
             return [decode_prediction(PREDICTION.unpack_from(batch.items[i]), classes) for i in range(batch.count)]
         finally:
-            if batch_ptr:
-                self._lib.folo_batch_prediction_free(batch_ptr)
+            if batch_ptr: self._lib.folo_batch_prediction_free(batch_ptr)
 
     def predict_batch(
         self, sources: Iterable[Any], *, preset: Optional[str] = DEFAULT_PRESET, conf: Optional[float] = None,
@@ -184,14 +172,12 @@ class Detector(LoadedModel):
         _require_bool(bgr, name="bgr")
         if isinstance(sources, (str, bytes, bytearray, memoryview, os.PathLike)):
             raise _invalid_config(
-                "predict_batch expects an iterable of image sources, not a single path or bytes buffer; "
-                "use predict() for a single image"
+                "predict_batch expects an iterable of image sources, not a single path or bytes buffer; use predict() for a single image"
             )
         opts_bytes = _build_predict_options(
-            preset=preset, conf=conf, iou=iou, imgsz=imgsz, max_det=max_det, rect=rect,
-            head=head, fusion=fusion, fusion_iou=fusion_iou, score=score, nms_kind=nms_kind,
-            nms_sigma=nms_sigma, iou_alpha=iou_alpha, iou_rank_blend=iou_rank_blend,
-            refine_edges=refine_edges, multi_label=multi_label,
+            preset=preset, conf=conf, iou=iou, imgsz=imgsz, max_det=max_det, rect=rect, head=head, fusion=fusion,
+            fusion_iou=fusion_iou, score=score, nms_kind=nms_kind, nms_sigma=nms_sigma, iou_alpha=iou_alpha,
+            iou_rank_blend=iou_rank_blend, refine_edges=refine_edges, multi_label=multi_label,
             per_class_conf=per_class_conf, conf_inclusive=conf_inclusive, detailed_timing=detailed_timing,
         )
         # A generator, or a source with code of its own, may reuse an image or buffer that an earlier item lent.
@@ -199,8 +185,7 @@ class Detector(LoadedModel):
         normalized = [normalize_source(s, bgr=bgr, borrow=borrow) for s in sources]
         with self._lock:
             handle = self._require_handle_unlocked()
-            if not normalized:
-                return self._run_batch_unlocked(handle, (), opts_bytes)
+            if not normalized: return self._run_batch_unlocked(handle, (), opts_bytes)
             return [r for _, run in groupby(normalized, key=type) for r in self._run_batch_unlocked(handle, list(run), opts_bytes)]
 
     def profile(
@@ -223,9 +208,9 @@ class Detector(LoadedModel):
                 data = self._lib._call_json(self._lib.folo_detector_profile_file, handle, path, opts_bytes)
             else:
                 rgb_bytes, width, height = normalized.to_tight_rgb_bytes()
-                ptr = ctypes.cast(rgb_bytes, ctypes.c_void_p).value
                 data = self._lib._call_json(
-                    self._lib.folo_detector_profile_rgb, handle, ptr, len(rgb_bytes), width, height, opts_bytes,
+                    self._lib.folo_detector_profile_rgb, handle, ctypes.cast(rgb_bytes, ctypes.c_void_p).value,
+                    len(rgb_bytes), width, height, opts_bytes,
                 )
             return ProfileReport.from_dict(data)
 
@@ -249,21 +234,14 @@ def export(
     ``frame``. Raises :class:`folo.FoloInvalidWeightsError` if the averaged weights of a checkpoint do not match their
     checksum.
     """
-    if imgsz is not None:
-        check_side(imgsz)
+    if imgsz is not None: check_side(imgsz)
     frame, native = check_frame(frame), get_lib(lib)
     opts = {
         **_options(imgsz=imgsz, frame=frame, batch=batch, max_det=max_det, head=head),
-        **_enabled_flags(
-            dynamic=dynamic, dynamic_batch=dynamic_batch, dynamic_hw=dynamic_hw,
-            half=half, project_neck=project_neck, decode=decode,
-        ),
+        **_enabled_flags(dynamic=dynamic, dynamic_batch=dynamic_batch, dynamic_hw=dynamic_hw, half=half, project_neck=project_neck, decode=decode),
     }
-    data = native._call_json(
-        native.folo_export,
-        encode_cstr(_decode_fspath(model_path, name="model_path"), name="model_path"),
-        encode_cstr(format, name="format"),
-        encode_cstr(_decode_fspath(output_path, name="output_path"), name="output_path"),
+    return ExportResult.from_dict(native._call_json(
+        native.folo_export, encode_cstr(_decode_fspath(model_path, name="model_path"), name="model_path"),
+        encode_cstr(format, name="format"), encode_cstr(_decode_fspath(output_path, name="output_path"), name="output_path"),
         encode_options_json(opts),
-    )
-    return ExportResult.from_dict(data)
+    ))

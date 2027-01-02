@@ -14,18 +14,13 @@ import numpy as np
 from . import _canvas
 from ._canvas import STRIDE
 
-PAD_VALUE = 114
-_BITS = 11
+PAD_VALUE, _BITS = 114, 11
 _ONE = 1 << _BITS
 
 
 class Letterbox(NamedTuple):
     """How an image of ``orig`` size was fitted into a canvas of ``out`` size. All sizes are ``(width, height)``."""
-
-    orig: Tuple[int, int]
-    resized: Tuple[int, int]
-    out: Tuple[int, int]
-    pad: Tuple[int, int]
+    orig: Tuple[int, int]; resized: Tuple[int, int]; out: Tuple[int, int]; pad: Tuple[int, int]
 
     @classmethod
     def fit(cls, width: int, height: int, target: Tuple[int, int], *, rect: bool = False) -> Letterbox:
@@ -64,15 +59,13 @@ class Letterbox(NamedTuple):
 
     def clip(self, boxes: Any) -> Any:
         """Boxes in canvas pixels, cut at the edges of the image in it."""
-        end = self.offset + np.array(self.orig * 2, np.float32) * self.ratio
-        return np.clip(boxes, self.offset, end)
+        return np.clip(boxes, self.offset, self.offset + np.array(self.orig * 2, np.float32) * self.ratio)
 
     def apply(self, image: Any) -> Any:
         """The canvas with the resized ``image`` in it, both ``(height, width, 3)`` arrays of bytes."""
         (w, h), (left, top), (width, height) = self.resized, self.pad, self.out
         small = resize(image, w, h)
-        if (w, h) == (width, height):
-            return small
+        if (w, h) == (width, height): return small
         canvas = np.full((height, width, 3), PAD_VALUE, np.uint8)
         canvas[top : top + h, left : left + w] = small
         return canvas
@@ -83,9 +76,8 @@ def _taps(dst: int, src: int, extent: float) -> Tuple[Any, Any, Any]:
     """The two source positions of every output position, and the weight of the second."""
     at = np.clip((np.arange(dst) + 0.5) * (extent / dst) - 0.5, 0.0, src - 1)
     first = np.floor(at)
-    weight = np.minimum(np.floor((at - first) * _ONE + 0.5), _ONE).astype(np.uint32)
     low = first.astype(np.intp)
-    return low, np.minimum(low + 1, src - 1), weight
+    return low, np.minimum(low + 1, src - 1), np.minimum(np.floor((at - first) * _ONE + 0.5), _ONE).astype(np.uint32)
 
 
 def _shrink(image: Any, fx: int, fy: int) -> Any:
@@ -96,8 +88,7 @@ def _shrink(image: Any, fx: int, fy: int) -> Any:
     if height % fy == 0 and width % fx == 0:
         total = np.zeros((height // fy, width // fx, 3), kind)
         for y in range(fy):
-            for x in range(fx):
-                total += image[y::fy, x::fx]
+            for x in range(fx): total += image[y::fy, x::fx]
         return ((total + fx * fy // 2) // (fx * fy)).astype(np.uint8)
     rows, columns = np.arange(0, height, fy), np.arange(0, width, fx)
     total = np.add.reduceat(np.add.reduceat(image, rows, axis=0, dtype=kind), columns, axis=1, dtype=kind)
@@ -108,13 +99,11 @@ def _shrink(image: Any, fx: int, fy: int) -> Any:
 def resize(image: Any, width: int, height: int) -> Any:
     """``image`` at another size."""
     src_h, src_w = image.shape[:2]
-    if (src_w, src_h) == (width, height):
-        return image
+    if (src_w, src_h) == (width, height): return image
     fx, fy = max(src_w // width, 1), max(src_h // height, 1)
     if fx > 1 or fy > 1:
         image = _shrink(image, fx, fy)
-        if (src_w, src_h) == (fx * width, fy * height):
-            return image
+        if (src_w, src_h) == (fx * width, fy * height): return image
     x0, x1, wx = _taps(width, image.shape[1], src_w / fx)
     y0, y1, wy = _taps(height, image.shape[0], src_h / fy)
     wx, wy = wx[None, :, None], wy[:, None, None]

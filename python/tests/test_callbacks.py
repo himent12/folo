@@ -307,10 +307,8 @@ class TestLoggers(Packages):
         logger = WandbCallback("shapes", config={"note": "x"}, upload_weights=True, mode="offline")
         wandb.init.assert_not_called()
         feed([logger], started(), step(1), epoch(1), epoch(2, train_loss={"box": None})).finish(outcome(weights=Path("best.folo")))
-        wandb.init.assert_called_once_with(
-            project="shapes", name="exp", mode="offline", config={"model": "folo-n", "epochs": 3, "lr0": 0.01, "note": "x"})
-        self.assertEqual(run.define_metric.call_args_list[-1], mock.call("lr", step_metric="epoch"))
-        self.assertEqual(run.log.call_args_list[0], mock.call({"epoch": 1, **SCALARS, "lr": 0.01}))
+        wandb.init.assert_called_once_with(project="shapes", name="exp", mode="offline", config={"model": "folo-n", "epochs": 3, "lr0": 0.01, "note": "x"})
+        self.assertEqual((run.define_metric.call_args_list[-1], run.log.call_args_list[0]), (mock.call("lr", step_metric="epoch"), mock.call({"epoch": 1, **SCALARS, "lr": 0.01})))
         self.assertNotIn("train/box_loss", run.log.call_args_list[1].args[0])  # Not a number.
         wandb.Artifact.return_value.add_file.assert_called_once_with("best.folo")
         run.finish.assert_called_once_with(exit_code=0)
@@ -320,10 +318,7 @@ class TestLoggers(Packages):
     def test_wandb_uses_a_run_that_is_active(self) -> None:
         wandb, run = self.wandb(active=True)
         feed([WandbCallback()], started(), epoch(1)).finish(outcome())
-        wandb.init.assert_not_called()
-        run.finish.assert_not_called()
-        run.log_artifact.assert_not_called()
-        self.assertEqual((run.config.update.call_count, run.log.call_count), (1, 1))
+        self.assertEqual([f.call_count for f in (wandb.init, run.finish, run.log_artifact, run.config.update, run.log)], [0, 0, 0, 1, 1])
 
     def test_mlflow(self) -> None:
         mlflow = self.mlflow()
@@ -331,13 +326,14 @@ class TestLoggers(Packages):
             feed([MlflowCallback("shapes", tracking_uri="file:x")], started(), step(1, epoch=4), epoch(4)).finish(outcome(status, Path("best.folo")))
             self.assertEqual(mlflow.end_run.call_args, mock.call(want))
         feed([MlflowCallback(name="mine", upload_weights=True, tags={"mlflow.user": "me"})], started()).fail(OSError())
-        self.assertEqual((mlflow.end_run.call_args, mlflow.start_run.call_args), (mock.call("FAILED"), mock.call(run_name="mine", tags={"mlflow.user": "me"})))
-        self.assertEqual((mlflow.set_experiment.call_args, mlflow.set_tracking_uri.call_args), (mock.call("shapes"), mock.call("file:x")))
-        self.assertEqual(mlflow.log_params.call_args, mock.call({"model": "folo-n", "epochs": 3, "lr0": 0.01}))
-        self.assertEqual(mlflow.log_metrics.call_args, mock.call({**SCALARS, "lr": 0.01}, step=4))
+        self.assertEqual(
+            (mlflow.end_run.call_args, mlflow.start_run.call_args, mlflow.set_experiment.call_args, mlflow.set_tracking_uri.call_args,
+             mlflow.log_params.call_args, mlflow.log_metrics.call_args),
+            (mock.call("FAILED"), mock.call(run_name="mine", tags={"mlflow.user": "me"}), mock.call("shapes"), mock.call("file:x"),
+             mock.call({"model": "folo-n", "epochs": 3, "lr0": 0.01}), mock.call({**SCALARS, "lr": 0.01}, step=4)),
+        )
         mlflow.log_artifact.assert_not_called()  # Not asked for, or there are no weights.
-        mlflow.log_params.side_effect = OSError("full")
-        ended = mlflow.end_run.call_count
+        mlflow.log_params.side_effect, ended = OSError("full"), mlflow.end_run.call_count
         with self.assertRaisesRegex(OSError, "full"): feed([MlflowCallback()], started())
         self.assertEqual(mlflow.end_run.call_count, ended + 1)
 
@@ -458,14 +454,12 @@ class TestTaskRuns(Packages):
             feed([Diary()], started(), task_epoch(1, task, None), *(task_epoch(n, task, score) for n, score in ((2, 0.1), (3, 0.3), (4, 0.2))), run=run)
             self.assertEqual(run.best and run.best.epoch, 3, "the boxes of the second epoch are better")
 
-    def test_wandb(self) -> None:
+    def test_loggers_receive_task_scalars(self) -> None:
         for record, scalars in self.each():
             _, run = self.wandb()
             feed([WandbCallback()], started(), record).finish(outcome())
             run.log.assert_called_once_with({"epoch": 1, **scalars})
 
-    def test_mlflow_gets_names_that_it_takes(self) -> None:
-        for record, scalars in self.each():
             mlflow = self.mlflow()
             feed([MlflowCallback()], started(), record).finish(outcome())
             sent = mlflow.log_metrics.call_args.args[0]
@@ -473,15 +467,11 @@ class TestTaskRuns(Packages):
             self.assertIn("metrics/mAP50-95M" if "masks" in record["val"] else "metrics/mAP50-95P", sent)
             for name in sent: self.assertRegex(name, r"^[/\w.\- ]*$")  # The rule of MLflow.
 
-    def test_clearml(self) -> None:
-        for record, scalars in self.each():
             _, task = self.clearml()
             feed([ClearmlCallback()], started(), record).finish(outcome())
             points = [tuple(c.kwargs.values()) for c in task.get_logger().report_scalar.call_args_list]
             self.assertEqual(points, [(*name.split("/"), value, 1) for name, value in scalars.items()])
 
-    def test_csv(self) -> None:
-        for record, scalars in self.each():
             path = self.tmp / "run.csv"
             feed([CsvCallback(path)], started(), record, {**record, "epoch": 2})
             rows = [line.split(",") for line in path.read_text(encoding="utf-8").splitlines()]

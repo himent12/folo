@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import ctypes
-import struct
+import ctypes, struct
 from functools import lru_cache
-from typing import Any, Callable, ClassVar, Iterable, Mapping, Optional, Tuple, Type, TypeVar, Union
+from typing import Any, Callable, ClassVar, Generic, Iterable, Mapping, Optional, Tuple, Type, TypeVar, Union
 
 from ._decode import (
     CLASSIFY_RESULT, DEPTH_RESULT, OBB_RESULT, POSE_RESULT, SEGMENT_RESULT, SEMSEG_RESULT, decode_class_map, decode_classes,
@@ -39,21 +38,27 @@ def inspect_task(weights: PathLike, *, lib: Optional[PathLike] = None) -> str:
 @lru_cache(maxsize=64, typed=True)
 def _encode_task_options(*, detailed_timing: bool, rect: bool = False, agnostic_nms: bool = False, **options: Any) -> Optional[bytes]:
     """The options JSON of a call. A loop repeats its settings on every frame, so they are encoded once."""
-    flags = _enabled_flags(rect=rect, detailed_timing=detailed_timing, agnostic_nms=agnostic_nms)
-    return encode_options_json({**_options(**options), **flags})
+    return encode_options_json({**_options(**options), **_enabled_flags(rect=rect, detailed_timing=detailed_timing, agnostic_nms=agnostic_nms)})
 
 
 def _task_options(**options: Any) -> Optional[bytes]:
     try: return _encode_task_options(**options)
-    except TypeError:  # An unhashable value: encoding it raises the SDK's own error, or the library does.
-        return _encode_task_options.__wrapped__(**options)
+    except TypeError: return _encode_task_options.__wrapped__(**options)  # Unhashable value: encoding raises SDK's own error.
 
 
-class _TaskModel(LoadedModel):
+def _box_options(rect: bool, **options: Any) -> Optional[bytes]:
+    return _build_predict_options(rect=_require_bool(rect, name="rect") or None, **options)
+
+
+class _TaskModel(LoadedModel, Generic[_R]):
     """A model with a head of its own. It takes one image at a time, by default in a square of ``imgsz`` pixels."""
 
     _struct: ClassVar[Type[ctypes.Structure]]
     _layout: ClassVar[struct.Struct]
+
+    def __call__(self, source: Any, **options: Any) -> _R:
+        """Shorthand for :meth:`predict`."""
+        return self.predict(source, **options)  # type: ignore[attr-defined,no-any-return]
 
     def _run(self, source: Any, options: Optional[bytes], bgr: bool, decode: Callable[[Tuple[Any, ...], Owner], _R]) -> _R:
         """Runs the model. ``decode`` gets the fields of the native result and its owner, which frees it at the end."""
@@ -69,14 +74,10 @@ class _TaskModel(LoadedModel):
             return decode(self._layout.unpack_from(self._lib._checked_result(rc, found, "prediction")), owner)
 
 
-class Segmenter(_TaskModel):
+class Segmenter(_TaskModel[SegmentResult]):
     """Loaded instance segmentation model: a detector that also finds the pixels of every object."""
 
     _symbols, _struct, _layout = "segment", CFoloSegmentResult, SEGMENT_RESULT
-
-    def __call__(self, source: Any, **options: Any) -> SegmentResult:
-        """Shorthand for :meth:`predict`."""
-        return self.predict(source, **options)
 
     def predict(
         self, source: Any, *, conf: Optional[float] = None, iou: Optional[float] = None, imgsz: Optional[int] = None,
@@ -93,24 +94,19 @@ class Segmenter(_TaskModel):
         padding that the image does not need: 1280x720 then runs at 640x384 instead of 640x640, which is 40% fewer
         input pixels. Results can change. Neither speed nor accuracy has been compared.
         """
-        options = _build_predict_options(
-            conf=conf, iou=iou, imgsz=imgsz, rect=_require_bool(rect, name="rect") or None, max_det=max_det,
-            nms_kind=nms_kind, multi_label=multi_label, per_class_conf=per_class_conf,
-            conf_inclusive=conf_inclusive, detailed_timing=detailed_timing,
+        options = _box_options(
+            rect, conf=conf, iou=iou, imgsz=imgsz, max_det=max_det, nms_kind=nms_kind, multi_label=multi_label,
+            per_class_conf=per_class_conf, conf_inclusive=conf_inclusive, detailed_timing=detailed_timing,
             mask_threshold=mask_threshold, polygons=_require_bool(polygons, name="polygons"),
         )
         classes = self._info.classes
         return self._run(source, options, bgr, lambda found, _: decode_segments(found, classes, polygons))
 
 
-class PoseEstimator(_TaskModel):
+class PoseEstimator(_TaskModel[PoseResult]):
     """Loaded pose model: a detector that also places keypoints, such as the joints of a person, on every object."""
 
     _symbols, _struct, _layout = "pose", CFoloPoseResult, POSE_RESULT
-
-    def __call__(self, source: Any, **options: Any) -> PoseResult:
-        """Shorthand for :meth:`predict`."""
-        return self.predict(source, **options)
 
     def predict(
         self, source: Any, *, conf: Optional[float] = None, iou: Optional[float] = None, imgsz: Optional[int] = None,
@@ -123,23 +119,18 @@ class PoseEstimator(_TaskModel):
         ``info.kpt_shape`` tells how many keypoints an object has. ``nms_kind`` is ``"standard"`` or ``"diou"``. ``rect=True``
         leaves out the padding that the image does not need, as in :meth:`Segmenter.predict`.
         """
-        options = _build_predict_options(
-            conf=conf, iou=iou, imgsz=imgsz, rect=_require_bool(rect, name="rect") or None, max_det=max_det,
-            nms_kind=nms_kind, multi_label=multi_label, per_class_conf=per_class_conf,
-            conf_inclusive=conf_inclusive, detailed_timing=detailed_timing,
+        options = _box_options(
+            rect, conf=conf, iou=iou, imgsz=imgsz, max_det=max_det, nms_kind=nms_kind, multi_label=multi_label,
+            per_class_conf=per_class_conf, conf_inclusive=conf_inclusive, detailed_timing=detailed_timing,
         )
         classes, shape = self._info.classes, self._info.kpt_shape or (0, 3)
         return self._run(source, options, bgr, lambda found, _: decode_poses(found, classes, shape))
 
 
-class Classifier(_TaskModel):
+class Classifier(_TaskModel[ClassifyResult]):
     """Loaded image classification model: it says what a picture shows as a whole."""
 
     _symbols, _struct, _layout = "classify", CFoloClassifyResult, CLASSIFY_RESULT
-
-    def __call__(self, source: Any, **options: Any) -> ClassifyResult:
-        """Shorthand for :meth:`predict`."""
-        return self.predict(source, **options)
 
     def predict(
         self, source: Any, *, top_k: Optional[int] = None, imgsz: Optional[int] = None, detailed_timing: bool = False,
@@ -154,14 +145,10 @@ class Classifier(_TaskModel):
         return self._run(source, options, bgr, lambda found, _: decode_classes(found, classes))
 
 
-class ObbDetector(_TaskModel):
+class ObbDetector(_TaskModel[ObbResult]):
     """Loaded oriented-box model: a detector whose boxes turn with the objects, such as ships seen from above."""
 
     _symbols, _struct, _layout = "obb", CFoloObbResult, OBB_RESULT
-
-    def __call__(self, source: Any, **options: Any) -> ObbResult:
-        """Shorthand for :meth:`predict`."""
-        return self.predict(source, **options)
 
     def predict(
         self, source: Any, *, conf: Optional[float] = None, iou: Optional[float] = None, imgsz: Optional[int] = None,
@@ -185,14 +172,10 @@ class ObbDetector(_TaskModel):
         return self._run(source, options, bgr, lambda found, _: decode_obb(found, known))
 
 
-class SemanticSegmenter(_TaskModel):
+class SemanticSegmenter(_TaskModel[SemsegResult]):
     """Loaded semantic segmentation model: it gives every pixel a class, such as road, sky or car."""
 
     _symbols, _struct, _layout = "semseg", CFoloSemsegResult, SEMSEG_RESULT
-
-    def __call__(self, source: Any, **options: Any) -> SemsegResult:
-        """Shorthand for :meth:`predict`."""
-        return self.predict(source, **options)
 
     def predict(
         self, source: Any, *, imgsz: Optional[int] = None, rect: bool = False, detailed_timing: bool = False, bgr: bool = False,
@@ -206,14 +189,10 @@ class SemanticSegmenter(_TaskModel):
         return self._run(source, options, bgr, lambda found, owner: decode_class_map(found, classes, owner))
 
 
-class DepthEstimator(_TaskModel):
+class DepthEstimator(_TaskModel[DepthResult]):
     """Loaded depth model: it tells from a single image how far away every pixel is."""
 
     _symbols, _struct, _layout = "depth", CFoloDepthResult, DEPTH_RESULT
-
-    def __call__(self, source: Any, **options: Any) -> DepthResult:
-        """Shorthand for :meth:`predict`."""
-        return self.predict(source, **options)
 
     def predict(
         self, source: Any, *, imgsz: Optional[int] = None, rect: bool = False, detailed_timing: bool = False, bgr: bool = False,
@@ -228,12 +207,9 @@ class DepthEstimator(_TaskModel):
 
 def _wanted_classes(classes: Any) -> Optional[Tuple[Union[int, str], ...]]:
     """Class ids and names as a tuple. A single one stands for itself: a name is not a list of letters."""
-    if classes is None:
-        return None
-    try:
-        wanted = (classes,) if isinstance(classes, (int, str)) else tuple(classes)
-    except TypeError:
-        raise _invalid_config(f"classes must be ids or names of classes, got {type(classes).__name__}") from None
+    if classes is None: return None
+    try: wanted = (classes,) if isinstance(classes, (int, str)) else tuple(classes)
+    except TypeError: raise _invalid_config(f"classes must be ids or names of classes, got {type(classes).__name__}") from None
     for item in wanted:
         if not (_is_strict_int(item) or isinstance(item, str)):
             raise _invalid_config(f"classes must be ids or names of classes, got {type(item).__name__}")

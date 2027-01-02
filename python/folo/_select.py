@@ -16,12 +16,7 @@ MAX_CANDIDATES = 30_000
 
 class Rules(NamedTuple):
     """How boxes are chosen. ``conf`` is one number, or one per class."""
-
-    conf: Any
-    iou: float
-    max_det: int
-    multi_label: bool = False
-    inclusive: bool = False
+    conf: Any; iou: float; max_det: int; multi_label: bool = False; inclusive: bool = False
 
     def passes(self, scores: Any, classes: Any) -> Any:
         """Which scores are over the threshold of their class. Both are 32-bit, as in the native library."""
@@ -32,10 +27,7 @@ class Rules(NamedTuple):
 
 class Detections(NamedTuple):
     """Boxes ``(N, 4)`` in canvas pixels with their scores and class ids, best first."""
-
-    boxes: Any
-    scores: Any
-    classes: Any
+    boxes: Any; scores: Any; classes: Any
 
 
 def _usable(scores: Any) -> Tuple[Any, Any]:
@@ -50,11 +42,9 @@ def _usable(scores: Any) -> Tuple[Any, Any]:
 def _pick(scores: Any, best: Any, rules: Rules) -> Tuple[Any, Any]:
     """The row and class of every candidate, in the order of the rows."""
     count = scores.shape[1]
-    if rules.multi_label:
-        return np.nonzero(rules.passes(scores, np.broadcast_to(np.arange(count), scores.shape)))
+    if rules.multi_label: return np.nonzero(rules.passes(scores, np.broadcast_to(np.arange(count), scores.shape)))
     # Only rows that can pass are searched for their best class.
-    lowest = np.float32(np.min(rules.conf))
-    rows = np.flatnonzero(best >= lowest)
+    rows = np.flatnonzero(best >= np.float32(np.min(rules.conf)))
     classes = scores[rows].argmax(axis=1) if count else rows
     keep = rules.passes(scores[rows, classes], classes)
     return rows[keep], classes[keep]
@@ -65,18 +55,16 @@ def _suppress(boxes: Any, limit: float, most: int) -> Any:
     x1, y1, x2, y2 = boxes.T
     areas = np.maximum(x2 - x1, 0) * np.maximum(y2 - y1, 0)
     kept: List[Any] = []
-    alive = np.arange(len(boxes))
-    threshold, zero = np.float32(limit), np.float32(0)
+    alive, threshold, zero = np.arange(len(boxes)), np.float32(limit), np.float32(0)
     while alive.size and len(kept) < most:
         best, rest = alive[0], alive[1:]
         kept.append(best)
-        width = np.maximum(np.minimum(x2[best], x2[rest]) - np.maximum(x1[best], x1[rest]), zero)
-        height = np.maximum(np.minimum(y2[best], y2[rest]) - np.maximum(y1[best], y1[rest]), zero)
-        both = width * height
+        both = (
+            np.maximum(np.minimum(x2[best], x2[rest]) - np.maximum(x1[best], x1[rest]), zero)
+            * np.maximum(np.minimum(y2[best], y2[rest]) - np.maximum(y1[best], y1[rest]), zero)
+        )
         union = areas[best] + areas[rest] - both
-        # Written without a division, which an empty box would make 0 / 0.
-        with np.errstate(divide="ignore", invalid="ignore"):
-            overlap = np.where(union > 0, both / union, zero)
+        with np.errstate(divide="ignore", invalid="ignore"): overlap = np.where(union > 0, both / union, zero)
         alive = rest[~(overlap > threshold)]
     return np.array(kept, np.intp)
 
@@ -92,10 +80,7 @@ def suppress(boxes: Any, scores: Any, rules: Rules) -> Detections:
     order = np.argsort(-values, kind="stable")
     rows, classes, values = rows[order], classes[order], values[order]
     corners = boxes[rows]
-    keep = [
-        members[_suppress(corners[members], rules.iou, rules.max_det)]
-        for c in np.unique(classes) for members in (np.flatnonzero(classes == c),)
-    ]
+    keep = [members[_suppress(corners[members], rules.iou, rules.max_det)] for c in np.unique(classes) for members in (np.flatnonzero(classes == c),)]
     chosen = np.sort(np.concatenate(keep))[: rules.max_det] if keep else np.empty(0, np.intp)
     return Detections(corners[chosen], values[chosen], classes[chosen])
 
@@ -108,8 +93,7 @@ def take_best(boxes: Any, scores: Any, rules: Rules) -> Detections:
     if rules.multi_label:
         places, classes = np.divmod(np.argsort(-scores[rows].ravel(), kind="stable")[:most], max(1, scores.shape[1]))
         rows = rows[places]
-    else:
-        classes = scores[rows].argmax(axis=1) if scores.shape[1] else rows[:0]
+    else: classes = scores[rows].argmax(axis=1) if scores.shape[1] else rows[:0]
     values = scores[rows[: len(classes)], classes]
     keep = np.flatnonzero(rules.passes(values, classes))
     return Detections(boxes[rows[keep]], values[keep], classes[keep])
@@ -144,8 +128,7 @@ def _anchors(height: int, width: int, strides: Tuple[int, ...]) -> Tuple[Any, An
     return np.concatenate(points), np.concatenate(scales)
 
 
-def _sigmoid(x: Any) -> Any:
-    return 1 / (1 + np.exp(-np.clip(x, -88, 88)))
+def _sigmoid(x: Any) -> Any: return 1 / (1 + np.exp(-np.clip(x, -88, 88)))
 
 
 #: How much the localization score of a model counts in its scores, as in ``crates/folo-vision/src/model/v2/iou.rs``.

@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import ctypes
-import gc
-import struct
+import ctypes, gc, struct
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import time, tzinfo
@@ -22,16 +20,13 @@ class NativeResult(tzinfo):
 
     __slots__ = ("_result", "_free")
 
-    def __init__(self, result: Any, free: Callable[[Any], None]) -> None:
-        self._result, self._free = result, free
+    def __init__(self, result: Any, free: Callable[[Any], None]) -> None: self._result, self._free = result, free
 
     def __del__(self) -> None:
         result, self._result = self._result, None
-        if result:  # It stays NULL when the call fails.
-            self._free(result)
+        if result: self._free(result)  # Stays NULL when the call fails.
 
-    def __reduce__(self) -> Any:
-        raise TypeError("a native result cannot be copied or pickled: it would be freed twice")
+    def __reduce__(self) -> Any: raise TypeError("a native result cannot be copied or pickled: it would be freed twice")
 
 
 #: What :func:`own` returns.
@@ -72,27 +67,19 @@ class NativeValues:
         """For NumPy. Its array refers to this object, and ``True`` makes it read-only for good."""
         return {"version": 3, "typestr": "|u1", "shape": (self._size,), "data": (self._address, True)}
 
-    def __len__(self) -> int:
-        return self._size
-
-    def __bytes__(self) -> bytes:
-        return bytes(_view(self))
-
-    def __reduce__(self) -> Any:
-        return bytes, (bytes(self),)
+    def __len__(self) -> int: return self._size
+    def __bytes__(self) -> bytes: return bytes(_view(self))
+    def __reduce__(self) -> Any: return bytes, (bytes(self),)
 
     def __eq__(self, other: object) -> bool:
-        if not isinstance(other, (bytes, NativeValues)):
-            return NotImplemented
-        if self is other or len(self) != len(other):
-            return self is other
+        if not isinstance(other, (bytes, NativeValues)): return NotImplemented
+        if self is other or len(self) != len(other): return self is other
         mine, others = _view(self), _view(other)
         # In pieces of `bytes`, because a `memoryview` compares one value after the other. That takes longer than to copy them.
         return all(bytes(mine[at : at + _PIECE]) == bytes(others[at : at + _PIECE]) for at in range(0, len(self), _PIECE))
 
     def __hash__(self) -> int:
-        if self._hash is None:
-            self._hash = hash(bytes(self))
+        if self._hash is None: self._hash = hash(bytes(self))
         return self._hash
 
 
@@ -101,8 +88,7 @@ _PIECE = 1 << 16
 
 def _view(data: Union[bytes, NativeValues]) -> memoryview:
     """The memory itself. It must not leave the SDK: the ``obj`` of the view of a native result can be written to."""
-    if isinstance(data, bytes):
-        return memoryview(data)
+    if isinstance(data, bytes): return memoryview(data)
     memory = (ctypes.c_ubyte * data._size).from_address(data._address)
     memory._owner = data  # type: ignore[attr-defined]
     return memoryview(memory).cast("B")
@@ -112,17 +98,13 @@ def _view(data: Union[bytes, NativeValues]) -> memoryview:
 class _PixelMap:
     """The values of an image's pixels, row after row, in the memory that they came in."""
 
-    width: int
-    height: int
-    _data: Union[bytes, NativeValues]
+    width: int; height: int; _data: Union[bytes, NativeValues]
     #: The type of a value for ``memoryview``, and its bytes.
-    _format: ClassVar[str]
-    _size: ClassVar[int]
+    _format: ClassVar[str]; _size: ClassVar[int]
 
     def __init__(self, width: int, height: int, data: Union[bytes, bytearray, memoryview, NativeValues]) -> None:
         width, height = index(width), index(height)
-        if not isinstance(data, NativeValues):
-            data = bytes(data)  # No copy of what is `bytes` already.
+        if not isinstance(data, NativeValues): data = bytes(data)  # No copy of what is `bytes` already.
         if width < 1 or height < 1 or len(data) != width * height * self._size:
             raise ValueError(f"{len(data)} bytes are not the values of {width}x{height} pixels")
         vars(self).update(width=width, height=height, _data=data)
@@ -146,11 +128,9 @@ class _PixelMap:
         """The values as a ``(height, width)`` array. Read-only, and not a copy: take ``.copy()`` to change it. Needs NumPy."""
         numpy = _require_extra("numpy", "NumPy", f"{type(self).__name__}.numpy()")
         data = self._data
-        values = numpy.asarray(data).view(self._format) if isinstance(data, NativeValues) else numpy.frombuffer(data, self._format)
-        return values.reshape(self.shape)
+        return (numpy.asarray(data).view(self._format) if isinstance(data, NativeValues) else numpy.frombuffer(data, self._format)).reshape(self.shape)
 
-    def __repr__(self) -> str:
-        return f"{type(self).__name__}({self.width}x{self.height})"
+    def __repr__(self) -> str: return f"{type(self).__name__}({self.width}x{self.height})"
 
     def _save_png(self, path: PathLike, image: Any) -> str:
         target = Path(path)
@@ -173,9 +153,7 @@ class ClassMap(_PixelMap):
         use :meth:`folo.Results.save`.
         """
         from ._draw import _pillow
-
-        Image, *_ = _pillow("ClassMap.save()")
-        return self._save_png(path, Image.frombytes("L", (self.width, self.height), self._buffer()))
+        return self._save_png(path, _pillow("ClassMap.save()")[0].frombytes("L", (self.width, self.height), self._buffer()))
 
 
 @dataclass(frozen=True, init=False, repr=False)
@@ -183,10 +161,7 @@ class DepthMap(_PixelMap):
     """How far away every pixel is, as ``float32``, in the unit of the model's training data: metres for metric data."""
 
     #: The nearest and the farthest pixel, and the mean of all.
-    min: float
-    max: float
-    mean: float
-    _format, _size = "f", 4
+    min: float; max: float; mean: float; _format, _size = "f", 4
 
     def __init__(
         self, width: int, height: int, data: Union[bytes, bytearray, memoryview, NativeValues], *, min: float, max: float, mean: float,
@@ -194,8 +169,7 @@ class DepthMap(_PixelMap):
         super().__init__(width, height, data)
         vars(self).update(min=min, max=max, mean=mean)
 
-    def __repr__(self) -> str:
-        return f"DepthMap({self.width}x{self.height}, {self.min:.3g} to {self.max:.3g})"
+    def __repr__(self) -> str: return f"DepthMap({self.width}x{self.height}, {self.min:.3g} to {self.max:.3g})"
 
     def save(self, path: PathLike, *, scale: float = 1000.0) -> str:
         """Writes a gray PNG with 16 bits and ``scale`` steps per metre, and returns the path. Needs Pillow.
@@ -209,12 +183,10 @@ class DepthMap(_PixelMap):
         # The numbers of NumPy are `Real` too. All is computed as FOLO's own encoder does it, in 32 bits.
         steps_per_metre = 0.0
         if isinstance(scale, Real) and not isinstance(scale, bool):
-            with suppress(OverflowError):  # A whole number can be too large for a float.
-                steps_per_metre = ctypes.c_float(float(scale)).value
+            with suppress(OverflowError): steps_per_metre = ctypes.c_float(float(scale)).value
         if not 0.0 < steps_per_metre < float("inf"):
             raise ValueError(f"scale must be a number above 0, got {scale!r}")
-        Image, *_ = _pillow("DepthMap.save()")
-        size, zero = (self.width, self.height), [255] + [0] * 255
+        Image, size, zero = _pillow("DepthMap.save()")[0], (self.width, self.height), [255] + [0] * 255
         # As an integer, the bits of a float are above 0 when it is, and in the same order. A minus sign makes them negative. The
         # exponent is above the 23 lowest bits: 255 stands for infinity and NaN.
         depths, bits, unmeasured = Image.frombytes("F", size, self._buffer()), Image.frombytes("I", size, self._buffer()), None
@@ -233,8 +205,7 @@ class DepthMap(_PixelMap):
         steps = depths.point(lambda depth: depth * steps_per_metre).point(lambda step: step + 0.5).convert("I")
         if nearest * steps_per_metre < 1.0:
             steps.paste(1, mask=steps.convert("L").point(zero))
-            if unmeasured is not None:
-                steps.paste(0, mask=unmeasured)
+            if unmeasured is not None: steps.paste(0, mask=unmeasured)
         return self._save_png(path, steps.convert("I;16"))
 
 

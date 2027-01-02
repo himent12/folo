@@ -58,10 +58,8 @@ class Heatmap(Solution):
 
     def reset(self) -> None:
         """Empties the map."""
-        self._size, self._weight = self._given, 1.0
-        self._corners: List[List[float]] = []
-        if self._size is not None:
-            self._start(self._size)
+        self._size, self._weight, self._corners = self._given, 1.0, []
+        if self._size is not None: self._start(self._size)
 
     def _start(self, size: Tuple[int, int]) -> None:
         self._size, (self._columns, self._rows) = size, (-(-side // self._cell) for side in size)
@@ -88,16 +86,13 @@ class Heatmap(Solution):
         """Adds the objects of the next frame."""
         boxes, size = self._select(result, tracked=False), frame_size(result)
         if self._size is None:
-            if size is None:
-                raise _invalid_config("a list of boxes does not say how large the frames are: pass size=(width, height) to Heatmap")
+            if size is None: raise _invalid_config("a list of boxes does not say how large the frames are: pass size=(width, height) to Heatmap")
             self._start(size)
         elif size is not None and size != self._size:
             raise _invalid_config(f"this frame is {size[0]}x{size[1]}, but the map is for {self._size[0]}x{self._size[1]}")
-        # New visits weigh more instead of old ones less, so that a frame does not touch the whole map.
-        self._weight /= self._decay
+        self._weight /= self._decay  # New visits weigh more instead of old ones less, so a frame does not touch the whole map.
         if self._weight > 1e100:
-            self._corners = [[v / self._weight for v in row] for row in self._corners]
-            self._weight = 1.0
+            self._corners, self._weight = [[v / self._weight for v in row] for row in self._corners], 1.0
         for box in boxes:
             corners = box.xyxy
             if self._radius is not None:
@@ -110,8 +105,7 @@ class Heatmap(Solution):
         top, bottom = max(0, math.floor(y1 / self._cell)), min(self._rows, math.ceil(y2 / self._cell))
         if left < right and top < bottom:
             for row, sign in ((self._corners[top], self._weight), (self._corners[bottom], -self._weight)):
-                row[left] += sign
-                row[right] -= sign
+                row[left] += sign; row[right] -= sign
 
     def draw(self, image: Any, *, opacity: float = 0.6, bgr: bool = False) -> Any:
         """A copy of ``image`` under the map, as a ``PIL.Image``. The busiest place is the hottest colour. Needs Pillow.

@@ -17,35 +17,14 @@ an Apple one was built for. docs/RELEASE.md (Python wheels) says how the release
 
 from __future__ import annotations
 
-import argparse
-import base64
-import configparser
-import csv
-import email.parser
-import fnmatch
-import hashlib
-import io
-import json
-import math
-import os
-import re
-import struct
-import subprocess
-import sys
-import tempfile
-import time
-import zipfile
+import argparse, base64, configparser, csv, email.parser, fnmatch, hashlib, io, json, math, os, re, struct, subprocess, sys, tempfile, time, zipfile
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Set, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent
 LIB_DIR, BIN_DIR = "folo/_libs", "folo/_bin"  # python/folo/_ffi.py loads the library from folo/_libs first.
 # Files of the program and library licenses that every binary release carries (release.yml, `package`).
-LICENSES = {
-    "LICENSE-MIT": "LICENSE-MIT",
-    "LICENSE-APACHE": "LICENSE-APACHE",
-    "NOTICE-IJG.md": "crates/folo-bench/NOTICE.md",
-}
+LICENSES = {"LICENSE-MIT": "LICENSE-MIT", "LICENSE-APACHE": "LICENSE-APACHE", "NOTICE-IJG.md": "crates/folo-bench/NOTICE.md"}
 NATIVE_SUFFIXES = {".dll", ".so", ".dylib", ".pyd", ".exe", ".lib", ".pdb"}
 # What a manylinux wheel may expect from the system: glibc, its loader and libgcc.
 SYSTEM_LIBS = re.compile(r"(lib(c|m|dl|rt|pthread|util|resolv|gcc_s)|ld-linux-(x86-64|aarch64))\.so\.\d+")
@@ -142,18 +121,14 @@ class Platform(NamedTuple):
     floor: Optional[Tuple[int, int]]  # the oldest glibc or macOS the tag promises
 
     @property
-    def library(self) -> str:
-        return {"windows": "folo_ffi.dll", "macos": "libfolo_ffi.dylib"}.get(self.system, "libfolo_ffi.so")
-
+    def library(self) -> str: return {"windows": "folo_ffi.dll", "macos": "libfolo_ffi.dylib"}.get(self.system, "libfolo_ffi.so")
     @property
-    def program(self) -> str:
-        return "folo.exe" if self.system == "windows" else "folo"
+    def program(self) -> str: return "folo.exe" if self.system == "windows" else "folo"
 
 
 def parse_platform(tag: str) -> Platform:
     """Reads a wheel platform tag, e.g. `manylinux_2_28_x86_64`, `win_amd64` or `macosx_11_0_arm64`."""
-    if tag == "win_amd64":
-        return Platform(tag, "windows", "x86_64", None)
+    if tag == "win_amd64": return Platform(tag, "windows", "x86_64", None)
     if m := re.fullmatch(r"manylinux_(\d+)_(\d+)_(x86_64|aarch64)", tag):
         return Platform(tag, "linux", "arm64" if m[3] == "aarch64" else m[3], (int(m[1]), int(m[2])))
     if m := re.fullmatch(r"macosx_(\d+)_(\d+)_(arm64|x86_64)", tag):
@@ -166,26 +141,20 @@ def parse_platform(tag: str) -> Platform:
 
 
 class Binary(NamedTuple):
-    system: str
-    arch: str
-    floor: Optional[Tuple[int, ...]]  # the glibc or macOS the binary needs, None when it needs none in particular
-    needed: List[str]  # the shared libraries it links
+    system: str; arch: str; floor: Optional[Tuple[int, ...]]; needed: List[str]
 
 
-def _cstr(data: bytes, at: int) -> str:
-    return data[at:data.index(b"\0", at)].decode("ascii")
+def _cstr(data: bytes, at: int) -> str: return data[at:data.index(b"\0", at)].decode("ascii")
 
 
 def _read_elf(data: bytes) -> Binary:
-    if data[4:6] != b"\x02\x01":
-        raise WheelError("not a 64-bit little-endian ELF file")
+    if data[4:6] != b"\x02\x01": raise WheelError("not a 64-bit little-endian ELF file")
     arch = {0x3E: "x86_64", 0xB7: "arm64"}.get(struct.unpack_from("<H", data, 18)[0], "unknown")
     table, size, count = *struct.unpack_from("<Q", data, 40), *struct.unpack_from("<2H", data, 58)
     # (type, offset, size, link) of every section: .dynamic (6) names the libraries, .gnu.version_r the versions.
     sections = [(struct.unpack_from("<I", data, at + 4)[0], *struct.unpack_from("<2QI", data, at + 24))
                 for at in range(table, table + size * count, size)]
-    if not sections:
-        raise WheelError("an ELF file without section headers: its glibc version cannot be checked")
+    if not sections: raise WheelError("an ELF file without section headers: its glibc version cannot be checked")
     needed: List[str] = []
     versions: Set[Tuple[int, int]] = set()
     for kind, offset, length, link in sections:
@@ -201,10 +170,8 @@ def _read_elf(data: bytes) -> Binary:
                 for _ in range(n_aux):
                     name, step = struct.unpack_from("<2I", data, aux + 8)
                     version = _cstr(data, strings + name)
-                    if m := re.match(r"GLIBC_(\d+)\.(\d+)", version):
-                        versions.add((int(m[1]), int(m[2])))
-                    elif version == "GLIBC_ABI_DT_RELR":  # the loader must know packed relocations
-                        versions.add((2, 36))
+                    if m := re.match(r"GLIBC_(\d+)\.(\d+)", version): versions.add((int(m[1]), int(m[2])))
+                    elif version == "GLIBC_ABI_DT_RELR": versions.add((2, 36))  # packed relocations
                     aux += step
                 if not following: break
                 entry += following
@@ -213,12 +180,10 @@ def _read_elf(data: bytes) -> Binary:
 
 def _read_macho(data: bytes) -> Binary:
     arch = {0x0100000C: "arm64", 0x01000007: "x86_64"}.get(struct.unpack_from("<I", data, 4)[0], "unknown")
-    at, floor = 32, None
-    needed: List[str] = []
+    at, floor, needed = 32, None, []
     for _ in range(struct.unpack_from("<I", data, 16)[0]):
         command, size = struct.unpack_from("<2I", data, at)
-        if size < 8:
-            raise WheelError("a damaged Mach-O file (a load command without a size)")
+        if size < 8: raise WheelError("a damaged Mach-O file (a load command without a size)")
         if command & 0x7FFFFFFF in (0x0C, 0x18, 0x1F, 0x20, 0x23):  # LC_LOAD_DYLIB; weak, re-exported, lazy, upward
             needed.append(_cstr(data, at + struct.unpack_from("<I", data, at + 8)[0]))
         if command == 0x32 and struct.unpack_from("<I", data, at + 8)[0] != 1:
@@ -228,28 +193,21 @@ def _read_macho(data: bytes) -> Binary:
             patch = version & 0xFF
             floor = (version >> 16, version >> 8 & 0xFF, *([patch] if patch else []))
         at += size
-    if floor is None:
-        raise WheelError("a Mach-O file that does not say which macOS it was built for")
+    if floor is None: raise WheelError("a Mach-O file that does not say which macOS it was built for")
     return Binary("macos", arch, floor, needed)
 
 
 def _read_pe(data: bytes) -> Binary:
     pe = struct.unpack_from("<I", data, 0x3C)[0]
-    if data[pe:pe + 4] != b"PE\0\0":
-        raise WheelError("not a Windows program or library")
+    if data[pe:pe + 4] != b"PE\0\0": raise WheelError("not a Windows program or library")
     machine, sections = struct.unpack_from("<2H", data, pe + 4)
     size = struct.unpack_from("<H", data, pe + 20)[0]
     arch = {0x8664: "x86_64", 0xAA64: "arm64"}.get(machine, "unknown")
-    if struct.unpack_from("<H", data, pe + 24)[0] != 0x20B:
-        raise WheelError("not a 64-bit Windows binary")
+    if struct.unpack_from("<H", data, pe + 24)[0] != 0x20B: raise WheelError("not a 64-bit Windows binary")
     # (address, size in the file, offset in the file) of every section, to find addresses in the file.
     table = [struct.unpack_from("<3I", data, pe + 24 + size + 40 * i + 12) for i in range(sections)]
-
-    def offset(address: int) -> int:
-        return next(raw + address - start for start, stored, raw in table if start <= address < start + stored)
-
-    needed: List[str] = []
-    directories = struct.unpack_from("<I", data, pe + 24 + 108)[0]
+    offset = lambda addr: next(raw + addr - start for start, stored, raw in table if start <= addr < start + stored)
+    needed, directories = [], struct.unpack_from("<I", data, pe + 24 + 108)[0]
     # (data directory, size of an entry, where it has the library's name) of the imports and the delay-loaded imports.
     for index, step, field in ((1, 20, 12), (13, 32, 4)):
         if index < directories and (imports := struct.unpack_from("<I", data, pe + 24 + 112 + 8 * index)[0]):
@@ -263,12 +221,9 @@ def _read_pe(data: bytes) -> Binary:
 def read_binary(data: bytes) -> Binary:
     """The platform of an ELF, PE or Mach-O file, read from its headers."""
     try:
-        if data[:4] == b"\x7fELF":
-            return _read_elf(data)
-        if data[:4] == b"\xcf\xfa\xed\xfe":
-            return _read_macho(data)
-        if data[:2] == b"MZ":
-            return _read_pe(data)
+        if data[:4] == b"\x7fELF": return _read_elf(data)
+        if data[:4] == b"\xcf\xfa\xed\xfe": return _read_macho(data)
+        if data[:2] == b"MZ": return _read_pe(data)
     except (struct.error, ValueError, IndexError, StopIteration) as exc:
         raise WheelError(f"a damaged binary ({exc})") from exc
     raise WheelError("not an ELF, PE or 64-bit Mach-O file")
@@ -276,13 +231,10 @@ def read_binary(data: bytes) -> Binary:
 
 def check_binary(name: str, data: bytes, platform: Platform) -> None:
     """Fails when `data` cannot run on every machine that `platform` promises."""
-    try:
-        binary = read_binary(data)
-    except WheelError as exc:
-        raise WheelError(f"{name}: {exc}") from exc
+    try: binary = read_binary(data)
+    except WheelError as exc: raise WheelError(f"{name}: {exc}") from exc
     if (binary.system, binary.arch) != (platform.system, platform.arch):
-        raise WheelError(f"{name} is a {binary.system} {binary.arch} binary, {platform.tag} needs "
-                         f"{platform.system} {platform.arch}")
+        raise WheelError(f"{name} is a {binary.system} {binary.arch} binary, {platform.tag} needs {platform.system} {platform.arch}")
     if binary.floor and platform.floor and binary.floor > platform.floor:
         what = "glibc" if platform.system == "linux" else "macOS"
         raise WheelError(f"{name} needs {what} {'.'.join(map(str, binary.floor))}, newer than the "
@@ -319,8 +271,7 @@ def _requirement(text: str, extra: Optional[str]) -> str:
 
 def metadata(project: Dict[str, Any], readme: str) -> str:
     """The METADATA file (core metadata 2.4) of a `[project]` table."""
-    if project.get("dynamic"):
-        raise WheelError("[project] dynamic fields are not supported")
+    if project.get("dynamic"): raise WheelError("[project] dynamic fields are not supported")
     fields = [("Metadata-Version", "2.4"), ("Name", project["name"]), ("Version", wheel_version(project["version"])),
               ("Summary", project.get("description", ""))]
     for author in project.get("authors", []):
@@ -328,15 +279,13 @@ def metadata(project: Dict[str, Any], readme: str) -> str:
         fields.append(("Author-email", f"{name} <{mail}>" if name else mail) if mail else ("Author", name))
     license = project.get("license", {})
     fields.append(("License-Expression", license) if isinstance(license, str) else ("License", license.get("text", "")))
-    fields += [("License-File", name) for name in LICENSES]
-    fields.append(("Keywords", ",".join(project.get("keywords", []))))
+    fields += [("License-File", name) for name in LICENSES] + [("Keywords", ",".join(project.get("keywords", [])))]
     fields += [("Classifier", c) for c in project.get("classifiers", [])]
     fields += [("Project-URL", f"{label}, {url}") for label, url in project.get("urls", {}).items()]
-    fields.append(("Requires-Python", project.get("requires-python", "")))
+    fields += [("Requires-Python", project.get("requires-python", ""))]
     fields += [("Requires-Dist", _requirement(r, None)) for r in project.get("dependencies", [])]
     for extra, requirements in project.get("optional-dependencies", {}).items():
-        fields.append(("Provides-Extra", extra))
-        fields += [("Requires-Dist", _requirement(r, extra)) for r in requirements]
+        fields += [("Provides-Extra", extra), *(("Requires-Dist", _requirement(r, extra)) for r in requirements)]
     fields.append(("Description-Content-Type", "text/markdown"))
     if bad := [key for key, value in fields if "\n" in value or "\r" in value]:
         raise WheelError(f"line break in {', '.join(bad)}")
@@ -345,10 +294,9 @@ def metadata(project: Dict[str, Any], readme: str) -> str:
 
 def entry_points(project: Dict[str, Any], with_program: bool) -> str:
     """entry_points.txt: the project's own, plus `folo` for the bundled program."""
-    groups = {"console_scripts": dict(project.get("scripts", {})), "gui_scripts": dict(project.get("gui-scripts", {}))}
-    groups.update({name: dict(points) for name, points in project.get("entry-points", {}).items()})
-    if with_program:
-        groups["console_scripts"].setdefault("folo", "folo._bin:main")
+    groups = {"console_scripts": dict(project.get("scripts", {})), "gui_scripts": dict(project.get("gui-scripts", {})),
+              **{name: dict(points) for name, points in project.get("entry-points", {}).items()}}
+    if with_program: groups["console_scripts"].setdefault("folo", "folo._bin:main")
     return "\n".join(f"[{name}]\n" + "".join(f"{key} = {value}\n" for key, value in points.items())
                      for name, points in groups.items() if points)
 
@@ -359,14 +307,11 @@ def entry_points(project: Dict[str, Any], with_program: bool) -> str:
 def package_files(python_dir: Path, include: List[str]) -> Iterator[Tuple[str, bytes]]:
     """The packages under `python_dir`, without caches and without native files a developer left in them."""
     for top in sorted(python_dir.iterdir()):
-        if not (top / "__init__.py").is_file() or not any(fnmatch.fnmatch(top.name, glob) for glob in include):
-            continue
+        if not (top / "__init__.py").is_file() or not any(fnmatch.fnmatch(top.name, glob) for glob in include): continue
         for path in sorted(top.rglob("*")):
             name = path.relative_to(python_dir).as_posix()
             hidden = any(part == "__pycache__" or part.startswith(".") for part in PurePosixPath(name).parts)
-            if hidden or not path.is_file() or path.suffix in NATIVE_SUFFIXES | {".pyc", ".pyo"}:
-                continue
-            if name.startswith((LIB_DIR + "/", BIN_DIR + "/")):
+            if hidden or not path.is_file() or path.suffix in NATIVE_SUFFIXES | {".pyc", ".pyo"} or name.startswith((LIB_DIR + "/", BIN_DIR + "/")):
                 continue
             yield name, path.read_bytes()
 
@@ -377,25 +322,19 @@ def _digest(data: bytes) -> str:
 
 def _timestamp() -> Tuple[int, int, int, int, int, int]:
     """SOURCE_DATE_EPOCH, else the oldest date a zip can hold, so the same inputs give the same wheel."""
-    epoch = max(int(os.environ.get("SOURCE_DATE_EPOCH") or 0), 315532800)
-    return time.gmtime(epoch)[:6]
+    return time.gmtime(max(int(os.environ.get("SOURCE_DATE_EPOCH") or 0), 315532800))[:6]
 
 
 def build_wheel(platform: Platform, library: Path, program: Optional[Path], out_dir: Path, root: Path = ROOT) -> Path:
     """Writes `folo-<version>-py3-none-<platform>.whl` into `out_dir` and returns its path."""
-    try:
-        import tomllib
-    except ImportError as exc:
-        raise WheelError("building a wheel needs Python 3.11 or newer (tomllib)") from exc
+    try: import tomllib
+    except ImportError as exc: raise WheelError("building a wheel needs Python 3.11 or newer (tomllib)") from exc
     pyproject = tomllib.loads((root / "python/pyproject.toml").read_text(encoding="utf-8"))
     project = pyproject["project"]
     include = pyproject.get("tool", {}).get("setuptools", {}).get("packages", {}).get("find", {}).get("include", ["folo*"])
     stem = f"{re.sub(r'[-_.]+', '_', project['name']).lower()}-{wheel_version(project['version'])}"
-    info = f"{stem}.dist-info"
-
-    files = dict(package_files(root / "python", include))
-    if "folo/__init__.py" not in files:
-        raise WheelError(f"no folo package in {root / 'python'}")
+    info, files = f"{stem}.dist-info", dict(package_files(root / "python", include))
+    if "folo/__init__.py" not in files: raise WheelError(f"no folo package in {root / 'python'}")
     native = {f"{LIB_DIR}/{platform.library}": library}
     if program:
         native[f"{BIN_DIR}/{platform.program}"] = program
@@ -411,8 +350,7 @@ def build_wheel(platform: Platform, library: Path, program: Optional[Path], out_
     files[f"{info}/METADATA"] = metadata(project, readme).encode()
     files[f"{info}/WHEEL"] = (f"Wheel-Version: 1.0\nGenerator: folo-build-wheel\nRoot-Is-Purelib: false\n"
                               f"Tag: py3-none-{platform.tag}\n").encode()
-    if points := entry_points(project, program is not None):
-        files[f"{info}/entry_points.txt"] = points.encode()
+    if points := entry_points(project, program is not None): files[f"{info}/entry_points.txt"] = points.encode()
     record = io.StringIO()
     rows = csv.writer(record, lineterminator="\n")
     rows.writerows((name, _digest(data), len(data)) for name, data in files.items())
@@ -420,9 +358,8 @@ def build_wheel(platform: Platform, library: Path, program: Optional[Path], out_
     files[f"{info}/RECORD"] = record.getvalue().encode()
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    wheel = out_dir / f"{stem}-py3-none-{platform.tag}.whl"
+    wheel, date = out_dir / f"{stem}-py3-none-{platform.tag}.whl", _timestamp()
     partial = wheel.with_suffix(".tmp")
-    date = _timestamp()
     try:
         with zipfile.ZipFile(partial, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
             for name, data in files.items():
@@ -444,14 +381,10 @@ def check_command(points: str, files: Dict[str, bytes], program: str) -> bool:
     """Whether the wheel has a `folo` command. Fails when it would not start, or when the program has no command."""
     parser = configparser.ConfigParser(delimiters="=", interpolation=None)
     parser.optionxform = str  # names of commands are case-sensitive
-    try:
-        parser.read_string(points)
-    except configparser.Error as exc:
-        raise WheelError(f"entry_points.txt cannot be read: {exc}") from exc
-    command = parser.get("console_scripts", "folo", fallback=None)
-    if command is None:
-        if program in files:
-            raise WheelError("the wheel holds the folo program but no `folo` command")
+    try: parser.read_string(points)
+    except configparser.Error as exc: raise WheelError(f"entry_points.txt cannot be read: {exc}") from exc
+    if (command := parser.get("console_scripts", "folo", fallback=None)) is None:
+        if program in files: raise WheelError("the wheel holds the folo program but no `folo` command")
         return False
     module = command.partition(":")[0].strip()
     path = module.replace(".", "/")
@@ -464,8 +397,7 @@ def check_command(points: str, files: Dict[str, bytes], program: str) -> bool:
 
 def check_archive(wheel: Path) -> Dict[str, Any]:
     """Checks a wheel's name, metadata, RECORD, layout and binaries without installing it."""
-    m = re.fullmatch(r"(folo)-([0-9a-z.]+)-py3-none-(\w+)\.whl", wheel.name)
-    if not m:
+    if not (m := re.fullmatch(r"(folo)-([0-9a-z.]+)-py3-none-(\w+)\.whl", wheel.name)):
         raise WheelError(f"{wheel.name} is not a folo wheel name")
     platform, info = parse_platform(m[3]), f"{m[1]}-{m[2]}.dist-info"
     try:
@@ -475,8 +407,7 @@ def check_archive(wheel: Path) -> Dict[str, Any]:
             modes = {entry.filename: entry.external_attr >> 16 for entry in archive.infolist()}
     except (OSError, zipfile.BadZipFile) as exc:
         raise WheelError(f"cannot read {wheel}: {exc}") from exc
-    if len(files) != len(names):
-        raise WheelError("the archive holds a file twice")
+    if len(files) != len(names): raise WheelError("the archive holds a file twice")
 
     required = [f"{info}/{name}" for name in ("METADATA", "WHEEL", "RECORD")] + ["folo/__init__.py"]
     library, program = f"{LIB_DIR}/{platform.library}", f"{BIN_DIR}/{platform.program}"
@@ -484,26 +415,20 @@ def check_archive(wheel: Path) -> Dict[str, Any]:
         raise WheelError(f"{wheel.name} has no {', '.join(missing)}")
     rows = [row for row in csv.reader(io.StringIO(files[f"{info}/RECORD"].decode())) if row]
     record = {row[0]: row[1:] for row in rows}
-    if len(record) != len(rows):
-        raise WheelError("RECORD lists a file twice")
-    if odd := set(record) ^ set(files):
-        raise WheelError(f"RECORD and the archive disagree about {', '.join(sorted(odd))}")
+    if len(record) != len(rows): raise WheelError("RECORD lists a file twice")
+    if odd := set(record) ^ set(files): raise WheelError(f"RECORD and the archive disagree about {', '.join(sorted(odd))}")
     for name, data in files.items():
-        if name.startswith("/") or "\\" in name or ".." in name.split("/"):
-            raise WheelError(f"unsafe path {name!r}")
+        if name.startswith("/") or "\\" in name or ".." in name.split("/"): raise WheelError(f"unsafe path {name!r}")
         if record[name] != (["", ""] if name == f"{info}/RECORD" else [_digest(data), str(len(data))]):
             raise WheelError(f"RECORD has another hash or size for {name}")
 
     parse = email.parser.BytesParser().parsebytes
     meta, tags = parse(files[f"{info}/METADATA"]), parse(files[f"{info}/WHEEL"]).get_all("Tag")
-    if (meta["Name"], meta["Version"]) != (m[1], m[2]):
-        raise WheelError(f"METADATA is for {meta['Name']} {meta['Version']}")
-    if tags != [f"py3-none-{platform.tag}"]:
-        raise WheelError(f"WHEEL has the tags {tags}")
+    if (meta["Name"], meta["Version"]) != (m[1], m[2]): raise WheelError(f"METADATA is for {meta['Name']} {meta['Version']}")
+    if tags != [f"py3-none-{platform.tag}"]: raise WheelError(f"WHEEL has the tags {tags}")
     for name in filter(files.__contains__, (library, program)):
         check_binary(name, files[name], platform)
-        if not modes[name] & 0o100:
-            raise WheelError(f"{name} is not executable")
+        if not modes[name] & 0o100: raise WheelError(f"{name} is not executable")
     command = check_command(files.get(f"{info}/entry_points.txt", b"").decode(), files, program)
     return {"wheel": wheel.name, "version": m[2], "platform": platform.tag, "bytes": wheel.stat().st_size,
             "files": len(files), "program": program in files, "command": command}
@@ -519,8 +444,7 @@ def _run(command: List[str], cwd: str, env: Dict[str, str]) -> str:
 
 def compare_boxes(run: str, wanted: List[Dict[str, Any]], found: List[Dict[str, Any]]) -> Tuple[float, float]:
     """The largest difference in a score and in pixels. Fails unless each recorded box is there, and no other one."""
-    if len(found) != len(wanted):
-        raise WheelError(f"{run}: the wheel finds {len(found)} boxes instead of {len(wanted)}")
+    if len(found) != len(wanted): raise WheelError(f"{run}: the wheel finds {len(found)} boxes instead of {len(wanted)}")
     for box in found:  # Before any max() or min(): they can drop a NaN.
         if not all(math.isfinite(box[key]) for key in ("score", "x1", "y1", "x2", "y2")):
             raise WheelError(f"{run}: the wheel finds {box}, with a value that is not finite")
@@ -528,15 +452,12 @@ def compare_boxes(run: str, wanted: List[Dict[str, Any]], found: List[Dict[str, 
         raise WheelError(f"{run}: the wheel's boxes do not start with the highest score")
     far = 0.0, 0.0
     for want in wanted:
-        def pixels(box: Dict[str, Any], want: Dict[str, Any] = want) -> float:
-            return max(abs(box[side] - want[side]) for side in ("x1", "y1", "x2", "y2"))
-        same = [box for box in found if (box["class"], box["name"]) == (want["class"], want["name"])]
-        if not same:
+        pixels = lambda box, want=want: max(abs(box[side] - want[side]) for side in ("x1", "y1", "x2", "y2"))
+        if not (same := [box for box in found if (box["class"], box["name"]) == (want["class"], want["name"])]):
             raise WheelError(f"{run}: the wheel does not find {want}")
         box = min(same, key=pixels)
         score, px = abs(box["score"] - want["score"]), pixels(box)
-        if score > SCORE_LIMIT or px > PIXEL_LIMIT:
-            raise WheelError(f"{run}: the wheel finds {box} instead of {want}")
+        if score > SCORE_LIMIT or px > PIXEL_LIMIT: raise WheelError(f"{run}: the wheel finds {box} instead of {want}")
         far = max(far[0], score), max(far[1], px)
     return far
 
@@ -557,8 +478,7 @@ def check_boxes(python: str, folder: Path, cwd: str, env: Dict[str, str]) -> Dic
     """Predicts with the installed wheel and compares its boxes with the recorded ones."""
     start, runs = time.monotonic(), recorded_boxes(folder)
     found = json.loads(_run([python, "-I", "-c", PREDICT, str(folder)], cwd, env))
-    if len(found) != len(runs):
-        raise WheelError(f"the wheel predicted {len(found)} times instead of {len(runs)}")
+    if len(found) != len(runs): raise WheelError(f"the wheel predicted {len(found)} times instead of {len(runs)}")
     far = [compare_boxes(run["name"], run["boxes"], boxes) for run, boxes in zip(runs, found)]
     return {"boxes": sum(len(boxes) for boxes in found), "score_difference": max(score for score, _ in far),
             "pixel_difference": max(px for _, px in far), "seconds": round(time.monotonic() - start, 2)}
@@ -568,10 +488,8 @@ def check_install(wheel: Path, report: Dict[str, Any], boxes: Optional[Path] = N
     """Installs the wheel into a fresh venv, offline, then imports folo, lists the devices, runs `folo` and predicts."""
     with tempfile.TemporaryDirectory(prefix="folo-wheel-") as tmp:
         # Nothing of this checkout or the user's setup may help the wheel: no FOLO_LIB, target dir or PYTHONPATH.
-        env = {key: value for key, value in os.environ.items()
-               if not key.startswith(("FOLO_", "PYTHON", "PIP_")) and key != "CARGO_TARGET_DIR"}
-        env["FOLO_HOME"] = os.path.join(tmp, "home")
-        venv = os.path.join(tmp, "venv")
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("FOLO_", "PYTHON", "PIP_")) and k != "CARGO_TARGET_DIR"}
+        env["FOLO_HOME"], venv = os.path.join(tmp, "home"), os.path.join(tmp, "venv")
         _run([sys.executable, "-m", "venv", venv], tmp, env)
         scripts = os.path.join(venv, "Scripts" if os.name == "nt" else "bin")
         python = os.path.join(scripts, "python")
@@ -579,8 +497,7 @@ def check_install(wheel: Path, report: Dict[str, Any], boxes: Optional[Path] = N
         smoke = json.loads(_run([python, "-I", "-c", SMOKE], tmp, env))
         if Path(smoke["package"]) not in Path(smoke["lib"]).parents:
             raise WheelError(f"folo loaded {smoke['lib']}, not the library of the wheel")
-        if "cpu" not in smoke["devices"]:
-            raise WheelError(f"folo.devices() lists no CPU: {smoke['devices']}")
+        if "cpu" not in smoke["devices"]: raise WheelError(f"folo.devices() lists no CPU: {smoke['devices']}")
         for what in ("python", "library"):
             if wheel_version(smoke[what]) != report["version"]:
                 raise WheelError(f"the wheel is {report['version']}, its {what} says {smoke[what]}")
@@ -590,10 +507,8 @@ def check_install(wheel: Path, report: Dict[str, Any], boxes: Optional[Path] = N
             if smoke["library"] not in report["folo"].split():
                 raise WheelError(f"`folo --version` says {report['folo']!r}, the library is {smoke['library']}")
         if report["program"]:
-            doctor = json.loads(_run([os.path.join(scripts, "folo"), "doctor", "--json"], tmp, env))
-            report["studio"] = doctor["web_source"] == "embedded"
-        if boxes is not None:
-            report["prediction"] = check_boxes(python, boxes, tmp, env)
+            report["studio"] = json.loads(_run([os.path.join(scripts, "folo"), "doctor", "--json"], tmp, env))["web_source"] == "embedded"
+        if boxes is not None: report["prediction"] = check_boxes(python, boxes, tmp, env)
     return report
 
 
@@ -605,32 +520,22 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--cli", type=Path, metavar="FILE", help="the folo program (default: in --bin-dir)")
     parser.add_argument("--no-cli", action="store_true", help="leave the folo program out")
     parser.add_argument("--out", type=Path, default=Path("dist"), metavar="DIR", help="output folder (default: dist)")
-    parser.add_argument("--verify", nargs="?", const=True, metavar="WHEEL",
-                        help="check the wheel just built, or WHEEL, and install it into a fresh venv")
+    parser.add_argument("--verify", nargs="?", const=True, metavar="WHEEL", help="check the wheel just built, or WHEEL, and install it into a fresh venv")
     parser.add_argument("--no-install", action="store_true", help="--verify: only check the archive, e.g. for another OS")
-    parser.add_argument("--boxes", type=Path, metavar="DIR",
-                        help="--verify: also predict, with what crates/folo-wasm/tests/native_model.mjs wrote to DIR")
+    parser.add_argument("--boxes", type=Path, metavar="DIR", help="--verify: also predict, with what crates/folo-wasm/tests/native_model.mjs wrote to DIR")
     args = parser.parse_args(argv)
     building = args.platform is not None
-    if building == isinstance(args.verify, str):
-        parser.error("pass --platform to build a wheel, or --verify WHEEL to check one")
-    if building and not (args.lib or args.bin_dir):
-        parser.error("--platform needs --bin-dir or --lib")
-    if building and not (args.cli or args.bin_dir or args.no_cli):
-        parser.error("pass --cli, --bin-dir or --no-cli")
-    if args.boxes and (args.no_install or not args.verify):
-        parser.error("--boxes predicts with the installed wheel: pass --verify, without --no-install")
+    if building == isinstance(args.verify, str): parser.error("pass --platform to build a wheel, or --verify WHEEL to check one")
+    if building and not (args.lib or args.bin_dir): parser.error("--platform needs --bin-dir or --lib")
+    if building and not (args.cli or args.bin_dir or args.no_cli): parser.error("pass --cli, --bin-dir or --no-cli")
+    if args.boxes and (args.no_install or not args.verify): parser.error("--boxes predicts with the installed wheel: pass --verify, without --no-install")
     try:
         if building:
             platform = parse_platform(args.platform)
-            library = args.lib or args.bin_dir / platform.library
-            program = None if args.no_cli else args.cli or args.bin_dir / platform.program
-            wheel = build_wheel(platform, library, program, args.out)
-        else:
-            wheel = Path(args.verify)
+            wheel = build_wheel(platform, args.lib or args.bin_dir / platform.library, None if args.no_cli else args.cli or args.bin_dir / platform.program, args.out)
+        else: wheel = Path(args.verify)
         report = check_archive(wheel)
-        if args.verify and not args.no_install:
-            report = check_install(wheel, report, args.boxes and args.boxes.resolve())  # It runs in another folder.
+        if args.verify and not args.no_install: report = check_install(wheel, report, args.boxes and args.boxes.resolve())
     except (WheelError, OSError, subprocess.TimeoutExpired) as exc:
         print(f"build_wheel.py: {exc}", file=sys.stderr)
         return 1

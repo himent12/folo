@@ -170,8 +170,7 @@ class TestAbiAndDevices(unittest.TestCase):
 
 class TestImageNormalization(unittest.TestCase):
     def test_bgr_arrays_are_borrowed_where_rgb_ones_are(self) -> None:
-        if (np := _helpers.optional_import("numpy")) is None:
-            self.skipTest("NumPy not installed")
+        if (np := _helpers.optional_import("numpy")) is None: self.skipTest("NumPy not installed")
         for channels in (3, 4):
             frame = np.arange(3 * 7 * channels, dtype=np.uint8).reshape(3, 7, channels)
             readonly = np.frombuffer(b"!" + frame.tobytes(), dtype=np.uint8, offset=1).reshape(frame.shape)
@@ -184,29 +183,20 @@ class TestImageNormalization(unittest.TestCase):
             for source, borrowed in [*((s, True) for s in in_place), *((s, False) for s in copied)]:
                 with self.subTest(channels=channels, strides=source.strides, writable=source.flags.writeable):
                     height, width, _ = source.shape
-                    want = source[..., [2, 1, 0, 3][:channels]].tobytes()
-                    norm = _memory(source, bgr=True)
-                    self.assertEqual((norm.width, norm.height, norm.channels, norm.to_c_view().channels), (width, height, channels, 0x100 | channels))
-                    self.assertEqual(norm.ptr == source.ctypes.data, borrowed)
-                    self.assertEqual(_in_rgb(norm), want)
-                    self.assertEqual(norm.to_tight_rgb_bytes(), (source[..., 2::-1].tobytes(), width, height))
+                    want, norm = source[..., [2, 1, 0, 3][:channels]].tobytes(), _memory(source, bgr=True)
+                    self.assertEqual((norm.width, norm.height, norm.channels, norm.to_c_view().channels, norm.ptr == source.ctypes.data), (width, height, channels, 0x100 | channels, borrowed))
+                    self.assertEqual((_in_rgb(norm), norm.to_tight_rgb_bytes()), (want, (source[..., 2::-1].tobytes(), width, height)))
                     rgb = _memory(source)
                     self.assertEqual((rgb.ptr == norm.ptr, rgb.to_c_view().channels, _in_rgb(rgb)), (borrowed, channels, source.tobytes()))
-                    for bgr in (False, True):
-                        own = normalize_source(source, bgr=bgr, borrow=False)
-                        kept.append((own, want if bgr else source.tobytes()))
+                    for bgr in (False, True): kept.append((normalize_source(source, bgr=bgr, borrow=False), want if bgr else source.tobytes()))
 
             # A capture loop reads the next frame into the same array while its earlier frames wait in a batch.
             frame.fill(0)
-            for norm, want in kept:
-                self.assertEqual(_in_rgb(norm), want)
+            for norm, want in kept: self.assertEqual(_in_rgb(norm), want)
 
     def test_views_of_three_colors_are_borrowed_with_their_order(self) -> None:
-        if (np := _helpers.optional_import("numpy")) is None:
-            self.skipTest("NumPy not installed")
-        def parts() -> tuple[Any, Any]:
-            return np.arange(63, dtype=np.uint8).reshape(3, 7, 3), np.arange(84, dtype=np.uint8).reshape(3, 7, 4)
-        three, four = parts()
+        if (np := _helpers.optional_import("numpy")) is None: self.skipTest("NumPy not installed")
+        three, four = np.arange(63, dtype=np.uint8).reshape(3, 7, 3), np.arange(84, dtype=np.uint8).reshape(3, 7, 4)
         readonly = np.frombuffer(b"!" + four.tobytes(), dtype=np.uint8, offset=1).reshape(four.shape)
         # Each view with the address of its first pixel in memory, its bytes per pixel and whether it turns the colors around.
         for view, start, size, turned in (
@@ -221,8 +211,7 @@ class TestImageNormalization(unittest.TestCase):
                     norm = _memory(view, bgr=bgr)
                     self.assertEqual((norm.ptr, norm.channels, norm.bgr), (start.ctypes.data, size, bgr != turned))
                     want = view[..., ::-1].tobytes() if bgr else view.tobytes()
-                    self.assertEqual(norm.to_tight_rgb_bytes(), (want, view.shape[1], view.shape[0]))
-                    self.assertEqual(bytes(v for i, v in enumerate(_in_rgb(norm)) if i % size < 3), want)
+                    self.assertEqual((norm.to_tight_rgb_bytes(), bytes(v for i, v in enumerate(_in_rgb(norm)) if i % size < 3)), ((want, view.shape[1], view.shape[0]), want))
 
         # A fourth byte after the last pixel that is not known to be memory is never read, and masked arrays fill what is masked.
         alone = np.lib.stride_tricks.as_strided(four, (3, 7, 3), (28, 4, 1))
@@ -241,8 +230,7 @@ class TestImageNormalization(unittest.TestCase):
             self.assertEqual(norm.to_tight_rgb_bytes()[0], want)
 
     def test_an_array_type_cannot_claim_bytes_that_it_does_not_have(self) -> None:
-        if (np := _helpers.optional_import("numpy")) is None:
-            self.skipTest("NumPy not installed")
+        if (np := _helpers.optional_import("numpy")) is None: self.skipTest("NumPy not installed")
         memory = np.arange(200, dtype=np.uint8)
         start, later = memory.ctypes.data, memory[100:]
 
@@ -250,12 +238,9 @@ class TestImageNormalization(unittest.TestCase):
             def __init__(self, strides: Any, address: int, base: Any = None) -> None:
                 self.base = base
                 self.__array_interface__ = {"shape": (3, 7, 3), "typestr": "|u1", "strides": strides, "data": (address, False), "version": 3}
+            def tobytes(self) -> bytes: return bytes(63)
 
-            def tobytes(self) -> bytes:
-                return bytes(63)
-
-        class Derived(np.ndarray):
-            base = memory
+        class Derived(np.ndarray): base = memory
 
         # The last pixel of each ends at byte 83. ``base`` starts after it, or holds the next byte but is not known to stay.
         derived = Derived((3, 7, 3), np.uint8, memory[:83].data, 0, (28, 4, 1))

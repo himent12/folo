@@ -1,19 +1,6 @@
 """The wheel packager on synthetic binaries: no Rust build, no network and no installed package needed."""
 
-import base64
-import contextlib
-import email.parser
-import hashlib
-import io
-import itertools
-import json
-import os
-import struct
-import subprocess
-import sys
-import tempfile
-import unittest
-import zipfile
+import base64, contextlib, email.parser, hashlib, io, itertools, json, os, struct, subprocess, sys, tempfile, unittest, zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -193,23 +180,26 @@ class PlatformTest(WheelTest):
             bw.check_binary("x", data, bw.parse_platform(tag))
 
     def test_a_tag_must_not_promise_more_than_the_binary_keeps(self):
-        self.refused(LINUX, elf(("GLIBC_2.4", "GLIBC_2.35", "GLIBC_2.9")), r"needs glibc 2\.35, newer than the 2\.28")
         bw.check_binary("x", elf(("GLIBC_2.4", "GLIBC_2.35")), bw.parse_platform("manylinux_2_35_x86_64"))
-        self.refused(LINUX, elf(needed=("libc.so.6", "libssl.so.3")), r"links libssl\.so\.3")
-        self.refused(LINUX, elf(("GLIBC_2.4", "GLIBC_2.17", "GLIBC_ABI_DT_RELR")), r"needs glibc 2\.36")
-        self.refused(WINDOWS, pe(needed=("KERNEL32.dll", "VCRUNTIME140.dll")), r"links VCRUNTIME140\.dll.*crt-static")
         bw.check_binary("x", pe(needed=("dwrite.dll", "imm32.dll", "uiautomationcore.dll")), bw.parse_platform(WINDOWS))
-        self.refused(WINDOWS, pe(needed=("libstdc++-6.dll", "ucrtbased.dll")), r"libstdc\+\+-6\.dll, ucrtbased\.dll.*have$")
-        self.refused(MACOS, macho((14, 2, 0)), r"needs macOS 14\.2, newer than the 11\.0")
-        self.refused(MACOS, macho((12, 0, 0), legacy=True), r"needs macOS 12\.0")
-        self.refused(MACOS, macho((11, 0, 1)), r"needs macOS 11\.0\.1, newer than the 11\.0")
-        self.refused(MACOS, macho(system=2), "another Apple system")
+        for tag, data, reason in (
+            (LINUX, elf(("GLIBC_2.4", "GLIBC_2.35", "GLIBC_2.9")), r"needs glibc 2\.35, newer than the 2\.28"),
+            (LINUX, elf(needed=("libc.so.6", "libssl.so.3")), r"links libssl\.so\.3"),
+            (LINUX, elf(("GLIBC_2.4", "GLIBC_2.17", "GLIBC_ABI_DT_RELR")), r"needs glibc 2\.36"),
+            (WINDOWS, pe(needed=("KERNEL32.dll", "VCRUNTIME140.dll")), r"links VCRUNTIME140\.dll.*crt-static"),
+            (WINDOWS, pe(needed=("libstdc++-6.dll", "ucrtbased.dll")), r"libstdc\+\+-6\.dll, ucrtbased\.dll.*have$"),
+            (MACOS, macho((14, 2, 0)), r"needs macOS 14\.2, newer than the 11\.0"),
+            (MACOS, macho((12, 0, 0), legacy=True), r"needs macOS 12\.0"),
+            (MACOS, macho((11, 0, 1)), r"needs macOS 11\.0\.1, newer than the 11\.0"),
+            (MACOS, macho(system=2), "another Apple system"),
+            (LINUX, elf(machine=0xB7), "is a linux arm64 binary"),
+            (WINDOWS, pe(0xAA64), "is a windows arm64 binary"),
+            (WINDOWS, elf(), "is a linux x86_64 binary"),
+        ):
+            self.refused(tag, data, reason)
         for lib in ("/opt/homebrew/lib/libzstd.1.dylib", "/usr/local/lib/libz.dylib", "@rpath/libx.dylib"):
             for needed in ((lib, "/usr/lib/libSystem.B.dylib"), ("/usr/lib/libSystem.B.dylib", lib)):  # also linked weakly
                 self.refused(MACOS, macho(needed=needed), f"links {lib}, which a clean machine may not have")
-        self.refused(LINUX, elf(machine=0xB7), "is a linux arm64 binary")
-        self.refused(WINDOWS, pe(0xAA64), "is a windows arm64 binary")
-        self.refused(WINDOWS, elf(), "is a linux x86_64 binary")
 
     def test_damaged_and_unknown_files_are_refused(self):
         for data in (b"", b"#!/bin/sh\n", b"MZ", elf()[:70], macho()[:40], pe()[:-60]):

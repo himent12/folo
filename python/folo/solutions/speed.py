@@ -14,13 +14,9 @@ _UNITS = {"km/h": 3.6, "mph": 3600 / 1609.344, "m/s": 1.0}
 
 class _Motion:
     """What is known about one track: its recent places, when it met each line, and its last speed in metres per second."""
-
     __slots__ = ("met", "path", "speed")
-
     def __init__(self) -> None:
-        self.path: Deque[Tuple[float, Point]] = deque()
-        self.met: Dict[int, float] = {}
-        self.speed: Optional[float] = None
+        self.path: Deque[Tuple[float, Point]] = deque(); self.met: Dict[int, float] = {}; self.speed: Optional[float] = None
 
 
 class SpeedEstimator(Solution):
@@ -72,14 +68,11 @@ class SpeedEstimator(Solution):
         """The last speed of every track that is remembered, by track id."""
         return {key: self._in_unit(motion.speed) for key, motion in self._tracks.items() if motion.speed is not None}
 
-    def _in_unit(self, speed: float) -> float:
-        return speed * _UNITS[self.unit]
+    def _in_unit(self, speed: float) -> float: return speed * _UNITS[self.unit]
 
     def reset(self) -> None:
         """Forgets every object, and starts the clock again."""
-        self._clock.reset()
-        self._tracks.reset()
-        self._shown = {}
+        self._clock.reset(); self._tracks.reset(); self._shown = {}
 
     def update(self, result: Source, *, timestamp: Optional[float] = None) -> Dict[int, float]:
         """Takes the tracked objects of the next frame, and returns the speed of those whose speed is known, by track id.
@@ -88,20 +81,16 @@ class SpeedEstimator(Solution):
         of the frame in seconds, for a camera whose frames do not come at a steady rate.
         """
         boxes, now = self._select(result, tracked=True), self._clock.tick(timestamp)
-        if now is None:
-            raise no_time("SpeedEstimator")
+        if now is None: raise no_time("SpeedEstimator")
         self._tracks.next_frame()
         self._shown, speeds = {}, {}
         for box in boxes:
             assert box.track_id is not None
             motion, point = self._tracks.get(box.track_id), self._where(box)
-            if self._scale is not None:
-                self._follow(motion, now, point, self._scale)
-            else:
-                self._time_lines(motion, now, point)
+            if self._scale is not None: self._follow(motion, now, point, self._scale)
+            else: self._time_lines(motion, now, point)
             self._shown[box.track_id] = point
-            if motion.speed is not None:
-                speeds[box.track_id] = self._in_unit(motion.speed)
+            if motion.speed is not None: speeds[box.track_id] = self._in_unit(motion.speed)
         return speeds
 
     def _follow(self, motion: _Motion, now: float, point: Point, scale: float) -> None:

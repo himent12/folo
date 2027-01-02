@@ -2,11 +2,7 @@
 
 from __future__ import annotations
 
-import ctypes
-import json
-import math
-import os
-import struct
+import ctypes, json, math, os, struct
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -39,23 +35,17 @@ class Boxes(Sequence[DetectionBox]):
         #: Whether the boxes were tracked, which also holds for a tracked frame without any.
         self.is_track = is_track if is_track is not None else bool(items) and all(box.track_id is not None for box in items)
 
-    def __len__(self) -> int:
-        return len(self._items)
-
-    def __iter__(self) -> Iterator[DetectionBox]:
-        return iter(self._items)
+    def __len__(self) -> int: return len(self._items)
+    def __iter__(self) -> Iterator[DetectionBox]: return iter(self._items)
 
     @overload
     def __getitem__(self, index: int) -> DetectionBox: ...
     @overload
     def __getitem__(self, index: slice) -> Boxes: ...
     def __getitem__(self, index: Union[int, slice]) -> Union[DetectionBox, Boxes]:
-        if isinstance(index, slice):
-            return Boxes(self._items[index], self._shape, self.names, is_track=self.is_track)
-        return self._items[index]
+        return Boxes(self._items[index], self._shape, self.names, is_track=self.is_track) if isinstance(index, slice) else self._items[index]
 
-    def __repr__(self) -> str:
-        return f"Boxes({len(self)} boxes, orig_shape={self._shape})"
+    def __repr__(self) -> str: return f"Boxes({len(self)} boxes, orig_shape={self._shape})"
 
     @property
     def xyxy(self) -> List[Tuple[float, float, float, float]]:
@@ -94,16 +84,12 @@ class Boxes(Sequence[DetectionBox]):
     @property
     def id(self) -> Optional[List[int]]:
         """Track ids, empty without boxes, or ``None`` when the boxes were not tracked."""
-        if not self.is_track:
-            return None
-        return [box.track_id for box in self._items if box.track_id is not None]
+        return [box.track_id for box in self._items if box.track_id is not None] if self.is_track else None
 
     @property
     def data(self) -> List[Row]:
         """Rows ``(x1, y1, x2, y2, conf, cls)``, or ``(x1, y1, x2, y2, id, conf, cls)`` for tracked boxes."""
-        ids = self.id
-        if ids is None:
-            return [(*box.xyxy, box.conf, float(box.class_id)) for box in self._items]
+        if (ids := self.id) is None: return [(*box.xyxy, box.conf, float(box.class_id)) for box in self._items]
         return [(*box.xyxy, float(i), box.conf, float(box.class_id)) for box, i in zip(self._items, ids)]
 
     def numpy(self) -> Any:
@@ -115,17 +101,14 @@ class Boxes(Sequence[DetectionBox]):
 @dataclass(frozen=True)
 class Probs:
     """Class probabilities of an image, for classification models."""
-
     data: Tuple[float, ...]
 
-    def _top(self, count: int) -> List[int]:
-        return sorted(range(len(self.data)), key=lambda i: (-self.data[i], i))[:count]
+    def _top(self, count: int) -> List[int]: return sorted(range(len(self.data)), key=lambda i: (-self.data[i], i))[:count]
 
     @property
     def top1(self) -> int:
         """The most likely class id."""
-        if not self.data:
-            raise ValueError("there are no class probabilities")
+        if not self.data: raise ValueError("there are no class probabilities")
         return self._top(1)[0]
 
     @property
@@ -154,62 +137,47 @@ class ObbBoxes:
 
     The width lies along the angle, which turns clockwise on the screen.
     """
-
-    xywhr: Tuple[Tuple[float, float, float, float, float], ...]
-    conf: Tuple[float, ...]
-    cls: Tuple[int, ...]
+    xywhr: Tuple[Tuple[float, float, float, float, float], ...]; conf: Tuple[float, ...]; cls: Tuple[int, ...]
     #: Track ids, or ``None`` when the boxes were not tracked.
     id: Optional[Tuple[int, ...]] = None
     #: The image's ``(height, width)``, when it is known.
     orig_shape: Optional[Tuple[int, int]] = None
 
-    def __post_init__(self) -> None:
-        _same_length("ObbBoxes", len(self.xywhr), conf=self.conf, cls=self.cls, id=self.id)
+    def __post_init__(self) -> None: _same_length("ObbBoxes", len(self.xywhr), conf=self.conf, cls=self.cls, id=self.id)
 
     @classmethod
     def _of(cls, result: ObbResult, rows: Sequence[Optional[int]], boxes: Boxes) -> ObbBoxes:
         """The rotated boxes of the detections ``rows``, with the scores and ids of ``boxes``. NaN where none is known."""
         found = tuple(result.boxes[row].xywhr if row is not None else (math.nan,) * 5 for row in rows)
-        ids = boxes.id
-        return cls(found, tuple(boxes.conf), tuple(boxes.cls), None if ids is None else tuple(ids), (result.height, result.width))
+        return cls(found, tuple(boxes.conf), tuple(boxes.cls), None if boxes.id is None else tuple(boxes.id), (result.height, result.width))
 
-    def __len__(self) -> int:
-        return len(self.xywhr)
+    def __len__(self) -> int: return len(self.xywhr)
 
     @property
     def xyxyxyxy(self) -> List[Tuple[Point, Point, Point, Point]]:
         """The four corners of each box, going around it."""
-        cos, sin = math.cos, math.sin
-        corners = []
+        cos, sin, corners = math.cos, math.sin, []
         for cx, cy, w, h, angle in self.xywhr:
             (ux, uy), (vx, vy) = (w / 2 * cos(angle), w / 2 * sin(angle)), (-h / 2 * sin(angle), h / 2 * cos(angle))
-            corners.append((
-                (cx + ux + vx, cy + uy + vy), (cx + ux - vx, cy + uy - vy),
-                (cx - ux - vx, cy - uy - vy), (cx - ux + vx, cy - uy + vy),
-            ))
+            corners.append(((cx + ux + vx, cy + uy + vy), (cx + ux - vx, cy + uy - vy), (cx - ux - vx, cy - uy - vy), (cx - ux + vx, cy - uy + vy)))
         return corners
 
     @property
     def xyxyxyxyn(self) -> List[Tuple[Point, ...]]:
         """The corners as fractions of the image's width and height."""
-        if self.orig_shape is None:
-            raise ValueError("these boxes have no orig_shape, so there is nothing to divide by")
+        if self.orig_shape is None: raise ValueError("these boxes have no orig_shape, so there is nothing to divide by")
         height, width = self.orig_shape
         return [tuple((x / width, y / height) for x, y in corners) for corners in self.xyxyxyxy]
 
     @property
     def xyxy(self) -> List[Tuple[float, float, float, float]]:
         """The upright box around each rotated one."""
-        return [
-            (min(x for x, _ in c), min(y for _, y in c), max(x for x, _ in c), max(y for _, y in c))
-            for c in self.xyxyxyxy
-        ]
+        return [(min(x for x, _ in c), min(y for _, y in c), max(x for x, _ in c), max(y for _, y in c)) for c in self.xyxyxyxy]
 
     @property
     def data(self) -> List[Row]:
         """Rows ``(cx, cy, w, h, radians, conf, cls)``, or ``(cx, cy, w, h, radians, id, conf, cls)`` for tracked boxes."""
-        if self.id is None:
-            return [(*box, conf, float(cls)) for box, conf, cls in zip(self.xywhr, self.conf, self.cls)]
+        if self.id is None: return [(*box, conf, float(cls)) for box, conf, cls in zip(self.xywhr, self.conf, self.cls)]
         return [(*box, float(i), conf, float(cls)) for box, i, conf, cls in zip(self.xywhr, self.id, self.conf, self.cls)]
 
     def numpy(self) -> Any:
@@ -256,23 +224,14 @@ class Masks:
             state["xy"] = tuple(parts[0] if parts else () for parts in state["polygons"])
             return state[name]
 
-    def __len__(self) -> int:
-        # Those of a result have their pixels, also when there are none: asking for `xy` would read the outlines.
-        return len(self.data if "_found" in self.__dict__ else self.data or self.xy)
-
-    def __repr__(self) -> str:
-        return f"Masks({len(self)} masks, orig_shape={self.orig_shape})"
-
+    def __len__(self) -> int: return len(self.data if "_found" in self.__dict__ else self.data or self.xy)
+    def __repr__(self) -> str: return f"Masks({len(self)} masks, orig_shape={self.orig_shape})"
     def _key(self) -> Tuple[Any, ...]:
-        try: outlines = self.xy, self.polygons
+        try: outlines: Any = (self.xy, self.polygons)
         except ValueError: outlines = None  # Not asked for.
         return self.orig_shape, self.data, outlines
-
-    def __eq__(self, other: object) -> bool:
-        return self._key() == other._key() if isinstance(other, Masks) else NotImplemented
-
-    def __hash__(self) -> int:
-        return hash(self._key())
+    def __eq__(self, other: object) -> bool: return self._key() == other._key() if isinstance(other, Masks) else NotImplemented
+    def __hash__(self) -> int: return hash(self._key())
 
     @property
     def xyn(self) -> List[Outline]:
@@ -285,30 +244,23 @@ class Masks:
 
         This takes one byte per object and pixel of the image. The windows in :attr:`data` are much smaller.
         """
-        if not self.data and len(self):
-            raise ValueError("these masks have outlines only, not pixels")
+        if not self.data and len(self): raise ValueError("these masks have outlines only, not pixels")
         full = _require_extra("numpy", "NumPy", "Masks.numpy()").zeros((len(self), *self.orig_shape), dtype=bool)
-        for image, mask in zip(full, self.data):
-            image[mask.y : mask.y + mask.height, mask.x : mask.x + mask.width] = mask.numpy()
+        for image, mask in zip(full, self.data): image[mask.y : mask.y + mask.height, mask.x : mask.x + mask.width] = mask.numpy()
         return full
 
 
 @dataclass(frozen=True)
 class Keypoints:
     """The keypoints of each object in image pixels, for pose models. ``conf`` is ``None`` without visibility scores."""
+    xy: Tuple[Tuple[Point, ...], ...]; orig_shape: Tuple[int, int]; conf: Optional[Tuple[Tuple[float, ...], ...]] = None
 
-    xy: Tuple[Tuple[Point, ...], ...]
-    orig_shape: Tuple[int, int]
-    conf: Optional[Tuple[Tuple[float, ...], ...]] = None
-
-    def __post_init__(self) -> None:
-        _same_length("Keypoints", len(self.xy), conf=self.conf)
+    def __post_init__(self) -> None: _same_length("Keypoints", len(self.xy), conf=self.conf)
 
     @classmethod
     def _of(cls, result: PoseResult, rows: Sequence[Optional[int]]) -> Keypoints:
         """The keypoints of the detections ``rows``."""
         count, has_conf = result.kpt_shape[0], result.kpt_shape[1] == 3
-        # What no detection explains has no keypoints. Their probability says so, if they have one.
         missing = ((0.0, 0.0, 0.0),) * count if has_conf else ()
         found = [result.keypoints[row] if row is not None else missing for row in rows]
         keypoints = cls(
@@ -318,8 +270,7 @@ class Keypoints:
         keypoints.__dict__["_per_object"] = count
         return keypoints
 
-    def __len__(self) -> int:
-        return len(self.xy)
+    def __len__(self) -> int: return len(self.xy)
 
     @property
     def xyn(self) -> List[Tuple[Point, ...]]:
@@ -330,8 +281,7 @@ class Keypoints:
     @property
     def data(self) -> List[List[Row]]:
         """Rows ``(x, y, conf)`` of each object, or ``(x, y)`` without visibility scores."""
-        if self.conf is None:
-            return [[(x, y) for x, y in points] for points in self.xy]
+        if self.conf is None: return [[(x, y) for x, y in points] for points in self.xy]
         return [[(x, y, c) for (x, y), c in zip(points, conf)] for points, conf in zip(self.xy, self.conf)]
 
     def numpy(self) -> Any:
@@ -442,28 +392,24 @@ class Results:
         self.boxes = Boxes(boxes, self.orig_shape, names, is_track=tracks is not None)
         if isinstance(prediction, (SegmentResult, PoseResult, ObbResult)):
             rows = _detections_of(tracks, prediction.boxes) if tracks is not None else range(len(boxes))
-            if masks is None and isinstance(prediction, SegmentResult):
-                masks = Masks._of(prediction, rows)
-            elif keypoints is None and isinstance(prediction, PoseResult):
-                keypoints = Keypoints._of(prediction, rows)
-            elif obb is None and isinstance(prediction, ObbResult):
-                obb = ObbBoxes._of(prediction, rows, self.boxes)
-        if probs is None and isinstance(prediction, ClassifyResult):
-            probs = Probs(prediction.probs)
+            if masks is None and isinstance(prediction, SegmentResult): masks = Masks._of(prediction, rows)
+            elif keypoints is None and isinstance(prediction, PoseResult): keypoints = Keypoints._of(prediction, rows)
+            elif obb is None and isinstance(prediction, ObbResult): obb = ObbBoxes._of(prediction, rows, self.boxes)
+        if probs is None and isinstance(prediction, ClassifyResult): probs = Probs(prediction.probs)
         #: The probability of every class, or ``None`` when the model does not classify the whole image.
         self.probs = probs
         #: The rotated box of each of :attr:`boxes`, in the same order, or ``None`` when the model has none.
         self.obb = obb
+        #: The mask of each of :attr:`boxes`, in the same order, or ``None`` when the model has no masks.
+        self.masks = masks
+        #: The keypoints of each of :attr:`boxes`, in the same order, or ``None`` when the model has none.
+        self.keypoints = keypoints
         self._top = prediction.top if isinstance(prediction, ClassifyResult) else None
         #: The class of every pixel, or ``None`` when the model is not for semantic segmentation.
         self.class_map: Optional[ClassMap] = prediction.class_map if isinstance(prediction, SemsegResult) else None
         #: How far away every pixel is, or ``None`` when the model does not say.
         self.depth: Optional[DepthMap] = prediction.depth if isinstance(prediction, DepthResult) else None
         self._shares: Tuple[ClassShare, ...] = prediction.shares if isinstance(prediction, SemsegResult) else ()
-        #: The mask of each of :attr:`boxes`, in the same order, or ``None`` when the model has no masks.
-        self.masks = masks
-        #: The keypoints of each of :attr:`boxes`, in the same order, or ``None`` when the model has none.
-        self.keypoints = keypoints
         #: The score from which on ``prediction`` has the detections that were offered to the tracker. None when it only has
         #: those that the tracker follows.
         self._offered: Optional[float] = 0.0
@@ -479,27 +425,16 @@ class Results:
         t = self.prediction.timing
         return {"preprocess": t.preprocess_ms, "inference": t.inference_ms, "postprocess": t.postprocess_ms}
 
-    def __len__(self) -> int:
-        return len(self.boxes)
-
-    def __bool__(self) -> bool:
-        return True  # An image without objects is still a result: `if results:` must not depend on the picture.
+    def __len__(self) -> int: return len(self.boxes)
+    def __bool__(self) -> bool: return True  # An image without objects is still a result: `if results:` must not depend on the picture.
 
     def _not_a_list(self) -> NoReturn:
-        raise TypeError(
-            "one image gives one Results, not a list. Use results.boxes for its boxes, or pass a list of images to get a "
-            "list of Results"
-        )
+        raise TypeError("one image gives one Results, not a list. Use results.boxes for its boxes, or pass a list of images to get a list of Results")
 
     # Without these, Python would fall back to len() and __getitem__ and report something less helpful.
-    def __getitem__(self, index: Any) -> NoReturn:
-        self._not_a_list()
-
-    def __iter__(self) -> Iterator[Any]:
-        self._not_a_list()
-
-    def __repr__(self) -> str:
-        return f"Results({self.verbose()!r}, path={self.path!r}, orig_shape={self.orig_shape})"
+    def __getitem__(self, index: Any) -> NoReturn: self._not_a_list()
+    def __iter__(self) -> Iterator[Any]: self._not_a_list()
+    def __repr__(self) -> str: return f"Results({self.verbose()!r}, path={self.path!r}, orig_shape={self.orig_shape})"
 
     def verbose(self) -> str:
         """One line for a log, such as ``2 person, 1 dog, 14.2 ms``.
@@ -540,17 +475,10 @@ class Results:
         if self._top is not None:
             return [{"name": one.class_name, "class": one.class_id, "confidence": round(one.conf, decimals)} for one in self._top]
         if self.class_map is not None:
-            return [
-                {"name": one.class_name, "class": one.class_id, "pixels": one.pixels, "fraction": round(one.fraction, decimals)}
-                for one in self._shares
-            ]
-        if self.depth is not None:
-            return [{name: round(getattr(self.depth, name), decimals) for name in _DEPTHS}]
+            return [{"name": one.class_name, "class": one.class_id, "pixels": one.pixels, "fraction": round(one.fraction, decimals)} for one in self._shares]
+        if self.depth is not None: return [{name: round(getattr(self.depth, name), decimals) for name in _DEPTHS}]
         height, width = self.orig_shape if normalize else (1, 1)
-
-        def point(x: float, y: float, *conf: float) -> List[float]:
-            return [round(value, decimals) for value in (x / width, y / height, *conf)]
-
+        point = lambda x, y, *conf: [round(value, decimals) for value in (x / width, y / height, *conf)]
         polygons = self.masks.polygons if self.masks is not None and self._has_outlines() else ()
         keypoints = self.keypoints.data if self.keypoints is not None else ()
         corners = self.obb.xyxyxyxy if self.obb is not None else ()
@@ -560,21 +488,16 @@ class Results:
                 "name": box.class_name, "class": box.class_id, "confidence": round(box.conf, decimals),
                 "box": {key: round(value, decimals) for key, value in zip(("x1", "y1", "x2", "y2"), xyxy)},
             }
-            if box.track_id is not None:
-                row["track_id"] = box.track_id
-            if polygons:
-                row["polygons"] = [[point(x, y) for x, y in outline] for outline in polygons[i]]
-            if keypoints:
-                row["keypoints"] = [point(*values) for values in keypoints[i]]
+            if box.track_id is not None: row["track_id"] = box.track_id
+            if polygons: row["polygons"] = [[point(x, y) for x, y in outline] for outline in polygons[i]]
+            if keypoints: row["keypoints"] = [point(*values) for values in keypoints[i]]
             if self.obb is not None and _is_known(corners[i]):
                 row["corners"] = [point(x, y) for x, y in corners[i]]
-                if not normalize:
-                    row["obb"] = {key: round(value, decimals) for key, value in zip(_XYWHR, self.obb.xywhr[i])}
+                if not normalize: row["obb"] = {key: round(value, decimals) for key, value in zip(_XYWHR, self.obb.xywhr[i])}
             rows.append(row)
         return rows
 
-    def _has_outlines(self) -> bool:
-        return not isinstance(self.prediction, SegmentResult) or self.prediction.polygons is not None
+    def _has_outlines(self) -> bool: return not isinstance(self.prediction, SegmentResult) or self.prediction.polygons is not None
 
     def to_json(self, *, normalize: bool = False, decimals: int = 5, indent: Optional[int] = None) -> str:
         """:meth:`summary` as JSON text."""
@@ -601,27 +524,19 @@ class Results:
         from ._draw import draw_boxes, draw_class_map, draw_classes, draw_depth, draw_keypoints, draw_masks, open_rgb
 
         image = open_rgb(self._image(), bgr=self._bgr)
-        if class_map and self.class_map is not None:
-            draw_class_map(image, self.class_map, self._shares, line_width=line_width, labels=labels, conf=conf)
-        if depth and self.depth is not None:
-            draw_depth(image, self.depth, line_width=line_width, labels=labels, depth_range=depth_range)
-        if masks and self.masks is not None:
-            draw_masks(image, self.boxes, self.masks.data)
+        if class_map and self.class_map is not None: draw_class_map(image, self.class_map, self._shares, line_width=line_width, labels=labels, conf=conf)
+        if depth and self.depth is not None: draw_depth(image, self.depth, line_width=line_width, labels=labels, depth_range=depth_range)
+        if masks and self.masks is not None: draw_masks(image, self.boxes, self.masks.data)
         if boxes:
             corners = [c if _is_known(c) else None for c in self.obb.xyxyxyxy] if self.obb is not None else None
             draw_boxes(image, self.boxes, line_width=line_width, labels=labels, conf=conf, corners=corners)
-        if keypoints and self.keypoints is not None:
-            draw_keypoints(image, self.keypoints.data, line_width=line_width)
-        if probs and labels and self._top:
-            draw_classes(image, self._top, line_width=line_width, conf=conf)
+        if keypoints and self.keypoints is not None: draw_keypoints(image, self.keypoints.data, line_width=line_width)
+        if probs and labels and self._top: draw_classes(image, self._top, line_width=line_width, conf=conf)
         return image
 
     def _image(self) -> Any:
         if self.orig_img is None:
-            raise ValueError(
-                "this Results has no image: the frames of a video are not kept. Use save=True for an annotated video, or "
-                "pass the frames yourself"
-            )
+            raise ValueError("this Results has no image: the frames of a video are not kept. Use save=True for an annotated video, or pass the frames yourself")
         return self.orig_img
 
     def save(self, path: PathLike, **plot_options: Any) -> str:
@@ -784,12 +699,10 @@ def _peak(value: Callable[[float], float], low: float, high: float) -> Tuple[flo
     at_a, at_b = value(a), value(b)
     for _ in range(32):  # To less than a millionth of the range.
         if at_a < at_b:
-            low, a, at_a = a, b, at_b
-            b = low + golden * (high - low)
+            low, a, at_a, b = a, b, at_b, a + golden * (high - a)
             at_b = value(b)
         else:
-            high, b, at_b = b, a, at_a
-            a = high - golden * (high - low)
+            high, b, at_b, a = b, a, at_a, b - golden * (b - low)
             at_a = value(a)
     return max((at_a, a), (at_b, b), *((value(end), end) for end in ends))
 
@@ -803,12 +716,9 @@ def _write_lines(path: PathLike, lines: Sequence[str]) -> str:
 
 def _folder_name(box: DetectionBox) -> str:
     """A class name as one safe folder name. It comes from the weights file, so it could be ``..`` or hold a slash."""
-    name = "".join(c if c.isalnum() or c in " -_" else "_" for c in box.class_name).strip()
-    return name or f"class_{box.class_id}"
+    return "".join(c if c.isalnum() or c in " -_" else "_" for c in box.class_name).strip() or f"class_{box.class_id}"
 
 
 def _same_file(a: Path, b: Path) -> bool:
-    try:
-        return a.samefile(b)
-    except OSError:  # One of them does not exist.
-        return False
+    try: return a.samefile(b)
+    except OSError: return False

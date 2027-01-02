@@ -30,12 +30,7 @@ COCO_CATEGORIES = [dict(id=i, name=n) for i, n in zip(COCO_IDS, COCO_NAMES, stri
 VAL_COUNT, DEV_COUNT = 5000, 1024
 
 # MMDetection's objv2_ignore_list. The prefix varies with the extraction layout.
-KNOWN_MISSING_OBJ365 = {
-    ("patch16", "objects365_v2_00908726.jpg"),
-    ("patch6", "objects365_v1_00320532.jpg"),
-    ("patch6", "objects365_v1_00320534.jpg"),
-}
-
+KNOWN_MISSING_OBJ365 = {("patch16", "objects365_v2_00908726.jpg"), ("patch6", "objects365_v1_00320532.jpg"), ("patch6", "objects365_v1_00320534.jpg")}
 _SOURCE_ARGS = (
     *((f, {"required": True, "type": Path}) for f in ("--annotations", "--images-root", "--val-ann", "--dev-ann", "--output")),
     ("--exclude-holdouts", {"action": "store_true", "help": "Drop overlapping source images explicitly. Malformed manifests still abort."}),
@@ -43,25 +38,20 @@ _SOURCE_ARGS = (
         "Compare holdout image content: exact file bytes (sha256), exact decoded raw and JPEG-oriented RGB pixels "
         "(rgb, requires Pillow; recommended for re-encoded or re-tagged copies), or 64-bit perceptual dHash (dhash, requires Pillow)."
     )}),
-    ("--val-root", {"type": Path}),
-    ("--dev-root", {"type": Path}),
+    ("--val-root", {"type": Path}), ("--dev-root", {"type": Path}),
 )
 
 
-def add_source_args(parser):
-    return add_args(parser, _SOURCE_ARGS)
+def add_source_args(parser): return add_args(parser, _SOURCE_ARGS)
 
 
 def rows(path, key):
     """Stream full Objects365 files with ijson. Small shards also work with the standard library."""
-    try:
-        import ijson
+    try: import ijson
     except ImportError:
-        if path.stat().st_size > 128 * 1024**2:
-            raise ValueError("install ijson to stream large Objects365 annotations") from None
+        if path.stat().st_size > 128 * 1024**2: raise ValueError("install ijson to stream large Objects365 annotations") from None
         values = read_json(path)[key]
-        if not isinstance(values, list):
-            raise ValueError(f"{path}: expected {key} array")
+        if not isinstance(values, list): raise ValueError(f"{path}: expected {key} array")
         yield from values
     else:
         with path.open("rb") as f:
@@ -75,18 +65,15 @@ def rows(path, key):
 
 
 def checked_id(value):
-    if not is_strict_int(value) or value < 0:
-        raise ValueError(f"invalid ID {value!r}")
+    if not is_strict_int(value) or value < 0: raise ValueError(f"invalid ID {value!r}")
     return value
 
 
 def image_path(root, name):
     path = PureWindowsPath(name)
-    if path.anchor or ".." in path.parts or path.suffix.lower() not in IMAGE_EXTS:
-        raise ValueError(f"invalid image path {name!r}")
+    if path.anchor or ".." in path.parts or path.suffix.lower() not in IMAGE_EXTS: raise ValueError(f"invalid image path {name!r}")
     file = root.joinpath(*path.parts).resolve(strict=True)
-    if not file.is_relative_to(root.resolve()) or not file.is_file():
-        raise ValueError(f"expected an image under {root}: {name}")
+    if not file.is_relative_to(root.resolve()) or not file.is_file(): raise ValueError(f"expected an image under {root}: {name}")
     return file
 
 
@@ -99,8 +86,7 @@ def dhash(path):
 
 def bands(value):
     # At most four changed bits leave at least one of five disjoint bands identical.
-    for shift in range(0, 64, 13):
-        yield shift, (value >> shift) & 8191
+    for shift in range(0, 64, 13): yield shift, (value >> shift) & 8191
 
 
 class Holdouts:
@@ -108,40 +94,30 @@ class Holdouts:
         if args.output.resolve() in {p.resolve() for p in (args.annotations, args.val_ann, args.dev_ann)}:
             raise ValueError("output would replace a source or holdout manifest")
         self.ids, self.stems, self.hashes, self.rgb_hashes, self.near, self.mode = set(), set(), set(), set(), defaultdict(set), args.dedup
-        if self.mode and not (args.val_root and args.dev_root):
-            raise ValueError("--dedup needs both --val-root and --dev-root")
-        if not self.mode and (args.val_root or args.dev_root):
-            raise ValueError("holdout roots require --dedup")
-        if self.mode == "rgb":
-            require_pillow("--dedup rgb")
+        if self.mode and not (args.val_root and args.dev_root): raise ValueError("--dedup needs both --val-root and --dev-root")
+        if not self.mode and (args.val_root or args.dev_root): raise ValueError("holdout roots require --dedup")
+        if self.mode == "rgb": require_pillow("--dedup rgb")
         for manifest, root, count in ((args.val_ann, args.val_root, VAL_COUNT), (args.dev_ann, args.dev_root, DEV_COUNT)):
             data = read_json(manifest)
             images = data.get("images") if isinstance(data, dict) else None
-            if not isinstance(images, list) or len(images) != count:
-                raise ValueError(f"{manifest}: expected {count} holdout images")
+            if not isinstance(images, list) or len(images) != count: raise ValueError(f"{manifest}: expected {count} holdout images")
             ids, stems = set(), set()
             for im in images:
-                if not isinstance(im, dict):
-                    raise ValueError(f"{manifest}: invalid holdout entry")
+                if not isinstance(im, dict): raise ValueError(f"{manifest}: invalid holdout entry")
                 ids.add(checked_id(im.get("id")))
                 name = extract_basename(im.get("file_name"), "holdout filename")
-                if Path(name).suffix.lower() not in IMAGE_EXTS:
-                    raise ValueError(f"invalid holdout filename {name!r}")
+                if Path(name).suffix.lower() not in IMAGE_EXTS: raise ValueError(f"invalid holdout filename {name!r}")
                 stems.add(Path(name).stem.casefold())
-                if (number := stem_int(name)) is not None:
-                    self.ids.add(number)
+                if (number := stem_int(name)) is not None: self.ids.add(number)
                 if self.mode:
                     file = image_path(root, im["file_name"])
-                    if self.mode == "rgb":
-                        self.rgb_hashes.update(rgb_keys(file, "--dedup rgb"))
+                    if self.mode == "rgb": self.rgb_hashes.update(rgb_keys(file, "--dedup rgb"))
                     else:
                         self.hashes.add(sha256_file(file))
                         if self.mode == "dhash":
                             value = dhash(file)
-                            for key in bands(value):
-                                self.near[key].add(value)
-            if len(ids) != count or len(stems) != count:
-                raise ValueError(f"{manifest}: duplicate holdout ID or filename")
+                            for key in bands(value): self.near[key].add(value)
+            if len(ids) != count or len(stems) != count: raise ValueError(f"{manifest}: duplicate holdout ID or filename")
             self.ids.update(ids); self.stems.update(stems)
 
     def blocked(self, name, image_id=None):
@@ -166,24 +142,18 @@ def source_images(args, guard, excluded, stats):
     for im in rows(args.annotations, "images"):
         iid, name = checked_id(im.get("id")), im.get("file_name")
         key = extract_basename(name, "file_name").casefold()
-        if iid in seen or key in names:
-            raise ValueError(f"duplicate image ID or basename: {iid} {name}")
+        if iid in seen or key in names: raise ValueError(f"duplicate image ID or basename: {iid} {name}")
         seen.add(iid); names.add(key)
-        if any(not is_strict_int(im.get(k)) or im[k] <= 0 for k in ("width", "height")):
-            raise ValueError(f"invalid dimensions: {name}")
-        if guard.blocked(name, iid):
-            blocked = True
+        if any(not is_strict_int(im.get(k)) or im[k] <= 0 for k in ("width", "height")): raise ValueError(f"invalid dimensions: {name}")
+        if guard.blocked(name, iid): blocked = True
         else:
-            try:
-                file = image_path(args.images_root, name)
+            try: file = image_path(args.images_root, name)
             except FileNotFoundError:
                 if PureWindowsPath(name).parts[-2:] not in KNOWN_MISSING_OBJ365: raise
                 excluded.add(iid); stats["skipped_known_missing"] += 1; continue
             blocked = guard.blocked(str(file)) or guard.duplicate(file)
         if blocked:
-            if not args.exclude_holdouts:
-                raise ValueError(f"holdout leakage: {iid} {name}")
+            if not args.exclude_holdouts: raise ValueError(f"holdout leakage: {iid} {name}")
             excluded.add(iid); stats["excluded"] += 1; continue
         yield key, file, dict(id=iid, file_name=PureWindowsPath(name).as_posix(), width=im["width"], height=im["height"])
-    if len(seen) == len(excluded):
-        raise ValueError("no eligible source images")
+    if len(seen) == len(excluded): raise ValueError("no eligible source images")

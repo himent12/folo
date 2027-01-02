@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import os
-import struct
-import warnings
+import os, struct, warnings
 from contextlib import closing
 from pathlib import Path, PurePath, PurePosixPath
 from typing import Any, Dict, Generator, Iterator, List, Mapping, Optional, cast
@@ -28,8 +26,7 @@ _TRACKER_FLAGS = {
 
 def is_video(source: Any) -> bool:
     """Whether ``source`` is a video file or a stream URL, by the same rules as ``folo predict``."""
-    if not isinstance(source, (str, os.PathLike)):
-        return False
+    if not isinstance(source, (str, os.PathLike)): return False
     text = os.fsdecode(source)
     return "://" in text or (Path(text).suffix.lower() in VIDEO_SUFFIXES and not os.path.isdir(text))
 
@@ -37,15 +34,13 @@ def is_video(source: Any) -> bool:
 def is_live(source: Any) -> bool:
     """Whether the source may be a camera, which has no end of its own: any RTSP URL, and any other that does not name a video file."""
     text = os.fsdecode(source)
-    if "://" not in text:
-        return False
+    if "://" not in text: return False
     url = urlsplit(text)
     return url.scheme in ("rtsp", "rtsps") or PurePosixPath(url.path).suffix.lower() not in VIDEO_SUFFIXES
 
 
 def _refuse_for_videos(names: List[str]) -> None:
-    if names:
-        raise _invalid_config(f"`{'`, `'.join(names)}` is not available for videos: decode the frames and pass them instead")
+    if names: raise _invalid_config(f"`{'`, `'.join(names)}` is not available for videos: decode the frames and pass them instead")
 
 
 def predict_flags(options: Mapping[str, Any]) -> Dict[str, Any]:
@@ -54,16 +49,14 @@ def predict_flags(options: Mapping[str, Any]) -> Dict[str, Any]:
     _refuse_for_videos([name for name in _IN_PROCESS_ONLY if name in flags])
     _refuse_for_videos([name for name in _IN_PROCESS_SWITCHES if flags.pop(name, False) is not False])
     # The command fits the canvas to the image unless it is told not to, and has a flag for each answer about edges.
-    if (rect := flags.pop("rect", None)) is not None:
-        flags["square"] = not _require_bool(rect, name="rect")
+    if (rect := flags.pop("rect", None)) is not None: flags["square"] = not _require_bool(rect, name="rect")
     if flags.get("refine_edges") is False:
         del flags["refine_edges"]
         flags["no_refine_edges"] = True
     return flags
 
 
-def _f32(value: float) -> float:
-    return float(struct.unpack("<f", struct.pack("<f", value))[0])
+def _f32(value: float) -> float: return float(struct.unpack("<f", struct.pack("<f", value))[0])
 
 
 def _unit(value: Any, name: str) -> float:
@@ -85,10 +78,8 @@ def score_floor(conf: float, inclusive: bool = False) -> float:
 def _check_tracker(settings: Mapping[str, Any]) -> None:
     """Refuses what :class:`folo.Tracker` refuses for frames. Only frames need the native library, so it is not asked."""
     low, high, new, _ = (_unit(settings.get(name, 0.5), name) for name in ("low_thresh", "high_thresh", "new_track_thresh", "match_iou"))
-    if _f32(low) > _f32(high):
-        raise _invalid_config(f"low_thresh ({low}) must not exceed high_thresh ({high})")
-    if _f32(new) < _f32(high):
-        raise _invalid_config(f"new_track_thresh ({new}) must be at least high_thresh ({high})")
+    if _f32(low) > _f32(high): raise _invalid_config(f"low_thresh ({low}) must not exceed high_thresh ({high})")
+    if _f32(new) < _f32(high): raise _invalid_config(f"new_track_thresh ({new}) must be at least high_thresh ({high})")
     for name, least in (("track_buffer", 0), ("min_hits", 1)):
         if not _is_strict_int(value := settings.get(name, least)) or not least <= value <= _MAX_U32:
             raise _invalid_config(f"{name} must be an integer in {least}..={_MAX_U32}, got {value!r}")

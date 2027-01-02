@@ -8,8 +8,7 @@ from typing import Any, Optional, Tuple
 from ._ffi import _is_strict_int
 from .errors import _invalid_config
 
-STRIDE = 32
-MAX_SIDE = 8192
+STRIDE, MAX_SIDE = 32, 8192
 Size = Tuple[int, int]
 
 
@@ -24,8 +23,7 @@ def fit(width: int, height: int, target: Size, *, rect: bool) -> Tuple[Size, Siz
     All sizes are ``(width, height)``.
     """
     scale = min(target[0] / width, target[1] / height)
-    w = min(max(_round(width * scale), 1), target[0])
-    h = min(max(_round(height * scale), 1), target[1])
+    w, h = min(max(_round(width * scale), 1), target[0]), min(max(_round(height * scale), 1), target[1])
     return (w, h), (-(-w // STRIDE) * STRIDE, -(-h // STRIDE) * STRIDE) if rect else target
 
 
@@ -44,8 +42,7 @@ def check_side(imgsz: Any) -> int:
 
 def check_frame(frame: Any) -> Optional[Size]:
     """``frame``, or an error if it is not the size of a picture."""
-    if frame is None:
-        return None
+    if frame is None: return None
     if not isinstance(frame, (tuple, list)) or len(frame) != 2 or not all(_is_strict_int(v) and 1 <= v <= MAX_SIDE for v in frame):
         raise _invalid_config(f"frame must be (width, height) of your camera's pictures, each in 1..=8192, got {frame!r}")
     return frame[0], frame[1]

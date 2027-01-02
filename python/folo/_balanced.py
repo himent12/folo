@@ -6,8 +6,7 @@ weights use dfl-rank. ``folo_postprocess`` in ``crates/folo-ffi`` has the detail
 
 from __future__ import annotations
 
-import ctypes
-import json
+import ctypes, json
 from dataclasses import replace
 from typing import Any, Dict, Mapping, NamedTuple, Optional, Sequence, Tuple
 
@@ -26,13 +25,11 @@ COCO_CLASSES: Tuple[str, ...] = tuple((
     "donut, cake, chair, couch, potted plant, bed, dining table, toilet, tv, laptop, mouse, remote, keyboard, cell phone, "
     "microwave, oven, toaster, sink, refrigerator, book, clock, vase, scissors, teddy bear, hair drier, toothbrush"
 ).split(", "))
-
 _BOX = np.dtype([("corners", np.float32, 4), ("score", np.float32), ("class", np.uint32)])
 
 
 class Fit(NamedTuple):
     """What an exported file says about the training of its model, which decides how ``balanced`` runs."""
-
     #: How many bins each side of a box is predicted with, or None when the file does not say.
     reg_max: Optional[int] = None
     #: Whether the file has the ``folo.coco_fit`` mark.
@@ -44,21 +41,15 @@ class Fit(NamedTuple):
         """From the metadata of an ONNX file, which OpenVINO copies. Raises ``ValueError`` or ``TypeError`` for a broken one."""
         config = json.loads(metadata.get("folo.config", "null")) or {}
         bins = metadata.get("folo.onnx.reg_max", config.get("reg_max"))
-        iou_head = bool(config.get("iou_head")) or metadata.get("folo.onnx.iou_head") == "true"
-        return cls(int(bins) if bins is not None else None, metadata.get("folo.coco_fit") == "true", iou_head)
+        return cls(int(bins) if bins is not None else None, metadata.get("folo.coco_fit") == "true", bool(config.get("iou_head")) or metadata.get("folo.onnx.iou_head") == "true")
 
     def profile(self, head: str, classes: Sequence[str], strides: Sequence[int]) -> str:
         """The ``checkpoint_profile`` of weights like these, or ``exported`` when the file does not say enough."""
-        if head == "o2o":
-            return "o2o"
-        if self.reg_max is None:
-            return "exported"
-        if self.reg_max < 2:
-            return "non_standard"
-        if self.iou_head:
-            return "iou_head"
-        known = tuple(name.strip().lower() for name in classes) == COCO_CLASSES
-        fits = self.coco_fit and known and self.reg_max == 16 and tuple(strides) == (8, 16, 32)
+        if head == "o2o": return "o2o"
+        if self.reg_max is None: return "exported"
+        if self.reg_max < 2: return "non_standard"
+        if self.iou_head: return "iou_head"
+        fits = self.coco_fit and tuple(name.strip().lower() for name in classes) == COCO_CLASSES and self.reg_max == 16 and tuple(strides) == (8, 16, 32)
         return "coco_o2m" if fits else "custom_o2m"
 
 
@@ -66,25 +57,21 @@ class Balanced:
     """Chooses the boxes of every image of one call."""
 
     def __init__(self, lib: FoloLib, fit: Fit, arch: str, classes: Sequence[str], strides: Sequence[int], **options: Any) -> None:
-        self._lib = lib
+        self._lib, self._effective = lib, {}
         self._model = encode_options_json({"arch": arch, "classes": list(classes), "strides": list(strides), **fit._asdict()})
         self._options = encode_options_json({"preset": "balanced", **_options(**options)})
-        self._effective: Dict[str, Any] = {}
 
     def choose(self, rows: Any, size: Tuple[int, int]) -> Detections:
         """The final boxes from ``rows`` of ``x1 y1 x2 y2`` and the scores of every class on a ``(height, width)`` canvas."""
-        rows = np.require(rows, np.float32, ("C", "A"))
-        out = ctypes.POINTER(CFoloPrediction)()
+        rows, out = np.require(rows, np.float32, ("C", "A")), ctypes.POINTER(CFoloPrediction)()
         code = self._lib.folo_postprocess(rows.ctypes.data, rows.size, size[1], size[0], self._model, self._options, ctypes.byref(out))
         try:
             found = self._lib._checked_result(code, out, "box selection")
             count = found.num_detections
             boxes = np.frombuffer(ctypes.string_at(found.detections, count * _BOX.itemsize) if count else b"", _BOX)
-            if not self._effective:  # The same for every image.
-                self._effective = json.loads(found.json)["effective"]
+            if not self._effective: self._effective = json.loads(found.json)["effective"]  # The same for every image.
         finally:
-            if out:
-                self._lib.folo_prediction_free(out)
+            if out: self._lib.folo_prediction_free(out)
         return Detections(boxes["corners"].copy(), boxes["score"].copy(), boxes["class"].astype(np.intp))
 
     def ran(self, *names: str) -> Dict[str, Any]:

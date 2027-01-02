@@ -2,13 +2,7 @@
 
 from __future__ import annotations
 
-import ctypes
-import ctypes.util
-import json
-import os
-import sys
-import threading
-import weakref
+import ctypes, ctypes.util, json, os, sys, threading, weakref
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar, Union
 
@@ -16,8 +10,7 @@ from .errors import (
     FoloAbiMismatchError, FoloLibraryNotFoundError, FoloStatus, _invalid_config, _status_error, error_for_status,
 )
 
-EXPECTED_ABI_VERSION = 1
-_MAX_U32, _MAX_I32 = 0xFFFFFFFF, 0x7FFFFFFF
+EXPECTED_ABI_VERSION, _MAX_U32, _MAX_I32 = 1, 0xFFFFFFFF, 0x7FFFFFFF
 PathLike = Union[str, os.PathLike[str]]
 _H = TypeVar("_H", bound="_NativeHandle")
 _c_vp, _c_cp, _c_i32, _c_u32, _c_u64, _c_f32, _c_f64, _c_sz = (
@@ -34,155 +27,91 @@ class _Default(str):
 DEFAULT_PRESET = _Default("balanced")
 
 
-def _is_strict_int(value: Any) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool)
+def _is_strict_int(value: Any) -> bool: return isinstance(value, int) and not isinstance(value, bool)
 
 
 def _require_bool(val: Any, *, name: str) -> bool:
-    if not isinstance(val, bool):
-        raise _invalid_config(f"{name} must be a bool, got {type(val).__name__}")
+    if not isinstance(val, bool): raise _invalid_config(f"{name} must be a bool, got {type(val).__name__}")
     return val
 
 
 def _require_int(value: Any, name: str, *, least: int = 1) -> int:
-    if not _is_strict_int(value) or value < least:
-        raise _invalid_config(f"{name} must be an integer of at least {least}, got {value!r}")
+    if not _is_strict_int(value) or value < least: raise _invalid_config(f"{name} must be an integer of at least {least}, got {value!r}")
     return value
 
 
+# C ABI struct layouts matching ``crates/folo-ffi/include/folo.h``.
 class CFoloDetection(ctypes.Structure):
-    """Matches ``struct FoloDetection`` in ``crates/folo-ffi/include/folo.h``."""
     _fields_ = [("x1", _c_f32), ("y1", _c_f32), ("x2", _c_f32), ("y2", _c_f32), ("score", _c_f32), ("class_id", _c_u32)]
 
-
 class CFoloTiming(ctypes.Structure):
-    """Matches ``struct FoloTiming`` in ``crates/folo-ffi/include/folo.h``."""
     _fields_ = [("preprocess_ms", _c_f64), ("inference_ms", _c_f64), ("postprocess_ms", _c_f64), ("total_ms", _c_f64)]
 
-
 class CFoloPrediction(ctypes.Structure):
-    """Matches ``struct FoloPrediction`` in ``crates/folo-ffi/include/folo.h``."""
-    _fields_ = [
-        ("width", _c_u32), ("height", _c_u32), ("detections", ctypes.POINTER(CFoloDetection)),
-        ("num_detections", _c_sz), ("timing", CFoloTiming), ("json", _c_cp),
-    ]
-
+    _fields_ = [("width", _c_u32), ("height", _c_u32), ("detections", ctypes.POINTER(CFoloDetection)),
+                ("num_detections", _c_sz), ("timing", CFoloTiming), ("json", _c_cp)]
 
 class CFoloBatchPrediction(ctypes.Structure):
-    """Matches ``struct FoloBatchPrediction`` in ``crates/folo-ffi/include/folo.h``."""
     _fields_ = [("items", ctypes.POINTER(CFoloPrediction)), ("count", _c_sz), ("json", _c_cp)]
 
-
 class CFoloImageView(ctypes.Structure):
-    """Matches ``struct FoloImageView`` in ``crates/folo-ffi/include/folo.h``."""
-    _fields_ = [
-        ("data", _c_vp), ("data_len", _c_sz), ("width", _c_u32),
-        ("height", _c_u32), ("channels", _c_u32), ("stride_bytes", _c_sz),
-    ]
-
+    _fields_ = [("data", _c_vp), ("data_len", _c_sz), ("width", _c_u32), ("height", _c_u32), ("channels", _c_u32), ("stride_bytes", _c_sz)]
 
 class CFoloTrackedDetection(ctypes.Structure):
-    """Matches ``struct FoloTrackedDetection`` in ``crates/folo-ffi/include/folo.h``."""
-    _fields_ = [
-        ("track_id", _c_u64), ("age", _c_u32), ("hits", _c_u32), ("class_id", _c_u32),
-        ("score", _c_f32), ("x1", _c_f32), ("y1", _c_f32), ("x2", _c_f32), ("y2", _c_f32),
-    ]
-
+    _fields_ = [("track_id", _c_u64), ("age", _c_u32), ("hits", _c_u32), ("class_id", _c_u32),
+                ("score", _c_f32), ("x1", _c_f32), ("y1", _c_f32), ("x2", _c_f32), ("y2", _c_f32)]
 
 class CFoloTrackList(ctypes.Structure):
-    """Matches ``struct FoloTrackList`` in ``crates/folo-ffi/include/folo.h``."""
     _fields_ = [("tracks", ctypes.POINTER(CFoloTrackedDetection)), ("count", _c_sz), ("frame_id", _c_u64), ("json", _c_cp)]
 
-
 class CFoloMask(ctypes.Structure):
-    """Matches ``struct FoloMask`` in ``crates/folo-ffi/include/folo.h``."""
-    _fields_ = [
-        ("x", _c_u32), ("y", _c_u32), ("width", _c_u32), ("height", _c_u32),
-        ("stride_bytes", _c_sz), ("area", _c_u64), ("data", _c_vp),
-    ]
-
+    _fields_ = [("x", _c_u32), ("y", _c_u32), ("width", _c_u32), ("height", _c_u32), ("stride_bytes", _c_sz), ("area", _c_u64), ("data", _c_vp)]
 
 class CFoloSegmentResult(ctypes.Structure):
-    """Matches ``struct FoloSegmentResult`` in ``crates/folo-ffi/include/folo.h``."""
-    _fields_ = [
-        ("width", _c_u32), ("height", _c_u32), ("detections", ctypes.POINTER(CFoloDetection)),
-        ("masks", ctypes.POINTER(CFoloMask)), ("num_detections", _c_sz), ("mask_data", _c_vp), ("mask_data_len", _c_sz),
-        ("mask_format", _c_u32), ("timing", CFoloTiming), ("json", _c_cp),
-    ]
-
+    _fields_ = [("width", _c_u32), ("height", _c_u32), ("detections", ctypes.POINTER(CFoloDetection)),
+                ("masks", ctypes.POINTER(CFoloMask)), ("num_detections", _c_sz), ("mask_data", _c_vp), ("mask_data_len", _c_sz),
+                ("mask_format", _c_u32), ("timing", CFoloTiming), ("json", _c_cp)]
 
 class CFoloPoseResult(ctypes.Structure):
-    """Matches ``struct FoloPoseResult`` in ``crates/folo-ffi/include/folo.h``."""
-    _fields_ = [
-        ("width", _c_u32), ("height", _c_u32), ("detections", ctypes.POINTER(CFoloDetection)), ("num_detections", _c_sz),
-        ("keypoints", ctypes.POINTER(_c_f32)), ("kpt_count", _c_u32), ("kpt_stride", _c_u32), ("timing", CFoloTiming),
-        ("json", _c_cp),
-    ]
-
+    _fields_ = [("width", _c_u32), ("height", _c_u32), ("detections", ctypes.POINTER(CFoloDetection)), ("num_detections", _c_sz),
+                ("keypoints", ctypes.POINTER(_c_f32)), ("kpt_count", _c_u32), ("kpt_stride", _c_u32), ("timing", CFoloTiming), ("json", _c_cp)]
 
 class CFoloClassScore(ctypes.Structure):
-    """Matches ``struct FoloClassScore`` in ``crates/folo-ffi/include/folo.h``."""
     _fields_ = [("class_id", _c_u32), ("score", _c_f32), ("name", _c_cp)]
 
-
 class CFoloClassifyResult(ctypes.Structure):
-    """Matches ``struct FoloClassifyResult`` in ``crates/folo-ffi/include/folo.h``."""
-    _fields_ = [
-        ("width", _c_u32), ("height", _c_u32), ("top", ctypes.POINTER(CFoloClassScore)), ("num_top", _c_sz),
-        ("scores", ctypes.POINTER(_c_f32)), ("num_classes", _c_sz), ("timing", CFoloTiming), ("json", _c_cp),
-    ]
-
+    _fields_ = [("width", _c_u32), ("height", _c_u32), ("top", ctypes.POINTER(CFoloClassScore)), ("num_top", _c_sz),
+                ("scores", ctypes.POINTER(_c_f32)), ("num_classes", _c_sz), ("timing", CFoloTiming), ("json", _c_cp)]
 
 class CFoloObbDetection(ctypes.Structure):
-    """Matches ``struct FoloObbDetection`` in ``crates/folo-ffi/include/folo.h``."""
-    _fields_ = [
-        ("cx", _c_f32), ("cy", _c_f32), ("w", _c_f32), ("h", _c_f32), ("angle", _c_f32),
-        ("corners", _c_f32 * 8), ("score", _c_f32), ("class_id", _c_u32),
-    ]
-
+    _fields_ = [("cx", _c_f32), ("cy", _c_f32), ("w", _c_f32), ("h", _c_f32), ("angle", _c_f32),
+                ("corners", _c_f32 * 8), ("score", _c_f32), ("class_id", _c_u32)]
 
 class CFoloObbResult(ctypes.Structure):
-    """Matches ``struct FoloObbResult`` in ``crates/folo-ffi/include/folo.h``."""
-    _fields_ = [
-        ("width", _c_u32), ("height", _c_u32), ("detections", ctypes.POINTER(CFoloObbDetection)),
-        ("num_detections", _c_sz), ("timing", CFoloTiming), ("json", _c_cp),
-    ]
-
+    _fields_ = [("width", _c_u32), ("height", _c_u32), ("detections", ctypes.POINTER(CFoloObbDetection)),
+                ("num_detections", _c_sz), ("timing", CFoloTiming), ("json", _c_cp)]
 
 class CFoloClassShare(ctypes.Structure):
-    """Matches ``struct FoloClassShare`` in ``crates/folo-ffi/include/folo.h``."""
     _fields_ = [("class_id", _c_u32), ("pixels", _c_u64), ("fraction", _c_f64), ("name", _c_cp)]
 
-
 class CFoloSemsegResult(ctypes.Structure):
-    """Matches ``struct FoloSemsegResult`` in ``crates/folo-ffi/include/folo.h``."""
-    _fields_ = [
-        ("width", _c_u32), ("height", _c_u32), ("class_map", ctypes.POINTER(ctypes.c_uint8)), ("class_map_len", _c_sz),
-        ("shares", ctypes.POINTER(CFoloClassShare)), ("num_shares", _c_sz), ("timing", CFoloTiming), ("json", _c_cp),
-    ]
-
+    _fields_ = [("width", _c_u32), ("height", _c_u32), ("class_map", ctypes.POINTER(ctypes.c_uint8)), ("class_map_len", _c_sz),
+                ("shares", ctypes.POINTER(CFoloClassShare)), ("num_shares", _c_sz), ("timing", CFoloTiming), ("json", _c_cp)]
 
 class CFoloDepthResult(ctypes.Structure):
-    """Matches ``struct FoloDepthResult`` in ``crates/folo-ffi/include/folo.h``."""
-    _fields_ = [
-        ("width", _c_u32), ("height", _c_u32), ("depth", ctypes.POINTER(_c_f32)), ("depth_len", _c_sz),
-        ("min_depth", _c_f32), ("max_depth", _c_f32), ("mean_depth", _c_f32), ("timing", CFoloTiming), ("json", _c_cp),
-    ]
+    _fields_ = [("width", _c_u32), ("height", _c_u32), ("depth", ctypes.POINTER(_c_f32)), ("depth_len", _c_sz),
+                ("min_depth", _c_f32), ("max_depth", _c_f32), ("mean_depth", _c_f32), ("timing", CFoloTiming), ("json", _c_cp)]
 
 
-def _platform_lib_name() -> str:
-    return {"win32": "folo_ffi.dll", "darwin": "libfolo_ffi.dylib"}.get(sys.platform, "libfolo_ffi.so")
+def _platform_lib_name() -> str: return {"win32": "folo_ffi.dll", "darwin": "libfolo_ffi.dylib"}.get(sys.platform, "libfolo_ffi.so")
 
 
 def _decode_fspath(path: Any, *, name: str, status: FoloStatus = FoloStatus.INVALID_UTF8, prefix: str = "") -> str:
-    if not isinstance(path, (str, os.PathLike)):
-        raise _invalid_config(f"{name} must be a str or PathLike, got {type(path).__name__}")
+    if not isinstance(path, (str, os.PathLike)): raise _invalid_config(f"{name} must be a str or PathLike, got {type(path).__name__}")
     raw = os.fspath(path)
     if isinstance(raw, bytes):
-        try:
-            return raw.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise _status_error(status, f"{prefix or name} bytes are not valid UTF-8: {exc}") from exc
+        try: return raw.decode("utf-8")
+        except UnicodeDecodeError as exc: raise _status_error(status, f"{prefix or name} bytes are not valid UTF-8: {exc}") from exc
     return raw
 
 
@@ -235,8 +164,7 @@ def resolve_library_path(lib_path: Optional[PathLike] = None) -> Tuple[str, Opti
     if lib_path is not None or location:
         raw = Path(location)
         target = raw / lib_name if raw.is_dir() else raw
-        if not target.is_file():
-            raise FoloLibraryNotFoundError(f"{reason}: {target}")
+        if not target.is_file(): raise FoloLibraryNotFoundError(f"{reason}: {target}")
         resolved = target.resolve()
         return str(resolved), resolved
     searched = _candidate_paths()
@@ -244,8 +172,7 @@ def resolve_library_path(lib_path: Optional[PathLike] = None) -> Tuple[str, Opti
         if cand.is_file():
             resolved = cand.resolve()
             return str(resolved), resolved
-    if sys_found := ctypes.util.find_library("folo_ffi"):
-        return sys_found, None
+    if sys_found := ctypes.util.find_library("folo_ffi"): return sys_found, None
     raise FoloLibraryNotFoundError(
         f"could not locate {lib_name}. Build it with `cargo build --release -p folo-ffi` "
         f"or set FOLO_LIB=/path/to/{lib_name}. Searched: {', '.join(str(p) for p in searched[:8])}"
@@ -339,8 +266,7 @@ class FoloLib:
     def _in_one_process(self, fn: Callable[..., int]) -> Callable[..., int]:
         def call(*args: Any) -> int:
             here = os.getpid()
-            if _THREADS_OF.setdefault(self._cdll._handle, here) != here:
-                raise _status_error(FoloStatus.NOT_SUPPORTED, _FORKED)
+            if _THREADS_OF.setdefault(self._cdll._handle, here) != here: raise _status_error(FoloStatus.NOT_SUPPORTED, _FORKED)
             return fn(*args)
         return call
 
@@ -377,16 +303,15 @@ class FoloLib:
         return raw.decode("utf-8") if raw else ""
 
 
-_LIB_LOCK = threading.Lock()
-_LIB_CACHE: Dict[str, FoloLib] = {}
+_LIB_LOCK, _LIB_CACHE = threading.Lock(), {}  # type: ignore[var-annotated]
+_LIB_CACHE: Dict[str, FoloLib]
 
 
 def get_lib(lib_path: Optional[PathLike] = None) -> FoloLib:
     """Returns a cached, ABI-verified :class:`FoloLib` instance."""
     resolved, _ = resolve_library_path(lib_path)
     with _LIB_LOCK:
-        if resolved not in _LIB_CACHE:
-            _LIB_CACHE[resolved] = FoloLib(resolved)
+        if resolved not in _LIB_CACHE: _LIB_CACHE[resolved] = FoloLib(resolved)
         return _LIB_CACHE[resolved]
 
 
@@ -409,8 +334,7 @@ def _free_locks() -> None:
         owner._lock = threading.RLock()
 
 
-if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_free_locks)
+if hasattr(os, "register_at_fork"): os.register_at_fork(after_in_child=_free_locks)
 
 
 class _NativeHandle:
@@ -419,8 +343,8 @@ class _NativeHandle:
     _in_use_at_fork = False  # By a thread that this process does not have. The library's own lock of it may stay taken.
 
     def __init__(self, lib: FoloLib, kind: str, free: Callable[[ctypes.c_void_p], None]) -> None:
-        self._lock = lock_of(self)
-        self._handle: Optional[ctypes.c_void_p] = None
+        self._lock, self._handle = lock_of(self), None  # type: ignore[var-annotated]
+        self._handle: Optional[ctypes.c_void_p]
         self._lib, self._kind, self._free, self._process = lib, kind, free, os.getpid()
 
     def _open(self, fn: Callable[..., int], *args: Any) -> None:
@@ -436,8 +360,7 @@ class _NativeHandle:
         return self._handle
 
     def __enter__(self: _H) -> _H:
-        with self._lock:
-            self._require_handle_unlocked()
+        with self._lock: self._require_handle_unlocked()
         return self
 
     @property
@@ -447,13 +370,11 @@ class _NativeHandle:
 
     def close(self) -> None:
         """Releases the underlying native handle (idempotent)."""
-        if (lock := getattr(self, "_lock", None)) is None:
-            return
+        if (lock := getattr(self, "_lock", None)) is None: return
         with lock:
             handle, self._handle = self._handle, None
             # In a forked process it stays the parent's: a thread of the parent may have held a lock that freeing it waits for.
-            if handle is not None and handle.value and self._process == os.getpid():
-                self._free(handle)
+            if handle is not None and handle.value and self._process == os.getpid(): self._free(handle)
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None: self.close()
     def __del__(self) -> None:

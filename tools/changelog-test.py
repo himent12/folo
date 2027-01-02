@@ -1,10 +1,5 @@
 """The cases of changelog.py: python3 tools/changelog-test.py"""
-import contextlib
-import io
-import os
-import sys
-import tempfile
-import unittest
+import contextlib, io, os, sys, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -12,49 +7,12 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 import changelog  # noqa: E402
 
-BEFORE = """# Changelog
-
-Intro.
-
-## Unreleased
-
-### Fixed
-- An old fix
-  on two lines.
-
-### Added
-- An old feature.
-
-## 0.1.0 (2026-11)
-
-### Fixed
-- Released.
-"""
-AFTER = """# Changelog
-
-Intro.
-
-## Unreleased
-
-### Fixed
-- An old fix
-  on two lines.
-- Fix A.
-- Fix B, see [the CLI](docs/CLI.md#predict)
-  and [a page](https://example.org/x).
-
-### Changed
-- Faster.
-- And smaller.
-
-### Added
-- An old feature.
-
-## 0.1.0 (2026-11)
-
-### Fixed
-- Released.
-"""
+BEFORE = "# Changelog\n\nIntro.\n\n## Unreleased\n\n### Fixed\n- An old fix\n  on two lines.\n\n### Added\n- An old feature.\n\n## 0.1.0 (2026-11)\n\n### Fixed\n- Released.\n"
+AFTER = (
+    "# Changelog\n\nIntro.\n\n## Unreleased\n\n### Fixed\n- An old fix\n  on two lines.\n- Fix A.\n"
+    "- Fix B, see [the CLI](docs/CLI.md#predict)\n  and [a page](https://example.org/x).\n\n"
+    "### Changed\n- Faster.\n- And smaller.\n\n### Added\n- An old feature.\n\n## 0.1.0 (2026-11)\n\n### Fixed\n- Released.\n"
+)
 
 
 class Changelog(unittest.TestCase):
@@ -62,25 +20,17 @@ class Changelog(unittest.TestCase):
         folder = tempfile.TemporaryDirectory(prefix="folo-changelog-", dir=os.environ.get("FOLO_TEST_TMP") or None)
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
-        (self.root / "docs").mkdir()
-        (self.root / "docs/CLI.md").touch()
-        (self.root / "changelog.d").mkdir()
-        (self.root / "changelog.d/README.md").write_text("How to write one.\n")
+        (self.root / "docs").mkdir(); (self.root / "docs/CLI.md").touch()
+        (self.root / "changelog.d").mkdir(); (self.root / "changelog.d/README.md").write_text("How to write one.\n")
         self.write("CHANGELOG.md", BEFORE)
 
-    def write(self, name: str, text: str) -> None:
-        (self.root / name).write_bytes(text.encode())
-
-    def text(self) -> str:
-        return (self.root / "CHANGELOG.md").read_bytes().decode()
-
-    def files(self) -> list:
-        return sorted(path.name for path in (self.root / "changelog.d").iterdir())
+    def write(self, name: str, text: str) -> None: (self.root / name).write_bytes(text.encode())
+    def text(self) -> str: return (self.root / "CHANGELOG.md").read_bytes().decode()
+    def files(self) -> list: return sorted(path.name for path in (self.root / "changelog.d").iterdir())
 
     def run_it(self, check: bool = False) -> tuple:
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as said:
-            code = changelog.main(self.root, check)
-        return code, said.getvalue()
+            return changelog.main(self.root, check), said.getvalue()
 
     def test_entries_go_to_the_end_of_their_sections_by_file_name(self) -> None:
         self.write("changelog.d/b-fix.md", "Fixed\n- Fix B, see [the CLI](docs/CLI.md#predict)\n  and [a page](https://example.org/x).\n\n")
@@ -89,10 +39,8 @@ class Changelog(unittest.TestCase):
         self.assertEqual(self.run_it(check=True), (0, ""))
         self.assertEqual((self.text(), len(self.files())), (BEFORE, 4), "a check changes nothing")
         self.assertEqual(self.run_it(), (0, ""))
-        self.assertEqual(self.text(), AFTER)
-        self.assertEqual(self.files(), ["README.md"])
-        self.assertEqual(self.run_it(), (0, ""))
-        self.assertEqual(self.text(), AFTER, "nothing is left to do")
+        self.assertEqual((self.text(), self.files()), (AFTER, ["README.md"]))
+        self.assertEqual((self.run_it(), self.text()), ((0, ""), AFTER), "nothing is left to do")
 
     def test_missing_headings_are_made(self) -> None:
         for before, after in (
@@ -101,11 +49,8 @@ class Changelog(unittest.TestCase):
             ("# C\n", "# C\n\n## Unreleased\n\n### Fixed\n- F.\n\n### Added\n- A.\n"),
         ):
             with self.subTest(before):
-                self.write("CHANGELOG.md", before)
-                self.write("changelog.d/1.md", "Added\n- A.\n")
-                self.write("changelog.d/2.md", "Fixed\n- F.\n")
-                self.assertEqual(self.run_it(), (0, ""))
-                self.assertEqual(self.text(), after)
+                self.write("CHANGELOG.md", before); self.write("changelog.d/1.md", "Added\n- A.\n"); self.write("changelog.d/2.md", "Fixed\n- F.\n")
+                self.assertEqual((self.run_it(), self.text()), ((0, ""), after))
 
     def test_a_mistake_is_named_and_stops_everything(self) -> None:
         self.write("changelog.d/good.md", "Fixed\n- Good.\n")

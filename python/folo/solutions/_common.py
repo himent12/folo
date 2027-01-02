@@ -36,30 +36,23 @@ def count(value: Any, name: str, *, least: int = 1) -> int:
 
 def frame_size(result: Source) -> Optional[Tuple[int, int]]:
     """``(width, height)`` of ``result`` when it carries image dimensions, else ``None``."""
-    if isinstance(result, Results):
-        return result.orig_shape[1], result.orig_shape[0]
-    if isinstance(result, PredictionResult):
-        return result.width, result.height
-    return None
+    if isinstance(result, Results): return result.orig_shape[1], result.orig_shape[0]
+    return (result.width, result.height) if isinstance(result, PredictionResult) else None
 
 
 def choice(value: Any, name: str, allowed: Iterable[str]) -> str:
     """``value`` when it is one of ``allowed``, or a clear error."""
-    if value not in (options := tuple(allowed)):
-        raise _invalid_config(f"{name} must be one of {', '.join(options)}, got {value!r}")
+    if value not in (options := tuple(allowed)): raise _invalid_config(f"{name} must be one of {', '.join(options)}, got {value!r}")
     return str(value)
 
 
 def points(value: Any, name: str, *, least: int, most: Optional[int] = None) -> Tuple[Point, ...]:
     """Image points as pairs of floats, or a clear error."""
-    try:
-        found = tuple((float(x), float(y)) for x, y in value)
-    except (TypeError, ValueError):
-        raise _invalid_config(f"{name} must be a list of (x, y) points in image pixels, got {value!r}") from None
+    try: found = tuple((float(x), float(y)) for x, y in value)
+    except (TypeError, ValueError): raise _invalid_config(f"{name} must be a list of (x, y) points in image pixels, got {value!r}") from None
     if not least <= len(found) <= (most or len(found)):
         raise _invalid_config(f"{name} needs {least if most == least else f'at least {least}'} points, got {len(found)}")
-    if not all(math.isfinite(v) for point in found for v in point):
-        raise _invalid_config(f"{name} has a point that is not finite: {found}")
+    if not all(math.isfinite(v) for point in found for v in point): raise _invalid_config(f"{name} has a point that is not finite: {found}")
     if all(p == found[0] for p in found) or len(found) > 2 and all(cross(found[0], b, p) == 0 for b in found for p in found):
         raise _invalid_config(f"the points of {name} are all {'the same' if len(found) == 2 else 'on one line'}: {found}")
     return found
@@ -99,11 +92,9 @@ def crossing(p: Point, q: Point, a: Point, b: Point) -> Optional[float]:
 
 def inside(p: Point, polygon: Sequence[Point]) -> bool:
     """Whether ``p`` is in the polygon, which may be concave."""
-    x, y = p
-    found = False
+    x, y, found = p[0], p[1], False
     for (x1, y1), (x2, y2) in zip(polygon, (*polygon[1:], polygon[0])):
-        if (y1 > y) != (y2 > y) and x < x1 + (y - y1) * (x2 - x1) / (y2 - y1):
-            found = not found
+        if (y1 > y) != (y2 > y) and x < x1 + (y - y1) * (x2 - x1) / (y2 - y1): found = not found
     return found
 
 
@@ -120,20 +111,17 @@ class Solution:
     def __init__(self, classes: Optional[Classes], anchor: str = "center") -> None:
         given: Iterable[Any] = () if classes is None else (classes,) if isinstance(classes, (int, str)) else tuple(classes)
         for item in given:
-            if not isinstance(item, str) and not _is_strict_int(item):
-                raise _invalid_config(f"classes takes class ids and names, got {item!r}")
+            if not isinstance(item, str) and not _is_strict_int(item): raise _invalid_config(f"classes takes class ids and names, got {item!r}")
         if classes is not None and not given:
             raise _invalid_config("classes is empty, so nothing would count: leave it out for all classes")
         self._wanted: Optional[FrozenSet[Union[int, str]]] = frozenset(given) if classes is not None else None
-        self._anchor = _ANCHORS[choice(anchor, "anchor", _ANCHORS)]
-        self._checked: Any = None
+        self._anchor, self._checked = _ANCHORS[choice(anchor, "anchor", _ANCHORS)], None
 
     def _select(self, source: Source, *, tracked: bool) -> List[DetectionBox]:
         """The boxes of a result that count. With ``tracked`` every one of them must have a track id."""
         if isinstance(source, Results):
             self._check_names(source.names)
-            if tracked and source.tracks is None:
-                raise self._not_tracked()
+            if tracked and source.tracks is None: raise self._not_tracked()
             boxes: Iterable[DetectionBox] = source.boxes
         elif isinstance(source, (TrackResult, PredictionResult)):
             self._check_names(source.class_names)
@@ -144,8 +132,7 @@ class Solution:
                 raise TypeError(f"expected one result or its boxes, got a list with {type(wrong[0]).__name__}: pass the results one by one")
         wanted = self._wanted
         found = [box for box in boxes if wanted is None or box.class_id in wanted or box.class_name in wanted]
-        if tracked and any(box.track_id is None for box in found):
-            raise self._not_tracked()
+        if tracked and any(box.track_id is None for box in found): raise self._not_tracked()
         return found
 
     def _not_tracked(self) -> Exception:
@@ -153,11 +140,9 @@ class Solution:
 
     def _check_names(self, names: Union[Sequence[str], Mapping[int, str]]) -> None:
         """Refuses a class that the model does not have, because a typo would leave it out without a word."""
-        if self._wanted is None or not names or names is self._checked:
-            return
+        if self._wanted is None or not names or names is self._checked: return
         by_id = names if isinstance(names, Mapping) else dict(enumerate(names))
-        known = {*by_id, *by_id.values()}
-        if unknown := [item for item in self._wanted if item not in known]:
+        if unknown := [item for item in self._wanted if item not in {*by_id, *by_id.values()}]:
             have = ", ".join(list(by_id.values())[:10]) + (", ..." if len(by_id) > 10 else "")
             raise _invalid_config(f"the model has no class {', '.join(map(repr, sorted(unknown, key=str)))} (it has {have})")
         self._checked = names
@@ -185,17 +170,13 @@ class Clock:
 
     def tick(self, timestamp: Optional[float]) -> Optional[float]:
         """The time of the next frame, or None when nothing says what it is."""
-        if timestamp is not None:
-            base, frames = number(timestamp, "timestamp"), 0
-        elif self._fps is None:
-            return None
-        else:
-            base, frames = self._base, self._frames + 1
+        if timestamp is not None: base, frames = number(timestamp, "timestamp"), 0
+        elif self._fps is None: return None
+        else: base, frames = self._base, self._frames + 1
         now = base + (frames / self._fps if self._fps is not None else 0.0)
         if self.now is not None and now < self.now:
             raise _invalid_config(f"timestamp went back from {self.now:g} to {now:g} seconds: call reset() for another video")
-        # Only now, so that a frame that was refused leaves the clock as it was.
-        self.now, self._base, self._frames = now, base, frames
+        self.now, self._base, self._frames = now, base, frames  # Only now, so a refused frame leaves the clock as it was.
         return now
 
 

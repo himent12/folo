@@ -6,12 +6,7 @@ tools on a machine that has none of them. Nothing here is imported before a step
 
 from __future__ import annotations
 
-import json
-import os
-import re
-import shutil
-import subprocess
-import sys
+import json, os, re, shutil, subprocess, sys
 from dataclasses import dataclass, field
 from importlib import import_module
 from importlib.util import find_spec
@@ -48,21 +43,14 @@ def load_package(name: str) -> Any:
 @dataclass(frozen=True)
 class ExportStep:
     """One step of an export: a program to run, or a call made in this process."""
-
-    description: str
-    command: Tuple[str, ...] = ()
-    code: str = ""
+    description: str; command: Tuple[str, ...] = (); code: str = ""
     run: Optional[Callable[[bool], None]] = field(default=None, repr=False, compare=False)
-
-    def __str__(self) -> str:
-        return " ".join(self.command) or self.code
+    def __str__(self) -> str: return " ".join(self.command) or self.code
 
 
 class Tool(NamedTuple):
     """A way to do a conversion: programs (any one of ``commands``) and Python packages (all ``modules``)."""
-
-    commands: Tuple[str, ...] = ()
-    modules: Tuple[str, ...] = ()
+    commands: Tuple[str, ...] = (); modules: Tuple[str, ...] = ()
 
     @property
     def available(self) -> bool:
@@ -74,33 +62,20 @@ class Tool(NamedTuple):
         """The path of the first of ``commands`` that is on ``PATH``."""
         return next((path for name in self.commands if (path := shutil.which(name))), None)
 
-    def __str__(self) -> str:
-        return " + ".join((*self.commands[:1], *self.modules))
+    def __str__(self) -> str: return " + ".join((*self.commands[:1], *self.modules))
 
 
 def _has_module(name: str) -> bool:
-    try:
-        return find_spec(name) is not None
-    except (ImportError, ValueError):
-        return False
+    try: return find_spec(name) is not None
+    except (ImportError, ValueError): return False
 
 
 class Job(NamedTuple):
     """One conversion. ``out`` is where the driver writes: a file, or a folder that exists already."""
-
-    onnx: Path
-    out: Path
-    inputs: Tuple[TensorSpec, ...]
-    outputs: Tuple[TensorSpec, ...]
-    classes: Tuple[str, ...]
-    half: bool
-    int8: bool
-    batch: int
-    end_to_end: bool
+    onnx: Path; out: Path; inputs: Tuple[TensorSpec, ...]; outputs: Tuple[TensorSpec, ...]; classes: Tuple[str, ...]
+    half: bool; int8: bool; batch: int; end_to_end: bool
     #: The size and kind of the network, for formats whose files do not keep them.
-    about: Mapping[str, Any]
-    options: Mapping[str, Any]
-    tool: Tool
+    about: Mapping[str, Any]; options: Mapping[str, Any]; tool: Tool
 
     @property
     def shape(self) -> Tuple[int, ...]:
@@ -114,18 +89,16 @@ def _program(description: str, command: Sequence[str], *, cwd: Optional[Path] = 
 
     def run(verbose: bool) -> None:
         program = shutil.which(argv[0]) or argv[0]
+        pipe = None if verbose else subprocess.PIPE
         try:
             done = subprocess.run(
                 (program, *argv[1:]), cwd=cwd, stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace",
-                stdout=None if verbose else subprocess.PIPE, stderr=None if verbose else subprocess.STDOUT,
+                stdout=pipe, stderr=None if verbose else subprocess.STDOUT,
             )
-        except OSError as exc:
-            raise FoloError(f"cannot run {argv[0]}: {exc}", code="export_failed") from exc
+        except OSError as exc: raise FoloError(f"cannot run {argv[0]}: {exc}", code="export_failed") from exc
         if done.returncode != 0:
             tail = (done.stdout or "").strip()[-3000:]
-            raise FoloError(
-                f"{argv[0]} failed with exit code {done.returncode}" + (f":\n{tail}" if tail else ""), code="export_failed",
-            )
+            raise FoloError(f"{argv[0]} failed with exit code {done.returncode}" + (f":\n{tail}" if tail else ""), code="export_failed")
 
     return ExportStep(description, command=argv, run=run)
 
@@ -136,20 +109,15 @@ def _call(description: str, code: str, run: Callable[[], None]) -> ExportStep:
 
 def _write(folder: Path, name: str, text: str) -> ExportStep:
     def run() -> None:
-        path = folder / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "w", encoding="utf-8", newline="\n") as file:  # `write_text` takes no newline before Python 3.10.
-            file.write(text)
-
+        path = folder / name; path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="\n") as file: file.write(text)  # `write_text` takes no newline before Python 3.10.
     return _call(f"write {name}", f"write {folder / name}", run)
 
 
 def _copy_onnx(job: Job, name: str) -> ExportStep:
     def run() -> None:
-        target = job.out / name
-        target.parent.mkdir(parents=True, exist_ok=True)
+        target = job.out / name; target.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(job.onnx), str(target))
-
     return _call(f"add the ONNX model as {name}", f"move {job.onnx} to {job.out / name}", run)
 
 
@@ -166,14 +134,12 @@ def _model_card(
     card = {
         "names": {str(i): name for i, name in enumerate(job.classes)}, "input": input_name or job.inputs[0].name,
         **({"input_type": input_type} if input_type else {}), "shape": list(job.shape),
-        "outputs": [{"name": n, "tensor": t.name} for n, t in zip(names, job.outputs)],
-        "end_to_end": job.end_to_end, **job.about,
+        "outputs": [{"name": n, "tensor": t.name} for n, t in zip(names, job.outputs)], "end_to_end": job.end_to_end, **job.about,
     }
     return _write(path.parent, path.name, json.dumps(card, indent=2, ensure_ascii=False) + "\n")
 
 
-def _dims(shape: Sequence[int]) -> str:
-    return "x".join(map(str, shape))
+def _dims(shape: Sequence[int]) -> str: return "x".join(map(str, shape))
 
 
 # --- TensorRT -------------------------------------------------------------------------------------------------------
@@ -183,11 +149,9 @@ def reads_fp16_from_the_graph(tool: Tool) -> bool:
 
     An FP32 graph would give an FP32 engine there. False if the tool is not installed, which only a plan gets to see.
     """
-    if not tool.available:
-        return False
+    if not tool.available: return False
     if (program := tool.program) is None:
-        try:
-            return not hasattr(import_module("tensorrt").BuilderFlag, "FP16")
+        try: return not hasattr(import_module("tensorrt").BuilderFlag, "FP16")
         except (ImportError, OSError, AttributeError) as exc:
             raise FoloError(f"cannot load TensorRT to see how it builds FP16 engines: {exc}", code="export_failed") from exc
     try:
@@ -214,14 +178,12 @@ def _require_fp16(layers: Sequence[Any]) -> None:
         kind, pattern = " ".join(str(layer[k]) for k in ("LayerType", "ParameterType") if layer.get(k)), "conv(?!ert)|corr"
         # TensorRT 11 calls them `correlation`, or `fusion` when one is joined with the steps after it, which only its name tells.
         # Next to another kind a name does not count, because it comes from the graph and can say anything.
-        if re.search(pattern, kind, re.IGNORECASE):
-            return True
+        if re.search(pattern, kind, re.IGNORECASE): return True
         return kind.lower() in ("", "fusion") and re.search(pattern, str(layer.get("Name")), re.IGNORECASE) is not None
 
     def reads(layer: Mapping[str, Any]) -> List[str]:
         # TensorRT 10 has the type inside the format.
-        types = [str(t.get("Datatype") or t.get("Format/Datatype") or t.get("Format")) for t in layer.get("Inputs") or ()]
-        return types or ["no type at all"]
+        return [str(t.get("Datatype") or t.get("Format/Datatype") or t.get("Format")) for t in layer.get("Inputs") or ()] or ["no type at all"]
 
     found = [reads(layer) for layer in layers if isinstance(layer, dict) and is_convolution(layer)] or [reads({})]
     types = {t for each in found for t in each}
@@ -232,21 +194,15 @@ def _require_fp16(layers: Sequence[Any]) -> None:
 
 
 def _engine_steps(job: Job, target: Path) -> List[ExportStep]:
-    image, dynamic = job.inputs[0], isinstance(job.inputs[0].shape[0], str)
-    smallest = (1, *job.shape[1:])
-    description = "build the TensorRT engine for this GPU"
+    image, dynamic, smallest = job.inputs[0], isinstance(job.inputs[0].shape[0], str), (1, *job.shape[1:])
     switch = job.half and image.dtype != "float16"
-    if switch and not job.tool.available:
-        description += " (TensorRT 11 and newer: without --fp16, from an FP16 graph)"
+    description = "build the TensorRT engine for this GPU" + (
+        " (TensorRT 11 and newer: without --fp16, from an FP16 graph)" if switch and not job.tool.available else ""
+    )
     if job.tool.commands:
-        command = ["trtexec", f"--onnx={job.onnx}", f"--saveEngine={target}"]
-        if switch:
-            command.append("--fp16")
+        command = ["trtexec", f"--onnx={job.onnx}", f"--saveEngine={target}", *(["--fp16"] if switch else [])]
         if dynamic:
-            command += [
-                f"--{bound}Shapes={image.name}:{_dims(shape)}"
-                for bound, shape in (("min", smallest), ("opt", job.shape), ("max", job.shape))
-            ]
+            command += [f"--{b}Shapes={image.name}:{_dims(s)}" for b, s in (("min", smallest), ("opt", job.shape), ("max", job.shape))]
         return [_program(description, command)]
 
     def build() -> None:
@@ -261,10 +217,8 @@ def _engine_steps(job: Job, target: Path) -> List[ExportStep]:
             errors = "; ".join(str(parser.get_error(i)) for i in range(parser.num_errors))
             raise FoloError(f"TensorRT cannot read the ONNX model: {errors}", code="export_failed")
         config = builder.create_builder_config()
-        if switch:
-            config.set_flag(trt.BuilderFlag.FP16)
-        elif job.half:
-            config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED  # Otherwise the engine does not tell its types.
+        if switch: config.set_flag(trt.BuilderFlag.FP16)
+        elif job.half: config.profiling_verbosity = trt.ProfilingVerbosity.DETAILED  # Otherwise the engine does not tell its types.
         if dynamic:
             profile = builder.create_optimization_profile()
             profile.set_shape(image.name, smallest, job.shape, job.shape)
@@ -276,8 +230,7 @@ def _engine_steps(job: Job, target: Path) -> List[ExportStep]:
             _require_fp16(json.loads(inspector.get_engine_information(trt.LayerInformationFormat.JSON))["Layers"])
         target.write_bytes(bytes(engine))
 
-    code = f"tensorrt.Builder(...).build_serialized_network({str(job.onnx)!r}) -> {str(target)!r}"
-    return [_call(description, code, build)]
+    return [_call(description, f"tensorrt.Builder(...).build_serialized_network({str(job.onnx)!r}) -> {str(target)!r}", build)]
 
 
 def tensorrt(job: Job) -> List[ExportStep]:
@@ -291,11 +244,9 @@ def tensorrt(job: Job) -> List[ExportStep]:
 def openvino(job: Job) -> List[ExportStep]:
     """A folder with OpenVINO IR (``model.xml`` and ``model.bin``) and a model card."""
     xml = job.out / "model.xml"
-
     def convert() -> None:
         ov = load_package("openvino")
         ov.save_model(ov.convert_model(str(job.onnx)), str(xml), compress_to_fp16=job.half)
-
     code = f"openvino.save_model(openvino.convert_model({str(job.onnx)!r}), {str(xml)!r}, compress_to_fp16={job.half})"
     return [_call("convert to OpenVINO IR", code, convert), _model_card(job)]
 
@@ -305,13 +256,9 @@ def coreml(job: Job) -> List[ExportStep]:
     def convert() -> None:
         ct, torch, onnx2torch = (import_module(m) for m in ("coremltools", "torch", "onnx2torch"))
         if not hasattr(torch.jit, "trace"):
-            raise FoloError(
-                f"coremltools reads traced models, and torch {torch.__version__} can no longer trace: {COREML_INSTALL}",
-                code="export_failed",
-            )
+            raise FoloError(f"coremltools reads traced models, and torch {torch.__version__} can no longer trace: {COREML_INSTALL}", code="export_failed")
         network = onnx2torch.convert(str(job.onnx)).eval()
-        with torch.no_grad():
-            traced = torch.jit.trace(network, torch.rand(*job.shape), check_trace=False)
+        with torch.no_grad(): traced = torch.jit.trace(network, torch.rand(*job.shape), check_trace=False)
         # An image input: Core ML scales its 0..255 pixels to the 0..1 the model reads.
         image = ct.ImageType(name=job.inputs[0].name, shape=job.shape, scale=1 / 255, color_layout=ct.colorlayout.RGB)
         model = ct.convert(
@@ -321,8 +268,7 @@ def coreml(job: Job) -> List[ExportStep]:
         model.user_defined_metadata["names"] = json.dumps({str(i): n for i, n in enumerate(job.classes)}, ensure_ascii=False)
         model.save(str(job.out))
 
-    precision = "FLOAT16" if job.half else "FLOAT32"
-    code = f"coremltools.convert(torch.jit.trace(onnx2torch.convert({str(job.onnx)!r}), ...), compute_precision={precision})"
+    code = f"coremltools.convert(torch.jit.trace(onnx2torch.convert({str(job.onnx)!r}), ...), compute_precision={'FLOAT16' if job.half else 'FLOAT32'})"
     return [_call("convert to a Core ML package", code, convert)]
 
 
@@ -332,31 +278,24 @@ def rknn(job: Job) -> List[ExportStep]:
 
     def convert() -> None:
         converter = import_module("rknn.api").RKNN(verbose=False)
-
         def check(code: int, what: str) -> None:
-            if code != 0:
-                raise FoloError(f"RKNN could not {what} (error {code})", code="export_failed")
-
+            if code != 0: raise FoloError(f"RKNN could not {what} (error {code})", code="export_failed")
         try:
             check(converter.config(mean_values=[[0, 0, 0]], std_values=[[255, 255, 255]], target_platform=target), "set the target")
             check(converter.load_onnx(model=str(job.onnx)), "read the ONNX model")
             dataset = {"dataset": str(_calibration_list(Path(str(data)), job.onnx.parent))} if job.int8 else {}
             check(converter.build(do_quantization=job.int8, **dataset), "build the model")
             check(converter.export_rknn(str(job.out)), "write the model")
-        finally:
-            converter.release()
+        finally: converter.release()
 
-    code = f"rknn.api.RKNN().build(do_quantization={job.int8}) for {target}"
-    return [_call(f"convert for the {target} NPU", code, convert)]
+    return [_call(f"convert for the {target} NPU", f"rknn.api.RKNN().build(do_quantization={job.int8}) for {target}", convert)]
 
 
 def _calibration_list(data: Path, work: Path) -> Path:
     """RKNN's list of calibration images: ``data`` itself when it is a text file, else the images in that folder."""
-    if data.is_file() and data.suffix.lower() not in (".yaml", ".yml"):  # A dataset file lists folders, not images.
-        return data
+    if data.is_file() and data.suffix.lower() not in (".yaml", ".yml"): return data  # A dataset file lists folders, not images.
     images = sorted(p for p in data.rglob("*") if p.suffix.lower() in IMAGE_SUFFIXES) if data.is_dir() else []
-    if not images:
-        raise _invalid_config(f"int8 calibration needs a folder of images or a text file that lists them, got {data}")
+    if not images: raise _invalid_config(f"int8 calibration needs a folder of images or a text file that lists them, got {data}")
     listing = work / "calibration.txt"
     # Evenly spaced, because neighbouring files are often frames of one video.
     chosen = images[:: max(1, -(-len(images) // _MAX_CALIBRATION_IMAGES))]
@@ -372,8 +311,7 @@ def tflite(job: Job) -> List[ExportStep]:
     written = folder / f"{job.onnx.stem}_float{16 if job.half else 32}.tflite"
 
     def keep() -> None:
-        if not written.is_file():
-            raise FoloError(f"onnx2tf did not write {written.name}", code="export_failed")
+        if not written.is_file(): raise FoloError(f"onnx2tf did not write {written.name}", code="export_failed")
         shutil.move(str(written), str(job.out))
 
     return [
@@ -388,8 +326,7 @@ def ncnn(job: Job) -> List[ExportStep]:
     if job.tool.commands[0] == "onnx2ncnn":
         return [_program("convert to ncnn", ("onnx2ncnn", str(job.onnx), str(param), str(weights))), _model_card(job)]
     convert = _program("convert to ncnn", (
-        "pnnx", str(job.onnx), f"inputshape=[{','.join(map(str, job.shape))}]", f"ncnnparam={param}", f"ncnnbin={weights}",
-        f"fp16={int(job.half)}",
+        "pnnx", str(job.onnx), f"inputshape=[{','.join(map(str, job.shape))}]", f"ncnnparam={param}", f"ncnnbin={weights}", f"fp16={int(job.half)}",
     ), cwd=job.onnx.parent)
     # pnnx numbers the inputs and outputs instead of keeping their names.
     return [convert, _model_card(job, input_name="in0", output_names=[f"out{i}" for i in range(len(job.outputs))])]
@@ -398,11 +335,10 @@ def ncnn(job: Job) -> List[ExportStep]:
 def mnn(job: Job) -> List[ExportStep]:
     """An MNN file. ``int8`` only quantizes the weights, so it needs no images."""
     program = next((name for name in job.tool.commands if shutil.which(name)), job.tool.commands[0])
-    command = [program, "-f", "ONNX", "--modelFile", str(job.onnx), "--MNNModel", str(job.out), "--bizCode", "folo"]
-    if job.half:
-        command.append("--fp16")
-    if job.int8:
-        command += ["--weightQuantBits", "8"]
+    command = [
+        program, "-f", "ONNX", "--modelFile", str(job.onnx), "--MNNModel", str(job.out), "--bizCode", "folo",
+        *(["--fp16"] if job.half else []), *(["--weightQuantBits", "8"] if job.int8 else []),
+    ]
     return [_program("convert to MNN", command)]
 
 

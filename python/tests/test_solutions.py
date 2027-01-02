@@ -248,17 +248,14 @@ class TestSpeedEstimator(unittest.TestCase):
         for unit, want in (("m/s", 5.0), ("km/h", 18.0), ("mph", 11.184681)):
             speed = SpeedEstimator(fps=10, pixels_per_meter=20, unit=unit)
             seen = [speed.update([box(10 * i, 50), box(5, 5, 2)]) for i in range(20)]
-            self.assertEqual(seen[4], {})  # Less than the window of half a second.
+            self.assertEqual((seen[4], seen[-1][2]), ({}, 0.0))  # Less than the window of half a second.
             for now in seen[5:]: self.assertAlmostEqual(now[1], want, places=5)
-            self.assertEqual(seen[-1][2], 0.0)
             self.assertAlmostEqual(speed.speeds[1], want, places=5)
 
     def test_the_window_follows_a_change_and_smooths_jitter(self) -> None:
         speed = SpeedEstimator(fps=10, pixels_per_meter=1, unit="m/s", window=1)
         seen = [speed.update([box(x, 0)]).get(1) for x in (*range(0, 20), *([19] * 10))]
-        self.assertAlmostEqual(seen[19], 10.0)
-        self.assertAlmostEqual(seen[24], 5.0)
-        self.assertEqual(seen[29], 0.0)
+        for idx, want in ((19, 10.0), (24, 5.0), (29, 0.0)): self.assertAlmostEqual(seen[idx], want)
         shaky = SpeedEstimator(fps=10, pixels_per_meter=1, unit="m/s", window=1)
         steady = [shaky.update([box(i + (i % 2), 0)]).get(1) for i in range(30)]
         self.assertLessEqual(max(abs(v - 10) for v in steady if v is not None), 1.0)
@@ -266,39 +263,29 @@ class TestSpeedEstimator(unittest.TestCase):
     def test_a_tiny_window_takes_the_last_step(self) -> None:
         for window in (1e-9, 1e-6, 1e-3):
             speed = SpeedEstimator(fps=10, pixels_per_meter=1, unit="m/s", window=window)
-            seen = [speed.update([box(x, 0)]) for x in (0, 1, 3)]
-            self.assertEqual(seen[0], {})
-            self.assertAlmostEqual(seen[1][1], 10.0)
-            self.assertAlmostEqual(seen[2][1], 20.0)
+            got = [speed.update([box(x, 0)]) for x in (0, 1, 3)]
+            self.assertEqual(got[0], {}); self.assertAlmostEqual(got[1][1], 10.0); self.assertAlmostEqual(got[2][1], 20.0)
         still = SpeedEstimator(pixels_per_meter=1, window=1e-9)
         self.assertEqual([still.update([box(x, 0)], timestamp=1) for x in (0, 5, 9)], [{}] * 3)  # Three frames of the same time.
         late = SpeedEstimator(pixels_per_meter=1, unit="m/s", window=0.1)
         for i in range(3): seen_late = late.update([box(i, 0)], timestamp=1.8e9 + i / 10)  # Seconds since 1970 have few digits left.
         self.assertAlmostEqual(seen_late[1], 10.0, places=4)
 
-    def test_two_lines_with_times_between_the_frames(self) -> None:
+    def test_two_lines_and_turnbacks(self) -> None:
         lines = ([(100, 0), (100, 100)], [(400, 0), (400, 100)])
         speed = SpeedEstimator(fps=1, lines=lines, distance=30, unit="m/s")
         seen = [speed.update([box(x, 50)]).get(1) for x in (50, 150, 250, 350, 450, 550)]  # 300 pixels in 3 seconds.
-        self.assertEqual(seen[:4], [None] * 4)
-        self.assertAlmostEqual(seen[4], 10.0)
-        self.assertAlmostEqual(seen[5], 10.0)
+        self.assertEqual(seen[:4], [None] * 4); self.assertAlmostEqual(seen[4], 10.0); self.assertAlmostEqual(seen[5], 10.0)
         back = [speed.update([box(x, 50)])[1] for x in (450, 250, 50)]  # Twice as fast, and measured again.
-        self.assertAlmostEqual(back[0], 10.0)
-        self.assertAlmostEqual(back[2], 20.0)
-
-    def test_both_lines_in_one_step(self) -> None:
-        lines = ([(10, 0), (10, 100)], [(40, 0), (40, 100)])
-        speed = SpeedEstimator(fps=1, lines=lines, distance=6, unit="m/s")
-        speed.update([box(60, 50)])
-        self.assertAlmostEqual(speed.update([box(0, 50)])[1], 12.0)  # Half of the way, so half a second.
-
-    def test_turning_back_at_the_first_line_measures_from_the_last_time(self) -> None:
-        lines = ([(10, 0), (10, 100)], [(40, 0), (40, 100)])
-        speed = SpeedEstimator(fps=1, lines=lines, distance=6, unit="m/s")
-        for x in (5, 15, 5): self.assertEqual(speed.update([box(x, 50)]), {})
-        self.assertEqual(speed.update([box(15, 50)]), {})
-        self.assertAlmostEqual(speed.update([box(65, 50)])[1], 6 / 1.0)
+        self.assertAlmostEqual(back[0], 10.0); self.assertAlmostEqual(back[2], 20.0)
+        # Both lines in one step, and turning back at the first line measures from the last crossing.
+        narrow = ([(10, 0), (10, 100)], [(40, 0), (40, 100)])
+        s1 = SpeedEstimator(fps=1, lines=narrow, distance=6, unit="m/s")
+        s1.update([box(60, 50)])
+        self.assertAlmostEqual(s1.update([box(0, 50)])[1], 12.0)  # Half of the way, so half a second.
+        s2 = SpeedEstimator(fps=1, lines=narrow, distance=6, unit="m/s")
+        for x in (5, 15, 5, 15): self.assertEqual(s2.update([box(x, 50)]), {})
+        self.assertAlmostEqual(s2.update([box(65, 50)])[1], 6.0)
 
     def test_timestamps_and_the_missing_clock(self) -> None:
         speed = SpeedEstimator(pixels_per_meter=1, unit="m/s", window=1)
@@ -505,7 +492,7 @@ class TestObjectBlurrer(unittest.TestCase):
                     out = blurrer.apply(Results(prediction, NAMES, orig_img=self.image, tracks=tracker.update(prediction)))
                     self.assertEqual(out.getpixel((x, 50)), (255, 0, 0), (score, i))
 
-    def test_a_failed_call_uses_up_no_frame_of_hold(self) -> None:
+    def test_failed_and_warning_calls_preserve_hold_state(self) -> None:
         blurrer = ObjectBlurrer(mode="fill", color="red", hold=1)
         blurrer.apply(result([box(50, 50)]), self.image)
         for _ in range(3):
@@ -513,7 +500,6 @@ class TestObjectBlurrer(unittest.TestCase):
         out = blurrer.apply(result([]), self.image)
         self.assertEqual([out.getpixel((x, x)) == (255, 0, 0) for x in (20, 50)], [False, True])
 
-    def test_a_warning_as_an_error_uses_up_nothing(self) -> None:
         blurrer = ObjectBlurrer(mode="fill", color="red", hold=1)
         blurrer.apply(result([box(50, 50)]), self.image)
         lost = TrackResult(2, 0, 1, ())
@@ -524,10 +510,9 @@ class TestObjectBlurrer(unittest.TestCase):
         with self.assertWarns(RuntimeWarning): out = blurrer.apply(lost, self.image)
         self.assertEqual(out.getpixel((50, 50)), (255, 0, 0))
 
-    def test_a_cover_that_fails_uses_up_no_frame_of_hold(self) -> None:
-        blurrer = ObjectBlurrer(mode="fill", color="no colour", hold=1)
-        with self.assertRaises(ValueError): blurrer.apply(result([box(50, 50)]), self.image)
-        self.assertEqual((blurrer._frame, blurrer._held), (0, {}))
+        bad_color = ObjectBlurrer(mode="fill", color="no colour", hold=1)
+        with self.assertRaises(ValueError): bad_color.apply(result([box(50, 50)]), self.image)
+        self.assertEqual((bad_color._frame, bad_color._held), (0, {}))
 
     def test_the_image_must_be_there_and_fit(self) -> None:
         with self.assertRaisesRegex(folo.FoloInvalidConfigError, "pass it as the second"): ObjectBlurrer().apply([box(5, 5)])

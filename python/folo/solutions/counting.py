@@ -16,10 +16,7 @@ from ._common import (
 @dataclass(frozen=True)
 class Crossing:
     """One object that crossed the line, or the edge of the region."""
-
-    track_id: int
-    class_id: int
-    class_name: str
+    track_id: int; class_id: int; class_name: str
     #: ``in`` or ``out``.
     direction: str
     #: The number of the ``update`` that saw it, from 0.
@@ -30,13 +27,8 @@ class Crossing:
 
 class _Path:
     """Where a track was: the last point, the last clear side, and whether it met the line since then."""
-
     __slots__ = ("last", "met", "side")
-
-    def __init__(self) -> None:
-        self.last: Optional[Point] = None
-        self.side = 0
-        self.met = False
+    def __init__(self) -> None: self.last: Optional[Point] = None; self.side = 0; self.met = False
 
 
 class ObjectCounter(Solution):
@@ -129,16 +121,14 @@ class ObjectCounter(Solution):
     @staticmethod
     def _moved(path: _Path, side: int, met: bool) -> Optional[str]:
         """The direction when an object is on another side than before. Side 0 is too close to tell."""
-        if side == 0:
-            return None
+        if side == 0: return None
         before, path.side, path.met = path.side, side, False
         return ("in" if side > 0 else "out") if met and before not in (0, side) else None
 
     def draw(self, image: Any, *, bgr: bool = False) -> Any:
         """A copy of ``image`` with the line or region and the counts, as a ``PIL.Image``. Needs Pillow."""
         canvas = Canvas(image, bgr)
-        canvas.outline(self.region)
-        canvas.text(middle(self.region), f"in {self.in_count}  out {self.out_count}")
+        canvas.outline(self.region); canvas.text(middle(self.region), f"in {self.in_count}  out {self.out_count}")
         return canvas.image
 
 
@@ -155,12 +145,7 @@ Regions = Union[Mapping[str, Iterable[Point]], Iterable[Iterable[Point]]]
 
 class Visit(NamedTuple):
     """One stay of an object in a region. Times are seconds on the clock of the counter."""
-
-    region: str
-    track_id: int
-    class_name: str
-    entered: float
-    left: float
+    region: str; track_id: int; class_name: str; entered: float; left: float
 
     @property
     def seconds(self) -> float:
@@ -171,11 +156,9 @@ class Visit(NamedTuple):
 @dataclass(frozen=True)
 class RegionStatus:
     """One region after an update."""
-
     name: str
     #: Objects inside in this frame, in all and per class.
-    count: int
-    per_class: Mapping[str, int]
+    count: int; per_class: Mapping[str, int]
     #: The most objects that were inside at once.
     peak: int
     #: Seconds since each track that is inside came in.
@@ -183,9 +166,7 @@ class RegionStatus:
     #: Visits that ended in this update.
     finished: Tuple[Visit, ...]
     #: The number of visits that ended so far, and how long they took.
-    visits: int
-    mean_dwell: float
-    max_dwell: float
+    visits: int; mean_dwell: float; max_dwell: float
 
 
 class _Region:
@@ -199,10 +180,8 @@ class _Region:
         self.reset()
 
     def reset(self) -> None:
-        self.present: Dict[int, List[Any]] = {}
-        self._outside: Set[int] = set()
-        self.count = self.peak = self.visits = 0
-        self.total = self.longest = 0.0
+        self.present: Dict[int, List[Any]] = {}; self._outside: Set[int] = set()
+        self.count = self.peak = self.visits = 0; self.total = self.longest = 0.0
 
     @property
     def mean(self) -> float:
@@ -214,8 +193,7 @@ class _Region:
         entry = self.present.setdefault(_track(box), [now, now, label(box), False])
         entry[1:] = now, label(box), False
         self._outside.discard(_track(box))
-        entered: float = entry[0]
-        return now - entered
+        return float(now - entry[0])
 
     def stays(self, outside: AbstractSet[int]) -> Dict[int, float]:
         """How long each track was seen inside so far, from the first that came in. ``outside`` are those seen elsewhere now.
@@ -223,18 +201,14 @@ class _Region:
         Leaves out those that do not count yet, and those that were outside when they were last seen.
         """
         self._outside = self.present.keys() & (self._outside | outside)
-        return {
-            key: last - start for key, (start, last, _, _) in self.present.items()
-            if key not in self._outside and last - start >= self._least - SPARE
-        }
+        return {k: last - start for k, (start, last, _, _) in self.present.items() if k not in self._outside and last - start >= self._least - SPARE}
 
     def leave(self, now: float, patience: float, inside: AbstractSet[Optional[int]]) -> List[Visit]:
         """Ends the visits of tracks that were gone for longer than ``patience``. ``inside`` are those in this frame."""
         gone = []
         for key, entry in self.present.items():
             entry[3] |= key not in inside
-            if entry[3] and (not patience or now - entry[1] > patience + SPARE):  # Two frames can have the same time.
-                gone.append(key)
+            if entry[3] and (not patience or now - entry[1] > patience + SPARE): gone.append(key)  # Two frames can have the same time.
         return self.finish(gone)
 
     def finish(self, tracks: Iterable[int]) -> List[Visit]:
@@ -242,9 +216,7 @@ class _Region:
         ended = [Visit(self.name, key, name, start, last) for key in tracks for start, last, name, _ in (self.present.pop(key),)]
         ended = [visit for visit in ended if visit.seconds >= self._least - SPARE]
         for visit in ended:
-            self.visits += 1
-            self.total += visit.seconds
-            self.longest = max(self.longest, visit.seconds)
+            self.visits += 1; self.total += visit.seconds; self.longest = max(self.longest, visit.seconds)
         return ended
 
 
@@ -257,15 +229,13 @@ class Zones(Solution):
         super().__init__(classes, anchor)
         named = regions.items() if isinstance(regions, Mapping) else ((str(i), region) for i, region in enumerate(regions, 1))
         self._regions = [_Region(str(name), points(corners, f"region {name}", least=3), least) for name, corners in named]
-        if not self._regions:
-            raise _invalid_config(f"{type(self).__name__} needs at least one polygon, got none")
+        if not self._regions: raise _invalid_config(f"{type(self).__name__} needs at least one polygon, got none")
         self._clock, self._patience = Clock(fps), number(patience, "patience", least=0)
 
     def reset(self) -> None:
         """Forgets every object and visit, and starts the clock again."""
         self._clock.reset()
-        for region in self._regions:
-            region.reset()
+        for region in self._regions: region.reset()
 
     def finish(self) -> List[Visit]:
         """Ends the visits that are still going on, for the end of a video, and returns them."""
