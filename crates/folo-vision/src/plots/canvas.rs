@@ -11,57 +11,34 @@ use folo_data::dataset::seg::BitMask;
 use super::font::Font;
 use super::palette::{Rgb, over};
 
-/// A pixel rectangle, `x0..x1` by `y0..y1`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Rect {
-    /// Left edge.
-    pub x0: i32,
-    /// Top edge.
-    pub y0: i32,
-    /// Right edge, exclusive.
-    pub x1: i32,
-    /// Bottom edge, exclusive.
-    pub y1: i32,
+pub_structs! {
+    /// A pixel rectangle, `x0..x1` by `y0..y1`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Rect {
+        pub x0: i32 => "Left edge.",
+        pub y0: i32 => "Top edge.",
+        pub x1: i32 => "Right edge, exclusive.",
+        pub y1: i32 => "Bottom edge, exclusive.",
+    }
 }
 
 impl Rect {
-    /// A rectangle from its edges.
-    pub const fn new(x0: i32, y0: i32, x1: i32, y1: i32) -> Self {
-        Rect { x0, y0, x1, y1 }
-    }
-
-    /// Width in pixels, at most `i32::MAX`.
-    pub fn width(&self) -> i32 {
-        self.x1.saturating_sub(self.x0)
-    }
-
-    /// Height in pixels, at most `i32::MAX`.
-    pub fn height(&self) -> i32 {
-        self.y1.saturating_sub(self.y0)
-    }
-
-    /// The part inside both rectangles. Its width or height is not positive when there is none.
-    fn overlap(&self, o: &Rect) -> Rect {
-        Rect::new(self.x0.max(o.x0), self.y0.max(o.y0), self.x1.min(o.x1), self.y1.min(o.y1))
-    }
+    short_fns!(
+        pub const fn new(x0: i32, y0: i32, x1: i32, y1: i32) -> Self => Rect { x0, y0, x1, y1 } => "A rectangle from its edges.";
+    );
+    short_fns!(
+        pub fn width(&self) -> i32 => self.x1.saturating_sub(self.x0) => "Width in pixels, at most `i32::MAX`.";
+        pub fn height(&self) -> i32 => self.y1.saturating_sub(self.y0) => "Height in pixels, at most `i32::MAX`.";
+        fn overlap(&self, o: &Rect) -> Rect => Rect::new(self.x0.max(o.x0), self.y0.max(o.y0), self.x1.min(o.x1), self.y1.min(o.y1)) => "The part inside both rectangles. Its width or height is not positive when there is none.";
+    );
 }
 
-fn is_finite(p: &(f32, f32)) -> bool {
-    p.0.is_finite() && p.1.is_finite()
-}
-
-/// Whether a line of this width or a circle of this radius shows anything.
-fn is_size(v: f32) -> bool {
-    v > 0.0 && v.is_finite()
-}
-
-fn wide(p: (f32, f32)) -> (f64, f64) {
-    (p.0.into(), p.1.into())
-}
-
-fn distance(a: (f64, f64), b: (f64, f64)) -> f64 {
-    (b.0 - a.0).hypot(b.1 - a.1)
-}
+short_fns!(
+    fn is_finite(p: &(f32, f32)) -> bool => p.0.is_finite() && p.1.is_finite() => "Whether both coordinates are finite.";
+    fn is_size(v: f32) -> bool => v > 0.0 && v.is_finite() => "Whether a line of this width or a circle of this radius shows anything.";
+    fn wide(p: (f32, f32)) -> (f64, f64) => (p.0.into(), p.1.into()) => "Promote pixel coordinates to `f64`.";
+    fn distance(a: (f64, f64), b: (f64, f64)) -> f64 => (b.0 - a.0).hypot(b.1 - a.1) => "Euclidean distance between two points.";
+);
 
 /// The pixels a line through `points` can touch, `half` wide to each side.
 fn around<'a>(points: impl IntoIterator<Item = &'a (f32, f32)>, half: f32) -> Rect {
@@ -74,29 +51,21 @@ fn around<'a>(points: impl IntoIterator<Item = &'a (f32, f32)>, half: f32) -> Re
     Rect::new(near(lo.0), near(lo.1), far(hi.0), far(hi.1))
 }
 
-/// How a line is drawn.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Stroke {
-    /// Line colour.
-    pub color: Rgb,
-    /// Line width in pixels. Without a positive, finite width nothing is drawn.
-    pub width: f32,
-    /// Lengths of a dash and of the gap after it, in pixels. `None` draws a solid line, and so does a length that is not
-    /// positive. The pattern starts at the first point of a line; when that is more than 2^53 pixels away, the place of
-    /// the dashes on the canvas is approximate.
-    pub dash: Option<(f32, f32)>,
+pub_structs! {
+    /// How a line is drawn.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct Stroke {
+        pub color: Rgb => "Line colour.",
+        pub width: f32 => "Line width in pixels. Without a positive, finite width nothing is drawn.",
+        pub dash: Option<(f32, f32)> => "Lengths of a dash and of the gap after it, in pixels. `None` draws a solid line, and so does a length that is not positive. The pattern starts at the first point of a line; when that is more than 2^53 pixels away, the place of the dashes on the canvas is approximate.",
+    }
 }
 
 impl Stroke {
-    /// A solid line.
-    pub const fn solid(color: Rgb, width: f32) -> Self {
-        Stroke { color, width, dash: None }
-    }
-
-    /// A line of `on` pixels drawn and `off` pixels skipped.
-    pub const fn dashed(color: Rgb, width: f32, on: f32, off: f32) -> Self {
-        Stroke { color, width, dash: Some((on, off)) }
-    }
+    short_fns!(
+        pub const fn solid(color: Rgb, width: f32) -> Self => Stroke { color, width, dash: None } => "A solid line.";
+        pub const fn dashed(color: Rgb, width: f32, on: f32, off: f32) -> Self => Stroke { color, width, dash: Some((on, off)) } => "A line of `on` pixels drawn and `off` pixels skipped.";
+    );
 }
 
 /// Which point of a text its position names.
@@ -110,34 +79,23 @@ pub enum Align {
     End,
 }
 
-/// How a text is drawn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TextStyle {
-    /// Font.
-    pub font: Font,
-    /// Draw thicker strokes.
-    pub bold: bool,
-    /// Text colour.
-    pub color: Rgb,
-    /// What the position refers to.
-    pub align: Align,
+pub_structs! {
+    /// How a text is drawn.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct TextStyle {
+        pub font: Font => "Font.",
+        pub bold: bool => "Draw thicker strokes.",
+        pub color: Rgb => "Text colour.",
+        pub align: Align => "What the position refers to.",
+    }
 }
 
 impl TextStyle {
-    /// Regular-weight text placed by its start.
-    pub const fn new(font: Font, color: Rgb) -> Self {
-        TextStyle { font, bold: false, color, align: Align::Start }
-    }
-
-    /// The same style in bold.
-    pub const fn bold(self) -> Self {
-        TextStyle { bold: true, ..self }
-    }
-
-    /// The same style with another alignment.
-    pub const fn align(self, align: Align) -> Self {
-        TextStyle { align, ..self }
-    }
+    short_fns!(
+        pub const fn new(font: Font, color: Rgb) -> Self => TextStyle { font, bold: false, color, align: Align::Start } => "Regular-weight text placed by its start.";
+        pub const fn bold(self) -> Self => TextStyle { bold: true, ..self } => "The same style in bold.";
+        pub const fn align(self, align: Align) -> Self => TextStyle { align, ..self } => "The same style with another alignment.";
+    );
 
     fn offset(&self, text: &str) -> i32 {
         match self.align {
@@ -155,30 +113,13 @@ pub struct Canvas {
 }
 
 impl Canvas {
-    /// A canvas filled with one colour.
-    pub fn new(width: u32, height: u32, fill: Rgb) -> Self {
-        Canvas { img: Image::new(width, height, fill) }
-    }
-
-    /// Draws on an existing image.
-    pub fn from_image(img: Image) -> Self {
-        Canvas { img }
-    }
-
-    /// The finished image.
-    pub fn into_image(self) -> Image {
-        self.img
-    }
-
-    /// The whole canvas as a rectangle.
-    pub fn bounds(&self) -> Rect {
-        Rect::new(0, 0, self.img.width as i32, self.img.height as i32)
-    }
-
-    /// Fills a rectangle.
-    pub fn fill_rect(&mut self, r: Rect, color: Rgb) {
-        self.img.fill_rect(r.x0.into(), r.y0.into(), r.x1.into(), r.y1.into(), color);
-    }
+    short_fns!(
+        pub fn new(width: u32, height: u32, fill: Rgb) -> Self => Canvas { img: Image::new(width, height, fill) } => "A canvas filled with one colour.";
+        pub fn from_image(img: Image) -> Self => Canvas { img } => "Draws on an existing image.";
+        pub fn into_image(self) -> Image => self.img => "The finished image.";
+        pub fn bounds(&self) -> Rect => Rect::new(0, 0, self.img.width as i32, self.img.height as i32) => "The whole canvas as a rectangle.";
+        pub fn fill_rect(&mut self, r: Rect, color: Rgb) => self.img.fill_rect(r.x0.into(), r.y0.into(), r.x1.into(), r.y1.into(), color) => "Fills a rectangle.";
+    );
 
     /// Lays `color` over a rectangle with `alpha` in `0..=1`.
     pub fn blend_rect(&mut self, r: Rect, color: Rgb, alpha: f32) {

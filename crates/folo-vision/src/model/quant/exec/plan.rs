@@ -82,9 +82,14 @@ pub struct Int8Plan {
 }
 
 impl Int8Plan {
-    /// The plan of `cal`.
-    pub fn new(cal: Calibration) -> Self {
-        Self::new_inner(cal, None)
+    crate::short_fns! {
+        pub fn new(cal: Calibration) -> Self => Self::new_inner(cal, None) => "The plan of `cal`.";
+        pub fn calibration(&self) -> &Calibration => &self.cal => "The calibration.";
+        pub fn scratch_stats(&self) -> ScratchStats => self.stats.lock().map(|g| *g).unwrap_or_default() => "Cumulative activation scratch-buffer reuse and allocation counters across completed forwards on this plan.";
+        #[inline] pub(crate) fn is_invalidated(&self) -> bool => self.invalidated.load(Ordering::Acquire) => "Whether this plan has been invalidated by weight mutation.";
+        pub(crate) fn invalidate(&self) => { self.invalidated.store(true, Ordering::Release); if let Ok(mut v) = self.scratch.lock() { v.clear(); } } => "Invalidates the plan and releases cached scratch pools.";
+        #[inline] pub(super) fn is_f32(&self, name: &str) -> bool => self.has_f32_convs && self.boundaries.get(name).is_some_and(|&idx| self.boundary_list[idx].1.is_f32) => "Whether conv `name` is configured to run in `f32`.";
+        pub(super) fn checkout_scratch(&self) -> ScratchPool => self.scratch.lock().ok().and_then(|mut v| v.pop()).unwrap_or_default() => "Checks out a warm [`ScratchPool`] or creates a fresh one.";
     }
 
     /// The plan of `cal`, recording `module`'s current tensor `(id, storage_version)` stamp when `cal.weights`
@@ -139,25 +144,6 @@ impl Int8Plan {
         }
     }
 
-    /// The calibration.
-    pub fn calibration(&self) -> &Calibration {
-        &self.cal
-    }
-    /// Cumulative activation scratch-buffer reuse and allocation counters across completed forwards on this plan.
-    pub fn scratch_stats(&self) -> ScratchStats {
-        self.stats.lock().map(|g| *g).unwrap_or_default()
-    }
-    #[inline]
-    pub(crate) fn is_invalidated(&self) -> bool {
-        self.invalidated.load(Ordering::Acquire)
-    }
-    pub(crate) fn invalidate(&self) {
-        self.invalidated.store(true, Ordering::Release);
-        if let Ok(mut v) = self.scratch.lock() {
-            v.clear();
-        }
-    }
-
     /// Whether this plan is still valid for `module`'s current weights. Fast-paths in O(tensors) atomic reads
     /// when no tensor storage changed; if any tensor changed on a fingerprinted calibration, re-verifies the
     /// fingerprint and either refreshes the stamp (if weights still match) or permanently invalidates the plan.
@@ -187,11 +173,6 @@ impl Int8Plan {
             self.invalidate();
             false
         }
-    }
-
-    #[inline]
-    pub(super) fn is_f32(&self, name: &str) -> bool {
-        self.has_f32_convs && self.boundaries.get(name).is_some_and(|&idx| self.boundary_list[idx].1.is_f32)
     }
 
     /// Fast O(1) boundary hit check using a cached slot index from [`ScratchPool`].
@@ -250,10 +231,6 @@ impl Int8Plan {
         }
         let gs = self.cal.channel_params(name, c)?;
         Ok((GridOwner::Owned(Arc::new(BoundaryGrids::new(gs))), self.is_f32(name), None))
-    }
-
-    pub(super) fn checkout_scratch(&self) -> ScratchPool {
-        self.scratch.lock().ok().and_then(|mut v| v.pop()).unwrap_or_default()
     }
 
     pub(super) fn checkin_scratch(&self, mut pool: ScratchPool, prev_stats: ScratchStats) {

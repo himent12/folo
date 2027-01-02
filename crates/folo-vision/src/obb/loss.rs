@@ -18,29 +18,43 @@ use crate::loss::{ClsLossKind, LossConfig, cls_loss_sum, o2m_weight};
 /// How fast the angle term fades as a box gets longer: its weight is `exp(-ln²(w / h) / ANGLE_LAMBDA²)`.
 const ANGLE_LAMBDA: f64 = 3.0;
 
-/// OBB loss weights and assigner settings.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ObbLossConfig {
-    /// Weight of the ProbIoU term.
-    pub box_gain: f32,
-    /// Weight of the classification term.
-    pub cls_gain: f32,
-    /// Weight of the distribution focal loss of the four distances.
-    pub dfl_gain: f32,
-    /// Weight of the angle term, which tells apart the orientations of nearly square boxes. ProbIoU cannot.
-    pub angle_gain: f32,
-    /// Classification loss: BCE, varifocal or quality focal.
-    pub cls_loss: ClsLossKind,
-    /// Weight of the negatives in the varifocal loss.
-    pub vfl_alpha: f32,
-    /// Focal exponent of the negatives in the varifocal loss.
-    pub vfl_gamma: f32,
-    /// Focal exponent of the quality focal loss.
-    pub qfl_beta: f32,
-    /// Task-aligned assigner settings. The scale-dependent options for small upright boxes (`nwd_weight`,
-    /// `stal_min_px`) do not apply to rotated boxes and must be 0.
-    pub tal: TalConfig,
+crate::pub_structs! {
+    /// OBB loss weights and assigner settings.
+    #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct ObbLossConfig {
+        pub box_gain: f32 => "Weight of the ProbIoU term.",
+        pub cls_gain: f32 => "Weight of the classification term.",
+        pub dfl_gain: f32 => "Weight of the distribution focal loss of the four distances.",
+        pub angle_gain: f32 => "Weight of the angle term, which tells apart the orientations of nearly square boxes. ProbIoU cannot.",
+        pub cls_loss: ClsLossKind => "Classification loss: BCE, varifocal or quality focal.",
+        pub vfl_alpha: f32 => "Weight of the negatives in the varifocal loss.",
+        pub vfl_gamma: f32 => "Focal exponent of the negatives in the varifocal loss.",
+        pub qfl_beta: f32 => "Focal exponent of the quality focal loss.",
+        pub tal: TalConfig => "Task-aligned assigner settings. The scale-dependent options for small upright boxes (`nwd_weight`, `stal_min_px`) do not apply to rotated boxes and must be 0.",
+    }
+    /// The weighted loss terms of one batch. Not multiplied by the batch size.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+    pub struct ObbLossItems {
+        #[serde(rename = "box")] pub box_: f32 => "ProbIoU term.",
+        pub cls: f32 => "Classification term.",
+        pub dfl: f32 => "Distribution focal loss.",
+        pub angle: f32 => "Angle term.",
+    }
+    /// The result of [`obb_loss`].
+    #[derive(Clone, Debug)]
+    pub struct ObbLossOutput {
+        pub total: Tensor => "`batch · (box + cls + dfl + angle)`, a scalar on the outputs' device.",
+        pub items: ObbLossItems => "The terms.",
+        pub num_fg: usize => "Anchors assigned to an object.",
+    }
+    /// One anchor matched to an object.
+    #[derive(Clone, Debug)]
+    pub(super) struct Positive {
+        pub(super) image: usize, pub(super) anchor: usize,
+        pub(super) score: f64 => "Alignment score: the class target, and the weight of the regression terms.",
+        pub(super) gt: ObbBox, pub(super) class: usize,
+    }
 }
 
 impl Default for ObbLossConfig {
@@ -95,20 +109,6 @@ impl ObbLossConfig {
     }
 }
 
-/// The weighted loss terms of one batch. Not multiplied by the batch size.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct ObbLossItems {
-    /// ProbIoU term.
-    #[serde(rename = "box")]
-    pub box_: f32,
-    /// Classification term.
-    pub cls: f32,
-    /// Distribution focal loss.
-    pub dfl: f32,
-    /// Angle term.
-    pub angle: f32,
-}
-
 impl ObbLossItems {
     /// Sum of the terms.
     pub fn total(&self) -> f32 {
@@ -124,28 +124,6 @@ impl ObbLossItems {
             angle: f(self.angle, o.angle),
         }
     }
-}
-
-/// The result of [`obb_loss`].
-#[derive(Clone, Debug)]
-pub struct ObbLossOutput {
-    /// `batch · (box + cls + dfl + angle)`, a scalar on the outputs' device.
-    pub total: Tensor,
-    /// The terms.
-    pub items: ObbLossItems,
-    /// Anchors assigned to an object.
-    pub num_fg: usize,
-}
-
-/// One anchor matched to an object.
-#[derive(Clone, Debug)]
-pub(super) struct Positive {
-    pub(super) image: usize,
-    pub(super) anchor: usize,
-    /// Alignment score: the class target, and the weight of the regression terms.
-    pub(super) score: f64,
-    pub(super) gt: ObbBox,
-    pub(super) class: usize,
 }
 
 /// The loss of one branch of an OBB model.

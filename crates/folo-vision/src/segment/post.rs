@@ -12,38 +12,33 @@ use crate::error::{Error, Result};
 use crate::nms::{Detection, NmsConfig};
 use crate::task_head::{gather_anchors, host_f32, select, to_image};
 
-/// Post-processing settings.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SegPredictConfig {
-    /// Thresholds and NMS. Box fusion, score rules and soft NMS are not supported.
-    pub nms: NmsConfig,
-    /// A pixel belongs to the object when its probability is above this.
-    pub mask_threshold: f32,
-    /// Also return the probabilities ([`SegDetection::probs`]).
-    pub probs: bool,
-    /// Also return outlines ([`SegDetection::polygons`]).
-    pub polygons: bool,
-}
+pub_structs! {
+    /// Post-processing settings.
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct SegPredictConfig {
+        pub nms: NmsConfig => "Thresholds and NMS. Box fusion, score rules and soft NMS are not supported.",
+        pub mask_threshold: f32 => "A pixel belongs to the object when its probability is above this.",
+        pub probs: bool => "Also return the probabilities ([`SegDetection::probs`]).",
+        pub polygons: bool => "Also return outlines ([`SegDetection::polygons`]).",
+    }
 
-impl Default for SegPredictConfig {
-    fn default() -> Self {
-        SegPredictConfig { nms: NmsConfig::default(), mask_threshold: 0.5, probs: false, polygons: false }
+    /// A detected object with its mask, in pixels of the original image.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct SegDetection {
+        pub detection: Detection => "Box, score and class.",
+        pub mask: BitMask => "The object's pixels. The mask has the size of the image and is empty outside the box.",
+        pub probs: Option<Vec<f32>> => "Row-major mask probabilities of the whole image, 0 outside the box.",
+        pub polygons: Option<Vec<Vec<[f32; 2]>>> => "The mask's outlines, largest first ([`mask_polygons`]).",
     }
 }
 
-/// A detected object with its mask, in pixels of the original image.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SegDetection {
-    /// Box, score and class.
-    pub detection: Detection,
-    /// The object's pixels. The mask has the size of the image and is empty outside the box.
-    pub mask: BitMask,
-    /// Row-major mask probabilities of the whole image, 0 outside the box.
-    pub probs: Option<Vec<f32>>,
-    /// The mask's outlines, largest first ([`mask_polygons`]).
-    pub polygons: Option<Vec<Vec<[f32; 2]>>>,
-}
+impl_default!(SegPredictConfig {
+    nms: NmsConfig::default(),
+    mask_threshold: 0.5,
+    probs: false,
+    polygons: false
+});
 
 /// Where a pixel samples the prototypes along one axis: two neighbours and the weight of the second.
 struct Sample {

@@ -20,41 +20,17 @@ use crate::test_util::{
 };
 use crate::train::{EpochHook, TrainConfig, TrainData, TrainOptions, Trainer};
 
-pub(super) fn sparse_v2_cfg(scale: &str, nc: usize, k: usize, layers: usize) -> FoloV2Config {
-    FoloV2Config::new(scale, nc).unwrap().with_sparse_refine_k(k).with_sparse_refine_layers(layers)
-}
-
-pub(super) fn leaf(t: &Tensor) -> Tensor {
-    t.detach().requires_grad_()
-}
-
-pub(super) fn leaf_on(t: &Tensor, dev: Device, grad: bool) -> Tensor {
-    let x = if t.device() == dev { t.detach() } else { t.to_device(dev).unwrap().detach() };
-    if grad { x.requires_grad_() } else { x }
-}
-
-pub(super) fn bits_of(t: &Tensor) -> Vec<u32> {
-    f32v(t).into_iter().map(f32::to_bits).collect()
-}
-
-pub(super) fn v2_model(cfg: FoloV2Config, seed: u64) -> FoloV2Model {
-    FoloV2Model::with_rng(cfg, &mut Rng::seed(seed)).unwrap()
-}
-
-pub(super) fn sparse_of(m: &FoloV2Model) -> &SparseQueryRefiner {
-    m.head.sparse.as_ref().unwrap()
-}
-
-pub(super) fn weighted_triple(
-    b: &Tensor,
-    c: &Tensor,
-    i: &Tensor,
-    wb: &Tensor,
-    wc: &Tensor,
-    wi: &Tensor,
-) -> folo_core::Result<Tensor> {
-    b.mul(wb)?.mean_all()?.add(&c.mul(wc)?.mean_all()?)?.add(&i.mul(wi)?.mean_all()?)
-}
+crate::short_fns!(
+    pub(super) fn sparse_v2_cfg(scale: &str, nc: usize, k: usize, layers: usize) -> FoloV2Config => FoloV2Config::new(scale, nc).unwrap().with_sparse_refine_k(k).with_sparse_refine_layers(layers);
+    pub(super) fn leaf(t: &Tensor) -> Tensor => t.detach().requires_grad_();
+    pub(super) fn leaf_on(t: &Tensor, dev: Device, grad: bool) -> Tensor => { let x = if t.device() == dev { t.detach() } else { t.to_device(dev).unwrap().detach() }; if grad { x.requires_grad_() } else { x } };
+    pub(super) fn bits_of(t: &Tensor) -> Vec<u32> => f32v(t).into_iter().map(f32::to_bits).collect();
+    pub(super) fn v2_model(cfg: FoloV2Config, seed: u64) -> FoloV2Model => FoloV2Model::with_rng(cfg, &mut Rng::seed(seed)).unwrap();
+    pub(super) fn sparse_of(m: &FoloV2Model) -> &SparseQueryRefiner => m.head.sparse.as_ref().unwrap();
+    pub(super) fn weighted_triple(b: &Tensor, c: &Tensor, i: &Tensor, wb: &Tensor, wc: &Tensor, wi: &Tensor) -> folo_core::Result<Tensor> => b.mul(wb)?.mean_all()?.add(&c.mul(wc)?.mean_all()?)?.add(&i.mul(wi)?.mean_all()?);
+    pub(super) fn param_count(m: &dyn Module) -> usize => m.parameters().iter().map(Tensor::numel).sum();
+    pub(super) fn small_refiner(layers: usize, reg_max: usize, nc: usize, iou: bool, rng: &mut Rng) -> SparseQueryRefiner => { let sp = small_refiner_raw(layers, false, reg_max, nc, iou, rng); randomize_sparse(&sp, rng); sp };
+);
 
 #[track_caller]
 pub(super) fn assert_close_triple(
@@ -199,10 +175,6 @@ pub(super) fn assert_head_eq(
     }
 }
 
-pub(super) fn param_count(m: &dyn Module) -> usize {
-    m.parameters().iter().map(Tensor::numel).sum()
-}
-
 pub(super) fn randomize_sparse(sp: &SparseQueryRefiner, rng: &mut Rng) {
     let _g = no_grad();
     for blk in sp.layers.items() {
@@ -246,18 +218,6 @@ pub(super) fn small_refiner_raw(
     .unwrap()
     .with_iterative(iterative)
     .unwrap()
-}
-
-pub(super) fn small_refiner(
-    layers: usize,
-    reg_max: usize,
-    nc: usize,
-    iou: bool,
-    rng: &mut Rng,
-) -> SparseQueryRefiner {
-    let sp = small_refiner_raw(layers, false, reg_max, nc, iou, rng);
-    randomize_sparse(&sp, rng);
-    sp
 }
 
 pub(super) fn small_inputs(
@@ -377,12 +337,10 @@ pub(super) fn assert_plan_replays(m: &FoloV2Model, x: &Tensor, tag: &str) -> sup
 
 pub(super) struct StopAfterEpoch(pub u32);
 impl EpochHook for StopAfterEpoch {
-    fn pauses(&mut self, epoch: u32) -> bool {
-        epoch == self.0
-    }
-    fn pause(&mut self, _epoch: u32, stop: &AtomicBool) {
-        stop.store(true, Ordering::Relaxed);
-    }
+    crate::short_fns!(
+        fn pauses(&mut self, epoch: u32) -> bool => epoch == self.0;
+        fn pause(&mut self, _epoch: u32, stop: &AtomicBool) => stop.store(true, Ordering::Relaxed);
+    );
 }
 
 #[test]

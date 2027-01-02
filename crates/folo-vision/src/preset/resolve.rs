@@ -34,20 +34,16 @@ pub const DEFAULT_MAX_DET: usize = 300;
 const COCO_REG_MAX: usize = 16;
 const COCO_STRIDES: [u32; 3] = [8, 16, 32];
 
-/// Checkpoint capability tier that guides checkpoint-aware preset selection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum CheckpointTier {
-    /// Standard 3-channel `o2m` DFL checkpoint (`reg_max = 16`, strides `[8, 16, 32]`, no `iou_head`)
-    /// with the 80 canonical COCO classes (e.g. `models-v2` `folo-n` and `folo-s`).
-    CocoO2m,
-    /// `o2m` DFL checkpoint (`reg_max >= 2`, no `iou_head`) with custom/non-COCO classes or non-standard geometry.
-    CustomO2m,
-    /// FOLO v2 `o2m` checkpoint with its own `iou_head` localization-quality branch.
-    IouHeadO2m,
-    /// One-to-one (`o2o`) NMS-free evaluation head.
-    O2o,
-    /// Non-standard `o2m` checkpoint without usable DFL bins (`reg_max < 2`).
-    NonStandard,
+pub_enums! {
+    /// Checkpoint capability tier that guides checkpoint-aware preset selection.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum CheckpointTier {
+        CocoO2m => "Standard 3-channel `o2m` DFL checkpoint (`reg_max = 16`, strides `[8, 16, 32]`, no `iou_head`) with the 80 canonical COCO classes (e.g. `models-v2` `folo-n` and `folo-s`).",
+        CustomO2m => "`o2m` DFL checkpoint (`reg_max >= 2`, no `iou_head`) with custom/non-COCO classes or non-standard geometry.",
+        IouHeadO2m => "FOLO v2 `o2m` checkpoint with its own `iou_head` localization-quality branch.",
+        O2o => "One-to-one (`o2o`) NMS-free evaluation head.",
+        NonStandard => "Non-standard `o2m` checkpoint without usable DFL bins (`reg_max < 2`).",
+    }
 }
 
 impl CheckpointTier {
@@ -63,39 +59,19 @@ impl CheckpointTier {
     }
 }
 
-/// Static capabilities of a detector checkpoint, extracted from a loaded [`Detector`] or `.folo` [`Metadata`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CheckpointProfile {
-    /// Architecture identifier (`"folo-n"`, `"folo2-s"`, ...).
-    pub arch: String,
-    /// Model family (`"folo"` or `"folo2"`).
-    pub family: String,
-    /// Scale suffix (`"n"`, `"s"`, `"m"`, `"l"`, `"x"`).
-    pub scale: String,
-    /// Default evaluation head mode (`O2m` or `O2o`).
-    pub default_head: HeadMode,
-    /// Whether the checkpoint contains a one-to-one (`o2o`) branch.
-    pub has_o2o: bool,
-    /// Whether the checkpoint has a FOLO v2 `iou_head` quality branch.
-    pub has_iou_head: bool,
-    /// Number of DFL bins per side (`reg_max`).
-    pub reg_max: usize,
-    /// Expected input channels (`3` for RGB).
-    pub in_channels: usize,
-    /// Detection head strides (`[8, 16, 32]`).
-    pub strides: [u32; 3],
-    /// Model's default/training square image size (`folo.imgsz`).
-    pub imgsz: u32,
-    /// True when class names match the 80 canonical MS COCO classes.
-    pub is_coco_classes: bool,
-    /// True when this checkpoint is a known published COCO release or explicitly carries
-    /// `folo.coco_fit = "true"` compatibility metadata.
-    ///
-    /// Prevents custom checkpoints fine-tuned on non-COCO data while retaining the 80 COCO class
-    /// names from silently inheriting COCO-fitted `dfl-rank` and RGB `refine_edges` rules.
-    pub coco_fit: bool,
-    /// True when the loaded detector has an active CPU int8 calibration plan.
-    pub is_int8: bool,
+pub_structs! {
+    /// Static capabilities of a detector checkpoint, extracted from a loaded [`Detector`] or `.folo` [`Metadata`].
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct CheckpointProfile {
+        pub arch: String => "Architecture identifier (`\"folo-n\"`, `\"folo2-s\"`, ...).", pub family: String => "Model family (`\"folo\"` or `\"folo2\"`).",
+        pub scale: String => "Scale suffix (`\"n\"`, `\"s\"`, `\"m\"`, `\"l\"`, `\"x\"`).", pub default_head: HeadMode => "Default evaluation head mode (`O2m` or `O2o`).",
+        pub has_o2o: bool => "Whether the checkpoint contains a one-to-one (`o2o`) branch.", pub has_iou_head: bool => "Whether the checkpoint has a FOLO v2 `iou_head` quality branch.",
+        pub reg_max: usize => "Number of DFL bins per side (`reg_max`).", pub in_channels: usize => "Expected input channels (`3` for RGB).",
+        pub strides: [u32; 3] => "Detection head strides (`[8, 16, 32]`).", pub imgsz: u32 => "Model's default/training square image size (`folo.imgsz`).",
+        pub is_coco_classes: bool => "True when class names match the 80 canonical MS COCO classes.",
+        pub coco_fit: bool => "True when this checkpoint is a known published COCO release or explicitly carries `folo.coco_fit = \"true\"` compatibility metadata. Prevents custom checkpoints fine-tuned on non-COCO data while retaining the 80 COCO class names from silently inheriting COCO-fitted `dfl-rank` and RGB `refine_edges` rules.",
+        pub is_int8: bool => "True when the loaded detector has an active CPU int8 calibration plan.",
+    }
 }
 
 impl CheckpointProfile {
@@ -190,28 +166,20 @@ impl CheckpointProfile {
     }
 }
 
-/// Multi-view inference context, used to detect combinations incompatible with single-pass RGB edge refinement.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum MultiViewMode {
-    /// One detector pass per image (square, `rect`, `fit_area`, or `auto_size`).
-    #[default]
-    SinglePass,
-    /// SAHI overlapping tiled inference (`--tile`).
-    Tile,
-    /// Multi-scale / horizontal-flip Test-Time Augmentation (`--tta`).
-    Tta,
-    /// Two-view paired mirrored inference (`--paired-imgsz`).
-    Paired,
-    /// Four-view image pyramid inference (`--pyramid-sizes`).
-    Pyramid,
+pub_enums! {
+    /// Multi-view inference context, used to detect combinations incompatible with single-pass RGB edge refinement.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub enum MultiViewMode {
+        #[default] SinglePass => "One detector pass per image (square, `rect`, `fit_area`, or `auto_size`).",
+        Tile => "SAHI overlapping tiled inference (`--tile`).",
+        Tta => "Multi-scale / horizontal-flip Test-Time Augmentation (`--tta`).",
+        Paired => "Two-view paired mirrored inference (`--paired-imgsz`).",
+        Pyramid => "Four-view image pyramid inference (`--pyramid-sizes`).",
+    }
 }
 
 impl MultiViewMode {
-    /// True when single-pass RGB edge refinement (`refine_edges`) can run in this mode.
-    #[inline]
-    pub fn supports_refine_edges(self) -> bool {
-        matches!(self, Self::SinglePass)
-    }
+    short_fns!(#[inline] pub fn supports_refine_edges(self) -> bool => matches!(self, Self::SinglePass) => "True when single-pass RGB edge refinement (`refine_edges`) can run in this mode.";);
 
     /// Human-readable name for error and advisory messages.
     pub fn as_str(self) -> &'static str {
@@ -225,103 +193,47 @@ impl MultiViewMode {
     }
 }
 
-/// Explicit per-field caller overrides that supersede preset and task defaults.
-///
-/// Any `None` field takes the resolved preset/task default; any `Some(v)` field is treated as an
-/// explicit user override and recorded in [`ResolvedInference::overrides`].
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct PresetOverrides {
-    /// Explicit input size (`imgsz`).
-    pub imgsz: Option<u32>,
-    /// Explicit rectangular letterbox policy (`true` trims padding to stride 32; `false` forces square).
-    pub rect: Option<bool>,
-    /// Explicit confidence threshold.
-    pub conf: Option<f32>,
-    /// Explicit NMS IoU threshold.
-    pub iou: Option<f32>,
-    /// Explicit maximum detections per image.
-    pub max_det: Option<usize>,
-    /// Explicit multi-label candidate extraction override.
-    pub multi_label: Option<bool>,
-    /// Explicit detection head branch override (`o2m` or `o2o`).
-    pub head: Option<HeadMode>,
-    /// Explicit post-NMS box fusion override.
-    pub fusion: Option<BoxFusion>,
-    /// Explicit cluster IoU threshold for box fusion.
-    pub fusion_iou: Option<f32>,
-    /// Explicit post-NMS score rule override.
-    pub score: Option<ScoreRule>,
-    /// Explicit NMS suppression rule override.
-    pub nms_kind: Option<NmsKind>,
-    /// Explicit FOLO v2 localization-quality fusion exponent override.
-    pub iou_alpha: Option<f32>,
-    /// Explicit post-rank IoU logit calibration blend weight override (`0..=1`; requires `iou_alpha == 0.0`).
-    pub iou_rank_blend: Option<f32>,
-    /// Explicit runtime DFL-Rank readout table override (requires `score == ScoreRule::DflRank`).
-    pub rank_table: Option<Arc<LoadedRankTable>>,
-    /// Explicit RGB edge refinement override.
-    pub refine_edges: Option<bool>,
-    /// Explicit Box-Edges area-fraction gate (`(0.0, 1.0]`; requires `refine_edges == true`).
-    pub edge_max_area_frac: Option<f32>,
-    /// Explicit runtime Box-Edges coefficient table override (requires `refine_edges == true`).
-    pub edge_table: Option<Arc<LoadedEdgeTable>>,
-    /// Ignore embedded checkpoint tables without disabling explicit overrides.
-    pub ignore_embedded_tables: bool,
-    /// Multi-view inference context (`SinglePass` by default).
-    pub multi_view: MultiViewMode,
-}
-
-/// Fully resolved, validated inference settings ready to execute on `Predictor`, `validate_*`, or WASM.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ResolvedInference {
-    /// Requested preset (`None` for raw legacy / explicit-only compatibility mode).
-    pub preset: Option<InferencePreset>,
-    /// Inference task whose baseline defaults (`conf`, `rect`, `multi_label`) applied.
-    pub task: InferenceTask,
-    /// Checkpoint capability tier that guided preset resolution.
-    pub tier: CheckpointTier,
-    /// Effective input size (`imgsz`).
-    pub imgsz: u32,
-    /// Effective rectangular letterbox policy.
-    pub rect: bool,
-    /// Effective confidence threshold.
-    pub conf: f32,
-    /// Effective NMS IoU threshold.
-    pub iou: f32,
-    /// Effective maximum detections per image.
-    pub max_det: usize,
-    /// Effective multi-label candidate selection flag.
-    pub multi_label: bool,
-    /// Effective detection head branch (`o2m` or `o2o`).
-    pub head: HeadMode,
-    /// Effective box fusion rule.
-    pub fusion: BoxFusion,
-    /// Effective box fusion cluster IoU threshold.
-    pub fusion_iou: f32,
-    /// Effective score rescoring rule.
-    pub score: ScoreRule,
-    /// Effective NMS suppression rule.
-    pub nms_kind: NmsKind,
-    /// Effective FOLO v2 localization-quality fusion exponent.
-    pub iou_alpha: f32,
-    /// Effective post-rank IoU logit calibration blend weight (`0..=1`).
-    pub iou_rank_blend: f32,
-    /// Optional runtime DFL-Rank readout table.
-    pub rank_table: Option<Arc<LoadedRankTable>>,
-    /// Whether single-pass RGB edge refinement runs.
-    pub refine_edges: bool,
-    /// Optional Box-Edges area-fraction gate (`(0.0, 1.0]`).
-    pub edge_max_area_frac: Option<f32>,
-    /// Optional runtime Box-Edges coefficient table.
-    pub edge_table: Option<Arc<LoadedEdgeTable>>,
-    /// Ignore embedded checkpoint tables without disabling explicit overrides.
-    pub ignore_embedded_tables: bool,
-    /// Multi-view context recorded during preset resolution (governs single-pass embedded edge refinement).
-    pub(crate) multi_view: MultiViewMode,
-    /// Explicit override names applied on top of preset/task defaults.
-    pub overrides: Vec<String>,
-    /// Human-readable explanations of checkpoint-aware adaptations, skipped features, or caveats.
-    pub notes: Vec<String>,
+pub_structs! {
+    /// Explicit per-field caller overrides that supersede preset and task defaults.
+    ///
+    /// Any `None` field takes the resolved preset/task default; any `Some(v)` field is treated as an
+    /// explicit user override and recorded in [`ResolvedInference::overrides`].
+    #[derive(Clone, Debug, Default, PartialEq)]
+    pub struct PresetOverrides {
+        pub imgsz: Option<u32> => "Explicit input size (`imgsz`).",
+        pub rect: Option<bool> => "Explicit rectangular letterbox policy (`true` trims padding to stride 32; `false` forces square).",
+        pub conf: Option<f32> => "Explicit confidence threshold.", pub iou: Option<f32> => "Explicit NMS IoU threshold.",
+        pub max_det: Option<usize> => "Explicit maximum detections per image.", pub multi_label: Option<bool> => "Explicit multi-label candidate extraction override.",
+        pub head: Option<HeadMode> => "Explicit detection head branch override (`o2m` or `o2o`).", pub fusion: Option<BoxFusion> => "Explicit post-NMS box fusion override.",
+        pub fusion_iou: Option<f32> => "Explicit cluster IoU threshold for box fusion.", pub score: Option<ScoreRule> => "Explicit post-NMS score rule override.",
+        pub nms_kind: Option<NmsKind> => "Explicit NMS suppression rule override.", pub iou_alpha: Option<f32> => "Explicit FOLO v2 localization-quality fusion exponent override.",
+        pub iou_rank_blend: Option<f32> => "Explicit post-rank IoU logit calibration blend weight override (`0..=1`; requires `iou_alpha == 0.0`).",
+        pub rank_table: Option<Arc<LoadedRankTable>> => "Explicit runtime DFL-Rank readout table override (requires `score == ScoreRule::DflRank`).",
+        pub refine_edges: Option<bool> => "Explicit RGB edge refinement override.",
+        pub edge_max_area_frac: Option<f32> => "Explicit Box-Edges area-fraction gate (`(0.0, 1.0]`; requires `refine_edges == true`).",
+        pub edge_table: Option<Arc<LoadedEdgeTable>> => "Explicit runtime Box-Edges coefficient table override (requires `refine_edges == true`).",
+        pub ignore_embedded_tables: bool => "Ignore embedded checkpoint tables without disabling explicit overrides.",
+        pub multi_view: MultiViewMode => "Multi-view inference context (`SinglePass` by default).",
+    }
+    /// Fully resolved, validated inference settings ready to execute on `Predictor`, `validate_*`, or WASM.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct ResolvedInference {
+        pub preset: Option<InferencePreset> => "Requested preset (`None` for raw legacy / explicit-only compatibility mode).",
+        pub task: InferenceTask => "Inference task whose baseline defaults (`conf`, `rect`, `multi_label`) applied.",
+        pub tier: CheckpointTier => "Checkpoint capability tier that guided preset resolution.", pub imgsz: u32 => "Effective input size (`imgsz`).",
+        pub rect: bool => "Effective rectangular letterbox policy.", pub conf: f32 => "Effective confidence threshold.",
+        pub iou: f32 => "Effective NMS IoU threshold.", pub max_det: usize => "Effective maximum detections per image.",
+        pub multi_label: bool => "Effective multi-label candidate selection flag.", pub head: HeadMode => "Effective detection head branch (`o2m` or `o2o`).",
+        pub fusion: BoxFusion => "Effective box fusion rule.", pub fusion_iou: f32 => "Effective box fusion cluster IoU threshold.",
+        pub score: ScoreRule => "Effective score rescoring rule.", pub nms_kind: NmsKind => "Effective NMS suppression rule.",
+        pub iou_alpha: f32 => "Effective FOLO v2 localization-quality fusion exponent.", pub iou_rank_blend: f32 => "Effective post-rank IoU logit calibration blend weight (`0..=1`).",
+        pub rank_table: Option<Arc<LoadedRankTable>> => "Optional runtime DFL-Rank readout table.", pub refine_edges: bool => "Whether single-pass RGB edge refinement runs.",
+        pub edge_max_area_frac: Option<f32> => "Optional Box-Edges area-fraction gate (`(0.0, 1.0]`).", pub edge_table: Option<Arc<LoadedEdgeTable>> => "Optional runtime Box-Edges coefficient table.",
+        pub ignore_embedded_tables: bool => "Ignore embedded checkpoint tables without disabling explicit overrides.",
+        pub(crate) multi_view: MultiViewMode => "Multi-view context recorded during preset resolution (governs single-pass embedded edge refinement).",
+        pub overrides: Vec<String> => "Explicit override names applied on top of preset/task defaults.",
+        pub notes: Vec<String> => "Human-readable explanations of checkpoint-aware adaptations, skipped features, or caveats.",
+    }
 }
 
 /// Wire name for [`NmsKind`] matching `folo-server`'s `nms_kind` strings.

@@ -32,98 +32,46 @@ pub const MAX_AUTO_BATCH: usize = 1024;
 pub const MAX_AUTO_BATCH_CLASSES: usize = 1_000_000;
 const MAX_VAL_BATCH: usize = 4096;
 
-macro_rules! auto_batch_request_struct {
-    (
-        $(#[$smeta:meta])*
-        pub struct $name:ident {
-            $($(#[$fmeta:meta])* $(@skip($skip:literal))? pub $field:ident: $ty:ty,)*
-        }
-    ) => {
-        $(#[$smeta])*
-        pub struct $name {
-            $(
-                $(#[$fmeta])*
-                $(#[serde(default, skip_serializing_if = $skip)])?
-                pub $field: $ty,
-            )*
-        }
-    };
-}
-
-auto_batch_request_struct! {
+crate::pub_structs! {
     /// Inputs describing a training run for [`estimate_training_footprint`], [`auto_batch_plan`], and
     /// [`probe_batch_size`].
     #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
     pub struct AutoBatchRequest {
-        /// Detector architecture (`"folo-n"` … `"folo-x"`, `"folo2-n"` … `"folo2-x"`, or scale letter `"n"` … `"x"`).
-        pub arch: String,
-        /// Square training image size (multiple of 32 in `64..=4096`).
-        pub imgsz: u32,
-        /// Number of detection classes (`1..=1_000_000`).
-        pub num_classes: usize,
-        /// Detection head (`o2m` or dual `o2o`).
-        pub head: HeadMode,
-        /// Mixed-precision (`F16` activations / `F32` master weights, BN stats, softmax, loss, optimizer).
-        pub amp: bool,
-        /// Whether an EMA shadow model is kept on the device.
-        pub ema: bool,
-        /// Resolved optimizer kind.
-        pub optimizer: OptimKind,
-        /// User-requested physical micro-batch size (`1..=1024`).
-        pub requested_batch: usize,
-        /// Nominal effective batch size (`nbs`, `>= 1`) used for gradient accumulation.
-        pub nominal_batch: usize,
-        /// Target fraction of dedicated VRAM to stay within (default `0.80`, valid in `0.25..=0.95`).
-        pub target_utilization: f64,
-        /// Optional upper cap on the chosen physical micro-batch.
-        pub max_batch: Option<usize>,
-        /// Requested validation batch size (`0` = default `2 * chosen_batch`).
-        #[serde(default)]
-        pub val_batch: usize,
-        /// Optional frozen distillation teacher architecture.
-        pub teacher_arch: Option<String>,
-        /// Detection head of the frozen distillation teacher.
-        #[serde(default)]
-        pub teacher_head: HeadMode,
-        /// Optional exact frozen teacher parameter count.
-        pub teacher_params: Option<usize>,
-        /// Optional resolved student [`folo_nn::io::ModelConfig`].
-        @skip("Option::is_none") pub model_config: Option<folo_nn::io::ModelConfig>,
-        /// Optional resolved distillation teacher [`folo_nn::io::ModelConfig`].
-        @skip("Option::is_none") pub teacher_config: Option<folo_nn::io::ModelConfig>,
-        /// Whether Channel-Wise Knowledge Distillation (`distill.cwd_gain > 0`) is enabled on `[P3, P4, P5]`.
-        @skip("std::ops::Not::not") pub distill_cwd: bool,
-        /// Whether to retain the differentiable CrossKD tail and train any required projections.
-        @skip("std::ops::Not::not") pub distill_cross_kd: bool,
-        /// Primary teacher for CrossKD when an ensemble's largest teacher supplies `teacher_config`.
-        /// Also supplies the ordinary teacher shape if CrossKD is enabled and no other shape is given.
-        @skip("Option::is_none") pub cross_kd_teacher_config: Option<folo_nn::io::ModelConfig>,
-        /// Optional precomputed VFM P5 dense feature channel width (`C_vfm`) when `distill.vfm_gain > 0`.
-        @skip("Option::is_none") pub distill_vfm_channels: Option<usize>,
-        /// Optional precomputed VFM P4 dense feature channel width (`C_vfm`) when `distill.vfm_p4_gain > 0`.
-        @skip("Option::is_none") pub distill_vfm_p4_channels: Option<usize>,
-        /// Bank channel count for P3 cosine distillation.
-        @skip("Option::is_none") pub distill_vfm_p3_channels: Option<usize>,
-        /// Bank channel count for raw P5 patch affinity distillation.
-        @skip("Option::is_none") pub distill_vfm_rel_channels: Option<usize>,
-        /// Whether training-only auxiliary backbone supervision (`aux_head_gain > 0`) is enabled.
-        @skip("std::ops::Not::not") pub aux_head: bool,
-        /// Whether per-block gradient checkpointing (`grad_checkpoint = true`) is enabled for ViT and ConvNeXt backbones.
-        @skip("std::ops::Not::not") pub grad_checkpoint: bool,
-        /// Whether `SparseQueryRefiner` intermediate-layer auxiliary supervision (`sparse_aux_gain > 0`) is enabled.
-        @skip("std::ops::Not::not") pub sparse_aux: bool,
-        /// Whether `SparseQueryRefiner` Contrastive Denoising Training (`sparse_cdn_gain > 0`) is enabled.
-        @skip("std::ops::Not::not") pub sparse_cdn: bool,
-        /// Optional lower multi-scale bound (`< imgsz`, multiple of 32) when `multi_scale > 0`.
-        /// Used on `vit_backbone` models to also check the largest padded-window resolution below a
-        /// window-divisible upper bound `imgsz`.
-        @skip("Option::is_none") pub multi_scale_min_imgsz: Option<u32>,
+        pub arch: String => "Detector architecture (`\"folo-n\"` … `\"folo-x\"`, `\"folo2-n\"` … `\"folo2-x\"`, or scale letter `\"n\"` … `\"x\"`).",
+        pub imgsz: u32 => "Square training image size (multiple of 32 in `64..=4096`).",
+        pub num_classes: usize => "Number of detection classes (`1..=1_000_000`).",
+        pub head: HeadMode => "Detection head (`o2m` or dual `o2o`).",
+        pub amp: bool => "Mixed-precision (`F16` activations / `F32` master weights, BN stats, softmax, loss, optimizer).",
+        pub ema: bool => "Whether an EMA shadow model is kept on the device.",
+        pub optimizer: OptimKind => "Resolved optimizer kind.",
+        pub requested_batch: usize => "User-requested physical micro-batch size (`1..=1024`).",
+        pub nominal_batch: usize => "Nominal effective batch size (`nbs`, `>= 1`) used for gradient accumulation.",
+        pub target_utilization: f64 => "Target fraction of dedicated VRAM to stay within (default `0.80`, valid in `0.25..=0.95`).",
+        pub max_batch: Option<usize> => "Optional upper cap on the chosen physical micro-batch.",
+        @def pub val_batch: usize => "Requested validation batch size (`0` = default `2 * chosen_batch`).",
+        pub teacher_arch: Option<String> => "Optional frozen distillation teacher architecture.",
+        @def pub teacher_head: HeadMode => "Detection head of the frozen distillation teacher.",
+        pub teacher_params: Option<usize> => "Optional exact frozen teacher parameter count.",
+        @opt pub model_config: Option<folo_nn::io::ModelConfig> => "Optional resolved student [`folo_nn::io::ModelConfig`].",
+        @opt pub teacher_config: Option<folo_nn::io::ModelConfig> => "Optional resolved distillation teacher [`folo_nn::io::ModelConfig`].",
+        @skip("std::ops::Not::not") pub distill_cwd: bool => "Whether Channel-Wise Knowledge Distillation (`distill.cwd_gain > 0`) is enabled on `[P3, P4, P5]`.",
+        @skip("std::ops::Not::not") pub distill_cross_kd: bool => "Whether to retain the differentiable CrossKD tail and train any required projections.",
+        @opt pub cross_kd_teacher_config: Option<folo_nn::io::ModelConfig> => "Primary teacher for CrossKD when an ensemble's largest teacher supplies `teacher_config`. Also supplies the ordinary teacher shape if CrossKD is enabled and no other shape is given.",
+        @opt pub distill_vfm_channels: Option<usize> => "Optional precomputed VFM P5 dense feature channel width (`C_vfm`) when `distill.vfm_gain > 0`.",
+        @opt pub distill_vfm_p4_channels: Option<usize> => "Optional precomputed VFM P4 dense feature channel width (`C_vfm`) when `distill.vfm_p4_gain > 0`.",
+        @opt pub distill_vfm_p3_channels: Option<usize> => "Bank channel count for P3 cosine distillation.",
+        @opt pub distill_vfm_rel_channels: Option<usize> => "Bank channel count for raw P5 patch affinity distillation.",
+        @skip("std::ops::Not::not") pub aux_head: bool => "Whether training-only auxiliary backbone supervision (`aux_head_gain > 0`) is enabled.",
+        @skip("std::ops::Not::not") pub grad_checkpoint: bool => "Whether per-block gradient checkpointing (`grad_checkpoint = true`) is enabled for ViT and ConvNeXt backbones.",
+        @skip("std::ops::Not::not") pub sparse_aux: bool => "Whether `SparseQueryRefiner` intermediate-layer auxiliary supervision (`sparse_aux_gain > 0`) is enabled.",
+        @skip("std::ops::Not::not") pub sparse_cdn: bool => "Whether `SparseQueryRefiner` Contrastive Denoising Training (`sparse_cdn_gain > 0`) is enabled.",
+        @opt pub multi_scale_min_imgsz: Option<u32> => "Optional lower multi-scale bound (`< imgsz`, multiple of 32) when `multi_scale > 0`. Used on `vit_backbone` models to also check the largest padded-window resolution below a window-divisible upper bound `imgsz`.",
     }
 }
 
 macro_rules! auto_batch_builders {
-    ($($(#[$meta:meta])* pub fn $name:ident($arg:ident: $ty:ty) => $field:ident = $val:expr;)*) => {
-        $($(#[$meta])* pub fn $name(mut self, $arg: $ty) -> Self { self.$field = $val; self })*
+    ($(pub fn $name:ident($arg:ident: $ty:ty) => $field:ident = $val:expr => $doc:literal;)*) => {
+        $(#[doc = $doc] pub fn $name(mut self, $arg: $ty) -> Self { self.$field = $val; self })*
     };
 }
 
@@ -197,30 +145,18 @@ impl AutoBatchRequest {
     }
 
     auto_batch_builders! {
-        /// Attach the resolved student [`folo_nn::io::ModelConfig`].
-        pub fn with_model_config(model_config: folo_nn::io::ModelConfig) => model_config = Some(model_config);
-        /// Attach the resolved distillation teacher [`folo_nn::io::ModelConfig`].
-        pub fn with_teacher_config(teacher_config: folo_nn::io::ModelConfig) => teacher_config = Some(teacher_config);
-        /// Enable or disable CWD working-memory accounting (`distill.cwd_gain > 0`).
-        pub fn with_distill_cwd(enabled: bool) => distill_cwd = enabled;
-        /// Enable or disable CrossKD accounting (`distill.cross_kd_gain > 0`).
-        pub fn with_distill_cross_kd(enabled: bool) => distill_cross_kd = enabled;
-        /// Attach precomputed VFM P5 channel count (`C_vfm`) for adapter and cosine-loss memory accounting.
-        pub fn with_distill_vfm_channels(channels: Option<usize>) => distill_vfm_channels = channels;
-        /// Include P3 cosine distillation in memory accounting.
-        pub fn with_distill_vfm_p3_channels(channels: Option<usize>) => distill_vfm_p3_channels = channels;
-        /// Include raw P5 patch affinity distillation in memory accounting.
-        pub fn with_distill_vfm_rel_channels(channels: Option<usize>) => distill_vfm_rel_channels = channels;
-        /// Attach precomputed VFM P4 channel count (`C_vfm`) for adapter and cosine-loss memory accounting.
-        pub fn with_distill_vfm_p4_channels(channels: Option<usize>) => distill_vfm_p4_channels = channels;
-        /// Enable or disable training-only auxiliary backbone supervision head accounting (`aux_head_gain > 0`).
-        pub fn with_aux_head(enabled: bool) => aux_head = enabled;
-        /// Enable or disable per-block gradient checkpointing accounting (`grad_checkpoint = true`).
-        pub fn with_grad_checkpoint(enabled: bool) => grad_checkpoint = enabled;
-        /// Enable or disable `SparseQueryRefiner` intermediate-layer auxiliary supervision accounting.
-        pub fn with_sparse_aux(enabled: bool) => sparse_aux = enabled;
-        /// Enable or disable `SparseQueryRefiner` Contrastive Denoising Training (CDN) accounting.
-        pub fn with_sparse_cdn(enabled: bool) => sparse_cdn = enabled;
+        pub fn with_model_config(model_config: folo_nn::io::ModelConfig) => model_config = Some(model_config) => "Attach the resolved student [`folo_nn::io::ModelConfig`].";
+        pub fn with_teacher_config(teacher_config: folo_nn::io::ModelConfig) => teacher_config = Some(teacher_config) => "Attach the resolved distillation teacher [`folo_nn::io::ModelConfig`].";
+        pub fn with_distill_cwd(enabled: bool) => distill_cwd = enabled => "Enable or disable CWD working-memory accounting (`distill.cwd_gain > 0`).";
+        pub fn with_distill_cross_kd(enabled: bool) => distill_cross_kd = enabled => "Enable or disable CrossKD accounting (`distill.cross_kd_gain > 0`).";
+        pub fn with_distill_vfm_channels(channels: Option<usize>) => distill_vfm_channels = channels => "Attach precomputed VFM P5 channel count (`C_vfm`) for adapter and cosine-loss memory accounting.";
+        pub fn with_distill_vfm_p3_channels(channels: Option<usize>) => distill_vfm_p3_channels = channels => "Include P3 cosine distillation in memory accounting.";
+        pub fn with_distill_vfm_rel_channels(channels: Option<usize>) => distill_vfm_rel_channels = channels => "Include raw P5 patch affinity distillation in memory accounting.";
+        pub fn with_distill_vfm_p4_channels(channels: Option<usize>) => distill_vfm_p4_channels = channels => "Attach precomputed VFM P4 channel count (`C_vfm`) for adapter and cosine-loss memory accounting.";
+        pub fn with_aux_head(enabled: bool) => aux_head = enabled => "Enable or disable training-only auxiliary backbone supervision head accounting (`aux_head_gain > 0`).";
+        pub fn with_grad_checkpoint(enabled: bool) => grad_checkpoint = enabled => "Enable or disable per-block gradient checkpointing accounting (`grad_checkpoint = true`).";
+        pub fn with_sparse_aux(enabled: bool) => sparse_aux = enabled => "Enable or disable `SparseQueryRefiner` intermediate-layer auxiliary supervision accounting.";
+        pub fn with_sparse_cdn(enabled: bool) => sparse_cdn = enabled => "Enable or disable `SparseQueryRefiner` Contrastive Denoising Training (CDN) accounting.";
     }
 
     /// Validate every request field before estimating memory or planning batch sizes.
@@ -307,21 +243,44 @@ impl fmt::Display for BatchLimitFactor {
     }
 }
 
-/// Serializable summary of `folo_gpu::HeadroomEstimate` for the planned micro-batch's peak single storage buffer.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HeadroomSummary {
-    /// Largest single storage allocation requested for the planned micro-batch (or batch 1 when `!fits`).
-    pub requested_bytes: u64,
-    /// Pool-aligned allocation size, or `None` if it exceeds the single-buffer limit.
-    pub aligned_bytes: Option<u64>,
-    /// Effective storage buffer limit (`min(max_buffer_size, max_storage_buffer_binding_size)`).
-    pub single_buffer_limit: u64,
-    /// Whether this single-buffer allocation fits.
-    pub fits: bool,
-    /// Whether reclaiming cached pool buffers is needed for headroom.
-    pub needs_reclaim: bool,
-    /// Human-readable blocker name if `!fits`.
-    pub blocker: Option<String>,
+crate::pub_structs! {
+    /// Serializable summary of `folo_gpu::HeadroomEstimate` for the planned micro-batch's peak single storage buffer.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct HeadroomSummary {
+        pub requested_bytes: u64 => "Largest single storage allocation requested for the planned micro-batch (or batch 1 when `!fits`).",
+        pub aligned_bytes: Option<u64> => "Pool-aligned allocation size, or `None` if it exceeds the single-buffer limit.",
+        pub single_buffer_limit: u64 => "Effective storage buffer limit (`min(max_buffer_size, max_storage_buffer_binding_size)`).",
+        pub fits: bool => "Whether this single-buffer allocation fits.",
+        pub needs_reclaim: bool => "Whether reclaiming cached pool buffers is needed for headroom.",
+        pub blocker: Option<String> => "Human-readable blocker name if `!fits`.",
+    }
+    /// Structured auto-batch sizing plan and VRAM headroom diagnostics.
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    pub struct AutoBatchPlan {
+        pub requested_batch: usize => "Originally requested micro-batch size.",
+        pub target_effective_batch: usize => "Original resolved effective batch targeted for schedule preservation.",
+        pub chosen_batch: usize => "Chosen safe physical micro-batch size (`0` when `!fits`).",
+        pub chosen_val_batch: usize => "Chosen safe epoch-validation batch size (`0` when `!fits`).",
+        pub grad_accum: usize => "Gradient accumulation steps paired with `chosen_batch` (`0` when `!fits`).",
+        pub nominal_batch: usize => "Effective nominal batch size (`nbs`) paired with `chosen_batch`.",
+        pub effective_batch: usize => "Resulting effective batch size per optimizer step (`chosen_batch * grad_accum`).",
+        pub max_fit_batch: Option<usize> => "Raw maximum batch size that fits hardware limits (`None` when unbounded).",
+        pub limiting_factor: BatchLimitFactor => "Constraint that bounded `chosen_batch`.",
+        pub target_utilization: f64 => "Target VRAM utilization fraction used.",
+        pub dedicated_vram_bytes: Option<u64> => "Adapter's dedicated VRAM total in bytes, when reported.",
+        pub usable_vram_bytes: Option<u64> => "Usable VRAM bytes after subtracting the safety reserve.",
+        pub free_vram_bytes: Option<u64> => "Estimated free VRAM available before placing this run.",
+        pub single_buffer_limit_bytes: u64 => "Effective per-buffer storage limit.",
+        pub max_buffer_size_bytes: u64 => "Adapter's `wgpu::Limits::max_buffer_size` in bytes.",
+        pub fixed_bytes: u64 => "Estimated fixed resident bytes for this run.",
+        pub per_sample_bytes: u64 => "Estimated per-sample working bytes (including pool overhead).",
+        pub max_single_tensor_per_sample_bytes: u64 => "Largest single storage tensor per sample in bytes.",
+        pub estimated_peak_bytes: u64 => "Estimated peak device bytes.",
+        pub needs_reclaim: bool => "True when cached pool/plan/anchor buffers should be reclaimed before placing the run.",
+        pub reclaimable_bytes: u64 => "Reclaimable cached bytes currently held on the device.",
+        pub fits: bool => "Whether at least batch 1 fits within both VRAM and per-buffer limits.",
+        pub headroom: HeadroomSummary => "Headroom details for the largest single storage buffer of the planned batch.",
+    }
 }
 
 impl HeadroomSummary {
@@ -343,57 +302,6 @@ impl HeadroomSummary {
             blocker,
         }
     }
-}
-
-/// Structured auto-batch sizing plan and VRAM headroom diagnostics.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct AutoBatchPlan {
-    /// Originally requested micro-batch size.
-    pub requested_batch: usize,
-    /// Original resolved effective batch targeted for schedule preservation.
-    pub target_effective_batch: usize,
-    /// Chosen safe physical micro-batch size (`0` when `!fits`).
-    pub chosen_batch: usize,
-    /// Chosen safe epoch-validation batch size (`0` when `!fits`).
-    pub chosen_val_batch: usize,
-    /// Gradient accumulation steps paired with `chosen_batch` (`0` when `!fits`).
-    pub grad_accum: usize,
-    /// Effective nominal batch size (`nbs`) paired with `chosen_batch`.
-    pub nominal_batch: usize,
-    /// Resulting effective batch size per optimizer step (`chosen_batch * grad_accum`).
-    pub effective_batch: usize,
-    /// Raw maximum batch size that fits hardware limits (`None` when unbounded).
-    pub max_fit_batch: Option<usize>,
-    /// Constraint that bounded `chosen_batch`.
-    pub limiting_factor: BatchLimitFactor,
-    /// Target VRAM utilization fraction used.
-    pub target_utilization: f64,
-    /// Adapter's dedicated VRAM total in bytes, when reported.
-    pub dedicated_vram_bytes: Option<u64>,
-    /// Usable VRAM bytes after subtracting the safety reserve.
-    pub usable_vram_bytes: Option<u64>,
-    /// Estimated free VRAM available before placing this run.
-    pub free_vram_bytes: Option<u64>,
-    /// Effective per-buffer storage limit.
-    pub single_buffer_limit_bytes: u64,
-    /// Adapter's `wgpu::Limits::max_buffer_size` in bytes.
-    pub max_buffer_size_bytes: u64,
-    /// Estimated fixed resident bytes for this run.
-    pub fixed_bytes: u64,
-    /// Estimated per-sample working bytes (including pool overhead).
-    pub per_sample_bytes: u64,
-    /// Largest single storage tensor per sample in bytes.
-    pub max_single_tensor_per_sample_bytes: u64,
-    /// Estimated peak device bytes.
-    pub estimated_peak_bytes: u64,
-    /// True when cached pool/plan/anchor buffers should be reclaimed before placing the run.
-    pub needs_reclaim: bool,
-    /// Reclaimable cached bytes currently held on the device.
-    pub reclaimable_bytes: u64,
-    /// Whether at least batch 1 fits within both VRAM and per-buffer limits.
-    pub fits: bool,
-    /// Headroom details for the largest single storage buffer of the planned batch.
-    pub headroom: HeadroomSummary,
 }
 
 impl AutoBatchPlan {

@@ -63,9 +63,16 @@ pub(crate) fn exp(x: f64) -> f64 {
     sum * f64::from_bits(((1023 + k as i64) as u64) << 52)
 }
 
-/// `x^y` for `x >= 0` (0 for `x = 0`).
-pub(crate) fn pow(x: f64, y: f64) -> f64 {
-    if x <= 0.0 { 0.0 } else { exp(y * ln(x)) }
+crate::short_fns! {
+    pub(crate) fn pow(x: f64, y: f64) -> f64 => if x <= 0.0 { 0.0 } else { exp(y * ln(x)) } => "`x^y` for `x >= 0` (0 for `x = 0`).";
+    fn srgb_to_linear(v: f64) -> f64 => if v <= 0.04045 { v / 12.92 } else { pow((v + 0.055) / 1.055, 2.4) };
+    fn linear_to_srgb(l: f64) -> f64 => if l <= 0.0031308 { 12.92 * l } else { 1.055 * pow(l, 1.0 / 2.4) - 0.055 };
+    #[inline] pub(crate) fn mix(a: u64, b: u64) -> u64 => fmix(a ^ fmix(b.wrapping_add(0x9E37_79B9_7F4A_7C15))) => "A well-mixed 64-bit value of the pair `(a, b)`.";
+    #[inline] pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 => bytes.iter().fold(0xCBF2_9CE4_8422_2325, |h, &b| (h ^ b as u64).wrapping_mul(0x0100_0000_01B3)) => "Stable 64-bit FNV-1a hash over `bytes`.";
+    #[inline] pub(crate) fn row_rng(seed: u64, row: usize) -> Rng => Rng::seed(mix(seed, row as u64)) => "The noise generator of one row of a variant.";
+    pub(crate) fn for_rows<T: Send>(buf: &mut [T], row_len: usize, f: impl Fn(usize, &mut [T]) + Sync) => for_rows_with(buf, row_len, || (), |_, y, r| f(y, r)) => "Calls `f(y, row)` for every row of `buf` (rows of `row_len` values), in parallel for large images.";
+    #[inline(always)] fn to_u8(v: f32) -> u8 => (v.clamp(0.0, 255.0) + 0.5) as u8 => "Round and clamp a 0..=255 float value to `u8` (NaN gives 0).";
+    #[inline(always)] fn store_u8(out_row: &mut [u8], x: usize, vals: &[f32]) => for (o, &v) in out_row[x..x + vals.len()].iter_mut().zip(vals) { *o = to_u8(v); } => "Clamps and rounds `vals` into `out_row[x..x + vals.len()]`.";
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -79,14 +86,6 @@ const ENC_N: usize = 1 << 14;
 pub(crate) struct Srgb {
     lin: [f32; 256],
     enc: Vec<u8>,
-}
-
-fn srgb_to_linear(v: f64) -> f64 {
-    if v <= 0.04045 { v / 12.92 } else { pow((v + 0.055) / 1.055, 2.4) }
-}
-
-fn linear_to_srgb(l: f64) -> f64 {
-    if l <= 0.0031308 { 12.92 * l } else { 1.055 * pow(l, 1.0 / 2.4) - 0.055 }
 }
 
 /// The shared tables, built on first use.
@@ -104,17 +103,9 @@ pub(crate) fn srgb() -> &'static Srgb {
 }
 
 impl Srgb {
-    /// Linear light of an 8-bit sRGB value.
-    #[inline]
-    pub(crate) fn lin(&self, v: u8) -> f32 {
-        self.lin[v as usize]
-    }
-
-    /// The 8-bit sRGB value of linear light `l` (clamped to `[0, 1]`; NaN gives 0).
-    #[inline]
-    pub(crate) fn enc(&self, l: f32) -> u8 {
-        let s = l.clamp(0.0, 1.0).sqrt();
-        self.enc[(s * (ENC_N - 1) as f32 + 0.5) as usize]
+    crate::short_fns! {
+        #[inline] pub(crate) fn lin(&self, v: u8) -> f32 => self.lin[v as usize] => "Linear light of an 8-bit sRGB value.";
+        #[inline] pub(crate) fn enc(&self, l: f32) -> u8 => self.enc[(l.clamp(0.0, 1.0).sqrt() * (ENC_N - 1) as f32 + 0.5) as usize] => "The 8-bit sRGB value of linear light `l` (clamped to `[0, 1]`; NaN gives 0).";
     }
 
     /// `row[i] = enc(lin(src[i]))`, calling `lin` in order. Working in blocks keeps the square roots apart from the
@@ -146,18 +137,6 @@ pub(crate) fn fmix(mut z: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
-}
-
-/// A well-mixed 64-bit value of the pair `(a, b)`.
-#[inline]
-pub(crate) fn mix(a: u64, b: u64) -> u64 {
-    fmix(a ^ fmix(b.wrapping_add(0x9E37_79B9_7F4A_7C15)))
-}
-
-/// Stable 64-bit FNV-1a hash over `bytes`.
-#[inline]
-pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xCBF2_9CE4_8422_2325, |h, &b| (h ^ b as u64).wrapping_mul(0x0100_0000_01B3))
 }
 
 /// Fills an interleaved RGB byte slice with `color` (fast `fill` for greyscale).
@@ -194,12 +173,6 @@ pub(crate) fn fill_rect_rgb(
     }
 }
 
-/// The noise generator of one row of a variant.
-#[inline]
-pub(crate) fn row_rng(seed: u64, row: usize) -> Rng {
-    Rng::seed(mix(seed, row as u64))
-}
-
 /// An approximately standard normal sample: the sum of four uniform 16-bit integers, centred and scaled to unit
 /// variance (Irwin–Hall, within ±3.46σ). Integer arithmetic and one multiply, so the same on every platform.
 #[inline]
@@ -217,11 +190,6 @@ pub(crate) fn gauss(rng: &mut Rng) -> f32 {
 /// Minimum rows per rayon task so fast per-pixel passes avoid per-row scheduling overhead while still
 /// load-balancing evenly across high-core-count CPUs.
 const MIN_PAR_ROWS: usize = 4;
-
-/// Calls `f(y, row)` for every row of `buf` (rows of `row_len` values), in parallel for large images.
-pub(crate) fn for_rows<T: Send>(buf: &mut [T], row_len: usize, f: impl Fn(usize, &mut [T]) + Sync) {
-    for_rows_with(buf, row_len, || (), |_, y, r| f(y, r));
-}
 
 /// [`for_rows`] with a scratch value per task, made by `init`.
 pub(crate) fn for_rows_with<T: Send, S>(
@@ -273,12 +241,6 @@ fn for_row_bands_with<T: Send, S>(
 /// Register tile width in floats for convolution and vertical resampling (8 RGB pixels; exact multiple of 3 so
 /// per-channel affine epilogues such as haze align without `% 3` drift across tiles).
 const CONV_TILE: usize = 24;
-
-/// Round and clamp a 0..=255 float value to `u8` (NaN gives 0).
-#[inline(always)]
-fn to_u8(v: f32) -> u8 {
-    (v.clamp(0.0, 255.0) + 0.5) as u8
-}
 
 /// Element type readable into an `f32` accumulation loop with zero overhead.
 pub(crate) trait AsF32: Copy {
@@ -392,14 +354,6 @@ pub(crate) fn gaussian_kernel(sigma: f32) -> Vec<f32> {
     let w: Vec<f64> = (0..=2 * r).map(|i| exp(-((i as f64 - r as f64).powi(2)) / d)).collect();
     let sum: f64 = w.iter().sum();
     w.iter().map(|&v| (v / sum) as f32).collect()
-}
-
-/// Clamps and rounds `vals` into `out_row[x..x + vals.len()]`.
-#[inline(always)]
-fn store_u8(out_row: &mut [u8], x: usize, vals: &[f32]) {
-    for (o, &v) in out_row[x..x + vals.len()].iter_mut().zip(vals) {
-        *o = to_u8(v);
-    }
 }
 
 /// Copies `src` (`w * 3` RGB bytes) into `pad` (`(w + 2 * r) * 3`) with `r` clamped edge pixels on each side.

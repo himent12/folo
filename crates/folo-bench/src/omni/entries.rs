@@ -71,15 +71,10 @@ pub(super) fn valid_frame_boxes<'a>(
     })
 }
 
-/// Converts normalized [`FrameBox`]es into pixel-space [`Truth`] boxes for [`folo_vision::Evaluator`].
-pub fn frame_boxes_to_truths(boxes: &[FrameBox], resolution: [u32; 2]) -> Vec<Truth> {
-    valid_frame_boxes(boxes, resolution).map(|(class, bbox)| Truth { bbox, class }).collect()
-}
-
-/// Converts normalized [`FrameBox`]es into exact pixel-space [`Detection`]s with confidence `1.0`.
-pub fn frame_boxes_to_detections(boxes: &[FrameBox], resolution: [u32; 2]) -> Vec<Detection> {
-    valid_frame_boxes(boxes, resolution).map(|(class, bbox)| Detection { bbox, score: 1.0, class }).collect()
-}
+crate::short_fns!(
+    pub fn frame_boxes_to_truths(boxes: &[FrameBox], resolution: [u32; 2]) -> Vec<Truth> => valid_frame_boxes(boxes, resolution).map(|(class, bbox)| Truth { bbox, class }).collect() => "Converts normalized [`FrameBox`]es into pixel-space [`Truth`] boxes for [`folo_vision::Evaluator`].";
+    pub fn frame_boxes_to_detections(boxes: &[FrameBox], resolution: [u32; 2]) -> Vec<Detection> => valid_frame_boxes(boxes, resolution).map(|(class, bbox)| Detection { bbox, score: 1.0, class }).collect() => "Converts normalized [`FrameBox`]es into exact pixel-space [`Detection`]s with confidence `1.0`.";
+);
 
 /// Deterministic 128-bit FNV-1a digest of an RGB frame's dimensions and pixel bytes.
 pub(crate) fn frame_digest_128(frame: &Image) -> (u64, u64) {
@@ -307,21 +302,13 @@ impl OracleVisionCore {
 
 macro_rules! impl_oracle_core_methods {
     () => {
-        fn name(&self) -> &str {
-            &self.0.name
-        }
-        fn detect_static(&mut self, frame: &Image) -> Result<(Vec<Detection>, f64)> {
-            self.0.detect_static(frame)
-        }
-        fn reset(&mut self, ctx: &WorldRolloutContext) -> Result<()> {
-            self.0.reset(ctx)
-        }
-        fn supports_passive_stress(&self) -> bool {
-            false
-        }
-        fn fork(&self) -> Option<Box<dyn OmniEntry>> {
-            self.0.fork_core().map(|c| Box::new(Self(c)) as Box<dyn OmniEntry>)
-        }
+        crate::short_fns!(
+            fn name(&self) -> &str => &self.0.name;
+            fn detect_static(&mut self, frame: &Image) -> Result<(Vec<Detection>, f64)> => self.0.detect_static(frame);
+            fn reset(&mut self, ctx: &WorldRolloutContext) -> Result<()> => self.0.reset(ctx);
+            fn supports_passive_stress(&self) -> bool => false;
+            fn fork(&self) -> Option<Box<dyn OmniEntry>> => self.0.fork_core().map(|c| Box::new(Self(c)) as Box<dyn OmniEntry>);
+        );
     };
 }
 
@@ -339,26 +326,11 @@ crate::impl_named_default!(
 impl OmniEntry for OmniOracleEntry {
     impl_oracle_core_methods!();
 
-    fn step_observe(
-        &mut self,
-        observed_frame: &Image,
-        prev_action: Option<&Action>,
-    ) -> Result<Vec<Detection>> {
-        self.0.observe(observed_frame, prev_action, false, "OmniOracleEntry")
-    }
-
-    fn step_observe_tracked(
-        &mut self,
-        observed_frame: &Image,
-        prev_action: Option<&Action>,
-    ) -> Result<Option<Vec<TrackedDetection>>> {
-        self.0.observe_tracked(observed_frame, prev_action, "OmniOracleEntry").map(Some)
-    }
-
-    fn step_rollout(&mut self, action: &Action) -> Result<OmniStepOut> {
-        let (out, dets) = self.0.step_sim(action, "OmniOracleEntry", true)?;
-        Ok(OmniStepOut::oracle(out.frame, dets, out.reward, out.done))
-    }
+    crate::short_fns!(
+        fn step_observe(&mut self, observed_frame: &Image, prev_action: Option<&Action>) -> Result<Vec<Detection>> => self.0.observe(observed_frame, prev_action, false, "OmniOracleEntry");
+        fn step_observe_tracked(&mut self, observed_frame: &Image, prev_action: Option<&Action>) -> Result<Option<Vec<TrackedDetection>>> => self.0.observe_tracked(observed_frame, prev_action, "OmniOracleEntry").map(Some);
+        fn step_rollout(&mut self, action: &Action) -> Result<OmniStepOut> => { let (out, dets) = self.0.step_sim(action, "OmniOracleEntry", true)?; Ok(OmniStepOut::oracle(out.frame, dets, out.reward, out.done)) };
+    );
 
     fn plan_action(&mut self, ctx: &WorldRolloutContext, env_name: &str) -> Result<Option<(Action, f64)>> {
         if env_entity_classes(env_name).is_none() {
@@ -385,40 +357,20 @@ crate::impl_named_default!(
 );
 
 impl OmniEntry for CopyLastOmniEntry {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn detect_static(&mut self, _frame: &Image) -> Result<(Vec<Detection>, f64)> {
-        Ok((Vec::new(), 0.05))
-    }
+    crate::short_fns!(
+        fn name(&self) -> &str => &self.name;
+        fn detect_static(&mut self, _frame: &Image) -> Result<(Vec<Detection>, f64)> => Ok((Vec::new(), 0.05));
+        fn step_observe(&mut self, observed_frame: &Image, _prev_action: Option<&Action>) -> Result<Vec<Detection>> => { self.last_frame = Some(observed_frame.clone()); Ok(Vec::new()) };
+        fn step_rollout(&mut self, _action: &Action) -> Result<OmniStepOut> => OmniStepOut::copy_last(&self.last_frame, "CopyLastOmniEntry::step_rollout");
+        fn step_rollout_autonomous(&mut self) -> Result<Option<OmniStepOut>> => OmniStepOut::copy_last(&self.last_frame, "CopyLastOmniEntry::step_rollout_autonomous").map(Some);
+        fn fork(&self) -> Option<Box<dyn OmniEntry>> => Some(Box::new(self.clone()));
+    );
 
     fn reset(&mut self, ctx: &WorldRolloutContext) -> Result<()> {
         self.last_frame = Some(ctx.context_frames.last().cloned().ok_or_else(|| {
             OmniBenchError::Entry("CopyLastOmniEntry::reset received empty context_frames".into())
         })?);
         Ok(())
-    }
-
-    fn step_observe(
-        &mut self,
-        observed_frame: &Image,
-        _prev_action: Option<&Action>,
-    ) -> Result<Vec<Detection>> {
-        self.last_frame = Some(observed_frame.clone());
-        Ok(Vec::new())
-    }
-
-    fn step_rollout(&mut self, _action: &Action) -> Result<OmniStepOut> {
-        OmniStepOut::copy_last(&self.last_frame, "CopyLastOmniEntry::step_rollout")
-    }
-
-    fn step_rollout_autonomous(&mut self) -> Result<Option<OmniStepOut>> {
-        OmniStepOut::copy_last(&self.last_frame, "CopyLastOmniEntry::step_rollout_autonomous").map(Some)
-    }
-
-    fn fork(&self) -> Option<Box<dyn OmniEntry>> {
-        Some(Box::new(self.clone()))
     }
 }
 
@@ -436,16 +388,8 @@ crate::impl_named_default!(
 impl OmniEntry for StatelessOracleVisionEntry {
     impl_oracle_core_methods!();
 
-    fn step_observe(
-        &mut self,
-        observed_frame: &Image,
-        prev_action: Option<&Action>,
-    ) -> Result<Vec<Detection>> {
-        self.0.observe(observed_frame, prev_action, true, "StatelessOracleVisionEntry")
-    }
-
-    fn step_rollout(&mut self, action: &Action) -> Result<OmniStepOut> {
-        let _ = self.0.step_sim(action, "StatelessOracleVisionEntry", false)?;
-        Ok(OmniStepOut::boxes_only(Vec::new(), 0.0))
-    }
+    crate::short_fns!(
+        fn step_observe(&mut self, observed_frame: &Image, prev_action: Option<&Action>) -> Result<Vec<Detection>> => self.0.observe(observed_frame, prev_action, true, "StatelessOracleVisionEntry");
+        fn step_rollout(&mut self, action: &Action) -> Result<OmniStepOut> => { let _ = self.0.step_sim(action, "StatelessOracleVisionEntry", false)?; Ok(OmniStepOut::boxes_only(Vec::new(), 0.0)) };
+    );
 }

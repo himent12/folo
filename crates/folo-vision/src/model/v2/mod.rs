@@ -158,68 +158,41 @@ pub(super) fn active_attn_dtype(dev: Device, out_dtype: DType) -> DType {
     }
 }
 
-/// FOLO v2 SPD-PAN neck with lossless `SPD-P2→P3` cross-scale injection and relocated `FullPAD-Lite`
-/// FiLM gates applied strictly to `f32` head inputs (`P3_head`, `P4_head`) AFTER `down3`/`down4` taps.
-pub struct NeckV2 {
-    /// Top-down P4 fusion: `FoloBlock(cat[up(P5), P4] → c13)`.
-    pub td4: FoloBlock,
-    /// Lossless `SPD(2×2)(P2)` channel projection `Conv(4·c1 → c_p2, 1×1)`.
-    pub p2_proj: ConvBnAct,
-    /// P3 output fusion: `FoloBlock(cat[up(td4), P3, p2_spd] → c16)` (3 zero-copy parts, 8,400 anchors kept).
-    pub out3: FoloBlock,
-    /// Bottom-up stride-2 `Conv(c16 → c16, 3×3, s=2)` reading un-modulated `out3` (contiguous int8!).
-    pub down3: ConvBnAct,
-    /// P4 output fusion: `FoloBlock(cat[down3, td4] → c19)`.
-    pub out4: FoloBlock,
-    /// Bottom-up stride-2 `Conv(c19 → c19, 3×3, s=2)` reading un-modulated `out4` (contiguous int8!).
-    pub down4: ConvBnAct,
-    /// P5 output fusion: `FoloBlock(cat[down4, P5] → c22)`.
-    pub out5: FoloBlock,
-    /// Relocated `FullPAD-Lite` FiLM gate applied to `P3` head input only (after `down3` tap!).
-    pub pad_p3: Option<FullPadGate>,
-    /// Relocated `FullPAD-Lite` FiLM gate applied to `P4` head input only (after `down4` tap!).
-    pub pad_p4: Option<FullPadGate>,
-    /// Opt-in Birkhoff doubly-stochastic multi-scale context mixer over `{P3_head, P4_head, P5_head}`.
-    pub mhc_mix: Option<BirkhoffNeckMix>,
+crate::pub_structs! {
+    /// FOLO v2 SPD-PAN neck with lossless `SPD-P2→P3` cross-scale injection and relocated `FullPAD-Lite`
+    /// FiLM gates applied strictly to `f32` head inputs (`P3_head`, `P4_head`) AFTER `down3`/`down4` taps.
+    pub struct NeckV2 {
+        pub td4: FoloBlock => "Top-down P4 fusion: `FoloBlock(cat[up(P5), P4] → c13)`.",
+        pub p2_proj: ConvBnAct => "Lossless `SPD(2×2)(P2)` channel projection `Conv(4·c1 → c_p2, 1×1)`.",
+        pub out3: FoloBlock => "P3 output fusion: `FoloBlock(cat[up(td4), P3, p2_spd] → c16)` (3 zero-copy parts, 8,400 anchors kept).",
+        pub down3: ConvBnAct => "Bottom-up stride-2 `Conv(c16 → c16, 3×3, s=2)` reading un-modulated `out3` (contiguous int8!).",
+        pub out4: FoloBlock => "P4 output fusion: `FoloBlock(cat[down3, td4] → c19)`.",
+        pub down4: ConvBnAct => "Bottom-up stride-2 `Conv(c19 → c19, 3×3, s=2)` reading un-modulated `out4` (contiguous int8!).",
+        pub out5: FoloBlock => "P5 output fusion: `FoloBlock(cat[down4, P5] → c22)`.",
+        pub pad_p3: Option<FullPadGate> => "Relocated `FullPAD-Lite` FiLM gate applied to `P3` head input only (after `down3` tap!).",
+        pub pad_p4: Option<FullPadGate> => "Relocated `FullPAD-Lite` FiLM gate applied to `P4` head input only (after `down4` tap!).",
+        pub mhc_mix: Option<BirkhoffNeckMix> => "Opt-in Birkhoff doubly-stochastic multi-scale context mixer over `{P3_head, P4_head, P5_head}`.",
+    }
+    /// Combined training-mode forward outputs returned by [`FoloV2Model::forward_training_taps`].
+    pub struct TrainingTapsV2 {
+        pub output: HeadOutputV2 => "Main head outputs (`o2m`, optional `o2o`, optional `iou_raw`, optional FDR `aux_box_raw`).",
+        pub neck_pyramid: [Tensor; 3] => "Neck feature pyramid `[P3_head, P4_head, P5_head]` entering the main head.",
+        pub backbone_taps: [Tensor; 3] => "Backbone feature taps `[P3, P4, P5]` (`stage3`, `stage4`/`area_attn`, `stage5`/`sppf`/`hyper`/`aifi`).",
+        pub cross_features: Option<CrossKdFeatures> => "Optional intermediate `LazyAlignHead` features for CrossKD.",
+    }
+    /// A FOLO v2 detector (`folo2-<scale>`).
+    pub struct FoloV2Model {
+        config: FoloV2Config, classes: Vec<String>, imgsz: u32, coco_fit: AtomicBool,
+        tables: std::sync::RwLock<crate::readout::EmbeddedTables>, mode: Mode, fused: bool, head_mode: HeadMode,
+        plans: folo_gpu::ForwardPlans, int8: Option<Arc<quant::Int8Plan>>,
+        pub backbone: V2Backbone => "Backbone (`backbone.*`): default CNN [`BackboneV2`], or opt-in [`VitStaBackbone`] or [`ConvNeXtBackbone`].",
+        pub neck: NeckV2 => "SPD-PAN neck + relocated head-input FiLM gates (`neck.*`).",
+        pub head: LazyAlignHead => "Decoupled `LazyAlignHead` (`head.*`).",
+    }
 }
 
 impl_module_children!(NeckV2 => td4, p2_proj, out3, down3, out4, down4, out5, (opt "pad_p3": pad_p3), (opt "pad_p4": pad_p4), (opt "mhc_mix": mhc_mix));
 impl_fuse!(NeckV2 => td4, p2_proj, out3, down3, out4, down4, out5);
-
-/// Combined training-mode forward outputs returned by [`FoloV2Model::forward_training_taps`].
-pub struct TrainingTapsV2 {
-    /// Main head outputs (`o2m`, optional `o2o`, optional `iou_raw`, optional FDR `aux_box_raw`).
-    pub output: HeadOutputV2,
-    /// Neck feature pyramid `[P3_head, P4_head, P5_head]` entering the main head.
-    pub neck_pyramid: [Tensor; 3],
-    /// Backbone feature taps `[P3, P4, P5]` (`stage3`, `stage4`/`area_attn`, `stage5`/`sppf`/`hyper`/`aifi`).
-    pub backbone_taps: [Tensor; 3],
-    /// Optional intermediate `LazyAlignHead` features for CrossKD.
-    pub cross_features: Option<CrossKdFeatures>,
-}
-
-/// A FOLO v2 detector (`folo2-<scale>`).
-pub struct FoloV2Model {
-    config: FoloV2Config,
-    classes: Vec<String>,
-    imgsz: u32,
-    coco_fit: AtomicBool,
-    tables: std::sync::RwLock<crate::readout::EmbeddedTables>,
-    mode: Mode,
-    fused: bool,
-    head_mode: HeadMode,
-    /// Recorded GPU forward plans (dense eval forwards and candidate-first site passes; off until
-    /// [`FoloV2Model::set_forward_plans`] enables them).
-    plans: folo_gpu::ForwardPlans,
-    /// The int8 plan of the backbone and neck on the CPU ([`FoloV2Model::set_int8`]; off until set).
-    int8: Option<Arc<quant::Int8Plan>>,
-    /// Backbone (`backbone.*`): default CNN [`BackboneV2`], or opt-in [`VitStaBackbone`] or [`ConvNeXtBackbone`].
-    pub backbone: V2Backbone,
-    /// SPD-PAN neck + relocated head-input FiLM gates (`neck.*`).
-    pub neck: NeckV2,
-    /// Decoupled `LazyAlignHead` (`head.*`).
-    pub head: LazyAlignHead,
-}
 
 impl FoloV2Model {
     pub(super) fn build(config: FoloV2Config, i: &mut LayerInit) -> Result<Self> {
@@ -351,9 +324,16 @@ impl FoloV2Model {
         })
     }
 
-    /// Whether the model has the one-to-one (`PeakSuppress`) head branch.
-    pub fn has_o2o(&self) -> bool {
-        self.head.o2o_cls.is_some()
+    crate::short_fns! {
+        pub fn has_o2o(&self) -> bool => self.head.o2o_cls.is_some() => "Whether the model has the one-to-one (`PeakSuppress`) head branch.";
+        pub fn set_grad_checkpoint(&mut self, on: bool) => self.backbone.set_grad_checkpoint(on) => "Enable or disable per-block gradient checkpointing on a ViT or ConvNeXt backbone (no-op on CNN models).";
+        pub fn grad_checkpoint(&self) -> bool => self.backbone.grad_checkpoint() => "Whether per-block gradient checkpointing is active on the backbone (`false` on CNN models).";
+        pub(crate) fn fused_cpu_f32_clone(&self) -> Result<Self> => self.clone_fused_eval(true, "FoloV2Model::fused_cpu_f32_clone") => "Return a detached, eval-mode, fused CPU `F32` clone without mutating `self`.";
+        pub fn forward_features(&self, x: &Tensor) -> Result<[Tensor; 3]> => Ok(self.forward_features_inner(x, false)?.0) => "Compute the three head-input feature maps `[P3_head, P4_head, P5_head]`.\n\nNote that `neck.down3` and `neck.down4` read the raw `out3`/`out4` tensors *before* relocated `FullPAD-Lite` FiLM gates modulate `P3_head`/`P4_head`, keeping the bottom-up neck free of float barriers in CPU int8 mode.";
+        pub fn forward_with_cross_features(&self, x: &Tensor) -> Result<(HeadOutputV2, CrossKdFeatures)> => { let (out, _, cross) = self.forward_with_pyramid_and_cross_features(x)?; Ok((out, cross)) } => "Run the detector forward pass and also return the intermediate `o2m` [`CrossKdFeatures`] (`box.conv0` and `cls.align` outputs at `[P3, P4, P5]`) for CrossKD.";
+        pub fn forward(&self, x: &Tensor) -> Result<HeadOutputV2> => self.forward_head(x, self.head_mode) => "Run the full detector forward pass on `[B, in_channels, H, W]` (`H, W` positive multiples of 32).";
+        pub fn forward_head(&self, x: &Tensor, mode: HeadMode) -> Result<HeadOutputV2> => Ok(self.forward_head_inner(x, mode, false)?.0) => "Run the detector forward pass selecting `mode` in eval mode (in training mode, `o2m` and optional `o2o` both run). A fused eval-mode model on a GPU goes through its recorded plans ([`FoloV2Model::set_forward_plans`]).";
+        pub fn forward_head_with_pyramid(&self, x: &Tensor, mode: HeadMode) -> Result<(HeadOutputV2, [Tensor; 3])> => { let (out, pyr) = self.forward_head_inner(x, mode, true)?; Ok((out, pyr.expect("pyramid requested"))) } => "[`FoloV2Model::forward_head`], also returning the three neck feature maps `[P3, P4, P5]` entering the head.";
     }
 
     /// Select evaluation head mode (`O2o` requires a model built with `HeadMode::O2o`).
@@ -363,21 +343,6 @@ impl FoloV2Model {
         }
         self.head_mode = mode;
         Ok(())
-    }
-
-    /// Enable or disable per-block gradient checkpointing on a ViT or ConvNeXt backbone (no-op on CNN models).
-    pub fn set_grad_checkpoint(&mut self, on: bool) {
-        self.backbone.set_grad_checkpoint(on);
-    }
-
-    /// Whether per-block gradient checkpointing is active on the backbone (`false` on CNN models).
-    pub fn grad_checkpoint(&self) -> bool {
-        self.backbone.grad_checkpoint()
-    }
-
-    /// Return a detached, eval-mode, fused CPU `F32` clone without mutating `self`.
-    pub(crate) fn fused_cpu_f32_clone(&self) -> Result<Self> {
-        self.clone_fused_eval(true, "FoloV2Model::fused_cpu_f32_clone")
     }
 
     /// Run the backbone and SPD-PAN neck in int8 on the CPU with the ranges of `cal`, or in `f32` with `None`.
@@ -399,15 +364,6 @@ impl FoloV2Model {
             |c, x| quant::FakeQuant::new(c).features_v2(self, x).map(|_| ()),
         )?;
         Ok(())
-    }
-
-    /// Compute the three head-input feature maps `[P3_head, P4_head, P5_head]`.
-    ///
-    /// Note that `neck.down3` and `neck.down4` read the raw `out3`/`out4` tensors *before* relocated
-    /// `FullPAD-Lite` FiLM gates modulate `P3_head`/`P4_head`, keeping the bottom-up neck free of
-    /// float barriers in CPU int8 mode.
-    pub fn forward_features(&self, x: &Tensor) -> Result<[Tensor; 3]> {
-        Ok(self.forward_features_inner(x, false)?.0)
     }
 
     fn project_p2(&self, p2: Tensor) -> Result<Tensor> {
@@ -519,13 +475,6 @@ impl FoloV2Model {
         Ok((neck_out, bb_taps))
     }
 
-    /// Run the detector forward pass and also return the intermediate `o2m` [`CrossKdFeatures`]
-    /// (`box.conv0` and `cls.align` outputs at `[P3, P4, P5]`) for CrossKD.
-    pub fn forward_with_cross_features(&self, x: &Tensor) -> Result<(HeadOutputV2, CrossKdFeatures)> {
-        let (out, _, cross) = self.forward_with_pyramid_and_cross_features(x)?;
-        Ok((out, cross))
-    }
-
     pub(super) fn cross_head_from_features_with_sparse(
         &self,
         feats: [&Tensor; 3],
@@ -631,28 +580,6 @@ impl FoloV2Model {
             Ok(self.make_head_output(box_raw, cls_raw, None, HeadMode::O2m, None, anchors))
         };
         run_in_pool_if_cpu(feats.box_feats[0].device(), run)
-    }
-
-    /// Run the full detector forward pass on `[B, in_channels, H, W]` (`H, W` positive multiples of 32).
-    pub fn forward(&self, x: &Tensor) -> Result<HeadOutputV2> {
-        self.forward_head(x, self.head_mode)
-    }
-
-    /// Run the detector forward pass selecting `mode` in eval mode (in training mode, `o2m` and optional
-    /// `o2o` both run). A fused eval-mode model on a GPU goes through its recorded plans
-    /// ([`FoloV2Model::set_forward_plans`]).
-    pub fn forward_head(&self, x: &Tensor, mode: HeadMode) -> Result<HeadOutputV2> {
-        Ok(self.forward_head_inner(x, mode, false)?.0)
-    }
-
-    /// [`FoloV2Model::forward_head`], also returning the three neck feature maps `[P3, P4, P5]` entering the head.
-    pub fn forward_head_with_pyramid(
-        &self,
-        x: &Tensor,
-        mode: HeadMode,
-    ) -> Result<(HeadOutputV2, [Tensor; 3])> {
-        let (out, pyr) = self.forward_head_inner(x, mode, true)?;
-        Ok((out, pyr.expect("pyramid requested")))
     }
 
     fn forward_head_inner(

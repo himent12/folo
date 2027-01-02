@@ -90,59 +90,36 @@ fn conv_f32(conv: &Conv2d, x: &Tensor) -> Result<Tensor> {
     Ok(to_f32(y)?)
 }
 
-/// Top-K Sparse Multi-Scale Box-Edge + Geometry-Biased Cross-Object Query Refiner (`head.sparse.*`).
-///
-/// Tensor / child names: `proj_p3`, `proj_p4`, `proj_p5`, `query_proj`, `layer0..layer{L-1}`,
-/// optional `iter_gamma0..iter_gamma{L-2}` (when `iterative`), `out_norm`, `delta_box`, `delta_cls`,
-/// optional `delta_iou`.
-pub struct SparseQueryRefiner {
-    /// P3 feature compression `Conv2d(C_P3 → d_s, 1×1, bias=true)`.
-    pub proj_p3: Conv2d,
-    /// P4 feature compression `Conv2d(C_P4 → d_s, 1×1, bias=true)`.
-    pub proj_p4: Conv2d,
-    /// P5 feature compression `Conv2d(C_P5 → d_s, 1×1, bias=true)`.
-    pub proj_p5: Conv2d,
-    /// Multi-scale 9-point feature + 7-D box geometry projection `Linear(27·d_s + 7 → d_q)`.
-    pub query_proj: Linear,
-    /// Stack of `L` geometry-biased self-attention + FFN decoder layers (`layer0..layer{L-1}`).
-    pub layers: ModuleList<SparseRefineLayer>,
-    /// Zero-initialized per-transition 1-D LayerScale gates (`iter_gamma0..iter_gamma{L-2}`, `[d_q]`,
-    /// `StandardGroups::bn`, no WD/Muon) injecting refreshed 9-point features between intermediate
-    /// decoder layers when `iterative` is enabled (empty when `!iterative`).
-    iter_gammas: Vec<Tensor>,
-    /// Final Pre-LN normalization `LayerNorm(d_q)` before zero-init residual output heads.
-    pub out_norm: LayerNorm,
-    /// Zero-initialized residual DFL box logit head `Linear(d_q → 4·reg_max)`.
-    pub delta_box: Linear,
-    /// Zero-initialized residual classification logit head `Linear(d_q → num_classes)`.
-    pub delta_cls: Linear,
-    /// Optional zero-initialized residual IoU quality logit head `Linear(d_q → 1)`.
-    pub delta_iou: Option<Linear>,
-    /// Whether to predict intermediate box deltas and re-sample `[P3, P4, P5]` + pairwise geometry
-    /// after each intermediate decoder layer `l < L - 1`.
-    iterative: bool,
-    /// Neck input channel widths `[C_P3, C_P4, C_P5]`.
-    pub in_channels: [usize; 3],
-    /// Detection head strides `[8, 16, 32]`.
-    pub strides: [u32; 3],
-    /// Top-K candidate count per image (`16..=512`, clamped to `A` on small images).
-    pub k: usize,
-    /// Query hidden dimension `d_q` (multiple of 16).
-    pub d_q: usize,
-    /// Per-scale compressed feature width `d_s = d_q / 4`.
-    pub d_s: usize,
-    /// Number of attention heads in each [`SparseRefineLayer`].
-    pub heads: usize,
-    /// DFL bins per box side.
-    pub reg_max: usize,
-    /// Pixels subtracted from each decoded box side (`0..=4`, matching `FoloV2Config::dfl_margin`).
-    pub dfl_margin: u32,
-    /// Number of detection classes.
-    pub num_classes: usize,
-    /// Cached `[1, 1, reg_max, 1]` DFL bin ramp `[0, 1, ..., reg_max - 1]` on the active device.
-    bins_cache: RwLock<Tensor>,
-    /// Bounded LRU cache of `[3, A]` anchor coordinate tables `(ax_px, ay_px, stride_px)` per `(Device, level_hw)`.
-    anchor_cache: RwLock<Vec<AnchorCacheEntry>>,
+crate::pub_structs! {
+    /// Top-K Sparse Multi-Scale Box-Edge + Geometry-Biased Cross-Object Query Refiner (`head.sparse.*`).
+    ///
+    /// Tensor / child names: `proj_p3`, `proj_p4`, `proj_p5`, `query_proj`, `layer0..layer{L-1}`,
+    /// optional `iter_gamma0..iter_gamma{L-2}` (when `iterative`), `out_norm`, `delta_box`, `delta_cls`,
+    /// optional `delta_iou`.
+    pub struct SparseQueryRefiner {
+        pub proj_p3: Conv2d => "P3 feature compression `Conv2d(C_P3 → d_s, 1×1, bias=true)`.",
+        pub proj_p4: Conv2d => "P4 feature compression `Conv2d(C_P4 → d_s, 1×1, bias=true)`.",
+        pub proj_p5: Conv2d => "P5 feature compression `Conv2d(C_P5 → d_s, 1×1, bias=true)`.",
+        pub query_proj: Linear => "Multi-scale 9-point feature + 7-D box geometry projection `Linear(27·d_s + 7 → d_q)`.",
+        pub layers: ModuleList<SparseRefineLayer> => "Stack of `L` geometry-biased self-attention + FFN decoder layers (`layer0..layer{L-1}`).",
+        iter_gammas: Vec<Tensor>,
+        pub out_norm: LayerNorm => "Final Pre-LN normalization `LayerNorm(d_q)` before zero-init residual output heads.",
+        pub delta_box: Linear => "Zero-initialized residual DFL box logit head `Linear(d_q → 4·reg_max)`.",
+        pub delta_cls: Linear => "Zero-initialized residual classification logit head `Linear(d_q → num_classes)`.",
+        pub delta_iou: Option<Linear> => "Optional zero-initialized residual IoU quality logit head `Linear(d_q → 1)`.",
+        iterative: bool,
+        pub in_channels: [usize; 3] => "Neck input channel widths `[C_P3, C_P4, C_P5]`.",
+        pub strides: [u32; 3] => "Detection head strides `[8, 16, 32]`.",
+        pub k: usize => "Top-K candidate count per image (`16..=512`, clamped to `A` on small images).",
+        pub d_q: usize => "Query hidden dimension `d_q` (multiple of 16).",
+        pub d_s: usize => "Per-scale compressed feature width `d_s = d_q / 4`.",
+        pub heads: usize => "Number of attention heads in each [`SparseRefineLayer`].",
+        pub reg_max: usize => "DFL bins per box side.",
+        pub dfl_margin: u32 => "Pixels subtracted from each decoded box side (`0..=4`, matching `FoloV2Config::dfl_margin`).",
+        pub num_classes: usize => "Number of detection classes.",
+        bins_cache: RwLock<Tensor>,
+        anchor_cache: RwLock<Vec<AnchorCacheEntry>>,
+    }
 }
 
 impl SparseQueryRefiner {

@@ -107,50 +107,33 @@ type FoldedDwEntry = (FoldedDwKey, Option<(Tensor, Tensor)>);
 // Box, optional class and IoU logits, and the intermediate boxes for auxiliary loss.
 pub(super) type RefinedLogits = (Tensor, Option<Tensor>, Option<Tensor>, Vec<Tensor>);
 
-/// Weight-shared Looped Fine-Grained Distribution Refinement adapter attached to [`super::LazyAlignHead`].
-///
-/// Tensor names under `head.fdr.*`:
-/// `in_proj.{weight,bias}`, optional `cls_proj.weight`, optional `edge_in.weight`, optional `edge_proj.weight`,
-/// `dw_conv.{weight,bias}`, `step{k}.{step_gamma,bias}`, `box_delta.{weight,bias}`, `cls_delta.{weight,bias}`,
-/// optional `iou_delta.{weight,bias}`.
-pub struct LoopedFdrHead {
-    /// Feature + localization-summary projection `Conv1×1(c_box + 8 → c_box)`.
-    pub in_proj: Conv2d,
-    /// Optional zero-initialized bias-free classification-context projection `Conv1×1(c_cls → c_box)`.
-    pub cls_proj: Option<Conv2d>,
-    /// Optional bias-free box-feature compression `Conv1×1(c_box → c_edge)` for 4-edge bilinear sampling.
-    pub edge_in: Option<Conv2d>,
-    /// Optional zero-initialized bias-free 4-edge sampled feature projection `Conv1×1(4·c_edge → c_box)`.
-    pub edge_proj: Option<Conv2d>,
-    /// Local spatial context `Conv3×3_dw(c_box → c_box, groups = c_box)`.
-    pub dw_conv: Conv2d,
-    /// Per-iteration learned FiLM modulation (`loops` entries).
-    pub steps: ModuleList<FdrStepFilm>,
-    /// Zero-initialized residual DFL logit refinement `Conv1×1(c_box → 4·reg_max)`.
-    pub box_delta: Conv2d,
-    /// Zero-initialized residual class calibration delta `Conv1×1(c_box → num_classes)`.
-    pub cls_delta: Conv2d,
-    /// Optional zero-initialized residual IoU calibration delta `Conv1×1(c_box → 1)`.
-    pub iou_delta: Option<Conv2d>,
-    /// Box branch hidden width.
-    pub c_box: usize,
-    /// Classification branch hidden width (`0` when `cls_proj` is `None`).
-    pub c_cls: usize,
-    /// Compressed edge feature width (`(c_box / 4).max(8)` when `edge_in` is `Some`, else `0`).
-    pub c_edge: usize,
-    /// DFL bins per side.
-    pub reg_max: usize,
-    /// Number of detection classes.
-    pub num_classes: usize,
-    /// Number of refinement iterations (`>= 1`).
-    pub loops: usize,
-    /// Cached `[1, 1, reg_max, 1, 1]` normalized bin coordinates on the active device (not a saved buffer).
-    bins_cache: RwLock<Tensor>,
-    /// Inference-only cache of `Option<(w_eff, b_eff)>` folding `steps[k]` FiLM into `dw_conv` (`None` when
-    /// folding into `F16` would overflow `f16::MAX` on finite source weights; not saved).
-    dw_folded_cache: RwLock<Vec<Option<FoldedDwEntry>>>,
-    /// Weights of the fused GPU step in the layouts its convolutions read (not saved).
-    fused_cache: RwLock<Option<Arc<FusedWeights>>>,
+crate::pub_structs! {
+    /// Weight-shared Looped Fine-Grained Distribution Refinement adapter attached to [`super::LazyAlignHead`].
+    ///
+    /// Tensor names under `head.fdr.*`:
+    /// `in_proj.{weight,bias}`, optional `cls_proj.weight`, optional `edge_in.weight`, optional `edge_proj.weight`,
+    /// `dw_conv.{weight,bias}`, `step{k}.{step_gamma,bias}`, `box_delta.{weight,bias}`, `cls_delta.{weight,bias}`,
+    /// optional `iou_delta.{weight,bias}`.
+    pub struct LoopedFdrHead {
+        pub in_proj: Conv2d => "Feature + localization-summary projection `Conv1×1(c_box + 8 → c_box)`.",
+        pub cls_proj: Option<Conv2d> => "Optional zero-initialized bias-free classification-context projection `Conv1×1(c_cls → c_box)`.",
+        pub edge_in: Option<Conv2d> => "Optional bias-free box-feature compression `Conv1×1(c_box → c_edge)` for 4-edge bilinear sampling.",
+        pub edge_proj: Option<Conv2d> => "Optional zero-initialized bias-free 4-edge sampled feature projection `Conv1×1(4·c_edge → c_box)`.",
+        pub dw_conv: Conv2d => "Local spatial context `Conv3×3_dw(c_box → c_box, groups = c_box)`.",
+        pub steps: ModuleList<FdrStepFilm> => "Per-iteration learned FiLM modulation (`loops` entries).",
+        pub box_delta: Conv2d => "Zero-initialized residual DFL logit refinement `Conv1×1(c_box → 4·reg_max)`.",
+        pub cls_delta: Conv2d => "Zero-initialized residual class calibration delta `Conv1×1(c_box → num_classes)`.",
+        pub iou_delta: Option<Conv2d> => "Optional zero-initialized residual IoU calibration delta `Conv1×1(c_box → 1)`.",
+        pub c_box: usize => "Box branch hidden width.",
+        pub c_cls: usize => "Classification branch hidden width (`0` when `cls_proj` is `None`).",
+        pub c_edge: usize => "Compressed edge feature width (`(c_box / 4).max(8)` when `edge_in` is `Some`, else `0`).",
+        pub reg_max: usize => "DFL bins per side.",
+        pub num_classes: usize => "Number of detection classes.",
+        pub loops: usize => "Number of refinement iterations (`>= 1`).",
+        bins_cache: RwLock<Tensor>,
+        dw_folded_cache: RwLock<Vec<Option<FoldedDwEntry>>>,
+        fused_cache: RwLock<Option<Arc<FusedWeights>>>,
+    }
 }
 
 impl LoopedFdrHead {

@@ -8,69 +8,42 @@ use serde::{Deserialize, Serialize};
 /// `G * A` above which candidate scoring runs in parallel over gts.
 const PAR_WORK: usize = 1 << 17;
 
-/// Assigner hyper-parameters. Defaults are `docs/MODEL.md` §7.3's.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TalConfig {
-    /// Candidates kept per gt.
-    pub topk: usize,
-    /// Exponent of the classification score in the alignment metric.
-    pub alpha: f32,
-    /// Exponent of the IoU in the alignment metric.
-    pub beta: f32,
-    /// Margin for the anchor-inside-gt test and the normalisation denominator.
-    pub eps: f32,
-    /// Candidate selection widens every gt side shorter than this (pixels) about its centre (`0` disables).
-    pub min_box_size: f32,
-    /// After conflict resolution each gt keeps only its `topk2` highest-metric positives (`Some(1)` for o2o).
-    pub topk2: Option<usize>,
-    /// Epsilon-free target normalization (`m * u_max / m_max` when `m_max > 0`). Default `false`.
-    pub eps_free: bool,
-    /// Scale-adaptive Plain-IoU + NWD blending weight `λ₀` in `[0, 1]` (`0.0` uses legacy CIoU).
-    pub nwd_weight: f32,
-    /// Small-Target-Aware Label Assignment (STAL) scale threshold in input pixels (`0.0` = disabled).
-    /// Ground-truth boxes with `sqrt(w * h) < stal_min_px` receive NWD-backed similarity and guaranteed
-    /// nearest-center fallback matches so tiny objects are never starved of positive gradients.
-    #[serde(default, skip_serializing_if = "crate::is_zero_f32")]
-    pub stal_min_px: f32,
-}
-
-impl Default for TalConfig {
-    fn default() -> Self {
-        Self {
-            topk: 10,
-            alpha: 0.5,
-            beta: 6.0,
-            eps: 1e-9,
-            min_box_size: 16.0,
-            topk2: None,
-            eps_free: false,
-            nwd_weight: 0.0,
-            stal_min_px: 0.0,
-        }
+pub_structs! {
+    /// Assigner hyper-parameters. Defaults are `docs/MODEL.md` §7.3's.
+    #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct TalConfig {
+        pub topk: usize => "Candidates kept per gt.",
+        pub alpha: f32 => "Exponent of the classification score in the alignment metric.",
+        pub beta: f32 => "Exponent of the IoU in the alignment metric.",
+        pub eps: f32 => "Margin for the anchor-inside-gt test and the normalisation denominator.",
+        pub min_box_size: f32 => "Candidate selection widens every gt side shorter than this (pixels) about its centre (`0` disables).",
+        pub topk2: Option<usize> => "After conflict resolution each gt keeps only its `topk2` highest-metric positives (`Some(1)` for o2o).",
+        pub eps_free: bool => "Epsilon-free target normalization (`m * u_max / m_max` when `m_max > 0`). Default `false`.",
+        pub nwd_weight: f32 => "Scale-adaptive Plain-IoU + NWD blending weight `λ₀` in `[0, 1]` (`0.0` uses legacy CIoU).",
+        #[serde(default, skip_serializing_if = "crate::is_zero_f32")] pub stal_min_px: f32 => "Small-Target-Aware Label Assignment (STAL) scale threshold in input pixels (`0.0` = disabled). Ground-truth boxes with `sqrt(w * h) < stal_min_px` receive NWD-backed similarity and guaranteed nearest-center fallback matches so tiny objects are never starved of positive gradients.",
     }
 }
 
-/// Plain IoU of two `xyxy` boxes (with `eps = 1e-7` in denominator).
-#[inline]
-pub fn iou_plain(a: &Xyxy, b: &Xyxy) -> f32 {
-    const EPS: f32 = 1e-7;
-    let inter = (a.x2.min(b.x2) - a.x1.max(b.x1)).max(0.0) * (a.y2.min(b.y2) - a.y1.max(b.y1)).max(0.0);
-    inter / (a.area() + b.area() - inter + EPS)
-}
+impl_default!(TalConfig {
+    topk: 10,
+    alpha: 0.5,
+    beta: 6.0,
+    eps: 1e-9,
+    min_box_size: 16.0,
+    topk2: None,
+    eps_free: false,
+    nwd_weight: 0.0,
+    stal_min_px: 0.0,
+});
 
-/// Normalized Wasserstein Distance (NWD) between two `xyxy` boxes modeled as 2D Gaussians with scale `c`.
-#[inline]
-pub fn nwd_box(a: &Xyxy, b: &Xyxy, c: f32) -> f32 {
-    let (dcx, dcy) = (0.5 * (a.x1 + a.x2 - b.x1 - b.x2), 0.5 * (a.y1 + a.y2 - b.y1 - b.y2));
-    let (dw, dh) = ((a.x2 - a.x1) - (b.x2 - b.x1), (a.y2 - a.y1) - (b.y2 - b.y1));
-    (-((dcx * dcx + dcy * dcy + 0.25 * (dw * dw + dh * dh) + 1e-6).sqrt()) / c).exp()
-}
-
-/// Scale-adaptive NWD weight `λ(s_g) = weight · exp(−(s_g / 24)²)` for a GT box in image pixels (`s_g² = w · h`).
-#[inline]
-pub fn nwd_lambda(gt_px: &Xyxy, weight: f32) -> f32 {
-    if weight <= 0.0 { 0.0 } else { weight * (-gt_px.area() / (24.0 * 24.0)).exp() }
+short_fns! {
+    #[inline] pub fn iou_plain(a: &Xyxy, b: &Xyxy) -> f32 => { let inter = (a.x2.min(b.x2) - a.x1.max(b.x1)).max(0.0) * (a.y2.min(b.y2) - a.y1.max(b.y1)).max(0.0); inter / (a.area() + b.area() - inter + 1e-7) } => "Plain IoU of two `xyxy` boxes (with `eps = 1e-7` in denominator).";
+    #[inline] pub fn nwd_box(a: &Xyxy, b: &Xyxy, c: f32) -> f32 => { let (dcx, dcy) = (0.5 * (a.x1 + a.x2 - b.x1 - b.x2), 0.5 * (a.y1 + a.y2 - b.y1 - b.y2)); let (dw, dh) = ((a.x2 - a.x1) - (b.x2 - b.x1), (a.y2 - a.y1) - (b.y2 - b.y1)); (-((dcx * dcx + dcy * dcy + 0.25 * (dw * dw + dh * dh) + 1e-6).sqrt()) / c).exp() } => "Normalized Wasserstein Distance (NWD) between two `xyxy` boxes modeled as 2D Gaussians with scale `c`.";
+    #[inline] pub fn nwd_lambda(gt_px: &Xyxy, weight: f32) -> f32 => if weight <= 0.0 { 0.0 } else { weight * (-gt_px.area() / (24.0 * 24.0)).exp() } => "Scale-adaptive NWD weight `λ(s_g) = weight · exp(−(s_g / 24)²)` for a GT box in image pixels (`s_g² = w · h`).";
+    #[inline] fn safe_stal_score(gt: &Xyxy, pd: &Xyxy, stal_c: f32) -> f32 => { let s = nwd_box(gt, pd, stal_c); if s.is_finite() { s.clamp(0.1, 1.0) } else { 0.1 } };
+    #[inline] pub fn stal_nwd_scale(stal_min_px: f32) -> f32 => (stal_min_px * 0.8).max(4.0) => "Scale constant `C` for STAL's NWD similarity (`max(0.8 * stal_min_px, 4.0)`, giving `12.8` at `16 px`).";
+    #[inline] pub(crate) fn stal_min_matches(cfg: &TalConfig) -> usize => cfg.topk.min(cfg.topk2.map_or(2, |k2| k2.min(2))) => "Guaranteed minimum anchor matches per STAL-eligible small target (`2` for `o2m`, `1` for `o2o`).";
 }
 
 /// Whether `gt_px` qualifies for Small-Target-Aware Label Assignment (finite positive-area GT box
@@ -88,51 +61,24 @@ pub fn is_stal_small(gt_px: &Xyxy, stal_min_px: f32) -> bool {
     area.is_finite() && area > 0.0 && area.sqrt() < stal_min_px
 }
 
-#[inline]
-fn safe_stal_score(gt: &Xyxy, pd: &Xyxy, stal_c: f32) -> f32 {
-    let s = nwd_box(gt, pd, stal_c);
-    if s.is_finite() { s.clamp(0.1, 1.0) } else { 0.1 }
-}
-
-/// Scale constant `C` for STAL's NWD similarity (`max(0.8 * stal_min_px, 4.0)`, giving `12.8` at `16 px`).
-#[inline]
-pub fn stal_nwd_scale(stal_min_px: f32) -> f32 {
-    (stal_min_px * 0.8).max(4.0)
-}
-
-/// Guaranteed minimum anchor matches per STAL-eligible small target (`2` for `o2m`, `1` for `o2o`).
-#[inline]
-pub(crate) fn stal_min_matches(cfg: &TalConfig) -> usize {
-    let cap = cfg.topk2.map_or(2, |k2| k2.min(2));
-    cfg.topk.min(cap)
-}
-
 impl TalConfig {
-    /// The one-to-one head's assignment (MODEL.md §6.6): `topk = 7`, `topk2 = Some(1)`.
-    pub fn o2o() -> Self {
-        Self::default().one_to_one()
-    }
-    /// These settings with the one-to-one selection (`topk = 7`, `topk2 = Some(1)`).
-    pub fn one_to_one(self) -> Self {
-        Self { topk: 7, topk2: Some(1), ..self }
+    short_fns! {
+        pub fn o2o() -> Self => Self::default().one_to_one() => "The one-to-one head's assignment (MODEL.md §6.6): `topk = 7`, `topk2 = Some(1)`.";
+        pub fn one_to_one(self) -> Self => Self { topk: 7, topk2: Some(1), ..self } => "These settings with the one-to-one selection (`topk = 7`, `topk2 = Some(1)`).";
     }
 }
 
-/// Per-anchor assignment targets. Background entries have `fg_mask = false`, `target_labels = num_classes`, `target_scores = 0`.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Assignment {
-    /// Whether the anchor is foreground.
-    pub fg_mask: Vec<bool>,
-    /// Index of the assigned gt.
-    pub target_gt: Vec<usize>,
-    /// Class of the assigned gt.
-    pub target_labels: Vec<u32>,
-    /// Box of the assigned gt (original, not enlarged), in input pixels.
-    pub target_bboxes: Vec<Xyxy>,
-    /// Normalised alignment score for the target class (soft classification target).
-    pub target_scores: Vec<f32>,
-    /// Number of foreground anchors.
-    pub num_fg: usize,
+pub_structs! {
+    /// Per-anchor assignment targets. Background entries have `fg_mask = false`, `target_labels = num_classes`, `target_scores = 0`.
+    #[derive(Clone, Debug, Default, PartialEq)]
+    pub struct Assignment {
+        pub fg_mask: Vec<bool> => "Whether the anchor is foreground.",
+        pub target_gt: Vec<usize> => "Index of the assigned gt.",
+        pub target_labels: Vec<u32> => "Class of the assigned gt.",
+        pub target_bboxes: Vec<Xyxy> => "Box of the assigned gt (original, not enlarged), in input pixels.",
+        pub target_scores: Vec<f32> => "Normalised alignment score for the target class (soft classification target).",
+        pub num_fg: usize => "Number of foreground anchors.",
+    }
 }
 
 impl Assignment {

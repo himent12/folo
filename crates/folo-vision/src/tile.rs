@@ -17,75 +17,57 @@ use crate::predict::{
 };
 use crate::tta::run_range_with_oom_fallback;
 
-/// One axis-aligned tile crop inside an image, in original-image pixel coordinates.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TileRect {
-    /// Left pixel offset (`0..img_w`).
-    pub x: u32,
-    /// Top pixel offset (`0..img_h`).
-    pub y: u32,
-    /// Crop width in pixels (`1..=img_w - x`).
-    pub width: u32,
-    /// Crop height in pixels (`1..=img_h - y`).
-    pub height: u32,
-}
+pub_structs! {
+    /// One axis-aligned tile crop inside an image, in original-image pixel coordinates.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct TileRect {
+        pub x: u32 => "Left pixel offset (`0..img_w`).",
+        pub y: u32 => "Top pixel offset (`0..img_h`).",
+        pub width: u32 => "Crop width in pixels (`1..=img_w - x`).",
+        pub height: u32 => "Crop height in pixels (`1..=img_h - y`).",
+    }
 
-/// Overlap metric used when merging detections across overlapping tiles and the optional full-image pass.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TileMergeMetric {
-    /// Intersection-over-Smaller (`inter / min(area_a, area_b)`).
-    #[default]
-    Ios,
-    /// Standard Intersection-over-Union (`inter / union`).
-    Iou,
-}
-
-/// Settings for tiled inference ([`crate::Predictor::predict_tiled`]).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TileConfig {
-    /// Target tile width in pixels (clamped to image width).
-    pub tile_width: u32,
-    /// Target tile height in pixels (clamped to image height).
-    pub tile_height: u32,
-    /// Horizontal overlap ratio between adjacent tiles in `[0.0, 1.0)`.
-    pub overlap_x: f32,
-    /// Vertical overlap ratio between adjacent tiles in `[0.0, 1.0)`.
-    pub overlap_y: f32,
-    /// Also run a full-image pass alongside the tiles for large boundary-spanning objects.
-    pub full_image: bool,
-    /// Maximum number of cropped tiles predicted in one batch.
-    pub tile_batch: usize,
-    /// Overlap metric used to cluster and suppress cross-tile duplicates.
-    pub merge_metric: TileMergeMetric,
-    /// Merge overlap threshold in `[0.0, 1.0]`.
-    pub merge_threshold: f32,
-    /// Box refinement across agreeing cross-tile detections ([`BoxFusion::Vote`] by default).
-    pub merge_fusion: BoxFusion,
-    /// Merge across different classes (`false`: class-aware).
-    pub class_agnostic: bool,
-    /// Maximum merged detections kept per image.
-    pub max_det: usize,
-}
-
-impl Default for TileConfig {
-    fn default() -> Self {
-        TileConfig {
-            tile_width: 640,
-            tile_height: 640,
-            overlap_x: 0.2,
-            overlap_y: 0.2,
-            full_image: true,
-            tile_batch: 8,
-            merge_metric: TileMergeMetric::Ios,
-            merge_threshold: 0.5,
-            merge_fusion: BoxFusion::Vote,
-            class_agnostic: false,
-            max_det: 300,
-        }
+    /// Settings for tiled inference ([`crate::Predictor::predict_tiled`]).
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct TileConfig {
+        pub tile_width: u32 => "Target tile width in pixels (clamped to image width).",
+        pub tile_height: u32 => "Target tile height in pixels (clamped to image height).",
+        pub overlap_x: f32 => "Horizontal overlap ratio between adjacent tiles in `[0.0, 1.0)`.",
+        pub overlap_y: f32 => "Vertical overlap ratio between adjacent tiles in `[0.0, 1.0)`.",
+        pub full_image: bool => "Also run a full-image pass alongside the tiles for large boundary-spanning objects.",
+        pub tile_batch: usize => "Maximum number of cropped tiles predicted in one batch.",
+        pub merge_metric: TileMergeMetric => "Overlap metric used to cluster and suppress cross-tile duplicates.",
+        pub merge_threshold: f32 => "Merge overlap threshold in `[0.0, 1.0]`.",
+        pub merge_fusion: BoxFusion => "Box refinement across agreeing cross-tile detections ([`BoxFusion::Vote`] by default).",
+        pub class_agnostic: bool => "Merge across different classes (`false`: class-aware).",
+        pub max_det: usize => "Maximum merged detections kept per image.",
     }
 }
+
+pub_enums! {
+    /// Overlap metric used when merging detections across overlapping tiles and the optional full-image pass.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    pub enum TileMergeMetric {
+        #[default] Ios => "Intersection-over-Smaller (`inter / min(area_a, area_b)`).",
+        Iou => "Standard Intersection-over-Union (`inter / union`).",
+    }
+}
+
+impl_default!(TileConfig {
+    tile_width: 640,
+    tile_height: 640,
+    overlap_x: 0.2,
+    overlap_y: 0.2,
+    full_image: true,
+    tile_batch: 8,
+    merge_metric: TileMergeMetric::Ios,
+    merge_threshold: 0.5,
+    merge_fusion: BoxFusion::Vote,
+    class_agnostic: false,
+    max_det: 300,
+});
 
 pub(crate) fn check_unit(what: &str, v: f32, inclusive_hi: bool) -> Result<()> {
     let ok = v.is_finite() && v >= 0.0 && if inclusive_hi { v <= 1.0 } else { v < 1.0 };
@@ -98,36 +80,21 @@ pub(crate) fn check_unit(what: &str, v: f32, inclusive_hi: bool) -> Result<()> {
 }
 
 impl TileConfig {
-    /// Square `tile_size × tile_size` tiled config with default overlap (`0.2`), full-image pass, and IoS merge.
-    pub fn new(tile_size: u32) -> Self {
-        TileConfig { tile_width: tile_size, tile_height: tile_size, ..Self::default() }
-    }
-
-    /// How many boxes each tile and the full-image pass should give to [`TiledBoxes`]: [`Self::max_det`], but at least
-    /// 300. The box that drops a cut one can have a lower score, and a small limit would take it away. The best box
-    /// could then be one that isn't in a longer list.
-    pub fn view_max_det(&self) -> usize {
-        self.max_det.max(300)
-    }
+    short_fns!(
+        pub fn new(tile_size: u32) -> Self => TileConfig { tile_width: tile_size, tile_height: tile_size, ..Self::default() } => "Square `tile_size × tile_size` tiled config with default overlap (`0.2`), full-image pass, and IoS merge.";
+        pub fn view_max_det(&self) -> usize => self.max_det.max(300) => "How many boxes each tile and the full-image pass should give to [`TiledBoxes`]: [`Self::max_det`], but at least 300. The box that drops a cut one can have a lower score, and a small limit would take it away. The best box could then be one that isn't in a longer list.";
+    );
 
     /// Validate all fields before slicing or merging.
     pub fn validate(&self) -> Result<()> {
-        config_error_if!(
-            self.tile_width == 0 || self.tile_height == 0,
-            "tile dimensions must be positive, got {}x{}",
-            self.tile_width,
-            self.tile_height
+        config_checks!(
+            self.tile_width == 0 || self.tile_height == 0 => "tile dimensions must be positive, got {}x{}", self.tile_width, self.tile_height;
+            self.tile_batch == 0 => "tile_batch must be at least 1";
+            self.max_det == 0 => "tile max_det must be at least 1";
         );
         check_unit("tile overlap_x", self.overlap_x, false)?;
         check_unit("tile overlap_y", self.overlap_y, false)?;
-        if self.tile_batch == 0 {
-            return Err(Error::Config("tile_batch must be at least 1".into()));
-        }
-        check_unit("merge_threshold", self.merge_threshold, true)?;
-        if self.max_det == 0 {
-            return Err(Error::Config("tile max_det must be at least 1".into()));
-        }
-        Ok(())
+        check_unit("merge_threshold", self.merge_threshold, true)
     }
 }
 
@@ -241,18 +208,11 @@ pub fn crop_tile_into(img: &Image, rect: TileRect, dst: &mut Image) -> Result<()
     Ok(())
 }
 
-/// Crop `rect` from `img` using contiguous row-slice copies.
-pub fn crop_tile(img: &Image, rect: TileRect) -> Result<Image> {
-    let mut dst = Image { width: 0, height: 0, data: Vec::new() };
-    crop_tile_into(img, rect, &mut dst)?;
-    Ok(dst)
-}
-
-#[inline]
-fn intersection(a: &Xyxy, b: &Xyxy) -> f64 {
-    (a.x2.min(b.x2) as f64 - a.x1.max(b.x1) as f64).max(0.0)
-        * (a.y2.min(b.y2) as f64 - a.y1.max(b.y1) as f64).max(0.0)
-}
+short_fns!(
+    pub fn crop_tile(img: &Image, rect: TileRect) -> Result<Image> => { let mut dst = Image { width: 0, height: 0, data: Vec::new() }; crop_tile_into(img, rect, &mut dst)?; Ok(dst) } => "Crop `rect` from `img` using contiguous row-slice copies.";
+    #[inline] fn intersection(a: &Xyxy, b: &Xyxy) -> f64 => (a.x2.min(b.x2) as f64 - a.x1.max(b.x1) as f64).max(0.0) * (a.y2.min(b.y2) as f64 - a.y1.max(b.y1) as f64).max(0.0);
+    #[inline] fn clip_box(b: Xyxy, fw: f32, fh: f32) -> Option<Xyxy> => if !b.is_finite() { None } else { let c = b.clip(fw, fh); (c.x2 > c.x1 && c.y2 > c.y1).then_some(c) };
+);
 
 fn box_overlap(a: &Xyxy, b: &Xyxy, metric: TileMergeMetric) -> f32 {
     match metric {
@@ -267,15 +227,6 @@ fn box_overlap(a: &Xyxy, b: &Xyxy, metric: TileMergeMetric) -> f32 {
             if min_area <= 0.0 { 0.0 } else { (inter / min_area).min(1.0) as f32 }
         }
     }
-}
-
-#[inline]
-fn clip_box(b: Xyxy, fw: f32, fh: f32) -> Option<Xyxy> {
-    if !b.is_finite() {
-        return None;
-    }
-    let c = b.clip(fw, fh);
-    (c.x2 > c.x1 && c.y2 > c.y1).then_some(c)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -322,10 +273,12 @@ pub struct TiledBoxes {
 }
 
 impl TiledBoxes {
-    /// No boxes yet, for an image of `img_w * img_h` pixels.
-    pub fn new(img_w: u32, img_h: u32) -> Self {
-        TiledBoxes { size: [img_w, img_h], whole: Vec::new(), cut: Vec::new() }
-    }
+    short_fns!(
+        pub fn new(img_w: u32, img_h: u32) -> Self => TiledBoxes { size: [img_w, img_h], whole: Vec::new(), cut: Vec::new() } => "No boxes yet, for an image of `img_w * img_h` pixels.";
+        pub fn len(&self) -> usize => self.whole.len() + self.cut.len() => "Number of boxes added.";
+        pub fn is_empty(&self) -> bool => self.len() == 0 => "Whether no box was added.";
+        pub fn merge(self, cfg: &TileConfig) -> Result<Vec<Detection>> => Ok(self.merge_with_limit(cfg)?.0) => "Merge the boxes that are not cut with [`merge_tiled_detections`], then add the cut ones that are still needed. The best box comes first. With equal scores, a cut box comes after the others. The order in which the tiles were added does not matter. The merge metric and threshold of `cfg` do not apply to cut boxes.";
+    );
 
     /// Add the boxes found in `tile`, or in the full image with `None`. They are in pixels of the image.
     pub fn add(&mut self, tile: Option<TileRect>, dets: impl IntoIterator<Item = Detection>) {
@@ -334,23 +287,6 @@ impl TiledBoxes {
             let cut = tile.is_some_and(|t| t.cuts(&d.bbox, w, h));
             if cut { self.cut.push(d) } else { self.whole.push(d) }
         }
-    }
-
-    /// Number of boxes added.
-    pub fn len(&self) -> usize {
-        self.whole.len() + self.cut.len()
-    }
-
-    /// Whether no box was added.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// Merge the boxes that are not cut with [`merge_tiled_detections`], then add the cut ones that are still needed.
-    /// The best box comes first. With equal scores, a cut box comes after the others. The order in which the tiles were
-    /// added does not matter. The merge metric and threshold of `cfg` do not apply to cut boxes.
-    pub fn merge(self, cfg: &TileConfig) -> Result<Vec<Detection>> {
-        Ok(self.merge_with_limit(cfg)?.0)
     }
 
     /// [`Self::merge`], and the `max_det` that the boxes that are not cut needed for it.
@@ -549,31 +485,12 @@ fn distribute_chunk_timing(
 }
 
 impl Predictor {
-    fn run_tile_views(&self, views: &[ImageView<'_>], rect: bool, max_det: usize) -> Result<Vec<Prediction>> {
-        let (imgsz, ov) = (self.config().imgsz, NmsOverride { conf: None, max_det: Some(max_det) });
-        run_range_with_oom_fallback(0..views.len(), &mut |chunk| {
-            self.run_chunks(&views[chunk], rect, [imgsz; 2], Some(&ov), false, false)
-        })
-    }
-
-    /// Decode an image file and predict it with SAHI tiled inference ([`Predictor::predict_tiled`]).
-    pub fn predict_file_tiled(&self, path: impl AsRef<Path>, tile_cfg: &TileConfig) -> Result<Prediction> {
-        tile_cfg.validate()?;
-        self.predict_file_with(path.as_ref(), |img| self.predict_tiled(img, tile_cfg))
-    }
-
-    /// Predict one image with Slicing Aided Hyper Inference (SAHI).
-    pub fn predict_tiled(&self, img: &Image, tile_cfg: &TileConfig) -> Result<Prediction> {
-        Ok(self
-            .predict_batch_tiled(std::slice::from_ref(img), tile_cfg)?
-            .pop()
-            .expect("one image in, one out"))
-    }
-
-    /// Predict a batch of images with SAHI tiled inference, in input order.
-    pub fn predict_batch_tiled(&self, imgs: &[Image], tile_cfg: &TileConfig) -> Result<Vec<Prediction>> {
-        self.predict_batch_tiled_views(&imgs.iter().map(ImageView::from).collect::<Vec<_>>(), tile_cfg)
-    }
+    short_fns!(
+        fn run_tile_views(&self, views: &[ImageView<'_>], rect: bool, max_det: usize) -> Result<Vec<Prediction>> => { let (imgsz, ov) = (self.config().imgsz, NmsOverride { conf: None, max_det: Some(max_det) }); run_range_with_oom_fallback(0..views.len(), &mut |chunk| self.run_chunks(&views[chunk], rect, [imgsz; 2], Some(&ov), false, false)) };
+        pub fn predict_file_tiled(&self, path: impl AsRef<Path>, tile_cfg: &TileConfig) -> Result<Prediction> => { tile_cfg.validate()?; self.predict_file_with(path.as_ref(), |img| self.predict_tiled(img, tile_cfg)) } => "Decode an image file and predict it with SAHI tiled inference ([`Predictor::predict_tiled`]).";
+        pub fn predict_tiled(&self, img: &Image, tile_cfg: &TileConfig) -> Result<Prediction> => Ok(self.predict_batch_tiled(std::slice::from_ref(img), tile_cfg)?.pop().expect("one image in, one out")) => "Predict one image with Slicing Aided Hyper Inference (SAHI).";
+        pub fn predict_batch_tiled(&self, imgs: &[Image], tile_cfg: &TileConfig) -> Result<Vec<Prediction>> => self.predict_batch_tiled_views(&imgs.iter().map(ImageView::from).collect::<Vec<_>>(), tile_cfg) => "Predict a batch of images with SAHI tiled inference, in input order.";
+    );
 
     /// [`Self::predict_batch_tiled`] from borrowed pixels, in input order. Formats, strides and sizes can differ. See
     /// [`Self::predict_tiled_view`].

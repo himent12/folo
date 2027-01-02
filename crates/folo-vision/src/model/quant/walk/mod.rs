@@ -239,13 +239,14 @@ pub trait Exec {
 pub(super) struct NameBuf(String);
 
 impl NameBuf {
-    pub(super) fn new() -> Self {
-        Self(String::with_capacity(64))
-    }
-    #[inline]
-    pub(super) fn set(&mut self, s: &str) {
-        self.0.clear();
-        self.0.push_str(s);
+    short_fns! {
+        pub(super) fn new() -> Self => Self(String::with_capacity(64)) => "Creates an empty reusable dotted-path buffer.";
+        #[inline] pub(super) fn set(&mut self, s: &str) => { self.0.clear(); self.0.push_str(s); } => "Replaces the buffer contents with `s`.";
+        #[inline] pub(super) fn with_block<R>(&mut self, idx: usize, f: impl FnOnce(&mut Self) -> R) -> R => self.with_indexed(".block", idx, f) => "Appends `.block{idx}` for the duration of `f`.";
+        #[inline] pub(super) fn with_rep<R>(&mut self, idx: usize, f: impl FnOnce(&mut Self) -> R) -> R => self.with_indexed(".rep", idx, f) => "Appends `.rep{idx}` for the duration of `f`.";
+        #[inline] pub(super) fn wants_f32_field<E: Exec>(&mut self, e: &E, field: &str, conv: &ConvBnAct) -> bool => self.with_field(field, |nb| e.wants_f32(&nb.0, conv)) => "Checks whether child `field` wants `f32` execution.";
+        #[inline] pub(super) fn run_conv_field<E: Exec>(&mut self, e: &mut E, field: &str, conv: &ConvBnAct, parts: &[&E::A], res: Option<&E::A>, out_f32: bool) -> Result<E::A> => self.with_field(field, |nb| run_conv(e, &nb.0, conv, parts, res, out_f32)) => "Runs child `field` conv with optional `f32` output.";
+        #[inline] pub(super) fn as_str(&self) -> &str => &self.0 => "Returns the current dotted path.";
     }
     #[inline]
     pub(super) fn with_field<R>(&mut self, field: &str, f: impl FnOnce(&mut Self) -> R) -> R {
@@ -263,34 +264,6 @@ impl NameBuf {
         let r = f(self);
         self.0.truncate(len);
         r
-    }
-    #[inline]
-    pub(super) fn with_block<R>(&mut self, idx: usize, f: impl FnOnce(&mut Self) -> R) -> R {
-        self.with_indexed(".block", idx, f)
-    }
-    #[inline]
-    pub(super) fn with_rep<R>(&mut self, idx: usize, f: impl FnOnce(&mut Self) -> R) -> R {
-        self.with_indexed(".rep", idx, f)
-    }
-    #[inline]
-    pub(super) fn wants_f32_field<E: Exec>(&mut self, e: &E, field: &str, conv: &ConvBnAct) -> bool {
-        self.with_field(field, |nb| e.wants_f32(&nb.0, conv))
-    }
-    #[inline]
-    pub(super) fn run_conv_field<E: Exec>(
-        &mut self,
-        e: &mut E,
-        field: &str,
-        conv: &ConvBnAct,
-        parts: &[&E::A],
-        res: Option<&E::A>,
-        out_f32: bool,
-    ) -> Result<E::A> {
-        self.with_field(field, |nb| run_conv(e, &nb.0, conv, parts, res, out_f32))
-    }
-    #[inline]
-    pub(super) fn as_str(&self) -> &str {
-        &self.0
     }
 }
 

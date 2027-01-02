@@ -15,16 +15,15 @@ use crate::task_head::{self, encoder};
 /// `folo.task` of semantic segmentation files.
 pub const TASK: &str = "semseg";
 
-/// A feature pyramid decoder: every level is projected to the same width and added to the next finer one, from the
-/// coarsest to the finest, where a convolution mixes the sum before each pixel gets its class scores.
-/// Tensor names: `lateral{0, 1, ..}.*` from the finest level, `fuse.*`, `out.{weight, bias}`.
-pub struct SemSegDecoder {
-    /// `Conv(C_i → width, 1)` per level, finest first.
-    pub laterals: ModuleList<ConvBnAct>,
-    /// `Conv(width → width, 3)` on the sum.
-    pub fuse: ConvBnAct,
-    /// `Conv2d(width → classes, 1)` with bias.
-    pub out: Conv2d,
+pub_structs! {
+    /// A feature pyramid decoder: every level is projected to the same width and added to the next finer one, from the
+    /// coarsest to the finest, where a convolution mixes the sum before each pixel gets its class scores.
+    /// Tensor names: `lateral{0, 1, ..}.*` from the finest level, `fuse.*`, `out.{weight, bias}`.
+    pub struct SemSegDecoder {
+        pub laterals: ModuleList<ConvBnAct> => "`Conv(C_i → width, 1)` per level, finest first.",
+        pub fuse: ConvBnAct => "`Conv(width → width, 3)` on the sum.",
+        pub out: Conv2d => "`Conv2d(width → classes, 1)` with bias.",
+    }
 }
 
 impl_module_children!(SemSegDecoder => (flat laterals), fuse, out);
@@ -125,20 +124,11 @@ impl FoloSemSegModel {
         Ok(FoloSemSegModel { detector, decoder, ignore_index })
     }
 
-    /// Number of classes.
-    pub fn num_classes(&self) -> usize {
-        self.detector.num_classes()
-    }
-
-    /// The mask value of pixels without a class.
-    pub fn ignore_index(&self) -> u8 {
-        self.ignore_index
-    }
-
-    /// Input pixels per logit along each axis: 4 with a v2 detector, 8 with a v1 detector.
-    pub fn stride(&self) -> u32 {
-        encoder::levels(&self.detector)[0].1
-    }
+    short_fns!(
+        pub fn num_classes(&self) -> usize => self.detector.num_classes() => "Number of classes.";
+        pub fn ignore_index(&self) -> u8 => self.ignore_index => "The mask value of pixels without a class.";
+        pub fn stride(&self) -> u32 => encoder::levels(&self.detector)[0].1 => "Input pixels per logit along each axis: 4 with a v2 detector, 8 with a v1 detector.";
+    );
 
     /// Class logits `[B, classes, H / stride, W / stride]` of images `[B, 3, H, W]` with values in `0..=1`. `H` and `W`
     /// must be multiples of 32. [`FoloSemSegModel::predict`] gives a class for every pixel of an image.

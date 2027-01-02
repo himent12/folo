@@ -12,89 +12,54 @@ use crate::model::HeadMode;
 use crate::model::v2::DEFAULT_IOU_FUSION_ALPHA;
 use crate::nms::{Detection, NmsConfig, NmsKind};
 
-/// Prediction settings; defaults are MODEL.md §9.3's `predict` column at `imgsz = 640`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PredictConfig {
-    /// Target size `S` of the letterbox (a multiple of 32).
-    pub imgsz: u32,
-    /// Score threshold.
-    pub conf: f32,
-    /// NMS IoU threshold.
-    pub iou: f32,
-    /// Detections kept per image.
-    pub max_det: usize,
-    /// Pad only to the next multiple of 32 (`rect`, default) instead of `S × S`.
-    pub rect: bool,
-    /// Head branch (`None`: model default; `o2m` forces NMS; `o2o` requires an `o2o` head).
-    pub head: Option<HeadMode>,
-    /// Refine each kept box from its NMS cluster ([`NmsConfig::fusion`]).
-    pub fusion: BoxFusion,
-    /// Cluster IoU of [`PredictConfig::fusion`].
-    pub fusion_iou: f32,
-    /// How kept boxes are re-scored ([`NmsConfig::score`]).
-    pub score: ScoreRule,
-    /// NMS suppression rule ([`NmsKind::Standard`] by default).
-    #[serde(default, skip_serializing_if = "NmsKind::is_standard")]
-    pub nms_kind: NmsKind,
-    /// FOLO v2 localization-quality fusion exponent `alpha` in `[0, 1)` (`p_cls^(1 - alpha) * p_iou^alpha`, default `0.5`).
-    pub iou_alpha: f32,
-    /// Optional post-rescoring localization-quality logit blend `beta` in `[0, 1]` (`0.0` disables; see [`NmsConfig::iou_rank_blend`]).
-    #[serde(default, skip_serializing_if = "crate::is_zero_f32")]
-    pub iou_rank_blend: f32,
-    /// Opt-in horizontal-flip Test-Time Augmentation: evaluate both original and horizontally
-    /// flipped views (`2` views on single-scale, `2 × K` views on pyramid/paired schedules) and
-    /// merge detections symmetrically (`false` by default; zero overhead when disabled).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub tta_hflip: bool,
-    /// Keep only these class ids ([`NmsConfig::classes`]: filtered before NMS; `None` keeps every class).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub classes: Option<Vec<u32>>,
-    /// Let boxes of different classes suppress each other ([`NmsConfig::agnostic`]; an `o2o` head runs no NMS).
-    ///
-    /// Tiled and multi-scale runs merge their passes by [`crate::TileConfig::class_agnostic`] and
-    /// [`crate::TtaConfig::class_agnostic`], so set those as well.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub agnostic: bool,
-    /// Optional runtime JSON-loaded DFL-Rank readout table (`None` uses embedded then built-in 25-feature COCO weights).
-    #[serde(skip)]
-    pub rank_table: Option<Arc<LoadedRankTable>>,
-    /// Skip checkpoint calibration tables. Explicit tables still take precedence.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub ignore_embedded_tables: bool,
-    /// Optional scale gate for RGB Box-Edges refinement (`(0.0, 1.0]`; `None` refines all eligible boxes).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub edge_max_area_frac: Option<f32>,
-    /// Optional runtime JSON-loaded Box-Edges coefficient table (`None` uses embedded then built-in COCO weights).
-    #[serde(skip)]
-    pub edge_table: Option<Arc<LoadedEdgeTable>>,
-}
-
-impl Default for PredictConfig {
-    fn default() -> Self {
-        PredictConfig {
-            imgsz: 640,
-            conf: 0.25,
-            iou: 0.7,
-            max_det: 300,
-            rect: true,
-            head: None,
-            fusion: BoxFusion::None,
-            fusion_iou: FUSION_IOU,
-            score: ScoreRule::None,
-            nms_kind: NmsKind::Standard,
-            iou_alpha: DEFAULT_IOU_FUSION_ALPHA,
-            iou_rank_blend: 0.0,
-            tta_hflip: false,
-            classes: None,
-            agnostic: false,
-            rank_table: None,
-            edge_max_area_frac: None,
-            edge_table: None,
-            ignore_embedded_tables: false,
-        }
+pub_structs! {
+    /// Prediction settings; defaults are MODEL.md §9.3's `predict` column at `imgsz = 640`.
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct PredictConfig {
+        pub imgsz: u32 => "Target size `S` of the letterbox (a multiple of 32).",
+        pub conf: f32 => "Score threshold.",
+        pub iou: f32 => "NMS IoU threshold.",
+        pub max_det: usize => "Detections kept per image.",
+        pub rect: bool => "Pad only to the next multiple of 32 (`rect`, default) instead of `S × S`.",
+        pub head: Option<HeadMode> => "Head branch (`None`: model default; `o2m` forces NMS; `o2o` requires an `o2o` head).",
+        pub fusion: BoxFusion => "Refine each kept box from its NMS cluster ([`NmsConfig::fusion`]).",
+        pub fusion_iou: f32 => "Cluster IoU of [`PredictConfig::fusion`].",
+        pub score: ScoreRule => "How kept boxes are re-scored ([`NmsConfig::score`]).",
+        #[serde(default, skip_serializing_if = "NmsKind::is_standard")] pub nms_kind: NmsKind => "NMS suppression rule ([`NmsKind::Standard`] by default).",
+        pub iou_alpha: f32 => "FOLO v2 localization-quality fusion exponent `alpha` in `[0, 1)` (`p_cls^(1 - alpha) * p_iou^alpha`, default `0.5`).",
+        #[serde(default, skip_serializing_if = "crate::is_zero_f32")] pub iou_rank_blend: f32 => "Optional post-rescoring localization-quality logit blend `beta` in `[0, 1]` (`0.0` disables; see [`NmsConfig::iou_rank_blend`]).",
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub tta_hflip: bool => "Opt-in horizontal-flip Test-Time Augmentation: evaluate both original and horizontally flipped views (`2` views on single-scale, `2 × K` views on pyramid/paired schedules) and merge detections symmetrically (`false` by default; zero overhead when disabled).",
+        @opt pub classes: Option<Vec<u32>> => "Keep only these class ids ([`NmsConfig::classes`]: filtered before NMS; `None` keeps every class).",
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub agnostic: bool => "Let boxes of different classes suppress each other ([`NmsConfig::agnostic`]; an `o2o` head runs no NMS). Tiled and multi-scale runs merge their passes by [`crate::TileConfig::class_agnostic`] and [`crate::TtaConfig::class_agnostic`], so set those as well.",
+        #[serde(skip)] pub rank_table: Option<Arc<LoadedRankTable>> => "Optional runtime JSON-loaded DFL-Rank readout table (`None` uses embedded then built-in 25-feature COCO weights).",
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub ignore_embedded_tables: bool => "Skip checkpoint calibration tables. Explicit tables still take precedence.",
+        @opt pub edge_max_area_frac: Option<f32> => "Optional scale gate for RGB Box-Edges refinement (`(0.0, 1.0]`; `None` refines all eligible boxes).",
+        #[serde(skip)] pub edge_table: Option<Arc<LoadedEdgeTable>> => "Optional runtime JSON-loaded Box-Edges coefficient table (`None` uses embedded then built-in COCO weights).",
     }
 }
+
+impl_default!(PredictConfig {
+    imgsz: 640,
+    conf: 0.25,
+    iou: 0.7,
+    max_det: 300,
+    rect: true,
+    head: None,
+    fusion: BoxFusion::None,
+    fusion_iou: FUSION_IOU,
+    score: ScoreRule::None,
+    nms_kind: NmsKind::Standard,
+    iou_alpha: DEFAULT_IOU_FUSION_ALPHA,
+    iou_rank_blend: 0.0,
+    tta_hflip: false,
+    classes: None,
+    agnostic: false,
+    rank_table: None,
+    edge_max_area_frac: None,
+    edge_table: None,
+    ignore_embedded_tables: false,
+});
 
 /// Validate NMS suppression kind against score rescoring and box fusion rules (shared by `PredictConfig` and `ValConfig`).
 pub(crate) fn validate_nms_rules(nms_kind: NmsKind, score: ScoreRule, fusion: BoxFusion) -> Result<()> {
@@ -121,25 +86,16 @@ pub(crate) fn validate_ranking(
     score: ScoreRule,
     rank_table: Option<&LoadedRankTable>,
 ) -> Result<()> {
-    config_error_if!(!(0.0..=1.0).contains(&fusion_iou), "fusion_iou must be in 0..=1, got {fusion_iou}");
-    config_error_if!(!(0.0..1.0).contains(&iou_alpha), "iou_alpha must be in [0, 1), got {iou_alpha}");
-    config_error_if!(
-        !(0.0..=1.0).contains(&iou_rank_blend),
-        "iou_rank_blend must be in 0..=1, got {iou_rank_blend}"
-    );
-    config_error_if!(
-        iou_rank_blend > 0.0 && iou_alpha > 0.0,
-        "iou_rank_blend ({iou_rank_blend}) requires iou_alpha == 0.0, got iou_alpha = {iou_alpha}"
+    config_checks!(
+        !(0.0..=1.0).contains(&fusion_iou) => "fusion_iou must be in 0..=1, got {fusion_iou}";
+        !(0.0..1.0).contains(&iou_alpha) => "iou_alpha must be in [0, 1), got {iou_alpha}";
+        !(0.0..=1.0).contains(&iou_rank_blend) => "iou_rank_blend must be in 0..=1, got {iou_rank_blend}";
+        iou_rank_blend > 0.0 && iou_alpha > 0.0 => "iou_rank_blend ({iou_rank_blend}) requires iou_alpha == 0.0, got iou_alpha = {iou_alpha}";
     );
     if let Some(table) = rank_table {
-        config_error_if!(
-            score != ScoreRule::DflRank,
-            "rank_table requires score == ScoreRule::DflRank, got {}",
-            score.as_str()
-        );
-        config_error_if!(
-            table.is_iou_aware() && iou_alpha > 0.0,
-            "27-feature IoU rank_table requires iou_alpha == 0.0, got iou_alpha = {iou_alpha}"
+        config_checks!(
+            score != ScoreRule::DflRank => "rank_table requires score == ScoreRule::DflRank, got {}", score.as_str();
+            table.is_iou_aware() && iou_alpha > 0.0 => "27-feature IoU rank_table requires iou_alpha == 0.0, got iou_alpha = {iou_alpha}";
         );
     }
     Ok(())
@@ -204,17 +160,24 @@ impl PredictConfig {
     }
 }
 
-/// Wall time of a prediction in milliseconds (`docs/API.md` `timing`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct Timing {
-    /// Letterbox and conversion to the input tensor.
-    pub preprocess_ms: f64,
-    /// Forward pass.
-    pub inference_ms: f64,
-    /// Decode of head outputs, readback, NMS and rescale.
-    pub postprocess_ms: f64,
-    /// Sum of the above.
-    pub total_ms: f64,
+pub_structs! {
+    /// Wall time of a prediction in milliseconds (`docs/API.md` `timing`).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+    pub struct Timing {
+        pub preprocess_ms: f64 => "Letterbox and conversion to the input tensor.",
+        pub inference_ms: f64 => "Forward pass.",
+        pub postprocess_ms: f64 => "Decode of head outputs, readback, NMS and rescale.",
+        pub total_ms: f64 => "Sum of the above.",
+    }
+
+    /// The detections of one image.
+    #[derive(Clone, Debug, PartialEq, Serialize)]
+    pub struct Prediction {
+        pub width: u32 => "Original width.",
+        pub height: u32 => "Original height.",
+        pub detections: Vec<Detection> => "Detections in original-image pixels, highest score first.",
+        pub timing: Timing => "Wall time (for a batch: the batch's time divided by its size).",
+    }
 }
 
 impl Timing {
@@ -232,19 +195,6 @@ impl Timing {
             total_ms: self.total_ms,
         }
     }
-}
-
-/// The detections of one image.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct Prediction {
-    /// Original width.
-    pub width: u32,
-    /// Original height.
-    pub height: u32,
-    /// Detections in original-image pixels, highest score first.
-    pub detections: Vec<Detection>,
-    /// Wall time (for a batch: the batch's time divided by its size).
-    pub timing: Timing,
 }
 
 impl Prediction {

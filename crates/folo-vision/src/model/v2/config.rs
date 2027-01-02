@@ -21,121 +21,52 @@ fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
 
-/// Configuration of a [`super::FoloV2Model`].
-///
-/// Defaults build the locked compact `FOLO v2-Iso` architecture:
-/// - `ceil16`-aligned widths across every scale (`n`, `s`, `m`, `l`, `x`),
-/// - shared `c_box = 32, c_cls = 64` across `n` and `s` for zero-adapter Box + Cls CrossKD,
-/// - lossless `SPD-P2→P3` cross-scale neck injection (keeping 8,400 anchors at 640×640),
-/// - `HyperContext` (`HyperACE-Lite`) at P5 + relocated `FullPAD-Lite` FiLM on `f32` head inputs only,
-/// - uniform `FoloBlock` (`WS-QARepConv3x3`) across stages 2–5 and neck, with `LazyAlignHead`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct FoloV2Config {
-    /// Scale name: `"n"`, `"s"`, `"m"`, `"l"`, or `"x"`.
-    pub scale: String,
-    /// Architecture spec (`3` = current compact layout, `2` = legacy pre-compaction layout for loading existing
-    /// `.folo` checkpoints/weights).
-    #[serde(default = "default_v2_spec")]
-    pub spec: u32,
-    /// Number of detection classes.
-    pub num_classes: usize,
-    /// Input image channels (default `3`).
-    pub in_channels: usize,
-    /// DFL bins per box side (default `16`, giving `4 * reg_max = 64` box channels).
-    pub reg_max: usize,
-    /// Pixels subtracted from each predicted side distance (0 through 4).
-    #[serde(default)]
-    pub dfl_margin: u32,
-    /// Detection head strides (default `[8, 16, 32]`).
-    pub strides: [u32; 3],
-    /// Detection head mode (`O2m` or dual `O2m + O2o` with `PeakSuppress`).
-    pub head: HeadMode,
-    /// Enable the opt-in separate `iou_out: Conv1×1(c_box → 1)` localization-quality head branch.
-    /// Keeps `box.out` strictly `4 * reg_max = 64` channels (`% 16 == 0`).
-    #[serde(default)]
-    pub iou_head: bool,
-    /// Use lossless `SPD(2×2) + Conv1×1(4·in_channels → c0)` stem (`true`) or standard `Conv3×3 s=2`
-    /// stem (`false`, pairing with CPU `u8-stem`).
-    #[serde(default = "default_true")]
-    pub spd_stem: bool,
-    /// High-capacity `v2-Plus` tier (`+1` `WS-QARepConv3x3` in `stage3/4`, `stage5`, `neck.out3`, and
-    /// `neck.out5` on spec 3; `stage3/4/5` and `neck.out3` on legacy spec 2).
-    #[serde(default)]
-    pub plus: bool,
-    /// Enable relocated `FullPAD-Lite` global-context FiLM gates on `P3` and `P4` head inputs only
-    /// (applied after `neck.down3`/`neck.down4` taps so the neck stays contiguous int8).
-    #[serde(default = "default_true")]
-    pub fullpad: bool,
-    /// Initialise `cls.out.bias` to [`MAL_CLS_BIAS_PRIOR`] (`-4.595`, `p0 = 0.01`, for MAL runs) instead
-    /// of FOLO v1's per-level `cls_bias_prior` (for plain-BCE runs).
-    #[serde(default)]
-    pub mal_bias_prior: bool,
-    /// Number of weight-shared Looped Fine-Grained Distribution Refinement iterations (`0` = disabled,
-    /// bit-exact legacy v2; omitted on serde when `0`).
-    #[serde(default, skip_serializing_if = "is_zero_usize")]
-    pub fdr_loops: usize,
-    /// Enable Birkhoff doubly-stochastic multi-scale neck context mixing (`false` = disabled, exact legacy v2;
-    /// omitted on serde when `false`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub mhc_neck: bool,
-    /// Spec 3 channel-width reallocation with wider P5 channels (`n/s: max_channels=1024, stage5_m=1`,
-    /// `m: 896 / stage5_m=2`, `l: 512 / stage5_m=3`, `x: 768 / stage5_m=3`; omitted on serde when `false`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub wide_p5: bool,
-    /// Add fused-friendly depthwise `5×5` spatial positional encoding on `V` inside `HyperContext`
-    /// (`false` = disabled; omitted on serde when `false`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub spatial_pe: bool,
-    /// Add YOLO12-style P4 Area Self-Attention (`A2`) with `DWConv7×7` PE after `backbone.stage4`
-    /// (`false` = disabled; omitted on serde when `false`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub area_attn: bool,
-    /// Number of RT-DETR / D-FINE style P5 AIFI 2-D sinusoidal-PE transformer encoder layers after
-    /// `backbone.hyper` (`0..=4`; `0` = disabled; omitted on serde when `0`).
-    #[serde(default, skip_serializing_if = "is_zero_usize")]
-    pub aifi_layers: usize,
-    /// Inject zero-initialized `ClsBranchV2` feature context (`Conv1×1(c_cls → c_box, bias=false)`) into
-    /// `LoopedFdrHead::step_hidden` when `fdr_loops > 0` (`false` = disabled; omitted on serde when `false`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub fdr_cls_ctx: bool,
-    /// Enable differentiable 4-edge bilinear feature sampling inside `LoopedFdrHead` (requires `fdr_loops > 0`;
-    /// `false` = disabled; omitted on serde when `false`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub fdr_edge_sample: bool,
-    /// Opt-in Windowed+Global ViT + Spatial Tuning Adapter (STA) hybrid backbone (`"dinov2_s"`,
-    /// `"dinov2_s_reg4"`, `"dinov2_b"`, `"dinov2_b_reg4"`, `"dinov2_l_reg4"`, or `"vit_t"`;
-    /// `None` = standard CNN `BackboneV2`, omitted on serde).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vit_backbone: Option<String>,
-    /// Opt-in hierarchical ConvNeXt backbone (`"convnext_t"`, `"convnext_s"` or `"convnext_b"`) with native
-    /// strides 4, 8, 16 and 32 (`None` = not used, omitted on serde). Excludes `vit_backbone`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub convnext_backbone: Option<String>,
-    /// Rich-STA: residual depthwise `5×5` refinement blocks at strides 4, 8 and 16 and a gated P2→P3
-    /// injection in the ViT detail stream (requires `vit_backbone`; omitted on serde when `false`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub sta_rich: bool,
-    /// Top-K candidate count for the opt-in `SparseQueryRefiner` (`0` = disabled, valid `0` or `16..=512`;
-    /// omitted on serde when `0`).
-    #[serde(default, skip_serializing_if = "is_zero_usize")]
-    pub sparse_refine_k: usize,
-    /// Number of geometry-biased self-attention + FFN decoder layers in `SparseQueryRefiner` (`0..=4`;
-    /// omitted on serde when `0`).
-    #[serde(default, skip_serializing_if = "is_zero_usize")]
-    pub sparse_refine_layers: usize,
-    /// Opt-in iterative per-layer multi-scale box re-sampling inside `SparseQueryRefiner` (requires
-    /// `sparse_refine_k > 0` and `sparse_refine_layers >= 2`; `false` = disabled, omitted on serde).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub sparse_refine_iter: bool,
-    /// BatchNorm epsilon (default `1e-3`).
-    pub bn_eps: f64,
-    /// BatchNorm momentum (default `0.03`).
-    pub bn_momentum: f64,
+pub_structs! {
+    /// Configuration of a [`super::FoloV2Model`].
+    ///
+    /// Defaults build the locked compact `FOLO v2-Iso` architecture:
+    /// - `ceil16`-aligned widths across every scale (`n`, `s`, `m`, `l`, `x`),
+    /// - shared `c_box = 32, c_cls = 64` across `n` and `s` for zero-adapter Box + Cls CrossKD,
+    /// - lossless `SPD-P2→P3` cross-scale neck injection (keeping 8,400 anchors at 640×640),
+    /// - `HyperContext` (`HyperACE-Lite`) at P5 + relocated `FullPAD-Lite` FiLM on `f32` head inputs only,
+    /// - uniform `FoloBlock` (`WS-QARepConv3x3`) across stages 2–5 and neck, with `LazyAlignHead`.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct FoloV2Config {
+        pub scale: String => "Scale name: `\"n\"`, `\"s\"`, `\"m\"`, `\"l\"`, or `\"x\"`.",
+        #[serde(default = "default_v2_spec")] pub spec: u32 => "Architecture spec (`3` = current compact layout, `2` = legacy pre-compaction layout for loading existing `.folo` checkpoints/weights).",
+        pub num_classes: usize => "Number of detection classes.",
+        pub in_channels: usize => "Input image channels (default `3`).",
+        pub reg_max: usize => "DFL bins per box side (default `16`, giving `4 * reg_max = 64` box channels).",
+        #[serde(default)] pub dfl_margin: u32 => "Pixels subtracted from each predicted side distance (0 through 4).",
+        pub strides: [u32; 3] => "Detection head strides (default `[8, 16, 32]`).",
+        pub head: HeadMode => "Detection head mode (`O2m` or dual `O2m + O2o` with `PeakSuppress`).",
+        #[serde(default)] pub iou_head: bool => "Enable the opt-in separate `iou_out: Conv1×1(c_box → 1)` localization-quality head branch. Keeps `box.out` strictly `4 * reg_max = 64` channels (`% 16 == 0`).",
+        #[serde(default = "default_true")] pub spd_stem: bool => "Use lossless `SPD(2×2) + Conv1×1(4·in_channels → c0)` stem (`true`) or standard `Conv3×3 s=2` stem (`false`, pairing with CPU `u8-stem`).",
+        #[serde(default)] pub plus: bool => "High-capacity `v2-Plus` tier (`+1` `WS-QARepConv3x3` in `stage3/4`, `stage5`, `neck.out3`, and `neck.out5` on spec 3; `stage3/4/5` and `neck.out3` on legacy spec 2).",
+        #[serde(default = "default_true")] pub fullpad: bool => "Enable relocated `FullPAD-Lite` global-context FiLM gates on `P3` and `P4` head inputs only (applied after `neck.down3`/`neck.down4` taps so the neck stays contiguous int8).",
+        #[serde(default)] pub mal_bias_prior: bool => "Initialise `cls.out.bias` to [`MAL_CLS_BIAS_PRIOR`] (`-4.595`, `p0 = 0.01`, for MAL runs) instead of FOLO v1's per-level `cls_bias_prior` (for plain-BCE runs).",
+        #[serde(default, skip_serializing_if = "is_zero_usize")] pub fdr_loops: usize => "Number of weight-shared Looped Fine-Grained Distribution Refinement iterations (`0` = disabled, bit-exact legacy v2; omitted on serde when `0`).",
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub mhc_neck: bool => "Enable Birkhoff doubly-stochastic multi-scale neck context mixing (`false` = disabled, exact legacy v2; omitted on serde when `false`).",
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub wide_p5: bool => "Spec 3 channel-width reallocation with wider P5 channels (`n/s: max_channels=1024, stage5_m=1`, `m: 896 / stage5_m=2`, `l: 512 / stage5_m=3`, `x: 768 / stage5_m=3`; omitted on serde when `false`).",
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub spatial_pe: bool => "Add fused-friendly depthwise `5×5` spatial positional encoding on `V` inside `HyperContext` (`false` = disabled; omitted on serde when `false`).",
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub area_attn: bool => "Add YOLO12-style P4 Area Self-Attention (`A2`) with `DWConv7×7` PE after `backbone.stage4` (`false` = disabled; omitted on serde when `false`).",
+        #[serde(default, skip_serializing_if = "is_zero_usize")] pub aifi_layers: usize => "Number of RT-DETR / D-FINE style P5 AIFI 2-D sinusoidal-PE transformer encoder layers after `backbone.hyper` (`0..=4`; `0` = disabled; omitted on serde when `0`).",
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub fdr_cls_ctx: bool => "Inject zero-initialized `ClsBranchV2` feature context (`Conv1×1(c_cls → c_box, bias=false)`) into `LoopedFdrHead::step_hidden` when `fdr_loops > 0` (`false` = disabled; omitted on serde when `false`).",
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub fdr_edge_sample: bool => "Enable differentiable 4-edge bilinear feature sampling inside `LoopedFdrHead` (requires `fdr_loops > 0`; `false` = disabled; omitted on serde when `false`).",
+        @opt pub vit_backbone: Option<String> => "Opt-in Windowed+Global ViT + Spatial Tuning Adapter (STA) hybrid backbone (`\"dinov2_s\"`, `\"dinov2_s_reg4\"`, `\"dinov2_b\"`, `\"dinov2_b_reg4\"`, `\"dinov2_l_reg4\"`, or `\"vit_t\"`; `None` = standard CNN `BackboneV2`, omitted on serde).",
+        @opt pub convnext_backbone: Option<String> => "Opt-in hierarchical ConvNeXt backbone (`\"convnext_t\"`, `\"convnext_s\"` or `\"convnext_b\"`) with native strides 4, 8, 16 and 32 (`None` = not used, omitted on serde). Excludes `vit_backbone`.",
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub sta_rich: bool => "Rich-STA: residual depthwise `5×5` refinement blocks at strides 4, 8 and 16 and a gated P2→P3 injection in the ViT detail stream (requires `vit_backbone`; omitted on serde when `false`).",
+        #[serde(default, skip_serializing_if = "is_zero_usize")] pub sparse_refine_k: usize => "Top-K candidate count for the opt-in `SparseQueryRefiner` (`0` = disabled, valid `0` or `16..=512`; omitted on serde when `0`).",
+        #[serde(default, skip_serializing_if = "is_zero_usize")] pub sparse_refine_layers: usize => "Number of geometry-biased self-attention + FFN decoder layers in `SparseQueryRefiner` (`0..=4`; omitted on serde when `0`).",
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub sparse_refine_iter: bool => "Opt-in iterative per-layer multi-scale box re-sampling inside `SparseQueryRefiner` (requires `sparse_refine_k > 0` and `sparse_refine_layers >= 2`; `false` = disabled, omitted on serde).",
+        pub bn_eps: f64 => "BatchNorm epsilon (default `1e-3`).",
+        pub bn_momentum: f64 => "BatchNorm momentum (default `0.03`).",
+    }
 }
 
 macro_rules! v2_builders {
-    ($($(#[$meta:meta])* pub fn $name:ident($field:ident: $ty:ty);)*) => {
-        $($(#[$meta])* pub fn $name(mut self, $field: $ty) -> Self { self.$field = $field; self })*
+    ($($name:ident($field:ident: $ty:ty) => $doc:literal;)*) => {
+        $(#[doc = $doc] pub fn $name(mut self, $field: $ty) -> Self { self.$field = $field; self })*
     };
 }
 
@@ -183,48 +114,27 @@ impl FoloV2Config {
     }
 
     v2_builders! {
-        /// Select an explicit architecture spec (`2` = legacy pre-compaction layout, `3` = current compact layout).
-        pub fn with_spec(spec: u32);
-        /// Enable or disable the one-to-one (`PeakSuppress`) head branch.
-        pub fn with_head(head: HeadMode);
-        /// Enable or disable the separate `iou_out: Conv1×1(c_box → 1)` branch.
-        pub fn with_iou_head(iou_head: bool);
-        /// Select `SPD-Stem` (`true`) or standard `Conv3×3 s=2` stem (`false`).
-        pub fn with_spd_stem(spd_stem: bool);
-        /// Select `v2-Plus` (`true`) or `v2-Iso` (`false`).
-        pub fn with_plus(plus: bool);
-        /// Enable or disable relocated `FullPAD-Lite` FiLM gates on `P3`/`P4` head inputs.
-        pub fn with_fullpad(fullpad: bool);
-        /// Use MAL focal bias prior (`-4.595`) instead of the plain-BCE prior.
-        pub fn with_mal_bias_prior(mal_bias_prior: bool);
-        /// Set the number of weight-shared Looped-FDR refinement iterations (`0` disables).
-        pub fn with_fdr_loops(fdr_loops: usize);
-        /// Enable or disable Birkhoff doubly-stochastic multi-scale neck context mixing.
-        pub fn with_mhc_neck(mhc_neck: bool);
-        /// Enable or disable spec-3 wide-P5 channel-width reallocation.
-        pub fn with_wide_p5(wide_p5: bool);
-        /// Enable or disable depthwise `5×5` spatial positional encoding inside `HyperContext`.
-        pub fn with_spatial_pe(spatial_pe: bool);
-        /// Enable or disable P4 Area Self-Attention (`A2`) after `backbone.stage4`.
-        pub fn with_area_attn(area_attn: bool);
-        /// Set the number of P5 AIFI 2-D sinusoidal-PE transformer encoder layers (`0..=4`).
-        pub fn with_aifi_layers(aifi_layers: usize);
-        /// Enable or disable classification-context injection into `LoopedFdrHead`.
-        pub fn with_fdr_cls_ctx(fdr_cls_ctx: bool);
-        /// Enable or disable differentiable 4-edge bilinear feature sampling inside `LoopedFdrHead`.
-        pub fn with_fdr_edge_sample(fdr_edge_sample: bool);
-        /// Select an opt-in ViT + STA hybrid backbone (`Some("dinov2_s" | "dinov2_s_reg4" | "dinov2_b" | "dinov2_b_reg4" | "dinov2_l_reg4" | "vit_t")`, or `None` for CNN).
-        pub fn with_vit_backbone(vit_backbone: Option<String>);
-        /// Select an opt-in ConvNeXt backbone (`Some("convnext_t" | "convnext_s" | "convnext_b")`, or `None`).
-        pub fn with_convnext_backbone(convnext_backbone: Option<String>);
-        /// Enable or disable Rich-STA refinement of the ViT detail stream (requires `vit_backbone`).
-        pub fn with_sta_rich(sta_rich: bool);
-        /// Set the top-K candidate count for `SparseQueryRefiner` (`0` disables, else `16..=512`).
-        pub fn with_sparse_refine_k(sparse_refine_k: usize);
-        /// Set the geometry-biased decoder layer count for `SparseQueryRefiner` (`0..=4`).
-        pub fn with_sparse_refine_layers(sparse_refine_layers: usize);
-        /// Enable or disable iterative per-layer multi-scale box re-sampling in `SparseQueryRefiner`.
-        pub fn with_sparse_refine_iter(sparse_refine_iter: bool);
+        with_spec(spec: u32) => "Select an explicit architecture spec (`2` = legacy pre-compaction layout, `3` = current compact layout).";
+        with_head(head: HeadMode) => "Enable or disable the one-to-one (`PeakSuppress`) head branch.";
+        with_iou_head(iou_head: bool) => "Enable or disable the separate `iou_out: Conv1×1(c_box → 1)` branch.";
+        with_spd_stem(spd_stem: bool) => "Select `SPD-Stem` (`true`) or standard `Conv3×3 s=2` stem (`false`).";
+        with_plus(plus: bool) => "Select `v2-Plus` (`true`) or `v2-Iso` (`false`).";
+        with_fullpad(fullpad: bool) => "Enable or disable relocated `FullPAD-Lite` FiLM gates on `P3`/`P4` head inputs.";
+        with_mal_bias_prior(mal_bias_prior: bool) => "Use MAL focal bias prior (`-4.595`) instead of the plain-BCE prior.";
+        with_fdr_loops(fdr_loops: usize) => "Set the number of weight-shared Looped-FDR refinement iterations (`0` disables).";
+        with_mhc_neck(mhc_neck: bool) => "Enable or disable Birkhoff doubly-stochastic multi-scale neck context mixing.";
+        with_wide_p5(wide_p5: bool) => "Enable or disable spec-3 wide-P5 channel-width reallocation.";
+        with_spatial_pe(spatial_pe: bool) => "Enable or disable depthwise `5×5` spatial positional encoding inside `HyperContext`.";
+        with_area_attn(area_attn: bool) => "Enable or disable P4 Area Self-Attention (`A2`) after `backbone.stage4`.";
+        with_aifi_layers(aifi_layers: usize) => "Set the number of P5 AIFI 2-D sinusoidal-PE transformer encoder layers (`0..=4`).";
+        with_fdr_cls_ctx(fdr_cls_ctx: bool) => "Enable or disable classification-context injection into `LoopedFdrHead`.";
+        with_fdr_edge_sample(fdr_edge_sample: bool) => "Enable or disable differentiable 4-edge bilinear feature sampling inside `LoopedFdrHead`.";
+        with_vit_backbone(vit_backbone: Option<String>) => "Select an opt-in ViT + STA hybrid backbone (`Some(\"dinov2_s\" | \"dinov2_s_reg4\" | \"dinov2_b\" | \"dinov2_b_reg4\" | \"dinov2_l_reg4\" | \"vit_t\")`, or `None` for CNN).";
+        with_convnext_backbone(convnext_backbone: Option<String>) => "Select an opt-in ConvNeXt backbone (`Some(\"convnext_t\" | \"convnext_s\" | \"convnext_b\")`, or `None`).";
+        with_sta_rich(sta_rich: bool) => "Enable or disable Rich-STA refinement of the ViT detail stream (requires `vit_backbone`).";
+        with_sparse_refine_k(sparse_refine_k: usize) => "Set the top-K candidate count for `SparseQueryRefiner` (`0` disables, else `16..=512`).";
+        with_sparse_refine_layers(sparse_refine_layers: usize) => "Set the geometry-biased decoder layer count for `SparseQueryRefiner` (`0..=4`).";
+        with_sparse_refine_iter(sparse_refine_iter: bool) => "Enable or disable iterative per-layer multi-scale box re-sampling in `SparseQueryRefiner`.";
     }
 
     /// Whether the config builds the dual `o2m + o2o` head.
@@ -416,31 +326,22 @@ impl FoloV2Config {
     }
 }
 
-/// Resolved `ceil16`-aligned widths and depths for a [`FoloV2Config`].
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ScalingV2 {
-    /// Width multiplier.
-    pub width: f64,
-    /// Pre-multiplier channel cap.
-    pub max_channels: usize,
-    /// Number of `WS-QARepConv3x3` layers in `backbone.stage2` (P2/4).
-    pub stage2_m: usize,
-    /// Number of `WS-QARepConv3x3` layers in `backbone.stage3/4`.
-    pub bb_m: usize,
-    /// Number of `WS-QARepConv3x3` layers in `backbone.stage5` (enables multi-tap ELAN at P5 when `>= 3`).
-    pub stage5_m: usize,
-    /// Number of `WS-QARepConv3x3` layers in `neck.td4` and `neck.out4`.
-    pub neck_m: usize,
-    /// Number of `WS-QARepConv3x3` layers in `neck.out3`.
-    pub out3_m: usize,
-    /// Number of `WS-QARepConv3x3` layers in `neck.out5`.
-    pub out5_m: usize,
-    /// Hyperedges `M` in `HyperContext` at P5.
-    pub hyper_edges: usize,
-    /// Box branch hidden width (`% 16 == 0`; locked to `32` on both `n` and `s`).
-    pub c_box: usize,
-    /// Class branch hidden width (`% 16 == 0`; locked to `64` on both `n` and `s`).
-    pub c_cls: usize,
+pub_structs! {
+    /// Resolved `ceil16`-aligned widths and depths for a [`FoloV2Config`].
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct ScalingV2 {
+        pub width: f64 => "Width multiplier.",
+        pub max_channels: usize => "Pre-multiplier channel cap.",
+        pub stage2_m: usize => "Number of `WS-QARepConv3x3` layers in `backbone.stage2` (P2/4).",
+        pub bb_m: usize => "Number of `WS-QARepConv3x3` layers in `backbone.stage3/4`.",
+        pub stage5_m: usize => "Number of `WS-QARepConv3x3` layers in `backbone.stage5` (enables multi-tap ELAN at P5 when `>= 3`).",
+        pub neck_m: usize => "Number of `WS-QARepConv3x3` layers in `neck.td4` and `neck.out4`.",
+        pub out3_m: usize => "Number of `WS-QARepConv3x3` layers in `neck.out3`.",
+        pub out5_m: usize => "Number of `WS-QARepConv3x3` layers in `neck.out5`.",
+        pub hyper_edges: usize => "Hyperedges `M` in `HyperContext` at P5.",
+        pub c_box: usize => "Box branch hidden width (`% 16 == 0`; locked to `32` on both `n` and `s`).",
+        pub c_cls: usize => "Class branch hidden width (`% 16 == 0`; locked to `64` on both `n` and `s`).",
+    }
 }
 
 impl ScalingV2 {

@@ -4,7 +4,7 @@
 use folo_core::Tensor;
 
 use crate::boxes::{Xyxy, box_iou};
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::nms::{Detection, NmsConfig, NmsKind, diou_nms_sorted, nms_sorted};
 
 pub(crate) const LIMIT: usize = u128::BITS as usize;
@@ -35,53 +35,34 @@ pub(crate) struct ViewSet {
 }
 
 impl ViewSet {
-    pub(crate) fn paired(base: u32, mirrored: u32) -> Result<Self> {
-        Ok(Self { first: ViewPair::new(base, mirrored)?, second: None, policy: Policy::Fuse })
-    }
-
-    pub(crate) fn pyramid([a, b, c, d]: [u32; 4]) -> Result<Self> {
-        Ok(Self { first: ViewPair::new(a, b)?, second: Some(ViewPair::new(c, d)?), policy: Policy::Fuse })
-    }
-
-    pub(crate) fn refined_pyramid(sides: [u32; 4]) -> Result<Self> {
-        Ok(Self { policy: Policy::Refine, ..Self::pyramid(sides)? })
+    short_fns! {
+        pub(crate) fn paired(base: u32, mirrored: u32) -> Result<Self> => Ok(Self { first: ViewPair::new(base, mirrored)?, second: None, policy: Policy::Fuse }) => "Builds a 2-view paired schedule.";
+        pub(crate) fn pyramid([a, b, c, d]: [u32; 4]) -> Result<Self> => Ok(Self { first: ViewPair::new(a, b)?, second: Some(ViewPair::new(c, d)?), policy: Policy::Fuse }) => "Builds a 4-view fused pyramid schedule.";
+        pub(crate) fn refined_pyramid(sides: [u32; 4]) -> Result<Self> => Ok(Self { policy: Policy::Refine, ..Self::pyramid(sides)? }) => "Builds a 4-view refined pyramid schedule.";
+        pub(crate) fn fixed_count(self) -> usize => match self.policy { Policy::AdaptivePyramid => 3, Policy::AdaptivePair => 1, _ => self.count() } => "Prefix evaluated on every image. At most one more view runs per image.";
+        pub(crate) fn decide_after(self) -> Option<usize> => match self.policy { Policy::AdaptivePyramid => Some(2), Policy::AdaptivePair => Some(1), _ => None } => "Only these leading passes contribute to a decision. Validation can run a remaining fixed pass concurrently with the decision.";
+        pub(crate) fn count(self) -> usize => if self.second.is_some() { 4 } else { 2 } => "Total number of views in this schedule.";
+        pub(crate) fn iter(self) -> impl Iterator<Item = (u32, Option<ViewPair>)> => std::iter::once(self.first).chain(self.second).flat_map(|p| [(p.base, None), (p.mirrored, Some(p))]) => "Iterates over each scheduled view side and optional pair metadata.";
     }
 
     /// Measure demand for a higher-resolution observation from the first
     /// two views. The fourth view must be the most detailed one.
     pub(crate) fn adaptive_pyramid(sides: [u32; 4]) -> Result<Self> {
         let views = Self::refined_pyramid(sides)?;
-        if sides[..3].iter().any(|&s| s >= sides[3]) {
-            return Err(Error::Config("adaptive pyramid needs the fourth size to be the largest".into()));
-        }
+        config_error_if!(
+            sides[..3].iter().any(|&s| s >= sides[3]),
+            "adaptive pyramid needs the fourth size to be the largest"
+        );
         Ok(Self { policy: Policy::AdaptivePyramid, ..views })
     }
 
     pub(crate) fn adaptive_pair(sides: [u32; 4]) -> Result<Self> {
         let views = Self::pyramid(sides)?;
-        if !sides.windows(2).all(|s| s[0] < s[1]) {
-            return Err(Error::Config("adaptive pair needs four strictly increasing sizes".into()));
-        }
+        config_error_if!(
+            !sides.windows(2).all(|s| s[0] < s[1]),
+            "adaptive pair needs four strictly increasing sizes"
+        );
         Ok(Self { policy: Policy::AdaptivePair, ..views })
-    }
-
-    /// Prefix evaluated on every image. At most one more view runs per image.
-    pub(crate) fn fixed_count(self) -> usize {
-        match self.policy {
-            Policy::AdaptivePyramid => 3,
-            Policy::AdaptivePair => 1,
-            _ => self.count(),
-        }
-    }
-
-    /// Only these leading passes contribute to a decision. Validation can
-    /// run a remaining fixed pass concurrently with the decision.
-    pub(crate) fn decide_after(self) -> Option<usize> {
-        match self.policy {
-            Policy::AdaptivePyramid => Some(2),
-            Policy::AdaptivePair => Some(1),
-            _ => None,
-        }
     }
 
     /// Zero-based slot of the optional final pass in the supplied schedule.
@@ -100,14 +81,6 @@ impl ViewSet {
             Policy::AdaptivePyramid => needs_detail(candidates, size).then_some(3),
             _ => None,
         }
-    }
-
-    pub(crate) fn count(self) -> usize {
-        if self.second.is_some() { 4 } else { 2 }
-    }
-
-    pub(crate) fn iter(self) -> impl Iterator<Item = (u32, Option<ViewPair>)> {
-        std::iter::once(self.first).chain(self.second).flat_map(|p| [(p.base, None), (p.mirrored, Some(p))])
     }
 
     /// Missing views have no weight. A view which ran and found nothing
@@ -155,8 +128,9 @@ impl ViewSet {
     }
 }
 
-pub(crate) fn needs_detail(detections: impl Iterator<Item = Detection>, size: [u32; 2]) -> bool {
-    detail_mass(detections, size, 1.25) > 1.25
+short_fns! {
+    pub(crate) fn needs_detail(detections: impl Iterator<Item = Detection>, size: [u32; 2]) -> bool => detail_mass(detections, size, 1.25) > 1.25 => "Whether `detections` show enough small-object evidence to justify a high-resolution view.";
+    #[inline] pub(crate) fn reflect_box_h(b: Xyxy, canvas_w: f32) -> Xyxy => Xyxy::new(canvas_w - b.x2, b.y1, canvas_w - b.x1, b.y2) => "Invert horizontal reflection on a box in a `canvas_w`-wide coordinate frame.";
 }
 
 /// Each view contributes at most 128 sorted proposals in original pixels.
@@ -194,12 +168,6 @@ pub(crate) fn reflect_tensor_h(x: Tensor) -> Result<Tensor> {
     }
     let idx = Tensor::from_vec((0..width as u32).rev().collect::<Vec<_>>(), [width])?;
     Ok(x.index_select(3, &idx.to_device(x.device())?)?)
-}
-
-/// Invert horizontal reflection on a box in a `canvas_w`-wide coordinate frame.
-#[inline]
-pub(crate) fn reflect_box_h(b: Xyxy, canvas_w: f32) -> Xyxy {
-    Xyxy::new(canvas_w - b.x2, b.y1, canvas_w - b.x1, b.y2)
 }
 
 /// Invert horizontal reflection on every batch image's canvas-space detections using each

@@ -28,14 +28,11 @@ pub(in crate::train) struct Gate {
 }
 
 impl Gate {
-    pub(super) fn polled(&self) {
-        self.state.lock().unwrap().0 += 1;
-        self.cv.notify_all();
-    }
-    pub(super) fn dropped(&self) {
-        self.state.lock().unwrap().1 = true;
-        self.cv.notify_all();
-    }
+    crate::short_fns!(
+        pub(super) fn polled(&self) => { self.state.lock().unwrap().0 += 1; self.cv.notify_all(); };
+        pub(super) fn dropped(&self) => { self.state.lock().unwrap().1 = true; self.cv.notify_all(); };
+        pub(in crate::train) fn state(&self) -> (u32, bool, bool) => *self.state.lock().unwrap() => "How often the trainer asked for the writer, and whether the writer was dropped and gave up waiting.";
+    );
     fn wait(&self) {
         let deadline = Instant::now() + GATE_TIMEOUT;
         let mut s = self.state.lock().unwrap();
@@ -48,20 +45,20 @@ impl Gate {
             s = self.cv.wait_timeout(s, left).unwrap().0;
         }
     }
-    /// How often the trainer asked for the writer, and whether the writer was dropped and gave up waiting.
-    pub(in crate::train) fn state(&self) -> (u32, bool, bool) {
-        *self.state.lock().unwrap()
-    }
 }
+
+crate::short_fns!(
+    fn inline(dir: &Path) => INLINE.lock().unwrap().push(dir.to_path_buf());
+    fn ckpt_epoch(dir: &Path) -> u64 => folo_nn::io::ModelFile::open(dir.join("weights/last.folo")).unwrap().checkpoint().unwrap().epoch;
+    fn writers_in(dir: &Path) -> Vec<ThreadId> => WRITERS.lock().unwrap().iter().filter(|(p, _)| p.starts_with(dir)).map(|(_, t)| *t).collect();
+    fn reference_before(upto: &str) -> &'static [Value] => { let r = reference(); &r[..r.iter().position(|v| label(v) == upto).unwrap()] };
+);
 
 /// Holds the checkpoint of `epoch` in `dir` back until the trainer has asked for it `polls` times.
 pub(in crate::train) fn gate(dir: &Path, epoch: u32, polls: u32) -> Arc<Gate> {
     let g = Arc::new(Gate { polls, state: Mutex::default(), cv: Condvar::new() });
     GATES.lock().unwrap().push((dir.to_path_buf(), epoch, g.clone()));
     g
-}
-fn inline(dir: &Path) {
-    INLINE.lock().unwrap().push(dir.to_path_buf());
 }
 pub(super) fn knobs(last: &Path, epoch: u32) -> (bool, Option<Arc<Gate>>) {
     let Some(dir) = last.parent().and_then(Path::parent) else { return (false, None) };
@@ -92,12 +89,6 @@ fn canonical(mut v: Value) -> Value {
         });
     }
     v
-}
-fn ckpt_epoch(dir: &Path) -> u64 {
-    folo_nn::io::ModelFile::open(dir.join("weights/last.folo")).unwrap().checkpoint().unwrap().epoch
-}
-fn writers_in(dir: &Path) -> Vec<ThreadId> {
-    WRITERS.lock().unwrap().iter().filter(|(p, _)| p.starts_with(dir)).map(|(_, t)| *t).collect()
 }
 fn label(v: &Value) -> String {
     match v["event"].as_str().unwrap() {
@@ -148,10 +139,6 @@ fn reference() -> &'static [Value] {
         assert!(mine.len() == 3 && mine.iter().all(|&t| t == std::thread::current().id()));
         seen
     })
-}
-fn reference_before(upto: &str) -> &'static [Value] {
-    let r = reference();
-    &r[..r.iter().position(|v| label(v) == upto).unwrap()]
 }
 fn assert_failed(seen: &[Value], code: &str) {
     let [log, status] = &seen[seen.len() - 2..] else { unreachable!() };
@@ -222,10 +209,10 @@ fn failed_writes_fail_at_their_epoch_without_epoch_event() {
 fn a_dropped_trainer_joins_its_writer() {
     struct Panics;
     impl EpochHook for Panics {
-        fn pauses(&mut self, _: u32) -> bool {
-            panic!("test: unwinding with a checkpoint write in flight")
-        }
-        fn pause(&mut self, _: u32, _: &AtomicBool) {}
+        crate::short_fns!(
+            fn pauses(&mut self, _: u32) -> bool => panic!("test: unwinding with a checkpoint write in flight");
+            fn pause(&mut self, _: u32, _: &AtomicBool) => {};
+        );
     }
     let dir = TestDir::new("train-writer-drop");
     let (g, epochs) = (gate(&dir, 1, u32::MAX), Arc::new(AtomicU32::new(0)));
@@ -247,14 +234,10 @@ struct Hook {
     paused: Arc<Mutex<Vec<(u32, u32)>>>,
 }
 impl EpochHook for Hook {
-    fn pauses(&mut self, epoch: u32) -> bool {
-        self.asked.lock().unwrap().push(epoch);
-        self.pause_at == Some(epoch)
-    }
-    fn pause(&mut self, epoch: u32, stop: &AtomicBool) {
-        self.paused.lock().unwrap().push((epoch, self.delivered.load(Ordering::SeqCst)));
-        stop.store(true, Ordering::SeqCst);
-    }
+    crate::short_fns!(
+        fn pauses(&mut self, epoch: u32) -> bool => { self.asked.lock().unwrap().push(epoch); self.pause_at == Some(epoch) };
+        fn pause(&mut self, epoch: u32, stop: &AtomicBool) => { self.paused.lock().unwrap().push((epoch, self.delivered.load(Ordering::SeqCst))); stop.store(true, Ordering::SeqCst); };
+    );
 }
 
 #[test]
@@ -315,16 +298,10 @@ fn the_snapshot_does_not_change_when_training_goes_on(device: &str) {
     assert_ne!(bytes(&t.checkpoint_snapshot().unwrap().1), one);
 }
 
-#[test]
-fn the_snapshot_does_not_change_when_training_goes_on_cpu() {
-    the_snapshot_does_not_change_when_training_goes_on("cpu");
-}
-#[test]
-fn the_snapshot_does_not_change_when_training_goes_on_gpu() {
-    if gpu_device_or_skip().is_some() {
-        the_snapshot_does_not_change_when_training_goes_on("gpu:0");
-    }
-}
+crate::short_fns!(
+    #[test] fn the_snapshot_does_not_change_when_training_goes_on_cpu() => the_snapshot_does_not_change_when_training_goes_on("cpu");
+    #[test] fn the_snapshot_does_not_change_when_training_goes_on_gpu() => if gpu_device_or_skip().is_some() { the_snapshot_does_not_change_when_training_goes_on("gpu:0"); };
+);
 
 #[test]
 fn checkpoint_bytes_promote_best_and_snapshot_pruning() {

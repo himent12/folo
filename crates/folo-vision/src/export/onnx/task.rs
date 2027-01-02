@@ -162,35 +162,15 @@ impl TaskHead for FoloPoseModel {
 }
 
 impl FoloSegmentModel {
-    /// Exports this fused model as an ONNX graph.
-    ///
-    /// Raw outputs are those of the detector (`box_raw`, `cls_raw`, and `iou_raw` with an IoU head), then `coef_raw`
-    /// `[B, M, A]` and `proto_out` `[B, M, H / 4, W / 4]`. With [`OnnxOptions::decode`], they are `det_out`
-    /// `[B, A, 4 + classes + M]`, whose columns are the box in input pixels, the class scores and the mask
-    /// coefficients, and `proto_out`.
-    pub fn to_onnx(&self, opts: &OnnxOptions) -> Result<OnnxExport> {
-        self.to_onnx_with_axes(opts, opts.dynamic_axes())
-    }
-
-    /// [`FoloSegmentModel::to_onnx`] with independent [`DynamicAxes`].
-    pub fn to_onnx_with_axes(&self, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> {
-        build_export((&self.detector).into(), opts, axes, false, Some(self))
-    }
+    short_fns!(
+        pub fn to_onnx(&self, opts: &OnnxOptions) -> Result<OnnxExport> => self.to_onnx_with_axes(opts, opts.dynamic_axes()) => "Exports this fused model as an ONNX graph. Raw outputs are those of the detector (`box_raw`, `cls_raw`, and `iou_raw` with an IoU head), then `coef_raw` `[B, M, A]` and `proto_out` `[B, M, H / 4, W / 4]`. With [`OnnxOptions::decode`], they are `det_out` `[B, A, 4 + classes + M]`, whose columns are the box in input pixels, the class scores and the mask coefficients, and `proto_out`.";
+        pub fn to_onnx_with_axes(&self, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> => build_export((&self.detector).into(), opts, axes, false, Some(self)) => "[`FoloSegmentModel::to_onnx`] with independent [`DynamicAxes`].";
+    );
 }
 
 impl FoloPoseModel {
-    /// Exports this fused model as an ONNX graph.
-    ///
-    /// Raw outputs are those of the detector (`box_raw`, `cls_raw`, and `iou_raw` with an IoU head), then `kpt_raw`
-    /// `[B, K * D, A]`. With [`OnnxOptions::decode`], the only output is `det_out` `[B, A, 4 + classes + K * D]`,
-    /// whose columns are the box in input pixels, the class scores, and for each keypoint its position in input
-    /// pixels and, when `D` is 3, its visibility in `0..=1`.
-    pub fn to_onnx(&self, opts: &OnnxOptions) -> Result<OnnxExport> {
-        self.to_onnx_with_axes(opts, opts.dynamic_axes())
-    }
-
-    /// [`FoloPoseModel::to_onnx`] with independent [`DynamicAxes`].
-    pub fn to_onnx_with_axes(&self, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> {
-        build_export((&self.detector).into(), opts, axes, false, Some(self))
-    }
+    short_fns!(
+        pub fn to_onnx(&self, opts: &OnnxOptions) -> Result<OnnxExport> => self.to_onnx_with_axes(opts, opts.dynamic_axes()) => "Exports this fused model as an ONNX graph. Raw outputs are those of the detector (`box_raw`, `cls_raw`, and `iou_raw` with an IoU head), then `kpt_raw` `[B, K * D, A]`. With [`OnnxOptions::decode`], the only output is `det_out` `[B, A, 4 + classes + K * D]`, whose columns are the box in input pixels, the class scores, and for each keypoint its position in input pixels and, when `D` is 3, its visibility in `0..=1`.";
+        pub fn to_onnx_with_axes(&self, opts: &OnnxOptions, axes: DynamicAxes) -> Result<OnnxExport> => build_export((&self.detector).into(), opts, axes, false, Some(self)) => "[`FoloPoseModel::to_onnx`] with independent [`DynamicAxes`].";
+    );
 }

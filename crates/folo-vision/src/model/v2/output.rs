@@ -11,31 +11,23 @@ use crate::decode::Anchors;
 use crate::model::{HeadMode, HeadOutput};
 use crate::nms::{Detection, NmsConfig, postprocess_with_inputs};
 
-/// Raw forward output of [`super::FoloV2Model`].
-///
-/// Mirrors [`HeadOutput`] with the opt-in [`HeadOutputV2::iou_raw`] localization-quality logit tensor
-/// (`[B, 1, A]`), and converts cleanly into [`HeadOutput`] via [`HeadOutputV2::into_head_output`].
-#[derive(Clone)]
-pub struct HeadOutputV2 {
-    /// `[B, 4·reg_max, A]`: DFL logits (strictly `64` channels for `reg_max = 16`).
-    pub box_raw: Tensor,
-    /// `[B, nc, A]`: class logits of [`HeadOutputV2::mode`].
-    pub cls_raw: Tensor,
-    /// Optional `[B, 1, A]` geometric localization-quality logits (when `config.iou_head == true`).
-    pub iou_raw: Option<Tensor>,
-    /// Intermediate Looped-FDR box logits `[L^(0), ..., L^(K-1)]` (each `[B, 4·reg_max, A]`) emitted
-    /// during training when `config.fdr_loops >= 1` for GO-LSD self-distillation; empty otherwise.
-    pub aux_box_raw: Vec<Tensor>,
-    /// Branch producing `box_raw` and `cls_raw`.
-    pub mode: HeadMode,
-    /// In training mode on an `o2o` model, the one-to-one `(box_raw, cls_raw)` outputs.
-    pub o2o: Option<(Tensor, Tensor)>,
-    /// Anchors for this input spatial size (8,400 at 640×640).
-    pub anchors: Anchors,
-    /// DFL bins per side.
-    pub reg_max: usize,
-    /// Number of classes.
-    pub num_classes: usize,
+crate::pub_structs! {
+    /// Raw forward output of [`super::FoloV2Model`].
+    ///
+    /// Mirrors [`HeadOutput`] with the opt-in [`HeadOutputV2::iou_raw`] localization-quality logit tensor
+    /// (`[B, 1, A]`), and converts cleanly into [`HeadOutput`] via [`HeadOutputV2::into_head_output`].
+    #[derive(Clone)]
+    pub struct HeadOutputV2 {
+        pub box_raw: Tensor => "`[B, 4·reg_max, A]`: DFL logits (strictly `64` channels for `reg_max = 16`).",
+        pub cls_raw: Tensor => "`[B, nc, A]`: class logits of [`HeadOutputV2::mode`].",
+        pub iou_raw: Option<Tensor> => "Optional `[B, 1, A]` geometric localization-quality logits (when `config.iou_head == true`).",
+        pub aux_box_raw: Vec<Tensor> => "Intermediate Looped-FDR box logits `[L^(0), ..., L^(K-1)]` (each `[B, 4·reg_max, A]`) emitted during training when `config.fdr_loops >= 1` for GO-LSD self-distillation; empty otherwise.",
+        pub mode: HeadMode => "Branch producing `box_raw` and `cls_raw`.",
+        pub o2o: Option<(Tensor, Tensor)> => "In training mode on an `o2o` model, the one-to-one `(box_raw, cls_raw)` outputs.",
+        pub anchors: Anchors => "Anchors for this input spatial size (8,400 at 640×640).",
+        pub reg_max: usize => "DFL bins per side.",
+        pub num_classes: usize => "Number of classes.",
+    }
 }
 
 type DecodedBatch = Vec<(Vec<Xyxy>, Vec<f32>)>;

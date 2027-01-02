@@ -54,63 +54,45 @@ pub fn recall_points() -> [f64; NUM_RECALL_POINTS] {
     r
 }
 
-/// One ground-truth box (`{ "x1", "y1", "x2", "y2", "class" }`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct Truth {
-    /// The box, `xyxy`.
-    #[serde(flatten)]
-    pub bbox: Xyxy,
-    /// Class index.
-    pub class: u32,
-}
+pub_structs! {
+    /// One ground-truth box (`{ "x1", "y1", "x2", "y2", "class" }`).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+    pub struct Truth {
+        #[serde(flatten)] pub bbox: Xyxy => "The box, `xyxy`.",
+        pub class: u32 => "Class index.",
+    }
 
-/// Evaluation settings.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct EvalConfig {
-    /// Per image and class, only the highest-scoring `n` detections count (COCO `maxDets`, default 100).
-    pub max_dets_per_class: Option<usize>,
-    /// Confusion matrix confidence threshold (`score > confusion_conf`, default `0.25`).
-    pub confusion_conf: f32,
-    /// Confusion matrix IoU threshold (`IoU > confusion_iou`, default `0.45`).
-    pub confusion_iou: f32,
-    /// Apply pycocotools' area range "all" (`[0, 1e5²]`) ignores.
-    pub coco_compatible: bool,
-    /// Record per-image error breakdowns ([`ImageDiagnostics`]).
-    pub record_diagnostics: bool,
-    /// Minimum confidence for per-image error diagnosis (default `0.25`).
-    pub diag_conf: f32,
-    /// IoU threshold for true-positive matching in error diagnosis (default `0.50`).
-    pub diag_tp_iou: f32,
-    /// Background IoU threshold in error diagnosis (default `0.10`).
-    pub diag_bg_iou: f32,
-}
-
-impl Default for EvalConfig {
-    fn default() -> Self {
-        Self {
-            max_dets_per_class: Some(100),
-            confusion_conf: 0.25,
-            confusion_iou: 0.45,
-            coco_compatible: false,
-            record_diagnostics: false,
-            diag_conf: 0.25,
-            diag_tp_iou: 0.50,
-            diag_bg_iou: 0.10,
-        }
+    /// Evaluation settings.
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct EvalConfig {
+        pub max_dets_per_class: Option<usize> => "Per image and class, only the highest-scoring `n` detections count (COCO `maxDets`, default 100).",
+        pub confusion_conf: f32 => "Confusion matrix confidence threshold (`score > confusion_conf`, default `0.25`).",
+        pub confusion_iou: f32 => "Confusion matrix IoU threshold (`IoU > confusion_iou`, default `0.45`).",
+        pub coco_compatible: bool => "Apply pycocotools' area range \"all\" (`[0, 1e5²]`) ignores.",
+        pub record_diagnostics: bool => "Record per-image error breakdowns ([`ImageDiagnostics`]).",
+        pub diag_conf: f32 => "Minimum confidence for per-image error diagnosis (default `0.25`).",
+        pub diag_tp_iou: f32 => "IoU threshold for true-positive matching in error diagnosis (default `0.50`).",
+        pub diag_bg_iou: f32 => "Background IoU threshold in error diagnosis (default `0.10`).",
     }
 }
+
+impl_default!(EvalConfig {
+    max_dets_per_class: Some(100),
+    confusion_conf: 0.25,
+    confusion_iou: 0.45,
+    coco_compatible: false,
+    record_diagnostics: false,
+    diag_conf: 0.25,
+    diag_tp_iou: 0.50,
+    diag_bg_iou: 0.10,
+});
 
 impl EvalConfig {
-    /// Defaults with [`EvalConfig::coco_compatible`] enabled.
-    pub fn coco() -> Self {
-        Self { coco_compatible: true, ..Self::default() }
-    }
-
-    /// Defaults with [`EvalConfig::record_diagnostics`] enabled.
-    pub fn with_diagnostics() -> Self {
-        Self { record_diagnostics: true, ..Self::default() }
-    }
+    short_fns!(
+        pub fn coco() -> Self => Self { coco_compatible: true, ..Self::default() } => "Defaults with [`EvalConfig::coco_compatible`] enabled.";
+        pub fn with_diagnostics() -> Self => Self { record_diagnostics: true, ..Self::default() } => "Defaults with [`EvalConfig::record_diagnostics`] enabled.";
+    );
 }
 
 #[inline]
@@ -145,10 +127,15 @@ pub struct Evaluator {
 }
 
 impl Evaluator {
-    /// An evaluator for `num_classes` classes with [`EvalConfig::default`].
-    pub fn new(num_classes: usize) -> Self {
-        Self::with_config(num_classes, EvalConfig::default())
-    }
+    short_fns!(
+        pub fn new(num_classes: usize) -> Self => Self::with_config(num_classes, EvalConfig::default()) => "An evaluator for `num_classes` classes with [`EvalConfig::default`].";
+        pub fn num_classes(&self) -> usize => self.num_classes => "Number of classes.";
+        pub fn num_images(&self) -> u64 => self.num_images => "Number of images added so far.";
+        pub fn image_diagnostics(&self) -> &[ImageDiagnostics] => &self.diagnostics => "Recorded per-image error breakdowns in insertion order.";
+        pub fn worst_images(&self, top_k: usize) -> Vec<&ImageDiagnostics> => rank_worst_images(&self.diagnostics, top_k) => "Return up to `top_k` failing images (`fp + fn_count > 0`) ranked worst-first.";
+        pub fn add_image(&mut self, preds: &[Detection], truths: &[Truth]) => self.add_image_inner(None, preds, truths) => "Add one image's predictions and ground truths (NaN-scored predictions are ignored).\n\n# Panics\nIf a class index is `>= num_classes`.";
+        pub fn add_image_with_id(&mut self, image_id: impl Into<String>, preds: &[Detection], truths: &[Truth]) => self.add_image_inner(Some(image_id.into()), preds, truths) => "Same as [`Evaluator::add_image`], attaching `image_id` to recorded [`ImageDiagnostics`].";
+    );
 
     /// An evaluator with explicit settings (normalizing diagnostic thresholds once).
     pub fn with_config(num_classes: usize, mut cfg: EvalConfig) -> Self {
@@ -166,39 +153,6 @@ impl Evaluator {
             diagnostics: Vec::new(),
             s: EvalScratch::default(),
         }
-    }
-
-    /// Number of classes.
-    pub fn num_classes(&self) -> usize {
-        self.num_classes
-    }
-
-    /// Number of images added so far.
-    pub fn num_images(&self) -> u64 {
-        self.num_images
-    }
-
-    /// Recorded per-image error breakdowns in insertion order.
-    pub fn image_diagnostics(&self) -> &[ImageDiagnostics] {
-        &self.diagnostics
-    }
-
-    /// Return up to `top_k` failing images (`fp + fn_count > 0`) ranked worst-first.
-    pub fn worst_images(&self, top_k: usize) -> Vec<&ImageDiagnostics> {
-        rank_worst_images(&self.diagnostics, top_k)
-    }
-
-    /// Add one image's predictions and ground truths (NaN-scored predictions are ignored).
-    ///
-    /// # Panics
-    /// If a class index is `>= num_classes`.
-    pub fn add_image(&mut self, preds: &[Detection], truths: &[Truth]) {
-        self.add_image_inner(None, preds, truths);
-    }
-
-    /// Same as [`Evaluator::add_image`], attaching `image_id` to recorded [`ImageDiagnostics`].
-    pub fn add_image_with_id(&mut self, image_id: impl Into<String>, preds: &[Detection], truths: &[Truth]) {
-        self.add_image_inner(Some(image_id.into()), preds, truths);
     }
 
     /// Add a batch of `(image_id, preds, truths)` images, evaluating images in parallel when the
@@ -469,119 +423,76 @@ pub(crate) fn reset_vec<T: Clone>(v: &mut Vec<T>, n: usize, val: T) {
     v.resize(n, val);
 }
 
-/// Metrics for one class that has at least one ground truth.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ClassReport {
-    /// Class index.
-    pub class: u32,
-    /// AP at IoU 0.5.
-    pub map50: f32,
-    /// AP averaged over IoU 0.50:0.05:0.95.
-    pub map50_95: f32,
-    /// Precision at the report's best-F1 confidence.
-    pub precision: f32,
-    /// Recall at the report's best-F1 confidence.
-    pub recall: f32,
-    /// F1 at the report's best-F1 confidence.
-    pub f1: f32,
-    /// AP at each IoU threshold.
-    pub ap: Vec<f32>,
-    /// Number of ground truths.
-    pub truths: u64,
-    /// Number of predictions that entered AP.
-    pub preds: u64,
-}
+pub_structs! {
+    /// Metrics for one class that has at least one ground truth.
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    pub struct ClassReport {
+        pub class: u32 => "Class index.",
+        pub map50: f32 => "AP at IoU 0.5.",
+        pub map50_95: f32 => "AP averaged over IoU 0.50:0.05:0.95.",
+        pub precision: f32 => "Precision at the report's best-F1 confidence.",
+        pub recall: f32 => "Recall at the report's best-F1 confidence.",
+        pub f1: f32 => "F1 at the report's best-F1 confidence.",
+        pub ap: Vec<f32> => "AP at each IoU threshold.",
+        pub truths: u64 => "Number of ground truths.",
+        pub preds: u64 => "Number of predictions that entered AP.",
+    }
 
-/// A family of curves for one class, or the class mean (`class: None`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct CurveSet {
-    /// Class index, or `None` for the mean over classes.
-    pub class: Option<u32>,
-    /// Interpolated precision at [`Curves::recall`] (IoU 0.5).
-    pub pr: Vec<f32>,
-    /// Precision at [`Curves::confidence`] (IoU 0.5).
-    pub precision: Vec<f32>,
-    /// Recall at [`Curves::confidence`] (IoU 0.5).
-    pub recall: Vec<f32>,
-    /// F1 at [`Curves::confidence`] (IoU 0.5).
-    pub f1: Vec<f32>,
-}
+    /// A family of curves for one class, or the class mean (`class: None`).
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    pub struct CurveSet {
+        pub class: Option<u32> => "Class index, or `None` for the mean over classes.",
+        pub pr: Vec<f32> => "Interpolated precision at [`Curves::recall`] (IoU 0.5).",
+        pub precision: Vec<f32> => "Precision at [`Curves::confidence`] (IoU 0.5).",
+        pub recall: Vec<f32> => "Recall at [`Curves::confidence`] (IoU 0.5).",
+        pub f1: Vec<f32> => "F1 at [`Curves::confidence`] (IoU 0.5).",
+    }
 
-/// Curves for charts.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Curves {
-    /// The 101 recall points `0.00:0.01:1.00`.
-    pub recall: Vec<f32>,
-    /// The 101 confidence thresholds `0.00:0.01:1.00`.
-    pub confidence: Vec<f32>,
-    /// Mean over classes.
-    pub all: CurveSet,
-    /// One entry per class with ground truth, in class order.
-    pub per_class: Vec<CurveSet>,
-}
+    /// Curves for charts.
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    pub struct Curves {
+        pub recall: Vec<f32> => "The 101 recall points `0.00:0.01:1.00`.",
+        pub confidence: Vec<f32> => "The 101 confidence thresholds `0.00:0.01:1.00`.",
+        pub all: CurveSet => "Mean over classes.",
+        pub per_class: Vec<CurveSet> => "One entry per class with ground truth, in class order.",
+    }
 
-/// Confusion matrix with a background row and column.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ConfusionMatrix {
-    /// Number of object classes; the matrix is `(num_classes + 1)²`.
-    pub num_classes: usize,
-    /// Confidence threshold (`score > conf`).
-    pub conf: f32,
-    /// IoU threshold (`IoU > iou`).
-    pub iou: f32,
-    /// `matrix[pred][truth]`, index `num_classes` = background.
-    pub matrix: Vec<Vec<u64>>,
-}
+    /// Confusion matrix with a background row and column.
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    pub struct ConfusionMatrix {
+        pub num_classes: usize => "Number of object classes; the matrix is `(num_classes + 1)²`.",
+        pub conf: f32 => "Confidence threshold (`score > conf`).",
+        pub iou: f32 => "IoU threshold (`IoU > iou`).",
+        pub matrix: Vec<Vec<u64>> => "`matrix[pred][truth]`, index `num_classes` = background.",
+    }
 
-/// Full evaluation result (`docs/API.md` `val` shape).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct EvalReport {
-    /// Mean AP at IoU 0.5.
-    pub map50: f32,
-    /// Mean AP over IoU 0.50:0.05:0.95.
-    pub map50_95: f32,
-    /// Mean precision at `best_conf`.
-    pub precision: f32,
-    /// Mean recall at `best_conf`.
-    pub recall: f32,
-    /// Mean F1 at `best_conf`.
-    pub f1: f32,
-    /// Confidence threshold maximising class-mean F1 at IoU 0.5.
-    pub best_conf: f32,
-    /// mAP at each IoU threshold.
-    pub map_per_iou: Vec<f32>,
-    /// IoU thresholds (`0.50:0.05:0.95`).
-    pub iou_thresholds: Vec<f32>,
-    /// Images evaluated.
-    pub num_images: u64,
-    /// Ground-truth boxes evaluated.
-    pub num_truths: u64,
-    /// Predictions that entered AP.
-    pub num_preds: u64,
-    /// Per-class metrics for classes with ground truth.
-    pub per_class: Vec<ClassReport>,
-    /// PR and confidence curves.
-    pub curves: Curves,
-    /// Confusion matrix.
-    pub confusion: ConfusionMatrix,
-    /// Per-image error breakdowns when `record_diagnostics` is enabled.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub image_diagnostics: Vec<ImageDiagnostics>,
-    /// Global and per-class F1-optimal confidence thresholds.
-    #[serde(default)]
-    pub thresholds: ThresholdCalibration,
+    /// Full evaluation result (`docs/API.md` `val` shape).
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    pub struct EvalReport {
+        pub map50: f32 => "Mean AP at IoU 0.5.",
+        pub map50_95: f32 => "Mean AP over IoU 0.50:0.05:0.95.",
+        pub precision: f32 => "Mean precision at `best_conf`.",
+        pub recall: f32 => "Mean recall at `best_conf`.",
+        pub f1: f32 => "Mean F1 at `best_conf`.",
+        pub best_conf: f32 => "Confidence threshold maximising class-mean F1 at IoU 0.5.",
+        pub map_per_iou: Vec<f32> => "mAP at each IoU threshold.",
+        pub iou_thresholds: Vec<f32> => "IoU thresholds (`0.50:0.05:0.95`).",
+        pub num_images: u64 => "Images evaluated.",
+        pub num_truths: u64 => "Ground-truth boxes evaluated.",
+        pub num_preds: u64 => "Predictions that entered AP.",
+        pub per_class: Vec<ClassReport> => "Per-class metrics for classes with ground truth.",
+        pub curves: Curves => "PR and confidence curves.",
+        pub confusion: ConfusionMatrix => "Confusion matrix.",
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] pub image_diagnostics: Vec<ImageDiagnostics> => "Per-image error breakdowns when `record_diagnostics` is enabled.",
+        #[serde(default)] pub thresholds: ThresholdCalibration => "Global and per-class F1-optimal confidence thresholds.",
+    }
 }
 
 impl EvalReport {
-    /// Return up to `top_k` failing images (`fp + fn_count > 0`) ranked worst-first.
-    pub fn worst_images(&self, top_k: usize) -> Vec<&ImageDiagnostics> {
-        rank_worst_images(&self.image_diagnostics, top_k)
-    }
-
-    /// Global and per-class F1-optimal confidence threshold calibration.
-    pub fn calibrated_thresholds(&self) -> &ThresholdCalibration {
-        &self.thresholds
-    }
+    short_fns!(
+        pub fn worst_images(&self, top_k: usize) -> Vec<&ImageDiagnostics> => rank_worst_images(&self.image_diagnostics, top_k) => "Return up to `top_k` failing images (`fp + fn_count > 0`) ranked worst-first.";
+        pub fn calibrated_thresholds(&self) -> &ThresholdCalibration => &self.thresholds => "Global and per-class F1-optimal confidence threshold calibration.";
+    );
 }
 
 #[cfg(test)]

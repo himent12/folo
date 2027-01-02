@@ -16,15 +16,32 @@ pub const TASK: &str = "segment";
 /// Mask prototypes per image, as in YOLO-seg.
 pub const NUM_PROTOS: usize = 32;
 
-/// Mask prototypes from the P3 neck features, at twice their resolution (a quarter of the input's).
-/// Tensor names: `cv1.*`, `cv2.*`, `out.{weight, bias}`.
-pub struct ProtoNet {
-    /// `Conv(C_P3 → C_P3, 3)`, before the 2x nearest upsampling.
-    pub cv1: ConvBnAct,
-    /// `Conv(C_P3 → C_P3, 3)`, after it.
-    pub cv2: ConvBnAct,
-    /// `Conv2d(C_P3 → prototypes, 1)` with bias.
-    pub out: Conv2d,
+pub_structs! {
+    /// Mask prototypes from the P3 neck features, at twice their resolution (a quarter of the input's).
+    /// Tensor names: `cv1.*`, `cv2.*`, `out.{weight, bias}`.
+    pub struct ProtoNet {
+        pub cv1: ConvBnAct => "`Conv(C_P3 → C_P3, 3)`, before the 2x nearest upsampling.",
+        pub cv2: ConvBnAct => "`Conv(C_P3 → C_P3, 3)`, after it.",
+        pub out: Conv2d => "`Conv2d(C_P3 → prototypes, 1)` with bias.",
+    }
+
+    /// What [`FoloSegmentModel::forward`] returns.
+    #[derive(Clone)]
+    pub struct SegOutput {
+        pub detect: DetectorOutput => "The detection head's output.",
+        pub coef_raw: Tensor => "Mask coefficients `[B, M, A]` of every anchor.",
+        pub protos: Tensor => "Mask prototypes `[B, M, H / 4, W / 4]`. A mask's logits are its coefficients times these.",
+    }
+
+    /// An instance segmentation model: any FOLO detector (v1 or v2) with a [`ProtoNet`] and a branch that predicts one
+    /// mask coefficient per prototype and anchor.
+    ///
+    /// Its tensors are the detector's under their usual names, then `proto.*` and `coef.*`.
+    pub struct FoloSegmentModel {
+        pub detector: Detector => "The detector.",
+        pub proto: ProtoNet => "The prototype branch.",
+        pub coef: AnchorBranch => "The coefficient branch.",
+    }
 }
 
 impl_module_children!(ProtoNet => cv1, cv2, out);
@@ -47,34 +64,10 @@ impl Forward for ProtoNet {
     }
 }
 
-/// What [`FoloSegmentModel::forward`] returns.
-#[derive(Clone)]
-pub struct SegOutput {
-    /// The detection head's output.
-    pub detect: DetectorOutput,
-    /// Mask coefficients `[B, M, A]` of every anchor.
-    pub coef_raw: Tensor,
-    /// Mask prototypes `[B, M, H / 4, W / 4]`. A mask's logits are its coefficients times these.
-    pub protos: Tensor,
-}
-
 /// The segmentation keys of `folo.config`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct SegHeadConfig {
     num_protos: usize,
-}
-
-/// An instance segmentation model: any FOLO detector (v1 or v2) with a [`ProtoNet`] and a branch that predicts one
-/// mask coefficient per prototype and anchor.
-///
-/// Its tensors are the detector's under their usual names, then `proto.*` and `coef.*`.
-pub struct FoloSegmentModel {
-    /// The detector.
-    pub detector: Detector,
-    /// The prototype branch.
-    pub proto: ProtoNet,
-    /// The coefficient branch.
-    pub coef: AnchorBranch,
 }
 
 impl Module for FoloSegmentModel {

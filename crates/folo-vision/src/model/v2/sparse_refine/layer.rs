@@ -24,37 +24,25 @@ pub(super) fn lin_f32(layer: &Linear, inp: &Tensor) -> Result<Tensor> {
     Ok(to_f32(lin_cast(layer, inp)?)?)
 }
 
-/// One Geometry-Biased Query Self-Attention + 2× SiLU FFN decoder layer with zero-init LayerScale.
-///
-/// Tensor / child names: `norm1`, `qkv`, `proj`, `geo1`, `geo2`, `gamma1`, `norm2`, `ffn1`, `ffn2`, `gamma2`.
-pub struct SparseRefineLayer {
-    /// Pre-attention `LayerNorm(d_q)`.
-    pub norm1: LayerNorm,
-    /// `Linear(d_q → 3·d_q, bias=true)` producing `[Q, K, V]`.
-    pub qkv: Linear,
-    /// `Linear(d_q → d_q, bias=true)` attention output projection.
-    pub proj: Linear,
-    /// Pairwise geometric relation bias MLP layer 1: `Linear(5 → geo_hidden, bias=true)`.
-    pub geo1: Linear,
-    /// Pairwise geometric relation bias MLP layer 2: `Linear(geo_hidden → heads, bias=false)`
-    /// (bias-free because attention softmax over keys is shift-invariant per head).
-    pub geo2: Linear,
-    /// Zero-initialized 1-D LayerScale `[d_q]` on the attention residual (`StandardGroups::bn`, no WD/Muon).
-    pub gamma1: Tensor,
-    /// Pre-FFN `LayerNorm(d_q)`.
-    pub norm2: LayerNorm,
-    /// `Linear(d_q → 2·d_q, bias=true)` FFN expansion (followed by `SiLU`).
-    pub ffn1: Linear,
-    /// `Linear(2·d_q → d_q, bias=true)` FFN contraction.
-    pub ffn2: Linear,
-    /// Zero-initialized 1-D LayerScale `[d_q]` on the FFN residual (`StandardGroups::bn`, no WD/Muon).
-    pub gamma2: Tensor,
-    /// Query hidden dimension `d_q` (multiple of `heads`).
-    pub d_q: usize,
-    /// Number of attention heads (`d_q % heads == 0`).
-    pub heads: usize,
-    /// Hidden width of the pairwise geometric relation bias MLP (`5 → geo_hidden → heads`).
-    pub geo_hidden: usize,
+crate::pub_structs! {
+    /// One Geometry-Biased Query Self-Attention + 2× SiLU FFN decoder layer with zero-init LayerScale.
+    ///
+    /// Tensor / child names: `norm1`, `qkv`, `proj`, `geo1`, `geo2`, `gamma1`, `norm2`, `ffn1`, `ffn2`, `gamma2`.
+    pub struct SparseRefineLayer {
+        pub norm1: LayerNorm => "Pre-attention `LayerNorm(d_q)`.",
+        pub qkv: Linear => "`Linear(d_q → 3·d_q, bias=true)` producing `[Q, K, V]`.",
+        pub proj: Linear => "`Linear(d_q → d_q, bias=true)` attention output projection.",
+        pub geo1: Linear => "Pairwise geometric relation bias MLP layer 1: `Linear(5 → geo_hidden, bias=true)`.",
+        pub geo2: Linear => "Pairwise geometric relation bias MLP layer 2: `Linear(geo_hidden → heads, bias=false)` (bias-free because attention softmax over keys is shift-invariant per head).",
+        pub gamma1: Tensor => "Zero-initialized 1-D LayerScale `[d_q]` on the attention residual (`StandardGroups::bn`, no WD/Muon).",
+        pub norm2: LayerNorm => "Pre-FFN `LayerNorm(d_q)`.",
+        pub ffn1: Linear => "`Linear(d_q → 2·d_q, bias=true)` FFN expansion (followed by `SiLU`).",
+        pub ffn2: Linear => "`Linear(2·d_q → d_q, bias=true)` FFN contraction.",
+        pub gamma2: Tensor => "Zero-initialized 1-D LayerScale `[d_q]` on the FFN residual (`StandardGroups::bn`, no WD/Muon).",
+        pub d_q: usize => "Query hidden dimension `d_q` (multiple of `heads`).",
+        pub heads: usize => "Number of attention heads (`d_q % heads == 0`).",
+        pub geo_hidden: usize => "Hidden width of the pairwise geometric relation bias MLP (`5 → geo_hidden → heads`).",
+    }
 }
 
 impl SparseRefineLayer {

@@ -20,10 +20,10 @@ struct Gate {
 }
 
 impl Gate {
-    fn set(&self, shut: bool) {
-        self.state.lock().unwrap().0 = shut;
-        self.changed.notify_all();
-    }
+    crate::short_fns!(
+        fn set(&self, shut: bool) => { self.state.lock().unwrap().0 = shut; self.changed.notify_all(); };
+        fn wait_for_a_loader(&self) => self.wait(|&(_, held)| held > 0);
+    );
 
     /// Waits until `done`, which another thread brings about. The limit is there only so that a broken test ends.
     fn wait(&self, done: impl Fn(&(bool, usize)) -> bool) {
@@ -31,10 +31,6 @@ impl Gate {
         let limit = Duration::from_secs(60);
         let (_state, waited) = self.changed.wait_timeout_while(state, limit, |s| !done(s)).unwrap();
         assert!(!waited.timed_out(), "a thread of the test did not get here");
-    }
-
-    fn wait_for_a_loader(&self) {
-        self.wait(|&(_, held)| held > 0);
     }
 
     fn pass(&self) {
@@ -55,37 +51,27 @@ struct Gated {
 }
 
 delegate_dataset!(Gated, images {
-    fn len(&self) -> usize {
-        2
-    }
-    fn get(&self, index: usize) -> folo_data::Result<Sample> {
-        self.images.get(index)
-    }
-    fn image_size(&self, index: usize) -> Option<(u32, u32)> {
-        self.images.image_size(index)
-    }
-    fn encoded_image(&self, index: usize) -> Option<&Path> {
-        self.gate.pass();
-        self.images.encoded_image(index)
-    }
+    crate::short_fns!(
+        fn len(&self) -> usize => 2;
+        fn get(&self, index: usize) -> folo_data::Result<Sample> => self.images.get(index);
+        fn image_size(&self, index: usize) -> Option<(u32, u32)> => self.images.image_size(index);
+        fn encoded_image(&self, index: usize) -> Option<&Path> => { self.gate.pass(); self.images.encoded_image(index) };
+    );
 });
 
-fn data(dir: &Path, gate: &Arc<Gate>) -> TrainData {
-    let data = super::image_cache::data(dir);
-    TrainData { train: Arc::new(Gated { images: data.train, gate: gate.clone() }), ..data }
-}
+crate::short_fns!(
+    fn data(dir: &Path, gate: &Arc<Gate>) -> TrainData => { let data = super::image_cache::data(dir); TrainData { train: Arc::new(Gated { images: data.train, gate: gate.clone() }), ..data } };
+    fn failed((level, text): &(LogLevel, String)) -> bool => *level == LogLevel::Warn && text.contains(" images could not be written so far");
+);
 
 /// Stops the run after its first epoch, once the gate holds a loader.
 struct StopAtGate(Arc<Gate>);
 
 impl EpochHook for StopAtGate {
-    fn pauses(&mut self, epoch: u32) -> bool {
-        epoch == 1
-    }
-    fn pause(&mut self, _epoch: u32, stop: &AtomicBool) {
-        self.0.wait_for_a_loader();
-        stop.store(true, Ordering::Relaxed);
-    }
+    crate::short_fns!(
+        fn pauses(&mut self, epoch: u32) -> bool => epoch == 1;
+        fn pause(&mut self, _epoch: u32, stop: &AtomicBool) => { self.0.wait_for_a_loader(); stop.store(true, Ordering::Relaxed); };
+    );
 }
 
 /// What the log says about the cache, and the end of the run.
@@ -100,10 +86,6 @@ fn record(logs: &Logs, e: &RunEvent) {
         _ => return,
     };
     logs.lock().unwrap().push(line);
-}
-
-fn failed((level, text): &(LogLevel, String)) -> bool {
-    *level == LogLevel::Warn && text.contains(" images could not be written so far")
 }
 
 fn options(cache: &Path, events: EventSink) -> TrainOptions {

@@ -128,16 +128,13 @@ pub(super) struct Shared {
 }
 
 impl Shared {
-    fn new(world_size: usize) -> Arc<Self> {
-        Arc::new(Self {
-            state: Mutex::new(State::new(world_size)),
-            cv: Condvar::new(),
-            aborted_flag: AtomicBool::new(false),
-        })
-    }
-
-    pub(super) fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    short_fns! {
+        fn new(world_size: usize) -> Arc<Self> => Arc::new(Self { state: Mutex::new(State::new(world_size)), cv: Condvar::new(), aborted_flag: AtomicBool::new(false) });
+        pub(super) fn lock(&self) -> MutexGuard<'_, State> => self.state.lock().unwrap_or_else(|e| e.into_inner()) => "Locks the shared exchange state, recovering from poison.";
+        fn check_aborted(state: &State) -> Result<()> => state.aborted.as_ref().map_or(Ok(()), |reason| Err(Error::Failed(reason.clone())));
+        pub(super) fn abort_from(&self, rank: Option<usize>, reason: impl Into<String>) => { let mut s = self.lock(); let _ = self.fail(&mut s, rank, reason.into()); } => "Records an abort from `rank` and wakes all waiters.";
+        pub(super) fn detach(&self, rank: usize) => { self.lock().detached[rank] = true; self.cv.notify_all(); } => "Marks `rank` as gone, so a peer waiting for it in a collective fails instead of hanging.";
+        pub(super) fn notify_cancel(&self) => { let mut s = self.lock(); s.cancelled = true; self.cv.notify_all(); } => "Marks the group cancelled and wakes all waiters.";
     }
 
     fn wait_poll<'a>(&self, guard: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
@@ -149,10 +146,6 @@ impl Shared {
         self.aborted_flag.store(true, Ordering::Release);
         self.cv.notify_all();
         Error::Failed(msg)
-    }
-
-    fn check_aborted(state: &State) -> Result<()> {
-        state.aborted.as_ref().map_or(Ok(()), |reason| Err(Error::Failed(reason.clone())))
     }
 
     fn is_stopped(&self, state: &mut State, stop: &AtomicBool) -> Result<bool> {
@@ -175,23 +168,6 @@ impl Shared {
             state.epochs.remove(&epoch);
         }
     }
-
-    pub(super) fn abort_from(&self, rank: Option<usize>, reason: impl Into<String>) {
-        let mut s = self.lock();
-        let _ = self.fail(&mut s, rank, reason.into());
-    }
-
-    /// Marks `rank` as gone, so a peer waiting for it in a collective fails instead of hanging.
-    pub(super) fn detach(&self, rank: usize) {
-        self.lock().detached[rank] = true;
-        self.cv.notify_all();
-    }
-
-    pub(super) fn notify_cancel(&self) {
-        let mut s = self.lock();
-        s.cancelled = true;
-        self.cv.notify_all();
-    }
 }
 
 /// Lightweight handle to abort or wake a [`LocalExchange`] group without retaining any rank's
@@ -209,12 +185,9 @@ pub(super) struct PanicAbortGuard<'a> {
 }
 
 impl<'a> PanicAbortGuard<'a> {
-    pub(super) fn new(shared: &'a Shared, rank: usize) -> Self {
-        Self { shared, rank, armed: true }
-    }
-
-    pub(super) fn disarm(mut self) {
-        self.armed = false;
+    short_fns! {
+        pub(super) fn new(shared: &'a Shared, rank: usize) -> Self => Self { shared, rank, armed: true } => "Creates an armed panic-abort guard for `rank`.";
+        pub(super) fn disarm(mut self) => { self.armed = false; } => "Disarms the guard after normal worker completion.";
     }
 }
 
@@ -257,36 +230,14 @@ impl LocalExchange {
             .collect())
     }
 
-    /// Zero-based rank of this handle.
-    pub fn rank(&self) -> usize {
-        self.rank
-    }
-
-    /// Number of workers in this local swarm group.
-    pub fn world_size(&self) -> usize {
-        self.world_size
-    }
-
-    /// Aborts the whole group with `reason` and wakes every waiting peer immediately.
-    pub fn abort(&self, reason: impl Into<String>) {
-        self.shared.abort_from(Some(self.rank), reason);
-    }
-
-    /// Whether the group has been aborted due to a peer error, mismatch, or panic.
-    pub fn is_aborted(&self) -> bool {
-        self.shared.aborted_flag.load(Ordering::Acquire)
-    }
-
-    pub(super) fn control(&self) -> GroupControl {
-        GroupControl { shared: Arc::clone(&self.shared) }
-    }
-
-    fn who(&self) -> String {
-        if self.rank == 0 { "leader".into() } else { format!("worker {}", self.rank + 1) }
-    }
-
-    fn fail(&self, s: &mut State, msg: impl Into<String>) -> Error {
-        self.shared.fail(s, Some(self.rank), msg.into())
+    short_fns! {
+        pub fn rank(&self) -> usize => self.rank => "Zero-based rank of this handle.";
+        pub fn world_size(&self) -> usize => self.world_size => "Number of workers in this local swarm group.";
+        pub fn abort(&self, reason: impl Into<String>) => self.shared.abort_from(Some(self.rank), reason) => "Aborts the whole group with `reason` and wakes every waiting peer immediately.";
+        pub fn is_aborted(&self) -> bool => self.shared.aborted_flag.load(Ordering::Acquire) => "Whether the group has been aborted due to a peer error, mismatch, or panic.";
+        pub(super) fn control(&self) -> GroupControl => GroupControl { shared: Arc::clone(&self.shared) } => "Returns a control handle for aborting or waking this group.";
+        fn who(&self) -> String => if self.rank == 0 { "leader".into() } else { format!("worker {}", self.rank + 1) };
+        fn fail(&self, s: &mut State, msg: impl Into<String>) -> Error => self.shared.fail(s, Some(self.rank), msg.into());
     }
 
     fn check_no_avg(&self, s: &mut State, op: &str, epoch: u32, waiting: bool) -> Result<()> {

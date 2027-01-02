@@ -16,17 +16,15 @@ pub const MAX_DETS: [usize; 3] = [1, 10, 100];
 const NA: usize = AREA_RANGES.len();
 const ALL_BITS: u16 = (1 << NUM_IOU_THRESHOLDS) - 1;
 
-/// One ground-truth annotation.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CocoTruth {
-    /// COCO `[x, y, w, h]` box in `f64` (exact annotation numbers).
-    pub xywh: [f64; 4],
-    /// Class index.
-    pub class: u32,
-    /// Annotation area (COCO segmentation area) used for area buckets.
-    pub area: f64,
-    /// Crowd region (`iscrowd: 1`).
-    pub iscrowd: bool,
+pub_structs! {
+    /// One ground-truth annotation.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct CocoTruth {
+        pub xywh: [f64; 4] => "COCO `[x, y, w, h]` box in `f64` (exact annotation numbers).",
+        pub class: u32 => "Class index.",
+        pub area: f64 => "Annotation area (COCO segmentation area) used for area buckets.",
+        pub iscrowd: bool => "Crowd region (`iscrowd: 1`).",
+    }
 }
 
 impl CocoTruth {
@@ -82,56 +80,37 @@ pub struct CocoEval {
     s: CocoScratch,
 }
 
-/// Per-class AP (area "all", `maxDets = 100`).
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct CocoClassStats {
-    /// Class index.
-    pub class: u32,
-    /// Regular (non-crowd) truths.
-    pub truths: u64,
-    /// AP at IoU 0.50:0.05:0.95.
-    pub ap: f64,
-    /// AP at IoU 0.5.
-    pub ap50: f64,
-}
+pub_structs! {
+    /// Per-class AP (area "all", `maxDets = 100`).
+    #[derive(Clone, Debug, PartialEq, Serialize)]
+    pub struct CocoClassStats {
+        pub class: u32 => "Class index.",
+        pub truths: u64 => "Regular (non-crowd) truths.",
+        pub ap: f64 => "AP at IoU 0.50:0.05:0.95.",
+        pub ap50: f64 => "AP at IoU 0.5.",
+    }
 
-/// `COCOeval.summarize()`'s twelve numbers (`-1` when nothing qualifies), plus per-class AP.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct CocoStats {
-    /// AP @[IoU=0.50:0.95 | area=all | maxDets=100].
-    pub ap: f64,
-    /// AP @[IoU=0.50 | area=all | maxDets=100].
-    pub ap50: f64,
-    /// AP @[IoU=0.75 | area=all | maxDets=100].
-    pub ap75: f64,
-    /// AP @[IoU=0.50:0.95 | area=small | maxDets=100].
-    pub ap_small: f64,
-    /// AP @[IoU=0.50:0.95 | area=medium | maxDets=100].
-    pub ap_medium: f64,
-    /// AP @[IoU=0.50:0.95 | area=large | maxDets=100].
-    pub ap_large: f64,
-    /// AR @[IoU=0.50:0.95 | area=all | maxDets=1].
-    pub ar1: f64,
-    /// AR @[IoU=0.50:0.95 | area=all | maxDets=10].
-    pub ar10: f64,
-    /// AR @[IoU=0.50:0.95 | area=all | maxDets=100].
-    pub ar100: f64,
-    /// AR @[IoU=0.50:0.95 | area=small | maxDets=100].
-    pub ar_small: f64,
-    /// AR @[IoU=0.50:0.95 | area=medium | maxDets=100].
-    pub ar_medium: f64,
-    /// AR @[IoU=0.50:0.95 | area=large | maxDets=100].
-    pub ar_large: f64,
-    /// Images evaluated.
-    pub images: u64,
-    /// Regular truths (area "all").
-    pub truths: u64,
-    /// Crowd regions.
-    pub crowd: u64,
-    /// Detections that entered evaluation.
-    pub detections: u64,
-    /// Classes with at least one regular truth.
-    pub per_class: Vec<CocoClassStats>,
+    /// `COCOeval.summarize()`'s twelve numbers (`-1` when nothing qualifies), plus per-class AP.
+    #[derive(Clone, Debug, PartialEq, Serialize)]
+    pub struct CocoStats {
+        pub ap: f64 => "AP @[IoU=0.50:0.95 | area=all | maxDets=100].",
+        pub ap50: f64 => "AP @[IoU=0.50 | area=all | maxDets=100].",
+        pub ap75: f64 => "AP @[IoU=0.75 | area=all | maxDets=100].",
+        pub ap_small: f64 => "AP @[IoU=0.50:0.95 | area=small | maxDets=100].",
+        pub ap_medium: f64 => "AP @[IoU=0.50:0.95 | area=medium | maxDets=100].",
+        pub ap_large: f64 => "AP @[IoU=0.50:0.95 | area=large | maxDets=100].",
+        pub ar1: f64 => "AR @[IoU=0.50:0.95 | area=all | maxDets=1].",
+        pub ar10: f64 => "AR @[IoU=0.50:0.95 | area=all | maxDets=10].",
+        pub ar100: f64 => "AR @[IoU=0.50:0.95 | area=all | maxDets=100].",
+        pub ar_small: f64 => "AR @[IoU=0.50:0.95 | area=small | maxDets=100].",
+        pub ar_medium: f64 => "AR @[IoU=0.50:0.95 | area=medium | maxDets=100].",
+        pub ar_large: f64 => "AR @[IoU=0.50:0.95 | area=large | maxDets=100].",
+        pub images: u64 => "Images evaluated.",
+        pub truths: u64 => "Regular truths (area \"all\").",
+        pub crowd: u64 => "Crowd regions.",
+        pub detections: u64 => "Detections that entered evaluation.",
+        pub per_class: Vec<CocoClassStats> => "Classes with at least one regular truth.",
+    }
 }
 
 impl CocoStats {

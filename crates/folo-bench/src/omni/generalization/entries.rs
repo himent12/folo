@@ -25,21 +25,10 @@ pub struct ProceduralOracleOmniEntry {
 }
 
 impl ProceduralOracleOmniEntry {
-    /// Builds a procedural oracle covering every venue in `cfg`.
-    pub fn from_config(cfg: &OmniGeneralizationConfig) -> Self {
-        Self::named_from_config("procedural-oracle-omni", cfg)
-    }
-
-    /// Builds a procedural oracle with a custom display name covering every venue in `cfg`.
-    pub fn named_from_config(name: impl Into<String>, cfg: &OmniGeneralizationConfig) -> Self {
-        let venues = cfg.all_venues().map(|v| (v.venue_name.clone(), v.clone())).collect();
-        Self { name: name.into(), venues, active_env: None, clean_cache: HashMap::new() }
-    }
-
-    fn active_env(&mut self, op: &str) -> Result<&mut (ProceduralEnv, LightingShift, CameraShift)> {
-        self.active_env.as_mut().ok_or_else(|| {
-            OmniBenchError::Entry(format!("ProceduralOracleOmniEntry::{op} called before reset"))
-        })
+    crate::short_fns! {
+        pub fn from_config(cfg: &OmniGeneralizationConfig) -> Self => Self::named_from_config("procedural-oracle-omni", cfg) => "Builds a procedural oracle covering every venue in `cfg`.";
+        pub fn named_from_config(name: impl Into<String>, cfg: &OmniGeneralizationConfig) -> Self => Self { name: name.into(), venues: cfg.all_venues().map(|v| (v.venue_name.clone(), v.clone())).collect(), active_env: None, clean_cache: HashMap::new() } => "Builds a procedural oracle with a custom display name covering every venue in `cfg`.";
+        fn active_env(&mut self, op: &str) -> Result<&mut (ProceduralEnv, LightingShift, CameraShift)> => self.active_env.as_mut().ok_or_else(|| OmniBenchError::Entry(format!("ProceduralOracleOmniEntry::{op} called before reset")));
     }
 
     fn transform_and_cache(
@@ -114,23 +103,11 @@ crate::impl_named_default!(
 );
 
 impl OmniEntry for ProceduralCopyLastEntry {
-    fn name(&self) -> &str {
-        self.0.name()
-    }
-    fn detect_static(&mut self, frame: &Image) -> Result<(Vec<Detection>, f64)> {
-        self.0.detect_static(frame)
-    }
-    fn reset(&mut self, ctx: &WorldRolloutContext) -> Result<()> {
-        self.0.reset(ctx)
-    }
-    fn step_observe(
-        &mut self,
-        observed_frame: &Image,
-        prev_action: Option<&Action>,
-    ) -> Result<Vec<Detection>> {
-        self.0.step_observe(observed_frame, prev_action)
-    }
-    fn step_rollout(&mut self, action: &Action) -> Result<OmniStepOut> {
-        self.0.step_rollout(action)
+    crate::short_fns! {
+        fn name(&self) -> &str => self.0.name();
+        fn detect_static(&mut self, frame: &Image) -> Result<(Vec<Detection>, f64)> => self.0.detect_static(frame);
+        fn reset(&mut self, ctx: &WorldRolloutContext) -> Result<()> => self.0.reset(ctx);
+        fn step_observe(&mut self, observed_frame: &Image, prev_action: Option<&Action>) -> Result<Vec<Detection>> => self.0.step_observe(observed_frame, prev_action);
+        fn step_rollout(&mut self, action: &Action) -> Result<OmniStepOut> => self.0.step_rollout(action);
     }
 }

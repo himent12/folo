@@ -15,16 +15,59 @@ use super::super::blocks::WsQARepConv3x3;
 /// `ln(e^1 - 1) = 0.54132485` so `softplus(ALPHA_INIT) == 1.0`.
 const PEAK_SUPPRESS_ALPHA_INIT: f32 = 0.541_324_85;
 
-/// Intermediate `LazyAlignHead` features extracted for zero-adapter Box + Cls CrossKD
-/// (`docs/MODEL.md` §11.1):
-/// - `box_feats[l]`: post-`box.conv0` tensor `[B, c_box, H_l, W_l]`.
-/// - `cls_feats[l]`: post-`cls.align` (or raw head input when `align` is `None`) tensor `[B, c_cls, H_l, W_l]`.
-#[derive(Clone, Debug)]
-pub struct CrossKdFeatures {
-    /// Post-`box.conv0` features for `[P3, P4, P5]`, each `[B, c_box, H_l, W_l]`.
-    pub box_feats: [Tensor; 3],
-    /// Post-`cls.align` (or raw head input) features for `[P3, P4, P5]`, each `[B, c_cls, H_l, W_l]`.
-    pub cls_feats: [Tensor; 3],
+crate::pub_structs! {
+    /// Intermediate `LazyAlignHead` features extracted for zero-adapter Box + Cls CrossKD
+    /// (`docs/MODEL.md` §11.1):
+    /// - `box_feats[l]`: post-`box.conv0` tensor `[B, c_box, H_l, W_l]`.
+    /// - `cls_feats[l]`: post-`cls.align` (or raw head input when `align` is `None`) tensor `[B, c_cls, H_l, W_l]`.
+    #[derive(Clone, Debug)]
+    pub struct CrossKdFeatures {
+        pub box_feats: [Tensor; 3] => "Post-`box.conv0` features for `[P3, P4, P5]`, each `[B, c_box, H_l, W_l]`.",
+        pub cls_feats: [Tensor; 3] => "Post-`cls.align` (or raw head input) features for `[P3, P4, P5]`, each `[B, c_cls, H_l, W_l]`.",
+    }
+    /// Compact aligned box regression branch with opt-in separate `iou_out` head.
+    ///
+    /// Tensor names: `conv0.*`, `conv1.*`, `out.{weight, bias}`, optional `iou_out.{weight, bias}`.
+    pub struct BoxBranchV2 {
+        pub conv0: WsQARepConv3x3 => "`WS-QARepConv3x3(C_L → c_box)`.",
+        pub conv1: WsQARepConv3x3 => "`WS-QARepConv3x3(c_box → c_box)`.",
+        pub out: Conv2d => "`Conv2d(c_box → 4·reg_max, 1×1)` with bias (strictly `64` channels for `reg_max = 16`).",
+        pub iou_out: Option<Conv2d> => "Opt-in separate localization-quality projection `Conv2d(c_box → 1, 1×1)` with bias.",
+    }
+    /// Depthwise-free dense classification branch (`[1×1 align] + WS-QARepConv3x3 + 1×1 out`).
+    ///
+    /// Tensor names: optional `align.*`, `conv0.*`, `out.{weight, bias}`.
+    pub struct ClsBranchV2 {
+        pub align: Option<ConvBnAct> => "Optional `Conv(C_L → c_cls, 1×1)` (omitted when `C_L == c_cls`, e.g. P3 on `folo2-n`).",
+        pub conv0: WsQARepConv3x3 => "Dense `WS-QARepConv3x3(c_cls → c_cls)`.",
+        pub out: Conv2d => "`Conv2d(c_cls → nc, 1×1)` with bias.",
+    }
+    /// Content-adaptive lateral competition gate for NMS-free `o2o` classification logits:
+    ///
+    /// ```text
+    /// g = sigmoid(Conv1x1(feat_cls, c_cls -> 1))
+    /// Z_o2o = Z - softplus(alpha_c) * g * (MaxPool3x3_s1(Z) - Z)
+    /// ```
+    ///
+    /// Local `3×3` maxima satisfy `MaxPool3x3(Z) - Z == 0`, preserving true peaks identically while
+    /// suppressing non-peak duplicates (`Z_o2o <= Z` everywhere).
+    pub struct PeakSuppress {
+        pub gate: Conv2d => "Spatial gate projection `Conv2d(c_cls → 1, 1×1)`.",
+        pub alpha_raw: Tensor => "Per-class unconstrained suppression strength `[nc]` (mapped through `softplus`).",
+        pub num_classes: usize => "Number of classes.",
+    }
+    /// One level of the one-to-one (`o2o`) classification branch with [`PeakSuppress`].
+    /// Box regression is shared with [`HeadLevelV2::box_branch`] (cutting `o2o` head VRAM).
+    pub struct O2oClsLevel {
+        pub cls_branch: ClsBranchV2 => "DW-free classification branch producing pre-suppression `o2o` logits and features.",
+        pub suppress: PeakSuppress => "Content-adaptive `3×3` peak competition gate.",
+    }
+    /// One level of [`super::LazyAlignHead`].
+    pub struct HeadLevelV2 {
+        pub box_branch: BoxBranchV2 => "Compact aligned box branch (`head.box.L.*`).",
+        pub cls_branch: ClsBranchV2 => "DW-free dense classification branch (`head.cls.L.*`).",
+        pub stride: u32 => "Spatial stride (`8`, `16`, or `32`).",
+    }
 }
 
 fn match_frozen_input_dtype(x: &Tensor, w_dtype: DType) -> Result<Tensor> {
@@ -83,24 +126,15 @@ fn rep_conv_frozen(rep: &WsQARepConv3x3, x: &Tensor) -> Result<Tensor> {
     conv2d_tensors_frozen(&w_f, Some(&shift), &p, x, rep.act)
 }
 
-/// Compact aligned box regression branch with opt-in separate `iou_out` head.
-///
-/// Tensor names: `conv0.*`, `conv1.*`, `out.{weight, bias}`, optional `iou_out.{weight, bias}`.
-pub struct BoxBranchV2 {
-    /// `WS-QARepConv3x3(C_L → c_box)`.
-    pub conv0: WsQARepConv3x3,
-    /// `WS-QARepConv3x3(c_box → c_box)`.
-    pub conv1: WsQARepConv3x3,
-    /// `Conv2d(c_box → 4·reg_max, 1×1)` with bias (strictly `64` channels for `reg_max = 16`).
-    pub out: Conv2d,
-    /// Opt-in separate localization-quality projection `Conv2d(c_box → 1, 1×1)` with bias.
-    pub iou_out: Option<Conv2d>,
-}
-
 impl BoxBranchV2 {
-    /// Build a v2 box branch for level input width `c_in`.
-    pub fn new(c_in: usize, c_box: usize, reg_max: usize, iou_head: bool, init_ctx: &mut Init) -> Self {
-        Self::build(c_in, c_box, reg_max, iou_head, &mut init_ctx.layers())
+    crate::short_fns! {
+        pub fn new(c_in: usize, c_box: usize, reg_max: usize, iou_head: bool, init_ctx: &mut Init) -> Self => Self::build(c_in, c_box, reg_max, iou_head, &mut init_ctx.layers()) => "Build a v2 box branch for level input width `c_in`.";
+        pub fn forward_box_iou(&self, x: &Tensor) -> Result<(Tensor, Option<Tensor>)> => { let (b, i, _, _) = self.forward_with_cross_and_box_feat(x)?; Ok((b, i)) } => "Forward returning `(box_logits [B, 4·reg_max, H, W], iou_logit Option<[B, 1, H, W]>)`.";
+        pub fn forward_box_iou_with_feat(&self, x: &Tensor) -> Result<(Tensor, Option<Tensor>, Tensor)> => { let (b, i, _, feat) = self.forward_with_cross_and_box_feat(x)?; Ok((b, i, feat)) } => "Forward returning `(box_logits [B, 4·reg_max, H, W], iou_logit Option<[B, 1, H, W]>, feat [B, c_box, H, W])` where `feat` is the post-`conv1` tensor consumed by [`super::super::fdr::LoopedFdrHead`].";
+        pub fn forward_with_cross_feat(&self, x: &Tensor) -> Result<(Tensor, Option<Tensor>, Tensor)> => { let (b, i, mid, _) = self.forward_with_cross_and_box_feat(x)?; Ok((b, i, mid)) } => "Forward returning `(box_logits [B, 4·reg_max, H, W], iou_logit Option<[B, 1, H, W]>, cross_feat [B, c_box, H, W])` where `cross_feat` is the post-`conv0` tensor shared across same-`c_box` scales for zero-adapter CrossKD.";
+        pub fn forward_tail_frozen(&self, mid: &Tensor) -> Result<Tensor> => conv2d_frozen(&self.out, &rep_conv_frozen(&self.conv1, mid)?, Activation::Identity) => "Run `conv1 -> out` on a post-`conv0` CrossKD feature map `[B, c_box, H, W]` with this branch's weights strictly frozen (detached, zero parameter gradients, no BN stat updates) while preserving autograd gradients back into `mid`.";
+        pub(crate) fn forward_box_only_with_feat(&self, x: &Tensor) -> Result<(Tensor, Tensor)> => { let feat = self.conv1.forward(&self.conv0.forward(x)?)?; Ok((self.out.forward(&feat)?, feat)) } => "Forward returning `(box_logits [B, 4·reg_max, H, W], feat [B, c_box, H, W])` without computing `iou_out`.";
+        pub fn forward_box_only(&self, x: &Tensor) -> Result<Tensor> => Ok(self.forward_box_only_with_feat(x)?.0) => "Forward returning only `box_logits [B, 4·reg_max, H, W]` without computing `iou_out`.";
     }
 
     fn build(c_in: usize, c_box: usize, reg_max: usize, iou_head: bool, init_ctx: &mut LayerInit) -> Self {
@@ -109,26 +143,6 @@ impl BoxBranchV2 {
         let out = init_ctx.conv2d(Conv2dConfig::new(c_box, 4 * reg_max, 1));
         let iou_out = iou_head.then(|| init_ctx.conv2d(Conv2dConfig::new(c_box, 1, 1)));
         BoxBranchV2 { conv0, conv1, out, iou_out }
-    }
-
-    /// Forward returning `(box_logits [B, 4·reg_max, H, W], iou_logit Option<[B, 1, H, W]>)`.
-    pub fn forward_box_iou(&self, x: &Tensor) -> Result<(Tensor, Option<Tensor>)> {
-        let (box_raw, iou_raw, _) = self.forward_box_iou_with_feat(x)?;
-        Ok((box_raw, iou_raw))
-    }
-
-    /// Forward returning `(box_logits [B, 4·reg_max, H, W], iou_logit Option<[B, 1, H, W]>, feat [B, c_box, H, W])`
-    /// where `feat` is the post-`conv1` tensor consumed by [`super::super::fdr::LoopedFdrHead`].
-    pub fn forward_box_iou_with_feat(&self, x: &Tensor) -> Result<(Tensor, Option<Tensor>, Tensor)> {
-        let (box_raw, iou_raw, _, feat) = self.forward_with_cross_and_box_feat(x)?;
-        Ok((box_raw, iou_raw, feat))
-    }
-
-    /// Forward returning `(box_logits [B, 4·reg_max, H, W], iou_logit Option<[B, 1, H, W]>, cross_feat [B, c_box, H, W])`
-    /// where `cross_feat` is the post-`conv0` tensor shared across same-`c_box` scales for zero-adapter CrossKD.
-    pub fn forward_with_cross_feat(&self, x: &Tensor) -> Result<(Tensor, Option<Tensor>, Tensor)> {
-        let (box_raw, iou_raw, mid, _) = self.forward_with_cross_and_box_feat(x)?;
-        Ok((box_raw, iou_raw, mid))
     }
 
     /// Forward returning `(box_logits, iou_logit, cross_feat (post-conv0), box_feat (post-conv1))`.
@@ -142,24 +156,6 @@ impl BoxBranchV2 {
         let iou_raw = self.iou_out.as_ref().map(|m| m.forward(&feat)).transpose()?;
         Ok((box_raw, iou_raw, mid, feat))
     }
-
-    /// Run `conv1 -> out` on a post-`conv0` CrossKD feature map `[B, c_box, H, W]` with this branch's
-    /// weights strictly frozen (detached, zero parameter gradients, no BN stat updates) while preserving
-    /// autograd gradients back into `mid`.
-    pub fn forward_tail_frozen(&self, mid: &Tensor) -> Result<Tensor> {
-        conv2d_frozen(&self.out, &rep_conv_frozen(&self.conv1, mid)?, Activation::Identity)
-    }
-
-    /// Forward returning `(box_logits [B, 4·reg_max, H, W], feat [B, c_box, H, W])` without computing `iou_out`.
-    pub(crate) fn forward_box_only_with_feat(&self, x: &Tensor) -> Result<(Tensor, Tensor)> {
-        let feat = self.conv1.forward(&self.conv0.forward(x)?)?;
-        Ok((self.out.forward(&feat)?, feat))
-    }
-
-    /// Forward returning only `box_logits [B, 4·reg_max, H, W]` without computing `iou_out`.
-    pub fn forward_box_only(&self, x: &Tensor) -> Result<Tensor> {
-        Ok(self.forward_box_only_with_feat(x)?.0)
-    }
 }
 
 impl_module_children!(BoxBranchV2 => conv0, conv1, out, (opt "iou_out": iou_out));
@@ -171,22 +167,12 @@ impl Forward for BoxBranchV2 {
     }
 }
 
-/// Depthwise-free dense classification branch (`[1×1 align] + WS-QARepConv3x3 + 1×1 out`).
-///
-/// Tensor names: optional `align.*`, `conv0.*`, `out.{weight, bias}`.
-pub struct ClsBranchV2 {
-    /// Optional `Conv(C_L → c_cls, 1×1)` (omitted when `C_L == c_cls`, e.g. P3 on `folo2-n`).
-    pub align: Option<ConvBnAct>,
-    /// Dense `WS-QARepConv3x3(c_cls → c_cls)`.
-    pub conv0: WsQARepConv3x3,
-    /// `Conv2d(c_cls → nc, 1×1)` with bias.
-    pub out: Conv2d,
-}
-
 impl ClsBranchV2 {
-    /// Build a DW-free v2 classification branch for level input width `c_in`.
-    pub fn new(c_in: usize, c_cls: usize, num_classes: usize, init_ctx: &mut Init) -> Self {
-        Self::build(c_in, c_cls, num_classes, &mut init_ctx.layers())
+    crate::short_fns! {
+        pub fn new(c_in: usize, c_cls: usize, num_classes: usize, init_ctx: &mut Init) -> Self => Self::build(c_in, c_cls, num_classes, &mut init_ctx.layers()) => "Build a DW-free v2 classification branch for level input width `c_in`.";
+        pub fn forward_with_feat(&self, x: &Tensor) -> Result<(Tensor, Tensor)> => { let (l, _, f) = self.forward_with_cross_and_cls_feat(x)?; Ok((l, f)) } => "Forward returning `(cls_logits [B, nc, H, W], pre_out_feat [B, c_cls, H, W])`.";
+        pub fn forward_with_cross_feat(&self, x: &Tensor) -> Result<(Tensor, Tensor)> => { let (l, a, _) = self.forward_with_cross_and_cls_feat(x)?; Ok((l, a)) } => "Forward returning `(cls_logits [B, nc, H, W], cross_feat [B, c_cls, H, W])` where `cross_feat` is the post-`align` tensor (or `x` directly when `align` is `None`) for zero-adapter CrossKD.";
+        pub fn forward_tail_frozen(&self, aligned: &Tensor) -> Result<Tensor> => conv2d_frozen(&self.out, &rep_conv_frozen(&self.conv0, aligned)?, Activation::Identity) => "Run `conv0 -> out` on a post-`align` CrossKD feature map `[B, c_cls, H, W]` with this branch's weights strictly frozen (detached, zero parameter gradients, no BN stat updates) while preserving autograd gradients back into `aligned`.";
     }
 
     fn build(c_in: usize, c_cls: usize, num_classes: usize, init_ctx: &mut LayerInit) -> Self {
@@ -194,12 +180,6 @@ impl ClsBranchV2 {
         let conv0 = WsQARepConv3x3::build(c_cls, c_cls, init_ctx);
         let out = init_ctx.conv2d(Conv2dConfig::new(c_cls, num_classes, 1));
         ClsBranchV2 { align, conv0, out }
-    }
-
-    /// Forward returning `(cls_logits [B, nc, H, W], pre_out_feat [B, c_cls, H, W])`.
-    pub fn forward_with_feat(&self, x: &Tensor) -> Result<(Tensor, Tensor)> {
-        let (logits, _, feat) = self.forward_with_cross_and_cls_feat(x)?;
-        Ok((logits, feat))
     }
 
     /// Forward returning `(cls_logits [B, nc, H, W], cross_feat [B, c_cls, H, W], feat_cls [B, c_cls, H, W])`,
@@ -212,20 +192,6 @@ impl ClsBranchV2 {
         let feat = self.conv0.forward(&aligned)?;
         Ok((self.out.forward(&feat)?, aligned, feat))
     }
-
-    /// Forward returning `(cls_logits [B, nc, H, W], cross_feat [B, c_cls, H, W])` where `cross_feat` is
-    /// the post-`align` tensor (or `x` directly when `align` is `None`) for zero-adapter CrossKD.
-    pub fn forward_with_cross_feat(&self, x: &Tensor) -> Result<(Tensor, Tensor)> {
-        let (logits, aligned, _) = self.forward_with_cross_and_cls_feat(x)?;
-        Ok((logits, aligned))
-    }
-
-    /// Run `conv0 -> out` on a post-`align` CrossKD feature map `[B, c_cls, H, W]` with this branch's
-    /// weights strictly frozen (detached, zero parameter gradients, no BN stat updates) while preserving
-    /// autograd gradients back into `aligned`.
-    pub fn forward_tail_frozen(&self, aligned: &Tensor) -> Result<Tensor> {
-        conv2d_frozen(&self.out, &rep_conv_frozen(&self.conv0, aligned)?, Activation::Identity)
-    }
 }
 
 impl_module_children!(ClsBranchV2 => (opt "align": align), conv0, out);
@@ -235,24 +201,6 @@ impl Forward for ClsBranchV2 {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         Ok(self.forward_with_feat(x)?.0)
     }
-}
-
-/// Content-adaptive lateral competition gate for NMS-free `o2o` classification logits:
-///
-/// ```text
-/// g = sigmoid(Conv1x1(feat_cls, c_cls -> 1))
-/// Z_o2o = Z - softplus(alpha_c) * g * (MaxPool3x3_s1(Z) - Z)
-/// ```
-///
-/// Local `3×3` maxima satisfy `MaxPool3x3(Z) - Z == 0`, preserving true peaks identically while
-/// suppressing non-peak duplicates (`Z_o2o <= Z` everywhere).
-pub struct PeakSuppress {
-    /// Spatial gate projection `Conv2d(c_cls → 1, 1×1)`.
-    pub gate: Conv2d,
-    /// Per-class unconstrained suppression strength `[nc]` (mapped through `softplus`).
-    pub alpha_raw: Tensor,
-    /// Number of classes.
-    pub num_classes: usize,
 }
 
 impl PeakSuppress {
@@ -290,46 +238,16 @@ impl Module for PeakSuppress {
     }
 }
 
-/// One level of the one-to-one (`o2o`) classification branch with [`PeakSuppress`].
-/// Box regression is shared with [`HeadLevelV2::box_branch`] (cutting `o2o` head VRAM).
-pub struct O2oClsLevel {
-    /// DW-free classification branch producing pre-suppression `o2o` logits and features.
-    pub cls_branch: ClsBranchV2,
-    /// Content-adaptive `3×3` peak competition gate.
-    pub suppress: PeakSuppress,
-}
-
 impl O2oClsLevel {
-    pub(super) fn new(c_in: usize, c_cls: usize, num_classes: usize, init_ctx: &mut LayerInit) -> Self {
-        O2oClsLevel {
-            cls_branch: ClsBranchV2::build(c_in, c_cls, num_classes, init_ctx),
-            suppress: PeakSuppress::build(c_cls, num_classes, init_ctx),
-        }
-    }
-
-    pub(in crate::model::v2) fn forward_o2o_cls_with_feat(&self, x: &Tensor) -> Result<(Tensor, Tensor)> {
-        let (logits, feat) = self.cls_branch.forward_with_feat(x)?;
-        let suppressed = self.suppress.apply(&logits, &feat)?;
-        Ok((suppressed, feat))
-    }
-
-    pub(super) fn forward_o2o_cls(&self, x: &Tensor) -> Result<Tensor> {
-        Ok(self.forward_o2o_cls_with_feat(x)?.0)
+    crate::short_fns! {
+        pub(super) fn new(c_in: usize, c_cls: usize, num_classes: usize, init_ctx: &mut LayerInit) -> Self => O2oClsLevel { cls_branch: ClsBranchV2::build(c_in, c_cls, num_classes, init_ctx), suppress: PeakSuppress::build(c_cls, num_classes, init_ctx) } => "Builds an `o2o` classification level with peak suppression.";
+        pub(in crate::model::v2) fn forward_o2o_cls_with_feat(&self, x: &Tensor) -> Result<(Tensor, Tensor)> => { let (logits, feat) = self.cls_branch.forward_with_feat(x)?; Ok((self.suppress.apply(&logits, &feat)?, feat)) } => "Runs the `o2o` classification branch and returns `(suppressed_logits, feat)`.";
+        pub(super) fn forward_o2o_cls(&self, x: &Tensor) -> Result<Tensor> => Ok(self.forward_o2o_cls_with_feat(x)?.0) => "Runs the `o2o` classification branch and returns suppressed logits.";
     }
 }
 
 impl_module_children!(O2oClsLevel => ("cls": cls_branch), suppress);
 impl_fuse!(O2oClsLevel => cls_branch);
-
-/// One level of [`super::LazyAlignHead`].
-pub struct HeadLevelV2 {
-    /// Compact aligned box branch (`head.box.L.*`).
-    pub box_branch: BoxBranchV2,
-    /// DW-free dense classification branch (`head.cls.L.*`).
-    pub cls_branch: ClsBranchV2,
-    /// Spatial stride (`8`, `16`, or `32`).
-    pub stride: u32,
-}
 
 impl_fuse!(HeadLevelV2 => box_branch, cls_branch);
 

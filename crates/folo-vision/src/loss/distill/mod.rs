@@ -42,118 +42,69 @@ fn is_unscaled(v: &f32) -> bool {
     *v == 1.0
 }
 
-/// Schedule for reducing the distillation gains to [`DistillConfig::close_scale`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DistillAnneal {
-    /// Keep full gains until the first closed-mosaic epoch.
-    #[default]
-    None,
-    /// Follow a half cosine from epoch zero to mosaic closure or the final epoch.
-    Cosine,
-    /// Interpolate linearly over the same interval.
-    Linear,
+pub_enums! {
+    /// Schedule for reducing the distillation gains to [`DistillConfig::close_scale`].
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    pub enum DistillAnneal {
+        #[default] None => "Keep full gains until the first closed-mosaic epoch.",
+        Cosine => "Follow a half cosine from epoch zero to mosaic closure or the final epoch.",
+        Linear => "Interpolate linearly over the same interval.",
+    }
 }
 
 impl DistillAnneal {
-    fn is_none(&self) -> bool {
-        *self == Self::None
+    short_fns!(fn is_none(&self) -> bool => *self == Self::None;);
+}
+
+pub_structs! {
+    /// `TrainConfig.distill` (docs/MODEL.md §8.9): teacher path/name and distillation loss settings.
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct DistillConfig {
+        pub teacher: String => "Teacher `.folo` weights file or published name.",
+        @opt pub teacher_weights: Option<Vec<f32>> => "Opt-in per-teacher weights for multi-teacher ensembles (`None` = equal `1/M` weights; omitted from serialized JSON when `None`; must be finite, strictly positive, and match the resolved teacher count; docs/MODEL.md §8.9).",
+        pub cls_gain: f32 => "`lambda_c`, weight of the class term `L_kc`.",
+        pub dfl_gain: f32 => "`lambda_d`, weight of the DFL term `L_kd`.",
+        pub temperature: f32 => "`T`, temperature of the DFL softmaxes (`> 0`).",
+        #[serde(skip_serializing_if = "crate::is_zero_f32")] pub bckd_gamma: f32 => "BCKD focal disagreement exponent `γ` (`0.0` = legacy dense Bernoulli KL).",
+        #[serde(skip_serializing_if = "is_unscaled")] pub background_cls_scale: f32 => "Fraction of classification KD retained on TAL-unassigned anchors (0 through 1).",
+        #[serde(skip_serializing_if = "std::ops::Not::not")] pub gt_verify: bool => "GT-Verified DFL KD (`false` = legacy `max_c p_T` weighting).",
+        #[serde(skip_serializing_if = "crate::is_zero_f32")] pub cross_kd_gain: f32 => "Box + Cls CrossKD gain multiplier (`0.0` = disabled; requires a `folo2-*` teacher with a `folo-*` or `folo2-*` student; zero-adapter when head widths match, training-only `1×1` adapters otherwise; docs/MODEL.md §8.9, §11.1).",
+        #[serde(skip_serializing_if = "crate::is_zero_f32")] pub cwd_gain: f32 => "Channel-Wise Knowledge Distillation (CWD, Shu et al. ICCV 2021) gain on `[P3, P4, P5]` neck features (`0.0` = disabled; docs/MODEL.md §8.9).",
+        #[serde(skip_serializing_if = "is_default_cwd_temperature")] pub cwd_temperature: f32 => "Spatial softmax temperature `T` (`0.05..=100.0`, default `4.0`) for [`cwd_loss`].",
+        #[serde(skip_serializing_if = "Option::is_none")] pub vfm_dir: Option<String> => "Optional `.fvfm` Vision Foundation Model dense feature bank directory (or comma-separated list of directories sharing `(grid_h, grid_w, channels)`). May be used standalone without `teacher` or combined with a detector teacher.",
+        #[serde(skip_serializing_if = "crate::is_zero_f32")] pub vfm_gain: f32 => "Precomputed VFM P5 (stride-32) cosine feature distillation gain (`0.0` = disabled; `0.0..=MAX_GAIN`).",
+        #[serde(default, skip_serializing_if = "crate::is_zero_f32")] pub vfm_p4_gain: f32 => "Opt-in precomputed VFM P4 (stride-16) cosine feature distillation gain (`0.0` = disabled; `0.0..=MAX_GAIN`).",
+        #[serde(default, skip_serializing_if = "crate::is_zero_f32")] pub vfm_p3_gain: f32 => "Stride-8 P3 cosine feature gain, zero disables the P3 warp and adapter.",
+        #[serde(default, skip_serializing_if = "crate::is_zero_f32")] pub vfm_rel_gain: f32 => "Patch cosine affinity gain on unprojected P5 features, zero disables relation distillation.",
+        #[serde(default, skip_serializing_if = "crate::is_zero_f32")] pub iou_gain: f32 => "Opt-in localization-quality IoU-head distillation gain (`0.0` = disabled; requires a FOLO v2 student with `iou_head = true` and at least one teacher with `iou_head = true`; docs/MODEL.md §8.9).",
+        #[serde(skip_serializing_if = "is_unscaled")] pub close_scale: f32 => "Fraction of detector and VFM distillation to retain after mosaic closes (0 through 1). The default keeps all terms unchanged. Zero skips the teacher and adapter forwards.",
+        #[serde(skip_serializing_if = "DistillAnneal::is_none")] pub anneal: DistillAnneal => "How to approach [`Self::close_scale`] (default is a step at mosaic closure).",
     }
 }
 
-/// `TrainConfig.distill` (docs/MODEL.md §8.9): teacher path/name and distillation loss settings.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct DistillConfig {
-    /// Teacher `.folo` weights file or published name.
-    pub teacher: String,
-    /// Opt-in per-teacher weights for multi-teacher ensembles (`None` = equal `1/M` weights; omitted from
-    /// serialized JSON when `None`; must be finite, strictly positive, and match the resolved teacher count;
-    /// docs/MODEL.md §8.9).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub teacher_weights: Option<Vec<f32>>,
-    /// `lambda_c`, weight of the class term `L_kc`.
-    pub cls_gain: f32,
-    /// `lambda_d`, weight of the DFL term `L_kd`.
-    pub dfl_gain: f32,
-    /// `T`, temperature of the DFL softmaxes (`> 0`).
-    pub temperature: f32,
-    /// BCKD focal disagreement exponent `γ` (`0.0` = legacy dense Bernoulli KL).
-    #[serde(skip_serializing_if = "crate::is_zero_f32")]
-    pub bckd_gamma: f32,
-    /// Fraction of classification KD retained on TAL-unassigned anchors (0 through 1).
-    #[serde(skip_serializing_if = "is_unscaled")]
-    pub background_cls_scale: f32,
-    /// GT-Verified DFL KD (`false` = legacy `max_c p_T` weighting).
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub gt_verify: bool,
-    /// Box + Cls CrossKD gain multiplier (`0.0` = disabled; requires a `folo2-*` teacher with a `folo-*` or
-    /// `folo2-*` student; zero-adapter when head widths match, training-only `1×1` adapters otherwise;
-    /// docs/MODEL.md §8.9, §11.1).
-    #[serde(skip_serializing_if = "crate::is_zero_f32")]
-    pub cross_kd_gain: f32,
-    /// Channel-Wise Knowledge Distillation (CWD, Shu et al. ICCV 2021) gain on `[P3, P4, P5]` neck
-    /// features (`0.0` = disabled; docs/MODEL.md §8.9).
-    #[serde(skip_serializing_if = "crate::is_zero_f32")]
-    pub cwd_gain: f32,
-    /// Spatial softmax temperature `T` (`0.05..=100.0`, default `4.0`) for [`cwd_loss`].
-    #[serde(skip_serializing_if = "is_default_cwd_temperature")]
-    pub cwd_temperature: f32,
-    /// Optional `.fvfm` Vision Foundation Model dense feature bank directory (or comma-separated list of
-    /// directories sharing `(grid_h, grid_w, channels)`). May be used standalone without `teacher` or combined
-    /// with a detector teacher.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub vfm_dir: Option<String>,
-    /// Precomputed VFM P5 (stride-32) cosine feature distillation gain (`0.0` = disabled; `0.0..=MAX_GAIN`).
-    #[serde(skip_serializing_if = "crate::is_zero_f32")]
-    pub vfm_gain: f32,
-    /// Opt-in precomputed VFM P4 (stride-16) cosine feature distillation gain (`0.0` = disabled; `0.0..=MAX_GAIN`).
-    #[serde(default, skip_serializing_if = "crate::is_zero_f32")]
-    pub vfm_p4_gain: f32,
-    /// Stride-8 P3 cosine feature gain, zero disables the P3 warp and adapter.
-    #[serde(default, skip_serializing_if = "crate::is_zero_f32")]
-    pub vfm_p3_gain: f32,
-    /// Patch cosine affinity gain on unprojected P5 features, zero disables relation distillation.
-    #[serde(default, skip_serializing_if = "crate::is_zero_f32")]
-    pub vfm_rel_gain: f32,
-    /// Opt-in localization-quality IoU-head distillation gain (`0.0` = disabled; requires a FOLO v2
-    /// student with `iou_head = true` and at least one teacher with `iou_head = true`; docs/MODEL.md §8.9).
-    #[serde(default, skip_serializing_if = "crate::is_zero_f32")]
-    pub iou_gain: f32,
-    /// Fraction of detector and VFM distillation to retain after mosaic closes (0 through 1).
-    /// The default keeps all terms unchanged. Zero skips the teacher and adapter forwards.
-    #[serde(skip_serializing_if = "is_unscaled")]
-    pub close_scale: f32,
-    /// How to approach [`Self::close_scale`] (default is a step at mosaic closure).
-    #[serde(skip_serializing_if = "DistillAnneal::is_none")]
-    pub anneal: DistillAnneal,
-}
-
-impl Default for DistillConfig {
-    fn default() -> Self {
-        Self {
-            teacher: String::new(),
-            teacher_weights: None,
-            cls_gain: 0.5,
-            dfl_gain: 1.5,
-            temperature: 4.0,
-            bckd_gamma: 0.0,
-            background_cls_scale: 1.0,
-            gt_verify: false,
-            cross_kd_gain: 0.0,
-            cwd_gain: 0.0,
-            cwd_temperature: DEFAULT_CWD_TEMPERATURE,
-            vfm_dir: None,
-            vfm_gain: 0.0,
-            vfm_p4_gain: 0.0,
-            vfm_p3_gain: 0.0,
-            vfm_rel_gain: 0.0,
-            iou_gain: 0.0,
-            close_scale: 1.0,
-            anneal: DistillAnneal::None,
-        }
-    }
-}
+impl_default!(DistillConfig {
+    teacher: String::new(),
+    teacher_weights: None,
+    cls_gain: 0.5,
+    dfl_gain: 1.5,
+    temperature: 4.0,
+    bckd_gamma: 0.0,
+    background_cls_scale: 1.0,
+    gt_verify: false,
+    cross_kd_gain: 0.0,
+    cwd_gain: 0.0,
+    cwd_temperature: DEFAULT_CWD_TEMPERATURE,
+    vfm_dir: None,
+    vfm_gain: 0.0,
+    vfm_p4_gain: 0.0,
+    vfm_p3_gain: 0.0,
+    vfm_rel_gain: 0.0,
+    iou_gain: 0.0,
+    close_scale: 1.0,
+    anneal: DistillAnneal::None,
+});
 
 /// Largest `cls_gain` and `dfl_gain` [`DistillConfig::validate`] accepts.
 pub const MAX_GAIN: f32 = 1e6;
@@ -182,62 +133,21 @@ impl DistillConfig {
         d
     }
 
-    /// Default distillation settings for `teacher`.
-    pub fn new(teacher: impl Into<String>) -> Self {
-        Self { teacher: teacher.into(), ..Self::default() }
-    }
-    /// Standalone VFM P5 dense feature distillation settings (no detector teacher).
-    pub fn new_vfm(vfm_dir: impl Into<String>, vfm_gain: f32) -> Self {
-        Self { vfm_dir: Some(vfm_dir.into()), vfm_gain, ..Self::default() }
-    }
-    /// Standalone dual-scale P5 + P4 (or P4-only) VFM dense feature distillation settings (no detector teacher).
-    pub fn new_vfm_dual(vfm_dir: impl Into<String>, vfm_gain: f32, vfm_p4_gain: f32) -> Self {
-        Self { vfm_dir: Some(vfm_dir.into()), vfm_gain, vfm_p4_gain, ..Self::default() }
-    }
-    /// Whether a frozen detector teacher (or multi-teacher ensemble) is configured.
-    pub fn has_teacher(&self) -> bool {
-        !self.teacher.trim().is_empty()
-    }
-    /// Whether a non-empty VFM `.fvfm` bank directory spec is configured.
-    pub fn has_vfm_dir(&self) -> bool {
-        self.vfm_dir.as_deref().is_some_and(|s| !s.trim().is_empty())
-    }
-    /// Whether precomputed VFM P5 (stride-32) dense feature distillation is active.
-    pub fn has_vfm_p5(&self) -> bool {
-        self.vfm_gain > 0.0 && self.has_vfm_dir()
-    }
-    /// Whether precomputed VFM P4 (stride-16) dense feature distillation is active.
-    pub fn has_vfm_p4(&self) -> bool {
-        self.vfm_p4_gain > 0.0 && self.has_vfm_dir()
-    }
-    /// Whether stride-8 P3 cosine distillation is active.
-    pub fn has_vfm_p3(&self) -> bool {
-        self.vfm_p3_gain > 0.0 && self.has_vfm_dir()
-    }
-    /// Whether patch affinity distillation on raw P5 features is active.
-    pub fn has_vfm_rel(&self) -> bool {
-        self.vfm_rel_gain > 0.0 && self.has_vfm_dir()
-    }
-    pub(crate) fn vfm_gains(&self) -> [(&'static str, f32); 4] {
-        [
-            ("vfm_gain", self.vfm_gain),
-            ("vfm_p4_gain", self.vfm_p4_gain),
-            ("vfm_p3_gain", self.vfm_p3_gain),
-            ("vfm_rel_gain", self.vfm_rel_gain),
-        ]
-    }
-    /// Whether any VFM term is active.
-    pub fn has_vfm(&self) -> bool {
-        self.has_vfm_dir() && self.vfm_gains().iter().any(|&(_, g)| g > 0.0)
-    }
-    /// Whether at least one distillation term (detector teacher or VFM) is active.
-    pub fn has_any_active_term(&self) -> bool {
-        self.has_teacher() || self.has_vfm()
-    }
-    /// Whether the teacher loss needs the student's one-to-many assignment.
-    pub(crate) fn needs_assignment(&self) -> bool {
-        self.bckd_gamma > 0.0 || self.gt_verify || self.background_cls_scale != 1.0
-    }
+    short_fns!(
+        pub fn new(teacher: impl Into<String>) -> Self => Self { teacher: teacher.into(), ..Self::default() } => "Default distillation settings for `teacher`.";
+        pub fn new_vfm(vfm_dir: impl Into<String>, vfm_gain: f32) -> Self => Self { vfm_dir: Some(vfm_dir.into()), vfm_gain, ..Self::default() } => "Standalone VFM P5 dense feature distillation settings (no detector teacher).";
+        pub fn new_vfm_dual(vfm_dir: impl Into<String>, vfm_gain: f32, vfm_p4_gain: f32) -> Self => Self { vfm_dir: Some(vfm_dir.into()), vfm_gain, vfm_p4_gain, ..Self::default() } => "Standalone dual-scale P5 + P4 (or P4-only) VFM dense feature distillation settings (no detector teacher).";
+        pub fn has_teacher(&self) -> bool => !self.teacher.trim().is_empty() => "Whether a frozen detector teacher (or multi-teacher ensemble) is configured.";
+        pub fn has_vfm_dir(&self) -> bool => self.vfm_dir.as_deref().is_some_and(|s| !s.trim().is_empty()) => "Whether a non-empty VFM `.fvfm` bank directory spec is configured.";
+        pub fn has_vfm_p5(&self) -> bool => self.vfm_gain > 0.0 && self.has_vfm_dir() => "Whether precomputed VFM P5 (stride-32) dense feature distillation is active.";
+        pub fn has_vfm_p4(&self) -> bool => self.vfm_p4_gain > 0.0 && self.has_vfm_dir() => "Whether precomputed VFM P4 (stride-16) dense feature distillation is active.";
+        pub fn has_vfm_p3(&self) -> bool => self.vfm_p3_gain > 0.0 && self.has_vfm_dir() => "Whether stride-8 P3 cosine distillation is active.";
+        pub fn has_vfm_rel(&self) -> bool => self.vfm_rel_gain > 0.0 && self.has_vfm_dir() => "Whether patch affinity distillation on raw P5 features is active.";
+        pub(crate) fn vfm_gains(&self) -> [(&'static str, f32); 4] => [("vfm_gain", self.vfm_gain), ("vfm_p4_gain", self.vfm_p4_gain), ("vfm_p3_gain", self.vfm_p3_gain), ("vfm_rel_gain", self.vfm_rel_gain)] => "Named VFM distillation gain terms.";
+        pub fn has_vfm(&self) -> bool => self.has_vfm_dir() && self.vfm_gains().iter().any(|&(_, g)| g > 0.0) => "Whether any VFM term is active.";
+        pub fn has_any_active_term(&self) -> bool => self.has_teacher() || self.has_vfm() => "Whether at least one distillation term (detector teacher or VFM) is active.";
+        pub(crate) fn needs_assignment(&self) -> bool => self.bckd_gamma > 0.0 || self.gt_verify || self.background_cls_scale != 1.0 => "Whether the teacher loss needs the student's one-to-many assignment.";
+    );
 
     /// Validate distillation settings.
     pub fn validate(&self) -> std::result::Result<(), String> {
@@ -347,13 +257,23 @@ fn normalize_weights(ws: &[f32]) -> std::result::Result<Vec<f32>, String> {
     Ok(out)
 }
 
-/// Teacher probabilities of one forward (built under `no_grad`, `F32`).
-#[derive(Clone, Debug)]
-pub struct TeacherView {
-    /// `sigmoid(cls_raw_T)`, `[B, nc, A]`.
-    pub cls_prob: Tensor,
-    /// `softmax(box_raw_T / T)`, `[B, 4, reg_max, A]`.
-    pub box_prob: Tensor,
+pub_structs! {
+    /// Teacher probabilities of one forward (built under `no_grad`, `F32`).
+    #[derive(Clone, Debug)]
+    pub struct TeacherView {
+        pub cls_prob: Tensor => "`sigmoid(cls_raw_T)`, `[B, nc, A]`.",
+        pub box_prob: Tensor => "`softmax(box_raw_T / T)`, `[B, 4, reg_max, A]`.",
+    }
+
+    /// Constants of [`distill_loss`] for one batch, built from a [`TeacherView`].
+    #[derive(Clone, Debug)]
+    pub struct DistillTargets {
+        pub cls_prob: Tensor => "`p~`, `[B, nc, A]`.",
+        pub cls_entropy: Tensor => "Per-element Bernoulli entropy `H(p~)`, `[B, nc, A]`.",
+        pub box_log_prob: Tensor => "`ln s~`, `[B, 4, reg_max, A]`.",
+        pub box_weight: Tensor => "`q_a · s~`, `[B, 4, reg_max, A]`.",
+        pub box_prob: Tensor => "Unweighted `s~`, `[B, 4, reg_max, A]`.",
+    }
 }
 
 impl TeacherView {
@@ -370,21 +290,6 @@ impl TeacherView {
         let z = if temperature == 1.0 { z } else { z.div_scalar(temperature)? };
         Ok(Self { cls_prob: cls_raw.to_dtype(DType::F32)?.sigmoid()?, box_prob: z.softmax(2)? })
     }
-}
-
-/// Constants of [`distill_loss`] for one batch, built from a [`TeacherView`].
-#[derive(Clone, Debug)]
-pub struct DistillTargets {
-    /// `p~`, `[B, nc, A]`.
-    pub cls_prob: Tensor,
-    /// Per-element Bernoulli entropy `H(p~)`, `[B, nc, A]`.
-    pub cls_entropy: Tensor,
-    /// `ln s~`, `[B, 4, reg_max, A]`.
-    pub box_log_prob: Tensor,
-    /// `q_a · s~`, `[B, 4, reg_max, A]`.
-    pub box_weight: Tensor,
-    /// Unweighted `s~`, `[B, 4, reg_max, A]`.
-    pub box_prob: Tensor,
 }
 
 /// Reject tensors outside the two supported floating-point dtypes.

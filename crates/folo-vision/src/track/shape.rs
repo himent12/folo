@@ -62,63 +62,21 @@ impl Shape for Xyxy {
     /// Whether boxes must share some area.
     type Gate = bool;
 
-    #[inline]
-    fn gate(least: f32) -> bool {
-        // Zero is a valid, inclusive threshold, even for touching or disjoint boxes.
-        least > 0.0
-    }
-
-    #[inline]
-    fn overlap(&self, other: &Self, must_share: bool) -> Option<f32> {
-        if must_share && disjoint(self, other) { None } else { Some(box_iou(self, other, IouKind::Iou)) }
-    }
-
-    fn is_usable(&self) -> bool {
-        self.is_finite() && self.x2 > self.x1 && self.y2 > self.y1
-    }
-
-    fn is_in_range(&self) -> bool {
-        self.to_array().iter().all(|v| v.abs() < 1e9)
-    }
-
-    fn order(&self, other: &Self) -> Ordering {
-        let (a, b) = (self.to_array(), other.to_array());
-        a.iter().zip(&b).map(|(a, b)| a.total_cmp(b)).find(|o| o.is_ne()).unwrap_or(Ordering::Equal)
-    }
-
-    fn center(&self) -> (f64, f64) {
-        let (x, y) = Xyxy::center(self);
-        (x as f64, y as f64)
-    }
-
-    fn angle(&self) -> f64 {
-        0.0
-    }
-
-    fn bounds(&self) -> Xyxy {
-        *self
-    }
-
-    fn warp(&self, warp: &AffineWarp) -> Self {
-        warp.apply_box(self)
-    }
-
-    fn described_like(&self, _track: &Self) -> Self {
-        *self
-    }
-
-    fn between(&self, to: &Self, part: f32) -> Self {
-        let (from, to) = (self.to_array(), to.to_array());
-        Xyxy::from_array(std::array::from_fn(|k| from[k] + part * (to[k] - from[k])))
-    }
-
-    fn describe(&self, frame: Pixels<'_>, out: &mut [f32]) -> bool {
-        describe_into(frame, self, out)
-    }
-
-    fn public(&self) -> Xyxy {
-        *self
-    }
+    crate::short_fns!(
+        #[inline] fn gate(least: f32) -> bool => least > 0.0;
+        #[inline] fn overlap(&self, other: &Self, must_share: bool) -> Option<f32> => if must_share && disjoint(self, other) { None } else { Some(box_iou(self, other, IouKind::Iou)) };
+        fn is_usable(&self) -> bool => self.is_finite() && self.x2 > self.x1 && self.y2 > self.y1;
+        fn is_in_range(&self) -> bool => self.to_array().iter().all(|v| v.abs() < 1e9);
+        fn order(&self, other: &Self) -> Ordering => { let (a, b) = (self.to_array(), other.to_array()); a.iter().zip(&b).map(|(a, b)| a.total_cmp(b)).find(|o| o.is_ne()).unwrap_or(Ordering::Equal) };
+        fn center(&self) -> (f64, f64) => { let (x, y) = Xyxy::center(self); (x as f64, y as f64) };
+        fn angle(&self) -> f64 => 0.0;
+        fn bounds(&self) -> Xyxy => *self;
+        fn warp(&self, warp: &AffineWarp) -> Self => warp.apply_box(self);
+        fn described_like(&self, _track: &Self) -> Self => *self;
+        fn between(&self, to: &Self, part: f32) -> Self => { let (from, to) = (self.to_array(), to.to_array()); Xyxy::from_array(std::array::from_fn(|k| from[k] + part * (to[k] - from[k]))) };
+        fn describe(&self, frame: Pixels<'_>, out: &mut [f32]) -> bool => describe_into(frame, self, out);
+        fn public(&self) -> Xyxy => *self;
+    );
 }
 
 /// A detection on its way through a tracker.

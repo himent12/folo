@@ -69,33 +69,26 @@ pub fn dfl_ceiling_iou(gt: &Xyxy, anchor_pt: [f32; 2], stride: f32, reg_max: usi
     best_iou
 }
 
-/// Settings for [`AssignDiagAccumulator`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct AssignDiagConfig {
-    /// Task-aligned assigner settings to diagnose.
-    pub tal: TalConfig,
-    /// DFL bin count per side (`>= 2`, default `16`).
-    pub reg_max: usize,
-    /// IoU-quality score fusion exponent `alpha in [0, 1]` used for pre-NMS fused score diagnostics.
-    pub iou_alpha: f32,
-    /// Operating confidence threshold for pre-NMS pass-rate diagnostics (default `0.25`).
-    pub conf_thresh: f32,
-    /// Three ascending GT `sqrt(w * h)` pixel thresholds for scale-bucketed assignment diagnostics.
-    pub size_edges_px: [f32; 3],
-}
-
-impl Default for AssignDiagConfig {
-    fn default() -> Self {
-        Self {
-            tal: TalConfig::default(),
-            reg_max: 16,
-            iou_alpha: DEFAULT_IOU_FUSION_ALPHA,
-            conf_thresh: 0.25,
-            size_edges_px: DEFAULT_SIZE_EDGES_PX,
-        }
+pub_structs! {
+    /// Settings for [`AssignDiagAccumulator`].
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct AssignDiagConfig {
+        pub tal: TalConfig => "Task-aligned assigner settings to diagnose.",
+        pub reg_max: usize => "DFL bin count per side (`>= 2`, default `16`).",
+        pub iou_alpha: f32 => "IoU-quality score fusion exponent `alpha in [0, 1]` used for pre-NMS fused score diagnostics.",
+        pub conf_thresh: f32 => "Operating confidence threshold for pre-NMS pass-rate diagnostics (default `0.25`).",
+        pub size_edges_px: [f32; 3] => "Three ascending GT `sqrt(w * h)` pixel thresholds for scale-bucketed assignment diagnostics.",
     }
 }
+
+impl_default!(AssignDiagConfig {
+    tal: TalConfig::default(),
+    reg_max: 16,
+    iou_alpha: DEFAULT_IOU_FUSION_ALPHA,
+    conf_thresh: 0.25,
+    size_edges_px: DEFAULT_SIZE_EDGES_PX,
+});
 
 impl AssignDiagConfig {
     /// Validate every numeric parameter, returning a descriptive error message on invalid settings.
@@ -115,6 +108,7 @@ impl AssignDiagConfig {
             ("tal.beta", t.beta),
             ("tal.eps", t.eps),
             ("tal.min_box_size", t.min_box_size),
+            ("tal.stal_min_px", t.stal_min_px),
         ] {
             if !val.is_finite() || val < 0.0 {
                 return Err(format!("{name} must be finite and >= 0, got {val}"));
@@ -122,9 +116,6 @@ impl AssignDiagConfig {
         }
         if !t.nwd_weight.is_finite() || !(0.0..=1.0).contains(&t.nwd_weight) {
             return Err(format!("tal.nwd_weight must be in [0, 1], got {}", t.nwd_weight));
-        }
-        if !t.stal_min_px.is_finite() || t.stal_min_px < 0.0 {
-            return Err(format!("tal.stal_min_px must be finite and >= 0, got {}", t.stal_min_px));
         }
         Ok(())
     }
@@ -142,148 +133,90 @@ impl AssignDiagConfig {
     }
 }
 
-/// Assignment, IoU-target, geometry-ceiling, and GT-local pre-NMS statistics for a group of GTs
-/// (overall, one class, or one size bucket).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct AssignGroupDiag {
-    /// Total ground-truth boxes in this group.
-    pub gt_count: u64,
-    /// GTs with zero anchors strictly inside the original (unwidened) GT box.
-    pub gt_without_inside_anchor: u64,
-    /// GTs with zero candidate anchors even after `candidate_box(..., min_box_size)` + STAL pre-fill.
-    pub gt_zero_candidates: u64,
-    /// GTs that had `>= 1` top-k candidate before conflict resolution, but lost all anchors to conflicts.
-    pub gt_conflict_stolen: u64,
-    /// GTs whose positive anchor count increased via post-conflict STAL fallback.
-    pub gt_stal_rescued: u64,
-    /// GTs left with zero final positive anchors after TAL (+ STAL).
-    pub gt_starved: u64,
-    /// Total positive anchors assigned to GTs in this group.
-    pub total_positives: u64,
-    /// Sum of TAL soft classification targets `t_score` across all positives in this group.
-    pub target_score_sum: f64,
-    /// Positive anchor counts grouped by anchor stride in input pixels.
-    pub positives_by_stride: BTreeMap<u32, u64>,
-    /// Distribution of final positive anchor counts per GT.
-    pub positives_per_gt: DistSummary,
-    /// Distribution of distance (px) from each GT center to its nearest anchor center.
-    pub nearest_anchor_dist_px: DistSummary,
-    /// Distribution of theoretical maximum DFL plain IoU ([`dfl_ceiling_iou`]) across candidate/nearest anchors.
-    pub dfl_ceiling_iou: DistSummary,
-    /// Distribution of replayed pixel-space predicted-vs-GT plain IoU on every assigned positive
-    /// (closely tracks `iou_quality_loss` on O2M positives; `iou_quality_loss` evaluates in grid units
-    /// with a `1e-7` denominator epsilon and supervises the shared quality head using O2M positives).
-    pub pos_plain_iou: DistSummary,
-    /// Distribution of predicted-vs-GT NWD (`C = 12.8`) on every assigned positive.
-    pub pos_nwd: DistSummary,
-    /// Distribution of TAL alignment similarity `u` on every assigned positive.
-    pub pos_tal_u: DistSummary,
-    /// Distribution of TAL soft classification target `t_score` on every assigned positive.
-    pub pos_soft_target: DistSummary,
-    /// Distribution of raw `sigmoid(cls_raw)` on every assigned positive.
-    pub pos_p_cls: DistSummary,
-    /// Distribution of `sigmoid(iou_raw)` on every assigned positive (empty when `iou_raw` is absent).
-    pub pos_p_iou: DistSummary,
-    /// Distribution of fused score on every assigned positive (`p_cls` when `iou_raw` is absent).
-    pub pos_fused_score: DistSummary,
-    /// Per-GT maximum `plain_iou` over assigned positives (`0.0` for starved GTs).
-    pub gt_best_pos_plain_iou: DistSummary,
-    /// Per-GT maximum TAL `u` over assigned positives (`0.0` for starved GTs).
-    pub gt_best_pos_tal_u: DistSummary,
-    /// Per-GT maximum pre-NMS `p_cls` across candidate/nearest anchors.
-    pub gt_local_max_p_cls: DistSummary,
-    /// `p_iou` at the GT's pre-NMS `p_cls`-peak anchor (empty when `iou_raw` is absent).
-    pub gt_local_p_iou_at_cls_peak: DistSummary,
-    /// Per-GT maximum pre-NMS fused score across candidate/nearest anchors.
-    pub gt_local_max_fused: DistSummary,
-    /// Number of GTs whose local pre-NMS peak `p_cls >= conf_thresh`.
-    pub gt_local_cls_above_conf: u64,
-    /// Number of GTs whose local pre-NMS peak `fused >= conf_thresh`.
-    pub gt_local_fused_above_conf: u64,
-}
-
-/// Global pre-NMS score landscape for one class across all anchors of every evaluated image.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct PreNmsClassScores {
-    /// Class index.
-    pub class: u32,
-    /// Number of images accumulated.
-    pub images: u64,
-    /// Total anchor-image evaluations (`images * num_anchors_per_image`).
-    pub anchors_total: u64,
-    /// Anchors with raw `p_cls >= conf_thresh`.
-    pub anchors_cls_above_conf: u64,
-    /// Anchors with fused score `>= conf_thresh`.
-    pub anchors_fused_above_conf: u64,
-    /// Anchors with fused score `>= 0.05` (near-threshold activity).
-    pub anchors_fused_above_005: u64,
-    /// Distribution across images of `max_a p_cls[c, a]`.
-    pub image_max_p_cls: DistSummary,
-    /// Distribution across images of `max_a fused[c, a]`.
-    pub image_max_fused: DistSummary,
-    /// Maximum raw `p_cls` seen across all images and anchors.
-    pub global_max_p_cls: f32,
-    /// Maximum fused score seen across all images and anchors.
-    pub global_max_fused: f32,
-}
-
-/// Combined assignment + pre-NMS diagnostics for one class.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct AssignClassDiag {
-    /// Class index.
-    pub class: u32,
-    /// Assignment, IoU-target, and GT-local pre-NMS diagnostics for GTs of this class.
-    pub assign: AssignGroupDiag,
-    /// Full-image pre-NMS score landscape for this class.
-    pub pre_nms: PreNmsClassScores,
-}
-
-/// Assignment diagnostics for one GT object-size bucket.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct AssignSizeBucketDiag {
-    /// Bucket label (`"tiny"`, `"very_small"`, `"small"`, or `"normal"`).
-    pub name: String,
-    /// Inclusive lower bound on `sqrt(w * h)` in evaluation pixels.
-    pub min_px: f32,
-    /// Exclusive upper bound on `sqrt(w * h)` in evaluation pixels (`None` for `"normal"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_px: Option<f32>,
-    /// Assignment diagnostics for GTs in this size bucket.
-    pub assign: AssignGroupDiag,
-}
-
 fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
-/// Complete assignment and pre-NMS diagnostics report emitted by [`AssignDiagAccumulator::compute`].
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct AssignDiagReport {
-    /// Active diagnostic configuration.
-    pub config: AssignDiagConfig,
-    /// Total images accumulated.
-    pub num_images: u64,
-    /// Batches skipped from assignment replay because `box_raw` or `cls_raw` contained non-finite
-    /// values (mirroring `assign_batch`'s batch-level finiteness contract without counting GTs as starved).
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub nonfinite_batches: u64,
-    /// Ground-truth boxes belonging to non-finite batches omitted from assignment replay.
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub gt_skipped_nonfinite: u64,
-    /// Anchor count per image observed on the most recent batch.
-    pub num_anchors_per_image: usize,
-    /// Distinct feature-map strides (input pixels) observed on the most recent batch.
-    pub strides: Vec<u32>,
-    /// DFL pixel margin observed on the most recent batch.
-    pub dfl_margin: u32,
-    /// Whether an `iou_raw` tensor was supplied.
-    pub has_iou_head: bool,
-    /// Aggregate assignment diagnostics across all classes and scales.
-    pub overall: AssignGroupDiag,
-    /// Per-class assignment and global pre-NMS score diagnostics (`0..num_classes`).
-    pub per_class: Vec<AssignClassDiag>,
-    /// Object-size-bucketed assignment diagnostics across all classes.
-    pub size_buckets: Vec<AssignSizeBucketDiag>,
+pub_structs! {
+    /// Assignment, IoU-target, geometry-ceiling, and GT-local pre-NMS statistics for a group of GTs
+    /// (overall, one class, or one size bucket).
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+    pub struct AssignGroupDiag {
+        pub gt_count: u64 => "Total ground-truth boxes in this group.",
+        pub gt_without_inside_anchor: u64 => "GTs with zero anchors strictly inside the original (unwidened) GT box.",
+        pub gt_zero_candidates: u64 => "GTs with zero candidate anchors even after `candidate_box(..., min_box_size)` + STAL pre-fill.",
+        pub gt_conflict_stolen: u64 => "GTs that had `>= 1` top-k candidate before conflict resolution, but lost all anchors to conflicts.",
+        pub gt_stal_rescued: u64 => "GTs whose positive anchor count increased via post-conflict STAL fallback.",
+        pub gt_starved: u64 => "GTs left with zero final positive anchors after TAL (+ STAL).",
+        pub total_positives: u64 => "Total positive anchors assigned to GTs in this group.",
+        pub target_score_sum: f64 => "Sum of TAL soft classification targets `t_score` across all positives in this group.",
+        pub positives_by_stride: BTreeMap<u32, u64> => "Positive anchor counts grouped by anchor stride in input pixels.",
+        pub positives_per_gt: DistSummary => "Distribution of final positive anchor counts per GT.",
+        pub nearest_anchor_dist_px: DistSummary => "Distribution of distance (px) from each GT center to its nearest anchor center.",
+        pub dfl_ceiling_iou: DistSummary => "Distribution of theoretical maximum DFL plain IoU ([`dfl_ceiling_iou`]) across candidate/nearest anchors.",
+        pub pos_plain_iou: DistSummary => "Distribution of replayed pixel-space predicted-vs-GT plain IoU on every assigned positive (closely tracks `iou_quality_loss` on O2M positives; `iou_quality_loss` evaluates in grid units with a `1e-7` denominator epsilon and supervises the shared quality head using O2M positives).",
+        pub pos_nwd: DistSummary => "Distribution of predicted-vs-GT NWD (`C = 12.8`) on every assigned positive.",
+        pub pos_tal_u: DistSummary => "Distribution of TAL alignment similarity `u` on every assigned positive.",
+        pub pos_soft_target: DistSummary => "Distribution of TAL soft classification target `t_score` on every assigned positive.",
+        pub pos_p_cls: DistSummary => "Distribution of raw `sigmoid(cls_raw)` on every assigned positive.",
+        pub pos_p_iou: DistSummary => "Distribution of `sigmoid(iou_raw)` on every assigned positive (empty when `iou_raw` is absent).",
+        pub pos_fused_score: DistSummary => "Distribution of fused score on every assigned positive (`p_cls` when `iou_raw` is absent).",
+        pub gt_best_pos_plain_iou: DistSummary => "Per-GT maximum `plain_iou` over assigned positives (`0.0` for starved GTs).",
+        pub gt_best_pos_tal_u: DistSummary => "Per-GT maximum TAL `u` over assigned positives (`0.0` for starved GTs).",
+        pub gt_local_max_p_cls: DistSummary => "Per-GT maximum pre-NMS `p_cls` across candidate/nearest anchors.",
+        pub gt_local_p_iou_at_cls_peak: DistSummary => "`p_iou` at the GT's pre-NMS `p_cls`-peak anchor (empty when `iou_raw` is absent).",
+        pub gt_local_max_fused: DistSummary => "Per-GT maximum pre-NMS fused score across candidate/nearest anchors.",
+        pub gt_local_cls_above_conf: u64 => "Number of GTs whose local pre-NMS peak `p_cls >= conf_thresh`.",
+        pub gt_local_fused_above_conf: u64 => "Number of GTs whose local pre-NMS peak `fused >= conf_thresh`.",
+    }
+
+    /// Global pre-NMS score landscape for one class across all anchors of every evaluated image.
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+    pub struct PreNmsClassScores {
+        pub class: u32 => "Class index.",
+        pub images: u64 => "Number of images accumulated.",
+        pub anchors_total: u64 => "Total anchor-image evaluations (`images * num_anchors_per_image`).",
+        pub anchors_cls_above_conf: u64 => "Anchors with raw `p_cls >= conf_thresh`.",
+        pub anchors_fused_above_conf: u64 => "Anchors with fused score `>= conf_thresh`.",
+        pub anchors_fused_above_005: u64 => "Anchors with fused score `>= 0.05` (near-threshold activity).",
+        pub image_max_p_cls: DistSummary => "Distribution across images of `max_a p_cls[c, a]`.",
+        pub image_max_fused: DistSummary => "Distribution across images of `max_a fused[c, a]`.",
+        pub global_max_p_cls: f32 => "Maximum raw `p_cls` seen across all images and anchors.",
+        pub global_max_fused: f32 => "Maximum fused score seen across all images and anchors.",
+    }
+
+    /// Combined assignment + pre-NMS diagnostics for one class.
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+    pub struct AssignClassDiag {
+        pub class: u32 => "Class index.",
+        pub assign: AssignGroupDiag => "Assignment, IoU-target, and GT-local pre-NMS diagnostics for GTs of this class.",
+        pub pre_nms: PreNmsClassScores => "Full-image pre-NMS score landscape for this class.",
+    }
+
+    /// Assignment diagnostics for one GT object-size bucket.
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+    pub struct AssignSizeBucketDiag {
+        pub name: String => "Bucket label (`\"tiny\"`, `\"very_small\"`, `\"small\"`, or `\"normal\"`).",
+        pub min_px: f32 => "Inclusive lower bound on `sqrt(w * h)` in evaluation pixels.",
+        @opt pub max_px: Option<f32> => "Exclusive upper bound on `sqrt(w * h)` in evaluation pixels (`None` for `\"normal\"`).",
+        pub assign: AssignGroupDiag => "Assignment diagnostics for GTs in this size bucket.",
+    }
+
+    /// Complete assignment and pre-NMS diagnostics report emitted by [`AssignDiagAccumulator::compute`].
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+    pub struct AssignDiagReport {
+        pub config: AssignDiagConfig => "Active diagnostic configuration.",
+        pub num_images: u64 => "Total images accumulated.",
+        #[serde(default, skip_serializing_if = "is_zero_u64")] pub nonfinite_batches: u64 => "Batches skipped from assignment replay because `box_raw` or `cls_raw` contained non-finite values (mirroring `assign_batch`'s batch-level finiteness contract without counting GTs as starved).",
+        #[serde(default, skip_serializing_if = "is_zero_u64")] pub gt_skipped_nonfinite: u64 => "Ground-truth boxes belonging to non-finite batches omitted from assignment replay.",
+        pub num_anchors_per_image: usize => "Anchor count per image observed on the most recent batch.",
+        pub strides: Vec<u32> => "Distinct feature-map strides (input pixels) observed on the most recent batch.",
+        pub dfl_margin: u32 => "DFL pixel margin observed on the most recent batch.",
+        pub has_iou_head: bool => "Whether an `iou_raw` tensor was supplied.",
+        pub overall: AssignGroupDiag => "Aggregate assignment diagnostics across all classes and scales.",
+        pub per_class: Vec<AssignClassDiag> => "Per-class assignment and global pre-NMS score diagnostics (`0..num_classes`).",
+        pub size_buckets: Vec<AssignSizeBucketDiag> => "Object-size-bucketed assignment diagnostics across all classes.",
+    }
 }
 
 macro_rules! define_group_acc {

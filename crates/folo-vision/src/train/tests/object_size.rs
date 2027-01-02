@@ -23,41 +23,21 @@ impl Boxes {
 }
 
 impl Dataset for Boxes {
-    fn len(&self) -> usize {
-        self.images.len()
-    }
-    fn get(&self, _index: usize) -> folo_data::Result<Sample> {
-        unreachable!("the note opens no image")
-    }
-    fn boxes(&self, index: usize) -> &[BBox] {
-        &self.images[index]
-    }
-    fn weights(&self, _index: usize) -> Option<&[f32]> {
-        self.scores.as_deref()
-    }
-    fn class_names(&self) -> &[String] {
-        &[]
-    }
-    fn split(&self) -> Split {
-        Split::Train
-    }
-    fn image_size(&self, _index: usize) -> Option<(u32, u32)> {
-        self.size
+    crate::short_fns! {
+        fn len(&self) -> usize => self.images.len();
+        fn get(&self, _index: usize) -> folo_data::Result<Sample> => unreachable!("the note opens no image");
+        fn boxes(&self, index: usize) -> &[BBox] => &self.images[index];
+        fn weights(&self, _index: usize) -> Option<&[f32]> => self.scores.as_deref();
+        fn class_names(&self) -> &[String] => &[];
+        fn split(&self) -> Split => Split::Train;
+        fn image_size(&self, _index: usize) -> Option<(u32, u32)> => self.size;
     }
 }
 
-/// `n` square boxes of `px` pixels.
-fn squares(class: u32, n: usize, px: f32) -> Vec<(u32, f32, f32)> {
-    vec![(class, px, px); n]
-}
-
-fn note_at(imgsz: u32, train: &dyn Dataset) -> Option<String> {
-    let classes = ["ball", "human", "car", "never"].map(String::from);
-    small_class_note(train, &classes, &TrainConfig { imgsz, ..TrainConfig::default() })
-}
-
-fn note(boxes: &[(u32, f32, f32)]) -> Option<String> {
-    note_at(640, &Boxes::new((640, 640), boxes))
+crate::short_fns! {
+    fn squares(class: u32, n: usize, px: f32) -> Vec<(u32, f32, f32)> => vec![(class, px, px); n] => "`n` square boxes of `px` pixels.";
+    fn note_at(imgsz: u32, train: &dyn Dataset) -> Option<String> => small_class_note(train, &["ball", "human", "car", "never"].map(String::from), &TrainConfig { imgsz, ..TrainConfig::default() });
+    fn note(boxes: &[(u32, f32, f32)]) -> Option<String> => note_at(640, &Boxes::new((640, 640), boxes));
 }
 
 #[test]

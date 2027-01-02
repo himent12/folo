@@ -97,10 +97,15 @@ pub(super) fn small_cfg(optimizer: OptimizerChoice) -> TrainConfig {
     }
 }
 
-/// A trainer on 8 synthetic 64 px training images (2 batches of 4), on the CPU.
-pub(super) fn micro(epochs: u32, patience: u32, opts: TrainOptions) -> Trainer {
-    micro_on("cpu", epochs, patience, opts)
-}
+crate::short_fns!(
+    pub(super) fn micro(epochs: u32, patience: u32, opts: TrainOptions) -> Trainer => micro_on("cpu", epochs, patience, opts) => "A trainer on 8 synthetic 64 px training images (2 batches of 4), on the CPU.";
+    pub(in crate::train) fn new_tr(cfg: TrainConfig, data: TrainData) -> Trainer => Trainer::new(cfg, data, TrainOptions::default()).unwrap() => "Build a [`Trainer`] with default [`TrainOptions`].";
+    pub(in crate::train) fn opts_dir(dir: &Path) -> TrainOptions => TrainOptions { run_dir: Some(dir.to_path_buf()), ..TrainOptions::default() } => "Build [`TrainOptions`] targeting `dir` with default settings.";
+    pub(in crate::train) fn opts_stop(dir: &Path, after_epoch: u32) -> TrainOptions => TrainOptions { after_epoch: Some(Box::new(StopAfter(after_epoch))), ..opts_dir(dir) } => "Build [`TrainOptions`] targeting `dir` and stopping cleanly after `after_epoch`.";
+    pub(in crate::train) fn resume_plain(path: impl AsRef<Path>, data: TrainData, opts: TrainOptions) -> Result<Trainer> => Trainer::resume(path, data, opts, ResumeOverrides::default()) => "Resume a [`Trainer`] from `path` with default [`ResumeOverrides`].";
+    pub(in crate::train) fn swarm_resume(path: impl AsRef<Path>, devices: Vec<Device>, data: TrainData, opts: TrainOptions) -> Result<LocalSwarmTrainer> => LocalSwarmTrainer::resume(path, devices, data, opts, ResumeOverrides::default()) => "Resume a [`LocalSwarmTrainer`] from `path` with default [`ResumeOverrides`].";
+    pub(in crate::train) fn read_json(path: impl AsRef<Path>) -> serde_json::Value => serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap() => "Read and parse a JSON file at `path`.";
+);
 
 pub(super) fn micro_on(device: &str, epochs: u32, patience: u32, opts: TrainOptions) -> Trainer {
     let cfg = TrainConfig {
@@ -114,45 +119,6 @@ pub(super) fn micro_on(device: &str, epochs: u32, patience: u32, opts: TrainOpti
         ..small_cfg(OptimizerChoice::Adamw)
     };
     Trainer::new(cfg, synthetic_data(10, &["circle", "square"], 3, 0.2), opts).unwrap()
-}
-
-/// Build a [`Trainer`] with default [`TrainOptions`].
-pub(in crate::train) fn new_tr(cfg: TrainConfig, data: TrainData) -> Trainer {
-    Trainer::new(cfg, data, TrainOptions::default()).unwrap()
-}
-
-/// Build [`TrainOptions`] targeting `dir` with default settings.
-pub(in crate::train) fn opts_dir(dir: &Path) -> TrainOptions {
-    TrainOptions { run_dir: Some(dir.to_path_buf()), ..TrainOptions::default() }
-}
-
-/// Build [`TrainOptions`] targeting `dir` and stopping cleanly after `after_epoch`.
-pub(in crate::train) fn opts_stop(dir: &Path, after_epoch: u32) -> TrainOptions {
-    TrainOptions { after_epoch: Some(Box::new(StopAfter(after_epoch))), ..opts_dir(dir) }
-}
-
-/// Resume a [`Trainer`] from `path` with default [`ResumeOverrides`].
-pub(in crate::train) fn resume_plain(
-    path: impl AsRef<Path>,
-    data: TrainData,
-    opts: TrainOptions,
-) -> Result<Trainer> {
-    Trainer::resume(path, data, opts, ResumeOverrides::default())
-}
-
-/// Resume a [`LocalSwarmTrainer`] from `path` with default [`ResumeOverrides`].
-pub(in crate::train) fn swarm_resume(
-    path: impl AsRef<Path>,
-    devices: Vec<Device>,
-    data: TrainData,
-    opts: TrainOptions,
-) -> Result<LocalSwarmTrainer> {
-    LocalSwarmTrainer::resume(path, devices, data, opts, ResumeOverrides::default())
-}
-
-/// Read and parse a JSON file at `path`.
-pub(in crate::train) fn read_json(path: impl AsRef<Path>) -> serde_json::Value {
-    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
 
 /// Build an event collector returning `(captured_events, event_sink)`.
@@ -175,15 +141,11 @@ pub(in crate::train) fn sorted_names(dir: &Path) -> Vec<String> {
 macro_rules! delegate_dataset {
     ($ty:ty, $inner:tt { $($body:item)* }) => {
         impl folo_data::Dataset for $ty {
-            fn boxes(&self, index: usize) -> &[folo_data::BBox] {
-                self.$inner.boxes(index)
-            }
-            fn class_names(&self) -> &[String] {
-                self.$inner.class_names()
-            }
-            fn split(&self) -> folo_data::Split {
-                self.$inner.split()
-            }
+            crate::short_fns!(
+                fn boxes(&self, index: usize) -> &[folo_data::BBox] => self.$inner.boxes(index);
+                fn class_names(&self) -> &[String] => self.$inner.class_names();
+                fn split(&self) -> folo_data::Split => self.$inner.split();
+            );
             $($body)*
         }
     };
@@ -192,12 +154,10 @@ pub(super) use delegate_dataset;
 
 pub(super) struct StopAfter(pub(super) u32);
 impl EpochHook for StopAfter {
-    fn pauses(&mut self, epoch: u32) -> bool {
-        epoch == self.0
-    }
-    fn pause(&mut self, _epoch: u32, stop: &AtomicBool) {
-        stop.store(true, Ordering::Relaxed);
-    }
+    crate::short_fns!(
+        fn pauses(&mut self, epoch: u32) -> bool => epoch == self.0;
+        fn pause(&mut self, _epoch: u32, stop: &AtomicBool) => stop.store(true, Ordering::Relaxed);
+    );
 }
 
 #[track_caller]

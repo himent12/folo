@@ -10,56 +10,36 @@ use serde::{Deserialize, Serialize};
 use crate::error::Result;
 use crate::task_head::{BatchLoss, Recipe, Stepper};
 
-/// Optimizer and schedule settings of a classification or OBB training run. The defaults are the detection trainer's.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct FitConfig {
-    /// Passes over the training set.
-    pub epochs: u32,
-    /// Update rule. AdamW needs a smaller `lr0`, about 0.001.
-    pub optimizer: OptimKind,
-    /// Learning rate after warmup.
-    pub lr0: f64,
-    /// Final learning rate as a fraction of `lr0`.
-    pub lrf: f64,
-    /// Cosine decay instead of linear.
-    pub cosine: bool,
-    /// Momentum (β₁ of AdamW).
-    pub momentum: f64,
-    /// Weight decay of the convolution and linear weights, for a batch of `nominal_batch`.
-    pub weight_decay: f64,
-    /// Length of the warmup, in epochs.
-    pub warmup_epochs: f64,
-    /// Learning rate of the biases when warmup starts.
-    pub warmup_bias_lr: f64,
-    /// Gradients of smaller batches are summed until about this many images have been seen (0 = update every batch).
-    pub nominal_batch: usize,
-    /// Largest global gradient norm (0 = no limit).
-    pub clip_grad_norm: f64,
-    /// Keep an exponential moving average of the weights, and use it for validation and the result. It spans about a
-    /// quarter of the run for a model with trained weights, and stays closer to the current weights for a fresh one, as
-    /// in the detection trainer.
-    pub ema: bool,
-}
-
-impl Default for FitConfig {
-    fn default() -> Self {
-        FitConfig {
-            epochs: 100,
-            optimizer: OptimKind::MuSgd,
-            lr0: 0.01,
-            lrf: 0.01,
-            cosine: false,
-            momentum: 0.937,
-            weight_decay: 5e-4,
-            warmup_epochs: 3.0,
-            warmup_bias_lr: 0.1,
-            nominal_batch: 64,
-            clip_grad_norm: 10.0,
-            ema: true,
-        }
+pub_structs! {
+    /// Optimizer and schedule settings of a classification or OBB training run. The defaults are the detection trainer's.
+    #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct FitConfig {
+        pub epochs: u32 => "Passes over the training set.", pub optimizer: OptimKind => "Update rule. AdamW needs a smaller `lr0`, about 0.001.",
+        pub lr0: f64 => "Learning rate after warmup.", pub lrf: f64 => "Final learning rate as a fraction of `lr0`.",
+        pub cosine: bool => "Cosine decay instead of linear.", pub momentum: f64 => "Momentum (β₁ of AdamW).",
+        pub weight_decay: f64 => "Weight decay of the convolution and linear weights, for a batch of `nominal_batch`.",
+        pub warmup_epochs: f64 => "Length of the warmup, in epochs.", pub warmup_bias_lr: f64 => "Learning rate of the biases when warmup starts.",
+        pub nominal_batch: usize => "Gradients of smaller batches are summed until about this many images have been seen (0 = update every batch).",
+        pub clip_grad_norm: f64 => "Largest global gradient norm (0 = no limit).",
+        pub ema: bool => "Keep an exponential moving average of the weights, and use it for validation and the result. It spans about a quarter of the run for a model with trained weights, and stays closer to the current weights for a fresh one, as in the detection trainer.",
     }
 }
+
+impl_default!(FitConfig {
+    epochs: 100,
+    optimizer: OptimKind::MuSgd,
+    lr0: 0.01,
+    lrf: 0.01,
+    cosine: false,
+    momentum: 0.937,
+    weight_decay: 5e-4,
+    warmup_epochs: 3.0,
+    warmup_bias_lr: 0.1,
+    nominal_batch: 64,
+    clip_grad_norm: 10.0,
+    ema: true,
+});
 
 impl FitConfig {
     fn validate(&self) -> Result<()> {
@@ -122,48 +102,14 @@ impl<M: Module> Fitter<M> {
         Ok(Fitter { stepper, cfg, epoch: 0 })
     }
 
-    /// The model being trained.
-    pub(crate) fn model(&self) -> &M {
-        &self.stepper.model
-    }
-
-    /// Learns from one batch, as [`Stepper::step`] does.
-    pub(crate) fn step<T: Debug>(&mut self, forward: impl FnOnce(&M) -> Result<BatchLoss<T>>) -> Result<T> {
-        self.stepper.step(forward)
-    }
-
-    /// Ends an epoch: applies gradients still waiting, and counts it.
-    pub(crate) fn end_epoch(&mut self) -> Result<()> {
-        self.stepper.update()?;
-        self.epoch += 1;
-        Ok(())
-    }
-
-    /// Applies `set` with the training image size to the model and its averaged copy, for the saved file.
-    pub(crate) fn set_imgsz(&mut self, imgsz: u32, set: fn(&mut M, u32)) -> Result<()> {
-        self.stepper.configure(|m| {
-            set(m, imgsz);
-            Ok(())
-        })
-    }
-
-    /// Finished epochs.
-    pub(crate) fn epoch(&self) -> u32 {
-        self.epoch
-    }
-
-    /// The model to validate and save: the averaged one, if there is one. Runs `f` on it in evaluation mode and puts
-    /// the trained model back in training mode.
-    pub(crate) fn evaluate<R>(&self, f: impl FnOnce(&M) -> Result<R>) -> Result<R> {
-        self.model().eval();
-        let out = f(self.stepper.best());
-        self.model().train();
-        out
-    }
-
-    /// The averaged weights in the trained model, in evaluation mode.
-    pub(crate) fn into_model(self) -> Result<M> {
-        self.stepper.into_model()
+    short_fns! {
+        pub(crate) fn model(&self) -> &M => &self.stepper.model => "The model being trained.";
+        pub(crate) fn step<T: Debug>(&mut self, forward: impl FnOnce(&M) -> Result<BatchLoss<T>>) -> Result<T> => self.stepper.step(forward) => "Learns from one batch, as [`Stepper::step`] does.";
+        pub(crate) fn end_epoch(&mut self) -> Result<()> => { self.stepper.update()?; self.epoch += 1; Ok(()) } => "Ends an epoch: applies gradients still waiting, and counts it.";
+        pub(crate) fn set_imgsz(&mut self, imgsz: u32, set: fn(&mut M, u32)) -> Result<()> => self.stepper.configure(|m| { set(m, imgsz); Ok(()) }) => "Applies `set` with the training image size to the model and its averaged copy, for the saved file.";
+        pub(crate) fn epoch(&self) -> u32 => self.epoch => "Finished epochs.";
+        pub(crate) fn evaluate<R>(&self, f: impl FnOnce(&M) -> Result<R>) -> Result<R> => { self.model().eval(); let out = f(self.stepper.best()); self.model().train(); out } => "The model to validate and save: the averaged one, if there is one. Runs `f` on it in evaluation mode and puts the trained model back in training mode.";
+        pub(crate) fn into_model(self) -> Result<M> => self.stepper.into_model() => "The averaged weights in the trained model, in evaluation mode.";
     }
 }
 

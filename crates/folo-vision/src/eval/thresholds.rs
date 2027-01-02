@@ -6,48 +6,35 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 
-/// Global F1-optimal confidence operating point at IoU 0.5 on the evaluator's `0.001` confidence grid.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct OperatingPoint {
-    /// Confidence threshold maximising class-mean F1 at IoU 0.5 (highest on ties).
-    pub best_conf: f32,
-    /// Class-mean F1 at `best_conf`.
-    pub best_f1: f32,
-    /// Class-mean precision at `best_conf`.
-    pub precision: f32,
-    /// Class-mean recall at `best_conf`.
-    pub recall: f32,
-}
+pub_structs! {
+    /// Global F1-optimal confidence operating point at IoU 0.5 on the evaluator's `0.001` confidence grid.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+    pub struct OperatingPoint {
+        pub best_conf: f32 => "Confidence threshold maximising class-mean F1 at IoU 0.5 (highest on ties).",
+        pub best_f1: f32 => "Class-mean F1 at `best_conf`.",
+        pub precision: f32 => "Class-mean precision at `best_conf`.",
+        pub recall: f32 => "Class-mean recall at `best_conf`.",
+    }
 
-/// F1-optimal confidence operating point for one evaluated class (`truths > 0`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct ClassThreshold {
-    /// Class index.
-    pub class: u32,
-    /// Confidence threshold maximising this class's F1 at IoU 0.5 (highest on ties).
-    pub best_conf: f32,
-    /// Maximum F1 achieved by this class at `best_conf`.
-    pub best_f1: f32,
-    /// Precision of this class at `best_conf`.
-    pub precision: f32,
-    /// Recall of this class at `best_conf`.
-    pub recall: f32,
-    /// Number of ground truths evaluated for this class.
-    pub truths: u64,
-    /// Number of predictions evaluated for this class.
-    pub preds: u64,
-}
+    /// F1-optimal confidence operating point for one evaluated class (`truths > 0`).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+    pub struct ClassThreshold {
+        pub class: u32 => "Class index.",
+        pub best_conf: f32 => "Confidence threshold maximising this class's F1 at IoU 0.5 (highest on ties).",
+        pub best_f1: f32 => "Maximum F1 achieved by this class at `best_conf`.",
+        pub precision: f32 => "Precision of this class at `best_conf`.",
+        pub recall: f32 => "Recall of this class at `best_conf`.",
+        pub truths: u64 => "Number of ground truths evaluated for this class.",
+        pub preds: u64 => "Number of predictions evaluated for this class.",
+    }
 
-/// Global and per-class F1-optimal confidence thresholds computed during evaluation.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct ThresholdCalibration {
-    /// Global operating point maximising class-mean F1 across all evaluated classes.
-    pub global: OperatingPoint,
-    /// Per-class optimal operating points in ascending class-index order (`truths > 0`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub per_class: Vec<ClassThreshold>,
-    /// Macro-average of each evaluated class's own [`ClassThreshold::best_f1`].
-    pub macro_f1: f32,
+    /// Global and per-class F1-optimal confidence thresholds computed during evaluation.
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+    pub struct ThresholdCalibration {
+        pub global: OperatingPoint => "Global operating point maximising class-mean F1 across all evaluated classes.",
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] pub per_class: Vec<ClassThreshold> => "Per-class optimal operating points in ascending class-index order (`truths > 0`).",
+        pub macro_f1: f32 => "Macro-average of each evaluated class's own [`ClassThreshold::best_f1`].",
+    }
 }
 
 fn check_conf(what: impl std::fmt::Display, v: f32) -> Result<()> {

@@ -14,36 +14,26 @@ use super::{VIT_LAYERSCALE_INIT, VIT_NORM_EPS};
 use crate::model::blocks::{Fuse, Init};
 use crate::model::init::LayerInit;
 
-/// DINOv2-compatible Pre-LN Transformer block with global/divisible FlashAttention or ViTDet padded
-/// masked windowed attention (`F32` softmax with finite `-1e9` key-padding mask), GELU MLP, and
-/// `F32` LayerScale residuals (`ls1`, `ls2`).
-///
-/// Tensor / child names: `norm1`, `qkv`, `proj`, `ls1`, `norm2`, `fc1`, `fc2`, `ls2`.
-pub struct VitBlock {
-    /// Pre-attention `LayerNorm(dim, eps=1e-6)`.
-    pub norm1: LayerNorm,
-    /// `Linear(dim → 3·dim, bias=true)` producing `[Q, K, V]`.
-    pub qkv: Linear,
-    /// `Linear(dim → dim, bias=true)` attention output projection.
-    pub proj: Linear,
-    /// 1-D LayerScale `[dim]` on the attention residual (`StandardGroups::bn`, no WD/Muon).
-    pub ls1: Tensor,
-    /// Pre-MLP `LayerNorm(dim, eps=1e-6)`.
-    pub norm2: LayerNorm,
-    /// `Linear(dim → mlp_ratio·dim, bias=true)` MLP expansion (followed by `GELU`).
-    pub fc1: Linear,
-    /// `Linear(mlp_ratio·dim → dim, bias=true)` MLP contraction.
-    pub fc2: Linear,
-    /// 1-D LayerScale `[dim]` on the MLP residual (`StandardGroups::bn`, no WD/Muon).
-    pub ls2: Tensor,
-    /// Embedding dimension `D`.
-    pub dim: usize,
-    /// Number of attention heads (`dim % heads == 0`).
-    pub heads: usize,
-    /// Spatial window size (`0` = global attention).
-    pub window_size: usize,
-    /// Shared bounded LRU cache of `[1, num_win, 1, seq_w]` `F32` padded window masks.
-    pub(super) window_mask_cache: WindowMaskCache,
+crate::pub_structs! {
+    /// DINOv2-compatible Pre-LN Transformer block with global/divisible FlashAttention or ViTDet padded
+    /// masked windowed attention (`F32` softmax with finite `-1e9` key-padding mask), GELU MLP, and
+    /// `F32` LayerScale residuals (`ls1`, `ls2`).
+    ///
+    /// Tensor / child names: `norm1`, `qkv`, `proj`, `ls1`, `norm2`, `fc1`, `fc2`, `ls2`.
+    pub struct VitBlock {
+        pub norm1: LayerNorm => "Pre-attention `LayerNorm(dim, eps=1e-6)`.",
+        pub qkv: Linear => "`Linear(dim → 3·dim, bias=true)` producing `[Q, K, V]`.",
+        pub proj: Linear => "`Linear(dim → dim, bias=true)` attention output projection.",
+        pub ls1: Tensor => "1-D LayerScale `[dim]` on the attention residual (`StandardGroups::bn`, no WD/Muon).",
+        pub norm2: LayerNorm => "Pre-MLP `LayerNorm(dim, eps=1e-6)`.",
+        pub fc1: Linear => "`Linear(dim → mlp_ratio·dim, bias=true)` MLP expansion (followed by `GELU`).",
+        pub fc2: Linear => "`Linear(mlp_ratio·dim → dim, bias=true)` MLP contraction.",
+        pub ls2: Tensor => "1-D LayerScale `[dim]` on the MLP residual (`StandardGroups::bn`, no WD/Muon).",
+        pub dim: usize => "Embedding dimension `D`.",
+        pub heads: usize => "Number of attention heads (`dim % heads == 0`).",
+        pub window_size: usize => "Spatial window size (`0` = global attention).",
+        pub(super) window_mask_cache: WindowMaskCache => "Shared bounded LRU cache of `[1, num_win, 1, seq_w]` `F32` padded window masks.",
+    }
 }
 
 /// `qkv` with the bias that no fused attention has taken yet, in `qkv`'s dtype. Like the fused split, it adds in `F32`

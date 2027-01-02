@@ -7,27 +7,15 @@ use crate::loss::{BoxLossKind, invalid};
 
 const EPS: f32 = 1e-7;
 
-fn box_cols(b: &Tensor) -> Result<[Tensor; 4]> {
-    let col = |i| b.narrow(1, i, 1)?.squeeze(1);
-    Ok([col(0)?, col(1)?, col(2)?, col(3)?])
-}
-
-fn box_inter(a: &[Tensor; 4], b: &[Tensor; 4]) -> Result<Tensor> {
-    let iw = a[2].minimum(&b[2])?.sub(&a[0].maximum(&b[0])?)?.relu()?;
-    let ih = a[3].minimum(&b[3])?.sub(&a[1].maximum(&b[1])?)?.relu()?;
-    iw.mul(&ih)
-}
-
-fn center_dist_sq(a: &[Tensor; 4], b: &[Tensor; 4]) -> Result<Tensor> {
-    let dx = b[0].add(&b[2])?.sub(&a[0])?.sub(&a[2])?;
-    let dy = b[1].add(&b[3])?.sub(&a[1])?.sub(&a[3])?;
-    dx.square()?.add(&dy.square()?)?.mul_scalar(0.25)
-}
-
-#[inline]
-fn row_f64(v: &[f32], i: usize) -> [f64; 4] {
-    std::array::from_fn(|s| v[4 * i + s] as f64)
-}
+crate::short_fns!(
+    fn box_cols(b: &Tensor) -> Result<[Tensor; 4]> => { let col = |i| b.narrow(1, i, 1)?.squeeze(1); Ok([col(0)?, col(1)?, col(2)?, col(3)?]) };
+    fn box_inter(a: &[Tensor; 4], b: &[Tensor; 4]) -> Result<Tensor> => a[2].minimum(&b[2])?.sub(&a[0].maximum(&b[0])?)?.relu()?.mul(&a[3].minimum(&b[3])?.sub(&a[1].maximum(&b[1])?)?.relu()?);
+    fn center_dist_sq(a: &[Tensor; 4], b: &[Tensor; 4]) -> Result<Tensor> => b[0].add(&b[2])?.sub(&a[0])?.sub(&a[2])?.square()?.add(&b[1].add(&b[3])?.sub(&a[1])?.sub(&a[3])?.square()?)?.mul_scalar(0.25);
+    #[inline] fn row_f64(v: &[f32], i: usize) -> [f64; 4] => std::array::from_fn(|s| v[4 * i + s] as f64);
+    pub fn wiou_v3_loss(b1: &Tensor, b2: &Tensor, alpha: f32, delta: f32, iou_mean: f32) -> Result<Tensor> => Ok(wiou_v3_loss_and_mean(b1, b2, alpha, delta, iou_mean)?.0) => "Differentiable Wise-IoU v3 loss (Tong et al. 2023) between rows of `b1` and `b2` (`[N, 4]`, `xyxy`).";
+    pub fn rpiou_loss(b1: &Tensor, b2: &Tensor, beta: f32, kappa: f32, delta0: f32) -> Result<Tensor> => algebraic_box_loss("rpiou_loss", b1, b2, beta, kappa, delta0, rpiou_box_f64) => "Differentiable Rational-Focal Edge-Decoupled IoU loss (`R-PIoU`) between rows of `b1` and `b2` (`[N, 4]`).";
+    pub fn saeiou_loss(b1: &Tensor, b2: &Tensor, beta: f32, kappa: f32, delta0: f32) -> Result<Tensor> => algebraic_box_loss("saeiou_loss", b1, b2, beta, kappa, delta0, saeiou_box_f64) => "Differentiable Scale-normalized Algebraic Edge IoU loss (`S-AEIoU`) between rows of `b1` and `b2` (`[N, 4]`).";
+);
 
 fn atan(x: &Tensor) -> Result<Tensor> {
     let v: Vec<f32> = x.to_vec::<f32>()?.into_iter().map(f32::atan).collect();
@@ -204,11 +192,6 @@ pub fn inner_ciou_loss(b1: &Tensor, b2: &Tensor, ratio: f32) -> Result<Tensor> {
         inter.div(&area(&ia)?.add(&area(&ib)?)?.sub(&inter)?.relu()?.add_scalar(EPS)?)?
     };
     inner_iou.rsub_scalar(1.0)?.add(&p.rho2_over_c2)?.add(&p.alpha_v)?.add(&p.poison)
-}
-
-/// Differentiable Wise-IoU v3 loss (Tong et al. 2023) between rows of `b1` and `b2` (`[N, 4]`, `xyxy`).
-pub fn wiou_v3_loss(b1: &Tensor, b2: &Tensor, alpha: f32, delta: f32, iou_mean: f32) -> Result<Tensor> {
-    Ok(wiou_v3_loss_and_mean(b1, b2, alpha, delta, iou_mean)?.0)
 }
 
 pub(super) fn wiou_v3_loss_and_mean(
@@ -426,16 +409,6 @@ fn algebraic_box_loss(
         }
         Ok(vec![Some(Tensor::from_vec(grad, [n, 4])?.to_device(dev)?)])
     })
-}
-
-/// Differentiable Rational-Focal Edge-Decoupled IoU loss (`R-PIoU`) between rows of `b1` and `b2` (`[N, 4]`).
-pub fn rpiou_loss(b1: &Tensor, b2: &Tensor, beta: f32, kappa: f32, delta0: f32) -> Result<Tensor> {
-    algebraic_box_loss("rpiou_loss", b1, b2, beta, kappa, delta0, rpiou_box_f64)
-}
-
-/// Differentiable Scale-normalized Algebraic Edge IoU loss (`S-AEIoU`) between rows of `b1` and `b2` (`[N, 4]`).
-pub fn saeiou_loss(b1: &Tensor, b2: &Tensor, beta: f32, kappa: f32, delta0: f32) -> Result<Tensor> {
-    algebraic_box_loss("saeiou_loss", b1, b2, beta, kappa, delta0, saeiou_box_f64)
 }
 
 #[allow(clippy::too_many_arguments)]

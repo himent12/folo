@@ -78,21 +78,17 @@ pub const LABELS_FILE: &str = "labels.png";
 /// JPEG quality of [`write_plot`].
 const JPEG_QUALITY: u8 = 92;
 
-/// One epoch of a run, for [`plot_training_results`]. A run's `epoch` events convert into it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct EpochRecord {
-    /// Epoch number.
-    pub epoch: u32,
-    /// Mean training losses.
-    pub train_loss: folo_api::Loss,
-    /// Validation precision.
-    pub precision: f32,
-    /// Validation recall.
-    pub recall: f32,
-    /// Validation mAP at IoU 0.5.
-    pub map50: f32,
-    /// Validation mAP over IoU 0.5 to 0.95.
-    pub map50_95: f32,
+pub_structs! {
+    /// One epoch of a run, for [`plot_training_results`]. A run's `epoch` events convert into it.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct EpochRecord {
+        pub epoch: u32 => "Epoch number.",
+        pub train_loss: folo_api::Loss => "Mean training losses.",
+        pub precision: f32 => "Validation precision.",
+        pub recall: f32 => "Validation recall.",
+        pub map50: f32 => "Validation mAP at IoU 0.5.",
+        pub map50_95: f32 => "Validation mAP over IoU 0.5 to 0.95.",
+    }
 }
 
 impl From<&folo_api::Epoch> for EpochRecord {

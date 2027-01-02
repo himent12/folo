@@ -75,16 +75,19 @@ impl OmniBenchConfig {
     }
 }
 
-/// Evaluates `entry` across all six axes of the unified Vision-World benchmark suite and returns a
-/// deterministic, finite-validated, 128-bit fingerprinted [`OmniEvalReport`].
-pub fn evaluate_omni_entry<E: OmniEntry + ?Sized>(
-    cfg: &OmniBenchConfig,
-    entry: &mut E,
-) -> Result<OmniEvalReport> {
-    let suite = Suite::new(cfg)?;
-    let episodes = suite.episodes()?;
-    suite.evaluate(entry, episodes)
-}
+crate::short_fns!(
+    pub fn evaluate_omni_entry<E: OmniEntry + ?Sized>(cfg: &OmniBenchConfig, entry: &mut E) -> Result<OmniEvalReport> => { let suite = Suite::new(cfg)?; let episodes = suite.episodes()?; suite.evaluate(entry, episodes) } => "Evaluates `entry` across all six axes of the unified Vision-World benchmark suite and returns a deterministic, finite-validated, 128-bit fingerprinted [`OmniEvalReport`].";
+    #[inline] pub(super) fn clip_box(b: Xyxy, [width, height]: [u32; 2]) -> Option<Xyxy> => if ![b.x1, b.y1, b.x2, b.y2].into_iter().all(f32::is_finite) { None } else { let b = b.clip(width as f32, height as f32); (b.x2 > b.x1 && b.y2 > b.y1).then_some(b) } => "Clip only geometry. Multimodal branch ranking keeps the original finite score.";
+    #[inline] pub(super) fn sanitize_detection(d: &Detection, num_classes: usize, resolution: [u32; 2]) -> Option<Detection> => if d.class as usize >= num_classes || !d.score.is_finite() { None } else { Some(Detection { bbox: clip_box(d.bbox, resolution)?, score: d.score.clamp(0.0, 1.0), ..*d }) };
+    pub(super) fn sanitize_detections(dets: &[Detection], num_classes: usize, resolution: [u32; 2]) -> Vec<Detection> => dets.iter().filter_map(|d| sanitize_detection(d, num_classes, resolution)).collect();
+    pub(super) fn validate_step_out(op: &str, step: &OmniStepOut, resolution: [u32; 2]) -> Result<()> => { validate_latency(op, step.step_ms)?; validate_frame_and_reward(step.frame.as_ref(), step.reward, resolution).map_err(OmniBenchError::Entry) };
+    pub(super) fn validate_latency(op: &str, ms: f64) -> Result<()> => { crate::ensure!(ms.is_finite() && ms >= 0.0, OmniBenchError::Entry(format!("{op} latency must be finite and >= 0.0, got {ms}"))); Ok(()) };
+    pub(super) fn env_err(err: folo_data::DataError) -> OmniBenchError => OmniBenchError::Env(err.to_string());
+    #[inline] pub(crate) fn bbox_cmp(a: &Xyxy, b: &Xyxy) -> std::cmp::Ordering => a.x1.total_cmp(&b.x1).then_with(|| a.y1.total_cmp(&b.y1)).then_with(|| a.x2.total_cmp(&b.x2)).then_with(|| a.y2.total_cmp(&b.y2));
+    #[inline] pub(super) fn box_iou_f64(a: &Xyxy, b: &Xyxy) -> f64 => crate::score::iou_with_areas(a, crate::score::box_area_clamped_f64(a), b, crate::score::box_area_clamped_f64(b));
+    pub(super) fn add_scored_frame(eval: &mut Evaluator, dets: &[Detection], boxes: &[FrameBox], num_classes: usize, resolution: [u32; 2]) -> usize => { let truths = frame_boxes_to_truths(boxes, resolution); eval.add_image(&sanitize_detections(dets, num_classes, resolution), &truths); truths.len() } => "Sanitizes `dets`, converts `boxes` into pixel truths, feeds `eval`, and returns the truth count.";
+    #[inline] pub(super) fn eval_map50(ev: &Evaluator) -> f64 => clean_f64(ev.compute().map50 as f64);
+);
 
 /// Validated simulator identity and scoring scope. Comparisons can reuse the immutable
 /// episodes across both contestants without sharing their state or predictions.
@@ -106,16 +109,10 @@ impl<'a> Suite<'a> {
         Ok(Self { cfg, env_name, env_tag, classes, active_horizons: cfg.active_forecast_horizons() })
     }
 
-    fn episode(&self, i: usize) -> Result<GroundTruthEpisode> {
-        self.cfg
-            .episode_spec(&self.env_name, self.env_tag)
-            .episode(i, [0x0A1E_5001, 0x0A19_0001], self.cfg.horizon, Targets::Boxes)
-            .map_err(env_err)
-    }
-
-    pub(super) fn episodes(&self) -> Result<Vec<GroundTruthEpisode>> {
-        (0..self.cfg.episodes).into_par_iter().map(|i| self.episode(i)).collect()
-    }
+    crate::short_fns!(
+        fn episode(&self, i: usize) -> Result<GroundTruthEpisode> => self.cfg.episode_spec(&self.env_name, self.env_tag).episode(i, [0x0A1E_5001, 0x0A19_0001], self.cfg.horizon, Targets::Boxes).map_err(env_err);
+        pub(super) fn episodes(&self) -> Result<Vec<GroundTruthEpisode>> => (0..self.cfg.episodes).into_par_iter().map(|i| self.episode(i)).collect();
+    );
 
     pub(super) fn evaluate<E: OmniEntry + ?Sized>(
         &self,
@@ -609,71 +606,6 @@ fn evaluate_mpc<E: OmniEntry + ?Sized>(
     ))
 }
 
-/// Clip only geometry. Multimodal branch ranking keeps the original finite score.
-#[inline]
-pub(super) fn clip_box(b: Xyxy, [width, height]: [u32; 2]) -> Option<Xyxy> {
-    if ![b.x1, b.y1, b.x2, b.y2].into_iter().all(f32::is_finite) {
-        return None;
-    }
-    let b = b.clip(width as f32, height as f32);
-    (b.x2 > b.x1 && b.y2 > b.y1).then_some(b)
-}
-
-#[inline]
-pub(super) fn sanitize_detection(
-    d: &Detection,
-    num_classes: usize,
-    resolution: [u32; 2],
-) -> Option<Detection> {
-    if d.class as usize >= num_classes || !d.score.is_finite() {
-        return None;
-    }
-    Some(Detection { bbox: clip_box(d.bbox, resolution)?, score: d.score.clamp(0.0, 1.0), ..*d })
-}
-
-pub(super) fn sanitize_detections(
-    dets: &[Detection],
-    num_classes: usize,
-    resolution: [u32; 2],
-) -> Vec<Detection> {
-    dets.iter().filter_map(|d| sanitize_detection(d, num_classes, resolution)).collect()
-}
-
-pub(super) fn validate_step_out(op: &str, step: &OmniStepOut, resolution: [u32; 2]) -> Result<()> {
-    validate_latency(op, step.step_ms)?;
-    validate_frame_and_reward(step.frame.as_ref(), step.reward, resolution).map_err(OmniBenchError::Entry)
-}
-
-pub(super) fn validate_latency(op: &str, ms: f64) -> Result<()> {
-    crate::ensure!(
-        ms.is_finite() && ms >= 0.0,
-        OmniBenchError::Entry(format!("{op} latency must be finite and >= 0.0, got {ms}")),
-    );
-    Ok(())
-}
-
-pub(super) fn env_err(err: folo_data::DataError) -> OmniBenchError {
-    OmniBenchError::Env(err.to_string())
-}
-
-#[inline]
-pub(crate) fn bbox_cmp(a: &Xyxy, b: &Xyxy) -> std::cmp::Ordering {
-    a.x1.total_cmp(&b.x1)
-        .then_with(|| a.y1.total_cmp(&b.y1))
-        .then_with(|| a.x2.total_cmp(&b.x2))
-        .then_with(|| a.y2.total_cmp(&b.y2))
-}
-
-#[inline]
-pub(super) fn box_iou_f64(a: &Xyxy, b: &Xyxy) -> f64 {
-    crate::score::iou_with_areas(
-        a,
-        crate::score::box_area_clamped_f64(a),
-        b,
-        crate::score::box_area_clamped_f64(b),
-    )
-}
-
 /// Finite-safe `f32` box IoU returning `0.0` for non-finite or zero-area boxes.
 #[inline]
 pub(super) fn box_iou_f32(a: Xyxy, b: Xyxy) -> f32 {
@@ -756,19 +688,6 @@ pub(super) fn greedy_match_1to1<P>(
     (used_a, used_b)
 }
 
-/// Sanitizes `dets`, converts `boxes` into pixel truths, feeds `eval`, and returns the truth count.
-pub(super) fn add_scored_frame(
-    eval: &mut Evaluator,
-    dets: &[Detection],
-    boxes: &[FrameBox],
-    num_classes: usize,
-    resolution: [u32; 2],
-) -> usize {
-    let truths = frame_boxes_to_truths(boxes, resolution);
-    eval.add_image(&sanitize_detections(dets, num_classes, resolution), &truths);
-    truths.len()
-}
-
 /// Runs `detect_static` over `(frame, boxes)` pairs, validating latency and feeding `eval`.
 /// Returns `(ms_sum, frame_count, gt_count)`.
 pub(super) fn score_static_frames<'a, E: OmniEntry + ?Sized>(
@@ -787,11 +706,6 @@ pub(super) fn score_static_frames<'a, E: OmniEntry + ?Sized>(
         gt_count += add_scored_frame(eval, &dets, boxes, num_classes, resolution);
     }
     Ok((ms_sum, count, gt_count))
-}
-
-#[inline]
-pub(super) fn eval_map50(ev: &Evaluator) -> f64 {
-    clean_f64(ev.compute().map50 as f64)
 }
 
 pub(super) fn frame_quality(pred: &Image, gt: &Image) -> Result<(f64, f64)> {

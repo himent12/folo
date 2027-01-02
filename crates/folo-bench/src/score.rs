@@ -95,9 +95,14 @@ crate::bench_structs! {
 // Cleaning and matching
 // ---------------------------------------------------------------------------------------------------------------
 
-/// A box with finite coordinates and a positive area.
-fn valid_box(x1: f32, y1: f32, x2: f32, y2: f32) -> bool {
-    x1.is_finite() && y1.is_finite() && x2.is_finite() && y2.is_finite() && x2 > x1 && y2 > y1
+crate::short_fns! {
+    fn valid_box(x1: f32, y1: f32, x2: f32, y2: f32) -> bool => x1.is_finite() && y1.is_finite() && x2.is_finite() && y2.is_finite() && x2 > x1 && y2 > y1 => "A box with finite coordinates and a positive area.";
+    #[inline] fn valid_det_score(d: &BenchDetection, num_classes: usize, scored: bool) -> Option<f32> => (valid_box(d.x1, d.y1, d.x2, d.y2) && (d.class as usize) < num_classes).then(|| clean_score(d.score, scored)).flatten();
+    fn to_detection(d: &BenchDetection) -> Detection => Detection { bbox: Xyxy::new(d.x1, d.y1, d.x2, d.y2), score: d.score, class: d.class };
+    fn prepare_all(samples: &[Sample], num_classes: usize, scored: bool) -> Vec<Prepared> => samples.par_iter().map(|s| prepare(s, num_classes, scored)).collect();
+    #[inline] pub(crate) fn box_area_f64(b: &Xyxy) -> f64 => (b.x2 as f64 - b.x1 as f64) * (b.y2 as f64 - b.y1 as f64) => "Signed f64 box area.";
+    #[inline] pub(crate) fn box_area_clamped_f64(b: &Xyxy) -> f64 => (b.x2 as f64 - b.x1 as f64).max(0.0) * (b.y2 as f64 - b.y1 as f64).max(0.0) => "Non-negative f64 box area.";
+    fn match_image(dets: &[Detection], truths: &[Truth]) -> (Vec<Option<f64>>, usize) => { let mut sc = MatchScratch::default(); let m = match_image_into(dets, truths, &mut sc); (sc.out, m) } => "Convenience wrapper for one-off matching.";
 }
 
 /// Cleans a detection confidence into `[0, 1]` with `-0.0` canonicalised to `+0.0` (so `total_cmp` and
@@ -113,14 +118,6 @@ fn clean_score(score: f32, scored: bool) -> Option<f32> {
     }
     let clamped = score.clamp(0.0, 1.0);
     Some(if clamped == 0.0 { 0.0 } else { clamped })
-}
-
-#[inline]
-fn valid_det_score(d: &BenchDetection, num_classes: usize, scored: bool) -> Option<f32> {
-    if !valid_box(d.x1, d.y1, d.x2, d.y2) || (d.class as usize) >= num_classes {
-        return None;
-    }
-    clean_score(d.score, scored)
 }
 
 /// The usable detections of a list at or above `min_score`, scores clamped (all 1 when unscored), sorted by
@@ -144,10 +141,6 @@ fn sorted_detections_above(
         .collect();
     out.sort_by(|a, b| b.score.total_cmp(&a.score));
     out
-}
-
-fn to_detection(d: &BenchDetection) -> Detection {
-    Detection { bbox: Xyxy::new(d.x1, d.y1, d.x2, d.y2), score: d.score, class: d.class }
 }
 
 /// An image ready for evaluation: cleaned truths and detections (input order) as folo-vision takes them.
@@ -186,10 +179,6 @@ fn prepare(s: &Sample, num_classes: usize, scored: bool) -> Prepared {
     Prepared { truths: clean_truths(&s.truths, num_classes), dets }
 }
 
-fn prepare_all(samples: &[Sample], num_classes: usize, scored: bool) -> Vec<Prepared> {
-    samples.par_iter().map(|s| prepare(s, num_classes, scored)).collect()
-}
-
 /// IoU in f64 with precomputed areas, bit-exact with `folo_vision::metrics::iou_f64`.
 #[inline]
 pub(crate) fn iou_with_areas(a: &Xyxy, a_area: f64, b: &Xyxy, b_area: f64) -> f64 {
@@ -204,16 +193,6 @@ pub(crate) fn iou_with_areas(a: &Xyxy, a_area: f64, b: &Xyxy, b_area: f64) -> f6
     let inter = w * h;
     let union = a_area + b_area - inter;
     if union > 0.0 { inter / union } else { 0.0 }
-}
-
-#[inline]
-pub(crate) fn box_area_f64(b: &Xyxy) -> f64 {
-    (b.x2 as f64 - b.x1 as f64) * (b.y2 as f64 - b.y1 as f64)
-}
-
-#[inline]
-pub(crate) fn box_area_clamped_f64(b: &Xyxy) -> f64 {
-    (b.x2 as f64 - b.x1 as f64).max(0.0) * (b.y2 as f64 - b.y1 as f64).max(0.0)
 }
 
 /// Reusable scratch buffers for [`match_image_into`].
@@ -322,13 +301,6 @@ pub(crate) fn match_image_canonical(dets: &[Detection], truths: &[Truth]) -> Vec
         |a, b| a.class.cmp(&b.class).then_with(|| crate::omni::eval::bbox_cmp(&a.bbox, &b.bbox)),
     );
     sc.out
-}
-
-/// Convenience wrapper for one-off matching.
-fn match_image(dets: &[Detection], truths: &[Truth]) -> (Vec<Option<f64>>, usize) {
-    let mut sc = MatchScratch::default();
-    let matched = match_image_into(dets, truths, &mut sc);
-    (sc.out, matched)
 }
 
 /// A detection of the unchanged images after matching.
@@ -466,10 +438,12 @@ fn find_bin<T: PartialOrd>(val: T, guess: usize, edges: &[T; BINS]) -> usize {
     b
 }
 
-/// The bin of a confidence: `k` for `k / 10 <= score < (k + 1) / 10` (edges as f32), 9 up to 1.
-#[inline]
-fn conf_bin(score: f32) -> usize {
-    find_bin(score, (score * BINS as f32) as usize, &CONF_EDGES)
+crate::short_fns! {
+    #[inline] fn conf_bin(score: f32) -> usize => find_bin(score, (score * BINS as f32) as usize, &CONF_EDGES) => "The bin of a confidence: `k` for `k / 10 <= score < (k + 1) / 10` (edges as f32), 9 up to 1.";
+    #[inline] fn iou_bin(iou: f64) -> usize => find_bin(iou, ((iou - 0.5) * 20.0) as usize, &IOU_EDGES) => "The IoU bin of a right detection: `k` for `0.5 + 0.05 k <= iou < 0.5 + 0.05 (k + 1)`, 9 up to 1.";
+    fn grid(i: usize) -> f32 => i as f32 / (GRID - 1) as f32 => "Confidence grid point `i` of the self-labeling curve (`i / 100` in f32, the value a score is compared with).";
+    fn kept_share(map: f32, clean: f32) -> f32 => if clean > 0.0 && clean.is_finite() && map.is_finite() { (map / clean).clamp(0.0, 1.0) } else { 0.0 } => "`min(1, map / clean)`, 0 when the unchanged mAP is 0 (or either input is non-finite).";
+    pub fn localization_axis(l: &BenchLocalization) -> f32 => l.mean_iou.filter(|m| m.is_finite()).map_or(0.0, |m| ((m - 0.5) / 0.5).clamp(0.0, 1.0)) => "The localization axis: `(mean IoU − 0.5) / 0.5`, 0 when nothing is right or `mean_iou` is non-finite.";
 }
 
 /// ECE over the detections from [`CALIBRATION_FLOOR`] up; `None` when there are none.
@@ -504,12 +478,6 @@ fn calibration(recs: &[Rec]) -> Option<BenchCalibration> {
     Some(BenchCalibration { ece: ece as f32, detections: n, bins })
 }
 
-/// The IoU bin of a right detection: `k` for `0.5 + 0.05 k <= iou < 0.5 + 0.05 (k + 1)`, 9 up to 1.
-#[inline]
-fn iou_bin(iou: f64) -> usize {
-    find_bin(iou, ((iou - 0.5) * 20.0) as usize, &IOU_EDGES)
-}
-
 /// Mean IoU and histogram of the right detections with a confidence of at least `conf`.
 fn localization(recs: &[Rec], conf: f32) -> BenchLocalization {
     let mut histogram = vec![0u64; BINS];
@@ -522,11 +490,6 @@ fn localization(recs: &[Rec], conf: f32) -> BenchLocalization {
         }
     }
     BenchLocalization { mean_iou: (n > 0).then_some((sum / n as f64) as f32), matches: n, histogram }
-}
-
-/// Confidence grid point `i` of the self-labeling curve (`i / 100` in f32, the value a score is compared with).
-fn grid(i: usize) -> f32 {
-    i as f32 / (GRID - 1) as f32
 }
 
 /// The highest grid index whose point is at most `score` (in `[0, 1]`).
@@ -559,14 +522,9 @@ impl Kept {
         }
     }
 
-    /// Precision at least [`TARGET_PRECISION`] (exactly, in integers: `10 · right >= 9 · labels`) on at least
-    /// [`MIN_LABELS`] labels.
-    fn precise(&self) -> bool {
-        self.labels >= MIN_LABELS && 10 * self.right >= 9 * self.labels
-    }
-
-    fn precision(&self) -> Option<f32> {
-        (self.labels > 0).then_some((self.right as f64 / self.labels as f64) as f32)
+    crate::short_fns! {
+        fn precise(&self) -> bool => self.labels >= MIN_LABELS && 10 * self.right >= 9 * self.labels => "Precision at least [`TARGET_PRECISION`] (exactly, in integers: `10 · right >= 9 · labels`) on at least [`MIN_LABELS`] labels.";
+        fn precision(&self) -> Option<f32> => (self.labels > 0).then_some((self.right as f64 / self.labels as f64) as f32);
     }
 }
 
@@ -638,11 +596,6 @@ pub fn map(samples: &[Sample], num_classes: usize, scored: bool) -> Map {
     Map { map50: rep.map50, map50_95: rep.map50_95 }
 }
 
-/// `min(1, map / clean)`, 0 when the unchanged mAP is 0 (or either input is non-finite).
-fn kept_share(map: f32, clean: f32) -> f32 {
-    if clean > 0.0 && clean.is_finite() && map.is_finite() { (map / clean).clamp(0.0, 1.0) } else { 0.0 }
-}
-
 /// The robustness axis from the unchanged images' mAP@0.5:0.95 and the mAPs of the variants that ran
 /// (`(condition, severity, map)`, any order). A condition of the plan counts only when every one of its planned
 /// severities ran; runs the plan does not name are ignored (the first one counts when a pair is given twice).
@@ -697,11 +650,6 @@ pub fn robustness(
         return None;
     }
     Some(BenchRobustness { retention: if den > 0.0 { (num / den) as f32 } else { 0.0 }, conditions })
-}
-
-/// The localization axis: `(mean IoU − 0.5) / 0.5`, 0 when nothing is right or `mean_iou` is non-finite.
-pub fn localization_axis(l: &BenchLocalization) -> f32 {
-    l.mean_iou.filter(|m| m.is_finite()).map_or(0.0, |m| ((m - 0.5) / 0.5).clamp(0.0, 1.0))
 }
 
 /// The score: `100 · Σ weight · axis / Σ weight` over the measured axes (calibration is `None` without

@@ -19,15 +19,14 @@ const GAP: u32 = 4;
 /// Boxes with both sides shorter than this many pixels on the sheet have no tag; it would hide them.
 pub(super) const MIN_TAGGED: i32 = 20;
 
-/// A box to draw on an image: a label, or a prediction with its confidence.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct BoxOverlay {
-    /// The box in pixels of its image.
-    pub bbox: Xyxy,
-    /// Class index.
-    pub class: u32,
-    /// Confidence shown after the class name.
-    pub conf: Option<f32>,
+pub_structs! {
+    /// A box to draw on an image: a label, or a prediction with its confidence.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct BoxOverlay {
+        pub bbox: Xyxy => "The box in pixels of its image.",
+        pub class: u32 => "Class index.",
+        pub conf: Option<f32> => "Confidence shown after the class name.",
+    }
 }
 
 impl From<&Detection> for BoxOverlay {

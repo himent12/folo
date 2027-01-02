@@ -10,30 +10,19 @@ use serde::{Deserialize, Serialize};
 /// Element count above which the pairwise and elementwise helpers switch to rayon.
 const PAR_THRESHOLD: usize = 1 << 15;
 
-/// A box as corners: `(x1, y1)` top-left, `(x2, y2)` bottom-right.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct Xyxy {
-    /// Left edge.
-    pub x1: f32,
-    /// Top edge.
-    pub y1: f32,
-    /// Right edge.
-    pub x2: f32,
-    /// Bottom edge.
-    pub y2: f32,
-}
-
-/// A box as centre and size.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct Cxcywh {
-    /// Centre x.
-    pub cx: f32,
-    /// Centre y.
-    pub cy: f32,
-    /// Width.
-    pub w: f32,
-    /// Height.
-    pub h: f32,
+crate::pub_structs! {
+    /// A box as corners: `(x1, y1)` top-left, `(x2, y2)` bottom-right.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+    pub struct Xyxy {
+        pub x1: f32 => "Left edge.", pub y1: f32 => "Top edge.",
+        pub x2: f32 => "Right edge.", pub y2: f32 => "Bottom edge.",
+    }
+    /// A box as centre and size.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+    pub struct Cxcywh {
+        pub cx: f32 => "Centre x.", pub cy: f32 => "Centre y.",
+        pub w: f32 => "Width.", pub h: f32 => "Height.",
+    }
 }
 
 impl Xyxy {
@@ -49,79 +38,23 @@ impl Xyxy {
         Self::new(self.x1 + dx, self.y1 + dy, self.x2 - dx, self.y2 - dy)
     }
 
-    /// A box from its corners.
-    #[inline]
-    pub const fn new(x1: f32, y1: f32, x2: f32, y2: f32) -> Self {
-        Self { x1, y1, x2, y2 }
-    }
-    /// From a `[x1, y1, x2, y2]` array.
-    #[inline]
-    pub const fn from_array(a: [f32; 4]) -> Self {
-        Self::new(a[0], a[1], a[2], a[3])
-    }
-    /// As a `[x1, y1, x2, y2]` array.
-    #[inline]
-    pub const fn to_array(self) -> [f32; 4] {
-        [self.x1, self.y1, self.x2, self.y2]
-    }
-    /// Width, clamped at zero for inverted boxes.
-    #[inline]
-    pub fn width(&self) -> f32 {
-        (self.x2 - self.x1).max(0.0)
-    }
-    /// Height, clamped at zero for inverted boxes.
-    #[inline]
-    pub fn height(&self) -> f32 {
-        (self.y2 - self.y1).max(0.0)
-    }
-    /// Area; zero for empty or inverted boxes.
-    #[inline]
-    pub fn area(&self) -> f32 {
-        self.width() * self.height()
-    }
-    /// Centre point `(cx, cy)`.
-    #[inline]
-    pub fn center(&self) -> (f32, f32) {
-        ((self.x1 + self.x2) * 0.5, (self.y1 + self.y2) * 0.5)
-    }
-    /// Convert to centre + size (preserves negative extents on inverted boxes).
-    #[inline]
-    pub fn to_cxcywh(self) -> Cxcywh {
-        Cxcywh {
-            cx: (self.x1 + self.x2) * 0.5,
-            cy: (self.y1 + self.y2) * 0.5,
-            w: self.x2 - self.x1,
-            h: self.y2 - self.y1,
-        }
-    }
-    /// Clip to the image rectangle `[0, width] x [0, height]`.
-    #[inline]
-    pub fn clip(self, width: f32, height: f32) -> Self {
-        Self {
-            x1: self.x1.clamp(0.0, width),
-            y1: self.y1.clamp(0.0, height),
-            x2: self.x2.clamp(0.0, width),
-            y2: self.y2.clamp(0.0, height),
-        }
-    }
-    /// Multiply x coordinates by `sx` and y coordinates by `sy`.
-    #[inline]
-    pub fn scale(self, sx: f32, sy: f32) -> Self {
-        Self { x1: self.x1 * sx, y1: self.y1 * sy, x2: self.x2 * sx, y2: self.y2 * sy }
-    }
-    /// Shift by `(dx, dy)`.
-    #[inline]
-    pub fn translate(self, dx: f32, dy: f32) -> Self {
-        Self { x1: self.x1 + dx, y1: self.y1 + dy, x2: self.x2 + dx, y2: self.y2 + dy }
-    }
-    /// Whether all four coordinates are finite (neither `NaN` nor `±Inf`).
-    #[inline]
-    pub(crate) fn is_finite(&self) -> bool {
-        self.x1.is_finite() && self.y1.is_finite() && self.x2.is_finite() && self.y2.is_finite()
-    }
-    #[inline]
-    pub(crate) fn collapsed_f64(&self) -> (f64, f64, f64, f64) {
-        (self.x1 as f64, self.y1 as f64, self.x2.max(self.x1) as f64, self.y2.max(self.y1) as f64)
+    crate::short_fns!(
+        #[inline] pub const fn new(x1: f32, y1: f32, x2: f32, y2: f32) -> Self => Self { x1, y1, x2, y2 } => "A box from its corners.";
+        #[inline] pub const fn from_array(a: [f32; 4]) -> Self => Self::new(a[0], a[1], a[2], a[3]) => "From a `[x1, y1, x2, y2]` array.";
+        #[inline] pub const fn to_array(self) -> [f32; 4] => [self.x1, self.y1, self.x2, self.y2] => "As a `[x1, y1, x2, y2]` array.";
+    );
+    crate::short_fns! {
+        #[inline] pub fn width(&self) -> f32 => (self.x2 - self.x1).max(0.0) => "Width, clamped at zero for inverted boxes.";
+        #[inline] pub fn height(&self) -> f32 => (self.y2 - self.y1).max(0.0) => "Height, clamped at zero for inverted boxes.";
+        #[inline] pub fn area(&self) -> f32 => self.width() * self.height() => "Area; zero for empty or inverted boxes.";
+        #[inline] pub fn center(&self) -> (f32, f32) => ((self.x1 + self.x2) * 0.5, (self.y1 + self.y2) * 0.5) => "Centre point `(cx, cy)`.";
+        #[inline] pub fn to_cxcywh(self) -> Cxcywh => Cxcywh { cx: (self.x1 + self.x2) * 0.5, cy: (self.y1 + self.y2) * 0.5, w: self.x2 - self.x1, h: self.y2 - self.y1 } => "Convert to centre + size (preserves negative extents on inverted boxes).";
+        #[inline] pub fn clip(self, width: f32, height: f32) -> Self => Self { x1: self.x1.clamp(0.0, width), y1: self.y1.clamp(0.0, height), x2: self.x2.clamp(0.0, width), y2: self.y2.clamp(0.0, height) } => "Clip to the image rectangle `[0, width] x [0, height]`.";
+        #[inline] pub fn scale(self, sx: f32, sy: f32) -> Self => Self { x1: self.x1 * sx, y1: self.y1 * sy, x2: self.x2 * sx, y2: self.y2 * sy } => "Multiply x coordinates by `sx` and y coordinates by `sy`.";
+        #[inline] pub fn translate(self, dx: f32, dy: f32) -> Self => Self { x1: self.x1 + dx, y1: self.y1 + dy, x2: self.x2 + dx, y2: self.y2 + dy } => "Shift by `(dx, dy)`.";
+        #[inline] pub(crate) fn is_finite(&self) -> bool => self.x1.is_finite() && self.y1.is_finite() && self.x2.is_finite() && self.y2.is_finite() => "Whether all four coordinates are finite (neither `NaN` nor `±Inf`).";
+        #[inline] pub(crate) fn collapsed_f64(&self) -> (f64, f64, f64, f64) => (self.x1 as f64, self.y1 as f64, self.x2.max(self.x1) as f64, self.y2.max(self.y1) as f64) => "Corner coordinates in `f64` with inverted extents collapsed.";
+        #[inline] pub fn contains_point(&self, x: f32, y: f32, eps: f32) -> bool => (x - self.x1).min(y - self.y1).min(self.x2 - x).min(self.y2 - y) > eps => "Whether the point lies strictly inside the box by more than `eps` on every side.";
     }
     /// Area of the intersection with `other` (zero when disjoint or non-finite).
     #[inline]
@@ -132,29 +65,15 @@ impl Xyxy {
         (self.x2.min(other.x2) - self.x1.max(other.x1)).max(0.0)
             * (self.y2.min(other.y2) - self.y1.max(other.y1)).max(0.0)
     }
-    /// Whether the point lies strictly inside the box by more than `eps` on every side.
-    #[inline]
-    pub fn contains_point(&self, x: f32, y: f32, eps: f32) -> bool {
-        (x - self.x1).min(y - self.y1).min(self.x2 - x).min(self.y2 - y) > eps
-    }
 }
 
 impl Cxcywh {
-    /// A box from its centre and size.
-    #[inline]
-    pub const fn new(cx: f32, cy: f32, w: f32, h: f32) -> Self {
-        Self { cx, cy, w, h }
-    }
-    /// Convert to corners.
-    #[inline]
-    pub fn to_xyxy(self) -> Xyxy {
-        let (hw, hh) = (self.w * 0.5, self.h * 0.5);
-        Xyxy { x1: self.cx - hw, y1: self.cy - hh, x2: self.cx + hw, y2: self.cy + hh }
-    }
-    /// Area; zero for negative sizes.
-    #[inline]
-    pub fn area(&self) -> f32 {
-        self.w.max(0.0) * self.h.max(0.0)
+    crate::short_fns!(
+        #[inline] pub const fn new(cx: f32, cy: f32, w: f32, h: f32) -> Self => Self { cx, cy, w, h } => "A box from its centre and size.";
+    );
+    crate::short_fns! {
+        #[inline] pub fn to_xyxy(self) -> Xyxy => { let (hw, hh) = (self.w * 0.5, self.h * 0.5); Xyxy { x1: self.cx - hw, y1: self.cy - hh, x2: self.cx + hw, y2: self.cy + hh } } => "Convert to corners.";
+        #[inline] pub fn area(&self) -> f32 => self.w.max(0.0) * self.h.max(0.0) => "Area; zero for negative sizes.";
     }
 }
 
@@ -169,19 +88,16 @@ impl From<Xyxy> for Cxcywh {
     }
 }
 
-/// Which overlap measure to compute.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum IouKind {
-    /// Intersection over union, in `[0, 1]`.
-    #[default]
-    Iou,
-    /// Generalised IoU: `IoU - (C - U) / C`; in `[-1, 1]`.
-    Giou,
-    /// Distance IoU: `IoU - rho² / c²`; in `[-1, 1]`.
-    Diou,
-    /// Complete IoU: DIoU minus `alpha * v`; in `[-1.5, 1]`.
-    Ciou,
+crate::pub_enums! {
+    /// Which overlap measure to compute.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    pub enum IouKind {
+        #[default] Iou => "Intersection over union, in `[0, 1]`.",
+        Giou => "Generalised IoU: `IoU - (C - U) / C`; in `[-1, 1]`.",
+        Diou => "Distance IoU: `IoU - rho² / c²`; in `[-1, 1]`.",
+        Ciou => "Complete IoU: DIoU minus `alpha * v`; in `[-1.5, 1]`.",
+    }
 }
 
 /// Plain IoU in `f64` for COCO/diagnostics matching (`0.0` for disjoint, degenerate, or non-finite boxes).
@@ -347,19 +263,16 @@ pub fn iou_matrix(a: &[Xyxy], b: &[Xyxy], kind: IouKind) -> Vec<f32> {
     out
 }
 
-/// The resize + pad that maps an original image into a letterboxed network input (`original * gain + pad`).
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Letterbox {
-    /// Uniform scale factor from original to letterboxed pixels.
-    pub gain: f32,
-    /// Left padding in letterboxed pixels.
-    pub pad_x: f32,
-    /// Top padding in letterboxed pixels.
-    pub pad_y: f32,
-    /// Width of the resized (unpadded) image inside the letterbox.
-    pub resized_w: u32,
-    /// Height of the resized (unpadded) image inside the letterbox.
-    pub resized_h: u32,
+crate::pub_structs! {
+    /// The resize + pad that maps an original image into a letterboxed network input (`original * gain + pad`).
+    #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+    pub struct Letterbox {
+        pub gain: f32 => "Uniform scale factor from original to letterboxed pixels.",
+        pub pad_x: f32 => "Left padding in letterboxed pixels.",
+        pub pad_y: f32 => "Top padding in letterboxed pixels.",
+        pub resized_w: u32 => "Width of the resized (unpadded) image inside the letterbox.",
+        pub resized_h: u32 => "Height of the resized (unpadded) image inside the letterbox.",
+    }
 }
 
 impl Letterbox {
@@ -382,23 +295,10 @@ impl Letterbox {
         }
     }
 
-    /// Map a box from original-image pixels into letterboxed pixels.
-    #[inline]
-    pub fn forward(&self, b: Xyxy) -> Xyxy {
-        b.scale(self.gain, self.gain).translate(self.pad_x, self.pad_y)
-    }
-
-    /// Map a box from letterboxed pixels back to original-image pixels (unclipped).
-    #[inline]
-    pub fn inverse(&self, b: Xyxy) -> Xyxy {
-        let inv = 1.0 / self.gain;
-        b.translate(-self.pad_x, -self.pad_y).scale(inv, inv)
-    }
-
-    /// Map a box back to original pixels and clip it to `src_w x src_h`.
-    #[inline]
-    pub fn inverse_clipped(&self, b: Xyxy, src_w: u32, src_h: u32) -> Xyxy {
-        self.inverse(b).clip(src_w as f32, src_h as f32)
+    crate::short_fns! {
+        #[inline] pub fn forward(&self, b: Xyxy) -> Xyxy => b.scale(self.gain, self.gain).translate(self.pad_x, self.pad_y) => "Map a box from original-image pixels into letterboxed pixels.";
+        #[inline] pub fn inverse(&self, b: Xyxy) -> Xyxy => { let inv = 1.0 / self.gain; b.translate(-self.pad_x, -self.pad_y).scale(inv, inv) } => "Map a box from letterboxed pixels back to original-image pixels (unclipped).";
+        #[inline] pub fn inverse_clipped(&self, b: Xyxy, src_w: u32, src_h: u32) -> Xyxy => self.inverse(b).clip(src_w as f32, src_h as f32) => "Map a box back to original pixels and clip it to `src_w x src_h`.";
     }
 }
 

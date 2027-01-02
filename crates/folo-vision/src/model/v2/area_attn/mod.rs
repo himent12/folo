@@ -97,30 +97,22 @@ pub fn effective_areas(h: usize, w: usize, max_areas: usize) -> usize {
     (1..=cap).rev().find(|&a| n.is_multiple_of(a)).unwrap_or(1)
 }
 
-/// Area Self-Attention block (`A2`) with `DWConv7×7` value PE and zero-init LayerScale residuals.
-///
-/// Tensor / child names: `qkv`, `pe`, `proj`, `gamma1`, `ffn1`, `ffn2`, `gamma2`.
-pub struct AreaAttentionBlock {
-    /// `Conv(c → 3·c, 1×1, act=Identity)` producing `[Q, K, V]`.
-    pub qkv: ConvBnAct,
-    /// `DWConv7×7(c → c, g=c, act=Identity)` residual positional encoding on spatial `V`.
-    pub pe: ConvBnAct,
-    /// `Conv(c → c, 1×1, act=Identity)` attention output projection.
-    pub proj: ConvBnAct,
-    /// Zero-initialized 1-D LayerScale `[c]` on the attention residual (`StandardGroups::bn`, no WD/Muon).
-    pub gamma1: Tensor,
-    /// `Conv(c → 2·c, 1×1, SiLU)` FFN expansion.
-    pub ffn1: ConvBnAct,
-    /// `Conv(2·c → c, 1×1, Identity)` FFN contraction.
-    pub ffn2: ConvBnAct,
-    /// Zero-initialized 1-D LayerScale `[c]` on the FFN residual (`StandardGroups::bn`, no WD/Muon).
-    pub gamma2: Tensor,
-    /// Channel width `C`.
-    pub channels: usize,
-    /// Number of attention heads (`channels % heads == 0`).
-    pub heads: usize,
-    /// Target number of spatial strips (`>= 1`).
-    pub areas: usize,
+crate::pub_structs! {
+    /// Area Self-Attention block (`A2`) with `DWConv7×7` value PE and zero-init LayerScale residuals.
+    ///
+    /// Tensor / child names: `qkv`, `pe`, `proj`, `gamma1`, `ffn1`, `ffn2`, `gamma2`.
+    pub struct AreaAttentionBlock {
+        pub qkv: ConvBnAct => "`Conv(c → 3·c, 1×1, act=Identity)` producing `[Q, K, V]`.",
+        pub pe: ConvBnAct => "`DWConv7×7(c → c, g=c, act=Identity)` residual positional encoding on spatial `V`.",
+        pub proj: ConvBnAct => "`Conv(c → c, 1×1, act=Identity)` attention output projection.",
+        pub gamma1: Tensor => "Zero-initialized 1-D LayerScale `[c]` on the attention residual (`StandardGroups::bn`, no WD/Muon).",
+        pub ffn1: ConvBnAct => "`Conv(c → 2·c, 1×1, SiLU)` FFN expansion.",
+        pub ffn2: ConvBnAct => "`Conv(2·c → c, 1×1, Identity)` FFN contraction.",
+        pub gamma2: Tensor => "Zero-initialized 1-D LayerScale `[c]` on the FFN residual (`StandardGroups::bn`, no WD/Muon).",
+        pub channels: usize => "Channel width `C`.",
+        pub heads: usize => "Number of attention heads (`channels % heads == 0`).",
+        pub areas: usize => "Target number of spatial strips (`>= 1`).",
+    }
 }
 
 impl AreaAttentionBlock {

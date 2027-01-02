@@ -54,13 +54,10 @@ impl Named {
     }
 }
 
-fn hex(digest: &[u8]) -> String {
-    digest.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// The last part of `path`. Only `/` and paths that end in `..` have none.
-fn file_name(path: &Path) -> String {
-    path.file_name().map_or("?".into(), |name| name.to_string_lossy().into_owned())
+short_fns! {
+    fn hex(digest: &[u8]) -> String => digest.iter().map(|b| format!("{b:02x}")).collect();
+    fn file_name(path: &Path) -> String => path.file_name().map_or("?".into(), |name| name.to_string_lossy().into_owned()) => "The last part of `path`. Only `/` and paths that end in `..` have none.";
+    fn or_none<T: Serialize>(files: &[T]) -> Value => if files.is_empty() { json!(NONE) } else { json!(files) };
 }
 
 /// Refuses an image cache that a run with [`TrainConfig::start_record`] cannot use. The trainer does that too. A program
@@ -129,10 +126,6 @@ fn program() -> Result<Named> {
     Named::read(file_name(&path), running)
 }
 
-fn or_none<T: Serialize>(files: &[T]) -> Value {
-    if files.is_empty() { json!(NONE) } else { json!(files) }
-}
-
 impl Trainer {
     /// Before the first step: writes the start record of a new run, or compares a resumed run with its own.
     pub(super) fn keep_start_record(&mut self) -> Result<()> {
@@ -172,10 +165,9 @@ impl Trainer {
         }
     }
 
-    /// Adds the run's start record to the header of a weights file. Checkpoints have it with the other extra entries.
-    pub(super) fn name_start_record(&self, extra: &mut BTreeMap<String, String>) {
-        let key = Metadata::START_RECORD;
-        extra.extend(self.extra_meta.get(key).map(|v| (key.to_string(), v.clone())));
+    short_fns! {
+        pub(super) fn name_start_record(&self, extra: &mut BTreeMap<String, String>) => { let key = Metadata::START_RECORD; extra.extend(self.extra_meta.get(key).map(|v| (key.to_string(), v.clone()))); } => "Adds the run's start record to the header of a weights file. Checkpoints have it with the other extra entries.";
+        fn start_weights(&self) -> &str => self.sources.as_ref().map_or(NONE, |s| &s.weights) => "The SHA-256 of the start weights, or `none`.";
     }
 
     fn write_start_record(&mut self, dir: &Path, inputs: &Inputs) -> Result<()> {
@@ -325,11 +317,6 @@ impl Trainer {
             format!("start record: {} are unchanged since the start of the run", inputs.count()),
         ));
         Ok(())
-    }
-
-    /// The SHA-256 of the start weights, or `none`.
-    fn start_weights(&self) -> &str {
-        self.sources.as_ref().map_or(NONE, |s| &s.weights)
     }
 
     fn teacher_files(&self) -> Result<Vec<Named>> {

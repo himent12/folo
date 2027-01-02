@@ -34,19 +34,51 @@ pub(crate) fn run_branches<T: Send>(
 /// The level names of the head, `p3 p4 p5` (strides 8, 16, 32).
 pub const LEVELS: [&str; 3] = ["p3", "p4", "p5"];
 
-/// `box_L` of MODEL.md §6.1. The two hidden widths may differ on a compact Nano head.
-/// Tensor names: `conv0.*`, `conv1.*`, `out.{weight, bias}`.
-pub struct BoxBranch {
-    /// First 3×3 convolution, from the feature pyramid.
-    pub conv0: ConvBnAct,
-    /// Second 3×3 convolution, producing `c_box` channels.
-    pub conv1: ConvBnAct,
-    /// `Conv2d(c_box → 4·reg_max, 1×1)` with bias.
-    pub out: Conv2d,
+crate::pub_structs! {
+    /// `box_L` of MODEL.md §6.1. The two hidden widths may differ on a compact Nano head.
+    /// Tensor names: `conv0.*`, `conv1.*`, `out.{weight, bias}`.
+    pub struct BoxBranch {
+        pub conv0: ConvBnAct => "First 3×3 convolution, from the feature pyramid.",
+        pub conv1: ConvBnAct => "Second 3×3 convolution, producing `c_box` channels.",
+        pub out: Conv2d => "`Conv2d(c_box → 4·reg_max, 1×1)` with bias.",
+    }
+    /// `cls_L` of MODEL.md §6.1: `DWConv(C_L, 3)`, `Conv(C_L→c_cls, 1)`, `DWConv(c_cls, 3)`, `Conv(c_cls→c_cls, 1)`,
+    /// `Conv2d(c_cls → nc, 1×1)`. Tensor names: `dw0.*`, `pw0.*`, `dw1.*`, `pw1.*`, `out.{weight, bias}`.
+    pub struct ClsBranch {
+        pub dw0: ConvBnAct => "`DWConv(C_L, 3)`.",
+        pub pw0: ConvBnAct => "`Conv(C_L→c_cls, 1, 1)`.",
+        pub dw1: ConvBnAct => "`DWConv(c_cls, 3)`.",
+        pub pw1: ConvBnAct => "`Conv(c_cls→c_cls, 1, 1)`.",
+        pub out: Conv2d => "`Conv2d(c_cls → nc, 1×1)` with bias: the class-output layer FORMAT.md's partial loading skips.",
+    }
+    /// One head level: its box and class branches.
+    pub struct HeadLevel {
+        pub box_branch: BoxBranch => "The box branch, `head.box.L.*` (`head.o2o.box.L.*` in the one-to-one branch).",
+        pub cls_branch: ClsBranch => "The class branch, `head.cls.L.*` (`head.o2o.cls.L.*`).",
+        pub stride: u32 => "The level's stride.",
+    }
+    /// The detect head (MODEL.md §6): the one-to-many branch (`head.box.L.*`, `head.cls.L.*`) and, with
+    /// `head = "o2o"`, the one-to-one branch (`head.o2o.box.L.*`, `head.o2o.cls.L.*`, §6.6) of the same structure.
+    ///
+    /// Canonical order (MODEL.md §5): for each level `p3, p4, p5` in turn, `box.conv0, box.conv1, box.out,
+    /// cls.dw0, cls.pw0, cls.dw1, cls.pw1, cls.out`, then the same for the one-to-one branch. That is also the order
+    /// the weights are drawn in, so the one-to-many branch of an `o2o` model starts as that of an `o2m` model.
+    pub struct Detect {
+        pub levels: Vec<HeadLevel> => "The levels `p3, p4, p5`.",
+        pub o2o: Option<Vec<HeadLevel>> => "The one-to-one branch's levels (`head = \"o2o\"`), or `None`.",
+        pub c_box: usize => "Width presented to the final box projection, 32 on compact Nano heads.",
+        pub c_cls: usize => "Class branch width, `cls_channels.unwrap_or_else(|| max(C_P3, min(nc, 100)))`.",
+        pub reg_max: usize => "DFL bins.",
+        pub num_classes: usize => "Number of classes.",
+        pub o2o_detach: bool => "Whether [`Detect::forward_o2o`] detaches its inputs while gradients are recorded (§6.6; the default). `false` lets the one-to-one loss train the backbone and neck too (`o2o_attached_epochs`, MODEL.md §6.6).",
+    }
 }
 
 impl_module_children!(BoxBranch => conv0, conv1, out);
 impl_fuse!(BoxBranch => conv0, conv1);
+impl_module_children!(ClsBranch => dw0, pw0, dw1, pw1, out);
+impl_fuse!(ClsBranch => dw0, pw0, dw1, pw1);
+impl_fuse!(HeadLevel => box_branch, cls_branch);
 
 impl BoxBranch {
     /// Forward returning `(box_logits [B, 4·reg_max, H, W], conv0_feat [B, hidden, H, W])` for CrossKD.
@@ -62,24 +94,6 @@ impl Forward for BoxBranch {
         self.out.forward(&self.conv1.forward(&self.conv0.forward(x)?)?)
     }
 }
-
-/// `cls_L` of MODEL.md §6.1: `DWConv(C_L, 3)`, `Conv(C_L→c_cls, 1)`, `DWConv(c_cls, 3)`, `Conv(c_cls→c_cls, 1)`,
-/// `Conv2d(c_cls → nc, 1×1)`. Tensor names: `dw0.*`, `pw0.*`, `dw1.*`, `pw1.*`, `out.{weight, bias}`.
-pub struct ClsBranch {
-    /// `DWConv(C_L, 3)`.
-    pub dw0: ConvBnAct,
-    /// `Conv(C_L→c_cls, 1, 1)`.
-    pub pw0: ConvBnAct,
-    /// `DWConv(c_cls, 3)`.
-    pub dw1: ConvBnAct,
-    /// `Conv(c_cls→c_cls, 1, 1)`.
-    pub pw1: ConvBnAct,
-    /// `Conv2d(c_cls → nc, 1×1)` with bias: the class-output layer FORMAT.md's partial loading skips.
-    pub out: Conv2d,
-}
-
-impl_module_children!(ClsBranch => dw0, pw0, dw1, pw1, out);
-impl_fuse!(ClsBranch => dw0, pw0, dw1, pw1);
 
 impl ClsBranch {
     /// Forward returning `(cls_logits [B, nc, H, W], pw0_feat [B, c_cls, H, W])` for CrossKD.
@@ -97,18 +111,6 @@ impl Forward for ClsBranch {
         self.out.forward(&y)
     }
 }
-
-/// One head level: its box and class branches.
-pub struct HeadLevel {
-    /// The box branch, `head.box.L.*` (`head.o2o.box.L.*` in the one-to-one branch).
-    pub box_branch: BoxBranch,
-    /// The class branch, `head.cls.L.*` (`head.o2o.cls.L.*`).
-    pub cls_branch: ClsBranch,
-    /// The level's stride.
-    pub stride: u32,
-}
-
-impl_fuse!(HeadLevel => box_branch, cls_branch);
 
 impl HeadLevel {
     /// MODEL.md §6.1's branches of one level with `c` input channels, drawn from `init` in canonical order.
@@ -176,30 +178,6 @@ impl std::str::FromStr for HeadMode {
             other => Err(format!("unknown head `{other}` (expected o2m or o2o)")),
         }
     }
-}
-
-/// The detect head (MODEL.md §6): the one-to-many branch (`head.box.L.*`, `head.cls.L.*`) and, with
-/// `head = "o2o"`, the one-to-one branch (`head.o2o.box.L.*`, `head.o2o.cls.L.*`, §6.6) of the same structure.
-///
-/// Canonical order (MODEL.md §5): for each level `p3, p4, p5` in turn, `box.conv0, box.conv1, box.out,
-/// cls.dw0, cls.pw0, cls.dw1, cls.pw1, cls.out`, then the same for the one-to-one branch. That is also the order
-/// the weights are drawn in, so the one-to-many branch of an `o2o` model starts as that of an `o2m` model.
-pub struct Detect {
-    /// The levels `p3, p4, p5`.
-    pub levels: Vec<HeadLevel>,
-    /// The one-to-one branch's levels (`head = "o2o"`), or `None`.
-    pub o2o: Option<Vec<HeadLevel>>,
-    /// Width presented to the final box projection, 32 on compact Nano heads.
-    pub c_box: usize,
-    /// Class branch width, `cls_channels.unwrap_or_else(|| max(C_P3, min(nc, 100)))`.
-    pub c_cls: usize,
-    /// DFL bins.
-    pub reg_max: usize,
-    /// Number of classes.
-    pub num_classes: usize,
-    /// Whether [`Detect::forward_o2o`] detaches its inputs while gradients are recorded (§6.6; the default).
-    /// `false` lets the one-to-one loss train the backbone and neck too (`o2o_attached_epochs`, MODEL.md §6.6).
-    pub o2o_detach: bool,
 }
 
 impl Detect {

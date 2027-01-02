@@ -8,15 +8,10 @@ use folo_core::Device;
 use crate::error::{Error, Result};
 use crate::model::{Detector, FoloModel};
 
-/// Whether a run on `device` can use mixed precision (`amp`), switching tensor cores on if disabled.
-pub fn amp_support(device: Device) -> Result<()> {
-    amp_check(device, true)
-}
-
-/// [`amp_support`]'s answer without switching anything on.
-pub fn amp_available(device: Device) -> Result<()> {
-    amp_check(device, false)
-}
+short_fns!(
+    pub fn amp_support(device: Device) -> Result<()> => amp_check(device, true) => "Whether a run on `device` can use mixed precision (`amp`), switching tensor cores on if disabled.";
+    pub fn amp_available(device: Device) -> Result<()> => amp_check(device, false) => "[`amp_support`]'s answer without switching anything on.";
+);
 
 fn amp_check(device: Device, activate: bool) -> Result<()> {
     let why = if device.is_cpu() {
@@ -53,34 +48,13 @@ fn place_on<M>(
     }
     Ok(model)
 }
-/// Put a freshly built (CPU) [`FoloModel`] on `device`.
-pub fn place_model(model: FoloModel, device: Device) -> Result<FoloModel> {
-    place_on(model, device, FoloModel::to_device)
-}
-pub(super) fn place_detector(model: Detector, device: Device) -> Result<Detector> {
-    place_on(model, device, Detector::to_device)
-}
-/// Whether [`place_model`] can put a model on `device`.
-pub fn can_place(device: Device) -> Result<()> {
-    if device.is_cpu() || folo_core::backend::backend(device).is_ok() {
-        Ok(())
-    } else {
-        Err(device_not_found(device))
-    }
-}
-
-/// The device of `auto`: the registered `gpu:0`, else the CPU. A software adapter is no reason to leave the CPU unless
-/// `FOLO_GPU_ADAPTER` asks for it ([`folo_gpu::auto_may_use`]).
-pub(crate) fn auto_device() -> Device {
-    let gpu = Device::Gpu(0);
-    let usable = folo_core::backend::backend(gpu).is_ok() && folo_gpu::auto_may_use(gpu);
-    if usable { gpu } else { Device::Cpu }
-}
-
-/// Whether `spec` asks for all discovered local hardware GPUs (`gpu:all` / `cuda:all`).
-pub fn is_all_gpus_spec(spec: &str) -> bool {
-    matches!(spec.trim().to_ascii_lowercase().as_str(), "gpu:all" | "cuda:all")
-}
+short_fns!(
+    pub fn place_model(model: FoloModel, device: Device) -> Result<FoloModel> => place_on(model, device, FoloModel::to_device) => "Put a freshly built (CPU) [`FoloModel`] on `device`.";
+    pub(super) fn place_detector(model: Detector, device: Device) -> Result<Detector> => place_on(model, device, Detector::to_device) => "Put a freshly built (CPU) [`Detector`] on `device`.";
+    pub fn can_place(device: Device) -> Result<()> => if device.is_cpu() || folo_core::backend::backend(device).is_ok() { Ok(()) } else { Err(device_not_found(device)) } => "Whether [`place_model`] can put a model on `device`.";
+    pub(crate) fn auto_device() -> Device => { let gpu = Device::Gpu(0); if folo_core::backend::backend(gpu).is_ok() && folo_gpu::auto_may_use(gpu) { gpu } else { Device::Cpu } } => "The device of `auto`: the registered `gpu:0`, else the CPU. A software adapter is no reason to leave the CPU unless `FOLO_GPU_ADAPTER` asks for it ([`folo_gpu::auto_may_use`]).";
+    pub fn is_all_gpus_spec(spec: &str) -> bool => matches!(spec.trim().to_ascii_lowercase().as_str(), "gpu:all" | "cuda:all") => "Whether `spec` asks for all discovered local hardware GPUs (`gpu:all` / `cuda:all`).";
+);
 
 fn adapter_type_rank(device_type: &str) -> u32 {
     match device_type {

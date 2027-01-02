@@ -11,28 +11,24 @@ use crate::error::{Error, Result};
 use crate::model::copy_named_tensors;
 use crate::train::TrainConfig;
 
-/// The optimizer, its schedule and the weight average of a run.
-pub(crate) struct Recipe {
-    pub optimizer: OptimKind,
-    pub lr0: f64,
-    /// The last learning rate as a fraction of `lr0`.
-    pub lrf: f64,
-    pub decay: DecayKind,
-    pub momentum: f64,
-    /// Weight decay in proportion to the gradients of a step, which may be a sum over images or their mean.
-    pub weight_decay: f64,
-    pub epochs: u64,
-    /// Batches in an epoch.
-    pub batches: usize,
-    /// Batches whose gradients make a step.
-    pub accumulate: usize,
-    pub warmup_epochs: f64,
-    pub warmup_bias_lr: f64,
-    pub warmup_momentum: f64,
-    /// Largest norm of all gradients together, or 0 for no limit.
-    pub clip_grad_norm: f64,
-    /// Whether to average the weights.
-    pub ema: bool,
+pub_structs! {
+    /// The optimizer, its schedule and the weight average of a run.
+    pub(crate) struct Recipe {
+        pub optimizer: OptimKind => "Optimizer update rule.",
+        pub lr0: f64 => "Initial learning rate.",
+        pub lrf: f64 => "The last learning rate as a fraction of `lr0`.",
+        pub decay: DecayKind => "Learning-rate decay curve.",
+        pub momentum: f64 => "Momentum (or AdamW beta1).",
+        pub weight_decay: f64 => "Weight decay in proportion to the gradients of a step, which may be a sum over images or their mean.",
+        pub epochs: u64 => "Total training epochs.",
+        pub batches: usize => "Batches in an epoch.",
+        pub accumulate: usize => "Batches whose gradients make a step.",
+        pub warmup_epochs: f64 => "Warmup duration in epochs.",
+        pub warmup_bias_lr: f64 => "Initial bias learning rate during warmup.",
+        pub warmup_momentum: f64 => "Initial momentum during warmup.",
+        pub clip_grad_norm: f64 => "Largest norm of all gradients together, or 0 for no limit.",
+        pub ema: bool => "Whether to average the weights.",
+    }
 }
 
 /// The loss of a batch.
@@ -109,9 +105,13 @@ impl<M: Module> Stepper<M> {
         })
     }
 
-    /// The weights to use: the average when there is one, else the model being trained.
-    pub fn best(&self) -> &M {
-        self.ema.as_ref().map_or(&self.model, ModelEma::module)
+    short_fns! {
+        pub fn best(&self) -> &M => self.ema.as_ref().map_or(&self.model, ModelEma::module) => "The weights to use: the average when there is one, else the model being trained.";
+        pub fn configure(&mut self, f: impl Fn(&mut M) -> Result<()>) -> Result<()> => { f(&mut self.model)?; self.ema.as_mut().map_or(Ok(()), |ema| ema.with_module_mut(&f)) } => "Changes the settings of both models, not their weights.";
+        pub fn steps(&self) -> u64 => self.opt.step_count() => "Optimizer steps so far.";
+        pub fn lr(&self) -> f64 => self.opt.groups()[0].lr => "Learning rate of the weights in the last step.";
+        pub fn drop_gradients(&mut self) => { self.acc.zero(); (self.images, self.learns) = (0, false); } => "Forgets the gradients summed so far. The running statistics stay as they are.";
+        fn diverged(&self, what: &str) -> Error => Error::Failed(format!("{what} after {} optimizer steps: lower lr0", self.steps()));
     }
 
     /// Ends the training and returns the weights of [`Stepper::best`], in evaluation mode.
@@ -121,22 +121,6 @@ impl<M: Module> Stepper<M> {
         }
         self.model.eval();
         Ok(self.model)
-    }
-
-    /// Changes the settings of both models, not their weights.
-    pub fn configure(&mut self, f: impl Fn(&mut M) -> Result<()>) -> Result<()> {
-        f(&mut self.model)?;
-        self.ema.as_mut().map_or(Ok(()), |ema| ema.with_module_mut(&f))
-    }
-
-    /// Optimizer steps so far.
-    pub fn steps(&self) -> u64 {
-        self.opt.step_count()
-    }
-
-    /// Learning rate of the weights in the last step.
-    pub fn lr(&self) -> f64 {
-        self.opt.groups()[0].lr
     }
 
     /// Learns from one batch: `forward` runs the model in training mode and returns the loss. The optimizer steps once
@@ -213,16 +197,6 @@ impl<M: Module> Stepper<M> {
             self.norms.restore()?;
         }
         result
-    }
-
-    /// Forgets the gradients summed so far. The running statistics stay as they are.
-    pub fn drop_gradients(&mut self) {
-        self.acc.zero();
-        (self.images, self.learns) = (0, false);
-    }
-
-    fn diverged(&self, what: &str) -> Error {
-        Error::Failed(format!("{what} after {} optimizer steps: lower lr0", self.steps()))
     }
 }
 

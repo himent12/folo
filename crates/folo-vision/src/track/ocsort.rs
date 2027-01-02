@@ -23,36 +23,25 @@ use super::shape::{Candidate, Shape, canonical};
 use super::store::{MOST_STEPS, Memory, Track, TrackState, TrackStore};
 use super::{CoastingTrack, TrackConfig, TrackedDetection};
 
-/// Settings for [`OcSortTracker`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct OcSortConfig {
-    /// The thresholds shared with ByteTrack. `match_iou` also applies to recovery (the paper uses `0.3`).
-    /// `low_thresh` and `second_match_iou` count only with `use_low_scores`, and `tentative_match_iou` never, since
-    /// tentative tracks compete with all others.
-    pub track: TrackConfig,
-    /// Frames over which the direction of motion is measured. Default `3`.
-    pub delta_t: u32,
-    /// Weight of the direction in the matching cost. `0.0` leaves plain IoU. Default `0.2`.
-    pub inertia: f32,
-    /// Match the tracks that are left to low-confidence detections before recovery. Unlike ByteTrack's second stage,
-    /// this includes lost and tentative tracks, as in the authors' code. Default `false`.
-    pub use_low_scores: bool,
-    /// How to find camera motion when a frame comes with pixels. Default [`GmcMethod::None`], as in the paper.
-    pub gmc: GmcMethod,
-}
-
-impl Default for OcSortConfig {
-    fn default() -> Self {
-        OcSortConfig {
-            track: TrackConfig::default(),
-            delta_t: 3,
-            inertia: 0.2,
-            use_low_scores: false,
-            gmc: GmcMethod::None,
-        }
+crate::pub_structs! {
+    /// Settings for [`OcSortTracker`].
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct OcSortConfig {
+        pub track: TrackConfig => "The thresholds shared with ByteTrack. `match_iou` also applies to recovery (the paper uses `0.3`). `low_thresh` and `second_match_iou` count only with `use_low_scores`, and `tentative_match_iou` never, since tentative tracks compete with all others.",
+        pub delta_t: u32 => "Frames over which the direction of motion is measured. Default `3`.",
+        pub inertia: f32 => "Weight of the direction in the matching cost. `0.0` leaves plain IoU. Default `0.2`.",
+        pub use_low_scores: bool => "Match the tracks that are left to low-confidence detections before recovery. Unlike ByteTrack's second stage, this includes lost and tentative tracks, as in the authors' code. Default `false`.",
+        pub gmc: GmcMethod => "How to find camera motion when a frame comes with pixels. Default [`GmcMethod::None`], as in the paper.",
     }
 }
+crate::impl_default!(OcSortConfig {
+    track: TrackConfig::default(),
+    delta_t: 3,
+    inertia: 0.2,
+    use_low_scores: false,
+    gmc: GmcMethod::None,
+});
 
 impl OcSortConfig {
     /// Validate all thresholds.

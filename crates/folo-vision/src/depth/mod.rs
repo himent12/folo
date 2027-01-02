@@ -47,15 +47,12 @@ mod model;
 mod tests;
 mod train;
 
-use folo_core::no_grad;
 use folo_data::Image;
 use folo_data::dataset::depth::{DepthDataset, DepthMap};
-use folo_data::dataset::task::Unreadable;
-use rayon::prelude::*;
 
 use crate::error::{Error, Result};
 use crate::predict::InputSize;
-use crate::task_head::network_input;
+use crate::task_head::{predict_batch, read_batches};
 
 pub use colormap::{Colormap, colorize};
 pub use eval::{DepthEvalConfig, DepthEvaluator, DepthMetrics, DepthReport, depth_maps};
@@ -80,13 +77,10 @@ impl FoloDepthModel {
 
     /// [`FoloDepthModel::predict`] with depth maps of the given `[width, height]`.
     fn predict_at(&self, images: &[Image], sizes: &[[u32; 2]], size: InputSize) -> Result<Vec<DepthMap>> {
-        if images.is_empty() {
-            return Ok(Vec::new());
-        }
-        let _g = no_grad();
-        let (input, mut letterboxes) = network_input(images, size, self.detector())?;
-        letterboxes.iter_mut().zip(sizes).for_each(|(lb, &size)| lb.orig = size);
-        depth_maps(&self.forward(&input)?, &letterboxes)
+        predict_batch(images, size, self.detector(), |input, mut letterboxes| {
+            letterboxes.iter_mut().zip(sizes).for_each(|(lb, &size)| lb.orig = size);
+            depth_maps(&self.forward(&input)?, &letterboxes)
+        })
     }
 
     /// Measures the model on a dataset, at the resolution of its depth maps. The model must be in evaluation mode.
@@ -103,27 +97,20 @@ impl FoloDepthModel {
             return Err(Error::Dataset("the dataset has no images".into()));
         }
         let mut eval = DepthEvaluator::new(*cfg)?;
-        let batch = batch.max(1);
-        let mut unreadable = Vec::new();
-        for start in (0..data.len()).step_by(batch) {
-            let range = start..(start + batch).min(data.len());
-            let samples: Vec<_> = range.into_par_iter().map(|i| (i, data.get(i))).collect();
-            let (mut images, mut truths) = (Vec::with_capacity(batch), Vec::with_capacity(batch));
-            for (index, sample) in samples {
-                match sample {
-                    Ok(s) => {
-                        images.push(s.image);
-                        truths.push(s.depth);
-                    }
-                    Err(e) if unreadable.len() + 1 == data.len() => return Err(e.into()),
-                    Err(e) => unreadable.push(Unreadable { index, reason: e.to_string() }),
+        let unreadable = read_batches(
+            data.len(),
+            |i| data.get(i),
+            batch,
+            |samples| {
+                let (images, truths): (Vec<_>, Vec<_>) =
+                    samples.into_iter().map(|s| (s.image, s.depth)).unzip();
+                let sizes: Vec<_> = truths.iter().map(|t| [t.width, t.height]).collect();
+                for (pred, truth) in self.predict_at(&images, &sizes, imgsz.into())?.iter().zip(&truths) {
+                    eval.add_image(pred, truth)?;
                 }
-            }
-            let sizes: Vec<_> = truths.iter().map(|t| [t.width, t.height]).collect();
-            for (pred, truth) in self.predict_at(&images, &sizes, imgsz.into())?.iter().zip(&truths) {
-                eval.add_image(pred, truth)?;
-            }
-        }
+                Ok(())
+            },
+        )?;
         let report = eval.compute();
         if report.images == 0 {
             return Err(no_depth("validation", cfg.range));

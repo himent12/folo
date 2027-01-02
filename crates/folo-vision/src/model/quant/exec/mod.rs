@@ -471,13 +471,23 @@ impl<'a> Int8<'a> {
 impl<'a> Exec for Int8<'a> {
     type A = QAct<'a>;
 
-    fn wants_f32(&self, name: &str, conv: &ConvBnAct) -> bool {
-        self.plan.is_f32(name) || !static_int8_able(conv)
-    }
-
-    fn wants_f32_rep(&self, name: &str, rep: &WsQARepConv3x3) -> bool {
-        self.plan.is_f32(name) || !static_int8_able_rep(rep)
-    }
+    crate::short_fns!(
+        fn wants_f32(&self, name: &str, conv: &ConvBnAct) -> bool => self.plan.is_f32(name) || !static_int8_able(conv);
+        fn wants_f32_rep(&self, name: &str, rep: &WsQARepConv3x3) -> bool => self.plan.is_f32(name) || !static_int8_able_rep(rep);
+        fn stem_v2(&mut self, name: &str, stem: &StemV2, x: &Tensor) -> Result<QAct<'a>> => self.stem_v2_impl(name, stem, x);
+        fn conv(&mut self, name: &str, conv: &ConvBnAct, parts: &[&QAct<'a>], res: Option<&QAct<'a>>) -> Result<QAct<'a>> => self.conv_u8_or_f32(name, conv, parts, res, false);
+        fn conv_f32_out(&mut self, name: &str, conv: &ConvBnAct, parts: &[&QAct<'a>], res: Option<&QAct<'a>>) -> Result<QAct<'a>> => self.conv_u8_or_f32(name, conv, parts, res, true);
+        fn rep_conv(&mut self, name: &str, rep: &WsQARepConv3x3, x: &QAct<'a>, out_f32: bool) -> Result<QAct<'a>> => self.rep_conv_impl(name, rep, x, out_f32);
+        fn conv_f32(&mut self, name: &str, conv: &ConvBnAct, x: &QAct<'a>) -> Result<Tensor> => self.run_conv_to_f32(name, conv, &[x], self.plan.is_f32(name));
+        fn conv_out_f32(&mut self, name: &str, conv: &ConvBnAct, parts: &[&QAct<'a>]) -> Result<Tensor> => { let (_, is_f32) = self.boundary_for(name, conv.conv.config().out_channels)?; self.run_conv_to_f32(name, conv, parts, is_f32) };
+        fn dequantize_fullpad_gate(&mut self, x: &QAct<'a>, gate: &FullPadGate, g_scene: &Tensor) -> Result<Tensor> => self.dequantize_fullpad_gate_impl(x, gate, g_scene);
+        fn finalize_v2_head_inputs(&mut self, out3_raw: &QAct<'a>, out4_raw: &QAct<'a>, out5: Tensor, pad_p3: Option<&FullPadGate>, pad_p4: Option<&FullPadGate>, mhc_mix: &BirkhoffNeckMix, g_scene: &Tensor) -> Result<[Tensor; 3]> => self.finalize_v2_head_inputs_impl(out3_raw, out4_raw, out5, pad_p3, pad_p4, mhc_mix, g_scene);
+        fn quantize(&mut self, name: &str, x: &Tensor) -> Result<QAct<'a>> => { let (bg, _) = self.boundary_for(name, x.dims4()?.1)?; QAct::from_f32_lazy(x.clone(), bg) };
+        fn dequantize(&mut self, x: &QAct<'a>) -> Result<Tensor> => x.to_f32();
+        fn upsample2(&mut self, x: &QAct<'a>) -> Result<QAct<'a>> => self.upsample2_for(x, true);
+        fn space_to_depth2_parts(&mut self, x: &QAct<'a>, consumer_is_f32: bool) -> Result<[QAct<'a>; 4]> => self.space_to_depth2_parts_impl(x, consumer_is_f32);
+        fn dims(&self, x: &QAct<'a>) -> [usize; 4] => x.dims();
+    );
 
     fn stem(&mut self, name: &str, conv: &ConvBnAct, x: &Tensor) -> Result<QAct<'a>> {
         use folo_nn::Forward;
@@ -525,49 +535,6 @@ impl<'a> Exec for Int8<'a> {
         self.f32_stem_fallback(x, bg, |inp| conv.forward(inp))
     }
 
-    fn stem_v2(&mut self, name: &str, stem: &StemV2, x: &Tensor) -> Result<QAct<'a>> {
-        self.stem_v2_impl(name, stem, x)
-    }
-
-    fn conv(
-        &mut self,
-        name: &str,
-        conv: &ConvBnAct,
-        parts: &[&QAct<'a>],
-        res: Option<&QAct<'a>>,
-    ) -> Result<QAct<'a>> {
-        self.conv_u8_or_f32(name, conv, parts, res, false)
-    }
-
-    fn conv_f32_out(
-        &mut self,
-        name: &str,
-        conv: &ConvBnAct,
-        parts: &[&QAct<'a>],
-        res: Option<&QAct<'a>>,
-    ) -> Result<QAct<'a>> {
-        self.conv_u8_or_f32(name, conv, parts, res, true)
-    }
-
-    fn rep_conv(
-        &mut self,
-        name: &str,
-        rep: &WsQARepConv3x3,
-        x: &QAct<'a>,
-        out_f32: bool,
-    ) -> Result<QAct<'a>> {
-        self.rep_conv_impl(name, rep, x, out_f32)
-    }
-
-    fn conv_f32(&mut self, name: &str, conv: &ConvBnAct, x: &QAct<'a>) -> Result<Tensor> {
-        self.run_conv_to_f32(name, conv, &[x], self.plan.is_f32(name))
-    }
-
-    fn conv_out_f32(&mut self, name: &str, conv: &ConvBnAct, parts: &[&QAct<'a>]) -> Result<Tensor> {
-        let (_, is_f32) = self.boundary_for(name, conv.conv.config().out_channels)?;
-        self.run_conv_to_f32(name, conv, parts, is_f32)
-    }
-
     fn attend_and_pe_q(
         &mut self,
         a: &Attention,
@@ -609,28 +576,6 @@ impl<'a> Exec for Int8<'a> {
         )
     }
 
-    fn dequantize_fullpad_gate(
-        &mut self,
-        x: &QAct<'a>,
-        gate: &FullPadGate,
-        g_scene: &Tensor,
-    ) -> Result<Tensor> {
-        self.dequantize_fullpad_gate_impl(x, gate, g_scene)
-    }
-
-    fn finalize_v2_head_inputs(
-        &mut self,
-        out3_raw: &QAct<'a>,
-        out4_raw: &QAct<'a>,
-        out5: Tensor,
-        pad_p3: Option<&FullPadGate>,
-        pad_p4: Option<&FullPadGate>,
-        mhc_mix: &BirkhoffNeckMix,
-        g_scene: &Tensor,
-    ) -> Result<[Tensor; 3]> {
-        self.finalize_v2_head_inputs_impl(out3_raw, out4_raw, out5, pad_p3, pad_p4, mhc_mix, g_scene)
-    }
-
     fn materialize_f32(&mut self, x: &QAct<'a>) -> Result<Option<QAct<'a>>> {
         match &x.repr {
             QActRepr::U8(u) => {
@@ -642,15 +587,6 @@ impl<'a> Exec for Int8<'a> {
             }
             QActRepr::F32(_) => Ok(None),
         }
-    }
-
-    fn quantize(&mut self, name: &str, x: &Tensor) -> Result<QAct<'a>> {
-        let (bg, _) = self.boundary_for(name, x.dims4()?.1)?;
-        QAct::from_f32_lazy(x.clone(), bg)
-    }
-
-    fn dequantize(&mut self, x: &QAct<'a>) -> Result<Tensor> {
-        x.to_f32()
     }
 
     fn ensure_u8(&mut self, x: &QAct<'a>) -> Result<()> {
@@ -711,10 +647,6 @@ impl<'a> Exec for Int8<'a> {
         Ok([y1, y2, y3])
     }
 
-    fn upsample2(&mut self, x: &QAct<'a>) -> Result<QAct<'a>> {
-        self.upsample2_for(x, true)
-    }
-
     fn upsample2_for(&mut self, x: &QAct<'a>, consumer_is_f32: bool) -> Result<QAct<'a>> {
         match &x.repr {
             QActRepr::U8(u) => Ok(self.upsample2_u8(u)),
@@ -727,14 +659,6 @@ impl<'a> Exec for Int8<'a> {
                 Ok(f.with_tensor(f.tensor.upsample_nearest2d(2)?, [n, c, 2 * h, 2 * w]))
             }
         }
-    }
-
-    fn space_to_depth2_parts(&mut self, x: &QAct<'a>, consumer_is_f32: bool) -> Result<[QAct<'a>; 4]> {
-        self.space_to_depth2_parts_impl(x, consumer_is_f32)
-    }
-
-    fn dims(&self, x: &QAct<'a>) -> [usize; 4] {
-        x.dims()
     }
 }
 

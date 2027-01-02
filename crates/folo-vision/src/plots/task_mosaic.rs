@@ -21,26 +21,10 @@ const MASK_ALPHA: f32 = 0.45;
 const DRAWN_SCORE: f32 = 0.5;
 
 /// The bones between COCO's 17 keypoints of a person.
+#[rustfmt::skip]
 const COCO_LIMBS: [[usize; 2]; 19] = [
-    [15, 13],
-    [13, 11],
-    [16, 14],
-    [14, 12],
-    [11, 12],
-    [5, 11],
-    [6, 12],
-    [5, 6],
-    [5, 7],
-    [6, 8],
-    [7, 9],
-    [8, 10],
-    [1, 2],
-    [0, 1],
-    [0, 2],
-    [1, 3],
-    [2, 4],
-    [3, 5],
-    [4, 6],
+    [15, 13], [13, 11], [16, 14], [14, 12], [11, 12], [5, 11], [6, 12], [5, 6], [5, 7], [6, 8],
+    [7, 9], [8, 10], [1, 2], [0, 1], [0, 2], [1, 3], [2, 4], [3, 5], [4, 6],
 ];
 
 /// The sides of a tile of [`draw_classify_grid`], room for a class name and a percentage.
@@ -59,15 +43,11 @@ pub struct SegmentOverlay<'a> {
 }
 
 impl<'a> From<&'a SegDetection> for SegmentOverlay<'a> {
-    fn from(d: &'a SegDetection) -> Self {
-        SegmentOverlay { object: (&d.detection).into(), mask: &d.mask }
-    }
+    crate::short_fns!(fn from(d: &'a SegDetection) -> Self => SegmentOverlay { object: (&d.detection).into(), mask: &d.mask };);
 }
 
 impl<'a> From<&'a SegTruth> for SegmentOverlay<'a> {
-    fn from(t: &'a SegTruth) -> Self {
-        SegmentOverlay { object: BoxOverlay { bbox: t.bbox, class: t.class, conf: None }, mask: &t.mask }
-    }
+    crate::short_fns!(fn from(t: &'a SegTruth) -> Self => SegmentOverlay { object: BoxOverlay { bbox: t.bbox, class: t.class, conf: None }, mask: &t.mask };);
 }
 
 /// The first `max_tiles` images in a grid as square as possible, with the masks of their objects as see-through
@@ -92,24 +72,21 @@ pub fn draw_segment_mosaic<S: AsRef<str> + Sync>(
     })
 }
 
-/// A keypoint of a [`PoseOverlay`], in pixels of its image.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct KeypointOverlay {
-    /// Horizontal position.
-    pub x: f32,
-    /// Vertical position.
-    pub y: f32,
-    /// Labelled as covered by something. It is drawn as a ring.
-    pub hidden: bool,
-}
+pub_structs! {
+    /// A keypoint of a [`PoseOverlay`], in pixels of its image.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct KeypointOverlay {
+        pub x: f32 => "Horizontal position.",
+        pub y: f32 => "Vertical position.",
+        pub hidden: bool => "Labelled as covered by something. It is drawn as a ring.",
+    }
 
-/// An object of [`draw_pose_mosaic`]: a labelled one, or a prediction.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PoseOverlay {
-    /// Its box, class and confidence.
-    pub object: BoxOverlay,
-    /// Its keypoints in the order of the layout. `None` is not drawn, and neither are its limbs.
-    pub keypoints: Vec<Option<KeypointOverlay>>,
+    /// An object of [`draw_pose_mosaic`]: a labelled one, or a prediction.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct PoseOverlay {
+        pub object: BoxOverlay => "Its box, class and confidence.",
+        pub keypoints: Vec<Option<KeypointOverlay>> => "Its keypoints in the order of the layout. `None` is not drawn, and neither are its limbs.",
+    }
 }
 
 impl From<&PoseDetection> for PoseOverlay {
@@ -136,16 +113,9 @@ impl From<&PoseTruth> for PoseOverlay {
     }
 }
 
-/// The pairs of keypoints to join with a limb, by the number of keypoints of an object, since a dataset does not name
-/// them: 17 are taken for COCO's person and 13 for the figures of FOLO's synthetic pose datasets. Other layouts have
-/// no limbs.
-pub fn skeleton_limbs(keypoints: usize) -> &'static [[usize; 2]] {
-    match keypoints {
-        17 => &COCO_LIMBS,
-        13 => &STICK_LIMBS,
-        _ => &[],
-    }
-}
+crate::short_fns!(
+    pub fn skeleton_limbs(keypoints: usize) -> &'static [[usize; 2]] => match keypoints { 17 => &COCO_LIMBS, 13 => &STICK_LIMBS, _ => &[] } => "The pairs of keypoints to join with a limb, by the number of keypoints of an object, since a dataset does not name them: 17 are taken for COCO's person and 13 for the figures of FOLO's synthetic pose datasets. Other layouts have no limbs.";
+);
 
 /// The first `max_tiles` images in a grid as square as possible, with the boxes, limbs and keypoints of their objects.
 /// `limbs` are pairs of keypoints, such as [`skeleton_limbs`]; each one has its own colour. `objects[i]` belongs to
@@ -217,15 +187,11 @@ pub struct ObbOverlay {
 }
 
 impl From<&ObbDetection> for ObbOverlay {
-    fn from(d: &ObbDetection) -> Self {
-        ObbOverlay { bbox: d.bbox, class: d.class, conf: Some(d.score) }
-    }
+    crate::short_fns!(fn from(d: &ObbDetection) -> Self => ObbOverlay { bbox: d.bbox, class: d.class, conf: Some(d.score) };);
 }
 
 impl From<&ObbTarget> for ObbOverlay {
-    fn from(t: &ObbTarget) -> Self {
-        ObbOverlay { bbox: t.bbox, class: t.class, conf: None }
-    }
+    crate::short_fns!(fn from(t: &ObbTarget) -> Self => ObbOverlay { bbox: t.bbox, class: t.class, conf: None };);
 }
 
 /// The first `max_tiles` images in a grid as square as possible, with their rotated boxes and class names. `objects[i]`
@@ -360,24 +326,14 @@ mod tests {
     /// Where the first tile of a sheet starts.
     const AT: u32 = 4;
 
-    /// An image that fills its tile, so a pixel of the image is a pixel of the sheet, `AT` further.
-    fn plain() -> Image {
-        Image::new(480, 480, GRAY)
-    }
-
-    fn object(class: u32, bbox: [f32; 4]) -> BoxOverlay {
-        BoxOverlay { bbox: Xyxy::from_array(bbox), class, conf: None }
-    }
-
-    fn block(size: usize, [x0, y0, x1, y1]: [usize; 4]) -> BitMask {
-        let mut m = BitMask::new(size, size);
-        (y0..y1).for_each(|y| m.fill_span(y, x0, x1));
-        m
-    }
-
-    fn count(img: &Image, color: [u8; 3]) -> usize {
-        img.data.as_chunks::<3>().0.iter().filter(|p| **p == color).count()
-    }
+    crate::short_fns!(
+        fn plain() -> Image => Image::new(480, 480, GRAY) => "An image that fills its tile, so a pixel of the image is a pixel of the sheet, `AT` further.";
+        fn object(class: u32, bbox: [f32; 4]) -> BoxOverlay => BoxOverlay { bbox: Xyxy::from_array(bbox), class, conf: None };
+        fn block(size: usize, [x0, y0, x1, y1]: [usize; 4]) -> BitMask => { let mut m = BitMask::new(size, size); (y0..y1).for_each(|y| m.fill_span(y, x0, x1)); m };
+        fn count(img: &Image, color: [u8; 3]) -> usize => img.data.as_chunks::<3>().0.iter().filter(|p| **p == color).count();
+        fn obb(class: u32, cx: f32, cy: f32, w: f32, h: f32, degrees: f32) -> ObbOverlay => ObbOverlay { bbox: ObbBox { cx, cy, w, h, angle: degrees.to_radians() }, class, conf: None };
+        fn draw_obb(o: ObbOverlay) -> Image => draw_obb_mosaic(&[plain()], &[vec![o]], &["a", "b"], 1);
+    );
 
     /// Pictures without pixels, or with fewer than their size says, and one good picture.
     fn odd_images() -> Vec<Image> {
@@ -517,14 +473,6 @@ mod tests {
             ObbOverlay { bbox, class, conf: Some(0.75) }
         );
         assert_eq!(ObbOverlay::from(&ObbTarget { class, bbox }), ObbOverlay { bbox, class, conf: None });
-    }
-
-    fn obb(class: u32, cx: f32, cy: f32, w: f32, h: f32, degrees: f32) -> ObbOverlay {
-        ObbOverlay { bbox: ObbBox { cx, cy, w, h, angle: degrees.to_radians() }, class, conf: None }
-    }
-
-    fn draw_obb(o: ObbOverlay) -> Image {
-        draw_obb_mosaic(&[plain()], &[vec![o]], &["a", "b"], 1)
     }
 
     #[test]

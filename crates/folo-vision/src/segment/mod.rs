@@ -53,7 +53,7 @@ use crate::nms::NmsConfig;
 use crate::predict::InputSize;
 use crate::task_head::{
     batch_size, check_dataset, detection_loss_with_positives, for_each_batch, image_targets, join_loss,
-    network_input, pixel_box,
+    network_input, pixel_box, predict_batch,
 };
 
 pub use crate::task_head::{
@@ -94,12 +94,9 @@ impl FoloSegmentModel {
         size: impl Into<InputSize>,
         cfg: &SegPredictConfig,
     ) -> Result<Vec<Vec<SegDetection>>> {
-        if images.is_empty() {
-            return Ok(Vec::new());
-        }
-        let _g = no_grad();
-        let (input, letterboxes) = network_input(images, size.into(), &self.detector)?;
-        postprocess(&self.forward(&input)?, &letterboxes, cfg)
+        predict_batch(images, size.into(), &self.detector, |input, letterboxes| {
+            postprocess(&self.forward(&input)?, &letterboxes, cfg)
+        })
     }
 }
 

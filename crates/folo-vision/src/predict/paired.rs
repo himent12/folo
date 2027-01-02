@@ -8,84 +8,18 @@ use crate::tta::{
 };
 
 impl Predictor {
-    /// Predict one image with an extra mirrored view at `mirrored_imgsz`.
-    /// Both views use square letterboxes, regardless of `rect`. The extra
-    /// size must be a multiple of 32 in 32..=8192. See `docs/notes/paired-views.md`.
-    pub fn predict_paired(&self, img: &Image, mirrored_imgsz: u32) -> Result<Prediction> {
-        Ok(self.predict_batch_paired(std::slice::from_ref(img), mirrored_imgsz)?.pop().expect("one image"))
-    }
-
-    /// Like [`Self::predict_paired`] for a batch in input order. The views
-    /// run sequentially, splitting the batch on GPU buffer or memory limits.
-    pub fn predict_batch_paired(&self, imgs: &[Image], mirrored_imgsz: u32) -> Result<Vec<Prediction>> {
-        self.predict_views(imgs, ViewSet::paired(self.cfg.imgsz, mirrored_imgsz)?).map(|(preds, _)| preds)
-    }
-
-    /// Predict one image at four square sizes, mirroring the second and fourth
-    /// views. Each side must be a multiple of 32 in 32..=8192. The supplied
-    /// sizes replace the predictor's normal size. See `docs/notes/pyramid-views.md`.
-    pub fn predict_pyramid(&self, img: &Image, sides: [u32; 4]) -> Result<Prediction> {
-        Ok(self.predict_batch_pyramid(std::slice::from_ref(img), sides)?.pop().expect("one image"))
-    }
-
-    /// Like [`Self::predict_pyramid`] for a batch. Each view can split
-    /// the batch independently on GPU memory pressure. Preserves input order.
-    pub fn predict_batch_pyramid(&self, imgs: &[Image], sides: [u32; 4]) -> Result<Vec<Prediction>> {
-        self.predict_views(imgs, ViewSet::pyramid(sides)?).map(|(preds, _)| preds)
-    }
-
-    /// Predict with a learned confidence and edge adjustment after four-view matching.
-    /// Fitted to FOLO-n COCO v6 with sides [576, 640, 832, 1152], SEBF and DFL-Rank.
-    /// Keeps the configured head, scoring and fusion. See `docs/notes/pyramid-readout.md`.
-    pub fn predict_refined_pyramid(&self, img: &Image, sides: [u32; 4]) -> Result<Prediction> {
-        Ok(self.predict_batch_refined_pyramid(std::slice::from_ref(img), sides)?.pop().expect("one image"))
-    }
-
-    /// Like [`Self::predict_refined_pyramid`] for a batch in input order. Each image has
-    /// its own set of proposals. All four views use square letterboxes.
-    pub fn predict_batch_refined_pyramid(&self, imgs: &[Image], sides: [u32; 4]) -> Result<Vec<Prediction>> {
-        self.predict_views(imgs, ViewSet::refined_pyramid(sides)?).map(|(preds, _)| preds)
-    }
-
-    /// Like [`Self::predict_refined_pyramid`], with a selective fourth pass.
-    /// The fourth side must exceed all three others. Returns the prediction
-    /// and whether the model ran the fourth pass. Tuned for FOLO-n COCO v6.
-    pub fn predict_adaptive_pyramid(&self, img: &Image, sides: [u32; 4]) -> Result<(Prediction, bool)> {
-        let (mut predictions, mut used) =
-            self.predict_batch_adaptive_pyramid(std::slice::from_ref(img), sides)?;
-        Ok((predictions.pop().expect("one image"), used.pop().expect("one decision")))
-    }
-
-    /// Return predictions and fourth-pass decisions, both in input order.
-    /// Each decision depends only on the first two views of that image.
-    pub fn predict_batch_adaptive_pyramid(
-        &self,
-        imgs: &[Image],
-        sides: [u32; 4],
-    ) -> Result<(Vec<Prediction>, Vec<bool>)> {
-        let (images, extra) = self.predict_views(imgs, ViewSet::adaptive_pyramid(sides)?)?;
-        Ok((images, extra.into_iter().map(|slot| slot.is_some()).collect()))
-    }
-
-    /// Evaluate the smallest square first and choose exactly one more
-    /// scale per image. Supply four strictly increasing sides. Positions
-    /// two and four are mirrored. Returns the chosen second side in pixels.
-    pub fn predict_adaptive_pair(&self, img: &Image, sides: [u32; 4]) -> Result<(Prediction, u32)> {
-        let (mut output, mut sizes) = self.predict_batch_adaptive_pair(std::slice::from_ref(img), sides)?;
-        Ok((output.pop().expect("one image"), sizes.pop().expect("one size")))
-    }
-
-    /// Like [Self::predict_adaptive_pair] with predictions and chosen
-    /// sizes in input order, including when different images use different scales.
-    pub fn predict_batch_adaptive_pair(
-        &self,
-        imgs: &[Image],
-        sides: [u32; 4],
-    ) -> Result<(Vec<Prediction>, Vec<u32>)> {
-        let (predictions, extra) = self.predict_views(imgs, ViewSet::adaptive_pair(sides)?)?;
-        let chosen = extra.into_iter().map(|s| sides[s.expect("one follow-up view")]).collect();
-        Ok((predictions, chosen))
-    }
+    short_fns!(
+        pub fn predict_paired(&self, img: &Image, mirrored_imgsz: u32) -> Result<Prediction> => Ok(self.predict_batch_paired(std::slice::from_ref(img), mirrored_imgsz)?.pop().expect("one image")) => "Predict one image with an extra mirrored view at `mirrored_imgsz`. Both views use square letterboxes, regardless of `rect`. The extra size must be a multiple of 32 in 32..=8192. See `docs/notes/paired-views.md`.";
+        pub fn predict_batch_paired(&self, imgs: &[Image], mirrored_imgsz: u32) -> Result<Vec<Prediction>> => self.predict_views(imgs, ViewSet::paired(self.cfg.imgsz, mirrored_imgsz)?).map(|(preds, _)| preds) => "Like [`Self::predict_paired`] for a batch in input order. The views run sequentially, splitting the batch on GPU buffer or memory limits.";
+        pub fn predict_pyramid(&self, img: &Image, sides: [u32; 4]) -> Result<Prediction> => Ok(self.predict_batch_pyramid(std::slice::from_ref(img), sides)?.pop().expect("one image")) => "Predict one image at four square sizes, mirroring the second and fourth views. Each side must be a multiple of 32 in 32..=8192. The supplied sizes replace the predictor's normal size. See `docs/notes/pyramid-views.md`.";
+        pub fn predict_batch_pyramid(&self, imgs: &[Image], sides: [u32; 4]) -> Result<Vec<Prediction>> => self.predict_views(imgs, ViewSet::pyramid(sides)?).map(|(preds, _)| preds) => "Like [`Self::predict_pyramid`] for a batch. Each view can split the batch independently on GPU memory pressure. Preserves input order.";
+        pub fn predict_refined_pyramid(&self, img: &Image, sides: [u32; 4]) -> Result<Prediction> => Ok(self.predict_batch_refined_pyramid(std::slice::from_ref(img), sides)?.pop().expect("one image")) => "Predict with a learned confidence and edge adjustment after four-view matching. Fitted to FOLO-n COCO v6 with sides [576, 640, 832, 1152], SEBF and DFL-Rank. Keeps the configured head, scoring and fusion. See `docs/notes/pyramid-readout.md`.";
+        pub fn predict_batch_refined_pyramid(&self, imgs: &[Image], sides: [u32; 4]) -> Result<Vec<Prediction>> => self.predict_views(imgs, ViewSet::refined_pyramid(sides)?).map(|(preds, _)| preds) => "Like [`Self::predict_refined_pyramid`] for a batch in input order. Each image has its own set of proposals. All four views use square letterboxes.";
+        pub fn predict_adaptive_pyramid(&self, img: &Image, sides: [u32; 4]) -> Result<(Prediction, bool)> => { let (mut predictions, mut used) = self.predict_batch_adaptive_pyramid(std::slice::from_ref(img), sides)?; Ok((predictions.pop().expect("one image"), used.pop().expect("one decision"))) } => "Like [`Self::predict_refined_pyramid`], with a selective fourth pass. The fourth side must exceed all three others. Returns the prediction and whether the model ran the fourth pass. Tuned for FOLO-n COCO v6.";
+        pub fn predict_batch_adaptive_pyramid(&self, imgs: &[Image], sides: [u32; 4]) -> Result<(Vec<Prediction>, Vec<bool>)> => { let (images, extra) = self.predict_views(imgs, ViewSet::adaptive_pyramid(sides)?)?; Ok((images, extra.into_iter().map(|slot| slot.is_some()).collect())) } => "Return predictions and fourth-pass decisions, both in input order. Each decision depends only on the first two views of that image.";
+        pub fn predict_adaptive_pair(&self, img: &Image, sides: [u32; 4]) -> Result<(Prediction, u32)> => { let (mut output, mut sizes) = self.predict_batch_adaptive_pair(std::slice::from_ref(img), sides)?; Ok((output.pop().expect("one image"), sizes.pop().expect("one size"))) } => "Evaluate the smallest square first and choose exactly one more scale per image. Supply four strictly increasing sides. Positions two and four are mirrored. Returns the chosen second side in pixels.";
+        pub fn predict_batch_adaptive_pair(&self, imgs: &[Image], sides: [u32; 4]) -> Result<(Vec<Prediction>, Vec<u32>)> => { let (predictions, extra) = self.predict_views(imgs, ViewSet::adaptive_pair(sides)?)?; let chosen = extra.into_iter().map(|s| sides[s.expect("one follow-up view")]).collect(); Ok((predictions, chosen)) } => "Like [Self::predict_adaptive_pair] with predictions and chosen sizes in input order, including when different images use different scales.";
+    );
 
     fn view_nms_override(&self) -> Result<(NmsConfig, NmsConfig, NmsOverride)> {
         let final_nms = self.nms_config(None)?;

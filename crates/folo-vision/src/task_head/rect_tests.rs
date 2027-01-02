@@ -46,19 +46,17 @@ fn picture([width, height]: [u32; 2]) -> Image {
     Image { width, height, data }
 }
 
-/// Wide and tall images.
-fn pictures() -> Vec<Image> {
-    SIZES[..4].iter().map(|(size, _)| picture(*size)).collect()
-}
+crate::short_fns!(
+    fn pictures() -> Vec<Image> => SIZES[..4].iter().map(|(size, _)| picture(*size)).collect() => "Wide and tall images.";
+    fn varies(mask: &semseg::ClassMask) -> bool => mask.data().iter().any(|&c| c != mask.data()[0]);
+    fn nms() -> NmsConfig => NmsConfig { conf: 0.01, max_det: 20, ..Default::default() };
+    fn layout() -> KeypointLayout => KeypointLayout::new([4, 3], None).unwrap();
+);
 
 fn random<M: Module>(model: M, seed: u64) -> M {
     randomize(&model, seed);
     model.eval();
     model
-}
-
-fn varies(mask: &semseg::ClassMask) -> bool {
-    mask.data().iter().any(|&c| c != mask.data()[0])
 }
 
 /// A model that gives each of our pictures two classes, and not in the same places with and without the padding. Most
@@ -106,10 +104,6 @@ fn random_class_maps(cfg: &ModelConfig) -> FoloSemSegModel {
         }
     }
     panic!("no model tells a trimmed input from a square one");
-}
-
-fn nms() -> NmsConfig {
-    NmsConfig { conf: 0.01, max_det: 20, ..Default::default() }
 }
 
 #[test]
@@ -261,10 +255,6 @@ fn impossible_inputs_are_errors() {
     }
 }
 
-fn layout() -> KeypointLayout {
-    KeypointLayout::new([4, 3], None).unwrap()
-}
-
 /// Images in memory with their labels.
 struct Labelled<L: TaskLabel> {
     samples: Vec<TaskSample<L>>,
@@ -285,21 +275,13 @@ impl<L: TaskLabel> TaskDataset<L> for Labelled<L>
 where
     L::Layout: Send + Sync,
 {
-    fn len(&self) -> usize {
-        self.samples.len()
-    }
-    fn get(&self, index: usize) -> folo_data::Result<TaskSample<L>> {
-        Ok(self.samples[index].clone())
-    }
-    fn labels(&self, index: usize) -> &[L] {
-        &self.samples[index].labels
-    }
-    fn class_names(&self) -> &[String] {
-        &self.classes
-    }
-    fn layout(&self) -> &L::Layout {
-        &self.layout
-    }
+    crate::short_fns!(
+        fn len(&self) -> usize => self.samples.len();
+        fn get(&self, index: usize) -> folo_data::Result<TaskSample<L>> => Ok(self.samples[index].clone());
+        fn labels(&self, index: usize) -> &[L] => &self.samples[index].labels;
+        fn class_names(&self) -> &[String] => &self.classes;
+        fn layout(&self) -> &L::Layout => &self.layout;
+    );
 }
 
 /// A box in pixels, normalised to its image.
@@ -377,24 +359,18 @@ struct Mapped<T> {
 }
 
 impl semseg::SemSegDataset for Mapped<semseg::SemSegSample> {
-    fn len(&self) -> usize {
-        self.samples.len()
-    }
-    fn get(&self, index: usize) -> folo_data::Result<semseg::SemSegSample> {
-        Ok(self.samples[index].clone())
-    }
-    fn class_names(&self) -> &[String] {
-        &self.classes
-    }
+    crate::short_fns!(
+        fn len(&self) -> usize => self.samples.len();
+        fn get(&self, index: usize) -> folo_data::Result<semseg::SemSegSample> => Ok(self.samples[index].clone());
+        fn class_names(&self) -> &[String] => &self.classes;
+    );
 }
 
 impl depth::DepthDataset for Mapped<depth::DepthSample> {
-    fn len(&self) -> usize {
-        self.samples.len()
-    }
-    fn get(&self, index: usize) -> folo_data::Result<depth::DepthSample> {
-        Ok(self.samples[index].clone())
-    }
+    crate::short_fns!(
+        fn len(&self) -> usize => self.samples.len();
+        fn get(&self, index: usize) -> folo_data::Result<depth::DepthSample> => Ok(self.samples[index].clone());
+    );
 }
 
 #[test]

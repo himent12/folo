@@ -27,18 +27,11 @@ crate::impl_named_default!(
 );
 
 impl LongMemoryEntry for StatelessMemoryBaseline {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn reset(&mut self, _warmup_frames: &[Image]) -> Result<()> {
-        self.next_id = 1;
-        Ok(())
-    }
-
-    fn step(&mut self, frame: &Image) -> Result<Vec<TrackedDetection>> {
-        Ok(detect_visible_sprites(frame).into_iter().map(|d| new_track(&mut self.next_id, d)).collect())
-    }
+    crate::short_fns!(
+        fn name(&self) -> &str => &self.name;
+        fn reset(&mut self, _warmup_frames: &[Image]) -> Result<()> => { self.next_id = 1; Ok(()) };
+        fn step(&mut self, frame: &Image) -> Result<Vec<TrackedDetection>> => Ok(detect_visible_sprites(frame).into_iter().map(|d| new_track(&mut self.next_id, d)).collect());
+    );
 }
 
 #[inline]
@@ -68,14 +61,11 @@ struct Slots {
 }
 
 impl Slots {
-    fn new() -> Self {
-        Self { next_id: 1, tracks: Vec::new() }
-    }
-
-    fn clear(&mut self) {
-        self.tracks.clear();
-        self.next_id = 1;
-    }
+    crate::short_fns!(
+        fn new() -> Self => Self { next_id: 1, tracks: Vec::new() };
+        fn clear(&mut self) => { self.tracks.clear(); self.next_id = 1; };
+        fn detections(&self) -> Vec<TrackedDetection> => self.tracks.iter().map(|s| s.track).collect();
+    );
 
     /// Both baselines match by distance in the same lane. Only the persistent
     /// oracle advances hidden objects and estimates velocity from consecutive hits.
@@ -134,34 +124,23 @@ impl Slots {
             }
         }
     }
-
-    fn detections(&self) -> Vec<TrackedDetection> {
-        self.tracks.iter().map(|s| s.track).collect()
-    }
 }
 
 macro_rules! impl_slot_baseline {
     ($ty:ident, $reset_extra:expr) => {
         impl Default for $ty {
-            fn default() -> Self {
-                Self::new()
-            }
+            crate::short_fns!(fn default() -> Self => Self::new(););
         }
         impl LongMemoryEntry for $ty {
-            fn name(&self) -> &str {
-                &self.name
-            }
+            crate::short_fns!(
+                fn name(&self) -> &str => &self.name;
+                fn step(&mut self, frame: &Image) -> Result<Vec<TrackedDetection>> => { self.observe(frame); Ok(self.slots.detections()) };
+            );
             fn reset(&mut self, warmup_frames: &[Image]) -> Result<()> {
                 self.slots.clear();
                 $reset_extra(self, warmup_frames);
-                for f in warmup_frames {
-                    self.observe(f);
-                }
+                warmup_frames.iter().for_each(|f| self.observe(f));
                 Ok(())
-            }
-            fn step(&mut self, frame: &Image) -> Result<Vec<TrackedDetection>> {
-                self.observe(frame);
-                Ok(self.slots.detections())
             }
         }
     };
@@ -179,25 +158,13 @@ pub struct ShortBufferMemoryBaseline {
 }
 
 impl ShortBufferMemoryBaseline {
-    /// Creates a short-buffer baseline with `max_age = 30` frames (1s at 30 FPS).
-    pub fn new() -> Self {
-        Self::named("short-buffer-memory-baseline", 30)
-    }
-    /// Creates a short-buffer baseline with a custom `max_age` in frames.
-    pub fn with_max_age(max_age: u32) -> Self {
-        Self::named(format!("short-buffer-{max_age}"), max_age)
-    }
-    /// Creates a short-buffer baseline with custom display name and `max_age` in frames.
-    pub fn named(name: impl Into<String>, max_age: u32) -> Self {
-        Self { name: name.into(), max_age, slots: Slots::new() }
-    }
-    /// Returns the maximum consecutive occluded frames retained before track eviction.
-    pub const fn max_age(&self) -> u32 {
-        self.max_age
-    }
-    fn observe(&mut self, frame: &Image) {
-        self.slots.update(&detect_visible_sprites(frame), self.max_age, frame.width as f64, None);
-    }
+    crate::short_fns!(
+        pub fn new() -> Self => Self::named("short-buffer-memory-baseline", 30) => "Creates a short-buffer baseline with `max_age = 30` frames (1s at 30 FPS).";
+        pub fn with_max_age(max_age: u32) -> Self => Self::named(format!("short-buffer-{max_age}"), max_age) => "Creates a short-buffer baseline with a custom `max_age` in frames.";
+        pub fn named(name: impl Into<String>, max_age: u32) -> Self => Self { name: name.into(), max_age, slots: Slots::new() } => "Creates a short-buffer baseline with custom display name and `max_age` in frames.";
+        pub const fn max_age(&self) -> u32 => self.max_age => "Returns the maximum consecutive occluded frames retained before track eviction.";
+        fn observe(&mut self, frame: &Image) => self.slots.update(&detect_visible_sprites(frame), self.max_age, frame.width as f64, None);
+    );
 }
 
 impl_slot_baseline!(ShortBufferMemoryBaseline, |_: &mut Self, _: &[Image]| {});
@@ -215,14 +182,10 @@ pub struct PersistentSlotOracleBaseline {
 }
 
 impl PersistentSlotOracleBaseline {
-    /// Creates a persistent-slot baseline named `"persistent-slot-oracle-baseline"`.
-    pub fn new() -> Self {
-        Self::named("persistent-slot-oracle-baseline", u32::MAX)
-    }
-    /// Creates a persistent-slot baseline with custom display name and `max_age` in frames.
-    pub fn named(name: impl Into<String>, max_age: u32) -> Self {
-        Self { name: name.into(), max_age, arena_x: None, slots: Slots::new() }
-    }
+    crate::short_fns!(
+        pub fn new() -> Self => Self::named("persistent-slot-oracle-baseline", u32::MAX) => "Creates a persistent-slot baseline named `\"persistent-slot-oracle-baseline\"`.";
+        pub fn named(name: impl Into<String>, max_age: u32) -> Self => Self { name: name.into(), max_age, arena_x: None, slots: Slots::new() } => "Creates a persistent-slot baseline with custom display name and `max_age` in frames.";
+    );
     fn observe(&mut self, frame: &Image) {
         if self.arena_x.is_none() {
             self.arena_x = detect_arena_x_bounds(frame);
@@ -251,10 +214,13 @@ pub struct OmniEntryLongMemoryAdapter<E: OmniEntry> {
 }
 
 impl<E: OmniEntry> OmniEntryLongMemoryAdapter<E> {
-    /// Wraps `entry` using [`OmniEntry::detect_static`] and default [`TrackConfig`].
-    pub fn new(entry: E) -> Self {
-        Self { entry, tracker: ByteTracker::default(), temporal_ctx: None }
-    }
+    crate::short_fns!(
+        pub fn new(entry: E) -> Self => Self { entry, tracker: ByteTracker::default(), temporal_ctx: None } => "Wraps `entry` using [`OmniEntry::detect_static`] and default [`TrackConfig`].";
+        pub fn inner(&self) -> &E => &self.entry => "Shared reference to the inner [`OmniEntry`].";
+        pub fn inner_mut(&mut self) -> &mut E => &mut self.entry => "Mutable reference to the inner [`OmniEntry`].";
+        pub fn into_inner(self) -> E => self.entry => "Unwraps and returns the inner [`OmniEntry`].";
+        fn detect_frame(&mut self, frame: &Image, use_temporal: bool) -> Result<Vec<Detection>> => if use_temporal { self.entry.step_observe(frame, None) } else { Ok(self.entry.detect_static(frame)?.0) };
+    );
 
     /// Wraps `entry` using [`OmniEntry::detect_static`] and a validated custom [`TrackConfig`].
     pub fn with_track_config(entry: E, track_config: TrackConfig) -> Result<Self> {
@@ -275,33 +241,13 @@ impl<E: OmniEntry> OmniEntryLongMemoryAdapter<E> {
         this.temporal_ctx = Some(base_ctx);
         Ok(this)
     }
-
-    /// Shared reference to the inner [`OmniEntry`].
-    pub fn inner(&self) -> &E {
-        &self.entry
-    }
-    /// Mutable reference to the inner [`OmniEntry`].
-    pub fn inner_mut(&mut self) -> &mut E {
-        &mut self.entry
-    }
-    /// Unwraps and returns the inner [`OmniEntry`].
-    pub fn into_inner(self) -> E {
-        self.entry
-    }
-
-    fn detect_frame(&mut self, frame: &Image, use_temporal: bool) -> Result<Vec<Detection>> {
-        if use_temporal {
-            self.entry.step_observe(frame, None)
-        } else {
-            Ok(self.entry.detect_static(frame)?.0)
-        }
-    }
 }
 
 impl<E: OmniEntry> LongMemoryEntry for OmniEntryLongMemoryAdapter<E> {
-    fn name(&self) -> &str {
-        self.entry.name()
-    }
+    crate::short_fns!(
+        fn name(&self) -> &str => self.entry.name();
+        fn step(&mut self, frame: &Image) -> Result<Vec<TrackedDetection>> => { let dets = self.detect_frame(frame, self.temporal_ctx.is_some())?; Ok(self.tracker.update(&dets)) };
+    );
 
     fn reset(&mut self, warmup_frames: &[Image]) -> Result<()> {
         self.tracker.reset();
@@ -320,10 +266,5 @@ impl<E: OmniEntry> LongMemoryEntry for OmniEntryLongMemoryAdapter<E> {
             let _ = self.tracker.update(&dets);
         }
         Ok(())
-    }
-
-    fn step(&mut self, frame: &Image) -> Result<Vec<TrackedDetection>> {
-        let dets = self.detect_frame(frame, self.temporal_ctx.is_some())?;
-        Ok(self.tracker.update(&dets))
     }
 }

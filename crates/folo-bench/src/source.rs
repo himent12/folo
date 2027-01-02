@@ -90,24 +90,11 @@ pub struct GeneratedSource {
 }
 
 impl GeneratedSource {
-    /// Validates `spec` and returns a handle ready to render scene ranges deterministically.
-    pub fn new(spec: &GeneratedSourceSpec) -> Result<Self, String> {
-        Ok(Self { cfg: spec.to_synthetic_config()? })
-    }
-
-    /// Class names of the generated scenes, in class-id order.
-    pub fn classes(&self) -> &[String] {
-        self.cfg.class_names()
-    }
-
-    /// Total number of scenes in this source.
-    pub fn len(&self) -> usize {
-        self.cfg.images
-    }
-
-    /// Whether the source has zero scenes (always `false` after validation).
-    pub fn is_empty(&self) -> bool {
-        self.cfg.images == 0
+    crate::short_fns! {
+        pub fn new(spec: &GeneratedSourceSpec) -> Result<Self, String> => Ok(Self { cfg: spec.to_synthetic_config()? }) => "Validates `spec` and returns a handle ready to render scene ranges deterministically.";
+        pub fn classes(&self) -> &[String] => self.cfg.class_names() => "Class names of the generated scenes, in class-id order.";
+        pub fn len(&self) -> usize => self.cfg.images => "Total number of scenes in this source.";
+        pub fn is_empty(&self) -> bool => self.cfg.images == 0 => "Whether the source has zero scenes (always `false` after validation).";
     }
 
     /// Bounded parallel batch size chosen from image resolution (accounting for the `f32` raster canvas + RGB

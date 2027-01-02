@@ -19,25 +19,19 @@ type WindowMaskCacheKey = (Device, usize, usize, usize, usize);
 type WindowMaskCacheEntry = (WindowMaskCacheKey, Tensor);
 pub(super) type WindowMaskCache = Arc<RwLock<Vec<WindowMaskCacheEntry>>>;
 
-/// Partition geometry for one windowed or global attention layer over a `(gh, gw)` patch grid.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct WindowPlan {
-    /// Window height in patch tokens.
-    pub wh: usize,
-    /// Window width in patch tokens.
-    pub ww: usize,
-    /// Bottom spatial zero-padding in patch tokens (`0..wh`).
-    pub pad_h: usize,
-    /// Right spatial zero-padding in patch tokens (`0..ww`).
-    pub pad_w: usize,
-    /// Padded grid height (`gh + pad_h`, multiple of `wh`).
-    pub ph: usize,
-    /// Padded grid width (`gw + pad_w`, multiple of `ww`).
-    pub pw: usize,
-    /// Number of windows along height (`ph / wh`).
-    pub nw_h: usize,
-    /// Number of windows along width (`pw / ww`).
-    pub nw_w: usize,
+pub_structs! {
+    /// Partition geometry for one windowed or global attention layer over a `(gh, gw)` patch grid.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct WindowPlan {
+        pub wh: usize => "Window height in patch tokens.",
+        pub ww: usize => "Window width in patch tokens.",
+        pub pad_h: usize => "Bottom spatial zero-padding in patch tokens (`0..wh`).",
+        pub pad_w: usize => "Right spatial zero-padding in patch tokens (`0..ww`).",
+        pub ph: usize => "Padded grid height (`gh + pad_h`, multiple of `wh`).",
+        pub pw: usize => "Padded grid width (`gw + pad_w`, multiple of `ww`).",
+        pub nw_h: usize => "Number of windows along height (`ph / wh`).",
+        pub nw_w: usize => "Number of windows along width (`pw / ww`).",
+    }
 }
 
 impl WindowPlan {
@@ -54,24 +48,11 @@ impl WindowPlan {
         Self { wh, ww, pad_h, pad_w, ph, pw, nw_h: ph / wh, nw_w: pw / ww }
     }
 
-    /// True when the entire grid fits in one window (global self-attention).
-    pub(super) fn is_global(&self) -> bool {
-        self.nw_h == 1 && self.nw_w == 1
-    }
-
-    /// True when right or bottom zero-padding and key masking are required.
-    pub(super) fn is_padded(&self) -> bool {
-        self.pad_h > 0 || self.pad_w > 0
-    }
-
-    /// Total number of spatial windows (`nw_h * nw_w`).
-    pub(super) fn num_windows(&self) -> usize {
-        self.nw_h * self.nw_w
-    }
-
-    /// Number of spatial tokens per window (`wh * ww`).
-    pub(super) fn win_tokens(&self) -> usize {
-        self.wh * self.ww
+    short_fns! {
+        pub(super) fn is_global(&self) -> bool => self.nw_h == 1 && self.nw_w == 1 => "True when the entire grid fits in one window (global self-attention).";
+        pub(super) fn is_padded(&self) -> bool => self.pad_h > 0 || self.pad_w > 0 => "True when right or bottom zero-padding and key masking are required.";
+        pub(super) fn num_windows(&self) -> usize => self.nw_h * self.nw_w => "Total number of spatial windows (`nw_h * nw_w`).";
+        pub(super) fn win_tokens(&self) -> usize => self.wh * self.ww => "Number of spatial tokens per window (`wh * ww`).";
     }
 }
 

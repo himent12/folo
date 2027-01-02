@@ -27,46 +27,41 @@ pub const DEFAULT_TTA_SCALES: &[f32] = &[0.83, 1.0, 1.17];
 const MIN_IMGSZ: u32 = 32;
 const MAX_IMGSZ: u32 = 8192;
 
-/// Settings for Test-Time Augmentation ([`Predictor::predict_tta`]).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TtaConfig {
-    /// Also evaluate a horizontally flipped copy of every image at each scale.
-    pub hflip: bool,
-    /// Multi-scale multipliers applied to [`crate::PredictConfig::imgsz`] (rounded to stride 32, deduplicated).
-    pub scales: Vec<f32>,
-    /// IoU threshold in `[0.0, 1.0]` used to merge detections across augmented views (`None` inherits `PredictConfig::iou`).
-    pub merge_iou: Option<f32>,
-    /// Cross-view box refinement ([`BoxFusion::Vote`] by default).
-    pub merge_fusion: BoxFusion,
-    /// Merge across different classes (`false`: class-aware).
-    pub class_agnostic: bool,
-    /// Maximum merged detections kept per image (`None` inherits `PredictConfig::max_det`).
-    pub max_det: Option<usize>,
-}
+pub_structs! {
+    /// Settings for Test-Time Augmentation ([`Predictor::predict_tta`]).
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct TtaConfig {
+        pub hflip: bool => "Also evaluate a horizontally flipped copy of every image at each scale.",
+        pub scales: Vec<f32> => "Multi-scale multipliers applied to [`crate::PredictConfig::imgsz`] (rounded to stride 32, deduplicated).",
+        pub merge_iou: Option<f32> => "IoU threshold in `[0.0, 1.0]` used to merge detections across augmented views (`None` inherits `PredictConfig::iou`).",
+        pub merge_fusion: BoxFusion => "Cross-view box refinement ([`BoxFusion::Vote`] by default).",
+        pub class_agnostic: bool => "Merge across different classes (`false`: class-aware).",
+        pub max_det: Option<usize> => "Maximum merged detections kept per image (`None` inherits `PredictConfig::max_det`).",
+    }
 
-impl Default for TtaConfig {
-    fn default() -> Self {
-        TtaConfig {
-            hflip: true,
-            scales: DEFAULT_TTA_SCALES.to_vec(),
-            merge_iou: None,
-            merge_fusion: BoxFusion::Vote,
-            class_agnostic: false,
-            max_det: None,
-        }
+    /// Optional inference-time extensions (`tta` and `tile` are mutually exclusive).
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct PredictOptions {
+        pub tta: Option<TtaConfig> => "Test-Time Augmentation (multi-scale and/or horizontal-flip ensembling).",
+        pub tile: Option<TileConfig> => "SAHI tiled inference for small objects in large images.",
     }
 }
+
+impl_default!(TtaConfig {
+    hflip: true,
+    scales: DEFAULT_TTA_SCALES.to_vec(),
+    merge_iou: None,
+    merge_fusion: BoxFusion::Vote,
+    class_agnostic: false,
+    max_det: None,
+});
 
 impl TtaConfig {
-    /// Fast 2-view horizontal-flip TTA at native `imgsz` (`scales = [1.0]`, `hflip = true`).
-    pub fn flip_only() -> Self {
-        TtaConfig { hflip: true, scales: vec![1.0], ..Self::default() }
-    }
-
-    /// Multi-scale + horizontal-flip TTA with custom `scales`.
-    pub fn multi_scale(scales: Vec<f32>) -> Self {
-        TtaConfig { hflip: true, scales, ..Self::default() }
+    short_fns! {
+        pub fn flip_only() -> Self => TtaConfig { hflip: true, scales: vec![1.0], ..Self::default() } => "Fast 2-view horizontal-flip TTA at native `imgsz` (`scales = [1.0]`, `hflip = true`).";
+        pub fn multi_scale(scales: Vec<f32>) -> Self => TtaConfig { hflip: true, scales, ..Self::default() } => "Multi-scale + horizontal-flip TTA with custom `scales`.";
     }
 
     /// Validate all fields independent of a specific `imgsz`.
@@ -109,25 +104,10 @@ impl TtaConfig {
     }
 }
 
-/// Optional inference-time extensions (`tta` and `tile` are mutually exclusive).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PredictOptions {
-    /// Test-Time Augmentation (multi-scale and/or horizontal-flip ensembling).
-    pub tta: Option<TtaConfig>,
-    /// SAHI tiled inference for small objects in large images.
-    pub tile: Option<TileConfig>,
-}
-
 impl PredictOptions {
-    /// Options with Test-Time Augmentation enabled.
-    pub fn with_tta(tta: TtaConfig) -> Self {
-        PredictOptions { tta: Some(tta), tile: None }
-    }
-
-    /// Options with SAHI tiled inference enabled.
-    pub fn with_tile(tile: TileConfig) -> Self {
-        PredictOptions { tta: None, tile: Some(tile) }
+    short_fns! {
+        pub fn with_tta(tta: TtaConfig) -> Self => PredictOptions { tta: Some(tta), tile: None } => "Options with Test-Time Augmentation enabled.";
+        pub fn with_tile(tile: TileConfig) -> Self => PredictOptions { tta: None, tile: Some(tile) } => "Options with SAHI tiled inference enabled.";
     }
 
     /// Validate all configured options against `base_imgsz`.
@@ -298,24 +278,9 @@ impl<'a> ScaledViews<'a> {
         })
     }
 
-    pub(crate) fn run(
-        &mut self,
-        rect: bool,
-        size: u32,
-        nms: &NmsOverride,
-        mirror: bool,
-    ) -> Result<Vec<Prediction>> {
-        self.run_canvas(rect, [size; 2], nms, mirror)
-    }
-
-    pub(crate) fn run_canvas(
-        &mut self,
-        rect: bool,
-        target: [u32; 2],
-        nms: &NmsOverride,
-        mirror: bool,
-    ) -> Result<Vec<Prediction>> {
-        self.run_releasing(rect, target, nms, mirror, || {})
+    short_fns! {
+        pub(crate) fn run(&mut self, rect: bool, size: u32, nms: &NmsOverride, mirror: bool) -> Result<Vec<Prediction>> => self.run_canvas(rect, [size; 2], nms, mirror) => "Runs a square canvas pass at `size`.";
+        pub(crate) fn run_canvas(&mut self, rect: bool, target: [u32; 2], nms: &NmsOverride, mirror: bool) -> Result<Vec<Prediction>> => self.run_releasing(rect, target, nms, mirror, || {}) => "Runs a rectangular canvas pass at `target`.";
     }
 
     fn run_releasing(

@@ -60,6 +60,100 @@ macro_rules! config_error_if {
     };
 }
 
+/// Evaluates a sequence of `(condition => message)` config validation guards, returning `Error::Config` on the first true condition.
+macro_rules! config_checks {
+    ($($cond:expr => $fmt:literal $(, $arg:expr)* $(,)?;)*) => {
+        $(if $cond { return Err($crate::Error::Config(format!($fmt $(, $arg)*))); })*
+    };
+}
+
+/// Compact `Default` implementation for configuration and report structs.
+macro_rules! impl_default {
+    ($ty:ident { $($f:ident: $v:expr),* $(,)? }) => {
+        impl Default for $ty {
+            fn default() -> Self {
+                Self { $($f: $v),* }
+            }
+        }
+    };
+}
+
+/// Compact struct definitions preserving every struct and field doc comment, derive list, and attribute.
+macro_rules! pub_structs {
+    () => {};
+    ($(#[$meta:meta])* $svis:vis struct $name:ident { $($body:tt)* } $($rest:tt)*) => {
+        $crate::pub_structs!(@fields [$(#[$meta])*] $svis $name [] [] $($body)*);
+        $crate::pub_structs!($($rest)*);
+    };
+    ($(#[$meta:meta])* $svis:vis struct $name:ident < $($rest:tt)*) => {
+        $crate::pub_structs!(@sgen [$(#[$meta])*] [$svis] [$name] [] $($rest)*);
+    };
+    (@sgen $m:tt [$sv:vis] [$n:ident] [$($g:tt)*] > { $($body:tt)* } $($rest:tt)*) => {
+        $crate::pub_structs!(@fields $m $sv $n [<$($g)*>] [] $($body)*);
+        $crate::pub_structs!($($rest)*);
+    };
+    (@sgen $m:tt $sv:tt $n:tt [$($g:tt)*] $t:tt $($rest:tt)*) => {
+        $crate::pub_structs!(@sgen $m $sv $n [$($g)* $t] $($rest)*);
+    };
+    (@fields [$($meta:tt)*] $svis:vis $name:ident [$($g:tt)*] [$($out:tt)*]) => {
+        $($meta)*
+        $svis struct $name $($g)* { $($out)* }
+    };
+    (@fields $m:tt $sv:vis $n:ident $g:tt [$($o:tt)*] @opt $(#[$fm:meta])* $vis:vis $f:ident: $t:ty => $d:literal $(, $($r:tt)*)?) => {
+        $crate::pub_structs!(@fields $m $sv $n $g [$($o)* #[doc = $d] #[serde(default, skip_serializing_if = "Option::is_none")] $(#[$fm])* $vis $f: $t,] $($($r)*)?);
+    };
+    (@fields $m:tt $sv:vis $n:ident $g:tt [$($o:tt)*] @skip($s:literal) $(#[$fm:meta])* $vis:vis $f:ident: $t:ty => $d:literal $(, $($r:tt)*)?) => {
+        $crate::pub_structs!(@fields $m $sv $n $g [$($o)* #[doc = $d] #[serde(default, skip_serializing_if = $s)] $(#[$fm])* $vis $f: $t,] $($($r)*)?);
+    };
+    (@fields $m:tt $sv:vis $n:ident $g:tt [$($o:tt)*] @def $(#[$fm:meta])* $vis:vis $f:ident: $t:ty => $d:literal $(, $($r:tt)*)?) => {
+        $crate::pub_structs!(@fields $m $sv $n $g [$($o)* #[doc = $d] #[serde(default)] $(#[$fm])* $vis $f: $t,] $($($r)*)?);
+    };
+    (@fields $m:tt $sv:vis $n:ident $g:tt [$($o:tt)*] $(#[$fm:meta])* $vis:vis $f:ident: $t:ty => $d:literal $(, $($r:tt)*)?) => {
+        $crate::pub_structs!(@fields $m $sv $n $g [$($o)* #[doc = $d] $(#[$fm])* $vis $f: $t,] $($($r)*)?);
+    };
+    (@fields $m:tt $sv:vis $n:ident $g:tt [$($o:tt)*] $(#[$fm:meta])* $vis:vis $f:ident: $t:ty $(, $($r:tt)*)?) => {
+        $crate::pub_structs!(@fields $m $sv $n $g [$($o)* $(#[$fm])* $vis $f: $t,] $($($r)*)?);
+    };
+}
+
+/// Compact enum definitions preserving every enum and variant doc comment, derive list, and attribute.
+macro_rules! pub_enums {
+    ($($(#[$meta:meta])* $svis:vis enum $name:ident { $($(#[$vm:meta])* $v:ident $(($($t:ty),* $(,)?))? $(= $disc:expr)? => $d:literal),* $(,)? })*) => {$(
+        $(#[$meta])*
+        $svis enum $name {
+            $(#[doc = $d] $(#[$vm])* $v $(($($t),*))? $(= $disc)?,)*
+        }
+    )*};
+}
+
+/// Compact one-line function/method definitions preserving doc comments, attributes, generics, and `const`.
+macro_rules! short_fns {
+    () => {};
+    ($(#[$m:meta])* $vis:vis const fn $name:ident($($args:tt)*) $(-> $ret:ty)? => $body:expr $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $(#[$m])* $vis const fn $name($($args)*) $(-> $ret)? { $body }
+        $crate::short_fns!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis fn $name:ident($($args:tt)*) $(-> $ret:ty)? => $body:expr $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $(#[$m])* $vis fn $name($($args)*) $(-> $ret)? { $body }
+        $crate::short_fns!($($rest)*);
+    };
+    ($(#[$m:meta])* $vis:vis fn $name:ident < $($rest:tt)*) => {
+        $crate::short_fns!(@gen [$(#[$m])*] [$vis] [$name] [] $($rest)*);
+    };
+    (@gen [$($m:tt)*] [$vis:vis] [$name:ident] [$($g:tt)*] > ($($args:tt)*) $(-> $ret:ty)? => $body:expr $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $($m)* $vis fn $name<$($g)*>($($args)*) $(-> $ret)? { $body }
+        $crate::short_fns!($($rest)*);
+    };
+    (@gen [$($m:tt)*] [$vis:vis] [$name:ident] [$($g:tt)*] >> ($($args:tt)*) $(-> $ret:ty)? => $body:expr $(=> $doc:literal)?; $($rest:tt)*) => {
+        $(#[doc = $doc])? $($m)* $vis fn $name<$($g)* >>($($args)*) $(-> $ret)? { $body }
+        $crate::short_fns!($($rest)*);
+    };
+    (@gen $m:tt $vis:tt $name:tt [$($g:tt)*] $t:tt $($rest:tt)*) => {
+        $crate::short_fns!(@gen $m $vis $name [$($g)* $t] $($rest)*);
+    };
+}
+pub(crate) use {config_checks, impl_default, pub_enums, pub_structs, short_fns};
+
 pub mod assign;
 pub mod boxes;
 pub mod classify;

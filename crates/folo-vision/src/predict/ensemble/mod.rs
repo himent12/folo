@@ -45,73 +45,39 @@ pub enum EnsembleFusion {
     },
 }
 
-/// Settings of an [`EnsemblePredictor`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct EnsembleConfig {
-    /// How the detections of the models become one list.
-    pub fusion: EnsembleFusion,
-    /// Weight of each model, in their order: finite and above zero. `None` weights them equally.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub weights: Option<Vec<f32>>,
-    /// Keep detections whose score after the fusion is above this.
-    ///
-    /// The score a box needs to enter the fusion is the `conf` of its own model. Give the models a lower one than
-    /// the ensemble, so that a model that is unsure still supports the box of another one.
-    ///
-    /// [`EnsembleFusion::Wbf`] lowers the score of an object that some models miss. With two equal models, one that only
-    /// one of them finds needs more than twice this value: more than 0.5 by default.
-    pub conf: f32,
-    /// Boxes that overlap by more than this IoU are one object, also when one model found both. Below the NMS `iou` of
-    /// the models (0.7 by default, as here) the fusion joins boxes that a model kept apart.
-    pub iou: f32,
-    /// Detections kept per image. Each model hands over at most its own `max_det`.
-    pub max_det: usize,
-    /// Keep only these class ids of [`EnsemblePredictor::classes`]. The models look for nothing else either, so
-    /// other classes do not use up their `max_det`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub classes: Option<Vec<u32>>,
-    /// Fuse boxes of different classes too, and run the NMS of every model class-agnostic. The best-scoring box
-    /// gives the class.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub agnostic: bool,
-}
-
-impl Default for EnsembleConfig {
-    fn default() -> Self {
-        Self {
-            fusion: EnsembleFusion::Wbf,
-            weights: None,
-            conf: 0.25,
-            iou: 0.7,
-            max_det: 300,
-            classes: None,
-            agnostic: false,
-        }
+crate::pub_structs! {
+    /// Settings of an [`EnsemblePredictor`].
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct EnsembleConfig {
+        pub fusion: EnsembleFusion => "How the detections of the models become one list.",
+        #[serde(skip_serializing_if = "Option::is_none")] pub weights: Option<Vec<f32>> => "Weight of each model, in their order: finite and above zero. `None` weights them equally.",
+        pub conf: f32 => "Keep detections whose score after the fusion is above this.\n\nThe score a box needs to enter the fusion is the `conf` of its own model. Give the models a lower one than the ensemble, so that a model that is unsure still supports the box of another one.\n\n[`EnsembleFusion::Wbf`] lowers the score of an object that some models miss. With two equal models, one that only one of them finds needs more than twice this value: more than 0.5 by default.",
+        pub iou: f32 => "Boxes that overlap by more than this IoU are one object, also when one model found both. Below the NMS `iou` of the models (0.7 by default, as here) the fusion joins boxes that a model kept apart.",
+        pub max_det: usize => "Detections kept per image. Each model hands over at most its own `max_det`.",
+        #[serde(skip_serializing_if = "Option::is_none")] pub classes: Option<Vec<u32>> => "Keep only these class ids of [`EnsemblePredictor::classes`]. The models look for nothing else either, so other classes do not use up their `max_det`.",
+        #[serde(skip_serializing_if = "std::ops::Not::not")] pub agnostic: bool => "Fuse boxes of different classes too, and run the NMS of every model class-agnostic. The best-scoring box gives the class.",
     }
 }
+crate::impl_default!(EnsembleConfig {
+    fusion: EnsembleFusion::Wbf,
+    weights: None,
+    conf: 0.25,
+    iou: 0.7,
+    max_det: 300,
+    classes: None,
+    agnostic: false,
+});
 
 impl EnsembleConfig {
     fn validate(&self, models: usize) -> Result<()> {
-        config_error_if!(models == 0, "an ensemble needs at least one model");
-        if let Some(weights) = &self.weights {
-            config_error_if!(
-                weights.len() != models,
-                "ensemble weights must have one value per model, got {} for {models} models",
-                weights.len()
-            );
-            config_error_if!(
-                !weights.iter().all(|w| w.is_finite() && *w > 0.0),
-                "ensemble weights must be finite and above 0, got {weights:?}"
-            );
-        }
-        config_error_if!(
-            !(0.0..=1.0).contains(&self.conf) || !(0.0..=1.0).contains(&self.iou),
-            "ensemble conf and iou must be in 0..=1, got {} and {}",
-            self.conf,
-            self.iou
+        crate::config_checks!(
+            models == 0 => "an ensemble needs at least one model";
+            self.weights.as_ref().is_some_and(|w| w.len() != models) => "ensemble weights must have one value per model, got {} for {models} models", self.weights.as_ref().unwrap().len();
+            self.weights.as_ref().is_some_and(|w| !w.iter().all(|v| v.is_finite() && *v > 0.0)) => "ensemble weights must be finite and above 0, got {:?}", self.weights.as_ref().unwrap();
+            !(0.0..=1.0).contains(&self.conf) || !(0.0..=1.0).contains(&self.iou) => "ensemble conf and iou must be in 0..=1, got {} and {}", self.conf, self.iou;
+            self.max_det == 0 => "ensemble max_det must be at least 1";
         );
-        config_error_if!(self.max_det == 0, "ensemble max_det must be at least 1");
         match self.fusion {
             EnsembleFusion::Wbf => Ok(()),
             EnsembleFusion::Nms { nms_kind, box_fusion } => {
@@ -120,13 +86,10 @@ impl EnsembleConfig {
         }
     }
 
-    fn weight(&self, model: usize) -> f64 {
-        self.weights.as_ref().map_or(1.0, |w| f64::from(w[model]))
-    }
-
-    fn keeps_class(&self, class: u32) -> bool {
-        self.classes.as_ref().is_none_or(|c| c.contains(&class))
-    }
+    crate::short_fns!(
+        fn weight(&self, model: usize) -> f64 => self.weights.as_ref().map_or(1.0, |w| f64::from(w[model]));
+        fn keeps_class(&self, class: u32) -> bool => self.classes.as_ref().is_none_or(|c| c.contains(&class));
+    );
 }
 
 /// What the ensemble changes about a model it runs.
@@ -202,19 +165,10 @@ impl EnsemblePredictor {
         Ok(ensemble)
     }
 
-    /// The models, in order, with the settings the ensemble runs them with.
-    pub fn models(&self) -> &[Predictor] {
-        &self.models
-    }
-
-    /// Class names. Detections and [`EnsembleConfig::classes`] use their indices.
-    pub fn classes(&self) -> &[String] {
-        self.models[0].classes()
-    }
-
-    /// The settings.
-    pub fn config(&self) -> &EnsembleConfig {
-        &self.cfg
+    crate::short_fns! {
+        pub fn models(&self) -> &[Predictor] => &self.models => "The models, in order, with the settings the ensemble runs them with.";
+        pub fn classes(&self) -> &[String] => self.models[0].classes() => "Class names. Detections and [`EnsembleConfig::classes`] use their indices.";
+        pub fn config(&self) -> &EnsembleConfig => &self.cfg => "The settings.";
     }
 
     /// Change the settings. After an error the old ones still hold.
@@ -239,20 +193,11 @@ impl EnsemblePredictor {
         Ok(())
     }
 
-    /// Predict one image.
-    pub fn predict(&self, img: &Image) -> Result<Prediction> {
-        self.predict_view(ImageView::from(img))
-    }
-
-    /// [`Self::predict`] from borrowed pixels, with the same detections. All models read the same view.
-    pub fn predict_view(&self, view: ImageView<'_>) -> Result<Prediction> {
-        Ok(self.predict_batch_views(&[view])?.pop().expect("one image"))
-    }
-
-    /// Predict a batch of images, in input order.
-    pub fn predict_batch(&self, imgs: &[Image]) -> Result<Vec<Prediction>> {
-        self.predict_batch_views(&imgs.iter().map(ImageView::from).collect::<Vec<_>>())
-    }
+    crate::short_fns!(
+        pub fn predict(&self, img: &Image) -> Result<Prediction> => self.predict_view(ImageView::from(img)) => "Predict one image.";
+        pub fn predict_view(&self, view: ImageView<'_>) -> Result<Prediction> => Ok(self.predict_batch_views(&[view])?.pop().expect("one image")) => "[`Self::predict`] from borrowed pixels, with the same detections. All models read the same view.";
+        pub fn predict_batch(&self, imgs: &[Image]) -> Result<Vec<Prediction>> => self.predict_batch_views(&imgs.iter().map(ImageView::from).collect::<Vec<_>>()) => "Predict a batch of images, in input order.";
+    );
 
     /// [`Self::predict_batch`] from borrowed pixels.
     ///

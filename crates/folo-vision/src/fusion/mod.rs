@@ -56,35 +56,21 @@ pub const DFL_REPULSE_POW: f64 = 4.0;
 const DFL_REPULSE_FLOOR: f64 = 1e-4;
 const ELC_PROB_EPS: f64 = 1e-6;
 
-/// How the boxes NMS keeps are scored.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ScoreRule {
-    /// Raw class score (default).
-    #[default]
-    None,
-    /// Class score scaled by cluster score mass ([`consensus_scores`]).
-    Consensus,
-    /// Exclusive Logit-Space Consensus ([`elc_scores`]).
-    Elc,
-    /// Scale-Free Exclusive Logit-Consensus with fused DFL precision ([`dfl_consensus_scores`]).
-    #[serde(rename = "dfl-consensus")]
-    DflConsensus,
-    /// Power-weighted ELC with DFL entropy, cross-stride agreement, and log-survival repulsion ([`dfl_repulse_scores`]).
-    #[serde(rename = "dfl-repulse")]
-    DflRepulse,
-    /// Confidence-Gated DFL Repulsion ([`dfl_cgr_scores`]).
-    #[serde(rename = "dfl-cgr")]
-    DflCgr,
-    /// Center-distance-aware Confidence-Gated DFL Repulsion using `max(0, DIoU)` ([`dfl_cgr_diou_scores`]).
-    #[serde(rename = "dfl-cgr-diou")]
-    DflCgrDiou,
-    /// Four synchronous rounds of support and duplicate competition ([`dfl_loop_scores`]).
-    #[serde(rename = "dfl-loop")]
-    DflLoop,
-    /// Learned, class-independent localization readout of the feedback loop ([`dfl_rank_scores`]).
-    #[serde(rename = "dfl-rank")]
-    DflRank,
+pub_enums! {
+    /// How the boxes NMS keeps are scored.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    pub enum ScoreRule {
+        #[default] None => "Raw class score (default).",
+        Consensus => "Class score scaled by cluster score mass ([`consensus_scores`]).",
+        Elc => "Exclusive Logit-Space Consensus ([`elc_scores`]).",
+        #[serde(rename = "dfl-consensus")] DflConsensus => "Scale-Free Exclusive Logit-Consensus with fused DFL precision ([`dfl_consensus_scores`]).",
+        #[serde(rename = "dfl-repulse")] DflRepulse => "Power-weighted ELC with DFL entropy, cross-stride agreement, and log-survival repulsion ([`dfl_repulse_scores`]).",
+        #[serde(rename = "dfl-cgr")] DflCgr => "Confidence-Gated DFL Repulsion ([`dfl_cgr_scores`]).",
+        #[serde(rename = "dfl-cgr-diou")] DflCgrDiou => "Center-distance-aware Confidence-Gated DFL Repulsion using `max(0, DIoU)` ([`dfl_cgr_diou_scores`]).",
+        #[serde(rename = "dfl-loop")] DflLoop => "Four synchronous rounds of support and duplicate competition ([`dfl_loop_scores`]).",
+        #[serde(rename = "dfl-rank")] DflRank => "Learned, class-independent localization readout of the feedback loop ([`dfl_rank_scores`]).",
+    }
 }
 
 impl ScoreRule {
@@ -103,36 +89,12 @@ impl ScoreRule {
         }
     }
 
-    /// Whether this rule uses exclusive NMS suppressor ownership and centered logit-space calibration.
-    #[inline]
-    pub fn is_calibrated(self) -> bool {
-        !matches!(self, ScoreRule::None | ScoreRule::Consensus)
-    }
-
-    /// Whether this rule uses per-anchor scale-free DFL bin precisions.
-    #[inline]
-    pub fn wants_bin_precisions(self) -> bool {
-        self == ScoreRule::DflConsensus
-    }
-
-    /// Whether this rule uses per-anchor mean 4-side DFL Shannon entropy.
-    #[inline]
-    pub fn wants_dfl_entropy(self) -> bool {
-        matches!(
-            self,
-            ScoreRule::DflRepulse
-                | ScoreRule::DflCgr
-                | ScoreRule::DflCgrDiou
-                | ScoreRule::DflLoop
-                | ScoreRule::DflRank
-        )
-    }
-
-    /// Whether this rule uses per-anchor stride for cross-scale consensus.
-    #[inline]
-    pub fn wants_strides(self) -> bool {
-        self.wants_dfl_entropy()
-    }
+    short_fns!(
+        #[inline] pub fn is_calibrated(self) -> bool => !matches!(self, ScoreRule::None | ScoreRule::Consensus) => "Whether this rule uses exclusive NMS suppressor ownership and centered logit-space calibration.";
+        #[inline] pub fn wants_bin_precisions(self) -> bool => self == ScoreRule::DflConsensus => "Whether this rule uses per-anchor scale-free DFL bin precisions.";
+        #[inline] pub fn wants_dfl_entropy(self) -> bool => matches!(self, ScoreRule::DflRepulse | ScoreRule::DflCgr | ScoreRule::DflCgrDiou | ScoreRule::DflLoop | ScoreRule::DflRank) => "Whether this rule uses per-anchor mean 4-side DFL Shannon entropy.";
+        #[inline] pub fn wants_strides(self) -> bool => self.wants_dfl_entropy() => "Whether this rule uses per-anchor stride for cross-scale consensus.";
+    );
 }
 
 mod feedback;
@@ -738,21 +700,17 @@ fn repulse_group(group: &[usize], boxes: &[Xyxy], z: &mut [f64], gamma: f64, psi
     }
 }
 
-/// How kept boxes are refined from their NMS cluster.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum BoxFusion {
-    /// Unchanged NMS boxes (default).
-    #[default]
-    None,
-    /// Score-weighted box voting.
-    Vote,
-    /// DFL evidence fusion: score times per-side precision.
-    Dfl,
-    /// Student-t Exclusive Box Fusion ([`fuse_boxes_sebf`], docs/MODEL.md §9.4).
-    Sebf,
-    /// Exact closed-form 2-Wasserstein Gaussian Box Barycenter Fusion ([`fuse_boxes_w2`]).
-    W2,
+pub_enums! {
+    /// How kept boxes are refined from their NMS cluster.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    pub enum BoxFusion {
+        #[default] None => "Unchanged NMS boxes (default).",
+        Vote => "Score-weighted box voting.",
+        Dfl => "DFL evidence fusion: score times per-side precision.",
+        Sebf => "Student-t Exclusive Box Fusion ([`fuse_boxes_sebf`], docs/MODEL.md §9.4).",
+        W2 => "Exact closed-form 2-Wasserstein Gaussian Box Barycenter Fusion ([`fuse_boxes_w2`]).",
+    }
 }
 
 impl BoxFusion {
@@ -767,17 +725,10 @@ impl BoxFusion {
         }
     }
 
-    /// Whether this fusion rule uses per-side DFL precisions.
-    #[inline]
-    pub fn wants_side_precision(self) -> bool {
-        matches!(self, BoxFusion::Dfl | BoxFusion::Sebf | BoxFusion::W2)
-    }
-
-    /// Whether this fusion rule uses exclusive NMS suppressor ownership.
-    #[inline]
-    pub fn wants_owner(self) -> bool {
-        matches!(self, BoxFusion::Sebf | BoxFusion::W2)
-    }
+    short_fns!(
+        #[inline] pub fn wants_side_precision(self) -> bool => matches!(self, BoxFusion::Dfl | BoxFusion::Sebf | BoxFusion::W2) => "Whether this fusion rule uses per-side DFL precisions.";
+        #[inline] pub fn wants_owner(self) -> bool => matches!(self, BoxFusion::Sebf | BoxFusion::W2) => "Whether this fusion rule uses exclusive NMS suppressor ownership.";
+    );
 }
 
 #[allow(clippy::too_many_arguments)]

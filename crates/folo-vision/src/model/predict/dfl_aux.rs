@@ -35,26 +35,12 @@ impl DflWants {
         }
     }
 
-    #[inline]
-    pub(crate) fn wants_strides(mode: HeadMode, nms: &NmsConfig) -> bool {
-        mode == HeadMode::O2m && nms.score.wants_strides()
-    }
-
-    #[inline]
-    pub(crate) fn moments(self) -> bool {
-        self.side || self.bin
-    }
-
-    #[inline]
-    pub(crate) fn any_stats(self) -> bool {
-        self.side || self.bin || self.ent
-    }
-
-    #[inline]
-    pub(crate) fn gpu_stats_mask(self) -> u32 {
-        (u32::from(self.moments()) * folo_gpu::DETECT_STATS_MOMENTS)
-            | (u32::from(self.ent) * folo_gpu::DETECT_STATS_ENTROPY)
-    }
+    crate::short_fns!(
+        #[inline] pub(crate) fn wants_strides(mode: HeadMode, nms: &NmsConfig) -> bool => mode == HeadMode::O2m && nms.score.wants_strides() => "Whether per-anchor strides are needed.";
+        #[inline] pub(crate) fn moments(self) -> bool => self.side || self.bin => "Whether side or bin moments are needed.";
+        #[inline] pub(crate) fn any_stats(self) -> bool => self.side || self.bin || self.ent => "Whether any DFL auxiliary statistics are needed.";
+        #[inline] pub(crate) fn gpu_stats_mask(self) -> u32 => (u32::from(self.moments()) * folo_gpu::DETECT_STATS_MOMENTS) | (u32::from(self.ent) * folo_gpu::DETECT_STATS_ENTROPY) => "Bitmask for GPU DFL stats kernels.";
+    );
 }
 
 /// Host-side per-batch DFL and anchor metadata for post-processing ([`DflInputs`]).
@@ -191,26 +177,12 @@ pub(crate) fn dfl_box(
 }
 
 impl HeadOutput {
-    /// Which DFL side statistics `nms` needs on this output's branch (`o2m` only).
-    pub(super) fn dfl_wants(&self, nms: &NmsConfig) -> DflWants {
-        DflWants::for_mode(self.mode, nms)
-    }
-
-    /// Whether `nms` uses per-anchor strides on this output's branch (`o2m` only).
-    pub(super) fn wants_strides(&self, nms: &NmsConfig) -> bool {
-        DflWants::wants_strides(self.mode, nms)
-    }
-
-    /// Host-ready DFL and anchor metadata for `nms`, computed in one pass / single device download.
-    pub(crate) fn dfl_aux_for(&self, nms: &NmsConfig) -> Result<DflAux> {
-        self.dfl_aux_outputs(nms)?.download()
-    }
-
-    /// DFL and anchor metadata for `nms`, deferring GPU readback to [`DflAuxOutputs::download`] so callers like
-    /// [`crate::val::validate`] can download on their post-processing thread without stalling the forward thread.
-    pub(crate) fn dfl_aux_outputs(&self, nms: &NmsConfig) -> Result<DflAuxOutputs> {
-        self.dfl_aux_outputs_for(self.dfl_wants(nms), self.wants_strides(nms))
-    }
+    crate::short_fns!(
+        pub(super) fn dfl_wants(&self, nms: &NmsConfig) -> DflWants => DflWants::for_mode(self.mode, nms) => "Which DFL side statistics `nms` needs on this output's branch (`o2m` only).";
+        pub(super) fn wants_strides(&self, nms: &NmsConfig) -> bool => DflWants::wants_strides(self.mode, nms) => "Whether `nms` uses per-anchor strides on this output's branch (`o2m` only).";
+        pub(crate) fn dfl_aux_for(&self, nms: &NmsConfig) -> Result<DflAux> => self.dfl_aux_outputs(nms)?.download() => "Host-ready DFL and anchor metadata for `nms`, computed in one pass / single device download.";
+        pub(crate) fn dfl_aux_outputs(&self, nms: &NmsConfig) -> Result<DflAuxOutputs> => self.dfl_aux_outputs_for(self.dfl_wants(nms), self.wants_strides(nms)) => "DFL and anchor metadata for `nms`, deferring GPU readback to [`DflAuxOutputs::download`] so callers like [`crate::val::validate`] can download on their post-processing thread without stalling the forward thread.";
+    );
 
     fn dfl_aux_outputs_for(&self, wants: DflWants, keep_strides: bool) -> Result<DflAuxOutputs> {
         if !wants.any_stats() {

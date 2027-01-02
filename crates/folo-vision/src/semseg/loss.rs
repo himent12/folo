@@ -15,21 +15,24 @@ const BAND: usize = 8;
 /// Added to both sides of the Dice fraction.
 const DICE_SMOOTH: f64 = 1.0;
 
-/// Gains of the two terms.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct SemSegLossConfig {
-    /// Gain of the cross-entropy, the mean over the pixels that have a class.
-    pub ce_gain: f32,
-    /// Gain of the Dice term, the mean over the classes in the batch. It gives rare classes the weight of common ones.
-    pub dice_gain: f32,
-}
+pub_structs! {
+    /// Gains of the two terms.
+    #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    pub struct SemSegLossConfig {
+        pub ce_gain: f32 => "Gain of the cross-entropy, the mean over the pixels that have a class.",
+        pub dice_gain: f32 => "Gain of the Dice term, the mean over the classes in the batch. It gives rare classes the weight of common ones.",
+    }
 
-impl Default for SemSegLossConfig {
-    fn default() -> Self {
-        SemSegLossConfig { ce_gain: 1.0, dice_gain: 1.0 }
+    /// The terms after their gains.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+    pub struct SemSegLossItems {
+        pub ce: f32 => "Cross-entropy.",
+        pub dice: f32 => "`1 - Dice`.",
     }
 }
+
+impl_default!(SemSegLossConfig { ce_gain: 1.0, dice_gain: 1.0 });
 
 impl SemSegLossConfig {
     pub(super) fn check(&self) -> Result<()> {
@@ -40,20 +43,8 @@ impl SemSegLossConfig {
     }
 }
 
-/// The terms after their gains.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
-pub struct SemSegLossItems {
-    /// Cross-entropy.
-    pub ce: f32,
-    /// `1 - Dice`.
-    pub dice: f32,
-}
-
 impl SemSegLossItems {
-    /// The sum of both terms.
-    pub fn total(&self) -> f32 {
-        self.ce + self.dice
-    }
+    short_fns!(pub fn total(&self) -> f32 => self.ce + self.dice => "The sum of both terms.";);
 }
 
 /// Bilinear upsampling by a whole factor along one axis, with half-pixel centers and repeated borders.
@@ -75,10 +66,9 @@ impl Upsample {
         Upsample { factor, lead: factor.div_ceil(2), weights }
     }
 
-    /// The two inputs of `cell` among `n`.
-    fn inputs(&self, cell: usize, n: usize) -> [usize; 2] {
-        [cell.saturating_sub(1), cell.min(n - 1)]
-    }
+    short_fns!(
+        fn inputs(&self, cell: usize, n: usize) -> [usize; 2] => [cell.saturating_sub(1), cell.min(n - 1)] => "The two inputs of `cell` among `n`.";
+    );
 
     /// All cells of a row, those outside included.
     #[inline(always)]
@@ -118,9 +108,7 @@ struct Sums {
 }
 
 impl Sums {
-    fn new(classes: usize) -> Self {
-        Sums { ce: 0.0, pixels: 0, classes: vec![[0.0; 3]; classes] }
-    }
+    short_fns!(fn new(classes: usize) -> Self => Sums { ce: 0.0, pixels: 0, classes: vec![[0.0; 3]; classes] };);
 
     fn merge(mut self, other: Self) -> Self {
         self.ce += other.ce;
@@ -313,23 +301,15 @@ impl View<'_> {
         out
     }
 
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2")]
-    fn sums_avx2(&self, cells: Range<usize>, scratch: &mut Scratch) -> Sums {
-        self.sums_of(cells, scratch)
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2")]
-    fn gradient_avx2(&self, cells: Range<usize>, slopes: &Slopes, scratch: &mut Scratch) -> Vec<f32> {
-        self.gradient_of(cells, slopes, scratch)
-    }
+    short_fns!(
+        #[cfg(target_arch = "x86_64")] #[target_feature(enable = "avx2")] fn sums_avx2(&self, cells: Range<usize>, scratch: &mut Scratch) -> Sums => self.sums_of(cells, scratch);
+        #[cfg(target_arch = "x86_64")] #[target_feature(enable = "avx2")] fn gradient_avx2(&self, cells: Range<usize>, slopes: &Slopes, scratch: &mut Scratch) -> Vec<f32> => self.gradient_of(cells, slopes, scratch);
+    );
 
     fn sums(&self, cells: Range<usize>, scratch: &mut Scratch) -> Sums {
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avx2") {
-            // SAFETY: the CPU has AVX2.
-            return unsafe { self.sums_avx2(cells, scratch) };
+            return unsafe { self.sums_avx2(cells, scratch) }; // SAFETY: the CPU has AVX2.
         }
         self.sums_of(cells, scratch)
     }
@@ -337,8 +317,7 @@ impl View<'_> {
     fn gradient(&self, cells: Range<usize>, slopes: &Slopes, scratch: &mut Scratch) -> Vec<f32> {
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avx2") {
-            // SAFETY: the CPU has AVX2.
-            return unsafe { self.gradient_avx2(cells, slopes, scratch) };
+            return unsafe { self.gradient_avx2(cells, slopes, scratch) }; // SAFETY: the CPU has AVX2.
         }
         self.gradient_of(cells, slopes, scratch)
     }

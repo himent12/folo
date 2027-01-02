@@ -41,11 +41,12 @@ pub(crate) struct EmbeddedTables {
 }
 
 impl EmbeddedTables {
-    pub(crate) fn from_metadata(meta: &Metadata) -> Self {
-        Self {
-            rank: meta.rank_table_json().map(Embedded::new),
-            edge: meta.edge_table_json().map(Embedded::new),
-        }
+    short_fns! {
+        pub(crate) fn from_metadata(meta: &Metadata) -> Self => Self { rank: meta.rank_table_json().map(Embedded::new), edge: meta.edge_table_json().map(Embedded::new) } => "Captures any embedded rank and edge tables from `meta`.";
+        pub(crate) fn has_rank(&self) -> bool => self.rank.is_some() => "Whether an embedded rank table is present.";
+        pub(crate) fn has_edge(&self) -> bool => self.edge.is_some() => "Whether an embedded edge table is present.";
+        pub(crate) fn parse_rank(&self) -> Result<Option<Arc<LoadedRankTable>>> => self.rank.as_ref().map(|r| r.get(Metadata::RANK_TABLE, LoadedRankTable::from_json_str)).transpose() => "Parses and caches the embedded rank table, if present.";
+        pub(crate) fn edge(&self) -> Result<Option<Arc<LoadedEdgeTable>>> => self.edge.as_ref().map(|e| e.get(Metadata::EDGE_TABLE, LoadedEdgeTable::from_json_str)).transpose() => "Parses and caches the embedded edge table, if present.";
     }
 
     pub(crate) fn store(&self, meta: &mut Metadata) {
@@ -55,21 +56,6 @@ impl EmbeddedTables {
         if let Some(edge) = &self.edge {
             meta.extra.insert(Metadata::EDGE_TABLE.into(), edge.json.clone());
         }
-    }
-
-    pub(crate) fn has_rank(&self) -> bool {
-        self.rank.is_some()
-    }
-
-    pub(crate) fn has_edge(&self) -> bool {
-        self.edge.is_some()
-    }
-
-    pub(crate) fn parse_rank(&self) -> Result<Option<Arc<LoadedRankTable>>> {
-        self.rank
-            .as_ref()
-            .map(|rank| rank.get(Metadata::RANK_TABLE, LoadedRankTable::from_json_str))
-            .transpose()
     }
 
     pub(crate) fn rank(
@@ -85,27 +71,21 @@ impl EmbeddedTables {
         let Some(rank) = self.parse_rank()? else {
             return Ok(None);
         };
-        config_error_if!(
-            rank.is_iou_aware() && !has_iou_head,
-            "embedded 27-feature IoU folo.rank_table requires a FOLO v2 model with an iou_head"
+        config_checks!(
+            rank.is_iou_aware() && !has_iou_head => "embedded 27-feature IoU folo.rank_table requires a FOLO v2 model with an iou_head";
+            rank.is_iou_aware() && alpha > 0.0 => "{}", LoadedRankTable::EMBEDDED_ALPHA_ERROR;
         );
-        config_error_if!(rank.is_iou_aware() && alpha > 0.0, "{}", LoadedRankTable::EMBEDDED_ALPHA_ERROR);
         Ok(Some(rank))
-    }
-
-    pub(crate) fn edge(&self) -> Result<Option<Arc<LoadedEdgeTable>>> {
-        self.edge
-            .as_ref()
-            .map(|edge| edge.get(Metadata::EDGE_TABLE, LoadedEdgeTable::from_json_str))
-            .transpose()
     }
 }
 
 /// Narrow a JSON number only after checking both its source and destination range.
 pub(crate) fn finite(table: &str, field: impl Display, i: usize, v: f64) -> Result<f32> {
-    config_error_if!(!v.is_finite(), "{table} table `{field}[{i}]` must be finite, got {v}");
     let f = v as f32;
-    config_error_if!(!f.is_finite(), "{table} table `{field}[{i}]` overflows f32 (must be finite), got {v}");
+    config_checks!(
+        !v.is_finite() => "{table} table `{field}[{i}]` must be finite, got {v}";
+        !f.is_finite() => "{table} table `{field}[{i}]` overflows f32 (must be finite), got {v}";
+    );
     Ok(f)
 }
 
@@ -178,11 +158,8 @@ impl Fingerprint {
         }
     }
 
-    pub(crate) fn quantized(&mut self, values: &[i8]) {
-        self.bytes(values.iter().map(|&v| v as u8));
-    }
-
-    pub(crate) fn finish(self, prefix: impl Display) -> String {
-        format!("{prefix}:{:032x}", self.0)
+    short_fns! {
+        pub(crate) fn quantized(&mut self, values: &[i8]) => self.bytes(values.iter().map(|&v| v as u8)) => "Feeds quantized `i8` bytes into the fingerprint.";
+        pub(crate) fn finish(self, prefix: impl Display) -> String => format!("{prefix}:{:032x}", self.0) => "Formats the final prefixed hex fingerprint.";
     }
 }

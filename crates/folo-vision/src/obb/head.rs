@@ -47,25 +47,22 @@ pub fn rbox2dist(b: &ObbBox, anchor: [f32; 2], stride: f32) -> [f32; 4] {
     [0.5 * b.w + u, 0.5 * b.h + v, 0.5 * b.w - u, 0.5 * b.h - v].map(|d| d / stride)
 }
 
-/// The angle branch of one level: two 3×3 convolutions and a 1×1 output with one channel.
-/// Tensor names: `conv0.*`, `conv1.*`, `out.{weight, bias}`.
-pub struct AngleBranch {
-    /// First 3×3 convolution, from the feature pyramid.
-    pub conv0: ConvBnAct,
-    /// Second 3×3 convolution.
-    pub conv1: ConvBnAct,
-    /// `Conv2d(c → 1, 1×1)` with bias.
-    pub out: Conv2d,
+crate::pub_structs! {
+    /// The angle branch of one level: two 3×3 convolutions and a 1×1 output with one channel.
+    /// Tensor names: `conv0.*`, `conv1.*`, `out.{weight, bias}`.
+    pub struct AngleBranch {
+        pub conv0: ConvBnAct => "First 3×3 convolution, from the feature pyramid.",
+        pub conv1: ConvBnAct => "Second 3×3 convolution.",
+        pub out: Conv2d => "`Conv2d(c → 1, 1×1)` with bias.",
+    }
+    /// The angle branches of the three levels (`p3.*`, `p4.*`, `p5.*`).
+    pub struct AngleHead {
+        pub levels: [AngleBranch; 3] => "One branch per level.",
+    }
 }
 
 impl_module_children!(AngleBranch => conv0, conv1, out);
 impl_fuse!(AngleBranch => conv0, conv1);
-
-/// The angle branches of the three levels (`p3.*`, `p4.*`, `p5.*`).
-pub struct AngleHead {
-    /// One branch per level.
-    pub levels: [AngleBranch; 3],
-}
 
 impl AngleHead {
     /// Angle branches for level inputs of `channels` channels. All levels are `channels[0] / 4` wide.
@@ -108,32 +105,24 @@ impl Fuse for AngleHead {
     }
 }
 
-/// The raw outputs of one OBB branch.
-#[derive(Clone)]
-pub struct ObbBranch {
-    /// `[B, 4·reg_max, A]`: DFL logits of the distances to the box's own left, top, right and bottom sides.
-    pub box_raw: Tensor,
-    /// `[B, nc, A]`: class logits.
-    pub cls_raw: Tensor,
-    /// `[B, 1, A]`: angle logits ([`angle_from_logit`]).
-    pub angle_raw: Tensor,
-}
-
-/// The output of [`FoloObbModel`](super::FoloObbModel).
-#[derive(Clone)]
-pub struct ObbOutput {
-    /// The branch [`ObbOutput::mode`] names. In training mode, the one-to-many branch.
-    pub main: ObbBranch,
-    /// In training mode, the one-to-one branch of a `head = "o2o"` model.
-    pub o2o: Option<ObbBranch>,
-    /// Which branch `main` is. It also picks the post-processing of [`ObbOutput::detections`].
-    pub mode: HeadMode,
-    /// The anchor points of this input size.
-    pub anchors: Anchors,
-    /// DFL bins per side.
-    pub reg_max: usize,
-    /// Number of classes.
-    pub num_classes: usize,
+crate::pub_structs! {
+    /// The raw outputs of one OBB branch.
+    #[derive(Clone)]
+    pub struct ObbBranch {
+        pub box_raw: Tensor => "`[B, 4·reg_max, A]`: DFL logits of the distances to the box's own left, top, right and bottom sides.",
+        pub cls_raw: Tensor => "`[B, nc, A]`: class logits.",
+        pub angle_raw: Tensor => "`[B, 1, A]`: angle logits ([`angle_from_logit`]).",
+    }
+    /// The output of [`FoloObbModel`](super::FoloObbModel).
+    #[derive(Clone)]
+    pub struct ObbOutput {
+        pub main: ObbBranch => "The branch [`ObbOutput::mode`] names. In training mode, the one-to-many branch.",
+        pub o2o: Option<ObbBranch> => "In training mode, the one-to-one branch of a `head = \"o2o\"` model.",
+        pub mode: HeadMode => "Which branch `main` is. It also picks the post-processing of [`ObbOutput::detections`].",
+        pub anchors: Anchors => "The anchor points of this input size.",
+        pub reg_max: usize => "DFL bins per side.",
+        pub num_classes: usize => "Number of classes.",
+    }
 }
 
 /// Host copies of one branch's outputs, for reading single anchors.
@@ -205,10 +194,11 @@ impl HostBranch {
         })
     }
 
-    /// Class logits of image `b` and class `c`, one per anchor.
-    #[inline]
-    pub(super) fn class_row(&self, b: usize, c: usize) -> &[f32] {
-        &self.classes[(b * self.nc + c) * self.n_a..][..self.n_a]
+    crate::short_fns! {
+        #[inline] pub(super) fn class_row(&self, b: usize, c: usize) -> &[f32] => &self.classes[(b * self.nc + c) * self.n_a..][..self.n_a] => "Class logits of image `b` and class `c`, one per anchor.";
+        #[inline] pub(super) fn angle_logit(&self, b: usize, a: usize) -> f32 => self.angles[b * self.n_a + a] => "Angle logit of image `b` and anchor `a`.";
+        #[inline] pub(super) fn box_logits(&self, b: usize, a: usize, out: &mut [f32]) => { let row = &self.boxes[b * 4 * self.reg_max * self.n_a..]; out.iter_mut().enumerate().for_each(|(k, o)| *o = row[k * self.n_a + a]); } => "Copies the box logits of one anchor into `out`, `[4 · reg_max]`.";
+        #[inline] pub(super) fn decode(&self, b: usize, a: usize, anchors: &Anchors, scratch: &mut [f32]) -> ObbBox => { self.box_logits(b, a, scratch); let ltrb = std::array::from_fn(|k| softmax_expectation(&scratch[k * self.reg_max..(k + 1) * self.reg_max])); dist2rbox(ltrb, angle_from_logit(self.angle_logit(b, a)), anchors.points[a], anchors.strides[a]) } => "The box anchor `a` of image `b` predicts. `scratch` holds `4 · reg_max` values.";
     }
 
     /// The best class of each anchor of image `b` among those that `allowed` accepts, where its score reaches `conf`, in
@@ -249,27 +239,6 @@ impl HostBranch {
         hits.retain(|h| h.score >= conf);
         hits.sort_unstable_by_key(|h| (h.anchor, h.class));
         hits
-    }
-
-    #[inline]
-    pub(super) fn angle_logit(&self, b: usize, a: usize) -> f32 {
-        self.angles[b * self.n_a + a]
-    }
-
-    /// Copies the box logits of one anchor into `out`, `[4 · reg_max]`.
-    #[inline]
-    pub(super) fn box_logits(&self, b: usize, a: usize, out: &mut [f32]) {
-        let row = &self.boxes[b * 4 * self.reg_max * self.n_a..];
-        out.iter_mut().enumerate().for_each(|(k, o)| *o = row[k * self.n_a + a]);
-    }
-
-    /// The box anchor `a` of image `b` predicts. `scratch` holds `4 · reg_max` values.
-    #[inline]
-    pub(super) fn decode(&self, b: usize, a: usize, anchors: &Anchors, scratch: &mut [f32]) -> ObbBox {
-        self.box_logits(b, a, scratch);
-        let ltrb =
-            std::array::from_fn(|k| softmax_expectation(&scratch[k * self.reg_max..(k + 1) * self.reg_max]));
-        dist2rbox(ltrb, angle_from_logit(self.angle_logit(b, a)), anchors.points[a], anchors.strides[a])
     }
 }
 

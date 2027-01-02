@@ -16,45 +16,31 @@ use super::shape::{Candidate, Shape, canonical};
 use super::store::{Stage, Track, TrackStore, TwoStagePolicy};
 use super::{CoastingTrack, TrackConfig, TrackedDetection};
 
-/// Settings for [`BotSortTracker`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct BotSortConfig {
-    /// The thresholds shared with ByteTrack. With `fuse_score`, `match_iou` and `tentative_match_iou` apply to
-    /// `IoU * score`.
-    pub track: TrackConfig,
-    /// Multiply the IoU by the detection's score in the high-confidence and tentative stages. Default `true`.
-    pub fuse_score: bool,
-    /// How to find camera motion when a frame comes with pixels. Default [`GmcMethod::SparseBlockFlow`].
-    pub gmc: GmcMethod,
-    /// Match by appearance too, with the caller's embeddings or else the built-in color descriptor
-    /// ([`super::describe`]). Default `false`.
-    pub with_reid: bool,
-    /// Minimum IoU for appearance to count. Default `0.5`.
-    pub proximity_iou: f32,
-    /// Maximum appearance distance, `(1 - cosine) / 2`, for appearance to count. Default `0.25`.
-    pub appearance_dist: f32,
-    /// Share of a track's average embedding that a new one leaves. Default `0.9`.
-    pub appearance_momentum: f32,
-    /// An active and a lost track that overlap by more than this are one object, and the track that has been
-    /// followed for longer stays. `1.0` keeps both. Default `0.85`.
-    pub duplicate_iou: f32,
-}
-
-impl Default for BotSortConfig {
-    fn default() -> Self {
-        BotSortConfig {
-            track: TrackConfig::default(),
-            fuse_score: true,
-            gmc: GmcMethod::default(),
-            with_reid: false,
-            proximity_iou: 0.5,
-            appearance_dist: 0.25,
-            appearance_momentum: 0.9,
-            duplicate_iou: 0.85,
-        }
+crate::pub_structs! {
+    /// Settings for [`BotSortTracker`].
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
+    pub struct BotSortConfig {
+        pub track: TrackConfig => "The thresholds shared with ByteTrack. With `fuse_score`, `match_iou` and `tentative_match_iou` apply to `IoU * score`.",
+        pub fuse_score: bool => "Multiply the IoU by the detection's score in the high-confidence and tentative stages. Default `true`.",
+        pub gmc: GmcMethod => "How to find camera motion when a frame comes with pixels. Default [`GmcMethod::SparseBlockFlow`].",
+        pub with_reid: bool => "Match by appearance too, with the caller's embeddings or else the built-in color descriptor ([`super::describe`]). Default `false`.",
+        pub proximity_iou: f32 => "Minimum IoU for appearance to count. Default `0.5`.",
+        pub appearance_dist: f32 => "Maximum appearance distance, `(1 - cosine) / 2`, for appearance to count. Default `0.25`.",
+        pub appearance_momentum: f32 => "Share of a track's average embedding that a new one leaves. Default `0.9`.",
+        pub duplicate_iou: f32 => "An active and a lost track that overlap by more than this are one object, and the track that has been followed for longer stays. `1.0` keeps both. Default `0.85`.",
     }
 }
+crate::impl_default!(BotSortConfig {
+    track: TrackConfig::default(),
+    fuse_score: true,
+    gmc: GmcMethod::default(),
+    with_reid: false,
+    proximity_iou: 0.5,
+    appearance_dist: 0.25,
+    appearance_momentum: 0.9,
+    duplicate_iou: 0.85,
+});
 
 impl BotSortConfig {
     /// Validate all thresholds.

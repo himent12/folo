@@ -204,9 +204,18 @@ impl MultiObjectTracker {
         }
     }
 
-    /// Process one frame's detections and return active confirmed tracks sorted by ascending `track_id`.
-    pub fn update(&mut self, detections: &[Detection]) -> Vec<TrackedDetection> {
-        each!(self, t => t.update(detections))
+    crate::short_fns! {
+        pub fn update(&mut self, detections: &[Detection]) -> Vec<TrackedDetection> => each!(self, t => t.update(detections)) => "Process one frame's detections and return active confirmed tracks sorted by ascending `track_id`.";
+        pub fn skip_frames(&mut self, frames: u32) => each!(self, t => t.skip_frames(frames)) => "Notes that `frames` camera frames passed without a detection. See [`ByteTracker::skip_frames`].";
+        pub fn reset(&mut self) => each!(self, t => t.reset()) => "Clear all tracks and reset the frame and track ID counters.";
+        pub fn frame_id(&self) -> u64 => each!(self, t => t.frame_id()) => "Number of camera frames since creation or the last [`Self::reset`], with those of [`Self::skip_frames`].";
+        pub fn active_count(&self) -> usize => each!(self, t => t.active_count()) => "Number of currently active confirmed tracks.";
+        pub fn lost_count(&self) -> usize => each!(self, t => t.lost_count()) => "Number of currently coasting lost tracks in the recovery buffer.";
+        pub fn active_tracks(&self) -> Vec<TrackedDetection> => each!(self, t => t.active_tracks()) => "Active confirmed tracks sorted by ascending `track_id`.";
+        pub fn active_sources(&self) -> Vec<usize> => each!(self, t => t.active_sources()) => "For each of [`Self::active_tracks`], the index of its detection in the last frame's input.";
+        pub fn coasting_tracks(&self) -> Vec<CoastingTrack> => each!(self, t => t.coasting_tracks()) => "Coasting (occluded or unmatched) confirmed tracks sorted by ascending `track_id`.";
+        pub fn track_velocity(&self, track_id: u64) -> Option<(f32, f32)> => each!(self, t => t.track_velocity(track_id)) => "Center velocity `(vx, vy)` in pixels per camera frame of an active or coasting track.";
+        pub fn forecast(&self, steps: u32, include_lost: bool) -> Vec<TrackedDetection> => each!(self, t => t.forecast(steps, include_lost)) => "Constant-velocity boxes `steps` camera frames ahead, sorted by ascending `track_id`. The tracker does not change.";
     }
 
     /// [`Self::update`] with what else is known about the frame. [`ByteTracker`] uses only the detections. On an error
@@ -224,55 +233,5 @@ impl MultiObjectTracker {
             MultiObjectTracker::BotSort(t) => t.update_with(detections, frame),
             MultiObjectTracker::OcSort(t) => t.update_with(detections, frame),
         }
-    }
-
-    /// Notes that `frames` camera frames passed without a detection. See [`ByteTracker::skip_frames`].
-    pub fn skip_frames(&mut self, frames: u32) {
-        each!(self, t => t.skip_frames(frames))
-    }
-
-    /// Clear all tracks and reset the frame and track ID counters.
-    pub fn reset(&mut self) {
-        each!(self, t => t.reset())
-    }
-
-    /// Number of camera frames since creation or the last [`Self::reset`], with those of [`Self::skip_frames`].
-    pub fn frame_id(&self) -> u64 {
-        each!(self, t => t.frame_id())
-    }
-
-    /// Number of currently active confirmed tracks.
-    pub fn active_count(&self) -> usize {
-        each!(self, t => t.active_count())
-    }
-
-    /// Number of currently coasting lost tracks in the recovery buffer.
-    pub fn lost_count(&self) -> usize {
-        each!(self, t => t.lost_count())
-    }
-
-    /// Active confirmed tracks sorted by ascending `track_id`.
-    pub fn active_tracks(&self) -> Vec<TrackedDetection> {
-        each!(self, t => t.active_tracks())
-    }
-
-    /// For each of [`Self::active_tracks`], the index of its detection in the last frame's input.
-    pub fn active_sources(&self) -> Vec<usize> {
-        each!(self, t => t.active_sources())
-    }
-
-    /// Coasting (occluded or unmatched) confirmed tracks sorted by ascending `track_id`.
-    pub fn coasting_tracks(&self) -> Vec<CoastingTrack> {
-        each!(self, t => t.coasting_tracks())
-    }
-
-    /// Center velocity `(vx, vy)` in pixels per camera frame of an active or coasting track.
-    pub fn track_velocity(&self, track_id: u64) -> Option<(f32, f32)> {
-        each!(self, t => t.track_velocity(track_id))
-    }
-
-    /// Constant-velocity boxes `steps` camera frames ahead, sorted by ascending `track_id`. The tracker does not change.
-    pub fn forecast(&self, steps: u32, include_lost: bool) -> Vec<TrackedDetection> {
-        each!(self, t => t.forecast(steps, include_lost))
     }
 }

@@ -20,37 +20,23 @@ const POOL_OVERHEAD_NUM: u64 = 5;
 const POOL_OVERHEAD_DEN: u64 = 4;
 pub(super) const FIXED_WORKSPACE_BYTES: u64 = 16 * 1024 * 1024;
 
-#[inline]
-fn mul(a: u64, b: u64) -> u64 {
-    a.saturating_mul(b)
-}
-#[inline]
-fn mul3(a: u64, b: u64, c: u64) -> u64 {
-    mul(mul(a, b), c)
-}
-#[inline]
-fn add(a: u64, b: u64) -> u64 {
-    a.saturating_add(b)
-}
-#[inline]
-fn sum(xs: &[u64]) -> u64 {
-    xs.iter().copied().fold(0, add)
-}
-fn pool_round(bytes: u64) -> u64 {
-    mul(bytes, POOL_OVERHEAD_NUM).div_ceil(POOL_OVERHEAD_DEN)
-}
+short_fns!(
+    #[inline] fn mul(a: u64, b: u64) -> u64 => a.saturating_mul(b);
+    #[inline] fn mul3(a: u64, b: u64, c: u64) -> u64 => mul(mul(a, b), c);
+    #[inline] fn add(a: u64, b: u64) -> u64 => a.saturating_add(b);
+    #[inline] fn sum(xs: &[u64]) -> u64 => xs.iter().copied().fold(0, add);
+    fn pool_round(bytes: u64) -> u64 => mul(bytes, POOL_OVERHEAD_NUM).div_ceil(POOL_OVERHEAD_DEN);
+);
 
-/// Analytic GPU training memory footprint for a detector configuration.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MemoryFootprint {
-    /// Exact trainable parameter count of the student model.
-    pub model_params: usize,
-    /// Fixed resident bytes (weights, BN buffers, grads, optimizer state, optional EMA & teacher, overhead).
-    pub fixed_bytes: u64,
-    /// Estimated per-sample activation, backward, loss/assigner, and optional teacher working bytes.
-    pub per_sample_bytes: u64,
-    /// Largest single per-sample GPU storage tensor in bytes (linear in batch size).
-    pub max_single_tensor_per_sample: u64,
+pub_structs! {
+    /// Analytic GPU training memory footprint for a detector configuration.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct MemoryFootprint {
+        pub model_params: usize => "Exact trainable parameter count of the student model.",
+        pub fixed_bytes: u64 => "Fixed resident bytes (weights, BN buffers, grads, optimizer state, optional EMA & teacher, overhead).",
+        pub per_sample_bytes: u64 => "Estimated per-sample activation, backward, loss/assigner, and optional teacher working bytes.",
+        pub max_single_tensor_per_sample: u64 => "Largest single per-sample GPU storage tensor in bytes (linear in batch size).",
+    }
 }
 
 pub(super) struct FootprintDetails {
@@ -309,14 +295,17 @@ struct ModelStats {
 }
 
 impl ModelStats {
-    fn new(amp: bool, record_convs: bool) -> Self {
-        Self { amp, record_convs, ..Self::default() }
-    }
-    fn elem(&self) -> u64 {
-        if self.amp { 2 } else { 4 }
-    }
-    fn sq_bytes(&self, c: usize, h: usize) -> u64 {
-        mul(mul3(c as u64, h as u64, h as u64), self.elem())
+    short_fns! {
+        fn new(amp: bool, record_convs: bool) -> Self => Self { amp, record_convs, ..Self::default() };
+        fn elem(&self) -> u64 => if self.amp { 2 } else { 4 };
+        fn sq_bytes(&self, c: usize, h: usize) -> u64 => mul(mul3(c as u64, h as u64, h as u64), self.elem());
+        fn add_macs(&mut self, macs: u64) => { self.other_macs = add(self.other_macs, macs); };
+        fn push_conv(&mut self, cin: usize, cout: usize, k: usize, groups: usize, h: usize) => if self.record_convs { self.convs.push(ConvWgradShape { cin, cout, k, groups, oh: h, ow: h }); };
+        fn pw(&mut self, cin: usize, cout: usize, h: usize) => self.conv(cin, cout, 1, 1, h);
+        fn track_single(&mut self, c: usize, h: usize) => { self.max_single_tensor = self.max_single_tensor.max(self.sq_bytes(c, h)); };
+        fn add_cat(&mut self, c: usize, h: usize) => { let b = self.sq_bytes(c, h); self.add_act(b, b, b); };
+        fn linear_bias(&mut self, cin: usize, cout: usize, tokens: usize) => self.linear_bias_inner(cin, cout, tokens, true);
+        fn bottleneck(&mut self, c1: usize, c2: usize, e: f64, h: usize) => { let hid = (c2 as f64 * e) as usize; self.conv(c1, hid, 3, 1, h); self.conv(hid, c2, 3, 1, h); };
     }
     fn add_params(&mut self, conv_w: u64, extra_p: u64, max_w: u64, bn_buf: u64) {
         self.conv_weight_params = add(self.conv_weight_params, conv_w);
@@ -329,14 +318,6 @@ impl ModelStats {
         self.eval_forward_bytes = add(self.eval_forward_bytes, eval);
         self.max_single_tensor = self.max_single_tensor.max(single);
     }
-    fn add_macs(&mut self, macs: u64) {
-        self.other_macs = add(self.other_macs, macs);
-    }
-    fn push_conv(&mut self, cin: usize, cout: usize, k: usize, groups: usize, h: usize) {
-        if self.record_convs {
-            self.convs.push(ConvWgradShape { cin, cout, k, groups, oh: h, ow: h });
-        }
-    }
     fn conv(&mut self, cin: usize, cout: usize, k: usize, groups: usize, h: usize) {
         let (wp, bn) =
             (mul(mul3(cout as u64, (cin / groups) as u64, k as u64), k as u64), mul(cout as u64, 2));
@@ -344,20 +325,10 @@ impl ModelStats {
         self.add_bn_act(cout, h);
         self.push_conv(cin, cout, k, groups, h);
     }
-    fn pw(&mut self, cin: usize, cout: usize, h: usize) {
-        self.conv(cin, cout, 1, 1, h);
-    }
     fn add_bn_act(&mut self, cout: usize, h: usize) {
         let elems = mul3(cout as u64, h as u64, h as u64);
         let out_b = mul(elems, self.elem());
         self.add_act(mul(elems, if self.amp { 8 } else { 12 }), out_b, out_b);
-    }
-    fn track_single(&mut self, c: usize, h: usize) {
-        self.max_single_tensor = self.max_single_tensor.max(self.sq_bytes(c, h));
-    }
-    fn add_cat(&mut self, c: usize, h: usize) {
-        let b = self.sq_bytes(c, h);
-        self.add_act(b, b, b);
     }
     fn conv2d_bias(&mut self, cin: usize, cout: usize, k: usize, h: usize) {
         let wp = mul(mul3(cout as u64, cin as u64, k as u64), k as u64);
@@ -365,9 +336,6 @@ impl ModelStats {
         let out_b = self.sq_bytes(cout, h);
         self.add_act(mul(out_b, 2), out_b, out_b);
         self.push_conv(cin, cout, k, 1, h);
-    }
-    fn linear_bias(&mut self, cin: usize, cout: usize, tokens: usize) {
-        self.linear_bias_inner(cin, cout, tokens, true);
     }
     fn linear_bias_inner(&mut self, cin: usize, cout: usize, tokens: usize, count_train_act: bool) {
         let wp = mul(cout as u64, cin as u64);
@@ -382,11 +350,6 @@ impl ModelStats {
         self.add_params(mul(base, 16), extra, mul(base, 9).max(cout as u64), bn);
         self.add_bn_act(cout, h);
         self.push_conv(cin, cout, 3, 1, h);
-    }
-    fn bottleneck(&mut self, c1: usize, c2: usize, e: f64, h: usize) {
-        let hid = (c2 as f64 * e) as usize;
-        self.conv(c1, hid, 3, 1, h);
-        self.conv(hid, c2, 3, 1, h);
     }
     fn c3k(&mut self, c1: usize, c2: usize, n: usize, h: usize) {
         let mid = c2 / 2;

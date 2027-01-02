@@ -33,8 +33,9 @@ pub(crate) use select::{Selected, network_input, select, to_image};
 pub(crate) use step::{BatchLoss, Recipe, Stepper};
 pub use train::{EpochLoss, TaskLoss, TaskLossItems, TaskModel, TaskTrainConfig, TaskTrainer};
 pub(crate) use train::{
-    batch_size, check_dataset, check_detector, check_train_grid, check_train_len, check_val_classes,
-    for_each_batch, join_loss, read_batches, stepper_accessors, train_config_recipe,
+    batch_size, check_dataset, check_dataset_classes, check_detector, check_train_grid, check_train_len,
+    check_val_classes, for_each_batch, join_loss, predict_batch, read_batches, stepper_accessors,
+    train_config_recipe,
 };
 
 /// Sums `a[i] * b[i]` in eight lanes so the compiler can vectorise.

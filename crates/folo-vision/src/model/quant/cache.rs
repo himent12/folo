@@ -30,25 +30,11 @@ impl FnvHasher {
     }
 }
 impl Hasher for FnvHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let mut h = self.0;
-        for &b in bytes {
-            h = (h ^ u64::from(b)).wrapping_mul(Self::PRIME);
-        }
-        self.0 = h;
-    }
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.0 = (self.0 ^ i).wrapping_mul(Self::PRIME);
-    }
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        self.write_u64(i as u64);
+    crate::short_fns! {
+        #[inline] fn finish(&self) -> u64 => self.0;
+        #[inline] fn write(&mut self, bytes: &[u8]) => { let mut h = self.0; for &b in bytes { h = (h ^ u64::from(b)).wrapping_mul(Self::PRIME); } self.0 = h; };
+        #[inline] fn write_u64(&mut self, i: u64) => { self.0 = (self.0 ^ i).wrapping_mul(Self::PRIME); };
+        #[inline] fn write_usize(&mut self, i: usize) => self.write_u64(i as u64);
     }
 }
 
@@ -242,18 +228,9 @@ impl LayoutBiasKey {
     }
 }
 
-fn hash_bias(h: &mut FnvHasher, bias: Option<&Arc<BiasCache>>, out_channels: usize) {
-    match bias {
-        Some(b) => (1u8, b.hash).hash(h),
-        None => (0u8, out_channels).hash(h),
-    }
-}
-
-fn with_bias_vals<R>(bias: Option<&Arc<BiasCache>>, out_channels: usize, f: impl FnOnce(&[f32]) -> R) -> R {
-    match bias {
-        Some(b) => f(&b.vals),
-        None => f(&vec![0.0; out_channels]),
-    }
+crate::short_fns! {
+    fn hash_bias(h: &mut FnvHasher, bias: Option<&Arc<BiasCache>>, out_channels: usize) => match bias { Some(b) => (1u8, b.hash).hash(h), None => (0u8, out_channels).hash(h) };
+    fn with_bias_vals<R>(bias: Option<&Arc<BiasCache>>, out_channels: usize, f: impl FnOnce(&[f32]) -> R) -> R => match bias { Some(b) => f(&b.vals), None => f(&vec![0.0; out_channels]) };
 }
 
 /// Everything a conv's packed weights are made from besides the weights' elements, kept with the packing so a

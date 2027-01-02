@@ -78,64 +78,19 @@ impl FoloObbModel {
         Ok(FoloObbModel { detector, angle, o2o_angle })
     }
 
-    /// The detector config this model was built from.
-    pub fn config(&self) -> Result<ModelConfig> {
-        Ok(self.detector.metadata()?.config)
-    }
-
-    /// `"folo-n-obb"`, `"folo2-s-obb"`, …
-    pub fn arch(&self) -> String {
-        self.detector.arch() + "-obb"
-    }
-
-    /// Number of classes.
-    pub fn num_classes(&self) -> usize {
-        self.detector.num_classes()
-    }
-
-    /// Class names, by id.
-    pub fn classes(&self) -> &[String] {
-        self.detector.classes()
-    }
-
-    /// Sets the class names, one per class.
-    pub fn set_classes(&mut self, classes: Vec<String>) -> Result<()> {
-        self.detector.set_classes(classes)
-    }
-
-    /// The image size stored in the file: the size to run the model at.
-    pub fn imgsz(&self) -> u32 {
-        self.detector.imgsz()
-    }
-
-    /// Sets [`FoloObbModel::imgsz`].
-    pub fn set_imgsz(&mut self, imgsz: u32) {
-        self.detector.set_imgsz(imgsz)
-    }
-
-    /// Whether the model has an NMS-free one-to-one branch.
-    pub fn has_o2o(&self) -> bool {
-        self.detector.has_o2o()
-    }
-
-    /// The branch that predicts in evaluation mode.
-    pub fn head_mode(&self) -> HeadMode {
-        self.detector.head_mode()
-    }
-
-    /// Selects the branch that predicts in evaluation mode. Fails for `O2o` on a model without that branch.
-    pub fn set_head_mode(&mut self, mode: HeadMode) -> Result<()> {
-        self.detector.set_head_mode(mode)
-    }
-
-    /// Where the weights are.
-    pub fn device(&self) -> Device {
-        self.detector.device()
-    }
-
-    /// Whether the BatchNorms are folded into the convolutions.
-    pub fn is_fused(&self) -> bool {
-        self.detector.is_fused()
+    crate::short_fns! {
+        pub fn config(&self) -> Result<ModelConfig> => Ok(self.detector.metadata()?.config) => "The detector config this model was built from.";
+        pub fn arch(&self) -> String => self.detector.arch() + "-obb" => "`\"folo-n-obb\"`, `\"folo2-s-obb\"`, …";
+        pub fn num_classes(&self) -> usize => self.detector.num_classes() => "Number of classes.";
+        pub fn classes(&self) -> &[String] => self.detector.classes() => "Class names, by id.";
+        pub fn set_classes(&mut self, classes: Vec<String>) -> Result<()> => self.detector.set_classes(classes) => "Sets the class names, one per class.";
+        pub fn imgsz(&self) -> u32 => self.detector.imgsz() => "The image size stored in the file: the size to run the model at.";
+        pub fn set_imgsz(&mut self, imgsz: u32) => self.detector.set_imgsz(imgsz) => "Sets [`FoloObbModel::imgsz`].";
+        pub fn has_o2o(&self) -> bool => self.detector.has_o2o() => "Whether the model has an NMS-free one-to-one branch.";
+        pub fn head_mode(&self) -> HeadMode => self.detector.head_mode() => "The branch that predicts in evaluation mode.";
+        pub fn set_head_mode(&mut self, mode: HeadMode) -> Result<()> => self.detector.set_head_mode(mode) => "Selects the branch that predicts in evaluation mode. Fails for `O2o` on a model without that branch.";
+        pub fn device(&self) -> Device => self.detector.device() => "Where the weights are.";
+        pub fn is_fused(&self) -> bool => self.detector.is_fused() => "Whether the BatchNorms are folded into the convolutions.";
     }
 
     /// Folds every BatchNorm into its convolution, in place, and switches to evaluation mode.

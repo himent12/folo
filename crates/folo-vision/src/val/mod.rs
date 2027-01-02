@@ -37,50 +37,51 @@ use post::{Decoded, Outputs, Post, PostMerge};
 use views::Views;
 pub use views::{CanvasCounts, validate_auto_size_detector};
 
-/// Validation settings. [`ValConfig::new`] gives MODEL.md §8.7's.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ValConfig {
-    /// Square input size (a multiple of 32).
-    pub imgsz: u32,
-    /// Images per forward pass.
-    pub batch: usize,
-    /// Loader worker threads.
-    pub workers: usize,
-    /// Post-processing: [`NmsConfig::val`].
-    pub nms: NmsConfig,
-    /// How many leading images of the split to return as [`ValSample`]s.
-    pub samples: usize,
-    /// Score threshold of the sample predictions (default `0.25`).
-    pub sample_conf: f32,
-    /// Also return every image's detections in original-image pixels ([`ValResult::detections`]).
-    pub keep_detections: bool,
-    /// Head branch to evaluate (`None` uses the model's mode).
-    pub head: Option<HeadMode>,
-    /// Evaluation settings forwarded to [`Evaluator::with_config`].
-    pub eval: EvalConfig,
-    /// FOLO v2 localization-quality fusion exponent `alpha` in `[0, 1)` (`p_cls^(1 - alpha) * p_iou^alpha`, default `0.5`).
-    pub iou_alpha: f32,
-    /// Opt-in horizontal-flip Test-Time Augmentation: evaluate both original and horizontally
-    /// flipped views (`2` views on single-scale, `2 × K` views on pyramid/paired schedules) and
-    /// merge detections symmetrically (`false` by default; zero overhead when disabled).
-    pub tta_hflip: bool,
-    /// Skip checkpoint calibration tables. Explicit tables still take precedence.
-    pub ignore_embedded_tables: bool,
-    /// Optional scale gate for RGB Box-Edges refinement (`(0.0, 1.0]`; `None` refines all eligible boxes).
-    pub edge_max_area_frac: Option<f32>,
-    /// Optional runtime JSON-loaded Box-Edges coefficient table (`None` uses embedded then built-in COCO weights).
-    pub edge_table: Option<Arc<crate::edges::LoadedEdgeTable>>,
-    /// Folder for the plots of the report: the precision-recall curve, the F1 curve and both confusion matrices
-    /// ([`crate::plots::write_eval_plots`]). It is created, and tried with an empty file, before the first image is
-    /// read. Plots already there are replaced. When a plot cannot be written at the end, for example to a full disk,
-    /// validation returns that error and no result; draw the plots from the returned report to keep both. `None`, the
-    /// default, draws nothing.
-    pub plots_dir: Option<PathBuf>,
+pub_structs! {
+    /// Validation settings. [`ValConfig::new`] gives MODEL.md §8.7's.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct ValConfig {
+        pub imgsz: u32 => "Square input size (a multiple of 32).",
+        pub batch: usize => "Images per forward pass.",
+        pub workers: usize => "Loader worker threads.",
+        pub nms: NmsConfig => "Post-processing: [`NmsConfig::val`].",
+        pub samples: usize => "How many leading images of the split to return as [`ValSample`]s.",
+        pub sample_conf: f32 => "Score threshold of the sample predictions (default `0.25`).",
+        pub keep_detections: bool => "Also return every image's detections in original-image pixels ([`ValResult::detections`]).",
+        pub head: Option<HeadMode> => "Head branch to evaluate (`None` uses the model's mode).",
+        pub eval: EvalConfig => "Evaluation settings forwarded to [`Evaluator::with_config`].",
+        pub iou_alpha: f32 => "FOLO v2 localization-quality fusion exponent `alpha` in `[0, 1)` (`p_cls^(1 - alpha) * p_iou^alpha`, default `0.5`).",
+        pub tta_hflip: bool => "Opt-in horizontal-flip Test-Time Augmentation: evaluate both original and horizontally flipped views (`2` views on single-scale, `2 × K` views on pyramid/paired schedules) and merge detections symmetrically (`false` by default; zero overhead when disabled).",
+        pub ignore_embedded_tables: bool => "Skip checkpoint calibration tables. Explicit tables still take precedence.",
+        pub edge_max_area_frac: Option<f32> => "Optional scale gate for RGB Box-Edges refinement (`(0.0, 1.0]`; `None` refines all eligible boxes).",
+        pub edge_table: Option<Arc<crate::edges::LoadedEdgeTable>> => "Optional runtime JSON-loaded Box-Edges coefficient table (`None` uses embedded then built-in COCO weights).",
+        pub plots_dir: Option<PathBuf> => "Folder for the plots of the report: the precision-recall curve, the F1 curve and both confusion matrices ([`crate::plots::write_eval_plots`]). It is created, and tried with an empty file, before the first image is read. Plots already there are replaced. When a plot cannot be written at the end, for example to a full disk, validation returns that error and no result; draw the plots from the returned report to keep both. `None`, the default, draws nothing.",
+    }
+
+    /// One validation image with its ground truth and predictions, in original-image pixels.
+    #[derive(Clone, Debug, PartialEq, Serialize)]
+    pub struct ValSample {
+        pub index: usize => "Index of the image in the split.",
+        pub file: Option<String> => "Image file, for file-backed datasets.",
+        pub width: u32 => "Original width.",
+        pub height: u32 => "Original height.",
+        pub truth: Vec<Truth> => "Ground truth.",
+        pub pred: Vec<Detection> => "Predictions with `score >= sample_conf`, highest first.",
+    }
+
+    /// What [`validate`] returns.
+    #[derive(Clone, Debug)]
+    pub struct ValResult {
+        pub report: EvalReport => "Evaluation metrics.",
+        pub samples: Vec<ValSample> => "Sample images.",
+        pub detections: Vec<(usize, Vec<Detection>)> => "With [`ValConfig::keep_detections`]: per image, its dataset index and detections in original pixels.",
+        pub seconds: f64 => "Wall time in seconds.",
+    }
 }
 
 macro_rules! val_builders {
-    ($($(#[$meta:meta])* pub fn $name:ident($arg:ident: $ty:ty) => $body:expr;)*) => {
-        $($(#[$meta])* pub fn $name(mut self, $arg: $ty) -> Self { $body(&mut self, $arg); self })*
+    ($($name:ident($arg:ident: $ty:ty) => $body:expr, $doc:literal;)*) => {
+        $(#[doc = $doc] pub fn $name(mut self, $arg: $ty) -> Self { $body(&mut self, $arg); self })*
     };
 }
 
@@ -107,65 +108,22 @@ impl ValConfig {
     }
 
     val_builders! {
-        /// Builder setting FOLO v2 localization-quality fusion exponent `iou_alpha` in `[0, 1)`.
-        pub fn with_iou_alpha(v: f32) => |s: &mut Self, v| s.iou_alpha = v;
-        /// Builder setting post-rescoring localization-quality logit blend `iou_rank_blend` in `[0, 1]`.
-        pub fn with_iou_rank_blend(v: f32) => |s: &mut Self, v| s.nms.iou_rank_blend = v;
-        /// Builder attaching a runtime DFL-Rank readout table ([`crate::fusion::LoadedRankTable`]).
-        pub fn with_rank_table(v: Arc<crate::fusion::LoadedRankTable>) => |s: &mut Self, v| s.nms.rank_table = Some(v);
-        /// Builder setting the optional Box-Edges area-fraction gate (`(0.0, 1.0]`).
-        pub fn with_edge_max_area_frac(v: f32) => |s: &mut Self, v| s.edge_max_area_frac = Some(v);
-        /// Builder attaching a runtime Box-Edges coefficient table ([`crate::edges::LoadedEdgeTable`]).
-        pub fn with_edge_table(v: Arc<crate::edges::LoadedEdgeTable>) => |s: &mut Self, v| s.edge_table = Some(v);
-        /// Builder setting the NMS suppression rule (`self.nms.nms_kind`).
-        pub fn with_nms_kind(v: crate::nms::NmsKind) => |s: &mut Self, v| s.nms.nms_kind = v;
-        /// Builder enabling or disabling opt-in horizontal-flip Test-Time Augmentation (`self.tta_hflip`).
-        pub fn with_tta_hflip(v: bool) => |s: &mut Self, v| s.tta_hflip = v;
-        /// Builder setting the folder for the plots of the report (`self.plots_dir`).
-        pub fn with_plots_dir(v: PathBuf) => |s: &mut Self, v| s.plots_dir = Some(v);
+        with_iou_alpha(v: f32) => |s: &mut Self, v| s.iou_alpha = v, "Builder setting FOLO v2 localization-quality fusion exponent `iou_alpha` in `[0, 1)`.";
+        with_iou_rank_blend(v: f32) => |s: &mut Self, v| s.nms.iou_rank_blend = v, "Builder setting post-rescoring localization-quality logit blend `iou_rank_blend` in `[0, 1]`.";
+        with_rank_table(v: Arc<crate::fusion::LoadedRankTable>) => |s: &mut Self, v| s.nms.rank_table = Some(v), "Builder attaching a runtime DFL-Rank readout table ([`crate::fusion::LoadedRankTable`]).";
+        with_edge_max_area_frac(v: f32) => |s: &mut Self, v| s.edge_max_area_frac = Some(v), "Builder setting the optional Box-Edges area-fraction gate (`(0.0, 1.0]`).";
+        with_edge_table(v: Arc<crate::edges::LoadedEdgeTable>) => |s: &mut Self, v| s.edge_table = Some(v), "Builder attaching a runtime Box-Edges coefficient table ([`crate::edges::LoadedEdgeTable`]).";
+        with_nms_kind(v: crate::nms::NmsKind) => |s: &mut Self, v| s.nms.nms_kind = v, "Builder setting the NMS suppression rule (`self.nms.nms_kind`).";
+        with_tta_hflip(v: bool) => |s: &mut Self, v| s.tta_hflip = v, "Builder enabling or disabling opt-in horizontal-flip Test-Time Augmentation (`self.tta_hflip`).";
+        with_plots_dir(v: PathBuf) => |s: &mut Self, v| s.plots_dir = Some(v), "Builder setting the folder for the plots of the report (`self.plots_dir`).";
     }
-}
-
-/// One validation image with its ground truth and predictions, in original-image pixels.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct ValSample {
-    /// Index of the image in the split.
-    pub index: usize,
-    /// Image file, for file-backed datasets.
-    pub file: Option<String>,
-    /// Original width.
-    pub width: u32,
-    /// Original height.
-    pub height: u32,
-    /// Ground truth.
-    pub truth: Vec<Truth>,
-    /// Predictions with `score >= sample_conf`, highest first.
-    pub pred: Vec<Detection>,
-}
-
-/// What [`validate`] returns.
-#[derive(Clone, Debug)]
-pub struct ValResult {
-    /// Evaluation metrics.
-    pub report: EvalReport,
-    /// Sample images.
-    pub samples: Vec<ValSample>,
-    /// With [`ValConfig::keep_detections`]: per image, its dataset index and detections in original pixels.
-    pub detections: Vec<(usize, Vec<Detection>)>,
-    /// Wall time in seconds.
-    pub seconds: f64,
 }
 
 impl ValResult {
-    /// Global and per-class F1-optimal confidence thresholds computed during validation.
-    pub fn thresholds(&self) -> &ThresholdCalibration {
-        &self.report.thresholds
-    }
-
-    /// Per-class F1-optimal confidence threshold map.
-    pub fn per_class_conf(&self) -> BTreeMap<u32, f32> {
-        self.report.thresholds.per_class_map()
-    }
+    short_fns!(
+        pub fn thresholds(&self) -> &ThresholdCalibration => &self.report.thresholds => "Global and per-class F1-optimal confidence thresholds computed during validation.";
+        pub fn per_class_conf(&self) -> BTreeMap<u32, f32> => self.report.thresholds.per_class_map() => "Per-class F1-optimal confidence threshold map.";
+    );
 }
 
 pub(crate) fn batch_tensor(batch: &mut Batch, device: Device, dtype: DType) -> Result<Tensor> {
@@ -262,133 +220,21 @@ impl<'a> ValModel<'a> {
     }
 }
 
-/// Evaluate a FOLO v1 `model` (in eval mode) on `ds`.
-pub fn validate(model: &FoloModel, ds: Arc<dyn Dataset>, cfg: &ValConfig) -> Result<ValResult> {
-    validate_counted_inner(ValModel::V1(model), ds, cfg).map(|(r, _)| r)
-}
-
-/// Evaluate a [`FoloV2Model`] (`folo2-*`) on `ds`.
-pub fn validate_v2(model: &FoloV2Model, ds: Arc<dyn Dataset>, cfg: &ValConfig) -> Result<ValResult> {
-    validate_counted_inner(ValModel::V2(model), ds, cfg).map(|(r, _)| r)
-}
-
-/// Evaluate a unified [`Detector`] (`folo-*` or `folo2-*`) on `ds`.
-pub fn validate_detector(model: &Detector, ds: Arc<dyn Dataset>, cfg: &ValConfig) -> Result<ValResult> {
-    validate_counted_inner(ValModel::from_detector(model), ds, cfg).map(|(r, _)| r)
-}
-
-/// Score one view with the RGB adjustment from [`crate::Predictor::predict_refined_edges`].
-/// Like ordinary validation this uses a square canvas and the configured NMS.
-pub fn validate_refined_edges_detector(
-    model: &Detector,
-    ds: Arc<dyn Dataset>,
-    cfg: &ValConfig,
-) -> Result<ValResult> {
-    validate_views(ValModel::from_detector(model), ds, cfg, Views::Edges).map(|(r, _, _)| r)
-}
-
-/// Score one detector pass with the rectangular canvases used by [`crate::Predictor`].
-/// Each batch keeps square inputs if its images need different stride-aligned shapes.
-/// With batch size one, padding is always trimmed to the next multiple of 32.
-/// Set `refine_edges` to apply the same RGB box correction as `validate_refined_edges_detector`.
-pub fn validate_rect_detector(
-    model: &Detector,
-    ds: Arc<dyn Dataset>,
-    cfg: &ValConfig,
-    refine_edges: bool,
-) -> Result<ValResult> {
-    validate_views(ValModel::from_detector(model), ds, cfg, Views::Rect { refine_edges }).map(|(r, _, _)| r)
-}
-
-/// Score an ordinary square view and a mirrored square view together.
-/// The dataset must return the same image on both reads of an index.
-/// This uses the same merge as [`crate::Predictor::predict_paired`].
-pub fn validate_paired_detector(
-    model: &Detector,
-    ds: Arc<dyn Dataset>,
-    cfg: &ValConfig,
-    mirrored_imgsz: u32,
-) -> Result<ValResult> {
-    let pair = ViewSet::paired(cfg.imgsz, mirrored_imgsz)?;
-    validate_views(ValModel::from_detector(model), ds, cfg, Views::Multi(pair)).map(|(r, _, _)| r)
-}
-
-/// Validate the same images at four sizes, reflecting views two and four.
-/// These sizes replace `cfg.imgsz`. Each repeated read of an index must
-/// return the same source image. See [`crate::Predictor::predict_pyramid`].
-pub fn validate_pyramid_detector(
-    model: &Detector,
-    ds: Arc<dyn Dataset>,
-    cfg: &ValConfig,
-    sides: [u32; 4],
-) -> Result<ValResult> {
-    validate_sides(model, ds, cfg, sides, ViewSet::pyramid(sides)?).map(|(r, _, _)| r)
-}
-
-/// Evaluate with the learned four-view confidence and edge adjustment. The
-/// loader and repeated-read contract match [`validate_pyramid_detector`].
-/// See [`crate::Predictor::predict_refined_pyramid`] for the fitting conditions.
-pub fn validate_refined_pyramid_detector(
-    model: &Detector,
-    ds: Arc<dyn Dataset>,
-    cfg: &ValConfig,
-    sides: [u32; 4],
-) -> Result<ValResult> {
-    validate_sides(model, ds, cfg, sides, ViewSet::refined_pyramid(sides)?).map(|(r, _, _)| r)
-}
-
-/// Validate with [`crate::Predictor::predict_adaptive_pyramid`]. Returns the
-/// result and the number of images that needed all four forwards. Each
-/// view is loaded for all images, as in [`validate_pyramid_detector`].
-pub fn validate_adaptive_pyramid_detector(
-    model: &Detector,
-    ds: Arc<dyn Dataset>,
-    cfg: &ValConfig,
-    sides: [u32; 4],
-) -> Result<(ValResult, usize)> {
-    validate_sides(model, ds, cfg, sides, ViewSet::adaptive_pyramid(sides)?).map(|(r, _, used)| (r, used[2]))
-}
-
-/// Validate with [crate::Predictor::predict_adaptive_pair]. Counts correspond
-/// to the second, third and fourth requested sizes, one selection per image.
-/// The validation loaders prepare all four scales before model dispatch.
-pub fn validate_adaptive_pair_detector(
-    model: &Detector,
-    ds: Arc<dyn Dataset>,
-    cfg: &ValConfig,
-    sides: [u32; 4],
-) -> Result<(ValResult, [usize; 3])> {
-    validate_sides(model, ds, cfg, sides, ViewSet::adaptive_pair(sides)?).map(|(r, _, used)| (r, used))
-}
-
-/// Run [`crate::Predictor::predict_batch_fit_area`] geometry in a single pass.
-/// The loader uses [`Dataset::image_size`] to select a target before decoding.
-/// Unknown dimensions request the nominal square. Use batch one for independent targets.
-pub fn validate_fit_area_detector(
-    model: &Detector,
-    ds: Arc<dyn Dataset>,
-    cfg: &ValConfig,
-    refine_edges: bool,
-) -> Result<ValResult> {
-    config_error_if!(cfg.imgsz > 8192, "fit-area requires imgsz at most 8192");
-    validate_views(ValModel::from_detector(model), ds, cfg, Views::Area { refine_edges }).map(|(r, _, _)| r)
-}
-
-fn validate_sides(
-    model: &Detector,
-    ds: Arc<dyn Dataset>,
-    cfg: &ValConfig,
-    sides: [u32; 4],
-    views: ViewSet,
-) -> Result<(ValResult, usize, [usize; 3])> {
-    let cfg = ValConfig { imgsz: sides[0], ..cfg.clone() };
-    validate_views(ValModel::from_detector(model), ds, &cfg, Views::Multi(views))
-}
-
-#[cfg(test)]
-fn validate_counted(model: &FoloModel, ds: Arc<dyn Dataset>, cfg: &ValConfig) -> Result<(ValResult, usize)> {
-    validate_counted_inner(ValModel::V1(model), ds, cfg)
-}
+short_fns!(
+    pub fn validate(model: &FoloModel, ds: Arc<dyn Dataset>, cfg: &ValConfig) -> Result<ValResult> => validate_counted_inner(ValModel::V1(model), ds, cfg).map(|(r, _)| r) => "Evaluate a FOLO v1 `model` (in eval mode) on `ds`.";
+    pub fn validate_v2(model: &FoloV2Model, ds: Arc<dyn Dataset>, cfg: &ValConfig) -> Result<ValResult> => validate_counted_inner(ValModel::V2(model), ds, cfg).map(|(r, _)| r) => "Evaluate a [`FoloV2Model`] (`folo2-*`) on `ds`.";
+    pub fn validate_detector(model: &Detector, ds: Arc<dyn Dataset>, cfg: &ValConfig) -> Result<ValResult> => validate_counted_inner(ValModel::from_detector(model), ds, cfg).map(|(r, _)| r) => "Evaluate a unified [`Detector`] (`folo-*` or `folo2-*`) on `ds`.";
+    pub fn validate_refined_edges_detector(model: &Detector, ds: Arc<dyn Dataset>, cfg: &ValConfig) -> Result<ValResult> => validate_views(ValModel::from_detector(model), ds, cfg, Views::Edges).map(|(r, _, _)| r) => "Score one view with the RGB adjustment from [`crate::Predictor::predict_refined_edges`]. Like ordinary validation this uses a square canvas and the configured NMS.";
+    pub fn validate_rect_detector(model: &Detector, ds: Arc<dyn Dataset>, cfg: &ValConfig, refine_edges: bool) -> Result<ValResult> => validate_views(ValModel::from_detector(model), ds, cfg, Views::Rect { refine_edges }).map(|(r, _, _)| r) => "Score one detector pass with the rectangular canvases used by [`crate::Predictor`]. Each batch keeps square inputs if its images need different stride-aligned shapes. With batch size one, padding is always trimmed to the next multiple of 32. Set `refine_edges` to apply the same RGB box correction as `validate_refined_edges_detector`.";
+    pub fn validate_paired_detector(model: &Detector, ds: Arc<dyn Dataset>, cfg: &ValConfig, mirrored_imgsz: u32) -> Result<ValResult> => { let pair = ViewSet::paired(cfg.imgsz, mirrored_imgsz)?; validate_views(ValModel::from_detector(model), ds, cfg, Views::Multi(pair)).map(|(r, _, _)| r) } => "Score an ordinary square view and a mirrored square view together. The dataset must return the same image on both reads of an index. This uses the same merge as [`crate::Predictor::predict_paired`].";
+    pub fn validate_pyramid_detector(model: &Detector, ds: Arc<dyn Dataset>, cfg: &ValConfig, sides: [u32; 4]) -> Result<ValResult> => validate_sides(model, ds, cfg, sides, ViewSet::pyramid(sides)?).map(|(r, _, _)| r) => "Validate the same images at four sizes, reflecting views two and four. These sizes replace `cfg.imgsz`. Each repeated read of an index must return the same source image. See [`crate::Predictor::predict_pyramid`].";
+    pub fn validate_refined_pyramid_detector(model: &Detector, ds: Arc<dyn Dataset>, cfg: &ValConfig, sides: [u32; 4]) -> Result<ValResult> => validate_sides(model, ds, cfg, sides, ViewSet::refined_pyramid(sides)?).map(|(r, _, _)| r) => "Evaluate with the learned four-view confidence and edge adjustment. The loader and repeated-read contract match [`validate_pyramid_detector`]. See [`crate::Predictor::predict_refined_pyramid`] for the fitting conditions.";
+    pub fn validate_adaptive_pyramid_detector(model: &Detector, ds: Arc<dyn Dataset>, cfg: &ValConfig, sides: [u32; 4]) -> Result<(ValResult, usize)> => validate_sides(model, ds, cfg, sides, ViewSet::adaptive_pyramid(sides)?).map(|(r, _, used)| (r, used[2])) => "Validate with [`crate::Predictor::predict_adaptive_pyramid`]. Returns the result and the number of images that needed all four forwards. Each view is loaded for all images, as in [`validate_pyramid_detector`].";
+    pub fn validate_adaptive_pair_detector(model: &Detector, ds: Arc<dyn Dataset>, cfg: &ValConfig, sides: [u32; 4]) -> Result<(ValResult, [usize; 3])> => validate_sides(model, ds, cfg, sides, ViewSet::adaptive_pair(sides)?).map(|(r, _, used)| (r, used)) => "Validate with [crate::Predictor::predict_adaptive_pair]. Counts correspond to the second, third and fourth requested sizes, one selection per image. The validation loaders prepare all four scales before model dispatch.";
+    pub fn validate_fit_area_detector(model: &Detector, ds: Arc<dyn Dataset>, cfg: &ValConfig, refine_edges: bool) -> Result<ValResult> => { config_error_if!(cfg.imgsz > 8192, "fit-area requires imgsz at most 8192"); validate_views(ValModel::from_detector(model), ds, cfg, Views::Area { refine_edges }).map(|(r, _, _)| r) } => "Run [`crate::Predictor::predict_batch_fit_area`] geometry in a single pass. The loader uses [`Dataset::image_size`] to select a target before decoding. Unknown dimensions request the nominal square. Use batch one for independent targets.";
+    fn validate_sides(model: &Detector, ds: Arc<dyn Dataset>, cfg: &ValConfig, sides: [u32; 4], views: ViewSet) -> Result<(ValResult, usize, [usize; 3])> => { let cfg = ValConfig { imgsz: sides[0], ..cfg.clone() }; validate_views(ValModel::from_detector(model), ds, &cfg, Views::Multi(views)) };
+    #[cfg(test)] fn validate_counted(model: &FoloModel, ds: Arc<dyn Dataset>, cfg: &ValConfig) -> Result<(ValResult, usize)> => validate_counted_inner(ValModel::V1(model), ds, cfg);
+);
 
 fn validate_counted_inner(
     model: ValModel<'_>,
