@@ -25,30 +25,38 @@ use crate::kernels::layer_norm::{
 use crate::pool::GpuBuffer;
 use crate::profile;
 
-fn is_token_param_shape(p_dims: &[usize], x_dims: &[usize]) -> Option<bool> {
-    let (b, d) = (x_dims[0], x_dims[x_dims.len() - 1]);
-    if p_dims == [d] {
-        return Some(true); // broadcast across batch
-    }
-    if p_dims == [b, d]
-        || (p_dims.len() == x_dims.len()
-            && p_dims[0] == b
-            && p_dims[p_dims.len() - 1] == d
-            && p_dims[1..p_dims.len() - 1].iter().all(|&m| m == 1))
-    {
-        return Some(false);
-    }
-    None
+/// Generates concise norm-residual validation and wrapper functions while preserving doc comments.
+macro_rules! norm_res_fns {
+    ($($tt:tt)*) => { $($tt)* };
 }
 
-fn is_nchw_param_shape(p_dims: &[usize], b: usize, c: usize) -> Option<bool> {
-    if p_dims == [c] || p_dims == [1, c] || p_dims == [1, c, 1, 1] {
-        return Some(true); // broadcast across batch
+norm_res_fns! {
+    fn is_token_param_shape(p_dims: &[usize], x_dims: &[usize]) -> Option<bool> {
+        let (b, d) = (x_dims[0], x_dims[x_dims.len() - 1]);
+        if p_dims == [d] { return Some(true); }
+        (p_dims == [b, d] || (p_dims.len() == x_dims.len() && p_dims[0] == b && p_dims[p_dims.len() - 1] == d && p_dims[1..p_dims.len() - 1].iter().all(|&m| m == 1))).then_some(false)
     }
-    if p_dims == [b, c] || p_dims == [b, c, 1, 1] {
-        return Some(false);
+    fn is_nchw_param_shape(p_dims: &[usize], b: usize, c: usize) -> Option<bool> {
+        if p_dims == [c] || p_dims == [1, c] || p_dims == [1, c, 1, 1] { Some(true) }
+        else if p_dims == [b, c] || p_dims == [b, c, 1, 1] { Some(false) } else { None }
     }
-    None
+    fn as_adaln_buf(prepared: &Option<(OwnedDense, usize, usize, crate::DType)>) -> Option<AdalnBuf<'_>> { prepared.as_ref().map(|(d, off, rs, dt)| AdalnBuf { buf: d.raw(), dtype: *dt, offset: *off, row_stride: *rs }) }
+    fn prepare_vec_opt(ctx: &GpuContext, t: Option<&Tensor>, op: &'static str) -> Result<Option<(OwnedDense, crate::DType)>> { t.map(|x| Ok((owned_dense_tensor(ctx, x, op)?, kdt(x.dtype())))).transpose() }
+    fn as_vec_buf(prepared: &Option<(OwnedDense, crate::DType)>) -> Option<(&wgpu::Buffer, crate::DType)> { prepared.as_ref().map(|(d, dt)| (d.raw(), *dt)) }
+    fn opt_dense_if(ctx: &GpuContext, t: Option<&Tensor>, active: bool, op: &'static str) -> Result<Option<OwnedDense>> { t.filter(|_| active).map(|x| owned_dense_tensor(ctx, x, op)).transpose() }
+    fn has_f16(dts: &[CoreDType], opts: &[Option<&Tensor>]) -> bool { dts.iter().copied().chain(opts.iter().flatten().map(|t| t.dtype())).any(|dt| dt == CoreDType::F16) }
+    fn check_delta_bias(db: Option<&Tensor>, dev: Device, width: usize) -> bool { db.is_none_or(|t| t.device() == dev && is_gpu_float(t.dtype()) && t.dims() == [width]) }
+    fn check_opt_param(opt: Option<&Tensor>, dev: Device, shape_ok: impl FnOnce(&[usize]) -> Option<bool>) -> Option<bool> { let Some(t) = opt else { return Some(false) }; (t.device() == dev && is_gpu_float(t.dtype())).then(|| shape_ok(t.dims())).flatten() }
+    fn any_grad(ts: &[Option<&Tensor>]) -> bool { ts.iter().flatten().any(|t| t.requires_grad()) }
+    fn collect_refs<'a>(ts: &[Option<&'a Tensor>]) -> Vec<&'a Tensor> { ts.iter().flatten().copied().collect() }
+    fn token_batch_seq_d(dims: &[usize]) -> Option<(usize, usize, usize)> { (dims.len() >= 2).then(|| Some((dims[0], dims[1..dims.len() - 1].iter().try_fold(1usize, |a, &v| a.checked_mul(v))?, dims[dims.len() - 1])))? }
+    fn preflight_res(dev: Device, min_bufs: u32, need_f16: bool, (batch, mid, inner): (usize, usize, usize), dts: [CoreDType; 3], need_param_bwd: bool) -> Option<(GpuContext, usize, usize, bool)> {
+        let ctx = ctx_ready(dev, min_bufs, need_f16)?;
+        let (outer, vec4) = (batch.checked_mul(mid)?, inner.is_multiple_of(4));
+        let (total, units) = (outer.checked_mul(inner)?, if vec4 { inner / 4 } else { inner });
+        if outer.checked_mul(units).is_none_or(|n| n > u32::MAX as usize) || !all_storage_fit(&ctx, &[(dts[0], total), (dts[1], total), (dts[2], total)]) || (need_param_bwd && !split_part_fits(&ctx, outer, inner, vec4)) { return None; }
+        Some((ctx, outer, total, vec4))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -64,109 +72,19 @@ fn prepare_strided_param(
 ) -> Result<(OwnedDense, usize, usize, crate::DType)> {
     let dt = kdt(t.dtype());
     if broadcast {
-        let dense = owned_dense_tensor(ctx, t, op)?;
-        return Ok((dense, 0, 0, dt));
+        return Ok((owned_dense_tensor(ctx, t, op)?, 0, 0, dt));
     }
     let zero_copy = t.with_view(|v| -> Result<_> {
         let Some(raw) = raw_storage_buf(v.storage) else { return Ok(None) };
         check_layout_fits(v.layout, v.storage.len(), op)?;
-        let dims = v.layout.dims();
-        let inner_dim = if nchw { 1 } else { dims.len() - 1 };
-        let inner_stride = v.layout.strides()[inner_dim];
-        if let Some((off, rs)) = strided_row_layout(&v, batch, width, inner_stride, require_vec4) {
-            return Ok(Some((OwnedDense::Existing(raw.clone()), off, rs, dt)));
-        }
-        Ok(None)
+        let inner_dim = if nchw { 1 } else { v.layout.dims().len() - 1 };
+        Ok(strided_row_layout(&v, batch, width, v.layout.strides()[inner_dim], require_vec4)
+            .map(|(off, rs)| (OwnedDense::Existing(raw.clone()), off, rs, dt)))
     })?;
-    if let Some(hit) = zero_copy {
-        return Ok(hit);
-    }
-    let dense = owned_dense_tensor(ctx, t, op)?;
-    Ok((dense, 0, width, dt))
-}
-
-fn as_adaln_buf(prepared: &Option<(OwnedDense, usize, usize, crate::DType)>) -> Option<AdalnBuf<'_>> {
-    prepared.as_ref().map(|(d, off, rs, dt)| AdalnBuf {
-        buf: d.raw(),
-        dtype: *dt,
-        offset: *off,
-        row_stride: *rs,
+    Ok(match zero_copy {
+        Some(hit) => hit,
+        None => (owned_dense_tensor(ctx, t, op)?, 0, width, dt),
     })
-}
-
-fn prepare_vec_opt(
-    ctx: &GpuContext,
-    t: Option<&Tensor>,
-    op: &'static str,
-) -> Result<Option<(OwnedDense, crate::DType)>> {
-    t.map(|x| Ok((owned_dense_tensor(ctx, x, op)?, kdt(x.dtype())))).transpose()
-}
-
-fn as_vec_buf(prepared: &Option<(OwnedDense, crate::DType)>) -> Option<(&wgpu::Buffer, crate::DType)> {
-    prepared.as_ref().map(|(d, dt)| (d.raw(), *dt))
-}
-
-fn opt_dense_if(
-    ctx: &GpuContext,
-    t: Option<&Tensor>,
-    active: bool,
-    op: &'static str,
-) -> Result<Option<OwnedDense>> {
-    t.filter(|_| active).map(|x| owned_dense_tensor(ctx, x, op)).transpose()
-}
-
-fn has_f16(dts: &[CoreDType], opts: &[Option<&Tensor>]) -> bool {
-    dts.iter().copied().chain(opts.iter().flatten().map(|t| t.dtype())).any(|dt| dt == CoreDType::F16)
-}
-
-fn check_delta_bias(db: Option<&Tensor>, dev: Device, width: usize) -> bool {
-    db.is_none_or(|t| t.device() == dev && is_gpu_float(t.dtype()) && t.dims() == [width])
-}
-
-fn check_opt_param(
-    opt: Option<&Tensor>,
-    dev: Device,
-    shape_ok: impl FnOnce(&[usize]) -> Option<bool>,
-) -> Option<bool> {
-    let Some(t) = opt else { return Some(false) };
-    (t.device() == dev && is_gpu_float(t.dtype())).then(|| shape_ok(t.dims())).flatten()
-}
-
-fn any_grad(ts: &[Option<&Tensor>]) -> bool {
-    ts.iter().flatten().any(|t| t.requires_grad())
-}
-
-fn collect_refs<'a>(ts: &[Option<&'a Tensor>]) -> Vec<&'a Tensor> {
-    ts.iter().flatten().copied().collect()
-}
-
-fn preflight_res(
-    dev: Device,
-    min_bufs: u32,
-    need_f16: bool,
-    (batch, mid, inner): (usize, usize, usize),
-    dts: [CoreDType; 3],
-    need_param_bwd: bool,
-) -> Option<(GpuContext, usize, usize, bool)> {
-    let ctx = ctx_ready(dev, min_bufs, need_f16)?;
-    let outer = batch.checked_mul(mid)?;
-    let total = outer.checked_mul(inner)?;
-    let vec4 = inner.is_multiple_of(4);
-    let units = if vec4 { inner / 4 } else { inner };
-    if outer.checked_mul(units).is_none_or(|n| n > u32::MAX as usize)
-        || !all_storage_fit(&ctx, &[(dts[0], total), (dts[1], total), (dts[2], total)])
-        || (need_param_bwd && !split_part_fits(&ctx, outer, inner, vec4))
-    {
-        return None;
-    }
-    Some((ctx, outer, total, vec4))
-}
-
-fn token_batch_seq_d(dims: &[usize]) -> Option<(usize, usize, usize)> {
-    (dims.len() >= 2).then(|| {
-        let s_len = dims[1..dims.len() - 1].iter().try_fold(1usize, |a, &v| a.checked_mul(v))?;
-        Some((dims[0], s_len, dims[dims.len() - 1]))
-    })?
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -491,46 +409,23 @@ fn try_norm_residual_impl(
     Ok(Some((write_x.then_some(t1), y)))
 }
 
-/// Fused inference `x_out = x + gate * (delta + delta_bias)` + LayerNorm + AdaLN
-/// `y = (1 + scale) * LN(x_out) + shift` over GPU `[B, ..., D]` tensors.
-///
-/// Returns `Ok(None)` when gradients are enabled or any operand/adapter constraint falls outside the fused
-/// kernel, letting callers fall back cleanly to composite ops.
-#[allow(clippy::too_many_arguments)]
-pub fn try_norm_residual_adaln(
-    x: &Tensor,
-    delta: &Tensor,
-    delta_bias: Option<&Tensor>,
-    gate: Option<&Tensor>,
-    scale: Option<&Tensor>,
-    shift: Option<&Tensor>,
-    eps: f32,
-    write_x: bool,
-    y_dtype: CoreDType,
-) -> Result<Option<(Option<Tensor>, Tensor)>> {
-    try_norm_residual_impl(x, delta, delta_bias, gate, scale, shift, eps, true, write_x, y_dtype)
-}
-
-/// Fused `x_out = x + gate * (delta + delta_bias)` + affine LayerNorm
-/// `y = weight * LN(x_out) + bias` over GPU `[B, ..., D]` tensors (supports both inference and
-/// differentiable training with 1-D `[D]` broadcast gates, weights, and biases).
-///
-/// Returns `Ok(None)` when any operand/adapter constraint falls outside the fused kernel (e.g., CPU,
-/// `F16` without `shader-f16`, per-batch `[B, D]` gate during training, or `< 9` storage buffers during
-/// training).
-#[allow(clippy::too_many_arguments)]
-pub fn try_norm_residual_affine(
-    x: &Tensor,
-    delta: &Tensor,
-    delta_bias: Option<&Tensor>,
-    gate: Option<&Tensor>,
-    weight: Option<&Tensor>,
-    bias: Option<&Tensor>,
-    eps: f32,
-    write_x: bool,
-    y_dtype: CoreDType,
-) -> Result<Option<(Option<Tensor>, Tensor)>> {
-    try_norm_residual_impl(x, delta, delta_bias, gate, weight, bias, eps, false, write_x, y_dtype)
+norm_res_fns! {
+    /// Fused inference `x_out = x + gate * (delta + delta_bias)` + LayerNorm + AdaLN
+    /// `y = (1 + scale) * LN(x_out) + shift` over GPU `[B, ..., D]` tensors.
+    ///
+    /// Returns `Ok(None)` when gradients are enabled or any operand/adapter constraint falls outside the fused
+    /// kernel, letting callers fall back cleanly to composite ops.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_norm_residual_adaln(x: &Tensor, delta: &Tensor, delta_bias: Option<&Tensor>, gate: Option<&Tensor>, scale: Option<&Tensor>, shift: Option<&Tensor>, eps: f32, write_x: bool, y_dtype: CoreDType) -> Result<Option<(Option<Tensor>, Tensor)>> { try_norm_residual_impl(x, delta, delta_bias, gate, scale, shift, eps, true, write_x, y_dtype) }
+    /// Fused `x_out = x + gate * (delta + delta_bias)` + affine LayerNorm
+    /// `y = weight * LN(x_out) + bias` over GPU `[B, ..., D]` tensors (supports both inference and
+    /// differentiable training with 1-D `[D]` broadcast gates, weights, and biases).
+    ///
+    /// Returns `Ok(None)` when any operand/adapter constraint falls outside the fused kernel (e.g., CPU,
+    /// `F16` without `shader-f16`, per-batch `[B, D]` gate during training, or `< 9` storage buffers during
+    /// training).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_norm_residual_affine(x: &Tensor, delta: &Tensor, delta_bias: Option<&Tensor>, gate: Option<&Tensor>, weight: Option<&Tensor>, bias: Option<&Tensor>, eps: f32, write_x: bool, y_dtype: CoreDType) -> Result<Option<(Option<Tensor>, Tensor)>> { try_norm_residual_impl(x, delta, delta_bias, gate, weight, bias, eps, false, write_x, y_dtype) }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -629,28 +524,13 @@ fn try_gated_res_add_impl(
     attach_gated_res_bwd(&ctx, dev, x, delta, delta_bias, gate, y, outer, inner).map(Some)
 }
 
-/// Fused `y = x + gate * (delta + delta_bias)` in `F32` over GPU token tensors `[B, ..., D]`.
-///
-/// Supports per-batch strided `[B, D]` / `[B, 1, D]` AdaLN gates (inference) and 1-D `[D]`
-/// LayerScale gammas (both inference and differentiable training via `custom_op_only_saved`).
-pub fn try_gated_residual_add(
-    x: &Tensor,
-    delta: &Tensor,
-    delta_bias: Option<&Tensor>,
-    gate: Option<&Tensor>,
-    out_dtype: CoreDType,
-) -> Result<Option<Tensor>> {
-    try_gated_res_add_impl(x, delta, delta_bias, gate, out_dtype, false)
-}
-
-/// Fused inference `y = x + gate * (delta + delta_bias)` in `F32` over GPU NCHW tensors `[B, C, H, W]`
-/// with per-channel `[C]` or per-sample `[B, C]` / `[B, C, 1, 1]` scaling (e.g. `AreaAttentionBlock`).
-pub fn try_gated_residual_add_nchw(
-    x: &Tensor,
-    delta: &Tensor,
-    delta_bias: Option<&Tensor>,
-    gate: Option<&Tensor>,
-    out_dtype: CoreDType,
-) -> Result<Option<Tensor>> {
-    try_gated_res_add_impl(x, delta, delta_bias, gate, out_dtype, true)
+norm_res_fns! {
+    /// Fused `y = x + gate * (delta + delta_bias)` in `F32` over GPU token tensors `[B, ..., D]`.
+    ///
+    /// Supports per-batch strided `[B, D]` / `[B, 1, D]` AdaLN gates (inference) and 1-D `[D]`
+    /// LayerScale gammas (both inference and differentiable training via `custom_op_only_saved`).
+    pub fn try_gated_residual_add(x: &Tensor, delta: &Tensor, delta_bias: Option<&Tensor>, gate: Option<&Tensor>, out_dtype: CoreDType) -> Result<Option<Tensor>> { try_gated_res_add_impl(x, delta, delta_bias, gate, out_dtype, false) }
+    /// Fused inference `y = x + gate * (delta + delta_bias)` in `F32` over GPU NCHW tensors `[B, C, H, W]`
+    /// with per-channel `[C]` or per-sample `[B, C]` / `[B, C, 1, 1]` scaling (e.g. `AreaAttentionBlock`).
+    pub fn try_gated_residual_add_nchw(x: &Tensor, delta: &Tensor, delta_bias: Option<&Tensor>, gate: Option<&Tensor>, out_dtype: CoreDType) -> Result<Option<Tensor>> { try_gated_res_add_impl(x, delta, delta_bias, gate, out_dtype, true) }
 }

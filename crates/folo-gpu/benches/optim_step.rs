@@ -34,54 +34,28 @@ impl Module for FlatModel {
     }
 }
 
-struct ModelLayout {
-    label: &'static str,
-    dim: usize,
-    vit_blocks: usize,
-    neck_head_extra_tensors: usize,
-    neck_ch: usize,
-}
-
-const LAYOUTS: [ModelLayout; 3] = [
-    ModelLayout {
-        label: "folo2-l + dinov2_s_reg4 (505t, ~31M, 14 LLRD)",
-        dim: 384,
-        vit_blocks: 12,
-        neck_head_extra_tensors: 306,
-        neck_ch: 96,
-    },
-    ModelLayout {
-        label: "folo2-l + dinov2_b_reg4 (505t, ~96M, 14 LLRD)",
-        dim: 768,
-        vit_blocks: 12,
-        neck_head_extra_tensors: 306,
-        neck_ch: 96,
-    },
-    ModelLayout {
-        label: "folo2-l + 26-LLRD ViT (805t, ~56M, 26 LLRD)",
-        dim: 384,
-        vit_blocks: 24,
-        neck_head_extra_tensors: 438,
-        neck_ch: 96,
-    },
+const LAYOUTS: [(&str, usize, usize, usize, usize); 3] = [
+    ("folo2-l + dinov2_s_reg4 (505t, ~31M, 14 LLRD)", 384, 12, 306, 96),
+    ("folo2-l + dinov2_b_reg4 (505t, ~96M, 14 LLRD)", 768, 12, 306, 96),
+    ("folo2-l + 26-LLRD ViT (805t, ~56M, 26 LLRD)", 384, 24, 438, 96),
 ];
 
 /// Build a realistic synthetic detector parameter layout with exact `decay`/`bn`/`bias` groups split across
 /// LLRD depths (mirroring `folo-vision::train::backbone_lr::split_groups`).
 fn build_layout(
     dev: Device,
-    layout: &ModelLayout,
+    (_, d, vit_blocks, extra_tensors, c): (&'static str, usize, usize, usize, usize),
     rng: &mut Rng,
 ) -> (FlatModel, FlatModel, Vec<ParamGroup>, Vec<Tensor>, usize) {
-    let (mut specs, d, last_depth) = (Vec::new(), layout.dim, layout.vit_blocks + 1);
+    let (mut specs, last_depth) = (Vec::new(), vit_blocks + 1);
     specs.extend([
         ("backbone.patch_embed.proj.weight".into(), vec![d, 3, 16, 16], last_depth, 0),
         ("backbone.patch_embed.proj.bias".into(), vec![d], last_depth, 2),
         ("backbone.pos_embed".into(), vec![1, 1600, d], last_depth, 1),
         ("backbone.register_tokens".into(), vec![1, 4, d], last_depth, 1),
     ]);
-    for b in 0..layout.vit_blocks {
-        let (dist, p) = (layout.vit_blocks - b, format!("backbone.blocks.{b}"));
+    for b in 0..vit_blocks {
+        let (dist, p) = (vit_blocks - b, format!("backbone.blocks.{b}"));
         for (suf, sh, kind) in [
             ("norm1.weight", vec![d], 1),
             ("norm1.bias", vec![d], 2),
@@ -121,7 +95,7 @@ fn build_layout(
     }
     specs.push(("backbone.sta_out.weight".into(), vec![256, 192, 1, 1], 0, 0));
 
-    let (mut rem, mut idx, c) = (layout.neck_head_extra_tensors, 0usize, layout.neck_ch);
+    let (mut rem, mut idx) = (extra_tensors, 0usize);
     while rem >= 3 {
         let (w_shape, ch) = match idx % 6 {
             0 => (vec![2 * c, c, 3, 3], 2 * c),
@@ -317,10 +291,10 @@ fn print_row(label: &str, d_old: usize, old_ms: f64, d_new: usize, new_ms: f64) 
     );
 }
 
-fn bench_model(dev: Device, ctx: &GpuContext, layout: &ModelLayout) {
+fn bench_model(dev: Device, ctx: &GpuContext, layout: (&'static str, usize, usize, usize, usize)) {
     // Build independent legacy and fused model copies from the same seed so state never aliases between arms.
-    let mut rng_leg = Rng::seed(42);
-    let (live_leg, ema_leg_mod, legacy_groups, legacy_params, _) = build_layout(dev, layout, &mut rng_leg);
+    let (live_leg, ema_leg_mod, legacy_groups, legacy_params, _) =
+        build_layout(dev, layout, &mut Rng::seed(42));
     let mut rng = Rng::seed(42);
     let (live, ema_mod, groups, params, total_elems) = build_layout(dev, layout, &mut rng);
     let (n_groups, n_tensors) = (groups.len(), params.len());
@@ -329,7 +303,7 @@ fn bench_model(dev: Device, ctx: &GpuContext, layout: &ModelLayout) {
          {}\n\
          tensors={n_tensors}, params={:.2}M ({:.1} MB F32), param_groups={n_groups}\n\
          =========================================================================================",
-        layout.label,
+        layout.0,
         total_elems as f64 / 1e6,
         (total_elems * 4) as f64 / (1024.0 * 1024.0),
     );
@@ -538,6 +512,6 @@ fn main() {
         ctx.caps().subgroups,
         ctx.caps().subgroup_size,
     );
-    LAYOUTS.iter().for_each(|l| bench_model(dev, &ctx, l));
+    LAYOUTS.iter().for_each(|&l| bench_model(dev, &ctx, l));
     assert!(ctx.kernels_without_registry().is_empty(), "{:?}", ctx.kernels_without_registry());
 }

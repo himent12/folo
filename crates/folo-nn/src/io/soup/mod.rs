@@ -88,45 +88,29 @@ enum TensorKindAvg {
     U8,
 }
 
-fn is_quantized_dtype(d: FileDType) -> bool {
-    matches!(d, FileDType::I8 | FileDType::F8E5M2 | FileDType::F8E4M3)
+/// Generates concise model-soup helpers and wrappers while preserving doc comments.
+macro_rules! soup_fns {
+    ($( $(#[$m:meta])* $vis:vis fn $name:ident ($($args:tt)*) -> $ret:ty { $($body:tt)* } )*) => {
+        $( $(#[$m])* $vis fn $name ($($args)*) -> $ret { $($body)* } )*
+    };
 }
 
-fn classify_dtype(name: &str, path: &Path, d: FileDType) -> Result<TensorKindAvg> {
-    invalid_if!(
-        is_quantized_dtype(d),
-        "{}: tensor `{name}` has quantized dtype {}; linear averaging requires floating-point tensors",
-        path.display(),
-        d.as_str()
-    );
-    match d {
-        FileDType::F32 | FileDType::F16 | FileDType::BF16 | FileDType::F64 => Ok(TensorKindAvg::Float),
-        FileDType::I64 => Ok(TensorKindAvg::I64),
-        FileDType::U32 => Ok(TensorKindAvg::U32),
-        FileDType::U8 => Ok(TensorKindAvg::U8),
-        other => Err(Error::Invalid(format!(
-            "{}: tensor `{name}` has unsupported dtype {} for model soup",
-            path.display(),
-            other.as_str()
-        ))),
+soup_fns! {
+    fn is_quantized_dtype(d: FileDType) -> bool { matches!(d, FileDType::I8 | FileDType::F8E5M2 | FileDType::F8E4M3) }
+    fn classify_dtype(name: &str, path: &Path, d: FileDType) -> Result<TensorKindAvg> {
+        invalid_if!(is_quantized_dtype(d), "{}: tensor `{name}` has quantized dtype {}; linear averaging requires floating-point tensors", path.display(), d.as_str());
+        match d {
+            FileDType::F32 | FileDType::F16 | FileDType::BF16 | FileDType::F64 => Ok(TensorKindAvg::Float),
+            FileDType::I64 => Ok(TensorKindAvg::I64), FileDType::U32 => Ok(TensorKindAvg::U32), FileDType::U8 => Ok(TensorKindAvg::U8),
+            other => Err(Error::Invalid(format!("{}: tensor `{name}` has unsupported dtype {} for model soup", path.display(), other.as_str()))),
+        }
     }
-}
-
-fn check_not_packed_or_quantized(path: &Path, file: &FoloFile) -> Result<()> {
-    ensure_err!(
-        !file.is_packed(),
-        Invalid,
-        "{}: cannot average LUT-packed weights; model soup requires unpacked floating-point tensors",
-        path.display()
-    );
-    ensure_err!(
-        !file.file_metadata().extra().contains_key("folo.quant"),
-        Invalid,
-        "{}: cannot average int8-quantized weights (`folo.quant` is present); model soup requires \
-         unquantized floating-point checkpoints or weights",
-        path.display()
-    );
-    Ok(())
+    fn check_not_packed_or_quantized(path: &Path, file: &FoloFile) -> Result<()> {
+        ensure_err!(!file.is_packed(), Invalid, "{}: cannot average LUT-packed weights; model soup requires unpacked floating-point tensors", path.display());
+        ensure_err!(!file.file_metadata().extra().contains_key("folo.quant"), Invalid, "{}: cannot average int8-quantized weights (`folo.quant` is present); model soup requires unquantized floating-point checkpoints or weights", path.display());
+        Ok(())
+    }
+    fn check_min_inputs(len: usize, min_inputs: usize) -> Result<()> { ensure_err!(len >= min_inputs, Invalid, "model soup requires at least {min_inputs} input .folo {}, got {len}", if min_inputs == 1 { "file" } else { "files" }); Ok(()) }
 }
 
 fn check_metadata_compatible(
@@ -276,11 +260,7 @@ struct PreparedSoup {
 }
 
 impl PreparedSoup {
-    fn into_summary(mut self, output: PathBuf, bytes: u64) -> SoupSummary {
-        self.summary.output = output;
-        self.summary.bytes = bytes;
-        self.summary
-    }
+    soup_fns! { fn into_summary(mut self, output: PathBuf, bytes: u64) -> SoupSummary { self.summary.output = output; self.summary.bytes = bytes; self.summary } }
 }
 
 /// Logical name, shape, element count and kind of one output tensor.
@@ -293,16 +273,6 @@ struct ValidatedInputs {
     plan: Vec<PlanItem>,
     float_tensors: usize,
     non_float_tensors: usize,
-}
-
-fn check_min_inputs(len: usize, min_inputs: usize) -> Result<()> {
-    ensure_err!(
-        len >= min_inputs,
-        Invalid,
-        "model soup requires at least {min_inputs} input .folo {}, got {len}",
-        if min_inputs == 1 { "file" } else { "files" }
-    );
-    Ok(())
 }
 
 fn open_and_validate_inputs(
@@ -525,11 +495,23 @@ fn prepare_soup(inputs: &[(PathBuf, f32)], opts: &SoupOptions, min_inputs: usize
     })
 }
 
-/// Validate upfront that two or more `.folo` files are compatible for [`soup_files`] / [`soup_to_bytes`]
-/// (unpacked, unquantized, matching task/architecture/config/classes/fusion status, identical logical tensor
-/// keys, shapes, and dtype categories) without decoding tensor payloads or leaving file handles open.
-pub fn validate_soup_inputs(inputs: &[PathBuf], opts: &SoupOptions) -> Result<()> {
-    open_and_validate_inputs(inputs, opts, 2).map(drop)
+soup_fns! {
+    /// Validate upfront that two or more `.folo` files are compatible for [`soup_files`] / [`soup_to_bytes`]
+    /// (unpacked, unquantized, matching task/architecture/config/classes/fusion status, identical logical tensor
+    /// keys, shapes, and dtype categories) without decoding tensor payloads or leaving file handles open.
+    pub fn validate_soup_inputs(inputs: &[PathBuf], opts: &SoupOptions) -> Result<()> { open_and_validate_inputs(inputs, opts, 2).map(drop) }
+    /// Compute a weighted linear average ("model soup") of two or more compatible `.folo` files into an in-memory
+    /// `.folo` container (avoiding any temporary files on disk when the caller needs post-processing such as
+    /// BatchNorm recalibration before writing the final output).
+    ///
+    /// Follows the exact validation, precision, and provenance rules of [`soup_files`]; [`SoupSummary::output`]
+    /// is empty because nothing is written to disk.
+    pub fn soup_to_bytes(inputs: &[(PathBuf, f32)], opts: &SoupOptions) -> Result<(Vec<u8>, SoupSummary)> { serialize_prepared_to_bytes(prepare_soup(inputs, opts, 2)?) }
+    /// Variant of [`soup_to_bytes`] that also accepts a single input (`inputs.len() >= 1`), extracting the chosen
+    /// namespace (`ema.*` or live model) into a clean `F32` in-memory `weights` container with `folo.soup`
+    /// provenance. Used by validation-guided Greedy Model Soup when a single candidate wins or during per-candidate
+    /// evaluation.
+    pub fn soup_to_bytes_allow_single(inputs: &[(PathBuf, f32)], opts: &SoupOptions) -> Result<(Vec<u8>, SoupSummary)> { serialize_prepared_to_bytes(prepare_soup(inputs, opts, 1)?) }
 }
 
 /// Compute a weighted linear average ("model soup") of two or more compatible `.folo` files and write the
@@ -572,25 +554,4 @@ fn serialize_prepared_to_bytes(prepared: PreparedSoup) -> Result<(Vec<u8>, SoupS
     safetensors::write_to(&mut bytes, Some(&prepared.meta_map), &prepared.tensors, safetensors::Sink::Own)?;
     let byte_len = bytes.len() as u64;
     Ok((bytes, prepared.into_summary(PathBuf::new(), byte_len)))
-}
-
-/// Compute a weighted linear average ("model soup") of two or more compatible `.folo` files into an in-memory
-/// `.folo` container (avoiding any temporary files on disk when the caller needs post-processing such as
-/// BatchNorm recalibration before writing the final output).
-///
-/// Follows the exact validation, precision, and provenance rules of [`soup_files`]; [`SoupSummary::output`]
-/// is empty because nothing is written to disk.
-pub fn soup_to_bytes(inputs: &[(PathBuf, f32)], opts: &SoupOptions) -> Result<(Vec<u8>, SoupSummary)> {
-    serialize_prepared_to_bytes(prepare_soup(inputs, opts, 2)?)
-}
-
-/// Variant of [`soup_to_bytes`] that also accepts a single input (`inputs.len() >= 1`), extracting the chosen
-/// namespace (`ema.*` or live model) into a clean `F32` in-memory `weights` container with `folo.soup`
-/// provenance. Used by validation-guided Greedy Model Soup when a single candidate wins or during per-candidate
-/// evaluation.
-pub fn soup_to_bytes_allow_single(
-    inputs: &[(PathBuf, f32)],
-    opts: &SoupOptions,
-) -> Result<(Vec<u8>, SoupSummary)> {
-    serialize_prepared_to_bytes(prepare_soup(inputs, opts, 1)?)
 }

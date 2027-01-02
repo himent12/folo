@@ -11,19 +11,14 @@ fn main() {}
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() {
-    use folo_gpu::kernels::conv::{Conv2dDesc, conv2d_with_config};
+    use folo_gpu::kernels::conv::conv2d_with_config;
     use folo_gpu::kernels::gemm::{GemmBias, GemmDesc, TileConfig, pick_config_conv};
     use folo_gpu::kernels::gemm_cat::{CatPart, gemm_cat};
-    use folo_gpu::kernels::pooling::Window2d;
-    use folo_gpu::{DType, GpuContext, GpuTensor, UnaryOp};
+    use folo_gpu::{GpuTensor, UnaryOp};
 
-    let Ok(ctx) = GpuContext::new() else {
-        eprintln!("No GPU available");
-        return;
-    };
+    let Some(ctx) = common::init_ctx("pointwise") else { return };
     let _ng = folo_core::no_grad();
     ctx.set_tensor_cores(false);
-    println!("{}", ctx.summary());
     let ordinary = [
         ("pool", 20, 20, 256, &[128, 128, 128, 128][..]),
         ("neck", 20, 20, 256, &[256, 128]),
@@ -69,25 +64,12 @@ fn main() {
     } else {
         ordinary.into_iter().map(|(name, h, w, m, sizes)| (name, h, w, m, sizes, UnaryOp::Silu)).collect()
     };
-    for dtype in [DType::F32, DType::F16] {
-        if dtype == DType::F16 && !ctx.caps().shader_f16 {
-            continue;
-        }
+    for &dtype in common::dtypes(&ctx) {
         println!("storage {dtype:?}, batch 1, median us per projection, 9 alternating pairs");
         for &(name, h, w, m, sizes, act) in &cases {
             let (n, k) = (h * w, sizes.iter().sum());
             let g = GemmDesc { act, bias: GemmBias::Row, dtype, ..GemmDesc::new(m, n, k, false, false, 1) };
-            let desc = Conv2dDesc {
-                n: 1,
-                c_in: k,
-                h,
-                w,
-                c_out: m,
-                groups: 1,
-                win: Window2d::square(1, 1, 0),
-                act: g.act,
-                dtype,
-            };
+            let desc = common::conv_desc((1, k, h, w, m, 1), (1, 1, 0), g.act, dtype);
             let mut rng = folo_core::rng::Rng::seed(771);
             let (a, bias) = (
                 common::upload_rand(&ctx, m * k, dtype, &mut rng),

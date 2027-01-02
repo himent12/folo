@@ -71,64 +71,37 @@ pub struct CdnClsLossConfig {
     pub cls_scale: f32,
 }
 
-/// Check left-to-right and right-to-left products of `dims` so pathological zero-dim shapes never overflow.
-fn checked_leading_and_total(dims: &[usize], last: usize) -> Option<(usize, usize)> {
-    if dims.len() < 2 || *dims.last()? != last {
-        return None;
-    }
-    let mut lead = 1usize;
-    for &d in &dims[..dims.len() - 1] {
-        lead = lead.checked_mul(d)?;
-    }
-    let mut rev = last;
-    for &d in dims[..dims.len() - 1].iter().rev() {
-        rev = rev.checked_mul(d)?;
-    }
-    let total = lead.checked_mul(last)?;
-    (total == rev).then_some((lead, total))
+/// Generates concise CDN-loss validation and view helpers while preserving doc comments.
+macro_rules! cdn_fns {
+    ($($tt:tt)*) => { $($tt)* };
 }
 
-fn check_nonneg_finite(op: &'static str, name: &str, v: f32) -> Result<()> {
-    if !v.is_finite() || v < 0.0 {
-        return Err(inv_arg(op, format!("{name} must be finite and >= 0, got {v}")));
-    }
-    Ok(())
-}
-
-fn check_pos_finite(op: &'static str, name: &str, v: f32) -> Result<()> {
-    if !v.is_finite() || v <= 0.0 {
-        return Err(inv_arg(op, format!("{name} must be finite and > 0, got {v}")));
-    }
-    Ok(())
-}
-
-fn check_f32_all(ts: &[&Tensor]) -> bool {
-    ts.iter().all(|t| t.dtype() == CoreDType::F32)
-}
-
-fn slice_of<'a>((d, off): &'a (Dense<'a>, usize)) -> BufSlice<'a> {
-    BufSlice::new(d.raw(), *off)
-}
-
+/// Materializes an array of contiguous raw GPU views from `views` at the given indices.
 macro_rules! raw_views {
-    ($ctx:expr, $views:expr, $op:expr; $($idx:expr),+ $(,)?) => {
-        [$(contiguous_raw_view($ctx, &$views[$idx], $op)?),+]
-    };
+    ($ctx:expr, $views:expr, $op:expr; $($idx:expr),+ $(,)?) => { [$(contiguous_raw_view($ctx, &$views[$idx], $op)?),+] };
 }
 
-fn backing_bufs_fit(
-    ctx: &GpuContext,
-    views: &[folo_core::backend::View<'_>],
-    op: &'static str,
-) -> Result<bool> {
-    for v in views {
-        check_layout_fits(v.layout, v.storage.len(), op)?;
-        let buf = super::raw_storage_buf(v.storage).ok_or_else(|| not_supported(op))?;
-        if v.layout.numel() > 0 && !storage_fits(ctx, buf.size()) {
-            return Ok(false);
-        }
+cdn_fns! {
+    /// Check left-to-right and right-to-left products of `dims` so pathological zero-dim shapes never overflow.
+    fn checked_leading_and_total(dims: &[usize], last: usize) -> Option<(usize, usize)> {
+        if dims.len() < 2 || *dims.last()? != last { return None; }
+        let lead = dims[..dims.len() - 1].iter().try_fold(1usize, |a, &d| a.checked_mul(d))?;
+        let rev = dims[..dims.len() - 1].iter().rev().try_fold(last, |a, &d| a.checked_mul(d))?;
+        let total = lead.checked_mul(last)?;
+        (total == rev).then_some((lead, total))
     }
-    Ok(true)
+    fn check_nonneg_finite(op: &'static str, name: &str, v: f32) -> Result<()> { (v.is_finite() && v >= 0.0).then_some(()).ok_or_else(|| inv_arg(op, format!("{name} must be finite and >= 0, got {v}"))) }
+    fn check_pos_finite(op: &'static str, name: &str, v: f32) -> Result<()> { (v.is_finite() && v > 0.0).then_some(()).ok_or_else(|| inv_arg(op, format!("{name} must be finite and > 0, got {v}"))) }
+    fn check_f32_all(ts: &[&Tensor]) -> bool { ts.iter().all(|t| t.dtype() == CoreDType::F32) }
+    fn slice_of<'a>((d, off): &'a (Dense<'a>, usize)) -> BufSlice<'a> { BufSlice::new(d.raw(), *off) }
+    fn backing_bufs_fit(ctx: &GpuContext, views: &[folo_core::backend::View<'_>], op: &'static str) -> Result<bool> {
+        for v in views {
+            check_layout_fits(v.layout, v.storage.len(), op)?;
+            let buf = super::raw_storage_buf(v.storage).ok_or_else(|| not_supported(op))?;
+            if v.layout.numel() > 0 && !storage_fits(ctx, buf.size()) { return Ok(false); }
+        }
+        Ok(true)
+    }
 }
 
 /// Non-grad single-dispatch GPU DFL box decode for `prepare_dn_batch`:

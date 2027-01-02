@@ -5,7 +5,6 @@ mod common;
 use folo_gpu::kernels::conv::{self, Conv2dDesc, ConvPlan};
 use folo_gpu::kernels::coop;
 use folo_gpu::kernels::gemm::{self, TileConfig};
-use folo_gpu::kernels::pooling::Window2d;
 use folo_gpu::{DType, GpuContext, UnaryOp};
 
 fn bench_with(
@@ -86,17 +85,8 @@ fn main() {
         let mut total = 0.0;
         for &(name, c_in, size, c_out, stride, times) in &cases {
             let k = if name.contains("1x1") { 1 } else { 3 };
-            let d = Conv2dDesc {
-                n: 16,
-                c_in,
-                h: size,
-                w: size,
-                c_out,
-                groups: 1,
-                win: Window2d::square(k, stride, k / 2),
-                act: UnaryOp::Silu,
-                dtype,
-            };
+            let d =
+                common::conv_desc((16, c_in, size, size, c_out, 1), (k, stride, k / 2), UnaryOp::Silu, dtype);
             let flops = d.flops().unwrap();
             let row = |label: &str, secs: f64| {
                 println!("{label:<40} {:>9.1} {:>8.1}", secs * 1e6, flops / secs / 1e12)

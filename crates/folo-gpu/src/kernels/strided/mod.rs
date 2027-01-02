@@ -18,11 +18,11 @@ pub use shared_gather::{
 
 use std::fmt::Write as _;
 
-use super::{WGSL_ISNAN1, WGSL_MAIN_1D, emit_binds, prod, shape_numel, wgsl_1d};
+use super::{WGSL_ISNAN1, WGSL_MAIN_1D, emit_binds, kernel_defs, prod, shape_numel, wgsl_1d};
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result, shape_err};
 use crate::kernels::elementwise::MAX_RANK;
-use crate::pipeline::{Access, KernelDef, Params, Spec};
+use crate::pipeline::{Access, Params, Spec};
 
 /// Element types of untyped buffers (folo-core's dtypes).
 #[repr(u32)]
@@ -387,13 +387,12 @@ fn gen_cast(spec: &Spec) -> String {
 }
 
 use Access::{Read as R, ReadWrite as RW};
-
-static MOVE: KernelDef = KernelDef::generated("move", &[R, R, RW], gen_move);
-static SCATTER: KernelDef = KernelDef::generated("scatter", &[R, RW], gen_scatter);
-static FILL: KernelDef = KernelDef::generated("fill", &[RW], |_| {
-    wgsl_1d(&[], &[("Y", "u32")], "", "pu(0u)", "  Y[i] = select(pu(1u), pu(2u), (i & 1u) == 1u);\n")
-});
-static CAST: KernelDef = KernelDef::generated("cast_any", &[R, RW], gen_cast);
+kernel_defs!(
+    MOVE = "move", &[R, R, RW], gen_move;
+    SCATTER = "scatter", &[R, RW], gen_scatter;
+    FILL = "fill", &[RW], |_| wgsl_1d(&[], &[("Y", "u32")], "", "pu(0u)", "  Y[i] = select(pu(1u), pu(2u), (i & 1u) == 1u);\n");
+    CAST = "cast_any", &[R, RW], gen_cast;
+);
 
 fn threads(e: Elem, n: usize) -> u64 {
     match e.bytes() {
@@ -549,15 +548,11 @@ pub fn cast(
         "cast input",
     )?;
     check_buf_elems(dst, n, to, "cast output")?;
-    if n == 0 {
-        return Ok(());
-    }
-    if fast::try_cast_vec4(ctx, src, from, offset, dst, to, n)? {
+    if n == 0 || fast::try_cast_vec4(ctx, src, from, offset, dst, to, n)? {
         return Ok(());
     }
     let k = ctx.kernel(&CAST, Spec::new().u32("SRC", from.code()).u32("DST", to.code()))?;
-    let p = Params::new().uz(n)?.uz(offset)?;
-    ctx.dispatch(&k, &[src, dst], &p, ctx.grid_1d(threads(to, n), 256)?)
+    ctx.dispatch(&k, &[src, dst], &Params::new().uz(n)?.uz(offset)?, ctx.grid_1d(threads(to, n), 256)?)
 }
 
 /// Attempts to cast a transposed view between F32 and F16 in one dispatch, with the values of [`gather_strided`] and
@@ -636,7 +631,7 @@ fn move_indexed_impl(
 ) -> Result<()> {
     let n = prod(&[outer, l, inner])?;
     shape_error_if!(mode == 2 && idx.len != n, format!("gather: {} indices for {n} outputs", idx.len));
-    let (in_lbl, out_lbl, idx_lbl): (&'static str, &'static str, &'static str) = if mode == 1 {
+    let (in_lbl, out_lbl, idx_lbl) = if mode == 1 {
         ("index_select input", "index_select output", "index_select indices")
     } else {
         ("gather input", "gather output", "gather indices")
@@ -644,26 +639,20 @@ fn move_indexed_impl(
     check_buf_elems(x, prod(&[outer, d, inner])?, elem, in_lbl)?;
     check_buf_elems(out, n, elem, out_lbl)?;
     idx.check(idx_lbl)?;
-    if n == 0 {
-        return Ok(());
-    }
-    let fast = if mode == 1 {
-        fast::try_index_select_vec4(ctx, elem, x, (outer, d, inner), idx, out, n)?
-    } else {
-        fast::try_gather_idx_vec4(ctx, elem, x, (outer, d, inner), idx, l, out)?
-    };
-    if fast {
+    if n == 0
+        || if mode == 1 {
+            fast::try_index_select_vec4(ctx, elem, x, (outer, d, inner), idx, out, n)?
+        } else {
+            fast::try_gather_idx_vec4(ctx, elem, x, (outer, d, inner), idx, l, out)?
+        }
+    {
         return Ok(());
     }
     let spec =
         Spec::new().u32("EB", elem.bytes() as u32).u32("MODE", mode).u32("RANK", 0).bool("IDX64", idx.i64);
+    let p = Params::new().uz(n)?.uz(d)?.uz(inner)?.uz(l)?;
     let k = ctx.kernel(&MOVE, spec)?;
-    ctx.dispatch(
-        &k,
-        &[x, idx.buf, out],
-        &Params::new().uz(n)?.uz(d)?.uz(inner)?.uz(l)?,
-        ctx.grid_1d(threads(elem, n), 256)?,
-    )
+    ctx.dispatch(&k, &[x, idx.buf, out], &p, ctx.grid_1d(threads(elem, n), 256)?)
 }
 
 /// Validate the storage required by a strided element format.
@@ -689,17 +678,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn coalesce_multi() {
-        let (d, s) = coalesce(&[2, 3, 4], &[&[12, 4, 1], &[24, 8, 1]]);
-        assert_eq!((d, s), (vec![6, 4], vec![vec![4, 1], vec![8, 1]]));
-        let (d, s) = coalesce(&[2, 1, 4], &[&[4, 4, 1]]);
-        assert_eq!((d, s), (vec![8], vec![vec![1]]));
-        let (d, s) = coalesce(&[3, 4], &[&[4, 1], &[0, 1]]);
-        assert_eq!((d, s), (vec![3, 4], vec![vec![4, 1], vec![0, 1]]));
-    }
-
-    #[test]
-    fn strided_extent() {
+    fn coalesce_and_extent() {
+        assert_eq!(
+            coalesce(&[2, 3, 4], &[&[12, 4, 1], &[24, 8, 1]]),
+            (vec![6, 4], vec![vec![4, 1], vec![8, 1]])
+        );
+        assert_eq!(coalesce(&[2, 1, 4], &[&[4, 4, 1]]), (vec![8], vec![vec![1]]));
+        assert_eq!(coalesce(&[3, 4], &[&[4, 1], &[0, 1]]), (vec![3, 4], vec![vec![4, 1], vec![0, 1]]));
         assert_eq!(Strided { offset: 2, dims: vec![2, 3], strides: vec![5, 1] }.extent().unwrap(), 10);
         assert_eq!(Strided { offset: 2, dims: vec![0, 3], strides: vec![5, 1] }.extent().unwrap(), 0);
         assert_eq!(Strided::dense(&[2, 3]).strides, vec![3, 1]);

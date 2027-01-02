@@ -107,18 +107,7 @@ impl Bufs {
                 Some((ctx.upload(bytemuck::cast_slice(&data)).unwrap(), num_win))
             }
         };
-        let cfg = FlashAttnConfig {
-            b,
-            heads,
-            n_q: n,
-            n_kv: n,
-            head_dim,
-            scale: (head_dim as f32).powf(-0.5),
-            causal: case.causal,
-            past_len: 0,
-            out_bnhd: true,
-            dtype,
-        };
+        let cfg = common::flash_cfg([b, heads, n, head_dim], case.causal, true, dtype);
         Self { cfg, x, lse: ctx.alloc(DType::F32.bytes(b * heads * n)).unwrap(), mask }
     }
 
@@ -232,7 +221,7 @@ fn main() {
         );
     }
     for case in cases() {
-        if !only.is_empty() && !only.split(',').any(|f| case.name.contains(f.trim())) {
+        if !common::matches_csv(&only, &case.name, false) {
             continue;
         }
         for (mode, dtype, tc) in

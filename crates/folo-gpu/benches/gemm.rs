@@ -79,30 +79,22 @@ fn bench_thin_and_split_k(ctx: &GpuContext) {
         }
         None => println!("{label:<44} | {:>10} | {:>7.2} us | {:>8}", "n/a", opt_s * 1e6, "-"),
     };
-    for &(label, m, n, k, _) in &shapes {
-        let d = GemmDesc::new(m, n, k, false, true, 1);
-        let base_s = base_tile.map(|cfg| bench_secs(ctx, &d, Path::Tiles(cfg)));
-        let opt_s = bench_secs(ctx, &d, Path::Auto);
-        print_pair(&format!("f32 {label}"), base_s, opt_s);
-    }
+    let run_shapes = |pfx: &str, dtype: DType, base_for: &dyn Fn(CoopConfig) -> Option<Path>| {
+        for &(label, m, n, k, pref) in &shapes {
+            let d = GemmDesc { dtype, ..GemmDesc::new(m, n, k, false, true, 1) };
+            let base_s = base_for(pref).map(|p| bench_secs(ctx, &d, p));
+            print_pair(&format!("{pfx} {label}"), base_s, bench_secs(ctx, &d, Path::Auto));
+        }
+    };
+    run_shapes("f32", DType::F32, &|_| base_tile.map(Path::Tiles));
     if ctx.caps().shader_f16 {
         common::with_tensor_cores(ctx, false, || {
-            for &(label, m, n, k, _) in &shapes {
-                let d = GemmDesc { dtype: DType::F16, ..GemmDesc::new(m, n, k, false, true, 1) };
-                let base_s = base_tile.map(|cfg| bench_secs(ctx, &d, Path::Tiles(cfg)));
-                let opt_s = bench_secs(ctx, &d, Path::Auto);
-                print_pair(&format!("f16-noTC {label}"), base_s, opt_s);
-            }
+            run_shapes("f16-noTC", DType::F16, &|_| base_tile.map(Path::Tiles))
         });
     }
     if ctx.caps().coop_f16 {
         common::with_tensor_cores(ctx, true, || {
-            for &(label, m, n, k, preferred_coop) in &shapes {
-                let d = GemmDesc { dtype: DType::F16, ..GemmDesc::new(m, n, k, false, true, 1) };
-                let base_s = fit_coop(preferred_coop).map(|cfg| bench_secs(ctx, &d, Path::Coop(Some(cfg))));
-                let opt_s = bench_secs(ctx, &d, Path::Auto);
-                print_pair(&format!("f16-TC {label}"), base_s, opt_s);
-            }
+            run_shapes("f16-TC", DType::F16, &|p| fit_coop(p).map(|c| Path::Coop(Some(c))))
         });
     }
 }
@@ -126,17 +118,18 @@ fn bench_transposed(ctx: &GpuContext, prefix: &str, dtype: DType, path: Path) {
 fn main() {
     let Some(ctx) = common::init_ctx("GEMM") else { return };
     if common::env_flag("FOLO_GEMM_TUNE") {
+        let tc = |bm, bn, bk, tm, tn| TileConfig { bm, bn, bk, tm, tn };
         let cfgs = [
-            TileConfig { bm: 128, bn: 128, bk: 16, tm: 8, tn: 8 },
-            TileConfig { bm: 128, bn: 128, bk: 8, tm: 8, tn: 8 },
-            TileConfig { bm: 64, bn: 128, bk: 16, tm: 4, tn: 8 },
-            TileConfig { bm: 128, bn: 256, bk: 16, tm: 8, tn: 16 },
-            TileConfig { bm: 256, bn: 128, bk: 16, tm: 16, tn: 8 },
-            TileConfig { bm: 256, bn: 128, bk: 8, tm: 16, tn: 8 },
-            TileConfig { bm: 64, bn: 64, bk: 16, tm: 4, tn: 4 },
-            TileConfig { bm: 64, bn: 64, bk: 32, tm: 4, tn: 4 },
-            TileConfig { bm: 64, bn: 32, bk: 16, tm: 4, tn: 4 },
-            TileConfig { bm: 32, bn: 32, bk: 16, tm: 4, tn: 4 },
+            tc(128, 128, 16, 8, 8),
+            tc(128, 128, 8, 8, 8),
+            tc(64, 128, 16, 4, 8),
+            tc(128, 256, 16, 8, 16),
+            tc(256, 128, 16, 16, 8),
+            tc(256, 128, 8, 16, 8),
+            tc(64, 64, 16, 4, 4),
+            tc(64, 64, 32, 4, 4),
+            tc(64, 32, 16, 4, 4),
+            tc(32, 32, 16, 4, 4),
         ];
         for n in [512, 768, 1024, 2048, 4096] {
             let d = sq(n, DType::F32);

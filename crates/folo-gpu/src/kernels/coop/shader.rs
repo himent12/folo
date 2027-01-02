@@ -9,7 +9,8 @@ use crate::kernels::gemm::shader::{
     CommonSpec, a_load_stmt, b_load_stmt, bias_col_vec4, conv_setup, emit_bindings, emit_c_store,
     emit_header_offsets, emit_res_add, emit_wgrad_setup, guarded_assign, load_dims, wgsl_ty,
 };
-use crate::pipeline::{Access, KernelDef, Spec, SpecVal};
+use crate::kernels::kernel_defs;
+use crate::pipeline::{Access, Spec, SpecVal};
 
 struct Lines {
     threads: u32,
@@ -428,43 +429,31 @@ pub(crate) fn gen_coop(spec: &Spec) -> String {
     s
 }
 
-const R: Access = Access::Read;
-const RW: Access = Access::ReadWrite;
-pub(crate) static COOP: KernelDef = KernelDef::generated("coop_gemm", &[R, R, R, RW], gen_coop);
-pub(crate) static COOP_SITES: KernelDef =
-    KernelDef::generated("coop_gemm_sites", &[R, R, R, RW, R], gen_coop);
-pub(crate) static COOP_RES: KernelDef = KernelDef::generated("coop_gemm_res", &[R, R, R, RW, R], gen_coop);
-pub(crate) static COOP_CAT: KernelDef =
-    KernelDef::generated("coop_gemm_cat", &[R, R, R, RW, R, R, R], gen_coop);
+use Access::{Read as R, ReadWrite as RW};
+kernel_defs! {
+    pub(crate) COOP: "coop_gemm", [R, R, R, RW], gen_coop;
+    pub(crate) COOP_SITES: "coop_gemm_sites", [R, R, R, RW, R], gen_coop;
+    pub(crate) COOP_RES: "coop_gemm_res", [R, R, R, RW, R], gen_coop;
+    pub(crate) COOP_CAT: "coop_gemm_cat", [R, R, R, RW, R, R, R], gen_coop;
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn coop_spec(cfg: CoopConfig) -> Spec {
-        Spec::new()
-            .u32("BM", cfg.bm)
-            .u32("BN", cfg.bn)
-            .u32("BK", cfg.bk)
-            .u32("WGM", cfg.wgm)
-            .u32("WGN", cfg.wgn)
+    fn coop_spec(c: CoopConfig) -> Spec {
+        Spec::new().u32("BM", c.bm).u32("BN", c.bn).u32("BK", c.bk).u32("WGM", c.wgm).u32("WGN", c.wgn)
     }
 
     #[test]
-    fn epilogue_uses_subgroup_barriers_without_trailing_barrier() {
-        for cfg in [
-            CoopConfig::C16X32,
-            CoopConfig::C16X64,
-            CoopConfig::C32X32,
-            CoopConfig::C32X64,
-            CoopConfig::C64X64,
-            CoopConfig::C64X128,
-            CoopConfig::C64X128_S4,
-            CoopConfig::C128X64_S4,
-            CoopConfig::C128X128,
-            CoopConfig::C32X128,
-            CoopConfig::C16X256,
-        ] {
+    fn coop_shader_barriers_tiles_and_specializations() {
+        #[rustfmt::skip]
+        let cfgs = [
+            CoopConfig::C16X32, CoopConfig::C16X64, CoopConfig::C32X32, CoopConfig::C32X64, CoopConfig::C64X64,
+            CoopConfig::C64X128, CoopConfig::C64X128_S4, CoopConfig::C128X64_S4, CoopConfig::C128X128,
+            CoopConfig::C32X128, CoopConfig::C16X256,
+        ];
+        for cfg in cfgs {
             let frags = (cfg.fm() * cfg.fnn()) as usize;
             for subpixel in [false, true] {
                 let mut spec =
@@ -472,73 +461,60 @@ mod tests {
                 if subpixel {
                     spec = spec.u32("KH", 2).u32("KW", 2);
                 }
-                let epilogue =
-                    gen_coop(&spec).split_once("let cbase = sg * ").expect("epilogue marker").1.to_string();
-                assert_eq!(epilogue.matches("workgroupBarrier()").count(), 0, "{cfg:?} subpixel={subpixel}");
+                let ep = gen_coop(&spec).split_once("let cbase = sg * ").expect("epilogue").1.to_string();
                 assert_eq!(
-                    epilogue.matches("subgroupBarrier()").count(),
-                    2 * frags - 1,
-                    "{cfg:?} subpixel={subpixel}"
+                    (ep.matches("workgroupBarrier()").count(), ep.matches("subgroupBarrier()").count()),
+                    (0, 2 * frags - 1)
                 );
             }
         }
-    }
-
-    #[test]
-    fn col_major_tiles_emit_coop_load_and_skip_unused_axis_checks() {
-        let spec = coop_spec(CoopConfig::C64X64)
-            .u32("CONV_MODE", 0)
-            .flags(&["VEC_A", "VEC_B", "VEC_C", "TRANS_A", "TRANS_B", "A_COL", "B_COL", "CHECK_N"], true)
-            .flags(&["CHECK_M", "CHECK_K"], false);
-        let src = gen_coop(&spec);
-        assert!(
-            src.contains("coopLoad<coop_mat16x16<f16, A>>")
-                && src.contains("coopLoad<coop_mat16x16<f16, B>>")
+        let col = gen_coop(
+            &coop_spec(CoopConfig::C64X64)
+                .u32("CONV_MODE", 0)
+                .flags(&["VEC_A", "VEC_B", "VEC_C", "TRANS_A", "TRANS_B", "A_COL", "B_COL", "CHECK_N"], true)
+                .flags(&["CHECK_M", "CHECK_K"], false),
         );
         assert!(
-            !src.contains("coopLoadT<")
-                && !src.contains("if (row < M)")
-                && src.contains("if (col < N)")
-                && !src.contains(" < K)")
+            col.contains("coopLoad<coop_mat16x16<f16, A>>")
+                && col.contains("coopLoad<coop_mat16x16<f16, B>>")
+                && !col.contains("coopLoadT<")
+                && !col.contains("if (row < M)")
+                && col.contains("if (col < N)")
+                && !col.contains(" < K)")
         );
-    }
-
-    #[test]
-    fn contiguous_vec4_loads_are_staged_as_vec4() {
-        // A `[m][k]` + B `[n][k]` (forward): both run along the stored lines, one shared store per load.
         let base = coop_spec(CoopConfig::C64X128_S4).u32("CONV_MODE", 0).flags(&["VEC_A", "VEC_B"], true);
-        let src = gen_coop(&base.clone().flags(&["TRANS_B", "B_COL"], true).bool("DOUBLE_BUF", false));
-        assert!(src.contains("var<workgroup> As0: array<vec4<f16>, 640>;"));
-        assert!(src.contains("var<workgroup> Bs0: array<vec4<f16>, 1280>;"));
-        assert!(src.contains("As0[(tid / 8u + 0u) * 10u + (tid % 8u)] = ra0;"));
-        assert!(src.contains("(&As0[(wm * 32u + 16u) * 10u + 4u], 10u);") && !src.contains("As1"));
-        // Without column-major tiles a transposed load crosses the stored lines and stays scalar.
-        let src = gen_coop(&base.flags(&["TRANS_A", "TRANS_B"], true));
-        assert!(src.contains("As0: array<f16, 2560>;") && src.contains("Bs0: array<f16, 4352>;"));
-        assert!(!src.contains("<workgroup> As0: array<vec4"));
-        // Implicit-GEMM conv loads are scalar taps, only the packed weights are vec4.
-        let src = gen_coop(&coop_spec(CoopConfig::C128X64_S4).u32("CONV_MODE", 1).bool("VEC_A", true));
-        assert!(src.contains("As0: array<vec4<f16>, 1280>;") && src.contains("Bs0: array<f16, 2304>;"));
-    }
+        let s1 = gen_coop(&base.clone().flags(&["TRANS_B", "B_COL"], true).bool("DOUBLE_BUF", false));
+        assert!(
+            s1.contains("var<workgroup> As0: array<vec4<f16>, 640>;")
+                && s1.contains("var<workgroup> Bs0: array<vec4<f16>, 1280>;")
+                && s1.contains("As0[(tid / 8u + 0u) * 10u + (tid % 8u)] = ra0;")
+                && s1.contains("(&As0[(wm * 32u + 16u) * 10u + 4u], 10u);")
+                && !s1.contains("As1")
+        );
+        let s2 = gen_coop(&base.flags(&["TRANS_A", "TRANS_B"], true));
+        assert!(
+            s2.contains("As0: array<f16, 2560>;")
+                && s2.contains("Bs0: array<f16, 4352>;")
+                && !s2.contains("<workgroup> As0: array<vec4")
+        );
+        let s3 = gen_coop(&coop_spec(CoopConfig::C128X64_S4).u32("CONV_MODE", 1).bool("VEC_A", true));
+        assert!(s3.contains("As0: array<vec4<f16>, 1280>;") && s3.contains("Bs0: array<f16, 2304>;"));
 
-    #[test]
-    fn dx_direct_w_hoists_kernel_div_and_reads_unpermuted_weight() {
-        let spec = coop_spec(CoopConfig::C32X32)
-            .flags(&["VEC_C", "CHECK_M", "CHECK_N", "CHECK_K"], true)
-            .u32("CONV_MODE", 2)
-            .bool("DX_DIRECT_W", true)
-            .u32("KH", 3)
-            .u32("KW", 3);
-        let src = gen_coop(&spec);
-        assert!(src.contains("let co_a = k_a / (KH * KW);"));
-        assert!(src.contains("let a_kbase = offA + (co_a * M + m0 + tid / 32u) * (KH * KW) + r_a;"));
-        assert!(src.contains("MA[a_kbase + 4u * (KH * KW)]"));
-        assert!(!src.contains(" * lda "));
-    }
-
-    #[test]
-    fn residual_up2x_and_general_conv_cat_emit_expected_wgsl() {
-        let base = |vc, k| {
+        let dx = gen_coop(
+            &coop_spec(CoopConfig::C32X32)
+                .flags(&["VEC_C", "CHECK_M", "CHECK_N", "CHECK_K"], true)
+                .u32("CONV_MODE", 2)
+                .bool("DX_DIRECT_W", true)
+                .u32("KH", 3)
+                .u32("KW", 3),
+        );
+        assert!(
+            dx.contains("let co_a = k_a / (KH * KW);")
+                && dx.contains("let a_kbase = offA + (co_a * M + m0 + tid / 32u) * (KH * KW) + r_a;")
+                && dx.contains("MA[a_kbase + 4u * (KH * KW)]")
+                && !dx.contains(" * lda ")
+        );
+        let mk = |vc, k| {
             coop_spec(CoopConfig::C32X64)
                 .flags(&["OUT_F16", "CHECK_M", "CHECK_N", "CHECK_K"], true)
                 .bool("VEC_C", vc)
@@ -546,51 +522,49 @@ mod tests {
                 .u32("KH", k)
                 .u32("KW", k)
         };
-        let res_src = gen_coop(&base(true, 3).bool("HAS_RESIDUAL", true));
-        assert!(res_src.contains("@group(0) @binding(5) var<storage, read> MRES: array<vec4<CT>>;"));
-        let res_pos = res_src.find("v += vec4<f32>(MRES[").expect("MRES add");
-        let act_pos = res_src.find("v = unary4(ACT, v, act_alpha);").expect("unary4");
-        let store_pos = res_src.find("MC[(offC + row * ldc + col) / 4u] = vec4<CT>(v);").expect("MC store");
-        assert!(res_pos < act_pos && act_pos < store_pos);
-
-        let up2x_src = gen_coop(&base(false, 2).bool("UP2X", true));
-        assert!(up2x_src.contains("let cih0 = i32(coh) - i32(1u - (b2 >> 1u));"));
-        assert!(up2x_src.contains("let uqy = b2 >> 1u; let uqx = b2 & 1u; let uw2 = OW * 2u;"));
-        let up2x_split = gen_coop(&base(true, 2).flags(&["UP2X", "SPLIT"], true));
-        assert!(up2x_split.contains("let cih0 = i32(coh) - i32(1u - (b2 >> 1u));"));
-        assert!(!up2x_split.contains("let uqy = b2 >> 1u;"));
-
-        let cat_src = gen_coop(&base(true, 3).u32("CAT", 2));
-        assert!(cat_src.contains("fn cat_b(k: u32, i: u32, b1: u32)"));
-        assert!(cat_src.contains("let wbase = bitcast<u32>(cih0 * i32(IW) + ciw0);"));
-        assert!(cat_src.contains("cat_b(ch, wbase + ky * DHIW + kx * DW, b1)"));
-    }
-
-    #[test]
-    fn single_buffer_bk16_omits_second_shared_tiles_and_magic_div_is_exact() {
+        let res = gen_coop(&mk(true, 3).bool("HAS_RESIDUAL", true));
+        assert!(res.contains("@group(0) @binding(5) var<storage, read> MRES: array<vec4<CT>>;"));
+        let (rp, ap, sp) = (
+            res.find("v += vec4<f32>(MRES[").unwrap(),
+            res.find("v = unary4(ACT, v, act_alpha);").unwrap(),
+            res.find("MC[(offC + row * ldc + col) / 4u] = vec4<CT>(v);").unwrap(),
+        );
+        assert!(rp < ap && ap < sp);
+        let (u2, u2s, cat) = (
+            gen_coop(&mk(false, 2).bool("UP2X", true)),
+            gen_coop(&mk(true, 2).flags(&["UP2X", "SPLIT"], true)),
+            gen_coop(&mk(true, 3).u32("CAT", 2)),
+        );
+        assert!(
+            u2.contains("let cih0 = i32(coh) - i32(1u - (b2 >> 1u));")
+                && u2.contains("let uqy = b2 >> 1u; let uqx = b2 & 1u; let uw2 = OW * 2u;")
+                && u2s.contains("let cih0 = i32(coh) - i32(1u - (b2 >> 1u));")
+                && !u2s.contains("let uqy = b2 >> 1u;")
+                && cat.contains("fn cat_b(k: u32, i: u32, b1: u32)")
+                && cat.contains("let wbase = bitcast<u32>(cih0 * i32(IW) + ciw0);")
+                && cat.contains("cat_b(ch, wbase + ky * DHIW + kx * DW, b1)")
+        );
         for cfg in [CoopConfig::C32X128_K16, CoopConfig::C16X256_K16, CoopConfig::C32X64_K16] {
-            assert!(cfg.valid());
-            assert!(cfg.workgroup_bytes_for(false, false, false) < cfg.workgroup_bytes());
-            let spec = coop_spec(cfg).bool("DOUBLE_BUF", false).flags(&["VEC_A", "VEC_B"], true);
-            let src = gen_coop(&spec);
-            assert!(src.contains("var<workgroup> As0:") && src.contains("var<workgroup> Bs0:"));
-            assert!(!src.contains("As1") && !src.contains("Bs1"));
-            assert!(src.contains("for (var t = 0u; t < nt; t += 1u)"));
+            assert!(cfg.valid() && cfg.workgroup_bytes_for(false, false, false) < cfg.workgroup_bytes());
+            let s = gen_coop(&coop_spec(cfg).bool("DOUBLE_BUF", false).flags(&["VEC_A", "VEC_B"], true));
+            assert!(
+                s.contains("var<workgroup> As0:")
+                    && s.contains("var<workgroup> Bs0:")
+                    && !s.contains("As1")
+                    && !s.contains("Bs1")
+                    && s.contains("for (var t = 0u; t < nt; t += 1u)")
+            );
         }
-        let fast_src = gen_coop(
+        let fast = gen_coop(
             &coop_spec(CoopConfig::C64X64)
                 .u32("CONV_MODE", 1)
                 .u32("KH", 3)
                 .u32("KW", 3)
                 .bool("FAST_DIV9", true),
         );
-        assert!(fast_src.contains("((k * 7282u) >> 16u)"));
-        assert!(!fast_src.contains("/ (KH * KW)"));
-        for k in 0..32_768u32 {
-            assert_eq!((k * 7282) >> 16, k / 9, "k={k}");
-        }
-        for r in 0..9u32 {
-            assert_eq!((r * 11) >> 5, r / 3, "r={r}");
-        }
+        assert!(fast.contains("((k * 7282u) >> 16u)") && !fast.contains("/ (KH * KW)"));
+        assert!(
+            (0..32_768u32).all(|k| (k * 7282) >> 16 == k / 9) && (0..9u32).all(|r| (r * 11) >> 5 == r / 3)
+        );
     }
 }

@@ -86,43 +86,35 @@ impl BenchVitBlock {
         }
     }
 
-    fn shallow_clone(&self) -> Self {
-        self.map_clone(Tensor::clone, Tensor::clone)
-    }
-
-    fn to_dtype_clone(&self, dt: DType) -> Self {
-        self.map_clone(|t| common::to_dt(t.detach(), dt), Tensor::detach)
-    }
-
     fn forward_impl(&self, x: &Tensor, attn_dt: DType, fused: bool) -> Tensor {
-        let (b, n, c) = x.dims3().unwrap();
-        let scale = (HD as f64).powf(-0.5) as f32;
-        let ln_f32 = |norm: &LayerNorm, inp: &Tensor| -> Tensor {
+        let ((b, n, c), scale) = (x.dims3().unwrap(), (HD as f64).powf(-0.5) as f32);
+        let ln_f32 = |norm: &LayerNorm, inp: &Tensor| {
             with_autocast(false, || {
-                let w = norm.weight.as_ref().map(common::to_f32);
-                let bi = norm.bias.as_ref().map(common::to_f32);
-                inp.layer_norm(w.as_ref(), bi.as_ref(), EPS).unwrap()
+                inp.layer_norm(
+                    norm.weight.as_ref().map(common::to_f32).as_ref(),
+                    norm.bias.as_ref().map(common::to_f32).as_ref(),
+                    EPS,
+                )
+                .unwrap()
             })
         };
         let active_ac = folo_core::autocast_dtype().is_some() && folo_core::backend::computes_f16(x.device());
-        let align = |t: &Tensor, target: DType| -> Tensor {
+        let align = |t: &Tensor, target: DType| {
             if t.dtype() != target && !active_ac { t.to_dtype(target).unwrap() } else { t.clone() }
         };
-        let res_scale = |base: &Tensor, delta: &Tensor, ls: &Tensor| -> Tensor {
+        let res_scale = |base: &Tensor, delta: &Tensor, ls: &Tensor| {
             with_autocast(false, || base.add(&delta.mul(&ls.reshape([1, 1, c]).unwrap()).unwrap()).unwrap())
         };
 
-        let n1 = ln_f32(&self.norm1, x);
-        let qkv_in = align(&n1, self.qkv.weight.dtype());
+        let qkv_in = align(&ln_f32(&self.norm1, x), self.qkv.weight.dtype());
         let (qkv, qkv_bias) = if fused {
             let (y, bias) = common::linear_no_bias(&self.qkv, &qkv_in);
             (y, Some(bias))
         } else {
             (self.qkv.forward(&qkv_in).unwrap(), None)
         };
-        let qkv = common::to_dt(qkv, attn_dt);
-
-        let win = (!self.is_global).then_some((GH, GW, WS, WS, NUM_REG));
+        let (qkv, win) =
+            (common::to_dt(qkv, attn_dt), (!self.is_global).then_some((GH, GW, WS, WS, NUM_REG)));
         let attn = with_autocast(false, || {
             if fused {
                 try_vit_qkv_bias_flash_attn(&qkv, qkv_bias, HEADS, scale, win).unwrap().unwrap()
@@ -130,7 +122,6 @@ impl BenchVitBlock {
                 unfused_vit_attn(&qkv, b, n, scale, win)
             }
         });
-
         let (t1, fc1_in) = if fused {
             let (proj_d, proj_b) =
                 common::linear_no_bias(&self.proj, &align(&attn, self.proj.weight.dtype()));
@@ -150,10 +141,12 @@ impl BenchVitBlock {
             .unwrap();
             (t1_o.unwrap(), n2)
         } else {
-            let p_out = self.proj.forward(&align(&attn, self.proj.weight.dtype())).unwrap();
-            let t1 = res_scale(x, &common::to_f32(&p_out), &self.ls1);
-            let n2 = align(&ln_f32(&self.norm2, &t1), self.fc1.weight.dtype());
-            (t1, n2)
+            let t1 = res_scale(
+                x,
+                &common::to_f32(&self.proj.forward(&align(&attn, self.proj.weight.dtype())).unwrap()),
+                &self.ls1,
+            );
+            (t1.clone(), align(&ln_f32(&self.norm2, &t1), self.fc1.weight.dtype()))
         };
         let h = if fused {
             let (fc1_d, fc1_b) = common::linear_no_bias(&self.fc1, &fc1_in);
@@ -165,43 +158,44 @@ impl BenchVitBlock {
             let (fc2_d, fc2_b) = common::linear_no_bias(&self.fc2, &align(&h, self.fc2.weight.dtype()));
             try_gated_residual_add(&t1, &fc2_d, Some(fc2_b), Some(&self.ls2), DType::F32).unwrap().unwrap()
         } else {
-            let f2 = self.fc2.forward(&align(&h, self.fc2.weight.dtype())).unwrap();
-            res_scale(&t1, &common::to_f32(&f2), &self.ls2)
+            res_scale(
+                &t1,
+                &common::to_f32(&self.fc2.forward(&align(&h, self.fc2.weight.dtype())).unwrap()),
+                &self.ls2,
+            )
         }
     }
 
     fn forward_ckpt(&self, x: &Tensor, attn_dt: DType, fused: bool) -> Tensor {
-        let blk = self.shallow_clone();
+        let blk = self.map_clone(Tensor::clone, Tensor::clone);
         checkpoint_module(self, &[x], move |xs| Ok(blk.forward_impl(&xs[0], attn_dt, fused))).unwrap()
     }
 }
 
 impl Module for BenchVitBlock {
     fn visit_tensors(&self, f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {
-        f("ls1", &self.ls1, TensorKind::Parameter);
-        f("ls2", &self.ls2, TensorKind::Parameter);
+        for (n, t) in [("ls1", &self.ls1), ("ls2", &self.ls2)] {
+            f(n, t, TensorKind::Parameter);
+        }
     }
-
     fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        f("norm1", &self.norm1);
-        f("qkv", &self.qkv);
-        f("proj", &self.proj);
-        f("norm2", &self.norm2);
-        f("fc1", &self.fc1);
-        f("fc2", &self.fc2);
+        for (n, m) in [
+            ("norm1", &self.norm1 as &dyn Module),
+            ("qkv", &self.qkv),
+            ("proj", &self.proj),
+            ("norm2", &self.norm2),
+            ("fc1", &self.fc1),
+            ("fc2", &self.fc2),
+        ] {
+            f(n, m);
+        }
     }
 }
 
 fn run_stack(blocks: &[BenchVitBlock], x: &Tensor, attn_dt: DType, fused: bool, ckpt: bool) -> Tensor {
-    let mut cur = x.clone();
-    for blk in blocks {
-        cur = if ckpt {
-            blk.forward_ckpt(&cur, attn_dt, fused)
-        } else {
-            blk.forward_impl(&cur, attn_dt, fused)
-        };
-    }
-    cur
+    blocks.iter().fold(x.clone(), |cur, blk| {
+        if ckpt { blk.forward_ckpt(&cur, attn_dt, fused) } else { blk.forward_impl(&cur, attn_dt, fused) }
+    })
 }
 
 fn unfused_vit_attn(
@@ -427,7 +421,8 @@ fn main() {
     let x1 = common::dev_randn(dev, &[1, TOTAL_N, DIM], 0.0, 0.5, DType::F32, &mut rng);
     let infer_modes: &[DType] = if has_f16 { &[DType::F16, DType::F32] } else { &[DType::F32] };
     for &dt in infer_modes {
-        let blocks_inf: Vec<BenchVitBlock> = blocks.iter().map(|b| b.to_dtype_clone(dt)).collect();
+        let blocks_inf: Vec<BenchVitBlock> =
+            blocks.iter().map(|b| b.map_clone(|t| common::to_dt(t.detach(), dt), Tensor::detach)).collect();
         let label = format!("B=1 640p {} inference (no_grad)", common::dt_label(dt));
         let (yu, du) =
             common::trace_count(&ctx, || with_no_grad(|| run_stack(&blocks_inf, &x1, dt, false, false)));

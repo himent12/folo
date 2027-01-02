@@ -113,8 +113,7 @@ fn main() {
     let mut acc = GradAccumulator::new(&p_only);
     acc.add(&grads).unwrap();
     let mut ema = ModelEma::new(mk_stack(&mut rng), &model).unwrap();
-    let dir = std::env::temp_dir().join("folo-nn-bench");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = folo_test_support::TestDir::new("folo-nn-bench");
     let path = dir.join("w.folo");
     let meta =
         Metadata::new(FileKind::Weights, ModelConfig::new("n", 1).unwrap(), vec!["a".into()], 640).unwrap();

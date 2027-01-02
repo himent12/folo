@@ -201,17 +201,13 @@ fn main() {
             continue;
         }
         let inputs = [11, 22, 33, 44].map(|seed| fill_pseudo_f32(b * heads * n * head_dim, seed));
-        let config = |dtype| FlashAttnConfig {
-            b,
-            heads,
-            n_q: n,
-            n_kv: n,
-            head_dim,
-            scale: (head_dim as f32).powf(-0.5),
-            causal: matches!(layout, CausalBhnd),
-            past_len: 0,
-            out_bnhd: matches!(layout, Bnhd),
-            dtype,
+        let config = |dtype| {
+            common::flash_cfg(
+                [b, heads, n, head_dim],
+                matches!(layout, CausalBhnd),
+                matches!(layout, Bnhd),
+                dtype,
+            )
         };
         let full = Attention::new(&ctx, config(DType::F32), &inputs);
         let half = Attention::new(&ctx, config(DType::F16), &inputs);

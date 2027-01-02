@@ -12,22 +12,16 @@ use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result, shape_err};
 use crate::kernels::{
-    LayoutCache, cached_layout, check_buf, check_storage_slots, emit_binds, use_subgroups, wgsl_sum8,
+    LayoutCache, cached_layout, check_buf, check_storage_slots, emit_binds, kernel_defs, use_subgroups,
+    wgsl_sum8,
 };
 use crate::pipeline::{Access, KernelDef, Params, Spec};
 
-pub(super) static UNSCALE: KernelDef =
-    KernelDef::generated("unscale_check", &[Access::ReadWrite, Access::ReadWrite], gen_unscale);
-
-pub(super) static NORM_SCALED_PART: KernelDef =
-    KernelDef::generated("norm_scaled_part", &[Access::Read, Access::ReadWrite], |s| {
-        gen_norm_scaled_reduce(s, false)
-    });
-
-pub(super) static NORM_SCALED_CLIP: KernelDef = KernelDef::generated(
-    "norm_scaled_clip",
-    &[Access::Read, Access::ReadWrite, Access::ReadWrite, Access::ReadWrite],
-    |s| gen_norm_scaled_reduce(s, true),
+use Access::{Read as R, ReadWrite as RW};
+kernel_defs!(
+    pub(super) UNSCALE = "unscale_check", &[RW, RW], gen_unscale;
+    pub(super) NORM_SCALED_PART = "norm_scaled_part", &[R, RW], |s| gen_norm_scaled_reduce(s, false);
+    pub(super) NORM_SCALED_CLIP = "norm_scaled_clip", &[R, RW, RW, RW], |s| gen_norm_scaled_reduce(s, true);
 );
 
 const WGSL_SCALED_MERGE: &str = "\
@@ -47,41 +41,30 @@ const WGSL_NMAX: &str = "fn nmax(a: f32, b: f32) -> f32 { if ((bitcast<u32>(a) &
 
 pub(super) fn unscale_many_def(j: usize) -> &'static KernelDef {
     static DEFS: LayoutCache<usize> = LayoutCache::new();
-    cached_layout(&DEFS, j, "unscale_many defs lock", || {
-        ("unscale_check_many", vec![Access::ReadWrite; j + 1], gen_unscale_many)
-    })
+    cached_layout(&DEFS, j, "unscale_many", || ("unscale_check_many", vec![RW; j + 1], gen_unscale_many))
 }
 
 pub(super) fn norm_partials_def(op: u32, j: usize) -> &'static KernelDef {
     static DEFS: LayoutCache<(u32, usize)> = LayoutCache::new();
-    cached_layout(&DEFS, (op, j), "norm_partials defs lock", || {
-        let (r, rw) = (Access::Read, Access::ReadWrite);
-        let storage = if op == 0 {
-            std::iter::repeat_n(r, j).chain([rw]).collect()
-        } else {
-            std::iter::repeat_n(r, j).chain([r, rw]).collect()
-        };
+    cached_layout(&DEFS, (op, j), "norm_partials", || {
+        let storage = std::iter::repeat_n(R, j + usize::from(op != 0)).chain([RW]).collect();
         ("norm_partials_many", storage, gen_norm_partials_many)
     })
 }
 
 pub(super) fn scale_many_def(j: usize) -> &'static KernelDef {
     static DEFS: LayoutCache<usize> = LayoutCache::new();
-    cached_layout(&DEFS, j, "scale_many defs lock", || {
-        let storage = std::iter::repeat_n(Access::ReadWrite, j).chain([Access::Read, Access::Read]).collect();
-        ("scale_many", storage, gen_scale_many)
+    cached_layout(&DEFS, j, "scale_many", || {
+        ("scale_many", std::iter::repeat_n(RW, j).chain([R, R]).collect(), gen_scale_many)
     })
 }
 
 pub(super) fn unscale_norm_def(write_unscaled: bool, has_flag: bool, j: usize) -> &'static KernelDef {
     static DEFS: LayoutCache<(bool, bool, usize)> = LayoutCache::new();
-    cached_layout(&DEFS, (write_unscaled, has_flag, j), "unscale_norm defs lock", || {
-        let x_acc = if write_unscaled { Access::ReadWrite } else { Access::Read };
-        let mut storage: Vec<Access> = std::iter::repeat_n(x_acc, j).collect();
-        storage.push(Access::ReadWrite); // PART
-        if has_flag {
-            storage.push(Access::ReadWrite); // FLAG
-        }
+    cached_layout(&DEFS, (write_unscaled, has_flag, j), "unscale_norm", || {
+        let storage = std::iter::repeat_n(if write_unscaled { RW } else { R }, j)
+            .chain(std::iter::repeat_n(RW, 1 + usize::from(has_flag)))
+            .collect();
         ("unscale_check_and_norm_many", storage, gen_unscale_check_and_norm_many)
     })
 }
@@ -93,14 +76,14 @@ fn gen_unscale(spec: &Spec) -> String {
         (
             ", @builtin(subgroup_invocation_id) lane: u32",
             format!(
-                "  var bad = false;\n  if (i < pu(0u)) {{ let v = X[i] * pf(1u); X[i] = v; bad = {nf}; }}\n  if (subgroupAny(bad) && lane == 0u) {{ atomicOr(&FLAG[0], 1u); }}\n"
+                "  var bad = false; if (i < pu(0u)) {{ let v = X[i] * pf(1u); X[i] = v; bad = {nf}; }}\n  if (subgroupAny(bad) && lane == 0u) {{ atomicOr(&FLAG[0], 1u); }}\n"
             ),
         )
     } else {
         (
             "",
             format!(
-                "  if (i >= pu(0u)) {{ return; }}\n  let v = X[i] * pf(1u); X[i] = v;\n  if ({nf}) {{ atomicOr(&FLAG[0], 1u); }}\n"
+                "  if (i >= pu(0u)) {{ return; }} let v = X[i] * pf(1u); X[i] = v; if ({nf}) {{ atomicOr(&FLAG[0], 1u); }}\n"
             ),
         )
     };
@@ -638,11 +621,12 @@ pub fn reduce_scaled_norm_clip(
     out_f1: &wgpu::Buffer,
     out_f2: &wgpu::Buffer,
 ) -> Result<()> {
+    let outs = [(out_finite, 1, "out_finite"), (out_f1, 1, "out_f1"), (out_f2, 1, "out_f2")];
     run_scaled_reduce(
         ctx,
         part,
         n_partials,
-        &[(out_finite, 1, "out_finite"), (out_f1, 1, "out_f1"), (out_f2, 1, "out_f2")],
+        &outs,
         &NORM_SCALED_CLIP,
         max_norm.to_bits(),
         "reduce_scaled_norm_clip",

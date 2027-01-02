@@ -92,27 +92,40 @@ pub(crate) fn with_views<R, const N: usize>(
     f(std::array::from_fn(|i| View::of_cell(&guards[idx[i]], layouts[i], cells[idx[i]].derived())))
 }
 
-/// [`with_views`] using each tensor's own layout.
-#[inline]
-pub(crate) fn with_views_of<R, const N: usize>(ts: [&Tensor; N], f: impl FnOnce([View<'_>; N]) -> R) -> R {
-    with_views(ts, ts.map(Tensor::layout), f)
+/// Generates concise op validation and view-dispatch helper functions.
+macro_rules! ops_fns {
+    ($($tt:tt)*) => { $($tt)* };
 }
 
-/// [`with_views`] for a runtime number of tensors, each with its own layout.
-pub(crate) fn with_views_dyn<R>(ts: &[&Tensor], f: impl FnOnce(&[View<'_>]) -> R) -> R {
-    let (cells, idx) = dedup_cells(ts);
-    let guards: SmallVec<[_; 4]> = cells.iter().map(|c| c.read()).collect();
-    f(&build_views(ts, &idx, &guards, &cells))
-}
-
-/// Non-blocking [`with_views_dyn`]: returns `None` immediately if any input storage is write-locked.
-pub(crate) fn try_with_views_dyn<R>(ts: &[&Tensor], f: impl FnOnce(&[View<'_>]) -> R) -> Option<R> {
-    let (cells, idx) = dedup_cells(ts);
-    let mut guards: SmallVec<[_; 4]> = SmallVec::with_capacity(cells.len());
-    for c in &cells {
-        guards.push(c.try_read()?);
-    }
-    Some(f(&build_views(ts, &idx, &guards, &cells)))
+ops_fns! {
+    /// [`with_views`] using each tensor's own layout.
+    #[inline] pub(crate) fn with_views_of<R, const N: usize>(ts: [&Tensor; N], f: impl FnOnce([View<'_>; N]) -> R) -> R { with_views(ts, ts.map(Tensor::layout), f) }
+    /// [`with_views`] for a runtime number of tensors, each with its own layout.
+    pub(crate) fn with_views_dyn<R>(ts: &[&Tensor], f: impl FnOnce(&[View<'_>]) -> R) -> R { let (cells, idx) = dedup_cells(ts); let guards: SmallVec<[_; 4]> = cells.iter().map(|c| c.read()).collect(); f(&build_views(ts, &idx, &guards, &cells)) }
+    /// Non-blocking [`with_views_dyn`]: returns `None` immediately if any input storage is write-locked.
+    pub(crate) fn try_with_views_dyn<R>(ts: &[&Tensor], f: impl FnOnce(&[View<'_>]) -> R) -> Option<R> { let (cells, idx) = dedup_cells(ts); let mut guards: SmallVec<[_; 4]> = SmallVec::with_capacity(cells.len()); for c in &cells { guards.push(c.try_read()?); } Some(f(&build_views(ts, &idx, &guards, &cells))) }
+    #[inline] pub(crate) fn unsupported(e: &Error) -> bool { matches!(e, Error::NotSupported { .. }) }
+    #[inline] pub(crate) fn opt_unsupported<T>(r: Result<T>) -> Result<Option<T>> { match r { Ok(v) => Ok(Some(v)), Err(e) if unsupported(&e) => Ok(None), Err(e) => Err(e) } }
+    /// Maps `NotSupported` (and, for already-validated `F16` calls, `UnsupportedDType`/`DTypeMismatch`) to `Ok(None)`.
+    #[inline] pub(super) fn opt_unsupported_f16<T>(has_f16: bool, r: Result<T>) -> Result<Option<T>> { match r { Ok(v) => Ok(Some(v)), Err(Error::NotSupported { .. }) => Ok(None), Err(Error::UnsupportedDType { .. } | Error::DTypeMismatch { .. }) if has_f16 => Ok(None), Err(e) => Err(e) } }
+    #[inline] pub(super) fn cast_dtype(t: Tensor, dt: DType) -> Result<Tensor> { if t.dtype() == dt { Ok(t) } else { t.to_dtype(dt) } }
+    #[inline] pub(super) fn to_f32_detached(t: &Tensor) -> Result<Tensor> { cast_dtype(t.detach(), DType::F32) }
+    #[inline] pub(super) fn push_opt<'a, const N: usize>(ts: &mut SmallVec<[&'a Tensor; N]>, t: Option<&'a Tensor>) -> Option<usize> { t.map(|x| { ts.push(x); ts.len() - 1 }) }
+    /// Check `param` matches `x`'s device and float dtype (allowing `F32` params on `F16` `x`).
+    #[inline] pub(super) fn check_f16_or_same(x: &Tensor, param: &Tensor, op: &'static str) -> Result<()> { x.check_same_device(param, op)?; if !(x.dtype() == DType::F16 && param.dtype() == DType::F32) { param.check_float_like(x, op)?; } Ok(()) }
+    /// Validate backward upstream gradient `g` against `x`; returns `true` if `x` is `F16` and `g` is `F32`.
+    #[inline] pub(super) fn check_bwd_grad_f16(x: &Tensor, g: &Tensor, op: &'static str) -> Result<bool> { x.check_same_device(g, op)?; let f32_on_f16 = x.dtype() == DType::F16 && g.dtype() == DType::F32; if !f32_on_f16 { g.check_float_like(x, op)?; } Ok(f32_on_f16) }
+    /// Compute optional bias gradient over `[0, 2, 3]` for NCHW conv backwards (empty-safe and autocast-aware).
+    pub(super) fn conv_bias_grad(g: &Tensor, out_ch: usize, b_req: bool, bd: DType, autocast: bool) -> Result<Option<Tensor>> { b_req.then(|| if g.numel() == 0 { Tensor::zeros_with([out_ch], bd, g.device()) } else if autocast { g.reduce_sum_as([0, 2, 3], false, bd) } else { g.sum([0, 2, 3], false) }).transpose() }
+    pub(super) fn conv2d_bwd_input(g: &Tensor, w: &Tensor, x_shape: &Shape, p: &crate::backend::Conv2dParams) -> Result<Tensor> { if x_shape.numel() == 0 || g.numel() == 0 { return Tensor::zeros_with(x_shape, g.dtype(), g.device()); } let be = g.backend()?; Tensor::wrap(with_views_of([g, w], |[gv, wv]| be.conv2d_backward_input(gv, wv, x_shape, p))?, x_shape.clone(), "conv2d_backward_input") }
+    pub(super) fn conv2d_bwd_weight(x: &Tensor, g: &Tensor, w_shape: &Shape, p: &crate::backend::Conv2dParams, w_dtype: DType, autocast: bool) -> Result<Tensor> { if w_shape.numel() == 0 || x.numel() == 0 || g.numel() == 0 { return Tensor::zeros_with(w_shape, w_dtype, g.device()); } let be = g.backend()?; let s = with_views_of([x, g], |[xv, gv]| if autocast || w_dtype != x.dtype() { be.conv2d_backward_weight_as(xv, gv, w_shape, p, w_dtype) } else { be.conv2d_backward_weight(xv, gv, w_shape, p) })?; Tensor::wrap(s, w_shape.clone(), "conv2d_backward_weight") }
+    pub(super) fn cast_conv_wb_f16(weight: &Tensor, bias: Option<&Tensor>) -> Result<(Tensor, Option<Tensor>)> { crate::with_no_grad(|| Ok((weight.to_f16_cached()?, bias.map(Tensor::to_f16_cached).transpose()?))) }
+    pub(crate) fn check_shape_eq(op: &'static str, lhs: &Shape, rhs: &Shape) -> Result<()> { if lhs != rhs { Err(Error::ShapeMismatch { op, lhs: lhs.clone(), rhs: rhs.clone() }) } else { Ok(()) } }
+    pub(crate) fn check_inplace_grad<'a>(op: &'static str, ts: impl IntoIterator<Item = &'a Tensor>) -> Result<()> { if is_grad_enabled() && ts.into_iter().any(Tensor::requires_grad) { return Err(Error::Autograd(format!("{op}: in-place update of a tensor that requires grad; run it under no_grad()"))); } Ok(()) }
+    /// Append `t`'s `(cell, version)` snapshot to `saved` if its storage cell is not already present.
+    pub(super) fn push_unique_cell(saved: &mut SmallVec<[(Shared<StorageCell>, u64); 2]>, t: &Tensor) { if !saved.iter().any(|(c, _)| Shared::ptr_eq(c, t.cell())) { saved.push(t.saved_cell()); } }
+    /// Lock `targets` unversioned, run `f`, mark all targets modified unless `NotSupported`, and return `bool`.
+    pub(crate) fn with_write_unversioned(targets: &[&Tensor], f: impl FnOnce(&mut [&mut Storage]) -> Result<()>) -> Result<bool> { with_write_unversioned_opt(targets, f).map(|o| o.is_some()) }
 }
 
 /// Deduplicate read locks across many tensors (for multi-tensor fused ops with large input lists).
@@ -127,134 +140,6 @@ pub(crate) fn dedup_read_guards<'a>(
         }));
     }
     (guards, ids)
-}
-
-#[inline]
-pub(crate) fn unsupported(e: &Error) -> bool {
-    matches!(e, Error::NotSupported { .. })
-}
-
-#[inline]
-pub(crate) fn opt_unsupported<T>(r: Result<T>) -> Result<Option<T>> {
-    match r {
-        Ok(v) => Ok(Some(v)),
-        Err(e) if unsupported(&e) => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
-/// Maps `NotSupported` (and, for already-validated `F16` calls, `UnsupportedDType`/`DTypeMismatch`) to `Ok(None)`.
-#[inline]
-pub(super) fn opt_unsupported_f16<T>(has_f16: bool, r: Result<T>) -> Result<Option<T>> {
-    match r {
-        Ok(v) => Ok(Some(v)),
-        Err(Error::NotSupported { .. }) => Ok(None),
-        Err(Error::UnsupportedDType { .. } | Error::DTypeMismatch { .. }) if has_f16 => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
-#[inline]
-pub(super) fn cast_dtype(t: Tensor, dt: DType) -> Result<Tensor> {
-    if t.dtype() == dt { Ok(t) } else { t.to_dtype(dt) }
-}
-
-#[inline]
-pub(super) fn to_f32_detached(t: &Tensor) -> Result<Tensor> {
-    cast_dtype(t.detach(), DType::F32)
-}
-
-#[inline]
-pub(super) fn push_opt<'a, const N: usize>(
-    ts: &mut SmallVec<[&'a Tensor; N]>,
-    t: Option<&'a Tensor>,
-) -> Option<usize> {
-    t.map(|x| {
-        ts.push(x);
-        ts.len() - 1
-    })
-}
-
-/// Check `param` matches `x`'s device and float dtype (allowing `F32` params on `F16` `x`).
-#[inline]
-pub(super) fn check_f16_or_same(x: &Tensor, param: &Tensor, op: &'static str) -> Result<()> {
-    x.check_same_device(param, op)?;
-    if !(x.dtype() == DType::F16 && param.dtype() == DType::F32) {
-        param.check_float_like(x, op)?;
-    }
-    Ok(())
-}
-
-/// Validate backward upstream gradient `g` against `x`; returns `true` if `x` is `F16` and `g` is `F32`.
-#[inline]
-pub(super) fn check_bwd_grad_f16(x: &Tensor, g: &Tensor, op: &'static str) -> Result<bool> {
-    x.check_same_device(g, op)?;
-    let f32_on_f16 = x.dtype() == DType::F16 && g.dtype() == DType::F32;
-    if !f32_on_f16 {
-        g.check_float_like(x, op)?;
-    }
-    Ok(f32_on_f16)
-}
-
-/// Compute optional bias gradient over `[0, 2, 3]` for NCHW conv backwards (empty-safe and autocast-aware).
-pub(super) fn conv_bias_grad(
-    g: &Tensor,
-    out_ch: usize,
-    b_req: bool,
-    bd: DType,
-    autocast: bool,
-) -> Result<Option<Tensor>> {
-    b_req
-        .then(|| {
-            if g.numel() == 0 {
-                Tensor::zeros_with([out_ch], bd, g.device())
-            } else if autocast {
-                g.reduce_sum_as([0, 2, 3], false, bd)
-            } else {
-                g.sum([0, 2, 3], false)
-            }
-        })
-        .transpose()
-}
-
-pub(super) fn conv2d_bwd_input(
-    g: &Tensor,
-    w: &Tensor,
-    x_shape: &Shape,
-    p: &crate::backend::Conv2dParams,
-) -> Result<Tensor> {
-    if x_shape.numel() == 0 || g.numel() == 0 {
-        return Tensor::zeros_with(x_shape, g.dtype(), g.device());
-    }
-    let be = g.backend()?;
-    let s = with_views_of([g, w], |[gv, wv]| be.conv2d_backward_input(gv, wv, x_shape, p))?;
-    Tensor::wrap(s, x_shape.clone(), "conv2d_backward_input")
-}
-
-pub(super) fn conv2d_bwd_weight(
-    x: &Tensor,
-    g: &Tensor,
-    w_shape: &Shape,
-    p: &crate::backend::Conv2dParams,
-    w_dtype: DType,
-    autocast: bool,
-) -> Result<Tensor> {
-    if w_shape.numel() == 0 || x.numel() == 0 || g.numel() == 0 {
-        return Tensor::zeros_with(w_shape, w_dtype, g.device());
-    }
-    let be = g.backend()?;
-    let s = with_views_of([x, g], |[xv, gv]| {
-        if autocast || w_dtype != x.dtype() {
-            be.conv2d_backward_weight_as(xv, gv, w_shape, p, w_dtype)
-        } else {
-            be.conv2d_backward_weight(xv, gv, w_shape, p)
-        }
-    })?;
-    Tensor::wrap(s, w_shape.clone(), "conv2d_backward_weight")
-}
-
-pub(super) fn cast_conv_wb_f16(weight: &Tensor, bias: Option<&Tensor>) -> Result<(Tensor, Option<Tensor>)> {
-    crate::with_no_grad(|| Ok((weight.to_f16_cached()?, bias.map(Tensor::to_f16_cached).transpose()?)))
 }
 
 pub(super) type SavedCells = SmallVec<[(Shared<StorageCell>, u64); 2]>;
@@ -325,29 +210,6 @@ pub(super) fn finish_conv2d(
     })
 }
 
-pub(crate) fn check_shape_eq(op: &'static str, lhs: &Shape, rhs: &Shape) -> Result<()> {
-    if lhs != rhs { Err(Error::ShapeMismatch { op, lhs: lhs.clone(), rhs: rhs.clone() }) } else { Ok(()) }
-}
-
-pub(crate) fn check_inplace_grad<'a>(
-    op: &'static str,
-    ts: impl IntoIterator<Item = &'a Tensor>,
-) -> Result<()> {
-    if is_grad_enabled() && ts.into_iter().any(Tensor::requires_grad) {
-        return Err(Error::Autograd(format!(
-            "{op}: in-place update of a tensor that requires grad; run it under no_grad()"
-        )));
-    }
-    Ok(())
-}
-
-/// Append `t`'s `(cell, version)` snapshot to `saved` if its storage cell is not already present.
-pub(super) fn push_unique_cell(saved: &mut SmallVec<[(Shared<StorageCell>, u64); 2]>, t: &Tensor) {
-    if !saved.iter().any(|(c, _)| Shared::ptr_eq(c, t.cell())) {
-        saved.push(t.saved_cell());
-    }
-}
-
 /// Returns `true` iff all `targets` have distinct storage cells and none of `reads` aliases any target.
 pub(super) fn unique_targets_disjoint_reads<'a>(
     target_cap: usize,
@@ -400,14 +262,6 @@ pub(crate) fn with_write_unversioned_opt<T>(
     }
     drop(guards);
     opt_unsupported(r)
-}
-
-/// Lock `targets` unversioned, run `f`, mark all targets modified unless `NotSupported`, and return `bool`.
-pub(crate) fn with_write_unversioned(
-    targets: &[&Tensor],
-    f: impl FnOnce(&mut [&mut Storage]) -> Result<()>,
-) -> Result<bool> {
-    with_write_unversioned_opt(targets, f).map(|o| o.is_some())
 }
 
 macro_rules! check_fns {

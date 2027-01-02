@@ -334,29 +334,32 @@ mod tests {
     }
 
     #[test]
-    fn windows_name_the_tap_pixels() {
+    fn windows_name_taps_and_mask_only_boundary_lanes() {
         for (kw, pw, vec4, grad) in (1..=7)
             .flat_map(|k| (0..=k).flat_map(move |p| (0..4).map(move |m| (k, p, m & 1 == 1, m & 2 == 2))))
         {
-            let win = Window::new(kw, pw, vec4, grad);
-            let col0 = if grad { pw as i32 - (kw as i32 - 1) } else { -(pw as i32) };
+            let (win, col0) = (
+                Window::new(kw, pw, vec4, grad),
+                if grad { pw as i32 - (kw as i32 - 1) } else { -(pw as i32) },
+            );
             for o in 0..kw as i32 {
-                let want: Vec<i32> = (0..4).map(|c| col0 + o + c).collect();
-                assert_eq!(columns(&win, o), want, "k{kw} p{pw} vec4={vec4} grad={grad} tap {o}");
+                assert_eq!(
+                    columns(&win, o),
+                    (0..4).map(|c| col0 + o + c).collect::<Vec<_>>(),
+                    "k{kw} p{pw} vec4={vec4} grad={grad} tap {o}"
+                );
             }
         }
-    }
-
-    #[test]
-    fn only_lanes_that_can_leave_the_plane_are_masked() {
         let win = Window::new(3, 1, true, false);
         assert_eq!(win.units(), 3);
         let masks = |o| (0..4).map(|c| win.lane(o, c).1.is_some()).collect::<Vec<_>>();
-        assert_eq!(masks(0), [true, false, false, false]);
-        assert_eq!(masks(1), [false; 4]);
-        assert_eq!(masks(2), [false, false, false, true]);
-        // More padding than "same": the output is wider than the source, so nothing is always inside.
-        assert!(Window::new(3, 2, true, false).lane(2, 0).1.is_some());
-        assert!(Window::new(3, 0, true, true).lane(2, 0).1.is_some());
+        assert_eq!(
+            (masks(0), masks(1), masks(2)),
+            (vec![true, false, false, false], vec![false; 4], vec![false, false, false, true])
+        );
+        assert!(
+            Window::new(3, 2, true, false).lane(2, 0).1.is_some()
+                && Window::new(3, 0, true, true).lane(2, 0).1.is_some()
+        );
     }
 }

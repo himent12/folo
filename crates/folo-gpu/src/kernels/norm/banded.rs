@@ -219,11 +219,12 @@ fn gen_bwd_sums(spec: &Spec) -> String {
     s
 }
 
-pub(super) static FWD: KernelDef = KernelDef::generated("bn_band_fwd", &[R, R, R, RW, RW], gen_fwd);
-pub(super) static BWD: KernelDef = KernelDef::generated("bn_band_bwd", &[R, R, R, R, R, R, RW, RW], gen_bwd);
-pub(super) static FWD_STATS: KernelDef =
-    KernelDef::generated("bn_band_stats", &[R, RW, RW, RW, RW], gen_fwd_stats);
-pub(super) static BWD_SUMS: KernelDef = KernelDef::generated("bn_band_sums", &[R, RW, RW], gen_bwd_sums);
+crate::kernels::kernel_defs! {
+    pub(super) FWD: "bn_band_fwd", [R, R, R, RW, RW], gen_fwd;
+    pub(super) BWD: "bn_band_bwd", [R, R, R, R, R, R, RW, RW], gen_bwd;
+    pub(super) FWD_STATS: "bn_band_stats", [R, RW, RW, RW, RW], gen_fwd_stats;
+    pub(super) BWD_SUMS: "bn_band_sums", [R, RW, RW], gen_bwd_sums;
+}
 
 /// How a problem is cut: channels per band, and `(workgroups, units each)` per channel for both roles.
 #[derive(Clone, Copy, Debug)]
@@ -307,46 +308,30 @@ mod tests {
     }
 
     #[test]
-    fn bands_start_above_the_whole_tensor_limits() {
-        // f16 channels of 512 x 512: 1 MiB of `X + Y` and 1.5 MiB of `X + G + DX` each.
+    fn bands_plan_limits_and_portable_wgsl() {
         let hw = MIB / 4;
-        let fwd = |c| plan(c, hw, DType::F16, 2, FWD_WHOLE_BYTES);
-        let bwd = |c| plan(c, hw, DType::F16, 3, BWD_WHOLE_BYTES);
-        assert!(fwd(96).is_none(), "96 MiB still run in one piece");
-        assert_eq!(fwd(97).map(|b| b.channels), Some(33), "three bands of at most 40 MiB");
-        assert!(bwd(53).is_none(), "79.5 MiB still run in one piece");
-        assert_eq!(bwd(54).map(|b| b.channels), Some(18), "three bands of 27 MiB");
+        let (fwd, bwd) = (
+            |c| plan(c, hw, DType::F16, 2, FWD_WHOLE_BYTES),
+            |c| plan(c, hw, DType::F16, 3, BWD_WHOLE_BYTES),
+        );
+        assert!(fwd(96).is_none() && fwd(97).map(|b| b.channels) == Some(33));
+        assert!(bwd(53).is_none() && bwd(54).map(|b| b.channels) == Some(18));
         for (b, c) in [(fwd(97), 97), (bwd(54), 54), (fwd(4096), 4096), (bwd(4096), 4096)] {
             check(b.unwrap(), c, hw / 4);
         }
-    }
-
-    #[test]
-    fn a_channel_larger_than_a_band_gets_its_own() {
-        // 128 MiB of `X + Y` per f32 channel.
-        let hw = 16 * MIB;
-        let b = plan(3, hw, DType::F32, 2, FWD_WHOLE_BYTES).unwrap();
-        assert_eq!(b.channels, 1);
-        check(b, 3, hw / 4);
-        assert!(
-            plan(1, hw, DType::F32, 2, FWD_WHOLE_BYTES).is_none(),
-            "one channel cannot be split into bands"
-        );
-    }
-
-    #[test]
-    fn the_largest_channel_count_fits_a_dispatch() {
-        for (hw, tensors, whole) in [(1024, 2, FWD_WHOLE_BYTES), (400, 3, BWD_WHOLE_BYTES)] {
-            let b = plan(65535, hw, DType::F16, tensors, whole).unwrap();
-            check(b, 65535, hw / 4);
+        let b1 = plan(3, 16 * MIB, DType::F32, 2, FWD_WHOLE_BYTES).unwrap();
+        assert!(b1.channels == 1 && plan(1, 16 * MIB, DType::F32, 2, FWD_WHOLE_BYTES).is_none());
+        check(b1, 3, 4 * MIB);
+        for (hw2, tensors, whole) in [(1024, 2, FWD_WHOLE_BYTES), (400, 3, BWD_WHOLE_BYTES)] {
+            check(plan(65535, hw2, DType::F16, tensors, whole).unwrap(), 65535, hw2 / 4);
         }
         assert!(plan(65535, 4, DType::F32, 2, FWD_WHOLE_BYTES).is_none());
-    }
-
-    #[test]
-    fn portable_kernels_emit_no_subgroup_tokens() {
-        for (vec4, strided, half) in (0..8).map(|i| (i & 1 == 1, i & 2 == 2, i & 4 == 4)) {
-            let spec = Spec::new().u32("ACT", 1).bool("VEC4", vec4).bool("STRIDED", strided).f16(half);
+        for i in 0..8 {
+            let spec = Spec::new()
+                .u32("ACT", 1)
+                .bool("VEC4", i & 1 != 0)
+                .bool("STRIDED", i & 2 != 0)
+                .f16(i & 4 != 0);
             crate::pipeline::portable_wgsl(&FWD, spec.clone());
             crate::pipeline::portable_wgsl(&BWD, spec);
         }

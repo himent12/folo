@@ -19,78 +19,62 @@ use crate::kernels::strided;
 use crate::kernels::vit::VitQkvConfig;
 use crate::profile;
 
-fn check_key_mask(
-    op: &'static str,
-    key_mask: &Tensor,
-    b: usize,
-    n_kv: usize,
-    shape_msg: &'static str,
-) -> Result<usize> {
-    let (num_win, mask_nkv) = key_mask.dims2().map_err(|_| inv_shape(op, key_mask.shape(), shape_msg))?;
-    if mask_nkv != n_kv {
-        return Err(Error::ShapeMismatch {
-            op,
-            lhs: Shape::new(&[num_win, n_kv]),
-            rhs: key_mask.shape().clone(),
-        });
-    }
-    if num_win == 0 {
-        if b > 0 {
-            return Err(inv_shape(op, key_mask.shape(), "num_win must be positive when batch > 0"));
+/// Defines compact internal helpers for masked FlashAttention validation and dispatch.
+macro_rules! fa_helpers {
+    ($($(#[$m:meta])* fn $name:ident($($arg:tt)*) -> $ret:ty $body:block)*) => { $($(#[$m])* fn $name($($arg)*) -> $ret $body)* };
+}
+
+fa_helpers! {
+    /// Validates `[num_win, N_kv]` key-padding mask shape against batch and key sequence length.
+    fn check_key_mask(op: &'static str, key_mask: &Tensor, b: usize, n_kv: usize, shape_msg: &'static str) -> Result<usize> {
+        let (num_win, mask_nkv) = key_mask.dims2().map_err(|_| inv_shape(op, key_mask.shape(), shape_msg))?;
+        if mask_nkv != n_kv {
+            return Err(Error::ShapeMismatch { op, lhs: Shape::new(&[num_win, n_kv]), rhs: key_mask.shape().clone() });
         }
-    } else if !b.is_multiple_of(num_win) {
-        return Err(inv_shape(
-            op,
-            key_mask.shape(),
-            format!("batch {b} is not divisible by num_win {num_win}"),
-        ));
+        if num_win == 0 {
+            if b > 0 { return Err(inv_shape(op, key_mask.shape(), "num_win must be positive when batch > 0")); }
+        } else if !b.is_multiple_of(num_win) {
+            return Err(inv_shape(op, key_mask.shape(), format!("batch {b} is not divisible by num_win {num_win}")));
+        }
+        Ok(num_win)
     }
-    Ok(num_win)
-}
 
-fn check_bwd_grad_dt(
-    op: &'static str,
-    dev: folo_core::Device,
-    shape: &[usize],
-    g: &Tensor,
-    dt: CoreDType,
-) -> Result<CoreDType> {
-    check_device_eq(op, dev, g.device())?;
-    check_shape_eq(op, shape, g.shape())?;
-    if !is_gpu_float(g.dtype()) {
-        return Err(Error::UnsupportedDType { op, dtype: g.dtype() });
+    /// Validates upstream gradient device/shape/dtype and selects backward compute dtype.
+    fn check_bwd_grad_dt(op: &'static str, dev: folo_core::Device, shape: &[usize], g: &Tensor, dt: CoreDType) -> Result<CoreDType> {
+        check_device_eq(op, dev, g.device())?;
+        check_shape_eq(op, shape, g.shape())?;
+        if !is_gpu_float(g.dtype()) { return Err(Error::UnsupportedDType { op, dtype: g.dtype() }); }
+        Ok(if g.dtype() == CoreDType::F32 && dt == CoreDType::F16 { CoreDType::F32 } else { dt })
     }
-    Ok(if g.dtype() == CoreDType::F32 && dt == CoreDType::F16 { CoreDType::F32 } else { dt })
-}
 
-#[allow(clippy::too_many_arguments)]
-fn run_masked_bwd(
-    ctx: &GpuContext,
-    tensors: [&Tensor; 5],
-    lse_s: &Tensor,
-    m_s: &Tensor,
-    num_win: usize,
-    bwd_dt: CoreDType,
-    out: FlashAttnGradOut<'_>,
-    cfg: FlashAttnConfig,
-    op: &'static str,
-) -> Result<()> {
-    let aligned = tensors.into_iter().map(|t| align_grad(t, bwd_dt)).collect::<Result<Vec<_>>>()?;
-    let d: Vec<_> =
-        aligned.iter().chain([lse_s, m_s]).map(|t| owned_dense_tensor(ctx, t, op)).collect::<Result<_>>()?;
-    flash_attn::flash_attn_backward_masked(
-        ctx,
-        d[0].raw(),
-        d[1].raw(),
-        d[2].raw(),
-        d[3].raw(),
-        d[4].raw(),
-        d[5].raw(),
-        Some(KeyMask { buf: d[6].raw(), num_win }),
-        out,
-        cfg,
-    )
-    .core()
+    /// Aligns saved tensors and dispatches masked FlashAttention backward.
+    #[allow(clippy::too_many_arguments)]
+    fn run_masked_bwd(
+        ctx: &GpuContext, tensors: [&Tensor; 5], lse_s: &Tensor, m_s: &Tensor, num_win: usize,
+        bwd_dt: CoreDType, out: FlashAttnGradOut<'_>, cfg: FlashAttnConfig, op: &'static str,
+    ) -> Result<()> {
+        let aligned = tensors.into_iter().map(|t| align_grad(t, bwd_dt)).collect::<Result<Vec<_>>>()?;
+        let d: Vec<_> = aligned.iter().chain([lse_s, m_s]).map(|t| owned_dense_tensor(ctx, t, op)).collect::<Result<_>>()?;
+        flash_attn::flash_attn_backward_masked(
+            ctx, d[0].raw(), d[1].raw(), d[2].raw(), d[3].raw(), d[4].raw(), d[5].raw(),
+            Some(KeyMask { buf: d[6].raw(), num_win }), out, cfg,
+        ).core()
+    }
+
+    /// Checks shared FlashAttention dimension and workgroup limits, returning `(lse_elems, q_elems, mask_elems, ld_elems)`.
+    fn check_fa_limits(ctx: &GpuContext, b: usize, heads: usize, n_q: usize, n_kv: usize, head_dim: usize, num_win: usize) -> Option<(usize, usize, usize, usize, usize)> {
+        let lim = ctx.caps().max_workgroups_per_dim as usize;
+        let bh = b.checked_mul(heads)?;
+        if head_dim == 0 || head_dim > flash_attn::GEN_MAX_HD || bh > lim || n_q > lim || n_kv > lim {
+            return None;
+        }
+        let lse = bh.checked_mul(n_q)?;
+        let q = lse.checked_mul(head_dim)?;
+        let kv = bh.checked_mul(n_kv)?.checked_mul(head_dim)?;
+        let mask = num_win.checked_mul(n_kv)?;
+        let ld = lse.checked_mul(2)?;
+        Some((lse, q, kv, mask, ld))
+    }
 }
 
 /// Fused differentiable online-softmax FlashAttention-2 with a broadcast per-window binary
@@ -182,16 +166,11 @@ pub fn try_flash_attn_key_mask(
     let has_f16 = ctx.caps().shader_f16;
     let work_dt = if dt == CoreDType::F16 && !has_f16 { CoreDType::F32 } else { dt };
 
-    let lim = ctx.caps().max_workgroups_per_dim as usize;
-    let Some(bh) = b.checked_mul(heads) else { return Ok(None) };
-    if head_dim == 0 || head_dim > flash_attn::GEN_MAX_HD || bh > lim || n_q > lim || n_kv > lim {
+    let Some((lse_elems, q_elems, kv_elems, mask_elems, ld_elems)) =
+        check_fa_limits(&ctx, b, heads, n_q, n_kv, head_dim, num_win)
+    else {
         return Ok(None);
-    }
-    let Some(lse_elems) = bh.checked_mul(n_q) else { return Ok(None) };
-    let Some(q_elems) = lse_elems.checked_mul(head_dim) else { return Ok(None) };
-    let Some(kv_elems) = bh.checked_mul(n_kv).and_then(|v| v.checked_mul(head_dim)) else { return Ok(None) };
-    let Some(mask_elems) = num_win.checked_mul(n_kv) else { return Ok(None) };
-    let Some(ld_elems) = lse_elems.checked_mul(2) else { return Ok(None) };
+    };
     if q_elems.max(kv_elems).max(mask_elems) > u32::MAX as usize {
         return Ok(None);
     }
@@ -404,16 +383,12 @@ pub fn try_vit_qkv_bias_flash_attn_key_mask(
         return Ok(None);
     }
 
-    let lim = ctx.caps().max_workgroups_per_dim as usize;
-    let Some(bh) = b.checked_mul(heads) else { return Ok(None) };
-    if head_dim == 0 || head_dim > flash_attn::GEN_MAX_HD || bh > lim || seq > lim {
+    let Some((lse_elems, out_elems, _, mask_elems, ld_elems)) =
+        check_fa_limits(&ctx, b, heads, seq, seq, head_dim, num_win)
+    else {
         return Ok(None);
-    }
-    let Some(lse_elems) = bh.checked_mul(seq) else { return Ok(None) };
-    let Some(out_elems) = lse_elems.checked_mul(head_dim) else { return Ok(None) };
+    };
     let Some(qkv_elems) = out_elems.checked_mul(3) else { return Ok(None) };
-    let Some(mask_elems) = num_win.checked_mul(seq) else { return Ok(None) };
-    let Some(ld_elems) = lse_elems.checked_mul(2) else { return Ok(None) };
     let div = if head_dim.is_multiple_of(4) { 4 } else { 1 };
     if (qkv_elems / div).max(out_elems / div) > u32::MAX as usize
         || out_elems.max(mask_elems) > u32::MAX as usize

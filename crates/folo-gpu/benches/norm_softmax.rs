@@ -4,10 +4,9 @@ mod common;
 
 use folo_core::rng::Rng;
 use folo_core::{DType as CoreDType, Tensor, no_grad};
-use folo_gpu::kernels::conv::{self, Conv2dDesc};
+use folo_gpu::kernels::conv;
 use folo_gpu::kernels::norm::{self, BnAct, BnDesc, BnRunning};
 use folo_gpu::kernels::optim;
-use folo_gpu::kernels::pooling::Window2d;
 use folo_gpu::kernels::reduce::{self, ReduceOp};
 use folo_gpu::{DType, UnaryOp};
 
@@ -111,17 +110,7 @@ fn main() {
     for &dt in dtypes {
         let pfx = if dt == DType::F16 { "f16 " } else { "" };
         for &(name, n, c, h, w, k, st, pad) in &dw_cases {
-            let d = Conv2dDesc {
-                n,
-                c_in: c,
-                h,
-                w,
-                c_out: c,
-                groups: c,
-                win: Window2d::square(k, st, pad),
-                act: UnaryOp::Silu,
-                dtype: dt,
-            };
+            let d = common::conv_desc((n, c, h, w, c, c), (k, st, pad), UnaryOp::Silu, dt);
             let (x, wt, b, y) = common::alloc_conv_bufs(&ctx, &d);
             let flops = d.flops().unwrap();
             run_ctx((3, 0), format!("{pfx}{name}"), flops, &mut || {
@@ -152,38 +141,40 @@ fn main() {
             let [wt, b, rm, rv] = [0; 4].map(|_| common::alloc_zeroed(&ctx, DType::F32.bytes(c)));
             let [mean, inv, dw, db] = [0; 4].map(|_| ctx.alloc(DType::F32.bytes(c)).unwrap());
             let desc = BnDesc { n, c, hw: h * w, act: BnAct::Silu, dtype: dt };
-            run_ctx((4, 1), format!("{pfx}{label} fwd"), 2.0 * bytes, &mut || {
-                let run = BnRunning { mean: rm.raw(), var: rv.raw(), momentum: 0.03 };
-                norm::batch_norm_forward(
-                    &ctx,
-                    &desc,
-                    x.raw(),
-                    wt.raw(),
-                    b.raw(),
-                    1e-3,
-                    Some(run),
-                    y.raw(),
-                    mean.raw(),
-                    inv.raw(),
-                )
+            let run_bn = |fwd: bool| {
+                if fwd {
+                    let run = BnRunning { mean: rm.raw(), var: rv.raw(), momentum: 0.03 };
+                    norm::batch_norm_forward(
+                        &ctx,
+                        &desc,
+                        x.raw(),
+                        wt.raw(),
+                        b.raw(),
+                        1e-3,
+                        Some(run),
+                        y.raw(),
+                        mean.raw(),
+                        inv.raw(),
+                    )
+                } else {
+                    norm::batch_norm_backward(
+                        &ctx,
+                        &desc,
+                        x.raw(),
+                        g.raw(),
+                        wt.raw(),
+                        b.raw(),
+                        mean.raw(),
+                        inv.raw(),
+                        dx.raw(),
+                        dw.raw(),
+                        db.raw(),
+                    )
+                }
                 .unwrap();
-            });
-            run_ctx((4, 1), format!("{pfx}{label} bwd"), 3.0 * bytes, &mut || {
-                norm::batch_norm_backward(
-                    &ctx,
-                    &desc,
-                    x.raw(),
-                    g.raw(),
-                    wt.raw(),
-                    b.raw(),
-                    mean.raw(),
-                    inv.raw(),
-                    dx.raw(),
-                    dw.raw(),
-                    db.raw(),
-                )
-                .unwrap();
-            });
+            };
+            run_ctx((4, 1), format!("{pfx}{label} fwd"), 2.0 * bytes, &mut || run_bn(true));
+            run_ctx((4, 1), format!("{pfx}{label} bwd"), 3.0 * bytes, &mut || run_bn(false));
         }
     }
 

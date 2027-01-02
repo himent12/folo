@@ -5,8 +5,8 @@
 use std::fmt::Write as _;
 
 use super::dw_rows;
-use crate::kernels::{UNARY_FN, WGSL_MAIN_1D, emit_binds};
-use crate::pipeline::{Access, KernelDef, Spec};
+use crate::kernels::{UNARY_FN, WGSL_MAIN_1D, emit_binds, kernel_defs};
+use crate::pipeline::{Access, Spec};
 
 pub(super) const DW_VX: u32 = 4;
 
@@ -96,10 +96,9 @@ fn gen_depthwise(spec: &Spec) -> String {
     format!("const DW_VX: u32 = {DW_VX}u;\n{UNARY_FN}{taps}{body}")
 }
 
-pub(super) static DEPTHWISE: KernelDef = KernelDef::generated(
-    "conv2d_depthwise",
-    &[Access::Read, Access::Read, Access::Read, Access::ReadWrite],
-    gen_depthwise,
+kernel_defs!(
+    pub(super) DEPTHWISE = "conv2d_depthwise", &[Access::Read, Access::Read, Access::Read, Access::ReadWrite], gen_depthwise;
+    pub(super) DEPTHWISE_GRAD = "conv2d_depthwise_grad", &[Access::Read, Access::Read, Access::ReadWrite], gen_depthwise_grad;
 );
 
 fn dw_grad_head(gx_ty: &str, with_ld: bool) -> String {
@@ -273,12 +272,15 @@ fn gen_depthwise_grad(spec: &Spec) -> String {
                 l(1),
                 l(2),
                 l(3),
-                crate::kernels::wgsl_tree256_sum("red"),
+                crate::kernels::wgsl_tree256_sum("red")
             );
             for (k, comp) in ["x", "y", "z", "w"].iter().enumerate() {
-                let t = t0 + k as u32;
-                if t < taps {
-                    let _ = writeln!(s, "    OUT[(sidx * cout + co) * {taps}u + {t}u] = sum.{comp};");
+                if t0 + (k as u32) < taps {
+                    let _ = writeln!(
+                        s,
+                        "    OUT[(sidx * cout + co) * {taps}u + {}u] = sum.{comp};",
+                        t0 + k as u32
+                    );
                 }
             }
             s.push_str(if t0 + 4 < taps { "  }\n  workgroupBarrier();\n" } else { "  }\n" });
@@ -316,12 +318,6 @@ pub(super) fn grad_fits(spec: &Spec, max_taps: usize) -> bool {
         _ => false,
     }
 }
-
-pub(super) static DEPTHWISE_GRAD: KernelDef = KernelDef::generated(
-    "conv2d_depthwise_grad",
-    &[Access::Read, Access::Read, Access::ReadWrite],
-    gen_depthwise_grad,
-);
 
 #[cfg(test)]
 mod tests {

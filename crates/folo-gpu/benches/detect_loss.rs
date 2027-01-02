@@ -34,18 +34,12 @@ const REG_MAX: usize = 16;
 const NC: usize = 80;
 
 /// MAL `γ = 1.5` + CIoU + DFL, or the `frontier` / `vit` recipe, which adds STAL, `eps_free` and OT-DFL.
-fn settings(recipe: bool, one_to_one: bool) -> LossSettings {
-    common::detect_loss_settings(
-        REG_MAX,
-        if one_to_one { 7 } else { 10 },
-        one_to_one.then_some(1),
-        16.0,
-        1.5,
-        recipe,
-    )
+fn settings(recipe: bool, o2o: bool) -> LossSettings {
+    common::detect_loss_settings(REG_MAX, if o2o { 7 } else { 10 }, o2o.then_some(1), 16.0, 1.5, recipe)
 }
 
 type Gt = (Vec<[f32; 4]>, Vec<u32>);
+type Head = [Tensor; 2]; // [boxes, cls]
 
 /// 5 to 30 boxes per image, side lengths log-uniform in 12..400 px (COCO's mix of small, medium and large).
 fn make_gts(b: usize, imgsz: usize, rng: &mut Rng) -> Vec<Gt> {
@@ -69,11 +63,6 @@ fn make_gts(b: usize, imgsz: usize, rng: &mut Rng) -> Vec<Gt> {
         .collect()
 }
 
-struct Head {
-    boxes: Tensor,
-    cls: Tensor,
-}
-
 /// Head outputs of a partly trained model: background scores near the focal prior, and boxes and classes that
 /// roughly fit the smallest ground truth around each anchor.
 fn make_head(
@@ -85,24 +74,23 @@ fn make_head(
     rng: &mut Rng,
 ) -> Head {
     let (b, a) = (gts.len(), pts.len());
-    let mut boxes = vec![0.0f32; b * 4 * REG_MAX * a];
-    let mut cls = vec![0.0f32; b * NC * a];
-    boxes.iter_mut().for_each(|v| *v = (rng.next_f32() - 0.5) * 2.0 * noise);
-    cls.iter_mut().for_each(|v| *v = -5.0 + (rng.next_f32() - 0.5) * 3.0);
+    let mut boxes: Vec<f32> =
+        (0..b * 4 * REG_MAX * a).map(|_| (rng.next_f32() - 0.5) * 2.0 * noise).collect();
+    let mut cls: Vec<f32> = (0..b * NC * a).map(|_| -5.0 + (rng.next_f32() - 0.5) * 3.0).collect();
     for (i, (gt, labels)) in gts.iter().enumerate() {
         for (j, (p, &s)) in pts.iter().zip(strides).enumerate() {
             let (x, y) = (p[0] * s, p[1] * s);
-            let inside = |g: &[f32; 4]| x > g[0] && x < g[2] && y > g[1] && y < g[3];
-            let area = |g: &[f32; 4]| (g[2] - g[0]) * (g[3] - g[1]);
             let hit = (0..gt.len())
-                .filter(|&k| inside(&gt[k]))
-                .min_by(|&l, &r| area(&gt[l]).total_cmp(&area(&gt[r])));
+                .filter(|&k| x > gt[k][0] && x < gt[k][2] && y > gt[k][1] && y < gt[k][3])
+                .min_by(|&l, &r| {
+                    ((gt[l][2] - gt[l][0]) * (gt[l][3] - gt[l][1]))
+                        .total_cmp(&((gt[r][2] - gt[r][0]) * (gt[r][3] - gt[r][1])))
+                });
             let Some(k) = hit else { continue };
             let g = gt[k];
             for (side, d) in [x - g[0], y - g[1], g[2] - x, g[3] - y].into_iter().enumerate() {
                 let d = (d / s).min(REG_MAX as f32 - 1.01) + (rng.next_f32() - 0.5) * noise;
                 for r in 0..REG_MAX {
-                    // A trained DFL head separates its best and worst bin by about ten nats.
                     boxes[((i * 4 + side) * REG_MAX + r) * a + j] -= (r as f32 - d).powi(2).min(10.0);
                 }
             }
@@ -110,10 +98,16 @@ fn make_head(
         }
     }
     let leaf = |v: Vec<f32>, ch: usize| {
-        let t = Tensor::from_vec(v, [b, ch, a]).unwrap().to_device(dev).unwrap();
-        t.to_dtype(dt).unwrap().detach().requires_grad_()
+        Tensor::from_vec(v, [b, ch, a])
+            .unwrap()
+            .to_device(dev)
+            .unwrap()
+            .to_dtype(dt)
+            .unwrap()
+            .detach()
+            .requires_grad_()
     };
-    Head { boxes: leaf(boxes, 4 * REG_MAX), cls: leaf(cls, NC) }
+    [leaf(boxes, 4 * REG_MAX), leaf(cls, NC)]
 }
 
 /// One training batch: its targets and the head outputs that roughly fit them.
@@ -143,38 +137,32 @@ impl Bench {
         Self { pts, strides, gts, heads, iou, early, recipe, cast: common::env_flag("FOLO_BENCH_CAST") }
     }
 
-    fn image_gts(&self) -> Vec<ImageGt<'_>> {
-        self.gts.iter().map(|(boxes, labels)| ImageGt { boxes, labels, ..Default::default() }).collect()
-    }
-
-    /// The loss terms in the trainer's order (`train/epoch/step.rs`), before they are summed.
-    fn terms(&self) -> Vec<(Tensor, f64)> {
+    /// The loss terms in the trainer's order (`train/epoch/step.rs`), summed into the scalar loss.
+    fn forward(&self) -> Tensor {
         let anchors = AnchorTable { points: &self.pts, strides: &self.strides };
-        let gts = self.image_gts();
+        let gts: Vec<_> =
+            self.gts.iter().map(|(boxes, labels)| ImageGt { boxes, labels, ..Default::default() }).collect();
         let (o2m, o2o) = (settings(self.recipe, false), settings(self.recipe, true));
         let input = |t: &Tensor| if self.cast { common::to_f32(t) } else { t.clone() };
         let run = |h: &Head, s| {
-            let (boxes, cls) = (input(&h.boxes), input(&h.cls));
+            let (boxes, cls) = (input(&h[0]), input(&h[1]));
             let (l, asg) = detection_loss_with_assignment(&boxes, &cls, &anchors, &gts, s).unwrap();
             (l, asg, boxes)
         };
-        let [h0, h1, h2] = &self.heads;
-        let (l0, asg0, box0) = run(h0, &o2m);
-        let (l1, ..) = run(h1, &o2o);
-        let (l2, asg2, box2) = run(h2, &o2m);
+        let (l0, asg0, box0) = run(&self.heads[0], &o2m);
+        let (l1, ..) = run(&self.heads[1], &o2o);
+        let (l2, asg2, box2) = run(&self.heads[2], &o2m);
         let aux_iou = iou_quality_loss(&self.iou[1], &box2, &asg2, &l2.stats, 0.5).unwrap();
         let iou = iou_quality_loss(&self.iou[0], &box0, &asg0, &l0.stats, 1.0).unwrap();
-        let mut out = vec![(l0.total, 0.8), (l1.total, 0.2), (l2.total, 0.5), (aux_iou, 1.0), (iou, 1.0)];
-        for e in &self.early {
-            out.push((go_lsd_loss(e, &box0, &asg0, &l0.stats, 2.0, 0.25).unwrap(), 1.0));
-        }
-        out
-    }
-
-    fn forward(&self) -> Tensor {
-        let mut terms = self.terms().into_iter().map(|(t, w)| t.mul_scalar(w as f32).unwrap());
-        let first = terms.next().unwrap();
-        terms.fold(first, |acc, t| acc.add(&t).unwrap())
+        let mut terms = vec![(l0.total, 0.8), (l1.total, 0.2), (l2.total, 0.5), (aux_iou, 1.0), (iou, 1.0)];
+        terms.extend(
+            self.early.iter().map(|e| (go_lsd_loss(e, &box0, &asg0, &l0.stats, 2.0, 0.25).unwrap(), 1.0)),
+        );
+        terms
+            .into_iter()
+            .map(|(t, w)| t.mul_scalar(w as f32).unwrap())
+            .reduce(|a, t| a.add(&t).unwrap())
+            .unwrap()
     }
 
     fn step(&self) -> (Tensor, Grads) {
@@ -184,8 +172,7 @@ impl Bench {
     }
 
     fn leaves(&self) -> Vec<&Tensor> {
-        let heads = self.heads.iter().flat_map(|h| [&h.boxes, &h.cls]);
-        heads.chain(&self.iou).chain(&self.early).collect()
+        self.heads.iter().flatten().chain(&self.iou).chain(&self.early).collect()
     }
 }
 

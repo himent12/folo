@@ -21,6 +21,56 @@ pub const STD: Timing = (0.15, 3, 1, 3, 300);
 pub const GEMM: Timing = (0.15, 3, 1, 3, 200);
 pub const EW: Timing = (0.15, 3, 1, 3, 500);
 
+/// Construct a standard `Conv2dDesc` with square kernel `k`, stride `s`, padding `p`, and `groups`.
+pub fn conv_desc(
+    (n, c_in, h, w, c_out, groups): (usize, usize, usize, usize, usize, usize),
+    (k, s, p): (usize, usize, usize),
+    act: folo_gpu::UnaryOp,
+    dtype: DType,
+) -> Conv2dDesc {
+    Conv2dDesc {
+        n,
+        c_in,
+        h,
+        w,
+        c_out,
+        groups,
+        win: folo_gpu::kernels::pooling::Window2d::square(k, s, p),
+        act,
+        dtype,
+    }
+}
+
+/// Build a `FlashAttnConfig` with `n_q == n_kv == n`, `scale = hd^-0.5`, and `past_len = 0`.
+pub fn flash_cfg(
+    [b, heads, n, head_dim]: [usize; 4],
+    causal: bool,
+    out_bnhd: bool,
+    dtype: DType,
+) -> folo_gpu::kernels::flash_attn::FlashAttnConfig {
+    folo_gpu::kernels::flash_attn::FlashAttnConfig {
+        b,
+        heads,
+        n_q: n,
+        n_kv: n,
+        head_dim,
+        scale: (head_dim as f32).powf(-0.5),
+        causal,
+        past_len: 0,
+        out_bnhd,
+        dtype,
+    }
+}
+
+/// Whether `name` matches comma-separated filter `filter` (empty filter matches everything).
+pub fn matches_csv(filter: &str, name: &str, exact: bool) -> bool {
+    filter.is_empty()
+        || filter.split(',').any(|f| {
+            let f = f.trim();
+            if exact { name == f } else { name.contains(f) }
+        })
+}
+
 pub fn env_flag(name: &str) -> bool {
     std::env::var(name).is_ok()
 }

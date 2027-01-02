@@ -9,9 +9,9 @@ use std::fmt::Write as _;
 
 use super::COMMON;
 use crate::kernels::{
-    WGSL_CHAN_MERGE, emit_binds, vec_prelude_for, wg_chan_reduce, wgsl_sh_decls, wgsl_sum8,
+    WGSL_CHAN_MERGE, emit_binds, kernel_defs, vec_prelude_for, wg_chan_reduce, wgsl_sh_decls, wgsl_sum8,
 };
-use crate::pipeline::{Access, KernelDef, Spec};
+use crate::pipeline::{Access, Spec};
 
 /// Minimum storage buffers needed by [`FUSED_BWD`] (9: X, G, MEAN, INVSTD, W, B, DX, DW, DB).
 pub(super) const FUSED_BWD_BUFFERS: u32 = 9;
@@ -448,20 +448,17 @@ fn gen_fused_bwd(spec: &Spec) -> String {
         ("a1.x", "a2.x")
     };
     let pairs = [(v1, "s1", "v1"), (v2, "s2", "v2")];
-    if sg {
-        push_wg_sums(&mut s, wg, true, &pairs, true, Some("DB[c] = v1; DW[c] = v2;"));
-        s.push_str("  let db_n = v1 * pf(3u); let dw_n = v2 * pf(3u);\n");
+    let (s1, s2) = if sg {
+        (true, Some("DB[c] = v1; DW[c] = v2;"))
     } else {
-        push_wg_sums(
-            &mut s,
-            wg,
-            false,
-            &pairs,
-            false,
-            Some("DB[c] = v1; DW[c] = v2; s1[0] = v1 * pf(3u); s2[0] = v2 * pf(3u);"),
-        );
-        s.push_str("  workgroupBarrier();\n  let db_n = s1[0]; let dw_n = s2[0];\n");
-    }
+        (false, Some("DB[c] = v1; DW[c] = v2; s1[0] = v1 * pf(3u); s2[0] = v2 * pf(3u);"))
+    };
+    push_wg_sums(&mut s, wg, sg, &pairs, s1, s2);
+    s.push_str(if sg {
+        "  let db_n = v1 * pf(3u); let dw_n = v2 * pf(3u);\n"
+    } else {
+        "  workgroupBarrier();\n  let db_n = s1[0]; let dw_n = s2[0];\n"
+    });
     s.push_str("  let scale = wc * inv; e = lid; wi = e - n0 * hw;\n");
     if streaming {
         if strided {
@@ -485,11 +482,10 @@ fn gen_fused_bwd(spec: &Spec) -> String {
 }
 
 use Access::{Read as R, ReadWrite as RW};
-
-pub(super) static FUSED_FWD: KernelDef =
-    KernelDef::generated("bn_fused_fwd", &[R, R, R, RW, RW, RW, RW, RW], gen_fused_fwd);
-pub(super) static FUSED_BWD: KernelDef =
-    KernelDef::generated("bn_fused_bwd", &[R, R, R, R, R, R, RW, RW, RW], gen_fused_bwd);
+kernel_defs!(
+    pub(super) FUSED_FWD = "bn_fused_fwd", &[R, R, R, RW, RW, RW, RW, RW], gen_fused_fwd;
+    pub(super) FUSED_BWD = "bn_fused_bwd", &[R, R, R, R, R, R, RW, RW, RW], gen_fused_bwd;
+);
 
 #[cfg(test)]
 mod tests {

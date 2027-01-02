@@ -30,77 +30,56 @@ pub(in crate::io) struct Entry<'a> {
     pub dtype: DType,
 }
 
+/// Defines compact payload writer helpers while preserving doc comments.
+macro_rules! payload_fns {
+    ($($tt:tt)*) => { $($tt)* };
+}
+
 impl Entry<'_> {
-    pub fn nbytes(&self) -> usize {
-        self.tensor.numel() * self.dtype.size_in_bytes()
-    }
-
-    /// Another handle can convert a tensor in place after the header is written.
-    fn check(&self, dtype: DType) -> Result<()> {
-        if dtype != self.dtype {
-            return Err(Error::Invalid(format!(
-                "tensor `{}` changed from {} to {dtype} while it was being saved",
-                self.name, self.dtype
-            )));
+    payload_fns! {
+        pub fn nbytes(&self) -> usize { self.tensor.numel() * self.dtype.size_in_bytes() }
+        /// Another handle can convert a tensor in place after the header is written.
+        fn check(&self, dtype: DType) -> Result<()> {
+            if dtype != self.dtype { return Err(Error::Invalid(format!("tensor `{}` changed from {} to {dtype} while it was being saved", self.name, self.dtype))); }
+            Ok(())
         }
-        Ok(())
+        /// Little-endian bytes of `elements` of `host`, which holds this tensor.
+        fn bytes<'b>(&self, host: &'b CpuStorage, elements: Range<usize>) -> Result<Cow<'b, [u8]>> {
+            self.check(host.dtype())?;
+            let size = self.dtype.size_in_bytes();
+            let bytes = host.as_bytes().get(elements.start * size..elements.end * size).filter(|b| b.len() == self.tensor.numel() * size)
+                .ok_or_else(|| Error::Invalid(format!("tensor `{}` changed its size while it was being saved", self.name)))?;
+            Ok(swap_le(bytes, size))
+        }
     }
+}
 
-    /// Little-endian bytes of `elements` of `host`, which holds this tensor.
-    fn bytes<'b>(&self, host: &'b CpuStorage, elements: Range<usize>) -> Result<Cow<'b, [u8]>> {
-        self.check(host.dtype())?;
-        let size = self.dtype.size_in_bytes();
-        let bytes = host.as_bytes().get(elements.start * size..elements.end * size);
-        let bytes = bytes.filter(|b| b.len() == self.tensor.numel() * size).ok_or_else(|| {
-            Error::Invalid(format!("tensor `{}` changed its size while it was being saved", self.name))
+payload_fns! {
+    fn put(w: &mut dyn Write, bytes: &[u8]) -> Result<()> { w.write_all(bytes).map_err(Error::write) }
+    /// Host copy of a run of device tensors, end to end in row-major order.
+    fn read_back(run: &[&Entry<'_>]) -> Result<CpuStorage> {
+        let _g = no_grad();
+        let host = match run {
+            [e] => e.tensor.to_cpu_storage()?,
+            _ => Tensor::cat(&run.iter().map(|e| e.tensor.reshape([e.tensor.numel()])).collect::<folo_core::Result<Vec<_>>>()?, 0)?.to_cpu_storage()?,
+        };
+        run.iter().try_for_each(|e| e.check(host.dtype()))?;
+        Ok(host)
+    }
+    /// Write a host tensor. `buffer` is empty or holds an earlier tensor.
+    fn write_host(w: &mut dyn Write, e: &Entry<'_>, sink: Sink, buffer: &mut Vec<u8>) -> Result<()> {
+        let contiguous = e.tensor.with_view(|v| -> Result<bool> {
+            let Some(elements) = v.layout.contiguous_range() else { return Ok(false) };
+            let bytes = e.bytes(v.storage.as_cpu("write")?, elements)?;
+            if sink == Sink::Own { put(w, &bytes)?; } else { buffer.clear(); buffer.extend_from_slice(&bytes); }
+            Ok(true)
         })?;
-        Ok(swap_le(bytes, size))
+        if !contiguous { put(w, &e.bytes(&e.tensor.to_cpu_storage()?, 0..e.tensor.numel())?) }
+        else if sink == Sink::Caller { put(w, buffer) }
+        else { Ok(()) }
     }
-}
-
-fn put(w: &mut dyn Write, bytes: &[u8]) -> Result<()> {
-    w.write_all(bytes).map_err(Error::write)
-}
-
-/// Host copy of a run of device tensors, end to end in row-major order.
-fn read_back(run: &[&Entry<'_>]) -> Result<CpuStorage> {
-    let _g = no_grad();
-    let host = match run {
-        [e] => e.tensor.to_cpu_storage()?,
-        _ => {
-            let flat = run.iter().map(|e| e.tensor.reshape([e.tensor.numel()]));
-            Tensor::cat(&flat.collect::<folo_core::Result<Vec<_>>>()?, 0)?.to_cpu_storage()?
-        }
-    };
-    run.iter().try_for_each(|e| e.check(host.dtype()))?;
-    Ok(host)
-}
-
-/// Write a host tensor. `buffer` is empty or holds an earlier tensor.
-fn write_host(w: &mut dyn Write, e: &Entry<'_>, sink: Sink, buffer: &mut Vec<u8>) -> Result<()> {
-    let contiguous = e.tensor.with_view(|v| -> Result<bool> {
-        let Some(elements) = v.layout.contiguous_range() else { return Ok(false) };
-        let bytes = e.bytes(v.storage.as_cpu("write")?, elements)?;
-        if sink == Sink::Own {
-            put(w, &bytes)?;
-        } else {
-            buffer.clear();
-            buffer.extend_from_slice(&bytes);
-        }
-        Ok(true)
-    })?;
-    if !contiguous {
-        put(w, &e.bytes(&e.tensor.to_cpu_storage()?, 0..e.tensor.numel())?)
-    } else if sink == Sink::Caller {
-        put(w, buffer)
-    } else {
-        Ok(())
-    }
-}
-
-/// Write the elements of `entries` to `w`, in order and without padding.
-pub(super) fn write_all(w: &mut dyn Write, entries: &[Entry<'_>], sink: Sink) -> Result<()> {
-    write_batched(w, entries, sink, BATCH_BYTES)
+    /// Write the elements of `entries` to `w`, in order and without padding.
+    pub(super) fn write_all(w: &mut dyn Write, entries: &[Entry<'_>], sink: Sink) -> Result<()> { write_batched(w, entries, sink, BATCH_BYTES) }
 }
 
 fn write_batched(w: &mut dyn Write, entries: &[Entry<'_>], sink: Sink, limit: usize) -> Result<()> {

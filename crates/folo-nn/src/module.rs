@@ -24,43 +24,22 @@ use crate::{Error, Result};
 macro_rules! impl_module_children {
     ($ty:ty => $($item:tt),+ $(,)?) => {
         impl $crate::Module for $ty {
-            fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn $crate::Module)) {
-                $($crate::impl_module_children!(@visit self, f, $item);)+
-            }
+            fn visit_children(&self, f: &mut dyn FnMut(&str, &dyn $crate::Module)) { $($crate::impl_module_children!(@visit self, f, $item);)+ }
         }
     };
-    (@visit $s:ident, $f:ident, $field:ident) => {
-        $f(stringify!($field), &$s.$field);
-    };
-    (@visit $s:ident, $f:ident, ($name:literal: $field:ident)) => {
-        $f($name, &$s.$field);
-    };
-    (@visit $s:ident, $f:ident, (opt $field:ident)) => {
-        if let Some(child) = &$s.$field {
-            $f(stringify!($field), child);
-        }
-    };
-    (@visit $s:ident, $f:ident, (opt $name:literal: $field:ident)) => {
-        if let Some(child) = &$s.$field {
-            $f($name, child);
-        }
-    };
-    (@visit $s:ident, $f:ident, (deref $name:literal: $field:ident)) => {
-        $f($name, $s.$field.as_ref());
-    };
-    (@visit $s:ident, $f:ident, (flat $field:ident)) => {
-        $crate::Module::visit_children(&$s.$field, $f);
-    };
-    (@visit $s:ident, $f:ident, (each $prefix:literal: $field:ident)) => {
-        for (i, child) in $s.$field.iter().enumerate() {
-            $f(&format!(concat!($prefix, "{}"), i), child);
-        }
-    };
-    (@visit $s:ident, $f:ident, (each deref $prefix:literal: $field:ident)) => {
-        for (i, child) in $s.$field.iter().enumerate() {
-            $f(&format!(concat!($prefix, "{}"), i), child.as_ref());
-        }
-    };
+    (@visit $s:ident, $f:ident, $field:ident) => { $f(stringify!($field), &$s.$field); };
+    (@visit $s:ident, $f:ident, ($name:literal: $field:ident)) => { $f($name, &$s.$field); };
+    (@visit $s:ident, $f:ident, (opt $field:ident)) => { if let Some(child) = &$s.$field { $f(stringify!($field), child); } };
+    (@visit $s:ident, $f:ident, (opt $name:literal: $field:ident)) => { if let Some(child) = &$s.$field { $f($name, child); } };
+    (@visit $s:ident, $f:ident, (deref $name:literal: $field:ident)) => { $f($name, $s.$field.as_ref()); };
+    (@visit $s:ident, $f:ident, (flat $field:ident)) => { $crate::Module::visit_children(&$s.$field, $f); };
+    (@visit $s:ident, $f:ident, (each $prefix:literal: $field:ident)) => { for (i, child) in $s.$field.iter().enumerate() { $f(&format!(concat!($prefix, "{}"), i), child); } };
+    (@visit $s:ident, $f:ident, (each deref $prefix:literal: $field:ident)) => { for (i, child) in $s.$field.iter().enumerate() { $f(&format!(concat!($prefix, "{}"), i), child.as_ref()); } };
+}
+
+/// Generates concise module helpers and default methods while preserving doc comments.
+macro_rules! module_fns {
+    ($($tt:tt)*) => { $($tt)* };
 }
 
 /// Whether a tensor is learned (parameter) or non-learnable state (buffer).
@@ -88,30 +67,20 @@ pub struct NamedTensor {
 pub struct Mode(AtomicBool);
 
 impl Mode {
-    /// A new flag in training mode.
-    pub fn new() -> Self {
-        Self(AtomicBool::new(true))
-    }
-    /// True in training mode.
-    pub fn is_training(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
-    }
-    /// Set training (`true`) or evaluation (`false`) mode.
-    pub fn set(&self, training: bool) {
-        self.0.store(training, Ordering::Relaxed);
+    module_fns! {
+        /// A new flag in training mode.
+        pub fn new() -> Self { Self(AtomicBool::new(true)) }
+        /// True in training mode.
+        pub fn is_training(&self) -> bool { self.0.load(Ordering::Relaxed) }
+        /// Set training (`true`) or evaluation (`false`) mode.
+        pub fn set(&self, training: bool) { self.0.store(training, Ordering::Relaxed); }
     }
 }
-
 impl Default for Mode {
-    fn default() -> Self {
-        Self::new()
-    }
+    module_fns! { fn default() -> Self { Self::new() } }
 }
-
 impl Clone for Mode {
-    fn clone(&self) -> Self {
-        Self(AtomicBool::new(self.is_training()))
-    }
+    module_fns! { fn clone(&self) -> Self { Self(AtomicBool::new(self.is_training())) } }
 }
 
 /// A node in a model tree: its tensors, its children, and its mode.
@@ -137,128 +106,59 @@ impl Clone for Mode {
 /// assert!(!b.is_training());
 /// ```
 pub trait Module: Any + Send + Sync {
-    /// Call `f` for each tensor owned directly by this module, in canonical order.
-    fn visit_tensors(&self, _f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {}
-    /// Call `f` for each direct child in canonical order (empty name = transparent prefix).
-    fn visit_children(&self, _f: &mut dyn FnMut(&str, &dyn Module)) {}
-    /// This module's own train/eval flag, if its forward depends on the mode.
-    fn mode(&self) -> Option<&Mode> {
-        None
-    }
-
-    /// Every tensor of this module and its descendants with its dotted name, in canonical order.
-    fn named_tensors(&self) -> Vec<NamedTensor> {
-        let (mut out, mut prefix) = (Vec::new(), String::new());
-        collect_tensors(self, &mut prefix, &mut out);
-        out
-    }
-
-    /// Parameters with dotted names, in canonical order.
-    fn named_parameters(&self) -> Vec<(String, Tensor)> {
-        filter_kind(self.named_tensors(), TensorKind::Parameter)
-    }
-
-    /// Buffers with dotted names, in canonical order.
-    fn named_buffers(&self) -> Vec<(String, Tensor)> {
-        filter_kind(self.named_tensors(), TensorKind::Buffer)
-    }
-
-    /// Parameters, in canonical order.
-    fn parameters(&self) -> Vec<Tensor> {
-        self.named_parameters().into_iter().map(|(_, t)| t).collect()
-    }
-
-    /// Total number of learnable scalars (buffers excluded).
-    fn num_parameters(&self) -> usize {
-        self.named_parameters().iter().map(|(_, t)| t.numel()).sum()
-    }
-
-    /// Call `f` for every descendant module (pre-order) with its dotted path.
-    fn for_each_module(&self, f: &mut dyn FnMut(&str, &dyn Module)) {
-        walk_children(self, &mut String::new(), f);
-    }
-
-    /// Put this module and every descendant in training (`true`) or evaluation (`false`) mode.
-    fn set_training(&self, training: bool) {
-        if let Some(m) = self.mode() {
-            m.set(training);
-        }
-        self.for_each_module(&mut |_, m| {
-            if let Some(mode) = m.mode() {
-                mode.set(training);
-            }
-        });
-    }
-
-    /// Training mode (`set_training(true)`).
-    fn train(&self) {
-        self.set_training(true);
-    }
-    /// Evaluation mode (`set_training(false)`).
-    fn eval(&self) {
-        self.set_training(false);
-    }
-
-    /// Move every parameter and buffer to `device` in place, preserving tensor identities and `requires_grad`.
-    ///
-    /// ```
-    /// use folo_core::{rng::Rng, Device};
-    /// use folo_nn::{Conv2d, Conv2dConfig, Module};
-    ///
-    /// let mut conv = Conv2d::new(Conv2dConfig::new(3, 8, 3), &mut Rng::seed(0));
-    /// let id = conv.weight.id();
-    /// conv.to_device(Device::Cpu).unwrap();
-    /// assert_eq!(conv.weight.id(), id);
-    /// assert!(conv.weight.requires_grad());
-    /// ```
-    fn to_device(&mut self, device: Device) -> Result<()> {
-        for t in self.named_tensors() {
-            t.tensor.to_device_(device)?;
-        }
-        Ok(())
-    }
-
-    /// Convert every floating parameter and buffer to `dtype` (`F32` or `F16`) in place.
-    ///
-    /// ```
-    /// use folo_core::{rng::Rng, DType};
-    /// use folo_nn::{Conv2d, Conv2dConfig, Module};
-    ///
-    /// let mut conv = Conv2d::new(Conv2dConfig::new(3, 8, 3), &mut Rng::seed(0));
-    /// conv.to_dtype(DType::F16).unwrap();
-    /// assert_eq!(conv.weight.dtype(), DType::F16);
-    /// ```
-    fn to_dtype(&mut self, dtype: DType) -> Result<()> {
-        invalid_if!(!dtype.is_float(), "Module::to_dtype: {dtype} is not a float dtype");
-        for t in self.named_tensors() {
-            if t.tensor.dtype().is_float() {
-                t.tensor.to_dtype_(dtype)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// The dtype of the first floating parameter or buffer (`F32` if none).
-    fn dtype(&self) -> DType {
-        self.named_tensors()
-            .into_iter()
-            .map(|t| t.tensor.dtype())
-            .find(|d| d.is_float())
-            .unwrap_or(DType::F32)
-    }
-
-    /// The mode of this module, or of its first descendant that has one (`true` if none).
-    fn is_training(&self) -> bool {
-        if let Some(m) = self.mode() {
-            return m.is_training();
-        }
-        let mut found = None;
-        self.for_each_module(&mut |_, m| {
-            if found.is_none() {
-                found = m.mode().map(Mode::is_training);
-            }
-        });
-        found.unwrap_or(true)
+    module_fns! {
+        /// Call `f` for each tensor owned directly by this module, in canonical order.
+        fn visit_tensors(&self, _f: &mut dyn FnMut(&str, &Tensor, TensorKind)) {}
+        /// Call `f` for each direct child in canonical order (empty name = transparent prefix).
+        fn visit_children(&self, _f: &mut dyn FnMut(&str, &dyn Module)) {}
+        /// This module's own train/eval flag, if its forward depends on the mode.
+        fn mode(&self) -> Option<&Mode> { None }
+        /// Every tensor of this module and its descendants with its dotted name, in canonical order.
+        fn named_tensors(&self) -> Vec<NamedTensor> { let (mut out, mut prefix) = (Vec::new(), String::new()); collect_tensors(self, &mut prefix, &mut out); out }
+        /// Parameters with dotted names, in canonical order.
+        fn named_parameters(&self) -> Vec<(String, Tensor)> { filter_kind(self.named_tensors(), TensorKind::Parameter) }
+        /// Buffers with dotted names, in canonical order.
+        fn named_buffers(&self) -> Vec<(String, Tensor)> { filter_kind(self.named_tensors(), TensorKind::Buffer) }
+        /// Parameters, in canonical order.
+        fn parameters(&self) -> Vec<Tensor> { self.named_parameters().into_iter().map(|(_, t)| t).collect() }
+        /// Total number of learnable scalars (buffers excluded).
+        fn num_parameters(&self) -> usize { self.named_parameters().iter().map(|(_, t)| t.numel()).sum() }
+        /// Call `f` for every descendant module (pre-order) with its dotted path.
+        fn for_each_module(&self, f: &mut dyn FnMut(&str, &dyn Module)) { walk_children(self, &mut String::new(), f); }
+        /// Put this module and every descendant in training (`true`) or evaluation (`false`) mode.
+        fn set_training(&self, training: bool) { if let Some(m) = self.mode() { m.set(training); } self.for_each_module(&mut |_, m| { if let Some(mode) = m.mode() { mode.set(training); } }); }
+        /// Training mode (`set_training(true)`).
+        fn train(&self) { self.set_training(true); }
+        /// Evaluation mode (`set_training(false)`).
+        fn eval(&self) { self.set_training(false); }
+        /// Move every parameter and buffer to `device` in place, preserving tensor identities and `requires_grad`.
+        ///
+        /// ```
+        /// use folo_core::{rng::Rng, Device};
+        /// use folo_nn::{Conv2d, Conv2dConfig, Module};
+        ///
+        /// let mut conv = Conv2d::new(Conv2dConfig::new(3, 8, 3), &mut Rng::seed(0));
+        /// let id = conv.weight.id();
+        /// conv.to_device(Device::Cpu).unwrap();
+        /// assert_eq!(conv.weight.id(), id);
+        /// assert!(conv.weight.requires_grad());
+        /// ```
+        fn to_device(&mut self, device: Device) -> Result<()> { for t in self.named_tensors() { t.tensor.to_device_(device)?; } Ok(()) }
+        /// Convert every floating parameter and buffer to `dtype` (`F32` or `F16`) in place.
+        ///
+        /// ```
+        /// use folo_core::{rng::Rng, DType};
+        /// use folo_nn::{Conv2d, Conv2dConfig, Module};
+        ///
+        /// let mut conv = Conv2d::new(Conv2dConfig::new(3, 8, 3), &mut Rng::seed(0));
+        /// conv.to_dtype(DType::F16).unwrap();
+        /// assert_eq!(conv.weight.dtype(), DType::F16);
+        /// ```
+        fn to_dtype(&mut self, dtype: DType) -> Result<()> { invalid_if!(!dtype.is_float(), "Module::to_dtype: {dtype} is not a float dtype"); for t in self.named_tensors() { if t.tensor.dtype().is_float() { t.tensor.to_dtype_(dtype)?; } } Ok(()) }
+        /// The dtype of the first floating parameter or buffer (`F32` if none).
+        fn dtype(&self) -> DType { self.named_tensors().into_iter().map(|t| t.tensor.dtype()).find(|d| d.is_float()).unwrap_or(DType::F32) }
+        /// The mode of this module, or of its first descendant that has one (`true` if none).
+        fn is_training(&self) -> bool { if let Some(m) = self.mode() { return m.is_training(); } let mut found = None; self.for_each_module(&mut |_, m| { if found.is_none() { found = m.mode().map(Mode::is_training); } }); found.unwrap_or(true) }
     }
 }
 
@@ -305,35 +205,9 @@ where
     })?)
 }
 
-fn filter_kind(ts: Vec<NamedTensor>, kind: TensorKind) -> Vec<(String, Tensor)> {
-    ts.into_iter().filter(|t| t.kind == kind).map(|t| (t.name, t.tensor)).collect()
-}
-
-fn with_prefix<R>(prefix: &mut String, name: &str, f: impl FnOnce(&mut String) -> R) -> R {
-    let len = prefix.len();
-    if !name.is_empty() {
-        if !prefix.is_empty() {
-            prefix.push('.');
-        }
-        prefix.push_str(name);
-    }
-    let out = f(prefix);
-    prefix.truncate(len);
-    out
-}
-
-fn collect_tensors<M: Module + ?Sized>(m: &M, prefix: &mut String, out: &mut Vec<NamedTensor>) {
-    m.visit_tensors(&mut |name, t, kind| {
-        with_prefix(prefix, name, |p| out.push(NamedTensor { name: p.clone(), tensor: t.clone(), kind }));
-    });
-    m.visit_children(&mut |name, child| with_prefix(prefix, name, |p| collect_tensors(child, p, out)));
-}
-
-fn walk_children<M: Module + ?Sized>(m: &M, prefix: &mut String, f: &mut dyn FnMut(&str, &dyn Module)) {
-    m.visit_children(&mut |name, child| {
-        with_prefix(prefix, name, |p| {
-            f(p, child);
-            walk_children(child, p, f);
-        });
-    });
+module_fns! {
+    fn filter_kind(ts: Vec<NamedTensor>, kind: TensorKind) -> Vec<(String, Tensor)> { ts.into_iter().filter(|t| t.kind == kind).map(|t| (t.name, t.tensor)).collect() }
+    fn with_prefix<R>(prefix: &mut String, name: &str, f: impl FnOnce(&mut String) -> R) -> R { let len = prefix.len(); if !name.is_empty() { if !prefix.is_empty() { prefix.push('.'); } prefix.push_str(name); } let out = f(prefix); prefix.truncate(len); out }
+    fn collect_tensors<M: Module + ?Sized>(m: &M, prefix: &mut String, out: &mut Vec<NamedTensor>) { m.visit_tensors(&mut |name, t, kind| with_prefix(prefix, name, |p| out.push(NamedTensor { name: p.clone(), tensor: t.clone(), kind }))); m.visit_children(&mut |name, child| with_prefix(prefix, name, |p| collect_tensors(child, p, out))); }
+    fn walk_children<M: Module + ?Sized>(m: &M, prefix: &mut String, f: &mut dyn FnMut(&str, &dyn Module)) { m.visit_children(&mut |name, child| with_prefix(prefix, name, |p| { f(p, child); walk_children(child, p, f); })); }
 }

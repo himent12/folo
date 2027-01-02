@@ -15,49 +15,23 @@ use super::validate::{
 use crate::kernels::{group_norm, layer_norm, norm, pool_grad, reduce, softmax_bwd};
 use crate::profile;
 
-pub(super) fn dense_param<'a>(
-    dense: &'a Option<Dense<'a>>,
-    view: &Option<View<'_>>,
-) -> Option<(&'a wgpu::Buffer, crate::DType)> {
-    dense.as_ref().zip(view.as_ref()).map(|(d, v)| (d.raw(), kdt(v.storage.dtype())))
+/// Generates concise norm-backend helpers and wrappers while preserving doc comments.
+macro_rules! norm_backend_fns {
+    ($($tt:tt)*) => { $($tt)* };
 }
 
-fn gn_act(act: NormAct) -> group_norm::GroupNormAct {
-    match act {
-        NormAct::None => group_norm::GroupNormAct::None,
-        NormAct::Gelu => group_norm::GroupNormAct::Gelu,
-        NormAct::Silu => group_norm::GroupNormAct::Silu,
-    }
-}
-
-fn film_buf<'a>(
-    prepared: &'a Option<(Dense<'a>, usize, usize)>,
-    view: &Option<View<'_>>,
-) -> Option<group_norm::FilmBuf<'a>> {
-    prepared.as_ref().zip(view.as_ref()).map(|((d, offset, row_stride), v)| group_norm::FilmBuf {
-        buf: d.raw(),
-        dtype: kdt(v.storage.dtype()),
-        offset: *offset,
-        row_stride: *row_stride,
-    })
+norm_backend_fns! {
+    pub(super) fn dense_param<'a>(dense: &'a Option<Dense<'a>>, view: &Option<View<'_>>) -> Option<(&'a wgpu::Buffer, crate::DType)> { dense.as_ref().zip(view.as_ref()).map(|(d, v)| (d.raw(), kdt(v.storage.dtype()))) }
+    fn gn_act(act: NormAct) -> group_norm::GroupNormAct { match act { NormAct::None => group_norm::GroupNormAct::None, NormAct::Gelu => group_norm::GroupNormAct::Gelu, NormAct::Silu => group_norm::GroupNormAct::Silu } }
+    fn film_buf<'a>(prepared: &'a Option<(Dense<'a>, usize, usize)>, view: &Option<View<'_>>) -> Option<group_norm::FilmBuf<'a>> { prepared.as_ref().zip(view.as_ref()).map(|((d, offset, row_stride), v)| group_norm::FilmBuf { buf: d.raw(), dtype: kdt(v.storage.dtype()), offset: *offset, row_stride: *row_stride }) }
 }
 
 impl GpuBackend {
-    fn check_norm_bwd_views(
-        &self,
-        x: &View<'_>,
-        grad: &View<'_>,
-        weight: Option<&View<'_>>,
-        stats: &[&View<'_>],
-        op: &'static str,
-        stats_msg: &str,
-    ) -> Result<(usize, usize, CoreDType)> {
-        let (outer, d, dtype) = self.check_norm_views(x, &[weight], op)?;
-        self.check_matching_grad(x, grad, dtype, op)?;
-        for s in stats {
-            self.check_f32_stats(s, outer, op, stats_msg)?;
-        }
-        Ok((outer, d, dtype))
+    norm_backend_fns! {
+        fn check_norm_bwd_views(&self, x: &View<'_>, grad: &View<'_>, weight: Option<&View<'_>>, stats: &[&View<'_>], op: &'static str, stats_msg: &str) -> Result<(usize, usize, CoreDType)> { let (outer, d, dtype) = self.check_norm_views(x, &[weight], op)?; self.check_matching_grad(x, grad, dtype, op)?; for s in stats { self.check_f32_stats(s, outer, op, stats_msg)?; } Ok((outer, d, dtype)) }
+        fn bn_alloc_triple(&self, x: &View<'_>, c: usize, f: impl FnOnce(&wgpu::Buffer, &wgpu::Buffer, &wgpu::Buffer) -> Result<()>) -> Result<(Storage, Storage, Storage)> { let (len, dtype) = (x.layout.numel(), x.storage.dtype()); let (a, b, e) = (self.alloc(dtype, len)?, self.alloc(CoreDType::F32, c)?, self.alloc(CoreDType::F32, c)?); f(a.raw(), b.raw(), e.raw())?; Ok((self.wrap(dtype, len, a), self.wrap(CoreDType::F32, c, b), self.wrap(CoreDType::F32, c, e))) }
+        pub(super) fn run_softmax_backward(&self, y: View<'_>, grad: View<'_>, dim: usize, log: bool) -> Result<Storage> { const OP: &str = "softmax_backward"; let dtype = self.check_float(&y, OP)?; check_dtype_eq(OP, dtype, grad.storage.dtype())?; check_same_shape(OP, y.shape(), grad.shape())?; check_dim_in_range(OP, dim, y.shape().rank())?; self.check_fits(&y, OP)?; self.check_fits(&grad, OP)?; let _p = profile::scope(|| format!("softmax_bwd {:?} dim {dim}", y.shape().dims())); self.alloc_wrap_nonempty(dtype, y.layout.numel(), |out| { let (yd, gd) = (self.dense(&y)?, self.dense(&grad)?); softmax_bwd::softmax_backward_dim(&self.ctx, yd.raw(), gd.raw(), out, split3(y.shape().dims(), dim), log, kdt(dtype)).core() }) }
+        pub(super) fn run_reduce_var(&self, x: View<'_>, dim: usize, unbiased: bool) -> Result<Storage> { const OP: &str = "reduce_var"; require_f32(&x, OP)?; self.check_fits(&x, OP)?; check_dim_in_range(OP, dim, x.shape().rank())?; let dims = split3(x.shape().dims(), dim); let _p = profile::scope(|| format!("reduce_var {:?} dim {dim}", x.shape().dims())); self.alloc_wrap_nonempty(CoreDType::F32, dims.0 * dims.2, |out| reduce::reduce_var(&self.ctx, self.dense(&x)?.raw(), out, dims, unbiased).core()) }
     }
 
     fn check_group_norm_views(
@@ -360,42 +334,6 @@ impl GpuBackend {
         Ok(self.wrap_outs(outs))
     }
 
-    pub(super) fn run_softmax_backward(
-        &self,
-        y: View<'_>,
-        grad: View<'_>,
-        dim: usize,
-        log: bool,
-    ) -> Result<Storage> {
-        const OP: &str = "softmax_backward";
-        let dtype = self.check_float(&y, OP)?;
-        check_dtype_eq(OP, dtype, grad.storage.dtype())?;
-        check_same_shape(OP, y.shape(), grad.shape())?;
-        check_dim_in_range(OP, dim, y.shape().rank())?;
-        self.check_fits(&y, OP)?;
-        self.check_fits(&grad, OP)?;
-        let _p = profile::scope(|| format!("softmax_bwd {:?} dim {dim}", y.shape().dims()));
-        self.alloc_wrap_nonempty(dtype, y.layout.numel(), |out| {
-            let (yd, gd) = (self.dense(&y)?, self.dense(&grad)?);
-            let dims = split3(y.shape().dims(), dim);
-            softmax_bwd::softmax_backward_dim(&self.ctx, yd.raw(), gd.raw(), out, dims, log, kdt(dtype))
-                .core()
-        })
-    }
-
-    pub(super) fn run_reduce_var(&self, x: View<'_>, dim: usize, unbiased: bool) -> Result<Storage> {
-        const OP: &str = "reduce_var";
-        require_f32(&x, OP)?;
-        self.check_fits(&x, OP)?;
-        check_dim_in_range(OP, dim, x.shape().rank())?;
-        let dims = split3(x.shape().dims(), dim);
-        let _p = profile::scope(|| format!("reduce_var {:?} dim {dim}", x.shape().dims()));
-        self.alloc_wrap_nonempty(CoreDType::F32, dims.0 * dims.2, |out| {
-            let xd = self.dense(&x)?;
-            reduce::reduce_var(&self.ctx, xd.raw(), out, dims, unbiased).core()
-        })
-    }
-
     fn bn_view<'a>(&self, v: &'a View<'a>, d: &norm::BnDesc) -> Result<(Dense<'a>, usize, usize)> {
         if let Some(ci) = conv_input(v) {
             let span =
@@ -410,19 +348,6 @@ impl GpuBackend {
             }
         }
         Ok((self.dense(v)?, 0, d.c * d.hw))
-    }
-
-    fn bn_alloc_triple(
-        &self,
-        x: &View<'_>,
-        c: usize,
-        f: impl FnOnce(&wgpu::Buffer, &wgpu::Buffer, &wgpu::Buffer) -> Result<()>,
-    ) -> Result<(Storage, Storage, Storage)> {
-        let (len, dtype) = (x.layout.numel(), x.storage.dtype());
-        let (a, b, e) =
-            (self.alloc(dtype, len)?, self.alloc(CoreDType::F32, c)?, self.alloc(CoreDType::F32, c)?);
-        f(a.raw(), b.raw(), e.raw())?;
-        Ok((self.wrap(dtype, len, a), self.wrap(CoreDType::F32, c, b), self.wrap(CoreDType::F32, c, e)))
     }
 
     pub(super) fn run_batch_norm_act(

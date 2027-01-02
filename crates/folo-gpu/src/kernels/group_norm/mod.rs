@@ -33,8 +33,8 @@ mod split_shader;
 
 use super::layer_norm::{check_eps, check_param_buf};
 use super::{
-    check_storage_buf, check_storage_slots, check_strided_param_buf, check_u32_span, prod, push_uz,
-    spec_opt_flags, split_k_plan, split_sum, strided, use_subgroups,
+    check_storage_buf, check_storage_slots, check_strided_param_buf, check_u32_span, kernel_defs, prod,
+    push_uz, spec_opt_flags, split_k_plan, split_sum, strided, use_subgroups,
 };
 use crate::DType;
 use crate::context::GpuContext;
@@ -80,52 +80,25 @@ pub struct FilmBuf<'a> {
 
 use Access::{Read as R, ReadWrite as RW};
 
-static GN_FWD: KernelDef =
-    KernelDef::generated("gn_fwd", &[R, R, R, RW, RW], |s| shader::gen_gn_fwd(s, false));
-static GN_FILM_FWD: KernelDef =
-    KernelDef::generated("gn_film_fwd", &[R, R, R, R, R, RW, RW], |s| shader::gen_gn_fwd(s, true));
-static GN_BWD_DX: KernelDef =
-    KernelDef::generated("gn_bwd_dx", &[R, R, R, R, RW], |s| shader::gen_gn_bwd_dx(s, false, false));
-static GN_ACT_BWD_DX: KernelDef =
-    KernelDef::generated("gn_act_bwd_dx", &[R, R, R, R, R, RW], |s| shader::gen_gn_bwd_dx(s, true, false));
-static GN_FILM_BWD_DX: KernelDef = KernelDef::generated("gn_film_bwd_dx", &[R, R, R, R, R, R, R, RW], |s| {
-    shader::gen_gn_bwd_dx(s, true, true)
-});
-static GN_BWD_DWB: KernelDef =
-    KernelDef::generated("gn_bwd_dwb", &[R, R, R, RW, RW], |s| shader::gen_gn_bwd_dwb(s, true, false));
-static GN_BWD_PARAM: KernelDef =
-    KernelDef::generated("gn_bwd_param", &[R, R, R, RW], |s| shader::gen_gn_bwd_dwb(s, false, false));
-static GN_ACT_BWD_DWB: KernelDef = KernelDef::generated("gn_act_bwd_dwb", &[R, R, R, R, R, RW, RW], |s| {
-    shader::gen_gn_bwd_dwb(s, true, true)
-});
-static GN_ACT_BWD_PARAM: KernelDef = KernelDef::generated("gn_act_bwd_param", &[R, R, R, R, R, RW], |s| {
-    shader::gen_gn_bwd_dwb(s, false, true)
-});
-static GN_FILM_BWD_NC: KernelDef =
-    KernelDef::generated("gn_film_bwd_nc", &[R, R, R, R, R, R, R, RW], shader::gen_gn_film_bwd_nc);
-static GN_FILM_BWD_REDUCE_C: KernelDef =
-    KernelDef::generated("gn_film_bwd_reduce_c", &[R, RW, RW], shader::gen_gn_film_bwd_reduce_c);
-static GN_FILM_BWD_REDUCE_NC: KernelDef =
-    KernelDef::generated("gn_film_bwd_reduce_nc", &[R, RW, RW], shader::gen_gn_film_bwd_reduce_nc);
+kernel_defs! {
+    MAIN_DEFS = {
+        GN_FWD: "gn_fwd", [R, R, R, RW, RW], |s| shader::gen_gn_fwd(s, false);
+        GN_FILM_FWD: "gn_film_fwd", [R, R, R, R, R, RW, RW], |s| shader::gen_gn_fwd(s, true);
+        GN_BWD_DX: "gn_bwd_dx", [R, R, R, R, RW], |s| shader::gen_gn_bwd_dx(s, false, false);
+        GN_ACT_BWD_DX: "gn_act_bwd_dx", [R, R, R, R, R, RW], |s| shader::gen_gn_bwd_dx(s, true, false);
+        GN_FILM_BWD_DX: "gn_film_bwd_dx", [R, R, R, R, R, R, R, RW], |s| shader::gen_gn_bwd_dx(s, true, true);
+        GN_BWD_DWB: "gn_bwd_dwb", [R, R, R, RW, RW], |s| shader::gen_gn_bwd_dwb(s, true, false);
+        GN_BWD_PARAM: "gn_bwd_param", [R, R, R, RW], |s| shader::gen_gn_bwd_dwb(s, false, false);
+        GN_ACT_BWD_DWB: "gn_act_bwd_dwb", [R, R, R, R, R, RW, RW], |s| shader::gen_gn_bwd_dwb(s, true, true);
+        GN_ACT_BWD_PARAM: "gn_act_bwd_param", [R, R, R, R, R, RW], |s| shader::gen_gn_bwd_dwb(s, false, true);
+        GN_FILM_BWD_NC: "gn_film_bwd_nc", [R, R, R, R, R, R, R, RW], shader::gen_gn_film_bwd_nc;
+        GN_FILM_BWD_REDUCE_C: "gn_film_bwd_reduce_c", [R, RW, RW], shader::gen_gn_film_bwd_reduce_c;
+        GN_FILM_BWD_REDUCE_NC: "gn_film_bwd_reduce_nc", [R, RW, RW], shader::gen_gn_film_bwd_reduce_nc;
+    }
+}
 
 /// This module's kernels, for the precompile registry (`kernels::find_def`).
-pub(super) static DEFS: &[super::KernelGroup] = &[
-    &[
-        &GN_FWD,
-        &GN_FILM_FWD,
-        &GN_BWD_DX,
-        &GN_ACT_BWD_DX,
-        &GN_FILM_BWD_DX,
-        &GN_BWD_DWB,
-        &GN_BWD_PARAM,
-        &GN_ACT_BWD_DWB,
-        &GN_ACT_BWD_PARAM,
-        &GN_FILM_BWD_NC,
-        &GN_FILM_BWD_REDUCE_C,
-        &GN_FILM_BWD_REDUCE_NC,
-    ],
-    &split::SPLIT_DEFS,
-];
+pub(super) static DEFS: &[super::KernelGroup] = &[MAIN_DEFS, split::SPLIT_DEFS];
 
 /// Optional channel weights, bias and sample-dependent FiLM transforms.
 #[derive(Clone, Copy)]
@@ -715,7 +688,7 @@ mod tests {
     }
 
     #[test]
-    fn group_norm_portable_emits_no_subgroup_tokens() {
+    fn group_norm_portable_and_dx12_fxc_branchless_helpers() {
         let affine = Spec::new().u32("ACT", 1).flags(&["HAS_W", "HAS_B", "VEC4"], true);
         let film = Spec::new()
             .u32("ACT", 2)
@@ -745,30 +718,12 @@ mod tests {
             (&GN_FILM_BWD_REDUCE_NC, Spec::new().u32("MODE", 3)),
         ] {
             let wgsl = crate::pipeline::portable_wgsl(def, spec);
-            if matches!(def.name, "gn_fwd" | "gn_film_fwd") {
-                assert!(
-                    wgsl.contains("workgroupUniformLoad"),
-                    "{} portable must return uniform reduction via workgroupUniformLoad",
-                    def.name
-                );
-            }
+            assert!(!matches!(def.name, "gn_fwd" | "gn_film_fwd") || wgsl.contains("workgroupUniformLoad"));
         }
-    }
-
-    #[test]
-    fn gn_fwd_scale_helpers_are_branchless_single_return_for_dx12_fxc() {
         for def in [&GN_FWD, &GN_FILM_FWD] {
             let has_film = def.name == "gn_film_fwd";
-            for (cache, vec4, sg) in [
-                (true, true, false),
-                (true, true, true),
-                (true, false, false),
-                (true, false, true),
-                (false, true, false),
-                (false, true, true),
-                (false, false, false),
-                (false, false, true),
-            ] {
+            for mask in 0..8 {
+                let (cache, vec4, sg) = (mask & 4 != 0, mask & 2 != 0, mask & 1 != 0);
                 let spec = spec_opt_flags(
                     Spec::new()
                         .u32("ACT", 2)
@@ -779,19 +734,11 @@ mod tests {
                     &[("HAS_FS", has_film), ("HAS_FB", has_film)],
                 );
                 let wgsl = crate::pipeline::render(def, &spec);
-                assert!(wgsl.contains("workgroupUniformLoad"), "{} must keep workgroupUniformLoad", def.name);
+                assert!(wgsl.contains("workgroupUniformLoad"));
                 for fn_hdr in ["fn gn_need_scale(", "fn gn_scale_params("] {
-                    let start = wgsl
-                        .find(fn_hdr)
-                        .unwrap_or_else(|| panic!("{} missing {fn_hdr} ({})", def.name, spec.describe()));
+                    let start = wgsl.find(fn_hdr).unwrap();
                     let body = &wgsl[start..start + wgsl[start..].find("\n}\n").unwrap()];
-                    assert_eq!(
-                        body.matches("return ").count(),
-                        1,
-                        "{} {fn_hdr} must stay single-return",
-                        def.name
-                    );
-                    assert!(!body.contains("if ("), "{} {fn_hdr} must stay branchless", def.name);
+                    assert!(body.matches("return ").count() == 1 && !body.contains("if ("));
                 }
             }
         }

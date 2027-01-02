@@ -13,23 +13,22 @@
 mod common;
 
 use folo_core::rng::Rng;
-use folo_gpu::kernels::conv::{self, Conv2dDesc};
+use folo_gpu::kernels::conv;
 use folo_gpu::kernels::layout;
 use folo_gpu::kernels::norm::{self, BnAct, BnDesc, BnRunning, BnView};
 use folo_gpu::kernels::pool_grad::{self, Pool2d};
-use folo_gpu::kernels::pooling::Window2d;
 use folo_gpu::{DType, GpuBuffer, GpuContext, GpuTensor, UnaryOp};
 
 struct Bench {
     ctx: GpuContext,
-    only: Vec<String>,
+    only: Option<String>,
     /// Bytes one storage binding holds.
     limit: usize,
 }
 
 impl Bench {
     fn selected(&self, name: &str) -> bool {
-        self.only.is_empty() || self.only.iter().any(|o| name.contains(o.as_str()))
+        common::matches_csv(self.only.as_deref().unwrap_or(""), name, false)
     }
 
     /// Whether to set up the `kinds` of case `label`: one of them is selected and its largest operand of `bytes`
@@ -148,31 +147,15 @@ fn batch_norm(b: &Bench, dt: DType, tag: &str, n: usize, size: usize, x: &GpuTen
 
 fn depthwise(b: &Bench, dt: DType, tag: &str, n: usize, size: usize, x: &GpuTensor, g: &GpuTensor) {
     let ctx = &b.ctx;
-    for (c, div, k, s) in [
-        (64, 4, 3, 1),
-        (128, 8, 3, 1),
-        (128, 8, 5, 1),
-        (128, 8, 7, 1),
-        (256, 16, 3, 1),
-        (256, 16, 5, 1),
-        (256, 16, 7, 1),
-        (512, 32, 3, 1),
-        (512, 32, 5, 1),
-        (512, 32, 7, 1),
-        (128, 8, 3, 2),
-    ] {
+    #[rustfmt::skip]
+    let shapes = [
+        (64, 4, 3, 1), (128, 8, 3, 1), (128, 8, 5, 1), (128, 8, 7, 1),
+        (256, 16, 3, 1), (256, 16, 5, 1), (256, 16, 7, 1),
+        (512, 32, 3, 1), (512, 32, 5, 1), (512, 32, 7, 1), (128, 8, 3, 2),
+    ];
+    for (c, div, k, s) in shapes {
         let (h, w) = (size / div, size / div);
-        let d = Conv2dDesc {
-            n,
-            c_in: c,
-            h,
-            w,
-            c_out: c,
-            groups: c,
-            win: Window2d::square(k, s, k / 2),
-            act: UnaryOp::Identity,
-            dtype: dt,
-        };
+        let d = common::conv_desc((n, c, h, w, c, c), (k, s, k / 2), UnaryOp::Identity, dt);
         let ((oh, ow), es) = (d.output().unwrap(), dt.size());
         let bytes = (n * c * (h * w + oh * ow) * es) as f64;
         let label = format!("{tag}k{k}s{s} [{n},{c},{h},{w}]");
@@ -242,21 +225,17 @@ fn upsample_and_pool(b: &Bench, dt: DType, tag: &str, n: usize, size: usize, x: 
 fn main() {
     let Some(ctx) = common::init_ctx("bn_dw_pool_train") else { return };
     let (n, size) = (common::env_usize("FOLO_BENCH_BATCH", 24), common::env_usize("FOLO_BENCH_SIZE", 640));
-    let list = |name: &str, default: &str| -> Vec<String> {
-        let v = std::env::var(name).unwrap_or_else(|_| default.into());
-        v.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect()
-    };
-    let dtypes = list("FOLO_BENCH_DTYPE", "f16,f32");
+    let dtypes = std::env::var("FOLO_BENCH_DTYPE").ok();
     let caps = ctx.caps();
     let limit = caps.max_storage_buffer_binding_size.min(caps.max_buffer_size) as usize;
-    let b = Bench { ctx: ctx.clone(), only: list("FOLO_BENCH_ONLY", ""), limit };
+    let b = Bench { ctx: ctx.clone(), only: std::env::var("FOLO_BENCH_ONLY").ok(), limit };
     println!("batch {n}, {size}x{size}");
     println!("{:<44} {:>9} {:>9} {:>5} {:>9}", "case", "ms", "eff GB/s", "disp", "tmp KiB");
     for &dt in common::dtypes(&ctx).iter().rev() {
-        if !dtypes.iter().any(|d| d.eq_ignore_ascii_case(&format!("{dt:?}"))) {
+        let tag = if dt == DType::F16 { "f16 " } else { "f32 " };
+        if !common::matches_csv(dtypes.as_deref().unwrap_or(""), tag.trim(), false) {
             continue;
         }
-        let tag = if dt == DType::F16 { "f16 " } else { "f32 " };
         // One pair of inputs serves every case that fits in a binding. f32 leaves out the P1 64-channel case.
         let elems = n * 32 * (size / 2) * (size / 2) * if dt == DType::F16 { 2 } else { 1 };
         let elems = elems.min(limit / dt.size());

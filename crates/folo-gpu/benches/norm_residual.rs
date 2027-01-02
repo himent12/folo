@@ -115,30 +115,26 @@ fn main() {
 
     println!("\n=== 2. Fused Mixed-Precision Affine Residual + LayerNorm (`norm_res_fwd` AIFI / ViT) ===");
     print_hdr("shape (AIFI / ViT)");
-    let affine_cases: &[(&str, usize, usize, usize, usize)] = &[
-        ("AIFI 640p P5 [1,400,256]", 1, 400, 256, 96),
+    for &(label, b, s, d, repeats) in &[
+        ("AIFI 640p P5 [1,400,256]", 1usize, 400usize, 256usize, 96usize),
         ("ViT-T 640p [1,1600,192]", 1, 1600, 192, 64),
         ("DINOv2-S 640p [1,1600,384]", 1, 1600, 384, 48),
-    ];
-    for &(label, b, s, d, repeats) in affine_cases {
-        let x32 = common::dev_randn(dev, &[b, s, d], 0.0, 1.0, DType::F32, &mut rng);
-        let d32 = common::dev_randn(dev, &[b, s, d], 0.0, 1.0, DType::F32, &mut rng);
-        let db32 = common::dev_randn(dev, &[d], 0.0, 0.2, DType::F32, &mut rng);
-        let g32 = common::dev_randn(dev, &[d], 0.1, 0.1, DType::F32, &mut rng);
-        let w32 = common::dev_randn(dev, &[d], 1.0, 0.1, DType::F32, &mut rng);
-        let b32 = common::dev_randn(dev, &[d], 0.0, 0.1, DType::F32, &mut rng);
+    ] {
+        let [x32, d32] = [0, 1].map(|_| common::dev_randn(dev, &[b, s, d], 0.0, 1.0, DType::F32, &mut rng));
+        let [db32, g32, w32, b32] = [(0.0, 0.2), (0.1, 0.1), (1.0, 0.1), (0.0, 0.1)]
+            .map(|(m, sd)| common::dev_randn(dev, &[d], m, sd, DType::F32, &mut rng));
         let g3d = g32.reshape([1, 1, d]).unwrap();
         for &dt in dtypes {
             let [di, dbi, wi, bi] = [&d32, &db32, &w32, &b32].map(|t| t.to_dtype(dt).unwrap());
-            let mode = if dt == DType::F16 { "F32/F16" } else { "F32" };
             compare_pair(
                 &ctx,
                 label,
-                mode,
+                if dt == DType::F16 { "F32/F16" } else { "F32" },
                 repeats,
                 || {
-                    let df = di.add(&dbi).unwrap().to_dtype(DType::F32).unwrap();
-                    let x1 = x32.add(&df.mul(&g3d).unwrap()).unwrap();
+                    let x1 = x32
+                        .add(&di.add(&dbi).unwrap().to_dtype(DType::F32).unwrap().mul(&g3d).unwrap())
+                        .unwrap();
                     common::to_dt(x1.layer_norm(Some(&w32), Some(&b32), 1e-6).unwrap(), dt)
                 },
                 || {
@@ -168,12 +164,14 @@ fn main() {
         ("Token DiT-S B=16 [16,256,384]", 16, 256, 384, 64),
         ("Token ViT-S [1,1600,384] +bias", 1, 1600, 384, 64),
     ] {
-        let x0 = common::dev_randn(dev, &[b, s, d], 0.0, 1.0, DType::F32, &mut rng);
-        let d0 = common::dev_randn(dev, &[b, s, d], 0.0, 1.0, DType::F32, &mut rng);
-        let db0 = common::dev_randn(dev, &[d], 0.0, 0.2, DType::F32, &mut rng);
-        let g0 = common::dev_randn(dev, &[b, d], 0.1, 0.2, DType::F32, &mut rng);
+        let srcs = [
+            common::dev_randn(dev, &[b, s, d], 0.0, 1.0, DType::F32, &mut rng),
+            common::dev_randn(dev, &[b, s, d], 0.0, 1.0, DType::F32, &mut rng),
+            common::dev_randn(dev, &[d], 0.0, 0.2, DType::F32, &mut rng),
+            common::dev_randn(dev, &[b, d], 0.1, 0.2, DType::F32, &mut rng),
+        ];
         for &dt in dtypes {
-            let [x, dl, db, g] = [&x0, &d0, &db0, &g0].map(|t| t.to_dtype(dt).unwrap());
+            let [x, dl, db, g] = srcs.each_ref().map(|t| t.to_dtype(dt).unwrap());
             let g3 = g.reshape([b, 1, d]).unwrap();
             compare_pair(
                 &ctx,
@@ -190,24 +188,24 @@ fn main() {
         ("NCHW AreaAttn P5 [1,256,20,20]", 1, 256, 20, 20, 128),
         ("NCHW AreaAttn P4 B=8 [8,128,40,40]", 8, 128, 40, 40, 32),
     ] {
-        let x0 = common::dev_randn(dev, &[b, c, h, w], 0.0, 1.0, DType::F32, &mut rng);
-        let d0 = common::dev_randn(dev, &[b, c, h, w], 0.0, 1.0, DType::F32, &mut rng);
+        let [x0, d0] = [0, 1].map(|_| common::dev_randn(dev, &[b, c, h, w], 0.0, 1.0, DType::F32, &mut rng));
         let g32 = common::dev_randn(dev, &[c], 0.1, 0.2, DType::F32, &mut rng);
         let g4 = g32.reshape([1, c, 1, 1]).unwrap();
         for &dt in dtypes {
-            let (x, dl) = (x0.to_dtype(dt).unwrap(), d0.to_dtype(dt).unwrap());
+            let [x, dl] = [&x0, &d0].map(|t| t.to_dtype(dt).unwrap());
             compare_pair(
                 &ctx,
                 label,
                 common::dt_label(dt),
                 repeats,
                 || {
-                    let y = x
-                        .to_dtype(DType::F32)
-                        .unwrap()
-                        .add(&dl.to_dtype(DType::F32).unwrap().mul(&g4).unwrap())
-                        .unwrap();
-                    common::to_dt(y, dt)
+                    common::to_dt(
+                        x.to_dtype(DType::F32)
+                            .unwrap()
+                            .add(&dl.to_dtype(DType::F32).unwrap().mul(&g4).unwrap())
+                            .unwrap(),
+                        dt,
+                    )
                 },
                 || try_gated_residual_add_nchw(&x, &dl, None, Some(&g32), dt).unwrap().unwrap(),
             );

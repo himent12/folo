@@ -11,43 +11,26 @@ pub(crate) const GENERATION: usize = 4096;
 #[derive(Default, Clone, Copy)]
 pub(crate) struct Fx(u64);
 
+/// Generates concise bind-cache and hasher methods while preserving doc comments.
+macro_rules! binds_fns {
+    ($( $(#[$m:meta])* $vis:vis fn $name:ident ($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } )*) => {
+        $( $(#[$m])* $vis fn $name ($($args)*) $(-> $ret)? { $($body)* } )*
+    };
+}
+
 impl Fx {
-    fn add(&mut self, word: u64) {
-        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
+    binds_fns! { fn add(&mut self, word: u64) { self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95); } }
 }
 
 impl Hasher for Fx {
-    fn write(&mut self, bytes: &[u8]) {
-        let (words, rest) = bytes.as_chunks::<8>();
-        for w in words {
-            self.add(u64::from_le_bytes(*w));
-        }
-        if !rest.is_empty() {
-            let mut w = [0; 8];
-            w[..rest.len()].copy_from_slice(rest);
-            self.add(u64::from_le_bytes(w));
-        }
-    }
-
-    fn write_u8(&mut self, n: u8) {
-        self.add(n as u64);
-    }
-    fn write_i32(&mut self, n: i32) {
-        self.add(n as u32 as u64);
-    }
-    fn write_u32(&mut self, n: u32) {
-        self.add(n as u64);
-    }
-    fn write_u64(&mut self, n: u64) {
-        self.add(n);
-    }
-    fn write_usize(&mut self, n: usize) {
-        self.add(n as u64);
-    }
-
-    fn finish(&self) -> u64 {
-        self.0.rotate_left(26)
+    binds_fns! {
+        fn write(&mut self, bytes: &[u8]) { let (words, rest) = bytes.as_chunks::<8>(); for w in words { self.add(u64::from_le_bytes(*w)); } if !rest.is_empty() { let mut w = [0; 8]; w[..rest.len()].copy_from_slice(rest); self.add(u64::from_le_bytes(w)); } }
+        fn write_u8(&mut self, n: u8) { self.add(n as u64); }
+        fn write_i32(&mut self, n: i32) { self.add(n as u32 as u64); }
+        fn write_u32(&mut self, n: u32) { self.add(n as u64); }
+        fn write_u64(&mut self, n: u64) { self.add(n); }
+        fn write_usize(&mut self, n: usize) { self.add(n as u64); }
+        fn finish(&self) -> u64 { self.0.rotate_left(26) }
     }
 }
 
@@ -55,11 +38,11 @@ pub(crate) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
 pub(crate) type FxMap<V> = FxHashMap<u64, V>;
 pub(crate) type FxSet = HashSet<u64, BuildHasherDefault<Fx>>;
 
-/// Stable identity hash of a handle or key.
-pub(crate) fn id_of(h: &impl Hash) -> u64 {
-    let mut s = Fx::default();
-    h.hash(&mut s);
-    s.finish()
+binds_fns! {
+    /// Stable identity hash of a handle or key.
+    pub(crate) fn id_of(h: &impl Hash) -> u64 { let mut s = Fx::default(); h.hash(&mut s); s.finish() }
+    fn key(layout: &wgpu::BindGroupLayout, uniform: &wgpu::Buffer, buffers: &[&wgpu::Buffer]) -> u64 { let mut s = Fx::default(); layout.hash(&mut s); uniform.hash(&mut s); buffers.hash(&mut s); s.finish() }
+    pub(super) fn create(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, uniform: &wgpu::Buffer, buffers: &[&wgpu::Buffer]) -> wgpu::BindGroup { create_with(device, layout, uniform, buffers.len(), |i| buffers[i].as_entire_binding()) }
 }
 
 struct Entry {
@@ -71,16 +54,8 @@ struct Entry {
 }
 
 impl Entry {
-    fn matches(
-        &self,
-        layout: &wgpu::BindGroupLayout,
-        uniform: &wgpu::Buffer,
-        buffers: &[&wgpu::Buffer],
-    ) -> bool {
-        self.layout == *layout
-            && self.uniform == *uniform
-            && self.buffers.len() == buffers.len()
-            && self.buffers.iter().zip(buffers).all(|(a, b)| a == *b)
+    binds_fns! {
+        fn matches(&self, layout: &wgpu::BindGroupLayout, uniform: &wgpu::Buffer, buffers: &[&wgpu::Buffer]) -> bool { self.layout == *layout && self.uniform == *uniform && self.buffers.len() == buffers.len() && self.buffers.iter().zip(buffers).all(|(a, b)| a == *b) }
     }
 }
 
@@ -164,91 +139,16 @@ impl BindCache {
         f(&slot.get().bind)
     }
 
-    #[cfg(test)]
-    pub(crate) fn get(
-        &mut self,
-        device: &wgpu::Device,
-        layout: &wgpu::BindGroupLayout,
-        uniform: &wgpu::Buffer,
-        buffers: &[&wgpu::Buffer],
-        cacheable: impl FnOnce(&[&wgpu::Buffer], &[u64]) -> bool,
-        created: &mut bool,
-    ) {
-        self.with_get(device, layout, uniform, buffers, cacheable, created, |_| ());
+    binds_fns! {
+        #[cfg(test)] pub(crate) fn get(&mut self, device: &wgpu::Device, layout: &wgpu::BindGroupLayout, uniform: &wgpu::Buffer, buffers: &[&wgpu::Buffer], cacheable: impl FnOnce(&[&wgpu::Buffer], &[u64]) -> bool, created: &mut bool) { self.with_get(device, layout, uniform, buffers, cacheable, created, |_| ()); }
+        fn roll(&mut self) { if self.cur.len() < GENERATION { return; } for (k, e) in std::mem::replace(&mut self.old, std::mem::take(&mut self.cur)) { self.unindex(k, &e.ids); } }
+        fn unindex(&mut self, key: u64, ids: &[u64]) { for id in ids { if let Some(keys) = self.users.get_mut(id) { keys.remove(&key); if keys.is_empty() { self.users.remove(id); } } } }
+        pub(crate) fn retire(&mut self, ids: &FxSet) { for id in ids { let Some(keys) = self.users.remove(id) else { continue }; for k in keys { if let Some(e) = self.cur.remove(&k).or_else(|| self.old.remove(&k)) { self.unindex(k, &e.ids); } } } }
+        pub(crate) fn clear(&mut self) { self.cur.clear(); self.old.clear(); self.users.clear(); self.seen.clear(); }
+        pub(crate) fn len(&self) -> usize { self.cur.len() + self.old.len() }
+        #[cfg(test)] pub(crate) fn index_size(&self) -> (usize, usize) { (self.users.len(), self.users.values().map(HashSet::len).sum()) }
+        #[cfg(test)] pub(crate) fn holds(&self, layout: &wgpu::BindGroupLayout, uniform: &wgpu::Buffer, buffers: &[&wgpu::Buffer]) -> Option<bool> { let key = key(layout, uniform, buffers); let found = |m: &FxMap<Entry>| m.get(&key).is_some_and(|e| e.matches(layout, uniform, buffers)); if found(&self.cur) { Some(true) } else if found(&self.old) { Some(false) } else { None } }
     }
-
-    fn roll(&mut self) {
-        if self.cur.len() < GENERATION {
-            return;
-        }
-        for (k, e) in std::mem::replace(&mut self.old, std::mem::take(&mut self.cur)) {
-            self.unindex(k, &e.ids);
-        }
-    }
-
-    fn unindex(&mut self, key: u64, ids: &[u64]) {
-        for id in ids {
-            if let Some(keys) = self.users.get_mut(id) {
-                keys.remove(&key);
-                if keys.is_empty() {
-                    self.users.remove(id);
-                }
-            }
-        }
-    }
-
-    pub(crate) fn retire(&mut self, ids: &FxSet) {
-        for id in ids {
-            let Some(keys) = self.users.remove(id) else { continue };
-            for k in keys {
-                if let Some(e) = self.cur.remove(&k).or_else(|| self.old.remove(&k)) {
-                    self.unindex(k, &e.ids);
-                }
-            }
-        }
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.cur.clear();
-        self.old.clear();
-        self.users.clear();
-        self.seen.clear();
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.cur.len() + self.old.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn index_size(&self) -> (usize, usize) {
-        (self.users.len(), self.users.values().map(HashSet::len).sum())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn holds(
-        &self,
-        layout: &wgpu::BindGroupLayout,
-        uniform: &wgpu::Buffer,
-        buffers: &[&wgpu::Buffer],
-    ) -> Option<bool> {
-        let key = key(layout, uniform, buffers);
-        let found = |m: &FxMap<Entry>| m.get(&key).is_some_and(|e| e.matches(layout, uniform, buffers));
-        if found(&self.cur) {
-            Some(true)
-        } else if found(&self.old) {
-            Some(false)
-        } else {
-            None
-        }
-    }
-}
-
-fn key(layout: &wgpu::BindGroupLayout, uniform: &wgpu::Buffer, buffers: &[&wgpu::Buffer]) -> u64 {
-    let mut s = Fx::default();
-    layout.hash(&mut s);
-    uniform.hash(&mut s);
-    buffers.hash(&mut s);
-    s.finish()
 }
 
 const INLINE_ENTRIES: usize = 24;
@@ -287,13 +187,4 @@ pub(super) fn create_with<'a>(
     entries.push(uniform_entry());
     entries.extend((0..count).map(|i| wgpu::BindGroupEntry { binding: i as u32 + 1, resource: entry(i) }));
     device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &entries })
-}
-
-pub(super) fn create(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    uniform: &wgpu::Buffer,
-    buffers: &[&wgpu::Buffer],
-) -> wgpu::BindGroup {
-    create_with(device, layout, uniform, buffers.len(), |i| buffers[i].as_entire_binding())
 }

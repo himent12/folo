@@ -34,37 +34,19 @@ impl Drop for DeviceUse<'_> {
     }
 }
 
-/// [`GpuContext::device_use`] for code that must not hold a context (the submission threads).
-pub(super) fn device_use<'a>(device: &'a wgpu::Device, lost: &'a Mutex<DeviceLoss>) -> Result<DeviceUse<'a>> {
-    let mut loss = lock_unpoison(lost);
-    if let Some(why) = &loss.reason {
-        return Err(GpuError::DeviceLost(why.clone()));
-    }
-    loss.active += 1;
-    Ok(DeviceUse { device, lost })
+/// Generates concise wait, poll, and error-draining helpers while preserving doc comments.
+macro_rules! wait_fns {
+    ($($tt:tt)*) => { $($tt)* };
 }
 
-fn finish_destroy(device: &wgpu::Device, lost: &Mutex<DeviceLoss>) {
-    device.destroy();
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        lock_unpoison(lost).drain_pending = true;
-    }
-    #[cfg(target_arch = "wasm32")]
-    let _ = lost;
-}
-
-/// The message of a caught panic, or `fallback` when it carries none.
-pub(super) fn panic_message(panic: Box<dyn std::any::Any + Send>, fallback: &str) -> String {
-    match panic.downcast::<String>() {
-        Ok(msg) => *msg,
-        Err(other) => other.downcast_ref::<&str>().map_or_else(|| fallback.to_string(), |s| s.to_string()),
-    }
-}
-
-/// Whether a loss was recorded (or its lock is poisoned).
-pub(super) fn lost(loss: &Mutex<DeviceLoss>) -> bool {
-    loss.lock().map_or(true, |l| l.reason.is_some())
+wait_fns! {
+    /// [`GpuContext::device_use`] for code that must not hold a context (the submission threads).
+    pub(super) fn device_use<'a>(device: &'a wgpu::Device, lost: &'a Mutex<DeviceLoss>) -> Result<DeviceUse<'a>> { let mut loss = lock_unpoison(lost); if let Some(why) = &loss.reason { return Err(GpuError::DeviceLost(why.clone())); } loss.active += 1; Ok(DeviceUse { device, lost }) }
+    fn finish_destroy(device: &wgpu::Device, lost: &Mutex<DeviceLoss>) { device.destroy(); #[cfg(not(target_arch = "wasm32"))] { lock_unpoison(lost).drain_pending = true; } #[cfg(target_arch = "wasm32")] let _ = lost; }
+    /// The message of a caught panic, or `fallback` when it carries none.
+    pub(super) fn panic_message(panic: Box<dyn std::any::Any + Send>, fallback: &str) -> String { match panic.downcast::<String>() { Ok(msg) => *msg, Err(other) => other.downcast_ref::<&str>().map_or_else(|| fallback.to_string(), |s| s.to_string()) } }
+    /// Whether a loss was recorded (or its lock is poisoned).
+    pub(super) fn lost(loss: &Mutex<DeviceLoss>) -> bool { loss.lock().map_or(true, |l| l.reason.is_some()) }
 }
 
 impl GpuContext {
@@ -104,24 +86,24 @@ impl GpuContext {
         }
     }
 
-    /// Delay teardown while using the queue, running callbacks or borrowing a mapped byte slice.
-    pub(super) fn device_use(&self) -> Result<DeviceUse<'_>> {
-        device_use(&self.inner.device, &self.inner.lost)
-    }
-
-    fn record_wait(&self, spun: bool) {
-        let counter = if spun { &self.inner.stats.spin_waits } else { &self.inner.stats.blocked_waits };
-        counter.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(super) fn wait_idle(&self) -> Result<()> {
-        self.drain_submits();
-        let polled = self.spin().and_then(|done| {
-            self.record_wait(done);
-            if done { Ok(()) } else { self.poll_checked(wgpu::PollType::wait_indefinitely()) }
-        });
-        self.batch().limit = FIRST_DISPATCHES_PER_BATCH;
-        polled
+    wait_fns! {
+        /// Delay teardown while using the queue, running callbacks or borrowing a mapped byte slice.
+        pub(super) fn device_use(&self) -> Result<DeviceUse<'_>> { device_use(&self.inner.device, &self.inner.lost) }
+        fn record_wait(&self, spun: bool) { (if spun { &self.inner.stats.spin_waits } else { &self.inner.stats.blocked_waits }).fetch_add(1, Ordering::Relaxed); }
+        pub(super) fn wait_idle(&self) -> Result<()> { self.drain_submits(); let polled = self.spin().and_then(|done| { self.record_wait(done); if done { Ok(()) } else { self.poll_checked(wgpu::PollType::wait_indefinitely()) } }); self.batch().limit = FIRST_DISPATCHES_PER_BATCH; polled }
+        fn spin(&self) -> Result<bool> { #[cfg(target_arch = "wasm32")] return Ok(false); #[cfg(not(target_arch = "wasm32"))] self.spin_until(&|| false).map(|(done, _)| done) }
+        pub(super) fn poll_checked(&self, how: wgpu::PollType) -> Result<()> { self.poll_status(how).map(|_| ()) }
+        fn poll_status(&self, how: wgpu::PollType) -> Result<wgpu::PollStatus> { let _poll = self.device_use()?; self.poll_driver(how) }
+        pub(crate) fn is_lost(&self) -> bool { lost(&self.inner.lost) }
+        /// Why the device was lost, if it was.
+        pub fn lost_reason(&self) -> Option<String> { lock_unpoison(&self.inner.lost).reason.clone() }
+        pub(super) fn or_lost(&self, e: GpuError) -> GpuError { match self.poll_checked(wgpu::PollType::Poll) { Err(lost @ GpuError::DeviceLost(_)) => lost, _ => e } }
+        #[cfg(test)] pub(crate) fn record_error_for_test(&self, msg: &str) { self.inner.errors.lock().expect("error lock").push(msg.into()); }
+        #[cfg(test)] pub(crate) fn record_oom_for_test(&self, msg: &str) { *lock_unpoison(&self.inner.oom_error) = Some(msg.into()); self.inner.oom.store(true, Ordering::Release); }
+        #[cfg(test)] pub(crate) fn take_oom_for_test(&self) -> Option<String> { self.take_oom_error() }
+        #[cfg(test)] pub(crate) fn take_error_for_test(&self) -> Result<()> { self.take_error() }
+        /// Drains queued wgpu errors under `batch -> errors` lock order.
+        pub(super) fn take_error(&self) -> Result<()> { let _b = self.batch(); self.take_error_locked() }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -175,24 +157,6 @@ impl GpuContext {
         }
     }
 
-    fn spin(&self) -> Result<bool> {
-        #[cfg(target_arch = "wasm32")]
-        return Ok(false);
-        #[cfg(not(target_arch = "wasm32"))]
-        self.spin_until(&|| false).map(|(done, _)| done)
-    }
-
-    pub(super) fn poll_checked(&self, how: wgpu::PollType) -> Result<()> {
-        self.poll_status(how).map(|_| ())
-    }
-
-    fn poll_status(&self, how: wgpu::PollType) -> Result<wgpu::PollStatus> {
-        // An ordinary poll can drive callbacks that request destruction.
-        // Let those callbacks unwind before telling wgpu to destroy the device.
-        let _poll = self.device_use()?;
-        self.poll_driver(how)
-    }
-
     fn poll_driver(&self, how: wgpu::PollType) -> Result<wgpu::PollStatus> {
         let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.inner.device.poll(how)))
         {
@@ -206,22 +170,6 @@ impl GpuContext {
         match self.lost_reason() {
             Some(why) => Err(GpuError::DeviceLost(why)),
             None => res,
-        }
-    }
-
-    pub(crate) fn is_lost(&self) -> bool {
-        lost(&self.inner.lost)
-    }
-
-    /// Why the device was lost, if it was.
-    pub fn lost_reason(&self) -> Option<String> {
-        lock_unpoison(&self.inner.lost).reason.clone()
-    }
-
-    pub(super) fn or_lost(&self, e: GpuError) -> GpuError {
-        match self.poll_checked(wgpu::PollType::Poll) {
-            Err(lost @ GpuError::DeviceLost(_)) => lost,
-            _ => e,
         }
     }
 
@@ -240,27 +188,6 @@ impl GpuContext {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn record_error_for_test(&self, msg: &str) {
-        self.inner.errors.lock().expect("error lock").push(msg.into());
-    }
-
-    #[cfg(test)]
-    pub(crate) fn record_oom_for_test(&self, msg: &str) {
-        *lock_unpoison(&self.inner.oom_error) = Some(msg.into());
-        self.inner.oom.store(true, Ordering::Release);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn take_oom_for_test(&self) -> Option<String> {
-        self.take_oom_error()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn take_error_for_test(&self) -> Result<()> {
-        self.take_error()
-    }
-
     /// Drains any pending uncaptured out-of-memory error without locking `batch`, clearing any
     /// follow-on queued validation errors so a recovery step starts clean.
     pub(super) fn take_oom_error(&self) -> Option<String> {
@@ -277,12 +204,6 @@ impl GpuContext {
             msg.push_str(&format!("\n({follow_on} follow-on wgpu {suffix} cleared)"));
         }
         Some(msg)
-    }
-
-    /// Drains queued wgpu errors under `batch -> errors` lock order.
-    pub(super) fn take_error(&self) -> Result<()> {
-        let _b = self.batch();
-        self.take_error_locked()
     }
 
     pub(super) fn take_error_locked(&self) -> Result<()> {

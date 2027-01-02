@@ -27,98 +27,63 @@ pub struct AdamW {
     step: u64,
 }
 
+/// Defines compact [`AdamW`] helpers and methods while preserving doc comments.
+macro_rules! adamw_fns {
+    ($($tt:tt)*) => { $($tt)* };
+}
+
 impl AdamW {
-    /// An optimizer over `groups` (no parameter in two groups; all `F32`).
-    pub fn new(groups: Vec<ParamGroup>) -> Result<Self> {
-        validate_groups(&groups)?;
-        let state = zero_state(&groups)?;
-        let param_steps = groups.iter().map(|g| vec![0; g.params.len()]).collect();
-        let plan = ParamPlan::from_groups(&groups);
-        Ok(AdamW { groups, state, param_steps, loaded_param_steps: None, plan, step: 0 })
-    }
-
-    /// `(exp_avg, exp_avg_sq)` of a parameter.
-    pub fn moments(&self, group: usize, param: usize) -> Option<(&Tensor, &Tensor)> {
-        self.state.get(group)?.get(param).map(|(m, v)| (m, v))
-    }
-
-    /// Number of updates applied to parameter `(group, param)`.
-    pub fn param_step(&self, group: usize, param: usize) -> Option<u64> {
-        self.param_steps.get(group)?.get(param).copied()
+    adamw_fns! {
+        /// An optimizer over `groups` (no parameter in two groups; all `F32`).
+        pub fn new(groups: Vec<ParamGroup>) -> Result<Self> {
+            validate_groups(&groups)?;
+            let (state, param_steps, plan) = (zero_state(&groups)?, groups.iter().map(|g| vec![0; g.params.len()]).collect(), ParamPlan::from_groups(&groups));
+            Ok(AdamW { groups, state, param_steps, loaded_param_steps: None, plan, step: 0 })
+        }
+        /// `(exp_avg, exp_avg_sq)` of a parameter.
+        pub fn moments(&self, group: usize, param: usize) -> Option<(&Tensor, &Tensor)> { self.state.get(group)?.get(param).map(|(m, v)| (m, v)) }
+        /// Number of updates applied to parameter `(group, param)`.
+        pub fn param_step(&self, group: usize, param: usize) -> Option<u64> { self.param_steps.get(group)?.get(param).copied() }
     }
 }
 
-fn params_for(g: &ParamGroup, step_before: u64) -> AdamWParams {
-    let t = step_before.saturating_add(1).min(i32::MAX as u64) as i32;
-    let (b1, b2) = (g.momentum, g.beta2);
-    AdamWParams {
-        decay: (g.weight_decay != 0.0).then_some((1.0 - g.lr * g.weight_decay) as f32),
-        b1: b1 as f32,
-        one_minus_b1: (1.0 - b1) as f32,
-        b2: b2 as f32,
-        one_minus_b2: (1.0 - b2) as f32,
-        step_size: (g.lr / (1.0 - b1.powi(t))) as f32,
-        bc2_sqrt: (1.0 - b2.powi(t)).sqrt() as f32,
-        eps: g.eps as f32,
-    }
-}
-
-fn to_optim_step(c: AdamWParams) -> OptimStep {
-    OptimStep::AdamW {
-        decay: c.decay,
-        beta1: c.b1,
-        one_minus_beta1: c.one_minus_b1,
-        beta2: c.b2,
-        one_minus_beta2: c.one_minus_b2,
-        step_size: c.step_size,
-        bc2_sqrt: c.bc2_sqrt,
-        eps: c.eps,
-    }
-}
-
-fn zero_state(groups: &[ParamGroup]) -> Result<Vec<Vec<(Tensor, Tensor)>>> {
-    let z = |p: &Tensor| Tensor::zeros_with(p.shape(), DType::F32, p.device());
-    groups.iter().map(|g| g.params.iter().map(|(_, p)| Ok((z(p)?, z(p)?))).collect()).collect()
-}
-
-fn check_step_bounds(map: &BTreeMap<String, u64>, step: u64, prefix: &str, label: &str) -> Result<()> {
-    for (name, &s) in map {
-        if s > step {
-            return Err(Error::Load(format!(
-                "{prefix}: `param_steps[{name}]` ({s}) exceeds {label} ({step})"
-            )));
+adamw_fns! {
+    fn params_for(g: &ParamGroup, step_before: u64) -> AdamWParams {
+        let (t, b1, b2) = (step_before.saturating_add(1).min(i32::MAX as u64) as i32, g.momentum, g.beta2);
+        AdamWParams {
+            decay: (g.weight_decay != 0.0).then_some((1.0 - g.lr * g.weight_decay) as f32),
+            b1: b1 as f32, one_minus_b1: (1.0 - b1) as f32, b2: b2 as f32, one_minus_b2: (1.0 - b2) as f32,
+            step_size: (g.lr / (1.0 - b1.powi(t))) as f32, bc2_sqrt: (1.0 - b2.powi(t)).sqrt() as f32, eps: g.eps as f32,
         }
     }
-    Ok(())
-}
-
-fn update(p: &Tensor, g: &Tensor, m: &Tensor, v: &Tensor, c: AdamWParams, cautious: bool) -> Result<()> {
-    if cpu_fast_disjoint(&[p, m, v], g) {
-        let kernel = if cautious { adamw_cautious_slice } else { adamw_slice };
-        return g.with_f32_slice(|g| -> Result<()> {
-            m.update_f32(|m| v.update_f32(|v| p.update_f32(|p| kernel(p, g, m, v, c))))???;
-            Ok(())
-        })?;
+    fn to_optim_step(c: AdamWParams) -> OptimStep {
+        OptimStep::AdamW { decay: c.decay, beta1: c.b1, one_minus_beta1: c.one_minus_b1, beta2: c.b2, one_minus_beta2: c.one_minus_b2, step_size: c.step_size, bc2_sqrt: c.bc2_sqrt, eps: c.eps }
     }
-    let g = g.to_dtype(DType::F32)?;
-    if !cautious && !p.device().is_cpu() && p.optimizer_step_(&g, &[m, v], &to_optim_step(c))? {
-        return Ok(());
+    fn zero_state(groups: &[ParamGroup]) -> Result<Vec<Vec<(Tensor, Tensor)>>> {
+        let z = |p: &Tensor| Tensor::zeros_with(p.shape(), DType::F32, p.device());
+        groups.iter().map(|g| g.params.iter().map(|(_, p)| Ok((z(p)?, z(p)?))).collect()).collect()
     }
-    if let Some(d) = c.decay {
-        p.mul_scalar_assign(d)?;
+    fn check_step_bounds(map: &BTreeMap<String, u64>, step: u64, prefix: &str, label: &str) -> Result<()> {
+        for (name, &s) in map { if s > step { return Err(Error::Load(format!("{prefix}: `param_steps[{name}]` ({s}) exceeds {label} ({step})"))); } }
+        Ok(())
     }
-    m.mul_scalar_assign(c.b1)?;
-    m.add_scaled_assign(&g, c.one_minus_b1)?;
-    v.mul_scalar_assign(c.b2)?;
-    v.add_scaled_assign(&g.square()?, c.one_minus_b2)?;
-    let u = m.div(&v.sqrt()?.div_scalar(c.bc2_sqrt)?.add_scalar(c.eps)?)?;
-    if cautious {
-        let (mask, scale) = cautious_mask_and_scale_tensor(&u, &g)?;
-        p.add_assign(&u.mul(&mask)?.mul(&scale.mul_scalar(-c.step_size)?)?)?;
-    } else {
-        p.add_scaled_assign(&u, -c.step_size)?;
+    fn update(p: &Tensor, g: &Tensor, m: &Tensor, v: &Tensor, c: AdamWParams, cautious: bool) -> Result<()> {
+        if cpu_fast_disjoint(&[p, m, v], g) {
+            let kernel = if cautious { adamw_cautious_slice } else { adamw_slice };
+            return g.with_f32_slice(|g| -> Result<()> { m.update_f32(|m| v.update_f32(|v| p.update_f32(|p| kernel(p, g, m, v, c))))???; Ok(()) })?;
+        }
+        let g = g.to_dtype(DType::F32)?;
+        if !cautious && !p.device().is_cpu() && p.optimizer_step_(&g, &[m, v], &to_optim_step(c))? { return Ok(()); }
+        if let Some(d) = c.decay { p.mul_scalar_assign(d)?; }
+        m.mul_scalar_assign(c.b1)?;
+        m.add_scaled_assign(&g, c.one_minus_b1)?;
+        v.mul_scalar_assign(c.b2)?;
+        v.add_scaled_assign(&g.square()?, c.one_minus_b2)?;
+        let u = m.div(&v.sqrt()?.div_scalar(c.bc2_sqrt)?.add_scalar(c.eps)?)?;
+        if cautious { let (mask, scale) = cautious_mask_and_scale_tensor(&u, &g)?; p.add_assign(&u.mul(&mask)?.mul(&scale.mul_scalar(-c.step_size)?)?)?; }
+        else { p.add_scaled_assign(&u, -c.step_size)?; }
+        Ok(())
     }
-    Ok(())
 }
 
 impl Optimizer for AdamW {

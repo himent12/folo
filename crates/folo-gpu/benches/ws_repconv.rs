@@ -9,10 +9,7 @@ use folo_core::{DType, Device, Tensor, with_no_grad};
 use folo_gpu::{GpuContext, ws_repconv_fold};
 
 struct Layer {
-    w3x3: Tensor,
-    w1x3: Tensor,
-    w3x1: Tensor,
-    w1x1: Tensor,
+    w: [Tensor; 4], // [w3x3, w1x3, w3x1, w1x1]
     gamma_id: Option<Tensor>,
     eye: Option<Tensor>,
     grad_w: Tensor,
@@ -21,36 +18,25 @@ struct Layer {
 impl Layer {
     fn new(dev: Device, dt: DType, co: usize, ci: usize, has_gid: bool, rng: &mut Rng) -> Self {
         let mk = |s: &[usize], r: &mut Rng| common::dev_leaf(dev, s, 0.0, 0.25, dt, r);
-        let (gamma_id, eye) = if has_gid {
-            (
-                Some(mk(&[co], rng)),
-                Some(with_no_grad(|| Tensor::eye(co).to_device(dev).unwrap().to_dtype(dt).unwrap())),
-            )
-        } else {
-            (None, None)
-        };
-        let grad_w = with_no_grad(|| common::dev_randn(dev, &[co, ci, 3, 3], 0.0, 0.5, dt, rng));
         Self {
-            w3x3: mk(&[co, ci, 3, 3], rng),
-            w1x3: mk(&[co, ci, 1, 3], rng),
-            w3x1: mk(&[co, ci, 3, 1], rng),
-            w1x1: mk(&[co, ci, 1, 1], rng),
-            gamma_id,
-            eye,
-            grad_w,
+            w: [[co, ci, 3, 3], [co, ci, 1, 3], [co, ci, 3, 1], [co, ci, 1, 1]].map(|s| mk(&s, rng)),
+            gamma_id: has_gid.then(|| mk(&[co], rng)),
+            eye: has_gid
+                .then(|| with_no_grad(|| Tensor::eye(co).to_device(dev).unwrap().to_dtype(dt).unwrap())),
+            grad_w: with_no_grad(|| common::dev_randn(dev, &[co, ci, 3, 3], 0.0, 0.5, dt, rng)),
         }
     }
 
     fn forward(&self, fused: bool) -> Tensor {
+        let [w33, w13, w31, w11] = &self.w;
         if fused {
-            return ws_repconv_fold(&self.w3x3, &self.w1x3, &self.w3x1, &self.w1x1, self.gamma_id.as_ref())
-                .unwrap();
+            return ws_repconv_fold(w33, w13, w31, w11, self.gamma_id.as_ref()).unwrap();
         }
-        let mut w = self.w3x3.add(&self.w1x3.pad(&[(1, 1), (0, 0)], 0.0).unwrap()).unwrap();
-        w = w.add(&self.w3x1.pad(&[(0, 0), (1, 1)], 0.0).unwrap()).unwrap();
-        w = w.add(&self.w1x1.pad(&[(1, 1), (1, 1)], 0.0).unwrap()).unwrap();
+        let mut w = w33.add(&w13.pad(&[(1, 1), (0, 0)], 0.0).unwrap()).unwrap();
+        w = w.add(&w31.pad(&[(0, 0), (1, 1)], 0.0).unwrap()).unwrap();
+        w = w.add(&w11.pad(&[(1, 1), (1, 1)], 0.0).unwrap()).unwrap();
         if let (Some(g), Some(eye)) = (&self.gamma_id, &self.eye) {
-            let c = self.w3x3.dims()[0];
+            let c = w33.dims()[0];
             let id = g.reshape([c, 1]).unwrap().mul(eye).unwrap().reshape([c, c, 1, 1]).unwrap();
             w = w.add(&id.pad(&[(1, 1), (1, 1)], 0.0).unwrap()).unwrap();
         }

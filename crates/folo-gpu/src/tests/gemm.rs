@@ -122,7 +122,8 @@ fn gemm_vec4_aligned_with_ragged_tiles() {
 }
 
 #[test]
-fn gemm_batched_strided_epilogue_and_f16() {
+fn gemm_batched_strided_epilogue_api_and_edges() {
+    let (ctx, mut rng) = (gpu!(), Rng::new(41));
     run(&GemmDesc::new(33, 20, 12, false, false, 3), None, 11);
     run(&GemmDesc::new(32, 64, 16, true, true, 5), None, 12);
     let mut d = strided_desc(DType::F32);
@@ -133,71 +134,105 @@ fn gemm_batched_strided_epilogue_and_f16() {
     run(&GemmDesc { bias: GemmBias::Row, act: UnaryOp::Silu, ..base.clone() }, None, 21);
     run(&GemmDesc { bias: GemmBias::Col, act: UnaryOp::Relu, ..base }, Some(TC::LARGE), 22);
     let bias_strides = BatchStrides { offset: 0, outer: 64, inner: 0 };
-    let base2 = GemmDesc::new(64, 64, 32, false, true, 2);
-    run(&GemmDesc { bias: GemmBias::Col, bias_strides, act: UnaryOp::LeakyRelu(0.1), ..base2 }, None, 23);
+    run(
+        &GemmDesc {
+            bias: GemmBias::Col,
+            bias_strides,
+            act: UnaryOp::LeakyRelu(0.1),
+            ..GemmDesc::new(64, 64, 32, false, true, 2)
+        },
+        None,
+        23,
+    );
     for (ta, tb) in [(false, false), (true, true)] {
         run(&GemmDesc { dtype: DType::F16, ..GemmDesc::new(96, 72, 40, ta, tb, 2) }, None, 31);
-        let b = GemmDesc::new(37, 29, 19, ta, tb, 1);
-        let d = GemmDesc { dtype: DType::F16, bias: GemmBias::Row, act: UnaryOp::Sigmoid, ..b };
-        run(&d, Some(TC::LARGE), 32);
+        run(
+            &GemmDesc {
+                dtype: DType::F16,
+                bias: GemmBias::Row,
+                act: UnaryOp::Sigmoid,
+                ..GemmDesc::new(37, 29, 19, ta, tb, 1)
+            },
+            Some(TC::LARGE),
+            32,
+        );
     }
-}
 
-#[test]
-fn matmul_tensor_api() {
-    let (ctx, mut rng) = (gpu!(), Rng::new(41));
     let (a, b) = (rng.vec(30, -1.0, 1.0), rng.vec(40, -1.0, 1.0));
     let (ga, gb) = (tensor(&ctx, &a, &[2, 3, 5]), tensor(&ctx, &b, &[2, 5, 4]));
     let got = ga.matmul(&gb).unwrap();
     assert_eq!(got.shape(), &[2, 3, 4]);
-    let want = cpu_gemm(&GemmDesc::new(3, 4, 5, false, false, 2), &a, &b, None);
-    close(&got.to_vec().unwrap(), &want, 1e-5, 1e-5);
+    close(
+        &got.to_vec().unwrap(),
+        &cpu_gemm(&GemmDesc::new(3, 4, 5, false, false, 2), &a, &b, None),
+        1e-5,
+        1e-5,
+    );
     let (gw, gbt) = (tensor(&ctx, &b[..20], &[5, 4]), tensor(&ctx, &b[..20], &[4, 5]));
-    let outs = [(false, ga.matmul(&gw).unwrap()), (true, ga.matmul_t(&gbt, false, true).unwrap())];
-    for (tb, got) in outs {
-        let d = GemmDesc { b: BatchStrides::default(), ..GemmDesc::new(3, 4, 5, false, tb, 2) };
-        close(&got.to_vec().unwrap(), &cpu_gemm(&d, &a, &b[..20], None), 1e-5, 1e-5);
+    for (tb, got) in [(false, ga.matmul(&gw).unwrap()), (true, ga.matmul_t(&gbt, false, true).unwrap())] {
+        let gd = GemmDesc { b: BatchStrides::default(), ..GemmDesc::new(3, 4, 5, false, tb, 2) };
+        close(&got.to_vec().unwrap(), &cpu_gemm(&gd, &a, &b[..20], None), 1e-5, 1e-5);
     }
     assert!(ga.matmul(&ga).is_err());
-}
 
-#[test]
-fn gemm_rejects_bad_configs_and_sizes() {
-    let ctx = gpu!();
-    let (buf, d) = (zeros(&ctx, 4096, DType::F32), GemmDesc::new(36, 36, 16, false, false, 1));
-    let bads =
-        [(36, 144, 16, 8, 4), (64, 64, 16, 0, 4), (0, 64, 16, 4, 4), (64, 64, 6, 4, 4), (4096, 64, 16, 4, 4)];
-    for (bm, bn, bk, tm, tn) in bads {
+    let (buf, d36) = (zeros(&ctx, 4096, DType::F32), GemmDesc::new(36, 36, 16, false, false, 1));
+    for (bm, bn, bk, tm, tn) in
+        [(36, 144, 16, 8, 4), (64, 64, 16, 0, 4), (0, 64, 16, 4, 4), (64, 64, 6, 4, 4), (4096, 64, 16, 4, 4)]
+    {
         let cfg = TC { bm, bn, bk, tm, tn };
-        assert!(!cfg.valid());
-        assert!(gemm::gemm_with_config(&ctx, &d, buf.raw(), buf.raw(), None, buf.raw(), cfg).is_err());
+        assert!(
+            !cfg.valid()
+                && gemm::gemm_with_config(&ctx, &d36, buf.raw(), buf.raw(), None, buf.raw(), cfg).is_err()
+        );
     }
     assert!([TC::LARGE, TC::MEDIUM, TC::SMALL, TC::SMALL_8X8, TC::SMALL_16K].iter().all(TC::valid));
     for (m, n, k) in [(1usize << 40, 1 << 40, 1 << 40), (usize::MAX, 1, 1), (128, 128, 128)] {
-        let d = GemmDesc::new(m, n, k, false, false, 1);
-        assert!(gemm::gemm(&ctx, &d, buf.raw(), buf.raw(), None, buf.raw()).is_err());
+        assert!(
+            gemm::gemm(&ctx, &GemmDesc::new(m, n, k, false, false, 1), buf.raw(), buf.raw(), None, buf.raw())
+                .is_err()
+        );
     }
-}
 
-#[test]
-fn gemm_k_zero_skips_loads_and_applies_epilogue() {
-    let (ctx, mut rng) = (gpu!(), Rng::new(71));
+    let mut rng71 = Rng::new(71);
     for &dt in f16_dtypes(&ctx) {
         for (m, n, cfg) in [(64, 64, Some(TC::SMALL)), (13, 17, None)] {
-            let bias = draw(&mut rng, m, 1.0, dt);
-            let b0 = GemmDesc::new(m, n, 0, false, false, 2);
-            let d = GemmDesc { dtype: dt, bias: GemmBias::Row, act: UnaryOp::Silu, ..b0 };
+            let bias = draw(&mut rng71, m, 1.0, dt);
+            let dk = GemmDesc {
+                dtype: dt,
+                bias: GemmBias::Row,
+                act: UnaryOp::Silu,
+                ..GemmDesc::new(m, n, 0, false, false, 2)
+            };
             let (gb, gc, dm) = (upload_tensor(&ctx, &bias, dt), empty(&ctx, 2 * m * n, dt), ctx.dummy());
             match cfg {
-                Some(cfg) => gemm::gemm_with_config(&ctx, &d, dm, dm, Some(gb.raw()), gc.raw(), cfg).unwrap(),
-                None => gemm::gemm(&ctx, &d, dm, dm, Some(gb.raw()), gc.raw()).unwrap(),
+                Some(cfg) => {
+                    gemm::gemm_with_config(&ctx, &dk, dm, dm, Some(gb.raw()), gc.raw(), cfg).unwrap()
+                }
+                None => gemm::gemm(&ctx, &dk, dm, dm, Some(gb.raw()), gc.raw()).unwrap(),
             }
-            let row: Vec<f32> = bias.iter().flat_map(|&v| std::iter::repeat_n(d.act.apply(v), n)).collect();
-            let want = [row.as_slice(), row.as_slice()].concat();
+            let row: Vec<f32> = bias.iter().flat_map(|&v| std::iter::repeat_n(dk.act.apply(v), n)).collect();
             let (atol, rtol) = if dt == DType::F16 { (2e-3, 2e-3) } else { (1e-5, 1e-5) };
-            close(&gc.to_vec().unwrap(), &want, atol, rtol);
+            close(&gc.to_vec().unwrap(), &[row.as_slice(), row.as_slice()].concat(), atol, rtol);
         }
     }
+
+    #[rustfmt::skip]
+    let compact_cfgs = [
+        TC::COMPACT_32X64, TC::COMPACT_32X32, TC::COMPACT_32X16,
+        TC::COMPACT_16X32_BK32, TC::COMPACT_16X32, TC::WIDE_16K, TC::TALL_16K,
+    ];
+    assert!(compact_cfgs.iter().all(|c| c.valid() && c.workgroup_bytes() <= 16_384));
+    for (m, n) in [(8usize, 3_000_000usize), (24, 5_000_000)] {
+        assert!(
+            n.div_ceil(gemm::pick_config(&ctx, &GemmDesc::new(m, n, 64, false, false, 1)).bn as usize)
+                <= 65_535
+        );
+    }
+    for (m, n, k) in [(256, 4, 2304), (128, 16, 1152)] {
+        assert_eq!(gemm::pick_config_conv(&ctx, &GemmDesc::new(m, n, k, false, false, 1)), TC::COMPACT_32X16);
+    }
+    let huge_m = GemmDesc::new(3_000_000, 16, 64, false, false, 1);
+    assert!(huge_m.m.div_ceil(gemm::pick_config_conv(&ctx, &huge_m).bm as usize) <= 65_535);
 }
 
 /// Checks a GEMM against the f64 CPU reference with a NaN-poisoned output buffer (verifying untouched
@@ -385,28 +420,6 @@ fn gemm_plain_split_k_parity_and_edges() {
     assert!(got[0].is_nan() && got[2 * d_nf.n].is_finite());
     assert_eq!((got[d_nf.n], got[d_nf.n + 2]), (f32::INFINITY, f32::NEG_INFINITY));
     assert_registered(&ctx);
-}
-
-#[test]
-fn compact_gemm_configs_valid_and_pick_bounds() {
-    let ctx = gpu!();
-    #[rustfmt::skip]
-    let cfgs = [
-        TC::COMPACT_32X64, TC::COMPACT_32X32, TC::COMPACT_32X16,
-        TC::COMPACT_16X32_BK32, TC::COMPACT_16X32, TC::WIDE_16K, TC::TALL_16K,
-    ];
-    for cfg in cfgs {
-        assert!(cfg.valid() && cfg.workgroup_bytes() <= 16_384, "{cfg:?}");
-    }
-    for (m, n) in [(8, 3_000_000), (24, 5_000_000)] {
-        let wide = GemmDesc::new(m, n, 64, false, false, 1);
-        assert!(n.div_ceil(gemm::pick_config(&ctx, &wide).bn as usize) <= 65_535);
-    }
-    for (m, n, k) in [(256, 4, 2304), (128, 16, 1152)] {
-        assert_eq!(gemm::pick_config_conv(&ctx, &GemmDesc::new(m, n, k, false, false, 1)), TC::COMPACT_32X16);
-    }
-    let huge_m = GemmDesc::new(3_000_000, 16, 64, false, false, 1);
-    assert!(huge_m.m.div_ceil(gemm::pick_config_conv(&ctx, &huge_m).bm as usize) <= 65_535);
 }
 
 #[test]

@@ -20,32 +20,46 @@ assign_fns! {
     "`self /= other` (broadcast)." div_assign => Div;
 }
 
+/// Generates concise in-place [`Tensor`] mutation helpers and wrappers.
+macro_rules! inplace_fns {
+    ($( $(#[$m:meta])* $vis:vis fn $name:ident ($($args:tt)*) -> $ret:ty { $($body:tt)* } )*) => {
+        $( $(#[$m])* $vis fn $name ($($args)*) -> $ret { $($body)* } )*
+    };
+}
+
 impl Tensor {
-    fn check_inplace(&self, op: &'static str) -> Result<()> {
-        check_inplace_grad(op, [self])?;
-        if !self.layout().is_non_overlapping() {
-            return Err(Error::invalid_shape(op, self.shape(), "cannot write into a broadcast view"));
-        }
-        Ok(())
-    }
-
-    fn check_inplace_f32_pair(&self, other: &Tensor, op: &'static str) -> Result<()> {
-        self.check_inplace(op)?;
-        self.check_f32(op)?;
-        other.check_f32(op)?;
-        self.check_same_device(other, op)
-    }
-
-    /// Overwrite elements with `src` (broadcast to this shape; same dtype and device).
-    pub fn copy_from(&self, src: &Tensor) -> Result<()> {
-        self.check_inplace("copy_from")?;
-        self.check_same_device(src, "copy_from")?;
-        src.check_dtype(self.dtype(), "copy_from")?;
-        let src = if self.same_storage(src) { src.copy_contiguous()? } else { src.clone() };
-        let ls = src.layout().broadcast_to(self.shape(), "copy_from")?;
-        let b = self.backend()?;
-        let (sr, mut dst) = (src.cell().read(), self.cell().write());
-        b.copy_into(&mut dst, self.layout(), View::new(&sr, &ls))
+    inplace_fns! {
+        fn check_inplace(&self, op: &'static str) -> Result<()> { check_inplace_grad(op, [self])?; if !self.layout().is_non_overlapping() { return Err(Error::invalid_shape(op, self.shape(), "cannot write into a broadcast view")); } Ok(()) }
+        fn check_inplace_f32_pair(&self, other: &Tensor, op: &'static str) -> Result<()> { self.check_inplace(op)?; self.check_f32(op)?; other.check_f32(op)?; self.check_same_device(other, op) }
+        /// Overwrite elements with `src` (broadcast to this shape; same dtype and device).
+        pub fn copy_from(&self, src: &Tensor) -> Result<()> { self.check_inplace("copy_from")?; self.check_same_device(src, "copy_from")?; src.check_dtype(self.dtype(), "copy_from")?; let src = if self.same_storage(src) { src.copy_contiguous()? } else { src.clone() }; let ls = src.layout().broadcast_to(self.shape(), "copy_from")?; let b = self.backend()?; let (sr, mut dst) = (src.cell().read(), self.cell().write()); b.copy_into(&mut dst, self.layout(), View::new(&sr, &ls)) }
+        /// Set every element to `value`.
+        pub fn fill_assign(&self, value: f32) -> Result<()> { self.copy_from(&Tensor::full_with(crate::Shape::scalar(), value as f64, self.dtype(), self.device())?) }
+        fn cpu_binary_inplace(&self, other: &Tensor, lo: &crate::Layout, name: &'static str, iop: InplaceOp) -> Result<()> { let sr = other.cell().read(); let src = sr.as_cpu(name)?.as_f32(name)?; let mut dst = self.cell().write(); binary_inplace(iop, dst.as_cpu_mut(name)?.as_f32_mut(name)?, self.layout(), src, lo); Ok(()) }
+        fn binary_assign(&self, op: BinaryOp, other: &Tensor, name: &'static str) -> Result<()> { self.check_inplace_f32_pair(other, name)?; let other = if self.same_storage(other) { other.copy_contiguous()? } else { other.clone() }; let lo = other.layout().broadcast_to(self.shape(), name)?; if self.device().is_cpu() { let iop = match op { BinaryOp::Add => InplaceOp::Add, BinaryOp::Sub => InplaceOp::Sub, BinaryOp::Mul => InplaceOp::Mul, BinaryOp::Div => InplaceOp::Div, _ => unreachable!() }; return self.cpu_binary_inplace(&other, &lo, name, iop); } let r = crate::with_no_grad(|| self.binary(op, &other))?; self.copy_from(&r) }
+        /// `self += alpha * other` (broadcast), e.g. `p.add_scaled_assign(&grad, -lr)`.
+        pub fn add_scaled_assign(&self, other: &Tensor, alpha: f32) -> Result<()> { if self.device().is_cpu() && !self.same_storage(other) { self.check_inplace_f32_pair(other, "add_scaled_assign")?; let lo = other.layout().broadcast_to(self.shape(), "add_scaled_assign")?; return self.cpu_binary_inplace(other, &lo, "add_scaled_assign", InplaceOp::AddScaled(alpha)); } self.add_assign(&crate::with_no_grad(|| other.mul_scalar(alpha))?) }
+        /// `self *= c`.
+        pub fn mul_scalar_assign(&self, c: f32) -> Result<()> { self.check_inplace("mul_scalar_assign")?; self.check_f32("mul_scalar_assign")?; if self.device().is_cpu() { let mut dst = self.cell().write(); mul_scalar_inplace(dst.as_cpu_mut("mul_scalar_assign")?.as_f32_mut("mul_scalar_assign")?, self.layout(), c); return Ok(()); } self.mul_assign(&Tensor::full_with(crate::Shape::scalar(), c as f64, self.dtype(), self.device())?) }
+        /// Compute `self + rhs` like [`Tensor::add`], reusing `self`'s buffer in place when it is safe to
+        /// do so.
+        ///
+        /// Runs a zero-allocation serial SIMD (AVX-512F / AVX2 / Wasm SIMD128 / scalar) in-place CPU
+        /// `F32` addition — with no Rayon joins while storage locks are held — only when gradient
+        /// recording is disabled (`!is_grad_enabled()`), neither operand requires gradients, both
+        /// tensors are contiguous CPU `F32` tensors of the exact same shape (`rhs` may have a non-zero
+        /// storage offset), `self` has storage offset `0` and tight backing storage
+        /// (`storage.len() == self.numel()`), `self` and `rhs` do not alias the same storage,
+        /// `self` holds exclusive ownership of both its tensor handle and storage cell, and either
+        /// `self.numel() <= 131_072` or `rayon::current_num_threads() <= 1` (so larger feature maps on
+        /// multi-threaded pools keep parallel `Tensor::add` bandwidth). Otherwise falls back to
+        /// [`Tensor::add`] without mutating `self`.
+        ///
+        /// Non-NaN results match [`Tensor::add`] bit for bit. NaN payloads are unspecified. IEEE-754
+        /// addition is bitwise commutative for all non-NaN operands (including signed zeros and
+        /// infinities), so call sites may reorder `residual + conv_out` into
+        /// `conv_out.add_into_unique(&residual)`.
+        pub fn add_into_unique(mut self, rhs: &Tensor) -> Result<Tensor> { if self.try_add_into_unique_in_place(rhs) { Ok(self) } else { self.add(rhs) } }
     }
 
     /// Copy native-endian F32 or F16 bytes into a contiguous CPU tensor, optionally widening F16 to F32.
@@ -77,70 +91,6 @@ impl Tensor {
             return Ok(false);
         }
         Ok(true)
-    }
-
-    /// Set every element to `value`.
-    pub fn fill_assign(&self, value: f32) -> Result<()> {
-        self.copy_from(&Tensor::full_with(crate::Shape::scalar(), value as f64, self.dtype(), self.device())?)
-    }
-
-    fn cpu_binary_inplace(
-        &self,
-        other: &Tensor,
-        lo: &crate::Layout,
-        name: &'static str,
-        iop: InplaceOp,
-    ) -> Result<()> {
-        let sr = other.cell().read();
-        let src = sr.as_cpu(name)?.as_f32(name)?;
-        let mut dst = self.cell().write();
-        binary_inplace(iop, dst.as_cpu_mut(name)?.as_f32_mut(name)?, self.layout(), src, lo);
-        Ok(())
-    }
-
-    fn binary_assign(&self, op: BinaryOp, other: &Tensor, name: &'static str) -> Result<()> {
-        self.check_inplace_f32_pair(other, name)?;
-        let other = if self.same_storage(other) { other.copy_contiguous()? } else { other.clone() };
-        let lo = other.layout().broadcast_to(self.shape(), name)?;
-        if self.device().is_cpu() {
-            let iop = match op {
-                BinaryOp::Add => InplaceOp::Add,
-                BinaryOp::Sub => InplaceOp::Sub,
-                BinaryOp::Mul => InplaceOp::Mul,
-                BinaryOp::Div => InplaceOp::Div,
-                _ => unreachable!(),
-            };
-            return self.cpu_binary_inplace(&other, &lo, name, iop);
-        }
-        let r = crate::with_no_grad(|| self.binary(op, &other))?;
-        self.copy_from(&r)
-    }
-
-    /// `self += alpha * other` (broadcast), e.g. `p.add_scaled_assign(&grad, -lr)`.
-    pub fn add_scaled_assign(&self, other: &Tensor, alpha: f32) -> Result<()> {
-        if self.device().is_cpu() && !self.same_storage(other) {
-            self.check_inplace_f32_pair(other, "add_scaled_assign")?;
-            let lo = other.layout().broadcast_to(self.shape(), "add_scaled_assign")?;
-            return self.cpu_binary_inplace(other, &lo, "add_scaled_assign", InplaceOp::AddScaled(alpha));
-        }
-        let scaled = crate::with_no_grad(|| other.mul_scalar(alpha))?;
-        self.add_assign(&scaled)
-    }
-
-    /// `self *= c`.
-    pub fn mul_scalar_assign(&self, c: f32) -> Result<()> {
-        self.check_inplace("mul_scalar_assign")?;
-        self.check_f32("mul_scalar_assign")?;
-        if self.device().is_cpu() {
-            let mut dst = self.cell().write();
-            mul_scalar_inplace(
-                dst.as_cpu_mut("mul_scalar_assign")?.as_f32_mut("mul_scalar_assign")?,
-                self.layout(),
-                c,
-            );
-            return Ok(());
-        }
-        self.mul_assign(&Tensor::full_with(crate::Shape::scalar(), c as f64, self.dtype(), self.device())?)
     }
 
     /// Run `f` on mutable `f32` elements (CPU, `F32`, contiguous; do not read aliasing tensors inside `f`).
@@ -209,31 +159,6 @@ impl Tensor {
             }
         }
         false
-    }
-
-    /// Compute `self + rhs` like [`Tensor::add`], reusing `self`'s buffer in place when it is safe to
-    /// do so.
-    ///
-    /// Runs a zero-allocation serial SIMD (AVX-512F / AVX2 / Wasm SIMD128 / scalar) in-place CPU
-    /// `F32` addition — with no Rayon joins while storage locks are held — only when gradient
-    /// recording is disabled (`!is_grad_enabled()`), neither operand requires gradients, both
-    /// tensors are contiguous CPU `F32` tensors of the exact same shape (`rhs` may have a non-zero
-    /// storage offset), `self` has storage offset `0` and tight backing storage
-    /// (`storage.len() == self.numel()`), `self` and `rhs` do not alias the same storage,
-    /// `self` holds exclusive ownership of both its tensor handle and storage cell, and either
-    /// `self.numel() <= 131_072` or `rayon::current_num_threads() <= 1` (so larger feature maps on
-    /// multi-threaded pools keep parallel `Tensor::add` bandwidth). Otherwise falls back to
-    /// [`Tensor::add`] without mutating `self`.
-    ///
-    /// Non-NaN results match [`Tensor::add`] bit for bit. NaN payloads are unspecified. IEEE-754
-    /// addition is bitwise commutative for all non-NaN operands (including signed zeros and
-    /// infinities), so call sites may reorder `residual + conv_out` into
-    /// `conv_out.add_into_unique(&residual)`.
-    pub fn add_into_unique(mut self, rhs: &Tensor) -> Result<Tensor> {
-        if self.try_add_into_unique_in_place(rhs) {
-            return Ok(self);
-        }
-        self.add(rhs)
     }
 }
 

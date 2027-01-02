@@ -58,40 +58,31 @@ fn main() {
         fn as_f32<'a>(v: folo_core::backend::View<'a>) -> &'a [f32] {
             v.storage.as_cpu("rope2d").unwrap().as_f32("rope2d").unwrap()
         }
-        x.with_view(|xv| {
-            ch.with_view(|chv| {
-                sh.with_view(|shv| {
-                    cw.with_view(|cwv| {
-                        sw.with_view(|swv| {
-                            let (xs, ch, sh, cw, sw) =
-                                (as_f32(xv), as_f32(chv), as_f32(shv), as_f32(cwv), as_f32(swv));
-                            let run_plane = |p: usize, out_plane: &mut [f32]| {
-                                let src_plane = &xs[p * plane..(p + 1) * plane];
-                                for yi in 0..h {
-                                    let (chr, shr) = (&ch[yi * q..(yi + 1) * q], &sh[yi * q..(yi + 1) * q]);
-                                    for xi in 0..w {
-                                        let off = (yi * w + xi) * d;
-                                        rotate_row(
-                                            &src_plane[off..off + d],
-                                            &mut out_plane[off..off + d],
-                                            chr,
-                                            shr,
-                                            &cw[xi * q..(xi + 1) * q],
-                                            &sw[xi * q..(xi + 1) * q],
-                                            sign,
-                                        );
-                                    }
-                                }
-                            };
-                            if total >= (1 << 15) && b * heads > 1 {
-                                dst.par_chunks_mut(plane).enumerate().for_each(|(p, o)| run_plane(p, o));
-                            } else {
-                                dst.chunks_mut(plane).enumerate().for_each(|(p, o)| run_plane(p, o));
-                            }
-                        })
-                    })
-                })
-            })
+        Tensor::with_views(&[x, ch, sh, cw, sw], |vs| {
+            let [xs, ch, sh, cw, sw] = [0, 1, 2, 3, 4].map(|i| as_f32(vs[i]));
+            let run_plane = |p: usize, out_plane: &mut [f32]| {
+                let src_plane = &xs[p * plane..(p + 1) * plane];
+                for yi in 0..h {
+                    let (chr, shr) = (&ch[yi * q..(yi + 1) * q], &sh[yi * q..(yi + 1) * q]);
+                    for xi in 0..w {
+                        let off = (yi * w + xi) * d;
+                        rotate_row(
+                            &src_plane[off..off + d],
+                            &mut out_plane[off..off + d],
+                            chr,
+                            shr,
+                            &cw[xi * q..(xi + 1) * q],
+                            &sw[xi * q..(xi + 1) * q],
+                            sign,
+                        );
+                    }
+                }
+            };
+            if total >= (1 << 15) && b * heads > 1 {
+                dst.par_chunks_mut(plane).enumerate().for_each(|(p, o)| run_plane(p, o));
+            } else {
+                dst.chunks_mut(plane).enumerate().for_each(|(p, o)| run_plane(p, o));
+            }
         });
         Tensor::from_vec(dst, x.shape().clone())
     }
@@ -201,14 +192,11 @@ fn main() {
         "RoPE / QKV-RMSNorm-RoPE2d paired A/B ({} threads, median ms of {rounds} alternating pairs):",
         rayon::current_num_threads()
     );
+    #[rustfmt::skip]
     let shapes = [
-        ("DiT-Nano 64p4", 1usize, 4usize, 16usize, 16usize, 64usize),
-        ("DiT-Nano d48", 1, 4, 16, 16, 48),
-        ("DiT-Nano B=4", 4, 4, 16, 16, 64),
-        ("DiT-Nano B=16", 16, 4, 16, 16, 64),
-        ("DiT-Small 24x24", 1, 8, 24, 24, 64),
-        ("DiT-p2 32x32", 1, 4, 32, 32, 64),
-        ("ViT-S 40x40", 1, 6, 40, 40, 64),
+        ("DiT-Nano 64p4", 1usize, 4usize, 16usize, 16usize, 64usize), ("DiT-Nano d48", 1, 4, 16, 16, 48),
+        ("DiT-Nano B=4", 4, 4, 16, 16, 64), ("DiT-Nano B=16", 16, 4, 16, 16, 64),
+        ("DiT-Small 24x24", 1, 8, 24, 24, 64), ("DiT-p2 32x32", 1, 4, 32, 32, 64), ("ViT-S 40x40", 1, 6, 40, 40, 64),
     ];
 
     in_pool(|| {

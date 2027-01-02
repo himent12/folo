@@ -127,130 +127,84 @@ impl Tensor {
     }
 }
 
-fn cast_dev_opt(t: Option<Tensor>, dev: Device, dt: DType) -> Result<Option<Tensor>> {
-    t.map(|x| cast_dtype(if x.device() == dev { x } else { x.to_device(dev)? }, dt)).transpose()
+/// Defines compact FlashAttention helpers while preserving doc comments.
+macro_rules! fa_ops_fns {
+    ($($tt:tt)*) => { $($tt)* };
 }
 
-fn cast_dev3(gs: [Option<Tensor>; 3], dev: Device, dt: DType) -> Result<[Option<Tensor>; 3]> {
-    let [a, b, c] = gs;
-    Ok([cast_dev_opt(a, dev, dt)?, cast_dev_opt(b, dev, dt)?, cast_dev_opt(c, dev, dt)?])
-}
-
-fn validate_flash_attn([q, k, v]: [&Tensor; 3], p: FlashAttnParams, op: &'static str) -> Result<()> {
-    q.check_same_device_all(&[k, v], op)?;
-    if !q.dtype().is_float() {
-        return Err(Error::DTypeMismatch { op, expected: DType::F32, got: q.dtype() });
+fa_ops_fns! {
+    fn cast_dev_opt(t: Option<Tensor>, dev: Device, dt: DType) -> Result<Option<Tensor>> {
+        t.map(|x| cast_dtype(if x.device() == dev { x } else { x.to_device(dev)? }, dt)).transpose()
     }
-    k.check_float_like(q, op)?;
-    v.check_float_like(q, op)?;
-    if !p.scale.is_finite() {
-        return Err(Error::invalid_arg(op, format!("scale must be finite (got {})", p.scale)));
+    fn cast_dev3(gs: [Option<Tensor>; 3], dev: Device, dt: DType) -> Result<[Option<Tensor>; 3]> {
+        let [a, b, c] = gs;
+        Ok([cast_dev_opt(a, dev, dt)?, cast_dev_opt(b, dev, dt)?, cast_dev_opt(c, dev, dt)?])
     }
-    let (b, h, nq, hd) =
-        q.dims4().map_err(|_| Error::invalid_shape(op, q.shape(), "expected [B, H, N_q, D]"))?;
-    let (bk, hk, nkv, hdk) =
-        k.dims4().map_err(|_| Error::invalid_shape(op, k.shape(), "expected [B, H, N_kv, D]"))?;
-    if (bk, hk, hdk) != (b, h, hd) {
-        return Err(Error::ShapeMismatch { op, lhs: Shape::new(&[b, h, nkv, hd]), rhs: k.shape().clone() });
+    fn validate_flash_attn([q, k, v]: [&Tensor; 3], p: FlashAttnParams, op: &'static str) -> Result<()> {
+        q.check_same_device_all(&[k, v], op)?;
+        if !q.dtype().is_float() { return Err(Error::DTypeMismatch { op, expected: DType::F32, got: q.dtype() }); }
+        k.check_float_like(q, op)?;
+        v.check_float_like(q, op)?;
+        if !p.scale.is_finite() { return Err(Error::invalid_arg(op, format!("scale must be finite (got {})", p.scale))); }
+        let (b, h, nq, hd) = q.dims4().map_err(|_| Error::invalid_shape(op, q.shape(), "expected [B, H, N_q, D]"))?;
+        let (bk, hk, nkv, hdk) = k.dims4().map_err(|_| Error::invalid_shape(op, k.shape(), "expected [B, H, N_kv, D]"))?;
+        if (bk, hk, hdk) != (b, h, hd) { return Err(Error::ShapeMismatch { op, lhs: Shape::new(&[b, h, nkv, hd]), rhs: k.shape().clone() }); }
+        if v.dims() != [b, h, nkv, hd] { return Err(Error::ShapeMismatch { op, lhs: k.shape().clone(), rhs: v.shape().clone() }); }
+        if p.causal && p.past_len < nkv && p.past_len.checked_add(nq).is_none() { return Err(Error::invalid_arg(op, "past_len + n_q overflow")); }
+        Ok(())
     }
-    if v.dims() != [b, h, nkv, hd] {
-        return Err(Error::ShapeMismatch { op, lhs: k.shape().clone(), rhs: v.shape().clone() });
+    fn flash_attn_raw([q, k, v]: [&Tensor; 3], p: FlashAttnParams) -> Result<(Tensor, Option<Tensor>)> {
+        const OP: &str = "flash_attn";
+        let ((b, h, nq, hd), (_, _, nkv, _)) = (q.dims4()?, k.dims4()?);
+        let o_shape = if p.out_bnhd { Shape::new(&[b, nq, h, hd]) } else { Shape::new(&[b, h, nq, hd]) };
+        let (dev, dt) = (q.device(), q.dtype());
+        if b == 0 || nq == 0 || nkv == 0 {
+            let l = p.save_lse.then(|| Tensor::full_with([b, h, nq], f32::NEG_INFINITY as f64, DType::F32, dev)).transpose()?;
+            return Ok((Tensor::zeros_with(o_shape, dt, dev)?, l));
+        }
+        if dev.is_cpu() && dt == DType::F32 { return attention::forward([q, k, v], p); }
+        if dt == DType::F16 && !crate::backend::computes_f16(dev) {
+            return crate::with_no_grad(|| {
+                let (q32, k32, v32) = (to_f32_detached(q)?, to_f32_detached(k)?, to_f32_detached(v)?);
+                let (o32, l) = flash_attn_raw([&q32, &k32, &v32], p)?;
+                Ok((o32.to_dtype(DType::F16)?, l))
+            });
+        }
+        let be = q.backend()?;
+        if let Some((os, ls)) = opt_unsupported(with_views_of([q, k, v], |[qv, kv, vv]| be.flash_attn(qv, kv, vv, &p)))? {
+            return Ok((Tensor::wrap(os, o_shape, OP)?, ls.map(|s| Tensor::wrap(s, Shape::new(&[b, h, nq]), OP)).transpose()?));
+        }
+        crate::with_no_grad(|| {
+            let tc = |t: &Tensor| to_f32_detached(t)?.to_device(Device::Cpu);
+            let (o, l) = attention::forward([&tc(q)?, &tc(k)?, &tc(v)?], p)?;
+            Ok((cast_dev_opt(Some(o), dev, dt)?.unwrap(), cast_dev_opt(l, dev, DType::F32)?))
+        })
     }
-    if p.causal && p.past_len < nkv && p.past_len.checked_add(nq).is_none() {
-        return Err(Error::invalid_arg(op, "past_len + n_q overflow"));
+    fn flash_attn_bwd_raw([q, k, v, o, grad, lse]: [&Tensor; 6], p: FlashAttnParams, need: [bool; 3]) -> Result<[Option<Tensor>; 3]> {
+        const OP: &str = "flash_attn_backward";
+        if !need.iter().any(|&x| x) { return Ok([None, None, None]); }
+        let ((b, _, nq, _), (_, _, nkv, _)) = (q.dims4()?, k.dims4()?);
+        if b == 0 || nq == 0 || nkv == 0 {
+            return Ok([need[0].then(|| q.zeros_like()).transpose()?, need[1].then(|| k.zeros_like()).transpose()?, need[2].then(|| v.zeros_like()).transpose()?]);
+        }
+        let (dev, dt) = (q.device(), q.dtype());
+        if dev.is_cpu() && dt == DType::F32 { return attention::backward([q, k, v, o, &to_f32_detached(grad)?, lse], p, need); }
+        if dt == DType::F16 && !crate::backend::computes_f16(dev) {
+            return crate::with_no_grad(|| {
+                let f = [to_f32_detached(q)?, to_f32_detached(k)?, to_f32_detached(v)?, to_f32_detached(o)?, to_f32_detached(grad)?];
+                cast_dev3(flash_attn_bwd_raw([&f[0], &f[1], &f[2], &f[3], &f[4], lse], p, need)?, dev, dt)
+            });
+        }
+        let (g_al, be) = (if grad.dtype() == dt { grad.detach() } else { crate::with_no_grad(|| grad.to_dtype(dt))? }, q.backend()?);
+        if let Some([dqs, dks, dvs]) = opt_unsupported(with_views_of([q, k, v, o, &g_al, lse], |[qv, kv, vv, ov, gv, lv]| be.flash_attn_backward(qv, kv, vv, ov, gv, lv, &p, need)))? {
+            return Ok([dqs.map(|s| Tensor::wrap(s, q.shape().clone(), OP)).transpose()?, dks.map(|s| Tensor::wrap(s, k.shape().clone(), OP)).transpose()?, dvs.map(|s| Tensor::wrap(s, v.shape().clone(), OP)).transpose()?]);
+        }
+        crate::with_no_grad(|| {
+            let to_cpu = |t: &Tensor| to_f32_detached(t)?.to_device(Device::Cpu);
+            let f = [to_cpu(q)?, to_cpu(k)?, to_cpu(v)?, to_cpu(o)?, to_cpu(grad)?, lse.to_device(Device::Cpu)?];
+            cast_dev3(attention::backward([&f[0], &f[1], &f[2], &f[3], &f[4], &f[5]], p, need)?, dev, dt)
+        })
     }
-    Ok(())
-}
-
-fn flash_attn_raw([q, k, v]: [&Tensor; 3], p: FlashAttnParams) -> Result<(Tensor, Option<Tensor>)> {
-    const OP: &str = "flash_attn";
-    let ((b, h, nq, hd), (_, _, nkv, _)) = (q.dims4()?, k.dims4()?);
-    let o_shape = if p.out_bnhd { Shape::new(&[b, nq, h, hd]) } else { Shape::new(&[b, h, nq, hd]) };
-    let (dev, dt) = (q.device(), q.dtype());
-    if b == 0 || nq == 0 || nkv == 0 {
-        let l = p
-            .save_lse
-            .then(|| Tensor::full_with([b, h, nq], f32::NEG_INFINITY as f64, DType::F32, dev))
-            .transpose()?;
-        return Ok((Tensor::zeros_with(o_shape, dt, dev)?, l));
-    }
-    if dev.is_cpu() && dt == DType::F32 {
-        return attention::forward([q, k, v], p);
-    }
-    if dt == DType::F16 && !crate::backend::computes_f16(dev) {
-        return crate::with_no_grad(|| {
-            let (q32, k32, v32) = (to_f32_detached(q)?, to_f32_detached(k)?, to_f32_detached(v)?);
-            let (o32, l) = flash_attn_raw([&q32, &k32, &v32], p)?;
-            Ok((o32.to_dtype(DType::F16)?, l))
-        });
-    }
-    let be = q.backend()?;
-    if let Some((os, ls)) =
-        opt_unsupported(with_views_of([q, k, v], |[qv, kv, vv]| be.flash_attn(qv, kv, vv, &p)))?
-    {
-        return Ok((
-            Tensor::wrap(os, o_shape, OP)?,
-            ls.map(|s| Tensor::wrap(s, Shape::new(&[b, h, nq]), OP)).transpose()?,
-        ));
-    }
-    crate::with_no_grad(|| {
-        let tc = |t: &Tensor| to_f32_detached(t)?.to_device(Device::Cpu);
-        let (o, l) = attention::forward([&tc(q)?, &tc(k)?, &tc(v)?], p)?;
-        Ok((cast_dev_opt(Some(o), dev, dt)?.unwrap(), cast_dev_opt(l, dev, DType::F32)?))
-    })
-}
-
-fn flash_attn_bwd_raw(
-    [q, k, v, o, grad, lse]: [&Tensor; 6],
-    p: FlashAttnParams,
-    need: [bool; 3],
-) -> Result<[Option<Tensor>; 3]> {
-    const OP: &str = "flash_attn_backward";
-    if !need.iter().any(|&x| x) {
-        return Ok([None, None, None]);
-    }
-    let ((b, _, nq, _), (_, _, nkv, _)) = (q.dims4()?, k.dims4()?);
-    if b == 0 || nq == 0 || nkv == 0 {
-        return Ok([
-            need[0].then(|| q.zeros_like()).transpose()?,
-            need[1].then(|| k.zeros_like()).transpose()?,
-            need[2].then(|| v.zeros_like()).transpose()?,
-        ]);
-    }
-    let (dev, dt) = (q.device(), q.dtype());
-    if dev.is_cpu() && dt == DType::F32 {
-        return attention::backward([q, k, v, o, &to_f32_detached(grad)?, lse], p, need);
-    }
-    if dt == DType::F16 && !crate::backend::computes_f16(dev) {
-        return crate::with_no_grad(|| {
-            let f = [
-                to_f32_detached(q)?,
-                to_f32_detached(k)?,
-                to_f32_detached(v)?,
-                to_f32_detached(o)?,
-                to_f32_detached(grad)?,
-            ];
-            cast_dev3(flash_attn_bwd_raw([&f[0], &f[1], &f[2], &f[3], &f[4], lse], p, need)?, dev, dt)
-        });
-    }
-    let g_al = if grad.dtype() == dt { grad.detach() } else { crate::with_no_grad(|| grad.to_dtype(dt))? };
-    let be = q.backend()?;
-    if let Some([dqs, dks, dvs]) =
-        opt_unsupported(with_views_of([q, k, v, o, &g_al, lse], |[qv, kv, vv, ov, gv, lv]| {
-            be.flash_attn_backward(qv, kv, vv, ov, gv, lv, &p, need)
-        }))?
-    {
-        return Ok([
-            dqs.map(|s| Tensor::wrap(s, q.shape().clone(), OP)).transpose()?,
-            dks.map(|s| Tensor::wrap(s, k.shape().clone(), OP)).transpose()?,
-            dvs.map(|s| Tensor::wrap(s, v.shape().clone(), OP)).transpose()?,
-        ]);
-    }
-    crate::with_no_grad(|| {
-        let to_cpu = |t: &Tensor| to_f32_detached(t)?.to_device(Device::Cpu);
-        let f = [to_cpu(q)?, to_cpu(k)?, to_cpu(v)?, to_cpu(o)?, to_cpu(grad)?, lse.to_device(Device::Cpu)?];
-        cast_dev3(attention::backward([&f[0], &f[1], &f[2], &f[3], &f[4], &f[5]], p, need)?, dev, dt)
-    })
 }
 
 #[cfg(test)]

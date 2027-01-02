@@ -319,12 +319,15 @@ fn check(
         return Err(err(format!("{} gt images for a batch of {b}", gts.len())));
     }
     for (i, g) in gts.iter().enumerate() {
+        let chk_cls = |ls: &[u32], what: &str| {
+            ls.iter()
+                .find(|&&l| l as usize >= nc)
+                .map_or(Ok(()), |&l| Err(err(format!("image {i}: {what}class {l} >= nc {nc}"))))
+        };
         if g.boxes.len() != g.labels.len() {
             return Err(err(format!("image {i}: {} boxes but {} labels", g.boxes.len(), g.labels.len())));
         }
-        if let Some(&l) = g.labels.iter().find(|&&l| l as usize >= nc) {
-            return Err(err(format!("image {i}: class {l} >= nc {nc}")));
-        }
+        chk_cls(g.labels, "")?;
         if g.ignore_boxes.len() != g.ignore_labels.len() {
             return Err(err(format!(
                 "image {i}: {} ignore boxes but {} ignore labels",
@@ -332,9 +335,7 @@ fn check(
                 g.ignore_labels.len()
             )));
         }
-        if let Some(&l) = g.ignore_labels.iter().find(|&&l| l as usize >= nc) {
-            return Err(err(format!("image {i}: ignore class {l} >= nc {nc}")));
-        }
+        chk_cls(g.ignore_labels, "ignore ")?;
         if let Some(ws) = g.weights {
             if ws.len() != g.boxes.len() {
                 return Err(err(format!("image {i}: {} boxes but {} weights", g.boxes.len(), ws.len())));
@@ -511,27 +512,13 @@ fn assign_impl(
         k::init_ignore(&bufs.ctx, &d, &meta_raw, regions.raw(), &dense_b).map_err(gpu)?;
     }
     let (misc, misc_b) = bufs.alloc(DType::U32, &[4], true)?;
-    let (_gt_info, gt_info_b) = if d.stal_min_px > 0.0 && d.slots() > 0 {
-        let (t, b) = bufs.alloc(DType::U32, &[d.b, d.g], false)?;
-        (Some(t), Some(b))
-    } else {
-        (None, None)
-    };
-    k::assign(
-        &bufs.ctx,
-        &d,
-        &box_buf,
-        &cls_buf,
-        &meta_raw,
-        &pd,
-        &pick,
-        &own,
-        &slot,
-        &dense_b,
-        &misc_b,
-        gt_info_b.as_ref(),
-    )
-    .map_err(gpu)?;
+    let (_gt_info, gt_info_b) = (d.stal_min_px > 0.0 && d.slots() > 0)
+        .then(|| bufs.alloc(DType::U32, &[d.b, d.g], false))
+        .transpose()?
+        .unzip();
+    let (ctx, gi) = (&bufs.ctx, gt_info_b.as_ref());
+    k::assign(ctx, &d, &box_buf, &cls_buf, &meta_raw, &pd, &pick, &own, &slot, &dense_b, &misc_b, gi)
+        .map_err(gpu)?;
     Ok((bufs, Assignment { desc: d, picks, slots, dense: dense_t, meta, misc }, (bt, box_buf), (ct, cls_buf)))
 }
 
@@ -590,20 +577,9 @@ impl Saved {
         let buf = |t: &Tensor| saved_buf(t, "saved tensor is not dense");
         let bufs = Buffers { ctx: self.ctx.clone(), device: self.device };
         let (dbox, dbox_b) = bufs.alloc(self.box_raw.dtype(), &[d.b, 4 * d.reg_max, d.a], true)?;
-        let stats_b = buf(&self.stats)?;
-        k::box_terms(
-            &self.ctx,
-            d,
-            true,
-            &buf(&self.box_raw)?,
-            &buf(&self.meta)?,
-            &buf(&self.picks)?,
-            &buf(&self.slots)?,
-            &dbox_b,
-            &stats_b,
-            &gbuf,
-        )
-        .map_err(gpu)?;
+        let (stats_b, bx, mt, pk, sl) =
+            (buf(&self.stats)?, buf(&self.box_raw)?, buf(&self.meta)?, buf(&self.picks)?, buf(&self.slots)?);
+        k::box_terms(&self.ctx, d, true, &bx, &mt, &pk, &sl, &dbox_b, &stats_b, &gbuf).map_err(gpu)?;
         let (dcls, dcls_b) = bufs.alloc(self.cls_raw.dtype(), &[d.b, d.nc, d.a], false)?;
         let weights = self.class_weights.as_ref().map(buf).transpose()?;
         let (cls_b, dense_b) = (buf(&self.cls_raw)?, buf(&self.dense)?);
@@ -785,11 +761,8 @@ pub fn multi_label_candidates_iou(
             rhs: iou_raw.device(),
         });
     }
-    let iou_kdt = match iou_raw.dtype() {
-        DType::F32 => crate::DType::F32,
-        DType::F16 => crate::DType::F16,
-        dt => return Err(err(format!("candidates_iou: unsupported iou_raw dtype {dt}"))),
-    };
+    let iou_kdt = float_kdt(iou_raw.dtype(), "candidates_iou")
+        .map_err(|_| err(format!("candidates_iou: unsupported iou_raw dtype {}", iou_raw.dtype())))?;
     let bufs = Buffers { ctx, device };
     let ((_kd, dec), (_ki, iou)) = (dense(decoded_ca)?, dense(iou_raw)?);
     let (out, out_b) = bufs.alloc(DType::U32, &[b, candidate_region_words(cap)], false)?;

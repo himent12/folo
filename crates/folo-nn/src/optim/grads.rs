@@ -158,17 +158,15 @@ impl GradAccumulator {
             HashMap::new()
         };
 
-        let extracted: Vec<(usize, Tensor)> = self
+        let extracted: Vec<_> = self
             .slots
             .iter()
             .enumerate()
             .filter_map(|(i, s)| grads.remove(&s.param).map(|g| (i, g)))
             .collect();
         drop(grads);
-
-        let all_pairs: Vec<(usize, &Tensor)> = extracted.iter().map(|(i, g)| (*i, g)).collect();
-        let empty_snaps = self.add_valid_pairs(&all_pairs)?;
-
+        let empty_snaps =
+            self.add_valid_pairs(&extracted.iter().map(|(i, g)| (*i, g)).collect::<Vec<_>>())?;
         for (pos, (i, g)) in extracted.into_iter().enumerate() {
             let s = &mut self.slots[i];
             if s.valid {
@@ -178,7 +176,7 @@ impl GradAccumulator {
                 copy_into_private_slot(s, snap)?;
                 continue;
             }
-            let can_adopt = !g.requires_grad()
+            let adopt = !g.requires_grad()
                 && g.dtype() == DType::F32
                 && g.device() == s.param.device()
                 && g.shape() == s.param.shape()
@@ -186,7 +184,7 @@ impl GradAccumulator {
                 && g.layout().offset() == 0
                 && g.with_view(|v| v.storage.len() == g.numel())
                 && key_counts.get(&storage_key(&g)).copied().unwrap_or(0) == 1;
-            if can_adopt {
+            if adopt {
                 (s.buf, s.valid, s.adopted) = (Some(g), true, true);
             } else {
                 copy_into_private_slot(s, &g)?;
@@ -649,37 +647,33 @@ fn device_global_norm(bufs: &[&Tensor]) -> Result<Option<f64>> {
         return Ok(None);
     }
     let _g = no_grad();
+    let finish = |p: f32, s: f32, min_ok: bool| {
+        if p.is_nan() || s.is_nan() {
+            Some(f64::NAN)
+        } else if p.is_infinite() || s.is_infinite() {
+            Some(f64::INFINITY)
+        } else if !min_ok {
+            None
+        } else {
+            Some((p as f64) * (s as f64).sqrt())
+        }
+    };
     if let Some(pair_t) = Tensor::scaled_norm_many(&non_empty)? {
-        let pair = pair_t.to_vec::<f32>()?;
-        let (scale, sum_sq) = (pair[0], pair[1]);
-        if scale.is_nan() || sum_sq.is_nan() {
-            return Ok(Some(f64::NAN));
-        }
-        if scale.is_infinite() || sum_sq.is_infinite() {
-            return Ok(Some(f64::INFINITY));
-        }
+        let p = pair_t.to_vec::<f32>()?;
         // `unscale_check_and_norm_many` clamps subnormal workgroup maxima to `f32::MIN_POSITIVE`;
         // fall back to exact host f64 whenever `scale <= f32::MIN_POSITIVE` (including FTZ zeroed sums).
-        if scale <= f32::MIN_POSITIVE {
-            return Ok(None);
-        }
-        return Ok(Some((scale as f64) * (sum_sq as f64).sqrt()));
+        return Ok(finish(p[0], p[1], p[0] > f32::MIN_POSITIVE));
     }
-    let Some(ps) = device_peak_and_sum(&non_empty, false)? else {
-        return Ok(None);
-    };
+    let Some(ps) = device_peak_and_sum(&non_empty, false)? else { return Ok(None) };
     let pair = Tensor::cat(&[&ps.peak.reshape([1])?, &ps.sum.reshape([1])?], 0)?.to_vec::<f32>()?;
-    let (p, s) = (pair[0], pair[1]);
-    if p.is_nan() {
-        return Ok(Some(f64::NAN));
-    }
-    if p.is_infinite() {
-        return Ok(Some(f64::INFINITY));
-    }
-    if p < f32::MIN_POSITIVE || !s.is_finite() {
-        return Ok(None);
-    }
-    Ok(Some((p as f64) * (s as f64).sqrt()))
+    Ok(if pair[0].is_nan() {
+        Some(f64::NAN)
+    } else if pair[0].is_infinite() {
+        Some(f64::INFINITY)
+    } else {
+        (pair[0] >= f32::MIN_POSITIVE && pair[1].is_finite())
+            .then(|| (pair[0] as f64) * (pair[1] as f64).sqrt())
+    })
 }
 
 fn scaled_sum_sq(g: &Tensor) -> Result<ScaledSumSq> {
@@ -696,14 +690,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clip_grad_norm_does_not_zero_finite_grads_when_norm_is_infinite() {
+    fn clip_grad_norm_infinite_and_subnormal_global_norm() {
         let (p_fin, p_inf) = (
             Tensor::from_slice(&[1.0f32, 2.0], [2]).unwrap().requires_grad_(),
             Tensor::from_slice(&[3.0f32, 4.0], [2]).unwrap().requires_grad_(),
         );
         let mut acc = GradAccumulator::new(&[p_fin.clone(), p_inf.clone()]);
-        let g_fin = Tensor::from_slice(&[3.0f32, -4.0], [2]).unwrap();
-        let g_inf = Tensor::from_slice(&[f32::INFINITY, 1.0], [2]).unwrap();
+        let (g_fin, g_inf) = (
+            Tensor::from_slice(&[3.0f32, -4.0], [2]).unwrap(),
+            Tensor::from_slice(&[f32::INFINITY, 1.0], [2]).unwrap(),
+        );
         let loss = p_fin
             .mul(&g_fin)
             .unwrap()
@@ -717,16 +713,12 @@ mod tests {
         assert_eq!(acc.grad(&p_fin).unwrap().to_vec::<f32>().unwrap(), vec![3.0, -4.0]);
         let inf_vals = acc.grad(&p_inf).unwrap().to_vec::<f32>().unwrap();
         assert!(inf_vals[0].is_infinite() && inf_vals[0].is_sign_positive() && inf_vals[1] == 1.0);
-    }
 
-    #[test]
-    fn global_grad_norm_handles_subnormal_and_min_positive_gradients() {
         let p = Tensor::from_slice(&[1.0f32; 16], [16]).unwrap().requires_grad_();
         for x in [f32::from_bits(1), f32::from_bits(0x0040_0000), f32::MIN_POSITIVE] {
             let mut g = Grads::default();
             g.insert(&p, Tensor::from_slice(&[x; 16], [16]).unwrap());
-            let got = global_grad_norm(std::slice::from_ref(&p), &g).unwrap();
-            let want = (x as f64) * 4.0;
+            let (got, want) = (global_grad_norm(std::slice::from_ref(&p), &g).unwrap(), (x as f64) * 4.0);
             assert!((got - want).abs() / want < 1e-6, "x={x:e}: got {got:e} want {want:e}");
         }
     }

@@ -20,13 +20,13 @@ use std::fmt::Write as _;
 use folo_core::backend::{BinaryOp, UnaryOp};
 
 use super::strided::{Strided, coalesce, coords, push_dims};
-use super::{WGSL_MAIN_1D, shape_numel};
+use super::{WGSL_MAIN_1D, kernel_defs, shape_numel};
 use crate::DType;
 use crate::context::GpuContext;
 use crate::error::{GpuError, Result};
 use crate::kernels::elementwise::MAX_RANK;
 use crate::kernels::gemm::check_dtype;
-use crate::pipeline::{Access, KernelDef, Params, Spec};
+use crate::pipeline::{Access, Params, Spec};
 
 /// What an elementwise dispatch computes.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -68,28 +68,11 @@ fn unary_code(op: UnaryOp) -> Result<(u32, f32, f32)> {
         MaxScalar(c) => (24, c, 0.0),
         MinScalar(c) => (25, c, 0.0),
         other => {
+            #[rustfmt::skip]
             const SIMPLE: &[(UnaryOp, u32)] = &[
-                (Neg, 0),
-                (Abs, 1),
-                (Exp, 2),
-                (Log, 3),
-                (Sqrt, 4),
-                (Rsqrt, 5),
-                (Recip, 6),
-                (Square, 7),
-                (Sin, 8),
-                (Cos, 9),
-                (Tanh, 10),
-                (Sigmoid, 11),
-                (Silu, 12),
-                (Relu, 13),
-                (Hardswish, 15),
-                (Softplus, 16),
-                (Floor, 26),
-                (Ceil, 27),
-                (Round, 28),
-                (Sign, 29),
-                (Gelu, 30),
+                (Neg, 0), (Abs, 1), (Exp, 2), (Log, 3), (Sqrt, 4), (Rsqrt, 5), (Recip, 6), (Square, 7),
+                (Sin, 8), (Cos, 9), (Tanh, 10), (Sigmoid, 11), (Silu, 12), (Relu, 13), (Hardswish, 15),
+                (Softplus, 16), (Floor, 26), (Ceil, 27), (Round, 28), (Sign, 29), (Gelu, 30),
             ];
             let c = SIMPLE.iter().find(|&&(k, _)| k == other).ok_or(GpuError::Unsupported("unary op"))?.1;
             (c, 0.0, 0.0)
@@ -436,9 +419,13 @@ pub(crate) fn plan_ew(dims: &[usize], strides: &[&[usize]], mut offsets: Vec<usi
 
 use Access::{Read as R, ReadWrite as RW};
 
-static EW1: KernelDef = KernelDef::generated("ew1", &[R, RW], gen_ew);
-static EW2: KernelDef = KernelDef::generated("ew2", &[R, R, RW], gen_ew);
-static EW3: KernelDef = KernelDef::generated("ew3", &[R, R, R, RW], gen_ew);
+kernel_defs! {
+    pub(crate) DEFS = {
+        EW1: "ew1", [R, RW], gen_ew;
+        EW2: "ew2", [R, R, RW], gen_ew;
+        EW3: "ew3", [R, R, R, RW], gen_ew;
+    }
+}
 
 /// Computes `op` over `dims` into the dense `out`. `inputs` are the op's operands (see [`EwOp`]), each a
 /// strided view with the output's dims; the value operands and `out` are stored as `dtype` (f32 or f16).
@@ -529,9 +516,6 @@ pub fn elementwise(
     bufs[nin] = out;
     ctx.dispatch(&k, &bufs[..=nin], &p, ctx.grid_1d(units as u64, 256)?)
 }
-
-/// This module's kernels, for the precompile registry (`kernels::find_def`).
-pub(crate) static DEFS: &[&KernelDef] = &[&EW1, &EW2, &EW3];
 
 #[cfg(test)]
 mod tests {

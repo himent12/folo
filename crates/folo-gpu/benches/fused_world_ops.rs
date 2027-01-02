@@ -53,38 +53,36 @@ fn compare(
     );
 }
 
+fn hdr(title: &str, col0: &str) {
+    println!("\n=== {title} ===");
+    println!(
+        "{col0:<44} {:<4} {:>10} {:>10} {:>8} {:>9} {:>9}",
+        "dt", "unfused_us", "fused_us", "speedup", "dispatches", "max_err"
+    );
+}
+
 fn main() {
     let Some((dev, ctx)) = common::init_with_buffers("fused_world_ops", 7) else { return };
-    let has_f16 = folo_core::backend::computes_f16(dev);
-    let dtypes: &[DType] = if has_f16 { &[DType::F32, DType::F16] } else { &[DType::F32] };
-    let mut rng = Rng::seed(2026);
+    let (dtypes, mut rng) = (common::training_dtypes(dev), Rng::seed(2026));
 
-    println!("\n=== 1. Fused GroupNorm + AdaGN/FiLM + Act (`adagn_act`) vs Unfused Composite ===");
-    println!(
-        "{:<44} {:<4} {:>10} {:>10} {:>8} {:>9} {:>9}",
-        "shape (World/Omni)", "dt", "unfused_us", "fused_us", "speedup", "dispatches", "max_err"
-    );
+    hdr("1. Fused GroupNorm + AdaGN/FiLM + Act (`adagn_act`) vs Unfused Composite", "shape (World/Omni)");
+    #[rustfmt::skip]
     let adagn_cases: &[(&str, [usize; 4], usize, NormAct, usize)] = &[
-        // 64x64
         ("64x64 Nano L0 [1,64,64,64] G=8 SiLU", [1, 64, 64, 64], 8, NormAct::Silu, 48),
         ("64x64 Small L1 [1,128,32,32] G=8 SiLU", [1, 128, 32, 32], 8, NormAct::Silu, 64),
         ("64x64 Nano P5 [1,192,8,8] G=8 GELU", [1, 192, 8, 8], 8, NormAct::Gelu, 96),
         ("64x64 Small P5 [1,256,8,8] G=8 GELU", [1, 256, 8, 8], 8, NormAct::Gelu, 96),
-        // 192x192
         ("192x192 Nano L0 [1,64,192,192] G=8 SiLU", [1, 64, 192, 192], 8, NormAct::Silu, 24),
         ("192x192 Small L2 [1,192,48,48] G=8 SiLU", [1, 192, 48, 48], 8, NormAct::Silu, 48),
         ("192x192 Small P5 [1,256,24,24] G=8 GELU", [1, 256, 24, 24], 8, NormAct::Gelu, 64),
-        // 320x96 (H=96, W=320)
         ("320x96 Nano L0 [1,64,96,320] G=8 SiLU", [1, 64, 96, 320], 8, NormAct::Silu, 24),
         ("320x96 Small L1 [1,128,48,160] G=8 SiLU", [1, 128, 48, 160], 8, NormAct::Silu, 32),
         ("320x96 Nano P5 [1,192,12,40] G=8 GELU", [1, 192, 12, 40], 8, NormAct::Gelu, 64),
-        // 640x192 (H=192, W=640)
         ("640x192 Nano L0 [1,64,192,640] G=8 SiLU", [1, 64, 192, 640], 8, NormAct::Silu, 16),
         ("640x192 Nano L1 [1,96,96,320] G=8 SiLU", [1, 96, 96, 320], 8, NormAct::Silu, 20),
         ("640x192 Small L2 [1,192,48,160] G=8 SiLU", [1, 192, 48, 160], 8, NormAct::Silu, 24),
         ("640x192 Small P5 [1,256,24,80] G=8 GELU", [1, 256, 24, 80], 8, NormAct::Gelu, 48),
     ];
-
     for &(label, [b, c, h, w], groups, act, repeats) in adagn_cases {
         let srcs = [
             common::dev_randn(dev, &[b, c, h, w], 0.0, 1.0, DType::F32, &mut rng),
@@ -111,60 +109,36 @@ fn main() {
         }
     }
 
-    println!("\n=== 2. Fused QK-RMSNorm + 2D-RoPE (`qk_rmsnorm_rope2d`) vs Unfused Composite ===");
-    println!(
-        "{:<44} {:<4} {:>10} {:>10} {:>8} {:>9} {:>9}",
-        "shape (World/Omni P5/DiT)", "dt", "unfused_us", "fused_us", "speedup", "dispatches", "max_err"
+    hdr(
+        "2. Fused QK-RMSNorm + 2D-RoPE (`qk_rmsnorm_rope2d`) vs Unfused Composite",
+        "shape (World/Omni P5/DiT)",
     );
+    #[rustfmt::skip]
     let qkr_cases: &[(&str, usize, usize, usize, usize, usize, usize)] = &[
-        // 64x64 P5 (8x8)
-        ("64x64 Nano P5 [1,4,8x8,48]", 1, 4, 8, 8, 48, 128),
-        ("64x64 Small P5 [1,4,8x8,64]", 1, 4, 8, 8, 64, 128),
-        ("64x64 Small B=4 [4,4,8x8,64]", 4, 4, 8, 8, 64, 96),
-        // 192x192 P5 (24x24)
-        ("192x192 Nano P5 [1,4,24x24,48]", 1, 4, 24, 24, 48, 96),
-        ("192x192 Small P5 [1,4,24x24,64]", 1, 4, 24, 24, 64, 96),
-        ("192x192 DiT-S [1,6,24x24,64]", 1, 6, 24, 24, 64, 96),
-        // 320x96 P5 (12x40)
-        ("320x96 Nano P5 [1,4,12x40,48]", 1, 4, 12, 40, 48, 96),
-        ("320x96 Small P5 [1,4,12x40,64]", 1, 4, 12, 40, 64, 96),
-        // 640x192 P5 (24x80)
-        ("640x192 Nano P5 [1,4,24x80,48]", 1, 4, 24, 80, 48, 64),
-        ("640x192 Small P5 [1,4,24x80,64]", 1, 4, 24, 80, 64, 64),
+        ("64x64 Nano P5 [1,4,8x8,48]", 1, 4, 8, 8, 48, 128), ("64x64 Small P5 [1,4,8x8,64]", 1, 4, 8, 8, 64, 128),
+        ("64x64 Small B=4 [4,4,8x8,64]", 4, 4, 8, 8, 64, 96), ("192x192 Nano P5 [1,4,24x24,48]", 1, 4, 24, 24, 48, 96),
+        ("192x192 Small P5 [1,4,24x24,64]", 1, 4, 24, 24, 64, 96), ("192x192 DiT-S [1,6,24x24,64]", 1, 6, 24, 24, 64, 96),
+        ("320x96 Nano P5 [1,4,12x40,48]", 1, 4, 12, 40, 48, 96), ("320x96 Small P5 [1,4,12x40,64]", 1, 4, 12, 40, 64, 96),
+        ("640x192 Nano P5 [1,4,24x80,48]", 1, 4, 24, 80, 48, 64), ("640x192 Small P5 [1,4,24x80,64]", 1, 4, 24, 80, 64, 64),
         ("640x192 Wide [1,8,24x80,128]", 1, 8, 24, 80, 128, 48),
     ];
-
     for &(label, b, heads, gh, gw, hd, repeats) in qkr_cases {
-        let seq = gh * gw;
-        let x0 = Tensor::randn([b, heads, seq, hd], 0.0, 1.0, &mut rng).to_device(dev).unwrap();
+        let x0 = Tensor::randn([b, heads, gh * gw, hd], 0.0, 1.0, &mut rng).to_device(dev).unwrap();
         let w0 = Tensor::randn([hd], 1.0, 0.1, &mut rng).to_device(dev).unwrap();
-        let mut rope_f32 = RoPE2d::new(hd, gh, gw).unwrap();
-        rope_f32.to_device(dev).unwrap();
-
+        let mut r = RoPE2d::new(hd, gh, gw).unwrap();
+        r.to_device(dev).unwrap();
         for &dt in dtypes {
-            let x = x0.to_dtype(dt).unwrap();
-            let w = w0.to_dtype(dt).unwrap();
+            let (x, w) = (x0.to_dtype(dt).unwrap(), w0.to_dtype(dt).unwrap());
             let norm = RmsNorm::from_tensors(hd, Some(w.clone()), 1e-6).unwrap();
-
             compare(
                 &ctx,
                 label,
                 dt,
                 repeats,
-                || rope_f32.apply(&norm.forward(&x).unwrap(), gh, gw).unwrap(),
+                || r.apply(&norm.forward(&x).unwrap(), gh, gw).unwrap(),
                 || {
-                    qk_rmsnorm_rope2d(
-                        &x,
-                        Some(&w),
-                        &rope_f32.cos_h,
-                        &rope_f32.sin_h,
-                        &rope_f32.cos_w,
-                        &rope_f32.sin_w,
-                        gh,
-                        gw,
-                        1e-6,
-                    )
-                    .unwrap()
+                    qk_rmsnorm_rope2d(&x, Some(&w), &r.cos_h, &r.sin_h, &r.cos_w, &r.sin_w, gh, gw, 1e-6)
+                        .unwrap()
                 },
             );
         }

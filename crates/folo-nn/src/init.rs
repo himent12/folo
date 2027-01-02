@@ -14,70 +14,32 @@ pub enum FanMode {
     FanOut,
 }
 
-/// `(fan_in, fan_out)` of a weight shape (`_calculate_fan_in_and_fan_out`). Rank-1 gives `(n, n)`.
-pub fn fans(shape: &Shape) -> (usize, usize) {
-    let d = shape.dims();
-    match d.len() {
-        0 => (1, 1),
-        1 => (d[0], d[0]),
-        _ => {
-            let rf: usize = d[2..].iter().product();
-            (d[1] * rf, d[0] * rf)
-        }
-    }
+/// Generates concise weight-initialisation functions while preserving doc comments.
+macro_rules! init_fns {
+    ($( $(#[$m:meta])* $vis:vis fn $name:ident ($($args:tt)*) -> $ret:ty { $($body:tt)* } )*) => {
+        $( $(#[$m])* $vis fn $name ($($args)*) -> $ret { $($body)* } )*
+    };
 }
 
-/// Recommended gain for leaky-ReLU slope `a` (`sqrt(2 / (1 + a²))`; `a = 0` is ReLU).
-pub fn leaky_relu_gain(a: f64) -> f64 {
-    (2.0 / (1.0 + a * a)).sqrt()
-}
-
-fn fan(shape: &Shape, mode: FanMode) -> Result<usize> {
-    let (fi, fo) = fans(shape);
-    let f = if mode == FanMode::FanIn { fi } else { fo };
-    invalid_if!(f == 0, "init: zero fan for shape {shape}");
-    Ok(f)
-}
-
-fn xavier_fan_sum(shape: &Shape) -> Result<f64> {
-    let (fi, fo) = fans(shape);
-    invalid_if!(fi + fo == 0, "init: zero fans for shape {shape}");
-    Ok((fi + fo) as f64)
-}
-
-/// `U(-bound, bound)` samples of `shape`.
-pub fn uniform(shape: impl Into<Shape>, bound: f64, rng: &mut Rng) -> Tensor {
-    let b = bound as f32;
-    Tensor::rand_uniform(shape, -b, b, rng)
-}
-
-/// `N(0, std²)` samples of `shape`.
-pub fn normal(shape: impl Into<Shape>, std: f64, rng: &mut Rng) -> Tensor {
-    Tensor::randn(shape, 0.0, std as f32, rng)
-}
-
-/// Kaiming (He) uniform: `U(-b, b)`, `b = gain · sqrt(3 / fan)`.
-pub fn kaiming_uniform(shape: impl Into<Shape>, a: f64, mode: FanMode, rng: &mut Rng) -> Result<Tensor> {
-    let shape = shape.into();
-    Ok(uniform(shape.clone(), leaky_relu_gain(a) * (3.0 / fan(&shape, mode)? as f64).sqrt(), rng))
-}
-
-/// Kaiming (He) normal: `N(0, std²)`, `std = gain / sqrt(fan)`.
-pub fn kaiming_normal(shape: impl Into<Shape>, a: f64, mode: FanMode, rng: &mut Rng) -> Result<Tensor> {
-    let shape = shape.into();
-    Ok(normal(shape.clone(), leaky_relu_gain(a) / (fan(&shape, mode)? as f64).sqrt(), rng))
-}
-
-/// Xavier (Glorot) uniform: `U(-b, b)`, `b = gain · sqrt(6 / (fan_in + fan_out))`.
-pub fn xavier_uniform(shape: impl Into<Shape>, gain: f64, rng: &mut Rng) -> Result<Tensor> {
-    let shape = shape.into();
-    Ok(uniform(shape.clone(), gain * (6.0 / xavier_fan_sum(&shape)?).sqrt(), rng))
-}
-
-/// Xavier (Glorot) normal: `N(0, std²)`, `std = gain · sqrt(2 / (fan_in + fan_out))`.
-pub fn xavier_normal(shape: impl Into<Shape>, gain: f64, rng: &mut Rng) -> Result<Tensor> {
-    let shape = shape.into();
-    Ok(normal(shape.clone(), gain * (2.0 / xavier_fan_sum(&shape)?).sqrt(), rng))
+init_fns! {
+    /// `(fan_in, fan_out)` of a weight shape (`_calculate_fan_in_and_fan_out`). Rank-1 gives `(n, n)`.
+    pub fn fans(shape: &Shape) -> (usize, usize) { let d = shape.dims(); match d.len() { 0 => (1, 1), 1 => (d[0], d[0]), _ => { let rf: usize = d[2..].iter().product(); (d[1] * rf, d[0] * rf) } } }
+    /// Recommended gain for leaky-ReLU slope `a` (`sqrt(2 / (1 + a²))`; `a = 0` is ReLU).
+    pub fn leaky_relu_gain(a: f64) -> f64 { (2.0 / (1.0 + a * a)).sqrt() }
+    fn fan(shape: &Shape, mode: FanMode) -> Result<usize> { let (fi, fo) = fans(shape); let f = if mode == FanMode::FanIn { fi } else { fo }; invalid_if!(f == 0, "init: zero fan for shape {shape}"); Ok(f) }
+    fn xavier_fan_sum(shape: &Shape) -> Result<f64> { let (fi, fo) = fans(shape); invalid_if!(fi + fo == 0, "init: zero fans for shape {shape}"); Ok((fi + fo) as f64) }
+    /// `U(-bound, bound)` samples of `shape`.
+    pub fn uniform(shape: impl Into<Shape>, bound: f64, rng: &mut Rng) -> Tensor { let b = bound as f32; Tensor::rand_uniform(shape, -b, b, rng) }
+    /// `N(0, std²)` samples of `shape`.
+    pub fn normal(shape: impl Into<Shape>, std: f64, rng: &mut Rng) -> Tensor { Tensor::randn(shape, 0.0, std as f32, rng) }
+    /// Kaiming (He) uniform: `U(-b, b)`, `b = gain · sqrt(3 / fan)`.
+    pub fn kaiming_uniform(shape: impl Into<Shape>, a: f64, mode: FanMode, rng: &mut Rng) -> Result<Tensor> { let shape = shape.into(); Ok(uniform(shape.clone(), leaky_relu_gain(a) * (3.0 / fan(&shape, mode)? as f64).sqrt(), rng)) }
+    /// Kaiming (He) normal: `N(0, std²)`, `std = gain / sqrt(fan)`.
+    pub fn kaiming_normal(shape: impl Into<Shape>, a: f64, mode: FanMode, rng: &mut Rng) -> Result<Tensor> { let shape = shape.into(); Ok(normal(shape.clone(), leaky_relu_gain(a) / (fan(&shape, mode)? as f64).sqrt(), rng)) }
+    /// Xavier (Glorot) uniform: `U(-b, b)`, `b = gain · sqrt(6 / (fan_in + fan_out))`.
+    pub fn xavier_uniform(shape: impl Into<Shape>, gain: f64, rng: &mut Rng) -> Result<Tensor> { let shape = shape.into(); Ok(uniform(shape.clone(), gain * (6.0 / xavier_fan_sum(&shape)?).sqrt(), rng)) }
+    /// Xavier (Glorot) normal: `N(0, std²)`, `std = gain · sqrt(2 / (fan_in + fan_out))`.
+    pub fn xavier_normal(shape: impl Into<Shape>, gain: f64, rng: &mut Rng) -> Result<Tensor> { let shape = shape.into(); Ok(normal(shape.clone(), gain * (2.0 / xavier_fan_sum(&shape)?).sqrt(), rng)) }
 }
 
 /// Seeded Orthogonal initialization (Saxe et al. 2014; Mezzadri 2007; thin Householder QR in `f64`).
@@ -202,30 +164,18 @@ fn householder_qr_thin_q(a: &mut [f64], m: usize, n: usize, gain: f64) -> Vec<f6
     q
 }
 
-/// Default conv/linear uniform bound `1 / sqrt(fan_in)` (docs/MODEL.md §2.9).
-pub fn default_conv_bound(fan_in: usize) -> f64 {
-    1.0 / (fan_in.max(1) as f64).sqrt()
-}
-
-/// Overwrite every element of `t` with `value` under `no_grad`.
-pub fn constant_(t: &Tensor, value: f32) -> Result<()> {
-    let _g = no_grad();
-    Ok(t.fill_assign(value)?)
-}
-
-/// Overwrite `t` with `src` under `no_grad`.
-pub fn copy_(t: &Tensor, src: &Tensor) -> Result<()> {
-    let _g = no_grad();
-    Ok(t.copy_from(src)?)
-}
-
 /// Box-regression output bias prior of docs/MODEL.md §6.5 (`2.0`).
 pub const BOX_BIAS_PRIOR: f32 = 2.0;
 
-/// Class-output bias prior of docs/MODEL.md §6.5: `ln(5 / nc / (640 / stride)²)`.
-pub fn cls_bias_prior(num_classes: usize, stride: u32) -> f32 {
-    let cells = 640.0 / stride as f64;
-    (5.0 / num_classes as f64 / (cells * cells)).ln() as f32
+init_fns! {
+    /// Default conv/linear uniform bound `1 / sqrt(fan_in)` (docs/MODEL.md §2.9).
+    pub fn default_conv_bound(fan_in: usize) -> f64 { 1.0 / (fan_in.max(1) as f64).sqrt() }
+    /// Overwrite every element of `t` with `value` under `no_grad`.
+    pub fn constant_(t: &Tensor, value: f32) -> Result<()> { let _g = no_grad(); Ok(t.fill_assign(value)?) }
+    /// Overwrite `t` with `src` under `no_grad`.
+    pub fn copy_(t: &Tensor, src: &Tensor) -> Result<()> { let _g = no_grad(); Ok(t.copy_from(src)?) }
+    /// Class-output bias prior of docs/MODEL.md §6.5: `ln(5 / nc / (640 / stride)²)`.
+    pub fn cls_bias_prior(num_classes: usize, stride: u32) -> f32 { let cells = 640.0 / stride as f64; (5.0 / num_classes as f64 / (cells * cells)).ln() as f32 }
 }
 
 #[cfg(test)]
@@ -235,33 +185,9 @@ mod tests {
     fn mean_sq(v: &[f32]) -> f64 {
         v.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / v.len() as f64
     }
-
     fn randn_f64(m: usize, n: usize, rng: &mut Rng) -> Vec<f64> {
         Tensor::randn([m, n], 0.0, 1.0, rng).to_vec::<f32>().unwrap().into_iter().map(f64::from).collect()
     }
-
-    #[test]
-    fn bounds_and_priors() {
-        assert_eq!(fans(&Shape::new(&[16, 3, 3, 3])), (27, 144));
-        let mut rng = Rng::seed(1);
-        let v = kaiming_uniform([64, 8, 3, 3], 5f64.sqrt(), FanMode::FanIn, &mut rng)
-            .unwrap()
-            .to_vec::<f32>()
-            .unwrap();
-        let b = default_conv_bound(72) as f32;
-        assert!(v.iter().all(|x| x.abs() <= b * (1.0 + 1e-6)) && v.iter().any(|x| x.abs() > 0.9 * b));
-        assert_eq!(uniform([64, 8, 3, 3], 1.0 / 72f64.sqrt(), &mut Rng::seed(1)).to_vec::<f32>().unwrap(), v);
-        for (nc, s, want) in [(80, 8, -11.5366), (80, 16, -10.1503), (80, 32, -8.7641), (4, 8, -8.5409)] {
-            assert!((cls_bias_prior(nc, s) - want).abs() < 1e-4);
-        }
-        let n = kaiming_normal([2000, 50], 0.0, FanMode::FanIn, &mut rng).unwrap().to_vec::<f32>().unwrap();
-        assert!((mean_sq(&n) - 2.0 / 50.0).abs() < 2e-3);
-        let x = xavier_uniform([30, 20], 1.0, &mut rng).unwrap().to_vec::<f32>().unwrap();
-        assert!(x.iter().all(|v| v.abs() <= (6.0f32 / 50.0).sqrt()));
-        let xn = xavier_normal([400, 600], 1.0, &mut rng).unwrap().to_vec::<f32>().unwrap();
-        assert!((mean_sq(&xn) - 2.0 / 1000.0).abs() < 1e-4);
-    }
-
     fn assert_gram(
         dim: usize,
         inner: usize,
@@ -281,7 +207,41 @@ mod tests {
     }
 
     #[test]
-    fn orthogonal_2d_4d_orthogonality_gain_and_determinism() {
+    fn bounds_priors_and_orthogonal_shapes() {
+        assert_eq!(fans(&Shape::new(&[16, 3, 3, 3])), (27, 144));
+        let mut rng = Rng::seed(1);
+        let v = kaiming_uniform([64, 8, 3, 3], 5f64.sqrt(), FanMode::FanIn, &mut rng)
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap();
+        let b = default_conv_bound(72) as f32;
+        assert!(v.iter().all(|x| x.abs() <= b * (1.0 + 1e-6)) && v.iter().any(|x| x.abs() > 0.9 * b));
+        assert_eq!(uniform([64, 8, 3, 3], 1.0 / 72f64.sqrt(), &mut Rng::seed(1)).to_vec::<f32>().unwrap(), v);
+        for (nc, s, want) in [(80, 8, -11.5366), (80, 16, -10.1503), (80, 32, -8.7641), (4, 8, -8.5409)] {
+            assert!((cls_bias_prior(nc, s) - want).abs() < 1e-4);
+        }
+        assert!(
+            (mean_sq(
+                &kaiming_normal([2000, 50], 0.0, FanMode::FanIn, &mut rng).unwrap().to_vec::<f32>().unwrap()
+            ) - 2.0 / 50.0)
+                .abs()
+                < 2e-3
+        );
+        assert!(
+            xavier_uniform([30, 20], 1.0, &mut rng)
+                .unwrap()
+                .to_vec::<f32>()
+                .unwrap()
+                .iter()
+                .all(|v| v.abs() <= (6.0f32 / 50.0).sqrt())
+        );
+        assert!(
+            (mean_sq(&xavier_normal([400, 600], 1.0, &mut rng).unwrap().to_vec::<f32>().unwrap())
+                - 2.0 / 1000.0)
+                .abs()
+                < 1e-4
+        );
+
         let (mut rng, gain_relu) = (Rng::seed(2026), leaky_relu_gain(0.0));
         for &(dims, gain) in &[
             (&[16, 16][..], 1.0),
@@ -320,10 +280,7 @@ mod tests {
     fn columnwise_qr_thin_q(a: &mut [f64], m: usize, n: usize, gain: f64) -> Vec<f64> {
         let reflect = |mat: &mut [f64], v: &[f64], k: usize, first: usize, beta: f64| {
             for j in first..n {
-                let mut dot = mat[k * n + j];
-                for i in k + 1..m {
-                    dot += v[i] * mat[i * n + j];
-                }
+                let dot = (k + 1..m).fold(mat[k * n + j], |acc, i| acc + v[i] * mat[i * n + j]);
                 let tau = beta * dot;
                 mat[k * n + j] -= tau;
                 for i in k + 1..m {
@@ -359,13 +316,12 @@ mod tests {
     }
 
     #[test]
-    fn householder_qr_matches_columnwise_reflections_bit_for_bit() {
+    fn householder_qr_bit_exact_positive_diag_and_validation() {
         let mut rng = Rng::seed(124);
         for (m, n) in [(1, 1), (2, 1), (5, 5), (9, 4), (17, 13), (40, 33), (64, 64), (130, 37)] {
             for sparse in [false, true] {
                 let mut a = randn_f64(m, n, &mut rng);
                 if sparse {
-                    // A zero column and dependent ones.
                     a.iter_mut().enumerate().filter(|(at, _)| at % n % 3 == 1).for_each(|(_, x)| *x = 0.0);
                 }
                 let (got, want) = (
@@ -378,10 +334,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn householder_qr_positive_diagonal_and_rank_deficient_orthogonality() {
         let (m, n, mut rng) = (10usize, 6usize, Rng::seed(123));
         let orig = randn_f64(m, n, &mut rng);
         let q = householder_qr_thin_q(&mut orig.clone(), m, n, 1.0);

@@ -195,46 +195,42 @@ pub(super) fn check_lb_plain(ctx: &Ctx, sb: &Buf, src: &[u8], d: &LetterboxDesc,
 }
 
 #[test]
-fn u8_to_float_scale_parity_and_slack_safety() {
-    let (ctx, scale) = (gpu!(), 1.0 / 255.0);
+fn vision_u8_rgb8_letterbox_and_cast_parity() {
+    let (ctx, scale, mut rng) = (gpu!(), 1.0 / 255.0, Rng::new(0x5eed_cafe_1234));
     let src: Vec<u8> = (0..320usize).map(|i| (i % 256) as u8).collect();
     let sb = ctx.upload(&src).unwrap();
     #[rustfmt::skip]
-    let cases = [
+    let u8_cases = [
         (256, 0, 0), (256, 4, 4), (0, 0, 0), (1, 0, 0), (3, 4, 0),
         (5, 0, 1), (257, 4, 3), (13, 1, 0), (17, 2, 2), (259, 3, 5),
     ];
     for &dt in f16_dtypes(&ctx) {
-        for (n, so, oo) in cases {
-            let want = cpu_scale(&src[so..so + n], scale, dt);
-            let run = |o: &Buf| u8_to_float_scale(&ctx, sb.raw(), o, n, so, oo, scale, dt).unwrap();
-            check_sent(&ctx, (oo, n, 7), (-17.25, dt), &want, run);
+        for (n, so, oo) in u8_cases {
+            check_sent(&ctx, (oo, n, 7), (-17.25, dt), &cpu_scale(&src[so..so + n], scale, dt), |o| {
+                u8_to_float_scale(&ctx, sb.raw(), o, n, so, oo, scale, dt).unwrap()
+            });
         }
         for n in [0usize, 1, 3, 15, 256, 261] {
             let buf = upload_u8_scaled(&ctx, &src[..n], scale, dt).unwrap();
             if n > 0 {
-                let got = read_dtype(&ctx, buf.raw(), n, dt);
-                assert_vision_parity(&got, &cpu_scale(&src[..n], scale, dt), dt);
+                assert_vision_parity(
+                    &read_dtype(&ctx, buf.raw(), n, dt),
+                    &cpu_scale(&src[..n], scale, dt),
+                    dt,
+                );
             }
         }
-    }
-    let (ts, td, ok) = (ctx.alloc(4).unwrap(), ctx.alloc(4).unwrap(), ctx.alloc(4096).unwrap());
-    assert!(u8_to_float_scale(&ctx, ts.raw(), td.raw(), 128, 0, 0, scale, DType::F32).is_err());
-    assert!(u8_to_float_scale(&ctx, ts.raw(), ok.raw(), 512, 0, 0, scale, DType::F32).is_err());
-    assert_registered(&ctx);
-}
-
-#[test]
-fn rgb8_hwc_to_chw_norm_parity_and_slack_safety() {
-    let (ctx, scale, mut rng) = (gpu!(), 1.0 / 255.0, Rng::new(0x5eed_cafe_1234));
-    for &dt in f16_dtypes(&ctx) {
         for (b, h, w, so, oo) in RGB8_CASES {
             let total = b * h * w * 3;
-            let src: Vec<u8> = (0..so + total + 5).map(|_| (rng.next_u64() & 0xff) as u8).collect();
-            let sb = ctx.upload(&src).unwrap();
-            let want = cpu_hwc_to_chw(&src[so..so + total], (b, h, w), scale, dt);
-            let run = |o: &Buf| rgb8_hwc_to_chw_norm(&ctx, sb.raw(), o, b, h, w, so, oo, scale, dt).unwrap();
-            check_sent(&ctx, (oo, total, 6), (-11.5, dt), &want, run);
+            let s: Vec<u8> = (0..so + total + 5).map(|_| (rng.next_u64() & 0xff) as u8).collect();
+            let sbuf = ctx.upload(&s).unwrap();
+            check_sent(
+                &ctx,
+                (oo, total, 6),
+                (-11.5, dt),
+                &cpu_hwc_to_chw(&s[so..so + total], (b, h, w), scale, dt),
+                |o| rgb8_hwc_to_chw_norm(&ctx, sbuf.raw(), o, b, h, w, so, oo, scale, dt).unwrap(),
+            );
         }
         for (b, h, w) in [(2, 8, 8), (2, 5, 7), (0, 4, 4)] {
             let rgb: Vec<u8> = (0..b * h * w * 3).map(|i| ((i * 37 + 13) % 256) as u8).collect();
@@ -247,30 +243,75 @@ fn rgb8_hwc_to_chw_norm_parity_and_slack_safety() {
                 );
             }
         }
+        let mut arng = Rng::new(0xaff1_0e25_5001);
+        for &(sc, bias) in &[(2.0 / 255.0, -1.0), (1.0 / 255.0, 0.0), (1.0 / 128.0, 0.25)] {
+            for (b, h, w, so, oo) in RGB8_CASES {
+                let total = b * h * w * 3;
+                let mut s: Vec<u8> = (0..so + total + 5).map(|_| (arng.next_u64() & 0xff) as u8).collect();
+                for (k, &edge) in [0u8, 1, 127, 128, 254, 255].iter().enumerate().take(total) {
+                    s[so + k] = edge;
+                }
+                let sbuf = ctx.upload(&s).unwrap();
+                check_sent_with(
+                    &ctx,
+                    (oo, total, 6),
+                    (-13.75, dt),
+                    |o| rgb8_hwc_to_chw_affine(&ctx, sbuf.raw(), o, b, h, w, so, oo, sc, bias, dt).unwrap(),
+                    |sl| assert_affine_parity(sl, &s[so..so + total], (b, h, w), sc, bias, dt),
+                );
+            }
+        }
     }
+    let (ts, td, ok) = (ctx.alloc(4).unwrap(), ctx.alloc(4).unwrap(), ctx.alloc(4096).unwrap());
+    assert!(u8_to_float_scale(&ctx, ts.raw(), td.raw(), 128, 0, 0, scale, DType::F32).is_err());
+    assert!(u8_to_float_scale(&ctx, ts.raw(), ok.raw(), 512, 0, 0, scale, DType::F32).is_err());
     assert!(upload_rgb8_hwc_to_chw_norm(&ctx, &[0u8; 5], 1, 2, 2, scale, DType::F32).is_err());
-    assert_registered(&ctx);
-}
 
-#[test]
-fn letterbox_prefilter_specialized_and_plain_parity() {
-    let ctx = gpu!();
-    let src: Vec<u8> = (0..10 * 8 * 3).map(|i| ((i * 53 + 7) % 256) as u8).collect();
-    let sb = ctx.upload(&src).unwrap();
+    let lsrc: Vec<u8> = (0..10 * 8 * 3).map(|i| ((i * 53 + 7) % 256) as u8).collect();
+    let lsb = ctx.upload(&lsrc).unwrap();
     for (fx, fy, rw, rh, ow, oh, px, py) in [(1, 1, 6, 4, 8, 6, 1, 1), (2, 2, 4, 3, 6, 5, 1, 1)] {
         let tx = make_taps(rw, 10usize.div_ceil(fx), |x| ((x * 733) % 2049) as u32);
         let ty = make_taps(rh, 8usize.div_ceil(fy), |y| ((y * 911) % 2049) as u32);
-        let d = lb_desc([[10, 8], [ow, oh], [px, py]], [[rw, rh], [fx, fy], [0, 0]]);
-        check_lb_plain(&ctx, sb.raw(), &src, &d, (&tx, &ty));
+        check_lb_plain(
+            &ctx,
+            lsb.raw(),
+            &lsrc,
+            &lb_desc([[10, 8], [ow, oh], [px, py]], [[rw, rh], [fx, fy], [0, 0]]),
+            (&tx, &ty),
+        );
     }
-    let (st, so) = (ctx.alloc(256).unwrap(), ctx.alloc(256).unwrap());
-    let base = lb_desc([[2, 2], [2, 2], [0, 0]], [[2, 2], [1, 1], [0, 0]]);
+    let (st, so, base) = (
+        ctx.alloc(256).unwrap(),
+        ctx.alloc(256).unwrap(),
+        lb_desc([[2, 2], [2, 2], [0, 0]], [[2, 2], [1, 1], [0, 0]]),
+    );
     for bad in [
         LetterboxDesc { src_offset: (u32::MAX - 7) as usize, ..base },
         LetterboxDesc { taps: (u32::MAX - 4) as usize, ..base },
         LetterboxDesc { out_offset: (u32::MAX - 4) as usize, ..base },
     ] {
-        assert!(letterbox_rgb8(&ctx, sb.raw(), st.raw(), so.raw(), &bad, DType::F32).is_err());
+        assert!(letterbox_rgb8(&ctx, lsb.raw(), st.raw(), so.raw(), &bad, DType::F32).is_err());
+    }
+
+    let bytes: Vec<u8> = (0u8..=255).collect();
+    let cb = ctx.upload(&bytes).unwrap();
+    for (to, elem) in [(DType::F32, Elem::F32), (DType::F16, Elem::F16)] {
+        for (off, n) in [(0, 256), (4, 252), (0, 255), (1, 17), (3, 16)] {
+            let dst = ctx.alloc(elem.buffer_bytes(n).unwrap().max(4)).unwrap();
+            strided::cast(&ctx, cb.raw(), Elem::U8, off, dst.raw(), elem, n).unwrap();
+            let sl = &bytes[off..off + n];
+            if to == DType::F32 {
+                assert_eq!(
+                    read_pod::<f32>(&ctx, dst.raw(), n),
+                    sl.iter().map(|&b| b as f32).collect::<Vec<_>>()
+                );
+            } else {
+                assert_eq!(
+                    read_pod::<u16>(&ctx, dst.raw(), n),
+                    sl.iter().map(|&b| half::f16::from_f32(b as f32).to_bits()).collect::<Vec<_>>()
+                );
+            }
+        }
     }
     assert_registered(&ctx);
 }
@@ -307,28 +348,6 @@ fn letterbox_two_pass_prefilter_vec4_f16_offsets_and_dispatch_paths() {
                 let ns = trace_names(&ctx, || letterbox_rgb8(&ctx, sb.raw(), tb.raw(), ob, &d, dt).unwrap());
                 assert_eq!(ns, exp);
             });
-        }
-    }
-    assert_registered(&ctx);
-}
-
-#[test]
-fn strided_cast_u8_to_float_vec4_and_odd_exact() {
-    let ctx = gpu!();
-    let bytes: Vec<u8> = (0u8..=255).collect();
-    let sb = ctx.upload(&bytes).unwrap();
-    for (to, elem) in [(DType::F32, Elem::F32), (DType::F16, Elem::F16)] {
-        for (off, n) in [(0, 256), (4, 252), (0, 255), (1, 17), (3, 16)] {
-            let dst = ctx.alloc(elem.buffer_bytes(n).unwrap().max(4)).unwrap();
-            strided::cast(&ctx, sb.raw(), Elem::U8, off, dst.raw(), elem, n).unwrap();
-            let sl = &bytes[off..off + n];
-            if to == DType::F32 {
-                let want: Vec<f32> = sl.iter().map(|&b| b as f32).collect();
-                assert_eq!(read_pod::<f32>(&ctx, dst.raw(), n), want);
-            } else {
-                let want: Vec<u16> = sl.iter().map(|&b| half::f16::from_f32(b as f32).to_bits()).collect();
-                assert_eq!(read_pod::<u16>(&ctx, dst.raw(), n), want);
-            }
         }
     }
     assert_registered(&ctx);
@@ -414,32 +433,6 @@ fn letterbox_rgb8_identity_batch_uses_single_rgb8_hwc_to_chw_dispatch() {
         0.0,
         0.0,
     );
-}
-
-#[test]
-fn rgb8_hwc_to_chw_affine_parity_vec4_scalar_and_slack_safety() {
-    let (ctx, mut rng) = (gpu!(), Rng::new(0xaff1_0e25_5001));
-    let params = [(2.0 / 255.0, -1.0), (1.0 / 255.0, 0.0), (1.0 / 128.0, 0.25)];
-    for &dt in f16_dtypes(&ctx) {
-        for &(scale, bias) in &params {
-            for (b, h, w, so, oo) in RGB8_CASES {
-                let total = b * h * w * 3;
-                let mut src: Vec<u8> = (0..so + total + 5).map(|_| (rng.next_u64() & 0xff) as u8).collect();
-                for (k, &edge) in [0u8, 1, 127, 128, 254, 255].iter().enumerate().take(total) {
-                    src[so + k] = edge;
-                }
-                let sb = ctx.upload(&src).unwrap();
-                check_sent_with(
-                    &ctx,
-                    (oo, total, 6),
-                    (-13.75, dt),
-                    |o| rgb8_hwc_to_chw_affine(&ctx, sb.raw(), o, b, h, w, so, oo, scale, bias, dt).unwrap(),
-                    |sl| assert_affine_parity(sl, &src[so..so + total], (b, h, w), scale, bias, dt),
-                );
-            }
-        }
-    }
-    assert_registered(&ctx);
 }
 
 #[test]

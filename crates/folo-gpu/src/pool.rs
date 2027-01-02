@@ -496,45 +496,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn size_classes_bound_slack() {
-        for (b, want) in [
-            (0, 256),
-            (256, 256),
-            (257, 512),
-            (1 << 20, 1 << 20),
-            ((1 << 20) + 1, (1 << 20) + (1 << 18)),
-            (3 << 20, 3 << 20),
-            (u64::MAX, u64::MAX),
-            ((1 << 62) + 1, (1 << 62) + 1),
-        ] {
-            assert_eq!(size_class(b), want);
-        }
+    fn size_classes_and_next_class_bounds() {
+        #[rustfmt::skip]
+        let classes = [
+            (0, 256), (256, 256), (257, 512), (1 << 20, 1 << 20),
+            ((1 << 20) + 1, (1 << 20) + (1 << 18)), (3 << 20, 3 << 20),
+            (u64::MAX, u64::MAX), ((1 << 62) + 1, (1 << 62) + 1),
+        ];
+        classes.into_iter().for_each(|(b, want)| assert_eq!(size_class(b), want));
         let mut prev = 0;
         for b in (1..5_000_000u64).step_by(9973) {
             let c = size_class(b);
-            assert!(c >= b && c.is_multiple_of(256) && c >= prev, "{b} -> {c}");
-            assert!(c as f64 <= (b as f64 * 1.25).max(256.0) + 256.0, "{b} -> {c}");
+            assert!(
+                c >= b
+                    && c.is_multiple_of(256)
+                    && c >= prev
+                    && (c as f64) <= (b as f64 * 1.25).max(256.0) + 256.0,
+                "{b} -> {c}"
+            );
             prev = c;
         }
-    }
-
-    #[test]
-    fn next_size_class_steps_at_most_25_percent() {
-        for (c, want) in [
-            (256, None),
-            (512, None),
-            (768, None),
-            (1024, Some(1280)),
-            (1280, Some(1536)),
-            (1536, Some(1792)),
-            (1792, Some(2048)),
-            (1 << 20, Some((1 << 20) + (1 << 18))),
-            (4 << 20, Some(5 << 20)),
-            (1 << 62, None),
-            (u64::MAX, None),
-        ] {
-            assert_eq!(next_size_class(c), want);
-        }
+        #[rustfmt::skip]
+        let nexts = [
+            (256, None), (512, None), (768, None), (1024, Some(1280)), (1280, Some(1536)),
+            (1536, Some(1792)), (1792, Some(2048)), (1 << 20, Some((1 << 20) + (1 << 18))),
+            (4 << 20, Some(5 << 20)), (1 << 62, None), (u64::MAX, None),
+        ];
+        nexts.into_iter().for_each(|(c, want)| assert_eq!(next_size_class(c), want));
         for b in (1024..8_000_000u64).step_by(17_389) {
             let c = size_class(b);
             let next = next_size_class(c).expect("quarter-step class >= 1024 has next");
@@ -543,42 +531,37 @@ mod tests {
     }
 
     #[test]
-    fn cache_cap_for_bounds_total_held_and_saturates_under_soft_limit() {
+    fn cache_cap_and_high_water_decay() {
         const MIB: u64 = 1 << 20;
         const GIB: u64 = 1 << 30;
         let vram = Arc::new(VramCounters::default());
         let pool = BufferPool::with_vram(2 * GIB, vram.clone());
-        for (live, hw, need, want) in [
-            (512 * MIB, 512 * MIB, 1024 * MIB, 1536 * MIB),
-            (4 * GIB, 4 * GIB, 4 * GIB, 0),
-            (4 * GIB, 4 * GIB, 5 * GIB, GIB),
-            (4 * GIB, 4 * GIB, 6 * GIB, 2 * GIB),
-            (4 * GIB, 4 * GIB, 12 * GIB, 2 * GIB),
-        ] {
-            assert_eq!(pool.cache_cap_for(live, hw, need), want);
-        }
-        for live in [GIB, 2 * GIB, 4 * GIB, 5 * GIB, 6 * GIB] {
-            assert_eq!(live + pool.cache_cap_for(live, 6 * GIB, 7 * GIB), 7 * GIB, "live={live}");
-        }
+        #[rustfmt::skip]
+        let caps = [
+            (512 * MIB, 512 * MIB, 1024 * MIB, 1536 * MIB), (4 * GIB, 4 * GIB, 4 * GIB, 0),
+            (4 * GIB, 4 * GIB, 5 * GIB, GIB), (4 * GIB, 4 * GIB, 6 * GIB, 2 * GIB), (4 * GIB, 4 * GIB, 12 * GIB, 2 * GIB),
+        ];
+        caps.into_iter().for_each(|(l, hw, n, w)| assert_eq!(pool.cache_cap_for(l, hw, n), w));
+        [GIB, 2 * GIB, 4 * GIB, 5 * GIB, 6 * GIB]
+            .into_iter()
+            .for_each(|l| assert_eq!(l + pool.cache_cap_for(l, 6 * GIB, 7 * GIB), 7 * GIB));
         vram.soft_limit_bytes.store(3 * GIB, Ordering::Relaxed);
-        for (live, hw, need, want) in [
-            (GIB, GIB, 2 * GIB, GIB),
-            (2560 * MIB, 2560 * MIB, 3 * GIB, 512 * MIB),
-            (3 * GIB, 3 * GIB, 4 * GIB, 0),
-            (4 * GIB, 4 * GIB, 8 * GIB, 0),
-        ] {
-            assert_eq!(pool.cache_cap_for(live, hw, need), want);
-        }
+        #[rustfmt::skip]
+        let soft_caps = [
+            (GIB, GIB, 2 * GIB, GIB), (2560 * MIB, 2560 * MIB, 3 * GIB, 512 * MIB),
+            (3 * GIB, 3 * GIB, 4 * GIB, 0), (4 * GIB, 4 * GIB, 8 * GIB, 0),
+        ];
+        soft_caps.into_iter().for_each(|(l, hw, n, w)| assert_eq!(pool.cache_cap_for(l, hw, n), w));
         vram.soft_limit_bytes.store(1, Ordering::Relaxed);
-        assert_eq!(pool.cache_cap_for(10 * GIB, 10 * GIB, 20 * GIB), 0);
-        assert_eq!(pool.cache_cap_for(u64::MAX, u64::MAX, u64::MAX), 0);
-    }
+        assert_eq!(
+            (
+                pool.cache_cap_for(10 * GIB, 10 * GIB, 20 * GIB),
+                pool.cache_cap_for(u64::MAX, u64::MAX, u64::MAX)
+            ),
+            (0, 0)
+        );
 
-    #[test]
-    fn high_water_decays_after_spike_without_thrashing_steady_cycles() {
-        const MIB: u64 = 1 << 20;
-        let usage = wgpu::BufferUsages::STORAGE;
-        let mut pool = BufferPool::new(1024);
+        let (usage, mut pool) = (wgpu::BufferUsages::STORAGE, BufferPool::new(1024));
         pool.record_lent(80 * MIB, usage);
         assert_eq!(pool.high_water, 80 * MIB);
         pool.release_live(80 * MIB, usage);
@@ -588,9 +571,7 @@ mod tests {
             pool.roll_window(false);
             assert_eq!(pool.high_water, want * MIB);
         }
-        for _ in 0..30 {
-            pool.roll_window(false);
-        }
+        (0..30).for_each(|_| pool.roll_window(false));
         assert_eq!(pool.high_water, 16 * MIB);
         for _ in 0..6 {
             pool.record_lent(24 * MIB, usage);

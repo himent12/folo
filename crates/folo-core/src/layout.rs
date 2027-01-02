@@ -18,37 +18,33 @@ impl Clone for Layout {
     }
 }
 
-macro_rules! layout_getters {
-    ($($doc:literal pub fn $name:ident(&$self:ident) -> $ret:ty { $body:expr })*) => {
-        $(#[doc = $doc] #[inline] pub fn $name(&$self) -> $ret { $body })*
+/// Generates concise layout methods while preserving doc comments.
+macro_rules! layout_fns {
+    ($($($doc:literal)? $(#[$m:meta])* $vis:vis fn $name:ident ($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* })*) => {
+        $($(#[doc = $doc])? $(#[$m])* $vis fn $name ($($args)*) $(-> $ret)? { $($body)* })*
     };
 }
 
 impl Layout {
-    /// Row-major layout at offset 0.
-    pub fn contiguous(shape: impl Into<Shape>) -> Self {
-        let shape = shape.into();
-        Layout { strides: shape.contiguous_strides(), shape, offset: 0 }
-    }
-
-    /// Row-major layout starting at `offset`.
-    pub(crate) fn contiguous_at(shape: Shape, offset: usize) -> Self {
-        Layout { strides: shape.contiguous_strides(), shape, offset }
-    }
-
-    /// A layout from raw parts; caller must keep it inside storage bounds.
-    pub fn new(shape: Shape, strides: DimVec, offset: usize) -> Self {
-        assert_eq!(shape.rank(), strides.len(), "Layout::new: rank of shape and strides differ");
-        Layout { shape, strides, offset }
-    }
-
-    layout_getters! {
-        "Logical shape." pub fn shape(&self) -> &Shape { &self.shape }
-        "Logical dimensions." pub fn dims(&self) -> &[usize] { self.shape.dims() }
-        "Strides in elements, one per dimension." pub fn strides(&self) -> &[usize] { &self.strides }
-        "Element offset of `[0, 0, ..]`." pub fn offset(&self) -> usize { self.offset }
-        "Number of logical elements." pub fn numel(&self) -> usize { self.shape.numel() }
-        "Rank." pub fn rank(&self) -> usize { self.shape.rank() }
+    layout_fns! {
+        "Row-major layout at offset 0." pub fn contiguous(shape: impl Into<Shape>) -> Self { let shape = shape.into(); Layout { strides: shape.contiguous_strides(), shape, offset: 0 } }
+        "Row-major layout starting at `offset`." pub(crate) fn contiguous_at(shape: Shape, offset: usize) -> Self { Layout { strides: shape.contiguous_strides(), shape, offset } }
+        "A layout from raw parts; caller must keep it inside storage bounds." pub fn new(shape: Shape, strides: DimVec, offset: usize) -> Self { assert_eq!(shape.rank(), strides.len(), "Layout::new: rank of shape and strides differ"); Layout { shape, strides, offset } }
+        "Logical shape." #[inline] pub fn shape(&self) -> &Shape { &self.shape }
+        "Logical dimensions." #[inline] pub fn dims(&self) -> &[usize] { self.shape.dims() }
+        "Strides in elements, one per dimension." #[inline] pub fn strides(&self) -> &[usize] { &self.strides }
+        "Element offset of `[0, 0, ..]`." #[inline] pub fn offset(&self) -> usize { self.offset }
+        "Number of logical elements." #[inline] pub fn numel(&self) -> usize { self.shape.numel() }
+        "Rank." #[inline] pub fn rank(&self) -> usize { self.shape.rank() }
+        "`Some(start..end)` of the storage range if contiguous." pub fn contiguous_range(&self) -> Option<std::ops::Range<usize>> { self.is_contiguous().then(|| self.offset..self.offset + self.numel()) }
+        "True if the layout fits a storage of `len` elements." pub fn fits(&self, len: usize) -> bool { self.storage_extent().is_some_and(|e| e <= len) }
+        "True if some dimension of size > 1 has stride 0." pub fn has_broadcast(&self) -> bool { self.shape.dims().iter().zip(&self.strides).any(|(&d, &s)| d > 1 && s == 0) }
+        pub(crate) fn transpose(&self, a: usize, b: usize) -> Layout { let mut l = self.clone(); l.shape.dims_mut().swap(a, b); l.strides.swap(a, b); l }
+        pub(crate) fn permute(&self, perm: &[usize]) -> Layout { Layout { shape: dims_from_fn(perm.len(), |i| self.shape[perm[i]]).into(), strides: dims_from_fn(perm.len(), |i| self.strides[perm[i]]), offset: self.offset } }
+        pub(crate) fn slice(&self, dim: usize, start: usize, len: usize, step: usize) -> Layout { let mut l = self.clone(); if len > 0 { l.offset += start * self.strides[dim]; } l.shape.dims_mut()[dim] = len; l.strides[dim] *= step; l }
+        pub(crate) fn broadcast_to(&self, target: &Shape, op: &'static str) -> Result<Layout> { if !self.shape.broadcasts_to(target) { return Err(Error::ShapeMismatch { op, lhs: self.shape.clone(), rhs: target.clone() }); } let off = target.rank() - self.rank(); let strides = dims_from_fn(target.rank(), |i| match i.checked_sub(off) { Some(i) if self.shape[i] != 1 => self.strides[i], _ => 0 }); Ok(Layout { shape: target.clone(), strides, offset: self.offset }) }
+        pub(crate) fn unsqueeze(&self, dim: usize) -> Layout { let mut l = self.clone(); let s = if dim < self.rank() { self.strides[dim] * self.shape[dim] } else { 1 }; l.shape.dims_mut().insert(dim, 1); l.strides.insert(dim, s); l }
+        pub(crate) fn squeeze(&self, dim: usize) -> Layout { let mut l = self.clone(); l.shape.dims_mut().remove(dim); l.strides.remove(dim); l }
     }
 
     /// True if elements are row-major without gaps (size-1 dims ignored).
@@ -65,11 +61,6 @@ impl Layout {
         true
     }
 
-    /// `Some(start..end)` of the storage range if contiguous.
-    pub fn contiguous_range(&self) -> Option<std::ops::Range<usize>> {
-        self.is_contiguous().then(|| self.offset..self.offset + self.numel())
-    }
-
     /// One past the largest touched storage index (0 if empty), or `None` on `usize` overflow.
     pub fn storage_extent(&self) -> Option<usize> {
         if self.shape.dims().contains(&0) {
@@ -80,11 +71,6 @@ impl Layout {
             end = end.checked_add((d - 1).checked_mul(s)?)?;
         }
         end.checked_add(1)
-    }
-
-    /// True if the layout fits a storage of `len` elements.
-    pub fn fits(&self, len: usize) -> bool {
-        self.storage_extent().is_some_and(|e| e <= len)
     }
 
     /// True if no two logical elements share a storage slot (sufficient check; broadcast views fail).
@@ -103,63 +89,6 @@ impl Layout {
             reach = r;
         }
         true
-    }
-
-    /// True if some dimension of size > 1 has stride 0.
-    pub fn has_broadcast(&self) -> bool {
-        self.shape.dims().iter().zip(&self.strides).any(|(&d, &s)| d > 1 && s == 0)
-    }
-
-    pub(crate) fn transpose(&self, a: usize, b: usize) -> Layout {
-        let mut l = self.clone();
-        l.shape.dims_mut().swap(a, b);
-        l.strides.swap(a, b);
-        l
-    }
-
-    pub(crate) fn permute(&self, perm: &[usize]) -> Layout {
-        Layout {
-            shape: dims_from_fn(perm.len(), |i| self.shape[perm[i]]).into(),
-            strides: dims_from_fn(perm.len(), |i| self.strides[perm[i]]),
-            offset: self.offset,
-        }
-    }
-
-    pub(crate) fn slice(&self, dim: usize, start: usize, len: usize, step: usize) -> Layout {
-        let mut l = self.clone();
-        if len > 0 {
-            l.offset += start * self.strides[dim];
-        }
-        l.shape.dims_mut()[dim] = len;
-        l.strides[dim] *= step;
-        l
-    }
-
-    pub(crate) fn broadcast_to(&self, target: &Shape, op: &'static str) -> Result<Layout> {
-        if !self.shape.broadcasts_to(target) {
-            return Err(Error::ShapeMismatch { op, lhs: self.shape.clone(), rhs: target.clone() });
-        }
-        let off = target.rank() - self.rank();
-        let strides = dims_from_fn(target.rank(), |i| match i.checked_sub(off) {
-            Some(i) if self.shape[i] != 1 => self.strides[i],
-            _ => 0,
-        });
-        Ok(Layout { shape: target.clone(), strides, offset: self.offset })
-    }
-
-    pub(crate) fn unsqueeze(&self, dim: usize) -> Layout {
-        let mut l = self.clone();
-        let s = if dim < self.rank() { self.strides[dim] * self.shape[dim] } else { 1 };
-        l.shape.dims_mut().insert(dim, 1);
-        l.strides.insert(dim, s);
-        l
-    }
-
-    pub(crate) fn squeeze(&self, dim: usize) -> Layout {
-        let mut l = self.clone();
-        l.shape.dims_mut().remove(dim);
-        l.strides.remove(dim);
-        l
     }
 
     pub(crate) fn reshape(&self, shape: &Shape) -> Option<Layout> {
@@ -302,25 +231,9 @@ impl<const K: usize> RowPlan<K> {
 }
 
 impl RowPlan<1> {
-    pub(crate) fn transpose_plane(&self) -> Option<(usize, usize)> {
-        let &cols = self.outer.last()?;
-        let &s = self.outer_strides[0].last()?;
-        (cols > 1 && s == 1 && self.len > 1 && self.inner[0] > 1).then_some((self.rows / cols, cols))
-    }
-
-    pub(crate) fn block_transpose_plane(&self) -> Option<(usize, usize, usize, usize)> {
-        let nd = self.outer.len();
-        if self.inner[0] != 1 || self.len <= 1 || nd < 2 {
-            return None;
-        }
-        let (cols, rows) = (self.outer[nd - 2], self.outer[nd - 1]);
-        let (s_col, s_row) = (self.outer_strides[0][nd - 2], self.outer_strides[0][nd - 1]);
-        (cols > 1 && rows > 1 && s_col == self.len && s_row > 0).then_some((
-            self.rows / (cols * rows),
-            cols,
-            rows,
-            s_row,
-        ))
+    layout_fns! {
+        pub(crate) fn transpose_plane(&self) -> Option<(usize, usize)> { let (&cols, &s) = (self.outer.last()?, self.outer_strides[0].last()?); (cols > 1 && s == 1 && self.len > 1 && self.inner[0] > 1).then_some((self.rows / cols, cols)) }
+        pub(crate) fn block_transpose_plane(&self) -> Option<(usize, usize, usize, usize)> { let nd = self.outer.len(); if self.inner[0] != 1 || self.len <= 1 || nd < 2 { return None; } let ((cols, rows), (s_col, s_row)) = ((self.outer[nd - 2], self.outer[nd - 1]), (self.outer_strides[0][nd - 2], self.outer_strides[0][nd - 1])); (cols > 1 && rows > 1 && s_col == self.len && s_row > 0).then_some((self.rows / (cols * rows), cols, rows, s_row)) }
     }
 }
 

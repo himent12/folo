@@ -17,45 +17,33 @@ use folo_gpu::{
 use folo_nn::{Forward, LayerNorm, Linear};
 
 struct BenchSparseLayer {
-    norm1: LayerNorm,
-    qkv: Linear,
-    proj: Linear,
-    gamma1: Tensor,
-    norm2: LayerNorm,
-    ffn1: Linear,
-    ffn2: Linear,
-    gamma2: Tensor,
+    norms: [LayerNorm; 2],
+    lin: [Linear; 4], // [qkv, proj, ffn1, ffn2]
+    gammas: [Tensor; 2],
     heads: usize,
 }
 
 impl BenchSparseLayer {
     fn new(dev: Device, d_q: usize, heads: usize, rng: &mut Rng) -> Self {
         Self {
-            norm1: common::mk_layer_norm(dev, d_q, 1e-5, rng),
-            qkv: common::mk_linear(dev, d_q, 3 * d_q, rng),
-            proj: common::mk_linear(dev, d_q, d_q, rng),
-            gamma1: common::dev_leaf(dev, &[d_q], 0.05, 0.02, DType::F32, rng),
-            norm2: common::mk_layer_norm(dev, d_q, 1e-5, rng),
-            ffn1: common::mk_linear(dev, d_q, 2 * d_q, rng),
-            ffn2: common::mk_linear(dev, 2 * d_q, d_q, rng),
-            gamma2: common::dev_leaf(dev, &[d_q], 0.05, 0.02, DType::F32, rng),
+            norms: [0, 1].map(|_| common::mk_layer_norm(dev, d_q, 1e-5, rng)),
+            lin: [(d_q, 3 * d_q), (d_q, d_q), (d_q, 2 * d_q), (2 * d_q, d_q)]
+                .map(|(i, o)| common::mk_linear(dev, i, o, rng)),
+            gammas: [0, 1].map(|_| common::dev_leaf(dev, &[d_q], 0.05, 0.02, DType::F32, rng)),
             heads,
         }
     }
 
     fn forward(&self, x: &Tensor, geo_bias: &Tensor, attn_mask: Option<&Tensor>, fused: bool) -> Tensor {
         let (b, k, d_q) = x.dims3().unwrap();
-        let hd = d_q / self.heads;
-        let scale = (hd as f64).powf(-0.5) as f32;
+        let scale = ((d_q / self.heads) as f64).powf(-0.5) as f32;
         let ln_f32 = |norm: &LayerNorm, inp: &Tensor| {
             with_autocast(false, || {
                 inp.layer_norm(norm.weight.as_ref(), norm.bias.as_ref(), norm.epsilon() as f32).unwrap()
             })
         };
         let lin_f32 = |l: &Linear, inp: &Tensor| common::to_f32(&l.forward(inp).unwrap());
-
-        let h1 = ln_f32(&self.norm1, x);
-        let qkv = lin_f32(&self.qkv, &h1);
+        let qkv = lin_f32(&self.lin[0], &ln_f32(&self.norms[0], x));
         let attn_out = with_autocast(false, || {
             let (probs, v) = if fused {
                 let (q, k_t, v) = try_qkv_split_heads(&qkv, self.heads).unwrap().unwrap();
@@ -65,16 +53,14 @@ impl BenchSparseLayer {
                 let hv = |off| {
                     qkv.narrow(2, off, d_q)
                         .unwrap()
-                        .reshape([b, k, self.heads, hd])
+                        .reshape([b, k, self.heads, d_q / self.heads])
                         .unwrap()
                         .transpose(1, 2)
                         .unwrap()
                 };
                 let (q, k_t, v) = (hv(0), hv(d_q).transpose(2, 3).unwrap(), hv(2 * d_q));
-                let mut scores = q.matmul(&k_t).unwrap().mul_scalar(scale).unwrap().add(geo_bias).unwrap();
-                if let Some(m) = attn_mask {
-                    scores = scores.add(m).unwrap();
-                }
+                let scores = q.matmul(&k_t).unwrap().mul_scalar(scale).unwrap().add(geo_bias).unwrap();
+                let scores = attn_mask.map_or(scores.clone(), |m| scores.add(m).unwrap());
                 (scores.softmax(3).unwrap(), v)
             };
             probs
@@ -87,37 +73,36 @@ impl BenchSparseLayer {
                 .reshape([b, k, d_q])
                 .unwrap()
         });
-
         if fused {
-            let (proj_d, proj_b) = common::linear_no_bias(&self.proj, &attn_out);
+            let (proj_d, proj_b) = common::linear_no_bias(&self.lin[1], &attn_out);
             let (t1_o, h2) = try_norm_residual_affine(
                 x,
                 &proj_d,
                 Some(proj_b),
-                Some(&self.gamma1),
-                self.norm2.weight.as_ref(),
-                self.norm2.bias.as_ref(),
-                self.norm2.epsilon() as f32,
+                Some(&self.gammas[0]),
+                self.norms[1].weight.as_ref(),
+                self.norms[1].bias.as_ref(),
+                self.norms[1].epsilon() as f32,
                 true,
                 DType::F32,
             )
             .unwrap()
             .unwrap();
-            let t1 = t1_o.unwrap();
-            let (f1_d, f1_b) = common::linear_no_bias(&self.ffn1, &h2);
+            let (f1_d, f1_b) = common::linear_no_bias(&self.lin[2], &h2);
             let f1 = try_bias_act(&f1_d, Some(f1_b), BiasAct::Silu, DType::F32).unwrap().unwrap();
-            let (f2_d, f2_b) = common::linear_no_bias(&self.ffn2, &f1);
-            try_gated_residual_add(&t1, &f2_d, Some(f2_b), Some(&self.gamma2), DType::F32).unwrap().unwrap()
+            let (f2_d, f2_b) = common::linear_no_bias(&self.lin[3], &f1);
+            try_gated_residual_add(&t1_o.unwrap(), &f2_d, Some(f2_b), Some(&self.gammas[1]), DType::F32)
+                .unwrap()
+                .unwrap()
         } else {
-            let attn_proj = lin_f32(&self.proj, &attn_out);
+            let attn_proj = lin_f32(&self.lin[1], &attn_out);
             let t1 = with_autocast(false, || {
-                x.add(&attn_proj.mul(&self.gamma1.reshape([1, 1, d_q]).unwrap()).unwrap()).unwrap()
+                x.add(&attn_proj.mul(&self.gammas[0].reshape([1, 1, d_q]).unwrap()).unwrap()).unwrap()
             });
-            let h2 = ln_f32(&self.norm2, &t1);
-            let f1 = lin_f32(&self.ffn1, &h2).silu().unwrap();
-            let f2 = lin_f32(&self.ffn2, &f1);
+            let f2 =
+                lin_f32(&self.lin[3], &lin_f32(&self.lin[2], &ln_f32(&self.norms[1], &t1)).silu().unwrap());
             with_autocast(false, || {
-                t1.add(&f2.mul(&self.gamma2.reshape([1, 1, d_q]).unwrap()).unwrap()).unwrap()
+                t1.add(&f2.mul(&self.gammas[1].reshape([1, 1, d_q]).unwrap()).unwrap()).unwrap()
             })
         }
     }

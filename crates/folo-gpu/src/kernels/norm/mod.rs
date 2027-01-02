@@ -22,7 +22,7 @@ mod banded;
 mod fused;
 
 use super::{
-    WGSL_CHAN_MERGE, WGSL_MAIN_1D, check_buf, emit_binds, prod, push_f, push_uz, spec_opt_flags,
+    WGSL_CHAN_MERGE, WGSL_MAIN_1D, check_buf, emit_binds, kernel_defs, prod, push_f, push_uz, spec_opt_flags,
     use_subgroups, vec_prelude_for, wg_chan_reduce, wgsl_sh_decls,
 };
 use crate::DType;
@@ -243,49 +243,14 @@ fn gen_bn_pointwise(spec: &Spec, bwd: bool) -> String {
 }
 
 use Access::{Read as R, ReadWrite as RW};
-
-static STATS: KernelDef = KernelDef::generated("bn_stats", &[R, RW], |s| {
-    gen_bn_reduce(
-        s,
-        true,
-        true,
-        include_str!("../../shaders/bn_stats.wgsl"),
-        "let c = wid.x; let chunk = wid.y; let t = bn_stats_thread(c, chunk, lid);",
-        "let o = (c * pu(4u) + chunk) * 3u; PART[o] = acc.x; PART[o + 1u] = acc.y; PART[o + 2u] = acc.z;",
-    )
-});
-static FINALIZE: KernelDef = KernelDef::generated("bn_finalize", &[R, R, R, RW, RW, RW, RW, RW], |s| {
-    gen_bn_reduce(
-        s,
-        true,
-        false,
-        include_str!("../../shaders/bn_finalize.wgsl"),
-        "let c = wid.x; let t = bn_finalize_thread(c, lid);",
-        "bn_finalize_write(c, acc.x, acc.y, acc.z);",
-    )
-});
-static APPLY: KernelDef = KernelDef::generated("bn_apply", &[R, R, RW], |s| gen_bn_pointwise(s, false));
-static BWD_REDUCE: KernelDef = KernelDef::generated("bn_bwd_reduce", &[R, R, R, R, R, R, RW], |s| {
-    gen_bn_reduce(
-        s,
-        false,
-        true,
-        include_str!("../../shaders/bn_bwd_reduce.wgsl"),
-        "let c = wid.x; let chunk = wid.y; let a = bn_bwd_reduce_thread(c, chunk, lid);",
-        "let o = (c * pu(4u) + chunk) * 2u; PART[o] = v1; PART[o + 1u] = v2;",
-    )
-});
-static BWD_FINALIZE: KernelDef = KernelDef::generated("bn_bwd_finalize", &[R, R, R, R, R, RW, RW, RW], |s| {
-    gen_bn_reduce(
-        s,
-        false,
-        false,
-        include_str!("../../shaders/bn_bwd_finalize.wgsl"),
-        "let c = wid.x; let a = bn_bwd_finalize_thread(c, lid);",
-        "bn_bwd_finalize_write(c, v1, v2);",
-    )
-});
-static BWD_DX: KernelDef = KernelDef::generated("bn_bwd_dx", &[R, R, R, RW], |s| gen_bn_pointwise(s, true));
+kernel_defs!(
+    STATS = "bn_stats", &[R, RW], |s| gen_bn_reduce(s, true, true, include_str!("../../shaders/bn_stats.wgsl"), "let c = wid.x; let chunk = wid.y; let t = bn_stats_thread(c, chunk, lid);", "let o = (c * pu(4u) + chunk) * 3u; PART[o] = acc.x; PART[o + 1u] = acc.y; PART[o + 2u] = acc.z;");
+    FINALIZE = "bn_finalize", &[R, R, R, RW, RW, RW, RW, RW], |s| gen_bn_reduce(s, true, false, include_str!("../../shaders/bn_finalize.wgsl"), "let c = wid.x; let t = bn_finalize_thread(c, lid);", "bn_finalize_write(c, acc.x, acc.y, acc.z);");
+    APPLY = "bn_apply", &[R, R, RW], |s| gen_bn_pointwise(s, false);
+    BWD_REDUCE = "bn_bwd_reduce", &[R, R, R, R, R, R, RW], |s| gen_bn_reduce(s, false, true, include_str!("../../shaders/bn_bwd_reduce.wgsl"), "let c = wid.x; let chunk = wid.y; let a = bn_bwd_reduce_thread(c, chunk, lid);", "let o = (c * pu(4u) + chunk) * 2u; PART[o] = v1; PART[o + 1u] = v2;");
+    BWD_FINALIZE = "bn_bwd_finalize", &[R, R, R, R, R, RW, RW, RW], |s| gen_bn_reduce(s, false, false, include_str!("../../shaders/bn_bwd_finalize.wgsl"), "let c = wid.x; let a = bn_bwd_finalize_thread(c, lid);", "bn_bwd_finalize_write(c, v1, v2);");
+    BWD_DX = "bn_bwd_dx", &[R, R, R, RW], |s| gen_bn_pointwise(s, true);
+);
 
 /// Chunking of each channel's `m` units (`n · hw` scalar or `n · (hw/4)` vec4): `(chunks, chunk length)`.
 fn plan(m: usize, c: usize, vec4: bool) -> (usize, usize) {
@@ -467,7 +432,6 @@ pub fn batch_norm_forward_strided(
         );
         return ctx.dispatch(&k, &[x.buf, w, b, y, mean, invstd, rm, rv], &p, [d.c as u32, 1, 1]);
     }
-
     if let Some(bands) = Bands::plan(d, m_u, 2, FWD_WHOLE_BYTES) {
         // One `(count, mean, M2)` per part, then one anchor per channel.
         let anchors = prod(&[d.c, bands.parts(), 3])?;
@@ -481,28 +445,23 @@ pub fn batch_norm_forward_strided(
         bands.run(d.c, p, &[], |p, grid| ctx.dispatch(&k, &[x.buf, w, b, part.raw(), y], p, grid))?;
         let k =
             ctx.kernel(&banded::FWD_STATS, Spec::new().bool("RUNNING", running.is_some()).subgroups(sg))?;
-        let p = push_f(Params::new().uz(bands.parts())?, &[eps, 1.0 - mom, mom, mom * unbias as f32]);
-        let p = p.uz(anchors)?;
+        let p = push_f(Params::new().uz(bands.parts())?, &[eps, 1.0 - mom, mom, mom * unbias as f32])
+            .uz(anchors)?;
         return ctx.dispatch(&k, &[part.raw(), mean, invstd, rm, rv], &p, [d.c as u32, 1, 1]);
     }
-
-    let part = ctx.alloc(DType::F32.bytes(prod(&[d.c, chunks, 3])?))?;
-    let coef = ctx.alloc(DType::F32.bytes(4 * d.c))?;
-    let k = ctx.kernel(
-        &STATS,
-        spec_opt_flags(
-            Spec::new().u32("ACT", 0).bool("VEC4", vec).f16(half).subgroups(sg),
-            &[("STRIDED", strided)],
-        ),
-    )?;
+    let (part, coef) =
+        (ctx.alloc(DType::F32.bytes(prod(&[d.c, chunks, 3])?))?, ctx.alloc(DType::F32.bytes(4 * d.c))?);
+    let spec = spec_opt_flags(
+        Spec::new().u32("ACT", 0).bool("VEC4", vec).f16(half).subgroups(sg),
+        &[("STRIDED", strided)],
+    );
     let p = push_strided(d.walk_params(hw_u, m_u, chunks, len)?, strided, &[x_off_u, x_ns_u])?;
+    let k = ctx.kernel(&STATS, spec)?;
     ctx.dispatch(&k, &[x.buf, part.raw()], &p, [d.c as u32, chunks as u32, 1])?;
-
     let k =
         ctx.kernel(&FINALIZE, Spec::new().u32("ACT", 0).bool("RUNNING", running.is_some()).subgroups(sg))?;
-    let p = Params::new().uz(d.c)?.uz(chunks)?.f(eps).f(1.0 - mom).f(mom).f(mom * unbias as f32);
+    let p = push_f(Params::new().uz(d.c)?.uz(chunks)?, &[eps, 1.0 - mom, mom, mom * unbias as f32]);
     ctx.dispatch(&k, &[part.raw(), w, b, mean, invstd, coef.raw(), rm, rv], &p, [d.c as u32, 1, 1])?;
-
     dispatch_elementwise_pass(
         ctx,
         &APPLY,
@@ -576,16 +535,18 @@ pub fn batch_norm_backward_strided(
         (d.act.code(), d.dtype == DType::F16, use_subgroups(ctx), (1.0 / m as f64) as f32);
 
     let fused = pick_fused(ctx, m_u, d.c, chunks, true);
+    let bwd_spec = || {
+        spec_opt_flags(
+            Spec::new().u32("ACT", act).bool("VEC4", vec).f16(half).subgroups(sg),
+            &[("STRIDED", strided)],
+        )
+    };
     // The register-cached tier reads its operands once, so only the others gain from bands.
     if fused.is_none_or(|(_, regs)| regs == 0)
         && let Some(bands) = Bands::plan(d, m_u, 3, BWD_WHOLE_BYTES)
     {
         let part = ctx.alloc(DType::F32.bytes(prod(&[d.c, bands.parts(), 2])?))?;
-        let spec = spec_opt_flags(
-            Spec::new().u32("ACT", act).bool("VEC4", vec).f16(half).subgroups(sg),
-            &[("STRIDED", strided)],
-        );
-        let k = ctx.kernel(&banded::BWD, spec)?;
+        let k = ctx.kernel(&banded::BWD, bwd_spec())?;
         let p =
             push_uz(Params::new(), &[d.c, hw_u, m_u, views[0], views[1], 256 / hw_u, 256 % hw_u])?.f(inv_m);
         bands.run(d.c, p, &views[2..], |p, grid| {
@@ -599,7 +560,6 @@ pub fn batch_norm_backward_strided(
             [d.c as u32, 1, 1],
         );
     }
-
     if let Some((wg, regs)) = fused {
         let k = ctx.kernel(&FUSED_BWD, bn_fused_spec(act, vec, None, regs, wg, half, sg, strided))?;
         let wgz = wg as usize;
@@ -610,24 +570,18 @@ pub fn batch_norm_backward_strided(
         )?;
         return ctx.dispatch(&k, &[x.buf, g.buf, mean, invstd, w, b, dx, dw, db], &p, [d.c as u32, 1, 1]);
     }
-
-    let part = ctx.alloc(DType::F32.bytes(prod(&[d.c, chunks, 2])?))?;
-    let coef = ctx.alloc(DType::F32.bytes(6 * d.c))?;
-
-    let k = ctx.kernel(
-        &BWD_REDUCE,
-        spec_opt_flags(
-            Spec::new().u32("ACT", act).bool("VEC4", vec).f16(half).subgroups(sg),
-            &[("STRIDED", strided)],
-        ),
-    )?;
+    let (part, coef) =
+        (ctx.alloc(DType::F32.bytes(prod(&[d.c, chunks, 2])?))?, ctx.alloc(DType::F32.bytes(6 * d.c))?);
     let p = push_strided(d.walk_params(hw_u, m_u, chunks, len)?, strided, &views)?;
+    let k = ctx.kernel(&BWD_REDUCE, bwd_spec())?;
     ctx.dispatch(&k, &[x.buf, g.buf, mean, invstd, w, b, part.raw()], &p, [d.c as u32, chunks as u32, 1])?;
-
     let k = ctx.kernel(&BWD_FINALIZE, Spec::new().u32("ACT", 0).subgroups(sg))?;
-    let p = Params::new().uz(d.c)?.uz(chunks)?.f(inv_m);
-    ctx.dispatch(&k, &[part.raw(), mean, invstd, w, b, dw, db, coef.raw()], &p, [d.c as u32, 1, 1])?;
-
+    ctx.dispatch(
+        &k,
+        &[part.raw(), mean, invstd, w, b, dw, db, coef.raw()],
+        &Params::new().uz(d.c)?.uz(chunks)?.f(inv_m),
+        [d.c as u32, 1, 1],
+    )?;
     dispatch_elementwise_pass(
         ctx,
         &BWD_DX,
@@ -640,17 +594,8 @@ pub fn batch_norm_backward_strided(
 }
 
 /// This module's kernels, for the precompile registry (`kernels::find_def`).
+#[rustfmt::skip]
 pub(crate) static DEFS: &[&KernelDef] = &[
-    &STATS,
-    &FINALIZE,
-    &APPLY,
-    &FUSED_FWD,
-    &BWD_REDUCE,
-    &BWD_FINALIZE,
-    &BWD_DX,
-    &FUSED_BWD,
-    &banded::FWD,
-    &banded::BWD,
-    &banded::FWD_STATS,
-    &banded::BWD_SUMS,
+    &STATS, &FINALIZE, &APPLY, &FUSED_FWD, &BWD_REDUCE, &BWD_FINALIZE, &BWD_DX, &FUSED_BWD,
+    &banded::FWD, &banded::BWD, &banded::FWD_STATS, &banded::BWD_SUMS,
 ];

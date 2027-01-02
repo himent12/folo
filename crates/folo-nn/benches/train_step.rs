@@ -143,26 +143,16 @@ impl_module_children!(Net => (each "down": down), (each "stage": stage), sppf, h
 
 impl Net {
     fn new(rng: &mut Rng) -> Self {
+        #[rustfmt::skip]
+        let ds = [(3, 16), (16, 32), (64, 64), (128, 128), (128, 256), (64, 64), (128, 128)];
+        #[rustfmt::skip]
+        let ss = [
+            (32, 64, false, 0.25), (64, 128, false, 0.25), (128, 128, true, 0.5), (256, 256, true, 0.5),
+            (384, 128, false, 0.5), (256, 64, false, 0.5), (192, 128, false, 0.5), (384, 256, true, 0.5),
+        ];
         Self {
-            down: [
-                conv(3, 16, 3, 2, rng),
-                conv(16, 32, 3, 2, rng),
-                conv(64, 64, 3, 2, rng),
-                conv(128, 128, 3, 2, rng),
-                conv(128, 256, 3, 2, rng),
-                conv(64, 64, 3, 2, rng),
-                conv(128, 128, 3, 2, rng),
-            ],
-            stage: [
-                C3k2::new(32, 64, false, 0.25, rng),
-                C3k2::new(64, 128, false, 0.25, rng),
-                C3k2::new(128, 128, true, 0.5, rng),
-                C3k2::new(256, 256, true, 0.5, rng),
-                C3k2::new(384, 128, false, 0.5, rng),
-                C3k2::new(256, 64, false, 0.5, rng),
-                C3k2::new(192, 128, false, 0.5, rng),
-                C3k2::new(384, 256, true, 0.5, rng),
-            ],
+            down: ds.map(|(a, b)| conv(a, b, 3, 2, rng)),
+            stage: ss.map(|(a, b, k, e)| C3k2::new(a, b, k, e, rng)),
             sppf: Sppf::new(256, 256, rng),
             head: ModuleList::new([64, 128, 256].map(|c| HeadLevel::new(c, 64, 80, 80, rng)).into()),
         }

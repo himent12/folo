@@ -34,13 +34,17 @@ pub use plan::{Frozen, MAX_PLAN_BYTES, MAX_PLAN_BYTES_EACH, MAX_PLANS};
 pub(crate) use plan::{Plan, PlanOutput};
 pub use readback::Readback;
 
-/// Stable id of a buffer for the bind-group cache.
-pub(crate) fn buffer_id(buf: &wgpu::Buffer) -> u64 {
-    binds::id_of(buf)
+/// Generates documented [`GpuContext`] configuration and state accessors.
+macro_rules! ctx_fns {
+    ($( $(#[$m:meta])* $vis:vis fn $name:ident ($($args:tt)*) $(-> $ret:ty)? { $($body:tt)* } )*) => {
+        $( $(#[$m])* $vis fn $name ($($args)*) $(-> $ret)? { $($body)* } )*
+    };
 }
 
-pub(super) fn env_flag(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|v| v != "0" && !v.is_empty())
+ctx_fns! {
+    /// Stable id of a buffer for the bind-group cache.
+    pub(crate) fn buffer_id(buf: &wgpu::Buffer) -> u64 { binds::id_of(buf) }
+    pub(super) fn env_flag(name: &str) -> bool { std::env::var(name).is_ok_and(|v| v != "0" && !v.is_empty()) }
 }
 
 pub(super) fn env_parse<T: std::str::FromStr>(name: &str) -> Option<T> {
@@ -108,38 +112,20 @@ enum TensorCores {
 static TENSOR_CORES_CHOICE: Mutex<Option<TensorCores>> = Mutex::new(None);
 static SHARED_INIT: Mutex<()> = Mutex::new(());
 
-/// Asks for tensor cores in future [`GpuOptions::from_env`] contexts (including [`GpuContext::shared`]), also on a GPU
-/// or driver where they are off by default and when [`ENV_TENSOR_CORES`] is `0`.
-/// Returns `false` if the shared context already exists without them.
-pub fn request_tensor_cores() -> bool {
-    choose_tensor_cores(true)
-}
-
-/// Turns tensor cores on, as [`request_tensor_cores`] does, or off in future [`GpuOptions::from_env`] contexts,
-/// whatever [`ENV_TENSOR_CORES`] says. Returns `false` if the shared context already exists and differs.
-pub fn choose_tensor_cores(on: bool) -> bool {
-    choose(if on { TensorCores::On } else { TensorCores::Off })
-}
-
-/// Keeps tensor cores off like [`choose_tensor_cores`], for a process that calculates only in `f32`. It never uses
-/// them, so skipping cooperative-matrix setup avoids an unnecessary self-test. The status is then
-/// [`TENSOR_CORES_LEFT_OUT`].
-pub fn leave_out_tensor_cores() -> bool {
-    choose(TensorCores::LeftOut)
-}
-
-fn choose(choice: TensorCores) -> bool {
-    let _creating = lock_unpoison(&SHARED_INIT);
-    *lock_unpoison(&TENSOR_CORES_CHOICE) = Some(choice);
-    choose_matches(SHARED.get().map(|r| r.as_ref().map(|c| c.caps().coop_f16).map_err(|_| ())), choice)
-}
-
-fn choose_matches(shared: Option<Result<bool, ()>>, choice: TensorCores) -> bool {
-    match shared {
-        Some(Ok(coop_f16)) => coop_f16 == (choice == TensorCores::On),
-        Some(Err(())) => false,
-        None => true,
-    }
+ctx_fns! {
+    /// Asks for tensor cores in future [`GpuOptions::from_env`] contexts (including [`GpuContext::shared`]), also on a GPU
+    /// or driver where they are off by default and when [`ENV_TENSOR_CORES`] is `0`.
+    /// Returns `false` if the shared context already exists without them.
+    pub fn request_tensor_cores() -> bool { choose_tensor_cores(true) }
+    /// Turns tensor cores on, as [`request_tensor_cores`] does, or off in future [`GpuOptions::from_env`] contexts,
+    /// whatever [`ENV_TENSOR_CORES`] says. Returns `false` if the shared context already exists and differs.
+    pub fn choose_tensor_cores(on: bool) -> bool { choose(if on { TensorCores::On } else { TensorCores::Off }) }
+    /// Keeps tensor cores off like [`choose_tensor_cores`], for a process that calculates only in `f32`. It never uses
+    /// them, so skipping cooperative-matrix setup avoids an unnecessary self-test. The status is then
+    /// [`TENSOR_CORES_LEFT_OUT`].
+    pub fn leave_out_tensor_cores() -> bool { choose(TensorCores::LeftOut) }
+    fn choose(choice: TensorCores) -> bool { let _creating = lock_unpoison(&SHARED_INIT); *lock_unpoison(&TENSOR_CORES_CHOICE) = Some(choice); choose_matches(SHARED.get().map(|r| r.as_ref().map(|c| c.caps().coop_f16).map_err(|_| ())), choice) }
+    fn choose_matches(shared: Option<Result<bool, ()>>, choice: TensorCores) -> bool { match shared { Some(Ok(coop_f16)) => coop_f16 == (choice == TensorCores::On), Some(Err(())) => false, None => true } }
 }
 
 /// How to pick and configure the adapter.
@@ -222,14 +208,11 @@ fn configure_env_options(
     (options, keep_left_out)
 }
 
-/// The adapter that [`ENV_ADAPTER`] asks for, if it is set.
-pub(crate) fn adapter_from_env() -> Option<String> {
-    std::env::var(ENV_ADAPTER).ok().and_then(|a| asked_adapter(&a))
-}
-
-/// The adapter that a value of [`ENV_ADAPTER`] asks for: none when it is blank.
-pub(crate) fn asked_adapter(value: &str) -> Option<String> {
-    Some(value.trim()).filter(|a| !a.is_empty()).map(String::from)
+ctx_fns! {
+    /// The adapter that [`ENV_ADAPTER`] asks for, if it is set.
+    pub(crate) fn adapter_from_env() -> Option<String> { std::env::var(ENV_ADAPTER).ok().and_then(|a| asked_adapter(&a)) }
+    /// The adapter that a value of [`ENV_ADAPTER`] asks for: none when it is blank.
+    pub(crate) fn asked_adapter(value: &str) -> Option<String> { Some(value.trim()).filter(|a| !a.is_empty()).map(String::from) }
 }
 
 /// Whether the value of [`ENV_TENSOR_CORES`] means on, in the words the CLI takes for a boolean variable. `None`, the
@@ -486,14 +469,11 @@ impl Drop for Staged {
 }
 
 impl Staged {
-    /// Bytes staged.
-    pub fn len(&self) -> u64 {
-        self.len
-    }
-
-    /// Whether nothing was staged.
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
+    ctx_fns! {
+        /// Bytes staged.
+        pub fn len(&self) -> u64 { self.len }
+        /// Whether nothing was staged.
+        pub fn is_empty(&self) -> bool { self.len == 0 }
     }
 }
 
@@ -577,78 +557,6 @@ impl GpuContext {
 }
 
 impl GpuContext {
-    pub(crate) fn downgrade(&self) -> WeakGpuContext {
-        WeakGpuContext(Arc::downgrade(&self.inner))
-    }
-
-    /// Whether f16 GEMM and conv kernels currently run on tensor cores.
-    pub fn tensor_cores(&self) -> bool {
-        self.inner.tensor_cores.load(Ordering::Relaxed)
-    }
-
-    /// Toggles tensor-core kernels at run time (no-op unless [`Capabilities::coop_f16`] is active).
-    pub fn set_tensor_cores(&self, on: bool) -> bool {
-        let status = self.inner.tensor_cores_status.lock().expect("status lock");
-        let on = on && self.inner.caps.coop_f16 && *status == "on";
-        self.inner.tensor_cores.store(on, Ordering::Relaxed);
-        on
-    }
-
-    /// Whether experimental shorter tensor-core tiles are enabled for batch-1 ungrouped inference convs
-    /// ([`ENV_EXPERIMENTAL_SHORT_CONV_TILES`]). Defaults to `false`.
-    pub fn experimental_short_conv_tiles(&self) -> bool {
-        self.inner.experimental_short_conv_tiles.load(Ordering::Relaxed)
-    }
-
-    /// Toggles experimental shorter tensor-core tiles for batch-1 ungrouped inference convs at run time.
-    pub fn set_experimental_short_conv_tiles(&self, on: bool) {
-        if self.inner.experimental_short_conv_tiles.swap(on, Ordering::Relaxed) != on {
-            self.bump_plan_epoch();
-        }
-    }
-
-    /// Whether [`GpuContext::set_tensor_cores`]`(true)` can enable tensor-core kernels.
-    pub fn can_enable_tensor_cores(&self) -> bool {
-        self.inner.caps.coop_f16 && *self.inner.tensor_cores_status.lock().expect("status lock") == "on"
-    }
-
-    /// `"on"`, or why tensor-core kernels are off.
-    pub fn tensor_cores_status(&self) -> String {
-        let status = self.inner.tensor_cores_status.lock().expect("status lock").clone();
-        if status == "on" && !self.tensor_cores() {
-            return "off (switched off at run time)".into();
-        }
-        status
-    }
-
-    pub(crate) fn disable_tensor_cores(&self, why: String) {
-        let mut status = self.inner.tensor_cores_status.lock().expect("status lock");
-        self.inner.tensor_cores.store(false, Ordering::Relaxed);
-        self.bump_plan_epoch();
-        *status = format!("off: {why}");
-    }
-
-    /// Adapter description for `folo doctor`.
-    pub fn summary(&self) -> &AdapterSummary {
-        &self.inner.summary
-    }
-
-    /// Device capabilities.
-    pub fn caps(&self) -> &Capabilities {
-        &self.inner.caps
-    }
-
-    /// The wgpu adapter.
-    pub fn adapter(&self) -> &wgpu::Adapter {
-        &self.inner.adapter
-    }
-
-    /// The wgpu device, or `None` when experimental cooperative matrices are enabled, as they are by default on some
-    /// GPUs: create the context with [`GpuOptions::tensor_cores`] `Some(false)`, or use [`Self::device_unchecked`].
-    pub fn device(&self) -> Option<&wgpu::Device> {
-        (!self.inner.experimental).then_some(&self.inner.device)
-    }
-
     /// The wgpu device, including when experimental cooperative matrices are enabled.
     ///
     /// # Safety
@@ -657,88 +565,73 @@ impl GpuContext {
         &self.inner.device
     }
 
-    #[cfg(test)]
-    pub(crate) fn wgpu_device(&self) -> &wgpu::Device {
-        &self.inner.device
-    }
-
-    /// Whether the device was created with experimental cooperative matrices enabled.
-    pub fn experimental_features(&self) -> bool {
-        self.inner.experimental
-    }
-
-    /// The wgpu queue, for work of your own.
-    ///
-    /// The call first submits every full batch that waits for a submission thread. It leaves the open, partly filled
-    /// batch alone: [`Self::flush`] submits that too. Both only cover work encoded before them, so if you keep a
-    /// clone of the queue, call `queue()` or `flush()` again after encoding more GPU work and before you use the
-    /// clone's `write_buffer` or `submit`. Otherwise yours can overtake it.
-    ///
-    /// Callbacks of submitted work (`on_submitted_work_done`, `map_async`) can run on a submission thread. They may
-    /// call `queue()` and [`Self::destroy_device`], but must not encode, flush or sync on this context.
-    pub fn queue(&self) -> &wgpu::Queue {
-        self.drain_submits();
-        &self.inner.queue
-    }
-
-    pub(crate) fn dummy(&self) -> &wgpu::Buffer {
-        &self.inner.dummy
-    }
-
-    /// Auto-submit the open batch after `dispatches` dispatches (clamped to `1..=MAX_DISPATCHES_PER_BATCH`).
-    pub fn set_flush_interval(&self, dispatches: u32) {
-        self.inner.flush_every.store(dispatches.clamp(1, MAX_DISPATCHES_PER_BATCH), Ordering::Relaxed);
-    }
-
-    /// Current flush interval ([`GpuContext::set_flush_interval`]).
-    pub fn flush_interval(&self) -> u32 {
-        self.inner.flush_every.load(Ordering::Relaxed)
-    }
-
-    /// How long GPU waits spin-poll before blocking in the driver (`0` blocks immediately).
-    pub fn set_wait_spin(&self, spin: std::time::Duration) {
-        self.inner.wait_spin_ns.store(spin.as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
-    }
-
-    /// Current wait spin duration ([`GpuContext::set_wait_spin`]).
-    pub fn wait_spin(&self) -> std::time::Duration {
-        std::time::Duration::from_nanos(self.inner.wait_spin_ns.load(Ordering::Relaxed))
-    }
-
-    fn pool(&self) -> std::sync::MutexGuard<'_, BufferPool> {
-        self.inner.pool.lock().expect("pool lock")
-    }
-
-    fn batch(&self) -> std::sync::MutexGuard<'_, Batch> {
-        self.inner.batch.lock().expect("batch lock")
-    }
-
-    fn staging(&self) -> std::sync::MutexGuard<'_, StagingFree> {
-        self.inner.staging.lock().expect("staging lock")
-    }
-
-    fn check_lost(&self) -> crate::error::Result<()> {
-        match self.lost_reason() {
-            Some(why) => Err(crate::error::GpuError::DeviceLost(why)),
-            None => Ok(()),
-        }
-    }
-
-    pub(super) fn create_buf(
-        &self,
-        label: &'static str,
-        size: u64,
-        usage: wgpu::BufferUsages,
-        mapped: bool,
-    ) -> wgpu::Buffer {
-        device_buf(&self.inner.device, label, size, usage, mapped)
+    ctx_fns! {
+        pub(crate) fn downgrade(&self) -> WeakGpuContext { WeakGpuContext(Arc::downgrade(&self.inner)) }
+        /// Whether f16 GEMM and conv kernels currently run on tensor cores.
+        pub fn tensor_cores(&self) -> bool { self.inner.tensor_cores.load(Ordering::Relaxed) }
+        /// Toggles tensor-core kernels at run time (no-op unless [`Capabilities::coop_f16`] is active).
+        pub fn set_tensor_cores(&self, on: bool) -> bool { let status = self.inner.tensor_cores_status.lock().expect("status lock"); let on = on && self.inner.caps.coop_f16 && *status == "on"; self.inner.tensor_cores.store(on, Ordering::Relaxed); on }
+        /// Whether experimental shorter tensor-core tiles are enabled for batch-1 ungrouped inference convs
+        /// ([`ENV_EXPERIMENTAL_SHORT_CONV_TILES`]). Defaults to `false`.
+        pub fn experimental_short_conv_tiles(&self) -> bool { self.inner.experimental_short_conv_tiles.load(Ordering::Relaxed) }
+        /// Toggles experimental shorter tensor-core tiles for batch-1 ungrouped inference convs at run time.
+        pub fn set_experimental_short_conv_tiles(&self, on: bool) { if self.inner.experimental_short_conv_tiles.swap(on, Ordering::Relaxed) != on { self.bump_plan_epoch(); } }
+        /// Whether [`GpuContext::set_tensor_cores`]`(true)` can enable tensor-core kernels.
+        pub fn can_enable_tensor_cores(&self) -> bool { self.inner.caps.coop_f16 && *self.inner.tensor_cores_status.lock().expect("status lock") == "on" }
+        /// `"on"`, or why tensor-core kernels are off.
+        pub fn tensor_cores_status(&self) -> String { let status = self.inner.tensor_cores_status.lock().expect("status lock").clone(); if status == "on" && !self.tensor_cores() { "off (switched off at run time)".into() } else { status } }
+        pub(crate) fn disable_tensor_cores(&self, why: String) { let mut status = self.inner.tensor_cores_status.lock().expect("status lock"); self.inner.tensor_cores.store(false, Ordering::Relaxed); self.bump_plan_epoch(); *status = format!("off: {why}"); }
+        /// Adapter description for `folo doctor`.
+        pub fn summary(&self) -> &AdapterSummary { &self.inner.summary }
+        /// Device capabilities.
+        pub fn caps(&self) -> &Capabilities { &self.inner.caps }
+        /// The wgpu adapter.
+        pub fn adapter(&self) -> &wgpu::Adapter { &self.inner.adapter }
+        /// The wgpu device, or `None` when experimental cooperative matrices are enabled, as they are by default on some
+        /// GPUs: create the context with [`GpuOptions::tensor_cores`] `Some(false)`, or use [`Self::device_unchecked`].
+        pub fn device(&self) -> Option<&wgpu::Device> { (!self.inner.experimental).then_some(&self.inner.device) }
+        #[cfg(test)]
+        pub(crate) fn wgpu_device(&self) -> &wgpu::Device { &self.inner.device }
+        /// Whether the device was created with experimental cooperative matrices enabled.
+        pub fn experimental_features(&self) -> bool { self.inner.experimental }
+        /// The wgpu queue, for work of your own.
+        ///
+        /// The call first submits every full batch that waits for a submission thread. It leaves the open, partly filled
+        /// batch alone: [`Self::flush`] submits that too. Both only cover work encoded before them, so if you keep a
+        /// clone of the queue, call `queue()` or `flush()` again after encoding more GPU work and before you use the
+        /// clone's `write_buffer` or `submit`. Otherwise yours can overtake it.
+        ///
+        /// Callbacks of submitted work (`on_submitted_work_done`, `map_async`) can run on a submission thread. They may
+        /// call `queue()` and [`Self::destroy_device`], but must not encode, flush or sync on this context.
+        pub fn queue(&self) -> &wgpu::Queue { self.drain_submits(); &self.inner.queue }
+        pub(crate) fn dummy(&self) -> &wgpu::Buffer { &self.inner.dummy }
+        /// Auto-submit the open batch after `dispatches` dispatches (clamped to `1..=MAX_DISPATCHES_PER_BATCH`).
+        pub fn set_flush_interval(&self, dispatches: u32) { self.inner.flush_every.store(dispatches.clamp(1, MAX_DISPATCHES_PER_BATCH), Ordering::Relaxed); }
+        /// Current flush interval ([`GpuContext::set_flush_interval`]).
+        pub fn flush_interval(&self) -> u32 { self.inner.flush_every.load(Ordering::Relaxed) }
+        /// How long GPU waits spin-poll before blocking in the driver (`0` blocks immediately).
+        pub fn set_wait_spin(&self, spin: std::time::Duration) { self.inner.wait_spin_ns.store(spin.as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed); }
+        /// Current wait spin duration ([`GpuContext::set_wait_spin`]).
+        pub fn wait_spin(&self) -> std::time::Duration { std::time::Duration::from_nanos(self.inner.wait_spin_ns.load(Ordering::Relaxed)) }
+        fn pool(&self) -> std::sync::MutexGuard<'_, BufferPool> { self.inner.pool.lock().expect("pool lock") }
+        fn batch(&self) -> std::sync::MutexGuard<'_, Batch> { self.inner.batch.lock().expect("batch lock") }
+        fn staging(&self) -> std::sync::MutexGuard<'_, StagingFree> { self.inner.staging.lock().expect("staging lock") }
+        fn check_lost(&self) -> crate::error::Result<()> { match self.lost_reason() { Some(why) => Err(crate::error::GpuError::DeviceLost(why)), None => Ok(()) } }
+        pub(super) fn create_buf(&self, label: &'static str, size: u64, usage: wgpu::BufferUsages, mapped: bool) -> wgpu::Buffer { device_buf(&self.inner.device, label, size, usage, mapped) }
+        /// Sets the soft VRAM high-water threshold that triggers proactive idle-pool trimming on pool misses.
+        /// Pass `Some(0)` to disable proactive trimming, or `None` to restore the adapter's default (~87.5% VRAM).
+        pub fn set_vram_soft_limit(&self, bytes: Option<u64>) { self.inner.vram.soft_limit_bytes.store(bytes.unwrap_or_else(|| default_vram_soft_limit(self.inner.summary.memory_bytes)), Ordering::Relaxed); }
+        #[cfg(test)]
+        pub(crate) fn pipeline_sets(&self) -> u64 { self.inner.pipeline_sets.load(Ordering::Relaxed) }
+        /// Whether two handles refer to the same device.
+        pub fn same_device(&self, other: &GpuContext) -> bool { Arc::ptr_eq(&self.inner, &other.inner) }
     }
 
     /// Lock-free snapshot of live, pooled, and peak live GPU buffer bytes and VRAM pressure settings.
     pub fn vram_stats(&self) -> VramStats {
         let v = &self.inner.vram;
-        let live_bytes = v.live_bytes.load(Ordering::Acquire);
-        let peak_live_bytes = v.peak_live_bytes.load(Ordering::Acquire);
+        let (live_bytes, peak_live_bytes) =
+            (v.live_bytes.load(Ordering::Acquire), v.peak_live_bytes.load(Ordering::Acquire));
         VramStats {
             live_bytes,
             pooled_bytes: v.pooled_bytes.load(Ordering::Relaxed),
@@ -747,13 +640,6 @@ impl GpuContext {
             soft_limit_bytes: v.soft_limit_bytes.load(Ordering::Relaxed),
             pressure_trims: v.pressure_trims.load(Ordering::Relaxed),
         }
-    }
-
-    /// Sets the soft VRAM high-water threshold that triggers proactive idle-pool trimming on pool misses.
-    /// Pass `Some(0)` to disable proactive trimming, or `None` to restore the adapter's default (~87.5% VRAM).
-    pub fn set_vram_soft_limit(&self, bytes: Option<u64>) {
-        let limit = bytes.unwrap_or_else(|| default_vram_soft_limit(self.inner.summary.memory_bytes));
-        self.inner.vram.soft_limit_bytes.store(limit, Ordering::Relaxed);
     }
 
     /// Dispatch, submission, bind-group, and wait counters.
@@ -767,16 +653,6 @@ impl GpuContext {
             blocked_waits: s.blocked_waits.load(Ordering::Relaxed),
         }
     }
-
-    #[cfg(test)]
-    pub(crate) fn pipeline_sets(&self) -> u64 {
-        self.inner.pipeline_sets.load(Ordering::Relaxed)
-    }
-
-    /// Whether two handles refer to the same device.
-    pub fn same_device(&self, other: &GpuContext) -> bool {
-        Arc::ptr_eq(&self.inner, &other.inner)
-    }
 }
 
 #[cfg(test)]
@@ -784,7 +660,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gpu_options_preserves_exhaustive_public_layout() {
+    fn gpu_options_and_tensor_cores_selection() {
         let opts = GpuOptions {
             adapter: Some("0".into()),
             backends: Some(wgpu::Backends::VULKAN),
@@ -803,22 +679,30 @@ mod tests {
             profile,
             pipeline_cache_dir,
         } = opts;
-        assert_eq!(adapter.as_deref(), Some("0"));
-        assert_eq!(backends, Some(wgpu::Backends::VULKAN));
-        assert_eq!(power_preference, wgpu::PowerPreference::LowPower);
-        assert!(!enable_f16);
-        assert_eq!(tensor_cores, Some(false));
-        assert!(profile);
-        assert!(pipeline_cache_dir.is_none());
-    }
-
-    #[test]
-    fn resolve_tensor_cores_routes_left_out_without_reading_env() {
+        assert_eq!(
+            (
+                adapter.as_deref(),
+                backends,
+                power_preference,
+                enable_f16,
+                tensor_cores,
+                profile,
+                pipeline_cache_dir.is_none()
+            ),
+            (
+                Some("0"),
+                Some(wgpu::Backends::VULKAN),
+                wgpu::PowerPreference::LowPower,
+                false,
+                Some(false),
+                true,
+                true
+            )
+        );
         let never = || -> Option<String> { panic!("process choice must win over env") };
         assert_eq!(resolve_tensor_cores(Some(TensorCores::On), never), (Some(true), false));
         assert_eq!(resolve_tensor_cores(Some(TensorCores::Off), never), (Some(false), false));
         assert_eq!(resolve_tensor_cores(Some(TensorCores::LeftOut), never), (Some(false), true));
-
         for blank in [None, Some(""), Some("  \t ")] {
             assert_eq!(resolve_tensor_cores(None, || blank.map(String::from)), (None, false), "{blank:?}");
         }
@@ -829,39 +713,29 @@ mod tests {
             assert_eq!(resolve_tensor_cores(None, || Some(on.into())), (Some(true), false), "{on}");
         }
         assert_eq!(resolve_tensor_cores(None, || Some("ture".into())), (None, false));
-    }
 
-    #[test]
-    fn configure_env_options_keeps_left_out_only_when_tensor_cores_unchanged() {
         let base = || (GpuOptions { tensor_cores: Some(false), ..GpuOptions::default() }, true);
-
         let (opts, left_out) = configure_env_options(base(), |o| o.adapter = Some("1".into()));
-        assert_eq!(opts.adapter.as_deref(), Some("1"));
-        assert_eq!(opts.tensor_cores, Some(false));
-        assert!(left_out);
-
+        assert_eq!((opts.adapter.as_deref(), opts.tensor_cores, left_out), (Some("1"), Some(false), true));
         for override_tc in [Some(true), None] {
             let (opts, left_out) = configure_env_options(base(), |o| o.tensor_cores = override_tc);
-            assert_eq!(opts.tensor_cores, override_tc);
-            assert!(!left_out);
+            assert_eq!((opts.tensor_cores, left_out), (override_tc, false));
         }
-
         let turned_off = (GpuOptions { tensor_cores: Some(false), ..GpuOptions::default() }, false);
-        let (_, left_out) = configure_env_options(turned_off, |o| o.adapter = Some("1".into()));
-        assert!(!left_out);
-    }
+        assert!(!configure_env_options(turned_off, |o| o.adapter = Some("1".into())).1);
 
-    #[test]
-    fn choose_matches_reports_agreement_with_shared_context() {
         for choice in [TensorCores::On, TensorCores::Off, TensorCores::LeftOut] {
-            assert!(choose_matches(None, choice));
-            assert!(!choose_matches(Some(Err(())), choice));
+            assert!(choose_matches(None, choice) && !choose_matches(Some(Err(())), choice));
         }
-        assert!(choose_matches(Some(Ok(true)), TensorCores::On));
-        assert!(!choose_matches(Some(Ok(true)), TensorCores::Off));
-        assert!(!choose_matches(Some(Ok(true)), TensorCores::LeftOut));
-        assert!(!choose_matches(Some(Ok(false)), TensorCores::On));
-        assert!(choose_matches(Some(Ok(false)), TensorCores::Off));
-        assert!(choose_matches(Some(Ok(false)), TensorCores::LeftOut));
+        for (ok, choice, want) in [
+            (true, TensorCores::On, true),
+            (true, TensorCores::Off, false),
+            (true, TensorCores::LeftOut, false),
+            (false, TensorCores::On, false),
+            (false, TensorCores::Off, true),
+            (false, TensorCores::LeftOut, true),
+        ] {
+            assert_eq!(choose_matches(Some(Ok(ok)), choice), want);
+        }
     }
 }

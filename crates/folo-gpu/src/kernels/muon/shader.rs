@@ -5,8 +5,7 @@ use std::fmt::Write as _;
 
 use super::post;
 use super::{MANY, STRIDE};
-use crate::kernels::{LayoutCache, cached_layout};
-use crate::kernels::{WGSL_MAIN_1D, wgsl_tree256_sum};
+use crate::kernels::{LayoutCache, WGSL_MAIN_1D, cached_layout, kernel_defs, wgsl_tree256_sum};
 use crate::pipeline::{Access, KernelDef, Spec};
 
 /// Emit Muon storage bindings beginning at the supplied binding number.
@@ -211,16 +210,15 @@ fn gen_schatten(s8: bool) -> String {
 }
 
 use Access::{Read as R, ReadWrite as RW};
-pub(super) static NORM: KernelDef = KernelDef::generated("muon_norm", &[R, RW, R], gen_norm);
-pub(super) static DIVIDE: KernelDef = KernelDef::generated("muon_divide", &[RW, R, R], gen_divide);
-pub(super) static S4_NORM: KernelDef = KernelDef::generated("muon_s4", &[R, R, RW], |_| gen_schatten(false));
-pub(super) static S8_FORM_S0: KernelDef =
-    KernelDef::generated("muon_s8", &[R, RW, R, RW], |_| gen_schatten(true));
-pub(super) static GROUPED: KernelDef = KernelDef::generated("muon_gemm", &[R, R, R, RW, R], gen_grouped);
-
-/// This module's fixed kernels, for the precompile registry (`kernels::find_def`).
-pub(crate) static DEFS: &[&KernelDef] =
-    &[&NORM, &DIVIDE, &S4_NORM, &S8_FORM_S0, &GROUPED, &post::NORMUON_ROWSQ];
+kernel_defs! {
+    pub(crate) DEFS = {
+        pub(super) NORM: "muon_norm", [R, RW, R], gen_norm;
+        pub(super) DIVIDE: "muon_divide", [RW, R, R], gen_divide;
+        pub(super) S4_NORM: "muon_s4", [R, R, RW], |_| gen_schatten(false);
+        pub(super) S8_FORM_S0: "muon_s8", [R, RW, R, RW], |_| gen_schatten(true);
+        pub(super) GROUPED: "muon_gemm", [R, R, R, RW, R], gen_grouped;
+    } + [&post::NORMUON_ROWSQ]
+}
 
 fn gen_grouped(spec: &Spec) -> String {
     let [mode, bm, bn, tm, tn, depth] =

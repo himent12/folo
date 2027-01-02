@@ -8,21 +8,19 @@ use super::{
 use crate::backend::{ClassSites, DETECT_RECORD_WORDS, DetectDecode, LetterboxImage, SiteLevel};
 use crate::{CpuStorage, DType, Device, Error, Result, Shape, Storage, Tensor};
 
-fn wrap_opt(r: Result<Storage>, shape: impl FnOnce() -> Shape, op: &'static str) -> Result<Option<Tensor>> {
-    opt_unsupported(r)?.map(|s| Tensor::wrap(s, shape(), op)).transpose()
+/// Generates concise vision-op helpers while preserving doc comments.
+macro_rules! vision_fns {
+    ($( $(#[$m:meta])* $vis:vis fn $name:ident ($($args:tt)*) -> $ret:ty { $($body:tt)* } )*) => {
+        $( $(#[$m])* $vis fn $name ($($args)*) -> $ret { $($body)* } )*
+    };
 }
 
-fn check_ps_grad(g: &Tensor, dev: Device, dims: [usize; 4], op: &'static str) -> Result<()> {
-    if g.device() != dev {
-        return Err(Error::DeviceMismatch { op, lhs: dev, rhs: g.device() });
-    }
-    if !g.dtype().is_float() {
-        return Err(Error::UnsupportedDType { op, dtype: g.dtype() });
-    }
-    if g.dims() != dims {
-        return Err(Error::ShapeMismatch { op, lhs: Shape::new(&dims), rhs: g.shape().clone() });
-    }
-    Ok(())
+vision_fns! {
+    fn wrap_opt(r: Result<Storage>, shape: impl FnOnce() -> Shape, op: &'static str) -> Result<Option<Tensor>> { opt_unsupported(r)?.map(|s| Tensor::wrap(s, shape(), op)).transpose() }
+    fn check_ps_grad(g: &Tensor, dev: Device, dims: [usize; 4], op: &'static str) -> Result<()> { if g.device() != dev { Err(Error::DeviceMismatch { op, lhs: dev, rhs: g.device() }) } else if !g.dtype().is_float() { Err(Error::UnsupportedDType { op, dtype: g.dtype() }) } else if g.dims() != dims { Err(Error::ShapeMismatch { op, lhs: Shape::new(&dims), rhs: g.shape().clone() }) } else { Ok(()) } }
+    #[inline] fn ps_softplus_f32(x: f32) -> f32 { if x.is_nan() || x > 88.0 { x } else if x <= -88.722_84 { 0.0 } else { x.max(0.0) + (-x.abs()).exp().ln_1p() } }
+    #[inline] fn ps_sigmoid_f32(x: f32) -> f32 { if x.is_nan() { x } else if x <= -88.722_84 { 0.0 } else if x >= 88.0 { 1.0 } else if x >= 0.0 { 1.0 / (1.0 + (-x).exp()) } else { let e = x.exp(); e / (1.0 + e) } }
+    fn peak_suppress_composite(cls: &Tensor, alpha_raw: &Tensor, gate_logit: &Tensor) -> Result<Tensor> { let (_, c, _, _) = cls.dims4()?; let cls_dt = cls.dtype(); let z = cast_dtype(cls.clone(), DType::F32)?; let a = cast_dtype(alpha_raw.clone(), DType::F32)?.softplus()?.reshape([1, c, 1, 1])?; let g = cast_dtype(gate_logit.clone(), DType::F32)?.sigmoid()?; cast_dtype(z.sub(&z.max_pool2d(3, 1, 1)?.sub(&z)?.mul(&g)?.mul(&a)?)?, cls_dt) }
 }
 
 fn track_peak_suppress<F>(
@@ -129,14 +127,9 @@ impl Tensor {
         wrap_opt(r, || Shape::new(&[k, 3, oh, ow]), OP)
     }
 
-    /// Decode raw head outputs into `U32 [B, 1 + 7*A]` candidate records; `Ok(None)` if unsupported.
-    pub fn detect_candidates(
-        box_raw: &Tensor,
-        cls_raw: &Tensor,
-        anchors: &Tensor,
-        p: &DetectDecode,
-    ) -> Result<Option<Tensor>> {
-        Self::detect_candidates_with_iou(box_raw, cls_raw, None, anchors, p, 0.0)
+    vision_fns! {
+        /// Decode raw head outputs into `U32 [B, 1 + 7*A]` candidate records; `Ok(None)` if unsupported.
+        pub fn detect_candidates(box_raw: &Tensor, cls_raw: &Tensor, anchors: &Tensor, p: &DetectDecode) -> Result<Option<Tensor>> { Self::detect_candidates_with_iou(box_raw, cls_raw, None, anchors, p, 0.0) }
     }
 
     /// Decode raw head outputs into `U32 [B, 1 + 7*A]` candidate records with optional fused IoU quality
@@ -339,33 +332,6 @@ impl Tensor {
 }
 
 #[inline]
-fn ps_softplus_f32(x: f32) -> f32 {
-    if x.is_nan() || x > 88.0 {
-        x
-    } else if x <= -88.722_84 {
-        0.0
-    } else {
-        x.max(0.0) + (-x.abs()).exp().ln_1p()
-    }
-}
-
-#[inline]
-fn ps_sigmoid_f32(x: f32) -> f32 {
-    if x.is_nan() {
-        x
-    } else if x <= -88.722_84 {
-        0.0
-    } else if x >= 88.0 {
-        1.0
-    } else if x >= 0.0 {
-        1.0 / (1.0 + (-x).exp())
-    } else {
-        let e = x.exp();
-        e / (1.0 + e)
-    }
-}
-
-#[inline]
 fn ps_window_argmax(plane: &[f32], h: usize, w: usize, y: usize, x: usize) -> (f32, usize) {
     let y0 = y.saturating_sub(1);
     let y1 = (y + 1).min(h - 1);
@@ -506,15 +472,6 @@ fn peak_suppress_backward_cpu_f32(
     ])
 }
 
-fn peak_suppress_composite(cls: &Tensor, alpha_raw: &Tensor, gate_logit: &Tensor) -> Result<Tensor> {
-    let (_, c, _, _) = cls.dims4()?;
-    let cls_dt = cls.dtype();
-    let z = cast_dtype(cls.clone(), DType::F32)?;
-    let a = cast_dtype(alpha_raw.clone(), DType::F32)?.softplus()?.reshape([1, c, 1, 1])?;
-    let g = cast_dtype(gate_logit.clone(), DType::F32)?.sigmoid()?;
-    cast_dtype(z.sub(&z.max_pool2d(3, 1, 1)?.sub(&z)?.mul(&g)?.mul(&a)?)?, cls_dt)
-}
-
 fn peak_suppress_backward_composite(
     cls: &Tensor,
     alpha_raw: &Tensor,
@@ -551,10 +508,9 @@ mod tests {
     use crate::testing::{GradCheck, grad_check_with};
 
     fn check_peak_suppress(inputs: [&Tensor; 3], dy: &Tensor, forward: Option<&str>, tags: [&str; 3]) {
-        let actual = inputs.map(leaf);
+        let (actual, reference) = (inputs.map(leaf), inputs.map(leaf));
         let y = actual[0].peak_suppress(&actual[1], &actual[2]).unwrap();
         let grads = y.backward_with(dy).unwrap();
-        let reference = inputs.map(leaf);
         let want = peak_suppress_composite(&reference[0], &reference[1], &reference[2]).unwrap();
         let expected = want.backward_with(dy).unwrap();
         if let Some(tag) = forward {
@@ -566,35 +522,33 @@ mod tests {
     }
 
     #[test]
-    fn peak_suppress_cpu_matches_composite_and_grad_check() {
+    fn peak_suppress_cpu_composite_grad_check_ties_nan_and_zero_dim() {
         let mut rng = Rng::seed(707);
         for (b, c, h, w) in [(1, 1, 1, 1), (1, 3, 1, 5), (1, 3, 5, 1), (2, 4, 7, 9)] {
-            let cls = Tensor::rand_uniform([b, c, h, w], -3.0, 3.0, &mut rng);
-            let alpha = Tensor::rand_uniform([c], -2.0, 2.0, &mut rng);
-            let gate = Tensor::rand_uniform([b, 1, h, w], -2.5, 2.5, &mut rng);
-            let dy = Tensor::rand_uniform([b, c, h, w], -1.0, 1.0, &mut rng);
-
+            let (cls, alpha, gate, dy) = (
+                Tensor::rand_uniform([b, c, h, w], -3.0, 3.0, &mut rng),
+                Tensor::rand_uniform([c], -2.0, 2.0, &mut rng),
+                Tensor::rand_uniform([b, 1, h, w], -2.5, 2.5, &mut rng),
+                Tensor::rand_uniform([b, c, h, w], -1.0, 1.0, &mut rng),
+            );
             check_peak_suppress([&cls, &alpha, &gate], &dy, Some("ps_fwd"), ["ps_dc", "ps_da", "ps_dg"]);
         }
-        let cls = Tensor::rand_uniform([2, 3, 5, 5], -2.0, 2.0, &mut rng);
-        let alpha = Tensor::from_slice(&[-4.0f32, 0.54132485, 5.0], [3]).unwrap();
-        let gate = Tensor::rand_uniform([2, 1, 5, 5], -3.0, 3.0, &mut rng);
         grad_check_with(
             |v| v[0].peak_suppress(&v[1], &v[2]),
-            &[cls, alpha, gate],
+            &[
+                Tensor::rand_uniform([2, 3, 5, 5], -2.0, 2.0, &mut rng),
+                Tensor::from_slice(&[-4.0f32, 0.54132485, 5.0], [3]).unwrap(),
+                Tensor::rand_uniform([2, 1, 5, 5], -3.0, 3.0, &mut rng),
+            ],
             &GradCheck { eps: 1e-3, atol: 1e-3, rtol: 1e-2, max_checks: 40, seed: 13 },
         )
         .unwrap();
-    }
-
-    #[test]
-    fn peak_suppress_cpu_ties_nan_and_zero_dim() {
-        let cls =
-            Tensor::from_slice(&[2.0f32, 2.0, 1.0, 2.0, 0.5, 2.0, 0.0, 1.0, 2.0], [1, 1, 3, 3]).unwrap();
-        let alpha = Tensor::from_slice(&[1.2f32], [1]).unwrap();
-        let gate = Tensor::from_slice(&[0.3f32; 9], [1, 1, 3, 3]).unwrap();
-        let dy =
-            Tensor::from_slice(&[1.0f32, -2.0, 3.0, -4.0, 5.0, -6.0, 7.0, -8.0, 9.0], [1, 1, 3, 3]).unwrap();
+        let (cls, alpha, gate, dy) = (
+            Tensor::from_slice(&[2.0f32, 2.0, 1.0, 2.0, 0.5, 2.0, 0.0, 1.0, 2.0], [1, 1, 3, 3]).unwrap(),
+            Tensor::from_slice(&[1.2f32], [1]).unwrap(),
+            Tensor::from_slice(&[0.3f32; 9], [1, 1, 3, 3]).unwrap(),
+            Tensor::from_slice(&[1.0f32, -2.0, 3.0, -4.0, 5.0, -6.0, 7.0, -8.0, 9.0], [1, 1, 3, 3]).unwrap(),
+        );
         check_peak_suppress([&cls, &alpha, &gate], &dy, None, ["tie dc", "tie da", "tie dg"]);
         let mut v = vec![1.0f32; 9];
         v[4] = f32::NAN;
@@ -615,7 +569,9 @@ mod tests {
         );
         let z_out = z_cls.peak_suppress(&z_a, &z_g).unwrap();
         let grads = z_out.backward_with(&Tensor::zeros([0, 3, 4, 4])).unwrap();
-        assert_eq!(z_out.dims(), &[0, 3, 4, 4]);
-        assert_eq!(grads.get(&z_a).unwrap().to_vec::<f32>().unwrap(), vec![0.0; 3]);
+        assert_eq!(
+            (z_out.dims(), grads.get(&z_a).unwrap().to_vec::<f32>().unwrap()),
+            (&[0, 3, 4, 4][..], vec![0.0; 3])
+        );
     }
 }

@@ -252,21 +252,15 @@ pub(super) fn emit_scalar_sh_dot(s: &mut String, bc: u32, sh_d: u32, regs: u32, 
 
 /// Emit 64-thread workgroup tree reduction for general streaming FlashAttention kernels.
 pub(super) fn emit_gen_reduce64(s: &mut String, two_vars: bool) {
-    if two_vars {
-        s.push_str(
-            "    sh_a[tid] = a; sh_b[tid] = b; workgroupBarrier();\n\
-             \x20   for (var st = 32u; st > 0u; st >>= 1u) {\n\
-             \x20     if (tid < st) { sh_a[tid] += sh_a[tid + st]; sh_b[tid] += sh_b[tid + st]; }\n\
-             \x20     workgroupBarrier();\n    }\n",
-        );
+    let (init, step) = if two_vars {
+        ("sh_a[tid] = a; sh_b[tid] = b;", "sh_a[tid] += sh_a[tid + st]; sh_b[tid] += sh_b[tid + st];")
     } else {
-        s.push_str(
-            "    sh[tid] = acc; workgroupBarrier();\n\
-             \x20   for (var st = 32u; st > 0u; st >>= 1u) {\n\
-             \x20     if (tid < st) { sh[tid] += sh[tid + st]; }\n\
-             \x20     workgroupBarrier();\n    }\n",
-        );
-    }
+        ("sh[tid] = acc;", "sh[tid] += sh[tid + st];")
+    };
+    let _ = writeln!(
+        s,
+        "    {init} workgroupBarrier();\n    for (var st = 32u; st > 0u; st >>= 1u) {{\n      if (tid < st) {{ {step} }}\n      workgroupBarrier();\n    }}"
+    );
 }
 
 /// Build uniform `Params` and dispatch a FlashAttention kernel on a 2-D `(grid_x, B * H)` grid.
@@ -307,41 +301,29 @@ pub(super) fn dispatch_flash_fwd(
     d_stride: Option<usize>,
     grid_x: usize,
 ) -> Result<()> {
-    match (args.key_mask, args.lse) {
-        (None, None) => {
-            dispatch_flash(ctx, defs[0], spec, &[args.q, args.k, args.v, args.o], cfg, d_stride, None, grid_x)
-        }
-        (None, Some(l)) => dispatch_flash(
-            ctx,
-            defs[1],
-            spec,
-            &[args.q, args.k, args.v, args.o, l],
-            cfg,
-            d_stride,
-            None,
-            grid_x,
-        ),
-        (Some(km), None) => dispatch_flash(
-            ctx,
-            defs[2],
-            spec,
-            &[args.q, args.k, args.v, km.buf, args.o],
-            cfg,
-            d_stride,
-            Some(km.num_win),
-            grid_x,
-        ),
-        (Some(km), Some(l)) => dispatch_flash(
-            ctx,
-            defs[3],
-            spec,
-            &[args.q, args.k, args.v, km.buf, args.o, l],
-            cfg,
-            d_stride,
-            Some(km.num_win),
-            grid_x,
-        ),
+    let idx = (usize::from(args.key_mask.is_some()) << 1) | usize::from(args.lse.is_some());
+    let mut bufs = [args.q, args.k, args.v, args.o, args.o, args.o];
+    let mut n = 3;
+    if let Some(km) = args.key_mask {
+        bufs[n] = km.buf;
+        n += 1;
     }
+    bufs[n] = args.o;
+    n += 1;
+    if let Some(l) = args.lse {
+        bufs[n] = l;
+        n += 1;
+    }
+    dispatch_flash(
+        ctx,
+        defs[idx],
+        spec,
+        &bufs[..n],
+        cfg,
+        d_stride,
+        args.key_mask.map(|km| km.num_win),
+        grid_x,
+    )
 }
 
 /// Bind inputs and requested gradient outputs in the order expected by the backward kernel.
@@ -368,17 +350,13 @@ pub(super) fn dispatch_flash_bwd(
 const TP: u32 = 4;
 
 fn clamp_regs(spec: &Spec) -> u32 {
-    match spec.get_u32("REGS", 4) {
-        1 | 2 | 3 | 4 | 6 | 8 => spec.get_u32("REGS", 4),
-        _ => 4,
-    }
+    let v = spec.get_u32("REGS", 4);
+    if matches!(v, 1 | 2 | 3 | 4 | 6 | 8) { v } else { 4 }
 }
 
 fn clamp_blk(spec: &Spec, key: &str) -> u32 {
-    match spec.get_u32(key, 16) {
-        16 | 32 => spec.get_u32(key, 16),
-        _ => 16,
-    }
+    let v = spec.get_u32(key, 16);
+    if matches!(v, 16 | 32) { v } else { 16 }
 }
 
 fn pick_regs(hd: usize) -> u32 {
@@ -710,23 +688,13 @@ pub fn flash_attn_forward_masked(
     if let Some(l) = lse {
         check_storage_buf(l, lse_elems, DType::F32, op)?;
     }
-    let reads_arr: [&wgpu::Buffer; 4];
-    let reads: &[&wgpu::Buffer] = if let Some(km) = key_mask {
-        reads_arr = [q, k, v, km.buf];
-        &reads_arr
-    } else {
-        reads_arr = [q, k, v, q];
-        &reads_arr[..3]
-    };
-    let writes_arr: [&wgpu::Buffer; 2];
-    let writes: &[&wgpu::Buffer] = if let Some(l) = lse {
-        writes_arr = [o, l];
-        &writes_arr
-    } else {
-        writes_arr = [o, o];
-        &writes_arr[..1]
-    };
-    check_no_rw_alias(reads, writes, op)?;
+    let reads = [q, k, v, key_mask.map_or(q, |km| km.buf)];
+    let writes = [o, lse.unwrap_or(o)];
+    check_no_rw_alias(
+        &reads[..3 + usize::from(key_mask.is_some())],
+        &writes[..1 + usize::from(lse.is_some())],
+        op,
+    )?;
     if q_elems == 0 || kv_elems == 0 {
         if q_elems > 0 {
             strided::fill_words(ctx, o, (q_elems * cfg.dtype.size()).div_ceil(4), 0, 0)?;
