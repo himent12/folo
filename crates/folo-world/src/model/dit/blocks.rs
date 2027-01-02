@@ -12,18 +12,18 @@ use folo_nn::{
 
 use super::super::blocks::max_reduce_safe;
 use super::super::{fused_ops, match_dtype, match_dtype_into, project_reward_done, world_to_nn_err};
-use crate::error::{Result, WorldError};
+use crate::error::{Result, WorldError, pub_accessors};
 
-/// Bias-free SwiGLU feed-forward network (`w_down(silu(gate) * up)` with fused `w_gate_up`).
-///
-/// Tensor names: `w_gate_up.weight`, `w_down.weight`.
-pub struct SwiGluFfn {
-    /// Fused gate and value projection `Linear(dim, 2 * hidden_dim, bias = false)`.
-    pub w_gate_up: Linear,
-    /// Output projection `Linear(hidden_dim, dim, bias = false)`.
-    pub w_down: Linear,
-    dim: usize,
-    hidden_dim: usize,
+folo_data::data_structs! {
+    /// Bias-free SwiGLU feed-forward network (`w_down(silu(gate) * up)` with fused `w_gate_up`).
+    ///
+    /// Tensor names: `w_gate_up.weight`, `w_down.weight`.
+    @bare SwiGluFfn {
+        pub w_gate_up: Linear => "Fused gate and value projection `Linear(dim, 2 * hidden_dim, bias = false)`.",
+        pub w_down: Linear => "Output projection `Linear(hidden_dim, dim, bias = false)`.",
+        dim: usize,
+        hidden_dim: usize,
+    }
 }
 
 impl SwiGluFfn {
@@ -41,14 +41,9 @@ impl SwiGluFfn {
         Ok(Self { w_gate_up, w_down, dim, hidden_dim })
     }
 
-    /// Embedding width `D`.
-    pub const fn dim(&self) -> usize {
-        self.dim
-    }
-
-    /// Inner SwiGLU width `H`.
-    pub const fn hidden_dim(&self) -> usize {
-        self.hidden_dim
+    pub_accessors! {
+        const dim(&self) -> usize => self.dim => "Embedding width `D`.";
+        const hidden_dim(&self) -> usize => self.hidden_dim => "Inner SwiGLU width `H`.";
     }
 
     /// Apply SwiGLU to `x` (`[..., dim] -> [..., dim]`).
@@ -125,36 +120,31 @@ impl DiTAttention {
     }
 }
 
-/// Diffusion Transformer block with zero-initialised AdaLN-Zero conditioning, QK-RMSNorm 2-D RoPE
-/// self-attention (standard or Differential), SwiGLU feed-forward network, and optional
-/// Birkhoff-constrained [`ManifoldHyperConnect`] multi-stream residual routing.
-///
-/// Forward pass on token sequence `x: [B, H_p * W_p, D]` and conditioning `cond: [B, cond_dim]`:
-/// 1. `(shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp) = adaln(cond)`
-/// 2. `x = x + gate_msa * attn(modulate(norm1(x), shift_msa, scale_msa), rope2d)`
-/// 3. `x = x + gate_mlp * ffn(modulate(norm2(x), shift_mlp, scale_mlp))`
-///
-/// When `mhc_streams >= 2`, operates on `[B, S, H_p * W_p, D]` via `mhc_attn` and `mhc_mlp`
-/// (`X_out = H_res @ X + H_post * gate * branch(H_pre @ X)` with `H_post = 1.0` and `gate = 0.0`
-/// at step 0, preserving exact step-0 identity without a zero-times-zero gradient saddle point).
-///
-/// Tensor names: `adaln.*`, `attn.*`, `ffn.*`, plus optional `mhc_attn.*` and `mhc_mlp.*`
-/// (`norm1` and `norm2` have `affine = false`).
-pub struct DiTBlock {
-    /// Zero-initialised AdaLN-Zero projection (`cond_dim -> 6 * embed_dim`).
-    pub adaln: AdaLNZero,
-    /// Pre-attention non-affine layer normalisation.
-    pub norm1: LayerNorm,
-    /// Multi-head self-attention (`Standard` or `Differential`, both with `qk_norm = true`).
-    pub attn: DiTAttention,
-    /// Pre-FFN non-affine layer normalisation.
-    pub norm2: LayerNorm,
-    /// SwiGLU feed-forward network.
-    pub ffn: SwiGluFfn,
-    /// Optional Birkhoff hyper-connection router wrapping the attention sub-layer (`mhc_streams >= 2`).
-    pub mhc_attn: Option<ManifoldHyperConnect>,
-    /// Optional Birkhoff hyper-connection router wrapping the SwiGLU FFN sub-layer (`mhc_streams >= 2`).
-    pub mhc_mlp: Option<ManifoldHyperConnect>,
+folo_data::data_structs! {
+    /// Diffusion Transformer block with zero-initialised AdaLN-Zero conditioning, QK-RMSNorm 2-D RoPE
+    /// self-attention (standard or Differential), SwiGLU feed-forward network, and optional
+    /// Birkhoff-constrained [`ManifoldHyperConnect`] multi-stream residual routing.
+    ///
+    /// Forward pass on token sequence `x: [B, H_p * W_p, D]` and conditioning `cond: [B, cond_dim]`:
+    /// 1. `(shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp) = adaln(cond)`
+    /// 2. `x = x + gate_msa * attn(modulate(norm1(x), shift_msa, scale_msa), rope2d)`
+    /// 3. `x = x + gate_mlp * ffn(modulate(norm2(x), shift_mlp, scale_mlp))`
+    ///
+    /// When `mhc_streams >= 2`, operates on `[B, S, H_p * W_p, D]` via `mhc_attn` and `mhc_mlp`
+    /// (`X_out = H_res @ X + H_post * gate * branch(H_pre @ X)` with `H_post = 1.0` and `gate = 0.0`
+    /// at step 0, preserving exact step-0 identity without a zero-times-zero gradient saddle point).
+    ///
+    /// Tensor names: `adaln.*`, `attn.*`, `ffn.*`, plus optional `mhc_attn.*` and `mhc_mlp.*`
+    /// (`norm1` and `norm2` have `affine = false`).
+    @bare DiTBlock {
+        pub adaln: AdaLNZero => "Zero-initialised AdaLN-Zero projection (`cond_dim -> 6 * embed_dim`).",
+        pub norm1: LayerNorm => "Pre-attention non-affine layer normalisation.",
+        pub attn: DiTAttention => "Multi-head self-attention (`Standard` or `Differential`, both with `qk_norm = true`).",
+        pub norm2: LayerNorm => "Pre-FFN non-affine layer normalisation.",
+        pub ffn: SwiGluFfn => "SwiGLU feed-forward network.",
+        pub mhc_attn: Option<ManifoldHyperConnect> => "Optional Birkhoff hyper-connection router wrapping the attention sub-layer (`mhc_streams >= 2`).",
+        pub mhc_mlp: Option<ManifoldHyperConnect> => "Optional Birkhoff hyper-connection router wrapping the SwiGLU FFN sub-layer (`mhc_streams >= 2`).",
+    }
 }
 
 fn new_dit_mhc(streams: usize, embed_dim: usize, rng: &mut Rng) -> Result<ManifoldHyperConnect> {
@@ -413,20 +403,19 @@ impl Module for DiTBlock {
     }
 }
 
-/// Auxiliary symlog reward and 2-class terminal (`done`) head over DiT token representations.
-///
-/// Pools token features (`mean` + `max` over token dimension `N`, yielding `[B, 2 * embed_dim]`),
-/// concatenates conditioning `cond` (`[B, cond_dim]`), and projects through
-/// `Linear(2 * embed_dim + cond_dim -> embed_dim) -> GELU` into separate contiguous `reward_out`
-/// (`[B, 1]`) and `done_out` (`[B, 2]`) linear heads so [`folo_gpu::ForwardPlans::run_many`]
-/// records distinct output buffers.
-pub struct DiTRewardDoneHead {
-    /// Fusion hidden projection `Linear(2 * embed_dim + cond_dim, embed_dim)`.
-    pub fc1: Linear,
-    /// Scalar symlog reward output `Linear(embed_dim, 1)`.
-    pub reward_out: Linear,
-    /// 2-class termination logits output `Linear(embed_dim, 2)` (`[running, done]`).
-    pub done_out: Linear,
+folo_data::data_structs! {
+    /// Auxiliary symlog reward and 2-class terminal (`done`) head over DiT token representations.
+    ///
+    /// Pools token features (`mean` + `max` over token dimension `N`, yielding `[B, 2 * embed_dim]`),
+    /// concatenates conditioning `cond` (`[B, cond_dim]`), and projects through
+    /// `Linear(2 * embed_dim + cond_dim -> embed_dim) -> GELU` into separate contiguous `reward_out`
+    /// (`[B, 1]`) and `done_out` (`[B, 2]`) linear heads so [`folo_gpu::ForwardPlans::run_many`]
+    /// records distinct output buffers.
+    @bare DiTRewardDoneHead {
+        pub fc1: Linear => "Fusion hidden projection `Linear(2 * embed_dim + cond_dim, embed_dim)`.",
+        pub reward_out: Linear => "Scalar symlog reward output `Linear(embed_dim, 1)`.",
+        pub done_out: Linear => "2-class termination logits output `Linear(embed_dim, 2)` (`[running, done]`).",
+    }
 }
 
 impl DiTRewardDoneHead {

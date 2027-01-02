@@ -216,19 +216,10 @@ impl WorldVaeTrainer {
         self
     }
 
-    /// Borrow the live training [`WorldVae`].
-    pub fn model(&self) -> &WorldVae {
-        &self.model
-    }
-
-    /// Borrow the EMA shadow [`WorldVae`], if enabled.
-    pub fn ema_model(&self) -> Option<&WorldVae> {
-        self.ema.as_ref().map(ModelEma::module)
-    }
-
-    /// Borrow the trainer's current [`WorldVaeMeta`] (updated when [`Self::calibrate_latent_scale`] runs).
-    pub fn meta(&self) -> &WorldVaeMeta {
-        &self.meta
+    folo_data::pub_accessors! {
+        ref model => model: WorldVae = "Borrow the live training [`WorldVae`].";
+        fn ema_model(&self) -> Option<&WorldVae> => self.ema.as_ref().map(ModelEma::module) => "Borrow the EMA shadow [`WorldVae`], if enabled.";
+        ref meta => meta: WorldVaeMeta = "Borrow the trainer's current [`WorldVaeMeta`] (updated when [`Self::calibrate_latent_scale`] runs).";
     }
 
     /// Consume the trainer and return the EMA model if enabled, otherwise the live model (in eval mode).

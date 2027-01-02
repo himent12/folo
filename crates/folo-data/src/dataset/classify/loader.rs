@@ -1,9 +1,9 @@
 //! Augmentation and batching of classification images.
 
-use super::super::batching::{EpochCursor, batch_count, check_batching, render_batch, sample_rng};
+use super::super::batching::{check_batching, impl_epoch_loader, render_batch, sample_rng};
 use super::ClassifySource;
 use crate::augment::{flip_lr_image, flip_ud_image, random_hsv};
-use crate::error::{Result, bail_cfg};
+use crate::error::{Result, ensure_cfg};
 use crate::image::Image;
 use crate::letterbox::PAD_VALUE;
 use crate::resize::resize;
@@ -41,20 +41,24 @@ crate::data_structs! {
 
 impl ClassifyAugment {
     fn check(&self) -> Result<()> {
-        if !(self.min_area > 0.0 && self.min_area <= 1.0) {
-            bail_cfg!("min_area must be in (0, 1], got {}", self.min_area);
-        }
-        if !(1.0..=10.0).contains(&self.max_stretch) {
-            bail_cfg!("max_stretch must be in [1, 10], got {}", self.max_stretch);
-        }
+        ensure_cfg!(
+            self.min_area > 0.0 && self.min_area <= 1.0,
+            "min_area must be in (0, 1], got {}",
+            self.min_area
+        );
+        ensure_cfg!(
+            (1.0..=10.0).contains(&self.max_stretch),
+            "max_stretch must be in [1, 10], got {}",
+            self.max_stretch
+        );
         for (name, p) in [("fliplr", self.fliplr), ("flipud", self.flipud), ("erasing", self.erasing)] {
-            if !(0.0..=1.0).contains(&p) {
-                bail_cfg!("{name} must be in [0, 1], got {p}");
-            }
+            ensure_cfg!((0.0..=1.0).contains(&p), "{name} must be in [0, 1], got {p}");
         }
-        if self.hsv.iter().any(|g| !(0.0..=1.0).contains(g)) {
-            bail_cfg!("hsv gains must be in [0, 1], got {:?}", self.hsv);
-        }
+        ensure_cfg!(
+            self.hsv.iter().all(|g| (0.0..=1.0).contains(g)),
+            "hsv gains must be in [0, 1], got {:?}",
+            self.hsv
+        );
         Ok(())
     }
 
@@ -140,29 +144,6 @@ impl ClassifyLoader {
         Ok(ClassifyLoader { source, cfg })
     }
 
-    /// The configuration.
-    pub fn config(&self) -> &ClassifyLoaderConfig {
-        &self.cfg
-    }
-
-    /// The dataset.
-    pub fn source(&self) -> &Arc<dyn ClassifySource> {
-        &self.source
-    }
-
-    /// Batches per epoch.
-    pub fn num_batches(&self) -> usize {
-        batch_count(self.source.len(), self.cfg.batch_size, self.cfg.drop_last)
-    }
-
-    /// The batches of epoch `epoch`, each one built (in parallel over its images) when asked for.
-    pub fn epoch(&self, epoch: u32) -> ClassifyEpoch<'_> {
-        let c = self.cfg;
-        let cursor =
-            EpochCursor::new(self.source.len(), c.batch_size, c.drop_last, c.shuffle, c.seed, epoch.into());
-        ClassifyEpoch { loader: self, epoch, cursor }
-    }
-
     fn batch(&self, epoch: u32, indices: &[usize]) -> Result<ClassifyBatch> {
         let ClassifyLoaderConfig { imgsz, augment, seed, .. } = self.cfg;
         let (images, labels) = render_batch(indices, imgsz, |i| {
@@ -178,23 +159,4 @@ impl ClassifyLoader {
     }
 }
 
-/// The batches of one epoch ([`ClassifyLoader::epoch`]).
-pub struct ClassifyEpoch<'a> {
-    loader: &'a ClassifyLoader,
-    epoch: u32,
-    cursor: EpochCursor,
-}
-
-impl Iterator for ClassifyEpoch<'_> {
-    type Item = Result<ClassifyBatch>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        Some(self.loader.batch(self.epoch, self.cursor.next_batch()?))
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.cursor.size_hint()
-    }
-}
-
-impl ExactSizeIterator for ClassifyEpoch<'_> {}
+impl_epoch_loader!(ClassifyLoader, ClassifyEpoch, ClassifyLoaderConfig, ClassifySource, ClassifyBatch);

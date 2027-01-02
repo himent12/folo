@@ -12,8 +12,9 @@ mod common;
 use std::time::Instant;
 
 use common::{
-    GpuBenchEnv, build_latent_flow, build_pixel_flow, discrete_actions, dit_cfg, env_flag, fmt_refusal,
-    median_f64, nano_pixel_cfg, perturb_named, prep_eval, time_ms, to_cpu_f32,
+    FNV_OFFSET, GpuBenchEnv, build_latent_flow, build_pixel_flow, discrete_actions, dit_cfg, env_flag,
+    fmt_refusal, fnv_bits as hash_bits, init_ctx, median_f64, nano_pixel_cfg, perturb_named, prep_eval,
+    time_ms, to_cpu_f32,
 };
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor};
@@ -23,12 +24,6 @@ use folo_world::{
     BatchedRolloutEngine, DiTScale, DiTWorldModel, FlowWorldModel, OdeSolver, PlanResult, PlannerConfig,
     PlannerKind, SampleConfig, WorldActionConfig, WorldModel, WorldPlanner,
 };
-
-fn hash_bits(hash: &mut u64, bits: impl IntoIterator<Item = u32>) {
-    for b in bits {
-        *hash = (*hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
-    }
-}
 
 fn hash_actions(hash: &mut u64, plan: &PlanResult) {
     for action in &plan.action_sequence {
@@ -90,7 +85,7 @@ fn bench_planner_suite<W: WorldModel>(
         }
         let before = work_stats();
         let rep0 = planner.engine().plan_replays();
-        let (mut last, mut actions, mut hash) = (None, 0xcbf29ce484222325u64, 0xcbf29ce484222325u64);
+        let (mut last, mut actions, mut hash) = (None, FNV_OFFSET, FNV_OFFSET);
         let mut times = Vec::with_capacity(decisions);
         for _ in 0..decisions {
             let start = Instant::now();
@@ -142,7 +137,7 @@ fn bench_widths<W: WorldModel>(
         let mut engine = BatchedRolloutEngine::new(make_model(), sample, width, 42).unwrap();
         engine.reset_tensor_broadcast(init_ctx.clone(), Some(42)).unwrap();
         let actions = discrete_actions(width, 4);
-        let (mut worst, mut lane0, mut uneven) = (0f32, 0xcbf29ce484222325u64, 0usize);
+        let (mut worst, mut lane0, mut uneven) = (0f32, FNV_OFFSET, 0usize);
         // The first two steps run eagerly, the third replays.
         for step in 0..4 {
             let out = engine.step_batch_latents(&actions).unwrap();
@@ -176,7 +171,7 @@ fn bench_widths<W: WorldModel>(
 }
 
 fn main() {
-    let latent_ctx = Tensor::randn([1, 32, 32, 32], 0.0, 0.5, &mut Rng::seed(7));
+    let latent_ctx = init_ctx(32, 32, 32);
     let action_space = ActionSpace::Discrete { names: (0..4).map(|i| format!("a{i}")).collect() };
     if env_flag("FOLO_BENCH_CPU") {
         let make = || build_latent_flow(4, true, VaeUpsample::Nearest, DType::F32, Device::Cpu);
@@ -184,7 +179,7 @@ fn main() {
         return;
     }
     let Some(env) = GpuBenchEnv::init() else { return };
-    let pixel_ctx = Tensor::randn([1, 12, 64, 64], 0.0, 0.5, &mut Rng::seed(7));
+    let pixel_ctx = init_ctx(12, 64, 64);
     if env_flag("FOLO_BENCH_WIDTHS") {
         env.print_adapter();
         let noisy = |m: &dyn folo_nn::Module| {

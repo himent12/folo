@@ -216,12 +216,11 @@ mod tests {
     }
 
     #[test]
-    fn a_reused_buffer_shows_nothing_of_the_last_image() {
+    fn buffer_reuse_limits_debug_and_concurrent_safety() {
         let decoder = ImageDecoder::new(64 << 20);
         let large = jpeg(1300, 1000, 1);
-        let turned = turned(&large);
-        assert_eq!(decode(&turned).unwrap().width, 1000);
-        // The data stops in the middle, with and without an end marker: rows are missing.
+        let turned_lg = turned(&large);
+        assert_eq!(decode(&turned_lg).unwrap().width, 1000);
         let cut = large[..large.len() / 2].to_vec();
         let cut_with_end = [&cut[..], &[0xFF, 0xD9]].concat();
         let mut damaged = large.clone();
@@ -233,7 +232,7 @@ mod tests {
             ("same size", jpeg(1300, 1000, 4)),
             ("larger", jpeg(1400, 1100, 5)),
             ("small", jpeg(64, 48, 6)),
-            ("turned", turned),
+            ("turned", turned_lg),
             ("cut off", cut),
             ("cut off before its end marker", cut_with_end),
             ("damaged", damaged),
@@ -244,67 +243,53 @@ mod tests {
             assert!(!supported() || decoder.kept() >= 1300 * 1000 * 3, "nothing to reuse for {what}");
             check(&decoder, &bytes, what);
         }
-    }
 
-    #[test]
-    fn images_in_use_never_share_memory() {
-        let decoder = ImageDecoder::new(64 << 20);
+        // Concurrent decodes never alias memory.
         let files = [jpeg(1200, 900, 1), jpeg(1200, 900, 2), jpeg(1000, 1100, 3), jpeg(700, 600, 4)];
-        let want: Vec<Image> = files.iter().map(|file| decode(file).unwrap()).collect();
+        let want: Vec<Image> = files.iter().map(|f| decode(f).unwrap()).collect();
         std::thread::scope(|s| {
             for first in 0..4 {
                 let (decoder, files, want) = (&decoder, &files, &want);
                 s.spawn(move || {
                     for i in 0..12 {
                         let (a, b) = ((first + i) % 4, (first + i + 1) % 4);
-                        let held = decoder.decode(&files[a], 8).unwrap();
-                        let next = decoder.decode(&files[b], 8).unwrap();
+                        let (held, next) =
+                            (decoder.decode(&files[a], 8).unwrap(), decoder.decode(&files[b], 8).unwrap());
                         assert!(*held == want[a] && *next == want[b], "images {a} and {b} mixed up");
                     }
                 });
             }
         });
         assert_eq!(decoder.running.load(Ordering::Relaxed), 0);
-    }
 
-    #[test]
-    fn kept_memory_is_limited_and_can_be_freed() {
-        if !supported() {
-            check(&ImageDecoder::new(64 << 20), &jpeg(800, 600, 1), "without the crate's own decoder");
-            return;
-        }
+        // Kept memory limits, clear(), and non-pixel Debug formatting.
         let (one, two) = (jpeg(800, 600, 1), jpeg(900, 700, 2));
-        let (len_one, len_two) = (800 * 600 * 3, 900 * 700 * 3);
-        let decoder = ImageDecoder::new(len_one + len_two);
-        let all: Vec<Decoded> = [&one, &one, &two].map(|file| decoder.decode(file, 1).unwrap()).into();
-        assert_eq!(decoder.kept(), 0);
-        drop(all);
-        assert_eq!(decoder.kept(), len_one + len_two, "the longest unused goes first");
-        // The smallest that fits is taken.
-        let img = decoder.decode(&one, 1).unwrap();
-        assert_eq!(decoder.kept(), len_two);
-        drop(img);
-        decoder.clear();
-        assert_eq!(decoder.kept(), 0);
-
-        let png = encode(&photo(800, 600, 1), ImageFormat::Png).unwrap();
-        check(&decoder, &png, "PNG");
-        assert_eq!(decoder.kept(), 0, "only JPEGs use the memory again");
-
-        let small = ImageDecoder::new(len_one);
-        check(&small, &two, "above the limit");
-        assert_eq!(small.kept(), 0, "an image above the limit is not kept");
-        check(&decoder, &jpeg(64, 48, 3), "small");
-        assert_eq!(decoder.kept(), 0, "small images are not kept");
-    }
-
-    #[test]
-    fn printing_a_decoder_shows_no_pixels() {
-        let decoder = ImageDecoder::new(64 << 20);
-        let held = decoder.decode(&jpeg(700, 600, 1), 1).unwrap();
-        drop(decoder.decode(&jpeg(800, 600, 2), 1).unwrap());
+        if !supported() {
+            check(&ImageDecoder::new(64 << 20), &one, "without the crate's own decoder");
+        } else {
+            let (len_one, len_two) = (800 * 600 * 3, 900 * 700 * 3);
+            let lim = ImageDecoder::new(len_one + len_two);
+            let all: Vec<Decoded> = [&one, &one, &two].map(|f| lim.decode(f, 1).unwrap()).into();
+            assert_eq!(lim.kept(), 0);
+            drop(all);
+            assert_eq!(lim.kept(), len_one + len_two);
+            let img = lim.decode(&one, 1).unwrap();
+            assert_eq!(lim.kept(), len_two);
+            drop(img);
+            lim.clear();
+            assert_eq!(lim.kept(), 0);
+            check(&lim, &encode(&photo(800, 600, 1), ImageFormat::Png).unwrap(), "PNG");
+            check(&lim, &jpeg(64, 48, 3), "small");
+            assert_eq!(lim.kept(), 0);
+            let small = ImageDecoder::new(len_one);
+            check(&small, &two, "above the limit");
+            assert_eq!(small.kept(), 0);
+        }
+        let dbg_dec = ImageDecoder::new(64 << 20);
+        let held = dbg_dec.decode(&jpeg(700, 600, 1), 1).unwrap();
+        drop(dbg_dec.decode(&one, 1).unwrap());
         let kept = if supported() { 800 * 600 * 3 } else { 0 };
-        assert_eq!(format!("{decoder:?}"), format!("ImageDecoder {{ kept: {kept}, keep: {} }}", 64 << 20));
+        assert_eq!(format!("{dbg_dec:?}"), format!("ImageDecoder {{ kept: {kept}, keep: {} }}", 64 << 20));
         assert_eq!(format!("{held:?}"), "Image(700x600)");
     }
 

@@ -49,19 +49,10 @@ impl ClassMask {
         Ok(ClassMask { width, height, data })
     }
 
-    /// Width in pixels.
-    pub fn width(&self) -> usize {
-        self.width
-    }
-
-    /// Height in pixels.
-    pub fn height(&self) -> usize {
-        self.height
-    }
-
-    /// Class IDs, row by row.
-    pub fn data(&self) -> &[u8] {
-        &self.data
+    crate::pub_accessors! {
+        copy width => width: usize = "Width in pixels.";
+        copy height => height: usize = "Height in pixels.";
+        ref data => data: [u8] = "Class IDs, row by row.";
     }
 
     /// The class IDs without their size.

@@ -351,18 +351,9 @@ impl VfmStore {
         copy channels => channels: usize = "Feature channels `C_vfm`.";
         copy record_bytes => record_bytes: usize = "Bytes per record (`4 + grid_h * grid_w * channels`).";
         copy len => total_count: usize = "Total records across all banks.";
-    }
-    /// Whether all banks together contain zero records.
-    pub fn is_empty(&self) -> bool {
-        self.total_count == 0
-    }
-    /// Bank directories in open order.
-    pub fn dirs(&self) -> Vec<&Path> {
-        self.banks.iter().map(|b| b.dir.as_path()).collect()
-    }
-    /// Parsed `meta.json` of each opened bank.
-    pub fn banks_meta(&self) -> Vec<&VfmMeta> {
-        self.banks.iter().map(|b| &b.meta).collect()
+        fn is_empty(&self) -> bool => self.total_count == 0 => "Whether all banks together contain zero records.";
+        fn dirs(&self) -> Vec<&Path> => self.banks.iter().map(|b| b.dir.as_path()).collect() => "Bank directories in open order.";
+        fn banks_meta(&self) -> Vec<&VfmMeta> => self.banks.iter().map(|b| &b.meta).collect() => "Parsed `meta.json` of each opened bank.";
     }
 
     /// SHA-256 of `meta.json` and of `features.bin` of each bank in open order. They are those of the metadata that was

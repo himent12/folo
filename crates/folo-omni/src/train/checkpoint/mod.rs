@@ -46,63 +46,38 @@ pub(super) const BEST_STAGING_FILENAME: &str = "best.staging.folo";
 ///   scale when `o2o_head = true`.
 const OMNI_OBJECTIVE_REV: u32 = 3;
 
-/// Everything needed to write a full resumable `folo.task = "omni"` training checkpoint.
-pub struct OmniCheckpointParts<'a> {
-    /// Live training model.
-    pub model: &'a FoloOmniModel,
-    /// Model metadata stored in `folo.config`.
-    pub meta: &'a OmniWeightsMeta,
-    /// Optional EMA shadow model.
-    pub ema: Option<&'a dyn EmaState>,
-    /// Active optimizer (`AdamW` or `MuSgd`).
-    pub optimizer: &'a dyn Optimizer,
-    /// Active LR schedule.
-    pub schedule: &'a LrSchedule,
-    /// Optional AMP gradient scaler (`folo.amp`).
-    pub scaler: Option<&'a GradScaler>,
-    /// Deterministic RNG streams (`folo.rng`).
-    pub rng: &'a RngState,
-    /// Completed epochs (`folo.epoch`).
-    pub epoch: u64,
-    /// Best-epoch tracking (`folo.best`).
-    pub best: BestState,
-    /// Whether `best.fitness` came from validation (`true`) rather than negative train loss (`false`).
-    pub best_from_val: bool,
-    /// Serialised training config (`folo.train`).
-    pub train_config: &'a serde_json::Value,
-    /// Optional latest metrics (`folo.metrics`).
-    pub metrics: Option<serde_json::Value>,
-}
-
-/// Restored training state returned by [`resume_omni_checkpoint`].
-pub struct OmniResumed {
-    /// Parsed [`OmniWeightsMeta`] from `folo.config`.
-    pub meta: OmniWeightsMeta,
-    /// Core resumed state (schedule, RNG streams, epoch, best, train config, load report).
-    pub resumed: Resumed,
-    /// Optional restored [`GradScaler`] if `folo.amp` was present in the checkpoint.
-    pub scaler: Option<GradScaler>,
-    /// Saved provenance of `resumed.best.fitness`.
-    pub best_from_val: Option<bool>,
-    /// Saved `folo.omni.objective_rev` (`1` for legacy pre-calibration checkpoints without the key).
-    pub objective_rev: u32,
-    /// Optional saved checkpoint metrics (`folo.metrics`, e.g. `best_val_psnr` / `best_val_det_loss` / `best_val_map50`).
-    pub metrics: Option<serde_json::Value>,
-    /// Optional optimizer step count when `resumed.best` was recorded (`folo.omni.best_step`).
-    pub best_step: Option<u64>,
-    /// Optional 128-bit content digest of the matching `best.folo` weights file (`folo.omni.best_hash`).
-    pub best_hash: Option<String>,
-    /// Optional 64-bit `WorldVae` config+weights fingerprint (`folo.omni.vae_fingerprint`) for
-    /// latent-space checkpoints.
-    pub vae_fingerprint: Option<u64>,
-    /// Optional `WorldVae` `latent_scale` (`folo.omni.vae_latent_scale`) for latent-space checkpoints.
-    pub vae_latent_scale: Option<f32>,
-    /// Optional serialized auxiliary vision co-training state (`folo.omni.aux_vision_state`).
-    pub(super) aux_vision_state: Option<AuxVisionResumeState>,
-    /// Optional serialized adaptive flow-vs-det task balance state (`folo.omni.task_balance_state`).
-    pub(super) task_balance_state: Option<TaskBalanceState>,
-    /// Optional 64-bit frozen vision teacher fingerprint (`folo.omni.teacher_fingerprint`).
-    pub(super) teacher_fingerprint: Option<u64>,
+folo_data::data_structs! {
+    /// Everything needed to write a full resumable `folo.task = "omni"` training checkpoint.
+    @bare OmniCheckpointParts<'a> {
+        pub model: &'a FoloOmniModel => "Live training model.",
+        pub meta: &'a OmniWeightsMeta => "Model metadata stored in `folo.config`.",
+        pub ema: Option<&'a dyn EmaState> => "Optional EMA shadow model.",
+        pub optimizer: &'a dyn Optimizer => "Active optimizer (`AdamW` or `MuSgd`).",
+        pub schedule: &'a LrSchedule => "Active LR schedule.",
+        pub scaler: Option<&'a GradScaler> => "Optional AMP gradient scaler (`folo.amp`).",
+        pub rng: &'a RngState => "Deterministic RNG streams (`folo.rng`).",
+        pub epoch: u64 => "Completed epochs (`folo.epoch`).",
+        pub best: BestState => "Best-epoch tracking (`folo.best`).",
+        pub best_from_val: bool => "Whether `best.fitness` came from validation (`true`) rather than negative train loss (`false`).",
+        pub train_config: &'a serde_json::Value => "Serialised training config (`folo.train`).",
+        pub metrics: Option<serde_json::Value> => "Optional latest metrics (`folo.metrics`).",
+    }
+    /// Restored training state returned by [`resume_omni_checkpoint`].
+    @bare OmniResumed {
+        pub meta: OmniWeightsMeta => "Parsed [`OmniWeightsMeta`] from `folo.config`.",
+        pub resumed: Resumed => "Core resumed state (schedule, RNG streams, epoch, best, train config, load report).",
+        pub scaler: Option<GradScaler> => "Optional restored [`GradScaler`] if `folo.amp` was present in the checkpoint.",
+        pub best_from_val: Option<bool> => "Saved provenance of `resumed.best.fitness`.",
+        pub objective_rev: u32 => "Saved `folo.omni.objective_rev` (`1` for legacy pre-calibration checkpoints without the key).",
+        pub metrics: Option<serde_json::Value> => "Optional saved checkpoint metrics (`folo.metrics`, e.g. `best_val_psnr` / `best_val_det_loss` / `best_val_map50`).",
+        pub best_step: Option<u64> => "Optional optimizer step count when `resumed.best` was recorded (`folo.omni.best_step`).",
+        pub best_hash: Option<String> => "Optional 128-bit content digest of the matching `best.folo` weights file (`folo.omni.best_hash`).",
+        pub vae_fingerprint: Option<u64> => "Optional 64-bit `WorldVae` config+weights fingerprint (`folo.omni.vae_fingerprint`) for latent-space checkpoints.",
+        pub vae_latent_scale: Option<f32> => "Optional `WorldVae` `latent_scale` (`folo.omni.vae_latent_scale`) for latent-space checkpoints.",
+        pub(super) aux_vision_state: Option<AuxVisionResumeState> => "Optional serialized auxiliary vision co-training state (`folo.omni.aux_vision_state`).",
+        pub(super) task_balance_state: Option<TaskBalanceState> => "Optional serialized adaptive flow-vs-det task balance state (`folo.omni.task_balance_state`).",
+        pub(super) teacher_fingerprint: Option<u64> => "Optional 64-bit frozen vision teacher fingerprint (`folo.omni.teacher_fingerprint`).",
+    }
 }
 
 #[derive(Default)]

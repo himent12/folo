@@ -24,26 +24,18 @@ use crate::symexp_f32;
 use super::PlannerConfig;
 use super::lanes::{can_pack, pack_step, unpack_lanes};
 
-/// Per-step evaluation context passed to a custom [`BranchScorer`].
-pub struct BranchScoreContext<'a> {
-    /// Batched rollout output (`raw_latents`, optional `reward_tensor`, optional `done_logits`).
-    pub step: &'a BatchedRolloutStep,
-    /// Number of active candidate branches occupying slots `0..active_branches` (remaining slots in
-    /// the engine's fixed batch are padding).
-    pub active_branches: usize,
-    /// 0-based macro-horizon index (`0..config.horizon`).
-    pub horizon_step: usize,
-    /// 0-based action-repeat sub-step (`0..config.action_repeat`).
-    pub repeat_step: usize,
-    /// 0-based global rollout transition index (`horizon_step * action_repeat + repeat_step`).
-    pub rollout_step: usize,
-    /// Actions applied to the active branches on this transition (`actions.len() == active_branches`).
-    pub actions: &'a [Action],
-    /// Model-predicted rewards for `0..active_branches` (`0.0` when the model has no reward head).
-    pub model_rewards: &'a [f32],
-    /// Model-predicted termination probabilities in `[0.0, 1.0]` for `0..active_branches` (`0.0`
-    /// when the model has no done head).
-    pub model_done_probs: &'a [f32],
+folo_data::data_structs! {
+    /// Per-step evaluation context passed to a custom [`BranchScorer`].
+    @bare BranchScoreContext<'a> {
+        pub step: &'a BatchedRolloutStep => "Batched rollout output (`raw_latents`, optional `reward_tensor`, optional `done_logits`).",
+        pub active_branches: usize => "Number of active candidate branches occupying slots `0..active_branches` (remaining slots in the engine's fixed batch are padding).",
+        pub horizon_step: usize => "0-based macro-horizon index (`0..config.horizon`).",
+        pub repeat_step: usize => "0-based action-repeat sub-step (`0..config.action_repeat`).",
+        pub rollout_step: usize => "0-based global rollout transition index (`horizon_step * action_repeat + repeat_step`).",
+        pub actions: &'a [Action] => "Actions applied to the active branches on this transition (`actions.len() == active_branches`).",
+        pub model_rewards: &'a [f32] => "Model-predicted rewards for `0..active_branches` (`0.0` when the model has no reward head).",
+        pub model_done_probs: &'a [f32] => "Model-predicted termination probabilities in `[0.0, 1.0]` for `0..active_branches` (`0.0` when the model has no done head).",
+    }
 }
 
 folo_data::data_structs! {

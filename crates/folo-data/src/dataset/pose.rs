@@ -283,7 +283,7 @@ mod tests {
     }
 
     #[test]
-    fn layouts_are_checked() {
+    fn layout_parsing_mirroring_and_letterbox() {
         assert!(KeypointLayout::coco().check().is_ok());
         for (shape, flip, part) in [
             ([0, 3], None, "kpt_shape"),
@@ -296,36 +296,37 @@ mod tests {
             assert_err_contains(KeypointLayout::new(shape, flip), part);
         }
         let json = serde_json::to_string(&KeypointLayout::new([4, 2], None).unwrap()).unwrap();
-        assert_eq!(json, r#"{"kpt_shape":[4,2]}"#);
-        assert_eq!(serde_json::from_str::<KeypointLayout>(&json).unwrap().flip_idx, None);
-    }
+        assert_eq!(
+            (json.as_str(), serde_json::from_str::<KeypointLayout>(&json).unwrap().flip_idx),
+            (r#"{"kpt_shape":[4,2]}"#, None)
+        );
 
-    #[test]
-    fn lines_parse_with_and_without_visibility() {
+        // Parse with & without visibility, dedup ignoring unlabelled coords, round-trip write_line.
         let text =
             "1 0.5 0.5 0.4 0.6 0.4 0.3 2 0 0 0 0.6 1.004 1\n1 0.5 0.5 0.4 0.6 0.4 0.3 2 7 -3 0 0.6 1.004 1\n";
         let (labels, warnings) = parse_pose_labels(text, Some(2), &layout(3)).unwrap();
-        // The second line differs only in the position of an unlabelled point, so it is a duplicate.
-        assert_eq!((labels.len(), warnings.len()), (1, 2), "{warnings:?}");
-        let want = [
-            KeypointLabel::new(0.4, 0.3, Visibility::Visible),
-            KeypointLabel::default(),
-            KeypointLabel::new(0.6, 1.0, Visibility::Hidden),
-        ];
-        assert_eq!(labels[0].keypoints, want);
-        assert_eq!(labels[0].bbox, BBox::new(1, 0.5, 0.5, 0.4, 0.6));
-
-        let two = "0 0.5 0.5 0.4 0.6 0.4 0.3 0 0 0.6 0.7\n0 0.5 0.5 0 0.6 0.4 0.3 0 0 0.6 0.7";
-        let (flat, warnings) = parse_pose_labels(two, None, &layout(2)).unwrap();
-        assert_eq!((flat.len(), warnings.len()), (1, 1), "{warnings:?}");
-        let flags: Vec<u8> = flat[0].keypoints.iter().map(|k| k.visibility as u8).collect();
-        assert_eq!(flags, [2, 0, 2]);
-        for (labels, layout) in [(&labels, layout(3)), (&flat, layout(2))] {
+        assert_eq!((labels.len(), warnings.len(), labels[0].bbox), (1, 2, BBox::new(1, 0.5, 0.5, 0.4, 0.6)));
+        assert_eq!(
+            labels[0].keypoints,
+            [
+                KeypointLabel::new(0.4, 0.3, Visibility::Visible),
+                KeypointLabel::default(),
+                KeypointLabel::new(0.6, 1.0, Visibility::Hidden)
+            ]
+        );
+        let (flat, warnings) = parse_pose_labels(
+            "0 0.5 0.5 0.4 0.6 0.4 0.3 0 0 0.6 0.7\n0 0.5 0.5 0 0.6 0.4 0.3 0 0 0.6 0.7",
+            None,
+            &layout(2),
+        )
+        .unwrap();
+        assert_eq!((flat.len(), warnings.len()), (1, 1));
+        assert_eq!(flat[0].keypoints.iter().map(|k| k.visibility as u8).collect::<Vec<_>>(), [2, 0, 2]);
+        for (ls, lay) in [(&labels, layout(3)), (&flat, layout(2))] {
             let mut line = String::new();
-            labels[0].write_line(&mut line);
-            assert_eq!(&parse_pose_labels(&line, None, &layout).unwrap().0, labels, "{line}");
+            ls[0].write_line(&mut line);
+            assert_eq!(&parse_pose_labels(&line, None, &lay).unwrap().0, ls, "{line}");
         }
-
         for (line, part) in [
             ("0 0.5 0.5 0.4 0.6 0.4 0.3 2", "expected 14 values"),
             ("0 0.5 0.5 0.4 0.6 0.4 0.3 3 0 0 0 0 0 0", "visibility"),
@@ -338,61 +339,66 @@ mod tests {
             let e = parse_pose_labels(line, Some(2), &layout(3)).unwrap_err();
             assert!(e.0 == 1 && e.1.contains(part), "{line}: {e:?}");
         }
-        let one_value = KeypointLayout { kpt_shape: [1, 1], flip_idx: None };
-        let e = parse_pose_labels("0 0.5 0.5 1 1 0.5", Some(1), &one_value).unwrap_err();
+        let e = parse_pose_labels(
+            "0 0.5 0.5 1 1 0.5",
+            Some(1),
+            &KeypointLayout { kpt_shape: [1, 1], flip_idx: None },
+        )
+        .unwrap_err();
         assert!(e.0 == 0 && e.1.contains("kpt_shape"), "{e:?}");
-    }
 
-    #[test]
-    fn mirroring_swaps_left_and_right_and_undoes_itself() {
-        let points = vec![
+        // Mirroring swaps left/right, is involutive, and rejects missing/unchecked flip_idx cleanly.
+        let pts = vec![
             KeypointLabel::new(0.5, 0.1, Visibility::Visible),
             KeypointLabel::new(0.25, 0.5, Visibility::Hidden),
             KeypointLabel::default(),
         ];
-        let label = PoseLabel::new(BBox::new(0, 0.375, 0.5, 0.25, 0.5), points, &layout(3));
+        let label = PoseLabel::new(BBox::new(0, 0.375, 0.5, 0.25, 0.5), pts, &layout(3));
         let mut flipped = label.clone();
         flipped.flip_horizontal(&layout(3)).unwrap();
-        assert_eq!(flipped.bbox.cx, 0.625);
-        assert_eq!(flipped.keypoints[1], KeypointLabel::default());
-        assert_eq!(flipped.keypoints[2], KeypointLabel::new(0.75, 0.5, Visibility::Hidden));
+        assert_eq!(
+            (flipped.bbox.cx, flipped.keypoints[1], flipped.keypoints[2]),
+            (0.625, KeypointLabel::default(), KeypointLabel::new(0.75, 0.5, Visibility::Hidden))
+        );
         flipped.flip_horizontal(&layout(3)).unwrap();
         assert_eq!(flipped, label);
-
         let no_flip = KeypointLayout::new([3, 3], None).unwrap();
-        let mut sample = PoseSample { image: Image::new(4, 2, [7; 3]), labels: vec![label.clone()] };
-        assert!(sample.flip_horizontal(&no_flip).is_err() && sample.labels[0] == label);
-        assert!(flipped.flip_horizontal(&no_flip).is_err());
-        // A layout for other keypoints, and ones whose fields were set without a check: an index out of range, one
-        // keypoint used twice, and too few entries.
-        let unchecked =
-            |k: usize, flip: &[usize]| KeypointLayout { kpt_shape: [k, 3], flip_idx: Some(flip.to_vec()) };
-        let broken = [unchecked(3, &[0, 2, 3]), unchecked(3, &[0, 1, 1]), unchecked(4, &[0, 2, 1])];
         let mut image = Image::new(4, 2, [7; 3]);
         image.data[0] = 200;
-        for layout in broken.into_iter().chain([KeypointLayout::coco()]) {
+        let unchecked = |k, f: &[usize]| KeypointLayout { kpt_shape: [k, 3], flip_idx: Some(f.to_vec()) };
+        for lay in [
+            no_flip,
+            unchecked(3, &[0, 2, 3]),
+            unchecked(3, &[0, 1, 1]),
+            unchecked(4, &[0, 2, 1]),
+            KeypointLayout::coco(),
+        ] {
             let mut sample = PoseSample { image: image.clone(), labels: vec![label.clone()] };
-            assert!(sample.flip_horizontal(&layout).is_err(), "{layout:?}");
-            assert!(sample.image.data == image.data && sample.labels[0] == label);
             let mut alone = label.clone();
-            assert!(alone.flip_horizontal(&layout).is_err() && alone == label);
+            assert!(
+                sample.flip_horizontal(&lay).is_err()
+                    && sample.image.data == image.data
+                    && sample.labels[0] == label
+            );
+            assert!(alone.flip_horizontal(&lay).is_err() && alone == label);
         }
-    }
 
-    #[test]
-    fn letterboxing_moves_labelled_points_only() {
-        let points = vec![
-            KeypointLabel::new(0.5, 0.0, Visibility::Visible),
-            KeypointLabel::default(),
-            KeypointLabel::new(1.0, 1.0, Visibility::Hidden),
-        ];
-        let mut label = PoseLabel::new(BBox::new(0, 0.5, 0.5, 1.0, 1.0), points, &layout(3));
-        label.letterbox(&Letterbox::compute(200, 100, 64, 64, &Default::default()));
+        // Letterboxing moves labelled keypoints only.
+        let mut lb_label = PoseLabel::new(
+            BBox::new(0, 0.5, 0.5, 1.0, 1.0),
+            vec![
+                KeypointLabel::new(0.5, 0.0, Visibility::Visible),
+                KeypointLabel::default(),
+                KeypointLabel::new(1.0, 1.0, Visibility::Hidden),
+            ],
+            &layout(3),
+        );
+        lb_label.letterbox(&Letterbox::compute(200, 100, 64, 64, &Default::default()));
         let close = |a: f32, b: f32| (a - b).abs() < 1e-6;
-        assert!(close(label.bbox.h, 0.5) && close(label.bbox.w, 1.0) && close(label.bbox.cy, 0.5));
-        assert!(close(label.keypoints[0].x, 0.5) && close(label.keypoints[0].y, 0.25));
-        assert_eq!(label.keypoints[1], KeypointLabel::default());
-        assert!(close(label.keypoints[2].x, 1.0) && close(label.keypoints[2].y, 0.75));
+        assert!(close(lb_label.bbox.h, 0.5) && close(lb_label.bbox.w, 1.0) && close(lb_label.bbox.cy, 0.5));
+        assert!(close(lb_label.keypoints[0].x, 0.5) && close(lb_label.keypoints[0].y, 0.25));
+        assert_eq!(lb_label.keypoints[1], KeypointLabel::default());
+        assert!(close(lb_label.keypoints[2].x, 1.0) && close(lb_label.keypoints[2].y, 0.75));
     }
 
     #[test]

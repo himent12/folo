@@ -33,29 +33,12 @@ use folo_world::{
     WorldVaeConfig, WorldValueHeadConfig,
 };
 
-use common::{d8c8_vae_cfg, median_f64, nano_pixel_cfg, prep_eval, synth_arena_dataset, to_cpu_f32};
+use common::{
+    FNV_OFFSET, d8c8_vae_cfg, fnv_f32s, fnv_module, median_f64, nano_pixel_cfg, prep_eval,
+    synth_arena_dataset,
+};
 
 type LazyDataset<'a> = LazyCell<Arc<dyn WorldDataset>, Box<dyn FnOnce() -> Arc<dyn WorldDataset> + 'a>>;
-
-struct Fingerprint(u64);
-
-impl Fingerprint {
-    fn new() -> Self {
-        Self(0xcbf2_9ce4_8422_2325)
-    }
-
-    fn feed(&mut self, vals: impl IntoIterator<Item = f32>) {
-        for v in vals {
-            self.0 = (self.0 ^ u64::from(v.to_bits())).wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-
-    fn feed_module(&mut self, m: &dyn Module) {
-        for nt in m.named_tensors() {
-            self.feed(to_cpu_f32(&nt.tensor));
-        }
-    }
-}
 
 struct Bench {
     dev: Device,
@@ -86,16 +69,34 @@ impl Bench {
 
     /// `epoch_s` holds one duration per epoch. The first one also pays for pipeline compilation. `waits`
     /// covers all epochs.
-    fn report(&self, label: &str, epoch_s: &[f64], steps_per_epoch: usize, waits: u64, fp: &Fingerprint) {
+    fn report(&self, label: &str, epoch_s: &[f64], steps_per_epoch: usize, waits: u64, fp: u64) {
         let peak = folo_gpu::context_for(self.dev)
             .map_or(0.0, |c| c.pool_stats().peak_live_bytes as f64 / (1u64 << 20) as f64);
         let mut ms: Vec<f64> = epoch_s[1..].iter().map(|s| s * 1000.0 / steps_per_epoch as f64).collect();
         println!(
-            "{label:<30} | {:8.3} ms/step | peak {peak:7.1} MiB | waits {:6.2} | fp={:016x}",
+            "{label:<30} | {:8.3} ms/step | peak {peak:7.1} MiB | waits {:6.2} | fp={fp:016x}",
             median_f64(&mut ms),
             waits as f64 / (epoch_s.len() * steps_per_epoch) as f64,
-            fp.0
         );
+    }
+
+    /// Hash `losses` and trained/EMA weights, then report timing and GPU peak stats.
+    fn finish_trained(
+        &self,
+        label: &str,
+        epoch_s: &[f64],
+        steps: usize,
+        w0: u64,
+        losses: &[f32],
+        models: (&dyn Module, Option<&dyn Module>),
+    ) {
+        let mut fp = FNV_OFFSET;
+        fnv_f32s(&mut fp, losses.iter().copied(), false);
+        fnv_module(&mut fp, models.0);
+        if let Some(e) = models.1 {
+            fnv_module(&mut fp, e);
+        }
+        self.report(label, epoch_s, steps, self.waits() - w0, fp);
     }
 
     fn world(
@@ -119,8 +120,7 @@ impl Bench {
             ..WorldTrainConfig::default()
         };
         tweak(&mut cfg);
-        let bptt = cfg.bptt_steps;
-        let windows: usize = (0..ds.len()).map(|ep| ds.episode_len(ep) - bptt).sum();
+        let windows: usize = (0..ds.len()).map(|ep| ds.episode_len(ep) - cfg.bptt_steps).sum();
         let steps = windows.div_ceil(cfg.batch_size).div_ceil(cfg.grad_accum_steps);
         self.reset_peak();
         let trainer = match vae {
@@ -137,17 +137,17 @@ impl Bench {
                 _ => {}
             }
         });
-        let waits = self.waits();
+        let w0 = self.waits();
         trainer.train().unwrap();
-        let waits = self.waits() - waits;
         let (epoch_s, losses) = std::mem::take(&mut *log.lock().unwrap());
-        let mut fp = Fingerprint::new();
-        fp.feed(losses);
-        fp.feed_module(trainer.model());
-        if let Some(ema) = trainer.ema_model() {
-            fp.feed_module(ema);
-        }
-        self.report(label, &epoch_s, steps, waits, &fp);
+        self.finish_trained(
+            label,
+            &epoch_s,
+            steps,
+            w0,
+            &losses,
+            (trainer.model(), trainer.ema_model().map(|e| e as &dyn Module)),
+        );
     }
 
     fn vae(&self, label: &str, ds: &Arc<dyn WorldDataset>, cfg: WorldVaeConfig, batch: usize, amp: bool) {
@@ -176,39 +176,42 @@ impl Bench {
                 log.0.push(e.duration_s);
                 log.1.extend([e.train_loss.unwrap_or(f32::NAN), e.train_psnr.unwrap_or(f32::NAN)]);
             });
-        let waits = self.waits();
+        let w0 = self.waits();
         let summary = trainer.train().unwrap();
-        let waits = self.waits() - waits;
-        let (epoch_s, losses) = std::mem::take(&mut *log.lock().unwrap());
-        let mut fp = Fingerprint::new();
-        fp.feed(losses);
-        fp.feed([summary.latent_scale]);
-        fp.feed_module(trainer.model());
-        if let Some(ema) = trainer.ema_model() {
-            fp.feed_module(ema);
+        let (epoch_s, mut losses) = std::mem::take(&mut *log.lock().unwrap());
+        losses.push(summary.latent_scale);
+        self.finish_trained(
+            label,
+            &epoch_s,
+            frames.div_ceil(batch),
+            w0,
+            &losses,
+            (trainer.model(), trainer.ema_model().map(|e| e as &dyn Module)),
+        );
+    }
+
+    fn timed_loop(&self, label: &str, steps: usize, mut step: impl FnMut(&mut u64)) {
+        self.reset_peak();
+        let (mut fp, mut times, w0) = (FNV_OFFSET, Vec::with_capacity(self.epochs as usize), self.waits());
+        for _ in 0..self.epochs {
+            let t0 = Instant::now();
+            step(&mut fp);
+            times.push(t0.elapsed().as_secs_f64());
         }
-        self.report(label, &epoch_s, frames.div_ceil(batch), waits, &fp);
+        self.report(label, &times, steps, self.waits() - w0, fp);
     }
 
     fn latent_cache(&self, label: &str, ds: &dyn WorldDataset, vae: &WorldVae, batch: usize) {
         if !self.wants(label) {
             return;
         }
-        // Encoding starts a new batch at every episode.
         let batches: usize = (0..ds.len()).map(|ep| ds.episode_len(ep).div_ceil(batch)).sum();
-        self.reset_peak();
-        let mut fp = Fingerprint::new();
-        let mut times = Vec::new();
-        let waits = self.waits();
-        for _ in 0..self.epochs {
-            let t0 = Instant::now();
+        self.timed_loop(label, batches, |fp| {
             let cache = LatentEpisodeCache::build(ds, vae, ds.episode_resolution(0), batch).unwrap();
-            times.push(t0.elapsed().as_secs_f64());
             for ep in 0..cache.len() {
-                fp.feed(cache.episode(ep).unwrap().latents.iter().copied());
+                fnv_f32s(fp, cache.episode(ep).unwrap().latents.iter().copied(), false);
             }
-        }
-        self.report(label, &times, batches, self.waits() - waits, &fp);
+        });
     }
 
     fn vae_eval(&self, label: &str, ds: &Arc<dyn WorldDataset>, cfg: WorldVaeConfig, batch: usize) {
@@ -224,17 +227,10 @@ impl Bench {
             device: self.dev,
             ..WorldVaeTrainConfig::default()
         };
-        self.reset_peak();
         let trainer = WorldVaeTrainer::new(cfg, ds.clone(), None).unwrap();
-        let mut fp = Fingerprint::new();
-        let mut times = Vec::new();
-        let waits = self.waits();
-        for _ in 0..self.epochs {
-            let t0 = Instant::now();
-            fp.feed([trainer.evaluate(ds).unwrap()]);
-            times.push(t0.elapsed().as_secs_f64());
-        }
-        self.report(label, &times, frames.div_ceil(batch), self.waits() - waits, &fp);
+        self.timed_loop(label, frames.div_ceil(batch), |fp| {
+            fnv_f32s(fp, [trainer.evaluate(ds).unwrap()], false)
+        });
     }
 
     fn value(&self, label: &str, ds: &dyn WorldDataset, amp: bool) {
@@ -247,20 +243,18 @@ impl Bench {
         (cfg.batch_size, cfg.epochs, cfg.amp, cfg.device) = (32, 1, amp, self.dev);
         self.reset_peak();
         let mut trainer = ValueHeadTrainer::new(cfg, ds, None).unwrap();
-        let mut fp = Fingerprint::new();
-        let mut times = Vec::new();
-        let waits = self.waits();
+        let (mut fp, mut times, w0) = (FNV_OFFSET, Vec::new(), self.waits());
         for _ in 0..self.epochs {
             let t0 = Instant::now();
             let r = trainer.train().unwrap();
             times.push(t0.elapsed().as_secs_f64());
-            fp.feed(r.epoch_losses);
-            fp.feed([r.final_twohot_ce, r.final_mse, r.final_mae]);
+            fnv_f32s(&mut fp, r.epoch_losses, false);
+            fnv_f32s(&mut fp, [r.final_twohot_ce, r.final_mse, r.final_mae], false);
         }
-        let waits = self.waits() - waits;
-        fp.feed_module(trainer.model());
-        fp.feed_module(trainer.target_model());
-        self.report(label, &times, transitions.div_ceil(32), waits, &fp);
+        let waits = self.waits() - w0;
+        fnv_module(&mut fp, trainer.model());
+        fnv_module(&mut fp, trainer.target_model());
+        self.report(label, &times, transitions.div_ceil(32), waits, fp);
     }
 }
 

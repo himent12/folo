@@ -167,7 +167,7 @@ mod tests {
     }
 
     #[test]
-    fn a_canvas_is_the_smallest_that_keeps_the_scale_of_the_square() {
+    fn canvas_placement_and_batch_shape_grouping() {
         for (size, want) in [
             ([1920, 1080], [640, 384]),
             ([1080, 1920], [384, 640]),
@@ -175,7 +175,6 @@ mod tests {
             ([640, 480], [640, 480]),
             ([4000, 100], [640, 64]),
             ([0, 0], [640, 640]),
-            // 384.4 px: 384 would round the height down and with it the width.
             ([1000, 601], [640, 416]),
         ] {
             assert_eq!(canvas(size, 640), want, "{size:?}");
@@ -187,10 +186,14 @@ mod tests {
                 assert_eq!(fit_rect_dims(w, h, cw, ch), fit_rect_dims(w, h, 640, 640), "{w}x{h}");
             }
         }
-    }
+        // Large-dataset placement does not overflow u32.
+        let most = u32::MAX;
+        assert_eq!(place(90_000, 0, 100_000, 100_000), 90_000);
+        assert_eq!(place(90_000, 20_000, 100_000, 100_000), 10_000);
+        assert_eq!(place(most - 1, 0, most, most), most - 1);
+        assert_eq!(place(most - 1, most - 1, most, most), most - 2);
+        assert_eq!(place(most - 1, most - 1, 16, most), (15 + (most - 1) % 16) % 16);
 
-    #[test]
-    fn batches_have_similar_shapes_and_every_image_once() {
         let ds = dataset(43);
         let loader = DataLoader::new(ds.clone(), cfg(0)).unwrap();
         let area = |b: &Batch| b.shape[0] * b.shape[2] * b.shape[3];
@@ -199,14 +202,16 @@ mod tests {
             let got = batches(&loader, epoch);
             assert_eq!((got.len(), got[10].len()), (11, 3));
             for b in &got {
-                let need = b.meta.iter().map(|m| canvas(m.orig_size, 128));
-                let need = need.reduce(|a, b| [a[0].max(b[0]), a[1].max(b[1])]).unwrap();
+                let need = b
+                    .meta
+                    .iter()
+                    .map(|m| canvas(m.orig_size, 128))
+                    .reduce(|a, b| [a[0].max(b[0]), a[1].max(b[1])])
+                    .unwrap();
                 assert_eq!([b.shape[3], b.shape[2]], need.map(|v| v as usize));
             }
             let order: Vec<usize> = got.iter().flat_map(|b| &b.meta).map(|m| m.index).collect();
-            assert_eq!(order, loader.order(epoch));
-            assert_eq!(sorted(order.clone()), (0..43).collect::<Vec<_>>());
-            // The least pixels any order could need, and what squares take.
+            assert_eq!((&order, sorted(order.clone())), (&loader.order(epoch), (0..43).collect::<Vec<_>>()));
             let least: u32 = ds
                 .samples
                 .iter()
@@ -217,18 +222,15 @@ mod tests {
             assert!((least as usize..43 * 128 * 128 * 9 / 10).contains(&total), "{least} {total}");
             orders.push(order);
         }
-        assert_ne!(orders[0], orders[1]);
-        // The images that meet in a batch change, too, and so do the ones left over.
         let sets = |o: &[usize]| -> std::collections::BTreeSet<_> {
             o.chunks(4).map(|c| sorted(c.to_vec())).collect()
         };
-        assert_ne!(sets(&orders[0]), sets(&orders[1]));
+        assert!(orders[0] != orders[1] && sets(&orders[0]) != sets(&orders[1]));
         assert_ne!(sorted(orders[0][40..].to_vec()), sorted(orders[1][40..].to_vec()));
     }
 
     #[test]
-    fn augmentation_mixes_images_of_the_same_shape_and_draws_all_as_often() {
-        // The class of a box is the canvas of its image. Two of the five shapes need the same one.
+    fn partners_workers_shards_and_validation() {
         let canvas_of = |i: usize| [0, 1, 2, 3, 1][i % 5];
         let mut ds = InMemoryDataset::clone(&dataset(100));
         ds.classes = SHAPES.iter().map(|s| format!("{s:?}")).collect();
@@ -246,78 +248,69 @@ mod tests {
             }
         }
         assert!(drawn.iter().all(|n| (98..=100).contains(n)), "{drawn:?}");
-
-        let augment = AugmentConfig { mosaic: 1.0, mixup: 0.5, copy_paste: 0.5, ..AugmentConfig::default() };
-        let loader =
-            DataLoader::new(Arc::new(ds), LoaderConfig { augment: Some(augment), ..cfg(0) }).unwrap();
-        let got = batches(&loader, 0);
+        let aug = AugmentConfig { mosaic: 1.0, mixup: 0.5, copy_paste: 0.5, ..AugmentConfig::default() };
+        let got = batches(
+            &DataLoader::new(Arc::new(ds), LoaderConfig { augment: Some(aug), ..cfg(0) }).unwrap(),
+            0,
+        );
         assert!(got.iter().map(|b| b.targets.len()).sum::<usize>() > 150);
-        for b in &got {
-            assert!(b.targets.iter().all(|t| t[1] as usize == canvas_of(b.meta[t[0] as usize].index)));
-        }
+        assert!(
+            got.iter()
+                .all(|b| b.targets.iter().all(|t| t[1] as usize == canvas_of(b.meta[t[0] as usize].index)))
+        );
 
-        // With few images of a shape, the neighbouring shapes help out.
-        let rect = Rect::new(&*dataset(15), &cfg(0), [128; 2]).unwrap();
-        assert!(rect.partners.iter().all(|(_, part)| *part == (0..15)));
-        let rect = Rect::new(&*dataset(35), &cfg(0), [128; 2]).unwrap();
+        assert!(
+            Rect::new(&*dataset(15), &cfg(0), [128; 2])
+                .unwrap()
+                .partners
+                .iter()
+                .all(|(_, part)| *part == (0..15))
+        );
+        let rect35 = Rect::new(&*dataset(35), &cfg(0), [128; 2]).unwrap();
         for index in 0..35 {
-            let mixed: std::collections::BTreeSet<_> = (0..35).map(|d| rect.partner(index, d)).collect();
+            let mixed: std::collections::BTreeSet<_> = (0..35).map(|d| rect35.partner(index, d)).collect();
             assert!((MIN_PARTNERS - 1..=MIN_PARTNERS + 1).contains(&mixed.len()), "{mixed:?}");
             assert!((0..35).filter(|&i| canvas_of(i) == canvas_of(index)).all(|i| mixed.contains(&i)));
         }
-    }
 
-    #[test]
-    fn partners_of_large_datasets_do_not_overflow() {
-        assert_eq!(place(90_000, 0, 100_000, 100_000), 90_000);
-        assert_eq!(place(90_000, 20_000, 100_000, 100_000), 10_000);
-        let most = u32::MAX;
-        assert_eq!(place(most - 1, 0, most, most), most - 1);
-        assert_eq!(place(most - 1, most - 1, most, most), most - 2);
-        assert_eq!(place(most - 1, most - 1, 16, most), (15 + (most - 1) % 16) % 16);
-    }
-
-    #[test]
-    fn workers_the_ram_cache_and_augmentation_do_not_change_batches() {
-        let ds = dataset(22);
+        // Workers, RAM cache, augmentation, and multi-scale produce identical batches.
+        let ds22 = dataset(22);
         for augment in [None, Some(AugmentConfig { mixup: 0.3, ..AugmentConfig::default() })] {
             for multi_scale in [0.0, 0.5] {
                 let run = |workers, cache| {
-                    let cfg = LoaderConfig { augment, multi_scale, cache, ..cfg(workers) };
-                    batches(&DataLoader::new(ds.clone(), cfg).unwrap(), 1)
+                    batches(
+                        &DataLoader::new(
+                            ds22.clone(),
+                            LoaderConfig { augment, multi_scale, cache, ..cfg(workers) },
+                        )
+                        .unwrap(),
+                        1,
+                    )
                 };
                 let one = run(0, CacheMode::None);
                 assert!(one == run(3, CacheMode::None) && one == run(2, CacheMode::Ram));
-                for (i, b) in one.iter().enumerate() {
-                    let long = multi_scale_imgsz(128, multi_scale, 9, 1, i) as usize;
-                    assert_eq!(b.shape[2].max(b.shape[3]), long);
-                }
+                assert!(one.iter().enumerate().all(|(i, b)| b.shape[2].max(b.shape[3])
+                    == multi_scale_imgsz(128, multi_scale, 9, 1, i) as usize));
                 assert!(one.iter().any(|b| b.shape[2] != b.shape[3]));
             }
         }
-    }
 
-    /// Each worker groups its own part, so its batches are not cut across the groups of the whole epoch.
-    #[test]
-    fn shards_group_their_own_images() {
-        let loader = DataLoader::new(dataset(45), cfg(2)).unwrap();
+        // Shards group their own images; rect-off keeps square batches; bad sizes are rejected.
+        let sharded = DataLoader::new(dataset(45), cfg(2)).unwrap();
         let mut seen = Vec::new();
         for rank in 0..2 {
-            let shard: Vec<Batch> = loader.epoch_shard(2, rank, 2).unwrap().map(|b| b.unwrap()).collect();
+            let shard: Vec<Batch> = sharded.epoch_shard(2, rank, 2).unwrap().map(Result::unwrap).collect();
             assert!(shard.iter().filter(|b| b.shape[2] != b.shape[3]).count() >= 2);
             seen.extend(shard.iter().flat_map(|b| &b.meta).map(|m| m.index));
         }
         assert_eq!(sorted(seen), (0..45).collect::<Vec<_>>());
-    }
 
-    #[test]
-    fn rect_off_keeps_the_order_and_bad_sizes_are_refused() {
-        let ds = dataset(12);
-        let on = DataLoader::new(ds.clone(), cfg(0)).unwrap();
-        let off = DataLoader::new(ds.clone(), LoaderConfig { rect: false, ..cfg(0) }).unwrap();
+        let ds12 = dataset(12);
+        let on = DataLoader::new(ds12.clone(), cfg(0)).unwrap();
+        let off = DataLoader::new(ds12.clone(), LoaderConfig { rect: false, ..cfg(0) }).unwrap();
         assert_ne!(on.order(0), off.order(0));
         assert!(batches(&off, 0).iter().all(|b| b.shape == [4, 3, 128, 128]));
-        assert!(DataLoader::new(ds.clone(), LoaderConfig { imgsz: 100, ..cfg(0) }).is_err());
-        assert!(DataLoader::new_rect(ds, cfg(0), [128, 96]).is_err());
+        assert!(DataLoader::new(ds12.clone(), LoaderConfig { imgsz: 100, ..cfg(0) }).is_err());
+        assert!(DataLoader::new_rect(ds12, cfg(0), [128, 96]).is_err());
     }
 }

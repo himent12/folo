@@ -26,7 +26,7 @@ use super::source::{
     TrainBatchSource, build_latent_loader, build_sequence_loader, prepare_frozen_vae, validate_val_dataset,
 };
 use crate::codec::copy_module_weights;
-use crate::error::{Result, WorldError};
+use crate::error::{Result, WorldError, pub_accessors};
 use crate::flow::FlowObjective;
 use crate::io::{WORLD_FORMAT_SPEC, WorldWeightsMeta};
 use crate::model::{FlowWorldModel, LatentFlowWorldModel};
@@ -292,34 +292,13 @@ impl WorldTrainer {
         self
     }
 
-    /// Borrow the live training model.
-    pub fn model(&self) -> &FlowWorldModel {
-        &self.model
-    }
-
-    /// Borrow the EMA shadow model, if enabled.
-    pub fn ema_model(&self) -> Option<&FlowWorldModel> {
-        self.ema.as_ref().map(ModelEma::module)
-    }
-
-    /// Borrow the frozen [`WorldVae`] paired with this trainer, if training in latent space.
-    pub fn vae(&self) -> Option<&WorldVae> {
-        self.vae.as_ref()
-    }
-
-    /// Borrow the pre-encoded [`LatentEpisodeCache`], if training in latent space.
-    pub fn latent_cache(&self) -> Option<&Arc<LatentEpisodeCache>> {
-        self.source.latent_cache()
-    }
-
-    /// Optimizer steps completed so far.
-    pub fn step_count(&self) -> u64 {
-        self.optimizer.step_count()
-    }
-
-    /// Current training metadata stored in saved `.folo` files.
-    pub fn weights_meta(&self) -> &WorldWeightsMeta {
-        &self.meta
+    pub_accessors! {
+        ref model => model: FlowWorldModel = "Borrow the live training model.";
+        fn ema_model(&self) -> Option<&FlowWorldModel> => self.ema.as_ref().map(ModelEma::module) => "Borrow the EMA shadow model, if enabled.";
+        opt_ref vae => vae: WorldVae = "Borrow the frozen [`WorldVae`] paired with this trainer, if training in latent space.";
+        call latent_cache => source.latent_cache() -> Option<&Arc<LatentEpisodeCache>> = "Borrow the pre-encoded [`LatentEpisodeCache`], if training in latent space.";
+        call step_count => optimizer.step_count() -> u64 = "Optimizer steps completed so far.";
+        ref weights_meta => meta: WorldWeightsMeta = "Current training metadata stored in saved `.folo` files.";
     }
 
     /// Consume the trainer and return the live training model.

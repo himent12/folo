@@ -142,7 +142,7 @@ mod tests {
     }
 
     #[test]
-    fn round_matches_std() {
+    fn round_sin_cos_exp2_and_ln_accuracy() {
         for i in -2000..2000 {
             let v = i as f64 * 0.25;
             for v in [v, v.next_up(), v.next_down(), v * 1e9, v * 1e13, v * 1e17, v * 1e38] {
@@ -150,25 +150,16 @@ mod tests {
             }
         }
         assert_eq!(round(-0.0).to_bits(), (-0.0f64).to_bits());
-    }
 
-    #[test]
-    fn sine_and_cosine_are_within_an_ulp() {
-        let mut exact = 0;
-        let n = 20_000;
+        let (mut exact, n) = (0u32, 20_000);
         for i in 0..n {
             let x = -30.0 + 60.0 * i as f32 / n as f32;
-            let (s, c) = sin_cos(x);
-            let (ws, wc) = (x as f64).sin_cos();
-            assert!(ulps(s, ws) <= 1 && ulps(c, wc) <= 1, "{x}: {s} {c} against {ws} {wc}");
-            exact += (ulps(s, ws) == 0 && ulps(c, wc) == 0) as u32;
+            let ((s, c), (ws, wc)) = (sin_cos(x), (x as f64).sin_cos());
+            assert!(ulps(s, ws) <= 1 && ulps(c, wc) <= 1, "{x}");
+            exact += u32::from(ulps(s, ws) == 0 && ulps(c, wc) == 0);
         }
-        assert!(exact > n * 99 / 100, "{exact} of {n} correctly rounded");
-        assert_eq!(sin_cos(0.0), (0.0, 1.0));
-    }
+        assert!(exact > n * 99 / 100 && sin_cos(0.0) == (0.0, 1.0));
 
-    #[test]
-    fn powers_of_two_are_exact_at_integers_and_close_between() {
         for k in -20..=20 {
             assert_eq!(exp2(k as f32), (k as f64).exp2() as f32);
         }
@@ -176,18 +167,13 @@ mod tests {
             let x = i as f32 / 1000.0;
             assert!(ulps(exp2(x), (x as f64).exp2()) <= 1, "{x}");
         }
-    }
 
-    #[test]
-    fn natural_log_is_accurate_and_handles_edge_cases() {
-        assert_eq!(ln(1.0), 0.0);
-        assert_eq!(ln(0.0), f64::NEG_INFINITY);
-        assert_eq!(ln(-0.0), f64::NEG_INFINITY);
-        assert_eq!(ln(f64::INFINITY), f64::INFINITY);
-        assert!(ln(-1.0).is_nan());
-        assert!(ln(f64::NAN).is_nan());
-
-        let samples = [
+        assert_eq!(
+            (ln(1.0), ln(0.0), ln(-0.0), ln(f64::INFINITY)),
+            (0.0, f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY)
+        );
+        assert!(ln(-1.0).is_nan() && ln(f64::NAN).is_nan());
+        for &x in &[
             f64::MIN_POSITIVE,
             f64::MIN_POSITIVE * 1e-10,
             1e-300,
@@ -206,24 +192,16 @@ mod tests {
             1e12,
             1e300,
             f64::MAX,
-        ];
-        for &x in &samples {
-            let got = ln(x);
-            let want = x.ln();
-            let err = (got - want).abs();
-            let scale = want.abs().max(1.0);
-            assert!(err / scale < 1e-12, "ln({x}): got={got} want={want} rel_err={}", err / scale);
+        ] {
+            let (got, want) = (ln(x), x.ln());
+            assert!((got - want).abs() / want.abs().max(1.0) < 1e-12, "ln({x})");
         }
         for &mse in &[1e-10, 1e-8, 1e-6, 1e-4, 1e-3, 0.0625, 0.25, 1.0] {
-            let got_ln = ln(mse);
-            let want_ln = mse.ln();
-            assert!((got_ln - want_ln).abs() < 1e-13, "ln({mse}): got={got_ln}, want={want_ln}");
+            assert!((ln(mse) - mse.ln()).abs() < 1e-13, "ln({mse})");
         }
         for i in 1..=2000 {
             let x = i as f64 * 0.005;
-            let got = ln(x);
-            let want = x.ln();
-            assert!((got - want).abs() < 1e-12, "ln({x}): got={got} want={want}");
+            assert!((ln(x) - x.ln()).abs() < 1e-12, "ln({x})");
         }
     }
 }

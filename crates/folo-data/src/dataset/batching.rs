@@ -117,6 +117,57 @@ pub fn image_to_chw(img: &Image) -> Vec<f32> {
     out
 }
 
+/// Implements shared loader accessors, `epoch()`, and the `ExactSizeIterator` epoch cursor type.
+macro_rules! impl_epoch_loader {
+    ($loader:ident, $epoch:ident, $cfg:ty, $source:path, $batch:ty) => {
+        impl $loader {
+            $crate::pub_accessors! {
+                ref config => cfg: $cfg = "The configuration.";
+                ref source => source: std::sync::Arc<dyn $source> = "The dataset.";
+                fn num_batches(&self) -> usize =>
+                    $crate::dataset::batching::batch_count(self.source.len(), self.cfg.batch_size, self.cfg.drop_last)
+                    => "Batches per epoch.";
+            }
+
+            /// The batches of epoch `epoch`, each one built (in parallel over its images) when asked for.
+            pub fn epoch(&self, epoch: u32) -> $epoch<'_> {
+                let c = self.cfg;
+                let cursor = $crate::dataset::batching::EpochCursor::new(
+                    self.source.len(),
+                    c.batch_size,
+                    c.drop_last,
+                    c.shuffle,
+                    c.seed,
+                    epoch.into(),
+                );
+                $epoch { loader: self, epoch, cursor }
+            }
+        }
+
+        #[doc = concat!("The batches of one epoch ([`", stringify!($loader), "::epoch`]).")]
+        pub struct $epoch<'a> {
+            loader: &'a $loader,
+            epoch: u32,
+            cursor: $crate::dataset::batching::EpochCursor,
+        }
+
+        impl Iterator for $epoch<'_> {
+            type Item = $crate::error::Result<$batch>;
+
+            fn next(&mut self) -> Option<Self::Item> {
+                Some(self.loader.batch(self.epoch, self.cursor.next_batch()?))
+            }
+
+            fn size_hint(&self) -> (usize, Option<usize>) {
+                self.cursor.size_hint()
+            }
+        }
+
+        impl ExactSizeIterator for $epoch<'_> {}
+    };
+}
+pub(super) use impl_epoch_loader;
+
 /// Renders `indices` in parallel with `render` (which returns a `size x size` image and its label) into one planar
 /// `0..1` buffer.
 pub(super) fn render_batch<L: Send>(

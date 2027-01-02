@@ -671,24 +671,11 @@ impl FepShard {
         Ok(FepShard { bytes, header, index })
     }
 
-    /// Parsed shard header.
-    pub fn header(&self) -> FepHeader {
-        self.header
-    }
-
-    /// Number of episodes in this shard.
-    pub fn len(&self) -> usize {
-        self.index.len()
-    }
-
-    /// True if the shard holds zero episodes.
-    pub fn is_empty(&self) -> bool {
-        self.index.is_empty()
-    }
-
-    /// Total shard size in bytes.
-    pub fn file_len(&self) -> u64 {
-        self.bytes.len() as u64
+    crate::pub_accessors! {
+        copy header => header: FepHeader = "Parsed shard header.";
+        call len => index.len() -> usize = "Number of episodes in this shard.";
+        call is_empty => index.is_empty() -> bool = "True if the shard holds zero episodes.";
+        fn file_len(&self) -> u64 => self.bytes.len() as u64 => "Total shard size in bytes.";
     }
 
     /// Trailing index entry for episode `ep`.

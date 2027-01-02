@@ -327,57 +327,56 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_that_is_being_read_is_not_evicted() {
+    fn eviction_room_claiming_and_undeletable_entries() {
+        let now = SystemTime::now();
+        // Entry being read is not evicted; older idle entry makes room instead.
         let dir = TestDir::new("disk-cache-index-evict");
-        file(&dir, 1, 100);
-        file(&dir, 2, 100);
-        let mut index = Index::scan(&dir, SystemTime::now(), None).unwrap();
+        for k in [1, 2] {
+            file(&dir, k, 100);
+        }
+        let mut index = Index::scan(&dir, now, None).unwrap();
         let seen = index.look(1);
-        // 1 is the older one, but 2 has to go.
         store_limited(&mut index, &dir, 3, 100, Some(200));
         assert!(index.reserve(&dir, 4, 100, Some(200)).is_none());
         index.hit(&dir, 1, seen, 100);
         assert_eq!((counted(&index, &dir), index.evicted), ((2, 200), 1));
         assert!(entry::path(&dir, 1).exists());
-    }
 
-    #[test]
-    fn nothing_is_evicted_for_an_entry_that_does_not_fit() {
+        // Nothing is evicted when an entry cannot fit even after freeing idle space.
         let dir = TestDir::new("disk-cache-index-room");
         file(&dir, 1, 40);
         file(&dir, 2, 50);
-        let mut index = Index::scan(&dir, SystemTime::now(), None).unwrap();
+        let mut index = Index::scan(&dir, now, None).unwrap();
         index.look(2);
         assert!(index.reserve(&dir, 3, 60, Some(100)).is_none());
         assert_eq!((counted(&index, &dir), index.evicted), ((2, 90), 0));
         store_limited(&mut index, &dir, 3, 50, Some(100));
         assert_eq!((counted(&index, &dir), index.evicted), ((2, 100), 1));
-    }
 
-    #[test]
-    fn a_claimed_entry_stays_and_others_make_way() {
+        // A claimed entry stays while others make way.
         let dir = TestDir::new("disk-cache-index-claim");
-        file(&dir, 1, 100);
-        file(&dir, 2, 100);
-        let mut index = Index::scan(&dir, SystemTime::now(), None).unwrap();
+        for k in [1, 2] {
+            file(&dir, k, 100);
+        }
+        let mut index = Index::scan(&dir, now, None).unwrap();
         index.claim(1);
         index.claim(7);
-        assert!(index.wants(3, 100, Some(200)) && !index.wants(3, 101, Some(200)));
-        // An entry that is there, or on its way, is no question of room.
-        assert!(!index.wants(1, 101, Some(200)));
+        assert!(
+            index.wants(3, 100, Some(200))
+                && !index.wants(3, 101, Some(200))
+                && !index.wants(1, 101, Some(200))
+        );
         store(&mut index, &dir, 3, 100);
         assert!(index.make_room(&dir, 0, 200) && !index.make_room(&dir, 1, 200));
         assert_eq!((counted(&index, &dir), index.evicted, index.no_room), ((2, 200), 1, 1));
         assert!(entry::path(&dir, 1).exists() && !index.contains(7));
-    }
 
-    /// A folder in place of the file cannot be deleted either, on any system.
-    #[test]
-    fn an_entry_that_cannot_be_deleted_is_tried_again() {
+        // A folder in place of the file cannot be deleted either; eviction and forget retry it later.
         let dir = TestDir::new("disk-cache-index-locked");
-        file(&dir, 1, 100);
-        file(&dir, 2, 100);
-        let mut index = Index::scan(&dir, SystemTime::now(), None).unwrap();
+        for k in [1, 2] {
+            file(&dir, k, 100);
+        }
+        let mut index = Index::scan(&dir, now, None).unwrap();
         let locked = entry::path(&dir, 1);
         let lock = || {
             std::fs::remove_file(&locked).unwrap();
@@ -392,7 +391,6 @@ mod tests {
         assert_eq!((index.stats().bytes, index.evicted), (100, 1));
         unlock();
         assert_eq!(counted(&index, &dir), (1, 100));
-        // The same for one that was found out of date.
         lock();
         for _ in 0..3 {
             let seen = index.look(1);
@@ -405,7 +403,8 @@ mod tests {
     }
 
     #[test]
-    fn a_late_hit_does_not_bring_back_a_deleted_entry() {
+    fn late_hit_late_miss_and_clear_during_write() {
+        // Late hit does not resurrect a cleared entry or overwrite a replacement's size.
         let dir = TestDir::new("disk-cache-index-hit");
         let mut index = Index::default();
         store(&mut index, &dir, 1, 100);
@@ -413,44 +412,34 @@ mod tests {
         index.clear(&dir).unwrap();
         index.hit(&dir, 1, seen, 100);
         assert_eq!(counted(&index, &dir), (0, 0));
-
-        // The same for an entry of another process, which counts from the first hit.
         file(&dir, 1, 100);
         let seen = index.look(1);
         index.clear(&dir).unwrap();
         index.hit(&dir, 1, seen, 100);
         assert_eq!(counted(&index, &dir), (0, 0));
-        file(&dir, 1, 100);
-        let seen = index.look(1);
-        index.hit(&dir, 1, seen, 100);
-        assert_eq!(counted(&index, &dir), (1, 100));
-        file(&dir, 1, 70);
-        let seen = index.look(1);
-        index.hit(&dir, 1, seen, 70);
-        assert_eq!((counted(&index, &dir), index.hits), ((1, 70), 4));
-
-        // Replaced by this process while it was read: the length of the new one counts.
+        for len in [100, 70] {
+            file(&dir, 1, len);
+            let seen = index.look(1);
+            index.hit(&dir, 1, seen, len as u64);
+            assert_eq!(counted(&index, &dir), (1, len as u64));
+        }
+        assert_eq!(index.hits, 4);
         let seen = index.look(1);
         index.forget(&dir, 1, seen);
         store(&mut index, &dir, 1, 50);
         index.hit(&dir, 1, seen, 70);
         assert_eq!(counted(&index, &dir), (1, 50));
-    }
 
-    #[test]
-    fn a_late_miss_does_not_delete_a_newer_entry() {
+        // Late miss does not delete a newer entry or an in-flight write.
         let dir = TestDir::new("disk-cache-index-miss");
         let mut index = Index::default();
         store(&mut index, &dir, 1, 100);
-        // Two threads find the entry out of date, and the first has replaced it by the time the second says so.
         let seen = [index.look(1), index.look(1)];
         index.forget(&dir, 1, seen[0]);
         assert_eq!(counted(&index, &dir), (0, 0));
         store(&mut index, &dir, 1, 60);
         index.forget(&dir, 1, seen[1]);
         assert_eq!(counted(&index, &dir), (1, 60));
-
-        // A thread looks while the entry is being written, and finds no file yet.
         let reserved = index.reserve(&dir, 2, 40, None).unwrap();
         let seen = [index.look(2), index.look(2)];
         index.forget(&dir, 2, seen[0]);
@@ -458,13 +447,10 @@ mod tests {
         index.finish(&dir, 2, reserved, End::Written);
         index.forget(&dir, 2, seen[1]);
         assert_eq!((counted(&index, &dir), index.misses), ((2, 100), 4));
-    }
 
-    #[test]
-    fn an_entry_cleared_while_it_is_written_is_not_counted() {
+        // Entry cleared before/after rename or after failed rename is not counted.
         let dir = TestDir::new("disk-cache-index-clear");
         let mut index = Index::default();
-        // Cleared after the rename, before it, and so early that the rename fails.
         for (before, after) in [(true, false), (false, true), (false, false)] {
             let reserved = index.reserve(&dir, 1, 100, None).unwrap();
             if before {

@@ -175,33 +175,26 @@ mod tests {
     }
 
     #[test]
-    fn spatial_update_is_simultaneous_and_respects_image_edges() -> Result<()> {
+    fn spatial_update_and_color_choice_preserve_edges_and_ties() -> Result<()> {
         let cfg = SampleConfig::default().with_color_feedback(true);
-        // Each pixel has just two neighbors counting itself. E=0.06²/2,
-        // so each moves 2/3 of the way toward their common mean. The old
-        // color is distant and contributes no temporal correction.
+        // Each pixel has two neighbors counting itself (E=0.06²/2 => 2/3 toward common mean); distant prior ignored.
         let (y, raw) = cfg.finish_frame(gray(&[0., 0.06]), &gray(&[1., 1.]), true)?;
         assert_eq!(raw.to_vec::<f32>()?, [0., 0.06].repeat(3));
         for pair in y.to_vec::<f32>()?.as_chunks::<2>().0 {
             assert!((pair[0] - 0.02).abs() < 1e-6 && (pair[1] - 0.04).abs() < 1e-6);
         }
-        // A flat new color is unaffected by a distant prior.
         assert_eq!(feedback(false, &gray(&[-0.4]), &gray(&[0.1]))?.to_vec::<f32>()?, [-0.4; 3]);
-        Ok(())
-    }
 
-    #[test]
-    fn color_choice_uses_one_rgb_sample_and_preserves_center_ties() -> Result<()> {
-        let old = gray(&[0.04, -0.04, 0.04]);
-        let y = feedback(false, &gray(&[0.; 3]), &old)?.to_vec::<f32>()?;
+        // Single RGB sample selection, center tie preservation, and row-order tie-breaking.
+        let y = feedback(false, &gray(&[0.; 3]), &gray(&[0.04, -0.04, 0.04]))?.to_vec::<f32>()?;
         let expected = 0.04 * (0.0025 / 0.0041) * (1.0f32 - 0.0016 / 0.0144).powi(2);
         for channel in y.as_chunks::<3>().0 {
-            assert!((channel[0] - expected).abs() < 1e-6);
-            assert!((channel[1] + expected).abs() < 1e-6);
-            assert!((channel[2] - expected).abs() < 1e-6);
+            assert!(
+                (channel[0] - expected).abs() < 1e-6
+                    && (channel[1] + expected).abs() < 1e-6
+                    && (channel[2] - expected).abs() < 1e-6
+            );
         }
-        // Equal nearby colors differ only in which channel is nonzero.
-        // When the center is farther away, the first in row order wins.
         let prev = Tensor::from_vec(vec![0.04, 0.2, 0., 0., 0.2, 0.04, 0., 0.2, 0.], [1, 3, 1, 3])?;
         let y = feedback(false, &gray(&[0.; 3]), &prev)?.to_vec::<f32>()?;
         assert!(y[1] > 0. && y[4] == 0. && y[7] == 0.);
@@ -209,11 +202,12 @@ mod tests {
     }
 
     #[test]
-    fn strided_batches_use_only_the_latest_frame_and_obey_the_displacement_bound() -> Result<()> {
+    fn strided_batches_displacement_bound_and_config_guards() -> Result<()> {
         let mut rng = Rng::seed(318);
         let raw = Tensor::randn([2, 3, 7, 12], 0., 0.25, &mut rng).narrow(3, 1, 9)?;
         let prev = Tensor::randn([2, 9, 7, 12], 0., 0.15, &mut rng).narrow(3, 1, 9)?;
         let out = feedback(false, &raw, &prev)?;
+        let bound = 0.06 / 2. + 16. * 0.12 / (25. * 5f32.sqrt());
         for b in 0..2 {
             let sample = raw.narrow(0, b, 1)?;
             let last = prev.narrow(0, b, 1)?.narrow(1, 6, 3)?;
@@ -221,22 +215,14 @@ mod tests {
             assert_eq!(out.narrow(0, b, 1)?.to_vec::<f32>()?, y);
             let x = sample.clamp(-1., 1.)?.to_vec::<f32>()?;
             let n = 7 * 9;
-            let bound = 0.06 / 2. + 16. * 0.12 / (25. * 5f32.sqrt());
             for i in 0..n {
                 let get = |v: &[f32]| [v[i], v[i + n], v[i + 2 * n]];
                 assert!((dist(get(&x), get(&y)) / 3.).sqrt() <= bound + 1e-6);
             }
         }
-        Ok(())
-    }
-
-    #[test]
-    fn disabled_defaults_raw_endpoints_and_incompatible_inputs() -> Result<()> {
         let cfg: SampleConfig = serde_json::from_str("{}").unwrap();
-        assert!(!cfg.color_feedback);
-        assert!(serde_json::to_value(cfg).unwrap().get("color_feedback").is_none());
-        let ctx = gray(&[0.04]);
-        let x = gray(&[0.]);
+        assert!(!cfg.color_feedback && serde_json::to_value(cfg).unwrap().get("color_feedback").is_none());
+        let (ctx, x) = (gray(&[0.04]), gray(&[0.]));
         assert_eq!(cfg.finish_frame(x.clone(), &ctx, true)?.0.to_vec::<f32>()?, [0.; 3]);
         let enabled = cfg.with_color_feedback(true);
         assert!(serde_json::to_value(enabled).unwrap()["color_feedback"].as_bool().unwrap());

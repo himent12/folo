@@ -75,22 +75,10 @@ impl OmniRlFeatures {
         Ok(Self { tensor })
     }
 
-    /// Borrow the underlying `[B, feature_dim]` tensor.
-    #[inline]
-    pub fn as_tensor(&self) -> &Tensor {
-        &self.tensor
-    }
-
-    /// Batch size `B`.
-    #[inline]
-    pub fn batch_size(&self) -> usize {
-        self.tensor.dims()[0]
-    }
-
-    /// Feature width `feature_dim`.
-    #[inline]
-    pub fn feature_dim(&self) -> usize {
-        self.tensor.dims()[1]
+    crate::error::pub_accessors! {
+        #[inline] ref as_tensor => tensor: Tensor = "Borrow the underlying `[B, feature_dim]` tensor.";
+        #[inline] fn batch_size(&self) -> usize => self.tensor.dims()[0] => "Batch size `B`.";
+        #[inline] fn feature_dim(&self) -> usize => self.tensor.dims()[1] => "Feature width `feature_dim`.";
     }
 }
 

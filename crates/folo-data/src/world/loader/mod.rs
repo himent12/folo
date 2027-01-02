@@ -159,19 +159,10 @@ impl SequenceLoader {
         })
     }
 
-    /// Semantic class names loaded from the dataset's box sidecar when `cfg.load_boxes == true` and present.
-    pub fn box_classes(&self) -> Option<&[String]> {
-        self.shared.box_classes.as_deref()
-    }
-
-    /// Loader configuration.
-    pub fn config(&self) -> &SequenceLoaderConfig {
-        &self.shared.cfg
-    }
-
-    /// Underlying dataset.
-    pub fn dataset(&self) -> &Arc<dyn WorldDataset> {
-        &self.shared.ds
+    crate::pub_accessors! {
+        opt_deref box_classes => shared.box_classes: [String] = "Semantic class names loaded from the dataset's box sidecar when `cfg.load_boxes == true` and present.";
+        ref config => shared.cfg: SequenceLoaderConfig = "Loader configuration.";
+        ref dataset => shared.ds: Arc<dyn WorldDataset> = "Underlying dataset.";
     }
 
     /// Total windows sampled in one epoch (before `drop_last`).

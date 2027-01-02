@@ -369,18 +369,15 @@ impl DistState {
     }
 }
 
-/// Best verified trajectory and total work, before each runtime applies its result checks.
-pub struct SamplingResult {
-    /// Winning action sequence, with the first sample winning ties between samples.
-    pub seq: Vec<Action>,
-    /// Discounted return of this exact sequence.
-    pub ret: f64,
-    /// Survival probability for the winning trajectory.
-    pub surv: f64,
-    /// Number of evaluated trajectories, including any extra verification.
-    pub branches_evaluated: usize,
-    /// Total imagined transitions.
-    pub imagined_steps: usize,
+folo_data::data_structs! {
+    /// Best verified trajectory and total work, before each runtime applies its result checks.
+    @bare SamplingResult {
+        pub seq: Vec<Action> => "Winning action sequence, with the first sample winning ties between samples.",
+        pub ret: f64 => "Discounted return of this exact sequence.",
+        pub surv: f64 => "Survival probability for the winning trajectory.",
+        pub branches_evaluated: usize => "Number of evaluated trajectories, including any extra verification.",
+        pub imagined_steps: usize => "Total imagined transitions.",
+    }
 }
 
 /// Shared CEM and MPPI optimization state. The driver owns the engine and any readbacks.

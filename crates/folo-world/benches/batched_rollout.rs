@@ -5,8 +5,8 @@
 mod common;
 
 use common::{
-    GpuBenchEnv, build_latent_flow, build_pixel_flow, discrete_actions, fmt_refusal, time_batched_steps,
-    time_seq_batch,
+    GpuBenchEnv, build_latent_flow, build_pixel_flow, discrete_actions, fmt_refusal, init_ctx,
+    time_batched_steps, time_seq_batch,
 };
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor};
@@ -18,7 +18,7 @@ use folo_world::{
 // FOLO_BENCH_CONDITIONING=1 measures complete recurrent steps with distinct
 // action histories. Run the same harness on each revision to compare hashes.
 fn bench_conditioning(name: &str, model: impl WorldModel, dtype: DType, dev: Device) {
-    use common::{median_f64, perturb_named, prep_eval, sync, to_cpu_f32, trace_ops};
+    use common::{FNV_OFFSET, fnv_f32s, median_f64, perturb_named, prep_eval, sync, to_cpu_f32, trace_ops};
     const ROUNDS: usize = 7;
     const STEPS: usize = 8;
     perturb_named(
@@ -42,7 +42,7 @@ fn bench_conditioning(name: &str, model: impl WorldModel, dtype: DType, dev: Dev
         engine.restore_state(initial.clone()).unwrap();
         let (_, ops) = trace_ops(dev, || engine.step_batch(&actions[..batch]).unwrap());
         engine.restore_state(initial.clone()).unwrap();
-        let mut hash = 0xcbf29ce484222325u64;
+        let mut hash = FNV_OFFSET;
         for a in actions.windows(batch).take(STEPS) {
             let out = engine.step_batch(a).unwrap();
             for t in [
@@ -52,10 +52,7 @@ fn bench_conditioning(name: &str, model: impl WorldModel, dtype: DType, dev: Dev
                 out.done_logits.as_ref().unwrap(),
                 engine.state().memory.as_ref().unwrap(),
             ] {
-                for x in to_cpu_f32(t) {
-                    assert!(x.is_finite());
-                    hash = (hash ^ u64::from(x.to_bits())).wrapping_mul(0x100000001b3);
-                }
+                fnv_f32s(&mut hash, to_cpu_f32(t), true);
             }
         }
         let before = engine.plan_replays();
@@ -83,15 +80,12 @@ fn bench_conditioning(name: &str, model: impl WorldModel, dtype: DType, dev: Dev
 }
 
 fn bench_pixel_pair(label: &str, dtype: DType, steps: usize, batch: usize, dev: Device, iters: usize) {
-    let (sample, init_ctx) = (
-        SampleConfig::new(OdeSolver::Euler, steps),
-        Tensor::randn([1, 12, 64, 64], 0.0, 0.5, &mut Rng::seed(7)),
-    );
+    let (sample, ctx) = (SampleConfig::new(OdeSolver::Euler, steps), init_ctx(12, 64, 64));
     let (seq_ms, seq_rep) =
-        time_seq_batch(build_pixel_flow(9, true, 0, dtype, dev), init_ctx.clone(), sample, batch, dev, iters);
+        time_seq_batch(build_pixel_flow(9, true, 0, dtype, dev), ctx.clone(), sample, batch, dev, iters);
     let mut bat_eng =
         BatchedRolloutEngine::new(build_pixel_flow(9, true, 0, dtype, dev), sample, batch, 123).unwrap();
-    bat_eng.reset_tensor_broadcast(init_ctx, Some(123)).unwrap();
+    bat_eng.reset_tensor_broadcast(ctx, Some(123)).unwrap();
     let (bat_ms, bat_rep, refusal) =
         time_batched_steps(&mut bat_eng, &discrete_actions(batch, 9), false, dev, iters);
     println!(
@@ -104,27 +98,12 @@ fn bench_pixel_pair(label: &str, dtype: DType, steps: usize, batch: usize, dev: 
 }
 
 fn bench_latent_256(dt_name: &str, dtype: DType, batch: usize, dev: Device, iters: usize) {
-    let (sample, init_ctx, actions) = (
-        SampleConfig::new(OdeSolver::Euler, 1),
-        Tensor::randn([1, 32, 32, 32], 0.0, 0.5, &mut Rng::seed(7)),
-        discrete_actions(batch, 9),
-    );
-    let (seq_ms, _) = time_seq_batch(
-        build_latent_flow(9, true, VaeUpsample::Nearest, dtype, dev),
-        init_ctx.clone(),
-        sample,
-        batch,
-        dev,
-        iters,
-    );
-    let mut bat_eng = BatchedRolloutEngine::new(
-        build_latent_flow(9, true, VaeUpsample::Nearest, dtype, dev),
-        sample,
-        batch,
-        123,
-    )
-    .unwrap();
-    bat_eng.reset_tensor_broadcast(init_ctx, Some(123)).unwrap();
+    let (sample, ctx, actions) =
+        (SampleConfig::new(OdeSolver::Euler, 1), init_ctx(32, 32, 32), discrete_actions(batch, 9));
+    let mk = || build_latent_flow(9, true, VaeUpsample::Nearest, dtype, dev);
+    let (seq_ms, _) = time_seq_batch(mk(), ctx.clone(), sample, batch, dev, iters);
+    let mut bat_eng = BatchedRolloutEngine::new(mk(), sample, batch, 123).unwrap();
+    bat_eng.reset_tensor_broadcast(ctx, Some(123)).unwrap();
     for (tag, latents_only) in [("decoded     ", false), ("latents-only", true)] {
         let (ms, rep, refusal) = time_batched_steps(&mut bat_eng, &actions, latents_only, dev, iters);
         println!(

@@ -256,22 +256,11 @@ impl LoadReport {
     pub fn count(&self, kind: IssueKind) -> usize {
         self.issues.iter().filter(|i| i.kind == kind).count()
     }
-    /// Broken labels ([`IssueKind::BrokenLabel`] issues). Not a count of images.
-    pub fn broken_labels(&self) -> usize {
-        self.count(IssueKind::BrokenLabel)
-    }
-    /// Images skipped because they are missing or cannot be decoded.
-    pub fn skipped_images(&self) -> usize {
-        self.count(IssueKind::CorruptImage) + self.count(IssueKind::MissingImage)
-    }
-    /// Candidate images skipped because their own label file or annotations were broken.
-    pub fn skipped_label_images(&self) -> usize {
-        self.skipped_label_images
-    }
-    /// Images left out of the dataset: missing, unreadable or with a broken label. A second row of a COCO file with the
-    /// same image id is left out too, but only reported as [`IssueKind::Other`] and not counted here.
-    pub fn left_out(&self) -> usize {
-        self.skipped_images() + self.skipped_label_images
+    crate::pub_accessors! {
+        fn broken_labels(&self) -> usize => self.count(IssueKind::BrokenLabel) => "Broken labels ([`IssueKind::BrokenLabel`] issues). Not a count of images.";
+        fn skipped_images(&self) -> usize => self.count(IssueKind::CorruptImage) + self.count(IssueKind::MissingImage) => "Images skipped because they are missing or cannot be decoded.";
+        copy skipped_label_images => skipped_label_images: usize = "Candidate images skipped because their own label file or annotations were broken.";
+        fn left_out(&self) -> usize => self.skipped_images() + self.skipped_label_images => "Images left out of the dataset: missing, unreadable or with a broken label. A second row of a COCO file with the same image id is left out too, but only reported as [`IssueKind::Other`] and not counted here.";
     }
     /// Says how many images are [left out](Self::left_out), with one of them and its reason as an example, if that is
     /// certain. `None` if none is.

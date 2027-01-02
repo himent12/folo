@@ -13,7 +13,7 @@ use folo_nn::{Conv2d, Conv2dConfig, Forward, GroupNorm, Linear};
 
 use super::memory::{check_memory_channels, check_memory_features, safe_gn_groups};
 use super::{match_dtype, match_dtype_into, residual_fuse_out, zero_conv2d};
-use crate::error::{Result, WorldError};
+use crate::error::{Result, WorldError, pub_accessors};
 
 /// Fast-head chrono timescale for retention decay `alpha = 1 - 1 / tau`.
 const DELTA_FAST_TAU: f64 = 16.0;
@@ -79,47 +79,41 @@ fn l2_normalize_dim2(x: &Tensor) -> Result<Tensor> {
     Ok(x.div(&norm)?)
 }
 
-/// Matrix-valued Gated DeltaNet + Titans/MIRAS associative spatial bottleneck memory cell.
-///
-/// Given bottleneck features `feat [B, C_mid, H_b, W_b]` and previous associative matrix state
-/// `s_prev [B, C_mem, d, 1]` (reshaped to `[B, H, d, d]` with `H * d = C_mem`):
-///
-/// 1. `feat_n = norm(feat)` (`GroupNorm`), `q, k_map, v_map = split(proj_qkv(feat_n))` (`Conv1x1`).
-/// 2. Per-head spatial write attention `w = softmax(write_attn(feat_n), dim=HW)` pools
-///    `k_raw = k_map @ w`, `v = v_map @ w` (`[B, H, d, 1]`); global-average-pooled `feat_n`
-///    projects via `proj_gates` to chrono-initialized retention decay `alpha = sigmoid(w_alpha)`
-///    and Householder write rate `beta = sigmoid(w_beta)` (`[B, H, 1, 1]`).
-/// 3. In strict `F32` (never quantized under AMP `F16`):
-///    - L2-normalize `k` and spatial queries `q` (`||k||_2 <= 1`, `||q||_2 <= 1`).
-///    - Decay prior state `S_bar = alpha * S_{t-1}`.
-///    - Compute associative prediction error ("surprise"): `e_t = v_t - S_bar k_t`.
-///    - Apply exact **rank-1 Householder erasure + write**:
-///      `S_t = S_bar + beta_t * e_t k_t^T = alpha_t * S_{t-1}(I - beta_t k_t k_t^T) + beta_t * v_t k_t^T`,
-///      whose transition operator has spectral norm `<= alpha_t < 1` so `S_t` stays strictly
-///      contractive over arbitrarily long rollouts while cleanly overwriting stale key bindings
-///      without disturbing orthogonal keys.
-///    - Read spatially across every bottleneck cell: `o_t = S_t q_t` (`[B, H, d, H_b * W_b]`).
-/// 4. Inject via `feat_out = feat + fuse_out(out_norm(o_t))` with a **zero-initialized**
-///    `Conv1x1` `fuse_out` so step-0 behavior is an exact identity residual.
-pub struct DeltaMemoryCell {
-    /// Pre-projection group normalization stabilizing bottleneck residual inputs.
-    pub norm: GroupNorm,
-    /// Joint spatial query, key, and value projection (`Conv1x1: C_mid -> 3 * C_mem`).
-    pub proj_qkv: Conv2d,
-    /// Bias-free per-head spatial salience pooling projection (`Conv1x1: C_mid -> H_heads`).
-    pub write_attn: Conv2d,
-    /// Per-head retention decay (`alpha`) and Householder write-rate (`beta`) gate projection
-    /// (`Linear: C_mid -> 2 * H_heads`).
-    pub proj_gates: Linear,
-    /// Group normalization applied to retrieved spatial features `o_t` before `fuse_out`.
-    pub out_norm: GroupNorm,
-    /// Zero-initialized residual fusion projection back into bottleneck space
-    /// (`Conv1x1: C_mem -> C_mid`).
-    pub fuse_out: Conv2d,
-    in_channels: usize,
-    mem_channels: usize,
-    num_heads: usize,
-    head_dim: usize,
+folo_data::data_structs! {
+    /// Matrix-valued Gated DeltaNet + Titans/MIRAS associative spatial bottleneck memory cell.
+    ///
+    /// Given bottleneck features `feat [B, C_mid, H_b, W_b]` and previous associative matrix state
+    /// `s_prev [B, C_mem, d, 1]` (reshaped to `[B, H, d, d]` with `H * d = C_mem`):
+    ///
+    /// 1. `feat_n = norm(feat)` (`GroupNorm`), `q, k_map, v_map = split(proj_qkv(feat_n))` (`Conv1x1`).
+    /// 2. Per-head spatial write attention `w = softmax(write_attn(feat_n), dim=HW)` pools
+    ///    `k_raw = k_map @ w`, `v = v_map @ w` (`[B, H, d, 1]`); global-average-pooled `feat_n`
+    ///    projects via `proj_gates` to chrono-initialized retention decay `alpha = sigmoid(w_alpha)`
+    ///    and Householder write rate `beta = sigmoid(w_beta)` (`[B, H, 1, 1]`).
+    /// 3. In strict `F32` (never quantized under AMP `F16`):
+    ///    - L2-normalize `k` and spatial queries `q` (`||k||_2 <= 1`, `||q||_2 <= 1`).
+    ///    - Decay prior state `S_bar = alpha * S_{t-1}`.
+    ///    - Compute associative prediction error ("surprise"): `e_t = v_t - S_bar k_t`.
+    ///    - Apply exact **rank-1 Householder erasure + write**:
+    ///      `S_t = S_bar + beta_t * e_t k_t^T = alpha_t * S_{t-1}(I - beta_t k_t k_t^T) + beta_t * v_t k_t^T`,
+    ///      whose transition operator has spectral norm `<= alpha_t < 1` so `S_t` stays strictly
+    ///      contractive over arbitrarily long rollouts while cleanly overwriting stale key bindings
+    ///      without disturbing orthogonal keys.
+    ///    - Read spatially across every bottleneck cell: `o_t = S_t q_t` (`[B, H, d, H_b * W_b]`).
+    /// 4. Inject via `feat_out = feat + fuse_out(out_norm(o_t))` with a **zero-initialized**
+    ///    `Conv1x1` `fuse_out` so step-0 behavior is an exact identity residual.
+    @bare DeltaMemoryCell {
+        pub norm: GroupNorm => "Pre-projection group normalization stabilizing bottleneck residual inputs.",
+        pub proj_qkv: Conv2d => "Joint spatial query, key, and value projection (`Conv1x1: C_mid -> 3 * C_mem`).",
+        pub write_attn: Conv2d => "Bias-free per-head spatial salience pooling projection (`Conv1x1: C_mid -> H_heads`).",
+        pub proj_gates: Linear => "Per-head retention decay (`alpha`) and Householder write-rate (`beta`) gate projection (`Linear: C_mid -> 2 * H_heads`).",
+        pub out_norm: GroupNorm => "Group normalization applied to retrieved spatial features `o_t` before `fuse_out`.",
+        pub fuse_out: Conv2d => "Zero-initialized residual fusion projection back into bottleneck space (`Conv1x1: C_mem -> C_mid`).",
+        in_channels: usize,
+        mem_channels: usize,
+        num_heads: usize,
+        head_dim: usize,
+    }
 }
 
 impl DeltaMemoryCell {
@@ -203,24 +197,11 @@ impl DeltaMemoryCell {
         })
     }
 
-    /// Bottleneck feature channel count (`C_mid`).
-    pub const fn in_channels(&self) -> usize {
-        self.in_channels
-    }
-
-    /// Associative memory channel width (`C_mem = num_heads * head_dim`).
-    pub const fn mem_channels(&self) -> usize {
-        self.mem_channels
-    }
-
-    /// Number of independent associative memory heads (`H`).
-    pub const fn num_heads(&self) -> usize {
-        self.num_heads
-    }
-
-    /// Per-head key and value dimension (`d_k = d_v = mem_channels / num_heads`).
-    pub const fn head_dim(&self) -> usize {
-        self.head_dim
+    pub_accessors! {
+        const in_channels(&self) -> usize => self.in_channels => "Bottleneck feature channel count (`C_mid`).";
+        const mem_channels(&self) -> usize => self.mem_channels => "Associative memory channel width (`C_mem = num_heads * head_dim`).";
+        const num_heads(&self) -> usize => self.num_heads => "Number of independent associative memory heads (`H`).";
+        const head_dim(&self) -> usize => self.head_dim => "Per-head key and value dimension (`d_k = d_v = mem_channels / num_heads`).";
     }
 
     /// Packed 4-D tensor shape `[batch, C_mem, head_dim, 1]` for [`crate::WorldModel::memory_shape`].

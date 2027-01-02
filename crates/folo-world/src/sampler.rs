@@ -213,24 +213,16 @@ impl_with_setters!(SampleConfig {
     with_motion_feedback(enabled: bool) => motion_feedback: "Enable the local motion correction for clamped RGB pixel models.",
 });
 
-/// Device-resident result for one environment step. With antithetic averaging,
-/// the raw endpoint, heads and next memory are means over both trajectories.
-#[derive(Debug, Clone)]
-pub struct SampleOutput {
-    /// Sampled next frame/latent `[B, C_z, H, W]` (clamped to `[-1.0, 1.0]` when `clamp_output` is set
-    /// and the model uses the pixel identity codec). Includes color feedback when enabled.
-    pub frame: Tensor,
-    /// Pre-clamp ODE output `[B, C_z, H, W]` preserved so evaluators can detect non-finite rollouts
-    /// before clamping maps `±inf` or `NaN` into finite bounds.
-    pub raw_frame: Tensor,
-    /// Optional symlog reward `[B, 1]` from the final conditioned evaluation.
-    pub reward: Option<Tensor>,
-    /// Optional 2-class done logits `[B, 2]` from the final conditioned evaluation.
-    pub done_logits: Option<Tensor>,
-    /// Optional updated recurrent spatial memory state `[B, C_mem, H_b, W_b]` from the final
-    /// conditioned evaluation (all ODE substeps read the same incoming `h_{t-1}` so memory advances
-    /// exactly once per environment step).
-    pub memory: Option<Tensor>,
+folo_data::data_structs! {
+    /// Device-resident result for one environment step. With antithetic averaging,
+    /// the raw endpoint, heads and next memory are means over both trajectories.
+    @plain Debug, Clone SampleOutput {
+        pub frame: Tensor => "Sampled next frame/latent `[B, C_z, H, W]` (clamped to `[-1.0, 1.0]` when `clamp_output` is set and the model uses the pixel identity codec). Includes color feedback when enabled.",
+        pub raw_frame: Tensor => "Pre-clamp ODE output `[B, C_z, H, W]` preserved so evaluators can detect non-finite rollouts before clamping maps `±inf` or `NaN` into finite bounds.",
+        pub reward: Option<Tensor> => "Optional symlog reward `[B, 1]` from the final conditioned evaluation.",
+        pub done_logits: Option<Tensor> => "Optional 2-class done logits `[B, 2]` from the final conditioned evaluation.",
+        pub memory: Option<Tensor> => "Optional updated recurrent spatial memory state `[B, C_mem, H_b, W_b]` from the final conditioned evaluation (all ODE substeps read the same incoming `h_{t-1}` so memory advances exactly once per environment step).",
+    }
 }
 
 /// Integrate the Rectified Flow ODE from `t = 0` to `t = 1` starting from caller-supplied device-resident

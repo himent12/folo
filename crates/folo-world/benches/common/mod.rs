@@ -105,6 +105,38 @@ pub fn load_dit_weights(path: impl AsRef<Path>, rng: &mut Rng) -> DiTWorldModel 
     model
 }
 
+pub const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+pub fn fnv_bits(hash: &mut u64, bits: impl IntoIterator<Item = u32>) {
+    for b in bits {
+        *hash = (*hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+}
+
+pub fn fnv_f32s(hash: &mut u64, vals: impl IntoIterator<Item = f32>, check_finite: bool) {
+    fnv_bits(
+        hash,
+        vals.into_iter().map(|v| {
+            if check_finite {
+                assert!(v.is_finite());
+            }
+            v.to_bits()
+        }),
+    );
+}
+
+pub fn fnv_module(hash: &mut u64, m: &dyn Module) {
+    m.named_tensors().iter().for_each(|nt| fnv_f32s(hash, to_cpu_f32(&nt.tensor), false));
+}
+
+pub fn max_abs_diff(a: &Tensor, b: &Tensor) -> f32 {
+    to_cpu_f32(a).into_iter().zip(to_cpu_f32(b)).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+}
+
+pub fn init_ctx(c: usize, h: usize, w: usize) -> Tensor {
+    Tensor::randn([1, c, h, w], 0.0, 0.5, &mut Rng::seed(7))
+}
+
 pub fn hash_rollout_step<W: WorldModel>(
     hash: &mut u64,
     out: folo_world::RolloutStep,
@@ -124,10 +156,7 @@ pub fn hash_rollout_step<W: WorldModel>(
         if kind == 0 {
             on_frame(&vals);
         }
-        for x in vals {
-            assert!(x.is_finite());
-            *hash = (*hash ^ u64::from(x.to_bits())).wrapping_mul(0x100000001b3);
-        }
+        fnv_f32s(hash, vals, true);
     }
 }
 
@@ -277,6 +306,29 @@ pub fn bench_single_rounds<W: WorldModel>(
         rounds * iters,
         fmt_refusal(engine.plan_refusal())
     );
+}
+
+pub fn bench_single_modes<W: WorldModel>(
+    dt_name: &str,
+    modes: &[(&str, folo_world::OdeSolver, usize)],
+    init_ctx: &Tensor,
+    dev: Device,
+    iters: usize,
+    mut build: impl FnMut() -> W,
+) {
+    for &(sname, solver, steps) in modes {
+        for (tag, plans) in [("eager", false), ("ForwardPlans", true)] {
+            bench_single_rollout(
+                &format!("{dt_name} {sname} ({tag})"),
+                build(),
+                init_ctx.clone(),
+                SampleConfig::new(solver, steps),
+                plans,
+                dev,
+                iters,
+            );
+        }
+    }
 }
 
 pub fn bench_single_rollout<W: WorldModel>(
