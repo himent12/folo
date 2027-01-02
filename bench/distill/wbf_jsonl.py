@@ -26,17 +26,13 @@ def fuse_jsonl_records(
     use_numpy: bool | None = None, _core: Any = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     t0 = time.monotonic()
-    if _core is None:
-        import wbf_ensemble as _core
+    if _core is None: import wbf_ensemble as _core
     params = _core._validate_wbf_params(
         num_models=len(model_records), weights=weights, iou_thr=iou_thr, skip_box_thr=skip_box_thr,
         conf_type=conf_type, min_models=min_models, val_annotations=val_annotations,
         val_images_dir=val_images_dir, forbidden_ids_path=forbidden_ids_path, exclude_val=exclude_val, use_numpy=use_numpy,
     )
-    image_meta: dict[str, dict[str, Any]] = {}
-    class_names: dict[int, str] = {}
-    validated_per_model, input_boxes_per_model = [], []
-    leaked_keys, leaked_samples = set(), {}
+    image_meta, class_names, validated_per_model, input_boxes_per_model, leaked_keys, leaked_samples = {}, {}, [], [], set(), {}
 
     for model_idx, records in enumerate(model_records):
         seen_in_model, model_validated, model_box_count = {}, [], 0
@@ -48,8 +44,7 @@ def fuse_jsonl_records(
             if ev is not None and ev != "prediction": raise ValueError(f"{rlbl} has unsupported event {ev!r}")
             require_dict_keys(rec, ("file", "image", "boxes"), rlbl)
             file_str = rec["file"]
-            basename = _extract_basename(file_str, f"model[{model_idx}].record[{rec_idx}].file")
-            canonical_key = basename.lower()
+            basename = _extract_basename(file_str, f"model[{model_idx}].record[{rec_idx}].file"); canonical_key = basename.lower()
             if canonical_key in seen_in_model:
                 raise ValueError(f"Model {model_idx} has conflicting/duplicate image basename {basename!r}: {seen_in_model[canonical_key]!r} vs {file_str!r}")
             seen_in_model[canonical_key] = file_str
@@ -68,27 +63,21 @@ def fuse_jsonl_records(
                     raise ValueError(f"Mismatched image dimensions for {basename!r}: model {meta['first_model']} has {meta['width']}x{meta['height']}, model {model_idx} has {width}x{height}")
                 meta["raw_files"].add(file_str)
 
-            raw_boxes = rec["boxes"]
-            if not isinstance(raw_boxes, list):
-                raise ValueError(f"{rlbl} boxes must be a list, got {type(raw_boxes).__name__}")
-
+            if not isinstance(raw_boxes := rec["boxes"], list): raise ValueError(f"{rlbl} boxes must be a list, got {type(raw_boxes).__name__}")
             parsed_boxes = []
             for box_idx, b in enumerate(raw_boxes):
                 blbl = f"{rlbl} box[{box_idx}]"
                 require_dict_keys(b, ("class", "x1", "y1", "x2", "y2", "score"), blbl)
-                if not _is_strict_int(cls_id := b["class"]) or cls_id < 0:
-                    raise ValueError(f"{blbl} class must be a non-negative int, got {cls_id!r}")
+                if not _is_strict_int(cls_id := b["class"]) or cls_id < 0: raise ValueError(f"{blbl} class must be a non-negative int, got {cls_id!r}")
                 if (raw_name := b.get("name")) is not None:
-                    if not isinstance(raw_name, str) or not raw_name.strip():
-                        raise ValueError(f"{blbl} name must be a non-empty string, got {raw_name!r}")
+                    if not isinstance(raw_name, str) or not raw_name.strip(): raise ValueError(f"{blbl} name must be a non-empty string, got {raw_name!r}")
                     if (prev_name := class_names.get(cls_id)) is not None and prev_name != raw_name:
                         raise ValueError(f"Conflicting class name for class {cls_id}: {prev_name!r} vs {raw_name!r}")
                     class_names[cls_id] = raw_name
                 if not 0.0 <= (score := box_number(b["score"], "score", model_idx, rec_idx, box_idx)) <= 1.0:
                     raise ValueError(f"{blbl} score must be in [0, 1], got {score}")
                 x1, y1, x2, y2 = (box_number(b[k], k, model_idx, rec_idx, box_idx) for k in ("x1", "y1", "x2", "y2"))
-                if x2 < x1 or y2 < y1:
-                    raise ValueError(f"{blbl} must satisfy x2 >= x1 and y2 >= y1, got ({x1}, {y1}, {x2}, {y2})")
+                if x2 < x1 or y2 < y1: raise ValueError(f"{blbl} must satisfy x2 >= x1 and y2 >= y1, got ({x1}, {y1}, {x2}, {y2})")
                 bw, bh = x2 - x1, y2 - y1
                 if not (math.isfinite(bw) and math.isfinite(bh) and math.isfinite(bw * bh)):
                     raise ValueError(f"{blbl} box dimensions or area overflow float64: ({x1}, {y1}, {x2}, {y2})")
@@ -98,8 +87,7 @@ def fuse_jsonl_records(
             if params.val_guard_requested and _is_forbidden_jsonl_image(file_str, basename, params.val_ids, params.val_stems):
                 leaked_keys.add(canonical_key); leaked_samples.setdefault(canonical_key, basename)
             model_validated.append((canonical_key, parsed_boxes))
-        input_boxes_per_model.append(model_box_count)
-        validated_per_model.append(model_validated)
+        input_boxes_per_model.append(model_box_count); validated_per_model.append(model_validated)
 
     if leaked_keys and not exclude_val:
         leaked_boxes = sum(len(bs) for mrecs in validated_per_model for key, bs in mrecs if key in leaked_keys)

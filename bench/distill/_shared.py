@@ -199,18 +199,42 @@ def raise_val_leakage(n_images: int, sample: str, n_boxes: int | None = None) ->
     raise ValueError(f"val2017 leakage detected: {what} overlap with validation set (e.g. {sample}). Remove them or pass --exclude-val.")
 
 
+def check_unit_float(value: Any, label: str, *, low_open: bool = False) -> float:
+    """Validate a non-bool finite float in `[0, 1]` (or `(0, 1]` when `low_open=True`)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{label} must be finite in {'(0, 1]' if low_open else '[0, 1]'}, got {value!r}")
+    out = float(value)
+    if not (0.0 < out <= 1.0 if low_open else 0.0 <= out <= 1.0):
+        raise ValueError(f"{label} must be finite in {'(0, 1]' if low_open else '[0, 1]'}, got {value!r}")
+    return out
+
+
 _EXPORT_OPTIONS = {
-    "--format": {"choices": ("yolo", "coco"), "default": "yolo"}, "--min-conf": {"type": float, "default": 0.45},
-    "--min-active-conf": {"type": float, "default": None}, "--per-class-conf": {"type": Path, "default": None},
-    "--class-topk": {"type": int, "default": None}, "--max-det-per-image": {"type": int, "default": 100},
-    "--soft-scores": {"action": "store_true"}, "--train-annotations": {"type": Path, "default": None},
-    "--train-images-dir": {"type": Path, "default": None}, "--val-annotations": {"type": Path, "default": None},
-    "--val-images-dir": {"type": Path, "default": None}, "--exclude-val": {"action": "store_true"},
-    "--allow-no-val-guard": {"action": "store_true"}, "--overwrite": {"action": "store_true"},
-    "--link-mode": {"choices": ("auto", "hardlink", "symlink", "copy", "none"), "default": "auto"},
+    "--format": ({"choices": ("yolo", "coco"), "default": "yolo"}, "output dataset format"),
+    "--min-conf": ({"type": float, "default": 0.45}, "minimum box confidence in [0, 1]"),
+    "--min-active-conf": ({"type": float, "default": None}, "optional active-box confidence threshold >= --min-conf (requires --soft-scores; drops unlabeled images without any active box unless --keep-empty, keeping boxes in [min-conf, min-active-conf) as ignore masks for loss.pseudo_ignore_below)"),
+    "--per-class-conf": ({"type": Path, "default": None}, "optional per-class threshold JSON (`folo val --save-thresholds` or `{class: conf}`)"),
+    "--class-topk": ({"type": int, "default": None}, "keep at most top-K boxes per class per image after confidence filtering"),
+    "--max-det-per-image": ({"type": int, "default": 100}, "maximum total boxes per pseudo-labeled image (default: 100)"),
+    "--soft-scores": ({"action": "store_true"}, "write YOLO confidence scores to soft_scores.jsonl sidecar (keeping 5-col .txt) or COCO `score` field"),
+    "--train-annotations": ({"type": Path, "default": None}, "optional COCO instances_train2017.json to merge with pseudo-labeled images"),
+    "--train-images-dir": ({"type": Path, "default": None}, "folder containing real train2017 JPEGs (paired with --train-annotations)"),
+    "--val-annotations": ({"type": Path, "default": None}, "COCO instances_val2017.json for mandatory zero-leakage validation check"),
+    "--val-images-dir": ({"type": Path, "default": None}, "folder of validation images for zero-leakage check"),
+    "--exclude-val": ({"action": "store_true"}, "drop any unlabeled images overlapping with val instead of aborting"),
+    "--allow-no-val-guard": ({"action": "store_true"}, "explicitly bypass the requirement for at least one non-empty validation leakage reference"),
+    "--overwrite": ({"action": "store_true"}, "clear and replace generated output inside a non-empty --output directory"),
+    "--link-mode": ({"choices": ("auto", "hardlink", "symlink", "copy", "none"), "default": "auto"}, "how to place images into output/images/train (default: auto = hardlink -> symlink -> copy)"),
 }
 
 
-def export_arg(flag: str, help_text: str) -> tuple[str, dict[str, Any]]:
+def export_arg(flag: str, help_text: str | None = None) -> tuple[str, dict[str, Any]]:
     """Build an argparse `(flag, kwargs)` pair from shared pseudo-label export option defaults."""
-    return flag, {**_EXPORT_OPTIONS[flag], "help": help_text}
+    opts, default_help = _EXPORT_OPTIONS[flag]
+    return flag, {**opts, "help": default_help if help_text is None else help_text}
+
+
+def export_args(flags: Sequence[str] | None = None, help_overrides: dict[str, str] | None = None) -> tuple[tuple[str, dict[str, Any]], ...]:
+    """Build a tuple of argparse `(flag, kwargs)` specs for the requested shared export options."""
+    overrides = help_overrides or {}
+    return tuple(export_arg(f, overrides.get(f)) for f in (_EXPORT_OPTIONS if flags is None else flags))

@@ -28,14 +28,11 @@ def iou_matrix(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 
 def average_precision(scores: np.ndarray, hits: np.ndarray, positives: int) -> float | None:
     """COCO's 101-point AP. None for a class without objects."""
-    if positives <= 0:
-        return None
-    if not len(scores):
-        return 0.0
+    if positives <= 0: return None
+    if not len(scores): return 0.0
     hits = hits[np.argsort(-scores, kind="mergesort")]
     tp = np.cumsum(hits, dtype=float)
-    precision = tp / (np.arange(1, len(hits) + 1) + np.spacing(1))
-    precision = np.maximum.accumulate(precision[::-1])[::-1]
+    precision = np.maximum.accumulate((tp / (np.arange(1, len(hits) + 1) + np.spacing(1)))[::-1])[::-1]
     at = np.searchsorted(tp / positives, np.linspace(0, 1, 101), side="left")
     return float(np.where(at < len(hits), precision[np.minimum(at, len(hits) - 1)], 0).mean())
 
@@ -56,13 +53,9 @@ def _collect(ev, gt: dict):
     image, cat, box, value, hit, number = [], [], [], [], [], []
     for k in range(len(cats)):
         for i in range(stride):
-            row = ev.evalImgs[k * areas * stride + i]
-            if row is None:
-                continue
+            if (row := ev.evalImgs[k * areas * stride + i]) is None: continue
             if row["gtIds"]:  # annotation ids are 1.. in file order, see scoring._truth
                 truth["at"][:, np.asarray(row["gtIds"], dtype=int) - 1] = np.asarray(row["gtMatches"]) > 0
-            if not row["dtIds"]:
-                continue
             for d, score, match, ignored in zip(row["dtIds"], row["dtScores"], row["dtMatches"][0], row["dtIgnore"][0]):
                 if not ignored:
                     image.append(i); cat.append(k); box.append(box_of[d]); value.append(score); hit.append(match > 0); number.append(d)
@@ -86,11 +79,9 @@ def _classify(det: dict, truth: dict, images: int):
     kind, target = np.full(len(det["score"]), -1), np.full(len(det["score"]), -1)
     covered = np.zeros(len(truth["cat"]), dtype=bool)
     for ds, ts in zip(_by_image(det["image"], images), _by_image(truth["image"], images)):
-        if not len(ds):
-            continue
+        if not len(ds): continue
         wrong = ~det["hit"][ds]
-        if not len(ts):
-            kind[ds[wrong]] = KINDS.index("background"); continue
+        if not len(ts): kind[ds[wrong]] = KINDS.index("background"); continue
         iou = iou_matrix(det["box"][ds], truth["box"][ts])
         covered[ts] = iou.max(axis=0) >= HIT
         same = det["cat"][ds][:, None] == truth["cat"][ts][None]
@@ -152,10 +143,8 @@ def breakdown(ev, gt: dict, *, imgsz: int = 640) -> dict:
     mixed = Counter((names[truth["cat"][target[d]]], names[det["cat"][d]]) for d in np.flatnonzero((kind == 0) & (det["score"] >= CONFUSION_CONF)))
     side_of = {im["id"]: imgsz / max(im["width"], im["height"]) for im in gt["images"]}
     side = np.sqrt(truth["box"][:, 2] * truth["box"][:, 3]) * np.array([side_of[i] for i in ev.params.imgIds])[truth["image"]]
-    sizes = []
-    for name, lo, hi in SIDES:
-        rows = (side >= lo) & (side < hi)
-        sizes.append({"side": name, "boxes": int(rows.sum()), "found50": int(found[rows].sum()), "found75": int(truth["at"][5, rows].sum()), "covered50": int(covered[rows].sum())})
+    sizes = [{"side": name, "boxes": int(rows.sum()), "found50": int(found[rows].sum()), "found75": int(truth["at"][5, rows].sum()), "covered50": int(covered[rows].sum())}
+             for name, lo, hi in SIDES for rows in ((side >= lo) & (side < hi),)]
     return {
         "errors": {"ap50_gain": gain, "count": {**{k: counts.get(k, 0) for k in KINDS[:5]}, "missed": int(lost.sum())}},
         "covered50": float(covered.mean()) if len(covered) else None,

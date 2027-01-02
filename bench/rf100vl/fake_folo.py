@@ -55,19 +55,14 @@ def parse(argv: list[str]) -> dict:
 
 def train(a: dict) -> int:
     name = Path(a["data"]).name
-    if name in FAKE.get("fail", []):
-        return fail("out_of_memory", "not enough GPU memory")
-    if name in FAKE.get("die", []):
-        return 137
+    if name in FAKE.get("fail", []): return fail("out_of_memory", "not enough GPU memory")
+    if name in FAKE.get("die", []): return 137
     if "resume" in a:
-        last = Path(a["resume"])
-        state = json.loads(last.read_text(encoding="utf-8"))
-        if state["epoch"] >= state["epochs"]:
-            return fail("run_not_resumable", "the run already completed")
+        last = Path(a["resume"]); state = json.loads(last.read_text(encoding="utf-8"))
+        if state["epoch"] >= state["epochs"]: return fail("run_not_resumable", "the run already completed")
         weights = last.parent
     else:
-        weights = Path(a["project"]) / a["name"] / "weights"
-        weights.mkdir(parents=True)
+        weights = Path(a["project"]) / a["name"] / "weights"; weights.mkdir(parents=True)
         state = {"epoch": 0, "epochs": int(a["epochs"])}
     say({"event": "status", "status": "running", "error": None, "epochs": state["epochs"]})
     first = state["epoch"] + 1
@@ -76,11 +71,8 @@ def train(a: dict) -> int:
         (weights / "last.folo").write_text(json.dumps(state), encoding="utf-8")
         (weights / "best.folo").write_text(json.dumps({"epoch": epoch, "from": a.get("weights") or a.get("model"), "salt": FAKE.get("salt")}), encoding="utf-8")
         say({"event": "epoch", "epoch": epoch, "val": None if FAKE.get("blind") else {"map50_95": epoch / 100}, "duration_s": 1.5})
-        if epoch - first + 1 == FAKE.get("crash"):
-            print('{"event":"epo', end="", flush=True)
-            return 9
-        if epoch - first + 1 == FAKE.get("stop"):
-            break
+        if epoch - first + 1 == FAKE.get("crash"): print('{"event":"epo', end="", flush=True); return 9
+        if epoch - first + 1 == FAKE.get("stop"): break
     done = state["epoch"] == state["epochs"]
     say({"event": "done", "status": "completed" if done else "stopped", "run_dir": str(weights.parent), "epochs": state["epochs"], "epochs_completed": state["epoch"],
          "best": {"epoch": state["epoch"], "map50_95": state["epoch"] / 100}, "resolved": {"optimizer": "musgd"}})
@@ -88,11 +80,9 @@ def train(a: dict) -> int:
 
 
 def predict(gt: dict, limit: int) -> list[dict]:
-    drop, shift, extra = FAKE.get("drop", 0), FAKE.get("shift", 0.0), FAKE.get("extra", 0)
-    out, per = [], {}
+    drop, shift, extra, out, per = FAKE.get("drop", 0), FAKE.get("shift", 0.0), FAKE.get("extra", 0), [], {}
     for i, t in enumerate(gt["annotations"], 1):
-        if drop and i % drop == 0:
-            continue
+        if drop and i % drop == 0: continue
         x, y, w, h = t["bbox"]
         per.setdefault(t["image_id"], []).append({"image_id": t["image_id"], "category_id": t["category_id"], "bbox": [x + shift * w, y, w, h], "score": round(0.9 - 0.0001 * i, 6)})
     for im in gt["images"]:
@@ -116,16 +106,13 @@ def val(a: dict) -> int:
 
 def main(argv: list[str]) -> int:
     FAKE.setdefault("calls", []).append(argv)
-    if argv == ["--version"]:
-        print(FAKE.get("version", "folo 0.0.0 (fake)")); return 0
+    if argv == ["--version"]: print(FAKE.get("version", "folo 0.0.0 (fake)")); return 0
     if argv[0] == "describe":
         say({"args": [{"long": k, "type": t if isinstance(t, str) else "enum", "possible_values": [] if isinstance(t, str) else [{"value": v} for v in t]} for k, t in OPTIONS[argv[1]].items()]}); return 0
     if argv[:2] == ["weights", "pull"]:
-        path = Path(FAKE["home"]) / f"{argv[2]}.folo"
-        path.write_text(argv[2], encoding="utf-8")
+        path = Path(FAKE["home"]) / f"{argv[2]}.folo"; path.write_text(argv[2], encoding="utf-8")
         say({"event": "done", "name": argv[2], "path": str(path)}); return 0
     return {"train": train, "val": val}[argv[0]](parse(argv[1:]))
-
 
 
 def run_logged(command: list[str], out: Path, err: Path) -> int:
@@ -136,6 +123,5 @@ def run_logged(command: list[str], out: Path, err: Path) -> int:
 
 def ask(_folo, *args: str) -> str:
     """Takes the place of variants.Folo._run."""
-    with contextlib.redirect_stdout(io.StringIO()) as o:
-        main(list(args))
+    with contextlib.redirect_stdout(io.StringIO()) as o: main(list(args))
     return o.getvalue().strip()

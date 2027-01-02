@@ -9,7 +9,7 @@ _HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(p) for p in (_HERE, _HERE.parent) if str(p) not in sys.path]
 
 from _common import cli  # noqa: E402
-from _shared import export_arg  # noqa: E402
+from _shared import check_unit_float, export_args  # noqa: E402
 from make_pseudo_dataset import (  # noqa: E402
     CONTENT_ARGS, build_dataset, content_sources, dataset_options, non_empty_path,
     require_train_images, validate_active_conf,
@@ -17,14 +17,11 @@ from make_pseudo_dataset import (  # noqa: E402
 
 
 def build_predict_command(args: argparse.Namespace) -> list[str]:
-    rank_table = getattr(args, "rank_table", None)
-    if rank_table is not None:
+    if (rank_table := getattr(args, "rank_table", None)) is not None:
         if not str(rank_table).strip(): raise ValueError("--rank-table path must not be empty")
         if args.score != "dfl-rank": raise ValueError(f"--rank-table requires --score dfl-rank, got --score {args.score!r}")
-    frac = getattr(args, "edge_max_area_frac", None)
-    if frac is not None:
-        if isinstance(frac, bool) or not isinstance(frac, (int, float)) or not math.isfinite(frac) or not (0.0 < float(frac) <= 1.0):
-            raise ValueError(f"--edge-max-area-frac must be finite in (0, 1], got {frac!r}")
+    if (frac := getattr(args, "edge_max_area_frac", None)) is not None:
+        check_unit_float(frac, "--edge-max-area-frac", low_open=True)
         if not args.refine_edges: raise ValueError("--edge-max-area-frac requires --refine-edges")
         if args.pyramid_sizes: raise ValueError("--edge-max-area-frac conflicts with --pyramid-sizes (requires single-scale --refine-edges)")
 
@@ -39,8 +36,7 @@ def build_predict_command(args: argparse.Namespace) -> list[str]:
     if args.pyramid_sizes: cmd += ["--pyramid-sizes", args.pyramid_sizes, *(["--refine-pyramid"] if args.refine_pyramid else ())]
     elif args.imgsz is not None: cmd += ["--imgsz", str(args.imgsz)]
     if args.refine_edges and not args.pyramid_sizes:
-        cmd.append("--refine-edges")
-        if frac is not None: cmd += ["--edge-max-area-frac", str(frac)]
+        cmd += ["--refine-edges", *(["--edge-max-area-frac", str(frac)] if frac is not None else ())]
     cmd.extend(flag for flag, attr in (("--tta-hflip", "tta_hflip"), ("--half", "half"), ("--tensor-cores", "tensor_cores")) if getattr(args, attr))
     return cmd
 
@@ -95,22 +91,11 @@ _CLI_SPEC = (
     ("--log-every", {"type": int, "default": 1000, "help": "progress log interval in images"}),
     ("--dry-run", {"action": "store_true", "help": "print the `folo predict` command and exit"}),
     ("--dataset-out", {"type": Path, "default": None, "help": "if set, build a merged dataset here"}),
-    export_arg("--format", "dataset export format"),
-    export_arg("--min-conf", "pseudo-label confidence threshold"),
-    export_arg("--min-active-conf", "optional active-box confidence threshold >= --min-conf for dual-threshold SSOD (requires --soft-scores and --dataset-out)"),
-    export_arg("--per-class-conf", "optional per-class threshold JSON"),
-    export_arg("--class-topk", "optional per-class top-K cap"),
-    export_arg("--max-det-per-image", "max boxes per pseudo-labeled image"),
-    export_arg("--soft-scores", "emit soft confidence scores in labels"),
-    export_arg("--train-annotations", "COCO instances_train2017.json"),
-    export_arg("--train-images-dir", "real train2017 images dir"),
-    export_arg("--val-annotations", "COCO instances_val2017.json"),
-    export_arg("--val-images-dir", "val2017 images dir"),
-    *CONTENT_ARGS,
-    export_arg("--exclude-val", "drop val overlaps instead of aborting"),
-    export_arg("--allow-no-val-guard", "explicitly bypass the requirement for a validation leakage reference"),
-    export_arg("--overwrite", "replace generated files in a non-empty --dataset-out"),
-    export_arg("--link-mode", "image placement mode for --dataset-out"),
+    *export_args(help_overrides={
+        "--min-active-conf": "optional active-box confidence threshold >= --min-conf for dual-threshold SSOD (requires --soft-scores and --dataset-out)",
+        "--overwrite": "replace generated files in a non-empty --dataset-out",
+        "--link-mode": "image placement mode for --dataset-out",
+    }), *CONTENT_ARGS,
 )
 
 
@@ -119,27 +104,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace: return cli(
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    if (args.forbidden_content_dir or args.forbidden_content_mode) and args.dataset_out is None:
-        raise ValueError("Content checks require --dataset-out")
-    if args.min_active_conf is not None and args.dataset_out is None:
-        raise ValueError("--min-active-conf requires --dataset-out")
+    if (args.forbidden_content_dir or args.forbidden_content_mode) and args.dataset_out is None: raise ValueError("Content checks require --dataset-out")
+    if args.min_active_conf is not None and args.dataset_out is None: raise ValueError("--min-active-conf requires --dataset-out")
     if args.dataset_out is not None:
         validate_active_conf(args.min_conf, args.min_active_conf, args.soft_scores)
-        if args.min_active_conf is not None and (
-            isinstance(args.predict_conf, bool)
-            or not math.isfinite(args.predict_conf)
-            or args.predict_conf > args.min_conf
-        ):
-            raise ValueError(
-                f"--predict-conf ({args.predict_conf}) must be <= --min-conf ({args.min_conf}) "
-                "when --min-active-conf is set so teacher predictions cover the full ignore band"
-            )
+        if args.min_active_conf is not None and (isinstance(args.predict_conf, bool) or not math.isfinite(args.predict_conf) or args.predict_conf > args.min_conf):
+            raise ValueError(f"--predict-conf ({args.predict_conf}) must be <= --min-conf ({args.min_conf}) when --min-active-conf is set so teacher predictions cover the full ignore band")
     if content_sources(args.forbidden_content_dir, args.forbidden_content_mode):
         if not args.source.is_dir(): raise FileNotFoundError(f"Missing --source directory: {args.source}")
         if args.train_annotations is not None: require_train_images(args.train_images_dir)
     cmd = build_predict_command(args)
-    if args.dry_run:
-        print(json.dumps({"command": cmd}, indent=2)); return 0
+    if args.dry_run: print(json.dumps({"command": cmd}, indent=2)); return 0
     out: dict[str, object] = {"predict": stream_predict(cmd, args.out_jsonl, log_every=args.log_every), "jsonl": str(args.out_jsonl)}
     if args.dataset_out is not None:
         out["dataset"] = build_dataset(predictions=[args.out_jsonl], output_dir=args.dataset_out, unlabeled_dir=args.source, **dataset_options(args))
