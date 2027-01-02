@@ -190,7 +190,7 @@ impl Interactivity {
             force_dispatch_node || window.next_frame.dispatch_tree.len() == 0 || self.needs_dispatch_node();
         self.dispatch_node = needs_dispatch.then(|| window.push_dispatch_node());
 
-        if global_id.is_none() && self.extras.is_none() {
+        let result = if global_id.is_none() && self.extras.is_none() {
             let (reused_index, style) = self.take_or_base_style(window);
             let result = Self::with_style_scope(bounds, &style, window, |window| {
                 let hitbox = style
@@ -200,53 +200,50 @@ impl Interactivity {
                 f(&style, Point::default(), hitbox, window, cx)
             });
             self.restore_cached_style(reused_index, style, window);
-            if self.dispatch_node.is_some() {
-                window.pop_dispatch_node();
-            }
-            return result;
-        }
-
-        if let Some(extras) = self.extras.as_deref_mut() {
-            extras.content_size = content_size;
-            if let Some(focus_handle) = extras.tracked_focus_handle.as_ref() {
-                window.set_focus_handle(focus_handle, cx);
-            }
-        }
-        let result = with_state(global_id, window, |mut element_state, window| {
-            let clicked = element_clicked_state(element_state.as_ref());
-            let reused_index = self.take_cached_style_index(clicked, window);
-            let style = match reused_index {
-                Some(index) => std::mem::take(&mut window.frame_styles[index]),
-                None => self.compute_style_internal(None, element_state.as_ref(), window),
-            };
-
-            if let Some(state) = element_state.as_mut() {
-                if state.clicked_state.is_some() {
-                    self.extras_mut().active = Some(clicked.element);
-                }
-                if self.extras().is_none_or(|e| e.tooltip_builder.is_none()) {
-                    state.active_tooltip.take();
+            result
+        } else {
+            if let Some(extras) = self.extras.as_deref_mut() {
+                extras.content_size = content_size;
+                if let Some(focus_handle) = extras.tracked_focus_handle.as_ref() {
+                    window.set_focus_handle(focus_handle, cx);
                 }
             }
+            with_state(global_id, window, |mut element_state, window| {
+                let clicked = element_clicked_state(element_state.as_ref());
+                let reused_index = self.take_cached_style_index(clicked, window);
+                let style = match reused_index {
+                    Some(index) => std::mem::take(&mut window.frame_styles[index]),
+                    None => self.compute_style_internal(None, element_state.as_ref(), window),
+                };
 
-            let has_active_click = clicked.is_clicked();
-            let hitbox_behavior = self.extras().map_or(HitboxBehavior::Normal, |e| e.hitbox_behavior);
-            let result = Self::with_style_scope(bounds, &style, window, |window| {
-                let hitbox = (self.should_insert_hitbox(&style) || has_active_click)
-                    .then(|| window.insert_hitbox(bounds, hitbox_behavior));
-                if self.extras().is_some_and(|e| e.tooltip_builder.is_some())
-                    && let Some(active_tooltip) =
-                        element_state.as_ref().and_then(|s| s.active_tooltip.as_ref())
-                {
-                    self.extras_mut().tooltip_id =
-                        set_tooltip_on_window(active_tooltip, hitbox.as_ref().map(|h| h.id), window);
+                if let Some(state) = element_state.as_mut() {
+                    if state.clicked_state.is_some() {
+                        self.extras_mut().active = Some(clicked.element);
+                    }
+                    if self.extras().is_none_or(|e| e.tooltip_builder.is_none()) {
+                        state.active_tooltip.take();
+                    }
                 }
-                let scroll_offset = self.clamp_scroll_position(bounds, &style, window);
-                f(&style, scroll_offset, hitbox, window, cx)
-            });
-            self.restore_cached_style(reused_index, style, window);
-            (result, element_state)
-        });
+
+                let has_active_click = clicked.is_clicked();
+                let hitbox_behavior = self.extras().map_or(HitboxBehavior::Normal, |e| e.hitbox_behavior);
+                let result = Self::with_style_scope(bounds, &style, window, |window| {
+                    let hitbox = (self.should_insert_hitbox(&style) || has_active_click)
+                        .then(|| window.insert_hitbox(bounds, hitbox_behavior));
+                    if self.extras().is_some_and(|e| e.tooltip_builder.is_some())
+                        && let Some(active_tooltip) =
+                            element_state.as_ref().and_then(|s| s.active_tooltip.as_ref())
+                    {
+                        self.extras_mut().tooltip_id =
+                            set_tooltip_on_window(active_tooltip, hitbox.as_ref().map(|h| h.id), window);
+                    }
+                    let scroll_offset = self.clamp_scroll_position(bounds, &style, window);
+                    f(&style, scroll_offset, hitbox, window, cx)
+                });
+                self.restore_cached_style(reused_index, style, window);
+                (result, element_state)
+            })
+        };
         if self.dispatch_node.is_some() {
             window.pop_dispatch_node();
         }
@@ -337,12 +334,9 @@ impl Interactivity {
         cx: &mut App,
         f: impl FnOnce(&Style, &mut Window, &mut App),
     ) {
-        let pushed_dispatch = if let Some(node) = self.dispatch_node {
+        if let Some(node) = self.dispatch_node {
             window.set_active_dispatch_node(node);
-            true
-        } else {
-            false
-        };
+        }
 
         if global_id.is_none() && self.extras.is_none() {
             let (_, style) = self.take_or_base_style(window);
@@ -356,56 +350,52 @@ impl Interactivity {
                     f(&style, window, cx);
                 });
             }
-            if pushed_dispatch {
-                window.pop_dispatch_node();
+        } else {
+            if let Some(extras) = self.extras.as_deref_mut() {
+                extras.hovered = hitbox.map(|hitbox| hitbox.is_hovered(window));
             }
-            return;
-        }
-
-        if let Some(extras) = self.extras.as_deref_mut() {
-            extras.hovered = hitbox.map(|hitbox| hitbox.is_hovered(window));
-        }
-        with_state(global_id, window, |mut element_state, window| {
-            let clicked = element_clicked_state(element_state.as_ref());
-            let reused_index = self.take_cached_style_index(clicked, window);
-            let style =
-                self.resolve_paint_style(reused_index, clicked, hitbox, element_state.as_ref(), window);
-            self.paint_hover_group_handler(window);
-            if style.visibility == Visibility::Hidden {
-                return ((), element_state);
-            }
-            if let Some(focus_handle) = self.extras().and_then(|e| e.tracked_focus_handle.as_ref()) {
-                window.insert_tab_stop(focus_handle);
-            }
-            Self::paint_styled(bounds, &style, hitbox, window, |window| {
-                if let Some(hitbox) = hitbox {
-                    if let Some(group) = self.extras().and_then(|e| e.group.clone()) {
-                        window.group_hitboxes.push(group, hitbox.id);
+            with_state(global_id, window, |mut element_state, window| {
+                let clicked = element_clicked_state(element_state.as_ref());
+                let reused_index = self.take_cached_style_index(clicked, window);
+                let style =
+                    self.resolve_paint_style(reused_index, clicked, hitbox, element_state.as_ref(), window);
+                self.paint_hover_group_handler(window);
+                if style.visibility == Visibility::Hidden {
+                    return ((), element_state);
+                }
+                if let Some(focus_handle) = self.extras().and_then(|e| e.tracked_focus_handle.as_ref()) {
+                    window.insert_tab_stop(focus_handle);
+                }
+                Self::paint_styled(bounds, &style, hitbox, window, |window| {
+                    if let Some(hitbox) = hitbox {
+                        if let Some(group) = self.extras().and_then(|e| e.group.clone()) {
+                            window.group_hitboxes.push(group, hitbox.id);
+                        }
+                        if let Some(area) = self.extras().and_then(|e| e.window_control) {
+                            window.insert_window_control_hitbox(area, hitbox.clone());
+                        }
+                        #[cfg(windows)]
+                        if let Some(extras) = self.extras.as_deref_mut()
+                            && let (Some(control), Some(handle)) =
+                                (extras.accessible.take(), &extras.tracked_focus_handle)
+                        {
+                            window.record_control(hitbox, handle, control, &extras.click_listeners);
+                        }
+                        self.paint_mouse_listeners(hitbox, element_state.as_mut(), window);
+                        self.paint_scroll_listener(hitbox, &style, window);
                     }
-                    if let Some(area) = self.extras().and_then(|e| e.window_control) {
-                        window.insert_window_control_hitbox(area, hitbox.clone());
-                    }
-                    #[cfg(windows)]
-                    if let Some(extras) = self.extras.as_deref_mut()
-                        && let (Some(control), Some(handle)) =
-                            (extras.accessible.take(), &extras.tracked_focus_handle)
+                    self.paint_keyboard_listeners(window);
+                    f(&style, window, cx);
+                    if hitbox.is_some()
+                        && let Some(group) = self.extras().and_then(|e| e.group.as_ref())
                     {
-                        window.record_control(hitbox, handle, control, &extras.click_listeners);
+                        window.group_hitboxes.pop(group);
                     }
-                    self.paint_mouse_listeners(hitbox, element_state.as_mut(), window);
-                    self.paint_scroll_listener(hitbox, &style, window);
-                }
-                self.paint_keyboard_listeners(window);
-                f(&style, window, cx);
-                if hitbox.is_some()
-                    && let Some(group) = self.extras().and_then(|e| e.group.as_ref())
-                {
-                    window.group_hitboxes.pop(group);
-                }
+                });
+                ((), element_state)
             });
-            ((), element_state)
-        });
-        if pushed_dispatch {
+        }
+        if self.dispatch_node.is_some() {
             window.pop_dispatch_node();
         }
     }

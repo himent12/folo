@@ -19,6 +19,7 @@ crate::impl_fns! {
     fn app() -> HeadlessApp => HeadlessApp::new(HeadlessOptions { text: TextBackend::Fixed, ..Default::default() });
     fn new_counter(app: &mut HeadlessApp) -> Entity<Counter> => app.update(|cx| cx.new(|_| Counter::default()));
     fn notify(app: &mut HeadlessApp, entity: &Entity<Counter>) => app.update(|cx| entity.update(cx, |_, cx| cx.notify()));
+    fn count_cell() -> Rc<Cell<usize>> => Rc::new(Cell::new(0));
 }
 fn spawn_timer(app: &mut HeadlessApp, ms: u64, f: impl FnOnce() + 'static) {
     app.update(|cx| {
@@ -39,6 +40,18 @@ fn spawn_bg_gate(app: &mut HeadlessApp, f: impl FnOnce() + 'static) -> std::sync
         .detach()
     });
     rel
+}
+fn spawn_on_quit(cx: &App, f: impl FnOnce() + 'static) {
+    let mut f = Some(f);
+    cx.on_app_quit(move |_| {
+        let f = f.take();
+        async move {
+            if let Some(f) = f {
+                f();
+            }
+        }
+    })
+    .detach();
 }
 
 struct Tracked(Rc<Cell<usize>>);
@@ -87,7 +100,7 @@ fn entities_drops_observers_subscriptions_effects_and_globals() {
     assert!(weak.upgrade().is_some() && app.update(|cx| weak.update(cx, |c, _| c.count)).unwrap() == 2);
 
     // Dropping handles releases state & owned entities at flush.
-    let drops = Rc::new(Cell::new(0));
+    let drops = count_cell();
     let entity = app.update(|cx| cx.new(|_| Tracked(drops.clone())));
     let (weak, clone) = (entity.downgrade(), entity.clone());
     drop(entity);
@@ -125,7 +138,7 @@ fn entities_drops_observers_subscriptions_effects_and_globals() {
     });
     assert_eq!(app.read(|cx| watcher.read(cx).log.clone()), ["notified", "bumped 7"]);
 
-    let seen = Rc::new(Cell::new(0));
+    let seen = count_cell();
     let sub = app.update(|cx| {
         source.update(cx, |_, cx| cx.notify());
         let s = seen.clone();
@@ -152,7 +165,7 @@ fn entities_drops_observers_subscriptions_effects_and_globals() {
     for resub in [false, true] {
         let src = new_counter(&mut app);
         let (seen, slot, added) =
-            (Rc::new(Cell::new(0)), Rc::new(RefCell::new(None)), Rc::new(RefCell::new(Vec::new())));
+            (count_cell(), Rc::new(RefCell::new(None)), Rc::new(RefCell::new(Vec::new())));
         let (s, sl, ad) = (seen.clone(), slot.clone(), added.clone());
         *slot.borrow_mut() = Some(app.update(|cx| {
             cx.observe(&src, move |src, cx| {
@@ -352,8 +365,7 @@ fn a_panicking_background_job_fails_run_until_idle() {
 
 #[test]
 fn quit_callbacks_and_app_drop_cleanup() {
-    let mut a1 = app();
-    let quits = Rc::new(Cell::new(0));
+    let (mut a1, quits) = (app(), count_cell());
     let q = quits.clone();
     let counter: Entity<Counter> = a1.update(|cx| {
         cx.new(move |cx: &mut Context<Counter>| {
@@ -374,8 +386,7 @@ fn quit_callbacks_and_app_drop_cleanup() {
     );
 
     // Closing last window quits after releasing root view.
-    let mut a2 = app();
-    let (vq, aq) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+    let (mut a2, vq, aq) = (app(), count_cell(), count_cell());
     let (vq2, aq2) = (vq.clone(), aq.clone());
     a2.update(|cx| {
         cx.open_window(crate::WindowOptions::default(), move |_, cx| {
@@ -388,11 +399,7 @@ fn quit_callbacks_and_app_drop_cleanup() {
             })
         })
         .unwrap();
-        cx.on_app_quit(move |_| {
-            aq2.set(aq2.get() + 1);
-            async {}
-        })
-        .detach();
+        spawn_on_quit(cx, move || aq2.set(aq2.get() + 1));
         cx.on_window_closed(|cx| cx.quit()).detach();
     });
     a2.platform().windows.borrow()[0].callbacks.borrow_mut().close.take().unwrap()();
@@ -402,8 +409,7 @@ fn quit_callbacks_and_app_drop_cleanup() {
     );
 
     // Quit futures polled concurrently.
-    let mut a3 = app();
-    let ((tx, rx), done) = (crate::oneshot::channel::<()>(), Rc::new(Cell::new(false)));
+    let (mut a3, (tx, rx), done) = (app(), crate::oneshot::channel::<()>(), Rc::new(Cell::new(false)));
     let d2 = done.clone();
     a3.update(|cx| {
         let mut rx = Some(rx);
@@ -416,28 +422,16 @@ fn quit_callbacks_and_app_drop_cleanup() {
             }
         })
         .detach();
-        let mut tx = Some(tx);
-        cx.on_app_quit(move |_| {
-            let tx = tx.take();
-            async move {
-                if let Some(tx) = tx {
-                    tx.send(()).ok();
-                }
-            }
-        })
-        .detach();
+        spawn_on_quit(cx, move || {
+            tx.send(()).ok();
+        });
     });
     a3.update(|cx| cx.quit());
     assert!(done.get());
 
     // Dropping app drops queued/timer tasks & dispatcher; late wakes after drop are harmless.
-    let mut a4 = app();
-    let (disp, strong, drops, late) = (
-        Arc::downgrade(a4.dispatcher()),
-        a4.dispatcher().clone(),
-        Rc::new(Cell::new(0)),
-        Rc::new(RefCell::new(None)),
-    );
+    let (mut a4, drops, late) = (app(), count_cell(), Rc::new(RefCell::new(None)));
+    let (disp, strong) = (Arc::downgrade(a4.dispatcher()), a4.dispatcher().clone());
     let (l2, t1, t2) = (late.clone(), Tracked(drops.clone()), Tracked(drops.clone()));
     a4.update(|cx| {
         cx.spawn(async move |cx| {
@@ -458,7 +452,7 @@ fn quit_callbacks_and_app_drop_cleanup() {
     );
 
     // Off-thread wake from background job and from saved waker after drop.
-    let (mut a5, drops, (tx, rx)) = (app(), Rc::new(Cell::new(0)), crate::oneshot::channel::<()>());
+    let (mut a5, drops, (tx, rx)) = (app(), count_cell(), crate::oneshot::channel::<()>());
     let (disp, t) = (Arc::downgrade(a5.dispatcher()), Tracked(drops.clone()));
     a5.update(|cx| {
         cx.spawn(async move |cx| {
@@ -477,7 +471,7 @@ fn quit_callbacks_and_app_drop_cleanup() {
     );
 
     let (mut a6, drops, waker) =
-        (app(), Rc::new(Cell::new(0)), Arc::new(std::sync::Mutex::new(None::<std::task::Waker>)));
+        (app(), count_cell(), Arc::new(std::sync::Mutex::new(None::<std::task::Waker>)));
     let (disp, slot, t) = (Arc::downgrade(a6.dispatcher()), waker.clone(), Tracked(drops.clone()));
     a6.update(|cx| {
         cx.spawn(async move |_| {

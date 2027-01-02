@@ -24,9 +24,13 @@ fn run(len: usize, color: u32, bg: Option<crate::Hsla>) -> TextRun {
     TextRun { background_color: bg, ..TextRun::plain(len, font("Fixed"), rgb(color).into()) }
 }
 
+fn draw_sprites<E: crate::IntoElement>(render: impl FnMut() -> E + 'static) -> Vec<MonoSprite> {
+    sprites(&draw_one(render))
+}
+
 #[test]
 fn text_wrapping_truncation_runs_cache_clamp_and_negative_subpixel() {
-    let sp = sprites(&draw_one(|| text_box(200.).child("hello world")));
+    let sp = draw_sprites(|| text_box(200.).child("hello world"));
     let ls = lines(&sp);
     assert_eq!(
         (
@@ -55,18 +59,15 @@ fn text_wrapping_truncation_runs_cache_clamp_and_negative_subpixel() {
         sb(0., 0., 40., 40.)
     );
 
-    let sp = sprites(&draw_one(|| text_box(40.).whitespace_nowrap().child("hello world")));
+    let sp = draw_sprites(|| text_box(40.).whitespace_nowrap().child("hello world"));
     assert_eq!((lines(&sp).len(), sp.len()), (1, 10));
-    let sp = sprites(&draw_one(|| text_box(40.).truncate().child("hello world")));
+    let sp = draw_sprites(|| text_box(40.).truncate().child("hello world"));
     let ls = lines(&sp);
     assert_eq!(
         (ls.len(), ls[0].len(), ls[0][5].bounds.origin.x.0 - ls[0][0].bounds.origin.x.0),
         (1, 6, 30.0)
     );
-    assert_eq!(
-        lines(&sprites(&draw_one(|| text_box(40.).line_clamp(1).child("hello world again")))).len(),
-        1
-    );
+    assert_eq!(lines(&draw_sprites(|| text_box(40.).line_clamp(1).child("hello world again"))).len(), 1);
 
     // Styled runs + background quad + glyph cache reuse.
     let scene = draw_one(|| {
@@ -117,13 +118,13 @@ fn text_wrapping_truncation_runs_cache_clamp_and_negative_subpixel() {
         assert_eq!((lines(&sprites(fresh_scene)).len(), lines(&sprites(scene)).len()), (to, to));
         assert!(win.frame().pixels == fresh.frame().pixels);
 
-        let sp = sprites(&draw_one(move || {
+        let sp = draw_sprites(move || {
             div()
                 .flex()
                 .flex_row()
                 .child(text_box(65.).line_clamp(from).child(TEXT))
                 .child(text_box(65.).line_clamp(to).child(TEXT))
-        }));
+        });
         let col = |left: bool| {
             lines(&sp.iter().filter(|s| (s.bounds.origin.x.0 < 65.) == left).cloned().collect::<Vec<_>>())
                 .len()
@@ -132,18 +133,9 @@ fn text_wrapping_truncation_runs_cache_clamp_and_negative_subpixel() {
     }
 
     // Line clamp + truncate elision.
-    let sp = sprites(&draw_one(|| {
-        div()
-            .flex()
-            .flex_col()
-            .w(px(60.))
-            .text_size(px(10.))
-            .line_height(px(20.))
-            .text_color(rgb(0xffffff))
-            .line_clamp(2)
-            .text_ellipsis()
-            .child("alpha beta gamma delta")
-    }));
+    let sp = draw_sprites(|| {
+        text_box(60.).flex().flex_col().line_clamp(2).text_ellipsis().child("alpha beta gamma delta")
+    });
     let ls = lines(&sp);
     assert!(ls.len() == 2 && ls[1].last().unwrap().bounds.right().0 <= 60.0);
     for (clamp, text, expect_lines, expect_elided) in [
@@ -152,13 +144,13 @@ fn text_wrapping_truncation_runs_cache_clamp_and_negative_subpixel() {
         (2, "  abcdefghij", 2, false),
         (3, "aaaaaa aaaaaaaaa", 3, true),
     ] {
-        let sp = sprites(&draw_one(move || {
+        let sp = draw_sprites(move || {
             div()
                 .flex()
                 .flex_col()
                 .child(text_box(36.).line_clamp(clamp).text_ellipsis().child(text))
                 .child(text_box(36.).child("…"))
-        }));
+        });
         let ls = lines(&sp);
         assert_eq!(ls.len(), expect_lines + 1, "text={text:?}");
         let (ellipsis_id, last_line) = (ls.last().unwrap()[0].mask.id, &ls[ls.len() - 2]);
@@ -173,7 +165,7 @@ fn text_wrapping_truncation_runs_cache_clamp_and_negative_subpixel() {
     }
 
     // Negative glyph origin uses Euclidean subpixel variant.
-    let sp = sprites(&draw_one(|| {
+    let sp = draw_sprites(|| {
         canvas(
             |_, _, _| (),
             |_, _, win, cx| {
@@ -185,7 +177,7 @@ fn text_wrapping_truncation_runs_cache_clamp_and_negative_subpixel() {
         )
         .w(px(60.))
         .h(px(30.))
-    }));
+    });
     assert_eq!((sp.len(), sp[0].bounds.origin.x.0, sp[0].mask.id), (3, -2.0, sp[1].mask.id));
     assert_ne!(sp[0].mask.id, sp[2].mask.id);
 }
@@ -217,15 +209,8 @@ fn zero_replay_text_reuse_keep_alive_and_decoration_updates() {
                 strikethrough: st,
             });
             let mut plain = text_box(120.).text_color(fg);
-            if let Some(u) = ul {
-                plain.style().text.get_or_insert_default().underline = Some(u);
-            }
-            if let Some(s) = st {
-                plain.style().text.get_or_insert_default().strikethrough = Some(s);
-            }
-            if let Some(b) = bg {
-                plain.style().text.get_or_insert_default().background_color = Some(b);
-            }
+            let ts = plain.style().text.get_or_insert_default();
+            (ts.underline, ts.strikethrough, ts.background_color) = (ul, st, bg);
             div()
                 .size_full()
                 .flex()

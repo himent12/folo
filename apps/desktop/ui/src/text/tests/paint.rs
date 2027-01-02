@@ -93,6 +93,24 @@ fn shape_and_paint(
     rec
 }
 
+fn paint_default(window: &WindowTextSystem, text: &'static str, runs: &[crate::TextRun]) -> Recorder {
+    shape_and_paint(window, text, runs, Point::default(), px(20.), everywhere())
+}
+
+fn paint_wrapped_with(
+    line: &crate::WrappedLine,
+    origin: Point<Pixels>,
+    lh: Pixels,
+    align: TextAlign,
+    bounds: Option<Bounds<Pixels>>,
+    window: &WindowTextSystem,
+    mask: Bounds<Pixels>,
+) -> Recorder {
+    let mut rec = Recorder::default();
+    line.paint_with(origin, lh, align, bounds, window, mask, &mut rec).unwrap();
+    rec
+}
+
 const W: f32 = 9.6;
 const BASELINE: f32 = 14.8;
 
@@ -126,19 +144,7 @@ fn glyphs_baseline_colors_mask_alignment_decorations_and_bidi() {
 
     let empty = LineLayout { font_size: px(16.), ..Default::default() };
     assert!(paint_def(&empty, &[], &window, false).glyphs.is_empty());
-    assert_eq!(
-        shape_and_paint(
-            &window,
-            "abcdef",
-            &[run(2, red), run(2, blue), run(2, red)],
-            Point::default(),
-            px(20.),
-            everywhere()
-        )
-        .glyphs
-        .len(),
-        6
-    );
+    assert_eq!(paint_default(&window, "abcdef", &[run(2, red), run(2, blue), run(2, red)]).glyphs.len(), 6);
 
     let text = "aa bbb cccc";
     let line =
@@ -149,9 +155,8 @@ fn glyphs_baseline_colors_mask_alignment_decorations_and_bidi() {
         (TextAlign::Center, (100. - 7. * W) / 2., (100. - 4. * W) / 2.),
         (TextAlign::Right, 100. - 7. * W, 100. - 4. * W),
     ] {
-        let mut rec = Recorder::default();
-        line.paint_with(Point::default(), px(20.), align, Some(bounds), &window, everywhere(), &mut rec)
-            .unwrap();
+        let rec =
+            paint_wrapped_with(line, Point::default(), px(20.), align, Some(bounds), &window, everywhere());
         let g = &rec.glyphs;
         assert!(g.len() == text.len() && g[7].2 == 'c' && near(g[0].0, x0) && near(g[7].0, x7));
         assert!(near(g[7].1, 20. + BASELINE) && near(g[8].0 - g[7].0, W));
@@ -162,7 +167,7 @@ fn glyphs_baseline_colors_mask_alignment_decorations_and_bidi() {
     let st = StrikethroughStyle { thickness: px(1.), color: None };
     let mut r = runs(&[2, 3, 2]);
     (r[1].underline, r[1].strikethrough) = (Some(ul), Some(st));
-    let rec = shape_and_paint(&window, "abcdefg", &r, Point::default(), px(20.), everywhere());
+    let rec = paint_default(&window, "abcdefg", &r);
     let ((ux, uy, uw), (sx, sy, sw)) = (rec.underlines[0], rec.strikes[0]);
     assert!(near(ux, 2. * W) && near(uw, 3. * W) && near(uy, BASELINE + 3.2 * 0.618));
     assert!(near(sx, 2. * W) && near(sw, 3. * W) && near(sy, (12.8 * 0.5 + BASELINE) * 0.5));
@@ -210,16 +215,12 @@ fn glyphs_baseline_colors_mask_alignment_decorations_and_bidi() {
     let multi = &window
         .shape_text("aa bbb cccc ddddd".into(), px(16.), &runs(&[17]), Some(px(72.)), None)
         .unwrap()[0];
-    let mut rec = Recorder::default();
     let mask_below = Bounds::new(point(px(0.), px(200.)), size(px(200.), px(50.)));
     let mask_above = Bounds::new(Point::default(), size(px(200.), px(10.)));
-    multi
-        .paint_with(Point::default(), px(20.), TextAlign::Left, None, &window, mask_below, &mut rec)
-        .unwrap();
-    multi
-        .paint_with(point(px(0.), px(100.)), px(20.), TextAlign::Left, None, &window, mask_above, &mut rec)
-        .unwrap();
-    assert!(rec.glyphs.is_empty() && rec.underlines.is_empty());
+    for (orig, mask) in [(Point::default(), mask_below), (point(px(0.), px(100.)), mask_above)] {
+        let rec = paint_wrapped_with(multi, orig, px(20.), TextAlign::Left, None, &window, mask);
+        assert!(rec.glyphs.is_empty() && rec.underlines.is_empty());
+    }
 
     let mut d = runs(&[4]);
     d[0].underline = Some(ul);
@@ -228,19 +229,16 @@ fn glyphs_baseline_colors_mask_alignment_decorations_and_bidi() {
 
     let two_wrap =
         &window.shape_text("aa bb cc".into(), px(16.), &runs(&[8]), Some(px(30.)), None).unwrap()[0];
-    let mut wrap_rec = Recorder::default();
     let edge_mask = Bounds::new(point(px(0.), px(106.6)), size(px(200.), px(50.)));
-    two_wrap
-        .paint_with(
-            point(px(0.), px(50.)),
-            px(20.3),
-            TextAlign::Left,
-            None,
-            &window,
-            edge_mask,
-            &mut wrap_rec,
-        )
-        .unwrap();
+    let wrap_rec = paint_wrapped_with(
+        two_wrap,
+        point(px(0.), px(50.)),
+        px(20.3),
+        TextAlign::Left,
+        None,
+        &window,
+        edge_mask,
+    );
     assert!(two_wrap.wrap_boundaries().len() == 2 && !wrap_rec.glyphs.is_empty());
     assert_eq!(
         shape_and_paint(

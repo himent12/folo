@@ -24,7 +24,7 @@ fn idle_resize_zero_size_present_and_noop_callbacks() {
     assert_eq!(w.frame_count(), drawn);
     assert!(!w.frame_requested());
     w.move_to(50., 50.);
-    assert!(!w.is_dirty() && !w.frame_requested());
+    w.assert_clean();
     w.with(|win, _| {
         win.refresh();
         win.refresh();
@@ -70,18 +70,18 @@ fn idle_resize_zero_size_present_and_noop_callbacks() {
     };
     clear(&mut w);
     w.with(|win, _| win.blur());
-    assert!(!w.is_dirty() && !w.frame_requested());
+    w.assert_clean();
 
     let (hov, act) = w.with(|win, _| (win.hovered.get(), win.active.get()));
     clear(&mut w);
     w.set_hovered(hov);
-    assert!(!w.is_dirty() && !w.frame_requested());
+    w.assert_clean();
     w.set_hovered(!hov);
     assert!(w.is_dirty());
 
     clear(&mut w);
     w.app.platform().set_active(act);
-    assert!(!w.is_dirty() && !w.frame_requested());
+    w.assert_clean();
     w.app.platform().set_active(!act);
     assert!(w.is_dirty());
 }

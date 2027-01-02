@@ -46,6 +46,10 @@ fn incremental_check(a: &Scene, b: &Scene, ba: GlyphBlend, bb: GlyphBlend) -> Re
     }
 }
 
+fn qscene(qs: impl IntoIterator<Item = Quad>) -> Scene {
+    scene_of(qs.into_iter().map(Primitive::Quad))
+}
+
 fn check_id(a: &Scene, b: &Scene) -> Result<(), String> {
     incremental_check(a, b, GlyphBlend::IDENTITY, GlyphBlend::IDENTITY)
 }
@@ -158,7 +162,7 @@ fn resize_invalidate_blend_zero_sized_and_degenerate_floats() {
     assert_eq!(fb2.pixels, fresh_render(&s, w2, h2, 1, GlyphBlend::IDENTITY).pixels);
 
     // Zero-sized frames draw nothing and next frame repaints.
-    let sq = scene_of([Primitive::Quad(dquad(rect(4., 4., 100., 70.), rgb(0x336699)))]);
+    let sq = qscene([dquad(rect(4., 4., 100., 70.), rgb(0x336699))]);
     let (mut rz, mut fbz) = (Renderer::with_threads(2), Framebuffer::new(DW, DH));
     rz.render(&sq, GlyphBlend::IDENTITY, &mut fbz);
     for (w, h) in [(0, 0), (DW, 0), (0, DH), (0, 0)] {
@@ -178,18 +182,9 @@ fn resize_invalidate_blend_zero_sized_and_degenerate_floats() {
     let opaque = dquad(rect(0., 0., 64., 64.), white());
     let mut nan = opaque.clone();
     nan.background.solid.a = f32::NAN;
-    check_id(&scene_of([Primitive::Quad(opaque)]), &scene_of([Primitive::Quad(nan.clone())])).unwrap();
-    assert_eq!(
-        fresh_render(
-            &scene_of([Primitive::Quad(dquad(rect(0., 0., 64., 64.), rgb(0x336699))), Primitive::Quad(nan)]),
-            DW,
-            DH,
-            1,
-            GlyphBlend::IDENTITY
-        )
-        .pixel(10, 10),
-        0x336699
-    );
+    check_id(&qscene([opaque]), &qscene([nan.clone()])).unwrap();
+    let under_nan = qscene([dquad(rect(0., 0., 64., 64.), rgb(0x336699)), nan]);
+    assert_eq!(fresh_render(&under_nan, DW, DH, 1, GlyphBlend::IDENTITY).pixel(10, 10), 0x336699);
 
     let base = || {
         let mut q = dquad(rect(3., 5., 90., 70.), white());
@@ -217,11 +212,8 @@ fn resize_invalidate_blend_zero_sized_and_degenerate_floats() {
         for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             let mut q = base();
             poke(&mut q, v);
-            let a = scene_of([Primitive::Quad(base())]);
-            let b = scene_of([
-                Primitive::Quad(dquad(rect(0., 0., DW as f32, DH as f32), white())),
-                Primitive::Quad(q),
-            ]);
+            let a = qscene([base()]);
+            let b = qscene([dquad(rect(0., 0., DW as f32, DH as f32), white()), q]);
             check_id(&a, &b).unwrap_or_else(|e| panic!("{what}={v} on: {e}"));
             check_id(&b, &a).unwrap_or_else(|e| panic!("{what}={v} back: {e}"));
         }

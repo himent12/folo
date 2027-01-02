@@ -179,23 +179,21 @@ impl HeadlessRun {
     }
 
     pub(crate) fn execute(self, app: Rc<AppCell>, on_finish_launching: impl FnOnce(&mut App)) {
-        match self {
+        let (flag, result) = match self {
             Self::Shot { path, platform, settle_time } => {
                 app.update(on_finish_launching);
-                if let Err(error) = run_shot(app, platform, &path, settle_time) {
-                    eprintln!("folo-ui: --shot: {error:#}");
-                    std::process::exit(1);
-                }
+                ("--shot", run_shot(app, platform, &path, settle_time))
             }
             Self::Bench { frames, options, platform } => {
                 let before = live_bytes();
                 app.update(on_finish_launching);
                 let after = live_bytes();
-                if let Err(error) = run_bench(app, platform, frames, options, [before, after]) {
-                    eprintln!("folo-ui: --bench-frames: {error:#}");
-                    std::process::exit(1);
-                }
+                ("--bench-frames", run_bench(app, platform, frames, options, [before, after]))
             }
+        };
+        if let Err(error) = result {
+            eprintln!("folo-ui: {flag}: {error:#}");
+            std::process::exit(1);
         }
     }
 }

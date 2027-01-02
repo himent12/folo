@@ -139,13 +139,14 @@ fn recomputed_bounds_block_remeasure_truncated_text_and_flex_none() {
         );
         let card = win.request_layout(Style::default(), [content], cx);
         let mut engine = win.layout_engine.take().expect("layout engine");
-        let w_of = |t: &LayoutTree| t.unrounded(content.0).size.width;
-        engine.tree.request(card.0, req(RunMode::PerformLayout, Some(800.), Space::Definite(800.)), win, cx);
-        assert_eq!(w_of(&engine.tree), 800.);
-        engine.tree.request(card.0, req(RunMode::ComputeSize, None, Space::MinContent), win, cx);
-        assert_eq!(w_of(&engine.tree), 0.);
-        engine.tree.request(card.0, req(RunMode::PerformLayout, Some(800.), Space::Definite(800.)), win, cx);
-        assert_eq!(w_of(&engine.tree), 800.);
+        for (mode, kw, avail, want) in [
+            (RunMode::PerformLayout, Some(800.), Space::Definite(800.), 800.),
+            (RunMode::ComputeSize, None, Space::MinContent, 0.),
+            (RunMode::PerformLayout, Some(800.), Space::Definite(800.), 800.),
+        ] {
+            engine.tree.request(card.0, req(mode, kw, avail), win, cx);
+            assert_eq!(engine.tree.unrounded(content.0).size.width, want);
+        }
         win.layout_engine = Some(engine);
     });
 
@@ -611,12 +612,11 @@ fn lazy_caches_and_intrusive_duplicate_sig_matching() {
 
     let mut w = Win::open(320., 240., 1.5, render(changed.clone()));
     w.refresh_frame();
-    assert_eq!(w.layout_stats(), (1, 0));
-    assert_eq!(w.read(|win| win.layout_engine.as_ref().expect("engine").tree.allocated_caches()), 0);
+    assert_eq!((w.layout_stats(), w.tree(LayoutTree::allocated_caches)), ((1, 0), 0));
     // A second steady frame trims Frame 0's full-tree Taffy cache slab down to the steady-state floor.
     w.refresh_frame();
     assert_eq!(w.layout_stats(), (1, 0));
-    let steady_cap = w.read(|win| win.layout_engine.as_ref().expect("engine").tree.caches_capacity());
+    let steady_cap = w.tree(LayoutTree::caches_capacity);
     assert!(steady_cap <= 24, "expected Frame 0 cache slab to shrink in steady state, got cap={steady_cap}");
 
     changed.set(Some(37));
@@ -625,7 +625,7 @@ fn lazy_caches_and_intrusive_duplicate_sig_matching() {
     let mut fresh = Win::open(320., 240., 1.5, render(Rc::new(Cell::new(Some(37)))));
     assert!(fresh.frame() == &reused_fb);
     // Only the diverged root + changed item should need Taffy caches (far fewer than all 129 nodes).
-    let caches = w.read(|win| win.layout_engine.as_ref().expect("engine").tree.allocated_caches());
+    let caches = w.tree(LayoutTree::allocated_caches);
     assert!(caches < 16, "expected lazy cache allocation on partial reuse, got {caches}");
 }
 
@@ -642,11 +642,9 @@ fn default_style_none_and_some_default_cross_reuse() {
 
     // Swapping Empty (`None` default style) with default-styled `div()` (`Some(LayoutStyle::DEFAULT)`)
     // must produce identical signatures and cross-reuse with zero fresh layout work.
-    flip.set(true);
-    w.refresh_frame();
-    assert_eq!(w.layout_stats(), (1, 0));
-
-    flip.set(false);
-    w.refresh_frame();
-    assert_eq!(w.layout_stats(), (1, 0));
+    for next in [true, false] {
+        flip.set(next);
+        w.refresh_frame();
+        assert_eq!(w.layout_stats(), (1, 0));
+    }
 }

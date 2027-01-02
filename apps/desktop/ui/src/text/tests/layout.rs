@@ -189,11 +189,10 @@ fn grapheme_safe_wrapping_and_rtl_queries() {
     }
 
     let g = |id, x, ix| (id, x, ix, false);
+    let mock16 = |w, len, spec: &[(usize, &[super::MockGlyph])]| mock_layout(w, 12., 4., len, spec);
     let ct = "aaae\u{0301}b";
-    let same_idx = mock_layout(
+    let same_idx = mock16(
         50.,
-        12.,
-        4.,
         ct.len(),
         &[(0, &[g(1, 0., 0), g(1, 10., 1), g(1, 20., 2), g(2, 30., 3), g(3, 36., 3), g(4, 40., 6)])],
     );
@@ -206,10 +205,8 @@ fn grapheme_safe_wrapping_and_rtl_queries() {
         &[WrapBoundary { run_ix: 0, glyph_ix: 2 }]
     );
 
-    let split_run = mock_layout(
+    let split_run = mock16(
         56.,
-        12.,
-        4.,
         ct.len(),
         &[(0, &[g(1, 0., 0), g(1, 10., 1), g(1, 20., 2), g(2, 30., 3)]), (1, &[g(3, 40., 4), g(4, 48., 6)])],
     );
@@ -219,13 +216,8 @@ fn grapheme_safe_wrapping_and_rtl_queries() {
     );
 
     let ot = "aae\u{0301}b";
-    let offset = mock_layout(
-        36.,
-        12.,
-        4.,
-        ot.len(),
-        &[(0, &[g(1, 0., 0), g(1, 10., 1), g(2, 20., 2), g(3, 31., 3), g(4, 28., 5)])],
-    );
+    let offset =
+        mock16(36., ot.len(), &[(0, &[g(1, 0., 0), g(1, 10., 1), g(2, 20., 2), g(3, 31., 3), g(4, 28., 5)])]);
     assert_eq!(
         offset.compute_wrap_boundaries(ot, px(30.), None).as_slice(),
         &[WrapBoundary { run_ix: 0, glyph_ix: 4 }]
@@ -266,7 +258,7 @@ fn grapheme_safe_wrapping_and_rtl_queries() {
         }
     }
 
-    let layout = mock_layout(30., 12., 4., 6, &[(1, &[g(3, 0., 4), g(2, 10., 2)]), (2, &[g(1, 20., 0)])]);
+    let layout = mock16(30., 6, &[(1, &[g(3, 0., 4), g(2, 10., 2)]), (2, &[g(1, 20., 0)])]);
     for (ix, wx) in [(0, 30.), (1, 20.), (2, 20.), (4, 10.), (6, 0.)] {
         assert_eq!(layout.x_for_index(ix), px(wx));
     }

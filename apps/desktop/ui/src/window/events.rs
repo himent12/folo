@@ -10,15 +10,11 @@ use std::any::Any;
 use crate::window::{AnyMouseListener, DispatchNodeId, MouseDownEntry, MouseMoveEntry};
 use crate::*;
 
-fn walk_path(
-    path: &[DispatchNodeId],
-    phase: DispatchPhase,
-    mut f: impl FnMut(DispatchNodeId) -> bool,
-) -> bool {
-    match phase {
-        DispatchPhase::Capture => path.iter().all(|&id| f(id)),
-        DispatchPhase::Bubble => path.iter().rev().all(|&id| f(id)),
-    }
+fn walk_phases(path: &[DispatchNodeId], mut f: impl FnMut(DispatchNodeId, DispatchPhase) -> bool) -> bool {
+    [DispatchPhase::Capture, DispatchPhase::Bubble].into_iter().all(|phase| match phase {
+        DispatchPhase::Capture => path.iter().all(|&id| f(id, phase)),
+        DispatchPhase::Bubble => path.iter().rev().all(|&id| f(id, phase)),
+    })
 }
 
 fn pointer_position(event: &PlatformInput) -> Option<Point<Pixels>> {
@@ -45,19 +41,19 @@ impl Window {
         cx.propagate_event = true;
         self.default_prevented = false;
 
+        if let Some(pos) = pointer_position(&event) {
+            self.mouse_position = pos;
+        }
         match &event {
             PlatformInput::MouseMove(e) => {
-                self.mouse_position = e.position;
                 self.modifiers = e.modifiers;
                 self.sync_pressed_button(e.pressed_button);
             }
             PlatformInput::MouseDown(e) => {
-                self.mouse_position = e.position;
                 self.modifiers = e.modifiers;
                 self.sync_pressed_button(Some(e.button));
             }
             PlatformInput::MouseUp(e) => {
-                self.mouse_position = e.position;
                 self.modifiers = e.modifiers;
                 self.pressed_buttons.retain(|b| *b != e.button);
             }
@@ -66,10 +62,7 @@ impl Window {
                 self.sync_pressed_button(e.pressed_button);
             }
             PlatformInput::ModifiersChanged(e) => self.modifiers = e.modifiers,
-            PlatformInput::ScrollWheel(e) => {
-                self.mouse_position = e.position;
-                self.modifiers = e.modifiers;
-            }
+            PlatformInput::ScrollWheel(e) => self.modifiers = e.modifiers,
             PlatformInput::FileDrop(_) | PlatformInput::KeyDown(_) | PlatformInput::KeyUp(_) => {}
         }
         let event = match event {
@@ -148,30 +141,34 @@ impl Window {
 
         // Take the listener bucket out for dispatch (listeners receive `&mut Window`) and restore it.
         if event.is::<MouseDownEvent>() {
-            let mut list = std::mem::take(&mut self.rendered_frame.mouse_down_listeners);
-            self.run_mouse_phases(&mut list, cx, |entry, phase, w, cx| match (phase, entry) {
-                (DispatchPhase::Bubble, MouseDownEntry::Focus { hitbox_id, focus_handle }) => {
-                    if hitbox_id.is_hovered(w) && !w.default_prevented() {
-                        w.focus(focus_handle);
-                        w.prevent_default();
+            self.dispatch_mouse_bucket(
+                cx,
+                |f| &mut f.mouse_down_listeners,
+                |entry, phase, w, cx| match (phase, entry) {
+                    (DispatchPhase::Bubble, MouseDownEntry::Focus { hitbox_id, focus_handle }) => {
+                        if hitbox_id.is_hovered(w) && !w.default_prevented() {
+                            w.focus(focus_handle);
+                            w.prevent_default();
+                        }
                     }
-                }
-                (_, MouseDownEntry::Boxed(f)) => f(event, phase, w, cx),
-                _ => {}
-            });
-            self.rendered_frame.mouse_down_listeners = list;
+                    (_, MouseDownEntry::Boxed(f)) => f(event, phase, w, cx),
+                    _ => {}
+                },
+            );
         } else if event.is::<MouseMoveEvent>() {
-            let mut list = std::mem::take(&mut self.rendered_frame.mouse_move_listeners);
-            self.run_mouse_phases(&mut list, cx, |entry, phase, w, cx| match (phase, entry) {
-                (DispatchPhase::Capture, MouseMoveEntry::HoverRefresh { hitbox_id, was_hovered }) => {
-                    if hitbox_id.is_hovered(w) != *was_hovered {
-                        w.refresh();
+            self.dispatch_mouse_bucket(
+                cx,
+                |f| &mut f.mouse_move_listeners,
+                |entry, phase, w, cx| match (phase, entry) {
+                    (DispatchPhase::Capture, MouseMoveEntry::HoverRefresh { hitbox_id, was_hovered }) => {
+                        if hitbox_id.is_hovered(w) != *was_hovered {
+                            w.refresh();
+                        }
                     }
-                }
-                (_, MouseMoveEntry::Boxed(f)) => f(event, phase, w, cx),
-                _ => {}
-            });
-            self.rendered_frame.mouse_move_listeners = list;
+                    (_, MouseMoveEntry::Boxed(f)) => f(event, phase, w, cx),
+                    _ => {}
+                },
+            );
         } else {
             let slot: fn(&mut crate::window::Frame) -> &mut Vec<AnyMouseListener> =
                 if event.is::<MouseUpEvent>() {
@@ -181,46 +178,47 @@ impl Window {
                 } else {
                     |f| &mut f.other_mouse_listeners
                 };
-            let mut list = std::mem::take(slot(&mut self.rendered_frame));
-            self.run_mouse_phases(&mut list, cx, |f: &mut AnyMouseListener, phase, w, cx| {
-                f(event, phase, w, cx)
-            });
-            *slot(&mut self.rendered_frame) = list;
+            self.dispatch_mouse_bucket(cx, slot, |f, phase, w, cx| f(event, phase, w, cx));
         }
 
-        if self.active_drag.is_some() {
-            if event.is::<MouseMoveEvent>() {
-                self.refresh();
-            } else if event.is::<MouseUpEvent>() {
+        if self.active_drag.is_some() && (event.is::<MouseMoveEvent>() || event.is::<MouseUpEvent>()) {
+            if event.is::<MouseUpEvent>() {
                 self.active_drag = None;
-                self.refresh();
             }
+            self.refresh();
         }
     }
 
-    fn run_mouse_phases<T>(
+    fn dispatch_mouse_bucket<T>(
         &mut self,
-        list: &mut [T],
         cx: &mut App,
+        slot: fn(&mut crate::window::Frame) -> &mut Vec<T>,
         mut run: impl FnMut(&mut T, DispatchPhase, &mut Window, &mut App),
     ) {
+        let mut list = std::mem::take(slot(&mut self.rendered_frame));
         for entry in list.iter_mut() {
             run(entry, DispatchPhase::Capture, self, cx);
             if !cx.propagate_event {
+                *slot(&mut self.rendered_frame) = list;
                 return;
             }
         }
         for entry in list.iter_mut().rev() {
             run(entry, DispatchPhase::Bubble, self, cx);
             if !cx.propagate_event {
-                return;
+                break;
             }
         }
+        *slot(&mut self.rendered_frame) = list;
+    }
+
+    fn focus_node_for(&self, focus: Option<FocusId>) -> Option<DispatchNodeId> {
+        let tree = &self.rendered_frame.dispatch_tree;
+        focus.and_then(|id| tree.focusable_node_id(id)).or_else(|| tree.root_node_id())
     }
 
     fn focus_node(&self) -> Option<DispatchNodeId> {
-        let tree = &self.rendered_frame.dispatch_tree;
-        self.focus.and_then(|id| tree.focusable_node_id(id)).or_else(|| tree.root_node_id())
+        self.focus_node_for(self.focus)
     }
 
     /// Dispatches a key event: bindings first, then key listeners (draws first if dirty).
@@ -236,19 +234,15 @@ impl Window {
             }
         }
         let path = self.rendered_frame.dispatch_tree.dispatch_path(node);
-        for phase in [DispatchPhase::Capture, DispatchPhase::Bubble] {
-            if !walk_path(&path, phase, |id| {
-                for listener in self.rendered_frame.dispatch_tree.node(id).key_listeners.clone() {
-                    listener(event, phase, self, cx);
-                    if !cx.propagate_event {
-                        return false;
-                    }
+        walk_phases(&path, |id, phase| {
+            for listener in self.rendered_frame.dispatch_tree.node(id).key_listeners.clone() {
+                listener(event, phase, self, cx);
+                if !cx.propagate_event {
+                    return false;
                 }
-                true
-            }) {
-                return;
             }
-        }
+            true
+        });
     }
 
     /// Matches `keystroke` under the focus path's contexts and dispatches bound actions until handled.
@@ -283,10 +277,7 @@ impl Window {
         let handle = self.handle;
         cx.defer(move |cx| {
             let _ = handle.update(cx, |_, window, cx| {
-                let tree = &window.rendered_frame.dispatch_tree;
-                if let Some(node) =
-                    focus.and_then(|id| tree.focusable_node_id(id)).or_else(|| tree.root_node_id())
-                {
+                if let Some(node) = window.focus_node_for(focus) {
                     window.dispatch_action_on_node(node, action.as_ref(), cx);
                 }
             });
@@ -305,23 +296,21 @@ impl Window {
         if !cx.dispatch_global_action(action, DispatchPhase::Capture) {
             return;
         }
-        for phase in [DispatchPhase::Capture, DispatchPhase::Bubble] {
-            if !walk_path(&path, phase, |id| {
-                for listener in self.rendered_frame.dispatch_tree.node(id).action_listeners.clone() {
-                    if listener.action_type == action_type {
-                        if phase == DispatchPhase::Bubble {
-                            cx.propagate_event = false;
-                        }
-                        (listener.listener)(action.as_any(), phase, self, cx);
-                        if !cx.propagate_event {
-                            return false;
-                        }
+        if !walk_phases(&path, |id, phase| {
+            for listener in self.rendered_frame.dispatch_tree.node(id).action_listeners.clone() {
+                if listener.action_type == action_type {
+                    if phase == DispatchPhase::Bubble {
+                        cx.propagate_event = false;
+                    }
+                    (listener.listener)(action.as_any(), phase, self, cx);
+                    if !cx.propagate_event {
+                        return false;
                     }
                 }
-                true
-            }) {
-                return;
             }
+            true
+        }) {
+            return;
         }
         let _ = cx.dispatch_global_action(action, DispatchPhase::Bubble);
     }

@@ -1,5 +1,6 @@
 //! `Styled` and `FluentBuilder`, style refinement, text cascading, and style-to-taffy mapping.
 
+use crate::refined as style;
 use folo_ui::prelude::*;
 use folo_ui::{
     AlignItems, AvailableSpace, BoxShadow, CursorStyle, Display, Fill, FontFeatures, FontWeight, Length,
@@ -18,10 +19,6 @@ impl Styled for El {
     }
 }
 impl FluentBuilder for El {}
-
-fn style(f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Style {
-    Style::default().refined(f(StyleRefinement::default()))
-}
 
 #[test]
 fn styled_builders_and_tailwind_scales() {
