@@ -91,9 +91,7 @@ async fn run_sse_fallback_case(tag: &str, mode: SseProxyMode) {
     let elapsed = started.elapsed();
     assert!(done.status == RunStatus::Completed && done.model_id.is_some(), "run failed: {:?}", done.error);
     assert!(ctrl_dir.join("world/runs").join(&run.id).join("weights/best.folo").is_file());
-    assert!(
-        !c.get::<WorldRunMetrics>(&format!("/api/world/runs/{}/metrics", run.id)).await.epochs.is_empty()
-    );
+    assert!(!c.wrun_metrics(&run.id).await.epochs.is_empty());
 
     let sse_n = sse_calls.load(Ordering::SeqCst);
     let max_expected = (elapsed.as_millis() / 60).max(5) as usize + 10;

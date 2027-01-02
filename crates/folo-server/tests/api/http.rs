@@ -17,7 +17,7 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tower::ServiceExt;
 
-use super::common::{Http, empty_req, get_h, get_req, hdr, multipart, req_h};
+use super::common::{Http, empty_req, get_h, get_req, hdr, multipart, req_h, write_files};
 
 const VITE_PAGE: &str = r#"<!doctype html><title>Studio</title><script type="module" crossorigin src="/assets/app-1a2b3c4d.js"></script>"#;
 const IMMUTABLE: &str = "public, max-age=31536000, immutable";
@@ -31,9 +31,7 @@ fn web_dir(tag: &str, html: &str, files: &[(&str, &str)]) -> (TestDir, Http) {
     let dir = TestDir::new(tag);
     std::fs::create_dir_all(dir.join("assets")).unwrap();
     std::fs::write(dir.join("index.html"), html).unwrap();
-    for (p, body) in files {
-        std::fs::write(dir.join(p), body).unwrap();
-    }
+    write_files(&dir, files);
     let c = web_app(&dir);
     (dir, c)
 }
@@ -60,15 +58,9 @@ async fn static_files_spa_fallback() {
     assert!(b == b"console.log(1)" && hdr(&h, header::CONTENT_TYPE).contains("javascript"));
     assert!(String::from_utf8_lossy(&c.bytes("/runs/run_1a01").await.1).contains("Studio"));
 
-    let has_wasm = |cli: Http| async move {
-        cli.get::<SystemResponse>("/api/system").await.features.iter().any(|f| f == FEATURE_WEB_WASM)
-    };
-    assert!(!has_wasm(c.clone()).await);
-    std::fs::create_dir_all(dir.join("folo-wasm")).unwrap();
-    for f in ["folo-wasm/folo_wasm.js", "folo-wasm/folo_wasm_bg.wasm"] {
-        std::fs::write(dir.join(f), "x").unwrap();
-    }
-    assert!(has_wasm(web_app(&dir)).await);
+    assert!(!c.has_feature(FEATURE_WEB_WASM).await);
+    write_files(&dir, &[("folo-wasm/folo_wasm.js", "x"), ("folo-wasm/folo_wasm_bg.wasm", "x")]);
+    assert!(web_app(&dir).has_feature(FEATURE_WEB_WASM).await);
     c.err_get("/api/not-a-route", 404, "route_not_found").await;
 
     let (s, _, b) = Http::mock_app().send(get_req("/")).await;
@@ -115,8 +107,7 @@ async fn web_dir_cache_headers() {
             assert_eq!(cache_of(&h), "no-cache", "{p}");
         }
     }
-    std::fs::create_dir_all(dir.join("assets/help")).unwrap();
-    std::fs::write(dir.join("assets/help/index.html"), "<p>help</p>").unwrap();
+    write_files(&dir, &[("assets/help/index.html", "<p>help</p>")]);
     assert!(c.send(get_req("/assets/help")).await.0.is_redirection());
     let (h, b) = c.bytes("/assets/help/").await;
     assert_eq!((cache_of(&h), b.as_slice()), ("no-cache", b"<p>help</p>".as_slice()));
@@ -226,8 +217,8 @@ async fn cross_origin_mutations_are_refused() {
 #[tokio::test]
 async fn foreign_host_is_refused_on_a_loopback_server() {
     let c = Http::mock_app();
-    let list: RunList = c.get("/api/runs").await;
-    let live = list.runs.iter().find(|r| r.status == RunStatus::Running).unwrap().id.clone();
+    let runs = c.runs_list().await;
+    let live = runs.iter().find(|r| r.status == RunStatus::Running).unwrap().id.clone();
     let ds = c.ds_list().await[0].id.clone();
     let fh = [(header::HOST, "evil.example:7878"), (header::ORIGIN, "http://evil.example:7878")];
     for uri in ["/api/datasets", "/api/health", "/", "/runs/x"] {
@@ -258,7 +249,7 @@ async fn foreign_host_is_refused_on_a_loopback_server() {
             .status(),
         StatusCode::FORBIDDEN
     );
-    assert_eq!(c.runs_list().await.len(), list.runs.len());
+    assert_eq!(c.runs_list().await.len(), runs.len());
 
     c.err(
         req_h(

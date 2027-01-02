@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 use crate::common::{
     Http, Live, dir_names, dir_names_opt, empty_req, put_bytes_req, req_h, save_model_at, tar_files,
-    wait_async, write_shapes,
+    wait_async, write_files, write_shapes,
 };
 
 const TOKEN: &str = "worker-token";
@@ -177,7 +177,7 @@ async fn a_packed_dataset_uploaded_in_parts_registers_like_its_source() {
     let up = Up::open(home);
     assert_eq!(up.existing(again.clone()).await.existing.unwrap().dataset.unwrap().id, ds.id);
     up.start(json!({ "kind": "model", "name": "m", "fingerprint": "fp-shapes" })).await;
-    up.http.del(&format!("/api/datasets/{}", ds.id)).await;
+    up.http.ds_del(&ds.id).await;
     let fresh = up.start(again).await;
     up.del(&fresh.id).await;
     up.http.err_del(&format!("/api/uploads/{}", fresh.id), 404, "upload_not_found").await;
@@ -300,7 +300,7 @@ async fn models_upload_into_the_models_folder() {
         .unwrap();
     assert_eq!((m.name.as_str(), m.source), ("pets_n_v2", Some(ModelSource::File)));
     assert!(m.classes == ["cat", "dog"] && std::fs::read(models.join("pets_n_v2.folo")).unwrap() == bytes);
-    assert!(up.http.get::<ModelList>("/api/models").await.models.iter().any(|x| x.id == m.id));
+    assert!(up.http.models_list().await.iter().any(|x| x.id == m.id));
     let ex = up.existing(json!({ "kind": "model", "name": "x", "fingerprint": "fp-model" })).await;
     assert_eq!(ex.existing.unwrap().model.unwrap().id, m.id);
 
@@ -325,8 +325,7 @@ async fn models_upload_into_the_models_folder() {
 async fn bad_requests_expiry_and_leftovers() {
     let t = TestDir::new("uploads-misc");
     let home = t.join("home");
-    std::fs::create_dir_all(home.join("uploads/up_dead")).unwrap();
-    std::fs::write(home.join("uploads/up_dead/data.yaml"), "names: [a]").unwrap();
+    write_files(&home, &[("uploads/up_dead/data.yaml", "names: [a]")]);
     let store = RealStore::open(home.clone())
         .recheck_every(Duration::ZERO)
         .device("cpu")
@@ -450,7 +449,7 @@ async fn legacy_persisted_fingerprints_remain_reachable_on_create_upload() {
     let t = TestDir::new("uploads-legacy-fp");
     let home = t.join("home");
     save_model_at(&home.join("models/legacy.folo"), "n", &["cat", "dog"], 320, 3);
-    let model_id = Up::open(home.clone()).http.get::<ModelList>("/api/models").await.models[0].id.clone();
+    let model_id = Up::open(home.clone()).http.models_list().await[0].id.clone();
 
     let fps = json!([
         { "kind": "model", "fingerprint": "   ", "id": model_id },
@@ -679,8 +678,7 @@ fn downloads_in_parts_start_over_when_the_file_is_replaced() {
     assert!(third.bytes == len && std::fs::read(&dest).unwrap() == large && leftovers() == 1);
 
     let out = dest.parent().unwrap();
-    std::fs::write(out.join(".pets.folo.4242.0.download"), b"half").unwrap();
-    std::fs::write(out.join(".keep"), b"").unwrap();
+    write_files(out, &[(".pets.folo.4242.0.download", "half"), (".keep", "")]);
     folo_client::transfer::remove_partial(out);
     assert!(out.join(".keep").exists() && dest.exists() && leftovers() == 2);
     std::fs::remove_file(out.join(".keep")).unwrap();

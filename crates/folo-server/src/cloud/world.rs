@@ -19,9 +19,9 @@ use folo_data::world::{LoadedWorldDataset, WorldDataset as _, pack_world, packed
 
 use super::background::Background;
 use super::executor::{
-    ATTEMPTS, CloudHost, Endpoint, boot_worker, disk_for, ended_in, format_hours, is_instance_ended,
-    mark_instance_running, provision_instance, publish_staged, run_limit, should_emit_progress, size,
-    sum_instance_costs, terminate_and_log, track_worker_unreachable, worker_run_name,
+    CloudHost, Endpoint, boot_worker, disk_for, ended_in, format_hours, is_instance_ended,
+    mark_instance_running, provision_instance, publish_staged, retry_worker, run_limit, should_emit_progress,
+    size, sum_instance_costs, terminate_and_log, track_worker_unreachable, worker_run_name,
 };
 use super::files::RunLock;
 use super::state::Outcome;
@@ -363,27 +363,10 @@ impl WorldExec {
     fn retry_worker<T>(
         &self,
         what: &str,
-        mut call: impl FnMut() -> folo_client::Result<T>,
-        mut recover: impl FnMut() -> std::result::Result<Option<T>, WorldHalt>,
+        call: impl FnMut() -> folo_client::Result<T>,
+        recover: impl FnMut() -> std::result::Result<Option<T>, WorldHalt>,
     ) -> std::result::Result<T, WorldHalt> {
-        let mut attempt = 1;
-        loop {
-            self.interrupted()?;
-            match call() {
-                Ok(v) => return Ok(v),
-                Err(e) if e.is_transient() => {
-                    if let Some(v) = recover()? {
-                        return Ok(v);
-                    }
-                    if attempt >= ATTEMPTS {
-                        return Err(failed("cloud_sync_failed", format!("{what}: {e}")));
-                    }
-                    attempt += 1;
-                    self.wait(self.core.tuning.poll)?;
-                }
-                Err(e) => return Err(failed(e.code(), format!("{what}: {e}"))),
-            }
-        }
+        retry_worker(self, what, true, false, call, recover, |m| failed("cloud_sync_failed", m))
     }
 
     fn stop_remote_on_halt(&self, client: &Client, remote_id: &str) {

@@ -67,7 +67,7 @@ async fn check_latent_eval_and_session(c: &Http, model_id: &str, seed: u64) {
     assert!(sess.latent_space);
     let step = c.step(&sess, json!({ "action": 1, "denoise_steps": 1, "format": "none" })).await;
     assert_eq!(step.step, 1);
-    c.del(&format!("/api/world/sessions/{}", sess.id)).await;
+    c.del_session(&sess.id).await;
 }
 
 #[tokio::test]
@@ -132,22 +132,14 @@ async fn world_vae_registration_latent_training_eval_sessions_delete_protection_
         vae_model.latent_space && (vae_model.imgsz, vae_model.width, vae_model.height) == (0, None, None)
     );
     assert!(vae_model.params > 0 && vae_model.bytes > 0);
-    assert!(
-        c.get::<WorldModelList>("/api/world/models")
-            .await
-            .models
-            .iter()
-            .any(|m| m.id == vae_model.id && m.latent_space)
-    );
+    assert!(c.wmodels().await.iter().any(|m| m.id == vae_model.id && m.latent_space));
 
     let (wh, wbytes) = c.bytes(&format!("/api/world/models/{}/weights", vae_model.id)).await;
     assert_eq!(hdr(&wh, header::CONTENT_TYPE), "application/octet-stream");
     let (_, decoded) = load_world_vae_from_bytes(wbytes).unwrap();
     assert_eq!((decoded.vae.downsample, decoded.vae.latent_channels), (4, 4));
 
-    let vae_f16: WorldExportResult = c
-        .post_ok(&format!("/api/world/models/{}/export", vae_model.id), json!({ "format": "folo-f16" }))
-        .await;
+    let vae_f16 = c.wmodel_export(&vae_model.id, "folo-f16").await;
     assert!(vae_f16.format == WorldExportFormat::FoloF16 && vae_f16.bytes > 0);
     let (_, exp_vae_meta) = load_world_vae_from_bytes(std::fs::read(&vae_f16.path).unwrap()).unwrap();
     assert_eq!((exp_vae_meta.vae.downsample, exp_vae_meta.vae.latent_channels), (4, 4));
@@ -198,7 +190,7 @@ async fn world_vae_registration_latent_training_eval_sessions_delete_protection_
         ckpt_step.step == 1
             && c.bytes(ckpt_step.frame.url.as_deref().unwrap()).await.1.starts_with(b"\x89PNG")
     );
-    c.del(&format!("/api/world/sessions/{}", ckpt_sess.id)).await;
+    c.del_session(&ckpt_sess.id).await;
 
     let done_run = wait_wrun_done(&c, &run.id).await;
     assert_eq!(done_run.status, RunStatus::Completed, "latent run failed: {:?}", done_run.error);
@@ -213,12 +205,12 @@ async fn world_vae_registration_latent_training_eval_sessions_delete_protection_
         "invalid_config",
     )
     .await;
-    let samples: WorldRunSamples = c.get(&format!("/api/world/runs/{}/samples", run.id)).await;
+    let samples = c.wrun_samples(&run.id).await;
     assert!(
         !samples.samples.is_empty()
             && c.bytes(&samples.samples[0].filmstrip_url).await.1.starts_with(b"\x89PNG")
     );
-    let latent_model: WorldModel = c.get(&format!("/api/world/models/{model_id}")).await;
+    let latent_model = c.wmodel_get(&model_id).await;
     assert!(latent_model.latent_space && (latent_model.width, latent_model.height) == (Some(32), Some(32)));
 
     let sess = c
@@ -238,31 +230,29 @@ async fn world_vae_registration_latent_training_eval_sessions_delete_protection_
     let live_step = c.step(&sess, json!({ "action": 1, "denoise_steps": 1, "format": "base64" })).await;
     assert_eq!((live_step.step, live_step.frame.png_base64.as_deref()), (1, Some(b0_f0.as_str())));
     assert_eq!(c.reset(&sess, json!({ "format": "none" })).await.step, 0);
-    c.del(&format!("/api/world/sessions/{}", sess.id)).await;
+    c.del_session(&sess.id).await;
 
     // 3. Delete protection while active latent run references VAE -> 409; after stop, deleting VAE keeps run snapshot runnable.
     let active_run = start_world_run(&c, &ds.id, json!({ "name": "life-latent-active", "epochs": 50, "batch": 2, "rollout_horizon": 1, "vae_id": vae_model.id })).await;
     c.err_del(&format!("/api/world/models/{}", vae_model.id), 409, "world_run_active").await;
-    let _: WorldRun = c.post_empty(&format!("/api/world/runs/{}/stop", active_run.id)).await;
+    c.wrun_stop(&active_run.id).await;
     wait_wrun_done(&c, &active_run.id).await;
 
-    c.del(&format!("/api/world/models/{}", vae_model.id)).await;
+    c.wmodel_del(&vae_model.id).await;
     check_latent_eval_and_session(&c, &model_id, 7).await;
 
     // 4. Export completed latent model to F16 -> standalone exported model also evaluates & opens sessions, then deletes cleanly.
-    let exported: WorldExportResult =
-        c.post_ok(&format!("/api/world/models/{model_id}/export"), json!({ "format": "folo-f16" })).await;
+    let exported = c.wmodel_export(&model_id, "folo-f16").await;
     assert!(exported.format == WorldExportFormat::FoloF16 && exported.bytes > 0);
     let exported_model = c
-        .get::<WorldModelList>("/api/world/models")
+        .wmodels()
         .await
-        .models
         .into_iter()
         .find(|m| m.path.as_deref() == Some(exported.path.as_str()))
         .expect("exported latent model in /models");
     assert!(exported_model.latent_space && exported_model.precision == Some(ModelPrecision::F16));
     check_latent_eval_and_session(&c, &exported_model.id, 11).await;
-    c.del(&format!("/api/world/models/{}", exported_model.id)).await;
+    c.wmodel_del(&exported_model.id).await;
     store.shutdown();
 }
 
@@ -347,8 +337,8 @@ async fn world_model_register_negative_cases_duplicate_names_and_mock_parity() {
         .created("/api/world/runs", json!({ "dataset_id": "wds_arena", "name": "mock-latent-active", "epochs": 50, "imgsz": 32, "device": "cpu", "vae_id": mock_vae.id }))
         .await;
     mc.err_del(&format!("/api/world/models/{}", mock_vae.id), 409, "world_run_active").await;
-    let _: WorldRun = mc.post_empty(&format!("/api/world/runs/{}/stop", mock_run.id)).await;
+    mc.wrun_stop(&mock_run.id).await;
     wait_wrun_done(&mc, &mock_run.id).await;
-    mc.del(&format!("/api/world/models/{}", mock_vae.id)).await;
+    mc.wmodel_del(&mock_vae.id).await;
     store.shutdown();
 }

@@ -13,15 +13,22 @@ use serde_json::{Value, json};
 use crate::common::dir_names_opt;
 use crate::{Fixture, common, fixture};
 
-/// Synthesizes a 72x48 RGB PNG with a strongly distinct spatial gradient pattern per `seed`
-/// so distinct seeds have large 64-bit `dHash` Hamming distances while identical seeds match.
-pub(super) fn patterned_png(seed: u32) -> Vec<u8> {
-    patterned_frame(seed, 0)
+crate::test_fns! {
+    /// Synthesizes a 72x48 RGB PNG with a strongly distinct spatial gradient pattern per `seed`
+    /// so distinct seeds have large 64-bit `dHash` Hamming distances while identical seeds match.
+    pub(super) fn patterned_png(seed: u32) -> Vec<u8> => patterned_frame(seed, 0);
+    /// Slightly perturb one pixel so file bytes differ but perceptual dHash stays within distance 1.
+    fn near_duplicate_png(seed: u32) -> Vec<u8> => patterned_frame(seed, 3);
+    pub(super) fn reviewed_temporal(extra: Value) -> Value => common::merge(json!({ "reviewed_only": true, "split_strategy": "temporal_blocks" }), extra);
+    fn temporal_split(gap: f64) -> Value => reviewed_temporal(json!({ "guard_gap_s": gap, "dedup_dhash_distance": 6 }));
 }
 
-/// Slightly perturb one pixel so file bytes differ but perceptual dHash stays within distance 1.
-fn near_duplicate_png(seed: u32) -> Vec<u8> {
-    patterned_frame(seed, 3)
+pub(super) fn frame_meta(file: &str, clip: &str, timestamp_ms: u64, split: &str, boxes: &Value) -> Value {
+    json!({
+        "file": file,
+        "boxes": boxes,
+        "provenance": { "clip": clip, "timestamp_ms": timestamp_ms, "split_hint": split }
+    })
 }
 
 fn patterned_frame(seed: u32, first_pixel_delta: u8) -> Vec<u8> {
@@ -50,30 +57,26 @@ fn patterned_frame(seed: u32, first_pixel_delta: u8) -> Vec<u8> {
     encode(&Image { width: w, height: h, data }, ImageFormat::Png).unwrap()
 }
 
-pub(super) fn frame_meta(file: &str, clip: &str, timestamp_ms: u64, split: &str, boxes: &Value) -> Value {
-    json!({
-        "file": file,
-        "boxes": boxes,
-        "provenance": { "clip": clip, "timestamp_ms": timestamp_ms, "split_hint": split }
-    })
-}
-
 fn upload_with_meta(job: &str, files: &[(impl AsRef<str>, Vec<u8>)], meta: &Value) -> Request<Body> {
     let meta_str = serde_json::to_string(meta).unwrap();
     crate::image_upload(&format!("/api/label/jobs/{job}/images"), files, "image/png", &[("meta", &meta_str)])
 }
 
-pub(super) fn reviewed_temporal(extra: Value) -> Value {
-    common::merge(json!({ "reviewed_only": true, "split_strategy": "temporal_blocks" }), extra)
-}
-
-fn temporal_split(gap: f64) -> Value {
-    reviewed_temporal(json!({ "guard_gap_s": gap, "dedup_dhash_distance": 6 }))
-}
-
 impl Fixture {
     pub(super) async fn video_job(&self, name: &str, classes: &[&str]) -> LabelJob {
-        self.app.post("/api/label/jobs", json!({ "name": name, "classes": classes })).await
+        self.new_job(json!({ "name": name, "classes": classes })).await
+    }
+
+    pub(super) async fn preview(&self, job: &str, body: Value) -> LabelSplitSummary {
+        self.app.post(&format!("/api/label/jobs/{job}/dataset/preview"), body).await
+    }
+
+    pub(super) async fn export(&self, job: &str, body: Value) -> Dataset {
+        self.mk_dataset(job, body).await
+    }
+
+    pub(super) async fn reject_export(&self, job: &str, body: Value) {
+        self.app.err_post(&format!("/api/label/jobs/{job}/dataset"), body, 400, "invalid_dataset").await;
     }
 
     pub(super) async fn upload_frames(
@@ -92,18 +95,6 @@ impl Fixture {
     ) -> LabelReviewResult {
         let ids: Vec<_> = frames.into_iter().map(|i| &i.id).collect();
         self.review(job, json!({ "image_ids": ids, "reviewed": true })).await
-    }
-
-    pub(super) async fn preview(&self, job: &str, body: Value) -> LabelSplitSummary {
-        self.app.post(&format!("/api/label/jobs/{job}/dataset/preview"), body).await
-    }
-
-    pub(super) async fn export(&self, job: &str, body: Value) -> Dataset {
-        self.app.created(&format!("/api/label/jobs/{job}/dataset"), body).await
-    }
-
-    pub(super) async fn reject_export(&self, job: &str, body: Value) {
-        self.app.err_post(&format!("/api/label/jobs/{job}/dataset"), body, 400, "invalid_dataset").await;
     }
 }
 
@@ -610,10 +601,7 @@ async fn meta_security_bounds_corrupt_header_skip_and_folder_tamper_verification
     std::fs::write(folder.join("01_a.png"), &img_a).unwrap();
     std::fs::write(folder.join("02_a_copy.png"), &img_a).unwrap();
     std::fs::write(folder.join("03_b.png"), &img_b).unwrap();
-    let fjob: LabelJob = f
-        .app
-        .post("/api/label/jobs", json!({ "name": "folder-dedup", "classes": ["cat"], "path": folder }))
-        .await;
+    let fjob = f.new_job(json!({ "name": "folder-dedup", "classes": ["cat"], "path": folder })).await;
     let fpage = f.images(&fjob.id, "").await;
     assert_eq!(fpage.total, 3);
     for img in &fpage.images {

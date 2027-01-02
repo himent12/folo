@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use folo_api::{
-    Dataset, ExportResult, FEATURE_INFERENCE_PRESETS, FEATURE_INFERENCE_PROFILE, Health, InferencePreset,
+    Dataset, FEATURE_INFERENCE_PRESETS, FEATURE_INFERENCE_PROFILE, Health, InferencePreset,
     InferenceProfileReport, InferenceTask, PredictResponse, ScoredBox, ValReport,
 };
 use folo_core::rng::Rng;
@@ -23,7 +23,7 @@ use folo_vision::preset::{
 use folo_vision::{Detector, FoloModel, Predictor};
 use serde_json::{Value, json};
 
-use crate::common::{Http, make_confident, merge, multipart, png_bytes, write_shapes};
+use crate::common::{Http, make_confident, merge, multipart, png_bytes, write_files, write_shapes};
 
 /// Saves a detector for images of 64 px. The boxes of a v1 model depend on the image: the signal of a new model fades out
 /// before its head, so here batch norm gets the statistics of one batch.
@@ -61,6 +61,12 @@ fn save_coco_model(home: &Path, name: &str, seed: u64, v2: bool, coco_fit: bool)
     save_detector(home, name, &COCO_CLASSES, seed, v2, coco_fit)
 }
 
+#[track_caller]
+fn assert_capped(view: &str, response: PredictResponse) {
+    assert_eq!(response.effective.as_ref().expect(view).max_det, 2, "{view}");
+    assert!(response.boxes.len() <= 2, "{view} returned {} boxes", response.boxes.len());
+}
+
 /// The boxes of the Rust API at a confidence of 0.01. Checks first that a wrong image or shape gives others, because a
 /// comparison with them would otherwise pass on anything.
 fn native_boxes(weights: &Path, img: &Image, preset: InferencePreset) -> Vec<ScoredBox> {
@@ -90,12 +96,6 @@ fn native_boxes(weights: &Path, img: &Image, preset: InferencePreset) -> Vec<Sco
     want
 }
 
-#[track_caller]
-fn assert_capped(view: &str, response: PredictResponse) {
-    assert_eq!(response.effective.as_ref().expect(view).max_det, 2, "{view}");
-    assert!(response.boxes.len() <= 2, "{view} returned {} boxes", response.boxes.len());
-}
-
 #[tokio::test]
 async fn mock_presets_compatibility_and_profile_endpoint() {
     let c = Http::mock_app();
@@ -107,7 +107,7 @@ async fn mock_presets_compatibility_and_profile_endpoint() {
 
     let val = |extra| merge(json!({ "model_id": "m_31aa", "dataset_id": "ds_5a1e" }), extra);
     let image = |extra| val(merge(json!({ "image_id": img_id }), extra));
-    let predict = async |extra| c.post::<PredictResponse>("/api/predict", image(extra)).await;
+    let predict = async |extra| c.predict(image(extra)).await;
 
     // Omitted preset + no postproc override defaults to `balanced`.
     let eff = predict(json!({})).await.effective.expect("effective settings");
@@ -159,15 +159,14 @@ async fn mock_presets_compatibility_and_profile_endpoint() {
     );
 
     // `POST /api/val`: default `balanced` keeps val conf (0.001) and square canvas (`rect: false`).
-    let veff = c.post::<ValReport>("/api/val", val(json!({}))).await.effective.unwrap();
+    let veff = c.val_report(val(json!({}))).await.effective.unwrap();
     assert_eq!(
         (veff.preset, veff.task, veff.rect, veff.multi_label, veff.conf),
         (Some(InferencePreset::Balanced), InferenceTask::Val, false, true, 0.001)
     );
 
     // Explicit `preset: "accurate"` + `rect: true` override on `/api/val`.
-    let accurate = val(json!({ "preset": "accurate", "rect": true }));
-    let vaeff = c.post::<ValReport>("/api/val", accurate).await.effective.unwrap();
+    let vaeff = c.val_report(val(json!({ "preset": "accurate", "rect": true }))).await.effective.unwrap();
     assert_eq!(
         (vaeff.preset, vaeff.rect, vaeff.score.as_str(), vaeff.iou),
         (Some(InferencePreset::Accurate), true, "dfl-loop", 0.78)
@@ -397,8 +396,7 @@ async fn real_store_presets_coco_tier_native_parity_and_profile() {
             downloaded_v1_fit_bytes = dl_bytes;
         }
 
-        let exported: ExportResult =
-            c.post(&format!("/api/models/{id}/export"), json!({ "format": "folo-f16" })).await;
+        let exported = c.model_export(id, json!({ "format": "folo-f16" })).await;
         let exp_file = ModelFile::open(&exported.path).unwrap();
         assert_eq!(exp_file.metadata().dtype, FloatDType::F16, "{tag} export f16 dtype");
         assert!(exp_file.metadata().fused, "{tag} export f16 fused");
@@ -416,14 +414,8 @@ async fn real_store_presets_coco_tier_native_parity_and_profile() {
     );
 
     // 7. 3-class custom checkpoint: `accurate` uses analytical `dfl-loop` and matches native `Predictor::from_resolved`.
-    let custom_acc: PredictResponse = c
-        .post(
-            "/api/predict",
-            json!({
-                "model_id": custom_id, "dataset_id": ds.id, "image_id": img_id,
-                "preset": "accurate", "conf": 0.01
-            }),
-        )
+    let custom_acc = c
+        .predict(json!({ "model_id": custom_id, "dataset_id": ds.id, "image_id": img_id, "preset": "accurate", "conf": 0.01 }))
         .await;
     let ceff = custom_acc.effective.as_ref().unwrap();
     assert_eq!(
@@ -481,16 +473,21 @@ async fn real_store_presets_coco_tier_native_parity_and_profile() {
     //    `effective.preset` in JSON) on both verified COCO and unmarked custom models; omitting `iou`
     //    resolves `Balanced` per checkpoint tier; Matrix-NMS runs cleanly under the 1,024-candidate cap.
     let coco_ds_dir = dir.join("coco80_ds");
-    std::fs::create_dir_all(coco_ds_dir.join("images/val")).unwrap();
-    std::fs::create_dir_all(coco_ds_dir.join("labels/val")).unwrap();
     let mut yaml = String::from("val: images/val\nnames:\n");
     for (idx, name) in COCO_CLASSES.iter().enumerate() {
         yaml.push_str(&format!("  {idx}: {name}\n"));
     }
-    std::fs::write(coco_ds_dir.join("data.yaml"), yaml).unwrap();
+    write_files(
+        &coco_ds_dir,
+        &[
+            ("data.yaml", yaml.as_str()),
+            ("labels/val/v0.txt", "0 0.5 0.5 0.3 0.3\n"),
+            ("labels/val/v1.txt", "0 0.5 0.5 0.3 0.3\n"),
+        ],
+    );
+    std::fs::create_dir_all(coco_ds_dir.join("images/val")).unwrap();
     for i in 0..2 {
         std::fs::write(coco_ds_dir.join(format!("images/val/v{i}.png")), png_bytes(10 + i, 64, 64)).unwrap();
-        std::fs::write(coco_ds_dir.join(format!("labels/val/v{i}.txt")), "0 0.5 0.5 0.3 0.3\n").unwrap();
     }
     let coco_ds: Dataset =
         c.post("/api/datasets", json!({ "path": coco_ds_dir, "name": "coco80_val", "format": "yolo" })).await;
@@ -520,16 +517,14 @@ async fn real_store_presets_coco_tier_native_parity_and_profile() {
     for (model, profile, score, iou) in
         [(&coco_fit_id, "coco_o2m", "dfl-rank", 0.78), (&coco_unmarked_id, "custom_o2m", "none", 0.70)]
     {
-        let report: ValReport = c.post("/api/val", val(model, json!({}))).await;
-        let eff = report.effective.unwrap();
+        let eff = c.val_report(val(model, json!({}))).await.effective.unwrap();
         assert_eq!(
             (eff.preset, eff.checkpoint_profile.as_str(), eff.fusion.as_str(), eff.score.as_str(), eff.iou),
             (Some(InferencePreset::Balanced), profile, "sebf", score, iou),
             "default validation for {model}"
         );
     }
-    let matrix = val(&coco_unmarked_id, json!({ "nms_kind": "matrix_linear" }));
-    let mat_val: ValReport = c.post("/api/val", matrix).await;
+    let mat_val = c.val_report(val(&coco_unmarked_id, json!({ "nms_kind": "matrix_linear" }))).await;
     assert_eq!(mat_val.effective.as_ref().unwrap().nms_kind, "matrix_linear");
 
     store.shutdown();

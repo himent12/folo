@@ -9,11 +9,11 @@ use folo_server::api::*;
 use folo_test_support::TestDir;
 use serde_json::{Value, json};
 
-use crate::common::{dir_names, dir_names_opt, hdr, req_h};
+use crate::common::{dir_names, dir_names_opt, hdr, req_h, write_files};
 use crate::{Step, fixture, png};
 
-fn failed_codes(r: &LabelReviewResult) -> Vec<(&str, &str)> {
-    r.failed.iter().map(|x| (x.id.as_str(), x.code.as_str())).collect()
+crate::test_fns! {
+    fn failed_codes(r: &LabelReviewResult) -> Vec<(&str, &str)> => r.failed.iter().map(|x| (x.id.as_str(), x.code.as_str())).collect();
 }
 
 #[tokio::test]
@@ -24,7 +24,7 @@ async fn conditional_job_edits_compare_only_supplied_fields_and_commit_together(
     let opened = f.job_with_images(0).await;
     let uri = format!("/api/label/jobs/{}", opened.id);
     // An older, unconditional client appends a class before the other client's event arrives.
-    let appended: LabelJob = f.app.put(&uri, json!({"classes": ["car", "person", "bus"]})).await;
+    let appended = f.put_job(&opened.id, json!({"classes": ["car", "person", "bus"]})).await;
     f.app
         .err_put(
             &uri,
@@ -40,25 +40,33 @@ async fn conditional_job_edits_compare_only_supplied_fields_and_commit_together(
     assert_eq!((&after.name, &after.classes), (&opened.name, &appended.classes));
 
     // The same snapshot can still update instructions without overwriting the new classes.
-    let revised: LabelJob = f.app.put(&uri, json!({
+    let revised = f.put_job(&opened.id, json!({
         "instructions": "Only parked cars.\nSkip reflections.", "expect": {"instructions": opened.instructions}
     })).await;
-    assert_eq!(revised.classes, appended.classes);
-    assert_eq!(revised.instructions, "Only parked cars.\nSkip reflections.");
+    assert_eq!(
+        (&revised.classes, revised.instructions.as_str()),
+        (&appended.classes, "Only parked cars.\nSkip reflections.")
+    );
     f.app
-        .err_put(
+        .err_puts(
             &uri,
-            json!({"instructions": "", "expect": {"instructions": opened.instructions}}),
-            409,
-            "label_job_changed",
+            &[
+                (
+                    json!({"instructions": "", "expect": {"instructions": opened.instructions}}),
+                    409,
+                    "label_job_changed",
+                    "",
+                ),
+                (json!({"name": "other", "expect": {"name": "old"}}), 409, "label_job_changed", ""),
+                (json!({"name": "other", "expect": {"nam": opened.name}}), 422, "invalid_body", ""),
+            ],
         )
         .await;
-    f.app.err_put(&uri, json!({"name": "other", "expect": {"name": "old"}}), 409, "label_job_changed").await;
-    f.app.err_put(&uri, json!({"name": "other", "expect": {"nam": opened.name}}), 422, "invalid_body").await;
-    let renamed: LabelJob = f.app.put(&uri, json!({"name": "road", "expect": {"name": opened.name}})).await;
-    assert_eq!(renamed.name, "road");
-    assert_eq!(renamed.instructions, revised.instructions);
-    assert_eq!(renamed.classes, appended.classes);
+    let renamed = f.put_job(&opened.id, json!({"name": "road", "expect": {"name": opened.name}})).await;
+    assert_eq!(
+        (renamed.name.as_str(), &renamed.instructions, &renamed.classes),
+        ("road", &revised.instructions, &appended.classes)
+    );
 }
 
 #[tokio::test]
@@ -114,7 +122,7 @@ async fn upload_label_review_and_make_a_dataset() {
             ],
         )
         .await;
-    assert!(f.app.get::<LabelJobList>("/api/label/jobs").await.jobs.is_empty());
+    assert!(f.jobs().await.is_empty());
 
     let job = f.job_with_images(0).await;
     assert!(job.id.starts_with("lb_"));
@@ -236,21 +244,28 @@ async fn upload_label_review_and_make_a_dataset() {
     let empty = f.put_img(&job.id, &page.images[2].id, json!({ "boxes": [] })).await;
     assert_eq!((empty.status, empty.boxes.len()), (LabelImageStatus::Labeled, 0));
     let last = &page.images[5];
-    f.app.del(&format!("{uri}/images/{}", last.id)).await;
+    f.del_img(&job.id, &last.id).await;
     assert!(!home.join("label").join(&job.id).join("images").join(&last.file).exists());
     f.app.err_del(&format!("{uri}/images/{}", last.id), 404, "image_not_found").await;
 
-    f.app.err_put(&uri, json!({ "classes": ["car"] }), 400, "invalid_body").await;
-    f.app.err_put(&uri, json!({ "classes": ["Person", "car"] }), 400, "invalid_body").await;
-    let renamed: LabelJob =
-        f.app.put(&uri, json!({ "name": "Street 2", "classes": ["car", "pedestrian", "bus"] })).await;
+    f.app
+        .err_puts(
+            &uri,
+            &[
+                (json!({ "classes": ["car"] }), 400, "invalid_body", ""),
+                (json!({ "classes": ["Person", "car"] }), 400, "invalid_body", ""),
+            ],
+        )
+        .await;
+    let renamed =
+        f.put_job(&job.id, json!({ "name": "Street 2", "classes": ["car", "pedestrian", "bus"] })).await;
     assert_eq!(
         (renamed.name.as_str(), renamed.classes.len(), renamed.instructions.as_str()),
         ("Street 2", 3, "Only parked cars.")
     );
 
     f.app.err_post(&format!("{uri}/dataset"), json!({ "val_fraction": 0.9 }), 400, "invalid_body").await;
-    let ds: Dataset = f.app.created(&format!("{uri}/dataset"), json!({})).await;
+    let ds = f.mk_dataset(&job.id, json!({})).await;
     assert_eq!(
         (ds.name.as_str(), ds.format, ds.splits),
         ("Street 2", DatasetFormat::Yolo, Splits { train: 4, val: 1, test: 0 })
@@ -271,8 +286,7 @@ async fn upload_label_review_and_make_a_dataset() {
     );
     let after = f.job(&job.id).await;
     assert_eq!(after.dataset_id.as_deref(), Some(ds.id.as_str()));
-    let ds2: Dataset =
-        f.app.created(&format!("{uri}/dataset"), json!({ "name": "Street 2", "seed": 3 })).await;
+    let ds2 = f.mk_dataset(&job.id, json!({ "name": "Street 2", "seed": 3 })).await;
     assert_eq!(Path::new(&ds2.path), home.join("datasets/street-2-2"));
 
     let logs = f.logs(&job.id).await;
@@ -286,16 +300,16 @@ async fn upload_label_review_and_make_a_dataset() {
     drop(f);
 
     let f = fixture(&home, vec![]);
-    let jobs: LabelJobList = f.app.get("/api/label/jobs").await;
-    assert_eq!(jobs.jobs.len(), 1);
-    let kept = &jobs.jobs[0];
+    let jobs = f.jobs().await;
+    assert_eq!(jobs.len(), 1);
+    let kept = &jobs[0];
     assert_eq!((kept.name.as_str(), &kept.classes, kept.counts), ("Street 2", &after.classes, after.counts));
     assert_eq!(kept.dataset_id.as_deref(), Some(ds2.id.as_str()));
     assert_eq!((kept.run.as_ref().unwrap().outcome, kept.usage.calls), (Some(LabelOutcome::Completed), 3));
     assert_eq!(f.images(&job.id, "").await.total, 5);
     assert_eq!(f.app.get::<RunLogs>(&format!("{uri}/logs?limit=2")).await.lines.len(), 2);
 
-    f.app.del(&uri).await;
+    f.del_job(&job.id).await;
     assert!(!home.join("label").join(&job.id).exists() && !home.join("cache/thumbs").join(&job.id).exists());
     f.app.err_get(&uri, 404, "label_job_not_found").await;
     assert!(Path::new(&ds.path).join("data.yaml").is_file());
@@ -317,8 +331,7 @@ async fn folder_images_are_read_in_place() {
     }
     let f = fixture(&t.join("home"), vec![]);
 
-    let job: LabelJob =
-        f.app.post("/api/label/jobs", json!({ "name": "photos", "classes": ["cat"], "path": photos })).await;
+    let job = f.new_job(json!({ "name": "photos", "classes": ["cat"], "path": photos })).await;
     assert_eq!(job.counts.images, 3);
     let page = f.images(&job.id, "").await;
     let files: Vec<&str> = page.images.iter().map(|i| i.file.as_str()).collect();
@@ -331,24 +344,22 @@ async fn folder_images_are_read_in_place() {
 
     std::fs::write(photos.join("c.png"), png(4, 80, 60)).unwrap();
     let uri = format!("/api/label/jobs/{}/images", job.id);
-    let again: LabelImagesAdded = f.app.post(&uri, json!({ "path": photos })).await;
+    let again = f.add_path(&job.id, json!({ "path": photos })).await;
     assert_eq!(again.added.iter().map(|i| i.file.as_str()).collect::<Vec<_>>(), ["c.png"]);
     assert_eq!(again.skipped.iter().filter(|s| s.reason == "the job already has this file").count(), 3);
     assert_eq!(again.skipped.iter().filter(|s| s.reason == "not a readable image").count(), 1);
     f.app.err_post(&uri, json!({ "path": t.join("nope") }), 404, "path_not_found").await;
 
     let quoted = format!(" \"{}\" ", photos.to_string_lossy());
-    let again: LabelImagesAdded = f.app.post(&uri, json!({ "path": quoted })).await;
+    let again = f.add_path(&job.id, json!({ "path": quoted })).await;
     assert!(again.added.is_empty());
     assert_eq!(again.skipped.iter().filter(|s| s.reason == "the job already has this file").count(), 4);
 
-    std::fs::create_dir_all(t.join("notes/sub")).unwrap();
-    std::fs::write(t.join("notes/a.md"), "x").unwrap();
-    std::fs::write(t.join("notes/sub/b.TIF"), "x").unwrap();
-    let none: LabelImagesAdded = f.app.post(&uri, json!({ "path": t.join("notes") })).await;
+    write_files(&t, &[("notes/a.md", "x"), ("notes/sub/b.TIF", "x")]);
+    let none = f.add_path(&job.id, json!({ "path": t.join("notes") })).await;
     let want = "no JPEG, PNG, BMP or WebP images in this folder or its subfolders (it has .md, .tif files)";
     assert!(none.added.is_empty() && none.skipped.len() == 1 && none.skipped[0].reason == want);
-    let file: LabelImagesAdded = f.app.post(&uri, json!({ "path": t.join("notes/a.md") })).await;
+    let file = f.add_path(&job.id, json!({ "path": t.join("notes/a.md") })).await;
     assert_eq!(
         (file.skipped[0].file.as_str(), file.skipped[0].reason.as_str()),
         ("a.md", "not a JPEG, PNG, BMP or WebP file")
@@ -367,14 +378,14 @@ async fn folder_images_are_read_in_place() {
             && dir_names_opt(&t.join("home/datasets")).is_empty()
     );
     std::fs::rename(&away, &gone).unwrap();
-    let ds: Dataset = f.app.created(&dataset, json!({ "val_fraction": 0 })).await;
+    let ds = f.mk_dataset(&job.id, json!({ "val_fraction": 0 })).await;
     assert_eq!(ds.splits, Splits { train: 4, val: 0, test: 0 });
     assert!(
         Path::new(&ds.path).join("images/train/a-2.png").is_file()
             && Path::new(&ds.path).join("labels/train/a-2.txt").is_file()
     );
-    f.app.del(&format!("/api/label/jobs/{}/images/{}", job.id, page.images[0].id)).await;
-    f.app.del(&format!("/api/label/jobs/{}", job.id)).await;
+    f.del_img(&job.id, &page.images[0].id).await;
+    f.del_job(&job.id).await;
     assert!(photos.join("a.png").is_file() && gone.is_file());
 }
 
@@ -391,8 +402,7 @@ async fn export_rejects_changed_and_corrupt_source_images() {
     std::fs::write(&img_path, &orig).unwrap();
 
     let f = fixture(&t.join("home"), vec![]);
-    let job: LabelJob =
-        f.app.post("/api/label/jobs", json!({ "name": "shapes", "classes": ["box"], "path": photos })).await;
+    let job = f.new_job(json!({ "name": "shapes", "classes": ["box"], "path": photos })).await;
     let img_id = f.images(&job.id, "").await.images[0].id.clone();
     f.put_img(
         &job.id,
@@ -420,14 +430,11 @@ async fn export_rejects_changed_and_corrupt_source_images() {
     }
 
     std::fs::write(&img_path, &orig).unwrap();
-    let ds: Dataset = f.app.created(&export_uri, json!({})).await;
+    let ds = f.mk_dataset(&job.id, json!({})).await;
     assert_eq!(ds.splits, Splits { train: 1, val: 0, test: 0 });
     assert_eq!(f.job(&job.id).await.dataset_id.as_deref(), Some(ds.id.as_str()));
 
-    let job2: LabelJob = f
-        .app
-        .post("/api/label/jobs", json!({ "name": "shapes-agent", "classes": ["box"], "path": photos }))
-        .await;
+    let job2 = f.new_job(json!({ "name": "shapes-agent", "classes": ["box"], "path": photos })).await;
     std::fs::write(&img_path, &other).unwrap();
     let finished = f.claude(&job2.id).await;
     assert_eq!((finished.counts.labeled, finished.counts.failed), (0, 1));

@@ -69,8 +69,7 @@ async fn external_entries_are_checked_and_scored() {
     let n_boxes: usize = images.iter().map(|i| i.boxes.len()).sum();
     assert!(n_boxes >= 3);
 
-    let p: BenchEntry =
-        c.post(&entries, external("perfect", true, f.small_plan_truth(&b.id, 1.0, 1.0).await)).await;
+    let p = f.post_entry(&b.id, external("perfect", true, f.small_plan_truth(&b.id, 1.0, 1.0).await)).await;
     assert_eq!(
         (p.status, p.contestant, p.conditions, p.scored),
         (BenchEntryStatus::Done, BenchContestant::External, true, true)
@@ -131,17 +130,16 @@ async fn external_entries_are_checked_and_scored() {
     assert_eq!(ord.images.iter().map(|i| i.image.id.as_str()).collect::<Vec<_>>(), ["2", "3"]);
     c.err_get(&format!("{}/images?sort=best", e_uri(&b.id, &m.id)), 400, "invalid_query").await;
 
-    let board: BenchEntryList = c.get(&entries).await;
     assert_eq!(
-        board.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+        f.entries(&b.id).await.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
         ["perfect", "missing", "shifted"]
     );
     let uri = b_uri(&b.id);
-    let bb: Bench = c.get(&uri).await;
+    let bb = f.bench_get(&b.id).await;
     let best = bb.best.unwrap();
     assert_eq!((bb.entries, best.entry_id, best.partial, bb.active), (3, p.id.clone(), false, false));
     c.err_put(&uri, json!({ "plan": { "conditions": [] } }), 409, "bench_frozen").await;
-    let _: Bench = c.put(&uri, json!({ "name": "still mine" })).await;
+    f.bench_put(&b.id, json!({ "name": "still mine" })).await;
 
     let clean = truth_predictions(&images, None, 1.0);
     let mut extra = clean.clone();
@@ -269,16 +267,15 @@ async fn open_external_entries_parts_expiry_and_stop_race() {
     assert_eq!(f.ended(&b.id, &ag.id).await.status, BenchEntryStatus::Stopped);
     c.err_post(&format!("{}/finish", e_uri(&b.id, "be_none")), json!({}), 404, "bench_entry_not_found").await;
 
-    let s: BenchEntry = c.post(&entries, open_entry("stopped", all[..4].to_vec())).await;
+    let s = f.post_entry(&b.id, open_entry("stopped", all[..4].to_vec())).await;
     let (suri, buri) = (e_uri(&b.id, &s.id), b_uri(&b.id));
-    assert!(c.get::<Bench>(&buri).await.active);
-    c.err_del(&suri, 409, "bench_entry_active").await;
-    c.err_del(&buri, 409, "bench_active").await;
+    assert!(f.bench_get(&b.id).await.active);
+    c.err_dels(&[(&suri, 409, "bench_entry_active"), (&buri, 409, "bench_active")]).await;
     let st = f.stop_entry(&b.id, &s.id).await;
     assert_eq!((st.status, st.score), (BenchEntryStatus::Stopped, None));
     c.err_post(&format!("{suri}/predictions"), parts(&all[4..5]), 409, "bench_entry_not_open").await;
     c.err_post(&format!("{suri}/stop"), json!({}), 409, "bench_entry_not_active").await;
-    assert!(!c.get::<Bench>(&buri).await.active);
+    assert!(!f.bench_get(&b.id).await.active);
     c.del(&suri).await;
 
     let w: BenchEntry = c.post(&entries, open_entry("unwritable", all.clone())).await;
@@ -367,7 +364,7 @@ async fn open_external_entries_parts_expiry_and_stop_race() {
 #[tokio::test(flavor = "multi_thread")]
 async fn self_improvement_loops_and_threshold_chaining() {
     let plan = json!({ "conditions": [{ "condition": "haze", "severities": [2] }] });
-    let (t, f, ds, b, entries) = setup("bench-loop", 20, plan.clone()).await;
+    let (t, f, ds, b, _entries) = setup("bench-loop", 20, plan.clone()).await;
     let (home, c) = (t.join("home"), &f.c);
     let teacher = f.model(&home, "teacher", &["circle", "square"], 7, false).await;
     let loops = format!("{}/loops", b_uri(&b.id));
@@ -391,9 +388,9 @@ async fn self_improvement_loops_and_threshold_chaining() {
         (json!({ "teacher": teacher, "pool": psrc, "min_confidence": 0.001, "student": { "weights": "m_none", "device": "cpu" } }), 404, "model_not_found", ""),
         (json!({ "teacher": teacher, "pool": psrc, "min_confidence": 0.001, "student": { "batch": 0, "device": "cpu" } }), 400, "invalid_config", ""),
     ]).await;
-    assert!(c.get::<BenchLoopList>(&loops).await.loops.is_empty());
+    assert!(f.loops(&b.id).await.is_empty());
 
-    let started: BenchLoop = c.post(&loops, json!({ "teacher": teacher, "pool": psrc, "min_confidence": 0.001, "student": student, "name": "selfie" })).await;
+    let started = f.post_loop(&b.id, json!({ "teacher": teacher, "pool": psrc, "min_confidence": 0.001, "student": student, "name": "selfie" })).await;
     assert!(started.id.starts_with("bl_") && started.status == BenchLoopStatus::Running);
     assert_eq!(
         (started.config.generations, started.config.student.arch.as_deref(), started.config.student.epochs),
@@ -442,10 +439,9 @@ async fn self_improvement_loops_and_threshold_chaining() {
             .unwrap()
             .starts_with("# made by a FOLO self-improvement loop")
     );
-    assert_eq!(c.get::<BenchEntryList>(&entries).await.entries.len(), 2);
+    assert_eq!(f.entries(&b.id).await.len(), 2);
 
-    let g_id =
-        c.post::<BenchLoop>(&loops, json!({ "teacher": teacher, "pool": psrc, "student": student })).await.id;
+    let g_id = f.post_loop(&b.id, json!({ "teacher": teacher, "pool": psrc, "student": student })).await.id;
     let guess = f.loop_ended(&b.id, &g_id).await;
     assert_eq!(
         (guess.status, guess.generations.len(), &guess.generations[1].labels),
@@ -461,7 +457,7 @@ async fn self_improvement_loops_and_threshold_chaining() {
     assert!(guess.hint.as_deref().unwrap().contains("min_confidence"));
 
     let s_body = json!({ "teacher": teacher, "pool": psrc, "min_confidence": 1.0, "student": student });
-    let s_id = c.post::<BenchLoop>(&loops, s_body).await.id;
+    let s_id = f.post_loop(&b.id, s_body).await.id;
     let silent = f.loop_ended(&b.id, &s_id).await;
     assert!(
         silent.status == BenchLoopStatus::Failed
@@ -470,9 +466,15 @@ async fn self_improvement_loops_and_threshold_chaining() {
     assert!(silent.hint.is_some() && silent.generations[1].run_id.is_none());
 
     f.store.hold_runs_after_epochs(true);
-    let second: BenchLoop = c.post(&loops, json!({ "teacher": teacher, "pool": psrc, "min_confidence": 0.001, "student": { "epochs": 3, "imgsz": 64, "batch": 4, "device": "cpu" } })).await;
+    let second_body = json!({
+        "teacher": teacher,
+        "pool": psrc,
+        "min_confidence": 0.001,
+        "student": { "epochs": 3, "imgsz": 64, "batch": 4, "device": "cpu" }
+    });
+    let second = f.post_loop(&b.id, second_body).await;
     let run_id = wait_async("gen 1 run_id", TIMEOUT, || async {
-        let l: BenchLoop = c.get(&l_uri(&b.id, &second.id)).await;
+        let l = f.loop_get(&b.id, &second.id).await;
         assert!(l.status.is_active(), "{l:?}");
         l.generations
             .get(1)
@@ -480,12 +482,12 @@ async fn self_improvement_loops_and_threshold_chaining() {
             .inspect(|_| assert_eq!(l.generations[0].entry_id, g0.entry_id))
     })
     .await;
-    c.err_del(&l_uri(&b.id, &second.id), 409, "bench_loop_active").await;
-    c.err_del(&e_uri(&b.id, g0.entry_id.as_deref().unwrap()), 409, "bench_entry_in_loop").await;
-    assert_eq!(
-        c.post::<BenchLoop>(&format!("{}/stop", l_uri(&b.id, &second.id)), json!({})).await.status,
-        BenchLoopStatus::Stopping
-    );
+    c.err_dels(&[
+        (&l_uri(&b.id, &second.id), 409, "bench_loop_active"),
+        (&e_uri(&b.id, g0.entry_id.as_deref().unwrap()), 409, "bench_entry_in_loop"),
+    ])
+    .await;
+    assert_eq!(f.stop_loop(&b.id, &second.id).await.status, BenchLoopStatus::Stopping);
     f.store.hold_runs_after_epochs(false);
     let stopped = f.loop_ended(&b.id, &second.id).await;
     assert_eq!(
@@ -494,27 +496,27 @@ async fn self_improvement_loops_and_threshold_chaining() {
     );
     c.err_post(&format!("{}/stop", l_uri(&b.id, &second.id)), json!({}), 409, "bench_loop_not_active").await;
     assert_eq!(
-        c.get::<BenchLoopList>(&loops).await.loops.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(),
+        f.loops(&b.id).await.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(),
         [&*second.id, &*silent.id, &*guess.id, &*started.id]
     );
     c.del(&l_uri(&b.id, &second.id)).await;
     c.err_get(&l_uri(&b.id, &second.id), 404, "bench_loop_not_found").await;
 
     // Multi-generation teacher threshold chaining.
-    let (t2, f2, ds2, b2, entries2) = setup("bench-loop-chain", 20, plan).await;
+    let (t2, f2, ds2, b2, _) = setup("bench-loop-chain", 20, plan).await;
     let home2 = t2.join("home");
     let teacher2 = f2.model(&home2, "teacher", &["circle", "square"], 3, true).await;
-    let e2: BenchEntry = f2.c.post(&entries2, model_req(&teacher2)).await;
+    let e2 = f2.post_entry(&b2.id, model_req(&teacher2)).await;
     assert_eq!(f2.ended(&b2.id, &e2.id).await.status, BenchEntryStatus::Done);
     drop(f2);
     patch_json(&home2.join("bench").join(&b2.id).join("entries").join(format!("{}.json", e2.id)), |v| {
         v["result"]["self_labeling"]["threshold"] = json!(0.37);
     });
     let f2 = Fixture::new(&home2);
-    let (loops2, psrc2) = (format!("{}/loops", b_uri(&b2.id)), ds_src(&ds2.id, Some("train")));
-    let id =
-        f2.c.post::<BenchLoop>(
-            &loops2,
+    let psrc2 = ds_src(&ds2.id, Some("train"));
+    let id = f2
+        .post_loop(
+            &b2.id,
             json!({ "teacher": teacher2, "pool": psrc2, "generations": 2, "student": student }),
         )
         .await
@@ -531,7 +533,7 @@ async fn self_improvement_loops_and_threshold_chaining() {
     );
     assert!(own.error.as_deref().unwrap().starts_with(&format!("'{sname}' never reaches 90% precision")));
 
-    let id2 = f2.c.post::<BenchLoop>(&loops2, json!({ "teacher": teacher2, "pool": psrc2, "generations": 2, "min_confidence": 0.2, "student": student })).await.id;
+    let id2 = f2.post_loop(&b2.id, json!({ "teacher": teacher2, "pool": psrc2, "generations": 2, "min_confidence": 0.2, "student": student })).await.id;
     let told = f2.loop_ended(&b2.id, &id2).await;
     assert_eq!(told.generations[1].labels.as_ref().map(|l| l.threshold), Some(0.2));
     match told.status {

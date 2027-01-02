@@ -126,29 +126,26 @@ impl TlsConfig {
 }
 
 fn read_error(e: std::io::Error, label: &str, is_cert: bool) -> TlsError {
-    let what = if is_cert { "certificate" } else { "private key" };
-    match (e.kind() == ErrorKind::NotFound, is_cert) {
-        (true, true) => TlsError::new(
+    let (what, missing) =
+        (if is_cert { "certificate" } else { "private key" }, e.kind() == ErrorKind::NotFound);
+    let msg = if missing {
+        format!("TLS {what} file '{label}' does not exist")
+    } else {
+        format!("could not read TLS {what} file '{label}': {e}")
+    };
+    let (kind, hint) = match (missing, is_cert) {
+        (true, true) => (
             TlsErrorKind::CertNotFound,
-            format!("TLS {what} file '{label}' does not exist"),
             "pass an existing PEM certificate chain file to --tls-cert (or FOLO_TLS_CERT)",
         ),
-        (true, false) => TlsError::new(
+        (true, false) => (
             TlsErrorKind::KeyNotFound,
-            format!("TLS {what} file '{label}' does not exist"),
             "pass an existing PEM private key file to --tls-key (or FOLO_TLS_KEY)",
         ),
-        (false, true) => TlsError::new(
-            TlsErrorKind::CertRead,
-            format!("could not read TLS {what} file '{label}': {e}"),
-            "check that --tls-cert points to a readable PEM file",
-        ),
-        (false, false) => TlsError::new(
-            TlsErrorKind::KeyRead,
-            format!("could not read TLS {what} file '{label}': {e}"),
-            "check that --tls-key points to a readable PEM file",
-        ),
-    }
+        (false, true) => (TlsErrorKind::CertRead, "check that --tls-cert points to a readable PEM file"),
+        (false, false) => (TlsErrorKind::KeyRead, "check that --tls-key points to a readable PEM file"),
+    };
+    TlsError::new(kind, msg, hint)
 }
 
 fn describe_pem_error(e: &rustls_pki_types::pem::Error) -> &'static str {
@@ -165,11 +162,11 @@ fn describe_pem_error(e: &rustls_pki_types::pem::Error) -> &'static str {
 }
 
 fn parse_certs(pem: &[u8], label: &str) -> Result<Vec<CertificateDer<'static>>, TlsError> {
+    let cert_err = |msg, hint| TlsError::new(TlsErrorKind::InvalidCert, msg, hint);
     let certs: Vec<_> = CertificateDer::pem_slice_iter(pem)
         .map(|item| {
             item.map_err(|e| {
-                TlsError::new(
-                    TlsErrorKind::InvalidCert,
+                cert_err(
                     format!("invalid PEM certificate in '{label}': {}", describe_pem_error(&e)),
                     "provide a valid PEM-encoded X.509 certificate chain (-----BEGIN CERTIFICATE-----) to --tls-cert",
                 )
@@ -177,8 +174,7 @@ fn parse_certs(pem: &[u8], label: &str) -> Result<Vec<CertificateDer<'static>>, 
         })
         .collect::<Result<_, _>>()?;
     if certs.is_empty() {
-        return Err(TlsError::new(
-            TlsErrorKind::InvalidCert,
+        return Err(cert_err(
             format!("no PEM certificates found in '{label}'"),
             "provide a PEM-encoded X.509 certificate chain (-----BEGIN CERTIFICATE-----) to --tls-cert",
         ));
@@ -186,8 +182,7 @@ fn parse_certs(pem: &[u8], label: &str) -> Result<Vec<CertificateDer<'static>>, 
     let mut store = rustls::RootCertStore::empty();
     for (idx, cert) in certs.iter().enumerate() {
         store.add(cert.clone()).map_err(|e| {
-            TlsError::new(
-                TlsErrorKind::InvalidCert,
+            cert_err(
                 format!("certificate #{} in '{label}' is not valid X.509 DER: {e}", idx + 1),
                 "provide a valid PEM-encoded X.509 certificate chain to --tls-cert",
             )
@@ -197,11 +192,11 @@ fn parse_certs(pem: &[u8], label: &str) -> Result<Vec<CertificateDer<'static>>, 
 }
 
 fn parse_key(pem: &[u8], label: &str) -> Result<PrivateKeyDer<'static>, TlsError> {
+    let key_err = |msg, hint| TlsError::new(TlsErrorKind::InvalidKey, msg, hint);
     let mut keys: Vec<_> = PrivateKeyDer::pem_slice_iter(pem)
         .map(|item| {
             item.map_err(|e| {
-                TlsError::new(
-                    TlsErrorKind::InvalidKey,
+                key_err(
                     format!("invalid PEM private key in '{label}': {}", describe_pem_error(&e)),
                     "provide a valid unencrypted PKCS#8, PKCS#1, or SEC1 PEM private key to --tls-key",
                 )
@@ -209,14 +204,12 @@ fn parse_key(pem: &[u8], label: &str) -> Result<PrivateKeyDer<'static>, TlsError
         })
         .collect::<Result<_, _>>()?;
     match keys.len() {
-        0 => Err(TlsError::new(
-            TlsErrorKind::InvalidKey,
+        0 => Err(key_err(
             format!("no PEM private key found in '{label}'"),
             "provide an unencrypted PEM private key (PRIVATE KEY, RSA PRIVATE KEY, or EC PRIVATE KEY) to --tls-key",
         )),
         1 => Ok(keys.pop().expect("len == 1")),
-        n => Err(TlsError::new(
-            TlsErrorKind::InvalidKey,
+        n => Err(key_err(
             format!("expected a single PEM private key in '{label}', found {n}"),
             "keep only one private key in the file passed to --tls-key",
         )),
@@ -224,23 +217,24 @@ fn parse_key(pem: &[u8], label: &str) -> Result<PrivateKeyDer<'static>, TlsError
 }
 
 fn map_rustls_error(e: rustls::Error, cert_label: &str, key_label: &str) -> TlsError {
-    match e {
-        rustls::Error::InconsistentKeys(_) => TlsError::new(
+    let (kind, msg, hint) = match e {
+        rustls::Error::InconsistentKeys(_) => (
             TlsErrorKind::CertKeyMismatch,
             format!("TLS certificate '{cert_label}' and private key '{key_label}' do not match"),
             "verify that --tls-cert and --tls-key come from the same key pair",
         ),
-        rustls::Error::InvalidCertificate(err) => TlsError::new(
+        rustls::Error::InvalidCertificate(err) => (
             TlsErrorKind::InvalidCert,
             format!("TLS certificate '{cert_label}' is invalid: {err}"),
             "provide a valid X.509 certificate chain in PEM format to --tls-cert",
         ),
-        other => TlsError::new(
+        other => (
             TlsErrorKind::InvalidKey,
             format!("could not use TLS certificate '{cert_label}' with private key '{key_label}': {other}"),
             "verify that --tls-cert is a valid X.509 certificate and --tls-key is a supported unencrypted RSA, ECDSA, or Ed25519 key",
         ),
-    }
+    };
+    TlsError::new(kind, msg, hint)
 }
 
 async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {

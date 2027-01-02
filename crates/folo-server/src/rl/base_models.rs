@@ -126,6 +126,18 @@ pub struct ResolvedBaseModel {
 }
 
 impl ResolvedBaseModel {
+    fn plain(model: RlBaseModel, path: PathBuf) -> Self {
+        Self {
+            model,
+            path,
+            vae_path: None,
+            parent_omni_path: None,
+            source_policy_id: None,
+            sample_dataset_id: None,
+            sample_world_dataset_id: None,
+        }
+    }
+
     /// Check both when enqueuing and when resuming, since files can disappear while queued.
     pub(super) fn checked_parent_omni(&self) -> Result<&Path> {
         let Some(pp) = self.parent_omni_path.as_deref() else {
@@ -214,24 +226,23 @@ impl RlBaseModels {
     /// Inspects a local `.folo` weights file (`detect`, `world`, `omni`, or `omni-rl`), persists its
     /// registration in `<data_dir>/rl/base_models.json`, and returns the [`RlBaseModel`].
     pub fn register(&self, req: RegisterRlBaseModel) -> Result<RlBaseModel> {
-        let path_str = requested_path(&req.path)?;
-        let src = PathBuf::from(&path_str);
-        check_guard(&src)?;
-        let _ = open_regular_file(&src)?;
-
+        let open_checked = |raw: &str| -> Result<PathBuf> {
+            let p = PathBuf::from(requested_path(raw)?);
+            check_guard(&p)?;
+            let _ = open_regular_file(&p)?;
+            Ok(p)
+        };
+        let src = open_checked(&req.path)?;
         let display_name = resolve_display_name(req.name.as_deref(), &src, "model")?;
 
-        let vae_path = match trimmed(req.vae_path.as_deref()) {
-            Some(vp) => {
-                let vp_buf = PathBuf::from(requested_path(vp)?);
-                check_guard(&vp_buf)?;
-                let _ = open_regular_file(&vp_buf)?;
+        let vae_path = trimmed(req.vae_path.as_deref())
+            .map(|vp| -> Result<String> {
+                let vp_buf = open_checked(vp)?;
                 inspect_world_vae_meta(&vp_buf)
                     .map_err(|e| invalid_weights_err(format!("invalid vae_path weights: {e}")))?;
-                Some(folo_api::json::path(&vp_buf))
-            }
-            None => None,
-        };
+                Ok(folo_api::json::path(&vp_buf))
+            })
+            .transpose()?;
 
         let file = FoloFile::open(&src)
             .map_err(|e| invalid_weights_err(format!("not a readable .folo weights file: {e}")))?;
@@ -386,30 +397,22 @@ impl RlBaseModels {
             let path =
                 reg.model.path.as_deref().map(PathBuf::from).ok_or_else(|| err_base_model_not_found(id))?;
             return Ok(ResolvedBaseModel {
-                model: reg.descriptor(),
-                path,
                 vae_path: reg.vae_path.as_deref().map(PathBuf::from),
                 parent_omni_path: reg.parent_omni_path.as_deref().map(PathBuf::from),
-                source_policy_id: None,
-                sample_dataset_id: None,
-                sample_world_dataset_id: None,
+                ..ResolvedBaseModel::plain(reg.descriptor(), path)
             });
         }
-
         if let Some(pol_id) = id.strip_prefix("omni-rl:")
             && let Some(rec) = policies.find_record(pol_id)
         {
+            let path = PathBuf::from(&rec.weights_path);
             return Ok(ResolvedBaseModel {
-                path: PathBuf::from(&rec.weights_path),
                 vae_path: rec.vae_path.as_deref().map(PathBuf::from),
                 parent_omni_path: rec.parent_omni_path.as_deref().map(PathBuf::from),
                 source_policy_id: Some(rec.policy.id.clone()),
-                model: policy_descriptor(id.to_string(), rec),
-                sample_dataset_id: None,
-                sample_world_dataset_id: None,
+                ..ResolvedBaseModel::plain(policy_descriptor(id.to_string(), rec), path)
             });
         }
-
         if let Some(mid) = id.strip_prefix("detect:")
             && let Ok((m, arch)) = store.get_model_with_arch(mid)
             && let Some(ref p) = m.path
@@ -423,17 +426,12 @@ impl RlBaseModels {
                 .or_else(|| {
                     store.list_datasets().ok()?.into_iter().find(|ds| ds.classes == m.classes).map(|ds| ds.id)
                 });
+            let path = PathBuf::from(p);
             return Ok(ResolvedBaseModel {
-                path: PathBuf::from(p),
-                model: detector_descriptor(id.to_string(), m, arch),
-                vae_path: None,
-                parent_omni_path: None,
-                source_policy_id: None,
                 sample_dataset_id,
-                sample_world_dataset_id: None,
+                ..ResolvedBaseModel::plain(detector_descriptor(id.to_string(), m, arch), path)
             });
         }
-
         if let Some(wid) = id.strip_prefix("world:")
             && let Ok(worlds) = store.worlds()
             && let Ok(mut m) = worlds.get_model(wid)
@@ -441,17 +439,12 @@ impl RlBaseModels {
             && m.context_frames > 0
             && let Some(ref p) = m.path
         {
+            let path = PathBuf::from(p);
             return Ok(ResolvedBaseModel {
-                path: PathBuf::from(p),
                 sample_world_dataset_id: m.dataset_id.take(),
-                model: world_descriptor(id.to_string(), m),
-                vae_path: None,
-                parent_omni_path: None,
-                source_policy_id: None,
-                sample_dataset_id: None,
+                ..ResolvedBaseModel::plain(world_descriptor(id.to_string(), m), path)
             });
         }
-
         Err(err_base_model_not_found(id))
     }
 

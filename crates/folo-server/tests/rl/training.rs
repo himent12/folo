@@ -83,7 +83,7 @@ async fn real_rl_training_from_omni_base_across_two_generated_envs() {
         )
         .await;
 
-    let mut sse = c.sse(&format!("/api/rl/runs/{}/events", run.id)).await;
+    let mut sse = c.rl_sse(&run.id).await;
     let events = sse.until_status(TIMEOUT, &["completed", "failed", "stopped"]).await;
     assert_eq!(events.last().unwrap().1["status"].as_str(), Some("completed"), "events: {events:?}");
 
@@ -91,7 +91,7 @@ async fn real_rl_training_from_omni_base_across_two_generated_envs() {
     assert_eq!((done.status, done.iteration, done.env_scores.len()), (RlRunStatus::Done, 2, 2));
     let policy_id = done.policy_id.expect("saved policy id");
 
-    let metrics: RlRunMetrics = c.get(&format!("/api/rl/runs/{}/metrics", run.id)).await;
+    let metrics = c.rl_metrics(&run.id).await;
     assert_eq!((metrics.iterations.len(), metrics.env_scores.len()), (2, 2));
 
     let (_h, bytes) = c.bytes(&format!("/api/rl/policies/{policy_id}/weights")).await;
@@ -169,11 +169,9 @@ async fn real_rl_training_from_detect_vision_model_transfers_adapts_and_saves_po
     let standalone_reg = c.register_base("standalone-rl", &standalone_pol).await;
     assert_eq!(standalone_reg.kind, RlBaseModelKind::OmniRl);
     assert!(!standalone_reg.ready_for_direct_rl);
-    let all_bases: RlBaseModelList = c.get("/api/rl/base-models").await;
-    assert!(all_bases.models.iter().any(|m| m.id == standalone_reg.id && !m.ready_for_direct_rl));
-    assert!(
-        all_bases.models.iter().any(|m| m.id == format!("omni-rl:{policy2_id}") && m.ready_for_direct_rl)
-    );
+    let all_bases = c.rl_bases().await;
+    assert!(all_bases.iter().any(|m| m.id == standalone_reg.id && !m.ready_for_direct_rl));
+    assert!(all_bases.iter().any(|m| m.id == format!("omni-rl:{policy2_id}") && m.ready_for_direct_rl));
 
     // Deleting policy 1 now succeeds, keeping `<policy1>.omni.folo` while policy 2 still references it;
     // deleting policy 2 then cleans up the orphaned `.omni.folo`.

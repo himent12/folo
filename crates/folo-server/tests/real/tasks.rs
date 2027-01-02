@@ -10,14 +10,12 @@ use folo_server::api::*;
 use folo_test_support::TestDir;
 use serde_json::{Value, json};
 
-use super::common::{Http, build_model, get_req, hdr, post_req, save_model};
+use super::common::{Http, build_model, get_req, hdr, merge, post_req, save_model};
 
 /// Writes a small file with the metadata of a `task` model whose `folo.config` has `keys` besides the family and spec.
 fn write_task(home: &Path, task: &str, arch: &str, keys: Value) {
-    let mut config = json!({ "family": format!("folo-{task}"), "spec": 1 });
-    config.as_object_mut().unwrap().extend(keys.as_object().unwrap().clone());
-    let task_kind = TaskKind::parse(task).unwrap();
-    let meta = CustomMetadata::new(task_kind, FileKind::Weights, arch, config).unwrap();
+    let config = merge(json!({ "family": format!("folo-{task}"), "spec": 1 }), keys);
+    let meta = CustomMetadata::new(TaskKind::parse(task).unwrap(), FileKind::Weights, arch, config).unwrap();
     let tensors = [
         ("backbone.stem.conv.weight".into(), Tensor::zeros([2, 3])),
         ("ema.backbone.stem.conv.weight".into(), Tensor::zeros([2, 3])),
@@ -55,7 +53,7 @@ async fn models_of_every_vision_task_are_inspected() {
     save_model(&t, "detector", &["a", "b"], 64, 3, false);
 
     let (c, _store) = Http::real_cpu(&t);
-    let listed = c.get::<ModelList>("/api/models").await.models;
+    let listed = c.models_list().await;
     assert_eq!(listed.len(), 7, "{listed:#?}");
     for (task, arch_name, arch, classes, imgsz, flops) in [
         ("segment", "folo-s-segment", Arch::S, 3, 320, 5.33),
@@ -130,7 +128,7 @@ async fn a_segmentation_model_is_served_but_not_used_as_a_detector() {
         refused(post_req("/api/runs", json!({ "dataset_id": ds, "epochs": 1, "device": "cpu", from: id })))
             .await;
     }
-    assert!(c.get::<RunList>("/api/runs").await.runs.is_empty(), "a refused run must not stay in the list");
+    assert!(c.runs_list().await.is_empty(), "a refused run must not stay in the list");
 
     let bases: Value = c.get("/api/rl/base-models").await;
     assert!(!bases.to_string().contains(id.as_str()), "{bases}");

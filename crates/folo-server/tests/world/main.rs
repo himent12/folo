@@ -31,24 +31,44 @@ pub(crate) fn real_world(tag: &str) -> (TestDir, Arc<RealStore>, Http) {
 }
 
 pub(crate) async fn synth_world(c: &Http, name: &str, env: &str, extra: Value) -> WorldDataset {
-    let base = json!({
-        "name": name, "env": env, "episodes": 3, "steps": 5,
-        "resolution": 32, "val_fraction": 0.34, "seed": 17
-    });
-    c.created("/api/world/datasets/synthetic", merge(base, extra)).await
+    let body = merge(
+        json!({
+            "name": name,
+            "env": env,
+            "episodes": 3,
+            "steps": 5,
+            "resolution": 32,
+            "val_fraction": 0.34,
+            "seed": 17
+        }),
+        extra,
+    );
+    c.created("/api/world/datasets/synthetic", body).await
 }
 
 pub(crate) async fn start_world_run(c: &Http, ds_id: &str, extra: Value) -> WorldRun {
-    let base = json!({
-        "dataset_id": ds_id, "epochs": 1, "batch": 4, "imgsz": 32,
-        "context_frames": 2, "rollout_horizon": 2, "denoise_steps": 1, "device": "cpu"
-    });
-    c.created("/api/world/runs", merge(base, extra)).await
+    let body = merge(
+        json!({
+            "dataset_id": ds_id,
+            "epochs": 1,
+            "batch": 4,
+            "imgsz": 32,
+            "context_frames": 2,
+            "rollout_horizon": 2,
+            "denoise_steps": 1,
+            "device": "cpu"
+        }),
+        extra,
+    );
+    c.created("/api/world/runs", body).await
 }
 
 fn env_session(model_id: &str, env: &str, seed: u64, extra: Value) -> Value {
-    let init = json!({ "kind": "env_seed", "env": env, "seed": seed });
-    merge(json!({ "model_id": model_id, "init": init }), extra)
+    merge(json!({ "model_id": model_id, "init": { "kind": "env_seed", "env": env, "seed": seed } }), extra)
+}
+
+pub(crate) async fn wait_wrun_done(c: &Http, id: &str) -> WorldRun {
+    wait_wrun(c, id, id, |r| !r.status.is_active()).await
 }
 
 impl Http {
@@ -56,25 +76,36 @@ impl Http {
         async fn session(&self, request: Value) -> WorldSession => self.created("/api/world/sessions", request).await;
         async fn checkpoint_session(&self, run_id: &str, seed: u64, extra: Value) -> WorldSession => self.session(merge(json!({ "run_id": run_id, "init": { "kind": "env_seed", "env": "arena", "seed": seed }, "denoise_steps": 1 }), extra)).await;
         async fn live_session(&self, session: &WorldSession) -> WorldSession => self.get(&format!("/api/world/sessions/{}", session.id)).await;
+        async fn del_session(&self, id: &str) => self.del(&format!("/api/world/sessions/{id}")).await;
         async fn step(&self, session: &WorldSession, body: Value) -> WorldStepResponse => self.post_ok(&format!("/api/world/sessions/{}/step", session.id), body).await;
         async fn rollout(&self, session: &WorldSession, body: Value) -> WorldRolloutResponse => self.post_ok(&format!("/api/world/sessions/{}/rollout", session.id), body).await;
         async fn reset(&self, session: &WorldSession, body: Value) -> WorldSession => self.post_ok(&format!("/api/world/sessions/{}/reset", session.id), body).await;
         async fn reset_from_png(&self, session: &WorldSession, bytes: &[u8], format: &str) -> WorldSession => self.reset(session, json!({ "init": { "kind": "frame_base64", "png_base64": BASE64.encode(bytes) }, "format": format })).await;
         async fn eval_episode(&self, model: &str, seed: u64) -> WorldEvalReport => self.post_ok(&format!("/api/world/models/{model}/eval"), json!({ "episodes": 1, "rollout_horizon": 2, "denoise_steps": 1, "seed": seed })).await;
+        async fn wds_get(&self, id: &str) -> WorldDataset => self.get(&format!("/api/world/datasets/{id}")).await;
+        async fn wds_del(&self, id: &str) => self.del(&format!("/api/world/datasets/{id}")).await;
+        async fn wrun_get(&self, id: &str) -> WorldRun => self.get(&format!("/api/world/runs/{id}")).await;
+        async fn wrun_stop(&self, id: &str) -> WorldRun => self.post_empty(&format!("/api/world/runs/{id}/stop")).await;
+        async fn wrun_del(&self, id: &str) => self.del(&format!("/api/world/runs/{id}")).await;
+        async fn wrun_metrics(&self, id: &str) -> WorldRunMetrics => self.get(&format!("/api/world/runs/{id}/metrics")).await;
+        async fn wrun_samples(&self, id: &str) -> WorldRunSamples => self.get(&format!("/api/world/runs/{id}/samples")).await;
+        async fn wrun_sse(&self, id: &str) -> common::SseStream => self.sse(&format!("/api/world/runs/{id}/events")).await;
+        async fn wmodels(&self) -> Vec<WorldModel> => self.get::<WorldModelList>("/api/world/models").await.models;
+        async fn wmodel_get(&self, id: &str) -> WorldModel => self.get(&format!("/api/world/models/{id}")).await;
+        async fn wmodel_del(&self, id: &str) => self.del(&format!("/api/world/models/{id}")).await;
+    }
+
+    async fn wmodel_export(&self, id: &str, fmt: &str) -> WorldExportResult {
+        self.post_ok(&format!("/api/world/models/{id}/export"), json!({ "format": fmt })).await
     }
 }
 
 pub(crate) async fn wait_wrun(c: &Http, id: &str, what: &str, pred: impl Fn(&WorldRun) -> bool) -> WorldRun {
-    let uri = format!("/api/world/runs/{id}");
     wait_async(what, Duration::from_secs(60), || async {
-        let cur: WorldRun = c.get(&uri).await;
+        let cur = c.wrun_get(id).await;
         pred(&cur).then_some(cur)
     })
     .await
-}
-
-pub(crate) async fn wait_wrun_done(c: &Http, id: &str) -> WorldRun {
-    wait_wrun(c, id, id, |r| !r.status.is_active()).await
 }
 
 pub(crate) fn fast_cloud_tuning(poll_ms: u64, lost_ms: u64) -> Tuning {
@@ -168,10 +199,7 @@ async fn mock_world_envs_datasets_runs_models_and_errors() {
     )
     .await;
     assert_eq!((synth.episodes, synth.splits.train, synth.splits.val), (5, 3, 2));
-    assert_eq!(
-        c.get::<WorldDataset>(&format!("/api/world/datasets/{}", synth.id)).await.stats.unwrap().episodes,
-        5
-    );
+    assert_eq!(c.wds_get(&synth.id).await.stats.unwrap().episodes, 5);
 
     let page: WorldEpisodePage =
         c.get(&format!("/api/world/datasets/{}/episodes?split=val&offset=0&limit=10", synth.id)).await;
@@ -219,33 +247,33 @@ async fn mock_world_envs_datasets_runs_models_and_errors() {
         json!({ "name": "mock-train", "epochs": 2, "batch": 2, "denoise_steps": 2 }),
     )
     .await;
-    let mut sse = c.sse(&format!("/api/world/runs/{}/events", run.id)).await;
+    let mut sse = c.wrun_sse(&run.id).await;
     let events = sse.until_status(Duration::from_secs(10), &["completed", "failed", "stopped"]).await;
     assert_eq!(events.last().unwrap().1["status"], "completed");
 
-    let finished: WorldRun = c.get(&format!("/api/world/runs/{}", run.id)).await;
+    let finished = c.wrun_get(&run.id).await;
     assert!(finished.status == RunStatus::Completed && finished.model_id.is_some());
     c.err_post(&format!("/api/world/runs/{}/stop", run.id), json!({}), 409, "world_run_not_active").await;
 
-    let metrics: WorldRunMetrics = c.get(&format!("/api/world/runs/{}/metrics", run.id)).await;
+    let metrics = c.wrun_metrics(&run.id).await;
     assert!(!metrics.steps.is_empty() && metrics.epochs.len() == 2);
 
-    let samples: WorldRunSamples = c.get(&format!("/api/world/runs/{}/samples", run.id)).await;
+    let samples = c.wrun_samples(&run.id).await;
     assert_eq!((samples.epoch, samples.samples.len()), (2, 1));
     assert!(c.bytes(&samples.samples[0].filmstrip_url).await.1.starts_with(b"\x89PNG"));
 
-    c.del(&format!("/api/world/runs/{}", run.id)).await;
+    c.wrun_del(&run.id).await;
     c.err_get(&format!("/api/world/runs/{}", run.id), 404, "world_run_not_found").await;
 
     let long_run: WorldRun =
         c.created("/api/world/runs", json!({ "dataset_id": synth.id, "epochs": 200, "device": "cpu" })).await;
     c.err_del(&format!("/api/world/runs/{}", long_run.id), 409, "world_run_active").await;
-    let stopped: WorldRun = c.post_empty(&format!("/api/world/runs/{}/stop", long_run.id)).await;
+    let stopped = c.wrun_stop(&long_run.id).await;
     assert!(matches!(stopped.status, RunStatus::Stopping | RunStatus::Stopped));
     wait_wrun_done(&c, &long_run.id).await;
-    c.del(&format!("/api/world/runs/{}", long_run.id)).await;
+    c.wrun_del(&long_run.id).await;
 
-    assert!(c.get::<WorldModelList>("/api/world/models").await.models.len() >= 3);
+    assert!(c.wmodels().await.len() >= 3);
     c.err_get("/api/world/models/wm_missing", 404, "world_model_not_found").await;
 
     let eval: WorldEvalReport =
@@ -254,15 +282,14 @@ async fn mock_world_envs_datasets_runs_models_and_errors() {
 
     c.err_post("/api/world/models/wm_arena/export", json!({ "format": "onnx" }), 501, "not_implemented")
         .await;
-    let exp: WorldExportResult =
-        c.post_ok("/api/world/models/wm_arena/export", json!({ "format": "folo-f16" })).await;
+    let exp = c.wmodel_export("wm_arena", "folo-f16").await;
     assert!(exp.format == WorldExportFormat::FoloF16 && exp.bytes > 0);
 
     let (wh, wbytes) = c.bytes("/api/world/models/wm_arena/weights").await;
     assert_eq!(hdr(&wh, header::CONTENT_TYPE), "application/octet-stream");
     assert_eq!(folo_world::load_world_weights_from_bytes(wbytes).unwrap().1.family, folo_world::WORLD_FAMILY);
 
-    c.del(&format!("/api/world/datasets/{}", synth.id)).await;
+    c.wds_del(&synth.id).await;
     c.err_get(&format!("/api/world/datasets/{}", synth.id), 404, "world_dataset_not_found").await;
 }
 
@@ -325,7 +352,7 @@ async fn mock_world_interactive_sessions_non_mutating_rollout_and_limit() {
     let overflow = env_session("wm_arena", "arena", 999, json!({}));
     c.err_post("/api/world/sessions", overflow, 409, "world_session_limit").await;
     for id in extra_ids {
-        c.del(&format!("/api/world/sessions/{id}")).await;
+        c.del_session(&id).await;
     }
     c.err_get(&format!("/api/world/sessions/{}", sess.id), 404, "world_session_not_found").await;
 }
@@ -440,10 +467,7 @@ async fn real_store_world_end_to_end_cpu() {
 
     let ds_list: WorldDatasetList = c.get("/api/world/datasets").await;
     assert!(ds_list.datasets.len() == 1 && ds_list.datasets[0].stats.is_none());
-    assert_eq!(
-        c.get::<WorldDataset>(&format!("/api/world/datasets/{}", ds.id)).await.stats.unwrap().episodes,
-        3
-    );
+    assert_eq!(c.wds_get(&ds.id).await.stats.unwrap().episodes, 3);
 
     let eps: WorldEpisodePage = c.get(&format!("/api/world/datasets/{}/episodes", ds.id)).await;
     assert_eq!(eps.total, 3);
@@ -463,7 +487,7 @@ async fn real_store_world_end_to_end_cpu() {
         )
         .await;
     assert_eq!(reg.episodes, 3);
-    c.del(&format!("/api/world/datasets/{}", reg.id)).await;
+    c.wds_del(&reg.id).await;
     c.err_post("/api/world/datasets", json!({ "path": ds.path, "format": "bogus" }), 400, "unknown_format")
         .await;
 
@@ -473,25 +497,25 @@ async fn real_store_world_end_to_end_cpu() {
         json!({ "name": "e2e-arena", "arch": "folo-world-n", "solver": "euler", "seed": 3, "predict_reward": true, "predict_done": true }),
     )
     .await;
-    let mut sse = c.sse(&format!("/api/world/runs/{}/events", run.id)).await;
+    let mut sse = c.wrun_sse(&run.id).await;
     let seen = sse.until_status(Duration::from_secs(60), &["completed", "failed", "stopped"]).await;
     assert_eq!(seen.last().unwrap().1["status"].as_str(), Some("completed"), "SSE events: {seen:?}");
     for kind in ["step", "epoch", "sample"] {
         assert!(seen.iter().any(|(n, _)| n == kind), "missing {kind}");
     }
 
-    let done_run: WorldRun = c.get(&format!("/api/world/runs/{}", run.id)).await;
+    let done_run = c.wrun_get(&run.id).await;
     let model_id = done_run.model_id.expect("completed run must register model_id");
-    let metrics: WorldRunMetrics = c.get(&format!("/api/world/runs/{}/metrics", run.id)).await;
+    let metrics = c.wrun_metrics(&run.id).await;
     assert!(!metrics.steps.is_empty() && metrics.epochs.len() == 1);
-    let samples: WorldRunSamples = c.get(&format!("/api/world/runs/{}/samples", run.id)).await;
+    let samples = c.wrun_samples(&run.id).await;
     assert_eq!((samples.epoch, samples.samples.len()), (1, 1));
     assert!(c.bytes(&samples.samples[0].filmstrip_url).await.1.starts_with(b"\x89PNG"));
 
-    assert!(c.get::<WorldModelList>("/api/world/models").await.models.iter().any(|m| m.id == model_id));
+    assert!(c.wmodels().await.iter().any(|m| m.id == model_id));
     let eval = c.eval_episode(&model_id, 9).await;
     assert_eq!(eval.rollout.len(), 2);
-    assert!(c.get::<WorldModel>(&format!("/api/world/models/{model_id}")).await.eval.is_some());
+    assert!(c.wmodel_get(&model_id).await.eval.is_some());
 
     c.err_post(
         &format!("/api/world/models/{model_id}/export"),
@@ -500,22 +524,15 @@ async fn real_store_world_end_to_end_cpu() {
         "not_implemented",
     )
     .await;
-    let exp: WorldExportResult =
-        c.post_ok(&format!("/api/world/models/{model_id}/export"), json!({ "format": "folo-f16" })).await;
+    let exp = c.wmodel_export(&model_id, "folo-f16").await;
     assert!(exp.format == WorldExportFormat::FoloF16 && Path::new(&exp.path).is_file());
 
     let (wh, wbytes) = c.bytes(&format!("/api/world/models/{model_id}/weights")).await;
     assert_eq!(hdr(&wh, header::CONTENT_TYPE), "application/octet-stream");
     assert_eq!(folo_world::load_world_weights_from_bytes(wbytes).unwrap().1.model.image_size, [32, 32]);
 
-    let exported = c
-        .get::<WorldModelList>("/api/world/models")
-        .await
-        .models
-        .into_iter()
-        .find(|m| m.run_id.is_none())
-        .unwrap();
-    c.del(&format!("/api/world/models/{}", exported.id)).await;
+    let exported = c.wmodels().await.into_iter().find(|m| m.run_id.is_none()).unwrap();
+    c.wmodel_del(&exported.id).await;
     c.err_get(&format!("/api/world/models/{}", exported.id), 404, "world_model_not_found").await;
 
     let sess = c
@@ -573,7 +590,7 @@ async fn real_store_world_end_to_end_cpu() {
     let restored = c.reset(&sess, json!({ "format": "url" })).await;
     assert_eq!(c.bytes(restored.frame.url.as_deref().unwrap()).await.1, init_frame_bytes);
 
-    c.del(&format!("/api/world/sessions/{}", sess.id)).await;
+    c.del_session(&sess.id).await;
     c.err_get(&format!("/api/world/sessions/{}", sess.id), 404, "world_session_not_found").await;
     drop(store);
 }
@@ -603,7 +620,7 @@ async fn real_store_recovers_stale_world_runs_on_restart() {
         ("wrun_stale2", RunStatus::Failed, Some("interrupted")),
         ("wrun_stale3", RunStatus::Stopped, None),
     ] {
-        let r: WorldRun = c.get(&format!("/api/world/runs/{id}")).await;
+        let r = c.wrun_get(id).await;
         assert_eq!((r.status, r.error_code.as_deref()), (want, code));
     }
     assert_eq!(

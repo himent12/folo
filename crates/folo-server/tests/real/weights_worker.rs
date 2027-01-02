@@ -122,8 +122,9 @@ fn load_model(bytes: &[u8]) -> ModelFile {
     file
 }
 
-fn is_onnx(b: &[u8]) -> bool {
-    b.len() > 1 << 20 && b.windows(6).any(|w| w == b"images")
+crate::test_fns! {
+    fn is_onnx(b: &[u8]) -> bool => b.len() > 1 << 20 && b.windows(6).any(|w| w == b"images");
+    fn disp(h: &HeaderMap, name: &str) => assert_eq!(hdr(h, header::CONTENT_DISPOSITION), format!("attachment; filename=\"{name}\""));
 }
 
 async fn upload(app: &Http, kind: &str, name: &str, bytes: &[u8]) -> Uploaded {
@@ -136,10 +137,6 @@ async fn upload(app: &Http, kind: &str, name: &str, bytes: &[u8]) -> Uploaded {
         app.put_bytes::<Upload>(&format!("/api/uploads/{}/parts/{n}", u.id), chunk.to_vec()).await;
     }
     app.post_empty_created(&format!("/api/uploads/{}/complete", u.id)).await
-}
-
-fn disp(h: &HeaderMap, name: &str) {
-    assert_eq!(hdr(h, header::CONTENT_DISPOSITION), format!("attachment; filename=\"{name}\""));
 }
 
 async fn check_onnx(app: &Http, base: &str, stem: &str) -> String {
@@ -157,7 +154,7 @@ async fn check_onnx(app: &Http, base: &str, stem: &str) -> String {
 #[tokio::test]
 async fn mock_weights_are_a_real_folo_n_file() {
     let app = Http::mock_app();
-    let model: Model = app.get("/api/models/m_31aa").await;
+    let model = app.model_get("m_31aa").await;
     let uri = "/api/models/m_31aa/weights";
     let (headers, body) = app.bytes(uri).await;
     let file = load_model(&body);

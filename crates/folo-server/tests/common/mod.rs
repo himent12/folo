@@ -92,6 +92,54 @@ impl Http {
         pub async fn run_metrics(&self, id: &str) -> RunMetrics => self.get(&format!("/api/runs/{id}/metrics")).await;
         pub async fn run_sse(&self, id: &str) -> SseStream => self.sse(&format!("/api/runs/{id}/events")).await;
         pub async fn wait_run_status(&self, id: &str, timeout: Duration, statuses: &[&str]) -> String => self.run_sse(id).await.until_status(timeout, statuses).await.last().unwrap().1["status"].as_str().unwrap().to_string();
+        /// POST `/api/predict` and deserialize [`PredictResponse`].
+        pub async fn predict(&self, v: Value) -> PredictResponse => self.post("/api/predict", v).await;
+        /// POST `/api/val` and deserialize [`ValReport`].
+        pub async fn val_report(&self, v: Value) -> ValReport => self.post("/api/val", v).await;
+        /// GET `/api/models/{id}`.
+        pub async fn model_get(&self, id: &str) -> Model => self.get(&format!("/api/models/{id}")).await;
+        /// GET `/api/models/{id}/eval`.
+        pub async fn model_eval(&self, id: &str) -> ModelEval => self.get(&format!("/api/models/{id}/eval")).await;
+        /// POST `/api/models/{id}/export`.
+        pub async fn model_export(&self, id: &str, v: Value) -> ExportResult => self.post(&format!("/api/models/{id}/export"), v).await;
+        /// GET `/api/runs/{id}/cli`.
+        pub async fn run_cli(&self, id: &str) -> CliCommand => self.get(&format!("/api/runs/{id}/cli")).await;
+        /// GET `/api/runs/{id}/samples{q}`.
+        pub async fn run_samples(&self, id: &str, q: &str) -> RunSamples => self.get(&format!("/api/runs/{id}/samples{q}")).await;
+        /// DELETE `/api/datasets/{id}`.
+        pub async fn ds_del(&self, id: &str) => self.del(&format!("/api/datasets/{id}")).await;
+        /// DELETE `/api/runs/{id}`.
+        pub async fn run_del(&self, id: &str) => self.del(&format!("/api/runs/{id}")).await;
+    }
+
+    /// Assert each `(uri, status, code)` GET error case.
+    pub async fn err_gets(&self, cases: &[(&str, u16, &str)]) {
+        for &(uri, st, code) in cases {
+            self.err_get(uri, st, code).await;
+        }
+    }
+
+    /// Assert each `(uri, status, code)` DELETE error case.
+    pub async fn err_dels(&self, cases: &[(&str, u16, &str)]) {
+        for &(uri, st, code) in cases {
+            self.err_del(uri, st, code).await;
+        }
+    }
+
+    /// Assert each `(body, status, code, needle)` POST error case on `uri`.
+    pub async fn err_posts(&self, uri: &str, cases: &[(Value, u16, &str, &str)]) {
+        for (b, st, code, n) in cases {
+            let e = self.err_post(uri, b.clone(), *st, code).await;
+            assert!(e.message.contains(n), "{} / {n}", e.message);
+        }
+    }
+
+    /// Assert each `(body, status, code, needle)` PUT error case on `uri`.
+    pub async fn err_puts(&self, uri: &str, cases: &[(Value, u16, &str, &str)]) {
+        for (b, st, code, n) in cases {
+            let e = self.err_put(uri, b.clone(), *st, code).await;
+            assert!(e.message.contains(n), "{} / {n}", e.message);
+        }
     }
 
     pub async fn send(&self, req: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
@@ -141,19 +189,6 @@ impl Http {
         assert_eq!(e.error.code, code, "{lbl}: {}", e.error.message);
         assert!(!e.error.message.is_empty(), "{lbl}");
         e.error
-    }
-
-    pub async fn err_posts(&self, uri: &str, cases: &[(Value, u16, &str, &str)]) {
-        for (body, st, code, needle) in cases {
-            let e = self.err_post(uri, body.clone(), *st, code).await;
-            assert!(e.message.contains(needle), "{} / {needle}", e.message);
-        }
-    }
-
-    pub async fn err_gets(&self, cases: &[(&str, u16, &str)]) {
-        for &(uri, st, code) in cases {
-            self.err_get(uri, st, code).await;
-        }
     }
 
     pub async fn check_304(&self, uri: &str, etag: &str, gzip: bool) -> HeaderMap {
@@ -219,8 +254,8 @@ impl Live {
         rt.spawn(async move { axum::serve(listener, router).await.unwrap() });
         Self { url, rt: Some(rt) }
     }
-    pub fn client(&self, token: &str) -> folo_client::Client {
-        folo_client::Client::new(&self.url).token(token)
+    test_fns! {
+        pub fn client(&self, token: &str) -> folo_client::Client => folo_client::Client::new(&self.url).token(token);
     }
 }
 
@@ -280,13 +315,15 @@ impl Scripted {
     }
 }
 
+/// Builds a synthetic JSON label-agent reply with one box per image.
 pub fn boxes_reply(images: usize, label: &str) -> String {
-    let entries: Vec<Value> = (1..=images)
+    let items: Vec<Value> = (1..=images)
         .map(|i| json!({ "image": i, "boxes": [{ "label": label, "box": [50, 10, 150, 60] }] }))
         .collect();
-    json!({ "images": entries }).to_string()
+    json!({ "images": items }).to_string()
 }
 
+/// Returns a sample non-zero [`LabelUsage`] record for scripted agent failures.
 pub fn paid() -> LabelUsage {
     LabelUsage {
         calls: 1,
@@ -298,11 +335,10 @@ pub fn paid() -> LabelUsage {
 }
 
 impl Agent for Scripted {
-    fn id(&self) -> LabelAgentId {
-        self.id
-    }
-    fn default_batch(&self) -> usize {
-        2
+    test_fns! {
+        fn id(&self) -> LabelAgentId => self.id;
+        fn default_batch(&self) -> usize => 2;
+        fn hint(&self, msg: &str) -> Option<String> => msg.contains("/login").then(|| "sign in first".into()).or_else(|| fault_hint(msg, None));
     }
     fn info(&self) -> LabelAgent {
         if let Some((begun, go)) = self.slow_probe.lock().unwrap().take() {
@@ -376,9 +412,6 @@ impl Agent for Scripted {
             },
         })
     }
-    fn hint(&self, msg: &str) -> Option<String> {
-        msg.contains("/login").then(|| "sign in first".into()).or_else(|| fault_hint(msg, None))
-    }
 }
 
 test_fns! {
@@ -392,6 +425,50 @@ test_fns! {
     pub fn read_json(path: &Path) -> Value => serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     pub fn dir_names(dir: &Path) -> Vec<String> => read_dir_names(dir, std::fs::read_dir(dir).unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display())));
     pub fn png_bytes(n: u8, width: u32, height: u32) -> Vec<u8> => folo_data::encode(&folo_data::Image::new(width, height, [n.wrapping_mul(37), 120, 255 - n]), folo_data::ImageFormat::Png).unwrap();
+}
+
+/// Creates `dir` (and parents) with `images/` and `labels/` subdirectories.
+pub fn empty_yolo(dir: &Path) {
+    std::fs::create_dir_all(dir.join("images")).unwrap();
+    std::fs::create_dir_all(dir.join("labels")).unwrap();
+}
+
+/// Writes `(rel_path, bytes)` entries under `root`, creating parent directories automatically.
+pub fn write_files(root: &Path, files: &[(&str, impl AsRef<[u8]>)]) {
+    for (rel, data) in files {
+        let p = root.join(rel);
+        if let Some(d) = p.parent() {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(p, data.as_ref()).unwrap();
+    }
+}
+
+/// Merges JSON object fields from `extra` into `base`.
+pub fn merge(mut base: Value, mut extra: Value) -> Value {
+    base.as_object_mut().unwrap().extend(std::mem::take(extra.as_object_mut().unwrap()));
+    base
+}
+
+/// Loads JSON from `path`, applies `f`, and writes it back.
+pub fn patch_json(path: &Path, f: impl FnOnce(&mut Value)) {
+    let mut v = read_json(path);
+    f(&mut v);
+    std::fs::write(path, v.to_string()).unwrap();
+}
+
+/// Builds a synthetic detector model and saves it at `path`, creating parent directories.
+pub fn save_model_at(path: &Path, size: &str, classes: &[&str], imgsz: u32, seed: u64) {
+    if let Some(p) = path.parent() {
+        std::fs::create_dir_all(p).unwrap();
+    }
+    build_model(size, classes, imgsz, seed).save(path).unwrap();
+}
+
+/// Generates a synthetic 64px YOLO PNG dataset in `dir`.
+pub fn write_shapes(dir: &Path, images: usize, seed: u64) {
+    let cfg = folo_data::synthetic::SyntheticConfig { images, imgsz: 64, seed, ..Default::default() };
+    folo_data::synthetic::write_yolo(&cfg, dir, folo_data::ImageFormat::Png).unwrap();
 }
 
 pub fn req_h(
@@ -560,17 +637,6 @@ pub fn wait_sync<T>(what: &str, timeout: Duration, mut f: impl FnMut() -> Option
     }
 }
 
-pub fn merge(mut base: Value, mut extra: Value) -> Value {
-    base.as_object_mut().unwrap().extend(std::mem::take(extra.as_object_mut().unwrap()));
-    base
-}
-
-pub fn patch_json(path: &Path, f: impl FnOnce(&mut Value)) {
-    let mut v = read_json(path);
-    f(&mut v);
-    std::fs::write(path, v.to_string()).unwrap();
-}
-
 pub fn patch_folo_header(bytes: &[u8], f: impl FnOnce(&mut Value)) -> Vec<u8> {
     let n = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
     let mut header: Value = serde_json::from_slice(&bytes[8..8 + n]).unwrap();
@@ -656,18 +722,6 @@ pub fn save_model(
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     m.save(&path).unwrap();
     path
-}
-
-pub fn save_model_at(path: &Path, size: &str, classes: &[&str], imgsz: u32, seed: u64) {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).unwrap();
-    }
-    build_model(size, classes, imgsz, seed).save(path).unwrap();
-}
-
-pub fn write_shapes(dir: &Path, images: usize, seed: u64) {
-    let cfg = folo_data::synthetic::SyntheticConfig { images, imgsz: 64, seed, ..Default::default() };
-    folo_data::synthetic::write_yolo(&cfg, dir, folo_data::ImageFormat::Png).unwrap();
 }
 
 pub fn tar_files(entries: &[(&str, &[u8])]) -> Vec<u8> {
