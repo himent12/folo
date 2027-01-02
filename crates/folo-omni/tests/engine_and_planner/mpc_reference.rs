@@ -18,7 +18,9 @@ fn config(planner: PlannerConfig) -> OmniPlannerConfig {
         },
         OmniPlanObjective::KeepVisible { class_name: "hazard".into(), bonus: 0.5 },
     ];
-    set_fields!(plan_cfg(planner, objs).with_nms(NmsConfig { conf: 1e-3, ..permissive_nms() }); horizon_reliability_decay = 0.1, confidence_weighted_objectives = true)
+    set_fields!(plan_cfg(planner, objs).with_nms(NmsConfig { conf: 1e-3, ..permissive_nms() });
+        horizon_reliability_decay = 0.1, confidence_weighted_objectives = true,
+    )
 }
 
 fn frames() -> [Image; 2] {

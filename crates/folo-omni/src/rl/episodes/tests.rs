@@ -209,7 +209,14 @@ fn pixel_identity_lut_matches_codec_encode_bit_for_bit() {
     let mut fast = vec![0.0f32; 256 * 3];
     pack_rgb(&rgb, 256, &mut fast, true);
     let mut zero_one = vec![0.0f32; 256 * 3];
-    pack_rgb(&rgb, 256, &mut zero_one, false);
+    let lut01 = &crate::engine::helpers::U8_TO_ZERO_ONE_LUT;
+    let (r, rest) = zero_one.split_at_mut(256);
+    let (g, b) = rest.split_at_mut(256);
+    for (idx, px) in rgb.as_chunks::<3>().0.iter().enumerate() {
+        r[idx] = lut01[px[0] as usize];
+        g[idx] = lut01[px[1] as usize];
+        b[idx] = lut01[px[2] as usize];
+    }
     let reference = folo_world::PIXEL_IDENTITY_CODEC
         .encode(&Tensor::from_vec(zero_one, [1, 3, 16, 16]).unwrap())
         .unwrap()

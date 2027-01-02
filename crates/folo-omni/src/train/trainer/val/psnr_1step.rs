@@ -249,10 +249,11 @@ fn build_val_action_batch(
                     vals.push(1.0);
                 }
             }
-            let t = Tensor::from_vec(
-                vals,
-                if ctx_len > 1 { vec![k, ctx_len, dim + 1] } else { vec![k, dim + 1] },
-            )?;
+            let t = if ctx_len > 1 {
+                Tensor::from_vec(vals, [k, ctx_len, dim + 1])?
+            } else {
+                Tensor::from_vec(vals, [k, dim + 1])?
+            };
             cast_dtype_device(t, dtype, device)
         }
     }

@@ -8,7 +8,7 @@ use folo_world::{SampleConfig, symexp_f32};
 
 use crate::engine::helpers::{check_wasm_gpu_readback, done_prob_from_logits, tile_batch};
 use crate::engine::sampler::sample_next_frame_omni_prepared_opts;
-use crate::engine::{OmniModel, cast_dtype, to_cpu_f32_vec};
+use crate::engine::{OmniModel, cast_dtype};
 use crate::error::{Result, ensure_omni};
 use crate::model::{FuturePyramid, OmniPerceptionContext, PreparedObjectPrior};
 
@@ -265,7 +265,7 @@ pub fn sample_next_frame_omni_ensemble<M: OmniModel + ?Sized>(
 
     let (reward_mean, reward_std) = match sampled.reward.as_ref() {
         Some(rt) => {
-            let vals = to_cpu_f32_vec(rt)?;
+            let vals = rt.to_dtype(DType::F32)?.to_device(Device::Cpu)?.to_vec::<f32>()?;
             ensure_omni!(
                 vals.len() == bk,
                 "sample_next_frame_omni_ensemble: reward expected {bk} elements, got {}",
@@ -290,7 +290,7 @@ pub fn sample_next_frame_omni_ensemble<M: OmniModel + ?Sized>(
 
     let (done_prob_mean, done_entropy, done_bald_mi) = match sampled.done_logits.as_ref() {
         Some(dt) => {
-            let vals = to_cpu_f32_vec(dt)?;
+            let vals = dt.to_dtype(DType::F32)?.to_device(Device::Cpu)?.to_vec::<f32>()?;
             ensure_omni!(
                 vals.len() == bk * 2,
                 "sample_next_frame_omni_ensemble: done_logits expected {} elements, got {}",

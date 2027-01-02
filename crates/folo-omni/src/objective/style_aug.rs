@@ -41,8 +41,13 @@ pub fn mix_feature_style(feat: &Tensor, prob: f32, alpha: f32, rng: &mut Rng) ->
         return Ok(feat.clone());
     }
 
-    let selected: Vec<bool> = (0..b).map(|_| rng.next_f32() < prob).collect();
-    let selected_count = selected.iter().filter(|&&s| s).count();
+    let mut selected = Vec::with_capacity(b);
+    let mut selected_count = 0usize;
+    for _ in 0..b {
+        let sel = rng.next_f32() < prob;
+        selected.push(sel);
+        selected_count += usize::from(sel);
+    }
     if selected_count == 0 {
         return Ok(feat.clone());
     }
@@ -151,7 +156,13 @@ mod tests {
         assert_eq!(out_half.dims(), feat4.dims());
         assert!(to_cpu_f32(&out_half).iter().all(|v| v.is_finite()));
         let (b_in, b_out) = (tensor_bits(&feat4), tensor_bits(&out_half));
-        let same_rows = b_in.chunks_exact(64).zip(b_out.chunks_exact(64)).filter(|(a, b)| a == b).count();
+        let same_rows = b_in
+            .as_chunks::<64>()
+            .0
+            .iter()
+            .zip(b_out.as_chunks::<64>().0.iter())
+            .filter(|(a, b)| a == b)
+            .count();
         assert!(same_rows > 0 && same_rows < 4, "same_rows={same_rows}");
 
         // Extreme finite F16 inputs must remain finite after F16 cast (clamped to [-65504, 65504]).

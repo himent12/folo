@@ -145,10 +145,10 @@ where
     for ((name, dst, src), backup) in plan.into_iter().zip(backups) {
         if let Err(err) = write_fn(&dst, &src) {
             let mut rollback_errs = Vec::new();
-            for (rb_name, rb_dst, rb_backup) in
-                std::iter::once((name.clone(), dst, backup)).chain(applied.into_iter().rev())
+            for (rb_name, rb_dst, rb_backup) in std::iter::once((name.as_str(), &dst, &backup))
+                .chain(applied.iter().rev().map(|(n, d, b)| (n.as_str(), d, b)))
             {
-                if let Err(rb_err) = rb_dst.copy_from(&rb_backup) {
+                if let Err(rb_err) = rb_dst.copy_from(rb_backup) {
                     rollback_errs.push(format!("{rb_name}: {rb_err}"));
                 }
             }

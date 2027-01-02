@@ -134,8 +134,10 @@ impl AdaptiveCropRunner {
         /// Replace or clear the active crop-model → primary-model class index remap table.
         set set_class_remap => class_remap: Option<Vec<Option<u32>>>;
         /// Borrow the active [`AdaptiveCropConfig`].
+        #[inline]
         call config => proposer.config() -> &AdaptiveCropConfig;
         /// Borrow the underlying [`AdaptiveCropProposer`].
+        #[inline]
         ref proposer => proposer: AdaptiveCropProposer;
     }
 

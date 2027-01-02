@@ -180,7 +180,8 @@ fn cross_tile_merging_ios_vs_iou_and_full_frame_preservation() {
             && merged_ios[0].class == 0
             && merged_ios[0].bbox == full_box.bbox
             && merged_ios[1].class == 1
-            && (260.0..262.0).contains(&merged_ios[1].bbox.x1)
+            && merged_ios[1].bbox.x1 > 260.0
+            && merged_ios[1].bbox.x1 < 262.0
     );
     assert_eq!(
         merge(vec![frag_left, full_box, dup_b, dup_a], &ios_cfg.with_merge_metric(TileMergeMetric::Iou))

@@ -418,7 +418,10 @@ fn gpu_breakout_baseline_vs_sota_convergence_check() {
     let (train_dir, val_dir) = (TestDir::new("omni-gpu-sota-train"), TestDir::new("omni-gpu-sota-val"));
     let mk = |dir: &TestDir, eps: usize, seed: u64| -> Arc<dyn WorldDataset> {
         write_world_synth(
-            &set_fields!(WorldSynthConfig::default(); environment = "breakout".into(), episodes = eps, val_fraction = 0.0, resolution = [64, 64], max_steps = 24, seed = seed, include_boxes = true),
+            &set_fields!(WorldSynthConfig::default();
+                environment = "breakout".into(), episodes = eps, val_fraction = 0.0,
+                resolution = [64, 64], max_steps = 24, seed = seed, include_boxes = true,
+            ),
             dir.path(),
         )
         .unwrap();
@@ -464,7 +467,10 @@ fn gpu_breakout_baseline_vs_sota_convergence_check() {
         let w_eval = WorldEvaluator::evaluate_dataset(
             &mut w_eng,
             val_ds.as_ref(),
-            &set_fields!(WorldEvalConfig::default(); sample = sample, horizon = 8, max_episodes = 6, counterfactual_pairs = 2, counterfactual_horizon = 4, seed = 7),
+            &set_fields!(WorldEvalConfig::default();
+                sample = sample, horizon = 8, max_episodes = 6,
+                counterfactual_pairs = 2, counterfactual_horizon = 4, seed = 7,
+            ),
         )
         .unwrap();
         let nms = NmsConfig::val();

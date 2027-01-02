@@ -577,7 +577,9 @@ pub(super) fn compute_omni_shortcut_predictions(
         let out1 = run_half(&x_t_sc, &t_sc)?;
         let (v1_f32, x_mid, t_mid) = with_autocast(false, || -> Result<(Tensor, Tensor, Tensor)> {
             let v1 = match_dtype(&out1.velocity, DType::F32)?;
-            Ok((v1.clone(), x_t_sc.add(&v1.mul_scalar(dt)?)?, t_sc.add_scalar(dt)?))
+            let x_mid = x_t_sc.add(&v1.mul_scalar(dt)?)?;
+            let t_mid = t_sc.add_scalar(dt)?;
+            Ok((v1, x_mid, t_mid))
         })?;
         let out2 = run_half(&x_mid, &t_mid)?;
         with_autocast(false, || -> Result<Tensor> {

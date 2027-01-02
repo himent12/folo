@@ -507,7 +507,9 @@ fn returns_normalizer_and_folo_v1_v2_roundtrip_io() {
             "v1_cont.folo",
         ),
         (
-            set_fields!(base_ac_cfg(40, disc_act(5), 32, 2, 2, Some((21, 10.0))); feature_mode = OmniRlFeatureMode::GeoSpatial, simnorm_groups = 8, use_q_critic = true),
+            set_fields!(base_ac_cfg(40, disc_act(5), 32, 2, 2, Some((21, 10.0)));
+                feature_mode = OmniRlFeatureMode::GeoSpatial, simnorm_groups = 8, use_q_critic = true,
+            ),
             d_space.clone(),
             2,
             "v2_q.folo",

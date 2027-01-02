@@ -125,13 +125,21 @@ impl OmniLoss {
         v: OmniLossValues,
         temporal_prior: Option<FuturePyramid>,
     ) -> Self {
-        macro_rules! build { ($($f:ident),+) => { Self { total, total_value: v.total, $($f: v.$f,)+ temporal_prior } }; }
+        macro_rules! build {
+            ($($f:ident),+) => {
+                Self { total, total_value: v.total, $($f: v.$f,)+ temporal_prior }
+            };
+        }
         for_loss_fields!(build)
     }
 
     /// Extract the pure copyable [`OmniLossValues`] scalar summary.
     pub fn values(&self) -> OmniLossValues {
-        macro_rules! vals { ($($f:ident),+) => { OmniLossValues { total: self.total_value, $($f: self.$f),+ } }; }
+        macro_rules! vals {
+            ($($f:ident),+) => {
+                OmniLossValues { total: self.total_value, $($f: self.$f),+ }
+            };
+        }
         for_loss_fields!(vals)
     }
 

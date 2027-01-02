@@ -26,7 +26,7 @@ use super::super::validate_dataset_classes;
 use super::fit_frame;
 use crate::engine::TemporalDetectEngine;
 use crate::engine::to_cpu_f32_vec;
-use crate::error::{OmniError, Result, check_fields, check_ge1, ensure_omni};
+use crate::error::{OmniError, Result, check_ge1, check_prob_f32, ensure_omni};
 use crate::model::FoloOmniModel;
 use crate::objective::frame_box_to_occlusion_rect;
 use crate::train::config::validate_dataset_action_compat;
@@ -60,7 +60,8 @@ impl OcclusionPersistenceConfig {
             ensure_omni!(h >= 1, "{C}: horizons[{i}] must be >= 1, got {h}");
         }
         check_ge1(C, "episodes", self.episodes)?;
-        check_fields!(self.nms, C, prob: [conf, iou]);
+        check_prob_f32(C, "nms.conf", self.nms.conf)?;
+        check_prob_f32(C, "nms.iou", self.nms.iou)?;
         Ok(())
     }
 }

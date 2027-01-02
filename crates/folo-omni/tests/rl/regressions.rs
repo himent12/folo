@@ -194,7 +194,7 @@ fn validation_guards_continuous_precision_and_provenance() {
     }
 
     // 2. Continuous tanh-Jacobian softplus at large |u|=10 & interior precision near +-1 & symmetric [0,1] endpoints.
-    let s1 = cont_space(1, -1.0, 1.0);
+    let s1 = ActionSpace::Continuous { dim: 1, low: vec![-1.0], high: vec![1.0], names: vec!["x".into()] };
     let lp3 = f32_vec(
         &mk_cont(3, 1, 0.0).log_prob_continuous_raw(&t_f32(&[10.0, -10.0, 0.0], [3, 1]), &s1).unwrap(),
     );
@@ -217,7 +217,8 @@ fn validation_guards_continuous_precision_and_provenance() {
     let v_r = f32_vec(&d1.log_prob_continuous_raw(&t_f32(&[exact_u], [1, 1]), &s1).unwrap())[0];
     let (v_lo, v_hi) = (lp1(&d1, -1.0, &s1), lp1(&d1, 1.0, &s1));
     assert!((v_t - v_r).abs() < 1e-3 && v_lo.is_finite() && (v_lo - v_hi).abs() < 1e-3 && v_hi < v_t);
-    let (unit_s, d1_std) = (cont_space(1, 0.0, 1.0), mk_cont(1, 1, 0.0));
+    let unit_s = ActionSpace::Continuous { dim: 1, low: vec![0.0], high: vec![1.0], names: vec!["t".into()] };
+    let d1_std = mk_cont(1, 1, 0.0);
     assert!((lp1(&d1_std, 0.0, &unit_s) - lp1(&d1_std, 1.0, &unit_s)).abs() < 1e-4);
     for oob in [1.0001f32, -1.0001, f32::NAN] {
         assert!(d1.log_prob_continuous(&t_f32(&[oob], [1, 1]), &s1).is_err());
@@ -281,7 +282,12 @@ fn validation_guards_continuous_precision_and_provenance() {
             family: OMNI_RL_FAMILY.into(),
             spec: OMNI_RL_FORMAT_SPEC,
             config: ac1.config().clone(),
-            action_space: cont_space(1, 0.5, 0.5),
+            action_space: ActionSpace::Continuous {
+                dim: 1,
+                low: vec![0.5],
+                high: vec![0.5],
+                names: vec!["x".into()],
+            },
             return_normalizer: ReturnNormalizer::default()
         }
         .validate()

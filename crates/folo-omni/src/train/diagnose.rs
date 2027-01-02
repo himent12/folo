@@ -26,7 +26,7 @@ use super::trainer::step::{validate_dataset_classes, vision_batch_to_neg_one_ten
 use super::trainer::val::{
     U8_TO_ZERO_ONE, append_image_planar_lut, clip_detections_to_image, fit_frame, val_det_chunk_size,
 };
-use crate::error::{OmniError, Result, check_fields, check_ge1, check_prob_f32, ensure_omni};
+use crate::error::{OmniError, Result, check_ge1, check_prob_f32, ensure_omni};
 use crate::model::FoloOmniModel;
 use crate::objective::{OmniObjectiveConfig, frame_boxes_to_image_targets};
 
@@ -71,7 +71,9 @@ impl OmniDiagnoseConfig {
         check_ge1(C, "batch_size", self.batch_size)?;
         self.max_images.map_or(Ok(()), |m| check_ge1(C, "max_images", m))?;
         self.iou_alpha.map_or(Ok(()), |a| check_prob_f32(C, "iou_alpha", a))?;
-        check_fields!(self.nms, C, prob: [conf, iou], ge1: [max_det]);
+        check_prob_f32(C, "nms.conf", self.nms.conf)?;
+        check_prob_f32(C, "nms.iou", self.nms.iou)?;
+        check_ge1(C, "nms.max_det", self.nms.max_det)?;
         AssignDiagConfig {
             tal: self.tal,
             reg_max: model.config().reg_max,

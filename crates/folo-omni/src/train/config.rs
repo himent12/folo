@@ -432,10 +432,7 @@ impl OmniTrainConfig {
             }),
         ];
         let mut extra_groups = Vec::new();
-        for (suffix, lr_scale, pred) in splits {
-            if (lr_scale - 1.0).abs() <= 1e-9 {
-                continue;
-            }
+        for (suffix, lr_scale, pred) in splits.into_iter().filter(|(_, s, _)| (s - 1.0).abs() > 1e-9) {
             let scaled_lr = self.lr0 * lr_scale;
             for (kind, bucket, wd) in [
                 ("decay", &mut std_groups.decay, Some(self.weight_decay)),
