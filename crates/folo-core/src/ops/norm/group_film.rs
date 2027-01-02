@@ -2,7 +2,10 @@
 
 use smallvec::SmallVec;
 
-use super::{Modulation, check_group_norm_base, empty_or_unused_norm_grads, gn_dx_from_du, modulated_norm};
+use super::{
+    Modulation, check_group_norm_base, empty_or_unused_norm_grads, gn_dx_from_du, gn_xh_grouped,
+    modulated_norm,
+};
 use crate::backend::{NormAct, UnaryOp};
 use crate::ops::{cast_dtype, check_f16_or_same, to_f32_detached, with_views_of};
 use crate::{Error, Result, Shape, Tensor};
@@ -114,12 +117,7 @@ pub(super) fn group_norm_film_act_backward_composite(
         );
         let group_size = (c / num_groups) * h * wi;
         let xh_g = (need_x || need_w || need_fs || act != NormAct::None)
-            .then(|| -> Result<Tensor> {
-                let x32 = to_f32_detached(x)?;
-                let (mean, rstd_s, scale) =
-                    (stats.narrow(1, 0, 1)?, stats.narrow(1, 1, 1)?, stats.narrow(1, 2, 1)?);
-                x32.reshape([n * num_groups, group_size])?.mul(&scale)?.sub(&mean.mul(&scale)?)?.mul(&rstd_s)
-            })
+            .then(|| gn_xh_grouped(x, stats, n * num_groups, group_size))
             .transpose()?;
         let xh = xh_g.as_ref().map(|t| t.reshape([n, c, h, wi])).transpose()?;
         let u = (need_fs || act != NormAct::None)

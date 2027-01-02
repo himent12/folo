@@ -379,10 +379,43 @@ fn packed_pointwise_matches_unpacked_across_parts_groups_and_workers() {
     }
 }
 
+fn check_packed_shifted_panels(
+    g: &ConvGeom,
+    seed: u32,
+    act: Option<UnaryOp>,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))] expect_pack_x86: bool,
+    tag: &str,
+) {
+    let ((x, wt), bias) = (case_data(seed as usize, g), hash_data(g.o, seed + 1));
+    let run = || {
+        let mut out = vec![f32::NAN; g.o * g.ohw()];
+        conv2d_forward(&x, &wt, &mut out, g, false, epi(Some(&bias), act));
+        assert!(out.iter().all(|v| v.is_finite()));
+        out
+    };
+    let reference = crate::with_grad(|| {
+        assert!(!g.pack_shifted_panels());
+        run()
+    });
+    for threads in [1, 4] {
+        let got = with_threads(threads, || {
+            let _guard = crate::no_grad();
+            #[cfg(target_arch = "x86_64")]
+            assert_eq!(g.pack_shifted_panels(), expect_pack_x86);
+            run()
+        });
+        assert_bits_eq(&got, &reference, &format!("{tag} threads={threads}"));
+    }
+}
+
 #[test]
 fn narrow_direct_panels_match_shifted_rows() {
     // Both sizes cross KC boundaries. Include a partial six-row strip,
     // and an expanded decoder input large enough to split K in general GEMM.
+    #[cfg(target_arch = "x86_64")]
+    let expect_pack = crate::cpu::has_avx2_fma() && !crate::cpu::gemm::uses_avx512();
+    #[cfg(not(target_arch = "x86_64"))]
+    let expect_pack = false;
     for (side, c, o, act) in [
         (8, 192, 187, Some(UnaryOp::Silu)),
         (8, 384, 192, None),
@@ -390,29 +423,7 @@ fn narrow_direct_panels_match_shifted_rows() {
         (16, 256, 128, Some(UnaryOp::Gelu)),
     ] {
         let g = geom(1, c, [side; 2], o, [3; 2], iso(1, 1, 1, 1));
-        let ((x, wt), bias) = (case_data(6, &g), hash_data(o, 7));
-        let run = || {
-            let mut out = vec![f32::NAN; o * g.ohw()];
-            conv2d_forward(&x, &wt, &mut out, &g, false, epi(Some(&bias), act));
-            assert!(out.iter().all(|v| v.is_finite()));
-            out
-        };
-        let reference = crate::with_grad(|| {
-            assert!(!g.pack_shifted_panels());
-            run()
-        });
-        for threads in [1, 4] {
-            let got = with_threads(threads, || {
-                let _guard = crate::no_grad();
-                #[cfg(target_arch = "x86_64")]
-                assert_eq!(
-                    g.pack_shifted_panels(),
-                    crate::cpu::has_avx2_fma() && !crate::cpu::gemm::uses_avx512()
-                );
-                run()
-            });
-            assert_bits_eq(&got, &reference, &format!("side={side} c={c} threads={threads}"));
-        }
+        check_packed_shifted_panels(&g, 6, act, expect_pack, &format!("side={side} c={c}"));
     }
 }
 
@@ -489,28 +500,13 @@ fn narrow_input_gradient_preserves_row_boundaries_and_nonfinite_values() {
 
 #[test]
 fn stride_two_panels_match_shifted_rows_across_workers() {
+    #[cfg(target_arch = "x86_64")]
+    let expect_pack = crate::cpu::has_avx2_fma();
+    #[cfg(not(target_arch = "x86_64"))]
+    let expect_pack = false;
     for (c, w) in [(33, 27), (64, 30)] {
         let g = geom(1, c, [25, w], 65, [3, 3], iso(2, 1, 1, 1));
-        let ((x, wt), bias) = (case_data(3, &g), hash_data(g.o, 4));
-        let run = || {
-            let mut out = vec![f32::NAN; g.o * g.ohw()];
-            conv2d_forward(&x, &wt, &mut out, &g, false, epi(Some(&bias), Some(UnaryOp::Silu)));
-            assert!(out.iter().all(|v| v.is_finite()));
-            out
-        };
-        let reference = crate::with_grad(|| {
-            assert!(!g.pack_shifted_panels());
-            run()
-        });
-        for threads in [1, 4] {
-            let got = with_threads(threads, || {
-                let _guard = crate::no_grad();
-                #[cfg(target_arch = "x86_64")]
-                assert_eq!(g.pack_shifted_panels(), crate::cpu::has_avx2_fma());
-                run()
-            });
-            assert_bits_eq(&got, &reference, &format!("width={w} threads={threads}"));
-        }
+        check_packed_shifted_panels(&g, 3, Some(UnaryOp::Silu), expect_pack, &format!("width={w}"));
     }
 }
 

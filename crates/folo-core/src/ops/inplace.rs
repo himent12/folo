@@ -401,27 +401,28 @@ mod tests {
             };
 
         // 1-3: cloned, detached view, aliased self, non-zero offset, strided self/rhs, broadcasts, requires_grad.
+        let t23 = |v: &[f32]| Tensor::from_slice(v, [2, 3]);
         crate::with_no_grad(|| -> Result<()> {
-            let (y1, x) = (Tensor::from_slice(&base_y, [2, 3])?, Tensor::from_slice(&base_x, [2, 3])?);
+            let (y1, x) = (t23(&base_y)?, t23(&base_x)?);
             let k1 = y1.clone();
             check_alloc(y1, &x, &sum_yx, Some((&k1, &base_y)))?;
 
-            let y2 = Tensor::from_slice(&base_y, [2, 3])?;
+            let y2 = t23(&base_y)?;
             let k2 = y2.detach();
             check_alloc(y2, &x, &sum_yx, Some((&k2, &base_y)))?;
 
-            let y3 = Tensor::from_slice(&base_y, [2, 3])?;
+            let y3 = t23(&base_y)?;
             let k3 = y3.detach();
             check_alloc(y3, &k3, &[2., 4., 6., 8., 10., 12.], Some((&k3, &base_y)))?;
 
-            let p4 = Tensor::from_slice(&base_y, [2, 3])?;
+            let p4 = t23(&base_y)?;
             let y4 = p4.narrow(0, 1, 1)?;
             drop(p4);
             assert!(y4.is_contiguous() && y4.layout().offset() == 3);
             check_alloc(y4, &Tensor::from_slice(&[10., 20., 30.], [1, 3])?, &[14., 25., 36.], None)?;
 
             // Prefix-narrowed oversized view (offset == 0, storage.len() > numel()): no mutation on fallback.
-            let p4b = Tensor::from_slice(&base_y, [2, 3])?;
+            let p4b = t23(&base_y)?;
             let _f16 = p4b.to_f16_cached()?;
             let mut y4b = p4b.narrow(0, 0, 1)?;
             drop(p4b);
@@ -444,7 +445,7 @@ mod tests {
                 ),
                 (true, 3, 0, vec![11., 22., 33.])
             );
-            let pe = Tensor::from_slice(&base_y, [2, 3])?;
+            let pe = t23(&base_y)?;
             let mut ye = pe.narrow(0, 0, 0)?;
             drop(pe);
             let (eptr, xe) = (ye.storage_ptr_id(), Tensor::zeros([0, 3]));
@@ -452,34 +453,33 @@ mod tests {
             let oe = ye.add_into_unique(&xe)?;
             assert_eq!((oe.storage_ptr_id() != eptr, oe.cell().read().len()), (true, 0));
 
-            let (yt, x32) = (Tensor::from_slice(&base_y, [2, 3])?.t()?, Tensor::from_slice(&base_x, [3, 2])?);
+            let (yt, x32) = (t23(&base_y)?.t()?, Tensor::from_slice(&base_x, [3, 2])?);
             let w5a = yt.add(&x32)?.to_vec::<f32>()?;
             check_alloc(yt, &x32, &w5a, None)?;
-            let (y32, xt) = (Tensor::from_slice(&base_y, [3, 2])?, Tensor::from_slice(&base_x, [2, 3])?.t()?);
+            let (y32, xt) = (Tensor::from_slice(&base_y, [3, 2])?, t23(&base_x)?.t()?);
             let w5b = y32.add(&xt)?.to_vec::<f32>()?;
             check_alloc(y32, &xt, &w5b, None)?;
 
             check_alloc(
-                Tensor::from_slice(&base_y, [2, 3])?,
+                t23(&base_y)?,
                 &Tensor::from_slice(&[10., 20., 30.], [3])?,
                 &[11., 22., 33., 14., 25., 36.],
                 None,
             )?;
-            let out6b = Tensor::from_slice(&[10., 20., 30.], [1, 3])?
-                .add_into_unique(&Tensor::from_slice(&base_y, [2, 3])?)?;
+            let out6b = Tensor::from_slice(&[10., 20., 30.], [1, 3])?.add_into_unique(&t23(&base_y)?)?;
             assert_eq!(
                 (out6b.dims(), out6b.to_vec::<f32>()?),
                 (&[2, 3][..], vec![11., 22., 33., 14., 25., 36.])
             );
 
-            check_alloc(Tensor::from_slice(&base_y, [2, 3])?.requires_grad_(), &x, &sum_yx, None)?;
-            check_alloc(Tensor::from_slice(&base_y, [2, 3])?, &x.clone().requires_grad_(), &sum_yx, None)?;
+            check_alloc(t23(&base_y)?.requires_grad_(), &x, &sum_yx, None)?;
+            check_alloc(t23(&base_y)?, &x.clone().requires_grad_(), &sum_yx, None)?;
 
             let dev = Device::Gpu(51);
             MockF16Backend::register(dev)?;
-            let (yd, xd) = (Tensor::from_slice(&base_y, [2, 3])?.to_device(dev)?, x.to_device(dev)?);
+            let (yd, xd) = (t23(&base_y)?.to_device(dev)?, x.to_device(dev)?);
             check_alloc(yd, &xd, &sum_yx, None)?;
-            let out_f16 = Tensor::from_slice(&base_y, [2, 3])?
+            let out_f16 = t23(&base_y)?
                 .to_device(dev)?
                 .to_dtype(DType::F16)?
                 .add_into_unique(&xd.to_dtype(DType::F16)?)?;
@@ -491,16 +491,8 @@ mod tests {
         })?;
 
         // Grad enabled (even with non-grad leaves) and autograd backward.
-        check_alloc(
-            Tensor::from_slice(&base_y, [2, 3])?,
-            &Tensor::from_slice(&base_x, [2, 3])?,
-            &sum_yx,
-            None,
-        )?;
-        let (yg, xg) = (
-            Tensor::from_slice(&base_y, [2, 3])?.requires_grad_(),
-            Tensor::from_slice(&base_x, [2, 3])?.requires_grad_(),
-        );
+        check_alloc(t23(&base_y)?, &t23(&base_x)?, &sum_yx, None)?;
+        let (yg, xg) = (t23(&base_y)?.requires_grad_(), t23(&base_x)?.requires_grad_());
         let gs = yg.clone().add_into_unique(&xg)?.sum_all()?.backward()?;
         assert_eq!(
             (gs.get(&yg).unwrap().to_vec::<f32>()?, gs.get(&xg).unwrap().to_vec::<f32>()?),

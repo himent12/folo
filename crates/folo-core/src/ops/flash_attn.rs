@@ -3,7 +3,9 @@
 
 use smallvec::SmallVec;
 
-use super::rope::{QkvCfg, SavedRope, qkv_qk_norm_rope2d_bwd_raw, qkv_qk_norm_rope2d_raw, validate_qkv_cfg};
+use super::rope::{
+    QkvCfg, SavedRope, qkv_inputs, qkv_qk_norm_rope2d_bwd_raw, qkv_qk_norm_rope2d_raw, validate_qkv_cfg,
+};
 use super::{cast_dtype, opt_unsupported, to_f32_detached, with_views_of};
 use crate::backend::FlashAttnParams;
 use crate::cpu::attention;
@@ -63,11 +65,7 @@ impl Tensor {
             return Err(Error::invalid_arg(OP, format!("scale must be finite (got {scale})")));
         }
         let cfg = validate_qkv_cfg(self, num_heads, qk_norm, w_q, w_k, eps_q, eps_k, rope2d, OP)?;
-        let mut ins: SmallVec<[&Tensor; 7]> = smallvec::smallvec![self];
-        ins.extend([w_q, w_k].into_iter().flatten());
-        if let Some((ch, sh, cw, sw, _, _)) = rope2d {
-            ins.extend([ch, sh, cw, sw]);
-        }
+        let ins = qkv_inputs(self, [w_q, w_k], rope2d);
         let track = Tensor::needs_track(&ins);
         let (q, k, v, rstd_qk) = qkv_qk_norm_rope2d_raw(self, &cfg, qk_norm && track)?;
         let fp = FlashAttnParams { scale, causal, past_len: 0, out_bnhd, save_lse: track };

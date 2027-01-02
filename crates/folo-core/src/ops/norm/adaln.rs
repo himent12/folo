@@ -2,7 +2,7 @@
 
 use smallvec::SmallVec;
 
-use super::{Modulation, check_norm_args, empty_or_unused_norm_grads, modulated_norm};
+use super::{Modulation, check_norm_args, empty_or_unused_norm_grads, ln_d_centered, modulated_norm};
 use crate::ops::{cast_dtype, check_f16_or_same, to_f32_detached};
 use crate::shape::DimVec;
 use crate::{DType, Error, Result, Shape, Tensor};
@@ -143,9 +143,7 @@ pub(super) fn layer_norm_adaln_backward_composite(
                     Some(wt) => du_r.mul(wt)?,
                     None => du_r.clone(),
                 };
-                let c2 = gw.mul(xh_r)?.mean(-1, true)?;
-                let c1_adj = gw.mean(-1, true)?.sub(&xh_r.mean(-1, true)?.mul(&c2)?)?;
-                cast_dtype(r.mul(&gw.sub(&c1_adj.add(&xh_r.mul(&c2)?)?)?)?, x.dtype())
+                cast_dtype(r.mul(&ln_d_centered(&gw, xh_r)?)?, x.dtype())
             })
             .transpose()?;
         let outer_dims: DimVec = (0..x.rank() - 1).collect();

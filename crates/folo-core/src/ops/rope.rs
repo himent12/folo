@@ -500,6 +500,20 @@ pub(super) fn qkv_rope2d_table_grads(
     })
 }
 
+/// Collect the active tensor inputs (`qkv`, optional `w_q`/`w_k`, optional 2-D RoPE tables) for tracking.
+pub(super) fn qkv_inputs<'a>(
+    qkv: &'a Tensor,
+    ws: [Option<&'a Tensor>; 2],
+    r: Option<Rope2dArg<'a>>,
+) -> SmallVec<[&'a Tensor; 7]> {
+    let mut ins = smallvec::smallvec![qkv];
+    ins.extend(ws.into_iter().flatten());
+    if let Some((ch, sh, cw, sw, _, _)) = r {
+        ins.extend([ch, sh, cw, sw]);
+    }
+    ins
+}
+
 impl Tensor {
     /// Apply 2-D spatial rotary positional embeddings to `self` (`[B, H, h * w, D]`, `D >= 4` divisible
     /// by 4) using Y-axis tables `cos_h`, `sin_h` (`[h, D / 4]`) and X-axis tables `cos_w`, `sin_w`
@@ -571,11 +585,7 @@ impl Tensor {
     ) -> Result<(Tensor, Tensor, Tensor)> {
         const OP: &str = "qkv_qk_norm_rope2d";
         let cfg = validate_qkv_cfg(self, num_heads, qk_norm, w_q, w_k, eps_q, eps_k, rope2d, OP)?;
-        let mut all_in: SmallVec<[&Tensor; 7]> = smallvec::smallvec![self];
-        all_in.extend([w_q, w_k].into_iter().flatten());
-        if let Some((ch, sh, cw, sw, _, _)) = rope2d {
-            all_in.extend([ch, sh, cw, sw]);
-        }
+        let all_in = qkv_inputs(self, [w_q, w_k], rope2d);
         let track = Tensor::needs_track(&all_in);
         let (q, k, v, rstd_qk) = qkv_qk_norm_rope2d_raw(self, &cfg, qk_norm && track)?;
         if !track {
@@ -586,11 +596,7 @@ impl Tensor {
         let (b, n, h, hd) = (cfg.b, cfg.n, cfg.h, cfg.hd);
 
         let attach_qk = |out: Tensor, is_q: bool, w_opt: Option<&Tensor>| -> Tensor {
-            let mut ins: SmallVec<[&Tensor; 6]> = smallvec::smallvec![self];
-            ins.extend(w_opt);
-            if let Some((ch, sh, cw, sw, _, _)) = rope2d {
-                ins.extend([ch, sh, cw, sw]);
-            }
+            let ins = qkv_inputs(self, [w_opt, None], rope2d);
             if !Tensor::needs_track(&ins) {
                 return out;
             }

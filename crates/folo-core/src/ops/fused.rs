@@ -4,12 +4,12 @@ use smallvec::SmallVec;
 
 use super::{
     all_unique_cells, cast_conv_wb_f16, check_inplace_grad, check_shape_eq, conv_bias_grad, conv2d_bwd_input,
-    conv2d_bwd_weight, dedup_read_guards, opt_unsupported, push_opt, push_unique_cell, unsupported,
-    with_views_dyn, with_views_of, with_write_unversioned, with_write_unversioned_opt,
+    conv2d_bwd_weight, dedup_read_guards, opt_unsupported, push_opt, push_unique_cell,
+    unique_targets_disjoint_reads, unsupported, with_views_dyn, with_views_of, with_write_unversioned,
+    with_write_unversioned_opt,
 };
 use crate::autograd::is_grad_enabled;
-use crate::backend::{Conv2dParams, NormReduce, OptimItem, OptimStep, RunningUpdate, UnaryOp, View};
-use crate::shared::Shared;
+use crate::backend::{Backend, Conv2dParams, NormReduce, OptimItem, OptimStep, RunningUpdate, UnaryOp, View};
 use crate::{DType, Device, Error, Result, Shape, Storage, Tensor};
 
 /// Output and per-channel statistics returned by [`Tensor::batch_norm_act_train`].
@@ -135,6 +135,46 @@ fn optim_item_fits(p: &Tensor, g: &Tensor, state: &[&Tensor], dev: Device) -> bo
         && g.device() == dev
         && fits(p)
         && state.iter().all(|t| fits(t))
+}
+
+fn run_optimizer_step_many<'a, S: AsRef<[&'a Tensor]>>(
+    op: &'static str,
+    params: &[&'a Tensor],
+    grads: &[&'a Tensor],
+    states: &[S],
+    check_states: impl FnOnce(&[S]) -> Result<()>,
+    dispatch: impl FnOnce(&dyn Backend, &mut [OptimItem<'_>]) -> Result<()>,
+) -> Result<bool> {
+    let Some(&first) = params.first() else { return Ok(true) };
+    let dev = first.device();
+    let mut targets: Vec<&Tensor> =
+        Vec::with_capacity(params.len() + states.iter().map(|s| s.as_ref().len()).sum::<usize>());
+    targets.extend_from_slice(params);
+    for s in states {
+        targets.extend_from_slice(s.as_ref());
+    }
+    check_inplace_grad(op, targets.iter().copied())?;
+    check_states(states)?;
+    if !params.iter().zip(grads).zip(states).all(|((p, g), s)| optim_item_fits(p, g, s.as_ref(), dev))
+        || !unique_targets_disjoint_reads(&targets, grads.iter().copied())
+    {
+        return Ok(false);
+    }
+    let (b, (gr, gi)) = (first.backend()?, dedup_read_guards(grads.iter().copied()));
+    with_write_unversioned(&targets, |ms| {
+        let (ps, mut ss) = ms.split_at_mut(params.len());
+        let mut items: Vec<OptimItem<'_>> = Vec::with_capacity(params.len());
+        for (((p, &idx), g), st_ref) in ps.iter_mut().zip(&gi).zip(grads).zip(states) {
+            let (head, tail) = ss.split_at_mut(st_ref.as_ref().len());
+            ss = tail;
+            items.push(OptimItem {
+                param: p,
+                grad: View::new(&gr[idx], g.layout()),
+                state: head.iter_mut().map(|s| &mut **s).collect(),
+            });
+        }
+        dispatch(&*b, &mut items)
+    })
 }
 
 fn is_u32_flag(f: &Tensor, dev: Device) -> bool {
@@ -609,40 +649,17 @@ impl Tensor {
                 format!("{} parameters, {} gradients, {} states", params.len(), grads.len(), states.len()),
             ));
         }
-        let Some(&first) = params.first() else { return Ok(true) };
-        let (k, dev) = (states[0].len(), first.device());
-        let targets: Vec<&Tensor> = params.iter().copied().chain(states.iter().flatten().copied()).collect();
-        check_inplace_grad(OP, targets.iter().copied())?;
-        for s in states {
-            check_optim_state_len(OP, step, s.len(), Some(k))?;
-        }
-        if !params.iter().zip(grads).zip(states).all(|((p, g), s)| optim_item_fits(p, g, s, dev)) {
-            return Ok(false);
-        }
-        let mut seen = std::collections::HashSet::with_capacity(targets.len());
-        if !targets.iter().all(|t| seen.insert(Shared::as_ptr(t.cell())))
-            || grads.iter().any(|g| seen.contains(&Shared::as_ptr(g.cell())))
-        {
-            return Ok(false);
-        }
-        let (b, (gr, gi)) = (first.backend()?, dedup_read_guards(grads.iter().copied()));
-        with_write_unversioned(&targets, |ms| {
-            let (ps, ss) = ms.split_at_mut(params.len());
-            let mut chunks = (k > 0).then(|| ss.chunks_mut(k));
-            let mut items: Vec<OptimItem<'_>> = ps
-                .iter_mut()
-                .zip(&gi)
-                .zip(grads)
-                .map(|((p, &idx), g)| OptimItem {
-                    param: p,
-                    grad: View::new(&gr[idx], g.layout()),
-                    state: chunks.as_mut().map_or_else(Vec::new, |it| {
-                        it.next().unwrap().iter_mut().map(|s| &mut **s).collect()
-                    }),
-                })
-                .collect();
-            b.optimizer_step_many(&mut items, step)
-        })
+        run_optimizer_step_many(
+            OP,
+            params,
+            grads,
+            states,
+            |ss| {
+                let k = ss[0].len();
+                ss.iter().try_for_each(|s| check_optim_state_len(OP, step, s.len(), Some(k)))
+            },
+            |b, items| b.optimizer_step_many(items, step),
+        )
     }
 
     /// Multi-tensor [`Tensor::optimizer_step_`] with per-parameter [`OptimStep`] coefficients (packing
@@ -666,42 +683,14 @@ impl Tensor {
                 ),
             ));
         }
-        let Some(&first) = params.first() else { return Ok(true) };
-        let dev = first.device();
-        let total_targets = params.len() + states.iter().map(|s| s.len()).sum::<usize>();
-        let mut targets: Vec<&Tensor> = Vec::with_capacity(total_targets);
-        targets.extend_from_slice(params);
-        for s in states {
-            targets.extend_from_slice(s);
-        }
-        check_inplace_grad(OP, targets.iter().copied())?;
-        for (s, step) in states.iter().zip(steps) {
-            check_optim_state_len(OP, step, s.len(), None)?;
-        }
-        if !params.iter().zip(grads).zip(states).all(|((p, g), s)| optim_item_fits(p, g, s, dev)) {
-            return Ok(false);
-        }
-        let mut seen = std::collections::HashSet::with_capacity(targets.len());
-        if !targets.iter().all(|t| seen.insert(Shared::as_ptr(t.cell())))
-            || grads.iter().any(|g| seen.contains(&Shared::as_ptr(g.cell())))
-        {
-            return Ok(false);
-        }
-        let (b, (gr, gi)) = (first.backend()?, dedup_read_guards(grads.iter().copied()));
-        with_write_unversioned(&targets, |ms| {
-            let (ps, mut ss) = ms.split_at_mut(params.len());
-            let mut items: Vec<OptimItem<'_>> = Vec::with_capacity(params.len());
-            for (((p, &idx), g), st_ref) in ps.iter_mut().zip(&gi).zip(grads).zip(states) {
-                let (head, tail) = ss.split_at_mut(st_ref.len());
-                ss = tail;
-                items.push(OptimItem {
-                    param: p,
-                    grad: View::new(&gr[idx], g.layout()),
-                    state: head.iter_mut().map(|s| &mut **s).collect(),
-                });
-            }
-            b.optimizer_step_many_hetero(&mut items, steps)
-        })
+        run_optimizer_step_many(
+            OP,
+            params,
+            grads,
+            states,
+            |ss| ss.iter().zip(steps).try_for_each(|(s, st)| check_optim_state_len(OP, st, s.len(), None)),
+            |b, items| b.optimizer_step_many_hetero(items, steps),
+        )
     }
 
     /// Single-pass fused unscale (`x *= factor` when `factor != 1.0`) + scaled L2-norm + clip factors

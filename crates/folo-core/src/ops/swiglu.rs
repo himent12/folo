@@ -190,7 +190,7 @@ fn swiglu_split_backward_composite(
 mod tests {
     use super::*;
     use crate::Device;
-    use crate::ops::test_mock::{MockF16Backend, assert_close};
+    use crate::ops::test_mock::{MockF16Backend, assert_close, f16_backward};
     use crate::rng::Rng;
     use crate::testing::grad_check;
 
@@ -264,17 +264,12 @@ mod tests {
             Ok(t.to_device(dev)?.to_dtype(DType::F16)?.detach().requires_grad_())
         };
 
-        let (p_d, go_d, y_ref) = (lift(&p)?, go.to_device(dev)?.to_dtype(DType::F16)?, p.swiglu_split()?);
-        let y_sp = p_d.swiglu_split()?;
-        assert_eq!(y_sp.dtype(), DType::F16);
-        assert_close(&y_sp, &y_ref, 3e-3, "swiglu_split_f16");
-        assert_eq!(y_sp.backward_with(&go_d)?.get(&p_d).unwrap().dtype(), DType::F16);
+        let (p_d, y_ref) = (lift(&p)?, p.swiglu_split()?);
+        let gr_sp = f16_backward(dev, &p_d.swiglu_split()?, &y_ref, &go, 3e-3, "swiglu_split_f16")?;
+        assert_eq!(gr_sp.get(&p_d).unwrap().dtype(), DType::F16);
 
         let (g_d, u_d) = (lift(&p.narrow(2, 0, 6)?)?, lift(&p.narrow(2, 6, 6)?)?);
-        let y_sw = g_d.swiglu(&u_d)?;
-        assert_eq!(y_sw.dtype(), DType::F16);
-        assert_close(&y_sw, &y_ref, 3e-3, "swiglu_f16");
-        let gr_sw = y_sw.backward_with(&go_d)?;
+        let gr_sw = f16_backward(dev, &g_d.swiglu(&u_d)?, &y_ref, &go, 3e-3, "swiglu_f16")?;
         assert_eq!(
             (gr_sw.get(&g_d).unwrap().dtype(), gr_sw.get(&u_d).unwrap().dtype()),
             (DType::F16, DType::F16)

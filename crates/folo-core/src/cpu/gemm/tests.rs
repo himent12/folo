@@ -586,10 +586,7 @@ fn rows_of_a_tall_tile_do_not_depend_on_the_rows_beside_them() {
         let (a, b, bias) = (hash_data(m * k, 51), hash_data(k * n, 52), hash_data(m, 53));
         let (at, init) = (transpose(&a, m, k), hash_data(m * ldc, 54));
         let rhs = Strided::rhs(&b, 0, n, 1);
-        let mut packed = vec![0f32; m.div_ceil(MR) * MR * k];
-        for (p, dst) in packed.chunks_exact_mut(MR * k).enumerate() {
-            Strided::lhs(&a, 0, k, 1).pack(p * MR, MR.min(m - p * MR), 0, k, MR, dst);
-        }
+        let packed = pack_a_panels(&a, 0, m, k);
         for (acc, act) in [
             (false, None),
             (true, Some(UnaryOp::Silu)),
