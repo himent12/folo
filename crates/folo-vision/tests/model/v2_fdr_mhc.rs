@@ -8,7 +8,7 @@
 
 use folo_api::RunStatus;
 use folo_core::Device;
-use folo_nn::io::{FloatDType, ModelFile, Purpose};
+use folo_nn::io::ModelFile;
 use folo_test_support::TestDir;
 use folo_vision::assign::{TalConfig, assign};
 use folo_vision::boxes::Xyxy;
@@ -121,16 +121,8 @@ fn fdr_mhc_fuse_parity_folo_io_roundtrip_and_onnx_export() {
     m.eval();
 
     let x = rand_img_tensor(1, 64, 64, 55);
-    let h0 = run_v2_both_heads(&m, &x);
-    assert!(h0.0.aux_box_raw.is_empty() && h0.1.aux_box_raw.is_empty());
-
-    let unfused_path = dir.path().join("unfused.folo");
-    m.save(&unfused_path).unwrap();
-    let (reloaded, rep) =
-        FoloV2Model::from_file(&ModelFile::open(&unfused_path).unwrap(), Purpose::Training).unwrap();
-    assert!(rep.skipped.is_empty() && rep.missing.is_empty() && reloaded.config() == &cfg);
-    reloaded.eval();
-    assert_v2_heads_close(&h0, &run_v2_both_heads(&reloaded, &x), 1e-6, "reload");
+    let (unfused_path, fused_path, m, _) = check_v2_io_and_fuse(&dir, "fdr_mhc", &m, &x);
+    assert!(!m.candidates_first_applies(Device::Cpu, &NmsConfig::default()));
 
     let mut dst_other = v2_model(cfg, Some(99));
     dst_other.set_classes((0..5).map(|i| format!("alt{i}")).collect()).unwrap();
@@ -141,18 +133,9 @@ fn fdr_mhc_fuse_parity_folo_io_roundtrip_and_onnx_export() {
             && trep.loaded.iter().any(|n| n == "neck.mhc_mix.mix_logits")
     );
 
-    m.fuse().unwrap();
-    assert!(!m.candidates_first_applies(Device::Cpu, &NmsConfig::default()));
-    let h1 = run_v2_both_heads(&m, &x);
-    assert_v2_heads_close(&h0, &h1, 1e-4, "fuse");
-
-    let fused_path = dir.path().join("fused.folo");
-    m.export(&fused_path, FloatDType::F32).unwrap();
     let inf =
         FoloV2Model::from_file_for_inference(&ModelFile::open(&fused_path).unwrap(), Device::Cpu, DType::F32)
             .unwrap();
-    assert!(inf.is_fused() && inf.config().fdr_loops == 2 && inf.config().mhc_neck);
-    assert_v2_heads_close(&h1, &run_v2_both_heads(&inf, &x), 1e-5, "infer");
 
     let _ = Predictor::new_v2(inf, PredictConfig { imgsz: 64, ..Default::default() })
         .unwrap()

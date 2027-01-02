@@ -6,86 +6,15 @@ use super::cdn::{
     build_cdn_block_mask, cdn_layer_loss, cdn_layer_loss_ref, prepare_dn_batch, select_anchor_for_box,
 };
 use super::layer::lin_f32;
-use super::sample::{
-    box_geometry_embedding, canonical_9pt_coords, decode_topk_boxes, pairwise_box_relations, sample_9pt_level,
-};
+use super::sample::{decode_topk_boxes, pairwise_box_relations};
+use super::tests::{cdn_ctx, randomize_sparse, sample_targets_32, small_inputs, small_refiner, sq_mean_loss};
 use super::*;
 use crate::boxes::Xyxy;
 use crate::loss::{ClsLossKind, ImageTargets, LossConfig};
 use crate::model::v2::{FoloV2Config, FoloV2Model};
 use crate::test_util::{
-    assert_all_params_finite_nonzero, assert_tensors_close, copy_matching_state, copy_uniform, f32v,
-    hardware_gpu, randomize_linear,
+    assert_all_params_finite_nonzero, assert_tensors_close, copy_matching_state, f32v, hardware_gpu,
 };
-
-fn randomize_sparse(sp: &SparseQueryRefiner, rng: &mut Rng) {
-    let _g = no_grad();
-    for blk in sp.layers.items() {
-        copy_uniform(&blk.gamma1, -0.25, 0.25, rng);
-        copy_uniform(&blk.gamma2, -0.25, 0.25, rng);
-    }
-    randomize_linear(&sp.delta_box, 0.08, 0.05, rng);
-    randomize_linear(&sp.delta_cls, 0.08, 0.05, rng);
-    if let Some(di) = &sp.delta_iou {
-        randomize_linear(di, 0.08, 0.05, rng);
-    }
-}
-
-pub(super) fn small_refiner(
-    layers: usize,
-    reg_max: usize,
-    nc: usize,
-    iou: bool,
-    rng: &mut Rng,
-) -> SparseQueryRefiner {
-    let sp = SparseQueryRefiner::new(
-        [8, 12, 16],
-        [8, 16, 32],
-        16,
-        layers,
-        16,
-        2,
-        reg_max,
-        nc,
-        iou,
-        &mut Init::new(rng),
-    )
-    .unwrap();
-    randomize_sparse(&sp, rng);
-    sp
-}
-
-fn small_inputs(b: usize, reg_max: usize, nc: usize, rng: &mut Rng) -> ([Tensor; 3], Tensor, Tensor, Tensor) {
-    let p3 = Tensor::rand_uniform([b, 8, 4, 4], -0.8, 0.8, rng);
-    let p4 = Tensor::rand_uniform([b, 12, 2, 2], -0.8, 0.8, rng);
-    let p5 = Tensor::rand_uniform([b, 16, 1, 1], -0.8, 0.8, rng);
-    let a = 21usize;
-    let box_raw = Tensor::rand_uniform([b, 4 * reg_max, a], -0.6, 0.6, rng);
-    let mut cls_data = vec![0.0f32; b * nc * a];
-    for bi in 0..b {
-        for ai in 0..a {
-            let base = if ai < 16 { 1.5 + 0.04 * ai as f32 } else { -2.0 - 0.1 * (ai - 16) as f32 };
-            let win = (ai + bi) % nc;
-            for c in 0..nc {
-                cls_data[(bi * nc + c) * a + ai] = if c == win { base } else { base - 1.2 - 0.1 * c as f32 };
-            }
-        }
-    }
-    let cls_raw = Tensor::from_vec(cls_data, [b, nc, a]).unwrap();
-    let iou_raw = Tensor::rand_uniform([b, 1, a], -0.5, 0.5, rng);
-    ([p3, p4, p5], box_raw, cls_raw, iou_raw)
-}
-
-pub(super) fn sample_targets_32() -> Vec<ImageTargets> {
-    vec![
-        ImageTargets {
-            boxes: vec![Xyxy::new(4.0, 4.0, 18.0, 20.0), Xyxy::new(12.0, 10.0, 29.0, 28.0)],
-            labels: vec![0, 2],
-            weights: None,
-        },
-        ImageTargets { boxes: vec![Xyxy::new(6.0, 8.0, 24.0, 26.0)], labels: vec![1], weights: None },
-    ]
-}
 
 #[test]
 fn cdn_zero_gt_leakage_and_block_diagonal_mask_equivalence() {
@@ -116,30 +45,11 @@ fn cdn_zero_gt_leakage_and_block_diagonal_mask_equivalence() {
         let b_l = box_raw.detach().requires_grad_();
         let c_l = cls_raw.detach().requires_grad_();
         let i_l = iou_raw.detach().requires_grad_();
-        let ctx = cdn.map(|(tgts, seed)| SparseTrainContext {
-            want_aux_layers: false,
-            cdn: Some(SparseCdnInput {
-                targets: tgts,
-                cdn_cfg: CdnConfig::with_groups(3),
-                loss_cfg: &loss_cfg,
-                iou_loss_gain: 1.0,
-                cdn_gain: 1.0,
-                seed,
-            }),
-        });
+        let ctx = cdn.map(|(tgts, seed)| cdn_ctx(tgts, 3, &loss_cfg, 1.0, 1.0, seed, false));
         let out = sp
             .refine_with_train([&p3_l, &p4_l, &p5_l], &b_l, &c_l, Some(&i_l), 32, 32, ctx.as_ref())
             .unwrap();
-        let mut loss = out
-            .box_raw
-            .square()
-            .unwrap()
-            .mean_all()
-            .unwrap()
-            .add(&out.cls_raw.square().unwrap().mean_all().unwrap())
-            .unwrap()
-            .add(&out.iou_raw.as_ref().unwrap().square().unwrap().mean_all().unwrap())
-            .unwrap();
+        let mut loss = sq_mean_loss(&out.box_raw, &out.cls_raw, out.iou_raw.as_ref());
         if include_cdn_in_loss {
             loss = loss.add(out.train.cdn_loss.as_ref().unwrap()).unwrap();
         }
@@ -242,12 +152,8 @@ fn cdn_zero_gt_leakage_and_block_diagonal_mask_equivalence() {
     let p4_c = super::conv_f32(&sp.proj_p4, &p4).unwrap();
     let p5_c = super::conv_f32(&sp.proj_p5, &p5).unwrap();
     let build_q = |boxes: &super::sample::TopkBoxes, mc: &Tensor, io: &Tensor, k: usize| {
-        let (px, py) = canonical_9pt_coords(boxes).unwrap();
-        let s3 = sample_9pt_level(&p3_c, &px, &py, 8, k).unwrap();
-        let s4 = sample_9pt_level(&p4_c, &px, &py, 16, k).unwrap();
-        let s5 = sample_9pt_level(&p5_c, &px, &py, 32, k).unwrap();
-        let g = box_geometry_embedding(boxes, mc, io, 32.0, 32.0).unwrap();
-        lin_f32(&sp.query_proj, &Tensor::cat(&[&s3, &s4, &s5, &g], 2).unwrap()).unwrap()
+        let q_in = sp.sample_query_inputs([&p3_c, &p4_c, &p5_c], boxes, mc, io, k, (32.0, 32.0)).unwrap();
+        lin_f32(&sp.query_proj, &q_in).unwrap()
     };
     let q_m = build_q(&match_boxes, &Tensor::zeros([2, k_match]), &Tensor::zeros([2, k_match]), k_match);
     let q_d = build_q(&dn.sampling_boxes, &dn.dn_max_cls, &dn.dn_iou_base, dn.n_dn);
@@ -310,17 +216,7 @@ fn cdn_and_aux_layer_finite_difference_grad_checks() {
     //    all terms are strictly smooth with zero stop-grad target drift).
     grad_check_with(
         |v| {
-            let ctx = SparseTrainContext {
-                want_aux_layers: false,
-                cdn: Some(SparseCdnInput {
-                    targets: &targets,
-                    cdn_cfg: CdnConfig::with_groups(2),
-                    loss_cfg: &loss_cfg,
-                    iou_loss_gain: 0.0,
-                    cdn_gain: 0.75,
-                    seed: 55,
-                }),
-            };
+            let ctx = cdn_ctx(&targets, 2, &loss_cfg, 0.0, 0.75, 55, false);
             let out = sp
                 .refine_with_train_inner(
                     [&v[0], &v[1], &v[2]],
@@ -347,17 +243,7 @@ fn cdn_and_aux_layer_finite_difference_grad_checks() {
         ("vfl", LossConfig { cls_loss: ClsLossKind::Vfl, ..loss_cfg }),
         ("qfl", LossConfig { cls_loss: ClsLossKind::Qfl, ..loss_cfg }),
     ] {
-        let ctx = SparseTrainContext {
-            want_aux_layers: false,
-            cdn: Some(SparseCdnInput {
-                targets: &targets,
-                cdn_cfg: CdnConfig::with_groups(2),
-                loss_cfg: &cfg_c,
-                iou_loss_gain: 1.0,
-                cdn_gain: 0.8,
-                seed: 55,
-            }),
-        };
+        let ctx = cdn_ctx(&targets, 2, &cfg_c, 1.0, 0.8, 55, false);
         let out = sp
             .refine_with_train([&p3, &p4, &p5], &box_raw, &cls_raw, Some(&iou_raw), 32, 32, Some(&ctx))
             .unwrap();
@@ -427,17 +313,7 @@ fn cdn_empty_variable_dense_gt_dfl_margin_and_zero_layers() {
     // 1. All-empty GT batch -> graph-connected 0.0 scalar loss, finite zero grads, no NaNs.
     let empty_targets = vec![ImageTargets::default(); 3];
     let p3_l = p3.detach().requires_grad_();
-    let ctx_empty = SparseTrainContext {
-        want_aux_layers: true,
-        cdn: Some(SparseCdnInput {
-            targets: &empty_targets,
-            cdn_cfg: CdnConfig::with_groups(3),
-            loss_cfg: &loss_cfg,
-            iou_loss_gain: 1.0,
-            cdn_gain: 1.0,
-            seed: 1,
-        }),
-    };
+    let ctx_empty = cdn_ctx(&empty_targets, 3, &loss_cfg, 1.0, 1.0, 1, true);
     let out_e = sp
         .refine_with_train([&p3_l, &p4, &p5], &box_raw, &cls_raw, Some(&iou_raw), 32, 32, Some(&ctx_empty))
         .unwrap();
@@ -498,17 +374,7 @@ fn cdn_empty_variable_dense_gt_dfl_margin_and_zero_layers() {
 
     // 3. sparse_refine_layers == 0 still runs CDN cleanly; sparse_refine_layers == 1 emits 0 aux layers.
     let sp0 = small_refiner(0, 4, 3, false, &mut rng);
-    let ctx0 = SparseTrainContext {
-        want_aux_layers: true,
-        cdn: Some(SparseCdnInput {
-            targets: &mixed[..2],
-            cdn_cfg: CdnConfig::with_groups(2),
-            loss_cfg: &loss_cfg,
-            iou_loss_gain: 0.0,
-            cdn_gain: 0.5,
-            seed: 3,
-        }),
-    };
+    let ctx0 = cdn_ctx(&mixed[..2], 2, &loss_cfg, 0.0, 0.5, 3, true);
     let ([p3_2, p4_2, p5_2], b2, c2, _) = small_inputs(2, 4, 3, &mut rng);
     let out0 = sp0.refine_with_train([&p3_2, &p4_2, &p5_2], &b2, &c2, None, 32, 32, Some(&ctx0)).unwrap();
     assert!(out0.train.aux_layers.is_empty());
@@ -529,17 +395,7 @@ fn cdn_empty_variable_dense_gt_dfl_margin_and_zero_layers() {
         assert_eq!(f32v(&ng_out.cls_raw), f32v(&ref_out.1));
     }
     for bad_tgts in [&[][..], &mixed[..1]] {
-        let bad_ctx = SparseTrainContext {
-            want_aux_layers: false,
-            cdn: Some(SparseCdnInput {
-                targets: bad_tgts,
-                cdn_cfg: CdnConfig::with_groups(2),
-                loss_cfg: &loss_cfg,
-                iou_loss_gain: 0.0,
-                cdn_gain: 1.0,
-                seed: 4,
-            }),
-        };
+        let bad_ctx = cdn_ctx(bad_tgts, 2, &loss_cfg, 0.0, 1.0, 4, false);
         assert!(
             sp.refine_with_train([&p3, &p4, &p5], &box_raw, &cls_raw, Some(&iou_raw), 32, 32, Some(&bad_ctx))
                 .is_err(),
@@ -581,17 +437,7 @@ fn cdn_empty_variable_dense_gt_dfl_margin_and_zero_layers() {
             weights: Some(vec![-0.5]),
         },
     ];
-    let ctx_zw = SparseTrainContext {
-        want_aux_layers: false,
-        cdn: Some(SparseCdnInput {
-            targets: &all_zero_w,
-            cdn_cfg: CdnConfig::with_groups(2),
-            loss_cfg: &pw_cfg,
-            iou_loss_gain: 0.0,
-            cdn_gain: 1.0,
-            seed: 12,
-        }),
-    };
+    let ctx_zw = cdn_ctx(&all_zero_w, 2, &pw_cfg, 0.0, 1.0, 12, false);
     let p3_2l = p3_2.detach().requires_grad_();
     let l_zw = sp
         .refine_with_train([&p3_2l, &p4_2, &p5_2], &b2, &c2, None, 32, 32, Some(&ctx_zw))
@@ -619,17 +465,7 @@ fn cdn_empty_variable_dense_gt_dfl_margin_and_zero_layers() {
         ImageTargets::default(),
     ];
     let eval_cdn_pair = |tgts: &[ImageTargets]| {
-        let ctx_p = SparseTrainContext {
-            want_aux_layers: false,
-            cdn: Some(SparseCdnInput {
-                targets: tgts,
-                cdn_cfg: CdnConfig::with_groups(2),
-                loss_cfg: &pw_cfg,
-                iou_loss_gain: 0.0,
-                cdn_gain: 1.0,
-                seed: 13,
-            }),
-        };
+        let ctx_p = cdn_ctx(tgts, 2, &pw_cfg, 0.0, 1.0, 13, false);
         let l = sp
             .refine_with_train([&p3_2, &p4_2, &p5_2], &b2, &c2, None, 32, 32, Some(&ctx_p))
             .unwrap()
@@ -741,17 +577,7 @@ fn cdn_and_aux_cpu_vs_gpu_f32_and_amp_parity() {
         ImageTargets { boxes: vec![Xyxy::new(10.0, 12.0, 48.0, 52.0)], labels: vec![1], weights: None },
     ];
     let loss_cfg = LossConfig { cls_loss: ClsLossKind::Vfl, ..LossConfig::default() };
-    let sparse_ctx = SparseTrainContext {
-        want_aux_layers: true,
-        cdn: Some(SparseCdnInput {
-            targets: &targets,
-            cdn_cfg: CdnConfig::with_groups(3),
-            loss_cfg: &loss_cfg,
-            iou_loss_gain: 1.0,
-            cdn_gain: 0.75,
-            seed: 42,
-        }),
-    };
+    let sparse_ctx = cdn_ctx(&targets, 3, &loss_cfg, 1.0, 0.75, 42, true);
 
     cpu.train();
     gpu.train();
@@ -911,41 +737,17 @@ fn cdn_layer_loss_fused_gpu_matches_unfused_ref_and_collapses_dispatches() {
             assert_tensors_close(a, b, 1e-4, &format!("{tag} box[{k}]"));
         }
 
-        let obj_f = if need_boxes_grad {
-            lf.add(
-                &fx1.add(&fy1)
-                    .unwrap()
-                    .add(&fx2)
-                    .unwrap()
-                    .add(&fy2)
-                    .unwrap()
-                    .mul(&bw)
-                    .unwrap()
-                    .sum_all()
-                    .unwrap(),
-            )
-            .unwrap()
-        } else {
-            lf
+        let add_boxes = |l: Tensor, (x1, y1, x2, y2): (Tensor, Tensor, Tensor, Tensor)| {
+            if !need_boxes_grad {
+                return l;
+            }
+            let sum = x1.add(&y1).unwrap().add(&x2).unwrap().add(&y2).unwrap();
+            l.add(&sum.mul(&bw).unwrap().sum_all().unwrap()).unwrap()
         };
-        let obj_r = if need_boxes_grad {
-            lr.add(
-                &rx1.add(&ry1)
-                    .unwrap()
-                    .add(&rx2)
-                    .unwrap()
-                    .add(&ry2)
-                    .unwrap()
-                    .mul(&bw)
-                    .unwrap()
-                    .sum_all()
-                    .unwrap(),
-            )
-            .unwrap()
-        } else {
-            lr
-        };
-        let (gf, gr) = (obj_f.backward().unwrap(), obj_r.backward().unwrap());
+        let (gf, gr) = (
+            add_boxes(lf, (fx1, fy1, fx2, fy2)).backward().unwrap(),
+            add_boxes(lr, (rx1, ry1, rx2, ry2)).backward().unwrap(),
+        );
         assert_tensors_close(gf.get(&db_f).unwrap(), gr.get(&db_r).unwrap(), 5e-4, &format!("{tag} d_box"));
         assert_tensors_close(gf.get(&dc_f).unwrap(), gr.get(&dc_r).unwrap(), 5e-4, &format!("{tag} d_cls"));
         assert_tensors_close(gf.get(&di_f).unwrap(), gr.get(&di_r).unwrap(), 5e-4, &format!("{tag} d_iou"));

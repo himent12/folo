@@ -6,9 +6,7 @@ use folo_vision::export::onnx::{DynamicAxes, OnnxOptions};
 use folo_vision::model::Detector;
 use serde_json::json;
 
-use crate::onnx::{
-    dump, push_case, python_or_skip, randomize_and_copy, required, run_onnx_check, small_convnext_v2,
-};
+use crate::onnx::{dump, push_case, python_or_skip, randomize_and_copy, run_onnx_check, small_convnext_v2};
 use crate::*;
 
 fn images(dims: [usize; 4], seed: u64) -> Tensor {
@@ -28,12 +26,7 @@ fn depth(cfg: &ModelConfig, seed: u64) -> FoloDepthModel {
 
 #[test]
 fn depth_graphs_match_folo_in_onnxruntime() {
-    let Some(py) = onnx_python() else {
-        let why = "no ONNX Python (set FOLO_ONNX_PYTHON or create the venv at D:/folo-venvs/onnx)";
-        assert!(!required(), "FOLO_ONNX_REQUIRED is set but there is {why}");
-        eprintln!("skipped: {why}");
-        return;
-    };
+    let Some(py) = python_or_skip() else { return };
     let (dir, mut cases) = (TestDir::new("vision-onnx-depth"), Vec::new());
     let full = OnnxOptions::new(64);
     let half = OnnxOptions { half: true, ..full.clone() };

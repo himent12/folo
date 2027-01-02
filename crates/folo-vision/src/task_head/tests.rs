@@ -25,6 +25,76 @@ pub(crate) fn random_images(dims: [usize; 4], seed: u64) -> Tensor {
     Tensor::rand_uniform(dims, 0.0, 1.0, &mut Rng::seed(seed))
 }
 
+pub(crate) fn uniform(dims: &[usize], lo: f32, hi: f32, seed: u64) -> Tensor {
+    Tensor::rand_uniform(dims, lo, hi, &mut Rng::seed(seed))
+}
+
+pub(crate) fn overfit_task_config(epochs: usize, imgsz: u32, lr0: f64) -> TaskTrainConfig {
+    TaskTrainConfig {
+        epochs,
+        batch: 4,
+        nbs: 4,
+        imgsz,
+        adamw: true,
+        lr0,
+        lrf: 0.1,
+        momentum: 0.9,
+        warmup_epochs: 2.0,
+        warmup_bias_lr: lr0,
+        flip_lr: 0.0,
+        ..Default::default()
+    }
+}
+
+pub(crate) fn gpu_test_dtypes(ctx: &folo_gpu::GpuContext, f16_tol: f32) -> Vec<(DType, f32)> {
+    let mut types = vec![(DType::F32, 1e-3)];
+    if ctx.caps().shader_f16 {
+        types.push((DType::F16, f16_tol));
+    }
+    types
+}
+
+#[track_caller]
+pub(crate) fn assert_named_tensors_eq(a: &dyn Module, b: &dyn Module) {
+    for (a, b) in a.named_tensors().iter().zip(b.named_tensors()) {
+        assert_eq!((&a.name, f32v(&a.tensor)), (&b.name, f32v(&b.tensor)));
+    }
+}
+
+#[track_caller]
+pub(crate) fn assert_grad_norms_close(
+    got: &[(String, Vec<f32>)],
+    want: &[(String, Vec<f32>)],
+    tol: f32,
+    noise_scale: f32,
+) {
+    let norm = |v: &mut dyn Iterator<Item = f32>| v.map(|x| x * x).sum::<f32>().sqrt();
+    let noise = noise_scale * norm(&mut want.iter().flat_map(|(_, g)| g.iter().copied()));
+    for ((name, got), (_, want)) in got.iter().zip(want) {
+        let off = norm(&mut got.iter().zip(want).map(|(a, b)| a - b));
+        let size = norm(&mut want.iter().copied());
+        assert!(off <= tol * size + noise, "{name}: gradient off by {off} of {size}");
+    }
+}
+
+/// Trains `model` on `data` and returns the mean loss of each epoch and the trained model.
+pub(crate) fn train_task<M: TaskModel>(
+    model: M,
+    data: &dyn TaskDataset<M::Label>,
+    loss: M::LossConfig,
+    cfg: TaskTrainConfig,
+) -> (Vec<TaskLossItems>, M) {
+    let mut trainer = TaskTrainer::new(model, loss, cfg, data.len()).unwrap();
+    let mut losses = Vec::new();
+    trainer
+        .fit(data, None, |e, _, _| {
+            losses.push(e.items);
+            Ok(true)
+        })
+        .unwrap();
+    (losses, trainer.into_model().unwrap())
+}
+
 /// Weights of a trained model's size: fresh ones leave the outputs of the last layers nearly equal.
 pub(crate) fn randomize(m: &dyn Module, seed: u64) {
     let _g = no_grad();
@@ -99,9 +169,11 @@ pub(crate) fn check_loss_and_gradients<M: TaskModel>(
     assert!(loss.items.task.iter().all(|(name, v)| !name.is_empty() && *v > 0.0), "{:?}", loss.items.task);
     let grads = loss.total.backward().unwrap();
     let params = model.named_parameters();
-    let want: Vec<Vec<f32>> = params
+    let want: Vec<(String, Vec<f32>)> = params
         .iter()
-        .map(|(name, p)| f32v(grads.get(p).unwrap_or_else(|| panic!("{name} has no gradient"))))
+        .map(|(name, p)| {
+            (name.clone(), f32v(grads.get(p).unwrap_or_else(|| panic!("{name} has no gradient"))))
+        })
         .collect();
     assert!(params.iter().any(|(n, _)| is_task_tensor(n)));
     // The IoU head, which v2 detectors can have, changes the scores, so it has to learn too.
@@ -109,7 +181,7 @@ pub(crate) fn check_loss_and_gradients<M: TaskModel>(
     // A level without assigned anchors has no gradient, so each part counts over all levels.
     let part = |name: &str| ["p3.", "p4.", "p5."].iter().fold(name.to_string(), |n, p| n.replace(p, ""));
     let mut reached = std::collections::BTreeMap::new();
-    for ((name, _), g) in params.iter().zip(&want) {
+    for (name, g) in &want {
         assert!(g.iter().all(|v| v.is_finite()), "gradient of {name}");
         *reached.entry(part(name)).or_insert(false) |= g.iter().any(|v| *v != 0.0);
     }
@@ -126,15 +198,10 @@ pub(crate) fn check_loss_and_gradients<M: TaskModel>(
     assert_eq!(on_gpu.num_fg, loss.num_fg);
     assert!((on_gpu.total_value - loss.total_value).abs() < 1e-3 * loss.total_value);
     let grads = on_gpu.total.backward().unwrap();
-    let norm = |v: &mut dyn Iterator<Item = f32>| v.map(|x| x * x).sum::<f32>().sqrt();
+    let got: Vec<_> =
+        model.named_parameters().into_iter().map(|(n, p)| (n, f32v(grads.get(&p).unwrap()))).collect();
     // A bias before a norm has no effect: its gradient is the rounding error of a sum that should be zero.
-    let noise = 1e-6 * norm(&mut want.iter().flatten().copied());
-    for ((name, p), want) in model.named_parameters().into_iter().zip(&want) {
-        let got = f32v(grads.get(&p).unwrap());
-        let off = norm(&mut got.iter().zip(want).map(|(a, b)| a - b));
-        let size = norm(&mut want.iter().copied());
-        assert!(off <= tol * size + noise, "{name}: gradient off by {off} of {size}");
-    }
+    assert_grad_norms_close(&got, &want, tol, 1e-6);
 }
 
 /// The running statistics of a model's norms.

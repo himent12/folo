@@ -82,12 +82,8 @@ impl FoloDepthModel {
             detector.arch()
         );
         detector.set_imgsz(cfg.imgsz);
-        let mut model = Self::from_detector(detector, cfg.range, &mut rng)?;
-        if file.file_metadata().fused() && purpose == Purpose::Inference {
-            model.fuse()?;
-        }
-        task_head::load(file, &model, purpose)?;
-        Ok(model)
+        let model = Self::from_detector(detector, cfg.range, &mut rng)?;
+        task_head::finish_from_file(file, purpose, model, Self::fuse)
     }
 
     /// Opens a `.folo` file for inference.

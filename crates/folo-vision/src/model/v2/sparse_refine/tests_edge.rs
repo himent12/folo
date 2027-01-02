@@ -12,30 +12,16 @@ use super::layer::GEO_MLP_MAX_ROWS;
 use super::sample::{
     box_geometry_embedding, build_anchor_table, decode_topk_boxes, pairwise_box_relations_xyxy,
 };
+use super::tests::{assert_plan_replays, randomize_sparse, sq_mean_loss, tiny_train_data, tiny_v2_train_cfg};
 use super::*;
 use crate::boxes::Xyxy;
 use crate::model::HeadMode;
 use crate::model::v2::{FoloV2Config, FoloV2Model};
 use crate::test_util::{
     assert_all_params_finite_nonzero, assert_tensors_close, copy_matching_state, copy_uniform, f32v,
-    hardware_gpu, randomize_linear, tiny_synth_dataset,
+    hardware_gpu,
 };
-use crate::train::{
-    AutoBatchRequest, TrainConfig, TrainData, TrainOptions, Trainer, estimate_training_footprint,
-};
-
-fn randomize_sparse(sp: &SparseQueryRefiner, rng: &mut Rng) {
-    let _g = no_grad();
-    for blk in sp.layers.items() {
-        copy_uniform(&blk.gamma1, -0.25, 0.25, rng);
-        copy_uniform(&blk.gamma2, -0.25, 0.25, rng);
-    }
-    randomize_linear(&sp.delta_box, 0.08, 0.05, rng);
-    randomize_linear(&sp.delta_cls, 0.08, 0.05, rng);
-    if let Some(di) = &sp.delta_iou {
-        randomize_linear(di, 0.08, 0.05, rng);
-    }
-}
+use crate::train::{AutoBatchRequest, TrainConfig, TrainOptions, Trainer, estimate_training_footprint};
 
 #[test]
 fn sparse_refine_cross_class_transfer_and_row_matching() {
@@ -74,55 +60,49 @@ fn sparse_refine_cross_class_transfer_and_row_matching() {
     let src_b = f32v(src.head.sparse.as_ref().unwrap().delta_cls.bias.as_ref().unwrap());
     let row = |vals: &[f32], r: usize| vals[r * d_q..(r + 1) * d_q].to_vec();
 
-    // 1. Reordered same-count classes: false keeps fresh zeros, true permutes rows exactly.
-    let reordered = ["bird", "cat", "dog"];
-    for match_cls in [false, true] {
-        let cfg = FoloV2Config::new("n", 3).unwrap().with_sparse_refine_k(32).with_sparse_refine_layers(1);
-        let mut dst = FoloV2Model::with_rng(cfg, &mut Rng::seed(20)).unwrap();
-        dst.set_classes(reordered.iter().map(|&s| s.into()).collect()).unwrap();
+    let run_transfer = |classes: &[&str], seed: u64, match_cls: bool| {
+        let cfg = FoloV2Config::new("n", classes.len())
+            .unwrap()
+            .with_sparse_refine_k(32)
+            .with_sparse_refine_layers(1);
+        let mut dst = FoloV2Model::with_rng(cfg, &mut Rng::seed(seed)).unwrap();
+        dst.set_classes(classes.iter().map(|&s| s.into()).collect()).unwrap();
         let (_, cls_rep) = dst.transfer_from_with_options(&file, false, match_cls).unwrap();
         let sp = dst.head.sparse.as_ref().unwrap();
-        let dw = f32v(&sp.delta_cls.weight);
-        let db = f32v(sp.delta_cls.bias.as_ref().unwrap());
+        (f32v(&sp.delta_cls.weight), f32v(sp.delta_cls.bias.as_ref().unwrap()), cls_rep)
+    };
+    let all_zero = |v: &[f32]| v.iter().all(|&x| x == 0.0);
+
+    // 1. Reordered same-count classes: false keeps fresh zeros, true permutes rows exactly.
+    for match_cls in [false, true] {
+        let (dw, db, cls_rep) = run_transfer(&["bird", "cat", "dog"], 20, match_cls);
         if !match_cls {
-            assert!(cls_rep.is_none());
-            assert!(dw.iter().all(|&v| v == 0.0), "reordered match=false leaked misaligned weights");
-            assert!(db.iter().all(|&v| v == 0.0), "reordered match=false leaked misaligned bias");
+            assert!(cls_rep.is_none() && all_zero(&dw) && all_zero(&db), "reordered match=false leaked");
         } else {
             assert_eq!(cls_rep.unwrap().matched_classes, 3);
-            assert_eq!(row(&dw, 0), row(&src_w, 2)); // bird
-            assert_eq!(row(&dw, 1), row(&src_w, 0)); // cat
-            assert_eq!(row(&dw, 2), row(&src_w, 1)); // dog
+            assert_eq!(
+                (row(&dw, 0), row(&dw, 1), row(&dw, 2)),
+                (row(&src_w, 2), row(&src_w, 0), row(&src_w, 1))
+            );
             assert_eq!(db, vec![src_b[2], src_b[0], src_b[1]]);
         }
     }
 
     // 2. Unmatched same-count classes: both false and true stay at fresh zero-init.
     for match_cls in [false, true] {
-        let cfg = FoloV2Config::new("n", 3).unwrap().with_sparse_refine_k(32).with_sparse_refine_layers(1);
-        let mut dst = FoloV2Model::with_rng(cfg, &mut Rng::seed(21)).unwrap();
-        dst.set_classes(["car", "bus", "truck"].map(String::from).to_vec()).unwrap();
-        dst.transfer_from_with_options(&file, false, match_cls).unwrap();
-        let sp = dst.head.sparse.as_ref().unwrap();
-        assert!(f32v(&sp.delta_cls.weight).iter().all(|&v| v == 0.0));
-        assert!(f32v(sp.delta_cls.bias.as_ref().unwrap()).iter().all(|&v| v == 0.0));
+        let (dw, db, _) = run_transfer(&["car", "bus", "truck"], 21, match_cls);
+        assert!(all_zero(&dw) && all_zero(&db));
     }
 
     // 3. Different-count classes: false stays fresh zero; true copies matched "dog" row only.
     for match_cls in [false, true] {
-        let cfg = FoloV2Config::new("n", 2).unwrap().with_sparse_refine_k(32).with_sparse_refine_layers(1);
-        let mut dst = FoloV2Model::with_rng(cfg, &mut Rng::seed(22)).unwrap();
-        dst.set_classes(["dog", "plane"].map(String::from).to_vec()).unwrap();
-        let (_, cls_rep) = dst.transfer_from_with_options(&file, false, match_cls).unwrap();
-        let sp = dst.head.sparse.as_ref().unwrap();
-        let dw = f32v(&sp.delta_cls.weight);
-        let db = f32v(sp.delta_cls.bias.as_ref().unwrap());
+        let (dw, db, cls_rep) = run_transfer(&["dog", "plane"], 22, match_cls);
         if !match_cls {
-            assert!(dw.iter().all(|&v| v == 0.0) && db.iter().all(|&v| v == 0.0));
+            assert!(all_zero(&dw) && all_zero(&db));
         } else {
             assert_eq!(cls_rep.unwrap().matched_classes, 1);
-            assert_eq!(row(&dw, 0), row(&src_w, 1)); // dog
-            assert!(row(&dw, 1).iter().all(|&v| v == 0.0)); // plane (unmatched)
+            assert_eq!(row(&dw, 0), row(&src_w, 1));
+            assert!(all_zero(&row(&dw, 1)));
             assert_eq!(db, vec![src_b[1], 0.0]);
         }
     }
@@ -306,86 +286,54 @@ fn sparse_refine_disable_override_clears_layers_on_transfer() {
 
     // Disabling sparse refine via v2_sparse_refine_k = Some(0) during transfer clears source layers cleanly.
     let tmp = TestDir::new("folo-sparse-disable-override");
-    let src_cfg = FoloV2Config::new("n", 2).unwrap().with_sparse_refine_k(32).with_sparse_refine_layers(2);
-    let mut src = FoloV2Model::with_rng(src_cfg, &mut Rng::seed(3)).unwrap();
-    src.set_classes(vec!["circle".into(), "square".into()]).unwrap();
-    let src_path = tmp.join("src_sparse.folo");
-    src.save(&src_path).unwrap();
+    let save_src = |name: &str, cfg: FoloV2Config, seed: u64| {
+        let mut s = FoloV2Model::with_rng(cfg, &mut Rng::seed(seed)).unwrap();
+        s.set_classes(vec!["circle".into(), "square".into()]).unwrap();
+        let p = tmp.join(name);
+        s.save(&p).unwrap();
+        p
+    };
+    let src_path = save_src(
+        "src_sparse.folo",
+        FoloV2Config::new("n", 2).unwrap().with_sparse_refine_k(32).with_sparse_refine_layers(2),
+        3,
+    );
+    let plain_path = save_src("src_plain.folo", FoloV2Config::new("n", 2).unwrap(), 4);
 
-    let classes = ["circle", "square"];
-    let mut cfg = TrainConfig::for_arch("folo2-n");
-    cfg.imgsz = 64;
-    cfg.batch = 2;
-    cfg.epochs = 1;
-    cfg.workers = 0;
-    cfg.device = "cpu".into();
+    let mk_trainer = |cfg: TrainConfig, name: &str, seed: u64, weights: std::path::PathBuf| {
+        let run_dir = tmp.join(name);
+        Trainer::new(
+            cfg,
+            tiny_train_data(2, 2, seed),
+            TrainOptions { run_dir: Some(run_dir.clone()), weights: Some(weights), ..Default::default() },
+        )
+        .map(|t| (t, run_dir))
+    };
+
+    let mut cfg = tiny_v2_train_cfg();
     cfg.v2_sparse_refine_k = Some(0);
-    cfg.augment = folo_data::augment::AugmentConfig::none();
     assert!(cfg.validate().is_ok());
 
-    let run_dir = tmp.join("run_disable");
-    let mut trainer = Trainer::new(
-        cfg,
-        TrainData {
-            train: tiny_synth_dataset(2, &classes, 64, 51),
-            val: tiny_synth_dataset(2, &classes, 64, 52),
-            classes: classes.iter().map(|&s| s.into()).collect(),
-        },
-        TrainOptions { run_dir: Some(run_dir.clone()), weights: Some(src_path), ..TrainOptions::default() },
-    )
-    .unwrap();
+    let (mut trainer, run_dir) = mk_trainer(cfg, "run_disable", 51, src_path.clone()).unwrap();
     let _ = trainer.run().unwrap();
     let loaded = FoloV2Model::open(run_dir.join("weights/last.folo")).unwrap();
     assert_eq!((loaded.config().sparse_refine_k, loaded.config().sparse_refine_layers), (0, 0));
     assert!(loaded.head.sparse.is_none());
 
     // Fine-tuning a k=32, layers=2 checkpoint with ONLY v2_sparse_refine_layers=Some(1) inherits k=32 cleanly.
-    let mut cfg_layers_only = TrainConfig::for_arch("folo2-n");
-    cfg_layers_only.imgsz = 64;
-    cfg_layers_only.batch = 2;
-    cfg_layers_only.epochs = 1;
-    cfg_layers_only.workers = 0;
-    cfg_layers_only.device = "cpu".into();
+    let mut cfg_layers_only = tiny_v2_train_cfg();
     cfg_layers_only.v2_sparse_refine_layers = Some(1);
-    cfg_layers_only.augment = folo_data::augment::AugmentConfig::none();
-    let run_inherit = tmp.join("run_inherit");
-    let mut trainer_inherit = Trainer::new(
-        cfg_layers_only.clone(),
-        TrainData {
-            train: tiny_synth_dataset(2, &classes, 64, 53),
-            val: tiny_synth_dataset(2, &classes, 64, 54),
-            classes: classes.iter().map(|&s| s.into()).collect(),
-        },
-        TrainOptions {
-            run_dir: Some(run_inherit.clone()),
-            weights: Some(tmp.join("src_sparse.folo")),
-            ..TrainOptions::default()
-        },
-    )
-    .unwrap();
+    let (mut trainer_inherit, run_inherit) =
+        mk_trainer(cfg_layers_only.clone(), "run_inherit", 53, src_path).unwrap();
     let _ = trainer_inherit.run().unwrap();
     let inherited = FoloV2Model::open(run_inherit.join("weights/last.folo")).unwrap();
     assert_eq!((inherited.config().sparse_refine_k, inherited.config().sparse_refine_layers), (32, 1));
 
     // Fine-tuning a k=0 checkpoint with ONLY v2_sparse_refine_layers=Some(1) is still rejected after load.
-    let mut plain_src = FoloV2Model::with_rng(FoloV2Config::new("n", 2).unwrap(), &mut Rng::seed(4)).unwrap();
-    plain_src.set_classes(vec!["circle".into(), "square".into()]).unwrap();
-    let plain_path = tmp.join("src_plain.folo");
-    plain_src.save(&plain_path).unwrap();
-    let err = Trainer::new(
-        cfg_layers_only,
-        TrainData {
-            train: tiny_synth_dataset(2, &classes, 64, 55),
-            val: tiny_synth_dataset(2, &classes, 64, 56),
-            classes: classes.iter().map(|&s| s.into()).collect(),
-        },
-        TrainOptions {
-            run_dir: Some(tmp.join("run_reject")),
-            weights: Some(plain_path),
-            ..TrainOptions::default()
-        },
+    assert!(
+        mk_trainer(cfg_layers_only, "run_reject", 55, plain_path).is_err(),
+        "k=0 checkpoint with v2_sparse_refine_layers=1 must fail validation"
     );
-    assert!(err.is_err(), "k=0 checkpoint with v2_sparse_refine_layers=1 must fail validation");
 }
 
 #[test]
@@ -485,16 +433,7 @@ fn sparse_refine_optim_groups_zero_layers_and_gpu_plans() {
     randomize_sparse(m0.head.sparse.as_ref().unwrap(), &mut rng);
     let x = Tensor::rand_uniform([1, 3, 64, 64], 0.0, 1.0, &mut rng);
     let out0 = m0.forward(&x).unwrap();
-    let g0 = out0
-        .box_raw
-        .square()
-        .unwrap()
-        .mean_all()
-        .unwrap()
-        .add(&out0.cls_raw.square().unwrap().mean_all().unwrap())
-        .unwrap()
-        .backward()
-        .unwrap();
+    let g0 = sq_mean_loss(&out0.box_raw, &out0.cls_raw, None).backward().unwrap();
     assert_all_params_finite_nonzero(m0.head.sparse.as_ref().unwrap(), &g0, 1e-10);
 
     // 3. GPU ForwardPlans without iou_head (F32 + F16 weights).
@@ -512,13 +451,8 @@ fn sparse_refine_optim_groups_zero_layers_and_gpu_plans() {
     let x_gpu = x.to_device(dev).unwrap();
     {
         let _g = no_grad();
-        let p0 = gpu_f32.forward(&x_gpu).unwrap();
-        let p1 = gpu_f32.forward(&x_gpu).unwrap();
-        let p2 = gpu_f32.forward(&x_gpu).unwrap();
+        let p0 = assert_plan_replays(&gpu_f32, &x_gpu, "no-iou F32");
         assert!(p0.iou_raw.is_none());
-        assert_eq!(f32v(&p0.box_raw), f32v(&p1.box_raw));
-        assert_eq!(f32v(&p1.box_raw), f32v(&p2.box_raw));
-        assert!(gpu_f32.plan_replays() >= 1, "no-iou F32 plan refusal={:?}", gpu_f32.plan_refusal());
     }
     if ctx.caps().shader_f16 {
         let mut gpu_f16 = cpu_m.fused_eval_clone().unwrap();
@@ -527,14 +461,9 @@ fn sparse_refine_optim_groups_zero_layers_and_gpu_plans() {
         gpu_f16.set_forward_plans(true);
         let x16 = x_gpu.to_dtype(DType::F16).unwrap();
         let _g = no_grad();
-        let p0 = gpu_f16.forward(&x16).unwrap();
-        let p1 = gpu_f16.forward(&x16).unwrap();
-        let p2 = gpu_f16.forward(&x16).unwrap();
+        let p0 = assert_plan_replays(&gpu_f16, &x16, "no-iou F16");
         assert_eq!((p0.box_raw.dtype(), p0.cls_raw.dtype()), (DType::F16, DType::F16));
         assert!(f32v(&p0.box_raw).iter().all(|v| v.is_finite()));
-        assert_eq!(f32v(&p0.box_raw), f32v(&p1.box_raw));
-        assert_eq!(f32v(&p1.box_raw), f32v(&p2.box_raw));
-        assert!(gpu_f16.plan_replays() >= 1, "no-iou F16 plan refusal={:?}", gpu_f16.plan_refusal());
     }
 }
 
@@ -580,26 +509,25 @@ fn sparse_refine_layer_boxes_shape_validation_and_amp_f16_parity() {
 
     // 1. Mismatched `boxes_xyxy` shapes fail with `Error::Invalid` on CPU and GPU before either path runs.
     let bad_shapes: &[&[usize]] = &[&[2, 1, 4], &[1, 18, 4], &[2, 18, 5], &[2, 18]];
-    for &shape in bad_shapes {
-        let bad = Tensor::zeros(shape);
-        assert!(
-            matches!(blk_cpu.forward_with_boxes_and_mask(&x_c, &bad, None), Err(Error::Invalid(_))),
-            "CPU expected Error::Invalid for boxes shape {shape:?}"
-        );
-    }
+    let check_bad = |blk: &SparseRefineLayer, x: &Tensor, to_dev: Option<folo_core::Device>, label: &str| {
+        for &shape in bad_shapes {
+            let mut bad = Tensor::zeros(shape);
+            if let Some(d) = to_dev {
+                bad = bad.to_device(d).unwrap();
+            }
+            assert!(
+                matches!(blk.forward_with_boxes_and_mask(x, &bad, None), Err(Error::Invalid(_))),
+                "{label} expected Error::Invalid for boxes shape {shape:?}"
+            );
+        }
+    };
+    check_bad(&blk_cpu, &x_c, None, "CPU");
 
     let Some((dev, ctx)) = hardware_gpu() else { return };
     let mut blk_check = SparseRefineLayer::new(64, 2, &mut Init::new(&mut Rng::seed(112))).unwrap();
     copy_matching_state(&blk_cpu, &blk_check);
     blk_check.to_device(dev).unwrap();
-    let x_check = x_c.to_device(dev).unwrap();
-    for &shape in bad_shapes {
-        let bad_g = Tensor::zeros(shape).to_device(dev).unwrap();
-        assert!(
-            matches!(blk_check.forward_with_boxes_and_mask(&x_check, &bad_g, None), Err(Error::Invalid(_))),
-            "GPU expected Error::Invalid for boxes shape {shape:?}"
-        );
-    }
+    check_bad(&blk_check, &x_c.to_device(dev).unwrap(), Some(dev), "GPU");
 
     // 2. Direct GPU parity of `forward_with_boxes_and_mask` (fused `try_sparse_geo_bias`) vs
     //    `forward_with_geo_and_mask` (unfused `pairwise_box_relations_xyxy` + `project_geo_bias_with_chunk`)
@@ -635,37 +563,28 @@ fn sparse_refine_layer_boxes_shape_validation_and_amp_f16_parity() {
 
     // 2a. AMP (`with_autocast(true)`) + `GradScaler` (65536x scale): both paths keep geo MLP strictly F32.
     if ctx.caps().shader_f16 {
-        let (blk_fus, blk_unf) = make_pair(120, false);
-        let (qf, bxf) = (
-            q_c.to_device(dev).unwrap().detach().requires_grad_(),
-            bx_c.to_device(dev).unwrap().detach().requires_grad_(),
-        );
-        let (qu, bxu) = (
-            q_c.to_device(dev).unwrap().detach().requires_grad_(),
-            bx_c.to_device(dev).unwrap().detach().requires_grad_(),
-        );
+        let leaf = |t: &Tensor| t.to_device(dev).unwrap().detach().requires_grad_();
         let up_g = up_c.to_device(dev).unwrap();
+
+        let (blk_fus, blk_unf) = make_pair(120, false);
+        let ((qf, bxf), (qu, bxu)) = ((leaf(&q_c), leaf(&bx_c)), (leaf(&q_c), leaf(&bx_c)));
         let scaler = GradScaler::new();
         let scale = scaler.scale() as f32;
-
-        let (yf, gf) = with_autocast(true, || {
-            let y = blk_fus.forward_with_boxes_and_mask(&qf, &bxf, None).unwrap();
-            let loss = y.mul(&up_g).unwrap().sum_all().unwrap().mul_scalar(scale).unwrap();
-            let g = loss.backward().unwrap();
+        let run_amp = |y: Tensor| {
+            let g = y.mul(&up_g).unwrap().sum_all().unwrap().mul_scalar(scale).unwrap().backward().unwrap();
             (y, g)
-        });
+        };
+        let (yf, gf) =
+            with_autocast(true, || run_amp(blk_fus.forward_with_boxes_and_mask(&qf, &bxf, None).unwrap()));
         let (yu, gu) = with_autocast(true, || {
             let geo_rel = with_autocast(false, || pairwise_box_relations_xyxy(&bxu)).unwrap();
-            let y = blk_unf.forward_with_geo_and_mask(&qu, &geo_rel, None).unwrap();
-            let loss = y.mul(&up_g).unwrap().sum_all().unwrap().mul_scalar(scale).unwrap();
-            let g = loss.backward().unwrap();
-            (y, g)
+            run_amp(blk_unf.forward_with_geo_and_mask(&qu, &geo_rel, None).unwrap())
         });
         assert_eq!((yf.dtype(), yu.dtype()), (DType::F32, DType::F32));
         assert_tensors_close(&yf, &yu, 5e-4, "amp fwd");
 
-        let mut f_grads: Vec<Tensor> = vec![gf.get(&qf).unwrap().clone(), gf.get(&bxf).unwrap().clone()];
-        let mut u_grads: Vec<Tensor> = vec![gu.get(&qu).unwrap().clone(), gu.get(&bxu).unwrap().clone()];
+        let mut f_grads = vec![gf.get(&qf).unwrap().clone(), gf.get(&bxf).unwrap().clone()];
+        let mut u_grads = vec![gu.get(&qu).unwrap().clone(), gu.get(&bxu).unwrap().clone()];
         let names: Vec<String> = blk_fus
             .named_parameters()
             .into_iter()
@@ -676,10 +595,10 @@ fn sparse_refine_layer_boxes_shape_validation_and_amp_f16_parity() {
                 name
             })
             .collect();
-        let f_refs: Vec<&Tensor> = f_grads.iter().collect();
-        let u_refs: Vec<&Tensor> = u_grads.iter().collect();
-        assert!(unscale_(&f_refs, scaler.inv_scale()).unwrap(), "fused AMP grads overflowed");
-        assert!(unscale_(&u_refs, scaler.inv_scale()).unwrap(), "unfused AMP grads overflowed");
+        for (grads, tag) in [(&f_grads, "fused"), (&u_grads, "unfused")] {
+            let refs: Vec<&Tensor> = grads.iter().collect();
+            assert!(unscale_(&refs, scaler.inv_scale()).unwrap(), "{tag} AMP grads overflowed");
+        }
         assert_tensors_close(&f_grads[0], &u_grads[0], 2e-3, "amp dq");
         assert_tensors_close(&f_grads[1], &u_grads[1], 2e-3, "amp dboxes");
         for (idx, name) in names.iter().enumerate() {
@@ -688,14 +607,7 @@ fn sparse_refine_layer_boxes_shape_validation_and_amp_f16_parity() {
 
         // 2b. Native F16 layer weights (no autocast): fused and unfused agree on forward & grads.
         let (blk_fus16, blk_unf16) = make_pair(130, true);
-        let (qf16, bxf16) = (
-            q_c.to_device(dev).unwrap().detach().requires_grad_(),
-            bx_c.to_device(dev).unwrap().detach().requires_grad_(),
-        );
-        let (qu16, bxu16) = (
-            q_c.to_device(dev).unwrap().detach().requires_grad_(),
-            bx_c.to_device(dev).unwrap().detach().requires_grad_(),
-        );
+        let ((qf16, bxf16), (qu16, bxu16)) = ((leaf(&q_c), leaf(&bx_c)), (leaf(&q_c), leaf(&bx_c)));
         let yf16 = blk_fus16.forward_with_boxes_and_mask(&qf16, &bxf16, None).unwrap();
         let gf16 = yf16.backward_with(&up_g).unwrap();
         let geo16 = pairwise_box_relations_xyxy(&bxu16).unwrap();

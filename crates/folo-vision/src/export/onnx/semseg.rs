@@ -4,7 +4,7 @@ use folo_nn::Module;
 
 use super::graph::Graph;
 use super::proto::{AttrValue, DataType, Dim};
-use super::{DynamicAxes, INPUT, OnnxExport, OnnxOptions, add_graph_metadata, onnx_val};
+use super::{DynamicAxes, INPUT, OnnxExport, OnnxOptions, add_graph_metadata, check_mapped, onnx_val};
 use crate::error::{Error, Result};
 use crate::model::Detector;
 use crate::semseg::FoloSemSegModel;
@@ -67,9 +67,7 @@ impl FoloSemSegModel {
             output = g.softmax("scores", &full, 1);
             stride = 1;
         }
-        if let Some(t) = self.named_tensors().iter().find(|t| !g.used.contains(&t.name)) {
-            return Err(Error::Unsupported(format!("ONNX export: tensor `{}` is not mapped", t.name)));
-        }
+        check_mapped(&g, self.named_tensors(), |_| false)?;
 
         let (batch, height, width) = axes.input_dims(opts);
         let side = |input: &Dim, name: &str| match input {

@@ -218,6 +218,66 @@ pub struct TaskTrainer<M: TaskModel> {
     unreadable: BTreeMap<usize, String>,
 }
 
+/// Shared [`Stepper`] delegate methods (`model`, `into_model`, `steps`, `unreadable`, `update`) for
+/// [`TaskTrainer`], [`crate::semseg::SemSegTrainer`], and [`crate::depth::DepthTrainer`].
+macro_rules! stepper_accessors {
+    ($model:ty, $trainer:literal) => {
+        crate::task_head::stepper_accessors!($model, $trainer, "");
+    };
+    ($model:ty, $trainer:literal, $update_extra:literal) => {
+        #[doc = concat!(
+            "The weights to use: the average when `ema` is on, else the model being trained. Both are in evaluation mode during and after [`",
+            $trainer,
+            "::fit`]; the model being trained is in training mode after a [`",
+            $trainer,
+            "::step`]."
+        )]
+        pub fn model(&self) -> &$model {
+            self.stepper.best()
+        }
+
+        #[doc = concat!("Ends the training and returns the weights of [`", $trainer, "::model`], in evaluation mode.")]
+        pub fn into_model(self) -> Result<$model> {
+            self.stepper.into_model()
+        }
+
+        /// Optimizer steps so far.
+        pub fn steps(&self) -> u64 {
+            self.stepper.steps()
+        }
+
+        /// Training images that could not be read so far, by index, with the reason. Others took their places.
+        pub fn unreadable(&self) -> &BTreeMap<usize, String> {
+            &self.unreadable
+        }
+
+        #[doc = concat!(
+            "Steps the optimizer with the gradients summed so far, if any. Fails when one is not finite. The gradients are then dropped, and the model is what it was before the first of their batches.",
+            $update_extra
+        )]
+        pub fn update(&mut self) -> Result<()> {
+            self.stepper.update()
+        }
+    };
+}
+pub(crate) use stepper_accessors;
+
+/// Checks that a training split has the exact image count the trainer was initialized for.
+pub(crate) fn check_train_len(have: usize, want: usize) -> Result<()> {
+    if have != want {
+        return Err(Error::Dataset(format!("the trainer was made for {want} images, not {have}")));
+    }
+    Ok(())
+}
+
+/// Checks that an optional validation split uses the same class names as the training split.
+pub(crate) fn check_val_classes(train: &[String], val: Option<&[String]>) -> Result<()> {
+    if val.is_some_and(|v| v != train) {
+        return Err(Error::Dataset("the training and validation splits have different class names".into()));
+    }
+    Ok(())
+}
+
 impl<M: TaskModel> TaskTrainer<M> {
     /// A trainer for `num_images` training images per epoch. The model takes over `cfg.imgsz` as its image size.
     pub fn new(mut model: M, loss: M::LossConfig, cfg: TaskTrainConfig, num_images: usize) -> Result<Self> {
@@ -229,26 +289,7 @@ impl<M: TaskModel> TaskTrainer<M> {
         Ok(TaskTrainer { stepper, loss, cfg, num_images, unreadable: BTreeMap::new() })
     }
 
-    /// The weights to use: the average when `ema` is on, else the model being trained. Both are in evaluation mode
-    /// during and after [`TaskTrainer::fit`]; the model being trained is in training mode after a [`TaskTrainer::step`].
-    pub fn model(&self) -> &M {
-        self.stepper.best()
-    }
-
-    /// Ends the training and returns the weights of [`TaskTrainer::model`], in evaluation mode.
-    pub fn into_model(self) -> Result<M> {
-        self.stepper.into_model()
-    }
-
-    /// Optimizer steps so far.
-    pub fn steps(&self) -> u64 {
-        self.stepper.steps()
-    }
-
-    /// Training images that could not be read so far, by index, with the reason. Others took their places.
-    pub fn unreadable(&self) -> &BTreeMap<usize, String> {
-        &self.unreadable
-    }
+    stepper_accessors!(M, "TaskTrainer");
 
     /// One forward and backward pass. The optimizer steps once enough batches are summed.
     ///
@@ -269,12 +310,6 @@ impl<M: TaskModel> TaskTrainer<M> {
         Ok(kept.expect("a finished step had a loss"))
     }
 
-    /// Steps the optimizer with the gradients summed so far, if any. Fails when one is not finite. The gradients are then
-    /// dropped, and the model is what it was after the last step.
-    pub fn update(&mut self) -> Result<()> {
-        self.stepper.update()
-    }
-
     /// Trains for all epochs, and gives the model the class names of the training split. That split must have the
     /// number of images the trainer was made for, which sets the length of the schedule.
     ///
@@ -289,16 +324,9 @@ impl<M: TaskModel> TaskTrainer<M> {
         for data in [Some(train), val].into_iter().flatten() {
             check_dataset(&self.stepper.model, data)?;
         }
-        if train.len() != self.num_images {
-            let (have, want) = (train.len(), self.num_images);
-            return Err(Error::Dataset(format!("the trainer was made for {want} images, not {have}")));
-        }
+        check_train_len(train.len(), self.num_images)?;
         let classes = train.class_names();
-        if val.is_some_and(|val| val.class_names() != classes) {
-            return Err(Error::Dataset(
-                "the training and validation splits have different class names".into(),
-            ));
-        }
+        check_val_classes(classes, val.map(TaskDataset::class_names))?;
         self.stepper.configure(|m| Ok(m.detector_mut().set_classes(classes.to_vec())?))?;
         let loader = TaskLoaderConfig {
             batch_size: self.cfg.batch,

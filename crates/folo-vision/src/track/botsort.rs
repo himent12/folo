@@ -86,12 +86,6 @@ pub(super) struct BotCore<F> {
     embeddings: Embeddings,
 }
 
-impl Default for BotSortTracker {
-    fn default() -> Self {
-        BotSortTracker::new(BotSortConfig::default()).expect("default BotSortConfig is valid")
-    }
-}
-
 /// The settings and one frame's embeddings by canonical detection index.
 struct Matcher<'a> {
     cfg: &'a BotSortConfig,
@@ -150,51 +144,13 @@ impl<F: BoxFilter> TwoStagePolicy<F, Appearance> for Matcher<'_> {
     }
 }
 
-impl BotSortTracker {
-    /// Create a new tracker with validated [`BotSortConfig`].
-    pub fn new(cfg: BotSortConfig) -> Result<Self> {
-        cfg.validate()?;
-        Ok(BotSortTracker { core: BotCore::new(cfg) })
-    }
-
-    /// The tracker's configuration.
-    pub fn config(&self) -> &BotSortConfig {
-        &self.core.cfg
-    }
-
-    /// Whether [`FrameContext::with_image`] would change the result.
-    pub fn uses_pixels(&self) -> bool {
-        self.core.cfg.uses_pixels()
-    }
-
-    super::tracker_accessors!(core.store);
-
-    /// Clear all tracks and the last frame, and reset the frame and track ID counters.
-    pub fn reset(&mut self) {
-        self.core.reset();
-    }
-
-    /// Process one frame's detections without pixels, so without camera motion compensation or color.
-    pub fn update(&mut self, detections: &[Detection]) -> Vec<TrackedDetection> {
-        self.step(detections, &FrameContext::new())
-    }
-
-    /// Process one frame's detections and what else is known about the frame. Returns active confirmed tracks sorted
-    /// by ascending `track_id`. On an error the tracker is unchanged.
-    pub fn update_with(
-        &mut self,
-        detections: &[Detection],
-        frame: &FrameContext<'_>,
-    ) -> Result<Vec<TrackedDetection>> {
-        frame.check(detections.len())?;
-        Ok(self.step(detections, frame))
-    }
-
-    fn step(&mut self, detections: &[Detection], frame: &FrameContext<'_>) -> Vec<TrackedDetection> {
-        self.core.step(detections.iter().enumerate().map(Candidate::<crate::Xyxy>::new), frame);
-        self.active_tracks()
-    }
-}
+super::impl_core_tracker!(
+    BotSortTracker,
+    BotSortConfig,
+    BotCore,
+    update_doc: "Process one frame's detections without pixels, so without camera motion compensation or color.",
+    update_with_doc: "Process one frame's detections and what else is known about the frame. Returns active confirmed tracks sorted by ascending `track_id`. On an error the tracker is unchanged."
+);
 
 impl<F: BoxFilter + Warp> BotCore<F> {
     /// `cfg` must be valid.

@@ -100,8 +100,7 @@ fn copy_strided_to_f32<T: Copy>(
     }
 }
 
-/// Serial, zero-Rayon gather of an `F32` or `F16` CPU view (contiguous or strided) into `dst`.
-fn gather_cpu_f32_into(v: &View<'_>, dst: &mut [f32], op: &'static str) -> CoreResult<()> {
+fn checked_cpu_storage<'a>(v: &View<'a>, op: &'static str) -> CoreResult<&'a CpuStorage> {
     let cpu = v.storage.as_cpu(op)?;
     if !v.layout.fits(cpu.len()) {
         return Err(CoreError::InvalidShape {
@@ -110,6 +109,12 @@ fn gather_cpu_f32_into(v: &View<'_>, dst: &mut [f32], op: &'static str) -> CoreR
             msg: "view exceeds storage bounds".into(),
         });
     }
+    Ok(cpu)
+}
+
+/// Serial, zero-Rayon gather of an `F32` or `F16` CPU view (contiguous or strided) into `dst`.
+fn gather_cpu_f32_into(v: &View<'_>, dst: &mut [f32], op: &'static str) -> CoreResult<()> {
+    let cpu = checked_cpu_storage(v, op)?;
     if v.layout.numel() != dst.len() {
         return Err(CoreError::InvalidShape {
             op,
@@ -162,17 +167,9 @@ impl PreparedInput {
     }
 
     fn prepare(v: &View<'_>, scratch: Option<Vec<f32>>, elems: usize, op: &'static str) -> CoreResult<Self> {
-        let cpu = v.storage.as_cpu(op)?;
-        if !v.layout.fits(cpu.len()) {
-            return Err(CoreError::InvalidShape {
-                op,
-                shape: v.layout.shape().clone(),
-                msg: "view exceeds storage bounds".into(),
-            });
-        }
-        if let CpuStorage::F32(_) = cpu
-            && let Some(range) = v.layout.contiguous_range()
-            && range.len() == elems
+        let cpu = checked_cpu_storage(v, op)?;
+        if matches!(cpu, CpuStorage::F32(_))
+            && let Some(range) = v.layout.contiguous_range().filter(|r| r.len() == elems)
         {
             return Ok(Self::Borrowed(range));
         }
@@ -187,17 +184,8 @@ impl PreparedInput {
         elems: usize,
         op: &'static str,
     ) -> CoreResult<&'a [f32]> {
-        let cpu = v.storage.as_cpu(op)?;
-        if !v.layout.fits(cpu.len()) {
-            return Err(CoreError::InvalidShape {
-                op,
-                shape: v.layout.shape().clone(),
-                msg: "view exceeds storage bounds".into(),
-            });
-        }
-        if let CpuStorage::F32(src) = cpu
-            && let Some(range) = v.layout.contiguous_range()
-            && range.len() == elems
+        if let CpuStorage::F32(src) = checked_cpu_storage(v, op)?
+            && let Some(range) = v.layout.contiguous_range().filter(|r| r.len() == elems)
         {
             return Ok(&src[range]);
         }

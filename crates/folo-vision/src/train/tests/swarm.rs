@@ -263,31 +263,17 @@ fn local_swarm_graceful_stop_and_input_validation() {
     assert_eq!((summary.status, summary.epochs_completed), (RunStatus::Stopped, 1));
 
     // Input validation guards.
-    assert!(matches!(
-        LocalSwarmTrainer::new(cfg.clone(), vec![Device::Cpu], data.clone(), TrainOptions::default()),
-        Err(Error::Config(_))
-    ));
-    assert!(matches!(
-        LocalSwarmTrainer::new(
-            cfg.clone(),
-            vec![Device::Cpu, Device::Gpu(0)],
-            data.clone(),
-            TrainOptions::default()
-        ),
-        Err(Error::Config(_))
-    ));
-    assert!(matches!(
-        LocalSwarmTrainer::new(
-            cfg.clone(),
-            vec![Device::Gpu(0), Device::Gpu(0)],
-            data.clone(),
-            TrainOptions::default()
-        ),
-        Err(Error::Config(_))
-    ));
+    for devices in
+        [vec![Device::Cpu], vec![Device::Cpu, Device::Gpu(0)], vec![Device::Gpu(0), Device::Gpu(0)]]
+    {
+        assert!(matches!(
+            LocalSwarmTrainer::new(cfg.clone(), devices, data.clone(), TrainOptions::default()),
+            Err(Error::Config(_))
+        ));
+    }
     let tiny = synthetic_data(2, &["circle"], 11, 0.5); // 1 train image < 2 ranks
     assert!(matches!(
-        LocalSwarmTrainer::new(cfg, vec![Device::Cpu, Device::Cpu], tiny, TrainOptions::default()),
+        LocalSwarmTrainer::new(cfg, vec![Device::Cpu; 2], tiny, TrainOptions::default()),
         Err(Error::Dataset(_))
     ));
 }

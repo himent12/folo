@@ -22,10 +22,6 @@ use folo_vision::train::{AutoBatchRequest, auto_batch_plan, estimate_training_fo
 
 use crate::*;
 
-fn vit_cfg(scale: &str, nc: usize, vit: &str) -> FoloV2Config {
-    v2_cfg(scale, nc).with_vit_backbone(Some(vit.into()))
-}
-
 fn cba_params(cin: usize, cout: usize, k: usize, groups: usize) -> usize {
     cout * (cin / groups) * k * k + 2 * cout
 }
@@ -88,45 +84,16 @@ fn dinov2_base_and_large_specs_params_groups_and_footprint() {
     let spec_b = VitBackboneSpec::from_name("dinov2_b").expect("dinov2_b");
     let spec_b4 = VitBackboneSpec::from_name("dinov2_b_reg4").expect("dinov2_b_reg4");
     let spec_l4 = VitBackboneSpec::from_name("dinov2_l_reg4").expect("dinov2_l_reg4");
-    for s in [spec_b, spec_b4, spec_l4] {
+    for (s, want) in [
+        (spec_b, (768, 12, 12, 0, [2, 5, 8, 11], [5, 8, 11])),
+        (spec_b4, (768, 12, 12, 4, [2, 5, 8, 11], [5, 8, 11])),
+        (spec_l4, (1024, 24, 16, 4, [5, 11, 17, 23], [11, 17, 23])),
+    ] {
         s.validate().unwrap();
         assert_eq!((s.patch_size, s.window_size, s.base_grid, s.mlp_ratio), (16, 10, 40, 4));
-        assert_eq!(s.sta_channels, [64, 128, 256]);
-        assert_eq!(s.num_global_layers, 4);
+        assert_eq!((s.sta_channels, s.num_global_layers), ([64, 128, 256], 4));
+        assert_eq!((s.dim, s.depth, s.heads, s.num_register_tokens, s.global_layers, s.tap_layers), want);
     }
-    assert_eq!(
-        (
-            spec_b.dim,
-            spec_b.depth,
-            spec_b.heads,
-            spec_b.num_register_tokens,
-            spec_b.global_layers,
-            spec_b.tap_layers
-        ),
-        (768, 12, 12, 0, [2, 5, 8, 11], [5, 8, 11])
-    );
-    assert_eq!(
-        (
-            spec_b4.dim,
-            spec_b4.depth,
-            spec_b4.heads,
-            spec_b4.num_register_tokens,
-            spec_b4.global_layers,
-            spec_b4.tap_layers
-        ),
-        (768, 12, 12, 4, [2, 5, 8, 11], [5, 8, 11])
-    );
-    assert_eq!(
-        (
-            spec_l4.dim,
-            spec_l4.depth,
-            spec_l4.heads,
-            spec_l4.num_register_tokens,
-            spec_l4.global_layers,
-            spec_l4.tap_layers
-        ),
-        (1024, 24, 16, 4, [5, 11, 17, 23], [11, 17, 23])
-    );
     for i in 0..24 {
         assert_eq!(spec_l4.is_global_layer(i), matches!(i, 5 | 11 | 17 | 23));
     }
@@ -144,21 +111,21 @@ fn dinov2_base_and_large_specs_params_groups_and_footprint() {
             "compact depth={depth} regs={regs} exact param formula mismatch"
         );
         let sg = StandardGroups::from_module(&bb);
-        let in_bn = |want: &str| {
-            sg.bn.iter().any(|(n, _)| n == want)
-                && sg.decay.iter().all(|(n, _)| n != want)
-                && sg.bias.iter().all(|(n, _)| n != want)
-        };
-        assert!(in_bn("pos_embed"));
-        assert!(in_bn("norm.weight"));
+        assert_std_group(&sg, "bn", &["pos_embed", "norm.weight"]);
         if regs > 0 {
-            assert!(in_bn("register_tokens"));
+            assert_std_group(&sg, "bn", &["register_tokens"]);
         }
         for bi in 0..depth {
-            assert!(in_bn(&format!("block{bi}.ls1")), "depth={depth} block{bi}.ls1");
-            assert!(in_bn(&format!("block{bi}.ls2")), "depth={depth} block{bi}.ls2");
-            assert!(in_bn(&format!("block{bi}.norm1.weight")), "depth={depth} block{bi}.norm1.weight");
-            assert!(in_bn(&format!("block{bi}.norm2.weight")), "depth={depth} block{bi}.norm2.weight");
+            assert_std_group(
+                &sg,
+                "bn",
+                &[
+                    &format!("block{bi}.ls1"),
+                    &format!("block{bi}.ls2"),
+                    &format!("block{bi}.norm1.weight"),
+                    &format!("block{bi}.norm2.weight"),
+                ],
+            );
         }
     }
 
@@ -348,37 +315,17 @@ fn compact_24_block_vit_sta_forward_fuse_roundtrip_and_grad_checkpoint_parity() 
     let xc = x_base.detach().requires_grad_();
     let (p2r, p3r, p4r, p5r, gr_s) = bb_ref.forward_pyramid(&xr).unwrap();
     let (p2c, p3c, p4c, p5c, gc_s) = bb_ckpt.forward_pyramid(&xc).unwrap();
-    for (tag, a, b) in
-        [("p2", &p2r, &p2c), ("p3", &p3r, &p3c), ("p4", &p4r, &p4c), ("p5", &p5r, &p5c), ("g", &gr_s, &gc_s)]
-    {
-        assert!(max_abs_diff(&f32s(a), &f32s(b)) < 1e-5, "24-block ckpt {tag} forward mismatch");
-    }
-    let lr = mean_sq(&p2r)
-        .add(&mean_sq(&p3r))
-        .unwrap()
-        .add(&mean_sq(&p4r))
-        .unwrap()
-        .add(&mean_sq(&p5r))
-        .unwrap()
-        .add(&mean_sq(&gr_s))
-        .unwrap();
-    let lc = mean_sq(&p2c)
-        .add(&mean_sq(&p3c))
-        .unwrap()
-        .add(&mean_sq(&p4c))
-        .unwrap()
-        .add(&mean_sq(&p5c))
-        .unwrap()
-        .add(&mean_sq(&gc_s))
-        .unwrap();
-    let (grad_r, grad_c) = (lr.backward().unwrap(), lc.backward().unwrap());
+    assert_pyr_close(
+        &[&p2r, &p3r, &p4r, &p5r, &gr_s],
+        &[&p2c, &p3c, &p4c, &p5c, &gc_s],
+        1e-5,
+        "24-block ckpt",
+    );
+    let grad_r = pyr_mean_sq(&[&p2r, &p3r, &p4r, &p5r, &gr_s], false).backward().unwrap();
+    let grad_c = pyr_mean_sq(&[&p2c, &p3c, &p4c, &p5c, &gc_s], false).backward().unwrap();
     assert!(
         max_abs_diff(&f32s(grad_r.get(&xr).unwrap()), &f32s(grad_c.get(&xc).unwrap())) < 2e-4,
         "24-block ckpt input grad mismatch"
     );
-    for ((name, pr), (_, pc)) in bb_ref.named_parameters().into_iter().zip(bb_ckpt.named_parameters()) {
-        let dr = f32s(grad_r.get(&pr).unwrap_or_else(|| panic!("ref grad missing `{name}`")));
-        let dc = f32s(grad_c.get(&pc).unwrap_or_else(|| panic!("ckpt grad missing `{name}`")));
-        assert!(max_abs_diff(&dr, &dc) < 2e-4, "24-block ckpt grad mismatch `{name}`");
-    }
+    assert_grad_parity(&bb_ref, &bb_ckpt, &grad_r, &grad_c, 1.0, 2e-4, true, "24-block ckpt");
 }

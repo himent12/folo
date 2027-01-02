@@ -3,23 +3,15 @@ use folo_data::AugmentConfig;
 use folo_nn::Module;
 use folo_test_support::TestDir;
 
+use super::tests::{StopAfterEpoch, tiny_train_data, tiny_v2_train_cfg};
 use super::{SPARSE_CDN_MAX_GROUPS, SPARSE_CDN_MAX_QUERIES};
 use crate::model::HeadMode;
 use crate::model::v2::{FoloV2Config, FoloV2Model};
-use crate::test_util::{f32v, tiny_synth_dataset};
+use crate::test_util::f32v;
 use crate::train::{
-    AutoBatchRequest, OptimizerChoice, ResumeOverrides, TrainConfig, TrainData, TrainOptions, Trainer,
+    AutoBatchRequest, OptimizerChoice, ResumeOverrides, TrainConfig, TrainOptions, Trainer,
     estimate_training_footprint,
 };
-
-fn tiny_train_data(n_train: usize, n_val: usize) -> TrainData {
-    let classes = ["circle", "square"];
-    TrainData {
-        train: tiny_synth_dataset(n_train, &classes, 64, 71),
-        val: tiny_synth_dataset(n_val, &classes, 64, 72),
-        classes: classes.iter().map(|&s| s.into()).collect(),
-    }
-}
 
 #[test]
 fn cdn_and_aux_config_validation_and_json() {
@@ -129,7 +121,7 @@ fn cdn_and_aux_transfer_checkpoint_validation() {
     // Transfer checkpoint inheritance: k=32, layers=2 allows CDN+aux without re-specifying k/layers;
     // k=0 rejects both; k=32, layers=1 rejects sparse_aux_gain while allowing sparse_cdn_gain.
     let tmp = TestDir::new("folo-sparse-cdn-transfer");
-    let data = tiny_train_data(2, 1);
+    let data = tiny_train_data(2, 1, 71);
     let save_ckpt = |name: &str, cfg: FoloV2Config, seed: u64| {
         let mut m = FoloV2Model::with_rng(cfg, &mut Rng::seed(seed)).unwrap();
         m.set_classes(vec!["circle".into(), "square".into()]).unwrap();
@@ -149,94 +141,37 @@ fn cdn_and_aux_transfer_checkpoint_validation() {
         6,
     );
 
-    let mut inherit_cfg = TrainConfig::for_arch("folo2-n");
-    inherit_cfg.imgsz = 64;
-    inherit_cfg.batch = 2;
-    inherit_cfg.epochs = 1;
-    inherit_cfg.workers = 0;
-    inherit_cfg.device = "cpu".into();
+    let mut inherit_cfg = tiny_v2_train_cfg();
     inherit_cfg.sparse_cdn_gain = 0.5;
     inherit_cfg.sparse_aux_gain = 0.25;
-    inherit_cfg.augment = AugmentConfig::none();
 
-    assert!(
-        Trainer::new(
-            inherit_cfg.clone(),
-            data.clone(),
-            TrainOptions {
-                run_dir: Some(tmp.join("inh_ok")),
-                weights: Some(two_l_path),
-                ..TrainOptions::default()
-            },
-        )
-        .is_ok(),
-        "k=32, layers=2 checkpoint should inherit sparse_refine_k/layers for CDN+aux"
-    );
-    assert!(
-        Trainer::new(
-            inherit_cfg.clone(),
-            data.clone(),
-            TrainOptions {
-                run_dir: Some(tmp.join("inh_rej")),
-                weights: Some(plain_path),
-                ..TrainOptions::default()
-            },
-        )
-        .is_err(),
-        "k=0 checkpoint must reject sparse_cdn_gain/sparse_aux_gain"
-    );
-    assert!(
-        Trainer::new(
-            inherit_cfg.clone(),
-            data.clone(),
-            TrainOptions {
-                run_dir: Some(tmp.join("inh_l1_aux_rej")),
-                weights: Some(one_l_path.clone()),
-                ..TrainOptions::default()
-            },
-        )
-        .is_err(),
-        "layers=1 checkpoint must reject sparse_aux_gain"
-    );
-    inherit_cfg.sparse_aux_gain = 0.0;
-    assert!(
-        Trainer::new(
-            inherit_cfg,
-            data,
-            TrainOptions {
-                run_dir: Some(tmp.join("inh_l1_cdn_ok")),
-                weights: Some(one_l_path),
-                ..TrainOptions::default()
-            },
-        )
-        .is_ok(),
-        "layers=1 checkpoint should allow sparse_cdn_gain alone"
-    );
+    for (dir, ckpt, aux, want_ok, msg) in [
+        ("inh_ok", two_l_path, 0.25, true, "k=32, layers=2 should inherit for CDN+aux"),
+        ("inh_rej", plain_path, 0.25, false, "k=0 must reject sparse_cdn_gain/sparse_aux_gain"),
+        ("inh_l1_aux_rej", one_l_path.clone(), 0.25, false, "layers=1 must reject sparse_aux_gain"),
+        ("inh_l1_cdn_ok", one_l_path, 0.0, true, "layers=1 should allow sparse_cdn_gain alone"),
+    ] {
+        let mut cfg = inherit_cfg.clone();
+        cfg.sparse_aux_gain = aux;
+        let opts = TrainOptions { run_dir: Some(tmp.join(dir)), weights: Some(ckpt), ..Default::default() };
+        assert_eq!(Trainer::new(cfg, data.clone(), opts).is_ok(), want_ok, "{msg}");
+    }
 }
 
 #[test]
 fn cdn_and_aux_trainer_bit_exact_resume() {
     // 2-epoch Trainer + --resume bit-exactness with sparse_aux_gain + sparse_cdn_gain + dfl_margin + o2o + close_mosaic.
     let tmp = TestDir::new("folo-sparse-cdn-resume");
-    let data = tiny_train_data(1, 1);
+    let data = tiny_train_data(1, 1, 71);
     let make_cfg = |epochs: u32| {
-        let mut cfg = TrainConfig::for_arch("folo2-n");
-        cfg.imgsz = 64;
-        cfg.batch = 1;
-        cfg.nbs = 1;
-        cfg.epochs = epochs;
-        cfg.workers = 0;
-        cfg.seed = 23;
-        cfg.device = "cpu".into();
-        cfg.optimizer = OptimizerChoice::Sgd;
-        cfg.head = HeadMode::O2o;
+        let mut cfg = tiny_v2_train_cfg();
+        (cfg.batch, cfg.nbs, cfg.epochs, cfg.seed, cfg.optimizer, cfg.head) =
+            (1, 1, epochs, 23, OptimizerChoice::Sgd, HeadMode::O2o);
         cfg.dfl_margin = Some(2);
         cfg.v2_iou_head = Some(true);
         cfg.v2_sparse_refine_k = Some(16);
         cfg.v2_sparse_refine_layers = Some(2);
-        cfg.sparse_aux_gain = 0.4;
-        cfg.sparse_cdn_gain = 0.6;
-        cfg.sparse_cdn_groups = 2;
+        (cfg.sparse_aux_gain, cfg.sparse_cdn_gain, cfg.sparse_cdn_groups) = (0.4, 0.6, 2);
         cfg.augment = AugmentConfig { mosaic: 1.0, close_mosaic: 1, ..AugmentConfig::none() };
         cfg
     };
@@ -253,22 +188,13 @@ fn cdn_and_aux_trainer_bit_exact_resume() {
     assert_eq!(rep_full.epochs_completed, 2);
 
     // Split run: stop after epoch 1, then resume through epoch 2.
-    struct StopAtOne;
-    impl crate::train::EpochHook for StopAtOne {
-        fn pauses(&mut self, epoch: u32) -> bool {
-            epoch == 1
-        }
-        fn pause(&mut self, _epoch: u32, stop: &std::sync::atomic::AtomicBool) {
-            stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
     let dir_split = tmp.join("split");
     let mut t_part1 = Trainer::new(
         make_cfg(2),
         data.clone(),
         TrainOptions {
             run_dir: Some(dir_split.clone()),
-            after_epoch: Some(Box::new(StopAtOne)),
+            after_epoch: Some(Box::new(StopAfterEpoch(1))),
             ..TrainOptions::default()
         },
     )

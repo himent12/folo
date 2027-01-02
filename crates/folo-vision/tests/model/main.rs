@@ -43,6 +43,183 @@ pub(crate) fn v2_cfg(scale: &str, nc: usize) -> FoloV2Config {
     FoloV2Config::new(scale, nc).unwrap()
 }
 
+pub(crate) fn vit_cfg(scale: &str, nc: usize, vit: &str) -> FoloV2Config {
+    v2_cfg(scale, nc).with_vit_backbone(Some(vit.into()))
+}
+
+pub(crate) fn custom_vit_spec(
+    dim: usize,
+    window_size: usize,
+    num_register_tokens: usize,
+    base_grid: usize,
+) -> folo_vision::model::v2::VitBackboneSpec {
+    folo_vision::model::v2::VitBackboneSpec {
+        name: "custom",
+        dim,
+        depth: 2,
+        heads: 2,
+        mlp_ratio: 2,
+        patch_size: 16,
+        window_size,
+        global_layers: [1, 0, 0, 0],
+        num_global_layers: 1,
+        num_register_tokens,
+        base_grid,
+        tap_layers: [0, 0, 1],
+        sta_channels: [dim / 4, dim / 2, dim / 2],
+    }
+}
+
+pub(crate) fn vit_bb_pair(
+    spec: folo_vision::model::v2::VitBackboneSpec,
+    out_ch: [usize; 4],
+    dev: folo_core::Device,
+    rng: &mut CoreRng,
+) -> (folo_vision::model::v2::VitStaBackbone, folo_vision::model::v2::VitStaBackbone) {
+    use folo_vision::model::{blocks::Init, v2::VitStaBackbone};
+    let cpu = VitStaBackbone::new(spec, 3, out_ch, &mut Init::new(rng)).unwrap();
+    let mut gpu = VitStaBackbone::new(spec, 3, out_ch, &mut Init::new(rng)).unwrap();
+    copy_module_tensors(&gpu, &cpu);
+    gpu.to_device(dev).unwrap();
+    (cpu, gpu)
+}
+
+pub(crate) fn v2_loss(o: &folo_vision::model::v2::HeadOutputV2, cast_f32: bool) -> Tensor {
+    pyr_mean_sq(&[&o.box_raw, &o.cls_raw], cast_f32)
+}
+
+#[track_caller]
+pub(crate) fn check_f16_plans(
+    m_ref: &FoloV2Model,
+    shapes: &[(usize, usize)],
+    dev: folo_core::Device,
+    seed_base: u64,
+    ref_on_gpu: bool,
+    tag: &str,
+) {
+    let mut m_gpu_ref = ref_on_gpu.then(|| {
+        let mut r = m_ref.fused_eval_clone().unwrap();
+        r.to_device(dev).unwrap();
+        r
+    });
+    let mut m_f16 = m_ref.fused_eval_clone().unwrap();
+    m_f16.to_dtype(DType::F16).unwrap();
+    m_f16.to_device(dev).unwrap();
+    m_f16.set_forward_plans(true);
+    let _g = no_grad();
+    for &(h, w) in shapes {
+        let x_c = rand_img_tensor(1, h, w, seed_base + h as u64 + w as u64);
+        let x_g = x_c.to_device(dev).unwrap();
+        let ref_out = match m_gpu_ref.as_mut() {
+            Some(g) => g.forward(&x_g).unwrap(),
+            None => m_ref.forward(&x_c).unwrap(),
+        };
+        let x_f16 = x_g.to_dtype(DType::F16).unwrap();
+        let before = m_f16.plan_replays();
+        let (r0, r1, r2) =
+            (m_f16.forward(&x_f16).unwrap(), m_f16.forward(&x_f16).unwrap(), m_f16.forward(&x_f16).unwrap());
+        assert!(
+            m_f16.plan_replays() > before,
+            "{tag} {h}x{w} ForwardPlans refused: {:?}",
+            m_f16.plan_refusal()
+        );
+        let (ref_box, r0_box, r0_cls) =
+            (f32_host(&ref_out.box_raw), f32_host(&r0.box_raw), f32_host(&r0.cls_raw));
+        for (i, (r, rtag)) in [(&r0, "r0"), (&r1, "r1"), (&r2, "r2")].into_iter().enumerate() {
+            let (b, c) = (f32_host(&r.box_raw), f32_host(&r.cls_raw));
+            let d = max_abs_diff(&ref_box, &b);
+            assert!(d < 5e-2, "{tag} {h}x{w} {rtag} f16 vs ref box diff={d}");
+            if i > 0 {
+                assert_slice_bits_eq(&r0_box, &b, &format!("{tag} {h}x{w} {rtag} f16 plan box"));
+                assert_slice_bits_eq(&r0_cls, &c, &format!("{tag} {h}x{w} {rtag} f16 plan cls"));
+            }
+        }
+    }
+}
+
+pub(crate) fn pyr_mean_sq(tensors: &[&Tensor], cast_f32: bool) -> Tensor {
+    tensors
+        .iter()
+        .map(|t| if cast_f32 { mean_sq_f32(t) } else { mean_sq(t) })
+        .reduce(|a, b| a.add(&b).unwrap())
+        .unwrap()
+}
+
+pub(crate) fn copy_module_tensors(dst: &dyn Module, src: &dyn Module) {
+    for (s, d) in src.named_tensors().into_iter().zip(dst.named_tensors()) {
+        assert_eq!(s.name, d.name);
+        folo_nn::init::copy_(&d.tensor, &s.tensor).unwrap();
+    }
+}
+
+#[track_caller]
+pub(crate) fn assert_pyr_close(a: &[&Tensor; 5], b: &[&Tensor; 5], tol: f32, tag: &str) {
+    for (lvl, (x, y)) in ["p2", "p3", "p4", "p5", "gs"].into_iter().zip(a.iter().zip(b)) {
+        let d = max_abs_diff(&f32_host(x), &f32_host(y));
+        assert!(d < tol, "{tag} {lvl} diff={d}");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[track_caller]
+pub(crate) fn assert_grad_parity(
+    m_ref: &dyn Module,
+    m_cmp: &dyn Module,
+    g_ref: &folo_core::Grads,
+    g_cmp: &folo_core::Grads,
+    scale: f32,
+    tol: f32,
+    require_all: bool,
+    tag: &str,
+) {
+    let read = |t: &Tensor| -> Vec<f32> {
+        let v = f32_host(t);
+        if scale == 1.0 { v } else { v.into_iter().map(|x| x / scale).collect() }
+    };
+    for ((name, pr), (_, pc)) in m_ref.named_parameters().into_iter().zip(m_cmp.named_parameters()) {
+        match (g_ref.get(&pr), g_cmp.get(&pc)) {
+            (Some(gr), Some(gc)) => {
+                let (dr, dc) = (read(gr), read(gc));
+                assert!(dc.iter().all(|v| v.is_finite()), "{tag} non-finite grad `{name}`");
+                let d = max_abs_diff(&dr, &dc);
+                assert!(d < tol, "{tag} grad diff `{name}`: {d}");
+            }
+            (None, None) if !require_all => {}
+            (a, b) => {
+                panic!("{tag} grad presence mismatch `{name}`: ref={} cmp={}", a.is_some(), b.is_some())
+            }
+        }
+    }
+}
+
+pub(crate) fn zero_v2_cls_bias(m: &FoloV2Model) {
+    let zero = |b: &Option<Tensor>| {
+        if let Some(b) = b {
+            folo_nn::init::copy_(b, &Tensor::zeros(b.dims())).unwrap();
+        }
+    };
+    m.head.levels.iter().for_each(|l| zero(&l.cls_branch.out.bias));
+    m.head.o2o_cls.iter().flatten().for_each(|l| zero(&l.cls_branch.out.bias));
+}
+
+#[track_caller]
+pub(crate) fn assert_std_group(sg: &folo_nn::optim::StandardGroups, target: &str, names: &[&str]) {
+    for &want in names {
+        let (in_bn, in_bias, in_decay) = (
+            sg.bn.iter().any(|(n, _)| n == want),
+            sg.bias.iter().any(|(n, _)| n == want),
+            sg.decay.iter().any(|(n, _)| n == want),
+        );
+        let ok = match target {
+            "bn" => in_bn && !in_decay && !in_bias,
+            "bias" => in_bias && !in_decay && !in_bn,
+            "decay" => in_decay && !in_bn && !in_bias,
+            _ => unreachable!(),
+        };
+        assert!(ok, "expected `{want}` in StandardGroups::{target}");
+    }
+}
+
 pub(crate) fn v2_model(cfg: FoloV2Config, seed: Option<u64>) -> FoloV2Model {
     match seed {
         Some(s) => FoloV2Model::with_rng(cfg, &mut CoreRng::seed(s)).unwrap(),
@@ -144,8 +321,14 @@ pub(crate) fn assert_v2_heads_close(
     tag: &str,
 ) {
     for (mode, lhs, rhs) in [("o2m", &a.0, &b.0), ("o2o", &a.1, &b.1)] {
-        let check =
-            |field, x, y| assert_rel_close(&f32_host(x), &f32_host(y), tol, &format!("{tag} {mode}.{field}"));
+        let check = |field, x, y| {
+            let (xv, yv, label) = (f32_host(x), f32_host(y), format!("{tag} {mode}.{field}"));
+            if tol == 0.0 {
+                assert_slice_bits_eq(&xv, &yv, &label);
+            } else {
+                assert_rel_close(&xv, &yv, tol, &label);
+            }
+        };
         check("box", &lhs.box_raw, &rhs.box_raw);
         check("cls", &lhs.cls_raw, &rhs.cls_raw);
         match (&lhs.iou_raw, &rhs.iou_raw) {
@@ -186,6 +369,95 @@ pub(crate) fn check_v2_int8_fake_quant_parity(
 /// Convert a neural network test result into the core error type.
 pub(crate) fn nn_err<T>(r: folo_nn::Result<T>) -> folo_core::Result<T> {
     r.map_err(|e| folo_core::Error::Autograd(e.to_string()))
+}
+
+/// Save unfused, verify reload, fuse, verify fuse parity + fused export/reload; returns `(unfused_path, fused_path, fused_model, fused_heads)`.
+#[track_caller]
+pub(crate) fn check_v2_io_and_fuse(
+    dir: &folo_test_support::TestDir,
+    tag: &str,
+    m: &FoloV2Model,
+    x: &Tensor,
+) -> (
+    std::path::PathBuf,
+    std::path::PathBuf,
+    FoloV2Model,
+    (folo_vision::model::v2::HeadOutputV2, folo_vision::model::v2::HeadOutputV2),
+) {
+    use folo_nn::io::{FloatDType, ModelFile, Purpose};
+    let h0 = run_v2_both_heads(m, x);
+    assert!(h0.0.aux_box_raw.is_empty() && h0.1.aux_box_raw.is_empty(), "{tag}");
+    let unfused_path = dir.path().join(format!("{tag}_unfused.folo"));
+    m.save(&unfused_path).unwrap();
+    let (reloaded, rep) =
+        FoloV2Model::from_file(&ModelFile::open(&unfused_path).unwrap(), Purpose::Training).unwrap();
+    assert!(rep.skipped.is_empty() && rep.missing.is_empty() && reloaded.config() == m.config(), "{tag}");
+    reloaded.eval();
+    assert_v2_heads_close(&h0, &run_v2_both_heads(&reloaded, x), 0.0, &format!("{tag} reload"));
+    let opened_unfused = FoloV2Model::open(&unfused_path).unwrap();
+    assert_eq!(opened_unfused.config(), m.config(), "{tag} open unfused config");
+    assert_v2_heads_close(&h0, &run_v2_both_heads(&opened_unfused, x), 0.0, &format!("{tag} open unfused"));
+
+    let fused = m.fused_eval_clone().unwrap();
+    let h1 = run_v2_both_heads(&fused, x);
+    assert_v2_heads_close(&h0, &h1, 1e-4, &format!("{tag} fuse"));
+    let fused_path = dir.path().join(format!("{tag}_fused.folo"));
+    fused.export(&fused_path, FloatDType::F32).unwrap();
+    let inf = FoloV2Model::from_file_for_inference(
+        &ModelFile::open(&fused_path).unwrap(),
+        folo_core::Device::Cpu,
+        DType::F32,
+    )
+    .unwrap();
+    assert!(inf.is_fused() && inf.config() == m.config(), "{tag}");
+    assert_v2_heads_close(&h1, &run_v2_both_heads(&inf, x), 0.0, &format!("{tag} fused reload"));
+    (unfused_path, fused_path, fused, h1)
+}
+
+/// Run a 1-epoch v2 `Trainer`, verify `FoloV2Model::open` round-trip, then verify `--weights` transfer inherits the v2 config.
+#[track_caller]
+pub(crate) fn run_v2_train_and_inherit(
+    dir: &folo_test_support::TestDir,
+    tcfg: folo_vision::TrainConfig,
+    inherit_from: Option<std::path::PathBuf>,
+    ds: &folo_data::synthetic::SyntheticConfig,
+) -> (ModelConfig, folo_vision::Trainer) {
+    use folo_api::RunStatus;
+    use folo_nn::io::ModelFile;
+    use folo_vision::{TrainOptions, Trainer};
+    let mut trainer = Trainer::new(tcfg, synth_train_data(ds), train_opts(Some(dir)).0).unwrap();
+    assert_eq!((trainer.run().unwrap().status, trainer.epochs_completed()), (RunStatus::Completed, 1));
+    let last = dir.path().join("weights/last.folo");
+    let saved_mc = ModelFile::open(&last).unwrap().metadata().config.clone();
+    let opened = FoloV2Model::open(&last).unwrap();
+    assert_eq!(opened.config(), &FoloV2Config::from_model_config(&saved_mc).unwrap());
+    let opts = TrainOptions { weights: Some(inherit_from.unwrap_or(last)), ..Default::default() };
+    let t_inh = Trainer::new(tiny_v2(1, 2), synth_train_data(ds), opts).unwrap();
+    (saved_mc, t_inh)
+}
+
+#[track_caller]
+pub(crate) fn check_v2_step0_transfer(
+    dir: &folo_test_support::TestDir,
+    file_name: &str,
+    legacy: &FoloV2Model,
+    target_cfg: FoloV2Config,
+    seed: u64,
+    x: &Tensor,
+    tag: &str,
+) {
+    use folo_nn::io::ModelFile;
+    let path = dir.path().join(file_name);
+    legacy.save(&path).unwrap();
+    let tr = v2_model(target_cfg, Some(seed));
+    assert!(!tr.transfer_from(&ModelFile::open(&path).unwrap()).unwrap().loaded.is_empty());
+    tr.eval();
+    let (o_leg, o_tr) = {
+        let _g = no_grad();
+        (legacy.forward(x).unwrap(), tr.forward(x).unwrap())
+    };
+    assert_rel_close(&f32s(&o_leg.box_raw), &f32s(&o_tr.box_raw), 1e-5, &format!("{tag} step-0 box"));
+    assert_rel_close(&f32s(&o_leg.cls_raw), &f32s(&o_tr.cls_raw), 1e-5, &format!("{tag} step-0 cls"));
 }
 
 fn assert_same_state(actual: &dyn Module, expected: &dyn Module) {

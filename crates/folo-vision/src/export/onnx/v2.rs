@@ -53,9 +53,6 @@ pub(super) fn add_metadata(m: &mut BTreeMap<String, String>, model: &FoloV2Model
             m.insert("folo.onnx.iou_fusion_alpha".into(), DEFAULT_IOU_FUSION_ALPHA.to_string());
         }
     }
-    if cfg.fdr_loops > 0 {
-        m.insert("folo.v2.fdr_loops".into(), cfg.fdr_loops.to_string());
-    }
     for (key, enabled) in [
         ("folo.v2.mhc_neck", cfg.mhc_neck),
         ("folo.v2.wide_p5", cfg.wide_p5),
@@ -70,20 +67,22 @@ pub(super) fn add_metadata(m: &mut BTreeMap<String, String>, model: &FoloV2Model
             m.insert(key.into(), "true".into());
         }
     }
-    if cfg.aifi_layers > 0 {
-        m.insert("folo.v2.aifi_layers".into(), cfg.aifi_layers.to_string());
+    for (key, n) in [
+        ("folo.v2.fdr_loops", cfg.fdr_loops),
+        ("folo.v2.aifi_layers", cfg.aifi_layers),
+        ("folo.v2.sparse_refine_k", cfg.sparse_refine_k),
+        ("folo.v2.sparse_refine_layers", cfg.sparse_refine_layers),
+    ] {
+        if n > 0 {
+            m.insert(key.into(), n.to_string());
+        }
     }
-    if let Some(vit) = &cfg.vit_backbone {
-        m.insert("folo.v2.vit_backbone".into(), vit.clone());
-    }
-    if let Some(cnx) = &cfg.convnext_backbone {
-        m.insert("folo.v2.convnext_backbone".into(), cnx.clone());
-    }
-    if cfg.sparse_refine_k > 0 {
-        m.insert("folo.v2.sparse_refine_k".into(), cfg.sparse_refine_k.to_string());
-    }
-    if cfg.sparse_refine_layers > 0 {
-        m.insert("folo.v2.sparse_refine_layers".into(), cfg.sparse_refine_layers.to_string());
+    for (key, val) in
+        [("folo.v2.vit_backbone", &cfg.vit_backbone), ("folo.v2.convnext_backbone", &cfg.convnext_backbone)]
+    {
+        if let Some(v) = val {
+            m.insert(key.into(), v.clone());
+        }
     }
 }
 

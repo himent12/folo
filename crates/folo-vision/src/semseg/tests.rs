@@ -12,7 +12,10 @@ use super::*;
 use crate::model::v2::FoloV2Config;
 use crate::model::{Detector, HeadMode};
 use crate::task_head::encoder;
-use crate::task_head::tests::{assert_same, configs, random_images, randomize};
+use crate::task_head::tests::{
+    assert_grad_norms_close, assert_named_tensors_eq, assert_same, configs, gpu_test_dtypes,
+    overfit_task_config, random_images, randomize,
+};
 use crate::test_util::{f32v, test_gpu, test_gpu_context};
 
 fn random_model(cfg: &ModelConfig, seed: u64) -> FoloSemSegModel {
@@ -163,9 +166,7 @@ fn check_files(cfg: &ModelConfig) {
         let back = FoloSemSegModel::open(&path).unwrap();
         assert_eq!((back.is_fused(), back.ignore_index(), back.dtype()), (fuse, 7, DType::F32));
         assert_eq!((back.detector.classes(), back.detector.imgsz()), (model.detector.classes(), 64));
-        for (a, b) in back.named_tensors().iter().zip(model.named_tensors()) {
-            assert_eq!((&a.name, f32v(&a.tensor)), (&b.name, f32v(&b.tensor)));
-        }
+        assert_named_tensors_eq(&back, &model);
         if !half {
             let _g = no_grad();
             assert_eq!(f32v(&back.forward(&x).unwrap()), f32v(&model.forward(&x).unwrap()));
@@ -254,11 +255,7 @@ fn a_gpu_predicts_what_the_cpu_does() {
         model.fuse().unwrap();
         let _g = no_grad();
         let want = model.forward(&x).unwrap();
-        let mut types = vec![(DType::F32, 1e-3)];
-        if ctx.caps().shader_f16 {
-            types.push((DType::F16, 3e-2));
-        }
-        for (dtype, tol) in types {
+        for (dtype, tol) in gpu_test_dtypes(&ctx, 3e-2) {
             model.to_device(Device::Cpu).unwrap();
             model.to_dtype(dtype).unwrap();
             model.to_device(device).unwrap();
@@ -316,14 +313,8 @@ fn check_training_loss(cfg: &ModelConfig) {
     model.to_device(device).unwrap();
     let (on_gpu, got) = run(&model, &images.to_device(device).unwrap());
     assert!((on_gpu.total() - items.total()).abs() < 1e-3 * items.total(), "{on_gpu:?}, not {items:?}");
-    let norm = |v: &mut dyn Iterator<Item = f32>| v.map(|x| x * x).sum::<f32>().sqrt();
     // A bias before a norm has no effect: its gradient is the rounding error of a sum that should be zero.
-    let noise = 1e-6 * norm(&mut want.iter().flat_map(|(_, g)| g).copied());
-    for ((name, got), (_, want)) in got.iter().zip(&want) {
-        let off = norm(&mut got.iter().zip(want).map(|(a, b)| a - b));
-        let size = norm(&mut want.iter().copied());
-        assert!(off <= 0.02 * size + noise, "{name}: gradient off by {off} of {size}");
-    }
+    assert_grad_norms_close(&got, &want, 0.02, 1e-6);
 }
 
 #[test]
@@ -340,20 +331,7 @@ fn training_loss_reaches_every_v2_weight_on_cpu_and_gpu() {
 fn overfit(data: &SyntheticSemSeg, epochs: usize) -> (FoloSemSegModel, [f32; 2]) {
     // The batch statistics must keep up with this few steps.
     let config = ModelConfig { bn_momentum: 0.5, ..configs(3)[1].clone() };
-    let cfg = TaskTrainConfig {
-        epochs,
-        batch: 4,
-        nbs: 4,
-        imgsz: 64,
-        adamw: true,
-        lr0: 0.01,
-        lrf: 0.1,
-        momentum: 0.9,
-        warmup_epochs: 2.0,
-        warmup_bias_lr: 0.01,
-        flip_lr: 0.0,
-        ..Default::default()
-    };
+    let cfg = overfit_task_config(epochs, 64, 0.01);
     let model = FoloSemSegModel::new(&config, &mut Rng::seed(1)).unwrap();
     let mut trainer = SemSegTrainer::new(model, SemSegLossConfig::default(), cfg, data.len()).unwrap();
     let mut losses = Vec::new();

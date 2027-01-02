@@ -3,40 +3,26 @@
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use folo_api::RunStatus;
 use folo_core::rng::Rng;
 use folo_core::testing::{GradCheck, grad_check_with};
-use folo_core::{DType, Error as CoreError, Tensor, no_grad, with_autocast, with_no_grad};
+use folo_core::{DType, Error as CoreError, Tensor, with_autocast, with_no_grad};
 use folo_nn::Module;
 use folo_nn::io::{ModelFile, Namespace};
 use folo_test_support::TestDir;
 
 use super::sample::{sample_9pt_level, sample_9pt_level_unfused};
+use super::tests::{
+    StopAfterEpoch, cdn_ctx, randomize_sparse, sq_mean_loss, tiny_train_data, tiny_v2_train_cfg,
+};
 use super::*;
 use crate::boxes::Xyxy;
 use crate::loss::{ImageTargets, LossConfig};
 use crate::model::HeadMode;
 use crate::model::v2::{FoloV2Config, FoloV2Model};
-use crate::test_util::{
-    assert_tensors_close, copy_matching_state, copy_uniform, f32v, hardware_gpu, randomize_linear,
-    tiny_synth_dataset,
-};
-use crate::train::{EpochHook, ResumeOverrides, TrainConfig, TrainData, TrainOptions, Trainer};
-
-fn randomize_sparse(sp: &SparseQueryRefiner, rng: &mut Rng) {
-    let _g = no_grad();
-    for blk in sp.layers.items() {
-        copy_uniform(&blk.gamma1, -0.25, 0.25, rng);
-        copy_uniform(&blk.gamma2, -0.25, 0.25, rng);
-    }
-    randomize_linear(&sp.delta_box, 0.08, 0.05, rng);
-    randomize_linear(&sp.delta_cls, 0.08, 0.05, rng);
-    if let Some(di) = &sp.delta_iou {
-        randomize_linear(di, 0.08, 0.05, rng);
-    }
-}
+use crate::test_util::{assert_tensors_close, copy_matching_state, copy_uniform, f32v, hardware_gpu};
+use crate::train::{ResumeOverrides, TrainOptions, Trainer};
 
 fn bits_of(t: &Tensor) -> Vec<u32> {
     f32v(t).into_iter().map(f32::to_bits).collect()
@@ -71,13 +57,125 @@ fn ckpt_all_bytes(path: &Path) -> Vec<(String, Vec<u8>)> {
         .collect()
 }
 
-struct StopAfterEpoch(u32);
-impl EpochHook for StopAfterEpoch {
-    fn pauses(&mut self, epoch: u32) -> bool {
-        epoch == self.0
+fn sparse_pair(
+    chs: [usize; 3],
+    k: usize,
+    layers: usize,
+    d_q: usize,
+    nc: usize,
+    seed: u64,
+    dev: Device,
+) -> (SparseQueryRefiner, SparseQueryRefiner) {
+    let mk = || {
+        SparseQueryRefiner::new(
+            chs,
+            [8, 16, 32],
+            k,
+            layers,
+            d_q,
+            2,
+            4,
+            nc,
+            true,
+            &mut Init::new(&mut Rng::seed(seed)),
+        )
+        .unwrap()
+    };
+    let (cpu, mut gpu) = (mk(), mk());
+    randomize_sparse(&cpu, &mut Rng::seed(seed + 1));
+    copy_matching_state(&cpu, &gpu);
+    gpu.to_device(dev).unwrap();
+    (cpu, gpu)
+}
+
+fn make_topk_leaves(
+    b: usize,
+    chs: [usize; 3],
+    (h, w): (usize, usize),
+    nc: usize,
+    k_cfg: usize,
+    dev: Device,
+    rng: &mut Rng,
+) -> (Vec<Tensor>, Vec<Tensor>) {
+    let (h3, w3, h4, w4, h5, w5) = (h / 8, w / 8, h / 16, w / 16, h / 32, w / 32);
+    let a = h3 * w3 + h4 * w4 + h5 * w5;
+    let p3 = Tensor::rand_uniform([b, chs[0], h3, w3], -0.6, 0.6, rng);
+    let p4 = Tensor::rand_uniform([b, chs[1], h4, w4], -0.6, 0.6, rng);
+    let p5 = Tensor::rand_uniform([b, chs[2], h5, w5], -0.6, 0.6, rng);
+    let bx = Tensor::rand_uniform([b, 16, a], -0.5, 0.5, rng);
+    // Clear top-K margin so GPU/CPU select identical anchor sets.
+    let k_eff = k_cfg.min(a);
+    let mut cls_d = vec![-2.0f32; b * nc * a];
+    for bi in 0..b {
+        for ai in 0..a {
+            cls_d[(bi * nc) * a + ai] =
+                if ai < k_eff { 2.0 + 0.02 * ai as f32 } else { -2.0 - 0.02 * ai as f32 };
+        }
     }
-    fn pause(&mut self, _epoch: u32, stop: &AtomicBool) {
-        stop.store(true, Ordering::Relaxed);
+    let cx = Tensor::from_vec(cls_d, [b, nc, a]).unwrap();
+    let ix = Tensor::rand_uniform([b, 1, a], -0.5, 0.5, rng);
+    let lc: Vec<_> =
+        [&p3, &p4, &p5, &bx, &cx, &ix].into_iter().map(|t| t.detach().requires_grad_()).collect();
+    let lg: Vec<_> = lc.iter().map(|t| t.to_device(dev).unwrap().detach().requires_grad_()).collect();
+    (lc, lg)
+}
+
+fn interior_coords(
+    b: usize,
+    h_l: usize,
+    w_l: usize,
+    stride: u32,
+    k: usize,
+    rng: &mut Rng,
+) -> (Tensor, Tensor) {
+    let (mut px_v, mut py_v) = (Vec::with_capacity(b * k * 9), Vec::with_capacity(b * k * 9));
+    for _ in 0..b * k * 9 {
+        let (ix, iy) =
+            ((rng.next_u64() as usize % (w_l - 2)) as f32, (rng.next_u64() as usize % (h_l - 2)) as f32);
+        px_v.push((ix + rng.uniform(0.2, 0.8) + 0.5) * stride as f32);
+        py_v.push((iy + rng.uniform(0.2, 0.8) + 0.5) * stride as f32);
+    }
+    (Tensor::from_vec(px_v, [b, k * 9]).unwrap(), Tensor::from_vec(py_v, [b, k * 9]).unwrap())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_9pt_vs_unfused(
+    f_c: &Tensor,
+    px_c: &Tensor,
+    py_c: &Tensor,
+    up_c: &Tensor,
+    stride: u32,
+    k: usize,
+    gpu: Option<Device>,
+    tag: &str,
+) {
+    let (fu, pxu, pyu) =
+        (f_c.detach().requires_grad_(), px_c.detach().requires_grad_(), py_c.detach().requires_grad_());
+    let yu = sample_9pt_level_unfused(&fu, &pxu, &pyu, stride, k).unwrap();
+    let gu = yu.backward_with(up_c).unwrap();
+    for (dev_tag, dev) in [("cpu", Device::Cpu)].into_iter().chain(gpu.map(|d| ("gpu", d))) {
+        let on = |t: &Tensor| {
+            let t = if dev.is_cpu() { t.clone() } else { t.to_device(dev).unwrap() };
+            t.detach().requires_grad_()
+        };
+        let (f, px, py) = (on(f_c), on(px_c), on(py_c));
+        let y = sample_9pt_level(&f, &px, &py, stride, k).unwrap();
+        let up = if dev.is_cpu() { up_c.clone() } else { up_c.to_device(dev).unwrap() };
+        let g = y.backward_with(&up).unwrap();
+        assert_tensors_close(&y, &yu, 1e-5, &format!("{tag} {dev_tag} fwd"));
+        assert_tensors_close(g.get(&f).unwrap(), gu.get(&fu).unwrap(), 1e-4, &format!("{tag} {dev_tag} df"));
+        assert_tensors_close(
+            g.get(&px).unwrap(),
+            gu.get(&pxu).unwrap(),
+            1e-4,
+            &format!("{tag} {dev_tag} dpx"),
+        );
+        assert_tensors_close(
+            g.get(&py).unwrap(),
+            gu.get(&pyu).unwrap(),
+            1e-4,
+            &format!("{tag} {dev_tag} dpy"),
+        );
     }
 }
 
@@ -158,18 +256,8 @@ fn sparse_refine_sample_9pt_gpu_parity_fd_and_edge_cases() {
     {
         let (b, d_s, h_l, w_l, stride, k) = (2usize, 4usize, 12usize, 12usize, 8u32, 3usize);
         let feat_g = Tensor::rand_uniform([b, d_s, h_l, w_l], -0.8, 0.8, &mut rng).to_device(dev).unwrap();
-        let mut px_v = Vec::with_capacity(b * k * 9);
-        let mut py_v = Vec::with_capacity(b * k * 9);
-        for _ in 0..b * k * 9 {
-            let ix = (rng.next_u64() as usize % (w_l - 2)) as f32;
-            let iy = (rng.next_u64() as usize % (h_l - 2)) as f32;
-            let fx = rng.uniform(0.2, 0.8);
-            let fy = rng.uniform(0.2, 0.8);
-            px_v.push((ix + fx + 0.5) * stride as f32);
-            py_v.push((iy + fy + 0.5) * stride as f32);
-        }
-        let px_g = Tensor::from_vec(px_v, [b, k * 9]).unwrap().to_device(dev).unwrap();
-        let py_g = Tensor::from_vec(py_v, [b, k * 9]).unwrap().to_device(dev).unwrap();
+        let (px_c, py_c) = interior_coords(b, h_l, w_l, stride, k, &mut rng);
+        let (px_g, py_g) = (px_c.to_device(dev).unwrap(), py_c.to_device(dev).unwrap());
         let w_g = Tensor::randn([b, k, 9 * d_s], 0.0, 0.4, &mut rng).to_device(dev).unwrap();
 
         let (fl, pxl, pyl) = (
@@ -276,57 +364,8 @@ fn sparse_refine_sample_9pt_gpu_parity_fd_and_edge_cases() {
 
     // 4. K > A clamping (k = 300 on 32x32 image where A = 21) AND rectangular image (64x96) on full SparseQueryRefiner.
     for &(h, w, k_cfg) in &[(32usize, 32usize, 300usize), (64, 96, 33)] {
-        let sp_cpu = SparseQueryRefiner::new(
-            [8, 12, 16],
-            [8, 16, 32],
-            k_cfg,
-            1,
-            16,
-            2,
-            4,
-            3,
-            true,
-            &mut Init::new(&mut Rng::seed(8111)),
-        )
-        .unwrap();
-        randomize_sparse(&sp_cpu, &mut Rng::seed(8112));
-        let mut sp_gpu = SparseQueryRefiner::new(
-            [8, 12, 16],
-            [8, 16, 32],
-            k_cfg,
-            1,
-            16,
-            2,
-            4,
-            3,
-            true,
-            &mut Init::new(&mut Rng::seed(8111)),
-        )
-        .unwrap();
-        copy_matching_state(&sp_cpu, &sp_gpu);
-        sp_gpu.to_device(dev).unwrap();
-
-        let (h3, w3, h4, w4, h5, w5) = (h / 8, w / 8, h / 16, w / 16, h / 32, w / 32);
-        let a = h3 * w3 + h4 * w4 + h5 * w5;
-        let p3 = Tensor::rand_uniform([2, 8, h3, w3], -0.6, 0.6, &mut rng);
-        let p4 = Tensor::rand_uniform([2, 12, h4, w4], -0.6, 0.6, &mut rng);
-        let p5 = Tensor::rand_uniform([2, 16, h5, w5], -0.6, 0.6, &mut rng);
-        let bx = Tensor::rand_uniform([2, 16, a], -0.5, 0.5, &mut rng);
-        // Clear top-K margin so GPU/CPU select identical anchor sets.
-        let k_eff = k_cfg.min(a);
-        let mut cls_d = vec![-2.0f32; 2 * 3 * a];
-        for bi in 0..2 {
-            for ai in 0..a {
-                let score = if ai < k_eff { 2.0 + 0.02 * ai as f32 } else { -2.0 - 0.02 * ai as f32 };
-                cls_d[(bi * 3) * a + ai] = score;
-            }
-        }
-        let cx = Tensor::from_vec(cls_d, [2, 3, a]).unwrap();
-        let ix = Tensor::rand_uniform([2, 1, a], -0.5, 0.5, &mut rng);
-
-        let lc: Vec<_> =
-            [&p3, &p4, &p5, &bx, &cx, &ix].into_iter().map(|t| t.detach().requires_grad_()).collect();
-        let lg: Vec<_> = lc.iter().map(|t| t.to_device(dev).unwrap().detach().requires_grad_()).collect();
+        let (sp_cpu, sp_gpu) = sparse_pair([8, 12, 16], k_cfg, 1, 16, 3, 8111, dev);
+        let (lc, lg) = make_topk_leaves(2, [8, 12, 16], (h, w), 3, k_cfg, dev, &mut rng);
 
         let (rb_c, rc_c, ri_c) =
             sp_cpu.refine([&lc[0], &lc[1], &lc[2]], &lc[3], &lc[4], Some(&lc[5]), h, w).unwrap();
@@ -336,18 +375,8 @@ fn sparse_refine_sample_9pt_gpu_parity_fd_and_edge_cases() {
         assert_tensors_close(&rc_g, &rc_c, 2e-3, &format!("refiner {h}x{w} k={k_cfg} cls"));
         assert_tensors_close(ri_g.as_ref().unwrap(), ri_c.as_ref().unwrap(), 2e-3, "refiner iou");
 
-        let loss_of = |b_t: &Tensor, c_t: &Tensor, i_t: &Tensor| {
-            b_t.square()
-                .unwrap()
-                .mean_all()
-                .unwrap()
-                .add(&c_t.square().unwrap().mean_all().unwrap())
-                .unwrap()
-                .add(&i_t.square().unwrap().mean_all().unwrap())
-                .unwrap()
-        };
-        let gc = loss_of(&rb_c, &rc_c, ri_c.as_ref().unwrap()).backward().unwrap();
-        let gg = loss_of(&rb_g, &rc_g, ri_g.as_ref().unwrap()).backward().unwrap();
+        let gc = sq_mean_loss(&rb_c, &rc_c, ri_c.as_ref()).backward().unwrap();
+        let gg = sq_mean_loss(&rb_g, &rc_g, ri_g.as_ref()).backward().unwrap();
         for i in 0..6 {
             assert_tensors_close(
                 gg.get(&lg[i]).unwrap(),
@@ -388,16 +417,7 @@ fn sparse_refine_gpu_o2o_detach_f32_amp_and_16_replay_determinism() {
             let gs = with_autocast(amp, || {
                 let out = m.forward(&x).unwrap();
                 let (ob, oc) = out.o2o.as_ref().expect("o2o branch");
-                let loss = ob
-                    .to_dtype(DType::F32)
-                    .unwrap()
-                    .square()
-                    .unwrap()
-                    .mean_all()
-                    .unwrap()
-                    .add(&oc.to_dtype(DType::F32).unwrap().square().unwrap().mean_all().unwrap())
-                    .unwrap();
-                loss.backward().unwrap()
+                sq_mean_loss(ob, oc, None).backward().unwrap()
             });
             let stem_w = &m.backbone.as_cnn().unwrap().stem.conv.conv.weight;
             let sp = m.head.sparse.as_ref().unwrap();
@@ -453,18 +473,7 @@ fn sparse_refine_gpu_o2o_detach_f32_amp_and_16_replay_determinism() {
             let ix = ix_base.detach().requires_grad_();
             let gs = with_autocast(amp, || {
                 let (rb, rc, ri) = sp_gpu.refine([&p3, &p4, &p5], &bx, &cx, Some(&ix), 128, 128).unwrap();
-                let loss = rb
-                    .to_dtype(DType::F32)
-                    .unwrap()
-                    .square()
-                    .unwrap()
-                    .mean_all()
-                    .unwrap()
-                    .add(&rc.to_dtype(DType::F32).unwrap().square().unwrap().mean_all().unwrap())
-                    .unwrap()
-                    .add(&ri.unwrap().to_dtype(DType::F32).unwrap().square().unwrap().mean_all().unwrap())
-                    .unwrap();
-                loss.backward().unwrap()
+                sq_mean_loss(&rb, &rc, ri.as_ref()).backward().unwrap()
             });
             let mut all_bits = Vec::new();
             for t in [&p3, &p4, &p5, &bx, &cx, &ix] {
@@ -485,34 +494,21 @@ fn sparse_refine_gpu_o2o_detach_f32_amp_and_16_replay_determinism() {
 fn sparse_refine_gpu_cnn_and_vit_two_update_resume_bit_exact() {
     let Some((dev, ctx)) = hardware_gpu() else { return };
     let tmp = TestDir::new("folo-sparse-gpu-resume");
-    let classes = ["circle", "square"];
 
     // AMP Trainer runs require `request_tensor_cores()` + `gpu_lock()` and are covered alongside
     // the F32 runs here in `tests/gpu/train_amp.rs::gpu_amp_sparse_refine_cnn_and_vit_two_update_resume_bit_exact`.
     let runs: [(&str, Option<&str>, bool); 2] = [("cnn-f32", None, false), ("vit-f32", Some("vit_t"), false)];
 
     for (tag, vit_bb, amp) in runs {
-        let train_ds = tiny_synth_dataset(4, &classes, 64, 91);
-        let val_ds = tiny_synth_dataset(2, &classes, 64, 92);
-        let td =
-            TrainData { train: train_ds, val: val_ds, classes: classes.iter().map(|&s| s.into()).collect() };
-        let mut cfg = TrainConfig::for_arch("folo2-n");
-        cfg.epochs = 2;
-        cfg.batch = 2;
-        cfg.nbs = 2;
-        cfg.imgsz = 64;
-        cfg.workers = 0;
-        cfg.seed = 42;
-        cfg.device = "gpu:0".into();
-        cfg.amp = amp;
-        cfg.head = HeadMode::O2o;
+        let td = tiny_train_data(4, 2, 91);
+        let mut cfg = tiny_v2_train_cfg();
+        (cfg.epochs, cfg.nbs, cfg.seed, cfg.device, cfg.amp, cfg.head) =
+            (2, 2, 42, "gpu:0".into(), amp, HeadMode::O2o);
         cfg.v2_iou_head = Some(true);
         cfg.v2_sparse_refine_k = Some(32);
         cfg.v2_sparse_refine_layers = Some(1);
         cfg.v2_vit_backbone = vit_bb.map(String::from);
-        cfg.warmup_epochs = 0.0;
-        cfg.lr0 = 0.002;
-        cfg.augment = folo_data::augment::AugmentConfig::none();
+        (cfg.warmup_epochs, cfg.lr0) = (0.0, 0.002);
 
         let dir_cont = tmp.join(format!("{tag}-cont"));
         let mut cont = Trainer::new(
@@ -578,16 +574,7 @@ fn sample_9pt_level_unfused_parity_cpu_fd_and_full_cdn_gpu_parity() {
     {
         let (b, d_s, h_l, w_l, stride, k) = (2usize, 4usize, 6usize, 7usize, 8u32, 3usize);
         let feat = Tensor::rand_uniform([b, d_s, h_l, w_l], -0.8, 0.8, &mut rng);
-        let mut px_v = Vec::with_capacity(b * k * 9);
-        let mut py_v = Vec::with_capacity(b * k * 9);
-        for _ in 0..b * k * 9 {
-            let ix = (rng.next_u64() as usize % (w_l - 2)) as f32;
-            let iy = (rng.next_u64() as usize % (h_l - 2)) as f32;
-            px_v.push((ix + rng.uniform(0.2, 0.8) + 0.5) * stride as f32);
-            py_v.push((iy + rng.uniform(0.2, 0.8) + 0.5) * stride as f32);
-        }
-        let px = Tensor::from_vec(px_v, [b, k * 9]).unwrap();
-        let py = Tensor::from_vec(py_v, [b, k * 9]).unwrap();
+        let (px, py) = interior_coords(b, h_l, w_l, stride, k, &mut rng);
         let wt = Tensor::randn([b, k, 9 * d_s], 0.0, 0.4, &mut rng);
         let opts = GradCheck { eps: 5e-3, atol: 3e-3, rtol: 2e-2, max_checks: 48, seed: 8302 };
         grad_check_with(
@@ -615,51 +602,8 @@ fn sample_9pt_level_unfused_parity_cpu_fd_and_full_cdn_gpu_parity() {
         let py_c = Tensor::rand_uniform([b, k * 9], -4.0, max_py + 4.0, &mut rng);
         let up_c = Tensor::randn([b, k, 9 * d_s], 0.0, 0.5, &mut rng);
 
-        let (fu, pxu, pyu) = (
-            feat_c.detach().requires_grad_(),
-            px_c.detach().requires_grad_(),
-            py_c.detach().requires_grad_(),
-        );
-        let yu = sample_9pt_level_unfused(&fu, &pxu, &pyu, stride, k).unwrap();
-        let gu = yu.backward_with(&up_c).unwrap();
-
-        let (fc, pxc, pyc) = (
-            feat_c.detach().requires_grad_(),
-            px_c.detach().requires_grad_(),
-            py_c.detach().requires_grad_(),
-        );
-        let yc = sample_9pt_level(&fc, &pxc, &pyc, stride, k).unwrap();
-        let gc = yc.backward_with(&up_c).unwrap();
-
         let tag = format!("unfused parity {h_l}x{w_l} s={stride}");
-        assert_tensors_close(&yc, &yu, 1e-5, &format!("{tag} cpu fwd"));
-        assert_tensors_close(gc.get(&fc).unwrap(), gu.get(&fu).unwrap(), 1e-4, &format!("{tag} cpu df"));
-        assert_tensors_close(gc.get(&pxc).unwrap(), gu.get(&pxu).unwrap(), 1e-4, &format!("{tag} cpu dpx"));
-        assert_tensors_close(gc.get(&pyc).unwrap(), gu.get(&pyu).unwrap(), 1e-4, &format!("{tag} cpu dpy"));
-
-        if let Some((dev, _)) = &gpu {
-            let (fg, pxg, pyg) = (
-                feat_c.to_device(*dev).unwrap().detach().requires_grad_(),
-                px_c.to_device(*dev).unwrap().detach().requires_grad_(),
-                py_c.to_device(*dev).unwrap().detach().requires_grad_(),
-            );
-            let yg = sample_9pt_level(&fg, &pxg, &pyg, stride, k).unwrap();
-            let gg = yg.backward_with(&up_c.to_device(*dev).unwrap()).unwrap();
-            assert_tensors_close(&yg, &yu, 1e-5, &format!("{tag} gpu fwd"));
-            assert_tensors_close(gg.get(&fg).unwrap(), gu.get(&fu).unwrap(), 1e-4, &format!("{tag} gpu df"));
-            assert_tensors_close(
-                gg.get(&pxg).unwrap(),
-                gu.get(&pxu).unwrap(),
-                1e-4,
-                &format!("{tag} gpu dpx"),
-            );
-            assert_tensors_close(
-                gg.get(&pyg).unwrap(),
-                gu.get(&pyu).unwrap(),
-                1e-4,
-                &format!("{tag} gpu dpy"),
-            );
-        }
+        check_9pt_vs_unfused(&feat_c, &px_c, &py_c, &up_c, stride, k, gpu.as_ref().map(|(d, _)| *d), &tag);
     }
 
     // 2b. NaN coordinate 4-way exact parity (CPU + GPU vs unfused), shared-storage px==py CPU lock safety,
@@ -675,32 +619,7 @@ fn sample_9pt_level_unfused_parity_cpu_fd_and_full_cdn_gpu_parity() {
         let px_c = Tensor::from_vec(px_v, [1, 9]).unwrap();
         let py_c = Tensor::from_vec(py_v, [1, 9]).unwrap();
         let up_c = Tensor::rand_uniform([1, 1, 36], -0.8, 0.8, &mut rng);
-
-        let (fu, pxu, pyu) =
-            (f_c.detach().requires_grad_(), px_c.detach().requires_grad_(), py_c.detach().requires_grad_());
-        let yu = sample_9pt_level_unfused(&fu, &pxu, &pyu, 8, 1).unwrap();
-        let gu = yu.backward_with(&up_c).unwrap();
-        let (fc, pxc, pyc) =
-            (f_c.detach().requires_grad_(), px_c.detach().requires_grad_(), py_c.detach().requires_grad_());
-        let yc = sample_9pt_level(&fc, &pxc, &pyc, 8, 1).unwrap();
-        let gc = yc.backward_with(&up_c).unwrap();
-        assert_tensors_close(&yc, &yu, 1e-5, "cpu nan fwd");
-        assert_tensors_close(gc.get(&fc).unwrap(), gu.get(&fu).unwrap(), 1e-4, "cpu nan df");
-        assert_tensors_close(gc.get(&pxc).unwrap(), gu.get(&pxu).unwrap(), 1e-4, "cpu nan dpx");
-        assert_tensors_close(gc.get(&pyc).unwrap(), gu.get(&pyu).unwrap(), 1e-4, "cpu nan dpy");
-        if let Some((dev, _)) = &gpu {
-            let (fg, pxg, pyg) = (
-                f_c.to_device(*dev).unwrap().detach().requires_grad_(),
-                px_c.to_device(*dev).unwrap().detach().requires_grad_(),
-                py_c.to_device(*dev).unwrap().detach().requires_grad_(),
-            );
-            let yg = sample_9pt_level(&fg, &pxg, &pyg, 8, 1).unwrap();
-            let gg = yg.backward_with(&up_c.to_device(*dev).unwrap()).unwrap();
-            assert_tensors_close(&yg, &yu, 1e-5, "gpu nan fwd");
-            assert_tensors_close(gg.get(&fg).unwrap(), gu.get(&fu).unwrap(), 1e-4, "gpu nan df");
-            assert_tensors_close(gg.get(&pxg).unwrap(), gu.get(&pxu).unwrap(), 1e-4, "gpu nan dpx");
-            assert_tensors_close(gg.get(&pyg).unwrap(), gu.get(&pyu).unwrap(), 1e-4, "gpu nan dpy");
-        }
+        check_9pt_vs_unfused(&f_c, &px_c, &py_c, &up_c, 8, 1, gpu.as_ref().map(|(d, _)| *d), "nan");
 
         // Shared StorageCell (px and py aliased to the same tensor) must not deadlock CPU lock path.
         let shared = px_c.detach().requires_grad_();
@@ -733,50 +652,9 @@ fn sample_9pt_level_unfused_parity_cpu_fd_and_full_cdn_gpu_parity() {
 
     // 3. Full SparseQueryRefiner + CDN forward & backward GPU vs CPU parity.
     let Some((dev, ctx)) = gpu else { return };
-    let sp_cpu = SparseQueryRefiner::new(
-        [16, 24, 32],
-        [8, 16, 32],
-        32,
-        2,
-        32,
-        2,
-        4,
-        4,
-        true,
-        &mut Init::new(&mut Rng::seed(8310)),
-    )
-    .unwrap();
-    randomize_sparse(&sp_cpu, &mut Rng::seed(8311));
-    let mut sp_gpu = SparseQueryRefiner::new(
-        [16, 24, 32],
-        [8, 16, 32],
-        32,
-        2,
-        32,
-        2,
-        4,
-        4,
-        true,
-        &mut Init::new(&mut Rng::seed(8310)),
-    )
-    .unwrap();
-    copy_matching_state(&sp_cpu, &sp_gpu);
-    sp_gpu.to_device(dev).unwrap();
-
-    let (b, h, w) = (2usize, 64usize, 64usize);
-    let a = 8 * 8 + 4 * 4 + 2 * 2;
-    let p3 = Tensor::rand_uniform([b, 16, 8, 8], -0.6, 0.6, &mut rng);
-    let p4 = Tensor::rand_uniform([b, 24, 4, 4], -0.6, 0.6, &mut rng);
-    let p5 = Tensor::rand_uniform([b, 32, 2, 2], -0.6, 0.6, &mut rng);
-    let bx = Tensor::rand_uniform([b, 16, a], -0.5, 0.5, &mut rng);
-    let mut cls_d = vec![-2.0f32; b * 4 * a];
-    for bi in 0..b {
-        for ai in 0..a {
-            cls_d[(bi * 4) * a + ai] = if ai < 32 { 2.0 + 0.02 * ai as f32 } else { -2.0 - 0.02 * ai as f32 };
-        }
-    }
-    let cx = Tensor::from_vec(cls_d, [b, 4, a]).unwrap();
-    let ix = Tensor::rand_uniform([b, 1, a], -0.5, 0.5, &mut rng);
+    let (sp_cpu, sp_gpu) = sparse_pair([16, 24, 32], 32, 2, 32, 4, 8310, dev);
+    let (h, w) = (64usize, 64usize);
+    let (lc, lg) = make_topk_leaves(2, [16, 24, 32], (h, w), 4, 32, dev, &mut rng);
 
     let targets = vec![
         ImageTargets {
@@ -787,21 +665,7 @@ fn sample_9pt_level_unfused_parity_cpu_fd_and_full_cdn_gpu_parity() {
         ImageTargets { boxes: vec![Xyxy::new(10.0, 12.0, 44.0, 48.0)], labels: vec![1], weights: None },
     ];
     let loss_cfg = LossConfig::default();
-    let train_ctx = SparseTrainContext {
-        want_aux_layers: true,
-        cdn: Some(SparseCdnInput {
-            targets: &targets,
-            cdn_cfg: CdnConfig::with_groups(3),
-            loss_cfg: &loss_cfg,
-            iou_loss_gain: 0.5,
-            cdn_gain: 0.5,
-            seed: sparse_cdn_seed(42, 0, 1, 0),
-        }),
-    };
-
-    let lc: Vec<_> =
-        [&p3, &p4, &p5, &bx, &cx, &ix].into_iter().map(|t| t.detach().requires_grad_()).collect();
-    let lg: Vec<_> = lc.iter().map(|t| t.to_device(dev).unwrap().detach().requires_grad_()).collect();
+    let train_ctx = cdn_ctx(&targets, 3, &loss_cfg, 0.5, 0.5, sparse_cdn_seed(42, 0, 1, 0), true);
 
     let out_c = sp_cpu
         .refine_with_train([&lc[0], &lc[1], &lc[2]], &lc[3], &lc[4], Some(&lc[5]), h, w, Some(&train_ctx))
@@ -823,15 +687,7 @@ fn sample_9pt_level_unfused_parity_cpu_fd_and_full_cdn_gpu_parity() {
     assert_tensors_close(cdn_g, cdn_c, 3e-3, "cdn loss");
 
     let total_loss = |o: &SparseRefineOutput| {
-        o.box_raw
-            .square()
-            .unwrap()
-            .mean_all()
-            .unwrap()
-            .add(&o.cls_raw.square().unwrap().mean_all().unwrap())
-            .unwrap()
-            .add(&o.iou_raw.as_ref().unwrap().square().unwrap().mean_all().unwrap())
-            .unwrap()
+        sq_mean_loss(&o.box_raw, &o.cls_raw, o.iou_raw.as_ref())
             .add(o.train.cdn_loss.as_ref().unwrap())
             .unwrap()
     };

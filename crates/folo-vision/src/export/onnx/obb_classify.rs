@@ -8,7 +8,10 @@ use folo_nn::io::{FileMetadata, ModelConfig};
 
 use super::graph::Graph;
 use super::proto::{DataType, Dim};
-use super::{DynamicAxes, INPUT, OPSET, OnnxExport, OnnxOptions, OnnxValue, onnx_val};
+use super::{
+    DynamicAxes, INPUT, OnnxExport, OnnxOptions, OnnxValue, add_class_names, add_common_onnx_props,
+    check_mapped, onnx_val,
+};
 use crate::classify::{ClassifierBackbone, FoloClassifier};
 use crate::model::head::LEVELS;
 use crate::model::{Detector, HeadMode};
@@ -212,29 +215,13 @@ impl<'a> TaskGraph<'a> {
         extra: Vec<(&str, String)>,
     ) -> Result<OnnxExport> {
         let (opts, axes) = (self.opts, self.axes);
-        for t in model.named_tensors() {
-            if !self.g.used.contains(&t.name) && !unused(&t.name) {
-                return Err(Error::Unsupported(format!("ONNX export: tensor `{}` is not mapped", t.name)));
-            }
-        }
+        check_mapped(&self.g, model.named_tensors(), unused)?;
         let mut m: BTreeMap<String, String> = opts.metadata.clone();
         m.extend(meta.to_map());
-        let names: serde_json::Map<String, serde_json::Value> =
-            classes.iter().enumerate().map(|(i, c)| (i.to_string(), c.clone().into())).collect();
-        let output_names: Vec<&str> = outputs.iter().map(|o| o.name.as_str()).collect();
-        let common = [
-            ("names", serde_json::Value::Object(names).to_string()),
-            ("folo.dtype", if opts.half { "F16" } else { "F32" }.into()),
-            ("folo.onnx.outputs", kind.to_string()),
-            ("folo.onnx.output_names", serde_json::json!(output_names).to_string()),
-            ("folo.onnx.imgsz", serde_json::json!([opts.height, opts.width]).to_string()),
-            ("folo.onnx.batch", if axes.batch { "dynamic".into() } else { opts.batch.to_string() }),
-            ("folo.onnx.dynamic", axes.is_any().to_string()),
-            ("folo.onnx.dynamic_batch", axes.batch.to_string()),
-            ("folo.onnx.dynamic_hw", axes.hw.to_string()),
-            ("folo.onnx.opset", OPSET.to_string()),
-        ];
-        m.extend(common.into_iter().chain(extra).map(|(k, v)| (k.to_string(), v)));
+        add_class_names(&mut m, classes);
+        m.insert("folo.dtype".into(), if opts.half { "F16" } else { "F32" }.into());
+        add_common_onnx_props(&mut m, opts, axes, kind, &outputs);
+        m.extend(extra.into_iter().map(|(k, v)| (k.to_string(), v)));
         self.g.finish(self.input, outputs, m)
     }
 }

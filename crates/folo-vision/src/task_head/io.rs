@@ -103,6 +103,17 @@ pub(crate) fn same_detector(det: &Detector) -> Result<Detector> {
     Ok(copy)
 }
 
+/// Match each child module's dtype, device and training mode to `det`.
+pub(crate) fn place_like_detector(det: &Detector, mods: &mut [&mut dyn Module]) -> Result<()> {
+    let (dtype, device, training) = (det.dtype(), det.device(), det.is_training());
+    for m in mods {
+        m.to_dtype(dtype)?;
+        m.to_device(device)?;
+        m.set_training(training);
+    }
+    Ok(())
+}
+
 /// Fills `model` from `file`. All tensors must match.
 pub(crate) fn load(file: &FoloFile, model: &dyn Module, purpose: Purpose) -> Result<()> {
     file.load(model, &LoadOptions::strict(purpose))?;
@@ -111,3 +122,77 @@ pub(crate) fn load(file: &FoloFile, model: &dyn Module, purpose: Purpose) -> Res
     }
     Ok(())
 }
+
+/// Fuses `model` when loading a fused file for inference, then loads its tensors strictly.
+pub(crate) fn finish_from_file<M: Module>(
+    file: &FoloFile,
+    purpose: Purpose,
+    mut model: M,
+    fuse: impl FnOnce(&mut M) -> Result<()>,
+) -> Result<M> {
+    if file.file_metadata().fused() && purpose == Purpose::Inference {
+        fuse(&mut model)?;
+    }
+    load(file, &model, purpose)?;
+    Ok(model)
+}
+
+/// Reads a `TaskConfig<H>` file, builds its detector and task head, fuses when needed, and loads weights.
+pub(crate) fn from_file<H: DeserializeOwned, M: Module>(
+    file: &FoloFile,
+    task: &str,
+    purpose: Purpose,
+    build: impl FnOnce(Detector, H, &mut Rng) -> Result<M>,
+    fuse: impl FnOnce(&mut M) -> Result<()>,
+) -> Result<M> {
+    let cfg = read_config::<H>(file, task)?;
+    let mut rng = Rng::seed(0);
+    let detector = build_detector(file, &cfg, purpose, &mut rng)?;
+    let model = build(detector, cfg.head, &mut rng)?;
+    finish_from_file(file, purpose, model, fuse)
+}
+
+/// Shared `fuse` / `is_fused` / `device` / `dtype` (and optional `save` / `open`) methods on task models
+/// wrapping a `detector: Detector` plus one or more fusible head modules.
+macro_rules! task_model_common {
+    (fuse: $($branch:ident),+ $(,)?) => {
+        /// Folds every BatchNorm into its convolution and switches to evaluation mode.
+        pub fn fuse(&mut self) -> crate::error::Result<()> {
+            use crate::model::blocks::Fuse as _;
+            use folo_nn::Module as _;
+            self.eval();
+            self.detector.fuse()?;
+            $(self.$branch.fuse_()?;)+
+            Ok(())
+        }
+
+        /// Whether the model is fused.
+        pub fn is_fused(&self) -> bool {
+            self.detector.is_fused()
+        }
+
+        /// Device of the weights.
+        pub fn device(&self) -> folo_core::Device {
+            self.detector.device()
+        }
+
+        /// Type of the weights, `F32` or `F16`.
+        pub fn dtype(&self) -> folo_core::DType {
+            self.detector.dtype()
+        }
+    };
+    (fuse: $($branch:ident),+; io) => {
+        crate::task_head::task_model_common!(fuse: $($branch),+);
+
+        /// Writes the weights as a `.folo` file.
+        pub fn save(&self, path: impl AsRef<std::path::Path>) -> crate::error::Result<()> {
+            crate::task_head::save(path, self.metadata()?, self)
+        }
+
+        /// Opens a `.folo` file for inference.
+        pub fn open(path: impl AsRef<std::path::Path>) -> crate::error::Result<Self> {
+            Self::from_file(&folo_nn::io::FoloFile::open(path)?, folo_nn::io::Purpose::Inference)
+        }
+    };
+}
+pub(crate) use task_model_common;

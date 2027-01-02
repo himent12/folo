@@ -11,23 +11,18 @@
 //! - 1-step `Trainer` smoke test (with `v2_vit_backbone`, `backbone_lr_scale`, and `aux_head_gain`),
 //! - CPU vs GPU parity (`F32`, `F16` AMP forward+backward, fused `F16` + `ForwardPlans` replay).
 
-use folo_api::RunStatus;
-use folo_nn::io::{FloatDType, ModelFile, safetensors};
+use folo_nn::GradScaler;
+use folo_nn::io::{ModelFile, safetensors};
 use folo_nn::optim::{MuSgd, MuonGeoMode, StandardGroups};
-use folo_nn::{GradScaler, init};
 use folo_test_support::TestDir;
-use folo_vision::model::v2::{VitBackboneSpec, VitStaBackbone};
+use folo_vision::model::v2::VitStaBackbone;
 use folo_vision::train::{AutoBatchRequest, estimate_training_footprint};
-use folo_vision::{Detector, TrainConfig, TrainOptions, Trainer};
+use folo_vision::{Detector, TrainConfig};
 
 use crate::*;
 
 const FOLO2L_DINOV2S_MAX_FUSED_PARAMS: usize = 30_500_000;
 const FOLO2S_VITT_MAX_FUSED_PARAMS: usize = 9_600_000;
-
-fn vit_cfg(scale: &str, nc: usize, vit: &str) -> FoloV2Config {
-    v2_cfg(scale, nc).with_vit_backbone(Some(vit.into()))
-}
 
 #[test]
 fn vit_sta_params_serde_groups_and_auto_batch_footprint() {
@@ -87,44 +82,37 @@ fn vit_sta_params_serde_groups_and_auto_batch_footprint() {
     // plus Detector::backbone_parameters() completeness.
     let m_reg = v2_model(vit_cfg("n", 4, "dinov2_s_reg4"), Some(11));
     let sg = StandardGroups::from_module(&m_reg);
-    let in_bn = |want: &str| {
-        sg.bn.iter().any(|(n, _)| n == want)
-            && sg.decay.iter().all(|(n, _)| n != want)
-            && sg.bias.iter().all(|(n, _)| n != want)
-    };
-    let in_bias = |want: &str| {
-        sg.bias.iter().any(|(n, _)| n == want)
-            && sg.decay.iter().all(|(n, _)| n != want)
-            && sg.bn.iter().all(|(n, _)| n != want)
-    };
-    for want in [
-        "backbone.pos_embed",
-        "backbone.register_tokens",
-        "backbone.block0.ls1",
-        "backbone.block0.ls2",
-        "backbone.block11.ls1",
-        "backbone.block11.ls2",
-        "backbone.block0.norm1.weight",
-        "backbone.block0.norm2.weight",
-        "backbone.norm.weight",
-    ] {
-        assert!(in_bn(want), "expected `{want}` in StandardGroups::bn (no WD / no Muon)");
-    }
-    for want in [
-        "backbone.patch_embed.bias",
-        "backbone.block0.norm1.bias",
-        "backbone.block0.norm2.bias",
-        "backbone.block0.qkv.bias",
-        "backbone.block0.proj.bias",
-        "backbone.block0.fc1.bias",
-        "backbone.block0.fc2.bias",
-        "backbone.norm.bias",
-    ] {
-        assert!(in_bias(want), "expected `{want}` in StandardGroups::bias (no WD / no Muon)");
-    }
+    assert_std_group(
+        &sg,
+        "bn",
+        &[
+            "backbone.pos_embed",
+            "backbone.register_tokens",
+            "backbone.block0.ls1",
+            "backbone.block0.ls2",
+            "backbone.block11.ls1",
+            "backbone.block11.ls2",
+            "backbone.block0.norm1.weight",
+            "backbone.block0.norm2.weight",
+            "backbone.norm.weight",
+        ],
+    );
+    assert_std_group(
+        &sg,
+        "bias",
+        &[
+            "backbone.patch_embed.bias",
+            "backbone.block0.norm1.bias",
+            "backbone.block0.norm2.bias",
+            "backbone.block0.qkv.bias",
+            "backbone.block0.proj.bias",
+            "backbone.block0.fc1.bias",
+            "backbone.block0.fc2.bias",
+            "backbone.norm.bias",
+        ],
+    );
     assert!(sg.depthwise.contains("backbone.sta_p5_down.conv.weight"));
-    assert!(sg.decay.iter().any(|(n, _)| n == "backbone.patch_embed.weight"));
-    assert!(sg.decay.iter().any(|(n, _)| n == "backbone.block0.qkv.weight"));
+    assert_std_group(&sg, "decay", &["backbone.patch_embed.weight", "backbone.block0.qkv.weight"]);
 
     // MuSGD with Conv-GeoMuon constructs cleanly over ViT+STA groups.
     let groups = sg.into_groups(1e-3, 0.9, 1e-4);
@@ -175,23 +163,8 @@ fn vit_sta_multiscale_shapes_fuse_io_and_partial_transfer() {
     // rectangular (`64×64` -> `4×4`, `64×96` -> `4×6`, `96×128` -> `6×8`, `160×160` -> `10×10`) on CPU.
     {
         let mut rng = CoreRng::seed(23);
-        let tiny_ws3 = VitBackboneSpec {
-            name: "custom",
-            dim: 16,
-            depth: 2,
-            heads: 2,
-            mlp_ratio: 2,
-            patch_size: 16,
-            window_size: 3,
-            global_layers: [1, 0, 0, 0],
-            num_global_layers: 1,
-            num_register_tokens: 4,
-            base_grid: 4,
-            tap_layers: [0, 0, 1],
-            sta_channels: [4, 8, 8],
-        };
         let bb = VitStaBackbone::new(
-            tiny_ws3,
+            custom_vit_spec(16, 3, 4, 4),
             3,
             [8, 16, 16, 16],
             &mut folo_vision::model::blocks::Init::new(&mut rng),
@@ -253,24 +226,11 @@ fn vit_sta_multiscale_shapes_fuse_io_and_partial_transfer() {
         .with_mhc_neck(true);
     check_strict_inference_load(full_cfg.to_model_config().unwrap());
 
-    let m = v2_model(full_cfg.clone(), Some(31));
+    let m = v2_model(full_cfg, Some(31));
     randomize_bn_params(&m, 32, (0.8, 1.2), (-0.1, 0.1));
     m.eval();
     let x = rand_img_tensor(1, 32, 64, 33);
-    let y_unfused = run_v2_both_heads(&m, &x);
-    let unfused_path = dir.path().join("vit_unfused.folo");
-    m.save(&unfused_path).unwrap();
-    let reopened = FoloV2Model::open(&unfused_path).unwrap();
-    assert_v2_heads_close(&y_unfused, &run_v2_both_heads(&reopened, &x), 1e-6, "vit unfused reload");
-
-    let mut fused = m.fused_eval_clone().unwrap();
-    let y_fused = run_v2_both_heads(&fused, &x);
-    assert_v2_heads_close(&y_unfused, &y_fused, 1e-4, "vit fuse parity");
-    let fused_path = dir.path().join("vit_fused.folo");
-    fused.export(&fused_path, FloatDType::F32).unwrap();
-    let reopened_fused = FoloV2Model::open(&fused_path).unwrap();
-    assert!(reopened_fused.is_fused());
-    assert_v2_heads_close(&y_fused, &run_v2_both_heads(&reopened_fused, &x), 1e-6, "vit fused reload");
+    let (_, _, mut fused, _) = check_v2_io_and_fuse(&dir, "vit", &m, &x);
     assert!(fused.set_int8(None).is_ok());
 
     // Partial backbone-only transfer matching `bench/distill/convert_dinov2_backbone.py`:
@@ -318,26 +278,13 @@ fn vit_sta_trainer_smoke_and_checkpoint_roundtrip() {
         aux_head_gain: 0.25,
         ..tiny_v2(1, 2)
     };
-    let mut trainer = Trainer::new(cfg, synth_train_data(&ds_cfg), train_opts(Some(&dir)).0).unwrap();
-    let summary = trainer.run().unwrap();
-    assert_eq!(summary.status, RunStatus::Completed);
-    assert_eq!(trainer.epochs_completed(), 1);
-
-    let last_path = dir.path().join("weights/last.folo");
-    let ckpt = ModelFile::open(&last_path).unwrap();
-    assert_eq!(ckpt.metadata().config.vit_backbone.as_deref(), Some("vit_t"));
-    let loaded = FoloV2Model::open(&last_path).unwrap();
-    assert_eq!(loaded.config().vit_backbone.as_deref(), Some("vit_t"));
-
-    // Verify transfer inheritance through Trainer::new (`--weights` preserves `vit_backbone`).
-    let t_inh = Trainer::new(
-        tiny_v2(1, 2),
-        synth_train_data(&ds_cfg),
-        TrainOptions { weights: Some(last_path), ..Default::default() },
-    )
-    .unwrap();
-    let Detector::V2(im) = t_inh.detector() else { panic!("expected V2") };
-    assert_eq!(im.config().vit_backbone.as_deref(), Some("vit_t"));
+    let (saved_mc, t_inh) = run_v2_train_and_inherit(&dir, cfg, None, &ds_cfg);
+    assert_eq!(saved_mc.vit_backbone.as_deref(), Some("vit_t"));
+    assert_eq!(t_inh.model_v2().unwrap().config().vit_backbone.as_deref(), Some("vit_t"));
+    assert_eq!(
+        FoloV2Model::open(dir.path().join("weights/last.folo")).unwrap().config().vit_backbone.as_deref(),
+        Some("vit_t")
+    );
 }
 
 #[test]
@@ -350,37 +297,11 @@ fn vit_sta_cpu_vs_gpu_f32_amp_and_forward_plans_parity() {
 
     // 1. Standalone tiny VitStaBackbone CPU F32 vs GPU F32 forward + backward parity at batch B=2
     //    (exercising windowed + global attention, pos_embed interp, 4 register tokens, and batch isolation).
-    let spec = VitBackboneSpec {
-        name: "custom",
-        dim: 32,
-        depth: 2,
-        heads: 2,
-        mlp_ratio: 2,
-        patch_size: 16,
-        window_size: 2,
-        global_layers: [1, 0, 0, 0],
-        num_global_layers: 1,
-        num_register_tokens: 4,
-        base_grid: 2,
-        tap_layers: [0, 0, 1],
-        sta_channels: [8, 16, 16],
-    };
-    let cpu_bb =
-        VitStaBackbone::new(spec, 3, [16, 32, 32, 32], &mut folo_vision::model::blocks::Init::new(&mut rng))
-            .unwrap();
-    let mut gpu_bb =
-        VitStaBackbone::new(spec, 3, [16, 32, 32, 32], &mut folo_vision::model::blocks::Init::new(&mut rng))
-            .unwrap();
-    for (s, d) in cpu_bb.named_tensors().into_iter().zip(gpu_bb.named_tensors()) {
-        assert_eq!(s.name, d.name);
-        init::copy_(&d.tensor, &s.tensor).unwrap();
-    }
-    gpu_bb.to_device(dev).unwrap();
+    let (cpu_bb, gpu_bb) = vit_bb_pair(custom_vit_spec(32, 2, 4, 2), [16, 32, 32, 32], dev, &mut rng);
     let x_cpu = Tensor::rand_uniform([2, 3, 64, 96], 0.0, 1.0, &mut rng);
     let x_gpu = x_cpu.to_device(dev).unwrap();
 
-    // Eval-mode batch isolation with B=2 and num_register_tokens=4 (windowed + global):
-    // each batch slice must match independent B=1 execution with zero cross-batch leakage.
+    // Eval-mode batch isolation with B=2 and num_register_tokens=4 (windowed + global).
     cpu_bb.eval();
     {
         let _g = no_grad();
@@ -388,61 +309,30 @@ fn vit_sta_cpu_vs_gpu_f32_amp_and_forward_plans_parity() {
         for bi in 0..2 {
             let xi = x_cpu.narrow(0, bi, 1).unwrap().contiguous().unwrap();
             let (p2_i, p3_i, p4_i, p5_i, gs_i) = cpu_bb.forward_pyramid(&xi).unwrap();
-            for (tag, full, single) in [
-                ("p2", &p2_b, &p2_i),
-                ("p3", &p3_b, &p3_i),
-                ("p4", &p4_b, &p4_i),
-                ("p5", &p5_b, &p5_i),
-                ("gs", &gs_b, &gs_i),
-            ] {
-                let slice = full.narrow(0, bi, 1).unwrap().contiguous().unwrap();
-                let d = max_abs_diff(&f32s(&slice), &f32s(single));
-                assert!(d < 1e-5, "B=2 register isolation {tag}[{bi}] diff={d}");
-            }
+            let sl = |t: &Tensor| t.narrow(0, bi, 1).unwrap().contiguous().unwrap();
+            assert_pyr_close(
+                &[&sl(&p2_b), &sl(&p3_b), &sl(&p4_b), &sl(&p5_b), &sl(&gs_b)],
+                &[&p2_i, &p3_i, &p4_i, &p5_i, &gs_i],
+                1e-5,
+                &format!("B=2 register isolation[{bi}]"),
+            );
         }
     }
 
     cpu_bb.train();
     gpu_bb.train();
     let (p2_c, p3_c, p4_c, p5_c, gs_c) = cpu_bb.forward_pyramid(&x_cpu.clone().requires_grad_()).unwrap();
-    let loss_c = mean_sq(&p2_c)
-        .add(&mean_sq(&p3_c))
-        .unwrap()
-        .add(&mean_sq(&p4_c))
-        .unwrap()
-        .add(&mean_sq(&p5_c))
-        .unwrap()
-        .add(&mean_sq(&gs_c))
-        .unwrap();
-    let g_cpu = loss_c.backward().unwrap();
+    let g_cpu = pyr_mean_sq(&[&p2_c, &p3_c, &p4_c, &p5_c, &gs_c], false).backward().unwrap();
 
     let (p2_g, p3_g, p4_g, p5_g, gs_g) = gpu_bb.forward_pyramid(&x_gpu.clone().requires_grad_()).unwrap();
-    for (tag, a, b) in [
-        ("p2", &p2_c, &p2_g),
-        ("p3", &p3_c, &p3_g),
-        ("p4", &p4_c, &p4_g),
-        ("p5", &p5_c, &p5_g),
-        ("gs", &gs_c, &gs_g),
-    ] {
-        let d = max_abs_diff(&f32s(a), &f32_host(b));
-        assert!(d < 1e-3, "GPU F32 {tag} diff={d}");
-    }
-    let loss_g = mean_sq(&p2_g)
-        .add(&mean_sq(&p3_g))
-        .unwrap()
-        .add(&mean_sq(&p4_g))
-        .unwrap()
-        .add(&mean_sq(&p5_g))
-        .unwrap()
-        .add(&mean_sq(&gs_g))
-        .unwrap();
-    let g_gpu = loss_g.backward().unwrap();
-    for ((nc, pc), (_, pg)) in cpu_bb.named_parameters().into_iter().zip(gpu_bb.named_parameters()) {
-        let dc = f32s(g_cpu.get(&pc).unwrap_or_else(|| panic!("cpu grad missing for {nc}")));
-        let dg = f32_host(g_gpu.get(&pg).unwrap_or_else(|| panic!("gpu grad missing for {nc}")));
-        let d = max_abs_diff(&dc, &dg);
-        assert!(d < 2e-3, "GPU F32 grad diff for `{nc}`: {d}");
-    }
+    assert_pyr_close(
+        &[&p2_c, &p3_c, &p4_c, &p5_c, &gs_c],
+        &[&p2_g, &p3_g, &p4_g, &p5_g, &gs_g],
+        1e-3,
+        "GPU F32",
+    );
+    let g_gpu = pyr_mean_sq(&[&p2_g, &p3_g, &p4_g, &p5_g, &gs_g], false).backward().unwrap();
+    assert_grad_parity(&cpu_bb, &gpu_bb, &g_cpu, &g_gpu, 1.0, 2e-3, true, "GPU F32");
 
     // 2. Full FoloV2Model (`folo2-n + vit_t`) GPU F32, GPU F16 AMP, and fused F16 ForwardPlans replay.
     let cfg = vit_cfg("n", 4, "vit_t").with_iou_head(true);
@@ -469,66 +359,19 @@ fn vit_sta_cpu_vs_gpu_f32_amp_and_forward_plans_parity() {
         m_gpu.train();
         let scaler = GradScaler::new();
         let out_amp = folo_core::with_autocast(true, || m_gpu.forward(&x_det_g)).unwrap();
-        let loss_amp = mean_sq_f32(&out_amp.box_raw)
-            .add(&mean_sq_f32(&out_amp.cls_raw))
-            .unwrap()
-            .mul_scalar(scaler.scale() as f32)
-            .unwrap();
-        let g_amp = loss_amp.backward().unwrap();
+        let g_amp = v2_loss(&out_amp, true).mul_scalar(scaler.scale() as f32).unwrap().backward().unwrap();
         for (name, p) in m_gpu.backbone.named_parameters() {
             let g = g_amp.get(&p).unwrap_or_else(|| panic!("AMP grad missing for `{name}`"));
             let vals = f32_host(g);
             assert!(vals.iter().all(|v| v.is_finite()), "AMP non-finite grad for `{name}`");
         }
 
-        // Fused F16 inference + ForwardPlans bit-exact replay:
-        // exercises both rectangular (`64×96`, `gh != gw != base`) and square non-base (`64×64`, `gh == gw != base`)
-        // on both `vit_t` and `dinov2_s_reg4` (with 4 register tokens).
-        let check_f16_plans = |m_ref: &FoloV2Model, shapes: &[(usize, usize)], tag: &str| {
-            let mut m_f16 = m_ref.fused_eval_clone().unwrap();
-            m_f16.to_dtype(DType::F16).unwrap();
-            m_f16.to_device(dev).unwrap();
-            m_f16.set_forward_plans(true);
-            let _g = no_grad();
-            for &(h, w) in shapes {
-                let x_c = Tensor::rand_uniform(
-                    [1, 3, h, w],
-                    0.0,
-                    1.0,
-                    &mut CoreRng::seed(600 + h as u64 + w as u64),
-                );
-                let ref_out = m_ref.forward(&x_c).unwrap();
-                let x_f16 = x_c.to_device(dev).unwrap().to_dtype(DType::F16).unwrap();
-                let replays_before = m_f16.plan_replays();
-                let r0 = m_f16.forward(&x_f16).unwrap();
-                let r1 = m_f16.forward(&x_f16).unwrap();
-                let r2 = m_f16.forward(&x_f16).unwrap();
-                assert!(
-                    m_f16.plan_replays() > replays_before,
-                    "{tag} {h}x{w} ForwardPlans refused: {:?}",
-                    m_f16.plan_refusal()
-                );
-                assert_eq!(
-                    r1.box_raw.to_cpu_storage().unwrap().as_bytes(),
-                    r2.box_raw.to_cpu_storage().unwrap().as_bytes(),
-                    "{tag} {h}x{w} f16 plan box"
-                );
-                assert_eq!(
-                    r1.cls_raw.to_cpu_storage().unwrap().as_bytes(),
-                    r2.cls_raw.to_cpu_storage().unwrap().as_bytes(),
-                    "{tag} {h}x{w} f16 plan cls"
-                );
-                assert!(
-                    max_abs_diff(&f32s(&ref_out.box_raw), &f32_host(&r0.box_raw)) < 5e-2,
-                    "{tag} {h}x{w} f16 vs cpu box diff"
-                );
-            }
-        };
-        check_f16_plans(&m_cpu, &[(64, 96), (64, 64)], "vit_t");
+        // Fused F16 inference + ForwardPlans bit-exact replay on both `vit_t` and `dinov2_s_reg4`.
+        check_f16_plans(&m_cpu, &[(64, 96), (64, 64)], dev, 600, false, "vit_t");
 
         let m_reg_cpu = v2_model(vit_cfg("n", 4, "dinov2_s_reg4"), Some(523));
         m_reg_cpu.eval();
-        check_f16_plans(&m_reg_cpu, &[(64, 64), (64, 96)], "dinov2_s_reg4");
+        check_f16_plans(&m_reg_cpu, &[(64, 64), (64, 96)], dev, 600, false, "dinov2_s_reg4");
     }
 }
 
@@ -618,44 +461,14 @@ fn vit_sta_padded_windows_cpu_gpu_amp_ckpt_and_forward_plans_parity() {
     //    (96×128 -> 6×8, pad 2×0) with ws=4, plus direct odd-grid VitBlock (7×7, 7×11) for num_reg = 0 & 4.
     for num_reg in [0usize, 4] {
         let mut rng = CoreRng::seed(900 + num_reg as u64);
-        let spec_ws4 = VitBackboneSpec {
-            name: "custom",
-            dim: 32,
-            depth: 2,
-            heads: 2,
-            mlp_ratio: 2,
-            patch_size: 16,
-            window_size: 4,
-            global_layers: [1, 0, 0, 0],
-            num_global_layers: 1,
-            num_register_tokens: num_reg,
-            base_grid: 4,
-            tap_layers: [0, 0, 1],
-            sta_channels: [8, 16, 16],
-        };
-        let cpu_bb = VitStaBackbone::new(
-            spec_ws4,
-            3,
-            [16, 32, 32, 32],
-            &mut folo_vision::model::blocks::Init::new(&mut rng),
-        )
-        .unwrap();
-        let mut gpu_bb = VitStaBackbone::new(
-            spec_ws4,
-            3,
-            [16, 32, 32, 32],
-            &mut folo_vision::model::blocks::Init::new(&mut rng),
-        )
-        .unwrap();
-        for (s, d) in cpu_bb.named_tensors().into_iter().zip(gpu_bb.named_tensors()) {
-            init::copy_(&d.tensor, &s.tensor).unwrap();
-        }
-        gpu_bb.to_device(dev).unwrap();
+        let (cpu_bb, mut gpu_bb) =
+            vit_bb_pair(custom_vit_spec(32, 4, num_reg, 4), [16, 32, 32, 32], dev, &mut rng);
 
         for &(h, w) in &[(96usize, 96usize), (96, 128)] {
             // Note: patch=16, 96x96 -> 6x6 (ws=4 -> pad=2x2), 96x128 -> 6x8 (ws=4 -> pad=2x0).
             let x_c = Tensor::rand_uniform([2, 3, h, w], 0.0, 1.0, &mut rng);
             let x_g = x_c.to_device(dev).unwrap();
+            let lbl = format!("({h}x{w}, reg={num_reg})");
 
             cpu_bb.train();
             gpu_bb.train();
@@ -663,120 +476,69 @@ fn vit_sta_padded_windows_cpu_gpu_amp_ckpt_and_forward_plans_parity() {
             let (xc_in, xg_in) = (x_c.detach().requires_grad_(), x_g.detach().requires_grad_());
             let (p2c, p3c, p4c, p5c, gsc) = cpu_bb.forward_pyramid(&xc_in).unwrap();
             let (p2g, p3g, p4g, p5g, gsg) = gpu_bb.forward_pyramid(&xg_in).unwrap();
-            for (tag, a, b) in [
-                ("p2", &p2c, &p2g),
-                ("p3", &p3c, &p3g),
-                ("p4", &p4c, &p4g),
-                ("p5", &p5c, &p5g),
-                ("gs", &gsc, &gsg),
-            ] {
-                let d = max_abs_diff(&f32s(a), &f32_host(b));
-                assert!(d < 2e-3, "padded GPU F32 {tag} ({h}x{w}, reg={num_reg}) diff={d}");
-            }
-            let lc = mean_sq(&p2c)
-                .add(&mean_sq(&p3c))
-                .unwrap()
-                .add(&mean_sq(&p4c))
-                .unwrap()
-                .add(&mean_sq(&p5c))
-                .unwrap()
-                .add(&mean_sq(&gsc))
-                .unwrap();
-            let lg = mean_sq(&p2g)
-                .add(&mean_sq(&p3g))
-                .unwrap()
-                .add(&mean_sq(&p4g))
-                .unwrap()
-                .add(&mean_sq(&p5g))
-                .unwrap()
-                .add(&mean_sq(&gsg))
-                .unwrap();
-            let (gc, gg) = (lc.backward().unwrap(), lg.backward().unwrap());
+            assert_pyr_close(
+                &[&p2c, &p3c, &p4c, &p5c, &gsc],
+                &[&p2g, &p3g, &p4g, &p5g, &gsg],
+                2e-3,
+                &format!("padded GPU F32 {lbl}"),
+            );
+            let gc = pyr_mean_sq(&[&p2c, &p3c, &p4c, &p5c, &gsc], false).backward().unwrap();
+            let gg = pyr_mean_sq(&[&p2g, &p3g, &p4g, &p5g, &gsg], false).backward().unwrap();
             assert!(
                 max_abs_diff(&f32s(gc.get(&xc_in).unwrap()), &f32_host(gg.get(&xg_in).unwrap())) < 2e-3,
-                "padded GPU F32 dx diff ({h}x{w}, reg={num_reg})"
+                "padded GPU F32 dx diff {lbl}"
             );
-            for ((nc, pc), (_, pg)) in cpu_bb.named_parameters().into_iter().zip(gpu_bb.named_parameters()) {
-                let dc = f32s(gc.get(&pc).unwrap());
-                let dg = f32_host(gg.get(&pg).unwrap());
-                assert!(dg.iter().all(|v| v.is_finite()), "non-finite GPU grad `{nc}`");
-                let d = max_abs_diff(&dc, &dg);
-                assert!(d < 3e-3, "padded GPU F32 grad `{nc}` ({h}x{w}, reg={num_reg}): {d}");
-            }
+            assert_grad_parity(&cpu_bb, &gpu_bb, &gc, &gg, 1.0, 3e-3, true, &format!("padded GPU F32 {lbl}"));
 
             // grad_checkpoint = true parity on GPU F32.
             gpu_bb.set_grad_checkpoint(true);
             let xg_ck = x_g.detach().requires_grad_();
             let (p2k, p3k, p4k, p5k, gsk) = gpu_bb.forward_pyramid(&xg_ck).unwrap();
-            let lk = mean_sq(&p2k)
-                .add(&mean_sq(&p3k))
-                .unwrap()
-                .add(&mean_sq(&p4k))
-                .unwrap()
-                .add(&mean_sq(&p5k))
-                .unwrap()
-                .add(&mean_sq(&gsk))
-                .unwrap();
-            let gk = lk.backward().unwrap();
+            let gk = pyr_mean_sq(&[&p2k, &p3k, &p4k, &p5k, &gsk], false).backward().unwrap();
             assert!(
                 max_abs_diff(&f32_host(gg.get(&xg_in).unwrap()), &f32_host(gk.get(&xg_ck).unwrap())) < 2e-4,
-                "padded GPU ckpt dx diff ({h}x{w}, reg={num_reg})"
+                "padded GPU ckpt dx diff {lbl}"
             );
-            for (name, pg) in gpu_bb.named_parameters() {
-                let d = max_abs_diff(&f32_host(gg.get(&pg).unwrap()), &f32_host(gk.get(&pg).unwrap()));
-                assert!(d < 2e-4, "padded GPU ckpt grad `{name}` ({h}x{w}, reg={num_reg}): {d}");
-            }
+            assert_grad_parity(
+                &gpu_bb,
+                &gpu_bb,
+                &gg,
+                &gk,
+                1.0,
+                2e-4,
+                true,
+                &format!("padded GPU ckpt {lbl}"),
+            );
             gpu_bb.set_grad_checkpoint(false);
 
             // GPU F16 AMP + GradScaler + grad_checkpoint parity for both num_reg = 0 and num_reg = 4.
             if ctx.caps().shader_f16 {
                 let scale = GradScaler::new().scale() as f32;
-                let (xa, xb) = (x_g.detach().requires_grad_(), x_g.detach().requires_grad_());
-                let (p2a, p3a, p4a, p5a, gsa) =
-                    folo_core::with_autocast(true, || gpu_bb.forward_pyramid(&xa)).unwrap();
-                let ga = mean_sq_f32(&p2a)
-                    .add(&mean_sq_f32(&p3a))
-                    .unwrap()
-                    .add(&mean_sq_f32(&p4a))
-                    .unwrap()
-                    .add(&mean_sq_f32(&p5a))
-                    .unwrap()
-                    .add(&mean_sq_f32(&gsa))
-                    .unwrap()
-                    .mul_scalar(scale)
-                    .unwrap()
-                    .backward()
-                    .unwrap();
-                gpu_bb.set_grad_checkpoint(true);
-                let (p2b, p3b, p4b, p5b, gsb) =
-                    folo_core::with_autocast(true, || gpu_bb.forward_pyramid(&xb)).unwrap();
-                let gb = mean_sq_f32(&p2b)
-                    .add(&mean_sq_f32(&p3b))
-                    .unwrap()
-                    .add(&mean_sq_f32(&p4b))
-                    .unwrap()
-                    .add(&mean_sq_f32(&p5b))
-                    .unwrap()
-                    .add(&mean_sq_f32(&gsb))
-                    .unwrap()
-                    .mul_scalar(scale)
-                    .unwrap()
-                    .backward()
-                    .unwrap();
+                let mut run_amp = |ckpt: bool| {
+                    gpu_bb.set_grad_checkpoint(ckpt);
+                    let x = x_g.detach().requires_grad_();
+                    let (p2, p3, p4, p5, gs) =
+                        folo_core::with_autocast(true, || gpu_bb.forward_pyramid(&x)).unwrap();
+                    let g = pyr_mean_sq(&[&p2, &p3, &p4, &p5, &gs], true)
+                        .mul_scalar(scale)
+                        .unwrap()
+                        .backward()
+                        .unwrap();
+                    (p5, g)
+                };
+                let ((p5a, ga), (p5b, gb)) = (run_amp(false), run_amp(true));
                 gpu_bb.set_grad_checkpoint(false);
                 assert!(max_abs_diff(&f32_host(&p5a), &f32_host(&p5b)) < 1e-3);
-                for (name, pg) in gpu_bb.named_parameters() {
-                    let va: Vec<f32> =
-                        f32_host(ga.get(&pg).unwrap()).into_iter().map(|v| v / scale).collect();
-                    let vb: Vec<f32> =
-                        f32_host(gb.get(&pg).unwrap()).into_iter().map(|v| v / scale).collect();
-                    assert!(
-                        va.iter().all(|v| v.is_finite()) && vb.iter().all(|v| v.is_finite()),
-                        "padded AMP non-finite grad `{name}` (reg={num_reg})"
-                    );
-                    let d = max_abs_diff(&va, &vb);
-                    assert!(d < 2e-4, "padded AMP ckpt grad `{name}` ({h}x{w}, reg={num_reg}): {d}");
-                }
+                assert_grad_parity(
+                    &gpu_bb,
+                    &gpu_bb,
+                    &ga,
+                    &gb,
+                    scale,
+                    2e-4,
+                    true,
+                    &format!("padded AMP ckpt {lbl}"),
+                );
             }
         }
 
@@ -825,65 +587,13 @@ fn vit_sta_padded_windows_cpu_gpu_amp_ckpt_and_forward_plans_parity() {
         let oa = folo_core::with_autocast(true, || m_gpu.forward(&x_a)).unwrap();
         let ob = folo_core::with_autocast(true, || m_ckpt.forward(&x_b)).unwrap();
         assert!(max_abs_diff(&f32_host(&oa.box_raw), &f32_host(&ob.box_raw)) < 1e-3);
-        let ga = mean_sq_f32(&oa.box_raw)
-            .add(&mean_sq_f32(&oa.cls_raw))
-            .unwrap()
-            .mul_scalar(scale)
-            .unwrap()
-            .backward()
-            .unwrap();
-        let gb = mean_sq_f32(&ob.box_raw)
-            .add(&mean_sq_f32(&ob.cls_raw))
-            .unwrap()
-            .mul_scalar(scale)
-            .unwrap()
-            .backward()
-            .unwrap();
-        for ((name, pa), (_, pb)) in
-            m_gpu.backbone.named_parameters().into_iter().zip(m_ckpt.backbone.named_parameters())
-        {
-            let va: Vec<f32> = f32_host(ga.get(&pa).unwrap()).into_iter().map(|v| v / scale).collect();
-            let vb: Vec<f32> = f32_host(gb.get(&pb).unwrap()).into_iter().map(|v| v / scale).collect();
-            assert!(
-                va.iter().all(|v| v.is_finite()) && vb.iter().all(|v| v.is_finite()),
-                "AMP non-finite `{name}`"
-            );
-            let d = max_abs_diff(&va, &vb);
-            assert!(d < 2e-4, "padded AMP ckpt grad diff `{name}`: {d}");
-        }
+        let (ga, gb) = (
+            v2_loss(&oa, true).mul_scalar(scale).unwrap().backward().unwrap(),
+            v2_loss(&ob, true).mul_scalar(scale).unwrap().backward().unwrap(),
+        );
+        assert_grad_parity(&m_gpu.backbone, &m_ckpt.backbone, &ga, &gb, scale, 2e-4, true, "padded AMP ckpt");
 
         // Fused F16 inference + ForwardPlans bit-exact replay on padded `192×192`, `192×224`, and global `160×160`.
-        let mut m_f32_eval = m_cpu.fused_eval_clone().unwrap();
-        m_f32_eval.to_device(dev).unwrap();
-        let mut m_f16 = m_cpu.fused_eval_clone().unwrap();
-        m_f16.to_dtype(DType::F16).unwrap();
-        m_f16.to_device(dev).unwrap();
-        m_f16.set_forward_plans(true);
-        let _g = no_grad();
-        for &(h, w) in &[(192usize, 192usize), (192, 224), (160, 160)] {
-            let xc =
-                Tensor::rand_uniform([1, 3, h, w], 0.0, 1.0, &mut CoreRng::seed(960 + h as u64 + w as u64));
-            let xg = xc.to_device(dev).unwrap();
-            let ref_out = m_f32_eval.forward(&xg).unwrap();
-            let xf = xg.to_dtype(DType::F16).unwrap();
-            let before = m_f16.plan_replays();
-            let r0 = m_f16.forward(&xf).unwrap();
-            let r1 = m_f16.forward(&xf).unwrap();
-            let r2 = m_f16.forward(&xf).unwrap();
-            assert!(
-                m_f16.plan_replays() > before,
-                "padded {h}x{w} ForwardPlans refused: {:?}",
-                m_f16.plan_refusal()
-            );
-            assert_eq!(
-                r1.box_raw.to_cpu_storage().unwrap().as_bytes(),
-                r2.box_raw.to_cpu_storage().unwrap().as_bytes(),
-                "padded {h}x{w} ForwardPlans replay mismatch"
-            );
-            assert!(
-                max_abs_diff(&f32_host(&ref_out.box_raw), &f32_host(&r0.box_raw)) < 5e-2,
-                "padded {h}x{w} f16 vs f32 box diff"
-            );
-        }
+        check_f16_plans(&m_cpu, &[(192, 192), (192, 224), (160, 160)], dev, 960, true, "padded");
     }
 }

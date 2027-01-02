@@ -1,16 +1,14 @@
 //! [`FoloSemSegModel`]: the backbone and neck of a FOLO detector with a decoder that scores every pixel.
 
-use std::path::Path;
-
+use folo_core::Tensor;
 use folo_core::rng::Rng;
-use folo_core::{DType, Device, Tensor};
 use folo_data::dataset::semseg::IGNORE_INDEX;
 use folo_nn::io::{CustomMetadata, FoloFile, ModelConfig, Purpose};
 use folo_nn::{Conv2d, Conv2dConfig, ConvBnAct, Forward, Mode, Module, ModuleList};
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
-use crate::model::blocks::{Fuse, Init, impl_fuse, impl_module_children};
+use crate::model::blocks::{Init, impl_fuse, impl_module_children};
 use crate::model::{Detector, check_model_hw};
 use crate::task_head::{self, encoder};
 
@@ -123,9 +121,7 @@ impl FoloSemSegModel {
         let p3 = detector.neck_channels()[0];
         let width = if detector.is_v2() { (p3 / 2).max(64) } else { p3 };
         let mut decoder = SemSegDecoder::new(&channels, width, classes, &mut Init::new(rng));
-        decoder.to_dtype(detector.dtype())?;
-        decoder.to_device(detector.device())?;
-        decoder.set_training(detector.is_training());
+        task_head::place_like_detector(&detector, &mut [&mut decoder])?;
         Ok(FoloSemSegModel { detector, decoder, ignore_index })
     }
 
@@ -160,54 +156,22 @@ impl FoloSemSegModel {
         Ok(if x.device().is_cpu() { folo_core::cpu::in_pool(run) } else { run() }?)
     }
 
-    /// Folds every BatchNorm into its convolution and switches to evaluation mode.
-    pub fn fuse(&mut self) -> Result<()> {
-        self.eval();
-        self.detector.fuse()?;
-        Ok(self.decoder.fuse_()?)
-    }
-
-    /// Whether the model is fused.
-    pub fn is_fused(&self) -> bool {
-        self.detector.is_fused()
-    }
-
-    /// Device of the weights.
-    pub fn device(&self) -> Device {
-        self.detector.device()
-    }
-
-    /// Type of the weights, `F32` or `F16`.
-    pub fn dtype(&self) -> DType {
-        self.detector.dtype()
-    }
+    task_head::task_model_common!(fuse: decoder; io);
 
     /// The `.folo` metadata of this model (`folo.task = "semseg"`).
     pub fn metadata(&self) -> Result<CustomMetadata> {
         task_head::metadata(&self.detector, TASK, SemSegHeadConfig { ignore_index: self.ignore_index })
     }
 
-    /// Writes the weights as a `.folo` file.
-    pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
-        task_head::save(path, self.metadata()?, self)
-    }
-
     /// Reads a model. Fused files can be loaded for inference only.
     pub fn from_file(file: &FoloFile, purpose: Purpose) -> Result<Self> {
-        let cfg = task_head::read_config::<SemSegHeadConfig>(file, TASK)?;
-        let mut rng = Rng::seed(0);
-        let detector = task_head::build_detector(file, &cfg, purpose, &mut rng)?;
-        let mut model = Self::from_detector(detector, cfg.head.ignore_index, &mut rng)?;
-        if file.file_metadata().fused() && purpose == Purpose::Inference {
-            model.fuse()?;
-        }
-        task_head::load(file, &model, purpose)?;
-        Ok(model)
-    }
-
-    /// Opens a `.folo` file for inference.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::from_file(&FoloFile::open(path)?, Purpose::Inference)
+        task_head::from_file(
+            file,
+            TASK,
+            purpose,
+            |d, h: SemSegHeadConfig, rng| Self::from_detector(d, h.ignore_index, rng),
+            Self::fuse,
+        )
     }
 
     /// A model of the same shape, on the CPU. Its weights do not matter.
