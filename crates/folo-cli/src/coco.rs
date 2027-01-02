@@ -77,6 +77,10 @@ pub fn validate_categories(
     model_classes: &[String],
 ) -> Result<CategoryMap, CliError> {
     let gt_path = folo_api::json::path(&gt.path);
+    macro_rules! bad_if {
+        ($c:expr, $msg:expr; hint: $h:expr) => { if $c { return Err(invalid_dataset($msg).hint($h)); } };
+        ($c:expr, $($m:tt)+) => { if $c { return Err(invalid_dataset(format!($($m)+))); } };
+    }
     if let Some(conflict) = dataset_issues.iter().find(|i| {
         i.kind == IssueKind::Other
             && i.message.starts_with("category ")
@@ -89,36 +93,27 @@ pub fn validate_categories(
         ))
         .hint("make category id -> name mappings consistent across every COCO split JSON"));
     }
-    if gt.images.is_empty() {
-        return Err(invalid_dataset(format!("{gt_path}: COCO ground truth has no images")));
-    }
-    if gt.categories.is_empty() {
-        return Err(invalid_dataset(format!("{gt_path}: COCO ground truth declares no categories"))
-            .hint("add a non-empty `categories` array to the COCO annotation file"));
-    }
-    if dataset_classes.is_empty() {
-        return Err(invalid_dataset(format!("{gt_path}: dataset declares no classes")));
-    }
-    if model_classes != dataset_classes {
-        return Err(invalid_dataset(format!(
-            "model classes {model_classes:?} do not match the dataset's classes {dataset_classes:?}; \
-             --coco and --save-json require the model's classes to match the dataset's full class order"
-        ))
-        .hint(
-            "evaluate with a model trained on the same class list and order, or omit --coco / --save-json",
-        ));
-    }
+    bad_if!(gt.images.is_empty(), "{gt_path}: COCO ground truth has no images");
+    bad_if!(
+        gt.categories.is_empty(),
+        format!("{gt_path}: COCO ground truth declares no categories");
+        hint: "add a non-empty `categories` array to the COCO annotation file"
+    );
+    bad_if!(dataset_classes.is_empty(), "{gt_path}: dataset declares no classes");
+    bad_if!(
+        model_classes != dataset_classes,
+        format!("model classes {model_classes:?} do not match the dataset's classes {dataset_classes:?}; --coco and --save-json require the model's classes to match the dataset's full class order");
+        hint: "evaluate with a model trained on the same class list and order, or omit --coco / --save-json"
+    );
 
     let gt_cat_ids: HashSet<u64> = gt.categories.iter().map(|(id, _)| *id).collect();
     for im in &gt.images {
         for ann in &im.annotations {
-            if !gt_cat_ids.contains(&ann.category_id) {
-                return Err(invalid_dataset(format!(
-                    "{gt_path}: annotation on image {} references undeclared category_id {}",
-                    im.id, ann.category_id
-                ))
-                .hint("declare every referenced category_id in the split's `categories` array"));
-            }
+            bad_if!(
+                !gt_cat_ids.contains(&ann.category_id),
+                format!("{gt_path}: annotation on image {} references undeclared category_id {}", im.id, ann.category_id);
+                hint: "declare every referenced category_id in the split's `categories` array"
+            );
         }
     }
 
@@ -136,36 +131,31 @@ pub fn validate_categories(
     let mut merged: BTreeMap<u64, String> = BTreeMap::new();
     for (_, path) in files {
         for (id, name) in read_json_categories(&path)? {
-            if let Some(prev) = merged.insert(id, name.clone())
-                && prev != name
-            {
-                return Err(invalid_dataset(format!(
+            if let Some(prev) = merged.insert(id, name.clone()) {
+                bad_if!(
+                    prev != name,
                     "{}: category {id} is named both {prev:?} and {name:?} across splits",
                     folo_api::json::path(&path)
-                )));
+                );
             }
         }
     }
-    if merged.values().map(String::as_str).collect::<Vec<_>>() != ds_names {
-        return Err(invalid_dataset(format!("{gt_path}: its categories do not match the dataset's classes")));
-    }
+    bad_if!(
+        merged.values().map(String::as_str).collect::<Vec<_>>() != ds_names,
+        "{gt_path}: its categories do not match the dataset's classes"
+    );
 
     let id_to_class: HashMap<u64, u32> = merged.keys().enumerate().map(|(i, &id)| (id, i as u32)).collect();
     let mut class_to_cat = vec![None; dataset_classes.len()];
     let mut cat_to_class = HashMap::with_capacity(gt.categories.len());
     for (id, name) in &gt.categories {
-        match merged.get(id) {
-            Some(expected) if expected == name => {
-                let idx = id_to_class[id];
-                class_to_cat[idx as usize] = Some(*id);
-                cat_to_class.insert(*id, idx);
-            }
-            _ => {
-                return Err(invalid_dataset(format!(
-                    "{gt_path}: category ({id}, {name:?}) does not match the dataset's categories"
-                )));
-            }
-        }
+        bad_if!(
+            merged.get(id) != Some(name),
+            "{gt_path}: category ({id}, {name:?}) does not match the dataset's categories"
+        );
+        let idx = id_to_class[id];
+        class_to_cat[idx as usize] = Some(*id);
+        cat_to_class.insert(*id, idx);
     }
     Ok(CategoryMap { class_to_cat, cat_to_class })
 }
@@ -302,77 +292,70 @@ pub fn write_results(
 
 #[cfg(test)]
 mod tests {
+    use crate::test_util::{strs, wr};
     use folo_data::ImageFormat;
     use folo_data::synthetic::{SyntheticConfig, write_yolo};
     use folo_test_support::TestDir;
 
     #[test]
-    fn yolo_dataset_hint_reads_as_one_sentence() {
-        let dir = TestDir::new("coco-hint");
-        let cfg = SyntheticConfig { images: 2, imgsz: 64, ..SyntheticConfig::default() };
+    fn coco_hint_prepare_and_category_validation() {
+        let dir = TestDir::new("coco-all");
         let data = dir.join("shapes");
-        write_yolo(&cfg, &data, ImageFormat::Png).unwrap();
+        write_yolo(&SyntheticConfig { images: 2, imgsz: 64, ..Default::default() }, &data, ImageFormat::Png)
+            .unwrap();
         let e = super::ground_truth(data.to_str().unwrap(), folo_data::Split::Val).unwrap_err();
-        assert_eq!(e.code, "usage");
-        assert!(!e.hint.unwrap().contains("  "));
-    }
+        assert!(e.code == "usage" && !e.hint.unwrap().contains("  "));
 
-    #[test]
-    fn a_results_file_is_prepared_before_the_evaluation() {
-        let dir = TestDir::new("coco-prepare");
-        let new = dir.join("eval").join("deep").join("dets.json");
+        // Prepare results file.
+        let new = dir.join("eval/deep/dets.json");
         super::prepare_results(&new).unwrap();
-        assert!(new.parent().unwrap().is_dir() && !new.exists());
-        assert_eq!(std::fs::read_dir(new.parent().unwrap()).unwrap().count(), 0);
-
+        assert!(
+            new.parent().unwrap().is_dir()
+                && !new.exists()
+                && std::fs::read_dir(new.parent().unwrap()).unwrap().count() == 0
+        );
         let folder = dir.join("held");
         std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join("other.tmp"), b"old").unwrap();
+        wr(folder.join("other.tmp"), b"old");
         super::prepare_results(&folder.join("dets.json")).unwrap();
-        assert_eq!(std::fs::read(folder.join("other.tmp")).unwrap(), b"old");
-        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
-
+        assert!(
+            std::fs::read(folder.join("other.tmp")).unwrap() == b"old"
+                && std::fs::read_dir(&folder).unwrap().count() == 1
+        );
         #[cfg(unix)]
         {
-            let link = dir.join("eval").join("latest.json");
+            let link = dir.join("eval/latest.json");
             std::os::unix::fs::symlink("run-2.json", &link).unwrap();
             super::prepare_results(&link).unwrap();
-            assert!(
-                std::fs::symlink_metadata(&link).is_ok() && !dir.join("eval").join("run-2.json").exists()
-            );
+            assert!(std::fs::symlink_metadata(&link).is_ok() && !dir.join("eval/run-2.json").exists());
             assert_eq!(super::prepare_results(&dir.join("x".repeat(256))).unwrap_err().code, "io_error");
-            let looped = dir.join("eval").join("loop.json");
+            let looped = dir.join("eval/loop.json");
             std::os::unix::fs::symlink("loop.json", &looped).unwrap();
             assert_eq!(super::prepare_results(&looped).unwrap_err().code, "io_error");
         }
-
-        std::fs::write(&new, b"[]").unwrap();
+        wr(&new, b"[]");
         super::prepare_results(&new).unwrap();
         assert_eq!(std::fs::read(&new).unwrap(), b"[]");
         assert_eq!(super::prepare_results(new.parent().unwrap()).unwrap_err().code, "io_error");
         let e = super::prepare_results(&new.join("dets.json")).unwrap_err();
         assert!(e.code == "io_error" && e.message.starts_with("cannot write "), "{}", e.message);
-    }
 
-    #[test]
-    fn validate_categories_accepts_subset_and_rejects_empty_undeclared_or_reordered_model() {
-        let dir = TestDir::new("coco-validate-cats");
-        let ann = dir.join("annotations");
+        // Category subset & rejections.
+        let ann = dir.join("coco/annotations");
         std::fs::create_dir_all(&ann).unwrap();
         let val_json = ann.join("instances_val.json");
-        std::fs::write(
+        wr(
             ann.join("instances_train.json"),
             r#"{"images":[{"id":1,"file_name":"a.png"}],"annotations":[],"categories":[{"id":1,"name":"cat"},{"id":2,"name":"dog"},{"id":3,"name":"bird"}]}"#,
-        )
-        .unwrap();
-        std::fs::write(
+        );
+        wr(
             &val_json,
             r#"{"images":[{"id":2,"file_name":"b.png"}],"annotations":[{"id":1,"image_id":2,"category_id":3,"bbox":[1,1,10,10]}],"categories":[{"id":1,"name":"cat"},{"id":3,"name":"bird"}]}"#,
-        )
-        .unwrap();
-        let gt = folo_data::open_coco_ground_truth(dir.path(), folo_data::Split::Val).unwrap();
-        let full: Vec<String> = ["cat", "dog", "bird"].into_iter().map(String::from).collect();
-        let root = dir.path().to_str().unwrap();
+        );
+        let coco_dir = dir.join("coco");
+        let gt = folo_data::open_coco_ground_truth(&coco_dir, folo_data::Split::Val).unwrap();
+        let full = strs(&["cat", "dog", "bird"]);
+        let root = coco_dir.to_str().unwrap();
 
         let map = super::validate_categories(root, &gt, &full, &[], &full).unwrap();
         assert_eq!((map.category_of(0), map.category_of(1), map.category_of(2)), (Some(1), None, Some(3)));
@@ -385,20 +368,16 @@ mod tests {
         };
         let err = super::validate_categories(root, &gt, &full, &[conflict], &full).unwrap_err();
         assert!(err.code == "invalid_dataset" && err.message.contains("is named both"), "{err:?}");
-
-        for bad_model in [vec!["dog".into(), "cat".into(), "bird".into()], vec!["cat".into(), "bird".into()]]
-        {
+        for bad_model in [strs(&["dog", "cat", "bird"]), strs(&["cat", "bird"])] {
             assert_eq!(
                 super::validate_categories(root, &gt, &full, &[], &bad_model).unwrap_err().code,
                 "invalid_dataset"
             );
         }
-
         let mut bad_ann = gt.clone();
         bad_ann.images[0].annotations[0].category_id = 2;
         let err = super::validate_categories(root, &bad_ann, &full, &[], &full).unwrap_err();
         assert!(err.code == "invalid_dataset" && err.message.contains("undeclared category_id 2"), "{err:?}");
-
         let mut empty_cats = gt.clone();
         empty_cats.categories.clear();
         let err = super::validate_categories(root, &empty_cats, &full, &[], &full).unwrap_err();

@@ -57,18 +57,14 @@ pub(super) fn probe_weights_arch(client: &Client, base: &str, id: &str) -> Resul
     let mut buf = first.bytes;
     let header_len =
         u64::from_le_bytes(buf.get(..8).ok_or_else(|| fail("weights header truncated"))?.try_into().unwrap());
-    if header_len == 0 || header_len > MAX_HEADER_BYTES {
-        return Err(fail("invalid weights header length"));
-    }
+    bail_if!(header_len == 0 || header_len > MAX_HEADER_BYTES, fail("invalid weights header length"));
     let need = 8u64.saturating_add(header_len);
     if (buf.len() as u64) < need {
         let etag = (!first.etag.is_empty()).then_some(first.etag.as_str());
         let rest =
             client.get_range(&path, buf.len() as u64..need, etag).map_err(|e| fail(&e.error.message))?;
         buf.extend_from_slice(&rest.bytes);
-        if (buf.len() as u64) < need {
-            return Err(fail("weights header truncated"));
-        }
+        bail_if!((buf.len() as u64) < need, fail("weights header truncated"));
     }
     let header: Value =
         serde_json::from_slice(&buf[8..need as usize]).map_err(|_| fail("unreadable weights header"))?;
@@ -117,11 +113,10 @@ fn choose_boundary(fields: &[(&str, String)], image: &[u8]) -> String {
 /// Builds a `multipart/form-data` body for `POST /api/predict`.
 pub(super) fn multipart(fields: &[(&str, String)], image: &[u8]) -> Result<(String, Vec<u8>), Error> {
     for (name, value) in fields {
-        if value.contains(['\r', '\n', '\0']) {
-            return Err(crate::errors::invalid_arguments(format!(
-                "{name} must not contain line breaks or NUL bytes"
-            )));
-        }
+        bail_if!(
+            value.contains(['\r', '\n', '\0']),
+            crate::errors::invalid_arguments(format!("{name} must not contain line breaks or NUL bytes"))
+        );
     }
     let b = choose_boundary(fields, image);
     let mut body = Vec::with_capacity(image.len() + 512);

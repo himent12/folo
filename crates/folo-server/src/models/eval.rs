@@ -24,7 +24,7 @@ use crate::store::{
     InferenceSpec, ValDiagConfig, ValDiagnostics, ValDiagnosticsSummary, ValExtended, check_val_diag_config,
     check_val_inference_spec,
 };
-use crate::util::Flight;
+use crate::util::{Flight, delegate_methods};
 
 use super::{BoundedCache, ModelRef, Models, file_mtime_nanos, lock_m};
 
@@ -46,8 +46,8 @@ pub(super) struct EvalCache {
 }
 
 impl EvalCache {
-    pub(super) fn new(cap: usize) -> Self {
-        Self { done: BoundedCache::new(cap), in_flight: HashMap::new() }
+    delegate_methods! {
+        pub(super) fn new(cap: usize) -> Self => Self { done: BoundedCache::new(cap), in_flight: HashMap::new() };
     }
 }
 
@@ -146,9 +146,7 @@ fn evaluate(path: &Path, dataset: &DatasetRef, device: Device) -> Result<ModelEv
     let ds = open_for(&model, dataset)?;
     let split = if ds.val.is_empty() { Split::Train } else { Split::Val };
     let part = ds.split(split);
-    if part.is_empty() {
-        return Err(Error::invalid_dataset("the dataset has no images to validate on"));
-    }
+    bail_if!(part.is_empty(), Error::invalid_dataset("the dataset has no images to validate on"));
     let cfg = ValConfig { samples: 0, ..ValConfig::new(model.imgsz(), EVAL_BATCH) };
     let r = validate_detector(&model, Arc::new(part.clone()), &cfg).map_err(engine_error)?;
     let used = if split == Split::Val { folo_api::Split::Val } else { folo_api::Split::Train };
@@ -178,15 +176,12 @@ pub(crate) fn check_val_fields(
     iou: f32,
     threshold_error: impl FnOnce() -> String,
 ) -> Result<()> {
-    if !(0.0..=1.0).contains(&conf) || !(0.0..=1.0).contains(&iou) {
-        return Err(Error::invalid_body(threshold_error()));
-    }
-    if let Some(s) = imgsz
-        && (!s.is_multiple_of(32) || !(32..=4096).contains(&s))
-    {
-        return Err(Error::invalid_body(format!("imgsz must be a multiple of 32 in 32..=4096, got {s}")));
-    }
-    Ok(())
+    crate::util::ensure((0.0..=1.0).contains(&conf) && (0.0..=1.0).contains(&iou), || {
+        Error::invalid_body(threshold_error())
+    })?;
+    crate::util::ensure(imgsz.is_none_or(|s| s.is_multiple_of(32) && (32..=4096).contains(&s)), || {
+        Error::invalid_body(format!("imgsz must be a multiple of 32 in 32..=4096, got {}", imgsz.unwrap()))
+    })
 }
 
 /// Builds the [`ValConfig`] executed by `POST /api/val`, applying server-side Matrix-NMS candidate caps.
@@ -228,13 +223,10 @@ pub fn val_with_spec(
         folo_api::Split::Val => Split::Val,
         folo_api::Split::Test => Split::Test,
     });
-    if part.is_empty() {
-        return Err(Error::invalid_dataset(format!(
-            "dataset '{}' has no {} images",
-            dataset.id,
-            split.as_str()
-        )));
-    }
+    bail_if!(
+        part.is_empty(),
+        Error::invalid_dataset(format!("dataset '{}' has no {} images", dataset.id, split.as_str()))
+    );
     let ov = spec.to_preset_overrides(imgsz, MultiViewMode::SinglePass);
     let resolved =
         resolve_inference(&model.checkpoint_profile(), spec.effective_preset(), InferenceTask::Val, &ov)

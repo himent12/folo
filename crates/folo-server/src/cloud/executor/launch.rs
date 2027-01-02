@@ -219,9 +219,7 @@ fn wait_instance_running<H: CloudHost>(
             Ok(InstanceState::Running { url, tls_ca_pem }) => return Ok((url, tls_ca_pem)),
             Ok(_) | Err(_) => {}
         }
-        if t0.elapsed() >= timeout {
-            return Err(host.fail("cloud_boot_failed", timeout_msg()));
-        }
+        bail_if!(t0.elapsed() >= timeout, host.fail("cloud_boot_failed", timeout_msg()));
         host.wait(poll)?;
     }
 }
@@ -321,9 +319,7 @@ impl Exec {
         let (Some(url), Some(_)) = (self.private.worker_url.clone(), &self.private.run_id) else {
             return Err(Halt::Interrupted(phase));
         };
-        if phase < CloudPhase::Training {
-            return Err(Halt::Interrupted(phase));
-        }
+        bail_if!(phase < CloudPhase::Training, Halt::Interrupted(phase));
         let (token, use_tls_ca) = match self.c.provider.fixed_endpoint(&self.c.connection.values()) {
             Some(e) => (e.token, true),
             None => (self.private.token.clone().unwrap_or_default(), false),
@@ -339,9 +335,7 @@ impl Exec {
         let opts = folo_data::OpenOptions { format: crate::runs::data_format(d.format), verify_images: true };
         let ds = folo_data::open_with(Path::new(&d.path), &opts)
             .map_err(|e| failed("data_error", format!("opening the dataset {}: {e}", d.path)))?;
-        if ds.train.is_empty() {
-            return Err(failed("invalid_dataset", "the dataset has no training images"));
-        }
+        bail_if!(ds.train.is_empty(), failed("invalid_dataset", "the dataset has no training images"));
         self.private.classes = ds.classes.clone();
         Ok(ds)
     }

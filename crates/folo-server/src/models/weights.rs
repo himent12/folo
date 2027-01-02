@@ -35,14 +35,12 @@ fn weak_get_or_insert<K: Eq + Hash, V: Default>(map: &mut HashMap<K, Weak<V>>, k
 }
 
 impl DerivedLocks {
-    pub(super) fn model(&mut self, id: &str) -> Arc<RwLock<()>> {
-        weak_get_or_insert(&mut self.models, id.to_string())
+    crate::util::delegate_methods! {
+        pub(super) fn model(&mut self, id: &str) -> Arc<RwLock<()>> => weak_get_or_insert(&mut self.models, id.to_string());
     }
 
     pub(super) fn pair(&mut self, id: &str, variant: &str) -> (Arc<RwLock<()>>, Arc<Mutex<()>>) {
-        let model = self.model(id);
-        let var = weak_get_or_insert(&mut self.variants, (id.to_string(), variant.to_string()));
-        (model, var)
+        (self.model(id), weak_get_or_insert(&mut self.variants, (id.to_string(), variant.to_string())))
     }
 }
 
@@ -60,8 +58,36 @@ fn cache_variant(format: WeightsFormat) -> String {
 }
 
 impl Models {
-    pub(super) fn weights_cache(&self) -> PathBuf {
-        self.data_dir.join("cache").join("weights")
+    crate::util::delegate_methods! {
+        pub(super) fn weights_cache(&self) -> PathBuf => self.data_dir.join("cache").join("weights");
+        pub(super) fn has_stale_weights(&self, id: &str, keep_version: &str) -> bool => !self.stale_weight_paths(id, Some(keep_version)).is_empty();
+    }
+
+    /// Removes all cached derived weights for model `id`, waiting for any in-flight export of `id`.
+    pub fn forget_weights(&self, id: &str) {
+        let model_lock = lock_m(&self.derived).model(id);
+        let _guard = model_lock.write().unwrap_or_else(|p| p.into_inner());
+        self.remove_weights(id, None);
+    }
+
+    fn stale_weight_paths(&self, id: &str, keep: Option<&str>) -> Vec<PathBuf> {
+        let prefix = format!("{id}.");
+        let Ok(entries) = std::fs::read_dir(self.weights_cache()) else { return Vec::new() };
+        entries
+            .flatten()
+            .filter(|e| {
+                let n = e.file_name();
+                let s = n.to_string_lossy();
+                s.starts_with(&prefix) && !keep.is_some_and(|k| s.starts_with(k))
+            })
+            .map(|e| e.path())
+            .collect()
+    }
+
+    pub(super) fn remove_weights(&self, id: &str, keep: Option<&str>) {
+        for path in self.stale_weight_paths(id, keep) {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     /// Returns an open handle to cached derived weights (`f16` or `onnx`) for `m`, exporting on cache miss.
@@ -89,9 +115,7 @@ impl Models {
             if let Some(f) = open()? {
                 return Ok((out, f));
             }
-            if !m.path.is_file() {
-                return Err(Error::not_found("model", id));
-            }
+            bail_if!(!m.path.is_file(), Error::not_found("model", id));
             if attempt < 2 && FileKey::of(&m.path).ok().as_ref() != Some(&fk) {
                 continue;
             }
@@ -123,36 +147,5 @@ impl Models {
             return Ok((out, f));
         }
         unreachable!()
-    }
-
-    /// Removes all cached derived weights for model `id`, waiting for any in-flight export of `id`.
-    pub fn forget_weights(&self, id: &str) {
-        let model_lock = lock_m(&self.derived).model(id);
-        let _guard = model_lock.write().unwrap_or_else(|p| p.into_inner());
-        self.remove_weights(id, None);
-    }
-
-    fn stale_weight_paths(&self, id: &str, keep: Option<&str>) -> Vec<PathBuf> {
-        let prefix = format!("{id}.");
-        let Ok(entries) = std::fs::read_dir(self.weights_cache()) else { return Vec::new() };
-        entries
-            .flatten()
-            .filter(|e| {
-                let name = e.file_name();
-                let s = name.to_string_lossy();
-                s.starts_with(&prefix) && !keep.is_some_and(|k| s.starts_with(k))
-            })
-            .map(|e| e.path())
-            .collect()
-    }
-
-    pub(super) fn has_stale_weights(&self, id: &str, keep_version: &str) -> bool {
-        !self.stale_weight_paths(id, Some(keep_version)).is_empty()
-    }
-
-    pub(super) fn remove_weights(&self, id: &str, keep: Option<&str>) {
-        for path in self.stale_weight_paths(id, keep) {
-            let _ = std::fs::remove_file(path);
-        }
     }
 }

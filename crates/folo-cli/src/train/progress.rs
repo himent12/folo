@@ -177,12 +177,11 @@ pub(super) fn finish(
         "weights": { "best": path(&s.best_weights), "last": path(&s.last) },
         "resolved": resolved,
     });
-    if let Some(ab) = auto_batch {
-        done["auto_batch"] = ab.clone();
-    }
-    if s.time_limit {
-        done["stopped_reason"] = json!("time_limit");
-    }
+    json_set!(
+        done,
+        if let Some(ab) = auto_batch => "auto_batch": ab,
+        if s.time_limit => "stopped_reason": "time_limit",
+    );
     out.record(&done);
     let verb = match s.status {
         RunStatus::Stopped if s.time_limit => "Stopped at the time limit",

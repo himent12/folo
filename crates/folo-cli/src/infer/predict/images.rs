@@ -304,9 +304,7 @@ pub(super) fn run_images(
                 });
                 // Move the array into its original field position. json! would serialize it again.
                 rec["boxes"] = boxes_json(&p, tracks.as_deref(), classes);
-                if cut {
-                    rec["truncated"] = json!(true);
-                }
+                json_set!(rec, if cut => "truncated": true);
                 files.record(&mut rec);
                 view.record(&mut rec);
                 if tracks.is_some() {
@@ -338,9 +336,7 @@ pub(super) fn run_images(
     let done = images.len() - failed;
     let mean = session.timing.mean(done);
     let mut counts = json!({ "images": done, "failed": failed, "boxes": boxes });
-    if cut_off > 0 {
-        counts["truncated"] = json!(cut_off);
-    }
+    json_set!(counts, if cut_off > 0 => "truncated": cut_off);
     let done_rec = session.build_done_record(
         args,
         mean,

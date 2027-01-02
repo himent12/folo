@@ -129,9 +129,7 @@ impl Gcp {
         creds: &Credentials,
     ) -> crate::Result<crate::http::Reply> {
         let reply = self.api.get_with_headers(url, token, &[], &creds.secrets())?;
-        if !reply.is_success() {
-            return Err(self.failure(&reply, creds));
-        }
+        bail_if!(!reply.is_success(), self.failure(&reply, creds));
         Ok(reply)
     }
 
@@ -147,51 +145,28 @@ impl Gcp {
     }
 }
 
-#[derive(Deserialize)]
-pub(crate) struct GceOperation {
-    #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub status: String,
-    pub error: Option<GceOpError>,
+macro_rules! wire_structs {
+    ($($(#[$m:meta])* $name:ident { $($(#[$fm:meta])* $f:ident: $t:ty),* $(,)? })*) => {$(
+        #[derive(Deserialize)] $(#[$m])*
+        pub(crate) struct $name { $($(#[$fm])* pub $f: $t),* }
+    )*};
 }
 
-#[derive(Deserialize)]
-pub(crate) struct GceOpError {
-    #[serde(default)]
-    pub errors: Vec<GceOpErrorItem>,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct GceOpErrorItem {
-    #[serde(default)]
-    pub code: String,
-    #[serde(default)]
-    pub message: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct Instance {
-    pub name: String,
-    #[serde(default)]
-    pub status: String,
-    #[serde(default)]
-    pub network_interfaces: Vec<InstanceNet>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct InstanceNet {
-    #[serde(default)]
-    pub access_configs: Vec<InstanceAccess>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct InstanceAccess {
-    #[serde(rename = "natIP")]
-    pub nat_ip: Option<String>,
+wire_structs! {
+    GceOperation { #[serde(default)] name: String, #[serde(default)] status: String, error: Option<GceOpError> }
+    GceOpError { #[serde(default)] errors: Vec<GceOpErrorItem> }
+    GceOpErrorItem { #[serde(default)] code: String, #[serde(default)] message: String }
+    #[serde(rename_all = "camelCase")]
+    Instance { name: String, #[serde(default)] status: String, #[serde(default)] network_interfaces: Vec<InstanceNet> }
+    #[serde(rename_all = "camelCase")]
+    InstanceNet { #[serde(default)] access_configs: Vec<InstanceAccess> }
+    #[serde(rename_all = "camelCase")]
+    InstanceAccess { #[serde(rename = "natIP")] nat_ip: Option<String> }
+    InstanceList { #[serde(default)] items: Vec<Instance> }
+    #[serde(rename_all = "camelCase")]
+    GuestAttributes { query_value: Option<GuestQueryValue> }
+    GuestQueryValue { #[serde(default)] items: Vec<GuestAttrItem> }
+    GuestAttrItem { key: String, value: String }
 }
 
 impl Instance {
@@ -202,30 +177,6 @@ impl Instance {
             .find_map(|a| a.nat_ip.as_deref())
             .filter(|ip| !ip.trim().is_empty())
     }
-}
-
-#[derive(Deserialize)]
-pub(crate) struct InstanceList {
-    #[serde(default)]
-    pub items: Vec<Instance>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct GuestAttributes {
-    pub query_value: Option<GuestQueryValue>,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct GuestQueryValue {
-    #[serde(default)]
-    pub items: Vec<GuestAttrItem>,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct GuestAttrItem {
-    pub key: String,
-    pub value: String,
 }
 
 /// Sanitizes a FOLO instance name (`folo-run_abc-1234`) into a valid GCE RFC-1035 instance name / label value.

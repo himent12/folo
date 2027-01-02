@@ -58,8 +58,13 @@ enum WorldHalt {
     Failed(Outcome),
 }
 
-fn failed(code: &str, message: impl Into<String>) -> WorldHalt {
-    WorldHalt::Failed(Outcome::failed(code, message))
+crate::util::delegate_methods! {
+    fn failed(code: &str, message: impl Into<String>) -> WorldHalt => WorldHalt::Failed(Outcome::failed(code, message));
+}
+
+fn world_dataset_fingerprint(ds: &LoadedWorldDataset) -> Option<String> {
+    let (count, total, hash) = dir_content_digest(&ds.root)?;
+    Some(format!("world-ds-{count}-{total:x}-{hash:016x}"))
 }
 
 struct MirrorEnd {
@@ -128,22 +133,6 @@ struct WorldExec {
 }
 
 impl WorldExec {
-    fn new(core: Arc<Core>, job: WorldJob, lock: RunLock) -> Self {
-        let dir = job.entry.dir().to_path_buf();
-        Self {
-            core,
-            entry: job.entry,
-            dataset: job.dataset,
-            dataset_name: job.dataset_name,
-            c: job.connected,
-            dir,
-            instance_id: None,
-            token: None,
-            deadline: None,
-            _lock: lock,
-        }
-    }
-
     crate::util::delegate_methods! {
         fn offer(&self) -> CloudOffer => self.entry.run().cloud.map(|c| c.offer).expect("a cloud world run has its offer");
         fn limit(&self) -> Duration => run_limit(&self.core, self.entry.run().config.compute.map_or(folo_api::DEFAULT_MAX_HOURS, |c| c.max_hours));
@@ -155,18 +144,6 @@ impl WorldExec {
         fn arm_deadline(&mut self) => { let dl = unix_now() + self.limit().as_secs_f64(); self.deadline = Some(dl); self.entry.update_cloud(|c| c.deadline = Some(rfc3339(dl))); };
         fn info(&self, msg: impl Into<String>) => self.entry.log(LogLevel::Info, msg);
         fn warn(&self, msg: impl Into<String>) => self.entry.log(LogLevel::Warn, msg);
-    }
-
-    fn emit_progress(&self, shown: &mut Option<Instant>, p: TransferProgress, total: u64) {
-        if should_emit_progress(*shown, p.done_bytes, total) {
-            self.entry.update_cloud(|c| c.progress = Some(p));
-            *shown = Some(Instant::now());
-        }
-    }
-    fn phase(&self, phase: CloudPhase, message: impl Into<String>) {
-        let cost = sum_instance_costs(&self.core, &[], self.instance_id.as_deref());
-        self.entry.update_cloud(|c| (c.phase, c.progress, c.cost_usd) = (phase, None, cost.or(c.cost_usd)));
-        self.info(message);
     }
 
     fn interrupted(&self) -> std::result::Result<(), WorldHalt> {
@@ -189,6 +166,87 @@ impl WorldExec {
         }
     }
 
+    fn new(core: Arc<Core>, job: WorldJob, lock: RunLock) -> Self {
+        let dir = job.entry.dir().to_path_buf();
+        Self {
+            core,
+            entry: job.entry,
+            dataset: job.dataset,
+            dataset_name: job.dataset_name,
+            c: job.connected,
+            dir,
+            instance_id: None,
+            token: None,
+            deadline: None,
+            _lock: lock,
+        }
+    }
+
+    fn emit_progress(&self, shown: &mut Option<Instant>, p: TransferProgress, total: u64) {
+        if should_emit_progress(*shown, p.done_bytes, total) {
+            self.entry.update_cloud(|c| c.progress = Some(p));
+            *shown = Some(Instant::now());
+        }
+    }
+
+    fn phase(&self, phase: CloudPhase, message: impl Into<String>) {
+        let cost = sum_instance_costs(&self.core, &[], self.instance_id.as_deref());
+        self.entry.update_cloud(|c| (c.phase, c.progress, c.cost_usd) = (phase, None, cost.or(c.cost_usd)));
+        self.info(message);
+    }
+
+    fn run(&mut self, release: &mut WorldRelease) -> std::result::Result<Outcome, WorldHalt> {
+        let endpoint = self.provision(release)?;
+        let client = self.boot(endpoint)?;
+        let remote_dataset_id = self.sync(&client)?;
+        let remote_run_id = self.start_worker_run(&client, remote_dataset_id)?;
+        let end = self.mirror_until_done(&client, &remote_run_id)?;
+        self.collect(&client, &remote_run_id, end)
+    }
+
+    fn stop_remote_on_halt(&self, client: &Client, remote_id: &str) {
+        if self.instance_id.is_none() {
+            let _ = client.until(Instant::now() + Duration::from_secs(2)).stop_world_run(remote_id);
+        }
+    }
+
+    fn record_remote_sample(
+        &self,
+        client: &Client,
+        remote_id: &str,
+        sample: WorldSample,
+        skip_existing: bool,
+    ) {
+        if !is_valid_sample_id(&sample.sample_id) {
+            tracing::warn!(run = %self.entry.id(), sample_id = %sample.sample_id, "ignoring remote world sample with invalid sample_id");
+        } else if !(skip_existing && self.entry.has_sample(sample.epoch, &sample.sample_id))
+            && let Ok(png) = client.world_run_sample_png(remote_id, &sample.sample_id)
+        {
+            let _ = self.entry.record_sample(sample, &png);
+        }
+    }
+
+    fn clear_unanswered(&self) {
+        if self.entry.run().cloud.is_some_and(|c| c.unanswered_since.is_some()) {
+            self.entry.update_cloud(|c| c.unanswered_since = None);
+        }
+    }
+
+    fn sync_metrics(&self, client: &Client, remote_id: &str) -> folo_client::Result<()> {
+        let m: WorldRunMetrics = client.world_run_metrics(remote_id)?;
+        m.steps.into_iter().for_each(|s| self.entry.record_step(s));
+        m.epochs.into_iter().for_each(|e| self.entry.record_epoch(e));
+        Ok(())
+    }
+
+    fn sync_latest_samples(&self, client: &Client, remote_id: &str) {
+        if let Ok(samples) = client.world_run_samples(remote_id, None) {
+            for sample in samples.samples {
+                self.record_remote_sample(client, remote_id, sample, true);
+            }
+        }
+    }
+
     fn drive(mut self) {
         transfer::remove_partial(&self.dir.join("weights"));
         let mut release = WorldRelease::new(self.core.clone(), self.entry.clone());
@@ -205,15 +263,6 @@ impl WorldExec {
         };
         release.finish();
         self.entry.finish_outcome(outcome.status, outcome.error, outcome.error_code);
-    }
-
-    fn run(&mut self, release: &mut WorldRelease) -> std::result::Result<Outcome, WorldHalt> {
-        let endpoint = self.provision(release)?;
-        let client = self.boot(endpoint)?;
-        let remote_dataset_id = self.sync(&client)?;
-        let remote_run_id = self.start_worker_run(&client, remote_dataset_id)?;
-        let end = self.mirror_until_done(&client, &remote_run_id)?;
-        self.collect(&client, &remote_run_id, end)
     }
 
     fn provision(&mut self, release: &mut WorldRelease) -> std::result::Result<Endpoint, WorldHalt> {
@@ -367,35 +416,6 @@ impl WorldExec {
         recover: impl FnMut() -> std::result::Result<Option<T>, WorldHalt>,
     ) -> std::result::Result<T, WorldHalt> {
         retry_worker(self, what, true, false, call, recover, |m| failed("cloud_sync_failed", m))
-    }
-
-    fn stop_remote_on_halt(&self, client: &Client, remote_id: &str) {
-        if self.instance_id.is_none() {
-            let _ = client.until(Instant::now() + Duration::from_secs(2)).stop_world_run(remote_id);
-        }
-    }
-
-    fn record_remote_sample(
-        &self,
-        client: &Client,
-        remote_id: &str,
-        sample: WorldSample,
-        skip_existing: bool,
-    ) {
-        if !is_valid_sample_id(&sample.sample_id) {
-            tracing::warn!(
-                run = %self.entry.id(),
-                sample_id = %sample.sample_id,
-                "ignoring remote world sample with invalid sample_id"
-            );
-            return;
-        }
-        if skip_existing && self.entry.has_sample(sample.epoch, &sample.sample_id) {
-            return;
-        }
-        if let Ok(png) = client.world_run_sample_png(remote_id, &sample.sample_id) {
-            let _ = self.entry.record_sample(sample, &png);
-        }
     }
 
     fn mirror_until_done(
@@ -569,27 +589,6 @@ impl WorldExec {
         }
     }
 
-    fn clear_unanswered(&self) {
-        if self.entry.run().cloud.is_some_and(|c| c.unanswered_since.is_some()) {
-            self.entry.update_cloud(|c| c.unanswered_since = None);
-        }
-    }
-
-    fn sync_metrics(&self, client: &Client, remote_id: &str) -> folo_client::Result<()> {
-        let m: WorldRunMetrics = client.world_run_metrics(remote_id)?;
-        m.steps.into_iter().for_each(|s| self.entry.record_step(s));
-        m.epochs.into_iter().for_each(|e| self.entry.record_epoch(e));
-        Ok(())
-    }
-
-    fn sync_latest_samples(&self, client: &Client, remote_id: &str) {
-        if let Ok(samples) = client.world_run_samples(remote_id, None) {
-            for sample in samples.samples {
-                self.record_remote_sample(client, remote_id, sample, true);
-            }
-        }
-    }
-
     fn collect(
         &self,
         client: &Client,
@@ -680,9 +679,4 @@ impl CloudHost for WorldExec {
         fn wait(&self, d: Duration) -> std::result::Result<(), WorldHalt> => WorldExec::wait(self, d);
         fn fail(&self, code: &str, msg: String) -> WorldHalt => failed(code, msg);
     }
-}
-
-fn world_dataset_fingerprint(ds: &LoadedWorldDataset) -> Option<String> {
-    let (count, total, hash) = dir_content_digest(&ds.root)?;
-    Some(format!("world-ds-{count}-{total:x}-{hash:016x}"))
 }

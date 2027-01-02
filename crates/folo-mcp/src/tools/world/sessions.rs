@@ -42,9 +42,7 @@ fn shutting_down_err() -> Error {
 /// Validates `WorldSessionInit::FrameBase64` byte size upfront before uploading over HTTP or decoding.
 fn validate_init_frame_base64(init: Option<&WorldSessionInit>) -> Result<(), Error> {
     let Some(WorldSessionInit::FrameBase64 { png_base64 }) = init else { return Ok(()) };
-    if png_base64.trim().is_empty() {
-        return Err(invalid_arguments("png_base64 must not be empty"));
-    }
+    bail_if!(png_base64.trim().is_empty(), invalid_arguments("png_base64 must not be empty"));
     decode_bounded_base64(
         png_base64,
         MAX_FRAME_BASE64_BYTES as u64,

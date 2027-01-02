@@ -184,13 +184,8 @@ fn pull(args: WeightsPullArgs, out: Out) -> Result<(), CliError> {
         "sha256": sha, "official": official, "bytes": bytes, "via": via.map(download::Via::name),
     }));
     if let Some(via) = via {
-        out.human(format!(
-            "{} → {} ({:.1} MB, sha256 {sha} verified, via {})",
-            p.name,
-            json::path(&dest),
-            bytes as f64 / 1e6,
-            via.name()
-        ));
+        let (dst, mb, v) = (json::path(&dest), bytes as f64 / 1e6, via.name());
+        out.human(format!("{} → {dst} ({mb:.1} MB, sha256 {sha} verified, via {v})", p.name));
     } else {
         out.human(format!(
             "{} is already downloaded: {} (--force downloads it again)",

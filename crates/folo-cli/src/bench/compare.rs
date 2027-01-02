@@ -7,50 +7,39 @@ use folo_api::json;
 use folo_mcp::types::{BenchCompareResult, BenchConditionMatch};
 use serde_json::json;
 
-use super::{api_error, open, rt_err, usage};
+use super::{api_error, open, rt_err};
 use crate::cli::{BenchCompareArgs, BenchCompareFormat};
 use crate::output::{CliError, Out, record_path};
 use crate::output_file::OutputFile;
 
 pub(super) fn compare(a: BenchCompareArgs, out: Out) -> Result<(), CliError> {
-    if a.min_delta.is_some_and(|d| !d.is_finite()) {
-        return Err(usage("--min-delta must be a finite number"));
-    }
+    usage_if!(a.min_delta.is_some_and(|d| !d.is_finite()), "--min-delta must be a finite number");
     let out_file =
         a.out.as_ref().map(|p| OutputFile::new_explicit("bench compare", p.clone())).transpose()?;
     let r =
         open(&a.conn, None)?.benchmarks.compare(&a.bench, &a.baseline, &a.candidate).map_err(api_error)?;
     let rendered = render(&r, a.format);
-    let written = out_file
-        .map(|mut f| {
-            f.write_bytes(rendered.as_bytes())?;
-            f.publish()
-        })
-        .transpose()?;
+    let written =
+        out_file.map(|mut f| f.write_bytes(rendered.as_bytes()).and_then(|()| f.publish())).transpose()?;
 
     let min_delta = a.min_delta.unwrap_or(0.0);
     let regression = a.fail_on_regression && f64::from(r.score_delta) < min_delta;
     let mut record = json::to_value(&r).unwrap_or_default();
-    if let Some(obj) = record.as_object_mut() {
-        obj.insert("format".into(), json!(a.format.as_str()));
-        if let Some(path) = &written {
-            obj.insert("output_path".into(), json!(record_path(path)));
-        }
-        if a.fail_on_regression {
-            obj.insert("min_delta".into(), json!(min_delta));
-            obj.insert("regression".into(), json!(regression));
-        }
+    if record.is_object() {
+        record["format"] = json!(a.format.as_str());
+        json_set!(
+            record,
+            if let Some(path) = &written => "output_path": record_path(path),
+            if a.fail_on_regression => "min_delta": min_delta,
+            if a.fail_on_regression => "regression": regression,
+        );
     }
     out.record(&record);
 
     if let Some(path) = &written {
-        out.human(format!(
-            "wrote {} ({}; score {:+.1}, mAP50-95 {:+.3})",
-            record_path(path),
-            a.format.as_str(),
-            r.score_delta,
-            r.accuracy.map50_95_delta
-        ));
+        let (p, fmt, sd, md) =
+            (record_path(path), a.format.as_str(), r.score_delta, r.accuracy.map50_95_delta);
+        out.human(format!("wrote {p} ({fmt}; score {sd:+.1}, mAP50-95 {md:+.3})"));
     } else {
         out.human(rendered.trim_end_matches('\n'));
     }
@@ -119,33 +108,23 @@ fn render_table(r: &BenchCompareResult) -> String {
     }
     let _ = writeln!(s, "score     {:.1} -> {:.1} ({:+.1} pts)", b.score, c.score, r.score_delta);
     let ci = if a.ci_overlap { "95% CIs overlap" } else { "95% CIs disjoint" };
+    let (bm, cm, dm) = (a.baseline_map50_95, a.candidate_map50_95, a.map50_95_delta);
+    let (d50, d75, dp, dr) = (a.map50_delta, a.map75_delta, a.precision_delta, a.recall_delta);
     let _ = writeln!(
         s,
-        "accuracy  mAP50-95 {:.3} -> {:.3} ({:+.3}; {ci})  mAP50 {:+.3}  mAP75 {:+.3}  P {:+.3}  R {:+.3}",
-        a.baseline_map50_95,
-        a.candidate_map50_95,
-        a.map50_95_delta,
-        a.map50_delta,
-        a.map75_delta,
-        a.precision_delta,
-        a.recall_delta,
+        "accuracy  mAP50-95 {bm:.3} -> {cm:.3} ({dm:+.3}; {ci})  mAP50 {d50:+.3}  mAP75 {d75:+.3}  P {dp:+.3}  R {dr:+.3}"
     );
-    let _ = writeln!(
-        s,
-        "details   ECE delta {}  mean IoU delta {}  self-labeling recall {:+.3}",
-        opt_signed(r.ece_delta, 3),
-        opt_signed(r.mean_iou_delta, 3),
-        r.self_labeling_recall_delta,
-    );
+    let (ece, miou, sl) =
+        (opt_signed(r.ece_delta, 3), opt_signed(r.mean_iou_delta, 3), r.self_labeling_recall_delta);
+    let _ = writeln!(s, "details   ECE delta {ece}  mean IoU delta {miou}  self-labeling recall {sl:+.3}");
     if let Some(sp) = &r.speed {
         let speedup = sp.speedup.map_or_else(|| "-".into(), |x| format!("{x:.2}x"));
-        let _ = writeln!(
-            s,
-            "speed     {} -> {} ms/img (delta {} ms/img, speedup {speedup})",
+        let (bs, cs, ds) = (
             opt_f(sp.baseline_ms_per_image, 2),
             opt_f(sp.candidate_ms_per_image, 2),
             opt_signed(sp.delta_ms_per_image, 2),
         );
+        let _ = writeln!(s, "speed     {bs} -> {cs} ms/img (delta {ds} ms/img, speedup {speedup})");
     }
     let _ = writeln!(
         s,
@@ -153,15 +132,9 @@ fn render_table(r: &BenchCompareResult) -> String {
         "axis", "weight", "baseline", "candidate", "delta"
     );
     for ax in &r.axes {
-        let _ = writeln!(
-            s,
-            "{:<14} {:>5.0}% {:>10} {:>10} {:>10}",
-            ax.axis.as_str(),
-            ax.weight * 100.0,
-            opt_f(ax.baseline, 3),
-            opt_f(ax.candidate, 3),
-            opt_signed(ax.delta, 3),
-        );
+        let (nm, wt) = (ax.axis.as_str(), ax.weight * 100.0);
+        let (bv, cv, dv) = (opt_f(ax.baseline, 3), opt_f(ax.candidate, 3), opt_signed(ax.delta, 3));
+        let _ = writeln!(s, "{nm:<14} {wt:>5.0}% {bv:>10} {cv:>10} {dv:>10}");
     }
     if !r.conditions.is_empty() {
         let w = r.conditions.iter().map(|x| x.condition.len()).max().unwrap_or(9).max(9);
@@ -182,16 +155,13 @@ fn render_table(r: &BenchCompareResult) -> String {
                     format!("s{}:{v}", sv.severity)
                 })
                 .collect();
-            let _ = writeln!(
-                s,
-                "{:<w$} {:<14} {:>10} {:>10} {:>10}  {}",
-                x.condition,
+            let (st, bv, cv, dv) = (
                 match_label(x.match_kind),
                 opt_pct(x.baseline_retention),
                 opt_pct(x.candidate_retention),
                 opt_signed_pct(x.retention_delta),
-                sev.join(" ")
             );
+            let _ = writeln!(s, "{:<w$} {st:<14} {bv:>10} {cv:>10} {dv:>10}  {}", x.condition, sev.join(" "));
         }
     }
     if !r.warnings.is_empty() {
@@ -221,33 +191,27 @@ fn md_escape(text: &str) -> String {
 fn render_markdown(r: &BenchCompareResult) -> String {
     let (b, c, a) = (&r.baseline, &r.candidate, &r.accuracy);
     let mut s = String::new();
-    let _ = writeln!(s, "# Benchmark Comparison: {} (`{}`)\n", md_escape(&r.benchmark_name), r.benchmark_id);
-    let _ = writeln!(
-        s,
-        "| Metric | Baseline (`{}`) | Candidate (`{}`) | Delta |\n| --- | ---: | ---: | ---: |",
-        b.entry_id, c.entry_id
-    );
-    let _ = writeln!(s, "| Name | {} | {} | - |", md_escape(&b.name), md_escape(&c.name));
-    let _ = writeln!(
-        s,
-        "| Overall score | {:.1}{} | {:.1}{} | {:+.1} |",
-        b.score,
-        if b.partial { "*" } else { "" },
-        c.score,
-        if c.partial { "*" } else { "" },
-        r.score_delta
-    );
+    let (bs, cs) = (if b.partial { "*" } else { "" }, if c.partial { "*" } else { "" });
     let ci = if a.ci_overlap { "CIs overlap" } else { "CIs disjoint" };
     let _ = writeln!(
         s,
-        "| mAP@0.5:0.95 | {:.3} [{:.3}, {:.3}] | {:.3} [{:.3}, {:.3}] | {:+.3} ({ci}) |",
+        "# Benchmark Comparison: {} (`{}`)\n\n| Metric | Baseline (`{}`) | Candidate (`{}`) | Delta |\n| --- | ---: | ---: | ---: |\n| Name | {} | {} | - |\n| Overall score | {:.1}{bs} | {:.1}{cs} | {:+.1} |\n| mAP@0.5:0.95 | {:.3} [{:.3}, {:.3}] | {:.3} [{:.3}, {:.3}] | {:+.3} ({ci}) |",
+        md_escape(&r.benchmark_name),
+        r.benchmark_id,
+        b.entry_id,
+        c.entry_id,
+        md_escape(&b.name),
+        md_escape(&c.name),
+        b.score,
+        c.score,
+        r.score_delta,
         a.baseline_map50_95,
         b.ci95[0],
         b.ci95[1],
         a.candidate_map50_95,
         c.ci95[0],
         c.ci95[1],
-        a.map50_95_delta
+        a.map50_95_delta,
     );
     for (label, val) in [
         ("mAP@0.5 delta", format!("{:+.3}", a.map50_delta)),
@@ -262,38 +226,29 @@ fn render_markdown(r: &BenchCompareResult) -> String {
     }
     if let Some(sp) = &r.speed {
         let speedup = sp.speedup.map_or_else(String::new, |x| format!(" ({x:.2}x)"));
-        let _ = writeln!(
-            s,
-            "| Speed (ms/image) | {} | {} | {}{speedup} |",
+        let (bs, cs, ds) = (
             opt_f(sp.baseline_ms_per_image, 2),
             opt_f(sp.candidate_ms_per_image, 2),
-            opt_signed(sp.delta_ms_per_image, 2)
+            opt_signed(sp.delta_ms_per_image, 2),
         );
+        let _ = writeln!(s, "| Speed (ms/image) | {bs} | {cs} | {ds}{speedup} |");
     }
     s.push_str("\n## Axes\n\n| Axis | Weight | Baseline | Candidate | Delta |\n| --- | ---: | ---: | ---: | ---: |\n");
     for ax in &r.axes {
-        let _ = writeln!(
-            s,
-            "| {} | {:.0}% | {} | {} | {} |",
-            ax.axis.as_str(),
-            ax.weight * 100.0,
-            opt_f(ax.baseline, 3),
-            opt_f(ax.candidate, 3),
-            opt_signed(ax.delta, 3)
-        );
+        let (nm, wt) = (ax.axis.as_str(), ax.weight * 100.0);
+        let (bv, cv, dv) = (opt_f(ax.baseline, 3), opt_f(ax.candidate, 3), opt_signed(ax.delta, 3));
+        let _ = writeln!(s, "| {nm} | {wt:.0}% | {bv} | {cv} | {dv} |");
     }
     if !r.conditions.is_empty() {
         s.push_str("\n## Stress Conditions\n\n| Condition | Status | Baseline Retention | Candidate Retention | Delta |\n| --- | --- | ---: | ---: | ---: |\n");
         for x in &r.conditions {
-            let _ = writeln!(
-                s,
-                "| {} | {} | {} | {} | {} |",
-                md_escape(&x.condition),
-                match_label(x.match_kind),
+            let (nm, st) = (md_escape(&x.condition), match_label(x.match_kind));
+            let (bv, cv, dv) = (
                 opt_pct(x.baseline_retention),
                 opt_pct(x.candidate_retention),
-                opt_signed_pct(x.retention_delta)
+                opt_signed_pct(x.retention_delta),
             );
+            let _ = writeln!(s, "| {nm} | {st} | {bv} | {cv} | {dv} |");
         }
     }
     if !r.warnings.is_empty() {
@@ -546,10 +501,9 @@ mod tests {
         let err =
             compare(parse(&["--fail-on-regression", "--min-delta", "NaN"]), Out { json: true }).unwrap_err();
         assert_eq!((err.exit, err.code.as_str()), (ExitCode::Usage, "usage"));
-
         let dir = folo_test_support::TestDir::new("cli-bench-compare-out-exists");
         let existing = dir.join("report.md");
-        std::fs::write(&existing, "old").unwrap();
+        crate::test_util::wr(&existing, "old");
         let err = compare(
             parse(&["--format", "markdown", "--out", existing.to_str().unwrap()]),
             Out { json: true },

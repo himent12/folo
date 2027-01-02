@@ -342,9 +342,7 @@ crate::util::delegate_methods! {
 /// Renders a two-row ground-truth (top) vs predicted (bottom) filmstrip PNG for rollout samples.
 pub fn render_filmstrip_png(gt: &[Image], pred: &[Image]) -> Result<Vec<u8>> {
     let n = gt.len().min(pred.len());
-    if n == 0 {
-        return Err(Error::internal("filmstrip requires at least one frame pair"));
-    }
+    bail_if!(n == 0, Error::internal("filmstrip requires at least one frame pair"));
     let w = gt[0].width as usize;
     let h = gt[0].height as usize;
     let gap = 2usize;
@@ -432,48 +430,39 @@ crate::error::define_err_fns! {
 /// Validates a world training config's static field bounds (`400 invalid_config`).
 pub fn validate_world_train_config(c: &WorldTrainConfig) -> Result<()> {
     crate::store::check_run_name(&c.name)?;
-    if c.arch == WorldArch::Unknown {
-        return Err(err_invalid_config(
-            "arch: unknown world architecture (expected folo-world-n, folo-world-s, or folo-world-m)",
-        ));
-    }
-    if c.solver == WorldOdeSolver::Unknown {
-        return Err(err_invalid_config(
-            "solver: unknown ODE solver (expected euler, midpoint, heun, or unipc2)",
-        ));
-    }
-    if matches!(c.optimizer, folo_api::Optimizer::Unknown | folo_api::Optimizer::Sgd) {
-        return Err(err_invalid_config("optimizer: world training supports `auto`, `adamw`, or `musgd`"));
-    }
+    let valid_dim = |v: u32| (8..=512).contains(&v) && v.is_multiple_of(8);
     let checks = [
+        (
+            c.arch != WorldArch::Unknown,
+            "arch",
+            "unknown world architecture (expected folo-world-n, folo-world-s, or folo-world-m)",
+        ),
+        (
+            c.solver != WorldOdeSolver::Unknown,
+            "solver",
+            "unknown ODE solver (expected euler, midpoint, heun, or unipc2)",
+        ),
+        (
+            !matches!(c.optimizer, folo_api::Optimizer::Unknown | folo_api::Optimizer::Sgd),
+            "optimizer",
+            "world training supports `auto`, `adamw`, or `musgd`",
+        ),
         ((1..=10_000).contains(&c.epochs), "epochs", "must be in 1..=10000"),
         ((1..=1024).contains(&c.batch), "batch", "must be in 1..=1024"),
-        (
-            (8..=512).contains(&c.imgsz) && c.imgsz.is_multiple_of(8),
-            "imgsz",
-            "must be a multiple of 8 in 8..=512",
-        ),
+        (valid_dim(c.imgsz), "imgsz", "must be a multiple of 8 in 8..=512"),
         ((1..=16).contains(&c.context_frames), "context_frames", "must be in 1..=16"),
         ((1..=64).contains(&c.rollout_horizon), "rollout_horizon", "must be in 1..=64"),
         ((1..=128).contains(&c.denoise_steps), "denoise_steps", "must be in 1..=128"),
         ((1..=64).contains(&c.bptt_steps), "bptt_steps", "must be in 1..=64"),
         (c.lr0.is_finite() && c.lr0 > 0.0 && c.lr0 < 10.0, "lr0", "must be finite and in (0, 10)"),
+        (c.width.is_none_or(valid_dim), "width", "must be a multiple of 8 in 8..=512"),
+        (c.height.is_none_or(valid_dim), "height", "must be a multiple of 8 in 8..=512"),
     ];
     for (ok, field, why) in checks {
-        if !ok {
-            return Err(err_invalid_config(format!("{field}: {why}")));
-        }
-    }
-    for (name, dim) in [("width", c.width), ("height", c.height)] {
-        if let Some(v) = dim
-            && (!(8..=512).contains(&v) || !v.is_multiple_of(8))
-        {
-            return Err(err_invalid_config(format!("{name}: must be a multiple of 8 in 8..=512")));
-        }
+        bail_if!(!ok, err_invalid_config(format!("{field}: {why}")));
     }
     if c.memory_channels > 0 {
-        let scale = WorldScale::from_arch(c.arch).map_err(world_error)?;
-        let groups = scale.spec().groups as u32;
+        let groups = WorldScale::from_arch(c.arch).map_err(world_error)?.spec().groups as u32;
         let m = c.memory_channels;
         let group_align = groups.min(m);
         if !(4..=512).contains(&m) || !m.is_multiple_of(4) || !m.is_multiple_of(group_align) {
@@ -482,26 +471,23 @@ pub fn validate_world_train_config(c: &WorldTrainConfig) -> Result<()> {
             )));
         }
     }
-    if let Some(p) = c.self_forcing_prob
-        && (!p.is_finite() || !(0.0..=1.0).contains(&p))
-    {
-        return Err(err_invalid_config("self_forcing_prob: must be finite and in [0, 1]"));
-    }
-    if let Some(t) = c.terminal_oversample
-        && !(1..=64).contains(&t)
-    {
-        return Err(err_invalid_config("terminal_oversample: must be in 1..=64"));
-    }
+    bail_if!(
+        c.self_forcing_prob.is_some_and(|p| !p.is_finite() || !(0.0..=1.0).contains(&p)),
+        err_invalid_config("self_forcing_prob: must be finite and in [0, 1]")
+    );
+    bail_if!(
+        c.terminal_oversample.is_some_and(|t| !(1..=64).contains(&t)),
+        err_invalid_config("terminal_oversample: must be in 1..=64")
+    );
     if let Some(ref vae_id) = c.vae_id {
-        if vae_id.trim().is_empty() {
-            return Err(err_invalid_config("vae_id: must not be empty when specified"));
-        }
-        if c.compute.is_some() {
-            return Err(err_invalid_config(
+        bail_if!(vae_id.trim().is_empty(), err_invalid_config("vae_id: must not be empty when specified"));
+        bail_if!(
+            c.compute.is_some(),
+            err_invalid_config(
                 "vae_id: cloud world training does not yet support uploading a local spatial VAE",
             )
-            .hint("omit `compute` to train with a local `vae_id`, or omit `vae_id` for cloud runs"));
-        }
+            .hint("omit `compute` to train with a local `vae_id`, or omit `vae_id` for cloud runs")
+        );
     }
     if let Some(ref compute) = c.compute {
         crate::cloud::check_limits(compute)?;
@@ -517,11 +503,11 @@ pub fn validate_world_train_config(c: &WorldTrainConfig) -> Result<()> {
             ))
             .hint("leave `device` out (or set it to auto) when `compute` is set"));
         }
-    } else {
-        let gpu_ord = c.device.strip_prefix("gpu:").and_then(|n| n.parse::<u32>().ok());
-        if c.device != "auto" && c.device != "cpu" && gpu_ord.is_none() {
-            return Err(err_invalid_config("device: must be `auto`, `cpu`, or `gpu:<n>`"));
-        }
+    } else if c.device != "auto"
+        && c.device != "cpu"
+        && c.device.strip_prefix("gpu:").and_then(|n| n.parse::<u32>().ok()).is_none()
+    {
+        return Err(err_invalid_config("device: must be `auto`, `cpu`, or `gpu:<n>`"));
     }
     Ok(())
 }
@@ -550,34 +536,34 @@ pub const MAX_SYNTHETIC_WORLD_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Validates a `SyntheticWorldDataset` request (`400 invalid_body` / `404 world_env_not_found`).
 pub fn validate_synthetic_world_req(req: &SyntheticWorldDataset) -> Result<&'static str> {
-    let bad = |m: String| Error::new(StatusCode::BAD_REQUEST, "invalid_body", m);
-    if req.name.trim().is_empty() {
-        return Err(bad("name must not be empty".into()));
-    }
-    if req.name.chars().count() > crate::store::MAX_RUN_NAME_CHARS {
-        return Err(bad(format!("name must be at most {} characters", crate::store::MAX_RUN_NAME_CHARS)));
-    }
+    bail_if!(req.name.trim().is_empty(), Error::invalid_body("name must not be empty"));
+    bail_if!(
+        req.name.chars().count() > crate::store::MAX_RUN_NAME_CHARS,
+        Error::invalid_body(format!("name must be at most {} characters", crate::store::MAX_RUN_NAME_CHARS))
+    );
     let env_id = envs::canonical_env(&req.env)?;
-    if !(1..=10_000).contains(&req.episodes) {
-        return Err(bad("episodes must be in 1..=10000".into()));
+    for (bad, msg) in [
+        (!(1..=10_000).contains(&req.episodes), "episodes must be in 1..=10000"),
+        (!(2..=4096).contains(&req.steps), "steps must be in 2..=4096"),
+        (
+            !(32..=512).contains(&req.resolution) || !req.resolution.is_multiple_of(8),
+            "resolution must be a multiple of 8 in 32..=512",
+        ),
+        (
+            !req.val_fraction.is_finite() || !(0.0..=1.0).contains(&req.val_fraction),
+            "val_fraction must be finite and in 0..=1",
+        ),
+    ] {
+        bail_if!(bad, Error::invalid_body(msg));
     }
-    if !(2..=4096).contains(&req.steps) {
-        return Err(bad("steps must be in 2..=4096".into()));
-    }
-    if !(32..=512).contains(&req.resolution) || !req.resolution.is_multiple_of(8) {
-        return Err(bad("resolution must be a multiple of 8 in 32..=512".into()));
-    }
-    if !req.val_fraction.is_finite() || !(0.0..=1.0).contains(&req.val_fraction) {
-        return Err(bad("val_fraction must be finite and in 0..=1".into()));
-    }
-    let frames_per_ep = (req.steps as u64).checked_add(1);
     let frame_bytes =
         (req.resolution as u64).checked_mul(req.resolution as u64).and_then(|px| px.checked_mul(3));
-    let total_bytes = frames_per_ep
+    let total_bytes = (req.steps as u64)
+        .checked_add(1)
         .and_then(|f| f.checked_mul(req.episodes as u64))
         .and_then(|f| frame_bytes.and_then(|b| f.checked_mul(b)));
     if total_bytes.is_none_or(|b| b > MAX_SYNTHETIC_WORLD_BYTES) {
-        return Err(bad(format!(
+        return Err(Error::invalid_body(format!(
             "synthetic world dataset exceeds the {} MiB uncompressed budget",
             MAX_SYNTHETIC_WORLD_BYTES / (1024 * 1024)
         ))

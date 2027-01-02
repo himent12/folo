@@ -14,24 +14,23 @@ pub(crate) struct Background {
 }
 
 impl Background {
+    crate::util::delegate_methods! {
+        pub fn has_ended(&self) -> bool => self.ended.try_recv() == Err(TryRecvError::Disconnected);
+    }
+
     pub fn spawn(name: String, work: impl FnOnce() + Send + 'static) -> std::io::Result<Background> {
         let (running, ended) = channel();
         std::thread::Builder::new().name(name).spawn(move || {
-            // Dropped after the work, also when the work panics.
             let _running = running;
             work();
         })?;
         Ok(Background { ended })
     }
 
-    pub fn has_ended(&self) -> bool {
-        self.ended.try_recv() == Err(TryRecvError::Disconnected)
-    }
-
     /// Waits for the work and returns true once it has ended. At `deadline` it is left running and this is false.
     pub fn ends_by(&self, deadline: Instant) -> bool {
-        let left = deadline.saturating_duration_since(Instant::now());
-        self.ended.recv_timeout(left) == Err(RecvTimeoutError::Disconnected)
+        self.ended.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            == Err(RecvTimeoutError::Disconnected)
     }
 }
 
@@ -41,8 +40,8 @@ mod tests {
 
     use super::*;
 
-    fn spawn(work: impl FnOnce() + Send + 'static) -> Background {
-        Background::spawn("folo-test".into(), work).unwrap()
+    crate::util::delegate_methods! {
+        fn spawn(work: impl FnOnce() + Send + 'static) -> Background => Background::spawn("folo-test".into(), work).unwrap();
     }
 
     #[test]

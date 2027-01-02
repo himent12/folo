@@ -154,11 +154,7 @@ pub(crate) fn map_api_body_error(
         code = "usage".into();
         hint.get_or_insert_with(|| help_hint.into());
     }
-    let err = CliError::new(ExitCode::of(&code), &code, message);
-    match hint {
-        Some(h) => err.hint(h),
-        None => err,
-    }
+    CliError::new(ExitCode::of(&code), &code, message).opt_hint(hint)
 }
 
 /// Converts a store/server error to a [`CliError`], mapping bad-input API codes to `usage`.
@@ -413,12 +409,11 @@ fn run_entry(a: BenchRunArgs, out: Out) -> Result<(), CliError> {
     let remote = a.conn.server.is_some();
     let who = match (a.model, a.predictions) {
         (Some(model_id), _) => {
-            if a.unscored {
-                return Err(usage("--unscored is for --predictions: a model gives its confidences"));
-            }
-            if a.max_images.is_some_and(|n| !crate::cli::bounds::POSITIVE_INT.contains_u64(u64::from(n))) {
-                return Err(usage("--max-images must be at least 1"));
-            }
+            bail_if!(a.unscored, usage("--unscored is for --predictions: a model gives its confidences"));
+            bail_if!(
+                a.max_images.is_some_and(|n| !crate::cli::bounds::POSITIVE_INT.contains_u64(u64::from(n))),
+                usage("--max-images must be at least 1")
+            );
             Contestant::Model {
                 model_id,
                 max_images: a.max_images,
@@ -544,6 +539,7 @@ fn failure(status: BenchEntryStatus, error: Option<String>, hint: Option<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::assert_err;
     use clap::Parser;
 
     #[test]
@@ -553,16 +549,14 @@ mod tests {
         let f = folo_test_support::TestFile::new("bench-plan", "plan.json");
         std::fs::write(&f, r#"{"conditions":[]}"#).unwrap();
         assert!(plan(f.to_str().unwrap()).unwrap().conditions.is_empty());
-        assert_eq!(plan("{oops").unwrap_err().code, "usage");
-        assert_eq!(plan(&Path::new("no").join("plan.json").to_string_lossy()).unwrap_err().code, "usage");
         for (raw, needle) in [
+            ("{oops", ""),
+            (&Path::new("no").join("plan.json").to_string_lossy(), ""),
             (r#"{"conditions":[{"condition":"haze","severities":[2],"wieght":3}]}"#, "wieght"),
             (r#"{"condtions":[]}"#, "condtions"),
             (r#"{"conditions":[],"designed_by":{"agent":"claude","modle":"opus"}}"#, "modle"),
         ] {
-            let err = plan(raw).unwrap_err();
-            assert_eq!(err.code, "usage");
-            assert!(err.message.contains(needle), "{}", err.message);
+            assert_err(&plan(raw).unwrap_err(), ExitCode::Usage, "usage", needle);
         }
     }
 
@@ -576,8 +570,6 @@ mod tests {
         else {
             panic!()
         };
-        let err = run(cmd, Out { json: true }).unwrap_err();
-        assert_eq!((err.exit, err.code.as_str()), (ExitCode::Usage, "usage"));
-        assert!(err.message.contains("--max-images"), "{}", err.message);
+        assert_err(&run(cmd, Out { json: true }).unwrap_err(), ExitCode::Usage, "usage", "--max-images");
     }
 }

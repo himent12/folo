@@ -61,17 +61,13 @@ pub fn run(cmd: LabelCommand, out: Out) -> Result<(), CliError> {
             out.human(format!("{}: {}", r.job_id, r.status.as_str()));
         }
         LabelCommand::Status(a) => {
-            if !bounds::LABEL_LOG.contains_u64(u64::from(a.log)) {
-                return Err(usage("--log must be in 0..=50"));
-            }
+            bail_if!(!bounds::LABEL_LOG.contains_u64(u64::from(a.log)), usage("--log must be in 0..=50"));
             let r = open(&a.conn, false)?.labels.status(&a.job, a.log as usize).map_err(api_error)?;
             out.record(&r);
             print::status(&r, out);
         }
         LabelCommand::Images(a) => {
-            if !bounds::LABEL_LIMIT.contains_u64(a.limit) {
-                return Err(usage("--limit must be in 1..=1000"));
-            }
+            bail_if!(!bounds::LABEL_LIMIT.contains_u64(a.limit), usage("--limit must be in 1..=1000"));
             let (items, total) = open(&a.conn, false)?
                 .labels
                 .image_page(&a.job, a.status.map(Into::into), a.reviewed, a.boxes, a.offset, a.limit)
@@ -285,12 +281,11 @@ fn same_run(ours: Option<&LabelRun>, now: Option<&LabelRun>, last: Option<(u64, 
 }
 
 fn view(a: LabelViewArgs, out: Out) -> Result<(), CliError> {
-    if !bounds::LABEL_VIEW_SIZE.contains_u64(u64::from(a.size)) {
-        return Err(usage("--size must be in 256..=1568"));
-    }
-    if !bounds::POSITIVE_INT.contains_u64(u64::from(a.from)) {
-        return Err(usage("--from is a box number, 1 or more"));
-    }
+    bail_if!(!bounds::LABEL_VIEW_SIZE.contains_u64(u64::from(a.size)), usage("--size must be in 256..=1568"));
+    bail_if!(
+        !bounds::POSITIVE_INT.contains_u64(u64::from(a.from)),
+        usage("--from is a box number, 1 or more")
+    );
     let s = open(&a.conn, false)?;
     let (r, jpeg): (LabelImageViewResult, _) =
         s.labels.view(&a.job, a.image.as_deref(), a.size, a.from).map_err(api_error)?;

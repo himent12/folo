@@ -166,9 +166,7 @@ pub(crate) fn retry_worker<H: CloudHost, T>(
                 if let Some(v) = recover()? {
                     return Ok(v);
                 }
-                if attempt >= ATTEMPTS {
-                    return Err(on_exhausted(format!("{what}: {e}")));
-                }
+                bail_if!(attempt >= ATTEMPTS, on_exhausted(format!("{what}: {e}")));
                 if check_before_wait {
                     host.interrupted()?;
                 }
@@ -581,12 +579,8 @@ impl Exec {
         if let Some(halt) = self.launch_error.as_deref().and_then(std::sync::OnceLock::get) {
             return Err(halt.clone());
         }
-        if self.core.halt.is_on() {
-            return Err(Halt::LetGo);
-        }
-        if self.instance_ended() {
-            return Err(self.lost_by_hand());
-        }
+        bail_if!(self.core.halt.is_on(), Halt::LetGo);
+        bail_if!(self.instance_ended(), self.lost_by_hand());
         self.check_stop_or_deadline(stop_msg, deadline_suffix)
     }
 
@@ -674,9 +668,7 @@ impl Exec {
         self.warn(format!("worker preempted or lost ({why}); auto-resuming from synced checkpoint weights/last.folo (epoch {resume_epoch}, attempt {attempt}/{max_retries}{delay})"));
         let t0 = Instant::now();
         loop {
-            if self.core.halt.is_on() {
-                return Err(Halt::LetGo);
-            }
+            bail_if!(self.core.halt.is_on(), Halt::LetGo);
             self.check_stop_or_deadline(
                 "stopped during preemption recovery; synced checkpoint weights/last.folo kept",
                 "during preemption recovery",

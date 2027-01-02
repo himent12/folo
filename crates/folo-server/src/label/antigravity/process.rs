@@ -105,16 +105,20 @@ struct AcpProcess {
 }
 
 impl AcpProcess {
-    fn spawn(path: &Path, iso: &Isolation) -> Result<AcpProcess, AgentError> {
-        let mut cmd = acp_command(path, iso);
-        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let (child, tree, _) = spawn_tree(&mut cmd, true)?;
-        Ok(AcpProcess { child, tree, exited: false, killed: false })
+    crate::util::delegate_methods! {
+        fn kill(&mut self) => if !self.killed { self.tree.kill(&mut self.child); (self.killed, self.exited) = (true, true); };
     }
 
     fn poll_exited(&mut self) -> bool {
         self.exited |= matches!(self.child.try_wait(), Ok(Some(_)));
         self.exited
+    }
+
+    fn spawn(path: &Path, iso: &Isolation) -> Result<AcpProcess, AgentError> {
+        let mut cmd = acp_command(path, iso);
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let (child, tree, _) = spawn_tree(&mut cmd, true)?;
+        Ok(AcpProcess { child, tree, exited: false, killed: false })
     }
 
     fn finish_gracefully(&mut self, stdout_done: &DoneSignal, stderr_done: &DoneSignal) {
@@ -133,13 +137,6 @@ impl AcpProcess {
         }
         self.kill();
     }
-
-    fn kill(&mut self) {
-        if !self.killed {
-            self.tree.kill(&mut self.child);
-            (self.killed, self.exited) = (true, true);
-        }
-    }
 }
 
 impl Drop for AcpProcess {
@@ -157,20 +154,33 @@ pub(super) fn acp_command(path: &Path, iso: &Isolation) -> Command {
     cmd
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) struct AcpRunCheck {
-    pub result: Result<AgentReply, AgentError>,
-    pub pipes_closed: bool,
-    pub saw_stdout_marker: bool,
-    pub stderr: String,
-}
-
 pub(super) fn run_acp(
     path: &Path,
     req: &AgentRequest<'_>,
     timeout: Duration,
 ) -> Result<AgentReply, AgentError> {
     run_acp_checked(path, req, timeout, None, None).result
+}
+
+pub(super) fn unexpected_exit(usage: &UsageTracker, stderr_text: &dyn Fn() -> String) -> AgentError {
+    if let Some(why) = last_line(&stderr_text()) {
+        AgentError::Failed(Failure { used: usage.to_usage(0), ..Failure::new(why) })
+    } else if usage.seen() {
+        AgentError::Failed(Failure {
+            used: usage.to_usage(0),
+            ..Failure::new("`agy` exited before replying")
+        })
+    } else {
+        AgentError::Unavailable("`agy` exited before replying".into())
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) struct AcpRunCheck {
+    pub result: Result<AgentReply, AgentError>,
+    pub pipes_closed: bool,
+    pub saw_stdout_marker: bool,
+    pub stderr: String,
 }
 
 pub(super) fn run_acp_checked(
@@ -252,19 +262,5 @@ pub(super) fn run_acp_checked(
         pipes_closed,
         saw_stdout_marker: saw.load(Ordering::Acquire),
         stderr: stderr_tail.text(),
-    }
-}
-
-pub(super) fn unexpected_exit(usage: &UsageTracker, stderr_text: &dyn Fn() -> String) -> AgentError {
-    if let Some(why) = last_line(&stderr_text()) {
-        return AgentError::Failed(Failure { used: usage.to_usage(0), ..Failure::new(why) });
-    }
-    if usage.seen() {
-        AgentError::Failed(Failure {
-            used: usage.to_usage(0),
-            ..Failure::new("`agy` exited before replying")
-        })
-    } else {
-        AgentError::Unavailable("`agy` exited before replying".into())
     }
 }

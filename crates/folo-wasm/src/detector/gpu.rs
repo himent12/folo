@@ -212,12 +212,10 @@ impl Detector {
                     .iou_raw
                     .filter(|_| cfg.iou_alpha > 0.0 || want_iou_logits)
                     .map(|iou| -> Result<Tensor, BatchError> {
-                        if iou.dims() != [b, 1, a] {
-                            return Err(BatchError::Other(format!(
-                                "iou_raw {:?} != [{b}, 1, {a}]",
-                                iou.dims()
-                            )));
-                        }
+                        bail_if!(
+                            iou.dims() != [b, 1, a],
+                            BatchError::Other(format!("iou_raw {:?} != [{b}, 1, {a}]", iou.dims()))
+                        );
                         let _g = no_grad();
                         if iou.dtype() == DType::F32 {
                             Ok(iou)
@@ -538,9 +536,7 @@ pub(crate) fn is_core_gpu_oom(e: &folo_core::Error) -> bool {
 fn unpack_iou_vals(dl: &[Tensor], idx: Option<usize>, want: usize) -> Result<Option<Vec<f32>>, BatchError> {
     idx.map(|i| {
         let v = dl[i].to_vec::<f32>().map_err(BatchError::from_core)?;
-        if v.len() != want {
-            return Err(BatchError::Other(format!("iou_raw: expected {want}, got {}", v.len())));
-        }
+        bail_if!(v.len() != want, BatchError::Other(format!("iou_raw: expected {want}, got {}", v.len())));
         Ok(v)
     })
     .transpose()
@@ -575,9 +571,7 @@ async fn download_candidate_records_batch(
     let (mut overflow_indices, mut overflow_views) = (Vec::new(), Vec::new());
     for (i, row) in head.chunks_exact(stride).enumerate() {
         let n = row[0] as usize;
-        if n > a {
-            return Err(BatchError::Other(format!("detect_candidates: {n} candidates for {a} anchors")));
-        }
+        bail_if!(n > a, BatchError::Other(format!("detect_candidates: {n} candidates for {a} anchors")));
         if n <= cap {
             records.push(Some(row[1..1 + rec_words * n].to_vec()));
         } else {

@@ -182,11 +182,10 @@ impl AcpSession<'_> {
         }
         if let Some(w) = self.expected_effort.as_deref() {
             let opt = find_effort_option(&self.config_options);
-            if opt.is_none() && !self.effort_option_seen && !self.effort_on_model {
-                return Err(format!(
-                    "`agy acp` does not report or allow setting reasoning effort `{w}` in this session"
-                ));
-            }
+            bail_if!(
+                opt.is_none() && !self.effort_option_seen && !self.effort_on_model,
+                format!("`agy acp` does not report or allow setting reasoning effort `{w}` in this session")
+            );
             verify_option("effort", w, opt, self.effort_option_seen)?;
         }
         Ok(())
@@ -278,15 +277,11 @@ impl AcpSession<'_> {
             match self.recv.try_recv() {
                 Ok(StdoutLine::Error(why)) => return Err(self.fail_err(why)),
                 Ok(StdoutLine::Line(line)) => {
-                    if drained >= MAX_DRAIN_LINES || Instant::now() >= drain_dl {
-                        return Err(self.flood_or_exit());
-                    }
+                    bail_if!(drained >= MAX_DRAIN_LINES || Instant::now() >= drain_dl, self.flood_or_exit());
                     drained += 1;
                     let _ = self.handle_line(&line, None, false, false)?;
                     self.check_active()?;
-                    if Instant::now() >= drain_dl {
-                        return Err(self.flood_or_exit());
-                    }
+                    bail_if!(Instant::now() >= drain_dl, self.flood_or_exit());
                 }
                 Err(mpsc::TryRecvError::Empty) => {
                     return if (self.parent_exited)() { Err(self.exit_err(true)) } else { Ok(()) };
@@ -357,9 +352,7 @@ impl AcpSession<'_> {
                         if collect && let Some(res) = resp.get("result") {
                             self.usage.observe_prompt_result(res);
                         }
-                        if cancelling {
-                            return Err(self.cancel_err());
-                        }
+                        bail_if!(cancelling, self.cancel_err());
                         if let Some(err) = resp.get("error") {
                             return Err(AgentError::Failed(rpc_failure(err, self.usage.to_usage(0))));
                         }
@@ -385,9 +378,7 @@ impl AcpSession<'_> {
             false,
         )?;
         let refreshed = parse_config_options(updated.get("configOptions"));
-        if refreshed.is_empty() {
-            return Err(empty_err);
-        }
+        bail_if!(refreshed.is_empty(), empty_err);
         self.apply_config_snapshot(refreshed);
         Ok(())
     }

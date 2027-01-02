@@ -466,6 +466,18 @@ pub(crate) struct StagedMasks {
     pub(crate) data: Vec<u8>,
 }
 
+macro_rules! box_task_result {
+    ($ty:ident, $w:expr, $h:expr, $timing:expr, $json:expr, { $($rest:tt)* }) => {
+        Box::into_raw(Box::new($ty {
+            width: $w,
+            height: $h,
+            $($rest)*
+            timing: $timing.into(),
+            json: $json.into_raw().cast_const(),
+        }))
+    };
+}
+
 /// Box a [`FoloSegmentResult`]. `staged` has one mask per detection.
 pub(crate) fn alloc_segment_result(
     [width, height]: [u32; 2],
@@ -487,18 +499,9 @@ pub(crate) fn alloc_segment_result(
     }
     let (detections, num_detections) = boxed_slice_into_raw(detections.into_boxed_slice());
     let (masks, _) = boxed_slice_into_raw(masks.into_boxed_slice());
-    Box::into_raw(Box::new(FoloSegmentResult {
-        width,
-        height,
-        detections,
-        masks,
-        num_detections,
-        mask_data,
-        mask_data_len,
-        mask_format: staged.format.code(),
-        timing: timing.into(),
-        json: json.into_raw().cast_const(),
-    }))
+    box_task_result!(FoloSegmentResult, width, height, timing, json, {
+        detections, masks, num_detections, mask_data, mask_data_len, mask_format: staged.format.code(),
+    })
 }
 
 /// Values per keypoint in [`FoloPoseResult::keypoints`]: `x`, `y` and `conf`.
@@ -517,17 +520,9 @@ pub(crate) fn alloc_pose_result(
     let (keypoints, _) = boxed_slice_into_raw(flat.into_boxed_slice());
     let (detections, num_detections) =
         boxed_slice_into_raw(found.iter().map(|d| FoloDetection::from(&d.detection)).collect());
-    Box::into_raw(Box::new(FoloPoseResult {
-        width,
-        height,
-        detections,
-        num_detections,
-        keypoints,
-        kpt_count: kpt_count as u32,
-        kpt_stride: KEYPOINT_VALUES as u32,
-        timing: timing.into(),
-        json: json.into_raw().cast_const(),
-    }))
+    box_task_result!(FoloPoseResult, width, height, timing, json, {
+        detections, num_detections, keypoints, kpt_count: kpt_count as u32, kpt_stride: KEYPOINT_VALUES as u32,
+    })
 }
 
 /// One of the most likely classes of an image: id, probability and name.
@@ -545,16 +540,7 @@ pub(crate) fn alloc_classify_result(
         |(class_id, score, name): NamedClass| FoloClassScore { class_id, score, name: name.into_raw() };
     let (top, num_top) = boxed_slice_into_raw(top.into_iter().map(named).collect());
     let (scores, num_classes) = boxed_slice_into_raw(scores.into_boxed_slice());
-    Box::into_raw(Box::new(FoloClassifyResult {
-        width,
-        height,
-        top,
-        num_top,
-        scores,
-        num_classes,
-        timing: timing.into(),
-        json: json.into_raw().cast_const(),
-    }))
+    box_task_result!(FoloClassifyResult, width, height, timing, json, { top, num_top, scores, num_classes, })
 }
 
 /// Box a [`FoloObbResult`].
@@ -566,14 +552,7 @@ pub(crate) fn alloc_obb_result(
 ) -> *mut FoloObbResult {
     let (detections, num_detections) =
         boxed_slice_into_raw(found.iter().map(FoloObbDetection::from).collect());
-    Box::into_raw(Box::new(FoloObbResult {
-        width,
-        height,
-        detections,
-        num_detections,
-        timing: timing.into(),
-        json: json.into_raw().cast_const(),
-    }))
+    box_task_result!(FoloObbResult, width, height, timing, json, { detections, num_detections, })
 }
 
 /// A class with pixels: its id, their number, their part of the image, and its name.
@@ -595,16 +574,7 @@ pub(crate) fn alloc_semseg_result(
     };
     let (class_map, class_map_len) = boxed_slice_into_raw(class_map.into_boxed_slice());
     let (shares, num_shares) = boxed_slice_into_raw(shares.into_iter().map(named).collect());
-    Box::into_raw(Box::new(FoloSemsegResult {
-        width,
-        height,
-        class_map,
-        class_map_len,
-        shares,
-        num_shares,
-        timing: timing.into(),
-        json: json.into_raw().cast_const(),
-    }))
+    box_task_result!(FoloSemsegResult, width, height, timing, json, { class_map, class_map_len, shares, num_shares, })
 }
 
 /// Box a [`FoloDepthResult`].
@@ -615,17 +585,9 @@ pub(crate) fn alloc_depth_result(
     json: CString,
 ) -> *mut FoloDepthResult {
     let (depth, depth_len) = boxed_slice_into_raw(depths.map.into_boxed_slice());
-    Box::into_raw(Box::new(FoloDepthResult {
-        width,
-        height,
-        depth,
-        depth_len,
-        min_depth: depths.min,
-        max_depth: depths.max,
-        mean_depth: depths.mean,
-        timing: timing.into(),
-        json: json.into_raw().cast_const(),
-    }))
+    box_task_result!(FoloDepthResult, width, height, timing, json, {
+        depth, depth_len, min_depth: depths.min, max_depth: depths.max, mean_depth: depths.mean,
+    })
 }
 
 macro_rules! ffi_result_frees {
@@ -636,53 +598,44 @@ macro_rules! ffi_result_frees {
         /// `ptr` must be NULL or a live pointer previously returned by the matching allocator in this module.
         pub(crate) unsafe fn $fn(ptr: *mut $ty) {
             // SAFETY: Forwarded from caller.
-            unsafe { free_boxed(ptr, |$b| $body) };
+            unsafe {
+                free_boxed(ptr, |$b| {
+                    $body
+                    free_struct_cstring($b.json);
+                })
+            };
         }
     )*};
 }
 
 ffi_result_frees! {
-    free_prediction(FoloPrediction) |b| { drop_prediction_fields(b); }
+    free_prediction(FoloPrediction) |b| { free_boxed_slice(b.detections, b.num_detections); }
     free_batch_prediction(FoloBatchPrediction) |b| {
         if !b.items.is_null() && b.count > 0 {
             for item in Box::from_raw(std::ptr::slice_from_raw_parts_mut(b.items, b.count)).iter_mut() {
                 drop_prediction_fields(item);
             }
         }
-        free_struct_cstring(b.json);
     }
-    free_track_list(FoloTrackList) |b| {
-        free_boxed_slice(b.tracks, b.count);
-        free_struct_cstring(b.json);
-    }
+    free_track_list(FoloTrackList) |b| { free_boxed_slice(b.tracks, b.count); }
     free_segment_result(FoloSegmentResult) |b| {
         free_boxed_slice(b.detections, b.num_detections);
         free_boxed_slice(b.masks, b.num_detections);
         free_boxed_slice(b.mask_data, b.mask_data_len);
-        free_struct_cstring(b.json);
     }
     free_pose_result(FoloPoseResult) |b| {
         let values = b.num_detections * b.kpt_count as usize * b.kpt_stride as usize;
         free_boxed_slice(b.detections, b.num_detections);
         free_boxed_slice(b.keypoints, values);
-        free_struct_cstring(b.json);
     }
     free_classify_result(FoloClassifyResult) |b| {
         free_named_slice(b.top, b.num_top, |c| c.name);
         free_boxed_slice(b.scores, b.num_classes);
-        free_struct_cstring(b.json);
     }
-    free_obb_result(FoloObbResult) |b| {
-        free_boxed_slice(b.detections, b.num_detections);
-        free_struct_cstring(b.json);
-    }
+    free_obb_result(FoloObbResult) |b| { free_boxed_slice(b.detections, b.num_detections); }
     free_semseg_result(FoloSemsegResult) |b| {
         free_named_slice(b.shares, b.num_shares, |s| s.name);
         free_boxed_slice(b.class_map, b.class_map_len);
-        free_struct_cstring(b.json);
     }
-    free_depth_result(FoloDepthResult) |b| {
-        free_boxed_slice(b.depth, b.depth_len);
-        free_struct_cstring(b.json);
-    }
+    free_depth_result(FoloDepthResult) |b| { free_boxed_slice(b.depth, b.depth_len); }
 }

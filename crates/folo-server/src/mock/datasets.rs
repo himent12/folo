@@ -13,7 +13,7 @@ use crate::index::{Index, default_name, free_name, read_image, requested_path};
 use crate::raster::{Canvas, Rgb, hsv, shade};
 use crate::stats::StatsBuilder;
 use crate::store::{ImageData, ImageQuery, IssueQuery};
-use crate::util::{Rng, fnv1a, mix64, rfc3339, unique_id, unix_now};
+use crate::util::{Rng, delegate_methods, fnv1a, mix64, rfc3339, unique_id, unix_now};
 
 use super::MockStore;
 
@@ -61,6 +61,10 @@ struct Scene {
     objs: Vec<Obj>,
 }
 
+delegate_methods! {
+    fn soft_color(r: &mut Rng) -> Rgb => hsv(r.range(0.0, 360.0), r.range(0.05, 0.35), r.range(0.25, 0.85));
+}
+
 fn kind_for(class: u32, name: &str) -> ShapeKind {
     match name.to_ascii_lowercase().as_str() {
         "circle" => ShapeKind::Circle,
@@ -69,10 +73,6 @@ fn kind_for(class: u32, name: &str) -> ShapeKind {
         "star" => ShapeKind::Star,
         _ => [ShapeKind::Circle, ShapeKind::Square, ShapeKind::Triangle, ShapeKind::Star][class as usize % 4],
     }
-}
-
-fn soft_color(r: &mut Rng) -> Rgb {
-    hsv(r.range(0.0, 360.0), r.range(0.05, 0.35), r.range(0.25, 0.85))
 }
 
 fn poly_box(pts: &[(f32, f32)]) -> [f32; 4] {
@@ -468,19 +468,30 @@ pub(super) enum DatasetEntry {
 }
 
 impl DatasetEntry {
-    pub(super) fn meta(&self) -> &Dataset {
-        match self {
-            DatasetEntry::Proc(d) => &d.meta,
-            DatasetEntry::Disk(m, _, _) => m,
-        }
+    delegate_methods! {
+        pub(super) fn meta(&self) -> &Dataset => match self { DatasetEntry::Proc(d) => &d.meta, DatasetEntry::Disk(m, _, _) => m };
     }
 
     pub(super) fn with_stats(&self) -> Dataset {
-        let (meta, stats) = match self {
+        let (m, s) = match self {
             DatasetEntry::Proc(d) => (&d.meta, &d.stats),
-            DatasetEntry::Disk(m, idx, _) => (m, &idx.stats),
+            DatasetEntry::Disk(m, i, _) => (m, &i.stats),
         };
-        Dataset { stats: Some(stats.clone()), ..meta.clone() }
+        Dataset { stats: Some(s.clone()), ..m.clone() }
+    }
+
+    pub(super) fn truth(&self, image_id: &str) -> Result<(u32, u32, Vec<BBox>)> {
+        match self {
+            DatasetEntry::Disk(_, idx, _) => idx.truth(image_id),
+            DatasetEntry::Proc(d) => Ok((d.w, d.h, d.labels[d.index(image_id)? as usize].clone())),
+        }
+    }
+
+    pub(super) fn list_issues(&self, q: &IssueQuery) -> IssuePage {
+        match self {
+            DatasetEntry::Disk(_, idx, _) => idx.list_issues(q),
+            DatasetEntry::Proc(d) => q.page(d.issues().iter()),
+        }
     }
 
     pub(super) fn list_images(&self, q: &ImageQuery) -> ImagePage {
@@ -512,20 +523,6 @@ impl DatasetEntry {
                 let bytes = scene.render(thumb).to_jpeg(if thumb.is_some() { 80 } else { 90 });
                 Ok(ImageData { content_type: "image/jpeg", bytes, immutable: true })
             }
-        }
-    }
-
-    pub(super) fn truth(&self, image_id: &str) -> Result<(u32, u32, Vec<BBox>)> {
-        match self {
-            DatasetEntry::Disk(_, idx, _) => idx.truth(image_id),
-            DatasetEntry::Proc(d) => Ok((d.w, d.h, d.labels[d.index(image_id)? as usize].clone())),
-        }
-    }
-
-    pub(super) fn list_issues(&self, q: &IssueQuery) -> IssuePage {
-        match self {
-            DatasetEntry::Disk(_, idx, _) => idx.list_issues(q),
-            DatasetEntry::Proc(d) => q.page(d.issues().iter()),
         }
     }
 
@@ -623,9 +620,7 @@ impl MockStore {
             ),
             ((32..=4096).contains(&req.imgsz), "imgsz must be in 32..=4096"),
         ] {
-            if !ok {
-                return Err(Error::invalid_body(msg));
-            }
+            bail_if!(!ok, Error::invalid_body(msg));
         }
         let seed = fnv1a(req.name.as_bytes()) ^ req.seed ^ unix_now().to_bits();
         let train = (req.images as f64 * 0.8).round() as u64;

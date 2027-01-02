@@ -28,9 +28,7 @@ fn fmt_params(n: usize) -> String {
 
 pub(super) fn run(args: WeightsCondenseArgs, out: Out) -> Result<(), CliError> {
     let output = &args.output;
-    if output.as_os_str().is_empty() || output.is_dir() {
-        return Err(usage_err("--output must be a file path"));
-    }
+    bail_if!(output.as_os_str().is_empty() || output.is_dir(), usage_err("--output must be a file path"));
 
     let opts = CondenseOptions {
         sparse_layers: args.sparse_layers,

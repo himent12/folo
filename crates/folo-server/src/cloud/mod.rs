@@ -437,18 +437,17 @@ pub(crate) fn cloud_estimate(
 }
 
 pub(crate) fn check_limits(compute: &Compute) -> Result<()> {
-    if !(1..=folo_api::MAX_SWARM_SIZE).contains(&compute.swarm_size) {
-        return Err(Error::invalid_config(format!(
-            "compute.swarm_size must be in 1..={}",
-            folo_api::MAX_SWARM_SIZE
-        )));
-    }
-    if !(MIN_MAX_HOURS..=MAX_MAX_HOURS).contains(&compute.max_hours) {
-        return Err(Error::invalid_config(format!(
+    bail_if!(
+        !(1..=folo_api::MAX_SWARM_SIZE).contains(&compute.swarm_size),
+        Error::invalid_config(format!("compute.swarm_size must be in 1..={}", folo_api::MAX_SWARM_SIZE))
+    );
+    bail_if!(
+        !(MIN_MAX_HOURS..=MAX_MAX_HOURS).contains(&compute.max_hours),
+        Error::invalid_config(format!(
             "compute.max_hours must be in {MIN_MAX_HOURS}..={MAX_MAX_HOURS}, got {}",
             compute.max_hours
-        )));
-    }
+        ))
+    );
     if let Some(gb) = compute.disk_gb.filter(|gb| !DISK_GB.contains(gb)) {
         return Err(Error::invalid_config(format!(
             "compute.disk_gb must be in {}..={}, got {gb}",

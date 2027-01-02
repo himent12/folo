@@ -204,16 +204,12 @@ impl State {
             )
             .hint("POST /api/label/jobs/{id}/stop ends the run"));
         }
-        if self.exporting {
-            return Err(self.exporting_err(doing));
-        }
+        bail_if!(self.exporting, self.exporting_err(doing));
         Ok(())
     }
 
     pub fn check_editable(&self, image_id: &str) -> Result<()> {
-        if self.exporting {
-            return Err(self.exporting_err("change its images"));
-        }
+        bail_if!(self.exporting, self.exporting_err("change its images"));
         if self.active.as_ref().is_some_and(|a| a.in_call.contains(image_id)) {
             return Err(Error::conflict(
                 "label_job_active",

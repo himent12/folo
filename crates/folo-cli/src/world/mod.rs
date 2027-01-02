@@ -233,13 +233,11 @@ fn print_split_action_summary(label: &str, st: &WorldSplitStats, space: &ActionS
 // ---- check -------------------------------------------------------------------------------------------------------
 
 fn check(args: WorldCheckArgs, out: Out) -> Result<(), CliError> {
-    if !args.data.exists() {
-        return Err(not_found_err(
-            "world_dataset_not_found",
-            format!("{} does not exist", json::path(&args.data)),
-        )
-        .hint("pass a world dataset directory or `world.yaml` path"));
-    }
+    bail_if!(
+        !args.data.exists(),
+        not_found_err("world_dataset_not_found", format!("{} does not exist", json::path(&args.data)),)
+            .hint("pass a world dataset directory or `world.yaml` path")
+    );
     let t0 = Instant::now();
     let opts = WorldCheckOptions {
         verify_frames: !args.headers_only,
@@ -415,12 +413,11 @@ pub(crate) fn device_label(device: Device) -> String {
 }
 
 pub(crate) fn open_world_dataset(path: &Path) -> Result<LoadedWorldDataset, CliError> {
-    if !path.exists() {
-        return Err(not_found_err("world_dataset_not_found", format!("{} does not exist", json::path(path)))
-            .hint(
-                "pass a world dataset folder or `world.yaml` path (generate one with `folo world synth`)",
-            ));
-    }
+    bail_if!(
+        !path.exists(),
+        not_found_err("world_dataset_not_found", format!("{} does not exist", json::path(path)))
+            .hint("pass a world dataset folder or `world.yaml` path (generate one with `folo world synth`)",)
+    );
     open_world(path).map_err(|e| world_data_error(e, path))
 }
 
@@ -668,13 +665,11 @@ pub(crate) fn open_world_episode<'a>(
     episode: Option<usize>,
 ) -> Result<(&'a dyn WorldDataset, usize), CliError> {
     let split_ds = loaded.split(split);
-    if split_ds.is_empty() {
-        return Err(rt_err(
-            "invalid_dataset",
-            format!("split `{split}` in {} has no episodes", json::path(data_path)),
-        )
-        .hint("pass `--split train` or generate a dataset with a non-empty validation split"));
-    }
+    bail_if!(
+        split_ds.is_empty(),
+        rt_err("invalid_dataset", format!("split `{split}` in {} has no episodes", json::path(data_path)),)
+            .hint("pass `--split train` or generate a dataset with a non-empty validation split")
+    );
     let ep_idx = episode.unwrap_or(0);
     if ep_idx >= split_ds.len() {
         return Err(not_found_err(

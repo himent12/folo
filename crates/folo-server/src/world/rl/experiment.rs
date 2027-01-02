@@ -29,8 +29,9 @@ const TRAIN_STEPS: u32 = EVAL_STEPS;
 const EVAL_STEPS: u32 = 32;
 const SIZE: usize = 32;
 
-fn settings(steps: u32) -> EnvConfig {
-    EnvConfig { resolution: [SIZE as u32; 2], fps: 15., max_steps: steps, continuous: Some(false) }
+crate::util::delegate_methods! {
+    fn settings(steps: u32) -> EnvConfig => EnvConfig { resolution: [SIZE as u32; 2], fps: 15., max_steps: steps, continuous: Some(false) };
+    pub(super) fn run(job: &Job, config: WorldRlConfig) -> Trial<WorldRlReport> => run_trial(job, config, 10, 3);
 }
 
 fn collect(job: &Job, config: WorldRlConfig) -> Trial<InMemoryWorldDataset> {
@@ -233,14 +234,8 @@ fn evaluate(
             }
         }
     }
-    if !sum.is_finite() {
-        return Err("Evaluation returned a non-finite reward.");
-    }
+    bail_if!(!sum.is_finite(), "Evaluation returned a non-finite reward.");
     Ok(sum / eval_episodes as f32)
-}
-
-pub(super) fn run(job: &Job, config: WorldRlConfig) -> Trial<WorldRlReport> {
-    run_trial(job, config, 10, 3)
 }
 
 // Tests can shorten the fit and hold-out set without changing the training

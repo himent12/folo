@@ -49,6 +49,14 @@
 //! The logic lives in [`detector`], [`tasks`], [`tracker`], [`world`], and [`omni`], which have no `wasm-bindgen`
 //! types and are tested natively.
 
+macro_rules! bail_if {
+    ($cond:expr, $err:expr $(,)?) => {
+        if $cond {
+            return Err($err);
+        }
+    };
+}
+
 pub mod detector;
 mod js_util;
 pub mod omni;
@@ -218,61 +226,6 @@ impl FoloDetector {
         to_js(&self.inner.info())
     }
 
-    /// Detect objects. `image` is an `ImageData` (or `{ data, width, height }`; `width` / `height` may then be
-    /// omitted) or raw RGBA bytes with `width` and `height`. Resolves to the /api/predict response shape.
-    /// (TypeScript: declared in the custom section.)
-    #[wasm_bindgen(skip_typescript)]
-    pub fn detect(
-        &self,
-        image: JsValue,
-        width: Option<JsValue>,
-        height: Option<JsValue>,
-        options_: Option<JsValue>,
-    ) -> Promise {
-        let inner = self.inner.clone();
-        ImageCall { image, width, height, options: options_ }.run(
-            "detect",
-            &self.pool,
-            |rgba, w, h, opts| async move { inner.detect(&rgba.buf, w, h, opts).await },
-        )
-    }
-
-    /// Detect objects using SAHI overlapping tiled inference. Resolves to the /api/predict response shape.
-    /// (TypeScript: declared in the custom section.)
-    #[wasm_bindgen(js_name = detectTiled, skip_typescript)]
-    pub fn detect_tiled(
-        &self,
-        image: JsValue,
-        width: Option<JsValue>,
-        height: Option<JsValue>,
-        options_: Option<JsValue>,
-    ) -> Promise {
-        let inner = self.inner.clone();
-        ImageCall { image, width, height, options: options_ }.run(
-            "detectTiled",
-            &self.pool,
-            |rgba, w, h, opts| async move { inner.detect_tiled(&rgba.buf, w, h, opts).await },
-        )
-    }
-
-    /// Detect objects using multi-scale and/or horizontal-flip Test-Time Augmentation. Resolves to the
-    /// /api/predict response shape. (TypeScript: declared in the custom section.)
-    #[wasm_bindgen(js_name = detectTta, skip_typescript)]
-    pub fn detect_tta(
-        &self,
-        image: JsValue,
-        width: Option<JsValue>,
-        height: Option<JsValue>,
-        options_: Option<JsValue>,
-    ) -> Promise {
-        let inner = self.inner.clone();
-        ImageCall { image, width, height, options: options_ }.run(
-            "detectTta",
-            &self.pool,
-            |rgba, w, h, opts| async move { inner.detect_tta(&rgba.buf, w, h, opts).await },
-        )
-    }
-
     /// Profile `fast`, `balanced`, and `accurate` presets on this detector's live WebGPU or CPU backend and
     /// recommend the best preset for a latency budget. Accepts `(options?)` (synthetic 640×480 probe) or
     /// `(image, width?, height?, options?)`. (TypeScript: declared in the custom section.)
@@ -296,6 +249,47 @@ impl FoloDetector {
             to_js(&res)
         })
     }
+}
+
+macro_rules! detector_image_methods {
+    ($($(#[$meta:meta])* fn $fn:ident($op:literal);)*) => {
+        #[wasm_bindgen]
+        impl FoloDetector {
+            $(
+                $(#[$meta])*
+                pub fn $fn(
+                    &self,
+                    image: JsValue,
+                    width: Option<JsValue>,
+                    height: Option<JsValue>,
+                    options_: Option<JsValue>,
+                ) -> Promise {
+                    let inner = self.inner.clone();
+                    ImageCall { image, width, height, options: options_ }.run(
+                        $op,
+                        &self.pool,
+                        |rgba, w, h, opts| async move { inner.$fn(&rgba.buf, w, h, opts).await },
+                    )
+                }
+            )*
+        }
+    };
+}
+
+detector_image_methods! {
+    /// Detect objects. `image` is an `ImageData` (or `{ data, width, height }`; `width` / `height` may then be
+    /// omitted) or raw RGBA bytes with `width` and `height`. Resolves to the /api/predict response shape.
+    /// (TypeScript: declared in the custom section.)
+    #[wasm_bindgen(skip_typescript)]
+    fn detect("detect");
+    /// Detect objects using SAHI overlapping tiled inference. Resolves to the /api/predict response shape.
+    /// (TypeScript: declared in the custom section.)
+    #[wasm_bindgen(js_name = detectTiled, skip_typescript)]
+    fn detect_tiled("detectTiled");
+    /// Detect objects using multi-scale and/or horizontal-flip Test-Time Augmentation. Resolves to the
+    /// /api/predict response shape. (TypeScript: declared in the custom section.)
+    #[wasm_bindgen(js_name = detectTta, skip_typescript)]
+    fn detect_tta("detectTta");
 }
 
 /// Stateful multi-object tracker (ByteTrack, BoT-SORT or OC-SORT) for frame-by-frame browser detection streams.

@@ -68,12 +68,11 @@ fn convert_all(
             let mask = convert(&mask, format, on_image);
             let new = mask.counts.iter().map(Vec::len).sum::<usize>()
                 + mask.polygons.iter().flatten().map(Vec::len).sum::<usize>();
-            if numbers.fetch_add(new, Ordering::Relaxed) + new > most {
-                return Err(Error::payload_too_large(format!(
-                    "the masks of this image take more than {most} numbers"
-                ))
-                .hint("lower `mask_size` or `max_det`, or raise `conf`"));
-            }
+            bail_if!(
+                numbers.fetch_add(new, Ordering::Relaxed) + new > most,
+                Error::payload_too_large(format!("the masks of this image take more than {most} numbers"))
+                    .hint("lower `mask_size` or `max_det`, or raise `conf`")
+            );
             Ok((detection, mask))
         })
         .collect()

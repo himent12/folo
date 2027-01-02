@@ -49,12 +49,11 @@ pub(super) fn train(mut args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
     let resume_info = args.resume.as_deref().map(read_resume_checkpoint).transpose()?;
     if let Some(ref info) = resume_info {
         check_resume_vae("omni", info.meta.model.latent_space, args.vae.as_deref())?;
-        if info.used_aux_vision && args.aux_vision.is_none() {
-            return Err(invalid_config(
-                "checkpoint was trained with --aux-vision; re-pass --aux-vision <DIR> when resuming",
-            )
-            .hint("pass `--aux-vision <DIR>` pointing to the same static-image dataset used during initial training"));
-        }
+        invalid_if!(
+            info.used_aux_vision && args.aux_vision.is_none(),
+            "checkpoint was trained with --aux-vision; re-pass --aux-vision <DIR> when resuming";
+            hint: "pass `--aux-vision <DIR>` pointing to the same static-image dataset used during initial training"
+        );
         invalid_if!(
             (!info.used_aux_vision || info.train_cfg.aux_vision_every == 0) && args.aux_vision.is_some(),
             "cannot attach --aux-vision when resuming a checkpoint trained without auxiliary vision co-training"
@@ -123,13 +122,14 @@ pub(super) fn train(mut args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
             json!({ "event": "transfer", "path": args.transfer_from.as_deref().map(json::path) }),
             transfer_summary(tr),
         ));
-        out.human(format!(
-            "transferred {} of {} tensors ({:.1}%) from {} (task `{}`)",
-            tr.loaded,
+        let (tot, cov, src) = (
             tr.loaded + tr.skipped_names.len(),
             tr.coverage() * 100.0,
             args.transfer_from.as_deref().map(json::path).unwrap_or_default(),
-            tr.source_task,
+        );
+        out.human(format!(
+            "transferred {} of {tot} tensors ({cov:.1}%) from {src} (task `{}`)",
+            tr.loaded, tr.source_task
         ));
         if let Some(ref warn) = tr.low_coverage_warning {
             out.human(format!("warning: {warn}"));
@@ -138,19 +138,10 @@ pub(super) fn train(mut args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
 
     let mcfg = trainer.model().config().clone();
     let tcfg = trainer.config().clone();
-    out.human(format!(
-        "training {} (mode={}, {}x{}, latent={}, classes={}, ctx={}, device={}, batch={}, lr={})",
-        mcfg.scale.as_str(),
-        mode.as_str(),
-        mcfg.image_size[0],
-        mcfg.image_size[1],
-        mcfg.latent_space,
-        mcfg.num_classes,
-        mcfg.context_len,
-        device_label(device),
-        tcfg.batch_size,
-        tcfg.lr0,
-    ));
+    let (sc, md, [w, h], dev) = (mcfg.scale.as_str(), mode.as_str(), mcfg.image_size, device_label(device));
+    let (lat, nc, ctx, bs, lr) =
+        (mcfg.latent_space, mcfg.num_classes, mcfg.context_len, tcfg.batch_size, tcfg.lr0);
+    out.human(format!("training {sc} (mode={md}, {w}x{h}, latent={lat}, classes={nc}, ctx={ctx}, device={dev}, batch={bs}, lr={lr})"));
     if let Some(ref dir) = args.output {
         out.human(format!("run dir: {}", json::path(dir)));
     }
@@ -225,13 +216,10 @@ pub(super) fn train(mut args: OmniTrainArgs, out: Out) -> Result<(), CliError> {
         }),
     ));
     let map_summary = run_out.best_val_map50.map_or_else(String::new, |m| format!(", best_val_map50={m:.4}"));
+    let l = &run_out.final_train_loss;
     out.human(format!(
         "omni training {status}: {} epoch(s), {} step(s), final loss {:.4} (flow={:.4} det={:.4}){map_summary} in {secs:.2}s",
-        run_out.epochs_completed,
-        run_out.steps_completed,
-        run_out.final_train_loss.total,
-        run_out.final_train_loss.flow,
-        run_out.final_train_loss.det,
+        run_out.epochs_completed, run_out.steps_completed, l.total, l.flow, l.det
     ));
     Ok(())
 }
@@ -251,12 +239,10 @@ struct TrainRunOutcome {
 
 fn open_non_empty_vision(path: &Path, prefix: &str) -> Result<folo_data::LoadedDataset, CliError> {
     let (loaded, _name) = crate::engine::open_dataset(&path.to_string_lossy(), Format::Auto)?;
-    if loaded.train.is_empty() {
-        return Err(rt_err(
-            "invalid_dataset",
-            format!("{prefix}{} has no training images", json::path(path)),
-        ));
-    }
+    bail_if!(
+        loaded.train.is_empty(),
+        rt_err("invalid_dataset", format!("{prefix}{} has no training images", json::path(path)),)
+    );
     Ok(loaded)
 }
 
@@ -273,12 +259,10 @@ fn build_world_trainer(
         .as_deref()
         .map(|aux_path| -> Result<Arc<dyn Dataset>, CliError> {
             let aux_loaded = open_non_empty_vision(aux_path, "--aux-vision ")?;
-            if aux_loaded.train.class_names().is_empty() {
-                return Err(rt_err(
-                    "invalid_dataset",
-                    format!("--aux-vision {} has zero classes", json::path(aux_path)),
-                ));
-            }
+            bail_if!(
+                aux_loaded.train.class_names().is_empty(),
+                rt_err("invalid_dataset", format!("--aux-vision {} has zero classes", json::path(aux_path)),)
+            );
             Ok(Arc::new(aux_loaded.train))
         })
         .transpose()?;
@@ -310,18 +294,11 @@ fn build_world_trainer(
             Some(sz) => parse_size(sz, step_mult, MAX_OMNI_TRAIN_SIZE, step_mult)?,
             None => {
                 let [w, h] = loaded.manifest.resolution;
-                if w < step_mult
-                    || h < step_mult
-                    || !w.is_multiple_of(step_mult)
-                    || !h.is_multiple_of(step_mult)
-                {
-                    return Err(invalid_config(format!(
-                        "dataset resolution {w}x{h} is not a multiple of {step_mult} >= {step_mult} required by FoloOmniModel"
-                    ))
-                    .hint(format!(
-                        "pass `--size {step_mult}` (or another multiple of {step_mult}) to resize frames during training"
-                    )));
-                }
+                invalid_if!(
+                    w < step_mult || h < step_mult || !w.is_multiple_of(step_mult) || !h.is_multiple_of(step_mult),
+                    "dataset resolution {w}x{h} is not a multiple of {step_mult} >= {step_mult} required by FoloOmniModel";
+                    hint: format!("pass `--size {step_mult}` (or another multiple of {step_mult}) to resize frames during training")
+                );
                 [w, h]
             }
         };
@@ -422,9 +399,7 @@ fn build_vision_trainer(
         None => [64, 64],
     };
     let class_names = train_ds.class_names().to_vec();
-    if class_names.is_empty() {
-        return Err(rt_err("invalid_dataset", "vision dataset has zero classes"));
-    }
+    bail_if!(class_names.is_empty(), rt_err("invalid_dataset", "vision dataset has zero classes"));
     let model_cfg = model_config(args, res, class_names, WorldActionConfig::Discrete { num_actions: 1 });
     model_cfg.validate().map_err(|e| omni_error("omni train", e))?;
     let (model, transfer) = init_model(args, model_cfg)?;
@@ -496,14 +471,10 @@ fn run_epochs(
         .flatten()
         .collect();
         let val_s = if val_parts.is_empty() { String::new() } else { format!("  {}", val_parts.join("  ")) };
+        let l = &ep.train_loss;
         out.human(format!(
             "epoch {:>4}/{total_epochs}  step={}  loss={:.4} (flow={:.4} det={:.4}){val_s}  {:.2}s",
-            ep.epoch,
-            ep.steps_completed,
-            ep.train_loss.total,
-            ep.train_loss.flow,
-            ep.train_loss.det,
-            ep.duration_s,
+            ep.epoch, ep.steps_completed, l.total, l.flow, l.det, ep.duration_s
         ));
     };
     let summary =

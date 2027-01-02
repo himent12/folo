@@ -557,27 +557,31 @@ pub(crate) fn profile_detector_handle(
 }
 
 #[cfg(test)]
+fn on_two_workers<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap().install(f)
+}
+
+#[cfg(test)]
 fn decode_on_two_workers(paths: &[&Path]) -> folo_data::Result<Vec<Image>> {
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
-    pool.install(|| decode_files(paths))
+    on_two_workers(|| decode_files(paths))
+}
+
+#[cfg(test)]
+fn write_padded_copy(src: &Path, dst: &Path) {
+    std::fs::copy(src, dst).unwrap();
+    std::fs::OpenOptions::new().write(true).open(dst).unwrap().set_len(MAX_ENCODED + 1).unwrap();
 }
 
 #[test]
 fn decode_limits_select_serial_fallback_without_rejecting_images() {
     let dir = folo_test_support::TestDir::new("ffi-batch-limits");
-    let small = dir.join("small.png");
-    let wide = dir.join("wide.png");
-    let padded = dir.join("padded.png");
-    let png = folo_data::ImageFormat::Png;
-    let tiny = Image::new(4, 4, [1; 3]);
-    let long = Image::new(MAX_SIDE + 1, 2, [2; 3]);
+    let [small, wide, padded] = ["small.png", "wide.png", "padded.png"].map(|n| dir.join(n));
+    let (png, tiny, long) =
+        (folo_data::ImageFormat::Png, Image::new(4, 4, [1; 3]), Image::new(MAX_SIDE + 1, 2, [2; 3]));
     folo_data::write_image(&tiny, &small, png).unwrap();
     folo_data::write_image(&long, &wide, png).unwrap();
-    std::fs::copy(&small, &padded).unwrap();
-    std::fs::OpenOptions::new().write(true).open(&padded).unwrap().set_len(MAX_ENCODED + 1).unwrap();
-    assert_eq!(candidate_len(dir.path()), None);
-    assert_eq!(candidate_len(&padded), None);
-    // A failed speculative open (here, a file gone after metadata) must defer to the reader.
+    write_padded_copy(&small, &padded);
+    assert_eq!((candidate_len(dir.path()), candidate_len(&padded)), (None, None));
     assert!(read_regular(&dir.join("gone"), 1).unwrap().is_none());
     #[cfg(target_os = "linux")]
     if open_regular(&small).is_some() {
@@ -585,9 +589,7 @@ fn decode_limits_select_serial_fallback_without_rejecting_images() {
         assert_eq!(candidate_len(&small), Some(bytes.len() as u64));
         assert_eq!(read_candidate(&small, bytes.len() as u64).unwrap(), Some(bytes));
     }
-    // Force a capacity error without actually exhausting memory.
     assert!(read_regular(&small, isize::MAX as u64).unwrap().is_none());
-    // Stale lengths simulate growth and truncation between metadata and read without a race.
     let len = small.metadata().unwrap().len();
     assert!(read_regular(&small, len - 1).unwrap().is_none());
     assert!(read_regular(&small, len + 1).unwrap().is_none());
@@ -597,7 +599,6 @@ fn decode_limits_select_serial_fallback_without_rejecting_images() {
     assert_eq!(decoded, [tiny.clone(), long, tiny.clone(), tiny.clone(), tiny]);
 }
 
-/// Writes a noisy `side` x `side` PNG, cut short if `broken`: its header still reads, but it does not decode.
 #[cfg(test)]
 fn write_png(path: &Path, side: u32, broken: bool) -> Image {
     let mut img = Image::new(side, side, [0; 3]);
@@ -613,13 +614,11 @@ fn write_png(path: &Path, side: u32, broken: bool) -> Image {
     img
 }
 
-/// Decodes `paths` as one group with `limit` pixels at once. Also returns the names of the files it decoded, sorted.
 #[cfg(test)]
 fn decode_one_group(paths: &[&Path], limit: u64) -> (folo_data::Result<Vec<Image>>, Vec<String>) {
     let mut group = paths.iter().map(|&p| (p, std::fs::read(p).unwrap())).collect();
     let (mut images, seen) = (Vec::new(), Mutex::new(Vec::new()));
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
-    let result = pool.install(|| {
+    let result = on_two_workers(|| {
         decode_group(&mut group, &mut images, limit, |path, bytes| {
             seen.lock().unwrap().push(path.file_name().unwrap().to_str().unwrap().to_owned());
             decode_file_bytes(path, bytes)
@@ -637,18 +636,16 @@ fn an_early_failure_stops_before_the_next_larger_files_decode() {
     std::fs::write(&junk, b"?").unwrap();
     write_png(&cut, 4, true);
     let [a_img, b_img, c_img, d_img] = [&a, &b, &c, &d].map(|path| write_png(path, 8, false));
-    // Two of the 8x8 images decode at once, and none of them fits an equal share.
     let limit = 128;
-
     let (images, seen) = decode_one_group(&[&a, &b, &c, &d], limit);
-    assert_eq!(images.unwrap(), [a_img, b_img, c_img, d_img]);
-    assert_eq!(seen, ["a", "b", "c", "d"]);
-    // One file fails without a size to read, the other while the small files decode.
+    assert_eq!(
+        (images.unwrap(), seen),
+        (vec![a_img, b_img, c_img, d_img], vec!["a".into(), "b".into(), "c".into(), "d".into()])
+    );
     for (bad, name) in [(&junk, "junk"), (&cut, "cut")] {
         let want = folo_data::read_image(bad).unwrap_err().to_string();
         let (err, seen) = decode_one_group(&[bad, &a, &b, &c, &d], limit);
         assert_eq!((err.unwrap_err().to_string(), seen), (want.clone(), vec![name.to_owned()]));
-        // Between two windows, only the one before it has run.
         let (err, seen) = decode_one_group(&[&a, &b, bad, &c, &d], limit);
         assert_eq!((err.unwrap_err().to_string(), seen), (want, vec!["a".into(), "b".into(), name.into()]));
     }
@@ -662,11 +659,9 @@ fn a_larger_file_reports_its_error_before_a_later_small_one() {
     write_png(&large, 8, true);
     write_png(&small, 4, true);
     let want = folo_data::read_image(&large).unwrap_err().to_string();
-    // The small file fails first, while the larger ones wait: two that decode together, or one alone.
     for (paths, limit) in [(&[&*good, &large, &small][..], 128), (&[&*large, &small], 64)] {
         let (err, seen) = decode_one_group(paths, limit);
-        assert_eq!(err.unwrap_err().to_string(), want);
-        assert_eq!(seen.len(), paths.len(), "both failing files must have decoded: {seen:?}");
+        assert_eq!((err.unwrap_err().to_string(), seen.len()), (want.clone(), paths.len()));
     }
 }
 
@@ -679,11 +674,8 @@ fn groups_stay_within_their_limits_and_keep_input_order() {
         std::fs::copy(&files[0], path).unwrap();
     }
     let len = files[0].metadata().unwrap().len();
-    // Too large to read ahead, but still a valid image.
     let padded = dir.join("padded.png");
-    std::fs::copy(&files[0], &padded).unwrap();
-    std::fs::OpenOptions::new().write(true).open(&padded).unwrap().set_len(MAX_ENCODED + 1).unwrap();
-    // Platforms and paths without read-ahead never form a group.
+    write_padded_copy(&files[0], &padded);
     if candidate_len(&files[0]).is_none() || open_regular(&files[0]).is_none() {
         return;
     }
@@ -702,8 +694,6 @@ fn groups_stay_within_their_limits_and_keep_input_order() {
         assert_eq!(images.unwrap(), vec![img.clone(); paths.len()]);
         sizes
     };
-    // Three files, the padded one, then four. A file that would exceed the bytes starts the next group, and what was
-    // held before the padded one no longer counts after it.
     assert_eq!(groups(9, 2 * len), [2, 1, 2, 2]);
     assert_eq!(groups(9, 3 * len - 1), [2, 1, 2, 2]);
     assert_eq!(groups(9, 3 * len), [3, 3, 1]);
@@ -716,21 +706,18 @@ fn mixed_sizes_across_groups_keep_input_order_and_the_first_error() {
     let dir = folo_test_support::TestDir::new("ffi-batch-mixed");
     let limits = DecodeLimits { files: 8, encoded: 1 << 20, pixels: 3000 };
     let decode = |paths: &[&Path]| {
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
-        pool.install(|| {
+        on_two_workers(|| {
             read_groups(paths, &limits, |group, images| {
                 decode_group(group, images, limits.pixels, decode_file_bytes)
             })
         })
     };
-    // Four in a row need two windows: three fit the pixel limit, and the fourth is alone.
     let sides = [5, 6, 30, 30, 30, 30, 7, 8, 9, 10, 30, 11];
     let files: Vec<_> = sides.iter().enumerate().map(|(i, _)| dir.join(format!("{i}.png"))).collect();
     let images: Vec<_> = files.iter().zip(sides).map(|(path, side)| write_png(path, side, false)).collect();
     let paths: Vec<_> = files.iter().map(|path| path.as_path()).collect();
     assert_eq!(decode(&paths).unwrap(), images);
 
-    // The first failing path wins, whether reading or decoding it fails and whichever group it is in.
     let (bad, gone) = (dir.join("bad.png"), dir.join("gone.png"));
     write_png(&bad, 30, true);
     for (first, second) in [(&bad, &gone), (&gone, &bad)] {
@@ -738,8 +725,10 @@ fn mixed_sizes_across_groups_keep_input_order_and_the_first_error() {
             let mut paths = paths.clone();
             paths.insert(at, first);
             paths.insert(at + 2, second);
-            let err = decode(&paths).unwrap_err();
-            assert_eq!(err.to_string(), folo_data::read_image(first).unwrap_err().to_string());
+            assert_eq!(
+                decode(&paths).unwrap_err().to_string(),
+                folo_data::read_image(first).unwrap_err().to_string()
+            );
         }
     }
 }

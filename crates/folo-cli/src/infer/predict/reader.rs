@@ -85,9 +85,7 @@ impl Desk {
         let used = self.position.is_multiple_of(options.vid_stride);
         self.position += 1;
         self.reset |= frame.reset;
-        if !used {
-            return Err(frame.into_pixels());
-        }
+        bail_if!(!used, frame.into_pixels());
         frame.reset = std::mem::take(&mut self.reset);
         Ok(frame)
     }

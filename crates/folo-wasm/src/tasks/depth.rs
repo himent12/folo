@@ -199,9 +199,7 @@ impl DepthPaintOptions {
         validate_rgba(rgba, width, height)?;
         let opacity = opacity(self.opacity, OPACITY)?;
         let of = self.painter(map, |color| Blend::new(color, opacity))?;
-        if map.data.is_empty() {
-            return Err(format!("the depth map is empty ({}x{})", map.width, map.height));
-        }
+        bail_if!(map.data.is_empty(), format!("the depth map is empty ({}x{})", map.width, map.height));
         blend(&map.data, map.width as usize, rgba, width as usize, of)
     }
 }

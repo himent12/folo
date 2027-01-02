@@ -124,12 +124,10 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, budget: &mut usize) -> std::io:
     let mut buf = Vec::new();
     let mut chunk = reader.take((*budget + 1) as u64);
     let n = chunk.read_until(b'\n', &mut buf)?;
-    if n > *budget {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "WebSocket handshake exceeded size limit",
-        ));
-    }
+    bail_if!(
+        n > *budget,
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "WebSocket handshake exceeded size limit",)
+    );
     *budget -= n;
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
@@ -208,12 +206,10 @@ fn run_ws_session<S: Read + Write>(
             }
         }
     }
-    if !terminated || !has_upgrade || !has_connection || !accept_ok {
-        return Err(ws_err(
-            "Colab terminal WebSocket returned an invalid RFC 6455 upgrade response".into(),
-            proxy_token,
-        ));
-    }
+    bail_if!(
+        !terminated || !has_upgrade || !has_connection || !accept_ok,
+        ws_err("Colab terminal WebSocket returned an invalid RFC 6455 upgrade response".into(), proxy_token,)
+    );
 
     let payload = serde_json::to_string(&["stdin", command]).expect("terminal payload serializes");
     let frame = encode_client_frame(0x81, payload.as_bytes())?;

@@ -309,35 +309,25 @@ fn print_single_report(
     report: &folo_api::OmniEvalReport,
     out_path: Option<&Path>,
 ) {
-    out.human(format!(
-        "omni bench  {}  env={env_name}  ({}x{}, {}, {} {} steps) in {secs:.2}s",
+    let (sc, [w, h], dev, slv, d) = (
         meta.model.scale.as_str(),
-        meta.model.image_size[0],
-        meta.model.image_size[1],
+        meta.model.image_size,
         device_label(device),
         solver_name(solver),
-        denoise_steps,
-    ));
+        &report.detection,
+    );
     out.human(format!(
-        "  axis 1 detect    mAP50 {:.3}  mAP50-95 {:.3}  P {:.3}  R {:.3}  F1 {:.3} ({} frames)",
-        report.detection.map50,
-        report.detection.map50_95,
-        report.detection.precision,
-        report.detection.recall,
-        report.detection.f1,
-        report.detection.num_frames,
+        "omni bench  {sc}  env={env_name}  ({w}x{h}, {dev}, {slv} {denoise_steps} steps) in {secs:.2}s\n  axis 1 detect    mAP50 {:.3}  mAP50-95 {:.3}  P {:.3}  R {:.3}  F1 {:.3} ({} frames)",
+        d.map50, d.map50_95, d.precision, d.recall, d.f1, d.num_frames
     ));
     for (tag, rows) in
         [("axis 2 stress  ", &report.stress_detection), ("axis 2b passive", &report.passive_stress_detection)]
     {
         for st in rows {
+            let delta = fmt_opt(st.recovery_delta_map50, |d| format!("{d:+.3}"));
             out.human(format!(
-                "  {tag}  {}:{}  temporal mAP50 {:.3}  delta {}  R {:.3}",
-                st.condition,
-                st.severity,
-                st.temporal_map50,
-                fmt_opt(st.recovery_delta_map50, |d| format!("{d:+.3}")),
-                st.recall,
+                "  {tag}  {}:{}  temporal mAP50 {:.3}  delta {delta}  R {:.3}",
+                st.condition, st.severity, st.temporal_map50, st.recall
             ));
         }
     }
@@ -367,26 +357,24 @@ fn print_single_report(
                 (None, Some(mae)) => format!("  ActMAE {mae:.3}"),
                 (None, None) => String::new(),
             };
-            out.human(format!(
-                "  axis 3b world    PSNR1 {}  dCopyLast {}  SSIM1 {:.3}  OracleGap(h1 {}, mean {}){act_str}",
+            let (p1, dcl, gh1, gm) = (
                 fmt_opt(aw.psnr_1, |v| format!("{v:.2} dB")),
                 fmt_opt(aw.copy_last_delta_psnr, |v| format!("{v:+.2} dB")),
-                aw.ssim_1,
                 fmt_opt(aw.oracle_gap_map50_h1, |v| format!("{v:+.3}")),
                 fmt_opt(aw.oracle_gap_map50_mean, |v| format!("{v:+.3}")),
-            ));
+            );
+            out.human(format!("  axis 3b world    PSNR1 {p1}  dCopyLast {dcl}  SSIM1 {:.3}  OracleGap(h1 {gh1}, mean {gm}){act_str}", aw.ssim_1));
         }
     }
-    out.human(format!(
-        "  axis 4 world     PSNR1 {}  SSIM1 {:.3}  ACS {}  ObjACS {}",
+    let (p1, acs, oacs, sp) = (
         fmt_opt(report.world.psnr_1, |v| format!("{v:.2} dB")),
-        report.world.ssim_1,
         fmt_opt(report.world.acs_accuracy, |v| format!("{v:.3}")),
         fmt_opt(report.world.object_acs_accuracy, |v| format!("{v:.3}")),
-    ));
+        &report.speed,
+    );
     out.human(format!(
-        "  axis 5 speed     detect {:.2} ms  rollout {:.2} ms ({:.1} FPS)",
-        report.speed.detect_ms, report.speed.rollout_step_ms, report.speed.rollout_fps
+        "  axis 4 world     PSNR1 {p1}  SSIM1 {:.3}  ACS {acs}  ObjACS {oacs}\n  axis 5 speed     detect {:.2} ms  rollout {:.2} ms ({:.1} FPS)",
+        report.world.ssim_1, sp.detect_ms, sp.rollout_step_ms, sp.rollout_fps
     ));
     if let Some(ret) = report.mpc_episode_return {
         out.human(format!("  axis 6 mpc       return {ret:.3}"));
@@ -404,44 +392,48 @@ fn print_comparison_table(out: Out, cmp: &TrackerComparisonReport) {
     let opt_d = |v: Option<f64>| v.map_or_else(|| "   n/a".into(), |x| format!("{x:+6.3}"));
     let opt_u = |v: Option<u64>| v.map_or_else(|| "   n/a".into(), |x| format!("{x:8}"));
     let opt_i = |v: Option<i64>| v.map_or_else(|| "   n/a".into(), |x| format!("{x:+8}"));
-    out.human(format!("  head-to-head     {} vs {}", o.entry_name, b.entry_name));
-    out.human(format!("  {:<24} {:>8} {:>8} {:>8}", "metric", "omni", "baseline", "delta"));
-    let row = |label: &str, ov: f64, bv: f64, dv: f64| {
+    out.human(format!(
+        "  head-to-head     {} vs {}\n  {:<24} {:>8} {:>8} {:>8}",
+        o.entry_name, b.entry_name, "metric", "omni", "baseline", "delta"
+    ));
+    for (label, ov, bv, dv) in [
+        ("clean mAP50", o.clean_map50, b.clean_map50, d.clean_map50),
+        (
+            "alt occlusion mAP50",
+            o.alternating_occlusion_map50,
+            b.alternating_occlusion_map50,
+            d.alternating_occlusion_map50,
+        ),
+        (
+            "sust occlusion mAP50",
+            o.sustained_occlusion_map50,
+            b.sustained_occlusion_map50,
+            d.sustained_occlusion_map50,
+        ),
+        ("forecast linear mAP50", of.linear_map50, bf.linear_map50, d.linear_forecast_map50),
+        ("forecast nonlin mAP50", of.nonlinear_map50, bf.nonlinear_map50, d.nonlinear_forecast_map50),
+    ] {
         out.human(format!("  {label:<24} {ov:>8.3} {bv:>8.3} {dv:>+8.3}"));
-    };
-    row("clean mAP50", o.clean_map50, b.clean_map50, d.clean_map50);
-    row(
-        "alt occlusion mAP50",
-        o.alternating_occlusion_map50,
-        b.alternating_occlusion_map50,
-        d.alternating_occlusion_map50,
-    );
-    row(
-        "sust occlusion mAP50",
-        o.sustained_occlusion_map50,
-        b.sustained_occlusion_map50,
-        d.sustained_occlusion_map50,
-    );
-    row("forecast linear mAP50", of.linear_map50, bf.linear_map50, d.linear_forecast_map50);
-    row("forecast nonlin mAP50", of.nonlinear_map50, bf.nonlinear_map50, d.nonlinear_forecast_map50);
+    }
     let (ot, bt) = (o.tracking_identity.as_ref(), b.tracking_identity.as_ref());
-    let srow = |label: &str, ov: String, bv: String, dv: String| {
+    for (label, ov, bv, dv) in [
+        ("object ACS", opt(o.object_acs_accuracy), opt(b.object_acs_accuracy), opt_d(d.object_acs_accuracy)),
+        ("track IDF1", opt(ot.map(|t| t.idf1)), opt(bt.map(|t| t.idf1)), opt_d(d.idf1)),
+        (
+            "track ID switches",
+            opt_u(ot.map(|t| t.id_switches)),
+            opt_u(bt.map(|t| t.id_switches)),
+            opt_i(d.id_switches),
+        ),
+        (
+            "post-occ re-ID",
+            opt(ot.and_then(|t| t.post_occlusion_reid)),
+            opt(bt.and_then(|t| t.post_occlusion_reid)),
+            opt_d(d.post_occlusion_reid),
+        ),
+    ] {
         out.human(format!("  {label:<24} {ov:>8} {bv:>8} {dv:>8}"));
-    };
-    srow("object ACS", opt(o.object_acs_accuracy), opt(b.object_acs_accuracy), opt_d(d.object_acs_accuracy));
-    srow("track IDF1", opt(ot.map(|t| t.idf1)), opt(bt.map(|t| t.idf1)), opt_d(d.idf1));
-    srow(
-        "track ID switches",
-        opt_u(ot.map(|t| t.id_switches)),
-        opt_u(bt.map(|t| t.id_switches)),
-        opt_i(d.id_switches),
-    );
-    srow(
-        "post-occ re-ID",
-        opt(ot.and_then(|t| t.post_occlusion_reid)),
-        opt(bt.and_then(|t| t.post_occlusion_reid)),
-        opt_d(d.post_occlusion_reid),
-    );
+    }
 }
 
 /// Check the checkpoint against an environment and return its action space and class remapping.

@@ -124,11 +124,10 @@ pub(crate) use with_world_model;
 pub(crate) fn check_new_out_file(path: Option<&Path>, hint: &str) -> Result<(), CliError> {
     if let Some(out_path) = path {
         check_non_empty_path("--out", out_path)?;
-        if std::fs::symlink_metadata(out_path).is_ok() {
-            return Err(
-                rt_err("output_exists", format!("{} already exists", json::path(out_path))).hint(hint)
-            );
-        }
+        bail_if!(
+            std::fs::symlink_metadata(out_path).is_ok(),
+            rt_err("output_exists", format!("{} already exists", json::path(out_path))).hint(hint)
+        );
     }
     Ok(())
 }
@@ -593,18 +592,14 @@ pub(crate) fn parse_actions(
     space: Option<&ActionSpace>,
 ) -> Result<Vec<Action>, CliError> {
     let trimmed = spec.trim();
-    if trimmed.is_empty() {
-        return Err(invalid_action("--actions must not be empty"));
-    }
+    bail_if!(trimmed.is_empty(), invalid_action("--actions must not be empty"));
 
     let raw: Vec<Action> = if trimmed.starts_with('[') {
         let val: serde_json::Value = serde_json::from_str(trimmed)
             .map_err(|e| invalid_action(format!("--actions JSON parse error: {e}")))?;
         let arr =
             val.as_array().ok_or_else(|| invalid_action("--actions JSON must be an array of actions"))?;
-        if arr.is_empty() {
-            return Err(invalid_action("--actions list must contain at least one action"));
-        }
+        bail_if!(arr.is_empty(), invalid_action("--actions list must contain at least one action"));
         arr.iter()
             .enumerate()
             .map(|(i, item)| match model_act {
@@ -652,9 +647,7 @@ pub(crate) fn parse_actions(
                 .enumerate()
                 .map(|(i, tok)| {
                     let t = tok.trim();
-                    if t.is_empty() {
-                        return Err(invalid_action("--actions contains an empty entry"));
-                    }
+                    bail_if!(t.is_empty(), invalid_action("--actions contains an empty entry"));
                     Ok(Action::Discrete(resolve_discrete_token(t, space, i)?))
                 })
                 .collect::<Result<_, _>>()?,
@@ -689,15 +682,14 @@ pub(crate) fn parse_actions(
                 return Err(invalid_action(format!("action[{i}] = {a} is out of range 0..{num_actions}")));
             }
             (WorldActionConfig::Continuous { dim }, Action::Continuous(v)) => {
-                if v.len() != *dim {
-                    return Err(invalid_action(format!(
-                        "action[{i}] length {} != expected dim {dim}",
-                        v.len()
-                    )));
-                }
-                if v.iter().any(|x| !x.is_finite()) {
-                    return Err(invalid_action(format!("action[{i}] contains non-finite value")));
-                }
+                bail_if!(
+                    v.len() != *dim,
+                    invalid_action(format!("action[{i}] length {} != expected dim {dim}", v.len()))
+                );
+                bail_if!(
+                    v.iter().any(|x| !x.is_finite()),
+                    invalid_action(format!("action[{i}] contains non-finite value"))
+                );
                 if let Some(sp @ ActionSpace::Continuous { low, high, .. }) = space
                     && !sp.contains(act)
                 {
@@ -734,9 +726,7 @@ fn resolve_discrete_token(token: &str, space: Option<&ActionSpace>, index: usize
 }
 
 fn build_filmstrip_png(preds: &[Image], gt: Option<&[Image]>) -> Result<(Vec<u8>, [u32; 2]), CliError> {
-    if preds.is_empty() {
-        return Err(rt_err("internal", "cannot render empty rollout filmstrip"));
-    }
+    bail_if!(preds.is_empty(), rt_err("internal", "cannot render empty rollout filmstrip"));
     let (w, h) = (preds[0].width, preds[0].height);
     let cols = preds.len() as u32;
     let has_gt = gt.is_some_and(|g| g.len() == preds.len());

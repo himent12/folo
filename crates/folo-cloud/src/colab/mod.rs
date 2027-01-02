@@ -110,9 +110,7 @@ impl Colab {
             &headers,
             &creds.secrets(),
         )?;
-        if !reply.is_success() {
-            return Err(self.failure(&reply, creds));
-        }
+        bail_if!(!reply.is_success(), self.failure(&reply, creds));
         Ok(reply)
     }
 
@@ -140,63 +138,25 @@ pub(crate) fn quota_headers(quota_project: Option<&str>) -> Vec<(&'static str, &
     }
 }
 
-#[derive(Deserialize)]
-pub(crate) struct Subscription {
-    #[serde(default)]
-    pub tier: String,
+macro_rules! wire_structs {
+    ($($(#[$m:meta])* $name:ident { $($(#[$fm:meta])* $f:ident: $t:ty),* $(,)? })*) => {$(
+        #[derive(Deserialize)] $(#[$m])*
+        pub(crate) struct $name { $($(#[$fm])* pub $f: $t),* }
+    )*};
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct Operation {
-    #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub done: bool,
-    pub error: Option<RpcStatus>,
-    pub response: Option<serde_json::Value>,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct RpcStatus {
-    #[serde(default)]
-    pub code: i32,
-    #[serde(default)]
-    pub message: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct Runtime {
-    #[serde(default)]
-    pub name: String,
-    pub connection_info: Option<ConnectionInfo>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ConnectionInfo {
-    #[serde(default, alias = "baseUrl")]
-    pub url: String,
-    #[serde(default, alias = "proxyToken")]
-    pub token: String,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct ListRuntimesResponse {
-    #[serde(default)]
-    pub runtimes: Vec<Runtime>,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct TerminalReply {
-    pub name: String,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct ContentsReply {
-    #[serde(default)]
-    pub content: Option<String>,
+wire_structs! {
+    Subscription { #[serde(default)] tier: String }
+    #[serde(rename_all = "camelCase")]
+    Operation { #[serde(default)] name: String, #[serde(default)] done: bool, error: Option<RpcStatus>, response: Option<serde_json::Value> }
+    RpcStatus { #[serde(default)] code: i32, #[serde(default)] message: String }
+    #[serde(rename_all = "camelCase")]
+    Runtime { #[serde(default)] name: String, connection_info: Option<ConnectionInfo> }
+    #[serde(rename_all = "camelCase")]
+    ConnectionInfo { #[serde(default, alias = "baseUrl")] url: String, #[serde(default, alias = "proxyToken")] token: String }
+    ListRuntimesResponse { #[serde(default)] runtimes: Vec<Runtime> }
+    TerminalReply { name: String }
+    ContentsReply { #[serde(default)] content: Option<String> }
 }
 
 /// Sanitizes a FOLO instance name into a valid RFC-1034 Colab `runtimeId` (`[a-z][a-z0-9-]{0,62}`).

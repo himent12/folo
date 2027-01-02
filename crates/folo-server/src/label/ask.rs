@@ -259,9 +259,7 @@ pub fn ask<T>(
 ) -> Result<T, BatchError> {
     let cancelled = || req.cancel.load(Ordering::Relaxed);
     for call in 1..=MAX_CALLS {
-        if cancelled() {
-            return Err(BatchError::Cancelled);
-        }
+        bail_if!(cancelled(), BatchError::Cancelled);
         let last = call == MAX_CALLS;
         match agent.label(req) {
             Ok(reply) => {
@@ -270,28 +268,20 @@ pub fn ask<T>(
                     Ok(answer) => return Ok(answer),
                     Err(why) => {
                         on(Event::Unreadable(&why));
-                        if last || cancelled() {
-                            return Err(BatchError::Unreadable(why));
-                        }
+                        bail_if!(last || cancelled(), BatchError::Unreadable(why));
                         on(Event::Again { why: &why, wait: None });
                     }
                 }
             }
             Err(AgentError::Failed(failure)) => {
                 used.add(&failure.used);
-                if !failure.is_transient() {
-                    return Err(BatchError::Failed(failure));
-                }
-                if last {
-                    return Err(BatchError::Transient(failure));
-                }
+                bail_if!(!failure.is_transient(), BatchError::Failed(failure));
+                bail_if!(last, BatchError::Transient(failure));
                 let wait = retry_after(&failure.message).map_or(backoff, |asked| asked.max(backoff));
                 on(Event::Again { why: &failure.shown(), wait: Some(wait) });
                 let until = Instant::now() + wait;
                 while Instant::now() < until {
-                    if cancelled() {
-                        return Err(BatchError::Cancelled);
-                    }
+                    bail_if!(cancelled(), BatchError::Cancelled);
                     #[cfg(test)]
                     IN_WAIT.with(|told| told.borrow().as_ref().map(|tx| tx.send(())));
                     std::thread::sleep(POLL.min(until.saturating_duration_since(Instant::now())));

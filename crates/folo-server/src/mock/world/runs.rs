@@ -48,16 +48,19 @@ pub(super) struct MockRun {
 }
 
 impl MockRun {
+    crate::util::delegate_methods! {
+        pub(super) fn broadcast(&self, ev: &WorldEvent) => if self.sse_tx.receiver_count() > 0 { let _ = self.sse_tx.send(SseFrame::world(ev)); };
+    }
+
     pub(super) fn status_event(r: &WorldRun) -> StatusEvent {
         StatusEvent::new(r.status, r.error.clone())
             .with_length(r.epochs, r.steps_per_epoch)
             .with_error_code(r.error_code.clone())
     }
 
-    pub(super) fn broadcast(&self, ev: &WorldEvent) {
-        if self.sse_tx.receiver_count() > 0 {
-            let _ = self.sse_tx.send(SseFrame::world(ev));
-        }
+    pub(super) fn sse_snap(&self) -> Option<(StatusEvent, broadcast::Receiver<SseFrame>)> {
+        let st = lock_m(&self.state);
+        (!st.deleted).then(|| (Self::status_event(&st.run), self.sse_tx.subscribe()))
     }
 }
 

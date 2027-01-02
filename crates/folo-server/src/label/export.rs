@@ -22,10 +22,18 @@ fn is_reserved_test_record(
 ) -> bool {
     let Some(p) = r.provenance.as_deref() else { return false };
     let clip = p.clip.trim();
-    let in_test_clips = !clip.is_empty() && test_set.contains(clip);
-    let hinted_test =
-        p.split_hint == Some(folo_api::Split::Test) && (clip.is_empty() || !val_set.contains(clip));
-    in_test_clips || hinted_test
+    (!clip.is_empty() && test_set.contains(clip))
+        || (p.split_hint == Some(folo_api::Split::Test) && (clip.is_empty() || !val_set.contains(clip)))
+}
+
+pub(super) fn missing_image_error(count: usize, first: &std::path::Path) -> Error {
+    let what = if count == 1 { "1 labeled image is".into() } else { format!("{count} labeled images are") };
+    Error::new(
+        StatusCode::NOT_FOUND,
+        "image_not_found",
+        format!("{what} no longer on disk, such as {}", first.display()),
+    )
+    .hint("put the folder back where it was, or remove those images from the job")
 }
 
 fn snapshot_split_input(
@@ -188,7 +196,8 @@ impl Labeler {
         }
         if plan.train.is_empty() {
             return Err(invalid_ds(
-                "no training images remained after applying the requested split, guard gap and deduplication filters".into(),
+                "no training images remained after applying the requested split, guard gap and deduplication filters"
+                    .into(),
                 "adjust val_clips, test_clips, guard_gap_s or dedup_dhash_distance",
             ));
         }
@@ -228,19 +237,16 @@ impl Labeler {
         let mut state = job.lock();
         state.file.dataset_id = Some(dataset.id.clone());
         state.file.last_export = Some(written.summary.clone());
-        let mut details = Vec::new();
-        if dataset.splits.test > 0 {
-            details.push(format!("{} untouched test", dataset.splits.test));
-        }
-        if written.summary.excluded_unreviewed > 0 {
-            details.push(format!("{} unreviewed skipped", written.summary.excluded_unreviewed));
-        }
-        if written.summary.excluded_guard_gap > 0 {
-            details.push(format!("{} guard-gap excluded", written.summary.excluded_guard_gap));
-        }
-        if written.summary.excluded_near_duplicates > 0 {
-            details.push(format!("{} near-duplicates excluded", written.summary.excluded_near_duplicates));
-        }
+        let details: Vec<_> = [
+            (dataset.splits.test, "untouched test"),
+            (written.summary.excluded_unreviewed, "unreviewed skipped"),
+            (written.summary.excluded_guard_gap, "guard-gap excluded"),
+            (written.summary.excluded_near_duplicates, "near-duplicates excluded"),
+        ]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, label)| format!("{n} {label}"))
+        .collect();
         let suffix = if details.is_empty() { String::new() } else { format!(" ({})", details.join(", ")) };
         job.log(
             &mut state,
@@ -276,14 +282,4 @@ impl Labeler {
             .collect();
         Ok(JobImages { name: state.file.name.clone(), classes: state.file.classes.clone(), images })
     }
-}
-
-pub(super) fn missing_image_error(count: usize, first: &std::path::Path) -> Error {
-    let what = if count == 1 { "1 labeled image is".into() } else { format!("{count} labeled images are") };
-    Error::new(
-        StatusCode::NOT_FOUND,
-        "image_not_found",
-        format!("{what} no longer on disk, such as {}", first.display()),
-    )
-    .hint("put the folder back where it was, or remove those images from the job")
 }

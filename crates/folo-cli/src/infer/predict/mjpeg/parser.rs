@@ -112,9 +112,7 @@ impl<R: Read> MjpegParser<R> {
         loop {
             if let Some(nl) = self.avail().iter().position(|&b| b == b'\n') {
                 let take = nl + 1;
-                if take > *remaining_budget {
-                    return Err(self.header_overflow());
-                }
+                bail_if!(take > *remaining_budget, self.header_overflow());
                 *remaining_budget -= take;
                 line.extend_from_slice(&self.avail()[..nl]);
                 self.consume(take);
@@ -124,9 +122,7 @@ impl<R: Read> MjpegParser<R> {
                 return Ok(Some(line));
             }
             let avail_len = self.avail().len();
-            if avail_len > *remaining_budget {
-                return Err(self.header_overflow());
-            }
+            bail_if!(avail_len > *remaining_budget, self.header_overflow());
             if avail_len > 0 {
                 *remaining_budget -= avail_len;
                 line.extend_from_slice(self.avail());
@@ -260,12 +256,10 @@ impl<R: Read> MjpegParser<R> {
                 self.push_payload(&mut payload, self.avail())?;
                 self.consume(rem);
                 self.finished = true;
-                if expect_image && is_truncated_jpeg(&payload) {
-                    return Err(self.stream_err(format!(
-                        "truncated MJPEG JPEG frame from {} before EOF",
-                        self.safe_url
-                    )));
-                }
+                bail_if!(
+                    expect_image && is_truncated_jpeg(&payload),
+                    self.stream_err(format!("truncated MJPEG JPEG frame from {} before EOF", self.safe_url))
+                );
                 return Ok(payload);
             }
         }
@@ -355,9 +349,7 @@ impl<R: Read> MjpegParser<R> {
                             )));
                         }
                         let len = raw_val.parse::<usize>().map_err(|_| self.too_large(usize::MAX))?;
-                        if len > self.max_frame_bytes {
-                            return Err(self.too_large(len));
-                        }
+                        bail_if!(len > self.max_frame_bytes, self.too_large(len));
                         if let Some(prev) = content_length
                             && prev != len
                         {

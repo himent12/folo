@@ -491,18 +491,17 @@ impl OmniPlanOptions {
         let nms = resolve_simple_nms(self.conf, self.iou, self.max_det)?;
         let objectives =
             self.objectives.clone().unwrap_or_else(|| vec![OmniPlanObjective::NeuralReward { weight: 1.0 }]);
-        let cfg = OmniPlannerConfig::new(planner, objectives)
+        let mut cfg = OmniPlannerConfig::new(planner, objectives)
             .with_nms(nms)
             .with_iou_alpha(DEFAULT_IOU_FUSION_ALPHA);
-        let cfg = self.value_weight.into_iter().fold(cfg, OmniPlannerConfig::with_value_weight);
-        let cfg =
-            self.policy_prior_fraction.into_iter().fold(cfg, OmniPlannerConfig::with_policy_prior_fraction);
-        let cfg = self.policy_prior_weight.into_iter().fold(cfg, OmniPlannerConfig::with_policy_prior_weight);
-        let cfg = self.fast_future_prior.into_iter().fold(cfg, OmniPlannerConfig::with_fast_future_prior);
-        let cfg = self
-            .fast_future_rl_features
-            .into_iter()
-            .fold(cfg, OmniPlannerConfig::with_fast_future_rl_features);
+        macro_rules! apply_opt { ($($f:ident => $m:ident),*) => { $(if let Some(v) = self.$f { cfg = cfg.$m(v); })* }; }
+        apply_opt!(
+            value_weight => with_value_weight,
+            policy_prior_fraction => with_policy_prior_fraction,
+            policy_prior_weight => with_policy_prior_weight,
+            fast_future_prior => with_fast_future_prior,
+            fast_future_rl_features => with_fast_future_rl_features
+        );
         cfg.validate(action_space, class_names, num_classes).map_err(|e| e.to_string())?;
         Ok((cfg, sample_cfg))
     }

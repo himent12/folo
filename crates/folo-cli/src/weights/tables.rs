@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use crate::cli::WeightsTablesArgs;
 use crate::engine::{engine_error, weights_error};
 use crate::infer::{load_edge_table, load_rank_table};
-use crate::output::{CliError, Out, invalid_config, record_path, usage_err};
+use crate::output::{CliError, Out, record_path};
 use crate::output_file::OutputFile;
 
 const COMMAND: &str = "weights tables";
@@ -59,9 +59,7 @@ pub(crate) fn inspect(path: &Path) -> Result<Value, CliError> {
         "rank_table": meta.rank_table_json().is_some(), "edge_table": meta.edge_table_json().is_some(),
         "coco_fit": file_has_coco_fit(&file),
     });
-    if let Some(sha256) = meta.extra.get(Metadata::START_RECORD) {
-        summary["start_record"] = json!(sha256);
-    }
+    json_set!(summary, if let Some(sha256) = meta.extra.get(Metadata::START_RECORD) => "start_record": sha256);
     Epochs::report(Epochs::of(&file).as_ref(), &mut summary);
     Ok(summary)
 }
@@ -69,31 +67,29 @@ pub(crate) fn inspect(path: &Path) -> Result<Value, CliError> {
 pub(super) fn run(args: WeightsTablesArgs, out: Out) -> Result<(), CliError> {
     let input = super::resolve(&args.input)?;
     let output = &args.output;
-    if output.as_os_str().is_empty() || output.is_dir() {
-        return Err(usage_err("--output must be a file path"));
-    }
+    usage_if!(output.as_os_str().is_empty() || output.is_dir(), "--output must be a file path");
     let file = ModelFile::open(&input).map_err(|e| weights_error(COMMAND, &input, e))?;
     // The new file has every tensor of the old one.
     check_weights(&input, file.as_folo_file(), Reads::All).map_err(|e| engine_error(COMMAND, e))?;
     let meta = file.metadata();
     let rank = load_rank_table(COMMAND, args.rank_table.as_deref(), None, 0.0)?;
     let edge = load_edge_table(COMMAND, args.edge_table.as_deref(), true)?;
-    if rank.as_ref().is_some_and(|t| t.is_iou_aware()) && !meta.config.iou_head.unwrap_or(false) {
-        return Err(invalid_config("27-feature --rank-table requires a FOLO v2 model with an iou_head"));
-    }
-    if edge.is_some() && meta.config.in_channels != 3 {
-        return Err(invalid_config("--edge-table requires a 3-channel RGB model"));
-    }
+    invalid_if!(
+        rank.as_ref().is_some_and(|t| t.is_iou_aware()) && !meta.config.iou_head.unwrap_or(false),
+        "27-feature --rank-table requires a FOLO v2 model with an iou_head"
+    );
+    invalid_if!(
+        edge.is_some() && meta.config.in_channels != 3,
+        "--edge-table requires a 3-channel RGB model"
+    );
     let profile = CheckpointProfile::from_file(&file);
     if args.coco_fit {
         let differs = profile.coco_mismatches();
-        if !differs.is_empty() {
-            return Err(invalid_config(format!(
-                "--coco-fit: the rules fitted on COCO do not fit this model: {}",
-                differs.join("; ")
-            ))
-            .hint("fit tables of its own and attach them with --rank-table and --edge-table"));
-        }
+        invalid_if!(
+            !differs.is_empty(),
+            "--coco-fit: the rules fitted on COCO do not fit this model: {}", differs.join("; ");
+            hint: "fit tables of its own and attach them with --rank-table and --edge-table"
+        );
     }
 
     let eng = |e| engine_error(COMMAND, e);

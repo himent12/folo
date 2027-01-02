@@ -105,40 +105,27 @@ impl RealStore {
     }
 }
 
+crate::util::delegate_methods! {
+    pub(super) fn dataset_content_tag(fp: &crate::index::Fingerprint) -> String => format!("{}:{}:{}", fp.files, fp.bytes, fp.hash);
+    pub(super) fn model_content_tag(path: &Path) -> Option<String> => crate::label::dataset::sha256_file(path).ok();
+}
+
 fn wrapped_archive(e: Error, dir: &Path) -> Error {
     if e.body.code != "unknown_format" {
         return e;
     }
     let Some(below) = crate::index::dataset_below(dir, crate::index::DIAGNOSE_ENTRIES) else { return e };
     let inner = below.strip_prefix(dir).unwrap_or(&below).to_string_lossy().replace('\\', "/");
-    Error::new(
-        StatusCode::BAD_REQUEST,
-        "unknown_format",
-        format!("the archive is not a dataset at its top, but its folder '{inner}' holds one"),
-    )
-    .hint(format!(
-        "pack what '{inner}' holds (data.yaml, images/ + labels/, or annotations/) at the archive's top level and \
-         upload it again"
-    ))
-}
-
-pub(super) fn dataset_content_tag(fp: &crate::index::Fingerprint) -> String {
-    format!("{}:{}:{}", fp.files, fp.bytes, fp.hash)
-}
-
-pub(super) fn model_content_tag(path: &Path) -> Option<String> {
-    crate::label::dataset::sha256_file(path).ok()
+    Error::new(StatusCode::BAD_REQUEST, "unknown_format", format!("the archive is not a dataset at its top, but its folder '{inner}' holds one"))
+            .hint(format!("pack what '{inner}' holds (data.yaml, images/ + labels/, or annotations/) at the archive's top level and upload it again"))
 }
 
 pub(super) fn world_dataset_content_tag(root: &Path) -> Option<String> {
-    let (count, total, hash) = dir_content_digest(root)?;
-    Some(format!("{count}:{total}:{hash:016x}"))
+    dir_content_digest(root).map(|(count, total, hash)| format!("{count}:{total}:{hash:016x}"))
 }
 
 fn move_children(from: &Path, to: &Path) -> Result<()> {
-    let entries =
-        std::fs::read_dir(from).map_err(|e| Error::io(format!("reading {}: {e}", from.display())))?;
-    for e in entries {
+    for e in std::fs::read_dir(from).map_err(|e| Error::io(format!("reading {}: {e}", from.display())))? {
         let e = e.map_err(|e| Error::io(format!("reading {}: {e}", from.display())))?;
         let dest = to.join(e.file_name());
         std::fs::rename(e.path(), &dest).map_err(|err| {

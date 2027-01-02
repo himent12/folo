@@ -30,7 +30,7 @@ use tokio::sync::broadcast;
 
 use crate::error::{Error, Result};
 use crate::index::requested_path;
-use crate::store::{ImageData, SseFrame, Weights, weak_status_resync};
+use crate::store::{ImageData, SseFrame, Weights};
 use crate::util::{
     fnv1a, lock_m, mix64, read_rw, rfc3339, sort_newest, trimmed, unique_id, unix_now, write_rw,
 };
@@ -362,11 +362,10 @@ impl MockWorlds {
 
 impl WorldStore for MockWorlds {
     fn register_dataset(&self, req: RegisterWorldDataset) -> Result<WorldDataset> {
-        if req.format == WorldDatasetFormat::Unknown {
-            return Err(err_unknown_format(
-                "unknown world dataset format (expected `auto`, `packed`, or `frames`)",
-            ));
-        }
+        bail_if!(
+            req.format == WorldDatasetFormat::Unknown,
+            err_unknown_format("unknown world dataset format (expected `auto`, `packed`, or `frames`)",)
+        );
         let path_str = requested_path(&req.path)?;
         let loaded = open_world_checked(Path::new(&path_str), req.format)?;
         let env_name = loaded.manifest.environment.as_deref().unwrap_or("arena");
@@ -494,18 +493,15 @@ impl WorldStore for MockWorlds {
         if let Some(n) = config.device.strip_prefix("gpu:").and_then(|n| n.parse::<u32>().ok()) {
             super::check_mock_gpu_ord(n)?;
         }
-        if config.amp && config.device == "cpu" {
-            return Err(crate::engine::engine_error(folo_vision::train::amp_not_supported(
-                "the run is on the CPU",
-            )));
-        }
+        bail_if!(
+            config.amp && config.device == "cpu",
+            crate::engine::engine_error(folo_vision::train::amp_not_supported("the run is on the CPU",))
+        );
         let ds = self.find_dataset(&config.dataset_id)?;
-        if ds.meta.splits.train == 0 {
-            return Err(err_invalid_dataset(format!(
-                "world dataset '{}' has no training episodes",
-                ds.meta.id
-            )));
-        }
+        bail_if!(
+            ds.meta.splits.train == 0,
+            err_invalid_dataset(format!("world dataset '{}' has no training episodes", ds.meta.id))
+        );
         if config.flip_augment
             && folo_data::world::infer_flip_action_map(&action_space_to_data(&ds.meta.action_space)?)
                 .is_none()
@@ -582,9 +578,7 @@ impl WorldStore for MockWorlds {
         let r = self.find_run(id)?;
         {
             let mut st = lock_m(&r.state);
-            if st.run.status.is_active() {
-                return Err(err_run_active(id));
-            }
+            bail_if!(st.run.status.is_active(), err_run_active(id));
             st.deleted = true;
         }
         write_rw(&self.runs).retain(|x| x.id != id);
@@ -628,19 +622,6 @@ impl WorldStore for MockWorlds {
         Ok(ImageData { content_type: "image/png", bytes, immutable: true })
     }
 
-    fn subscribe_run_sse(&self, id: &str) -> Result<WorldRunSseSubscription> {
-        let r = self.find_run(id)?;
-        let (initial, stream) = {
-            let st = lock_m(&r.state);
-            (SseFrame::world(&WorldEvent::Status(MockRun::status_event(&st.run))), r.sse_tx.subscribe())
-        };
-        let resync = weak_status_resync(&r, |run| {
-            let st = lock_m(&run.state);
-            (!st.deleted).then(|| (MockRun::status_event(&st.run), run.sse_tx.subscribe()))
-        });
-        Ok(WorldRunSseSubscription { initial, stream, resync: Some(resync) })
-    }
-
     crate::util::delegate_methods! {
         fn list_envs(&self) -> Result<Vec<WorldEnvInfo>> => Ok(catalog());
         fn list_datasets(&self) -> Result<Vec<WorldDataset>> => Ok(read_rw(&self.datasets).iter().map(|d| d.meta.clone()).collect());
@@ -659,5 +640,14 @@ impl WorldStore for MockWorlds {
         fn rollout_session(&self, id: &str, req: WorldRolloutRequest) -> Result<WorldRolloutResponse> => self.rollout_session_impl(id, req);
         fn session_frame(&self, id: &str, key: &str) -> Result<ImageData> => self.sessions.with(id, |s| s.h.frames.get(id, key));
         fn delete_session(&self, id: &str) -> Result<()> => self.sessions.delete(id);
+    }
+
+    fn subscribe_run_sse(&self, id: &str) -> Result<WorldRunSseSubscription> {
+        WorldRunSseSubscription::live(
+            &self.find_run(id)?,
+            |s| SseFrame::world(&WorldEvent::Status(s)),
+            MockRun::sse_snap,
+            || err_run_not_found(id),
+        )
     }
 }

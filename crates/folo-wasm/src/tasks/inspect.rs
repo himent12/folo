@@ -19,11 +19,10 @@ struct Header {
 pub(crate) fn header_len(start: &[u8], file_len: usize) -> Result<usize, String> {
     let len = start.first_chunk::<8>().map(|n| u64::from_le_bytes(*n));
     let len = len.ok_or_else(|| format!("not a .folo file: only {} bytes", start.len()))?;
-    if len > MAX_HEADER || len > file_len as u64 - 8 {
-        return Err(format!(
-            "not a .folo file, or cut off: a header of {len} bytes in a file of {file_len} bytes"
-        ));
-    }
+    bail_if!(
+        len > MAX_HEADER || len > file_len as u64 - 8,
+        format!("not a .folo file, or cut off: a header of {len} bytes in a file of {file_len} bytes")
+    );
     Ok(8 + len as usize)
 }
 

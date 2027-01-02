@@ -137,9 +137,7 @@ impl Inner {
         args: JsonObject,
         progress: &mut Progress,
     ) -> Result<Output, Error> {
-        if self.opts.read_only && def.mutating {
-            return Err(read_only(def.name));
-        }
+        bail_if!(self.opts.read_only && def.mutating, read_only(def.name));
         if let Some(e) = unknown_argument(def.name, def.input_schema(), &args) {
             return Err(e);
         }

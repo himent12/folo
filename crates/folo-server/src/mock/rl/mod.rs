@@ -33,9 +33,7 @@ use crate::rl::{
     err_invalid_body, err_policy_in_use, err_policy_not_found, err_run_active, err_run_not_active,
     err_run_not_found, rl_status_to_run_status,
 };
-use crate::store::{
-    ImageData, SseFrame, Store, Weights, WeightsBody, WeightsFormat, weak_status_resync, weights_file_name,
-};
+use crate::store::{ImageData, SseFrame, Store, Weights, WeightsBody, WeightsFormat, weights_file_name};
 use crate::util::{fnv1a, lock_m, read_rw, rfc3339, sort_newest, trimmed, unique_id, unix_now, write_rw};
 
 use sim::{build_mock_generated_spec, mock_agents, simulate_mock_rl_run};
@@ -59,6 +57,11 @@ impl MockRlRunEntry {
     crate::util::delegate_methods! {
         pub(super) fn status_event(r: &RlRun) -> StatusEvent => StatusEvent::new(rl_status_to_run_status(r.status), r.error.clone());
         pub(super) fn broadcast(&self, ev: &RlEvent) => { let _ = self.sse_tx.send(SseFrame::rl(ev)); };
+    }
+
+    pub(super) fn sse_snap(&self) -> Option<(StatusEvent, broadcast::Receiver<SseFrame>)> {
+        let st = lock_m(&self.state);
+        (!st.deleted).then(|| (Self::status_event(&st.run), self.sse_tx.subscribe()))
     }
 
     fn lock_live(&self) -> Result<MutexGuard<'_, MockRlRunState>> {
@@ -215,9 +218,7 @@ impl RlStore for MockRl {
 
     fn register_base_model(&self, req: RegisterRlBaseModel) -> Result<RlBaseModel> {
         let path = req.path.trim();
-        if path.is_empty() {
-            return Err(err_invalid_body("path must not be empty"));
-        }
+        bail_if!(path.is_empty(), err_invalid_body("path must not be empty"));
         let stem = std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("custom-omni");
         let name = trimmed(req.name.as_deref()).unwrap_or(stem).to_string();
         let mut guard = write_rw(&self.base_models);
@@ -323,9 +324,7 @@ impl RlStore for MockRl {
     }
 
     fn delete_env(&self, id: &str) -> Result<()> {
-        if id.starts_with("builtin:") {
-            return Err(err_invalid_body("built-in environments cannot be deleted"));
-        }
+        bail_if!(id.starts_with("builtin:"), err_invalid_body("built-in environments cannot be deleted"));
         let mut guard = write_rw(&self.envs);
         let pos = guard.iter().position(|e| e.id == id).ok_or_else(|| err_env_not_found(id))?;
         guard.remove(pos);
@@ -381,9 +380,7 @@ impl RlStore for MockRl {
     fn stop_run(&self, id: &str) -> Result<RlRun> {
         let e = self.find_run(id)?;
         let st = e.lock_live()?;
-        if st.run.status.is_terminal() {
-            return Err(err_run_not_active(id, st.run.status.as_str()));
-        }
+        bail_if!(st.run.status.is_terminal(), err_run_not_active(id, st.run.status.as_str()));
         e.stop.store(true, Ordering::Release);
         Ok(st.run.clone())
     }
@@ -392,9 +389,7 @@ impl RlStore for MockRl {
         let e = self.find_run(id)?;
         {
             let mut st = e.lock_live()?;
-            if !st.run.status.is_terminal() {
-                return Err(err_run_active(id));
-            }
+            bail_if!(!st.run.status.is_terminal(), err_run_active(id));
             st.deleted = true;
         }
         write_rw(&self.runs).retain(|r| r.id != id);
@@ -412,16 +407,12 @@ impl RlStore for MockRl {
     }
 
     fn subscribe_run_sse(&self, id: &str) -> Result<RlRunSseSubscription> {
-        let e = self.find_run(id)?;
-        let (initial, stream) = {
-            let st = e.lock_live()?;
-            (SseFrame::rl(&RlEvent::Status(MockRlRunEntry::status_event(&st.run))), e.sse_tx.subscribe())
-        };
-        let resync = weak_status_resync(&e, |entry| {
-            let st = lock_m(&entry.state);
-            (!st.deleted).then(|| (MockRlRunEntry::status_event(&st.run), entry.sse_tx.subscribe()))
-        });
-        Ok(RlRunSseSubscription { initial, stream, resync: Some(resync) })
+        RlRunSseSubscription::live(
+            &self.find_run(id)?,
+            |s| SseFrame::rl(&RlEvent::Status(s)),
+            MockRlRunEntry::sse_snap,
+            || err_run_not_found(id),
+        )
     }
 
     fn list_policies(&self) -> Result<Vec<RlPolicy>> {
@@ -450,9 +441,7 @@ impl RlStore for MockRl {
             let st = lock_m(&r.state);
             !st.deleted && !st.run.status.is_terminal() && st.run.base_model_id == base_id
         });
-        if active {
-            return Err(err_policy_in_use(id));
-        }
+        bail_if!(active, err_policy_in_use(id));
         guard.remove(pos);
         Ok(())
     }

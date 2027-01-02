@@ -146,9 +146,7 @@ async fn add_label_images(State(st): St, ApiPath(id): Path1, req: Request) -> Re
                 uploads.push(crate::label::Upload { name, bytes, boxes: None, provenance: None });
             }
             Some("meta") => {
-                if meta_bytes.is_some() {
-                    return Err(invalid_body("send at most one `meta` field"));
-                }
+                bail_if!(meta_bytes.is_some(), invalid_body("send at most one `meta` field"));
                 let mut buf = Vec::new();
                 while let Some(chunk) = field.chunk().await.map_err(|e| Error::multipart("meta", e))? {
                     if buf.len().saturating_add(chunk.len()) > MAX_META_BYTES {
@@ -161,9 +159,7 @@ async fn add_label_images(State(st): St, ApiPath(id): Path1, req: Request) -> Re
             _ => {}
         }
     }
-    if uploads.is_empty() {
-        return Err(field_err("image", "missing (send one `image` file part per image)"));
-    }
+    bail_if!(uploads.is_empty(), field_err("image", "missing (send one `image` file part per image)"));
     if let Some(raw_meta) = meta_bytes {
         let entries = tokio::task::spawn_blocking(move || parse_bounded_meta(&raw_meta))
             .await
@@ -183,30 +179,6 @@ fn parse_bounded_meta(bytes: &[u8]) -> Result<Vec<UploadImageMeta>> {
     type DeRes<T, E> = std::result::Result<T, E>;
     type Fmt<'a> = std::fmt::Formatter<'a>;
 
-    struct BoundedBoxes<'a>(&'a mut usize);
-    impl<'de> Visitor<'de> for BoundedBoxes<'_> {
-        type Value = Vec<folo_api::BBox>;
-        fn expecting(&self, f: &mut Fmt<'_>) -> std::fmt::Result {
-            write!(f, "a JSON array of at most {MAX_BOXES} boxes")
-        }
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> DeRes<Self::Value, A::Error> {
-            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(MAX_BOXES.min(*self.0)));
-            while let Some(b) = seq.next_element::<folo_api::BBox>()? {
-                if out.len() >= MAX_BOXES {
-                    return Err(A::Error::custom(format!("an image takes at most {MAX_BOXES} boxes")));
-                }
-                if *self.0 == 0 {
-                    return Err(A::Error::custom(format!(
-                        "meta holds at most {MAX_META_TOTAL_BOXES} boxes in one upload"
-                    )));
-                }
-                *self.0 -= 1;
-                out.push(b);
-            }
-            Ok(out)
-        }
-    }
-
     struct OptBoxes<'a>(&'a mut usize);
     impl<'de> DeserializeSeed<'de> for OptBoxes<'_> {
         type Value = Option<Vec<folo_api::BBox>>;
@@ -217,7 +189,7 @@ fn parse_bounded_meta(bytes: &[u8]) -> Result<Vec<UploadImageMeta>> {
     impl<'de> Visitor<'de> for OptBoxes<'_> {
         type Value = Option<Vec<folo_api::BBox>>;
         fn expecting(&self, f: &mut Fmt<'_>) -> std::fmt::Result {
-            f.write_str("null or a JSON array of boxes")
+            write!(f, "null or a JSON array of at most {MAX_BOXES} boxes")
         }
         fn visit_none<E: DeError>(self) -> DeRes<Self::Value, E> {
             Ok(None)
@@ -226,10 +198,25 @@ fn parse_bounded_meta(bytes: &[u8]) -> Result<Vec<UploadImageMeta>> {
             Ok(None)
         }
         fn visit_some<D: Deserializer<'de>>(self, de: D) -> DeRes<Self::Value, D::Error> {
-            de.deserialize_seq(BoundedBoxes(self.0)).map(Some)
+            de.deserialize_seq(self)
         }
-        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> DeRes<Self::Value, A::Error> {
-            BoundedBoxes(self.0).visit_seq(seq).map(Some)
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> DeRes<Self::Value, A::Error> {
+            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(MAX_BOXES.min(*self.0)));
+            while let Some(b) = seq.next_element::<folo_api::BBox>()? {
+                bail_if!(
+                    out.len() >= MAX_BOXES,
+                    A::Error::custom(format!("an image takes at most {MAX_BOXES} boxes"))
+                );
+                bail_if!(
+                    *self.0 == 0,
+                    A::Error::custom(format!(
+                        "meta holds at most {MAX_META_TOTAL_BOXES} boxes in one upload"
+                    ))
+                );
+                *self.0 -= 1;
+                out.push(b);
+            }
+            Ok(Some(out))
         }
     }
 
@@ -257,9 +244,7 @@ fn parse_bounded_meta(bytes: &[u8]) -> Result<Vec<UploadImageMeta>> {
                     "provenance" => provenance = Some(map.next_value()?),
                     "boxes" if boxes.is_some() => return Err(A::Error::duplicate_field("boxes")),
                     "boxes" => boxes = Some(map.next_value_seed(OptBoxes(self.0))?),
-                    _ => {
-                        let _ = map.next_value::<IgnoredAny>()?;
-                    }
+                    _ => drop(map.next_value::<IgnoredAny>()?),
                 }
             }
             Ok(UploadImageMeta {
@@ -321,12 +306,11 @@ fn attach_upload_meta(uploads: &mut [crate::label::Upload], entries: Vec<UploadI
     let mut by_name = std::collections::HashMap::with_capacity(entries.len());
     for m in entries {
         let key = m.file.clone().unwrap_or_default();
-        if key.trim().is_empty() {
-            return Err(invalid_body("meta entry `file` must not be empty"));
-        }
-        if by_name.insert(key.clone(), m).is_some() {
-            return Err(invalid_body(format!("duplicate meta entry for file '{key}'")));
-        }
+        bail_if!(key.trim().is_empty(), invalid_body("meta entry `file` must not be empty"));
+        bail_if!(
+            by_name.insert(key.clone(), m).is_some(),
+            invalid_body(format!("duplicate meta entry for file '{key}'"))
+        );
     }
     let mut matched_upload = vec![false; uploads.len()];
     let mut matched_keys = std::collections::HashSet::with_capacity(by_name.len());
@@ -346,9 +330,7 @@ fn attach_upload_meta(uploads: &mut [crate::label::Upload], entries: Vec<UploadI
             }
             let key = key_of(&u.name).to_string();
             if by_name.contains_key(&key) && !matched_keys.contains(&key) {
-                if dups.contains(&key) {
-                    return Err(invalid_body(dup_err(&key)));
-                }
+                bail_if!(dups.contains(&key), invalid_body(dup_err(&key)));
                 matched_keys.insert(key.clone());
                 matched_upload[idx] = true;
                 if let Some(m) = by_name.get(&key) {
@@ -609,9 +591,7 @@ struct StopEntryParams {
 }
 
 fn stop_entry(s: &dyn Store, id: &str, entry_id: &str, p: StopEntryParams) -> Result<BenchEntry> {
-    if p.delete && !p.only_if_open {
-        return Err(bad_query("delete=true requires only_if_open=true"));
-    }
+    bail_if!(p.delete && !p.only_if_open, bad_query("delete=true requires only_if_open=true"));
     match (p.only_if_open, p.delete) {
         (true, true) => s.benches()?.discard_open_entry(id, entry_id),
         (true, false) => s.benches()?.stop_open_entry(id, entry_id),
@@ -684,7 +664,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn label_sse_lag_resyncs_to_live_tail_without_stale_buffered_frames() {
+    async fn label_and_bench_sse_lag_resync_without_stale_buffered_frames() {
         let job = |n, l| SseFrame::label(&LabelEvent::Job(Box::new(sample_job(n, l))));
         let log = |m: &str| {
             SseFrame::label(&LabelEvent::Log(LogLine {
@@ -693,7 +673,7 @@ mod tests {
                 message: m.into(),
             }))
         };
-        let frames = verify_sse_lag_resync(
+        let lf = verify_sse_lag_resync(
             2,
             job("before", 0),
             vec![job("mid-1", 1), job("mid-2", 1), log("stale-1"), job("stale-job", 1)],
@@ -705,11 +685,30 @@ mod tests {
             },
         )
         .await;
-        assert_eq!(frames.iter().map(|f| f.event).collect::<Vec<_>>(), ["job", "reload", "job", "log"]);
-        let resync: LabelJob = serde_json::from_str(&frames[2].data).unwrap();
+        assert_eq!(lf.iter().map(|f| f.event).collect::<Vec<_>>(), ["job", "reload", "job", "log"]);
+        let lresync: LabelJob = serde_json::from_str(&lf[2].data).unwrap();
         assert_eq!(
-            (resync.name.as_str(), resync.counts.labeled, frames[3].data.contains("fresh")),
+            (lresync.name.as_str(), lresync.counts.labeled, lf[3].data.contains("fresh")),
             ("after", 2, true)
+        );
+
+        let bench = |n, e| SseFrame::bench(&BenchEvent::Bench(Box::new(sample_bench(n, e))));
+        let rem = |id: &str| SseFrame::bench(&BenchEvent::Removed(BenchRemoved { id: id.into() }));
+        let bf = verify_sse_lag_resync(
+            2,
+            bench("before", 0),
+            vec![bench("mid", 1), rem("be_1"), rem("be_2"), bench("stale", 2)],
+            rem("be_fresh"),
+            |initial, rx, sub| {
+                snapshot_sse_frames(initial, rx, None, move || Some((bench("after", 3), sub.as_ref()?()?)))
+            },
+        )
+        .await;
+        assert_eq!(bf.iter().map(|f| f.event).collect::<Vec<_>>(), ["bench", "bench", "removed"]);
+        let bresync: Bench = serde_json::from_str(&bf[1].data).unwrap();
+        assert_eq!(
+            (bresync.name.as_str(), bresync.entries, bf[2].data.contains("be_fresh")),
+            ("after", 3, true)
         );
     }
 
@@ -779,28 +778,6 @@ mod tests {
             assert_eq!(rt.block_on(call).unwrap().unwrap().status(), status, "{path}");
         }
         store.shutdown();
-    }
-
-    #[tokio::test]
-    async fn bench_sse_lag_resyncs_to_live_tail_without_stale_buffered_frames() {
-        let bench = |n, e| SseFrame::bench(&BenchEvent::Bench(Box::new(sample_bench(n, e))));
-        let rem = |id: &str| SseFrame::bench(&BenchEvent::Removed(BenchRemoved { id: id.into() }));
-        let frames = verify_sse_lag_resync(
-            2,
-            bench("before", 0),
-            vec![bench("mid", 1), rem("be_1"), rem("be_2"), bench("stale", 2)],
-            rem("be_fresh"),
-            |initial, rx, sub| {
-                snapshot_sse_frames(initial, rx, None, move || Some((bench("after", 3), sub.as_ref()?()?)))
-            },
-        )
-        .await;
-        assert_eq!(frames.iter().map(|f| f.event).collect::<Vec<_>>(), ["bench", "bench", "removed"]);
-        let resync: Bench = serde_json::from_str(&frames[1].data).unwrap();
-        assert_eq!(
-            (resync.name.as_str(), resync.entries, frames[2].data.contains("be_fresh")),
-            ("after", 3, true)
-        );
     }
 
     #[tokio::test]

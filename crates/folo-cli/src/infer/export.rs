@@ -240,9 +240,7 @@ pub fn export(mut args: ExportArgs, out: Out) -> Result<(), CliError> {
     let file = ModelFile::open(&args.model).map_err(|e| weights_error("export", &args.model, e))?;
     check_weights(&args.model, file.as_folo_file(), Reads::Averaged).map_err(eng)?;
     let meta = file.metadata();
-    if args.format == ExportFormatArg::Weights && meta.fused {
-        return Err(fused_source_error(&args.model));
-    }
+    bail_if!(args.format == ExportFormatArg::Weights && meta.fused, fused_source_error(&args.model));
     let imgsz = args.imgsz.unwrap_or(meta.imgsz);
     if onnx {
         check_infer_imgsz_usage(imgsz, "--imgsz")?;

@@ -17,6 +17,22 @@ fn is_plain(provider: Option<&CloudProvider>, key: &str) -> bool {
     provider.and_then(|p| p.fields.iter().find(|f| f.key == key)).is_some_and(|f| !f.secret)
 }
 
+/// Hint for a secret (`••••` + last 4 chars when >= 8 chars, else `••••`).
+pub(crate) fn redact(value: &str) -> String {
+    let n = value.chars().count();
+    if n < 8 {
+        "••••".into()
+    } else {
+        format!("••••{}", value.chars().skip(n - 4).collect::<String>())
+    }
+}
+
+/// `404 connection_not_found`.
+pub(crate) fn not_found(id: &str) -> Error {
+    Error::not_found("connection", id)
+        .hint("GET /api/cloud/connections (`folo cloud connections`, MCP cloud_connections) lists them")
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Stored {
     pub id: String,
@@ -44,17 +60,12 @@ impl std::fmt::Debug for Stored {
 }
 
 impl Stored {
-    pub fn values(&self) -> Values {
-        Values::from(self.values.clone())
+    crate::util::delegate_methods! {
+        pub fn values(&self) -> Values => Values::from(self.values.clone());
     }
 
     /// API view with secret (and unknown-field) values redacted.
     pub fn api(&self, provider: Option<&CloudProvider>) -> CloudConnection {
-        let values = self
-            .values
-            .iter()
-            .map(|(k, v)| (k.clone(), if is_plain(provider, k) { v.clone() } else { redact(v) }))
-            .collect();
         CloudConnection {
             id: self.id.clone(),
             provider: self.provider.clone(),
@@ -66,7 +77,11 @@ impl Stored {
             error: self.error.clone(),
             note: self.note.clone(),
             checked: self.checked.clone(),
-            values,
+            values: self
+                .values
+                .iter()
+                .map(|(k, v)| (k.clone(), if is_plain(provider, k) { v.clone() } else { redact(v) }))
+                .collect(),
         }
     }
 
@@ -83,20 +98,10 @@ impl Stored {
         match result {
             Ok(a) => {
                 (self.status, self.account, self.balance_usd, self.note, self.error) =
-                    (CloudConnectionStatus::Ok, a.label.map(scrub), a.balance_usd, a.note.map(scrub), None);
+                    (CloudConnectionStatus::Ok, a.label.map(scrub), a.balance_usd, a.note.map(scrub), None)
             }
             Err(e) => (self.status, self.error) = (CloudConnectionStatus::Error, Some(scrub(e.message))),
         }
-    }
-}
-
-/// Hint for a secret (`••••` + last 4 chars when >= 8 chars, else `••••`).
-pub(crate) fn redact(value: &str) -> String {
-    let n = value.chars().count();
-    if n < 8 {
-        "••••".into()
-    } else {
-        format!("••••{}", value.chars().skip(n - 4).collect::<String>())
     }
 }
 
@@ -109,12 +114,6 @@ struct ConnectionsFile {
 pub(crate) struct Connections {
     path: PathBuf,
     lock: PathBuf,
-}
-
-/// `404 connection_not_found`.
-pub(crate) fn not_found(id: &str) -> Error {
-    Error::not_found("connection", id)
-        .hint("GET /api/cloud/connections (`folo cloud connections`, MCP cloud_connections) lists them")
 }
 
 impl Connections {
@@ -198,9 +197,7 @@ impl Connections {
         self.modify(|file| {
             let before = file.connections.len();
             file.connections.retain(|c| c.id != id);
-            if file.connections.len() == before {
-                return Err(not_found(id));
-            }
+            bail_if!(file.connections.len() == before, not_found(id));
             in_use()
         })
     }

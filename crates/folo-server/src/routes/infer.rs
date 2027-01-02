@@ -95,11 +95,10 @@ macro_rules! spec_from {
 
 fn val(s: &dyn Store, body: ValBody) -> Result<ValResponse> {
     let enabled = body.diagnostics || body.worst.is_some();
-    if !enabled && (body.diag_conf.is_some() || body.diag_tp_iou.is_some() || body.diag_bg_iou.is_some()) {
-        return Err(invalid_body(
-            "diag_conf, diag_tp_iou and diag_bg_iou require diagnostics: true or worst",
-        ));
-    }
+    bail_if!(
+        !enabled && (body.diag_conf.is_some() || body.diag_tp_iou.is_some() || body.diag_bg_iou.is_some()),
+        invalid_body("diag_conf, diag_tp_iou and diag_bg_iou require diagnostics: true or worst",)
+    );
     let diag = enabled.then(|| ValDiagConfig {
         worst: body.worst.unwrap_or(DEFAULT_VAL_DIAG_WORST),
         conf: body.diag_conf.unwrap_or(DEFAULT_VAL_DIAG_CONF),
@@ -268,15 +267,14 @@ fn resolve_predict_source(
 }
 
 fn parse_json_predict(body: PredictJsonBody) -> Result<(PredictInput, InferenceSpec)> {
-    if body.model_id.trim().is_empty() {
-        return Err(field_err("model_id", "missing or empty"));
-    }
-    if body.dataset_id.trim().is_empty() || body.image_id.trim().is_empty() {
-        return Err(field_err(
+    bail_if!(body.model_id.trim().is_empty(), field_err("model_id", "missing or empty"));
+    bail_if!(
+        body.dataset_id.trim().is_empty() || body.image_id.trim().is_empty(),
+        field_err(
             "dataset_id",
             "dataset_id and image_id must both be non-empty when predicting on a dataset image",
-        ));
-    }
+        )
+    );
     let max_det = body.max_det.unwrap_or_else(folo_api::default_max_det);
     let tile = parse_tile_value(body.tile, max_det)?;
     let spec = spec_from!(body);
@@ -304,15 +302,9 @@ fn parse_json_predict(body: PredictJsonBody) -> Result<(PredictInput, InferenceS
 }
 
 fn check_thresholds(p: &PredictInput) -> Result<()> {
-    if !(0.0..=1.0).contains(&p.conf) {
-        return Err(field_err("conf", "must be in 0..=1"));
-    }
-    if !(0.0..=1.0).contains(&p.iou) {
-        return Err(field_err("iou", "must be in 0..=1"));
-    }
-    if p.max_det == 0 {
-        return Err(field_err("max_det", "must be at least 1"));
-    }
+    bail_if!(!(0.0..=1.0).contains(&p.conf), field_err("conf", "must be in 0..=1"));
+    bail_if!(!(0.0..=1.0).contains(&p.iou), field_err("iou", "must be in 0..=1"));
+    bail_if!(p.max_det == 0, field_err("max_det", "must be at least 1"));
     if let Some(map) = &p.per_class_conf {
         check_per_class_conf(map, None)?;
     }

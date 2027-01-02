@@ -34,6 +34,13 @@ pub(crate) fn init_tracing() {
         .try_init();
 }
 
+pub(crate) fn build_runtime() -> Result<tokio::runtime::Runtime, CliError> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| CliError::new(ExitCode::Runtime, "runtime", format!("could not start tokio: {e}")))
+}
+
 pub(crate) fn serve(args: ServeArgs, out: Out) -> Result<(), CliError> {
     init_tracing();
     let precision: folo_vision::Precision = args
@@ -66,10 +73,7 @@ pub(crate) fn serve(args: ServeArgs, out: Out) -> Result<(), CliError> {
             Err(e) => return Err(data_dir_lock_failed(&data_dir, e)),
         }
     };
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| CliError::new(ExitCode::Runtime, "runtime", format!("could not start tokio: {e}")))?;
+    let runtime = build_runtime()?;
     runtime.block_on(async move {
         let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((args.host.as_str(), args.port))
             .await
@@ -130,28 +134,26 @@ pub(crate) fn serve(args: ServeArgs, out: Out) -> Result<(), CliError> {
                 allow_hosts: args.allow_host.clone(),
             },
         );
-        out.human(listen.banner_line(args.mock));
-        out.human(format!("  API:    {}/api/health", listen.url));
-        match &web_dir {
-            None => out.human(format!("  Studio: {}/  (embedded)", listen.url)),
-            Some(dir) if web_ready => {
-                out.human(format!("  Studio: {}/  (from {})", listen.url, folo_api::json::path(dir)))
-            }
-            Some(dir) => out.human(format!(
+        let studio = match &web_dir {
+            None => format!("  Studio: {}/  (embedded)", listen.url),
+            Some(dir) if web_ready => format!("  Studio: {}/  (from {})", listen.url, folo_api::json::path(dir)),
+            Some(dir) => format!(
                 "  Studio: not built ({} has no index.html); build apps/studio/ or use the Vite dev server on :5173",
                 folo_api::json::path(dir)
-            )),
-        }
+            ),
+        };
+        let mut lines = vec![listen.banner_line(args.mock), format!("  API:    {}/api/health", listen.url), studio];
         if !args.mock {
-            out.human(format!("  Data:   {}", folo_api::json::path(&data_dir)));
+            lines.push(format!("  Data:   {}", folo_api::json::path(&data_dir)));
         }
         if tls_enabled {
-            out.human("  TLS:    enabled");
+            lines.push("  TLS:    enabled".into());
         }
         if token_set {
-            out.human("  Token:  required on /api (Authorization: Bearer)");
+            lines.push("  Token:  required on /api (Authorization: Bearer)".into());
         }
-        out.human("Press Ctrl+C to stop.");
+        lines.push("Press Ctrl+C to stop.".into());
+        out.human_lines(lines);
         out.record(&listen.listening_record(args.mock, web_dir.as_deref(), web_ready, &data_dir, token_set));
         let served = match tls {
             Some(tls) => server.serve_tls(listener, tls, folo_server::shutdown_signal()).await,
@@ -169,20 +171,17 @@ fn load_tls(args: &ServeArgs) -> Result<Option<folo_server::TlsConfig>, CliError
         ("--tls-cert", "FOLO_TLS_CERT", "PEM certificate chain", &args.tls_cert),
         ("--tls-key", "FOLO_TLS_KEY", "PEM private key", &args.tls_key),
     ] {
-        if path.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
-            return Err(CliError::new(ExitCode::Usage, "usage", format!("{flag} must not be empty"))
-                .hint(format!("pass the path to a {desc} file to {flag} (or {env})")));
-        }
+        usage_if!(
+            path.as_ref().is_some_and(|p| p.as_os_str().is_empty()),
+            format!("{flag} must not be empty");
+            hint: format!("pass the path to a {desc} file to {flag} (or {env})")
+        );
     }
     let pair_hint = "pass both --tls-cert and --tls-key (or FOLO_TLS_CERT and FOLO_TLS_KEY)";
     match (&args.tls_cert, &args.tls_key) {
         (None, None) => Ok(None),
-        (Some(_), None) => {
-            Err(CliError::new(ExitCode::Usage, "usage", "--tls-cert requires --tls-key").hint(pair_hint))
-        }
-        (None, Some(_)) => {
-            Err(CliError::new(ExitCode::Usage, "usage", "--tls-key requires --tls-cert").hint(pair_hint))
-        }
+        (Some(_), None) => Err(crate::output::usage_err("--tls-cert requires --tls-key").hint(pair_hint)),
+        (None, Some(_)) => Err(crate::output::usage_err("--tls-key requires --tls-cert").hint(pair_hint)),
         (Some(cert), Some(key)) => folo_server::TlsConfig::from_pem_files(cert, key).map(Some).map_err(|e| {
             let (exit, code) = if e.is_not_found() {
                 (ExitCode::NotFound, "path_not_found")

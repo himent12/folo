@@ -10,15 +10,12 @@ use super::config::{apply_sets, config_of};
 use super::resume::{check_resume_flags, names_teacher, resume_distill, same};
 use crate::cli::{Cli, Command, TrainArgs};
 use crate::output::{ExitCode, Out};
+use crate::test_util::{strs, wr};
 
 mod repeat;
 
 fn apply(cfg: TrainConfig, s: &[&str]) -> Result<TrainConfig, crate::output::CliError> {
-    apply_sets(cfg, &s.iter().map(|s| (*s).to_string()).collect::<Vec<_>>())
-}
-
-fn wr(p: impl AsRef<std::path::Path>, data: impl AsRef<[u8]>) {
-    std::fs::write(p, data).unwrap()
+    apply_sets(cfg, &strs(s))
 }
 
 pub(super) fn parse_train(argv: &[&str]) -> TrainArgs {
@@ -741,7 +738,7 @@ fn folo2_cli_recipe_defaults_and_set_overrides() {
     let synth = folo_data::synthetic::SyntheticConfig {
         images: 6,
         imgsz: 64,
-        classes: vec!["circle".into(), "square".into()],
+        classes: strs(&["circle", "square"]),
         seed: 7,
         val_fraction: 2.0 / 6.0,
         ..Default::default()
@@ -754,7 +751,7 @@ fn folo2_cli_recipe_defaults_and_set_overrides() {
         let data = folo_vision::TrainData {
             train: train_ds.clone(),
             val: val_ds.clone(),
-            classes: vec!["circle".into(), "square".into()],
+            classes: strs(&["circle", "square"]),
         };
         let trainer = folo_vision::Trainer::new(cfg, data, folo_vision::TrainOptions::default()).unwrap();
         assert_eq!(trainer.optimizer().kind, folo_nn::optim::OptimKind::AdamW);
@@ -796,13 +793,11 @@ fn check_run_name_blocks_traversal_and_blank_names() {
         );
     }
     for bad in ["", "   ", ".", "..", "../escape", "sub/run", "a\nb", "a\0b"] {
-        let err = super::check_run_name(bad).unwrap_err();
-        assert_eq!((err.exit, err.code.as_str()), (ExitCode::Usage, "invalid_config"), "{bad:?}");
+        assert_bad_cfg(super::check_run_name(bad).unwrap_err(), "");
     }
     #[cfg(windows)]
     for bad in [r"sub\run", "a:stream", "baseline:aug2", "baseline ", "bad<name>", "trailing.", "NUL"] {
-        let err = super::check_run_name(bad).unwrap_err();
-        assert_eq!((err.exit, err.code.as_str()), (ExitCode::Usage, "invalid_config"), "{bad:?}");
+        assert_bad_cfg(super::check_run_name(bad).unwrap_err(), "");
     }
 }
 
@@ -901,7 +896,7 @@ fn max_hours_dataset_views_rect_and_class_weights() {
     let view_cfg = cfg_flags("--classes person,2 --classes car --single-cls --fraction 0.1").unwrap();
     assert_eq!(
         (view_cfg.classes.clone(), view_cfg.single_cls, view_cfg.fraction),
-        (Some(["person", "2", "car"].map(String::from).to_vec()), true, 0.1)
+        (Some(strs(&["person", "2", "car"])), true, 0.1)
     );
     let set = apply(TrainConfig::default(), &["classes=[\"a\"]", "single_cls=true", "fraction=0.5"]).unwrap();
     assert_eq!((set.classes, set.single_cls, set.fraction), (Some(vec!["a".into()]), true, 0.5));

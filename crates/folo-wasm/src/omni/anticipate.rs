@@ -86,9 +86,7 @@ impl OmniRuntime {
                 let gs = inner.gpu_temporal.as_ref().ok_or(NEED_RESET)?;
                 (gs.context.clone(), gs.action_history.clone(), gs.memory.clone(), gs.seed, gs.philox_counter)
             } else {
-                if !inner.temporal_initialized {
-                    return Err(NEED_RESET.into());
-                }
+                bail_if!(!inner.temporal_initialized, NEED_RESET.into());
                 let st = inner.engine.temporal_rollout_state();
                 (st.context.clone(), st.action_history.clone(), st.memory.clone(), st.seed, st.philox_counter)
             };

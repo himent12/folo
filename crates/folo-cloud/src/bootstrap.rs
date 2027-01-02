@@ -43,18 +43,12 @@ pub fn check_base_url(url: &str) -> Result<()> {
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))
         .ok_or_else(|| invalid("must start with https:// or http://"))?;
-    if rest.contains(['?', '#']) {
-        return Err(invalid("must not have a query or a fragment"));
-    }
+    bail_if!(rest.contains(['?', '#']), invalid("must not have a query or a fragment"));
     let authority = rest.split('/').next().unwrap_or_default();
-    if authority.contains('@') {
-        return Err(invalid("must not contain a user name or password"));
-    }
+    bail_if!(authority.contains('@'), invalid("must not contain a user name or password"));
     let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
         let (h, tail) = after_open.split_once(']').ok_or_else(|| invalid("has an invalid IPv6 host"))?;
-        if h.parse::<std::net::Ipv6Addr>().is_err() {
-            return Err(invalid("has an invalid IPv6 host"));
-        }
+        bail_if!(h.parse::<std::net::Ipv6Addr>().is_err(), invalid("has an invalid IPv6 host"));
         let port = match tail {
             "" => None,
             s => Some(s.strip_prefix(':').ok_or_else(|| invalid("has an invalid host or port"))?),
@@ -63,9 +57,7 @@ pub fn check_base_url(url: &str) -> Result<()> {
     } else {
         authority.split_once(':').map_or((authority, None), |(h, p)| (h, Some(p)))
     };
-    if host.is_empty() || host.contains(['[', ']']) {
-        return Err(invalid("has no host"));
-    }
+    bail_if!(host.is_empty() || host.contains(['[', ']']), invalid("has no host"));
     if let Some(p) = port
         && !(!p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|n| n > 0))
     {

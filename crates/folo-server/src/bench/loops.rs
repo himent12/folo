@@ -104,9 +104,7 @@ pub fn check(store: &dyn Store, slot: &Slot, req: StartBenchLoop) -> Result<Chec
     if let Some(a) = s.arch.as_deref().filter(|a| folo_api::Arch::parse(a).is_none()) {
         return Err(invalid(format!("student.arch '{a}' is not an architecture (folo-n, folo-s, ...)")));
     }
-    if s.epochs == Some(0) {
-        return Err(invalid("student.epochs must be at least 1"));
-    }
+    bail_if!(s.epochs == Some(0), invalid("student.epochs must be at least 1"));
     if let Some(i) = s.imgsz.filter(|i| !i.is_multiple_of(32) || !(32..=4096).contains(i)) {
         return Err(invalid(format!("student.imgsz must be a multiple of 32 in 32..=4096, got {i}")));
     }

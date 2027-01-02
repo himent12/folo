@@ -735,9 +735,7 @@ impl ServerHandler for FoloMcp {
                 None,
             )
         })?;
-        if self.inner.fingerprint(&parsed).await.is_none() {
-            return Err(not_found(&uri));
-        }
+        bail_if!(self.inner.fingerprint(&parsed).await.is_none(), not_found(&uri));
         let peer = context.peer.clone();
         let task =
             tokio::spawn(self.inner.clone().watch(vec![parsed], move |uri| {

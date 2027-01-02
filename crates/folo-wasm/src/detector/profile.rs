@@ -38,18 +38,15 @@ impl Detector {
             return Err("unknown overridePreset (expected fast, balanced, or accurate)".into());
         }
         let task = opts.task.unwrap_or(InferenceTask::Predict);
-        if task == InferenceTask::Unknown {
-            return Err("unknown task (expected predict or val)".into());
-        }
-        if opts.warmup.is_some_and(|w| w > MAX_PROFILE_WARMUP) {
-            return Err(format!("warmup must be <= {MAX_PROFILE_WARMUP}, got {}", opts.warmup.unwrap()));
-        }
-        if opts.repeats.is_some_and(|r| r == 0 || r > MAX_PROFILE_REPEATS) {
-            return Err(format!(
-                "repeats must be in 1..={MAX_PROFILE_REPEATS}, got {}",
-                opts.repeats.unwrap()
-            ));
-        }
+        bail_if!(task == InferenceTask::Unknown, "unknown task (expected predict or val)".into());
+        bail_if!(
+            opts.warmup.is_some_and(|w| w > MAX_PROFILE_WARMUP),
+            format!("warmup must be <= {MAX_PROFILE_WARMUP}, got {}", opts.warmup.unwrap())
+        );
+        bail_if!(
+            opts.repeats.is_some_and(|r| r == 0 || r > MAX_PROFILE_REPEATS),
+            format!("repeats must be in 1..={MAX_PROFILE_REPEATS}, got {}", opts.repeats.unwrap())
+        );
 
         let (synthetic_buf, rgba_w_h_src) = match probe {
             Some((bytes, w, h)) => {

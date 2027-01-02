@@ -153,13 +153,12 @@ pub(crate) fn validate_imgsz(imgsz: u32) -> Result<(), String> {
 
 pub(crate) fn validate_detect_params(conf: f32, iou: f32, max_det: usize) -> Result<(), String> {
     for (name, v) in [("conf", conf), ("iou", iou)] {
-        if !v.is_finite() || !(0.0..=1.0).contains(&v) {
-            return Err(format!("{name} must be finite and in 0..=1, got {v}"));
-        }
+        bail_if!(
+            !v.is_finite() || !(0.0..=1.0).contains(&v),
+            format!("{name} must be finite and in 0..=1, got {v}")
+        );
     }
-    if max_det == 0 {
-        return Err("max_det must be at least 1".into());
-    }
+    bail_if!(max_det == 0, "max_det must be at least 1".into());
     Ok(())
 }
 
@@ -540,21 +539,16 @@ pub(crate) fn network_input(
 
 /// Validates RGBA image dimensions and byte length, returning the pixel count `width * height`.
 pub(crate) fn validate_rgba(rgba: &[u8], width: u32, height: u32) -> Result<usize, String> {
-    if width == 0 || height == 0 {
-        return Err(format!("image is empty ({width}x{height})"));
-    }
+    bail_if!(width == 0 || height == 0, format!("image is empty ({width}x{height})"));
     // Checked: `usize` is 32 bits on wasm32, where 65536 x 65536 x 4 would wrap to 0; also cap at `isize::MAX`.
     let n = (width as usize)
         .checked_mul(height as usize)
         .filter(|n| n.checked_mul(4).is_some_and(|b| b <= isize::MAX as usize))
         .ok_or_else(|| format!("image is too large ({width}x{height})"))?;
-    if rgba.len() != n * 4 {
-        return Err(format!(
-            "expected {} RGBA bytes for a {width}x{height} image, got {}",
-            n * 4,
-            rgba.len()
-        ));
-    }
+    bail_if!(
+        rgba.len() != n * 4,
+        format!("expected {} RGBA bytes for a {width}x{height} image, got {}", n * 4, rgba.len())
+    );
     Ok(n)
 }
 

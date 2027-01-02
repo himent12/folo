@@ -125,9 +125,7 @@ impl OutputFile {
         ext: &'static str,
     ) -> Result<OutputFile, CliError> {
         if let Some(o) = &output {
-            if crate::serve_lock::same_dir(o, model) {
-                return Err(CliError::new(ExitCode::Usage, "usage", "--output must differ from --model"));
-            }
+            usage_if!(crate::serve_lock::same_dir(o, model), "--output must differ from --model");
             check_target(command, o, true)?;
         }
         Self::create(command, output, true, model.to_path_buf(), suffix, ext)
@@ -135,9 +133,7 @@ impl OutputFile {
 
     /// Stages an explicit output file for a command without `--model` (e.g. `folo bench compare --out`).
     pub(crate) fn new_explicit(command: &'static str, output: PathBuf) -> Result<OutputFile, CliError> {
-        if output.as_os_str().is_empty() {
-            return Err(CliError::new(ExitCode::Usage, "usage", "--out path must not be empty"));
-        }
+        usage_if!(output.as_os_str().is_empty(), "--out path must not be empty");
         check_target(command, &output, false)?;
         Self::create(command, Some(output), false, PathBuf::new(), "", "")
     }
@@ -159,16 +155,13 @@ impl OutputFile {
             )
             .hint("pass --overwrite to replace the output or choose another path")
         };
-        if !overwrite && std::fs::symlink_metadata(path).is_ok() {
-            return Err(exists());
-        }
+        bail_if!(!overwrite && std::fs::symlink_metadata(path).is_ok(), exists());
         ensure_parent(path).map_err(|e| io_error(path, e))?;
         let check_inputs = || {
-            if protected.iter().flatten().any(|input| crate::serve_lock::same_dir(path, input)) {
-                return Err(crate::output::usage_err(
-                    "--output must differ from the input weights and table paths",
-                ));
-            }
+            usage_if!(
+                protected.iter().flatten().any(|input| crate::serve_lock::same_dir(path, input)),
+                "--output must differ from the input weights and table paths"
+            );
             Ok(())
         };
         check_inputs()?;
@@ -488,14 +481,12 @@ pub(crate) fn action_description(
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
-    use std::path::PathBuf;
-    use std::sync::atomic::Ordering;
-
-    use folo_test_support::TestDir;
-
     use super::{NEXT_TEMP, OutputFile, StagedFile, dir_names, write_atomic};
     use crate::output::{CliError, ExitCode};
+    use folo_test_support::TestDir;
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::Ordering;
 
     fn fixture(tag: &str) -> (TestDir, PathBuf) {
         let dir = TestDir::new(tag);
@@ -504,29 +495,31 @@ mod tests {
         (dir, model)
     }
 
-    fn names(dir: &TestDir) -> Vec<String> {
-        dir_names(dir.path())
+    fn export_out(
+        model: &Path,
+        out: Option<PathBuf>,
+        suffix: &'static str,
+        ext: &'static str,
+    ) -> Result<OutputFile, CliError> {
+        OutputFile::new("export", model, out, suffix, ext)
     }
 
     #[test]
-    fn existing_output_skips_the_writer() {
+    fn output_file_preflight_kill_failure_race_names_and_errors() {
         let (dir, model) = fixture("cli-output-preflight");
         let err = OutputFile::write_explicit("weights tables", &model, false, &[], |_| {
-            panic!("an existing output must be rejected before streaming")
+            panic!("rejected before streaming")
         })
         .unwrap_err();
-        assert_eq!(err.code, "output_exists");
-        assert_eq!(names(&dir), ["best.folo"]);
-    }
+        assert_eq!((err.code.as_str(), dir_names(dir.path())), ("output_exists", vec!["best.folo".into()]));
 
-    #[test]
-    fn a_killed_export_leaves_its_output_absent_or_complete_never_empty() {
+        // Killed export leaves output absent or complete, never empty.
         let (dir, model) = fixture("cli-output-killed");
         let out = dir.join("new.onnx");
         for (step, data) in
             [(0, None), (1, Some(&b"ha"[..])), (2, Some(&b"done"[..])), (3, Some(&b"done"[..]))]
         {
-            let mut f = OutputFile::new("export", &model, Some(out.clone()), "", "onnx").unwrap();
+            let mut f = export_out(&model, Some(out.clone()), "", "onnx").unwrap();
             if let Some(b) = data {
                 f.write_bytes(b).unwrap();
             }
@@ -539,26 +532,25 @@ mod tests {
             }
             f.file.take();
             std::mem::forget(f);
-            assert!(!out.exists(), "step {step}: the output exists before the export finished");
             assert!(
-                names(&dir)
-                    .iter()
-                    .all(|n| n == "best.folo" || (n.starts_with(".folo-") && n.ends_with(".tmp")))
+                !out.exists()
+                    && dir_names(dir.path())
+                        .iter()
+                        .all(|n| n == "best.folo" || (n.starts_with(".folo-") && n.ends_with(".tmp"))),
+                "step {step}"
             );
         }
-        assert_eq!(names(&dir).iter().filter(|n| n.ends_with(".tmp")).count(), 3, "{:?}", names(&dir));
+        assert_eq!(dir_names(dir.path()).iter().filter(|n| n.ends_with(".tmp")).count(), 3);
         std::fs::remove_file(&out).unwrap();
-        let mut retry = OutputFile::new("export", &model, Some(out.clone()), "", "onnx").unwrap();
+        let mut retry = export_out(&model, Some(out.clone()), "", "onnx").unwrap();
         retry.write_bytes(b"again").unwrap();
         assert_eq!((retry.publish().unwrap(), std::fs::read(&out).unwrap()), (out, b"again".to_vec()));
-    }
 
-    #[test]
-    fn failed_write_cleans_up_temp_file_and_leaves_no_output() {
+        // Failed write cleans up temp file.
         let (dir, model) = fixture("cli-output-write-fail");
         let out = dir.join("failed.onnx");
         {
-            let mut file = OutputFile::new("export", &model, Some(out.clone()), "", "onnx").unwrap();
+            let mut file = export_out(&model, Some(out.clone()), "", "onnx").unwrap();
             let err = file
                 .write_with(|w| {
                     w.write_all(b"partial")
@@ -568,77 +560,78 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.code, "io_error");
         }
-        assert!(!out.exists(), "failed write must not publish output");
-        assert_eq!(names(&dir), ["best.folo"], "temp file must be removed on failure");
-    }
+        assert!(!out.exists() && dir_names(dir.path()) == ["best.folo"]);
 
-    #[test]
-    fn concurrent_exports_never_replace_a_finished_file() {
+        // Concurrent exports never replace a finished file.
         let (dir, model) = fixture("cli-output-race");
         let out = dir.join("new.onnx");
-        let mut a = OutputFile::new("export", &model, Some(out.clone()), "", "onnx").unwrap();
-        let mut b = OutputFile::new("export", &model, Some(out.clone()), "", "onnx").unwrap();
+        let (mut a, mut b) = (
+            export_out(&model, Some(out.clone()), "", "onnx").unwrap(),
+            export_out(&model, Some(out.clone()), "", "onnx").unwrap(),
+        );
         a.write_bytes(b"a").unwrap();
         b.write_bytes(b"b").unwrap();
         a.publish().unwrap();
-        assert_eq!(b.publish().unwrap_err().code, "output_exists");
-        assert_eq!(std::fs::read(&out).unwrap(), b"a");
-
-        let mut c = OutputFile::new("export", &model, None, "-f16", "folo").unwrap();
-        let mut d = OutputFile::new("export", &model, None, "-f16", "folo").unwrap();
+        assert_eq!(
+            (b.publish().unwrap_err().code.as_str(), std::fs::read(&out).unwrap()),
+            ("output_exists", b"a".to_vec())
+        );
+        let (mut c, mut d) = (
+            export_out(&model, None, "-f16", "folo").unwrap(),
+            export_out(&model, None, "-f16", "folo").unwrap(),
+        );
         c.write_bytes(b"c").unwrap();
         d.write_bytes(b"d").unwrap();
-        assert_eq!(d.publish().unwrap(), dir.join("best-f16.folo"));
-        assert_eq!(c.publish().unwrap(), dir.join("best-f16-2.folo"));
-        assert_eq!(names(&dir), ["best-f16-2.folo", "best-f16.folo", "best.folo", "new.onnx"]);
-    }
+        assert_eq!(
+            (d.publish().unwrap(), c.publish().unwrap()),
+            (dir.join("best-f16.folo"), dir.join("best-f16-2.folo"))
+        );
+        assert_eq!(dir_names(dir.path()), ["best-f16-2.folo", "best-f16.folo", "best.folo", "new.onnx"]);
 
-    #[test]
-    fn long_and_temp_colliding_output_names_succeed() {
+        // Long and temp-colliding names succeed.
         let (dir, model) = fixture("cli-output-names");
         let long = dir.join(format!("{}.onnx", "q".repeat(250)));
-        let mut f = OutputFile::new("export", &model, Some(long.clone()), "", "onnx").unwrap();
+        let mut f = export_out(&model, Some(long.clone()), "", "onnx").unwrap();
         f.write_bytes(b"done").unwrap();
         assert_eq!((f.publish().unwrap(), std::fs::read(&long).unwrap()), (long, b"done".to_vec()));
-
         let tmp_name =
             dir.join(format!(".folo-{}-{}.tmp", std::process::id(), NEXT_TEMP.load(Ordering::Relaxed)));
-        let mut f = OutputFile::new("export", &model, Some(tmp_name.clone()), "", "onnx").unwrap();
+        let mut f = export_out(&model, Some(tmp_name.clone()), "", "onnx").unwrap();
         assert_ne!(f.tmp(), tmp_name);
         f.write_bytes(b"done").unwrap();
-        assert_eq!(f.publish().unwrap(), tmp_name);
-        assert_eq!((std::fs::read(&tmp_name).unwrap(), names(&dir).len()), (b"done".to_vec(), 3));
-    }
+        assert_eq!(
+            (f.publish().unwrap(), std::fs::read(&tmp_name).unwrap(), dir_names(dir.path()).len()),
+            (tmp_name, b"done".to_vec(), 3)
+        );
 
-    #[test]
-    fn errors_name_the_output_as_before() {
+        // Errors name the output accurately.
         let (dir, model) = fixture("cli-output-errors");
         let folder = dir.join("folder");
         std::fs::create_dir(&folder).unwrap();
-        let e = OutputFile::new("export", &model, Some(folder.clone()), "", "onnx").err().unwrap();
+        let e = export_out(&model, Some(folder.clone()), "", "onnx").err().unwrap();
         let p = folo_api::json::path(&folder);
         let (code, start) = if cfg!(windows) {
             ("io_error", format!("cannot create {p}: "))
         } else {
             ("output_exists", format!("{p} exists"))
         };
-        assert_eq!(e.code, code);
-        assert!(e.message.starts_with(&start), "{}", e.message);
-
+        assert!(e.code == code && e.message.starts_with(&start), "{e:?}");
         let missing = dir.join("nope").join("x.onnx");
-        let e = OutputFile::new("export", &model, Some(missing.clone()), "", "onnx").err().unwrap();
-        assert_eq!(e.code, "io_error");
+        let e = export_out(&model, Some(missing.clone()), "", "onnx").err().unwrap();
         assert!(
-            e.message.starts_with(&format!("cannot create {}: ", folo_api::json::path(&missing)))
+            e.code == "io_error"
+                && e.message.starts_with(&format!("cannot create {}: ", folo_api::json::path(&missing)))
                 && !e.message.contains(".tmp"),
-            "{}",
-            e.message
+            "{e:?}"
         );
-
         std::fs::write(dir.join("taken.onnx"), b"old").unwrap();
-        let e = OutputFile::new("export", &model, Some(dir.join("taken.onnx")), "", "onnx").err().unwrap();
-        assert_eq!(e.code, "output_exists");
-        assert_eq!(std::fs::read(dir.join("taken.onnx")).unwrap(), b"old");
+        assert_eq!(
+            (
+                export_out(&model, Some(dir.join("taken.onnx")), "", "onnx").err().unwrap().code.as_str(),
+                std::fs::read(dir.join("taken.onnx")).unwrap()
+            ),
+            ("output_exists", b"old".to_vec())
+        );
     }
 
     #[test]
@@ -671,7 +664,7 @@ mod tests {
         let counter = std::sync::atomic::AtomicU64::new(0);
         StagedFile::write_with(&colliding, b"exact", &counter).unwrap().publish(&colliding).unwrap();
         assert_eq!(
-            (counter.load(std::sync::atomic::Ordering::Relaxed), std::fs::read(&colliding).unwrap()),
+            (counter.load(Ordering::Relaxed), std::fs::read(&colliding).unwrap()),
             (2, b"exact".to_vec())
         );
 

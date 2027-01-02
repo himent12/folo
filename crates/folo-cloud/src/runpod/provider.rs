@@ -43,9 +43,7 @@ impl Provider for RunPod {
         let key = api_key(values)?;
         let base_url = checked_worker_base_url(values)?;
         let reply = self.api.get(&format!("{}/pods?limit=1", self.rest), key)?;
-        if !reply.is_success() {
-            return Err(self.failure(&reply));
-        }
+        bail_if!(!reply.is_success(), self.failure(&reply));
         let mut account = self.account(key).unwrap_or_default();
         account.note = download_problem(self.probe, &base_url).map(|p| sentence(&p));
         Ok(account)
@@ -82,12 +80,8 @@ impl Provider for RunPod {
                 ),
             )
         })?;
-        if spec.token.is_empty() {
-            return Err(Error::new(ErrorKind::Invalid, "a worker needs a token"));
-        }
-        if spec.disk_gb == 0 {
-            return Err(Error::new(ErrorKind::Invalid, "a pod needs at least 1 GB of disk"));
-        }
+        bail_if!(spec.token.is_empty(), Error::new(ErrorKind::Invalid, "a worker needs a token"));
+        bail_if!(spec.disk_gb == 0, Error::new(ErrorKind::Invalid, "a pod needs at least 1 GB of disk"));
         let script = bootstrap::script(&bootstrap::Spec {
             base_url: &spec.worker_base_url,
             port: WORKER_PORT,
@@ -138,9 +132,7 @@ impl Provider for RunPod {
         if reply.status == 404 {
             return Ok(InstanceState::Gone);
         }
-        if !reply.is_success() {
-            return Err(self.failure(&reply));
-        }
+        bail_if!(!reply.is_success(), self.failure(&reply));
         let pod: Pod = reply.json()?;
         match pod.status.as_str() {
             "PROVISIONING" | "STARTING" => Ok(InstanceState::Starting),

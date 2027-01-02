@@ -130,6 +130,15 @@ impl Exec {
         failed("cloud_sync_failed", why)
     }
 
+    fn named(&self, client: &Client, name: &str) -> std::result::Result<Vec<Run>, Halt> {
+        Ok(self
+            .retry_worker("listing the worker's runs", false, || client.get::<RunList>("/runs"), || Ok(None))?
+            .runs
+            .into_iter()
+            .filter(|r| r.name == name)
+            .collect())
+    }
+
     pub(super) fn start_worker_run(
         &mut self,
         client: &Client,
@@ -165,16 +174,6 @@ impl Exec {
         Ok(())
     }
 
-    fn named(&self, client: &Client, name: &str) -> std::result::Result<Vec<Run>, Halt> {
-        let list = self.retry_worker(
-            "listing the worker's runs",
-            false,
-            || client.get::<RunList>("/runs"),
-            || Ok(None),
-        )?;
-        Ok(list.runs.into_iter().filter(|r| r.name == name).collect())
-    }
-
     pub(super) fn retry_worker<T>(
         &self,
         what: &str,
@@ -189,8 +188,7 @@ impl Exec {
 }
 
 pub(crate) fn worker_run_name(run_name: &str, run_id: &str) -> String {
-    let max = crate::store::MAX_RUN_NAME_CHARS;
-    let suffix = format!(" ({run_id})");
+    let (max, suffix) = (crate::store::MAX_RUN_NAME_CHARS, format!(" ({run_id})"));
     let suffix_chars = suffix.chars().count();
     if suffix_chars >= max {
         return run_id.chars().take(max).collect();

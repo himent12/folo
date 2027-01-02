@@ -119,9 +119,7 @@ fn connect(
     for f in &provider.fields {
         let v = req.values.get(&f.key).map(|v| v.trim()).unwrap_or_default();
         if v.is_empty() {
-            if f.required {
-                return Err(Error::invalid_body(format!("`{}` is required", f.key)));
-            }
+            bail_if!(f.required, Error::invalid_body(format!("`{}` is required", f.key)));
             continue;
         }
         if f.secret && v.contains("bad") {

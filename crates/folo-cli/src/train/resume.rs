@@ -28,13 +28,11 @@ pub(crate) fn find_checkpoint(resume: &mut Option<PathBuf>) -> Result<(), CliErr
     let Some(path) = resume else { return Ok(()) };
     if path.is_dir() {
         let checkpoint = path.join("weights").join("last.folo");
-        if !checkpoint.is_file() {
-            return Err(not_found_err(
-                "path_not_found",
-                format!("{} has no weights/last.folo", json::path(path)),
-            )
-            .hint(WHAT_TO_RESUME));
-        }
+        bail_if!(
+            !checkpoint.is_file(),
+            not_found_err("path_not_found", format!("{} has no weights/last.folo", json::path(path)),)
+                .hint(WHAT_TO_RESUME)
+        );
         *path = checkpoint;
     }
     let run_dir = path.parent().and_then(Path::parent);
@@ -216,12 +214,11 @@ pub(super) fn resume_distill(
     }
     let mut base = TrainConfig { distill: stored.distill.clone(), ..TrainConfig::default() };
     let teacher_count = apply_distill_cli_flags(&mut base, args.teacher.as_deref(), args.vfm_dir.as_deref())?;
-    if base.distill.is_none() && !super::config::sets_distill(&args.set, "vfm_dir") {
-        return Err(invalid_config(
-            "--set distill.* on a resumed run that does not distil needs --teacher or --vfm-dir",
-        )
-        .hint("add --teacher <weights> or --vfm-dir <dir> to distil from the resumed epoch on"));
-    }
+    invalid_if!(
+        base.distill.is_none() && !super::config::sets_distill(&args.set, "vfm_dir"),
+        "--set distill.* on a resumed run that does not distil needs --teacher or --vfm-dir";
+        hint: "add --teacher <weights> or --vfm-dir <dir> to distil from the resumed epoch on"
+    );
     let prev_teacher = base.distill.as_ref().map(|d| d.teacher.clone());
     let mut cfg = super::config::apply_sets(base, &args.set)?;
     finalize_distill_after_sets(&mut cfg, prev_teacher.as_deref(), teacher_count, true)?;
@@ -370,29 +367,25 @@ mod tests {
     }
 
     #[test]
-    fn a_run_folder_stands_for_its_last_checkpoint() {
+    fn find_checkpoint_resolves_folders_and_bare_paths() {
         let dir = TestDir::new("find-checkpoint");
         let (run, empty) = (dir.join("run"), dir.join("empty"));
         let last = run.join("weights").join("last.folo");
         std::fs::create_dir_all(run.join("weights")).unwrap();
         std::fs::create_dir_all(&empty).unwrap();
-        std::fs::write(&last, "a checkpoint").unwrap();
-
-        assert_eq!(found(&run).unwrap(), last);
-        assert_eq!(found(&last).unwrap(), last);
+        crate::test_util::wr(&last, "a checkpoint");
+        assert_eq!((found(&run).unwrap(), found(&last).unwrap()), (last.clone(), last));
         for folder in [&empty, &run.join("weights")] {
             let e = found(folder).unwrap_err();
-            assert_eq!(e.code, "path_not_found");
-            assert!(e.message.ends_with("has no weights/last.folo"), "{}", e.message);
-            assert!(e.hint.unwrap().contains("the run folder"));
+            assert!(
+                e.code == "path_not_found"
+                    && e.message.ends_with("has no weights/last.folo")
+                    && e.hint.unwrap().contains("the run folder")
+            );
         }
         let mut none = None;
         find_checkpoint(&mut none).unwrap();
         assert_eq!(none, None);
-    }
-
-    #[test]
-    fn a_path_without_the_run_folder_becomes_absolute() {
         for path in ["last.folo", "./last.folo", "weights/last.folo", "./weights/last.folo"] {
             assert_eq!(found(path).unwrap(), std::path::absolute(path).unwrap(), "{path}");
         }

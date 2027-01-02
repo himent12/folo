@@ -29,16 +29,14 @@ pub(super) struct Mailbox {
     changed: Condvar,
 }
 
-fn mismatch() -> Error {
-    Error::conflict("run_not_active", "swarm ranks reached different epochs, batches or tensor layouts")
+crate::util::delegate_methods! {
+    fn mismatch() -> Error => Error::conflict("run_not_active", "swarm ranks reached different epochs, batches or tensor layouts");
 }
 
 impl Mailbox {
     pub(super) fn close(&self) {
         let mut state = self.state.lock().unwrap();
-        state.closed = true;
-        state.pending = None;
-        state.reply = None;
+        (state.closed, state.pending, state.reply) = (true, None, None);
         self.changed.notify_all();
     }
 
@@ -107,14 +105,10 @@ impl Mailbox {
             return Ok(true);
         }
         let Some((k, data)) = &state.pending else {
-            if state.closed {
-                return Err(Error::conflict("run_not_active", "swarm peer stopped training"));
-            }
+            bail_if!(state.closed, Error::conflict("run_not_active", "swarm peer stopped training"));
             return Ok(false);
         };
-        if *k != key || (matches!(key, Key::Data(_)) && reply.len() != data.len()) {
-            return Err(mismatch());
-        }
+        bail_if!(*k != key || (matches!(key, Key::Data(_)) && reply.len() != data.len()), mismatch());
         state.pending = None;
         state.acknowledged = Some(key);
         state.reply = Some(reply);

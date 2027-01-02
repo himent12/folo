@@ -70,10 +70,11 @@ pub(super) fn validate_cloud_args(args: &TrainArgs) -> Result<(folo_api::Arch, O
         );
         invalid_if!(args.server.is_some(), "--hybrid uses this machine's GPU. Run it without --server");
     }
-    if args.resume.is_some() {
-        return Err(usage_err("--cloud cannot be combined with local checkpoint --resume")
-            .hint("resume stopped/failed cloud runs from Studio or via MCP `train` with `resume_run_id`"));
-    }
+    usage_if!(
+        args.resume.is_some(),
+        "--cloud cannot be combined with local checkpoint --resume";
+        hint: "resume stopped/failed cloud runs from Studio or via MCP `train` with `resume_run_id`"
+    );
     if let Some(id) = LOCAL_ONLY_FLAGS.iter().find(|&&id| args.explicit.iter().any(|e| e == id)) {
         return Err(usage_err(format!(
             "{} is for local training and is not supported with `--cloud`",
@@ -81,56 +82,58 @@ pub(super) fn validate_cloud_args(args: &TrainArgs) -> Result<(folo_api::Arch, O
         ))
         .hint("omit local-only flags when using `--cloud`"));
     }
-    let check = |ok: bool, msg: String| if ok { Ok(()) } else { Err(invalid_config(msg)) };
-    check(
-        CLOUD_SWARM_SIZE.contains_u64(u64::from(args.swarm_size)),
-        format!("--swarm-size must be in 1..={}, got {}", folo_api::MAX_SWARM_SIZE, args.swarm_size),
-    )?;
+    let max_preempt = folo_server::store::MAX_PREEMPT_RETRIES;
+    invalid_if!(
+        !CLOUD_SWARM_SIZE.contains_u64(u64::from(args.swarm_size)),
+        "--swarm-size must be in 1..={}, got {}",
+        folo_api::MAX_SWARM_SIZE,
+        args.swarm_size
+    );
     if let Some(h) = args.max_hours {
-        check(CLOUD_MAX_HOURS.contains_f64(h), format!("--max-hours must be finite in 0.25..=720, got {h}"))?;
+        invalid_if!(!CLOUD_MAX_HOURS.contains_f64(h), "--max-hours must be finite in 0.25..=720, got {h}");
     }
     if let Some(gb) = args.disk_gb {
-        check(
-            CLOUD_DISK_GB.contains_u64(u64::from(gb)),
-            format!("--disk-gb must be in 10..=4096, got {gb}"),
-        )?;
+        invalid_if!(!CLOUD_DISK_GB.contains_u64(u64::from(gb)), "--disk-gb must be in 10..=4096, got {gb}");
     }
     if let Some(n) = args.max_preempt_retries {
-        let max = folo_server::store::MAX_PREEMPT_RETRIES;
-        check(
-            CLOUD_MAX_PREEMPT_RETRIES.contains_u64(u64::from(n)),
-            format!("--max-preempt-retries must be in 0..={max}, got {n}"),
-        )?;
+        invalid_if!(
+            !CLOUD_MAX_PREEMPT_RETRIES.contains_u64(u64::from(n)),
+            "--max-preempt-retries must be in 0..={max_preempt}, got {n}"
+        );
     }
     check_max_preempt_retries(args.max_preempt_retries, true).map_err(api_error)?;
-    check(
-        TRAIN_EPOCHS.contains_u64(u64::from(args.epochs)),
-        format!("--epochs must be in 1..=10000, got {}", args.epochs),
-    )?;
-    if matches!(args.format, FormatArg::Voc) {
-        return Err(invalid_config("`--format voc` is not supported with `--cloud` (cloud training accepts `auto`, `yolo`, or `coco`)")
-            .hint("convert the dataset with `folo dataset convert` or omit `--format voc`"));
-    }
-    if args.batch.is_auto() {
-        return Err(invalid_config("`--batch auto` is not supported for cloud runs yet (pass an explicit integer `--batch`)")
-            .hint("pick an integer `--batch` such as `--batch 16` for `--cloud`, or omit `--cloud` to auto-batch locally"));
-    }
+    invalid_if!(
+        !TRAIN_EPOCHS.contains_u64(u64::from(args.epochs)),
+        "--epochs must be in 1..=10000, got {}",
+        args.epochs
+    );
+    invalid_if!(
+        matches!(args.format, FormatArg::Voc),
+        "`--format voc` is not supported with `--cloud` (cloud training accepts `auto`, `yolo`, or `coco`)";
+        hint: "convert the dataset with `folo dataset convert` or omit `--format voc`"
+    );
+    invalid_if!(
+        args.batch.is_auto(),
+        "`--batch auto` is not supported for cloud runs yet (pass an explicit integer `--batch`)";
+        hint: "pick an integer `--batch` such as `--batch 16` for `--cloud`, or omit `--cloud` to auto-batch locally"
+    );
     let b = args.batch.fixed_or_default();
-    check((1..=1024).contains(&b), format!("--batch must be in 1..=1024, got {b}"))?;
-    check(
-        TRAIN_IMGSZ.contains_u64(u64::from(args.imgsz)),
-        format!("--imgsz must be in 64..=4096 and a multiple of 32, got {}", args.imgsz),
-    )?;
-    check(
-        TRAIN_LR0.contains_f64(f64::from(args.lr0)),
-        format!("--lr0 must be in (0, 10), got {}", args.lr0),
-    )?;
+    invalid_if!(!(1..=1024).contains(&b), "--batch must be in 1..=1024, got {b}");
+    invalid_if!(
+        !TRAIN_IMGSZ.contains_u64(u64::from(args.imgsz)),
+        "--imgsz must be in 64..=4096 and a multiple of 32, got {}",
+        args.imgsz
+    );
+    invalid_if!(!TRAIN_LR0.contains_f64(f64::from(args.lr0)), "--lr0 must be in (0, 10), got {}", args.lr0);
     let aug_ok =
         [args.mosaic, args.mixup, args.fliplr].into_iter().all(|v| UNIT_INTERVAL.contains_f64(f64::from(v)))
             && TRAIN_SCALE.contains_f64(f64::from(args.scale))
             && NON_NEGATIVE_FLOAT.contains_f64(f64::from(args.translate))
             && args.hsv.iter().all(|&v| NON_NEGATIVE_FLOAT.contains_f64(f64::from(v)));
-    check(aug_ok, "augmentation hyperparameters out of range (check --mosaic, --mixup, --fliplr, --scale, --translate, --hsv)".into())?;
+    invalid_if!(
+        !aug_ok,
+        "augmentation hyperparameters out of range (check --mosaic, --mixup, --fliplr, --scale, --translate, --hsv)"
+    );
     if let Some(name) = args.name.as_deref() {
         super::check_run_name(name)?;
     }
@@ -141,15 +144,11 @@ pub(super) fn validate_cloud_args(args: &TrainArgs) -> Result<(folo_api::Arch, O
         invalid_config(format!("--model: {}", e.body.message))
             .hint("pass a v1 model architecture (folo-n..folo-x) or use --weights <MODEL_ID>")
     })?;
-    if ov.is_some() {
-        return Err(invalid_config(format!(
-            "`--model {}` (FOLO v2-Iso) is not supported for cloud runs yet",
-            args.model
-        ))
-        .hint(
-            "pick a v1 architecture (`folo-n`..`folo-x`) for `--cloud`, or omit `--cloud` to train locally",
-        ));
-    }
+    invalid_if!(
+        ov.is_some(),
+        format!("`--model {}` (FOLO v2-Iso) is not supported for cloud runs yet", args.model);
+        hint: "pick a v1 architecture (`folo-n`..`folo-x`) for `--cloud`, or omit `--cloud` to train locally"
+    );
     Ok((arch, None))
 }
 
@@ -182,14 +181,11 @@ pub(super) fn train_cloud(mut args: TrainArgs, out: Out) -> Result<(), CliError>
     if let Some(w) = &args.weights {
         let (model, model_arch) = session.store.get_model_with_arch(w).map_err(api_error)?;
         let (parsed, ov) = parse_arch_override(&model_arch).map_err(api_error)?;
-        if ov.is_some() {
-            return Err(invalid_config(format!(
-                "`--weights {w}` uses {model_arch} (FOLO v2-Iso), which is not supported for cloud runs yet"
-            ))
-            .hint(
-                "use weights with a v1 architecture for `--cloud`, or omit `--cloud` to train these locally",
-            ));
-        }
+        invalid_if!(
+            ov.is_some(),
+            format!("`--weights {w}` uses {model_arch} (FOLO v2-Iso), which is not supported for cloud runs yet");
+            hint: "use weights with a v1 architecture for `--cloud`, or omit `--cloud` to train these locally"
+        );
         (arch, weights_head) = (parsed, Some(model.head));
     }
 
@@ -473,20 +469,17 @@ mod tests {
     }
 
     #[test]
-    fn cloud_flag_validation_catches_invalid_ranges_and_local_only_flags() {
-        let e = reject_explicit_cloud_conn_flags(&parse_train_cmd(
-            "folo train --data d --server http://127.0.0.1:7878",
-        ))
-        .unwrap_err();
-        assert_eq!((e.exit, e.code.as_str()), (ExitCode::Usage, "usage"));
-        assert!(e.message.contains("--cloud"), "{}", e.message);
-
-        let e = validate_cloud_args(&parse_train_cmd(
-            "folo train --data d --cloud cc_1 --max-preempt-retries 21",
-        ))
-        .unwrap_err();
-        assert_eq!((e.exit, e.code.as_str()), (ExitCode::Usage, "invalid_config"));
-
+    fn cloud_flag_validation_offers_and_error_codes() {
+        use crate::test_util::assert_err;
+        assert_err(
+            &reject_explicit_cloud_conn_flags(&parse_train_cmd(
+                "folo train --data d --server http://127.0.0.1:7878",
+            ))
+            .unwrap_err(),
+            ExitCode::Usage,
+            "usage",
+            "--cloud",
+        );
         for extra in [
             "--project out",
             "--workers 2",
@@ -501,11 +494,14 @@ mod tests {
             "--auto-batch-target 0.7",
         ] {
             let cmd = format!("folo train --data d --cloud cc_1 {extra}");
-            let err = Cli::try_parse_from(cmd.split_whitespace()).unwrap_err();
-            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict, "{extra}: {err}");
+            assert_eq!(
+                Cli::try_parse_from(cmd.split_whitespace()).unwrap_err().kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{extra}"
+            );
         }
-
         for (extra, needle) in [
+            ("--max-preempt-retries 21", ""),
             ("--hybrid --swarm-size 1", "--hybrid"),
             ("--hybrid --swarm-size 3", "--hybrid"),
             ("--hybrid --server http://localhost:7878", "--hybrid"),
@@ -520,23 +516,17 @@ mod tests {
             let e =
                 validate_cloud_args(&parse_train_cmd(&format!("folo train --data d --cloud cc_1 {extra}")))
                     .unwrap_err();
-            assert_eq!((e.exit, e.code.as_str()), (ExitCode::Usage, "invalid_config"), "{extra}");
-            assert!(e.message.contains(needle), "{extra}: {}", e.message);
+            assert_err(&e, ExitCode::Usage, "invalid_config", needle);
         }
-
         let ok = parse_train_cmd(
             "folo train --data d --cloud cc_1 --offer t4 --swarm-size 3 --max-hours 2.5 --disk-gb 80 --max-preempt-retries 5 --model folo-s",
         );
-        assert_eq!(ok.swarm_size, 3);
-        assert!(Cli::try_parse_from(["folo", "train", "--data", "d", "--hybrid"]).is_err());
+        assert_eq!((ok.swarm_size, validate_cloud_args(&ok).unwrap()), (3, (folo_api::Arch::S, None)));
         let hybrid = parse_train_cmd("folo train --data d --cloud cc_1 --hybrid");
         assert!(hybrid.hybrid && validate_cloud_args(&hybrid).is_ok());
+        assert!(Cli::try_parse_from(["folo", "train", "--data", "d", "--hybrid"]).is_err());
         assert!(Cli::try_parse_from(["folo", "train", "--data", "d", "--swarm-size", "2"]).is_err());
-        assert_eq!(validate_cloud_args(&ok).unwrap(), (folo_api::Arch::S, None));
-    }
 
-    #[test]
-    fn default_offer_skips_out_of_stock_and_failed_run_preserves_error_code() {
         let offer = |id: &str, price, availability| CloudOffer {
             id: id.into(),
             gpu: "GPU".into(),
@@ -553,27 +543,29 @@ mod tests {
             offer("high-stock", 0.80, CloudAvailability::High),
         ];
         assert_eq!(select_default_offer(&offers, "cc_1").unwrap(), "in-stock");
-        assert_eq!(resolve_cloud_head(None, None), Head::O2m);
-        assert_eq!(resolve_cloud_head(None, Some(Head::O2o)), Head::O2o);
-        assert_eq!(resolve_cloud_head(Some(HeadArg::O2m), Some(Head::O2o)), Head::O2m);
-        assert_eq!(resolve_cloud_head(Some(HeadArg::O2o), Some(Head::O2m)), Head::O2o);
-
-        let err =
-            select_default_offer(&[offer("cheap-oos", 0.10, CloudAvailability::None)], "cc_1").unwrap_err();
-        assert_eq!((err.exit, err.code.as_str()), (ExitCode::NotFound, "offer_not_found"));
-
+        assert_err(
+            &select_default_offer(&offers[..1], "cc_1").unwrap_err(),
+            ExitCode::NotFound,
+            "offer_not_found",
+            "",
+        );
+        assert_eq!(
+            [
+                resolve_cloud_head(None, None),
+                resolve_cloud_head(None, Some(Head::O2o)),
+                resolve_cloud_head(Some(HeadArg::O2m), Some(Head::O2o)),
+                resolve_cloud_head(Some(HeadArg::O2o), Some(Head::O2m))
+            ],
+            [Head::O2m, Head::O2o, Head::O2m, Head::O2o]
+        );
         let mut run = sample_run("run_fail", "failed", Some("worker preempted"), Some("cloud_instance_lost"));
-        let e = failed_run_error(&run);
-        assert_eq!((e.exit, e.code.as_str()), (ExitCode::Runtime, "cloud_instance_lost"));
-        assert!(e.message.contains("worker preempted"));
-
+        assert_err(&failed_run_error(&run), ExitCode::Runtime, "cloud_instance_lost", "worker preempted");
         for (code, exit, want) in [
             (Some("not_supported"), ExitCode::NotImplemented, "not_supported"),
             (None, ExitCode::Runtime, "training_failed"),
         ] {
             run.error_code = code.map(Into::into);
-            let e = failed_run_error(&run);
-            assert_eq!((e.exit, e.code.as_str()), (exit, want));
+            assert_err(&failed_run_error(&run), exit, want, "");
         }
     }
 

@@ -198,8 +198,14 @@ pub struct RlBaseModels {
 impl RlBaseModels {
     /// Opens or initializes `<data_dir>/rl/base_models.json`.
     pub fn open(index_path: PathBuf) -> Self {
-        let registered = crate::util::read_catalog::<BaseModelsFile>(&index_path).models;
-        Self { index_path, registered: RwLock::new(registered) }
+        Self {
+            registered: RwLock::new(crate::util::read_catalog::<BaseModelsFile>(&index_path).models),
+            index_path,
+        }
+    }
+
+    fn persist_locked(&self, models: &[RegisteredBaseModel]) -> Result<()> {
+        crate::util::write_pretty(&self.index_path, &BaseModelsFile { models: models.to_vec() })
     }
 
     /// Lists all base models across Vision detectors, World models, registered `.folo` checkpoints,
@@ -325,50 +331,14 @@ impl RlBaseModels {
                 )));
             };
 
-        if kind != RlBaseModelKind::Omni && vae_path.is_some() {
-            return Err(err_invalid_config(
-                "vae_path is only valid when registering a latent-space `omni` base model",
-            ));
-        }
+        bail_if!(
+            kind != RlBaseModelKind::Omni && vae_path.is_some(),
+            err_invalid_config("vae_path is only valid when registering a latent-space `omni` base model",)
+        );
 
-        let mut guard = write_rw(&self.registered);
-        // If the exact same path & kind is already registered, stage the update before persisting.
-        if let Some(pos) = guard
-            .iter()
-            .position(|r| r.model.kind == kind && r.model.path.as_deref() == Some(canonical_path.as_str()))
-        {
-            let mut staged = guard.clone();
-            let existing = &mut staged[pos];
-            existing.model.name = display_name;
-            existing.model.arch = arch;
-            existing.model.classes = classes;
-            existing.model.resolution = resolution;
-            existing.model.action_space = action_space;
-            existing.model.predict_reward_done = predict_reward_done;
-            existing.model.size_bytes = size_bytes;
-            existing.model.ready_for_direct_rl = ready_for_direct_rl;
-            existing.vae_path = vae_path;
-            let updated = existing.model.clone();
-            self.persist_locked(&staged)?;
-            *guard = staged;
-            return Ok(updated);
-        }
-
-        let prefix = match kind {
-            RlBaseModelKind::Detect => "det",
-            RlBaseModelKind::World => "wm",
-            RlBaseModelKind::Omni => "om",
-            RlBaseModelKind::OmniRl => "rlp",
-        };
-        let seed = fnv1a(canonical_path.as_bytes()) ^ fnv1a(display_name.as_bytes()) ^ unix_now().to_bits();
-        let source_id = unique_id(prefix, seed, |cand| {
-            let full = format!("{}:{cand}", kind.as_str());
-            guard.iter().any(|r| r.model.id == full)
-        });
-        let id = format!("{}:{source_id}", kind.as_str());
-        let model = RlBaseModel {
-            id,
-            source_id,
+        let mut model = RlBaseModel {
+            id: String::new(),
+            source_id: String::new(),
             kind,
             name: display_name,
             arch,
@@ -378,9 +348,38 @@ impl RlBaseModels {
             predict_reward_done,
             size_bytes,
             created,
-            path: Some(canonical_path),
+            path: Some(canonical_path.clone()),
             ready_for_direct_rl,
         };
+        let mut guard = write_rw(&self.registered);
+        // If the exact same path & kind is already registered, stage the update before persisting.
+        if let Some(pos) = guard
+            .iter()
+            .position(|r| r.model.kind == kind && r.model.path.as_deref() == Some(canonical_path.as_str()))
+        {
+            let mut staged = guard.clone();
+            let existing = &mut staged[pos];
+            (model.id, model.source_id, model.created) =
+                (existing.model.id.clone(), existing.model.source_id.clone(), existing.model.created.clone());
+            (existing.model, existing.vae_path) = (model.clone(), vae_path);
+            self.persist_locked(&staged)?;
+            *guard = staged;
+            return Ok(model);
+        }
+
+        let prefix = match kind {
+            RlBaseModelKind::Detect => "det",
+            RlBaseModelKind::World => "wm",
+            RlBaseModelKind::Omni => "om",
+            RlBaseModelKind::OmniRl => "rlp",
+        };
+        let seed = fnv1a(canonical_path.as_bytes()) ^ fnv1a(model.name.as_bytes()) ^ unix_now().to_bits();
+        let source_id = unique_id(prefix, seed, |cand| {
+            let full = format!("{}:{cand}", kind.as_str());
+            guard.iter().any(|r| r.model.id == full)
+        });
+        model.id = format!("{}:{source_id}", kind.as_str());
+        model.source_id = source_id;
         guard.push(RegisteredBaseModel { model: model.clone(), vae_path, parent_omni_path: None });
         if let Err(e) = self.persist_locked(&guard) {
             guard.pop();
@@ -446,10 +445,6 @@ impl RlBaseModels {
             });
         }
         Err(err_base_model_not_found(id))
-    }
-
-    fn persist_locked(&self, models: &[RegisteredBaseModel]) -> Result<()> {
-        crate::util::write_pretty(&self.index_path, &BaseModelsFile { models: models.to_vec() })
     }
 }
 

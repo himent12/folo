@@ -119,9 +119,7 @@ pub(crate) fn read_js_array_len(
     let Some(len_f) = len_val.as_f64() else {
         return Err(js_err(format!("{prefix}: {what}.length is not a number")));
     };
-    if !is_int_in_range(len_f, min, max, true) {
-        return Err(js_err(format!("{prefix}: {range_err}")));
-    }
+    bail_if!(!is_int_in_range(len_f, min, max, true), js_err(format!("{prefix}: {range_err}")));
     Ok(len_f as u32)
 }
 
@@ -148,9 +146,7 @@ pub(crate) fn js_to_json_value_with(
     depth: usize,
     reject_omitted: fn(&str, &str, bool) -> Result<(), String>,
 ) -> Result<Option<Value>, JsValue> {
-    if depth > 8 {
-        return Err(js_err("invalid options: object nesting too deep"));
-    }
+    bail_if!(depth > 8, js_err("invalid options: object nesting too deep"));
     match maybe_to_json(v)? {
         Some(replaced) => js_content_to_json(&replaced, path, depth, reject_omitted),
         None => js_content_to_json(v, path, depth, reject_omitted),
@@ -184,12 +180,8 @@ fn js_content_to_json_without(
     if let Some(prim) = try_js_primitive(cur, path)? {
         return Ok(Some(prim));
     }
-    if cur.is_bigint() {
-        return Err(js_err(format!("invalid options: {path} cannot be a BigInt")));
-    }
-    if !cur.is_object() {
-        return Err(js_err("invalid options: unsupported JS value"));
-    }
+    bail_if!(cur.is_bigint(), js_err(format!("invalid options: {path} cannot be a BigInt")));
+    bail_if!(!cur.is_object(), js_err("invalid options: unsupported JS value"));
     if is_boxed_primitive(cur) {
         let unwrap_err = |_| js_err(format!("invalid options: cannot unwrap {path}"));
         let value_of = Reflect::get(cur, &"valueOf".into())
@@ -255,9 +247,7 @@ fn is_boxed_primitive(v: &JsValue) -> bool {
 }
 
 fn json_number_from_f64(f: f64, path: &str) -> Result<Value, JsValue> {
-    if !f.is_finite() {
-        return Err(js_err(format!("invalid options: {path} must be finite, got {f}")));
-    }
+    bail_if!(!f.is_finite(), js_err(format!("invalid options: {path} must be finite, got {f}")));
     if f.fract() == 0.0 && f >= 0.0 && f <= u64::MAX as f64 && (f as u64) as f64 == f {
         return Ok(Value::Number(serde_json::Number::from(f as u64)));
     }
@@ -267,9 +257,7 @@ fn json_number_from_f64(f: f64, path: &str) -> Result<Value, JsValue> {
 }
 
 fn require_js_obj<'a>(v: &'a JsValue, msg: &str) -> Result<&'a JsValue, JsValue> {
-    if !v.is_object() || is_js_array(v)? {
-        return Err(js_err(msg));
-    }
+    bail_if!(!v.is_object() || is_js_array(v)?, js_err(msg));
     Ok(v)
 }
 
@@ -314,11 +302,10 @@ pub(crate) fn parse_load_options_with_vae<T: DeserializeOwned + Default>(
     for_each_prop(cur, &own_keys(cur)?, 0, |name, prop| {
         if name == "vaeBytes" {
             if js_present(Some(&prop)).is_some() {
-                if !allow_vae_bytes {
-                    return Err(js_err(
-                        "loadWithVae: pass VAE bytes via the vaeBytes argument, not options.vaeBytes",
-                    ));
-                }
+                bail_if!(
+                    !allow_vae_bytes,
+                    js_err("loadWithVae: pass VAE bytes via the vaeBytes argument, not options.vaeBytes",)
+                );
                 vae_bytes = Some(bytes_of(&prop, vae_op)?);
             }
             return Ok(());
@@ -379,13 +366,77 @@ pub(crate) fn parse_seed_or(v: Option<&JsValue>, op: &str, default: u64) -> Resu
     Ok(parse_optional_seed(v, op)?.unwrap_or(default))
 }
 
+pub(crate) fn parse_u32_arg(v: &JsValue, op: &str, what: &str) -> Result<u32, JsValue> {
+    parse_js_int(v, op, what, 0.0, u32::MAX as f64, true, "a non-negative integer").map(|f| f as u32)
+}
+
 pub(crate) fn parse_u32_handle(v: &JsValue, op: &str) -> Result<u32, JsValue> {
-    parse_js_int(v, op, "handle", 0.0, u32::MAX as f64, true, "a non-negative integer").map(|f| f as u32)
+    parse_u32_arg(v, op, "handle")
 }
 
 pub(crate) fn parse_frame_count(v: &JsValue, op: &str) -> Result<u32, JsValue> {
-    parse_js_int(v, op, "frames", 0.0, u32::MAX as f64, true, "a non-negative integer").map(|f| f as u32)
+    parse_u32_arg(v, op, "frames")
 }
+
+/// Shared `wasm-bindgen` lifecycle & snapshot methods for [`crate::FoloWorld`] and [`crate::FoloOmni`].
+macro_rules! impl_world_js_common {
+    ($class:ident, $runtime:ty, restore: $restore:ident, info_type: $info_ty:literal, info_doc: $info_doc:literal) => {
+        impl $class {
+            fn run_gen<F: std::future::Future<Output = Result<JsValue, JsValue>> + 'static>(
+                &self,
+                f: impl FnOnce(std::rc::Rc<$runtime>, u64) -> F,
+            ) -> js_sys::Promise {
+                crate::js_util::promise(f(self.inner.clone(), self.inner.generation()))
+            }
+        }
+
+        #[wasm_bindgen]
+        impl $class {
+            #[doc = $info_doc]
+            #[wasm_bindgen(unchecked_return_type = $info_ty)]
+            pub fn info(&self) -> Result<JsValue, JsValue> {
+                crate::js_util::to_js(&self.inner.info())
+            }
+
+            /// Active execution backend (`"webgpu"` or `"cpu"`).
+            #[wasm_bindgen(unchecked_return_type = "FoloBackend")]
+            pub fn backend(&self) -> String {
+                self.inner.backend().as_str().to_string()
+            }
+
+            /// Clear any cached MPC planner warm-start distribution and reset the planner step counter.
+            #[wasm_bindgen(js_name = resetPlanner)]
+            pub fn reset_planner(&self) {
+                self.inner.reset_planner();
+            }
+
+            /// Restore a previously forked snapshot handle without consuming it. (TypeScript: declared in `TS_TYPES`.)
+            #[wasm_bindgen(skip_typescript)]
+            pub fn restore(&self, handle: JsValue) -> Result<(), JsValue> {
+                self.inner
+                    .$restore(crate::js_util::parse_u32_handle(&handle, "restore")?)
+                    .map_err(crate::js_util::js_err)
+            }
+
+            /// Release a previously forked snapshot handle. (TypeScript: declared in `TS_TYPES`.)
+            #[wasm_bindgen(js_name = dropSnapshot, skip_typescript)]
+            pub fn drop_snapshot(&self, handle: JsValue) -> Result<(), JsValue> {
+                self.inner.drop_snapshot(crate::js_util::parse_u32_handle(&handle, "dropSnapshot")?);
+                Ok(())
+            }
+
+            /// Update the active default ODE sampling configuration. (TypeScript: declared in `TS_TYPES`.)
+            #[wasm_bindgen(js_name = setSampleConfig, skip_typescript)]
+            pub fn set_sample_config(&self, options: JsValue) -> Result<(), JsValue> {
+                let opts = crate::js_util::parse_required_world_step_options(&options, "setSampleConfig")?;
+                self.inner
+                    .set_sample_config(opts.solver, opts.denoise_steps, opts.cfg_scale)
+                    .map_err(crate::js_util::js_err)
+            }
+        }
+    };
+}
+pub(crate) use impl_world_js_common;
 
 pub(crate) fn parse_bounded_usize(v: &JsValue, op: &str, name: &str, max: usize) -> Result<usize, JsValue> {
     parse_js_int(v, op, name, 1.0, max as f64, true, format_args!("an integer in 1..={max}"))
@@ -498,9 +549,7 @@ pub(crate) fn byte_view(v: &JsValue, what: &str) -> Result<(Option<Uint8Array>, 
         (v.clone(), 0.0, num(v, "byteLength").ok_or_else(bad)?)
     } else {
         let buf = Reflect::get(v, &"buffer".into()).map_err(|_| bad())?;
-        if !buf.is_instance_of::<js_sys::ArrayBuffer>() {
-            return Err(bad());
-        }
+        bail_if!(!buf.is_instance_of::<js_sys::ArrayBuffer>(), bad());
         (buf, num(v, "byteOffset").ok_or_else(bad)?, num(v, "byteLength").ok_or_else(bad)?)
     };
     check_attached(&buf, what)?;
@@ -565,11 +614,10 @@ pub(crate) fn copy_exact_rgba<B: AsMut<[u8]>>(
     alloc: impl FnOnce(usize) -> Result<B, String>,
 ) -> Result<B, JsValue> {
     let (_, byte_len) = byte_view(v, op)?;
-    if byte_len != expected {
-        return Err(js_err(format!(
-            "{op}: expected {expected} RGBA bytes for a {w}x{h} image, got {byte_len}"
-        )));
-    }
+    bail_if!(
+        byte_len != expected,
+        js_err(format!("{op}: expected {expected} RGBA bytes for a {w}x{h} image, got {byte_len}"))
+    );
     copy_detached_safe_bytes(
         v,
         expected,
@@ -592,11 +640,10 @@ pub(crate) fn parse_world_action(v: &JsValue, op: &str) -> Result<Action, JsValu
         if byte_len == 0 {
             return Ok(Action::Continuous(Vec::new()));
         }
-        if !byte_len.is_multiple_of(4) || byte_len / 4 > 10_000 {
-            return Err(js_err(format!(
-                "{op}: invalid Float32Array action byte length {byte_len} (max 10000 floats)"
-            )));
-        }
+        bail_if!(
+            !byte_len.is_multiple_of(4) || byte_len / 4 > 10_000,
+            js_err(format!("{op}: invalid Float32Array action byte length {byte_len} (max 10000 floats)"))
+        );
         let detach = || format!("{op}: Float32Array buffer detached or resized during copy");
         let raw = copy_detached_safe_bytes(v, byte_len, op, zeroed, detach, |_| detach())?;
         let vals = raw

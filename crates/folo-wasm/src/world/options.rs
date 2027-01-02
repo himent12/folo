@@ -364,16 +364,14 @@ impl WorldPlanOptions {
 
         let init_std = self.init_std.unwrap_or(defaults.init_std);
         let min_std = self.min_std.unwrap_or_else(|| defaults.min_std.min(init_std));
-        let max_branches = if kind == PlannerKind::Exhaustive {
-            self.branches.unwrap_or(defaults.max_branches)
-        } else {
-            defaults.max_branches
-        };
-        let num_samples = if matches!(kind, PlannerKind::Cem | PlannerKind::Mppi) {
-            self.branches.unwrap_or(defaults.num_samples)
-        } else {
-            defaults.num_samples
-        };
+        let max_branches = (kind == PlannerKind::Exhaustive)
+            .then_some(self.branches)
+            .flatten()
+            .unwrap_or(defaults.max_branches);
+        let num_samples = matches!(kind, PlannerKind::Cem | PlannerKind::Mppi)
+            .then_some(self.branches)
+            .flatten()
+            .unwrap_or(defaults.num_samples);
         let num_elites = self.elites.unwrap_or_else(|| (num_samples / 4).clamp(1, 8).min(num_samples));
         let iterations =
             self.iterations.unwrap_or(if kind == PlannerKind::Cem { defaults.iterations } else { 1 });

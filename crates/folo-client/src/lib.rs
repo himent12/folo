@@ -2,6 +2,14 @@
 //! control plane (`docs/CLOUD.md`). Paths are relative to `/api`, bodies are JSON, non-2xx answers carry the
 //! `{ "error": { code, message, hint } }` envelope, and `--token` servers get `Authorization: Bearer`.
 
+macro_rules! bail_if {
+    ($cond:expr, $err:expr $(,)?) => {
+        if $cond {
+            return Err($err);
+        }
+    };
+}
+
 pub mod sse;
 pub mod transfer;
 pub mod world;
@@ -211,19 +219,13 @@ pub fn check_base_url(url: &str) -> std::result::Result<(), String> {
     if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
         return Err("URL must start with http:// or https://".into());
     }
-    if rest.contains(['?', '#']) {
-        return Err("URL must not contain a query or fragment".into());
-    }
+    bail_if!(rest.contains(['?', '#']), "URL must not contain a query or fragment".into());
     let authority = rest.split('/').next().unwrap_or_default();
-    if authority.contains('@') {
-        return Err("URL must not contain embedded credentials".into());
-    }
+    bail_if!(authority.contains('@'), "URL must not contain embedded credentials".into());
     let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
         let (h, tail) =
             after_open.split_once(']').ok_or_else(|| "URL has an invalid IPv6 host".to_string())?;
-        if h.parse::<std::net::Ipv6Addr>().is_err() {
-            return Err("URL has an invalid IPv6 host".into());
-        }
+        bail_if!(h.parse::<std::net::Ipv6Addr>().is_err(), "URL has an invalid IPv6 host".into());
         let port = match tail {
             "" => None,
             s => Some(s.strip_prefix(':').ok_or_else(|| "URL has an invalid host or port".to_string())?),
@@ -235,9 +237,7 @@ pub fn check_base_url(url: &str) -> std::result::Result<(), String> {
             None => (authority, None),
         }
     };
-    if host.is_empty() || host.contains(['[', ']']) {
-        return Err("URL is missing a host".into());
-    }
+    bail_if!(host.is_empty() || host.contains(['[', ']']), "URL is missing a host".into());
     if let Some(p) = port
         && !parse_ascii_u64(p).is_some_and(|n| (1..=u16::MAX as u64).contains(&n))
     {
@@ -245,9 +245,7 @@ pub fn check_base_url(url: &str) -> std::result::Result<(), String> {
     }
     let probe = format!("{}/api/health", url.trim_end_matches('/'));
     let uri = http::Uri::try_from(probe.as_str()).map_err(|_| "URL is not a valid HTTP URI".to_string())?;
-    if uri.host().is_none_or(str::is_empty) {
-        return Err("URL is missing a host".into());
-    }
+    bail_if!(uri.host().is_none_or(str::is_empty), "URL is missing a host".into());
     Ok(())
 }
 
@@ -540,9 +538,7 @@ impl Client {
         let limit = max_bytes.min(MAX_BODY);
         let bytes = read_body(&headers, body.into_reader(), limit.saturating_add(1))
             .map_err(|e| self.unreachable(e))?;
-        if (bytes.len() as u64) > limit {
-            return Err(too_large());
-        }
+        bail_if!((bytes.len() as u64) > limit, too_large());
         Ok((headers, bytes))
     }
 
@@ -615,17 +611,16 @@ impl Client {
         out: &mut W,
         stop: impl Fn() -> bool,
     ) -> std::result::Result<StreamedPart, StreamError> {
-        if stop() {
-            return Err(StreamError::Stopped);
-        }
-        if range.is_empty() {
-            return Err(StreamError::Http(Self::make_error(
+        bail_if!(stop(), StreamError::Stopped);
+        bail_if!(
+            range.is_empty(),
+            StreamError::Http(Self::make_error(
                 Some(StatusCode::BAD_REQUEST),
                 "bad_request",
                 format!("{}: empty byte range {}..{}", self.base, range.start, range.end),
                 None,
-            )));
-        }
+            ))
+        );
         self.check_deadline().map_err(StreamError::Http)?;
         let mut req = self
             .auth(self.agent.get(self.url(path)))
@@ -644,17 +639,13 @@ impl Client {
                 self.failure(StatusCode::BAD_GATEWAY, if is_partial { msg_206 } else { msg_200 }),
             )
         };
-        if declared.is_some_and(|(expected_len, _)| expected_len > MAX_BODY) {
-            return Err(too_large());
-        }
+        bail_if!(declared.is_some_and(|(expected_len, _)| expected_len > MAX_BODY), too_large());
 
         let mut reader = body.into_reader();
         let mut buf = vec![0u8; STREAM_CHUNK];
         let mut written = 0u64;
         loop {
-            if stop() {
-                return Err(StreamError::Stopped);
-            }
+            bail_if!(stop(), StreamError::Stopped);
             let n = match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => n,
@@ -662,15 +653,11 @@ impl Client {
                 Err(e) => return Err(StreamError::Http(self.unreachable(e))),
             };
             written = written.saturating_add(n as u64);
-            if written > MAX_BODY {
-                return Err(too_large());
-            }
-            if declared.is_some_and(|(expected_len, _)| written > expected_len) {
-                return Err(bad_len(
-                    b"206 body exceeded Content-Range length",
-                    b"response body exceeded Content-Length",
-                ));
-            }
+            bail_if!(written > MAX_BODY, too_large());
+            bail_if!(
+                declared.is_some_and(|(expected_len, _)| written > expected_len),
+                bad_len(b"206 body exceeded Content-Range length", b"response body exceeded Content-Length",)
+            );
             out.write_all(&buf[..n]).map_err(StreamError::Io)?;
         }
         let total = match declared {
@@ -782,9 +769,7 @@ fn parse_ca_pem(pem: &[u8]) -> std::result::Result<Vec<ureq::tls::Certificate<'s
             .map_err(|e| format!("certificate #{idx} is not a valid X.509 trust anchor: {e}"))?;
         certs.push(ureq::tls::Certificate::from_der(der.as_ref()).to_owned());
     }
-    if certs.is_empty() {
-        return Err("no PEM certificates found".into());
-    }
+    bail_if!(certs.is_empty(), "no PEM certificates found".into());
     Ok(certs)
 }
 

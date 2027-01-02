@@ -39,13 +39,11 @@ fn check_selective_f32(args: &QuantizeArgs) -> Result<SelectiveF32, CliError> {
         || args.sqnr_threshold.is_some()
         || args.no_p5_head_out
         || args.no_pair_bottlenecks;
-    if args.f32_policy != F32PolicyArg::Auto && has_auto {
-        return Err(usage(
-            "--max-f32-macs, --sqnr-threshold, --no-p5-head-out, and --no-pair-bottlenecks only apply to \
-             `--f32-policy auto`",
-        )
-        .hint("remove those flags, or use `--f32-policy auto`"));
-    }
+    usage_if!(
+        args.f32_policy != F32PolicyArg::Auto && has_auto,
+        "--max-f32-macs, --sqnr-threshold, --no-p5-head-out, and --no-pair-bottlenecks only apply to `--f32-policy auto`";
+        hint: "remove those flags, or use `--f32-policy auto`"
+    );
     let sensitivity = if args.f32_policy == F32PolicyArg::Auto {
         let mut policy = SensitivityPolicy {
             include_p5_head_out: !args.no_p5_head_out,
@@ -53,15 +51,14 @@ fn check_selective_f32(args: &QuantizeArgs) -> Result<SelectiveF32, CliError> {
             ..SensitivityPolicy::default()
         };
         if let Some(frac) = args.max_f32_macs {
-            if !bounds::UNIT_INTERVAL.contains_f64(frac) {
-                return Err(usage(format!("--max-f32-macs must be finite in 0..=1, got {frac}")));
-            }
+            usage_if!(
+                !bounds::UNIT_INTERVAL.contains_f64(frac),
+                "--max-f32-macs must be finite in 0..=1, got {frac}"
+            );
             policy.max_f32_mac_fraction = frac;
         }
         if let Some(db) = args.sqnr_threshold {
-            if !db.is_finite() {
-                return Err(usage(format!("--sqnr-threshold must be a finite number in dB, got {db}")));
-            }
+            usage_if!(!db.is_finite(), "--sqnr-threshold must be a finite number in dB, got {db}");
             policy.sqnr_threshold_db = db;
         }
         policy.validate().map_err(|e| usage(e.to_string()))?;
@@ -73,9 +70,7 @@ fn check_selective_f32(args: &QuantizeArgs) -> Result<SelectiveF32, CliError> {
     let mut explicit_convs = Vec::new();
     for raw in &args.f32_conv {
         let name = raw.trim();
-        if name.is_empty() {
-            return Err(usage("--f32-conv entries must not be empty"));
-        }
+        usage_if!(name.is_empty(), "--f32-conv entries must not be empty");
         if !explicit_convs.iter().any(|c| c == name) {
             explicit_convs.push(name.to_string());
         }
@@ -93,11 +88,11 @@ pub fn quantize(args: QuantizeArgs, out: Out) -> Result<(), CliError> {
         QuantMethodArg::Mse => Method::Mse,
     };
     let selective = check_selective_f32(&args)?;
-    if !bounds::POSITIVE_INT.contains_u64(args.images as u64)
-        || !bounds::POSITIVE_INT.contains_u64(u64::from(args.batch))
-    {
-        return Err(usage("--images and --batch must be at least 1"));
-    }
+    usage_if!(
+        !bounds::POSITIVE_INT.contains_u64(args.images as u64)
+            || !bounds::POSITIVE_INT.contains_u64(u64::from(args.batch)),
+        "--images and --batch must be at least 1"
+    );
     if let Some(imgsz) = args.imgsz {
         crate::infer::check_infer_imgsz_usage(imgsz, "--imgsz")?;
     }
@@ -501,14 +496,10 @@ mod tests {
     }
 
     #[test]
-    fn quantize_rejects_invalid_imgsz_before_opening_model_or_dataset() {
+    fn quantize_rejects_invalid_flags_upfront() {
         for bad in [0, 31, 33, 8224] {
             assert_usage(QuantizeArgs { imgsz: Some(bad), ..base_args() }, false, "--imgsz");
         }
-    }
-
-    #[test]
-    fn quantize_rejects_invalid_selective_f32_flags_upfront() {
         for bad in [-0.01, 1.01, f64::NAN, f64::INFINITY] {
             assert_usage(QuantizeArgs { max_f32_macs: Some(bad), ..base_args() }, true, "--max-f32-macs");
         }
@@ -532,23 +523,25 @@ mod tests {
             &mut folo_core::rng::Rng::seed(1),
         )
         .unwrap();
-        v1.fuse().unwrap();
         let mut v2 = folo_vision::FoloV2Model::with_rng(
             folo_vision::FoloV2Config::new("n", 2).unwrap(),
             &mut folo_core::rng::Rng::seed(2),
         )
         .unwrap();
+        v1.fuse().unwrap();
         v2.fuse().unwrap();
         for (detector, stem) in [
             (Detector::V1(Box::new(v1)), "backbone.stem"),
             (Detector::V2(Box::new(v2)), "backbone.stem.conv"),
         ] {
-            validate_explicit_convs(&detector, &["neck.out5.cv2".into(), stem.into()])
-                .expect("neck.out5.cv2 and int8 stem must be accepted as eligible");
+            validate_explicit_convs(&detector, &["neck.out5.cv2".into(), stem.into()]).unwrap();
             let err = validate_explicit_convs(&detector, &["bogus.conv".into()]).unwrap_err();
             assert_eq!((err.exit, err.code.as_str()), (ExitCode::Usage, "usage"), "{err:?}");
-            assert!(err.message.contains("bogus.conv"), "{}", err.message);
-            assert!(err.hint.as_deref().unwrap_or("").contains("examples of eligible conv names"), "{err:?}");
+            assert!(
+                err.message.contains("bogus.conv")
+                    && err.hint.as_deref().unwrap_or("").contains("examples of eligible conv names"),
+                "{err:?}"
+            );
         }
     }
 

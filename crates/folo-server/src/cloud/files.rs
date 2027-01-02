@@ -7,13 +7,19 @@ use serde::Serialize;
 
 use crate::error::{Error, Result};
 
-pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    crate::util::write_atomic_file(path, bytes, true)
-}
-
 pub(crate) fn write_json_private<T: Serialize>(path: &Path, val: &T) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(val).expect("cloud files serialize");
     write_private(path, &bytes).map_err(|e| Error::io(format!("writing {}: {e}", path.display())))
+}
+
+pub(crate) struct RunLock {
+    _file: File,
+}
+
+crate::util::delegate_methods! {
+    pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> => crate::util::write_atomic_file(path, bytes, true);
+    pub(crate) fn lock_io(path: &Path) -> Result<File> => lock(path).map_err(|e| Error::io(format!("locking {}: {e}", path.display())));
+    pub(crate) fn run_lock_path(run_dir: &Path) -> PathBuf => run_dir.join("cloud.lock");
 }
 
 pub(crate) fn lock(path: &Path) -> std::io::Result<File> {
@@ -23,18 +29,6 @@ pub(crate) fn lock(path: &Path) -> std::io::Result<File> {
     let file = OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
     file.lock()?;
     Ok(file)
-}
-
-pub(crate) fn lock_io(path: &Path) -> Result<File> {
-    lock(path).map_err(|e| Error::io(format!("locking {}: {e}", path.display())))
-}
-
-pub(crate) struct RunLock {
-    _file: File,
-}
-
-pub(crate) fn run_lock_path(run_dir: &Path) -> PathBuf {
-    run_dir.join("cloud.lock")
 }
 
 pub(crate) fn try_lock_run(run_dir: &Path) -> std::io::Result<Option<RunLock>> {

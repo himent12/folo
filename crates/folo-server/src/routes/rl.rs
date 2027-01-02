@@ -109,8 +109,7 @@ struct PreviewParams {
 fn rl_sse_frames(sub: RlRunSseSubscription) -> impl Stream<Item = SseFrame> + Send {
     let resync = sub.resync;
     resync_sse_frames(sub.initial, sub.stream, move |_dropped, _rx, pending| {
-        let resync_fn = resync.as_ref()?;
-        let (status, new_rx) = resync_fn()?;
+        let (status, new_rx) = resync.as_ref()?()?;
         pending.push_back(SseFrame::rl(&RlEvent::Status(status)));
         Some(Some(new_rx))
     })

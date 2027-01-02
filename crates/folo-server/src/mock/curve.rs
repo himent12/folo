@@ -2,7 +2,7 @@
 
 use folo_api::{Arch, BestEpoch, ClassMetrics, Epoch, Loss, Step, TrainConfig, ValMetrics};
 
-use crate::util::noise;
+use crate::util::{delegate_methods, noise};
 
 /// Per-architecture constants: (params, GFLOPs, train imgs/s at 640 on the mock GPU, inference ms at 640).
 pub(super) fn arch_spec(arch: Arch) -> (u64, f64, f32, f64) {
@@ -27,11 +27,9 @@ pub(super) fn arch_spec_name(arch_name: &str, fallback: Arch) -> (u64, f64, f32,
     }
 }
 
-pub(super) fn r3(v: f32) -> f32 {
-    (v * 1000.0).round() / 1000.0
-}
-pub(super) fn r4(v: f32) -> f32 {
-    (v * 10_000.0).round() / 10_000.0
+delegate_methods! {
+    pub(super) fn r3(v: f32) -> f32 => (v * 1000.0).round() / 1000.0;
+    pub(super) fn r4(v: f32) -> f32 => (v * 10_000.0).round() / 10_000.0;
 }
 
 /// Deterministic metric curves of one run.
@@ -71,8 +69,22 @@ impl Curve {
         }
     }
 
-    pub(super) fn total_steps(&self) -> u64 {
-        self.epochs as u64 * self.spe
+    delegate_methods! {
+        pub(super) fn total_steps(&self) -> u64 => self.epochs as u64 * self.spe;
+        pub(super) fn real_epoch_s(&self) -> f64 => self.spe as f64 * self.batch as f64 / self.ips as f64 * 1.12;
+    }
+
+    pub(super) fn step_loss(&self, step: u64) -> Loss {
+        let (b, c, d) = self.base_loss(step as f32 / self.spe as f32);
+        let n = |k| 1.0 + 0.055 * noise(&[self.seed, step, k]);
+        let (b, c, d) = (b * n(1), c * n(2), d * n(3));
+        Loss { box_: r4(b), cls: r4(c), dfl: r4(d), total: r4(b + c + d) }
+    }
+
+    pub(super) fn best(&self, done: u32) -> Option<BestEpoch> {
+        (1..=done)
+            .map(|e| BestEpoch { epoch: e, map50_95: self.map50_95(e) })
+            .max_by(|a, b| a.map50_95.total_cmp(&b.map50_95).then(b.epoch.cmp(&a.epoch)))
     }
 
     pub(super) fn lr(&self, step: u64) -> f32 {
@@ -97,13 +109,6 @@ impl Curve {
         (boxl, cls, dfl)
     }
 
-    pub(super) fn step_loss(&self, step: u64) -> Loss {
-        let (b, c, d) = self.base_loss(step as f32 / self.spe as f32);
-        let n = |k: u64| 1.0 + 0.055 * noise(&[self.seed, step, k]);
-        let (b, c, d) = (b * n(1), c * n(2), d * n(3));
-        Loss { box_: r4(b), cls: r4(c), dfl: r4(d), total: r4(b + c + d) }
-    }
-
     pub(super) fn step(&self, step: u64, eta_s: f64) -> Step {
         let warm = (step as f32 / 8.0).min(1.0);
         let ips = self.ips * (0.6 + 0.4 * warm) * (1.0 + 0.03 * noise(&[self.seed, step, 9]));
@@ -117,10 +122,6 @@ impl Curve {
             steps_per_epoch: self.spe,
             epochs: self.epochs,
         }
-    }
-
-    pub(super) fn real_epoch_s(&self) -> f64 {
-        self.spe as f64 * self.batch as f64 / self.ips as f64 * 1.12
     }
 
     fn map50_95(&self, e: u32) -> f32 {
@@ -192,12 +193,6 @@ impl Curve {
         }
         let train_loss = Loss { box_: r4(s.box_), cls: r4(s.cls), dfl: r4(s.dfl), total: r4(s.total) };
         Epoch { epoch: e, train_loss, val: self.val(e), duration_s }
-    }
-
-    pub(super) fn best(&self, done: u32) -> Option<BestEpoch> {
-        (1..=done)
-            .map(|e| BestEpoch { epoch: e, map50_95: self.map50_95(e) })
-            .max_by(|a, b| a.map50_95.total_cmp(&b.map50_95).then(b.epoch.cmp(&a.epoch)))
     }
 }
 
@@ -279,17 +274,13 @@ mod tests {
         assert_eq!(at(&mut clock, 18.0).status, RunStatus::Stopped);
         let s = at(&mut clock, 21.0);
         assert_eq!((s.status, s.cycle), (RunStatus::Queued, 2));
-    }
 
-    #[test]
-    fn stop_sequence() {
-        let curve = Curve::new(2, 0.5, 1, &config(10), "folo-n", 10);
-        let mut clock = LiveClock::new(1.0, 0.0, 100.0, false, 0.0);
-        let t0 = clock.origin;
-        clock.stop_at = Some(5.0);
-        let s = clock.snap(&curve, t0 + Duration::from_secs_f64(5.5));
+        let mut once = LiveClock::new(1.0, 0.0, 100.0, false, 0.0);
+        let t1 = once.origin;
+        once.stop_at = Some(5.0);
+        let s = once.snap(&curve, t1 + Duration::from_secs_f64(5.5));
         assert_eq!((s.status, s.step), (RunStatus::Stopping, 50));
-        let s = clock.snap(&curve, t0 + Duration::from_secs_f64(8.0));
+        let s = once.snap(&curve, t1 + Duration::from_secs_f64(8.0));
         assert_eq!((s.status, s.step, s.finished.is_some()), (RunStatus::Stopped, 50, true));
     }
 

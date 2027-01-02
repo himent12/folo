@@ -202,10 +202,7 @@ mod tests {
     use folo_vision::semseg::SemSegEvaluator;
 
     use super::*;
-
-    fn names(names: &[&str]) -> Vec<String> {
-        names.iter().map(ToString::to_string).collect()
-    }
+    use crate::test_util::strs as names;
 
     #[test]
     fn the_largest_class_comes_first_and_none_is_called_0_percent() {

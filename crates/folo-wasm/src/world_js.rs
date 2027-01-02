@@ -6,10 +6,10 @@ use js_sys::{Promise, Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
 
 use crate::js_util::{
-    bytes_of, catch_crash, checked_rgba_len, copy_exact_rgba, is_js_array, js_err, js_opt_bool, js_opt_f32,
-    js_opt_u8, parse_dim, parse_optional_seed, parse_required_world_step_options, parse_seed_or,
-    parse_u32_handle, parse_world_action, parse_world_load_options_with_vae, parse_world_plan_options,
-    parse_world_step_options, plan_and_step_to_js, promise, read_js_array_len, set_js_props, to_js, zeroed,
+    bytes_of, catch_crash, checked_rgba_len, copy_exact_rgba, impl_world_js_common, is_js_array, js_err,
+    js_opt_bool, js_opt_f32, js_opt_u8, parse_dim, parse_optional_seed, parse_seed_or, parse_world_action,
+    parse_world_load_options_with_vae, parse_world_plan_options, parse_world_step_options,
+    plan_and_step_to_js, read_js_array_len, set_js_props, to_js, zeroed,
 };
 use crate::world::{WorldRuntime, WorldStepOutput};
 
@@ -19,14 +19,13 @@ pub struct FoloWorld {
     inner: Rc<WorldRuntime>,
 }
 
-impl FoloWorld {
-    fn run_gen<F: std::future::Future<Output = Result<JsValue, JsValue>> + 'static>(
-        &self,
-        f: impl FnOnce(Rc<WorldRuntime>, u64) -> F,
-    ) -> Promise {
-        promise(f(self.inner.clone(), self.inner.generation()))
-    }
-}
+impl_world_js_common!(
+    FoloWorld,
+    WorldRuntime,
+    restore: restore,
+    info_type: "WorldInfo",
+    info_doc: "Model architecture, action space, backend, precision, and runtime diagnostics."
+);
 
 #[wasm_bindgen]
 impl FoloWorld {
@@ -143,47 +142,9 @@ impl FoloWorld {
         })
     }
 
-    /// Clear any cached MPC warm-start distribution and reset the planner step counter.
-    #[wasm_bindgen(js_name = resetPlanner)]
-    pub fn reset_planner(&self) {
-        self.inner.reset_planner();
-    }
-
     /// Snapshot the current rollout state in O(1), returning a handle for `restore` / `dropSnapshot`.
     pub fn fork(&self) -> u32 {
         self.inner.fork()
-    }
-
-    /// Restore a previously forked snapshot handle without consuming it. (TypeScript: declared in `TS_TYPES`.)
-    #[wasm_bindgen(skip_typescript)]
-    pub fn restore(&self, handle: JsValue) -> Result<(), JsValue> {
-        self.inner.restore(parse_u32_handle(&handle, "restore")?).map_err(js_err)
-    }
-
-    /// Release a previously forked snapshot handle. (TypeScript: declared in `TS_TYPES`.)
-    #[wasm_bindgen(js_name = dropSnapshot, skip_typescript)]
-    pub fn drop_snapshot(&self, handle: JsValue) -> Result<(), JsValue> {
-        self.inner.drop_snapshot(parse_u32_handle(&handle, "dropSnapshot")?);
-        Ok(())
-    }
-
-    /// Update the default sampling configuration. (TypeScript: declared in `TS_TYPES`.)
-    #[wasm_bindgen(js_name = setSampleConfig, skip_typescript)]
-    pub fn set_sample_config(&self, options: JsValue) -> Result<(), JsValue> {
-        let opts = parse_required_world_step_options(&options, "setSampleConfig")?;
-        self.inner.set_sample_config(opts.solver, opts.denoise_steps, opts.cfg_scale).map_err(js_err)
-    }
-
-    /// Model architecture, action space, backend, precision, and runtime diagnostics.
-    #[wasm_bindgen(unchecked_return_type = "WorldInfo")]
-    pub fn info(&self) -> Result<JsValue, JsValue> {
-        to_js(&self.inner.info())
-    }
-
-    /// Active backend (`"webgpu"` or `"cpu"`).
-    #[wasm_bindgen(unchecked_return_type = "FoloBackend")]
-    pub fn backend(&self) -> String {
-        self.inner.backend().as_str().to_string()
     }
 }
 

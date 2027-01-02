@@ -29,9 +29,7 @@ use crate::output::ExitCode;
 pub(super) const SHAPES: [&str; 3] = ["circle", "ring", "square"];
 pub(super) const TURNED: [&str; 2] = ["bar", "arrow"];
 
-pub(super) fn names(names: &[&str]) -> Vec<String> {
-    names.iter().map(|n| (*n).to_string()).collect()
-}
+pub(super) use crate::test_util::strs as names;
 
 /// All weights of a model.
 pub(super) fn weights(model: &dyn Module) -> Vec<Vec<f32>> {
@@ -254,10 +252,9 @@ fn every_task_value_but_detect_has_its_training() {
 
 #[test]
 fn flags_that_a_task_does_not_use_are_refused_by_name() {
-    let given = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
     // `input` and `TrainArgs` are clap's groups.
-    check_flags("train", "pose", &given(&["input", "TrainArgs", "data"]), &["data"]).unwrap();
-    let e = check_flags("train", "pose", &given(&["data", "close_mosaic"]), &["data", "imgsz"]).unwrap_err();
+    check_flags("train", "pose", &names(&["input", "TrainArgs", "data"]), &["data"]).unwrap();
+    let e = check_flags("train", "pose", &names(&["data", "close_mosaic"]), &["data", "imgsz"]).unwrap_err();
     assert_eq!(e.message, "`folo train` does not use --close-mosaic for pose models");
     assert!(e.hint.unwrap().ends_with("take --data, --imgsz"));
 }

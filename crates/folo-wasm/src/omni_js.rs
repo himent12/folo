@@ -6,13 +6,11 @@ use js_sys::{Promise, Uint8Array};
 use serde_json::{Map, Value};
 use wasm_bindgen::prelude::*;
 
-use crate::detector::DetectOptions;
 use crate::js_util::{
-    bytes_of, catch_crash, check_bounded_int, js_err, js_opt_bool, js_opt_f32, js_opt_u8, js_present,
-    parse_bounded_usize, parse_load_options_with_vae, parse_options, parse_options_with_policy,
-    parse_required_world_step_options, parse_seed_or, parse_u32_handle, parse_world_action,
-    plan_and_step_to_js, prepare_rgba_input, promise, reject_omitted_js_field,
-    reject_omitted_omni_plan_field, set_js_props, to_js, validate_option_f64_ranges,
+    ImageCall, bytes_of, catch_crash, check_bounded_int, impl_world_js_common, js_err, js_opt_bool,
+    js_opt_f32, js_opt_u8, js_present, parse_bounded_usize, parse_load_options_with_vae,
+    parse_options_with_policy, parse_seed_or, parse_world_action, plan_and_step_to_js, prepare_rgba_input,
+    reject_omitted_js_field, reject_omitted_omni_plan_field, set_js_props, to_js, validate_option_f64_ranges,
     validate_world_load_option_ranges, validate_world_plan_option_ranges, validate_world_step_option_ranges,
 };
 use crate::omni::{
@@ -29,6 +27,14 @@ pub struct FoloOmni {
     inner: Rc<OmniRuntime>,
     pool: Rc<RgbaPool>,
 }
+
+impl_world_js_common!(
+    FoloOmni,
+    OmniRuntime,
+    restore: restore_snapshot,
+    info_type: "FoloOmniInfo",
+    info_doc: "Model architecture, capability flags, action space, backend, precision, and diagnostics."
+);
 
 #[wasm_bindgen]
 impl FoloOmni {
@@ -51,18 +57,6 @@ impl FoloOmni {
         .await
     }
 
-    /// Model architecture, capability flags, action space, backend, precision, and diagnostics.
-    #[wasm_bindgen(unchecked_return_type = "FoloOmniInfo")]
-    pub fn info(&self) -> Result<JsValue, JsValue> {
-        to_js(&self.inner.info())
-    }
-
-    /// Active execution backend (`"webgpu"` or `"cpu"`).
-    #[wasm_bindgen(unchecked_return_type = "FoloBackend")]
-    pub fn backend(&self) -> String {
-        self.inner.backend().as_str().to_string()
-    }
-
     /// Single-frame object detection on RGBA pixels. (TypeScript: declared in `TS_TYPES`.)
     #[wasm_bindgen(skip_typescript)]
     pub fn detect(
@@ -72,13 +66,12 @@ impl FoloOmni {
         height: Option<JsValue>,
         options_: Option<JsValue>,
     ) -> Promise {
-        let prepared = prepare_rgba_input(&image, width.as_ref(), height.as_ref(), "detect", &self.pool)
-            .and_then(|(buf, w, h)| Ok((buf, w, h, parse_options::<DetectOptions>(options_.as_ref())?)));
         let inner = self.inner.clone();
-        promise(async move {
-            let (rgba, w, h, opts) = prepared?;
-            to_js(&inner.detect_rgba(&rgba.buf, w, h, opts).await.map_err(js_err)?)
-        })
+        ImageCall { image, width, height, options: options_ }.run(
+            "detect",
+            &self.pool,
+            |rgba, w, h, opts| async move { inner.detect_rgba(&rgba.buf, w, h, opts).await },
+        )
     }
 
     /// Reset both rollout and temporal engines from a built-in environment. (TypeScript: declared in `TS_TYPES`.)
@@ -161,19 +154,6 @@ impl FoloOmni {
         self.inner.fork_snapshot().map_err(js_err)
     }
 
-    /// Restore a previously forked snapshot handle without consuming it. (TypeScript: declared in `TS_TYPES`.)
-    #[wasm_bindgen(skip_typescript)]
-    pub fn restore(&self, id: JsValue) -> Result<(), JsValue> {
-        self.inner.restore_snapshot(parse_u32_handle(&id, "restore")?).map_err(js_err)
-    }
-
-    /// Release a previously forked snapshot handle. (TypeScript: declared in `TS_TYPES`.)
-    #[wasm_bindgen(js_name = dropSnapshot, skip_typescript)]
-    pub fn drop_snapshot(&self, id: JsValue) -> Result<(), JsValue> {
-        self.inner.drop_snapshot(parse_u32_handle(&id, "dropSnapshot")?);
-        Ok(())
-    }
-
     /// Plan using Object-Aware MPC and execute the recommended action. (TypeScript: declared in `TS_TYPES`.)
     #[wasm_bindgen(js_name = planAndStep, skip_typescript)]
     pub fn plan_and_step(&self, options_: Option<JsValue>) -> Promise {
@@ -186,12 +166,6 @@ impl FoloOmni {
             let out = inner.plan_and_step_at(opts, Some(g)).await.map_err(js_err)?;
             plan_and_step_to_js(&out.plan, omni_step_output_to_js(out.step)?)
         })
-    }
-
-    /// Clear any cached MPC planner warm-start distribution and reset the planner step counter.
-    #[wasm_bindgen(js_name = resetPlanner)]
-    pub fn reset_planner(&self) {
-        self.inner.reset_planner();
     }
 
     /// Load a v1 or v2 `folo.task = "omni-rl"` policy from `.folo` bytes. (TypeScript: declared in `TS_TYPES`.)
@@ -226,22 +200,6 @@ impl FoloOmni {
             .unwrap_or(true);
         let seed = parse_seed_or(seed.as_ref(), "selectPolicyAction", self.inner.default_seed())?;
         to_js(&WorldActionValue::from(&self.inner.select_policy_action(greedy, seed).map_err(js_err)?))
-    }
-
-    /// Update the active default ODE sampling configuration. (TypeScript: declared in `TS_TYPES`.)
-    #[wasm_bindgen(js_name = setSampleConfig, skip_typescript)]
-    pub fn set_sample_config(&self, options: JsValue) -> Result<(), JsValue> {
-        let opts = parse_required_world_step_options(&options, "setSampleConfig")?;
-        self.inner.set_sample_config(opts.solver, opts.denoise_steps, opts.cfg_scale).map_err(js_err)
-    }
-}
-
-impl FoloOmni {
-    fn run_gen<F: std::future::Future<Output = Result<JsValue, JsValue>> + 'static>(
-        &self,
-        f: impl FnOnce(Rc<OmniRuntime>, u64) -> F,
-    ) -> Promise {
-        promise(f(self.inner.clone(), self.inner.generation()))
     }
 }
 

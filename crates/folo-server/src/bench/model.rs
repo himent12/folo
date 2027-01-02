@@ -107,6 +107,13 @@ pub fn resolve(m: &Model, classes: &[String]) -> Result<Resolved> {
 }
 
 impl Engine {
+    crate::util::delegate_methods! {
+        pub fn set_device(&self, device: String) => *self.device.lock().unwrap() = device;
+        pub fn drain(&self) -> Vec<Job> => self.queue.lock().unwrap().drain(..).collect();
+        pub fn wake(&self) => { let _q = lock(&self.queue); self.ready.notify_all(); };
+        pub fn wake_sweeper(&self) => { let mut e = lock(&self.sweep_lock); *e = e.wrapping_add(1); self.sweep_wake.notify_all(); };
+    }
+
     pub fn new(device: String, guard: Option<InferenceGuard>) -> Engine {
         Engine {
             device: Mutex::new(device),
@@ -122,18 +129,9 @@ impl Engine {
         }
     }
 
-    crate::util::delegate_methods! {
-        pub fn set_device(&self, device: String) => *self.device.lock().unwrap() = device;
-        pub fn drain(&self) -> Vec<Job> => self.queue.lock().unwrap().drain(..).collect();
-        pub fn wake(&self) => { let _q = lock(&self.queue); self.ready.notify_all(); };
-        pub fn wake_sweeper(&self) => { let mut e = lock(&self.sweep_lock); *e = e.wrapping_add(1); self.sweep_wake.notify_all(); };
-    }
-
     pub fn push(&self, job: Job) -> std::result::Result<(), Job> {
         let mut q = self.queue.lock().unwrap();
-        if self.closing.load(Ordering::SeqCst) {
-            return Err(job);
-        }
+        bail_if!(self.closing.load(Ordering::SeqCst), job);
         q.push_back(job);
         self.ready.notify_all();
         Ok(())
@@ -204,12 +202,6 @@ pub fn work(engine: Arc<Engine>) {
     }
 }
 
-pub struct Item {
-    pub id: String,
-    pub path: PathBuf,
-    pub boxes: Vec<BBox>,
-}
-
 pub(super) fn decode_variant(
     path: &Path,
     id: &str,
@@ -228,6 +220,41 @@ pub(super) fn decode_variant(
             Ok((folo_data::decode(&r.jpeg).map_err(|e| bad(&e))?, r.boxes))
         }
     }
+}
+
+fn to_bench(dets: Vec<folo_vision::Detection>, map: &[Option<u32>]) -> Vec<BenchDetection> {
+    dets.into_iter()
+        .filter_map(|d| {
+            Some(BenchDetection {
+                class: (*map.get(d.class as usize)?)?,
+                score: d.score,
+                x1: d.bbox.x1,
+                y1: d.bbox.y1,
+                x2: d.bbox.x2,
+                y2: d.bbox.y2,
+            })
+        })
+        .collect()
+}
+
+pub(super) fn set_progress(entry: &mut BenchEntry, done: u64, variant: Option<(Condition, u8)>) {
+    entry.progress.done = done;
+    (entry.progress.condition, entry.progress.severity) =
+        (variant.map(|v| v.0.id().to_string()), variant.map(|v| v.1));
+}
+
+pub fn passes(plan: &folo_api::BenchPlan, conditions: bool) -> Vec<Option<(Condition, u8)>> {
+    let mut out = vec![None];
+    if conditions {
+        out.extend(folo_bench::variants(plan).into_iter().map(Some));
+    }
+    out
+}
+
+pub struct Item {
+    pub id: String,
+    pub path: PathBuf,
+    pub boxes: Vec<BBox>,
 }
 
 fn predict(p: &Predictor, images: &[folo_data::Image]) -> Result<Vec<Vec<folo_vision::Detection>>> {
@@ -302,28 +329,6 @@ fn predict_pass(
         Ok(!cancel.load(Ordering::Relaxed))
     })?;
     Ok((ended && out.len() == items.len()).then_some(out))
-}
-
-fn to_bench(dets: Vec<folo_vision::Detection>, map: &[Option<u32>]) -> Vec<BenchDetection> {
-    dets.into_iter()
-        .filter_map(|d| {
-            let class = (*map.get(d.class as usize)?)?;
-            Some(BenchDetection {
-                class,
-                score: d.score,
-                x1: d.bbox.x1,
-                y1: d.bbox.y1,
-                x2: d.bbox.x2,
-                y2: d.bbox.y2,
-            })
-        })
-        .collect()
-}
-
-pub(super) fn set_progress(entry: &mut BenchEntry, done: u64, variant: Option<(Condition, u8)>) {
-    entry.progress.done = done;
-    (entry.progress.condition, entry.progress.severity) =
-        (variant.map(|v| v.0.id().to_string()), variant.map(|v| v.1));
 }
 
 fn run(engine: &Engine, job: Job) {
@@ -419,14 +424,6 @@ pub fn write_closed(
         }
     }
     entry
-}
-
-pub fn passes(plan: &folo_api::BenchPlan, conditions: bool) -> Vec<Option<(Condition, u8)>> {
-    let mut out = vec![None];
-    if conditions {
-        out.extend(folo_bench::variants(plan).into_iter().map(Some));
-    }
-    out
 }
 
 #[allow(clippy::too_many_arguments)]

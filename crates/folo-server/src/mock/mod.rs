@@ -203,9 +203,7 @@ impl MockStore {
                 "must be auto, cpu or gpu:<n>",
             ),
         ] {
-            if !ok {
-                return Err(invalid_config(format!("{f}: {why}")));
-            }
+            bail_if!(!ok, invalid_config(format!("{f}: {why}")));
         }
         if c.compute.is_none()
             && let Some(n) = gpu_ord
@@ -270,12 +268,10 @@ impl MockStore {
         }
         let check_nonempty = || {
             let m = ds.meta();
-            if m.classes.is_empty() || m.splits.train == 0 {
-                return Err(invalid_config(format!(
-                    "dataset_id: '{}' has no classes or no training images",
-                    m.id
-                )));
-            }
+            bail_if!(
+                m.classes.is_empty() || m.splits.train == 0,
+                invalid_config(format!("dataset_id: '{}' has no classes or no training images", m.id))
+            );
             Ok(())
         };
         if !for_create {

@@ -135,12 +135,10 @@ impl Renders {
         severity: u8,
         seed: u64,
     ) -> Result<Arc<Vec<u8>>> {
-        if !(1..=folo_api::BENCH_SEVERITIES).contains(&severity) {
-            return Err(decode_err(format!(
-                "severity must be 1..={}, got {severity}",
-                folo_api::BENCH_SEVERITIES
-            )));
-        }
+        bail_if!(
+            !(1..=folo_api::BENCH_SEVERITIES).contains(&severity),
+            decode_err(format!("severity must be 1..={}, got {severity}", folo_api::BENCH_SEVERITIES))
+        );
         self.variants.get_or_compute(format!("{}/{}/{}/{severity}", slot.id, im.id, condition.id()), || {
             let base = self.base_image(slot, im)?;
             let seed = conditions::variant_seed(seed, &im.id, condition, severity);

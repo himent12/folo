@@ -15,7 +15,7 @@ use rayon::prelude::*;
 use crate::error::Result;
 use crate::index::{read_image_with, write_atomic};
 use crate::store::ImageData;
-use crate::util::fnv1a;
+use crate::util::{delegate_methods, fnv1a};
 
 use super::job::{Job, Record, State, stem_key, unique_file_name};
 use super::splits::{LUMA_GRID_LEN, luma_grid_64x36, write_luma_sig};
@@ -30,8 +30,59 @@ const MAX_DECODE_PIXELS: u64 = 64_000_000;
 /// Maximum metadata-bearing uploads decoded concurrently to bound peak RAM.
 const DECODE_BATCH: usize = 4;
 
-fn skip(file: impl Into<String>, reason: impl Into<String>) -> SkippedImage {
-    SkippedImage { file: file.into(), reason: reason.into() }
+delegate_methods! {
+    fn skip(file: impl Into<String>, reason: impl Into<String>) -> SkippedImage => SkippedImage { file: file.into(), reason: reason.into() };
+}
+
+fn remove_record_files(job: &Job, r: &Record) {
+    if r.external.is_none() {
+        let _ = std::fs::remove_file(job.image_path(r));
+    }
+    let _ = std::fs::remove_file(job.luma_sig_path(&r.id));
+}
+
+fn check_reviewable(state: &State, image_id: &str, expect: Option<&str>, suffix: &str) -> Result<bool> {
+    let r = state.record(image_id)?;
+    if let Some(expect) = expect {
+        check_revision(image_id, &r.boxes, expect)?;
+    }
+    state.check_editable(image_id)?;
+    crate::util::ensure(r.status == LabelImageStatus::Labeled, || {
+        invalid(format!("image '{image_id}' has no labels to mark reviewed{suffix}"))
+    })?;
+    Ok(r.reviewed)
+}
+
+fn check_revision(image_id: &str, boxes: &[folo_api::BBox], expect: &str) -> Result<()> {
+    let now = label_box_revision(boxes);
+    crate::util::ensure(now == expect, || {
+        crate::error::Error::conflict(
+            "label_boxes_changed",
+            format!("image '{image_id}' has other boxes than revision {expect} (now {now})"),
+        )
+    })
+}
+
+fn images_at(job: &Job, path: &Path) -> Result<HashSet<String>> {
+    let Some(path) = Some(path).filter(|p| p.is_absolute()).and_then(|p| std::fs::canonicalize(p).ok())
+    else {
+        return Ok(HashSet::new());
+    };
+    let files: Vec<_> = job.live()?.file.images.iter().map(|r| (r.id.clone(), job.image_path(r))).collect();
+    Ok(files
+        .into_iter()
+        .filter(|(_, f)| std::fs::canonicalize(f).is_ok_and(|c| c == path))
+        .map(|(id, _)| id)
+        .collect())
+}
+
+fn restore_waiting<'a>(state: &mut State, total: Option<u64>, ids: impl IntoIterator<Item = &'a str>) {
+    if let (Some(run), Some(total)) = (state.file.run.as_mut(), total) {
+        run.total = total;
+    }
+    if let Some(active) = state.active.as_mut() {
+        active.waiting.extend(ids.into_iter().map(str::to_owned));
+    }
 }
 
 impl Labeler {
@@ -51,9 +102,7 @@ impl Labeler {
         let pid = std::process::id();
         let has_meta = validated.iter().any(|u| u.provenance.is_some() || u.boxes.is_some());
         let process = |u: Upload| {
-            if !folo_data::is_image_path(Path::new(&u.name)) {
-                return Err(skip(u.name, NOT_IMAGE));
-            }
+            bail_if!(!folo_data::is_image_path(Path::new(&u.name)), skip(u.name, NOT_IMAGE));
             let tmp = dir.join(format!(".upload-{pid}-{}", N.fetch_add(1, Ordering::Relaxed)));
             let fail = |name: String, reason: String| {
                 let _ = std::fs::remove_file(&tmp);
@@ -129,10 +178,19 @@ impl Labeler {
     pub fn add_folder(&self, id: &str, path: &str) -> Result<LabelImagesAdded> {
         let job = self.job(id)?;
         let folder = folder_path(path)?.ok_or_else(|| invalid("path must not be blank"))?;
-        if !folder.exists() {
-            return Err(path_not_found(&folder));
-        }
+        crate::util::ensure(folder.exists(), || path_not_found(&folder))?;
         self.add_folder_to(&job, &folder)
+    }
+
+    /// `GET /api/label/jobs/{id}/images` with only a status filter.
+    pub fn images(
+        &self,
+        id: &str,
+        status: Option<LabelImageStatus>,
+        offset: u64,
+        limit: u64,
+    ) -> Result<LabelImagePage> {
+        self.query(id, &LabelImageQuery { status, offset, limit, ..Default::default() })
     }
 
     pub(super) fn add_folder_to(&self, job: &Job, folder: &Path) -> Result<LabelImagesAdded> {
@@ -288,17 +346,6 @@ impl Labeler {
             job.emit_job(&state);
         }
         Ok(LabelImagesAdded { added, skipped, job: state.job() })
-    }
-
-    /// `GET /api/label/jobs/{id}/images` with only a status filter.
-    pub fn images(
-        &self,
-        id: &str,
-        status: Option<LabelImageStatus>,
-        offset: u64,
-        limit: u64,
-    ) -> Result<LabelImagePage> {
-        self.query(id, &LabelImageQuery { status, offset, limit, ..Default::default() })
     }
 
     /// `GET /api/label/jobs/{id}/images`: the images that pass every filter of `q`, paged.
@@ -481,48 +528,6 @@ impl Labeler {
 pub const MAX_REVIEW: usize = 1000;
 const FAILED_FIRST: usize = 20;
 
-fn remove_record_files(job: &Job, r: &Record) {
-    if r.external.is_none() {
-        let _ = std::fs::remove_file(job.image_path(r));
-    }
-    let _ = std::fs::remove_file(job.luma_sig_path(&r.id));
-}
-
-fn check_reviewable(state: &State, image_id: &str, expect: Option<&str>, suffix: &str) -> Result<bool> {
-    let r = state.record(image_id)?;
-    if let Some(expect) = expect {
-        check_revision(image_id, &r.boxes, expect)?;
-    }
-    state.check_editable(image_id)?;
-    if r.status != LabelImageStatus::Labeled {
-        return Err(invalid(format!("image '{image_id}' has no labels to mark reviewed{suffix}")));
-    }
-    Ok(r.reviewed)
-}
-
-fn restore_waiting<'a>(state: &mut State, total: Option<u64>, ids: impl IntoIterator<Item = &'a str>) {
-    if let (Some(run), Some(total)) = (state.file.run.as_mut(), total) {
-        run.total = total;
-    }
-    if let Some(active) = state.active.as_mut() {
-        for id in ids {
-            active.waiting.insert(id.to_owned());
-        }
-    }
-}
-
-fn check_revision(image_id: &str, boxes: &[folo_api::BBox], expect: &str) -> Result<()> {
-    let now = label_box_revision(boxes);
-    if now == expect {
-        Ok(())
-    } else {
-        Err(crate::error::Error::conflict(
-            "label_boxes_changed",
-            format!("image '{image_id}' has other boxes than revision {expect} (now {now})"),
-        ))
-    }
-}
-
 /// Filter and page of `GET /api/label/jobs/{id}/images` ([`Labeler::query`]).
 #[derive(Clone, Debug, Default)]
 pub struct LabelImageQuery {
@@ -555,24 +560,9 @@ enum Source {
     Upload { tmp: PathBuf, hash: u64 },
 }
 impl Source {
-    fn discard(&self) {
-        if let Source::Upload { tmp, .. } = self {
-            let _ = std::fs::remove_file(tmp);
-        }
+    delegate_methods! {
+        fn discard(&self) => if let Source::Upload { tmp, .. } = self { let _ = std::fs::remove_file(tmp); };
     }
-}
-
-fn images_at(job: &Job, path: &Path) -> Result<HashSet<String>> {
-    let Some(path) = Some(path).filter(|p| p.is_absolute()).and_then(|p| std::fs::canonicalize(p).ok())
-    else {
-        return Ok(HashSet::new());
-    };
-    let files: Vec<_> = job.live()?.file.images.iter().map(|r| (r.id.clone(), job.image_path(r))).collect();
-    Ok(files
-        .into_iter()
-        .filter(|(_, f)| std::fs::canonicalize(f).is_ok_and(|c| c == path))
-        .map(|(id, _)| id)
-        .collect())
 }
 
 fn nothing_found(path: &Path, others: &BTreeSet<String>) -> SkippedImage {

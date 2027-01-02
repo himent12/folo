@@ -206,7 +206,7 @@ fn rollout_with_model<M: OmniModel>(
         out.human(format!(
             "  step {:>3}  action={action_desc}  dets={:<3}{rew_s}{done_s}{psnr_s}  {step_ms:.2} ms",
             step.step,
-            anticipated.len(),
+            anticipated.len()
         ));
     }
 
@@ -226,12 +226,8 @@ fn rollout_with_model<M: OmniModel>(
         "fps": fps, "has_ground_truth": inputs.gt_frames.is_some(),
         "out_dir": args.out_dir.as_deref().map(json::path), "saved_frames": saved_frames, "seconds": secs,
     }));
-    out.human(format!(
-        "omni rollout ({source_kind}, {} {} steps)  {} step(s)  {mean_step_ms:.2} ms/step ({fps:.1} FPS) in {secs:.2}s",
-        solver_name(solver),
-        denoise_steps,
-        inputs.actions.len(),
-    ));
+    let slv = solver_name(solver);
+    out.human(format!("omni rollout ({source_kind}, {slv} {denoise_steps} steps)  {} step(s)  {mean_step_ms:.2} ms/step ({fps:.1} FPS) in {secs:.2}s", inputs.actions.len()));
     Ok(())
 }
 

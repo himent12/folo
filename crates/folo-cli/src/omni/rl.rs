@@ -207,23 +207,25 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
 
     let action_space = train_ds.action_space().clone();
     let action_space_desc = describe_action_space(&action_space);
-    out.human(format!(
-        "training omni-rl policy ({}, latent={}, sota={}, ranked={}, features={}, q_critic={}, simnorm={}, bins={}, iters={}, B={}, H={}, hidden={}, critics={}, device={}, amp={})",
+    let (sc, lat, dev, q, sn, bins) = (
         meta.model.scale.as_str(),
         meta.model.latent_space,
-        args.sota,
-        args.ranked,
-        feature_mode_label,
+        device_label(device),
         ac_cfg.use_q_critic,
         ac_cfg.simnorm_groups,
         ac_cfg.twohot.num_bins,
+    );
+    let (it, bs, hz, hd, cr, amp) = (
         train_cfg.iterations,
         train_cfg.batch_size,
         train_cfg.imagination_horizon,
         ac_cfg.hidden_dim,
         ac_cfg.num_critics,
-        device_label(device),
         train_cfg.amp,
+    );
+    out.human(format!(
+        "training omni-rl policy ({sc}, latent={lat}, sota={}, ranked={}, features={feature_mode_label}, q_critic={q}, simnorm={sn}, bins={bins}, iters={it}, B={bs}, H={hz}, hidden={hd}, critics={cr}, device={dev}, amp={amp})",
+        args.sota, args.ranked
     ));
 
     let (batch_size, horizon) = (train_cfg.batch_size, train_cfg.imagination_horizon);
@@ -265,15 +267,10 @@ pub(super) fn rl_train(args: OmniRlTrainArgs, out: Out) -> Result<(), CliError> 
         "actor_lr": actor_lr, "critic_lr": critic_lr, "hidden_dim": ac_cfg.hidden_dim,
         "critics": ac_cfg.num_critics, "report": report, "elapsed_s": elapsed_s,
     }));
+    let (r, out_p) = (&report, json::path(&args.output));
     out.human(format!(
-        "omni rl-train complete: {} iter(s), actor_steps={}, critic_steps={}, critic_loss={:.4}, actor_loss={:.4}, imagined_ret={:+.3} -> {} in {elapsed_s:.2}s",
-        report.iterations_completed,
-        report.actor_steps,
-        report.critic_steps,
-        report.final_critic_loss,
-        report.final_actor_loss,
-        report.final_imagined_return,
-        json::path(&args.output),
+        "omni rl-train complete: {} iter(s), actor_steps={}, critic_steps={}, critic_loss={:.4}, actor_loss={:.4}, imagined_ret={:+.3} -> {out_p} in {elapsed_s:.2}s",
+        r.iterations_completed, r.actor_steps, r.critic_steps, r.final_critic_loss, r.final_actor_loss, r.final_imagined_return
     ));
     Ok(())
 }

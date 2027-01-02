@@ -109,9 +109,7 @@ impl WorldRuntime {
         height: u32,
         seed: Option<u64>,
     ) -> Result<(), String> {
-        if frames_rgba.is_empty() {
-            return Err("reset_rgba: frames cannot be empty".into());
-        }
+        bail_if!(frames_rgba.is_empty(), "reset_rgba: frames cannot be empty".into());
         let target_size = self.inner.borrow().engine.config().image_size;
         let mut scratch = RgbaScratch::default();
         let images = frames_rgba

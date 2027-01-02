@@ -64,9 +64,29 @@ pub fn cpu_simd() -> CpuSimd {
     }
 }
 
-/// Device capabilities for `device: auto` (f16, tensor cores, `amp`).
-pub fn capabilities() -> folo_api::Capabilities {
-    crate::engine::capabilities()
+crate::util::delegate_methods! {
+    /// Device capabilities for `device: auto` (f16, tensor cores, `amp`).
+    pub fn capabilities() -> folo_api::Capabilities => crate::engine::capabilities();
+    fn ready(pair: (System, Instant)) -> Probe => Probe::Ready { sys: Box::new(pair.0), measured_from: pair.1, last: None };
+}
+
+fn cpu_name(sys: &System) -> String {
+    sys.cpus()
+        .first()
+        .map(|c| c.brand().trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".into())
+}
+
+fn new_system() -> (System, Instant) {
+    (
+        System::new_with_specifics(
+            RefreshKind::nothing()
+                .with_cpu(CpuRefreshKind::nothing().with_cpu_usage())
+                .with_memory(MemoryRefreshKind::nothing().with_ram()),
+        ),
+        Instant::now(),
+    )
 }
 
 /// Comma-separated list of available FOLO devices for error hints.
@@ -111,14 +131,6 @@ pub fn host_info() -> HostInfo {
         memory_total_bytes: sys.total_memory(),
         memory_available_bytes: sys.available_memory(),
     }
-}
-
-fn cpu_name(sys: &System) -> String {
-    sys.cpus()
-        .first()
-        .map(|c| c.brand().trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".into())
 }
 
 /// Stateful host CPU and memory sampler initialized off-thread to avoid startup stalls.
@@ -168,19 +180,6 @@ enum Probe {
     Ready { sys: Box<System>, measured_from: Instant, last: Option<(f32, Duration)> },
 }
 
-fn new_system() -> (System, Instant) {
-    let sys = System::new_with_specifics(
-        RefreshKind::nothing()
-            .with_cpu(CpuRefreshKind::nothing().with_cpu_usage())
-            .with_memory(MemoryRefreshKind::nothing().with_ram()),
-    );
-    (sys, Instant::now())
-}
-
-fn ready((sys, measured_from): (System, Instant)) -> Probe {
-    Probe::Ready { sys: Box::new(sys), measured_from, last: None }
-}
-
 impl Default for SystemProbe {
     fn default() -> Self {
         SystemProbe::with_setup(new_system)
@@ -216,9 +215,9 @@ impl SystemProbe {
         self.ready_to_read(&mut probe);
     }
 
-    /// Samples current CPU and memory usage.
-    pub fn sample(&self) -> (CpuInfo, MemoryInfo) {
-        self.sample_over().0
+    crate::util::delegate_methods! {
+        /// Samples current CPU and memory usage.
+        pub fn sample(&self) -> (CpuInfo, MemoryInfo) => self.sample_over().0;
     }
 
     fn sample_over(&self) -> ((CpuInfo, MemoryInfo), Duration) {

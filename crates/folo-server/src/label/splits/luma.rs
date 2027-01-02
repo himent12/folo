@@ -89,11 +89,10 @@ pub fn luma_grids_near_duplicate(a: &[u8; LUMA_GRID_LEN], b: &[u8; LUMA_GRID_LEN
     true
 }
 
-/// Reads a persisted raw `2304`-byte luminance grid sidecar if present and well-formed.
-pub(crate) fn read_luma_sig(path: &Path) -> Option<Arc<[u8; LUMA_GRID_LEN]>> {
-    let bytes = std::fs::read(path).ok()?;
-    let arr: [u8; LUMA_GRID_LEN] = bytes.try_into().ok()?;
-    Some(Arc::new(arr))
+crate::util::delegate_methods! {
+    /// Reads a persisted raw `2304`-byte luminance grid sidecar if present and well-formed.
+    pub(crate) fn read_luma_sig(path: &Path) -> Option<Arc<[u8; LUMA_GRID_LEN]>> =>
+        std::fs::read(path).ok()?.try_into().ok().map(Arc::new);
 }
 
 /// Persists a raw `2304`-byte luminance grid sidecar atomically.
@@ -102,6 +101,21 @@ pub(crate) fn write_luma_sig(path: &Path, sig: &[u8; LUMA_GRID_LEN]) -> std::io:
         std::fs::create_dir_all(parent)?;
     }
     write_atomic(path, sig)
+}
+
+pub(super) fn compute_min_cross_split_dhash(
+    train: &[SplitCandidate],
+    val: &[SplitCandidate],
+    test: &[SplitCandidate],
+) -> Option<u32> {
+    [(train, val), (train, test), (val, test)]
+        .into_iter()
+        .flat_map(|(l, r)| {
+            l.iter().filter_map(|a| a.dhash).flat_map(move |ah| {
+                r.iter().filter_map(|b| b.dhash).map(move |bh| folo_data::hamming_distance(ah, bh))
+            })
+        })
+        .min()
 }
 
 struct HydratedHash {
@@ -194,9 +208,7 @@ pub(super) fn hydrate_verified_hashes(
                 }
                 Ok(None) => {}
                 Err(err) => {
-                    if strict {
-                        return Err(err.into_api_error(true, "reading", &c.item.source));
-                    }
+                    bail_if!(strict, err.into_api_error(true, "reading", &c.item.source));
                     if failed_reasons.len() < 3 {
                         failed_reasons.push(err.to_string());
                     } else {
@@ -278,24 +290,4 @@ pub(super) fn deduplicate_splits(
     filter_split(train);
     filter_split(val);
     dropped
-}
-
-pub(super) fn compute_min_cross_split_dhash(
-    train: &[SplitCandidate],
-    val: &[SplitCandidate],
-    test: &[SplitCandidate],
-) -> Option<u32> {
-    let mut min_d: Option<u32> = None;
-    for (left, right) in [(train, val), (train, test), (val, test)] {
-        for a in left {
-            let Some(ah) = a.dhash else { continue };
-            for b in right {
-                if let Some(bh) = b.dhash {
-                    let d = folo_data::hamming_distance(ah, bh);
-                    min_d = Some(min_d.map_or(d, |m| m.min(d)));
-                }
-            }
-        }
-    }
-    min_d
 }

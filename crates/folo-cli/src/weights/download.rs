@@ -261,9 +261,7 @@ fn fetch(
             Attempt::Refused(r) => return Ok(Some(r)),
             Attempt::Fatal(e) => return Err(e),
             Attempt::Retryable { err, summary, retry_after } => {
-                if attempt == MAX_RETRIES {
-                    return Err(err);
-                }
+                bail_if!(attempt == MAX_RETRIES, err);
                 let delay = backoff_delay(attempt, base, retry_after);
                 out.human(format!(
                     "{name}: {summary}; retrying ({}/{MAX_RETRIES}) in {} ...",
@@ -369,7 +367,11 @@ fn gh(repo: &str, tag: &str, files: &[&str], dir: &Path, refused: &Refused) -> R
         ))
     })?;
     if !status.success() {
-        return Err(rt_err("gh_failed", format!("{not_public}, and `gh release download {tag} --repo {repo}` failed ({status})")).hint(format!(
+        return Err(rt_err(
+            "gh_failed",
+            format!("{not_public}, and `gh release download {tag} --repo {repo}` failed ({status})"),
+        )
+        .hint(format!(
             "check `gh auth status`, and that `gh release view {tag} --repo {repo}` shows the release (a draft only to the repository's writers)"
         )));
     }

@@ -82,8 +82,8 @@ impl Catalog {
         }
     }
 
-    pub(super) fn unread(why: &str) -> Catalog {
-        Catalog { no_lean: Some(format!("{why}: {COSTS_MORE}")), ..Catalog::default() }
+    crate::util::delegate_methods! {
+        pub(super) fn unread(why: &str) -> Catalog => Catalog { no_lean: Some(format!("{why}: {COSTS_MORE}")), ..Catalog::default() };
     }
 
     pub(super) fn check_fast(&self, model: Option<&str>) -> Result<(), String> {
@@ -91,14 +91,10 @@ impl Catalog {
             return Err(why.clone());
         }
         match model.or(self.default.as_deref()) {
-            Some(model) if self.fast.iter().any(|m| m == model) => Ok(()),
-            Some(model) => Err(format!("Codex's model catalog lists no faster service tier for {model}")),
-            None => Err(
-                "Codex's model catalog could not be read, so FOLO cannot tell whether the model offers a \
-                 faster service tier"
-                    .into(),
-            ),
-        }
+                Some(model) if self.fast.iter().any(|m| m == model) => Ok(()),
+                Some(model) => Err(format!("Codex's model catalog lists no faster service tier for {model}")),
+                None => Err("Codex's model catalog could not be read, so FOLO cannot tell whether the model offers a faster service tier".into()),
+            }
     }
 }
 

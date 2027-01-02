@@ -115,9 +115,7 @@ pub(super) fn non_empty_suffix(detail: &str) -> String {
 
 /// Checks that `ffmpeg` exists and is runnable before starting video decode or `--save-video` encoding.
 pub(super) fn probe_ffmpeg(ffmpeg_bin: &Path) -> Result<(), CliError> {
-    if is_missing_windows_batch(ffmpeg_bin) {
-        return Err(ffmpeg_not_found_err(ffmpeg_bin));
-    }
+    bail_if!(is_missing_windows_batch(ffmpeg_bin), ffmpeg_not_found_err(ffmpeg_bin));
     let mut cmd = Command::new(ffmpeg_bin);
     isolate_subprocess(&mut cmd);
     let out = cmd
@@ -434,9 +432,7 @@ fn probe_video(
                     last_err = sanitize_ffmpeg_stderr(&stderr, raw_url, safe_label);
                 }
                 // If `ffprobe` genuinely ran and reported a stream error, avoid doubling latency on remote URLs.
-                if !status.success() && !last_err.is_empty() {
-                    return Err(failed(&last_err));
-                }
+                bail_if!(!status.success() && !last_err.is_empty(), failed(&last_err));
             }
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             Err(e) if e.kind() == ErrorKind::Interrupted => {
@@ -449,14 +445,10 @@ fn probe_video(
         }
     }
 
-    if ran_ffprobe && !last_err.is_empty() {
-        return Err(failed(&last_err));
-    }
+    bail_if!(ran_ffprobe && !last_err.is_empty(), failed(&last_err));
 
     // Fallback: inspect `ffmpeg -i <input>` stderr when `ffprobe` is not installed alongside `ffmpeg`.
-    if is_missing_windows_batch(ffmpeg_bin) {
-        return Err(ffmpeg_not_found_err(ffmpeg_bin));
-    }
+    bail_if!(is_missing_windows_batch(ffmpeg_bin), ffmpeg_not_found_err(ffmpeg_bin));
     let mut cmd = Command::new(ffmpeg_bin);
     cmd.args(["-hide_banner", "-nostdin"]);
     target.transport(&mut cmd, timeout);
@@ -541,12 +533,10 @@ impl FfmpegVideoSource {
         let (resolved, camera);
         let input_arg = match &target {
             StreamTarget::VideoFile(path) => {
-                if path.is_dir() {
-                    return Err(rt_err(
-                        "stream_error",
-                        format!("{} is a directory, not a video file", json::path(path)),
-                    ));
-                }
+                bail_if!(
+                    path.is_dir(),
+                    rt_err("stream_error", format!("{} is a directory, not a video file", json::path(path)),)
+                );
                 resolved = resolve_existing_path(path);
                 resolved.as_os_str()
             }
@@ -582,9 +572,7 @@ impl FfmpegVideoSource {
             .hint("set `FOLO_VIDEO_MAX_FRAME_BYTES` to raise the decoded RGB24 frame size limit"));
         }
 
-        if is_missing_windows_batch(ffmpeg_bin) {
-            return Err(ffmpeg_not_found_err(ffmpeg_bin));
-        }
+        bail_if!(is_missing_windows_batch(ffmpeg_bin), ffmpeg_not_found_err(ffmpeg_bin));
         // The time of a frame in a file is its number divided by this rate.
         let mut fps = probe.fps;
         if probe.uneven && !target.is_live() {

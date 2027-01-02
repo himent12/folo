@@ -434,6 +434,12 @@ impl ProfileOptions {
     }
 }
 
+macro_rules! opt_or {
+    ($src:expr, $def:expr, $ty:ident { $($pre:tt)* } [$($f:ident),* $(,)?]) => {
+        $ty { $($pre)* $($f: $src.$f.unwrap_or($def.$f),)* }
+    };
+}
+
 impl TrackerOptions {
     pub(crate) fn parse(raw: Option<&str>, kind: TrackerKind) -> FfiResult<TrackerConfig> {
         let o: Self = parse_options(raw, "tracker")?;
@@ -461,27 +467,16 @@ impl TrackerOptions {
             TrackerKind::BotSort => {
                 reject_unused("BoT-SORT", &ocsort)?;
                 let d = BotSortConfig::default();
-                TrackerConfig::BotSort(BotSortConfig {
-                    track,
-                    fuse_score: o.fuse_score.unwrap_or(d.fuse_score),
-                    gmc: o.gmc.unwrap_or(d.gmc),
-                    with_reid: o.with_reid.unwrap_or(d.with_reid),
-                    proximity_iou: o.proximity_iou.unwrap_or(d.proximity_iou),
-                    appearance_dist: o.appearance_dist.unwrap_or(d.appearance_dist),
-                    appearance_momentum: o.appearance_momentum.unwrap_or(d.appearance_momentum),
-                    duplicate_iou: o.duplicate_iou.unwrap_or(d.duplicate_iou),
-                })
+                TrackerConfig::BotSort(opt_or!(o, d, BotSortConfig { track, } [
+                    fuse_score, gmc, with_reid, proximity_iou, appearance_dist, appearance_momentum, duplicate_iou
+                ]))
             }
             TrackerKind::OcSort => {
                 reject_unused("OC-SORT", &botsort)?;
                 let d = OcSortConfig::default();
-                TrackerConfig::OcSort(OcSortConfig {
-                    track,
-                    delta_t: o.delta_t.unwrap_or(d.delta_t),
-                    inertia: o.inertia.unwrap_or(d.inertia),
-                    use_low_scores: o.use_low_scores.unwrap_or(d.use_low_scores),
-                    gmc: o.gmc.unwrap_or(d.gmc),
-                })
+                TrackerConfig::OcSort(
+                    opt_or!(o, d, OcSortConfig { track, } [delta_t, inertia, use_low_scores, gmc]),
+                )
             }
         };
         cfg.validate().map_err(FfiError::from_vision)?;
@@ -490,20 +485,13 @@ impl TrackerOptions {
 
     /// The thresholds of every tracker.
     fn shared(&self) -> TrackConfig {
-        let o = self;
         let d = TrackConfig::default();
-        let high_thresh = o.high_thresh.unwrap_or(d.high_thresh);
-        TrackConfig {
+        let high_thresh = self.high_thresh.unwrap_or(d.high_thresh);
+        opt_or!(self, d, TrackConfig {
             high_thresh,
-            low_thresh: o.low_thresh.unwrap_or_else(|| d.low_thresh.min(high_thresh)),
-            new_track_thresh: o.new_track_thresh.unwrap_or_else(|| d.new_track_thresh.max(high_thresh)),
-            match_iou: o.match_iou.unwrap_or(d.match_iou),
-            second_match_iou: o.second_match_iou.unwrap_or(d.second_match_iou),
-            tentative_match_iou: o.tentative_match_iou.unwrap_or(d.tentative_match_iou),
-            track_buffer: o.track_buffer.unwrap_or(d.track_buffer),
-            min_hits: o.min_hits.unwrap_or(d.min_hits),
-            class_aware: o.class_aware.unwrap_or(d.class_aware),
-        }
+            low_thresh: self.low_thresh.unwrap_or_else(|| d.low_thresh.min(high_thresh)),
+            new_track_thresh: self.new_track_thresh.unwrap_or_else(|| d.new_track_thresh.max(high_thresh)),
+        } [match_iou, second_match_iou, tentative_match_iou, track_buffer, min_hits, class_aware])
     }
 }
 

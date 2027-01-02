@@ -95,8 +95,8 @@ impl Codex {
         )
     }
 
-    fn refused(&self, catalog: &Catalog) -> bool {
-        self.lean_refused.lock().unwrap().contains(&catalog.version)
+    crate::util::delegate_methods! {
+        fn refused(&self, catalog: &Catalog) -> bool => self.lean_refused.lock().unwrap().contains(&catalog.version);
     }
 
     fn refuse(&self, catalog: &Catalog) {
@@ -116,11 +116,16 @@ impl Codex {
     }
 }
 
+crate::util::delegate_methods! {
+    fn toml_string(s: &str) -> String => if s.contains('\'') { format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")) } else { format!("'{s}'") };
+}
+
 fn with_lean_fallback(
     catalog: Option<&str>,
     refuse: impl FnOnce(),
-    mut call: impl FnMut(Option<&str>) -> Result<Output, AgentError>,
+    call: impl FnMut(Option<&str>) -> Result<Output, AgentError>,
 ) -> Result<Output, AgentError> {
+    let mut call = call;
     let out = call(catalog)?;
     if catalog.is_some() && refused_catalog(&out) {
         refuse();
@@ -153,12 +158,10 @@ impl Agent for Codex {
     fn notice(&self) -> Option<String> {
         let catalog = self.catalog();
         if self.refused(&catalog) {
-            return Some(format!(
-                "Codex {} refused FOLO's lean model catalog: {COSTS_MORE}",
-                catalog.version
-            ));
+            Some(format!("Codex {} refused FOLO's lean model catalog: {COSTS_MORE}", catalog.version))
+        } else {
+            catalog.no_lean
         }
-        catalog.no_lean
     }
 
     fn label(&self, req: &AgentRequest<'_>) -> Result<AgentReply, AgentError> {
@@ -253,12 +256,4 @@ fn command(path: &Path, req: &AgentRequest<'_>, files: &Files) -> Command {
         .args(files.images.iter().flat_map(|img| [std::ffi::OsStr::new("--image"), img.as_os_str()]))
         .arg("-");
     cmd
-}
-
-fn toml_string(s: &str) -> String {
-    if s.contains('\'') {
-        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
-    } else {
-        format!("'{s}'")
-    }
 }

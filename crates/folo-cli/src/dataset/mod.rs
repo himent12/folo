@@ -185,9 +185,7 @@ pub(crate) fn ensure_empty_output(dir: &Path) -> Result<(), CliError> {
     } else {
         dir.exists() || std::fs::symlink_metadata(dir).is_ok()
     };
-    if busy {
-        return Err(output_exists(dir, dir.join(folo_data::unfinished::MARKER).exists()));
-    }
+    bail_if!(busy, output_exists(dir, dir.join(folo_data::unfinished::MARKER).exists()));
     Ok(())
 }
 
@@ -433,14 +431,9 @@ fn convert(args: ConvertArgs, out: Out) -> Result<(), CliError> {
         secs,
     ));
     let [train, val, test] = done.splits;
-    out.human(format!(
-        "converted {} {} → {} at {} ({train} train / {val} val / {test} test images, {} boxes) in {secs:.1}s",
-        format_name(ds.format),
-        json::path(&args.input),
-        format_name(to),
-        json::path(&done.root),
-        done.boxes
-    ));
+    let (ff, ip, tf, op) =
+        (format_name(ds.format), json::path(&args.input), format_name(to), json::path(&done.root));
+    out.human(format!("converted {ff} {ip} → {tf} at {op} ({train} train / {val} val / {test} test images, {} boxes) in {secs:.1}s", done.boxes));
     warn_skipped(skipped, &args.input, out);
     Ok(())
 }

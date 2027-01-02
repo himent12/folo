@@ -68,6 +68,10 @@ crate::util::delegate_methods! {
     fn api_backend(name: &str) -> Option<GpuBackend> => match name { "Vulkan" => Some(GpuBackend::Vulkan), "Dx12" => Some(GpuBackend::Dx12), "Metal" => Some(GpuBackend::Metal), _ => None };
     /// True when tensor-core kernels are active on `device`.
     pub fn tensor_cores_on(device: Device) -> bool => folo_gpu::context_for(device).is_some_and(|c| c.tensor_cores());
+    /// Reads a detector's `.folo` file into memory.
+    pub fn read_model_file(path: &Path) -> Result<ModelFile> => ModelFile::from_bytes(read_weights(path)?).map_err(nn_error);
+    /// The file now holds a model of another task than when the request looked it up.
+    fn replaced() -> Error => Error::internal("the model's file was replaced during the request").hint("send the request again");
 }
 
 fn init_gpu_for(device: &str) {
@@ -76,6 +80,103 @@ fn init_gpu_for(device: &str) {
         && let Err(e) = folo_gpu::init()
     {
         tracing::debug!("no GPU backend: {e}");
+    }
+}
+
+/// Human-readable device description for `Run.device`.
+pub fn describe(device: Device) -> String {
+    match device {
+        Device::Cpu => format!("{} (cpu)", crate::system::host_info().cpu_name),
+        Device::Gpu(_) => folo_gpu::GpuContext::shared().map_or_else(
+            |_| device.to_string(),
+            |ctx| format!("{} ({})", ctx.summary().name, ctx.summary().backend.to_ascii_lowercase()),
+        ),
+    }
+}
+
+fn adapter_rank(a: &folo_gpu::AdapterSummary) -> (u8, u8) {
+    (
+        match a.device_type.as_str() {
+            "DiscreteGpu" => 0,
+            "IntegratedGpu" => 1,
+            "VirtualGpu" => 2,
+            _ => 3,
+        },
+        u8::from(!matches!(a.backend.as_str(), "Vulkan" | "Metal")),
+    )
+}
+
+/// The bytes of a weights file (read, not mapped, so that Windows checkpoints can be replaced in place).
+pub(crate) fn read_weights(path: &Path) -> Result<Vec<u8>> {
+    std::fs::read(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            Error::new(
+                StatusCode::NOT_FOUND,
+                "model_not_found",
+                format!("{} no longer exists", path.display()),
+            )
+        } else {
+            Error::internal(format!("reading {}: {e}", path.display()))
+        }
+    })
+}
+
+/// Throughput-table [`crate::throughput::DeviceId`] for `device`.
+pub fn device_id(device: Device) -> crate::throughput::DeviceId {
+    static CPU_NAME: OnceLock<String> = OnceLock::new();
+    let device_name = match device {
+        Device::Cpu => CPU_NAME.get_or_init(|| crate::system::host_info().cpu_name).clone(),
+        Device::Gpu(_) => {
+            folo_gpu::context_for(device).map_or_else(|| device.to_string(), |c| c.summary().name.clone())
+        }
+    };
+    crate::throughput::DeviceId { device: device.to_string(), device_name }
+}
+
+/// Releases pooled GPU memory back to the driver if a context exists for `device`.
+pub fn release_gpu_memory(device: Device) {
+    if let Some(ctx) = (!device.is_cpu()).then(|| folo_gpu::context_for(device)).flatten() {
+        match ctx.release_memory() {
+            Ok(bytes) if bytes > 0 => tracing::debug!(
+                "released {:.1} MiB of pooled GPU memory on {device}",
+                bytes as f64 / (1 << 20) as f64
+            ),
+            Ok(_) => {}
+            Err(e) => tracing::warn!("releasing GPU memory on {device}: {e}"),
+        }
+    }
+}
+
+/// GPU buffer pool stats for `gpu:0` if its context already exists. Resolving `auto` also opens a software adapter that it
+/// then refuses. Such an adapter counts once something ran on it.
+pub fn gpu_pool() -> Option<folo_api::GpuPool> {
+    let gpu = Device::Gpu(0);
+    let s = folo_gpu::context_for(gpu)?.pool_stats();
+    let used = s.live_bytes.max(s.cached_bytes).max(s.peak_live_bytes) > 0;
+    (used || folo_gpu::auto_may_use(gpu)).then(|| folo_api::GpuPool {
+        device: gpu.to_string(),
+        live_bytes: s.live_bytes,
+        cached_bytes: s.cached_bytes,
+        peak_live_bytes: s.peak_live_bytes,
+    })
+}
+
+/// Opens `.folo` weights for fused eval inference on `device` at `precision`.
+pub fn open_model(path: &Path, device: Device, precision: Precision) -> Result<Detector> {
+    let (file, dtype) = (read_model_file(path)?, effective_precision(device, precision).dtype());
+    folo_vision::precompile::precompile_inference(&file, device, dtype, "serve", "");
+    can_place(device).map_err(engine_error)?;
+    Detector::from_file_for_inference(&file, device, dtype).map_err(nn_error)
+}
+
+/// Falls back from f16 to f32 (with a warning) when `device` lacks f16 compute.
+pub fn effective_precision(device: Device, wanted: Precision) -> Precision {
+    match (wanted, f16_unavailable(device)) {
+        (Precision::F16, Some(why)) => {
+            tracing::warn!("precision f16: {why}");
+            Precision::F32
+        }
+        (p, _) => p,
     }
 }
 
@@ -95,27 +196,6 @@ pub fn resolve(device: &str) -> Result<Device> {
         NOTED.call_once(|| tracing::warn!("{note}"));
     }
     Ok(d)
-}
-
-/// Human-readable device description for `Run.device`.
-pub fn describe(device: Device) -> String {
-    match device {
-        Device::Cpu => format!("{} (cpu)", crate::system::host_info().cpu_name),
-        Device::Gpu(_) => folo_gpu::GpuContext::shared().map_or_else(
-            |_| device.to_string(),
-            |ctx| format!("{} ({})", ctx.summary().name, ctx.summary().backend.to_ascii_lowercase()),
-        ),
-    }
-}
-
-fn adapter_rank(a: &folo_gpu::AdapterSummary) -> (u8, u8) {
-    let ty = match a.device_type.as_str() {
-        "DiscreteGpu" => 0,
-        "IntegratedGpu" => 1,
-        "VirtualGpu" => 2,
-        _ => 3,
-    };
-    (ty, u8::from(!matches!(a.backend.as_str(), "Vulkan" | "Metal")))
 }
 
 /// Physical GPU adapters enumerated once per process, best first.
@@ -195,87 +275,6 @@ pub fn capabilities() -> Capabilities {
     }
 }
 
-/// Reads a detector's `.folo` file into memory.
-pub fn read_model_file(path: &Path) -> Result<ModelFile> {
-    ModelFile::from_bytes(read_weights(path)?).map_err(nn_error)
-}
-
-/// The bytes of a weights file (read, not mapped, so that Windows checkpoints can be replaced in place).
-pub(crate) fn read_weights(path: &Path) -> Result<Vec<u8>> {
-    std::fs::read(path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            Error::new(
-                StatusCode::NOT_FOUND,
-                "model_not_found",
-                format!("{} no longer exists", path.display()),
-            )
-        } else {
-            Error::internal(format!("reading {}: {e}", path.display()))
-        }
-    })
-}
-
-/// Throughput-table [`crate::throughput::DeviceId`] for `device`.
-pub fn device_id(device: Device) -> crate::throughput::DeviceId {
-    static CPU_NAME: OnceLock<String> = OnceLock::new();
-    let device_name = match device {
-        Device::Cpu => CPU_NAME.get_or_init(|| crate::system::host_info().cpu_name).clone(),
-        Device::Gpu(_) => {
-            folo_gpu::context_for(device).map_or_else(|| device.to_string(), |c| c.summary().name.clone())
-        }
-    };
-    crate::throughput::DeviceId { device: device.to_string(), device_name }
-}
-
-/// Releases pooled GPU memory back to the driver if a context exists for `device`.
-pub fn release_gpu_memory(device: Device) {
-    let Some(ctx) = (!device.is_cpu()).then(|| folo_gpu::context_for(device)).flatten() else { return };
-    match ctx.release_memory() {
-        Ok(bytes) if bytes > 0 => {
-            tracing::debug!(
-                "released {:.1} MiB of pooled GPU memory on {device}",
-                bytes as f64 / (1 << 20) as f64
-            )
-        }
-        Ok(_) => {}
-        Err(e) => tracing::warn!("releasing GPU memory on {device}: {e}"),
-    }
-}
-
-/// GPU buffer pool stats for `gpu:0` if its context already exists. Resolving `auto` also opens a software adapter that it
-/// then refuses. Such an adapter counts once something ran on it.
-pub fn gpu_pool() -> Option<folo_api::GpuPool> {
-    let gpu = Device::Gpu(0);
-    let s = folo_gpu::context_for(gpu)?.pool_stats();
-    let used = s.live_bytes.max(s.cached_bytes).max(s.peak_live_bytes) > 0;
-    (used || folo_gpu::auto_may_use(gpu)).then(|| folo_api::GpuPool {
-        device: gpu.to_string(),
-        live_bytes: s.live_bytes,
-        cached_bytes: s.cached_bytes,
-        peak_live_bytes: s.peak_live_bytes,
-    })
-}
-
-/// Opens `.folo` weights for fused eval inference on `device` at `precision`.
-pub fn open_model(path: &Path, device: Device, precision: Precision) -> Result<Detector> {
-    let file = read_model_file(path)?;
-    let dtype = effective_precision(device, precision).dtype();
-    folo_vision::precompile::precompile_inference(&file, device, dtype, "serve", "");
-    can_place(device).map_err(engine_error)?;
-    Detector::from_file_for_inference(&file, device, dtype).map_err(nn_error)
-}
-
-/// Falls back from f16 to f32 (with a warning) when `device` lacks f16 compute.
-pub fn effective_precision(device: Device, wanted: Precision) -> Precision {
-    match (wanted, f16_unavailable(device)) {
-        (Precision::F16, Some(why)) => {
-            tracing::warn!("precision f16: {why}");
-            Precision::F32
-        }
-        (p, _) => p,
-    }
-}
-
 /// Identity of a weights file on disk (path, size, mtime).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FileKey {
@@ -320,11 +319,6 @@ impl LoadedModel {
     }
 }
 
-/// The file now holds a model of another task than when the request looked it up.
-fn replaced() -> Error {
-    Error::internal("the model's file was replaced during the request").hint("send the request again")
-}
-
 type PredictorKey = (FileKey, Device, Precision);
 type Cached = (FileKey, Device, Precision, Arc<Mutex<Loaded>>);
 type PredictorFlight = Arc<Flight<Result<Arc<Mutex<Loaded>>>>>;
@@ -342,8 +336,27 @@ pub struct Predictors {
 }
 
 impl Predictors {
-    fn lock(&self) -> MutexGuard<'_, PredictorCache> {
-        crate::util::lock_m(&self.cache)
+    crate::util::delegate_methods! {
+        fn lock(&self) -> MutexGuard<'_, PredictorCache> => crate::util::lock_m(&self.cache);
+    }
+
+    /// Drops every cached predictor and returns whether any cached or in-flight entry used a GPU.
+    pub fn clear(&self) -> bool {
+        let (dropped, in_flight_gpu) = {
+            let mut cache = self.lock();
+            let dropped = std::mem::take(&mut cache.entries);
+            let in_flight_gpu = cache.in_flight.keys().any(|(_, d, _)| !d.is_cpu());
+            cache.in_flight.clear();
+            (dropped, in_flight_gpu)
+        };
+        dropped.iter().any(|(_, d, _, _)| !d.is_cpu()) || in_flight_gpu
+    }
+
+    /// Drops every cached or in-flight predictor for `path`.
+    pub fn forget(&self, path: &Path) {
+        let mut cache = self.lock();
+        cache.entries.retain(|(k, _, _, _)| k.path != path);
+        cache.in_flight.retain(|(k, _, _), _| k.path != path);
     }
 
     /// Returns or loads the model for `(path, device, precision)`, which is a detector when `task` is `None`.
@@ -402,25 +415,6 @@ impl Predictors {
                 }
             },
         )
-    }
-
-    /// Drops every cached predictor and returns whether any cached or in-flight entry used a GPU.
-    pub fn clear(&self) -> bool {
-        let (dropped, in_flight_gpu) = {
-            let mut cache = self.lock();
-            let dropped = std::mem::take(&mut cache.entries);
-            let in_flight_gpu = cache.in_flight.keys().any(|(_, d, _)| !d.is_cpu());
-            cache.in_flight.clear();
-            (dropped, in_flight_gpu)
-        };
-        dropped.iter().any(|(_, d, _, _)| !d.is_cpu()) || in_flight_gpu
-    }
-
-    /// Drops every cached or in-flight predictor for `path`.
-    pub fn forget(&self, path: &Path) {
-        let mut cache = self.lock();
-        cache.entries.retain(|(k, _, _, _)| k.path != path);
-        cache.in_flight.retain(|(k, _, _), _| k.path != path);
     }
 }
 

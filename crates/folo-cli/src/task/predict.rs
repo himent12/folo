@@ -239,9 +239,7 @@ impl<T: Task> Run<T> {
             "image": { "width": w, "height": h }, "timing": timing(shot.time), "device": self.device.to_string(),
             "dtype": self.precision.as_str(), "saved": saved.map(|saved| record_path(saved.copy())),
         });
-        if shot.cut_off {
-            record["truncated"] = json!(true);
-        }
+        json_set!(record, if shot.cut_off => "truncated": true);
         saved.iter().for_each(|saved| saved.record_files(&mut record));
         record
     }
@@ -285,9 +283,7 @@ impl<T: Task> Run<T> {
             mean[0],
             mean[1],
         ));
-        if done == 0 {
-            return Err(rt_err("image_decode_failed", "no image could be decoded"));
-        }
+        bail_if!(done == 0, rt_err("image_decode_failed", "no image could be decoded"));
         Ok(())
     }
 }
@@ -300,8 +296,6 @@ fn timing([decode, predict]: Timing) -> Value {
 fn object<T: FindTask>(found: &T::Found, classes: &[String]) -> Value {
     let (class, score) = T::label(found);
     let mut object = T::place(found);
-    object["class"] = json!(class);
-    object["name"] = json!(class_name(classes, class));
-    object["score"] = json!(score);
+    json_set!(object, "class": class, "name": class_name(classes, class), "score": score);
     object
 }

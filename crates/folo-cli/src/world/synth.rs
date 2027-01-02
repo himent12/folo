@@ -20,8 +20,8 @@ use crate::output::{CliError, Out};
 pub(crate) use crate::dataset::ensure_empty_output;
 
 use super::{
-    check_non_empty_path, check_pos, check_unit_f32, invalid_config, parse_size, probe_env_action_space,
-    validate_env_name, world_data_error,
+    check_non_empty_path, check_pos, check_unit_f32, parse_size, probe_env_action_space, validate_env_name,
+    world_data_error,
 };
 
 /// Shared validation & [`WorldSynthConfig`] construction for `folo world synth` and `folo omni synth`.
@@ -46,14 +46,12 @@ pub(crate) fn prepare_world_synth_config(
     check_pos("--steps", u64::from(steps))?;
     check_unit_f32("--val-fraction", val_fraction)?;
     let resolution = parse_size(size, 32, 1024, 1)?;
-    if continuous && !probe_env_action_space(&env_name, [32, 32], true)?.is_continuous() {
-        return Err(invalid_config(format!(
-            "environment `{env_name}` only supports discrete actions and does not support `--continuous`"
-        ))
-        .hint(
-            "omit `--continuous`, or use a continuous-capable environment (`arena`, `breakout`, `drive`, `pong`, `fps3d`, `flight3d`, `racer3d`)",
-        ));
-    }
+    invalid_if!(
+        continuous && !probe_env_action_space(&env_name, [32, 32], true)?.is_continuous(),
+        "environment `{env_name}` only supports discrete actions and does not support `--continuous`";
+        hint: "omit `--continuous`, or use a continuous-capable environment \
+               (`arena`, `breakout`, `drive`, `pong`, `fps3d`, `flight3d`, `racer3d`)"
+    );
     ensure_empty_output(out_dir)?;
     let cfg = WorldSynthConfig {
         environment: env_name.clone(),
@@ -127,13 +125,10 @@ pub(super) fn synth(args: WorldSynthArgs, out: Out) -> Result<(), CliError> {
     };
     out.record(&synth_done_json(&written, &env_name, format_str, cfg.seed, secs));
     out.human(format!(
-        "wrote {} {env_name} episodes ({ep_train} train / {ep_val} val, {} frames, {format_str}) to {} in {secs:.2}s",
-        ep_train + ep_val,
-        fr_train + fr_val,
-        json::path(&written.root),
+        "wrote {} {env_name} episodes ({ep_train} train / {ep_val} val, {} frames, {format_str}) to {} in {secs:.2}s\n  manifest {}\n{}",
+        ep_train + ep_val, fr_train + fr_val, json::path(&written.root), json::path(&written.manifest_path),
+        json::cli_command("  next: folo world stats {dataset}", &[("dataset", &args.out)]),
     ));
-    out.human(format!("  manifest {}", json::path(&written.manifest_path)));
-    out.human(json::cli_command("  next: folo world stats {dataset}", &[("dataset", &args.out)]));
     Ok(())
 }
 

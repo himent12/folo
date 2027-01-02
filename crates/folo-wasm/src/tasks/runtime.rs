@@ -292,9 +292,7 @@ async fn download(ctx: &GpuContext, tensors: Vec<&mut Tensor>) -> Result<(), Str
         batch.push(t);
     }
     let host = batch.download(ctx).await?;
-    if host.len() != tensors.len() {
-        return Err("a network output is missing".into());
-    }
+    bail_if!(host.len() != tensors.len(), "a network output is missing".into());
     for (t, host) in tensors.into_iter().zip(host) {
         *t = host;
     }

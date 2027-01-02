@@ -92,8 +92,7 @@ impl Provider for Colab {
     }
 
     fn offers(&self, values: &Values) -> Result<Vec<CloudOffer>> {
-        let (creds, quota_project) = self.parse_connection(values)?;
-        let token = self.token(&creds)?;
+        let (creds, quota_project, token) = self.auth(values)?;
         self.catalog(&token, &creds, quota_project.as_deref())
     }
 
@@ -102,8 +101,7 @@ impl Provider for Colab {
     }
 
     fn check_swarm_balance(&self, values: &Values) -> Result<()> {
-        let (creds, _) = self.parse_connection(values)?;
-        let token = self.token(&creds)?;
+        let (creds, _, token) = self.auth(values)?;
         // Same usage endpoint as Google's Colab CLI. The subscription endpoint alone cannot tell
         // whether paid compute units remain. Do not include a usage response in errors or logs.
         let host =
@@ -124,9 +122,7 @@ impl Provider for Colab {
                 "cannot verify a positive Google Colab compute-unit balance for distributed training",
             )
         };
-        if !reply.is_success() {
-            return Err(unknown());
-        }
+        bail_if!(!reply.is_success(), unknown());
         let body = reply.body.strip_prefix(b")]}'").unwrap_or(&reply.body);
         let usage: serde_json::Value = serde_json::from_slice(body).map_err(|_| unknown())?;
         let balance = &usage["currentBalance"];
@@ -182,8 +178,7 @@ impl Provider for Colab {
     }
 
     fn find(&self, values: &Values, name: &str) -> Result<Vec<String>> {
-        let (creds, quota_project) = self.parse_connection(values)?;
-        let token = self.token(&creds)?;
+        let (creds, quota_project, token) = self.auth(values)?;
         let list: ListRuntimesResponse =
             self.get_ok("/v1beta/runtimes", &token, &creds, quota_project.as_deref())?.json()?;
         let want_id = runtime_id_of(name);
@@ -221,10 +216,12 @@ pub(super) fn needs_source(base: &str, tagged: bool, missing: bool) -> bool {
     base.trim_end_matches('/') == official && (!tagged || missing)
 }
 
+fn unavail(msg: impl Into<String>) -> Error {
+    Error::new(ErrorKind::Unavailable, msg)
+}
+
 fn check_pending(cancelled: &dyn Fn() -> bool) -> Result<()> {
-    if cancelled() {
-        return Err(Error::new(ErrorKind::Unavailable, "Colab swarm launch cancelled during allocation"));
-    }
+    bail_if!(cancelled(), unavail("Colab swarm launch cancelled during allocation"));
     Ok(())
 }
 
@@ -271,9 +268,7 @@ impl Colab {
         let (accelerator, shape) = parse_offer(&spec.offer_id).ok_or_else(|| {
             Error::new(ErrorKind::NoOffer, format!("Google Colab has no offer `{}`", spec.offer_id))
         })?;
-        if spec.token.is_empty() {
-            return Err(Error::new(ErrorKind::Invalid, "a worker needs a token"));
-        }
+        bail_if!(spec.token.is_empty(), Error::new(ErrorKind::Invalid, "a worker needs a token"));
         let source = self.worker_source(&spec.worker_base_url, swarm)?;
         let script = bootstrap_script(&spec.worker_base_url, WORKER_PORT, spec.lifetime_s, swarm, source)?;
         let token = self.token(&creds)?;
@@ -300,9 +295,7 @@ impl Colab {
             return Err(Error::new(ErrorKind::Refused, "Colab swarm launch cancelled before allocation"));
         }
         let reply = self.api.post_with_headers(&create_url, &token, &headers, &body, &extra)?;
-        if !reply.is_success() {
-            return Err(self.failure(&reply, &creds));
-        }
+        bail_if!(!reply.is_success(), self.failure(&reply, &creds));
         let op: Operation = reply.json()?;
         let runtime = match self.wait_operation(&token, &creds, quota_project.as_deref(), op, cancelled) {
             Ok(rt) => rt,
@@ -377,6 +370,12 @@ impl Colab {
         Ok((creds, quota_project))
     }
 
+    fn auth(&self, values: &Values) -> Result<(Credentials, Option<String>, String)> {
+        let (creds, quota) = self.parse_connection(values)?;
+        let token = self.token(&creds)?;
+        Ok((creds, quota, token))
+    }
+
     fn token(&self, creds: &Credentials) -> Result<String> {
         self.tokens.access_token(&self.api, creds, COLAB_SCOPE, self.token_url_override.as_deref())
     }
@@ -436,28 +435,20 @@ impl Colab {
                     };
                     return Err(Error::new(kind, msg));
                 }
-                let raw = op.response.ok_or_else(|| {
-                    Error::new(
-                        ErrorKind::Unavailable,
-                        "Google Colab completed CreateRuntime without a runtime",
-                    )
-                })?;
+                let raw = op
+                    .response
+                    .ok_or_else(|| unavail("Google Colab completed CreateRuntime without a runtime"))?;
                 return serde_json::from_value(raw).map_err(|e| {
-                    Error::new(
-                        ErrorKind::Unavailable,
-                        format!(
-                            "Google Colab answered an invalid runtime: {}",
-                            crate::scrub(&e.to_string(), all_secrets.iter().copied())
-                        ),
-                    )
+                    unavail(format!(
+                        "Google Colab answered an invalid runtime: {}",
+                        crate::scrub(&e.to_string(), all_secrets.iter().copied())
+                    ))
                 });
             }
-            if op.name.is_empty() {
-                return Err(Error::new(
-                    ErrorKind::Unavailable,
-                    "Google Colab returned an unfinished operation without a name",
-                ));
-            }
+            bail_if!(
+                op.name.is_empty(),
+                unavail("Google Colab returned an unfinished operation without a name")
+            );
             let mut remaining = self.op_poll_interval;
             while !remaining.is_zero() {
                 let step = remaining.min(std::time::Duration::from_millis(100));
@@ -467,7 +458,7 @@ impl Colab {
             }
             // Refresh OAuth token inside the poll loop and always return `Unavailable` on poll failures
             // so the control plane keeps its ledger entry armed when CreateRuntime's outcome is unknown.
-            last_token = self.token(creds).map_err(|e| Error::new(ErrorKind::Unavailable, e.message))?;
+            last_token = self.token(creds).map_err(|e| unavail(e.message))?;
             let op_path = op.name.trim_start_matches('/');
             if op_path.is_empty()
                 || op_path.contains("..")
@@ -475,17 +466,14 @@ impl Colab {
                 || op_path.contains('#')
                 || !op_path.bytes().all(|b| b.is_ascii_graphic())
             {
-                return Err(Error::new(
-                    ErrorKind::Unavailable,
-                    "Google Colab returned an invalid operation path",
-                ));
+                return Err(unavail("Google Colab returned an invalid operation path"));
             }
             let reply = self
                 .get_ok(&format!("/v1/{op_path}"), &last_token, creds, quota_project)
-                .map_err(|err| Error::new(ErrorKind::Unavailable, err.message))?;
+                .map_err(|err| unavail(err.message))?;
             op = reply.json()?;
         }
-        Err(Error::new(ErrorKind::Unavailable, "Google Colab runtime creation timed out"))
+        Err(unavail("Google Colab runtime creation timed out"))
     }
 
     fn get_runtime(
@@ -501,9 +489,7 @@ impl Colab {
         if reply.status == 404 {
             return Ok(None);
         }
-        if !reply.is_success() {
-            return Err(self.failure(&reply, creds));
-        }
+        bail_if!(!reply.is_success(), self.failure(&reply, creds));
         Ok(Some(reply.json()?))
     }
 
@@ -540,12 +526,10 @@ impl Colab {
             &body,
             secrets,
         )?;
-        if !r.is_success() {
-            return Err(Error::new(
-                ErrorKind::Unavailable,
-                format!("uploading {what} to Colab runtime failed (HTTP {})", r.status),
-            ));
-        }
+        bail_if!(
+            !r.is_success(),
+            unavail(format!("uploading {what} to Colab runtime failed (HTTP {})", r.status))
+        );
         Ok(())
     }
 
@@ -567,12 +551,10 @@ impl Colab {
         check_pending(cancelled)?;
         let r3 =
             self.api.post_with_headers(&format!("{base}/api/terminals"), "", &hdrs, &json!({}), &secrets)?;
-        if !r3.is_success() {
-            return Err(Error::new(
-                ErrorKind::Unavailable,
-                format!("creating a terminal on the Colab runtime failed (HTTP {})", r3.status),
-            ));
-        }
+        bail_if!(
+            !r3.is_success(),
+            unavail(format!("creating a terminal on the Colab runtime failed (HTTP {})", r3.status))
+        );
         let term: TerminalReply = r3.json()?;
         let cmd = format!(
             "chmod 600 /{CONTENT_PREFIX}/{WORKER_TOKEN_FILE} && nohup bash \
@@ -581,12 +563,10 @@ impl Colab {
         ws::send_terminal_command(base, &term.name, &conn.token, &cmd, self.allow_insecure_loopback)?;
         for _ in 0..MAX_START_CONFIRM_POLLS {
             check_pending(cancelled)?;
-            if self.read_content(conn, WORKER_FAILED_FILE)?.is_some() {
-                return Err(Error::new(
-                    ErrorKind::Unavailable,
-                    "Colab bootstrap script exited immediately after launch",
-                ));
-            }
+            bail_if!(
+                self.read_content(conn, WORKER_FAILED_FILE)?.is_some(),
+                unavail("Colab bootstrap script exited immediately after launch")
+            );
             if self.read_content(conn, WORKER_STARTED_FILE)?.is_some()
                 || self.read_content(conn, WORKER_URL_FILE)?.is_some()
             {
@@ -594,10 +574,7 @@ impl Colab {
             }
             std::thread::sleep(self.op_poll_interval.min(std::time::Duration::from_millis(500)));
         }
-        Err(Error::new(
-            ErrorKind::Unavailable,
-            "Colab bootstrap script did not start within the launch confirmation window",
-        ))
+        Err(unavail("Colab bootstrap script did not start within the launch confirmation window"))
     }
 
     fn read_content(&self, conn: &ConnectionInfo, file: &str) -> Result<Option<String>> {

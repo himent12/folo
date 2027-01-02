@@ -243,9 +243,7 @@ impl Labels {
         let classes = self.job(id)?.classes.len() as u32;
         let image = self.image_record(id, image_id)?;
         let now = label_box_revision(&image.boxes);
-        if expect != now {
-            return Err(boxes_changed(image_id, expect, &now));
-        }
+        bail_if!(expect != now, boxes_changed(image_id, expect, &now));
         let size = (image.width, image.height);
         let f = match edit.size {
             Some(f) => {
@@ -369,9 +367,7 @@ impl Labels {
             let done = (|| {
                 if let Some(e) = expect.get(image_id) {
                     let now = label_box_revision(&self.image_record(id, image_id)?.boxes);
-                    if *e != now {
-                        return Err(boxes_changed(image_id, e, &now));
-                    }
+                    bail_if!(*e != now, boxes_changed(image_id, e, &now));
                 }
                 self.update_image(
                     id,

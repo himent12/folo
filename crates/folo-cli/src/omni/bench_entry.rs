@@ -359,8 +359,7 @@ mod tests {
     ) -> (FoloOmniBenchEntry<FoloOmniModel>, ActionSpace) {
         let space = create_env("arena", arena_cfg(continuous)).unwrap().action_space();
         let act_cfg = WorldActionConfig::from_action_space(&space).unwrap();
-        let classes: Vec<String> =
-            env_entity_classes("arena").unwrap().iter().map(|s| (*s).to_string()).collect();
+        let classes = crate::test_util::strs(env_entity_classes("arena").unwrap());
         let cfg = OmniModelConfig::new(OmniScale::TinyTest, [32, 32], classes.len(), 2, act_cfg)
             .with_class_names(classes)
             .with_reward_done(true);

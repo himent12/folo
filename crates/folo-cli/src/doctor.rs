@@ -172,34 +172,34 @@ pub(crate) fn doctor(args: DoctorArgs, out: Out) -> Result<(), CliError> {
         "web_source": web_source, "web_folo_wasm": served_wasm,
     }));
 
-    let cache_line = if cache_disabled {
-        format!("cache     {} (disabled by FOLO_NO_CACHE)", record_path(&cache_dir))
-    } else {
-        format!("cache     {}", record_path(&cache_dir))
-    };
-    out.human_lines([
-        format!("folo      {VERSION}"),
-        format!("os        {} ({})", host.os, host.arch),
-        format!("cpu       {} ({} threads)", host.cpu_name, host.cpu_threads),
-        format!("simd      {}", format_simd(&simd, simd_overrides)),
-        format!(
-            "memory    {} total, {} available",
-            fmt_gib(host.memory_total_bytes),
-            fmt_gib(host.memory_available_bytes)
-        ),
-        format!("data      {}", record_path(&data_dir)),
-        format!("weights   {}", record_path(&weights_dir)),
-        cache_line,
-    ]);
+    let cache_tag = if cache_disabled { " (disabled by FOLO_NO_CACHE)" } else { "" };
+    let (mem_tot, mem_avail) = (fmt_gib(host.memory_total_bytes), fmt_gib(host.memory_available_bytes));
+    let (dd, wd, cd, simd_s) = (
+        record_path(&data_dir),
+        record_path(&weights_dir),
+        record_path(&cache_dir),
+        format_simd(&simd, simd_overrides),
+    );
+    out.human(format!(
+        "folo      {VERSION}\n\
+         os        {} ({})\n\
+         cpu       {} ({} threads)\n\
+         simd      {simd_s}\n\
+         memory    {mem_tot} total, {mem_avail} available\n\
+         data      {dd}\n\
+         weights   {wd}\n\
+         cache     {cd}{cache_tag}",
+        host.os, host.arch, host.cpu_name, host.cpu_threads
+    ));
     if adapters.is_empty() {
         out.human("gpu       no adapters found (Vulkan / DX12 / Metal); FOLO runs on the CPU");
     }
     out.human_lines(adapters.iter().map(|a| format!("gpu       {a}")));
     match &selected {
-        Ok((s, tc)) => out.human_lines([
-            format!("gpu       {}", selected_line(s, &capabilities.device)),
-            format!("gpu       tensor cores (f16): {tc}"),
-        ]),
+        Ok((s, tc)) => out.human(format!(
+            "gpu       {}\ngpu       tensor cores (f16): {tc}",
+            selected_line(s, &capabilities.device)
+        )),
         Err(e) => out.human(format!("gpu       no usable adapter: {e}")),
     }
     let tc = &capabilities.tensor_cores;
@@ -247,12 +247,10 @@ pub(crate) fn doctor(args: DoctorArgs, out: Out) -> Result<(), CliError> {
              server only (build it with scripts/build-wasm before `npm run build`)"
         )
     };
-    out.human_lines([
-        format!("amp       {amp}"),
-        format!("web dist  {} — {web}", folo_api::json::path(&web_dir)),
-        format!("studio    {studio}"),
-        browser,
-    ]);
+    out.human(format!(
+        "amp       {amp}\nweb dist  {} — {web}\nstudio    {studio}\n{browser}",
+        folo_api::json::path(&web_dir)
+    ));
     Ok(())
 }
 

@@ -20,9 +20,9 @@ pub(super) struct Follow {
 }
 
 impl Follow {
-    /// Bytes read so far, up to the end of a line.
-    pub(super) fn offset(&self) -> u64 {
-        self.offset
+    crate::util::delegate_methods! {
+        /// Bytes read so far, up to the end of a line.
+        pub(super) fn offset(&self) -> u64 => self.offset;
     }
 
     /// True while `file` still starts with the bytes read so far: a file that was replaced or cut short has to be read
@@ -77,8 +77,21 @@ pub(super) const READ_BYTES: usize = 64 * 1024;
 
 /// `line` without its line ending.
 pub(super) fn trim_line(line: &[u8]) -> &[u8] {
-    let line = line.strip_suffix(b"\n").unwrap_or(line);
-    line.strip_suffix(b"\r").unwrap_or(line)
+    let l = line.strip_suffix(b"\n").unwrap_or(line);
+    l.strip_suffix(b"\r").unwrap_or(l)
+}
+
+fn hash_slice(file: &mut File, start: u64, len: u64) -> Option<u64> {
+    let (mut buf, n) = ([0u8; HASH_WINDOW as usize], usize::try_from(len).ok()?.min(HASH_WINDOW as usize));
+    file.seek(SeekFrom::Start(start)).ok()?;
+    file.read_exact(&mut buf[..n]).ok()?;
+    Some(fnv1a(&buf[..n]))
+}
+
+fn verify_windows(file: &mut File, offset: u64, prefix_hash: u64, tail_hash: u64) -> bool {
+    let tail_start = offset.saturating_sub(HASH_WINDOW);
+    hash_slice(file, 0, offset.min(HASH_WINDOW)) == Some(prefix_hash)
+        && hash_slice(file, tail_start, offset - tail_start) == Some(tail_hash)
 }
 
 /// The volume and the number of `file` on it. They stay the same while it grows, and a file renamed over it has others.
@@ -104,18 +117,4 @@ fn file_id(file: &File, _: &Metadata) -> Option<(u64, u64)> {
 #[cfg(not(any(unix, windows)))]
 fn file_id(_: &File, _: &Metadata) -> Option<(u64, u64)> {
     None
-}
-
-fn hash_slice(file: &mut File, start: u64, len: u64) -> Option<u64> {
-    let mut buf = [0u8; HASH_WINDOW as usize];
-    let n = usize::try_from(len).ok()?.min(buf.len());
-    file.seek(SeekFrom::Start(start)).ok()?;
-    file.read_exact(&mut buf[..n]).ok()?;
-    Some(fnv1a(&buf[..n]))
-}
-
-fn verify_windows(file: &mut File, offset: u64, prefix_hash: u64, tail_hash: u64) -> bool {
-    let tail_start = offset.saturating_sub(HASH_WINDOW);
-    hash_slice(file, 0, offset.min(HASH_WINDOW)) == Some(prefix_hash)
-        && hash_slice(file, tail_start, offset - tail_start) == Some(tail_hash)
 }

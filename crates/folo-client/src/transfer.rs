@@ -179,9 +179,7 @@ struct Parts<'c, 'a> {
 
 impl Parts<'_, '_> {
     fn send_buffered(&mut self) -> Result<(), TransferError> {
-        if (self.ctl.stop)() {
-            return Err(TransferError::Stopped);
-        }
+        bail_if!((self.ctl.stop)(), TransferError::Stopped);
         self.put(self.next)?;
         self.next += 1;
         self.sent += self.buf.len() as u64;
@@ -236,9 +234,7 @@ impl Parts<'_, '_> {
 
 impl Write for Parts<'_, '_> {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        if self.failure.is_some() {
-            return Err(std::io::Error::other("the upload failed"));
-        }
+        bail_if!(self.failure.is_some(), std::io::Error::other("the upload failed"));
         let n = data.len().min(self.size - self.buf.len());
         self.buf.extend_from_slice(&data[..n]);
         if self.buf.len() == self.size
@@ -308,9 +304,7 @@ fn fetch(
         let (mut etag, mut expected_total, mut done) = (None::<String>, None::<u64>, 0u64);
         let mut rest = whole.take();
         loop {
-            if (ctl.stop)() {
-                return Err(TransferError::Stopped);
-            }
+            bail_if!((ctl.stop)(), TransferError::Stopped);
             let asked = Instant::now();
             let if_match = etag.as_deref().filter(|e| !e.is_empty());
             let answer = match rest.take() {
@@ -418,9 +412,7 @@ fn retry<T>(ctl: &Control<'_>, mut call: impl FnMut() -> crate::Result<T>) -> Re
 fn pause(ctl: &Control<'_>, wait: &mut Duration) -> Result<(), TransferError> {
     let deadline = Instant::now() + *wait;
     loop {
-        if (ctl.stop)() {
-            return Err(TransferError::Stopped);
-        }
+        bail_if!((ctl.stop)(), TransferError::Stopped);
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             break;

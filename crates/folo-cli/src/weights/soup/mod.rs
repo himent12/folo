@@ -277,9 +277,7 @@ pub(super) fn open_non_empty_split(
         Split::Val => ds.val,
         Split::Test => ds.test,
     };
-    if part.is_empty() {
-        return Err(empty_split_err(data, split.as_str(), purpose, has_issues));
-    }
+    bail_if!(part.is_empty(), empty_split_err(data, split.as_str(), purpose, has_issues));
     Ok(part)
 }
 
@@ -305,14 +303,10 @@ pub(super) fn soup_to_detector(
     }
     .map_err(soup_nn_err)?;
     let file = ModelFile::from_bytes(bytes).map_err(soup_nn_err)?;
-    if require_unfused && file.metadata().fused {
-        return Err(fused_recal_err("fused souped weights"));
-    }
+    bail_if!(require_unfused && file.metadata().fused, fused_recal_err("fused souped weights"));
     let meta = file.metadata().clone();
     let (detector, _) = Detector::from_file(&file, Purpose::Inference).map_err(soup_nn_err)?;
-    if require_unfused && detector.is_fused() {
-        return Err(fused_recal_err("a fused detector"));
-    }
+    bail_if!(require_unfused && detector.is_fused(), fused_recal_err("a fused detector"));
     Ok((detector, meta, summary))
 }
 
@@ -329,9 +323,7 @@ pub(super) fn recalibrate_on_device(
     batches: usize,
     return_to_cpu: bool,
 ) -> Result<BnRecalReport, CliError> {
-    if detector.is_fused() {
-        return Err(fused_recal_err("a fused detector"));
-    }
+    bail_if!(detector.is_fused(), fused_recal_err("a fused detector"));
     if !device.is_cpu() {
         detector.to_device(device).map_err(|e| engine_error("weights soup", e.into()))?;
     }
@@ -398,13 +390,12 @@ fn run_with_recalibration(
 fn parse_raw_weights(weights: Option<&[f32]>, n_inputs: usize) -> Result<Vec<f32>, CliError> {
     match weights {
         Some(ws) => {
-            if ws.len() != n_inputs {
-                return Err(usage_err(format!(
-                    "--weights has {} value(s), but {n_inputs} input files were given",
-                    ws.len()
-                ))
-                .hint("pass one positive weight per input file, e.g. `--weights 0.6,0.4`"));
-            }
+            usage_if!(
+                ws.len() != n_inputs,
+                "--weights has {} value(s), but {n_inputs} input files were given",
+                ws.len();
+                hint: "pass one positive weight per input file, e.g. `--weights 0.6,0.4`"
+            );
             for &w in ws {
                 usage_if!(!w.is_finite() || w <= 0.0, "--weights values must be finite and > 0, got {w}");
             }
@@ -453,22 +444,22 @@ fn resolve_inputs(inputs: &[PathBuf], use_ema: bool) -> Result<Vec<PathBuf>, Cli
 }
 
 pub fn soup(args: WeightsSoupArgs, out: Out) -> Result<(), CliError> {
-    if args.inputs.len() < 2 {
-        return Err(usage_err(format!(
-            "model soup requires at least 2 input .folo files, got {}",
-            args.inputs.len()
-        ))
-        .hint("pass two or more compatible checkpoints or weights files: `folo weights soup a.folo b.folo -o soup.folo`"));
-    }
+    usage_if!(
+        args.inputs.len() < 2,
+        "model soup requires at least 2 input .folo files, got {}",
+        args.inputs.len();
+        hint: "pass two or more compatible checkpoints or weights files: `folo weights soup a.folo b.folo -o soup.folo`"
+    );
     usage_if!(args.output.as_os_str().is_empty(), "--output path must not be empty");
     usage_if!(args.output.is_dir(), "{} is a directory, not an output .folo file", json::path(&args.output));
     let use_ema = !args.no_ema;
 
     if let Some(greedy_data) = &args.greedy_data {
-        if args.weights.is_some() {
-            return Err(usage_err("--weights cannot be used with --greedy-data")
-                .hint("greedy model soup always builds equal-weight subsets"));
-        }
+        usage_if!(
+            args.weights.is_some(),
+            "--weights cannot be used with --greedy-data";
+            hint: "greedy model soup always builds equal-weight subsets"
+        );
         usage_if!(greedy_data.as_os_str().is_empty(), "--greedy-data path must not be empty");
         if let Some(k) = args.top_k {
             usage_if!(
@@ -546,14 +537,16 @@ fn emit_done(
         "use_ema": use_ema, "fused": summary.fused, "bytes": summary.bytes, "seconds": elapsed,
     });
     if let Some(r) = recal {
-        rec["recalibrated_layers"] = json!(r.layers);
-        rec["recalibrated_batches"] = json!(r.batches);
-        rec["recalibrated_images"] = json!(r.images);
-        rec["device"] = json!(r.device);
+        json_set!(
+            rec,
+            "recalibrated_layers": r.layers,
+            "recalibrated_batches": r.batches,
+            "recalibrated_images": r.images,
+            "device": r.device,
+        );
     }
     if let Some(g) = greedy {
-        rec["device"] = json!(g.device);
-        rec["greedy"] = g.to_json();
+        json_set!(rec, "device": g.device, "greedy": g.to_json());
     }
     out.record(&rec);
 
@@ -565,26 +558,24 @@ fn emit_done(
         .collect();
     let noun = |n: usize, s: &'static str, p: &'static str| if n == 1 { s } else { p };
     let recal_line = recal.map(|r| {
-        format!(
-            "\n  recalibrated: {} BN {} over {} {} ({} {}) at {}px on {}",
-            r.layers,
+        let (ln, bn, imn) = (
             noun(r.layers, "layer", "layers"),
-            r.batches,
             noun(r.batches, "batch", "batches"),
-            r.images,
             noun(r.images, "image", "images"),
-            r.imgsz,
-            r.device,
+        );
+        format!(
+            "\n  recalibrated: {} BN {ln} over {} {bn} ({} {imn}) at {}px on {}",
+            r.layers, r.batches, r.images, r.imgsz, r.device
         )
     });
-    let detail = format!(
-        "{} ({}, {}, {} tensors, {:.1} MB in {:.2}s)",
+    let (out_p, fused_s, mb) = (
         json::path(&summary.output),
-        summary.arch,
         if summary.fused { "fused" } else { "unfused" },
-        summary.tensors_written,
         summary.bytes as f64 / 1e6,
-        elapsed,
+    );
+    let detail = format!(
+        "{out_p} ({}, {fused_s}, {} tensors, {mb:.1} MB in {elapsed:.2}s)",
+        summary.arch, summary.tensors_written
     );
     let recal_str = recal_line.as_deref().unwrap_or("");
     if let Some(g) = greedy {
@@ -592,20 +583,11 @@ fn emit_done(
             Some(k) => ("Top-K", "top-k", format!("k={k}")),
             None => ("Greedy", "greedy", format!("min_delta={:.4}", g.min_delta)),
         };
+        let (nc, imn) = (g.candidates.len(), noun(g.val_images, "image", "images"));
         out.human(format!(
-            "{method}-souped {}/{} models → {detail}\n  selected: {}\n  {label}: mAP50-95 {:.4} → {:.4} ({:+.4}, {rule}) across {} candidates on {} val {} at {}px ({} on {}){recal_str}",
-            included.len(),
-            g.candidates.len(),
-            parts.join(" + "),
-            g.best_single_map50_95,
-            g.final_map50_95,
-            g.delta_map50_95,
-            g.candidates.len(),
-            g.val_images,
-            noun(g.val_images, "image", "images"),
-            g.imgsz,
-            g.eval_dtype,
-            g.device,
+            "{method}-souped {}/{nc} models → {detail}\n  selected: {}\n  {label}: mAP50-95 {:.4} → {:.4} ({:+.4}, {rule}) across {nc} candidates on {} val {imn} at {}px ({} on {}){recal_str}",
+            included.len(), parts.join(" + "), g.best_single_map50_95, g.final_map50_95, g.delta_map50_95,
+            g.val_images, g.imgsz, g.eval_dtype, g.device,
         ));
     } else {
         out.human(format!(
@@ -651,7 +633,7 @@ mod tests {
     }
 
     #[test]
-    fn recalibration_validates_flags_upfront_before_opening_models_or_data() {
+    fn upfront_flag_validation_runs_before_opening_models_or_data() {
         check_upfront(
             "--recalibrate-data",
             "missing_dataset",
@@ -666,10 +648,6 @@ mod tests {
                 ("invalid_config", "device", |a| a.device = Some("bogus".into())),
             ],
         );
-    }
-
-    #[test]
-    fn greedy_validates_flags_upfront_before_opening_models_or_data() {
         check_upfront(
             "--greedy-data",
             "missing_val_dataset",
@@ -684,13 +662,9 @@ mod tests {
                 ("usage", "--imgsz", |a| a.imgsz = Some(0)),
                 ("usage", "--imgsz", |a| a.imgsz = Some(33)),
                 ("usage", "--imgsz", |a| a.imgsz = Some(8224)),
-                ("usage", "--imgsz", |a| {
-                    a.recalibrate_data = Some("recal_ds".into());
-                    a.imgsz = Some(32);
-                }),
+                ("usage", "--imgsz", |a| (a.recalibrate_data, a.imgsz) = (Some("recal_ds".into()), Some(32))),
                 ("usage", "--recalibrate-batches", |a| {
-                    a.recalibrate_data = Some("recal_ds".into());
-                    a.recalibrate_batches = Some(0);
+                    (a.recalibrate_data, a.recalibrate_batches) = (Some("recal_ds".into()), Some(0));
                 }),
                 ("invalid_config", "device", |a| a.device = Some("bogus".into())),
             ],

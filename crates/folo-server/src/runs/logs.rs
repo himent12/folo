@@ -30,8 +30,8 @@ struct LogLineCheck<'a> {
     _message: Cow<'a, str>,
 }
 
-fn is_log_line(line: &[u8]) -> bool {
-    !line.is_empty() && serde_json::from_slice::<LogLineCheck<'_>>(line).is_ok()
+crate::util::delegate_methods! {
+    fn is_log_line(line: &[u8]) -> bool => !line.is_empty() && serde_json::from_slice::<LogLineCheck<'_>>(line).is_ok();
 }
 
 /// The log lines of a file read so far: how many, and where every `stride`-th one starts. Lines that are not log lines
@@ -170,21 +170,20 @@ mod tests {
     use folo_test_support::TestDir;
     use std::io::Write;
 
+    crate::util::delegate_methods! {
+        fn line(i: u64) -> String => format!(r#"{{"t":"2026-01-01T00:00:00Z","level":"info","message":"line \"{i}\""}}"#);
+        fn append(path: &Path, text: &str) => std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap().write_all(text.as_bytes()).unwrap();
+    }
+
     /// What `/logs` answers by its definition: parse the whole file, then select.
     fn whole_file(path: &Path, q: &LogsQuery) -> RunLogs {
-        let bytes = std::fs::read(path).unwrap_or_default();
         q.select(
-            bytes.split(|b| *b == b'\n').filter_map(|l| serde_json::from_slice(trim_line(l)).ok()).collect(),
+            std::fs::read(path)
+                .unwrap_or_default()
+                .split(|b| *b == b'\n')
+                .filter_map(|l| serde_json::from_slice(trim_line(l)).ok())
+                .collect(),
         )
-    }
-
-    fn line(i: u64) -> String {
-        format!(r#"{{"t":"2026-01-01T00:00:00Z","level":"info","message":"line \"{i}\""}}"#)
-    }
-
-    fn append(path: &Path, text: &str) {
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
-        f.write_all(text.as_bytes()).unwrap();
     }
 
     #[test]

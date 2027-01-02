@@ -250,13 +250,10 @@ fn check_fixed<T: PartialEq + std::fmt::Display>(
     requested: T,
     saved: T,
 ) -> Result<(), CliError> {
-    if flags.includes(id) && requested != saved {
-        return Err(reject_change(
-            &format!("--{}", id.replace('_', "-")),
-            requested,
-            format!("{ctx}={saved}"),
-        ));
-    }
+    bail_if!(
+        flags.includes(id) && requested != saved,
+        reject_change(&format!("--{}", id.replace('_', "-")), requested, format!("{ctx}={saved}"),)
+    );
     Ok(())
 }
 

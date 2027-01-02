@@ -197,10 +197,11 @@ pub(crate) fn place(command: &str, rt: &InferRuntimeArgs) -> Result<(Device, Pre
 }
 
 fn open_int8(command: &str, path: &Path, device: &str, tensor_cores: bool) -> Result<Opened, CliError> {
-    if !matches!(device.trim().to_ascii_lowercase().as_str(), "auto" | "" | "cpu") {
-        return Err(usage_err(format!("--precision int8 runs on the CPU, not --device {device}"))
-            .hint("pass --device cpu (or auto)"));
-    }
+    usage_if!(
+        !matches!(device.trim().to_ascii_lowercase().as_str(), "auto" | "" | "cpu"),
+        "--precision int8 runs on the CPU, not --device {device}";
+        hint: "pass --device cpu (or auto)"
+    );
     if let Some(note) =
         int8_kernel_note(&folo_server::system::cpu_simd(), crate::doctor::SimdOverrides::from_env())
     {
@@ -290,9 +291,7 @@ pub(crate) fn load_edge_table(
     refine_edges: bool,
 ) -> Result<Option<Arc<folo_vision::LoadedEdgeTable>>, CliError> {
     let Some(path) = path else { return Ok(None) };
-    if !refine_edges {
-        return Err(invalid_config(command, "--edge-table requires --refine-edges"));
-    }
+    bail_if!(!refine_edges, invalid_config(command, "--edge-table requires --refine-edges"));
     let shown = thresholds::InputFile::Edge(command).check(path)?;
     let table = folo_vision::LoadedEdgeTable::from_json_file(path)
         .map_err(|e| invalid_config(command, format!("--edge-table {shown}: {e}")))?;
@@ -389,12 +388,14 @@ pub(super) fn pyramid_sizes(
             ));
         }
     }
-    if adaptive_pair && !sides.windows(2).all(|s| s[0] < s[1]) {
-        return Err(invalid_config(command, "--adaptive-pair requires four strictly increasing sizes"));
-    }
-    if adaptive && sides[..3].iter().any(|&s| s >= sides[3]) {
-        return Err(invalid_config(command, "--adaptive-pyramid requires the fourth size to be the largest"));
-    }
+    bail_if!(
+        adaptive_pair && !sides.windows(2).all(|s| s[0] < s[1]),
+        invalid_config(command, "--adaptive-pair requires four strictly increasing sizes")
+    );
+    bail_if!(
+        adaptive && sides[..3].iter().any(|&s| s >= sides[3]),
+        invalid_config(command, "--adaptive-pyramid requires the fourth size to be the largest")
+    );
     Ok(Some(sides))
 }
 
@@ -527,16 +528,14 @@ fn report_pyramid(
         record["refine_pyramid"] = json!(true);
     }
     let msg = if let Some(counts) = chosen {
-        record["adaptive_pair"] = json!(true);
-        record["second_view_images"] = json!(counts);
+        json_set!(record, "adaptive_pair": true, "second_view_images": counts);
         format!(
             "adaptive pair from {} px, second views at {:?} px on {counts:?} images respectively, scores and edges refined",
             sides[0],
             &sides[1..]
         )
     } else if let Some(n) = fourth {
-        record["adaptive_pyramid"] = json!(true);
-        record["fourth_view_images"] = json!(n);
+        json_set!(record, "adaptive_pyramid": true, "fourth_view_images": n);
         let unit = if n == 1 { "image" } else { "images" };
         format!("adaptive pyramid at {sides:?} px, fourth view on {n} {unit}, scores and edges refined")
     } else {
@@ -577,8 +576,7 @@ fn report_auto_size(
     let images: usize = counts.values().sum();
     let pixels: f64 = counts.iter().map(|(&[w, h], &n)| f64::from(w * h) * n as f64).sum();
     let mean = pixels / images.max(1) as f64;
-    record["auto_size"] = json!(true);
-    record["mean_input_pixels"] = json!(mean);
+    json_set!(record, "auto_size": true, "mean_input_pixels": mean);
     record["canvases"] = json!(
         counts
             .iter()
@@ -846,32 +844,25 @@ fn measure(args: ValArgs, out: Out) -> Result<(), CliError> {
         "iou_alpha": cfg.iou_alpha, "effective": effective, "seconds": r.seconds, "coco": coco,
     });
     Epochs::report(epochs.as_ref(), &mut record);
-    if cfg.nms.iou_rank_blend > 0.0 {
-        record["iou_rank_blend"] = json!(cfg.nms.iou_rank_blend);
-    }
-    if args.agnostic_nms {
-        record["agnostic_nms"] = json!(true);
-    }
+    json_set!(
+        record,
+        if cfg.nms.iou_rank_blend > 0.0 => "iou_rank_blend": cfg.nms.iou_rank_blend,
+        if args.agnostic_nms => "agnostic_nms": true,
+    );
     thresholds::report_tables(&mut record, &resolved, args.rank_table.as_deref(), args.edge_table.as_deref());
     views.report(Some(out), &mut record, &view_counts, &resolved);
-    if let Some(path) = save_th {
-        record["thresholds_saved"] = json!(record_path(path));
-    }
-    if let Some(d) = &diag_out {
-        record["diagnostics"] = json!(d);
-    }
+    json_set!(
+        record,
+        if let Some(path) = save_th => "thresholds_saved": record_path(path),
+        if let Some(d) = &diag_out => "diagnostics": d,
+    );
     out.record(&record);
     profile::print_effective_human(out, &effective);
     let size = if args.auto_size { "automatic sizes".to_string() } else { format!("{imgsz}px") };
     let trained = epochs.map_or(String::new(), |e| format!(" ({e})"));
-    out.human(format!(
-        "{}{trained} on {} ({} images, {} boxes) at {size} on {device} ({precision}, head {head}) in {:.1}s",
-        json::path(&args.model),
-        split.as_str(),
-        r.report.num_images,
-        r.report.num_truths,
-        r.seconds
-    ));
+    let (mp, sp, ni, nt, secs) =
+        (json::path(&args.model), split.as_str(), r.report.num_images, r.report.num_truths, r.seconds);
+    out.human(format!("{mp}{trained} on {sp} ({ni} images, {nt} boxes) at {size} on {device} ({precision}, head {head}) in {secs:.1}s"));
     let at = m.best_f1_conf.map_or(String::new(), |c| format!("  (P and R at conf {c:.3}, the best F1)"));
     print_metrics_table(out, &at, Some(&m), &m.per_class, names);
     out.human_lines(thresholds::human_val_lines(cal, names, save_th));

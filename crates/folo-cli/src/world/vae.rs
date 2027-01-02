@@ -98,13 +98,8 @@ fn train(args: WorldVaeTrainArgs, out: Out) -> Result<(), CliError> {
         .with_stop_flag(stop)
         .with_event_callback(move |ev| {
             out.record(&json!({
-                "event": "epoch",
-                "epoch": ev.epoch,
-                "epochs": ev.epochs,
-                "train_loss": ev.train_loss,
-                "train_psnr": ev.train_psnr,
-                "val_psnr": ev.val_psnr,
-                "duration_s": ev.duration_s,
+                "event": "epoch", "epoch": ev.epoch, "epochs": ev.epochs, "train_loss": ev.train_loss,
+                "train_psnr": ev.train_psnr, "val_psnr": ev.val_psnr, "duration_s": ev.duration_s,
             }));
             let loss_str = ev.train_loss.map_or_else(|| "nan".to_string(), |v| format!("{v:.4}"));
             let psnr_str = ev.train_psnr.map_or_else(|| "nan".to_string(), |v| format!("{v:.2} dB"));
@@ -116,19 +111,10 @@ fn train(args: WorldVaeTrainArgs, out: Out) -> Result<(), CliError> {
         });
 
     let cache_tag = if cfg.cache_ram { ", cache=ram" } else { "" };
+    let (v, [w, h], dev) = (&vae_cfg, image_size, device_label(device));
     out.human(format!(
-        "training {} ({}x{}, downsample={}, latent_ch={}, base_ch={}, groups={}, device={}, epochs={}, batch={}, lr={}{cache_tag})",
-        vae_cfg.arch_name(),
-        image_size[0],
-        image_size[1],
-        vae_cfg.downsample,
-        vae_cfg.latent_channels,
-        vae_cfg.base_channels,
-        vae_cfg.groups,
-        device_label(device),
-        cfg.epochs,
-        cfg.batch_size,
-        cfg.lr0,
+        "training {} ({w}x{h}, downsample={}, latent_ch={}, base_ch={}, groups={}, device={dev}, epochs={}, batch={}, lr={}{cache_tag})",
+        v.arch_name(), v.downsample, v.latent_channels, v.base_channels, v.groups, cfg.epochs, cfg.batch_size, cfg.lr0,
     ));
     if let Some(ref dir) = args.out {
         out.human(format!("run dir: {}", json::path(dir)));
@@ -157,14 +143,10 @@ fn train(args: WorldVaeTrainArgs, out: Out) -> Result<(), CliError> {
         "out_dir": args.out.as_deref().map(json::path), "weights": weights_json, "seconds": secs,
     }));
     let val_str = summary.best_val_psnr.map_or_else(String::new, |p| format!(", best val PSNR {p:.2} dB"));
+    let s = &summary;
     out.human(format!(
         "world VAE training {status}: {}/{} epochs, {} steps, final loss {:.4}, train PSNR {:.2} dB{val_str}, latent_scale {:.4} in {secs:.2}s",
-        summary.epochs_completed,
-        cfg.epochs,
-        summary.steps_completed,
-        summary.final_train_loss,
-        summary.final_train_psnr,
-        summary.latent_scale,
+        s.epochs_completed, cfg.epochs, s.steps_completed, s.final_train_loss, s.final_train_psnr, s.latent_scale,
     ));
     Ok(())
 }
@@ -224,13 +206,9 @@ fn export(args: WorldVaeExportArgs, out: Out) -> Result<(), CliError> {
         "latent_channels": meta.vae.latent_channels, "base_channels": meta.vae.base_channels,
         "latent_scale": meta.vae.latent_scale, "seconds": secs,
     }));
-    out.human(format!(
-        "exported world VAE {} ({}, {dtype_str}) to {} ({}) in {secs:.2}s",
-        json::path(&args.model),
-        meta.vae.arch_name(),
-        json::path(&out_path),
-        format_bytes(bytes),
-    ));
+    let (src, arch, dst, sz) =
+        (json::path(&args.model), meta.vae.arch_name(), json::path(&out_path), format_bytes(bytes));
+    out.human(format!("exported world VAE {src} ({arch}, {dtype_str}) to {dst} ({sz}) in {secs:.2}s"));
     Ok(())
 }
 
@@ -257,16 +235,10 @@ fn inspect(args: WorldVaeInspectArgs, out: Out) -> Result<(), CliError> {
         "groups": meta.vae.groups, "latent_scale": meta.vae.latent_scale, "precision": precision,
         "bytes": bytes, "params": params, "version": cm.version, "created": cm.created, "metrics": cm.metrics,
     }));
-    out.human(format!("{}  ({kind}, {arch}, {precision})", json::path(&args.model)));
+    let v = &meta.vae;
     out.human(format!(
-        "  arch     downsample {}x   latent_channels {}   base_channels {}   groups {}",
-        meta.vae.downsample, meta.vae.latent_channels, meta.vae.base_channels, meta.vae.groups,
-    ));
-    out.human(format!(
-        "  scale    latent_scale {:.4}   params {}   size {}",
-        meta.vae.latent_scale,
-        params,
-        format_bytes(bytes),
+        "{}  ({kind}, {arch}, {precision})\n  arch     downsample {}x   latent_channels {}   base_channels {}   groups {}\n  scale    latent_scale {:.4}   params {params}   size {}",
+        json::path(&args.model), v.downsample, v.latent_channels, v.base_channels, v.groups, v.latent_scale, format_bytes(bytes),
     ));
     Ok(())
 }

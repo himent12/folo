@@ -25,14 +25,11 @@ impl Tree {
         let _ = cmd;
     }
 
-    /// Takes the just-spawned `child` of a [`Tree::prepare`]d command into a tree and lets it run.
-    pub fn start(child: &Child) -> std::io::Result<Tree> {
-        Self::start_inner(child, false)
-    }
-
-    /// Like [`Tree::start`], but on Windows fails closed if a job object cannot be assigned.
-    pub fn start_strict(child: &Child) -> std::io::Result<Tree> {
-        Self::start_inner(child, true)
+    crate::util::delegate_methods! {
+        /// Takes the just-spawned `child` of a [`Tree::prepare`]d command into a tree and lets it run.
+        pub fn start(child: &Child) -> std::io::Result<Tree> => Self::start_inner(child, false);
+        /// Like [`Tree::start`], but on Windows fails closed if a job object cannot be assigned.
+        pub fn start_strict(child: &Child) -> std::io::Result<Tree> => Self::start_inner(child, true);
     }
 
     fn start_inner(child: &Child, require_job: bool) -> std::io::Result<Tree> {

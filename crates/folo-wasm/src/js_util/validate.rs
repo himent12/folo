@@ -65,9 +65,7 @@ fn map_f64(map: &Map<String, Value>, key: &str) -> Option<f64> {
 
 fn check_f64_unit_closed(map: &Map<String, Value>, key: &str) -> Result<Option<f64>, String> {
     let Some(f) = map_f64(map, key) else { return Ok(None) };
-    if !ok_unit(f) {
-        return Err(format!("invalid options: {key} must be finite and in [0, 1], got {f}"));
-    }
+    bail_if!(!ok_unit(f), format!("invalid options: {key} must be finite and in [0, 1], got {f}"));
     Ok(Some(f))
 }
 
@@ -172,11 +170,10 @@ pub(crate) fn validate_option_f64_ranges(map: &Map<String, Value>) -> Result<(),
             "invalid options: perClassConf must be an object mapping class IDs to thresholds".to_string()
         })?;
         for (k, val) in entries {
-            if crate::detector::parse_class_id_key(k).is_none() {
-                return Err(format!(
-                    "invalid options: perClassConf key `{k}` must be a non-negative integer class ID"
-                ));
-            }
+            bail_if!(
+                crate::detector::parse_class_id_key(k).is_none(),
+                format!("invalid options: perClassConf key `{k}` must be a non-negative integer class ID")
+            );
             match val.as_f64() {
                 Some(f) if ok_unit(f) => {}
                 Some(f) => {

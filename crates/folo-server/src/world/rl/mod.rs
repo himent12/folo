@@ -40,24 +40,20 @@ struct State {
 }
 
 impl State {
-    fn cancel(&mut self) {
-        if !self.data.phase.is_terminal() {
-            self.data.phase = Phase::Cancelling;
-        }
+    crate::util::delegate_methods! {
+        fn cancel(&mut self) => if !self.data.phase.is_terminal() { self.data.phase = Phase::Cancelling; };
     }
 }
 
 impl Job {
-    fn lock(&self) -> MutexGuard<'_, State> {
-        lock_m(&self.state)
+    crate::util::delegate_methods! {
+        fn lock(&self) -> MutexGuard<'_, State> => lock_m(&self.state);
     }
 
     // The worker never holds this lock across model, simulator or encoding calls.
     fn update(&self, edit: impl FnOnce(&mut WorldRlExperiment)) -> Trial<()> {
         let mut state = self.lock();
-        if state.data.phase == Phase::Cancelling || state.data.phase.is_terminal() {
-            return Err("Cancelled");
-        }
+        bail_if!(state.data.phase == Phase::Cancelling || state.data.phase.is_terminal(), "Cancelled");
         // Adjacent phases can round their common boundary to different f32s.
         let previous = state.data.progress;
         edit(&mut state.data);
@@ -89,14 +85,15 @@ impl Job {
 }
 
 impl History {
-    fn expire(&mut self) {
-        self.jobs.retain(|job| job.lock().finished.is_none_or(|at| at.elapsed() < TTL));
+    crate::util::delegate_methods! {
+        fn expire(&mut self) => self.jobs.retain(|job| job.lock().finished.is_none_or(|at| at.elapsed() < TTL));
     }
 }
 
 impl Lab {
-    fn history(&self) -> MutexGuard<'_, History> {
-        lock_m(&self.0)
+    crate::util::delegate_methods! {
+        fn history(&self) -> MutexGuard<'_, History> => lock_m(&self.0);
+        pub(super) fn start(&self, config: WorldRlConfig) -> Result<WorldRlExperiment> => self.start_with_id(config, None);
     }
 
     // Start the worker under the admission lock so shutdown cannot miss it. Publish the new
@@ -107,15 +104,12 @@ impl Lab {
         requested: Option<&str>,
         start: impl FnOnce(&Arc<Job>) -> Result<T>,
     ) -> Result<T> {
-        if !(1..=WORLD_RL_MAX_ITERATIONS).contains(&config.iterations) {
-            return Err(Error::invalid_config(format!(
-                "iterations must be between 1 and {WORLD_RL_MAX_ITERATIONS}"
-            )));
-        }
+        bail_if!(
+            !(1..=WORLD_RL_MAX_ITERATIONS).contains(&config.iterations),
+            Error::invalid_config(format!("iterations must be between 1 and {WORLD_RL_MAX_ITERATIONS}"))
+        );
         let mut history = self.history();
-        if history.closed {
-            return Err(super::runs::shutting_down());
-        }
+        bail_if!(history.closed, super::runs::shutting_down());
         history.expire();
         // An interrupted POST can be recovered via GET without repeating the training request.
         // Reject reuse even after completion so the recovery ID still identifies one snapshot.
@@ -157,10 +151,6 @@ impl Lab {
         }
         history.jobs.push_back(job);
         Ok(initial)
-    }
-
-    pub(super) fn start(&self, config: WorldRlConfig) -> Result<WorldRlExperiment> {
-        self.start_with_id(config, None)
     }
 
     pub(super) fn start_with_id(

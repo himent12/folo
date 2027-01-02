@@ -47,6 +47,88 @@ crate::util::delegate_methods! {
     fn is_buffer(name: &str) -> bool => name.ends_with("running_mean") || name.ends_with("running_var") || name.ends_with("num_batches_tracked");
     /// Stable 8-hex-digit id (`m_xxxxxxxx`) for a `.folo` file under `<data dir>/models`.
     pub fn file_model_id(path: &Path) -> String => { let h = fnv1a(path.to_string_lossy().as_bytes()); format!("m_{:08x}", (h >> 32) as u32 ^ h as u32) };
+    /// GFLOPs per image of a detector, to two decimals. 0 for a config that cannot be counted, so that the model stays in the list.
+    fn flops_g(detector: &ModelConfig, imgsz: u32) -> f64 => (folo_vision::train::forward_gflops(detector, imgsz).unwrap_or(0.0) * 100.0).round() / 100.0;
+}
+
+pub(crate) fn read_meta(path: &Path) -> Result<FileMeta> {
+    let file = std::fs::File::open(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            Error::new(
+                StatusCode::NOT_FOUND,
+                "model_not_found",
+                format!("{} no longer exists", path.display()),
+            )
+        } else {
+            nn_error(folo_nn::Error::Io { path: path.display().to_string(), source: e })
+        }
+    })?;
+    read_meta_from_file(file, path)
+}
+
+/// Completes `file` for a detector.
+fn detector_meta(file: FileMeta, m: Metadata) -> FileMeta {
+    let file = file.with_detector(&m.config);
+    FileMeta {
+        arch_name: format!("{}-{}", m.config.family, m.config.scale),
+        imgsz: m.imgsz,
+        metrics: m.metrics.map(|x| ModelMetrics {
+            map50: x.map50 as f32,
+            map50_95: x.map50_95 as f32,
+            precision: x.precision as f32,
+            recall: x.recall as f32,
+            best_f1_conf: x.best_f1_conf.map(|c| c as f32),
+        }),
+        created: m.created.unwrap_or(file.created),
+        classes: m.classes,
+        ..file
+    }
+}
+
+/// Refuses a model of another task than detection, for everything that runs or reads it as a detector.
+pub(crate) fn require_detector(m: &Model) -> Result<()> {
+    match &m.task {
+        Some(task) => Err(other_task(m, task, "the server can only do this with detection models")),
+        None => Ok(()),
+    }
+}
+
+/// The error for a model `m` of a `task` that the server cannot use. `can` says what it can.
+pub(crate) fn other_task(m: &Model, task: &str, can: &str) -> Error {
+    Error::new(StatusCode::NOT_IMPLEMENTED, "not_implemented", format!("model '{}' is a {task} model; {can}", m.id))
+            .hint("pick a model without a `task`, or download this one (GET /api/models/{id}/weights) and run it with the library (docs/VISION.md)")
+}
+
+/// Builds a [`Model`] API record from header metadata.
+pub fn model_of(
+    id: String,
+    name: String,
+    meta: &FileMeta,
+    run_id: Option<String>,
+    metrics: Option<ModelMetrics>,
+) -> Model {
+    Model {
+        source: Some(if run_id.is_some() { ModelSource::Run } else { ModelSource::File }),
+        about: None,
+        task: meta.task.clone(),
+        path: None,
+        id,
+        name,
+        arch: meta.arch,
+        imgsz: meta.imgsz,
+        classes: meta.classes.clone(),
+        params: meta.params,
+        flops_g: meta.detector.as_ref().map_or(0.0, |d| flops_g(d, meta.imgsz)),
+        bytes: meta.bytes,
+        created: meta.created.clone(),
+        run_id,
+        metrics,
+        head: meta.head,
+        trained_with: meta.trained_with,
+        precision: meta.precision,
+        fused: meta.fused,
+        v2: meta.v2.clone(),
+    }
 }
 
 /// The keys of a task file's `folo.config` that every task shares (docs/FORMAT.md).
@@ -68,25 +150,6 @@ struct TrainMeta {
     amp: bool,
     imgsz: u32,
     epochs: u32,
-}
-
-/// GFLOPs per image of a detector, to two decimals. 0 for a config that cannot be counted, so that the model stays in the
-/// list.
-fn flops_g(detector: &ModelConfig, imgsz: u32) -> f64 {
-    let gflops = folo_vision::train::forward_gflops(detector, imgsz).unwrap_or(0.0);
-    (gflops * 100.0).round() / 100.0
-}
-
-pub(crate) fn read_meta(path: &Path) -> Result<FileMeta> {
-    let file = std::fs::File::open(path).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => Error::new(
-            StatusCode::NOT_FOUND,
-            "model_not_found",
-            format!("{} no longer exists", path.display()),
-        ),
-        _ => nn_error(folo_nn::Error::Io { path: path.display().to_string(), source: e }),
-    })?;
-    read_meta_from_file(file, path)
 }
 
 fn read_meta_from_file(file: std::fs::File, path: &Path) -> Result<FileMeta> {
@@ -146,25 +209,6 @@ fn read_meta_from_file(file: std::fs::File, path: &Path) -> Result<FileMeta> {
     match m {
         FileMetadata::Detect(m) => Ok(detector_meta(file, m)),
         FileMetadata::Custom(m) => task_meta(file, m).map_err(nn_error),
-    }
-}
-
-/// Completes `file` for a detector.
-fn detector_meta(file: FileMeta, m: Metadata) -> FileMeta {
-    let file = file.with_detector(&m.config);
-    FileMeta {
-        arch_name: format!("{}-{}", m.config.family, m.config.scale),
-        imgsz: m.imgsz,
-        metrics: m.metrics.map(|x| ModelMetrics {
-            map50: x.map50 as f32,
-            map50_95: x.map50_95 as f32,
-            precision: x.precision as f32,
-            recall: x.recall as f32,
-            best_f1_conf: x.best_f1_conf.map(|c| c as f32),
-        }),
-        created: m.created.unwrap_or(file.created),
-        classes: m.classes,
-        ..file
     }
 }
 
@@ -236,25 +280,6 @@ fn v2_recipe(c: &ModelConfig) -> ModelV2Config {
     }
 }
 
-/// Refuses a model of another task than detection, for everything that runs or reads it as a detector.
-pub(crate) fn require_detector(m: &Model) -> Result<()> {
-    let Some(task) = &m.task else { return Ok(()) };
-    Err(other_task(m, task, "the server can only do this with detection models"))
-}
-
-/// The error for a model `m` of a `task` that the server cannot use. `can` says what it can.
-pub(crate) fn other_task(m: &Model, task: &str, can: &str) -> Error {
-    Error::new(
-        StatusCode::NOT_IMPLEMENTED,
-        "not_implemented",
-        format!("model '{}' is a {task} model; {can}", m.id),
-    )
-    .hint(
-        "pick a model without a `task`, or download this one (GET /api/models/{id}/weights) and run it with the \
-         library (docs/VISION.md)",
-    )
-}
-
 /// A resolved model record along with its weights path and originating dataset.
 #[derive(Clone, Debug)]
 pub struct ModelRef {
@@ -265,49 +290,18 @@ pub struct ModelRef {
 }
 
 impl ModelRef {
-    /// Builds a [`ModelRef`], populating `Model.path` with `/` separators.
-    pub fn new(mut model: Model, path: PathBuf, dataset: Option<DatasetRef>) -> ModelRef {
-        model.path = Some(folo_api::json::path(&path));
-        let arch_name = model.arch.as_str().to_string();
-        ModelRef { model, arch_name, path, dataset }
-    }
-
     /// Sets the exact architecture name from the weights header (e.g. `"folo2-n"`).
     pub fn with_arch_name(mut self, arch_name: String) -> ModelRef {
         self.arch_name = arch_name;
         self
     }
-}
 
-/// Builds a [`Model`] API record from header metadata.
-pub fn model_of(
-    id: String,
-    name: String,
-    meta: &FileMeta,
-    run_id: Option<String>,
-    metrics: Option<ModelMetrics>,
-) -> Model {
-    Model {
-        source: Some(if run_id.is_some() { ModelSource::Run } else { ModelSource::File }),
-        about: None,
-        task: meta.task.clone(),
-        path: None,
-        id,
-        name,
-        arch: meta.arch,
-        imgsz: meta.imgsz,
-        classes: meta.classes.clone(),
-        params: meta.params,
-        flops_g: meta.detector.as_ref().map_or(0.0, |detector| flops_g(detector, meta.imgsz)),
-        bytes: meta.bytes,
-        created: meta.created.clone(),
-        run_id,
-        metrics,
-        head: meta.head,
-        trained_with: meta.trained_with,
-        precision: meta.precision,
-        fused: meta.fused,
-        v2: meta.v2.clone(),
+    /// Builds a [`ModelRef`], populating `Model.path` with `/` separators.
+    pub fn new(model: Model, path: PathBuf, dataset: Option<DatasetRef>) -> ModelRef {
+        let mut model = model;
+        model.path = Some(folo_api::json::path(&path));
+        let arch_name = model.arch.as_str().to_string();
+        ModelRef { model, arch_name, path, dataset }
     }
 }
 

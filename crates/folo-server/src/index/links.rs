@@ -9,8 +9,68 @@ use folo_data::check::{CheckIssue, CheckKind, CheckReport};
 const FIX_LINK: &str = "fix the symlink target or remove the broken symlink";
 const FIX_LABEL_LINK: &str = "fix the symlink target or delete the broken label symlink";
 
-fn has_ext(p: &Path, ext: &str) -> bool {
-    p.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext))
+crate::util::delegate_methods! {
+    fn has_ext(p: &Path, ext: &str) -> bool => p.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext));
+    fn file_name_str(p: &Path) -> &str => p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+}
+
+fn classify_dir(p: PathBuf, dirs: &mut BTreeSet<PathBuf>, extra_links: &mut BTreeSet<PathBuf>) {
+    if dangling_link_message(&p).is_some() {
+        extra_links.insert(p);
+    } else if guard_allows_probe(&p) && p.is_dir() {
+        dirs.insert(p);
+    }
+}
+
+fn push_dangling(
+    report: &mut CheckReport,
+    reported: &mut HashSet<PathBuf>,
+    items: Vec<(PathBuf, String)>,
+    kind: CheckKind,
+    fix: &str,
+) {
+    let mut items = items;
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    for (file, message) in items {
+        if reported.insert(folo_data::paths::normalize(&file)) {
+            report.issues.push(CheckIssue { kind, file, line: None, message, fix: Some(fix.into()) });
+        }
+    }
+}
+
+fn unquote_yaml_scalar(s: &str) -> String {
+    if let Some(inner) = s.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        inner.replace("''", "'")
+    } else if let Some(inner) = s.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        serde_json::from_str(s).unwrap_or_else(|_| inner.to_string())
+    } else {
+        s.to_string()
+    }
+}
+
+fn split_yaml_flow_items(inner: &str) -> Vec<&str> {
+    let (mut items, mut start) = (Vec::new(), 0);
+    scan_yaml_unquoted(inner, |i, b| {
+        if b == b',' {
+            items.push(&inner[start..i]);
+            start = i + 1;
+        }
+        false
+    });
+    items.push(&inner[start..]);
+    items
+}
+
+fn strip_yaml_comment(s: &str) -> &str {
+    let (mut end, bytes) = (s.len(), s.as_bytes());
+    scan_yaml_unquoted(s, |i, b| {
+        if b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+            end = i;
+            return true;
+        }
+        false
+    });
+    &s[..end]
 }
 
 fn maybe_link(meta: &std::fs::Metadata) -> bool {
@@ -80,29 +140,6 @@ fn is_symlink_loop(err: &std::io::Error) -> bool {
     }
     let msg = err.to_string().to_ascii_lowercase();
     msg.contains("too many levels of symbolic links") || msg.contains("symbolic link")
-}
-
-fn push_dangling(
-    report: &mut CheckReport,
-    reported: &mut HashSet<PathBuf>,
-    mut items: Vec<(PathBuf, String)>,
-    kind: CheckKind,
-    fix: &str,
-) {
-    items.sort_by(|a, b| a.0.cmp(&b.0));
-    for (file, message) in items {
-        if reported.insert(folo_data::paths::normalize(&file)) {
-            report.issues.push(CheckIssue { kind, file, line: None, message, fix: Some(fix.into()) });
-        }
-    }
-}
-
-fn classify_dir(p: PathBuf, dirs: &mut BTreeSet<PathBuf>, extra_links: &mut BTreeSet<PathBuf>) {
-    if dangling_link_message(&p).is_some() {
-        extra_links.insert(p);
-    } else if guard_allows_probe(&p) && p.is_dir() {
-        dirs.insert(p);
-    }
 }
 
 /// Detects dangling/broken symlinks and Windows junctions inside a dataset and enriches `report`.
@@ -250,10 +287,6 @@ fn scan_coco_json_dir<F: Fn(&Path) -> bool>(
     }
 }
 
-fn file_name_str(p: &Path) -> &str {
-    p.file_name().and_then(|n| n.to_str()).unwrap_or("")
-}
-
 /// Returns every dangling symlink/junction for COCO annotation files or directories under `root`.
 pub fn coco_dangling_annotation_links(root: &Path) -> Vec<(PathBuf, String)> {
     let mut found = Vec::new();
@@ -380,31 +413,6 @@ fn scan_yaml_unquoted(s: &str, mut on_byte: impl FnMut(usize, u8) -> bool) {
     }
 }
 
-fn split_yaml_flow_items(inner: &str) -> Vec<&str> {
-    let (mut items, mut start) = (Vec::new(), 0);
-    scan_yaml_unquoted(inner, |i, b| {
-        if b == b',' {
-            items.push(&inner[start..i]);
-            start = i + 1;
-        }
-        false
-    });
-    items.push(&inner[start..]);
-    items
-}
-
-fn strip_yaml_comment(s: &str) -> &str {
-    let (mut end, bytes) = (s.len(), s.as_bytes());
-    scan_yaml_unquoted(s, |i, b| {
-        if b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
-            end = i;
-            return true;
-        }
-        false
-    });
-    &s[..end]
-}
-
 fn yaml_split_candidate_groups(yaml: &Path, root: &Path) -> Vec<Vec<PathBuf>> {
     if folo_data::guard::check(yaml).is_err() {
         return Vec::new();
@@ -446,16 +454,6 @@ pub(crate) fn diagnostic_watch_paths(input_path: &Path, root: &Path, format: For
         out.push(cand);
     }
     out
-}
-
-fn unquote_yaml_scalar(s: &str) -> String {
-    if let Some(inner) = s.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
-        return inner.replace("''", "'");
-    }
-    if let Some(inner) = s.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        return serde_json::from_str::<String>(s).unwrap_or_else(|_| inner.to_string());
-    }
-    s.to_string()
 }
 
 #[cfg(test)]

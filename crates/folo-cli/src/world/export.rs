@@ -47,12 +47,10 @@ pub(super) fn export(args: WorldExportArgs, out: Out) -> Result<(), CliError> {
         "path": json::path(&out_path), "bytes": bytes, "format": format_name, "dtype": dtype_str,
         "scale": meta.model.scale.as_str(), "source": source, "seconds": secs,
     }));
+    let (src, scale, dst, sz) =
+        (json::path(&args.model), meta.model.scale.as_str(), json::path(&out_path), format_bytes(bytes));
     out.human(format!(
-        "exported {source} weights of {} ({}, {dtype_str}) to {} ({}) in {secs:.2}s",
-        json::path(&args.model),
-        meta.model.scale.as_str(),
-        json::path(&out_path),
-        format_bytes(bytes),
+        "exported {source} weights of {src} ({scale}, {dtype_str}) to {dst} ({sz}) in {secs:.2}s"
     ));
     Ok(())
 }
@@ -82,30 +80,23 @@ pub(super) fn inspect(args: WorldInspectArgs, out: Out) -> Result<(), CliError> 
         "has_ema": has_ema, "bytes": bytes, "params": params, "version": cm.version,
         "created": cm.created, "metrics": cm.metrics,
     }));
-    out.human(format!("{}  ({kind}, {}, {precision})", json::path(&args.model), meta.model.scale.as_str()));
+    let (m, yn) = (&meta.model, |b| if b { "yes" } else { "no" });
+    let arch_line = if m.latent_space || m.memory_channels > 0 {
+        format!(
+            "\n  arch     latent {} ({}ch)   memory {}ch",
+            yn(m.latent_space),
+            m.latent_channels,
+            m.memory_channels
+        )
+    } else {
+        String::new()
+    };
+    let (w, h, acts) =
+        (m.image_size[0], m.image_size[1], action_description(meta.action_space.as_ref(), &m.action));
     out.human(format!(
-        "  frame    {}x{}   context {}   solver {} ({} steps)",
-        meta.model.image_size[0],
-        meta.model.image_size[1],
-        meta.model.context_len,
-        solver_name(meta.default_solver),
-        meta.default_denoise_steps,
-    ));
-    if meta.model.latent_space || meta.model.memory_channels > 0 {
-        out.human(format!(
-            "  arch     latent {} ({}ch)   memory {}ch",
-            if meta.model.latent_space { "yes" } else { "no" },
-            meta.model.latent_channels,
-            meta.model.memory_channels,
-        ));
-    }
-    out.human(format!("  actions  {}", action_description(meta.action_space.as_ref(), &meta.model.action)));
-    out.human(format!(
-        "  heads    reward/done {}   ema {}   params {}   size {}",
-        if meta.model.predict_reward_done { "on" } else { "off" },
-        if has_ema { "yes" } else { "no" },
-        params,
-        format_bytes(bytes),
+        "{}  ({kind}, {}, {precision})\n  frame    {w}x{h}   context {}   solver {} ({} steps){arch_line}\n  actions  {acts}\n  heads    reward/done {}   ema {}   params {params}   size {}",
+        json::path(&args.model), m.scale.as_str(), m.context_len, solver_name(meta.default_solver),
+        meta.default_denoise_steps, if m.predict_reward_done { "on" } else { "off" }, yn(has_ema), format_bytes(bytes),
     ));
     Ok(())
 }
