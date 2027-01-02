@@ -6,24 +6,26 @@ use folo_server::world::WorldEpisodeQuery;
 use super::{check_limit, slice_page, trim_vec_budget};
 use crate::errors::{Error, invalid_arguments, not_supported};
 use crate::server::Inner;
-use crate::tools::arguments::check_name;
+use crate::tools::arguments::{check_name, ensure};
 use crate::tools::dispatch::run_blocking;
 use crate::tools::results::{Output, out, short};
 use crate::types::*;
 
 impl Inner {
     pub(crate) async fn world_synth(&self, a: WorldSynthArgs) -> Result<Output, Error> {
-        match (a.env, a.path) {
+        let (d, verb) = match (a.env, a.path) {
             (Some(_), Some(_)) => {
-                Err(invalid_arguments("give either `env` (synthetic) or `path` (register), not both"))
+                return Err(invalid_arguments(
+                    "give either `env` (synthetic) or `path` (register), not both",
+                ));
             }
-            (None, None) => Err(invalid_arguments(
-                "give `env` (with `name`) to generate synthetic episodes, or `path` to register an existing folder",
-            )),
+            (None, None) => {
+                return Err(invalid_arguments(
+                    "give `env` (with `name`) to generate synthetic episodes, or `path` to register an existing folder",
+                ));
+            }
             (Some(env), None) => {
-                if a.format.is_some() {
-                    return Err(invalid_arguments("`format` is only valid with `path`"));
-                }
+                ensure(a.format.is_none(), "`format` is only valid with `path`")?;
                 let Some(name) = a.name.filter(|s| !s.trim().is_empty()) else {
                     return Err(invalid_arguments("`name` is required when generating with `env`"));
                 };
@@ -44,30 +46,17 @@ impl Inner {
                     val_fraction: a.val_fraction.unwrap_or(0.2),
                     seed: a.seed.unwrap_or(0),
                 };
-                let d = self.blocking(move |s| s.worlds()?.create_synthetic_dataset(req)).await?;
-                let summary = format!(
-                    "created {} ({}): env {}, {} ep ({} train / {} val), {}px",
-                    short(&d.name, 40),
-                    d.id,
-                    d.env.as_deref().unwrap_or("custom"),
-                    d.episodes,
-                    d.splits.train,
-                    d.splits.val,
-                    d.resolution
-                );
-                out(&WorldSynthResult::from(d), summary)
+                (self.blocking(move |s| s.worlds()?.create_synthetic_dataset(req)).await?, true)
             }
             (None, Some(path)) => {
-                if a.episodes.is_some()
-                    || a.steps.is_some()
-                    || a.resolution.is_some()
-                    || a.val_fraction.is_some()
-                    || a.seed.is_some()
-                {
-                    return Err(invalid_arguments(
-                        "`episodes`, `steps`, `resolution`, `val_fraction` and `seed` are only valid with `env`",
-                    ));
-                }
+                ensure(
+                    a.episodes.is_none()
+                        && a.steps.is_none()
+                        && a.resolution.is_none()
+                        && a.val_fraction.is_none()
+                        && a.seed.is_none(),
+                    "`episodes`, `steps`, `resolution`, `val_fraction` and `seed` are only valid with `env`",
+                )?;
                 if let Some(n) = &a.name {
                     check_name("name", n)?;
                 }
@@ -93,30 +82,31 @@ impl Inner {
                     path: folo_api::json::path(&resolved),
                     format: a.format.unwrap_or_default(),
                 };
-                let d = self.blocking(move |s| s.worlds()?.register_dataset(req)).await?;
-                let summary = format!(
-                    "registered {} ({}): {} ep ({} train / {} val), {}px",
-                    short(&d.name, 40),
-                    d.id,
-                    d.episodes,
-                    d.splits.train,
-                    d.splits.val,
-                    d.resolution
-                );
-                out(&WorldSynthResult::from(d), summary)
+                (self.blocking(move |s| s.worlds()?.register_dataset(req)).await?, false)
             }
-        }
+        };
+        let env_part =
+            if verb { format!("env {}, ", d.env.as_deref().unwrap_or("custom")) } else { String::new() };
+        let summary = format!(
+            "{} {} ({}): {env_part}{} ep ({} train / {} val), {}px",
+            if verb { "created" } else { "registered" },
+            short(&d.name, 40),
+            d.id,
+            d.episodes,
+            d.splits.train,
+            d.splits.val,
+            d.resolution
+        );
+        out(&WorldSynthResult::from(d), summary)
     }
 
     pub(crate) async fn world_datasets(&self, a: WorldDatasetsArgs) -> Result<Output, Error> {
-        let limit = check_limit(a.limit)?;
-        let offset = a.offset.unwrap_or(0);
+        let (limit, offset) = (check_limit(a.limit)?, a.offset.unwrap_or(0));
         if a.envs {
-            if a.dataset_id.is_some() || a.episodes || a.split.is_some() {
-                return Err(invalid_arguments(
-                    "`envs: true` cannot be combined with `dataset_id`, `episodes`, or `split`",
-                ));
-            }
+            ensure(
+                a.dataset_id.is_none() && !a.episodes && a.split.is_none(),
+                "`envs: true` cannot be combined with `dataset_id`, `episodes`, or `split`",
+            )?;
             let envs = self.blocking(|s| s.worlds()?.list_envs()).await?;
             let names: Vec<&str> = envs.iter().map(|e| e.id.as_str()).collect();
             let total = envs.len() as u64;
@@ -126,12 +116,8 @@ impl Inner {
                 summary,
             );
         }
-        if a.episodes && a.dataset_id.is_none() {
-            return Err(invalid_arguments("`episodes: true` requires `dataset_id`"));
-        }
-        if a.split.is_some() && !a.episodes {
-            return Err(invalid_arguments("`split` requires `episodes: true`"));
-        }
+        ensure(!a.episodes || a.dataset_id.is_some(), "`episodes: true` requires `dataset_id`")?;
+        ensure(a.split.is_none() || a.episodes, "`split` requires `episodes: true`")?;
         if let Some(id) = a.dataset_id {
             self.ensure_world_dataset(&id).await?;
             let did = id.clone();

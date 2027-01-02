@@ -69,6 +69,12 @@ fn world_run_summary(r: &WorldTrainResult) -> String {
     s
 }
 
+fn finish_world_run(run: WorldRun) -> Result<Output, Error> {
+    let res = world_train_result(run);
+    let summary = world_run_summary(&res);
+    out(&res, summary)
+}
+
 fn is_wait_deadline_timeout(e: &Error, deadline: Instant) -> bool {
     e.body.code == "server_unreachable" && {
         let m = e.body.message.to_ascii_lowercase();
@@ -93,9 +99,7 @@ impl Inner {
                     !with_world_train_fields!(world_train_opts any a),
                     "training options cannot be passed with `stop_run_id`",
                 )?;
-                let res = world_train_result(self.blocking(move |s| s.worlds()?.stop_run(&run_id)).await?);
-                let summary = world_run_summary(&res);
-                out(&res, summary)
+                finish_world_run(self.blocking(move |s| s.worlds()?.stop_run(&run_id)).await?)
             }
             (Some(dataset_id), None) => {
                 if let Some(secs) = a.wait_seconds {
@@ -129,21 +133,17 @@ impl Inner {
                             break;
                         }
                         let rid = id.clone();
-                        let polled = if let Some(proxy) = self.proxy.clone() {
-                            let bounded = proxy.until(deadline);
-                            tokio::time::timeout_at(
-                                tokio_dl,
-                                run_blocking(move || bounded.worlds()?.get_run(&rid)),
-                            )
-                            .await
-                        } else {
-                            tokio::time::timeout_at(
-                                tokio_dl,
-                                self.blocking(move |s| s.worlds()?.get_run(&rid)),
-                            )
-                            .await
+                        let proxy = self.proxy.clone();
+                        let fetch = async {
+                            match proxy {
+                                Some(p) => {
+                                    let bounded = p.until(deadline);
+                                    run_blocking(move || bounded.worlds()?.get_run(&rid)).await
+                                }
+                                None => self.blocking(move |s| s.worlds()?.get_run(&rid)).await,
+                            }
                         };
-                        match polled {
+                        match tokio::time::timeout_at(tokio_dl, fetch).await {
                             Ok(Ok(next)) => run = next,
                             Ok(Err(e)) if is_wait_deadline_timeout(&e, deadline) => break,
                             Ok(Err(e)) => return Err(e),
@@ -151,9 +151,7 @@ impl Inner {
                         }
                     }
                 }
-                let res = world_train_result(run);
-                let summary = world_run_summary(&res);
-                out(&res, summary)
+                finish_world_run(run)
             }
         }
     }

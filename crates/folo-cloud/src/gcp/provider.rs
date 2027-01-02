@@ -66,11 +66,7 @@ impl Provider for Gcp {
         let (project, zone, creds) = self.parse_connection(values)?;
         let base_url = checked_worker_base_url(values)?;
         let token = self.token(&creds)?;
-        let url = format!("{}/projects/{project}/zones/{zone}", self.compute_base);
-        let reply = self.api.get_with_headers(&url, &token, &[], &creds.secrets())?;
-        if !reply.is_success() {
-            return Err(self.failure(&reply, &creds));
-        }
+        self.get_ok(&self.zone_url(&project, &zone, ""), &token, &creds)?;
         let mut notes = Vec::new();
         if creds.is_static_token() {
             notes.push(STATIC_TOKEN_NOTE.to_string());
@@ -171,7 +167,7 @@ impl Provider for Gcp {
                 "acceleratorCount": 1,
             }]);
         }
-        let url = format!("{}/projects/{project}/zones/{zone}/instances", self.compute_base);
+        let url = self.zone_url(&project, &zone, "instances");
         let mut extra = creds.secrets();
         extra.push(&spec.token);
         let reply = self.api.post_with_secrets(&url, &token, &body, &extra)?;
@@ -179,7 +175,7 @@ impl Provider for Gcp {
             return Err(self.failure(&reply, &creds));
         }
         let op: GceOperation = reply.json()?;
-        let op_prefix = format!("{}/projects/{project}/zones/{zone}/operations", self.compute_base);
+        let op_prefix = self.zone_url(&project, &zone, "operations");
         self.wait_operation(&token, &creds, &op_prefix, op, false)?;
         Ok(vm_name)
     }
@@ -188,7 +184,7 @@ impl Provider for Gcp {
         let (project, zone, creds) = self.parse_connection(values)?;
         check_vm_name(provider_ref)?;
         let token = self.token(&creds)?;
-        let url = format!("{}/projects/{project}/zones/{zone}/instances/{provider_ref}", self.compute_base);
+        let url = self.zone_url(&project, &zone, &format!("instances/{provider_ref}"));
         let reply = self.api.get_with_headers(&url, &token, &[], &creds.secrets())?;
         if reply.status == 404 {
             return Ok(InstanceState::Gone);
@@ -228,12 +224,9 @@ impl Provider for Gcp {
         let token = self.token(&creds)?;
         let sanitized = gce_name(name);
         let filter = folo_client::encode(&format!("labels.{LABEL_NAME}={sanitized}"));
-        let url = format!("{}/projects/{project}/zones/{zone}/instances?filter={filter}", self.compute_base);
-        let reply = self.api.get_with_headers(&url, &token, &[], &creds.secrets())?;
-        if !reply.is_success() {
-            return Err(self.failure(&reply, &creds));
-        }
-        let list: InstanceList = reply.json()?;
+        let list: InstanceList = self
+            .get_ok(&self.zone_url(&project, &zone, &format!("instances?filter={filter}")), &token, &creds)?
+            .json()?;
         // Include TERMINATED/stopped VMs as well: in GCE a stopped VM still exists and bills for its boot disk until deleted.
         let mut ids = Vec::new();
         for inst in list.items {
@@ -248,7 +241,7 @@ impl Provider for Gcp {
         check_vm_name(provider_ref)?;
         self.guest_attr_cache.lock().unwrap().remove(&format!("{project}/{zone}/{provider_ref}"));
         let token = self.token(&creds)?;
-        let url = format!("{}/projects/{project}/zones/{zone}/instances/{provider_ref}", self.compute_base);
+        let url = self.zone_url(&project, &zone, &format!("instances/{provider_ref}"));
         let reply = self.api.delete_with_headers(&url, &token, &[], &creds.secrets())?;
         if reply.status == 404 {
             return Ok(());
@@ -260,7 +253,7 @@ impl Provider for Gcp {
             && let Ok(op) = serde_json::from_slice::<GceOperation>(&reply.body)
             && !op.name.is_empty()
         {
-            let op_prefix = format!("{}/projects/{project}/zones/{zone}/operations", self.compute_base);
+            let op_prefix = self.zone_url(&project, &zone, "operations");
             self.wait_operation(&token, &creds, &op_prefix, op, true)?;
         }
         Ok(())
@@ -347,12 +340,10 @@ impl Gcp {
             // so the control plane keeps its ledger entry armed when an accepted create's outcome is unknown.
             last_token = self.token(creds).map_err(|e| Error::new(ErrorKind::Unavailable, e.message))?;
             let url = format!("{op_prefix}/{}", folo_client::encode(&op.name));
-            let reply = self.api.get_with_headers(&url, &last_token, &[], &creds.secrets())?;
-            if !reply.is_success() {
-                let err = self.failure(&reply, creds);
-                return Err(Error::new(ErrorKind::Unavailable, err.message));
-            }
-            op = reply.json()?;
+            op = self
+                .get_ok(&url, &last_token, creds)
+                .map_err(|err| Error::new(ErrorKind::Unavailable, err.message))?
+                .json()?;
         }
         Err(Error::new(ErrorKind::Unavailable, "Google Cloud operation timed out"))
     }
@@ -360,14 +351,10 @@ impl Gcp {
     fn ensure_firewall(&self, token: &str, creds: &Credentials, project: &str) -> Result<()> {
         let get_url = format!("{}/projects/{project}/global/firewalls/{FIREWALL_NAME}", self.compute_base);
         let reply = self.api.get_with_headers(&get_url, token, &[], &creds.secrets())?;
-        if reply.is_success() {
-            return Ok(());
-        }
-        if reply.status != 404 {
-            if reply.status == 403 {
-                return Ok(());
-            }
-            return Err(self.failure(&reply, creds));
+        match reply.status {
+            200..=299 | 403 => return Ok(()),
+            404 => {}
+            _ => return Err(self.failure(&reply, creds)),
         }
         let post_url = format!("{}/projects/{project}/global/firewalls", self.compute_base);
         let rule = json!({
@@ -425,9 +412,10 @@ impl Gcp {
                 return Ok(cached.clone());
             }
         }
-        let url = format!(
-            "{}/projects/{project}/zones/{zone}/instances/{name}/getGuestAttributes?queryPath={GUEST_ATTR_NAMESPACE}/",
-            self.compute_base
+        let url = self.zone_url(
+            project,
+            zone,
+            &format!("instances/{name}/getGuestAttributes?queryPath={GUEST_ATTR_NAMESPACE}/"),
         );
         let reply = self.api.get_with_headers(&url, token, &[], &creds.secrets())?;
         let state = if reply.status == 404 {
@@ -435,20 +423,19 @@ impl Gcp {
         } else if !reply.is_success() {
             return Err(self.failure(&reply, creds));
         } else {
-            let attrs: GuestAttributes = reply.json()?;
-            let items: Vec<_> = attrs.query_value.into_iter().flat_map(|q| q.items).collect();
+            let items: Vec<_> =
+                reply.json::<GuestAttributes>()?.query_value.into_iter().flat_map(|q| q.items).collect();
             if items.iter().any(|i| i.key == GUEST_ATTR_FAILED_KEY && !i.value.trim().is_empty()) {
                 GuestState::Failed
+            } else if let Some(pem) = items
+                .into_iter()
+                .find(|i| i.key == GUEST_ATTR_CERT_KEY)
+                .map(|i| i.value)
+                .filter(|v| v.contains("BEGIN CERTIFICATE"))
+            {
+                GuestState::Ready(pem)
             } else {
-                let cert = items
-                    .into_iter()
-                    .find(|i| i.key == GUEST_ATTR_CERT_KEY)
-                    .map(|i| i.value)
-                    .filter(|pem| pem.contains("BEGIN CERTIFICATE"));
-                match cert {
-                    Some(pem) => GuestState::Ready(pem),
-                    None => GuestState::Starting,
-                }
+                GuestState::Starting
             }
         };
         if !self.guest_attr_interval.is_zero() {

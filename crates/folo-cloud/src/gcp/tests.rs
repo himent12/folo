@@ -1,5 +1,7 @@
 use super::*;
-use crate::fixture::{Answer, Fixture, assert_error, bash_syntax, values as kv};
+use crate::fixture::{
+    Answer, Fixture, adc_json, assert_error, bash_syntax, launch_spec, oauth_ok as mk_oauth, values as kv,
+};
 use crate::{ErrorKind, InstanceState, LaunchSpec, Provider};
 
 const REFRESH: &str = "1//0g_GCP_REFRESH_SECRET_1234";
@@ -8,9 +10,7 @@ const WORKER_TOKEN: &str = "wrk_gcp_secret_token_99999999";
 const CERT_PEM: &str = "-----BEGIN CERTIFICATE-----\nFAKECERT\n-----END CERTIFICATE-----\n";
 
 fn adc_values(project: &str, zone: Option<&str>) -> crate::Values {
-    let creds = format!(
-        r#"{{"type":"authorized_user","client_id":"cid","client_secret":"{CLIENT_SECRET}","refresh_token":"{REFRESH}"}}"#
-    );
+    let creds = adc_json("cid", CLIENT_SECRET, REFRESH, "");
     let mut pairs = vec![(PROJECT_FIELD, project), ("credentials_key", &creds)];
     if let Some(z) = zone {
         pairs.push((ZONE_FIELD, z));
@@ -19,18 +19,11 @@ fn adc_values(project: &str, zone: Option<&str>) -> crate::Values {
 }
 
 fn oauth_ok() -> Answer {
-    Answer::json(200, r#"{"access_token":"ya29.gcp_access_token_1","expires_in":3600}"#)
+    mk_oauth("ya29.gcp_access_token_1")
 }
 
 fn test_spec(name: &str, offer_id: &str, disk_gb: u32) -> LaunchSpec {
-    LaunchSpec {
-        name: name.into(),
-        offer_id: offer_id.into(),
-        disk_gb,
-        token: WORKER_TOKEN.into(),
-        lifetime_s: 3600,
-        worker_base_url: "https://example.com/folo".into(),
-    }
+    launch_spec(name, offer_id, disk_gb, WORKER_TOKEN, "https://example.com/folo")
 }
 
 fn vm_running(name: &str) -> Answer {
@@ -335,4 +328,34 @@ fn blackwell_catalog_parse_offer_and_launch_payload() {
     );
     assert_eq!(bodies[0]["networkInterfaces"][0]["nicType"], "GVNIC");
     assert!(bodies[0].get("guestAccelerators").is_none());
+}
+
+#[test]
+fn malformed_responses_and_duplicate_tls_cert_guest_attributes() {
+    // Missing `name` on GCE instances must fail deserialization as Unavailable in both state() and find().
+    let f = Fixture::serve(vec![
+        oauth_ok(),
+        Answer::json(200, r#"{"status":"TERMINATED"}"#),
+        Answer::json(200, r#"{"items":[{"status":"RUNNING"}]}"#),
+        vm_running("folo-run-dup"),
+        Answer::json(
+            200,
+            serde_json::json!({
+                "queryValue": {
+                    "items": [
+                        { "key": GUEST_ATTR_CERT_KEY, "value": "" },
+                        { "key": GUEST_ATTR_CERT_KEY, "value": CERT_PEM }
+                    ]
+                }
+            })
+            .to_string(),
+        ),
+    ]);
+    let (gcp, v) = (Gcp::with_urls(f.base(), f.url("/token")), adc_values("my-proj", None));
+    assert_eq!(gcp.state(&v, "folo-run-missing-name").unwrap_err().kind, ErrorKind::Unavailable);
+    assert_eq!(gcp.find(&v, "folo-run-missing-name").unwrap_err().kind, ErrorKind::Unavailable);
+    // An empty first `tls-cert` entry keeps the VM Starting even if a later duplicate carries a PEM cert.
+    assert_eq!(gcp.state(&v, "folo-run-dup").unwrap(), InstanceState::Starting);
+    // Truncated positional JSON arrays must not silently default trailing Option fields.
+    assert!(serde_json::from_str::<GceOperation>(r#"["op-1","DONE"]"#).is_err());
 }

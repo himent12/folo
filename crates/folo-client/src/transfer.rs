@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use folo_api::{ApiError, CreateUpload, TransferProgress, Upload, UploadCreated, Uploaded};
 use http::StatusCode;
 
-use crate::{Client, Error, StreamError, StreamedPart, encode};
+use crate::{Client, Error, StreamError, encode};
 
 /// Largest part sent or fetched (capped by `Upload.max_part_bytes` on upload).
 pub const PART_BYTES: u64 = 8 * 1024 * 1024;
@@ -322,7 +322,16 @@ fn fetch(
                     }
                     Err(e) => Err(TransferError::from(e)),
                 },
-                None => fetch_part(client, path, done..done + PART_BYTES, if_match, &mut file, done, ctl),
+                None => retry_with(
+                    ctl,
+                    &mut file,
+                    |f| {
+                        client
+                            .get_range_to(path, done..done + PART_BYTES, if_match, f, ctl.stop)
+                            .map_err(TransferError::from)
+                    },
+                    |f| rewind(f, done),
+                ),
             };
             let part = match answer {
                 Ok(p) => p,
@@ -371,29 +380,6 @@ fn fetch(
     Err(TransferError::Replaced)
 }
 
-fn fetch_part(
-    client: &Client,
-    path: &str,
-    range: std::ops::Range<u64>,
-    etag: Option<&str>,
-    file: &mut std::fs::File,
-    done: u64,
-    ctl: &Control<'_>,
-) -> Result<StreamedPart, TransferError> {
-    let (mut wait, mut attempt) = (ctl.backoff, 1);
-    loop {
-        match client.get_range_to(path, range.clone(), etag, file, ctl.stop) {
-            Ok(p) => return Ok(p),
-            Err(StreamError::Http(e)) if e.is_transient() && attempt < ATTEMPTS => {
-                rewind(file, done)?;
-                attempt += 1;
-                pause(ctl, &mut wait)?;
-            }
-            Err(e) => return Err(TransferError::from(e)),
-        }
-    }
-}
-
 fn rewind(file: &mut std::fs::File, pos: u64) -> Result<(), TransferError> {
     file.set_len(pos).map_err(TransferError::Io)?;
     file.seek(SeekFrom::Start(pos)).map_err(TransferError::Io)?;
@@ -405,18 +391,28 @@ fn rest_fits(rest: u64, got: u64, took: Duration) -> bool {
     rest <= REST_MAX_BYTES && rest as f64 <= rate * REST_WITHIN.as_secs_f64()
 }
 
-fn retry<T>(ctl: &Control<'_>, mut call: impl FnMut() -> crate::Result<T>) -> Result<T, TransferError> {
+fn retry_with<T, C>(
+    ctl: &Control<'_>,
+    ctx: &mut C,
+    mut call: impl FnMut(&mut C) -> Result<T, TransferError>,
+    mut on_retry: impl FnMut(&mut C) -> Result<(), TransferError>,
+) -> Result<T, TransferError> {
     let (mut wait, mut attempt) = (ctl.backoff, 1);
     loop {
-        match call() {
+        match call(ctx) {
             Ok(v) => return Ok(v),
-            Err(e) if e.is_transient() && attempt < ATTEMPTS => {
+            Err(TransferError::Failed(e)) if e.is_transient() && attempt < ATTEMPTS => {
+                on_retry(ctx)?;
                 attempt += 1;
                 pause(ctl, &mut wait)?;
             }
-            Err(e) => return Err(TransferError::Failed(e)),
+            Err(e) => return Err(e),
         }
     }
+}
+
+fn retry<T>(ctl: &Control<'_>, mut call: impl FnMut() -> crate::Result<T>) -> Result<T, TransferError> {
+    retry_with(ctl, &mut (), |_| call().map_err(TransferError::Failed), |_| Ok(()))
 }
 
 fn pause(ctl: &Control<'_>, wait: &mut Duration) -> Result<(), TransferError> {

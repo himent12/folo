@@ -84,12 +84,19 @@ async fn journey(s: &FoloMcp, store: &RealStore, dataset: &str, home: &Path) {
         (&json!(1.0), &started["score"], &json!(true), &Value::Null)
     );
     expect_code(s, "bench_entry", json_merge(ids.clone(), json!({ "wait": 51 })), "invalid_arguments").await;
-    let e = err(s, "stop_bench_entry", ids).await;
-    assert_eq!(e.body.code, "bench_entry_not_active");
-    assert_hint(&e, &["bench_entry"]);
-    let e = err(s, "start_bench_entry", json!({ "benchmark_id": b, "model_id": "m_nope" })).await;
-    assert_eq!(e.body.code, "model_not_found");
-    assert_hint(&e, &["list_models"]);
+    let check_err = async |tool: &str, args: Value, want_code: &str, want_hint: &str| {
+        let e = err(s, tool, args).await;
+        assert_eq!(e.body.code, want_code);
+        assert_hint(&e, &[want_hint]);
+    };
+    check_err("stop_bench_entry", ids, "bench_entry_not_active", "bench_entry").await;
+    check_err(
+        "start_bench_entry",
+        json!({ "benchmark_id": b, "model_id": "m_nope" }),
+        "model_not_found",
+        "list_models",
+    )
+    .await;
 
     let shown = ok(s, "get_benchmark", json!({ "benchmark_id": b })).await;
     assert_eq!(
@@ -99,9 +106,7 @@ async fn journey(s: &FoloMcp, store: &RealStore, dataset: &str, home: &Path) {
     assert_fields(&shown["leaderboard"][0], json!({ "name": "truth", "stale": false }));
     assert_eq!(ok(s, "list_benchmarks", json!({})).await["items"][0]["entries"], 1);
     assert_eq!(ok(s, "delete_benchmark", json!({ "benchmark_id": b })).await["deleted"], true);
-    let e = err(s, "get_benchmark", json!({ "benchmark_id": b })).await;
-    assert_eq!(e.body.code, "bench_not_found");
-    assert_hint(&e, &["list_benchmarks"]);
+    check_err("get_benchmark", json!({ "benchmark_id": b }), "bench_not_found", "list_benchmarks").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -203,14 +208,14 @@ fn benchmark_detail_and_entry_fit_the_result_limit() {
         result: None,
         summary_score: None,
     };
+    let check_fit_state = |s: &mut crate::types::BenchEntryState| {
+        assert!(json_len(s) > MAX_RESULT_BYTES && super::bench::fit_state(s));
+        assert!(json_len(s) <= MAX_RESULT_BYTES - 1024);
+    };
     assert!(!super::bench::fit_state(&mut mk_state(vec!["cat".into()], Some("no such file".into()))));
     let mut big_s = mk_state((0..80).map(|i| format!("{i:02}{}", wide(148))).collect(), Some(wide(20_000)));
-    assert!(
-        json_len(&big_s) > MAX_RESULT_BYTES
-            && super::bench::fit_state(&mut big_s)
-            && json_len(&big_s) <= MAX_RESULT_BYTES - 1024
-            && big_s.missing_classes.len() == 80
-    );
+    check_fit_state(&mut big_s);
+    assert_eq!(big_s.missing_classes.len(), 80);
     big_s.name = wide(100);
     let sum = super::bench::fitted_summary(&big_s, true);
     assert!(
@@ -218,13 +223,8 @@ fn benchmark_detail_and_entry_fit_the_result_limit() {
             && sum.ends_with("/entries/{entry_id} has it whole)")
     );
     let mut huge = mk_state((0..1_500).map(|i| format!("category_name_long_{i:04}")).collect(), None);
-    assert!(
-        json_len(&huge) > MAX_RESULT_BYTES
-            && super::bench::fit_state(&mut huge)
-            && json_len(&huge) <= MAX_RESULT_BYTES - 1024
-            && !huge.missing_classes.is_empty()
-            && huge.missing_classes.len() < 1_500
-    );
+    check_fit_state(&mut huge);
+    assert!(!huge.missing_classes.is_empty() && huge.missing_classes.len() < 1_500);
     assert!(super::results::out(&huge, super::bench::fitted_summary(&huge, true)).is_ok());
 }
 
@@ -307,17 +307,11 @@ fn bench_entry_wait_handles_deadlines_disconnects_and_early_completion() {
     let (store, dataset) = shapes_store(home.path());
     let _shutdown = Defer(Some(|| store.shutdown()));
     let b = crate::bench::Benchmarks::Store(store.clone());
-    let bench = b
-        .create_bench(CreateBench {
-            name: "shapes".into(),
-            description: String::new(),
-            source: folo_api::BenchSource::Dataset { dataset_id: dataset, split: None },
-            max_images: None,
-            seed: 0,
-            plan: None,
-        })
-        .unwrap()
-        .id;
+    let req: CreateBench = serde_json::from_value(json!({
+        "name": "shapes", "source": { "kind": "dataset", "dataset_id": dataset }
+    }))
+    .unwrap();
+    let bench = b.create_bench(req).unwrap().id;
     let predictions = store
         .benches()
         .unwrap()
@@ -490,7 +484,7 @@ async fn generated_benchmarks_compare_entries_simd_parity_and_spot_guard() {
         })
     };
     let g1 = ok(&embedded, "create_benchmark", gen_args("gen-embedded")).await;
-    let bench_id = g1["id"].as_str().unwrap().to_string();
+    let bench_id = str_field(&g1, "id");
     assert_fields(&g1, json!({ "images": 4, "num_classes": 2 }));
     let d1 = ok(&embedded, "get_benchmark", json!({ "benchmark_id": bench_id })).await;
 
@@ -502,12 +496,15 @@ async fn generated_benchmarks_compare_entries_simd_parity_and_spot_guard() {
     write_file(&home.join("cand.jsonl"), (cand_lines.join("\n") + "\n").as_bytes());
     let submit = async |file: &str, name: &str| {
         let args = json!({ "benchmark_id": bench_id, "predictions_file": file, "name": name });
-        ok(&embedded, "start_bench_entry", args).await["entry_id"].as_str().unwrap().to_owned()
+        str_field(&ok(&embedded, "start_bench_entry", args).await, "entry_id")
     };
-    let base_id = submit("base.jsonl", "baseline").await;
-    let cand_id = submit("cand.jsonl", "candidate").await;
+    let (base_id, cand_id) =
+        (submit("base.jsonl", "baseline").await, submit("cand.jsonl", "candidate").await);
 
     let pair = |b: &str, c: &str| json!({ "benchmark_id": bench_id, "baseline_entry_id": b, "candidate_entry_id": c });
+    let has_warn = |v: &Value, needle: &str| {
+        v["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains(needle))
+    };
     let cmp_args = pair(&base_id, &cand_id);
     let cmp = ok(&embedded, "compare_bench_entries", cmp_args.clone()).await;
     assert_eq!(
@@ -518,20 +515,11 @@ async fn generated_benchmarks_compare_entries_simd_parity_and_spot_guard() {
         ),
         (5, Some("haze"), Some("candidate_only"))
     );
-    assert!(cmp["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("partial")));
+    assert!(has_warn(&cmp, "partial"));
     let self_cmp = ok(&embedded, "compare_bench_entries", pair(&cand_id, &cand_id)).await;
-    assert!(
-        self_cmp["score_delta"] == 0.0
-            && self_cmp["warnings"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|w| w.as_str().unwrap().contains("same entry"))
-    );
-    assert_eq!(
-        code(&embedded, "compare_bench_entries", pair(&base_id, "be_missing")).await,
-        "bench_entry_not_found"
-    );
+    assert!(self_cmp["score_delta"] == 0.0 && has_warn(&self_cmp, "same entry"));
+    expect_code(&embedded, "compare_bench_entries", pair(&base_id, "be_missing"), "bench_entry_not_found")
+        .await;
 
     let open =
         store.benches().unwrap().start_entry(&*store, &bench_id, open_entry("unfinished", vec![])).unwrap();
@@ -562,21 +550,17 @@ async fn generated_benchmarks_compare_entries_simd_parity_and_spot_guard() {
         let simd = &ok(s, "folo_info", json!({})).await["devices"]["cpu"]["simd"];
         assert!(simd["avx512_vnni"].is_boolean() && !simd["int8_kernel"].as_str().unwrap().is_empty());
     }
-    assert_eq!(
-        code(&embedded, "train", json!({ "dataset_id": "ds_missing", "max_preempt_retries": 2 })).await,
-        "invalid_config"
-    );
+    expect_code(
+        &embedded,
+        "train",
+        json!({ "dataset_id": "ds_missing", "max_preempt_retries": 2 }),
+        "invalid_config",
+    )
+    .await;
     let old_mcp =
         proxy_mcp_features("http://127.0.0.1:9", home.path(), false, &[folo_api::FEATURE_VISION_BENCH]);
-    assert_eq!(
-        code(
-            &old_mcp,
-            "create_benchmark",
-            json!({ "name": "gen-old", "generated": { "images": 4, "imgsz": 64 } })
-        )
-        .await,
-        "not_implemented"
-    );
+    let old_gen = json!({ "name": "gen-old", "generated": { "images": 4, "imgsz": 64 } });
+    expect_code(&old_mcp, "create_benchmark", old_gen, "not_implemented").await;
 
     srv.shutdown().await;
     store.shutdown();

@@ -83,18 +83,37 @@ impl Colab {
     #[cfg(test)]
     pub(crate) fn with_urls(api_base: impl Into<String>, token_url: impl Into<String>) -> Colab {
         Colab {
-            api: Api::new("Google Colab"),
             api_base: api_base.into().trim_end_matches('/').into(),
             token_url_override: Some(token_url.into()),
             op_poll_interval: Duration::from_millis(5),
             allow_insecure_loopback: true,
             check_download: false,
-            tokens: Arc::new(TokenCache::default()),
+            ..Colab::new()
         }
     }
 
     pub(crate) fn default_token_uri(&self) -> &str {
         self.token_url_override.as_deref().unwrap_or(DEFAULT_TOKEN_URI)
+    }
+
+    pub(crate) fn get_ok(
+        &self,
+        path: &str,
+        token: &str,
+        creds: &crate::google_auth::Credentials,
+        quota_project: Option<&str>,
+    ) -> crate::Result<crate::http::Reply> {
+        let headers = quota_headers(quota_project);
+        let reply = self.api.get_with_headers(
+            &format!("{}{path}", self.api_base),
+            token,
+            &headers,
+            &creds.secrets(),
+        )?;
+        if !reply.is_success() {
+            return Err(self.failure(&reply, creds));
+        }
+        Ok(reply)
     }
 
     pub(crate) fn failure(

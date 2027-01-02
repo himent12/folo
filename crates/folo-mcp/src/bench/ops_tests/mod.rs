@@ -18,20 +18,12 @@ pub(super) fn record(image: &str, boxes: usize) -> BenchPrediction {
 
 pub(super) fn bench_store(home: &Path) -> (Arc<folo_server::RealStore>, String) {
     let (store, dataset_id) = shapes_store(home);
-    let cond = folo_api::BenchPlanCondition {
-        condition: "haze".into(),
-        severities: vec![2],
-        weight: 1.0,
-        why: None,
-    };
-    let req = CreateBench {
-        name: "shapes".into(),
-        description: String::new(),
-        source: folo_api::BenchSource::Dataset { dataset_id, split: None },
-        max_images: None,
-        seed: 0,
-        plan: Some(BenchPlan { conditions: vec![cond], rationale: None, designed_by: None }),
-    };
+    let req: CreateBench = serde_json::from_value(serde_json::json!({
+        "name": "shapes",
+        "source": { "kind": "dataset", "dataset_id": dataset_id },
+        "plan": { "conditions": [{ "condition": "haze", "severities": [2], "weight": 1.0 }] }
+    }))
+    .unwrap();
     let bench = Benchmarks::Store(store.clone()).create_bench(req).unwrap();
     assert_eq!(bench.images, 4);
     (store, bench.id)

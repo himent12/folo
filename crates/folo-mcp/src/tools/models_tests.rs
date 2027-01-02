@@ -4,8 +4,8 @@ use super::*;
 use crate::proxy::HttpStore;
 use crate::server::FoloMcp;
 use crate::test_support::{
-    CountingListener, LoopbackServer, call_code, call_ok, json_merge, mock_mcp, opts, png_bytes, proxy_mcp,
-    proxy_mcp_features,
+    CountingListener, LoopbackServer, call_code, call_ok, expect_codes, expect_tool_code, json_merge,
+    mock_mcp, opts, png_bytes, proxy_mcp, proxy_mcp_features,
 };
 use folo_api::ValReport;
 use folo_server::Store;
@@ -50,17 +50,16 @@ async fn tools_validate_paging_and_args_before_proxy_access() {
     let embedded = mock_mcp(home.path(), false);
     let max_page = call_ok(&embedded, "list_datasets", json!({ "cursor": format!("o{}", u64::MAX) })).await;
     assert_eq!((&max_page["items"], &max_page["next_cursor"]), (&json!([]), &json!(null)));
+    let bad_predict = [
+        json!({ "model_id": "   ", "image_base64": "AAAA" }),
+        json!({ "model_id": "m_1", "image_base64": "" }),
+        json!({ "model_id": "m_1", "dataset_id": "  ", "image_id": "img_1" }),
+        json!({ "model_id": "m_1", "image_base64": "AAAA", "tile": 640, "tta": true }),
+        json!({ "model_id": "m_1", "image_base64": "AAAA", "tile_overlap": 0.2 }),
+        json!({ "model_id": "m_1", "image_base64": "AAAA", "tta_scales": [1.0] }),
+    ];
     for backend in [&server, &embedded] {
-        for args in [
-            json!({ "model_id": "   ", "image_base64": "AAAA" }),
-            json!({ "model_id": "m_1", "image_base64": "" }),
-            json!({ "model_id": "m_1", "dataset_id": "  ", "image_id": "img_1" }),
-            json!({ "model_id": "m_1", "image_base64": "AAAA", "tile": 640, "tta": true }),
-            json!({ "model_id": "m_1", "image_base64": "AAAA", "tile_overlap": 0.2 }),
-            json!({ "model_id": "m_1", "image_base64": "AAAA", "tta_scales": [1.0] }),
-        ] {
-            assert_eq!(call_code(backend, "predict", args).await, "invalid_arguments");
-        }
+        expect_tool_code(backend, "predict", &bad_predict, "invalid_arguments").await;
     }
 
     assert_eq!(listener.hits(), 0, "invalid arguments must never hit the proxy server");
@@ -245,42 +244,55 @@ async fn proxied_predict_options_and_calibrated_thresholds() {
         assert_eq!(call_ok(backend, "predict_batch", batch(suppress)).await["boxes_total"], 0);
     }
 
-    for (tool, args) in [
-        ("predict", ds_pred(json!({ "thresholds_path": "keep.json", "per_class_conf": { "0": 0.5 } }))),
-        ("predict", ds_pred(json!({ "conf": 0.9, "thresholds_path": "keep.json" }))),
-        ("predict_batch", batch(json!({ "conf": 0.9, "thresholds_path": "keep.json" }))),
-    ] {
-        assert_eq!(call_code(&embedded, tool, args).await, "invalid_arguments", "{tool}");
-    }
+    expect_codes(
+        &embedded,
+        &[
+            (
+                "predict",
+                ds_pred(json!({ "thresholds_path": "keep.json", "per_class_conf": { "0": 0.5 } })),
+                "invalid_arguments",
+            ),
+            ("predict", ds_pred(json!({ "conf": 0.9, "thresholds_path": "keep.json" })), "invalid_arguments"),
+            (
+                "predict_batch",
+                batch(json!({ "conf": 0.9, "thresholds_path": "keep.json" })),
+                "invalid_arguments",
+            ),
+        ],
+    )
+    .await;
 
     let escaped_file = outside.join("outside.json");
     std::fs::copy(&keep_path, &escaped_file).unwrap();
-    for escaped in [
+    let escaped_cases: Vec<_> = [
         escaped_file.to_string_lossy().into_owned(),
         outside.join("does-not-exist.json").to_string_lossy().into_owned(),
         "../nonexistent-outside.json".to_string(),
-    ] {
-        assert_eq!(
-            call_code(&embedded, "predict", ds_pred(json!({ "thresholds_path": escaped }))).await,
-            "path_outside_data_dir"
-        );
-    }
+    ]
+    .into_iter()
+    .map(|p| ds_pred(json!({ "thresholds_path": p })))
+    .collect();
+    expect_tool_code(&embedded, "predict", &escaped_cases, "path_outside_data_dir").await;
 
     let oob = BTreeMap::from([(model.classes.len() as u32 + 3, 0.5)]);
     for backend in [&embedded, &proxied] {
-        for (tool, args) in [
-            ("predict", ds_pred(json!({ "per_class_conf": oob }))),
-            ("predict_batch", batch(json!({ "per_class_conf": oob }))),
-        ] {
-            assert_eq!(call_code(backend, tool, args).await, "invalid_config", "{tool}");
-        }
+        expect_codes(
+            backend,
+            &[
+                ("predict", ds_pred(json!({ "per_class_conf": oob })), "invalid_config"),
+                ("predict_batch", batch(json!({ "per_class_conf": oob })), "invalid_config"),
+            ],
+        )
+        .await;
     }
-    for (tool, args) in [
-        ("predict", ds_pred(json!({ "per_class_conf": { "0": 0.5 } }))),
-        ("predict_batch", batch(json!({ "per_class_conf": { "0": 0.5 } }))),
-    ] {
-        assert_eq!(call_code(&old_mcp, tool, args).await, "not_implemented", "{tool}");
-    }
+    expect_codes(
+        &old_mcp,
+        &[
+            ("predict", ds_pred(json!({ "per_class_conf": { "0": 0.5 } })), "not_implemented"),
+            ("predict_batch", batch(json!({ "per_class_conf": { "0": 0.5 } })), "not_implemented"),
+        ],
+    )
+    .await;
 
     srv.shutdown().await;
 }
@@ -288,76 +300,42 @@ async fn proxied_predict_options_and_calibrated_thresholds() {
 #[test]
 fn read_image_thresholds_errors_and_fit_val_omits_oversized_thresholds_whole() {
     let dir = folo_test_support::TestDir::new("mcp-read-bounded-meta");
-    let missing = dir.join("missing.bin");
+    let (missing, invalid) = (dir.join("missing.bin"), std::path::Path::new("bad\0path"));
+    let check_err = |err: &Error, st: u16, code: &str| {
+        assert_eq!((err.status.as_u16(), err.body.code.as_str(), err.body.hint.is_none()), (st, code, true));
+    };
     for err in [super::read_image(&missing).unwrap_err(), super::read_thresholds(&missing).unwrap_err()] {
-        assert_eq!(
-            (err.status.as_u16(), err.body.code.as_str(), err.body.hint.is_none()),
-            (404, "path_not_found", true)
-        );
+        check_err(&err, 404, "path_not_found");
         assert!(err.body.message.ends_with("does not exist"));
     }
-
-    let invalid = std::path::Path::new("bad\0path");
     let img_err = super::read_image(invalid).unwrap_err();
-    assert_eq!(
-        (img_err.status.as_u16(), img_err.body.code.as_str(), img_err.body.hint.is_none()),
-        (404, "path_not_found", true)
-    );
+    check_err(&img_err, 404, "path_not_found");
     assert_eq!(img_err.body.message, format!("{} does not exist", folo_api::json::path(invalid)));
     let thr_err = super::read_thresholds(invalid).unwrap_err();
-    assert_eq!(
-        (thr_err.status.as_u16(), thr_err.body.code.as_str(), thr_err.body.hint.is_none()),
-        (500, "internal", true)
-    );
+    check_err(&thr_err, 500, "internal");
     assert!(thr_err.body.message.starts_with(&format!("reading {}:", folo_api::json::path(invalid))));
 
     let report: ValReport = serde_json::from_value(json!({
         "model_id": "m_big", "dataset_id": "ds_big", "dataset_name": "big",
         "split": "val", "imgsz": 640, "images": 100,
         "val": { "map50": 0.7, "map50_95": 0.5, "precision": 0.8, "recall": 0.7, "best_f1_conf": 0.35,
-                 "per_class": [
-                     { "class": 0, "map50": 0.7, "map50_95": 0.5, "precision": 0.8, "recall": 0.7 }
-                 ] },
+                 "per_class": [{ "class": 0, "map50": 0.7, "map50_95": 0.5, "precision": 0.8, "recall": 0.7 }] },
         "timing": { "total_s": 1.0, "per_image_ms": 10.0 }
+    }))
+    .unwrap();
+    let diag: ValDiagnostics = serde_json::from_value(json!({
+        "conf": 0.25, "tp_iou": 0.5, "bg_iou": 0.1, "images_diagnosed": 1, "failing_images": 1,
+        "summary": { "num_truths": 2, "num_preds": 2, "tp": 1, "fp": 1, "fn_count": 1,
+                     "localization_errors": 1, "class_confusions": 0, "duplicate_errors": 0,
+                     "background_fp": 0, "mean_f1": 0.5, "mean_tp_iou": 0.7 },
+        "worst_images": [{ "image_index": 0, "image_id": "images/val/0.jpg", "num_truths": 2, "num_preds": 2,
+                           "tp": 1, "fp": 1, "fn_count": 1, "localization_errors": 1, "class_confusions": 0,
+                           "duplicate_errors": 0, "background_fp": 0, "f1": 0.5, "mean_tp_iou": 0.7 }]
     }))
     .unwrap();
     let mut result = ValToolResult {
         report,
-        diagnostics: Some(ValDiagnosticsOut {
-            conf: 0.25,
-            tp_iou: 0.5,
-            bg_iou: 0.1,
-            images_diagnosed: 1,
-            failing_images: 1,
-            summary: ValDiagnosticsSummaryOut {
-                num_truths: 2,
-                num_preds: 2,
-                tp: 1,
-                fp: 1,
-                fn_count: 1,
-                localization_errors: 1,
-                class_confusions: 0,
-                duplicate_errors: 0,
-                background_fp: 0,
-                mean_f1: 0.5,
-                mean_tp_iou: 0.7,
-            },
-            worst_images: vec![ImageDiagnosticsOut {
-                image_index: 0,
-                image_id: Some("images/val/0.jpg".into()),
-                num_truths: 2,
-                num_preds: 2,
-                tp: 1,
-                fp: 1,
-                fn_count: 1,
-                localization_errors: 1,
-                class_confusions: 0,
-                duplicate_errors: 0,
-                background_fp: 0,
-                f1: 0.5,
-                mean_tp_iou: 0.7,
-            }],
-        }),
+        diagnostics: Some(val_diagnostics_out(diag)),
         thresholds: Some(ThresholdCalibrationOut {
             global: OperatingPointOut { best_conf: 0.35, best_f1: 0.75, precision: 0.8, recall: 0.7 },
             per_class: (0..400)

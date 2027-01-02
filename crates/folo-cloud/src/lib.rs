@@ -538,14 +538,7 @@ mod tests {
         }
 
         let ep = Endpoint { url: "https://w".into(), token: "s3cret".into() };
-        let spec = LaunchSpec {
-            name: "folo-run_1-ab".into(),
-            offer_id: "o".into(),
-            disk_gb: 40,
-            token: "s3cret".into(),
-            lifetime_s: 3600,
-            worker_base_url: "https://x".into(),
-        };
+        let spec = crate::fixture::launch_spec("folo-run_1-ab", "o", 40, "s3cret", "https://x");
         assert!(!format!("{ep:?}").contains("s3cret") && !format!("{spec:?}").contains("s3cret"));
 
         let token = "tok_Ab+C/d=1234";

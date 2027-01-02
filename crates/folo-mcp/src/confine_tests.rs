@@ -2,8 +2,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use folo_api::{
     Dataset, DatasetFormat, ExportResult, ExportSpec, GpuInfo, ImagePage, IssuePage, Model, ModelEval,
-    PredictResponse, RegisterDataset, Run, RunLogs, RunMetrics, RunSamples, Splits, SyntheticDataset,
-    TrainConfig,
+    PredictResponse, RegisterDataset, Run, RunLogs, RunMetrics, RunSamples, SyntheticDataset, TrainConfig,
 };
 use folo_server::store::{ImageData, LogsQuery, MetricsQuery, PredictInput, Subscription};
 
@@ -201,21 +200,12 @@ fn confinement_caching_local_proxy_precheck_and_symlinks() {
         "unknown_format"
     );
 
-    let spy = TestStore::new(
-        Some(Dataset {
-            id: "ds_evil".into(),
-            name: "evil".into(),
-            path: folo_api::json::path(&ds_dir),
-            format: DatasetFormat::Yolo,
-            classes: vec!["box".into()],
-            splits: Splits { train: 1, val: 0, test: 0 },
-            created: "2026-01-01T00:00:00Z".into(),
-            stats: None,
-            revision: None,
-        }),
-        false,
-        true,
-    );
+    let ds: Dataset = serde_json::from_value(serde_json::json!({
+        "id": "ds_evil", "name": "evil", "path": folo_api::json::path(&ds_dir), "format": "yolo",
+        "classes": ["box"], "splits": { "train": 1, "val": 0, "test": 0 }, "created": "2026-01-01T00:00:00Z"
+    }))
+    .unwrap();
+    let spy = TestStore::new(Some(ds), false, true);
     assert_eq!(c.dataset(&spy, "ds_evil").unwrap_err().body.code, "path_outside_data_dir");
     assert_eq!(spy.get_calls.load(Ordering::SeqCst), 0);
 

@@ -93,41 +93,32 @@ impl Credentials {
 
     /// Parses raw Google credentials (ADC `authorized_user` JSON, `service_account` JSON, or a raw access token).
     pub fn parse(raw: &str, default_token_uri: &str) -> Result<Credentials> {
+        let invalid = |msg: String| Error::new(ErrorKind::Invalid, msg);
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            return Err(Error::new(ErrorKind::Invalid, format!("`{CREDENTIALS_FIELD}` is required")));
+            return Err(invalid(format!("`{CREDENTIALS_FIELD}` is required")));
         }
         if !trimmed.starts_with('{') {
             if !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
-                return Err(Error::new(
-                    ErrorKind::Invalid,
-                    format!(
-                        "`{CREDENTIALS_FIELD}` is not valid Google credentials: pass Application Default \
-                         Credentials JSON, a Service Account JSON key, or an OAuth2 access token without spaces"
-                    ),
-                ));
+                return Err(invalid(format!(
+                    "`{CREDENTIALS_FIELD}` is not valid Google credentials: pass Application Default \
+                     Credentials JSON, a Service Account JSON key, or an OAuth2 access token without spaces"
+                )));
             }
             return Ok(Credentials::AccessToken(trimmed.to_string()));
         }
         let parsed: RawJson = serde_json::from_str(trimmed).map_err(|_| {
-            Error::new(
-                ErrorKind::Invalid,
-                format!(
-                    "`{CREDENTIALS_FIELD}` is not valid JSON: paste the full contents of \
-                     application_default_credentials.json or a Google Service Account JSON key"
-                ),
-            )
+            invalid(format!(
+                "`{CREDENTIALS_FIELD}` is not valid JSON: paste the full contents of \
+                 application_default_credentials.json or a Google Service Account JSON key"
+            ))
         })?;
         let non_empty = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         let token_uri = non_empty(parsed.token_uri).unwrap_or_else(|| default_token_uri.to_string());
         check_token_uri(&token_uri, default_token_uri)?;
         let req = |kind: &str, name: &str, v: Option<String>| {
-            non_empty(v).ok_or_else(|| {
-                Error::new(
-                    ErrorKind::Invalid,
-                    format!("`{CREDENTIALS_FIELD}` {kind} JSON is missing `{name}`"),
-                )
-            })
+            non_empty(v)
+                .ok_or_else(|| invalid(format!("`{CREDENTIALS_FIELD}` {kind} JSON is missing `{name}`")))
         };
         match parsed.kind.as_deref() {
             Some("authorized_user") => Ok(Credentials::AuthorizedUser {
@@ -142,10 +133,9 @@ impl Credentials {
                 let private_key_pem = req("service_account", "private_key", parsed.private_key)?;
                 let private_key_der = parse_pkcs8_pem(&private_key_pem)?;
                 RsaKeyPair::from_pkcs8(&private_key_der).map_err(|_| {
-                    Error::new(
-                        ErrorKind::Invalid,
-                        format!("`{CREDENTIALS_FIELD}` service_account `private_key` is not a valid RSA PKCS#8 key"),
-                    )
+                    invalid(format!(
+                        "`{CREDENTIALS_FIELD}` service_account `private_key` is not a valid RSA PKCS#8 key"
+                    ))
                 })?;
                 Ok(Credentials::ServiceAccount {
                     client_email,
@@ -155,20 +145,14 @@ impl Credentials {
                     token_uri,
                 })
             }
-            Some(_) => Err(Error::new(
-                ErrorKind::Invalid,
-                format!(
-                    "`{CREDENTIALS_FIELD}` has an unsupported Google credential type (expected \
-                     `authorized_user` or `service_account`)"
-                ),
-            )),
-            None => Err(Error::new(
-                ErrorKind::Invalid,
-                format!(
-                    "`{CREDENTIALS_FIELD}` JSON is missing `type` (expected `authorized_user` from `gcloud auth \
-                     application-default login` or `service_account` from Google Cloud Console)"
-                ),
-            )),
+            Some(_) => Err(invalid(format!(
+                "`{CREDENTIALS_FIELD}` has an unsupported Google credential type (expected \
+                 `authorized_user` or `service_account`)"
+            ))),
+            None => Err(invalid(format!(
+                "`{CREDENTIALS_FIELD}` JSON is missing `type` (expected `authorized_user` from `gcloud auth \
+                 application-default login` or `service_account` from Google Cloud Console)"
+            ))),
         }
     }
 
@@ -212,32 +196,23 @@ impl Credentials {
 
     fn cache_key(&self, scope: &str, token_url: &str) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
-        let mut feed = |bytes: &[u8]| {
-            for &b in bytes {
-                h ^= u64::from(b);
-                h = h.wrapping_mul(0x0100_0000_01b3);
+        let mut feed = |parts: &[&[u8]]| {
+            for &bytes in parts {
+                for &b in bytes {
+                    h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+                }
+                h = (h ^ 0xff).wrapping_mul(0x0100_0000_01b3);
             }
-            h ^= 0xff;
-            h = h.wrapping_mul(0x0100_0000_01b3);
         };
-        feed(scope.as_bytes());
-        feed(token_url.as_bytes());
+        feed(&[scope.as_bytes(), token_url.as_bytes()]);
         match self {
             Credentials::AuthorizedUser { client_id, client_secret, refresh_token, .. } => {
-                feed(b"u");
-                feed(client_id.as_bytes());
-                feed(client_secret.as_bytes());
-                feed(refresh_token.as_bytes());
+                feed(&[b"u", client_id.as_bytes(), client_secret.as_bytes(), refresh_token.as_bytes()]);
             }
             Credentials::ServiceAccount { client_email, private_key_der, .. } => {
-                feed(b"s");
-                feed(client_email.as_bytes());
-                feed(private_key_der);
+                feed(&[b"s", client_email.as_bytes(), private_key_der]);
             }
-            Credentials::AccessToken(t) => {
-                feed(b"t");
-                feed(t.as_bytes());
-            }
+            Credentials::AccessToken(t) => feed(&[b"t", t.as_bytes()]),
         }
         h
     }
@@ -494,21 +469,19 @@ pub(crate) const STATIC_TOKEN_NOTE: &str = "Connected with a static OAuth2 acces
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixture::{Answer, Fixture, assert_error};
+    use crate::fixture::{Answer, Fixture, adc_json as mk_adc, assert_error, oauth_ok};
 
     const REFRESH: &str = "1//0g_REFRESH_SECRET_TOKEN_987654";
     const SECRET: &str = "GOCSPX-CLIENT_SECRET_12345678";
 
     fn adc_json(extra: &str) -> String {
-        format!(
-            r#"{{"type":"authorized_user","client_id":"cid-123","client_secret":"{SECRET}","refresh_token":"{REFRESH}"{extra}}}"#
-        )
+        mk_adc("cid-123", SECRET, REFRESH, extra)
     }
 
     #[test]
     fn adc_exchange_caching_errors_and_malformed_inputs() {
         let f = Fixture::serve(vec![
-            Answer::json(200, r#"{"access_token":"ya29.fresh_token_1","expires_in":3600}"#),
+            oauth_ok("ya29.fresh_token_1"),
             Answer::json(
                 400,
                 format!(r#"{{"error":"invalid_grant","error_description":"revoked {REFRESH} / {SECRET}"}}"#),
@@ -537,7 +510,10 @@ mod tests {
             (Some("application/x-www-form-urlencoded"), None)
         );
         let body = String::from_utf8_lossy(&req.body);
-        assert!(body.contains("grant_type=refresh_token") && body.contains("client_id=cid-123"));
+        assert!(
+            body.split('&').any(|p| p == "grant_type=refresh_token")
+                && body.split('&').any(|p| p == "client_id=cid-123")
+        );
 
         let err = TokenCache::default()
             .access_token(
