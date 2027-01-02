@@ -512,11 +512,7 @@ impl FoloApp {
                     .flex_1()
                     .h(px(48.))
                     .rad(radius::SM)
-                    .cursor_pointer()
-                    .border_1()
-                    .border_color(folo_ui::transparent_black())
-                    .hover(|s| s.border_color(t.line_strong))
-                    .active(|s| s.border_color(t.text_tertiary))
+                    .border_hover(&t)
                     .child(div().size_full().rad(radius::SM).overflow_hidden().bg(t.bg_inset).child(
                         if failed { crate::screens::unavailable_over(&t, painted, false) } else { painted },
                     ));

@@ -252,31 +252,6 @@ pub(super) fn launch_state(
     }
 }
 
-fn pod_ref(key: &str) -> String {
-    format!("{:016x}", hash(key))[..14].into()
-}
-
-fn make_offer(
-    id: &str,
-    gpu: &str,
-    vram_gb: u64,
-    price_per_hour: Option<f64>,
-    region: Option<&str>,
-    detail: Option<String>,
-    availability: CloudAvailability,
-) -> CloudOffer {
-    CloudOffer {
-        id: id.into(),
-        gpu: gpu.into(),
-        gpu_count: 1,
-        vram_bytes: vram_gb << 30,
-        price_per_hour,
-        region: region.map(Into::into),
-        detail,
-        availability,
-    }
-}
-
 pub(super) fn cloud_providers() -> Vec<CloudProvider> {
     let field = |k: &str, l: &str, secret, required, ph: Option<&str>, help: &str| CloudField {
         key: k.into(),
@@ -299,97 +274,124 @@ pub(super) fn cloud_providers() -> Vec<CloudProvider> {
             ),
         )
     };
+    let provider =
+        |id: &str, name: &str, about: &str, docs: Option<&str>, fields, prov, self_term| CloudProvider {
+            id: id.into(),
+            name: name.into(),
+            about: about.into(),
+            docs_url: docs.map(Into::into),
+            fields,
+            provisions: prov,
+            self_terminates: self_term,
+        };
     vec![
-        CloudProvider {
-            id: "runpod".into(),
-            name: "RunPod".into(),
-            about: "Rents an on-demand GPU pod on RunPod for each run and terminates it when the run ends.".into(),
-            docs_url: Some("https://www.runpod.io/console/user/settings".into()),
-            fields: vec![
+        provider(
+            "runpod",
+            "RunPod",
+            "Rents an on-demand GPU pod on RunPod for each run and terminates it when the run ends.",
+            Some("https://www.runpod.io/console/user/settings"),
+            vec![
                 field(
-                    "api_key", "API key", true, true, Some("rpa_…"),
+                    "api_key",
+                    "API key",
+                    true,
+                    true,
+                    Some("rpa_…"),
                     "RunPod console → Settings → API Keys; the key needs read and write access to pods.",
                 ),
                 worker("instances"),
             ],
-            provisions: true,
-            self_terminates: true,
-        },
-        CloudProvider {
-            id: "colab".into(),
-            name: "Google Colab".into(),
-            about: "Provisions a GPU runtime through the Google Colab API using your Colab Pro / Pro+ / Google AI \
-                    Ultra compute units and deletes it when the run ends."
-                .into(),
-            docs_url: Some("https://colab.research.google.com/".into()),
-            fields: vec![
+            true,
+            true,
+        ),
+        provider(
+            "colab",
+            "Google Colab",
+            "Provisions a GPU runtime through the Google Colab API using your Colab Pro / Pro+ / Google AI Ultra compute units and deletes it when the run ends.",
+            Some("https://colab.research.google.com/"),
+            vec![
                 field(
-                    "credentials_key", "Google OAuth ADC JSON", true, true,
+                    "credentials_key",
+                    "Google OAuth ADC JSON",
+                    true,
+                    true,
                     Some("{\"type\":\"authorized_user\",…}"),
-                    "Contents of application_default_credentials.json created with a Desktop OAuth client \
-                     (`gcloud auth application-default login --client-id-file=client_secret.json \
-                     --scopes=openid,https://www.googleapis.com/auth/cloud-platform,\
-                     https://www.googleapis.com/auth/userinfo.email,\
-                     https://www.googleapis.com/auth/colaboratory`) after enabling colaboratory.googleapis.com \
-                     (refreshable user credentials are required so FOLO can always delete the runtime when a \
-                     run ends).",
+                    "Contents of application_default_credentials.json created with a Desktop OAuth client (`gcloud auth application-default login --client-id-file=client_secret.json --scopes=openid,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory`) after enabling colaboratory.googleapis.com (refreshable user credentials are required so FOLO can always delete the runtime when a run ends).",
                 ),
                 field(
-                    "quota_project", "Quota project ID", false, false, Some("my-gcp-project"),
-                    "Optional Google Cloud project ID with colaboratory.googleapis.com enabled for the \
-                     `x-goog-user-project` header (auto-detected from application_default_credentials.json when \
-                     omitted).",
+                    "quota_project",
+                    "Quota project ID",
+                    false,
+                    false,
+                    Some("my-gcp-project"),
+                    "Optional Google Cloud project ID with colaboratory.googleapis.com enabled for the `x-goog-user-project` header (auto-detected from application_default_credentials.json when omitted).",
                 ),
                 worker("runtimes"),
             ],
-            provisions: true,
-            self_terminates: false,
-        },
-        CloudProvider {
-            id: "gcp".into(),
-            name: "Google Cloud".into(),
-            about: "Launches an on-demand or Spot GPU VM on Google Compute Engine (uses your GCP project and \
-                    credits) with native HTTPS and terminates it when the run ends."
-                .into(),
-            docs_url: Some("https://console.cloud.google.com/compute/instances".into()),
-            fields: vec![
+            true,
+            false,
+        ),
+        provider(
+            "gcp",
+            "Google Cloud",
+            "Launches an on-demand or Spot GPU VM on Google Compute Engine (uses your GCP project and credits) with native HTTPS and terminates it when the run ends.",
+            Some("https://console.cloud.google.com/compute/instances"),
+            vec![
                 field(
-                    "project", "Project ID", false, true, Some("my-folo-project"),
+                    "project",
+                    "Project ID",
+                    false,
+                    true,
+                    Some("my-folo-project"),
                     "Google Cloud project ID with Compute Engine API enabled and GPU quota.",
                 ),
                 field(
-                    "zone", "Zone", false, false, Some("us-central1-a"),
+                    "zone",
+                    "Zone",
+                    false,
+                    false,
+                    Some("us-central1-a"),
                     "Compute Engine zone where GPU VMs launch (defaults to us-central1-a).",
                 ),
                 field(
-                    "credentials_key", "Credentials JSON or token", true, true,
+                    "credentials_key",
+                    "Credentials JSON or token",
+                    true,
+                    true,
                     Some("{\"type\":\"authorized_user\",…}"),
-                    "Contents of application_default_credentials.json (`gcloud auth application-default login`), \
-                     a Service Account JSON key, or an OAuth2 access token.",
+                    "Contents of application_default_credentials.json (`gcloud auth application-default login`), a Service Account JSON key, or an OAuth2 access token.",
                 ),
                 worker("instances"),
             ],
-            provisions: true,
-            self_terminates: true,
-        },
-        CloudProvider {
-            id: "remote".into(),
-            name: "Remote FOLO server".into(),
-            about: "A FOLO server you run yourself (`folo serve --host 0.0.0.0 --token …`), on a workstation or a \
-                    VM at any cloud."
-                .into(),
-            docs_url: None,
-            fields: vec![
+            true,
+            true,
+        ),
+        provider(
+            "remote",
+            "Remote FOLO server",
+            "A FOLO server you run yourself (`folo serve --host 0.0.0.0 --token …`), on a workstation or a VM at any cloud.",
+            None,
+            vec![
                 field(
-                    "url", "Server URL", false, true, Some("https://gpu-box.example.com:7878"),
-                    "The address of its `folo serve`; use https:// (a TLS proxy or a tunnel) across networks you \
-                     do not control.",
+                    "url",
+                    "Server URL",
+                    false,
+                    true,
+                    Some("https://gpu-box.example.com:7878"),
+                    "The address of its `folo serve`; use https:// (a TLS proxy or a tunnel) across networks you do not control.",
                 ),
-                field("token", "Token", true, false, None, "Its `--token` (or FOLO_TOKEN); empty when it runs without one."),
+                field(
+                    "token",
+                    "Token",
+                    true,
+                    false,
+                    None,
+                    "Its `--token` (or FOLO_TOKEN); empty when it runs without one.",
+                ),
             ],
-            provisions: false,
-            self_terminates: false,
-        },
+            false,
+            false,
+        ),
     ]
 }
 
@@ -468,20 +470,13 @@ pub(super) fn runpod_connection() -> CloudConnection {
 }
 
 crate::impl_fns! {
+    fn pod_ref(key: &str) -> String => format!("{:016x}", hash(key))[..14].into();
+    fn make_offer(id: &str, gpu: &str, vram_gb: u64, price_per_hour: Option<f64>, region: Option<&str>, detail: Option<String>, availability: CloudAvailability) -> CloudOffer => CloudOffer { id: id.into(), gpu: gpu.into(), gpu_count: 1, vram_bytes: vram_gb << 30, price_per_hour, region: region.map(Into::into), detail, availability };
     pub(super) fn secret_hint(s: &str) -> String => format!("••••{}", s.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect::<String>());
     pub(super) fn no_connection(id: &str) -> ApiError => err("connection_not_found", format!("No cloud connection {id}")).with_hint("Settings › Cloud lists the connections.");
     pub(super) fn no_instance(id: &str) -> ApiError => err("instance_not_found", format!("No cloud instance {id}")).with_hint("Settings › Cloud lists the instances.");
     fn send_status(tx: &Sender<RunEvent>, status: RunStatus, epochs: u32, spe: u64) => { let _ = tx.send(RunEvent::Status(StatusEvent::new(status, None).with_length(epochs, spe))); };
-}
-
-pub(super) fn unencrypted(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("http://") else { return false };
-    let host = rest.split(['/', ':']).next().unwrap_or_default();
-    !["localhost", "127.", "10.", "192.168.", "["].iter().any(|p| host.starts_with(p))
-        && !host
-            .strip_prefix("172.")
-            .and_then(|r| r.split('.').next()?.parse::<u8>().ok())
-            .is_some_and(|b| (16..32).contains(&b))
+    pub(super) fn unencrypted(url: &str) -> bool => { let Some(rest) = url.strip_prefix("http://") else { return false }; let host = rest.split(['/', ':']).next().unwrap_or_default(); !["localhost", "127.", "10.", "192.168.", "["].iter().any(|p| host.starts_with(p)) && !host.strip_prefix("172.").and_then(|r| r.split('.').next()?.parse::<u8>().ok()).is_some_and(|b| (16..32).contains(&b)) };
 }
 
 pub(super) fn offers_of(conn: &CloudConnection) -> ApiResult<Vec<CloudOffer>> {
@@ -553,16 +548,9 @@ impl MockBackend {
         })
     }
 
-    pub(super) fn connection(&self, id: &str) -> ApiResult<CloudConnection> {
-        self.connections.lock().unwrap().iter().find(|c| c.id == id).cloned().ok_or_else(|| no_connection(id))
-    }
-
-    pub(super) fn compute_offer(
-        &self,
-        c: &Compute,
-        config: &TrainConfig,
-    ) -> ApiResult<(CloudConnection, CloudOffer)> {
-        self.compute_offer_for_device(c, &config.device)
+    crate::impl_fns! {
+        pub(super) fn connection(&self, id: &str) -> ApiResult<CloudConnection> => self.connections.lock().unwrap().iter().find(|c| c.id == id).cloned().ok_or_else(|| no_connection(id));
+        pub(super) fn compute_offer(&self, c: &Compute, config: &TrainConfig) -> ApiResult<(CloudConnection, CloudOffer)> => self.compute_offer_for_device(c, &config.device);
     }
 
     pub(super) fn compute_offer_for_device(

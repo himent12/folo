@@ -99,6 +99,32 @@ impl BenchUi<'_, '_, '_, '_> {
         });
         div().flex_gap(4.).pair(keep, del).any()
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn item_actions(
+        &mut self,
+        t: &Theme,
+        key: &str,
+        busy: bool,
+        confirming: bool,
+        active: bool,
+        can_stop: bool,
+        stop_tip: &'static str,
+        on_stop: impl AppFn,
+        when_done: impl FnOnce(&mut Self) -> El,
+    ) -> El {
+        if busy {
+            sm(t.text_tertiary, "…").any()
+        } else if confirming {
+            self.del_confirm(key)
+        } else if can_stop {
+            self.ico(&format!("{key}-stop"), "icons/stop.svg", stop_tip, on_stop).any()
+        } else if active {
+            div().any()
+        } else {
+            when_done(self)
+        }
+    }
 }
 
 impl FoloApp {

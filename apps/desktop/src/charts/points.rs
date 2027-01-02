@@ -21,22 +21,16 @@ pub struct Points {
 }
 
 impl Points {
-    /// Whether both hold the same allocation.
-    pub fn ptr_eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.data, &other.data)
-    }
-
-    /// The series this is a snapshot of, if it grows.
-    pub(super) fn source(&self) -> Option<&Arc<()>> {
-        self.source.as_ref()
-    }
-
-    /// The address that stands for the whole series, and a weak reference that keeps it from being reused.
-    fn identity(&self) -> (usize, Weak<dyn Any>) {
-        match &self.source {
+    crate::impl_fns! {
+        /// Whether both hold the same allocation.
+        pub fn ptr_eq(&self, other: &Self) -> bool => Arc::ptr_eq(&self.data, &other.data);
+        /// The series this is a snapshot of, if it grows.
+        pub(super) fn source(&self) -> Option<&Arc<()>> => self.source.as_ref();
+        /// The address that stands for the whole series, and a weak reference that keeps it from being reused.
+        fn identity(&self) -> (usize, Weak<dyn Any>) => match &self.source {
             Some(s) => (Arc::as_ptr(s) as usize, Arc::downgrade(s) as Weak<dyn Any>),
             None => (Arc::as_ptr(&self.data) as usize, Arc::downgrade(&self.data) as Weak<dyn Any>),
-        }
+        };
     }
 }
 
@@ -46,13 +40,11 @@ impl Deref for Points {
         &self.data
     }
 }
-
 impl From<Arc<Vec<Point>>> for Points {
     fn from(data: Arc<Vec<Point>>) -> Self {
         Self { data, source: None }
     }
 }
-
 impl From<Vec<Point>> for Points {
     fn from(data: Vec<Point>) -> Self {
         Arc::new(data).into()
@@ -72,14 +64,11 @@ impl Default for GrowingPoints {
 }
 
 impl GrowingPoints {
-    /// Append `new`. This copies the series first if a snapshot of it is still held somewhere.
-    pub fn extend(&mut self, new: impl IntoIterator<Item = Point>) {
-        Arc::make_mut(&mut self.data).extend(new);
-    }
-
-    /// The series so far.
-    pub fn snapshot(&self) -> Points {
-        Points { data: self.data.clone(), source: Some(self.source.clone()) }
+    crate::impl_fns! {
+        /// Append `new`. This copies the series first if a snapshot of it is still held somewhere.
+        pub fn extend(&mut self, new: impl IntoIterator<Item = Point>) => Arc::make_mut(&mut self.data).extend(new);
+        /// The series so far.
+        pub fn snapshot(&self) -> Points => Points { data: self.data.clone(), source: Some(self.source.clone()) };
     }
 }
 
@@ -154,22 +143,17 @@ fn memo<F: Fold + 'static>(src: &Points, params: [u32; 4], fold: impl FnOnce() -
     })
 }
 
-/// Debiased EMA of `points` with weight `w`, as TensorBoard smooths. Skips non-finite samples.
-pub fn smoothed(points: &Points, w: f32) -> Points {
-    memo(points, [0, w.to_bits(), 0, 0], || Ema::new(w))
-}
-
-/// [`smoothed`] for samples that are not kept.
-pub fn ema(points: &[Point], w: f32) -> Points {
-    let mut ema = Ema::new(w);
-    ema.extend(points);
-    ema.points()
-}
-
-/// At most two points per column between `x0` and `x1` (its lowest and highest), and the last finite point.
-pub(super) fn cached_envelope(points: &Points, x0: f32, x1: f32, columns: usize) -> Points {
-    let params = [1, x0.to_bits(), x1.to_bits(), columns as u32];
-    memo(points, params, || Envelope::new(x0, x1, columns))
+crate::impl_fns! {
+    /// Debiased EMA of `points` with weight `w`, as TensorBoard smooths. Skips non-finite samples.
+    pub fn smoothed(points: &Points, w: f32) -> Points => memo(points, [0, w.to_bits(), 0, 0], || Ema::new(w));
+    /// [`smoothed`] for samples that are not kept.
+    pub fn ema(points: &[Point], w: f32) -> Points => { let mut ema = Ema::new(w); ema.extend(points); ema.points() };
+    /// At most two points per column between `x0` and `x1` (its lowest and highest), and the last finite point.
+    pub(super) fn cached_envelope(points: &Points, x0: f32, x1: f32, columns: usize) -> Points => memo(points, [1, x0.to_bits(), x1.to_bits(), columns as u32], || Envelope::new(x0, x1, columns));
+    /// The [`Extents`] of `points`.
+    pub fn extents(points: &Points) -> Extents => { let e = memo(points, [2, 0, 0, 0], || Bounds(Extents::NONE)); Extents { x: (e[0].0, e[1].0), y: (e[0].1, e[1].1), positive_y: e[2].1 } };
+    /// The finite points of a series at `map(x)`. `key` must identify `map`.
+    pub fn map_x(points: &Points, key: [u32; 3], map: impl Fn(f32) -> f32 + 'static) -> Points => memo(points, [3, key[0], key[1], key[2]], || MapX { map, out: GrowingPoints::default() });
 }
 
 /// The bounds of the finite points of a series.
@@ -181,17 +165,6 @@ pub struct Extents {
     pub y: (f32, f32),
     /// Smallest y above zero: `inf` if there is none.
     pub positive_y: f32,
-}
-
-/// The [`Extents`] of `points`.
-pub fn extents(points: &Points) -> Extents {
-    let e = memo(points, [2, 0, 0, 0], || Bounds(Extents::NONE));
-    Extents { x: (e[0].0, e[1].0), y: (e[0].1, e[1].1), positive_y: e[2].1 }
-}
-
-/// The finite points of a series at `map(x)`. `key` must identify `map`.
-pub fn map_x(points: &Points, key: [u32; 3], map: impl Fn(f32) -> f32 + 'static) -> Points {
-    memo(points, [3, key[0], key[1], key[2]], || MapX { map, out: GrowingPoints::default() })
 }
 
 struct MapX<F> {
@@ -431,11 +404,7 @@ mod tests {
                 }
             }
             if seen {
-                let (first, second) = if lo.0 <= hi.0 { (lo, hi) } else { (hi, lo) };
-                out.push(first);
-                if second != first {
-                    out.push(second);
-                }
+                push_range(&mut out, (lo, hi));
             }
         }
         if let Some(last) = points.iter().rev().copied().find(finite_pt)

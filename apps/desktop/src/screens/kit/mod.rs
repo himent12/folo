@@ -7,11 +7,12 @@ pub use ui::*;
 /// imported across screens and overlays.
 pub mod prelude {
     pub use super::{
-        ClickBgExt, El, S, SelOpts, Str, action_cell, class_name, col, dense_table_panel, dense_table_row,
-        ell_sm, empty_panel, error_note, fit_cols, fmt_pair, form_field, hbetween, hrow, hstack, hwrap,
-        loading_panel, mono_sm, muted_wrap, nbsp_count, panel_col, panel_sub, right_tnum, row,
-        selectable_row, sm, sm_tnum, sm_wrap, table_head, text_box, titled_loading_panel, tnum_cell,
-        toned_empty_panel, vstack, w_fix, xs, xs_tnum, xs_wrap,
+        ClickBgExt, El, S, SelOpts, Str, action_cell, class_name, col, compare_chip_frame,
+        danger_retry_panel, dense_table_panel, dense_table_row, ell_sm, empty_panel, error_note, fit_cols,
+        fmt_pair, form_field, hbetween, hrow, hstack, hwrap, loading_panel, mono_sm, muted_wrap, nbsp_count,
+        panel_col, panel_sub, passing_anchor, right_tnum, row, selectable_row, sm, sm_tnum, sm_wrap,
+        table_head, text_box, titled_loading_panel, tnum_cell, toned_empty_panel, vstack, w_fix, xs, xs_tnum,
+        xs_wrap,
     };
     pub(crate) use super::{RowKeys, elems};
     pub(crate) use crate::app::Cx;
@@ -33,7 +34,7 @@ use std::rc::Rc;
 
 use folo_ui::{AnyView, Entity, Focusable};
 
-use crate::api::{LabelAgent, LabelUsage, WorldActionSpace};
+use crate::api::{LabelAgent, LabelAgentId, LabelUsage, WorldActionSpace};
 use crate::app::FoloApp;
 use crate::theme::{Theme, radius, size, space, ty};
 use crate::ui::{
@@ -110,6 +111,13 @@ pub trait ClickBgExt: StatefulInteractiveElement + Styled {
     fn click_bg(self, t: &Theme) -> Self {
         self.cursor_pointer().hover(|s| s.bg(t.bg_hover)).active(|s| s.bg(t.bg_active))
     }
+    fn border_hover(self, t: &Theme) -> Self {
+        self.cursor_pointer()
+            .border_1()
+            .border_color(folo_ui::transparent_black())
+            .hover(|s| s.border_color(t.line_strong))
+            .active(|s| s.border_color(t.text_tertiary))
+    }
     fn tip(self, text: impl Str) -> Self {
         self.tooltip(tip0(text))
     }
@@ -140,8 +148,12 @@ crate::impl_fns! {
     pub fn eval_error_badges(t: &Theme, tp: u32, fp: u32, fn_count: u32) -> Div => hwrap(4.).child(badge(t, format!("TP {tp}"), if tp > 0 { Tone::Success } else { Tone::Neutral })).child_if(fp > 0, || badge(t, format!("FP {fp}"), Tone::Danger)).child_if(fn_count > 0, || badge(t, format!("FN {fn_count}"), Tone::Warning));
     pub fn compare_need_two(t: &Theme, chips_bar: AnyElement, title: &str, desc: &str, back_btn: impl IntoElement) -> Div => vstack(16.).pair(chips_bar, panel(t).child(empty_state(t, "icons/git-compare-arrows.svg", title, desc).child(back_btn)));
     pub fn compare_make_baseline(ids: &mut Vec<String>, id: &str) -> bool => { let Some(pos) = ids.iter().position(|x| x == id) else { return false }; let item = ids.remove(pos); ids.insert(0, item); true };
+    pub fn compare_chip_frame(t: &Theme, bg: Hsla, border: Hsla, swatch: impl IntoElement, name: String, metric: impl IntoElement) -> Div => hstack(8.).pad_xy(10., 6.).surface_box(bg, border, radius::MD).trio(swatch, sm(t.text_primary, name).med().max_w(px(180.)).ellipsis(), metric);
+    pub fn danger_retry_panel(t: &Theme, rows: impl IntoIterator<Item = Div>) -> El => panel(t).bg(t.danger_muted).border_color(t.danger_solid).child(vstack(8.).pad_xy(16., 10.).children(rows)).any();
     /// Shared unavailable reason for coding-agent actions (Agent Labeling and RL Studio).
     pub fn agent_unavailable_reason(agents: Option<&[LabelAgent]>, selected: Option<&LabelAgent>, loading_msg: &'static str) -> Option<&'static str> => if agents.is_none() { Some(loading_msg) } else if !selected.is_some_and(|a| a.available) { Some("Install Claude Code, Codex, or Antigravity on the server") } else { None };
+    /// Returns a replacement default coding agent when `current` is absent or unavailable.
+    pub fn pick_default_agent(agents: &[LabelAgent], current: Option<LabelAgentId>) -> Option<&LabelAgent> => (!current.is_some_and(|id| agents.iter().any(|a| a.id == id && a.available))).then(|| agents.iter().find(|a| a.available).or_else(|| agents.first())).flatten();
 }
 /// Greedily enables optional columns in priority order while they fit within `content - inset`.
 pub fn fit_cols<const N: usize>(

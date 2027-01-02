@@ -17,9 +17,11 @@ pub const COMPARE_CLS_SHOWN: usize = 12;
 /// Chart palette indices (`Theme::chart_series`) for slots 0..4: sky, amber, magenta, teal.
 pub const COMPARE_SLOTS: [usize; COMPARE_MAX] = [0, 1, 4, 3];
 
-/// Whether `e` is finished and has a score, so it can be compared.
-pub fn is_comparable(e: &BenchEntry) -> bool {
-    e.status == BenchEntryStatus::Done && e.score.is_some()
+crate::impl_fns! {
+    /// Whether `e` is finished and has a score, so it can be compared.
+    pub fn is_comparable(e: &BenchEntry) -> bool => e.status == BenchEntryStatus::Done && e.score.is_some();
+    // The interval panel displays three decimals. A smaller gap reads as a shared boundary.
+    fn leads_at_printed_precision(leader: [f32; 2], peer: [f32; 2]) -> bool => matches!((displayed_scaled(leader[0], 3), displayed_scaled(peer[1], 3)), (Some(low), Some(high)) if low > high);
 }
 
 /// Picks the initial entries when opening Compare: `preferred` first if finished, then top ranked.
@@ -117,14 +119,6 @@ fn displayed_scaled(v: f32, decimals: usize) -> Option<i64> {
     let formatted = format!("{v:.decimals$}");
     let mag = formatted.chars().filter(char::is_ascii_digit).collect::<String>().parse::<i64>().ok()?;
     Some(if formatted.starts_with('-') { -mag } else { mag })
-}
-
-// The interval panel displays three decimals. A smaller gap reads as a shared boundary.
-fn leads_at_printed_precision(leader: [f32; 2], peer: [f32; 2]) -> bool {
-    matches!(
-        (displayed_scaled(leader[0], 3), displayed_scaled(peer[1], 3)),
-        (Some(low), Some(high)) if low > high
-    )
 }
 
 /// Returns the sole leader at the precision shown. For accuracy, its 95% interval must
@@ -284,8 +278,14 @@ pub fn compare_class_rows(bench: &Bench, results: &[Option<&BenchResult>]) -> Ve
 }
 
 impl FoloApp {
-    fn pinned_entry_for(&self, bench_id: &str) -> Option<&str> {
-        self.bench.pinned_entry.as_ref().filter(|(b, _)| b == bench_id).map(|(_, e)| e.as_str())
+    crate::impl_fns! {
+        fn pinned_entry_for(&self, bench_id: &str) -> Option<&str> => self.bench.pinned_entry.as_ref().filter(|(b, _)| b == bench_id).map(|(_, e)| e.as_str());
+        /// Appends a finished entry to the comparison for `bench_id` (up to [`COMPARE_MAX`]).
+        pub fn compare_add_entry(&mut self, bench_id: &str, entry_id: String, cx: &mut Cx<'_>) => { let list = self.bench.compare.entry(bench_id.to_string()).or_default(); if list.len() < COMPARE_MAX && !list.iter().any(|x| x == &entry_id) { list.push(entry_id); cx.notify(); } };
+        /// Removes `entry_id` from the comparison for `bench_id`.
+        pub fn compare_remove_entry(&mut self, bench_id: &str, entry_id: &str, cx: &mut Cx<'_>) => if let Some(list) = self.bench.compare.get_mut(bench_id) { list.retain(|x| x != entry_id); cx.notify(); };
+        /// Moves `entry_id` to slot 0 (baseline) for `bench_id`.
+        pub fn compare_make_baseline(&mut self, bench_id: &str, entry_id: &str, cx: &mut Cx<'_>) => if let Some(list) = self.bench.compare.get_mut(bench_id) && crate::screens::kit::compare_make_baseline(list, entry_id) { cx.notify(); };
     }
 
     /// Opens the Benchmark Compare page for `bench_id`, seeding its compared entries if needed.
@@ -343,33 +343,5 @@ impl FoloApp {
         ids.iter()
             .filter_map(|id| entries.iter().find(|e| e.id == *id && is_comparable(e)).cloned())
             .collect()
-    }
-
-    /// Appends a finished entry to the comparison for `bench_id` (up to [`COMPARE_MAX`]).
-    pub fn compare_add_entry(&mut self, bench_id: &str, entry_id: String, cx: &mut Cx<'_>) {
-        let list = self.bench.compare.entry(bench_id.to_string()).or_default();
-        if list.len() < COMPARE_MAX && !list.iter().any(|x| x == &entry_id) {
-            list.push(entry_id);
-            cx.notify();
-        }
-    }
-
-    /// Removes `entry_id` from the comparison for `bench_id`.
-    pub fn compare_remove_entry(&mut self, bench_id: &str, entry_id: &str, cx: &mut Cx<'_>) {
-        if let Some(list) = self.bench.compare.get_mut(bench_id) {
-            list.retain(|x| x != entry_id);
-            cx.notify();
-        }
-    }
-
-    /// Moves `entry_id` to slot 0 (baseline) for `bench_id`.
-    pub fn compare_make_baseline(&mut self, bench_id: &str, entry_id: &str, cx: &mut Cx<'_>) {
-        if let Some(list) = self.bench.compare.get_mut(bench_id)
-            && let Some(pos) = list.iter().position(|x| x == entry_id)
-        {
-            let id = list.remove(pos);
-            list.insert(0, id);
-            cx.notify();
-        }
     }
 }

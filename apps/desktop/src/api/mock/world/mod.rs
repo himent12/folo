@@ -23,52 +23,13 @@ use sessions::MockWorldSession;
 
 pub(super) type EpisodeRollout = (Vec<folo_data::Image>, Vec<WorldAction>, Vec<f32>, Vec<bool>);
 
-pub(super) fn action_space_to_api(space: &ActionSpace) -> WorldActionSpace {
-    match space {
-        ActionSpace::Discrete { names } => WorldActionSpace::Discrete { names: names.clone() },
-        ActionSpace::Continuous { dim, names, low, high } => WorldActionSpace::Continuous {
-            dim: *dim as u32,
-            names: names.clone(),
-            low: low.clone(),
-            high: high.clone(),
-        },
-    }
-}
-
-pub(super) fn action_space_to_data(space: &WorldActionSpace) -> ApiResult<ActionSpace> {
-    match space {
-        WorldActionSpace::Discrete { names } => Ok(ActionSpace::Discrete { names: names.clone() }),
-        WorldActionSpace::Continuous { dim, names, low, high } => Ok(ActionSpace::Continuous {
-            dim: *dim as usize,
-            names: names.clone(),
-            low: low.clone(),
-            high: high.clone(),
-        }),
-        WorldActionSpace::Unknown => Err(err("invalid_config", "Unsupported world action space")),
-    }
-}
-
-pub(super) fn action_to_api(action: &Action) -> WorldAction {
-    match action {
-        Action::Discrete(i) => WorldAction::Discrete(*i),
-        Action::Continuous(v) => WorldAction::Continuous(v.clone()),
-    }
-}
-
-pub(super) fn validate_action(space: &ActionSpace, action: &WorldAction) -> ApiResult<Action> {
-    let data = match action {
-        WorldAction::Discrete(i) => Action::Discrete(*i),
-        WorldAction::Continuous(v) => Action::Continuous(v.clone()),
-    };
-    if !space.contains(&data) {
-        return Err(err("invalid_action", "Action does not match the model's action space"));
-    }
-    Ok(data)
-}
-
-pub(super) fn encode_png(frame: &folo_data::Image) -> ApiResult<Vec<u8>> {
-    folo_data::encode(frame, folo_data::ImageFormat::Png)
-        .map_err(|e| err("internal", format!("Could not encode world frame PNG: {e}")))
+crate::impl_fns! {
+    pub(super) fn action_space_to_api(space: &ActionSpace) -> WorldActionSpace => match space { ActionSpace::Discrete { names } => WorldActionSpace::Discrete { names: names.clone() }, ActionSpace::Continuous { dim, names, low, high } => WorldActionSpace::Continuous { dim: *dim as u32, names: names.clone(), low: low.clone(), high: high.clone() } };
+    pub(super) fn action_space_to_data(space: &WorldActionSpace) -> ApiResult<ActionSpace> => match space { WorldActionSpace::Discrete { names } => Ok(ActionSpace::Discrete { names: names.clone() }), WorldActionSpace::Continuous { dim, names, low, high } => Ok(ActionSpace::Continuous { dim: *dim as usize, names: names.clone(), low: low.clone(), high: high.clone() }), WorldActionSpace::Unknown => Err(err("invalid_config", "Unsupported world action space")) };
+    pub(super) fn action_to_api(action: &Action) -> WorldAction => match action { Action::Discrete(i) => WorldAction::Discrete(*i), Action::Continuous(v) => WorldAction::Continuous(v.clone()) };
+    pub(super) fn validate_action(space: &ActionSpace, action: &WorldAction) -> ApiResult<Action> => { let data = match action { WorldAction::Discrete(i) => Action::Discrete(*i), WorldAction::Continuous(v) => Action::Continuous(v.clone()) }; ensure!(space.contains(&data), err("invalid_action", "Action does not match the model's action space")); Ok(data) };
+    pub(super) fn encode_png(frame: &folo_data::Image) -> ApiResult<Vec<u8>> => folo_data::encode(frame, folo_data::ImageFormat::Png).map_err(|e| err("internal", format!("Could not encode world frame PNG: {e}")));
+    pub(super) fn new_mock_worlds() -> Arc<MockWorlds> => Arc::new(MockWorlds::new());
 }
 
 fn validate_run_config(c: &WorldTrainConfig) -> ApiResult<()> {
@@ -180,11 +141,9 @@ impl MockWorldInner {
     world_finder!(dataset; datasets, MockWorldDataset, meta.id, "dataset_not_found", "dataset");
     world_finder!(run, run_mut; runs, MockWorldRun, run.id, "run_not_found", "run");
     world_finder!(model, model_mut; models, MockWorldModel, model.id, "model_not_found", "model");
-    fn session(&self, id: &str) -> ApiResult<&MockWorldSession> {
-        self.sessions.get(id).ok_or_else(|| err("session_not_found", format!("No world session '{id}'")))
-    }
-    fn session_mut(&mut self, id: &str) -> ApiResult<&mut MockWorldSession> {
-        self.sessions.get_mut(id).ok_or_else(|| err("session_not_found", format!("No world session '{id}'")))
+    crate::impl_fns! {
+        fn session(&self, id: &str) -> ApiResult<&MockWorldSession> => self.sessions.get(id).ok_or_else(|| err("session_not_found", format!("No world session '{id}'")));
+        fn session_mut(&mut self, id: &str) -> ApiResult<&mut MockWorldSession> => self.sessions.get_mut(id).ok_or_else(|| err("session_not_found", format!("No world session '{id}'")));
     }
 }
 
@@ -645,8 +604,4 @@ impl MockWorlds {
             format: req.format,
         })
     }
-}
-
-pub(super) fn new_mock_worlds() -> Arc<MockWorlds> {
-    Arc::new(MockWorlds::new())
 }

@@ -34,17 +34,9 @@ struct BenchImgSource {
 }
 
 impl BenchImgSource {
-    fn scene(&self) -> Scene {
-        Scene::generate(self.seed, self.classes, self.max_objects, self.small)
-    }
-    fn to_bench_image(&self, boxes: Vec<BBox>) -> BenchImage {
-        BenchImage {
-            id: self.id.clone(),
-            file: self.file.clone(),
-            width: self.width,
-            height: self.height,
-            boxes,
-        }
+    crate::impl_fns! {
+        fn scene(&self) -> Scene => Scene::generate(self.seed, self.classes, self.max_objects, self.small);
+        fn to_bench_image(&self, boxes: Vec<BBox>) -> BenchImage => BenchImage { id: self.id.clone(), file: self.file.clone(), width: self.width, height: self.height, boxes };
     }
 }
 
@@ -76,9 +68,7 @@ struct EntryFixture {
 }
 
 impl EntryFixture {
-    fn new(entry: BenchEntry, skill: EntrySkill) -> Self {
-        Self { entry, skill, open_records: None, cached_result: None, live: None }
-    }
+    crate::impl_fns! { fn new(entry: BenchEntry, skill: EntrySkill) -> Self => Self { entry, skill, open_records: None, cached_result: None, live: None }; }
 }
 
 struct BenchFixture {
@@ -113,6 +103,8 @@ crate::impl_fns! {
     fn plan_passes(plan: &BenchPlan) -> usize => plan.conditions.iter().map(|c| c.severities.len()).sum();
     fn fingerprint_of(seed: u64, classes: &[String], images: usize, plan: &BenchPlan) -> String => fingerprint_of_source(seed, classes, images, None, plan);
     fn resolve_bench_plan(plan: &Option<BenchPlan>) -> ApiResult<BenchPlan> => match plan { Some(p) => folo_bench::check_plan(p).map_err(bad), None => Ok(folo_bench::default_plan()) };
+    fn apply_result(entry: &mut BenchEntry, res: &BenchResult) => { (entry.score, entry.map50_95, entry.ci95, entry.conditions_run) = (res.entry.score.clone(), res.entry.map50_95, res.entry.ci95, res.entry.conditions_run); };
+    fn empty_generation(generation: u32) -> BenchGeneration => BenchGeneration { generation, labels: None, run_id: None, model_id: None, model_name: None, entry_id: None, score: None, map50_95: None, ci95: None };
 }
 
 macro_rules! finders {
@@ -166,27 +158,6 @@ fn new_entry(
         usage: None,
         error: None,
         hint: None,
-    }
-}
-
-fn apply_result(entry: &mut BenchEntry, res: &BenchResult) {
-    entry.score = res.entry.score.clone();
-    entry.map50_95 = res.entry.map50_95;
-    entry.ci95 = res.entry.ci95;
-    entry.conditions_run = res.entry.conditions_run;
-}
-
-fn empty_generation(generation: u32) -> BenchGeneration {
-    BenchGeneration {
-        generation,
-        labels: None,
-        run_id: None,
-        model_id: None,
-        model_name: None,
-        entry_id: None,
-        score: None,
-        map50_95: None,
-        ci95: None,
     }
 }
 

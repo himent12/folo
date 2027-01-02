@@ -232,30 +232,11 @@ impl FoloApp {
     }
 }
 
-fn bin_labels(h: &Histogram, label: fn(f64, Option<f64>) -> String) -> Vec<String> {
-    let n = h.counts.len();
-    h.edges.windows(2).take(n).enumerate().map(|(i, w)| label(w[0], (i + 1 < n).then_some(w[1]))).collect()
-}
-
-fn size_label(lo: f64, hi: Option<f64>) -> String {
-    match hi {
-        Some(hi) if lo <= 0. => format!("<{}%", pct(hi)),
-        Some(hi) => format!("{}–{}%", pct(lo), pct(hi)),
-        None => format!("≥{}%", pct(lo)),
-    }
-}
-
-fn count_label(lo: f64, hi: Option<f64>) -> String {
-    match hi {
-        None => format!("{lo}+"),
-        Some(hi) if hi - lo <= 1.0 => format!("{lo}"),
-        Some(hi) => format!("{lo}–{}", hi - 1.0),
-    }
-}
-
-fn pct(v: f64) -> String {
-    let p = v * 100.0;
-    if p >= 10.0 || (p - p.round()).abs() < 0.05 { format!("{}", p.round()) } else { format!("{p:.1}") }
+crate::impl_fns! {
+    fn bin_labels(h: &Histogram, label: fn(f64, Option<f64>) -> String) -> Vec<String> => { let n = h.counts.len(); h.edges.windows(2).take(n).enumerate().map(|(i, w)| label(w[0], (i + 1 < n).then_some(w[1]))).collect() };
+    fn size_label(lo: f64, hi: Option<f64>) -> String => match hi { Some(hi) if lo <= 0. => format!("<{}%", pct(hi)), Some(hi) => format!("{}–{}%", pct(lo), pct(hi)), None => format!("≥{}%", pct(lo)) };
+    fn count_label(lo: f64, hi: Option<f64>) -> String => match hi { None => format!("{lo}+"), Some(hi) if hi - lo <= 1.0 => format!("{lo}"), Some(hi) => format!("{lo}–{}", hi - 1.0) };
+    fn pct(v: f64) -> String => { let p = v * 100.0; if p >= 10.0 || (p - p.round()).abs() < 0.05 { format!("{}", p.round()) } else { format!("{p:.1}") } };
 }
 
 #[cfg(test)]

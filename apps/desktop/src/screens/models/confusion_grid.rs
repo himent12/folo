@@ -74,32 +74,23 @@ pub(super) fn cm_column_slots(
         let final_w = (edge_hi - edge_lo).max(0.0);
         slots.push(ColSlotGeo { cum_x, unrounded_w: uw, loc_x_px: px(loc_r / sf), final_x, final_w });
     };
-    match missed_w {
+    let (step, last_cum, last_uw) = match missed_w {
         Some(mw) => {
             let mw_p = (f32::from(mw) * sf).max(0.0);
-            let k = (columns - 1).max(1);
-            let step = (w - ml - mw_p).max(0.0) / k as f32;
-            let mut prev_edge = cum_x0_r;
-            for j in 0..columns - 1 {
-                let next_edge = (cum_x0 + (j + 1) as f32 * step).round();
-                push_slot(&mut slots, cum_x0 + j as f32 * step, step, prev_edge, next_edge);
-                prev_edge = next_edge;
-            }
-            let last_cum = cum_x0 + (w - mw_p).max(0.0);
-            push_slot(&mut slots, last_cum, mw_p, last_cum.round(), (last_cum + mw_p).round());
+            ((w - ml - mw_p).max(0.0) / (columns - 1).max(1) as f32, cum_x0 + (w - mw_p).max(0.0), mw_p)
         }
         None => {
             let step = (w - ml).max(0.0) / columns as f32;
-            let mut prev_edge = cum_x0_r;
-            for j in 0..columns - 1 {
-                let next_edge = (cum_x0 + (j + 1) as f32 * step).round();
-                push_slot(&mut slots, cum_x0 + j as f32 * step, step, prev_edge, next_edge);
-                prev_edge = next_edge;
-            }
-            let last_cum = cum_x0 + (columns - 1) as f32 * step + ml;
-            push_slot(&mut slots, last_cum, step, last_cum.round(), (last_cum + step).round());
+            (step, cum_x0 + (columns - 1) as f32 * step + ml, step)
         }
+    };
+    let mut prev_edge = cum_x0_r;
+    for j in 0..columns - 1 {
+        let next_edge = (cum_x0 + (j + 1) as f32 * step).round();
+        push_slot(&mut slots, cum_x0 + j as f32 * step, step, prev_edge, next_edge);
+        prev_edge = next_edge;
     }
+    push_slot(&mut slots, last_cum, last_uw, last_cum.round(), (last_cum + last_uw).round());
     slots
 }
 

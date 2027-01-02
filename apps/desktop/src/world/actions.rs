@@ -172,25 +172,17 @@ impl FoloApp {
         call: impl FnOnce(&dyn Backend) -> ApiResult<T> + Send + 'static,
         on_done: impl FnOnce(&mut Self, ApiResult<T>, &mut Cx<'_>) + 'static,
     ) {
-        let epoch = self.world.epoch;
-        self.fetch(cx, call, move |this, r, cx| {
-            if this.world.epoch == epoch {
-                on_done(this, r, cx);
-            }
-        });
+        self.fetch_epoch(|a| a.world.epoch, cx, call, on_done);
     }
 
     fn world_fetch_if_needed<T: Send + 'static>(
         &mut self,
-        slot: fn(&mut super::WorldState) -> &mut Load<T>,
+        slot: fn(&mut Self) -> &mut Load<T>,
         call: fn(&dyn Backend) -> ApiResult<T>,
         on_done: impl FnOnce(&mut Self, ApiResult<T>, &mut Cx<'_>) + 'static,
         cx: &mut Cx<'_>,
     ) {
-        if slot(&mut self.world).needs_fetch() {
-            *slot(&mut self.world) = Load::Loading;
-            self.fetch_world(cx, call, on_done);
-        }
+        self.fetch_slot_epoch(|a| a.world.epoch, slot, call, on_done, cx);
     }
 
     /// Closes any active Playground session on its originating backend, drops GPU textures, and
@@ -220,13 +212,7 @@ impl FoloApp {
         self.clear_world_episodes(cx);
         let mut textures = self.world.take_textures();
         textures.append(&mut self.world.rl.frames);
-        if !textures.is_empty() {
-            cx.defer(move |cx| {
-                for img in textures {
-                    cx.drop_image(img, None);
-                }
-            });
-        }
+        crate::app::drop_textures(textures, cx);
         self.world =
             super::WorldState { epoch: self.world.epoch + 1, tab: self.world.tab, ..Default::default() };
     }
@@ -274,13 +260,13 @@ impl FoloApp {
             self.ensure_cloud(cx);
         }
         self.world_fetch_if_needed(
-            |w| &mut w.envs,
+            |a| &mut a.world.envs,
             Backend::world_envs,
             |t, r, _| t.world.envs = r.into(),
             cx,
         );
         self.world_fetch_if_needed(
-            |w| &mut w.datasets,
+            |a| &mut a.world.datasets,
             Backend::world_datasets,
             |t, r, cx| {
                 if let Ok(l) = &r
@@ -303,7 +289,7 @@ impl FoloApp {
             self.ensure_world_run_metrics(&id, cx);
         }
         self.world_fetch_if_needed(
-            |w| &mut w.models,
+            |a| &mut a.world.models,
             Backend::world_models,
             |t, r, _| {
                 if let Ok(list) = &r {
@@ -522,6 +508,29 @@ impl FoloApp {
         self.world_start_session(cx);
     }
 
+    fn finish_world_session_op<T>(
+        &mut self,
+        seq: u64,
+        result: ApiResult<T>,
+        cx: &mut Cx<'_>,
+        take_stale: impl FnOnce(T) -> Option<Arc<RenderImage>>,
+        apply: impl FnOnce(&mut Self, T, &mut Cx<'_>),
+    ) {
+        if self.world.session_seq != seq {
+            if let Ok(v) = result
+                && let Some(img) = take_stale(v)
+            {
+                cx.drop_image(img, None);
+            }
+            return;
+        }
+        self.world.session_busy = false;
+        match result {
+            Ok(v) => apply(self, v, cx),
+            Err(e) => self.world.session_error = Some(e),
+        }
+    }
+
     /// Starts (or replaces) the active interactive World Playground session.
     pub fn world_start_session(&mut self, cx: &mut Cx<'_>) {
         if self.hold_loading {
@@ -563,17 +572,12 @@ impl FoloApp {
                 Ok(CreatedWorldSession { session: Some(sess), api: create_api, frame, bg })
             },
             move |this, r, cx| {
-                if this.world.session_seq != seq {
-                    if let Ok(mut created) = r
-                        && let Some(img) = created.take_image()
-                    {
-                        cx.drop_image(img, None);
-                    }
-                    return;
-                }
-                this.world.session_busy = false;
-                match r {
-                    Ok(created) => {
+                this.finish_world_session_op(
+                    seq,
+                    r,
+                    cx,
+                    |mut created| created.take_image(),
+                    |this, created, cx| {
                         let (sess, sess_api, frame_res) = created.adopt();
                         this.world_drop_textures(cx);
                         this.world.sync_continuous_for(&sess.action_space);
@@ -581,9 +585,8 @@ impl FoloApp {
                         (this.world.session, this.world.session_backend) = (Some(sess), Some(sess_api));
                         this.world_reset_step_stats(Some(false));
                         this.apply_world_frame(step, frame_res, cx);
-                    }
-                    Err(e) => this.world.session_error = Some(e),
-                }
+                    },
+                );
             },
         );
     }
@@ -621,15 +624,10 @@ impl FoloApp {
         self.fetch_world(
             cx,
             move |api| decode_session_frame(api, &id, &frame),
-            move |this, result, cx| {
-                if this.world.session_seq != seq {
-                    if let Ok(img) = result {
-                        cx.drop_image(img, None);
-                    }
-                    return;
-                }
-                this.world.session_busy = false;
-                this.apply_world_frame(step, result, cx);
+            move |this, r, cx| {
+                this.finish_world_session_op(seq, r, cx, Some, |this, img, cx| {
+                    this.apply_world_frame(step, Ok(img), cx);
+                });
             },
         );
     }
@@ -658,15 +656,12 @@ impl FoloApp {
                 Ok((res, frame))
             },
             move |this, r, cx| {
-                if this.world.session_seq != seq {
-                    if let Ok((_, Ok(img))) = r {
-                        cx.drop_image(img, None);
-                    }
-                    return;
-                }
-                this.world.session_busy = false;
-                match r {
-                    Ok((res, frame_res)) => {
+                this.finish_world_session_op(
+                    seq,
+                    r,
+                    cx,
+                    |(_, f)| f.ok(),
+                    |this, (res, frame_res), cx| {
                         if let Some(sess) = this.world.session.as_mut() {
                             (sess.step, sess.frame, sess.solver, sess.denoise_steps) =
                                 (res.step, res.frame, solver, denoise_steps);
@@ -678,9 +673,8 @@ impl FoloApp {
                             this.world.push_reward(rw);
                         }
                         this.apply_world_frame(res.step, frame_res, cx);
-                    }
-                    Err(e) => this.world.session_error = Some(e),
-                }
+                    },
+                );
             },
         );
     }
@@ -712,15 +706,12 @@ impl FoloApp {
                 Ok((sess, frame))
             },
             move |this, r, cx| {
-                if this.world.session_seq != seq {
-                    if let Ok((_, Ok(img))) = r {
-                        cx.drop_image(img, None);
-                    }
-                    return;
-                }
-                this.world.session_busy = false;
-                match r {
-                    Ok((sess, frame_res)) => {
+                this.finish_world_session_op(
+                    seq,
+                    r,
+                    cx,
+                    |(_, f)| f.ok(),
+                    |this, (sess, frame_res), cx| {
                         // Step zero after a reset can have a different seed. Never reuse
                         // pixels from the preceding simulation when this decode fails.
                         let step = sess.step;
@@ -729,9 +720,8 @@ impl FoloApp {
                         this.world_reset_step_stats(Some(false));
                         this.world.rollout_error = None;
                         this.apply_world_frame(step, frame_res, cx);
-                    }
-                    Err(e) => this.world.session_error = Some(e),
-                }
+                    },
+                );
             },
         );
     }

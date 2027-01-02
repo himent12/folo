@@ -20,22 +20,13 @@ use crate::theme::alpha;
 
 const RUN_SLOTS: [usize; 4] = [0, 1, 2, 4];
 
-fn run_slot_color(t: &Theme, slot: usize) -> Hsla {
-    t.chart_series[RUN_SLOTS[slot % RUN_SLOTS.len()]]
-}
-
-pub(crate) fn compare_legend_scope(hover: Option<f32>, has_data: bool) -> Option<&'static str> {
-    has_data.then(|| if hover.is_some_and(f32::is_finite) { "cursor" } else { "latest" })
-}
-
-/// Badge label for the highest-mAP run in the comparison table.
-pub(crate) fn compare_best_badge_label(same_ds: bool) -> &'static str {
-    if same_ds { "best" } else { "best in dataset" }
-}
-
-fn slot_swatch(t: &Theme, slot: usize) -> El {
-    let color = run_slot_color(t, slot);
-    line_swatch(color, slot == 1, slot == 2, if slot == 0 { 2.5 } else { 2.0 }).any()
+crate::impl_fns! {
+    fn run_slot_color(t: &Theme, slot: usize) -> Hsla => t.chart_series[RUN_SLOTS[slot % RUN_SLOTS.len()]];
+    pub(crate) fn compare_legend_scope(hover: Option<f32>, has_data: bool) -> Option<&'static str> =>
+        has_data.then(|| if hover.is_some_and(f32::is_finite) { "cursor" } else { "latest" });
+    /// Badge label for the highest-mAP run in the comparison table.
+    pub(crate) fn compare_best_badge_label(same_ds: bool) -> &'static str => if same_ds { "best" } else { "best in dataset" };
+    fn slot_swatch(t: &Theme, slot: usize) -> El => line_swatch(run_slot_color(t, slot), slot == 1, slot == 2, if slot == 0 { 2.5 } else { 2.0 }).any();
 }
 
 impl FoloApp {
@@ -267,20 +258,16 @@ impl FoloApp {
                 None => d.child(sm(t.text_tertiary, "–").nw()),
             });
             bar = bar.child(
-                hstack(8.)
-                    .pad_xy(10., 6.)
-                    .surface_box(
-                        if is_focused { t.bg_active } else { t.bg_panel },
-                        if is_focused || is_base { t.accent_line } else { t.line_default },
-                        radius::MD,
-                    )
-                    .trio(
-                        slot_swatch(&t, self.run_compare.styles.slot(&r.id)),
-                        sm(t.text_primary, r.name.clone()).med().max_w(px(180.)).ellipsis(),
-                        best_el,
-                    )
-                    .child_if(is_base, || badge(&t, "baseline", Tone::Accent))
-                    .child(hstack(2.).trio(pin_btn, open_btn, rm_btn)),
+                compare_chip_frame(
+                    &t,
+                    if is_focused { t.bg_active } else { t.bg_panel },
+                    if is_focused || is_base { t.accent_line } else { t.line_default },
+                    slot_swatch(&t, self.run_compare.styles.slot(&r.id)),
+                    r.name.clone(),
+                    best_el,
+                )
+                .child_if(is_base, || badge(&t, "baseline", Tone::Accent))
+                .child(hstack(2.).trio(pin_btn, open_btn, rm_btn)),
             );
         }
         if chosen.len() < RUN_COMPARE_MAX && !candidates.is_empty() {
@@ -324,34 +311,20 @@ impl FoloApp {
             return None;
         }
         let mut ui = self.kit(w, cx);
-        let rows: Vec<_> = failed
-            .into_iter()
-            .map(|(r, err)| {
-                let rid = r.id.clone();
-                let retry = ui.retry(&format!("run-cmp-mretry-{}", r.id), move |this, _, cx| {
+        let rows = failed.into_iter().map(|(r, err)| {
+            let rid = r.id.clone();
+            ui.danger_retry_row(
+                t,
+                &format!("run-cmp-mretry-{}", r.id),
+                format!("Could not load metrics for {}: {}", r.name, err.message),
+                move |this, _, cx| {
                     this.store.run_data.remove(&rid);
                     this.ensure_run_data(&rid, cx);
                     cx.notify();
-                });
-                div().row_between(12.).pair(
-                    hstack(8.).min_w_0().pair(
-                        icon("icons/circle-alert.svg", 14., t.danger_text),
-                        sm_wrap(
-                            t.danger_text,
-                            format!("Could not load metrics for {}: {}", r.name, err.message),
-                        ),
-                    ),
-                    retry,
-                )
-            })
-            .collect();
-        Some(
-            panel(t)
-                .bg(t.danger_muted)
-                .border_color(t.danger_solid)
-                .child(vstack(8.).pad_xy(16., 10.).children(rows))
-                .any(),
-        )
+                },
+            )
+        });
+        Some(danger_retry_panel(t, rows))
     }
 
     fn run_compare_charts(&mut self, t: &Theme, chosen: &[Run], w: &mut Window, cx: &mut Cx<'_>) -> El {
@@ -557,20 +530,12 @@ impl FoloApp {
         {
             let mut ui = self.kit(window, cx);
             for (slot, r) in chosen.iter().enumerate() {
-                let role = if slot == 0 {
-                    div()
-                        .h(px(crate::theme::size::CONTROL_MD))
-                        .row()
-                        .child(sm(t.accent_text, "Baseline"))
-                        .any()
-                } else {
-                    let rid = r.id.clone();
-                    ui.plain(&format!("run-cmp-base-{}", r.id), "Make baseline", move |this, w, cx| {
+                let rid = r.id.clone();
+                let role =
+                    ui.baseline_role(&t, slot == 0, &format!("run-cmp-base-{}", r.id), move |this, w, cx| {
                         this.run_compare_make_baseline(&rid, cx);
                         this.focus_key_and_reveal(&format!("run-cmp-open-{rid}"), w, cx);
-                    })
-                    .any()
-                };
+                    });
                 head = head.child(vstack(4.).grow_from(110.).items_end().pair(
                     hstack(6.).justify_end().full_min0().pair(
                         slot_swatch(&t, self.run_compare.styles.slot(&r.id)),

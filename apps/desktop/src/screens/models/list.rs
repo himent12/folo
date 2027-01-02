@@ -5,7 +5,7 @@ use crate::screens::kit::prelude::*;
 use folo_ui::Focusable;
 
 use super::groups::{best_mark, best_word, eval_set, group_models, same_as_best};
-use super::{col, hover_bg, muted, row, row_rule, wrap_row};
+use super::{col, muted, row, row_rule, wrap_row};
 use crate::api::{Arch, Model, time};
 use crate::arch::ArchFamily;
 use crate::controls::focus_tip;
@@ -126,18 +126,17 @@ impl FoloApp {
         let content = self.content_width(window);
         let c = ModelCols::fit(content);
         let name_w = (content - c.fixed() - MODEL_SLACK).clamp(MODEL_NAME_MIN, 520.);
-        let head = row_rule(&t, 16.)
-            .bg(t.bg_hover)
-            .h(px(36.))
+        let mut u = self.kit(window, cx);
+        let mut sort_th = |key, label, w, right| {
+            u.sort_th(u.app.models_sort, |a| &mut a.models_sort, "sort", key, label, w, right)
+        };
+        let head = table_head(&t, 16., 16.)
             .pair(th(&t, "Model").grow_from(MODEL_NAME_MIN), th(&t, "Architecture").w_fix(ARCH_W))
-            .child_if(c.classes, || self.sort_th("classes", "Classes", 64., true, window, cx))
-            .pair(
-                self.sort_th("size", "Size", 84., true, window, cx),
-                self.sort_th("map", "mAP50-95", MAP_W, true, window, cx),
-            )
-            .child_if(c.map50, || self.sort_th("map50", "mAP50", 72., true, window, cx))
+            .child_if(c.classes, || sort_th("classes", "Classes", 64., true))
+            .pair(sort_th("size", "Size", 84., true), sort_th("map", "mAP50-95", MAP_W, true))
+            .child_if(c.map50, || sort_th("map50", "mAP50", 72., true))
             .child_if(c.source, || th(&t, "Source run").w_fix(SOURCE_W))
-            .child(self.sort_th("created", "Created", 84., true, window, cx));
+            .child(sort_th("created", "Created", 84., true));
         let strong = |key: &str| self.models_sort.map_or("map", |s| s.0) == key;
         let body = match models {
             None => crate::screens::kit::titled_loading_panel(&t, head, "models", 4),
@@ -321,62 +320,6 @@ impl FoloApp {
             ));
         self.kit(window, cx)
             .bind(el, &key, 0., move |this, w, cx| this.navigate(Route::Model(id.clone()), w, cx))
-            .any()
-    }
-
-    fn sort_th(
-        &self,
-        key: &'static str,
-        label: &'static str,
-        w: f32,
-        right: bool,
-        window: &Window,
-        cx: &mut Cx<'_>,
-    ) -> El {
-        self.sort_th_on(self.models_sort, |a| &mut a.models_sort, "sort", key, label, w, right, window, cx)
-    }
-
-    /// A sortable column header: click or Enter/Space sorts by it (descending first, then flips).
-    #[allow(clippy::too_many_arguments)]
-    pub fn sort_th_on(
-        &self,
-        current: Option<(&'static str, bool)>,
-        field: fn(&mut Self) -> &mut Option<(&'static str, bool)>,
-        prefix: &str,
-        key: &'static str,
-        label: &'static str,
-        w: f32,
-        right: bool,
-        window: &Window,
-        cx: &mut Cx<'_>,
-    ) -> El {
-        let t = theme(cx);
-        let on = current.filter(|s| s.0 == key);
-        let mark = || match on {
-            Some((_, desc)) => icon(
-                if desc { "icons/chevron-down.svg" } else { "icons/chevron-up.svg" },
-                12.,
-                t.text_primary,
-            ),
-            None => icon("icons/chevrons-up-down.svg", 12., t.text_disabled),
-        };
-        let id = format!("{prefix}-{key}");
-        let el = hover_bg(&t, row(2.).id(id.clone()))
-            .w_fix(w)
-            .h(px(24.))
-            .when(right, |d| d.justify_end())
-            .tip(format!("Sort by {label}"))
-            .child_if(right, mark)
-            .child(sm(if on.is_some() { t.text_primary } else { t.text_secondary }, label).med().nw())
-            .child_if(!right, mark);
-        self.kit(window, cx)
-            .bind_sm(el, &id, move |this, _, _| {
-                let sort = field(this);
-                *sort = match *sort {
-                    Some((k, desc)) if k == key => Some((key, !desc)),
-                    _ => Some((key, true)),
-                };
-            })
             .any()
     }
 }

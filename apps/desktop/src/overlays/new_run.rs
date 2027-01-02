@@ -11,50 +11,15 @@ use super::{field_label, help_wrap, muted_box, two_col};
 
 const OPT_LABELS: [&str; 4] = ["Auto", "SGD", "AdamW", "MuSGD"];
 
-fn nr_field(t: &Theme, name: &'static str, control: AnyElement, help: Option<SharedString>) -> Div {
-    vstack(8.)
-        .full_min0()
-        .pair(field_label(t, name), control)
-        .child_some(help, |h| text(ty::SM, t.text_tertiary).full_min0().tnum().wrap().child(h))
-}
-
-fn nr_typed(
-    t: &Theme,
-    name: &'static str,
-    field_el: AnyElement,
-    control: AnyElement,
-    bad: Option<&'static str>,
-) -> Div {
-    vstack(8.)
-        .pair(field_label(t, name), hstack(12.).pair(flex_cell(control), field_el))
-        .child_some(bad, |msg| sm(t.danger_text, msg))
+crate::impl_fns! {
+    fn nr_field(t: &Theme, name: &'static str, control: AnyElement, help: Option<SharedString>) -> Div => vstack(8.).full_min0().pair(field_label(t, name), control).child_some(help, |h| text(ty::SM, t.text_tertiary).full_min0().tnum().wrap().child(h));
+    fn nr_typed(t: &Theme, name: &'static str, field_el: AnyElement, control: AnyElement, bad: Option<&'static str>) -> Div => vstack(8.).pair(field_label(t, name), hstack(12.).pair(flex_cell(control), field_el)).child_some(bad, |msg| sm(t.danger_text, msg));
 }
 
 impl FoloApp {
-    pub(super) fn nr_selected_gpu(&self, device: &str) -> Option<crate::api::GpuInfo> {
-        self.store
-            .system
-            .ready()
-            .and_then(|s| match gpu_index(device) {
-                Some(i) => s.gpus.get(i),
-                None if device == "auto" => s.gpus.first(),
-                None => None,
-            })
-            .cloned()
-    }
-
-    fn nr_number_box(
-        &self,
-        t: &Theme,
-        input: folo_ui::Entity<crate::input::TextInput>,
-        bad: bool,
-        w: &Window,
-        cx: &Cx<'_>,
-    ) -> El {
-        self.dialog_input_box(t, input, crate::theme::size::CONTROL_MD, 8., ty::SM.size, bad, w, cx)
-            .w(px(84.))
-            .font_family(crate::theme::SANS)
-            .any()
+    crate::impl_fns! {
+        pub(super) fn nr_selected_gpu(&self, device: &str) -> Option<crate::api::GpuInfo> => self.store.system.ready().and_then(|s| match gpu_index(device) { Some(i) => s.gpus.get(i), None if device == "auto" => s.gpus.first(), None => None }).cloned();
+        fn nr_number_box(&self, t: &Theme, input: folo_ui::Entity<crate::input::TextInput>, bad: bool, w: &Window, cx: &Cx<'_>) -> El => self.dialog_input_box(t, input, crate::theme::size::CONTROL_MD, 8., ty::SM.size, bad, w, cx).w(px(84.)).font_family(crate::theme::SANS).any();
     }
 
     fn start_from_select(&self, window: &Window, cx: &mut Cx<'_>) -> El {

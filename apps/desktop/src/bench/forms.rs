@@ -5,7 +5,7 @@ use folo_ui::{AppContext, Context, Entity, Focusable, Window};
 
 use super::{BENCH_GEN_IMGSZ, BENCH_SPLITS, BenchSourceKind, DesignForm, NewBenchForm};
 use crate::api::*;
-use crate::app::{Cx, FoloApp, Route, SYNTH_CLASSES};
+use crate::app::{Cx, FoloApp, Route, SYNTH_CLASSES, parse_grouped_u64, trim_optional_plus};
 use crate::input::TextInput;
 use crate::ui::Tone;
 
@@ -14,21 +14,10 @@ const GENERATED_SUGGESTED_NAME: &str = "generated-shapes";
 crate::impl_fns! {
     /// True when `source` is the wire representation of a server-generated synthetic benchmark.
     pub fn is_generated_source(source: &BenchSource) -> bool => matches!(source, BenchSource::Dataset { dataset_id, split: None } if dataset_id == GENERATED_BENCH_SOURCE_ID);
-    fn trim_optional_plus(s: &str) -> Option<&str> => { let t = s.trim(); let t = t.strip_prefix('+').unwrap_or(t); (!t.is_empty() && !t.starts_with('+')).then_some(t) };
     /// Parses a generated benchmark's deterministic RNG seed (`0..=2^53 - 1`).
     pub fn parse_bench_gen_seed(s: &str) -> Option<u64> => trim_optional_plus(s)?.parse::<u64>().ok().filter(|v| *v <= folo_bench::source::MAX_SEED);
-}
-
-/// Parses a generated benchmark's image count (`1..=5000`), accepting optional thousands separators.
-pub fn parse_bench_gen_images(s: &str) -> Option<u32> {
-    let groups: Vec<&str> = trim_optional_plus(s)?.split([',', '_', ' ']).collect();
-    if let [head, rest @ ..] = groups.as_slice()
-        && !rest.is_empty()
-        && !((1..=3).contains(&head.len()) && rest.iter().all(|g| g.len() == 3))
-    {
-        return None;
-    }
-    groups.concat().parse::<u32>().ok().filter(|v| (1..=folo_bench::source::MAX_IMAGES).contains(v))
+    /// Parses a generated benchmark's image count (`1..=5000`), accepting optional thousands separators.
+    pub fn parse_bench_gen_images(s: &str) -> Option<u32> => parse_grouped_u64(s, 1, folo_bench::source::MAX_IMAGES as u64).map(|v| v as u32);
 }
 
 /// Parses comma-separated class names (`1..=8` unique non-empty names) for a generated benchmark.

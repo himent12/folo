@@ -131,28 +131,11 @@ pub(super) struct MockWorldSession {
 }
 
 impl MockWorldSession {
-    fn next_key(&mut self) -> String {
-        self.frame_seq += 1;
-        self.frame_seq.to_string()
-    }
-
-    fn cache_frame(&mut self, key: String, png: Vec<u8>) {
-        if self.frames.len() >= SESSION_FRAME_CACHE {
-            self.frames.pop_front();
-        }
-        self.frames.push_back((key, png));
-    }
-
-    fn record_frame(&mut self, png: Vec<u8>) -> String {
-        let key = self.next_key();
-        self.cache_frame(key.clone(), png.clone());
-        self.current_key = key.clone();
-        self.current_png = png;
-        key
-    }
-
-    fn frame_meta(&self, index: u64, key: &str, png: &[u8], format: WorldStepFormat) -> WorldStepFrame {
-        format_session_frame(&self.id, self.size, index, key, png, format)
+    crate::impl_fns! {
+        fn next_key(&mut self) -> String => { self.frame_seq += 1; self.frame_seq.to_string() };
+        fn cache_frame(&mut self, key: String, png: Vec<u8>) => { if self.frames.len() >= SESSION_FRAME_CACHE { self.frames.pop_front(); } self.frames.push_back((key, png)); };
+        fn record_frame(&mut self, png: Vec<u8>) -> String => { let key = self.next_key(); self.cache_frame(key.clone(), png.clone()); (self.current_key, self.current_png) = (key.clone(), png); key };
+        fn frame_meta(&self, index: u64, key: &str, png: &[u8], format: WorldStepFormat) -> WorldStepFrame => format_session_frame(&self.id, self.size, index, key, png, format);
     }
 
     fn to_api(&self, format: WorldStepFormat) -> WorldSession {

@@ -51,8 +51,21 @@ pub(super) struct WorldSpyBackend => fn init(amp_available: bool) {
 }
 
 impl WorldSpyBackend {
-    pub(super) fn new(amp_available: bool) -> Arc<Self> {
-        Arc::new(Self::init(amp_available))
+    crate::impl_fns! {
+        pub(super) fn new(amp_available: bool) -> Arc<Self> => Arc::new(Self::init(amp_available));
+        pub(super) fn set_runs(&self, v: Option<WorldRunList>) => *self.runs_override.lock().unwrap() = v;
+        pub(super) fn set_models(&self, v: Option<WorldModelList>) => *self.models_override.lock().unwrap() = v;
+        pub(super) fn set_metrics(&self, v: Option<WorldRunMetrics>) => *self.metrics_override.lock().unwrap() = v;
+        pub(super) fn fail_metrics(&self) => self.fail_next_run_metrics.store(true, Ordering::SeqCst);
+        pub(super) fn fail_metrics_unreachable(&self) => self.fail_next_run_metrics_unreachable.store(true, Ordering::SeqCst);
+        pub(super) fn fail_runs(&self) => self.fail_next_runs.store(true, Ordering::SeqCst);
+        pub(super) fn fail_frame(&self) => self.fail_next_frame.store(true, Ordering::SeqCst);
+        pub(super) fn fail_create(&self) => self.fail_next_create.store(true, Ordering::SeqCst);
+        pub(super) fn runs_polls(&self) -> usize => self.runs_poll_count.load(Ordering::SeqCst);
+        pub(super) fn metrics_polls(&self) -> usize => self.metrics_poll_count.load(Ordering::SeqCst);
+        pub(super) fn pop_run(&self) -> WorldTrainConfig => self.created_runs.lock().unwrap().pop().unwrap();
+        pub(super) fn last_session_req(&self) -> CreateWorldSession => self.created_session_reqs.lock().unwrap().last().cloned().unwrap();
+        pub(super) fn deleted_session(&self, id: &str) -> bool => self.deleted_sessions.lock().unwrap().iter().any(|s| s == id);
     }
 }
 
@@ -68,19 +81,13 @@ impl AppHarness {
 }
 
 impl FoloApp {
-    #[track_caller]
-    fn world_session(&self) -> &WorldSession {
-        self.world.session.as_ref().expect("active world session")
-    }
-
-    #[track_caller]
-    fn world_run_form(&self) -> &crate::world::WorldNewRunForm {
-        self.world.new_run_form.as_ref().expect("open world training form")
-    }
-
-    #[track_caller]
-    fn world_runs(&self) -> &[WorldRun] {
-        &self.world.runs.ready().expect("world training runs loaded").runs
+    crate::impl_fns! {
+        #[track_caller] fn world_session(&self) -> &WorldSession => self.world.session.as_ref().expect("active world session");
+        #[track_caller] fn world_run_form(&self) -> &crate::world::WorldNewRunForm => self.world.new_run_form.as_ref().expect("open world training form");
+        #[track_caller] fn world_runs(&self) -> &[WorldRun] => &self.world.runs.ready().expect("world training runs loaded").runs;
+        fn world_metrics_ready(&self, id: &str) -> bool => self.world.run_metrics.get(id).and_then(|l| l.ready()).is_some();
+        fn world_metrics_len(&self, id: &str) -> Option<usize> => self.world.run_metrics.get(id).and_then(|l| l.ready()).map(|m| m.epochs.len());
+        fn fail_world_metrics(&mut self, id: &str, msg: &str) => { self.world.run_metrics.insert(id.into(), crate::store::Load::Failed(ApiError::new("internal", msg))); };
     }
 }
 

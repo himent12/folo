@@ -16,12 +16,8 @@ use super::{
     resolve_source, sample_source,
 };
 
-pub(super) fn missing_classes(bench_classes: &[String], model_classes: &[String]) -> Vec<String> {
-    bench_classes
-        .iter()
-        .filter(|bc| !model_classes.iter().any(|mc| mc.eq_ignore_ascii_case(bc)))
-        .cloned()
-        .collect()
+crate::impl_fns! {
+    pub(super) fn missing_classes(bench_classes: &[String], model_classes: &[String]) -> Vec<String> => bench_classes.iter().filter(|bc| !model_classes.iter().any(|mc| mc.eq_ignore_ascii_case(bc))).cloned().collect();
 }
 
 pub(super) fn synth_detections(
@@ -408,19 +404,11 @@ fn done_entry(
     EntryFixture { cached_result: Some(res), ..EntryFixture::new(entry, sk) }
 }
 
-fn h(hours: f64) -> i64 {
-    MOCK_NOW - (hours * 3600.0) as i64
-}
-fn mc(id: &str, arch: &str) -> BenchContestant {
-    BenchContestant::Model {
-        model_id: id.into(),
-        arch: arch.into(),
-        params: if arch == "folo-s" { 9_420_000 } else { 2_630_000 },
-        imgsz: 640,
-    }
-}
-fn spd(ms: f32) -> Option<BenchSpeed> {
-    (ms > 0.0).then(|| BenchSpeed { device: "gpu:0".into(), ms_per_image: ms })
+crate::impl_fns! {
+    fn h(hours: f64) -> i64 => MOCK_NOW - (hours * 3600.0) as i64;
+    fn mc(id: &str, arch: &str) -> BenchContestant => BenchContestant::Model { model_id: id.into(), arch: arch.into(), params: if arch == "folo-s" { 9_420_000 } else { 2_630_000 }, imgsz: 640 };
+    fn spd(ms: f32) -> Option<BenchSpeed> => (ms > 0.0).then(|| BenchSpeed { device: "gpu:0".into(), ms_per_image: ms });
+    fn mk_labels(threshold: f32, images: u64, labeled_images: u64, boxes: u64, ds: &str) -> BenchLabels => BenchLabels { threshold, images, labeled_images, boxes, excluded: 0, dataset_id: ds.into() };
 }
 
 fn seed_bench(
@@ -456,10 +444,6 @@ fn gen_from(
         map50_95: ef.entry.map50_95,
         ci95: ef.entry.ci95,
     }
-}
-
-fn mk_labels(threshold: f32, images: u64, labeled_images: u64, boxes: u64, ds: &str) -> BenchLabels {
-    BenchLabels { threshold, images, labeled_images, boxes, excluded: 0, dataset_id: ds.into() }
 }
 
 type LoopHead<'a> = (&'a str, &'a str, &'a str, BenchLoopStatus, Option<BenchLoopPhase>, f64, Option<f64>);

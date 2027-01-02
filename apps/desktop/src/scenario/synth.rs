@@ -7,8 +7,12 @@ use crate::api::BBox;
 pub struct Rng(u64);
 
 impl Rng {
-    pub fn new(seed: u64) -> Self {
-        Self(seed ^ 0x9E37_79B9_7F4A_7C15)
+    crate::impl_fns! {
+        pub fn new(seed: u64) -> Self => Self(seed ^ 0x9E37_79B9_7F4A_7C15);
+        pub fn f32(&mut self) -> f32 => (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32;
+        pub fn range(&mut self, lo: f32, hi: f32) -> f32 => lo + (hi - lo) * self.f32();
+        pub fn below(&mut self, n: u32) -> u32 => (self.next_u64() % n.max(1) as u64) as u32;
+        pub fn normal(&mut self) -> f32 => (0..4).map(|_| self.f32()).sum::<f32>() * 1.732 - 3.464;
     }
     pub fn next_u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -17,23 +21,11 @@ impl Rng {
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
     }
-    pub fn f32(&mut self) -> f32 {
-        (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32
-    }
-    pub fn range(&mut self, lo: f32, hi: f32) -> f32 {
-        lo + (hi - lo) * self.f32()
-    }
-    pub fn below(&mut self, n: u32) -> u32 {
-        (self.next_u64() % n.max(1) as u64) as u32
-    }
-    pub fn normal(&mut self) -> f32 {
-        (0..4).map(|_| self.f32()).sum::<f32>() * 1.732 - 3.464
-    }
 }
 
-/// Stable 64-bit FNV-1a hash for string-keyed seeds.
-pub fn hash(s: &str) -> u64 {
-    s.bytes().fold(0xCBF2_9CE4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01B3))
+crate::impl_fns! {
+    /// Stable 64-bit FNV-1a hash for string-keyed seeds.
+    pub fn hash(s: &str) -> u64 => s.bytes().fold(0xCBF2_9CE4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01B3));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -46,9 +38,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub fn for_class(class: u32) -> Kind {
-        [Kind::Circle, Kind::Square, Kind::Triangle, Kind::Star, Kind::Hexagon][(class % 5) as usize]
-    }
+    crate::impl_fns! { pub fn for_class(class: u32) -> Kind => [Kind::Circle, Kind::Square, Kind::Triangle, Kind::Star, Kind::Hexagon][(class % 5) as usize]; }
 }
 
 #[derive(Clone, Debug)]
@@ -200,11 +190,8 @@ impl Scene {
     }
 }
 
-fn extent_of(kind: Kind, pts: &[(f32, f32)]) -> (f32, f32) {
-    match kind {
-        Kind::Circle => (1.0, 1.0),
-        _ => (pts.iter().fold(0f32, |m, p| m.max(p.0.abs())), pts.iter().fold(0f32, |m, p| m.max(p.1.abs()))),
-    }
+crate::impl_fns! {
+    fn extent_of(kind: Kind, pts: &[(f32, f32)]) -> (f32, f32) => match kind { Kind::Circle => (1.0, 1.0), _ => (pts.iter().fold(0f32, |m, p| m.max(p.0.abs())), pts.iter().fold(0f32, |m, p| m.max(p.1.abs()))) };
 }
 
 fn outline(sh: &Shape) -> Vec<(f32, f32)> {

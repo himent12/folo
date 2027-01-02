@@ -103,63 +103,32 @@ impl ClassBalanceSummary {
         }
     }
 
-    pub fn ratio_badge(&self) -> Option<(String, Tone)> {
-        let r = self.imbalance_ratio?;
-        if r >= SKEW_SEVERE {
-            Some((format!("{r:.1}× severe skew"), Tone::Danger))
-        } else if r > SKEW_WARN {
-            Some((format!("{r:.1}× skew"), Tone::Warning))
-        } else {
-            Some((format!("{r:.1}× balanced"), Tone::Success))
-        }
-    }
-
-    pub fn unlabeled_classes_badge(&self) -> Option<(String, Tone)> {
-        if self.zero_classes.is_empty() || self.dominant.is_none() {
-            return None;
-        }
-        let n = self.zero_classes.len();
-        Some((format!("{n} unlabeled {}", if n == 1 { "class" } else { "classes" }), Tone::Danger))
-    }
-
-    fn multi_class_rarest(&self, ds: &Dataset) -> Option<&ClassCountSummary> {
-        (ds.classes.len() >= 2).then_some(self.rarest_present.as_ref()).flatten()
+    crate::impl_fns! {
+        pub fn ratio_badge(&self) -> Option<(String, Tone)> => { let r = self.imbalance_ratio?; Some(if r >= SKEW_SEVERE { (format!("{r:.1}× severe skew"), Tone::Danger) } else if r > SKEW_WARN { (format!("{r:.1}× skew"), Tone::Warning) } else { (format!("{r:.1}× balanced"), Tone::Success) }) };
+        pub fn unlabeled_classes_badge(&self) -> Option<(String, Tone)> => (!self.zero_classes.is_empty() && self.dominant.is_some()).then(|| { let n = self.zero_classes.len(); (format!("{n} unlabeled {}", if n == 1 { "class" } else { "classes" }), Tone::Danger) });
+        fn multi_class_rarest(&self, ds: &Dataset) -> Option<&ClassCountSummary> => (ds.classes.len() >= 2).then_some(self.rarest_present.as_ref()).flatten();
     }
 }
 
-fn trunc_name(s: &str, max_chars: usize) -> String {
-    let mut chars = s.chars();
-    let head: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() { format!("{head}…") } else { head }
+crate::impl_fns! {
+    fn trunc_name(s: &str, max_chars: usize) -> String => { let mut chars = s.chars(); let head: String = chars.by_ref().take(max_chars).collect(); if chars.next().is_some() { format!("{head}…") } else { head } };
 }
 
 impl FoloApp {
+    crate::impl_fns! {
+        /// Jumps straight to the Images tab filtered to `class_idx` on dataset `ds_id`.
+        pub fn jump_dataset_class(&mut self, ds_id: String, class_idx: u32, w: &mut Window, cx: &mut Cx<'_>) => { self.clear_hidden_gallery_filters(&ds_id, cx); self.clear_empty_for(&ds_id); self.ds_class = Some((ds_id, class_idx)); self.focus_images_tab("ds-class", w, cx); };
+        /// Jumps straight to the Images tab filtered to empty (unlabeled) images on dataset `ds_id`.
+        pub fn jump_dataset_empty(&mut self, ds_id: String, window: &mut Window, cx: &mut Cx<'_>) => { self.clear_hidden_gallery_filters(&ds_id, cx); self.clear_class_for(&ds_id); self.ds_empty_of = Some(ds_id); self.focus_images_tab("ds-empty-chip", window, cx); };
+        fn on_unfiltered_images(&self, ds_id: &str) -> bool => self.ds_tab == DsTab::Images && self.ds_split.is_none() && self.img_query(ds_id).trim().is_empty();
+    }
+
     fn clear_hidden_gallery_filters(&mut self, ds_id: &str, cx: &mut Cx<'_>) {
         self.ds_split = None;
         if self.ds_img_dataset.as_deref() == Some(ds_id) && !self.ds_img_query.is_empty() {
             self.ds_img_query.clear();
             self.ds_img_search.update(cx, |i, cx| i.set_text("", cx));
         }
-    }
-
-    /// Jumps straight to the Images tab filtered to `class_idx` on dataset `ds_id`.
-    pub fn jump_dataset_class(&mut self, ds_id: String, class_idx: u32, w: &mut Window, cx: &mut Cx<'_>) {
-        self.clear_hidden_gallery_filters(&ds_id, cx);
-        self.clear_empty_for(&ds_id);
-        self.ds_class = Some((ds_id, class_idx));
-        self.focus_images_tab("ds-class", w, cx);
-    }
-
-    /// Jumps straight to the Images tab filtered to empty (unlabeled) images on dataset `ds_id`.
-    pub fn jump_dataset_empty(&mut self, ds_id: String, window: &mut Window, cx: &mut Cx<'_>) {
-        self.clear_hidden_gallery_filters(&ds_id, cx);
-        self.clear_class_for(&ds_id);
-        self.ds_empty_of = Some(ds_id);
-        self.focus_images_tab("ds-empty-chip", window, cx);
-    }
-
-    fn on_unfiltered_images(&self, ds_id: &str) -> bool {
-        self.ds_tab == DsTab::Images && self.ds_split.is_none() && self.img_query(ds_id).trim().is_empty()
     }
 
     /// Compact inline quality & balance indicators placed on the right side of the Dataset Detail tab bar.

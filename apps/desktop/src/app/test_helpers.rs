@@ -280,15 +280,17 @@ pub(crate) fn wait_for_held(
     }
 }
 
-pub(crate) fn open_view<V: Render + 'static>(
+pub(crate) fn open_view_ext<V: Render + 'static>(
     w: f32,
     h: f32,
+    scale_factor: f32,
+    text: folo_ui::TextBackend,
     bind_input: bool,
     fonts: bool,
     build: impl FnOnce(&mut Window, &mut Context<V>) -> V,
 ) -> (HeadlessApp, WindowHandle<V>) {
     let sz = size(px(w), px(h));
-    let mut app = HeadlessApp::new(HeadlessOptions { size: sz, ..Default::default() });
+    let mut app = HeadlessApp::new(HeadlessOptions { size: sz, scale_factor, text });
     let win = app.update(|cx| {
         load_fonts(cx, fonts);
         cx.set_global(Theme::new(Mode::Dark));
@@ -298,6 +300,16 @@ pub(crate) fn open_view<V: Render + 'static>(
         cx.open_window(win_opts(sz), |win, cx| cx.new(|cx| build(win, cx))).expect("open view window")
     });
     (app, win)
+}
+
+pub(crate) fn open_view<V: Render + 'static>(
+    w: f32,
+    h: f32,
+    bind_input: bool,
+    fonts: bool,
+    build: impl FnOnce(&mut Window, &mut Context<V>) -> V,
+) -> (HeadlessApp, WindowHandle<V>) {
+    open_view_ext(w, h, 1.0, folo_ui::TextBackend::default(), bind_input, fonts, build)
 }
 
 impl FoloApp {
@@ -533,6 +545,7 @@ impl AppHarness {
         fn resize(&mut self, w: f32, h: f32) => { self.app.resize_window(self.window.into(), size(px(w), px(h))); self.frame(); };
         fn release<T>(&mut self, held: T) => { drop(held); self.app.run_until_idle(); };
         fn release_settle<T>(&mut self, held: T) => { self.release(held); self.settle(); };
+        fn release_tx(&mut self, tx: mpsc::Sender<()>) => { let _ = tx.send(()); self.settle(); };
         fn settle(&mut self) => self.settle_frames(3);
         fn settle_held(&mut self, held: usize) => for _ in 0..3 { self.app.frame(self.window.into()); self.app.run_until_held(held); };
         fn wait_for_held(&mut self, held: &Held, draw: bool, label: &str) => wait_for_held(&mut self.app, self.window, held, draw, label);

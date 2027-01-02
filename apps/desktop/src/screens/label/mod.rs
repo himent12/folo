@@ -19,22 +19,12 @@ use crate::api::*;
 use crate::screens::kit::prelude::*;
 pub(super) use crate::screens::overview::kit::*;
 
-pub(super) fn cls_name(classes: &[String], cls: u32) -> String {
-    class_name(classes, cls as usize)
-}
-pub(super) fn class_pill(t: &Theme, idx: usize, name: &str) -> Div {
-    hstack(5.)
-        .h(px(22.))
-        .px(px(8.))
-        .rad(radius::SM)
-        .bg(t.bg_active)
-        .pair(div().size(px(7.)).rad(2.).bg(t.class(idx as u32)), xs(t.text_primary, name.to_string()))
-}
-pub(super) fn field_sm(t: &Theme, label: &'static str, ctl: impl IntoElement) -> Div {
-    vstack(4.).pair(sm(t.text_secondary, label).med(), ctl)
-}
-pub(super) fn field_xs(t: &Theme, label: &'static str, ctl: impl IntoElement) -> Div {
-    vstack(4.).pair(xs(t.text_secondary, label).med(), ctl)
+crate::impl_fns! {
+    pub(super) fn cls_name(classes: &[String], cls: u32) -> String => class_name(classes, cls as usize);
+    pub(super) fn class_pill(t: &Theme, idx: usize, name: &str) -> Div => hstack(5.).h(px(22.)).px(px(8.)).rad(radius::SM).bg(t.bg_active).pair(div().size(px(7.)).rad(2.).bg(t.class(idx as u32)), xs(t.text_primary, name.to_string()));
+    pub(super) fn field_sm(t: &Theme, label: &'static str, ctl: impl IntoElement) -> Div => vstack(4.).pair(sm(t.text_secondary, label).med(), ctl);
+    pub(super) fn field_xs(t: &Theme, label: &'static str, ctl: impl IntoElement) -> Div => vstack(4.).pair(xs(t.text_secondary, label).med(), ctl);
+    pub(super) fn unlabeled_count(job: &LabelJob) -> u64 => job.counts.pending + job.counts.failed;
 }
 
 pub(super) fn job_status(job: &LabelJob) -> (&'static str, Tone, StatusKind) {
@@ -62,10 +52,6 @@ pub(super) fn run_agent_summary(run: &LabelRun, agents: Option<&[LabelAgent]>) -
         (None, _) => "default".into(),
     };
     format!("{} · {model}", run.agent.display_name())
-}
-
-pub(super) fn unlabeled_count(job: &LabelJob) -> u64 {
-    job.counts.pending + job.counts.failed
 }
 
 // Both the labeling rail and the RL environment generator use the server's agent catalog.
@@ -126,23 +112,8 @@ impl ScreenUi<'_, '_, '_, '_> {
 }
 
 impl FoloApp {
-    pub(super) fn label_jobs_error(&self) -> Option<ApiError> {
-        self.label
-            .jobs
-            .error()
-            .or_else(|| self.label.jobs.ready().is_none().then(|| self.label_blocked_error()).flatten())
-            .cloned()
-    }
-
-    pub(super) fn label_unsupported_frame(&self, t: &Theme, w: &Window, cx: &mut Cx<'_>) -> El {
-        self.unsupported_frame(
-            t,
-            "Labeling",
-            "label-settings",
-            "This server has no agent labeling",
-            "Agent labeling needs a real folo serve (not folo serve --mock), or the built-in demo. Start folo serve without --mock or switch data source in Settings.",
-            w,
-            cx,
-        )
+    crate::impl_fns! {
+        pub(super) fn label_jobs_error(&self) -> Option<ApiError> => self.label.jobs.error().or_else(|| self.label.jobs.ready().is_none().then(|| self.label_blocked_error()).flatten()).cloned();
+        pub(super) fn label_unsupported_frame(&self, t: &Theme, w: &Window, cx: &mut Cx<'_>) -> El => self.unsupported_frame(t, "Labeling", "label-settings", "This server has no agent labeling", "Agent labeling needs a real folo serve (not folo serve --mock), or the built-in demo. Start folo serve without --mock or switch data source in Settings.", w, cx);
     }
 }

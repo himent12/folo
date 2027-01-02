@@ -25,50 +25,23 @@ pub enum End {
 }
 
 impl End {
-    /// Trailing series in a live chart end in their own hue (`Done`) so only one lime dot shows.
-    pub fn trailing(self) -> Self {
-        if self == End::Live { End::Done } else { self }
+    crate::impl_fns! {
+        /// Trailing series in a live chart end in their own hue (`Done`) so only one lime dot shows.
+        pub fn trailing(self) -> Self => if self == End::Live { End::Done } else { self };
     }
 }
 
-/// Keep at most one `End::Live` (the first); demote subsequent live ends to `End::Done`.
-pub fn one_live(ends: impl IntoIterator<Item = End>) -> Vec<End> {
-    let mut lime = false;
-    ends.into_iter()
-        .map(|e| if e == End::Live && std::mem::replace(&mut lime, true) { e.trailing() } else { e })
-        .collect()
-}
-
-pub fn end_radius(end: End) -> f32 {
-    if end == End::Live { END_R + LIVE_GROW } else { END_R }
-}
-
-/// Index of the nearest end mark `(x, y, radius)` within `MERGE_PX` edge-to-edge of `best`.
-pub fn merged_end(best: (f32, f32), ends: &[(f32, f32, f32)]) -> Option<usize> {
-    ends.iter()
-        .enumerate()
-        .filter_map(|(i, &(x, y, r))| {
-            let k = (x - best.0).hypot(y - best.1) - BEST_R - r;
-            (k < MERGE_PX).then_some((i, k))
-        })
-        .min_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(i, _)| i)
-}
-
-pub fn end_ink(t: &Theme, end: End, line: Hsla, ink: bool) -> Hsla {
-    match end {
-        End::Live => t.accent_fill(),
-        End::Failed if ink => t.danger_text,
-        _ => line,
-    }
-}
-
-pub fn is_ink(t: &Theme, c: Hsla) -> bool {
-    c == t.text_primary || c == t.text_secondary || c == t.text_tertiary
-}
-
-pub(super) fn disc(window: &mut Window, c: Point<Pixels>, r: f32, color: Hsla) {
-    paint_rounded(window, Bounds::centered_at(c, size(px(2. * r), px(2. * r))), r, color);
+crate::impl_fns! {
+    /// Keep at most one `End::Live` (the first); demote subsequent live ends to `End::Done`.
+    pub fn one_live(ends: impl IntoIterator<Item = End>) -> Vec<End> => { let mut lime = false; ends.into_iter().map(|e| if e == End::Live && std::mem::replace(&mut lime, true) { e.trailing() } else { e }).collect() };
+    pub fn end_radius(end: End) -> f32 => if end == End::Live { END_R + LIVE_GROW } else { END_R };
+    /// Index of the nearest end mark `(x, y, radius)` within `MERGE_PX` edge-to-edge of `best`.
+    pub fn merged_end(best: (f32, f32), ends: &[(f32, f32, f32)]) -> Option<usize> => ends.iter().enumerate().filter_map(|(i, &(x, y, r))| { let k = (x - best.0).hypot(y - best.1) - BEST_R - r; (k < MERGE_PX).then_some((i, k)) }).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i);
+    pub fn end_ink(t: &Theme, end: End, line: Hsla, ink: bool) -> Hsla => match end { End::Live => t.accent_fill(), End::Failed if ink => t.danger_text, _ => line };
+    pub fn is_ink(t: &Theme, c: Hsla) -> bool => c == t.text_primary || c == t.text_secondary || c == t.text_tertiary;
+    pub(super) fn disc(window: &mut Window, c: Point<Pixels>, r: f32, color: Hsla) => paint_rounded(window, Bounds::centered_at(c, size(px(2. * r), px(2. * r))), r, color);
+    /// Paint the hollow best-epoch ring standalone or encircling an end mark of radius `around`.
+    pub fn paint_best(window: &mut Window, t: &Theme, c: Point<Pixels>, around: Option<f32>) => { let r = around.map_or(4.5, |r| r + 3.); let b = Bounds::centered_at(c, size(px(2. * r), px(2. * r))); let bg = if around.is_some() { folo_ui::transparent_black() } else { t.bg_inset }; window.paint_quad(folo_ui::quad(b, px(r), bg, px(1.5), t.text_primary, folo_ui::BorderStyle::Solid)); };
 }
 
 /// Paint a series end mark at `c` with a well-coloured halo.
@@ -99,14 +72,6 @@ pub fn paint_end(window: &mut Window, t: &Theme, c: Point<Pixels>, end: End, col
             }
         }
     }
-}
-
-/// Paint the hollow best-epoch ring standalone or encircling an end mark of radius `around`.
-pub fn paint_best(window: &mut Window, t: &Theme, c: Point<Pixels>, around: Option<f32>) {
-    let r = around.map_or(4.5, |r| r + 3.);
-    let b = Bounds::centered_at(c, size(px(2. * r), px(2. * r)));
-    let bg = if around.is_some() { folo_ui::transparent_black() } else { t.bg_inset };
-    window.paint_quad(folo_ui::quad(b, px(r), bg, px(1.5), t.text_primary, folo_ui::BorderStyle::Solid));
 }
 
 /// Decide whether end labels are drawn and how wide a right gutter (px) they require.

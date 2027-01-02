@@ -240,6 +240,20 @@ impl CountingRlBackend {
             c.store(0, Ordering::SeqCst);
         }
     }
+
+    fn counts(&self) -> (usize, usize, usize, usize) {
+        (
+            self.runs_fetches.load(Ordering::SeqCst),
+            self.policies_fetches.load(Ordering::SeqCst),
+            self.base_models_fetches.load(Ordering::SeqCst),
+            self.metrics_fetches.load(Ordering::SeqCst),
+        )
+    }
+
+    fn set_metrics(&self, run_id: &str, iterations: Vec<RlRunIteration>) {
+        *self.metrics_override.lock().unwrap() =
+            Some(RlRunMetrics { run_id: run_id.into(), iterations, env_scores: Vec::new() });
+    }
 }
 
 impl Backend for CountingRlBackend {
@@ -304,6 +318,10 @@ fn make_rl_iter(iteration: u32, total_iterations: u32, mean_return: f32) -> RlRu
     }
 }
 
+fn iter_nums(app: &crate::app::FoloApp) -> Vec<u32> {
+    app.rl.active_metrics.as_ref().unwrap().iterations.iter().map(|i| i.iteration).collect()
+}
+
 #[test]
 fn rl_terminal_status_event_closes_stream_deduplicates_iterations_and_refreshes() {
     let (api, mut h) = open_counted_rl();
@@ -313,12 +331,16 @@ fn rl_terminal_status_event_closes_stream_deduplicates_iterations_and_refreshes(
 
     let (tx, rx) = channel();
     let (sub, _cancel) = EventStream::new(rx);
-    tx.send(RlEvent::Iteration(make_rl_iter(1, 4, 5.0))).unwrap();
-    tx.send(RlEvent::Iteration(make_rl_iter(2, 4, 8.0))).unwrap();
-    // Reconnect/resync replay of iteration 1 (duplicate, out of order) must not duplicate or regress.
-    tx.send(RlEvent::Iteration(make_rl_iter(1, 4, 5.5))).unwrap();
-    // Terminal Status event must transition run, close subscription, and trigger completion refreshes.
-    tx.send(RlEvent::Status(StatusEvent::new(RunStatus::Completed, None))).unwrap();
+    for ev in [
+        RlEvent::Iteration(make_rl_iter(1, 4, 5.0)),
+        RlEvent::Iteration(make_rl_iter(2, 4, 8.0)),
+        // Reconnect/resync replay of iteration 1 (duplicate, out of order) must not duplicate or regress.
+        RlEvent::Iteration(make_rl_iter(1, 4, 5.5)),
+        // Terminal Status event must transition run, close subscription, and trigger completion refreshes.
+        RlEvent::Status(StatusEvent::new(RunStatus::Completed, None)),
+    ] {
+        tx.send(ev).unwrap();
+    }
 
     api.reset_counts();
     h.act(|app, cx| {
@@ -327,34 +349,26 @@ fn rl_terminal_status_event_closes_stream_deduplicates_iterations_and_refreshes(
         // Before the async refresh overwrites active_metrics, verify deduplication and stream closure.
         assert!(app.rl.events.is_none(), "terminal Status must close subscription");
         let iters = &app.rl.active_metrics.as_ref().unwrap().iterations;
-        assert_eq!(iters.len(), 2, "duplicate iteration on resync must be deduplicated");
-        assert_eq!((iters[0].iteration, iters[1].iteration), (1, 2));
+        assert_eq!(iter_nums(app), vec![1, 2], "duplicate iteration on resync must be deduplicated");
         assert!((iters[0].mean_return - 5.5).abs() < 1e-5);
         let run = app.rl.runs.ready().unwrap().iter().find(|r| r.id == run_id).unwrap();
-        assert_eq!(run.status, RlRunStatus::Done);
-        assert_eq!(run.phase, RlRunPhase::Done);
-        assert_eq!(run.iteration, 2, "replay of earlier iteration must not regress run.iteration");
+        assert_eq!((run.status, run.phase, run.iteration), (RlRunStatus::Done, RlRunPhase::Done, 2));
     });
     h.settle();
-
-    assert_eq!(api.runs_fetches.load(Ordering::SeqCst), 1, "expected rl_runs refresh");
-    assert_eq!(api.policies_fetches.load(Ordering::SeqCst), 1, "expected rl_policies refresh");
-    assert_eq!(api.base_models_fetches.load(Ordering::SeqCst), 1, "expected rl_base_models refresh");
-    assert_eq!(api.metrics_fetches.load(Ordering::SeqCst), 1, "expected rl_run_metrics refresh");
+    assert_eq!(api.counts(), (1, 1, 1, 1), "expected runs/policies/base_models/metrics refreshes");
 }
 
 #[test]
 fn rl_start_run_amp_requires_non_cpu_auto_device() {
     let (api, mut h) = open_counted_rl();
 
-    let cases = [
+    for (cap, expect_amp) in [
         (None, false),
         (Some(("cpu", true)), false),
         (Some(("", true)), false),
         (Some(("gpu:0", false)), false),
         (Some(("gpu:0", true)), true),
-    ];
-    for (cap, expect_amp) in cases {
+    ] {
         *api.last_amp.lock().unwrap() = None;
         h.act_settle(|app, cx| {
             app.store.capabilities = cap.map(|(dev, avail)| Capabilities {
@@ -364,18 +378,13 @@ fn rl_start_run_amp_requires_non_cpu_auto_device() {
             });
             app.rl_start_run(cx);
         });
-        assert_eq!(
-            *api.last_amp.lock().unwrap(),
-            Some(expect_amp),
-            "unexpected amp flag for capabilities={cap:?}"
-        );
+        assert_eq!(*api.last_amp.lock().unwrap(), Some(expect_amp), "unexpected amp for {cap:?}");
     }
 }
 
 #[test]
 fn rl_sse_disconnect_and_reconnect_reconcile_missed_iterations_without_losing_live_events() {
     let (api, mut h) = open_counted_rl();
-
     let run_id = start_frozen_run(&mut h);
 
     // Initial live stream delivers iteration 1, then disconnects mid-run without a terminal event.
@@ -384,42 +393,30 @@ fn rl_sse_disconnect_and_reconnect_reconcile_missed_iterations_without_losing_li
     tx1.send(RlEvent::Iteration(make_rl_iter(1, 6, 4.0))).unwrap();
     h.act(|app, cx| {
         app.rl.events = Some((run_id.clone(), sub1));
-        assert!(app.rl_pump(1, cx));
-        assert_eq!(app.rl.active_metrics.as_ref().unwrap().iterations.len(), 1);
+        assert!(app.rl_pump(1, cx) && iter_nums(app) == vec![1]);
     });
 
     // Mid-run disconnect reconciles missed iteration 2 immediately.
     drop(tx1);
-    *api.metrics_override.lock().unwrap() = Some(RlRunMetrics {
-        run_id: run_id.clone(),
-        iterations: vec![make_rl_iter(1, 6, 4.0), make_rl_iter(2, 6, 7.5)],
-        env_scores: Vec::new(),
-    });
+    api.set_metrics(&run_id, vec![make_rl_iter(1, 6, 4.0), make_rl_iter(2, 6, 7.5)]);
     api.reset_counts();
     h.act_settle(|app, cx| {
         app.rl_pump(2, cx);
         assert!(app.rl.events.is_none(), "disconnected SSE stream must be cleared");
     });
-    assert_eq!(api.runs_fetches.load(Ordering::SeqCst), 1, "disconnect must refresh rl_runs");
-    assert_eq!(api.metrics_fetches.load(Ordering::SeqCst), 1, "disconnect must fetch rl_run_metrics");
-    h.read(|app| {
-        let nums: Vec<u32> =
-            app.rl.active_metrics.as_ref().unwrap().iterations.iter().map(|i| i.iteration).collect();
-        assert_eq!(nums, vec![1, 2]);
-    });
+    assert_eq!((api.counts().0, api.counts().3), (1, 1), "disconnect must refresh runs + metrics");
+    h.check_eq(iter_nums, vec![1, 2]);
 
     // Reconnect fetches missed iteration 3 while a newer live SSE event (iteration 4) arrives in flight.
     api.reset_counts();
     let (tx2, rx2) = channel();
     let (sub2, _cancel2) = EventStream::new(rx2);
     *api.next_events.lock().unwrap() = Some(sub2);
-    *api.metrics_override.lock().unwrap() = Some(RlRunMetrics {
-        run_id: run_id.clone(),
-        iterations: vec![make_rl_iter(1, 6, 4.0), make_rl_iter(2, 6, 7.5), make_rl_iter(3, 6, 10.0)],
-        env_scores: Vec::new(),
-    });
+    api.set_metrics(
+        &run_id,
+        vec![make_rl_iter(1, 6, 4.0), make_rl_iter(2, 6, 7.5), make_rl_iter(3, 6, 10.0)],
+    );
     let (entered_rx, gate_tx) = crate::app::test_helpers::CallGate::arm(&api.metrics_gate);
-
     h.upd_cx(|app, cx| {
         app.frozen = false;
         app.rl_pump(20, cx);
@@ -430,27 +427,24 @@ fn rl_sse_disconnect_and_reconnect_reconcile_missed_iterations_without_losing_li
         h.app.pump_progress(std::time::Duration::from_millis(5));
     }
     h.settle_held(1);
-    assert_eq!(api.metrics_fetches.load(Ordering::SeqCst), 1, "reconnect must fetch rl_run_metrics");
-    assert_eq!(api.runs_fetches.load(Ordering::SeqCst), 1, "reconnect must refresh rl_runs");
+    assert_eq!((api.counts().0, api.counts().3), (1, 1), "reconnect must refresh runs + metrics");
 
     // While the reconnect metrics fetch is still in flight, deliver newer live iteration 4.
     tx2.send(RlEvent::Iteration(make_rl_iter(4, 6, 13.5))).unwrap();
     h.upd_cx(|app, cx| {
         assert!(app.rl.events.is_some(), "reconnected SSE stream must be attached");
-        assert!(app.rl_pump(21, cx));
-        let nums: Vec<u32> =
-            app.rl.active_metrics.as_ref().unwrap().iterations.iter().map(|i| i.iteration).collect();
-        assert_eq!(nums, vec![1, 2, 4]);
+        assert!(app.rl_pump(21, cx) && iter_nums(app) == vec![1, 2, 4]);
     });
 
     // Release the in-flight reconnect metrics fetch ([1, 2, 3]); merge must add 3 without dropping 4.
-    drop(gate_tx);
-    h.settle();
+    h.release_tx(gate_tx);
     h.read(|app| {
         let iters = &app.rl.active_metrics.as_ref().unwrap().iterations;
-        let nums: Vec<u32> = iters.iter().map(|i| i.iteration).collect();
-        assert_eq!(nums, vec![1, 2, 3, 4], "missed iteration 3 merged while live iteration 4 preserved");
-        assert!((iters[2].mean_return - 10.0).abs() < 1e-5);
-        assert!((iters[3].mean_return - 13.5).abs() < 1e-5);
+        assert_eq!(
+            iter_nums(app),
+            vec![1, 2, 3, 4],
+            "missed iteration 3 merged while live iteration 4 preserved"
+        );
+        assert!((iters[2].mean_return - 10.0).abs() < 1e-5 && (iters[3].mean_return - 13.5).abs() < 1e-5);
     });
 }

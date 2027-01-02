@@ -166,7 +166,52 @@ impl ScreenUi<'_, '_, '_, '_> {
         pub fn copy_btn(&mut self, k: &str, l: &'static str, txt: String, toast: &'static str) -> S => self.sec(k, l, "icons/copy.svg", move |this, _, cx| this.copy_toast(txt.clone(), Tone::Neutral, toast, None, cx));
         /// Inline danger-tinted error row paired with a Retry button.
         pub fn failed_row(&mut self, t: &Theme, msg: impl Str, k: &str, f: impl AppFn) -> El => { let retry = self.retry(k, f); hstack(16.).pad(16.).justify_between().pair(sm_wrap(t.danger_text, msg).grow(), retry).any() };
+        /// Alert-icon danger row paired with a Retry button, for multi-item error banners.
+        pub fn danger_retry_row(&mut self, t: &Theme, key: &str, msg: impl Str, f: impl AppFn) -> Div => { let retry = self.retry(key, f); hstack(12.).justify_between().pair(hstack(8.).min_w_0().pair(icon("icons/circle-alert.svg", 14., t.danger_text), sm_wrap(t.danger_text, msg)), retry) };
+        /// Column role header for comparison tables: "Baseline" for slot 0, else a "Make baseline" button.
+        pub fn baseline_role(&mut self, t: &Theme, is_base: bool, key: &str, f: impl AppFn) -> El => if is_base { div().h(px(crate::theme::size::CONTROL_MD)).row().child(sm(t.accent_text, "Baseline")).any() } else { self.plain(key, "Make baseline", f).any() };
     }
+    /// Sortable column header: click or Enter/Space sorts descending first, then flips.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sort_th(
+        &mut self,
+        current: Option<(&'static str, bool)>,
+        field: fn(&mut FoloApp) -> &mut Option<(&'static str, bool)>,
+        prefix: &str,
+        key: &'static str,
+        label: &'static str,
+        w: f32,
+        right: bool,
+    ) -> El {
+        let t = theme(self.cx);
+        let on = current.filter(|s| s.0 == key);
+        let mark = || match on {
+            Some((_, desc)) => icon(
+                if desc { "icons/chevron-down.svg" } else { "icons/chevron-up.svg" },
+                12.,
+                t.text_primary,
+            ),
+            None => icon("icons/chevrons-up-down.svg", 12., t.text_disabled),
+        };
+        let id = format!("{prefix}-{key}");
+        let el = super::hover_bg(&t, row(2.).id(id.clone()))
+            .w_fix(w)
+            .h(px(24.))
+            .when(right, |d| d.justify_end())
+            .tip(format!("Sort by {label}"))
+            .child_if(right, mark)
+            .child(sm(if on.is_some() { t.text_primary } else { t.text_secondary }, label).med().nw())
+            .child_if(!right, mark);
+        self.bind_sm(el, &id, move |this, _, _| {
+            let sort = field(this);
+            *sort = match *sort {
+                Some((k, desc)) if k == key => Some((key, !desc)),
+                _ => Some((key, true)),
+            };
+        })
+        .any()
+    }
+
     /// Cloud "Run on" selector shared by the New Run dialog and World New Run form.
     pub fn cloud_run_on_select(
         &mut self,

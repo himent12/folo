@@ -29,13 +29,9 @@ pub enum RlTab {
 
 impl RlTab {
     const ALL: [Self; 3] = [Self::Studio, Self::Runs, Self::Policies];
-
-    pub fn index(self) -> usize {
-        self as usize
-    }
-
-    pub fn from_index(i: usize) -> Self {
-        Self::ALL.get(i).copied().unwrap_or(Self::Studio)
+    crate::impl_fns! {
+        pub fn index(self) -> usize => self as usize;
+        pub fn from_index(i: usize) -> Self => Self::ALL.get(i).copied().unwrap_or(Self::Studio);
     }
 }
 
@@ -95,55 +91,25 @@ pub struct RlState {
 }
 
 impl RlState {
-    /// Applies a preset's default iteration/rollout/Dyna/horizon/adaptation budgets.
-    pub fn apply_preset(&mut self, preset: RlPreset) {
-        self.preset = preset;
-        (self.iterations, self.episodes_per_env, self.dyna_rounds, self.horizon, self.adapt_epochs) =
-            match preset {
-                RlPreset::Fast => (8, 2, 1, 4, 1),
-                RlPreset::Balanced => (20, 4, 2, 6, 1),
-                RlPreset::Sota => (50, 8, 4, 10, 3),
-            };
-    }
-
-    /// Currently selected coding agent entry, falling back to the first available or first listed.
-    pub fn selected_agent(&self) -> Option<&LabelAgent> {
-        let list = self.agents.ready()?;
-        list.iter()
-            .find(|a| a.id == self.agent_id)
-            .or_else(|| list.iter().find(|a| a.available))
-            .or_else(|| list.first())
-    }
-
-    /// Selected model override string (or `None` when using the agent's default model).
-    pub fn selected_model_id(&self) -> Option<String> {
-        let a = self.selected_agent()?;
-        if self.model_idx == 0 { None } else { a.models.get(self.model_idx - 1).map(|m| m.id.clone()) }
-    }
-
-    /// Whether the currently selected agent/model supports the fast service tier.
-    pub fn supports_fast(&self) -> bool {
-        let Some(a) = self.selected_agent() else { return false };
-        if self.model_idx == 0 { a.fast } else { a.models.get(self.model_idx - 1).is_some_and(|m| m.fast) }
-    }
-
-    /// Currently selected base model, falling back to the first loaded base model.
-    pub fn selected_base(&self) -> Option<&RlBaseModel> {
-        let list = self.base_models.ready()?;
-        self.selected_base_id
-            .as_deref()
-            .and_then(|id| list.iter().find(|m| m.id == id))
-            .or_else(|| list.first())
-    }
-
-    /// Currently focused/active RL run.
-    pub fn active_run(&self) -> Option<&RlRun> {
-        let list = self.runs.ready()?;
-        self.active_run_id
-            .as_deref()
-            .and_then(|id| list.iter().find(|r| r.id == id))
-            .or_else(|| list.iter().find(|r| !r.status.is_terminal()))
-            .or_else(|| list.first())
+    crate::impl_fns! {
+        /// Applies a preset's default iteration/rollout/Dyna/horizon/adaptation budgets.
+        pub fn apply_preset(&mut self, preset: RlPreset) => { self.preset = preset; (self.iterations, self.episodes_per_env, self.dyna_rounds, self.horizon, self.adapt_epochs) = match preset { RlPreset::Fast => (8, 2, 1, 4, 1), RlPreset::Balanced => (20, 4, 2, 6, 1), RlPreset::Sota => (50, 8, 4, 10, 3) }; };
+        /// Currently selected coding agent entry, falling back to the first available or first listed.
+        pub fn selected_agent(&self) -> Option<&LabelAgent> => { let list = self.agents.ready()?; list.iter().find(|a| a.id == self.agent_id).or_else(|| list.iter().find(|a| a.available)).or_else(|| list.first()) };
+        /// Selected model override string (or `None` when using the agent's default model).
+        pub fn selected_model_id(&self) -> Option<String> => { let a = self.selected_agent()?; (self.model_idx > 0).then(|| a.models.get(self.model_idx - 1).map(|m| m.id.clone())).flatten() };
+        /// Whether the currently selected agent/model supports the fast service tier.
+        pub fn supports_fast(&self) -> bool => self.selected_agent().is_some_and(|a| if self.model_idx == 0 { a.fast } else { a.models.get(self.model_idx - 1).is_some_and(|m| m.fast) });
+        /// Currently selected base model, falling back to the first loaded base model.
+        pub fn selected_base(&self) -> Option<&RlBaseModel> => { let list = self.base_models.ready()?; self.selected_base_id.as_deref().and_then(|id| list.iter().find(|m| m.id == id)).or_else(|| list.first()) };
+        /// Currently focused/active RL run.
+        pub fn active_run(&self) -> Option<&RlRun> => { let list = self.runs.ready()?; self.active_run_id.as_deref().and_then(|id| list.iter().find(|r| r.id == id)).or_else(|| list.iter().find(|r| !r.status.is_terminal())).or_else(|| list.first()) };
+        /// Toggles selection of an RL environment id.
+        pub fn toggle_env(&mut self, id: &str) => { self.env_selection_touched = true; if !self.selected_env_ids.remove(id) { self.selected_env_ids.insert(id.to_string()); } };
+        /// Clears environment selection.
+        pub fn clear_env_selection(&mut self) => { self.env_selection_touched = true; self.selected_env_ids.clear(); };
+        /// Collects all held decoded preview textures for clean GPU/image release.
+        pub fn take_textures(&mut self) -> Vec<Arc<RenderImage>> => self.preview_images.drain().map(|(_, img)| img).collect();
     }
 
     /// Auto-selects a single compatible default environment: when the selected base model declares
@@ -166,22 +132,16 @@ impl RlState {
     /// declared `action_space`.
     pub fn on_base_model_changed(&mut self) {
         if !self.env_selection_touched {
-            self.select_default_env();
-            return;
+            return self.select_default_env();
         }
-        let Some(sp) = self.selected_base().and_then(|b| b.action_space.clone()) else { return };
-        let Some(envs) = self.envs.ready() else { return };
+        let (Some(sp), Some(envs)) =
+            (self.selected_base().and_then(|b| b.action_space.clone()), self.envs.ready())
+        else {
+            return;
+        };
         self.selected_env_ids.retain(|id| {
             envs.iter().find(|e| &e.id == id).is_some_and(|e| action_spaces_compatible(&e.action_space, &sp))
         });
-    }
-
-    /// Toggles selection of an RL environment id.
-    pub fn toggle_env(&mut self, id: &str) {
-        self.env_selection_touched = true;
-        if !self.selected_env_ids.remove(id) {
-            self.selected_env_ids.insert(id.to_string());
-        }
     }
 
     /// Selects loaded environments sharing a compatible action space: scoped to the selected
@@ -190,36 +150,20 @@ impl RlState {
     pub fn select_all_envs(&mut self) {
         self.env_selection_touched = true;
         let Some(envs) = self.envs.ready() else { return };
-        if envs.is_empty() {
-            self.selected_env_ids.clear();
-            return;
-        }
-        let target_space = self.selected_base().and_then(|b| b.action_space.clone()).or_else(|| {
+        let target = self.selected_base().and_then(|b| b.action_space.clone()).or_else(|| {
             envs.iter()
                 .find(|e| self.selected_env_ids.contains(&e.id))
                 .or_else(|| envs.first())
                 .map(|e| e.action_space.clone())
         });
-        let Some(target) = target_space else {
-            self.selected_env_ids.clear();
-            return;
+        let Some(target) = target else {
+            return self.selected_env_ids.clear();
         };
         self.selected_env_ids = envs
             .iter()
             .filter(|e| action_spaces_compatible(&e.action_space, &target))
             .map(|e| e.id.clone())
             .collect();
-    }
-
-    /// Clears environment selection.
-    pub fn clear_env_selection(&mut self) {
-        self.env_selection_touched = true;
-        self.selected_env_ids.clear();
-    }
-
-    /// Collects all held decoded preview textures for clean GPU/image release.
-    pub fn take_textures(&mut self) -> Vec<Arc<RenderImage>> {
-        self.preview_images.drain().map(|(_, img)| img).collect()
     }
 }
 

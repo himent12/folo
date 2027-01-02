@@ -43,12 +43,7 @@ impl FoloApp {
         req: impl FnOnce(&dyn Backend) -> ApiResult<T> + Send + 'static,
         done: impl FnOnce(&mut Self, ApiResult<T>, &mut Context<Self>) + 'static,
     ) {
-        let epoch = self.label.epoch;
-        self.fetch(cx, req, move |this, r, cx| {
-            if this.label.epoch == epoch {
-                done(this, r, cx);
-            }
-        });
+        self.fetch_epoch(|a| a.label.epoch, cx, req, done);
     }
 
     crate::impl_fns! {
@@ -102,12 +97,9 @@ impl FoloApp {
 
     /// Picks the first available agent if none is selected yet (or the selected one is unavailable).
     pub(crate) fn sync_default_label_agent(&mut self, agents: &[LabelAgent]) {
-        let valid = self.label.agent_id.is_some_and(|id| agents.iter().any(|a| a.id == id && a.available));
-        if !valid && let Some(first) = agents.iter().find(|a| a.available).or_else(|| agents.first()) {
-            self.label.agent_id = Some(first.id);
-            self.label.model_idx = 0;
-            self.label.effort = first.default_effort;
-            self.label.fast = false;
+        if let Some(first) = crate::screens::kit::pick_default_agent(agents, self.label.agent_id) {
+            (self.label.agent_id, self.label.model_idx, self.label.effort, self.label.fast) =
+                (Some(first.id), 0, first.default_effort, false);
         }
     }
 

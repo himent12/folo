@@ -1,7 +1,5 @@
 //! World Playground, session lifecycle, counterfactual branching, feature-gate, and reconnect tests.
 
-use std::sync::atomic::Ordering;
-
 use folo_ui::{Primitive, ScaledPixels};
 
 use crate::api::{ApiError, Backend, FEATURE_WORLD_MODELS, WorldAction, WorldActionSpace, WorldOdeSolver};
@@ -74,8 +72,7 @@ fn world_rollout_race_cleanup_model_switch_and_frame_recovery() {
     assert!(h.update(|t, _, _| t.world.rollout_busy));
     h.step_cx(1, |t, cx| t.world_step(WorldAction::Discrete(1), cx));
     assert_eq!(h.update(|t, _, _| (t.world_session().step, t.world.rollout_busy)), (1, false));
-    let _ = release.send(());
-    h.settle();
+    h.release_tx(release);
     h.check(|t| !t.world.rollout_busy && t.world.rollout.is_none());
     h.activate_settle("world-rollout-btn");
     h.check(|t| !t.world.rollout_busy && t.world.rollout.is_some());
@@ -86,7 +83,7 @@ fn world_rollout_race_cleanup_model_switch_and_frame_recovery() {
     h.mutate_frame(|t| t.world.session_busy = false);
     let arena_sess = h.read(|t| t.world_session().id.clone());
     h.act_settle(|t, cx| t.world_select_model("wm_drive".into(), cx));
-    assert!(api.deleted_sessions.lock().unwrap().contains(&arena_sess));
+    assert!(api.deleted_session(&arena_sess));
     h.check(|t| {
         t.world.session.is_none()
             && t.world.session_frame.is_none()
@@ -102,41 +99,36 @@ fn world_rollout_race_cleanup_model_switch_and_frame_recovery() {
     h.activate_settle("world-start-session");
     let s1 = h.read(|t| t.world_session().id.clone());
     h.retry_all();
-    assert!(api_a.deleted_sessions.lock().unwrap().contains(&s1));
+    assert!(api_a.deleted_session(&s1));
 
     h.activate_settle("world-start-session");
     let s2 = h.read(|t| t.world_session().id.clone());
     let api_b = WorldSpyBackend::new(true);
     h.act_settle(|t, cx| t.set_backend(api_b.clone(), ServerMode::Mock, cx));
-    assert!(
-        api_a.deleted_sessions.lock().unwrap().contains(&s2)
-            && api_b.deleted_sessions.lock().unwrap().is_empty()
-    );
+    assert!(api_a.deleted_session(&s2) && api_b.deleted_sessions.lock().unwrap().is_empty());
 
     let release = CallGate::hold(&api_b.create_gate, &mut h, |t, cx| t.world_start_session(cx));
     let api_c = WorldSpyBackend::new(true);
     h.step_cx(1, |t, cx| t.set_backend(api_c.clone(), ServerMode::Mock, cx));
-    let _ = release.send(());
-    h.settle();
+    h.release_tx(release);
     let created_on_b = api_b.created_sessions.lock().unwrap().clone();
-    assert!(created_on_b.len() == 1 && api_b.deleted_sessions.lock().unwrap().contains(&created_on_b[0]));
+    assert!(created_on_b.len() == 1 && api_b.deleted_session(&created_on_b[0]));
 
     let release2 = CallGate::hold(&api_c.create_gate, &mut h, |t, cx| t.world_start_session(cx));
     h.step_cx(1, |t, cx| t.world_start_session(cx));
     let active_after = h.upd(|t| t.world_session().id.clone());
-    let _ = release2.send(());
-    h.settle();
+    h.release_tx(release2);
     let created_on_c = api_c.created_sessions.lock().unwrap().clone();
     let stale_id = created_on_c.iter().find(|id| **id != active_after).unwrap();
     assert!(
         h.read(|t| t.world_session().id == active_after)
             && created_on_c.len() == 2
-            && api_c.deleted_sessions.lock().unwrap().contains(stale_id)
+            && api_c.deleted_session(stale_id)
     );
 
-    api_c.fail_next_create.store(true, Ordering::SeqCst);
+    api_c.fail_create();
     h.act_settle(|t, cx| t.world_start_session(cx));
-    assert!(api_c.deleted_sessions.lock().unwrap().contains(&active_after));
+    assert!(api_c.deleted_session(&active_after));
     h.check(|t| {
         t.world.session.is_none() && t.world.session_frame.is_none() && t.world.session_error.is_some()
     });
@@ -150,13 +142,13 @@ fn world_rollout_race_cleanup_model_switch_and_frame_recovery() {
         (t.world.last_reward, t.world.last_latency_ms, t.world.latency_history.len())
     };
     for expected in [(1, Some(0)), (2, Some(0))] {
-        api.fail_next_frame.store(true, Ordering::SeqCst);
+        api.fail_frame();
         h.activate_settle("world-act-1");
         assert_eq!(h.read(displayed), expected);
         assert!(h.read(|t| t.world.session_error.is_some()));
     }
     let before = h.read(stats);
-    api.fail_next_frame.store(true, Ordering::SeqCst);
+    api.fail_frame();
     h.activate_settle("world-retry-frame");
     assert_eq!(h.read(displayed), (2, Some(0)));
     h.activate_settle("world-retry-frame");
@@ -166,7 +158,7 @@ fn world_rollout_race_cleanup_model_switch_and_frame_recovery() {
     );
     h.activate_settle("world-act-1");
     assert_eq!((h.read(displayed), h.read(|t| t.world.session_error.is_none())), ((3, Some(3)), true));
-    api.fail_next_frame.store(true, Ordering::SeqCst);
+    api.fail_frame();
     h.activate_settle("world-reset-session");
     assert_eq!((h.read(displayed), h.read(|t| t.world.session_error.is_some())), ((0, None), true));
     h.activate_settle("world-retry-frame");
@@ -208,7 +200,7 @@ fn world_empty_setup_idle_skeleton_and_reconnect_sanitization() {
     let api = WorldSpyBackend::new(true);
     let mut custom = api.inner.world_models().unwrap();
     (custom.models[0].denoise_steps, custom.models[0].solver) = (3, WorldOdeSolver::Unknown);
-    *api.models_override.lock().unwrap() = Some(custom);
+    api.set_models(Some(custom));
     let mut h = AppHarness::open_api_keys(api, 1280., 800., Mode::Dark);
     h.nav(Route::World);
     h.check(|t| (t.world.denoise_steps, t.world.solver) == (4, WorldOdeSolver::Euler));
@@ -240,8 +232,7 @@ fn world_playground_solver_picker_reaches_unipc2_and_fits_compact_and_wide() {
     assert_eq!(h.read(|t| t.world.solver), WorldOdeSolver::UniPc2);
 
     h.activate_settle("world-start-session");
-    let req = api.created_session_reqs.lock().unwrap().last().cloned().unwrap();
-    assert_eq!(req.solver, Some(WorldOdeSolver::UniPc2));
+    assert_eq!(api.last_session_req().solver, Some(WorldOdeSolver::UniPc2));
     assert_eq!(h.read(|t| t.world_session().solver), WorldOdeSolver::UniPc2);
 
     let down_key = h.read(|t| match &t.world_session().action_space {
