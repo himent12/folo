@@ -189,8 +189,9 @@ class FvfmWriter:
 def read_fvfm_record(bank_dir: Path, slot: int) -> np.ndarray:
     meta = read_json(Path(bank_dir) / "meta.json")
     if meta.get("version") != 1 or meta.get("dtype") != "i8" or meta.get("layout") != "hwc": raise ValueError(f"Unsupported .fvfm metadata in {bank_dir}")
-    count, rec_bytes = int(meta["count"]), int(meta["record_bytes"])
+    count = int(meta["count"])
     if not (0 <= slot < count): raise IndexError(f"Slot {slot} out of range [0, {count})")
+    rec_bytes = int(meta["record_bytes"])
     with (Path(bank_dir) / "features.bin").open("rb") as f:
         f.seek(slot * rec_bytes)
         return decode_fvfm_record(f.read(rec_bytes), int(meta["grid_h"]), int(meta["grid_w"]), int(meta["channels"]))
