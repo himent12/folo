@@ -26,7 +26,7 @@ fn assert_tiles_cover_image(tiles: &[TileRect], img_w: u32, img_h: u32) {
 
 #[test]
 fn landscape_and_portrait_tile_coverage_and_exact_unmapping() {
-    let nms = NmsConfig { conf: 0.45, iou: 0.5, max_det: 40, ..NmsConfig::default() };
+    let nms = nms_conf_iou_max(0.45, 0.5, 40);
     let opts = LetterboxOptions::default();
 
     for (model_hw, img_w, img_h, tile_w, tile_h) in [
@@ -78,7 +78,7 @@ fn landscape_and_portrait_tile_coverage_and_exact_unmapping() {
 #[test]
 fn small_image_fast_path_runs_single_tile_and_matches_detect_image() {
     let model = make_active_tiny_model([32, 32], 202);
-    let nms = NmsConfig { conf: 0.4, iou: 0.5, max_det: 20, ..NmsConfig::default() };
+    let nms = nms_conf_iou_max(0.4, 0.5, 20);
     let cfg = OmniTileConfig::for_model(model.config()).with_full_image(true);
 
     let exact_img = make_test_image(32, 32, 7);
@@ -107,7 +107,7 @@ fn small_image_fast_path_runs_single_tile_and_matches_detect_image() {
 fn batched_vs_unbatched_numerical_parity_and_determinism() {
     let model = make_active_tiny_model([32, 32], 303);
     let img = make_test_image(96, 64, 5);
-    let nms = NmsConfig { conf: 0.45, iou: 0.5, max_det: 30, ..NmsConfig::default() };
+    let nms = nms_conf_iou_max(0.45, 0.5, 30);
 
     let cfg_b1 = OmniTileConfig::new(32, 32).with_overlap(0.25, 0.25).with_batch_tiles(1);
     let out_b1 = detect_image_tiled(&model, &img, &nms, 0.5, &cfg_b1).unwrap();
@@ -132,7 +132,7 @@ fn latent_omni_model_tiled_end_to_end_and_batch_parity() {
     let latent = LatentOmniModel::new(omni, vae).unwrap();
     latent.eval();
 
-    let nms = NmsConfig { conf: 0.45, iou: 0.5, max_det: 20, ..NmsConfig::default() };
+    let nms = nms_conf_iou_max(0.45, 0.5, 20);
     let img = make_test_image(224, 160, 9);
     let cfg_b1 =
         OmniTileConfig::for_model(latent.omni().config()).with_overlap(0.25, 0.25).with_batch_tiles(1);
@@ -199,7 +199,7 @@ fn cross_tile_merging_ios_vs_iou_and_full_frame_preservation() {
 
     let model = make_active_tiny_model([32, 32], 505);
     let img = make_test_image(96, 64, 13);
-    let nms = NmsConfig { conf: 0.45, iou: 0.5, max_det: 30, ..NmsConfig::default() };
+    let nms = nms_conf_iou_max(0.45, 0.5, 30);
     let with_full = OmniTileConfig::new(32, 32)
         .with_full_image(true)
         .with_merge_metric(TileMergeMetric::Ios)
@@ -266,7 +266,7 @@ fn validation_rejects_invalid_configs_alpha_nms_and_images() {
         assert!(unmap_tile_detections(&sample_det, &bad_lb, None, [32, 32]).is_err());
     }
 
-    let strip_nms = NmsConfig { conf: 0.45, iou: 0.5, max_det: 20, ..Default::default() };
+    let strip_nms = nms_conf_iou_max(0.45, 0.5, 20);
     let strip_cfg = OmniTileConfig::new(32, 32).with_overlap(0.25, 0.25);
     for (w, h, lbl) in [(24u32, 96u32, "strip-tall"), (96u32, 24u32, "strip-wide")] {
         let out = model.detect_image_tiled(&make_test_image(w, h, 15), &strip_nms, 0.5, &strip_cfg).unwrap();
@@ -281,7 +281,7 @@ fn gpu_batched_vs_unbatched_parity() {
     let Some(dev) = gpu() else { return };
     let mut model = clone_eval_on(&make_active_tiny_model([32, 32], 707), dev, DType::F32);
     let img = make_test_image(96, 64, 4);
-    let nms = NmsConfig { conf: 0.45, iou: 0.5, max_det: 20, ..Default::default() };
+    let nms = nms_conf_iou_max(0.45, 0.5, 20);
     let cfg_b1 = OmniTileConfig::new(32, 32).with_overlap(0.25, 0.25).with_batch_tiles(1);
     let cfg_b4 = cfg_b1.clone().with_batch_tiles(4);
 

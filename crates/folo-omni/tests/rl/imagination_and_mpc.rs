@@ -2,7 +2,7 @@
 //! and `GeoSpatial + SimNorm + 65-bin Q-Critic`, discrete & continuous, F16 world model + F32
 //! critic, AMP smoke tests, and 65-bin vs 255-bin critic convergence speed).
 
-use folo_data::world::{Environment, StepInfo, StepOut};
+use folo_data::world::Environment;
 use folo_nn::optim::{AdamW, GradAccumulator, Optimizer, StandardGroups};
 use folo_world::{PlannerConfig, PlannerKind, SymlogTwoHot, WorldValueHead, WorldValueHeadConfig};
 
@@ -240,13 +240,7 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
     // Chunked BeamSearch policy prior tie-breaking steers to preferred Action 2.
     let z_m = new_model(tiny_disc_cfg([32, 32], 2, 1, 3).with_reward_done(false), 12);
     z_m.eval();
-    let z_ac = new_ac(
-        OmniActorCriticConfig::for_model(z_m.config())
-            .with_hidden_dim(16)
-            .with_num_layers(1)
-            .with_num_critics(2),
-        13,
-    );
+    let z_ac = new_ac(small_mode_ac_cfg(z_m.config(), OmniRlFeatureMode::LegacyPool, 16, 2), 13);
     with_named_params(&z_ac.actor, |n, p| {
         if n == "out.bias" {
             p.copy_from(&Tensor::from_vec(vec![-4.0f32, -4.0, 4.0], [3]).unwrap()).unwrap();
@@ -286,13 +280,7 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
     zero_params(&wm, |n| {
         n.contains("reward_done_head.reward_out.") || n.contains("reward_done_head.done_out.")
     });
-    let ac_a = new_ac(
-        OmniActorCriticConfig::sota_for_model(&mcfg_a)
-            .with_hidden_dim(32)
-            .with_num_layers(1)
-            .with_num_critics(2),
-        2302,
-    );
+    let ac_a = new_ac(sota_ac_32(&wm, 1), 2302);
     with_named_params(&ac_a.actor, |n, p| {
         if n == "out.weight" {
             p.copy_from(&Tensor::zeros(p.dims())).unwrap();
@@ -302,34 +290,7 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
             p.copy_from(&Tensor::from_vec(b, p.dims()).unwrap()).unwrap();
         }
     });
-    struct RecEnv {
-        inner: Box<dyn Environment>,
-        taken: Vec<Action>,
-    }
-    macro_rules! fwd_env {
-        ($(fn $m:ident(&self) -> $r:ty;)*) => { $(fn $m(&self) -> $r { self.inner.$m() })* };
-    }
-    impl Environment for RecEnv {
-        fwd_env! {
-            fn name(&self) -> &'static str;
-            fn action_space(&self) -> ActionSpace;
-            fn resolution(&self) -> [u32; 2];
-            fn fps(&self) -> f32;
-            fn render(&self) -> Image;
-            fn state_info(&self) -> StepInfo;
-        }
-        fn reset(&mut self, seed: u64) -> StepOut {
-            self.inner.reset(seed)
-        }
-        fn step(&mut self, a: &Action) -> StepOut {
-            self.taken.push(a.clone());
-            self.inner.step(a)
-        }
-        fn clone_box(&self) -> Box<dyn Environment> {
-            Box::new(RecEnv { inner: self.inner.clone_box(), taken: self.taken.clone() })
-        }
-    }
-    let mut rec = RecEnv { inner: super::arena_env(32, 4), taken: Vec::new() };
+    let mut rec = RecordingEnv::new(super::arena_env(32, 4));
     let seed_ep = super::make_ep(2, 0.1, vec![0], Some(vec![0.0]));
     let mut tr_g =
         OmniRlTrainer::from_episodes(wm, ac_a, rec.action_space(), rl_sota_cfg(1, 4, 1, 2303), vec![seed_ep])
@@ -342,8 +303,8 @@ fn policy_guided_mpc_legacy_geospatial_q_critic_f16_and_dyna_guidance() {
     let crep = tr_g.collect_env_episodes(&mut rec, 1, 4, true, Some(&pcfg_g)).unwrap();
     assert!(
         crep.episodes_collected == 1
-            && !rec.taken.is_empty()
-            && rec.taken.iter().all(|a| *a == Action::Discrete(5))
+            && !rec.actions.is_empty()
+            && rec.actions.iter().all(|a| *a == Action::Discrete(5))
     );
     let (wm2, ac2) = tr_g.into_parts();
     let r0 = rec.reset(123);

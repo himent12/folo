@@ -18,7 +18,7 @@ const TANH_F32_SAT_U: f64 = 9.010_913_347_279_288;
 pub(in crate::rl) use crate::engine::to_cpu_f32_vec;
 
 #[inline]
-pub(in crate::rl) fn move_to(t: Tensor, dev: Device) -> Result<Tensor> {
+pub(crate) fn move_to(t: Tensor, dev: Device) -> Result<Tensor> {
     Ok(if t.device() == dev { t } else { t.to_device(dev)? })
 }
 

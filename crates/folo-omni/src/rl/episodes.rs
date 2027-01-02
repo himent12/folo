@@ -25,6 +25,16 @@ fn upload_f32(buf: Vec<f32>, shape: impl Into<Shape>, dtype: DType, dev: Device)
     crate::engine::cast_dtype_device(Tensor::from_vec(buf, shape)?, dtype, dev)
 }
 
+#[inline]
+fn pack_rgb(rgb: &[u8], plane: usize, dst: &mut [f32], to_neg_one: bool) {
+    let lut = if to_neg_one {
+        &crate::engine::helpers::U8_TO_NEG_ONE_LUT
+    } else {
+        &crate::engine::helpers::U8_TO_ZERO_ONE_LUT
+    };
+    crate::engine::helpers::pack_rgb_lut(rgb, plane, dst, lut);
+}
+
 /// One pre-encoded episode in model operating space (`[-1, 1]` pixels or VAE latents).
 #[derive(Debug, Clone)]
 pub struct OmniRlEpisode {
@@ -238,11 +248,7 @@ pub(crate) fn map_encoded_episodes<M: OmniModel, T>(
                     owned_resized = resize_frame(&ds.get_frame(ep, fi)?, image_size, ResizeMode::default());
                     &owned_resized.data
                 };
-                if to_neg_one {
-                    pack_rgb_neg_one(rgb, image_size[0] as usize, image_size[1] as usize, dst);
-                } else {
-                    pack_rgb_01(rgb, image_size[0] as usize, image_size[1] as usize, dst);
-                }
+                pack_rgb(rgb, (image_size[0] as usize) * (image_size[1] as usize), dst, to_neg_one);
                 Ok(())
             };
             let encoded = if is_pixel_id {
@@ -307,10 +313,10 @@ pub(crate) fn encode_single_image(
     let (w, h) = (target_size[0] as usize, target_size[1] as usize);
     let mut rgb_buf = vec![0.0f32; w * h * 3];
     if codec.is_pixel_identity() && codec.latent_channels() == 3 && codec.spatial_downsample() == 1 {
-        pack_rgb_neg_one(&src.data, w, h, &mut rgb_buf);
+        pack_rgb(&src.data, w * h, &mut rgb_buf, true);
         return Ok(rgb_buf);
     }
-    pack_rgb_01(&src.data, w, h, &mut rgb_buf);
+    pack_rgb(&src.data, w * h, &mut rgb_buf, false);
     encode_rgb_chunk(codec, rgb_buf, 1, h, w, device)
 }
 
@@ -337,19 +343,18 @@ pub(crate) fn encode_single_frame_tensor(
         img.data.len()
     );
     let [c_z, op_h, op_w] = op_shape;
+    let mut buf = vec![0.0f32; w * h * 3];
     if codec.is_pixel_identity() && c_z == 3 && op_w == w && op_h == h {
-        let mut neg1 = vec![0.0f32; w * h * 3];
-        pack_rgb_neg_one(&img.data, w, h, &mut neg1);
+        pack_rgb(&img.data, w * h, &mut buf, true);
         let dev_t = crate::engine::cast_dtype_device(
-            Tensor::from_slice(&neg1, [1, c_z, op_h, op_w])?,
+            Tensor::from_slice(&buf, [1, c_z, op_h, op_w])?,
             weight_dtype,
             device,
         )?;
-        return Ok((neg1, dev_t));
+        return Ok((buf, dev_t));
     }
-    let mut rgb_buf = vec![0.0f32; w * h * 3];
-    pack_rgb_01(&img.data, w, h, &mut rgb_buf);
-    let inp = move_to(Tensor::from_vec(rgb_buf, [1, 3, h, w])?, device)?;
+    pack_rgb(&img.data, w * h, &mut buf, false);
+    let inp = move_to(Tensor::from_vec(buf, [1, 3, h, w])?, device)?;
     let z = with_autocast(false, || codec.encode(&inp))?;
     ensure_omni!(
         z.dims() == [1, c_z, op_h, op_w],
@@ -359,6 +364,31 @@ pub(crate) fn encode_single_frame_tensor(
     let host = download_f32_vec(&z)?;
     let dev_t = crate::engine::cast_dtype_device(z, weight_dtype, device)?;
     Ok((host, dev_t))
+}
+
+pub(super) type BatchDetections = Vec<Vec<folo_vision::nms::Detection>>;
+
+pub(super) fn perceive_rl_batch(
+    omni: &FoloOmniModel,
+    frames: &Tensor,
+    feature_mode: OmniRlFeatureMode,
+    det_spec: Option<([usize; 2], &folo_vision::nms::NmsConfig, f32)>,
+) -> Result<(crate::model::OmniNeckFeatures, Tensor, Option<BatchDetections>)> {
+    let inputs = omni.encoder.forward_neck_inputs_opt(frames, false)?;
+    let (neck, _) = omni.neck.forward_into_inputs_opt(inputs, det_spec.is_some())?;
+    let mut cls_maps = None;
+    let dets = if let Some((pixel_hw, nms, iou_alpha)) = det_spec {
+        let (head, maps) = omni.detect_head.forward_with_cls_maps_mode(&neck, pixel_hw, true)?;
+        // Policies always consume the one-to-many class maps, even when scoring O2O boxes.
+        if omni.detect_head.head_mode() == HeadMode::O2m {
+            cls_maps = Some(maps);
+        }
+        Some(head.detections(nms, iou_alpha)?)
+    } else {
+        None
+    };
+    let s3 = policy_class_map(omni, &neck, cls_maps.as_ref(), feature_mode)?;
+    Ok((neck, s3, dets))
 }
 
 /// Cache one pass over the real frames. Perception is frame-local (GroupNorm), so each
@@ -402,30 +432,22 @@ pub(crate) fn build_cached_episode(
                 omni.weight_dtype(),
                 device,
             )?;
-            let inputs = omni.encoder.forward_neck_inputs_opt(&frames, false)?;
-            let (neck, _) = omni.neck.forward_into_inputs_opt(inputs, score && scorer.needs_detections())?;
-            let mut cls_maps = None;
+            let (neck, s3, detections) = perceive_rl_batch(
+                omni,
+                &frames,
+                feature_mode,
+                (score && scorer.needs_detections()).then_some((pixel_hw, &cfg.nms, cfg.iou_alpha)),
+            )?;
             if let Some(scored) = &mut rewards {
                 // A logged transition t is scored on its successor frame t + 1.
                 let skip = usize::from(start == 0);
                 let range = start.saturating_sub(1)..end - 1;
                 let zeros = [0.0; 32];
                 let raw = episode.rewards.as_ref().map_or(&zeros[..range.len()], |r| &r[range]);
-                let detections = if scorer.needs_detections() {
-                    let (head, maps) = omni.detect_head.forward_with_cls_maps_mode(&neck, pixel_hw, true)?;
-                    // Policies always consume the one-to-many class maps, even when scoring O2O boxes.
-                    if omni.detect_head.head_mode() == HeadMode::O2m {
-                        cls_maps = Some(maps);
-                    }
-                    Some(head.detections(&cfg.nms, cfg.iou_alpha)?)
-                } else {
-                    None
-                };
                 let dets = detections.as_deref().map(|rows| &rows[skip..]);
                 let values = scorer.score_batch(dets, pixel_hw, raw)?;
                 scored.extend(checked_scores_to_f32(&values)?);
             }
-            let s3 = policy_class_map(omni, &neck, cls_maps.as_ref(), feature_mode)?;
             let row = if is_relations {
                 object_relations(&s3, neck.n3.dtype())?
             } else {
@@ -811,32 +833,6 @@ fn encode_rgb_chunk(
     let inp = if codec.is_pixel_identity() { cpu_rgb } else { move_to(cpu_rgb, device)? };
     let z = with_autocast(false, || codec.encode(&inp))?;
     download_f32_vec(&z)
-}
-
-#[inline]
-fn pack_rgb_01(rgb: &[u8], w: usize, h: usize, dst: &mut [f32]) {
-    let lut = &crate::engine::helpers::U8_TO_ZERO_ONE_LUT;
-    let plane = w * h;
-    let (r, rest) = dst.split_at_mut(plane);
-    let (g, b) = rest.split_at_mut(plane);
-    for (idx, px) in rgb.as_chunks::<3>().0.iter().enumerate() {
-        r[idx] = lut[px[0] as usize];
-        g[idx] = lut[px[1] as usize];
-        b[idx] = lut[px[2] as usize];
-    }
-}
-
-#[inline]
-fn pack_rgb_neg_one(rgb: &[u8], w: usize, h: usize, dst: &mut [f32]) {
-    let lut = &crate::engine::helpers::U8_TO_NEG_ONE_LUT;
-    let plane = w * h;
-    let (r, rest) = dst.split_at_mut(plane);
-    let (g, b) = rest.split_at_mut(plane);
-    for (idx, px) in rgb.as_chunks::<3>().0.iter().enumerate() {
-        r[idx] = lut[px[0] as usize];
-        g[idx] = lut[px[1] as usize];
-        b[idx] = lut[px[2] as usize];
-    }
 }
 
 #[cfg(test)]

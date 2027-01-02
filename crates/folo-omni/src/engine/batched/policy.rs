@@ -106,11 +106,10 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
             u64::from(grounding),
         ];
         // Plain pooling reads no coordinate grids.
-        let geometry = if mode == OmniRlFeatureMode::LegacyPool {
-            Vec::new()
-        } else {
-            geospatial_static_externals(h / 8, w / 8, omni.config().num_classes, self.device, mode)?
-        };
+        let geometry = (mode != OmniRlFeatureMode::LegacyPool)
+            .then(|| geospatial_static_externals(h / 8, w / 8, omni.config().num_classes, self.device, mode))
+            .transpose()?
+            .unwrap_or_default();
         let list_ext = |f: &mut dyn FnMut(&Tensor)| self.externals.iter().chain(&geometry).for_each(f);
         let outs = self.perception_plans.run_many::<OmniError>(&key, &inputs, &list_ext, |ins| {
             let ctx = omni.extract_perception_context_with_prev_n3(ins[0], prev_idx.map(|i| ins[i]))?;
@@ -160,12 +159,10 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
             u64::from(prev_idx.is_some()),
             u64::from(memory_idx.is_some()),
         ];
-        // Plain pooling reads no coordinate grids.
-        let geometry = if mode == OmniRlFeatureMode::LegacyPool {
-            Vec::new()
-        } else {
-            geospatial_static_externals(h3, w3, omni.config().num_classes, self.device, mode)?
-        };
+        let geometry = (mode != OmniRlFeatureMode::LegacyPool)
+            .then(|| geospatial_static_externals(h3, w3, omni.config().num_classes, self.device, mode))
+            .transpose()?
+            .unwrap_or_default();
         let list_ext = |f: &mut dyn FnMut(&Tensor)| self.externals.iter().chain(&geometry).for_each(f);
         let mut outs = self.perception_plans.run_many::<OmniError>(&key, &inputs, &list_ext, |ins| {
             // Tensors that are not inputs are checked but never read.
@@ -209,6 +206,33 @@ mod tests {
         OmniRlFeatureMode, extract_rl_features_from_batched_state_mode, extract_rl_features_from_future_mode,
     };
 
+    const MODES: [OmniRlFeatureMode; 3] =
+        [OmniRlFeatureMode::LegacyPool, OmniRlFeatureMode::GeoSpatial, OmniRlFeatureMode::ObjectRelations];
+
+    fn make_gpu_engine(
+        dev: folo_core::Device,
+        dtype: DType,
+        memory: usize,
+        context_len: usize,
+        batch: usize,
+        seed: u64,
+    ) -> BatchedOmniRolloutEngine<FoloOmniModel> {
+        let mut rng = Rng::seed(seed);
+        let mut cfg =
+            tiny_disc_cfg(3).with_memory_channels(memory).with_reward_done(true).with_object_prior(true);
+        cfg.context_len = context_len;
+        let mut model = FoloOmniModel::new(cfg, &mut rng).unwrap();
+        perturb_zero_inits(&model, 0.15, false, &mut rng);
+        model.to_dtype(dtype).unwrap();
+        model.to_device(dev).unwrap();
+        model.eval();
+        BatchedOmniRolloutEngine::new(model, SampleConfig::new(OdeSolver::Euler, 1), batch, 13).unwrap()
+    }
+
+    fn gpu_dtypes(ctx: &folo_gpu::GpuContext) -> impl Iterator<Item = DType> {
+        [DType::F32].into_iter().chain(ctx.caps().shader_f16.then_some(DType::F16))
+    }
+
     /// The CPU form is covered next to the dynamics step.
     #[test]
     fn gpu_shared_perception_matches_separate_policy_and_dynamics() {
@@ -216,32 +240,14 @@ mod tests {
         let _ng = no_grad();
         let sample = SampleConfig::new(OdeSolver::Euler, 1);
         let actions = [0, 3, 1].map(Action::Discrete);
-        for dtype in [DType::F32, DType::F16] {
-            if dtype == DType::F16 && !ctx.caps().shader_f16 {
-                continue;
-            }
+        for dtype in gpu_dtypes(&ctx) {
             for (memory, context_len) in [(8, 2), (0, 1)] {
-                let mut rng = Rng::seed(47);
-                let mut cfg = tiny_disc_cfg(3)
-                    .with_memory_channels(memory)
-                    .with_reward_done(true)
-                    .with_object_prior(true);
-                cfg.context_len = context_len;
-                let mut model = FoloOmniModel::new(cfg, &mut rng).unwrap();
-                perturb_zero_inits(&model, 0.15, false, &mut rng);
-                model.to_dtype(dtype).unwrap();
-                model.to_device(dev).unwrap();
-                model.eval();
-                let mut eng = BatchedOmniRolloutEngine::new(model, sample, 3, 13).unwrap();
+                let mut eng = make_gpu_engine(dev, dtype, memory, context_len, 3, 47);
                 eng.reset_broadcast(&vec![make_img(1); context_len], &[], None).unwrap();
                 assert!(eng.prepare_imagination(OmniRlFeatureMode::GeoSpatial).unwrap().is_none());
                 eng.step_batch_latents(&actions).unwrap();
                 let start = eng.state().clone();
-                for mode in [
-                    OmniRlFeatureMode::LegacyPool,
-                    OmniRlFeatureMode::GeoSpatial,
-                    OmniRlFeatureMode::ObjectRelations,
-                ] {
+                for mode in MODES {
                     eng.restore_state(&start).unwrap();
                     let (omni, state) = (eng.omni_model(), eng.state());
                     let want_features =
@@ -273,19 +279,9 @@ mod tests {
         let _ng = no_grad();
         let sample = SampleConfig::new(OdeSolver::Euler, 1);
         let actions = [2, 0].map(Action::Discrete);
-        for dtype in [DType::F32, DType::F16] {
-            if dtype == DType::F16 && !ctx.caps().shader_f16 {
-                continue;
-            }
+        for dtype in gpu_dtypes(&ctx) {
             for memory_channels in [8, 0] {
-                let mut rng = Rng::seed(48);
-                let cfg = tiny_disc_cfg(3).with_memory_channels(memory_channels).with_reward_done(true);
-                let mut model = FoloOmniModel::new(cfg, &mut rng).unwrap();
-                perturb_zero_inits(&model, 0.15, false, &mut rng);
-                model.to_dtype(dtype).unwrap();
-                model.to_device(dev).unwrap();
-                model.eval();
-                let mut eng = BatchedOmniRolloutEngine::new(model, sample, 2, 13).unwrap();
+                let mut eng = make_gpu_engine(dev, dtype, memory_channels, 2, 2, 48);
                 eng.reset_broadcast(&[make_img(1), make_img(3)], &[], None).unwrap();
                 let mut prev = None;
                 // Each mode runs unplanned, recorded, then replayed on different frames.
@@ -293,11 +289,7 @@ mod tests {
                     let out = eng.step_imagination(&actions, &sample, true, None).unwrap();
                     let future = out.future_pyramid.unwrap();
                     let before = eng.perception_plan_replays();
-                    for mode in [
-                        OmniRlFeatureMode::LegacyPool,
-                        OmniRlFeatureMode::GeoSpatial,
-                        OmniRlFeatureMode::ObjectRelations,
-                    ] {
+                    for mode in MODES {
                         let memory = eng.state().memory.as_ref();
                         let want = extract_rl_features_from_future_mode(
                             eng.omni_model(),

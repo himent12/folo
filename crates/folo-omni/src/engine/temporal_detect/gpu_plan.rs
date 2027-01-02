@@ -21,12 +21,12 @@ use folo_data::Image;
 use folo_world::SampleConfig;
 
 use crate::error::{OmniError, Result, ensure_omni};
+use crate::model::PreparedObjectPrior;
 use crate::model::dynamics::DynamicsInput;
 use crate::model::fast_infer::{
     GpuDetectSpec, candidate_tail_slice, checked_candidate_count, decode_cands_with_tail,
     host_tensor_to_f32_vec, rgb8_u8_to_neg_one_gpu, slice_candidate_prefix,
 };
-use crate::model::{FuturePyramid, PreparedObjectPrior};
 use crate::uncertainty::surprise::{prepare_planned_reliability, resolve_planned_telemetry};
 
 use super::super::helpers::{
@@ -35,8 +35,9 @@ use super::super::helpers::{
 };
 use super::super::sampler::sample_next_frame_omni_prepared_opts;
 use super::super::{
-    OmniModel, cast_dtype, decode_symlog_reward, pack_flags, push_opt_input, resolve_slot_mask,
-    take_future_pyramid, take_slot, upload_or_encode_frame_gpu, validate_memory_out,
+    OmniModel, cast_dtype, decode_symlog_reward, pack_flags, push_future_pyramid_inputs, push_opt_input,
+    push_slot, read_future_pyramid_inputs, resolve_slot_mask, take_future_pyramid, take_slot,
+    upload_or_encode_frame_gpu, validate_memory_out,
 };
 use super::anticipate::sample_prior_z0;
 use super::{
@@ -49,14 +50,6 @@ fn make_t0_tau(context_noise_level: f32, dtype: DType, device: Device) -> Result
     let tau_v = if context_noise_level == 0.0 { 0.0 } else { context_noise_level };
     let tau = Tensor::full_with([1], tau_v as f64, dtype, device)?;
     Ok((t0, tau))
-}
-
-#[inline]
-fn push_slot(out: &mut Vec<Tensor>, mask: &mut u16, bit: u16, val: Option<Tensor>) {
-    if let Some(t) = val {
-        out.push(t);
-        *mask |= bit;
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -375,13 +368,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
             let mut d_inputs: Vec<&Tensor> = Vec::with_capacity(8);
             d_inputs.extend([&frame_input, &prev_state.context]);
             let rgb_idx = push_opt_input(&mut d_inputs, perception_rgb.as_ref());
-            let active_prior_idxs = active_prior_ref.map(|pp| {
-                (
-                    push_opt_input(&mut d_inputs, Some(&pp.f3)).expect("f3"),
-                    push_opt_input(&mut d_inputs, Some(&pp.f4)).expect("f4"),
-                    push_opt_input(&mut d_inputs, Some(&pp.f5)).expect("f5"),
-                )
-            });
+            let active_prior_idxs = push_future_pyramid_inputs(&mut d_inputs, active_prior_ref);
             let prev_n3_idx = push_opt_input(&mut d_inputs, resolved_prev_n3.as_ref());
             let rel_params_idx = push_opt_input(&mut d_inputs, rel_params.as_ref());
 
@@ -428,11 +415,7 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                     let prev_ctx = ins[1];
                     let perception = rgb_idx.map_or(&frame_latent, |i| ins[i]);
                     let (neck_raw, scene_vec) = encode_neck_and_scene(omni, perception)?;
-                    let prior_fp = active_prior_idxs.map(|(i3, i4, i5)| FuturePyramid {
-                        f3: ins[i3].clone(),
-                        f4: ins[i4].clone(),
-                        f5: ins[i5].clone(),
-                    });
+                    let prior_fp = read_future_pyramid_inputs(ins, active_prior_idxs);
                     let (neck_for_det, telemetry_t) = fuse_neck_in_plan(
                         want_fusion.then_some(omni.predictive_gate.as_ref()).flatten(),
                         &neck_raw,
@@ -708,38 +691,25 @@ impl<M: OmniModel> TemporalDetectEngine<M> {
                 .map(|((ac, &(_, cap, rw)), n)| candidate_tail_slice(ac, n, cap, rw))
                 .transpose()?
                 .flatten();
-            let (det_tail_h, ant_tail_h) = if det_tail_t.is_some() || ant_tail_t.is_some() {
-                let tail_dl: Vec<&Tensor> =
-                    [det_tail_t.as_ref(), ant_tail_t.as_ref()].into_iter().flatten().collect();
-                let mut th = folo_gpu::download_many(&gpu_ctx, &tail_dl)?.into_iter();
-                (
-                    det_tail_t.as_ref().map(|_| th.next().expect("det tail").to_vec::<u32>()).transpose()?,
-                    ant_tail_t.as_ref().map(|_| th.next().expect("ant tail").to_vec::<u32>()).transpose()?,
-                )
-            } else {
-                (None, None)
-            };
+            let tail_dl: Vec<&Tensor> =
+                [det_tail_t.as_ref(), ant_tail_t.as_ref()].into_iter().flatten().collect();
+            let mut th =
+                if tail_dl.is_empty() { Vec::new() } else { folo_gpu::download_many(&gpu_ctx, &tail_dl)? }
+                    .into_iter();
+            let det_tail_h =
+                det_tail_t.as_ref().map(|_| th.next().expect("det tail").to_vec::<u32>()).transpose()?;
+            let ant_tail_h =
+                ant_tail_t.as_ref().map(|_| th.next().expect("ant tail").to_vec::<u32>()).transpose()?;
 
             let dfl_margin = omni.detect_head.dfl_margin;
-            let detections = decode_cands_with_tail(
-                &det_h,
-                det_tail_h.as_deref(),
-                det_n,
-                det_cap,
-                det.head_mode,
-                &self.nms,
-                dfl_margin,
-            );
+            let dec = |h: &[u32], tail: Option<&[u32]>, n, cap, mode| {
+                decode_cands_with_tail(h, tail, n, cap, mode, &self.nms, dfl_margin)
+            };
+            let detections = dec(&det_h, det_tail_h.as_deref(), det_n, det_cap, det.head_mode);
             let anticipated_detections = match (&ant_h, ant_n, &ant_prep) {
-                (Some(h), Some(n), Some((_, cap, _))) => decode_cands_with_tail(
-                    h,
-                    ant_tail_h.as_deref(),
-                    n,
-                    *cap,
-                    ant.head_mode,
-                    &self.nms,
-                    dfl_margin,
-                ),
+                (Some(h), Some(n), Some((_, cap, _))) => {
+                    dec(h, ant_tail_h.as_deref(), n, *cap, ant.head_mode)
+                }
                 _ => Vec::new(),
             };
             let (reward, done_prob) = match rd_h {

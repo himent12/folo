@@ -83,6 +83,14 @@ pub fn assert_bits_eq(a: &Tensor, b: &Tensor, label: &str) {
 }
 
 #[track_caller]
+pub fn assert_opt_bits_eq(a: Option<&Tensor>, b: Option<&Tensor>, label: &str) {
+    assert_eq!(a.is_some(), b.is_some(), "{label}: presence mismatch");
+    if let (Some(ta), Some(tb)) = (a, b) {
+        assert_bits_eq(ta, tb, label);
+    }
+}
+
+#[track_caller]
 pub fn assert_pairs_close(pairs: &[(&Tensor, &Tensor, &str)], atol: f32, rtol: f32) {
     pairs.iter().for_each(|&(g, w, l)| assert_close(g, w, atol, rtol, l));
 }
@@ -399,14 +407,21 @@ pub fn assert_json_omits_and_roundtrips<T: Serialize + DeserializeOwned + Partia
     json
 }
 
-/// Central finite-difference check on sampled elements of each tensor in `params`.
+/// Central finite-difference check on elements chosen by `select` for each tensor in `params`.
 #[track_caller]
-pub fn check_param_grads(params: &[Tensor], loss_fn: impl Fn() -> Tensor, eps: f32, atol: f32, rtol: f32) {
+pub fn check_param_grads_with(
+    params: &[Tensor],
+    loss_fn: impl Fn() -> Tensor,
+    eps: f32,
+    atol: f32,
+    rtol: f32,
+    select: impl Fn(&[f32]) -> Vec<usize>,
+) {
     let grads = loss_fn().backward().unwrap();
     for (p_idx, p) in params.iter().enumerate() {
         let g = grads.get(p).expect("param grad").to_vec::<f32>().unwrap();
         let orig = p.to_vec::<f32>().unwrap();
-        for elem in (0..orig.len()).step_by((orig.len() / 4).max(1)) {
+        for elem in select(&g) {
             let eval = |delta: f32| {
                 let mut v = orig.clone();
                 v[elem] += delta;
@@ -426,4 +441,12 @@ pub fn check_param_grads(params: &[Tensor], loss_fn: impl Fn() -> Tensor, eps: f
             );
         }
     }
+}
+
+/// Central finite-difference check on sampled elements of each tensor in `params`.
+#[track_caller]
+pub fn check_param_grads(params: &[Tensor], loss_fn: impl Fn() -> Tensor, eps: f32, atol: f32, rtol: f32) {
+    check_param_grads_with(params, loss_fn, eps, atol, rtol, |g| {
+        (0..g.len()).step_by((g.len() / 4).max(1)).collect()
+    });
 }

@@ -668,7 +668,7 @@ pub(crate) fn vision_batch_to_neg_one_tensor(batch: &Batch, device: Device) -> R
     if !use_u8 {
         let scaled: Vec<f32> = batch.images.iter().map(|&v| v * 2.0 - 1.0).collect();
         let t = Tensor::from_vec(scaled, batch.shape)?;
-        return Ok(if device.is_cpu() { t } else { t.to_device(device)? });
+        return crate::rl::dist::move_to(t, device);
     }
     if device.is_cpu() {
         let scaled: Vec<f32> = batch.images_u8.iter().map(|&v| U8_TO_NEG_ONE_LUT[v as usize]).collect();
@@ -712,8 +712,7 @@ pub(super) fn encode_vision_batch_chunked(
                 })?
             }
         } else {
-            let t = Tensor::from_slice(&batch.images[range], [len, c, h, w])?;
-            if device.is_cpu() { t } else { t.to_device(device)? }
+            crate::rl::dist::move_to(Tensor::from_slice(&batch.images[range], [len, c, h, w])?, device)?
         };
         chunks.push(vae.encode(&sub)?);
         start += len;

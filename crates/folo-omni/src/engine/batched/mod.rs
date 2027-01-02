@@ -377,10 +377,7 @@ impl<M: OmniModel> BatchedOmniRolloutEngine<M> {
             })
             .collect::<Result<_>>()?;
         let _ng = no_grad();
-        let mut idx_tensor = Tensor::from_vec(ids, [b])?;
-        if !self.device.is_cpu() {
-            idx_tensor = idx_tensor.to_device(self.device)?;
-        }
+        let idx_tensor = crate::rl::dist::move_to(Tensor::from_vec(ids, [b])?, self.device)?;
         let gather = |t: &Tensor| ensure_tight_dense(&t.index_select(0, &idx_tensor)?);
         let next_context = gather(&self.state.context)?;
         let next_action_history = gather(&self.state.action_history)?;

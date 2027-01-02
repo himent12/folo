@@ -16,9 +16,7 @@ mod sota_trainer_and_convergence;
 pub use common::prelude::*;
 pub use common::*;
 
-use folo_data::world::{
-    EnvConfig, Environment, LoadedWorldDataset, WorldSynthConfig, create_env, open_world, write_world_synth,
-};
+use folo_data::world::{Environment, LoadedWorldDataset, WorldSynthConfig, open_world, write_world_synth};
 use folo_world::symlog_f32;
 
 pub fn make_tiny_model(action: WorldActionConfig, ctx_len: usize, mem_ch: usize, seed: u64) -> FoloOmniModel {
@@ -116,8 +114,7 @@ pub fn wire_reward_favors_action_2(model: &FoloOmniModel) {
 }
 
 fn arena_env(side: u32, max_steps: u32) -> Box<dyn Environment> {
-    create_env("arena", EnvConfig { resolution: [side, side], fps: 15.0, max_steps, continuous: Some(false) })
-        .unwrap()
+    make_env("arena", side, max_steps, false)
 }
 
 fn drive_config(ds: &dyn WorldDataset) -> OmniModelConfig {

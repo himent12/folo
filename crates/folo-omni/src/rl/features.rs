@@ -534,19 +534,11 @@ fn extract_from_context_and_mem(
     } else {
         let pyr = omni.encoder.forward_neck_inputs_opt(&c_last, false)?;
         let (neck_last, _) = omni.neck.forward_into_inputs_opt(pyr, false)?;
-        let delta_n3 = match eff_prev_n3 {
-            Some(n3_prev) => {
-                let n3_prev_c = match_dtype(n3_prev, neck_last.n3.dtype())?;
-                ensure_omni!(
-                    n3_prev_c.dims() == neck_last.n3.dims(),
-                    "FoloOmniModel::extract_perception_context_with_prev_n3: prev_n3 shape {:?} != n3 shape {:?}",
-                    n3_prev_c.dims(),
-                    neck_last.n3.dims()
-                );
-                neck_last.n3.sub(&n3_prev_c)?
-            }
-            None => Tensor::zeros_with(neck_last.n3.dims(), neck_last.n3.dtype(), neck_last.n3.device())?,
-        };
+        let delta_n3 = crate::model::delta_n3_from_prev(
+            &neck_last.n3,
+            eff_prev_n3,
+            "FoloOmniModel::extract_perception_context_with_prev_n3",
+        )?;
         (neck_last, delta_n3)
     };
 
@@ -737,18 +729,7 @@ pub fn extract_rl_features_from_future_mode(
     } else {
         omni.detect_head.forward_p3_cls_map(&f3)?.sigmoid()?
     };
-    let delta_n3 = if omni.config().context_len >= 2
-        && let Some(p) = prev_n3
-    {
-        let p_cast = match_dtype(p, f3.dtype())?;
-        ensure_omni!(
-            p_cast.dims() == [b, cn3, h3, w3],
-            "{CALLER}: prev_n3 shape {:?} != f3 shape [{b}, {cn3}, {h3}, {w3}]",
-            p_cast.dims()
-        );
-        f3.sub(&p_cast)?
-    } else {
-        Tensor::zeros_with([b, cn3, h3, w3], f3.dtype(), f3.device())?
-    };
+    let delta_n3 =
+        crate::model::delta_n3_from_prev(&f3, prev_n3.filter(|_| omni.config().context_len >= 2), CALLER)?;
     pool_rl_features(&f3, &s3, &delta_n3, &f5, memory, mode)
 }

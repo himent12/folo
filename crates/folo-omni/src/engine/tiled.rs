@@ -67,15 +67,13 @@ impl OmniTileConfig {
 
     /// Set tile crop dimensions (`width x height` in original-image pixels).
     pub fn with_tile_size(mut self, width: u32, height: u32) -> Self {
-        self.tile.tile_width = width;
-        self.tile.tile_height = height;
+        (self.tile.tile_width, self.tile.tile_height) = (width, height);
         self
     }
 
     /// Set horizontal and vertical overlap ratios in `[0.0, 1.0)`.
     pub fn with_overlap(mut self, overlap_x: f32, overlap_y: f32) -> Self {
-        self.tile.overlap_x = overlap_x;
-        self.tile.overlap_y = overlap_y;
+        (self.tile.overlap_x, self.tile.overlap_y) = (overlap_x, overlap_y);
         self
     }
 
@@ -92,8 +90,7 @@ impl OmniTileConfig {
 
     /// Validate all slicing, batching, and merging parameters.
     pub fn validate(&self) -> Result<()> {
-        self.tile.validate()?;
-        Ok(())
+        Ok(self.tile.validate()?)
     }
 }
 
@@ -242,44 +239,25 @@ pub fn unmap_tile_detections(
             (0.0, 0.0)
         }
     };
-    Ok(dets.iter().filter_map(|&d| unmap_one_detection(d, letterbox, ox, oy, img_w, img_h)).collect())
-}
-
-#[inline]
-fn unmap_one_detection(
-    det: Detection,
-    lb: &Letterbox,
-    offset_x: f32,
-    offset_y: f32,
-    img_w: u32,
-    img_h: u32,
-) -> Option<Detection> {
-    let b = det.bbox;
-    if ![det.score, b.x1, b.y1, b.x2, b.y2].iter().all(|v| v.is_finite()) {
-        return None;
-    }
-    let [lx1, ly1, lx2, ly2] = lb.unmap_xyxy([b.x1, b.y1, b.x2, b.y2]);
     let (fw, fh) = (img_w as f32, img_h as f32);
-    let [x1, y1, x2, y2] = [
-        (lx1 + offset_x).clamp(0.0, fw),
-        (ly1 + offset_y).clamp(0.0, fh),
-        (lx2 + offset_x).clamp(0.0, fw),
-        (ly2 + offset_y).clamp(0.0, fh),
-    ];
-    ([x1, y1, x2, y2].iter().all(|v| v.is_finite()) && x2 > x1 && y2 > y1)
-        .then_some(Detection { bbox: Xyxy::new(x1, y1, x2, y2), ..det })
-}
-
-/// Pack interleaved RGB24 bytes of a full `[W, H]` image directly into planar `[-1.0, 1.0]` `[3, H, W]`.
-#[inline]
-fn pack_rgb24_neg_one(rgb: &[u8], dst: &mut [f32], plane: usize) {
-    let (r, rest) = dst.split_at_mut(plane);
-    let (g, b) = rest.split_at_mut(plane);
-    for (idx, px) in rgb.as_chunks::<3>().0.iter().enumerate() {
-        r[idx] = U8_TO_NEG_ONE_ONE[px[0] as usize];
-        g[idx] = U8_TO_NEG_ONE_ONE[px[1] as usize];
-        b[idx] = U8_TO_NEG_ONE_ONE[px[2] as usize];
-    }
+    Ok(dets
+        .iter()
+        .filter_map(|&det| {
+            let b = det.bbox;
+            if ![det.score, b.x1, b.y1, b.x2, b.y2].iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            let [lx1, ly1, lx2, ly2] = letterbox.unmap_xyxy([b.x1, b.y1, b.x2, b.y2]);
+            let [x1, y1, x2, y2] = [
+                (lx1 + ox).clamp(0.0, fw),
+                (ly1 + oy).clamp(0.0, fh),
+                (lx2 + ox).clamp(0.0, fw),
+                (ly2 + oy).clamp(0.0, fh),
+            ];
+            ([x1, y1, x2, y2].iter().all(|v| v.is_finite()) && x2 > x1 && y2 > y1)
+                .then_some(Detection { bbox: Xyxy::new(x1, y1, x2, y2), ..det })
+        })
+        .collect())
 }
 
 /// Pack a bounds-checked `TileRect` directly from `image` into planar `[-1.0, 1.0]` `[3, th, tw]`
@@ -340,7 +318,7 @@ pub(super) fn pack_view_chunk(
                 pack_letterboxed_neg_one(crop_scratch, &view.letterbox, pad_value, dst);
             }
             None if direct_fit && image.width == target_w && image.height == target_h => {
-                pack_rgb24_neg_one(&image.data, dst, plane);
+                helpers::pack_rgb_lut(&image.data, plane, dst, &U8_TO_NEG_ONE_ONE);
             }
             None => pack_letterboxed_neg_one(image, &view.letterbox, pad_value, dst),
         }
@@ -661,31 +639,35 @@ mod tests {
     use folo_nn::Module;
 
     use super::{
-        OmniTileConfig, ViewSpec, VisionExecSpec, detect_image_tiled, has_letterbox_padding, is_on_image,
-        pack_letterboxed_neg_one, pack_rgb24_neg_one, pack_tile_direct_neg_one, pack_view_chunk,
-        run_range_with_oom_fallback, run_views_batched, unmap_tile_detections, view_letterbox,
+        OmniTileConfig, U8_TO_NEG_ONE_ONE, ViewSpec, VisionExecSpec, detect_image_tiled,
+        has_letterbox_padding, helpers, is_on_image, pack_letterboxed_neg_one, pack_tile_direct_neg_one,
+        pack_view_chunk, run_range_with_oom_fallback, run_views_batched, unmap_tile_detections,
+        view_letterbox,
     };
     use crate::FoloOmniModel;
     use crate::error::OmniError;
 
-    /// Class 1 is the best only on the finest level, and class 0 has the highest scores.
-    fn o2o_model() -> FoloOmniModel {
-        let cfg = crate::test_util::tiny_disc_cfg(2).with_o2o_head(true);
-        let model = FoloOmniModel::new(cfg, &mut folo_core::rng::Rng::seed(91)).unwrap();
-        let _ng = folo_core::no_grad();
-        for (name, p) in model.named_parameters() {
-            if name.contains("detect_head.o2o.") && name.ends_with(".out.bias") {
-                let bias = if name.contains(".p3.") { [-2.0f32, 0.8] } else { [2.5, 0.2] };
-                p.copy_from(&folo_core::Tensor::from_slice(&bias, [2]).unwrap()).unwrap();
-            }
-        }
-        model.eval();
-        model
+    fn rect_img(w: u32, h: u32, rx1: i64, ry1: i64, rx2: i64, ry2: i64) -> Image {
+        let mut img = Image::new(w, h, [40, 50, 60]);
+        img.fill_rect(rx1, ry1, rx2, ry2, [200, 90, 30]);
+        img
     }
 
-    fn o2m_model() -> FoloOmniModel {
-        let cfg = crate::test_util::tiny_disc_cfg(2);
-        let model = FoloOmniModel::new(cfg, &mut folo_core::rng::Rng::seed(91)).unwrap();
+    fn tiled_test_model(o2o: bool) -> FoloOmniModel {
+        let model = FoloOmniModel::new(
+            crate::test_util::tiny_disc_cfg(2).with_o2o_head(o2o),
+            &mut folo_core::rng::Rng::seed(91),
+        )
+        .unwrap();
+        if o2o {
+            let _ng = folo_core::no_grad();
+            for (name, p) in model.named_parameters() {
+                if name.contains("detect_head.o2o.") && name.ends_with(".out.bias") {
+                    let bias = if name.contains(".p3.") { [-2.0f32, 0.8] } else { [2.5, 0.2] };
+                    p.copy_from(&folo_core::Tensor::from_slice(&bias, [2]).unwrap()).unwrap();
+                }
+            }
+        }
         model.eval();
         model
     }
@@ -693,13 +675,12 @@ mod tests {
     /// `max_det` counts only boxes of the wanted classes, with and without padding around a view.
     #[test]
     fn o2o_class_filter_applies_before_max_det() {
-        let model = o2o_model();
+        let model = tiled_test_model(true);
         let all = NmsConfig { conf: 0.05, max_det: 10_000, ..NmsConfig::default() };
         let tiles = OmniTileConfig::new(64, 64).with_full_image(false).with_max_det(10_000);
         // Tiles that fill the model input, and one narrow image with padding at its sides.
         for (w, h, count) in [(128, 64, 3), (40, 64, 1)] {
-            let mut img = Image::new(w, h, [40, 50, 60]);
-            img.fill_rect(8, 12, 30, 44, [200, 90, 30]);
+            let img = rect_img(w, h, 8, 12, 30, 44);
             let views = |nms: &NmsConfig| {
                 let out = detect_image_tiled(&model, &img, nms, 0.5, &tiles).unwrap();
                 assert_eq!(out.tile_count, count, "{w}x{h}");
@@ -721,9 +702,8 @@ mod tests {
     /// Tiles without padding share a batch with the letterboxed full image. The limit per view stays the same.
     #[test]
     fn detections_do_not_depend_on_the_tile_batch() {
-        let mut img = Image::new(128, 64, [40, 50, 60]);
-        img.fill_rect(8, 12, 30, 44, [200, 90, 30]);
-        for (name, model) in [("o2o", o2o_model()), ("o2m", o2m_model())] {
+        let img = rect_img(128, 64, 8, 12, 30, 44);
+        for (name, model) in [("o2o", tiled_test_model(true)), ("o2m", tiled_test_model(false))] {
             for (score, limit) in [
                 (ScoreRule::None, None),
                 (ScoreRule::Consensus, None),
@@ -777,16 +757,14 @@ mod tests {
 
     /// An image, and views of it with and without padding.
     fn mixed_views() -> (Image, [ViewSpec; 5]) {
-        let mut img = Image::new(160, 96, [40, 50, 60]);
-        img.fill_rect(8, 12, 60, 44, [200, 90, 30]);
         let parts = [[0, 0, 64, 64], [4, 0, 24, 64], [50, 20, 64, 64], [0, 10, 90, 30], [96, 32, 64, 64]];
-        (img, parts.map(view))
+        (rect_img(160, 96, 8, 12, 60, 44), parts.map(view))
     }
 
     /// Boxes on the padding of a view take no place of `max_det` and change no other box, whatever is in the batch.
     #[test]
     fn boxes_on_padding_have_no_effect() {
-        let (model, (img, views)) = (o2m_model(), mixed_views());
+        let (model, (img, views)) = (tiled_test_model(false), mixed_views());
         for (score, fusion) in [
             (ScoreRule::None, BoxFusion::None),
             (ScoreRule::Consensus, BoxFusion::Vote),
@@ -825,7 +803,7 @@ mod tests {
     #[test]
     fn boxes_on_padding_have_no_effect_on_a_gpu() {
         let Some((gpu, ctx)) = crate::test_util::gpu_ctx() else { return };
-        let (mut model, (img, views)) = (o2m_model(), mixed_views());
+        let (mut model, (img, views)) = (tiled_test_model(false), mixed_views());
         let nms = NmsConfig { conf: 0.001, iou: 0.5, max_det: 4, ..NmsConfig::default() };
         let cpu = detect_views(&model, &img, &views, &nms, 1);
         let same = |a: &Detection, b: &Detection| a.class == b.class && box_iou(&a.bbox, &b.bbox) > 0.95;
@@ -850,7 +828,7 @@ mod tests {
     fn padding_never_wins_a_tie_at_zero() {
         let (img, views) =
             (Image::new(64, 64, [90; 3]), [[0, 0, 24, 64], [0, 0, 64, 64], [0, 0, 64, 20]].map(view));
-        for model in [o2m_model(), o2o_model()] {
+        for model in [tiled_test_model(false), tiled_test_model(true)] {
             for (name, p) in model.named_parameters() {
                 let scores = name.contains("detect_head.cls.") || name.contains("detect_head.o2o.");
                 if scores && name.ends_with(".out.bias") {
@@ -873,10 +851,9 @@ mod tests {
 
     #[test]
     fn boxes_cut_between_tiles_come_last() {
-        let model = o2o_model();
+        let model = tiled_test_model(true);
         let nms = NmsConfig { conf: 0.05, ..NmsConfig::default() };
-        let mut img = Image::new(128, 64, [40, 50, 60]);
-        img.fill_rect(30, 12, 90, 44, [200, 90, 30]);
+        let img = rect_img(128, 64, 30, 12, 90, 44);
         let detect = |img: &Image, cfg: &OmniTileConfig| {
             let out = detect_image_tiled(&model, img, &nms, 0.5, cfg).unwrap();
             (out.detections, out.full_frame_included)
@@ -929,14 +906,14 @@ mod tests {
                 );
             }
         }
-        let lb = Letterbox::compute(73, 41, 64, 32, &LetterboxOptions::default());
         let (mut ref_b, mut fast_b) = (vec![0.0f32; 3 * 64 * 32], vec![0.0f32; 3 * 64 * 32]);
-        pack_rgb24_neg_one(&lb.apply(&img, PAD_VALUE).data, &mut ref_b, 64 * 32);
+        let lb = Letterbox::compute(73, 41, 64, 32, &LetterboxOptions::default());
+        helpers::pack_rgb_lut(&lb.apply(&img, PAD_VALUE).data, 64 * 32, &mut ref_b, &U8_TO_NEG_ONE_ONE);
         pack_letterboxed_neg_one(&img, &lb, PAD_VALUE, &mut fast_b);
         assert!(fast_b.iter().zip(&ref_b).all(|(a, b)| a.to_bits() == b.to_bits()));
         let rect = TileRect { x: 11, y: 7, width: 32, height: 16 };
         let (mut crop_r, mut direct) = (vec![0.0f32; 3 * 32 * 16], vec![0.0f32; 3 * 32 * 16]);
-        pack_rgb24_neg_one(&folo_vision::tile::crop_tile(&img, rect).unwrap().data, &mut crop_r, 32 * 16);
+        helpers::pack_rgb_lut(&crop_tile(&img, rect).unwrap().data, 32 * 16, &mut crop_r, &U8_TO_NEG_ONE_ONE);
         pack_tile_direct_neg_one(&img, rect, &mut direct);
         assert_eq!(direct, crop_r);
 

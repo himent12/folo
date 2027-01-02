@@ -7,12 +7,15 @@
 
 mod common;
 
-use common::{max_diff, measure_ms, paired_medians, place_eval, sync as sync_gpu};
+use common::{
+    continuous_space, gpu_dtypes, max_diff, measure_ms, paired_medians, perturb_params, place_eval,
+    sync as sync_gpu,
+};
 use folo_api::OmniPlanObjective;
 use folo_core::rng::Rng;
 use folo_core::{DType, Device, Tensor, no_grad};
 use folo_data::Image;
-use folo_data::world::{Action, ActionSpace};
+use folo_data::world::Action;
 use folo_nn::Module;
 use folo_vision::boxes::Xyxy;
 use folo_vision::nms::{Detection, NmsConfig};
@@ -47,19 +50,10 @@ fn build_nano_model(size: [usize; 2], dev: Device, dt: DType, seed: u64, diff_at
             .with_predictive_fusion(true)
             .with_diff_attn(diff_attn);
     let m = FoloOmniModel::new(cfg, &mut rng).unwrap();
-    {
-        let _ng = no_grad();
-        for (name, p) in m.named_parameters() {
-            if name.contains("spatial_proj.")
-                || name.contains("cond_fc2.")
-                || name.contains("out_conv.")
-                || name.contains("film.proj.")
-                || name.ends_with(".gamma")
-            {
-                p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.02, &mut rng)).unwrap();
-            }
-        }
-    }
+    perturb_params(&m, 0.02, &mut rng, |name| {
+        ["spatial_proj.", "cond_fc2.", "out_conv.", "film.proj."].iter().any(|k| name.contains(k))
+            || name.ends_with(".gamma")
+    });
     place_eval(m, dt, dev)
 }
 
@@ -117,7 +111,6 @@ fn measure_plan_ms(dev: Device, engine: &mut OmniRolloutEngine<FoloOmniModel>, r
 
 fn bench_twolane_gpu(dev: Device) {
     println!("=== 1. Two-Lane Batched Opposite-Noise vs Sequential Antithetic (Nano, GPU) ===");
-    let f16_ok = folo_gpu::context_for(dev).is_some_and(|c| c.caps().shader_f16);
     let solvers = [
         ("Euler x1", SampleConfig::new(OdeSolver::Euler, 1)),
         ("Euler x2", SampleConfig::new(OdeSolver::Euler, 2)),
@@ -125,10 +118,7 @@ fn bench_twolane_gpu(dev: Device) {
     ];
     let _ng = no_grad();
     for (res_lbl, hw) in RESOLUTIONS {
-        for (dt_lbl, dt) in [("F32", DType::F32), ("F16", DType::F16)] {
-            if dt == DType::F16 && !f16_ok {
-                continue;
-            }
+        for (dt_lbl, dt) in gpu_dtypes(dev) {
             let model = build_nano_model(hw, dev, dt, 2316, false);
             let inputs = RolloutInputs::new(hw, dev, dt, 42);
             let pctx = model.extract_perception_context(&inputs.context).unwrap();
@@ -319,24 +309,12 @@ fn bench_qmc_planner(dev: Device) {
             .with_reward_done(true)
             .with_object_prior(true)
             .with_predictive_fusion(true);
-    let mut model = FoloOmniModel::new(cfg, &mut rng).unwrap();
-    {
-        let _ng = no_grad();
-        for (n, p) in model.named_parameters() {
-            if n.contains("out_conv.") || n.contains("reward_out.") || n.contains("spatial_proj.") {
-                p.copy_from(&Tensor::randn(p.dims(), 0.0, 0.15, &mut rng)).unwrap();
-            }
-        }
-    }
-    model.to_device(dev).unwrap();
-    model.eval();
-
-    let space = ActionSpace::Continuous {
-        dim: 2,
-        low: vec![-1.0, -1.0],
-        high: vec![1.0, 1.0],
-        names: vec!["ax".into(), "ay".into()],
-    };
+    let model = FoloOmniModel::new(cfg, &mut rng).unwrap();
+    perturb_params(&model, 0.15, &mut rng, |n| {
+        n.contains("out_conv.") || n.contains("reward_out.") || n.contains("spatial_proj.")
+    });
+    let model = place_eval(model, DType::F32, dev);
+    let space = continuous_space(&["ax", "ay"]);
     let frames = [make_image(32, 32, 4), make_image(32, 32, 12)];
     let scfg = SampleConfig::new(OdeSolver::Euler, 1).with_deterministic_init(true);
     let trials = 16usize;
@@ -389,7 +367,6 @@ fn bench_fused_wgsl_ab(dev: Device) {
         "\n=== 5. Fused WGSL (adagn_act + qk_rmsnorm_rope2d) Paired A/B Rollout Latency (Nano, GPU) ==="
     );
     let gctx = folo_gpu::context_for(dev).expect("gpu context");
-    let f16_ok = gctx.caps().shader_f16;
     let _ng = no_grad();
 
     let run_mode = |dt_lbl, dt, res_lbl, hw, diff_attn| {
@@ -461,10 +438,8 @@ fn bench_fused_wgsl_ab(dev: Device) {
             "res", "dt", "lane", "base_ms", "fused_ms", "speedup", "fused_Hz", "dispatches", "max_diff"
         );
         for (res_lbl, hw) in RESOLUTIONS {
-            for (dt_lbl, dt) in [("F32", DType::F32), ("F16", DType::F16)] {
-                if dt != DType::F16 || f16_ok {
-                    run_mode(dt_lbl, dt, res_lbl, hw, diff_attn);
-                }
+            for (dt_lbl, dt) in gpu_dtypes(dev) {
+                run_mode(dt_lbl, dt, res_lbl, hw, diff_attn);
             }
         }
     }
