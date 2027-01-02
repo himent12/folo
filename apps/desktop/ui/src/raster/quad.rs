@@ -146,9 +146,9 @@ impl QuadShader {
     }
 
     crate::impl_fns! {
-        pub fn unrounded(&self) -> bool => self.radii.iter().all(|&r| r == 0.);
-        pub fn unbordered(&self) -> bool => self.widths.iter().all(|&w| w == 0.);
-        pub fn eval(&self, x: i32, y: i32) -> [f32; 4] => self.eval_with(x, y, self.paint.color_at(x as f32 + 0.5, y as f32 + 0.5));
+        pub(crate) fn unrounded(&self) -> bool => self.radii.iter().all(|&r| r == 0.);
+        pub(crate) fn unbordered(&self) -> bool => self.widths.iter().all(|&w| w == 0.);
+        pub(crate) fn eval(&self, x: i32, y: i32) -> [f32; 4] => self.eval_with(x, y, self.paint.color_at(x as f32 + 0.5, y as f32 + 0.5));
     }
 
     pub fn eval_with(&self, x: i32, y: i32, bg: [f32; 4]) -> [f32; 4] {

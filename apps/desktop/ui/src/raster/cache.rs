@@ -116,10 +116,10 @@ impl<K: Hash + Eq + Clone, V: Clone> ByteCache<K, V> {
     }
 
     crate::impl_fns! {
-        pub fn bytes(&self) -> usize => self.bytes;
-        pub fn len(&self) -> usize => self.map.len();
-        pub fn set_budget(&mut self, budget: usize) => self.budget = budget;
-        pub fn clear(&mut self) => { self.map.clear(); self.bytes = 0; };
+        pub(crate) fn bytes(&self) -> usize => self.bytes;
+        pub(crate) fn len(&self) -> usize => self.map.len();
+        pub(crate) fn set_budget(&mut self, budget: usize) => self.budget = budget;
+        pub(crate) fn clear(&mut self) => { self.map.clear(); self.bytes = 0; };
     }
 }
 

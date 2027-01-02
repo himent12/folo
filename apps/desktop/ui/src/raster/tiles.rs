@@ -230,11 +230,11 @@ impl Tiles {
     }
 
     crate::impl_fns! {
-        pub fn invalidate(&mut self) => self.hashes.fill(None);
-        pub fn len(&self) -> usize => (self.cols * self.rows) as usize;
-        pub fn rect(&self, t: usize) -> IRect => tile_rect(t, self.cols, self.width, self.height);
-        pub fn bin(&mut self, items: &[Item], parts: usize, pool: Option<&Pool>) -> usize => self.bin_within(items, parts, pool, MAX_ENTRIES);
-        pub fn entries(&self, t: usize) -> (&[u32], bool) => (&self.list[self.start[t] as usize..self.offsets[t + 1] as usize], self.occluded[t]);
+        pub(crate) fn invalidate(&mut self) => self.hashes.fill(None);
+        pub(crate) fn len(&self) -> usize => (self.cols * self.rows) as usize;
+        pub(crate) fn rect(&self, t: usize) -> IRect => tile_rect(t, self.cols, self.width, self.height);
+        pub(crate) fn bin(&mut self, items: &[Item], parts: usize, pool: Option<&Pool>) -> usize => self.bin_within(items, parts, pool, MAX_ENTRIES);
+        pub(crate) fn entries(&self, t: usize) -> (&[u32], bool) => (&self.list[self.start[t] as usize..self.offsets[t + 1] as usize], self.occluded[t]);
     }
 
     fn bin_within(&mut self, items: &[Item], parts: usize, pool: Option<&Pool>, limit: u64) -> usize {

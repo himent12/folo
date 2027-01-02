@@ -115,9 +115,9 @@ impl Paint {
 
     crate::impl_fns! {
         #[inline]
-        pub fn t_at(&self, x: f32, y: f32) -> f32 => sat((self.ax * x + self.ay * y + self.a0 - self.p0) / (self.p1 - self.p0));
-        pub fn is_solid(&self) -> bool => self.tag == BackgroundTag::Solid;
-        pub fn is_gradient(&self) -> bool => self.tag == BackgroundTag::LinearGradient;
+        pub(crate) fn t_at(&self, x: f32, y: f32) -> f32 => sat((self.ax * x + self.ay * y + self.a0 - self.p0) / (self.p1 - self.p0));
+        pub(crate) fn is_solid(&self) -> bool => self.tag == BackgroundTag::Solid;
+        pub(crate) fn is_gradient(&self) -> bool => self.tag == BackgroundTag::LinearGradient;
     }
 
     pub fn gradient(&self, t: f32) -> [f32; 4] {
@@ -158,11 +158,11 @@ pub(crate) struct GradientSpan {
 
 impl GradientSpan {
     crate::impl_fns! {
-        pub fn table(p: &Paint) -> Vec<Src> => (0..=LUT_STEPS).map(|i| Src::new(p.gradient(i as f32 / LUT_STEPS as f32))).collect();
+        pub(crate) fn table(p: &Paint) -> Vec<Src> => (0..=LUT_STEPS).map(|i| Src::new(p.gradient(i as f32 / LUT_STEPS as f32))).collect();
         #[inline]
         fn index(u: i64) -> usize => ((u.clamp(0, LUT_STEPS as i64 * FRAC) + FRAC / 2) >> 16) as usize;
         #[inline]
-        pub fn at(&self, x: i32, y: i32) -> &Src => &self.lut[Self::index(self.k0 + self.kx * x as i64 + self.ky * y as i64)];
+        pub(crate) fn at(&self, x: i32, y: i32) -> &Src => &self.lut[Self::index(self.k0 + self.kx * x as i64 + self.ky * y as i64)];
     }
 
     pub fn new(p: &Paint, lut: Arc<[Src]>) -> Self {

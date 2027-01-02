@@ -47,6 +47,7 @@ pub fn glyph_params(font_id: FontId, glyph_id: GlyphId, size: f32, scale: f32, x
     }
 }
 
+/// Returns every shaped glyph across all runs of `line` in run order.
 pub fn all_glyphs(line: &LineLayout) -> Vec<&folo_ui::ShapedGlyph> {
     line.runs.iter().flat_map(|r| r.glyphs.iter()).collect()
 }

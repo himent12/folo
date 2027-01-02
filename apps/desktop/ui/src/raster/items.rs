@@ -41,12 +41,12 @@ impl IRect {
     pub const EMPTY: IRect = IRect { x0: 0, y0: 0, x1: 0, y1: 0 };
 
     crate::impl_fns! {
-        pub fn new(x0: i32, y0: i32, x1: i32, y1: i32) -> Self => Self { x0, y0, x1, y1 };
-        pub fn is_empty(&self) -> bool => self.x0 >= self.x1 || self.y0 >= self.y1;
-        pub fn intersect(&self, o: &IRect) -> IRect => IRect { x0: self.x0.max(o.x0), y0: self.y0.max(o.y0), x1: self.x1.min(o.x1), y1: self.y1.min(o.y1) };
-        pub fn contains(&self, o: &IRect) -> bool => !self.is_empty() && self.x0 <= o.x0 && self.y0 <= o.y0 && self.x1 >= o.x1 && self.y1 >= o.y1;
-        pub fn width(&self) -> i32 => self.x1 - self.x0;
-        pub fn height(&self) -> i32 => self.y1 - self.y0;
+        pub(crate) fn new(x0: i32, y0: i32, x1: i32, y1: i32) -> Self => Self { x0, y0, x1, y1 };
+        pub(crate) fn is_empty(&self) -> bool => self.x0 >= self.x1 || self.y0 >= self.y1;
+        pub(crate) fn intersect(&self, o: &IRect) -> IRect => IRect { x0: self.x0.max(o.x0), y0: self.y0.max(o.y0), x1: self.x1.min(o.x1), y1: self.y1.min(o.y1) };
+        pub(crate) fn contains(&self, o: &IRect) -> bool => !self.is_empty() && self.x0 <= o.x0 && self.y0 <= o.y0 && self.x1 >= o.x1 && self.y1 >= o.y1;
+        pub(crate) fn width(&self) -> i32 => self.x1 - self.x0;
+        pub(crate) fn height(&self) -> i32 => self.y1 - self.y0;
     }
 }
 
