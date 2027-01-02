@@ -1,8 +1,8 @@
 //! Reductions along every dim, softmax/log-softmax, multi-tensor optimizer & detection-loss subgroup parity.
 
 use super::{
-    Rng, assert_registered, close, f16_round, gpu, on_dev, raw_buf, read_dtype, read_pod, sg_guard, tensor,
-    try_register_private_dev, upload_dtype, upload_pod,
+    Rng, alloc_f32, assert_bits_eq as bits_eq, assert_registered, close, f16_round, f32_bits, gpu, on_dev,
+    raw_buf, read_dtype, read_pod, sg_guard, tensor, try_register_private_dev, upload_dtype, upload_pod,
 };
 use crate::kernels::optim::{
     ManyItem, NormPartial, OptimUpdate, norm_partials_len, norm_partials_many, optimizer_step,
@@ -103,13 +103,9 @@ fn reductions_along_each_dim() {
         (&[2, 1][..], vec![3.0, 4.0])
     );
     assert!(gx.sum(2, false).is_err());
-}
-
-#[test]
-fn max_handles_infinities() {
-    let gx = tensor(&gpu!(), &[f32::NEG_INFINITY, f32::NEG_INFINITY, -1.0, f32::INFINITY], &[2, 2]);
-    assert_eq!(gx.max(1, false).unwrap().to_vec().unwrap(), [f32::NEG_INFINITY, f32::INFINITY]);
-    assert_eq!(gx.reduce(ReduceOp::Min, 0, false).unwrap().to_vec().unwrap(), [f32::NEG_INFINITY; 2]);
+    let gi = tensor(&ctx, &[f32::NEG_INFINITY, f32::NEG_INFINITY, -1.0, f32::INFINITY], &[2, 2]);
+    assert_eq!(gi.max(1, false).unwrap().to_vec().unwrap(), [f32::NEG_INFINITY, f32::INFINITY]);
+    assert_eq!(gi.reduce(ReduceOp::Min, 0, false).unwrap().to_vec().unwrap(), [f32::NEG_INFINITY; 2]);
 }
 
 fn cpu_softmax(x: &[f32], n: usize, log: bool) -> Vec<f32> {
@@ -137,7 +133,7 @@ fn softmax_and_log_softmax() {
 }
 
 fn partials(ctx: &Ctx, op: NormPartial, xs: &[(&Buf, usize)], (h, n, fb): (&Buf, usize, bool)) -> Vec<f32> {
-    let (_g, part) = (sg_guard(fb), ctx.alloc((n * 4) as u64).unwrap());
+    let (_g, part) = (sg_guard(fb), alloc_f32(ctx, n));
     norm_partials_many(ctx, op, xs, (op == NormPartial::ScaledSquares).then_some(h), part.raw()).unwrap();
     read_pod(ctx, part.raw(), n)
 }
@@ -171,11 +167,6 @@ fn unscale(ctx: &Ctx, (x0, x1): (&[f32], &[f32]), f: f32, many: bool, fb: bool) 
     )
 }
 
-fn bits_eq(a: &[f32], b: &[f32]) {
-    assert_eq!(a.len(), b.len());
-    assert!(a.iter().zip(b).all(|(&x, &y)| x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan())));
-}
-
 #[test]
 fn optim_norm_partials_and_unscale_subgroups_match_portable() {
     let (ctx, mut rng) = (gpu!(), Rng::new(42));
@@ -207,16 +198,36 @@ fn optim_norm_partials_and_unscale_subgroups_match_portable() {
 }
 
 #[test]
-fn reduce_split_ceil_div_and_mean_match_cpu() {
-    let cs = [[2, 8193, 1], [1, 10007, 1], [2, 8193, 5], [2, 10007, 70]];
-    check_split(&gpu!(), 71, &cs, &[[2, 8193, 1], [2, 8193, 5]], 0);
-}
-
-#[test]
-fn reduce_rows_vec4_matches_cpu_and_propagates_nan() {
+fn reduce_split_rows_and_cols_match_cpu() {
     let ctx = gpu!();
-    let cs = [[3, 4, 1], [2, 256, 1], [4, 1024, 1], [2, 8192, 1], [2, 8196, 1], [1, 16388, 1]];
-    check_split(&ctx, 97, &cs, &[[3, 1024, 1], [2, 8196, 1]], 1);
+    check_split(
+        &ctx,
+        71,
+        &[[2, 8193, 1], [1, 10007, 1], [2, 8193, 5], [2, 10007, 70]],
+        &[[2, 8193, 1], [2, 8193, 5]],
+        0,
+    );
+    check_split(
+        &ctx,
+        97,
+        &[[3, 4, 1], [2, 256, 1], [4, 1024, 1], [2, 8192, 1], [2, 8196, 1], [1, 16388, 1]],
+        &[[3, 1024, 1], [2, 8196, 1]],
+        1,
+    );
+    // From 128 rows on, a column is reduced in chunks unless there are enough columns to fill the GPU.
+    let cols = [
+        [3, 17, 4],
+        [2, 70, 260],
+        [2, 127, 12],
+        [2, 128, 512],
+        [3, 1031, 17],
+        [1, 4096, 48],
+        [2, 8193, 4],
+        [2, 8193, 260],
+    ];
+    check_split(&ctx, 131, &cols, &[[2, 70, 260], [3, 1031, 17], [1, 4096, 48], [2, 8193, 16]], 2);
+    let tiny = raw_buf(ctx.wgpu_device(), 4, wgpu::BufferUsages::STORAGE);
+    assert_eq!(run_split(&ctx, ReduceOp::Sum, &tiny, [1, 0, 4], DType::F32), [0.0; 4]);
     assert_registered(&ctx);
 }
 
@@ -302,26 +313,6 @@ fn detect_cached_anchors_and_subgroup_loss_match_portable() {
         let stats = run(&bad_t, &s, fb);
         assert!(stats[0].is_nan() && stats[6] == 1.0, "fb={fb}: {stats:?}");
     }
-    assert_registered(&ctx);
-}
-
-#[test]
-fn reduce_cols_vec4_matches_cpu_and_propagates_nan() {
-    let ctx = gpu!();
-    // From 128 rows on, a column is reduced in chunks unless there are enough columns to fill the GPU.
-    let cs = [
-        [3, 17, 4],
-        [2, 70, 260],
-        [2, 127, 12],
-        [2, 128, 512],
-        [3, 1031, 17],
-        [1, 4096, 48],
-        [2, 8193, 4],
-        [2, 8193, 260],
-    ];
-    check_split(&ctx, 131, &cs, &[[2, 70, 260], [3, 1031, 17], [1, 4096, 48], [2, 8193, 16]], 2);
-    let tiny = raw_buf(ctx.wgpu_device(), 4, wgpu::BufferUsages::STORAGE);
-    assert_eq!(run_split(&ctx, ReduceOp::Sum, &tiny, [1, 0, 4], DType::F32), [0.0; 4]);
     assert_registered(&ctx);
 }
 
@@ -563,12 +554,10 @@ fn check_topk_exact(ctx: &Ctx, data: &[f32], rows: usize, d: usize, k: usize, ta
 
     let t = Tensor::from_slice(data, [rows, d]).unwrap();
     let bx = upload_pod(ctx, data);
-    let bv = ctx.alloc(DType::F32.bytes((rows * k).max(1))).unwrap();
-    let bi = ctx.alloc(DType::F32.bytes((rows * k * 2).max(2))).unwrap();
+    let (bv, bi) = (alloc_f32(ctx, (rows * k).max(1)), alloc_f32(ctx, (rows * k * 2).max(2)));
     for largest in [true, false] {
         let (cv, ci) = t.topk(k, largest).unwrap();
-        let want_v: Vec<u32> = cv.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect();
-        let want_i = ci.to_vec::<i64>().unwrap();
+        let (want_v, want_i) = (f32_bits(&cv), ci.to_vec::<i64>().unwrap());
         for portable in [false, true] {
             let _g = sg_guard(portable);
             crate::kernels::reduce::topk(ctx, bx.raw(), bv.raw(), bi.raw(), rows, d, k, largest).unwrap();
@@ -678,25 +667,13 @@ fn topk_adversarial_ties_specials_and_orderings_match_cpu() {
 
     // 3. Special IEEE-754 bit patterns: ±NaN payloads (max 0x7fffffff/0xffffffff, signaling NaNs), ±Inf,
     // true subnormals, and -0.0/+0.0.
+    #[rustfmt::skip]
     let specials = [
-        f32::from_bits(0x7fff_ffff),
-        f32::from_bits(0xffff_ffff),
-        f32::from_bits(0x7fa0_0001),
-        f32::from_bits(0xffa0_0001),
-        f32::from_bits(0x7fc0_0123),
-        f32::from_bits(0xffc0_0456),
-        f32::INFINITY,
-        f32::NEG_INFINITY,
-        f32::from_bits(1),
-        f32::from_bits(0x8000_0001),
-        f32::from_bits(0x007f_ffff),
-        f32::from_bits(0x807f_ffff),
-        -0.0f32,
-        0.0f32,
-        f32::MIN_POSITIVE,
-        -f32::MIN_POSITIVE,
-        f32::MAX,
-        f32::MIN,
+        f32::from_bits(0x7fff_ffff), f32::from_bits(0xffff_ffff), f32::from_bits(0x7fa0_0001),
+        f32::from_bits(0xffa0_0001), f32::from_bits(0x7fc0_0123), f32::from_bits(0xffc0_0456),
+        f32::INFINITY, f32::NEG_INFINITY, f32::from_bits(1), f32::from_bits(0x8000_0001),
+        f32::from_bits(0x007f_ffff), f32::from_bits(0x807f_ffff), -0.0f32, 0.0f32,
+        f32::MIN_POSITIVE, -f32::MIN_POSITIVE, f32::MAX, f32::MIN,
     ];
     for &(d, k) in &[(1024usize, 300usize), (8400, 300), (8400, 512), (2200, 1500)] {
         let mut data = vec![0.0f32; 2 * d];
@@ -745,27 +722,22 @@ fn topk_large_forward_plans_capture_and_replay_bit_identically() {
             let (v, i) = x.topk(k, true)?;
             Ok(vec![v, i])
         };
-        let to_bits =
-            |t: &Tensor| -> Vec<u32> { t.to_vec::<f32>().unwrap().into_iter().map(f32::to_bits).collect() };
-        let (wv1, wi1) = (to_bits(&cv1), ci1.to_vec::<i64>().unwrap());
-        let (wv2, wi2) = (to_bits(&cv2), ci2.to_vec::<i64>().unwrap());
+        let (wv1, wi1) = (f32_bits(&cv1), ci1.to_vec::<i64>().unwrap());
+        let (wv2, wi2) = (f32_bits(&cv2), ci2.to_vec::<i64>().unwrap());
 
         let held: Vec<_> = (0..4).map(|_| plans.run(&[key], &x1, &|_| {}, call).unwrap()).collect();
         assert_eq!(plans.refusal(), None, "plan refused for [{rows},{d}] k={k}: {:?}", plans.refusal());
         assert_eq!(plans.replays(), 2, "expected 2 replays for [{rows},{d}] k={k}");
-        for out in &held {
-            assert_eq!(to_bits(&out[0]), wv1);
-            assert_eq!(out[1].to_vec::<i64>().unwrap(), wi1);
-        }
+        let check_out = |out: &[Tensor], wv: &[u32], wi: &[i64]| {
+            assert_eq!(f32_bits(&out[0]), wv);
+            assert_eq!(out[1].to_vec::<i64>().unwrap(), wi);
+        };
+        held.iter().for_each(|out| check_out(out, &wv1, &wi1));
         let out2 = plans.run(&[key], &x2, &|_| {}, call).unwrap();
         assert_eq!(plans.replays(), 3);
-        assert_eq!(to_bits(&out2[0]), wv2);
-        assert_eq!(out2[1].to_vec::<i64>().unwrap(), wi2);
+        check_out(&out2, &wv2, &wi2);
         // Verify every earlier replay output remains isolated and intact.
-        for out in &held {
-            assert_eq!(to_bits(&out[0]), wv1);
-            assert_eq!(out[1].to_vec::<i64>().unwrap(), wi1);
-        }
+        held.iter().for_each(|out| check_out(out, &wv1, &wi1));
     }
     assert_registered(&ctx);
 }
@@ -818,10 +790,10 @@ fn fused_unscale_check_and_norm_subgroups_match_portable() {
             let _g = sg_guard(portable);
             let bs: Vec<_> = ts.iter().map(|v| upload_pod(&ctx, v)).collect();
             let xs: Vec<_> = bs.iter().zip(&lens).map(|(b, &n)| (b.raw(), n)).collect();
-            let part = ctx.alloc((n_part.max(1) * 2 * 4) as u64).unwrap();
+            let part = alloc_f32(&ctx, n_part.max(1) * 2);
             let flag = upload_pod(&ctx, &[0u32]);
-            let ss = ctx.alloc(8).unwrap();
-            let (fin, f1, f2) = (ctx.alloc(4).unwrap(), ctx.alloc(4).unwrap(), ctx.alloc(4).unwrap());
+            let (ss, fin, f1, f2) =
+                (alloc_f32(&ctx, 2), alloc_f32(&ctx, 1), alloc_f32(&ctx, 1), alloc_f32(&ctx, 1));
             unscale_check_and_norm_many(&ctx, &xs, factor, write_unscaled, Some(flag.raw()), part.raw())
                 .unwrap();
             reduce_scaled_norm(&ctx, part.raw(), n_part, ss.raw()).unwrap();

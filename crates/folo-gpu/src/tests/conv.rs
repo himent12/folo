@@ -2,8 +2,8 @@
 
 use super::coop_conv::cpu_conv_grads;
 use super::{
-    ConvSpec, Rng, close, conv_desc, draw, empty, f16_round, gpu, private_gpu, sq, tensor, traced_splits,
-    upload_tensor, win, zeros,
+    ConvSpec, Rng, assert_registered, close, conv_desc, draw, empty, f16_round, gpu, private_gpu, sq, tensor,
+    traced_splits, upload_tensor, win, zeros,
 };
 use crate::kernels::conv::{self, Conv2dDesc, ConvPlan, split};
 use crate::kernels::gemm::{self, TileConfig};
@@ -222,16 +222,10 @@ fn conv_both_tile_configs() {
         (dc((2, 3, 18, 18, 16, 1, sq(3, 2, 1))), true, 10),
         (dc((2, 16, 14, 14, 32, 1, sq(3, 2, 1))), true, 11),
     ];
+    #[rustfmt::skip]
     let cfgs = [
-        TileConfig::SMALL,
-        TileConfig::MEDIUM,
-        TileConfig::LARGE,
-        TileConfig::TALL_16K,
-        TileConfig::SMALL_8X8,
-        TileConfig::ROWS32,
-        TileConfig::HALF,
-        TileConfig::ROWS16,
-        TileConfig::DEEP,
+        TileConfig::SMALL, TileConfig::MEDIUM, TileConfig::LARGE, TileConfig::TALL_16K,
+        TileConfig::SMALL_8X8, TileConfig::ROWS32, TileConfig::HALF, TileConfig::ROWS16, TileConfig::DEEP,
     ];
     for cfg in cfgs {
         cases.iter().for_each(|(d, bias, seed)| run(d, *bias, Some(cfg), *seed));
@@ -417,23 +411,17 @@ fn conv_gradients_on_every_weight_gradient_tile() {
     let ctx = private_gpu!();
     ctx.set_tensor_cores(false);
     let (s1, s2, p1) = (sq(3, 1, 1), sq(3, 2, 1), sq(1, 1, 0));
+    #[rustfmt::skip]
     let cases = [
-        ((2, 3, 21, 19, 16, 1, s2), (16, 32)),
-        ((2, 3, 21, 19, 40, 1, s2), (32, 32)),
-        ((2, 8, 11, 13, 16, 1, s1), (16, 64)),
-        ((2, 16, 11, 13, 24, 1, s1), (32, 64)),
-        ((2, 8, 11, 13, 40, 1, s1), (64, 64)),
-        ((2, 16, 11, 13, 120, 1, s1), (64, 64)),
-        ((2, 116, 6, 7, 260, 1, s1), (64, 128)),
-        ((2, 48, 11, 13, 30, 1, p1), (32, 32)),
-        ((2, 130, 11, 13, 70, 1, p1), (64, 64)),
-        ((2, 130, 5, 5, 70, 1, p1), (64, 64)),
-        ((2, 30, 5, 5, 130, 1, p1), (32, 64)),
-        ((1, 100, 64, 65, 70, 1, p1), (32, 32)),
+        ((2, 3, 21, 19, 16, 1, s2), (16, 32)), ((2, 3, 21, 19, 40, 1, s2), (32, 32)),
+        ((2, 8, 11, 13, 16, 1, s1), (16, 64)), ((2, 16, 11, 13, 24, 1, s1), (32, 64)),
+        ((2, 8, 11, 13, 40, 1, s1), (64, 64)), ((2, 16, 11, 13, 120, 1, s1), (64, 64)),
+        ((2, 116, 6, 7, 260, 1, s1), (64, 128)), ((2, 48, 11, 13, 30, 1, p1), (32, 32)),
+        ((2, 130, 11, 13, 70, 1, p1), (64, 64)), ((2, 130, 5, 5, 70, 1, p1), (64, 64)),
+        ((2, 30, 5, 5, 130, 1, p1), (32, 64)), ((1, 100, 64, 65, 70, 1, p1), (32, 32)),
         ((1, 120, 64, 65, 70, 1, p1), (32, 64)),
         // Input gradients on `SMALL`, on `SMALL_8X8`, and on `SMALL_8X8` one phase at a time.
-        ((8, 128, 20, 20, 64, 1, p1), (64, 64)),
-        ((4, 256, 32, 33, 40, 1, p1), (64, 64)),
+        ((8, 128, 20, 20, 64, 1, p1), (64, 64)), ((4, 256, 32, 33, 40, 1, p1), (64, 64)),
         ((4, 256, 64, 66, 16, 1, s2), (16, 64)),
     ];
     for (i, (c, want)) in cases.into_iter().enumerate() {
@@ -532,26 +520,19 @@ fn conv_f32_backward_formulas() {
     let ctx = gpu!();
     let s2 = |ph, pw| win((3, 3), (2, 2), (ph, pw), (1, 1));
     let (s1, p1, k4x8) = (sq(3, 1, 1), sq(1, 1, 0), win((4, 8), (1, 1), (1, 3), (1, 1)));
+    #[rustfmt::skip]
     let cases = [
-        (2, 16, 20, 20, 32, 1, s2(1, 1)),
-        (2, 16, 15, 16, 32, 1, s2(1, 1)),
-        (2, 12, 13, 17, 20, 1, s2(1, 1)),
-        (2, 8, 12, 12, 16, 1, s2(0, 0)),
-        (2, 8, 13, 15, 12, 1, s2(2, 1)),
-        (2, 16, 16, 20, 24, 2, s2(1, 1)),
-        (2, 16, 16, 16, 32, 1, s1),
-        (2, 32, 13, 15, 32, 1, s1),
-        (1, 8, 11, 12, 16, 1, sq(5, 1, 2)),
-        (1, 4, 10, 11, 12, 1, k4x8),
-        (1, 32, 16, 16, 32, 1, p1),
-        (4, 32, 20, 20, 64, 1, p1),
-        (4, 64, 20, 20, 32, 1, p1),
-        (4, 48, 32, 32, 64, 1, p1),
-        (4, 32, 24, 24, 64, 2, p1),
-        (3, 5, 11, 13, 7, 1, p1),
+        (2, 16, 20, 20, 32, 1, s2(1, 1)), (2, 16, 15, 16, 32, 1, s2(1, 1)),
+        (2, 12, 13, 17, 20, 1, s2(1, 1)), (2, 8, 12, 12, 16, 1, s2(0, 0)),
+        (2, 8, 13, 15, 12, 1, s2(2, 1)), (2, 16, 16, 20, 24, 2, s2(1, 1)),
+        (2, 16, 16, 16, 32, 1, s1), (2, 32, 13, 15, 32, 1, s1),
+        (1, 8, 11, 12, 16, 1, sq(5, 1, 2)), (1, 4, 10, 11, 12, 1, k4x8),
+        (1, 32, 16, 16, 32, 1, p1), (4, 32, 20, 20, 64, 1, p1),
+        (4, 64, 20, 20, 32, 1, p1), (4, 48, 32, 32, 64, 1, p1),
+        (4, 32, 24, 24, 64, 2, p1), (3, 5, 11, 13, 7, 1, p1),
     ];
     for (i, &c) in cases.iter().enumerate() {
         check_grads(&ctx, &dc(c), 700 + i as u64);
     }
-    assert!(ctx.kernels_without_registry().is_empty());
+    assert_registered(&ctx);
 }

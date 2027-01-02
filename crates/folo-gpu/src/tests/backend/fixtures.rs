@@ -6,7 +6,8 @@ use folo_core::rng::Rng;
 use folo_core::{DType, Device, Layout, NormAct, Result, Shape, Storage, Tensor};
 
 pub(super) use crate::tests::{
-    assert_registered, f32_v, q_tensor as f16_round, sg_guard as force_no_subgroups, trace_with as trace_ops,
+    assert_registered, f32_bits as bits_v, f32_v, for_portable, q_tensor as f16_round,
+    sg_guard as force_no_subgroups, trace_with as trace_ops,
 };
 
 /// The registered GPU device, or `None` (with a note) when there is no suitable adapter.
@@ -74,17 +75,6 @@ pub(super) fn lift_all<const N: usize>(ts: [&Tensor; N], dev: Device, dt: DType)
 
 pub(super) fn f32_t(t: &Tensor) -> Tensor {
     t.to_dtype(DType::F32).unwrap()
-}
-
-pub(super) fn bits_v(t: &Tensor) -> Vec<u32> {
-    f32_v(t).into_iter().map(f32::to_bits).collect()
-}
-
-pub(super) fn for_portable(mut f: impl FnMut(bool)) {
-    for portable in [false, true] {
-        let _fg = force_no_subgroups(portable);
-        f(portable);
-    }
 }
 
 #[track_caller]

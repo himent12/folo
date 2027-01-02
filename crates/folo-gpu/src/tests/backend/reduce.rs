@@ -5,7 +5,7 @@ use folo_core::{DType, Device, Tensor, autocast};
 
 use super::fixtures::{
     FreshCtx, assert_close_t, assert_same, check, check_f16_fwd_bwd, check_one, check_same, close_t, dev,
-    f16_dtypes, f16_randn, f16_round, f32_t, f32_v, force_no_subgroups, randn, to_dev,
+    f16_dtypes, f16_randn, f16_round, f32_t, f32_v, for_portable, randn, to_dev,
 };
 use crate::tests::{read_pod, upload_pod};
 
@@ -44,6 +44,20 @@ fn reductions_and_softmax() {
         });
     }
     check_one(dev, &randn(&[2, 3, 160, 160], 13), 2e-3, 1e-4, "bn statistics", |t| t.sum([0, 2, 3], false));
+    #[rustfmt::skip]
+    let online: &[(&[usize], usize, &str)] = &[
+        (&[3, 16], 1, "rows n=16"), (&[2, 256], 1, "rows n=256"), (&[2, 400], 1, "rows n=400"),
+        (&[2, 1024], 1, "rows n=1024"), (&[2, 1025], 1, "rows n=1025"), (&[2, 16, 45], 1, "cols d=16"),
+        (&[2, 32, 17], 1, "cols d=32"), (&[2, 33, 13], 1, "cols d=33"), (&[2, 64, 11], 1, "cols d=64"),
+    ];
+    for &(shape, dim, lbl) in online {
+        let xs = randn(shape, 77);
+        for log in [false, true] {
+            check_one(dev, &xs, 1e-6, 1e-5, &format!("{lbl} log={log}"), move |t| {
+                if log { t.log_softmax(dim) } else { t.softmax(dim) }
+            });
+        }
+    }
 }
 
 /// The gradient of a bias shared by many tokens sums columns long enough to be split.
@@ -139,50 +153,13 @@ fn softmax_with_infinite_entries() {
 }
 
 #[test]
-fn online_softmax_paths_and_backward_grads() {
-    let dev = dev!();
-    let cases: &[(&[usize], usize, &str)] = &[
-        (&[3, 16], 1, "rows n=16"),
-        (&[2, 256], 1, "rows n=256"),
-        (&[2, 400], 1, "rows n=400"),
-        (&[2, 1024], 1, "rows n=1024"),
-        (&[2, 1025], 1, "rows n=1025"),
-        (&[2, 16, 45], 1, "cols d=16"),
-        (&[2, 32, 17], 1, "cols d=32"),
-        (&[2, 33, 13], 1, "cols d=33"),
-        (&[2, 64, 11], 1, "cols d=64"),
-    ];
-    for &(shape, dim, lbl) in cases {
-        let x = randn(shape, 77);
-        for log in [false, true] {
-            check_one(dev, &x, 1e-6, 1e-5, &format!("{lbl} log={log}"), move |t| {
-                if log { t.log_softmax(dim) } else { t.softmax(dim) }
-            });
-        }
-    }
-}
-
-#[test]
-fn topk_orders_nan_and_infinities_by_total_cmp() {
+fn topk_ordering_bitonic_and_parallel_select_match_cpu() {
     let dev = dev!();
     let nan2 = f32::from_bits(0x7fc0_0123);
+    #[rustfmt::skip]
     let v = [
-        0.0f32,
-        f32::NAN,
-        -1.0,
-        f32::NEG_INFINITY,
-        1.0,
-        f32::INFINITY,
-        -f32::NAN,
-        2.0,
-        nan2,
-        -0.0,
-        0.0,
-        -nan2,
-        0.0,
-        -0.0,
-        -0.0,
-        0.0,
+        0.0f32, f32::NAN, -1.0, f32::NEG_INFINITY, 1.0, f32::INFINITY, -f32::NAN, 2.0,
+        nan2, -0.0, 0.0, -nan2, 0.0, -0.0, -0.0, 0.0,
     ];
     let t = Tensor::from_slice(&v, [4, 4]).unwrap();
     let tg = to_dev(&t, dev, DType::F32);
@@ -195,11 +172,6 @@ fn topk_orders_nan_and_infinities_by_total_cmp() {
     }
     let (_, zi) = tg.topk(4, true).unwrap();
     assert_eq!(zi.to_device(Device::Cpu).unwrap().to_vec2::<i64>().unwrap()[3], vec![0, 1, 2, 3]);
-}
-
-#[test]
-fn topk_bitonic_and_parallel_select_match_cpu() {
-    let dev = dev!();
     for &(rows, d, k) in &[(3usize, 1usize, 1usize), (4, 17, 7), (2, 256, 256), (2, 300, 15), (2, 512, 32)] {
         let mut vals = f32_v(&randn(&[rows, d], 101 + d as u64));
         if d >= 6 {
@@ -222,28 +194,24 @@ fn topk_bitonic_and_parallel_select_match_cpu() {
     }
     for &(rows, d, k) in &[(2usize, 513usize, 12usize), (3, 2051, 20)] {
         let mut vals = f32_v(&randn(&[rows, d], 201 + d as u64));
-        for (idx, v) in [
-            (0, 5.0),
-            (256, 5.0),
-            (d - 1, 5.0),
-            (d + 1, -0.0),
-            (d + 257, 0.0),
-            (d + 300, f32::from_bits(0x7fc0_0abc)),
-            (d + 512, f32::NEG_INFINITY),
+        #[rustfmt::skip]
+        let overrides = [
+            (0, 5.0), (256, 5.0), (d - 1, 5.0), (d + 1, -0.0), (d + 257, 0.0),
+            (d + 300, f32::from_bits(0x7fc0_0abc)), (d + 512, f32::NEG_INFINITY),
             (2 * d - 1, f32::from_bits(0xffc0_0def)),
-        ] {
+        ];
+        for (idx, v) in overrides {
             vals[idx] = v;
         }
         let t = Tensor::from_vec(vals, [rows, d]).unwrap();
         let tg = to_dev(&t, dev, DType::F32);
         for largest in [true, false] {
             let (cv, ci) = t.topk(k, largest).unwrap();
-            for portable in [false, true] {
-                let _g = force_no_subgroups(portable);
+            for_portable(|portable| {
                 let (gv, gi) = tg.topk(k, largest).unwrap();
                 assert_same(&gv, &cv, &format!("select vals {rows}x{d} fb={portable}"));
                 assert_same(&gi, &ci, &format!("select idx {rows}x{d} fb={portable}"));
-            }
+            });
         }
     }
 }
@@ -254,7 +222,7 @@ fn subgroup_vs_portable_row_reductions_and_softmax() {
     for &(rows, n) in &[(3usize, 17usize), (2, 256), (2, 400), (2, 1057)] {
         let x = to_dev(&randn(&[rows, n], 91), dev, DType::F32);
         let run = |portable: bool| {
-            let _g = force_no_subgroups(portable);
+            let _g = crate::tests::sg_guard(portable);
             (
                 x.sum(1, false).unwrap(),
                 x.mean(1, false).unwrap(),
@@ -278,15 +246,14 @@ fn subgroup_vs_portable_row_reductions_and_softmax() {
     vals[600..900].fill(-inf);
     (vals[17], vals[599], vals[942], vals[1150], vals[1201]) = (nan, inf, inf, nan, 10.0);
     let special = Tensor::from_vec(vals, [5, 300]).unwrap();
-    for portable in [false, true] {
-        let _g = force_no_subgroups(portable);
+    for_portable(|_| {
         let xg = to_dev(&special, dev, DType::F32);
         close_t(&xg.max(1, false).unwrap(), &special.max(1, false).unwrap(), 0.0, "max nan");
         close_t(&xg.min(1, false).unwrap(), &special.min(1, false).unwrap(), 0.0, "min nan");
         close_t(&xg.sum(1, false).unwrap(), &special.sum(1, false).unwrap(), 0.0, "sum nan");
         check_one(dev, &special, 1e-6, 1e-5, "sm special", |t| t.softmax(1));
         check_one(dev, &special, 1e-6, 1e-5, "lsm special", |t| t.log_softmax(1));
-    }
+    });
 }
 
 #[test]
@@ -297,24 +264,15 @@ fn arg_reduce_rows_vec4_split_k_and_nan_ties_match_cpu() {
     let check_arg = |t: &Tensor, tag: &str| {
         let (max_c, min_c, tg) =
             (t.argmax(1, false).unwrap(), t.argmin(1, false).unwrap(), to_dev(t, dev, DType::F32));
-        for portable in [false, true] {
-            let _g = force_no_subgroups(portable);
+        for_portable(|portable| {
             assert_same(&tg.argmax(1, false).unwrap(), &max_c, &format!("argmax {tag} fb={portable}"));
             assert_same(&tg.argmin(1, false).unwrap(), &min_c, &format!("argmin {tag} fb={portable}"));
-        }
+        });
     };
+    #[rustfmt::skip]
     let arg_shapes = [
-        (4usize, 1usize),
-        (8, 31),
-        (8, 80),
-        (4, 129),
-        (4, 256),
-        (3, 257),
-        (3, 1028),
-        (1, 8192),
-        (2, 8193),
-        (1, 10007),
-        (2, 16388),
+        (4usize, 1usize), (8, 31), (8, 80), (4, 129), (4, 256), (3, 257), (3, 1028),
+        (1, 8192), (2, 8193), (1, 10007), (2, 16388),
     ];
     for &(rows, r) in &arg_shapes {
         check_arg(&randn(&[rows, r], 300 + r as u64), &format!("{rows}x{r}"));
@@ -391,12 +349,11 @@ fn reduce_var_fused_paths_and_edges_match_cpu() {
     for (i, &(shape, dim, lbl)) in cases.iter().enumerate() {
         let (x, tol) = (randn(shape, 700 + i as u64), if shape[dim] > 4000 { 1e-3 } else { 2e-4 });
         for unbiased in [false, true] {
-            for portable in [false, true] {
-                let _fg = force_no_subgroups(portable);
+            for_portable(|portable| {
                 check_one(dev, &x, tol, 2e-4, &format!("var {lbl} u={unbiased} fb={portable}"), move |t| {
                     t.var(dim, unbiased, false)
                 });
-            }
+            });
         }
     }
 
@@ -411,15 +368,14 @@ fn reduce_var_fused_paths_and_edges_match_cpu() {
     let pat_v: Vec<f32> = [a - 0.125, a, a, a + 0.125].into_iter().cycle().take(8192).collect();
     let shifted_pat = Tensor::from_vec(pat_v, [1, 8192]).unwrap();
     let shifted_rand = randn(&[2, 9000], 799).add_scalar(1e5).unwrap();
-    for portable in [false, true] {
-        let _fg = force_no_subgroups(portable);
+    for_portable(|_| {
         let gs = to_dev(&special, dev, DType::F32).var(1, true, false).unwrap();
         close_t(&gs, &special.var(1, true, false).unwrap(), 1e-5, "var split-k special");
         let gp = f32_v(&to_dev(&shifted_pat, dev, DType::F32).var(1, false, false).unwrap())[0];
         assert!((gp - 0.0078125).abs() < 1e-6);
         let gr = to_dev(&shifted_rand, dev, DType::F32).var(1, true, false).unwrap();
         close_t(&gr, &shifted_rand.var(1, true, false).unwrap(), 2e-3, "var split-k 1e5");
-    }
+    });
 
     let f = FreshCtx::new(dev);
     for (dims, expect) in [

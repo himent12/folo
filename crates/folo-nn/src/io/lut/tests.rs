@@ -223,7 +223,7 @@ fn initializer_rejects_wrong_fusion_status_and_unbacked_zero_extents() {
 }
 
 #[test]
-fn reject_bad_headers_before_allocating_weight_storage() {
+fn reject_bad_headers_corrupt_payloads_and_decode_order() {
     let d = block(4, false, true).0;
     for n in 0..d.len() {
         assert!(load(d[..n].to_vec()).is_err(), "length {n}");
@@ -233,12 +233,43 @@ fn reject_bad_headers_before_allocating_weight_storage() {
         bad[i] = value;
         assert!(load(bad).is_err(), "at {i}");
     }
-    let mut bad = d.clone();
-    bad[4..20].fill(255);
-    assert!(load(bad).is_err());
-    let mut bad = d;
-    bad.extend([0, 0]);
-    assert!(load(bad).is_err());
+    let (mut bad_dims, mut bad_tail) = (d.clone(), d);
+    bad_dims[4..20].fill(255);
+    bad_tail.extend([0, 0]);
+    assert!(load(bad_dims).is_err() && load(bad_tail).is_err());
+
+    let d5 = block(5, true, true).0;
+    let check = |bad| assert!(load(bad).unwrap().tensor("layer.weight").is_err());
+    let scales = HEADER + 62;
+    for (at, v) in [
+        (HEADER, f16::NAN),
+        (scales, f16::ZERO),
+        (scales, f16::NEG_ONE),
+        (scales, f16::MAX),
+        (d5.len() - 2, f16::INFINITY),
+    ] {
+        let mut bad = d5.clone();
+        bad[at..at + 2].copy_from_slice(&v.to_le_bytes());
+        check(bad);
+    }
+    let (mut padding, mut trailing) = (d5.clone(), d5.clone());
+    padding[d5.len() - 5] |= 0x80;
+    trailing.extend([0, 0]);
+    for bad in [padding, d5[..d5.len() - 2].to_vec(), trailing] {
+        check(bad);
+    }
+
+    let mut data = matrix(5, true, 128);
+    let (table, _) = Table::parse(&data).unwrap();
+    let block = Packed::Lookup(table);
+    let err = |buf: &[u8]| block.validate(buf).err().unwrap().to_string();
+    // A bad literal in group one precedes a zero scale in group three.
+    data[table.end_scales - 2..table.end_scales].fill(0);
+    assert!(err(&data).contains("invalid LUT1 group scale"));
+    data[table.end_codes..table.end_codes + 2].copy_from_slice(&f16::INFINITY.to_le_bytes());
+    assert!(err(&data).contains("nonfinite LUT1 weight"));
+    data[HEADER..HEADER + 2].copy_from_slice(&f16::NAN.to_le_bytes());
+    assert!(err(&data).contains("nonfinite LUT1 coefficient"));
 }
 
 #[test]
@@ -257,31 +288,6 @@ fn invalid_late_block_leaves_earlier_targets_untouched() {
         file.load(&smaller, &LoadOptions::partial(Purpose::Inference)).unwrap();
         assert_eq!(smaller.0[0].1.to_vec::<f32>().unwrap(), [1., -1.]);
     }
-}
-
-#[test]
-fn reject_corrupt_payloads_on_demand() {
-    let d = block(5, true, true).0;
-    let check = |bad| assert!(load(bad).unwrap().tensor("layer.weight").is_err());
-    let scales = HEADER + 62;
-    for (at, v) in [
-        (HEADER, f16::NAN),
-        (scales, f16::ZERO),
-        (scales, f16::NEG_ONE),
-        (scales, f16::MAX),
-        (d.len() - 2, f16::INFINITY),
-    ] {
-        let mut bad = d.clone();
-        bad[at..at + 2].copy_from_slice(&v.to_le_bytes());
-        check(bad);
-    }
-    let mut padding = d.clone();
-    padding[d.len() - 5] |= 0x80;
-    check(padding);
-    check(d[..d.len() - 2].to_vec());
-    let mut trailing = d;
-    trailing.extend([0, 0]);
-    check(trailing);
 }
 
 #[test]
@@ -557,21 +563,6 @@ fn direct_load_keeps_dtype_and_strided_copy_rules() {
             0
         )
     );
-}
-
-#[test]
-fn preflight_reports_first_error_in_decode_order() {
-    let mut data = matrix(5, true, 128);
-    let (table, _) = Table::parse(&data).unwrap();
-    let block = Packed::Lookup(table);
-    let error = |data: &[u8]| block.validate(data).err().unwrap().to_string();
-    // A bad literal in group one precedes a zero scale in group three.
-    data[table.end_scales - 2..table.end_scales].fill(0);
-    assert!(error(&data).contains("invalid LUT1 group scale"));
-    data[table.end_codes..table.end_codes + 2].copy_from_slice(&f16::INFINITY.to_le_bytes());
-    assert!(error(&data).contains("nonfinite LUT1 weight"));
-    data[HEADER..HEADER + 2].copy_from_slice(&f16::NAN.to_le_bytes());
-    assert!(error(&data).contains("nonfinite LUT1 coefficient"));
 }
 
 /// Enough packed bytes that several threads validate them.

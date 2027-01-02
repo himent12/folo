@@ -47,16 +47,37 @@ pub(crate) struct SgdParams {
     pub cautious_wd: bool,
 }
 
-macro_rules! avx2_dispatch {
-    ($call:expr) => {
+macro_rules! avx2_select {
+    ($avx2:expr, $scalar:expr) => {{
         #[cfg(target_arch = "x86_64")]
-        if std::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 checked above; caller verified all slice lengths.
-            return unsafe { $call };
+        {
+            if std::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 checked above; caller verified all slice lengths.
+                unsafe { $avx2 }
+            } else {
+                $scalar
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            $scalar
+        }
+    }};
+}
+pub(super) use avx2_select;
+
+#[cfg(target_arch = "x86_64")]
+macro_rules! avx2_loop8 {
+    ($i:ident, $n:expr, { $($body:tt)* }) => {
+        while $i + 8 <= $n {
+            // SAFETY: `$i + 8 <= $n` and caller verified all slice lengths.
+            unsafe { $($body)* }
+            $i += 8;
         }
     };
 }
-pub(super) use avx2_dispatch;
+#[cfg(target_arch = "x86_64")]
+pub(super) use avx2_loop8;
 
 #[cfg(target_arch = "x86_64")]
 macro_rules! avx2_unroll32 {
@@ -71,11 +92,7 @@ macro_rules! avx2_unroll32 {
             }
             $i += 32;
         }
-        while $i + 8 <= $n {
-            // SAFETY: `$i + 8 <= $n` and caller verified all slices have length `$n`.
-            unsafe { $step8!($i) };
-            $i += 8;
-        }
+        $crate::optim::simd::avx2_loop8!($i, $n, { $step8!($i) });
     };
 }
 #[cfg(target_arch = "x86_64")]
@@ -85,33 +102,37 @@ pub(super) use avx2_unroll32;
 fn sgd_slice<const DECOUPLED: bool>(p: &mut [f32], g: &[f32], buf: Option<&mut [f32]>, c: SgdParams) {
     assert_eq!(p.len(), g.len());
     let has_wd = c.wd != 0.0;
+    #[cfg(target_arch = "x86_64")]
+    let cwd = DECOUPLED && c.cautious_wd;
     match buf {
         Some(b) if c.mu != 0.0 => {
             assert_eq!(p.len(), b.len());
-            avx2_dispatch!({
-                let bp = b.as_mut_ptr();
-                match (has_wd, DECOUPLED && c.cautious_wd, c.nesterov) {
-                    (false, _, false) => sgd_avx2::<DECOUPLED, true, false, false, false>(p, g, bp, c),
-                    (false, _, true) => sgd_avx2::<DECOUPLED, true, false, false, true>(p, g, bp, c),
-                    (true, false, false) => sgd_avx2::<DECOUPLED, true, true, false, false>(p, g, bp, c),
-                    (true, false, true) => sgd_avx2::<DECOUPLED, true, true, false, true>(p, g, bp, c),
-                    (true, true, false) => sgd_avx2::<DECOUPLED, true, true, true, false>(p, g, bp, c),
-                    (true, true, true) => sgd_avx2::<DECOUPLED, true, true, true, true>(p, g, bp, c),
-                }
-            });
-            sgd_scalar::<DECOUPLED, true>(p, g, b, c, has_wd);
+            avx2_select!(
+                {
+                    let bp = b.as_mut_ptr();
+                    match (has_wd, cwd, c.nesterov) {
+                        (false, _, false) => sgd_avx2::<DECOUPLED, true, false, false, false>(p, g, bp, c),
+                        (false, _, true) => sgd_avx2::<DECOUPLED, true, false, false, true>(p, g, bp, c),
+                        (true, false, false) => sgd_avx2::<DECOUPLED, true, true, false, false>(p, g, bp, c),
+                        (true, false, true) => sgd_avx2::<DECOUPLED, true, true, false, true>(p, g, bp, c),
+                        (true, true, false) => sgd_avx2::<DECOUPLED, true, true, true, false>(p, g, bp, c),
+                        (true, true, true) => sgd_avx2::<DECOUPLED, true, true, true, true>(p, g, bp, c),
+                    }
+                },
+                sgd_scalar::<DECOUPLED, true>(p, g, b, c, has_wd)
+            );
         }
-        _ => {
-            avx2_dispatch!({
+        _ => avx2_select!(
+            {
                 let bp = std::ptr::null_mut();
-                match (has_wd, DECOUPLED && c.cautious_wd) {
+                match (has_wd, cwd) {
                     (false, _) => sgd_avx2::<DECOUPLED, false, false, false, false>(p, g, bp, c),
                     (true, false) => sgd_avx2::<DECOUPLED, false, true, false, false>(p, g, bp, c),
                     (true, true) => sgd_avx2::<DECOUPLED, false, true, true, false>(p, g, bp, c),
                 }
-            });
-            sgd_scalar::<DECOUPLED, false>(p, g, &mut [], c, has_wd);
-        }
+            },
+            sgd_scalar::<DECOUPLED, false>(p, g, &mut [], c, has_wd)
+        ),
     }
 }
 
@@ -219,15 +240,15 @@ unsafe fn sgd_avx2<
 
 /// AdamW update on contiguous CPU slices (PyTorch evaluation order).
 pub(crate) fn adamw_slice(p: &mut [f32], g: &[f32], m: &mut [f32], v: &mut [f32], c: AdamWParams) {
-    assert_eq!(p.len(), g.len());
-    assert_eq!(p.len(), m.len());
-    assert_eq!(p.len(), v.len());
-    avx2_dispatch!(if c.decay.is_some() {
-        adamw_avx2::<true>(p, g, m, v, c)
-    } else {
-        adamw_avx2::<false>(p, g, m, v, c)
-    });
-    adamw_scalar(p, g, m, v, c);
+    assert_eq!((p.len(), p.len(), p.len()), (g.len(), m.len(), v.len()));
+    avx2_select!(
+        if c.decay.is_some() {
+            adamw_avx2::<true>(p, g, m, v, c)
+        } else {
+            adamw_avx2::<false>(p, g, m, v, c)
+        },
+        adamw_scalar(p, g, m, v, c)
+    );
 }
 
 #[inline]

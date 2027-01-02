@@ -26,18 +26,10 @@ fn one_pass_norm_backward_matches_two_pass_and_cpu() {
     let Some((ctx, dev)) = alloc_private_dev() else { return };
     // Rows around the point where one pass takes over, chunks of 1 to 4 rows, widths of 1 to 8 units per lane, and
     // the first `vec4` and scalar rows too wide for it.
+    #[rustfmt::skip]
     let shapes: &[(usize, usize)] = &[
-        (255, 64),
-        (256, 64),
-        (257, 384),
-        (513, 1),
-        (600, 130),
-        (1031, 768),
-        (1540, 36),
-        (300, 1024),
-        (300, 1028),
-        (300, 255),
-        (300, 257),
+        (255, 64), (256, 64), (257, 384), (513, 1), (600, 130), (1031, 768),
+        (1540, 36), (300, 1024), (300, 1028), (300, 255), (300, 257),
     ];
     for (i, &(n, d)) in shapes.iter().enumerate() {
         let seed = 5200 + 10 * i as u64;

@@ -60,6 +60,12 @@ fn pooling_and_upsampling() {
     assert_close_t(gg.get(&gs).unwrap(), gc.get(&cs).unwrap(), 0.0, 1e-6, "avg_pool backward 1e38");
     check_one(dev, &Tensor::ones([1, 1, 4, 4]), 0.0, 0.0, "max_pool ties", |t| t.max_pool2d(2, 1, 0));
     check_one(dev, &x, 0.0, 0.0, "max_pool transposed", |t| t.transpose(2, 3)?.max_pool2d(3, 2, 1));
+    let backend = crate::backend::GpuBackend::new(crate::GpuContext::shared().unwrap(), dev);
+    let z = Tensor::zeros_with([1], DType::F32, dev).unwrap();
+    let bcast =
+        Layout::new(Shape::new(&[usize::MAX / 2 + 1, 2, 1, 1]), folo_core::DimVec::from_slice(&[0; 4]), 0);
+    let res = z.with_view(|v| backend.avg_pool2d(View::new(v.storage, &bcast), &p2d([1; 2], [1; 2], [0; 2])));
+    assert!(matches!(res, Err(folo_core::Error::Backend { .. })));
 }
 
 #[test]
@@ -426,16 +432,4 @@ fn upsample_2x2_strided_channel_slice_backward_parity_and_trace() {
         });
     }
     f.assert_registered();
-}
-
-#[test]
-fn pooling_rejects_plane_count_overflow_before_dispatch() {
-    let device = dev!();
-    let backend = crate::backend::GpuBackend::new(crate::GpuContext::shared().unwrap(), device);
-    let x = Tensor::zeros_with([1], DType::F32, device).unwrap();
-    let shape = Shape::new(&[usize::MAX / 2 + 1, 2, 1, 1]);
-    let broadcast = Layout::new(shape, folo_core::DimVec::from_slice(&[0; 4]), 0);
-    let result =
-        x.with_view(|v| backend.avg_pool2d(View::new(v.storage, &broadcast), &p2d([1; 2], [1; 2], [0; 2])));
-    assert!(matches!(result, Err(folo_core::Error::Backend { .. })));
 }

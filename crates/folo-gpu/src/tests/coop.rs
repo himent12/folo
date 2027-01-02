@@ -3,7 +3,9 @@
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use super::gemm::{TRANS, cpu_gemm, gemm_inputs, strided_desc};
-use super::{Rng, conv_desc, draw, sq, tensor, trace_names, upload_tensor, zeros};
+use super::{
+    Rng, assert_registered, conv_desc, draw, sq, tensor, trace_names, trace_with, upload_tensor, zeros,
+};
 use crate::kernels::coop::{self as coop_k, CoopConfig as CC};
 use crate::kernels::gemm::{self, BatchStrides, GemmBias, GemmDesc};
 use crate::{DType, GpuContext, GpuOptions, UnaryOp};
@@ -40,18 +42,10 @@ macro_rules! coop {
 pub(super) use coop;
 
 const U32: f64 = 1.0 / (1u64 << 23) as f64;
+#[rustfmt::skip]
 pub(super) const CONFIGS: [CC; 11] = [
-    CC::C128X128,
-    CC::C64X128,
-    CC::C64X128_S4,
-    CC::C128X64_S4,
-    CC::C64X64,
-    CC::C32X128,
-    CC::C32X64,
-    CC::C32X32,
-    CC::C16X256,
-    CC::C16X64,
-    CC::C16X32,
+    CC::C128X128, CC::C64X128, CC::C64X128_S4, CC::C128X64_S4, CC::C64X64,
+    CC::C32X128, CC::C32X64, CC::C32X32, CC::C16X256, CC::C16X64, CC::C16X32,
 ];
 
 pub(super) fn bound(y: f32, s: f64, k: usize, bias: f32, out: DType) -> f64 {
@@ -350,12 +344,13 @@ fn coop_rejects_misuse() {
 #[test]
 fn coop_gemm_thin_and_split_k_with_residual() {
     let (ctx, _g) = coop!();
-    // 1. Thin-M routing with tensor cores enabled (M <= 4 uses gemm_thin; M = 5..8 uses C16X32 coop).
-    for &(m, n, k, want_op) in &[
-        (1, 1536, 256, "gemm_thin"),
-        (4, 256, 680, "gemm_thin"),
-        (5, 256, 256, "coop_gemm"),
-        (8, 384, 384, "coop_gemm"),
+    // 1. Thin-M and Split-K routing through public `gemm::gemm` with tensor cores enabled.
+    for &(m, n, k, want_ops, check_parity) in &[
+        (1, 1536, 256, &["gemm_thin"][..], true),
+        (4, 256, 680, &["gemm_thin"], true),
+        (5, 256, 256, &["coop_gemm"], true),
+        (8, 384, 384, &["coop_gemm"], true),
+        (256, 256, 680, &["coop_gemm", "gemm_split_finish"], false),
     ] {
         let d =
             GemmDesc { bias: GemmBias::Col, act: UnaryOp::Silu, alpha: 0.75, ..fd(m, n, k, false, true, 1) };
@@ -368,22 +363,10 @@ fn coop_gemm_thin_and_split_k_with_residual() {
         let ops = trace_names(&ctx, || {
             gemm::gemm(&ctx, &d, ga.raw(), gb.raw(), Some(gbias.raw()), gc.raw()).unwrap()
         });
-        assert_eq!(ops, [want_op], "expected {want_op} for TC {m}x{n}x{k}, got {ops:?}");
-        run_gemm(&ctx, &d, DType::F16, None, true, 60 + m as u64);
-    }
-    // Verify plain Split-K dispatch routing through public `gemm::gemm` on tensor cores.
-    {
-        let d = GemmDesc { bias: GemmBias::Col, ..fd(256, 256, 680, false, true, 1) };
-        let (ga, gb, gbias, gc) = (
-            zeros(&ctx, 256 * 680, DType::F16),
-            zeros(&ctx, 256 * 680, DType::F16),
-            zeros(&ctx, 256, DType::F16),
-            zeros(&ctx, 256 * 256, DType::F16),
-        );
-        let ops = trace_names(&ctx, || {
-            gemm::gemm(&ctx, &d, ga.raw(), gb.raw(), Some(gbias.raw()), gc.raw()).unwrap()
-        });
-        assert_eq!(ops, ["coop_gemm", "gemm_split_finish"], "expected coop split-K, got {ops:?}");
+        assert_eq!(ops, want_ops, "TC {m}x{n}x{k}");
+        if check_parity {
+            run_gemm(&ctx, &d, DType::F16, None, true, 60 + m as u64);
+        }
     }
     // 2. Plain Split-K via coop_gemm (both F16 and F32 output, aligned and ragged N/K, batched).
     let split_shapes = [
@@ -399,10 +382,7 @@ fn coop_gemm_thin_and_split_k_with_residual() {
         };
         let d = GemmDesc { bias, bias_strides, act, alpha: 0.5, ..fd(m, n, k, ta, tb, batch) };
         let cfg = coop_k::pick_config(m, n, batch);
-        assert!(
-            gemm::split::plan(&d, (cfg.bm, cfg.bn, cfg.bk), true).0 > 1,
-            "expected coop split-K for {d:?} with {cfg:?}"
-        );
+        assert!(gemm::split::plan(&d, (cfg.bm, cfg.bn, cfg.bk), true).0 > 1, "{d:?} {cfg:?}");
         for out in [DType::F16, DType::F32] {
             run_gemm(&ctx, &d, out, None, false, 70 + i as u64);
         }
@@ -416,18 +396,14 @@ fn coop_gemm_thin_and_split_k_with_residual() {
             GemmDesc { bias: GemmBias::Col, act: UnaryOp::Silu, alpha: 0.5, ..fd(m, n, k, false, true, 1) };
         let cfg = coop_k::pick_config(m, n, 1);
         assert!(gemm::split::plan(&d, (cfg.bm, cfg.bn, cfg.bk), true).0 > 1);
-        let (a, b, bias) = gemm_inputs(&d, out, &mut rng);
-        let res = draw(&mut rng, m * n, 1.0, out);
-        // Reference: act(alpha * (A @ B^T) + bias + res).
-        let d_no_act = GemmDesc { act: UnaryOp::Identity, ..d.clone() };
-        let lin = cpu_gemm(&d_no_act, &a, &b, Some(&bias));
+        let ((a, b, bias), res) = (gemm_inputs(&d, out, &mut rng), draw(&mut rng, m * n, 1.0, out));
+        let lin = cpu_gemm(&GemmDesc { act: UnaryOp::Identity, ..d.clone() }, &a, &b, Some(&bias));
         let want: Vec<f32> = lin.iter().zip(&res).map(|(&x, &r)| d.act.apply(x + r)).collect();
         let (ga, gb) = (upload_tensor(&ctx, &a, DType::F16), upload_tensor(&ctx, &b, DType::F16));
         let (gbias, gres) = (upload_tensor(&ctx, &bias, out), upload_tensor(&ctx, &res, out));
         let gc = upload_tensor(&ctx, &vec![f32::NAN; m * n], out);
-        let (ran, ops) = {
-            ctx.trace_begin();
-            let ran = coop_k::encode_gemm_res(
+        let (ran, ops) = trace_with(&ctx, || {
+            coop_k::encode_gemm_res(
                 &ctx,
                 &d,
                 out,
@@ -438,18 +414,11 @@ fn coop_gemm_thin_and_split_k_with_residual() {
                 gc.raw(),
                 None,
             )
-            .unwrap();
-            let ops: Vec<&'static str> = ctx.trace_end().into_iter().map(|o| o.name).collect();
-            (ran, ops)
-        };
-        assert!(ran);
-        assert_eq!(ops, ["coop_gemm", "gemm_split_finish_res"], "expected residual split-K, got {ops:?}");
+            .unwrap()
+        });
+        assert!(ran && ops == ["coop_gemm", "gemm_split_finish_res"], "{ops:?}");
         let (atol, rtol) = if out == DType::F16 { (8e-3, 3e-3) } else { (3e-3, 2e-3) };
         super::assert_close(&gc.to_vec().unwrap(), &want, atol, rtol, "coop split-k residual");
     }
-    assert!(
-        ctx.kernels_without_registry().is_empty(),
-        "unregistered kernels: {:?}",
-        ctx.kernels_without_registry()
-    );
+    assert_registered(&ctx);
 }

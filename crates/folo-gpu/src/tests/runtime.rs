@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use super::pool::{pool1k, take_give};
 use super::vision::{check_lb_plain, lb_desc, make_taps};
-use super::{ADD_N, Rng, gpu, private_gpu, raw_buf, tensor, try_private_gpu, zeros};
+use super::{ADD_N, Rng, assert_lost, gpu, private_gpu, raw_buf, tensor, try_private_gpu, zeros};
 use crate::context::{asked_adapter, parse_backends, parse_switch};
 use crate::pipeline::{KernelDef, Params, Source, Spec};
 use crate::pool::{BufferPool, NEED_WINDOW};
@@ -207,7 +207,6 @@ fn release_memory_drops_staging_still_being_mapped() {
 #[test]
 fn lost_device_is_an_error_not_a_panic() {
     let _shared = gpu!();
-    let is_lost = |r: crate::Result<()>| matches!(r, Err(GpuError::DeviceLost(_)));
     let fresh = || {
         let ctx = GpuContext::new().unwrap();
         let buf = ctx.upload(&[1, 2, 3, 4]).unwrap();
@@ -216,11 +215,13 @@ fn lost_device_is_an_error_not_a_panic() {
         (ctx, buf)
     };
     let (ctx, _) = fresh();
-    assert!(is_lost(ctx.sync()) && ctx.lost_reason().is_some() && is_lost(ctx.sync()));
+    assert_lost(ctx.sync());
+    assert!(ctx.lost_reason().is_some());
+    assert_lost(ctx.sync());
     let (ctx, buf) = fresh();
-    assert!(is_lost(ctx.read(buf.raw(), 0, 4).map(|_| ())));
+    assert_lost(ctx.read(buf.raw(), 0, 4));
     let (ctx, _) = fresh();
-    assert!(is_lost(ctx.stage(&[7; 64]).map(|_| ())));
+    assert_lost(ctx.stage(&[7; 64]));
     assert!(crate::is_device_lost(&folo_core::Error::from(ctx.sync().unwrap_err())));
     assert!(!crate::is_device_lost(&folo_core::Error::from(GpuError::Wgpu("validation".into()))));
 }
@@ -237,8 +238,8 @@ fn map_outcome_prefers_a_recorded_loss() {
     assert!(matches!(ctx.map_outcome(Err("rejected".into())), Err(GpuError::Map(_))));
     ctx.destroy_device();
     assert!(ctx.sync().is_err());
-    assert!(matches!(ctx.map_outcome(Err("rejected".into())), Err(GpuError::DeviceLost(_))));
-    assert!(matches!(ctx.map_outcome(Ok(())), Err(GpuError::DeviceLost(_))));
+    assert_lost(ctx.map_outcome(Err("rejected".into())));
+    assert_lost(ctx.map_outcome(Ok(())));
 }
 
 #[test]
@@ -264,7 +265,7 @@ fn destroy_device_drains_after_profile_locks_are_released() {
     ctx.flush();
     assert!(ctx.lost_reason().is_some());
     assert!(check.try_recv().is_err(), "flush must not recurse into the second callback");
-    assert!(matches!(ctx.sync(), Err(GpuError::DeviceLost(_))));
+    assert_lost(ctx.sync());
     assert_eq!(check.try_recv(), Ok(true), "teardown callback needs both locks");
 }
 
@@ -281,9 +282,9 @@ fn profiling_context_survives_device_loss() {
     assert!(ctx.profile_take().iter().any(|r| r.label == "copy"));
     ctx.copy(a.raw(), 0, b.raw(), 0, 256);
     ctx.destroy_device();
-    assert!(matches!(ctx.sync(), Err(GpuError::DeviceLost(_))));
+    assert_lost(ctx.sync());
     ctx.copy(a.raw(), 0, b.raw(), 0, 256);
-    assert!(matches!(ctx.sync(), Err(GpuError::DeviceLost(_))));
+    assert_lost(ctx.sync());
     let _ = ctx.profile_take();
     assert!(ctx.profile_idle(), "a skipped readback must release its timestamp slots");
 }
@@ -315,7 +316,7 @@ fn waits_spin_then_block() {
     let ((s1, b1, _), (s2, b2, waited)) = (job(1, 4 << 20, 200), job(5_000_000, 4096, 50));
     assert!((s1, b1) == (0, 1) && (s2, b2) == (1, 0) && waited < Duration::from_secs(2));
     ctx.destroy_device();
-    assert!(matches!(ctx.sync(), Err(GpuError::DeviceLost(_))));
+    assert_lost(ctx.sync());
 }
 
 #[test]
@@ -433,16 +434,12 @@ fn default_vram_soft_limit_edge_cases() {
     use crate::context::default_vram_soft_limit;
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
-    for (total, want) in [
-        (0, 0),
-        (1, 1),
-        (128 * MIB, 64 * MIB),
-        (511 * MIB, 511 * MIB - (511 * MIB) / 2),
-        (512 * MIB, 256 * MIB),
-        (GIB, 768 * MIB),
-        (2 * GIB, 1792 * MIB),
-        (16 * GIB, 14 * GIB),
-    ] {
+    #[rustfmt::skip]
+    let cases = [
+        (0, 0), (1, 1), (128 * MIB, 64 * MIB), (511 * MIB, 511 * MIB - (511 * MIB) / 2),
+        (512 * MIB, 256 * MIB), (GIB, 768 * MIB), (2 * GIB, 1792 * MIB), (16 * GIB, 14 * GIB),
+    ];
+    for (total, want) in cases {
         assert_eq!(default_vram_soft_limit(total), want, "total={total}");
     }
 }

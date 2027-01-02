@@ -195,17 +195,13 @@ fn assert_slice_close(got: &[f32], want: &[f32], tol: f32, tag: &str) {
 #[test]
 fn rope2d_bitwise_parity_all_widths_layouts_and_special_values() -> Result<()> {
     let mut rng = Rng::seed(9001);
-    for &(b, heads, gh, gw, d) in &[
-        (1usize, 1usize, 3usize, 5usize, 4usize),
-        (1, 1, 17, 19, 12),
-        (1, 1, 7, 9, 28),   // q = 7: hits 4-wide SSE + 3-scalar tail
-        (1, 1, 64, 32, 64), // parallel with b=1, heads=1 (>= ROPE_PAR_MIN)
-        (1, 4, 16, 16, 48),
-        (2, 3, 15, 17, 64),
-        (1, 2, 16, 16, 80),
-        (1, 2, 16, 16, 96),
-        (1, 2, 16, 16, 128),
-    ] {
+    #[rustfmt::skip]
+    let shapes = [
+        (1usize, 1usize, 3usize, 5usize, 4usize), (1, 1, 17, 19, 12), (1, 1, 7, 9, 28),
+        (1, 1, 64, 32, 64), (1, 4, 16, 16, 48), (2, 3, 15, 17, 64), (1, 2, 16, 16, 80),
+        (1, 2, 16, 16, 96), (1, 2, 16, 16, 128),
+    ];
+    for &(b, heads, gh, gw, d) in &shapes {
         let x = Tensor::randn([b, heads, gh * gw, d], 0.0, 1.3, &mut rng);
         let (ch, sh, cw, sw) = make_tables(gh, gw, d / 4, &mut rng);
         let (xv, chv, shv, cwv, swv) = (to_f32(&x), to_f32(&ch), to_f32(&sh), to_f32(&cw), to_f32(&sw));
@@ -285,32 +281,24 @@ fn rope2d_bitwise_parity_all_widths_layouts_and_special_values() -> Result<()> {
 #[test]
 fn qkv_forward_parity_all_modes_widths_extremes_and_grad_invariance() -> Result<()> {
     let mut rng = Rng::seed(9002);
-    for &(b, h, gh, gw, hd) in &[
-        (1usize, 1usize, 3usize, 4usize, 4usize),
-        (2, 3, 4, 5, 12),
-        (1, 2, 5, 6, 28), // q = 7: hits 4-wide + 3-scalar tail inside QKV
-        (1, 4, 8, 8, 32),
-        (1, 4, 16, 16, 48),
-        (2, 4, 16, 16, 64),
-        (1, 12, 8, 8, 64), // H > 8 head-blocking path
-        (1, 2, 16, 16, 96),
-        (1, 2, 16, 16, 128),
-        (1, 2, 4, 4, 260), // hd > 256 and non-multiple-of-8
-    ] {
+    #[rustfmt::skip]
+    let qkv_shapes = [
+        (1usize, 1usize, 3usize, 4usize, 4usize), (2, 3, 4, 5, 12), (1, 2, 5, 6, 28), (1, 4, 8, 8, 32),
+        (1, 4, 16, 16, 48), (2, 4, 16, 16, 64), (1, 12, 8, 8, 64), (1, 2, 16, 16, 96),
+        (1, 2, 16, 16, 128), (1, 2, 4, 4, 260),
+    ];
+    for &(b, h, gh, gw, hd) in &qkv_shapes {
         let n = gh * gw;
         let (qkv, wq, wk, ch, sh, cw, sw) = make_qkv(b, h, gh, gw, hd, 1.1, &mut rng);
         let (qv, wqv, wkv) = (to_f32(&qkv), to_f32(&wq), to_f32(&wk));
         let (chv, shv, cwv, swv) = (to_f32(&ch), to_f32(&sh), to_f32(&cw), to_f32(&sw));
-
-        for (qk_norm, use_w, use_rope, save_rstd) in [
-            (false, false, false, false),
-            (false, false, true, false),
-            (true, false, false, true),
-            (true, true, false, false),
-            (true, false, true, true),
-            (true, true, true, true),
+        #[rustfmt::skip]
+        let modes = [
+            (false, false, false, false), (false, false, true, false), (true, false, false, true),
+            (true, true, false, false), (true, false, true, true), (true, true, true, true),
             (true, true, true, false),
-        ] {
+        ];
+        for (qk_norm, use_w, use_rope, save_rstd) in modes {
             let p = mk_params(
                 (b, n, h, hd),
                 qk_norm,
@@ -446,20 +434,17 @@ fn qkv_backward_matches_composite_across_shapes_partial_grads_and_f16() -> Resul
         Ok(present)
     };
     let mut rng = Rng::seed(9003);
-    for &(b, h, gh, gw, hd) in &[
-        (1usize, 2usize, 3usize, 4usize, 4usize),
-        (2, 3, 4, 5, 12),
-        (1, 4, 16, 16, 48), // parallel n_blocks > 1
-        (2, 4, 16, 16, 64), // parallel n_blocks > 1
-        (1, 2, 16, 16, 128),
-        (1, 2, 8, 8, 260), // hd > 256 + non-multiple-of-8 + parallel n_blocks > 1
-        (1, 2, 4, 4, 288), // hd > 256 serial
-    ] {
+    #[rustfmt::skip]
+    let bwd_shapes = [
+        (1usize, 2usize, 3usize, 4usize, 4usize), (2, 3, 4, 5, 12), (1, 4, 16, 16, 48),
+        (2, 4, 16, 16, 64), (1, 2, 16, 16, 128), (1, 2, 8, 8, 260), (1, 2, 4, 4, 288),
+    ];
+    for &(b, h, gh, gw, hd) in &bwd_shapes {
         let n = gh * gw;
         let (qkv, wq, wk, ch, sh, cw, sw) = make_qkv(b, h, gh, gw, hd, 1.0, &mut rng);
         let [dq, dk, dv] = [0, 1, 2].map(|_| Tensor::randn([b, h, n, hd], 0.0, 0.7, &mut rng));
-
-        for (qk_norm, use_w, use_rope, g_mask, need) in [
+        #[rustfmt::skip]
+        let bwd_modes = [
             (true, true, true, [true, true, true], [true, true, true]),
             (true, true, true, [true, false, false], [true, true, false]),
             (true, true, true, [false, true, false], [true, false, true]),
@@ -470,7 +455,8 @@ fn qkv_backward_matches_composite_across_shapes_partial_grads_and_f16() -> Resul
             (false, false, true, [true, true, true], [true, false, false]),
             (false, false, false, [true, false, true], [true, false, false]),
             (true, true, true, [false, false, false], [true, true, true]),
-        ] {
+        ];
+        for (qk_norm, use_w, use_rope, g_mask, need) in bwd_modes {
             let p = mk_params(
                 (b, n, h, hd),
                 qk_norm,

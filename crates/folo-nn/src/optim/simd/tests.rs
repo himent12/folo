@@ -33,18 +33,14 @@ fn avx2_kernels_match_scalar_bitwise() {
         let b0: Vec<f32> = (0..n).map(|i| i as f32 * 0.03 - 0.5).collect();
         let v0: Vec<f32> = (0..n).map(|i| i as f32 * 0.02 + 0.01).collect();
 
-        for (dec, wd, cwd, nest) in [
-            (false, 0.0, false, false),
-            (false, 0.0, false, true),
-            (false, 5e-4, false, false),
-            (false, 5e-4, false, true),
-            (true, 0.0, false, false),
-            (true, 0.0, false, true),
-            (true, 1e-4, false, false),
-            (true, 1e-4, false, true),
-            (true, 1e-4, true, false),
+        #[rustfmt::skip]
+        let sgd_cases = [
+            (false, 0.0, false, false), (false, 0.0, false, true), (false, 5e-4, false, false),
+            (false, 5e-4, false, true), (true, 0.0, false, false), (true, 0.0, false, true),
+            (true, 1e-4, false, false), (true, 1e-4, false, true), (true, 1e-4, true, false),
             (true, 1e-4, true, true),
-        ] {
+        ];
+        for (dec, wd, cwd, nest) in sgd_cases {
             let c = SgdParams { lr: 0.01, mu: 0.9, wd, nesterov: nest, cautious_wd: cwd };
             let ((mut ps, mut bs), (mut pv, mut bv)) = ((p0.clone(), b0.clone()), (p0.clone(), b0.clone()));
             let (mut ns, mut nv, c0) = (p0.clone(), p0.clone(), SgdParams { mu: 0.0, ..c });
@@ -65,16 +61,7 @@ fn avx2_kernels_match_scalar_bitwise() {
         }
 
         for decay in [None, Some(0.999)] {
-            let c = AdamWParams {
-                decay,
-                b1: 0.9,
-                one_minus_b1: 0.1,
-                b2: 0.999,
-                one_minus_b2: 0.001,
-                step_size: 0.005,
-                bc2_sqrt: 0.5,
-                eps: 1e-8,
-            };
+            let c = adamw_params(decay, 0.9, 0.999, 0.5, 1e-8);
             let ((mut ps, mut ms, mut vs), (mut pv, mut mv, mut vv)) =
                 ((p0.clone(), b0.clone(), v0.clone()), (p0.clone(), b0.clone(), v0.clone()));
             adamw_scalar(&mut ps, &g0, &mut ms, &mut vs, c);
@@ -164,6 +151,20 @@ fn scaled_sum_sq_extreme_and_nonfinite() {
     assert!(nan.merge(inf).norm().is_nan() && inf.merge(nan).norm().is_nan());
 }
 
+/// Construct [`AdamWParams`] with `step_size = 0.005` and derived `1 - b1`, `1 - b2`.
+fn adamw_params(decay: Option<f32>, b1: f32, b2: f32, bc2_sqrt: f32, eps: f32) -> AdamWParams {
+    AdamWParams {
+        decay,
+        b1,
+        one_minus_b1: 1.0 - b1,
+        b2,
+        one_minus_b2: 1.0 - b2,
+        step_size: 0.005,
+        bc2_sqrt,
+        eps,
+    }
+}
+
 /// Bits, with one value for every NaN: which operand's payload survives is up to the compiler.
 fn canonical(v: &[f32]) -> Vec<u32> {
     v.iter().map(|x| if x.is_nan() { f32::NAN.to_bits() } else { x.to_bits() }).collect()
@@ -175,25 +176,10 @@ fn triples(values: &[f32], run: usize) -> [Vec<f32>; 3] {
     [1, k, k * k].map(|stride| (0..k * k * k * run).map(|i| values[i / run / stride % k]).collect())
 }
 
+#[rustfmt::skip]
 const EDGES: [f32; 18] = [
-    0.0,
-    -0.0,
-    1e-45,
-    -1e-45,
-    f32::MIN_POSITIVE,
-    -3e-30,
-    5.4e-20,
-    -5.5e-20,
-    1e-3,
-    -0.7,
-    2.0,
-    1.8e19,
-    -1.9e19,
-    f32::MAX,
-    f32::MIN,
-    f32::INFINITY,
-    f32::NEG_INFINITY,
-    f32::NAN,
+    0.0, -0.0, 1e-45, -1e-45, f32::MIN_POSITIVE, -3e-30, 5.4e-20, -5.5e-20, 1e-3,
+    -0.7, 2.0, 1.8e19, -1.9e19, f32::MAX, f32::MIN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN,
 ];
 
 #[test]
@@ -216,16 +202,7 @@ fn cautious_kernels_match_the_scalar_loops() {
             (1e30, 1e-12, 0.5, 0.5, None),
             (1e-8, 0.0, 0.0, 1.0, None),
         ] {
-            let k = AdamWParams {
-                decay,
-                b1,
-                one_minus_b1: 1.0 - b1,
-                b2,
-                one_minus_b2: 1.0 - b2,
-                step_size: 0.005,
-                bc2_sqrt,
-                eps,
-            };
+            let k = adamw_params(decay, b1, b2, bc2_sqrt, eps);
             let (p0, m0) = (c.clone(), if b1 == 0.0 { b.clone() } else { c.clone() });
             let ((mut p, mut m, mut v), (mut p2, mut m2, mut v2)) =
                 ((p0.clone(), m0.clone(), b.clone()), (p0, m0, b.clone()));

@@ -5,7 +5,7 @@ use folo_core::backend::UnaryOp;
 use folo_core::{DType, Device as Dev, Tensor as T, autocast, no_grad};
 
 use super::backend::{FreshCtx, assert_close_t, dev, randn};
-use super::{dev16, f32_v, on_dev, on16, q_tensor, sg_guard as norm_guard};
+use super::{dev16, f32_v, for_portable, on_dev, on16, q_tensor, sg_guard as norm_guard};
 
 pub(crate) type Tol = (f32, f32);
 pub(crate) type RunCfg = Option<(T, T, f64)>;
@@ -235,25 +235,23 @@ fn batch_norm_subgroups_and_portable_fallback_agree() {
         let ir = (vals.iter().map(|&v| (v as f64 - mr).powi(2)).sum::<f64>() / n as f64 + 1e-5).sqrt().recip()
             as f32;
         let x = on_dev(T::from_vec(vals, [1, 1, 1, n]).unwrap(), dev);
-        for fb in [false, true] {
-            let _g = norm_guard(fb);
+        for_portable(|_| {
             let [mv, iv, _] = bn_plain(dev, &x, 1, 1e-5, None);
             assert!(mv[0].is_finite() && (mv[0] - mr as f32).abs() <= 1e-4 * (mr.abs() as f32).max(1.0));
             assert!(iv[0].is_finite() && iv[0] > 0.0 && (iv[0] - ir).abs() <= 1e-3 * ir);
-        }
+        });
     }
     let exp_inv = (1e-5f64).sqrt().recip() as f32;
     for (dt, val) in [(DType::F16, 65504.0f32), (DType::F32, 1e37f32)] {
         let x = on_dev(T::from_vec(vec![val; 3], [1, 1, 1, 3]).unwrap(), dev).to_dtype(dt).unwrap();
-        for fb in [false, true] {
-            let _g = norm_guard(fb);
+        for_portable(|_| {
             let [mv, iv, yv] = bn_plain(dev, &x, 1, 1e-5, None);
             assert!(
                 mv[0] == val
                     && (iv[0] - exp_inv).abs() <= 1e-3 * exp_inv
                     && yv.iter().all(|&v| v.abs() < 1e-4)
             );
-        }
+        });
     }
 
     let ins = bn_inputs([4, 2, 64, 320], 51, 1.0, 25.0, false).map(|t| on_dev(t, dev));
@@ -385,8 +383,7 @@ fn batch_norm_streaming_fused_matches_cpu_f32_and_f16() {
     let data: Vec<f32> =
         (0..c * hw).map(|k| if k % hw < hw / 2 { 10_000_000.0 } else { 10_000_002.0 }).collect();
     let x = on_dev(T::from_vec(data, [1, c, 1, hw]).unwrap(), dev);
-    for fb in [false, true] {
-        let _g = norm_guard(fb);
+    for_portable(|_| {
         let (rm, rv) = (on_dev(T::zeros([c]), dev), on_dev(T::zeros([c]), dev));
         let [mv, iv, yv] = bn_plain(dev, &x, c, 1e-3, Some((&rm, &rv, 1.0)));
         assert!(
@@ -396,7 +393,7 @@ fn batch_norm_streaming_fused_matches_cpu_f32_and_f16() {
                 && (yv[hw - 1] - wi).abs() < 1e-4
         );
         assert!((f32_v(&rm)[0] - 10_000_001.0).abs() < 1e-3 && (f32_v(&rv)[0] - 1.0).abs() < 1e-3);
-    }
+    });
 }
 
 #[test]

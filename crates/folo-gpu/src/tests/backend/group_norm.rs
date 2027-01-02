@@ -12,17 +12,13 @@ use crate::tests::{alloc_private_dev, raw_buf, trace_with};
 #[test]
 fn group_norm_matches_cpu_all_paths() {
     let dev = dev!();
+    #[rustfmt::skip]
     let cases: &[([usize; 4], usize, &str)] = &[
-        ([2, 8, 4, 4], 4, "hw_vec4 cached"),
-        ([1, 4, 1, 1], 1, "vec4 cross-ch hw=1"),
-        ([2, 4, 1, 2], 2, "vec4 cross-ch hw=2"),
-        ([2, 8, 1, 3], 2, "vec4 cross-ch hw=3"),
-        ([2, 4, 2, 3], 2, "vec4 cross-ch hw=6"),
-        ([2, 6, 3, 5], 3, "scalar cached"),
-        ([1, 16, 64, 20], 4, "hw_vec4 uncached"),
-        ([1, 8, 33, 33], 2, "vec4 cross-ch uncached"),
-        ([1, 3, 33, 35], 3, "scalar uncached"),
-        ([8, 8, 32, 32], 4, "split-k dwb_vec4"),
+        ([2, 8, 4, 4], 4, "hw_vec4 cached"), ([1, 4, 1, 1], 1, "vec4 cross-ch hw=1"),
+        ([2, 4, 1, 2], 2, "vec4 cross-ch hw=2"), ([2, 8, 1, 3], 2, "vec4 cross-ch hw=3"),
+        ([2, 4, 2, 3], 2, "vec4 cross-ch hw=6"), ([2, 6, 3, 5], 3, "scalar cached"),
+        ([1, 16, 64, 20], 4, "hw_vec4 uncached"), ([1, 8, 33, 33], 2, "vec4 cross-ch uncached"),
+        ([1, 3, 33, 35], 3, "scalar uncached"), ([8, 8, 32, 32], 4, "split-k dwb_vec4"),
         ([4, 4, 25, 25], 2, "split-k scalar"),
     ];
     for (idx, &(shape, g, label)) in cases.iter().enumerate() {

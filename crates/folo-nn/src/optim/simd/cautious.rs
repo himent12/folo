@@ -3,7 +3,9 @@
 //! The rescaling factor `n / max(active, 1)` needs the number of agreeing coordinates first, so each update is two
 //! passes: advance the state and count, then recompute the update and apply it.
 
-use super::{AdamWParams, SgdParams, avx2_dispatch};
+#[cfg(target_arch = "x86_64")]
+use super::avx2_loop8;
+use super::{AdamWParams, SgdParams, avx2_select};
 
 #[inline]
 fn same_sign(u: f32, g: f32) -> bool {
@@ -55,15 +57,10 @@ pub(crate) fn adamw_cautious_slice(p: &mut [f32], g: &[f32], m: &mut [f32], v: &
     let n = p.len();
     assert_eq!((n, n, n), (g.len(), m.len(), v.len()));
     if n > 0 {
-        let active = adamw_advance(g, m, v, c);
-        adamw_apply(p, g, m, v, c, neg_step(n, active, c.step_size));
+        let active = avx2_select!(adamw_advance_avx2(g, m, v, c), adamw_advance_scalar(g, m, v, c));
+        let step = neg_step(n, active, c.step_size);
+        avx2_select!(adamw_apply_avx2(p, g, m, v, c, step), adamw_apply_scalar(p, g, m, v, c, step));
     }
-}
-
-/// Update the moments and count the coordinates whose update agrees with `g`.
-fn adamw_advance(g: &[f32], m: &mut [f32], v: &mut [f32], c: AdamWParams) -> usize {
-    avx2_dispatch!(adamw_advance_avx2(g, m, v, c));
-    adamw_advance_scalar(g, m, v, c)
 }
 
 #[inline]
@@ -95,31 +92,27 @@ unsafe fn adamw_advance_avx2(g: &[f32], m: &mut [f32], v: &mut [f32], c: AdamWPa
     let (m_min, abs) = (_mm256_set1_ps(2f32.powi(-64)), _mm256_set1_ps(f32::from_bits(0x7fff_ffff)));
     let zero = _mm256_setzero_ps();
     let (mut count, mut i) = (_mm256_setzero_si256(), 0);
-    while i + 8 <= n {
-        // SAFETY: `i + 8 <= n`, the length of all three slices.
-        unsafe {
-            let vg = _mm256_loadu_ps(g_ptr.add(i));
-            let nm = _mm256_add_ps(_mm256_mul_ps(b1, _mm256_loadu_ps(m_ptr.add(i))), _mm256_mul_ps(b1c, vg));
-            let g2 = _mm256_mul_ps(vg, vg);
-            let nv = _mm256_add_ps(_mm256_mul_ps(b2, _mm256_loadu_ps(v_ptr.add(i))), _mm256_mul_ps(b2c, g2));
-            _mm256_storeu_ps(m_ptr.add(i), nm);
-            _mm256_storeu_ps(v_ptr.add(i), nv);
-            let sure = _mm256_and_ps(
-                _mm256_or_ps(
-                    _mm256_cmp_ps::<_CMP_GE_OQ>(_mm256_and_ps(nm, abs), m_min),
-                    _mm256_cmp_ps::<_CMP_EQ_OQ>(nm, zero),
-                ),
-                _mm256_and_ps(_mm256_cmp_ps::<_CMP_GE_OQ>(nv, zero), _mm256_cmp_ps::<_CMP_LE_OQ>(nv, v_max)),
-            );
-            let u = if _mm256_movemask_ps(sure) == 0xff {
-                nm
-            } else {
-                _mm256_div_ps(nm, _mm256_add_ps(_mm256_div_ps(_mm256_sqrt_ps(nv), bc2_sqrt), eps))
-            };
-            add_lanes!(count, same_sign_mask!(u, vg));
-        }
-        i += 8;
-    }
+    avx2_loop8!(i, n, {
+        let vg = _mm256_loadu_ps(g_ptr.add(i));
+        let nm = _mm256_add_ps(_mm256_mul_ps(b1, _mm256_loadu_ps(m_ptr.add(i))), _mm256_mul_ps(b1c, vg));
+        let g2 = _mm256_mul_ps(vg, vg);
+        let nv = _mm256_add_ps(_mm256_mul_ps(b2, _mm256_loadu_ps(v_ptr.add(i))), _mm256_mul_ps(b2c, g2));
+        _mm256_storeu_ps(m_ptr.add(i), nm);
+        _mm256_storeu_ps(v_ptr.add(i), nv);
+        let sure = _mm256_and_ps(
+            _mm256_or_ps(
+                _mm256_cmp_ps::<_CMP_GE_OQ>(_mm256_and_ps(nm, abs), m_min),
+                _mm256_cmp_ps::<_CMP_EQ_OQ>(nm, zero),
+            ),
+            _mm256_and_ps(_mm256_cmp_ps::<_CMP_GE_OQ>(nv, zero), _mm256_cmp_ps::<_CMP_LE_OQ>(nv, v_max)),
+        );
+        let u = if _mm256_movemask_ps(sure) == 0xff {
+            nm
+        } else {
+            _mm256_div_ps(nm, _mm256_add_ps(_mm256_div_ps(_mm256_sqrt_ps(nv), bc2_sqrt), eps))
+        };
+        add_lanes!(count, same_sign_mask!(u, vg));
+    });
     lane_sum(count) + adamw_advance_scalar(&g[i..], &mut m[i..], &mut v[i..], c)
 }
 
@@ -131,11 +124,6 @@ fn lane_sum(count: std::arch::x86_64::__m256i) -> usize {
     // SAFETY: `lanes` holds 32 bytes.
     unsafe { std::arch::x86_64::_mm256_storeu_si256(lanes.as_mut_ptr().cast(), count) };
     lanes.iter().map(|&c| c as usize).sum()
-}
-
-fn adamw_apply(p: &mut [f32], g: &[f32], m: &[f32], v: &[f32], c: AdamWParams, neg_step: f32) {
-    avx2_dispatch!(adamw_apply_avx2(p, g, m, v, c, neg_step));
-    adamw_apply_scalar(p, g, m, v, c, neg_step);
 }
 
 #[inline]
@@ -166,21 +154,17 @@ unsafe fn adamw_apply_avx2(p: &mut [f32], g: &[f32], m: &[f32], v: &[f32], c: Ad
     let (bc2_sqrt, eps) = (_mm256_set1_ps(c.bc2_sqrt), _mm256_set1_ps(c.eps));
     let (decay, step) = (_mm256_set1_ps(c.decay.unwrap_or(1.0)), _mm256_set1_ps(neg_step));
     let mut i = 0;
-    while i + 8 <= n {
-        // SAFETY: `i + 8 <= n`, the length of all four slices.
-        unsafe {
-            let mut vp = _mm256_loadu_ps(p_ptr.add(i));
-            if c.decay.is_some() {
-                vp = _mm256_mul_ps(vp, decay);
-            }
-            let root = _mm256_sqrt_ps(_mm256_loadu_ps(v.as_ptr().add(i)));
-            let denom = _mm256_add_ps(_mm256_div_ps(root, bc2_sqrt), eps);
-            let u = _mm256_div_ps(_mm256_loadu_ps(m.as_ptr().add(i)), denom);
-            let u = masked_ps!(u, _mm256_loadu_ps(g.as_ptr().add(i)));
-            _mm256_storeu_ps(p_ptr.add(i), _mm256_add_ps(vp, _mm256_mul_ps(u, step)));
+    avx2_loop8!(i, n, {
+        let mut vp = _mm256_loadu_ps(p_ptr.add(i));
+        if c.decay.is_some() {
+            vp = _mm256_mul_ps(vp, decay);
         }
-        i += 8;
-    }
+        let root = _mm256_sqrt_ps(_mm256_loadu_ps(v.as_ptr().add(i)));
+        let denom = _mm256_add_ps(_mm256_div_ps(root, bc2_sqrt), eps);
+        let u = _mm256_div_ps(_mm256_loadu_ps(m.as_ptr().add(i)), denom);
+        let u = masked_ps!(u, _mm256_loadu_ps(g.as_ptr().add(i)));
+        _mm256_storeu_ps(p_ptr.add(i), _mm256_add_ps(vp, _mm256_mul_ps(u, step)));
+    });
     adamw_apply_scalar(&mut p[i..], &g[i..], &m[i..], &v[i..], c, neg_step);
 }
 
@@ -208,26 +192,28 @@ fn sgd_cautious_slice<const DECOUPLED: bool>(
     match buf {
         Some(b) if c.mu != 0.0 => {
             assert_eq!(n, b.len());
-            let active = sgd_advance::<DECOUPLED, true>(p, g, b, c);
-            sgd_apply::<DECOUPLED, true>(p, g, b, c, neg_step(n, active, c.lr));
+            let active = avx2_select!(
+                sgd_advance_avx2::<DECOUPLED, true>(p, g, b, c),
+                sgd_advance_scalar::<DECOUPLED, true>(p, g, b, c)
+            );
+            let step = neg_step(n, active, c.lr);
+            avx2_select!(
+                sgd_apply_avx2::<DECOUPLED, true>(p, g, b, c, step),
+                sgd_apply_scalar::<DECOUPLED, true>(p, g, b, c, step)
+            );
         }
         _ => {
-            let active = sgd_advance::<DECOUPLED, false>(p, g, &mut [], c);
-            sgd_apply::<DECOUPLED, false>(p, g, &[], c, neg_step(n, active, c.lr));
+            let active = avx2_select!(
+                sgd_advance_avx2::<DECOUPLED, false>(p, g, &mut [], c),
+                sgd_advance_scalar::<DECOUPLED, false>(p, g, &mut [], c)
+            );
+            let step = neg_step(n, active, c.lr);
+            avx2_select!(
+                sgd_apply_avx2::<DECOUPLED, false>(p, g, &[], c, step),
+                sgd_apply_scalar::<DECOUPLED, false>(p, g, &[], c, step)
+            );
         }
     }
-}
-
-/// Update the momentum buffer (with `MOM`) and count the coordinates whose update agrees with the reference
-/// direction.
-fn sgd_advance<const DECOUPLED: bool, const MOM: bool>(
-    p: &[f32],
-    g: &[f32],
-    b: &mut [f32],
-    c: SgdParams,
-) -> usize {
-    avx2_dispatch!(sgd_advance_avx2::<DECOUPLED, MOM>(p, g, b, c));
-    sgd_advance_scalar::<DECOUPLED, MOM>(p, g, b, c)
 }
 
 #[inline]
@@ -266,36 +252,21 @@ unsafe fn sgd_advance_avx2<const DECOUPLED: bool, const MOM: bool>(
     let (n, b_ptr) = (p.len(), b.as_mut_ptr());
     let (wd, mu) = (_mm256_set1_ps(c.wd), _mm256_set1_ps(c.mu));
     let (mut count, mut i) = (_mm256_setzero_si256(), 0);
-    while i + 8 <= n {
-        // SAFETY: `i + 8 <= n`, the length of `p`, `g` and (with `MOM`) `b`.
-        unsafe {
-            let mut d = _mm256_loadu_ps(g.as_ptr().add(i));
-            if !DECOUPLED && c.wd != 0.0 {
-                d = _mm256_add_ps(d, _mm256_mul_ps(wd, _mm256_loadu_ps(p.as_ptr().add(i))));
-            }
-            let mut u = d;
-            if MOM {
-                let nb = _mm256_add_ps(_mm256_mul_ps(mu, _mm256_loadu_ps(b_ptr.add(i))), d);
-                _mm256_storeu_ps(b_ptr.add(i), nb);
-                u = if c.nesterov { _mm256_add_ps(d, _mm256_mul_ps(mu, nb)) } else { nb };
-            }
-            add_lanes!(count, same_sign_mask!(u, d));
+    avx2_loop8!(i, n, {
+        let mut d = _mm256_loadu_ps(g.as_ptr().add(i));
+        if !DECOUPLED && c.wd != 0.0 {
+            d = _mm256_add_ps(d, _mm256_mul_ps(wd, _mm256_loadu_ps(p.as_ptr().add(i))));
         }
-        i += 8;
-    }
+        let mut u = d;
+        if MOM {
+            let nb = _mm256_add_ps(_mm256_mul_ps(mu, _mm256_loadu_ps(b_ptr.add(i))), d);
+            _mm256_storeu_ps(b_ptr.add(i), nb);
+            u = if c.nesterov { _mm256_add_ps(d, _mm256_mul_ps(mu, nb)) } else { nb };
+        }
+        add_lanes!(count, same_sign_mask!(u, d));
+    });
     let rest = if MOM { &mut b[i..] } else { b };
     lane_sum(count) + sgd_advance_scalar::<DECOUPLED, MOM>(&p[i..], &g[i..], rest, c)
-}
-
-fn sgd_apply<const DECOUPLED: bool, const MOM: bool>(
-    p: &mut [f32],
-    g: &[f32],
-    b: &[f32],
-    c: SgdParams,
-    neg_lr: f32,
-) {
-    avx2_dispatch!(sgd_apply_avx2::<DECOUPLED, MOM>(p, g, b, c, neg_lr));
-    sgd_apply_scalar::<DECOUPLED, MOM>(p, g, b, c, neg_lr);
 }
 
 #[inline]
@@ -339,33 +310,29 @@ unsafe fn sgd_apply_avx2<const DECOUPLED: bool, const MOM: bool>(
     let (n, p_ptr, has_wd) = (p.len(), p.as_mut_ptr(), c.wd != 0.0);
     let (wd, mu, step) = (_mm256_set1_ps(c.wd), _mm256_set1_ps(c.mu), _mm256_set1_ps(neg_lr));
     let mut i = 0;
-    while i + 8 <= n {
-        // SAFETY: `i + 8 <= n`, the length of `p`, `g` and (with `MOM`) `b`.
-        unsafe {
-            let vp = _mm256_loadu_ps(p_ptr.add(i));
-            let mut d = _mm256_loadu_ps(g.as_ptr().add(i));
-            if !DECOUPLED && has_wd {
-                d = _mm256_add_ps(d, _mm256_mul_ps(wd, vp));
-            }
-            let mut u = d;
-            if MOM {
-                let vb = _mm256_loadu_ps(b.as_ptr().add(i));
-                u = if c.nesterov { _mm256_add_ps(d, _mm256_mul_ps(mu, vb)) } else { vb };
-            }
-            let u = masked_ps!(u, d);
-            let mut np = _mm256_add_ps(vp, _mm256_mul_ps(u, step));
-            if DECOUPLED && has_wd {
-                let mut decay = _mm256_mul_ps(wd, vp);
-                if c.cautious_wd {
-                    let shrinks = _mm256_cmp_ps::<_CMP_GT_OQ>(_mm256_mul_ps(u, vp), _mm256_setzero_ps());
-                    decay = _mm256_and_ps(shrinks, decay);
-                }
-                np = _mm256_add_ps(np, _mm256_xor_ps(decay, _mm256_set1_ps(-0.0)));
-            }
-            _mm256_storeu_ps(p_ptr.add(i), np);
+    avx2_loop8!(i, n, {
+        let vp = _mm256_loadu_ps(p_ptr.add(i));
+        let mut d = _mm256_loadu_ps(g.as_ptr().add(i));
+        if !DECOUPLED && has_wd {
+            d = _mm256_add_ps(d, _mm256_mul_ps(wd, vp));
         }
-        i += 8;
-    }
+        let mut u = d;
+        if MOM {
+            let vb = _mm256_loadu_ps(b.as_ptr().add(i));
+            u = if c.nesterov { _mm256_add_ps(d, _mm256_mul_ps(mu, vb)) } else { vb };
+        }
+        let u = masked_ps!(u, d);
+        let mut np = _mm256_add_ps(vp, _mm256_mul_ps(u, step));
+        if DECOUPLED && has_wd {
+            let mut decay = _mm256_mul_ps(wd, vp);
+            if c.cautious_wd {
+                let shrinks = _mm256_cmp_ps::<_CMP_GT_OQ>(_mm256_mul_ps(u, vp), _mm256_setzero_ps());
+                decay = _mm256_and_ps(shrinks, decay);
+            }
+            np = _mm256_add_ps(np, _mm256_xor_ps(decay, _mm256_set1_ps(-0.0)));
+        }
+        _mm256_storeu_ps(p_ptr.add(i), np);
+    });
     let rest = if MOM { &b[i..] } else { b };
     sgd_apply_scalar::<DECOUPLED, MOM>(&mut p[i..], &g[i..], rest, c, neg_lr);
 }
@@ -375,14 +342,10 @@ pub(crate) fn muon_cautious_apply_slice(p: &mut [f32], o: &[f32], g: &[f32], lr:
     let n = p.len();
     assert_eq!((n, n), (o.len(), g.len()));
     if n > 0 {
-        let active = count_agreeing(o, g);
-        apply_masked(p, o, g, neg_step(n, active, lr));
+        let active = avx2_select!(count_agreeing_avx2(o, g), count_agreeing_scalar(o, g));
+        let step = neg_step(n, active, lr);
+        avx2_select!(apply_masked_avx2(p, o, g, step), apply_masked_scalar(p, o, g, step));
     }
-}
-
-fn count_agreeing(o: &[f32], g: &[f32]) -> usize {
-    avx2_dispatch!(count_agreeing_avx2(o, g));
-    count_agreeing_scalar(o, g)
 }
 
 #[inline]
@@ -398,18 +361,11 @@ unsafe fn count_agreeing_avx2(o: &[f32], g: &[f32]) -> usize {
     use std::arch::x86_64::*;
 
     let (mut count, mut i) = (_mm256_setzero_si256(), 0);
-    while i + 8 <= o.len() {
-        // SAFETY: `i + 8` is at most the length of both slices.
-        let (vo, vg) = unsafe { (_mm256_loadu_ps(o.as_ptr().add(i)), _mm256_loadu_ps(g.as_ptr().add(i))) };
+    avx2_loop8!(i, o.len(), {
+        let (vo, vg) = (_mm256_loadu_ps(o.as_ptr().add(i)), _mm256_loadu_ps(g.as_ptr().add(i)));
         add_lanes!(count, same_sign_mask!(vo, vg));
-        i += 8;
-    }
+    });
     lane_sum(count) + count_agreeing_scalar(&o[i..], &g[i..])
-}
-
-fn apply_masked(p: &mut [f32], o: &[f32], g: &[f32], neg_step: f32) {
-    avx2_dispatch!(apply_masked_avx2(p, o, g, neg_step));
-    apply_masked_scalar(p, o, g, neg_step);
 }
 
 #[inline]
@@ -426,14 +382,10 @@ unsafe fn apply_masked_avx2(p: &mut [f32], o: &[f32], g: &[f32], neg_step: f32) 
 
     let (n, p_ptr, step) = (p.len(), p.as_mut_ptr(), _mm256_set1_ps(neg_step));
     let mut i = 0;
-    while i + 8 <= n {
-        // SAFETY: `i + 8 <= n`, the length of all three slices.
-        unsafe {
-            let u = masked_ps!(_mm256_loadu_ps(o.as_ptr().add(i)), _mm256_loadu_ps(g.as_ptr().add(i)));
-            let np = _mm256_add_ps(_mm256_loadu_ps(p_ptr.add(i)), _mm256_mul_ps(u, step));
-            _mm256_storeu_ps(p_ptr.add(i), np);
-        }
-        i += 8;
-    }
+    avx2_loop8!(i, n, {
+        let u = masked_ps!(_mm256_loadu_ps(o.as_ptr().add(i)), _mm256_loadu_ps(g.as_ptr().add(i)));
+        let np = _mm256_add_ps(_mm256_loadu_ps(p_ptr.add(i)), _mm256_mul_ps(u, step));
+        _mm256_storeu_ps(p_ptr.add(i), np);
+    });
     apply_masked_scalar(&mut p[i..], &o[i..], &g[i..], neg_step);
 }

@@ -77,7 +77,7 @@ fn a_context_step_reuses_its_buffers_and_bind_groups_whatever_the_free_order() {
 }
 
 #[test]
-fn a_miss_evicts_before_it_allocates() {
+fn pool_eviction_high_water_and_need_window() {
     let ctx = gpu!();
     let (dev, mut pool) = pool1k(&ctx);
     [4 * MIB, 2 * MIB].into_iter().for_each(|c| _ = take_give(&mut pool, dev, 1, c));
@@ -95,23 +95,17 @@ fn a_miss_evicts_before_it_allocates() {
     assert!((s.peak_live_bytes, s.peak_held_bytes) == (s.live_bytes, s.live_bytes + s.cached_bytes));
     assert!(s.peak_held_bytes < 8 * MIB);
     pool.give(four, 4 * MIB);
-}
 
-#[test]
-fn successive_workloads_hold_no_more_than_1_5x_the_high_water_mark() {
-    let ctx = gpu!();
-    let (dev, mut pool) = pool1k(&ctx);
+    // Successive workloads hold <= 1.5x the high-water mark.
+    let mut pool = BufferPool::new(1024);
     [(4, 4 * MIB), (8, 2 * MIB), (16, MIB)]
         .into_iter()
         .for_each(|(n, c)| _ = take_give(&mut pool, dev, n, c));
     let s = pool.stats();
     assert_eq!((s.misses, s.peak_live_bytes, s.peak_held_bytes), (28, 16 * MIB, 24 * MIB));
-}
 
-#[test]
-fn a_step_keeps_the_buffers_of_classes_that_peak_apart() {
-    let ctx = gpu!();
-    let (dev, mut pool) = pool1k(&ctx);
+    // A step keeps the buffers of classes that peak apart.
+    let mut pool = BufferPool::new(1024);
     let step =
         |p: &mut BufferPool| [MIB, MIB + MIB / 4].into_iter().for_each(|c| _ = take_give(p, dev, 4, c));
     step(&mut pool);
@@ -119,31 +113,26 @@ fn a_step_keeps_the_buffers_of_classes_that_peak_apart() {
     assert_eq!(created, 8);
     (0..(2 * NEED_WINDOW / 8 + 20)).for_each(|_| step(&mut pool));
     let s = pool.stats();
-    assert_eq!((s.misses, s.cached_bytes, s.need_bytes), (created, 7 * MIB, 7 * MIB));
-    assert_eq!(s.peak_held_bytes, 7 * MIB);
-}
+    assert_eq!(
+        (s.misses, s.cached_bytes, s.need_bytes, s.peak_held_bytes),
+        (created, 7 * MIB, 7 * MIB, 7 * MIB)
+    );
 
-#[test]
-fn classes_no_longer_requested_leave_the_cache() {
-    let ctx = gpu!();
-    let (dev, mut pool) = pool1k(&ctx);
+    // Classes no longer requested leave the cache.
+    let mut pool = BufferPool::new(1024);
     let (a, b_class) = (take_give(&mut pool, dev, 4, MIB), MIB + MIB / 4);
     (4..2 * NEED_WINDOW + 8).step_by(4).for_each(|_| _ = take_give(&mut pool, dev, 4, b_class));
     let s = pool.stats();
     assert!(
         (s.need_bytes, s.cached_bytes) == (4 * b_class, 4 * b_class) && a.iter().all(|&id| !pool.owns(id))
     );
-
     let mut pool = BufferPool::new(1024);
     (1..=40u64).for_each(|i| _ = take_give(&mut pool, dev, 1, i * 64 * 1024));
     let s = pool.stats();
     assert!(s.need_bytes == (1..=40u64).sum::<u64>() * 64 * 1024 && s.cached_bytes <= 60 * 64 * 1024);
-}
 
-#[test]
-fn a_window_rollover_on_a_hit_applies_the_lower_need() {
-    let ctx = gpu!();
-    let (dev, mut pool) = pool1k(&ctx);
+    // Window rollover on a hit applies the lower need.
+    let mut pool = BufferPool::new(1024);
     [4 * MIB, 2 * MIB].into_iter().for_each(|c| _ = take_give(&mut pool, dev, 1, c));
     assert_eq!(pool.stats().cached_bytes, 6 * MIB);
     let small = 256;
@@ -152,12 +141,9 @@ fn a_window_rollover_on_a_hit_applies_the_lower_need() {
     let s = pool.stats();
     assert!(s.need_bytes == small && s.live_bytes + s.cached_bytes <= 4 * MIB);
     pool.give(b, small);
-}
 
-#[test]
-fn high_water_decays_and_evicts_cached_buffers_on_real_gpu() {
-    let ctx = gpu!();
-    let (dev, mut pool) = pool1k(&ctx);
+    // High-water decays and evicts cached buffers on real GPU.
+    let mut pool = BufferPool::new(1024);
     let spiked = take_give(&mut pool, dev, 16, MIB);
     let s = pool.stats();
     assert_eq!((s.misses, s.live_bytes, s.cached_bytes), (16, 0, 16 * MIB));

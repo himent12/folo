@@ -36,7 +36,7 @@ use std::thread::LocalKey;
 use crate::kernels::conv::Conv2dDesc;
 use crate::kernels::pooling::Window2d;
 use crate::pipeline::{Access, KernelDef, Source};
-use crate::{DType, GpuBuffer, GpuContext, GpuOptions, GpuTensor, UnaryOp};
+use crate::{DType, GpuBuffer, GpuContext, GpuError, GpuOptions, GpuTensor, UnaryOp};
 
 /// Simple read-write `X[i] += f32(N)` kernel shared by pipeline-cache and runtime tests.
 const ADD_N_SRC: &str = "@group(0) @binding(1) var<storage, read_write> X: array<f32>;\n\
@@ -156,6 +156,14 @@ impl Drop for CellGuard {
 
 pub(crate) fn sg_guard(portable: bool) -> CellGuard {
     CellGuard::set(&crate::kernels::FORCE_NO_SUBGROUPS, portable)
+}
+
+/// Runs `f` with subgroups enabled (`false`) and then forced to the portable path (`true`).
+pub(crate) fn for_portable(mut f: impl FnMut(bool)) {
+    for portable in [false, true] {
+        let _sg = sg_guard(portable);
+        f(portable);
+    }
 }
 
 pub(crate) use folo_test_support::FixtureRng as Rng;
@@ -319,6 +327,19 @@ pub(crate) fn traced_splits<R>(ctx: &GpuContext, f: impl FnOnce() -> R) -> usize
         .collect();
     assert!(splits.len() <= 1, "one conv, several split-K finish passes: {splits:?}");
     splits.first().copied().unwrap_or(1)
+}
+
+/// Asserts that `r` returned [`GpuError::DeviceLost`].
+#[track_caller]
+pub(crate) fn assert_lost<T>(r: crate::Result<T>) {
+    assert!(matches!(r, Err(GpuError::DeviceLost(_))));
+}
+
+/// Asserts two `f32` slices match bit-for-bit (treating any pair of NaNs as equal).
+#[track_caller]
+pub(crate) fn assert_bits_eq(a: &[f32], b: &[f32]) {
+    assert_eq!(a.len(), b.len());
+    assert!(a.iter().zip(b).all(|(&x, &y)| x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan())));
 }
 
 #[track_caller]

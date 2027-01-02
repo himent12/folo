@@ -7,29 +7,10 @@ use crate::{BinaryOp, UnaryOp};
 #[test]
 fn unary_ops_match_cpu() {
     use UnaryOp::*;
+    #[rustfmt::skip]
     let ops = [
-        Identity,
-        Exp,
-        Log,
-        Sqrt,
-        Rsqrt,
-        Neg,
-        Abs,
-        Sigmoid,
-        Silu,
-        Relu,
-        Tanh,
-        Gelu,
-        LeakyRelu(0.1),
-        Hardswish,
-        Hardsigmoid,
-        Square,
-        Recip,
-        Sin,
-        Cos,
-        Floor,
-        Ceil,
-        Relu6,
+        Identity, Exp, Log, Sqrt, Rsqrt, Neg, Abs, Sigmoid, Silu, Relu, Tanh,
+        Gelu, LeakyRelu(0.1), Hardswish, Hardsigmoid, Square, Recip, Sin, Cos, Floor, Ceil, Relu6,
     ];
     let (ctx, mut rng) = (gpu!(), Rng::new(1));
     for n in [1027, 1024, 1] {
@@ -81,21 +62,12 @@ fn cpu_binary(op: BinaryOp, a: &[f32], sa: &[usize], b: &[f32], sb: &[usize]) ->
 #[test]
 fn binary_broadcasting_matches_cpu() {
     let (ctx, mut rng) = (gpu!(), Rng::new(2));
+    #[rustfmt::skip]
     let cases: &[(&[usize], &[usize])] = &[
-        (&[1000], &[1000]),
-        (&[1024], &[1024]),
-        (&[1024], &[1]),
-        (&[1], &[1024]),
-        (&[2, 4, 8, 8], &[1, 4, 1, 1]),
-        (&[1, 4, 1, 1], &[2, 4, 8, 8]),
-        (&[4, 1, 16], &[1, 3, 16]),
-        (&[3, 4], &[3, 1]),
-        (&[2, 3, 5, 7], &[1, 3, 1, 1]),
-        (&[4, 1, 6], &[5, 1]),
-        (&[7], &[1]),
-        (&[1], &[3, 4]),
-        (&[2, 3, 4, 5, 6], &[3, 1, 5, 1]),
-        (&[1, 1, 1], &[1]),
+        (&[1000], &[1000]), (&[1024], &[1024]), (&[1024], &[1]), (&[1], &[1024]),
+        (&[2, 4, 8, 8], &[1, 4, 1, 1]), (&[1, 4, 1, 1], &[2, 4, 8, 8]), (&[4, 1, 16], &[1, 3, 16]),
+        (&[3, 4], &[3, 1]), (&[2, 3, 5, 7], &[1, 3, 1, 1]), (&[4, 1, 6], &[5, 1]), (&[7], &[1]),
+        (&[1], &[3, 4]), (&[2, 3, 4, 5, 6], &[3, 1, 5, 1]), (&[1, 1, 1], &[1]),
         (&[3, 1, 2, 1, 2, 1, 2, 1], &[1, 2, 1, 2, 1, 2, 1, 2]),
     ];
     for op in [BinaryOp::Add, BinaryOp::Sub, BinaryOp::Mul, BinaryOp::Div, BinaryOp::Max, BinaryOp::Min] {

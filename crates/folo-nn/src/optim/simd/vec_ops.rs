@@ -1,6 +1,6 @@
 //! Vectorized linear-combination and Muon/ortho CPU kernels.
 
-use super::avx2_dispatch;
+use super::avx2_select;
 #[cfg(target_arch = "x86_64")]
 use super::avx2_unroll32;
 
@@ -12,13 +12,15 @@ pub(crate) const DOWN_SCALE: f32 = f32::from_bits(0x1780_0000);
 /// In-place `dst[i] = a * dst[i] + b * src[i]` (with exact specialisations for `a == 1.0` and `b == 1.0`).
 pub(crate) fn axpby_slice(dst: &mut [f32], src: &[f32], a: f32, b: f32) {
     assert_eq!(dst.len(), src.len());
-    avx2_dispatch!(match (a == 1.0, b == 1.0) {
-        (true, true) => axpby_avx2::<true, true>(dst, src, a, b),
-        (true, false) => axpby_avx2::<true, false>(dst, src, a, b),
-        (false, true) => axpby_avx2::<false, true>(dst, src, a, b),
-        (false, false) => axpby_avx2::<false, false>(dst, src, a, b),
-    });
-    axpby_scalar(dst, src, a, b);
+    avx2_select!(
+        match (a == 1.0, b == 1.0) {
+            (true, true) => axpby_avx2::<true, true>(dst, src, a, b),
+            (true, false) => axpby_avx2::<true, false>(dst, src, a, b),
+            (false, true) => axpby_avx2::<false, true>(dst, src, a, b),
+            (false, false) => axpby_avx2::<false, false>(dst, src, a, b),
+        },
+        axpby_scalar(dst, src, a, b)
+    );
 }
 
 #[inline]
@@ -61,11 +63,12 @@ unsafe fn axpby_avx2<const A_ONE: bool, const B_ONE: bool>(dst: &mut [f32], src:
 /// u  = gm + mu * b
 /// ```
 pub(crate) fn muon_momentum_nesterov_slice(b: &mut [f32], g: &[f32], u: &mut [f32], mu: f32) {
-    assert_eq!(b.len(), g.len());
-    assert_eq!(b.len(), u.len());
+    assert_eq!((b.len(), b.len()), (g.len(), u.len()));
     let one_minus_mu = 1.0 - mu;
-    avx2_dispatch!(muon_momentum_nesterov_avx2(b, g, u, mu, one_minus_mu));
-    muon_momentum_nesterov_scalar(b, g, u, mu, one_minus_mu);
+    avx2_select!(
+        muon_momentum_nesterov_avx2(b, g, u, mu, one_minus_mu),
+        muon_momentum_nesterov_scalar(b, g, u, mu, one_minus_mu)
+    );
 }
 
 #[inline]
@@ -111,12 +114,10 @@ unsafe fn muon_momentum_nesterov_avx2(b: &mut [f32], g: &[f32], u: &mut [f32], m
 
 /// Sum of squares in `f32` (`Σ (v * scale)²` when `scale != 1.0`, else `Σ v²`).
 pub(crate) fn sum_sq_f32_slice(src: &[f32], scale: f32) -> f32 {
-    avx2_dispatch!(if scale == 1.0 {
-        sum_sq_f32_avx2::<false>(src, scale)
-    } else {
-        sum_sq_f32_avx2::<true>(src, scale)
-    });
-    sum_sq_f32_scalar(src, scale)
+    avx2_select!(
+        if scale == 1.0 { sum_sq_f32_avx2::<false>(src, scale) } else { sum_sq_f32_avx2::<true>(src, scale) },
+        sum_sq_f32_scalar(src, scale)
+    )
 }
 
 #[inline]
@@ -179,8 +180,7 @@ unsafe fn sum_sq_f32_avx2<const SCALED: bool>(src: &[f32], scale: f32) -> f32 {
 
 /// Maximum absolute value over `src` (`0.0` when empty).
 fn max_abs_f32_slice(src: &[f32]) -> f32 {
-    avx2_dispatch!(max_abs_f32_avx2(src));
-    src.iter().fold(0.0f32, |m, &v| m.max(v.abs()))
+    avx2_select!(max_abs_f32_avx2(src), src.iter().fold(0.0f32, |m, &v| m.max(v.abs())))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -196,12 +196,14 @@ unsafe fn max_abs_f32_avx2(src: &[f32]) -> f32 {
 
 /// In-place `buf[i] = (buf[i] * scale) / denom` (or `buf[i] / denom` when `scale == 1.0`).
 pub(crate) fn scale_div_slice(buf: &mut [f32], scale: f32, denom: f32) {
-    avx2_dispatch!(if scale == 1.0 {
-        scale_div_avx2::<false>(buf, scale, denom)
-    } else {
-        scale_div_avx2::<true>(buf, scale, denom)
-    });
-    scale_div_scalar(buf, scale, denom);
+    avx2_select!(
+        if scale == 1.0 {
+            scale_div_avx2::<false>(buf, scale, denom)
+        } else {
+            scale_div_avx2::<true>(buf, scale, denom)
+        },
+        scale_div_scalar(buf, scale, denom)
+    );
 }
 
 #[inline]

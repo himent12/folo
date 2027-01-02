@@ -29,6 +29,24 @@ fn dlevel<'a>(
 ) -> DecodeLevel<'a> {
     DecodeLevel { raw: raw.raw(), sites: sites.raw(), recs: recs.raw(), cap, w, stride, start }
 }
+fn diou<'a>(
+    (raw, sites, recs, iou, cls): (&'a T, &'a T, &'a T, &'a T, &'a T),
+    (cap, w, hw, nc, stride, start): (usize, usize, usize, usize, f32, usize),
+) -> DecodeIouLevel<'a> {
+    DecodeIouLevel {
+        raw: raw.raw(),
+        sites: sites.raw(),
+        recs: recs.raw(),
+        iou: iou.raw(),
+        cls: cls.raw(),
+        cap,
+        w,
+        hw,
+        nc,
+        stride,
+        start,
+    }
+}
 fn sorted_records(v: &[u32], n: usize) -> Rec7 {
     let mut r: Rec7 = v[..7 * n].as_chunks::<7>().0.to_vec();
     r.sort_unstable();
@@ -359,18 +377,8 @@ fn check_decode_multi(ctx: &Ctx, dt: DType, rm: usize, seed: u64, alphas: Option
             let dl: Vec<_> = lists
                 .iter()
                 .enumerate()
-                .map(|(l, (s, r, raw, iou_s, (cap, w, hw, stride, start)))| DecodeIouLevel {
-                    raw: raw.raw(),
-                    sites: s.raw(),
-                    recs: r.raw(),
-                    iou: iou_s.as_ref().unwrap().raw(),
-                    cls: gcls_lv[l].raw(),
-                    cap: *cap,
-                    w: *w,
-                    hw: *hw,
-                    nc,
-                    stride: *stride,
-                    start: *start,
+                .map(|(l, (s, r, raw, iou_s, (cap, w, hw, st, beg)))| {
+                    diou((raw, s, r, iou_s.as_ref().unwrap(), &gcls_lv[l]), (*cap, *w, *hw, nc, *st, *beg))
                 })
                 .collect();
             detect_sites::decode_sites_with_iou(ctx, &dl, b, rm, conf, alpha, dt, out.raw()).unwrap();
@@ -397,10 +405,10 @@ fn check_decode_multi(ctx: &Ctx, dt: DType, rm: usize, seed: u64, alphas: Option
 #[test]
 fn class_pass_and_decode_match_detect_candidates() {
     let ctx = gpu!();
-    f16_dtypes(&ctx)
-        .iter()
-        .enumerate()
-        .for_each(|(i, &dt)| check_decode_multi(&ctx, dt, 16, 1 + i as u64, None));
+    for (i, &dt) in f16_dtypes(&ctx).iter().enumerate() {
+        check_decode_multi(&ctx, dt, 16, 1 + i as u64, None);
+        check_edge_cases(&ctx, dt);
+    }
 }
 
 fn run_single_head(
@@ -435,23 +443,16 @@ fn run_head_both(
 
 fn check_edge_cases(ctx: &Ctx, dt: DType) {
     let (inf, ninf, nan) = (f32::INFINITY, f32::NEG_INFINITY, f32::NAN);
+    #[rustfmt::skip]
     let rows: [&[f32]; 17] = [
-        &[20.0, 25.0, -5.0, -5.0, -5.0],
-        &[-5.0, 20.0, 10.0, 25.0, 30.0],
-        &[-5.0, 20.0, 20.0, 25.0, -5.0],
-        &[20.0, inf, -5.0, -5.0, -5.0],
-        &[-5.0, inf, inf, -5.0, -5.0],
-        &[nan, 5.0, 20.0, inf, 10.0],
-        &[-5.0, nan, 3.0, nan, 1.0],
-        &[-5.0, 20.0, nan, 25.0, -5.0],
-        &[ninf, ninf, 2.0, -5.0, -5.0],
-        &[ninf, -100.0, -50.0, -20.0, -10.0],
-        &[0.0, -0.0, -1.0, -2.0, -3.0],
-        &[-0.0, 0.0, -1.0, -2.0, -3.0],
-        &[-5.0, 0.0, 0.0, -1.0, -2.0],
-        &[-5.0, 16.0, 16.015625, -5.0, -5.0],
-        &[-5.0, -5.0, -5.0, -5.0, 2.0],
-        &[2.0, nan, -5.0, -5.0, -5.0],
+        &[20.0, 25.0, -5.0, -5.0, -5.0], &[-5.0, 20.0, 10.0, 25.0, 30.0],
+        &[-5.0, 20.0, 20.0, 25.0, -5.0], &[20.0, inf, -5.0, -5.0, -5.0],
+        &[-5.0, inf, inf, -5.0, -5.0], &[nan, 5.0, 20.0, inf, 10.0],
+        &[-5.0, nan, 3.0, nan, 1.0], &[-5.0, 20.0, nan, 25.0, -5.0],
+        &[ninf, ninf, 2.0, -5.0, -5.0], &[ninf, -100.0, -50.0, -20.0, -10.0],
+        &[0.0, -0.0, -1.0, -2.0, -3.0], &[-0.0, 0.0, -1.0, -2.0, -3.0],
+        &[-5.0, 0.0, 0.0, -1.0, -2.0], &[-5.0, 16.0, 16.015625, -5.0, -5.0],
+        &[-5.0, -5.0, -5.0, -5.0, 2.0], &[2.0, nan, -5.0, -5.0, -5.0],
         &[-5.0, nan, 20.0, 25.0, -5.0],
     ];
     let got = run_head_both(ctx, &rows, (1, rows.len()), (0.25, dt));
@@ -482,12 +483,6 @@ fn check_edge_cases(ctx: &Ctx, dt: DType) {
     let ok =
         |r: &Rec7| r.len() == 1 && f32::from_bits(r[0][3]).is_nan() && f32::from_bits(r[0][4]).is_finite();
     assert!(ok(&dr) && ok(&sr));
-}
-
-#[test]
-fn detect_and_class_sites_edge_cases() {
-    let ctx = gpu!();
-    f16_dtypes(&ctx).iter().for_each(|&dt| check_edge_cases(&ctx, dt));
 }
 
 #[test]
@@ -527,25 +522,20 @@ fn class_pass_and_decode_iou_match_detect_candidates_with_iou() {
         return;
     }
     let alphas = [0.0f32, 0.3, 0.5, 0.8];
-    f16_dtypes(&ctx)
-        .iter()
-        .enumerate()
-        .for_each(|(i, &dt)| check_decode_multi(&ctx, dt, 16, 101 + i as u64, Some(&alphas)));
+    for (i, &dt) in f16_dtypes(&ctx).iter().enumerate() {
+        check_decode_multi(&ctx, dt, 16, 101 + i as u64, Some(&alphas));
+        check_iou_edge_cases(&ctx, dt);
+    }
     check_decode_multi(&ctx, DType::F32, 34, 202, Some(&alphas));
 }
 
 fn check_iou_edge_cases(ctx: &Ctx, dt: DType) {
     let (inf, ninf, nan) = (f32::INFINITY, f32::NEG_INFINITY, f32::NAN);
+    #[rustfmt::skip]
     let rows: [&[f32]; 11] = [
-        &[0.0, 2.0f32.powi(-22), -5.0, -5.0],
-        &[20.0, 25.0, -5.0, -5.0],
-        &[nan, 5.0, 1.0, 0.0],
-        &[-5.0, nan, 0.0, 2.0f32.powi(-22)],
-        &[3.0, 4.0, -1.0, -1.0],
-        &[-1.0, 2.0, 2.0, -1.0],
-        &[2.0, 5.0, -1.0, -1.0],
-        &[inf, inf, -5.0, -5.0],
-        &[ninf, -100.0, -90.0, -100.0],
+        &[0.0, 2.0f32.powi(-22), -5.0, -5.0], &[20.0, 25.0, -5.0, -5.0], &[nan, 5.0, 1.0, 0.0],
+        &[-5.0, nan, 0.0, 2.0f32.powi(-22)], &[3.0, 4.0, -1.0, -1.0], &[-1.0, 2.0, 2.0, -1.0],
+        &[2.0, 5.0, -1.0, -1.0], &[inf, inf, -5.0, -5.0], &[ninf, -100.0, -90.0, -100.0],
         &[0.0, 2.0f32.powi(-25), -5.0, -5.0],
         &[f32::from_bits(0xbe6f463b), f32::from_bits(0xbe6f463a), f32::from_bits(0xbe6f4636), -5.0],
     ];
@@ -572,19 +562,7 @@ fn check_iou_edge_cases(ctx: &Ctx, dt: DType) {
                 upload_tensor(ctx, &iou_s, dt),
                 empty(ctx, detect_sites::HEADER_WORDS + 7 * a, DType::F32),
             );
-            let dl = [DecodeIouLevel {
-                raw: graw.raw(),
-                sites: sites.raw(),
-                recs: recs.raw(),
-                iou: giou_s.raw(),
-                cls: gcls.raw(),
-                cap: a,
-                w: a,
-                hw: a,
-                nc,
-                stride: 8.0,
-                start: 0,
-            }];
+            let dl = [diou((&graw, &sites, &recs, &giou_s, &gcls), (a, a, a, nc, 8.0, 0))];
             detect_sites::decode_sites_with_iou(ctx, &dl, 1, rm, conf, alpha, dt, out.raw()).unwrap();
             let sb = bits(&out, DType::F32);
             assert_eq!(sb[1], 0);
@@ -602,13 +580,4 @@ fn check_iou_edge_cases(ctx: &Ctx, dt: DType) {
             }
         }
     }
-}
-
-#[test]
-fn decode_sites_iou_edge_cases_match_detect_candidates_with_iou() {
-    let ctx = gpu!();
-    if ctx.caps().max_storage_buffers < 6 {
-        return;
-    }
-    f16_dtypes(&ctx).iter().for_each(|&dt| check_iou_edge_cases(&ctx, dt));
 }

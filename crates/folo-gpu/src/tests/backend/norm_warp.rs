@@ -5,7 +5,7 @@ use folo_core::{DType, Device, Tensor, no_grad};
 use half::f16;
 
 use super::fixtures::{
-    assert_close_t, dev, f16_dtypes, f16_round, f32_t, f32_v, force_no_subgroups, randn, randn_w, to_dev,
+    assert_close_t, dev, f16_dtypes, f16_round, f32_t, f32_v, for_portable, randn, randn_w, to_dev,
 };
 use crate::backend::try_norm_residual_affine;
 use crate::kernels::use_subgroups;
@@ -65,8 +65,7 @@ fn narrow_rows_and_many_wide_ones_take_one_subgroup_and_match_cpu() {
                 }
                 .unwrap();
                 let (atol, rtol) = if half { (6e-3, 5e-3) } else { (3e-4, 3e-4) };
-                for portable in [false, true] {
-                    let _fg = force_no_subgroups(portable);
+                for_portable(|portable| {
                     ctx.trace_begin();
                     let got = run(op, &xg, &wg, &bg, 1e-5);
                     let trace = ctx.trace_end();
@@ -77,7 +76,7 @@ fn narrow_rows_and_many_wide_ones_take_one_subgroup_and_match_cpu() {
                     assert_eq!(spec.contains("WARP_ROW=1"), warp, "{what}: {spec}");
                     assert_eq!(spec.contains(&format!("COLS={cols}")), warp, "{what}: {spec}");
                     assert_eq!(spec.contains("F16_ROW=1"), warp && half, "{what}: {spec}");
-                }
+                });
             }
         }
     }
@@ -131,8 +130,7 @@ fn f16_rows_without_rescaling_are_right_at_the_edges() {
             }
             // AdaLN multiplies by `1 + scale`.
             let w = if op == "layer_norm_adaln" { &zero } else { &one };
-            for portable in [false, true] {
-                let _fg = force_no_subgroups(portable);
+            for_portable(|portable| {
                 let got = f32_v(&f32_t(&run(op, &x, w, &zero, 1e-5)));
                 for (row, got) in rows.iter().zip(got.chunks(d)) {
                     let mean =
@@ -151,7 +149,7 @@ fn f16_rows_without_rescaling_are_right_at_the_edges() {
                         );
                     }
                 }
-            }
+            });
         }
     }
 }
